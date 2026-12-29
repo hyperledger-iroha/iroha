@@ -1890,7 +1890,7 @@ mod tests {
         }
     }
 
-    fn signed_sample_advert(now: u64) -> ProviderAdvertV1 {
+    fn signature_fixture(now: u64) -> (ProviderAdvertV1, SigningKey) {
         let mut advert = sample_advert(now);
         let signing_key = SigningKey::from_bytes(&[0xA5; 32]);
         advert.signature = AdvertSignature {
@@ -1898,11 +1898,41 @@ mod tests {
             public_key: signing_key.verifying_key().to_bytes().to_vec(),
             signature: vec![0; SIGNATURE_LENGTH],
         };
+        (advert, signing_key)
+    }
+
+    fn signed_sample_advert(now: u64) -> ProviderAdvertV1 {
+        let (mut advert, signing_key) = signature_fixture(now);
         let payload = advert
             .signature_payload_bytes()
             .expect("encode advert signature envelope");
         advert.signature.signature = signing_key.sign(&payload).to_bytes().to_vec();
         advert
+    }
+
+    fn assert_signature_verification_rejected(advert: &ProviderAdvertV1) {
+        assert!(matches!(
+            advert.verify_signature(),
+            Err(AdvertSignatureError::Verification(_))
+        ));
+    }
+
+    fn assert_body_rejected(body: &ProviderAdvertBodyV1, expected: AdvertValidationError) {
+        assert_eq!(body.validate(), Err(expected));
+    }
+
+    fn soranet_relay_advert() -> ProviderAdvertV1 {
+        let mut advert = sample_advert(1_700_000_000);
+        advert.body.transport_hints = Some(vec![TransportHintV1 {
+            protocol: TransportProtocol::SoraNetRelay,
+            priority: 0,
+        }]);
+        advert
+    }
+
+    fn remove_range(body: &mut ProviderAdvertBodyV1) {
+        body.capabilities
+            .retain(|c| c.cap_type != CapabilityType::ChunkRangeFetch);
     }
 
     #[test]
@@ -2064,12 +2094,12 @@ mod tests {
             .as_mut()
             .expect("aliases")
             .push("overflow".to_owned());
-        assert_eq!(
-            too_many_aliases.validate(),
-            Err(AdvertValidationError::TooManyProfileAliases {
+        assert_body_rejected(
+            &too_many_aliases,
+            AdvertValidationError::TooManyProfileAliases {
                 found: PROVIDER_ADVERT_PROFILE_ALIASES_MAX_V1 + 1,
                 maximum: PROVIDER_ADVERT_PROFILE_ALIASES_MAX_V1,
-            })
+            },
         );
 
         let mut too_many_capabilities = body.clone();
@@ -2077,24 +2107,24 @@ mod tests {
             cap_type: CapabilityType::ToriiGateway,
             payload: Vec::new(),
         });
-        assert_eq!(
-            too_many_capabilities.validate(),
-            Err(AdvertValidationError::TooManyCapabilities {
+        assert_body_rejected(
+            &too_many_capabilities,
+            AdvertValidationError::TooManyCapabilities {
                 found: PROVIDER_ADVERT_CAPABILITIES_MAX_V1 + 1,
                 maximum: PROVIDER_ADVERT_CAPABILITIES_MAX_V1,
-            })
+            },
         );
 
         let mut too_many_endpoints = body.clone();
         too_many_endpoints
             .endpoints
             .push(too_many_endpoints.endpoints[0].clone());
-        assert_eq!(
-            too_many_endpoints.validate(),
-            Err(AdvertValidationError::TooManyEndpoints {
+        assert_body_rejected(
+            &too_many_endpoints,
+            AdvertValidationError::TooManyEndpoints {
                 found: PROVIDER_ADVERT_ENDPOINTS_MAX_V1 + 1,
                 maximum: PROVIDER_ADVERT_ENDPOINTS_MAX_V1,
-            })
+            },
         );
 
         let mut too_many_topics = body;
@@ -2102,12 +2132,12 @@ mod tests {
             topic: "overflow".to_owned(),
             region: "global".to_owned(),
         });
-        assert_eq!(
-            too_many_topics.validate(),
-            Err(AdvertValidationError::TooManyRendezvousTopics {
+        assert_body_rejected(
+            &too_many_topics,
+            AdvertValidationError::TooManyRendezvousTopics {
                 found: PROVIDER_ADVERT_RENDEZVOUS_TOPICS_MAX_V1 + 1,
                 maximum: PROVIDER_ADVERT_RENDEZVOUS_TOPICS_MAX_V1,
-            })
+            },
         );
     }
 
@@ -2139,12 +2169,12 @@ mod tests {
             cap_type: CapabilityType::VendorReserved,
             payload: vec![1],
         });
-        assert_eq!(
-            capability_boundary.validate(),
-            Err(AdvertValidationError::CapabilityPayloadAggregateTooLarge {
+        assert_body_rejected(
+            &capability_boundary,
+            AdvertValidationError::CapabilityPayloadAggregateTooLarge {
                 found: PROVIDER_ADVERT_CAPABILITY_PAYLOAD_TOTAL_MAX_BYTES_V1 + 1,
                 maximum: PROVIDER_ADVERT_CAPABILITY_PAYLOAD_TOTAL_MAX_BYTES_V1,
-            })
+            },
         );
 
         body.capabilities.push(CapabilityTlv {
@@ -2189,12 +2219,12 @@ mod tests {
 
         let mut oversized_host = body.clone();
         oversized_host.endpoints[0].host_pattern.push('h');
-        assert_eq!(
-            oversized_host.validate(),
-            Err(AdvertValidationError::InvalidEndpointHost {
+        assert_body_rejected(
+            &oversized_host,
+            AdvertValidationError::InvalidEndpointHost {
                 index: 0,
                 maximum: PROVIDER_ADVERT_ENDPOINT_HOST_MAX_BYTES_V1,
-            })
+            },
         );
 
         let mut aggregate_overflow = body.clone();
@@ -2206,31 +2236,31 @@ mod tests {
                 value: vec![1],
             }],
         });
-        assert_eq!(
-            aggregate_overflow.validate(),
-            Err(AdvertValidationError::EndpointMetadataAggregateTooLarge {
+        assert_body_rejected(
+            &aggregate_overflow,
+            AdvertValidationError::EndpointMetadataAggregateTooLarge {
                 found: PROVIDER_ADVERT_ENDPOINT_METADATA_TOTAL_MAX_BYTES_V1 + 1,
                 maximum: PROVIDER_ADVERT_ENDPOINT_METADATA_TOTAL_MAX_BYTES_V1,
-            })
+            },
         );
 
         let mut oversized_topic = body.clone();
         oversized_topic.rendezvous_topics[0].topic.push('t');
-        assert_eq!(
-            oversized_topic.validate(),
-            Err(AdvertValidationError::InvalidRendezvousTopic {
+        assert_body_rejected(
+            &oversized_topic,
+            AdvertValidationError::InvalidRendezvousTopic {
                 index: 0,
                 maximum: PROVIDER_ADVERT_RENDEZVOUS_TOPIC_MAX_BYTES_V1,
-            })
+            },
         );
 
         let mut oversized_notes = body;
         oversized_notes.notes = Some("n".repeat(PROVIDER_ADVERT_NOTES_MAX_BYTES_V1 + 1));
-        assert_eq!(
-            oversized_notes.validate(),
-            Err(AdvertValidationError::InvalidNotes {
+        assert_body_rejected(
+            &oversized_notes,
+            AdvertValidationError::InvalidNotes {
                 maximum: PROVIDER_ADVERT_NOTES_MAX_BYTES_V1,
-            })
+            },
         );
     }
 
@@ -2268,12 +2298,12 @@ mod tests {
                 protocol: TransportProtocol::ToriiHttpRange,
                 priority: 4,
             });
-        assert_eq!(
-            body.validate(),
-            Err(AdvertValidationError::TooManyTransportHints {
+        assert_body_rejected(
+            &body,
+            AdvertValidationError::TooManyTransportHints {
                 found: PROVIDER_ADVERT_TRANSPORT_HINTS_MAX_V1 + 1,
                 maximum: PROVIDER_ADVERT_TRANSPORT_HINTS_MAX_V1,
-            })
+            },
         );
     }
 
@@ -2346,38 +2376,21 @@ mod tests {
 
     #[test]
     fn verify_signature_rejects_legacy_body_only_signature() {
-        let mut advert = sample_advert(1_700_000_000);
-        let signing_key = SigningKey::from_bytes(&[0xA5; 32]);
+        let (mut advert, signing_key) = signature_fixture(1_700_000_000);
         let body_bytes = norito::to_bytes(&advert.body).expect("encode advert body");
-        advert.signature = AdvertSignature {
-            algorithm: SignatureAlgorithm::Ed25519,
-            public_key: signing_key.verifying_key().to_bytes().to_vec(),
-            signature: signing_key.sign(&body_bytes).to_bytes().to_vec(),
-        };
+        advert.signature.signature = signing_key.sign(&body_bytes).to_bytes().to_vec();
 
-        assert!(matches!(
-            advert.verify_signature(),
-            Err(AdvertSignatureError::Verification(_))
-        ));
+        assert_signature_verification_rejected(&advert);
     }
 
     #[test]
     fn verify_signature_rejects_undomained_envelope_signature() {
-        let mut advert = sample_advert(1_700_000_000);
-        let signing_key = SigningKey::from_bytes(&[0xA5; 32]);
-        advert.signature = AdvertSignature {
-            algorithm: SignatureAlgorithm::Ed25519,
-            public_key: signing_key.verifying_key().to_bytes().to_vec(),
-            signature: vec![0; SIGNATURE_LENGTH],
-        };
+        let (mut advert, signing_key) = signature_fixture(1_700_000_000);
         let envelope_bytes = norito::to_bytes(&advert.signature_payload())
             .expect("encode undomained advert envelope");
         advert.signature.signature = signing_key.sign(&envelope_bytes).to_bytes().to_vec();
 
-        assert!(matches!(
-            advert.verify_signature(),
-            Err(AdvertSignatureError::Verification(_))
-        ));
+        assert_signature_verification_rejected(&advert);
     }
 
     #[test]
@@ -2483,8 +2496,7 @@ mod tests {
     fn qos_validation() {
         let mut advert = sample_advert(1_700_000_000);
         advert.body.qos.max_concurrent_streams = 0;
-        let err = advert.body.validate().unwrap_err();
-        assert_eq!(err, AdvertValidationError::InvalidQos);
+        assert_body_rejected(&advert.body, AdvertValidationError::InvalidQos);
     }
 
     #[test]
@@ -2589,47 +2601,27 @@ mod tests {
 
     #[test]
     fn stream_budget_validation() {
-        let err = StreamBudgetV1 {
-            max_in_flight: 0,
-            max_bytes_per_sec: 1,
-            burst_bytes: None,
+        for (max_in_flight, max_bytes_per_sec, burst_bytes, expected) in [
+            (0, 1, None, StreamBudgetError::InvalidMaxInFlight),
+            (1, 0, None, StreamBudgetError::InvalidMaxBytesPerSec),
+            (1, 32, Some(0), StreamBudgetError::InvalidBurstBytes),
+            (
+                1,
+                32,
+                Some(64),
+                StreamBudgetError::BurstExceedsRate {
+                    burst: 64,
+                    rate: 32,
+                },
+            ),
+        ] {
+            let budget = StreamBudgetV1 {
+                max_in_flight,
+                max_bytes_per_sec,
+                burst_bytes,
+            };
+            assert_eq!(budget.validate(), Err(expected));
         }
-        .validate()
-        .unwrap_err();
-        assert_eq!(err, StreamBudgetError::InvalidMaxInFlight);
-
-        let err = StreamBudgetV1 {
-            max_in_flight: 1,
-            max_bytes_per_sec: 0,
-            burst_bytes: None,
-        }
-        .validate()
-        .unwrap_err();
-        assert_eq!(err, StreamBudgetError::InvalidMaxBytesPerSec);
-
-        let err = StreamBudgetV1 {
-            max_in_flight: 1,
-            max_bytes_per_sec: 32,
-            burst_bytes: Some(0),
-        }
-        .validate()
-        .unwrap_err();
-        assert_eq!(err, StreamBudgetError::InvalidBurstBytes);
-
-        let err = StreamBudgetV1 {
-            max_in_flight: 1,
-            max_bytes_per_sec: 32,
-            burst_bytes: Some(64),
-        }
-        .validate()
-        .unwrap_err();
-        assert_eq!(
-            err,
-            StreamBudgetError::BurstExceedsRate {
-                burst: 64,
-                rate: 32
-            }
-        );
     }
 
     #[test]
@@ -2666,31 +2658,24 @@ mod tests {
                 priority: 1,
             },
         ]);
-        let err = advert.body.validate().unwrap_err();
-        assert_eq!(err, AdvertValidationError::DuplicateTransportProtocol);
+        assert_body_rejected(
+            &advert.body,
+            AdvertValidationError::DuplicateTransportProtocol,
+        );
     }
 
     #[test]
     fn soranet_transport_requires_capability() {
-        let mut advert = sample_advert(1_700_000_000);
-        advert.body.transport_hints = Some(vec![TransportHintV1 {
-            protocol: TransportProtocol::SoraNetRelay,
-            priority: 0,
-        }]);
-        let err = advert.body.validate().unwrap_err();
-        assert_eq!(
-            err,
-            AdvertValidationError::SoranetTransportWithoutCapability
+        let advert = soranet_relay_advert();
+        assert_body_rejected(
+            &advert.body,
+            AdvertValidationError::SoranetTransportWithoutCapability,
         );
     }
 
     #[test]
     fn soranet_transport_accepts_matching_capability() {
-        let mut advert = sample_advert(1_700_000_000);
-        advert.body.transport_hints = Some(vec![TransportHintV1 {
-            protocol: TransportProtocol::SoraNetRelay,
-            priority: 0,
-        }]);
+        let mut advert = soranet_relay_advert();
         let pq_payload = ProviderCapabilitySoranetPqV1 {
             supports_guard: true,
             supports_majority: false,
@@ -2739,21 +2724,17 @@ mod tests {
 
     #[test]
     fn soranet_pq_requires_guard_and_majority() {
-        let invalid_guard = ProviderCapabilitySoranetPqV1 {
-            supports_guard: false,
-            supports_majority: true,
-            supports_strict: false,
-        };
-        let err = invalid_guard.to_bytes().unwrap_err();
-        assert_eq!(err, PqCapabilityError::MissingGuardSupport);
-
-        let invalid_strict = ProviderCapabilitySoranetPqV1 {
-            supports_guard: true,
-            supports_majority: false,
-            supports_strict: true,
-        };
-        let err = invalid_strict.to_bytes().unwrap_err();
-        assert_eq!(err, PqCapabilityError::StrictWithoutMajority);
+        for (supports_guard, supports_majority, supports_strict, expected) in [
+            (false, true, false, PqCapabilityError::MissingGuardSupport),
+            (true, false, true, PqCapabilityError::StrictWithoutMajority),
+        ] {
+            let capability = ProviderCapabilitySoranetPqV1 {
+                supports_guard,
+                supports_majority,
+                supports_strict,
+            };
+            assert_eq!(capability.to_bytes(), Err(expected));
+        }
     }
 
     #[test]
@@ -2780,31 +2761,28 @@ mod tests {
     #[test]
     fn stream_budget_without_range_capability_rejected() {
         let mut advert = sample_advert(1_700_000_000);
-        advert
-            .body
-            .capabilities
-            .retain(|cap| cap.cap_type != CapabilityType::ChunkRangeFetch);
-        let err = advert.body.validate().unwrap_err();
-        assert_eq!(err, AdvertValidationError::RangeMetadataWithoutCapability);
+        remove_range(&mut advert.body);
+        assert_body_rejected(
+            &advert.body,
+            AdvertValidationError::RangeMetadataWithoutCapability,
+        );
     }
 
     #[test]
     fn transport_hints_without_range_capability_rejected() {
         let mut advert = sample_advert(1_700_000_000);
         advert.body.stream_budget = None;
-        advert
-            .body
-            .capabilities
-            .retain(|cap| cap.cap_type != CapabilityType::ChunkRangeFetch);
-        let err = advert.body.validate().unwrap_err();
-        assert_eq!(err, AdvertValidationError::RangeMetadataWithoutCapability);
+        remove_range(&mut advert.body);
+        assert_body_rejected(
+            &advert.body,
+            AdvertValidationError::RangeMetadataWithoutCapability,
+        );
     }
 
     #[test]
     fn empty_transport_hints_rejected() {
         let mut advert = sample_advert(1_700_000_000);
         advert.body.transport_hints = Some(vec![]);
-        let err = advert.body.validate().unwrap_err();
-        assert_eq!(err, AdvertValidationError::EmptyTransportHints);
+        assert_body_rejected(&advert.body, AdvertValidationError::EmptyTransportHints);
     }
 }

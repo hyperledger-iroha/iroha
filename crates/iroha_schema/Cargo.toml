@@ -4,6 +4,7 @@ name = "iroha_schema"
 edition.workspace = true
 version.workspace = true
 authors.workspace = true
+autotests = false
 
 license.workspace = true
 
@@ -19,3 +20,7 @@ impls = { workspace = true }
 
 [features]
 default = []
+
+[[test]]
+name = "schema"
+path = "tests/schema.rs"

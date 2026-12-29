@@ -741,16 +741,8 @@ fn compose_secrets() -> Value {
     Value::Object(secrets)
 }
 
-const LOAD_GENESIS_PUBLIC_KEY_AND_RUN: &str = r#"/bin/sh -eu -c "
-    GENESIS_PUBLIC_KEY_FILE=/run/secrets/iroha_genesis_public_key && \\
-    test -s \"$$GENESIS_PUBLIC_KEY_FILE\" && \\
-    test \"$$(wc -l < \"$$GENESIS_PUBLIC_KEY_FILE\")\" -eq 1 && \\
-    test -z \"$$(tail -c 1 < \"$$GENESIS_PUBLIC_KEY_FILE\")\" && \\
-    IFS= read -r GENESIS_PUBLIC_KEY < \"$$GENESIS_PUBLIC_KEY_FILE\" && \\
-    test -n \"$$GENESIS_PUBLIC_KEY\" && \\
-    export GENESIS_PUBLIC_KEY && \\
-    exec irohad
-""#;
+const LOAD_GENESIS_PUBLIC_KEY_AND_RUN: &str =
+    concat!(include_str!("templates/v1/load-public-key.sh.in"), r#"""#);
 
 /// Iroha peer service.
 #[derive(Debug)]
@@ -828,46 +820,10 @@ where
     }
 }
 
-const SIGN_AND_SUBMIT_GENESIS: &str = r#"/bin/sh -eu -c "
-    GENESIS_PUBLIC_KEY_FILE=/run/secrets/iroha_genesis_public_key && \\
-    GENESIS_PRIVATE_KEY_SECRET_FILE=/run/secrets/iroha_genesis_private_key && \\
-    test -s \"$$GENESIS_PUBLIC_KEY_FILE\" && \\
-    test \"$$(wc -l < \"$$GENESIS_PUBLIC_KEY_FILE\")\" -eq 1 && \\
-    test -z \"$$(tail -c 1 < \"$$GENESIS_PUBLIC_KEY_FILE\")\" && \\
-    IFS= read -r GENESIS_PUBLIC_KEY < \"$$GENESIS_PUBLIC_KEY_FILE\" && \\
-    test -n \"$$GENESIS_PUBLIC_KEY\" && \\
-    export GENESIS_PUBLIC_KEY && \\
-    test -s \"$$GENESIS_PRIVATE_KEY_SECRET_FILE\" && \\
-    GENESIS_PRIVATE_KEY_FILE=$$(mktemp /tmp/iroha-genesis-private-key.XXXXXX) && \\
-    trap 'rm -f \"$$GENESIS_PRIVATE_KEY_FILE\"' 0 && \\
-    trap 'exit 129' HUP && \\
-    trap 'exit 130' INT && \\
-    trap 'exit 143' TERM && \\
-    cp \"$$GENESIS_PRIVATE_KEY_SECRET_FILE\" \"$$GENESIS_PRIVATE_KEY_FILE\" && \\
-    chmod 600 \"$$GENESIS_PRIVATE_KEY_FILE\" && \\
-    EXECUTOR_RELATIVE_PATH=$$(jq -r '.executor // empty' /config/genesis.json) && \\
-    if [ -n \"$$EXECUTOR_RELATIVE_PATH\" ]; then EXECUTOR_ABSOLUTE_PATH=$$(realpath \"/config/$$EXECUTOR_RELATIVE_PATH\"); else EXECUTOR_ABSOLUTE_PATH=; fi && \\
-    IVM_DIR_RELATIVE_PATH=$$(jq -r '.ivm_dir // empty' /config/genesis.json) && \\
-    if [ -n \"$$IVM_DIR_RELATIVE_PATH\" ]; then IVM_DIR_ABSOLUTE_PATH=$$(realpath \"/config/$$IVM_DIR_RELATIVE_PATH\"); else IVM_DIR_ABSOLUTE_PATH=; fi && \\
-    jq \\
-        --arg executor \"$$EXECUTOR_ABSOLUTE_PATH\" \\
-        --arg ivm_dir \"$$IVM_DIR_ABSOLUTE_PATH\" \\
-        'if ($$executor|length)>0 then .executor = $$executor else del(.executor) end | if ($$ivm_dir|length)>0 then .ivm_dir = $$ivm_dir else del(.ivm_dir) end' /config/genesis.json \\
-        >/tmp/genesis.json && \\
-    kagami genesis sign /tmp/genesis.json \\
-        --private-key-file \"$$GENESIS_PRIVATE_KEY_FILE\" \\
-        --expected-public-key \"$$GENESIS_PUBLIC_KEY\" \\
-        $${GENESIS_CONSENSUS_MODE:+--consensus-mode $$GENESIS_CONSENSUS_MODE} \\
-        $${GENESIS_NEXT_CONSENSUS_MODE:+--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE} \\
-        $${GENESIS_MODE_ACTIVATION_HEIGHT:+--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT} \\
-        --topology \"$$TOPOLOGY\" \\
-        $${GENESIS_PEER_POPS:+$$GENESIS_PEER_POPS} \\
-        --out-file $$GENESIS \\
-    && \\
-    rm -f \"$$GENESIS_PRIVATE_KEY_FILE\" && \\
-    trap - 0 HUP INT TERM && \\
-    exec irohad
-""#;
+const SIGN_AND_SUBMIT_GENESIS: &str = concat!(
+    include_str!("templates/v1/sign-submit-genesis.sh.in"),
+    r#"""#
+);
 
 /// Configuration of the `irohad` service that submits genesis.
 #[derive(Debug)]

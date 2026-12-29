@@ -1435,50 +1435,38 @@ mod tests {
     #[derive(Debug, Clone)]
     struct TestError(&'static str);
 
+    fn transport_hint(protocol: &str, protocol_id: u8) -> TransportHint {
+        TransportHint {
+            protocol: protocol.to_owned(),
+            protocol_id,
+            priority: 0,
+        }
+    }
+
     #[test]
     fn transport_hint_protocol_kind_prefers_identifier() {
-        let hint = TransportHint {
-            protocol: "soranet".to_owned(),
-            protocol_id: 3,
-            priority: 0,
-        };
+        let hint = transport_hint("soranet", 3);
         assert_eq!(hint.protocol_kind(), TransportProtocolKind::SoraNetRelay);
     }
 
     #[test]
     fn transport_hint_protocol_kind_matches_label_variants() {
-        let quic_hint = TransportHint {
-            protocol: "Quic-Stream".to_owned(),
-            protocol_id: 0,
-            priority: 0,
-        };
+        let quic_hint = transport_hint("Quic-Stream", 0);
         assert_eq!(quic_hint.protocol_kind(), TransportProtocolKind::QuicStream);
 
-        let torii_hint = TransportHint {
-            protocol: "torii_http_range".to_owned(),
-            protocol_id: 0,
-            priority: 0,
-        };
+        let torii_hint = transport_hint("torii_http_range", 0);
         assert_eq!(
             torii_hint.protocol_kind(),
             TransportProtocolKind::ToriiHttpRange
         );
 
-        let vendor_hint = TransportHint {
-            protocol: "vendor_reserved".to_owned(),
-            protocol_id: 0,
-            priority: 0,
-        };
+        let vendor_hint = transport_hint("vendor_reserved", 0);
         assert_eq!(
             vendor_hint.protocol_kind(),
             TransportProtocolKind::VendorReserved
         );
 
-        let unknown_hint = TransportHint {
-            protocol: "custom".to_owned(),
-            protocol_id: 42,
-            priority: 0,
-        };
+        let unknown_hint = transport_hint("custom", 42);
         assert_eq!(unknown_hint.protocol_kind(), TransportProtocolKind::Unknown);
     }
 
@@ -1492,6 +1480,47 @@ mod tests {
 
     fn plan_for_payload(payload: &[u8]) -> CarBuildPlan {
         CarBuildPlan::single_file(payload).expect("plan")
+    }
+
+    fn range_capability(
+        max_chunk_span: u32,
+        min_granularity: u32,
+        supports_sparse_offsets: bool,
+        requires_alignment: bool,
+    ) -> RangeCapability {
+        RangeCapability {
+            max_chunk_span,
+            min_granularity,
+            supports_sparse_offsets,
+            requires_alignment,
+            supports_merkle_proof: false,
+        }
+    }
+
+    fn stream_budget(
+        max_in_flight: u16,
+        max_bytes_per_sec: u64,
+        burst_bytes: Option<u64>,
+    ) -> StreamBudget {
+        StreamBudget {
+            max_in_flight,
+            max_bytes_per_sec,
+            burst_bytes,
+        }
+    }
+
+    fn first_chunk_length(plan: &CarBuildPlan, context: &'static str) -> u32 {
+        plan.chunks
+            .first()
+            .map(|chunk| chunk.length)
+            .expect(context)
+    }
+
+    fn payload_response(payload: &Arc<Vec<u8>>, request: &FetchRequest) -> ChunkResponse {
+        let start = request.spec.offset as usize;
+        let end = start + request.spec.length as usize;
+        let bytes = payload[start..end].to_vec();
+        ChunkResponse::new(bytes)
     }
 
     fn record_max(counter: &AtomicUsize, value: usize) {
@@ -1521,11 +1550,7 @@ mod tests {
     #[test]
     fn provider_capacity_respects_stream_budget() {
         let mut metadata = ProviderMetadata::new();
-        metadata.stream_budget = Some(StreamBudget {
-            max_in_flight: 1,
-            max_bytes_per_sec: 1024,
-            burst_bytes: Some(1024),
-        });
+        metadata.stream_budget = Some(stream_budget(1, 1024, Some(1024)));
         let provider = FetchProvider::new("throttled")
             .with_max_concurrent_chunks(NonZeroUsize::new(4).unwrap())
             .with_metadata(metadata);
@@ -1537,30 +1562,15 @@ mod tests {
     fn orchestrator_errors_when_all_providers_incompatible() {
         let payload: Vec<u8> = (0..=255u8).cycle().take(8 * 1024).collect();
         let plan = plan_for_payload(&payload);
-        let chunk_len = plan
-            .chunks
-            .first()
-            .map(|chunk| chunk.length)
-            .expect("at least one chunk");
+        let chunk_len = first_chunk_length(&plan, "at least one chunk");
         assert!(chunk_len > 1, "chunk length must exceed 1 byte for test");
         let mut metadata = ProviderMetadata::new();
-        metadata.range_capability = Some(RangeCapability {
-            max_chunk_span: chunk_len - 1,
-            min_granularity: 1,
-            supports_sparse_offsets: false,
-            requires_alignment: false,
-            supports_merkle_proof: false,
-        });
+        metadata.range_capability = Some(range_capability(chunk_len - 1, 1, false, false));
         let providers = vec![FetchProvider::new("limited").with_metadata(metadata)];
         let shared_payload = Arc::new(payload.clone());
         let fetcher = move |req: FetchRequest| {
             let payload = Arc::clone(&shared_payload);
-            async move {
-                let start = req.spec.offset as usize;
-                let end = start + req.spec.length as usize;
-                let bytes = payload[start..end].to_vec();
-                Ok::<ChunkResponse, TestError>(ChunkResponse::new(bytes))
-            }
+            async move { Ok::<ChunkResponse, TestError>(payload_response(&payload, &req)) }
         };
 
         let result = block_on(fetch_plan_parallel(
@@ -1595,43 +1605,22 @@ mod tests {
     fn orchestrator_prefers_compatible_provider_when_mixed() {
         let payload: Vec<u8> = (0..=255u8).cycle().take(32 * 1024).collect();
         let plan = plan_for_payload(&payload);
-        let chunk_len = plan
-            .chunks
-            .first()
-            .map(|chunk| chunk.length)
-            .expect("plan has chunks");
+        let chunk_len = first_chunk_length(&plan, "plan has chunks");
         assert!(chunk_len > 1, "chunk length must exceed one byte");
 
         let mut limited_metadata = ProviderMetadata::new();
-        limited_metadata.range_capability = Some(RangeCapability {
-            max_chunk_span: chunk_len - 1,
-            min_granularity: 1,
-            supports_sparse_offsets: false,
-            requires_alignment: false,
-            supports_merkle_proof: false,
-        });
+        limited_metadata.range_capability = Some(range_capability(chunk_len - 1, 1, false, false));
         let limited = FetchProvider::new("limited").with_metadata(limited_metadata);
 
         let mut full_metadata = ProviderMetadata::new();
-        full_metadata.range_capability = Some(RangeCapability {
-            max_chunk_span: chunk_len * 2,
-            min_granularity: 1,
-            supports_sparse_offsets: true,
-            requires_alignment: false,
-            supports_merkle_proof: false,
-        });
+        full_metadata.range_capability = Some(range_capability(chunk_len * 2, 1, true, false));
         let compatible = FetchProvider::new("compatible").with_metadata(full_metadata);
 
         let providers = vec![limited, compatible];
         let shared_payload = Arc::new(payload.clone());
         let fetcher = move |req: FetchRequest| {
             let payload = Arc::clone(&shared_payload);
-            async move {
-                let start = req.spec.offset as usize;
-                let end = start + req.spec.length as usize;
-                let bytes = payload[start..end].to_vec();
-                Ok::<ChunkResponse, TestError>(ChunkResponse::new(bytes))
-            }
+            async move { Ok::<ChunkResponse, TestError>(payload_response(&payload, &req)) }
         };
 
         let outcome = block_on(fetch_plan_parallel(
@@ -1666,22 +1655,13 @@ mod tests {
         let plan = plan_for_payload(&payload);
 
         let mut metadata = ProviderMetadata::new();
-        metadata.stream_budget = Some(StreamBudget {
-            max_in_flight: 1,
-            max_bytes_per_sec: 1_000_000,
-            burst_bytes: Some(1_000_000),
-        });
+        metadata.stream_budget = Some(stream_budget(1, 1_000_000, Some(1_000_000)));
         let providers = vec![FetchProvider::new("fallback").with_metadata(metadata)];
 
         let shared_payload = Arc::new(payload.clone());
         let fetcher = move |req: FetchRequest| {
             let payload = Arc::clone(&shared_payload);
-            async move {
-                let start = req.spec.offset as usize;
-                let end = start + req.spec.length as usize;
-                let bytes = payload[start..end].to_vec();
-                Ok::<ChunkResponse, TestError>(ChunkResponse::new(bytes))
-            }
+            async move { Ok::<ChunkResponse, TestError>(payload_response(&payload, &req)) }
         };
 
         match block_on(fetch_plan_parallel(
@@ -1708,39 +1688,19 @@ mod tests {
     fn orchestrator_falls_back_when_stream_budget_rejects_primary() {
         let payload: Vec<u8> = (0..=255u8).cycle().take(32 * 1024).collect();
         let plan = plan_for_payload(&payload);
-        let chunk_len = plan
-            .chunks
-            .first()
-            .map(|chunk| chunk.length)
-            .expect("plan has chunks");
+        let chunk_len = first_chunk_length(&plan, "plan has chunks");
 
         let mut limited_metadata = ProviderMetadata::new();
-        limited_metadata.range_capability = Some(RangeCapability {
-            max_chunk_span: chunk_len,
-            min_granularity: 1,
-            supports_sparse_offsets: false,
-            requires_alignment: false,
-            supports_merkle_proof: false,
-        });
-        limited_metadata.stream_budget = Some(StreamBudget {
-            max_in_flight: 1,
-            max_bytes_per_sec: u64::from(chunk_len - 1),
-            burst_bytes: Some(u64::from(chunk_len - 1)),
-        });
+        limited_metadata.range_capability = Some(range_capability(chunk_len, 1, false, false));
+        limited_metadata.stream_budget = Some(stream_budget(
+            1,
+            u64::from(chunk_len - 1),
+            Some(u64::from(chunk_len - 1)),
+        ));
 
         let mut healthy_metadata = ProviderMetadata::new();
-        healthy_metadata.range_capability = Some(RangeCapability {
-            max_chunk_span: chunk_len * 2,
-            min_granularity: 1,
-            supports_sparse_offsets: true,
-            requires_alignment: false,
-            supports_merkle_proof: false,
-        });
-        healthy_metadata.stream_budget = Some(StreamBudget {
-            max_in_flight: 4,
-            max_bytes_per_sec: u64::from(chunk_len) * 8,
-            burst_bytes: None,
-        });
+        healthy_metadata.range_capability = Some(range_capability(chunk_len * 2, 1, true, false));
+        healthy_metadata.stream_budget = Some(stream_budget(4, u64::from(chunk_len) * 8, None));
 
         let providers = vec![
             FetchProvider::new("limited").with_metadata(limited_metadata),
@@ -1752,12 +1712,7 @@ mod tests {
         let shared_payload = Arc::new(payload.clone());
         let fetcher = move |req: FetchRequest| {
             let payload = Arc::clone(&shared_payload);
-            async move {
-                let start = req.spec.offset as usize;
-                let end = start + req.spec.length as usize;
-                let bytes = payload[start..end].to_vec();
-                Ok::<ChunkResponse, TestError>(ChunkResponse::new(bytes))
-            }
+            async move { Ok::<ChunkResponse, TestError>(payload_response(&payload, &req)) }
         };
 
         let outcome = block_on(fetch_plan_parallel(
@@ -1794,11 +1749,7 @@ mod tests {
     fn orchestrator_reports_length_alignment_mismatch() {
         let payload: Vec<u8> = (0u8..12u8).collect();
         let plan = plan_for_payload(&payload);
-        let chunk_len = plan
-            .chunks
-            .first()
-            .map(|chunk| chunk.length)
-            .expect("plan contains at least one chunk");
+        let chunk_len = first_chunk_length(&plan, "plan contains at least one chunk");
         assert!(
             chunk_len > 2,
             "chunk length {chunk_len} too small to trigger alignment mismatch"
@@ -1806,23 +1757,14 @@ mod tests {
         let required_alignment = chunk_len.saturating_sub(1).max(2);
 
         let mut metadata = ProviderMetadata::new();
-        metadata.range_capability = Some(RangeCapability {
-            max_chunk_span: chunk_len,
-            min_granularity: required_alignment,
-            supports_sparse_offsets: false,
-            requires_alignment: true,
-            supports_merkle_proof: false,
-        });
+        metadata.range_capability =
+            Some(range_capability(chunk_len, required_alignment, false, true));
 
         let providers = vec![FetchProvider::new("aligned").with_metadata(metadata)];
         let shared_payload = Arc::new(payload.clone());
         let fetcher = move |req: FetchRequest| {
             let payload = Arc::clone(&shared_payload);
-            async move {
-                let start = req.spec.offset as usize;
-                let end = start + req.spec.length as usize;
-                Ok::<ChunkResponse, TestError>(ChunkResponse::new(payload[start..end].to_vec()))
-            }
+            async move { Ok::<ChunkResponse, TestError>(payload_response(&payload, &req)) }
         };
 
         let result = block_on(fetch_plan_parallel(
@@ -1869,13 +1811,7 @@ mod tests {
         };
 
         let mut metadata = ProviderMetadata::new();
-        metadata.range_capability = Some(RangeCapability {
-            max_chunk_span: chunk_length,
-            min_granularity: 4,
-            supports_sparse_offsets: false,
-            requires_alignment: true,
-            supports_merkle_proof: false,
-        });
+        metadata.range_capability = Some(range_capability(chunk_length, 4, false, true));
 
         let provider = FetchProvider::new("offset").with_metadata(metadata);
         match provider_can_serve_chunk(&provider, &spec) {
@@ -1906,18 +1842,8 @@ mod tests {
             .expect("at least one chunk present");
 
         let mut metadata = ProviderMetadata::new();
-        metadata.range_capability = Some(RangeCapability {
-            max_chunk_span: max_chunk_len,
-            min_granularity: 1,
-            supports_sparse_offsets: false,
-            requires_alignment: false,
-            supports_merkle_proof: false,
-        });
-        metadata.stream_budget = Some(StreamBudget {
-            max_in_flight: 1,
-            max_bytes_per_sec: 512 * 1024,
-            burst_bytes: Some(512 * 1024),
-        });
+        metadata.range_capability = Some(range_capability(max_chunk_len, 1, false, false));
+        metadata.stream_budget = Some(stream_budget(1, 512 * 1024, Some(512 * 1024)));
 
         let provider = FetchProvider::new("throttled")
             .with_max_concurrent_chunks(NonZeroUsize::new(4).unwrap())
@@ -1998,11 +1924,7 @@ mod tests {
             providers,
             move |request: FetchRequest| {
                 let payload = Arc::clone(&shared_payload);
-                async move {
-                    let start = request.spec.offset as usize;
-                    let end = start + request.spec.length as usize;
-                    Ok::<ChunkResponse, TestError>(ChunkResponse::new(payload[start..end].to_vec()))
-                }
+                async move { Ok::<ChunkResponse, TestError>(payload_response(&payload, &request)) }
             },
             FetchOptions::default(),
         ))
@@ -2041,12 +1963,7 @@ mod tests {
         let shared_payload = Arc::new(payload.clone());
         let fetcher = move |req: FetchRequest| {
             let payload = Arc::clone(&shared_payload);
-            async move {
-                let start = req.spec.offset as usize;
-                let end = start + req.spec.length as usize;
-                let bytes = payload[start..end].to_vec();
-                Ok::<ChunkResponse, TestError>(ChunkResponse::new(bytes))
-            }
+            async move { Ok::<ChunkResponse, TestError>(payload_response(&payload, &req)) }
         };
 
         let outcome = block_on(fetch_plan_parallel(
@@ -2096,11 +2013,7 @@ mod tests {
         let shared_payload = Arc::new(payload.clone());
         let fetcher = move |req: FetchRequest| {
             let payload = Arc::clone(&shared_payload);
-            async move {
-                let start = req.spec.offset as usize;
-                let end = start + req.spec.length as usize;
-                Ok::<ChunkResponse, TestError>(ChunkResponse::new(payload[start..end].to_vec()))
-            }
+            async move { Ok::<ChunkResponse, TestError>(payload_response(&payload, &req)) }
         };
 
         let options = FetchOptions {
@@ -2143,10 +2056,7 @@ mod tests {
                 if req.provider.id().as_str() == "primary" {
                     Err::<ChunkResponse, TestError>(TestError("primary offline"))
                 } else {
-                    let start = req.spec.offset as usize;
-                    let end = start + req.spec.length as usize;
-                    let bytes = payload[start..end].to_vec();
-                    Ok::<ChunkResponse, TestError>(ChunkResponse::new(bytes))
+                    Ok::<ChunkResponse, TestError>(payload_response(&payload, &req))
                 }
             }
         };
@@ -2223,32 +2133,29 @@ mod tests {
         let deliveries = Arc::new(Mutex::new(Vec::new()));
         let deliveries_for_observer = Arc::clone(&deliveries);
 
-        let outcome = block_on(fetch_plan_parallel_with_observer(
-            &plan,
-            vec![FetchProvider::new("alpha")],
-            {
-                let payload = Arc::clone(&shared_payload);
-                move |request: FetchRequest| {
-                    let payload = Arc::clone(&payload);
-                    async move {
-                        let start = request.spec.offset as usize;
-                        let end = start + request.spec.length as usize;
-                        Ok::<ChunkResponse, TestError>(ChunkResponse::new(
-                            payload[start..end].to_vec(),
-                        ))
+        let outcome =
+            block_on(fetch_plan_parallel_with_observer(
+                &plan,
+                vec![FetchProvider::new("alpha")],
+                {
+                    let payload = Arc::clone(&shared_payload);
+                    move |request: FetchRequest| {
+                        let payload = Arc::clone(&payload);
+                        async move {
+                            Ok::<ChunkResponse, TestError>(payload_response(&payload, &request))
+                        }
                     }
-                }
-            },
-            FetchOptions::default(),
-            move |delivery: ChunkDelivery<'_>| {
-                deliveries_for_observer
-                    .lock()
-                    .expect("lock deliveries")
-                    .push(delivery.chunk_index);
-                Ok(())
-            },
-        ))
-        .expect("fetch succeeds");
+                },
+                FetchOptions::default(),
+                move |delivery: ChunkDelivery<'_>| {
+                    deliveries_for_observer
+                        .lock()
+                        .expect("lock deliveries")
+                        .push(delivery.chunk_index);
+                    Ok(())
+                },
+            ))
+            .expect("fetch succeeds");
 
         let expected: Vec<usize> = (0..outcome.chunks.len()).collect();
         let observed = deliveries.lock().expect("lock deliveries").clone();
@@ -2262,31 +2169,28 @@ mod tests {
         assert!(plan.chunks.len() > 1, "expected multiple chunks");
         let shared_payload = Arc::new(payload.clone());
 
-        let error = block_on(fetch_plan_parallel_with_observer(
-            &plan,
-            vec![FetchProvider::new("alpha")],
-            {
-                let payload = Arc::clone(&shared_payload);
-                move |request: FetchRequest| {
-                    let payload = Arc::clone(&payload);
-                    async move {
-                        let start = request.spec.offset as usize;
-                        let end = start + request.spec.length as usize;
-                        Ok::<ChunkResponse, TestError>(ChunkResponse::new(
-                            payload[start..end].to_vec(),
-                        ))
+        let error =
+            block_on(fetch_plan_parallel_with_observer(
+                &plan,
+                vec![FetchProvider::new("alpha")],
+                {
+                    let payload = Arc::clone(&shared_payload);
+                    move |request: FetchRequest| {
+                        let payload = Arc::clone(&payload);
+                        async move {
+                            Ok::<ChunkResponse, TestError>(payload_response(&payload, &request))
+                        }
                     }
-                }
-            },
-            FetchOptions::default(),
-            |delivery: ChunkDelivery<'_>| {
-                if delivery.chunk_index == 1 {
-                    return Err(ObserverError::new("observer failure"));
-                }
-                Ok(())
-            },
-        ))
-        .expect_err("observer error should propagate");
+                },
+                FetchOptions::default(),
+                |delivery: ChunkDelivery<'_>| {
+                    if delivery.chunk_index == 1 {
+                        return Err(ObserverError::new("observer failure"));
+                    }
+                    Ok(())
+                },
+            ))
+            .expect_err("observer error should propagate");
 
         match error {
             MultiSourceError::ObserverFailed {

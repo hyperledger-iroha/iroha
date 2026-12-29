@@ -54,6 +54,12 @@ fn can_burn_asset_definition(
     .into()
 }
 
+fn compile_contract(source: &str, context: &str) -> Vec<u8> {
+    ivm::KotodamaCompiler::new()
+        .compile_source(source)
+        .unwrap_or_else(|error| panic!("{context}: {error:?}"))
+}
+
 fn contract_call_noop_program() -> Vec<u8> {
     let src = r#"
 seiyaku ContractCallNoopTest {
@@ -61,143 +67,130 @@ seiyaku ContractCallNoopTest {
   kotoage fn main() authorize("CanEnactGovernance") {}
 }
 "#;
-    ivm::KotodamaCompiler::new()
-        .compile_source(src)
-        .expect("compile contract call no-op test program")
+    compile_contract(src, "compile contract call no-op test program")
 }
 
 fn contract_call_dispatch_program() -> Vec<u8> {
-    let src = format!(
-        r#"
-seiyaku ContractCallDispatchTest {{
+    let src = r#"
+seiyaku ContractCallDispatchTest {
 
   state int call_amount;
   state AssetDefinitionId call_asset;
 
-  hajimari(AssetDefinitionId asset_definition_id) {{
+  hajimari(AssetDefinitionId asset_definition_id) {
     call_amount = 0;
     call_asset = asset_definition_id;
-  }}
+  }
 
-  kotoage fn credit_by_payload(int amount) authorize("CanEnactGovernance") {{
+  kotoage fn credit_by_payload(int amount) authorize("CanEnactGovernance") {
     call_amount = amount;
-  }}
+  }
 
-  kotoage fn record_asset_by_payload(AssetDefinitionId asset_definition_id) authorize("CanEnactGovernance") {{
+  kotoage fn record_asset_by_payload(AssetDefinitionId asset_definition_id) authorize("CanEnactGovernance") {
     call_asset = asset_definition_id;
-  }}
+  }
 
-  view fn call_state() -> (int, AssetDefinitionId) {{
+  view fn call_state() -> (int, AssetDefinitionId) {
     return (call_amount, call_asset);
-  }}
-}}
-"#
-    );
-    ivm::KotodamaCompiler::new()
-        .compile_source(&src)
-        .expect("compile contract call dispatch test program")
+  }
+}
+"#;
+    compile_contract(&src, "compile contract call dispatch test program")
 }
 
 fn contract_call_declared_state_program() -> Vec<u8> {
-    let src = format!(
-        r#"
-seiyaku ContractCallDeclaredStateTest {{
+    let src = r#"
+seiyaku ContractCallDeclaredStateTest {
 
   state int CallAmount;
   state AssetDefinitionId CallAsset;
 
-  hajimari(AssetDefinitionId asset_definition_id) {{
+  hajimari(AssetDefinitionId asset_definition_id) {
     CallAmount = 0;
     CallAsset = asset_definition_id;
-  }}
+  }
 
-  kotoage fn credit_by_payload(int amount) authorize("CanEnactGovernance") {{
+  kotoage fn credit_by_payload(int amount) authorize("CanEnactGovernance") {
     CallAmount = amount;
-  }}
+  }
 
-  kotoage fn record_asset_by_payload(AssetDefinitionId asset_definition_id) authorize("CanEnactGovernance") {{
+  kotoage fn record_asset_by_payload(AssetDefinitionId asset_definition_id) authorize("CanEnactGovernance") {
     CallAsset = asset_definition_id;
-  }}
+  }
 
-  view fn declared_state() -> (int, AssetDefinitionId) {{
+  view fn declared_state() -> (int, AssetDefinitionId) {
     return (CallAmount, CallAsset);
-  }}
-}}
-"#
-    );
-    ivm::KotodamaCompiler::new()
-        .compile_source(&src)
-        .expect("compile contract call declared state test program")
+  }
+}
+"#;
+    compile_contract(&src, "compile contract call declared state test program")
 }
 
 fn contract_call_declared_state_with_isi_program() -> Vec<u8> {
-    let src = format!(
-        r#"
-seiyaku ContractCallDeclaredStateWithIsiTest {{
+    let src = r#"
+seiyaku ContractCallDeclaredStateWithIsiTest {
 
   state int CallAmount;
 
-  hajimari() {{
+  hajimari() {
     CallAmount = 0;
-  }}
+  }
 
-  kotoage fn write_with_isi(int amount) authorize("CanEnactGovernance") {{
-    ledger::account::set_detail(account: context::authority(), key: Name::parse("cursor"), value: Json::parse("{{\"phase\":\"write_with_isi\"}}"));
+  kotoage fn write_with_isi(int amount) authorize("CanEnactGovernance") {
+    ledger::account::set_detail(account: context::authority(), key: Name::parse("cursor"), value: Json::parse("{\"phase\":\"write_with_isi\"}"));
     CallAmount = amount;
-  }}
+  }
 
-  view fn declared_state() -> int {{
+  view fn declared_state() -> int {
     return CallAmount;
-  }}
-}}
-"#
-    );
-    ivm::KotodamaCompiler::new()
-        .compile_source(&src)
-        .expect("compile contract call declared state with isi test program")
+  }
+}
+"#;
+    compile_contract(
+        &src,
+        "compile contract call declared state with isi test program",
+    )
 }
 
 fn contract_call_declared_state_with_mint_program() -> Vec<u8> {
-    let src = format!(
-        r#"
-seiyaku ContractCallDeclaredStateWithMintTest {{
+    let src = r#"
+seiyaku ContractCallDeclaredStateWithMintTest {
 
   state int CallAmount;
 
-  hajimari() {{
+  hajimari() {
     CallAmount = 0;
-  }}
+  }
 
   kotoage fn write_with_mint(int amount,
                            AccountId user,
-                           AssetDefinitionId asset_definition_id) authorize("CanEnactGovernance") {{
+                           AssetDefinitionId asset_definition_id) authorize("CanEnactGovernance") {
     ledger::asset::mint(account: user, asset_definition: asset_definition_id, amount: 1);
     CallAmount = amount;
-  }}
+  }
 
-  view fn declared_state() -> int {{
+  view fn declared_state() -> int {
     return CallAmount;
-  }}
-}}
-"#
-    );
-    ivm::KotodamaCompiler::new()
-        .compile_source(&src)
-        .expect("compile contract call declared state with mint test program")
+  }
+}
+"#;
+    compile_contract(
+        &src,
+        "compile contract call declared state with mint test program",
+    )
 }
 
 fn contract_call_n3x_like_program() -> Vec<u8> {
-    let src = format!(
-        r#"
-seiyaku ContractCallN3xLikeTest {{
+    let src = r#"
+seiyaku ContractCallN3xLikeTest {
 
-  error enum HubError {{
+  error enum HubError {
     NotInitialized = 1,
     EmptyHub = 2,
     InvalidAmount = 3,
     InsufficientSupply = 4,
     ZeroRedemption = 5
-  }}
+  }
 
   state int HubInitialized;
   state quantity BasketUsdt;
@@ -205,27 +198,27 @@ seiyaku ContractCallN3xLikeTest {{
   state quantity BasketKusd;
   state quantity TotalN3x;
 
-  fn init_impl() {{
+  fn init_impl() {
     HubInitialized = 1;
     BasketUsdt = 0;
     BasketUsdc = 0;
     BasketKusd = 0;
     TotalN3x = 0;
-  }}
+  }
 
-  hajimari() {{
+  hajimari() {
     init_impl();
-  }}
+  }
 
-  kotoage fn init_hub() authorize("CanEnactGovernance") {{
+  kotoage fn init_hub() authorize("CanEnactGovernance") {
     init_impl();
-  }}
+  }
 
   fn deposit_impl(AccountId user,
                   AssetDefinitionId asset,
                   quantity usdt_in,
                   quantity usdc_in,
-                  quantity kusd_in) {{
+                  quantity kusd_in) {
     require(HubInitialized == 1, HubError::NotInitialized);
     let minted = usdt_in + usdc_in + kusd_in;
     ledger::asset::mint(account: user, asset_definition: asset, amount: minted);
@@ -233,13 +226,13 @@ seiyaku ContractCallN3xLikeTest {{
     BasketUsdc = BasketUsdc + usdc_in;
     BasketKusd = BasketKusd + kusd_in;
     TotalN3x = TotalN3x + minted;
-  }}
+  }
 
   kotoage fn deposit_like(AccountId user,
                         AssetDefinitionId asset_definition_id,
                         quantity usdt_in,
                         quantity usdc_in,
-                        quantity kusd_in) authorize("CanEnactGovernance") {{
+                        quantity kusd_in) authorize("CanEnactGovernance") {
     deposit_impl(
       user: user,
       asset: asset_definition_id,
@@ -247,11 +240,11 @@ seiyaku ContractCallN3xLikeTest {{
       usdc_in: usdc_in,
       kusd_in: kusd_in
     );
-  }}
+  }
 
   kotoage fn burn_like(AccountId user,
                      AssetDefinitionId asset_definition_id,
-                     quantity n3x_amount) authorize("CanEnactGovernance") {{
+                     quantity n3x_amount) authorize("CanEnactGovernance") {
     let total = TotalN3x;
     require(total > 0, HubError::EmptyHub);
     require(n3x_amount > 0, HubError::InvalidAmount);
@@ -267,17 +260,14 @@ seiyaku ContractCallN3xLikeTest {{
     BasketUsdc = BasketUsdc - usdc_out;
     BasketKusd = BasketKusd - kusd_out;
     TotalN3x = total - n3x_amount;
-  }}
+  }
 
-  view fn state_snapshot() -> (int, quantity, quantity, quantity, quantity) {{
+  view fn state_snapshot() -> (int, quantity, quantity, quantity, quantity) {
     return (HubInitialized, BasketUsdt, BasketUsdc, BasketKusd, TotalN3x);
-  }}
-}}
-"#
-    );
-    ivm::KotodamaCompiler::new()
-        .compile_source(&src)
-        .expect("compile contract call n3x-like test program")
+  }
+}
+"#;
+    compile_contract(&src, "compile contract call n3x-like test program")
 }
 
 fn contract_view_trap_program_with_source_path(source_path: &str) -> Vec<u8> {
@@ -337,9 +327,7 @@ seiyaku ContractViewBytesTest {
   }
 }
 "#;
-    ivm::KotodamaCompiler::new()
-        .compile_source(src)
-        .expect("compile contract view bytes test program")
+    compile_contract(src, "compile contract view bytes test program")
 }
 
 fn contract_view_account_id_program() -> Vec<u8> {
@@ -373,9 +361,7 @@ seiyaku ContractViewAccountIdTest {
   }
 }
 "#;
-    ivm::KotodamaCompiler::new()
-        .compile_source(src)
-        .expect("compile contract view AccountId test program")
+    compile_contract(src, "compile contract view AccountId test program")
 }
 
 fn contract_call_configure_account_map_program() -> Vec<u8> {
@@ -433,14 +419,14 @@ seiyaku ContractCallConfigureAccountMapTest {
   }
 }
 "#;
-    ivm::KotodamaCompiler::new()
-        .compile_source(src)
-        .expect("compile contract call configure account-map test program")
+    compile_contract(
+        src,
+        "compile contract call configure account-map test program",
+    )
 }
 
 fn contract_test_app(
     state: Arc<State>,
-    _kura: Arc<Kura>,
     queue: Arc<Queue>,
     chain_id: iroha_data_model::ChainId,
     telemetry: iroha_torii::MaybeTelemetry,
@@ -483,193 +469,354 @@ fn contract_test_app(
         )
 }
 
-async fn run_contract_view(
-    app: &Router,
-    authority: &iroha_data_model::account::AccountId,
-    contract_address: &str,
-    entrypoint: &str,
-    payload: Option<&norito::json::Value>,
-) -> json::Value {
-    let (status, body) =
-        run_contract_view_response(app, authority, contract_address, entrypoint, payload).await;
-    assert_eq!(status, http::StatusCode::OK, "{body:?}");
-    body
+fn contract_tests_enabled() -> bool {
+    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() == Some("1") {
+        return true;
+    }
+    eprintln!("Skipping: contract call integration test gated. Set IROHA_RUN_IGNORED=1 to run.");
+    false
 }
 
-async fn run_contract_view_response(
-    app: &Router,
-    authority: &iroha_data_model::account::AccountId,
-    contract_address: &str,
-    entrypoint: &str,
-    payload: Option<&norito::json::Value>,
-) -> (http::StatusCode, json::Value) {
-    let body = iroha_torii::test_utils::contract_view_request_json(
-        authority,
-        contract_address,
-        iroha_torii::test_utils::ContractViewOptions {
-            entrypoint,
-            payload,
-            gas_limit: 1_500_000,
-        },
-    );
-    let req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/view")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(body))
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    (
-        status,
-        json::from_slice(&bytes).expect("decode contract view response"),
-    )
+struct ContractTest {
+    creds: iroha_torii::test_utils::AuthorityCreds,
+    state: Arc<State>,
+    queue: Arc<Queue>,
+    chain_id: iroha_data_model::ChainId,
+    app: Router,
 }
 
-async fn run_contract_hajimari_and_apply(
-    app: &Router,
-    state: &Arc<State>,
-    queue: &Arc<Queue>,
-    chain_id: &iroha_data_model::ChainId,
-    creds: &iroha_torii::test_utils::AuthorityCreds,
-    contract_address: &str,
-    payload: Option<&json::Value>,
-    block_height: u64,
-) {
-    let body = iroha_torii::test_utils::contract_call_request_json(
-        &creds.account,
-        &creds.private_key,
-        contract_address,
-        iroha_torii::test_utils::ContractCallOptions {
-            entrypoint: "hajimari",
-            payload,
-            gas_limit: 1_500_000,
-        },
-    );
-    let req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/call")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(body))
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let response_body = resp.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(
-        status,
-        http::StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&response_body)
-    );
-    let applied =
-        iroha_torii::test_utils::apply_queued_in_one_block(state, queue, chain_id, block_height);
-    assert_eq!(applied, 1, "hajimari transaction must apply exactly once");
+impl ContractTest {
+    fn new() -> Self {
+        let creds = iroha_torii::test_utils::random_authority();
+        let world = iroha_torii::test_utils::world_with_authority(&creds.account);
+        let kura = Kura::blank_kura_for_testing();
+        let query = LiveQueryStore::start_test();
+        let state = Arc::new(State::new_for_testing(world, kura.clone(), query));
+        iroha_torii::test_utils::grant_contract_operator_permissions(&state, &creds.account);
+        let events: iroha_core::EventsSender = tokio::sync::broadcast::channel(8).0;
+        let queue = Arc::new(Queue::from_config(
+            iroha_config::parameters::actual::Queue::default(),
+            events,
+        ));
+        let chain_id: iroha_data_model::ChainId = "chain".parse().unwrap();
+        #[cfg(feature = "telemetry")]
+        let telemetry = iroha_torii::MaybeTelemetry::for_tests();
+        #[cfg(not(feature = "telemetry"))]
+        let telemetry = iroha_torii::MaybeTelemetry::disabled();
+        let app = contract_test_app(state.clone(), queue.clone(), chain_id.clone(), telemetry);
+        Self {
+            creds,
+            state,
+            queue,
+            chain_id,
+            app,
+        }
+    }
+
+    fn deploy(
+        &self,
+        artifact: &[u8],
+        permissions: Vec<iroha_data_model::permission::Permission>,
+    ) -> (
+        iroha_data_model::smart_contract::ContractAddress,
+        String,
+        String,
+    ) {
+        let deployment =
+            iroha_torii::test_utils::enqueue_locally_signed_contract_deployment_with_subject_permissions(
+                &self.state,
+                &self.queue,
+                &self.chain_id,
+                &self.creds.account,
+                &self.creds.private_key,
+                artifact,
+                permissions,
+            );
+        self.apply_one(1);
+        deployment
+    }
+
+    fn register_numeric_asset(&self, name: &str) -> AssetDefinitionId {
+        let asset_definition_id = AssetDefinitionId::new(
+            DomainId::try_new("wonderland", "universal").expect("domain id"),
+            name.parse().expect("asset definition name"),
+        );
+        let mut block = self.state.block(iroha_data_model::block::BlockHeader::new(
+            NonZeroU64::new(1).expect("height > 0"),
+            None,
+            None,
+            None,
+            0,
+            0,
+        ));
+        let mut transaction = block.transaction();
+        iroha_data_model::prelude::Register::asset_definition(
+            iroha_data_model::asset::AssetDefinition::numeric(asset_definition_id.clone())
+                .with_name(asset_definition_id.name().to_string()),
+        )
+        .execute(&self.creds.account, &mut transaction)
+        .expect("register asset definition");
+        transaction.apply();
+        block.commit().expect("commit seeded asset definition");
+        asset_definition_id
+    }
+
+    fn apply_one(&self, block_height: u64) {
+        let applied = iroha_torii::test_utils::apply_queued_in_one_block(
+            &self.state,
+            &self.queue,
+            &self.chain_id,
+            block_height,
+        );
+        assert_eq!(applied, 1, "transaction must apply exactly once");
+    }
+
+    async fn post_json(&self, path: &str, body: String) -> http::Response<axum::body::Body> {
+        let request = http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        self.app.clone().oneshot(request).await.unwrap()
+    }
+
+    fn call_request_json(
+        &self,
+        contract_address: &str,
+        entrypoint: &str,
+        payload: Option<&json::Value>,
+        gas_limit: u64,
+        transaction_ttl_ms: Option<u64>,
+        detached_signature: Option<(u64, &Signature)>,
+    ) -> String {
+        let mut entries = vec![
+            iroha_torii::json_entry("authority", self.creds.account.clone()),
+            iroha_torii::json_entry("contract_address", contract_address),
+            iroha_torii::json_entry("entrypoint", entrypoint),
+        ];
+        if let Some((creation_time_ms, signature)) = detached_signature {
+            entries.extend([
+                iroha_torii::json_entry(
+                    "public_key_hex",
+                    hex::encode_upper(
+                        iroha_crypto::PublicKey::from(self.creds.private_key.0.clone())
+                            .to_bytes()
+                            .1,
+                    ),
+                ),
+                iroha_torii::json_entry(
+                    "signature_b64",
+                    base64::engine::general_purpose::STANDARD.encode(signature.payload()),
+                ),
+                iroha_torii::json_entry("creation_time_ms", creation_time_ms),
+            ]);
+        }
+        if let Some(transaction_ttl_ms) = transaction_ttl_ms {
+            entries.push(iroha_torii::json_entry(
+                "transaction_ttl_ms",
+                transaction_ttl_ms,
+            ));
+        }
+        if let Some(payload) = payload {
+            entries.push(iroha_torii::json_entry("payload", payload.clone()));
+        }
+        entries.push(iroha_torii::json_entry(
+            "fee_payment",
+            FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(gas_limit)),
+        ));
+        json::to_json(&iroha_torii::json_object(entries)).expect("serialize contract call request")
+    }
+
+    async fn call_with_ttl(
+        &self,
+        contract_address: &str,
+        entrypoint: &str,
+        payload: Option<&json::Value>,
+        gas_limit: u64,
+        transaction_ttl_ms: Option<u64>,
+    ) -> http::Response<axum::body::Body> {
+        let draft = self
+            .post_json(
+                "/v1/contracts/call",
+                self.call_request_json(
+                    contract_address,
+                    entrypoint,
+                    payload,
+                    gas_limit,
+                    transaction_ttl_ms,
+                    None,
+                ),
+            )
+            .await;
+        if !draft.status().is_success() {
+            return draft;
+        }
+
+        let draft_bytes = draft.into_body().collect().await.unwrap().to_bytes();
+        let draft_json: json::Value = json::from_slice(&draft_bytes).expect("decode call draft");
+        let signing_message = base64::engine::general_purpose::STANDARD
+            .decode(
+                draft_json
+                    .get("signing_message_b64")
+                    .and_then(json::Value::as_str)
+                    .expect("call draft signing message"),
+            )
+            .expect("decode call draft signing message");
+        let creation_time_ms = draft_json
+            .get("creation_time_ms")
+            .and_then(json::Value::as_u64)
+            .expect("call draft creation time");
+        let signature = Signature::try_new(&self.creds.private_key.0, &signing_message)
+            .expect("sign contract call draft");
+        self.post_json(
+            "/v1/contracts/call",
+            self.call_request_json(
+                contract_address,
+                entrypoint,
+                payload,
+                gas_limit,
+                transaction_ttl_ms,
+                Some((creation_time_ms, &signature)),
+            ),
+        )
+        .await
+    }
+
+    async fn call(
+        &self,
+        contract_address: &str,
+        entrypoint: &str,
+        payload: Option<&json::Value>,
+        gas_limit: u64,
+    ) -> http::Response<axum::body::Body> {
+        self.call_with_ttl(contract_address, entrypoint, payload, gas_limit, None)
+            .await
+    }
+
+    async fn call_and_apply(
+        &self,
+        contract_address: &str,
+        entrypoint: &str,
+        payload: Option<&json::Value>,
+        gas_limit: u64,
+        block_height: u64,
+    ) {
+        let response = self
+            .call(contract_address, entrypoint, payload, gas_limit)
+            .await;
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            status,
+            http::StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        self.apply_one(block_height);
+    }
+
+    async fn view(
+        &self,
+        contract_address: &str,
+        entrypoint: &str,
+        payload: Option<&json::Value>,
+    ) -> json::Value {
+        let (status, body) = self
+            .view_response(contract_address, entrypoint, payload, 1_500_000)
+            .await;
+        assert_eq!(status, http::StatusCode::OK, "{body:?}");
+        body
+    }
+
+    async fn view_response(
+        &self,
+        contract_address: &str,
+        entrypoint: &str,
+        payload: Option<&json::Value>,
+        gas_limit: u64,
+    ) -> (http::StatusCode, json::Value) {
+        let body = iroha_torii::test_utils::contract_view_request_json(
+            &self.creds.account,
+            contract_address,
+            iroha_torii::test_utils::ContractViewOptions {
+                entrypoint,
+                payload,
+                gas_limit,
+            },
+        );
+        let response = self.post_json("/v1/contracts/view", body).await;
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            json::from_slice(&bytes).expect("decode contract view response"),
+        )
+    }
+
+    async fn initialize_n3x_and_deposit(
+        &self,
+        contract_address: &str,
+        asset_definition_id: &AssetDefinitionId,
+    ) {
+        self.call_and_apply(contract_address, "hajimari", None, 1_500_000, 2)
+            .await;
+        self.call_and_apply(contract_address, "init_hub", None, 10_000, 3)
+            .await;
+        let deposit = iroha_torii::json_object(vec![
+            iroha_torii::json_entry("user", self.creds.account.clone()),
+            iroha_torii::json_entry("asset_definition_id", asset_definition_id.to_string()),
+            iroha_torii::json_entry("usdt_in", "1"),
+            iroha_torii::json_entry("usdc_in", "2"),
+            iroha_torii::json_entry("kusd_in", "3"),
+        ]);
+        self.call_and_apply(
+            contract_address,
+            "deposit_like",
+            Some(&deposit),
+            1_500_000,
+            4,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
 async fn contracts_call_enqueues_transaction() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!(
-            "Skipping: contract call integration test gated. Set IROHA_RUN_IGNORED=1 to run."
-        );
+    if !contract_tests_enabled() {
         return;
     }
 
-    let creds = iroha_torii::test_utils::random_authority();
-    let world = iroha_torii::test_utils::world_with_authority(&creds.account);
-
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = Arc::new(State::new_for_testing(world, kura.clone(), query));
-    iroha_torii::test_utils::grant_contract_operator_permissions(&state, &creds.account);
-    let events: iroha_core::EventsSender = tokio::sync::broadcast::channel(8).0;
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let queue = Arc::new(Queue::from_config(queue_cfg, events));
-    let chain_id: iroha_data_model::ChainId = "chain".parse().unwrap();
-    #[cfg(feature = "telemetry")]
-    let telemetry = iroha_torii::MaybeTelemetry::for_tests();
-    #[cfg(not(feature = "telemetry"))]
-    let telemetry = iroha_torii::MaybeTelemetry::disabled();
-
-    let app = contract_test_app(
-        state.clone(),
-        kura.clone(),
-        queue.clone(),
-        chain_id.clone(),
-        telemetry.clone(),
-    );
+    let test = ContractTest::new();
+    let creds = &test.creds;
 
     let program = contract_call_noop_program();
-    let (contract_address, code_hash_hex, abi_hash_hex) =
-        iroha_torii::test_utils::enqueue_locally_signed_contract_deployment(
-            &state,
-            &queue,
-            &chain_id,
-            &creds.account,
-            &creds.private_key,
-            &program,
-        );
+    let (contract_address, code_hash_hex, abi_hash_hex) = test.deploy(&program, Vec::new());
     let contract_address = contract_address.to_string();
-
-    let applied_deploy =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 1);
-    assert_eq!(applied_deploy, 1);
 
     let missing_limit_payload = iroha_torii::json_object(vec![
         iroha_torii::json_entry("authority", creds.account.clone()),
-        iroha_torii::json_entry("private_key", creds.private_key.to_string()),
         iroha_torii::json_entry("contract_address", contract_address.as_str()),
     ]);
     let missing_limit_body = json::to_json(&missing_limit_payload).expect("serialize call request");
-    let missing_limit_req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/call")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(missing_limit_body))
-        .unwrap();
-    let missing_limit_resp = app.clone().oneshot(missing_limit_req).await.unwrap();
+    let missing_limit_resp = test
+        .post_json("/v1/contracts/call", missing_limit_body)
+        .await;
     assert_eq!(missing_limit_resp.status(), http::StatusCode::BAD_REQUEST);
 
-    let zero_limit_body = iroha_torii::test_utils::contract_call_request_json(
-        &creds.account,
-        &creds.private_key,
-        contract_address.as_str(),
-        iroha_torii::test_utils::ContractCallOptions {
-            entrypoint: "main",
-            payload: None,
-            gas_limit: 0,
-        },
-    );
-    let zero_limit_req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/call")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(zero_limit_body))
-        .unwrap();
-    let zero_limit_resp = app.clone().oneshot(zero_limit_req).await.unwrap();
+    let zero_limit_resp = test.call(contract_address.as_str(), "main", None, 0).await;
     assert_eq!(zero_limit_resp.status(), http::StatusCode::BAD_REQUEST);
 
     let transaction_ttl_ms = 900_000_u64;
-    let call_payload = iroha_torii::json_object(vec![
-        iroha_torii::json_entry("authority", creds.account.clone()),
-        iroha_torii::json_entry("private_key", creds.private_key.to_string()),
-        iroha_torii::json_entry("contract_address", contract_address.as_str()),
-        iroha_torii::json_entry("entrypoint", "main"),
-        iroha_torii::json_entry("transaction_ttl_ms", transaction_ttl_ms),
-        iroha_torii::json_entry(
-            "fee_payment",
-            FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(5_000)),
-        ),
-    ]);
-    let call_body = json::to_json(&call_payload).expect("serialize call request");
-    let call_req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/call")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(call_body))
-        .unwrap();
-    let call_resp = app.clone().oneshot(call_req).await.unwrap();
+    let call_resp = test
+        .call_with_ttl(
+            contract_address.as_str(),
+            "main",
+            None,
+            5_000,
+            Some(transaction_ttl_ms),
+        )
+        .await;
     assert_eq!(call_resp.status(), http::StatusCode::OK);
     let call_bytes = call_resp.into_body().collect().await.unwrap().to_bytes();
     let call_json: json::Value = json::from_slice(&call_bytes).unwrap();
@@ -769,28 +916,17 @@ async fn contracts_call_enqueues_transaction() {
     assert!(!call_receipt.contains_key("private_key"));
     assert!(!call_receipt.contains_key("payload"));
 
-    let applied_call =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 2);
-    assert_eq!(applied_call, 1);
+    test.apply_one(2);
 
-    let draft_body = iroha_torii::json_object(vec![
-        iroha_torii::json_entry("authority", creds.account.clone()),
-        iroha_torii::json_entry("contract_address", contract_address.as_str()),
-        iroha_torii::json_entry("entrypoint", "main"),
-        iroha_torii::json_entry("transaction_ttl_ms", transaction_ttl_ms),
-        iroha_torii::json_entry(
-            "fee_payment",
-            FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(5_000)),
-        ),
-    ]);
-    let draft_body = json::to_json(&draft_body).expect("serialize draft call request");
-    let draft_req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/call")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(draft_body))
-        .unwrap();
-    let draft_resp = app.clone().oneshot(draft_req).await.unwrap();
+    let draft_body = test.call_request_json(
+        contract_address.as_str(),
+        "main",
+        None,
+        5_000,
+        Some(transaction_ttl_ms),
+        None,
+    );
+    let draft_resp = test.post_json("/v1/contracts/call", draft_body).await;
     assert_eq!(draft_resp.status(), http::StatusCode::OK);
     let draft_bytes = draft_resp.into_body().collect().await.unwrap().to_bytes();
     let draft_json: json::Value = json::from_slice(&draft_bytes).unwrap();
@@ -806,7 +942,7 @@ async fn contracts_call_enqueues_transaction() {
             .get("signed_transaction_b64")
             .and_then(json::Value::as_str)
             .is_some(),
-        "expected contract call draft scaffold when private_key is omitted"
+        "expected contract call draft scaffold when detached signature is omitted"
     );
     assert_eq!(
         draft_json
@@ -867,38 +1003,17 @@ async fn contracts_call_enqueues_transaction() {
         .expect("decode signing message");
     let detached_signature =
         Signature::try_new(&creds.private_key.0, &signing_message).expect("sign detached call");
-    let detached_submit_body = iroha_torii::json_object(vec![
-        iroha_torii::json_entry("authority", creds.account.clone()),
-        iroha_torii::json_entry(
-            "public_key_hex",
-            hex::encode_upper(
-                iroha_crypto::PublicKey::from(creds.private_key.0.clone())
-                    .to_bytes()
-                    .1,
-            ),
-        ),
-        iroha_torii::json_entry(
-            "signature_b64",
-            base64::engine::general_purpose::STANDARD.encode(detached_signature.payload()),
-        ),
-        iroha_torii::json_entry("contract_address", contract_address.as_str()),
-        iroha_torii::json_entry("entrypoint", "main"),
-        iroha_torii::json_entry("creation_time_ms", creation_time_ms),
-        iroha_torii::json_entry("transaction_ttl_ms", transaction_ttl_ms),
-        iroha_torii::json_entry(
-            "fee_payment",
-            FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(5_000)),
-        ),
-    ]);
-    let detached_submit_body =
-        json::to_json(&detached_submit_body).expect("serialize detached submit request");
-    let detached_submit_req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/call")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(detached_submit_body))
-        .unwrap();
-    let detached_submit_resp = app.clone().oneshot(detached_submit_req).await.unwrap();
+    let detached_submit_body = test.call_request_json(
+        contract_address.as_str(),
+        "main",
+        None,
+        5_000,
+        Some(transaction_ttl_ms),
+        Some((creation_time_ms, &detached_signature)),
+    );
+    let detached_submit_resp = test
+        .post_json("/v1/contracts/call", detached_submit_body)
+        .await;
     assert_eq!(detached_submit_resp.status(), http::StatusCode::OK);
     let detached_submit_bytes = detached_submit_resp
         .into_body()
@@ -954,80 +1069,26 @@ async fn contracts_call_enqueues_transaction() {
                 .is_some_and(json::Value::is_null)
     );
 
-    let applied_detached_submit =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 3);
-    assert_eq!(applied_detached_submit, 1);
+    test.apply_one(3);
 }
 
 #[tokio::test]
 async fn contracts_view_omits_unverified_source_path_from_vm_diagnostic() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!(
-            "Skipping: contract call integration test gated. Set IROHA_RUN_IGNORED=1 to run."
-        );
+    if !contract_tests_enabled() {
         return;
     }
 
-    let creds = iroha_torii::test_utils::random_authority();
-    let world = iroha_torii::test_utils::world_with_authority(&creds.account);
-
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = Arc::new(State::new_for_testing(world, kura.clone(), query));
-    iroha_torii::test_utils::grant_contract_operator_permissions(&state, &creds.account);
-    let events: iroha_core::EventsSender = tokio::sync::broadcast::channel(8).0;
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let queue = Arc::new(Queue::from_config(queue_cfg, events));
-    let chain_id: iroha_data_model::ChainId = "chain".parse().unwrap();
-    #[cfg(feature = "telemetry")]
-    let telemetry = iroha_torii::MaybeTelemetry::for_tests();
-    #[cfg(not(feature = "telemetry"))]
-    let telemetry = iroha_torii::MaybeTelemetry::disabled();
-
-    let app = contract_test_app(
-        state.clone(),
-        kura.clone(),
-        queue.clone(),
-        chain_id.clone(),
-        telemetry.clone(),
-    );
+    let test = ContractTest::new();
 
     let source_path = "contracts/view_trap_test.ko";
     let program = contract_view_trap_program_with_source_path(source_path);
-    let (contract_address, _, _) =
-        iroha_torii::test_utils::enqueue_locally_signed_contract_deployment(
-            &state,
-            &queue,
-            &chain_id,
-            &creds.account,
-            &creds.private_key,
-            &program,
-        );
+    let (contract_address, _, _) = test.deploy(&program, Vec::new());
     let contract_address = contract_address.to_string();
 
-    let applied_deploy =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 1);
-    assert_eq!(applied_deploy, 1);
-
-    let body = iroha_torii::test_utils::contract_view_request_json(
-        &creds.account,
-        contract_address.as_str(),
-        iroha_torii::test_utils::ContractViewOptions {
-            entrypoint: "explode",
-            payload: None,
-            gas_limit: 10_000,
-        },
-    );
-    let req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/view")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(body))
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), http::StatusCode::UNPROCESSABLE_ENTITY);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let value: json::Value = json::from_slice(&bytes).expect("decode contract view error");
+    let (status, value) = test
+        .view_response(contract_address.as_str(), "explode", None, 10_000)
+        .await;
+    assert_eq!(status, http::StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(value.get("ok").and_then(json::Value::as_bool), Some(false));
     assert_eq!(
         value.get("entrypoint").and_then(json::Value::as_str),
@@ -1045,51 +1106,15 @@ async fn contracts_view_omits_unverified_source_path_from_vm_diagnostic() {
 
 #[tokio::test]
 async fn contracts_view_decodes_literal_and_persisted_bytes_returns() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!(
-            "Skipping: contract call integration test gated. Set IROHA_RUN_IGNORED=1 to run."
-        );
+    if !contract_tests_enabled() {
         return;
     }
 
-    let creds = iroha_torii::test_utils::random_authority();
-    let world = iroha_torii::test_utils::world_with_authority(&creds.account);
-
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = Arc::new(State::new_for_testing(world, kura.clone(), query));
-    iroha_torii::test_utils::grant_contract_operator_permissions(&state, &creds.account);
-    let events: iroha_core::EventsSender = tokio::sync::broadcast::channel(8).0;
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let queue = Arc::new(Queue::from_config(queue_cfg, events));
-    let chain_id: iroha_data_model::ChainId = "chain".parse().unwrap();
-    #[cfg(feature = "telemetry")]
-    let telemetry = iroha_torii::MaybeTelemetry::for_tests();
-    #[cfg(not(feature = "telemetry"))]
-    let telemetry = iroha_torii::MaybeTelemetry::disabled();
-
-    let app = contract_test_app(
-        state.clone(),
-        kura.clone(),
-        queue.clone(),
-        chain_id.clone(),
-        telemetry.clone(),
-    );
+    let test = ContractTest::new();
 
     let program = contract_view_bytes_program();
-    let (contract_address, _, _) =
-        iroha_torii::test_utils::enqueue_locally_signed_contract_deployment(
-            &state,
-            &queue,
-            &chain_id,
-            &creds.account,
-            &creds.private_key,
-            &program,
-        );
+    let (contract_address, _, _) = test.deploy(&program, Vec::new());
     let contract_address = contract_address.to_string();
-    let applied_deploy =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 1);
-    assert_eq!(applied_deploy, 1);
 
     let asset_definition_id = "6qLb5RYJbzychndCXgFa9aZzjWyx"
         .parse::<AssetDefinitionId>()
@@ -1105,52 +1130,36 @@ async fn contracts_view_decodes_literal_and_persisted_bytes_returns() {
         "asset_input",
         asset_definition_id.to_string(),
     )]);
-    run_contract_hajimari_and_apply(
-        &app,
-        &state,
-        &queue,
-        &chain_id,
-        &creds,
+    test.call_and_apply(
         contract_address.as_str(),
+        "hajimari",
         Some(&hajimari_payload),
+        1_500_000,
         2,
     )
     .await;
-    let init_body = iroha_torii::test_utils::contract_call_request_json(
-        &creds.account,
-        &creds.private_key,
+    test.call_and_apply(
         contract_address.as_str(),
-        iroha_torii::test_utils::ContractCallOptions {
-            entrypoint: "configure",
-            payload: Some(&init_payload),
-            gas_limit: 1_500_000,
-        },
-    );
-    let init_req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/call")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(init_body))
-        .unwrap();
-    let init_resp = app.clone().oneshot(init_req).await.unwrap();
-    assert_eq!(init_resp.status(), http::StatusCode::OK);
-    let applied_init =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 3);
-    assert_eq!(applied_init, 1);
+        "configure",
+        Some(&init_payload),
+        1_500_000,
+        3,
+    )
+    .await;
 
-    let literal = run_contract_view(&app, &creds.account, &contract_address, "literal", None).await;
+    let literal = test.view(&contract_address, "literal", None).await;
     assert_eq!(
         literal.get("result").and_then(json::Value::as_str),
         Some("0x7269736b")
     );
 
-    let target = run_contract_view(&app, &creds.account, &contract_address, "target", None).await;
+    let target = test.view(&contract_address, "target", None).await;
     assert_eq!(
         target.get("result").and_then(json::Value::as_str),
         Some("0x7269736b5f7661756c743a3a7269736b2e756e6976657273616c")
     );
 
-    let config = run_contract_view(&app, &creds.account, &contract_address, "config", None).await;
+    let config = test.view(&contract_address, "config", None).await;
     assert_eq!(
         config.get("result"),
         Some(&json::Value::Array(vec![
@@ -1164,100 +1173,41 @@ async fn contracts_view_decodes_literal_and_persisted_bytes_returns() {
 
 #[tokio::test]
 async fn contracts_call_honors_requested_entrypoint_and_payload() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!(
-            "Skipping: contract call integration test gated. Set IROHA_RUN_IGNORED=1 to run."
-        );
+    if !contract_tests_enabled() {
         return;
     }
 
-    let creds = iroha_torii::test_utils::random_authority();
-    let world = iroha_torii::test_utils::world_with_authority(&creds.account);
-
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = Arc::new(State::new_for_testing(world, kura.clone(), query));
-    iroha_torii::test_utils::grant_contract_operator_permissions(&state, &creds.account);
-    let events: iroha_core::EventsSender = tokio::sync::broadcast::channel(8).0;
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let queue = Arc::new(Queue::from_config(queue_cfg, events));
-    let chain_id: iroha_data_model::ChainId = "chain".parse().unwrap();
-    #[cfg(feature = "telemetry")]
-    let telemetry = iroha_torii::MaybeTelemetry::for_tests();
-    #[cfg(not(feature = "telemetry"))]
-    let telemetry = iroha_torii::MaybeTelemetry::disabled();
-
-    let app = contract_test_app(
-        state.clone(),
-        kura.clone(),
-        queue.clone(),
-        chain_id.clone(),
-        telemetry.clone(),
-    );
+    let test = ContractTest::new();
 
     let program = contract_call_dispatch_program();
-    let (contract_address, _, _) =
-        iroha_torii::test_utils::enqueue_locally_signed_contract_deployment(
-            &state,
-            &queue,
-            &chain_id,
-            &creds.account,
-            &creds.private_key,
-            &program,
-        );
+    let (contract_address, _, _) = test.deploy(&program, Vec::new());
     let contract_address = contract_address.to_string();
-
-    let applied_deploy =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 1);
-    assert_eq!(applied_deploy, 1);
 
     let initial_asset_literal = "6qLb5RYJbzychndCXgFa9aZzjWyx";
     let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
     let hajimari_payload = norito::json!({ "asset_definition_id": initial_asset_literal });
-    run_contract_hajimari_and_apply(
-        &app,
-        &state,
-        &queue,
-        &chain_id,
-        &creds,
+    test.call_and_apply(
         contract_address.as_str(),
+        "hajimari",
         Some(&hajimari_payload),
+        1_500_000,
         2,
     )
     .await;
 
     let payload = norito::json!({ "amount": "7" });
-    let call_body = iroha_torii::test_utils::contract_call_request_json(
-        &creds.account,
-        &creds.private_key,
+    test.call_and_apply(
         contract_address.as_str(),
-        iroha_torii::test_utils::ContractCallOptions {
-            entrypoint: "credit_by_payload",
-            payload: Some(&payload),
-            gas_limit: 1_500_000,
-        },
-    );
-    let call_req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/call")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(call_body))
-        .unwrap();
-    let call_resp = app.clone().oneshot(call_req).await.unwrap();
-    assert_eq!(call_resp.status(), http::StatusCode::OK);
-
-    let applied_call =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 3);
-    assert_eq!(applied_call, 1);
-
-    let state_after_credit = run_contract_view(
-        &app,
-        &creds.account,
-        contract_address.as_str(),
-        "call_state",
-        None,
+        "credit_by_payload",
+        Some(&payload),
+        1_500_000,
+        3,
     )
     .await;
+
+    let state_after_credit = test
+        .view(contract_address.as_str(), "call_state", None)
+        .await;
     assert_eq!(
         state_after_credit.get("result"),
         Some(&json::Value::Array(vec![
@@ -1267,37 +1217,18 @@ async fn contracts_call_honors_requested_entrypoint_and_payload() {
     );
 
     let asset_payload = norito::json!({ "asset_definition_id": asset_literal });
-    let asset_call_body = iroha_torii::test_utils::contract_call_request_json(
-        &creds.account,
-        &creds.private_key,
+    test.call_and_apply(
         contract_address.as_str(),
-        iroha_torii::test_utils::ContractCallOptions {
-            entrypoint: "record_asset_by_payload",
-            payload: Some(&asset_payload),
-            gas_limit: 1_500_000,
-        },
-    );
-    let asset_call_req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/call")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(asset_call_body))
-        .unwrap();
-    let asset_call_resp = app.clone().oneshot(asset_call_req).await.unwrap();
-    assert_eq!(asset_call_resp.status(), http::StatusCode::OK);
-
-    let applied_asset_call =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 4);
-    assert_eq!(applied_asset_call, 1);
-
-    let state_after_asset = run_contract_view(
-        &app,
-        &creds.account,
-        contract_address.as_str(),
-        "call_state",
-        None,
+        "record_asset_by_payload",
+        Some(&asset_payload),
+        1_500_000,
+        4,
     )
     .await;
+
+    let state_after_asset = test
+        .view(contract_address.as_str(), "call_state", None)
+        .await;
     assert_eq!(
         state_after_asset.get("result"),
         Some(&json::Value::Array(vec![
@@ -1309,52 +1240,17 @@ async fn contracts_call_honors_requested_entrypoint_and_payload() {
 
 #[tokio::test]
 async fn contracts_view_roundtrips_account_id_literals_and_persisted_state() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!(
-            "Skipping: contract call integration test gated. Set IROHA_RUN_IGNORED=1 to run."
-        );
+    if !contract_tests_enabled() {
         return;
     }
 
-    let creds = iroha_torii::test_utils::random_authority();
-    let world = iroha_torii::test_utils::world_with_authority(&creds.account);
-
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = Arc::new(State::new_for_testing(world, kura.clone(), query));
-    iroha_torii::test_utils::grant_contract_operator_permissions(&state, &creds.account);
-    let events: iroha_core::EventsSender = tokio::sync::broadcast::channel(8).0;
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let queue = Arc::new(Queue::from_config(queue_cfg, events));
-    let chain_id: iroha_data_model::ChainId = "chain".parse().unwrap();
-    #[cfg(feature = "telemetry")]
-    let telemetry = iroha_torii::MaybeTelemetry::for_tests();
-    #[cfg(not(feature = "telemetry"))]
-    let telemetry = iroha_torii::MaybeTelemetry::disabled();
-
-    let app = contract_test_app(
-        state.clone(),
-        kura.clone(),
-        queue.clone(),
-        chain_id.clone(),
-        telemetry.clone(),
-    );
+    let test = ContractTest::new();
+    let creds = &test.creds;
 
     let program = contract_view_account_id_program();
-    let (contract_address, _, _) =
-        iroha_torii::test_utils::enqueue_locally_signed_contract_deployment(
-            &state,
-            &queue,
-            &chain_id,
-            &creds.account,
-            &creds.private_key,
-            &program,
-        );
+    let (contract_address, _, _) = test.deploy(&program, Vec::new());
     let initial_account = contract_address.subject_id().to_string();
     let contract_address = contract_address.to_string();
-    let applied_deploy =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 1);
-    assert_eq!(applied_deploy, 1);
 
     let hajimari_payload = iroha_torii::json_object(vec![iroha_torii::json_entry(
         "account_id",
@@ -1364,67 +1260,43 @@ async fn contracts_view_roundtrips_account_id_literals_and_persisted_state() {
         "account_id",
         creds.account.to_string(),
     )]);
-    run_contract_hajimari_and_apply(
-        &app,
-        &state,
-        &queue,
-        &chain_id,
-        &creds,
+    test.call_and_apply(
         contract_address.as_str(),
+        "hajimari",
         Some(&hajimari_payload),
+        1_500_000,
         2,
     )
     .await;
 
-    let literal = run_contract_view(&app, &creds.account, &contract_address, "literal", None).await;
+    let literal = test.view(&contract_address, "literal", None).await;
     assert_eq!(
         literal.get("result").and_then(json::Value::as_str),
         Some(creds.account.to_string().as_str())
     );
 
-    let initialized =
-        run_contract_view(&app, &creds.account, &contract_address, "stored", None).await;
+    let initialized = test.view(&contract_address, "stored", None).await;
     assert_eq!(
         initialized.get("result").and_then(json::Value::as_str),
         Some(initial_account.as_str())
     );
 
-    let bind_body = iroha_torii::test_utils::contract_call_request_json(
-        &creds.account,
-        &creds.private_key,
+    test.call_and_apply(
         contract_address.as_str(),
-        iroha_torii::test_utils::ContractCallOptions {
-            entrypoint: "bind",
-            payload: Some(&bind_payload),
-            gas_limit: 1_500_000,
-        },
-    );
-    let bind_req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/call")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(bind_body))
-        .unwrap();
-    let bind_resp = app.clone().oneshot(bind_req).await.unwrap();
-    assert_eq!(bind_resp.status(), http::StatusCode::OK);
-    let applied_bind =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 3);
-    assert_eq!(applied_bind, 1);
+        "bind",
+        Some(&bind_payload),
+        1_500_000,
+        3,
+    )
+    .await;
 
-    let stored = run_contract_view(&app, &creds.account, &contract_address, "stored", None).await;
+    let stored = test.view(&contract_address, "stored", None).await;
     assert_eq!(
         stored.get("result").and_then(json::Value::as_str),
         Some(creds.account.to_string().as_str())
     );
 
-    let stored_tuple = run_contract_view(
-        &app,
-        &creds.account,
-        &contract_address,
-        "stored_tuple",
-        None,
-    )
-    .await;
+    let stored_tuple = test.view(&contract_address, "stored_tuple", None).await;
     assert_eq!(
         stored_tuple.get("result"),
         Some(&json::Value::Array(vec![
@@ -1436,58 +1308,23 @@ async fn contracts_view_roundtrips_account_id_literals_and_persisted_state() {
 
 #[tokio::test]
 async fn contracts_call_configure_roundtrips_account_id_map_state() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!(
-            "Skipping: contract call integration test gated. Set IROHA_RUN_IGNORED=1 to run."
-        );
+    if !contract_tests_enabled() {
         return;
     }
 
-    let creds = iroha_torii::test_utils::random_authority();
-    let world = iroha_torii::test_utils::world_with_authority(&creds.account);
-
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = Arc::new(State::new_for_testing(world, kura.clone(), query));
-    iroha_torii::test_utils::grant_contract_operator_permissions(&state, &creds.account);
-    let events: iroha_core::EventsSender = tokio::sync::broadcast::channel(8).0;
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let queue = Arc::new(Queue::from_config(queue_cfg, events));
-    let chain_id: iroha_data_model::ChainId = "chain".parse().unwrap();
-    #[cfg(feature = "telemetry")]
-    let telemetry = iroha_torii::MaybeTelemetry::for_tests();
-    #[cfg(not(feature = "telemetry"))]
-    let telemetry = iroha_torii::MaybeTelemetry::disabled();
-
-    let app = contract_test_app(
-        state.clone(),
-        kura.clone(),
-        queue.clone(),
-        chain_id.clone(),
-        telemetry.clone(),
-    );
+    let test = ContractTest::new();
+    let creds = &test.creds;
 
     let program = contract_call_configure_account_map_program();
-    let (contract_address, _, _) =
-        iroha_torii::test_utils::enqueue_locally_signed_contract_deployment(
-            &state,
-            &queue,
-            &chain_id,
-            &creds.account,
-            &creds.private_key,
-            &program,
-        );
+    let (contract_address, _, _) = test.deploy(&program, Vec::new());
     let contract_address = contract_address.to_string();
-    let applied_deploy =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 1);
-    assert_eq!(applied_deploy, 1, "expected locally signed deployment");
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("system time after epoch")
         .as_millis() as u64;
     let deploy_alias: iroha_data_model::smart_contract::ContractAlias =
         "fixture0::universal".parse().expect("deployment alias");
-    let post_apply_view = state.view();
+    let post_apply_view = test.state.view();
     let alias_target = post_apply_view
         .world
         .contract_address_by_alias_at(&deploy_alias, now_ms);
@@ -1507,23 +1344,14 @@ async fn contracts_call_configure_roundtrips_account_id_map_state() {
         iroha_torii::json_entry("admin_account", creds.account.to_string()),
         iroha_torii::json_entry("inori_account", creds.account.to_string()),
     ]);
-    let configure_body = iroha_torii::test_utils::contract_call_request_json(
-        &creds.account,
-        &creds.private_key,
-        contract_address.as_str(),
-        iroha_torii::test_utils::ContractCallOptions {
-            entrypoint: "configure",
-            payload: Some(&configure_payload),
-            gas_limit: 1_500_000,
-        },
-    );
-    let configure_req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/call")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(configure_body))
-        .unwrap();
-    let configure_resp = app.clone().oneshot(configure_req).await.unwrap();
+    let configure_resp = test
+        .call(
+            contract_address.as_str(),
+            "configure",
+            Some(&configure_payload),
+            1_500_000,
+        )
+        .await;
     let configure_status = configure_resp.status();
     let configure_bytes = configure_resp
         .into_body()
@@ -1538,23 +1366,21 @@ async fn contracts_call_configure_roundtrips_account_id_map_state() {
             hex::encode(&configure_bytes)
         );
     }
-    let applied_configure =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 2);
-    assert_eq!(applied_configure, 1);
+    test.apply_one(2);
 
-    let admin = run_contract_view(&app, &creds.account, &contract_address, "admin", None).await;
+    let admin = test.view(&contract_address, "admin", None).await;
     assert_eq!(
         admin.get("result").and_then(json::Value::as_str),
         Some(creds.account.to_string().as_str())
     );
 
-    let inori = run_contract_view(&app, &creds.account, &contract_address, "inori", None).await;
+    let inori = test.view(&contract_address, "inori", None).await;
     assert_eq!(
         inori.get("result").and_then(json::Value::as_str),
         Some(creds.account.to_string().as_str())
     );
 
-    let paused = run_contract_view(&app, &creds.account, &contract_address, "paused", None).await;
+    let paused = test.view(&contract_address, "paused", None).await;
     assert_eq!(
         paused.get("result").and_then(json::Value::as_str),
         Some("0")
@@ -1563,124 +1389,51 @@ async fn contracts_call_configure_roundtrips_account_id_map_state() {
 
 #[tokio::test]
 async fn contracts_call_persists_declared_state_fields_across_calls() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!(
-            "Skipping: contract call integration test gated. Set IROHA_RUN_IGNORED=1 to run."
-        );
+    if !contract_tests_enabled() {
         return;
     }
 
-    let creds = iroha_torii::test_utils::random_authority();
-    let world = iroha_torii::test_utils::world_with_authority(&creds.account);
-
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = Arc::new(State::new_for_testing(world, kura.clone(), query));
-    iroha_torii::test_utils::grant_contract_operator_permissions(&state, &creds.account);
-    let events: iroha_core::EventsSender = tokio::sync::broadcast::channel(8).0;
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let queue = Arc::new(Queue::from_config(queue_cfg, events));
-    let chain_id: iroha_data_model::ChainId = "chain".parse().unwrap();
-    #[cfg(feature = "telemetry")]
-    let telemetry = iroha_torii::MaybeTelemetry::for_tests();
-    #[cfg(not(feature = "telemetry"))]
-    let telemetry = iroha_torii::MaybeTelemetry::disabled();
-
-    let app = contract_test_app(
-        state.clone(),
-        kura.clone(),
-        queue.clone(),
-        chain_id.clone(),
-        telemetry.clone(),
-    );
+    let test = ContractTest::new();
 
     let program = contract_call_declared_state_program();
-    let (contract_address, _, _) =
-        iroha_torii::test_utils::enqueue_locally_signed_contract_deployment(
-            &state,
-            &queue,
-            &chain_id,
-            &creds.account,
-            &creds.private_key,
-            &program,
-        );
+    let (contract_address, _, _) = test.deploy(&program, Vec::new());
     let contract_address = contract_address.to_string();
-
-    let applied_deploy =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 1);
-    assert_eq!(applied_deploy, 1);
 
     let initial_asset_literal = "6qLb5RYJbzychndCXgFa9aZzjWyx";
     let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
     let hajimari_payload = norito::json!({ "asset_definition_id": initial_asset_literal });
-    run_contract_hajimari_and_apply(
-        &app,
-        &state,
-        &queue,
-        &chain_id,
-        &creds,
+    test.call_and_apply(
         contract_address.as_str(),
+        "hajimari",
         Some(&hajimari_payload),
+        1_500_000,
         2,
     )
     .await;
 
     let credit_payload = norito::json!({ "amount": "7" });
-    let credit_body = iroha_torii::test_utils::contract_call_request_json(
-        &creds.account,
-        &creds.private_key,
+    test.call_and_apply(
         contract_address.as_str(),
-        iroha_torii::test_utils::ContractCallOptions {
-            entrypoint: "credit_by_payload",
-            payload: Some(&credit_payload),
-            gas_limit: 1_500_000,
-        },
-    );
-    let credit_req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/call")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(credit_body))
-        .unwrap();
-    let credit_resp = app.clone().oneshot(credit_req).await.unwrap();
-    assert_eq!(credit_resp.status(), http::StatusCode::OK);
-
-    let applied_credit =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 3);
-    assert_eq!(applied_credit, 1);
-
-    let asset_payload = norito::json!({ "asset_definition_id": asset_literal });
-    let asset_body = iroha_torii::test_utils::contract_call_request_json(
-        &creds.account,
-        &creds.private_key,
-        contract_address.as_str(),
-        iroha_torii::test_utils::ContractCallOptions {
-            entrypoint: "record_asset_by_payload",
-            payload: Some(&asset_payload),
-            gas_limit: 1_500_000,
-        },
-    );
-    let asset_req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/call")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(asset_body))
-        .unwrap();
-    let asset_resp = app.clone().oneshot(asset_req).await.unwrap();
-    assert_eq!(asset_resp.status(), http::StatusCode::OK);
-
-    let applied_asset =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 4);
-    assert_eq!(applied_asset, 1);
-
-    let view_json = run_contract_view(
-        &app,
-        &creds.account,
-        contract_address.as_str(),
-        "declared_state",
-        None,
+        "credit_by_payload",
+        Some(&credit_payload),
+        1_500_000,
+        3,
     )
     .await;
+
+    let asset_payload = norito::json!({ "asset_definition_id": asset_literal });
+    test.call_and_apply(
+        contract_address.as_str(),
+        "record_asset_by_payload",
+        Some(&asset_payload),
+        1_500_000,
+        4,
+    )
+    .await;
+
+    let view_json = test
+        .view(contract_address.as_str(), "declared_state", None)
+        .await;
     let view_result = view_json
         .get("result")
         .and_then(json::Value::as_array)
@@ -1699,98 +1452,34 @@ async fn contracts_call_persists_declared_state_fields_across_calls() {
 
 #[tokio::test]
 async fn contracts_call_persists_declared_state_after_emitting_isi() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!(
-            "Skipping: contract call integration test gated. Set IROHA_RUN_IGNORED=1 to run."
-        );
+    if !contract_tests_enabled() {
         return;
     }
 
-    let creds = iroha_torii::test_utils::random_authority();
-    let world = iroha_torii::test_utils::world_with_authority(&creds.account);
-
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = Arc::new(State::new_for_testing(world, kura.clone(), query));
-    iroha_torii::test_utils::grant_contract_operator_permissions(&state, &creds.account);
-    let events: iroha_core::EventsSender = tokio::sync::broadcast::channel(8).0;
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let queue = Arc::new(Queue::from_config(queue_cfg, events));
-    let chain_id: iroha_data_model::ChainId = "chain".parse().unwrap();
-    #[cfg(feature = "telemetry")]
-    let telemetry = iroha_torii::MaybeTelemetry::for_tests();
-    #[cfg(not(feature = "telemetry"))]
-    let telemetry = iroha_torii::MaybeTelemetry::disabled();
-
-    let app = contract_test_app(
-        state.clone(),
-        kura.clone(),
-        queue.clone(),
-        chain_id.clone(),
-        telemetry.clone(),
-    );
+    let test = ContractTest::new();
+    let creds = &test.creds;
 
     let program = contract_call_declared_state_with_isi_program();
     let (contract_address, _, _) =
-        iroha_torii::test_utils::enqueue_locally_signed_contract_deployment_with_subject_permissions(
-            &state,
-            &queue,
-            &chain_id,
-            &creds.account,
-            &creds.private_key,
-            &program,
-            [can_modify_account_metadata(&creds.account)],
-        );
+        test.deploy(&program, vec![can_modify_account_metadata(&creds.account)]);
     let contract_address = contract_address.to_string();
 
-    let applied_deploy =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 1);
-    assert_eq!(applied_deploy, 1);
-
-    run_contract_hajimari_and_apply(
-        &app,
-        &state,
-        &queue,
-        &chain_id,
-        &creds,
-        contract_address.as_str(),
-        None,
-        2,
-    )
-    .await;
+    test.call_and_apply(contract_address.as_str(), "hajimari", None, 1_500_000, 2)
+        .await;
 
     let write_payload = norito::json!({ "amount": "7" });
-    let write_body = iroha_torii::test_utils::contract_call_request_json(
-        &creds.account,
-        &creds.private_key,
+    test.call_and_apply(
         contract_address.as_str(),
-        iroha_torii::test_utils::ContractCallOptions {
-            entrypoint: "write_with_isi",
-            payload: Some(&write_payload),
-            gas_limit: 1_500_000,
-        },
-    );
-    let write_req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/call")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(write_body))
-        .unwrap();
-    let write_resp = app.clone().oneshot(write_req).await.unwrap();
-    assert_eq!(write_resp.status(), http::StatusCode::OK);
-
-    let applied_write =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 3);
-    assert_eq!(applied_write, 1);
-
-    let view_json = run_contract_view(
-        &app,
-        &creds.account,
-        contract_address.as_str(),
-        "declared_state",
-        None,
+        "write_with_isi",
+        Some(&write_payload),
+        1_500_000,
+        3,
     )
     .await;
+
+    let view_json = test
+        .view(contract_address.as_str(), "declared_state", None)
+        .await;
     assert_eq!(
         view_json
             .get("result")
@@ -1802,125 +1491,41 @@ async fn contracts_call_persists_declared_state_after_emitting_isi() {
 
 #[tokio::test]
 async fn contracts_call_persists_declared_state_after_mint_asset() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!(
-            "Skipping: contract call integration test gated. Set IROHA_RUN_IGNORED=1 to run."
-        );
+    if !contract_tests_enabled() {
         return;
     }
 
-    let creds = iroha_torii::test_utils::random_authority();
-    let world = iroha_torii::test_utils::world_with_authority(&creds.account);
-
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = Arc::new(State::new_for_testing(world, kura.clone(), query));
-    iroha_torii::test_utils::grant_contract_operator_permissions(&state, &creds.account);
-
-    let asset_definition_id = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").expect("domain id"),
-        "minted".parse().expect("asset definition name"),
-    );
-    let mut seed_block = state.block(iroha_data_model::block::BlockHeader::new(
-        std::num::NonZeroU64::new(1).expect("height > 0"),
-        None,
-        None,
-        None,
-        0,
-        0,
-    ));
-    let mut seed_tx = seed_block.transaction();
-    iroha_data_model::prelude::Register::asset_definition(
-        iroha_data_model::asset::AssetDefinition::numeric(asset_definition_id.clone())
-            .with_name(asset_definition_id.name().to_string()),
-    )
-    .execute(&creds.account, &mut seed_tx)
-    .expect("register asset definition");
-    seed_tx.apply();
-    seed_block.commit().expect("commit seeded asset definition");
-
-    let events: iroha_core::EventsSender = tokio::sync::broadcast::channel(8).0;
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let queue = Arc::new(Queue::from_config(queue_cfg, events));
-    let chain_id: iroha_data_model::ChainId = "chain".parse().unwrap();
-    #[cfg(feature = "telemetry")]
-    let telemetry = iroha_torii::MaybeTelemetry::for_tests();
-    #[cfg(not(feature = "telemetry"))]
-    let telemetry = iroha_torii::MaybeTelemetry::disabled();
-
-    let app = contract_test_app(
-        state.clone(),
-        kura.clone(),
-        queue.clone(),
-        chain_id.clone(),
-        telemetry.clone(),
-    );
+    let test = ContractTest::new();
+    let creds = &test.creds;
+    let asset_definition_id = test.register_numeric_asset("minted");
 
     let program = contract_call_declared_state_with_mint_program();
-    let (contract_address, _, _) =
-        iroha_torii::test_utils::enqueue_locally_signed_contract_deployment_with_subject_permissions(
-            &state,
-            &queue,
-            &chain_id,
-            &creds.account,
-            &creds.private_key,
-            &program,
-            [can_mint_asset_definition(&asset_definition_id)],
-        );
+    let (contract_address, _, _) = test.deploy(
+        &program,
+        vec![can_mint_asset_definition(&asset_definition_id)],
+    );
     let contract_address = contract_address.to_string();
 
-    let applied_deploy =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 1);
-    assert_eq!(applied_deploy, 1);
-
-    run_contract_hajimari_and_apply(
-        &app,
-        &state,
-        &queue,
-        &chain_id,
-        &creds,
-        contract_address.as_str(),
-        None,
-        2,
-    )
-    .await;
+    test.call_and_apply(contract_address.as_str(), "hajimari", None, 1_500_000, 2)
+        .await;
 
     let write_payload = iroha_torii::json_object(vec![
         iroha_torii::json_entry("amount", "7"),
         iroha_torii::json_entry("user", creds.account.clone()),
         iroha_torii::json_entry("asset_definition_id", asset_definition_id.to_string()),
     ]);
-    let write_body = iroha_torii::test_utils::contract_call_request_json(
-        &creds.account,
-        &creds.private_key,
+    test.call_and_apply(
         contract_address.as_str(),
-        iroha_torii::test_utils::ContractCallOptions {
-            entrypoint: "write_with_mint",
-            payload: Some(&write_payload),
-            gas_limit: 1_500_000,
-        },
-    );
-    let write_req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/call")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(write_body))
-        .unwrap();
-    let write_resp = app.clone().oneshot(write_req).await.unwrap();
-    assert_eq!(write_resp.status(), http::StatusCode::OK);
-
-    let applied_write =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 3);
-    assert_eq!(applied_write, 1);
-
-    let view_json = run_contract_view(
-        &app,
-        &creds.account,
-        contract_address.as_str(),
-        "declared_state",
-        None,
+        "write_with_mint",
+        Some(&write_payload),
+        1_500_000,
+        3,
     )
     .await;
+
+    let view_json = test
+        .view(contract_address.as_str(), "declared_state", None)
+        .await;
     assert_eq!(
         view_json
             .get("result")
@@ -1932,150 +1537,26 @@ async fn contracts_call_persists_declared_state_after_mint_asset() {
 
 #[tokio::test]
 async fn contracts_call_persists_n3x_like_state_after_mint_asset() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!(
-            "Skipping: contract call integration test gated. Set IROHA_RUN_IGNORED=1 to run."
-        );
+    if !contract_tests_enabled() {
         return;
     }
 
-    let creds = iroha_torii::test_utils::random_authority();
-    let world = iroha_torii::test_utils::world_with_authority(&creds.account);
-
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = Arc::new(State::new_for_testing(world, kura.clone(), query));
-    iroha_torii::test_utils::grant_contract_operator_permissions(&state, &creds.account);
-
-    let asset_definition_id = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").expect("domain id"),
-        "n3x_like".parse().expect("asset definition name"),
-    );
-    let mut seed_block = state.block(iroha_data_model::block::BlockHeader::new(
-        std::num::NonZeroU64::new(1).expect("height > 0"),
-        None,
-        None,
-        None,
-        0,
-        0,
-    ));
-    let mut seed_tx = seed_block.transaction();
-    iroha_data_model::prelude::Register::asset_definition(
-        iroha_data_model::asset::AssetDefinition::numeric(asset_definition_id.clone())
-            .with_name(asset_definition_id.name().to_string()),
-    )
-    .execute(&creds.account, &mut seed_tx)
-    .expect("register asset definition");
-    seed_tx.apply();
-    seed_block.commit().expect("commit seeded asset definition");
-
-    let events: iroha_core::EventsSender = tokio::sync::broadcast::channel(8).0;
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let queue = Arc::new(Queue::from_config(queue_cfg, events));
-    let chain_id: iroha_data_model::ChainId = "chain".parse().unwrap();
-    #[cfg(feature = "telemetry")]
-    let telemetry = iroha_torii::MaybeTelemetry::for_tests();
-    #[cfg(not(feature = "telemetry"))]
-    let telemetry = iroha_torii::MaybeTelemetry::disabled();
-
-    let app = contract_test_app(
-        state.clone(),
-        kura.clone(),
-        queue.clone(),
-        chain_id.clone(),
-        telemetry.clone(),
-    );
+    let test = ContractTest::new();
+    let asset_definition_id = test.register_numeric_asset("n3x_like");
 
     let program = contract_call_n3x_like_program();
-    let (contract_address, _, _) =
-        iroha_torii::test_utils::enqueue_locally_signed_contract_deployment_with_subject_permissions(
-            &state,
-            &queue,
-            &chain_id,
-            &creds.account,
-            &creds.private_key,
-            &program,
-            [can_mint_asset_definition(&asset_definition_id)],
-        );
+    let (contract_address, _, _) = test.deploy(
+        &program,
+        vec![can_mint_asset_definition(&asset_definition_id)],
+    );
     let contract_address = contract_address.to_string();
 
-    let applied_deploy =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 1);
-    assert_eq!(applied_deploy, 1);
+    test.initialize_n3x_and_deposit(contract_address.as_str(), &asset_definition_id)
+        .await;
 
-    run_contract_hajimari_and_apply(
-        &app,
-        &state,
-        &queue,
-        &chain_id,
-        &creds,
-        contract_address.as_str(),
-        None,
-        2,
-    )
-    .await;
-
-    let init_body = iroha_torii::test_utils::contract_call_request_json(
-        &creds.account,
-        &creds.private_key,
-        contract_address.as_str(),
-        iroha_torii::test_utils::ContractCallOptions {
-            entrypoint: "init_hub",
-            payload: None,
-            gas_limit: 10_000,
-        },
-    );
-    let init_req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/call")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(init_body))
-        .unwrap();
-    let init_resp = app.clone().oneshot(init_req).await.unwrap();
-    assert_eq!(init_resp.status(), http::StatusCode::OK);
-
-    let applied_init =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 3);
-    assert_eq!(applied_init, 1);
-
-    let deposit_payload = iroha_torii::json_object(vec![
-        iroha_torii::json_entry("user", creds.account.clone()),
-        iroha_torii::json_entry("asset_definition_id", asset_definition_id.to_string()),
-        iroha_torii::json_entry("usdt_in", "1"),
-        iroha_torii::json_entry("usdc_in", "2"),
-        iroha_torii::json_entry("kusd_in", "3"),
-    ]);
-    let deposit_body = iroha_torii::test_utils::contract_call_request_json(
-        &creds.account,
-        &creds.private_key,
-        contract_address.as_str(),
-        iroha_torii::test_utils::ContractCallOptions {
-            entrypoint: "deposit_like",
-            payload: Some(&deposit_payload),
-            gas_limit: 1_500_000,
-        },
-    );
-    let deposit_req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/call")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(deposit_body))
-        .unwrap();
-    let deposit_resp = app.clone().oneshot(deposit_req).await.unwrap();
-    assert_eq!(deposit_resp.status(), http::StatusCode::OK);
-
-    let applied_deposit =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 4);
-    assert_eq!(applied_deposit, 1);
-
-    let view_json = run_contract_view(
-        &app,
-        &creds.account,
-        contract_address.as_str(),
-        "state_snapshot",
-        None,
-    )
-    .await;
+    let view_json = test
+        .view(contract_address.as_str(), "state_snapshot", None)
+        .await;
     let snapshot = view_json
         .get("result")
         .and_then(json::Value::as_array)
@@ -2089,181 +1570,44 @@ async fn contracts_call_persists_n3x_like_state_after_mint_asset() {
 
 #[tokio::test]
 async fn contracts_call_executes_n3x_like_burn_after_mint_asset() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!(
-            "Skipping: contract call integration test gated. Set IROHA_RUN_IGNORED=1 to run."
-        );
+    if !contract_tests_enabled() {
         return;
     }
 
-    let creds = iroha_torii::test_utils::random_authority();
-    let world = iroha_torii::test_utils::world_with_authority(&creds.account);
-
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = Arc::new(State::new_for_testing(world, kura.clone(), query));
-    iroha_torii::test_utils::grant_contract_operator_permissions(&state, &creds.account);
-
-    let asset_definition_id = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").expect("domain id"),
-        "n3x_burn".parse().expect("asset definition name"),
-    );
-    let mut seed_block = state.block(iroha_data_model::block::BlockHeader::new(
-        std::num::NonZeroU64::new(1).expect("height > 0"),
-        None,
-        None,
-        None,
-        0,
-        0,
-    ));
-    let mut seed_tx = seed_block.transaction();
-    iroha_data_model::prelude::Register::asset_definition(
-        iroha_data_model::asset::AssetDefinition::numeric(asset_definition_id.clone())
-            .with_name(asset_definition_id.name().to_string()),
-    )
-    .execute(&creds.account, &mut seed_tx)
-    .expect("register asset definition");
-    seed_tx.apply();
-    seed_block.commit().expect("commit seeded asset definition");
-
-    let events: iroha_core::EventsSender = tokio::sync::broadcast::channel(8).0;
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let queue = Arc::new(Queue::from_config(queue_cfg, events));
-    let chain_id: iroha_data_model::ChainId = "chain".parse().unwrap();
-    #[cfg(feature = "telemetry")]
-    let telemetry = iroha_torii::MaybeTelemetry::for_tests();
-    #[cfg(not(feature = "telemetry"))]
-    let telemetry = iroha_torii::MaybeTelemetry::disabled();
-
-    let app = contract_test_app(
-        state.clone(),
-        kura.clone(),
-        queue.clone(),
-        chain_id.clone(),
-        telemetry.clone(),
-    );
+    let test = ContractTest::new();
+    let creds = &test.creds;
+    let asset_definition_id = test.register_numeric_asset("n3x_burn");
 
     let program = contract_call_n3x_like_program();
-    let (contract_address, _, _) =
-        iroha_torii::test_utils::enqueue_locally_signed_contract_deployment_with_subject_permissions(
-            &state,
-            &queue,
-            &chain_id,
-            &creds.account,
-            &creds.private_key,
-            &program,
-            [
-                can_mint_asset_definition(&asset_definition_id),
-                can_burn_asset_definition(&asset_definition_id),
-            ],
-        );
+    let (contract_address, _, _) = test.deploy(
+        &program,
+        vec![
+            can_mint_asset_definition(&asset_definition_id),
+            can_burn_asset_definition(&asset_definition_id),
+        ],
+    );
     let contract_address = contract_address.to_string();
 
-    let applied_deploy =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 1);
-    assert_eq!(applied_deploy, 1);
-
-    run_contract_hajimari_and_apply(
-        &app,
-        &state,
-        &queue,
-        &chain_id,
-        &creds,
-        contract_address.as_str(),
-        None,
-        2,
-    )
-    .await;
-
-    let init_body = iroha_torii::test_utils::contract_call_request_json(
-        &creds.account,
-        &creds.private_key,
-        contract_address.as_str(),
-        iroha_torii::test_utils::ContractCallOptions {
-            entrypoint: "init_hub",
-            payload: None,
-            gas_limit: 10_000,
-        },
-    );
-    let init_req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/call")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(init_body))
-        .unwrap();
-    let init_resp = app.clone().oneshot(init_req).await.unwrap();
-    assert_eq!(init_resp.status(), http::StatusCode::OK);
-
-    let applied_init =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 3);
-    assert_eq!(applied_init, 1);
-
-    let deposit_payload = iroha_torii::json_object(vec![
-        iroha_torii::json_entry("user", creds.account.clone()),
-        iroha_torii::json_entry("asset_definition_id", asset_definition_id.to_string()),
-        iroha_torii::json_entry("usdt_in", "1"),
-        iroha_torii::json_entry("usdc_in", "2"),
-        iroha_torii::json_entry("kusd_in", "3"),
-    ]);
-    let deposit_body = iroha_torii::test_utils::contract_call_request_json(
-        &creds.account,
-        &creds.private_key,
-        contract_address.as_str(),
-        iroha_torii::test_utils::ContractCallOptions {
-            entrypoint: "deposit_like",
-            payload: Some(&deposit_payload),
-            gas_limit: 1_500_000,
-        },
-    );
-    let deposit_req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/call")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(deposit_body))
-        .unwrap();
-    let deposit_resp = app.clone().oneshot(deposit_req).await.unwrap();
-    assert_eq!(deposit_resp.status(), http::StatusCode::OK);
-
-    let applied_deposit =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 4);
-    assert_eq!(applied_deposit, 1);
+    test.initialize_n3x_and_deposit(contract_address.as_str(), &asset_definition_id)
+        .await;
 
     let burn_payload = iroha_torii::json_object(vec![
         iroha_torii::json_entry("user", creds.account.clone()),
         iroha_torii::json_entry("asset_definition_id", asset_definition_id.to_string()),
         iroha_torii::json_entry("n3x_amount", "6"),
     ]);
-    let burn_body = iroha_torii::test_utils::contract_call_request_json(
-        &creds.account,
-        &creds.private_key,
+    test.call_and_apply(
         contract_address.as_str(),
-        iroha_torii::test_utils::ContractCallOptions {
-            entrypoint: "burn_like",
-            payload: Some(&burn_payload),
-            gas_limit: 1_500_000,
-        },
-    );
-    let burn_req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/contracts/call")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(burn_body))
-        .unwrap();
-    let burn_resp = app.clone().oneshot(burn_req).await.unwrap();
-    assert_eq!(burn_resp.status(), http::StatusCode::OK);
-
-    let applied_burn =
-        iroha_torii::test_utils::apply_queued_in_one_block(&state, &queue, &chain_id, 5);
-    assert_eq!(applied_burn, 1);
-
-    let view_json = run_contract_view(
-        &app,
-        &creds.account,
-        contract_address.as_str(),
-        "state_snapshot",
-        None,
+        "burn_like",
+        Some(&burn_payload),
+        1_500_000,
+        5,
     )
     .await;
+
+    let view_json = test
+        .view(contract_address.as_str(), "state_snapshot", None)
+        .await;
     let snapshot = view_json
         .get("result")
         .and_then(json::Value::as_array)

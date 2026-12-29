@@ -1,6 +1,6 @@
 //! Admission regression for the retired invocation-local scalar nullifier helper.
 
-mod common;
+use crate::common;
 
 use common::assemble_syscalls;
 use ivm::{

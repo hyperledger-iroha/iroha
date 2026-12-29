@@ -433,20 +433,7 @@ fn collect_sm2_artifacts(private: &Sm2PrivateKey) -> Result<Sm2Artifacts, Box<dy
 
 fn render_snippet(artifacts: &Sm2Artifacts) -> String {
     format!(
-        r#"# Account key material
-public_key = "{public_key}"
-private_key = "{private_key}"
-# public_key_pem = \"\"\"\
-{public_key_pem}\"\"\"
-# private_key_pem = \"\"\"\
-{private_key_pem}\"\"\"
-
-[crypto]
-default_hash = "sm3-256"
-allowed_signing = ["ed25519", "sm2"]  # remove "sm2" to stay in verify-only mode
-sm2_distid_default = "{distid}"
-# enable_sm_openssl_preview = true  # optional: only when deploying the OpenSSL/Tongsuo path
-"#,
+        include_str!("templates/v1/account.toml.in"),
         public_key = artifacts.public_key_config,
         private_key = artifacts.private_key_hex,
         public_key_pem = artifacts.public_key_pem.trim_end(),

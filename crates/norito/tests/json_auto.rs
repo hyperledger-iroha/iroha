@@ -3,42 +3,7 @@
 
 use norito::json::{JsonDeserialize, from_json_auto};
 
-#[derive(Debug, PartialEq, norito::derive::FastJson, norito::derive::FastJsonWrite)]
-struct Item {
-    id: u64,
-    name: String,
-    flag: bool,
-}
-
-// Provide the generic typed parser to satisfy the fallback branch
-impl JsonDeserialize for Item {
-    fn json_deserialize(p: &mut norito::json::Parser<'_>) -> Result<Self, norito::json::Error> {
-        p.skip_ws();
-        p.consume_char(b'{')?;
-        let mut id = None;
-        let mut name = None;
-        let mut flag = None;
-        loop {
-            p.skip_ws();
-            if p.try_consume_char(b'}')? {
-                break;
-            }
-            let k = p.parse_key()?;
-            match k.as_ref() {
-                "id" => id = Some(p.parse_u64()?),
-                "name" => name = Some(p.parse_string()?),
-                "flag" => flag = Some(p.parse_bool()?),
-                _ => return Err(norito::json::Error::Message("unexpected key".into())),
-            }
-            let _ = p.consume_comma_if_present()?;
-        }
-        Ok(Item {
-            id: id.unwrap(),
-            name: name.unwrap(),
-            flag: flag.unwrap(),
-        })
-    }
-}
+use super::json_item_test_common::Item;
 
 #[test]
 fn auto_small_prefers_typed() {

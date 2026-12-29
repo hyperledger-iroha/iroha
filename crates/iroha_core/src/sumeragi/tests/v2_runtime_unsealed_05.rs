@@ -17,13 +17,7 @@
             .expect("arm runtime for local proposal dispatch");
         let tag = runtime.round_tag();
         let manifest = runtime_manifest(&context, 0x9C);
-        let durable = DurableBodyReceipt::for_test(
-            context.id(),
-            manifest.round,
-            manifest.subject,
-            HashOf::new(&manifest),
-        );
-        let validated = ValidatedBodyReceipt::for_test(durable.clone());
+        let (durable, validated) = body_receipts(&context, &manifest);
         runtime
             .enqueue_local_proposal(tag, manifest.clone(), durable.clone(), validated.clone())
             .expect("enqueue exact local proposal completion");
@@ -151,34 +145,9 @@
         let (mut runtime, context, _keys) =
             authenticated_network_runtime(&directory, RuntimeQueueConfig::new(8, 1, 1));
         let owner_tag = runtime.round_tag();
-        let receipts = |manifest: &wire::PayloadManifest| {
-            let durable = DurableBodyReceipt::for_test(
-                context.id(),
-                manifest.round,
-                manifest.subject,
-                HashOf::new(manifest),
-            );
-            let validated = ValidatedBodyReceipt::for_test(durable.clone());
-            (durable, validated)
-        };
-        let three_stages = RetiredBodyPipelineCompletions {
-            body_available: 0,
-            body_stored: 1,
-            validation: 1,
-            local_proposal: 1,
-        };
-        let validation_only = RetiredBodyPipelineCompletions {
-            body_available: 0,
-            body_stored: 0,
-            validation: 1,
-            local_proposal: 0,
-        };
-        let body_available_only = RetiredBodyPipelineCompletions {
-            body_available: 1,
-            body_stored: 0,
-            validation: 0,
-            local_proposal: 0,
-        };
+        let three_stages = retired_completions(0, 1, 1, 1);
+        let validation_only = retired_completions(0, 0, 1, 0);
+        let body_available_only = retired_completions(1, 0, 0, 0);
 
         let dormant_manifest = runtime_manifest(&context, 0xA0);
         let dormant_lifecycle_key = Hash::new(b"bulk-retired dormant body lifecycle");
@@ -297,7 +266,7 @@
         );
 
         let ingress_manifest = runtime_manifest(&context, 0xA1);
-        let (durable, validated) = receipts(&ingress_manifest);
+        let (durable, validated) = body_receipts(&context, &ingress_manifest);
         stage_completion_for_queue_test(
             &mut runtime,
             owner_tag,
@@ -398,7 +367,7 @@
         );
 
         let duplicate_body_stored = runtime_manifest(&context, 0xC1);
-        let (durable, _) = receipts(&duplicate_body_stored);
+        let (durable, _) = body_receipts(&context, &duplicate_body_stored);
         stage_completion_for_queue_test(
             &mut runtime,
             owner_tag,
@@ -416,12 +385,7 @@
                 DeferredBodyPipelineStageForTest::BodyStored,
             )
             .expect("stage duplicate deferred BodyStored owner");
-        let stored_only = RetiredBodyPipelineCompletions {
-            body_available: 0,
-            body_stored: 1,
-            validation: 0,
-            local_proposal: 0,
-        };
+        let stored_only = retired_completions(0, 1, 0, 0);
         assert_eq!(runtime.queued_commands(), 1);
         assert_eq!(
             runtime.ingress.body_pipeline_completion_counts(
@@ -538,12 +502,7 @@
                 duplicate_manifest.round,
                 duplicate_manifest.subject,
             ),
-            RetiredBodyPipelineCompletions {
-                body_available: 2,
-                body_stored: 0,
-                validation: 0,
-                local_proposal: 0,
-            },
+            retired_completions(2, 0, 0, 0),
         );
         let duplicate_mismatch = runtime_manifest(&duplicate_context, 0xDF);
         assert_eq!(
@@ -1013,19 +972,9 @@
         let (mut runtime, context, keys) =
             authenticated_network_runtime(&directory, RuntimeQueueConfig::new(12, 1, 1));
         let owner_tag = runtime.round_tag();
-        let receipts = |manifest: &wire::PayloadManifest| {
-            let durable = DurableBodyReceipt::for_test(
-                context.id(),
-                manifest.round,
-                manifest.subject,
-                HashOf::new(manifest),
-            );
-            let validated = ValidatedBodyReceipt::for_test(durable.clone());
-            (durable, validated)
-        };
 
         let decision_manifest = runtime_manifest(&context, 0xD0);
-        let (decision_durable, decision_validated) = receipts(&decision_manifest);
+        let (decision_durable, decision_validated) = body_receipts(&context, &decision_manifest);
         let decision_commitment = decision_validated.execution_commitment();
         runtime
             .enqueue_network(signed_runtime_proposal(&context, &keys, 0xD1))
@@ -1040,7 +989,7 @@
             },
         );
         let other_local_manifest = runtime_manifest(&context, 0xD2);
-        let (other_durable, other_validated) = receipts(&other_local_manifest);
+        let (other_durable, other_validated) = body_receipts(&context, &other_local_manifest);
         stage_completion_for_queue_test(
             &mut runtime,
             owner_tag,
@@ -1162,7 +1111,9 @@
             wire::SumeragiV2LocalWorkStage::Idle,
             "decision retirement clears stale active proposal state"
         );
-        let deferred_local_commitment = receipts(&deferred_local_manifest).1.execution_commitment();
+        let deferred_local_commitment = body_receipts(&context, &deferred_local_manifest)
+            .1
+            .execution_commitment();
         assert_eq!(
             runtime
                 .ingress
@@ -1190,12 +1141,7 @@
                     decision_manifest.subject,
                 )
                 .expect("body recovery remains queued after decision"),
-            RetiredBodyPipelineCompletions {
-                body_available: 1,
-                body_stored: 1,
-                validation: 0,
-                local_proposal: 1,
-            }
+            retired_completions(1, 1, 0, 1)
         );
         assert_eq!(
             runtime
@@ -1205,12 +1151,7 @@
                     deferred_body_manifest.subject,
                 )
                 .expect("Busy-deferred body store remains queued after decision"),
-            RetiredBodyPipelineCompletions {
-                body_available: 0,
-                body_stored: 1,
-                validation: 0,
-                local_proposal: 0,
-            }
+            retired_completions(0, 1, 0, 0)
         );
         assert_eq!(runtime.queued_commands(), 1);
         assert!(matches!(
@@ -1220,7 +1161,7 @@
         ));
 
         let duplicate_manifest = runtime_manifest(&context, 0xD6);
-        let (duplicate_durable, duplicate_validated) = receipts(&duplicate_manifest);
+        let (duplicate_durable, duplicate_validated) = body_receipts(&context, &duplicate_manifest);
         let duplicate_commitment = duplicate_validated.execution_commitment();
         stage_completion_for_queue_test(
             &mut runtime,
@@ -1332,13 +1273,7 @@
             authenticated_network_runtime(&directory, RuntimeQueueConfig::new(8, 1, 1));
         let stale_tag = runtime.round_tag();
         let manifest = runtime_manifest(&context, 0xD7);
-        let durable = DurableBodyReceipt::for_test(
-            context.id(),
-            manifest.round,
-            manifest.subject,
-            HashOf::new(&manifest),
-        );
-        let validated = ValidatedBodyReceipt::for_test(durable.clone());
+        let (durable, validated) = body_receipts(&context, &manifest);
         let commitment = validated.execution_commitment();
         stage_completion_for_queue_test(
             &mut runtime,
@@ -1378,13 +1313,7 @@
             authenticated_network_runtime(&directory, RuntimeQueueConfig::new(8, 1, 1));
         let owner_tag = runtime.round_tag();
         let manifest = runtime_manifest(&context, 0xD9);
-        let durable = DurableBodyReceipt::for_test(
-            context.id(),
-            manifest.round,
-            manifest.subject,
-            HashOf::new(&manifest),
-        );
-        let validated = ValidatedBodyReceipt::for_test(durable.clone());
+        let (durable, validated) = body_receipts(&context, &manifest);
         let commitment = validated.execution_commitment();
         stage_completion_for_queue_test(
             &mut runtime,
@@ -1506,13 +1435,7 @@
             authenticated_network_runtime(&directory, RuntimeQueueConfig::new(8, 1, 1));
         let owner_tag = runtime.round_tag();
         let manifest = runtime_manifest(&context, 0xDA);
-        let durable = DurableBodyReceipt::for_test(
-            context.id(),
-            manifest.round,
-            manifest.subject,
-            HashOf::new(&manifest),
-        );
-        let commitment = ValidatedBodyReceipt::for_test(durable).execution_commitment();
+        let commitment = body_receipts(&context, &manifest).1.execution_commitment();
         runtime
             .driver
             .defer_body_pipeline_stage_for_test(
@@ -1550,13 +1473,7 @@
             authenticated_network_runtime(&directory, RuntimeQueueConfig::new(8, 1, 1));
         let owner_tag = runtime.round_tag();
         let manifest = runtime_manifest(&context, 0xD8);
-        let durable = DurableBodyReceipt::for_test(
-            context.id(),
-            manifest.round,
-            manifest.subject,
-            HashOf::new(&manifest),
-        );
-        let validated = ValidatedBodyReceipt::for_test(durable.clone());
+        let (durable, validated) = body_receipts(&context, &manifest);
         let conflicting_commitment = wire::ExecutionCommitment::without_topups_or_merge_carrier(
             Hash::new(b"decision mismatch parent state"),
             Hash::new(b"decision mismatch post state"),

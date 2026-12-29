@@ -1,0 +1,4 @@
+
+seiyaku ViewCaller {
+  kotoage fn main() -> int authorize("NestedView") { return 0; }
+}

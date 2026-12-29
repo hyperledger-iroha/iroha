@@ -260,7 +260,7 @@
             ])
           ];
           buildPhase = ''
-            cargo test -p iroha_crypto --test merkle_shielded_golden -- -q
+            cargo test -p iroha_crypto --test iroha_crypto_group_01 merkle_shielded_golden:: -- -q
           '';
           installPhase = ''
             mkdir -p $out

@@ -1759,7 +1759,10 @@ impl std::error::Error for GovernanceGuardError {}
 
 #[cfg(test)]
 mod tests {
-    use std::{path::PathBuf, str::FromStr};
+    use std::{
+        path::{Path, PathBuf},
+        str::FromStr,
+    };
 
     use iroha_config::parameters::actual::{
         GovernanceCatalog, GovernanceModule as ConfigGovernanceModule, LaneRegistry,
@@ -1771,7 +1774,7 @@ mod tests {
     };
     use iroha_test_samples::{ALICE_ID, BOB_ID};
     use nonzero_ext::nonzero;
-    use tempfile::tempdir;
+    use tempfile::{TempDir, tempdir};
 
     use super::*;
 
@@ -1818,6 +1821,126 @@ mod tests {
             privacy_commitments: Vec::new(),
         };
         LaneManifestRegistry::from_statuses(BTreeMap::from([(LaneId::SINGLE, status)]))
+    }
+
+    fn governed_lane_catalog(alias: &str, governance: &str) -> LaneCatalog {
+        LaneCatalog::new(
+            nonzero!(1_u32),
+            vec![LaneConfig {
+                id: LaneId::new(0),
+                alias: alias.to_owned(),
+                governance: Some(governance.to_owned()),
+                ..LaneConfig::default()
+            }],
+        )
+        .expect("valid catalog")
+    }
+
+    fn governance_catalog(module: &str) -> GovernanceCatalog {
+        let mut governance = GovernanceCatalog::default();
+        governance
+            .modules
+            .insert(module.to_owned(), ConfigGovernanceModule::default());
+        governance
+    }
+
+    fn registry_config(
+        manifest_directory: Option<&Path>,
+        cache_directory: Option<&Path>,
+    ) -> LaneRegistry {
+        LaneRegistry {
+            manifest_directory: manifest_directory.map(Path::to_path_buf),
+            cache_directory: cache_directory.map(Path::to_path_buf),
+            ..LaneRegistry::default()
+        }
+    }
+
+    struct ManifestFixture {
+        alias: &'static str,
+        governance_module: &'static str,
+        lane_catalog: LaneCatalog,
+        governance: GovernanceCatalog,
+        directory: TempDir,
+        path: PathBuf,
+    }
+
+    impl ManifestFixture {
+        fn new(alias: &'static str, governance_module: &'static str) -> Self {
+            let lane_catalog = governed_lane_catalog(alias, governance_module);
+            let governance = governance_catalog(governance_module);
+            let directory = tempdir().expect("tmp dir");
+            let path = directory.path().join(format!("{alias}.manifest.json"));
+            Self {
+                alias,
+                governance_module,
+                lane_catalog,
+                governance,
+                directory,
+                path,
+            }
+        }
+
+        fn write(&self, contents: &str) {
+            fs::write(&self.path, contents).expect("write manifest");
+        }
+
+        fn registry(&self) -> LaneManifestRegistry {
+            LaneManifestRegistry::from_config(
+                &self.lane_catalog,
+                &self.governance,
+                &registry_config(Some(self.directory.path()), None),
+            )
+        }
+
+        fn validation_error(&self, expectation: &str) -> String {
+            LaneManifestRegistry::validate_manifest(
+                &self.path,
+                LaneId::new(0),
+                self.alias,
+                Some(self.governance_module),
+                &self.governance,
+            )
+            .expect_err(expectation)
+        }
+    }
+
+    fn incomplete_status_builder() -> LaneManifestStatusBuilder {
+        LaneManifestStatus::builder(
+            LaneId::new(7),
+            "lane".to_owned(),
+            DataSpaceId::new(11),
+            LaneVisibility::Public,
+            LaneStorageProfile::default(),
+        )
+    }
+
+    fn privacy_manifest(commitment: ManifestPrivacyCommitment) -> ManifestFile {
+        ManifestFile {
+            lane: Some("private".to_owned()),
+            governance: Some("council".to_owned()),
+            privacy_commitments: Some(vec![commitment]),
+            ..ManifestFile::default()
+        }
+    }
+
+    fn commitment_only_registry(
+        lane: LaneId,
+        privacy_commitments: Vec<LanePrivacyCommitment>,
+    ) -> LaneManifestRegistry {
+        LaneManifestRegistry::from_statuses(BTreeMap::from([(
+            lane,
+            LaneManifestStatus {
+                lane,
+                alias: "private".to_owned(),
+                dataspace: DataSpaceId::UNIVERSAL,
+                visibility: LaneVisibility::Restricted,
+                storage: LaneStorageProfile::CommitmentOnly,
+                governance: Some("council".to_owned()),
+                manifest_path: Some(PathBuf::from("/tmp/private.manifest.json")),
+                governance_rules: Some(GovernanceRules::default()),
+                privacy_commitments,
+            },
+        )]))
     }
 
     #[test]
@@ -2023,49 +2146,32 @@ mod tests {
 
     #[test]
     fn builder_requires_manifest_components() {
-        let err = LaneManifestStatus::builder(
-            LaneId::new(7),
-            "lane".to_string(),
-            DataSpaceId::new(11),
-            LaneVisibility::Public,
-            LaneStorageProfile::default(),
-        )
-        .governance_rules(GovernanceRules::default())
-        .build_ready()
-        .expect_err("missing manifest path should fail");
+        let err = incomplete_status_builder()
+            .governance_rules(GovernanceRules::default())
+            .build_ready()
+            .expect_err("missing manifest path should fail");
         assert_eq!(err, LaneManifestBuilderError::MissingManifestPath);
 
-        let err = LaneManifestStatus::builder(
-            LaneId::new(7),
-            "lane".to_string(),
-            DataSpaceId::new(11),
-            LaneVisibility::Public,
-            LaneStorageProfile::default(),
-        )
-        .manifest_path(PathBuf::from("lane.manifest.json"))
-        .build_ready()
-        .expect_err("missing governance rules should fail");
+        let err = incomplete_status_builder()
+            .manifest_path(PathBuf::from("lane.manifest.json"))
+            .build_ready()
+            .expect_err("missing governance rules should fail");
         assert_eq!(err, LaneManifestBuilderError::MissingGovernanceRules);
     }
 
     #[test]
     fn privacy_commitments_parse_from_manifest() {
-        let manifest = ManifestFile {
-            lane: Some("private".to_string()),
-            governance: Some("council".to_string()),
-            privacy_commitments: Some(vec![ManifestPrivacyCommitment {
-                id: Some(1),
-                scheme: Some("merkle".to_string()),
-                merkle: Some(ManifestMerkleCommitment {
-                    root: Some(
-                        "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                            .to_string(),
-                    ),
-                    max_depth: Some(16),
-                }),
-            }]),
-            ..ManifestFile::default()
-        };
+        let manifest = privacy_manifest(ManifestPrivacyCommitment {
+            id: Some(1),
+            scheme: Some("merkle".to_string()),
+            merkle: Some(ManifestMerkleCommitment {
+                root: Some(
+                    "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                        .to_string(),
+                ),
+                max_depth: Some(16),
+            }),
+        });
         let parsed = LaneManifestRegistry::parse_privacy_commitments("private", &manifest)
             .expect("commitments parsed");
         assert_eq!(parsed.len(), 1);
@@ -2073,16 +2179,11 @@ mod tests {
 
     #[test]
     fn privacy_commitments_reject_snark_scheme_without_real_verifier() {
-        let manifest = ManifestFile {
-            lane: Some("private".to_string()),
-            governance: Some("council".to_string()),
-            privacy_commitments: Some(vec![ManifestPrivacyCommitment {
-                id: Some(2),
-                scheme: Some("snark".to_string()),
-                merkle: None,
-            }]),
-            ..ManifestFile::default()
-        };
+        let manifest = privacy_manifest(ManifestPrivacyCommitment {
+            id: Some(2),
+            scheme: Some("snark".to_string()),
+            merkle: None,
+        });
         let err = LaneManifestRegistry::parse_privacy_commitments("private", &manifest)
             .expect_err("hash-only SNARK commitments must not be admitted");
         assert!(
@@ -2115,22 +2216,7 @@ mod tests {
 
     #[test]
     fn commitment_only_lane_without_commitments_is_rejected() {
-        let mut statuses = BTreeMap::new();
-        statuses.insert(
-            LaneId::new(1),
-            LaneManifestStatus {
-                lane: LaneId::new(1),
-                alias: "private".to_string(),
-                dataspace: DataSpaceId::UNIVERSAL,
-                visibility: LaneVisibility::Restricted,
-                storage: LaneStorageProfile::CommitmentOnly,
-                governance: Some("council".to_string()),
-                manifest_path: Some(PathBuf::from("/tmp/private.manifest.json")),
-                governance_rules: Some(GovernanceRules::default()),
-                privacy_commitments: Vec::new(),
-            },
-        );
-        let registry = LaneManifestRegistry::from_statuses(statuses);
+        let registry = commitment_only_registry(LaneId::new(1), Vec::new());
         let err = registry
             .ensure_lane_ready(LaneId::new(1))
             .expect_err("lane should be gated");
@@ -2142,26 +2228,11 @@ mod tests {
 
     #[test]
     fn commitment_only_lane_with_commitments_is_allowed() {
-        let mut statuses = BTreeMap::new();
         let commitment = LanePrivacyCommitment::merkle(
             LaneCommitmentId::new(1),
             MerkleCommitment::from_root_bytes([0xAA; 32], 12),
         );
-        statuses.insert(
-            LaneId::new(2),
-            LaneManifestStatus {
-                lane: LaneId::new(2),
-                alias: "private".to_string(),
-                dataspace: DataSpaceId::UNIVERSAL,
-                visibility: LaneVisibility::Restricted,
-                storage: LaneStorageProfile::CommitmentOnly,
-                governance: Some("council".to_string()),
-                manifest_path: Some(PathBuf::from("/tmp/private.manifest.json")),
-                governance_rules: Some(GovernanceRules::default()),
-                privacy_commitments: vec![commitment],
-            },
-        );
-        let registry = LaneManifestRegistry::from_statuses(statuses);
+        let registry = commitment_only_registry(LaneId::new(2), vec![commitment]);
         assert!(registry.ensure_lane_ready(LaneId::new(2)).is_ok());
     }
 
@@ -2200,23 +2271,10 @@ mod tests {
 
     #[test]
     fn registry_detects_missing_manifest() {
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "governance".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let registry_cfg = LaneRegistry::default();
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        let lane_catalog = governed_lane_catalog("governance", "parliament");
+        let governance = governance_catalog("parliament");
+        let registry =
+            LaneManifestRegistry::from_config(&lane_catalog, &governance, &LaneRegistry::default());
         let err = registry
             .ensure_lane_ready(LaneId::new(0))
             .expect_err("missing manifest should trigger governance guard");
@@ -2226,29 +2284,9 @@ mod tests {
 
     #[test]
     fn registry_loads_present_manifest() {
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "gov".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
-        let path = dir.path().join("gov.manifest.json");
-        fs::write(&path, r#"{"lane":"gov","governance":"parliament"}"#).expect("write manifest");
-        let registry_cfg = LaneRegistry {
-            manifest_directory: Some(path.parent().unwrap().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        let fixture = ManifestFixture::new("gov", "parliament");
+        fixture.write(r#"{"lane":"gov","governance":"parliament"}"#);
+        let registry = fixture.registry();
         assert!(
             registry.ensure_lane_ready(LaneId::new(0)).is_ok(),
             "manifest should satisfy governance guard"
@@ -2263,37 +2301,18 @@ mod tests {
 
     #[test]
     fn registry_rejects_duplicate_manifest_aliases_in_directory() {
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "gov".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
+        let fixture = ManifestFixture::new("gov", "parliament");
         fs::write(
-            dir.path().join("gov.manifest.json"),
+            fixture.directory.path().join("gov.manifest.json"),
             r#"{"lane":"gov","governance":"parliament"}"#,
         )
         .expect("write manifest");
         fs::write(
-            dir.path().join("gov.json"),
+            fixture.directory.path().join("gov.json"),
             r#"{"lane":"gov","governance":"parliament"}"#,
         )
         .expect("write duplicate manifest");
-        let registry_cfg = LaneRegistry {
-            manifest_directory: Some(dir.path().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        let registry = fixture.registry();
         let err = registry
             .ensure_lane_ready(LaneId::new(0))
             .expect_err("duplicate manifest aliases must keep the lane locked");
@@ -2305,20 +2324,8 @@ mod tests {
 
     #[test]
     fn cache_manifest_overrides_primary_directory() {
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "gov".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
+        let lane_catalog = governed_lane_catalog("gov", "parliament");
+        let governance = governance_catalog("parliament");
 
         let primary_dir = tempdir().expect("primary manifest directory");
         let cache_dir = tempdir().expect("cache manifest directory");
@@ -2334,13 +2341,11 @@ mod tests {
         )
         .expect("write cache manifest");
 
-        let registry_cfg = LaneRegistry {
-            manifest_directory: Some(primary_dir.path().to_path_buf()),
-            cache_directory: Some(cache_dir.path().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        let registry = LaneManifestRegistry::from_config(
+            &lane_catalog,
+            &governance,
+            &registry_config(Some(primary_dir.path()), Some(cache_dir.path())),
+        );
         let status = registry.status(LaneId::new(0)).expect("lane status");
         let rules = status.rules().expect("rules present");
         let expected_ns = Name::from_str("cached").expect("valid namespace");
@@ -2353,16 +2358,7 @@ mod tests {
 
     #[test]
     fn governance_overlay_supplies_missing_module() {
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "council".to_string(),
-                governance: Some("council".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
+        let lane_catalog = governed_lane_catalog("council", "council");
         let governance = GovernanceCatalog::default();
 
         let cache_dir = tempdir().expect("cache manifest directory");
@@ -2377,13 +2373,11 @@ mod tests {
         )
         .expect("write governance overlay");
 
-        let registry_cfg = LaneRegistry {
-            manifest_directory: None,
-            cache_directory: Some(cache_dir.path().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        let registry = LaneManifestRegistry::from_config(
+            &lane_catalog,
+            &governance,
+            &registry_config(None, Some(cache_dir.path())),
+        );
         let status = registry.status(LaneId::new(0)).expect("lane status");
         assert!(
             status.rules().is_some(),
@@ -2397,103 +2391,38 @@ mod tests {
 
     #[test]
     fn manifest_rejects_invalid_validator() {
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "gov".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
-        let path = dir.path().join("gov.manifest.json");
+        let fixture = ManifestFixture::new("gov", "parliament");
         let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone());
-        fs::write(
-            &path,
-            format!(
-                r#"{{"lane":"gov","governance":"parliament","validators":[{{"validator":"not_an_account","peer_id":"{alice_peer}"}}]}}"#
-            ),
-        )
-        .expect("write manifest");
-        let registry_cfg = LaneRegistry {
-            manifest_directory: Some(path.parent().unwrap().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        fixture.write(&format!(
+            r#"{{"lane":"gov","governance":"parliament","validators":[{{"validator":"not_an_account","peer_id":"{alice_peer}"}}]}}"#
+        ));
+        let registry = fixture.registry();
         assert!(registry.ensure_lane_ready(LaneId::new(0)).is_err());
     }
 
     #[test]
     fn manifest_rejects_quorum_larger_than_validator_set() {
         crate::test_alias::ensure();
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "gov".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
-        let path = dir.path().join("gov.manifest.json");
+        let fixture = ManifestFixture::new("gov", "parliament");
         let alice = account_id_literal(&ALICE_ID);
         let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone());
-        fs::write(
-            &path,
-            format!(
-                r#"{{"lane":"gov","governance":"parliament","validators":[{{"validator":"{alice}","peer_id":"{alice_peer}"}}],"quorum":2}}"#
-            ),
-        )
-        .expect("write manifest");
-        let registry_cfg = LaneRegistry {
-            manifest_directory: Some(path.parent().unwrap().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        fixture.write(&format!(
+            r#"{{"lane":"gov","governance":"parliament","validators":[{{"validator":"{alice}","peer_id":"{alice_peer}"}}],"quorum":2}}"#
+        ));
+        let registry = fixture.registry();
         assert!(registry.ensure_lane_ready(LaneId::new(0)).is_err());
     }
 
     #[test]
     fn manifest_parses_validators_and_namespaces() {
         crate::test_alias::ensure();
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "gov".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
-        let path = dir.path().join("gov.manifest.json");
+        let fixture = ManifestFixture::new("gov", "parliament");
         let alice = account_id_literal(&ALICE_ID);
         let bob = account_id_literal(&BOB_ID);
         let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone());
         let bob_peer = PeerId::from(BOB_ID.expect_single_signatory().clone());
-        fs::write(
-            &path,
-            format!(
-                r#"{{
+        fixture.write(&format!(
+            r#"{{
                 "lane": "gov",
                 "governance": "parliament",
                 "validators": [
@@ -2512,15 +2441,8 @@ mod tests {
                     "custom_hook": {{"uri":"https://example.com"}}
                 }}
             }}"#
-            ),
-        )
-        .expect("write manifest");
-        let registry_cfg = LaneRegistry {
-            manifest_directory: Some(path.parent().unwrap().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        ));
+        let registry = fixture.registry();
         assert!(registry.ensure_lane_ready(LaneId::new(0)).is_ok());
         let rules = registry
             .lane_rules(LaneId::new(0))
@@ -2564,26 +2486,12 @@ mod tests {
     #[test]
     fn manifest_rejects_duplicate_protected_namespace() {
         crate::test_alias::ensure();
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
-        let path = dir.path().join("gov.manifest.json");
-        fs::write(
-            &path,
+        let fixture = ManifestFixture::new("gov", "parliament");
+        fixture.write(
             r#"{"lane":"gov","governance":"parliament","protected_namespaces":[" treasury ","treasury"]}"#,
-        )
-        .expect("write manifest");
-
-        let err = LaneManifestRegistry::validate_manifest(
-            &path,
-            LaneId::new(0),
-            "gov",
-            Some("parliament"),
-            &governance,
-        )
-        .expect_err("duplicate protected namespace should fail manifest validation");
+        );
+        let err = fixture
+            .validation_error("duplicate protected namespace should fail manifest validation");
         assert!(
             err.contains("duplicate protected namespace"),
             "expected duplicate namespace rejection, got {err}"
@@ -2593,26 +2501,13 @@ mod tests {
     #[test]
     fn manifest_rejects_duplicate_runtime_upgrade_allowed_id() {
         crate::test_alias::ensure();
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
-        let path = dir.path().join("gov.manifest.json");
-        fs::write(
-            &path,
+        let fixture = ManifestFixture::new("gov", "parliament");
+        fixture.write(
             r#"{"lane":"gov","governance":"parliament","hooks":{"runtime_upgrade":{"allowed_ids":["upgrade-q1"," upgrade-q1 "]}}}"#,
-        )
-        .expect("write manifest");
-
-        let err = LaneManifestRegistry::validate_manifest(
-            &path,
-            LaneId::new(0),
-            "gov",
-            Some("parliament"),
-            &governance,
-        )
-        .expect_err("duplicate runtime upgrade allowed id should fail manifest validation");
+        );
+        let err = fixture.validation_error(
+            "duplicate runtime upgrade allowed id should fail manifest validation",
+        );
         assert!(
             err.contains("allowed_ids entries must not duplicate values"),
             "expected duplicate runtime upgrade id rejection, got {err}"
@@ -2640,10 +2535,7 @@ mod tests {
             ],
         )
         .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
+        let governance = governance_catalog("parliament");
 
         let dir = tempdir().expect("tmp dir");
         let alice = account_id_literal(&ALICE_ID);
@@ -2666,12 +2558,11 @@ mod tests {
             let body = manifest_body.replace("%ALIAS%", alias);
             fs::write(&path, body).expect("write manifest");
         }
-        let registry_cfg = LaneRegistry {
-            manifest_directory: Some(dir.path().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        let registry = LaneManifestRegistry::from_config(
+            &lane_catalog,
+            &governance,
+            &registry_config(Some(dir.path()), None),
+        );
         assert!(registry.ensure_lane_ready(LaneId::new(0)).is_ok());
         assert!(registry.ensure_lane_ready(LaneId::new(1)).is_ok());
 
@@ -2705,149 +2596,53 @@ mod tests {
     #[test]
     fn manifest_rejects_invalid_validator_torii_url() {
         crate::test_alias::ensure();
-        LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "gov".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
-        let path = dir.path().join("gov.manifest.json");
+        let fixture = ManifestFixture::new("gov", "parliament");
         let alice = account_id_literal(&ALICE_ID);
         let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone());
-        fs::write(
-            &path,
-            format!(
-                r#"{{"lane":"gov","governance":"parliament","validators":[{{"validator":"{alice}","peer_id":"{alice_peer}","torii_url":"not-a-url"}}],"quorum":1}}"#
-            ),
-        )
-        .expect("write manifest");
-        let err = LaneManifestRegistry::validate_manifest(
-            &path,
-            LaneId::new(0),
-            "gov",
-            Some("parliament"),
-            &governance,
-        )
-        .expect_err("invalid torii_url should fail manifest validation");
+        fixture.write(&format!(
+            r#"{{"lane":"gov","governance":"parliament","validators":[{{"validator":"{alice}","peer_id":"{alice_peer}","torii_url":"not-a-url"}}],"quorum":1}}"#
+        ));
+        let err = fixture.validation_error("invalid torii_url should fail manifest validation");
         assert!(err.contains("torii_url"));
     }
 
     #[test]
     fn manifest_rejects_legacy_string_validator_entries() {
         crate::test_alias::ensure();
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "gov".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
-        let path = dir.path().join("gov.manifest.json");
+        let fixture = ManifestFixture::new("gov", "parliament");
         let alice = account_id_literal(&ALICE_ID);
-        fs::write(
-            &path,
-            format!(r#"{{"lane":"gov","governance":"parliament","validators":["{alice}"]}}"#),
-        )
-        .expect("write manifest");
-        let registry_cfg = LaneRegistry {
-            manifest_directory: Some(path.parent().unwrap().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        fixture.write(&format!(
+            r#"{{"lane":"gov","governance":"parliament","validators":["{alice}"]}}"#
+        ));
+        let registry = fixture.registry();
         assert!(registry.ensure_lane_ready(LaneId::new(0)).is_err());
     }
 
     #[test]
     fn manifest_rejects_duplicate_validator_binding() {
         crate::test_alias::ensure();
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "gov".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
-        let path = dir.path().join("gov.manifest.json");
+        let fixture = ManifestFixture::new("gov", "parliament");
         let alice = account_id_literal(&ALICE_ID);
         let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone());
         let bob_peer = PeerId::from(BOB_ID.expect_single_signatory().clone());
-        fs::write(
-            &path,
-            format!(
-                r#"{{"lane":"gov","governance":"parliament","validators":[{{"validator":"{alice}","peer_id":"{alice_peer}"}},{{"validator":"{alice}","peer_id":"{bob_peer}"}}]}}"#
-            ),
-        )
-        .expect("write manifest");
-        let registry_cfg = LaneRegistry {
-            manifest_directory: Some(path.parent().unwrap().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        fixture.write(&format!(
+            r#"{{"lane":"gov","governance":"parliament","validators":[{{"validator":"{alice}","peer_id":"{alice_peer}"}},{{"validator":"{alice}","peer_id":"{bob_peer}"}}]}}"#
+        ));
+        let registry = fixture.registry();
         assert!(registry.ensure_lane_ready(LaneId::new(0)).is_err());
     }
 
     #[test]
     fn manifest_rejects_duplicate_peer_binding() {
         crate::test_alias::ensure();
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "gov".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
-        let path = dir.path().join("gov.manifest.json");
+        let fixture = ManifestFixture::new("gov", "parliament");
         let alice = account_id_literal(&ALICE_ID);
         let bob = account_id_literal(&BOB_ID);
         let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone());
-        fs::write(
-            &path,
-            format!(
-                r#"{{"lane":"gov","governance":"parliament","validators":[{{"validator":"{alice}","peer_id":"{alice_peer}"}},{{"validator":"{bob}","peer_id":"{alice_peer}"}}]}}"#
-            ),
-        )
-        .expect("write manifest");
-        let registry_cfg = LaneRegistry {
-            manifest_directory: Some(path.parent().unwrap().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        fixture.write(&format!(
+            r#"{{"lane":"gov","governance":"parliament","validators":[{{"validator":"{alice}","peer_id":"{alice_peer}"}},{{"validator":"{bob}","peer_id":"{alice_peer}"}}]}}"#
+        ));
+        let registry = fixture.registry();
         assert!(registry.ensure_lane_ready(LaneId::new(0)).is_err());
     }
 }

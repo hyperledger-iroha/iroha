@@ -1037,6 +1037,35 @@ signature_threshold = 1
             .expect("load config with valid SoraFS admission")
     }
 
+    fn storage_budget_test_root(max_wsv_memory_bytes: u64) -> Root {
+        let mut root = minimal_root();
+        root.nexus.enabled = true;
+        root.nexus.storage.max_wsv_memory_bytes = Bytes(max_wsv_memory_bytes);
+        root.nexus.storage.disk_budget_weights = NexusStorageWeights {
+            kura_blocks_bps: 5_000,
+            wsv_snapshots_bps: 2_000,
+            sorafs_bps: 2_000,
+            soranet_spool_bps: 500,
+            soravpn_spool_bps: 500,
+        };
+        root.tiered_state.enabled = false;
+        root.tiered_state.cold_store_root = None;
+        root.tiered_state.da_store_root = None;
+        root.kura.max_disk_usage_bytes = Bytes(0);
+        root.tiered_state.max_cold_bytes = Bytes(0);
+        root.torii.sorafs_storage.max_capacity_bytes = Bytes(0);
+        root.streaming.soranet.provision_spool_max_bytes = Bytes(0);
+        root.streaming.soravpn.provision_spool_max_bytes = Bytes(0);
+        root
+    }
+
+    fn kura_filesystem_budget(bytes: u64) -> NexusStorageFilesystemBudget {
+        NexusStorageFilesystemBudget {
+            budget_bytes: NonZeroU64::new(bytes).expect("non-zero budget"),
+            components: vec![NexusStorageBudgetComponent::Kura],
+        }
+    }
+
     #[test]
     fn apply_sora_profile_leaves_discovery_disabled_without_admission() {
         let mut root = minimal_root();
@@ -1175,25 +1204,8 @@ signature_threshold = 1
 
     #[test]
     fn apply_storage_budget_clamps_component_caps() {
-        let mut root = minimal_root();
-        root.nexus.enabled = true;
+        let mut root = storage_budget_test_root(512);
         root.nexus.storage.local_budget_bytes = Some(Bytes(1_000));
-        root.nexus.storage.max_wsv_memory_bytes = Bytes(512);
-        root.nexus.storage.disk_budget_weights = NexusStorageWeights {
-            kura_blocks_bps: 5_000,
-            wsv_snapshots_bps: 2_000,
-            sorafs_bps: 2_000,
-            soranet_spool_bps: 500,
-            soravpn_spool_bps: 500,
-        };
-        root.tiered_state.enabled = false;
-        root.tiered_state.cold_store_root = None;
-        root.tiered_state.da_store_root = None;
-        root.kura.max_disk_usage_bytes = Bytes(0);
-        root.tiered_state.max_cold_bytes = Bytes(0);
-        root.torii.sorafs_storage.max_capacity_bytes = Bytes(0);
-        root.streaming.soranet.provision_spool_max_bytes = Bytes(0);
-        root.streaming.soravpn.provision_spool_max_bytes = Bytes(0);
 
         root.apply_storage_budget();
 
@@ -1224,8 +1236,7 @@ signature_threshold = 1
 
     #[test]
     fn apply_derived_storage_budget_uses_filesystem_group_caps() {
-        let mut root = minimal_root();
-        root.nexus.enabled = true;
+        let mut root = storage_budget_test_root(256);
         let filesystem_budgets = vec![
             NexusStorageFilesystemBudget {
                 budget_bytes: NonZeroU64::new(800).expect("non-zero budget"),
@@ -1243,23 +1254,6 @@ signature_threshold = 1
                 ],
             },
         ];
-        root.nexus.storage.max_wsv_memory_bytes = Bytes(256);
-        root.nexus.storage.disk_budget_weights = NexusStorageWeights {
-            kura_blocks_bps: 5_000,
-            wsv_snapshots_bps: 2_000,
-            sorafs_bps: 2_000,
-            soranet_spool_bps: 500,
-            soravpn_spool_bps: 500,
-        };
-        root.tiered_state.enabled = false;
-        root.tiered_state.cold_store_root = None;
-        root.tiered_state.da_store_root = None;
-        root.kura.max_disk_usage_bytes = Bytes(0);
-        root.tiered_state.max_cold_bytes = Bytes(0);
-        root.torii.sorafs_storage.max_capacity_bytes = Bytes(0);
-        root.streaming.soranet.provision_spool_max_bytes = Bytes(0);
-        root.streaming.soravpn.provision_spool_max_bytes = Bytes(0);
-
         let aggregate = root
             .apply_derived_storage_budget(&filesystem_budgets)
             .expect("valid filesystem budgets");
@@ -1288,12 +1282,8 @@ signature_threshold = 1
         root.nexus.storage.local_budget_bytes = None;
         root.nexus.storage.disk_budget_weights = NexusStorageWeights::default();
         root.kura.max_disk_usage_bytes = Bytes(1_000);
-        let budget = |bytes| NexusStorageFilesystemBudget {
-            budget_bytes: NonZeroU64::new(bytes).expect("non-zero budget"),
-            components: vec![NexusStorageBudgetComponent::Kura],
-        };
 
-        root.apply_derived_storage_budget(&[budget(200)])
+        root.apply_derived_storage_budget(&[kura_filesystem_budget(200)])
             .expect("valid filesystem budget");
         assert_eq!(root.kura.max_disk_usage_bytes.get(), 200);
 
@@ -1307,7 +1297,7 @@ signature_threshold = 1
             "an absent operator budget must not erase the runtime-derived effective budget"
         );
 
-        root.apply_derived_storage_budget(&[budget(800)])
+        root.apply_derived_storage_budget(&[kura_filesystem_budget(800)])
             .expect("valid filesystem budget");
         assert_eq!(
             root.kura.max_disk_usage_bytes.get(),
@@ -1328,13 +1318,12 @@ signature_threshold = 1
     fn derived_storage_budget_rejects_an_overflowing_internal_aggregate() {
         let mut root = minimal_root();
         root.nexus.enabled = true;
-        let budget = |bytes| NexusStorageFilesystemBudget {
-            budget_bytes: NonZeroU64::new(bytes).expect("non-zero budget"),
-            components: vec![NexusStorageBudgetComponent::Kura],
-        };
 
         let error = root
-            .apply_derived_storage_budget(&[budget(u64::MAX), budget(1)])
+            .apply_derived_storage_budget(&[
+                kura_filesystem_budget(u64::MAX),
+                kura_filesystem_budget(1),
+            ])
             .expect_err("the aggregate must use checked arithmetic");
 
         assert_eq!(error, NexusStorageBudgetApplicationError::AggregateOverflow);
@@ -2645,17 +2634,7 @@ impl Default for Governance {
                 })
                 .collect(),
             runtime_upgrade_provenance: RuntimeUpgradeProvenancePolicy::default(),
-            citizen_service: CitizenServiceDiscipline {
-                seat_cooldown_blocks: defaults::governance::citizen_service::SEAT_COOLDOWN_BLOCKS,
-                max_seats_per_epoch: defaults::governance::citizen_service::MAX_SEATS_PER_EPOCH,
-                free_declines_per_epoch:
-                    defaults::governance::citizen_service::FREE_DECLINES_PER_EPOCH,
-                decline_slash_bps: defaults::governance::citizen_service::DECLINE_SLASH_BPS,
-                no_show_slash_bps: defaults::governance::citizen_service::NO_SHOW_SLASH_BPS,
-                misconduct_slash_bps: defaults::governance::citizen_service::MISCONDUCT_SLASH_BPS,
-                role_bond_multipliers: defaults::governance::citizen_service::role_bond_multipliers(
-                ),
-            },
+            citizen_service: CitizenServiceDiscipline::default(),
             viral_incentives: ViralIncentives::default(),
             sorafs_pin_policy: SorafsPinPolicyConstraints::default(),
             sorafs_pin_fee_asset_id: defaults::governance::sorafs_pin_fee::asset_id()
@@ -12936,6 +12915,85 @@ mod tests_npos_timeouts {
         )
     }
 
+    fn lane_metadata(id: u32, alias: &str, shard_id: Option<&str>) -> LaneConfigMetadata {
+        let mut metadata = BTreeMap::new();
+        if let Some(shard_id) = shard_id {
+            metadata.insert("da_shard_id".to_string(), shard_id.to_string());
+        }
+        LaneConfigMetadata {
+            id: LaneId::new(id),
+            alias: alias.into(),
+            metadata,
+            ..LaneConfigMetadata::default()
+        }
+    }
+
+    enum InvalidConcurrencyCase {
+        ZeroSchedulerStack,
+        TokioStackBelowMinimum,
+        TokioStackAboveMaximum,
+        ZeroGasStackMultiplier,
+        SumeragiStackBelowMinimum,
+        KnownUnsafeSumeragiStack,
+        SumeragiStackAboveMaximum,
+        GuestStackAboveMaximum,
+    }
+
+    fn assert_invalid_concurrency(case: InvalidConcurrencyCase) {
+        let mut config = Concurrency::from_defaults();
+        let message = match case {
+            InvalidConcurrencyCase::ZeroSchedulerStack => {
+                config.scheduler_stack_bytes = 0;
+                "zero stack should be invalid"
+            }
+            InvalidConcurrencyCase::TokioStackBelowMinimum => {
+                config.tokio_stack_bytes = defaults::concurrency::TOKIO_STACK_BYTES_MIN - 1;
+                "Tokio stack below minimum must fail"
+            }
+            InvalidConcurrencyCase::TokioStackAboveMaximum => {
+                config.tokio_stack_bytes = defaults::concurrency::TOKIO_STACK_BYTES_MAX + 1;
+                "Tokio stack above maximum must fail"
+            }
+            InvalidConcurrencyCase::ZeroGasStackMultiplier => {
+                config.gas_to_stack_multiplier = 0;
+                "zero multiplier should be invalid"
+            }
+            InvalidConcurrencyCase::SumeragiStackBelowMinimum => {
+                config.sumeragi_stack_bytes = defaults::concurrency::SUMERAGI_STACK_BYTES_MIN - 1;
+                "Sumeragi stack below minimum must fail"
+            }
+            InvalidConcurrencyCase::KnownUnsafeSumeragiStack => {
+                config.sumeragi_stack_bytes = 32 * 1024 * 1024;
+                "known unsafe Sumeragi stack size must fail"
+            }
+            InvalidConcurrencyCase::SumeragiStackAboveMaximum => {
+                config.sumeragi_stack_bytes = defaults::concurrency::SUMERAGI_STACK_BYTES_MAX + 1;
+                "Sumeragi stack above maximum must fail"
+            }
+            InvalidConcurrencyCase::GuestStackAboveMaximum => {
+                config.guest_stack_bytes = defaults::concurrency::GUEST_STACK_BYTES_MAX + 1;
+                "guest stack beyond max must fail"
+            }
+        };
+
+        let error = config.validate().expect_err(message);
+        assert!(matches!(
+            error.current_context(),
+            ParseError::InvalidConcurrencyConfig
+        ));
+    }
+
+    fn assert_fraud_monitoring_timeouts(config: &FraudMonitoring) {
+        assert_eq!(
+            config.connect_timeout,
+            defaults::fraud_monitoring::CONNECT_TIMEOUT
+        );
+        assert_eq!(
+            config.request_timeout,
+            defaults::fraud_monitoring::REQUEST_TIMEOUT
+        );
+    }
+
     #[test]
     fn torii_operator_auth_defaults_match_expected() {
         let auth = ToriiOperatorAuth::default();
@@ -12955,14 +13013,7 @@ mod tests_npos_timeouts {
 
     #[test]
     fn concurrency_validate_rejects_zero_stacks() {
-        let mut cfg = Concurrency::from_defaults();
-        cfg.scheduler_stack_bytes = 0;
-
-        let err = cfg.validate().expect_err("zero stack should be invalid");
-        assert!(matches!(
-            err.current_context(),
-            ParseError::InvalidConcurrencyConfig
-        ));
+        assert_invalid_concurrency(InvalidConcurrencyCase::ZeroSchedulerStack);
     }
 
     #[test]
@@ -12978,100 +13029,37 @@ mod tests_npos_timeouts {
 
     #[test]
     fn concurrency_validate_rejects_tokio_stack_below_minimum() {
-        let mut cfg = Concurrency::from_defaults();
-        cfg.tokio_stack_bytes = defaults::concurrency::TOKIO_STACK_BYTES_MIN - 1;
-
-        let err = cfg
-            .validate()
-            .expect_err("Tokio stack below minimum must fail");
-        assert!(matches!(
-            err.current_context(),
-            ParseError::InvalidConcurrencyConfig
-        ));
+        assert_invalid_concurrency(InvalidConcurrencyCase::TokioStackBelowMinimum);
     }
 
     #[test]
     fn concurrency_validate_rejects_tokio_stack_above_maximum() {
-        let mut cfg = Concurrency::from_defaults();
-        cfg.tokio_stack_bytes = defaults::concurrency::TOKIO_STACK_BYTES_MAX + 1;
-
-        let err = cfg
-            .validate()
-            .expect_err("Tokio stack above maximum must fail");
-        assert!(matches!(
-            err.current_context(),
-            ParseError::InvalidConcurrencyConfig
-        ));
+        assert_invalid_concurrency(InvalidConcurrencyCase::TokioStackAboveMaximum);
     }
 
     #[test]
     fn concurrency_validate_rejects_zero_gas_stack_multiplier() {
-        let mut cfg = Concurrency::from_defaults();
-        cfg.gas_to_stack_multiplier = 0;
-
-        let err = cfg
-            .validate()
-            .expect_err("zero multiplier should be invalid");
-        assert!(matches!(
-            err.current_context(),
-            ParseError::InvalidConcurrencyConfig
-        ));
+        assert_invalid_concurrency(InvalidConcurrencyCase::ZeroGasStackMultiplier);
     }
 
     #[test]
     fn concurrency_validate_rejects_too_small_sumeragi_stack() {
-        let mut cfg = Concurrency::from_defaults();
-        cfg.sumeragi_stack_bytes = defaults::concurrency::SUMERAGI_STACK_BYTES_MIN - 1;
-
-        let err = cfg
-            .validate()
-            .expect_err("Sumeragi stack below minimum must fail");
-        assert!(matches!(
-            err.current_context(),
-            ParseError::InvalidConcurrencyConfig
-        ));
+        assert_invalid_concurrency(InvalidConcurrencyCase::SumeragiStackBelowMinimum);
     }
 
     #[test]
     fn concurrency_validate_rejects_known_unsafe_sumeragi_stack() {
-        let mut cfg = Concurrency::from_defaults();
-        cfg.sumeragi_stack_bytes = 32 * 1024 * 1024;
-
-        let err = cfg
-            .validate()
-            .expect_err("known unsafe Sumeragi stack size must fail");
-        assert!(matches!(
-            err.current_context(),
-            ParseError::InvalidConcurrencyConfig
-        ));
+        assert_invalid_concurrency(InvalidConcurrencyCase::KnownUnsafeSumeragiStack);
     }
 
     #[test]
     fn concurrency_validate_rejects_excessive_sumeragi_stack() {
-        let mut cfg = Concurrency::from_defaults();
-        cfg.sumeragi_stack_bytes = defaults::concurrency::SUMERAGI_STACK_BYTES_MAX + 1;
-
-        let err = cfg
-            .validate()
-            .expect_err("Sumeragi stack above maximum must fail");
-        assert!(matches!(
-            err.current_context(),
-            ParseError::InvalidConcurrencyConfig
-        ));
+        assert_invalid_concurrency(InvalidConcurrencyCase::SumeragiStackAboveMaximum);
     }
 
     #[test]
     fn concurrency_validate_rejects_excessive_guest_stack() {
-        let mut cfg = Concurrency::from_defaults();
-        cfg.guest_stack_bytes = defaults::concurrency::GUEST_STACK_BYTES_MAX + 1;
-
-        let err = cfg
-            .validate()
-            .expect_err("guest stack beyond max must fail");
-        assert!(matches!(
-            err.current_context(),
-            ParseError::InvalidConcurrencyConfig
-        ));
+        assert_invalid_concurrency(InvalidConcurrencyCase::GuestStackAboveMaximum);
     }
 
     #[test]
@@ -13081,16 +13069,9 @@ mod tests_npos_timeouts {
 
     #[test]
     fn lane_config_uses_metadata_shard_id() {
-        let mut metadata = BTreeMap::new();
-        metadata.insert("da_shard_id".to_string(), "9".to_string());
         let catalog = LaneCatalog::new(
             NonZeroU32::new(6).expect("lane count"),
-            vec![LaneConfigMetadata {
-                id: LaneId::new(5),
-                alias: "lane5".into(),
-                metadata,
-                ..LaneConfigMetadata::default()
-            }],
+            vec![lane_metadata(5, "lane5", Some("9"))],
         )
         .expect("lane catalog");
 
@@ -13102,22 +13083,11 @@ mod tests_npos_timeouts {
 
     #[test]
     fn shard_mapping_exposes_lane_binding() {
-        let mut metadata = BTreeMap::new();
-        metadata.insert("da_shard_id".to_string(), "7".to_string());
         let catalog = LaneCatalog::new(
             NonZeroU32::new(2).expect("lane count"),
             vec![
-                LaneConfigMetadata {
-                    id: LaneId::new(0),
-                    alias: "lane1".into(),
-                    metadata,
-                    ..LaneConfigMetadata::default()
-                },
-                LaneConfigMetadata {
-                    id: LaneId::new(1),
-                    alias: "lane2".into(),
-                    ..LaneConfigMetadata::default()
-                },
+                lane_metadata(0, "lane1", Some("7")),
+                lane_metadata(1, "lane2", None),
             ],
         )
         .expect("lane catalog");
@@ -13131,11 +13101,7 @@ mod tests_npos_timeouts {
     fn shard_defaults_to_lane_id_when_metadata_missing() {
         let catalog = LaneCatalog::new(
             NonZeroU32::new(4).expect("lane count"),
-            vec![LaneConfigMetadata {
-                id: LaneId::new(3),
-                alias: "lane3".into(),
-                ..LaneConfigMetadata::default()
-            }],
+            vec![lane_metadata(3, "lane3", None)],
         )
         .expect("lane catalog");
 
@@ -13343,20 +13309,16 @@ mod tests_npos_timeouts {
 
     #[test]
     fn telemetry_profile_capabilities_match_expectations() {
-        let disabled = TelemetryProfile::Disabled.capabilities();
-        assert!(!disabled.metrics_enabled());
-        assert!(!disabled.expensive_metrics_enabled());
-        assert!(!disabled.developer_outputs_enabled());
-
-        let operator = TelemetryProfile::Operator.capabilities();
-        assert!(operator.metrics_enabled());
-        assert!(!operator.expensive_metrics_enabled());
-        assert!(!operator.developer_outputs_enabled());
-
-        let full = TelemetryProfile::Full.capabilities();
-        assert!(full.metrics_enabled());
-        assert!(full.expensive_metrics_enabled());
-        assert!(full.developer_outputs_enabled());
+        for (profile, metrics, expensive_metrics, developer_outputs) in [
+            (TelemetryProfile::Disabled, false, false, false),
+            (TelemetryProfile::Operator, true, false, false),
+            (TelemetryProfile::Full, true, true, true),
+        ] {
+            let capabilities = profile.capabilities();
+            assert_eq!(capabilities.metrics_enabled(), metrics);
+            assert_eq!(capabilities.expensive_metrics_enabled(), expensive_metrics);
+            assert_eq!(capabilities.developer_outputs_enabled(), developer_outputs);
+        }
 
         let combined = TelemetryCapabilities::from(TelemetryProfile::Developer)
             .union(TelemetryCapabilities::from(TelemetryProfile::Extended));
@@ -13369,22 +13331,17 @@ mod tests_npos_timeouts {
     fn telemetry_profile_from_user_enum_round_trips() {
         use super::user;
 
-        assert_eq!(
-            TelemetryProfile::from(user::TelemetryProfile::Operator),
-            TelemetryProfile::Operator
-        );
-        assert_eq!(
-            TelemetryProfile::from(user::TelemetryProfile::Extended),
-            TelemetryProfile::Extended
-        );
-        assert_eq!(
-            TelemetryProfile::from(user::TelemetryProfile::Developer),
-            TelemetryProfile::Developer
-        );
-        assert_eq!(
-            TelemetryProfile::from(user::TelemetryProfile::Full),
-            TelemetryProfile::Full
-        );
+        for (user, actual) in [
+            (user::TelemetryProfile::Operator, TelemetryProfile::Operator),
+            (user::TelemetryProfile::Extended, TelemetryProfile::Extended),
+            (
+                user::TelemetryProfile::Developer,
+                TelemetryProfile::Developer,
+            ),
+            (user::TelemetryProfile::Full, TelemetryProfile::Full),
+        ] {
+            assert_eq!(TelemetryProfile::from(user), actual);
+        }
     }
 
     #[test]
@@ -13402,14 +13359,7 @@ mod tests_npos_timeouts {
         );
         assert_eq!(cfg.service_endpoints.len(), 1);
         assert_eq!(cfg.service_endpoints[0], url);
-        assert_eq!(
-            cfg.connect_timeout,
-            defaults::fraud_monitoring::CONNECT_TIMEOUT
-        );
-        assert_eq!(
-            cfg.request_timeout,
-            defaults::fraud_monitoring::REQUEST_TIMEOUT
-        );
+        assert_fraud_monitoring_timeouts(&cfg);
         assert_eq!(cfg.missing_assessment_grace, Duration::from_secs(5));
         assert_eq!(cfg.required_minimum_band, Some(FraudRiskBand::High));
     }
@@ -13419,14 +13369,7 @@ mod tests_npos_timeouts {
         let cfg = FraudMonitoring::default();
         assert!(!cfg.enabled);
         assert!(cfg.service_endpoints.is_empty());
-        assert_eq!(
-            cfg.connect_timeout,
-            defaults::fraud_monitoring::CONNECT_TIMEOUT
-        );
-        assert_eq!(
-            cfg.request_timeout,
-            defaults::fraud_monitoring::REQUEST_TIMEOUT
-        );
+        assert_fraud_monitoring_timeouts(&cfg);
         assert_eq!(
             cfg.missing_assessment_grace,
             Duration::from_secs(defaults::fraud_monitoring::MISSING_ASSESSMENT_GRACE_SECS,)

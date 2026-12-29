@@ -3807,6 +3807,50 @@ impl IVM {
         }
     }
 
+    #[inline(always)]
+    fn execute_wide_signature_verify(
+        &mut self,
+        instr: u32,
+        length: u32,
+        scheme: crate::signature::SignatureScheme,
+    ) -> Result<(), VMError> {
+        let rd = instruction::wide::rd(instr);
+        let rs1 = instruction::wide::rs1(instr);
+        let rs2 = instruction::wide::rs2(instr);
+        if self.zk_mode
+            && (self.registers.tag(rd) || self.registers.tag(rs1) || self.registers.tag(rs2))
+        {
+            return Err(VMError::PrivacyViolation);
+        }
+        let msg_ptr = self.registers.get(rs1);
+        let sig_ptr = self.registers.get(rs2);
+        let pk_ptr = self.registers.get(rd);
+        let ok = if let (Some(tlv_msg), Some(tlv_sig), Some(tlv_pk)) = (
+            self.validate_public_crypto_tlv(msg_ptr)?,
+            self.validate_public_crypto_tlv(sig_ptr)?,
+            self.validate_public_crypto_tlv(pk_ptr)?,
+        ) {
+            let types_ok = tlv_msg.type_id_raw() == crate::pointer_abi::PointerType::Blob as u16
+                && tlv_sig.type_id_raw() == crate::pointer_abi::PointerType::Blob as u16
+                && tlv_pk.type_id_raw() == crate::pointer_abi::PointerType::Blob as u16;
+            types_ok
+                && crate::signature::verify_signature(
+                    scheme,
+                    tlv_msg.payload,
+                    tlv_sig.payload,
+                    tlv_pk.payload,
+                )
+        } else {
+            false
+        };
+        self.registers.set(rd, if ok { 1 } else { 0 });
+        if self.zk_mode {
+            self.registers.set_tag(rd, false);
+        }
+        self.advance_sequential(length);
+        Ok(())
+    }
+
     /// Validate a pointer-ABI TLV in the INPUT region and return its decoded view.
     pub fn validate_input_tlv(&self, ptr: u64) -> Result<crate::pointer_abi::Tlv<'_>, VMError> {
         let input_end = Memory::INPUT_START
@@ -4708,6 +4752,169 @@ impl IVM {
         }
     }
 
+    #[inline(always)]
+    fn advance_sequential(&mut self, length: u32) {
+        self.pc = self.pc.wrapping_add(length as u64);
+        self.cycles += 1;
+    }
+
+    #[inline(always)]
+    fn finish_wide_result(&mut self, rd: usize, value: u64, tag: Option<bool>, length: u32) {
+        self.registers.set(rd, value);
+        self.zk_apply_tag(rd, tag);
+        self.advance_sequential(length);
+    }
+
+    #[inline(always)]
+    fn wide_branch_operands(&self, instr: u32) -> Result<(u64, u64, i64), VMError> {
+        let rs = instruction::wide::rd(instr);
+        let rt = instruction::wide::rs1(instr);
+        if self.zk_mode && (self.registers.tag(rs) || self.registers.tag(rt)) {
+            return Err(VMError::PrivacyViolation);
+        }
+        Ok((
+            self.registers.get(rs),
+            self.registers.get(rt),
+            i64::from(instruction::wide::imm8(instr)),
+        ))
+    }
+
+    #[inline(always)]
+    fn apply_wide_branch(&mut self, length: u32, offset: i64, taken: bool) {
+        let predicted = self.branch_predictor.predict(self.pc);
+        self.branch_predictions += 1;
+        if likely(predicted == taken) {
+            self.branch_correct += 1;
+        } else {
+            self.cycles += 1;
+        }
+        self.branch_predictor.update(self.pc, taken);
+        if taken {
+            self.pc = ((self.pc as i64) + offset * 4) as u64;
+        } else {
+            self.pc = self.pc.wrapping_add(length as u64);
+        }
+        self.cycles += 1;
+    }
+
+    #[inline(always)]
+    fn execute_vector_bitwise(
+        &mut self,
+        instr: u32,
+        length: u32,
+        wide_op: u8,
+    ) -> Result<(), VMError> {
+        if unlikely(!self.vector_enabled) {
+            return Err(VMError::VectorExtensionDisabled);
+        }
+        let vl = self.vector_length.max(1);
+        let stride = vl;
+        let rd = Self::VECTOR_BASE + instruction::wide::rd(instr) * stride;
+        let rs = Self::VECTOR_BASE + instruction::wide::rs1(instr) * stride;
+        let rt = Self::VECTOR_BASE + instruction::wide::rs2(instr) * stride;
+        if rd + vl > 256 || rs + vl > 256 || rt + vl > 256 {
+            return Err(VMError::RegisterOutOfBounds);
+        }
+        let mut lane = 0usize;
+        while lane + 4 <= vl {
+            let mut a = [0u32; 4];
+            let mut b = [0u32; 4];
+            for offset in 0..4 {
+                let idx = lane + offset;
+                if self.zk_mode {
+                    let taga = self.registers.tag(rs + idx);
+                    let tagb = self.registers.tag(rt + idx);
+                    if taga != tagb {
+                        return Err(VMError::PrivacyViolation);
+                    }
+                    self.registers.set_tag(rd + idx, taga);
+                }
+                a[offset] = self.registers.get(rs + idx) as u32;
+                b[offset] = self.registers.get(rt + idx) as u32;
+            }
+            let out = match wide_op {
+                instruction::wide::crypto::VAND => vector::vand(a, b),
+                instruction::wide::crypto::VXOR => vector::vxor(a, b),
+                instruction::wide::crypto::VOR => vector::vor(a, b),
+                _ => unreachable!("non-bitwise vector opcode"),
+            };
+            for (offset, value) in out.iter().enumerate() {
+                self.registers.set(rd + lane + offset, u64::from(*value));
+            }
+            lane += 4;
+        }
+        for idx in lane..vl {
+            if self.zk_mode {
+                let taga = self.registers.tag(rs + idx);
+                let tagb = self.registers.tag(rt + idx);
+                if taga != tagb {
+                    return Err(VMError::PrivacyViolation);
+                }
+                self.registers.set_tag(rd + idx, taga);
+            }
+            let a = self.registers.get(rs + idx) as u32;
+            let b = self.registers.get(rt + idx) as u32;
+            let out = match wide_op {
+                instruction::wide::crypto::VAND => a & b,
+                instruction::wide::crypto::VXOR => a ^ b,
+                instruction::wide::crypto::VOR => a | b,
+                _ => unreachable!("non-bitwise vector opcode"),
+            };
+            self.registers.set(rd + idx, u64::from(out));
+        }
+        self.advance_sequential(length);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn execute_wide_aes_round(
+        &mut self,
+        instr: u32,
+        length: u32,
+        decrypt: bool,
+    ) -> Result<(), VMError> {
+        if unlikely(!self.vector_enabled) {
+            return Err(VMError::VectorExtensionDisabled);
+        }
+        let rd = instruction::wide::rd(instr);
+        let rs_state = instruction::wide::rs1(instr);
+        let rs_key = instruction::wide::rs2(instr);
+        if rd + 1 >= 256 || rs_state + 1 >= 256 || rs_key + 1 >= 256 {
+            return Err(VMError::RegisterOutOfBounds);
+        }
+        if self.zk_mode {
+            let state_tag_lo = self.registers.tag(rs_state);
+            let state_tag_hi = self.registers.tag(rs_state + 1);
+            let key_tag_lo = self.registers.tag(rs_key);
+            let key_tag_hi = self.registers.tag(rs_key + 1);
+            if state_tag_lo != state_tag_hi
+                || key_tag_lo != key_tag_hi
+                || state_tag_lo != key_tag_lo
+            {
+                return Err(VMError::PrivacyViolation);
+            }
+            self.registers.set_tag(rd, state_tag_lo);
+            self.registers.set_tag(rd + 1, state_tag_lo);
+        }
+        let mut state = [0u8; 16];
+        state[..8].copy_from_slice(&self.registers.get(rs_state).to_le_bytes());
+        state[8..].copy_from_slice(&self.registers.get(rs_state + 1).to_le_bytes());
+        let mut round_key = [0u8; 16];
+        round_key[..8].copy_from_slice(&self.registers.get(rs_key).to_le_bytes());
+        round_key[8..].copy_from_slice(&self.registers.get(rs_key + 1).to_le_bytes());
+        let out = if decrypt {
+            crate::aes::aesdec(state, round_key)
+        } else {
+            crate::aes::aesenc(state, round_key)
+        };
+        self.registers
+            .set(rd, u64::from_le_bytes(out[..8].try_into().unwrap()));
+        self.registers
+            .set(rd + 1, u64::from_le_bytes(out[8..].try_into().unwrap()));
+        self.advance_sequential(length);
+        Ok(())
+    }
+
     #[inline]
     fn debit_gas(&mut self, gas: u64) -> Result<(), VMError> {
         if unlikely(self.gas_remaining < gas) {
@@ -5101,8 +5308,7 @@ impl IVM {
                         if self.zk_mode {
                             self.registers.set_tag(rd, false);
                         }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::system::SCALL => {
@@ -5111,8 +5317,7 @@ impl IVM {
                             return Err(VMError::UnknownSyscall(imm8));
                         }
                         self.execute_syscall(host, imm8)?;
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::system::SYSTEM => {
@@ -5121,8 +5326,7 @@ impl IVM {
                             return Err(VMError::UnknownSyscall(number));
                         }
                         self.execute_syscall(host, number)?;
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::arithmetic::ADD => {
@@ -5134,10 +5338,7 @@ impl IVM {
                             .registers
                             .get(rs1)
                             .wrapping_add(self.registers.get(rs2));
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::SUB => {
@@ -5149,10 +5350,7 @@ impl IVM {
                             .registers
                             .get(rs1)
                             .wrapping_sub(self.registers.get(rs2));
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::AND => {
@@ -5161,10 +5359,7 @@ impl IVM {
                         let rs2 = instruction::wide::rs2(instr);
                         let tag = self.zk_match_tags(rs1, rs2)?;
                         let val = self.registers.get(rs1) & self.registers.get(rs2);
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::OR => {
@@ -5173,10 +5368,7 @@ impl IVM {
                         let rs2 = instruction::wide::rs2(instr);
                         let tag = self.zk_match_tags(rs1, rs2)?;
                         let val = self.registers.get(rs1) | self.registers.get(rs2);
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::XOR => {
@@ -5185,10 +5377,7 @@ impl IVM {
                         let rs2 = instruction::wide::rs2(instr);
                         let tag = self.zk_match_tags(rs1, rs2)?;
                         let val = self.registers.get(rs1) ^ self.registers.get(rs2);
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::SLL => {
@@ -5197,10 +5386,7 @@ impl IVM {
                         let rs2 = instruction::wide::rs2(instr);
                         let tag = self.zk_match_tags(rs1, rs2)?;
                         let val = self.registers.get(rs1) << (self.registers.get(rs2) & 0x3f);
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::SRL => {
@@ -5209,10 +5395,7 @@ impl IVM {
                         let rs2 = instruction::wide::rs2(instr);
                         let tag = self.zk_match_tags(rs1, rs2)?;
                         let val = self.registers.get(rs1) >> (self.registers.get(rs2) & 0x3f);
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::SRA => {
@@ -5223,10 +5406,7 @@ impl IVM {
                         let val = ((self.registers.get(rs1) as i64)
                             >> (self.registers.get(rs2) & 0x3f))
                             as u64;
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::MUL => {
@@ -5238,10 +5418,7 @@ impl IVM {
                             .registers
                             .get(rs1)
                             .wrapping_mul(self.registers.get(rs2));
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::MULH => {
@@ -5252,10 +5429,7 @@ impl IVM {
                         let a = self.registers.get(rs1) as i64 as i128;
                         let b = self.registers.get(rs2) as i64 as i128;
                         let val = ((a * b) >> 64) as u64;
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::MULHU => {
@@ -5266,10 +5440,7 @@ impl IVM {
                         let prod = (self.registers.get(rs1) as u128)
                             .wrapping_mul(self.registers.get(rs2) as u128);
                         let val = (prod >> 64) as u64;
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::MULHSU => {
@@ -5280,10 +5451,7 @@ impl IVM {
                         let a = self.registers.get(rs1) as i64 as i128;
                         let b = self.registers.get(rs2) as u64 as i128;
                         let val = ((a * b) >> 64) as u64;
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::DIV => {
@@ -5295,10 +5463,7 @@ impl IVM {
                         let num = self.registers.get(rs1) as i64;
                         let denom = self.registers.get(rs2) as i64;
                         let val = checked_div_i64(num, denom)?;
-                        self.registers.set(rd, val as u64);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val as u64, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::DIVU => {
@@ -5312,10 +5477,7 @@ impl IVM {
                             return Err(VMError::AssertionFailed);
                         }
                         let val = self.registers.get(rs1) / denom;
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::REM => {
@@ -5327,10 +5489,7 @@ impl IVM {
                         let num = self.registers.get(rs1) as i64;
                         let denom = self.registers.get(rs2) as i64;
                         let val = checked_rem_i64(num, denom)?;
-                        self.registers.set(rd, val as u64);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val as u64, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::REMU => {
@@ -5344,10 +5503,7 @@ impl IVM {
                             return Err(VMError::AssertionFailed);
                         }
                         let val = self.registers.get(rs1) % denom;
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::SLT => {
@@ -5359,8 +5515,7 @@ impl IVM {
                         let rhs = self.registers.get(rs2) as i64;
                         self.registers.set(rd, u64::from(lhs < rhs));
                         self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::arithmetic::SLTU => {
@@ -5372,8 +5527,7 @@ impl IVM {
                         let rhs = self.registers.get(rs2);
                         self.registers.set(rd, u64::from(lhs < rhs));
                         self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::arithmetic::SEQ => {
@@ -5385,8 +5539,7 @@ impl IVM {
                         let rhs = self.registers.get(rs2);
                         self.registers.set(rd, u64::from(lhs == rhs));
                         self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::arithmetic::SNE => {
@@ -5398,8 +5551,7 @@ impl IVM {
                         let rhs = self.registers.get(rs2);
                         self.registers.set(rd, u64::from(lhs != rhs));
                         self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::arithmetic::CMOV => {
@@ -5415,8 +5567,7 @@ impl IVM {
                             let tag = self.zk_unary_tag(src);
                             self.zk_apply_tag(rd, tag);
                         }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::arithmetic::NEG => {
@@ -5424,10 +5575,7 @@ impl IVM {
                         let src = instruction::wide::rs1(instr);
                         let tag = self.zk_unary_tag(src);
                         let val = self.registers.get(src).wrapping_neg();
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::NOT => {
@@ -5435,10 +5583,7 @@ impl IVM {
                         let src = instruction::wide::rs1(instr);
                         let tag = self.zk_unary_tag(src);
                         let val = !self.registers.get(src);
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::ROTL => {
@@ -5448,10 +5593,7 @@ impl IVM {
                         let tag = self.zk_match_tags(src, amt)?;
                         let sh = (self.registers.get(amt) & 0x3f) as u32;
                         let val = self.registers.get(src).rotate_left(sh);
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::ROTR => {
@@ -5461,10 +5603,7 @@ impl IVM {
                         let tag = self.zk_match_tags(src, amt)?;
                         let sh = (self.registers.get(amt) & 0x3f) as u32;
                         let val = self.registers.get(src).rotate_right(sh);
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::ROTL_IMM => {
@@ -5473,10 +5612,7 @@ impl IVM {
                         let tag = self.zk_unary_tag(src);
                         let sh = (instruction::wide::imm8(instr) as u8 as u32) & 0x3f;
                         let val = self.registers.get(src).rotate_left(sh);
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::ROTR_IMM => {
@@ -5485,10 +5621,7 @@ impl IVM {
                         let tag = self.zk_unary_tag(src);
                         let sh = (instruction::wide::imm8(instr) as u8 as u32) & 0x3f;
                         let val = self.registers.get(src).rotate_right(sh);
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::POPCNT => {
@@ -5496,10 +5629,7 @@ impl IVM {
                         let src = instruction::wide::rs1(instr);
                         let tag = self.zk_unary_tag(src);
                         let val = self.registers.get(src).count_ones() as u64;
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::CLZ => {
@@ -5507,10 +5637,7 @@ impl IVM {
                         let src = instruction::wide::rs1(instr);
                         let tag = self.zk_unary_tag(src);
                         let val = self.registers.get(src).leading_zeros() as u64;
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::CTZ => {
@@ -5518,10 +5645,7 @@ impl IVM {
                         let src = instruction::wide::rs1(instr);
                         let tag = self.zk_unary_tag(src);
                         let val = self.registers.get(src).trailing_zeros() as u64;
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::ISQRT => {
@@ -5546,8 +5670,7 @@ impl IVM {
                         self.registers
                             .set(rd, if a < b { a as u64 } else { b as u64 });
                         self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::arithmetic::MAX => {
@@ -5560,8 +5683,7 @@ impl IVM {
                         self.registers
                             .set(rd, if a > b { a as u64 } else { b as u64 });
                         self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::arithmetic::ABS => {
@@ -5573,8 +5695,7 @@ impl IVM {
                         let abs = checked_abs_i64(v)?;
                         self.registers.set(rd, abs as u64);
                         self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::arithmetic::DIV_CEIL => {
@@ -5627,10 +5748,7 @@ impl IVM {
                         let tag = self.zk_unary_tag(rs1);
                         let imm = i64::from(i16::from(instruction::wide::imm8(instr)));
                         let val = (self.registers.get(rs1) as i64).wrapping_add(imm) as u64;
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::ANDI => {
@@ -5639,10 +5757,7 @@ impl IVM {
                         let tag = self.zk_unary_tag(rs1);
                         let imm = instruction::wide::imm8(instr) as i64 as u64;
                         let val = self.registers.get(rs1) & imm;
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::ORI => {
@@ -5651,10 +5766,7 @@ impl IVM {
                         let tag = self.zk_unary_tag(rs1);
                         let imm = instruction::wide::imm8(instr) as i64 as u64;
                         let val = self.registers.get(rs1) | imm;
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::XORI => {
@@ -5663,10 +5775,7 @@ impl IVM {
                         let tag = self.zk_unary_tag(rs1);
                         let imm = instruction::wide::imm8(instr) as i64 as u64;
                         let val = self.registers.get(rs1) ^ imm;
-                        self.registers.set(rd, val);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, val, tag, length);
                         continue;
                     }
                     instruction::wide::arithmetic::CMOVI => {
@@ -5682,8 +5791,7 @@ impl IVM {
                                 self.registers.set_tag(rd, false);
                             }
                         }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::memory::LDLIT => {
@@ -5702,8 +5810,7 @@ impl IVM {
                         if self.zk_mode {
                             self.registers.set_tag(rd, false);
                         }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::memory::LDI64 => {
@@ -5722,8 +5829,7 @@ impl IVM {
                         if self.zk_mode {
                             self.registers.set_tag(rd, false);
                         }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::memory::LOAD64 => {
@@ -5740,8 +5846,7 @@ impl IVM {
                         if self.zk_mode {
                             self.registers.set_tag(rd, tag);
                         }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::memory::LOAD128 => {
@@ -5769,8 +5874,7 @@ impl IVM {
                             self.registers.set_tag(rd_lo, tag);
                             self.registers.set_tag(rd_hi, tag);
                         }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::memory::STORE64 => {
@@ -5786,8 +5890,7 @@ impl IVM {
                         self.validate_memory_store_privacy(addr, 8, tag)?;
                         self.memory.store_u64(addr, value)?;
                         self.record_memory_store_privacy(addr, 8, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::memory::STORE128 => {
@@ -5814,8 +5917,7 @@ impl IVM {
                         let value = ((hi as u128) << 64) | lo as u128;
                         self.memory.store_u128(addr, value)?;
                         self.record_memory_store_privacy(addr, 16, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::control::HALT => {
@@ -5830,8 +5932,7 @@ impl IVM {
                             return Err(VMError::VectorExtensionDisabled);
                         }
                         self.vector_length = setvl_length(instruction::wide::rs2(instr))?;
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::crypto::VADD32 | instruction::wide::crypto::VADD64 => {
@@ -5956,170 +6057,37 @@ impl IVM {
                                 self.registers.set(rd + idx, u64::from(a.wrapping_add(b)));
                             }
                         }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::control::BEQ => {
-                        let rs = instruction::wide::rd(instr);
-                        let rt = instruction::wide::rs1(instr);
-                        let offset = i64::from(instruction::wide::imm8(instr));
-                        if self.zk_mode && (self.registers.tag(rs) || self.registers.tag(rt)) {
-                            return Err(VMError::PrivacyViolation);
-                        }
-                        let a = self.registers.get(rs);
-                        let b = self.registers.get(rt);
-                        let predicted = self.branch_predictor.predict(self.pc);
-                        let taken = a == b;
-                        self.branch_predictions += 1;
-                        if likely(predicted == taken) {
-                            self.branch_correct += 1;
-                        } else {
-                            self.cycles += 1;
-                        }
-                        self.branch_predictor.update(self.pc, taken);
-                        if taken {
-                            let byte_off = offset as i64 * 4;
-                            self.pc = ((self.pc as i64) + byte_off) as u64;
-                        } else {
-                            self.pc = self.pc.wrapping_add(length as u64);
-                        }
-                        self.cycles += 1;
+                        let (a, b, offset) = self.wide_branch_operands(instr)?;
+                        self.apply_wide_branch(length, offset, a == b);
                         continue;
                     }
                     instruction::wide::control::BNE => {
-                        let rs = instruction::wide::rd(instr);
-                        let rt = instruction::wide::rs1(instr);
-                        let offset = i64::from(instruction::wide::imm8(instr));
-                        if self.zk_mode && (self.registers.tag(rs) || self.registers.tag(rt)) {
-                            return Err(VMError::PrivacyViolation);
-                        }
-                        let a = self.registers.get(rs);
-                        let b = self.registers.get(rt);
-                        let predicted = self.branch_predictor.predict(self.pc);
-                        let taken = a != b;
-                        self.branch_predictions += 1;
-                        if likely(predicted == taken) {
-                            self.branch_correct += 1;
-                        } else {
-                            self.cycles += 1;
-                        }
-                        self.branch_predictor.update(self.pc, taken);
-                        if taken {
-                            let byte_off = offset as i64 * 4;
-                            self.pc = ((self.pc as i64) + byte_off) as u64;
-                        } else {
-                            self.pc = self.pc.wrapping_add(length as u64);
-                        }
-                        self.cycles += 1;
+                        let (a, b, offset) = self.wide_branch_operands(instr)?;
+                        self.apply_wide_branch(length, offset, a != b);
                         continue;
                     }
                     instruction::wide::control::BLT => {
-                        let rs = instruction::wide::rd(instr);
-                        let rt = instruction::wide::rs1(instr);
-                        let offset = i64::from(instruction::wide::imm8(instr));
-                        if self.zk_mode && (self.registers.tag(rs) || self.registers.tag(rt)) {
-                            return Err(VMError::PrivacyViolation);
-                        }
-                        let a = self.registers.get(rs) as i64;
-                        let b = self.registers.get(rt) as i64;
-                        let predicted = self.branch_predictor.predict(self.pc);
-                        let taken = a < b;
-                        self.branch_predictions += 1;
-                        if likely(predicted == taken) {
-                            self.branch_correct += 1;
-                        } else {
-                            self.cycles += 1;
-                        }
-                        self.branch_predictor.update(self.pc, taken);
-                        if taken {
-                            let byte_off = offset as i64 * 4;
-                            self.pc = ((self.pc as i64) + byte_off) as u64;
-                        } else {
-                            self.pc = self.pc.wrapping_add(length as u64);
-                        }
-                        self.cycles += 1;
+                        let (a, b, offset) = self.wide_branch_operands(instr)?;
+                        self.apply_wide_branch(length, offset, (a as i64) < b as i64);
                         continue;
                     }
                     instruction::wide::control::BGE => {
-                        let rs = instruction::wide::rd(instr);
-                        let rt = instruction::wide::rs1(instr);
-                        let offset = i64::from(instruction::wide::imm8(instr));
-                        if self.zk_mode && (self.registers.tag(rs) || self.registers.tag(rt)) {
-                            return Err(VMError::PrivacyViolation);
-                        }
-                        let a = self.registers.get(rs) as i64;
-                        let b = self.registers.get(rt) as i64;
-                        let predicted = self.branch_predictor.predict(self.pc);
-                        let taken = a >= b;
-                        self.branch_predictions += 1;
-                        if likely(predicted == taken) {
-                            self.branch_correct += 1;
-                        } else {
-                            self.cycles += 1;
-                        }
-                        self.branch_predictor.update(self.pc, taken);
-                        if taken {
-                            let byte_off = offset as i64 * 4;
-                            self.pc = ((self.pc as i64) + byte_off) as u64;
-                        } else {
-                            self.pc = self.pc.wrapping_add(length as u64);
-                        }
-                        self.cycles += 1;
+                        let (a, b, offset) = self.wide_branch_operands(instr)?;
+                        self.apply_wide_branch(length, offset, (a as i64) >= b as i64);
                         continue;
                     }
                     instruction::wide::control::BLTU => {
-                        let rs = instruction::wide::rd(instr);
-                        let rt = instruction::wide::rs1(instr);
-                        let offset = i64::from(instruction::wide::imm8(instr));
-                        if self.zk_mode && (self.registers.tag(rs) || self.registers.tag(rt)) {
-                            return Err(VMError::PrivacyViolation);
-                        }
-                        let a = self.registers.get(rs);
-                        let b = self.registers.get(rt);
-                        let predicted = self.branch_predictor.predict(self.pc);
-                        let taken = a < b;
-                        self.branch_predictions += 1;
-                        if likely(predicted == taken) {
-                            self.branch_correct += 1;
-                        } else {
-                            self.cycles += 1;
-                        }
-                        self.branch_predictor.update(self.pc, taken);
-                        if taken {
-                            let byte_off = offset as i64 * 4;
-                            self.pc = ((self.pc as i64) + byte_off) as u64;
-                        } else {
-                            self.pc = self.pc.wrapping_add(length as u64);
-                        }
-                        self.cycles += 1;
+                        let (a, b, offset) = self.wide_branch_operands(instr)?;
+                        self.apply_wide_branch(length, offset, a < b);
                         continue;
                     }
                     instruction::wide::control::BGEU => {
-                        let rs = instruction::wide::rd(instr);
-                        let rt = instruction::wide::rs1(instr);
-                        let offset = i64::from(instruction::wide::imm8(instr));
-                        if self.zk_mode && (self.registers.tag(rs) || self.registers.tag(rt)) {
-                            return Err(VMError::PrivacyViolation);
-                        }
-                        let a = self.registers.get(rs);
-                        let b = self.registers.get(rt);
-                        let predicted = self.branch_predictor.predict(self.pc);
-                        let taken = a >= b;
-                        self.branch_predictions += 1;
-                        if likely(predicted == taken) {
-                            self.branch_correct += 1;
-                        } else {
-                            self.cycles += 1;
-                        }
-                        self.branch_predictor.update(self.pc, taken);
-                        if taken {
-                            let byte_off = offset as i64 * 4;
-                            self.pc = ((self.pc as i64) + byte_off) as u64;
-                        } else {
-                            self.pc = self.pc.wrapping_add(length as u64);
-                        }
-                        self.cycles += 1;
+                        let (a, b, offset) = self.wide_branch_operands(instr)?;
+                        self.apply_wide_branch(length, offset, a >= b);
                         continue;
                     }
                     instruction::wide::control::JR => {
@@ -6218,163 +6186,10 @@ impl IVM {
                         self.cycles += 1;
                         continue;
                     }
-                    instruction::wide::crypto::VAND => {
-                        if unlikely(!self.vector_enabled) {
-                            return Err(VMError::VectorExtensionDisabled);
-                        }
-                        let vl = self.vector_length.max(1);
-                        let stride = vl;
-                        let rd = Self::VECTOR_BASE + instruction::wide::rd(instr) * stride;
-                        let rs = Self::VECTOR_BASE + instruction::wide::rs1(instr) * stride;
-                        let rt = Self::VECTOR_BASE + instruction::wide::rs2(instr) * stride;
-                        if rd + vl > 256 || rs + vl > 256 || rt + vl > 256 {
-                            return Err(VMError::RegisterOutOfBounds);
-                        }
-                        let mut lane = 0usize;
-                        while lane + 4 <= vl {
-                            let mut a = [0u32; 4];
-                            let mut b = [0u32; 4];
-                            for offset in 0..4 {
-                                let idx = lane + offset;
-                                if self.zk_mode {
-                                    let taga = self.registers.tag(rs + idx);
-                                    let tagb = self.registers.tag(rt + idx);
-                                    if taga != tagb {
-                                        return Err(VMError::PrivacyViolation);
-                                    }
-                                    self.registers.set_tag(rd + idx, taga);
-                                }
-                                a[offset] = self.registers.get(rs + idx) as u32;
-                                b[offset] = self.registers.get(rt + idx) as u32;
-                            }
-                            let out = vector::vand(a, b);
-                            for (offset, value) in out.iter().enumerate() {
-                                let idx = lane + offset;
-                                self.registers.set(rd + idx, u64::from(*value));
-                            }
-                            lane += 4;
-                        }
-                        for idx in lane..vl {
-                            if self.zk_mode {
-                                let taga = self.registers.tag(rs + idx);
-                                let tagb = self.registers.tag(rt + idx);
-                                if taga != tagb {
-                                    return Err(VMError::PrivacyViolation);
-                                }
-                                self.registers.set_tag(rd + idx, taga);
-                            }
-                            let a = self.registers.get(rs + idx) as u32;
-                            let b = self.registers.get(rt + idx) as u32;
-                            self.registers.set(rd + idx, u64::from(a & b));
-                        }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::crypto::VXOR => {
-                        if unlikely(!self.vector_enabled) {
-                            return Err(VMError::VectorExtensionDisabled);
-                        }
-                        let vl = self.vector_length.max(1);
-                        let stride = vl;
-                        let rd = Self::VECTOR_BASE + instruction::wide::rd(instr) * stride;
-                        let rs = Self::VECTOR_BASE + instruction::wide::rs1(instr) * stride;
-                        let rt = Self::VECTOR_BASE + instruction::wide::rs2(instr) * stride;
-                        if rd + vl > 256 || rs + vl > 256 || rt + vl > 256 {
-                            return Err(VMError::RegisterOutOfBounds);
-                        }
-                        let mut lane = 0usize;
-                        while lane + 4 <= vl {
-                            let mut a = [0u32; 4];
-                            let mut b = [0u32; 4];
-                            for offset in 0..4 {
-                                let idx = lane + offset;
-                                if self.zk_mode {
-                                    let taga = self.registers.tag(rs + idx);
-                                    let tagb = self.registers.tag(rt + idx);
-                                    if taga != tagb {
-                                        return Err(VMError::PrivacyViolation);
-                                    }
-                                    self.registers.set_tag(rd + idx, taga);
-                                }
-                                a[offset] = self.registers.get(rs + idx) as u32;
-                                b[offset] = self.registers.get(rt + idx) as u32;
-                            }
-                            let out = vector::vxor(a, b);
-                            for (offset, value) in out.iter().enumerate() {
-                                let idx = lane + offset;
-                                self.registers.set(rd + idx, u64::from(*value));
-                            }
-                            lane += 4;
-                        }
-                        for idx in lane..vl {
-                            if self.zk_mode {
-                                let taga = self.registers.tag(rs + idx);
-                                let tagb = self.registers.tag(rt + idx);
-                                if taga != tagb {
-                                    return Err(VMError::PrivacyViolation);
-                                }
-                                self.registers.set_tag(rd + idx, taga);
-                            }
-                            let a = self.registers.get(rs + idx) as u32;
-                            let b = self.registers.get(rt + idx) as u32;
-                            self.registers.set(rd + idx, u64::from(a ^ b));
-                        }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::crypto::VOR => {
-                        if unlikely(!self.vector_enabled) {
-                            return Err(VMError::VectorExtensionDisabled);
-                        }
-                        let vl = self.vector_length.max(1);
-                        let stride = vl;
-                        let rd = Self::VECTOR_BASE + instruction::wide::rd(instr) * stride;
-                        let rs = Self::VECTOR_BASE + instruction::wide::rs1(instr) * stride;
-                        let rt = Self::VECTOR_BASE + instruction::wide::rs2(instr) * stride;
-                        if rd + vl > 256 || rs + vl > 256 || rt + vl > 256 {
-                            return Err(VMError::RegisterOutOfBounds);
-                        }
-                        let mut lane = 0usize;
-                        while lane + 4 <= vl {
-                            let mut a = [0u32; 4];
-                            let mut b = [0u32; 4];
-                            for offset in 0..4 {
-                                let idx = lane + offset;
-                                if self.zk_mode {
-                                    let taga = self.registers.tag(rs + idx);
-                                    let tagb = self.registers.tag(rt + idx);
-                                    if taga != tagb {
-                                        return Err(VMError::PrivacyViolation);
-                                    }
-                                    self.registers.set_tag(rd + idx, taga);
-                                }
-                                a[offset] = self.registers.get(rs + idx) as u32;
-                                b[offset] = self.registers.get(rt + idx) as u32;
-                            }
-                            let out = vector::vor(a, b);
-                            for (offset, value) in out.iter().enumerate() {
-                                let idx = lane + offset;
-                                self.registers.set(rd + idx, u64::from(*value));
-                            }
-                            lane += 4;
-                        }
-                        for idx in lane..vl {
-                            if self.zk_mode {
-                                let taga = self.registers.tag(rs + idx);
-                                let tagb = self.registers.tag(rt + idx);
-                                if taga != tagb {
-                                    return Err(VMError::PrivacyViolation);
-                                }
-                                self.registers.set_tag(rd + idx, taga);
-                            }
-                            let a = self.registers.get(rs + idx) as u32;
-                            let b = self.registers.get(rt + idx) as u32;
-                            self.registers.set(rd + idx, u64::from(a | b));
-                        }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                    instruction::wide::crypto::VAND
+                    | instruction::wide::crypto::VXOR
+                    | instruction::wide::crypto::VOR => {
+                        self.execute_vector_bitwise(instr, length, wide_op)?;
                         continue;
                     }
                     instruction::wide::crypto::VROT32 => {
@@ -6416,8 +6231,7 @@ impl IVM {
                             let rotated = value.rotate_left(shift) as u64;
                             self.registers.set(rd + idx, rotated);
                         }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::crypto::SHA256BLOCK => {
@@ -6484,8 +6298,7 @@ impl IVM {
                                 self.registers.set_tag(second + lane, false);
                             }
                         }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::crypto::SHA3BLOCK => {
@@ -6524,94 +6337,15 @@ impl IVM {
                         }
                         self.memory.store_bytes(out_ptr, &out_bytes)?;
                         self.record_memory_store_privacy(out_ptr, out_bytes.len() as u64, false);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
-                    instruction::wide::crypto::AESENC => {
-                        if unlikely(!self.vector_enabled) {
-                            return Err(VMError::VectorExtensionDisabled);
-                        }
-                        let rd = instruction::wide::rd(instr);
-                        let rs_state = instruction::wide::rs1(instr);
-                        let rs_key = instruction::wide::rs2(instr);
-                        if rd + 1 >= 256 || rs_state + 1 >= 256 || rs_key + 1 >= 256 {
-                            return Err(VMError::RegisterOutOfBounds);
-                        }
-                        if self.zk_mode {
-                            let state_tag_lo = self.registers.tag(rs_state);
-                            let state_tag_hi = self.registers.tag(rs_state + 1);
-                            let key_tag_lo = self.registers.tag(rs_key);
-                            let key_tag_hi = self.registers.tag(rs_key + 1);
-                            if state_tag_lo != state_tag_hi
-                                || key_tag_lo != key_tag_hi
-                                || state_tag_lo != key_tag_lo
-                            {
-                                return Err(VMError::PrivacyViolation);
-                            }
-                            self.registers.set_tag(rd, state_tag_lo);
-                            self.registers.set_tag(rd + 1, state_tag_lo);
-                        }
-                        let mut state = [0u8; 16];
-                        let s_lo = self.registers.get(rs_state).to_le_bytes();
-                        let s_hi = self.registers.get(rs_state + 1).to_le_bytes();
-                        state[..8].copy_from_slice(&s_lo);
-                        state[8..].copy_from_slice(&s_hi);
-                        let mut rk = [0u8; 16];
-                        let k_lo = self.registers.get(rs_key).to_le_bytes();
-                        let k_hi = self.registers.get(rs_key + 1).to_le_bytes();
-                        rk[..8].copy_from_slice(&k_lo);
-                        rk[8..].copy_from_slice(&k_hi);
-                        let out = crate::aes::aesenc(state, rk);
-                        let lo = u64::from_le_bytes(out[..8].try_into().unwrap());
-                        let hi = u64::from_le_bytes(out[8..].try_into().unwrap());
-                        self.registers.set(rd, lo);
-                        self.registers.set(rd + 1, hi);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
-                        continue;
-                    }
-                    instruction::wide::crypto::AESDEC => {
-                        if unlikely(!self.vector_enabled) {
-                            return Err(VMError::VectorExtensionDisabled);
-                        }
-                        let rd = instruction::wide::rd(instr);
-                        let rs_state = instruction::wide::rs1(instr);
-                        let rs_key = instruction::wide::rs2(instr);
-                        if rd + 1 >= 256 || rs_state + 1 >= 256 || rs_key + 1 >= 256 {
-                            return Err(VMError::RegisterOutOfBounds);
-                        }
-                        if self.zk_mode {
-                            let state_tag_lo = self.registers.tag(rs_state);
-                            let state_tag_hi = self.registers.tag(rs_state + 1);
-                            let key_tag_lo = self.registers.tag(rs_key);
-                            let key_tag_hi = self.registers.tag(rs_key + 1);
-                            if state_tag_lo != state_tag_hi
-                                || key_tag_lo != key_tag_hi
-                                || state_tag_lo != key_tag_lo
-                            {
-                                return Err(VMError::PrivacyViolation);
-                            }
-                            self.registers.set_tag(rd, state_tag_lo);
-                            self.registers.set_tag(rd + 1, state_tag_lo);
-                        }
-                        let mut state = [0u8; 16];
-                        let s_lo = self.registers.get(rs_state).to_le_bytes();
-                        let s_hi = self.registers.get(rs_state + 1).to_le_bytes();
-                        state[..8].copy_from_slice(&s_lo);
-                        state[8..].copy_from_slice(&s_hi);
-                        let mut rk = [0u8; 16];
-                        let k_lo = self.registers.get(rs_key).to_le_bytes();
-                        let k_hi = self.registers.get(rs_key + 1).to_le_bytes();
-                        rk[..8].copy_from_slice(&k_lo);
-                        rk[8..].copy_from_slice(&k_hi);
-                        let out = crate::aes::aesdec(state, rk);
-                        let lo = u64::from_le_bytes(out[..8].try_into().unwrap());
-                        let hi = u64::from_le_bytes(out[8..].try_into().unwrap());
-                        self.registers.set(rd, lo);
-                        self.registers.set(rd + 1, hi);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                    instruction::wide::crypto::AESENC | instruction::wide::crypto::AESDEC => {
+                        self.execute_wide_aes_round(
+                            instr,
+                            length,
+                            wide_op == instruction::wide::crypto::AESDEC,
+                        )?;
                         continue;
                     }
                     instruction::wide::crypto::BLAKE2S => {
@@ -6641,8 +6375,7 @@ impl IVM {
                             self.registers.set_tag(rd, false);
                             self.registers.set_tag(rd + 1, false);
                         }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::crypto::POSEIDON2 => {
@@ -6661,8 +6394,7 @@ impl IVM {
                         if self.zk_mode {
                             self.registers.set_tag(rd, false);
                         }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::crypto::POSEIDON6 => {
@@ -6690,8 +6422,7 @@ impl IVM {
                         if self.zk_mode {
                             self.registers.set_tag(rd, false);
                         }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::crypto::PUBKGEN => {
@@ -6708,8 +6439,7 @@ impl IVM {
                         if self.zk_mode {
                             self.registers.set_tag(rd, false);
                         }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::crypto::VALCOM => {
@@ -6729,8 +6459,7 @@ impl IVM {
                         if self.zk_mode {
                             self.registers.set_tag(rd, false);
                         }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::crypto::ECADD => {
@@ -6741,10 +6470,7 @@ impl IVM {
                         let p = self.registers.get(rs1);
                         let q = self.registers.get(rs2);
                         let res = crate::ec::ec_add_truncated(p, q);
-                        self.registers.set(rd, res);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, res, tag, length);
                         continue;
                     }
                     instruction::wide::crypto::ECMUL_VAR => {
@@ -6755,10 +6481,7 @@ impl IVM {
                         let point = self.registers.get(rs1);
                         let scalar = self.registers.get(rs2);
                         let res = crate::ec::ec_mul_truncated(point, scalar);
-                        self.registers.set(rd, res);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, res, tag, length);
                         continue;
                     }
                     instruction::wide::crypto::PAIRING => {
@@ -6769,10 +6492,7 @@ impl IVM {
                         let a = self.registers.get(rs1);
                         let b = self.registers.get(rs2);
                         let res = crate::ec::pairing_check_truncated(a, b);
-                        self.registers.set(rd, res);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, res, tag, length);
                         continue;
                     }
                     instruction::wide::crypto::ED25519BATCHVERIFY => {
@@ -6874,137 +6594,31 @@ impl IVM {
                             self.registers.set_tag(rd, false);
                             self.registers.set_tag(rs2, false);
                         }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::crypto::ED25519VERIFY => {
-                        let rd = instruction::wide::rd(instr);
-                        let rs1 = instruction::wide::rs1(instr);
-                        let rs2 = instruction::wide::rs2(instr);
-                        if self.zk_mode
-                            && (self.registers.tag(rd)
-                                || self.registers.tag(rs1)
-                                || self.registers.tag(rs2))
-                        {
-                            return Err(VMError::PrivacyViolation);
-                        }
-                        let msg_ptr = self.registers.get(rs1);
-                        let sig_ptr = self.registers.get(rs2);
-                        let pk_ptr = self.registers.get(rd);
-                        let ok = if let (Some(tlv_msg), Some(tlv_sig), Some(tlv_pk)) = (
-                            self.validate_public_crypto_tlv(msg_ptr)?,
-                            self.validate_public_crypto_tlv(sig_ptr)?,
-                            self.validate_public_crypto_tlv(pk_ptr)?,
-                        ) {
-                            let types_ok = tlv_msg.type_id_raw()
-                                == crate::pointer_abi::PointerType::Blob as u16
-                                && tlv_sig.type_id_raw()
-                                    == crate::pointer_abi::PointerType::Blob as u16
-                                && tlv_pk.type_id_raw()
-                                    == crate::pointer_abi::PointerType::Blob as u16;
-                            types_ok
-                                && crate::signature::verify_signature(
-                                    crate::signature::SignatureScheme::Ed25519,
-                                    tlv_msg.payload,
-                                    tlv_sig.payload,
-                                    tlv_pk.payload,
-                                )
-                        } else {
-                            false
-                        };
-                        self.registers.set(rd, if ok { 1 } else { 0 });
-                        if self.zk_mode {
-                            self.registers.set_tag(rd, false);
-                        }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.execute_wide_signature_verify(
+                            instr,
+                            length,
+                            crate::signature::SignatureScheme::Ed25519,
+                        )?;
                         continue;
                     }
                     instruction::wide::crypto::ECDSAVERIFY => {
-                        let rd = instruction::wide::rd(instr);
-                        let rs1 = instruction::wide::rs1(instr);
-                        let rs2 = instruction::wide::rs2(instr);
-                        if self.zk_mode
-                            && (self.registers.tag(rd)
-                                || self.registers.tag(rs1)
-                                || self.registers.tag(rs2))
-                        {
-                            return Err(VMError::PrivacyViolation);
-                        }
-                        let msg_ptr = self.registers.get(rs1);
-                        let sig_ptr = self.registers.get(rs2);
-                        let pk_ptr = self.registers.get(rd);
-                        let ok = if let (Some(tlv_msg), Some(tlv_sig), Some(tlv_pk)) = (
-                            self.validate_public_crypto_tlv(msg_ptr)?,
-                            self.validate_public_crypto_tlv(sig_ptr)?,
-                            self.validate_public_crypto_tlv(pk_ptr)?,
-                        ) {
-                            let types_ok = tlv_msg.type_id_raw()
-                                == crate::pointer_abi::PointerType::Blob as u16
-                                && tlv_sig.type_id_raw()
-                                    == crate::pointer_abi::PointerType::Blob as u16
-                                && tlv_pk.type_id_raw()
-                                    == crate::pointer_abi::PointerType::Blob as u16;
-                            types_ok
-                                && crate::signature::verify_signature(
-                                    crate::signature::SignatureScheme::Secp256k1,
-                                    tlv_msg.payload,
-                                    tlv_sig.payload,
-                                    tlv_pk.payload,
-                                )
-                        } else {
-                            false
-                        };
-                        self.registers.set(rd, if ok { 1 } else { 0 });
-                        if self.zk_mode {
-                            self.registers.set_tag(rd, false);
-                        }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.execute_wide_signature_verify(
+                            instr,
+                            length,
+                            crate::signature::SignatureScheme::Secp256k1,
+                        )?;
                         continue;
                     }
                     instruction::wide::crypto::DILITHIUMVERIFY => {
-                        let rd = instruction::wide::rd(instr);
-                        let rs1 = instruction::wide::rs1(instr);
-                        let rs2 = instruction::wide::rs2(instr);
-                        if self.zk_mode
-                            && (self.registers.tag(rd)
-                                || self.registers.tag(rs1)
-                                || self.registers.tag(rs2))
-                        {
-                            return Err(VMError::PrivacyViolation);
-                        }
-                        let msg_ptr = self.registers.get(rs1);
-                        let sig_ptr = self.registers.get(rs2);
-                        let pk_ptr = self.registers.get(rd);
-                        let ok = if let (Some(tlv_msg), Some(tlv_sig), Some(tlv_pk)) = (
-                            self.validate_public_crypto_tlv(msg_ptr)?,
-                            self.validate_public_crypto_tlv(sig_ptr)?,
-                            self.validate_public_crypto_tlv(pk_ptr)?,
-                        ) {
-                            let types_ok = tlv_msg.type_id_raw()
-                                == crate::pointer_abi::PointerType::Blob as u16
-                                && tlv_sig.type_id_raw()
-                                    == crate::pointer_abi::PointerType::Blob as u16
-                                && tlv_pk.type_id_raw()
-                                    == crate::pointer_abi::PointerType::Blob as u16;
-                            types_ok
-                                && crate::signature::verify_signature(
-                                    crate::signature::SignatureScheme::MlDsa,
-                                    tlv_msg.payload,
-                                    tlv_sig.payload,
-                                    tlv_pk.payload,
-                                )
-                        } else {
-                            false
-                        };
-                        self.registers.set(rd, if ok { 1 } else { 0 });
-                        if self.zk_mode {
-                            self.registers.set_tag(rd, false);
-                        }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.execute_wide_signature_verify(
+                            instr,
+                            length,
+                            crate::signature::SignatureScheme::MlDsa,
+                        )?;
                         continue;
                     }
                     instruction::wide::zk::ASSERT => {
@@ -7023,8 +6637,7 @@ impl IVM {
                         if value != 0 {
                             self.constraint_failed = true;
                         }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::zk::ASSERT_EQ => {
@@ -7046,8 +6659,7 @@ impl IVM {
                         if v1 != v2 {
                             self.constraint_failed = true;
                         }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::zk::FADD => {
@@ -7061,10 +6673,7 @@ impl IVM {
                         let v1 = self.registers.get(rs1);
                         let v2 = self.registers.get(rs2);
                         let res = crate::field::add(v1, v2);
-                        self.registers.set(rd, res);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, res, tag, length);
                         continue;
                     }
                     instruction::wide::zk::FSUB => {
@@ -7078,10 +6687,7 @@ impl IVM {
                         let v1 = self.registers.get(rs1);
                         let v2 = self.registers.get(rs2);
                         let res = crate::field::sub(v1, v2);
-                        self.registers.set(rd, res);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, res, tag, length);
                         continue;
                     }
                     instruction::wide::zk::FMUL => {
@@ -7095,10 +6701,7 @@ impl IVM {
                         let v1 = self.registers.get(rs1);
                         let v2 = self.registers.get(rs2);
                         let res = crate::field::mul(v1, v2);
-                        self.registers.set(rd, res);
-                        self.zk_apply_tag(rd, tag);
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.finish_wide_result(rd, res, tag, length);
                         continue;
                     }
                     instruction::wide::zk::FINV => {
@@ -7119,8 +6722,7 @@ impl IVM {
                                 self.constraint_failed = true;
                             }
                         }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::zk::ASSERT_RANGE => {
@@ -7150,14 +6752,12 @@ impl IVM {
                         } else {
                             self.constraint_failed = true;
                         }
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     instruction::wide::crypto::PARBEGIN | instruction::wide::crypto::PAREND => {
                         // Parallel sections are markers; no state change required.
-                        self.pc = self.pc.wrapping_add(length as u64);
-                        self.cycles += 1;
+                        self.advance_sequential(length);
                         continue;
                     }
                     _ => {
@@ -7320,6 +6920,49 @@ impl IVM {
         self.memory.read_output_used()
     }
 
+    #[inline]
+    fn compact_bundle_via_syscall(
+        &mut self,
+        input: u64,
+        depth_cap: Option<usize>,
+        root_out: u64,
+        number: u32,
+    ) -> Result<crate::merkle_utils::CompactProofBundle, VMError> {
+        let out_ptr = Memory::OUTPUT_START;
+        self.set_register(10, input);
+        self.set_register(11, out_ptr);
+        self.set_register(12, depth_cap.unwrap_or(0) as u64);
+        self.set_register(13, root_out);
+        if !crate::syscalls::is_syscall_allowed(self.syscall_policy(), number) {
+            return Err(VMError::UnknownSyscall(number));
+        }
+        let mut host = self.host.take().ok_or(VMError::HostUnavailable)?;
+        let syscall_result = self.execute_syscall(host.as_mut(), number);
+        self.host = Some(host);
+        syscall_result?;
+
+        let mut header = [0u8; 1 + 4 + 4];
+        self.memory.load_bytes(out_ptr, &mut header)?;
+        let depth = header[0] as usize;
+        let mut buf = vec![0u8; 1 + 4 + 4 + depth * 32];
+        self.memory.load_bytes(out_ptr, &mut buf)?;
+        let (proof, _) = crate::merkle_utils::decode_compact_proof_bytes(&buf)
+            .map_err(|_| VMError::DecodeError)?;
+        let mut root = [0u8; 32];
+        self.memory.load_bytes(root_out, &mut root)?;
+        let siblings = proof
+            .siblings()
+            .iter()
+            .map(|opt| opt.map(|hash| *hash.as_ref()).unwrap_or([0u8; 32]))
+            .collect();
+        Ok(crate::merkle_utils::CompactProofBundle {
+            depth: proof.depth(),
+            dirs: proof.dirs(),
+            siblings,
+            root,
+        })
+    }
+
     /// Produce a CompactProofBundle for the memory chunk containing `addr` by
     /// invoking the metered GET_MERKLE_COMPACT host path. This helper writes
     /// temporary data into the OUTPUT region.
@@ -7328,46 +6971,12 @@ impl IVM {
         addr: u64,
         depth_cap: Option<usize>,
     ) -> Result<crate::merkle_utils::CompactProofBundle, VMError> {
-        let out_ptr = Memory::OUTPUT_START;
-        let root_out = out_ptr + 8192;
-        // Set syscall arguments in registers
-        self.set_register(10, addr);
-        self.set_register(11, out_ptr);
-        self.set_register(12, depth_cap.unwrap_or(0) as u64);
-        self.set_register(13, root_out);
-        // Gate by policy and invoke host handler directly
-        let num = crate::syscalls::SYSCALL_GET_MERKLE_COMPACT;
-        if !crate::syscalls::is_syscall_allowed(self.syscall_policy(), num) {
-            return Err(VMError::UnknownSyscall(num));
-        }
-        let mut host = self.host.take().ok_or(VMError::HostUnavailable)?;
-        let syscall_result = self.execute_syscall(host.as_mut(), num);
-        self.host = Some(host);
-        syscall_result?;
-        // Parse header and decode typed compact proof
-        let mut hdr = [0u8; 1 + 4 + 4];
-        self.memory.load_bytes(out_ptr, &mut hdr)?;
-        let depth = hdr[0] as usize;
-        let total = 1 + 4 + 4 + depth * 32;
-        let mut buf = vec![0u8; total];
-        self.memory.load_bytes(out_ptr, &mut buf)?;
-        let (cp, _) = crate::merkle_utils::decode_compact_proof_bytes(&buf)
-            .map_err(|_| VMError::DecodeError)?;
-        // Read root
-        let mut root = [0u8; 32];
-        self.memory.load_bytes(root_out, &mut root)?;
-        // Build bundle
-        let siblings: Vec<[u8; 32]> = cp
-            .siblings()
-            .iter()
-            .map(|opt| opt.map(|h| *h.as_ref()).unwrap_or([0u8; 32]))
-            .collect();
-        Ok(crate::merkle_utils::CompactProofBundle {
-            depth: cp.depth(),
-            dirs: cp.dirs(),
-            siblings,
-            root,
-        })
+        self.compact_bundle_via_syscall(
+            addr,
+            depth_cap,
+            Memory::OUTPUT_START + 8192,
+            crate::syscalls::SYSCALL_GET_MERKLE_COMPACT,
+        )
     }
 
     /// Produce a CompactProofBundle for the register leaf at `idx` by invoking
@@ -7378,46 +6987,12 @@ impl IVM {
         idx: usize,
         depth_cap: Option<usize>,
     ) -> Result<crate::merkle_utils::CompactProofBundle, VMError> {
-        let out_ptr = Memory::OUTPUT_START;
-        let root_out = out_ptr + 12288;
-        // Set syscall arguments in registers
-        self.set_register(10, idx as u64);
-        self.set_register(11, out_ptr);
-        self.set_register(12, depth_cap.unwrap_or(0) as u64);
-        self.set_register(13, root_out);
-        // Gate by policy and invoke host handler directly
-        let num = crate::syscalls::SYSCALL_GET_REGISTER_MERKLE_COMPACT;
-        if !crate::syscalls::is_syscall_allowed(self.syscall_policy(), num) {
-            return Err(VMError::UnknownSyscall(num));
-        }
-        let mut host = self.host.take().ok_or(VMError::HostUnavailable)?;
-        let syscall_result = self.execute_syscall(host.as_mut(), num);
-        self.host = Some(host);
-        syscall_result?;
-        // Parse header and decode typed compact proof
-        let mut hdr = [0u8; 1 + 4 + 4];
-        self.memory.load_bytes(out_ptr, &mut hdr)?;
-        let depth = hdr[0] as usize;
-        let total = 1 + 4 + 4 + depth * 32;
-        let mut buf = vec![0u8; total];
-        self.memory.load_bytes(out_ptr, &mut buf)?;
-        let (cp, _) = crate::merkle_utils::decode_compact_proof_bytes(&buf)
-            .map_err(|_| VMError::DecodeError)?;
-        // Read root
-        let mut root = [0u8; 32];
-        self.memory.load_bytes(root_out, &mut root)?;
-        // Build bundle
-        let siblings: Vec<[u8; 32]> = cp
-            .siblings()
-            .iter()
-            .map(|opt| opt.map(|h| *h.as_ref()).unwrap_or([0u8; 32]))
-            .collect();
-        Ok(crate::merkle_utils::CompactProofBundle {
-            depth: cp.depth(),
-            dirs: cp.dirs(),
-            siblings,
-            root,
-        })
+        self.compact_bundle_via_syscall(
+            idx as u64,
+            depth_cap,
+            Memory::OUTPUT_START + 12288,
+            crate::syscalls::SYSCALL_GET_REGISTER_MERKLE_COMPACT,
+        )
     }
 }
 
@@ -8265,6 +7840,97 @@ mod tests {
     use super::*;
     use crate::{instruction, ivm_cache, metadata::LITERAL_SECTION_MAGIC};
 
+    const DURABLE_STATE_SYSCALLS: [u32; 7] = [
+        crate::syscalls::SYSCALL_STATE_GET,
+        crate::syscalls::SYSCALL_STATE_SET,
+        crate::syscalls::SYSCALL_STATE_DEL,
+        crate::syscalls::SYSCALL_STATE_KEYS,
+        crate::syscalls::SYSCALL_STATE_HAS,
+        crate::syscalls::SYSCALL_STATE_LEN,
+        crate::syscalls::SYSCALL_STATE_COUNT,
+    ];
+
+    #[derive(Clone, Copy)]
+    enum SpyAllowance {
+        Public,
+        Exact(u32),
+        KotoTest,
+    }
+
+    struct DispatchSpy {
+        allowance: SpyAllowance,
+        prepared: Cell<bool>,
+        dispatched: bool,
+    }
+
+    impl DispatchSpy {
+        fn new(allowance: SpyAllowance) -> Self {
+            Self {
+                allowance,
+                prepared: Cell::new(false),
+                dispatched: false,
+            }
+        }
+
+        fn assert_expected(&self, number: u32) {
+            if let SpyAllowance::Exact(expected) = self.allowance {
+                assert_eq!(number, expected);
+            }
+        }
+    }
+
+    impl IVMHost for DispatchSpy {
+        fn prepare_syscall(&self, number: u32, _vm: &IVM) -> Result<u64, VMError> {
+            self.assert_expected(number);
+            self.prepared.set(true);
+            Ok(0)
+        }
+
+        fn syscall(&mut self, number: u32, _vm: &mut IVM) -> Result<u64, VMError> {
+            self.assert_expected(number);
+            self.dispatched = true;
+            Ok(0)
+        }
+
+        fn allows_syscall(&self, policy: SyscallPolicy, number: u32) -> bool {
+            match self.allowance {
+                SpyAllowance::Public => crate::syscalls::is_syscall_allowed(policy, number),
+                SpyAllowance::Exact(expected) => {
+                    number == expected || crate::syscalls::is_syscall_allowed(policy, number)
+                }
+                SpyAllowance::KotoTest => {
+                    crate::syscalls::is_koto_test_syscall(number)
+                        || crate::syscalls::is_syscall_allowed(policy, number)
+                }
+            }
+        }
+
+        fn as_any(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    fn raw_syscall_program(number: u32) -> Vec<u8> {
+        let mut code = Vec::new();
+        code.extend_from_slice(&crate::encoding::wide::encode_syscallx(number).to_le_bytes());
+        code.extend_from_slice(&crate::encoding::wide::encode_halt().to_le_bytes());
+        code
+    }
+
+    fn admitted_syscall_program(number: u32) -> Vec<u8> {
+        let mut program = ProgramMetadata::default().encode();
+        program.extend_from_slice(&raw_syscall_program(number));
+        program
+    }
+
+    fn assert_invalid_metadata(program: &[u8]) {
+        let mut vm = IVM::new(u64::MAX);
+        assert!(matches!(
+            vm.load_program(program),
+            Err(VMError::InvalidMetadata)
+        ));
+    }
+
     #[cfg(feature = "beep")]
     #[test]
     fn unavailable_audio_output_is_safe() {
@@ -8357,36 +8023,6 @@ mod tests {
     }
     #[test]
     fn explicitly_allowed_generic_host_private_syscall_uses_reserved_metering() {
-        struct ToolingHost {
-            prepared: Cell<bool>,
-            dispatched: bool,
-        }
-
-        impl IVMHost for ToolingHost {
-            fn prepare_syscall(&self, number: u32, _vm: &IVM) -> Result<u64, VMError> {
-                assert_eq!(number, 0x00FD_0001);
-                self.prepared.set(true);
-                Ok(0)
-            }
-
-            fn syscall(&mut self, number: u32, _vm: &mut IVM) -> Result<u64, VMError> {
-                assert_eq!(number, 0x00FD_0001);
-                self.dispatched = true;
-                Ok(0)
-            }
-
-            fn allows_syscall(&self, policy: SyscallPolicy, number: u32) -> bool {
-                number == 0x00FD_0001 || crate::syscalls::is_syscall_allowed(policy, number)
-            }
-
-            fn as_any(&mut self) -> &mut dyn Any
-            where
-                Self: 'static,
-            {
-                self
-            }
-        }
-
         let number = 0x00FD_0001;
         assert!(!crate::syscalls::is_syscall_allowed(
             SyscallPolicy::AbiV1,
@@ -8395,16 +8031,11 @@ mod tests {
         assert!(!crate::syscalls::is_koto_test_syscall(number));
         assert!(host_syscall_metering_spec(SyscallPolicy::AbiV1, number).is_none());
 
-        let mut code = Vec::new();
-        code.extend_from_slice(&crate::encoding::wide::encode_syscallx(number).to_le_bytes());
-        code.extend_from_slice(&crate::encoding::wide::encode_halt().to_le_bytes());
+        let code = raw_syscall_program(number);
         let mut vm = IVM::new(u64::MAX);
         vm.load_code(&code)
             .expect("load host-private syscall program");
-        let mut host = ToolingHost {
-            prepared: Cell::new(false),
-            dispatched: false,
-        };
+        let mut host = DispatchSpy::new(SpyAllowance::Exact(number));
 
         vm.run_with_host(&mut host)
             .expect("explicitly allowed host-private syscall must run");
@@ -8413,19 +8044,8 @@ mod tests {
     }
     #[test]
     fn generic_program_admission_rejects_every_durable_state_syscall() {
-        for syscall in [
-            crate::syscalls::SYSCALL_STATE_GET,
-            crate::syscalls::SYSCALL_STATE_SET,
-            crate::syscalls::SYSCALL_STATE_DEL,
-            crate::syscalls::SYSCALL_STATE_KEYS,
-            crate::syscalls::SYSCALL_STATE_HAS,
-            crate::syscalls::SYSCALL_STATE_LEN,
-            crate::syscalls::SYSCALL_STATE_COUNT,
-        ] {
-            let mut program = ProgramMetadata::default().encode();
-            program
-                .extend_from_slice(&crate::encoding::wide::encode_syscallx(syscall).to_le_bytes());
-            program.extend_from_slice(&crate::encoding::wide::encode_halt().to_le_bytes());
+        for syscall in DURABLE_STATE_SYSCALLS {
+            let program = admitted_syscall_program(syscall);
             let mut vm = IVM::new(u64::MAX);
             assert_eq!(
                 vm.load_program(&program),
@@ -8442,68 +8062,27 @@ mod tests {
             syscall
         ));
         assert!(!crate::syscalls::is_koto_test_syscall(syscall));
-        let mut program = ProgramMetadata::default().encode();
-        program.extend_from_slice(&crate::encoding::wide::encode_syscallx(syscall).to_le_bytes());
-        program.extend_from_slice(&crate::encoding::wide::encode_halt().to_le_bytes());
+        let program = admitted_syscall_program(syscall);
         let mut admitted = IVM::new(u64::MAX);
         assert_eq!(
             admitted.load_program(&program),
             Err(VMError::UnknownSyscall(syscall))
         );
 
-        let mut code = Vec::new();
-        code.extend_from_slice(&crate::encoding::wide::encode_syscallx(syscall).to_le_bytes());
-        code.extend_from_slice(&crate::encoding::wide::encode_halt().to_le_bytes());
+        let code = raw_syscall_program(syscall);
         let mut raw = IVM::new(u64::MAX);
         raw.load_code(&code).expect("load raw generic program");
         assert_eq!(raw.run(), Err(VMError::UnknownSyscall(syscall)));
     }
     #[test]
     fn raw_generic_execution_rejects_durable_state_before_host_dispatch() {
-        struct DispatchSpy {
-            prepared: Cell<bool>,
-            dispatched: bool,
-        }
-
-        impl IVMHost for DispatchSpy {
-            fn prepare_syscall(&self, _number: u32, _vm: &IVM) -> Result<u64, VMError> {
-                self.prepared.set(true);
-                Ok(0)
-            }
-
-            fn syscall(&mut self, _number: u32, _vm: &mut IVM) -> Result<u64, VMError> {
-                self.dispatched = true;
-                Ok(0)
-            }
-
-            fn as_any(&mut self) -> &mut dyn Any
-            where
-                Self: 'static,
-            {
-                self
-            }
-        }
-
-        for syscall in [
-            crate::syscalls::SYSCALL_STATE_GET,
-            crate::syscalls::SYSCALL_STATE_SET,
-            crate::syscalls::SYSCALL_STATE_DEL,
-            crate::syscalls::SYSCALL_STATE_KEYS,
-            crate::syscalls::SYSCALL_STATE_HAS,
-            crate::syscalls::SYSCALL_STATE_LEN,
-            crate::syscalls::SYSCALL_STATE_COUNT,
-        ] {
-            let mut code = Vec::new();
-            code.extend_from_slice(&crate::encoding::wide::encode_syscallx(syscall).to_le_bytes());
-            code.extend_from_slice(&crate::encoding::wide::encode_halt().to_le_bytes());
+        for syscall in DURABLE_STATE_SYSCALLS {
+            let code = raw_syscall_program(syscall);
             let mut vm = IVM::new(u64::MAX);
             vm.load_code(&code).expect("load raw generic program");
             let sentinel = 0xfeed_face_cafe_beef;
             vm.set_register(10, sentinel);
-            let mut host = DispatchSpy {
-                prepared: Cell::new(false),
-                dispatched: false,
-            };
+            let mut host = DispatchSpy::new(SpyAllowance::Public);
 
             assert_eq!(
                 vm.run_with_host(&mut host),
@@ -8519,46 +8098,12 @@ mod tests {
     }
     #[test]
     fn permissive_host_cannot_enable_kotodama_test_syscalls_for_raw_code() {
-        struct ToolingHost {
-            prepared: Cell<bool>,
-            dispatched: bool,
-        }
-
-        impl IVMHost for ToolingHost {
-            fn prepare_syscall(&self, _number: u32, _vm: &IVM) -> Result<u64, VMError> {
-                self.prepared.set(true);
-                Ok(0)
-            }
-
-            fn syscall(&mut self, _number: u32, _vm: &mut IVM) -> Result<u64, VMError> {
-                self.dispatched = true;
-                Ok(0)
-            }
-
-            fn allows_syscall(&self, policy: SyscallPolicy, number: u32) -> bool {
-                crate::syscalls::is_koto_test_syscall(number)
-                    || crate::syscalls::is_syscall_allowed(policy, number)
-            }
-
-            fn as_any(&mut self) -> &mut dyn Any
-            where
-                Self: 'static,
-            {
-                self
-            }
-        }
-
         let number = crate::syscalls::SYSCALL_KOTO_TEST_INVOKE_ENTRYPOINT_AS;
-        let mut code = Vec::new();
-        code.extend_from_slice(&crate::encoding::wide::encode_syscallx(number).to_le_bytes());
-        code.extend_from_slice(&crate::encoding::wide::encode_halt().to_le_bytes());
+        let code = raw_syscall_program(number);
         let mut vm = IVM::new(u64::MAX);
         vm.load_code(&code)
             .expect("load raw Kotodama test-syscall program");
-        let mut host = ToolingHost {
-            prepared: Cell::new(false),
-            dispatched: false,
-        };
+        let mut host = DispatchSpy::new(SpyAllowance::KotoTest);
 
         assert_eq!(
             vm.run_with_host(&mut host),
@@ -9109,11 +8654,7 @@ mod tests {
     fn indexed_i64_out_of_range_is_rejected_at_load() {
         set_banner_enabled(false);
         let program = program_with_indexed_i64(7, 1);
-        let mut vm = IVM::new(u64::MAX);
-        assert!(matches!(
-            vm.load_program(&program),
-            Err(VMError::InvalidMetadata)
-        ));
+        assert_invalid_metadata(&program);
     }
 
     #[test]
@@ -9131,11 +8672,7 @@ mod tests {
         scalar_program[scalar_code..scalar_code + 4].copy_from_slice(&ldlit.to_le_bytes());
 
         for program in [pointer_program, scalar_program] {
-            let mut vm = IVM::new(u64::MAX);
-            assert!(matches!(
-                vm.load_program(&program),
-                Err(VMError::InvalidMetadata)
-            ));
+            assert_invalid_metadata(&program);
         }
     }
 
@@ -9159,11 +8696,7 @@ mod tests {
         long.splice(data_end..data_end, [0; 4]);
 
         for program in [unknown_kind, short, long] {
-            let mut vm = IVM::new(u64::MAX);
-            assert!(matches!(
-                vm.load_program(&program),
-                Err(VMError::InvalidMetadata)
-            ));
+            assert_invalid_metadata(&program);
         }
     }
 
@@ -9171,11 +8704,7 @@ mod tests {
     fn indexed_literal_out_of_range_is_rejected_at_load() {
         set_banner_enabled(false);
         let (program, _) = program_with_indexed_literal(1);
-        let mut vm = IVM::new(u64::MAX);
-        assert!(matches!(
-            vm.load_program(&program),
-            Err(VMError::InvalidMetadata)
-        ));
+        assert_invalid_metadata(&program);
     }
 
     #[test]
@@ -9184,11 +8713,7 @@ mod tests {
         let (mut program, _) = program_with_indexed_literal(0);
         let entry_start = ProgramMetadata::default().encode().len() + 16;
         program[entry_start..entry_start + 8].copy_from_slice(&0u64.to_le_bytes());
-        let mut vm = IVM::new(u64::MAX);
-        assert!(matches!(
-            vm.load_program(&program),
-            Err(VMError::InvalidMetadata)
-        ));
+        assert_invalid_metadata(&program);
     }
 
     #[test]
@@ -9200,11 +8725,7 @@ mod tests {
             program[entries_start..entries_start + 8].copy_from_slice(&entries[0].to_le_bytes());
             program[entries_start + 8..entries_start + 16]
                 .copy_from_slice(&entries[1].to_le_bytes());
-            let mut vm = IVM::new(u64::MAX);
-            assert!(matches!(
-                vm.load_program(&program),
-                Err(VMError::InvalidMetadata)
-            ));
+            assert_invalid_metadata(&program);
         }
     }
 
@@ -9226,11 +8747,7 @@ mod tests {
         bad_hash[hash_byte] ^= 1;
 
         for program in [leading_gap, interior_target, bad_hash] {
-            let mut vm = IVM::new(u64::MAX);
-            assert!(matches!(
-                vm.load_program(&program),
-                Err(VMError::InvalidMetadata)
-            ));
+            assert_invalid_metadata(&program);
         }
     }
 

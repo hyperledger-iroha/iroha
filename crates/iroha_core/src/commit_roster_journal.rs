@@ -1571,7 +1571,7 @@ mod tests {
         block::BlockHeader, consensus::VALIDATOR_SET_HASH_VERSION_V1, peer::PeerId,
     };
     use iroha_primitives::numeric::Quantity;
-    use tempfile::tempdir;
+    use tempfile::{TempDir, tempdir};
 
     use super::*;
     use crate::sumeragi::{
@@ -1662,6 +1662,83 @@ mod tests {
         NonZeroUsize::new(limit).expect("non-zero retention")
     }
 
+    fn journal_storage() -> (TempDir, PathBuf) {
+        let dir = tempdir().expect("tempdir");
+        let path = CommitRosterJournal::journal_path(dir.path());
+        (dir, path)
+    }
+
+    fn sample_journal(
+        retention_limit: usize,
+    ) -> (
+        TempDir,
+        PathBuf,
+        Qc,
+        ValidatorSetCheckpoint,
+        CommitRosterJournal,
+    ) {
+        let (dir, path) = journal_storage();
+        let (cert, checkpoint) = sample_cert(1);
+        let journal = CommitRosterJournal::new(path.clone(), retention(retention_limit));
+        (dir, path, cert, checkpoint, journal)
+    }
+
+    fn commit_roster_record(
+        commit_qc: Qc,
+        validator_checkpoint: ValidatorSetCheckpoint,
+    ) -> CommitRosterRecord {
+        CommitRosterRecord {
+            height: commit_qc.height,
+            block_hash: commit_qc.subject_block_hash,
+            commit_qc,
+            validator_checkpoint,
+            stake_snapshot_index: None,
+            stake_snapshot: None,
+        }
+    }
+
+    fn persisted_entries(entries: Vec<CommitRosterRecord>) -> PersistedCommitRosters {
+        PersistedCommitRosters {
+            version: CommitRosterJournal::JOURNAL_VERSION,
+            stake_snapshots: Vec::new(),
+            entries,
+        }
+    }
+
+    fn commit_roster_snapshot(
+        commit_qc: Qc,
+        validator_checkpoint: ValidatorSetCheckpoint,
+        stake_snapshot: Option<CommitStakeSnapshot>,
+    ) -> CommitRosterSnapshot {
+        CommitRosterSnapshot {
+            commit_qc,
+            validator_checkpoint,
+            stake_snapshot,
+        }
+    }
+
+    fn write_persisted_entries(path: &Path, payload: &PersistedCommitRosters) {
+        write_test_generation(path, &to_bytes(payload).expect("encode payload"));
+    }
+
+    fn assert_invalid_entry(err: CommitRosterJournalError, expected_reason: &'static str) {
+        assert!(
+            matches!(
+                &err,
+                CommitRosterJournalError::InvalidEntry { reason, .. }
+                    if *reason == expected_reason
+            ),
+            "unexpected error: {err}"
+        );
+    }
+
+    fn assert_invalid_storage(error: CommitRosterJournalError) {
+        assert!(matches!(
+            error,
+            CommitRosterJournalError::InvalidStorage { .. }
+        ));
+    }
+
     fn write_test_generation(path: &Path, bytes: &[u8]) -> PathBuf {
         let generations = path.join(CommitRosterJournal::GENERATIONS_DIR);
         std::fs::create_dir_all(&generations).expect("create generation directory");
@@ -1690,11 +1767,7 @@ mod tests {
     #[test]
     fn canonical_snapshot_validation_rejects_signed_subject_mismatch() {
         let (commit_qc, validator_checkpoint) = sample_cert(1);
-        let snapshot = CommitRosterSnapshot {
-            commit_qc,
-            validator_checkpoint,
-            stake_snapshot: None,
-        };
+        let snapshot = commit_roster_snapshot(commit_qc, validator_checkpoint, None);
         assert!(CommitRosterJournal::snapshot_is_canonical(&snapshot));
 
         let mut mismatched = snapshot;
@@ -1710,11 +1783,11 @@ mod tests {
         let (mut commit_qc, validator_checkpoint) =
             cert_with_height_and_roster(2, 0, roster.clone());
         commit_qc.mode_tag = NPOS_TAG.to_owned();
-        let snapshot = CommitRosterSnapshot {
+        let snapshot = commit_roster_snapshot(
             commit_qc,
             validator_checkpoint,
-            stake_snapshot: Some(sample_stake_snapshot(&roster)),
-        };
+            Some(sample_stake_snapshot(&roster)),
+        );
         assert!(CommitRosterJournal::snapshot_is_canonical(&snapshot));
 
         let other = PeerId::new(checked_random_bls_keypair().public_key().clone());
@@ -1725,10 +1798,7 @@ mod tests {
 
     #[test]
     fn storage_unknown_fence_rejects_use_until_reload() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
-        let (cert, checkpoint) = sample_cert(1);
-        let mut journal = CommitRosterJournal::new(path.clone(), retention(4));
+        let (_dir, path, cert, checkpoint, mut journal) = sample_journal(4);
 
         journal.mark_storage_unknown();
 
@@ -1749,32 +1819,19 @@ mod tests {
 
     #[test]
     fn journal_roundtrips_entries() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
-        let (cert, checkpoint) = sample_cert(1);
-        let mut journal = CommitRosterJournal::new(path.clone(), retention(4));
+        let (_dir, path, cert, checkpoint, mut journal) = sample_journal(4);
         journal.upsert(cert.clone(), checkpoint.clone(), None);
         journal.persist().expect("persist");
 
         let loaded = CommitRosterJournal::load(path, retention(4)).expect("load");
         let snapshots = loaded.snapshots();
         assert_eq!(snapshots.len(), 1);
-        assert_eq!(
-            snapshots[0],
-            CommitRosterSnapshot {
-                commit_qc: cert,
-                validator_checkpoint: checkpoint,
-                stake_snapshot: None,
-            }
-        );
+        assert_eq!(snapshots[0], commit_roster_snapshot(cert, checkpoint, None));
     }
 
     #[test]
     fn post_publication_namespace_failure_fences_process_until_reload() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
-        let (cert, checkpoint) = sample_cert(1);
-        let mut journal = CommitRosterJournal::new(path.clone(), retention(4));
+        let (_dir, path, cert, checkpoint, mut journal) = sample_journal(4);
         assert!(journal.upsert(cert.clone(), checkpoint.clone(), None));
         journal.fail_after_rename_once_for_tests();
 
@@ -1791,20 +1848,13 @@ mod tests {
         let reloaded = CommitRosterJournal::load(path, retention(4)).expect("restart reload");
         assert_eq!(
             reloaded.get(cert.height, cert.subject_block_hash),
-            Some(CommitRosterSnapshot {
-                commit_qc: cert,
-                validator_checkpoint: checkpoint,
-                stake_snapshot: None,
-            })
+            Some(commit_roster_snapshot(cert, checkpoint, None))
         );
     }
 
     #[test]
     fn atomic_pointer_persist_error_fences_process_until_reload() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
-        let (cert, checkpoint) = sample_cert(1);
-        let mut journal = CommitRosterJournal::new(path.clone(), retention(4));
+        let (_dir, path, cert, checkpoint, mut journal) = sample_journal(4);
         assert!(journal.upsert(cert, checkpoint, None));
         journal.fail_pointer_persist_once_for_tests();
 
@@ -1825,10 +1875,7 @@ mod tests {
 
     #[test]
     fn current_pointer_substitution_before_gc_fails_and_fences_process() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
-        let (cert, checkpoint) = sample_cert(1);
-        let mut journal = CommitRosterJournal::new(path.clone(), retention(4));
+        let (_dir, path, cert, checkpoint, mut journal) = sample_journal(4);
         assert!(journal.upsert(cert, checkpoint, None));
         journal.replace_current_before_gc_once_for_tests();
 
@@ -1855,10 +1902,7 @@ mod tests {
 
     #[test]
     fn load_rejects_digest_mismatch_and_malformed_pointer() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
-        let (cert, checkpoint) = sample_cert(1);
-        let mut journal = CommitRosterJournal::new(path.clone(), retention(4));
+        let (_dir, path, cert, checkpoint, mut journal) = sample_journal(4);
         assert!(journal.upsert(cert, checkpoint, None));
         journal.persist().expect("persist");
 
@@ -1871,10 +1915,7 @@ mod tests {
         std::fs::write(&generation, b"same name, different bytes").expect("corrupt generation");
         let error = CommitRosterJournal::load(path.clone(), retention(4))
             .expect_err("digest mismatch must fail closed");
-        assert!(matches!(
-            error,
-            CommitRosterJournalError::InvalidStorage { .. }
-        ));
+        assert_invalid_storage(error);
 
         std::fs::write(
             path.join(CommitRosterJournal::CURRENT_FILE),
@@ -1883,18 +1924,12 @@ mod tests {
         .expect("write malformed pointer");
         let error = CommitRosterJournal::load(path, retention(4))
             .expect_err("noncanonical pointer must fail closed");
-        assert!(matches!(
-            error,
-            CommitRosterJournalError::InvalidStorage { .. }
-        ));
+        assert_invalid_storage(error);
     }
 
     #[test]
     fn load_ignores_unpublished_generation_after_pointer_loss_without_mutating_disk() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
-        let (cert, checkpoint) = sample_cert(1);
-        let mut journal = CommitRosterJournal::new(path.clone(), retention(4));
+        let (_dir, path, cert, checkpoint, mut journal) = sample_journal(4);
         assert!(journal.upsert(cert, checkpoint, None));
         journal.persist().expect("persist");
         let generations_before = std::fs::read_dir(path.join(CommitRosterJournal::GENERATIONS_DIR))
@@ -1920,10 +1955,7 @@ mod tests {
     fn load_rejects_symlink_and_hardlink_artifacts() {
         use std::os::unix::fs::symlink;
 
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
-        let (cert, checkpoint) = sample_cert(1);
-        let mut journal = CommitRosterJournal::new(path.clone(), retention(4));
+        let (dir, path, cert, checkpoint, mut journal) = sample_journal(4);
         assert!(journal.upsert(cert, checkpoint, None));
         journal.persist().expect("persist");
 
@@ -1946,10 +1978,7 @@ mod tests {
 
     #[test]
     fn journal_durable_persist_clears_dirty_state() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
-        let (cert, checkpoint) = sample_cert(1);
-        let mut journal = CommitRosterJournal::new(path.clone(), retention(4));
+        let (_dir, path, cert, checkpoint, mut journal) = sample_journal(4);
         journal.upsert(cert.clone(), checkpoint.clone(), None);
         assert!(journal.needs_persistence());
         journal.persist().expect("persist durable");
@@ -1965,8 +1994,7 @@ mod tests {
 
     #[test]
     fn journal_truncate_to_height_drops_future_entries() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
+        let (_dir, path) = journal_storage();
         let (cert1, checkpoint1) = cert_with_height(1, 0);
         let (cert2, checkpoint2) = cert_with_height(2, 0);
         let mut journal = CommitRosterJournal::new(path, retention(4));
@@ -1991,8 +2019,7 @@ mod tests {
 
     #[test]
     fn journal_persist_overwrites_existing_file() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
+        let (_dir, path) = journal_storage();
         let (cert1, checkpoint1) = cert_with_height(2, 1);
         let (cert2, checkpoint2) = cert_with_height(3, 1);
 
@@ -2018,8 +2045,7 @@ mod tests {
 
     #[test]
     fn journal_ignores_unpublished_legacy_temp_next_to_committed_main() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
+        let (_dir, path) = journal_storage();
         let tmp_path = path.with_extension("norito.tmp");
 
         let (cert1, checkpoint1) = cert_with_height(2, 1);
@@ -2028,28 +2054,10 @@ mod tests {
         journal.persist().expect("persist main journal");
 
         let (cert2, checkpoint2) = cert_with_height(3, 1);
-        let payload = PersistedCommitRosters {
-            version: CommitRosterJournal::JOURNAL_VERSION,
-            stake_snapshots: Vec::new(),
-            entries: vec![
-                CommitRosterRecord {
-                    height: cert1.height,
-                    block_hash: cert1.subject_block_hash,
-                    commit_qc: cert1.clone(),
-                    validator_checkpoint: checkpoint1.clone(),
-                    stake_snapshot_index: None,
-                    stake_snapshot: None,
-                },
-                CommitRosterRecord {
-                    height: cert2.height,
-                    block_hash: cert2.subject_block_hash,
-                    commit_qc: cert2.clone(),
-                    validator_checkpoint: checkpoint2.clone(),
-                    stake_snapshot_index: None,
-                    stake_snapshot: None,
-                },
-            ],
-        };
+        let payload = persisted_entries(vec![
+            commit_roster_record(cert1.clone(), checkpoint1.clone()),
+            commit_roster_record(cert2.clone(), checkpoint2),
+        ]);
         let bytes = to_bytes(&payload).expect("encode temp journal");
         std::fs::write(&tmp_path, bytes).expect("write unpublished temp journal");
 
@@ -2064,8 +2072,7 @@ mod tests {
 
     #[test]
     fn journal_preserves_prepared_tuple_against_higher_view_replacement() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
+        let (_dir, path) = journal_storage();
         let (low_view_cert, low_view_checkpoint) = sample_cert(1);
         let (high_view_cert, high_view_checkpoint) = sample_cert(3);
         let mut journal = CommitRosterJournal::new(path.clone(), retention(4));
@@ -2085,10 +2092,7 @@ mod tests {
 
     #[test]
     fn journal_exact_retry_is_idempotent() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
-        let (cert, checkpoint) = sample_cert(1);
-        let mut journal = CommitRosterJournal::new(path, retention(4));
+        let (_dir, _path, cert, checkpoint, mut journal) = sample_journal(4);
 
         assert!(journal.upsert(cert.clone(), checkpoint.clone(), None));
         journal.persist().expect("persist prepared tuple");
@@ -2104,20 +2108,13 @@ mod tests {
         );
         assert_eq!(
             journal.get(cert.height, cert.subject_block_hash),
-            Some(CommitRosterSnapshot {
-                commit_qc: cert,
-                validator_checkpoint: checkpoint,
-                stake_snapshot: None,
-            })
+            Some(commit_roster_snapshot(cert, checkpoint, None))
         );
     }
 
     #[test]
     fn journal_exact_retry_repersists_deleted_durable_file() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
-        let (cert, checkpoint) = sample_cert(1);
-        let mut journal = CommitRosterJournal::new(path.clone(), retention(4));
+        let (_dir, path, cert, checkpoint, mut journal) = sample_journal(4);
 
         assert!(journal.upsert(cert.clone(), checkpoint.clone(), None));
         journal.persist().expect("persist prepared tuple");
@@ -2145,10 +2142,7 @@ mod tests {
 
     #[test]
     fn journal_durable_exact_readback_fails_closed_after_deletion_or_corruption() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
-        let (cert, checkpoint) = sample_cert(1);
-        let mut journal = CommitRosterJournal::new(path.clone(), retention(4));
+        let (_dir, path, cert, checkpoint, mut journal) = sample_journal(4);
         assert!(journal.upsert(cert.clone(), checkpoint.clone(), None));
         journal.persist().expect("persist prepared tuple");
         assert!(journal.durable_entry_matches_exact(&cert, &checkpoint, None));
@@ -2169,23 +2163,11 @@ mod tests {
 
     #[test]
     fn journal_rejects_legacy_v1_payload() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
+        let (_dir, path) = journal_storage();
         let (cert, checkpoint) = sample_cert(1);
-        let payload = PersistedCommitRosters {
-            version: 1,
-            stake_snapshots: Vec::new(),
-            entries: vec![CommitRosterRecord {
-                height: cert.height,
-                block_hash: cert.subject_block_hash,
-                commit_qc: cert.clone(),
-                validator_checkpoint: checkpoint.clone(),
-                stake_snapshot_index: None,
-                stake_snapshot: None,
-            }],
-        };
-        let bytes = norito::to_bytes(&payload).expect("encode payload");
-        write_test_generation(&path, &bytes);
+        let mut payload = persisted_entries(vec![commit_roster_record(cert, checkpoint)]);
+        payload.version = 1;
+        write_persisted_entries(&path, &payload);
 
         let err = CommitRosterJournal::load(path, retention(4)).expect_err("reject v1 journal");
         assert!(
@@ -2199,76 +2181,37 @@ mod tests {
 
     #[test]
     fn journal_load_rejects_divergent_duplicate_block_subject_rows() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
+        let (_dir, path) = journal_storage();
         let (first_cert, first_checkpoint) = sample_cert(1);
         let (replacement_cert, replacement_checkpoint) = sample_cert(3);
         assert_eq!(
             first_cert.subject_block_hash, replacement_cert.subject_block_hash,
             "fixture must target one block subject"
         );
-        let record =
-            |commit_qc: Qc, validator_checkpoint: ValidatorSetCheckpoint| CommitRosterRecord {
-                height: commit_qc.height,
-                block_hash: commit_qc.subject_block_hash,
-                commit_qc,
-                validator_checkpoint,
-                stake_snapshot_index: None,
-                stake_snapshot: None,
-            };
-        let payload = PersistedCommitRosters {
-            version: CommitRosterJournal::JOURNAL_VERSION,
-            stake_snapshots: Vec::new(),
-            entries: vec![
-                record(first_cert, first_checkpoint),
-                record(replacement_cert, replacement_checkpoint),
-            ],
-        };
-        write_test_generation(&path, &to_bytes(&payload).expect("encode payload"));
+        let payload = persisted_entries(vec![
+            commit_roster_record(first_cert, first_checkpoint),
+            commit_roster_record(replacement_cert, replacement_checkpoint),
+        ]);
+        write_persisted_entries(&path, &payload);
 
         let err = CommitRosterJournal::load(path, retention(4))
             .expect_err("divergent duplicate rows must fail closed");
-        assert!(
-            matches!(
-                err,
-                CommitRosterJournalError::InvalidEntry {
-                    reason: "divergent duplicate rows for the same block subject",
-                    ..
-                }
-            ),
-            "unexpected error: {err}"
-        );
+        assert_invalid_entry(err, "divergent duplicate rows for the same block subject");
     }
 
     #[test]
     fn journal_load_accepts_exact_duplicate_rows_as_idempotent() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
+        let (_dir, path) = journal_storage();
         let (cert, checkpoint) = sample_cert(1);
-        let record = CommitRosterRecord {
-            height: cert.height,
-            block_hash: cert.subject_block_hash,
-            commit_qc: cert.clone(),
-            validator_checkpoint: checkpoint.clone(),
-            stake_snapshot_index: None,
-            stake_snapshot: None,
-        };
-        let payload = PersistedCommitRosters {
-            version: CommitRosterJournal::JOURNAL_VERSION,
-            stake_snapshots: Vec::new(),
-            entries: vec![record.clone(), record],
-        };
-        write_test_generation(&path, &to_bytes(&payload).expect("encode payload"));
+        let record = commit_roster_record(cert.clone(), checkpoint.clone());
+        let payload = persisted_entries(vec![record.clone(), record]);
+        write_persisted_entries(&path, &payload);
 
         let loaded = CommitRosterJournal::load(path, retention(4))
             .expect("exact duplicate rows are idempotent");
         assert_eq!(
             loaded.get(cert.height, cert.subject_block_hash),
-            Some(CommitRosterSnapshot {
-                commit_qc: cert,
-                validator_checkpoint: checkpoint,
-                stake_snapshot: None,
-            })
+            Some(commit_roster_snapshot(cert, checkpoint, None))
         );
         assert!(
             loaded.needs_persistence(),
@@ -2278,77 +2221,39 @@ mod tests {
 
     #[test]
     fn journal_rejects_checkpoint_that_differs_from_qc_subject() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
+        let (_dir, path) = journal_storage();
         let (cert, mut checkpoint) = sample_cert(1);
         checkpoint.post_state_root =
             iroha_crypto::Hash::prehashed([0xA5; iroha_crypto::Hash::LENGTH]);
-        let payload = PersistedCommitRosters {
-            version: CommitRosterJournal::JOURNAL_VERSION,
-            stake_snapshots: Vec::new(),
-            entries: vec![CommitRosterRecord {
-                height: cert.height,
-                block_hash: cert.subject_block_hash,
-                commit_qc: cert,
-                validator_checkpoint: checkpoint,
-                stake_snapshot_index: None,
-                stake_snapshot: None,
-            }],
-        };
-        write_test_generation(&path, &to_bytes(&payload).expect("encode payload"));
+        let payload = persisted_entries(vec![commit_roster_record(cert, checkpoint)]);
+        write_persisted_entries(&path, &payload);
 
         let err = CommitRosterJournal::load(path, retention(4))
             .expect_err("reject mismatched signed subject");
-        assert!(
-            matches!(
-                err,
-                CommitRosterJournalError::InvalidEntry {
-                    reason: "checkpoint does not exactly match the signed certificate subject",
-                    ..
-                }
-            ),
-            "unexpected error: {err}"
+        assert_invalid_entry(
+            err,
+            "checkpoint does not exactly match the signed certificate subject",
         );
     }
 
     #[test]
     fn journal_rejects_row_key_that_differs_from_qc_subject() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
+        let (_dir, path) = journal_storage();
         let (cert, checkpoint) = sample_cert(1);
-        let payload = PersistedCommitRosters {
-            version: CommitRosterJournal::JOURNAL_VERSION,
-            stake_snapshots: Vec::new(),
-            entries: vec![CommitRosterRecord {
-                height: cert.height.saturating_add(1),
-                block_hash: cert.subject_block_hash,
-                commit_qc: cert,
-                validator_checkpoint: checkpoint,
-                stake_snapshot_index: None,
-                stake_snapshot: None,
-            }],
-        };
-        write_test_generation(&path, &to_bytes(&payload).expect("encode payload"));
+        let mut record = commit_roster_record(cert, checkpoint);
+        record.height = record.height.saturating_add(1);
+        let payload = persisted_entries(vec![record]);
+        write_persisted_entries(&path, &payload);
 
         let err =
             CommitRosterJournal::load(path, retention(4)).expect_err("reject mismatched row key");
-        assert!(
-            matches!(
-                err,
-                CommitRosterJournalError::InvalidEntry {
-                    reason: "certificate subject does not match row key",
-                    ..
-                }
-            ),
-            "unexpected error: {err}"
-        );
+        assert_invalid_entry(err, "certificate subject does not match row key");
     }
 
     #[test]
     fn journal_rejects_noncanonical_height_one_finality_metadata() {
         for case in ["nonzero_root", "nonzero_epoch", "nonzero_rechain", "signed"] {
-            let dir = tempdir().expect("tempdir");
-            let path = CommitRosterJournal::journal_path(dir.path());
+            let (_dir, path) = journal_storage();
             let (mut cert, mut checkpoint) = cert_with_height(1, 0);
             cert.aggregate.signers_bitmap.fill(0);
             cert.aggregate.bls_aggregate_signature.clear();
@@ -2371,19 +2276,8 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            let payload = PersistedCommitRosters {
-                version: CommitRosterJournal::JOURNAL_VERSION,
-                stake_snapshots: Vec::new(),
-                entries: vec![CommitRosterRecord {
-                    height: 1,
-                    block_hash: cert.subject_block_hash,
-                    commit_qc: cert,
-                    validator_checkpoint: checkpoint,
-                    stake_snapshot_index: None,
-                    stake_snapshot: None,
-                }],
-            };
-            write_test_generation(&path, &to_bytes(&payload).expect("encode payload"));
+            let payload = persisted_entries(vec![commit_roster_record(cert, checkpoint)]);
+            write_persisted_entries(&path, &payload);
             let err = CommitRosterJournal::load(path, retention(4))
                 .expect_err("noncanonical height-one metadata must fail closed");
             assert!(
@@ -2401,12 +2295,9 @@ mod tests {
 
     #[test]
     fn journal_roundtrips_stake_snapshot() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
-        let (mut cert, checkpoint) = sample_cert(1);
+        let (_dir, path, mut cert, checkpoint, mut journal) = sample_journal(4);
         cert.mode_tag = NPOS_TAG.to_string();
         let stake_snapshot = sample_stake_snapshot(&cert.validator_set);
-        let mut journal = CommitRosterJournal::new(path.clone(), retention(4));
         journal.upsert(
             cert.clone(),
             checkpoint.clone(),
@@ -2422,35 +2313,22 @@ mod tests {
 
     #[test]
     fn journal_rejects_inline_stake_snapshot_representation() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
+        let (_dir, path) = journal_storage();
         let kp = checked_random_bls_keypair();
         let roster = vec![PeerId::new(kp.public_key().clone())];
         let (mut cert, checkpoint) = cert_with_height_and_roster(2, 0, roster.clone());
         cert.mode_tag = NPOS_TAG.to_owned();
-        let payload = PersistedCommitRosters {
-            version: CommitRosterJournal::JOURNAL_VERSION,
-            stake_snapshots: Vec::new(),
-            entries: vec![CommitRosterRecord {
-                height: cert.height,
-                block_hash: cert.subject_block_hash,
-                commit_qc: cert,
-                validator_checkpoint: checkpoint,
-                stake_snapshot_index: None,
-                stake_snapshot: Some(sample_stake_snapshot(&roster)),
-            }],
-        };
+        let mut record = commit_roster_record(cert, checkpoint);
+        record.stake_snapshot = Some(sample_stake_snapshot(&roster));
+        let payload = persisted_entries(vec![record]);
         write_test_generation(&path, &to_bytes(&payload).expect("encode inline fixture"));
 
         let error = CommitRosterJournal::load(path, retention(4))
             .expect_err("inline stake snapshots must fail closed");
-        assert!(matches!(
+        assert_invalid_entry(
             error,
-            CommitRosterJournalError::InvalidEntry {
-                reason: "inline stake snapshots are unsupported; use the indexed table",
-                ..
-            }
-        ));
+            "inline stake snapshots are unsupported; use the indexed table",
+        );
     }
 
     #[test]
@@ -2479,19 +2357,13 @@ mod tests {
         zero.entries[0].stake = Quantity::zero();
 
         for malformed in [reordered, duplicate_inflated, missing, extra, zero] {
-            let dir = tempdir().expect("tempdir");
-            let path = CommitRosterJournal::journal_path(dir.path());
+            let (_dir, path) = journal_storage();
+            let mut record = commit_roster_record(cert.clone(), checkpoint.clone());
+            record.stake_snapshot_index = Some(0);
             let payload = PersistedCommitRosters {
-                version: CommitRosterJournal::JOURNAL_VERSION,
                 stake_snapshots: vec![malformed],
-                entries: vec![CommitRosterRecord {
-                    height: cert.height,
-                    block_hash: cert.subject_block_hash,
-                    commit_qc: cert.clone(),
-                    validator_checkpoint: checkpoint.clone(),
-                    stake_snapshot_index: Some(0),
-                    stake_snapshot: None,
-                }],
+                entries: vec![record],
+                ..persisted_entries(Vec::new())
             };
             write_test_generation(
                 &path,
@@ -2499,20 +2371,13 @@ mod tests {
             );
             let error = CommitRosterJournal::load(path, retention(4))
                 .expect_err("non-exact indexed stake snapshot must fail closed");
-            assert!(matches!(
-                error,
-                CommitRosterJournalError::InvalidEntry {
-                    reason: "stake snapshot does not match validator set",
-                    ..
-                }
-            ));
+            assert_invalid_entry(error, "stake snapshot does not match validator set");
         }
     }
 
     #[test]
     fn journal_deduplicates_persisted_stake_snapshots() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
+        let (_dir, path) = journal_storage();
         let kp = checked_random_bls_keypair();
         let roster = vec![PeerId::new(kp.public_key().clone())];
         let stake_snapshot = sample_stake_snapshot(&roster);
@@ -2547,22 +2412,10 @@ mod tests {
 
     #[test]
     fn journal_ignores_unpublished_legacy_temp_when_current_is_missing() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
+        let (_dir, path) = journal_storage();
         let tmp_path = path.with_extension("norito.tmp");
         let (cert, checkpoint) = sample_cert(1);
-        let payload = PersistedCommitRosters {
-            version: CommitRosterJournal::JOURNAL_VERSION,
-            stake_snapshots: Vec::new(),
-            entries: vec![CommitRosterRecord {
-                height: cert.height,
-                block_hash: cert.subject_block_hash,
-                commit_qc: cert.clone(),
-                validator_checkpoint: checkpoint.clone(),
-                stake_snapshot_index: None,
-                stake_snapshot: None,
-            }],
-        };
+        let payload = persisted_entries(vec![commit_roster_record(cert, checkpoint)]);
         let bytes = norito::to_bytes(&payload).expect("encode payload");
         std::fs::write(&tmp_path, bytes).expect("write temp payload");
 
@@ -2577,11 +2430,8 @@ mod tests {
 
     #[test]
     fn journal_rejects_corrupt_root_instead_of_promoting_legacy_temp() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
+        let (_dir, path, cert, checkpoint, mut journal) = sample_journal(4);
         let tmp_path = path.with_extension("norito.tmp");
-        let (cert, checkpoint) = sample_cert(1);
-        let mut journal = CommitRosterJournal::new(path.clone(), retention(4));
         journal.upsert(cert.clone(), checkpoint.clone(), None);
         journal.persist().expect("persist");
 
@@ -2590,10 +2440,7 @@ mod tests {
 
         let error = CommitRosterJournal::load(path.clone(), retention(4))
             .expect_err("corrupt storage root must fail closed");
-        assert!(matches!(
-            error,
-            CommitRosterJournalError::InvalidStorage { .. }
-        ));
+        assert_invalid_storage(error);
         assert!(
             tmp_path.exists(),
             "read-only load must not promote the legacy temp"
@@ -2602,15 +2449,10 @@ mod tests {
 
     #[test]
     fn journal_rejects_unsupported_version() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
-        let payload = PersistedCommitRosters {
-            version: 3,
-            stake_snapshots: Vec::new(),
-            entries: Vec::new(),
-        };
-        let bytes = norito::to_bytes(&payload).expect("encode payload");
-        write_test_generation(&path, &bytes);
+        let (_dir, path) = journal_storage();
+        let mut payload = persisted_entries(Vec::new());
+        payload.version = 3;
+        write_persisted_entries(&path, &payload);
 
         let err = CommitRosterJournal::load(path, retention(4)).expect_err("unsupported version");
         assert!(matches!(
@@ -2641,8 +2483,7 @@ mod tests {
 
     #[test]
     fn retention_drops_oldest_entries() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
+        let (_dir, path) = journal_storage();
         let mut journal = CommitRosterJournal::new(path.clone(), retention(2));
         for height in 1..=6 {
             let (mut cert, mut checkpoint) = cert_with_height(height, 0);
@@ -2673,8 +2514,7 @@ mod tests {
 
     #[test]
     fn retention_one_keeps_all_tip_conflicts_and_prepared_successor_durable() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
+        let (_dir, path) = journal_storage();
         let mut journal = CommitRosterJournal::new(path.clone(), retention(1));
 
         let (mut genesis_qc, mut genesis_checkpoint) = cert_with_height(1, 0);
@@ -2732,10 +2572,7 @@ mod tests {
 
     #[test]
     fn journal_persist_removes_temp_file() {
-        let dir = tempdir().expect("tempdir");
-        let path = CommitRosterJournal::journal_path(dir.path());
-        let (cert, checkpoint) = sample_cert(1);
-        let mut journal = CommitRosterJournal::new(path.clone(), retention(4));
+        let (_dir, path, cert, checkpoint, mut journal) = sample_journal(4);
         journal.upsert(cert, checkpoint, None);
         journal.persist().expect("persist");
 

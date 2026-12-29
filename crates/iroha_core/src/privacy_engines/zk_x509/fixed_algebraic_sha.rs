@@ -3345,6 +3345,76 @@ mod tests {
         }
     }
 
+    fn fixed_provider(disclosed_attributes: usize) -> ZkX509ShaBatchFixedProviderV1 {
+        ZkX509ShaBatchFixedProviderV1::new_v1(ZkX509ShaCallPublicShapeV1 {
+            disclosed_attributes,
+        })
+        .expect("closed fixed provider")
+    }
+
+    fn release_structural_builder() -> (ZkX509FixedAlgebraicDomainV1, StructuralBuilderV1) {
+        let domain = ZkX509FixedAlgebraicDomainV1::new_v1(19, 25, F(GOLDILOCKS_GENERATOR_V1))
+            .expect("release SHA domain");
+        let builder = StructuralBuilderV1::new_v1(domain, 0).expect("structural builder");
+        (domain, builder)
+    }
+
+    fn assert_boolean_axis_rows(
+        schedule: &ZkX509FixedAlgebraicScheduleV1,
+        compute_start: usize,
+        block_count: usize,
+        native_row_context: &str,
+    ) {
+        for relative_row in 0..block_count * SHA_WORD_CAPACITY_LOCAL_ROWS_PER_BLOCK_V1 {
+            let mut actual = [F::ZERO; ZK_X509_SHA_BATCH_FIXED_WIDTH_V1];
+            schedule
+                .native_row_v1((compute_start + relative_row) as u64, &mut actual)
+                .expect(native_row_context);
+            let within_block = relative_row % SHA_WORD_CAPACITY_LOCAL_ROWS_PER_BLOCK_V1;
+            let boolean = within_block
+                .checked_sub(SHA_ROUND_REGION_OFFSET_V1)
+                .filter(|round_row| *round_row < SHA_ROUNDS_PER_BLOCK_V1 * SHA_ROUND_ROWS_V1)
+                .and_then(|round_row| {
+                    let within_round = round_row % SHA_ROUND_ROWS_V1;
+                    [
+                        (FIX_CHOOSE, SHA_CHOOSE_ROUND_OFFSET_V1),
+                        (FIX_MAJORITY, SHA_MAJORITY_ROUND_OFFSET_V1),
+                    ]
+                    .into_iter()
+                    .find_map(|(selector, operation_offset)| {
+                        within_round
+                            .checked_sub(operation_offset)
+                            .filter(|chunk| *chunk < 4)
+                            .map(|chunk| (selector, chunk))
+                    })
+                });
+            for column in [
+                FIX_CHOOSE,
+                FIX_MAJORITY,
+                FIX_BOOLEAN_FIRST,
+                FIX_BOOLEAN_CONTINUE,
+                FIX_BOOLEAN_LAST,
+                FIX_BOOLEAN_SCALE,
+                FIX_BOOLEAN_NEXT_SCALE,
+            ] {
+                let expected = boolean.map_or(F::ZERO, |(selector, chunk)| match column {
+                    FIX_CHOOSE | FIX_MAJORITY => F(u64::from(column == selector)),
+                    FIX_BOOLEAN_FIRST => F(u64::from(chunk == 0)),
+                    FIX_BOOLEAN_CONTINUE => F(u64::from(chunk < 3)),
+                    FIX_BOOLEAN_LAST => F(u64::from(chunk == 3)),
+                    FIX_BOOLEAN_SCALE => F(1_u64 << (chunk * 8)),
+                    FIX_BOOLEAN_NEXT_SCALE if chunk < 3 => F(1_u64 << ((chunk + 1) * 8)),
+                    FIX_BOOLEAN_NEXT_SCALE => F::ZERO,
+                    _ => unreachable!("covered boolean topology column"),
+                });
+                assert_eq!(
+                    actual[column], expected,
+                    "relative row {relative_row}, column {column}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn exact_atom_accounting_matches_canonical_children_v1() {
         for disclosed_attributes in 0..=4 {
@@ -3453,11 +3523,7 @@ mod tests {
     #[test]
     fn structural_rows_match_closed_provider_at_all_boundaries() {
         for disclosed_attributes in 0..=4 {
-            let shape = ZkX509ShaCallPublicShapeV1 {
-                disclosed_attributes,
-            };
-            let provider =
-                ZkX509ShaBatchFixedProviderV1::new_v1(shape).expect("closed fixed provider");
+            let provider = fixed_provider(disclosed_attributes);
             let schedule = unpinned_schedule(disclosed_attributes);
             let mut rows = BTreeSet::from([0, 1, ZK_X509_SHA_SEGMENT_ROWS_V1 - 1]);
             for (segment, active) in ZK_X509_SHA_SEGMENT_ACTIVE_ROWS_V1
@@ -3495,11 +3561,7 @@ mod tests {
     fn full_domain_native_equivalence_is_exact() {
         const CHUNK_COLUMNS: usize = 16;
         for disclosed_attributes in 0..=4 {
-            let shape = ZkX509ShaCallPublicShapeV1 {
-                disclosed_attributes,
-            };
-            let provider =
-                ZkX509ShaBatchFixedProviderV1::new_v1(shape).expect("closed fixed provider");
+            let provider = fixed_provider(disclosed_attributes);
             let schedule = unpinned_schedule(disclosed_attributes);
             for first_column in (0..ZK_X509_SHA_FIXED_ALGEBRAIC_WIDTH_V1).step_by(CHUNK_COLUMNS) {
                 let width = CHUNK_COLUMNS.min(ZK_X509_SHA_FIXED_ALGEBRAIC_WIDTH_V1 - first_column);
@@ -3540,10 +3602,7 @@ mod tests {
 
     #[test]
     fn all_formerly_reconstructed_columns_are_native_and_exact() {
-        let shape = ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 0,
-        };
-        let provider = ZkX509ShaBatchFixedProviderV1::new_v1(shape).expect("closed fixed provider");
+        let provider = fixed_provider(0);
         let schedule = unpinned_schedule(0);
         for row in [
             0,
@@ -3684,10 +3743,7 @@ mod tests {
 
     #[test]
     fn interleaved_execution_replay_matches_committed_rows_not_grouped_helper_order() {
-        let shape = ZkX509ShaCallPublicShapeV1 {
-            disclosed_attributes: 0,
-        };
-        let provider = ZkX509ShaBatchFixedProviderV1::new_v1(shape).expect("closed fixed provider");
+        let provider = fixed_provider(0);
         let manifest = provider
             .schedule()
             .call(4)
@@ -3819,9 +3875,7 @@ mod tests {
 
     #[test]
     fn boolean_round_axis_is_exact_and_uses_32_atoms_per_block() {
-        let domain = ZkX509FixedAlgebraicDomainV1::new_v1(19, 25, F(GOLDILOCKS_GENERATOR_V1))
-            .expect("release SHA domain");
-        let mut builder = StructuralBuilderV1::new_v1(domain, 0).expect("structural builder");
+        let (_, mut builder) = release_structural_builder();
         let compute_start = 101;
         let block_count = 2;
         emit_boolean_round_axis_atoms_v1(&mut builder, 0, compute_start, block_count)
@@ -3831,62 +3885,17 @@ mod tests {
             schedule.atoms_v1().len(),
             SHA_BOOLEAN_ROUND_AXIS_ATOMS_PER_BLOCK_V1 * block_count
         );
-
-        for relative_row in 0..block_count * SHA_WORD_CAPACITY_LOCAL_ROWS_PER_BLOCK_V1 {
-            let mut actual = [F::ZERO; ZK_X509_SHA_BATCH_FIXED_WIDTH_V1];
-            schedule
-                .native_row_v1((compute_start + relative_row) as u64, &mut actual)
-                .expect("round-axis native row");
-            let within_block = relative_row % SHA_WORD_CAPACITY_LOCAL_ROWS_PER_BLOCK_V1;
-            let boolean = within_block
-                .checked_sub(SHA_ROUND_REGION_OFFSET_V1)
-                .filter(|round_row| *round_row < SHA_ROUNDS_PER_BLOCK_V1 * SHA_ROUND_ROWS_V1)
-                .and_then(|round_row| {
-                    let within_round = round_row % SHA_ROUND_ROWS_V1;
-                    [
-                        (FIX_CHOOSE, SHA_CHOOSE_ROUND_OFFSET_V1),
-                        (FIX_MAJORITY, SHA_MAJORITY_ROUND_OFFSET_V1),
-                    ]
-                    .into_iter()
-                    .find_map(|(selector, operation_offset)| {
-                        within_round
-                            .checked_sub(operation_offset)
-                            .filter(|chunk| *chunk < 4)
-                            .map(|chunk| (selector, chunk))
-                    })
-                });
-            for column in [
-                FIX_CHOOSE,
-                FIX_MAJORITY,
-                FIX_BOOLEAN_FIRST,
-                FIX_BOOLEAN_CONTINUE,
-                FIX_BOOLEAN_LAST,
-                FIX_BOOLEAN_SCALE,
-                FIX_BOOLEAN_NEXT_SCALE,
-            ] {
-                let expected = boolean.map_or(F::ZERO, |(selector, chunk)| match column {
-                    FIX_CHOOSE | FIX_MAJORITY => F(u64::from(column == selector)),
-                    FIX_BOOLEAN_FIRST => F(u64::from(chunk == 0)),
-                    FIX_BOOLEAN_CONTINUE => F(u64::from(chunk < 3)),
-                    FIX_BOOLEAN_LAST => F(u64::from(chunk == 3)),
-                    FIX_BOOLEAN_SCALE => F(1_u64 << (chunk * 8)),
-                    FIX_BOOLEAN_NEXT_SCALE if chunk < 3 => F(1_u64 << ((chunk + 1) * 8)),
-                    FIX_BOOLEAN_NEXT_SCALE => F::ZERO,
-                    _ => unreachable!("covered boolean topology column"),
-                });
-                assert_eq!(
-                    actual[column], expected,
-                    "relative row {relative_row}, column {column}"
-                );
-            }
-        }
+        assert_boolean_axis_rows(
+            &schedule,
+            compute_start,
+            block_count,
+            "round-axis native row",
+        );
     }
 
     #[test]
     fn boolean_block_gap_axis_is_exact_and_cancels_every_gap_row() {
-        let domain = ZkX509FixedAlgebraicDomainV1::new_v1(19, 25, F(GOLDILOCKS_GENERATOR_V1))
-            .expect("release SHA domain");
-        let mut builder = StructuralBuilderV1::new_v1(domain, 0).expect("structural builder");
+        let (domain, mut builder) = release_structural_builder();
         let compute_start = 101;
         let block_count = 14;
         emit_boolean_block_gap_axis_atoms_v1(&mut builder, 0, compute_start, block_count)
@@ -3896,55 +3905,12 @@ mod tests {
             schedule.atoms_v1().len(),
             SHA_BOOLEAN_BLOCK_GAP_ATOMS_PER_CALL_V1
         );
-
-        for relative_row in 0..block_count * SHA_WORD_CAPACITY_LOCAL_ROWS_PER_BLOCK_V1 {
-            let mut actual = [F::ZERO; ZK_X509_SHA_BATCH_FIXED_WIDTH_V1];
-            schedule
-                .native_row_v1((compute_start + relative_row) as u64, &mut actual)
-                .expect("block-gap native row");
-            let within_block = relative_row % SHA_WORD_CAPACITY_LOCAL_ROWS_PER_BLOCK_V1;
-            let boolean = within_block
-                .checked_sub(SHA_ROUND_REGION_OFFSET_V1)
-                .filter(|round_row| *round_row < SHA_ROUNDS_PER_BLOCK_V1 * SHA_ROUND_ROWS_V1)
-                .and_then(|round_row| {
-                    let within_round = round_row % SHA_ROUND_ROWS_V1;
-                    [
-                        (FIX_CHOOSE, SHA_CHOOSE_ROUND_OFFSET_V1),
-                        (FIX_MAJORITY, SHA_MAJORITY_ROUND_OFFSET_V1),
-                    ]
-                    .into_iter()
-                    .find_map(|(selector, operation_offset)| {
-                        within_round
-                            .checked_sub(operation_offset)
-                            .filter(|chunk| *chunk < 4)
-                            .map(|chunk| (selector, chunk))
-                    })
-                });
-            for column in [
-                FIX_CHOOSE,
-                FIX_MAJORITY,
-                FIX_BOOLEAN_FIRST,
-                FIX_BOOLEAN_CONTINUE,
-                FIX_BOOLEAN_LAST,
-                FIX_BOOLEAN_SCALE,
-                FIX_BOOLEAN_NEXT_SCALE,
-            ] {
-                let expected = boolean.map_or(F::ZERO, |(selector, chunk)| match column {
-                    FIX_CHOOSE | FIX_MAJORITY => F(u64::from(column == selector)),
-                    FIX_BOOLEAN_FIRST => F(u64::from(chunk == 0)),
-                    FIX_BOOLEAN_CONTINUE => F(u64::from(chunk < 3)),
-                    FIX_BOOLEAN_LAST => F(u64::from(chunk == 3)),
-                    FIX_BOOLEAN_SCALE => F(1_u64 << (chunk * 8)),
-                    FIX_BOOLEAN_NEXT_SCALE if chunk < 3 => F(1_u64 << ((chunk + 1) * 8)),
-                    FIX_BOOLEAN_NEXT_SCALE => F::ZERO,
-                    _ => unreachable!("covered boolean topology column"),
-                });
-                assert_eq!(
-                    actual[column], expected,
-                    "relative row {relative_row}, column {column}"
-                );
-            }
-        }
+        assert_boolean_axis_rows(
+            &schedule,
+            compute_start,
+            block_count,
+            "block-gap native row",
+        );
 
         let mut negative = StructuralBuilderV1::new_v1(domain, 0).expect("negative builder");
         assert_eq!(
@@ -3977,10 +3943,8 @@ mod tests {
             interleaved_execution_memory_v1(&circuit).expect("authoritative execution order");
         let digest_start = execution.len() - DIGEST_LOCAL_ROWS_PER_CALL_V1;
 
-        let domain = ZkX509FixedAlgebraicDomainV1::new_v1(19, 25, F(GOLDILOCKS_GENERATOR_V1))
-            .expect("release SHA domain");
+        let (domain, mut builder) = release_structural_builder();
         let memory_start = 1_234;
-        let mut builder = StructuralBuilderV1::new_v1(domain, 0).expect("structural builder");
         emit_operation_read_axis_atoms_v1(&mut builder, 0, memory_start, block_count, &execution)
             .expect("operation-read phase-axis atoms");
         let schedule = builder.finish_v1().expect("closed phase-axis schedule");
@@ -4036,10 +4000,8 @@ mod tests {
         assert!(sorted[..7].iter().all(|access| access.address == F::ZERO));
         assert_eq!(sorted[7].address, F::ONE);
 
-        let domain = ZkX509FixedAlgebraicDomainV1::new_v1(19, 25, F(GOLDILOCKS_GENERATOR_V1))
-            .expect("release SHA domain");
+        let (domain, mut builder) = release_structural_builder();
         let memory_start = 4_321;
-        let mut builder = StructuralBuilderV1::new_v1(domain, 0).expect("structural builder");
         emit_sorted_memory_phase_axis_atoms_v1(
             &mut builder,
             0,

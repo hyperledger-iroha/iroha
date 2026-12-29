@@ -1,25 +1,18 @@
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Multi-lane routing and storage provisioning regression.
 
+use super::multilane_fixture::{kura_config, new_state, sample_dataspaces, sample_lanes};
+
 use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc, time::Duration};
 
 use eyre::Result;
-use iroha_config::{
-    base::WithOrigin,
-    kura::{FsyncMode, InitMode},
-    parameters::{
-        actual::{
-            Crypto, Kura as KuraConfig, LaneConfig as LaneDerivedConfig, LaneRoutingMatcher,
-            LaneRoutingPolicy, LaneRoutingRule,
-        },
-        defaults,
-    },
+use iroha_config::parameters::actual::{
+    Crypto, LaneConfig as LaneDerivedConfig, LaneRoutingMatcher, LaneRoutingPolicy, LaneRoutingRule,
 };
 use iroha_core::{
     kura::Kura,
-    query::store::LiveQueryStore,
     queue::{ConfigLaneRouter, LaneRouter},
-    state::{State, World},
+    state::State,
     tx::AcceptedTransaction,
 };
 use iroha_crypto::KeyPair;
@@ -32,8 +25,7 @@ use iroha_data_model::{
     metadata::Metadata,
     nexus::{
         AUTOSCALE_META_CREATED_HEIGHT, AUTOSCALE_META_MANAGED, DataSpaceCatalog, DataSpaceId,
-        DataSpaceMetadata, LaneCatalog, LaneConfig as LaneConfigMetadata, LaneId,
-        LaneStorageProfile, LaneVisibility,
+        LaneCatalog, LaneConfig as LaneConfigMetadata, LaneId, LaneStorageProfile, LaneVisibility,
     },
     prelude::*,
     transaction::TransactionBuilder,
@@ -46,72 +38,11 @@ use tempfile::tempdir;
 fn sample_catalogs() -> (LaneCatalog, DataSpaceCatalog, LaneRoutingPolicy) {
     let lane_catalog = LaneCatalog::new(
         NonZeroU32::new(3).expect("non-zero lane count"),
-        vec![
-            LaneConfigMetadata {
-                id: LaneId::new(0),
-                dataspace_id: DataSpaceId::UNIVERSAL,
-                alias: "core".to_owned(),
-                description: Some("Primary execution lane".to_owned()),
-                visibility: LaneVisibility::Public,
-                lane_type: Some("default_public".to_owned()),
-                governance: None,
-                settlement: None,
-                storage: LaneStorageProfile::FullReplica,
-                proof_scheme: DaProofScheme::default(),
-                metadata: BTreeMap::default(),
-            },
-            LaneConfigMetadata {
-                id: LaneId::new(1),
-                dataspace_id: DataSpaceId::new(1),
-                alias: "governance".to_owned(),
-                description: Some("Governance & parliament traffic".to_owned()),
-                visibility: LaneVisibility::Restricted,
-                lane_type: Some("governance".to_owned()),
-                governance: None,
-                settlement: None,
-                storage: LaneStorageProfile::FullReplica,
-                proof_scheme: DaProofScheme::default(),
-                metadata: BTreeMap::default(),
-            },
-            LaneConfigMetadata {
-                id: LaneId::new(2),
-                dataspace_id: DataSpaceId::new(2),
-                alias: "zk".to_owned(),
-                description: Some("Zero-knowledge attachments".to_owned()),
-                visibility: LaneVisibility::Restricted,
-                lane_type: Some("attachments".to_owned()),
-                governance: None,
-                settlement: None,
-                storage: LaneStorageProfile::FullReplica,
-                proof_scheme: DaProofScheme::default(),
-                metadata: BTreeMap::default(),
-            },
-        ],
+        sample_lanes(),
     )
     .expect("lane catalog");
-
-    let dataspace_catalog = DataSpaceCatalog::new(vec![
-        DataSpaceMetadata {
-            id: DataSpaceId::UNIVERSAL,
-            alias: "universal".to_owned(),
-            description: Some("Single-lane data space".to_owned()),
-            fault_tolerance: 1,
-        },
-        DataSpaceMetadata {
-            id: DataSpaceId::new(1),
-            alias: "governance".to_owned(),
-            description: Some("Governance proposals & manifests".to_owned()),
-            fault_tolerance: 1,
-        },
-        DataSpaceMetadata {
-            id: DataSpaceId::new(2),
-            alias: "zk".to_owned(),
-            description: Some("Zero-knowledge proofs and attachments".to_owned()),
-            fault_tolerance: 1,
-        },
-    ])
-    .expect("dataspace catalog");
-
+    let dataspace_catalog =
+        DataSpaceCatalog::new(sample_dataspaces(true)).expect("dataspace catalog");
     let policy = LaneRoutingPolicy {
         default_lane: LaneId::new(0),
         default_dataspace: DataSpaceId::UNIVERSAL,
@@ -189,18 +120,78 @@ fn install_state_nexus(
     Ok(state)
 }
 
-fn new_state(kura: Arc<Kura>) -> State {
-    let query = LiveQueryStore::start_test();
-    #[cfg(feature = "telemetry")]
-    let state = State::new(
-        World::default(),
-        kura,
-        query,
-        iroha_core::telemetry::StateTelemetry::default(),
+fn autoscale_router_state() -> Result<(Arc<ConfigLaneRouter>, State)> {
+    let (base_lane_catalog, dataspace_catalog, policy) = sample_catalogs();
+    let mut lanes = base_lane_catalog.lanes().to_vec();
+    lanes.extend([
+        autoscale_elastic_lane(LaneId::new(3), 7),
+        autoscale_elastic_lane(LaneId::new(4), 7),
+    ]);
+    let lane_catalog =
+        LaneCatalog::new(NonZeroU32::new(5).expect("lane count"), lanes).expect("lane catalog");
+    let router = Arc::new(ConfigLaneRouter::new(
+        policy.clone(),
+        dataspace_catalog.clone(),
+        lane_catalog.clone(),
+    ));
+    let mut state = install_state_nexus(lane_catalog, dataspace_catalog, policy, Some((3, 5)))?;
+    seed_committed_height(&mut state, 7);
+    Ok((router, state))
+}
+
+#[derive(Clone, Copy)]
+enum DisabledRouting {
+    Autoscale,
+    Nexus,
+}
+
+fn assert_stale_autoscale_lanes_ignored(disabled: DisabledRouting) -> Result<()> {
+    let (router, mut state) = autoscale_router_state()?;
+    let (chain_id, role_prefix, failure) = match disabled {
+        DisabledRouting::Autoscale => {
+            state.nexus.write().autoscale.enabled = false;
+            (
+                "nexus-multilane-autoscale-disabled",
+                "staleelasticdisabled",
+                "disabled autoscale",
+            )
+        }
+        DisabledRouting::Nexus => {
+            state.nexus.write().enabled = false;
+            (
+                "nexus-multilane-nexus-disabled",
+                "staleelasticnexusdisabled",
+                "disabled Nexus",
+            )
+        }
+    };
+    let (authority, keypair) = gen_account_in("nexus");
+    let chain_id = ChainId::from(chain_id);
+    let mut lanes_seen = std::collections::BTreeSet::new();
+    for idx in 0..128 {
+        let role_id = iroha_data_model::role::RoleId {
+            name: format!("{role_prefix}{idx}")
+                .parse()
+                .expect("valid role name"),
+        };
+        let default_tx = build_tx(
+            &chain_id,
+            &authority,
+            &keypair,
+            vec![InstructionBox::from(Register::role(
+                iroha_data_model::role::Role::new(role_id, authority.clone()),
+            ))],
+        );
+        let decision = router.route_with_view(&default_tx, &state.view());
+        assert_eq!(decision.dataspace_id, DataSpaceId::UNIVERSAL);
+        lanes_seen.insert(decision.lane_id);
+    }
+    assert_eq!(
+        lanes_seen,
+        std::collections::BTreeSet::from([LaneId::new(0)]),
+        "{failure} must keep default-route traffic on the base lane even when stale managed lanes remain in the catalog"
     );
-    #[cfg(not(feature = "telemetry"))]
-    let state = State::new(World::default(), kura, query);
-    state
+    Ok(())
 }
 
 fn seed_committed_height(state: &mut State, height: u64) {
@@ -260,19 +251,7 @@ fn multilane_router_provisions_storage_and_routes_rules() -> Result<()> {
     let store_dir = temp.path().join("kura");
     std::fs::create_dir_all(&store_dir)?;
 
-    let kura_cfg = KuraConfig {
-        init_mode: InitMode::Strict,
-        store_dir: WithOrigin::inline(store_dir.clone()),
-        max_disk_usage_bytes: defaults::kura::MAX_DISK_USAGE_BYTES,
-        blocks_in_memory: defaults::kura::BLOCKS_IN_MEMORY,
-        debug_output_new_blocks: false,
-        merge_ledger_cache_capacity: defaults::kura::MERGE_LEDGER_CACHE_CAPACITY,
-        fsync_mode: FsyncMode::Batched,
-        fsync_interval: defaults::kura::FSYNC_INTERVAL,
-        block_sync_roster_retention: defaults::kura::BLOCK_SYNC_ROSTER_RETENTION,
-        roster_sidecar_retention: defaults::kura::ROSTER_SIDECAR_RETENTION,
-        replica_advert: defaults::kura::REPLICA_ADVERT_POLICY,
-    };
+    let kura_cfg = kura_config(store_dir.clone());
 
     let (kura, block_count) =
         Kura::new_with_configured_lane_catalog(&kura_cfg, &lane_config, &lane_catalog)?;
@@ -371,19 +350,7 @@ fn multilane_router_provisions_storage_and_routes_rules() -> Result<()> {
 
 #[test]
 fn multilane_router_shards_default_route_over_autoscale_elastic_lanes() -> Result<()> {
-    let (base_lane_catalog, dataspace_catalog, policy) = sample_catalogs();
-    let mut lanes = base_lane_catalog.lanes().to_vec();
-    lanes.push(autoscale_elastic_lane(LaneId::new(3), 7));
-    lanes.push(autoscale_elastic_lane(LaneId::new(4), 7));
-    let lane_catalog =
-        LaneCatalog::new(NonZeroU32::new(5).expect("lane count"), lanes).expect("lane catalog");
-    let router: Arc<dyn LaneRouter> = Arc::new(ConfigLaneRouter::new(
-        policy.clone(),
-        dataspace_catalog.clone(),
-        lane_catalog.clone(),
-    ));
-    let mut state = install_state_nexus(lane_catalog, dataspace_catalog, policy, Some((3, 5)))?;
-    seed_committed_height(&mut state, 7);
+    let (router, state) = autoscale_router_state()?;
 
     let (authority, keypair) = gen_account_in("nexus");
     let chain_id = ChainId::from("nexus-multilane-autoscale");
@@ -552,98 +519,10 @@ fn multilane_router_fails_closed_when_elastic_range_contains_corruption() -> Res
 
 #[test]
 fn multilane_router_ignores_stale_autoscale_lanes_when_autoscale_disabled() -> Result<()> {
-    let (base_lane_catalog, dataspace_catalog, policy) = sample_catalogs();
-    let mut lanes = base_lane_catalog.lanes().to_vec();
-    lanes.push(autoscale_elastic_lane(LaneId::new(3), 7));
-    lanes.push(autoscale_elastic_lane(LaneId::new(4), 7));
-    let lane_catalog =
-        LaneCatalog::new(NonZeroU32::new(5).expect("lane count"), lanes).expect("lane catalog");
-    let router: Arc<dyn LaneRouter> = Arc::new(ConfigLaneRouter::new(
-        policy.clone(),
-        dataspace_catalog.clone(),
-        lane_catalog.clone(),
-    ));
-    let mut state = install_state_nexus(lane_catalog, dataspace_catalog, policy, Some((3, 5)))?;
-    seed_committed_height(&mut state, 7);
-    state.nexus.write().autoscale.enabled = false;
-
-    let (authority, keypair) = gen_account_in("nexus");
-    let chain_id = ChainId::from("nexus-multilane-autoscale-disabled");
-    let mut lanes_seen = std::collections::BTreeSet::new();
-
-    for idx in 0..128 {
-        let role_id = iroha_data_model::role::RoleId {
-            name: format!("staleelasticdisabled{idx}")
-                .parse()
-                .expect("valid role name"),
-        };
-        let default_tx = build_tx(
-            &chain_id,
-            &authority,
-            &keypair,
-            vec![InstructionBox::from(Register::role(
-                iroha_data_model::role::Role::new(role_id, authority.clone()),
-            ))],
-        );
-        let decision = router.route_with_view(&default_tx, &state.view());
-        assert_eq!(decision.dataspace_id, DataSpaceId::UNIVERSAL);
-        lanes_seen.insert(decision.lane_id);
-    }
-
-    assert_eq!(
-        lanes_seen,
-        std::collections::BTreeSet::from([LaneId::new(0)]),
-        "disabled autoscale must keep default-route traffic on the base lane even when stale managed lanes remain in the catalog"
-    );
-
-    Ok(())
+    assert_stale_autoscale_lanes_ignored(DisabledRouting::Autoscale)
 }
 
 #[test]
 fn multilane_router_ignores_stale_autoscale_lanes_when_nexus_disabled() -> Result<()> {
-    let (base_lane_catalog, dataspace_catalog, policy) = sample_catalogs();
-    let mut lanes = base_lane_catalog.lanes().to_vec();
-    lanes.push(autoscale_elastic_lane(LaneId::new(3), 7));
-    lanes.push(autoscale_elastic_lane(LaneId::new(4), 7));
-    let lane_catalog =
-        LaneCatalog::new(NonZeroU32::new(5).expect("lane count"), lanes).expect("lane catalog");
-    let router: Arc<dyn LaneRouter> = Arc::new(ConfigLaneRouter::new(
-        policy.clone(),
-        dataspace_catalog.clone(),
-        lane_catalog.clone(),
-    ));
-    let mut state = install_state_nexus(lane_catalog, dataspace_catalog, policy, Some((3, 5)))?;
-    seed_committed_height(&mut state, 7);
-    state.nexus.write().enabled = false;
-
-    let (authority, keypair) = gen_account_in("nexus");
-    let chain_id = ChainId::from("nexus-multilane-nexus-disabled");
-    let mut lanes_seen = std::collections::BTreeSet::new();
-
-    for idx in 0..128 {
-        let role_id = iroha_data_model::role::RoleId {
-            name: format!("staleelasticnexusdisabled{idx}")
-                .parse()
-                .expect("valid role name"),
-        };
-        let default_tx = build_tx(
-            &chain_id,
-            &authority,
-            &keypair,
-            vec![InstructionBox::from(Register::role(
-                iroha_data_model::role::Role::new(role_id, authority.clone()),
-            ))],
-        );
-        let decision = router.route_with_view(&default_tx, &state.view());
-        assert_eq!(decision.dataspace_id, DataSpaceId::UNIVERSAL);
-        lanes_seen.insert(decision.lane_id);
-    }
-
-    assert_eq!(
-        lanes_seen,
-        std::collections::BTreeSet::from([LaneId::new(0)]),
-        "disabled Nexus must keep default-route traffic on the base lane even when stale managed lanes remain in the catalog"
-    );
-
-    Ok(())
+    assert_stale_autoscale_lanes_ignored(DisabledRouting::Nexus)
 }

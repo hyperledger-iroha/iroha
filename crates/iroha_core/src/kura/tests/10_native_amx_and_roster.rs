@@ -94,6 +94,17 @@ fn install_native_amx_latest_index_evidence_fixture(
         .expect("one Native AMX evidence fixture")
 }
 
+fn native_amx_evidence_paths(
+    entry: &LaneConfigEntry,
+    store_root: &Path,
+    height: u64,
+) -> (PathBuf, PathBuf) {
+    (
+        amx_manifest_path(entry, store_root, height),
+        amx_receipt_path(entry, store_root, height),
+    )
+}
+
 fn install_native_amx_evidence_fixture_heights(
     kura: &Kura,
     entry: &LaneConfigEntry,
@@ -174,28 +185,22 @@ fn install_native_amx_evidence_fixture_heights_with_predecessor_drift(
         let entrypoint_hash = HashOf::<TransactionEntrypoint>::from_untyped_unchecked(
             proposal.descriptor.accepted_transaction_hashes[0],
         );
-        let settlement = LaneBlockCommitment {
-            block_height: proposal.descriptor.lane_block_height,
-            lane_id: proposal.descriptor.lane_id,
-            lane_incarnation: proposal.descriptor.lane_incarnation,
-            dataspace_id: proposal.descriptor.dataspace_id,
-            tx_count: 1,
-            total_local_amount: "0".parse().expect("zero quantity"),
-            total_xor_due: "0".parse().expect("zero quantity"),
-            total_xor_after_haircut: "0".parse().expect("zero quantity"),
-            total_xor_variance: "0".parse().expect("zero quantity"),
-            swap_metadata: None,
-            receipts: vec![iroha_data_model::block::consensus::LaneSettlementReceipt {
-                source_id,
-                local_amount: "0".parse().expect("zero quantity"),
-                xor_due: "0".parse().expect("zero quantity"),
-                xor_after_haircut: "0".parse().expect("zero quantity"),
-                xor_variance: "0".parse().expect("zero quantity"),
-                timestamp_ms: application_block_height,
-            }],
-            nexus_fee_receipts: Vec::new(),
-            native_amx_receipts: Vec::new(),
-        };
+        let mut settlement = empty_lane_block_commitment(
+            proposal.descriptor.lane_block_height,
+            proposal.descriptor.lane_id,
+            proposal.descriptor.lane_incarnation,
+            proposal.descriptor.dataspace_id,
+            "zero quantity",
+        );
+        settlement.tx_count = 1;
+        settlement.receipts = vec![iroha_data_model::block::consensus::LaneSettlementReceipt {
+            source_id,
+            local_amount: "0".parse().expect("zero quantity"),
+            xor_due: "0".parse().expect("zero quantity"),
+            xor_after_haircut: "0".parse().expect("zero quantity"),
+            xor_variance: "0".parse().expect("zero quantity"),
+            timestamp_ms: application_block_height,
+        }];
         let settlement_hash = iroha_data_model::nexus::compute_settlement_hash(&settlement)
             .expect("hash Native AMX fixture settlement");
         let leaf = NativeAmxApplicationManifestLeafV1 {
@@ -245,19 +250,20 @@ fn install_native_amx_evidence_fixture_heights_with_predecessor_drift(
         .map(Hash::from)
         .expect("non-empty Native AMX fixture manifest root");
     let manifest_leaf_count = u32::try_from(leaves.len()).expect("fixture leaf count fits u32");
-    let execution_commitment = ExecutionCommitment::new_with_native_amx_application_manifest_without_merge_carrier(
-        Hash::new(b"Native AMX latest-index parent state"),
-        Hash::new(b"Native AMX latest-index post state"),
-        Hash::new(b"Native AMX latest-index ordinary writes"),
-        None,
-        0,
-        iroha_data_model::block::consensus_v2::NATIVE_AMX_APPLICATION_MANIFEST_VERSION,
-        manifest_root,
-        manifest_leaf_count,
-        executed_block_wire_len,
-        executed_block_wire_hash,
-    )
-    .expect("canonical Native AMX execution commitment");
+    let execution_commitment =
+        ExecutionCommitment::new_with_native_amx_application_manifest_without_merge_carrier(
+            Hash::new(b"Native AMX latest-index parent state"),
+            Hash::new(b"Native AMX latest-index post state"),
+            Hash::new(b"Native AMX latest-index ordinary writes"),
+            None,
+            0,
+            iroha_data_model::block::consensus_v2::NATIVE_AMX_APPLICATION_MANIFEST_VERSION,
+            manifest_root,
+            manifest_leaf_count,
+            executed_block_wire_len,
+            executed_block_wire_hash,
+        )
+        .expect("canonical Native AMX execution commitment");
     let finality =
         v2_finality_artifact_for_block_with_execution(block.as_ref(), execution_commitment);
     let _ = kura
@@ -327,16 +333,8 @@ fn install_native_amx_evidence_fixture_heights_with_predecessor_drift(
         Kura::validate_native_amx_participant_application_receipt_artifact(&receipt)
             .expect("valid Native AMX receipt sidecar");
 
-        let manifest_path = Kura::native_amx_application_manifest_path_for_entry(
-            entry,
-            &kura.store_root,
-            participant_height,
-        );
-        let receipt_path = Kura::native_amx_participant_receipt_path_for_entry(
-            entry,
-            &kura.store_root,
-            participant_height,
-        );
+        let manifest_path = amx_manifest_path(entry, &kura.store_root, participant_height);
+        let receipt_path = amx_receipt_path(entry, &kura.store_root, participant_height);
         fs::write(
             &manifest_path,
             manifest_artifact
@@ -364,24 +362,33 @@ fn install_native_amx_evidence_fixture_heights_with_predecessor_drift(
     receipts
 }
 
-#[test]
-fn native_amx_latest_index_startup_rebuild_rejects_unbacked_corruption() {
-    let temp_dir = TempDir::new().expect("temporary Kura directory");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
+fn native_amx_test_kura() -> (
+    TempDir,
+    KuraConfig,
+    RuntimeLaneConfig,
+    Arc<Kura>,
+    LaneConfigEntry,
+) {
+    let (temp_dir, config) = test_config("temporary Kura directory", BLOCKS_IN_MEMORY);
     let lane_config = RuntimeLaneConfig::default();
     let (kura, _) = Kura::new(&config, &lane_config).expect("initialize Kura");
     let entry = kura
         .lane_storage_entry(LaneId::SINGLE)
         .expect("primary lane storage entry");
-    let latest_path =
-        Kura::native_amx_participant_receipt_latest_index_path_for_entry(&entry, &kura.store_root);
+    (temp_dir, config, lane_config, kura, entry)
+}
+
+#[test]
+fn native_amx_latest_index_startup_rebuild_rejects_unbacked_corruption() {
+    let (_temp_dir, config, lane_config, kura, entry) = native_amx_test_kura();
+    let latest_path = amx_latest_path(&entry, &kura.store_root);
     drop(kura);
 
     for corrupt in [
         vec![0xA5],
         vec![0x5A; NATIVE_AMX_PARTICIPANT_RECEIPTS_LATEST_INDEX_MAX_BYTES + 1],
     ] {
-        fs::write(&latest_path, corrupt).expect("stage corrupt derived latest index");
+        fs::write(&latest_path, &corrupt).expect("stage corrupt derived latest index");
         let error = match Kura::new(&config, &lane_config) {
             Ok(_) => panic!("startup must reject an unbacked corrupt latest index"),
             Err(error) => error,
@@ -397,23 +404,13 @@ fn native_amx_latest_index_startup_rebuild_rejects_unbacked_corruption() {
     }
 
     for corrupt_kind in ["older manifest", "older receipt"] {
-        let temp_dir = TempDir::new().expect("temporary Kura directory");
-        let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-        let lane_config = RuntimeLaneConfig::default();
-        let (kura, _) = Kura::new(&config, &lane_config).expect("initialize Kura");
-        let entry = kura
-            .lane_storage_entry(LaneId::SINGLE)
-            .expect("primary lane storage entry");
+        let (_temp_dir, _config, _lane_config, kura, entry) = native_amx_test_kura();
         let corrupt_path = match corrupt_kind {
-            "older manifest" => {
-                Kura::native_amx_application_manifest_path_for_entry(&entry, &kura.store_root, 2)
-            }
-            "older receipt" => {
-                Kura::native_amx_participant_receipt_path_for_entry(&entry, &kura.store_root, 2)
-            }
+            "older manifest" => amx_manifest_path(&entry, &kura.store_root, 2),
+            "older receipt" => amx_receipt_path(&entry, &kura.store_root, 2),
             _ => unreachable!(),
         };
-        fs::write(&corrupt_path, [0xA5]).expect("stage malformed standalone Native evidence");
+        fs::write(&corrupt_path, &[0xA5]).expect("stage malformed standalone Native evidence");
         let _latest = install_native_amx_latest_index_evidence_fixture(&kura, &entry);
 
         let error = kura
@@ -434,17 +431,11 @@ fn native_amx_latest_index_startup_rebuild_rejects_unbacked_corruption() {
 
 #[test]
 fn native_amx_latest_index_startup_rejects_legacy_v1_filename() {
-    let temp_dir = TempDir::new().expect("temporary Kura directory");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = RuntimeLaneConfig::default();
-    let (kura, _) = Kura::new(&config, &lane_config).expect("initialize Kura");
-    let entry = kura
-        .lane_storage_entry(LaneId::SINGLE)
-        .expect("primary lane storage entry");
+    let (_temp_dir, config, lane_config, kura, entry) = native_amx_test_kura();
     let evidence_directory = Kura::lane_artifact_dir(&entry.blocks_dir(&kura.store_root));
     let legacy_name = ["native_amx_participant_receipts.latest_v", "1", ".norito"].concat();
     let legacy_path = evidence_directory.join(legacy_name);
-    fs::write(&legacy_path, [0xA5]).expect("stage unsupported legacy latest pointer");
+    fs::write(&legacy_path, &[0xA5]).expect("stage unsupported legacy latest pointer");
     drop(kura);
 
     let error = match Kura::new(&config, &lane_config) {
@@ -464,8 +455,7 @@ fn native_amx_latest_index_startup_rejects_legacy_v1_filename() {
 #[test]
 fn native_amx_latest_index_startup_rejects_oversized_append_indexes_before_scanning() {
     for artifact_kind in ["manifest", "receipt"] {
-        let temp_dir = TempDir::new().expect("temporary Kura directory");
-        let mut config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
+        let (_temp_dir, mut config) = test_config("temporary Kura directory", BLOCKS_IN_MEMORY);
         config.roster_sidecar_retention =
             NonZeroUsize::new(2).expect("small Native history test bound");
         let lane_config = RuntimeLaneConfig::default();
@@ -475,12 +465,8 @@ fn native_amx_latest_index_startup_rejects_oversized_append_indexes_before_scann
             .expect("primary lane storage entry");
         let store_root = kura.store_root.clone();
         let artifact_path = |height| match artifact_kind {
-            "manifest" => {
-                Kura::native_amx_application_manifest_path_for_entry(&entry, &store_root, height)
-            }
-            "receipt" => {
-                Kura::native_amx_participant_receipt_path_for_entry(&entry, &store_root, height)
-            }
+            "manifest" => amx_manifest_path(&entry, &store_root, height),
+            "receipt" => amx_receipt_path(&entry, &store_root, height),
             _ => unreachable!(),
         };
         let hostile_entries = config.roster_sidecar_retention.get().saturating_add(2);
@@ -503,8 +489,8 @@ fn native_amx_latest_index_startup_rejects_oversized_append_indexes_before_scann
         );
     }
 
-    let temp_dir = TempDir::new().expect("bounded Native compaction Kura directory");
-    let mut config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
+    let (_temp_dir, mut config) =
+        test_config("bounded Native compaction Kura directory", BLOCKS_IN_MEMORY);
     config.roster_sidecar_retention =
         NonZeroUsize::new(2).expect("small Native compaction retention");
     let lane_config = RuntimeLaneConfig::default();
@@ -515,12 +501,8 @@ fn native_amx_latest_index_startup_rejects_oversized_append_indexes_before_scann
         .expect("bounded Native compaction primary lane entry");
     let receipts = install_native_amx_evidence_fixture_heights(&kura, &entry, &[1, 2, 3]);
     let newest = receipts.last().expect("newest Native compaction receipt");
-    let latest_path =
-        Kura::native_amx_participant_receipt_latest_index_path_for_entry(&entry, &kura.store_root);
-    let oldest_manifest =
-        Kura::native_amx_application_manifest_path_for_entry(&entry, &kura.store_root, 1);
-    let oldest_receipt =
-        Kura::native_amx_participant_receipt_path_for_entry(&entry, &kura.store_root, 1);
+    let latest_path = amx_latest_path(&entry, &kura.store_root);
+    let (oldest_manifest, oldest_receipt) = native_amx_evidence_paths(&entry, &kura.store_root, 1);
     drop(kura);
 
     let (reopened, _) = Kura::new(&config, &lane_config)
@@ -534,18 +516,9 @@ fn native_amx_latest_index_startup_rejects_oversized_append_indexes_before_scann
     );
     for retained_height in [2_u64, 3] {
         assert!(
-            Kura::native_amx_application_manifest_path_for_entry(
-                &reopened_entry,
-                &reopened.store_root,
-                retained_height,
-            )
-            .exists()
-                && Kura::native_amx_participant_receipt_path_for_entry(
-                    &reopened_entry,
-                    &reopened.store_root,
-                    retained_height,
-                )
-                .exists(),
+            amx_manifest_path(&reopened_entry, &reopened.store_root, retained_height,).exists()
+                && amx_receipt_path(&reopened_entry, &reopened.store_root, retained_height,)
+                    .exists(),
             "startup compaction must retain complete height {retained_height} evidence"
         );
     }
@@ -566,24 +539,15 @@ fn native_amx_latest_index_startup_rejects_oversized_append_indexes_before_scann
             .expect("scan exact disk accounting after Native compaction"),
         "Native compaction must reconcile cached and exact disk accounting"
     );
-    let latest_bytes = fs::read(&latest_path).expect("read compacted Native latest-pointer bytes");
+    let latest_bytes = read_test_file(&latest_path, "read compacted Native latest-pointer bytes");
     let retained_bytes = [2_u64, 3]
         .into_iter()
         .flat_map(|height| {
-            [
-                Kura::native_amx_application_manifest_path_for_entry(
-                    &reopened_entry,
-                    &reopened.store_root,
-                    height,
-                ),
-                Kura::native_amx_participant_receipt_path_for_entry(
-                    &reopened_entry,
-                    &reopened.store_root,
-                    height,
-                ),
-            ]
+            let (manifest, receipt) =
+                native_amx_evidence_paths(&reopened_entry, &reopened.store_root, height);
+            [manifest, receipt]
         })
-        .map(|path| fs::read(path).expect("read retained Native compaction evidence"))
+        .map(|path| read_test_file(&path, "read retained Native compaction evidence"))
         .collect::<Vec<_>>();
     let exact_usage = reopened
         .kura_total_disk_usage_bytes()
@@ -596,27 +560,21 @@ fn native_amx_latest_index_startup_rejects_oversized_append_indexes_before_scann
         .lane_storage_entry(LaneId::SINGLE)
         .expect("twice-reopened bounded Native compaction lane entry");
     assert_eq!(
-        fs::read(&latest_path).expect("reread compacted Native latest pointer"),
+        read_test_file(&latest_path, "reread compacted Native latest pointer"),
         latest_bytes,
         "idempotent startup must preserve the exact latest-pointer bytes"
     );
     let retained_bytes_after = [2_u64, 3]
         .into_iter()
         .flat_map(|height| {
-            [
-                Kura::native_amx_application_manifest_path_for_entry(
-                    &reopened_again_entry,
-                    &reopened_again.store_root,
-                    height,
-                ),
-                Kura::native_amx_participant_receipt_path_for_entry(
-                    &reopened_again_entry,
-                    &reopened_again.store_root,
-                    height,
-                ),
-            ]
+            let (manifest, receipt) = native_amx_evidence_paths(
+                &reopened_again_entry,
+                &reopened_again.store_root,
+                height,
+            );
+            [manifest, receipt]
         })
-        .map(|path| fs::read(path).expect("reread retained Native compaction evidence"))
+        .map(|path| read_test_file(&path, "reread retained Native compaction evidence"))
         .collect::<Vec<_>>();
     assert_eq!(
         retained_bytes_after, retained_bytes,
@@ -639,8 +597,7 @@ fn native_amx_latest_index_startup_rejects_oversized_append_indexes_before_scann
 #[test]
 fn native_amx_latest_index_startup_rejects_oversized_aggregate_data_before_scanning() {
     for artifact_kind in ["manifest", "receipt"] {
-        let temp_dir = TempDir::new().expect("temporary Kura directory");
-        let mut config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
+        let (_temp_dir, mut config) = test_config("temporary Kura directory", BLOCKS_IN_MEMORY);
         config.roster_sidecar_retention =
             NonZeroUsize::new(2).expect("small Native history test bound");
         let lane_config = RuntimeLaneConfig::default();
@@ -650,12 +607,8 @@ fn native_amx_latest_index_startup_rejects_oversized_aggregate_data_before_scann
             .expect("primary lane storage entry");
         let store_root = kura.store_root.clone();
         let artifact_path = |height| match artifact_kind {
-            "manifest" => {
-                Kura::native_amx_application_manifest_path_for_entry(&entry, &store_root, height)
-            }
-            "receipt" => {
-                Kura::native_amx_participant_receipt_path_for_entry(&entry, &store_root, height)
-            }
+            "manifest" => amx_manifest_path(&entry, &store_root, height),
+            "receipt" => amx_receipt_path(&entry, &store_root, height),
             _ => unreachable!(),
         };
         drop(kura);
@@ -685,24 +638,14 @@ fn native_amx_latest_index_startup_rejects_oversized_aggregate_data_before_scann
 #[test]
 fn native_amx_latest_index_startup_truncates_unindexed_append_tail() {
     for artifact_kind in ["manifest", "receipt"] {
-        let temp_dir = TempDir::new().expect("temporary Kura directory");
-        let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-        let lane_config = RuntimeLaneConfig::default();
-        let (kura, _) = Kura::new(&config, &lane_config).expect("initialize Kura");
-        let entry = kura
-            .lane_storage_entry(LaneId::SINGLE)
-            .expect("primary lane storage entry");
+        let (_temp_dir, config, lane_config, kura, entry) = native_amx_test_kura();
         let _receipt = install_native_amx_latest_index_evidence_fixture(&kura, &entry);
         let data_path = match artifact_kind {
-            "manifest" => {
-                Kura::native_amx_application_manifest_path_for_entry(&entry, &kura.store_root, 1)
-            }
-            "receipt" => {
-                Kura::native_amx_participant_receipt_path_for_entry(&entry, &kura.store_root, 1)
-            }
+            "manifest" => amx_manifest_path(&entry, &kura.store_root, 1),
+            "receipt" => amx_receipt_path(&entry, &kura.store_root, 1),
             _ => unreachable!(),
         };
-        let stable_bytes = fs::read(&data_path).expect("read stable Native evidence");
+        let stable_bytes = read_test_file(&data_path, "read stable Native evidence");
         let temp_path = data_path.with_extension("norito.tmp");
         fs::write(&temp_path, &stable_bytes)
             .expect("stage same-height Native publication temporary");
@@ -715,7 +658,7 @@ fn native_amx_latest_index_startup_truncates_unindexed_append_tail() {
         let (_reopened, _) = Kura::new(&config, &lane_config)
             .expect("startup must mechanically recover a duplicate publication temporary");
         assert_eq!(
-            fs::read(&data_path).expect("read recovered Native evidence"),
+            read_test_file(&data_path, "read recovered Native evidence"),
             stable_bytes,
             "{artifact_kind} startup repair must preserve exact stable bytes"
         );
@@ -732,8 +675,10 @@ fn native_amx_latest_index_startup_truncates_unindexed_append_tail() {
         "after-both-unlinks",
         "stable-plus-identical-temp",
     ] {
-        let temp_dir = TempDir::new().expect("Native prune-journal crash Kura directory");
-        let mut config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
+        let (_temp_dir, mut config) = test_config(
+            "Native prune-journal crash Kura directory",
+            BLOCKS_IN_MEMORY,
+        );
         config.roster_sidecar_retention =
             NonZeroUsize::new(2).expect("small Native prune-journal retention");
         let lane_config = RuntimeLaneConfig::default();
@@ -747,10 +692,7 @@ fn native_amx_latest_index_startup_truncates_unindexed_append_tail() {
             .last()
             .expect("newest Native prune-journal receipt");
         let latest = NativeAmxParticipantReceiptLatestIndexV2::from_receipt(newest);
-        let latest_path = Kura::native_amx_participant_receipt_latest_index_path_for_entry(
-            &entry,
-            &kura.store_root,
-        );
+        let latest_path = amx_latest_path(&entry, &kura.store_root);
         let latest_bytes =
             norito::to_bytes(&latest).expect("encode Native prune-journal latest pointer");
         fs::write(&latest_path, &latest_bytes)
@@ -760,10 +702,7 @@ fn native_amx_latest_index_startup_truncates_unindexed_append_tail() {
             .sync_all()
             .expect("sync Native prune-journal latest pointer");
 
-        let manifest_path =
-            Kura::native_amx_application_manifest_path_for_entry(&entry, &kura.store_root, 1);
-        let receipt_path =
-            Kura::native_amx_participant_receipt_path_for_entry(&entry, &kura.store_root, 1);
+        let (manifest_path, receipt_path) = native_amx_evidence_paths(&entry, &kura.store_root, 1);
         let intent = NativeAmxEvidencePruneIntentV1 {
             version: NativeAmxEvidencePruneIntentV1::VERSION,
             lane_id: entry.lane_id,
@@ -773,18 +712,18 @@ fn native_amx_latest_index_startup_truncates_unindexed_append_tail() {
                 NativeAmxEvidencePruneEntryV1 {
                     kind: NativeAmxEvidencePruneIntentV1::MANIFEST_KIND,
                     participant_height: 1,
-                    artifact_hash: Hash::new(
-                        fs::read(&manifest_path)
-                            .expect("read oldest Native manifest before crash staging"),
-                    ),
+                    artifact_hash: Hash::new(read_test_file(
+                        &manifest_path,
+                        "read oldest Native manifest before crash staging",
+                    )),
                 },
                 NativeAmxEvidencePruneEntryV1 {
                     kind: NativeAmxEvidencePruneIntentV1::RECEIPT_KIND,
                     participant_height: 1,
-                    artifact_hash: Hash::new(
-                        fs::read(&receipt_path)
-                            .expect("read oldest Native receipt before crash staging"),
-                    ),
+                    artifact_hash: Hash::new(read_test_file(
+                        &receipt_path,
+                        "read oldest Native receipt before crash staging",
+                    )),
                 },
             ],
         };
@@ -862,23 +801,14 @@ fn native_amx_latest_index_startup_truncates_unindexed_append_tail() {
         );
         for retained_height in [2_u64, 3] {
             assert!(
-                Kura::native_amx_application_manifest_path_for_entry(
-                    &reopened_entry,
-                    &reopened.store_root,
-                    retained_height,
-                )
-                .exists()
-                    && Kura::native_amx_participant_receipt_path_for_entry(
-                        &reopened_entry,
-                        &reopened.store_root,
-                        retained_height,
-                    )
-                    .exists(),
+                amx_manifest_path(&reopened_entry, &reopened.store_root, retained_height,).exists()
+                    && amx_receipt_path(&reopened_entry, &reopened.store_root, retained_height,)
+                        .exists(),
                 "{crash_stage} recovery must retain complete height {retained_height} evidence"
             );
         }
         assert_eq!(
-            fs::read(&latest_path).expect("read recovered Native latest pointer"),
+            read_test_file(&latest_path, "read recovered Native latest pointer"),
             latest_bytes,
             "{crash_stage} recovery must preserve the exact latest pointer"
         );
@@ -918,14 +848,16 @@ fn native_amx_latest_index_startup_truncates_unindexed_append_tail() {
             exact_usage
         );
         assert_eq!(
-            fs::read(&latest_path).expect("reread recovered Native latest pointer"),
+            read_test_file(&latest_path, "reread recovered Native latest pointer"),
             latest_bytes,
             "{crash_stage} second reopen must be byte-idempotent"
         );
     }
 
-    let temp_dir = TempDir::new().expect("latest-protected Native prune Kura directory");
-    let mut config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
+    let (_temp_dir, mut config) = test_config(
+        "latest-protected Native prune Kura directory",
+        BLOCKS_IN_MEMORY,
+    );
     config.roster_sidecar_retention =
         NonZeroUsize::new(2).expect("latest-protected Native prune retention");
     let lane_config = RuntimeLaneConfig::default();
@@ -937,21 +869,17 @@ fn native_amx_latest_index_startup_truncates_unindexed_append_tail() {
     let receipts = install_native_amx_evidence_fixture_heights(&kura, &entry, &[1, 2]);
     let newest = receipts.last().expect("latest-protected Native receipt");
     let latest = NativeAmxParticipantReceiptLatestIndexV2::from_receipt(newest);
-    let latest_path =
-        Kura::native_amx_participant_receipt_latest_index_path_for_entry(&entry, &kura.store_root);
+    let latest_path = amx_latest_path(&entry, &kura.store_root);
     fs::write(
         &latest_path,
         norito::to_bytes(&latest).expect("encode latest-protected Native pointer"),
     )
     .expect("persist latest-protected Native pointer");
-    let newest_manifest =
-        Kura::native_amx_application_manifest_path_for_entry(&entry, &kura.store_root, 2);
-    let newest_receipt =
-        Kura::native_amx_participant_receipt_path_for_entry(&entry, &kura.store_root, 2);
+    let (newest_manifest, newest_receipt) = native_amx_evidence_paths(&entry, &kura.store_root, 2);
     let protected_manifest_bytes =
-        fs::read(&newest_manifest).expect("read protected latest Native manifest");
+        read_test_file(&newest_manifest, "read protected latest Native manifest");
     let protected_receipt_bytes =
-        fs::read(&newest_receipt).expect("read protected latest Native receipt");
+        read_test_file(&newest_receipt, "read protected latest Native receipt");
     let hostile = NativeAmxEvidencePruneIntentV1 {
         version: NativeAmxEvidencePruneIntentV1::VERSION,
         lane_id: entry.lane_id,
@@ -988,13 +916,15 @@ fn native_amx_latest_index_startup_truncates_unindexed_append_tail() {
         error.to_string().contains("latest identity"),
         "unexpected latest-targeting Native prune-intent error: {error}"
     );
-    assert_eq!(
-        fs::read(&newest_manifest).expect("reread protected latest Native manifest"),
-        protected_manifest_bytes
+    assert_file_bytes(
+        &newest_manifest,
+        &protected_manifest_bytes,
+        "reread protected latest Native manifest",
     );
-    assert_eq!(
-        fs::read(&newest_receipt).expect("reread protected latest Native receipt"),
-        protected_receipt_bytes
+    assert_file_bytes(
+        &newest_receipt,
+        &protected_receipt_bytes,
+        "reread protected latest Native receipt",
     );
     assert!(
         hostile_path.exists(),
@@ -1005,33 +935,20 @@ fn native_amx_latest_index_startup_truncates_unindexed_append_tail() {
 #[test]
 fn native_amx_latest_index_startup_leaves_missing_evidence_repair_pending() {
     for missing_kind in ["manifest", "receipt"] {
-        let temp_dir = TempDir::new().expect("temporary Kura directory");
-        let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-        let lane_config = RuntimeLaneConfig::default();
-        let (kura, _) = Kura::new(&config, &lane_config).expect("initialize Kura");
-        let entry = kura
-            .lane_storage_entry(LaneId::SINGLE)
-            .expect("primary lane storage entry");
+        let (_temp_dir, config, lane_config, kura, entry) = native_amx_test_kura();
         let receipt = install_native_amx_latest_index_evidence_fixture(&kura, &entry);
         kura.rebuild_native_amx_participant_receipt_latest_indexes_on_startup()
             .expect("publish exact derived latest pointer");
-        let latest_path = Kura::native_amx_participant_receipt_latest_index_path_for_entry(
-            &entry,
-            &kura.store_root,
-        );
+        let latest_path = amx_latest_path(&entry, &kura.store_root);
         let missing_data_path = match missing_kind {
-            "manifest" => {
-                Kura::native_amx_application_manifest_path_for_entry(&entry, &kura.store_root, 1)
-            }
-            "receipt" => {
-                Kura::native_amx_participant_receipt_path_for_entry(&entry, &kura.store_root, 1)
-            }
+            "manifest" => amx_manifest_path(&entry, &kura.store_root, 1),
+            "receipt" => amx_receipt_path(&entry, &kura.store_root, 1),
             _ => unreachable!(),
         };
         if missing_kind == "manifest" {
             let descriptor = &receipt.participant_proposal.descriptor;
             let manifest_data_before =
-                fs::read(&missing_data_path).expect("read canonical Native manifest data");
+                read_test_file(&missing_data_path, "read canonical Native manifest data");
             let enforced_before = kura
                 .refresh_disk_usage_bytes()
                 .expect("refresh disk accounting before manifest crash");
@@ -1083,8 +1000,10 @@ fn native_amx_latest_index_startup_leaves_missing_evidence_repair_pending() {
                     "manifest crash hook must reject every inexact identity"
                 );
                 assert_eq!(
-                    fs::read(&missing_data_path)
-                        .expect("reread Native manifest data after rejection"),
+                    read_test_file(
+                        &missing_data_path,
+                        "reread Native manifest data after rejection"
+                    ),
                     manifest_data_before
                 );
                 assert_eq!(
@@ -1164,8 +1083,8 @@ fn native_amx_latest_index_startup_leaves_missing_evidence_repair_pending() {
     // an otherwise exact but non-newest record, and a newest record whose
     // retained prefix has a malformed index entry. Neither rejection may
     // rewrite forensic evidence.
-    let temp_dir = TempDir::new().expect("temporary strict-removal Kura directory");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
+    let (_temp_dir, config) =
+        test_config("temporary strict-removal Kura directory", BLOCKS_IN_MEMORY);
     let lane_config = RuntimeLaneConfig::default();
     let (kura, _) = Kura::new(&config, &lane_config).expect("initialize strict-removal Kura");
     let entry = kura
@@ -1176,11 +1095,8 @@ fn native_amx_latest_index_startup_leaves_missing_evidence_repair_pending() {
     let namespace = kura
         .native_amx_evidence_namespace_for_entry(&entry)
         .expect("bind strict-removal Native evidence namespace");
-    let manifest_data_path = Kura::native_amx_application_manifest_path_for_entry(
-        &entry,
-        &kura.store_root,
-        descriptor.lane_block_height,
-    );
+    let manifest_data_path =
+        amx_manifest_path(&entry, &kura.store_root, descriptor.lane_block_height);
     let first = kura
         .read_native_amx_participant_application_manifest_from_paths_locked(
             &entry,
@@ -1205,11 +1121,8 @@ fn native_amx_latest_index_startup_leaves_missing_evidence_repair_pending() {
     second.manifest_leaf_count = 1;
     Kura::validate_native_amx_participant_application_manifest_artifact(&second)
         .expect("valid second strict-removal manifest");
-    let second_manifest_path = Kura::native_amx_application_manifest_path_for_entry(
-        &entry,
-        &kura.store_root,
-        second.leaf.participant_height,
-    );
+    let second_manifest_path =
+        amx_manifest_path(&entry, &kura.store_root, second.leaf.participant_height);
     fs::write(
         &second_manifest_path,
         second
@@ -1219,9 +1132,9 @@ fn native_amx_latest_index_startup_leaves_missing_evidence_repair_pending() {
     .expect("persist second standalone strict-removal manifest");
 
     let two_record_data =
-        fs::read(&manifest_data_path).expect("read two-record strict-removal data");
+        read_test_file(&manifest_data_path, "read two-record strict-removal data");
     let second_record_data =
-        fs::read(&second_manifest_path).expect("read second strict-removal data");
+        read_test_file(&second_manifest_path, "read second strict-removal data");
     assert!(
         kura.remove_latest_native_amx_participant_manifest_for_testing(
             descriptor.lane_id,
@@ -1233,13 +1146,15 @@ fn native_amx_latest_index_startup_leaves_missing_evidence_repair_pending() {
         .is_err(),
         "an exact older manifest must not be removed while a newer record exists"
     );
-    assert_eq!(
-        fs::read(&manifest_data_path).expect("reread data after non-newest rejection"),
-        two_record_data
+    assert_file_bytes(
+        &manifest_data_path,
+        &two_record_data,
+        "reread data after non-newest rejection",
     );
-    assert_eq!(
-        fs::read(&second_manifest_path).expect("reread second data after rejection"),
-        second_record_data
+    assert_file_bytes(
+        &second_manifest_path,
+        &second_record_data,
+        "reread second data after rejection",
     );
 
     let mut malformed_record = second_record_data.clone();
@@ -1257,13 +1172,16 @@ fn native_amx_latest_index_startup_leaves_missing_evidence_repair_pending() {
         .is_err(),
         "newest removal must fail closed when any retained index entry is malformed"
     );
-    assert_eq!(
-        fs::read(&manifest_data_path).expect("reread data after strict rejection"),
-        two_record_data
+    assert_file_bytes(
+        &manifest_data_path,
+        &two_record_data,
+        "reread data after strict rejection",
     );
     assert_eq!(
-        fs::read(&second_manifest_path)
-            .expect("reread malformed standalone manifest after strict rejection"),
+        read_test_file(
+            &second_manifest_path,
+            "reread malformed standalone manifest after strict rejection"
+        ),
         malformed_record
     );
     assert!(!manifest_data_path.with_extension("norito.tmp").exists());
@@ -1272,29 +1190,14 @@ fn native_amx_latest_index_startup_leaves_missing_evidence_repair_pending() {
 
 #[test]
 fn native_amx_latest_index_startup_rejects_fully_unbacked_pointer() {
-    let temp_dir = TempDir::new().expect("temporary Kura directory");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = RuntimeLaneConfig::default();
-    let (kura, _) = Kura::new(&config, &lane_config).expect("initialize Kura");
-    let entry = kura
-        .lane_storage_entry(LaneId::SINGLE)
-        .expect("primary lane storage entry");
+    let (_temp_dir, config, lane_config, kura, entry) = native_amx_test_kura();
     let receipt = install_native_amx_latest_index_evidence_fixture(&kura, &entry);
     kura.rebuild_native_amx_participant_receipt_latest_indexes_on_startup()
         .expect("publish exact V2 latest pointer");
     let descriptor = &receipt.participant_proposal.descriptor;
-    let manifest_path = Kura::native_amx_application_manifest_path_for_entry(
-        &entry,
-        &kura.store_root,
-        descriptor.lane_block_height,
-    );
-    let receipt_path = Kura::native_amx_participant_receipt_path_for_entry(
-        &entry,
-        &kura.store_root,
-        descriptor.lane_block_height,
-    );
-    let latest_path =
-        Kura::native_amx_participant_receipt_latest_index_path_for_entry(&entry, &kura.store_root);
+    let (manifest_path, receipt_path) =
+        native_amx_evidence_paths(&entry, &kura.store_root, descriptor.lane_block_height);
+    let latest_path = amx_latest_path(&entry, &kura.store_root);
     fs::remove_file(&manifest_path).expect("remove latest Native manifest");
     fs::remove_file(&receipt_path).expect("remove latest Native receipt");
     sync_dir(Kura::lane_artifact_dir(&entry.blocks_dir(&kura.store_root)).as_path())
@@ -1320,20 +1223,11 @@ fn native_amx_latest_index_startup_rejects_fully_unbacked_pointer() {
 #[test]
 fn native_amx_latest_index_startup_rejects_manifest_binding_drift_without_receipt() {
     for drift_kind in ["executed wire", "finality", "manifest"] {
-        let temp_dir = TempDir::new().expect("temporary Kura directory");
-        let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-        let lane_config = RuntimeLaneConfig::default();
-        let (kura, _) = Kura::new(&config, &lane_config).expect("initialize Kura");
-        let entry = kura
-            .lane_storage_entry(LaneId::SINGLE)
-            .expect("primary lane storage entry");
+        let (_temp_dir, config, lane_config, kura, entry) = native_amx_test_kura();
         let receipt = install_native_amx_latest_index_evidence_fixture(&kura, &entry);
         kura.rebuild_native_amx_participant_receipt_latest_indexes_on_startup()
             .expect("publish exact V2 latest pointer");
-        let latest_path = Kura::native_amx_participant_receipt_latest_index_path_for_entry(
-            &entry,
-            &kura.store_root,
-        );
+        let latest_path = amx_latest_path(&entry, &kura.store_root);
         let mut latest = kura
             .decode_native_amx_participant_receipt_latest_index(&entry, &latest_path)
             .expect("decode V2 latest pointer")
@@ -1360,11 +1254,7 @@ fn native_amx_latest_index_startup_rejects_manifest_binding_drift_without_receip
         )
         .expect("persist drifted V2 latest pointer");
         let descriptor = &receipt.participant_proposal.descriptor;
-        let receipt_path = Kura::native_amx_participant_receipt_path_for_entry(
-            &entry,
-            &kura.store_root,
-            descriptor.lane_block_height,
-        );
+        let receipt_path = amx_receipt_path(&entry, &kura.store_root, descriptor.lane_block_height);
         fs::remove_file(&receipt_path).expect("remove exact Native receipt");
         sync_dir(Kura::lane_artifact_dir(&entry.blocks_dir(&kura.store_root)).as_path())
             .expect("sync manifest-backed Native evidence directory");
@@ -1391,16 +1281,9 @@ fn native_amx_latest_index_startup_rejects_manifest_binding_drift_without_receip
 
 #[test]
 fn native_amx_latest_index_startup_rejects_present_invalid_manifest_proof() {
-    let temp_dir = TempDir::new().expect("temporary Kura directory");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = RuntimeLaneConfig::default();
-    let (kura, _) = Kura::new(&config, &lane_config).expect("initialize Kura");
-    let entry = kura
-        .lane_storage_entry(LaneId::SINGLE)
-        .expect("primary lane storage entry");
+    let (_temp_dir, config, lane_config, kura, entry) = native_amx_test_kura();
     let _receipt = install_native_amx_latest_index_evidence_fixture(&kura, &entry);
-    let manifest_data_path =
-        Kura::native_amx_application_manifest_path_for_entry(&entry, &kura.store_root, 1);
+    let manifest_data_path = amx_manifest_path(&entry, &kura.store_root, 1);
     let namespace = kura
         .native_amx_evidence_namespace_for_entry(&entry)
         .expect("bind proof-invalid Native evidence namespace");
@@ -1439,21 +1322,13 @@ fn native_amx_latest_index_binds_route_incarnation_and_exact_receipt() {
     let (session, _) =
         sample_committed_lane_block_session_for_kura(LaneId::SINGLE, DataSpaceId::UNIVERSAL, 1);
     let proposal = session.proposal;
-    let settlement = LaneBlockCommitment {
-        block_height: 1,
-        lane_id: LaneId::SINGLE,
-        lane_incarnation: proposal.descriptor.lane_incarnation,
-        dataspace_id: DataSpaceId::UNIVERSAL,
-        tx_count: 0,
-        total_local_amount: "0".parse().expect("zero quantity"),
-        total_xor_due: "0".parse().expect("zero quantity"),
-        total_xor_after_haircut: "0".parse().expect("zero quantity"),
-        total_xor_variance: "0".parse().expect("zero quantity"),
-        swap_metadata: None,
-        receipts: Vec::new(),
-        nexus_fee_receipts: Vec::new(),
-        native_amx_receipts: Vec::new(),
-    };
+    let settlement = empty_lane_block_commitment(
+        1,
+        LaneId::SINGLE,
+        proposal.descriptor.lane_incarnation,
+        DataSpaceId::UNIVERSAL,
+        "zero quantity",
+    );
     let settlement_hash = iroha_data_model::nexus::compute_settlement_hash(&settlement)
         .expect("hash fixture settlement");
     let mut receipt = NativeAmxParticipantApplicationReceiptArtifact {
@@ -1512,16 +1387,9 @@ fn native_amx_latest_index_binds_route_incarnation_and_exact_receipt() {
 
 #[test]
 fn native_amx_latest_index_rebuilds_idempotently_after_receipt_append_crash() {
-    let temp_dir = TempDir::new().expect("temporary Kura directory");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = RuntimeLaneConfig::default();
-    let (kura, _) = Kura::new(&config, &lane_config).expect("initialize Kura");
-    let entry = kura
-        .lane_storage_entry(LaneId::SINGLE)
-        .expect("primary lane storage entry");
+    let (_temp_dir, _config, _lane_config, kura, entry) = native_amx_test_kura();
     let receipt = install_native_amx_latest_index_evidence_fixture(&kura, &entry);
-    let latest_path =
-        Kura::native_amx_participant_receipt_latest_index_path_for_entry(&entry, &kura.store_root);
+    let latest_path = amx_latest_path(&entry, &kura.store_root);
     assert!(
         !latest_path.exists(),
         "fixture represents a crash before latest-index publication"
@@ -1571,13 +1439,7 @@ fn native_amx_latest_index_rebuilds_idempotently_after_receipt_append_crash() {
 #[test]
 fn native_amx_drain_evidence_requires_exact_manifest_receipt_finality_and_latest_index() {
     let fixture = || {
-        let temp_dir = TempDir::new().expect("temporary Kura directory");
-        let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-        let lane_config = RuntimeLaneConfig::default();
-        let (kura, _) = Kura::new(&config, &lane_config).expect("initialize Kura");
-        let entry = kura
-            .lane_storage_entry(LaneId::SINGLE)
-            .expect("primary lane storage entry");
+        let (temp_dir, _config, _lane_config, kura, entry) = native_amx_test_kura();
         let receipt = install_native_amx_latest_index_evidence_fixture(&kura, &entry);
         kura.rebuild_native_amx_participant_receipt_latest_indexes_on_startup()
             .expect("publish exact Native AMX latest index");
@@ -1604,9 +1466,8 @@ fn native_amx_drain_evidence_requires_exact_manifest_receipt_finality_and_latest
         "a receipt identity not backed by exact durable bytes must fail closed"
     );
 
-    let latest_path =
-        Kura::native_amx_participant_receipt_latest_index_path_for_entry(&entry, &kura.store_root);
-    fs::write(&latest_path, [0xA5]).expect("corrupt Native AMX latest index");
+    let latest_path = amx_latest_path(&entry, &kura.store_root);
+    fs::write(&latest_path, &[0xA5]).expect("corrupt Native AMX latest index");
     assert_eq!(
         kura.native_amx_participant_application_drain_evidence(&receipt),
         None,
@@ -1614,8 +1475,7 @@ fn native_amx_drain_evidence_requires_exact_manifest_receipt_finality_and_latest
     );
 
     let (_temp_dir, kura, entry, receipt) = fixture();
-    let manifest_data_path =
-        Kura::native_amx_application_manifest_path_for_entry(&entry, &kura.store_root, 1);
+    let manifest_data_path = amx_manifest_path(&entry, &kura.store_root, 1);
     fs::remove_file(&manifest_data_path).expect("remove Native AMX manifest data");
     assert_eq!(
         kura.native_amx_participant_application_drain_evidence(&receipt),
@@ -1626,13 +1486,7 @@ fn native_amx_drain_evidence_requires_exact_manifest_receipt_finality_and_latest
 
 #[test]
 fn native_amx_retirement_scan_rejects_old_incarnation_evidence_after_aba_recreation() {
-    let temp_dir = TempDir::new().expect("temporary Kura directory");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = RuntimeLaneConfig::default();
-    let (kura, _) = Kura::new(&config, &lane_config).expect("initialize Kura");
-    let entry = kura
-        .lane_storage_entry(LaneId::SINGLE)
-        .expect("primary lane storage entry");
+    let (_temp_dir, _config, _lane_config, kura, entry) = native_amx_test_kura();
     let receipt = install_native_amx_latest_index_evidence_fixture(&kura, &entry);
     kura.rebuild_native_amx_participant_receipt_latest_indexes_on_startup()
         .expect("publish exact Native AMX latest index");
@@ -1660,13 +1514,7 @@ fn native_amx_retirement_scan_rejects_old_incarnation_evidence_after_aba_recreat
 #[test]
 fn native_amx_latest_index_rebuild_accepts_only_narrow_pending_tip_metadata() {
     for pending_shape in ["metadata absent", "unbound checkpoint"] {
-        let temp_dir = TempDir::new().expect("temporary Kura directory");
-        let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-        let lane_config = RuntimeLaneConfig::default();
-        let (kura, _) = Kura::new(&config, &lane_config).expect("initialize Kura");
-        let entry = kura
-            .lane_storage_entry(LaneId::SINGLE)
-            .expect("primary lane storage entry");
+        let (_temp_dir, _config, _lane_config, kura, entry) = native_amx_test_kura();
         let receipt = install_native_amx_latest_index_evidence_fixture(&kura, &entry);
         let descriptor = &receipt.participant_proposal.descriptor;
         kura.remove_commit_manifest_without_binding_for_tests(1)
@@ -1691,10 +1539,7 @@ fn native_amx_latest_index_rebuild_accepts_only_narrow_pending_tip_metadata() {
             1,
             "{pending_shape} is a recoverable exact-tip crash boundary"
         );
-        let latest_path = Kura::native_amx_participant_receipt_latest_index_path_for_entry(
-            &entry,
-            &kura.store_root,
-        );
+        let latest_path = amx_latest_path(&entry, &kura.store_root);
         let latest = kura
             .decode_native_amx_participant_receipt_latest_index(&entry, &latest_path)
             .expect("decode pending-tip latest pointer")
@@ -1733,13 +1578,7 @@ fn native_amx_latest_index_rebuild_rejects_partial_or_below_tip_metadata() {
         "missing published commit manifest",
         "below-tip metadata gap",
     ] {
-        let temp_dir = TempDir::new().expect("temporary Kura directory");
-        let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-        let lane_config = RuntimeLaneConfig::default();
-        let (kura, _) = Kura::new(&config, &lane_config).expect("initialize Kura");
-        let entry = kura
-            .lane_storage_entry(LaneId::SINGLE)
-            .expect("primary lane storage entry");
+        let (_temp_dir, _config, _lane_config, kura, entry) = native_amx_test_kura();
         let _receipt = install_native_amx_latest_index_evidence_fixture(&kura, &entry);
         match invalid_shape {
             "manifest without checkpoint" => kura
@@ -1783,18 +1622,11 @@ fn native_amx_latest_index_rebuild_rejects_partial_or_below_tip_metadata() {
 
 #[test]
 fn native_amx_latest_index_startup_discards_unpublished_rewrite_data_temp() {
-    let temp_dir = TempDir::new().expect("temporary Kura directory");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = RuntimeLaneConfig::default();
-    let (kura, _) = Kura::new(&config, &lane_config).expect("initialize Kura");
-    let entry = kura
-        .lane_storage_entry(LaneId::SINGLE)
-        .expect("primary lane storage entry");
+    let (_temp_dir, config, lane_config, kura, entry) = native_amx_test_kura();
     let _receipt = install_native_amx_latest_index_evidence_fixture(&kura, &entry);
-    let data_path =
-        Kura::native_amx_participant_receipt_path_for_entry(&entry, &kura.store_root, 1);
+    let data_path = amx_receipt_path(&entry, &kura.store_root, 1);
     let temporary = data_path.with_extension("norito.tmp");
-    let exact_bytes = fs::read(&data_path).expect("read standalone Native receipt");
+    let exact_bytes = read_test_file(&data_path, "read standalone Native receipt");
     fs::remove_file(&data_path).expect("stage crash before receipt promotion");
     fs::write(&temporary, &exact_bytes).expect("stage exact receipt publication temporary");
     drop(kura);
@@ -1806,24 +1638,20 @@ fn native_amx_latest_index_startup_discards_unpublished_rewrite_data_temp() {
         "startup must consume the exact publication temporary"
     );
     assert_eq!(
-        fs::read(&data_path).expect("read recovered standalone Native receipt"),
+        read_test_file(&data_path, "read recovered standalone Native receipt"),
         exact_bytes,
         "startup must promote the exact receipt bytes without rewriting them"
     );
 
-    let malformed_temp_dir = TempDir::new().expect("malformed temporary Kura directory");
-    let malformed_config = kura_config_for_dir(&malformed_temp_dir, BLOCKS_IN_MEMORY);
+    let (_malformed_temp_dir, malformed_config) =
+        test_config("malformed temporary Kura directory", BLOCKS_IN_MEMORY);
     let (malformed_kura, _) =
         Kura::new(&malformed_config, &lane_config).expect("initialize malformed temporary Kura");
     let malformed_entry = malformed_kura
         .lane_storage_entry(LaneId::SINGLE)
         .expect("malformed temporary primary lane entry");
-    let malformed_path = Kura::native_amx_participant_receipt_path_for_entry(
-        &malformed_entry,
-        &malformed_kura.store_root,
-        1,
-    )
-    .with_extension("norito.tmp");
+    let malformed_path = amx_receipt_path(&malformed_entry, &malformed_kura.store_root, 1)
+        .with_extension("norito.tmp");
     fs::write(&malformed_path, b"incomplete receipt append")
         .expect("stage malformed Native publication temporary");
     drop(malformed_kura);
@@ -1852,16 +1680,8 @@ fn native_amx_latest_index_startup_discards_unpublished_rewrite_data_temp() {
             .lane_storage_entry(LaneId::SINGLE)
             .expect("oversized publication temporary primary lane entry");
         let stable_path = match artifact_kind {
-            "manifest" => Kura::native_amx_application_manifest_path_for_entry(
-                &oversized_entry,
-                &oversized_kura.store_root,
-                1,
-            ),
-            "receipt" => Kura::native_amx_participant_receipt_path_for_entry(
-                &oversized_entry,
-                &oversized_kura.store_root,
-                1,
-            ),
+            "manifest" => amx_manifest_path(&oversized_entry, &oversized_kura.store_root, 1),
+            "receipt" => amx_receipt_path(&oversized_entry, &oversized_kura.store_root, 1),
             _ => unreachable!("fixed Native AMX artifact-kind matrix"),
         };
         let temporary = stable_path.with_extension("norito.tmp");
@@ -1919,19 +1739,12 @@ fn native_amx_latest_index_startup_discards_unpublished_rewrite_data_temp() {
 
 #[test]
 fn native_amx_latest_index_rebuild_rejects_conflicting_pointer() {
-    let temp_dir = TempDir::new().expect("temporary Kura directory");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = RuntimeLaneConfig::default();
-    let (kura, _) = Kura::new(&config, &lane_config).expect("initialize Kura");
-    let entry = kura
-        .lane_storage_entry(LaneId::SINGLE)
-        .expect("primary lane storage entry");
+    let (_temp_dir, _config, _lane_config, kura, entry) = native_amx_test_kura();
     let mut conflicting = install_native_amx_latest_index_evidence_fixture(&kura, &entry);
     conflicting.application_block_hash =
         HashOf::from_untyped_unchecked(Hash::new(b"conflicting application block"));
     let conflicting_latest = NativeAmxParticipantReceiptLatestIndexV2::from_receipt(&conflicting);
-    let latest_path =
-        Kura::native_amx_participant_receipt_latest_index_path_for_entry(&entry, &kura.store_root);
+    let latest_path = amx_latest_path(&entry, &kura.store_root);
     fs::write(
         &latest_path,
         norito::to_bytes(&conflicting_latest).expect("encode conflicting latest index"),
@@ -1954,15 +1767,8 @@ fn native_amx_latest_index_rebuild_rejects_conflicting_pointer() {
 fn native_amx_latest_index_startup_rebuild_rejects_symlink() {
     use std::os::unix::fs::symlink;
 
-    let temp_dir = TempDir::new().expect("temporary Kura directory");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = RuntimeLaneConfig::default();
-    let (kura, _) = Kura::new(&config, &lane_config).expect("initialize Kura");
-    let entry = kura
-        .lane_storage_entry(LaneId::SINGLE)
-        .expect("primary lane storage entry");
-    let latest_path =
-        Kura::native_amx_participant_receipt_latest_index_path_for_entry(&entry, &kura.store_root);
+    let (temp_dir, config, lane_config, kura, entry) = native_amx_test_kura();
+    let latest_path = amx_latest_path(&entry, &kura.store_root);
     drop(kura);
 
     let target = temp_dir.path().join("attacker-controlled-latest-index");
@@ -2021,10 +1827,7 @@ fn native_amx_latest_index_startup_rebuild_rejects_symlink() {
             .lane_storage_entry(LaneId::SINGLE)
             .expect("Native publication primary lane storage entry");
         let receipt = install_native_amx_latest_index_evidence_fixture(&kura, &entry);
-        let manifest_path =
-            Kura::native_amx_application_manifest_path_for_entry(&entry, &kura.store_root, 1);
-        let receipt_path =
-            Kura::native_amx_participant_receipt_path_for_entry(&entry, &kura.store_root, 1);
+        let (manifest_path, receipt_path) = native_amx_evidence_paths(&entry, &kura.store_root, 1);
         let namespace = kura
             .native_amx_evidence_namespace_for_entry(&entry)
             .expect("bind Native publication evidence namespace");
@@ -2054,7 +1857,7 @@ fn native_amx_latest_index_startup_rebuild_rejects_symlink() {
         };
         for (file_name, bytes) in &original_inventory {
             if Path::new(file_name).as_os_str() != omitted_name {
-                fs::write(external_dir.path().join(file_name), bytes)
+                fs::write(&external_dir.path().join(file_name), &bytes)
                     .expect("copy prerequisite Native evidence into external inventory");
             }
         }
@@ -2105,30 +1908,7 @@ fn native_amx_latest_index_startup_rebuild_rejects_symlink() {
 
 #[test]
 fn roster_sidecar_roundtrip() {
-    use iroha_config::base::WithOrigin;
-
-    let temp_dir = TempDir::new().unwrap();
-    let (kura, _count) = Kura::new(
-        &Config {
-            init_mode: InitMode::Strict,
-            store_dir: WithOrigin::inline(temp_dir.path().to_str().unwrap().into()),
-            max_disk_usage_bytes: iroha_config::parameters::defaults::kura::MAX_DISK_USAGE_BYTES,
-            blocks_in_memory: BLOCKS_IN_MEMORY,
-            debug_output_new_blocks: false,
-            merge_ledger_cache_capacity:
-                iroha_config::parameters::defaults::kura::MERGE_LEDGER_CACHE_CAPACITY,
-            fsync_mode: iroha_config::kura::FsyncMode::Batched,
-            fsync_interval: iroha_config::parameters::defaults::kura::FSYNC_INTERVAL,
-
-            block_sync_roster_retention:
-                iroha_config::parameters::defaults::kura::BLOCK_SYNC_ROSTER_RETENTION,
-            roster_sidecar_retention:
-                iroha_config::parameters::defaults::kura::ROSTER_SIDECAR_RETENTION,
-            replica_advert: iroha_config::parameters::defaults::kura::REPLICA_ADVERT_POLICY,
-        },
-        &RuntimeLaneConfig::default(),
-    )
-    .unwrap();
+    let (_temp_dir, kura, _count) = open_temp_test_kura(BLOCKS_IN_MEMORY);
 
     let kp = checked_keypair_with_algorithm(Algorithm::BlsNormal);
     let peer = PeerId::new(kp.public_key().clone());
@@ -2136,26 +1916,14 @@ fn roster_sidecar_roundtrip() {
     let block_hash = store_dummy_blocks(&kura, 1)[0];
     let signers_bitmap = vec![0b0000_0001];
     let bls_aggregate_signature = vec![0xAB; 96];
-    let cert = Qc {
-        phase: Phase::Commit,
-        subject_block_hash: block_hash,
-        parent_state_root: iroha_crypto::Hash::prehashed([0u8; iroha_crypto::Hash::LENGTH]),
-        post_state_root: iroha_crypto::Hash::prehashed([0u8; iroha_crypto::Hash::LENGTH]),
-        height: 1,
-        view: 0,
-        epoch: 0,
-        chain_order_hash: crate::sumeragi::consensus::default_chain_order_hash(),
-        rechain_seq: 0,
-        mode_tag: PERMISSIONED_TAG.to_string(),
-        highest_qc: None,
-        validator_set_hash: HashOf::new(&roster),
-        validator_set_hash_version: iroha_data_model::consensus::VALIDATOR_SET_HASH_VERSION_V1,
-        validator_set: roster.clone(),
-        aggregate: QcAggregate {
-            signers_bitmap: signers_bitmap.clone(),
-            bls_aggregate_signature: bls_aggregate_signature.clone(),
-        },
-    };
+    let cert = commit_qc_fixture(
+        block_hash,
+        1,
+        0,
+        &roster,
+        signers_bitmap.clone(),
+        bls_aggregate_signature.clone(),
+    );
     let sidecar = RosterSidecar::new(1, block_hash, Some(cert.clone()), None, None);
 
     kura.write_roster_metadata(&sidecar);
@@ -2174,8 +1942,7 @@ fn roster_sidecar_roundtrip() {
 
 #[test]
 fn roster_sidecar_retention_pins_genesis_across_compaction_and_restart() {
-    let temp_dir = TempDir::new().expect("tempdir");
-    let mut config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
+    let (_temp_dir, mut config) = test_config("tempdir", BLOCKS_IN_MEMORY);
     config.roster_sidecar_retention =
         NonZeroUsize::new(2).expect("non-zero roster sidecar retention");
     let (kura, _) = Kura::new(&config, &RuntimeLaneConfig::default()).expect("kura init");
@@ -2212,28 +1979,7 @@ fn roster_sidecar_retention_pins_genesis_across_compaction_and_restart() {
 
 #[test]
 fn roster_sidecar_rejects_height_mismatch() {
-    use iroha_config::base::WithOrigin;
-    let temp_dir = TempDir::new().unwrap();
-    let (kura, _count) = Kura::new(
-        &Config {
-            init_mode: InitMode::Strict,
-            store_dir: WithOrigin::inline(temp_dir.path().to_str().unwrap().into()),
-            max_disk_usage_bytes: iroha_config::parameters::defaults::kura::MAX_DISK_USAGE_BYTES,
-            blocks_in_memory: BLOCKS_IN_MEMORY,
-            debug_output_new_blocks: false,
-            merge_ledger_cache_capacity:
-                iroha_config::parameters::defaults::kura::MERGE_LEDGER_CACHE_CAPACITY,
-            fsync_mode: iroha_config::kura::FsyncMode::Batched,
-            fsync_interval: iroha_config::parameters::defaults::kura::FSYNC_INTERVAL,
-            block_sync_roster_retention:
-                iroha_config::parameters::defaults::kura::BLOCK_SYNC_ROSTER_RETENTION,
-            roster_sidecar_retention:
-                iroha_config::parameters::defaults::kura::ROSTER_SIDECAR_RETENTION,
-            replica_advert: iroha_config::parameters::defaults::kura::REPLICA_ADVERT_POLICY,
-        },
-        &RuntimeLaneConfig::default(),
-    )
-    .unwrap();
+    let (_temp_dir, kura, _count) = open_temp_test_kura(BLOCKS_IN_MEMORY);
 
     let mut pipeline_dir = kura.store_dir().expect("pipeline store dir");
     pipeline_dir.push(PIPELINE_DIR_NAME);
@@ -2246,16 +1992,7 @@ fn roster_sidecar_rejects_height_mismatch() {
     let sidecar = RosterSidecar::new(2, block_hash, None, None, None);
     let payload = sidecar.encode_framed().expect("encode sidecar");
     assert!(
-        Kura::append_indexed_sidecar(
-            &data_path,
-            &index_path,
-            1,
-            &payload,
-            "roster sidecar",
-            FsyncMode::Batched,
-            None,
-            SidecarIndexOrigin::HeightOne,
-        ),
+        append_batched_height_one_sidecar(&data_path, &index_path, 1, &payload, "roster sidecar",),
         "append mismatched roster sidecar"
     );
     assert!(
@@ -2266,29 +2003,7 @@ fn roster_sidecar_rejects_height_mismatch() {
 
 #[test]
 fn roster_sidecar_rejects_block_hash_mismatch() {
-    use iroha_config::base::WithOrigin;
-
-    let temp_dir = TempDir::new().unwrap();
-    let (kura, _count) = Kura::new(
-        &Config {
-            init_mode: InitMode::Strict,
-            store_dir: WithOrigin::inline(temp_dir.path().to_str().unwrap().into()),
-            max_disk_usage_bytes: iroha_config::parameters::defaults::kura::MAX_DISK_USAGE_BYTES,
-            blocks_in_memory: BLOCKS_IN_MEMORY,
-            debug_output_new_blocks: false,
-            merge_ledger_cache_capacity:
-                iroha_config::parameters::defaults::kura::MERGE_LEDGER_CACHE_CAPACITY,
-            fsync_mode: iroha_config::kura::FsyncMode::Batched,
-            fsync_interval: iroha_config::parameters::defaults::kura::FSYNC_INTERVAL,
-            block_sync_roster_retention:
-                iroha_config::parameters::defaults::kura::BLOCK_SYNC_ROSTER_RETENTION,
-            roster_sidecar_retention:
-                iroha_config::parameters::defaults::kura::ROSTER_SIDECAR_RETENTION,
-            replica_advert: iroha_config::parameters::defaults::kura::REPLICA_ADVERT_POLICY,
-        },
-        &RuntimeLaneConfig::default(),
-    )
-    .unwrap();
+    let (_temp_dir, kura, _count) = open_temp_test_kura(BLOCKS_IN_MEMORY);
 
     let mut blocks = DummyBlocks::new();
     let block = blocks.next();
@@ -2309,8 +2024,7 @@ fn roster_sidecar_rejects_block_hash_mismatch() {
 
 #[test]
 fn roster_sidecar_without_canonical_kura_hash_is_rejected_and_pruned_above_tip() {
-    let temp_dir = TempDir::new().expect("tempdir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
+    let (_temp_dir, config) = test_config("tempdir", BLOCKS_IN_MEMORY);
     let (kura, _) = Kura::new(&config, &RuntimeLaneConfig::default()).expect("kura init");
     let mut blocks = DummyBlocks::new();
     let block1 = blocks.next();
@@ -2327,12 +2041,13 @@ fn roster_sidecar_without_canonical_kura_hash_is_rejected_and_pruned_above_tip()
     pipeline_dir.push(PIPELINE_DIR_NAME);
     let data_path = pipeline_dir.join(ROSTER_SIDECARS_DATA_FILE);
     let index_path = pipeline_dir.join(ROSTER_SIDECARS_INDEX_FILE);
-    assert_eq!(
-        fs::metadata(&index_path).expect("roster index").len(),
-        2 * PIPELINE_INDEX_ENTRY_SIZE_U64
+    assert_file_len(
+        &index_path,
+        2 * PIPELINE_INDEX_ENTRY_SIZE_U64,
+        "roster index",
     );
     assert!(
-        fs::metadata(&data_path).expect("roster data").len() > 0,
+        file_size(&data_path, "roster data") > 0,
         "height-2 fixture payload should exist before rollback"
     );
     assert!(
@@ -2345,16 +2060,12 @@ fn roster_sidecar_without_canonical_kura_hash_is_rejected_and_pruned_above_tip()
     kura.prune_to_height(1)
         .expect("equal-tip rollback should prune stale roster artifacts");
     assert_eq!(
-        fs::metadata(&index_path)
-            .expect("truncated roster index")
-            .len(),
+        file_size(&index_path, "truncated roster index"),
         PIPELINE_INDEX_ENTRY_SIZE_U64,
         "the index must not retain an address for height 2"
     );
     assert_eq!(
-        fs::metadata(&data_path)
-            .expect("compacted roster data")
-            .len(),
+        file_size(&data_path, "compacted roster data"),
         0,
         "the only payload was above the canonical tip and must be removed"
     );
@@ -2368,29 +2079,7 @@ fn roster_sidecar_without_canonical_kura_hash_is_rejected_and_pruned_above_tip()
 
 #[test]
 fn roster_sidecar_rejects_commit_qc_mismatch() {
-    use iroha_config::base::WithOrigin;
-
-    let temp_dir = TempDir::new().unwrap();
-    let (kura, _count) = Kura::new(
-        &Config {
-            init_mode: InitMode::Strict,
-            store_dir: WithOrigin::inline(temp_dir.path().to_str().unwrap().into()),
-            max_disk_usage_bytes: iroha_config::parameters::defaults::kura::MAX_DISK_USAGE_BYTES,
-            blocks_in_memory: BLOCKS_IN_MEMORY,
-            debug_output_new_blocks: false,
-            merge_ledger_cache_capacity:
-                iroha_config::parameters::defaults::kura::MERGE_LEDGER_CACHE_CAPACITY,
-            fsync_mode: iroha_config::kura::FsyncMode::Batched,
-            fsync_interval: iroha_config::parameters::defaults::kura::FSYNC_INTERVAL,
-            block_sync_roster_retention:
-                iroha_config::parameters::defaults::kura::BLOCK_SYNC_ROSTER_RETENTION,
-            roster_sidecar_retention:
-                iroha_config::parameters::defaults::kura::ROSTER_SIDECAR_RETENTION,
-            replica_advert: iroha_config::parameters::defaults::kura::REPLICA_ADVERT_POLICY,
-        },
-        &RuntimeLaneConfig::default(),
-    )
-    .unwrap();
+    let (_temp_dir, kura, _count) = open_temp_test_kura(BLOCKS_IN_MEMORY);
 
     let mut blocks = DummyBlocks::new();
     let block = blocks.next();
@@ -2404,26 +2093,14 @@ fn roster_sidecar_rejects_commit_qc_mismatch() {
         HashOf::<BlockHeader>::from_untyped_unchecked(Hash::prehashed([0xEE; Hash::LENGTH]));
     assert_ne!(block_hash, mismatch_hash, "mismatch hash must differ");
 
-    let cert = Qc {
-        phase: Phase::Commit,
-        subject_block_hash: mismatch_hash,
-        parent_state_root: iroha_crypto::Hash::prehashed([0u8; iroha_crypto::Hash::LENGTH]),
-        post_state_root: iroha_crypto::Hash::prehashed([0u8; iroha_crypto::Hash::LENGTH]),
-        height: 1,
-        view: 0,
-        epoch: 0,
-        chain_order_hash: crate::sumeragi::consensus::default_chain_order_hash(),
-        rechain_seq: 0,
-        mode_tag: PERMISSIONED_TAG.to_string(),
-        highest_qc: None,
-        validator_set_hash: HashOf::new(&roster),
-        validator_set_hash_version: iroha_data_model::consensus::VALIDATOR_SET_HASH_VERSION_V1,
-        validator_set: roster,
-        aggregate: QcAggregate {
-            signers_bitmap: vec![0b0000_0001],
-            bls_aggregate_signature: vec![0xAA; 96],
-        },
-    };
+    let cert = commit_qc_fixture(
+        mismatch_hash,
+        1,
+        0,
+        &roster,
+        vec![0b0000_0001],
+        vec![0xAA; 96],
+    );
     let sidecar = RosterSidecar::new(1, block_hash, Some(cert), None, None);
     kura.write_roster_metadata(&sidecar);
 
@@ -2436,22 +2113,21 @@ fn roster_sidecar_rejects_commit_qc_mismatch() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn native_amx_publication_temp_recovery_is_phase_aware_and_manifest_bound() {
-    let temp_dir = TempDir::new().expect("phase-aware Native evidence Kura directory");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
+    let (_temp_dir, config) = test_config(
+        "phase-aware Native evidence Kura directory",
+        BLOCKS_IN_MEMORY,
+    );
     let (kura, _) = Kura::new(&config, &RuntimeLaneConfig::default())
         .expect("initialize phase-aware Native evidence Kura");
     let entry = kura
         .lane_storage_entry(LaneId::SINGLE)
         .expect("phase-aware Native evidence lane entry");
     let _receipt = install_native_amx_latest_index_evidence_fixture(&kura, &entry);
-    let manifest_path =
-        Kura::native_amx_application_manifest_path_for_entry(&entry, &kura.store_root, 1);
-    let receipt_path =
-        Kura::native_amx_participant_receipt_path_for_entry(&entry, &kura.store_root, 1);
+    let (manifest_path, receipt_path) = native_amx_evidence_paths(&entry, &kura.store_root, 1);
     let manifest_temp = manifest_path.with_extension("norito.tmp");
     let receipt_temp = receipt_path.with_extension("norito.tmp");
-    let manifest_bytes = fs::read(&manifest_path).expect("read stable Native manifest");
-    let receipt_bytes = fs::read(&receipt_path).expect("read stable Native receipt");
+    let manifest_bytes = read_test_file(&manifest_path, "read stable Native manifest");
+    let receipt_bytes = read_test_file(&receipt_path, "read stable Native receipt");
     fs::remove_file(&manifest_path).expect("remove stable Native manifest");
     fs::remove_file(&receipt_path).expect("remove stable Native receipt");
     fs::write(&manifest_temp, &manifest_bytes).expect("stage Native manifest temporary");
@@ -2478,9 +2154,10 @@ fn native_amx_publication_temp_recovery_is_phase_aware_and_manifest_bound() {
         NativeAmxEvidenceRecoveryPhase::ManifestPublication,
     )
     .expect("manifest phase recovers only the manifest temporary");
-    assert_eq!(
-        fs::read(&manifest_path).expect("read recovered Native manifest"),
-        manifest_bytes
+    assert_file_bytes(
+        &manifest_path,
+        &manifest_bytes,
+        "read recovered Native manifest",
     );
     assert!(!manifest_temp.exists());
     assert!(
@@ -2494,9 +2171,10 @@ fn native_amx_publication_temp_recovery_is_phase_aware_and_manifest_bound() {
         NativeAmxEvidenceRecoveryPhase::ReceiptPublication,
     )
     .expect("receipt phase recovers the manifest-bound receipt temporary");
-    assert_eq!(
-        fs::read(&receipt_path).expect("read recovered Native receipt"),
-        receipt_bytes
+    assert_file_bytes(
+        &receipt_path,
+        &receipt_bytes,
+        "read recovered Native receipt",
     );
     assert!(!receipt_temp.exists());
     drop(namespace);
@@ -2518,19 +2196,21 @@ fn native_amx_publication_temp_recovery_is_phase_aware_and_manifest_bound() {
         &missing_manifest_kura,
         &missing_manifest_entry,
     );
-    let missing_manifest_path = Kura::native_amx_application_manifest_path_for_entry(
+    let missing_manifest_path = amx_manifest_path(
         &missing_manifest_entry,
         &missing_manifest_kura.store_root,
         1,
     );
-    let missing_receipt_path = Kura::native_amx_participant_receipt_path_for_entry(
+    let missing_receipt_path = amx_receipt_path(
         &missing_manifest_entry,
         &missing_manifest_kura.store_root,
         1,
     );
     let missing_receipt_temp = missing_receipt_path.with_extension("norito.tmp");
-    let missing_receipt_bytes =
-        fs::read(&missing_receipt_path).expect("read receipt for missing-manifest crash");
+    let missing_receipt_bytes = read_test_file(
+        &missing_receipt_path,
+        "read receipt for missing-manifest crash",
+    );
     fs::remove_file(&missing_manifest_path).expect("remove exact stable manifest");
     fs::remove_file(&missing_receipt_path).expect("remove exact stable receipt");
     fs::write(&missing_receipt_temp, &missing_receipt_bytes)
@@ -2552,8 +2232,10 @@ fn native_amx_publication_temp_recovery_is_phase_aware_and_manifest_bound() {
     let namespace = missing_manifest_kura
         .native_amx_evidence_namespace_for_entry(&missing_manifest_entry)
         .expect("bind missing-manifest Native evidence namespace");
-    let before = fs::read(&missing_receipt_temp)
-        .expect("snapshot residual receipt temporary before startup recovery");
+    let before = read_test_file(
+        &missing_receipt_temp,
+        "snapshot residual receipt temporary before startup recovery",
+    );
     let error = missing_manifest_kura
         .recover_native_amx_evidence_publication_temp_locked(
             &missing_manifest_entry,
@@ -2565,9 +2247,10 @@ fn native_amx_publication_temp_recovery_is_phase_aware_and_manifest_bound() {
         error.to_string().contains("stable manifest"),
         "unexpected missing-manifest receipt recovery error: {error}"
     );
-    assert_eq!(
-        fs::read(&missing_receipt_temp).expect("reread deferred receipt temporary"),
-        before
+    assert_file_bytes(
+        &missing_receipt_temp,
+        &before,
+        "reread deferred receipt temporary",
     );
     assert!(!missing_receipt_path.exists());
 }
@@ -2631,8 +2314,10 @@ fn native_amx_all_manifest_barrier_does_not_promote_another_routes_receipt_temp(
     let catalog =
         LaneCatalog::new(lane_count, lanes).expect("build multi-route Native barrier catalog");
     let lane_config = RuntimeLaneConfig::from_catalog(&catalog);
-    let temp_dir = TempDir::new().expect("multi-route Native barrier Kura directory");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
+    let (_temp_dir, config) = test_config(
+        "multi-route Native barrier Kura directory",
+        BLOCKS_IN_MEMORY,
+    );
     let (kura, _) = Kura::new_with_configured_lane_catalog(&config, &lane_config, &catalog)
         .expect("initialize multi-route Native barrier Kura");
     for (artifact, _) in &artifacts {
@@ -2649,12 +2334,12 @@ fn native_amx_all_manifest_barrier_does_not_promote_another_routes_receipt_temp(
     let residual_entry = kura
         .lane_storage_entry(residual_manifest.leaf.lane_id)
         .expect("residual Native barrier lane entry");
-    let residual_manifest_path = Kura::native_amx_application_manifest_path_for_entry(
+    let residual_manifest_path = amx_manifest_path(
         &residual_entry,
         &kura.store_root,
         residual_manifest.leaf.participant_height,
     );
-    let residual_receipt_path = Kura::native_amx_participant_receipt_path_for_entry(
+    let residual_receipt_path = amx_receipt_path(
         &residual_entry,
         &kura.store_root,
         residual_manifest.leaf.participant_height,
@@ -2701,8 +2386,10 @@ fn native_amx_all_manifest_barrier_does_not_promote_another_routes_receipt_temp(
         "unexpected multi-route Native manifest barrier error: {error}"
     );
     assert_eq!(
-        fs::read(&residual_receipt_temp)
-            .expect("reread residual receipt temporary after failed barrier"),
+        read_test_file(
+            &residual_receipt_temp,
+            "reread residual receipt temporary after failed barrier"
+        ),
         residual_receipt_bytes
     );
     assert!(
@@ -2718,19 +2405,20 @@ fn native_amx_prepublication_token_rejects_every_state_frontier_drift_and_order_
     let manifest =
         crate::sumeragi::exec::NativeAmxApplicationManifestV1::from_result_bearing_block(&block)
             .expect("build canonical Native application manifest");
-    let execution_commitment = ExecutionCommitment::new_with_native_amx_application_manifest_without_merge_carrier(
-        Hash::new(b"Native frontier token parent state"),
-        Hash::new(b"Native frontier token post state"),
-        Hash::new(b"Native frontier token ordinary writes"),
-        None,
-        0,
-        iroha_data_model::block::consensus_v2::NATIVE_AMX_APPLICATION_MANIFEST_VERSION,
-        manifest.root(),
-        manifest.count(),
-        manifest.executed_block_wire_len(),
-        manifest.executed_block_wire_hash(),
-    )
-    .expect("build Native frontier token execution commitment");
+    let execution_commitment =
+        ExecutionCommitment::new_with_native_amx_application_manifest_without_merge_carrier(
+            Hash::new(b"Native frontier token parent state"),
+            Hash::new(b"Native frontier token post state"),
+            Hash::new(b"Native frontier token ordinary writes"),
+            None,
+            0,
+            iroha_data_model::block::consensus_v2::NATIVE_AMX_APPLICATION_MANIFEST_VERSION,
+            manifest.root(),
+            manifest.count(),
+            manifest.executed_block_wire_len(),
+            manifest.executed_block_wire_hash(),
+        )
+        .expect("build Native frontier token execution commitment");
     let roster = v2_finality_fixture_keys()
         .iter()
         .map(|keypair| ValidatorPower {

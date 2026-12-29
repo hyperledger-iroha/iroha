@@ -1,7 +1,7 @@
 //! Relay incentive engine wiring treasury payouts to the XOR ledger.
 //!
-//! This module bridges the SoraNet relay metrics emitted by the runtime with the core reward
-//! calculator implemented in `iroha_core::soranet_incentives`. The orchestrator feeds epoch metrics,
+//! This module bridges the SoraNet relay metrics emitted by the runtime with the shared reward
+//! calculator implemented in [`crate::relay_incentives`]. The orchestrator feeds epoch metrics,
 //! bond state, and optional metadata into the calculator and converts the resulting reward decision
 //! into deterministic `RelayRewardInstructionV1` payloads that the treasury daemon can execute.
 
@@ -13,11 +13,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use hex::encode as hex_encode;
-use iroha_core::soranet_incentives::{
+use crate::relay_incentives::{
     RelayIncentiveError, RelayRewardCalculator, RewardConfig as CoreRewardConfig, RewardDecision,
     RewardSkipReason, RewardWeights,
 };
+use hex::encode as hex_encode;
 use iroha_data_model::{
     account::AccountId,
     metadata::Metadata,

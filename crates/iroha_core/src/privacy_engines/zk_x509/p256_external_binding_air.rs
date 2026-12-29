@@ -12,7 +12,7 @@
 //! regenerated here.  Constants are derived from protocol constants and the
 //! fixed generator table, never from proof-supplied metadata. Typed public-key,
 //! signature, and digest endpoints are resolved by the MAIN byte-I/O
-//! registration exposed through [`P256UnresolvedByteIoManifestV1`].
+//! registration exposed through `P256UnresolvedByteIoManifestV1`.
 //!
 //! The aggregate zk-X509 STARK commits every source trace before evaluating
 //! these equalities; this AIR has no standalone activation path.
@@ -26,24 +26,29 @@ use super::p256_trace::{P256EcdsaTraceMaterialV1, P256ReductionSourceV1};
 use super::{
     p256_air::ZkX509P256ArithmeticKindV1,
     p256_reduction_air::{p256_low_s_limb_cell_v1, p256_reduction_limb_cells_v1},
-    p256_value_bus::{P256EqualityBindingV1, P256InitialValueKindV1, P256ValueBusBaseSourceV1},
+    p256_value_bus::{
+        P256EqualityBindingV1, P256InitialValueKindV1, P256ValueBusBaseEndpointTraceV1,
+        P256ValueBusBaseSourceV1, P256ValueBusErrorV1, p256_value_bus_base_writer_limb_cell_v1,
+    },
     p256_window_air::{
         P256_WINDOW_ROWS_V1, P256WindowExternalAddressV1, p256_window_external_address_v1,
         p256_window_external_limb_v1,
     },
 };
 use super::{
-    p256_air::{P256_BASE_MODULUS_BE_V1, P256_SCALAR_MODULUS_BE_V1, ZkX509P256ModulusV1},
+    p256_air::ZkX509P256ModulusV1,
     p256_ecdsa_air::{P256EcdsaRoleV1, P256EcdsaWitnessV1},
     p256_group_air::{P256_CURVE_B_BE_V1, P256_TWO_SCALAR_ARITHMETIC_OPERATIONS_V1},
     p256_reduction_air::P256_REDUCTION_ROWS_V1,
-    p256_value_bus::{
-        P256_VALUE_BUS_LIMBS_V1, P256ValueBusBaseEndpointTraceV1, P256ValueBusErrorV1,
-        P256ValueIdV1, P256ValueKindV1, p256_value_bus_base_writer_limb_cell_v1,
-    },
+    p256_value_bus::{P256_VALUE_BUS_LIMBS_V1, P256ValueIdV1},
     p256_window_air::{
         P256_WINDOW_EXTERNAL_LIMBS_PER_ROW_V1, P256WindowCoordinateV1, P256WindowScalarV1,
     },
+};
+#[cfg(any(test, feature = "privacy-release-evidence"))]
+use super::{
+    p256_air::{P256_BASE_MODULUS_BE_V1, P256_SCALAR_MODULUS_BE_V1},
+    p256_value_bus::P256ValueKindV1,
 };
 use crate::privacy_engines::transparent_stark::GoldilocksFieldV1 as F;
 
@@ -54,6 +59,7 @@ pub(crate) const P256_EXTERNAL_INITIAL_VALUES_V1: usize = 850;
 /// Verifier-owned constant initial values.
 pub(crate) const P256_EXTERNAL_CONSTANT_INITIAL_VALUES_V1: usize = 457;
 /// Input initial values with an explicit external or auxiliary owner.
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 pub(crate) const P256_EXTERNAL_INPUT_INITIAL_VALUES_V1: usize = 393;
 /// Window candidate limbs bound across all 128 selectors.
 pub(crate) const P256_EXTERNAL_WINDOW_CANDIDATE_BINDINGS_V1: usize =
@@ -107,11 +113,16 @@ const GENERATOR_CONSTANTS_END_V1: usize = 47;
 const PUBLIC_KEY_X_ID_V1: u32 = 47;
 const PUBLIC_KEY_Y_ID_V1: u32 = 48;
 const PUBLIC_KEY_Z_ID_V1: u32 = 49;
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 const SIGNATURE_R_ID_V1: u32 = 52;
 const SIGNATURE_S_ID_V1: u32 = 53;
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 const R_INVERSE_ID_V1: u32 = 54;
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 const R_INVERSE_ONE_ID_V1: u32 = 55;
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 const S_INVERSE_ID_V1: u32 = 56;
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 const S_INVERSE_ONE_ID_V1: u32 = 57;
 const DIGEST_REDUCTION_OUTPUT_ID_V1: u32 = 58;
 const VARIABLE_IDENTITY_X_ID_V1: u32 = 59;
@@ -119,7 +130,9 @@ const VARIABLE_IDENTITY_Y_ID_V1: u32 = 60;
 const VARIABLE_IDENTITY_Z_ID_V1: u32 = 61;
 const WINDOW_INITIAL_START_V1: usize = 79;
 const WINDOW_INITIAL_STRIDE_V1: usize = 12;
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 const RESULT_Z_INVERSE_ID_V1: u32 = 847;
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 const RESULT_Z_INVERSE_ONE_ID_V1: u32 = 848;
 const RESULT_X_REDUCTION_OUTPUT_ID_V1: u32 = 849;
 
@@ -137,6 +150,7 @@ const THREE_BE_V1: [u8; 32] = [
 /// it uses the standard P-256 generator as the public key and the valid
 /// `(d, k) = (1, 1)` signature of SHA-256(empty).  It is selected only when
 /// the RFC adapter's certificate-slot selector is zero.
+#[cfg(test)]
 pub(crate) const ZK_X509_P256_OPTIONAL_CERTIFICATE_DUMMY_DOMAIN_V1: &[u8] =
     b"iroha.zk-x509.p256.optional-certificate-dummy.v1";
 
@@ -217,6 +231,7 @@ pub(crate) enum P256UnresolvedByteIoKindV1 {
     /// Strict-DER signature scalar s.
     SignatureS,
     /// Exact SHA-256/prehash word before scalar reduction.
+    #[cfg(any(test, feature = "privacy-release-evidence"))]
     DigestWord,
 }
 
@@ -229,6 +244,7 @@ pub(crate) enum P256UnresolvedByteIoKindV1 {
     variant_size_differences,
     reason = "boxing a tiny verifier manifest would add allocation and lose Copy semantics"
 )]
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum P256UnresolvedByteIoSourceV1 {
     /// One canonical value-bus writer.
@@ -246,6 +262,7 @@ pub(crate) enum P256UnresolvedByteIoSourceV1 {
 }
 
 /// One typed byte-I/O endpoint that is intentionally unresolved here.
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct P256UnresolvedByteIoEndpointV1 {
     /// Semantic byte word.
@@ -255,6 +272,7 @@ pub(crate) struct P256UnresolvedByteIoEndpointV1 {
 }
 
 /// Exact Qx, Qy, r, s, and digest manifest in verifier-fixed order.
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct P256UnresolvedByteIoManifestV1 {
     /// Five unresolved endpoints in the order documented above.
@@ -262,6 +280,7 @@ pub(crate) struct P256UnresolvedByteIoManifestV1 {
 }
 
 /// The only three input writers that are internal inverse witnesses.
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct P256InverseAuxiliaryManifestV1 {
     /// Inverse used to prove r is nonzero.
@@ -1087,6 +1106,7 @@ fn p256_byte_io_witness_v1(
 /// verifier-regenerated addresses and openings of the already-committed source
 /// traces.  Every active slot copies both sources and constrains equality.
 /// Inactive slots additionally constrain both committed copies to zero.
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 pub(crate) fn evaluate_zk_x509_p256_external_binding_row_constraints_v1(
     fixed: [P256ExternalBindingFixedAccessV1; P256_EXTERNAL_BINDINGS_PER_ROW_V1],
     row: &P256ExternalBindingRowV1,
@@ -1129,6 +1149,7 @@ struct ExpectedInitialV1 {
 }
 
 #[derive(Clone, Debug)]
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 struct ExpectedTopologyV1 {
     initial: Vec<ExpectedInitialV1>,
     byte_io: P256UnresolvedByteIoManifestV1,
@@ -1136,12 +1157,14 @@ struct ExpectedTopologyV1 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 struct ExpectedBindingV1 {
     fixed: P256ExternalBindingFixedAccessV1,
     writer: F,
     external: F,
 }
 
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 impl ExpectedBindingV1 {
     const fn inactive() -> Self {
         Self {
@@ -1873,6 +1896,7 @@ fn push_input_v1(
     });
 }
 
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 fn expected_byte_io_manifest_v1() -> P256UnresolvedByteIoManifestV1 {
     P256UnresolvedByteIoManifestV1 {
         endpoints: [
@@ -1994,6 +2018,7 @@ fn expected_window_output_id_v1(
     ))
 }
 
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 fn final_result_operation_v1(coordinate: usize) -> Result<usize, P256ExternalBindingErrorV1> {
     if coordinate >= 3 {
         return Err(P256ExternalBindingErrorV1::Topology);
@@ -2018,6 +2043,7 @@ fn derived_id_v1(operation: usize) -> Result<P256ValueIdV1, P256ExternalBindingE
     ))
 }
 
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 fn writer_cell_v1(
     value_bus: &P256ValueBusBaseEndpointTraceV1,
     topology: &ExpectedTopologyV1,
@@ -2072,6 +2098,7 @@ fn validate_reduction_word_v1(
     Ok(())
 }
 
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 fn coordinate_index_v1(coordinate: P256WindowCoordinateV1) -> usize {
     match coordinate {
         P256WindowCoordinateV1::X => 0,
@@ -2098,6 +2125,7 @@ fn bytes_be_to_limbs_le_v1(bytes: [u8; 32]) -> [u16; P256_VALUE_BUS_LIMBS_V1] {
     })
 }
 
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 fn modulus_bytes_v1(modulus: ZkX509P256ModulusV1) -> [u8; 32] {
     match modulus {
         ZkX509P256ModulusV1::BaseField => P256_BASE_MODULUS_BE_V1,
@@ -2105,6 +2133,7 @@ fn modulus_bytes_v1(modulus: ZkX509P256ModulusV1) -> [u8; 32] {
     }
 }
 
+#[cfg(any(test, feature = "privacy-release-evidence"))]
 fn map_writer_error_v1(error: P256ValueBusErrorV1) -> P256ExternalBindingErrorV1 {
     match error {
         P256ValueBusErrorV1::Resource => P256ExternalBindingErrorV1::Resource,
@@ -2206,6 +2235,16 @@ mod tests {
         }
     }
 
+    fn inactive_real_witness_v1() -> P256EcdsaWitnessV1 {
+        P256EcdsaWitnessV1 {
+            public_key_x_be: [0; 32],
+            public_key_y_be: [0; 32],
+            r_be: [0; 32],
+            s_be: [0; 32],
+            digest_be: ZK_X509_P256_OPTIONAL_CERTIFICATE_DUMMY_DIGEST_V1,
+        }
+    }
+
     fn blank_bus_row_v1() -> P256ValueBusBaseCellV1 {
         P256ValueBusBaseCellV1 {
             fixed: P256ValueBusFixedAccessV1::Inactive,
@@ -2269,6 +2308,54 @@ mod tests {
         }
     }
 
+    fn assert_material_error_v1(
+        material: &P256EcdsaTraceMaterialV1,
+        expected: P256ExternalBindingErrorV1,
+    ) {
+        assert_eq!(
+            validate_material_topology_v1(material).map(|_| ()),
+            Err(expected)
+        );
+    }
+
+    fn assert_trace_error_v1(
+        fixture: &FixtureV1,
+        trace: &P256ExternalBindingTraceV1,
+        expected: P256ExternalBindingErrorV1,
+    ) {
+        assert_eq!(
+            trace.validate_v1(&fixture.material, &fixture.value_bus),
+            Err(expected)
+        );
+    }
+
+    fn assert_build_error_v1(
+        material: &P256EcdsaTraceMaterialV1,
+        value_bus: &P256ValueBusBaseEndpointTraceV1,
+        expected: P256ExternalBindingErrorV1,
+    ) {
+        assert_eq!(
+            build_external_binding_from_execution_endpoint_v1(material, value_bus),
+            Err(expected)
+        );
+    }
+
+    fn assert_selection_error_v1(selection: P256OptionalCertificateSelectionV1) {
+        assert_eq!(
+            selection.validate_v1(),
+            Err(P256ExternalBindingErrorV1::OptionalCertificateSelection)
+        );
+    }
+
+    fn inactive_cell_count_v1(trace: &P256ExternalBindingTraceV1) -> usize {
+        trace
+            .rows
+            .iter()
+            .flat_map(|row| row.fixed)
+            .filter(|fixed| *fixed == P256ExternalBindingFixedAccessV1::Inactive)
+            .count()
+    }
+
     #[test]
     fn wallet_and_certificate_have_exact_coverage_ownership_and_padding() {
         let wallet = wallet_fixture_v1();
@@ -2289,14 +2376,7 @@ mod tests {
             }
         );
         assert_eq!(wallet.trace.byte_io, expected_byte_io_manifest_v1());
-        let wallet_inactive = wallet
-            .trace
-            .rows
-            .iter()
-            .flat_map(|row| row.fixed)
-            .filter(|fixed| *fixed == P256ExternalBindingFixedAccessV1::Inactive)
-            .count();
-        assert_eq!(wallet_inactive, 1);
+        assert_eq!(inactive_cell_count_v1(&wallet.trace), 1);
         let mut window_candidates = 0_usize;
         let mut window_outputs = 0_usize;
         let mut reduction_outputs = 0_usize;
@@ -2355,14 +2435,7 @@ mod tests {
             certificate.trace.rows.len(),
             p256_external_binding_rows_v1(P256EcdsaRoleV1::CertificateOrCrl)
         );
-        let certificate_inactive = certificate
-            .trace
-            .rows
-            .iter()
-            .flat_map(|row| row.fixed)
-            .filter(|fixed| *fixed == P256ExternalBindingFixedAccessV1::Inactive)
-            .count();
-        assert_eq!(certificate_inactive, 2);
+        assert_eq!(inactive_cell_count_v1(&certificate.trace), 2);
         assert!(certificate.material.low_s.is_empty());
     }
 
@@ -2418,39 +2491,24 @@ mod tests {
 
         let mut missing_initial = fixture.material.clone();
         missing_initial.initial_values.pop();
-        assert_eq!(
-            validate_material_topology_v1(&missing_initial).map(|_| ()),
-            Err(P256ExternalBindingErrorV1::Topology)
-        );
+        assert_material_error_v1(&missing_initial, P256ExternalBindingErrorV1::Topology);
 
         let mut wrong_constant = fixture.material.clone();
         wrong_constant.initial_values[0].value[31] = 1;
-        assert_eq!(
-            validate_material_topology_v1(&wrong_constant).map(|_| ()),
-            Err(P256ExternalBindingErrorV1::Constant)
-        );
+        assert_material_error_v1(&wrong_constant, P256ExternalBindingErrorV1::Constant);
 
         let mut proof_owned_constant = fixture.material.clone();
         proof_owned_constant.initial_values[0].kind = P256InitialValueKindV1::Input;
-        assert_eq!(
-            validate_material_topology_v1(&proof_owned_constant).map(|_| ()),
-            Err(P256ExternalBindingErrorV1::Topology)
-        );
+        assert_material_error_v1(&proof_owned_constant, P256ExternalBindingErrorV1::Topology);
 
         let mut aliased_output = fixture.material.clone();
         aliased_output.windows[0].output[0] = aliased_output.windows[0].output[1];
-        assert_eq!(
-            validate_material_topology_v1(&aliased_output).map(|_| ()),
-            Err(P256ExternalBindingErrorV1::Ownership)
-        );
+        assert_material_error_v1(&aliased_output, P256ExternalBindingErrorV1::Ownership);
 
         let mut aliased_candidate = fixture.material.clone();
         aliased_candidate.windows[64].candidates[2][0] =
             aliased_candidate.windows[64].candidates[1][0];
-        assert_eq!(
-            validate_material_topology_v1(&aliased_candidate).map(|_| ()),
-            Err(P256ExternalBindingErrorV1::Ownership)
-        );
+        assert_material_error_v1(&aliased_candidate, P256ExternalBindingErrorV1::Ownership);
 
         let mut wrong_window_order = fixture.material.clone();
         wrong_window_order.windows.swap(0, 1);
@@ -2458,10 +2516,7 @@ mod tests {
 
         let mut swapped_reductions = fixture.material.clone();
         swapped_reductions.reductions.swap(0, 1);
-        assert_eq!(
-            validate_material_topology_v1(&swapped_reductions).map(|_| ()),
-            Err(P256ExternalBindingErrorV1::Topology)
-        );
+        assert_material_error_v1(&swapped_reductions, P256ExternalBindingErrorV1::Topology);
 
         let mut rebound_reduction = fixture.material.clone();
         let word_be = match rebound_reduction.reductions[1].source {
@@ -2472,24 +2527,15 @@ mod tests {
             id: P256ValueIdV1(0),
             word_be,
         };
-        assert_eq!(
-            validate_material_topology_v1(&rebound_reduction).map(|_| ()),
-            Err(P256ExternalBindingErrorV1::Ownership)
-        );
+        assert_material_error_v1(&rebound_reduction, P256ExternalBindingErrorV1::Ownership);
 
         let mut rebound_low_s = fixture.material.clone();
         rebound_low_s.low_s[0].scalar = rebound_low_s.assigned.r;
-        assert_eq!(
-            validate_material_topology_v1(&rebound_low_s).map(|_| ()),
-            Err(P256ExternalBindingErrorV1::Ownership)
-        );
+        assert_material_error_v1(&rebound_low_s, P256ExternalBindingErrorV1::Ownership);
 
         let mut rebound_inverse = fixture.material.clone();
         rebound_inverse.linked_operations[11].b = P256ValueIdV1(S_INVERSE_ID_V1);
-        assert_eq!(
-            validate_material_topology_v1(&rebound_inverse).map(|_| ()),
-            Err(P256ExternalBindingErrorV1::Ownership)
-        );
+        assert_material_error_v1(&rebound_inverse, P256ExternalBindingErrorV1::Ownership);
 
         let inverse_product = derived_id_v1(11).expect("inverse product");
         let mut missing_inverse_equality = fixture.material.clone();
@@ -2499,9 +2545,9 @@ mod tests {
                 || (equality.right == inverse_product
                     && equality.left == P256ValueIdV1(R_INVERSE_ONE_ID_V1)))
         });
-        assert_eq!(
-            validate_material_topology_v1(&missing_inverse_equality).map(|_| ()),
-            Err(P256ExternalBindingErrorV1::Topology)
+        assert_material_error_v1(
+            &missing_inverse_equality,
+            P256ExternalBindingErrorV1::Topology,
         );
 
         let inverse_equality = fixture
@@ -2518,30 +2564,21 @@ mod tests {
             .expect("r inverse equality");
         let mut duplicate_inverse_equality = fixture.material.clone();
         duplicate_inverse_equality.equalities.push(inverse_equality);
-        assert_eq!(
-            validate_material_topology_v1(&duplicate_inverse_equality).map(|_| ()),
-            Err(P256ExternalBindingErrorV1::Topology)
+        assert_material_error_v1(
+            &duplicate_inverse_equality,
+            P256ExternalBindingErrorV1::Topology,
         );
         let mut reordered_equalities = fixture.material.clone();
         reordered_equalities.equalities.swap(0, 1);
-        assert_eq!(
-            validate_material_topology_v1(&reordered_equalities).map(|_| ()),
-            Err(P256ExternalBindingErrorV1::Topology)
-        );
+        assert_material_error_v1(&reordered_equalities, P256ExternalBindingErrorV1::Topology);
         let mut reversed_equality = fixture.material.clone();
         let equality = &mut reversed_equality.equalities[0];
         core::mem::swap(&mut equality.left, &mut equality.right);
-        assert_eq!(
-            validate_material_topology_v1(&reversed_equality).map(|_| ()),
-            Err(P256ExternalBindingErrorV1::Topology)
-        );
+        assert_material_error_v1(&reversed_equality, P256ExternalBindingErrorV1::Topology);
 
         let mut aliased_public_input = fixture.material.clone();
         aliased_public_input.assigned.public_key.x = aliased_public_input.assigned.public_key.y;
-        assert_eq!(
-            validate_material_topology_v1(&aliased_public_input).map(|_| ()),
-            Err(P256ExternalBindingErrorV1::Topology)
-        );
+        assert_material_error_v1(&aliased_public_input, P256ExternalBindingErrorV1::Topology);
     }
 
     #[test]
@@ -2550,23 +2587,18 @@ mod tests {
 
         let mut changed = fixture.trace.clone();
         changed.rows[0].fixed[0] = P256ExternalBindingFixedAccessV1::Inactive;
-        assert_eq!(
-            changed.validate_v1(&fixture.material, &fixture.value_bus),
-            Err(P256ExternalBindingErrorV1::Topology)
-        );
+        assert_trace_error_v1(fixture, &changed, P256ExternalBindingErrorV1::Topology);
 
         let mut changed = fixture.trace.clone();
         changed.rows[0].writer_cells[0] = changed.rows[0].writer_cells[0].add(F::ONE);
-        assert_eq!(
-            changed.validate_v1(&fixture.material, &fixture.value_bus),
-            Err(P256ExternalBindingErrorV1::WriterSource)
-        );
+        assert_trace_error_v1(fixture, &changed, P256ExternalBindingErrorV1::WriterSource);
 
         let mut changed = fixture.trace.clone();
         changed.rows[0].external_cells[0] = changed.rows[0].external_cells[0].add(F::ONE);
-        assert_eq!(
-            changed.validate_v1(&fixture.material, &fixture.value_bus),
-            Err(P256ExternalBindingErrorV1::ExternalSource)
+        assert_trace_error_v1(
+            fixture,
+            &changed,
+            P256ExternalBindingErrorV1::ExternalSource,
         );
 
         let mut changed = fixture.trace.clone();
@@ -2580,24 +2612,15 @@ mod tests {
 
         let mut changed = fixture.trace.clone();
         changed.rows.swap(0, 1);
-        assert_eq!(
-            changed.validate_v1(&fixture.material, &fixture.value_bus),
-            Err(P256ExternalBindingErrorV1::Topology)
-        );
+        assert_trace_error_v1(fixture, &changed, P256ExternalBindingErrorV1::Topology);
 
         let mut changed = fixture.trace.clone();
         changed.rows.pop();
-        assert_eq!(
-            changed.validate_v1(&fixture.material, &fixture.value_bus),
-            Err(P256ExternalBindingErrorV1::Topology)
-        );
+        assert_trace_error_v1(fixture, &changed, P256ExternalBindingErrorV1::Topology);
 
         let mut changed = fixture.trace.clone();
         changed.rows.push(changed.rows[0]);
-        assert_eq!(
-            changed.validate_v1(&fixture.material, &fixture.value_bus),
-            Err(P256ExternalBindingErrorV1::Topology)
-        );
+        assert_trace_error_v1(fixture, &changed, P256ExternalBindingErrorV1::Topology);
 
         let last = fixture.trace.rows.len() - 1;
         let padding_slot = P256_EXTERNAL_BINDINGS_PER_ROW_V1 - 1;
@@ -2607,48 +2630,30 @@ mod tests {
         );
         let mut changed = fixture.trace.clone();
         changed.rows[last].writer_cells[padding_slot] = F::ONE;
-        assert_eq!(
-            changed.validate_v1(&fixture.material, &fixture.value_bus),
-            Err(P256ExternalBindingErrorV1::Padding)
-        );
+        assert_trace_error_v1(fixture, &changed, P256ExternalBindingErrorV1::Padding);
 
         let mut changed = fixture.trace.clone();
         changed.rows[last].fixed[padding_slot] = P256ExternalBindingFixedAccessV1::Constant {
             id: P256ValueIdV1(0),
             limb: 0,
         };
-        assert_eq!(
-            changed.validate_v1(&fixture.material, &fixture.value_bus),
-            Err(P256ExternalBindingErrorV1::Topology)
-        );
+        assert_trace_error_v1(fixture, &changed, P256ExternalBindingErrorV1::Topology);
 
         let mut changed = fixture.trace.clone();
         changed.rows[0].writer_cells[0] = F(u64::from(u16::MAX) + 1);
-        assert_eq!(
-            changed.validate_v1(&fixture.material, &fixture.value_bus),
-            Err(P256ExternalBindingErrorV1::Range)
-        );
+        assert_trace_error_v1(fixture, &changed, P256ExternalBindingErrorV1::Range);
 
         let mut changed = fixture.trace.clone();
         changed.byte_io.endpoints.swap(0, 1);
-        assert_eq!(
-            changed.validate_v1(&fixture.material, &fixture.value_bus),
-            Err(P256ExternalBindingErrorV1::Topology)
-        );
+        assert_trace_error_v1(fixture, &changed, P256ExternalBindingErrorV1::Topology);
 
         let mut changed = fixture.trace.clone();
         changed.inverse_auxiliaries.r_inverse = changed.inverse_auxiliaries.s_inverse;
-        assert_eq!(
-            changed.validate_v1(&fixture.material, &fixture.value_bus),
-            Err(P256ExternalBindingErrorV1::Topology)
-        );
+        assert_trace_error_v1(fixture, &changed, P256ExternalBindingErrorV1::Topology);
 
         let mut changed = fixture.trace.clone();
         changed.role = P256EcdsaRoleV1::CertificateOrCrl;
-        assert_eq!(
-            changed.validate_v1(&fixture.material, &fixture.value_bus),
-            Err(P256ExternalBindingErrorV1::Topology)
-        );
+        assert_trace_error_v1(fixture, &changed, P256ExternalBindingErrorV1::Topology);
     }
 
     #[test]
@@ -2691,16 +2696,18 @@ mod tests {
 
         let mut wrong_address = fixture.value_bus.clone();
         wrong_address.rows[48].fixed = P256ValueBusFixedAccessV1::Inactive;
-        assert_eq!(
-            build_external_binding_from_execution_endpoint_v1(&fixture.material, &wrong_address,),
-            Err(P256ExternalBindingErrorV1::WriterSource)
+        assert_build_error_v1(
+            &fixture.material,
+            &wrong_address,
+            P256ExternalBindingErrorV1::WriterSource,
         );
 
         let mut wrong_writer = fixture.value_bus.clone();
         wrong_writer.rows[48].value = F::ONE;
-        assert_eq!(
-            build_external_binding_from_execution_endpoint_v1(&fixture.material, &wrong_writer,),
-            Err(P256ExternalBindingErrorV1::Equality)
+        assert_build_error_v1(
+            &fixture.material,
+            &wrong_writer,
+            P256ExternalBindingErrorV1::Equality,
         );
 
         let selected = (0..4).fold(0_usize, |value, bit| {
@@ -2722,9 +2729,10 @@ mod tests {
             .trace
             .validate_for_v1(P256WindowScalarV1::U1, 0)
             .expect("unselected candidate is constrained only by the binding");
-        assert_eq!(
-            build_external_binding_from_execution_endpoint_v1(&wrong_window, &fixture.value_bus,),
-            Err(P256ExternalBindingErrorV1::Equality)
+        assert_build_error_v1(
+            &wrong_window,
+            &fixture.value_bus,
+            P256ExternalBindingErrorV1::Equality,
         );
 
         let mut coordinated_window = fixture.material.clone();
@@ -2762,13 +2770,7 @@ mod tests {
         )
         .expect("the verifier-owned dummy is a valid public P-256 equation");
 
-        let inactive_real = P256EcdsaWitnessV1 {
-            public_key_x_be: [0; 32],
-            public_key_y_be: [0; 32],
-            r_be: [0; 32],
-            s_be: [0; 32],
-            digest_be: ZK_X509_P256_OPTIONAL_CERTIFICATE_DUMMY_DIGEST_V1,
-        };
+        let inactive_real = inactive_real_witness_v1();
         let inactive = select_zk_x509_optional_certificate_p256_witness_v1(0, inactive_real)
             .expect("canonical inactive source");
         assert_eq!(
@@ -2797,13 +2799,7 @@ mod tests {
 
     #[test]
     fn optional_certificate_selector_rejects_non_boolean_and_noncanonical_sources() {
-        let inactive_real = P256EcdsaWitnessV1 {
-            public_key_x_be: [0; 32],
-            public_key_y_be: [0; 32],
-            r_be: [0; 32],
-            s_be: [0; 32],
-            digest_be: ZK_X509_P256_OPTIONAL_CERTIFICATE_DUMMY_DIGEST_V1,
-        };
+        let inactive_real = inactive_real_witness_v1();
         assert_eq!(
             select_zk_x509_optional_certificate_p256_witness_v1(2, inactive_real),
             Err(P256ExternalBindingErrorV1::OptionalCertificateSelection)
@@ -2828,29 +2824,17 @@ mod tests {
         let mut changed = select_zk_x509_optional_certificate_p256_witness_v1(0, inactive_real)
             .expect("canonical inactive selection");
         changed.active = F(2);
-        assert_eq!(
-            changed.validate_v1(),
-            Err(P256ExternalBindingErrorV1::OptionalCertificateSelection)
-        );
+        assert_selection_error_v1(changed);
 
         let mut changed = select_zk_x509_optional_certificate_p256_witness_v1(0, inactive_real)
             .expect("canonical inactive selection");
         changed.selected.public_key_x_be[0] ^= 1;
-        assert_eq!(
-            changed.validate_v1(),
-            Err(P256ExternalBindingErrorV1::OptionalCertificateSelection)
-        );
+        assert_selection_error_v1(changed);
     }
 
     #[test]
     fn optional_certificate_selector_rejects_cross_slot_substitution() {
-        let inactive_real = P256EcdsaWitnessV1 {
-            public_key_x_be: [0; 32],
-            public_key_y_be: [0; 32],
-            r_be: [0; 32],
-            s_be: [0; 32],
-            digest_be: ZK_X509_P256_OPTIONAL_CERTIFICATE_DUMMY_DIGEST_V1,
-        };
+        let inactive_real = inactive_real_witness_v1();
         let inactive = select_zk_x509_optional_certificate_p256_witness_v1(0, inactive_real)
             .expect("inactive selection");
         let active = select_zk_x509_optional_certificate_p256_witness_v1(1, signed_witness_v1(127))
@@ -2858,17 +2842,11 @@ mod tests {
 
         let mut active_replaced = active;
         active_replaced.selected = inactive.selected;
-        assert_eq!(
-            active_replaced.validate_v1(),
-            Err(P256ExternalBindingErrorV1::OptionalCertificateSelection)
-        );
+        assert_selection_error_v1(active_replaced);
 
         let mut inactive_replaced = inactive;
         inactive_replaced.selected = active.selected;
-        assert_eq!(
-            inactive_replaced.validate_v1(),
-            Err(P256ExternalBindingErrorV1::OptionalCertificateSelection)
-        );
+        assert_selection_error_v1(inactive_replaced);
     }
 
     #[test]
@@ -2881,13 +2859,7 @@ mod tests {
         let value_bus = synthetic_writer_endpoint_v1(&material);
         let mut trace = build_external_binding_from_execution_endpoint_v1(&material, &value_bus)
             .expect("dummy external binding");
-        let inactive_real = P256EcdsaWitnessV1 {
-            public_key_x_be: [0; 32],
-            public_key_y_be: [0; 32],
-            r_be: [0; 32],
-            s_be: [0; 32],
-            digest_be: ZK_X509_P256_OPTIONAL_CERTIFICATE_DUMMY_DIGEST_V1,
-        };
+        let inactive_real = inactive_real_witness_v1();
         let inactive = select_zk_x509_optional_certificate_p256_witness_v1(0, inactive_real)
             .expect("canonical inactive selection");
         trace

@@ -11,14 +11,7 @@ use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, MerkleTree, SignatureOf};
 use iroha_data_model::{
     block::{
         BlockSignature, Header as BlockHeader,
-        consensus::{
-            CertPhase, ConsensusBlockHeader, ConsensusGenesisModeParams, ConsensusGenesisParams,
-            Evidence, EvidenceKind, EvidencePayload, EvidenceRecord, ExecKv, ExecWitness,
-            ExecWitnessMsg, LaneBlockCommitment, LaneSettlementReceipt, NposGenesisParams,
-            PERMISSIONED_TAG, Proposal, Qc, QcAggregate, QcRef, QcVote, RbcChunk, RbcDeliver,
-            RbcInit, RbcReady, RbcReadySignature, Reconfig, SumeragiQcEntry, SumeragiQcSnapshot,
-            VrfCommit, VrfReveal,
-        },
+        consensus::*,
         consensus_v2::{
             ConsensusMode, DualQuorum, HeightContextId, PROTOCOL_VERSION as V2_PROTOCOL_VERSION,
             SumeragiV2BodyState, SumeragiV2HeightContextStatus, SumeragiV2Status,

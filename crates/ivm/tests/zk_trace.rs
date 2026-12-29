@@ -1,6 +1,6 @@
 use ivm::{IVM, encoding};
 
-mod common;
+use crate::common;
 use common::assemble_zk;
 
 #[test]

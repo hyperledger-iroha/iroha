@@ -1,0 +1,7 @@
+{
+            "chain": "stub",
+            "chain_discriminant": 753,
+            "executor": null,
+            "ivm_dir": ".",
+            "consensus_mode": "Npos",
+            "transactions": [ {} ]

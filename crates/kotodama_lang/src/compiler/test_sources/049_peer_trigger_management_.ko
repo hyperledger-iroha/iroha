@@ -1,0 +1,14 @@
+
+seiyaku CompilerFixture {
+
+kotoage fn main() authorize("CompilerFixture") {
+  let trigger_id = Name::parse("wake");
+  ledger::trigger::remove(trigger_id);
+  ledger::trigger::unregister(trigger_id);
+  ledger::trigger::set_enabled(trigger_id, 1);
+  ledger::trigger::remove(trigger_id);
+  ledger::trigger::unregister(trigger_id);
+  ledger::trigger::set_enabled(trigger_id, 0);
+}
+
+}

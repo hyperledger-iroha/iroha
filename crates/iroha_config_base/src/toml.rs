@@ -232,11 +232,7 @@ impl<'a> Writer<'a> {
     ///
     /// - If there is existing non-table value along the path
     /// - If value cannot serialize into [`toml::Value`]
-    pub fn write<P: WritePath, T: Into<toml::Value>>(
-        &'a mut self,
-        path: P,
-        value: T,
-    ) -> &'a mut Self {
+    pub fn write<P: WritePath, T: Into<toml::Value>>(&mut self, path: P, value: T) -> &mut Self {
         let mut current: Option<(&mut Table, &str)> = None;
 
         for i in path.path() {
@@ -502,16 +498,19 @@ mod tests {
 
     #[test]
     fn writing_into_toml_works() {
+        fn write_complex(writer: &mut Writer<'_>, complex: Table) {
+            writer.write(["bar", "complex"], complex);
+        }
+
         let mut table = Table::new();
         let complex = toml! {
             foo = false
             bar = true
         };
 
-        Writer::new(&mut table)
-            .write("foo", "test")
-            .write(["bar", "foo"], 42)
-            .write(["bar", "complex"], complex);
+        let mut writer = Writer::new(&mut table);
+        writer.write("foo", "test").write(["bar", "foo"], 42);
+        write_complex(&mut writer, complex);
 
         expect![[r#"
             foo = "test"

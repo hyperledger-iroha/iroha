@@ -564,15 +564,6 @@ pub enum RelationErrorV1 {
 mod tests {
     use std::sync::OnceLock;
 
-    use iroha_data_model::privacy::{
-        BootleLanternAllowedAttributeValuesV1, BootleLanternAttributeValueV1,
-        BootleLanternDisclosedAttributeV1, PrivacyBootleLanternIssuerPolicyDigestV1,
-        PrivacyEngineManifestDigestV1, PrivacyIssuerIdV1, PrivacyParameterDigestV1,
-        PrivacyParameterIdV1, PrivacyPolicyIdV1, PrivacyStatementContextV1,
-        PrivacyStatementSchemaDigestV1, PrivacyTransactionIntentDigestV1, PrivacyVerifierDigestV1,
-    };
-    use rand::{SeedableRng as _, rngs::StdRng};
-
     use super::*;
     use crate::privacy_engines::bootle_lantern::{
         issuer::{
@@ -582,6 +573,49 @@ mod tests {
         },
         transcript::matrix_seed_v1,
     };
+    use iroha_data_model::privacy::{
+        BootleLanternAllowedAttributeValuesV1, BootleLanternAttributeValueV1,
+        BootleLanternDisclosedAttributeV1, PrivacyBootleLanternIssuerPolicyDigestV1,
+        PrivacyEngineManifestDigestV1, PrivacyIssuerIdV1, PrivacyParameterDigestV1,
+        PrivacyParameterIdV1, PrivacyPolicyIdV1, PrivacyStatementContextV1,
+        PrivacyStatementSchemaDigestV1, PrivacyTransactionIntentDigestV1, PrivacyVerifierDigestV1,
+    };
+    use rand_core_06::{CryptoRng, Error as RngError, RngCore};
+
+    #[derive(Clone, Copy)]
+    struct FixtureRng(u64);
+
+    impl FixtureRng {
+        const fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+    }
+
+    impl RngCore for FixtureRng {
+        fn next_u32(&mut self) -> u32 {
+            self.next_u64() as u32
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut value = self.0;
+            value ^= value << 13;
+            value ^= value >> 7;
+            value ^= value << 17;
+            self.0 = value;
+            value
+        }
+
+        fn fill_bytes(&mut self, destination: &mut [u8]) {
+            rand_core_06::impls::fill_bytes_via_next(self, destination);
+        }
+
+        fn try_fill_bytes(&mut self, destination: &mut [u8]) -> Result<(), RngError> {
+            self.fill_bytes(destination);
+            Ok(())
+        }
+    }
+
+    impl CryptoRng for FixtureRng {}
 
     fn raw(seed: u8) -> [u8; 32] {
         [seed; 32]
@@ -632,7 +666,7 @@ mod tests {
     fn issued_fixture() -> &'static IssuedFixture {
         static FIXTURE: OnceLock<IssuedFixture> = OnceLock::new();
         FIXTURE.get_or_init(|| {
-            let mut keygen_rng = StdRng::from_seed([0x11; 32]);
+            let mut keygen_rng = FixtureRng::new(0x11);
             let issuer_key_pair = BootleLanternIssuerKeyPairV1::generate_with_rng_v1(
                 PrivacyParameterIdV1::new(raw(13)),
                 &mut keygen_rng,
@@ -658,8 +692,8 @@ mod tests {
             let context = context();
             let mut attributes = [[0_u8; 8]; ATTRIBUTE_POLYNOMIALS_V1];
             attributes[1] = [1; 8];
-            let mut holder_mask_rng = StdRng::from_seed([0x12; 32]);
-            let mut holder_proof_rng = StdRng::from_seed([0x13; 32]);
+            let mut holder_mask_rng = FixtureRng::new(0x12);
+            let mut holder_proof_rng = FixtureRng::new(0x13);
             let (request, state) = holder_prepare_blind_issuance_with_rng_v1(
                 &context,
                 genesis_hash(),
@@ -669,8 +703,8 @@ mod tests {
                 &mut holder_proof_rng,
             )
             .expect("holder blind-issuance request");
-            let mut tag_rng = StdRng::from_seed([0x14; 32]);
-            let mut preimage_rng = StdRng::from_seed([0x15; 32]);
+            let mut tag_rng = FixtureRng::new(0x14);
+            let mut preimage_rng = FixtureRng::new(0x15);
             let response = issuer_blind_issue_with_rng_v1(
                 &issuer_key_pair,
                 &context,

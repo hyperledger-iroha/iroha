@@ -4,9 +4,9 @@ def test_release_inventory_constants_match_current_source_seal() -> None:
     """Every release consumer binds the current production and focus seals."""
 
     module = load_checker()
-    assert module._PRODUCTION_LIVENESS_RELEASE_COUNT == 813
+    assert module._PRODUCTION_LIVENESS_RELEASE_COUNT == 809
     assert module._PRODUCTION_LIVENESS_RELEASE_INVENTORY_SHA256 == (
-        "708e0ed0221056b20b9d9f03f1ea8cd07225b0c84c39ad18dd25402e090fb30f"
+        "5a41c612386f5fd46245296c52c04fa1cf5480f71fc0524cc070465637a15f1d"
     )
     assert module._PRODUCTION_MULTILANE_FOCUS_TEST_COUNT == 397
     assert module._PRODUCTION_MULTILANE_G_UNIT_TSV_LINE_COUNT == 398
@@ -23,9 +23,9 @@ def test_release_inventory_constants_match_current_source_seal() -> None:
     receipt_module = importlib.util.module_from_spec(receipt_spec)
     sys.modules[receipt_spec.name] = receipt_module
     receipt_spec.loader.exec_module(receipt_module)
-    assert receipt_module._PRODUCTION_TEST_COUNT == 813
+    assert receipt_module._PRODUCTION_TEST_COUNT == 809
     assert receipt_module._G_UNIT_TEST_COUNT == 397
-    assert sum(count for _, _, count in receipt_module._PRODUCTION_MODULES) == 813
+    assert sum(count for _, _, count in receipt_module._PRODUCTION_MODULES) == 809
     assert sum(count for _, _, _, count, _ in receipt_module._G_UNIT_GROUPS) == 397
 
 
@@ -70,9 +70,6 @@ def test_release_corridor_rejects_network_skips_and_zero_test_filters(
         "crates/iroha_core/src/sumeragi/v2_lane_work.rs",
         "crates/iroha_core/src/sumeragi/tests/v2_lane_work_effect_queue.rs",
     )
-    lane_relay_source = (
-        ROOT_DIR / "crates" / "iroha_core" / "src" / "nexus" / "lane_relay.rs"
-    ).read_text(encoding="utf-8")
     merge_sidecar_source = (
         ROOT_DIR / "crates" / "iroha_core" / "src" / "merge_sidecar.rs"
     ).read_text(encoding="utf-8")
@@ -778,26 +775,6 @@ def test_release_corridor_rejects_network_skips_and_zero_test_filters(
     assert len(macro_step_production_inventory_additions) == 18
     latest_production_inventory_additions = (
         (
-            "nexus::lane_relay::tests::",
-            "actor_backpressure_retains_exact_relay_and_fifo_ticket",
-            lane_relay_source,
-        ),
-        (
-            "nexus::lane_relay::tests::",
-            "blocked_relay_does_not_starve_a_responsive_relay",
-            lane_relay_source,
-        ),
-        (
-            "nexus::lane_relay::tests::",
-            "terminal_actor_failures_return_exact_relay_ownership",
-            lane_relay_source,
-        ),
-        (
-            "nexus::lane_relay::tests::",
-            "saturated_relay_owner_returns_sixty_fifth_without_actor_ticket",
-            lane_relay_source,
-        ),
-        (
             "sumeragi::v2_runtime::tests::",
             "commit_certificate_response_coalesces_with_exact_busy_deferred_qc",
             runtime_source,
@@ -948,7 +925,7 @@ def test_release_corridor_rejects_network_skips_and_zero_test_filters(
             p2p_network_source,
         ),
     )
-    assert len(latest_production_inventory_additions) == 34
+    assert len(latest_production_inventory_additions) == 30
     route_completion_inventory_additions = (
         (
             "sumeragi::authoritative_runtime_gate_tests::",
@@ -1441,8 +1418,8 @@ def test_release_corridor_rejects_network_skips_and_zero_test_filters(
             )
         )
     )
-    assert len(production_inventory) == 813
-    assert len(set(production_inventory)) == 813
+    assert len(production_inventory) == 809
+    assert len(set(production_inventory)) == 809
     leader_wire_slot_product_regression = (
         "sumeragi::serviced_candidate_store::tests::"
         "leader_wire_gate_retains_independent_cross_origin_phase_and_chunk_slots"
@@ -1509,7 +1486,7 @@ def test_release_corridor_rejects_network_skips_and_zero_test_filters(
     assert final_replenishment_lasso_regressions <= set(
         module._PRODUCTION_LIVENESS_NEW_REGRESSIONS
     )
-    assert "readonly expected_production_liveness_test_count=813" in release_source
+    assert "readonly expected_production_liveness_test_count=809" in release_source
     assert (
         "readonly expected_typed_rollover_formal_mutation_count=45"
         in release_source
@@ -1519,7 +1496,7 @@ def test_release_corridor_rejects_network_skips_and_zero_test_filters(
         'root-anchored V3 matrix passed"'
         in release_source
     )
-    assert "_PRODUCTION_TEST_COUNT = 813" in receipt_source
+    assert "_PRODUCTION_TEST_COUNT = 809" in receipt_source
     receipt_spec = importlib.util.spec_from_file_location(
         "sumeragi_v2_release_receipt_inventory",
         ROOT_DIR / "scripts" / "write_sumeragi_v2_release_receipt.py",
@@ -1529,7 +1506,7 @@ def test_release_corridor_rejects_network_skips_and_zero_test_filters(
     receipt_module = importlib.util.module_from_spec(receipt_spec)
     sys.modules[receipt_spec.name] = receipt_module
     receipt_spec.loader.exec_module(receipt_module)
-    assert sum(count for _, _, count in receipt_module._PRODUCTION_MODULES) == 813
+    assert sum(count for _, _, count in receipt_module._PRODUCTION_MODULES) == 809
     assert (
         receipt_module._PRODUCTION_MODULES
         == module._PRODUCTION_LIVENESS_RELEASE_MODULE_CONTRACTS
@@ -1537,7 +1514,7 @@ def test_release_corridor_rejects_network_skips_and_zero_test_filters(
     assert (
         len(receipt_module._corridor_legs())
         == module._PRODUCTION_LIVENESS_RELEASE_CORRIDOR_LEG_COUNT
-        == 82
+        == 81
     )
     assert receipt_module._production_module_command(
         "parameters::actual::tests"
@@ -1690,8 +1667,8 @@ def test_release_corridor_rejects_network_skips_and_zero_test_filters(
             )
         )
     )
-    assert len(production_modules) == 39
-    assert len(set(production_modules)) == 39
+    assert len(production_modules) == 38
+    assert len(set(production_modules)) == 38
     assert "kura::tests" in production_modules
     assert "kura::lane_geometry::tests" in production_modules
     assert "sumeragi::authoritative_runtime_gate_tests" in production_modules
@@ -2177,7 +2154,7 @@ def test_multilane_inventory_checker_rejects_weakened_production_count(
     helper_start = checker_source.index("require_exact_token() {")
     helper_end = checker_source.index("\n}\n", helper_start) + 3
     helper = checker_source[helper_start:helper_end]
-    canonical_declaration = "readonly canonical_production_test_count=813"
+    canonical_declaration = "readonly canonical_production_test_count=809"
     count_guard = (
         "require_exact_token \\\n"
         '  "$release_runner" \\\n'
@@ -2199,8 +2176,8 @@ def test_multilane_inventory_checker_rejects_weakened_production_count(
     bash = shutil.which("bash")
     assert bash is not None
     runner = tmp_path / "run_sumeragi_v2_release_gates.sh"
-    canonical = "readonly expected_production_liveness_test_count=813"
-    weakened = "readonly expected_production_liveness_test_count=812"
+    canonical = "readonly expected_production_liveness_test_count=809"
+    weakened = "readonly expected_production_liveness_test_count=808"
     runner.write_text(f"{canonical}\n", encoding="utf-8")
 
     baseline = subprocess.run(

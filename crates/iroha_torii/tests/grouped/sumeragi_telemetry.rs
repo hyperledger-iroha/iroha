@@ -2,6 +2,9 @@
 
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 
+#[path = "../fixtures.rs"]
+mod fixtures;
+
 #[path = "../metrics_registry.rs"]
 mod metrics_registry;
 #[path = "../metrics_registry_reset.rs"]

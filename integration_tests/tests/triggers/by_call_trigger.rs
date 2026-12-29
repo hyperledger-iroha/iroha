@@ -92,6 +92,12 @@ async fn submit_instruction_and_wait(
     Ok(())
 }
 
+async fn query_asset_value(client: &iroha::client::Client, asset_id: &AssetId) -> Result<Quantity> {
+    let client = client.clone();
+    let asset_id = asset_id.clone();
+    spawn_blocking(move || get_asset_value(&client, &asset_id)).await?
+}
+
 async fn wait_for_asset_value(
     client: &iroha::client::Client,
     asset_id: &AssetId,
@@ -109,13 +115,7 @@ async fn wait_for_asset_value(
             ));
         }
 
-        match spawn_blocking({
-            let client = client.clone();
-            let asset_id = asset_id.clone();
-            move || get_asset_value(&client, &asset_id)
-        })
-        .await?
-        {
+        match query_asset_value(client, asset_id).await {
             Ok(value) => {
                 if value == expected {
                     return Ok(value);
@@ -275,12 +275,7 @@ async fn call_execute_trigger() -> Result<()> {
         );
         let account_id = ALICE_ID.clone();
         let asset_id = AssetId::new(asset_definition_id, account_id);
-        let prev_value = spawn_blocking({
-            let client = test_client.clone();
-            let asset_id = asset_id.clone();
-            move || get_asset_value(&client, &asset_id)
-        })
-        .await??;
+        let prev_value = query_asset_value(&test_client, &asset_id).await?;
 
         let instruction = Mint::asset_quantity(1u32, asset_id.clone());
         let register_trigger =
@@ -303,12 +298,7 @@ async fn call_execute_trigger() -> Result<()> {
         )
         .await?;
 
-        let new_value = spawn_blocking({
-            let client = test_client.clone();
-            let asset_id = asset_id.clone();
-            move || get_asset_value(&client, &asset_id)
-        })
-        .await??;
+        let new_value = query_asset_value(&test_client, &asset_id).await?;
         assert_eq!(new_value, prev_value.checked_add(&Quantity::one()).unwrap());
 
         Ok(())
@@ -446,12 +436,7 @@ async fn trigger_failure_should_not_cancel_other_triggers_execution() -> Result<
             )
             .await?;
 
-            let prev_asset_value = spawn_blocking({
-                let client = test_client.clone();
-                let asset_id = asset_id.clone();
-                move || get_asset_value(&client, &asset_id)
-            })
-            .await??;
+            let prev_asset_value = query_asset_value(&test_client, &asset_id).await?;
 
             let err = spawn_blocking({
                 let mut client = test_client.clone();
@@ -514,12 +499,7 @@ async fn trigger_failure_should_not_cancel_other_triggers_execution() -> Result<
                 .ensure_blocks_with(|height| height.non_empty >= target_non_empty)
                 .await?;
 
-            let new_asset_value = spawn_blocking({
-                let client = test_client.clone();
-                let asset_id = asset_id.clone();
-                move || get_asset_value(&client, &asset_id)
-            })
-            .await??;
+            let new_asset_value = query_asset_value(&test_client, &asset_id).await?;
             assert!(
                 new_asset_value >= prev_asset_value.checked_add(&Quantity::one()).unwrap(),
                 "expected pre-commit trigger to execute despite failing trigger"
@@ -575,12 +555,7 @@ async fn trigger_should_not_be_executed_with_zero_repeats_count() -> Result<()> 
             .await?;
 
             // Saving current asset value
-            let prev_asset_value = spawn_blocking({
-                let client = test_client.clone();
-                let asset_id = asset_id.clone();
-                move || get_asset_value(&client, &asset_id)
-            })
-            .await??;
+            let prev_asset_value = query_asset_value(&test_client, &asset_id).await?;
 
             // Executing trigger first time
             let execute_trigger = ExecuteTrigger::new(trigger_id.clone());
@@ -622,12 +597,7 @@ async fn trigger_should_not_be_executed_with_zero_repeats_count() -> Result<()> 
             );
 
             // Checking results
-            let new_asset_value = spawn_blocking({
-                let client = test_client.clone();
-                let asset_id = asset_id.clone();
-                move || get_asset_value(&client, &asset_id)
-            })
-            .await??;
+            let new_asset_value = query_asset_value(&test_client, &asset_id).await?;
             assert_eq!(
                 new_asset_value,
                 prev_asset_value.checked_add(&Quantity::one()).unwrap()
@@ -707,12 +677,7 @@ async fn trigger_should_be_able_to_modify_its_own_repeats_count() -> Result<()> 
             .await?;
 
             // Saving current asset value
-            let prev_asset_value = spawn_blocking({
-                let client = test_client.clone();
-                let asset_id = asset_id.clone();
-                move || get_asset_value(&client, &asset_id)
-            })
-            .await??;
+            let prev_asset_value = query_asset_value(&test_client, &asset_id).await?;
 
             // Executing trigger first time
             let execute_trigger = ExecuteTrigger::new(trigger_id);
@@ -735,12 +700,7 @@ async fn trigger_should_be_able_to_modify_its_own_repeats_count() -> Result<()> 
             .await?;
 
             // Checking results
-            let new_asset_value = spawn_blocking({
-                let client = test_client.clone();
-                let asset_id = asset_id.clone();
-                move || get_asset_value(&client, &asset_id)
-            })
-            .await??;
+            let new_asset_value = query_asset_value(&test_client, &asset_id).await?;
             assert_eq!(
                 new_asset_value,
                 prev_asset_value
@@ -1041,12 +1001,7 @@ async fn trigger_in_genesis() -> Result<()> {
             "rose".parse()?,
         );
         let asset_id = AssetId::new(asset_definition_id, account_id);
-        let prev_value = spawn_blocking({
-            let client = test_client.clone();
-            let asset_id = asset_id.clone();
-            move || get_asset_value(&client, &asset_id)
-        })
-        .await??;
+        let prev_value = query_asset_value(&test_client, &asset_id).await?;
 
         // Executing trigger
         submit_instruction_and_wait(
@@ -1066,12 +1021,7 @@ async fn trigger_in_genesis() -> Result<()> {
         .await?;
 
         // Checking result
-        let new_value = spawn_blocking({
-            let client = test_client.clone();
-            let asset_id = asset_id.clone();
-            move || get_asset_value(&client, &asset_id)
-        })
-        .await??;
+        let new_value = query_asset_value(&test_client, &asset_id).await?;
         assert_eq!(new_value, prev_value.checked_add(&Quantity::one()).unwrap());
 
         Ok(())
@@ -1147,12 +1097,7 @@ async fn trigger_should_be_able_to_modify_other_trigger() -> Result<()> {
             .await?;
 
             // Saving current asset value
-            let prev_asset_value = spawn_blocking({
-                let client = test_client.clone();
-                let asset_id = asset_id.clone();
-                move || get_asset_value(&client, &asset_id)
-            })
-            .await??;
+            let prev_asset_value = query_asset_value(&test_client, &asset_id).await?;
 
             // Executing triggers
             let execute_trigger_unregister = ExecuteTrigger::new(trigger_id_unregister);
@@ -1198,12 +1143,7 @@ async fn trigger_should_be_able_to_modify_other_trigger() -> Result<()> {
 
             // Checking results
             // First trigger should cancel second one, so value should stay the same
-            let new_asset_value = spawn_blocking({
-                let client = test_client.clone();
-                let asset_id = asset_id.clone();
-                move || get_asset_value(&client, &asset_id)
-            })
-            .await??;
+            let new_asset_value = query_asset_value(&test_client, &asset_id).await?;
             assert_eq!(new_asset_value, prev_asset_value);
 
             Ok(())
@@ -1514,12 +1454,7 @@ async fn call_execute_trigger_with_args() -> Result<()> {
         );
         let account_id = ALICE_ID.clone();
         let asset_id = AssetId::new(asset_definition_id, account_id.clone());
-        let prev_value = spawn_blocking({
-            let client = test_client.clone();
-            let asset_id = asset_id.clone();
-            move || get_asset_value(&client, &asset_id)
-        })
-        .await??;
+        let prev_value = query_asset_value(&test_client, &asset_id).await?;
 
         let trigger_id = TRIGGER_NAME.parse::<TriggerId>()?;
         let trigger = Trigger::new(

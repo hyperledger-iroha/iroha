@@ -1583,6 +1583,25 @@ mod tests {
     const FIXTURE_PATH: &str = "../../IrohaSwift/Tests/IrohaSwiftTests/Fixtures/vpn_vectors.json";
     const HELPER_TICKET_METERING_PUBLIC_KEY_OFFSET: usize =
         VPN_HELPER_TICKET_MAGIC.len() + 16 + 32 + 32 + 32 + 32;
+    const HELPER_TICKET_TARIFF_OFFSET: usize = HELPER_TICKET_METERING_PUBLIC_KEY_OFFSET + 32;
+    const HELPER_TICKET_EXPIRY_OFFSET: usize =
+        HELPER_TICKET_TARIFF_OFFSET + (4 * VPN_HELPER_TICKET_QUANTITY_SLOT_LEN);
+    const SAMPLE_COVER_SCHEDULE: VpnCoverScheduleV1 = VpnCoverScheduleV1 {
+        cover_to_data_per_mille: 250,
+        heartbeat_ms: 500,
+        max_cover_burst: 3,
+        jitter_ms: 10,
+    };
+    const SAMPLE_USAGE_VOUCHER_BODY: VpnUsageVoucherBodyV1 = VpnUsageVoucherBodyV1 {
+        session_id: [0x11; 16],
+        quote_id: [0x22; 32],
+        relay_id: [0x33; 32],
+        sequence: 7,
+        ingress_bytes: 128,
+        egress_bytes: 256,
+        active_ms: 1_500,
+        issued_at_ms: 1_700_000_000_000,
+    };
     const SMALL_ORDER_ED25519_POINT: [u8; 32] = [
         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0,
@@ -1638,32 +1657,24 @@ mod tests {
         }
     }
 
+    fn assert_helper_ticket_tamper_is_invalid_mac(index: usize, xor: u8, message: &str) {
+        let secret = [0x24; 32];
+        let mut bytes = sample_helper_ticket(55_000).to_bytes(&secret);
+        bytes[index] ^= xor;
+        let err = VpnHelperTicketV1::parse(&bytes, &secret, 1).expect_err(message);
+        assert_eq!(VpnHelperTicketError::InvalidMac, err);
+    }
+
     fn sample_usage_voucher() -> (KeyPair, VpnUsageVoucherV1) {
         let key_pair = checked_random_keypair();
-        let body = VpnUsageVoucherBodyV1 {
-            session_id: [0x11; 16],
-            quote_id: [0x22; 32],
-            relay_id: [0x33; 32],
-            sequence: 7,
-            ingress_bytes: 128,
-            egress_bytes: 256,
-            active_ms: 1_500,
-            issued_at_ms: 1_700_000_000_000,
-        };
         let voucher =
-            VpnUsageVoucherV1::try_sign(body, key_pair.private_key()).expect("checked voucher");
+            VpnUsageVoucherV1::try_sign(SAMPLE_USAGE_VOUCHER_BODY, key_pair.private_key())
+                .expect("checked voucher");
         (key_pair, voucher)
     }
 
-    const SMALL_ORDER_ED25519_SIGNATURE_R: [u8; 32] = [
-        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0,
-    ];
-    const NONCANONICAL_ED25519_SIGNATURE_R: [u8; 32] = [
-        0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0x7f,
-    ];
+    const SMALL_ORDER_ED25519_SIGNATURE_R: [u8; 32] = SMALL_ORDER_ED25519_POINT;
+    const NONCANONICAL_ED25519_SIGNATURE_R: [u8; 32] = NONCANONICAL_ED25519_POINT;
 
     fn signature_with_malformed_ed25519_r(
         signature: &Signature,
@@ -1672,6 +1683,79 @@ mod tests {
         let mut payload = signature.payload().to_vec();
         payload[..replacement_r.len()].copy_from_slice(replacement_r);
         Signature::from_bytes(&payload)
+    }
+
+    enum CellFixture {
+        Serialize,
+        Oversized,
+        Roundtrip,
+        InvalidClass,
+        NonZeroPadding,
+        UnknownFlags,
+        PayloadOverrun,
+        NonZeroPaddingTrailing,
+        FlagClassMismatch,
+    }
+
+    fn cell_fixture(fixture: CellFixture) -> VpnCellV1 {
+        use VpnCellClassV1::{Control, Cover, Data, KeepAlive};
+
+        let (class, flags, circuit, flow, sequence, ack, padding, payload, payload_len) =
+            match fixture {
+                CellFixture::Serialize => (
+                    Data,
+                    VpnCellFlagsV1::REQUIRE_ACK,
+                    0xAA,
+                    0x00A5_A5A5,
+                    42,
+                    17,
+                    15,
+                    0xBB,
+                    32,
+                ),
+                CellFixture::Oversized => (
+                    Data,
+                    0,
+                    0x11,
+                    1,
+                    1,
+                    0,
+                    5,
+                    0,
+                    VpnCellV1::max_payload_len() + 1,
+                ),
+                CellFixture::Roundtrip => (
+                    KeepAlive,
+                    VpnCellFlagsV1::REQUIRE_ACK,
+                    0x22,
+                    0x0001_0203,
+                    7,
+                    6,
+                    9,
+                    0xCC,
+                    8,
+                ),
+                CellFixture::InvalidClass => (Data, 0, 0x77, 5, 1, 0, 5, 0x12, 4),
+                CellFixture::NonZeroPadding => (Data, 0, 0x55, 5, 1, 0, 3, 0x01, 4),
+                CellFixture::UnknownFlags => (Control, 0, 0x33, 9, 7, 0, 3, 0xAB, 2),
+                CellFixture::PayloadOverrun => (Data, 0, 0x33, 9, 2, 0, 5, 0xEF, 4),
+                CellFixture::NonZeroPaddingTrailing => (Data, 0, 0x11, 1, 0, 0, 5, 0xAB, 4),
+                CellFixture::FlagClassMismatch => (Cover, 0, 0x22, 3, 0, 0, 2, 0, 0),
+            };
+        VpnCellV1 {
+            header: VpnCellHeaderV1 {
+                version: 1,
+                class,
+                flags: VpnCellFlagsV1::from_bits(flags),
+                circuit_id: [circuit; 16],
+                flow_label: VpnFlowLabelV1::from_u32(flow).expect("fixture flow label"),
+                sequence,
+                ack,
+                padding_budget_ms: padding,
+                payload_len: 0,
+            },
+            payload: vec![payload; payload_len],
+        }
     }
 
     #[test]
@@ -1780,9 +1864,8 @@ mod tests {
             Err(VpnHelperTicketError::InvalidMac)
         );
 
-        let tariff_offset = VPN_HELPER_TICKET_MAGIC.len() + 16 + 32 + 32 + 32 + 32 + 32;
         bytes = ticket.to_bytes(&secret);
-        bytes[tariff_offset] = 0;
+        bytes[HELPER_TICKET_TARIFF_OFFSET] = 0;
         assert_eq!(
             VpnHelperTicketV1::decode_unverified(&bytes),
             Err(VpnHelperTicketError::InvalidTariffQuantity)
@@ -1833,12 +1916,11 @@ mod tests {
 
     #[test]
     fn helper_ticket_rejects_tampering() {
-        let secret = [0x24; 32];
-        let ticket = sample_helper_ticket(55_000);
-        let mut bytes = ticket.to_bytes(&secret);
-        bytes[VPN_HELPER_TICKET_MAGIC.len() + 3] ^= 0xFF;
-        let err = VpnHelperTicketV1::parse(&bytes, &secret, 1).expect_err("tamper must fail");
-        assert_eq!(VpnHelperTicketError::InvalidMac, err);
+        assert_helper_ticket_tamper_is_invalid_mac(
+            VPN_HELPER_TICKET_MAGIC.len() + 3,
+            0xFF,
+            "tamper must fail",
+        );
     }
 
     #[test]
@@ -1923,51 +2005,29 @@ mod tests {
 
     #[test]
     fn helper_ticket_mac_covers_metering_public_key() {
-        let secret = [0x24; 32];
-        let ticket = sample_helper_ticket(55_000);
-        let mut bytes = ticket.to_bytes(&secret);
-        let metering_offset = VPN_HELPER_TICKET_MAGIC.len() + 16 + 32 + 32 + 32 + 32;
-        bytes[metering_offset] ^= 0x01;
-
-        let err = VpnHelperTicketV1::parse(&bytes, &secret, 1)
-            .expect_err("metering key tamper must fail");
-
-        assert_eq!(VpnHelperTicketError::InvalidMac, err);
+        assert_helper_ticket_tamper_is_invalid_mac(
+            HELPER_TICKET_METERING_PUBLIC_KEY_OFFSET,
+            0x01,
+            "metering key tamper must fail",
+        );
     }
 
     #[test]
     fn helper_ticket_mac_covers_tariff_fields() {
-        let secret = [0x24; 32];
-        let ticket = sample_helper_ticket(55_000);
-        let mut bytes = ticket.to_bytes(&secret);
-        let tariff_offset = VPN_HELPER_TICKET_MAGIC.len() + 16 + 32 + 32 + 32 + 32 + 32;
-        bytes[tariff_offset + 7] ^= 0x01;
-
-        let err =
-            VpnHelperTicketV1::parse(&bytes, &secret, 1).expect_err("tariff tamper must fail");
-
-        assert_eq!(VpnHelperTicketError::InvalidMac, err);
+        assert_helper_ticket_tamper_is_invalid_mac(
+            HELPER_TICKET_TARIFF_OFFSET + 7,
+            0x01,
+            "tariff tamper must fail",
+        );
     }
 
     #[test]
     fn helper_ticket_mac_covers_expiry() {
-        let secret = [0x24; 32];
-        let ticket = sample_helper_ticket(55_000);
-        let mut bytes = ticket.to_bytes(&secret);
-        let expiry_offset = VPN_HELPER_TICKET_MAGIC.len()
-            + 16
-            + 32
-            + 32
-            + 32
-            + 32
-            + 32
-            + (4 * VPN_HELPER_TICKET_QUANTITY_SLOT_LEN);
-        bytes[expiry_offset + 7] ^= 0x01;
-
-        let err =
-            VpnHelperTicketV1::parse(&bytes, &secret, 1).expect_err("expiry tamper must fail");
-
-        assert_eq!(VpnHelperTicketError::InvalidMac, err);
+        assert_helper_ticket_tamper_is_invalid_mac(
+            HELPER_TICKET_EXPIRY_OFFSET + 7,
+            0x01,
+            "expiry tamper must fail",
+        );
     }
 
     #[test]
@@ -2150,14 +2210,10 @@ mod tests {
             egress_fee_per_mib: quantity_nanos(200),
         };
         let voucher = VpnUsageVoucherBodyV1 {
-            session_id: [0x11; 16],
-            quote_id: [0x22; 32],
-            relay_id: [0x33; 32],
-            sequence: 7,
             ingress_bytes: 1_048_577,
             egress_bytes: 1,
             active_ms: 1,
-            issued_at_ms: 1_700_000_000_000,
+            ..SAMPLE_USAGE_VOUCHER_BODY
         };
 
         assert_eq!(
@@ -2187,14 +2243,12 @@ mod tests {
             egress_fee_per_mib: Quantity::zero(),
         };
         let voucher = VpnUsageVoucherBodyV1 {
-            session_id: [0x11; 16],
-            quote_id: [0x22; 32],
-            relay_id: [0x33; 32],
             sequence: 1,
             ingress_bytes: 0,
             egress_bytes: 0,
             active_ms: VpnTariffV1::MILLIS_PER_MINUTE,
             issued_at_ms: 1,
+            ..SAMPLE_USAGE_VOUCHER_BODY
         };
 
         assert_eq!(
@@ -2234,20 +2288,9 @@ mod tests {
 
     #[test]
     fn padded_cell_serializes_header_and_payload() {
-        let header = VpnCellHeaderV1 {
-            version: 1,
-            class: VpnCellClassV1::Data,
-            flags: VpnCellFlagsV1::new(false, true, false, false),
-            circuit_id: [0xAA; 16],
-            flow_label: VpnFlowLabelV1::from_u32(0x00A5_A5A5).expect("flow label"),
-            sequence: 42,
-            ack: 17,
-            padding_budget_ms: 15,
-            payload_len: 0,
-        };
-        let payload = vec![0xBB; 32];
-        let cell = VpnCellV1 { header, payload };
-        let padded = cell.into_padded_frame().expect("frame padded");
+        let padded = cell_fixture(CellFixture::Serialize)
+            .into_padded_frame()
+            .expect("frame padded");
         assert_eq!(VPN_CELL_LEN, padded.bytes.len());
         assert_eq!(1, padded.bytes[0]);
         assert_eq!(VpnCellClassV1::Data.tag(), padded.bytes[1]);
@@ -2264,74 +2307,22 @@ mod tests {
 
     #[test]
     fn padded_cell_rejects_oversized_payload() {
-        let header = VpnCellHeaderV1 {
-            version: 1,
-            class: VpnCellClassV1::Data,
-            flags: VpnCellFlagsV1::new(false, false, false, false),
-            circuit_id: [0x11; 16],
-            flow_label: VpnFlowLabelV1::from_u32(1).expect("flow label"),
-            sequence: 1,
-            ack: 0,
-            padding_budget_ms: 5,
-            payload_len: 0,
-        };
-        let payload = vec![0u8; VpnCellV1::max_payload_len() + 1];
-        let cell = VpnCellV1 { header, payload };
-        let result = cell.into_padded_frame();
+        let result = cell_fixture(CellFixture::Oversized).into_padded_frame();
         assert!(matches!(result, Err(VpnCellError::PayloadTooLarge { .. })));
     }
 
     #[test]
     fn padded_cell_parses_roundtrip() {
-        let header = VpnCellHeaderV1 {
-            version: 1,
-            class: VpnCellClassV1::KeepAlive,
-            flags: VpnCellFlagsV1::new(false, true, false, false),
-            circuit_id: [0x22; 16],
-            flow_label: VpnFlowLabelV1::from_u32(0x0001_0203).expect("flow label"),
-            sequence: 7,
-            ack: 6,
-            padding_budget_ms: 9,
-            payload_len: 0,
-        };
-        let payload = vec![0xCC; 8];
-        let cell = VpnCellV1 {
-            header,
-            payload: payload.clone(),
-        };
+        let mut cell = cell_fixture(CellFixture::Roundtrip);
         let padded = cell.clone().into_padded_frame().expect("frame padded");
         let parsed = padded.parse().expect("frame parsed");
-
-        assert_eq!(cell.header.version, parsed.header.version);
-        assert_eq!(cell.header.class, parsed.header.class);
-        assert_eq!(cell.header.flags, parsed.header.flags);
-        assert_eq!(cell.header.circuit_id, parsed.header.circuit_id);
-        assert_eq!(cell.header.flow_label, parsed.header.flow_label);
-        assert_eq!(cell.header.sequence, parsed.header.sequence);
-        assert_eq!(cell.header.ack, parsed.header.ack);
-        assert_eq!(
-            cell.header.padding_budget_ms,
-            parsed.header.padding_budget_ms
-        );
-        assert_eq!(payload.len(), usize::from(parsed.header.payload_len));
-        assert_eq!(payload, parsed.payload);
+        cell.header.payload_len = u16::try_from(cell.payload.len()).expect("payload length fits");
+        assert_eq!(cell, parsed);
     }
 
     #[test]
     fn parse_rejects_invalid_class() {
-        let header = VpnCellHeaderV1 {
-            version: 1,
-            class: VpnCellClassV1::Data,
-            flags: VpnCellFlagsV1::new(false, false, false, false),
-            circuit_id: [0x77; 16],
-            flow_label: VpnFlowLabelV1::from_u32(5).expect("flow label"),
-            sequence: 1,
-            ack: 0,
-            padding_budget_ms: 5,
-            payload_len: 0,
-        };
-        let payload = vec![0x12; 4];
-        let mut padded = VpnCellV1 { header, payload }
+        let mut padded = cell_fixture(CellFixture::InvalidClass)
             .into_padded_frame()
             .expect("frame padded");
         padded.bytes[1] = 9;
@@ -2341,23 +2332,9 @@ mod tests {
 
     #[test]
     fn parse_rejects_non_zero_padding() {
-        let header = VpnCellHeaderV1 {
-            version: 1,
-            class: VpnCellClassV1::Data,
-            flags: VpnCellFlagsV1::new(false, false, false, false),
-            circuit_id: [0x55; 16],
-            flow_label: VpnFlowLabelV1::from_u32(5).expect("flow label"),
-            sequence: 1,
-            ack: 0,
-            padding_budget_ms: 3,
-            payload_len: 0,
-        };
-        let mut padded = VpnCellV1 {
-            header,
-            payload: vec![0x01; 4],
-        }
-        .into_padded_frame()
-        .expect("frame");
+        let mut padded = cell_fixture(CellFixture::NonZeroPadding)
+            .into_padded_frame()
+            .expect("frame");
         // Scribble a non-zero padding byte beyond the payload length.
         padded.bytes[VPN_HEADER_LEN + 4] = 0xAA;
         let parsed = padded.parse();
@@ -2370,19 +2347,7 @@ mod tests {
 
     #[test]
     fn parse_rejects_unknown_flag_bits() {
-        let header = VpnCellHeaderV1 {
-            version: 1,
-            class: VpnCellClassV1::Control,
-            flags: VpnCellFlagsV1::new(false, false, false, false),
-            circuit_id: [0x33; 16],
-            flow_label: VpnFlowLabelV1::from_u32(9).expect("flow label"),
-            sequence: 7,
-            ack: 0,
-            padding_budget_ms: 3,
-            payload_len: 0,
-        };
-        let payload = vec![0xAB; 2];
-        let mut padded = VpnCellV1 { header, payload }
+        let mut padded = cell_fixture(CellFixture::UnknownFlags)
             .into_padded_frame()
             .expect("frame padded");
         // Set a reserved flag bit.
@@ -2397,19 +2362,7 @@ mod tests {
 
     #[test]
     fn parse_rejects_payload_overrun() {
-        let header = VpnCellHeaderV1 {
-            version: 1,
-            class: VpnCellClassV1::Data,
-            flags: VpnCellFlagsV1::new(false, false, false, false),
-            circuit_id: [0x33; 16],
-            flow_label: VpnFlowLabelV1::from_u32(9).expect("flow label"),
-            sequence: 2,
-            ack: 0,
-            padding_budget_ms: 5,
-            payload_len: 0,
-        };
-        let payload = vec![0xEF; 4];
-        let mut padded = VpnCellV1 { header, payload }
+        let mut padded = cell_fixture(CellFixture::PayloadOverrun)
             .into_padded_frame()
             .expect("frame padded");
         let overrun = u16::try_from(VpnCellV1::max_payload_len() + 1).expect("fits in u16");
@@ -2430,19 +2383,7 @@ mod tests {
 
     #[test]
     fn parse_rejects_non_zero_padding_trailing() {
-        let header = VpnCellHeaderV1 {
-            version: 1,
-            class: VpnCellClassV1::Data,
-            flags: VpnCellFlagsV1::new(false, false, false, false),
-            circuit_id: [0x11; 16],
-            flow_label: VpnFlowLabelV1::from_u32(1).expect("flow"),
-            sequence: 0,
-            ack: 0,
-            padding_budget_ms: 5,
-            payload_len: 0,
-        };
-        let payload = vec![0xAB; 4];
-        let mut frame = VpnCellV1 { header, payload }
+        let mut frame = cell_fixture(CellFixture::NonZeroPaddingTrailing)
             .into_padded_frame()
             .expect("frame");
         let last = VPN_CELL_LEN - 1;
@@ -2458,23 +2399,9 @@ mod tests {
 
     #[test]
     fn parse_rejects_flag_class_mismatch() {
-        let header = VpnCellHeaderV1 {
-            version: 1,
-            class: VpnCellClassV1::Cover,
-            flags: VpnCellFlagsV1::new(false, false, false, false),
-            circuit_id: [0x22; 16],
-            flow_label: VpnFlowLabelV1::from_u32(3).expect("flow"),
-            sequence: 0,
-            ack: 0,
-            padding_budget_ms: 2,
-            payload_len: 0,
-        };
-        let frame = VpnCellV1 {
-            header,
-            payload: vec![],
-        }
-        .into_padded_frame()
-        .expect("frame");
+        let frame = cell_fixture(CellFixture::FlagClassMismatch)
+            .into_padded_frame()
+            .expect("frame");
 
         let parsed = frame.parse();
         assert!(matches!(
@@ -2488,14 +2415,8 @@ mod tests {
 
     #[test]
     fn cover_schedule_is_deterministic() {
-        let schedule = VpnCoverScheduleV1 {
-            cover_to_data_per_mille: 250,
-            heartbeat_ms: 500,
-            max_cover_burst: 3,
-            jitter_ms: 10,
-        };
         let seed = [0xAB; 32];
-        let plan = schedule.plan(seed, 5);
+        let plan = SAMPLE_COVER_SCHEDULE.plan(seed, 5);
         let expected = [
             (1, false),
             (507, false),
@@ -2511,17 +2432,11 @@ mod tests {
 
     #[test]
     fn cover_schedule_consumes_full_seed() {
-        let schedule = VpnCoverScheduleV1 {
-            cover_to_data_per_mille: 250,
-            heartbeat_ms: 500,
-            max_cover_burst: 3,
-            jitter_ms: 10,
-        };
         let seed_a = [0xAB; 32];
         let mut seed_b = seed_a;
         seed_b[31] ^= 0xFF;
-        let plan_a = schedule.plan(seed_a, 5);
-        let plan_b = schedule.plan(seed_b, 5);
+        let plan_a = SAMPLE_COVER_SCHEDULE.plan(seed_a, 5);
+        let plan_b = SAMPLE_COVER_SCHEDULE.plan(seed_b, 5);
         assert_ne!(plan_a, plan_b);
     }
 
@@ -2542,17 +2457,19 @@ mod tests {
 
     #[test]
     fn exit_class_accepts_known_labels() {
-        let standard = VpnExitClassV1::try_from_label("standard").expect("standard parsed");
-        assert_eq!(VpnExitClassV1::Standard, standard);
-        assert_eq!("standard", standard.as_label());
-
-        let low = VpnExitClassV1::try_from_label("LOW-LATENCY").expect("low-latency parsed");
-        assert_eq!(VpnExitClassV1::LowLatency, low);
-        assert_eq!("low-latency", low.as_label());
-
-        let high = VpnExitClassV1::try_from_label("high_security").expect("high_security parsed");
-        assert_eq!(VpnExitClassV1::HighSecurity, high);
-        assert_eq!("high-security", high.as_label());
+        for (input, expected, label) in [
+            ("standard", VpnExitClassV1::Standard, "standard"),
+            ("LOW-LATENCY", VpnExitClassV1::LowLatency, "low-latency"),
+            (
+                "high_security",
+                VpnExitClassV1::HighSecurity,
+                "high-security",
+            ),
+        ] {
+            let parsed = VpnExitClassV1::try_from_label(input).expect("known label parsed");
+            assert_eq!(expected, parsed, "{input} class mismatch");
+            assert_eq!(label, parsed.as_label(), "{input} canonical label mismatch");
+        }
     }
 
     #[test]
@@ -2598,12 +2515,8 @@ mod tests {
             let actual: VpnVectorFixtureFile =
                 json::from_str(&data).expect("vpn vector fixture should parse");
             if actual != expected {
-                let value = json::to_value(&expected)
-                    .expect("vpn vector fixture should convert to json value");
-                let mut rendered =
-                    to_string_pretty(&value).expect("vpn vector fixture should render to json");
-                rendered.push('\n');
-                fs::write(&path, rendered).expect("failed to refresh vpn vector fixture");
+                fs::write(&path, render_fixture(&expected))
+                    .expect("failed to refresh vpn vector fixture");
                 return expected;
             }
             actual
@@ -2611,13 +2524,7 @@ mod tests {
 
         #[allow(dead_code)]
         fn render() -> String {
-            let fixture = sample_fixture();
-            let value =
-                json::to_value(&fixture).expect("vpn vector fixture should convert to json value");
-            let mut rendered =
-                to_string_pretty(&value).expect("vpn vector fixture should render to json");
-            rendered.push('\n');
-            rendered
+            render_fixture(&sample_fixture())
         }
     }
 
@@ -2647,16 +2554,13 @@ mod tests {
         fn frame_bytes(&self) -> [u8; VPN_CELL_LEN] {
             let bytes =
                 <Vec<u8>>::from_hex(&self.frame_hex).expect("fixture frame hex should decode");
-            assert_eq!(
-                bytes.len(),
-                VPN_CELL_LEN,
-                "fixture frame length mismatch: expected {}, found {}",
-                VPN_CELL_LEN,
-                bytes.len()
-            );
-            let mut frame = [0u8; VPN_CELL_LEN];
-            frame.copy_from_slice(&bytes);
-            frame
+            bytes.try_into().unwrap_or_else(|bytes: Vec<u8>| {
+                panic!(
+                    "fixture frame length mismatch: expected {}, found {}",
+                    VPN_CELL_LEN,
+                    bytes.len()
+                )
+            })
         }
 
         fn to_cell(&self) -> VpnCellV1 {
@@ -2678,6 +2582,15 @@ mod tests {
                 payload: self.payload(),
             }
         }
+    }
+
+    fn render_fixture(fixture: &VpnVectorFixtureFile) -> String {
+        let value =
+            json::to_value(fixture).expect("vpn vector fixture should convert to json value");
+        let mut rendered =
+            to_string_pretty(&value).expect("vpn vector fixture should render to json");
+        rendered.push('\n');
+        rendered
     }
 
     fn sample_fixture() -> VpnVectorFixtureFile {
@@ -2734,36 +2647,24 @@ mod tests {
         padding_budget_ms: u16,
         payload: Vec<u8>,
     ) -> VpnVectorFixture {
-        let flow_label =
-            VpnFlowLabelV1::from_u32(flow_label).expect("fixture flow label should fit into 24b");
-        let header = VpnCellHeaderV1 {
-            version: 1,
-            class,
-            flags,
-            circuit_id,
-            flow_label,
-            sequence,
-            ack,
-            padding_budget_ms,
-            payload_len: 0,
-        };
-        let cell = VpnCellV1 { header, payload };
-        let frame = cell
-            .clone()
-            .into_padded_frame()
-            .expect("fixture frame should pad");
-        VpnVectorFixture {
+        let mut vector = VpnVectorFixture {
             name: name.to_string(),
             class: class_label(class),
             flags: flags.bits(),
             circuit_id_hex: hex::encode(circuit_id),
-            flow_label: flow_label.to_u32(),
+            flow_label,
             sequence,
             ack,
             padding_budget_ms,
-            payload_hex: hex::encode(&cell.payload),
-            frame_hex: hex::encode(frame.as_ref()),
-        }
+            payload_hex: hex::encode(payload),
+            frame_hex: String::new(),
+        };
+        let frame = vector
+            .to_cell()
+            .into_padded_frame()
+            .expect("fixture frame should pad");
+        vector.frame_hex = hex::encode(frame.as_ref());
+        vector
     }
 
     fn class_label(class: VpnCellClassV1) -> String {
@@ -2808,57 +2709,12 @@ mod tests {
             }
             .parse()
             .expect("fixture frame should parse");
-
+            let mut expected = cell;
+            expected.header.payload_len =
+                u16::try_from(expected.payload.len()).expect("fixture payload length fits");
             assert_eq!(
-                1, parsed.header.version,
-                "version mismatch for {}",
-                vector.name
-            );
-            assert_eq!(
-                cell.header.class, parsed.header.class,
-                "class mismatch for {}",
-                vector.name
-            );
-            assert_eq!(
-                cell.header.flags.bits(),
-                parsed.header.flags.bits(),
-                "flags mismatch for {}",
-                vector.name
-            );
-            assert_eq!(
-                cell.header.circuit_id, parsed.header.circuit_id,
-                "circuit_id mismatch for {}",
-                vector.name
-            );
-            assert_eq!(
-                cell.header.flow_label, parsed.header.flow_label,
-                "flow_label mismatch for {}",
-                vector.name
-            );
-            assert_eq!(
-                cell.header.sequence, parsed.header.sequence,
-                "sequence mismatch for {}",
-                vector.name
-            );
-            assert_eq!(
-                cell.header.ack, parsed.header.ack,
-                "ack mismatch for {}",
-                vector.name
-            );
-            assert_eq!(
-                cell.header.padding_budget_ms, parsed.header.padding_budget_ms,
-                "padding budget mismatch for {}",
-                vector.name
-            );
-            assert_eq!(
-                cell.payload.len(),
-                usize::from(parsed.header.payload_len),
-                "payload_len mismatch for {}",
-                vector.name
-            );
-            assert_eq!(
-                cell.payload, parsed.payload,
-                "payload mismatch for {}",
+                expected, parsed,
+                "decoded cell mismatch for {}",
                 vector.name
             );
         }

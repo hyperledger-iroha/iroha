@@ -2428,6 +2428,7 @@ mod tests {
             TaikaiInstrumentation, TaikaiTrackMetadata,
         },
     };
+    use iroha_telemetry::metrics::Metrics;
     use rand::{
         SeedableRng,
         rand_core::{TryCryptoRng, TryRngCore},
@@ -2574,6 +2575,179 @@ mod tests {
         Signature::from_bytes(&payload)
     }
 
+    fn assert_exact_expiry(error: CacheAdmissionError, expires: u64) {
+        assert!(matches!(
+            error,
+            CacheAdmissionError::Expired {
+                now_unix_ms,
+                expires_unix_ms,
+            } if now_unix_ms == expires && expires_unix_ms == expires
+        ));
+    }
+
+    enum InvalidSignatureContext {
+        EnvelopeEd25519R,
+        EnvelopeMlDsaLength,
+        GossipEd25519R,
+        GossipMlDsaLength,
+    }
+
+    fn assert_invalid_signature(
+        error: CacheAdmissionError,
+        label: &str,
+        context: InvalidSignatureContext,
+    ) {
+        let invalid = matches!(error, CacheAdmissionError::InvalidSignature);
+        match context {
+            InvalidSignatureContext::EnvelopeEd25519R => {
+                assert!(invalid, "{label} envelope signature R must fail admission")
+            }
+            InvalidSignatureContext::EnvelopeMlDsaLength => assert!(
+                invalid,
+                "{label} envelope ML-DSA signature length must fail admission"
+            ),
+            InvalidSignatureContext::GossipEd25519R => {
+                assert!(invalid, "{label} gossip signature R must fail admission")
+            }
+            InvalidSignatureContext::GossipMlDsaLength => assert!(
+                invalid,
+                "{label} gossip ML-DSA signature length must fail admission"
+            ),
+        }
+    }
+
+    fn malformed_signature_lengths(signature: &Signature) -> [Vec<u8>; 2] {
+        let mut extended = signature.payload().to_vec();
+        extended.push(0);
+        [
+            signature.payload()[..signature.payload().len() - 1].to_vec(),
+            extended,
+        ]
+    }
+
+    fn pull_queue_config(
+        max_batch_segments: usize,
+        max_batch_bytes: u64,
+        max_in_flight_batches: usize,
+        hedge_after: Duration,
+        max_backlog_segments: usize,
+    ) -> TaikaiPullQueueConfig {
+        TaikaiPullQueueConfig {
+            max_batch_segments,
+            max_batch_bytes,
+            max_in_flight_batches,
+            hedge_after,
+            max_backlog_segments,
+        }
+    }
+
+    fn pull_queue(
+        config: TaikaiPullQueueConfig,
+        qos: QosConfig,
+        shards: Vec<TaikaiShardId>,
+    ) -> TaikaiPullQueue {
+        TaikaiPullQueue::new(
+            config,
+            qos,
+            TaikaiShardRing::new(shards),
+            ReliabilityConfig::default(),
+        )
+    }
+
+    fn uniform_qos(rate_bps: u64) -> QosConfig {
+        QosConfig {
+            priority_rate_bps: rate_bps,
+            standard_rate_bps: rate_bps,
+            bulk_rate_bps: rate_bps,
+            burst_multiplier: 1,
+        }
+    }
+
+    fn pull_request(
+        sequence: u64,
+        payload_len: usize,
+        qos: QosClass,
+        size_bytes: u64,
+    ) -> TaikaiPullRequest {
+        TaikaiPullRequest::new(
+            dummy_segment(sequence, payload_len, qos).key(),
+            qos,
+            size_bytes,
+            None,
+        )
+    }
+
+    fn request_for_key(key: &SegmentKey, qos: QosClass, size_bytes: u64) -> TaikaiPullRequest {
+        TaikaiPullRequest::new(key.clone(), qos, size_bytes, None)
+    }
+
+    fn envelope_request(sequence: u64, qos: QosClass, size_bytes: u64) -> TaikaiPullRequest {
+        TaikaiPullRequest::new(
+            SegmentKey::from_envelope(&sample_envelope(sequence)),
+            qos,
+            size_bytes,
+            None,
+        )
+    }
+
+    fn enqueue_request(
+        queue: &mut TaikaiPullQueue,
+        sequence: u64,
+        payload_len: usize,
+        qos: QosClass,
+        size_bytes: u64,
+        expectation: &str,
+    ) {
+        queue
+            .enqueue(pull_request(sequence, payload_len, qos, size_bytes))
+            .expect(expectation);
+    }
+
+    fn enqueue_priority_at(
+        queue: &mut TaikaiPullQueue,
+        sequence: u64,
+        payload_len: usize,
+        size_bytes: u64,
+        now: Instant,
+        expectation: &str,
+    ) {
+        queue
+            .enqueue_at(
+                pull_request(sequence, payload_len, QosClass::Priority, size_bytes),
+                now,
+            )
+            .expect(expectation);
+    }
+
+    fn cache_metric_snapshot(metrics: &Metrics) -> [u64; 6] {
+        [
+            metrics
+                .sorafs_taikai_cache_query_total
+                .with_label_values(&["hit", "warm"])
+                .get(),
+            metrics
+                .sorafs_taikai_cache_query_total
+                .with_label_values(&["miss", "none"])
+                .get(),
+            metrics
+                .sorafs_taikai_cache_insert_total
+                .with_label_values(&["hot"])
+                .get(),
+            metrics
+                .sorafs_taikai_cache_evictions_total
+                .with_label_values(&["hot", "capacity"])
+                .get(),
+            metrics
+                .sorafs_taikai_cache_promotions_total
+                .with_label_values(&["warm", "hot"])
+                .get(),
+            metrics
+                .sorafs_taikai_qos_denied_total
+                .with_label_values(&["priority"])
+                .get(),
+        ]
+    }
+
     #[test]
     fn cache_admission_fixture_keypair_uses_checked_seed_derivation() {
         let key_pair = cache_admission_fixture_keypair();
@@ -2632,13 +2806,7 @@ mod tests {
             .verify(expires)
             .expect_err("admission envelope must fail closed at exact expiry");
 
-        assert!(matches!(
-            error,
-            CacheAdmissionError::Expired {
-                now_unix_ms,
-                expires_unix_ms,
-            } if now_unix_ms == expires && expires_unix_ms == expires
-        ));
+        assert_exact_expiry(error, expires);
     }
 
     #[test]
@@ -2652,13 +2820,7 @@ mod tests {
             .verify(expires)
             .expect_err("admission gossip must fail closed at exact expiry");
 
-        assert!(matches!(
-            error,
-            CacheAdmissionError::Expired {
-                now_unix_ms,
-                expires_unix_ms,
-            } if now_unix_ms == expires && expires_unix_ms == expires
-        ));
+        assert_exact_expiry(error, expires);
     }
 
     #[test]
@@ -2680,15 +2842,10 @@ mod tests {
                 signature_with_malformed_ed25519_r(&signature, &replacement_r),
             );
 
-            assert!(
-                matches!(
-                    envelope
-                        .verify(issued_ms)
-                        .expect_err("malformed envelope signature R must fail admission"),
-                    CacheAdmissionError::InvalidSignature
-                ),
-                "{label} envelope signature R must fail admission"
-            );
+            let error = envelope
+                .verify(issued_ms)
+                .expect_err("malformed envelope signature R must fail admission");
+            assert_invalid_signature(error, label, InvalidSignatureContext::EnvelopeEd25519R);
         }
     }
 
@@ -2707,30 +2864,20 @@ mod tests {
             .expect("valid ML-DSA envelope verifies before mutation");
         let (body, signer, signature) = envelope.into_parts();
 
-        let mut extended = signature.payload().to_vec();
-        extended.push(0);
-        for (label, payload) in [
-            (
-                "truncated",
-                signature.payload()[..signature.payload().len() - 1].to_vec(),
-            ),
-            ("extended", extended),
-        ] {
+        for (label, payload) in ["truncated", "extended"]
+            .into_iter()
+            .zip(malformed_signature_lengths(&signature))
+        {
             let envelope = CacheAdmissionEnvelope::from_parts(
                 body.clone(),
                 signer.clone(),
                 Signature::from_bytes(&payload),
             );
 
-            assert!(
-                matches!(
-                    envelope.verify(issued_ms).expect_err(
-                        "malformed ML-DSA envelope signature length must fail admission"
-                    ),
-                    CacheAdmissionError::InvalidSignature
-                ),
-                "{label} envelope ML-DSA signature length must fail admission"
-            );
+            let error = envelope
+                .verify(issued_ms)
+                .expect_err("malformed ML-DSA envelope signature length must fail admission");
+            assert_invalid_signature(error, label, InvalidSignatureContext::EnvelopeMlDsaLength);
         }
     }
 
@@ -2750,15 +2897,10 @@ mod tests {
                 signature_with_malformed_ed25519_r(&signature, &replacement_r),
             );
 
-            assert!(
-                matches!(
-                    gossip
-                        .verify(issued_ms)
-                        .expect_err("malformed gossip signature R must fail admission"),
-                    CacheAdmissionError::InvalidSignature
-                ),
-                "{label} gossip signature R must fail admission"
-            );
+            let error = gossip
+                .verify(issued_ms)
+                .expect_err("malformed gossip signature R must fail admission");
+            assert_invalid_signature(error, label, InvalidSignatureContext::GossipEd25519R);
         }
     }
 
@@ -2774,30 +2916,20 @@ mod tests {
             .expect("valid ML-DSA gossip verifies before mutation");
         let (body, signer, signature) = gossip.into_parts();
 
-        let mut extended = signature.payload().to_vec();
-        extended.push(0);
-        for (label, payload) in [
-            (
-                "truncated",
-                signature.payload()[..signature.payload().len() - 1].to_vec(),
-            ),
-            ("extended", extended),
-        ] {
+        for (label, payload) in ["truncated", "extended"]
+            .into_iter()
+            .zip(malformed_signature_lengths(&signature))
+        {
             let gossip = CacheAdmissionGossip::from_parts(
                 body.clone(),
                 signer.clone(),
                 Signature::from_bytes(&payload),
             );
 
-            assert!(
-                matches!(
-                    gossip
-                        .verify(issued_ms)
-                        .expect_err("malformed ML-DSA gossip signature length must fail admission"),
-                    CacheAdmissionError::InvalidSignature
-                ),
-                "{label} gossip ML-DSA signature length must fail admission"
-            );
+            let error = gossip
+                .verify(issued_ms)
+                .expect_err("malformed ML-DSA gossip signature length must fail admission");
+            assert_invalid_signature(error, label, InvalidSignatureContext::GossipMlDsaLength);
         }
     }
 
@@ -3006,30 +3138,7 @@ mod tests {
     #[test]
     fn taikai_cache_records_metrics() {
         let metrics = global_or_default();
-        let hit_before = metrics
-            .sorafs_taikai_cache_query_total
-            .with_label_values(&["hit", "warm"])
-            .get();
-        let miss_before = metrics
-            .sorafs_taikai_cache_query_total
-            .with_label_values(&["miss", "none"])
-            .get();
-        let insert_hot_before = metrics
-            .sorafs_taikai_cache_insert_total
-            .with_label_values(&["hot"])
-            .get();
-        let eviction_before = metrics
-            .sorafs_taikai_cache_evictions_total
-            .with_label_values(&["hot", "capacity"])
-            .get();
-        let promotion_before = metrics
-            .sorafs_taikai_cache_promotions_total
-            .with_label_values(&["warm", "hot"])
-            .get();
-        let qos_before = metrics
-            .sorafs_taikai_qos_denied_total
-            .with_label_values(&["priority"])
-            .get();
+        let before = cache_metric_snapshot(&metrics);
 
         let mut cache = TaikaiCache::new(TaikaiCacheConfig {
             hot_capacity_bytes: 512,
@@ -3070,48 +3179,13 @@ mod tests {
             .try_acquire_qos(QosClass::Priority, 10_000, base)
             .expect_err("rate limit enforced");
 
-        assert!(
-            metrics
-                .sorafs_taikai_cache_query_total
-                .with_label_values(&["hit", "warm"])
-                .get()
-                > hit_before
-        );
-        assert!(
-            metrics
-                .sorafs_taikai_cache_query_total
-                .with_label_values(&["miss", "none"])
-                .get()
-                > miss_before
-        );
-        assert!(
-            metrics
-                .sorafs_taikai_cache_insert_total
-                .with_label_values(&["hot"])
-                .get()
-                > insert_hot_before
-        );
-        assert!(
-            metrics
-                .sorafs_taikai_cache_evictions_total
-                .with_label_values(&["hot", "capacity"])
-                .get()
-                > eviction_before
-        );
-        assert!(
-            metrics
-                .sorafs_taikai_cache_promotions_total
-                .with_label_values(&["warm", "hot"])
-                .get()
-                > promotion_before
-        );
-        assert!(
-            metrics
-                .sorafs_taikai_qos_denied_total
-                .with_label_values(&["priority"])
-                .get()
-                > qos_before
-        );
+        let after = cache_metric_snapshot(&metrics);
+        assert!(after[0] > before[0]);
+        assert!(after[1] > before[1]);
+        assert!(after[2] > before[2]);
+        assert!(after[3] > before[3]);
+        assert!(after[4] > before[4]);
+        assert!(after[5] > before[5]);
     }
 
     #[test]
@@ -3179,42 +3253,14 @@ mod tests {
 
     #[test]
     fn taikai_pull_queue_coalesces_batches() {
-        let mut queue = TaikaiPullQueue::new(
-            TaikaiPullQueueConfig {
-                max_batch_segments: 2,
-                max_batch_bytes: 1_024,
-                max_in_flight_batches: 2,
-                hedge_after: Duration::from_millis(50),
-                max_backlog_segments: 8,
-            },
+        let mut queue = pull_queue(
+            pull_queue_config(2, 1_024, 2, Duration::from_millis(50), 8),
             QosConfig::balanced(),
-            TaikaiShardRing::new(vec![TaikaiShardId(1)]),
-            ReliabilityConfig::default(),
+            vec![TaikaiShardId(1)],
         );
-        queue
-            .enqueue(TaikaiPullRequest::new(
-                dummy_segment(200, 128, QosClass::Priority).key(),
-                QosClass::Priority,
-                256,
-                None,
-            ))
-            .expect("enqueue");
-        queue
-            .enqueue(TaikaiPullRequest::new(
-                dummy_segment(201, 128, QosClass::Standard).key(),
-                QosClass::Standard,
-                256,
-                None,
-            ))
-            .expect("enqueue");
-        queue
-            .enqueue(TaikaiPullRequest::new(
-                dummy_segment(202, 128, QosClass::Bulk).key(),
-                QosClass::Bulk,
-                256,
-                None,
-            ))
-            .expect("enqueue");
+        enqueue_request(&mut queue, 200, 128, QosClass::Priority, 256, "enqueue");
+        enqueue_request(&mut queue, 201, 128, QosClass::Standard, 256, "enqueue");
+        enqueue_request(&mut queue, 202, 128, QosClass::Bulk, 256, "enqueue");
         let now = Instant::now();
         let first = queue.issue_ready_batch(now).expect("first batch");
         assert_eq!(first.segments.len(), 2);
@@ -3227,58 +3273,25 @@ mod tests {
 
     #[test]
     fn taikai_pull_queue_enforces_backpressure() {
-        let mut queue = TaikaiPullQueue::new(
-            TaikaiPullQueueConfig {
-                max_batch_segments: 1,
-                max_batch_bytes: 256,
-                max_in_flight_batches: 1,
-                hedge_after: Duration::from_millis(20),
-                max_backlog_segments: 2,
-            },
+        let mut queue = pull_queue(
+            pull_queue_config(1, 256, 1, Duration::from_millis(20), 2),
             QosConfig::balanced(),
-            TaikaiShardRing::new(Vec::new()),
-            ReliabilityConfig::default(),
+            Vec::new(),
         );
-        queue
-            .enqueue(TaikaiPullRequest::new(
-                dummy_segment(300, 64, QosClass::Priority).key(),
-                QosClass::Priority,
-                128,
-                None,
-            ))
-            .expect("enqueue");
-        queue
-            .enqueue(TaikaiPullRequest::new(
-                dummy_segment(301, 64, QosClass::Priority).key(),
-                QosClass::Priority,
-                128,
-                None,
-            ))
-            .expect("enqueue");
+        enqueue_request(&mut queue, 300, 64, QosClass::Priority, 128, "enqueue");
+        enqueue_request(&mut queue, 301, 64, QosClass::Priority, 128, "enqueue");
         let err = queue
-            .enqueue(TaikaiPullRequest::new(
-                dummy_segment(302, 64, QosClass::Priority).key(),
-                QosClass::Priority,
-                128,
-                None,
-            ))
+            .enqueue(pull_request(302, 64, QosClass::Priority, 128))
             .expect_err("backpressure");
         assert!(matches!(err, TaikaiQueueError::Backpressure { .. }));
     }
 
     #[test]
     fn taikai_pull_queue_issues_batches_without_rate_limits() {
-        let mut queue = TaikaiPullQueue::new(
-            TaikaiPullQueueConfig {
-                max_batch_segments: 1,
-                max_batch_bytes: 1_024,
-                max_in_flight_batches: 2,
-                hedge_after: Duration::from_millis(20),
-                max_backlog_segments: 4,
-            },
+        let mut queue = pull_queue(
+            pull_queue_config(1, 1_024, 2, Duration::from_millis(20), 4),
             QosConfig::balanced(),
-            TaikaiShardRing::new(vec![TaikaiShardId(9)]),
-            ReliabilityConfig::default(),
+            vec![TaikaiShardId(9)],
         );
         let metrics = global_or_default();
         let issued_before = metrics
@@ -3287,28 +3300,8 @@ mod tests {
             .get();
 
         let now = Instant::now();
-        queue
-            .enqueue_at(
-                TaikaiPullRequest::new(
-                    dummy_segment(600, 128, QosClass::Priority).key(),
-                    QosClass::Priority,
-                    400,
-                    None,
-                ),
-                now,
-            )
-            .expect("enqueue first");
-        queue
-            .enqueue_at(
-                TaikaiPullRequest::new(
-                    dummy_segment(601, 128, QosClass::Priority).key(),
-                    QosClass::Priority,
-                    400,
-                    None,
-                ),
-                now,
-            )
-            .expect("enqueue second");
+        enqueue_priority_at(&mut queue, 600, 128, 400, now, "enqueue first");
+        enqueue_priority_at(&mut queue, 601, 128, 400, now, "enqueue second");
 
         let first = queue.issue_ready_batch(now).expect("first batch");
         assert_eq!(first.segments.len(), 1);
@@ -3328,46 +3321,14 @@ mod tests {
 
     #[test]
     fn taikai_pull_queue_shapes_batches_and_requeues() {
-        let mut queue = TaikaiPullQueue::new(
-            TaikaiPullQueueConfig {
-                max_batch_segments: 1,
-                max_batch_bytes: 512,
-                max_in_flight_batches: 2,
-                hedge_after: Duration::from_millis(20),
-                max_backlog_segments: 4,
-            },
-            QosConfig {
-                priority_rate_bps: 256,
-                standard_rate_bps: 256,
-                bulk_rate_bps: 256,
-                burst_multiplier: 1,
-            },
-            TaikaiShardRing::new(vec![TaikaiShardId(9)]),
-            ReliabilityConfig::default(),
+        let mut queue = pull_queue(
+            pull_queue_config(1, 512, 2, Duration::from_millis(20), 4),
+            uniform_qos(256),
+            vec![TaikaiShardId(9)],
         );
         let now = Instant::now();
-        queue
-            .enqueue_at(
-                TaikaiPullRequest::new(
-                    dummy_segment(610, 128, QosClass::Priority).key(),
-                    QosClass::Priority,
-                    256,
-                    None,
-                ),
-                now,
-            )
-            .expect("enqueue first");
-        queue
-            .enqueue_at(
-                TaikaiPullRequest::new(
-                    dummy_segment(611, 128, QosClass::Priority).key(),
-                    QosClass::Priority,
-                    256,
-                    None,
-                ),
-                now,
-            )
-            .expect("enqueue second");
+        enqueue_priority_at(&mut queue, 610, 128, 256, now, "enqueue first");
+        enqueue_priority_at(&mut queue, 611, 128, 256, now, "enqueue second");
 
         let first = queue.issue_ready_batch(now).expect("first batch");
         assert_eq!(first.segments.len(), 1);
@@ -3387,26 +3348,12 @@ mod tests {
 
     #[test]
     fn taikai_pull_queue_hedges_after_timeout() {
-        let mut queue = TaikaiPullQueue::new(
-            TaikaiPullQueueConfig {
-                max_batch_segments: 1,
-                max_batch_bytes: 256,
-                max_in_flight_batches: 1,
-                hedge_after: Duration::from_millis(5),
-                max_backlog_segments: 4,
-            },
+        let mut queue = pull_queue(
+            pull_queue_config(1, 256, 1, Duration::from_millis(5), 4),
             QosConfig::balanced(),
-            TaikaiShardRing::new(Vec::new()),
-            ReliabilityConfig::default(),
+            Vec::new(),
         );
-        queue
-            .enqueue(TaikaiPullRequest::new(
-                dummy_segment(400, 64, QosClass::Standard).key(),
-                QosClass::Standard,
-                128,
-                None,
-            ))
-            .expect("enqueue");
+        enqueue_request(&mut queue, 400, 64, QosClass::Standard, 128, "enqueue");
         let now = Instant::now();
         let batch = queue.issue_ready_batch(now).expect("batch");
         assert!(!batch.hedged);
@@ -3426,35 +3373,13 @@ mod tests {
 
     #[test]
     fn taikai_pull_queue_hedging_respects_shaper_budget() {
-        let mut queue = TaikaiPullQueue::new(
-            TaikaiPullQueueConfig {
-                max_batch_segments: 1,
-                max_batch_bytes: 512,
-                max_in_flight_batches: 1,
-                hedge_after: Duration::from_millis(1),
-                max_backlog_segments: 2,
-            },
-            QosConfig {
-                priority_rate_bps: 256,
-                standard_rate_bps: 256,
-                bulk_rate_bps: 256,
-                burst_multiplier: 1,
-            },
-            TaikaiShardRing::new(vec![TaikaiShardId(5)]),
-            ReliabilityConfig::default(),
+        let mut queue = pull_queue(
+            pull_queue_config(1, 512, 1, Duration::from_millis(1), 2),
+            uniform_qos(256),
+            vec![TaikaiShardId(5)],
         );
         let now = Instant::now();
-        queue
-            .enqueue_at(
-                TaikaiPullRequest::new(
-                    dummy_segment(620, 128, QosClass::Priority).key(),
-                    QosClass::Priority,
-                    256,
-                    None,
-                ),
-                now,
-            )
-            .expect("enqueue");
+        enqueue_priority_at(&mut queue, 620, 128, 256, now, "enqueue");
 
         let _ = queue.issue_ready_batch(now).expect("batch issued");
 
@@ -3495,24 +3420,13 @@ mod tests {
     #[test]
     fn taikai_pull_queue_handles_overflowing_circuit_open_duration() {
         let mut queue = TaikaiPullQueue::new(
-            TaikaiPullQueueConfig {
-                max_batch_segments: 1,
-                max_batch_bytes: 512,
-                max_in_flight_batches: 2,
-                hedge_after: Duration::from_millis(1),
-                max_backlog_segments: 4,
-            },
+            pull_queue_config(1, 512, 2, Duration::from_millis(1), 4),
             QosConfig::balanced(),
             TaikaiShardRing::new(vec![TaikaiShardId(1), TaikaiShardId(2)]),
             ReliabilityConfig::new(1, Duration::from_secs(u64::MAX)),
         );
         let now = Instant::now();
-        let request = TaikaiPullRequest::new(
-            SegmentKey::from_envelope(&sample_envelope(6_500)),
-            QosClass::Priority,
-            128,
-            None,
-        );
+        let request = envelope_request(6_500, QosClass::Priority, 128);
 
         queue.enqueue_at(request.clone(), now).expect("enqueue");
         let first = queue.issue_ready_batch(now).expect("first batch");
@@ -3535,19 +3449,13 @@ mod tests {
         let metrics = global_or_default();
         set_taikai_shard_open(TaikaiShardId(1), false);
         set_taikai_shard_open(TaikaiShardId(2), false);
-        let mut queue = TaikaiPullQueue::new(
+        let mut queue = pull_queue(
             TaikaiPullQueueConfig::default(),
             QosConfig::balanced(),
-            TaikaiShardRing::new(vec![TaikaiShardId(1), TaikaiShardId(2)]),
-            ReliabilityConfig::default(),
+            vec![TaikaiShardId(1), TaikaiShardId(2)],
         );
         let now = Instant::now();
-        let request = TaikaiPullRequest::new(
-            SegmentKey::from_envelope(&sample_envelope(888)),
-            QosClass::Priority,
-            512,
-            None,
-        );
+        let request = envelope_request(888, QosClass::Priority, 512);
 
         let mut preferred = None;
         for _ in 0..ReliabilityConfig::default().failures_to_trip {
@@ -3582,12 +3490,7 @@ mod tests {
     fn taikai_cache_handle_exposes_queue_api() {
         let handle = TaikaiCacheHandle::from_config(TaikaiCacheConfig::default());
         handle.configure_shards(vec![TaikaiShardId(7)]);
-        let request = TaikaiPullRequest::new(
-            SegmentKey::from_envelope(&sample_envelope(777)),
-            QosClass::Priority,
-            768,
-            None,
-        );
+        let request = envelope_request(777, QosClass::Priority, 768);
         handle.enqueue_pull(request).expect("enqueue succeeds");
 
         let now = Instant::now();
@@ -3622,22 +3525,11 @@ mod tests {
         let handle = TaikaiCacheHandle::from_config(TaikaiCacheConfig::default());
         let limit = 256;
         for seq in 0..limit {
-            let envelope = sample_envelope(seq as u64);
-            let request = TaikaiPullRequest::new(
-                SegmentKey::from_envelope(&envelope),
-                QosClass::Bulk,
-                64,
-                None,
-            );
+            let request = envelope_request(seq as u64, QosClass::Bulk, 64);
             handle.enqueue_pull(request).expect("within backlog");
         }
         let err = handle
-            .enqueue_pull(TaikaiPullRequest::new(
-                SegmentKey::from_envelope(&sample_envelope(9_999)),
-                QosClass::Bulk,
-                64,
-                None,
-            ))
+            .enqueue_pull(envelope_request(9_999, QosClass::Bulk, 64))
             .expect_err("backpressure triggered");
         assert!(matches!(err, TaikaiQueueError::Backpressure { .. }));
     }
@@ -3659,12 +3551,7 @@ mod tests {
         );
         assert_eq!(tracker.active_shards(), vec![TaikaiShardId(7)]);
 
-        let request = TaikaiPullRequest::new(
-            SegmentKey::from_envelope(&sample_envelope(900)),
-            QosClass::Priority,
-            128,
-            None,
-        );
+        let request = envelope_request(900, QosClass::Priority, 128);
         handle.enqueue_pull(request).expect("enqueue");
         let now = Instant::now();
         let batch = handle
@@ -3680,12 +3567,7 @@ mod tests {
         assert!(tracker.evict_expired(expire_at));
         assert!(tracker.active_shards().is_empty());
 
-        let request = TaikaiPullRequest::new(
-            SegmentKey::from_envelope(&sample_envelope(901)),
-            QosClass::Priority,
-            64,
-            None,
-        );
+        let request = envelope_request(901, QosClass::Priority, 64);
         handle.enqueue_pull(request).expect("enqueue second");
         let batch = handle
             .issue_ready_batch_at(now)
@@ -3747,22 +3629,10 @@ mod tests {
 
     #[test]
     fn taikai_pull_queue_issue_specific_respects_shaper() {
-        let mut queue = TaikaiPullQueue::new(
-            TaikaiPullQueueConfig {
-                max_batch_segments: 1,
-                max_batch_bytes: 512,
-                max_in_flight_batches: 2,
-                hedge_after: Duration::from_millis(10),
-                max_backlog_segments: 4,
-            },
-            QosConfig {
-                priority_rate_bps: 256,
-                standard_rate_bps: 256,
-                bulk_rate_bps: 256,
-                burst_multiplier: 1,
-            },
-            TaikaiShardRing::new(vec![TaikaiShardId(6)]),
-            ReliabilityConfig::default(),
+        let mut queue = pull_queue(
+            pull_queue_config(1, 512, 2, Duration::from_millis(10), 4),
+            uniform_qos(256),
+            vec![TaikaiShardId(6)],
         );
         let first = dummy_segment(630, 64, QosClass::Priority);
         let second = dummy_segment(631, 64, QosClass::Priority);
@@ -3771,16 +3641,10 @@ mod tests {
         let now = Instant::now();
 
         queue
-            .enqueue_at(
-                TaikaiPullRequest::new(first_key.clone(), QosClass::Priority, 256, None),
-                now,
-            )
+            .enqueue_at(request_for_key(&first_key, QosClass::Priority, 256), now)
             .expect("enqueue first");
         queue
-            .enqueue_at(
-                TaikaiPullRequest::new(second_key.clone(), QosClass::Priority, 256, None),
-                now,
-            )
+            .enqueue_at(request_for_key(&second_key, QosClass::Priority, 256), now)
             .expect("enqueue second");
 
         let _ = queue.issue_ready_batch(now).expect("first batch issued");
@@ -3798,31 +3662,20 @@ mod tests {
 
     #[test]
     fn taikai_pull_queue_issue_specific_removes_target() {
-        let mut queue = TaikaiPullQueue::new(
+        let mut queue = pull_queue(
             TaikaiPullQueueConfig::default(),
             QosConfig::balanced(),
-            TaikaiShardRing::new(vec![TaikaiShardId(3)]),
-            ReliabilityConfig::default(),
+            vec![TaikaiShardId(3)],
         );
         let first = dummy_segment(500, 64, QosClass::Priority);
         let second = dummy_segment(501, 64, QosClass::Priority);
         let first_key = first.key();
         let second_key = second.key();
         queue
-            .enqueue(TaikaiPullRequest::new(
-                first_key.clone(),
-                QosClass::Priority,
-                64,
-                None,
-            ))
+            .enqueue(request_for_key(&first_key, QosClass::Priority, 64))
             .expect("enqueue first");
         queue
-            .enqueue(TaikaiPullRequest::new(
-                second_key.clone(),
-                QosClass::Priority,
-                64,
-                None,
-            ))
+            .enqueue(request_for_key(&second_key, QosClass::Priority, 64))
             .expect("enqueue second");
         let batch = queue
             .issue_specific(&second_key, Instant::now())
@@ -3836,20 +3689,14 @@ mod tests {
 
     #[test]
     fn taikai_pull_queue_cancel_pending_drops_request() {
-        let mut queue = TaikaiPullQueue::new(
+        let mut queue = pull_queue(
             TaikaiPullQueueConfig::default(),
             QosConfig::balanced(),
-            TaikaiShardRing::new(Vec::new()),
-            ReliabilityConfig::default(),
+            Vec::new(),
         );
         let key = dummy_segment(777, 32, QosClass::Standard).key();
         queue
-            .enqueue(TaikaiPullRequest::new(
-                key.clone(),
-                QosClass::Standard,
-                32,
-                None,
-            ))
+            .enqueue(request_for_key(&key, QosClass::Standard, 32))
             .expect("enqueue");
         assert!(queue.cancel_pending(&key));
         assert_eq!(queue.stats().pending_segments, 0);

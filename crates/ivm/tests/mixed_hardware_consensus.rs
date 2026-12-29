@@ -1,8 +1,8 @@
 //! Consensus surface must remain stable across mixed hardware configurations.
 
-use ivm::{ExecutionProof, IVM, encoding, instruction, runtime};
-mod common;
+use crate::common;
 use common::assemble_with_mode;
+use ivm::{ExecutionProof, IVM, encoding, instruction, runtime};
 
 #[derive(Debug, PartialEq, Eq)]
 struct RunOutcome {

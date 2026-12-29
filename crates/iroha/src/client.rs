@@ -4132,6 +4132,51 @@ fn validate_account_onboarding_token(token: &str) -> Result<&str> {
     Ok(token)
 }
 
+#[derive(Clone, Copy)]
+enum OptionalQueryParam<'a> {
+    Text(&'static str, Option<&'a str>),
+    U32(&'static str, Option<u32>),
+    U64(&'static str, Option<u64>),
+    True(&'static str, Option<bool>),
+}
+
+fn apply_request_query(
+    mut request: DefaultRequestBuilder,
+    params: &[OptionalQueryParam<'_>],
+) -> DefaultRequestBuilder {
+    for param in params {
+        request = match *param {
+            OptionalQueryParam::Text(name, Some(value)) => request.param(name, value),
+            OptionalQueryParam::U32(name, Some(value)) => request.param(name, &value),
+            OptionalQueryParam::U64(name, Some(value)) => request.param(name, &value),
+            OptionalQueryParam::True(name, Some(true)) => request.param(name, "true"),
+            _ => request,
+        };
+    }
+    request
+}
+
+fn append_url_query(url: &mut Url, params: &[OptionalQueryParam<'_>]) {
+    let mut query = url.query_pairs_mut();
+    for param in params {
+        match *param {
+            OptionalQueryParam::Text(name, Some(value)) => {
+                query.append_pair(name, value);
+            }
+            OptionalQueryParam::U32(name, Some(value)) => {
+                query.append_pair(name, &value.to_string());
+            }
+            OptionalQueryParam::U64(name, Some(value)) => {
+                query.append_pair(name, &value.to_string());
+            }
+            OptionalQueryParam::True(name, Some(true)) => {
+                query.append_pair(name, "true");
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Filters for `/v1/zk/prover/reports` listing/counting/deletion endpoints.
 #[derive(Debug, Default, Clone)]
 pub struct ZkProverReportsFilter<'a> {
@@ -4178,50 +4223,26 @@ pub struct ZkVkTransactionDraft {
 }
 
 impl ZkProverReportsFilter<'_> {
-    fn apply(&self, mut req: DefaultRequestBuilder) -> DefaultRequestBuilder {
-        if let Some(true) = self.ok_only {
-            req = req.param("ok_only", &"true");
-        }
-        if let Some(true) = self.failed_only {
-            req = req.param("failed_only", &"true");
-        }
-        if let Some(true) = self.errors_only {
-            req = req.param("errors_only", &"true");
-        }
-        if let Some(v) = self.id {
-            req = req.param("id", &v);
-        }
-        if let Some(v) = self.content_type {
-            req = req.param("content_type", &v);
-        }
-        if let Some(v) = self.has_tag {
-            req = req.param("has_tag", &v);
-        }
-        if let Some(v) = self.limit {
-            req = req.param("limit", &v);
-        }
-        if let Some(v) = self.since_ms {
-            req = req.param("since_ms", &v);
-        }
-        if let Some(v) = self.before_ms {
-            req = req.param("before_ms", &v);
-        }
-        if let Some(true) = self.ids_only {
-            req = req.param("ids_only", &"true");
-        }
-        if let Some(v) = self.order {
-            req = req.param("order", &v);
-        }
-        if let Some(v) = self.offset {
-            req = req.param("offset", &v);
-        }
-        if let Some(true) = self.latest {
-            req = req.param("latest", &"true");
-        }
-        if let Some(true) = self.messages_only {
-            req = req.param("messages_only", &"true");
-        }
-        req
+    fn apply(&self, req: DefaultRequestBuilder) -> DefaultRequestBuilder {
+        apply_request_query(
+            req,
+            &[
+                OptionalQueryParam::True("ok_only", self.ok_only),
+                OptionalQueryParam::True("failed_only", self.failed_only),
+                OptionalQueryParam::True("errors_only", self.errors_only),
+                OptionalQueryParam::Text("id", self.id),
+                OptionalQueryParam::Text("content_type", self.content_type),
+                OptionalQueryParam::Text("has_tag", self.has_tag),
+                OptionalQueryParam::U32("limit", self.limit),
+                OptionalQueryParam::U64("since_ms", self.since_ms),
+                OptionalQueryParam::U64("before_ms", self.before_ms),
+                OptionalQueryParam::True("ids_only", self.ids_only),
+                OptionalQueryParam::Text("order", self.order),
+                OptionalQueryParam::U32("offset", self.offset),
+                OptionalQueryParam::True("latest", self.latest),
+                OptionalQueryParam::True("messages_only", self.messages_only),
+            ],
+        )
     }
 }
 
@@ -4249,35 +4270,21 @@ pub struct ZkProofsFilter<'a> {
 }
 
 impl ZkProofsFilter<'_> {
-    fn apply(&self, mut req: DefaultRequestBuilder) -> DefaultRequestBuilder {
-        if let Some(v) = self.backend {
-            req = req.param("backend", &v);
-        }
-        if let Some(v) = self.status {
-            req = req.param("status", &v);
-        }
-        if let Some(v) = self.has_tag {
-            req = req.param("has_tag", &v);
-        }
-        if let Some(v) = self.verified_from_height {
-            req = req.param("verified_from_height", &v);
-        }
-        if let Some(v) = self.verified_until_height {
-            req = req.param("verified_until_height", &v);
-        }
-        if let Some(v) = self.limit {
-            req = req.param("limit", &v);
-        }
-        if let Some(v) = self.offset {
-            req = req.param("offset", &v);
-        }
-        if let Some(v) = self.order {
-            req = req.param("order", &v);
-        }
-        if let Some(true) = self.ids_only {
-            req = req.param("ids_only", &"true");
-        }
-        req
+    fn apply(&self, req: DefaultRequestBuilder) -> DefaultRequestBuilder {
+        apply_request_query(
+            req,
+            &[
+                OptionalQueryParam::Text("backend", self.backend),
+                OptionalQueryParam::Text("status", self.status),
+                OptionalQueryParam::Text("has_tag", self.has_tag),
+                OptionalQueryParam::U64("verified_from_height", self.verified_from_height),
+                OptionalQueryParam::U64("verified_until_height", self.verified_until_height),
+                OptionalQueryParam::U32("limit", self.limit),
+                OptionalQueryParam::U32("offset", self.offset),
+                OptionalQueryParam::Text("order", self.order),
+                OptionalQueryParam::True("ids_only", self.ids_only),
+            ],
+        )
     }
 }
 
@@ -5001,17 +5008,15 @@ pub struct SorafsPinListFilter<'a> {
 }
 
 impl SorafsPinListFilter<'_> {
-    fn apply(&self, mut req: DefaultRequestBuilder) -> DefaultRequestBuilder {
-        if let Some(limit) = self.limit {
-            req = req.param("limit", &limit);
-        }
-        if let Some(offset) = self.offset {
-            req = req.param("offset", &offset);
-        }
-        if let Some(status) = self.status {
-            req = req.param("status", &status);
-        }
-        req
+    fn apply(&self, req: DefaultRequestBuilder) -> DefaultRequestBuilder {
+        apply_request_query(
+            req,
+            &[
+                OptionalQueryParam::U32("limit", self.limit),
+                OptionalQueryParam::U32("offset", self.offset),
+                OptionalQueryParam::Text("status", self.status),
+            ],
+        )
     }
 }
 
@@ -5029,20 +5034,16 @@ pub struct SorafsAliasListFilter<'a> {
 }
 
 impl SorafsAliasListFilter<'_> {
-    fn apply(&self, mut req: DefaultRequestBuilder) -> DefaultRequestBuilder {
-        if let Some(limit) = self.limit {
-            req = req.param("limit", &limit);
-        }
-        if let Some(offset) = self.offset {
-            req = req.param("offset", &offset);
-        }
-        if let Some(namespace) = self.namespace {
-            req = req.param("namespace", &namespace);
-        }
-        if let Some(digest) = self.manifest_digest {
-            req = req.param("manifest_digest", &digest);
-        }
-        req
+    fn apply(&self, req: DefaultRequestBuilder) -> DefaultRequestBuilder {
+        apply_request_query(
+            req,
+            &[
+                OptionalQueryParam::U32("limit", self.limit),
+                OptionalQueryParam::U32("offset", self.offset),
+                OptionalQueryParam::Text("namespace", self.namespace),
+                OptionalQueryParam::Text("manifest_digest", self.manifest_digest),
+            ],
+        )
     }
 }
 
@@ -5060,20 +5061,16 @@ pub struct SorafsReplicationListFilter<'a> {
 }
 
 impl SorafsReplicationListFilter<'_> {
-    fn apply(&self, mut req: DefaultRequestBuilder) -> DefaultRequestBuilder {
-        if let Some(limit) = self.limit {
-            req = req.param("limit", &limit);
-        }
-        if let Some(offset) = self.offset {
-            req = req.param("offset", &offset);
-        }
-        if let Some(status) = self.status {
-            req = req.param("status", &status);
-        }
-        if let Some(digest) = self.manifest_digest {
-            req = req.param("manifest_digest", &digest);
-        }
-        req
+    fn apply(&self, req: DefaultRequestBuilder) -> DefaultRequestBuilder {
+        apply_request_query(
+            req,
+            &[
+                OptionalQueryParam::U32("limit", self.limit),
+                OptionalQueryParam::U32("offset", self.offset),
+                OptionalQueryParam::Text("status", self.status),
+                OptionalQueryParam::Text("manifest_digest", self.manifest_digest),
+            ],
+        )
     }
 }
 
@@ -5087,14 +5084,20 @@ pub struct SorafsRepairFinalizedAnchor<'a> {
 }
 
 impl SorafsRepairFinalizedAnchor<'_> {
-    fn apply(&self, mut req: DefaultRequestBuilder) -> DefaultRequestBuilder {
-        if let Some(height) = self.expected_finalized_height {
-            req = req.param("expected_finalized_height", &height);
-        }
-        if let Some(block_hash) = self.expected_finalized_block_hash_hex {
-            req = req.param("expected_finalized_block_hash_hex", &block_hash);
-        }
-        req
+    fn apply(&self, req: DefaultRequestBuilder) -> DefaultRequestBuilder {
+        apply_request_query(
+            req,
+            &[
+                OptionalQueryParam::U64(
+                    "expected_finalized_height",
+                    self.expected_finalized_height,
+                ),
+                OptionalQueryParam::Text(
+                    "expected_finalized_block_hash_hex",
+                    self.expected_finalized_block_hash_hex,
+                ),
+            ],
+        )
     }
 }
 
@@ -5110,15 +5113,14 @@ pub struct SorafsRepairTasksFilter<'a> {
 }
 
 impl SorafsRepairTasksFilter<'_> {
-    fn apply(&self, mut req: DefaultRequestBuilder) -> DefaultRequestBuilder {
-        req = self.finalized.apply(req);
-        if let Some(limit) = self.limit {
-            req = req.param("limit", &limit);
-        }
-        if let Some(after) = self.after_task_id_hex {
-            req = req.param("after_task_id_hex", &after);
-        }
-        req
+    fn apply(&self, req: DefaultRequestBuilder) -> DefaultRequestBuilder {
+        apply_request_query(
+            self.finalized.apply(req),
+            &[
+                OptionalQueryParam::U32("limit", self.limit),
+                OptionalQueryParam::Text("after_task_id_hex", self.after_task_id_hex),
+            ],
+        )
     }
 }
 
@@ -5140,24 +5142,17 @@ pub struct SorafsRepairEventsFilter<'a> {
 }
 
 impl SorafsRepairEventsFilter<'_> {
-    fn apply(&self, mut req: DefaultRequestBuilder) -> DefaultRequestBuilder {
-        req = self.finalized.apply(req);
-        if let Some(limit) = self.limit {
-            req = req.param("limit", &limit);
-        }
-        if let Some(sequence) = self.after_sequence {
-            req = req.param("after_sequence", &sequence);
-        }
-        if let Some(height) = self.after_block_height {
-            req = req.param("after_block_height", &height);
-        }
-        if let Some(block_hash) = self.after_block_hash_hex {
-            req = req.param("after_block_hash_hex", &block_hash);
-        }
-        if let Some(index) = self.after_event_index {
-            req = req.param("after_event_index", &index);
-        }
-        req
+    fn apply(&self, req: DefaultRequestBuilder) -> DefaultRequestBuilder {
+        apply_request_query(
+            self.finalized.apply(req),
+            &[
+                OptionalQueryParam::U32("limit", self.limit),
+                OptionalQueryParam::U64("after_sequence", self.after_sequence),
+                OptionalQueryParam::U64("after_block_height", self.after_block_height),
+                OptionalQueryParam::Text("after_block_hash_hex", self.after_block_hash_hex),
+                OptionalQueryParam::U32("after_event_index", self.after_event_index),
+            ],
+        )
     }
 }
 
@@ -5169,11 +5164,8 @@ pub struct SorafsModerationQuarantineFilter {
 }
 
 impl SorafsModerationQuarantineFilter {
-    fn apply(self, mut req: DefaultRequestBuilder) -> DefaultRequestBuilder {
-        if let Some(limit) = self.limit {
-            req = req.param("limit", &limit);
-        }
-        req
+    fn apply(self, req: DefaultRequestBuilder) -> DefaultRequestBuilder {
+        apply_request_query(req, &[OptionalQueryParam::U32("limit", self.limit)])
     }
 }
 
@@ -5185,11 +5177,8 @@ pub struct SorafsModerationModelRegistryFilter {
 }
 
 impl SorafsModerationModelRegistryFilter {
-    fn apply(self, mut req: DefaultRequestBuilder) -> DefaultRequestBuilder {
-        if let Some(limit) = self.limit {
-            req = req.param("limit", &limit);
-        }
-        req
+    fn apply(self, req: DefaultRequestBuilder) -> DefaultRequestBuilder {
+        apply_request_query(req, &[OptionalQueryParam::U32("limit", self.limit)])
     }
 }
 
@@ -5201,11 +5190,8 @@ pub struct SorafsModerationBallotsFilter {
 }
 
 impl SorafsModerationBallotsFilter {
-    fn apply(self, mut req: DefaultRequestBuilder) -> DefaultRequestBuilder {
-        if let Some(limit) = self.limit {
-            req = req.param("limit", &limit);
-        }
-        req
+    fn apply(self, req: DefaultRequestBuilder) -> DefaultRequestBuilder {
+        apply_request_query(req, &[OptionalQueryParam::U32("limit", self.limit)])
     }
 }
 
@@ -5219,14 +5205,14 @@ pub struct SorafsModerationBallotEventsFilter {
 }
 
 impl SorafsModerationBallotEventsFilter {
-    fn apply(self, mut req: DefaultRequestBuilder) -> DefaultRequestBuilder {
-        if let Some(since) = self.since {
-            req = req.param("since", &since);
-        }
-        if let Some(limit) = self.limit {
-            req = req.param("limit", &limit);
-        }
-        req
+    fn apply(self, req: DefaultRequestBuilder) -> DefaultRequestBuilder {
+        apply_request_query(
+            req,
+            &[
+                OptionalQueryParam::U64("since", self.since),
+                OptionalQueryParam::U32("limit", self.limit),
+            ],
+        )
     }
 }
 
@@ -5238,11 +5224,8 @@ pub struct SorafsTransparencyReadbackFilter {
 }
 
 impl SorafsTransparencyReadbackFilter {
-    fn apply(self, mut req: DefaultRequestBuilder) -> DefaultRequestBuilder {
-        if let Some(limit) = self.limit {
-            req = req.param("limit", &limit);
-        }
-        req
+    fn apply(self, req: DefaultRequestBuilder) -> DefaultRequestBuilder {
+        apply_request_query(req, &[OptionalQueryParam::U32("limit", self.limit)])
     }
 }
 
@@ -5254,11 +5237,8 @@ pub struct SorafsAppealFinanceReadbackFilter {
 }
 
 impl SorafsAppealFinanceReadbackFilter {
-    fn apply(self, mut req: DefaultRequestBuilder) -> DefaultRequestBuilder {
-        if let Some(limit) = self.limit {
-            req = req.param("limit", &limit);
-        }
-        req
+    fn apply(self, req: DefaultRequestBuilder) -> DefaultRequestBuilder {
+        apply_request_query(req, &[OptionalQueryParam::U32("limit", self.limit)])
     }
 }
 
@@ -5273,14 +5253,19 @@ pub struct SorafsReserveFinalizedAnchor<'a> {
 
 impl SorafsReserveFinalizedAnchor<'_> {
     fn apply_to_url(self, url: &mut Url) {
-        if let Some(height) = self.expected_finalized_height {
-            url.query_pairs_mut()
-                .append_pair("expected_finalized_height", &height.to_string());
-        }
-        if let Some(block_hash) = self.expected_finalized_block_hash_hex {
-            url.query_pairs_mut()
-                .append_pair("expected_finalized_block_hash_hex", block_hash);
-        }
+        append_url_query(
+            url,
+            &[
+                OptionalQueryParam::U64(
+                    "expected_finalized_height",
+                    self.expected_finalized_height,
+                ),
+                OptionalQueryParam::Text(
+                    "expected_finalized_block_hash_hex",
+                    self.expected_finalized_block_hash_hex,
+                ),
+            ],
+        );
     }
 }
 
@@ -5298,14 +5283,13 @@ pub struct SorafsReserveProvidersReadbackFilter<'a> {
 impl SorafsReserveProvidersReadbackFilter<'_> {
     fn apply_to_url(self, url: &mut Url) {
         self.finalized.apply_to_url(url);
-        if let Some(limit) = self.limit {
-            url.query_pairs_mut()
-                .append_pair("limit", &limit.to_string());
-        }
-        if let Some(after) = self.after_provider_id_hex {
-            url.query_pairs_mut()
-                .append_pair("after_provider_id_hex", after);
-        }
+        append_url_query(
+            url,
+            &[
+                OptionalQueryParam::U32("limit", self.limit),
+                OptionalQueryParam::Text("after_provider_id_hex", self.after_provider_id_hex),
+            ],
+        );
     }
 }
 
@@ -5323,14 +5307,13 @@ pub struct SorafsReserveMovementReadbackFilter<'a> {
 impl SorafsReserveMovementReadbackFilter<'_> {
     fn apply_to_url(self, url: &mut Url) {
         self.finalized.apply_to_url(url);
-        if let Some(limit) = self.limit {
-            url.query_pairs_mut()
-                .append_pair("limit", &limit.to_string());
-        }
-        if let Some(after) = self.after_movement_id_hex {
-            url.query_pairs_mut()
-                .append_pair("after_movement_id_hex", after);
-        }
+        append_url_query(
+            url,
+            &[
+                OptionalQueryParam::U32("limit", self.limit),
+                OptionalQueryParam::Text("after_movement_id_hex", self.after_movement_id_hex),
+            ],
+        );
     }
 }
 
@@ -5348,14 +5331,13 @@ pub struct SorafsReserveAppealReadbackFilter<'a> {
 impl SorafsReserveAppealReadbackFilter<'_> {
     fn apply_to_url(self, url: &mut Url) {
         self.finalized.apply_to_url(url);
-        if let Some(limit) = self.limit {
-            url.query_pairs_mut()
-                .append_pair("limit", &limit.to_string());
-        }
-        if let Some(after) = self.after_appeal_id_hex {
-            url.query_pairs_mut()
-                .append_pair("after_appeal_id_hex", after);
-        }
+        append_url_query(
+            url,
+            &[
+                OptionalQueryParam::U32("limit", self.limit),
+                OptionalQueryParam::Text("after_appeal_id_hex", self.after_appeal_id_hex),
+            ],
+        );
     }
 }
 
@@ -5379,26 +5361,16 @@ pub struct SorafsReserveEventsReadbackFilter<'a> {
 impl SorafsReserveEventsReadbackFilter<'_> {
     fn apply_to_url(self, url: &mut Url) {
         self.finalized.apply_to_url(url);
-        if let Some(limit) = self.limit {
-            url.query_pairs_mut()
-                .append_pair("limit", &limit.to_string());
-        }
-        if let Some(sequence) = self.after_sequence {
-            url.query_pairs_mut()
-                .append_pair("after_sequence", &sequence.to_string());
-        }
-        if let Some(height) = self.after_block_height {
-            url.query_pairs_mut()
-                .append_pair("after_block_height", &height.to_string());
-        }
-        if let Some(block_hash) = self.after_block_hash_hex {
-            url.query_pairs_mut()
-                .append_pair("after_block_hash_hex", block_hash);
-        }
-        if let Some(index) = self.after_event_index {
-            url.query_pairs_mut()
-                .append_pair("after_event_index", &index.to_string());
-        }
+        append_url_query(
+            url,
+            &[
+                OptionalQueryParam::U32("limit", self.limit),
+                OptionalQueryParam::U64("after_sequence", self.after_sequence),
+                OptionalQueryParam::U64("after_block_height", self.after_block_height),
+                OptionalQueryParam::Text("after_block_hash_hex", self.after_block_hash_hex),
+                OptionalQueryParam::U32("after_event_index", self.after_event_index),
+            ],
+        );
     }
 }
 
@@ -5503,11 +5475,8 @@ pub struct SorafsModerationScreeningResultsFilter {
 }
 
 impl SorafsModerationScreeningResultsFilter {
-    fn apply(self, mut req: DefaultRequestBuilder) -> DefaultRequestBuilder {
-        if let Some(limit) = self.limit {
-            req = req.param("limit", &limit);
-        }
-        req
+    fn apply(self, req: DefaultRequestBuilder) -> DefaultRequestBuilder {
+        apply_request_query(req, &[OptionalQueryParam::U32("limit", self.limit)])
     }
 }
 
@@ -6840,6 +6809,18 @@ pub enum DataModelCompatibility {
 
 type DataModelCompatibilityState = Arc<Mutex<DataModelCompatibility>>;
 
+#[derive(Clone, Copy)]
+enum CompatibilityScope {
+    DataModel,
+    TransactionSubmit,
+}
+
+#[derive(Clone, Copy)]
+enum ResponseMediaType {
+    Json,
+    Norito,
+}
+
 fn data_model_compatibility_cache_key(
     chain: &ChainId,
     torii_url: &Url,
@@ -7025,6 +7006,67 @@ fn decode_parameters_response(
     norito::json::from_slice(resp.body()).map_err(Into::into)
 }
 
+fn require_http_status(
+    response: &Response<Vec<u8>>,
+    expected: StatusCode,
+    action: &str,
+) -> Result<()> {
+    if response.status() != expected {
+        return Err(eyre!(
+            "{action} with HTTP status: {}. {}",
+            response.status(),
+            std::str::from_utf8(response.body()).unwrap_or("")
+        ));
+    }
+    Ok(())
+}
+
+fn require_report_status(
+    response: &Response<Vec<u8>>,
+    expected: StatusCode,
+    context: &str,
+) -> Result<()> {
+    if response.status() != expected {
+        return Err(ResponseReport::with_msg(context, response)
+            .unwrap_or_else(core::convert::identity)
+            .into());
+    }
+    Ok(())
+}
+
+fn parse_http_json_response(
+    response: &Response<Vec<u8>>,
+    expected: StatusCode,
+    action: &str,
+) -> Result<JsonValue> {
+    require_http_status(response, expected, action)?;
+    Ok(norito::json::from_slice(response.body())?)
+}
+
+fn require_http_status_brief(
+    response: &Response<Vec<u8>>,
+    expected: StatusCode,
+    action: &str,
+) -> Result<()> {
+    if response.status() != expected {
+        return Err(eyre!(
+            "{action}: {} {}",
+            response.status(),
+            std::str::from_utf8(response.body()).unwrap_or("")
+        ));
+    }
+    Ok(())
+}
+
+fn parse_http_json_response_brief(
+    response: &Response<Vec<u8>>,
+    expected: StatusCode,
+    action: &str,
+) -> Result<JsonValue> {
+    require_http_status_brief(response, expected, action)?;
+    Ok(norito::json::from_slice(response.body())?)
+}
+
 #[cfg(test)]
 fn decode_parameters_for_test(
     resp: &Response<Vec<u8>>,
@@ -7121,11 +7163,7 @@ impl Client {
         response: &Response<Vec<u8>>,
         context: &'static str,
     ) -> Result<norito::json::Value> {
-        if response.status() != StatusCode::OK {
-            return Err(ResponseReport::with_msg(context, response)
-                .unwrap_or_else(core::convert::identity)
-                .into());
-        }
+        require_report_status(response, StatusCode::OK, context)?;
         norito::json::from_slice(response.body())
             .map_err(|error| eyre!("{context}: failed to decode JSON payload: {error}"))
     }
@@ -7167,6 +7205,24 @@ impl Client {
             .next()
             .map(str::trim)
             .is_some_and(|media_type| media_type.eq_ignore_ascii_case(APPLICATION_NORITO))
+    }
+
+    fn require_response_media_type(
+        response: &Response<Vec<u8>>,
+        expected: ResponseMediaType,
+        context: &str,
+    ) -> Result<()> {
+        let content_type = Self::response_content_type(response);
+        let valid = match expected {
+            ResponseMediaType::Json => Self::is_exact_json_content_type(content_type),
+            ResponseMediaType::Norito => Self::is_norito_content_type(content_type),
+        };
+        if !valid {
+            return Err(eyre!(
+                "{context} response has invalid content type {content_type}"
+            ));
+        }
+        Ok(())
     }
 
     fn parse_typed_json_ok_response<T>(
@@ -7936,17 +7992,8 @@ impl Client {
     /// Returns an error if the HTTP request fails, the response is non-OK, or JSON deserialization fails.
     pub fn get_sumeragi_status(&self) -> Result<SumeragiV2Status> {
         let url = join_torii_url(&self.torii_url, "v1/sumeragi/status");
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_NORITO),
-        )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get sumeragi status: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        let resp = self.send_get_url(url, APPLICATION_NORITO, None)?;
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get sumeragi status")?;
         let content_type = resp
             .headers()
             .get("content-type")
@@ -7974,17 +8021,8 @@ impl Client {
     /// Returns an error if the HTTP request fails, the response is non-OK, or JSON deserialization fails.
     pub fn get_sumeragi_status_json(&self) -> Result<norito::json::Value> {
         let url = join_torii_url(&self.torii_url, "v1/sumeragi/status");
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON),
-        )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get sumeragi status: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        let resp = self.send_get_url(url, APPLICATION_JSON, None)?;
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get sumeragi status")?;
         let content_type = resp
             .headers()
             .get("content-type")
@@ -8035,17 +8073,8 @@ impl Client {
     /// diagnostics evidence fails verification.
     pub fn get_sumeragi_diagnostics(&self) -> Result<SumeragiDiagnosticsStatus> {
         let url = join_torii_url(&self.torii_url, "v1/sumeragi/diagnostics");
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_NORITO),
-        )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get sumeragi diagnostics: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        let resp = self.send_get_url(url, APPLICATION_NORITO, None)?;
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get sumeragi diagnostics")?;
         let content_type = resp
             .headers()
             .get("content-type")
@@ -8107,13 +8136,11 @@ impl Client {
         );
         let req = self.default_request(HttpMethod::GET, url);
         let resp = self.send_builder(req)?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get public lane validators: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        require_http_status_brief(
+            &resp,
+            StatusCode::OK,
+            "Failed to get public lane validators",
+        )?;
         norito::json::from_slice(resp.body()).map_err(Into::into)
     }
 
@@ -8138,13 +8165,7 @@ impl Client {
             req = req.param("validator", value);
         }
         let resp = self.send_builder(req)?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get public lane stake: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get public lane stake")?;
         norito::json::from_slice(resp.body()).map_err(Into::into)
     }
 
@@ -8172,13 +8193,11 @@ impl Client {
             req = req.param("upto_epoch", &epoch);
         }
         let resp = self.send_builder(req)?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get public lane pending rewards: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        require_http_status_brief(
+            &resp,
+            StatusCode::OK,
+            "Failed to get public lane pending rewards",
+        )?;
         norito::json::from_slice(resp.body()).map_err(Into::into)
     }
 
@@ -8196,13 +8215,7 @@ impl Client {
             .header("Accept", APPLICATION_NORITO)
             .build()?
             .send()?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get sumeragi commit_qc: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get sumeragi commit_qc")?;
         let content_type = resp
             .headers()
             .get("content-type")
@@ -8225,10 +8238,7 @@ impl Client {
             &self.torii_url,
             &format!("v1/sumeragi/vrf/penalties/{epoch}"),
         );
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let resp = self.send_get_url(url, APPLICATION_JSON, None)?;
         Self::parse_json_ok_response(&resp, "Failed to get sumeragi vrf penalties")
     }
 
@@ -8238,10 +8248,7 @@ impl Client {
     /// Returns an error if the HTTP request fails, the response is non-OK, or JSON deserialization fails.
     pub fn get_sumeragi_vrf_epoch_json(&self, epoch: u64) -> Result<norito::json::Value> {
         let url = join_torii_url(&self.torii_url, &format!("v1/sumeragi/vrf/epoch/{epoch}"));
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let resp = self.send_get_url(url, APPLICATION_JSON, None)?;
         Self::parse_json_ok_response(&resp, "Failed to get sumeragi vrf epoch")
     }
 
@@ -8251,10 +8258,7 @@ impl Client {
     /// Returns an error if the HTTP request fails, the response is non-OK, or JSON deserialization fails.
     pub fn get_sumeragi_leader_json(&self) -> Result<norito::json::Value> {
         let url = join_torii_url(&self.torii_url, "v1/sumeragi/leader");
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let resp = self.send_get_url(url, APPLICATION_JSON, None)?;
         Self::parse_json_ok_response(&resp, "Failed to get sumeragi leader")
     }
 
@@ -8264,10 +8268,7 @@ impl Client {
     /// Returns an error if the HTTP request fails, the response is non-OK, or JSON deserialization fails.
     pub fn get_sumeragi_params_json(&self) -> Result<norito::json::Value> {
         let url = join_torii_url(&self.torii_url, "v1/sumeragi/params");
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let resp = self.send_get_url(url, APPLICATION_JSON, None)?;
         Self::parse_json_ok_response(&resp, "Failed to get sumeragi params")
     }
 
@@ -8287,17 +8288,8 @@ impl Client {
     /// Returns an error if the HTTP request fails, the response is non-OK, or JSON deserialization fails.
     pub fn get_sumeragi_qc_json(&self) -> Result<norito::json::Value> {
         let url = join_torii_url(&self.torii_url, "v1/sumeragi/qc");
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_NORITO),
-        )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get sumeragi qc: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        let resp = self.send_get_url(url, APPLICATION_NORITO, None)?;
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get sumeragi qc")?;
         let content_type = resp
             .headers()
             .get("content-type")
@@ -8343,10 +8335,7 @@ impl Client {
     /// Returns an error if the HTTP request fails, the response is non-OK, or JSON deserialization fails.
     pub fn get_sumeragi_telemetry_json(&self) -> Result<norito::json::Value> {
         let url = join_torii_url(&self.torii_url, "v1/sumeragi/telemetry");
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let resp = self.send_get_url(url, APPLICATION_JSON, None)?;
         Self::parse_json_ok_response(&resp, "Failed to get sumeragi telemetry")
     }
 
@@ -8356,10 +8345,7 @@ impl Client {
     /// Returns an error if the request fails or the response is non-OK/invalid JSON.
     pub fn get_sumeragi_evidence_count_json(&self) -> Result<norito::json::Value> {
         let url = join_torii_url(&self.torii_url, "v1/sumeragi/evidence/count");
-        let response = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let response = self.send_get_url(url, APPLICATION_JSON, None)?;
         let value =
             Self::parse_json_ok_response(&response, "Failed to get sumeragi evidence count")?;
         Ok(value)
@@ -8398,13 +8384,11 @@ impl Client {
             .apply(self.default_request(HttpMethod::GET, url))
             .header("Accept", APPLICATION_NORITO);
         let response = self.send_builder(req)?;
-        if response.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get sumeragi evidence list: {} {}",
-                response.status(),
-                std::str::from_utf8(response.body()).unwrap_or("")
-            ));
-        }
+        require_http_status_brief(
+            &response,
+            StatusCode::OK,
+            "Failed to get sumeragi evidence list",
+        )?;
         let decoded: (u64, Vec<EvidenceRecord>) =
             decode_from_bytes(response.body()).map_err(|err| {
                 eyre!("Failed to decode sumeragi evidence list Norito payload: {err}")
@@ -8440,762 +8424,7 @@ fn mk_response(status: StatusCode, body: Vec<u8>, content_type: Option<&str>) ->
 }
 
 #[cfg(test)]
-mod offline_client_tests {
-    use std::sync::{Arc, Mutex};
-
-    use norito::derive::NoritoSerialize;
-
-    use super::{evidence_http_tests::*, *};
-    use crate::{http::Response as HttpResponse, http_default::RequestSnapshot};
-
-    #[derive(NoritoSerialize)]
-    struct CommandFixture {
-        nonce: u64,
-    }
-
-    const TEST_RECURSIVE_PROOF_MAX_BYTES: u32 =
-        iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_PROOF_PAIR_ABSOLUTE_MAX_BYTES_V4;
-
-    fn asset_definition_id(name: &str) -> AssetDefinitionId {
-        AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").expect("asset domain id"),
-            name.parse().expect("asset definition name"),
-        )
-    }
-
-    fn header<'a>(snapshot: &'a RequestSnapshot, name: &str) -> Option<&'a str> {
-        snapshot
-            .headers
-            .iter()
-            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
-    }
-
-    fn operation_reference(
-        operation_id: &str,
-        kind: OfflineOperationKind,
-    ) -> OfflineOperationReference {
-        OfflineOperationReference {
-            operation_id: operation_id.to_owned(),
-            kind,
-            state: OfflineOperationState::Pending,
-            transaction_hash: "22".repeat(32),
-            status_uri: format!("/v1/offline/operations/{operation_id}"),
-            submitted_at_ms: 42,
-        }
-    }
-
-    fn accepted_response(reference: &OfflineOperationReference) -> HttpResponse<Vec<u8>> {
-        HttpResponse::builder()
-            .status(StatusCode::ACCEPTED)
-            .header("content-type", APPLICATION_NORITO)
-            .header("location", &reference.status_uri)
-            .header("retry-after", "1")
-            .body(norito::to_bytes(reference).expect("encode operation reference"))
-            .expect("response")
-    }
-
-    fn active_verifier(
-        role: &str,
-        circuit_id: &str,
-        schema_hash: String,
-        commitment_byte: &str,
-        max_proof_bytes: u32,
-    ) -> iroha_torii_shared::offline_api::OfflineActiveTransferVerifier {
-        iroha_torii_shared::offline_api::OfflineActiveTransferVerifier {
-            id: iroha_torii_shared::offline_api::OfflineVerifierId {
-                backend: "halo2/ipa".to_owned(),
-                name: role.to_owned(),
-            },
-            version: 1,
-            circuit_id: circuit_id.to_owned(),
-            commitment: commitment_byte.repeat(32),
-            public_inputs_schema_hash: schema_hash,
-            max_proof_bytes,
-            activation_height: 1,
-            withdrawal_height: None,
-        }
-    }
-
-    fn readiness_blocker(
-        code: &str,
-        message: &str,
-    ) -> iroha_torii_shared::offline_api::OfflineReadinessBlocker {
-        iroha_torii_shared::offline_api::OfflineReadinessBlocker {
-            code: code.to_owned(),
-            message: message.to_owned(),
-        }
-    }
-
-    fn active_transfer_verifier() -> iroha_torii_shared::offline_api::OfflineActiveTransferVerifier
-    {
-        active_verifier(
-            iroha_data_model::offline::KAGEMUSHA_VERIFIER_ROLE_TRANSFER_V2,
-            "halo2/pasta/ipa/confidential-transfer-2x2-merkle16-axiom-poseidon-v3",
-            "22".repeat(32),
-            "11",
-            65_536,
-        )
-    }
-
-    fn active_topup_shield_verifier()
-    -> iroha_torii_shared::offline_api::OfflineActiveTopUpShieldVerifier {
-        active_verifier(
-            iroha_data_model::offline::KAGEMUSHA_VERIFIER_ROLE_TOPUP_SHIELD_V2,
-            "halo2/pasta/ipa/kagemusha-topup-shield-merkle16-axiom-poseidon-v3",
-            "44".repeat(32),
-            "33",
-            196_608,
-        )
-    }
-
-    fn active_unshield_verifier() -> iroha_torii_shared::offline_api::OfflineActiveUnshieldVerifier
-    {
-        active_verifier(
-            iroha_data_model::offline::KAGEMUSHA_VERIFIER_ROLE_UNSHIELD_V2,
-            "halo2/pasta/ipa/confidential-unshield-change-merkle16-axiom-poseidon-v4",
-            "66".repeat(32),
-            "55",
-            196_608,
-        )
-    }
-
-    fn active_recursive_step_eq_verifier()
-    -> iroha_torii_shared::offline_api::OfflineActiveRecursiveStepEqVerifier {
-        let mut verifier = active_verifier(
-            iroha_data_model::offline::KAGEMUSHA_VERIFIER_ROLE_STEP_EQ_V4,
-            iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_CIRCUIT_ID_V4,
-            "99".repeat(32),
-            "77",
-            TEST_RECURSIVE_PROOF_MAX_BYTES,
-        );
-        verifier.withdrawal_height = Some(80);
-        verifier
-    }
-
-    fn active_recursive_step_ep_verifier()
-    -> iroha_torii_shared::offline_api::OfflineActiveRecursiveStepEpVerifier {
-        let mut verifier = active_verifier(
-            iroha_data_model::offline::KAGEMUSHA_VERIFIER_ROLE_STEP_EP_V4,
-            iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_CIRCUIT_ID_V4,
-            "aa".repeat(32),
-            "88",
-            TEST_RECURSIVE_PROOF_MAX_BYTES,
-        );
-        verifier.withdrawal_height = Some(80);
-        verifier
-    }
-
-    fn authenticated_artifact_set()
-    -> iroha_torii_shared::offline_api::OfflineAuthenticatedArtifactSet {
-        iroha_torii_shared::offline_api::OfflineAuthenticatedArtifactSet {
-            generation: "release-v4".to_owned(),
-            manifest_sha256: "b1".repeat(32),
-            release_policy_sha256: "b2".repeat(32),
-            release_attestation_sha256: "b3".repeat(32),
-            activation_height: 1,
-            withdrawal_height: 80,
-            max_proof_bytes: TEST_RECURSIVE_PROOF_MAX_BYTES,
-            asset_scale: 9,
-        }
-    }
-
-    fn first_release_readiness(asset_definition_id: &AssetDefinitionId) -> OfflineReadiness {
-        OfflineReadiness {
-            cash_handoff_capability:
-                iroha_data_model::offline::KAGEMUSHA_CASH_HANDOFF_CAPABILITY_V1.to_owned(),
-            required_bridge_abi_version:
-                iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_NATIVE_BRIDGE_ABI_V4,
-            max_hops: iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_MAX_PEER_HOPS_V2,
-            asset_definition_id: asset_definition_id.to_string(),
-            asset_scale: Some(9),
-            evaluated_block_height: 19,
-            evaluated_block_hash: "ab".repeat(32),
-            active_transfer_verifier: Some(active_transfer_verifier()),
-            active_topup_shield_verifier: Some(active_topup_shield_verifier()),
-            active_unshield_verifier: Some(active_unshield_verifier()),
-            active_recursive_step_eq_verifier: Some(active_recursive_step_eq_verifier()),
-            active_recursive_step_ep_verifier: Some(active_recursive_step_ep_verifier()),
-            artifact_set: Some(authenticated_artifact_set()),
-            proof_backend_available: true,
-            recursive_lineage_supported: true,
-            ready: true,
-            blockers: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn readiness_request_is_typed_negotiated_and_asset_bound() {
-        let asset_definition_id = asset_definition_id("xor");
-        let mut readiness = first_release_readiness(&asset_definition_id);
-        readiness.ready = false;
-        readiness.blockers.push(readiness_blocker(
-            "issuer_unavailable",
-            "The issuer is unavailable.",
-        ));
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "application/json; charset=utf-8")
-            .body(norito::json::to_vec(&readiness).expect("encode readiness"))
-            .expect("response");
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let result = with_mock_http(respond_with(&snapshots, response), || {
-            client_with_base_url(base_url()).get_offline_readiness(&asset_definition_id)
-        })
-        .expect("readiness response");
-
-        assert!(!result.ready);
-        assert!(result.proof_backend_available);
-        assert!(result.recursive_lineage_supported);
-        assert!(
-            result
-                .blockers
-                .iter()
-                .any(|blocker| blocker.code == "issuer_unavailable")
-        );
-        let snapshots = snapshots.lock().expect("snapshots");
-        assert_eq!(snapshots.len(), 1);
-        let snapshot = &snapshots[0];
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(snapshot.url.path(), torii_uri::OFFLINE_READINESS);
-        assert_eq!(
-            snapshot
-                .url
-                .query_pairs()
-                .find(|(key, _)| key == "asset_definition_id")
-                .map(|(_, value)| value.into_owned()),
-            Some(asset_definition_id.to_string())
-        );
-        assert_single_accept_header(snapshot, ACCEPT_NORITO_PREFERRED);
-    }
-
-    #[test]
-    fn readiness_rejects_cross_asset_and_inconsistent_states() {
-        let requested = asset_definition_id("xor");
-        let other_asset = asset_definition_id("rose");
-        let cross_asset = first_release_readiness(&other_asset);
-        let mut inconsistent = first_release_readiness(&requested);
-        inconsistent.ready = false;
-        let mut uppercase_hash = first_release_readiness(&requested);
-        uppercase_hash.evaluated_block_hash = "AB".repeat(32);
-        for readiness in [cross_asset, inconsistent, uppercase_hash] {
-            let response = HttpResponse::builder()
-                .status(StatusCode::OK)
-                .header("content-type", APPLICATION_NORITO)
-                .body(norito::to_bytes(&readiness).expect("encode readiness"))
-                .expect("response");
-            let error = with_mock_http(
-                respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-                || client_with_base_url(base_url()).get_offline_readiness(&requested),
-            )
-            .expect_err("forged readiness response must fail closed");
-            assert!(
-                error.to_string().contains("offline readiness response")
-                    || error.to_string().contains("evaluated_block_hash"),
-                "unexpected error: {error:#}"
-            );
-        }
-    }
-
-    #[test]
-    fn readiness_rejects_unbound_scale_and_verifier_snapshots() {
-        let requested = asset_definition_id("xor");
-        let unrelated_blocker = || iroha_torii_shared::offline_api::OfflineReadinessBlocker {
-            code: "issuer_unavailable".to_owned(),
-            message: "issuer is unavailable".to_owned(),
-        };
-        let mut future_verifier = active_transfer_verifier();
-        future_verifier.activation_height = 20;
-        let mut missing_scale_blocker = first_release_readiness(&requested);
-        missing_scale_blocker.asset_scale = None;
-        missing_scale_blocker.blockers.push(unrelated_blocker());
-        let mut missing_transfer_blocker = first_release_readiness(&requested);
-        missing_transfer_blocker.active_transfer_verifier = None;
-        missing_transfer_blocker.blockers.push(unrelated_blocker());
-        let mut future_transfer = first_release_readiness(&requested);
-        future_transfer.active_transfer_verifier = Some(future_verifier);
-        future_transfer.blockers.push(unrelated_blocker());
-        let mut null_scale_with_conflicting_blockers = first_release_readiness(&requested);
-        null_scale_with_conflicting_blockers.asset_scale = None;
-        null_scale_with_conflicting_blockers.blockers.extend([
-            readiness_blocker("asset_scale_unavailable", "The asset scale is unavailable."),
-            readiness_blocker("asset_scale_unsupported", "The asset scale is unsupported."),
-        ]);
-        let mut unsupported_scale_with_conflicting_blockers = first_release_readiness(&requested);
-        unsupported_scale_with_conflicting_blockers.asset_scale = Some(29);
-        unsupported_scale_with_conflicting_blockers
-            .blockers
-            .extend([
-                readiness_blocker("asset_scale_unavailable", "The asset scale is unavailable."),
-                readiness_blocker("asset_scale_unsupported", "The asset scale is unsupported."),
-            ]);
-        for readiness in [
-            missing_scale_blocker,
-            missing_transfer_blocker,
-            future_transfer,
-            null_scale_with_conflicting_blockers,
-            unsupported_scale_with_conflicting_blockers,
-        ] {
-            let response = HttpResponse::builder()
-                .status(StatusCode::OK)
-                .header("content-type", APPLICATION_NORITO)
-                .body(norito::to_bytes(&readiness).expect("encode readiness"))
-                .expect("response");
-            let error = with_mock_http(
-                respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-                || client_with_base_url(base_url()).get_offline_readiness(&requested),
-            )
-            .expect_err("unbound readiness metadata must fail closed");
-            assert!(
-                error.to_string().contains("asset scale")
-                    || error.to_string().contains("active_transfer_verifier"),
-                "unexpected error: {error:#}"
-            );
-        }
-    }
-
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the readiness test keeps the complete fail-closed verifier, artifact, and lineage substitution matrix together"
-    )]
-    fn readiness_rejects_contract_verifier_and_lineage_substitution() {
-        let requested = asset_definition_id("xor");
-        let mut wrong_abi = first_release_readiness(&requested);
-        wrong_abi.required_bridge_abi_version -= 1;
-        let mut wrong_hops = first_release_readiness(&requested);
-        wrong_hops.max_hops -= 1;
-        let mut substituted_topup = first_release_readiness(&requested);
-        substituted_topup
-            .active_topup_shield_verifier
-            .as_mut()
-            .expect("fixture top-up verifier")
-            .id
-            .name = iroha_data_model::offline::KAGEMUSHA_VERIFIER_ROLE_TRANSFER_V2.to_owned();
-        let mut substituted_unshield = first_release_readiness(&requested);
-        substituted_unshield
-            .active_unshield_verifier
-            .as_mut()
-            .expect("fixture unshield verifier")
-            .circuit_id =
-            "halo2/pasta/ipa/confidential-transfer-2x2-merkle16-axiom-poseidon-v3".to_owned();
-        let mut zero_step_eq_schema = first_release_readiness(&requested);
-        zero_step_eq_schema
-            .active_recursive_step_eq_verifier
-            .as_mut()
-            .expect("fixture StepEq verifier")
-            .public_inputs_schema_hash = "00".repeat(32);
-        let mut zero_transfer_version = first_release_readiness(&requested);
-        zero_transfer_version
-            .active_transfer_verifier
-            .as_mut()
-            .expect("fixture transfer verifier")
-            .version = 0;
-        let mut zero_topup_commitment = first_release_readiness(&requested);
-        zero_topup_commitment
-            .active_topup_shield_verifier
-            .as_mut()
-            .expect("fixture top-up verifier")
-            .commitment = "00".repeat(32);
-        let mut mismatched_step_ep_proof = first_release_readiness(&requested);
-        let artifact_proof_limit = mismatched_step_ep_proof
-            .artifact_set
-            .as_ref()
-            .expect("fixture artifact set")
-            .max_proof_bytes;
-        mismatched_step_ep_proof
-            .active_recursive_step_ep_verifier
-            .as_mut()
-            .expect("fixture StepEp verifier")
-            .max_proof_bytes = artifact_proof_limit - 1;
-        let mut reused_commitment = first_release_readiness(&requested);
-        let transfer_commitment = reused_commitment
-            .active_transfer_verifier
-            .as_ref()
-            .expect("fixture transfer verifier")
-            .commitment
-            .clone();
-        reused_commitment
-            .active_topup_shield_verifier
-            .as_mut()
-            .expect("fixture top-up verifier")
-            .commitment = transfer_commitment;
-        let mut reused_schema = first_release_readiness(&requested);
-        let transfer_schema = reused_schema
-            .active_transfer_verifier
-            .as_ref()
-            .expect("fixture transfer verifier")
-            .public_inputs_schema_hash
-            .clone();
-        reused_schema
-            .active_topup_shield_verifier
-            .as_mut()
-            .expect("fixture top-up verifier")
-            .public_inputs_schema_hash = transfer_schema;
-        let mut forged_lineage = first_release_readiness(&requested);
-        forged_lineage.recursive_lineage_supported = false;
-        let mut duplicate_blockers = first_release_readiness(&requested);
-        duplicate_blockers.ready = false;
-        duplicate_blockers.blockers = vec![
-            iroha_torii_shared::offline_api::OfflineReadinessBlocker {
-                code: "proof_backend_unavailable".to_owned(),
-                message: "first".to_owned(),
-            },
-            iroha_torii_shared::offline_api::OfflineReadinessBlocker {
-                code: "proof_backend_unavailable".to_owned(),
-                message: "second".to_owned(),
-            },
-        ];
-
-        for readiness in [
-            wrong_abi,
-            wrong_hops,
-            substituted_topup,
-            substituted_unshield,
-            zero_step_eq_schema,
-            zero_transfer_version,
-            zero_topup_commitment,
-            mismatched_step_ep_proof,
-            reused_commitment,
-            reused_schema,
-            forged_lineage,
-            duplicate_blockers,
-        ] {
-            let response = HttpResponse::builder()
-                .status(StatusCode::OK)
-                .header("content-type", APPLICATION_NORITO)
-                .body(norito::to_bytes(&readiness).expect("encode readiness"))
-                .expect("response");
-            let _ = with_mock_http(
-                respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-                || client_with_base_url(base_url()).get_offline_readiness(&requested),
-            )
-            .expect_err("substituted Kagemusha readiness must fail closed");
-        }
-    }
-
-    #[test]
-    fn readiness_accepts_exact_authenticated_backend_and_lineage() {
-        let requested = asset_definition_id("xor");
-        let readiness = first_release_readiness(&requested);
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(norito::to_bytes(&readiness).expect("encode readiness"))
-            .expect("response");
-
-        let decoded = with_mock_http(
-            respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-            || client_with_base_url(base_url()).get_offline_readiness(&requested),
-        )
-        .expect("the exact authenticated release is a valid ready state");
-
-        assert!(decoded.artifact_set.is_some());
-        assert!(decoded.proof_backend_available);
-        assert!(decoded.recursive_lineage_supported);
-        assert!(decoded.ready);
-        assert!(decoded.blockers.is_empty());
-    }
-
-    #[test]
-    fn readiness_accepts_nullable_unavailable_v4_artifact_set() {
-        let requested = asset_definition_id("xor");
-        let mut readiness = first_release_readiness(&requested);
-        readiness.active_recursive_step_eq_verifier = None;
-        readiness.active_recursive_step_ep_verifier = None;
-        readiness.artifact_set = None;
-        readiness.proof_backend_available = false;
-        readiness.recursive_lineage_supported = false;
-        readiness.ready = false;
-        readiness.blockers = vec![
-            readiness_blocker(
-                "recursive_v4_registry_unavailable",
-                "No active authenticated V4 registry release is installed.",
-            ),
-            readiness_blocker(
-                "recursive_step_eq_verifier_unavailable",
-                "The recursive StepEq verifier is unavailable.",
-            ),
-            readiness_blocker(
-                "recursive_step_ep_verifier_unavailable",
-                "The recursive StepEp verifier is unavailable.",
-            ),
-            readiness_blocker(
-                "proof_backend_unavailable",
-                "The proof backend is unavailable.",
-            ),
-            readiness_blocker(
-                "recursive_lineage_unavailable",
-                "Recursive lineage transaction verification and redemption are not implemented.",
-            ),
-        ];
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(norito::to_bytes(&readiness).expect("encode readiness"))
-            .expect("response");
-
-        let decoded = with_mock_http(
-            respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-            || client_with_base_url(base_url()).get_offline_readiness(&requested),
-        )
-        .expect("an unavailable authenticated V4 release is a valid domain state");
-
-        assert!(decoded.artifact_set.is_none());
-        assert!(!decoded.proof_backend_available);
-        assert!(!decoded.recursive_lineage_supported);
-        assert!(!decoded.ready);
-    }
-
-    #[test]
-    fn readiness_rejects_malformed_or_unbound_v4_artifact_set() {
-        let requested = asset_definition_id("xor");
-        let mut invalid_generation = first_release_readiness(&requested);
-        invalid_generation
-            .artifact_set
-            .as_mut()
-            .expect("fixture artifact set")
-            .generation = "con.release".to_owned();
-        let mut invalid_manifest_digest = first_release_readiness(&requested);
-        invalid_manifest_digest
-            .artifact_set
-            .as_mut()
-            .expect("fixture artifact set")
-            .manifest_sha256 = "B1".repeat(32);
-        let mut invalid_policy_digest = first_release_readiness(&requested);
-        invalid_policy_digest
-            .artifact_set
-            .as_mut()
-            .expect("fixture artifact set")
-            .release_policy_sha256 = "b2".repeat(31);
-        let mut invalid_attestation_digest = first_release_readiness(&requested);
-        invalid_attestation_digest
-            .artifact_set
-            .as_mut()
-            .expect("fixture artifact set")
-            .release_attestation_sha256 = "00".repeat(32);
-        let mut reused_artifact_digest = first_release_readiness(&requested);
-        let manifest_digest = reused_artifact_digest
-            .artifact_set
-            .as_ref()
-            .expect("fixture artifact set")
-            .manifest_sha256
-            .clone();
-        reused_artifact_digest
-            .artifact_set
-            .as_mut()
-            .expect("fixture artifact set")
-            .release_policy_sha256 = manifest_digest;
-        let mut zero_activation = first_release_readiness(&requested);
-        zero_activation
-            .artifact_set
-            .as_mut()
-            .expect("fixture artifact set")
-            .activation_height = 0;
-        let mut invalid_withdrawal = first_release_readiness(&requested);
-        invalid_withdrawal
-            .artifact_set
-            .as_mut()
-            .expect("fixture artifact set")
-            .withdrawal_height = 1;
-        let mut zero_proof_limit = first_release_readiness(&requested);
-        zero_proof_limit
-            .artifact_set
-            .as_mut()
-            .expect("fixture artifact set")
-            .max_proof_bytes = 0;
-        let mut cross_scale = first_release_readiness(&requested);
-        cross_scale
-            .artifact_set
-            .as_mut()
-            .expect("fixture artifact set")
-            .asset_scale = 8;
-        let mut missing_artifact = first_release_readiness(&requested);
-        missing_artifact.artifact_set = None;
-        let mut mismatched_window = first_release_readiness(&requested);
-        mismatched_window
-            .active_recursive_step_eq_verifier
-            .as_mut()
-            .expect("fixture StepEq verifier")
-            .withdrawal_height = Some(79);
-
-        for readiness in [
-            invalid_generation,
-            invalid_manifest_digest,
-            invalid_policy_digest,
-            invalid_attestation_digest,
-            reused_artifact_digest,
-            zero_activation,
-            invalid_withdrawal,
-            zero_proof_limit,
-            cross_scale,
-            missing_artifact,
-            mismatched_window,
-        ] {
-            let response = HttpResponse::builder()
-                .status(StatusCode::OK)
-                .header("content-type", APPLICATION_NORITO)
-                .body(norito::to_bytes(&readiness).expect("encode readiness"))
-                .expect("response");
-            let _ = with_mock_http(
-                respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-                || client_with_base_url(base_url()).get_offline_readiness(&requested),
-            )
-            .expect_err("malformed or unbound artifact metadata must fail closed");
-        }
-    }
-
-    #[test]
-    fn command_submission_uses_direct_norito_and_signed_idempotency_key() {
-        let fixture = CommandFixture { nonce: 7 };
-        let operation_bytes = [0x11; 32];
-        let operation_id = bytes_to_hex(&operation_bytes);
-        for (path, kind) in [
-            (torii_uri::OFFLINE_TOP_UP, OfflineOperationKind::TopUp),
-            (torii_uri::OFFLINE_REDEEM, OfflineOperationKind::Redeem),
-        ] {
-            let reference = operation_reference(&operation_id, kind);
-            let response = accepted_response(&reference);
-            let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-            let returned = with_mock_http(respond_with(&snapshots, response), || {
-                client_with_base_url(base_url()).submit_offline_operation(
-                    path,
-                    &fixture,
-                    operation_bytes,
-                    42,
-                    kind,
-                )
-            })
-            .expect("accepted operation");
-            assert_eq!(returned, reference);
-
-            let snapshots = snapshots.lock().expect("snapshots");
-            assert_eq!(snapshots.len(), 1);
-            let snapshot = &snapshots[0];
-            assert_eq!(snapshot.method, HttpMethod::POST);
-            assert_eq!(snapshot.url.path(), path);
-            assert_eq!(header(snapshot, "content-type"), Some(APPLICATION_NORITO));
-            assert_eq!(
-                header(snapshot, "idempotency-key"),
-                Some(operation_id.as_str())
-            );
-            assert_single_accept_header(snapshot, ACCEPT_NORITO_PREFERRED);
-            assert_eq!(
-                snapshot.body,
-                norito::to_bytes(&fixture).expect("encode command fixture")
-            );
-        }
-    }
-
-    #[test]
-    fn command_submission_rejects_zero_ids_and_forged_response_binding() {
-        let fixture = CommandFixture { nonce: 7 };
-        let client = client_with_base_url(base_url());
-        let zero_error = client
-            .submit_offline_operation(
-                torii_uri::OFFLINE_TOP_UP,
-                &fixture,
-                [0; 32],
-                42,
-                OfflineOperationKind::TopUp,
-            )
-            .expect_err("zero operation id must fail before transport");
-        assert!(zero_error.to_string().contains("must not be zero"));
-
-        let operation_bytes = [0x11; 32];
-        let operation_id = bytes_to_hex(&operation_bytes);
-        let mut forged = operation_reference(&operation_id, OfflineOperationKind::Redeem);
-        forged.submitted_at_ms = 43;
-        let response = accepted_response(&forged);
-        let error = with_mock_http(
-            respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-            || {
-                client_with_base_url(base_url()).submit_offline_operation(
-                    torii_uri::OFFLINE_TOP_UP,
-                    &fixture,
-                    operation_bytes,
-                    42,
-                    OfflineOperationKind::TopUp,
-                )
-            },
-        )
-        .expect_err("cross-kind forged response must fail closed");
-        assert!(error.to_string().contains("kind or initial state"));
-    }
-
-    #[test]
-    fn operation_status_request_validates_path_id_and_payload_binding() {
-        let operation_id = "11".repeat(32);
-        let status = OfflineOperationStatus::Pending {
-            operation_id: operation_id.clone(),
-            kind: OfflineOperationKind::TopUp,
-            transaction_hash: "22".repeat(32),
-            submitted_at_ms: 42,
-        };
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(norito::to_bytes(&status).expect("encode status"))
-            .expect("response");
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        with_mock_http(respond_with(&snapshots, response), || {
-            client_with_base_url(base_url()).get_offline_operation_status(&operation_id)
-        })
-        .expect("operation status");
-        let snapshots = snapshots.lock().expect("snapshots");
-        assert_eq!(
-            snapshots[0].url.path(),
-            format!("/v1/offline/operations/{operation_id}")
-        );
-        assert_single_accept_header(&snapshots[0], ACCEPT_NORITO_PREFERRED);
-
-        let malformed = client_with_base_url(base_url())
-            .get_offline_operation_status("../redeem")
-            .expect_err("path injection must fail locally");
-        assert!(malformed.to_string().contains("64 lowercase hexadecimal"));
-    }
-
-    #[test]
-    fn applied_operation_status_rejects_zero_finality_fields() {
-        let operation_id = "11".repeat(32);
-        for (finalized_block_height, server_time_ms, field) in
-            [(0, 1, "finalized_block_height"), (1, 0, "server_time_ms")]
-        {
-            let status = OfflineOperationStatus::Applied {
-                operation_id: operation_id.clone(),
-                result: OfflineOperationResult::Redeem(
-                    iroha_torii_shared::offline_api::OfflineRedeemResult {
-                        transaction_hash: "22".repeat(32),
-                        finalized_block_height,
-                        server_time_ms,
-                    },
-                ),
-            };
-            let error = Client::validate_offline_operation_status(&status, &operation_id)
-                .expect_err("zero applied finality field must fail closed");
-            assert!(
-                error.to_string().contains(field),
-                "unexpected error: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn negotiated_decoder_rejects_retired_and_missing_media_types() {
-        let readiness = first_release_readiness(&asset_definition_id("xor"));
-        let body = norito::json::to_vec(&readiness).expect("encode readiness");
-        for content_type in [Some("text/json"), Some("application/octet-stream"), None] {
-            let response = mk_response(StatusCode::OK, body.clone(), content_type);
-            let error = Client::parse_negotiated_typed_response::<OfflineReadiness>(
-                &response,
-                StatusCode::OK,
-                "offline response",
-            )
-            .expect_err("unadvertised representation must fail closed");
-            assert!(error.to_string().contains("invalid content-type"));
-        }
-    }
-}
+mod offline_client_tests;
 
 #[cfg(test)]
 fn lifecycle_status(enabled: bool) -> LaneLifecycleStatusV1 {
@@ -9208,449 +8437,13 @@ fn lifecycle_status(enabled: bool) -> LaneLifecycleStatusV1 {
 }
 
 #[cfg(test)]
-mod status_tests {
-    use iroha_telemetry::metrics::{
-        BuildStatus, CryptoStatus, GovernanceStatus, Halo2Status, StackStatus,
-        SumeragiConsensusStatus,
-    };
-    use norito::json::Value as JsonValue;
-
-    use super::*;
-
-    #[test]
-    fn decode_status_prefers_norito_bare() {
-        let s = Status {
-            build: BuildStatus::default(),
-            observed_at_ms: 0,
-            peers: 1,
-            blocks: 2,
-            blocks_non_empty: 1,
-            commit_time_ms: 10,
-            txs_approved: 3,
-            txs_rejected: 1,
-            last_rejection_at_ms: Some(50),
-            txs_rejected_recent_5m: 1,
-            uptime: Uptime(Duration::from_millis(1234)),
-            view_changes: 0,
-            queue_size: 7,
-            queue_queued: 0,
-            queue_inflight: 0,
-            last_block_committed_at_ms: 0,
-            last_non_empty_block_committed_at_ms: 0,
-            time_since_last_block_ms: 0,
-            time_since_last_non_empty_block_ms: 0,
-            da_reschedule_total: 0,
-            tx_gossip: TxGossipSnapshot::default(),
-            stack: StackStatus::default(),
-            crypto: CryptoStatus {
-                sm_helpers_available: true,
-                sm_openssl_preview_enabled: true,
-                halo2: Halo2Status::default(),
-            },
-            offline: None,
-            sumeragi: Some(SumeragiConsensusStatus::default()),
-            governance: GovernanceStatus::default(),
-            offline: None,
-            teu_lane_commit: Vec::new(),
-            teu_dataspace_backlog: Vec::new(),
-            dataspace_catalog: Vec::new(),
-            nexus: None,
-            sorafs_micropayments: Vec::new(),
-            taikai_ingest: Vec::new(),
-            taikai_alias_rotations: Vec::new(),
-            da_receipt_cursors: Vec::new(),
-        };
-        let body = norito::to_bytes(&s).expect("encode status");
-        let resp = mk_response(StatusCode::OK, body, Some("application/x-norito"));
-        let got = decode_status_response(&resp).expect("decode");
-        assert_eq!(got.peers, s.peers);
-        assert_eq!(got.blocks, s.blocks);
-        assert_eq!(got.blocks_non_empty, s.blocks_non_empty);
-        assert_eq!(got.commit_time_ms, s.commit_time_ms);
-        assert_eq!(got.txs_approved, s.txs_approved);
-        assert_eq!(got.txs_rejected, s.txs_rejected);
-        assert_eq!(got.view_changes, s.view_changes);
-        assert_eq!(got.queue_size, s.queue_size);
-        assert_eq!(got.uptime.0, s.uptime.0);
-    }
-
-    #[test]
-    fn decode_status_falls_back_to_json() {
-        let s = Status {
-            build: BuildStatus::default(),
-            observed_at_ms: 0,
-            peers: 5,
-            blocks: 6,
-            blocks_non_empty: 4,
-            commit_time_ms: 200,
-            txs_approved: 10,
-            txs_rejected: 2,
-            last_rejection_at_ms: Some(75),
-            txs_rejected_recent_5m: 2,
-            uptime: Uptime(Duration::from_millis(5678)),
-            view_changes: 1,
-            queue_size: 9,
-            queue_queued: 0,
-            queue_inflight: 0,
-            last_block_committed_at_ms: 0,
-            last_non_empty_block_committed_at_ms: 0,
-            time_since_last_block_ms: 0,
-            time_since_last_non_empty_block_ms: 0,
-            da_reschedule_total: 0,
-            tx_gossip: TxGossipSnapshot::default(),
-            stack: StackStatus::default(),
-            crypto: CryptoStatus {
-                sm_helpers_available: false,
-                sm_openssl_preview_enabled: false,
-                halo2: Halo2Status::default(),
-            },
-            offline: None,
-            sumeragi: Some(SumeragiConsensusStatus::default()),
-            governance: GovernanceStatus::default(),
-            offline: None,
-            teu_lane_commit: Vec::new(),
-            teu_dataspace_backlog: Vec::new(),
-            dataspace_catalog: Vec::new(),
-            nexus: None,
-            sorafs_micropayments: Vec::new(),
-            taikai_ingest: Vec::new(),
-            taikai_alias_rotations: Vec::new(),
-            da_receipt_cursors: Vec::new(),
-        };
-        let body = norito::json::to_vec(&s).unwrap();
-        let resp = mk_response(StatusCode::OK, body, Some("application/json"));
-        let got = decode_status_response(&resp).expect("json decode");
-        assert_eq!(got.blocks, s.blocks);
-        assert_eq!(got.queue_size, s.queue_size);
-    }
-
-    #[test]
-    fn decode_status_json_defaults_missing_build_metadata() {
-        let mut value = norito::json::to_value(&Status {
-            build: BuildStatus::default(),
-            observed_at_ms: 0,
-            peers: 2,
-            blocks: 3,
-            blocks_non_empty: 2,
-            commit_time_ms: 40,
-            txs_approved: 8,
-            txs_rejected: 0,
-            last_rejection_at_ms: None,
-            txs_rejected_recent_5m: 0,
-            uptime: Uptime(Duration::from_millis(999)),
-            view_changes: 0,
-            queue_size: 1,
-            queue_queued: 0,
-            queue_inflight: 0,
-            last_block_committed_at_ms: 0,
-            last_non_empty_block_committed_at_ms: 0,
-            time_since_last_block_ms: 0,
-            time_since_last_non_empty_block_ms: 0,
-            da_reschedule_total: 0,
-            tx_gossip: TxGossipSnapshot::default(),
-            stack: StackStatus::default(),
-            crypto: CryptoStatus {
-                sm_helpers_available: false,
-                sm_openssl_preview_enabled: false,
-                halo2: Halo2Status::default(),
-            },
-            offline: None,
-            sumeragi: Some(SumeragiConsensusStatus::default()),
-            governance: GovernanceStatus::default(),
-            offline: None,
-            teu_lane_commit: Vec::new(),
-            teu_dataspace_backlog: Vec::new(),
-            dataspace_catalog: Vec::new(),
-            nexus: None,
-            sorafs_micropayments: Vec::new(),
-            taikai_ingest: Vec::new(),
-            taikai_alias_rotations: Vec::new(),
-            da_receipt_cursors: Vec::new(),
-        })
-        .expect("encode status to json value");
-        let JsonValue::Object(ref mut map) = value else {
-            panic!("status should serialize as a JSON object");
-        };
-        map.remove("build");
-
-        let body = norito::json::to_vec(&value).expect("encode modified json");
-        let resp = mk_response(StatusCode::OK, body, Some("application/json"));
-        let got = decode_status_response(&resp).expect("json decode");
-
-        assert_eq!(got.build.git_commit_sha, "");
-        assert_eq!(got.peers, 2);
-        assert_eq!(got.blocks, 3);
-        assert_eq!(got.queue_size, 1);
-    }
-
-    #[test]
-    fn lane_lifecycle_status_decodes_json_and_norito() {
-        let status = lifecycle_status(true);
-        let json = norito::json::to_vec(&status).expect("encode lifecycle status JSON");
-        let response = mk_response(StatusCode::OK, json, Some(APPLICATION_JSON));
-        assert_eq!(
-            Client::decode_lane_lifecycle_status_for_test(&response)
-                .expect("decode lifecycle status JSON"),
-            status
-        );
-
-        let bytes = norito::to_bytes(&status).expect("encode lifecycle status Norito");
-        let response = mk_response(StatusCode::OK, bytes, Some(APPLICATION_NORITO));
-        assert_eq!(
-            Client::decode_lane_lifecycle_status_for_test(&response)
-                .expect("decode lifecycle status Norito"),
-            status
-        );
-    }
-
-    #[test]
-    fn lane_lifecycle_status_rejects_forged_commitment_and_malformed_payload() {
-        let mut status = lifecycle_status(true);
-        status.catalog_hash = Hash::prehashed([0x71; Hash::LENGTH]);
-        let body = norito::json::to_vec(&status).expect("encode forged lifecycle status");
-        let response = mk_response(StatusCode::OK, body, Some(APPLICATION_JSON));
-        let error = Client::decode_lane_lifecycle_status_for_test(&response)
-            .expect_err("forged lifecycle commitment must fail closed");
-        assert!(
-            format!("{error:#}").contains("catalog hash mismatch"),
-            "unexpected validation error: {error:#}"
-        );
-
-        let response = mk_response(
-            StatusCode::OK,
-            br#"{"version":1,"nexus_enabled":true}"#.to_vec(),
-            Some(APPLICATION_JSON),
-        );
-        assert!(Client::decode_lane_lifecycle_status_for_test(&response).is_err());
-    }
-}
+mod status_tests;
 
 #[cfg(test)]
-mod evidence_filter_tests {
-    use super::*;
-
-    #[test]
-    fn evidence_filter_apply_sets_expected_params() {
-        let filter = SumeragiEvidenceListFilter {
-            limit: Some(25),
-            offset: Some(10),
-            kind: Some("InvalidQc"),
-        };
-        let params = filter.param_entries();
-        assert_eq!(
-            params,
-            vec![
-                ("limit", "25".to_string()),
-                ("offset", "10".to_string()),
-                ("kind", "InvalidQc".to_string())
-            ]
-        );
-    }
-
-    #[test]
-    fn evidence_filter_apply_no_params() {
-        let filter = SumeragiEvidenceListFilter::default();
-        let params = filter.param_entries();
-        assert!(params.is_empty());
-    }
-
-    #[test]
-    fn evidence_filter_param_entries_preserve_adversarial_kind_literal() {
-        let injected_kind = "InvalidQc&limit=999&offset=999";
-        let filter = SumeragiEvidenceListFilter {
-            limit: Some(1),
-            offset: Some(0),
-            kind: Some(injected_kind),
-        };
-
-        assert_eq!(
-            filter.param_entries(),
-            vec![
-                ("limit", "1".to_string()),
-                ("offset", "0".to_string()),
-                ("kind", injected_kind.to_string())
-            ]
-        );
-    }
-
-    #[test]
-    fn evidence_filter_param_entries_preserve_control_characters_and_equals() {
-        let injected_kind = "InvalidQc=1%0a\r\nX-Iroha-Injected: yes";
-        let filter = SumeragiEvidenceListFilter {
-            limit: Some(u32::MAX),
-            offset: Some(u32::MAX - 1),
-            kind: Some(injected_kind),
-        };
-
-        assert_eq!(
-            filter.param_entries(),
-            vec![
-                ("limit", u32::MAX.to_string()),
-                ("offset", (u32::MAX - 1).to_string()),
-                ("kind", injected_kind.to_string())
-            ]
-        );
-    }
-
-    #[test]
-    fn evidence_filter_param_entries_preserve_zero_values_and_blank_kind() {
-        let filter = SumeragiEvidenceListFilter {
-            limit: Some(0),
-            offset: Some(0),
-            kind: Some(""),
-        };
-
-        assert_eq!(
-            filter.param_entries(),
-            vec![
-                ("limit", "0".to_string()),
-                ("offset", "0".to_string()),
-                ("kind", String::new())
-            ]
-        );
-    }
-}
+mod evidence_filter_tests;
 
 #[cfg(test)]
-mod evidence_response_tests {
-    use http::Response as HttpResponse;
-    use norito::json::Value;
-
-    use super::*;
-
-    #[test]
-    fn build_evidence_request_body_serializes_hex_field() {
-        let body = Client::build_evidence_request_body("deadbeef").expect("body");
-        let value: Value = norito::json::from_slice(&body).expect("valid json");
-        let map = value.as_object().expect("payload encoded as JSON object");
-        let field = map.get("evidence_hex").expect("field present");
-        match field {
-            Value::String(s) => assert_eq!(s, "deadbeef"),
-            _ => panic!("expected string field for evidence_hex, got {field:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_evidence_post_response_returns_status_map_for_empty_body() {
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .body(Vec::new())
-            .unwrap();
-        let json = Client::parse_evidence_post_response(&response).expect("success");
-        let map = json.as_object().expect("status payload is object");
-        match map.get("status") {
-            Some(Value::Number(num)) if num.as_u64() == Some(200) => {}
-            other => panic!("unexpected status payload: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_evidence_post_response_decodes_json_body() {
-        let mut payload = norito::json::Map::new();
-        payload.insert("ok".to_owned(), Value::Bool(true));
-        let body = norito::json::to_vec(&Value::from(payload.clone())).unwrap();
-        let response = HttpResponse::builder()
-            .status(StatusCode::ACCEPTED)
-            .body(body)
-            .unwrap();
-        let json = Client::parse_evidence_post_response(&response).expect("success");
-        assert_eq!(json.as_object(), Some(&payload));
-    }
-
-    #[test]
-    fn parse_evidence_post_response_errors_on_unexpected_status() {
-        let response = HttpResponse::builder()
-            .status(StatusCode::BAD_REQUEST)
-            .body(b"nope".to_vec())
-            .unwrap();
-        assert!(Client::parse_evidence_post_response(&response).is_err());
-    }
-
-    #[test]
-    fn parse_json_ok_response_returns_decoded_value() {
-        let mut payload = norito::json::Map::new();
-        payload.insert("count".to_owned(), Value::from(42u64));
-        let body = norito::json::to_vec(&Value::from(payload.clone())).unwrap();
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .body(body)
-            .unwrap();
-        let json = Client::parse_json_ok_response(&response, "context")
-            .expect("expected successful parse");
-        assert_eq!(json.as_object(), Some(&payload));
-    }
-
-    #[test]
-    fn parse_json_ok_response_errors_on_non_ok_status() {
-        let response = HttpResponse::builder()
-            .status(StatusCode::FORBIDDEN)
-            .body(b"denied".to_vec())
-            .unwrap();
-        assert!(Client::parse_json_ok_response(&response, "context").is_err());
-    }
-
-    #[test]
-    fn parse_json_ok_response_non_ok_error_includes_status_context_and_body() {
-        let response = HttpResponse::builder()
-            .status(StatusCode::TOO_MANY_REQUESTS)
-            .body(b"slow down".to_vec())
-            .unwrap();
-        let err = Client::parse_json_ok_response(&response, "context")
-            .expect_err("non-OK response must fail");
-        let message = err.to_string();
-        assert!(message.contains("context"), "missing context: {message}");
-        assert!(message.contains("429"), "missing status: {message}");
-        assert!(message.contains("slow down"), "missing body: {message}");
-    }
-
-    #[test]
-    fn parse_json_ok_response_rejects_malformed_ok_payload() {
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .body(br#"{"count":"#.to_vec())
-            .unwrap();
-        let err = Client::parse_json_ok_response(&response, "context")
-            .expect_err("malformed JSON body must fail even with HTTP 200");
-        let message = err.to_string();
-        assert!(message.contains("context"), "missing context: {message}");
-        assert!(
-            message.contains("failed to decode JSON payload"),
-            "unexpected error: {message}"
-        );
-    }
-
-    #[test]
-    fn parse_json_ok_response_rejects_duplicate_object_keys() {
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .body(br#"{"count":1,"count":2}"#.to_vec())
-            .unwrap();
-        let err = Client::parse_json_ok_response(&response, "context")
-            .expect_err("duplicate JSON object keys must fail closed");
-        let message = err.to_string();
-        assert!(message.contains("context"), "missing context: {message}");
-        assert!(
-            message.contains("failed to decode JSON payload"),
-            "unexpected error: {message}"
-        );
-    }
-
-    #[test]
-    fn parse_json_ok_response_rejects_trailing_payload_after_valid_json() {
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .body(br#"{"count":1}{"injected":true}"#.to_vec())
-            .unwrap();
-        let err = Client::parse_json_ok_response(&response, "context")
-            .expect_err("trailing JSON payload must fail closed");
-        let message = err.to_string();
-        assert!(message.contains("context"), "missing context: {message}");
-        assert!(
-            message.contains("failed to decode JSON payload"),
-            "unexpected error: {message}"
-        );
-    }
-}
+mod evidence_response_tests;
 
 #[cfg(test)]
 fn default_alias_policy() -> sorafs_manifest::alias_cache::AliasCachePolicy {
@@ -9711,3243 +8504,8 @@ fn checked_random_keypair() -> KeyPair {
 }
 
 #[cfg(test)]
-mod evidence_http_tests {
-    use std::{
-        collections::HashMap,
-        convert::TryInto,
-        panic::{AssertUnwindSafe, catch_unwind},
-        sync::{Arc, Mutex, OnceLock},
-        time::Duration,
-    };
-
-    use http::StatusCode;
-    use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, PrivateKey, Signature};
-    use iroha_data_model::block::consensus::{
-        CertPhase as Phase, Evidence, EvidenceKind, EvidencePayload, EvidenceRecord,
-        QcVote as Vote, default_chain_order_hash,
-    };
-    use iroha_test_samples::gen_account_in;
-    use norito::json::Value;
-    use sorafs_manifest::{
-        alias_cache::unix_now_secs,
-        pin_registry::{
-            AliasBindingV1, AliasProofBundleV1, alias_merkle_root, alias_proof_signature_digest,
-        },
-    };
-
-    use super::{default_alias_policy, *};
-    use crate::{
-        http::{Method as HttpMethod, Response as HttpResponse},
-        http_default::{RequestSnapshot, with_send_hook},
-    };
-
-    pub(super) type SnapshotStore = Arc<Mutex<Vec<RequestSnapshot>>>;
-
-    pub(super) fn client_with_base_url(url: Url) -> Client {
-        let (account_id, key_pair) = gen_account_in("wonderland");
-        let config = Config {
-            chain: ChainId::from("00000000-0000-0000-0000-000000000000"),
-            key_pair,
-            account: account_id,
-            account_chain_discriminant:
-                iroha_config::parameters::defaults::common::chain_discriminant(),
-            torii_api_url: url,
-            torii_request_timeout: crate::config::DEFAULT_TORII_REQUEST_TIMEOUT,
-            basic_auth: None,
-            transaction_add_nonce: false,
-            transaction_ttl: Duration::from_secs(5),
-            transaction_status_timeout: Duration::from_secs(10),
-            connect_queue_root: crate::config::default_connect_queue_root(),
-            soracloud_http_witness_file: None,
-            sorafs_alias_cache: default_alias_policy(),
-            sorafs_anonymity_policy: AnonymityPolicy::GuardPq,
-            sorafs_rollout_phase: SorafsRolloutPhase::Canary,
-        };
-        Client::new(config)
-    }
-
-    pub(super) fn mark_data_model_compatible(client: &Client) {
-        *client
-            .data_model_compatibility
-            .lock()
-            .expect("data model compatibility lock") = DataModelCompatibility::SubmitCompatible;
-    }
-
-    pub(super) fn base_url() -> Url {
-        Url::parse("http://mock.local/").expect("valid mock URL")
-    }
-
-    pub(super) fn json_response(status: StatusCode, body: &str) -> HttpResponse<Vec<u8>> {
-        HttpResponse::builder()
-            .status(status)
-            .header("content-type", "application/json")
-            .body(body.as_bytes().to_vec())
-            .expect("response build")
-    }
-
-    pub(super) fn empty_response(status: StatusCode) -> HttpResponse<Vec<u8>> {
-        HttpResponse::builder()
-            .status(status)
-            .body(Vec::new())
-            .expect("response build")
-    }
-
-    fn norito_response<T: norito::core::NoritoSerialize>(
-        status: StatusCode,
-        value: &T,
-    ) -> HttpResponse<Vec<u8>> {
-        HttpResponse::builder()
-            .status(status)
-            .header("content-type", APPLICATION_NORITO)
-            .body(norito::to_bytes(value).expect("encode norito response"))
-            .expect("response build")
-    }
-
-    fn hook_mutex() -> &'static Mutex<()> {
-        static GUARD: OnceLock<Mutex<()>> = OnceLock::new();
-        GUARD.get_or_init(|| Mutex::new(()))
-    }
-
-    pub(super) fn with_mock_http<R>(
-        responder: impl Fn(RequestSnapshot) -> Result<HttpResponse<Vec<u8>>> + Send + Sync + 'static,
-        f: impl FnOnce() -> R,
-    ) -> R {
-        with_send_hook(Arc::new(responder), f)
-    }
-
-    pub(super) fn respond_with(
-        store: &SnapshotStore,
-        response: HttpResponse<Vec<u8>>,
-    ) -> impl Fn(RequestSnapshot) -> Result<HttpResponse<Vec<u8>>> + Send + Sync + 'static {
-        let store = Arc::clone(store);
-        move |snapshot| {
-            store.lock().expect("lock snapshot store").push(snapshot);
-            Ok(response.clone())
-        }
-    }
-
-    pub(super) fn assert_single_accept_header(snapshot: &RequestSnapshot, expected: &str) {
-        let accept_headers: Vec<_> = snapshot
-            .headers
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case("accept"))
-            .collect();
-        assert_eq!(
-            accept_headers.len(),
-            1,
-            "expected a single Accept header on {}: {:?}",
-            snapshot.url.path(),
-            snapshot.headers
-        );
-        assert_eq!(accept_headers[0].1, expected);
-    }
-
-    #[test]
-    fn post_account_resolve_builds_request() {
-        let client = client_with_base_url(base_url());
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let literal = "alice@banka.dataspace";
-
-        with_mock_http(respond_with(&snapshots, response), || {
-            let resp = client
-                .post_account_resolve(literal)
-                .expect("post account resolve");
-            assert_eq!(resp.status(), StatusCode::OK);
-        });
-
-        let store = snapshots.lock().expect("lock snapshot store");
-        assert_eq!(store.len(), 1);
-        let snapshot = &store[0];
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(
-            snapshot.url.as_str(),
-            "http://mock.local/v1/accounts/resolve"
-        );
-        let body = String::from_utf8(snapshot.body.clone()).expect("utf8 body");
-        assert_eq!(body, format!("{{\"literal\":\"{literal}\"}}"));
-        let has_content_type = snapshot.headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("content-type") && value == APPLICATION_JSON
-        });
-        assert!(has_content_type, "Content-Type header missing");
-    }
-
-    #[test]
-    fn post_multisig_proposals_query_builds_request() {
-        let client = client_with_base_url(base_url());
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let account_id = AccountId::new(checked_random_keypair().public_key().clone());
-        let account_id_literal = account_id.to_string();
-        let proposal_id = "a".repeat(64);
-        let response = json_response(
-            StatusCode::OK,
-            &format!(
-                concat!(
-                    "{{\"resolved_multisig_account_id\":\"{account_id}\",\"proposals\":[{{",
-                    "\"proposal_id\":\"{proposal_id}\",\"instructions_hash\":\"{proposal_id}\",",
-                    "\"operation_type\":\"ONCHAIN_MULTISIG\",\"intent\":null,",
-                    "\"proposal\":{{\"instructions\":[],\"proposed_at_ms\":1,\"expires_at_ms\":2,",
-                    "\"approvals\":[],\"is_relayed\":null}},\"status\":\"COLLECTING_SIGNATURES\",",
-                    "\"terminal_at_ms\":null}}]}}"
-                ),
-                account_id = account_id,
-                proposal_id = proposal_id,
-            ),
-        );
-
-        with_mock_http(respond_with(&snapshots, response), || {
-            let request = MultisigProposalsQueryRequest {
-                multisig_account_id: Some(account_id.clone()),
-                multisig_account_alias: None,
-                status: vec!["COLLECTING_SIGNATURES".to_owned()],
-                cursor: None,
-                limit: None,
-            };
-            let resp = client
-                .post_multisig_proposals_query(&request)
-                .expect("post multisig proposals query");
-            assert_eq!(resp.resolved_multisig_account_id, account_id);
-            assert_eq!(resp.proposals.len(), 1);
-            assert_eq!(resp.proposals[0].proposal_id, proposal_id);
-            assert_eq!(resp.proposals[0].operation_type, "ONCHAIN_MULTISIG");
-            assert_eq!(resp.proposals[0].status, "COLLECTING_SIGNATURES");
-            assert!(resp.proposals[0].intent.is_none());
-            assert!(resp.proposals[0].terminal_at_ms.is_none());
-        });
-
-        let store = snapshots.lock().expect("lock snapshot store");
-        assert_eq!(store.len(), 1);
-        let snapshot = &store[0];
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(
-            snapshot.url.as_str(),
-            "http://mock.local/v1/multisig/proposals/query"
-        );
-        let body: Value = norito::json::from_slice(&snapshot.body).expect("decode request body");
-        assert_eq!(
-            body["multisig_account_id"].as_str(),
-            Some(account_id_literal.as_str())
-        );
-        assert_eq!(body["status"][0].as_str(), Some("COLLECTING_SIGNATURES"));
-        let has_content_type = snapshot.headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("content-type") && value == APPLICATION_JSON
-        });
-        assert!(has_content_type, "Content-Type header missing");
-        let has_accept = snapshot
-            .headers
-            .iter()
-            .any(|(name, value)| name.eq_ignore_ascii_case("accept") && value == APPLICATION_JSON);
-        assert!(has_accept, "Accept header missing");
-    }
-
-    #[test]
-    fn multisig_proposal_reads_reject_missing_or_ambiguous_selectors_before_io() {
-        let client = client_with_base_url(base_url());
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let account_id = AccountId::new(checked_random_keypair().public_key().clone());
-        let response = json_response(StatusCode::OK, "{}");
-
-        with_mock_http(respond_with(&snapshots, response), || {
-            for request in [
-                MultisigProposalsQueryRequest {
-                    multisig_account_id: None,
-                    multisig_account_alias: None,
-                    status: Vec::new(),
-                    cursor: None,
-                    limit: None,
-                },
-                MultisigProposalsQueryRequest {
-                    multisig_account_id: Some(account_id.clone()),
-                    multisig_account_alias: Some("cbdc@hbl.sbp".to_owned()),
-                    status: Vec::new(),
-                    cursor: None,
-                    limit: None,
-                },
-            ] {
-                let error = client
-                    .post_multisig_proposals_query(&request)
-                    .expect_err("authority selector must be exact");
-                assert!(error.to_string().contains("exactly one"));
-            }
-
-            let request = MultisigProposalsResolveRequest {
-                multisig_account_id: Some(account_id.clone()),
-                multisig_account_alias: None,
-                proposal_id: None,
-                instructions_hash: None,
-            };
-            let error = client
-                .post_multisig_proposals_resolve(&request)
-                .expect_err("proposal selector is required");
-            assert!(error.to_string().contains("exactly one"));
-
-            let hash = "a".repeat(64);
-            let request = MultisigProposalsResolveRequest {
-                multisig_account_id: Some(account_id),
-                multisig_account_alias: None,
-                proposal_id: Some(hash.clone()),
-                instructions_hash: Some(hash),
-            };
-            let error = client
-                .post_multisig_proposals_resolve(&request)
-                .expect_err("dual proposal selectors must fail");
-            assert!(error.to_string().contains("exactly one"));
-        });
-
-        assert!(
-            snapshots.lock().expect("lock snapshot store").is_empty(),
-            "invalid selectors must not issue HTTP requests"
-        );
-    }
-
-    #[test]
-    fn post_multisig_proposals_resolve_builds_selector_explicit_request() {
-        let client = client_with_base_url(base_url());
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let account_id = AccountId::new(checked_random_keypair().public_key().clone());
-        let instructions = Vec::<iroha_data_model::isi::InstructionBox>::new();
-        let proposal_id = HashOf::new(&instructions).to_string();
-        let response = json_response(
-            StatusCode::OK,
-            &format!(
-                concat!(
-                    "{{\"resolved_multisig_account_id\":\"{account_id}\",",
-                    "\"proposal_id\":\"{proposal_id}\",\"instructions_hash\":\"{proposal_id}\",",
-                    "\"operation_type\":\"ONCHAIN_MULTISIG\",\"intent\":null,",
-                    "\"proposal\":{{\"instructions\":[],\"proposed_at_ms\":1,\"expires_at_ms\":2,",
-                    "\"approvals\":[],\"is_relayed\":null}},\"status\":\"COLLECTING_SIGNATURES\",",
-                    "\"terminal_at_ms\":null}}"
-                ),
-                account_id = account_id,
-                proposal_id = proposal_id,
-            ),
-        );
-        let request = MultisigProposalsResolveRequest {
-            multisig_account_id: Some(account_id.clone()),
-            multisig_account_alias: None,
-            proposal_id: Some(proposal_id.clone()),
-            instructions_hash: None,
-        };
-
-        with_mock_http(respond_with(&snapshots, response), || {
-            let decoded = client
-                .post_multisig_proposals_resolve(&request)
-                .expect("post multisig proposal resolve");
-            assert_eq!(decoded.resolved_multisig_account_id, account_id);
-            assert_eq!(decoded.proposal_id, proposal_id);
-        });
-
-        let store = snapshots.lock().expect("lock snapshot store");
-        assert_eq!(store.len(), 1);
-        let snapshot = &store[0];
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(
-            snapshot.url.as_str(),
-            "http://mock.local/v1/multisig/proposals/resolve"
-        );
-        assert!(snapshot.headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("accept") && value == APPLICATION_JSON
-        }));
-        let body: Value = norito::json::from_slice(&snapshot.body).expect("decode request body");
-        assert_eq!(body["proposal_id"].as_str(), Some(proposal_id.as_str()));
-        assert!(body["instructions_hash"].is_null());
-    }
-
-    #[test]
-    fn post_multisig_propose_encodes_instruction_boxes_as_native_norito_json() {
-        use base64::Engine as _;
-        use iroha_data_model::prelude as dm;
-
-        let client = client_with_base_url(base_url());
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let multisig_account_id = AccountId::new(checked_random_keypair().public_key().clone());
-        let signer_account_id = AccountId::new(checked_random_keypair().public_key().clone());
-        let instruction: dm::InstructionBox =
-            dm::Log::new(dm::Level::INFO, "hello multisig".to_owned()).into();
-        let proposal_id = "a".repeat(64);
-        let response = json_response(
-            StatusCode::OK,
-            &format!(
-                "{{\"ok\":true,\"resolved_multisig_account_id\":\"{multisig_account_id}\",\"submitted\":false,\"proposal_id\":\"{proposal_id}\",\"instructions_hash\":\"{proposal_id}\",\"tx_hash_hex\":null,\"executed_tx_hash_hex\":null,\"creation_time_ms\":123,\"signing_message_b64\":\"AQ==\"}}"
-            ),
-        );
-        let request = MultisigProposeRequest {
-            multisig_account_id: Some(multisig_account_id.clone()),
-            multisig_account_alias: None,
-            signer_account_id,
-            public_key_hex: None,
-            signature_b64: None,
-            creation_time_ms: Some(123),
-            fee_payment: FeePaymentIntent::authority(Vec::new(), None),
-            memo: Some("invoice 42".to_owned()),
-            instructions: vec![instruction.clone()],
-        };
-
-        with_mock_http(respond_with(&snapshots, response), || {
-            let resp = client
-                .post_multisig_propose(&request)
-                .expect("post multisig propose");
-            assert!(resp.ok);
-            assert_eq!(resp.resolved_multisig_account_id, multisig_account_id);
-            assert_eq!(resp.submitted, Some(false));
-            assert_eq!(resp.signing_message_b64.as_deref(), Some("AQ=="));
-        });
-
-        let store = snapshots.lock().expect("lock snapshot store");
-        assert_eq!(store.len(), 1);
-        let snapshot = &store[0];
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(
-            snapshot.url.as_str(),
-            "http://mock.local/v1/multisig/propose"
-        );
-        let body: Value = norito::json::from_slice(&snapshot.body).expect("decode request body");
-        assert_eq!(body["memo"].as_str(), Some("invoice 42"));
-        let encoded_instruction = body["instructions"][0]
-            .as_str()
-            .expect("native instruction base64");
-        let instruction_bytes = base64::engine::general_purpose::STANDARD
-            .decode(encoded_instruction)
-            .expect("base64 instruction bytes");
-        let decoded_instruction: dm::InstructionBox =
-            norito::decode_from_bytes(&instruction_bytes).expect("native instruction box");
-        assert_eq!(
-            norito::to_bytes(&decoded_instruction).expect("encode decoded instruction"),
-            norito::to_bytes(&instruction).expect("encode original instruction")
-        );
-        assert!(
-            snapshot.headers.iter().any(|(name, value)| {
-                name.eq_ignore_ascii_case("content-type") && value == APPLICATION_JSON
-            }),
-            "Content-Type header missing"
-        );
-        assert!(
-            snapshot
-                .headers
-                .iter()
-                .any(|(name, value)| name.eq_ignore_ascii_case("accept")
-                    && value == APPLICATION_JSON),
-            "Accept header missing"
-        );
-    }
-
-    #[test]
-    fn post_multisig_propose_propagates_server_rejection() {
-        use iroha_data_model::prelude as dm;
-
-        let client = client_with_base_url(base_url());
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let multisig_account_id = AccountId::new(checked_random_keypair().public_key().clone());
-        let signer_account_id = AccountId::new(checked_random_keypair().public_key().clone());
-        let request = MultisigProposeRequest {
-            multisig_account_id: Some(multisig_account_id),
-            multisig_account_alias: None,
-            signer_account_id,
-            public_key_hex: None,
-            signature_b64: None,
-            creation_time_ms: Some(123),
-            fee_payment: FeePaymentIntent::authority(Vec::new(), None),
-            memo: None,
-            instructions: vec![dm::Log::new(dm::Level::INFO, "reject me".to_owned()).into()],
-        };
-        let response = json_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "{\"error\":\"malformed native instruction frame\"}",
-        );
-
-        let err = with_mock_http(respond_with(&snapshots, response), || {
-            client
-                .post_multisig_propose(&request)
-                .expect_err("server rejection must be surfaced")
-        });
-
-        let message = err.to_string();
-        assert!(
-            message.contains("failed to propose multisig instruction batch"),
-            "unexpected error: {message}"
-        );
-        let store = snapshots.lock().expect("lock snapshot store");
-        assert_eq!(store.len(), 1);
-    }
-
-    #[test]
-    fn post_multisig_propose_rejects_malformed_success_response() {
-        use iroha_data_model::prelude as dm;
-
-        let client = client_with_base_url(base_url());
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let multisig_account_id = AccountId::new(checked_random_keypair().public_key().clone());
-        let signer_account_id = AccountId::new(checked_random_keypair().public_key().clone());
-        let request = MultisigProposeRequest {
-            multisig_account_id: Some(multisig_account_id),
-            multisig_account_alias: None,
-            signer_account_id,
-            public_key_hex: None,
-            signature_b64: None,
-            creation_time_ms: Some(123),
-            fee_payment: FeePaymentIntent::authority(Vec::new(), None),
-            memo: None,
-            instructions: vec![dm::Log::new(dm::Level::INFO, "bad response".to_owned()).into()],
-        };
-        let response = json_response(StatusCode::OK, "{\"ok\":true}");
-
-        let err = with_mock_http(respond_with(&snapshots, response), || {
-            client
-                .post_multisig_propose(&request)
-                .expect_err("malformed success response must be rejected")
-        });
-
-        let message = err.to_string();
-        assert!(
-            message.contains("failed to decode multisig propose response"),
-            "unexpected error: {message}"
-        );
-        let store = snapshots.lock().expect("lock snapshot store");
-        assert_eq!(store.len(), 1);
-    }
-
-    #[test]
-    fn post_multisig_propose_rejects_malformed_response_metadata() {
-        use iroha_data_model::prelude as dm;
-
-        let client = client_with_base_url(base_url());
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let multisig_account_id = AccountId::new(checked_random_keypair().public_key().clone());
-        let signer_account_id = AccountId::new(checked_random_keypair().public_key().clone());
-        let request = MultisigProposeRequest {
-            multisig_account_id: Some(multisig_account_id.clone()),
-            multisig_account_alias: None,
-            signer_account_id,
-            public_key_hex: None,
-            signature_b64: None,
-            creation_time_ms: Some(123),
-            fee_payment: FeePaymentIntent::authority(Vec::new(), None),
-            memo: None,
-            instructions: vec![dm::Log::new(dm::Level::INFO, "bad metadata".to_owned()).into()],
-        };
-        let bad_hash_response = json_response(
-            StatusCode::OK,
-            &format!(
-                "{{\"ok\":true,\"resolved_multisig_account_id\":\"{multisig_account_id}\",\"instructions_hash\":\"aa\"}}"
-            ),
-        );
-
-        let err = with_mock_http(respond_with(&snapshots, bad_hash_response), || {
-            client
-                .post_multisig_propose(&request)
-                .expect_err("short response hash must be rejected")
-        });
-        assert!(
-            err.to_string()
-                .contains("failed to validate multisig propose response"),
-            "unexpected error: {err}"
-        );
-
-        let bad_signing_response = json_response(
-            StatusCode::OK,
-            &format!(
-                "{{\"ok\":true,\"resolved_multisig_account_id\":\"{multisig_account_id}\",\"signing_message_b64\":\"not base64\"}}"
-            ),
-        );
-        let err = with_mock_http(respond_with(&snapshots, bad_signing_response), || {
-            client
-                .post_multisig_propose(&request)
-                .expect_err("bad signing message must be rejected")
-        });
-        assert!(
-            err.to_string()
-                .contains("failed to validate multisig propose response"),
-            "unexpected error: {err}"
-        );
-
-        let empty_signing_response = json_response(
-            StatusCode::OK,
-            &format!(
-                "{{\"ok\":true,\"resolved_multisig_account_id\":\"{multisig_account_id}\",\"signing_message_b64\":\"\"}}"
-            ),
-        );
-        let err = with_mock_http(respond_with(&snapshots, empty_signing_response), || {
-            client
-                .post_multisig_propose(&request)
-                .expect_err("empty signing message must be rejected")
-        });
-        assert!(
-            err.to_string()
-                .contains("failed to validate multisig propose response"),
-            "unexpected error: {err}"
-        );
-
-        let false_ok_response = json_response(
-            StatusCode::OK,
-            &format!("{{\"ok\":false,\"resolved_multisig_account_id\":\"{multisig_account_id}\"}}"),
-        );
-        let err = with_mock_http(respond_with(&snapshots, false_ok_response), || {
-            client
-                .post_multisig_propose(&request)
-                .expect_err("false ok response must be rejected")
-        });
-        assert!(
-            err.to_string()
-                .contains("failed to validate multisig propose response"),
-            "unexpected error: {err}"
-        );
-
-        let store = snapshots.lock().expect("lock snapshot store");
-        assert_eq!(store.len(), 4);
-    }
-
-    #[test]
-    fn post_zk_ivm_prove_json_builds_request() {
-        let client = client_with_base_url(base_url());
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{\"job_id\":\"abc\"}");
-        let req = norito::json!({
-            "vk_ref": { "backend": "halo2/ipa", "name": "vk_main" },
-            "authority": { "placeholder": true },
-            "fee_payment": {
-                "payer": "authority",
-                "value": { "charge_limits": [], "gas_limit": 123 }
-            },
-            "metadata": {},
-            "bytecode": { "placeholder": true },
-            "proved": { "placeholder": true },
-        });
-
-        with_mock_http(respond_with(&snapshots, response), || {
-            let resp = client
-                .post_zk_ivm_prove_json(&req)
-                .expect("post zk ivm prove json");
-            assert_eq!(resp["job_id"].as_str(), Some("abc"));
-        });
-
-        let store = snapshots.lock().expect("lock snapshot store");
-        assert_eq!(store.len(), 1);
-        let snapshot = &store[0];
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.as_str(), "http://mock.local/v1/zk/ivm/prove");
-        let body: Value = norito::json::from_slice(&snapshot.body).expect("decode request body");
-        assert_eq!(body, req);
-        let has_content_type = snapshot.headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("content-type") && value == APPLICATION_JSON
-        });
-        assert!(has_content_type, "Content-Type header missing");
-    }
-
-    #[test]
-    fn post_zk_ivm_derive_json_builds_request() {
-        let client = client_with_base_url(base_url());
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{\"proved\": {\"placeholder\": true}}");
-        let req = norito::json!({
-            "vk_ref": { "backend": "halo2/ipa", "name": "vk_main" },
-            "authority": { "placeholder": true },
-            "fee_payment": {
-                "payer": "authority",
-                "value": { "charge_limits": [], "gas_limit": 123 }
-            },
-            "metadata": {},
-            "bytecode": { "placeholder": true },
-        });
-
-        with_mock_http(respond_with(&snapshots, response), || {
-            let resp = client
-                .post_zk_ivm_derive_json(&req)
-                .expect("post zk ivm derive json");
-            assert!(resp.get("proved").is_some());
-        });
-
-        let store = snapshots.lock().expect("lock snapshot store");
-        assert_eq!(store.len(), 1);
-        let snapshot = &store[0];
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.as_str(), "http://mock.local/v1/zk/ivm/derive");
-        let body: Value = norito::json::from_slice(&snapshot.body).expect("decode request body");
-        assert_eq!(body, req);
-        let has_content_type = snapshot.headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("content-type") && value == APPLICATION_JSON
-        });
-        assert!(has_content_type, "Content-Type header missing");
-    }
-
-    #[test]
-    fn post_zk_ivm_json_rejects_bad_vk_ref_before_request() {
-        let client = client_with_base_url(base_url());
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{\"job_id\":\"abc\"}");
-
-        for req in [
-            norito::json!({ "authority": { "placeholder": true } }),
-            norito::json!({ "vk_ref": "halo2/ipa:vk_main" }),
-            norito::json!({ "vk_ref": { "backend": "aztec/plonkish/private-kernel", "name": "vk_main" } }),
-            norito::json!({ "vk_ref": { "backend": "halo2/ipa", "name": "   " } }),
-        ] {
-            let derive_err = with_mock_http(respond_with(&snapshots, response.clone()), || {
-                client
-                    .post_zk_ivm_derive_json(&req)
-                    .expect_err("bad derive vk_ref must be rejected")
-            });
-            assert!(
-                derive_err.to_string().contains("vk_ref"),
-                "unexpected derive error: {derive_err}"
-            );
-
-            let prove_err = with_mock_http(respond_with(&snapshots, response.clone()), || {
-                client
-                    .post_zk_ivm_prove_json(&req)
-                    .expect_err("bad prove vk_ref must be rejected")
-            });
-            assert!(
-                prove_err.to_string().contains("vk_ref"),
-                "unexpected prove error: {prove_err}"
-            );
-        }
-
-        assert!(
-            snapshots.lock().expect("lock snapshot store").is_empty(),
-            "rejected IVM JSON must not be sent"
-        );
-    }
-
-    fn vk_submission_json(
-        authority: &AccountId,
-        overrides: &[(&str, norito::json::Value)],
-    ) -> norito::json::Value {
-        use base64::Engine as _;
-
-        let backend = "halo2/ipa";
-        let vk_bytes = vec![1, 2, 3];
-        let mut object = norito::json::Map::new();
-        object.insert("backend".into(), norito::json::Value::from(backend));
-        object.insert("name".into(), norito::json::Value::from("vk_main"));
-        object.insert(
-            "authority".into(),
-            norito::json::Value::from(authority.to_string()),
-        );
-        object.insert("version".into(), norito::json::Value::from(1u64));
-        object.insert("circuit_id".into(), norito::json::Value::from("transfer"));
-        object.insert(
-            "public_inputs_schema_hash_hex".into(),
-            norito::json::Value::from("aa".repeat(32)),
-        );
-        object.insert(
-            "gas_schedule_id".into(),
-            norito::json::Value::from("halo2_default"),
-        );
-        object.insert(
-            "commitment_hex".into(),
-            norito::json::Value::from(
-                zk_vk_commitment_hex(backend, &vk_bytes).expect("vk commitment"),
-            ),
-        );
-        object.insert(
-            "vk_bytes".into(),
-            norito::json::Value::from(base64::engine::general_purpose::STANDARD.encode(vk_bytes)),
-        );
-        object.insert("vk_len".into(), norito::json::Value::from(3u64));
-        object.insert("status".into(), norito::json::Value::from("Active"));
-
-        for (key, value) in overrides {
-            object.insert((*key).into(), value.clone());
-        }
-        norito::json::Value::Object(object)
-    }
-
-    fn vk_transaction_draft_response(
-        chain: &ChainId,
-        authority: &AccountId,
-        request: &norito::json::Value,
-        operation: ZkVkDraftOperation,
-    ) -> HttpResponse<Vec<u8>> {
-        use iroha_data_model::{
-            isi::verifying_keys::{RegisterVerifyingKey, UpdateVerifyingKey},
-            proof::VerifyingKeyId,
-            transaction::FeePaymentIntent,
-        };
-
-        let id = VerifyingKeyId::new("halo2/ipa", "vk_main");
-        let record =
-            expected_zk_vk_record_from_request(request).expect("build expected VK draft record");
-        let instruction = match operation {
-            ZkVkDraftOperation::Register => {
-                InstructionBox::from(RegisterVerifyingKey { id, record })
-            }
-            ZkVkDraftOperation::Update => InstructionBox::from(UpdateVerifyingKey { id, record }),
-        };
-        let builder = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions(core::iter::once(instruction));
-        let value = norito::json!({
-            "submitted": false,
-            "transaction_payload_b64": base64::engine::general_purpose::STANDARD
-                .encode(builder.encode_payload()),
-            "signing_message_b64": base64::engine::general_purpose::STANDARD
-                .encode(HashOf::new(builder.payload()).as_ref()),
-        });
-        json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&value).expect("encode VK draft response"),
-        )
-    }
-
-    #[test]
-    fn post_zk_vk_register_update_return_validated_local_signing_drafts() {
-        let client = client_with_base_url(base_url());
-        let authority = client.account.clone();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let register_req = vk_submission_json(&authority, &[]);
-        let update_req = vk_submission_json(
-            &authority,
-            &[
-                ("version", norito::json::Value::from(2u64)),
-                ("status", norito::json::Value::from("Withdrawn")),
-                ("gas_schedule_id", norito::json::Value::Null),
-            ],
-        );
-        let register_response = vk_transaction_draft_response(
-            &client.chain,
-            &authority,
-            &register_req,
-            ZkVkDraftOperation::Register,
-        );
-        let update_response = vk_transaction_draft_response(
-            &client.chain,
-            &authority,
-            &update_req,
-            ZkVkDraftOperation::Update,
-        );
-
-        let responder = {
-            let snapshots = Arc::clone(&snapshots);
-            move |snapshot: RequestSnapshot| {
-                let response = match snapshot.url.path() {
-                    "/v1/zk/vk/register" => register_response.clone(),
-                    "/v1/zk/vk/update" => update_response.clone(),
-                    path => return Err(eyre!("unexpected VK draft request path: {path}")),
-                };
-                snapshots
-                    .lock()
-                    .expect("lock snapshot store")
-                    .push(snapshot);
-                Ok(response)
-            }
-        };
-        with_mock_http(responder, || {
-            let register_draft = client
-                .post_zk_vk_register(&register_req)
-                .expect("post register vk");
-            let update_draft = client
-                .post_zk_vk_update(&update_req)
-                .expect("post update vk");
-            assert!(!register_draft.submitted);
-            assert!(!update_draft.submitted);
-        });
-
-        let store = snapshots.lock().expect("lock snapshot store");
-        assert_eq!(store.len(), 2);
-        assert_eq!(store[0].method, HttpMethod::POST);
-        assert_eq!(store[0].url.as_str(), "http://mock.local/v1/zk/vk/register");
-        let register_body: Value =
-            norito::json::from_slice(&store[0].body).expect("decode register body");
-        assert_eq!(
-            register_body["public_inputs_schema_hash_hex"].as_str(),
-            Some("aa".repeat(32).as_str())
-        );
-        assert!(register_body.get("private_key").is_none());
-        assert_eq!(register_body["status"].as_str(), Some("Active"));
-        assert_eq!(store[1].method, HttpMethod::POST);
-        assert_eq!(store[1].url.as_str(), "http://mock.local/v1/zk/vk/update");
-        let update_body: Value =
-            norito::json::from_slice(&store[1].body).expect("decode update body");
-        assert!(update_body["gas_schedule_id"].is_null());
-        assert_eq!(update_body["status"].as_str(), Some("Withdrawn"));
-    }
-
-    #[test]
-    fn post_zk_vk_register_rejects_response_not_bound_to_payload() {
-        use base64::Engine as _;
-
-        let client = client_with_base_url(base_url());
-        let authority = client.account.clone();
-        let request = vk_submission_json(&authority, &[]);
-        let valid_response = vk_transaction_draft_response(
-            &client.chain,
-            &authority,
-            &request,
-            ZkVkDraftOperation::Register,
-        );
-        let mut response_body: Value =
-            norito::json::from_slice(valid_response.body()).expect("decode valid VK draft");
-        response_body["signing_message_b64"] =
-            norito::json::Value::from(base64::engine::general_purpose::STANDARD.encode([0_u8; 32]));
-        let response = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&response_body).expect("encode mismatched VK draft"),
-        );
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let error = with_mock_http(respond_with(&snapshots, response), || {
-            client
-                .post_zk_vk_register(&request)
-                .expect_err("mismatched signing message must be rejected")
-        });
-
-        assert!(
-            error.to_string().contains("does not match"),
-            "unexpected draft validation error: {error}"
-        );
-        assert_eq!(snapshots.lock().expect("lock snapshot store").len(), 1);
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn post_zk_vk_register_update_reject_malformed_inputs_before_request() {
-        let client = client_with_base_url(base_url());
-        let authority = client.account.clone();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = empty_response(StatusCode::OK);
-
-        for req in [
-            vk_submission_json(
-                &authority,
-                &[("backend", norito::json::Value::from("mock/dev"))],
-            ),
-            vk_submission_json(
-                &authority,
-                &[("backend", norito::json::Value::from("halo2/ipa/orchard"))],
-            ),
-            vk_submission_json(&authority, &[("name", norito::json::Value::from("   "))]),
-            vk_submission_json(
-                &authority,
-                &[("name", norito::json::Value::from("scope:vk"))],
-            ),
-            vk_submission_json(&authority, &[("backend", norito::json::Value::from(7u64))]),
-            norito::json!({ "name": "vk_main" }),
-        ] {
-            let register_err = with_mock_http(respond_with(&snapshots, response.clone()), || {
-                client
-                    .post_zk_vk_register(&req)
-                    .expect_err("bad VK register JSON must be rejected")
-            });
-            assert!(
-                register_err.to_string().contains("backend")
-                    || register_err.to_string().contains("name"),
-                "unexpected register error: {register_err}"
-            );
-
-            let update_err = with_mock_http(respond_with(&snapshots, response.clone()), || {
-                client
-                    .post_zk_vk_update(&req)
-                    .expect_err("bad VK update JSON must be rejected")
-            });
-            assert!(
-                update_err.to_string().contains("backend")
-                    || update_err.to_string().contains("name"),
-                "unexpected update error: {update_err}"
-            );
-        }
-
-        for req in [
-            vk_submission_json(&authority, &[("authority", norito::json::Value::Null)]),
-            vk_submission_json(
-                &authority,
-                &[("authority", norito::json::Value::from("   "))],
-            ),
-            vk_submission_json(
-                &authority,
-                &[("private_key", norito::json::Value::from("ed25519:retired"))],
-            ),
-        ] {
-            let register_err = with_mock_http(respond_with(&snapshots, response.clone()), || {
-                client
-                    .post_zk_vk_register(&req)
-                    .expect_err("VK register JSON with invalid identity fields must be rejected")
-            });
-            assert!(
-                register_err.to_string().contains("authority")
-                    || register_err.to_string().contains("private_key"),
-                "unexpected register error: {register_err}"
-            );
-
-            let update_err = with_mock_http(respond_with(&snapshots, response.clone()), || {
-                client
-                    .post_zk_vk_update(&req)
-                    .expect_err("VK update JSON with invalid identity fields must be rejected")
-            });
-            assert!(
-                update_err.to_string().contains("authority")
-                    || update_err.to_string().contains("private_key"),
-                "unexpected update error: {update_err}"
-            );
-        }
-
-        for (req, expected) in [
-            (
-                vk_submission_json(&authority, &[("version", norito::json::Value::from(0u64))]),
-                "version",
-            ),
-            (
-                vk_submission_json(
-                    &authority,
-                    &[(
-                        "public_inputs_schema_hash_hex",
-                        norito::json::Value::from("abc"),
-                    )],
-                ),
-                "public_inputs_schema_hash_hex",
-            ),
-            (
-                vk_submission_json(
-                    &authority,
-                    &[("gas_schedule_id", norito::json::Value::from("   "))],
-                ),
-                "gas_schedule_id",
-            ),
-            (
-                vk_submission_json(
-                    &authority,
-                    &[("max_proof_bytes", norito::json::Value::from(u64::MAX))],
-                ),
-                "max_proof_bytes",
-            ),
-            (
-                vk_submission_json(
-                    &authority,
-                    &[("status", norito::json::Value::from("retired"))],
-                ),
-                "status",
-            ),
-            (
-                vk_submission_json(
-                    &authority,
-                    &[
-                        ("activation_height", norito::json::Value::from(8u64)),
-                        ("withdraw_height", norito::json::Value::from(7u64)),
-                    ],
-                ),
-                "withdraw_height",
-            ),
-            (
-                vk_submission_json(&authority, &[("vk_bytes", norito::json::Value::from(""))]),
-                "vk_bytes",
-            ),
-            (
-                vk_submission_json(&authority, &[("vk_len", norito::json::Value::from(99u64))]),
-                "vk_len",
-            ),
-            (
-                vk_submission_json(
-                    &authority,
-                    &[("commitment_hex", norito::json::Value::from("00".repeat(32)))],
-                ),
-                "commitment_hex",
-            ),
-            (
-                vk_submission_json(
-                    &authority,
-                    &[
-                        ("vk_bytes", norito::json::Value::Null),
-                        ("commitment_hex", norito::json::Value::Null),
-                    ],
-                ),
-                "commitment_hex",
-            ),
-        ] {
-            let register_err = with_mock_http(respond_with(&snapshots, response.clone()), || {
-                client
-                    .post_zk_vk_register(&req)
-                    .expect_err("malformed VK register JSON must be rejected")
-            });
-            assert!(
-                register_err.to_string().contains(expected),
-                "unexpected register error for {expected}: {register_err}"
-            );
-
-            let update_err = with_mock_http(respond_with(&snapshots, response.clone()), || {
-                client
-                    .post_zk_vk_update(&req)
-                    .expect_err("malformed VK update JSON must be rejected")
-            });
-            assert!(
-                update_err.to_string().contains(expected),
-                "unexpected update error for {expected}: {update_err}"
-            );
-        }
-
-        assert!(
-            snapshots.lock().expect("lock snapshot store").is_empty(),
-            "rejected VK JSON must not be sent"
-        );
-    }
-
-    #[test]
-    fn get_zk_ivm_prove_job_json_builds_request() {
-        let client = client_with_base_url(base_url());
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{\"job_id\":\"abc\",\"status\":\"done\"}");
-
-        with_mock_http(respond_with(&snapshots, response), || {
-            let resp = client
-                .get_zk_ivm_prove_job_json("abc")
-                .expect("get zk ivm prove job json");
-            assert_eq!(resp["status"].as_str(), Some("done"));
-        });
-
-        let store = snapshots.lock().expect("lock snapshot store");
-        assert_eq!(store.len(), 1);
-        let snapshot = &store[0];
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(
-            snapshot.url.as_str(),
-            "http://mock.local/v1/zk/ivm/prove/abc"
-        );
-    }
-
-    #[test]
-    fn delete_zk_ivm_prove_job_json_builds_request() {
-        let client = client_with_base_url(base_url());
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{\"job_id\":\"abc\"}");
-
-        with_mock_http(respond_with(&snapshots, response), || {
-            let resp = client
-                .delete_zk_ivm_prove_job_json("abc")
-                .expect("delete zk ivm prove job json");
-            assert_eq!(resp["job_id"].as_str(), Some("abc"));
-        });
-
-        let store = snapshots.lock().expect("lock snapshot store");
-        assert_eq!(store.len(), 1);
-        let snapshot = &store[0];
-        assert_eq!(snapshot.method, HttpMethod::DELETE);
-        assert_eq!(
-            snapshot.url.as_str(),
-            "http://mock.local/v1/zk/ivm/prove/abc"
-        );
-    }
-
-    type SorafsFetchHook = Arc<
-        dyn Fn(
-                &CarBuildPlan,
-                &SorafsGatewayFetchConfig,
-                &[SorafsGatewayProviderInput],
-                &SorafsGatewayFetchOptions,
-            ) -> Result<SorafsFetchOutcome, SorafsFetchError>
-            + Send
-            + Sync,
-    >;
-
-    fn sorafs_fetch_hook_slot() -> &'static Mutex<Option<SorafsFetchHook>> {
-        static HOOK: OnceLock<Mutex<Option<SorafsFetchHook>>> = OnceLock::new();
-        HOOK.get_or_init(|| Mutex::new(None))
-    }
-
-    /// Fetch the currently installed mocked gateway fetch hook, if any.
-    pub(super) fn sorafs_fetch_hook() -> Option<SorafsFetchHook> {
-        sorafs_fetch_hook_slot()
-            .lock()
-            .expect("lock fetch hook slot")
-            .clone()
-    }
-
-    /// Install a mocked gateway fetch hook for the duration of the provided closure.
-    pub(super) fn with_mock_sorafs_fetch<R>(
-        hook: impl Fn(
-            &CarBuildPlan,
-            &SorafsGatewayFetchConfig,
-            &[SorafsGatewayProviderInput],
-            &SorafsGatewayFetchOptions,
-        ) -> Result<SorafsFetchOutcome, SorafsFetchError>
-        + Send
-        + Sync
-        + 'static,
-        f: impl FnOnce() -> R,
-    ) -> R {
-        let _guard = hook_mutex().lock().expect("acquire hook mutex");
-        *sorafs_fetch_hook_slot()
-            .lock()
-            .expect("lock fetch hook slot") = Some(Arc::new(hook));
-        let outcome = catch_unwind(AssertUnwindSafe(f));
-        *sorafs_fetch_hook_slot()
-            .lock()
-            .expect("lock fetch hook slot") = None;
-        match outcome {
-            Ok(value) => value,
-            Err(panic) => std::panic::resume_unwind(panic),
-        }
-    }
-
-    fn alias_proof_bundle(generated: u64, expires: u64) -> AliasProofBundleV1 {
-        let mut bundle = AliasProofBundleV1 {
-            binding: AliasBindingV1 {
-                alias: "docs/sora".to_owned(),
-                manifest_cid: sorafs_manifest::canonical_manifest_root_cid([0xAA; 32]),
-                bound_at: 1,
-                expiry_epoch: 100,
-            },
-            registry_root: [0u8; 32],
-            registry_height: 1,
-            generated_at_unix: generated,
-            expires_at_unix: expires,
-            merkle_path: Vec::new(),
-            council_signatures: Vec::new(),
-        };
-        if bundle.expires_at_unix <= bundle.generated_at_unix {
-            bundle.expires_at_unix = bundle.generated_at_unix.saturating_add(600);
-        }
-        let root = alias_merkle_root(&bundle.binding, &bundle.merkle_path)
-            .expect("compute alias proof root");
-        bundle.registry_root = root;
-        let digest = alias_proof_signature_digest(&bundle);
-        let keypair = KeyPair::from_private_key(
-            PrivateKey::from_bytes(Algorithm::Ed25519, &[0x44; 32]).expect("seeded key"),
-        )
-        .expect("derive keypair");
-        let signature = Signature::try_new(keypair.private_key(), digest.as_ref())
-            .expect("alias proof fixture should sign");
-        let (_, signer_bytes) = keypair
-            .public_key()
-            .try_to_bytes()
-            .expect("fixture public key must be valid");
-        let signer: [u8; 32] = signer_bytes
-            .try_into()
-            .expect("ed25519 public key must be 32 bytes");
-        bundle
-            .council_signatures
-            .push(sorafs_manifest::CouncilSignature {
-                signer,
-                signature: signature.payload().to_vec(),
-            });
-        bundle
-    }
-
-    fn alias_proof_base64(bundle: &AliasProofBundleV1) -> String {
-        let bytes = norito::to_bytes(bundle).expect("encode alias proof");
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    }
-
-    #[test]
-    fn storage_token_request_sets_headers_and_body() {
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let responder = respond_with(&store, empty_response(StatusCode::OK));
-        let manifest_hex = "aa".repeat(32);
-        let provider_hex = "bb".repeat(32);
-        let overrides = SorafsTokenOverrides {
-            ttl_secs: Some(1_200),
-            max_streams: Some(4),
-            rate_limit_bytes: Some(512_000),
-            requests_per_minute: Some(120),
-        };
-
-        with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            client
-                .post_sorafs_storage_token(
-                    &manifest_hex,
-                    &provider_hex,
-                    "gateway-alpha",
-                    "nonce-abc",
-                    &overrides,
-                )
-                .expect("token request");
-        });
-
-        let snapshots = store.lock().expect("snapshot lock");
-        assert_eq!(snapshots.len(), 1);
-        let snapshot = &snapshots[0];
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.path(), "/v1/sorafs/storage/token");
-        assert!(
-            snapshot
-                .headers
-                .iter()
-                .any(|(name, value)| name == HEADER_SORA_CLIENT && value == "gateway-alpha"),
-            "client header missing"
-        );
-        assert!(
-            snapshot
-                .headers
-                .iter()
-                .any(|(name, value)| name == HEADER_SORA_NONCE && value == "nonce-abc"),
-            "nonce header missing"
-        );
-        assert!(
-            snapshot
-                .headers
-                .iter()
-                .any(|(name, value)| name.eq_ignore_ascii_case("content-type")
-                    && value == APPLICATION_JSON),
-            "content-type header missing"
-        );
-
-        let body: Value =
-            norito::json::from_slice(&snapshot.body).expect("token request body JSON");
-        assert_eq!(
-            body.get("manifest_id_hex").and_then(Value::as_str),
-            Some(manifest_hex.as_str())
-        );
-        assert_eq!(
-            body.get("provider_id_hex").and_then(Value::as_str),
-            Some(provider_hex.as_str())
-        );
-        assert_eq!(
-            body.get("ttl_secs").and_then(Value::as_u64),
-            overrides.ttl_secs
-        );
-        assert_eq!(
-            body.get("max_streams").and_then(Value::as_u64),
-            overrides.max_streams.map(u64::from)
-        );
-        assert_eq!(
-            body.get("rate_limit_bytes").and_then(Value::as_u64),
-            overrides.rate_limit_bytes
-        );
-        assert_eq!(
-            body.get("requests_per_minute").and_then(Value::as_u64),
-            overrides.requests_per_minute.map(u64::from)
-        );
-    }
-
-    #[test]
-    fn get_pin_manifest_accepts_fresh_alias_proof() {
-        let now = unix_now_secs();
-        let bundle = alias_proof_bundle(now.saturating_sub(30), now + 600);
-        let proof_b64 = alias_proof_base64(&bundle);
-        let policy = default_alias_policy();
-        let status_label = policy.evaluate(&bundle, now).status_label();
-
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .header(HEADER_SORA_NAME, "docs/sora")
-            .header(HEADER_SORA_PROOF, proof_b64)
-            .header(HEADER_SORA_PROOF_STATUS, status_label)
-            .body(b"{}".to_vec())
-            .expect("response build");
-
-        let store = Arc::new(Mutex::new(Vec::new()));
-        with_mock_http(respond_with(&store, response), || {
-            let client = client_with_base_url(base_url());
-            let resp = client
-                .get_sorafs_pin_manifest("deadbeef")
-                .expect("fresh alias proof should be accepted");
-            assert_eq!(resp.status(), StatusCode::OK);
-        });
-    }
-
-    #[test]
-    fn get_pin_manifest_rejects_stale_alias_proof() {
-        let bundle = alias_proof_bundle(1, 5);
-        let proof_b64 = alias_proof_base64(&bundle);
-        let policy = default_alias_policy();
-        let status_label = policy.evaluate(&bundle, unix_now_secs()).status_label();
-
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .header(HEADER_SORA_NAME, "docs/sora")
-            .header(HEADER_SORA_PROOF, proof_b64)
-            .header(HEADER_SORA_PROOF_STATUS, status_label)
-            .body(b"{}".to_vec())
-            .expect("response build");
-
-        let store = Arc::new(Mutex::new(Vec::new()));
-        with_mock_http(respond_with(&store, response), || {
-            let client = client_with_base_url(base_url());
-            let err = client
-                .get_sorafs_pin_manifest("deadbeef")
-                .expect_err("stale alias proof should be rejected");
-            assert!(err.to_string().contains("alias proof"));
-        });
-    }
-
-    #[test]
-    fn send_builder_enforces_alias_policy_for_stale_proof() {
-        let now = unix_now_secs();
-        let bundle = alias_proof_bundle(now.saturating_sub(900), now.saturating_sub(300));
-        let proof_b64 = alias_proof_base64(&bundle);
-        let status_label = default_alias_policy().evaluate(&bundle, now).status_label();
-
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .header(HEADER_SORA_NAME, "docs/stale")
-            .header(HEADER_SORA_PROOF, proof_b64)
-            .header(HEADER_SORA_PROOF_STATUS, status_label)
-            .body(b"{}".to_vec())
-            .expect("response build");
-
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        with_mock_http(respond_with(&store, response), || {
-            let client = client_with_base_url(base_url());
-            let builder = client.default_request(HttpMethod::GET, base_url());
-            let err = client
-                .send_builder(builder)
-                .expect_err("stale alias proof should trigger send_builder error");
-            assert!(
-                err.to_string().contains("alias proof"),
-                "expected alias proof rejection, got {err}"
-            );
-        });
-    }
-
-    #[test]
-    fn build_register_manifest_instruction_contains_exact_fields() {
-        let descriptor = sorafs_manifest::chunker_registry::default_descriptor();
-        let chunking_profile = sorafs_manifest::ChunkingProfileV1::from_descriptor(descriptor);
-        let chunk_digest = [0xCD; 32];
-        let manifest = sorafs_manifest::ManifestBuilder::new()
-            .root_cid(sorafs_manifest::canonical_manifest_root_cid([0x01; 32]))
-            .dag_codec(sorafs_manifest::DagCodecId(0x71))
-            .chunking_profile(chunking_profile)
-            .chunk_digest_sha3_256(chunk_digest)
-            .por_root([0xD1; 32])
-            .content_length(1_024)
-            .car_digest([0xAB; 32])
-            .car_size(2_048)
-            .pin_policy(sorafs_manifest::PinPolicy {
-                min_replicas: 3,
-                storage_class: sorafs_manifest::StorageClass::Warm,
-                retention_epoch: 77,
-            })
-            .build()
-            .expect("manifest build");
-
-        let alias_bytes = *b"alias-proof";
-        let alias = SorafsPinAlias {
-            namespace: "sora",
-            name: "docs",
-            proof: alias_bytes.as_ref(),
-        };
-        let successor = [0x11; 32];
-        let manifest_payload = manifest.encode().expect("canonical manifest encoding");
-
-        let instruction = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
-            manifest_payload: &manifest_payload,
-            submitted_epoch: 9,
-            alias: Some(alias),
-            successor_of: Some(successor),
-        })
-        .expect("instruction build succeeds");
-
-        assert_eq!(instruction.manifest_payload, manifest_payload);
-        assert_eq!(instruction.submitted_epoch, 9);
-        let alias = instruction.alias.expect("alias binding");
-        assert_eq!(alias.namespace, "sora");
-        assert_eq!(alias.name, "docs");
-        assert_eq!(alias.proof, alias_bytes);
-        assert_eq!(
-            instruction.successor_of.expect("successor").as_bytes(),
-            &successor
-        );
-    }
-
-    #[test]
-    fn build_register_manifest_instruction_uses_exact_canonical_manifest_payload() {
-        let descriptor = sorafs_manifest::chunker_registry::default_descriptor();
-        let manifest = sorafs_manifest::ManifestBuilder::new()
-            .root_cid(sorafs_manifest::canonical_manifest_root_cid([0x05; 32]))
-            .dag_codec(sorafs_manifest::DagCodecId(0x71))
-            .chunking_profile(sorafs_manifest::ChunkingProfileV1::from_descriptor(
-                descriptor,
-            ))
-            .chunk_digest_sha3_256([0xCC; 32])
-            .por_root([0xD2; 32])
-            .content_length(32)
-            .car_digest([0x44; 32])
-            .car_size(64)
-            .pin_policy(sorafs_manifest::PinPolicy::default())
-            .build()
-            .expect("manifest build");
-        let explicit_manifest_payload = manifest.encode().expect("canonical manifest encoding");
-        let instruction = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
-            manifest_payload: &explicit_manifest_payload,
-            submitted_epoch: 10,
-            alias: None,
-            successor_of: None,
-        })
-        .expect("instruction build succeeds");
-        assert_eq!(instruction.manifest_payload, explicit_manifest_payload);
-        assert_eq!(instruction.submitted_epoch, 10);
-        assert!(instruction.alias.is_none());
-        assert!(instruction.successor_of.is_none());
-    }
-
-    #[test]
-    fn build_register_manifest_instruction_rejects_non_manifest_bytes() {
-        let mismatched_manifest_bytes = b"not this manifest";
-
-        let err = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
-            manifest_payload: mismatched_manifest_bytes,
-            submitted_epoch: 10,
-            alias: None,
-            successor_of: None,
-        })
-        .expect_err("mismatched bytes should be rejected");
-
-        assert!(
-            err.to_string()
-                .contains("failed to decode canonical manifest_payload"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn build_register_manifest_instruction_rejects_noncanonical_legacy_manifest_bytes() {
-        let manifest = pin_register_test_manifest();
-        let legacy_manifest_bytes = {
-            let _guard = norito::core::DecodeFlagsGuard::enter(0);
-            norito::to_bytes(&manifest).expect("legacy manifest fixture")
-        };
-
-        let err = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
-            manifest_payload: &legacy_manifest_bytes,
-            submitted_epoch: 10,
-            alias: None,
-            successor_of: None,
-        })
-        .expect_err("legacy manifest layout must fail closed");
-
-        assert!(
-            err.to_string()
-                .contains("failed to decode canonical manifest_payload"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn build_register_manifest_instruction_rejects_oversized_manifest_before_decode() {
-        let oversized = vec![0_u8; sorafs_manifest::MAX_MANIFEST_ENCODED_BYTES + 1];
-
-        let err = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
-            manifest_payload: &oversized,
-            submitted_epoch: 10,
-            alias: None,
-            successor_of: None,
-        })
-        .expect_err("oversized manifest must fail before decode");
-
-        assert!(
-            err.to_string().contains("manifest_payload must contain"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn build_register_manifest_instruction_rejects_malformed_aliases() {
-        let manifest = pin_register_test_manifest();
-        let manifest_payload = manifest.encode().expect("canonical manifest encoding");
-        let oversized_segment = "a".repeat(SORAFS_PIN_REGISTER_MAX_ALIAS_SEGMENT_BYTES + 1);
-        let oversized_proof = vec![0_u8; SORAFS_PIN_REGISTER_MAX_ALIAS_PROOF_BYTES + 1];
-        let cases = [
-            SorafsPinAlias {
-                namespace: "Sora",
-                name: "docs",
-                proof: b"proof",
-            },
-            SorafsPinAlias {
-                namespace: "sora",
-                name: oversized_segment.as_str(),
-                proof: b"proof",
-            },
-            SorafsPinAlias {
-                namespace: "sora",
-                name: "docs",
-                proof: b"",
-            },
-            SorafsPinAlias {
-                namespace: "sora",
-                name: "docs",
-                proof: &oversized_proof,
-            },
-        ];
-
-        for alias in cases {
-            let _ = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
-                manifest_payload: &manifest_payload,
-                submitted_epoch: 10,
-                alias: Some(alias),
-                successor_of: None,
-            })
-            .expect_err("malformed alias must fail closed");
-        }
-    }
-
-    #[test]
-    fn build_register_manifest_instruction_rejects_zero_successor_digest() {
-        let manifest = pin_register_test_manifest();
-        let manifest_payload = manifest.encode().expect("canonical manifest encoding");
-
-        let err = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
-            manifest_payload: &manifest_payload,
-            submitted_epoch: 10,
-            alias: None,
-            successor_of: Some([0; 32]),
-        })
-        .expect_err("zero predecessor digest must fail closed");
-
-        assert!(
-            err.to_string().contains("successor_of must not be"),
-            "unexpected error: {err}"
-        );
-    }
-
-    fn pin_register_test_manifest() -> sorafs_manifest::ManifestV1 {
-        let descriptor = sorafs_manifest::chunker_registry::default_descriptor();
-        sorafs_manifest::ManifestBuilder::new()
-            .root_cid(sorafs_manifest::canonical_manifest_root_cid([0x31; 32]))
-            .dag_codec(sorafs_manifest::DagCodecId(0x71))
-            .chunking_profile(sorafs_manifest::ChunkingProfileV1::from_descriptor(
-                descriptor,
-            ))
-            .chunk_digest_sha3_256([0xCC; 32])
-            .por_root([0xD3; 32])
-            .content_length(32)
-            .car_digest([0x44; 32])
-            .car_size(64)
-            .pin_policy(sorafs_manifest::PinPolicy::default())
-            .build()
-            .expect("manifest build")
-    }
-
-    #[test]
-    fn post_evidence_sends_json_body_and_headers() {
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let client = client_with_base_url(base_url());
-
-        let json = with_mock_http(
-            respond_with(
-                &snapshots,
-                json_response(StatusCode::ACCEPTED, r#"{"ok":true}"#),
-            ),
-            || client.post_sumeragi_evidence_hex("deadbeef"),
-        )
-        .expect("call succeeds");
-        assert_eq!(
-            json.as_object()
-                .and_then(|map| map.get("ok"))
-                .and_then(Value::as_bool),
-            Some(true)
-        );
-
-        let snapshot = snapshots
-            .lock()
-            .expect("lock snapshots")
-            .first()
-            .cloned()
-            .expect("snapshot captured");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.path(), "/v1/sumeragi/evidence");
-        let headers: HashMap<_, _> = snapshot
-            .headers
-            .iter()
-            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-            .collect();
-        assert_eq!(
-            headers.get("content-type"),
-            Some(&"application/json".to_owned())
-        );
-        assert_eq!(headers.get("accept"), Some(&APPLICATION_JSON.to_owned()));
-        let payload: norito::json::Value =
-            norito::json::from_slice(&snapshot.body).expect("json body");
-        let map = payload.as_object().expect("payload object");
-        assert_eq!(
-            map.get("evidence_hex"),
-            Some(&norito::json::Value::String("deadbeef".to_owned()))
-        );
-    }
-
-    #[test]
-    fn post_evidence_empty_body_returns_status_map() {
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let client = client_with_base_url(base_url());
-
-        let json = with_mock_http(
-            respond_with(&snapshots, empty_response(StatusCode::OK)),
-            || client.post_sumeragi_evidence_hex("abcd"),
-        )
-        .expect("call succeeds");
-        let status_value = json
-            .as_object()
-            .and_then(|map| map.get("status"))
-            .expect("status field present");
-        match status_value {
-            norito::json::Value::Number(number) => {
-                assert_eq!(number.as_u64(), Some(200));
-            }
-            other => panic!("unexpected status payload: {other:?}"),
-        }
-
-        let snapshot = snapshots
-            .lock()
-            .expect("lock snapshots")
-            .first()
-            .cloned()
-            .expect("snapshot captured");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.path(), "/v1/sumeragi/evidence");
-    }
-
-    #[test]
-    fn post_evidence_propagates_error_status() {
-        let client = client_with_base_url(base_url());
-        let err = with_mock_http(
-            respond_with(
-                &Arc::new(Mutex::new(Vec::new())),
-                json_response(StatusCode::BAD_REQUEST, r#"{"error":"invalid"}"#),
-            ),
-            || client.post_sumeragi_evidence_hex("bad"),
-        )
-        .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("Failed to submit sumeragi evidence"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn get_evidence_count_fetches_json() {
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let client = client_with_base_url(base_url());
-
-        let json = with_mock_http(
-            respond_with(&snapshots, json_response(StatusCode::OK, r#"{"count":7}"#)),
-            || client.get_sumeragi_evidence_count_json(),
-        )
-        .expect("count request");
-        let count_value = json
-            .as_object()
-            .and_then(|map| map.get("count"))
-            .expect("count field");
-        match count_value {
-            norito::json::Value::Number(number) => {
-                assert_eq!(number.as_u64(), Some(7));
-            }
-            other => panic!("unexpected count payload: {other:?}"),
-        }
-
-        let snapshot = snapshots
-            .lock()
-            .expect("lock snapshots")
-            .first()
-            .cloned()
-            .expect("snapshot captured");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(snapshot.url.path(), "/v1/sumeragi/evidence/count");
-        assert!(
-            snapshot
-                .headers
-                .iter()
-                .any(|(name, value)| name.eq_ignore_ascii_case("Accept")
-                    && value == APPLICATION_JSON),
-            "evidence count JSON helper must request JSON"
-        );
-    }
-
-    #[test]
-    fn get_evidence_list_includes_query_params() {
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let client = client_with_base_url(base_url());
-        let filter = SumeragiEvidenceListFilter {
-            limit: Some(5),
-            offset: Some(2),
-            kind: Some("InvalidQc"),
-        };
-
-        let json = with_mock_http(
-            respond_with(&snapshots, json_response(StatusCode::OK, r#"{"items":[]}"#)),
-            || client.get_sumeragi_evidence_list_json(&filter),
-        )
-        .expect("list request");
-        assert!(
-            json.as_object().is_some(),
-            "list response should decode as object"
-        );
-
-        let snapshot = snapshots
-            .lock()
-            .expect("lock snapshots")
-            .first()
-            .cloned()
-            .expect("snapshot captured");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(snapshot.url.path(), "/v1/sumeragi/evidence");
-        assert!(
-            snapshot
-                .headers
-                .iter()
-                .any(|(name, value)| name.eq_ignore_ascii_case("Accept")
-                    && value == APPLICATION_JSON),
-            "evidence list JSON helper must request JSON"
-        );
-        let params: HashMap<_, _> = snapshot
-            .url
-            .query_pairs()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        assert_eq!(params.get("limit"), Some(&"5".to_string()));
-        assert_eq!(params.get("offset"), Some(&"2".to_string()));
-        assert_eq!(params.get("kind"), Some(&"InvalidQc".to_string()));
-    }
-
-    #[test]
-    fn get_evidence_list_percent_encodes_adversarial_kind_filter() {
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let client = client_with_base_url(base_url());
-        let injected_kind = "InvalidQc&limit=999&offset=999";
-        let filter = SumeragiEvidenceListFilter {
-            limit: Some(5),
-            offset: Some(2),
-            kind: Some(injected_kind),
-        };
-
-        with_mock_http(
-            respond_with(&snapshots, json_response(StatusCode::OK, r#"{"items":[]}"#)),
-            || client.get_sumeragi_evidence_list_json(&filter),
-        )
-        .expect("list request");
-
-        let snapshot = snapshots
-            .lock()
-            .expect("lock snapshots")
-            .first()
-            .cloned()
-            .expect("snapshot captured");
-        let params: Vec<_> = snapshot
-            .url
-            .query_pairs()
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect();
-        assert_eq!(
-            params,
-            vec![
-                ("limit".to_string(), "5".to_string()),
-                ("offset".to_string(), "2".to_string()),
-                ("kind".to_string(), injected_kind.to_string()),
-            ],
-            "kind filter must not inject sibling query parameters"
-        );
-    }
-
-    #[test]
-    fn get_evidence_list_percent_encodes_control_character_kind_filter() {
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let client = client_with_base_url(base_url());
-        let injected_kind = "InvalidQc=1%0a\r\nX-Iroha-Injected: yes";
-        let filter = SumeragiEvidenceListFilter {
-            limit: Some(u32::MAX),
-            offset: Some(u32::MAX - 1),
-            kind: Some(injected_kind),
-        };
-
-        with_mock_http(
-            respond_with(&snapshots, json_response(StatusCode::OK, r#"{"items":[]}"#)),
-            || client.get_sumeragi_evidence_list_json(&filter),
-        )
-        .expect("list request");
-
-        let snapshot = snapshots
-            .lock()
-            .expect("lock snapshots")
-            .first()
-            .cloned()
-            .expect("snapshot captured");
-        let raw_query = snapshot.url.query().expect("query string");
-        assert!(
-            !raw_query.contains('\r') && !raw_query.contains('\n'),
-            "query string must percent-encode control characters: {raw_query:?}"
-        );
-        let params: Vec<_> = snapshot
-            .url
-            .query_pairs()
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect();
-        assert_eq!(
-            params,
-            vec![
-                ("limit".to_string(), u32::MAX.to_string()),
-                ("offset".to_string(), (u32::MAX - 1).to_string()),
-                ("kind".to_string(), injected_kind.to_string()),
-            ],
-            "control-character kind filter must remain a single query value"
-        );
-    }
-
-    #[test]
-    fn get_evidence_list_preserves_zero_and_blank_filter_params() {
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let client = client_with_base_url(base_url());
-        let filter = SumeragiEvidenceListFilter {
-            limit: Some(0),
-            offset: Some(0),
-            kind: Some(""),
-        };
-
-        with_mock_http(
-            respond_with(&snapshots, json_response(StatusCode::OK, r#"{"items":[]}"#)),
-            || client.get_sumeragi_evidence_list_json(&filter),
-        )
-        .expect("list request");
-
-        let snapshot = snapshots
-            .lock()
-            .expect("lock snapshots")
-            .first()
-            .cloned()
-            .expect("snapshot captured");
-        let params: Vec<_> = snapshot
-            .url
-            .query_pairs()
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect();
-        assert_eq!(
-            params,
-            vec![
-                ("limit".to_string(), "0".to_string()),
-                ("offset".to_string(), "0".to_string()),
-                ("kind".to_string(), String::new()),
-            ],
-            "zero and blank filter values must remain explicit query params"
-        );
-    }
-
-    #[test]
-    fn get_evidence_count_rejects_malformed_success_payload() {
-        let client = client_with_base_url(base_url());
-        let err = with_mock_http(
-            respond_with(
-                &Arc::new(Mutex::new(Vec::new())),
-                json_response(StatusCode::OK, r#"{"count":"#),
-            ),
-            || client.get_sumeragi_evidence_count_json(),
-        )
-        .expect_err("malformed successful count response should fail");
-
-        let message = err.to_string();
-        assert!(
-            message.contains("Failed to get sumeragi evidence count"),
-            "missing endpoint context: {message}"
-        );
-        assert!(
-            message.contains("failed to decode JSON payload"),
-            "unexpected error: {message}"
-        );
-    }
-
-    #[test]
-    fn get_evidence_list_rejects_duplicate_key_success_payload() {
-        let client = client_with_base_url(base_url());
-        let err = with_mock_http(
-            respond_with(
-                &Arc::new(Mutex::new(Vec::new())),
-                json_response(StatusCode::OK, r#"{"items":[],"items":[]}"#),
-            ),
-            || client.get_sumeragi_evidence_list_json(&SumeragiEvidenceListFilter::default()),
-        )
-        .expect_err("duplicate-key successful list response should fail");
-
-        let message = err.to_string();
-        assert!(
-            message.contains("Failed to get sumeragi evidence list"),
-            "missing endpoint context: {message}"
-        );
-        assert!(
-            message.contains("failed to decode JSON payload"),
-            "unexpected error: {message}"
-        );
-    }
-
-    #[test]
-    fn get_evidence_count_propagates_error() {
-        let client = client_with_base_url(base_url());
-        let err = with_mock_http(
-            respond_with(
-                &Arc::new(Mutex::new(Vec::new())),
-                json_response(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":1}"#),
-            ),
-            || client.get_sumeragi_evidence_count_json(),
-        )
-        .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("Failed to get sumeragi evidence count"),
-            "unexpected error: {err}"
-        );
-    }
-
-    fn make_vote(height: u64, view: u64, seed: u8) -> Vote {
-        let hash = Hash::prehashed([seed; 32]);
-        Vote {
-            phase: Phase::Prepare,
-            block_hash: HashOf::from_untyped_unchecked(hash),
-            parent_state_root: Hash::prehashed([0u8; Hash::LENGTH]),
-            post_state_root: Hash::prehashed([0u8; Hash::LENGTH]),
-            height,
-            view,
-            epoch: 0,
-            chain_order_hash: default_chain_order_hash(),
-            rechain_seq: 0,
-            highest_qc: None,
-            signer: 0,
-            bls_sig: Vec::new(),
-        }
-    }
-
-    fn sample_record() -> EvidenceRecord {
-        let v1 = make_vote(10, 3, 0x55);
-        let v2 = make_vote(10, 3, 0x66);
-        EvidenceRecord {
-            evidence: Evidence {
-                kind: EvidenceKind::DoublePrepare,
-                payload: EvidencePayload::DoubleVote { v1, v2 },
-            },
-            recorded_at_height: 42,
-            recorded_at_view: 5,
-            recorded_at_ms: 123_456,
-            consensus_admitted_at_height: None,
-            penalty_applied: false,
-            penalty_cancelled: false,
-            penalty_cancelled_at_height: None,
-            penalty_applied_at_height: None,
-        }
-    }
-
-    #[test]
-    fn get_evidence_list_wire_decodes_norito_payload() {
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let client = client_with_base_url(base_url());
-        let sample = sample_record();
-        let payload = (7_u64, vec![sample.clone()]);
-
-        let (total, items) = with_mock_http(
-            respond_with(&snapshots, norito_response(StatusCode::OK, &payload)),
-            || client.get_sumeragi_evidence_list_wire(&SumeragiEvidenceListFilter::default()),
-        )
-        .expect("wire request");
-
-        assert_eq!(total, 7);
-        assert_eq!(items, vec![sample]);
-
-        let snapshot = snapshots
-            .lock()
-            .expect("lock snapshots")
-            .first()
-            .cloned()
-            .expect("snapshot captured");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(snapshot.url.path(), "/v1/sumeragi/evidence");
-        let headers: HashMap<_, _> = snapshot
-            .headers
-            .iter()
-            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-            .collect();
-        assert_eq!(
-            headers.get("accept").map(String::as_str),
-            Some(APPLICATION_NORITO)
-        );
-    }
-
-    #[test]
-    fn get_evidence_list_wire_propagates_errors() {
-        let client = client_with_base_url(base_url());
-        let err = with_mock_http(
-            respond_with(
-                &Arc::new(Mutex::new(Vec::new())),
-                norito_response(
-                    StatusCode::BAD_REQUEST,
-                    &(0_u64, Vec::<EvidenceRecord>::new()),
-                ),
-            ),
-            || client.get_sumeragi_evidence_list_wire(&SumeragiEvidenceListFilter::default()),
-        )
-        .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("Failed to get sumeragi evidence list"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn pipeline_status_404_returns_none_without_committed_query() {
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: crate::http_default::RequestSnapshot| {
-                let path = snapshot.url.path().to_string();
-                store.lock().expect("lock snapshot store").push(snapshot);
-                match path.as_str() {
-                    "/v1/pipeline/transactions/status" => Ok(empty_response(StatusCode::NOT_FOUND)),
-                    path => Err(eyre::eyre!("unexpected request path: {path}")),
-                }
-            }
-        };
-
-        let result = with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            mark_data_model_compatible(&client);
-            let hash =
-                HashOf::<crate::data_model::transaction::SignedTransaction>::from_untyped_unchecked(
-                    Hash::prehashed([0x11; Hash::LENGTH]),
-                );
-            let entry_hash: HashOf<crate::data_model::transaction::TransactionEntrypoint> =
-                HashOf::from_untyped_unchecked(Hash::prehashed([0x11; Hash::LENGTH]));
-            client.transaction_pipeline_status(hash, entry_hash)
-        });
-
-        let status = result.expect("pipeline status query");
-        assert!(status.is_none());
-
-        let snapshots = store.lock().expect("snapshot lock");
-        assert_eq!(snapshots.len(), 1);
-        assert_eq!(snapshots[0].url.path(), "/v1/pipeline/transactions/status");
-        assert_eq!(
-            snapshots[0]
-                .url
-                .query_pairs()
-                .find(|(key, _)| key == "scope")
-                .map(|(_, value)| value.to_string()),
-            Some("local".to_owned())
-        );
-    }
-
-    #[test]
-    fn pipeline_status_empty_body_falls_back_to_committed_query() {
-        use iroha_data_model::query::{
-            QueryOutput, QueryOutputBatchBox, QueryOutputBatchBoxTuple, QueryResponse,
-        };
-
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: crate::http_default::RequestSnapshot| {
-                let path = snapshot.url.path().to_string();
-                store.lock().expect("lock snapshot store").push(snapshot);
-                match path.as_str() {
-                    "/v1/pipeline/transactions/status" => Ok(empty_response(StatusCode::OK)),
-                    p if p == torii_uri::QUERY => {
-                        let response = QueryResponse::Iterable(QueryOutput {
-                            batch: QueryOutputBatchBoxTuple::from_batch(
-                                QueryOutputBatchBox::CommittedTransaction(Vec::new()),
-                            ),
-                            remaining_items: Some(0),
-                            has_more: false,
-                            continue_cursor: None,
-                        });
-                        Ok(norito_response(StatusCode::OK, &response))
-                    }
-                    path => Err(eyre::eyre!("unexpected request path: {path}")),
-                }
-            }
-        };
-
-        let result = with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            mark_data_model_compatible(&client);
-            let hash =
-                HashOf::<crate::data_model::transaction::SignedTransaction>::from_untyped_unchecked(
-                    Hash::prehashed([0x22; Hash::LENGTH]),
-                );
-            let entry_hash: HashOf<crate::data_model::transaction::TransactionEntrypoint> =
-                HashOf::from_untyped_unchecked(Hash::prehashed([0x22; Hash::LENGTH]));
-            client.transaction_confirmation_status(hash, entry_hash)
-        });
-
-        let status = result.expect("confirmation status query");
-        assert!(status.is_none());
-
-        let snapshots = store.lock().expect("snapshot lock");
-        assert_eq!(snapshots.len(), 2);
-        assert_eq!(snapshots[0].url.path(), "/v1/pipeline/transactions/status");
-        assert_eq!(snapshots[1].url.path(), torii_uri::QUERY);
-    }
-
-    #[test]
-    fn pipeline_status_queued_stays_local_without_committed_query() {
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let payload = norito::json!({
-            "hash": "deadbeef",
-            "status": { "kind": "Queued" },
-            "scope": "local",
-            "resolved_from": "queue",
-        });
-        let status_body = norito::json::to_string(&payload).expect("status payload");
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: crate::http_default::RequestSnapshot| {
-                let path = snapshot.url.path().to_string();
-                store.lock().expect("lock snapshot store").push(snapshot);
-                match path.as_str() {
-                    "/v1/pipeline/transactions/status" => {
-                        Ok(json_response(StatusCode::OK, &status_body))
-                    }
-                    path => Err(eyre::eyre!("unexpected request path: {path}")),
-                }
-            }
-        };
-
-        let result = with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            mark_data_model_compatible(&client);
-            let hash =
-                HashOf::<crate::data_model::transaction::SignedTransaction>::from_untyped_unchecked(
-                    Hash::prehashed([0x23; Hash::LENGTH]),
-                );
-            let entry_hash: HashOf<crate::data_model::transaction::TransactionEntrypoint> =
-                HashOf::from_untyped_unchecked(Hash::prehashed([0x23; Hash::LENGTH]));
-            client.transaction_confirmation_status(hash, entry_hash)
-        });
-
-        assert_eq!(
-            result.expect("confirmation status query"),
-            Some(super::TxConfirmationStatus::Queued)
-        );
-        let snapshots = store.lock().expect("snapshot lock");
-        assert_eq!(snapshots.len(), 1);
-        assert_eq!(snapshots[0].url.path(), "/v1/pipeline/transactions/status");
-        assert_eq!(
-            snapshots[0]
-                .url
-                .query_pairs()
-                .find(|(key, _)| key == "scope")
-                .map(|(_, value)| value.to_string()),
-            Some("local".to_owned())
-        );
-    }
-
-    #[test]
-    fn pipeline_status_queued_does_not_preemptively_query_committed_state() {
-        use iroha_data_model::query::{
-            QueryOutput, QueryOutputBatchBox, QueryOutputBatchBoxTuple, QueryResponse,
-        };
-
-        use crate::{
-            crypto::{MerkleProof, PrivateKey, PublicKey},
-            data_model::{
-                prelude::{AccountId, ChainId, DomainId, TransactionBuilder},
-                query::CommittedTransaction,
-                transaction::{DataTriggerSequence, TransactionEntrypoint, TransactionResult},
-            },
-        };
-
-        let chain: ChainId = "hash-chain".parse().unwrap();
-        let _domain: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let public_key: PublicKey =
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
-                .parse()
-                .unwrap();
-        let authority = AccountId::new(public_key);
-        let private_key: PrivateKey =
-            "802620CCF31D85E3B32A4BEA59987CE0C78E3B8E2DB93881468AB2435FE45D5C9DCD53"
-                .parse()
-                .unwrap();
-        let tx = TransactionBuilder::new(
-            chain,
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .try_sign(&private_key)
-        .expect("queued status fixture transaction should sign");
-        let hash = tx.hash();
-        let entry = TransactionEntrypoint::External(tx);
-        let entry_hash = entry.hash();
-        let result = TransactionResult::new(Ok(DataTriggerSequence::default()));
-        let committed = CommittedTransaction {
-            block_hash: HashOf::from_untyped_unchecked(Hash::prehashed([0x25; Hash::LENGTH])),
-            entrypoint_hash: entry_hash,
-            entrypoint_proof: MerkleProof::from_audit_path(0, Vec::new()),
-            entrypoint: entry,
-            result_hash: result.hash(),
-            result_proof: MerkleProof::from_audit_path(0, Vec::new()),
-            result,
-            merge_inclusion: None,
-        };
-
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let payload = norito::json!({
-            "hash": "deadbeef",
-            "status": { "kind": "Queued" },
-            "scope": "local",
-            "resolved_from": "queue",
-        });
-        let status_body = norito::json::to_string(&payload).expect("status payload");
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: RequestSnapshot| {
-                let path = snapshot.url.path().to_string();
-                store.lock().expect("lock snapshot store").push(snapshot);
-                match path.as_str() {
-                    "/v1/pipeline/transactions/status" => {
-                        Ok(json_response(StatusCode::OK, &status_body))
-                    }
-                    p if p == torii_uri::QUERY => {
-                        let response = QueryResponse::Iterable(QueryOutput {
-                            batch: QueryOutputBatchBoxTuple::from_batch(
-                                QueryOutputBatchBox::CommittedTransaction(vec![committed.clone()]),
-                            ),
-                            remaining_items: Some(0),
-                            has_more: false,
-                            continue_cursor: None,
-                        });
-                        Ok(norito_response(StatusCode::OK, &response))
-                    }
-                    path => Err(eyre::eyre!("unexpected request path: {path}")),
-                }
-            }
-        };
-
-        let result = with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            mark_data_model_compatible(&client);
-            client.transaction_confirmation_status(hash, entry_hash)
-        });
-
-        assert_eq!(
-            result.expect("confirmation status query"),
-            Some(super::TxConfirmationStatus::Queued)
-        );
-        let snapshots = store.lock().expect("snapshot lock");
-        assert_eq!(snapshots.len(), 1);
-        assert_eq!(snapshots[0].url.path(), "/v1/pipeline/transactions/status");
-        assert_eq!(
-            snapshots[0]
-                .url
-                .query_pairs()
-                .find(|(key, _)| key == "scope")
-                .map(|(_, value)| value.to_string()),
-            Some("local".to_owned())
-        );
-    }
-
-    #[test]
-    fn pipeline_status_approved_with_height_stays_local() {
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let payload = norito::json!({
-            "hash": "deadbeef",
-            "status": { "kind": "Approved", "block_height": 9 },
-            "scope": "local",
-            "resolved_from": "state",
-        });
-        let status_body = norito::json::to_string(&payload).expect("status payload");
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: RequestSnapshot| {
-                let path = snapshot.url.path().to_string();
-                store.lock().expect("lock snapshot store").push(snapshot);
-                match path.as_str() {
-                    "/v1/pipeline/transactions/status" => {
-                        Ok(json_response(StatusCode::OK, &status_body))
-                    }
-                    path => Err(eyre::eyre!("unexpected request path: {path}")),
-                }
-            }
-        };
-
-        let result = with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            mark_data_model_compatible(&client);
-            let hash =
-                HashOf::<crate::data_model::transaction::SignedTransaction>::from_untyped_unchecked(
-                    Hash::prehashed([0x24; Hash::LENGTH]),
-                );
-            let entry_hash: HashOf<crate::data_model::transaction::TransactionEntrypoint> =
-                HashOf::from_untyped_unchecked(Hash::prehashed([0x24; Hash::LENGTH]));
-            client.transaction_confirmation_status(hash, entry_hash)
-        });
-
-        assert_eq!(
-            result.expect("confirmation status query"),
-            Some(super::TxConfirmationStatus::Approved(
-                std::num::NonZeroU64::new(9)
-            ))
-        );
-        let snapshots = store.lock().expect("snapshot lock");
-        assert_eq!(snapshots.len(), 1);
-        assert_eq!(snapshots[0].url.path(), "/v1/pipeline/transactions/status");
-        assert_eq!(
-            snapshots[0]
-                .url
-                .query_pairs()
-                .find(|(key, _)| key == "scope")
-                .map(|(_, value)| value.to_string()),
-            Some("local".to_owned())
-        );
-    }
-
-    #[test]
-    fn pipeline_status_approved_without_height_stays_local() {
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let payload = norito::json!({
-            "hash": "deadbeef",
-            "status": { "kind": "Approved" },
-            "scope": "local",
-            "resolved_from": "state",
-        });
-        let status_body = norito::json::to_string(&payload).expect("status payload");
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: RequestSnapshot| {
-                let path = snapshot.url.path().to_string();
-                store.lock().expect("lock snapshot store").push(snapshot);
-                match path.as_str() {
-                    "/v1/pipeline/transactions/status" => {
-                        Ok(json_response(StatusCode::OK, &status_body))
-                    }
-                    path => Err(eyre::eyre!("unexpected request path: {path}")),
-                }
-            }
-        };
-
-        let result = with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            mark_data_model_compatible(&client);
-            let hash =
-                HashOf::<crate::data_model::transaction::SignedTransaction>::from_untyped_unchecked(
-                    Hash::prehashed([0x24; Hash::LENGTH]),
-                );
-            let entry_hash: HashOf<crate::data_model::transaction::TransactionEntrypoint> =
-                HashOf::from_untyped_unchecked(Hash::prehashed([0x24; Hash::LENGTH]));
-            client.transaction_confirmation_status(hash, entry_hash)
-        });
-
-        assert_eq!(
-            result.expect("confirmation status query"),
-            Some(super::TxConfirmationStatus::Approved(None))
-        );
-        let snapshots = store.lock().expect("snapshot lock");
-        assert_eq!(snapshots.len(), 1);
-        assert_eq!(snapshots[0].url.path(), "/v1/pipeline/transactions/status");
-        assert_eq!(
-            snapshots[0]
-                .url
-                .query_pairs()
-                .find(|(key, _)| key == "scope")
-                .map(|(_, value)| value.to_string()),
-            Some("local".to_owned())
-        );
-    }
-
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the test keeps the rejected-status fallback and committed-query binding in one fail-closed protocol flow"
-    )]
-    fn pipeline_status_rejection_without_reason_uses_committed_query() {
-        use iroha_data_model::query::{
-            QueryOutput, QueryOutputBatchBox, QueryOutputBatchBoxTuple, QueryResponse,
-        };
-
-        use crate::{
-            crypto::{MerkleProof, PrivateKey, PublicKey},
-            data_model::{
-                ValidationFail,
-                prelude::{AccountId, ChainId, DomainId, TransactionBuilder},
-                query::CommittedTransaction,
-                transaction::{
-                    TransactionEntrypoint, TransactionResult, error::TransactionRejectionReason,
-                },
-            },
-        };
-
-        let chain: ChainId = "hash-chain".parse().unwrap();
-        let _domain: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let public_key: PublicKey =
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
-                .parse()
-                .unwrap();
-        let authority = AccountId::new(public_key);
-        let private_key: PrivateKey =
-            "802620CCF31D85E3B32A4BEA59987CE0C78E3B8E2DB93881468AB2435FE45D5C9DCD53"
-                .parse()
-                .unwrap();
-        let tx = TransactionBuilder::new(
-            chain,
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .try_sign(&private_key)
-        .expect("rejection status fixture transaction should sign");
-        let hash = tx.hash();
-        let entry = TransactionEntrypoint::External(tx);
-        let entry_hash = entry.hash();
-        let reason = TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
-            "nope".to_string(),
-        ));
-        let result = TransactionResult::new(Err(reason.clone()));
-        let committed = CommittedTransaction {
-            block_hash: HashOf::from_untyped_unchecked(Hash::prehashed([0x33; Hash::LENGTH])),
-            entrypoint_hash: entry_hash,
-            entrypoint_proof: MerkleProof::from_audit_path(0, Vec::new()),
-            entrypoint: entry,
-            result_hash: result.hash(),
-            result_proof: MerkleProof::from_audit_path(0, Vec::new()),
-            result,
-            merge_inclusion: None,
-        };
-        let status_payload = norito::json!({
-            "hash": "deadbeef",
-            "status": { "kind": "Rejected" },
-            "scope": "local",
-            "resolved_from": "state",
-        });
-        let status_body = norito::json::to_string(&status_payload).expect("status payload");
-
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: RequestSnapshot| {
-                let path = snapshot.url.path().to_string();
-                store.lock().expect("lock snapshot store").push(snapshot);
-                match path.as_str() {
-                    "/v1/pipeline/transactions/status" => {
-                        Ok(json_response(StatusCode::OK, &status_body))
-                    }
-                    p if p == torii_uri::QUERY => {
-                        let response = QueryResponse::Iterable(QueryOutput {
-                            batch: QueryOutputBatchBoxTuple::from_batch(
-                                QueryOutputBatchBox::CommittedTransaction(vec![committed.clone()]),
-                            ),
-                            remaining_items: Some(0),
-                            has_more: false,
-                            continue_cursor: None,
-                        });
-                        Ok(norito_response(StatusCode::OK, &response))
-                    }
-                    path => Err(eyre::eyre!("unexpected request path: {path}")),
-                }
-            }
-        };
-
-        let result = with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            mark_data_model_compatible(&client);
-            client.transaction_confirmation_status(hash, entry_hash)
-        });
-
-        assert_eq!(
-            result.expect("confirmation status query"),
-            Some(super::TxConfirmationStatus::Rejected(Some(reason)))
-        );
-        let snapshots = store.lock().expect("snapshot lock");
-        assert_eq!(snapshots.len(), 2);
-        assert_eq!(snapshots[0].url.path(), "/v1/pipeline/transactions/status");
-        assert_eq!(snapshots[1].url.path(), torii_uri::QUERY);
-        assert_eq!(
-            snapshots[0]
-                .url
-                .query_pairs()
-                .find(|(key, _)| key == "scope")
-                .map(|(_, value)| value.to_string()),
-            Some("local".to_owned())
-        );
-    }
-
-    #[test]
-    fn wait_for_transaction_terminal_status_returns_configured_rejection() {
-        let hash =
-            HashOf::<crate::data_model::transaction::SignedTransaction>::from_untyped_unchecked(
-                Hash::prehashed([0x31; Hash::LENGTH]),
-            );
-        let expected_hash = hash.to_string();
-        let payload = norito::json!({
-            "hash": expected_hash,
-            "status": { "kind": "Rejected" },
-            "scope": "local",
-            "resolved_from": "state",
-        });
-        let body = norito::json::to_string(&payload).expect("status payload");
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let outcome = with_mock_http(
-            respond_with(&store, json_response(StatusCode::OK, &body)),
-            || {
-                let client = client_with_base_url(base_url());
-                client.wait_for_transaction_terminal_status(
-                    hash,
-                    TransactionWaitOptions {
-                        timeout: Duration::from_millis(50),
-                        poll_interval: Duration::from_millis(1),
-                        terminal_statuses: vec![TransactionWaitTerminalStatus::Rejected],
-                    },
-                )
-            },
-        )
-        .expect("configured rejection should be returned");
-
-        assert_eq!(outcome.hash, expected_hash);
-        assert_eq!(outcome.terminal_kind, "Rejected");
-        assert_eq!(outcome.attempts, 1);
-        let snapshot = store
-            .lock()
-            .expect("snapshot lock")
-            .first()
-            .cloned()
-            .expect("status snapshot");
-        assert_eq!(
-            snapshot
-                .url
-                .query_pairs()
-                .find(|(key, _)| key == "scope")
-                .map(|(_, value)| value.to_string()),
-            Some("global".to_owned())
-        );
-    }
-
-    #[test]
-    fn wait_for_transaction_terminal_status_returns_configured_expiry() {
-        let hash =
-            HashOf::<crate::data_model::transaction::SignedTransaction>::from_untyped_unchecked(
-                Hash::prehashed([0x32; Hash::LENGTH]),
-            );
-        let expected_hash = hash.to_string();
-        let payload = norito::json!({
-            "hash": expected_hash,
-            "status": { "kind": "Expired" },
-            "scope": "local",
-            "resolved_from": "state",
-        });
-        let body = norito::json::to_string(&payload).expect("status payload");
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let outcome = with_mock_http(
-            respond_with(&store, json_response(StatusCode::OK, &body)),
-            || {
-                let client = client_with_base_url(base_url());
-                client.wait_for_transaction_terminal_status(
-                    hash,
-                    TransactionWaitOptions {
-                        timeout: Duration::from_millis(50),
-                        poll_interval: Duration::from_millis(1),
-                        terminal_statuses: vec![TransactionWaitTerminalStatus::Expired],
-                    },
-                )
-            },
-        )
-        .expect("configured expiry should be returned");
-
-        assert_eq!(outcome.hash, expected_hash);
-        assert_eq!(outcome.terminal_kind, "Expired");
-        assert_eq!(outcome.attempts, 1);
-        let snapshot = store
-            .lock()
-            .expect("snapshot lock")
-            .first()
-            .cloned()
-            .expect("status snapshot");
-        assert_eq!(
-            snapshot
-                .url
-                .query_pairs()
-                .find(|(key, _)| key == "scope")
-                .map(|(_, value)| value.to_string()),
-            Some("global".to_owned())
-        );
-    }
-
-    #[test]
-    fn wait_for_transaction_terminal_status_uses_local_scope_for_non_terminal_target() {
-        let hash =
-            HashOf::<crate::data_model::transaction::SignedTransaction>::from_untyped_unchecked(
-                Hash::prehashed([0x33; Hash::LENGTH]),
-            );
-        let expected_hash = hash.to_string();
-        let payload = norito::json!({
-            "hash": expected_hash,
-            "status": { "kind": "Queued" },
-            "scope": "local",
-            "resolved_from": "queue",
-        });
-        let body = norito::json::to_string(&payload).expect("status payload");
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let outcome = with_mock_http(
-            respond_with(&store, json_response(StatusCode::OK, &body)),
-            || {
-                let client = client_with_base_url(base_url());
-                client.wait_for_transaction_terminal_status(
-                    hash,
-                    TransactionWaitOptions {
-                        timeout: Duration::from_millis(50),
-                        poll_interval: Duration::from_millis(1),
-                        terminal_statuses: vec![TransactionWaitTerminalStatus::Queued],
-                    },
-                )
-            },
-        )
-        .expect("configured queued status should be returned");
-
-        assert_eq!(outcome.hash, expected_hash);
-        assert_eq!(outcome.terminal_kind, "Queued");
-        assert_eq!(outcome.attempts, 1);
-        let snapshot = store
-            .lock()
-            .expect("snapshot lock")
-            .first()
-            .cloned()
-            .expect("status snapshot");
-        assert_eq!(
-            snapshot
-                .url
-                .query_pairs()
-                .find(|(key, _)| key == "scope")
-                .map(|(_, value)| value.to_string()),
-            Some("local".to_owned())
-        );
-    }
-
-    #[test]
-    fn wait_for_transaction_terminal_status_uses_local_scope_for_mixed_targets() {
-        let hash =
-            HashOf::<crate::data_model::transaction::SignedTransaction>::from_untyped_unchecked(
-                Hash::prehashed([0x34; Hash::LENGTH]),
-            );
-        let expected_hash = hash.to_string();
-        let payload = norito::json!({
-            "hash": expected_hash,
-            "status": { "kind": "Approved", "block_height": 7 },
-            "scope": "local",
-            "resolved_from": "cache",
-        });
-        let body = norito::json::to_string(&payload).expect("status payload");
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let outcome = with_mock_http(
-            respond_with(&store, json_response(StatusCode::OK, &body)),
-            || {
-                let client = client_with_base_url(base_url());
-                client.wait_for_transaction_terminal_status(
-                    hash,
-                    TransactionWaitOptions {
-                        timeout: Duration::from_millis(50),
-                        poll_interval: Duration::from_millis(1),
-                        terminal_statuses: vec![
-                            TransactionWaitTerminalStatus::Rejected,
-                            TransactionWaitTerminalStatus::Approved,
-                        ],
-                    },
-                )
-            },
-        )
-        .expect("mixed targets should stop on approved status");
-
-        assert_eq!(outcome.hash, expected_hash);
-        assert_eq!(outcome.terminal_kind, "Approved");
-        assert_eq!(outcome.block_height, Some(7));
-        let snapshot = store
-            .lock()
-            .expect("snapshot lock")
-            .first()
-            .cloned()
-            .expect("status snapshot");
-        assert_eq!(
-            snapshot
-                .url
-                .query_pairs()
-                .find(|(key, _)| key == "scope")
-                .map(|(_, value)| value.to_string()),
-            Some("local".to_owned())
-        );
-    }
-
-    #[test]
-    fn wait_for_transaction_terminal_status_scope_is_global_for_terminal_only_targets() {
-        assert_eq!(
-            transaction_wait_status_scope(&[
-                TransactionWaitTerminalStatus::Applied,
-                TransactionWaitTerminalStatus::Rejected,
-                TransactionWaitTerminalStatus::Expired,
-            ]),
-            "global"
-        );
-        assert_eq!(
-            transaction_wait_status_scope(&[TransactionWaitTerminalStatus::Committed]),
-            "local"
-        );
-        assert_eq!(
-            transaction_wait_status_scope(&[
-                TransactionWaitTerminalStatus::Expired,
-                TransactionWaitTerminalStatus::Queued,
-            ]),
-            "local"
-        );
-    }
-
-    #[test]
-    fn get_transaction_status_response_requests_json_and_decodes_typed_payload() {
-        use iroha_torii_shared::{PipelineTransactionStatus, PipelineTransactionStatusResponse};
-
-        let hash =
-            HashOf::<crate::data_model::transaction::SignedTransaction>::from_untyped_unchecked(
-                Hash::prehashed([0x44; Hash::LENGTH]),
-            );
-        let payload = PipelineTransactionStatusResponse::new(
-            hash.to_string(),
-            PipelineTransactionStatus {
-                kind: "Queued".to_owned(),
-                block_height: None,
-                rejection_reason: None,
-            },
-            "global".to_owned(),
-            "queue".to_owned(),
-        );
-        let body = norito::json::to_string(
-            &norito::json::to_value(&payload).expect("status payload value"),
-        )
-        .expect("status payload");
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, &body);
-
-        let decoded = with_mock_http(respond_with(&store, response), || {
-            let client = client_with_base_url(base_url());
-            client.get_transaction_status_response(hash)
-        })
-        .expect("transaction status response")
-        .expect("status payload");
-
-        assert_eq!(decoded, payload);
-        let snapshot = store
-            .lock()
-            .expect("snapshot lock")
-            .first()
-            .cloned()
-            .expect("status snapshot");
-        assert_eq!(snapshot.url.path(), "/v1/pipeline/transactions/status");
-        assert!(
-            snapshot.headers.iter().any(|(name, value)| {
-                name.eq_ignore_ascii_case("accept") && value == APPLICATION_JSON
-            }),
-            "request should set Accept: application/json"
-        );
-        assert!(
-            snapshot.url.query_pairs().all(|(key, _)| key != "scope"),
-            "generic status lookups should use Torii's strict local default"
-        );
-    }
-
-    #[test]
-    fn get_transaction_status_response_local_sets_local_scope() {
-        use iroha_torii_shared::{PipelineTransactionStatus, PipelineTransactionStatusResponse};
-
-        let hash =
-            HashOf::<crate::data_model::transaction::SignedTransaction>::from_untyped_unchecked(
-                Hash::prehashed([0x46; Hash::LENGTH]),
-            );
-        let payload = PipelineTransactionStatusResponse::new(
-            hash.to_string(),
-            PipelineTransactionStatus {
-                kind: "Committed".to_owned(),
-                block_height: Some(7),
-                rejection_reason: None,
-            },
-            "local".to_owned(),
-            "state".to_owned(),
-        );
-        let body = norito::json::to_string(
-            &norito::json::to_value(&payload).expect("status payload value"),
-        )
-        .expect("status payload");
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, &body);
-
-        let decoded = with_mock_http(respond_with(&store, response), || {
-            let client = client_with_base_url(base_url());
-            client.get_transaction_status_response_local(hash)
-        })
-        .expect("transaction status response")
-        .expect("status payload");
-
-        assert_eq!(decoded, payload);
-        let snapshot = store
-            .lock()
-            .expect("snapshot lock")
-            .first()
-            .cloned()
-            .expect("status snapshot");
-        assert_eq!(
-            snapshot
-                .url
-                .query_pairs()
-                .find(|(key, _)| key == "scope")
-                .map(|(_, value)| value.to_string()),
-            Some("local".to_owned())
-        );
-    }
-
-    #[test]
-    fn get_transaction_status_response_auto_sets_global_scope() {
-        use iroha_torii_shared::{PipelineTransactionStatus, PipelineTransactionStatusResponse};
-
-        let hash =
-            HashOf::<crate::data_model::transaction::SignedTransaction>::from_untyped_unchecked(
-                Hash::prehashed([0x45; Hash::LENGTH]),
-            );
-        let payload = PipelineTransactionStatusResponse::new(
-            hash.to_string(),
-            PipelineTransactionStatus {
-                kind: "Committed".to_owned(),
-                block_height: Some(7),
-                rejection_reason: None,
-            },
-            "global".to_owned(),
-            "state".to_owned(),
-        );
-        let body = norito::json::to_string(
-            &norito::json::to_value(&payload).expect("status payload value"),
-        )
-        .expect("status payload");
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, &body);
-
-        let decoded = with_mock_http(respond_with(&store, response), || {
-            let client = client_with_base_url(base_url());
-            client.get_transaction_status_response_auto(hash)
-        })
-        .expect("transaction status response")
-        .expect("status payload");
-
-        assert_eq!(decoded, payload);
-        let snapshot = store
-            .lock()
-            .expect("snapshot lock")
-            .first()
-            .cloned()
-            .expect("status snapshot");
-        assert_eq!(
-            snapshot
-                .url
-                .query_pairs()
-                .find(|(key, _)| key == "scope")
-                .map(|(_, value)| value.to_string()),
-            Some("global".to_owned())
-        );
-    }
-
-    #[test]
-    fn get_account_read_requests_json_and_decodes_typed_payload() {
-        use iroha_torii_shared::AccountReadResponse;
-
-        let account_id = AccountId::new(checked_random_keypair().public_key().clone());
-        let payload = AccountReadResponse {
-            account_id: account_id.clone(),
-            label: None,
-            uaid: None,
-            opaque_ids: Vec::new(),
-        };
-        let body = norito::json::to_string(
-            &norito::json::to_value(&payload).expect("account payload value"),
-        )
-        .expect("account payload");
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, &body);
-
-        let decoded = with_mock_http(respond_with(&store, response), || {
-            let client = client_with_base_url(base_url());
-            client.get_account_read(&account_id)
-        })
-        .expect("account read response");
-
-        assert_eq!(decoded, payload);
-        let snapshot = store
-            .lock()
-            .expect("snapshot lock")
-            .first()
-            .cloned()
-            .expect("account snapshot");
-        let expected_url = join_torii_url(
-            &client_with_base_url(base_url()).torii_url,
-            &format!("v1/accounts/{account_id}"),
-        );
-        assert_eq!(snapshot.url.path(), expected_url.path());
-        assert!(
-            snapshot.headers.iter().any(|(name, value)| {
-                name.eq_ignore_ascii_case("accept") && value == APPLICATION_JSON
-            }),
-            "request should set Accept: application/json"
-        );
-    }
-
-    #[test]
-    fn runtime_and_node_json_requests_set_accept_json() {
-        fn assert_json_accept(store: &SnapshotStore, expected_path: &str) {
-            let snapshot = store
-                .lock()
-                .expect("snapshot lock")
-                .first()
-                .cloned()
-                .expect("request snapshot");
-            assert_eq!(snapshot.url.path(), expected_path);
-            assert!(
-                snapshot.headers.iter().any(|(name, value)| {
-                    name.eq_ignore_ascii_case("accept") && value == APPLICATION_JSON
-                }),
-                "request should set Accept: application/json"
-            );
-        }
-
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        with_mock_http(respond_with(&store, response), || {
-            let client = client_with_base_url(base_url());
-            client
-                .get_runtime_abi_active_json()
-                .expect("runtime ABI active JSON")
-        });
-        assert_json_accept(&store, "/v1/runtime/abi/active");
-
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        with_mock_http(respond_with(&store, response), || {
-            let client = client_with_base_url(base_url());
-            client
-                .get_runtime_abi_hash_json()
-                .expect("runtime ABI hash JSON")
-        });
-        assert_json_accept(&store, "/v1/runtime/abi/hash");
-
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        with_mock_http(respond_with(&store, response), || {
-            let client = client_with_base_url(base_url());
-            client
-                .get_node_capabilities_json_for_compatibility()
-                .expect("compatibility node capabilities JSON")
-        });
-        assert_json_accept(&store, "/v1/node/capabilities");
-
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        with_mock_http(respond_with(&store, response), || {
-            let client = client_with_base_url(base_url());
-            client
-                .get_node_capabilities_json()
-                .expect("node capabilities JSON")
-        });
-        assert_json_accept(&store, "/v1/node/capabilities");
-
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        with_mock_http(respond_with(&store, response), || {
-            client_with_base_url(base_url())
-                .get_sumeragi_evidence_count_json()
-                .expect("Sumeragi evidence count JSON")
-        });
-        assert_json_accept(&store, "/v1/sumeragi/evidence/count");
-
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        with_mock_http(respond_with(&store, response), || {
-            let filter = SumeragiEvidenceListFilter::default();
-            client_with_base_url(base_url())
-                .get_sumeragi_evidence_list_json(&filter)
-                .expect("Sumeragi evidence list JSON")
-        });
-        assert_json_accept(&store, "/v1/sumeragi/evidence");
-    }
-
-    #[test]
-    fn transaction_committed_limits_query_params() {
-        use iroha_data_model::query::{
-            QueryOutput, QueryOutputBatchBox, QueryOutputBatchBoxTuple, QueryRequest,
-            QueryResponse, SignedQuery,
-        };
-        use iroha_version::codec::DecodeVersioned;
-
-        use crate::{
-            crypto::{MerkleProof, PrivateKey, PublicKey},
-            data_model::{
-                prelude::{AccountId, ChainId, DomainId, TransactionBuilder},
-                query::CommittedTransaction,
-                transaction::{DataTriggerSequence, TransactionEntrypoint, TransactionResult},
-            },
-        };
-
-        let chain: ChainId = "hash-chain".parse().unwrap();
-        let _domain: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let public_key: PublicKey =
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
-                .parse()
-                .unwrap();
-        let authority = AccountId::new(public_key);
-        let private_key: PrivateKey =
-            "802620CCF31D85E3B32A4BEA59987CE0C78E3B8E2DB93881468AB2435FE45D5C9DCD53"
-                .parse()
-                .unwrap();
-        let tx = TransactionBuilder::new(
-            chain,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .try_sign(&private_key)
-        .expect("committed transaction fixture should sign");
-        let hash = tx.hash();
-        let entry = TransactionEntrypoint::External(tx);
-        let entry_hash = entry.hash();
-        let result = TransactionResult::new(Ok(DataTriggerSequence::default()));
-        let committed = CommittedTransaction {
-            block_hash: HashOf::from_untyped_unchecked(Hash::prehashed([0x44; Hash::LENGTH])),
-            entrypoint_hash: entry_hash,
-            entrypoint_proof: MerkleProof::from_audit_path(0, Vec::new()),
-            entrypoint: entry,
-            result_hash: result.hash(),
-            result_proof: MerkleProof::from_audit_path(0, Vec::new()),
-            result,
-            merge_inclusion: None,
-        };
-
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: RequestSnapshot| {
-                let path = snapshot.url.path().to_string();
-                store.lock().expect("lock snapshot store").push(snapshot);
-                match path.as_str() {
-                    p if p == torii_uri::QUERY => {
-                        let response = QueryResponse::Iterable(QueryOutput {
-                            batch: QueryOutputBatchBoxTuple::from_batch(
-                                QueryOutputBatchBox::CommittedTransaction(vec![committed.clone()]),
-                            ),
-                            remaining_items: Some(0),
-                            has_more: false,
-                            continue_cursor: None,
-                        });
-                        Ok(norito_response(StatusCode::OK, &response))
-                    }
-                    path => Err(eyre::eyre!("unexpected request path: {path}")),
-                }
-            }
-        };
-
-        let result = with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            mark_data_model_compatible(&client);
-            client.transaction_committed(hash, entry_hash)
-        });
-
-        assert_eq!(
-            result.expect("committed query"),
-            Some(super::TxConfirmationStatus::Applied)
-        );
-
-        let snapshots = store.lock().expect("snapshot lock");
-        assert_eq!(snapshots.len(), 1);
-        let signed =
-            SignedQuery::decode_all_versioned(&snapshots[0].body).expect("decode signed query");
-        match signed.payload.request {
-            QueryRequest::Start(start) => {
-                let one = NonZeroU64::new(1).expect("nonzero");
-                assert_eq!(start.params.pagination.limit_value(), Some(one));
-                assert_eq!(start.params.pagination.offset_value(), 0);
-                assert_eq!(start.params.fetch_size.fetch_size, Some(one));
-            }
-            _ => panic!("expected start query"),
-        }
-    }
-
-    #[test]
-    fn transaction_confirmation_status_stops_on_connection_refused_pipeline_lookup() {
-        use std::io::{Error, ErrorKind};
-
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: RequestSnapshot| {
-                store.lock().expect("lock snapshot store").push(snapshot);
-                Err(eyre::Report::from(Error::new(
-                    ErrorKind::ConnectionRefused,
-                    "torii down",
-                )))
-            }
-        };
-
-        let result = with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            mark_data_model_compatible(&client);
-            let hash =
-                HashOf::<crate::data_model::transaction::SignedTransaction>::from_untyped_unchecked(
-                    Hash::prehashed([0x45; Hash::LENGTH]),
-                );
-            let entry_hash: HashOf<crate::data_model::transaction::TransactionEntrypoint> =
-                HashOf::from_untyped_unchecked(Hash::prehashed([0x45; Hash::LENGTH]));
-            client.transaction_confirmation_status(hash, entry_hash)
-        });
-
-        let err = result.expect_err("connection refusal should fail fast");
-        assert!(
-            err.to_string().contains("Torii is unreachable"),
-            "unexpected error: {err:?}"
-        );
-        let snapshots = store.lock().expect("snapshot lock");
-        assert_eq!(
-            snapshots.len(),
-            1,
-            "should not fall back to committed query"
-        );
-        assert_eq!(snapshots[0].url.path(), "/v1/pipeline/transactions/status");
-        assert_eq!(
-            snapshots[0]
-                .url
-                .query_pairs()
-                .find(|(key, _)| key == "scope")
-                .map(|(_, value)| value.to_string()),
-            Some("local".to_owned())
-        );
-    }
-
-    #[test]
-    fn transaction_confirmation_status_stops_on_connection_refused_committed_fallback() {
-        use std::io::{Error, ErrorKind};
-
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: RequestSnapshot| {
-                let path = snapshot.url.path().to_string();
-                store.lock().expect("lock snapshot store").push(snapshot);
-                match path.as_str() {
-                    "/v1/pipeline/transactions/status" => Ok(empty_response(StatusCode::NOT_FOUND)),
-                    p if p == torii_uri::QUERY => Err(eyre::Report::from(Error::new(
-                        ErrorKind::ConnectionRefused,
-                        "torii down",
-                    ))),
-                    path => Err(eyre::eyre!("unexpected request path: {path}")),
-                }
-            }
-        };
-
-        let result = with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            mark_data_model_compatible(&client);
-            let hash =
-                HashOf::<crate::data_model::transaction::SignedTransaction>::from_untyped_unchecked(
-                    Hash::prehashed([0x46; Hash::LENGTH]),
-                );
-            let entry_hash: HashOf<crate::data_model::transaction::TransactionEntrypoint> =
-                HashOf::from_untyped_unchecked(Hash::prehashed([0x46; Hash::LENGTH]));
-            client.transaction_confirmation_status(hash, entry_hash)
-        });
-
-        let err = result.expect_err("connection refusal should fail fast");
-        assert!(
-            err.to_string().contains("Torii is unreachable"),
-            "unexpected error: {err:?}"
-        );
-        let snapshots = store.lock().expect("snapshot lock");
-        assert_eq!(snapshots.len(), 2);
-        assert_eq!(snapshots[0].url.path(), "/v1/pipeline/transactions/status");
-        assert_eq!(snapshots[1].url.path(), torii_uri::QUERY);
-        assert_eq!(
-            snapshots[0]
-                .url
-                .query_pairs()
-                .find(|(key, _)| key == "scope")
-                .map(|(_, value)| value.to_string()),
-            Some("local".to_owned())
-        );
-    }
-}
+#[path = "client/evidence_http_tests.rs"]
+mod evidence_http_tests;
 
 /// Private structure to incapsulate error reporting for HTTP response.
 pub(crate) struct ResponseReport(pub(crate) eyre::Report);
@@ -13544,6 +9102,141 @@ impl Client {
     fn send_builder(&self, builder: DefaultRequestBuilder) -> Result<Response<Vec<u8>>> {
         let request = builder.build()?;
         self.send_prepared_request(request)
+    }
+
+    fn send_path(&self, method: HttpMethod, path: &str) -> Result<Response<Vec<u8>>> {
+        let url = join_torii_url(&self.torii_url, path);
+        self.send_builder(self.default_request(method, url))
+    }
+
+    fn send_get_url(
+        &self,
+        url: Url,
+        accept: &str,
+        max_response_bytes: Option<usize>,
+    ) -> Result<Response<Vec<u8>>> {
+        let mut request = self
+            .default_request(HttpMethod::GET, url)
+            .header(http::header::ACCEPT, accept);
+        if let Some(max_response_bytes) = max_response_bytes {
+            request = request.max_response_bytes(max_response_bytes);
+        }
+        self.send_builder(request)
+    }
+
+    fn send_get_path(
+        &self,
+        path: &str,
+        accept: &str,
+        max_response_bytes: Option<usize>,
+    ) -> Result<Response<Vec<u8>>> {
+        self.send_get_url(
+            join_torii_url(&self.torii_url, path),
+            accept,
+            max_response_bytes,
+        )
+    }
+
+    fn send_json_post_url(
+        &self,
+        url: Url,
+        body: Vec<u8>,
+        max_response_bytes: Option<usize>,
+    ) -> Result<Response<Vec<u8>>> {
+        let mut request = self
+            .default_request(HttpMethod::POST, url)
+            .header(http::header::CONTENT_TYPE, APPLICATION_JSON)
+            .header(http::header::ACCEPT, APPLICATION_JSON);
+        if let Some(max_response_bytes) = max_response_bytes {
+            request = request.max_response_bytes(max_response_bytes);
+        }
+        self.send_builder(request.body(body))
+    }
+
+    fn send_path_with_body(
+        &self,
+        method: HttpMethod,
+        path: &str,
+        content_type: &str,
+        accept: Option<&str>,
+        body: Vec<u8>,
+    ) -> Result<Response<Vec<u8>>> {
+        let url = join_torii_url(&self.torii_url, path);
+        let mut request = self
+            .default_request(method, url)
+            .header(http::header::CONTENT_TYPE, content_type);
+        if let Some(accept) = accept {
+            request = request.header(http::header::ACCEPT, accept);
+        }
+        self.send_builder(request.body(body))
+    }
+
+    fn send_json_builder_direct(
+        &self,
+        builder: DefaultRequestBuilder,
+    ) -> Result<Response<Vec<u8>>> {
+        Ok(builder
+            .header(http::header::ACCEPT, APPLICATION_JSON)
+            .build()?
+            .send()?)
+    }
+
+    fn send_path_with_body_direct(
+        &self,
+        method: HttpMethod,
+        path: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Result<Response<Vec<u8>>> {
+        let url = join_torii_url(&self.torii_url, path);
+        Ok(self
+            .default_request(method, url)
+            .header(http::header::CONTENT_TYPE, content_type)
+            .body(body)
+            .build()?
+            .send()?)
+    }
+
+    fn send_json_post_url_direct(&self, url: Url, body: Vec<u8>) -> Result<Response<Vec<u8>>> {
+        Ok(self
+            .default_request(HttpMethod::POST, url)
+            .header(http::header::CONTENT_TYPE, APPLICATION_JSON)
+            .header(http::header::ACCEPT, APPLICATION_JSON)
+            .body(body)
+            .build()?
+            .send()?)
+    }
+
+    fn post_json_value_direct(
+        &self,
+        path: &str,
+        value: &JsonValue,
+        action: &str,
+    ) -> Result<JsonValue> {
+        let body = norito::json::to_vec(value)?;
+        let response =
+            self.send_path_with_body_direct(HttpMethod::POST, path, APPLICATION_JSON, body)?;
+        parse_http_json_response_brief(&response, StatusCode::OK, action)
+    }
+
+    fn get_json_brief(&self, path: &str, action: &str) -> Result<JsonValue> {
+        let response = self.send_path(HttpMethod::GET, path)?;
+        parse_http_json_response_brief(&response, StatusCode::OK, action)
+    }
+
+    fn send_account_signed_json(&self, url: Url, body: Vec<u8>) -> Result<Response<Vec<u8>>> {
+        self.send_builder(
+            self.account_signed_request(HttpMethod::POST, url, body)?
+                .header(http::header::CONTENT_TYPE, APPLICATION_JSON)
+                .header(http::header::ACCEPT, APPLICATION_JSON),
+        )
+    }
+
+    fn send_account_signed_get_json(&self, url: Url) -> Result<Response<Vec<u8>>> {
+        self.send_builder(
+            self.account_signed_request(HttpMethod::GET, url, Vec::new())?
+                .header(http::header::ACCEPT, APPLICATION_JSON),
+        )
     }
 
     fn send_prepared_request(&self, request: DefaultRequest) -> Result<Response<Vec<u8>>> {
@@ -14206,90 +9899,38 @@ impl Client {
     }
 
     pub(crate) fn ensure_data_model_compatibility(&self) -> Result<()> {
-        let mut cached = self
-            .data_model_compatibility
-            .lock()
-            .expect("data model compatibility lock");
-        match cached.clone() {
-            DataModelCompatibility::Unchecked => {}
-            DataModelCompatibility::Compatible
-            | DataModelCompatibility::SubmitCompatible
-            | DataModelCompatibility::SchemaIncompatible(_) => return Ok(()),
-            DataModelCompatibility::Incompatible(err) => return Err(err.into()),
-        }
-
-        let Some(capabilities) = self.get_node_capabilities_json_for_compatibility()? else {
-            return Ok(());
-        };
-        let outcome = match parse_optional_u64(
-            capabilities.get("data_model_version"),
-            "node capabilities data_model_version",
-        ) {
-            Ok(None) => {
-                DataModelCompatibility::Incompatible(DataModelCompatibilityError::Missing {
-                    expected: DATA_MODEL_VERSION,
-                })
-            }
-            Ok(Some(raw)) => {
-                let parsed = match u32::try_from(raw) {
-                    Ok(value) if value > 0 => Ok(value),
-                    Ok(_) => Err(DataModelCompatibilityError::Invalid {
-                        expected: DATA_MODEL_VERSION,
-                        details: "data_model_version must be >= 1".to_string(),
-                    }),
-                    Err(_) => Err(DataModelCompatibilityError::Invalid {
-                        expected: DATA_MODEL_VERSION,
-                        details: format!("data_model_version {raw} is out of range"),
-                    }),
-                };
-                match parsed {
-                    Ok(actual) => {
-                        if actual == DATA_MODEL_VERSION {
-                            DataModelCompatibility::Compatible
-                        } else {
-                            DataModelCompatibility::Incompatible(
-                                DataModelCompatibilityError::Mismatch {
-                                    expected: DATA_MODEL_VERSION,
-                                    actual,
-                                },
-                            )
-                        }
-                    }
-                    Err(err) => DataModelCompatibility::Incompatible(err),
-                }
-            }
-            Err(err) => {
-                DataModelCompatibility::Incompatible(DataModelCompatibilityError::Invalid {
-                    expected: DATA_MODEL_VERSION,
-                    details: err.to_string(),
-                })
-            }
-        };
-
-        *cached = outcome.clone();
-
-        match outcome {
-            DataModelCompatibility::Compatible | DataModelCompatibility::SubmitCompatible => Ok(()),
-            DataModelCompatibility::Incompatible(err) => Err(err.into()),
-            DataModelCompatibility::SchemaIncompatible(_) => {
-                unreachable!("data model compatibility evaluation cannot produce schema errors")
-            }
-            DataModelCompatibility::Unchecked => {
-                unreachable!("data model compatibility cannot remain unchecked after evaluation")
-            }
-        }
+        self.ensure_compatibility(CompatibilityScope::DataModel)
     }
 
     fn ensure_transaction_submit_compatibility(&self) -> Result<()> {
+        self.ensure_compatibility(CompatibilityScope::TransactionSubmit)
+    }
+
+    fn ensure_compatibility(&self, scope: CompatibilityScope) -> Result<()> {
         let mut cached = self
             .data_model_compatibility
             .lock()
             .expect("data model compatibility lock");
-        match cached.clone() {
-            DataModelCompatibility::Unchecked | DataModelCompatibility::Compatible => {}
-            DataModelCompatibility::SubmitCompatible => return Ok(()),
-            DataModelCompatibility::Incompatible(err) => return Err(err.into()),
-            DataModelCompatibility::SchemaIncompatible(err) => return Err(err.into()),
+        match (scope, cached.clone()) {
+            (CompatibilityScope::DataModel, DataModelCompatibility::Unchecked)
+            | (
+                CompatibilityScope::TransactionSubmit,
+                DataModelCompatibility::Unchecked | DataModelCompatibility::Compatible,
+            ) => {}
+            (
+                CompatibilityScope::DataModel,
+                DataModelCompatibility::Compatible
+                | DataModelCompatibility::SubmitCompatible
+                | DataModelCompatibility::SchemaIncompatible(_),
+            )
+            | (CompatibilityScope::TransactionSubmit, DataModelCompatibility::SubmitCompatible) => {
+                return Ok(());
+            }
+            (_, DataModelCompatibility::Incompatible(err)) => return Err(err.into()),
+            (
+                CompatibilityScope::TransactionSubmit,
+                DataModelCompatibility::SchemaIncompatible(err),
+            ) => return Err(err.into()),
         }
 
         let Some(capabilities) = self.get_node_capabilities_json_for_compatibility()? else {
@@ -14317,21 +9958,21 @@ impl Client {
                     }),
                 };
                 match parsed {
-                    Ok(actual) => {
-                        if actual == DATA_MODEL_VERSION {
+                    Ok(actual) if actual == DATA_MODEL_VERSION => match scope {
+                        CompatibilityScope::DataModel => DataModelCompatibility::Compatible,
+                        CompatibilityScope::TransactionSubmit => {
                             match parse_signed_transaction_schema_hash_hex(&capabilities) {
                                 Ok(_) => DataModelCompatibility::SubmitCompatible,
                                 Err(err) => DataModelCompatibility::SchemaIncompatible(err),
                             }
-                        } else {
-                            DataModelCompatibility::Incompatible(
-                                DataModelCompatibilityError::Mismatch {
-                                    expected: DATA_MODEL_VERSION,
-                                    actual,
-                                },
-                            )
                         }
-                    }
+                    },
+                    Ok(actual) => DataModelCompatibility::Incompatible(
+                        DataModelCompatibilityError::Mismatch {
+                            expected: DATA_MODEL_VERSION,
+                            actual,
+                        },
+                    ),
                     Err(err) => DataModelCompatibility::Incompatible(err),
                 }
             }
@@ -14345,16 +9986,33 @@ impl Client {
 
         *cached = outcome.clone();
 
-        match outcome {
-            DataModelCompatibility::SubmitCompatible => Ok(()),
-            DataModelCompatibility::Compatible => {
+        match (scope, outcome) {
+            (
+                CompatibilityScope::DataModel,
+                DataModelCompatibility::Compatible | DataModelCompatibility::SubmitCompatible,
+            )
+            | (CompatibilityScope::TransactionSubmit, DataModelCompatibility::SubmitCompatible) => {
+                Ok(())
+            }
+            (_, DataModelCompatibility::Incompatible(err)) => Err(err.into()),
+            (
+                CompatibilityScope::TransactionSubmit,
+                DataModelCompatibility::SchemaIncompatible(err),
+            ) => Err(err.into()),
+            (CompatibilityScope::DataModel, DataModelCompatibility::SchemaIncompatible(_)) => {
+                unreachable!("data model compatibility evaluation cannot produce schema errors")
+            }
+            (CompatibilityScope::DataModel, DataModelCompatibility::Unchecked) => {
+                unreachable!("data model compatibility cannot remain unchecked after evaluation")
+            }
+            (CompatibilityScope::TransactionSubmit, DataModelCompatibility::Compatible) => {
                 unreachable!("submit compatibility evaluation must not stop at data model only")
             }
-            DataModelCompatibility::Incompatible(err) => Err(err.into()),
-            DataModelCompatibility::SchemaIncompatible(err) => Err(err.into()),
-            DataModelCompatibility::Unchecked => unreachable!(
-                "transaction submit compatibility cannot remain unchecked after evaluation"
-            ),
+            (CompatibilityScope::TransactionSubmit, DataModelCompatibility::Unchecked) => {
+                unreachable!(
+                    "transaction submit compatibility cannot remain unchecked after evaluation"
+                )
+            }
         }
     }
 
@@ -15456,13 +11114,7 @@ impl Client {
                 .header(http::header::CONTENT_TYPE, APPLICATION_JSON),
         )?;
 
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get configuration with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or(""),
-            ));
-        }
+        require_http_status(&resp, StatusCode::OK, "Failed to get configuration")?;
         let s = std::str::from_utf8(resp.body()).wrap_err("Invalid UTF-8")?;
         norito::json::from_json_fast_smart::<ConfigGetDTO>(s).map_err(|e| eyre!("{e}"))
     }
@@ -15494,13 +11146,7 @@ impl Client {
                 .header(http::header::CONTENT_TYPE, APPLICATION_JSON),
         )?;
 
-        if resp.status() != StatusCode::ACCEPTED {
-            return Err(eyre!(
-                "Failed to post configuration with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or(""),
-            ));
-        }
+        require_http_status(&resp, StatusCode::ACCEPTED, "Failed to post configuration")?;
 
         Ok(())
     }
@@ -15643,13 +11289,7 @@ impl Client {
             .build()?
             .send()?;
 
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get server version with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or(""),
-            ));
-        }
+        require_http_status(&resp, StatusCode::OK, "Failed to get server version")?;
         let body = std::str::from_utf8(resp.body())
             .wrap_err("Server version response was not valid UTF-8")?
             .trim();
@@ -15677,13 +11317,7 @@ impl Client {
                 .header("Content-Type", "application/json")
                 .body(body),
         )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get zk roots with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        require_http_status(&resp, StatusCode::OK, "Failed to get zk roots")?;
         Ok(norito::json::from_slice(resp.body())?)
     }
 
@@ -15694,13 +11328,7 @@ impl Client {
     pub fn get_debug_witness_json(&self) -> Result<norito::json::Value> {
         let url = join_torii_url(&self.torii_url, "v1/debug/witness");
         let resp = self.send_builder(self.default_request(HttpMethod::GET, url))?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get witness (json) with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        require_http_status(&resp, StatusCode::OK, "Failed to get witness (json)")?;
         Ok(norito::json::from_slice(resp.body())?)
     }
 
@@ -15717,13 +11345,7 @@ impl Client {
                 .header("Accept", "application/x-norito")
                 .build()?,
         )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get witness (norito) with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        require_http_status(&resp, StatusCode::OK, "Failed to get witness (norito)")?;
         Ok(resp.into_body())
     }
 
@@ -16400,11 +12022,7 @@ impl Client {
         let body = norito::json::to_vec(&AccountAliasResolveRequestWireV1 {
             alias: alias.to_string(),
         })?;
-        let response = self.send_builder(
-            self.account_signed_request(HttpMethod::POST, url, body)?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let response = self.send_account_signed_json(url, body)?;
         decode_account_alias_resolution(&response, alias)
     }
 
@@ -16451,11 +12069,7 @@ impl Client {
     ) -> Result<Option<AccountAliasIndexResolutionV1>> {
         let url = join_torii_url(&self.torii_url, "v1/aliases/resolve-index");
         let body = norito::json::to_vec(&AccountAliasResolveIndexRequestWireV1 { index: index.0 })?;
-        let response = self.send_builder(
-            self.account_signed_request(HttpMethod::POST, url, body)?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let response = self.send_account_signed_json(url, body)?;
         decode_account_alias_index_resolution(&response, index)
     }
 
@@ -16502,11 +12116,7 @@ impl Client {
     ) -> Result<Option<AccountAliasesByAccountV1>> {
         let url = join_torii_url(&self.torii_url, "v1/aliases/by-account");
         let body = norito::json::to_vec(request)?;
-        let response = self.send_builder(
-            self.account_signed_request(HttpMethod::POST, url, body)?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let response = self.send_account_signed_json(url, body)?;
         decode_account_aliases_by_account(&response, request)
     }
 
@@ -16546,10 +12156,7 @@ impl Client {
             .append_pair("limit", &limit)
             .append_pair("offset", &offset)
             .append_pair("count_mode", "exact");
-        self.send_builder(
-            self.account_signed_request(HttpMethod::GET, url, Vec::new())?
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_get_json(url)
     }
 
     /// Account-signed POST `/v1/fee-sponsor-programs/by-id` retaining the exact response.
@@ -16566,11 +12173,7 @@ impl Client {
             torii_uri::FEE_SPONSOR_PROGRAM_BY_ID.trim_start_matches('/'),
         );
         let body = norito::json::to_vec(&FeeSponsorProgramByIdRequest::new(program_id))?;
-        self.send_builder(
-            self.account_signed_request(HttpMethod::POST, url, body)?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_json(url, body)
     }
 
     /// Account-signed `POST /v1/fees/quote` retaining the exact response.
@@ -16594,11 +12197,7 @@ impl Client {
         let body = norito::json::to_vec(&FeeQuoteRequest {
             payload: payload.clone(),
         })?;
-        self.send_builder(
-            self.account_signed_request(HttpMethod::POST, url, body)?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_json(url, body)
     }
 
     /// Quote the exact fee intent that must be inserted before signing a payload.
@@ -16608,13 +12207,11 @@ impl Client {
     /// cannot be decoded.
     pub fn quote_fees(&self, payload: &TransactionPayload) -> Result<FeeQuoteResponse> {
         let response = self.post_fee_quote_response(payload)?;
-        if response.status() != StatusCode::OK {
-            return Err(
-                ResponseReport::with_msg("failed to quote transaction fees", &response)
-                    .unwrap_or_else(core::convert::identity)
-                    .into(),
-            );
-        }
+        require_report_status(
+            &response,
+            StatusCode::OK,
+            "failed to quote transaction fees",
+        )?;
         norito::json::from_slice(response.body())
             .wrap_err("failed to decode typed fee quote response")
     }
@@ -16680,18 +12277,8 @@ impl Client {
         )?;
         let url = join_torii_url(&self.torii_url, "v1/multisig/spec");
         let body = norito::json::to_vec(request)?;
-        let resp = self.send_builder(
-            self.account_signed_request(HttpMethod::POST, url, body)?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to read multisig spec with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        let resp = self.send_account_signed_json(url, body)?;
+        require_http_status(&resp, StatusCode::OK, "Failed to read multisig spec")?;
         let decoded: MultisigSpecResponse = norito::json::from_slice(resp.body())
             .map_err(|err| eyre!("failed to decode closed multisig spec response: {err}"))?;
         if request
@@ -16721,18 +12308,8 @@ impl Client {
         )?;
         let url = join_torii_url(&self.torii_url, "v1/multisig/proposals/query");
         let body = norito::json::to_vec(request)?;
-        let resp = self.send_builder(
-            self.account_signed_request(HttpMethod::POST, url, body)?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to query multisig proposals with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        let resp = self.send_account_signed_json(url, body)?;
+        require_http_status(&resp, StatusCode::OK, "Failed to query multisig proposals")?;
         let decoded: MultisigProposalsQueryResponse = norito::json::from_slice(resp.body())
             .map_err(|err| {
                 eyre!("failed to decode closed multisig proposals query response: {err}")
@@ -16769,18 +12346,8 @@ impl Client {
         )?;
         let url = join_torii_url(&self.torii_url, "v1/multisig/proposals/resolve");
         let body = norito::json::to_vec(request)?;
-        let resp = self.send_builder(
-            self.account_signed_request(HttpMethod::POST, url, body)?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to resolve multisig proposal with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        let resp = self.send_account_signed_json(url, body)?;
+        require_http_status(&resp, StatusCode::OK, "Failed to resolve multisig proposal")?;
         let decoded: MultisigProposalResolveResponse = norito::json::from_slice(resp.body())
             .map_err(|err| {
                 eyre!("failed to decode closed multisig proposal resolve response: {err}")
@@ -16828,21 +12395,12 @@ impl Client {
         let body =
             norito::json::to_vec(request).wrap_err("failed to encode multisig propose request")?;
         let url = join_torii_url(&self.torii_url, "v1/multisig/propose");
-        let response = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .header("Accept", APPLICATION_JSON)
-            .body(body)
-            .build()?
-            .send()?;
-        if response.status() != StatusCode::OK {
-            return Err(ResponseReport::with_msg(
-                "failed to propose multisig instruction batch",
-                &response,
-            )
-            .unwrap_or_else(core::convert::identity)
-            .into());
-        }
+        let response = self.send_json_post_url_direct(url, body)?;
+        require_report_status(
+            &response,
+            StatusCode::OK,
+            "failed to propose multisig instruction batch",
+        )?;
         let decoded = norito::json::from_slice(response.body())
             .map_err(|err| eyre!("failed to decode multisig propose response: {err}"))?;
         validate_multisig_response(&decoded)
@@ -16859,11 +12417,7 @@ impl Client {
         filter: &SorafsPinListFilter<'_>,
     ) -> Result<Response<Vec<u8>>> {
         let url = join_torii_url(&self.torii_url, "v1/sorafs/pin");
-        filter
-            .apply(self.default_request(HttpMethod::GET, url))
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(filter.apply(self.default_request(HttpMethod::GET, url)))
     }
 
     /// Convenience: GET `/v1/sorafs/pin/{digest}` to inspect a specific manifest record.
@@ -16873,11 +12427,7 @@ impl Client {
     pub fn get_sorafs_pin_manifest(&self, digest_hex: &str) -> Result<Response<Vec<u8>>> {
         let path = format!("v1/sorafs/pin/{digest_hex}");
         let url = join_torii_url(&self.torii_url, &path);
-        let response = self
-            .default_request(HttpMethod::GET, url)
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()?;
+        let response = self.send_json_builder_direct(self.default_request(HttpMethod::GET, url))?;
         self.enforce_alias_policy(&response)?;
         Ok(response)
     }
@@ -17182,18 +12732,12 @@ impl Client {
         let normalized = normalize_storage_ticket_hex(storage_ticket_hex)?;
         let path = format!("v1/da/manifests/{normalized}");
         let url = join_torii_url(&self.torii_url, &path);
-        let response = self
-            .default_request(HttpMethod::GET, url)
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()?;
-        if response.status() != StatusCode::OK {
-            return Err(
-                ResponseReport::with_msg("failed to fetch DA manifest bundle", &response)
-                    .unwrap_or_else(core::convert::identity)
-                    .into(),
-            );
-        }
+        let response = self.send_json_builder_direct(self.default_request(HttpMethod::GET, url))?;
+        require_report_status(
+            &response,
+            StatusCode::OK,
+            "failed to fetch DA manifest bundle",
+        )?;
         let value: JsonValue = norito::json::from_slice(response.body())
             .wrap_err("failed to parse DA manifest response")?;
         DaManifestBundle::from_json(&value)
@@ -17206,18 +12750,12 @@ impl Client {
     /// Returns an error if the HTTP request fails or the response cannot be decoded.
     pub fn get_da_proof_policies(&self) -> Result<DaProofPolicyBundle> {
         let url = join_torii_url(&self.torii_url, "v1/da/proof-policies");
-        let response = self
-            .default_request(HttpMethod::GET, url)
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()?;
-        if response.status() != StatusCode::OK {
-            return Err(
-                ResponseReport::with_msg("failed to fetch DA proof policies", &response)
-                    .unwrap_or_else(core::convert::identity)
-                    .into(),
-            );
-        }
+        let response = self.send_json_builder_direct(self.default_request(HttpMethod::GET, url))?;
+        require_report_status(
+            &response,
+            StatusCode::OK,
+            "failed to fetch DA proof policies",
+        )?;
         norito::json::from_slice(response.body())
             .wrap_err("failed to decode DA proof policies response")
     }
@@ -17229,19 +12767,12 @@ impl Client {
     /// Returns an error if the HTTP request fails or the response cannot be decoded.
     pub fn get_da_proof_policy_snapshot(&self) -> Result<DaProofPolicyBundle> {
         let url = join_torii_url(&self.torii_url, "v1/da/proof-policies/snapshot");
-        let response = self
-            .default_request(HttpMethod::GET, url)
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()?;
-        if response.status() != StatusCode::OK {
-            return Err(ResponseReport::with_msg(
-                "failed to fetch DA proof policy snapshot",
-                &response,
-            )
-            .unwrap_or_else(core::convert::identity)
-            .into());
-        }
+        let response = self.send_json_builder_direct(self.default_request(HttpMethod::GET, url))?;
+        require_report_status(
+            &response,
+            StatusCode::OK,
+            "failed to fetch DA proof policy snapshot",
+        )?;
         norito::json::from_slice(response.body())
             .wrap_err("failed to decode DA proof policy snapshot response")
     }
@@ -17258,20 +12789,8 @@ impl Client {
         let body =
             norito::json::to_vec(request).wrap_err("failed to encode DA commitments request")?;
         let url = join_torii_url(&self.torii_url, "v1/da/commitments");
-        let response = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .header("Accept", APPLICATION_JSON)
-            .body(body)
-            .build()?
-            .send()?;
-        if response.status() != StatusCode::OK {
-            return Err(
-                ResponseReport::with_msg("failed to list DA commitments", &response)
-                    .unwrap_or_else(core::convert::identity)
-                    .into(),
-            );
-        }
+        let response = self.send_json_post_url_direct(url, body)?;
+        require_report_status(&response, StatusCode::OK, "failed to list DA commitments")?;
         norito::json::from_slice(response.body())
             .wrap_err("failed to decode DA commitments response")
     }
@@ -17288,20 +12807,8 @@ impl Client {
         let body = norito::json::to_vec(request)
             .wrap_err("failed to encode DA commitment proof request")?;
         let url = join_torii_url(&self.torii_url, "v1/da/commitments/prove");
-        let response = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .header("Accept", APPLICATION_JSON)
-            .body(body)
-            .build()?
-            .send()?;
-        if response.status() != StatusCode::OK {
-            return Err(
-                ResponseReport::with_msg("failed to prove DA commitment", &response)
-                    .unwrap_or_else(core::convert::identity)
-                    .into(),
-            );
-        }
+        let response = self.send_json_post_url_direct(url, body)?;
+        require_report_status(&response, StatusCode::OK, "failed to prove DA commitment")?;
         norito::json::from_slice(response.body())
             .wrap_err("failed to decode DA commitment proof response")
     }
@@ -17317,21 +12824,12 @@ impl Client {
     ) -> Result<DaCommitmentVerifyResponse> {
         let body = norito::json::to_vec(proof).wrap_err("failed to encode DA commitment proof")?;
         let url = join_torii_url(&self.torii_url, "v1/da/commitments/verify");
-        let response = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .header("Accept", APPLICATION_JSON)
-            .body(body)
-            .build()?
-            .send()?;
-        if response.status() != StatusCode::OK {
-            return Err(ResponseReport::with_msg(
-                "failed to verify DA commitment proof",
-                &response,
-            )
-            .unwrap_or_else(core::convert::identity)
-            .into());
-        }
+        let response = self.send_json_post_url_direct(url, body)?;
+        require_report_status(
+            &response,
+            StatusCode::OK,
+            "failed to verify DA commitment proof",
+        )?;
         norito::json::from_slice(response.body())
             .wrap_err("failed to decode DA commitment verify response")
     }
@@ -17348,20 +12846,8 @@ impl Client {
         let body =
             norito::json::to_vec(request).wrap_err("failed to encode DA pin intent request")?;
         let url = join_torii_url(&self.torii_url, "v1/da/pin-intents");
-        let response = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .header("Accept", APPLICATION_JSON)
-            .body(body)
-            .build()?
-            .send()?;
-        if response.status() != StatusCode::OK {
-            return Err(
-                ResponseReport::with_msg("failed to list DA pin intents", &response)
-                    .unwrap_or_else(core::convert::identity)
-                    .into(),
-            );
-        }
+        let response = self.send_json_post_url_direct(url, body)?;
+        require_report_status(&response, StatusCode::OK, "failed to list DA pin intents")?;
         norito::json::from_slice(response.body())
             .wrap_err("failed to decode DA pin intent list response")
     }
@@ -17378,20 +12864,8 @@ impl Client {
         let body = norito::json::to_vec(request)
             .wrap_err("failed to encode DA pin intent proof request")?;
         let url = join_torii_url(&self.torii_url, "v1/da/pin-intents/prove");
-        let response = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .header("Accept", APPLICATION_JSON)
-            .body(body)
-            .build()?
-            .send()?;
-        if response.status() != StatusCode::OK {
-            return Err(
-                ResponseReport::with_msg("failed to prove DA pin intent", &response)
-                    .unwrap_or_else(core::convert::identity)
-                    .into(),
-            );
-        }
+        let response = self.send_json_post_url_direct(url, body)?;
+        require_report_status(&response, StatusCode::OK, "failed to prove DA pin intent")?;
         norito::json::from_slice(response.body())
             .wrap_err("failed to decode DA pin intent proof response")
     }
@@ -17407,21 +12881,12 @@ impl Client {
     ) -> Result<DaPinIntentVerifyResponse> {
         let body = norito::json::to_vec(proof).wrap_err("failed to encode DA pin intent proof")?;
         let url = join_torii_url(&self.torii_url, "v1/da/pin-intents/verify");
-        let response = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .header("Accept", APPLICATION_JSON)
-            .body(body)
-            .build()?
-            .send()?;
-        if response.status() != StatusCode::OK {
-            return Err(ResponseReport::with_msg(
-                "failed to verify DA pin intent proof",
-                &response,
-            )
-            .unwrap_or_else(core::convert::identity)
-            .into());
-        }
+        let response = self.send_json_post_url_direct(url, body)?;
+        require_report_status(
+            &response,
+            StatusCode::OK,
+            "failed to verify DA pin intent proof",
+        )?;
         norito::json::from_slice(response.body())
             .wrap_err("failed to decode DA pin intent verify response")
     }
@@ -17772,11 +13237,7 @@ impl Client {
         filter: &SorafsAliasListFilter<'_>,
     ) -> Result<Response<Vec<u8>>> {
         let url = join_torii_url(&self.torii_url, "v1/sorafs/aliases");
-        filter
-            .apply(self.default_request(HttpMethod::GET, url))
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(filter.apply(self.default_request(HttpMethod::GET, url)))
     }
 
     /// Convenience: GET `/v1/sorafs/replication` to list replication orders.
@@ -17788,11 +13249,7 @@ impl Client {
         filter: &SorafsReplicationListFilter<'_>,
     ) -> Result<Response<Vec<u8>>> {
         let url = join_torii_url(&self.torii_url, "v1/sorafs/replication");
-        filter
-            .apply(self.default_request(HttpMethod::GET, url))
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(filter.apply(self.default_request(HttpMethod::GET, url)))
     }
 
     /// Fetch chain-authoritative `SoraFS` repair counters at an optional finalized anchor.
@@ -17804,11 +13261,7 @@ impl Client {
         finalized: &SorafsRepairFinalizedAnchor<'_>,
     ) -> Result<Response<Vec<u8>>> {
         let url = join_torii_url(&self.torii_url, "v1/sorafs/audit/repair/status");
-        finalized
-            .apply(self.default_request(HttpMethod::GET, url))
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(finalized.apply(self.default_request(HttpMethod::GET, url)))
     }
 
     /// Fetch a bounded finalized page of chain-authoritative `SoraFS` repair tasks.
@@ -17820,11 +13273,7 @@ impl Client {
         filter: &SorafsRepairTasksFilter<'_>,
     ) -> Result<Response<Vec<u8>>> {
         let url = join_torii_url(&self.torii_url, "v1/sorafs/audit/repair/tasks");
-        filter
-            .apply(self.default_request(HttpMethod::GET, url))
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(filter.apply(self.default_request(HttpMethod::GET, url)))
     }
 
     /// Fetch one chain-authoritative `SoraFS` repair task by canonical ticket ID.
@@ -17842,11 +13291,7 @@ impl Client {
             .map_err(|error| eyre!("invalid SoraFS repair ticket identifier: {error}"))?;
         let path = format!("v1/sorafs/audit/repair/tasks/{}", ticket_id.0);
         let url = join_torii_url(&self.torii_url, &path);
-        finalized
-            .apply(self.default_request(HttpMethod::GET, url))
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(finalized.apply(self.default_request(HttpMethod::GET, url)))
     }
 
     /// Fetch a bounded finalized page of committed `SoraFS` repair events.
@@ -17858,11 +13303,7 @@ impl Client {
         filter: &SorafsRepairEventsFilter<'_>,
     ) -> Result<Response<Vec<u8>>> {
         let url = join_torii_url(&self.torii_url, "v1/sorafs/audit/repair/events");
-        filter
-            .apply(self.default_request(HttpMethod::GET, url))
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(filter.apply(self.default_request(HttpMethod::GET, url)))
     }
 
     /// Submit a caller-signed transaction to one exact `SoraFS` repair command route.
@@ -18147,11 +13588,7 @@ impl Client {
         filter: SorafsModerationQuarantineFilter,
     ) -> Result<Response<Vec<u8>>> {
         let url = join_torii_url(&self.torii_url, "v1/sorafs/moderation/quarantine");
-        filter
-            .apply(self.default_request(HttpMethod::GET, url))
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(filter.apply(self.default_request(HttpMethod::GET, url)))
     }
 
     /// Convenience: GET `/v1/sorafs/moderation/model-registry` to list local model registry records.
@@ -18163,11 +13600,7 @@ impl Client {
         filter: SorafsModerationModelRegistryFilter,
     ) -> Result<Response<Vec<u8>>> {
         let url = join_torii_url(&self.torii_url, "v1/sorafs/moderation/model-registry");
-        filter
-            .apply(self.default_request(HttpMethod::GET, url))
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(filter.apply(self.default_request(HttpMethod::GET, url)))
     }
 
     /// Convenience: signed POST `/v1/sorafs/moderation/model-registry/repro-manifests`.
@@ -18186,11 +13619,7 @@ impl Client {
             "v1/sorafs/moderation/model-registry/repro-manifests",
         );
         let body = Self::sorafs_moderation_model_registry_manifest_body(manifest_bytes)?;
-        self.send_builder(
-            self.account_signed_request(HttpMethod::POST, url, body)?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_json(url, body)
     }
 
     /// Convenience: signed POST `/v1/sorafs/moderation/model-registry/corpora`.
@@ -18209,11 +13638,7 @@ impl Client {
             "v1/sorafs/moderation/model-registry/corpora",
         );
         let body = Self::sorafs_moderation_model_registry_manifest_body(manifest_bytes)?;
-        self.send_builder(
-            self.account_signed_request(HttpMethod::POST, url, body)?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_json(url, body)
     }
 
     /// Fetch a bounded page of finalized chain-authoritative moderation cases.
@@ -18225,11 +13650,7 @@ impl Client {
         filter: SorafsModerationBallotsFilter,
     ) -> Result<Response<Vec<u8>>> {
         let url = join_torii_url(&self.torii_url, "v1/sorafs/moderation/ballots");
-        filter
-            .apply(self.default_request(HttpMethod::GET, url))
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(filter.apply(self.default_request(HttpMethod::GET, url)))
     }
 
     /// Fetch one finalized chain-authoritative moderation case projection.
@@ -18249,11 +13670,7 @@ impl Client {
             "v1/sorafs/moderation/ballots",
             &[case_id, round_id],
         );
-        filter
-            .apply(self.default_request(HttpMethod::GET, url))
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(filter.apply(self.default_request(HttpMethod::GET, url)))
     }
 
     /// Fetch the payload-free no-show projection for one finalized moderation case.
@@ -18272,10 +13689,7 @@ impl Client {
             "v1/sorafs/moderation/ballots",
             &[case_id, round_id, "no-show-plan"],
         );
-        self.default_request(HttpMethod::GET, url)
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(self.default_request(HttpMethod::GET, url))
     }
 
     /// Fetch a bounded page of typed committed moderation events.
@@ -18287,11 +13701,7 @@ impl Client {
         filter: SorafsModerationBallotEventsFilter,
     ) -> Result<Response<Vec<u8>>> {
         let url = join_torii_url(&self.torii_url, "v1/sorafs/moderation/ballots/events");
-        filter
-            .apply(self.default_request(HttpMethod::GET, url))
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(filter.apply(self.default_request(HttpMethod::GET, url)))
     }
 
     /// Build an exact caller-signed native `SoraFS` moderation transaction.
@@ -18403,11 +13813,7 @@ impl Client {
         filter: SorafsTransparencyReadbackFilter,
     ) -> Result<Response<Vec<u8>>> {
         let url = join_torii_url(&self.torii_url, "v1/sorafs/transparency/cycles");
-        filter
-            .apply(self.default_request(HttpMethod::GET, url))
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(filter.apply(self.default_request(HttpMethod::GET, url)))
     }
 
     /// Convenience: GET `/v1/sorafs/transparency/cycles/{cycle_id_hex}`.
@@ -18423,11 +13829,7 @@ impl Client {
         let cycle_id_hex = normalize_hex_lower::<16>(cycle_id_hex, "cycle_id_hex")?;
         let path = format!("v1/sorafs/transparency/cycles/{cycle_id_hex}");
         let url = join_torii_url(&self.torii_url, &path);
-        filter
-            .apply(self.default_request(HttpMethod::GET, url))
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(filter.apply(self.default_request(HttpMethod::GET, url)))
     }
 
     /// Convenience: GET `/v1/sorafs/transparency/cycles/{cycle_id_hex}/entries/{entry_id_hex}`.
@@ -18444,10 +13846,7 @@ impl Client {
         let entry_id_hex = normalize_hex_lower::<16>(entry_id_hex, "entry_id_hex")?;
         let path = format!("v1/sorafs/transparency/cycles/{cycle_id_hex}/entries/{entry_id_hex}");
         let url = join_torii_url(&self.torii_url, &path);
-        self.default_request(HttpMethod::GET, url)
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(self.default_request(HttpMethod::GET, url))
     }
 
     /// Convenience: GET `/v1/sorafs/transparency/explorer`.
@@ -18459,11 +13858,7 @@ impl Client {
         filter: SorafsTransparencyReadbackFilter,
     ) -> Result<Response<Vec<u8>>> {
         let url = join_torii_url(&self.torii_url, "v1/sorafs/transparency/explorer");
-        filter
-            .apply(self.default_request(HttpMethod::GET, url))
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(filter.apply(self.default_request(HttpMethod::GET, url)))
     }
 
     /// Convenience: GET `/v1/sorafs/transparency/tokens`.
@@ -18475,11 +13870,7 @@ impl Client {
         filter: SorafsTransparencyReadbackFilter,
     ) -> Result<Response<Vec<u8>>> {
         let url = join_torii_url(&self.torii_url, "v1/sorafs/transparency/tokens");
-        filter
-            .apply(self.default_request(HttpMethod::GET, url))
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(filter.apply(self.default_request(HttpMethod::GET, url)))
     }
 
     /// Convenience: signed POST `/v1/sorafs/transparency/source-entries/{source_kind}`.
@@ -18499,11 +13890,7 @@ impl Client {
             "v1/sorafs/transparency/source-entries",
             &[source_kind],
         );
-        self.send_builder(
-            self.account_signed_request(HttpMethod::POST, url, payload)?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_json(url, payload)
     }
 
     /// Convenience: signed POST `/v1/sorafs/transparency/tokens/issuances`.
@@ -18687,10 +14074,7 @@ impl Client {
     ) -> Result<Response<Vec<u8>>> {
         let mut url = join_torii_url(&self.torii_url, "v1/sorafs/reserve/policy");
         finalized.apply_to_url(&mut url);
-        self.send_builder(
-            self.account_signed_request(HttpMethod::GET, url, Vec::new())?
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_get_json(url)
     }
 
     /// Fetch a finalized page of chain-authoritative provider reserve accounts.
@@ -18703,10 +14087,7 @@ impl Client {
     ) -> Result<Response<Vec<u8>>> {
         let mut url = join_torii_url(&self.torii_url, "v1/sorafs/reserve/providers");
         filter.apply_to_url(&mut url);
-        self.send_builder(
-            self.account_signed_request(HttpMethod::GET, url, Vec::new())?
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_get_json(url)
     }
 
     /// Fetch one chain-authoritative provider reserve account.
@@ -18723,10 +14104,7 @@ impl Client {
         let path = format!("v1/sorafs/reserve/providers/{provider_id_hex}");
         let mut url = join_torii_url(&self.torii_url, &path);
         finalized.apply_to_url(&mut url);
-        self.send_builder(
-            self.account_signed_request(HttpMethod::GET, url, Vec::new())?
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_get_json(url)
     }
 
     /// Fetch a finalized page of chain-authoritative reserve movements.
@@ -18739,10 +14117,7 @@ impl Client {
     ) -> Result<Response<Vec<u8>>> {
         let mut url = join_torii_url(&self.torii_url, "v1/sorafs/reserve/movements");
         filter.apply_to_url(&mut url);
-        self.send_builder(
-            self.account_signed_request(HttpMethod::GET, url, Vec::new())?
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_get_json(url)
     }
 
     /// Fetch one chain-authoritative reserve movement.
@@ -18759,10 +14134,7 @@ impl Client {
         let path = format!("v1/sorafs/reserve/movements/{movement_id_hex}");
         let mut url = join_torii_url(&self.torii_url, &path);
         finalized.apply_to_url(&mut url);
-        self.send_builder(
-            self.account_signed_request(HttpMethod::GET, url, Vec::new())?
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_get_json(url)
     }
 
     /// Fetch a finalized page of chain-authoritative reserve appeals.
@@ -18775,10 +14147,7 @@ impl Client {
     ) -> Result<Response<Vec<u8>>> {
         let mut url = join_torii_url(&self.torii_url, "v1/sorafs/reserve/appeals");
         filter.apply_to_url(&mut url);
-        self.send_builder(
-            self.account_signed_request(HttpMethod::GET, url, Vec::new())?
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_get_json(url)
     }
 
     /// Fetch one chain-authoritative reserve appeal.
@@ -18795,10 +14164,7 @@ impl Client {
         let path = format!("v1/sorafs/reserve/appeals/{appeal_id_hex}");
         let mut url = join_torii_url(&self.torii_url, &path);
         finalized.apply_to_url(&mut url);
-        self.send_builder(
-            self.account_signed_request(HttpMethod::GET, url, Vec::new())?
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_get_json(url)
     }
 
     /// Fetch a finalized page of committed reserve-ledger events.
@@ -18811,10 +14177,7 @@ impl Client {
     ) -> Result<Response<Vec<u8>>> {
         let mut url = join_torii_url(&self.torii_url, "v1/sorafs/reserve/events");
         filter.apply_to_url(&mut url);
-        self.send_builder(
-            self.account_signed_request(HttpMethod::GET, url, Vec::new())?
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_get_json(url)
     }
 
     /// Convenience: GET `/v1/sorafs/appeals/pricing/config`.
@@ -18823,10 +14186,7 @@ impl Client {
     /// Returns an error if request construction or the HTTP call fails.
     pub fn get_sorafs_appeal_pricing_config(&self) -> Result<Response<Vec<u8>>> {
         let url = join_torii_url(&self.torii_url, "v1/sorafs/appeals/pricing/config");
-        self.default_request(HttpMethod::GET, url)
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(self.default_request(HttpMethod::GET, url))
     }
 
     /// Convenience: GET `/v1/sorafs/appeals/pricing/status`.
@@ -18835,10 +14195,7 @@ impl Client {
     /// Returns an error if request construction or the HTTP call fails.
     pub fn get_sorafs_appeal_pricing_status(&self) -> Result<Response<Vec<u8>>> {
         let url = join_torii_url(&self.torii_url, "v1/sorafs/appeals/pricing/status");
-        self.default_request(HttpMethod::GET, url)
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(self.default_request(HttpMethod::GET, url))
     }
 
     /// Convenience: POST `/v1/sorafs/appeals/pricing/quote`.
@@ -18904,10 +14261,7 @@ impl Client {
         let escrow_id_hex = normalize_hex_lower::<32>(escrow_id_hex, "escrow_id_hex")?;
         let path = format!("v1/sorafs/appeals/finance/deposits/{escrow_id_hex}");
         let url = join_torii_url(&self.torii_url, &path);
-        self.send_builder(
-            self.account_signed_request(HttpMethod::GET, url, Vec::new())?
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_get_json(url)
     }
 
     /// Convenience: signed POST `/v1/sorafs/appeals/finance/deposits/settle`.
@@ -18967,11 +14321,7 @@ impl Client {
         filter: SorafsAppealFinanceReadbackFilter,
     ) -> Result<Response<Vec<u8>>> {
         let url = join_torii_url(&self.torii_url, "v1/sorafs/appeals/finance/reports");
-        filter
-            .apply(self.default_request(HttpMethod::GET, url))
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(filter.apply(self.default_request(HttpMethod::GET, url)))
     }
 
     /// Convenience: GET `/v1/sorafs/appeals/finance/weekly-rollups`.
@@ -18983,11 +14333,7 @@ impl Client {
         filter: SorafsAppealFinanceReadbackFilter,
     ) -> Result<Response<Vec<u8>>> {
         let url = join_torii_url(&self.torii_url, "v1/sorafs/appeals/finance/weekly-rollups");
-        filter
-            .apply(self.default_request(HttpMethod::GET, url))
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(filter.apply(self.default_request(HttpMethod::GET, url)))
     }
 
     /// Convenience: GET `/v1/sorafs/appeals/finance/settlement-receipts`.
@@ -19002,11 +14348,7 @@ impl Client {
             &self.torii_url,
             "v1/sorafs/appeals/finance/settlement-receipts",
         );
-        filter
-            .apply(self.default_request(HttpMethod::GET, url))
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(filter.apply(self.default_request(HttpMethod::GET, url)))
     }
 
     /// Convenience: GET `/v1/sorafs/moderation/screening-results` to list local screening records.
@@ -19018,11 +14360,7 @@ impl Client {
         filter: SorafsModerationScreeningResultsFilter,
     ) -> Result<Response<Vec<u8>>> {
         let url = join_torii_url(&self.torii_url, "v1/sorafs/moderation/screening-results");
-        filter
-            .apply(self.default_request(HttpMethod::GET, url))
-            .header("Accept", APPLICATION_JSON)
-            .build()?
-            .send()
+        self.send_json_builder_direct(filter.apply(self.default_request(HttpMethod::GET, url)))
     }
 
     /// Convenience: signed POST `/v1/sorafs/moderation/screening-results`.
@@ -19036,11 +14374,7 @@ impl Client {
     ) -> Result<Response<Vec<u8>>> {
         let url = join_torii_url(&self.torii_url, "v1/sorafs/moderation/screening-results");
         let body = Self::sorafs_moderation_screening_result_body(request)?;
-        self.send_builder(
-            self.account_signed_request(HttpMethod::POST, url, body)?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_json(url, body)
     }
 
     /// Convenience: signed POST `/v1/sorafs/moderation/quarantine/{id}/review`.
@@ -19057,11 +14391,7 @@ impl Client {
         let path = format!("v1/sorafs/moderation/quarantine/{quarantine_id_hex}/review");
         let url = join_torii_url(&self.torii_url, &path);
         let body = Self::sorafs_moderation_quarantine_review_body(request)?;
-        self.send_builder(
-            self.account_signed_request(HttpMethod::POST, url, body)?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_json(url, body)
     }
 
     /// Convenience: signed POST `/v1/sorafs/moderation/quarantine/{id}/release`.
@@ -19078,11 +14408,7 @@ impl Client {
         let path = format!("v1/sorafs/moderation/quarantine/{quarantine_id_hex}/release");
         let url = join_torii_url(&self.torii_url, &path);
         let body = Self::sorafs_moderation_quarantine_release_body(request)?;
-        self.send_builder(
-            self.account_signed_request(HttpMethod::POST, url, body)?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_json(url, body)
     }
 
     /// Convenience: signed POST `/v1/sorafs/moderation/quarantine/{id}/appeal-handoff`.
@@ -19100,11 +14426,7 @@ impl Client {
         let url = join_torii_url(&self.torii_url, &path);
         let payload =
             Self::sorafs_json_request_body(payload, "moderation quarantine appeal handoff")?;
-        self.send_builder(
-            self.account_signed_request(HttpMethod::POST, url, payload)?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_json(url, payload)
     }
 
     /// Convenience: signed GET `/v1/sorafs/moderation/quarantine/{id}/operator-panel`.
@@ -19124,10 +14446,7 @@ impl Client {
             url.query_pairs_mut()
                 .append_pair("limit", &limit.to_string());
         }
-        self.send_builder(
-            self.account_signed_request(HttpMethod::GET, url, Vec::new())?
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_get_json(url)
     }
 
     /// Convenience: signed POST `/v1/sorafs/moderation/quarantine/{id}/object`.
@@ -19144,11 +14463,7 @@ impl Client {
         let path = format!("v1/sorafs/moderation/quarantine/{quarantine_id_hex}/object");
         let url = join_torii_url(&self.torii_url, &path);
         let body = Self::sorafs_moderation_quarantine_object_store_body(request)?;
-        self.send_builder(
-            self.account_signed_request(HttpMethod::POST, url, body)?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_json(url, body)
     }
 
     /// Convenience: signed GET `/v1/sorafs/moderation/quarantine/{id}/object`.
@@ -19163,10 +14478,7 @@ impl Client {
         let quarantine_id_hex = normalize_hex_lower::<16>(quarantine_id_hex, "quarantine_id_hex")?;
         let path = format!("v1/sorafs/moderation/quarantine/{quarantine_id_hex}/object");
         let url = join_torii_url(&self.torii_url, &path);
-        self.send_builder(
-            self.account_signed_request(HttpMethod::GET, url, Vec::new())?
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_get_json(url)
     }
 
     fn sorafs_required_text(value: &str, field: &str) -> Result<String> {
@@ -19212,11 +14524,7 @@ impl Client {
     ) -> Result<Response<Vec<u8>>> {
         let url = join_torii_url(&self.torii_url, path);
         let payload = Self::sorafs_json_request_body(payload, context)?;
-        self.send_builder(
-            self.account_signed_request(HttpMethod::POST, url, payload)?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_json(url, payload)
     }
 
     fn sorafs_moderation_quarantine_review_body(
@@ -19464,21 +14772,13 @@ impl Client {
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or response JSON deserialization fails.
     pub fn post_zk_verify_batch_norito(&self, body: &[u8]) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/zk/verify-batch");
-        let resp = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", "application/x-norito")
-            .body(body.to_vec())
-            .build()?
-            .send()?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to verify-batch (norito) with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        let response = self.send_path_with_body_direct(
+            HttpMethod::POST,
+            "v1/zk/verify-batch",
+            APPLICATION_NORITO,
+            body.to_vec(),
+        )?;
+        parse_http_json_response(&response, StatusCode::OK, "Failed to verify-batch (norito)")
     }
 
     /// Convenience: POST a ZK verify-batch request to `/v1/zk/verify-batch` with a
@@ -19490,22 +14790,14 @@ impl Client {
         &self,
         value: &norito::json::Value,
     ) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/zk/verify-batch");
         let body = norito::json::to_vec(value)?;
-        let resp = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .body(body)
-            .build()?
-            .send()?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to verify-batch (json) with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        let response = self.send_path_with_body_direct(
+            HttpMethod::POST,
+            "v1/zk/verify-batch",
+            APPLICATION_JSON,
+            body,
+        )?;
+        parse_http_json_response(&response, StatusCode::OK, "Failed to verify-batch (json)")
     }
 
     /// Convenience: POST `/v1/zk/ivm/derive` with a JSON DTO body.
@@ -19520,22 +14812,18 @@ impl Client {
         value: &norito::json::Value,
     ) -> Result<norito::json::Value> {
         validate_zk_ivm_json(value, "zk ivm derive json")?;
-        let url = join_torii_url(&self.torii_url, "v1/zk/ivm/derive");
         let body = norito::json::to_vec(value)?;
-        let resp = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .body(body)
-            .build()?
-            .send()?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to derive ivm proved payload (json) with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        let response = self.send_path_with_body_direct(
+            HttpMethod::POST,
+            "v1/zk/ivm/derive",
+            APPLICATION_JSON,
+            body,
+        )?;
+        parse_http_json_response(
+            &response,
+            StatusCode::OK,
+            "Failed to derive ivm proved payload (json)",
+        )
     }
 
     /// Convenience: POST a ZK IVM prove job to `/v1/zk/ivm/prove` with a JSON DTO body.
@@ -19550,22 +14838,18 @@ impl Client {
         value: &norito::json::Value,
     ) -> Result<norito::json::Value> {
         validate_zk_ivm_json(value, "zk ivm prove json")?;
-        let url = join_torii_url(&self.torii_url, "v1/zk/ivm/prove");
         let body = norito::json::to_vec(value)?;
-        let resp = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .body(body)
-            .build()?
-            .send()?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to submit ivm prove job (json) with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        let response = self.send_path_with_body_direct(
+            HttpMethod::POST,
+            "v1/zk/ivm/prove",
+            APPLICATION_JSON,
+            body,
+        )?;
+        parse_http_json_response(
+            &response,
+            StatusCode::OK,
+            "Failed to submit ivm prove job (json)",
+        )
     }
 
     /// Convenience: GET a ZK IVM prove job status from `/v1/zk/ivm/prove/{job_id}` (JSON).
@@ -19573,16 +14857,12 @@ impl Client {
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or response JSON deserialization fails.
     pub fn get_zk_ivm_prove_job_json(&self, job_id: &str) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, &format!("v1/zk/ivm/prove/{job_id}"));
-        let resp = self.send_builder(self.default_request(HttpMethod::GET, url))?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get ivm prove job (json) with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        let response = self.send_path(HttpMethod::GET, &format!("v1/zk/ivm/prove/{job_id}"))?;
+        parse_http_json_response(
+            &response,
+            StatusCode::OK,
+            "Failed to get ivm prove job (json)",
+        )
     }
 
     /// Convenience: DELETE a ZK IVM prove job from `/v1/zk/ivm/prove/{job_id}` (JSON).
@@ -19590,16 +14870,12 @@ impl Client {
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or response JSON deserialization fails.
     pub fn delete_zk_ivm_prove_job_json(&self, job_id: &str) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, &format!("v1/zk/ivm/prove/{job_id}"));
-        let resp = self.send_builder(self.default_request(HttpMethod::DELETE, url))?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to delete ivm prove job (json) with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        let response = self.send_path(HttpMethod::DELETE, &format!("v1/zk/ivm/prove/{job_id}"))?;
+        parse_http_json_response(
+            &response,
+            StatusCode::OK,
+            "Failed to delete ivm prove job (json)",
+        )
     }
 
     /// Convenience: POST `/v1/zk/vote/tally` with a JSON DTO body `{ election_id }`.
@@ -19607,24 +14883,16 @@ impl Client {
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or response JSON deserialization fails.
     pub fn post_zk_vote_tally_json(&self, election_id: &str) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/zk/vote/tally");
         let body = norito::json::to_vec(&norito::json!({
             "election_id": election_id,
         }))?;
-        let resp = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .body(body)
-            .build()?
-            .send()?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get vote tally with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        let response = self.send_path_with_body_direct(
+            HttpMethod::POST,
+            "v1/zk/vote/tally",
+            APPLICATION_JSON,
+            body,
+        )?;
+        parse_http_json_response(&response, StatusCode::OK, "Failed to get vote tally")
     }
 
     /// Upload an attachment to the app API `/v1/zk/attachments`.
@@ -19636,21 +14904,17 @@ impl Client {
         body: &[u8],
         content_type: &str,
     ) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/zk/attachments");
-        let resp = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", content_type)
-            .body(body.to_vec())
-            .build()?
-            .send()?;
-        if resp.status() != StatusCode::CREATED {
-            return Err(eyre!(
-                "Failed to upload attachment with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        let response = self.send_path_with_body_direct(
+            HttpMethod::POST,
+            "v1/zk/attachments",
+            content_type,
+            body.to_vec(),
+        )?;
+        parse_http_json_response(
+            &response,
+            StatusCode::CREATED,
+            "Failed to upload attachment",
+        )
     }
 
     /// POST `/v1/gov/proposals/deploy-contract` with a JSON DTO body.
@@ -19660,22 +14924,11 @@ impl Client {
         &self,
         value: &norito::json::Value,
     ) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/gov/proposals/deploy-contract");
-        let body = norito::json::to_vec(value)?;
-        let resp = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .body(body)
-            .build()?
-            .send()?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to propose-deploy: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        self.post_json_value_direct(
+            "v1/gov/proposals/deploy-contract",
+            value,
+            "Failed to propose-deploy",
+        )
     }
 
     /// POST `/v1/gov/proposals/sccp-route-governance` with one typed action.
@@ -19717,13 +14970,11 @@ impl Client {
                 .max_response_bytes(SCCP_JSON_RESPONSE_MAX_BYTES)
                 .body(body),
         )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to draft SCCP route governance: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        require_http_status_brief(
+            &resp,
+            StatusCode::OK,
+            "Failed to draft SCCP route governance",
+        )?;
         let content_type = Self::response_content_type(&resp);
         if !Self::is_sccp_json_content_type(content_type) {
             return Err(eyre!(
@@ -19770,13 +15021,11 @@ impl Client {
                 .max_response_bytes(VALIDATION_FEE_PROOF_RESPONSE_MAX_BYTES)
                 .body(body),
         )?;
-        if response.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to fetch validation-fee policy proof: {} {}",
-                response.status(),
-                std::str::from_utf8(response.body()).unwrap_or("")
-            ));
-        }
+        require_http_status_brief(
+            &response,
+            StatusCode::OK,
+            "Failed to fetch validation-fee policy proof",
+        )?;
         let content_type = Self::response_content_type(&response);
         if !content_type.starts_with(APPLICATION_NORITO) {
             return Err(eyre!(
@@ -19849,18 +15098,16 @@ impl Client {
     /// proposal id, kind, version, or voting mode is inconsistent.
     pub fn list_validation_fee_proposals(&self) -> Result<ValidationFeeProposalListV1> {
         let url = join_torii_url(&self.torii_url, torii_uri::VALIDATION_FEE_PROPOSALS);
-        let response = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON)
-                .max_response_bytes(VALIDATION_FEE_JSON_RESPONSE_MAX_BYTES),
+        let response = self.send_get_url(
+            url,
+            APPLICATION_JSON,
+            Some(VALIDATION_FEE_JSON_RESPONSE_MAX_BYTES),
         )?;
-        if response.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to list validation-fee proposals: {} {}",
-                response.status(),
-                std::str::from_utf8(response.body()).unwrap_or("")
-            ));
-        }
+        require_http_status_brief(
+            &response,
+            StatusCode::OK,
+            "Failed to list validation-fee proposals",
+        )?;
         let result: ValidationFeeProposalListV1 = norito::json::from_slice(response.body())
             .wrap_err("failed to decode validation-fee proposal list")?;
         if result.version != VALIDATION_FEE_PROPOSAL_API_VERSION_V1 {
@@ -19894,18 +15141,16 @@ impl Client {
         Self::require_lower_hex_32(proposal_id, "proposal_id")?;
         let path = torii_uri::VALIDATION_FEE_PROPOSAL_DETAIL.replace("{proposal_id}", proposal_id);
         let url = join_torii_url(&self.torii_url, &path);
-        let response = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON)
-                .max_response_bytes(VALIDATION_FEE_JSON_RESPONSE_MAX_BYTES),
+        let response = self.send_get_url(
+            url,
+            APPLICATION_JSON,
+            Some(VALIDATION_FEE_JSON_RESPONSE_MAX_BYTES),
         )?;
-        if response.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get validation-fee proposal: {} {}",
-                response.status(),
-                std::str::from_utf8(response.body()).unwrap_or("")
-            ));
-        }
+        require_http_status_brief(
+            &response,
+            StatusCode::OK,
+            "Failed to get validation-fee proposal",
+        )?;
         let result: ValidationFeeProposalDetailV1 = norito::json::from_slice(response.body())
             .wrap_err("failed to decode validation-fee proposal detail")?;
         if result.version != VALIDATION_FEE_PROPOSAL_API_VERSION_V1
@@ -19942,13 +15187,11 @@ impl Client {
                 .max_response_bytes(VALIDATION_FEE_JSON_RESPONSE_MAX_BYTES)
                 .body(body),
         )?;
-        if response.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to draft validation-fee proposal: {} {}",
-                response.status(),
-                std::str::from_utf8(response.body()).unwrap_or("")
-            ));
-        }
+        require_http_status_brief(
+            &response,
+            StatusCode::OK,
+            "Failed to draft validation-fee proposal",
+        )?;
         let result: ValidationFeeProposalDraftResponseV1 =
             norito::json::from_slice(response.body())
                 .wrap_err("failed to decode validation-fee proposal draft response")?;
@@ -20003,13 +15246,11 @@ impl Client {
                 .max_response_bytes(VALIDATION_FEE_JSON_RESPONSE_MAX_BYTES)
                 .body(body),
         )?;
-        if response.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to draft validation-fee PLAIN ballot: {} {}",
-                response.status(),
-                std::str::from_utf8(response.body()).unwrap_or("")
-            ));
-        }
+        require_http_status_brief(
+            &response,
+            StatusCode::OK,
+            "Failed to draft validation-fee PLAIN ballot",
+        )?;
         let result: ValidationFeePlainBallotDraftResponseV1 =
             norito::json::from_slice(response.body())
                 .wrap_err("failed to decode validation-fee PLAIN ballot draft response")?;
@@ -20024,22 +15265,7 @@ impl Client {
         &self,
         value: &norito::json::Value,
     ) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/gov/ballots/zk");
-        let body = norito::json::to_vec(value)?;
-        let resp = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .body(body)
-            .build()?
-            .send()?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to submit zk ballot: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        self.post_json_value_direct("v1/gov/ballots/zk", value, "Failed to submit zk ballot")
     }
 
     /// POST `/v1/gov/ballots/plain` with a JSON DTO body.
@@ -20049,22 +15275,11 @@ impl Client {
         &self,
         value: &norito::json::Value,
     ) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/gov/ballots/plain");
-        let body = norito::json::to_vec(value)?;
-        let resp = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .body(body)
-            .build()?
-            .send()?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to submit plain ballot: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        self.post_json_value_direct(
+            "v1/gov/ballots/plain",
+            value,
+            "Failed to submit plain ballot",
+        )
     }
 
     /// POST `/v1/gov/protected-namespaces` with a JSON body `{ namespaces: [..] }` to apply directly.
@@ -20074,25 +15289,14 @@ impl Client {
         &self,
         namespaces: &[String],
     ) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/gov/protected-namespaces");
         let mut payload = norito::json::Map::new();
         let ns = namespaces.to_owned();
         payload.insert("namespaces".into(), norito::json::to_value(&ns)?);
-        let body = norito::json::to_vec(&norito::json::Value::from(payload))?;
-        let resp = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .body(body)
-            .build()?
-            .send()?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to apply protected namespaces: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        self.post_json_value_direct(
+            "v1/gov/protected-namespaces",
+            &norito::json::Value::from(payload),
+            "Failed to apply protected namespaces",
+        )
     }
 
     /// POST `/v1/gov/finalize` with a JSON DTO body.
@@ -20104,127 +15308,55 @@ impl Client {
         &self,
         value: &norito::json::Value,
     ) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/gov/finalize");
-        let body = norito::json::to_vec(value)?;
-        let resp = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .body(body)
-            .build()?
-            .send()?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to build finalize tx: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        self.post_json_value_direct("v1/gov/finalize", value, "Failed to build finalize tx")
     }
 
     /// POST `/v1/gov/enact` with a JSON DTO body.
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or response JSON deserialization fails.
     pub fn post_gov_enact_json(&self, value: &norito::json::Value) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/gov/enact");
-        let body = norito::json::to_vec(value)?;
-        let resp = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .body(body)
-            .build()?
-            .send()?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to build enact tx: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        self.post_json_value_direct("v1/gov/enact", value, "Failed to build enact tx")
     }
 
     /// GET `/v1/gov/proposals/{id}`
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or response JSON deserialization fails.
     pub fn get_gov_proposal_json(&self, id_hex: &str) -> Result<norito::json::Value> {
-        let path = format!("v1/gov/proposals/{id_hex}");
-        let url = join_torii_url(&self.torii_url, &path);
-        let resp = self.send_builder(self.default_request(HttpMethod::GET, url))?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get proposal: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        self.get_json_brief(
+            &format!("v1/gov/proposals/{id_hex}"),
+            "Failed to get proposal",
+        )
     }
 
     /// GET `/v1/gov/locks/{rid}`
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or response JSON deserialization fails.
     pub fn get_gov_locks_json(&self, rid: &str) -> Result<norito::json::Value> {
-        let path = format!("v1/gov/locks/{rid}");
-        let url = join_torii_url(&self.torii_url, &path);
-        let resp = self.send_builder(self.default_request(HttpMethod::GET, url))?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get locks: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        self.get_json_brief(&format!("v1/gov/locks/{rid}"), "Failed to get locks")
     }
 
     /// GET `/v1/gov/council/current`
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or response JSON deserialization fails.
     pub fn get_gov_council_json(&self) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/gov/council/current");
-        let resp = self.send_builder(self.default_request(HttpMethod::GET, url))?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get council: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        self.get_json_brief("v1/gov/council/current", "Failed to get council")
     }
 
     /// GET `/v1/gov/citizens`
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or response JSON deserialization fails.
     pub fn get_gov_citizens_json(&self) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/gov/citizens");
-        let resp = self.send_builder(self.default_request(HttpMethod::GET, url))?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get citizens: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        self.get_json_brief("v1/gov/citizens", "Failed to get citizens")
     }
 
     /// GET `/v1/gov/referenda/{id}`
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or response JSON deserialization fails.
     pub fn get_gov_referendum_json(&self, id: &str) -> Result<norito::json::Value> {
-        let path = format!("v1/gov/referenda/{id}");
-        let url = join_torii_url(&self.torii_url, &path);
-        let resp = self.send_builder(self.default_request(HttpMethod::GET, url))?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get referendum: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        self.get_json_brief(
+            &format!("v1/gov/referenda/{id}"),
+            "Failed to get referendum",
+        )
     }
 
     /// GET `/v1/gov/tally/{id}`
@@ -20232,17 +15364,7 @@ impl Client {
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or response JSON deserialization fails.
     pub fn get_gov_tally_json(&self, id: &str) -> Result<norito::json::Value> {
-        let path = format!("v1/gov/tally/{id}");
-        let url = join_torii_url(&self.torii_url, &path);
-        let resp = self.send_builder(self.default_request(HttpMethod::GET, url))?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get tally: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        self.get_json_brief(&format!("v1/gov/tally/{id}"), "Failed to get tally")
     }
 
     /// GET `/v1/gov/unlocks/stats` (operator/audit stats)
@@ -20250,16 +15372,7 @@ impl Client {
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or response JSON deserialization fails.
     pub fn get_gov_unlock_stats_json(&self) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/gov/unlocks/stats");
-        let resp = self.send_builder(self.default_request(HttpMethod::GET, url))?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get unlock stats: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        self.get_json_brief("v1/gov/unlocks/stats", "Failed to get unlock stats")
     }
 
     /// GET `/v1/gov/protected-namespaces` (current protected namespaces list)
@@ -20267,16 +15380,10 @@ impl Client {
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or response JSON deserialization fails.
     pub fn get_gov_protected_namespaces_json(&self) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/gov/protected-namespaces");
-        let resp = self.send_builder(self.default_request(HttpMethod::GET, url))?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get protected namespaces: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        self.get_json_brief(
+            "v1/gov/protected-namespaces",
+            "Failed to get protected namespaces",
+        )
     }
 
     /// GET `/v1/gov/contracts/{contract_address}`
@@ -20288,14 +15395,7 @@ impl Client {
         contract_address: &iroha_data_model::smart_contract::ContractAddress,
     ) -> Result<norito::json::Value> {
         let resp = self.get_gov_contract_response(contract_address)?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get governed contract: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        parse_http_json_response_brief(&resp, StatusCode::OK, "Failed to get governed contract")
     }
 
     /// GET `/v1/gov/contracts/{contract_address}` and retain the exact response bytes.
@@ -20342,13 +15442,7 @@ impl Client {
                 .header("Accept", APPLICATION_JSON)
                 .max_response_bytes(CONTRACT_CODE_ARTIFACT_RESPONSE_MAX_BYTES),
         )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get code bytes: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get code bytes")?;
         if resp.body().len() > CONTRACT_CODE_ARTIFACT_RESPONSE_MAX_BYTES {
             return Err(eyre!(
                 "contract code response exceeds the first-release artifact limit"
@@ -20378,17 +15472,10 @@ impl Client {
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or JSON deserialization fails.
     pub fn get_contract_manifest_json(&self, code_hash_hex: &str) -> Result<norito::json::Value> {
-        let path = format!("v1/contracts/code/{code_hash_hex}");
-        let url = join_torii_url(&self.torii_url, &path);
-        let resp = self.send_builder(self.default_request(HttpMethod::GET, url))?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get contract manifest: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        self.get_json_brief(
+            &format!("v1/contracts/code/{code_hash_hex}"),
+            "Failed to get contract manifest",
+        )
     }
 
     /// POST `/v1/contracts/call` with a JSON body.
@@ -20639,11 +15726,7 @@ impl Client {
         let payload = norito::json::to_vec(&norito::json!({
             "contract_alias": contract_alias,
         }))?;
-        self.send_builder(
-            self.account_signed_request(HttpMethod::POST, url, payload)?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_json(url, payload)
     }
 
     /// Convenience: POST `/v1/contracts/deployment-state` for the configured
@@ -20663,11 +15746,7 @@ impl Client {
             "authority": (self.account.to_string()),
             "contract_alias": contract_alias,
         }))?;
-        self.send_builder(
-            self.account_signed_request(HttpMethod::POST, url, payload)?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )
+        self.send_account_signed_json(url, payload)
     }
 
     /// POST `/v1/subscriptions/plans` with a JSON subscription plan payload.
@@ -20779,10 +15858,7 @@ impl Client {
     pub fn get_subscription(&self, subscription_id: &NftId) -> Result<SubscriptionGetResponse> {
         let path = format!("v1/subscriptions/{subscription_id}");
         let url = join_torii_url(&self.torii_url, &path);
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let resp = self.send_get_url(url, APPLICATION_JSON, None)?;
         let payload = Self::parse_json_ok_response(&resp, "subscription get request")?;
         norito::json::from_value(payload).wrap_err("failed to decode subscription get response")
     }
@@ -20900,17 +15976,8 @@ impl Client {
     /// Returns an error if the HTTP request fails, the response is non-OK, or JSON deserialization fails.
     pub fn get_runtime_abi_active_json(&self) -> Result<norito::json::Value> {
         let url = join_torii_url(&self.torii_url, "v1/runtime/abi/active");
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON),
-        )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get runtime ABI active: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        let resp = self.send_get_url(url, APPLICATION_JSON, None)?;
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get runtime ABI active")?;
         Ok(norito::json::from_slice(resp.body())?)
     }
 
@@ -20949,20 +16016,8 @@ impl Client {
         }
         body.insert("gas_limit".into(), gas_limit.into());
         let body = norito::json::to_vec(&norito::json::Value::from(body))?;
-        let resp = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .header("Accept", APPLICATION_JSON)
-            .body(body)
-            .build()?
-            .send()?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to simulate contract call: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        let resp = self.send_json_post_url_direct(url, body)?;
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to simulate contract call")?;
         Ok(norito::json::from_slice(resp.body())?)
     }
 
@@ -20972,17 +16027,8 @@ impl Client {
     /// Returns an error if the HTTP request fails, the response is non-OK, or JSON deserialization fails.
     pub fn get_runtime_abi_hash_json(&self) -> Result<norito::json::Value> {
         let url = join_torii_url(&self.torii_url, "v1/runtime/abi/hash");
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON),
-        )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get runtime ABI hash: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        let resp = self.send_get_url(url, APPLICATION_JSON, None)?;
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get runtime ABI hash")?;
         Ok(norito::json::from_slice(resp.body())?)
     }
 
@@ -20992,10 +16038,7 @@ impl Client {
     /// Returns an error if the HTTP request fails, the response is non-OK, or JSON deserialization fails.
     fn get_node_capabilities_json_for_compatibility(&self) -> Result<Option<norito::json::Value>> {
         let url = join_torii_url(&self.torii_url, "v1/node/capabilities");
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header(http::header::ACCEPT, APPLICATION_JSON),
-        )?;
+        let resp = self.send_get_url(url, APPLICATION_JSON, None)?;
         if resp.status() == StatusCode::TOO_MANY_REQUESTS {
             let retry_after = resp
                 .headers()
@@ -21018,13 +16061,7 @@ impl Client {
             warn!("node capabilities probe returned 404; deferring compatibility check");
             return Ok(None);
         }
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get node capabilities: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get node capabilities")?;
         Ok(Some(
             norito::json::from_slice(resp.body())
                 .wrap_err("failed to decode node capabilities JSON")?,
@@ -21037,17 +16074,8 @@ impl Client {
     /// Returns an error if the HTTP request fails, the response is non-OK, or JSON deserialization fails.
     pub fn get_node_capabilities_json(&self) -> Result<norito::json::Value> {
         let url = join_torii_url(&self.torii_url, "v1/node/capabilities");
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header(http::header::ACCEPT, APPLICATION_JSON),
-        )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get node capabilities: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        let resp = self.send_get_url(url, APPLICATION_JSON, None)?;
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get node capabilities")?;
         norito::json::from_slice(resp.body()).wrap_err("failed to decode node capabilities JSON")
     }
 
@@ -21062,25 +16090,13 @@ impl Client {
     /// type, oversized response, unknown or malformed field, noncanonical
     /// protocol ordering, or any invalid profile/activation binding.
     pub fn get_privacy_capabilities_json(&self) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/privacy/capabilities");
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON)
-                .max_response_bytes(PRIVACY_CAPABILITIES_RESPONSE_MAX_BYTES),
+        let resp = self.send_get_path(
+            "v1/privacy/capabilities",
+            APPLICATION_JSON,
+            Some(PRIVACY_CAPABILITIES_RESPONSE_MAX_BYTES),
         )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get privacy capabilities: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        let content_type = Self::response_content_type(&resp);
-        if !Self::is_exact_json_content_type(content_type) {
-            return Err(eyre!(
-                "privacy capabilities response has invalid content type {content_type}"
-            ));
-        }
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get privacy capabilities")?;
+        Self::require_response_media_type(&resp, ResponseMediaType::Json, "privacy capabilities")?;
         let snapshot: PrivacyCapabilitySnapshotV1 = norito::json::from_slice(resp.body())
             .wrap_err("failed to decode typed privacy capabilities JSON")?;
         snapshot
@@ -21101,25 +16117,17 @@ impl Client {
     /// type, oversized response, noncanonical or malformed encoding, or any
     /// invalid profile/activation binding.
     pub fn get_privacy_capabilities(&self) -> Result<PrivacyCapabilitySnapshotV1> {
-        let url = join_torii_url(&self.torii_url, "v1/privacy/capabilities");
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_NORITO)
-                .max_response_bytes(PRIVACY_CAPABILITIES_RESPONSE_MAX_BYTES),
+        let resp = self.send_get_path(
+            "v1/privacy/capabilities",
+            APPLICATION_NORITO,
+            Some(PRIVACY_CAPABILITIES_RESPONSE_MAX_BYTES),
         )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get privacy capabilities: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        let content_type = Self::response_content_type(&resp);
-        if !Self::is_norito_content_type(content_type) {
-            return Err(eyre!(
-                "privacy capabilities response has invalid content type {content_type}"
-            ));
-        }
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get privacy capabilities")?;
+        Self::require_response_media_type(
+            &resp,
+            ResponseMediaType::Norito,
+            "privacy capabilities",
+        )?;
         let snapshot: PrivacyCapabilitySnapshotV1 = norito::decode_from_bytes(resp.body())
             .wrap_err("failed to decode privacy capabilities")?;
         if !norito::to_bytes(&snapshot)
@@ -21140,25 +16148,13 @@ impl Client {
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or JSON deserialization fails.
     pub fn get_sccp_capabilities_json(&self) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/sccp/capabilities");
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON)
-                .max_response_bytes(SCCP_CAPABILITIES_RESPONSE_MAX_BYTES),
+        let resp = self.send_get_path(
+            "v1/sccp/capabilities",
+            APPLICATION_JSON,
+            Some(SCCP_CAPABILITIES_RESPONSE_MAX_BYTES),
         )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get SCCP capabilities: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        let content_type = Self::response_content_type(&resp);
-        if !Self::is_sccp_json_content_type(content_type) {
-            return Err(eyre!(
-                "SCCP capabilities response has invalid content type {content_type}"
-            ));
-        }
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get SCCP capabilities")?;
+        Self::require_response_media_type(&resp, ResponseMediaType::Json, "SCCP capabilities")?;
         let capabilities: SccpCapabilities = norito::json::from_slice(resp.body())
             .wrap_err("failed to decode typed SCCP capabilities JSON")?;
         validate_sccp_capabilities(&capabilities)
@@ -21173,25 +16169,13 @@ impl Client {
     /// Returns an error if the HTTP request fails, the response is non-OK, or the Norito payload
     /// cannot be decoded into the typed SCCP capability structure.
     pub fn get_sccp_capabilities(&self) -> Result<SccpCapabilities> {
-        let url = join_torii_url(&self.torii_url, "v1/sccp/capabilities");
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_NORITO)
-                .max_response_bytes(SCCP_CAPABILITIES_RESPONSE_MAX_BYTES),
+        let resp = self.send_get_path(
+            "v1/sccp/capabilities",
+            APPLICATION_NORITO,
+            Some(SCCP_CAPABILITIES_RESPONSE_MAX_BYTES),
         )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get SCCP capabilities: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        let content_type = Self::response_content_type(&resp);
-        if !Self::is_norito_content_type(content_type) {
-            return Err(eyre!(
-                "SCCP capabilities response has invalid content type {content_type}"
-            ));
-        }
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get SCCP capabilities")?;
+        Self::require_response_media_type(&resp, ResponseMediaType::Norito, "SCCP capabilities")?;
         let capabilities: SccpCapabilities = norito::decode_from_bytes(resp.body())
             .wrap_err("failed to decode SCCP capabilities")?;
         if !norito::to_bytes(&capabilities)
@@ -21211,25 +16195,13 @@ impl Client {
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or JSON deserialization fails.
     pub fn get_sccp_registry_json(&self) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/sccp/registry");
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON)
-                .max_response_bytes(SCCP_JSON_RESPONSE_MAX_BYTES),
+        let resp = self.send_get_path(
+            "v1/sccp/registry",
+            APPLICATION_JSON,
+            Some(SCCP_JSON_RESPONSE_MAX_BYTES),
         )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get SCCP registry: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        let content_type = Self::response_content_type(&resp);
-        if !Self::is_sccp_json_content_type(content_type) {
-            return Err(eyre!(
-                "SCCP registry response has invalid content type {content_type}"
-            ));
-        }
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get SCCP registry")?;
+        Self::require_response_media_type(&resp, ResponseMediaType::Json, "SCCP registry")?;
         let registry: iroha_data_model::bridge::SccpRegistryV1 =
             norito::json::from_slice(resp.body())
                 .wrap_err("failed to decode typed SCCP registry JSON")?;
@@ -21246,25 +16218,13 @@ impl Client {
     /// Returns an error if the HTTP request fails, the response is non-OK, or the Norito payload
     /// cannot be decoded and validated as the closed first-release registry.
     pub fn get_sccp_registry(&self) -> Result<iroha_data_model::bridge::SccpRegistryV1> {
-        let url = join_torii_url(&self.torii_url, "v1/sccp/registry");
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_NORITO)
-                .max_response_bytes(SCCP_NATIVE_NORITO_RESPONSE_MAX_BYTES),
+        let resp = self.send_get_path(
+            "v1/sccp/registry",
+            APPLICATION_NORITO,
+            Some(SCCP_NATIVE_NORITO_RESPONSE_MAX_BYTES),
         )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get SCCP registry: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        let content_type = Self::response_content_type(&resp);
-        if !Self::is_norito_content_type(content_type) {
-            return Err(eyre!(
-                "SCCP registry response has invalid content type {content_type}"
-            ));
-        }
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get SCCP registry")?;
+        Self::require_response_media_type(&resp, ResponseMediaType::Norito, "SCCP registry")?;
         let registry: iroha_data_model::bridge::SccpRegistryV1 =
             norito::decode_from_bytes(resp.body()).wrap_err("failed to decode SCCP registry")?;
         if !norito::to_bytes(&registry)
@@ -21299,24 +16259,10 @@ impl Client {
     ) -> Result<norito::json::Value> {
         let mut url = join_torii_url(&self.torii_url, "v1/sccp/messages/recent");
         query.apply_to_url(&mut url)?;
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON)
-                .max_response_bytes(SCCP_RECENT_RESPONSE_MAX_BYTES),
-        )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get recent SCCP messages: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        let content_type = Self::response_content_type(&resp);
-        if !Self::is_sccp_json_content_type(content_type) {
-            return Err(eyre!(
-                "recent SCCP messages response has invalid content type {content_type}"
-            ));
-        }
+        let resp =
+            self.send_get_url(url, APPLICATION_JSON, Some(SCCP_RECENT_RESPONSE_MAX_BYTES))?;
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get recent SCCP messages")?;
+        Self::require_response_media_type(&resp, ResponseMediaType::Json, "recent SCCP messages")?;
         let messages: SccpRecentMessages = norito::json::from_slice(resp.body())
             .wrap_err("failed to decode typed recent SCCP messages JSON")?;
         validate_sccp_recent_messages(&messages)
@@ -21343,24 +16289,17 @@ impl Client {
     ) -> Result<SccpRecentMessages> {
         let mut url = join_torii_url(&self.torii_url, "v1/sccp/messages/recent");
         query.apply_to_url(&mut url)?;
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_NORITO)
-                .max_response_bytes(SCCP_RECENT_RESPONSE_MAX_BYTES),
+        let resp = self.send_get_url(
+            url,
+            APPLICATION_NORITO,
+            Some(SCCP_RECENT_RESPONSE_MAX_BYTES),
         )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get recent SCCP messages: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        let content_type = Self::response_content_type(&resp);
-        if !Self::is_norito_content_type(content_type) {
-            return Err(eyre!(
-                "recent SCCP messages response has invalid content type {content_type}"
-            ));
-        }
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get recent SCCP messages")?;
+        Self::require_response_media_type(
+            &resp,
+            ResponseMediaType::Norito,
+            "recent SCCP messages",
+        )?;
         let messages: SccpRecentMessages = norito::decode_from_bytes(resp.body())
             .wrap_err("failed to decode recent SCCP message snapshot")?;
         if !norito::to_bytes(&messages)
@@ -21388,25 +16327,10 @@ impl Client {
         let message_id_hex = normalize_message_id_hex(message_id_hex)?;
         let expected = decode_exact_nonzero_sccp_hex32(&message_id_hex, "message id")?;
         let path = format!("v1/sccp/proofs/message/{message_id_hex}");
-        let url = join_torii_url(&self.torii_url, &path);
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON)
-                .max_response_bytes(SCCP_JSON_RESPONSE_MAX_BYTES),
-        )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get SCCP message bundle: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        let content_type = Self::response_content_type(&resp);
-        if !Self::is_sccp_json_content_type(content_type) {
-            return Err(eyre!(
-                "SCCP message bundle response has invalid content type {content_type}"
-            ));
-        }
+        let resp =
+            self.send_get_path(&path, APPLICATION_JSON, Some(SCCP_JSON_RESPONSE_MAX_BYTES))?;
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get SCCP message bundle")?;
+        Self::require_response_media_type(&resp, ResponseMediaType::Json, "SCCP message bundle")?;
         let bundle: iroha_sccp::TairaSccpMessageProofV1 = norito::json::from_slice(resp.body())
             .wrap_err("failed to decode typed SCCP message bundle JSON")?;
         validate_sccp_message_bundle_for_request(&bundle, expected)?;
@@ -21427,25 +16351,13 @@ impl Client {
         let message_id_hex = normalize_message_id_hex(message_id_hex)?;
         let expected = decode_exact_nonzero_sccp_hex32(&message_id_hex, "message id")?;
         let path = format!("v1/sccp/proofs/message/{message_id_hex}");
-        let url = join_torii_url(&self.torii_url, &path);
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_NORITO)
-                .max_response_bytes(SCCP_NATIVE_NORITO_RESPONSE_MAX_BYTES),
+        let resp = self.send_get_path(
+            &path,
+            APPLICATION_NORITO,
+            Some(SCCP_NATIVE_NORITO_RESPONSE_MAX_BYTES),
         )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get SCCP message bundle: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        let content_type = Self::response_content_type(&resp);
-        if !Self::is_norito_content_type(content_type) {
-            return Err(eyre!(
-                "SCCP message bundle response has invalid content type {content_type}"
-            ));
-        }
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get SCCP message bundle")?;
+        Self::require_response_media_type(&resp, ResponseMediaType::Norito, "SCCP message bundle")?;
         let bundle = iroha_sccp::decode_taira_sccp_message_proof(resp.body())
             .ok_or_else(|| eyre!("node returned a noncanonical SCCP message bundle"))?;
         validate_sccp_message_bundle_for_request(&bundle, expected)?;
@@ -21465,25 +16377,18 @@ impl Client {
         let message_id_hex = normalize_message_id_hex(message_id_hex)?;
         let expected = decode_exact_nonzero_sccp_hex32(&message_id_hex, "message id")?;
         let path = format!("v1/sccp/proof-requests/{message_id_hex}");
-        let url = join_torii_url(&self.torii_url, &path);
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON)
-                .max_response_bytes(SCCP_JSON_RESPONSE_MAX_BYTES),
+        let resp =
+            self.send_get_path(&path, APPLICATION_JSON, Some(SCCP_JSON_RESPONSE_MAX_BYTES))?;
+        require_http_status_brief(
+            &resp,
+            StatusCode::OK,
+            "Failed to get SCCP Groth16 proof request",
         )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get SCCP Groth16 proof request: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        let content_type = Self::response_content_type(&resp);
-        if !Self::is_sccp_json_content_type(content_type) {
-            return Err(eyre!(
-                "SCCP Groth16 proof request response has invalid content type {content_type}"
-            ));
-        }
+        Self::require_response_media_type(
+            &resp,
+            ResponseMediaType::Json,
+            "SCCP Groth16 proof request",
+        )?;
         let request: iroha_sccp::SccpGroth16Bn254ProofRequestV1 =
             norito::json::from_slice(resp.body())
                 .wrap_err("failed to decode typed SCCP Groth16 proof request JSON")?;
@@ -21505,25 +16410,21 @@ impl Client {
         let message_id_hex = normalize_message_id_hex(message_id_hex)?;
         let expected = decode_exact_nonzero_sccp_hex32(&message_id_hex, "message id")?;
         let path = format!("v1/sccp/proof-requests/{message_id_hex}");
-        let url = join_torii_url(&self.torii_url, &path);
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_NORITO)
-                .max_response_bytes(SCCP_DESTINATION_NORITO_RESPONSE_MAX_BYTES),
+        let resp = self.send_get_path(
+            &path,
+            APPLICATION_NORITO,
+            Some(SCCP_DESTINATION_NORITO_RESPONSE_MAX_BYTES),
         )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get SCCP Groth16 proof request: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        let content_type = Self::response_content_type(&resp);
-        if !Self::is_norito_content_type(content_type) {
-            return Err(eyre!(
-                "SCCP Groth16 proof request response has invalid content type {content_type}"
-            ));
-        }
+        require_http_status_brief(
+            &resp,
+            StatusCode::OK,
+            "Failed to get SCCP Groth16 proof request",
+        )?;
+        Self::require_response_media_type(
+            &resp,
+            ResponseMediaType::Norito,
+            "SCCP Groth16 proof request",
+        )?;
         let request = iroha_sccp::decode_canonical_sccp_groth16_bn254_proof_request_v1(resp.body())
             .ok_or_else(|| eyre!("node returned a noncanonical SCCP Groth16 proof request"))?;
         validate_sccp_proof_request_for_message(&request, expected)?;
@@ -21561,26 +16462,17 @@ impl Client {
         };
         let url = join_torii_url(&self.torii_url, "v1/bridge/proofs/submit");
         let body = norito::json::to_vec(request)?;
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::POST, url)
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON)
-                .max_response_bytes(SCCP_JSON_RESPONSE_MAX_BYTES)
-                .body(body),
+        let resp = self.send_json_post_url(url, body, Some(SCCP_JSON_RESPONSE_MAX_BYTES))?;
+        require_http_status_brief(
+            &resp,
+            StatusCode::OK,
+            "Failed to submit SCCP destination proof",
         )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to submit SCCP destination proof: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        let content_type = Self::response_content_type(&resp);
-        if !Self::is_sccp_json_content_type(content_type) {
-            return Err(eyre!(
-                "SCCP destination-proof response has invalid content type {content_type}"
-            ));
-        }
+        Self::require_response_media_type(
+            &resp,
+            ResponseMediaType::Json,
+            "SCCP destination-proof",
+        )?;
         let response = norito::json::from_slice(resp.body())
             .map_err(|error| eyre!("failed to decode SCCP destination-proof response: {error}"))?;
         decode_sccp_bridge_submit_response(
@@ -21643,26 +16535,13 @@ impl Client {
             .transpose()?;
         let url = join_torii_url(&self.torii_url, "v1/bridge/messages");
         let body = norito::json::to_vec(request)?;
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::POST, url)
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON)
-                .max_response_bytes(SCCP_JSON_RESPONSE_MAX_BYTES)
-                .body(body),
+        let resp = self.send_json_post_url(url, body, Some(SCCP_JSON_RESPONSE_MAX_BYTES))?;
+        require_http_status_brief(
+            &resp,
+            StatusCode::OK,
+            "Failed to submit SCCP native message",
         )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to submit SCCP native message: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        let content_type = Self::response_content_type(&resp);
-        if !Self::is_sccp_json_content_type(content_type) {
-            return Err(eyre!(
-                "SCCP native-message response has invalid content type {content_type}"
-            ));
-        }
+        Self::require_response_media_type(&resp, ResponseMediaType::Json, "SCCP native-message")?;
         let response = norito::json::from_slice(resp.body())
             .map_err(|error| eyre!("failed to decode SCCP native-message response: {error}"))?;
         decode_sccp_bridge_submit_response(
@@ -21680,13 +16559,7 @@ impl Client {
     pub fn get_runtime_metrics_json(&self) -> Result<norito::json::Value> {
         let url = join_torii_url(&self.torii_url, "v1/runtime/metrics");
         let resp = self.send_builder(self.default_request(HttpMethod::GET, url))?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get runtime metrics: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get runtime metrics")?;
         Ok(norito::json::from_slice(resp.body())?)
     }
 
@@ -21695,17 +16568,8 @@ impl Client {
     /// Returns an error if the HTTP request fails, the response is non-OK, or JSON deserialization fails.
     pub fn get_runtime_upgrades_json(&self) -> Result<norito::json::Value> {
         let url = join_torii_url(&self.torii_url, "v1/runtime/upgrades");
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON),
-        )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get runtime upgrades: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        let resp = self.send_get_url(url, APPLICATION_JSON, None)?;
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to get runtime upgrades")?;
         Ok(norito::json::from_slice(resp.body())?)
     }
 
@@ -21717,10 +16581,7 @@ impl Client {
     pub fn get_account_read(&self, account_id: &AccountId) -> Result<AccountReadResponse> {
         let path = format!("v1/accounts/{account_id}");
         let url = join_torii_url(&self.torii_url, &path);
-        let resp = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let resp = self.send_get_url(url, APPLICATION_JSON, None)?;
         Self::parse_typed_json_ok_response(&resp, "account get request")
     }
 
@@ -21852,13 +16713,7 @@ impl Client {
             .body(body)
             .build()?
             .send()?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to propose runtime upgrade: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to propose runtime upgrade")?;
         Ok(norito::json::from_slice(resp.body())?)
     }
 
@@ -21874,13 +16729,7 @@ impl Client {
                 .header("Content-Type", APPLICATION_JSON)
                 .body(Vec::new()),
         )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to activate runtime upgrade: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to activate runtime upgrade")?;
         Ok(norito::json::from_slice(resp.body())?)
     }
 
@@ -21896,13 +16745,7 @@ impl Client {
                 .header("Content-Type", APPLICATION_JSON)
                 .body(Vec::new()),
         )?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to cancel runtime upgrade: {} {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        require_http_status_brief(&resp, StatusCode::OK, "Failed to cancel runtime upgrade")?;
         Ok(norito::json::from_slice(resp.body())?)
     }
 
@@ -21910,16 +16753,8 @@ impl Client {
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or JSON deserialization fails.
     pub fn get_zk_attachments_list(&self) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/zk/attachments");
-        let resp = self.send_builder(self.default_request(HttpMethod::GET, url))?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to list attachments with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        let response = self.send_path(HttpMethod::GET, "v1/zk/attachments")?;
+        parse_http_json_response(&response, StatusCode::OK, "Failed to list attachments")
     }
 
     /// List proof records via `/v1/zk/proofs` with optional filters.
@@ -21933,15 +16768,8 @@ impl Client {
         let url = join_torii_url(&self.torii_url, "v1/zk/proofs");
         let mut req = self.default_request(HttpMethod::GET, url);
         req = filter.apply(req);
-        let resp = self.send_builder(req)?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to list proofs with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        let response = self.send_builder(req)?;
+        parse_http_json_response(&response, StatusCode::OK, "Failed to list proofs")
     }
 
     /// Count proof records via `/v1/zk/proofs/count` with optional filters.
@@ -21952,15 +16780,9 @@ impl Client {
         let url = join_torii_url(&self.torii_url, "v1/zk/proofs/count");
         let mut req = self.default_request(HttpMethod::GET, url);
         req = filter.apply(req);
-        let resp = self.send_builder(req)?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to count proofs with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        let v: norito::json::Value = norito::json::from_slice(resp.body())?;
+        let response = self.send_builder(req)?;
+        require_http_status(&response, StatusCode::OK, "Failed to count proofs")?;
+        let v: norito::json::Value = norito::json::from_slice(response.body())?;
         v.get("count")
             .and_then(norito::json::Value::as_u64)
             .ok_or_else(|| eyre!("invalid count response"))
@@ -21977,15 +16799,8 @@ impl Client {
             "v1/zk/proof",
             &[backend, hash_hex.as_str()],
         );
-        let resp = self.send_builder(self.default_request(HttpMethod::GET, url))?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to fetch proof with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        let response = self.send_builder(self.default_request(HttpMethod::GET, url))?;
+        parse_http_json_response(&response, StatusCode::OK, "Failed to fetch proof")
     }
 
     /// Inspect proof retention configuration and live counters via `/v1/proofs/retention`.
@@ -21996,15 +16811,13 @@ impl Client {
             &self.torii_url,
             iroha_torii_shared::uri::PROOF_RETENTION_STATUS.trim_start_matches('/'),
         );
-        let resp = self.send_builder(self.default_request(HttpMethod::GET, url))?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to fetch proof retention status with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        let response = self.send_builder(self.default_request(HttpMethod::GET, url))?;
+        require_http_status(
+            &response,
+            StatusCode::OK,
+            "Failed to fetch proof retention status",
+        )?;
+        Ok(norito::json::from_slice(response.body())?)
     }
 
     /// List prover reports via `/v1/zk/prover/reports` with optional server-side filters.
@@ -22019,15 +16832,8 @@ impl Client {
         let url = join_torii_url(&self.torii_url, "v1/zk/prover/reports");
         let mut req = self.default_request(HttpMethod::GET, url);
         req = filter.apply(req);
-        let resp = self.send_builder(req)?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to list prover reports with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        let response = self.send_builder(req)?;
+        parse_http_json_response(&response, StatusCode::OK, "Failed to list prover reports")
     }
 
     /// Get count of prover reports via `/v1/zk/prover/reports/count` with optional filters.
@@ -22038,15 +16844,13 @@ impl Client {
         let url = join_torii_url(&self.torii_url, "v1/zk/prover/reports/count");
         let mut req = self.default_request(HttpMethod::GET, url);
         req = filter.apply(req);
-        let resp = self.send_builder(req)?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get prover reports count with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        let v: norito::json::Value = norito::json::from_slice(resp.body())?;
+        let response = self.send_builder(req)?;
+        require_http_status(
+            &response,
+            StatusCode::OK,
+            "Failed to get prover reports count",
+        )?;
+        let v: norito::json::Value = norito::json::from_slice(response.body())?;
         v.get("count")
             .and_then(norito::json::Value::as_u64)
             .ok_or_else(|| eyre!("invalid count response"))
@@ -22057,36 +16861,25 @@ impl Client {
     /// # Errors
     /// Returns an error if the HTTP request fails or the response is non-OK.
     pub fn get_zk_attachment_raw(&self, id: &str) -> Result<(Vec<u8>, Option<String>)> {
-        let url = join_torii_url(&self.torii_url, &format!("v1/zk/attachments/{id}"));
-        let resp = self.send_builder(self.default_request(HttpMethod::GET, url))?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to fetch attachment with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        let ct = resp
+        let response = self.send_path(HttpMethod::GET, &format!("v1/zk/attachments/{id}"))?;
+        require_http_status(&response, StatusCode::OK, "Failed to fetch attachment")?;
+        let ct = response
             .headers()
             .get("content-type")
             .and_then(|v| v.to_str().ok().map(str::to_owned));
-        Ok((resp.body().clone(), ct))
+        Ok((response.body().clone(), ct))
     }
 
     /// Delete attachment by id via `/v1/zk/attachments/{id}`.
     /// # Errors
     /// Returns an error if the HTTP request fails or the response is not `204 No Content`.
     pub fn delete_zk_attachment(&self, id: &str) -> Result<()> {
-        let url = join_torii_url(&self.torii_url, &format!("v1/zk/attachments/{id}"));
-        let resp = self.send_builder(self.default_request(HttpMethod::DELETE, url))?;
-        if resp.status() != StatusCode::NO_CONTENT {
-            return Err(eyre!(
-                "Failed to delete attachment with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(())
+        let response = self.send_path(HttpMethod::DELETE, &format!("v1/zk/attachments/{id}"))?;
+        require_http_status(
+            &response,
+            StatusCode::NO_CONTENT,
+            "Failed to delete attachment",
+        )
     }
 
     /// List prover reports via `/v1/zk/prover/reports`. Returns a JSON array of reports.
@@ -22094,16 +16887,8 @@ impl Client {
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or JSON deserialization fails.
     pub fn get_zk_prover_reports_list(&self) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/zk/prover/reports");
-        let resp = self.send_builder(self.default_request(HttpMethod::GET, url))?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to list prover reports with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        let response = self.send_path(HttpMethod::GET, "v1/zk/prover/reports")?;
+        parse_http_json_response(&response, StatusCode::OK, "Failed to list prover reports")
     }
 
     /// Fetch a single prover report JSON by id via `/v1/zk/prover/reports/{id}`.
@@ -22111,32 +16896,20 @@ impl Client {
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or JSON deserialization fails.
     pub fn get_zk_prover_report_json(&self, id: &str) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, &format!("v1/zk/prover/reports/{id}"));
-        let resp = self.send_builder(self.default_request(HttpMethod::GET, url))?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get prover report with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        let response = self.send_path(HttpMethod::GET, &format!("v1/zk/prover/reports/{id}"))?;
+        parse_http_json_response(&response, StatusCode::OK, "Failed to get prover report")
     }
 
     /// Delete a prover report by id via `/v1/zk/prover/reports/{id}`.
     /// # Errors
     /// Returns an error if the HTTP request fails or the response is not `204 No Content`.
     pub fn delete_zk_prover_report(&self, id: &str) -> Result<()> {
-        let url = join_torii_url(&self.torii_url, &format!("v1/zk/prover/reports/{id}"));
-        let resp = self.send_builder(self.default_request(HttpMethod::DELETE, url))?;
-        if resp.status() != StatusCode::NO_CONTENT {
-            return Err(eyre!(
-                "Failed to delete prover report with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(())
+        let response = self.send_path(HttpMethod::DELETE, &format!("v1/zk/prover/reports/{id}"))?;
+        require_http_status(
+            &response,
+            StatusCode::NO_CONTENT,
+            "Failed to delete prover report",
+        )
     }
 
     /// Bulk delete prover reports via `/v1/zk/prover/reports` with filters.
@@ -22148,15 +16921,13 @@ impl Client {
         let url = join_torii_url(&self.torii_url, "v1/zk/prover/reports");
         let mut req = self.default_request(HttpMethod::DELETE, url);
         req = filter.apply(req);
-        let resp = self.send_builder(req)?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to bulk delete prover reports with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        let v: norito::json::Value = norito::json::from_slice(resp.body())?;
+        let response = self.send_builder(req)?;
+        require_http_status(
+            &response,
+            StatusCode::OK,
+            "Failed to bulk delete prover reports",
+        )?;
+        let v: norito::json::Value = norito::json::from_slice(response.body())?;
         v.get("deleted")
             .and_then(norito::json::Value::as_u64)
             .ok_or_else(|| eyre!("invalid delete response"))
@@ -22173,23 +16944,21 @@ impl Client {
     /// or Torii returns an invalid or request-mismatched draft.
     pub fn post_zk_vk_register(&self, value: &norito::json::Value) -> Result<ZkVkTransactionDraft> {
         validate_zk_vk_submission_json(value, "zk vk register json", true)?;
-        let url = join_torii_url(&self.torii_url, "v1/zk/vk/register");
         let body = norito::json::to_vec(value)?;
-        let resp = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .body(body)
-            .build()?;
-        let resp = self.send_prepared_request(resp)?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to prepare VK registration with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
+        let response = self.send_path_with_body(
+            HttpMethod::POST,
+            "v1/zk/vk/register",
+            APPLICATION_JSON,
+            None,
+            body,
+        )?;
+        require_http_status(
+            &response,
+            StatusCode::OK,
+            "Failed to prepare VK registration",
+        )?;
         decode_zk_vk_transaction_draft(
-            resp.body(),
+            response.body(),
             value,
             &self.chain,
             ZkVkDraftOperation::Register,
@@ -22207,22 +16976,21 @@ impl Client {
     /// or Torii returns an invalid or request-mismatched draft.
     pub fn post_zk_vk_update(&self, value: &norito::json::Value) -> Result<ZkVkTransactionDraft> {
         validate_zk_vk_submission_json(value, "zk vk update json", false)?;
-        let url = join_torii_url(&self.torii_url, "v1/zk/vk/update");
         let body = norito::json::to_vec(value)?;
-        let resp = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .body(body)
-            .build()?;
-        let resp = self.send_prepared_request(resp)?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to prepare VK update with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        decode_zk_vk_transaction_draft(resp.body(), value, &self.chain, ZkVkDraftOperation::Update)
+        let response = self.send_path_with_body(
+            HttpMethod::POST,
+            "v1/zk/vk/update",
+            APPLICATION_JSON,
+            None,
+            body,
+        )?;
+        require_http_status(&response, StatusCode::OK, "Failed to prepare VK update")?;
+        decode_zk_vk_transaction_draft(
+            response.body(),
+            value,
+            &self.chain,
+            ZkVkDraftOperation::Update,
+        )
     }
 
     /// Convenience: GET `/v1/zk/vk` as JSON Value.
@@ -22230,16 +16998,8 @@ impl Client {
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or JSON deserialization fails.
     pub fn get_zk_vk_list_json(&self) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/zk/vk");
-        let resp = self.send_builder(self.default_request(HttpMethod::GET, url))?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to list VKs with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        let response = self.send_path(HttpMethod::GET, "v1/zk/vk")?;
+        parse_http_json_response(&response, StatusCode::OK, "Failed to list VKs")
     }
 
     /// Convenience: GET `/v1/zk/vk/{backend}/{name}` as JSON Value.
@@ -22251,15 +17011,8 @@ impl Client {
             require_verifier_backend_registry_label_v1(backend, "zk verifying key backend")?;
         let name = require_non_empty_path_segment(name, "zk verifying key name")?;
         let url = join_torii_url_with_path_segments(&self.torii_url, "v1/zk/vk", &[backend, name]);
-        let resp = self.send_builder(self.default_request(HttpMethod::GET, url))?;
-        if resp.status() != StatusCode::OK {
-            return Err(eyre!(
-                "Failed to get VK with HTTP status: {}. {}",
-                resp.status(),
-                std::str::from_utf8(resp.body()).unwrap_or("")
-            ));
-        }
-        Ok(norito::json::from_slice(resp.body())?)
+        let response = self.send_builder(self.default_request(HttpMethod::GET, url))?;
+        parse_http_json_response(&response, StatusCode::OK, "Failed to get VK")
     }
 }
 
@@ -22733,1425 +17486,13 @@ fn hashes_match(target: &HashOf<SignedTransaction>, entry_hash: impl AsRef<[u8]>
 }
 
 #[cfg(test)]
-mod subscription_http_tests {
-    use std::{
-        collections::BTreeMap,
-        sync::{Arc, Mutex},
-    };
-
-    use http::StatusCode;
-    use iroha_primitives::numeric::Quantity;
-    use iroha_test_samples::gen_account_in;
-    use norito::json::{JsonSerialize, Value as JsonValue};
-
-    use super::evidence_http_tests::{
-        SnapshotStore, base_url, client_with_base_url, json_response, with_mock_http,
-    };
-    use super::{
-        SubscriptionActionRequest, SubscriptionCreateRequest, SubscriptionPlanCreateRequest,
-    };
-    use super::{
-        SubscriptionActionResponse, SubscriptionCreateResponse, SubscriptionGetResponse,
-        SubscriptionListParams, SubscriptionListResponse, SubscriptionPlanListParams,
-        SubscriptionPlanListResponse, SubscriptionUsageRequest,
-    };
-    use crate::{
-        data_model::{
-            asset::AssetDefinitionId,
-            domain::DomainId,
-            name::Name,
-            nft::NftId,
-            subscription::{
-                SubscriptionBilling, SubscriptionCadence, SubscriptionFixedPeriodCadence,
-                SubscriptionFixedPricing, SubscriptionPlan, SubscriptionState, SubscriptionStatus,
-            },
-            trigger::TriggerId,
-        },
-        http::{Method as HttpMethod, Response as HttpResponse},
-        http_default::RequestSnapshot,
-        subscriptions::{
-            SubscriptionListItem, SubscriptionPlanCreateResponse, SubscriptionPlanListItem,
-        },
-    };
-
-    fn encode_json<T: JsonSerialize>(value: &T) -> String {
-        norito::json::to_json(value).expect("encode json")
-    }
-
-    fn match_body<T: JsonSerialize>(snapshot: &RequestSnapshot, expected: &T) {
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode request body");
-        let expected = norito::json::to_value(expected).expect("encode expected body");
-        assert_eq!(
-            body, expected,
-            "unexpected request body for {}",
-            snapshot.url
-        );
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn subscription_endpoints_build_requests() {
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let (provider, provider_key) = gen_account_in("commerce");
-        let (subscriber, subscriber_key) = gen_account_in("users");
-        let plan_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("commerce", "universal").unwrap(),
-            "fixed_plan".parse().unwrap(),
-        );
-        let subscription_id: NftId = "sub-1$subscriptions.universal".parse().unwrap();
-        let billing_trigger_id: TriggerId = "sub-1-bill".parse().unwrap();
-        let charge_asset_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("pay", "universal").unwrap(),
-            "usd".parse().unwrap(),
-        );
-        let unit_key: Name = "compute_ms".parse().unwrap();
-        let provider_private = provider_key.private_key().clone();
-        let subscriber_private = subscriber_key.private_key().clone();
-
-        let plan = SubscriptionPlan {
-            provider: provider.clone(),
-            billing: SubscriptionBilling {
-                cadence: SubscriptionCadence::FixedPeriod(SubscriptionFixedPeriodCadence {
-                    period_ms: 1_000,
-                }),
-                bill_for: crate::data_model::subscription::SubscriptionBillFor::PreviousPeriod,
-                retry_backoff_ms: 100,
-                max_failures: 3,
-                grace_ms: 500,
-            },
-            pricing: crate::data_model::subscription::SubscriptionPricing::Fixed(
-                SubscriptionFixedPricing {
-                    amount: Quantity::from(5_u32),
-                    asset_definition: charge_asset_id.clone(),
-                },
-            ),
-        };
-
-        let subscription_state = SubscriptionState {
-            plan_id: plan_id.clone(),
-            provider: provider.clone(),
-            subscriber: subscriber.clone(),
-            status: SubscriptionStatus::Active,
-            current_period_start_ms: 0,
-            current_period_end_ms: 1,
-            next_charge_ms: 1,
-            cancel_at_period_end: false,
-            cancel_at_ms: None,
-            failure_count: 0,
-            usage_accumulated: BTreeMap::new(),
-            billing_trigger_id: billing_trigger_id.clone(),
-        };
-
-        let plan_request = SubscriptionPlanCreateRequest {
-            authority: provider.clone(),
-            private_key: crate::data_model::prelude::ExposedPrivateKey(provider_private),
-            plan_id: plan_id.clone(),
-            plan: plan.clone(),
-        };
-        let plan_list_params = SubscriptionPlanListParams {
-            provider: Some(provider.to_string()),
-            limit: Some(10),
-            offset: 5,
-            count_mode: Some("exact".to_string()),
-        };
-        let subscription_request = SubscriptionCreateRequest {
-            authority: subscriber.clone(),
-            private_key: crate::data_model::prelude::ExposedPrivateKey(subscriber_private.clone()),
-            subscription_id: subscription_id.clone(),
-            plan_id: plan_id.clone(),
-            billing_trigger_id: Some(billing_trigger_id.clone()),
-            usage_trigger_id: None,
-            first_charge_ms: Some(42),
-            grant_usage_to_provider: Some(true),
-        };
-        let subscription_list_params = SubscriptionListParams {
-            owned_by: Some(subscriber.to_string()),
-            provider: Some(provider.to_string()),
-            status: Some("active".to_string()),
-            limit: Some(25),
-            offset: 2,
-            count_mode: Some("exact".to_string()),
-        };
-        let action_request = SubscriptionActionRequest {
-            authority: subscriber.clone(),
-            private_key: crate::data_model::prelude::ExposedPrivateKey(subscriber_private.clone()),
-            charge_at_ms: Some(170),
-            cancel_mode: None,
-        };
-        let usage_request = SubscriptionUsageRequest {
-            authority: subscriber.clone(),
-            private_key: crate::data_model::prelude::ExposedPrivateKey(subscriber_private),
-            unit_key: unit_key.clone(),
-            delta: Quantity::from(3_u32),
-            usage_trigger_id: None,
-        };
-
-        let plan_create_response = SubscriptionPlanCreateResponse {
-            ok: true,
-            plan_id: plan_id.clone(),
-            tx_hash_hex: "aa".to_string(),
-        };
-        let plan_list_response = SubscriptionPlanListResponse {
-            items: vec![SubscriptionPlanListItem {
-                plan_id: plan_id.clone(),
-                plan: plan.clone(),
-            }],
-            total: Some(1),
-            has_more: false,
-            count_mode: "exact".to_string(),
-        };
-        let subscription_create_response = SubscriptionCreateResponse {
-            ok: true,
-            subscription_id: subscription_id.clone(),
-            billing_trigger_id: billing_trigger_id.clone(),
-            usage_trigger_id: None,
-            first_charge_ms: 42,
-            tx_hash_hex: "bb".to_string(),
-        };
-        let subscription_list_response = SubscriptionListResponse {
-            items: vec![SubscriptionListItem {
-                subscription_id: subscription_id.clone(),
-                subscription: subscription_state.clone(),
-                invoice: None,
-                plan: Some(plan.clone()),
-            }],
-            total: Some(1),
-            has_more: false,
-            count_mode: "exact".to_string(),
-        };
-        let subscription_get_response = SubscriptionGetResponse {
-            subscription_id: subscription_id.clone(),
-            subscription: subscription_state,
-            invoice: None,
-            plan: Some(plan),
-        };
-        let action_response = SubscriptionActionResponse {
-            ok: true,
-            subscription_id: subscription_id.clone(),
-            tx_hash_hex: "cc".to_string(),
-        };
-
-        let responder = {
-            let store = Arc::clone(&store);
-            let plan_create_json = encode_json(&plan_create_response);
-            let plan_list_json = encode_json(&plan_list_response);
-            let subscription_create_json = encode_json(&subscription_create_response);
-            let subscription_list_json = encode_json(&subscription_list_response);
-            let subscription_get_json = encode_json(&subscription_get_response);
-            let action_json = encode_json(&action_response);
-            move |snapshot: RequestSnapshot| {
-                store
-                    .lock()
-                    .expect("lock snapshot store")
-                    .push(snapshot.clone());
-                let path = snapshot.url.path();
-                let response = match (snapshot.method.clone(), path) {
-                    (HttpMethod::POST, "/v1/subscriptions/plans") => {
-                        json_response(StatusCode::OK, &plan_create_json)
-                    }
-                    (HttpMethod::GET, "/v1/subscriptions/plans") => {
-                        json_response(StatusCode::OK, &plan_list_json)
-                    }
-                    (HttpMethod::POST, "/v1/subscriptions") => {
-                        json_response(StatusCode::OK, &subscription_create_json)
-                    }
-                    (HttpMethod::GET, "/v1/subscriptions") => {
-                        json_response(StatusCode::OK, &subscription_list_json)
-                    }
-                    (HttpMethod::GET, "/v1/subscriptions/sub-1$subscriptions.universal") => {
-                        json_response(StatusCode::OK, &subscription_get_json)
-                    }
-                    (
-                        HttpMethod::POST,
-                        "/v1/subscriptions/sub-1$subscriptions.universal/pause"
-                        | "/v1/subscriptions/sub-1$subscriptions.universal/resume"
-                        | "/v1/subscriptions/sub-1$subscriptions.universal/cancel"
-                        | "/v1/subscriptions/sub-1$subscriptions.universal/charge-now"
-                        | "/v1/subscriptions/sub-1$subscriptions.universal/usage",
-                    ) => json_response(StatusCode::OK, &action_json),
-                    _ => HttpResponse::builder()
-                        .status(StatusCode::NOT_FOUND)
-                        .body(Vec::new())
-                        .expect("response build"),
-                };
-                Ok(response)
-            }
-        };
-
-        with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            client
-                .create_subscription_plan(&plan_request)
-                .expect("create subscription plan");
-            client
-                .list_subscription_plans(&plan_list_params)
-                .expect("list subscription plans");
-            client
-                .create_subscription(&subscription_request)
-                .expect("create subscription");
-            client
-                .list_subscriptions(&subscription_list_params)
-                .expect("list subscriptions");
-            client
-                .get_subscription(&subscription_id)
-                .expect("get subscription");
-            client
-                .pause_subscription(&subscription_id, &action_request)
-                .expect("pause subscription");
-            client
-                .resume_subscription(&subscription_id, &action_request)
-                .expect("resume subscription");
-            client
-                .cancel_subscription(&subscription_id, &action_request)
-                .expect("cancel subscription");
-            client
-                .charge_subscription_now(&subscription_id, &action_request)
-                .expect("charge subscription now");
-            client
-                .record_subscription_usage(&subscription_id, &usage_request)
-                .expect("record usage");
-        });
-
-        let snapshots = store.lock().expect("lock snapshots").clone();
-        assert_eq!(snapshots.len(), 10);
-        for snapshot in &snapshots {
-            match (snapshot.method.clone(), snapshot.url.path()) {
-                (HttpMethod::POST, "/v1/subscriptions/plans") => {
-                    match_body(snapshot, &plan_request);
-                }
-                (HttpMethod::GET, "/v1/subscriptions/plans") => {
-                    let params: Vec<(String, String)> = snapshot
-                        .url
-                        .query_pairs()
-                        .map(|(k, v)| (k.to_string(), v.to_string()))
-                        .collect();
-                    assert_eq!(
-                        params,
-                        vec![
-                            ("provider".to_string(), provider.to_string()),
-                            ("limit".to_string(), "10".to_string()),
-                            ("offset".to_string(), "5".to_string()),
-                        ]
-                    );
-                }
-                (HttpMethod::POST, "/v1/subscriptions") => {
-                    match_body(snapshot, &subscription_request);
-                }
-                (HttpMethod::GET, "/v1/subscriptions") => {
-                    let params: Vec<(String, String)> = snapshot
-                        .url
-                        .query_pairs()
-                        .map(|(k, v)| (k.to_string(), v.to_string()))
-                        .collect();
-                    assert_eq!(
-                        params,
-                        vec![
-                            ("owned_by".to_string(), subscriber.to_string()),
-                            ("provider".to_string(), provider.to_string()),
-                            ("status".to_string(), "active".to_string()),
-                            ("limit".to_string(), "25".to_string()),
-                            ("offset".to_string(), "2".to_string()),
-                        ]
-                    );
-                }
-                (HttpMethod::GET, "/v1/subscriptions/sub-1$subscriptions.universal") => {
-                    assert!(snapshot.body.is_empty());
-                }
-                (
-                    HttpMethod::POST,
-                    "/v1/subscriptions/sub-1$subscriptions.universal/pause"
-                    | "/v1/subscriptions/sub-1$subscriptions.universal/resume"
-                    | "/v1/subscriptions/sub-1$subscriptions.universal/cancel"
-                    | "/v1/subscriptions/sub-1$subscriptions.universal/charge-now",
-                ) => {
-                    match_body(snapshot, &action_request);
-                }
-                (HttpMethod::POST, "/v1/subscriptions/sub-1$subscriptions.universal/usage") => {
-                    match_body(snapshot, &usage_request);
-                }
-                _ => {}
-            }
-        }
-    }
-}
+mod subscription_http_tests;
 
 #[cfg(test)]
-mod tx_hash_tests {
-    use std::time::Duration;
-
-    use eyre::eyre;
-
-    use super::hashes_match;
-    use crate::{
-        crypto::{Hash, HashOf},
-        data_model::transaction::{SignedTransaction, TransactionEntrypoint},
-    };
-
-    #[test]
-    fn hashes_match_compares_bytes() {
-        let tx_hash: HashOf<SignedTransaction> =
-            HashOf::from_untyped_unchecked(Hash::prehashed([1_u8; Hash::LENGTH]));
-        let entry_match: HashOf<TransactionEntrypoint> =
-            HashOf::from_untyped_unchecked(Hash::prehashed([1_u8; Hash::LENGTH]));
-        let entry_other: HashOf<TransactionEntrypoint> =
-            HashOf::from_untyped_unchecked(Hash::prehashed([2_u8; Hash::LENGTH]));
-        let entry_bytes = [1_u8; Hash::LENGTH];
-
-        assert!(hashes_match(&tx_hash, entry_match.as_ref()));
-        assert!(!hashes_match(&tx_hash, entry_other.as_ref()));
-        assert!(hashes_match(&tx_hash, entry_bytes));
-    }
-
-    #[tokio::test]
-    async fn retry_transaction_committed_retries_and_succeeds() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-
-        // First attempt fails, second succeeds
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let attempts_clone = Arc::clone(&attempts);
-        let result = super::Client::retry_transaction_committed(
-            move || {
-                let count = attempts_clone.fetch_add(1, Ordering::SeqCst);
-                if count == 0 {
-                    Err(eyre!("injected failure"))
-                } else if count == 1 {
-                    Ok(Some(super::TxConfirmationStatus::Committed))
-                } else {
-                    Ok(Some(super::TxConfirmationStatus::Applied))
-                }
-            },
-            Duration::from_millis(0),
-            3,
-        )
-        .await;
-
-        let outcome = result
-            .unwrap()
-            .expect("expected committed transaction outcome");
-        assert!(matches!(outcome, super::TxConfirmationStatus::Applied));
-        assert!(attempts.load(Ordering::SeqCst) >= 3);
-    }
-
-    #[tokio::test]
-    async fn retry_transaction_committed_retries_on_empty_status() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let attempts_clone = Arc::clone(&attempts);
-        let result = super::Client::retry_transaction_committed(
-            move || {
-                let count = attempts_clone.fetch_add(1, Ordering::SeqCst);
-                match count {
-                    0 | 1 => Ok(None),
-                    2 => Ok(Some(super::TxConfirmationStatus::Committed)),
-                    _ => Ok(Some(super::TxConfirmationStatus::Applied)),
-                }
-            },
-            Duration::from_millis(0),
-            3,
-        )
-        .await;
-
-        let outcome = result
-            .unwrap()
-            .expect("expected committed transaction outcome");
-        assert!(matches!(outcome, super::TxConfirmationStatus::Applied));
-        assert!(attempts.load(Ordering::SeqCst) >= 4);
-    }
-
-    #[tokio::test]
-    async fn retry_transaction_committed_ignores_non_terminal_statuses() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let attempts_clone = Arc::clone(&attempts);
-        let result = super::Client::retry_transaction_committed(
-            move || {
-                let count = attempts_clone.fetch_add(1, Ordering::SeqCst);
-                match count {
-                    0 => Ok(Some(super::TxConfirmationStatus::Queued)),
-                    1 => Ok(Some(super::TxConfirmationStatus::Approved(None))),
-                    2 => Ok(Some(super::TxConfirmationStatus::Committed)),
-                    _ => Ok(Some(super::TxConfirmationStatus::Applied)),
-                }
-            },
-            Duration::from_millis(0),
-            3,
-        )
-        .await;
-
-        let outcome = result
-            .unwrap()
-            .expect("expected committed transaction outcome");
-        assert!(matches!(outcome, super::TxConfirmationStatus::Applied));
-        assert!(attempts.load(Ordering::SeqCst) >= 4);
-    }
-
-    #[tokio::test]
-    async fn retry_transaction_committed_propagates_failure() {
-        let result = super::Client::retry_transaction_committed(
-            || Err(eyre!("always fails")),
-            Duration::from_millis(0),
-            1,
-        )
-        .await;
-
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn retry_transaction_committed_stops_on_final_error() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let attempts_clone = Arc::clone(&attempts);
-        let result = super::Client::retry_transaction_committed(
-            move || {
-                attempts_clone.fetch_add(1, Ordering::SeqCst);
-                Err(super::tx_confirmation_final_report(eyre!(
-                    "torii confirmation transport failure"
-                )))
-            },
-            Duration::from_millis(0),
-            3,
-        )
-        .await;
-
-        let err = result.expect_err("final error should stop retries");
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
-        assert!(
-            err.to_string()
-                .contains("torii confirmation transport failure"),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn retry_transaction_committed_returns_rejection() {
-        use crate::data_model::{ValidationFail, transaction::error::TransactionRejectionReason};
-
-        let result = super::Client::retry_transaction_committed(
-            || {
-                let reason = TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
-                    "nope".to_string(),
-                ));
-                Ok(Some(super::TxConfirmationStatus::Rejected(Some(reason))))
-            },
-            Duration::from_millis(0),
-            0,
-        )
-        .await;
-
-        let outcome = result
-            .unwrap()
-            .expect("expected committed transaction outcome");
-        assert!(matches!(
-            outcome,
-            super::TxConfirmationStatus::Rejected(Some(_))
-        ));
-    }
-
-    #[test]
-    fn tx_confirmation_filters_match_expected() {
-        use crate::data_model::events::pipeline::{
-            BlockEventFilter, BlockStatus, PipelineEventFilterBox, TransactionEventFilter,
-        };
-
-        let hash: HashOf<SignedTransaction> =
-            HashOf::from_untyped_unchecked(Hash::prehashed([3_u8; Hash::LENGTH]));
-        let filters = super::Client::tx_confirmation_filters(hash);
-        let expected = vec![
-            PipelineEventFilterBox::from(TransactionEventFilter::default().for_hash(hash)),
-            PipelineEventFilterBox::from(
-                BlockEventFilter::default().for_status(BlockStatus::Applied),
-            ),
-            PipelineEventFilterBox::from(
-                BlockEventFilter::default().for_status(BlockStatus::Committed),
-            ),
-        ];
-
-        assert_eq!(filters, expected);
-    }
-
-    #[tokio::test]
-    async fn resolve_committed_fallback_returns_hash_or_fallback_error() {
-        let hash: HashOf<SignedTransaction> =
-            HashOf::from_untyped_unchecked(Hash::prehashed([4_u8; Hash::LENGTH]));
-        let resolved = super::Client::resolve_committed_fallback(
-            || Ok(Some(super::TxConfirmationStatus::Applied)),
-            hash,
-            Duration::from_millis(0),
-            0,
-            "fallback context",
-            eyre!("fallback error"),
-        )
-        .await
-        .expect("expected fallback to resolve");
-        assert_eq!(resolved, hash);
-
-        let err = super::Client::resolve_committed_fallback(
-            || Ok(None),
-            hash,
-            Duration::from_millis(0),
-            0,
-            "fallback context",
-            eyre!("fallback error"),
-        )
-        .await
-        .expect_err("expected fallback error");
-        assert!(
-            err.to_string().contains("fallback error"),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn tx_confirmation_status_from_pipeline_response_decodes_rejection_reason() {
-        use crate::data_model::{ValidationFail, transaction::error::TransactionRejectionReason};
-        use iroha_torii_shared::{PipelineTransactionStatus, PipelineTransactionStatusResponse};
-
-        let reason = TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
-            "nope".to_string(),
-        ));
-        let payload = PipelineTransactionStatusResponse::new(
-            "deadbeef".to_owned(),
-            PipelineTransactionStatus {
-                kind: "Rejected".to_owned(),
-                block_height: None,
-                rejection_reason: Some(reason.clone()),
-            },
-            "auto".to_owned(),
-            "state".to_owned(),
-        );
-
-        let status = super::tx_confirmation_status_from_pipeline_response(&payload);
-        assert_eq!(
-            status,
-            Some(super::TxConfirmationStatus::Rejected(Some(reason)))
-        );
-    }
-
-    #[test]
-    fn tx_confirmation_status_from_pipeline_response_accepts_terminal_kinds() {
-        use iroha_torii_shared::{PipelineTransactionStatus, PipelineTransactionStatusResponse};
-
-        let committed_payload = PipelineTransactionStatusResponse::new(
-            "deadbeef".to_owned(),
-            PipelineTransactionStatus {
-                kind: "Committed".to_owned(),
-                block_height: None,
-                rejection_reason: None,
-            },
-            "auto".to_owned(),
-            "state".to_owned(),
-        );
-        let applied_payload = PipelineTransactionStatusResponse::new(
-            "deadbeef".to_owned(),
-            PipelineTransactionStatus {
-                kind: "Applied".to_owned(),
-                block_height: None,
-                rejection_reason: None,
-            },
-            "auto".to_owned(),
-            "state".to_owned(),
-        );
-
-        assert_eq!(
-            super::tx_confirmation_status_from_pipeline_response(&committed_payload),
-            Some(super::TxConfirmationStatus::Committed)
-        );
-        assert_eq!(
-            super::tx_confirmation_status_from_pipeline_response(&applied_payload),
-            Some(super::TxConfirmationStatus::Applied)
-        );
-    }
-
-    #[test]
-    fn tx_confirmation_status_from_pipeline_response_accepts_non_terminal_kinds() {
-        use iroha_torii_shared::{PipelineTransactionStatus, PipelineTransactionStatusResponse};
-
-        let queued_payload = PipelineTransactionStatusResponse::new(
-            "deadbeef".to_owned(),
-            PipelineTransactionStatus {
-                kind: "Queued".to_owned(),
-                block_height: None,
-                rejection_reason: None,
-            },
-            "auto".to_owned(),
-            "queue".to_owned(),
-        );
-        let approved_payload = PipelineTransactionStatusResponse::new(
-            "deadbeef".to_owned(),
-            PipelineTransactionStatus {
-                kind: "Approved".to_owned(),
-                block_height: Some(7),
-                rejection_reason: None,
-            },
-            "auto".to_owned(),
-            "state".to_owned(),
-        );
-
-        assert_eq!(
-            super::tx_confirmation_status_from_pipeline_response(&queued_payload),
-            Some(super::TxConfirmationStatus::Queued)
-        );
-        assert_eq!(
-            super::tx_confirmation_status_from_pipeline_response(&approved_payload),
-            Some(super::TxConfirmationStatus::Approved(
-                std::num::NonZeroU64::new(7)
-            ))
-        );
-    }
-
-    #[test]
-    fn tx_confirmation_status_from_committed_result_maps_outcomes() {
-        use crate::data_model::{
-            ValidationFail,
-            transaction::{TransactionResult, error::TransactionRejectionReason},
-            trigger::DataTriggerSequence,
-        };
-
-        let ok_result = TransactionResult::new(Ok(DataTriggerSequence::default()));
-        assert_eq!(
-            super::tx_confirmation_status_from_committed_result(&ok_result),
-            super::TxConfirmationStatus::Applied
-        );
-
-        let reason = TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
-            "nope".to_string(),
-        ));
-        let err_result = TransactionResult::new(Err(reason.clone()));
-        assert_eq!(
-            super::tx_confirmation_status_from_committed_result(&err_result),
-            super::TxConfirmationStatus::Rejected(Some(reason))
-        );
-    }
-
-    #[test]
-    fn tx_confirmation_timeout_report_mentions_config_key() {
-        let report = super::Client::tx_confirmation_timeout_report(Duration::from_millis(1500));
-        assert!(
-            report.to_string().contains("transaction.status_timeout_ms"),
-            "unexpected timeout report: {report:?}"
-        );
-    }
-
-    #[test]
-    fn tx_confirmation_error_wraps_timeout_report() {
-        let err = eyre!("confirmation stream failed");
-        let wrapped = err.wrap_err(super::Client::tx_confirmation_timeout_report(
-            Duration::from_secs(1),
-        ));
-        let messages: Vec<String> = wrapped.chain().map(ToString::to_string).collect();
-        assert!(
-            messages
-                .iter()
-                .any(|message| message.contains("confirmation stream failed")),
-            "missing inner confirmation error: {messages:?}"
-        );
-        assert!(
-            messages
-                .iter()
-                .any(|message| message.contains("transaction.status_timeout_ms")),
-            "missing timeout context: {messages:?}"
-        );
-    }
-
-    #[test]
-    fn committed_transaction_matches_signed_hash_for_external_entrypoint() {
-        use iroha_primitives::const_vec::ConstVec;
-
-        use crate::{
-            crypto::MerkleProof,
-            data_model::{
-                prelude::{AccountId, ChainId, DomainId, InstructionBox, TransactionBuilder},
-                query::CommittedTransaction,
-                transaction::{ExecutionStep, TransactionEntrypoint, TransactionResult},
-                trigger::DataTriggerSequence,
-            },
-        };
-
-        let chain: ChainId = "hash-chain".parse().unwrap();
-        let _domain: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let public_key: crate::crypto::PublicKey =
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
-                .parse()
-                .unwrap();
-        let authority = AccountId::new(public_key);
-        let private_key: crate::crypto::PrivateKey =
-            "802620CCF31D85E3B32A4BEA59987CE0C78E3B8E2DB93881468AB2435FE45D5C9DCD53"
-                .parse()
-                .unwrap();
-
-        let tx = TransactionBuilder::new(
-            chain,
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .try_sign(&private_key)
-        .expect("external entrypoint fixture transaction should sign");
-        let entry = TransactionEntrypoint::External(tx.clone());
-        let entry_hash = entry.hash();
-        let result = TransactionResult::new(Ok(DataTriggerSequence::default()));
-        let committed = CommittedTransaction {
-            block_hash: HashOf::from_untyped_unchecked(Hash::prehashed([1_u8; Hash::LENGTH])),
-            entrypoint_hash: entry_hash,
-            entrypoint_proof: MerkleProof::from_audit_path(0, Vec::new()),
-            entrypoint: entry,
-            result_hash: result.hash(),
-            result_proof: MerkleProof::from_audit_path(0, Vec::new()),
-            result,
-            merge_inclusion: None,
-        };
-
-        assert!(super::Client::committed_transaction_matches_hash(
-            &committed,
-            tx.hash(),
-            entry_hash
-        ));
-        let other_hash: HashOf<SignedTransaction> =
-            HashOf::from_untyped_unchecked(Hash::prehashed([9_u8; Hash::LENGTH]));
-        assert!(super::Client::committed_transaction_matches_hash(
-            &committed, other_hash, entry_hash
-        ));
-
-        let time_entry = crate::data_model::trigger::TimeTriggerEntrypoint {
-            id: "trigger".parse().unwrap(),
-            instructions: ExecutionStep(ConstVec::<InstructionBox>::from(vec![])),
-            authority,
-        };
-        let time_entry_hash = time_entry.hash_as_entrypoint();
-        let time_result = TransactionResult::new(Ok(DataTriggerSequence::default()));
-        let time_committed = CommittedTransaction {
-            block_hash: HashOf::from_untyped_unchecked(Hash::prehashed([2_u8; Hash::LENGTH])),
-            entrypoint_hash: time_entry_hash,
-            entrypoint_proof: MerkleProof::from_audit_path(0, Vec::new()),
-            entrypoint: TransactionEntrypoint::Time(time_entry),
-            result_hash: time_result.hash(),
-            result_proof: MerkleProof::from_audit_path(0, Vec::new()),
-            result: time_result,
-            merge_inclusion: None,
-        };
-
-        assert!(super::Client::committed_transaction_matches_hash(
-            &time_committed,
-            tx.hash(),
-            time_entry_hash
-        ));
-        let mismatched_entry_hash: HashOf<TransactionEntrypoint> =
-            HashOf::from_untyped_unchecked(Hash::prehashed([0xAB; Hash::LENGTH]));
-        assert!(!super::Client::committed_transaction_matches_hash(
-            &time_committed,
-            tx.hash(),
-            mismatched_entry_hash
-        ));
-    }
-}
+mod tx_hash_tests;
 
 #[cfg(test)]
-mod tx_confirmation_stream_tests {
-    use std::{future, time::Duration};
-
-    use eyre::eyre;
-    use futures_util::stream;
-    use tokio::sync::{mpsc, oneshot};
-    use tokio_stream::wrappers::UnboundedReceiverStream;
-
-    use super::{
-        listen_for_tx_confirmation_stream, listen_for_tx_confirmation_stream_with_status_check,
-    };
-    use crate::{
-        crypto::{Hash, HashOf},
-        data_model::{
-            ValidationFail,
-            block::BlockHeader,
-            events::{
-                EventBox,
-                pipeline::{
-                    BlockEvent, BlockStatus, PipelineEventBox, TransactionEvent, TransactionStatus,
-                },
-            },
-            nexus::{DataSpaceId, LaneId},
-            transaction::SignedTransaction,
-            transaction::error::TransactionRejectionReason,
-        },
-    };
-
-    #[tokio::test]
-    async fn close_tx_confirmation_stream_timeout_is_bounded() {
-        let closed = super::Client::close_tx_confirmation_stream_with_timeout(
-            Duration::from_millis(1),
-            future::pending::<()>(),
-        )
-        .await;
-        assert!(!closed);
-    }
-
-    #[tokio::test]
-    async fn close_tx_confirmation_stream_reports_completed_close() {
-        let closed = super::Client::close_tx_confirmation_stream_with_timeout(
-            Duration::from_millis(1),
-            future::ready(()),
-        )
-        .await;
-        assert!(closed);
-    }
-
-    #[tokio::test]
-    async fn queued_timeout_honors_max_duration() {
-        let hash: HashOf<SignedTransaction> =
-            HashOf::from_untyped_unchecked(Hash::prehashed([7_u8; Hash::LENGTH]));
-        let queued_event = EventBox::Pipeline(PipelineEventBox::Transaction(TransactionEvent {
-            hash,
-            block_height: None,
-            lane_id: LaneId::SINGLE,
-            dataspace_id: DataSpaceId::UNIVERSAL,
-            status: TransactionStatus::Queued,
-        }));
-        let (tx, rx) = mpsc::unbounded_channel::<Result<EventBox, eyre::Report>>();
-        let mut events = UnboundedReceiverStream::new(rx);
-        tokio::spawn(async move {
-            let _ = tx.send(Ok(queued_event.clone()));
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            let _ = tx.send(Ok(queued_event));
-        });
-
-        let err = listen_for_tx_confirmation_stream(&mut events, hash, Duration::from_millis(1))
-            .await
-            .expect_err("queued timeout should error");
-        assert!(err.to_string().contains("transaction queued for too long"));
-    }
-
-    #[tokio::test]
-    async fn polling_confirms_after_stream_close() {
-        let hash: HashOf<SignedTransaction> =
-            HashOf::from_untyped_unchecked(Hash::prehashed([9_u8; Hash::LENGTH]));
-        let mut events = stream::empty::<Result<EventBox, eyre::Report>>();
-        let mut checks = 0u8;
-        let result = listen_for_tx_confirmation_stream_with_status_check(
-            &mut events,
-            hash,
-            Duration::from_secs(1),
-            Duration::from_millis(1),
-            None,
-            || {
-                checks = checks.saturating_add(1);
-                if checks > 0 {
-                    Ok(Some(super::TxConfirmationStatus::Applied))
-                } else {
-                    Ok(None)
-                }
-            },
-        )
-        .await;
-        assert_eq!(result.unwrap(), hash);
-    }
-
-    #[tokio::test]
-    async fn polling_committed_waits_for_applied() {
-        let hash: HashOf<SignedTransaction> =
-            HashOf::from_untyped_unchecked(Hash::prehashed([13_u8; Hash::LENGTH]));
-        let mut events = stream::empty::<Result<EventBox, eyre::Report>>();
-        let mut checks = 0u8;
-        let result = listen_for_tx_confirmation_stream_with_status_check(
-            &mut events,
-            hash,
-            Duration::from_secs(1),
-            Duration::from_millis(1),
-            None,
-            || {
-                checks = checks.saturating_add(1);
-                if checks < 3 {
-                    Ok(Some(super::TxConfirmationStatus::Committed))
-                } else {
-                    Ok(Some(super::TxConfirmationStatus::Applied))
-                }
-            },
-        )
-        .await;
-        assert_eq!(result.unwrap(), hash);
-        assert!(checks >= 3);
-    }
-
-    #[tokio::test]
-    async fn committed_block_event_waits_for_applied() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
-
-        let hash: HashOf<SignedTransaction> =
-            HashOf::from_untyped_unchecked(Hash::prehashed([14_u8; Hash::LENGTH]));
-        let height = std::num::NonZeroU64::new(15).expect("nonzero height");
-        let committed_event = EventBox::Pipeline(PipelineEventBox::Block(BlockEvent {
-            header: BlockHeader {
-                height,
-                prev_block_hash: None,
-                merkle_root: None,
-                result_merkle_root: None,
-                da_proof_policies_hash: None,
-                da_commitments_hash: None,
-                da_pin_intents_hash: None,
-                prev_roster_evidence_hash: None,
-                npos_effects_hash: None,
-                sccp_commitment_root: None,
-                execution_context_hash: None,
-                creation_time_ms: 0,
-                view_change_index: 0,
-                confidential_features: None,
-            },
-            status: BlockStatus::Committed,
-        }));
-        let applied_event = EventBox::Pipeline(PipelineEventBox::Block(BlockEvent {
-            header: BlockHeader {
-                height,
-                prev_block_hash: None,
-                merkle_root: None,
-                result_merkle_root: None,
-                da_proof_policies_hash: None,
-                da_commitments_hash: None,
-                da_pin_intents_hash: None,
-                prev_roster_evidence_hash: None,
-                npos_effects_hash: None,
-                sccp_commitment_root: None,
-                execution_context_hash: None,
-                creation_time_ms: 0,
-                view_change_index: 0,
-                confidential_features: None,
-            },
-            status: BlockStatus::Applied,
-        }));
-        let (tx, rx) = mpsc::unbounded_channel::<Result<EventBox, eyre::Report>>();
-        let mut events = UnboundedReceiverStream::new(rx);
-        let status_is_applied = Arc::new(AtomicBool::new(false));
-        let status_is_applied_in_task = Arc::clone(&status_is_applied);
-        let mut handle = tokio::spawn(async move {
-            listen_for_tx_confirmation_stream_with_status_check(
-                &mut events,
-                hash,
-                Duration::from_secs(1),
-                Duration::from_millis(1),
-                None,
-                || {
-                    if status_is_applied_in_task.load(Ordering::SeqCst) {
-                        Ok(Some(super::TxConfirmationStatus::Applied))
-                    } else {
-                        Ok(Some(super::TxConfirmationStatus::Approved(Some(height))))
-                    }
-                },
-            )
-            .await
-        });
-
-        let _ = tx.send(Ok(committed_event));
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(5), &mut handle)
-                .await
-                .is_err(),
-            "confirmation should wait for applied"
-        );
-
-        let _ = tx.send(Ok(applied_event.clone()));
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(5), &mut handle)
-                .await
-                .is_err(),
-            "applied block event should still wait for the transaction's Applied status"
-        );
-
-        status_is_applied.store(true, Ordering::SeqCst);
-        let _ = tx.send(Ok(applied_event));
-        let result = tokio::time::timeout(Duration::from_secs(1), &mut handle)
-            .await
-            .expect("confirmation should finish")
-            .expect("join handle")
-            .expect("confirmation ok");
-        assert_eq!(result, hash);
-    }
-
-    #[tokio::test]
-    async fn committed_block_event_confirms_without_polling() {
-        let hash: HashOf<SignedTransaction> =
-            HashOf::from_untyped_unchecked(Hash::prehashed([15_u8; Hash::LENGTH]));
-        let height = std::num::NonZeroU64::new(16).expect("nonzero height");
-        let events = vec![
-            Ok::<_, eyre::Report>(EventBox::Pipeline(PipelineEventBox::Transaction(
-                TransactionEvent {
-                    hash,
-                    block_height: None,
-                    lane_id: LaneId::SINGLE,
-                    dataspace_id: DataSpaceId::UNIVERSAL,
-                    status: TransactionStatus::Queued,
-                },
-            ))),
-            Ok(EventBox::Pipeline(PipelineEventBox::Transaction(
-                TransactionEvent {
-                    hash,
-                    block_height: Some(height),
-                    lane_id: LaneId::SINGLE,
-                    dataspace_id: DataSpaceId::UNIVERSAL,
-                    status: TransactionStatus::Approved,
-                },
-            ))),
-            Ok(EventBox::Pipeline(PipelineEventBox::Block(BlockEvent {
-                header: BlockHeader {
-                    height,
-                    prev_block_hash: None,
-                    merkle_root: None,
-                    result_merkle_root: None,
-                    da_proof_policies_hash: None,
-                    da_commitments_hash: None,
-                    da_pin_intents_hash: None,
-                    prev_roster_evidence_hash: None,
-                    npos_effects_hash: None,
-                    sccp_commitment_root: None,
-                    execution_context_hash: None,
-                    creation_time_ms: 0,
-                    view_change_index: 0,
-                    confidential_features: None,
-                },
-                status: BlockStatus::Committed,
-            }))),
-        ];
-        let mut stream = stream::iter(events);
-        let result =
-            listen_for_tx_confirmation_stream(&mut stream, hash, Duration::from_secs(1)).await;
-        assert_eq!(result.unwrap(), hash);
-    }
-
-    #[tokio::test]
-    async fn polling_block_event_waits_for_final_status() {
-        let hash: HashOf<SignedTransaction> =
-            HashOf::from_untyped_unchecked(Hash::prehashed([10_u8; Hash::LENGTH]));
-        let height = std::num::NonZeroU64::new(12).expect("nonzero height");
-        let block_event = EventBox::Pipeline(PipelineEventBox::Block(BlockEvent {
-            header: BlockHeader {
-                height,
-                prev_block_hash: None,
-                merkle_root: None,
-                result_merkle_root: None,
-                da_proof_policies_hash: None,
-                da_commitments_hash: None,
-                da_pin_intents_hash: None,
-                prev_roster_evidence_hash: None,
-                npos_effects_hash: None,
-                sccp_commitment_root: None,
-                execution_context_hash: None,
-                creation_time_ms: 0,
-                view_change_index: 0,
-                confidential_features: None,
-            },
-            status: BlockStatus::Applied,
-        }));
-        let (tx, rx) = mpsc::unbounded_channel::<Result<EventBox, eyre::Report>>();
-        let mut events = UnboundedReceiverStream::new(rx);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            let _ = tx.send(Ok(block_event));
-        });
-
-        let mut checks = 0u8;
-        let result = listen_for_tx_confirmation_stream_with_status_check(
-            &mut events,
-            hash,
-            Duration::from_secs(1),
-            Duration::from_millis(1),
-            None,
-            || {
-                checks = checks.saturating_add(1);
-                if checks > 1 {
-                    Ok(Some(super::TxConfirmationStatus::Applied))
-                } else {
-                    Ok(Some(super::TxConfirmationStatus::Approved(Some(height))))
-                }
-            },
-        )
-        .await;
-
-        assert_eq!(result.unwrap(), hash);
-        assert!(checks > 1);
-    }
-
-    #[tokio::test]
-    async fn polling_block_event_respects_rejection_status() {
-        let hash: HashOf<SignedTransaction> =
-            HashOf::from_untyped_unchecked(Hash::prehashed([10_u8; Hash::LENGTH]));
-        let height = std::num::NonZeroU64::new(12).expect("nonzero height");
-        let block_event = EventBox::Pipeline(PipelineEventBox::Block(BlockEvent {
-            header: BlockHeader {
-                height,
-                prev_block_hash: None,
-                merkle_root: None,
-                result_merkle_root: None,
-                da_proof_policies_hash: None,
-                da_commitments_hash: None,
-                da_pin_intents_hash: None,
-                prev_roster_evidence_hash: None,
-                npos_effects_hash: None,
-                sccp_commitment_root: None,
-                execution_context_hash: None,
-                creation_time_ms: 0,
-                view_change_index: 0,
-                confidential_features: None,
-            },
-            status: BlockStatus::Applied,
-        }));
-        let rejection = TransactionRejectionReason::Validation(ValidationFail::InternalError(
-            "rejected".to_string(),
-        ));
-        let (tx, rx) = mpsc::unbounded_channel::<Result<EventBox, eyre::Report>>();
-        let mut events = UnboundedReceiverStream::new(rx);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            let _ = tx.send(Ok(block_event));
-        });
-
-        let mut checks = 0u8;
-        let err = listen_for_tx_confirmation_stream_with_status_check(
-            &mut events,
-            hash,
-            Duration::from_secs(1),
-            Duration::from_millis(1),
-            None,
-            || {
-                checks = checks.saturating_add(1);
-                if checks > 1 {
-                    Ok(Some(super::TxConfirmationStatus::Rejected(Some(
-                        rejection.clone(),
-                    ))))
-                } else {
-                    Ok(Some(super::TxConfirmationStatus::Approved(Some(height))))
-                }
-            },
-        )
-        .await
-        .expect_err("rejection should win over applied block event");
-
-        assert!(err.to_string().contains("Transaction rejected"));
-        assert!(checks > 1);
-    }
-
-    #[tokio::test]
-    async fn polling_queued_honors_max_duration() {
-        let hash: HashOf<SignedTransaction> =
-            HashOf::from_untyped_unchecked(Hash::prehashed([11_u8; Hash::LENGTH]));
-        let mut events = stream::empty::<Result<EventBox, eyre::Report>>();
-
-        let err = listen_for_tx_confirmation_stream_with_status_check(
-            &mut events,
-            hash,
-            Duration::from_millis(20),
-            Duration::from_millis(5),
-            None,
-            || Ok(Some(super::TxConfirmationStatus::Queued)),
-        )
-        .await
-        .expect_err("queued timeout should error");
-        assert!(err.to_string().contains("transaction queued for too long"));
-    }
-
-    #[tokio::test]
-    async fn polling_rejects_even_with_busy_stream() {
-        let hash: HashOf<SignedTransaction> =
-            HashOf::from_untyped_unchecked(Hash::prehashed([12_u8; Hash::LENGTH]));
-        let queued_event = EventBox::Pipeline(PipelineEventBox::Transaction(TransactionEvent {
-            hash,
-            block_height: None,
-            lane_id: LaneId::SINGLE,
-            dataspace_id: DataSpaceId::UNIVERSAL,
-            status: TransactionStatus::Queued,
-        }));
-        let (tx, rx) = mpsc::unbounded_channel::<Result<EventBox, eyre::Report>>();
-        let mut events = UnboundedReceiverStream::new(rx);
-        for _ in 0..128 {
-            let _ = tx.send(Ok(queued_event.clone()));
-        }
-        let mut checks = 0u8;
-        let rejection = TransactionRejectionReason::Validation(ValidationFail::InternalError(
-            "rejected".to_string(),
-        ));
-
-        let err = listen_for_tx_confirmation_stream_with_status_check(
-            &mut events,
-            hash,
-            Duration::from_secs(1),
-            Duration::from_millis(1),
-            None,
-            || {
-                checks = checks.saturating_add(1);
-                Ok(Some(super::TxConfirmationStatus::Rejected(Some(
-                    rejection.clone(),
-                ))))
-            },
-        )
-        .await
-        .expect_err("expected rejection from status polling");
-        assert!(err.to_string().contains("Transaction rejected"));
-        assert!(checks > 0);
-    }
-
-    #[tokio::test]
-    async fn submit_failure_short_circuits_confirmation_wait() {
-        let hash: HashOf<SignedTransaction> =
-            HashOf::from_untyped_unchecked(Hash::prehashed([16_u8; Hash::LENGTH]));
-        let mut events = stream::pending::<Result<EventBox, eyre::Report>>();
-        let (submit_result_sender, submit_result_receiver) = oneshot::channel();
-        submit_result_sender
-            .send(Err(eyre!(
-                "Unexpected transaction response: 400 Bad Request failed to accept transaction: missing gas limit in fee payment intent"
-            )))
-            .expect("submit result receiver should be open");
-
-        let err = tokio::time::timeout(
-            Duration::from_millis(50),
-            listen_for_tx_confirmation_stream_with_status_check(
-                &mut events,
-                hash,
-                Duration::from_secs(1),
-                Duration::from_secs(1),
-                Some(submit_result_receiver),
-                || Ok(None),
-            ),
-        )
-        .await
-        .expect("submission failure should stop confirmation without hanging")
-        .expect_err("submission failure should surface as an error");
-
-        assert!(
-            err.to_string()
-                .contains("missing gas limit in fee payment intent")
-        );
-    }
-
-    #[tokio::test]
-    async fn pending_submit_failure_preempts_first_status_poll() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
-
-        let hash: HashOf<SignedTransaction> =
-            HashOf::from_untyped_unchecked(Hash::prehashed([18_u8; Hash::LENGTH]));
-        let mut events = stream::pending::<Result<EventBox, eyre::Report>>();
-        let (submit_result_sender, submit_result_receiver) = oneshot::channel();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            let _ = submit_result_sender.send(Err(eyre!(
-                "Unexpected transaction response: 400 Bad Request rejected before polling"
-            )));
-        });
-
-        let status_polled = Arc::new(AtomicBool::new(false));
-        let status_polled_clone = Arc::clone(&status_polled);
-        let err = tokio::time::timeout(
-            Duration::from_millis(50),
-            listen_for_tx_confirmation_stream_with_status_check(
-                &mut events,
-                hash,
-                Duration::from_secs(1),
-                Duration::from_millis(100),
-                Some(submit_result_receiver),
-                || {
-                    status_polled_clone.store(true, Ordering::SeqCst);
-                    Ok(None)
-                },
-            ),
-        )
-        .await
-        .expect("submission failure should beat first status poll")
-        .expect_err("submission failure should surface as an error");
-
-        assert!(err.to_string().contains("rejected before polling"));
-        assert!(
-            !status_polled.load(Ordering::SeqCst),
-            "submit failure should be observed before the first status poll"
-        );
-    }
-
-    #[tokio::test]
-    async fn closed_submit_result_channel_short_circuits_confirmation_wait() {
-        let hash: HashOf<SignedTransaction> =
-            HashOf::from_untyped_unchecked(Hash::prehashed([17_u8; Hash::LENGTH]));
-        let mut events = stream::pending::<Result<EventBox, eyre::Report>>();
-        let (submit_result_sender, submit_result_receiver) = oneshot::channel();
-        drop(submit_result_sender);
-
-        let err = tokio::time::timeout(
-            Duration::from_millis(50),
-            listen_for_tx_confirmation_stream_with_status_check(
-                &mut events,
-                hash,
-                Duration::from_secs(1),
-                Duration::from_secs(1),
-                Some(submit_result_receiver),
-                || Ok(None),
-            ),
-        )
-        .await
-        .expect("closed submit result channel should stop confirmation without hanging")
-        .expect_err("closed submit result channel should surface as an error");
-
-        assert!(
-            err.to_string()
-                .contains("submitter thread exited before reporting submit result")
-        );
-    }
-
-    #[test]
-    fn tx_confirmation_poll_interval_bounds() {
-        let fast = super::Client::tx_confirmation_poll_interval(Duration::from_secs(1));
-        assert_eq!(fast, Duration::from_millis(200));
-
-        let normal = super::Client::tx_confirmation_poll_interval(Duration::from_secs(10));
-        assert_eq!(normal, Duration::from_millis(250));
-
-        let slow = super::Client::tx_confirmation_poll_interval(Duration::from_secs(120));
-        assert_eq!(slow, Duration::from_secs(2));
-    }
-
-    #[test]
-    fn tx_confirmation_connect_timeout_bounds() {
-        let fast = super::Client::tx_confirmation_connect_timeout(Duration::from_secs(1));
-        assert_eq!(fast, Duration::from_millis(200));
-
-        let normal = super::Client::tx_confirmation_connect_timeout(Duration::from_secs(10));
-        assert_eq!(normal, Duration::from_secs(1));
-
-        let slow = super::Client::tx_confirmation_connect_timeout(Duration::from_secs(120));
-        assert_eq!(slow, Duration::from_secs(5));
-
-        let tiny = super::Client::tx_confirmation_connect_timeout(Duration::from_millis(100));
-        assert_eq!(tiny, Duration::from_millis(100));
-    }
-
-    #[test]
-    fn final_confirmation_errors_skip_fallback() {
-        let rejection = TransactionRejectionReason::Validation(ValidationFail::InternalError(
-            "rejected".to_string(),
-        ));
-        let final_err =
-            super::tx_confirmation_final_report(super::tx_rejection_to_report(&rejection));
-        assert!(!super::should_fallback_after_confirmation_error(&final_err));
-
-        let transient = eyre!("transient");
-        assert!(super::should_fallback_after_confirmation_error(&transient));
-    }
-}
+mod tx_confirmation_stream_tests;
 
 fn tx_rejection_to_report(
     reason: &crate::data_model::transaction::error::TransactionRejectionReason,
@@ -24231,207 +17572,7 @@ fn join_torii_url_with_path_segments(url: &Url, path: &str, segments: &[&str]) -
 }
 
 #[cfg(test)]
-mod url_join_tests {
-    use url::Url;
-
-    use super::{
-        ZkProofsFilter, is_verifier_backend_registry_label_v1, join_torii_url,
-        join_torii_url_with_path_segments, normalize_hex32_lower,
-        require_verifier_backend_registry_label_v1, validate_zk_proofs_filter,
-    };
-
-    #[test]
-    fn join_prover_reports_paths() {
-        let base = Url::parse("http://localhost:8080/api/").unwrap();
-        let u = join_torii_url(&base, "v1/zk/prover/reports");
-        assert_eq!(u.as_str(), "http://localhost:8080/api/v1/zk/prover/reports");
-        let u2 = join_torii_url(&base, "v1/zk/prover/reports/abcd");
-        assert_eq!(
-            u2.as_str(),
-            "http://localhost:8080/api/v1/zk/prover/reports/abcd"
-        );
-    }
-
-    #[test]
-    fn join_vote_tally_path() {
-        let base = Url::parse("http://localhost:8080/api/").unwrap();
-        let u = join_torii_url(&base, "v1/zk/vote/tally");
-        assert_eq!(u.as_str(), "http://localhost:8080/api/v1/zk/vote/tally");
-    }
-
-    #[test]
-    fn join_vk_path_encodes_slash_containing_backend_segment() {
-        let base = Url::parse("http://localhost:8080/api/").unwrap();
-        let u =
-            join_torii_url_with_path_segments(&base, "v1/zk/vk", &["halo2/ipa", "ivm_execution"]);
-
-        assert_eq!(
-            u.as_str(),
-            "http://localhost:8080/api/v1/zk/vk/halo2%2Fipa/ivm_execution"
-        );
-    }
-
-    #[test]
-    fn join_proof_path_encodes_slash_containing_backend_segment() {
-        let base = Url::parse("http://localhost:8080/api/").unwrap();
-        let proof_hash = "aa".repeat(32);
-        let u = join_torii_url_with_path_segments(
-            &base,
-            "v1/zk/proof",
-            &["halo2/ipa", proof_hash.as_str()],
-        );
-        let expected = format!("http://localhost:8080/api/v1/zk/proof/halo2%2Fipa/{proof_hash}");
-
-        assert_eq!(u.as_str(), expected.as_str());
-    }
-
-    #[test]
-    fn zk_client_backend_guard_accepts_exact_registry_labels() {
-        for &backend in iroha_data_model::zk::ZK_VERIFIER_BACKEND_REGISTRY_LABELS_V1 {
-            assert!(
-                is_verifier_backend_registry_label_v1(backend),
-                "registry label {backend} must be admitted"
-            );
-            assert_eq!(
-                require_verifier_backend_registry_label_v1(backend, "backend")
-                    .expect("exact registry label"),
-                backend
-            );
-        }
-    }
-
-    #[test]
-    fn zk_client_backend_guard_rejects_protocol_trusted_setup_and_path_labels() {
-        for backend in [
-            "unknown/privacy/backend",
-            "halo2/ipa-pasta-cycle-v1",
-            " halo2/ipa",
-            "halo2/ipa ",
-            "\thalo2/ipa",
-            "halo2/ipa\n",
-            "halo2/ipa\0",
-            "HALO2/IPA",
-            "stark/FRI",
-            "halo2/ipa:ivm-execution-v1",
-            "halo2/ipa::ivm-execution-v1",
-            "halo2/ipa/ivm-execution-v1",
-            "halo2/pasta/ipa/ivm-execution-v1",
-            "halo2//ipa",
-            "halo2/ipa:",
-            "halo2/ipa.",
-            "halo2/ipa/.ivm-execution-v1",
-            "halo2/ipa:ivm..execution-v1",
-            "../halo2/ipa",
-            "halo2/ipa/../tiny-add",
-            "halo2/ipa/orchard",
-            "fcmp++",
-            "groth16/bls12-377",
-            "stark/fri/miden",
-            "stark/fri/pq-masp-stark-fri",
-            "stark/fri/latest",
-            "stark/fri/random-profile",
-            "stark/fri/poseidon2-goldilocks/extra",
-            "stark/fri/sha256_goldilocks.v2",
-            "stark/fri/sha512-goldilocks",
-            "stark/fri/boi-audited",
-            "stark/fri/external-security-review",
-            "stark/fri/s-e-c-u-r-i-t-y-a-u-d-i-t-e-d",
-            "stark/fri/dev-fixture",
-            "stark/fri/d-e-v",
-            "stark/fri/test",
-            "stark/fri/t-e-s-t",
-            "stark/fri/placeholder",
-            "stark/fri/kzg",
-            "stark/fri/debug",
-            "halo2/kzg",
-            "halo2/ipa:release-ready",
-            "halo2/ipa:certified-mainnet",
-            "halo2/ipa:third-party-audited",
-            "halo2/ipa:production-ready",
-            "halo2/ipa:claimed-production",
-            "halo2/ipa:dev-fixture",
-            "halo2/ipa:dev",
-            "halo2/ipa:d-e-v",
-            "halo2/ipa:dummy",
-            "halo2/ipa:f-a-k-e",
-            "halo2/ipa:stub",
-            "halo2/ipa:s-a-m-p-l-e",
-            "halo2/pasta/tiny-add",
-            "halo2/ipa/tiny-add",
-            "halo2/ipa:tiny-add",
-            "halo2/pasta/tiny-anon-transfer-2x2",
-            "halo2/pasta/tiny-commit-open",
-            "halo2/pasta/anon-transfer-2x2",
-            "halo2/ipa/anon-transfer-2x2",
-            "halo2/ipa:anon-transfer-2x2",
-            "halo2/pasta/anon-transfer-2x2-merkle2",
-            "halo2/ipa/anon-transfer-2x2-merkle8",
-            "halo2/ipa:anon-transfer-2x2-merkle16",
-            "halo2/pasta/vote-bool-commit",
-            "halo2/ipa/vote-bool-commit",
-            "halo2/ipa:vote-bool-commit",
-            "halo2/pasta/vote-bool-commit-merkle2",
-            "halo2/ipa/vote-bool-commit-merkle8",
-            "halo2/ipa:vote-bool-commit-merkle16",
-            "mock/dev",
-        ] {
-            assert!(
-                !is_verifier_backend_registry_label_v1(backend),
-                "unsupported backend {backend:?} must stay fail-closed"
-            );
-            let err = require_verifier_backend_registry_label_v1(backend, "backend")
-                .expect_err("unsupported backend rejected");
-            assert!(
-                format!("{err}").contains("exact supported verifier-registry label"),
-                "unexpected backend error for {backend:?}: {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn zk_client_proof_filter_rejects_unsupported_backends_before_request() {
-        for backend in [
-            " halo2/ipa",
-            "halo2/ipa/orchard",
-            "stark/fri/miden",
-            "stark/fri/latest",
-            "stark/fri/boi-audited",
-            "halo2/ipa:release-ready",
-            "halo2/ipa:tiny-add",
-            "halo2/kzg",
-            "mock/dev",
-        ] {
-            let filter = ZkProofsFilter {
-                backend: Some(backend),
-                ..ZkProofsFilter::default()
-            };
-            let err = validate_zk_proofs_filter(&filter)
-                .expect_err("unsupported filter backend rejected");
-            assert!(format!("{err}").contains("exact supported verifier-registry label"));
-        }
-    }
-
-    #[test]
-    fn zk_client_proof_hash_canonicalizes_and_rejects_malformed_values() {
-        assert_eq!(
-            normalize_hex32_lower(&format!("0x{}", "AA".repeat(32)), "proof hash").expect("hash"),
-            "aa".repeat(32)
-        );
-
-        for hash in [
-            String::new(),
-            "abc".to_string(),
-            "z".repeat(64),
-            "a".repeat(63),
-            format!("0x0x{}", "aa".repeat(32)),
-        ] {
-            assert!(
-                normalize_hex32_lower(&hash, "proof hash").is_err(),
-                "malformed proof hash {hash:?} must be rejected"
-            );
-        }
-    }
-}
+mod url_join_tests;
 
 /// Logic for `sync` and `async` Iroha websocket streams
 pub mod stream_api {
@@ -24925,11271 +18066,7 @@ mod blocks_api {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{
-        collections::HashMap,
-        fs,
-        sync::{Arc, Mutex},
-        time::Duration,
-    };
-
-    use iroha_crypto::{Algorithm, Hash, HashOf, Signature};
-    use iroha_data_model::{
-        account::AccountAddress,
-        alias_setup::{
-            AccountAliasName, AccountAliasRoleV1, AccountProvisionV1, AliasAccountIntentV1,
-            AliasAutoRenewPlanRequestV1, AliasFramedInstructionV1, AliasIntentV1,
-            AliasLeaseAcquisitionV1, AliasLeaseQuoteV1, AliasLeaseRenewPlanRequestV1,
-            AliasLifecycleOperationV1, AliasLifecyclePlanDispositionV1,
-            AliasLifecycleTransactionPlanBodyV1, AliasLifecycleTransactionPlanV1,
-            AliasPlanAnchorV1, AliasPlanDispositionV1, AliasPlanResourceV1, AliasQuoteGuardV1,
-            AliasSetupPlanRequestV1, AliasTargetV1, AliasTransactionPlanBodyV1,
-            AliasTransactionPlanV1, ResolvedAccountAliasV1,
-        },
-        asset::AssetDefinitionId,
-        block::{
-            BlockHeader,
-            consensus::{
-                CertPhase, LaneBlockCommitment, LaneLiquidityProfile, LaneSettlementReceipt,
-                LaneSwapMetadata, LaneVolatilityClass, NativeAmxReceipt, PERMISSIONED_TAG,
-                SumeragiAutonomousLaneExecution, SumeragiAutonomousLaneExecutionStage,
-                SumeragiAutonomousLaneExecutionStuckReason, SumeragiPipelineExecutionStatus,
-                SumeragiQcEntry, SumeragiQcSnapshot,
-            },
-            consensus_v2::{
-                ConsensusMode, DualQuorum, HeightContextId, PROTOCOL_VERSION, SumeragiV2BodyState,
-                SumeragiV2HeightContextStatus, SumeragiV2LivenessStatus, SumeragiV2Status,
-                SumeragiV2StatusPhase,
-            },
-        },
-        consensus::{Qc, QcAggregate, VALIDATOR_SET_HASH_VERSION_V1, default_chain_order_hash},
-        da::{
-            commitment::{
-                DaCommitmentBundle, DaCommitmentLocation, DaCommitmentProof, DaCommitmentRecord,
-                DaCommitmentWithLocation, DaProofPolicyBundle, DaProofScheme,
-            },
-            ingest::DaStripeLayout,
-            manifest::{ChunkCommitment, ChunkRole, DaManifestV1},
-            pin_intent::{
-                DaPinIntent, DaPinIntentBundle, DaPinIntentProof, DaPinIntentWithLocation,
-            },
-            types::{
-                BlobClass, BlobCodec, BlobDigest, ChunkDigest, DaRentQuote, ErasureProfile,
-                ExtraMetadata, RetentionPolicy, StorageTicketId,
-            },
-        },
-        domain::DomainId,
-        isi::alias_setup::{ConfigureAliasAutoRenew, EnsureAlias, RenewAliasLease},
-        nexus::{DataSpaceId, LaneCatalog, LaneId, LaneLifecycleStatusV1, LaneRelayEnvelope},
-        peer::PeerId,
-        privacy::{
-            PRIVACY_CAPABILITY_SNAPSHOT_VERSION_V1, PrivacyCapabilityRowV1,
-            PrivacyCapabilitySnapshotV1, PrivacyCompiledProfileResultV1,
-            PrivacyCompiledProfileUnavailableReasonV1, PrivacyConsensusPolicyV1,
-            PrivacyProtocolIdV1,
-        },
-        query::parameters::Pagination,
-        sorafs::{
-            moderation::{
-                SORAFS_MODERATION_BALLOT_COMMIT_VERSION_V1,
-                SORAFS_MODERATION_BALLOT_CONTEXT_VERSION_V1,
-                SORAFS_MODERATION_BALLOT_REVEAL_VERSION_V1, SoraFsModerationBallotCommitV1,
-                SoraFsModerationBallotContextV1, SoraFsModerationBallotRevealV1,
-                SoraFsModerationVoteChoice,
-            },
-            pin_registry::ManifestDigest,
-        },
-    };
-    use iroha_telemetry::metrics::GovernanceStatus;
-    use iroha_test_samples::{ALICE_ID, gen_account_in};
-    use iroha_version::codec::DecodeVersioned;
-    use sorafs_car::{
-        fetch_plan::try_chunk_fetch_plan_to_json,
-        multi_fetch::{ChunkReceipt, FetchOutcome, FetchProvider, ProviderReport},
-    };
-    use sorafs_orchestrator::{PolicyReport, PolicyStatus, prelude::ChunkStore};
-    use tempfile::tempdir;
-
-    use super::{
-        default_alias_policy,
-        evidence_http_tests::{
-            SnapshotStore, assert_single_accept_header, base_url, client_with_base_url,
-            empty_response, json_response, respond_with, with_mock_http, with_mock_sorafs_fetch,
-        },
-        *,
-    };
-    use crate::http::ws::conn_flow::Events as _;
-    use crate::http_default::RequestSnapshot;
-    use crate::{
-        config::{BasicAuth, Config},
-        da::PDP_COMMITMENT_HEADER,
-        http::{Method as HttpMethod, Response as HttpResponse, StatusCode},
-        secrecy::SecretString,
-    };
-
-    mod appeal_finance;
-
-    const LOGIN: &str = "mad_hatter";
-    const PASSWORD: &str = "ilovetea";
-    // `mad_hatter:ilovetea` encoded with base64
-    const ENCRYPTED_CREDENTIALS: &str = "bWFkX2hhdHRlcjppbG92ZXRlYQ==";
-    const TEST_WORKER_I105: &str = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
-    const TEST_AUDITOR_I105: &str = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D";
-
-    fn validation_fee_plain_ballot_draft_fixture() -> (
-        String,
-        ValidationFeePlainBallotDraftRequestV1,
-        ValidationFeePlainBallotDraftResponseV1,
-    ) {
-        let proposal_id = "11".repeat(32);
-        let request = ValidationFeePlainBallotDraftRequestV1 {
-            version: VALIDATION_FEE_PROPOSAL_API_VERSION_V1,
-            owner: ALICE_ID.clone(),
-            direction: ValidationFeePlainBallotDirectionV1::Nay,
-        };
-        let ballot = iroha_data_model::isi::governance::CastPlainBallot {
-            referendum_id: proposal_id.clone(),
-            owner: request.owner.clone(),
-            amount: 150_u64.into(),
-            duration_blocks: 3_600,
-            direction: request.direction.native_code(),
-        };
-        let instruction: InstructionBox = ballot.into();
-        let (wire_id, payload) = iroha_data_model::isi::framed_instruction_payload(&instruction)
-            .expect("registered CastPlainBallot instruction");
-        let response = ValidationFeePlainBallotDraftResponseV1 {
-            version: VALIDATION_FEE_PROPOSAL_API_VERSION_V1,
-            proposal_id: proposal_id.clone(),
-            owner: request.owner.clone(),
-            amount: "150".to_owned(),
-            duration_blocks: "3600".to_owned(),
-            direction: request.direction,
-            tx_instructions: vec![ValidationFeeProposalInstructionDraftV1 {
-                wire_id: wire_id.to_owned(),
-                payload_hex: hex::encode(payload),
-            }],
-        };
-        (proposal_id, request, response)
-    }
-
-    #[test]
-    fn validation_fee_plain_ballot_draft_client_uses_typed_route_and_exact_body() {
-        let (proposal_id, request, expected) = validation_fee_plain_ballot_draft_fixture();
-        let response_json =
-            norito::json::to_json(&expected).expect("encode exact PLAIN ballot response");
-        let response = json_response(StatusCode::OK, &response_json);
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let actual = with_mock_http(respond_with(&store, response), || {
-            client_with_base_url(base_url())
-                .post_validation_fee_plain_ballot_draft(&proposal_id, &request)
-        })
-        .expect("typed PLAIN ballot draft");
-        assert_eq!(actual, expected);
-
-        let snapshot = store.lock().expect("snapshot lock")[0].clone();
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(
-            snapshot.url.path(),
-            format!("/v1/validation-fee/proposals/{proposal_id}/plain-ballot/draft")
-        );
-        assert_eq!(snapshot.url.query(), None);
-        assert_eq!(
-            snapshot.max_response_bytes,
-            VALIDATION_FEE_JSON_RESPONSE_MAX_BYTES
-        );
-        assert_single_accept_header(&snapshot, APPLICATION_JSON);
-        let submitted: ValidationFeePlainBallotDraftRequestV1 =
-            norito::json::from_slice(&snapshot.body).expect("decode exact draft request");
-        assert_eq!(submitted, request);
-    }
-
-    #[test]
-    fn validation_fee_plain_ballot_draft_rejects_response_substitution() {
-        let (proposal_id, request, response) = validation_fee_plain_ballot_draft_fixture();
-        validate_validation_fee_plain_ballot_draft_response(&response, &proposal_id, &request)
-            .expect("exact response");
-
-        let mut candidate = response.clone();
-        candidate.amount = "151".to_owned();
-        assert!(
-            validate_validation_fee_plain_ballot_draft_response(&candidate, &proposal_id, &request)
-                .is_err()
-        );
-
-        candidate = response.clone();
-        candidate.duration_blocks = "03600".to_owned();
-        assert!(
-            validate_validation_fee_plain_ballot_draft_response(&candidate, &proposal_id, &request)
-                .is_err()
-        );
-
-        candidate = response.clone();
-        candidate.direction = ValidationFeePlainBallotDirectionV1::Aye;
-        assert!(
-            validate_validation_fee_plain_ballot_draft_response(&candidate, &proposal_id, &request)
-                .is_err()
-        );
-
-        candidate = response;
-        candidate.tx_instructions[0].payload_hex.push('0');
-        assert!(
-            validate_validation_fee_plain_ballot_draft_response(&candidate, &proposal_id, &request)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn validation_fee_governance_integer_strings_are_canonical_and_full_width() {
-        assert_eq!(
-            parse_canonical_validation_fee_u64("18446744073709551615", "test_u64",)
-                .expect("u64 maximum"),
-            u64::MAX
-        );
-        assert_eq!(
-            parse_canonical_validation_fee_u128(
-                "340282366920938463463374607431768211455",
-                "test_u128",
-            )
-            .expect("u128 maximum"),
-            u128::MAX
-        );
-        for invalid in ["", "00", "01", "+1", "-1", "1.0", "18446744073709551616"] {
-            assert!(
-                parse_canonical_validation_fee_u64(invalid, "test_u64").is_err(),
-                "accepted non-canonical or out-of-range u64 {invalid:?}",
-            );
-        }
-
-        let numeric_order = [(2_u64, "later-id"), (10_u64, "earlier-id")];
-        assert!(
-            !numeric_order.windows(2).any(|pair| pair[0] > pair[1]),
-            "proposal height ordering must be numeric rather than lexicographic",
-        );
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
-    #[norito(deny_unknown_fields)]
-    struct SharedAccountOnboardingReceiptVector {
-        name: String,
-        domain: String,
-        canonical_body_norito_hex: String,
-        canonical_plan_hash_hex: String,
-        authority: String,
-        signature_hex: String,
-        receipt_json: AccountOnboardingPlanReceiptV1,
-    }
-
-    #[derive(JsonDeserialize)]
-    struct SharedAliasSetupOnboardingFixture {
-        account_onboarding_receipt_vector: SharedAccountOnboardingReceiptVector,
-    }
-
-    fn deterministic_account_onboarding_receipt_vector() -> SharedAccountOnboardingReceiptVector {
-        use norito::codec::Encode as _;
-
-        let target_signer = KeyPair::try_from_seed(vec![0x22; 32], Algorithm::Ed25519)
-            .expect("derive deterministic onboarding target");
-        let target_account = AccountId::new(target_signer.public_key().clone());
-        let onboarding_signer = KeyPair::try_from_seed(vec![0x51; 32], Algorithm::Ed25519)
-            .expect("derive deterministic onboarding authority");
-        let authority = AccountId::new(onboarding_signer.public_key().clone());
-        let request = AccountOnboardingPlanRequestV1::try_new(
-            "merchant@banka.paynet",
-            &target_account,
-            Vec::new(),
-        )
-        .expect("canonical deterministic onboarding request");
-        let alias = ResolvedAccountAliasV1::new(
-            request
-                .alias
-                .parse::<AccountAliasName>()
-                .expect("deterministic onboarding alias"),
-            DataSpaceId::new(7),
-        );
-        let intent = AliasIntentV1::AccountAlias(AliasAccountIntentV1 {
-            alias: alias.clone(),
-            target_account,
-            provision: AccountProvisionV1::Create,
-            role: AccountAliasRoleV1::Primary,
-        });
-        let guard = AliasQuoteGuardV1 {
-            expected_policy_version: 2,
-            expected_payment_asset: "4rPeAP6jAjiLVZThZYwwPRBuQagt"
-                .parse()
-                .expect("deterministic onboarding payment asset"),
-            max_amount: 3_u64.into(),
-            valid_until_ms: 50_000,
-        };
-        let acquisition = AliasLeaseAcquisitionV1::new(1, None);
-        let ensure: InstructionBox =
-            EnsureAlias::new(intent.clone(), acquisition, guard.clone()).into();
-        let (wire_id, framed_payload) = iroha_data_model::isi::framed_instruction_payload(&ensure)
-            .expect("registered deterministic onboarding instruction");
-        let body = AccountOnboardingPlanBodyV1 {
-            version: AccountOnboardingPlanBodyV1::VERSION,
-            request,
-            authority: authority.clone(),
-            chain_id: ChainId::from("alias-fixture-chain"),
-            anchor: AliasPlanAnchorV1 {
-                block_height: 11,
-                block_hash: Hash::new(b"account-onboarding-receipt-fixture-anchor"),
-            },
-            resource: AliasPlanResourceV1 {
-                intent: intent.clone(),
-                disposition: AliasPlanDispositionV1::Create,
-                quote: Some(AliasLeaseQuoteV1 {
-                    target: intent.target(),
-                    pricing_class: 1,
-                    exact_amount: 3_u64.into(),
-                    guard: guard.clone(),
-                    expires_at_ms: 1_000,
-                    grace_expires_at_ms: 2_000,
-                    redemption_expires_at_ms: 3_000,
-                }),
-                instruction_index: Some(0),
-            },
-            acquisition,
-            quote_guard: guard,
-            instructions: vec![AliasFramedInstructionV1 {
-                wire_id: wire_id.to_owned(),
-                framed_payload,
-            }],
-            owner_auto_renew_instruction: None,
-            valid_until_ms: 50_000,
-        };
-        let body_bytes = body.encode();
-        let plan_hash = body.canonical_hash();
-        let signature = Signature::try_new(onboarding_signer.private_key(), plan_hash.as_ref())
-            .expect("sign deterministic onboarding receipt");
-        let receipt = AccountOnboardingPlanReceiptV1 {
-            body,
-            plan_hash,
-            signature,
-        };
-        SharedAccountOnboardingReceiptVector {
-            name: "sponsored_account_alias_create".to_owned(),
-            domain: String::from_utf8(ACCOUNT_ONBOARDING_RECEIPT_HASH_DOMAIN_V1.to_vec())
-                .expect("onboarding receipt hash domain is UTF-8"),
-            canonical_body_norito_hex: hex::encode(body_bytes),
-            canonical_plan_hash_hex: hex::encode(receipt.plan_hash.as_ref()),
-            authority: authority.to_string(),
-            signature_hex: hex::encode_upper(receipt.signature.payload()),
-            receipt_json: receipt,
-        }
-    }
-
-    #[test]
-    fn account_onboarding_receipt_with_multisig_authority_fails_closed() {
-        let mut receipt = deterministic_account_onboarding_receipt_vector().receipt_json;
-        let member = iroha_data_model::account::MultisigMember::new(
-            receipt.body.authority.expect_single_signatory().clone(),
-            1,
-        )
-        .expect("valid multisig member");
-        let policy = iroha_data_model::account::MultisigPolicy::new(1, vec![member])
-            .expect("valid multisig policy");
-        receipt.body.authority = AccountId::new_multisig(policy);
-        receipt.plan_hash = receipt.body.canonical_hash();
-
-        assert!(!receipt.verify());
-    }
-
-    #[test]
-    #[ignore = "fixture regeneration helper; the committed vector is checked separately"]
-    fn print_deterministic_account_onboarding_receipt_vector() {
-        let vector = deterministic_account_onboarding_receipt_vector();
-        println!(
-            "{}",
-            norito::json::to_string_pretty(&vector)
-                .expect("render deterministic onboarding receipt vector")
-        );
-    }
-
-    #[test]
-    fn shared_account_onboarding_receipt_vector_matches_rust_canonicalization() {
-        use norito::codec::Decode as _;
-
-        let fixture: SharedAliasSetupOnboardingFixture = norito::json::from_str(include_str!(
-            "../../../fixtures/norito_rpc/alias_setup_v1/alias_setup_v1.json"
-        ))
-        .expect("decode shared onboarding receipt fixture");
-        let expected = deterministic_account_onboarding_receipt_vector();
-        let vector = fixture.account_onboarding_receipt_vector;
-        assert_eq!(vector, expected);
-        assert_eq!(
-            vector.domain.as_bytes(),
-            ACCOUNT_ONBOARDING_RECEIPT_HASH_DOMAIN_V1
-        );
-        let body_bytes =
-            hex::decode(&vector.canonical_body_norito_hex).expect("decode onboarding body hex");
-        let decoded = AccountOnboardingPlanBodyV1::decode(&mut body_bytes.as_slice())
-            .expect("decode canonical onboarding body");
-        assert_eq!(decoded, vector.receipt_json.body);
-        assert_eq!(
-            hex::encode(vector.receipt_json.body.canonical_hash().as_ref()),
-            vector.canonical_plan_hash_hex
-        );
-        assert_eq!(
-            vector.authority,
-            vector.receipt_json.body.authority.to_string()
-        );
-        assert_eq!(
-            vector.signature_hex,
-            hex::encode_upper(vector.receipt_json.signature.payload())
-        );
-        assert!(vector.receipt_json.verify());
-    }
-
-    fn alias_setup_plan_fixture(client: &Client) -> AliasTransactionPlanV1 {
-        let alias = ResolvedAccountAliasV1::new(
-            "merchant@banka.paynet"
-                .parse::<AccountAliasName>()
-                .expect("alias literal"),
-            DataSpaceId::new(7),
-        );
-        let payment_asset = AssetDefinitionId::new(
-            DomainId::try_new("assets", "paynet").expect("asset domain"),
-            "xor".parse().expect("asset name"),
-        );
-        let intent = AliasIntentV1::AccountAlias(AliasAccountIntentV1 {
-            alias,
-            target_account: client.account.clone(),
-            provision: AccountProvisionV1::Create,
-            role: AccountAliasRoleV1::Primary,
-        });
-        let guard = AliasQuoteGuardV1 {
-            expected_policy_version: 1,
-            expected_payment_asset: payment_asset,
-            max_amount: 10_u64.into(),
-            valid_until_ms: u64::MAX - 1,
-        };
-        let ensure = EnsureAlias::new(
-            intent.clone(),
-            AliasLeaseAcquisitionV1::new(1, None),
-            guard.clone(),
-        );
-        let instruction: InstructionBox = ensure.into();
-        let (wire_id, framed_payload) =
-            iroha_data_model::isi::framed_instruction_payload(&instruction)
-                .expect("registered ensure instruction");
-        AliasTransactionPlanV1::new(AliasTransactionPlanBodyV1 {
-            version: AliasTransactionPlanBodyV1::VERSION,
-            authority: client.account.clone(),
-            chain_id: client.chain.clone(),
-            anchor: AliasPlanAnchorV1 {
-                block_height: 1,
-                block_hash: Hash::new(b"alias-client-plan-anchor"),
-            },
-            resources: vec![AliasPlanResourceV1 {
-                intent: intent.clone(),
-                disposition: AliasPlanDispositionV1::Create,
-                quote: Some(AliasLeaseQuoteV1 {
-                    target: intent.target(),
-                    pricing_class: 0,
-                    exact_amount: 5_u64.into(),
-                    guard: guard.clone(),
-                    expires_at_ms: 10,
-                    grace_expires_at_ms: 20,
-                    redemption_expires_at_ms: 30,
-                }),
-                instruction_index: Some(0),
-            }],
-            instructions: vec![AliasFramedInstructionV1 {
-                wire_id: wire_id.to_owned(),
-                framed_payload,
-            }],
-            totals_by_asset: vec![AliasAssetTotalV1 {
-                payment_asset: guard.expected_payment_asset,
-                amount: 5_u64.into(),
-            }],
-            warnings: Vec::new(),
-            blockers: Vec::new(),
-            // The planner's own short lifetime may be stricter than the quote guard.
-            valid_until_ms: u64::MAX - 2,
-        })
-    }
-
-    fn account_onboarding_plan_fixture(
-        client: &Client,
-    ) -> (
-        AccountOnboardingPlanRequestV1,
-        AccountOnboardingPlanReceiptV1,
-    ) {
-        let request = AccountOnboardingPlanRequestV1::try_new(
-            "merchant@banka.paynet",
-            &client.account,
-            ["CanSetKeyValueInAccount".to_owned()],
-        )
-        .expect("canonical onboarding request");
-        let alias = ResolvedAccountAliasV1::new(
-            request
-                .alias
-                .parse::<AccountAliasName>()
-                .expect("alias literal"),
-            DataSpaceId::new(7),
-        );
-        let intent = AliasIntentV1::AccountAlias(AliasAccountIntentV1 {
-            alias,
-            target_account: client.account.clone(),
-            provision: AccountProvisionV1::Create,
-            role: AccountAliasRoleV1::Primary,
-        });
-        let guard = AliasQuoteGuardV1 {
-            expected_policy_version: 3,
-            expected_payment_asset: AssetDefinitionId::new(
-                DomainId::try_new("assets", "paynet").expect("asset domain"),
-                "xor".parse().expect("asset name"),
-            ),
-            max_amount: 9_u64.into(),
-            valid_until_ms: u64::MAX - 1,
-        };
-        let acquisition = AliasLeaseAcquisitionV1::new(1, None);
-        let ensure: InstructionBox =
-            EnsureAlias::new(intent.clone(), acquisition, guard.clone()).into();
-        let (wire_id, framed_payload) = iroha_data_model::isi::framed_instruction_payload(&ensure)
-            .expect("registered onboarding instruction");
-        let signer = checked_random_keypair();
-        let body = AccountOnboardingPlanBodyV1 {
-            version: AccountOnboardingPlanBodyV1::VERSION,
-            request: request.clone(),
-            authority: AccountId::new(signer.public_key().clone()),
-            chain_id: client.chain.clone(),
-            anchor: AliasPlanAnchorV1 {
-                block_height: 3,
-                block_hash: Hash::new(b"account-onboarding-plan-anchor"),
-            },
-            resource: AliasPlanResourceV1 {
-                intent: intent.clone(),
-                disposition: AliasPlanDispositionV1::Create,
-                quote: Some(AliasLeaseQuoteV1 {
-                    target: intent.target(),
-                    pricing_class: 0,
-                    exact_amount: 7_u64.into(),
-                    guard: guard.clone(),
-                    expires_at_ms: 10,
-                    grace_expires_at_ms: 20,
-                    redemption_expires_at_ms: 30,
-                }),
-                instruction_index: Some(0),
-            },
-            acquisition,
-            quote_guard: guard,
-            instructions: vec![AliasFramedInstructionV1 {
-                wire_id: wire_id.to_owned(),
-                framed_payload,
-            }],
-            owner_auto_renew_instruction: None,
-            valid_until_ms: u64::MAX - 1,
-        };
-        let plan_hash = body.canonical_hash();
-        let signature = Signature::try_new(signer.private_key(), plan_hash.as_ref())
-            .expect("sign onboarding receipt");
-        (
-            request,
-            AccountOnboardingPlanReceiptV1 {
-                body,
-                plan_hash,
-                signature,
-            },
-        )
-    }
-
-    fn alias_renewal_request_fixture(client: &Client) -> AliasLeaseRenewPlanRequestV1 {
-        let alias = ResolvedAccountAliasV1::new(
-            "merchant@banka.paynet"
-                .parse::<AccountAliasName>()
-                .expect("alias literal"),
-            DataSpaceId::new(7),
-        );
-        let payment_asset = AssetDefinitionId::new(
-            DomainId::try_new("assets", "paynet").expect("asset domain"),
-            "xor".parse().expect("asset name"),
-        );
-        let _ = client;
-        AliasLeaseRenewPlanRequestV1::new(RenewAliasLease::new(
-            AliasTargetV1::AccountAlias(alias),
-            1_000,
-            2_000,
-            AliasQuoteGuardV1 {
-                expected_policy_version: 1,
-                expected_payment_asset: payment_asset,
-                max_amount: 10_u64.into(),
-                valid_until_ms: u64::MAX,
-            },
-        ))
-    }
-
-    fn alias_renewal_plan_fixture(client: &Client) -> AliasLifecycleTransactionPlanV1 {
-        let request = alias_renewal_request_fixture(client);
-        let instruction: InstructionBox = request.renewal.clone().into();
-        let (wire_id, framed_payload) =
-            iroha_data_model::isi::framed_instruction_payload(&instruction)
-                .expect("registered renewal instruction");
-        AliasLifecycleTransactionPlanV1::new(AliasLifecycleTransactionPlanBodyV1 {
-            version: AliasLifecycleTransactionPlanBodyV1::VERSION,
-            authority: client.account.clone(),
-            chain_id: client.chain.clone(),
-            anchor: AliasPlanAnchorV1 {
-                block_height: 2,
-                block_hash: Hash::new(b"alias-lifecycle-plan-anchor"),
-            },
-            operation: AliasLifecycleOperationV1::RenewLease(request.renewal.clone()),
-            disposition: AliasLifecyclePlanDispositionV1::Apply,
-            instruction: Some(AliasFramedInstructionV1 {
-                wire_id: wire_id.to_owned(),
-                framed_payload,
-            }),
-            quote: Some(AliasLeaseQuoteV1 {
-                target: request.renewal.target.clone(),
-                pricing_class: 0,
-                exact_amount: 5_u64.into(),
-                guard: request.renewal.quote_guard.clone(),
-                expires_at_ms: request.renewal.target_expiry_ms,
-                grace_expires_at_ms: 2_100,
-                redemption_expires_at_ms: 2_200,
-            }),
-            totals_by_asset: vec![AliasAssetTotalV1 {
-                payment_asset: request.renewal.quote_guard.expected_payment_asset,
-                amount: 5_u64.into(),
-            }],
-            warnings: Vec::new(),
-            blockers: Vec::new(),
-            valid_until_ms: request.renewal.quote_guard.valid_until_ms,
-        })
-    }
-
-    fn alias_auto_renew_noop_fixture(client: &Client) -> AliasLifecycleTransactionPlanV1 {
-        let target = alias_renewal_request_fixture(client).renewal.target;
-        let operation = ConfigureAliasAutoRenew::new(target, 7, None);
-        AliasLifecycleTransactionPlanV1::new(AliasLifecycleTransactionPlanBodyV1 {
-            version: AliasLifecycleTransactionPlanBodyV1::VERSION,
-            authority: client.account.clone(),
-            chain_id: client.chain.clone(),
-            anchor: AliasPlanAnchorV1 {
-                block_height: 2,
-                block_hash: Hash::new(b"alias-auto-renew-noop-anchor"),
-            },
-            operation: AliasLifecycleOperationV1::ConfigureAutoRenew(operation),
-            disposition: AliasLifecyclePlanDispositionV1::NoOp,
-            instruction: None,
-            quote: None,
-            totals_by_asset: Vec::new(),
-            warnings: Vec::new(),
-            blockers: Vec::new(),
-            valid_until_ms: u64::MAX,
-        })
-    }
-
-    fn lifecycle_status_fixture(enabled: bool) -> LaneLifecycleStatusV1 {
-        let catalog = LaneCatalog::default();
-        let incarnations = std::collections::BTreeMap::from([(
-            LaneId::SINGLE,
-            Hash::new(b"client-http-lifecycle-incarnation"),
-        )]);
-        LaneLifecycleStatusV1::new(enabled, &catalog, &incarnations)
-            .expect("valid lifecycle status")
-    }
-
-    struct FailingClientRng;
-
-    #[derive(Debug)]
-    struct FailingClientRngError;
-
-    impl std::fmt::Display for FailingClientRngError {
-        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("failing client RNG")
-        }
-    }
-
-    impl rand::rand_core::TryRngCore for FailingClientRng {
-        type Error = FailingClientRngError;
-
-        fn try_next_u32(&mut self) -> std::result::Result<u32, Self::Error> {
-            Err(FailingClientRngError)
-        }
-
-        fn try_next_u64(&mut self) -> std::result::Result<u64, Self::Error> {
-            Err(FailingClientRngError)
-        }
-
-        fn try_fill_bytes(&mut self, _dst: &mut [u8]) -> std::result::Result<(), Self::Error> {
-            Err(FailingClientRngError)
-        }
-    }
-
-    impl rand::rand_core::TryCryptoRng for FailingClientRng {}
-
-    fn assert_canonical_account_signed_request(client: &Client, snapshot: &RequestSnapshot) {
-        let headers: HashMap<_, _> = snapshot.headers.iter().cloned().collect();
-        for header in [
-            HEADER_ACCOUNT,
-            HEADER_SIGNATURE,
-            HEADER_TIMESTAMP_MS,
-            HEADER_NONCE,
-        ] {
-            assert_eq!(
-                snapshot
-                    .headers
-                    .iter()
-                    .filter(|(name, _)| name == header)
-                    .count(),
-                1,
-                "canonical authentication header {header} must be sent exactly once",
-            );
-        }
-        assert_eq!(
-            headers.get(HEADER_ACCOUNT),
-            Some(&client.account.to_string()),
-            "request signer must be the configured client account",
-        );
-        let timestamp_ms = headers
-            .get(HEADER_TIMESTAMP_MS)
-            .expect("timestamp header")
-            .parse::<u64>()
-            .expect("timestamp header should parse");
-        let nonce = headers.get(HEADER_NONCE).expect("nonce header");
-        assert!(!nonce.is_empty(), "nonce must not be empty");
-        let signature_bytes = base64::engine::general_purpose::STANDARD
-            .decode(
-                headers
-                    .get(HEADER_SIGNATURE)
-                    .expect("signature header")
-                    .as_bytes(),
-            )
-            .expect("signature header should decode");
-        let signature = Signature::try_from_bytes(&signature_bytes)
-            .expect("account signature header must pass checked admission");
-        let signed_message = Client::operator_request_message(
-            &snapshot.method,
-            &snapshot.url,
-            &snapshot.body,
-            timestamp_ms,
-            nonce,
-        );
-        signature
-            .verify(client.key_pair.public_key(), &signed_message)
-            .expect("signature must cover the exact method, path, query, and body");
-    }
-
-    fn assert_canonical_account_signed_json_request(client: &Client, snapshot: &RequestSnapshot) {
-        assert_canonical_account_signed_request(client, snapshot);
-        let headers: HashMap<_, _> = snapshot.headers.iter().cloned().collect();
-        assert_eq!(
-            headers.get("content-type"),
-            Some(&APPLICATION_JSON.to_owned()),
-        );
-    }
-
-    fn assert_unsigned_json_request(snapshot: &RequestSnapshot) {
-        let headers: HashMap<_, _> = snapshot.headers.iter().cloned().collect();
-        for header in [
-            HEADER_ACCOUNT,
-            HEADER_SIGNATURE,
-            HEADER_TIMESTAMP_MS,
-            HEADER_NONCE,
-        ] {
-            assert!(
-                !headers.contains_key(header),
-                "unsigned request must not send canonical authentication header {header}",
-            );
-        }
-        assert_eq!(
-            headers.get("content-type"),
-            Some(&APPLICATION_JSON.to_owned()),
-        );
-    }
-
-    fn client_with_static_canonical_auth_headers() -> Client {
-        let mut client = client_with_base_url(base_url());
-        for header in [
-            HEADER_ACCOUNT,
-            HEADER_SIGNATURE,
-            HEADER_TIMESTAMP_MS,
-            HEADER_NONCE,
-        ] {
-            client
-                .headers
-                .insert(header.to_owned(), "untrusted-static-value".to_owned());
-        }
-        client
-    }
-
-    #[test]
-    fn signed_request_nonce_reports_rng_failure() {
-        let mut rng = FailingClientRng;
-
-        let error =
-            Client::signed_request_nonce_with_rng(&mut rng).expect_err("RNG failure must report");
-
-        let message = error.to_string();
-        assert!(message.contains("signed request nonce OS RNG failed"));
-        assert!(message.contains("failing client RNG"));
-    }
-
-    #[test]
-    fn account_alias_resolve_unsigned_omits_canonical_account_headers() {
-        let client = client_with_static_canonical_auth_headers();
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let alias = "bright-brook-5859@ubl.sbp"
-            .parse::<AccountAliasName>()
-            .expect("canonical alias");
-        let response = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&AccountAliasResolutionWireV1 {
-                alias: alias.to_string(),
-                account_id: TEST_WORKER_I105.to_owned(),
-                index: Some(7),
-                source: Some("active_sns".to_owned()),
-            })
-            .expect("encode alias resolution"),
-        );
-
-        let resolved = with_mock_http(respond_with(&store, response), || {
-            client
-                .resolve_account_alias_unsigned(&alias)
-                .expect("unsigned alias resolve request")
-                .expect("alias exists")
-        });
-        assert_eq!(resolved.alias(), &alias);
-        assert_eq!(resolved.index(), Some(AliasIndex(7)));
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.path(), "/v1/aliases/resolve");
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode alias resolve body");
-        assert_eq!(
-            body,
-            norito::json!({ "alias": "bright-brook-5859@ubl.sbp" }),
-        );
-        assert_unsigned_json_request(snapshot);
-    }
-
-    #[test]
-    fn account_alias_resolve_authenticated_sends_canonical_account_headers() {
-        let client = client_with_static_canonical_auth_headers();
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let alias = "bright-brook-5859@ubl.sbp"
-            .parse::<AccountAliasName>()
-            .expect("canonical alias");
-        let response = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&AccountAliasResolutionWireV1 {
-                alias: alias.to_string(),
-                account_id: TEST_WORKER_I105.to_owned(),
-                index: None,
-                source: Some("active_sns".to_owned()),
-            })
-            .expect("encode alias resolution"),
-        );
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .resolve_account_alias_authenticated(&alias)
-                .expect("signed alias resolve request")
-                .expect("alias exists");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.path(), "/v1/aliases/resolve");
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode alias resolve body");
-        assert_eq!(
-            body,
-            norito::json!({ "alias": "bright-brook-5859@ubl.sbp" }),
-        );
-        assert_canonical_account_signed_json_request(&client, snapshot);
-    }
-
-    #[test]
-    fn account_alias_resolve_index_unsigned_omits_canonical_account_headers() {
-        let client = client_with_static_canonical_auth_headers();
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&AccountAliasIndexResolutionWireV1 {
-                index: 42,
-                alias: "bright-brook-5859@ubl.sbp".to_owned(),
-                account_id: TEST_WORKER_I105.to_owned(),
-                source: Some("active_sns".to_owned()),
-            })
-            .expect("encode alias-index resolution"),
-        );
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .resolve_account_alias_index_unsigned(AliasIndex(42))
-                .expect("unsigned alias-index resolve request")
-                .expect("index exists");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.path(), "/v1/aliases/resolve-index");
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode alias-index resolve body");
-        assert_eq!(body, norito::json!({ "index": 42_u64 }));
-        assert_unsigned_json_request(snapshot);
-    }
-
-    #[test]
-    fn account_alias_resolve_index_authenticated_sends_canonical_account_headers() {
-        let client = client_with_static_canonical_auth_headers();
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&AccountAliasIndexResolutionWireV1 {
-                index: 42,
-                alias: "bright-brook-5859@ubl.sbp".to_owned(),
-                account_id: TEST_WORKER_I105.to_owned(),
-                source: Some("active_sns".to_owned()),
-            })
-            .expect("encode alias-index resolution"),
-        );
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .resolve_account_alias_index_authenticated(AliasIndex(42))
-                .expect("signed alias-index resolve request")
-                .expect("index exists");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.path(), "/v1/aliases/resolve-index");
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode alias-index resolve body");
-        assert_eq!(body, norito::json!({ "index": 42_u64 }));
-        assert_canonical_account_signed_json_request(&client, snapshot);
-    }
-
-    #[test]
-    fn account_alias_by_account_unsigned_omits_canonical_account_headers() {
-        let client = client_with_static_canonical_auth_headers();
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let account_id = parse_canonical_i105_account_id(TEST_WORKER_I105, "fixture account")
-            .expect("canonical fixture account");
-        let request =
-            AccountAliasesByAccountRequestV1::try_new(&account_id, Some("sbp"), Some("ubl"))
-                .expect("canonical by-account request");
-        let response = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&AccountAliasesByAccountWireV1 {
-                account_id: TEST_WORKER_I105.to_owned(),
-                total: 1,
-                items: vec![AccountAliasListItemWireV1 {
-                    alias: "bright-brook-5859@ubl.sbp".to_owned(),
-                    dataspace: "sbp".to_owned(),
-                    domain: Some("ubl".to_owned()),
-                    is_primary: true,
-                }],
-                source: Some("on_chain".to_owned()),
-            })
-            .expect("encode aliases-by-account response"),
-        );
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .list_account_aliases_unsigned(&request)
-                .expect("unsigned alias-by-account request")
-                .expect("account aliases exist");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.path(), "/v1/aliases/by-account");
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode alias-by-account body");
-        assert_eq!(
-            body,
-            norito::json!({
-                "account_id": TEST_WORKER_I105,
-                "dataspace": "sbp",
-                "domain": "ubl",
-            }),
-        );
-        assert_unsigned_json_request(snapshot);
-    }
-
-    #[test]
-    fn account_alias_by_account_authenticated_sends_canonical_account_headers() {
-        let client = client_with_static_canonical_auth_headers();
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let account_id = parse_canonical_i105_account_id(TEST_WORKER_I105, "fixture account")
-            .expect("canonical fixture account");
-        let request =
-            AccountAliasesByAccountRequestV1::try_new(&account_id, Some("sbp"), Some("ubl"))
-                .expect("canonical by-account request");
-        let response = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&AccountAliasesByAccountWireV1 {
-                account_id: TEST_WORKER_I105.to_owned(),
-                total: 1,
-                items: vec![AccountAliasListItemWireV1 {
-                    alias: "bright-brook-5859@ubl.sbp".to_owned(),
-                    dataspace: "sbp".to_owned(),
-                    domain: Some("ubl".to_owned()),
-                    is_primary: true,
-                }],
-                source: Some("on_chain".to_owned()),
-            })
-            .expect("encode aliases-by-account response"),
-        );
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .list_account_aliases_authenticated(&request)
-                .expect("signed alias-by-account request")
-                .expect("account aliases exist");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.path(), "/v1/aliases/by-account");
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode alias-by-account body");
-        assert_eq!(
-            body,
-            norito::json!({
-                "account_id": TEST_WORKER_I105,
-                "dataspace": "sbp",
-                "domain": "ubl",
-            }),
-        );
-        assert_canonical_account_signed_json_request(&client, snapshot);
-    }
-
-    #[test]
-    fn typed_account_alias_reads_map_not_found_to_none() {
-        let alias = "merchant@banka.paynet"
-            .parse::<AccountAliasName>()
-            .expect("canonical alias");
-        assert!(
-            decode_account_alias_resolution(&empty_response(StatusCode::NOT_FOUND), &alias)
-                .expect("404 is a typed miss")
-                .is_none()
-        );
-        assert!(
-            decode_account_alias_index_resolution(
-                &empty_response(StatusCode::NOT_FOUND),
-                AliasIndex(9),
-            )
-            .expect("404 is a typed index miss")
-            .is_none()
-        );
-        let account = parse_canonical_i105_account_id(TEST_WORKER_I105, "fixture account")
-            .expect("canonical fixture account");
-        let request = AccountAliasesByAccountRequestV1::try_new(&account, None, None)
-            .expect("unfiltered request");
-        assert!(
-            decode_account_aliases_by_account(&empty_response(StatusCode::NOT_FOUND), &request)
-                .expect("404 is a typed list miss")
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn typed_account_alias_models_normalize_requests_and_serialize_canonical_responses() {
-        let account = parse_canonical_i105_account_id(TEST_WORKER_I105, "fixture account")
-            .expect("canonical fixture account");
-        let request =
-            AccountAliasesByAccountRequestV1::try_new(&account, Some("PayNet"), Some("Banka"))
-                .expect("scope labels normalize deterministically");
-        assert_eq!(request.dataspace().map(AsRef::as_ref), Some("paynet"));
-        assert_eq!(request.domain().map(AsRef::as_ref), Some("banka"));
-        assert!(AccountAliasesByAccountRequestV1::try_new(&account, None, Some("banka")).is_err());
-
-        let response = AccountAliasResolutionV1::try_new(
-            "merchant@banka.paynet"
-                .parse::<AccountAliasName>()
-                .expect("canonical alias"),
-            account,
-            Some(AliasIndex(17)),
-            Some("active_sns".to_owned()),
-        )
-        .expect("canonical response");
-        let json: JsonValue = norito::json::from_str(
-            &norito::json::to_json(&response).expect("serialize typed response"),
-        )
-        .expect("decode response JSON");
-        assert_eq!(json["alias"].as_str(), Some("merchant@banka.paynet"));
-        let expected_account = response.account_id().to_string();
-        assert_eq!(json["account_id"].as_str(), Some(expected_account.as_str()));
-        assert_eq!(json["index"].as_u64(), Some(17));
-        assert_eq!(json["source"].as_str(), Some("active_sns"));
-        assert!(
-            AccountAliasResolutionV1::try_new(
-                response.alias().clone(),
-                response.account_id().clone(),
-                None,
-                Some("Active SNS".to_owned()),
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn typed_account_alias_reads_reject_substituted_response_selectors() {
-        let alias = "merchant@banka.paynet"
-            .parse::<AccountAliasName>()
-            .expect("canonical alias");
-        let substituted_alias = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&AccountAliasResolutionWireV1 {
-                alias: "other@banka.paynet".to_owned(),
-                account_id: TEST_WORKER_I105.to_owned(),
-                index: None,
-                source: Some("on_chain".to_owned()),
-            })
-            .expect("encode substituted alias response"),
-        );
-        assert!(
-            decode_account_alias_resolution(&substituted_alias, &alias)
-                .expect_err("substituted alias selector must fail")
-                .to_string()
-                .contains("selector")
-        );
-
-        let substituted_index = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&AccountAliasIndexResolutionWireV1 {
-                index: 10,
-                alias: alias.to_string(),
-                account_id: TEST_WORKER_I105.to_owned(),
-                source: Some("on_chain".to_owned()),
-            })
-            .expect("encode substituted index response"),
-        );
-        assert!(
-            decode_account_alias_index_resolution(&substituted_index, AliasIndex(9))
-                .expect_err("substituted index selector must fail")
-                .to_string()
-                .contains("selector")
-        );
-
-        let requested_account =
-            parse_canonical_i105_account_id(TEST_WORKER_I105, "fixture account")
-                .expect("canonical fixture account");
-        let request = AccountAliasesByAccountRequestV1::try_new(
-            &requested_account,
-            Some("paynet"),
-            Some("banka"),
-        )
-        .expect("filtered request");
-        let substituted_account = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&AccountAliasesByAccountWireV1 {
-                account_id: TEST_AUDITOR_I105.to_owned(),
-                total: 0,
-                items: Vec::new(),
-                source: Some("on_chain".to_owned()),
-            })
-            .expect("encode substituted account response"),
-        );
-        assert!(
-            decode_account_aliases_by_account(&substituted_account, &request)
-                .expect_err("substituted account selector must fail")
-                .to_string()
-                .contains("selector")
-        );
-    }
-
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the test keeps the complete fail-closed canonicality and cross-field consistency payload matrix together"
-    )]
-    fn typed_account_alias_reads_reject_noncanonical_or_inconsistent_payloads() {
-        let alias = "merchant@banka.paynet"
-            .parse::<AccountAliasName>()
-            .expect("canonical alias");
-        let noncanonical_alias = json_response(
-            StatusCode::OK,
-            &format!(
-                r#"{{"alias":"Merchant@Banka.Paynet","account_id":"{TEST_WORKER_I105}","source":"on_chain"}}"#
-            ),
-        );
-        assert!(
-            decode_account_alias_resolution(&noncanonical_alias, &alias)
-                .expect_err("non-canonical response alias must fail")
-                .to_string()
-                .contains("canonical")
-        );
-
-        let account = parse_canonical_i105_account_id(TEST_WORKER_I105, "fixture account")
-            .expect("canonical fixture account");
-        let request =
-            AccountAliasesByAccountRequestV1::try_new(&account, Some("paynet"), Some("banka"))
-                .expect("filtered request");
-        let inconsistent_scope = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&AccountAliasesByAccountWireV1 {
-                account_id: TEST_WORKER_I105.to_owned(),
-                total: 1,
-                items: vec![AccountAliasListItemWireV1 {
-                    alias: alias.to_string(),
-                    dataspace: "other".to_owned(),
-                    domain: Some("banka".to_owned()),
-                    is_primary: true,
-                }],
-                source: Some("on_chain".to_owned()),
-            })
-            .expect("encode inconsistent list response"),
-        );
-        assert!(
-            decode_account_aliases_by_account(&inconsistent_scope, &request)
-                .expect_err("redundant scope substitution must fail")
-                .to_string()
-                .contains("scope fields")
-        );
-
-        let unsorted = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&AccountAliasesByAccountWireV1 {
-                account_id: TEST_WORKER_I105.to_owned(),
-                total: 2,
-                items: vec![
-                    AccountAliasListItemWireV1 {
-                        alias: "zulu@banka.paynet".to_owned(),
-                        dataspace: "paynet".to_owned(),
-                        domain: Some("banka".to_owned()),
-                        is_primary: false,
-                    },
-                    AccountAliasListItemWireV1 {
-                        alias: "alpha@banka.paynet".to_owned(),
-                        dataspace: "paynet".to_owned(),
-                        domain: Some("banka".to_owned()),
-                        is_primary: true,
-                    },
-                ],
-                source: Some("on_chain".to_owned()),
-            })
-            .expect("encode unsorted list response"),
-        );
-        assert!(
-            decode_account_aliases_by_account(&unsorted, &request)
-                .expect_err("non-deterministic response ordering must fail")
-                .to_string()
-                .contains("strict canonical alias order")
-        );
-
-        let wrong_total = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&AccountAliasesByAccountWireV1 {
-                account_id: TEST_WORKER_I105.to_owned(),
-                total: 2,
-                items: vec![AccountAliasListItemWireV1 {
-                    alias: alias.to_string(),
-                    dataspace: "paynet".to_owned(),
-                    domain: Some("banka".to_owned()),
-                    is_primary: true,
-                }],
-                source: Some("on_chain".to_owned()),
-            })
-            .expect("encode wrong-total list response"),
-        );
-        assert!(
-            decode_account_aliases_by_account(&wrong_total, &request)
-                .expect_err("response total must equal the filtered item count")
-                .to_string()
-                .contains("total")
-        );
-
-        let unknown_field = json_response(
-            StatusCode::OK,
-            &format!(
-                r#"{{"alias":"{alias}","account_id":"{TEST_WORKER_I105}","source":"on_chain","legacy":true}}"#
-            ),
-        );
-        assert!(
-            decode_account_alias_resolution(&unknown_field, &alias)
-                .expect_err("unknown response fields must fail")
-                .to_string()
-                .contains("decode account-alias")
-        );
-    }
-
-    #[test]
-    fn alias_setup_plan_sends_canonical_account_signed_request() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let request = AliasSetupPlanRequestV1::new(Vec::new());
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .post_alias_setup_plan(&request)
-                .expect("signed alias setup planning request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.path(), "/v1/aliases/setup/plan");
-        let decoded: AliasSetupPlanRequestV1 =
-            norito::json::from_slice(&snapshot.body).expect("decode alias setup request");
-        assert_eq!(decoded, request);
-        assert_canonical_account_signed_json_request(&client, snapshot);
-    }
-
-    #[test]
-    fn alias_setup_plan_response_is_bound_to_complete_signed_request() {
-        let client = client_with_base_url(base_url());
-        let plan = alias_setup_plan_fixture(&client);
-        let instruction = iroha_data_model::isi::decode_instruction_from_pair(
-            &plan.body.instructions[0].wire_id,
-            &plan.body.instructions[0].framed_payload,
-        )
-        .expect("decode fixture frame");
-        let request = AliasSetupPlanRequestV1::new(vec![
-            instruction
-                .as_any()
-                .downcast_ref::<EnsureAlias>()
-                .expect("ensure fixture")
-                .clone(),
-        ]);
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response_body = norito::json::to_json(&plan).expect("encode plan response");
-        let response = json_response(StatusCode::OK, &response_body);
-
-        let actual = with_mock_http(respond_with(&store, response), || {
-            client
-                .plan_alias_setup(&request)
-                .expect("verified typed alias setup plan")
-        });
-
-        assert_eq!(actual, plan);
-    }
-
-    #[test]
-    fn alias_setup_plan_verification_preserves_exact_registry_frames() {
-        let client = client_with_base_url(base_url());
-        let plan = alias_setup_plan_fixture(&client);
-
-        let instructions = client
-            .verify_alias_setup_plan(&plan)
-            .expect("valid alias setup plan");
-        assert_eq!(instructions.len(), 1);
-        assert!(
-            instructions[0]
-                .as_any()
-                .downcast_ref::<EnsureAlias>()
-                .is_some()
-        );
-        let ensure = instructions[0]
-            .as_any()
-            .downcast_ref::<EnsureAlias>()
-            .expect("ensure instruction")
-            .clone();
-        let request = AliasSetupPlanRequestV1::new(vec![ensure]);
-        client
-            .verify_alias_setup_plan_for_request(&request, &plan)
-            .expect("plan exactly matches signed request");
-        let mut changed_request = request;
-        changed_request.intents[0].acquisition.term_years = 2;
-        let error = client
-            .verify_alias_setup_plan_for_request(&changed_request, &plan)
-            .expect_err("changed acquisition terms must fail");
-        assert!(error.to_string().contains("signed planning request"));
-
-        let payload = client
-            .try_build_transaction_payload_from_items(
-                instructions,
-                FeePaymentIntent::authority(Vec::new(), None),
-                Metadata::default(),
-            )
-            .expect("build one normal alias setup transaction payload");
-        let Executable::Instructions(payload_instructions) = payload.instructions else {
-            panic!("alias setup apply must use an ordinary instruction transaction");
-        };
-        assert_eq!(payload_instructions.len(), 1);
-        assert_eq!(payload.authority, client.account);
-        assert_eq!(payload.chain, client.chain);
-
-        let mut no_op_body = plan.body.clone();
-        no_op_body.resources[0].disposition = AliasPlanDispositionV1::NoOp;
-        no_op_body.resources[0].quote = None;
-        no_op_body.totals_by_asset.clear();
-        no_op_body.valid_until_ms = u64::MAX - 3;
-        let no_op_plan = AliasTransactionPlanV1::new(no_op_body);
-        client
-            .verify_alias_setup_plan(&no_op_plan)
-            .expect("finite planner deadline is valid without an acquisition quote");
-
-        let mut hash_tampered = plan.clone();
-        hash_tampered.body.valid_until_ms -= 1;
-        let error = client
-            .verify_alias_setup_plan(&hash_tampered)
-            .expect_err("tampered plan hash must fail");
-        assert!(error.to_string().contains("plan hash"));
-
-        let mut frame_tampered_body = plan.body;
-        frame_tampered_body.instructions[0].framed_payload.push(0);
-        let frame_tampered = AliasTransactionPlanV1::new(frame_tampered_body);
-        let error = client
-            .verify_alias_setup_plan(&frame_tampered)
-            .expect_err("non-canonical frame must fail");
-        assert!(
-            error.to_string().contains("frame")
-                || error.to_string().contains("decode alias setup instruction")
-        );
-    }
-
-    #[test]
-    fn alias_lifecycle_planners_send_canonical_account_signed_requests() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let renewal = alias_renewal_request_fixture(&client);
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .post_alias_lease_renew_plan(&renewal)
-                .expect("signed alias renewal planning request");
-        });
-        {
-            let snapshots = store.lock().expect("snapshot store");
-            let snapshot = snapshots.first().expect("snapshot");
-            assert_eq!(snapshot.method, HttpMethod::POST);
-            assert_eq!(snapshot.url.path(), "/v1/aliases/lease/renew/plan");
-            let decoded: AliasLeaseRenewPlanRequestV1 =
-                norito::json::from_slice(&snapshot.body).expect("decode renewal request");
-            assert_eq!(decoded, renewal);
-            assert_canonical_account_signed_json_request(&client, snapshot);
-        }
-
-        store.lock().expect("snapshot store").clear();
-        let auto_request = AliasAutoRenewPlanRequestV1::new(ConfigureAliasAutoRenew::new(
-            renewal.renewal.target,
-            0,
-            None,
-        ));
-        let response = json_response(StatusCode::OK, "{}");
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .post_alias_auto_renew_plan(&auto_request)
-                .expect("signed alias auto-renew planning request");
-        });
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.path(), "/v1/aliases/auto-renew/plan");
-        let decoded: AliasAutoRenewPlanRequestV1 =
-            norito::json::from_slice(&snapshot.body).expect("decode auto-renew request");
-        assert_eq!(decoded, auto_request);
-        assert_canonical_account_signed_json_request(&client, snapshot);
-    }
-
-    #[test]
-    fn alias_lifecycle_plan_verification_binds_exact_operation_quote_and_frame() {
-        let client = client_with_base_url(base_url());
-        let request = alias_renewal_request_fixture(&client);
-        let plan = alias_renewal_plan_fixture(&client);
-        let instruction = client
-            .verify_alias_renewal_plan_for_request(&request, &plan)
-            .expect("verify exact renewal plan");
-        assert!(
-            instruction
-                .as_any()
-                .downcast_ref::<RenewAliasLease>()
-                .is_some()
-        );
-
-        let mut quote_tampered_body = plan.body.clone();
-        quote_tampered_body
-            .quote
-            .as_mut()
-            .expect("renewal quote")
-            .exact_amount = 6_u64.into();
-        let quote_tampered = AliasLifecycleTransactionPlanV1::new(quote_tampered_body);
-        let error = client
-            .verify_alias_lifecycle_plan(&quote_tampered)
-            .expect_err("quote/total mismatch must fail");
-        assert!(error.to_string().contains("total"));
-
-        let mut frame_tampered_body = plan.body;
-        frame_tampered_body
-            .instruction
-            .as_mut()
-            .expect("renewal frame")
-            .framed_payload
-            .push(0);
-        let frame_tampered = AliasLifecycleTransactionPlanV1::new(frame_tampered_body);
-        let error = client
-            .verify_alias_lifecycle_plan(&frame_tampered)
-            .expect_err("non-canonical lifecycle frame must fail");
-        assert!(
-            error.to_string().contains("frame")
-                || error
-                    .to_string()
-                    .contains("decode alias lifecycle instruction")
-        );
-
-        let no_op = alias_auto_renew_noop_fixture(&client);
-        assert!(
-            client
-                .verify_alias_lifecycle_plan(&no_op)
-                .expect("verify exact auto-renew no-op")
-                .is_none()
-        );
-        let mut invalid_noop_body = no_op.body;
-        invalid_noop_body.instruction = Some(AliasFramedInstructionV1 {
-            wire_id: ConfigureAliasAutoRenew::WIRE_ID.to_owned(),
-            framed_payload: Vec::new(),
-        });
-        let invalid_noop = AliasLifecycleTransactionPlanV1::new(invalid_noop_body);
-        assert!(client.verify_alias_lifecycle_plan(&invalid_noop).is_err());
-    }
-
-    #[test]
-    fn onboarding_readiness_uses_dedicated_header_and_decodes_shared_report() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let token = "T".repeat(32);
-        let report = iroha_data_model::alias_setup::AliasSetupReportV1::new(
-            iroha_data_model::alias_setup::AliasSetupStatusV1::Ready,
-            Vec::new(),
-        );
-        let response_body = norito::json::to_json(&report).expect("encode readiness report");
-        let response = json_response(StatusCode::OK, &response_body);
-
-        let actual = with_mock_http(respond_with(&store, response), || {
-            client
-                .get_account_onboarding_readiness(&token)
-                .expect("fetch onboarding readiness")
-        });
-        assert_eq!(actual, report);
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(snapshot.url.path(), "/v1/accounts/onboarding/readiness");
-        let headers: HashMap<_, _> = snapshot.headers.iter().cloned().collect();
-        assert_eq!(headers.get("x-iroha-onboarding-token"), Some(&token));
-        assert!(snapshot.body.is_empty());
-    }
-
-    #[test]
-    fn sponsored_onboarding_plan_is_token_header_only_and_verified() {
-        let client = client_with_base_url(base_url());
-        let (request, receipt) = account_onboarding_plan_fixture(&client);
-        let token = "P".repeat(32);
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response_body = norito::json::to_json(&receipt).expect("encode onboarding receipt");
-        let response = json_response(StatusCode::OK, &response_body);
-
-        let actual = with_mock_http(respond_with(&store, response), || {
-            client
-                .plan_account_onboarding(&request, &token)
-                .expect("plan sponsored onboarding")
-        });
-        assert_eq!(actual, receipt);
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.path(), "/v1/accounts/onboard/plan");
-        let headers: HashMap<_, _> = snapshot.headers.iter().cloned().collect();
-        assert_eq!(headers.get("x-iroha-onboarding-token"), Some(&token));
-        assert!(!String::from_utf8_lossy(&snapshot.body).contains(&token));
-        let decoded: AccountOnboardingPlanRequestV1 =
-            norito::json::from_slice(&snapshot.body).expect("typed planning request");
-        assert_eq!(decoded, request);
-    }
-
-    #[test]
-    fn sponsored_onboarding_apply_forwards_exact_receipt_without_secret_body_fields() {
-        let client = client_with_base_url(base_url());
-        let (_, receipt) = account_onboarding_plan_fixture(&client);
-        let token = "A".repeat(32);
-        let expected = AccountOnboardingResponseV1 {
-            account_id: receipt.body.request.account_id.clone(),
-            alias: receipt.body.request.alias.clone(),
-            tx_hash_hex: Some("ab".repeat(32)),
-            status: AccountOnboardingStatusV1::Queued,
-            disposition: AliasPlanDispositionV1::Create,
-        };
-        let response_body = norito::json::to_json(&AccountOnboardingResponseWireV1 {
-            account_id: expected.account_id.clone(),
-            alias: expected.alias.clone(),
-            tx_hash_hex: expected.tx_hash_hex.clone(),
-            status: "Queued".to_owned(),
-            disposition: expected.disposition,
-        })
-        .expect("encode onboarding result");
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::ACCEPTED, &response_body);
-
-        let actual = with_mock_http(respond_with(&store, response), || {
-            client
-                .apply_account_onboarding(&receipt, &token)
-                .expect("apply sponsored onboarding receipt")
-        });
-        assert_eq!(actual, expected);
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.path(), "/v1/accounts/onboard");
-        let headers: HashMap<_, _> = snapshot.headers.iter().cloned().collect();
-        assert_eq!(headers.get("x-iroha-onboarding-token"), Some(&token));
-        assert!(!String::from_utf8_lossy(&snapshot.body).contains(&token));
-        let decoded: AccountOnboardingApplyRequestV1 =
-            norito::json::from_slice(&snapshot.body).expect("typed apply request");
-        assert_eq!(decoded.receipt, receipt);
-    }
-
-    #[test]
-    fn sponsored_onboarding_disposition_transitions_are_monotonic() {
-        use AliasPlanDispositionV1::{Conflict, Create, NoOp, Repair};
-
-        for live in [Create, Repair, NoOp] {
-            assert!(onboarding_disposition_transition_allowed(Create, live));
-        }
-        assert!(onboarding_disposition_transition_allowed(Repair, Repair));
-        assert!(onboarding_disposition_transition_allowed(Repair, NoOp));
-        assert!(onboarding_disposition_transition_allowed(NoOp, NoOp));
-
-        for (planned, live) in [
-            (NoOp, Repair),
-            (NoOp, Create),
-            (Repair, Create),
-            (Conflict, NoOp),
-            (Create, Conflict),
-        ] {
-            assert!(!onboarding_disposition_transition_allowed(planned, live));
-        }
-    }
-
-    #[test]
-    fn sponsored_onboarding_apply_rejects_inconsistent_status_hash_or_disposition() {
-        let client = client_with_base_url(base_url());
-        let (_, receipt) = account_onboarding_plan_fixture(&client);
-        let token = "R".repeat(32);
-        let apply = |http_status, status: &str, disposition, tx_hash_hex: Option<String>| {
-            let body = norito::json::to_json(&AccountOnboardingResponseWireV1 {
-                account_id: receipt.body.request.account_id.clone(),
-                alias: receipt.body.request.alias.clone(),
-                tx_hash_hex,
-                status: status.to_owned(),
-                disposition,
-            })
-            .expect("encode onboarding response");
-            let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-            with_mock_http(
-                respond_with(&store, json_response(http_status, &body)),
-                || client.apply_account_onboarding(&receipt, &token),
-            )
-        };
-
-        let ancillary_repair = apply(
-            StatusCode::ACCEPTED,
-            "Repaired",
-            AliasPlanDispositionV1::NoOp,
-            Some("cd".repeat(32)),
-        )
-        .expect("create plan may become an ancillary-only repair");
-        assert_eq!(ancillary_repair.status, AccountOnboardingStatusV1::Repaired);
-
-        let error = apply(
-            StatusCode::ACCEPTED,
-            "Queued",
-            AliasPlanDispositionV1::Repair,
-            Some("ab".repeat(32)),
-        )
-        .expect_err("Queued must report create");
-        assert!(error.to_string().contains("queued account onboarding"));
-
-        let error = apply(
-            StatusCode::ACCEPTED,
-            "Repaired",
-            AliasPlanDispositionV1::Conflict,
-            Some("ab".repeat(32)),
-        )
-        .expect_err("conflict must never be accepted");
-        assert!(error.to_string().contains("allowed transition"));
-
-        let error = apply(
-            StatusCode::ACCEPTED,
-            "Queued",
-            AliasPlanDispositionV1::Create,
-            Some("AB".repeat(32)),
-        )
-        .expect_err("non-canonical transaction hashes must fail");
-        assert!(error.to_string().contains("tx_hash_hex"));
-
-        let error = apply(
-            StatusCode::OK,
-            "Unchanged",
-            AliasPlanDispositionV1::NoOp,
-            Some("ab".repeat(32)),
-        )
-        .expect_err("unchanged responses must omit a transaction hash");
-        assert!(error.to_string().contains("unchanged account onboarding"));
-    }
-
-    #[test]
-    fn sponsored_onboarding_rejects_short_tokens_and_tampered_receipts_before_http() {
-        let client = client_with_base_url(base_url());
-        let (request, mut receipt) = account_onboarding_plan_fixture(&client);
-        assert!(
-            client
-                .post_account_onboarding_plan(&request, "short")
-                .expect_err("short token rejected")
-                .to_string()
-                .contains("32 through 256")
-        );
-        receipt.body.request.alias = "substituted@paynet".to_owned();
-        assert!(
-            client
-                .post_account_onboarding_apply(&receipt, &"T".repeat(32))
-                .expect_err("tampered receipt rejected")
-                .to_string()
-                .contains("hash or authority signature")
-        );
-    }
-
-    #[test]
-    fn sponsored_onboarding_rejects_unbounded_or_misdirected_owner_follow_up() {
-        fn resign(receipt: &mut AccountOnboardingPlanReceiptV1) {
-            let signer = checked_random_keypair();
-            receipt.body.authority = AccountId::new(signer.public_key().clone());
-            receipt.plan_hash = receipt.body.canonical_hash();
-            receipt.signature =
-                Signature::try_new(signer.private_key(), receipt.plan_hash.as_ref())
-                    .expect("re-sign onboarding receipt fixture");
-        }
-
-        let client = client_with_base_url(base_url());
-        let (request, mut receipt) = account_onboarding_plan_fixture(&client);
-        let other_alias = ResolvedAccountAliasV1::new(
-            "other@banka.paynet"
-                .parse::<AccountAliasName>()
-                .expect("other alias literal"),
-            DataSpaceId::new(7),
-        );
-        let follow_up: InstructionBox =
-            ConfigureAliasAutoRenew::new(AliasTargetV1::AccountAlias(other_alias), 0, None).into();
-        let (wire_id, framed_payload) =
-            iroha_data_model::isi::framed_instruction_payload(&follow_up)
-                .expect("registered owner auto-renew instruction");
-        receipt.body.owner_auto_renew_instruction = Some(AliasFramedInstructionV1 {
-            wire_id: wire_id.to_owned(),
-            framed_payload,
-        });
-        resign(&mut receipt);
-        assert!(
-            decode_and_verify_account_onboarding_plan_for_request(&request, &receipt)
-                .expect_err("mismatched owner follow-up target must fail")
-                .to_string()
-                .contains("targets a different alias")
-        );
-
-        let (request, mut receipt) = account_onboarding_plan_fixture(&client);
-        receipt.body.valid_until_ms = u64::MAX;
-        receipt.body.quote_guard.valid_until_ms = u64::MAX;
-        resign(&mut receipt);
-        assert!(
-            decode_and_verify_account_onboarding_plan_for_request(&request, &receipt)
-                .expect_err("unbounded receipt deadline must fail")
-                .to_string()
-                .contains("finite, nonzero deadline")
-        );
-    }
-
-    #[test]
-    fn account_permissions_read_is_exact_and_canonically_signed() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, r#"{"items":[]}"#);
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .get_account_permissions_response(&client.account)
-                .expect("signed exact account-permissions read");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        let account_id = client.account.to_string();
-        let expected_url = join_torii_url_with_path_segments(
-            &base_url(),
-            "v1/accounts",
-            &[account_id.as_str(), "permissions"],
-        );
-        assert_eq!(snapshot.url.path(), expected_url.path());
-        assert_eq!(
-            snapshot
-                .url
-                .query_pairs()
-                .map(|(key, value)| (key.into_owned(), value.into_owned()))
-                .collect::<HashMap<_, _>>(),
-            HashMap::from([
-                ("limit".to_owned(), "500".to_owned()),
-                ("offset".to_owned(), "0".to_owned()),
-                ("count_mode".to_owned(), "exact".to_owned()),
-            ])
-        );
-        assert!(snapshot.body.is_empty());
-        assert_canonical_account_signed_request(&client, snapshot);
-    }
-
-    #[test]
-    fn account_permissions_page_is_exact_and_canonically_signed() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, r#"{"items":[]}"#);
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .get_account_permissions_page_response(&client.account, 17, 34)
-                .expect("signed exact account-permissions page read");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        let account_id = client.account.to_string();
-        let expected_url = join_torii_url_with_path_segments(
-            &base_url(),
-            "v1/accounts",
-            &[account_id.as_str(), "permissions"],
-        );
-        assert_eq!(snapshot.url.path(), expected_url.path());
-        assert_eq!(
-            snapshot
-                .url
-                .query_pairs()
-                .map(|(key, value)| (key.into_owned(), value.into_owned()))
-                .collect::<HashMap<_, _>>(),
-            HashMap::from([
-                ("limit".to_owned(), "17".to_owned()),
-                ("offset".to_owned(), "34".to_owned()),
-                ("count_mode".to_owned(), "exact".to_owned()),
-            ])
-        );
-        assert!(snapshot.body.is_empty());
-        assert_canonical_account_signed_request(&client, snapshot);
-    }
-
-    #[test]
-    fn fee_sponsor_program_by_id_is_exact_and_canonically_signed() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let program_id = FeeSponsorProgramId::new(
-            client.account.clone(),
-            "retail".parse().expect("canonical program name"),
-        );
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .post_fee_sponsor_program_by_id(&program_id)
-                .expect("signed exact fee-sponsor-program read");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.path(), "/v1/fee-sponsor-programs/by-id");
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode program selector body");
-        assert_eq!(
-            body,
-            norito::json!({
-                "program_id": (program_id.to_string()),
-            })
-        );
-        assert_canonical_account_signed_json_request(&client, snapshot);
-    }
-
-    #[test]
-    fn fee_quote_preserves_the_exact_unsigned_payload_and_is_canonically_signed() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let payload = client
-            .try_build_transaction_payload(
-                Vec::<InstructionBox>::new(),
-                FeePaymentIntent::authority(Vec::new(), None),
-                Metadata::default(),
-            )
-            .expect("build exact unsigned fee quote payload");
-        let signed = client
-            .try_sign_transaction_payload(payload.clone())
-            .expect("sign exact quoted payload");
-        assert_eq!(signed.payload(), &payload);
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .post_fee_quote_response(&payload)
-                .expect("signed exact fee quote request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.path(), "/v1/fees/quote");
-        let decoded: FeeQuoteRequest =
-            norito::json::from_slice(&snapshot.body).expect("decode fee quote body");
-        assert_eq!(decoded.payload, payload);
-        assert_canonical_account_signed_json_request(&client, snapshot);
-    }
-
-    #[test]
-    fn quote_to_sign_rejects_authority_substitution() {
-        let client = client_with_base_url(base_url());
-        let mut payload = client
-            .try_build_transaction_payload(
-                Vec::<InstructionBox>::new(),
-                FeePaymentIntent::authority(Vec::new(), None),
-                Metadata::default(),
-            )
-            .expect("build unsigned quote payload");
-        payload.authority = AccountId::new(checked_random_keypair().public_key().clone());
-
-        let error = client
-            .try_sign_transaction_payload(payload)
-            .expect_err("client must not normalize a quoted authority substitution");
-        assert!(
-            error
-                .to_string()
-                .contains("does not match the client signing key")
-        );
-    }
-
-    #[test]
-    fn applying_fee_quote_preserves_selected_payer_and_gas_bound() {
-        let client = client_with_base_url(base_url());
-        let mut payload = client
-            .try_build_transaction_payload(
-                Vec::<InstructionBox>::new(),
-                FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(10)),
-                Metadata::default(),
-            )
-            .expect("build unsigned quote payload");
-        let original = payload.clone();
-        let error = apply_fee_quote_intent(
-            &mut payload,
-            FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(11)),
-        )
-        .expect_err("quote must not change the signed gas bound");
-        assert!(error.to_string().contains("gas bound"));
-        assert_eq!(payload, original, "rejected quote must not mutate payload");
-
-        apply_fee_quote_intent(
-            &mut payload,
-            FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(10)),
-        )
-        .expect("same payer and gas bound may update charge maxima");
-    }
-
-    #[test]
-    fn contract_alias_resolve_sends_canonical_account_signed_request() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let alias: iroha_data_model::smart_contract::ContractAlias =
-            "router::universal".parse().expect("contract alias");
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .post_contract_alias_resolve(&alias)
-                .expect("signed contract alias resolve request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.path(), "/v1/contracts/aliases/resolve");
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode contract alias body");
-        assert_eq!(body, norito::json!({ "contract_alias": alias }));
-        assert_canonical_account_signed_json_request(&client, snapshot);
-    }
-
-    #[test]
-    fn contract_deployment_state_sends_one_canonical_account_signed_request() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let alias: iroha_data_model::smart_contract::ContractAlias =
-            "router::universal".parse().expect("contract alias");
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .post_contract_deployment_state(&alias)
-                .expect("signed contract deployment-state request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        assert_eq!(snapshots.len(), 1);
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.path(), "/v1/contracts/deployment-state");
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode deployment-state body");
-        assert_eq!(
-            body,
-            norito::json!({
-                "authority": (client.account.to_string()),
-                "contract_alias": alias,
-            })
-        );
-        assert_canonical_account_signed_json_request(&client, snapshot);
-    }
-
-    #[test]
-    fn governed_contract_read_sends_canonical_account_signed_request() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
-            iroha_data_model::account::address::chain_discriminant(),
-            &client.account,
-            0,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("contract address");
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .get_gov_contract_json(&contract_address)
-                .expect("signed governed contract read");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(
-            snapshot.url.path(),
-            format!("/v1/gov/contracts/{contract_address}")
-        );
-        assert!(snapshot.body.is_empty());
-        assert_canonical_account_signed_request(&client, snapshot);
-    }
-
-    #[test]
-    fn governed_contract_raw_read_preserves_bytes_for_strict_decoders() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let raw = br#"{"found":false,"found":true}"#;
-        let response = json_response(
-            StatusCode::OK,
-            std::str::from_utf8(raw).expect("fixture JSON"),
-        );
-        let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
-            iroha_data_model::account::address::chain_discriminant(),
-            &client.account,
-            1,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("contract address");
-
-        let response = with_mock_http(respond_with(&store, response), || {
-            client
-                .get_gov_contract_response(&contract_address)
-                .expect("signed raw governed contract read")
-        });
-
-        assert_eq!(response.body(), raw);
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_canonical_account_signed_request(&client, snapshot);
-    }
-
-    #[test]
-    fn contract_code_artifact_read_is_signed_canonical_bounded_and_hash_bound() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let code = b"first-release-contract-artifact";
-        let code_hash = hex::encode(iroha_crypto::Hash::new(code).as_ref());
-        let code_b64 = base64::engine::general_purpose::STANDARD.encode(code);
-        let response = json_response(StatusCode::OK, &format!(r#"{{"code_b64":"{code_b64}"}}"#));
-
-        let decoded = with_mock_http(respond_with(&store, response), || {
-            client
-                .get_contract_code_bytes(&code_hash)
-                .expect("signed exact contract artifact read")
-        });
-
-        assert_eq!(decoded, code);
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(
-            snapshot.url.path(),
-            format!("/v1/contracts/code-bytes/{code_hash}")
-        );
-        assert!(snapshot.body.is_empty());
-        assert_eq!(
-            snapshot.max_response_bytes,
-            CONTRACT_CODE_ARTIFACT_RESPONSE_MAX_BYTES
-        );
-        assert_canonical_account_signed_request(&client, snapshot);
-    }
-
-    #[test]
-    fn contract_code_artifact_read_rejects_nonexact_inputs_and_hostile_responses() {
-        let client = client_with_base_url(base_url());
-        let code = b"hash-bound-contract-artifact";
-        let code_hash = hex::encode(iroha_crypto::Hash::new(code).as_ref());
-        let code_b64 = base64::engine::general_purpose::STANDARD.encode(code);
-
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        with_mock_http(
-            respond_with(&store, json_response(StatusCode::OK, "{}")),
-            || {
-                for invalid in [
-                    format!("A{}", &code_hash[1..]),
-                    format!(" {code_hash}"),
-                    code_hash[..63].to_owned(),
-                ] {
-                    let _ = client
-                        .get_contract_code_bytes(&invalid)
-                        .expect_err("non-exact code hash must fail before I/O");
-                }
-            },
-        );
-        assert!(
-            store.lock().expect("snapshot store").is_empty(),
-            "invalid hashes must not issue HTTP requests"
-        );
-
-        for hostile in [
-            "{}".to_owned(),
-            r#"{"code_b64":"AA"}"#.to_owned(),
-            format!(r#"{{"code_b64":"{code_b64}","unexpected":true}}"#),
-            format!(r#"{{"code_b64":"{code_b64}","code_b64":"{code_b64}"}}"#),
-            format!(
-                r#"{{"code_b64":"{}"}}"#,
-                base64::engine::general_purpose::STANDARD.encode(b"different artifact")
-            ),
-        ] {
-            let response = json_response(StatusCode::OK, &hostile);
-            with_mock_http(
-                move |_| Ok(response.clone()),
-                || {
-                    let _ = client
-                        .get_contract_code_bytes(&code_hash)
-                        .expect_err("hostile artifact response must fail closed");
-                },
-            );
-        }
-    }
-
-    #[test]
-    fn multisig_reads_are_account_signed_for_concrete_selectors() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let account_id = AccountId::new(checked_random_keypair().public_key().clone());
-        let response = json_response(
-            StatusCode::OK,
-            &format!(
-                r#"{{"resolved_multisig_account_id":"{account_id}","proposals":[],"next_cursor":null}}"#
-            ),
-        );
-        let request = MultisigProposalsQueryRequest {
-            multisig_account_id: Some(account_id.clone()),
-            multisig_account_alias: None,
-            status: Vec::new(),
-            cursor: None,
-            limit: Some(10),
-        };
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .post_multisig_proposals_query(&request)
-                .expect("signed multisig read");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.path(), "/v1/multisig/proposals/query");
-        assert_canonical_account_signed_json_request(&client, snapshot);
-    }
-
-    #[test]
-    fn multisig_reads_reject_response_selector_confusion_and_extensions() {
-        let client = client_with_base_url(base_url());
-        let requested = AccountId::new(checked_random_keypair().public_key().clone());
-        let substituted = AccountId::new(checked_random_keypair().public_key().clone());
-        let request = MultisigProposalsQueryRequest {
-            multisig_account_id: Some(requested.clone()),
-            multisig_account_alias: None,
-            status: Vec::new(),
-            cursor: None,
-            limit: None,
-        };
-
-        for hostile in [
-            format!(
-                r#"{{"resolved_multisig_account_id":"{substituted}","proposals":[],"next_cursor":null}}"#
-            ),
-            format!(
-                r#"{{"resolved_multisig_account_id":"{requested}","proposals":[],"next_cursor":null,"unexpected":true}}"#
-            ),
-        ] {
-            let response = json_response(StatusCode::OK, &hostile);
-            with_mock_http(
-                move |_| Ok(response.clone()),
-                || {
-                    let _ = client
-                        .post_multisig_proposals_query(&request)
-                        .expect_err("confused or extended multisig response must fail closed");
-                },
-            );
-        }
-    }
-
-    #[test]
-    fn transaction_nonce_reports_rng_failure() {
-        let mut rng = FailingClientRng;
-
-        let error =
-            Client::transaction_nonce_with_rng(&mut rng).expect_err("RNG failure must report");
-
-        let message = error.to_string();
-        assert!(message.contains("transaction nonce OS RNG failed"));
-        assert!(message.contains("failing client RNG"));
-    }
-
-    #[test]
-    fn try_build_transaction_reports_nonce_rng_failure_when_enabled() {
-        let client = Client::new(Config {
-            transaction_add_nonce: true,
-            ..config_factory()
-        });
-        let mut rng = FailingClientRng;
-
-        let error = match client.try_build_transaction_with_rng(
-            Vec::<InstructionBox>::new(),
-            FeePaymentIntent::authority(Vec::new(), None),
-            Metadata::default(),
-            &mut rng,
-        ) {
-            Ok(transaction) => panic!(
-                "transaction nonce RNG unexpectedly succeeded with hash `{}`",
-                transaction.hash()
-            ),
-            Err(error) => error,
-        };
-        let message = error.to_string();
-
-        assert!(message.contains("transaction nonce OS RNG failed"));
-        assert!(message.contains("failing client RNG"));
-    }
-
-    #[test]
-    fn try_build_transaction_from_items_reports_nonce_rng_failure_when_enabled() {
-        let client = Client::new(Config {
-            transaction_add_nonce: true,
-            ..config_factory()
-        });
-        let mut rng = FailingClientRng;
-
-        let error = match client.try_build_transaction_from_items_with_rng(
-            Vec::<InstructionBox>::new(),
-            FeePaymentIntent::authority(Vec::new(), None),
-            Metadata::default(),
-            &mut rng,
-        ) {
-            Ok(transaction) => panic!(
-                "transaction item nonce RNG unexpectedly succeeded with hash `{}`",
-                transaction.hash()
-            ),
-            Err(error) => error,
-        };
-        let message = error.to_string();
-
-        assert!(message.contains("transaction nonce OS RNG failed"));
-        assert!(message.contains("failing client RNG"));
-    }
-
-    #[test]
-    fn try_build_transaction_skips_rng_when_nonce_disabled() {
-        let client = Client::new(Config {
-            transaction_add_nonce: false,
-            ..config_factory()
-        });
-        let mut rng = FailingClientRng;
-
-        let transaction = client
-            .try_build_transaction_with_rng(
-                Vec::<InstructionBox>::new(),
-                FeePaymentIntent::authority(Vec::new(), None),
-                Metadata::default(),
-                &mut rng,
-            )
-            .expect("transaction builder should not read RNG when nonce is disabled");
-
-        assert_eq!(transaction.nonce(), None);
-    }
-
-    fn sample_commit_qc(block_header: &BlockHeader) -> Qc {
-        let validator_set: Vec<PeerId> = Vec::new();
-        Qc {
-            phase: CertPhase::Commit,
-            subject_block_hash: block_header.hash(),
-            parent_state_root: Hash::prehashed([0xEA; Hash::LENGTH]),
-            post_state_root: Hash::prehashed([0xEE; Hash::LENGTH]),
-            height: block_header.height().get(),
-            view: block_header.view_change_index(),
-            epoch: 1,
-            chain_order_hash: default_chain_order_hash(),
-            rechain_seq: 0,
-            mode_tag: PERMISSIONED_TAG.to_string(),
-            highest_qc: None,
-            validator_set_hash: HashOf::new(&validator_set),
-            validator_set_hash_version: VALIDATOR_SET_HASH_VERSION_V1,
-            validator_set,
-            aggregate: QcAggregate {
-                signers_bitmap: vec![0b1010_0001],
-                bls_aggregate_signature: vec![0xAB; 48],
-            },
-        }
-    }
-
-    fn sample_sumeragi_v2_status(height: u64, view: u64, leader: u32) -> SumeragiV2Status {
-        SumeragiV2Status {
-            protocol_version: PROTOCOL_VERSION,
-            node_fingerprint: Hash::new(b"client-status-node"),
-            build_fingerprint: Hash::new(b"client-status-build"),
-            config_fingerprint: Hash::new(b"client-status-config"),
-            restart_required: false,
-            height_context_id: HeightContextId(HashOf::from_untyped_unchecked(Hash::new(
-                b"client-status-height-context",
-            ))),
-            height,
-            view,
-            phase: SumeragiV2StatusPhase::AwaitingProposal,
-            leader,
-            locked_prepare_qc: None,
-            highest_prepare_qc: None,
-            last_timeout_certificate: None,
-            body_state: SumeragiV2BodyState::Missing,
-            pending_persistence_id: None,
-            last_committed_height: height.saturating_sub(1),
-            last_committed_subject: None,
-            height_context: SumeragiV2HeightContextStatus {
-                epoch: 1,
-                epoch_end_height: height.saturating_add(100),
-                mode: ConsensusMode::Permissioned,
-                epoch_seed: [0xA5; 32],
-                validator_count: 4,
-                quorum: DualQuorum {
-                    min_signers: 3,
-                    total_power: 4,
-                },
-            },
-            last_commit_qc: None,
-            liveness: SumeragiV2LivenessStatus::default(),
-        }
-    }
-
-    fn sample_sumeragi_status_with_relay() -> (SumeragiDiagnosticsStatus, LaneRelayEnvelope) {
-        let settlement = LaneBlockCommitment {
-            block_height: 12,
-            lane_id: LaneId::new(1),
-            dataspace_id: DataSpaceId::new(7),
-            lane_incarnation: Hash::new(b"client-lane-payload-incarnation"),
-            tx_count: 1,
-            total_local_amount: "0.5".parse().expect("valid settlement quantity"),
-            total_xor_due: "0.25".parse().expect("valid settlement quantity"),
-            total_xor_after_haircut: "0.24".parse().expect("valid settlement quantity"),
-            total_xor_variance: "0.01".parse().expect("valid settlement quantity"),
-            swap_metadata: Some(LaneSwapMetadata {
-                epsilon_bps: 35,
-                twap_window_seconds: 120,
-                liquidity_profile: LaneLiquidityProfile::Tier2,
-                twap_local_per_xor: "123.456".parse().expect("canonical TWAP"),
-                volatility_class: LaneVolatilityClass::Elevated,
-            }),
-            receipts: vec![LaneSettlementReceipt {
-                source_id: [0x11; 32],
-                local_amount: "0.5".parse().expect("valid settlement quantity"),
-                xor_due: "0.25".parse().expect("valid settlement quantity"),
-                xor_after_haircut: "0.24".parse().expect("valid settlement quantity"),
-                xor_variance: "0.01".parse().expect("valid settlement quantity"),
-                timestamp_ms: 1_724_000_000_000,
-            }],
-            nexus_fee_receipts: Vec::new(),
-            native_amx_receipts: Vec::new(),
-        };
-        let da_hash = Some(HashOf::from_untyped_unchecked(Hash::prehashed(
-            [0xDD; Hash::LENGTH],
-        )));
-        let mut block_header = BlockHeader::new(
-            NonZeroU64::new(12).expect("nonzero height"),
-            None,
-            None,
-            None,
-            1_700_000_000_000,
-            0,
-        );
-        block_header.set_da_commitments_hash(da_hash);
-        let commit_qc = sample_commit_qc(&block_header);
-        let relay_envelope = LaneRelayEnvelope::new(
-            block_header,
-            Some(commit_qc),
-            da_hash,
-            settlement.clone(),
-            256,
-        )
-        .expect("construct lane relay envelope");
-        let status = SumeragiDiagnosticsStatus {
-            pipeline_execution: SumeragiPipelineExecutionStatus::default(),
-            tx_queue_depth: 7,
-            tx_queue_capacity: 20,
-            tx_queue_retained_bytes: 3_072,
-            tx_queue_max_retained_bytes: 4_096,
-            tx_queue_saturated: true,
-            tx_queue_saturated_by_count: false,
-            tx_queue_saturated_by_bytes: true,
-            tx_queue_saturated_by_age: true,
-            tx_queue_oldest_queued_age_ms: 1_250,
-            npos: None,
-            lane_commitments: Vec::new(),
-            dataspace_commitments: Vec::new(),
-            lane_settlement_commitments: vec![settlement],
-            lane_relay_envelopes: vec![relay_envelope.clone()],
-            lane_payload_ownerships: Vec::new(),
-            committed_lane_blocks: Vec::new(),
-            lane_block_sessions: Vec::new(),
-            lane_governance_sealed_total: 0,
-            lane_governance_sealed_aliases: Vec::new(),
-            lane_governance: Vec::new(),
-            native_amx_participant_applications: Vec::new(),
-            autonomous_lane_executions: Vec::new(),
-        };
-        (status, relay_envelope)
-    }
-
-    fn make_lane_relay_for_status(
-        lane_id: LaneId,
-        dataspace_id: DataSpaceId,
-        block_height: u64,
-        timestamp_ms: u64,
-    ) -> LaneRelayEnvelope {
-        let settlement = LaneBlockCommitment {
-            block_height,
-            lane_id,
-            lane_incarnation: iroha_crypto::Hash::new(b"lane-block-commitment-incarnation"),
-            dataspace_id,
-            tx_count: 1,
-            total_local_amount: "0.00001".parse().expect("valid settlement quantity"),
-            total_xor_due: "0.000005".parse().expect("valid settlement quantity"),
-            total_xor_after_haircut: "0.000004".parse().expect("valid settlement quantity"),
-            total_xor_variance: "0.000001".parse().expect("valid settlement quantity"),
-            swap_metadata: None,
-            receipts: Vec::new(),
-            nexus_fee_receipts: Vec::new(),
-            native_amx_receipts: Vec::new(),
-        };
-        let block_header = BlockHeader::new(
-            NonZeroU64::new(block_height).expect("nonzero height"),
-            None,
-            None,
-            None,
-            timestamp_ms,
-            0,
-        );
-        LaneRelayEnvelope::new(block_header, None, None, settlement, 0).expect("lane relay")
-    }
-
-    fn config_factory() -> Config {
-        let (account_id, key_pair) = gen_account_in("wonderland");
-        Config {
-            chain: ChainId::from("00000000-0000-0000-0000-000000000000"),
-            key_pair,
-            account: account_id,
-            account_chain_discriminant:
-                iroha_config::parameters::defaults::common::chain_discriminant(),
-            torii_api_url: "http://127.0.0.1:8080".parse().unwrap(),
-            torii_request_timeout: crate::config::DEFAULT_TORII_REQUEST_TIMEOUT,
-            basic_auth: None,
-            transaction_add_nonce: false,
-            transaction_ttl: Duration::from_secs(5),
-            transaction_status_timeout: Duration::from_secs(10),
-            connect_queue_root: crate::config::default_connect_queue_root(),
-            soracloud_http_witness_file: None,
-            sorafs_alias_cache: default_alias_policy(),
-            sorafs_anonymity_policy: AnonymityPolicy::GuardPq,
-            sorafs_rollout_phase: SorafsRolloutPhase::Canary,
-        }
-    }
-
-    #[test]
-    fn events_ws_flow_uses_framed_norito() {
-        use std::num::NonZeroU64;
-
-        use crate::data_model::events::{
-            EventBox, EventFilterBox,
-            pipeline::{
-                PipelineEventBox, PipelineEventFilterBox, PipelineWarning, TransactionEventFilter,
-            },
-            stream::{EventMessage, EventSubscriptionRequest},
-        };
-
-        let filters = vec![EventFilterBox::Pipeline(
-            PipelineEventFilterBox::Transaction(TransactionEventFilter::default()),
-        )];
-        let init = events_api::flow::Init::new(
-            filters.clone(),
-            HashMap::new(),
-            "http://127.0.0.1:8080".parse().expect("valid url"),
-        )
-        .expect("init events handler");
-        let init_data = <events_api::flow::Init as crate::http::ws::conn_flow::Init<
-            crate::http_default::DefaultWebSocketRequestBuilder,
-        >>::init(init);
-        let decoded: EventSubscriptionRequest = norito::decode_from_bytes(&init_data.first_message)
-            .expect("decode event subscription request");
-        assert_eq!(decoded.filters, filters);
-        assert!(decoded.proof_backend.is_none());
-        assert!(decoded.proof_call_hash.is_none());
-        assert!(decoded.proof_envelope_hash.is_none());
-
-        let header = BlockHeader::new(NonZeroU64::new(1).expect("height"), None, None, None, 0, 0);
-        let warning = PipelineWarning {
-            header,
-            kind: "test".to_string(),
-            details: "details".to_string(),
-        };
-        let event = EventBox::Pipeline(PipelineEventBox::Warning(warning));
-        let bytes = norito::to_bytes(&EventMessage(event.clone())).expect("encode event message");
-        let decoded_event = events_api::flow::Events
-            .message(bytes)
-            .expect("decode event message");
-        assert_eq!(decoded_event, event);
-    }
-
-    #[test]
-    fn canonical_websocket_headers_bind_the_norito_subprotocol() {
-        let mut headers = HashMap::from([("X-API-Token".to_owned(), "secret".to_owned())]);
-        headers.insert(
-            "sec-websocket-protocol".to_owned(),
-            NORITO_V1_WEBSOCKET_SUBPROTOCOL.to_owned(),
-        );
-        let headers = canonical_norito_websocket_headers(headers).expect("canonical headers");
-        assert_eq!(
-            headers.get("Sec-WebSocket-Protocol").map(String::as_str),
-            Some(NORITO_V1_WEBSOCKET_SUBPROTOCOL)
-        );
-        assert_eq!(
-            headers.get("X-API-Token").map(String::as_str),
-            Some("secret")
-        );
-        assert_eq!(
-            headers
-                .keys()
-                .filter(|name| name.eq_ignore_ascii_case("sec-websocket-protocol"))
-                .count(),
-            1
-        );
-    }
-
-    #[test]
-    fn canonical_websocket_headers_reject_conflicts_and_resume_headers() {
-        let conflicting = HashMap::from([(
-            "Sec-WebSocket-Protocol".to_owned(),
-            "other-protocol".to_owned(),
-        )]);
-        let error = canonical_norito_websocket_headers(conflicting)
-            .expect_err("conflicting protocol must fail");
-        assert!(
-            error
-                .to_string()
-                .contains("conflicting Sec-WebSocket-Protocol")
-        );
-
-        let resume = HashMap::from([("LAST-EVENT-ID".to_owned(), "cursor".to_owned())]);
-        let error = canonical_norito_websocket_headers(resume)
-            .expect_err("SSE resume header must fail on WebSocket");
-        assert!(error.to_string().contains("Last-Event-ID is unsupported"));
-    }
-
-    #[test]
-    fn events_websocket_rejects_empty_filter_set_before_connecting() {
-        let error = match events_api::flow::Init::new(
-            Vec::new(),
-            HashMap::new(),
-            "http://127.0.0.1:8080/v1/events/ws"
-                .parse()
-                .expect("valid URL"),
-        ) {
-            Ok(_) => panic!("empty filter set must fail"),
-            Err(error) => error,
-        };
-        assert!(error.to_string().contains("at least one filter"));
-    }
-
-    #[test]
-    fn blocks_ws_flow_uses_framed_norito() {
-        use std::num::NonZeroU64;
-
-        use crate::{
-            crypto::{PrivateKey, PublicKey},
-            data_model::{
-                block::{SignedBlock, stream::BlockMessage, stream::BlockSubscriptionRequest},
-                prelude::{AccountId, ChainId, DomainId, TransactionBuilder},
-            },
-        };
-
-        let height = NonZeroU64::new(1).expect("height");
-        let init = blocks_api::flow::Init::new(
-            height,
-            HashMap::new(),
-            "http://127.0.0.1:8080".parse().expect("valid url"),
-        )
-        .expect("init blocks handler");
-        let init_data = <blocks_api::flow::Init as crate::http::ws::conn_flow::Init<
-            crate::http_default::DefaultWebSocketRequestBuilder,
-        >>::init(init);
-        let decoded: BlockSubscriptionRequest = norito::decode_from_bytes(&init_data.first_message)
-            .expect("decode block subscription request");
-        assert_eq!(decoded.0, height);
-
-        let chain: ChainId = "00000000-0000-0000-0000-000000000000"
-            .parse()
-            .expect("chain id");
-        let _domain: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let public_key: PublicKey =
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
-                .parse()
-                .expect("public key");
-        let private_key: PrivateKey =
-            "802620CCF31D85E3B32A4BEA59987CE0C78E3B8E2DB93881468AB2435FE45D5C9DCD53"
-                .parse()
-                .expect("private key");
-        let authority = AccountId::new(public_key);
-        let tx = TransactionBuilder::new(
-            chain,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .try_sign(&private_key)
-        .expect("block stream fixture transaction should sign");
-        let block = SignedBlock::genesis(vec![tx], &private_key, None, None);
-
-        let bytes = norito::to_bytes(&BlockMessage(block.clone())).expect("encode block message");
-        let decoded_block = blocks_api::flow::Events
-            .message(bytes)
-            .expect("decode block message");
-        assert_eq!(decoded_block, block);
-    }
-
-    #[test]
-    fn build_da_ingest_request_uses_client_context() {
-        let client = client_with_base_url(base_url());
-        let params = DaIngestParams {
-            lane_id: LaneId::new(7),
-            epoch: 11,
-            ..DaIngestParams::default()
-        };
-        let metadata = ExtraMetadata::default();
-        let manifest_bytes = Some(vec![0xAA, 0xBB]);
-        let payload = vec![0x10, 0x20, 0x30, 0x40];
-        let request = client
-            .build_da_ingest_request(
-                payload.clone(),
-                &params,
-                metadata.clone(),
-                manifest_bytes.clone(),
-            )
-            .expect("build DA ingest request");
-        assert_eq!(request.payload, payload);
-        assert_eq!(request.metadata, metadata);
-        assert_eq!(request.norito_manifest, manifest_bytes);
-        assert_eq!(request.lane_id, params.lane_id);
-        assert_eq!(request.submitter, client.key_pair.public_key().clone());
-        let expected_blob = blake3::hash(&payload);
-        assert_eq!(request.client_blob_id.as_ref(), expected_blob.as_bytes());
-    }
-
-    fn inline_chunk_profile() -> sorafs_manifest::ChunkingProfileV1 {
-        use sorafs_manifest::{ChunkingProfileV1, ProfileId, chunker_registry};
-
-        ChunkingProfileV1 {
-            profile_id: ProfileId(0),
-            namespace: "inline".into(),
-            name: "inline".into(),
-            semver: "0.0.0".into(),
-            min_size: 512,
-            target_size: 512,
-            max_size: 512,
-            break_mask: 1,
-            multihash_code: chunker_registry::DEFAULT_MULTIHASH_CODE,
-            aliases: vec!["inline.inline@0.0.0".into()],
-        }
-    }
-
-    fn inline_pdp_commitment(
-        manifest_digest: [u8; 32],
-        payload: &[u8],
-        sample_window: u64,
-        sealed_at: u64,
-    ) -> sorafs_manifest::pdp::PdpCommitmentV1 {
-        use sorafs_manifest::pdp::{PdpCommitmentV1, PdpMerkleTreeV1};
-
-        let tree = PdpMerkleTreeV1::from_bytes(payload).expect("build inline PDP tree");
-        PdpCommitmentV1::from_tree(
-            &tree,
-            manifest_digest,
-            inline_chunk_profile(),
-            u16::try_from(sample_window).expect("sample window should fit in commitment layout"),
-            sealed_at,
-        )
-        .expect("build canonical inline PDP commitment")
-    }
-
-    fn sample_ingest_receipt() -> DaIngestReceipt {
-        DaIngestReceipt {
-            client_blob_id: BlobDigest::new([0x11; 32]),
-            lane_id: LaneId::new(0),
-            epoch: 0,
-            blob_hash: BlobDigest::new([0x22; 32]),
-            chunk_root: BlobDigest::new([0x33; 32]),
-            manifest_hash: BlobDigest::new([0x44; 32]),
-            storage_ticket: StorageTicketId::new([0x55; 32]),
-            pdp_commitment: None,
-            stripe_layout: DaStripeLayout {
-                total_stripes: 1,
-                shards_per_stripe: 1,
-                row_parity_stripes: 0,
-            },
-            queued_at_unix: 1,
-            rent_quote: DaRentQuote::default(),
-            operator_signature: iroha_crypto::Signature::try_from_bytes(&[0x42u8; 64])
-                .expect("nonzero DA receipt signature fixture"),
-        }
-    }
-
-    #[test]
-    fn submit_da_blob_posts_payload_and_parses_response() {
-        use base64::Engine as _;
-
-        let client = client_with_base_url(base_url());
-        let params = DaIngestParams::default();
-        let metadata = ExtraMetadata::default();
-        let payload = vec![0xAB, 0xCD, 0xEF];
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let commitment_b64 = base64::engine::general_purpose::STANDARD.encode(
-            norito::to_bytes(&inline_pdp_commitment([1u8; 32], &payload, 1, 1))
-                .expect("encode commitment"),
-        );
-        let receipt = DaIngestReceipt {
-            client_blob_id: BlobDigest::new([0x11; 32]),
-            lane_id: LaneId::new(0),
-            epoch: 0,
-            blob_hash: BlobDigest::new([0x22; 32]),
-            chunk_root: BlobDigest::new([0x33; 32]),
-            manifest_hash: BlobDigest::new([0x44; 32]),
-            storage_ticket: StorageTicketId::new([0x55; 32]),
-            pdp_commitment: None,
-            stripe_layout: DaStripeLayout {
-                total_stripes: 1,
-                shards_per_stripe: 1,
-                row_parity_stripes: 0,
-            },
-            queued_at_unix: 1,
-            rent_quote: DaRentQuote::default(),
-            operator_signature: iroha_crypto::Signature::try_from_bytes(&[0x42u8; 64])
-                .expect("nonzero DA response receipt signature fixture"),
-        };
-        let response_payload = DaIngestResponsePayload {
-            status: "accepted".into(),
-            duplicate: false,
-            receipt: Some(receipt.clone()),
-        };
-        let response_body =
-            norito::json::to_vec(&response_payload).expect("encode response payload");
-        let response = HttpResponse::builder()
-            .status(StatusCode::ACCEPTED)
-            .header("content-type", APPLICATION_JSON)
-            .header(PDP_COMMITMENT_HEADER, commitment_b64)
-            .body(response_body.clone())
-            .expect("response build");
-
-        let result = with_mock_http(respond_with(&snapshots, response), || {
-            client.submit_da_blob(payload.clone(), &params, metadata.clone(), None)
-        })
-        .expect("submit da blob");
-        assert_eq!(result.status, "accepted");
-        assert!(!result.duplicate);
-        assert_eq!(result.payload_len, payload.len());
-        let expected_blob = BlobDigest::from_hash(blake3::hash(&payload));
-        assert_eq!(result.client_blob_id, expected_blob);
-        assert_eq!(result.receipt, Some(receipt));
-        let receipt_json = result.receipt_json.expect("receipt json");
-        assert!(receipt_json.contains("queued_at_unix"));
-        assert!(result.pdp_commitment.is_some());
-        assert_eq!(
-            result.client_blob_id.as_ref(),
-            blake3::hash(&payload).as_bytes()
-        );
-
-        let store = snapshots.lock().expect("lock snapshots");
-        assert_eq!(store.len(), 1);
-        let snapshot = &store[0];
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.path(), "/v1/da/ingest");
-        assert!(
-            snapshot
-                .headers
-                .iter()
-                .any(|(name, value)| name.eq_ignore_ascii_case("accept")
-                    && value == APPLICATION_JSON),
-            "missing Accept header"
-        );
-        let echoed: DaIngestRequest =
-            norito::json::from_slice(&snapshot.body).expect("decode echoed request");
-        assert_eq!(echoed.payload, payload);
-        assert_eq!(echoed.lane_id, params.lane_id);
-    }
-
-    #[test]
-    fn write_da_ingest_request_persists_request_files() {
-        let client = client_with_base_url(base_url());
-        let params = DaIngestParams::default();
-        let dir = tempdir().expect("tempdir");
-
-        let paths = client
-            .write_da_ingest_request(
-                vec![0xDE, 0xAD],
-                &params,
-                ExtraMetadata::default(),
-                None,
-                dir.path(),
-            )
-            .expect("persist DA request");
-
-        assert!(paths.request_raw.exists());
-        assert!(paths.request_json.exists());
-        assert!(paths.receipt_raw.is_none());
-        assert!(paths.receipt_json.is_none());
-        assert!(paths.response_headers_json.is_none());
-
-        let raw_bytes = fs::read(&paths.request_raw).expect("read request bytes");
-        let decoded: DaIngestRequest =
-            decode_from_bytes(&raw_bytes).expect("decode persisted request");
-        assert_eq!(decoded.chunk_size, params.chunk_size);
-        let lane_id = decoded.lane_id;
-        assert_eq!(lane_id.as_u32(), params.lane_id.as_u32());
-
-        let request_json = fs::read(&paths.request_json).expect("read request json");
-        let value: JsonValue = norito::json::from_slice(&request_json).expect("parse request json");
-        assert_eq!(value.get("total_size").and_then(JsonValue::as_u64), Some(2));
-    }
-
-    #[test]
-    fn submit_da_blob_to_dir_persists_cli_artifacts() {
-        use base64::Engine as _;
-
-        let client = client_with_base_url(base_url());
-        let params = DaIngestParams::default();
-        let payload = vec![0x01, 0x02, 0x03];
-        let dir = tempdir().expect("tempdir");
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let commitment = inline_pdp_commitment([0xAA; 32], &payload, 2, 99);
-        let commitment_b64 = base64::engine::general_purpose::STANDARD
-            .encode(norito::to_bytes(&commitment).expect("encode commitment"));
-        let receipt = sample_ingest_receipt();
-        let response_payload = DaIngestResponsePayload {
-            status: "accepted".into(),
-            duplicate: false,
-            receipt: Some(receipt.clone()),
-        };
-        let response_body =
-            norito::json::to_vec(&response_payload).expect("encode response payload");
-        let response = HttpResponse::builder()
-            .status(StatusCode::ACCEPTED)
-            .header("content-type", APPLICATION_JSON)
-            .header(PDP_COMMITMENT_HEADER, commitment_b64.clone())
-            .body(response_body.clone())
-            .expect("response build");
-
-        let (result, paths) = with_mock_http(respond_with(&snapshots, response), || {
-            client.submit_da_blob_to_dir(
-                payload.clone(),
-                &params,
-                ExtraMetadata::default(),
-                None,
-                dir.path(),
-            )
-        })
-        .expect("submit da blob");
-
-        assert!(paths.request_raw.exists());
-        assert!(paths.request_json.exists());
-        assert!(paths.receipt_raw.as_ref().is_some_and(|path| path.exists()));
-        assert!(
-            paths
-                .receipt_json
-                .as_ref()
-                .is_some_and(|path| path.exists())
-        );
-        assert!(
-            paths
-                .response_headers_json
-                .as_ref()
-                .is_some_and(|path| path.exists())
-        );
-
-        let receipt_bytes =
-            fs::read(paths.receipt_raw.as_ref().expect("receipt path")).expect("read receipt");
-        let decoded: DaIngestReceipt =
-            decode_from_bytes(&receipt_bytes).expect("decode persisted receipt");
-        assert_eq!(decoded.client_blob_id, receipt.client_blob_id);
-
-        let header_path = paths
-            .response_headers_json
-            .as_ref()
-            .expect("headers path present");
-        let header_json: JsonValue =
-            norito::json::from_slice(&fs::read(header_path).expect("read headers json"))
-                .expect("parse header json");
-        assert_eq!(
-            header_json
-                .get(PDP_COMMITMENT_HEADER)
-                .and_then(JsonValue::as_str),
-            Some(commitment_b64.as_str())
-        );
-        assert_eq!(result.receipt, Some(receipt));
-
-        let store = snapshots.lock().expect("lock snapshots");
-        assert_eq!(store.len(), 1);
-        assert_eq!(store[0].url.path(), "/v1/da/ingest");
-    }
-
-    #[test]
-    fn build_da_proof_summary_from_session_emits_proofs() {
-        let payload = vec![0xAB, 0xCD, 0xEF, 0x01];
-        let bundle = manifest_bundle_from_payload(&payload);
-        let session = sample_fetch_session(&payload);
-        let (summary, applied) = Client::build_da_proof_summary_from_session(
-            &bundle,
-            &session,
-            &DaProofConfig::default(),
-        )
-        .expect("proof summary");
-        assert_eq!(applied.sample_count, DaProofConfig::default().sample_count);
-        let expected_hash = hex::encode(blake3::hash(&payload).as_bytes());
-        assert_eq!(
-            summary.get("blob_hash").and_then(JsonValue::as_str),
-            Some(expected_hash.as_str())
-        );
-        assert!(summary.get("proofs").is_some());
-    }
-
-    #[test]
-    fn build_da_car_plan_matches_manifest() {
-        let (bundle, payload) = sample_da_manifest_bundle();
-        let manifest = bundle.decode_manifest().expect("manifest decode");
-        let plan = Client::build_da_car_plan(&bundle).expect("car plan");
-        assert_eq!(plan.chunk_profile.min_size, manifest.chunk_size as usize);
-        assert_eq!(plan.chunk_profile.target_size, manifest.chunk_size as usize);
-        assert_eq!(plan.chunk_profile.max_size, manifest.chunk_size as usize);
-        assert_eq!(plan.content_length, manifest.total_size);
-        assert_eq!(plan.content_length, payload.len() as u64);
-        assert_eq!(plan.chunks.len(), manifest.chunks.len());
-        let first_chunk = plan.chunks.first().expect("chunk entry");
-        let expected_chunk = manifest.chunks.first().expect("manifest chunk");
-        assert_eq!(first_chunk.offset, expected_chunk.offset);
-        assert_eq!(first_chunk.length, expected_chunk.length);
-        assert_eq!(first_chunk.digest, *expected_chunk.commitment.as_ref());
-        assert_eq!(plan.files.len(), 1);
-        let file = &plan.files[0];
-        assert_eq!(file.path, vec!["payload.bin".to_owned()]);
-        assert_eq!(file.chunk_count, manifest.chunks.len());
-        assert_eq!(file.size, manifest.total_size);
-    }
-
-    #[test]
-    fn prove_da_payload_validates_payload_and_emits_summary() {
-        let (bundle, payload) = sample_da_manifest_bundle();
-        let summary =
-            Client::prove_da_payload(&bundle, &payload, &DaProofConfig::default()).expect("proof");
-        let expected_hash = hex::encode(blake3::hash(&payload).as_bytes());
-        assert_eq!(
-            summary.get("blob_hash").and_then(JsonValue::as_str),
-            Some(expected_hash.as_str())
-        );
-        assert!(summary.get("proofs").is_some());
-    }
-
-    #[test]
-    fn prove_da_payload_rejects_mismatched_payload() {
-        let (bundle, payload) = sample_da_manifest_bundle();
-        let mut corrupted = payload.clone();
-        if let Some(first) = corrupted.first_mut() {
-            *first ^= 0xFF;
-        } else {
-            panic!("non-empty payload");
-        }
-        let err = Client::prove_da_payload(&bundle, &corrupted, &DaProofConfig::default())
-            .expect_err("payload mismatch should fail");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("payload hash mismatch") || msg.contains("ingest payload"),
-            "unexpected error: {msg}"
-        );
-    }
-
-    #[test]
-    fn get_da_manifest_bundle_fetches_without_query_parameters() {
-        let (mut bundle, _) = sample_da_manifest_bundle();
-        let response = manifest_bundle_response(&mut bundle);
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let client = client_with_base_url(base_url());
-
-        let fetched = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_da_manifest_bundle(&bundle.storage_ticket_hex)
-        })
-        .expect("fetch manifest");
-
-        let snapshot = snapshots
-            .lock()
-            .expect("lock snapshots")
-            .first()
-            .cloned()
-            .expect("snapshot captured");
-        assert_eq!(
-            snapshot.url.path(),
-            format!("/v1/da/manifests/{}", bundle.storage_ticket_hex)
-        );
-        assert_eq!(snapshot.url.query(), None);
-        assert_eq!(fetched.storage_ticket_hex, bundle.storage_ticket_hex);
-    }
-
-    fn sample_gateway_fetch_inputs(
-        bundle: &DaManifestBundle,
-    ) -> (
-        SorafsGatewayFetchConfig,
-        Vec<SorafsGatewayProviderInput>,
-        SorafsGatewayFetchOptions,
-    ) {
-        let gateway_config = SorafsGatewayFetchConfig {
-            manifest_id_hex: bundle.storage_ticket_hex.clone(),
-            chunker_handle: "sorafs.sf1@1.0.0".into(),
-            manifest_envelope_b64: None,
-            client_id: Some("sdk-tests".into()),
-            expected_manifest_cid_hex: None,
-            blinded_cid_b64: None,
-            salt_epoch: None,
-            expected_cache_version: None,
-        };
-        let providers = vec![SorafsGatewayProviderInput {
-            name: "provider-1".into(),
-            provider_id_hex: hex::encode([0x11u8; 32]),
-            gateway_public_key_hex: hex::encode([0x22u8; 32]),
-            base_url: "https://gateway.test".into(),
-            stream_token_b64: base64::engine::general_purpose::STANDARD.encode(b"stream-token"),
-            privacy_events_url: None,
-        }];
-        let options = SorafsGatewayFetchOptions {
-            telemetry_region: Some("test-region".into()),
-            ..SorafsGatewayFetchOptions::default()
-        };
-        (gateway_config, providers, options)
-    }
-
-    #[test]
-    fn prove_da_availability_uses_gateway_fetch_hook() {
-        type FetchCall = (u64, usize, String, Option<String>, usize);
-
-        let (mut bundle, payload) = sample_da_manifest_bundle();
-        let response = manifest_bundle_response(&mut bundle);
-        let client = client_with_base_url(base_url());
-
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let fetch_calls: Arc<Mutex<Vec<FetchCall>>> = Arc::new(Mutex::new(Vec::new()));
-        let (gateway_config, providers, options) = sample_gateway_fetch_inputs(&bundle);
-
-        let proof = with_mock_http(respond_with(&snapshots, response), || {
-            with_mock_sorafs_fetch(
-                {
-                    let payload = payload.clone();
-                    let fetch_calls = Arc::clone(&fetch_calls);
-                    move |plan, cfg, provider_inputs, opts| {
-                        fetch_calls.lock().expect("lock fetch calls").push((
-                            plan.content_length,
-                            plan.chunks.len(),
-                            cfg.manifest_id_hex.clone(),
-                            opts.telemetry_region.clone(),
-                            provider_inputs.len(),
-                        ));
-                        Ok(sample_fetch_session(&payload))
-                    }
-                },
-                || {
-                    tokio::runtime::Runtime::new().expect("runtime").block_on(
-                        client.prove_da_availability(
-                            &bundle.storage_ticket_hex,
-                            gateway_config.clone(),
-                            providers.clone(),
-                            options.clone(),
-                            DaProofConfig::default(),
-                        ),
-                    )
-                },
-            )
-        })
-        .expect("availability proof");
-
-        assert_eq!(proof.manifest.storage_ticket_hex, bundle.storage_ticket_hex);
-        assert_eq!(
-            proof
-                .fetch_session
-                .outcome
-                .chunks
-                .first()
-                .expect("chunk")
-                .as_slice(),
-            payload.as_slice()
-        );
-        let expected_hash = hex::encode(blake3::hash(&payload).as_bytes());
-        assert_eq!(
-            proof
-                .proof_summary
-                .get("blob_hash")
-                .and_then(JsonValue::as_str),
-            Some(expected_hash.as_str())
-        );
-
-        let calls = fetch_calls.lock().expect("lock fetch calls");
-        assert_eq!(calls.len(), 1);
-        let (content_length, chunk_count, manifest_id, region, provider_count) = &calls[0];
-        assert_eq!(*content_length, payload.len() as u64);
-        assert_eq!(*chunk_count, 1);
-        assert_eq!(manifest_id, &gateway_config.manifest_id_hex);
-        assert_eq!(region.as_deref(), Some("test-region"));
-        assert_eq!(*provider_count, providers.len());
-
-        let store = snapshots.lock().expect("lock snapshot store");
-        assert_eq!(store.len(), 1);
-        assert!(
-            store[0]
-                .url
-                .path()
-                .ends_with(&format!("/v1/da/manifests/{}", bundle.storage_ticket_hex))
-        );
-    }
-
-    #[test]
-    fn prove_da_availability_to_dir_persists_artifacts() {
-        use base64::Engine as _;
-
-        let (mut bundle, payload) = sample_da_manifest_bundle();
-        let response = manifest_bundle_response(&mut bundle);
-        let client = client_with_base_url(base_url());
-        let dir = tempdir().expect("tempdir");
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let gateway_config = SorafsGatewayFetchConfig {
-            manifest_id_hex: bundle.storage_ticket_hex.clone(),
-            chunker_handle: "sorafs.sf1@1.0.0".into(),
-            manifest_envelope_b64: None,
-            client_id: Some("sdk-tests".into()),
-            expected_manifest_cid_hex: None,
-            blinded_cid_b64: None,
-            salt_epoch: None,
-            expected_cache_version: None,
-        };
-        let providers = vec![SorafsGatewayProviderInput {
-            name: "provider-1".into(),
-            provider_id_hex: hex::encode([0x11u8; 32]),
-            gateway_public_key_hex: hex::encode([0x22u8; 32]),
-            base_url: "https://gateway.test".into(),
-            stream_token_b64: base64::engine::general_purpose::STANDARD.encode(b"stream-token"),
-            privacy_events_url: None,
-        }];
-        let proof_config = DaProofConfig {
-            sample_count: 2,
-            sample_seed: 99,
-            leaf_indexes: vec![0],
-        };
-
-        let (proof, paths) = with_mock_http(respond_with(&snapshots, response), || {
-            with_mock_sorafs_fetch(
-                {
-                    let payload = payload.clone();
-                    move |_plan, _cfg, _providers, _opts| Ok(sample_fetch_session(&payload))
-                },
-                || {
-                    tokio::runtime::Runtime::new().expect("runtime").block_on(
-                        client.prove_da_availability_to_dir(
-                            &bundle.storage_ticket_hex,
-                            gateway_config.clone(),
-                            providers.clone(),
-                            SorafsGatewayFetchOptions::default(),
-                            proof_config.clone(),
-                            dir.path(),
-                        ),
-                    )
-                },
-            )
-        })
-        .expect("persisted proof");
-
-        assert!(paths.manifest.manifest_raw.exists());
-        assert!(paths.manifest.manifest_json.exists());
-        assert!(paths.manifest.chunk_plan.exists());
-        assert!(paths.payload_path.exists());
-        assert!(paths.proof_summary_path.exists());
-
-        let payload_disk = fs::read(&paths.payload_path).expect("read payload");
-        assert_eq!(payload_disk, payload);
-
-        let summary_json = fs::read_to_string(&paths.proof_summary_path).expect("summary json");
-        let summary: JsonValue =
-            norito::json::from_str(&summary_json).expect("parse proof summary json");
-        let expected_manifest_path = paths.manifest.manifest_raw.display().to_string();
-        assert_eq!(
-            summary.get("manifest_path").and_then(JsonValue::as_str),
-            Some(expected_manifest_path.as_str())
-        );
-        assert_eq!(proof.proof_config.sample_count, proof_config.sample_count);
-        assert!(
-            summary
-                .get("proofs")
-                .and_then(JsonValue::as_array)
-                .is_some()
-        );
-        let expected_scoreboard = dir.path().join("scoreboard.json");
-        assert_eq!(
-            paths.scoreboard_path.as_deref(),
-            Some(expected_scoreboard.as_path())
-        );
-    }
-
-    #[test]
-    fn prove_da_availability_to_dir_honours_existing_scoreboard_path() {
-        use base64::Engine as _;
-
-        let (mut bundle, payload) = sample_da_manifest_bundle();
-        let response = manifest_bundle_response(&mut bundle);
-        let client = client_with_base_url(base_url());
-        let dir = tempdir().expect("tempdir");
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let gateway_config = SorafsGatewayFetchConfig {
-            manifest_id_hex: bundle.storage_ticket_hex.clone(),
-            chunker_handle: "sorafs.sf1@1.0.0".into(),
-            manifest_envelope_b64: None,
-            client_id: Some("sdk-tests".into()),
-            expected_manifest_cid_hex: None,
-            blinded_cid_b64: None,
-            salt_epoch: None,
-            expected_cache_version: None,
-        };
-        let providers = vec![SorafsGatewayProviderInput {
-            name: "provider-1".into(),
-            provider_id_hex: hex::encode([0x11u8; 32]),
-            gateway_public_key_hex: hex::encode([0x22u8; 32]),
-            base_url: "https://gateway.test".into(),
-            stream_token_b64: base64::engine::general_purpose::STANDARD.encode(b"stream-token"),
-            privacy_events_url: None,
-        }];
-        let scoreboard_override = dir.path().join("custom_scoreboard.json");
-        let fetch_options = SorafsGatewayFetchOptions {
-            scoreboard: Some(SorafsGatewayScoreboardOptions {
-                persist_path: Some(scoreboard_override.clone()),
-                now_unix_secs: Some(7),
-                metadata: None,
-                telemetry_source_label: Some("custom".into()),
-            }),
-            ..Default::default()
-        };
-
-        let (_proof, paths) = with_mock_http(respond_with(&snapshots, response), || {
-            with_mock_sorafs_fetch(
-                {
-                    let payload = payload.clone();
-                    let scoreboard_override = scoreboard_override.clone();
-                    move |_plan, _cfg, _providers, options| {
-                        assert_eq!(
-                            options
-                                .scoreboard
-                                .as_ref()
-                                .and_then(|opt| opt.persist_path.as_ref()),
-                            Some(&scoreboard_override)
-                        );
-                        Ok(sample_fetch_session(&payload))
-                    }
-                },
-                || {
-                    tokio::runtime::Runtime::new().expect("runtime").block_on(
-                        client.prove_da_availability_to_dir(
-                            &bundle.storage_ticket_hex,
-                            gateway_config.clone(),
-                            providers.clone(),
-                            fetch_options.clone(),
-                            DaProofConfig::default(),
-                            dir.path(),
-                        ),
-                    )
-                },
-            )
-        })
-        .expect("prove da availability with scoreboard override");
-
-        assert_eq!(
-            paths.scoreboard_path.as_deref(),
-            Some(scoreboard_override.as_path())
-        );
-    }
-
-    #[test]
-    fn fetch_da_manifest_to_dir_persists_outputs() {
-        let (mut bundle, _) = sample_da_manifest_bundle();
-        let response = manifest_bundle_response(&mut bundle);
-
-        let client = client_with_base_url(base_url());
-        let dir = tempdir().expect("tempdir");
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let paths = with_mock_http(respond_with(&snapshots, response), || {
-            client.fetch_da_manifest_to_dir(&format!("0x{}", bundle.storage_ticket_hex), dir.path())
-        })
-        .expect("persist manifest bundle");
-
-        assert!(paths.manifest_raw.exists());
-        assert!(paths.manifest_json.exists());
-        assert!(paths.chunk_plan.exists());
-        assert_eq!(
-            fs::read(&paths.manifest_raw).expect("read manifest"),
-            bundle.manifest_bytes
-        );
-        let manifest_json = fs::read_to_string(&paths.manifest_json).expect("read manifest json");
-        let manifest_value: JsonValue =
-            norito::json::from_slice(manifest_json.as_bytes()).expect("manifest json parses");
-        assert!(manifest_value.is_object());
-        let chunk_plan_json = fs::read_to_string(&paths.chunk_plan).expect("read chunk plan");
-        let chunk_plan_value: JsonValue =
-            norito::json::from_slice(chunk_plan_json.as_bytes()).expect("chunk plan json parses");
-        assert!(chunk_plan_value.is_object());
-
-        let store = snapshots.lock().expect("lock snapshot store");
-        assert_eq!(store.len(), 1);
-        assert!(
-            store[0]
-                .url
-                .path()
-                .ends_with(&format!("/v1/da/manifests/{}", bundle.storage_ticket_hex))
-        );
-    }
-
-    #[test]
-    fn get_da_proof_policies_fetches_bundle() {
-        let client = client_with_base_url(base_url());
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let expected = sample_da_proof_policy_bundle();
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(norito::json::to_vec(&expected).expect("encode proof policies"))
-            .expect("response build");
-
-        let actual = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_da_proof_policies()
-        })
-        .expect("fetch proof policies");
-
-        assert_eq!(actual, expected);
-
-        let store = snapshots.lock().expect("lock snapshots");
-        assert_eq!(store.len(), 1);
-        assert_eq!(store[0].method, HttpMethod::GET);
-        assert_eq!(store[0].url.path(), "/v1/da/proof-policies");
-    }
-
-    #[test]
-    fn get_da_proof_policy_snapshot_fetches_bundle() {
-        let client = client_with_base_url(base_url());
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let expected = sample_da_proof_policy_bundle();
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(norito::json::to_vec(&expected).expect("encode proof policy snapshot"))
-            .expect("response build");
-
-        let actual = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_da_proof_policy_snapshot()
-        })
-        .expect("fetch proof policy snapshot");
-
-        assert_eq!(actual, expected);
-
-        let store = snapshots.lock().expect("lock snapshots");
-        assert_eq!(store.len(), 1);
-        assert_eq!(store[0].method, HttpMethod::GET);
-        assert_eq!(store[0].url.path(), "/v1/da/proof-policies/snapshot");
-    }
-
-    #[test]
-    fn list_da_commitments_posts_query() {
-        let client = client_with_base_url(base_url());
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let request = DaCommitmentListRequest {
-            limit: std::num::NonZeroU64::new(3),
-            cursor: None,
-        };
-        let expected = DaCommitmentListResponse {
-            policies: sample_da_proof_policy_bundle(),
-            commitments: vec![sample_da_commitment_with_location()],
-            next_cursor: None,
-        };
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(norito::json::to_vec(&expected).expect("encode list response"))
-            .expect("response build");
-
-        let actual = with_mock_http(respond_with(&snapshots, response), || {
-            client.list_da_commitments(&request)
-        })
-        .expect("list commitments");
-
-        assert_eq!(actual, expected);
-
-        let store = snapshots.lock().expect("lock snapshots");
-        assert_eq!(store.len(), 1);
-        assert_eq!(store[0].method, HttpMethod::POST);
-        assert_eq!(store[0].url.path(), "/v1/da/commitments");
-        let posted: DaCommitmentListRequest =
-            norito::json::from_slice(&store[0].body).expect("decode posted request");
-        assert_eq!(posted, request);
-    }
-
-    #[test]
-    fn prove_da_commitment_posts_query() {
-        let client = client_with_base_url(base_url());
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let request = DaCommitmentProofRequest {
-            manifest_hash: Some(ManifestDigest::new([0x20; 32])),
-            lane_id: None,
-            epoch: None,
-            sequence: None,
-        };
-        let expected = Some(DaCommitmentProofResponse {
-            policies: sample_da_proof_policy_bundle(),
-            proof: sample_da_commitment_proof(),
-        });
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(norito::json::to_vec(&expected).expect("encode prove response"))
-            .expect("response build");
-
-        let actual = with_mock_http(respond_with(&snapshots, response), || {
-            client.prove_da_commitment(&request)
-        })
-        .expect("prove commitment");
-
-        assert_eq!(actual, expected);
-
-        let store = snapshots.lock().expect("lock snapshots");
-        assert_eq!(store.len(), 1);
-        assert_eq!(store[0].method, HttpMethod::POST);
-        assert_eq!(store[0].url.path(), "/v1/da/commitments/prove");
-    }
-
-    #[test]
-    fn verify_da_commitment_posts_proof() {
-        let client = client_with_base_url(base_url());
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let proof = sample_da_commitment_proof();
-        let expected = DaCommitmentVerifyResponse {
-            valid: true,
-            error: None,
-        };
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(norito::json::to_vec(&expected).expect("encode verify response"))
-            .expect("response build");
-
-        let actual = with_mock_http(respond_with(&snapshots, response), || {
-            client.verify_da_commitment(&proof)
-        })
-        .expect("verify commitment");
-
-        assert!(actual.valid);
-        assert!(actual.error.is_none());
-
-        let store = snapshots.lock().expect("lock snapshots");
-        assert_eq!(store.len(), 1);
-        assert_eq!(store[0].method, HttpMethod::POST);
-        assert_eq!(store[0].url.path(), "/v1/da/commitments/verify");
-        let posted: DaCommitmentProof =
-            norito::json::from_slice(&store[0].body).expect("decode posted proof");
-        assert_eq!(posted, proof);
-    }
-
-    #[test]
-    fn list_da_pin_intents_posts_query() {
-        let client = client_with_base_url(base_url());
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let request = DaPinIntentListRequest {
-            limit: std::num::NonZeroU64::new(5),
-            cursor: None,
-        };
-        let expected = DaPinIntentListResponse {
-            intents: vec![sample_da_pin_intent_with_location()],
-            next_cursor: None,
-        };
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(norito::json::to_vec(&expected).expect("encode pin intent list"))
-            .expect("response build");
-
-        let actual = with_mock_http(respond_with(&snapshots, response), || {
-            client.list_da_pin_intents(&request)
-        })
-        .expect("list pin intents");
-
-        assert_eq!(actual, expected);
-
-        let store = snapshots.lock().expect("lock snapshots");
-        assert_eq!(store.len(), 1);
-        assert_eq!(store[0].method, HttpMethod::POST);
-        assert_eq!(store[0].url.path(), "/v1/da/pin-intents");
-        let posted: DaPinIntentListRequest =
-            norito::json::from_slice(&store[0].body).expect("decode posted pin query");
-        assert_eq!(posted, request);
-    }
-
-    #[test]
-    fn prove_da_pin_intent_posts_query() {
-        let client = client_with_base_url(base_url());
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let request = DaPinIntentQueryRequest {
-            manifest_hash: None,
-            storage_ticket: Some(StorageTicketId::new([0x42; 32])),
-            alias: None,
-            lane_id: None,
-            epoch: None,
-            sequence: None,
-        };
-        let expected = Some(sample_da_pin_intent_proof());
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(norito::json::to_vec(&expected).expect("encode prove pin intent"))
-            .expect("response build");
-
-        let actual = with_mock_http(respond_with(&snapshots, response), || {
-            client.prove_da_pin_intent(&request)
-        })
-        .expect("prove pin intent");
-
-        assert_eq!(actual, expected);
-
-        let store = snapshots.lock().expect("lock snapshots");
-        assert_eq!(store.len(), 1);
-        assert_eq!(store[0].method, HttpMethod::POST);
-        assert_eq!(store[0].url.path(), "/v1/da/pin-intents/prove");
-    }
-
-    #[test]
-    fn verify_da_pin_intent_posts_proof() {
-        let client = client_with_base_url(base_url());
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let proof = sample_da_pin_intent_proof();
-        let expected = DaPinIntentVerifyResponse {
-            valid: true,
-            error: None,
-        };
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(norito::json::to_vec(&expected).expect("encode verify pin response"))
-            .expect("response build");
-
-        let actual = with_mock_http(respond_with(&snapshots, response), || {
-            client.verify_da_pin_intent(&proof)
-        })
-        .expect("verify pin intent");
-
-        assert!(actual.valid);
-
-        let store = snapshots.lock().expect("lock snapshots");
-        assert_eq!(store.len(), 1);
-        assert_eq!(store[0].method, HttpMethod::POST);
-        assert_eq!(store[0].url.path(), "/v1/da/pin-intents/verify");
-        let posted: DaPinIntentProof =
-            norito::json::from_slice(&store[0].body).expect("decode posted pin proof");
-        assert_eq!(posted, proof);
-    }
-
-    #[test]
-    fn decode_da_ingest_response_handles_missing_receipt() {
-        let payload = DaIngestResponsePayload {
-            status: "queued".into(),
-            duplicate: true,
-            receipt: None,
-        };
-        let bytes = norito::json::to_vec(&payload).expect("encode response payload");
-        let (decoded, receipt_json, pdp_commitment) =
-            Client::decode_da_ingest_response(&bytes, None).expect("decode response");
-        assert_eq!(decoded.status, "queued");
-        assert!(decoded.duplicate);
-        assert!(decoded.receipt.is_none());
-        assert!(receipt_json.is_none());
-        assert!(pdp_commitment.is_none());
-    }
-    #[test]
-    fn sorafs_gateway_fetch_config_defaults_apply_chain_region() {
-        let client = Client::new(config_factory());
-        let options = SorafsGatewayFetchOptions::default();
-        let (config, max_peers) = client.build_sorafs_gateway_fetch_config(&options);
-        let expected_region = client.chain.to_string();
-        let default_retry = OrchestratorConfig::default().fetch.per_chunk_retry_limit;
-        assert_eq!(
-            config.telemetry_region.as_deref(),
-            Some(expected_region.as_str())
-        );
-        assert_eq!(config.fetch.per_chunk_retry_limit, default_retry);
-        assert!(max_peers.is_none());
-        assert_eq!(config.anonymity_policy, AnonymityPolicy::GuardPq);
-        assert_eq!(config.write_mode, WriteModeHint::ReadOnly);
-    }
-
-    #[test]
-    fn sorafs_gateway_fetch_config_uses_config_stage() {
-        let mut cfg = config_factory();
-        cfg.sorafs_anonymity_policy = AnonymityPolicy::MajorityPq;
-        let client = Client::new(cfg);
-        let options = SorafsGatewayFetchOptions::default();
-        let (config, _) = client.build_sorafs_gateway_fetch_config(&options);
-        assert_eq!(config.anonymity_policy, AnonymityPolicy::MajorityPq);
-    }
-
-    #[test]
-    fn sorafs_gateway_fetch_config_applies_overrides() {
-        let client = Client::new(config_factory());
-        let options = SorafsGatewayFetchOptions {
-            retry_budget: Some(5),
-            max_peers: Some(3),
-            telemetry_region: Some("sea".to_string()),
-            transport_policy: Some(TransportPolicy::DirectOnly),
-            anonymity_policy: Some(AnonymityPolicy::StrictPq),
-            ..SorafsGatewayFetchOptions::default()
-        };
-        let (config, max_peers) = client.build_sorafs_gateway_fetch_config(&options);
-        assert_eq!(config.fetch.per_chunk_retry_limit, Some(5));
-        assert_eq!(config.telemetry_region.as_deref(), Some("sea"));
-        assert_eq!(max_peers, Some(3));
-        assert_eq!(config.transport_policy, TransportPolicy::DirectOnly);
-        assert_eq!(config.anonymity_policy, AnonymityPolicy::StrictPq);
-    }
-
-    #[test]
-    fn sorafs_gateway_fetch_config_sanitises_zero_values() {
-        let client = Client::new(config_factory());
-        let options = SorafsGatewayFetchOptions {
-            retry_budget: Some(0),
-            max_peers: Some(0),
-            ..SorafsGatewayFetchOptions::default()
-        };
-        let (config, max_peers) = client.build_sorafs_gateway_fetch_config(&options);
-        let expected_region = client.chain.to_string();
-        assert_eq!(
-            config.telemetry_region.as_deref(),
-            Some(expected_region.as_str())
-        );
-        assert_eq!(config.fetch.per_chunk_retry_limit, None);
-        assert!(max_peers.is_none());
-        assert_eq!(config.transport_policy, TransportPolicy::SoranetPreferred);
-    }
-
-    #[test]
-    fn sorafs_gateway_fetch_config_enforces_pq_only_for_uploads() {
-        let client = Client::new(config_factory());
-        let options = SorafsGatewayFetchOptions {
-            write_mode_hint: Some(WriteModeHint::UploadPqOnly),
-            ..SorafsGatewayFetchOptions::default()
-        };
-        let (config, _) = client.build_sorafs_gateway_fetch_config(&options);
-        assert_eq!(config.write_mode, WriteModeHint::UploadPqOnly);
-        assert_eq!(config.transport_policy, TransportPolicy::SoranetStrict);
-        assert_eq!(config.anonymity_policy, AnonymityPolicy::StrictPq);
-    }
-
-    #[test]
-    fn sorafs_gateway_fetch_config_respects_explicit_policy_with_write_mode() {
-        let client = Client::new(config_factory());
-        let options = SorafsGatewayFetchOptions {
-            transport_policy: Some(TransportPolicy::SoranetPreferred),
-            anonymity_policy: Some(AnonymityPolicy::MajorityPq),
-            write_mode_hint: Some(WriteModeHint::UploadPqOnly),
-            ..SorafsGatewayFetchOptions::default()
-        };
-        let (config, _) = client.build_sorafs_gateway_fetch_config(&options);
-        assert_eq!(config.write_mode, WriteModeHint::UploadPqOnly);
-        assert_eq!(config.transport_policy, TransportPolicy::SoranetPreferred);
-        assert_eq!(config.anonymity_policy, AnonymityPolicy::MajorityPq);
-    }
-
-    #[test]
-    fn sorafs_gateway_fetch_config_includes_policy_override() {
-        let client = Client::new(config_factory());
-        let options = SorafsGatewayFetchOptions {
-            policy_override: PolicyOverride::new(
-                Some(TransportPolicy::SoranetStrict),
-                Some(AnonymityPolicy::StrictPq),
-            ),
-            ..SorafsGatewayFetchOptions::default()
-        };
-        let (config, _) = client.build_sorafs_gateway_fetch_config(&options);
-        assert_eq!(
-            config.policy_override.transport_policy,
-            Some(TransportPolicy::SoranetStrict)
-        );
-        assert_eq!(
-            config.policy_override.anonymity_policy,
-            Some(AnonymityPolicy::StrictPq)
-        );
-    }
-
-    #[test]
-    fn sorafs_gateway_fetch_config_matches_policy_override_fixture() {
-        let fixture_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("fixtures/sorafs_gateway/policy_override/override.json");
-        let fixture_bytes = std::fs::read(&fixture_path).expect("read policy override fixture");
-        let fixture: norito::json::Value =
-            norito::json::from_slice(&fixture_bytes).expect("parse policy override fixture");
-        let expected = fixture
-            .get("policy_override")
-            .cloned()
-            .expect("fixture policy_override");
-
-        let client = Client::new(config_factory());
-        let options = SorafsGatewayFetchOptions {
-            policy_override: PolicyOverride::new(
-                Some(TransportPolicy::SoranetStrict),
-                Some(AnonymityPolicy::StrictPq),
-            ),
-            ..SorafsGatewayFetchOptions::default()
-        };
-        let (config, _) = client.build_sorafs_gateway_fetch_config(&options);
-        let serialized = sorafs_orchestrator::bindings::config_to_json(&config);
-        let actual = serialized
-            .get("policy_override")
-            .cloned()
-            .expect("config policy_override");
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn sorafs_gateway_fetch_config_applies_scoreboard_overrides() {
-        let client = Client::new(config_factory());
-        let persist_path = PathBuf::from("/tmp/sorafs_scoreboard.json");
-        let metadata = norito::json!({
-            "capture_id": "unit-test",
-            "fixture": "multi_peer_parity_v1"
-        });
-        let options = SorafsGatewayFetchOptions {
-            scoreboard: Some(SorafsGatewayScoreboardOptions {
-                persist_path: Some(persist_path.clone()),
-                now_unix_secs: Some(42),
-                metadata: Some(metadata.clone()),
-                telemetry_source_label: None,
-            }),
-            ..SorafsGatewayFetchOptions::default()
-        };
-        let (config, _) = client.build_sorafs_gateway_fetch_config(&options);
-        assert_eq!(config.scoreboard.persist_path.as_ref(), Some(&persist_path));
-        assert_eq!(config.scoreboard.now_unix_secs, 42);
-        let persisted = config
-            .scoreboard
-            .persist_metadata
-            .clone()
-            .expect("metadata persisted");
-        let object = persisted
-            .as_object()
-            .expect("metadata should remain a JSON object");
-        assert_eq!(
-            object.get("capture_id"),
-            metadata.as_object().and_then(|obj| obj.get("capture_id"))
-        );
-        assert_eq!(
-            object.get("fixture"),
-            metadata.as_object().and_then(|obj| obj.get("fixture"))
-        );
-        assert_eq!(
-            object.get("telemetry_source").and_then(JsonValue::as_str),
-            Some("chain:00000000-0000-0000-0000-000000000000")
-        );
-        assert_eq!(
-            object.get("assume_now").and_then(JsonValue::as_u64),
-            Some(42)
-        );
-    }
-
-    #[test]
-    fn gateway_scoreboard_metadata_records_manifest_context() {
-        let mut metadata = ensure_scoreboard_metadata(None, Some("region:test"), 0);
-        let config = SorafsGatewayFetchConfig {
-            manifest_id_hex: "ABCDEF00ABCDEF00ABCDEF00ABCDEF00ABCDEF00ABCDEF00ABCDEF00ABCDEF00"
-                .into(),
-            chunker_handle: "sorafs.sf1@1.0.0".into(),
-            manifest_envelope_b64: Some("ZW52ZWxvcGU=".into()),
-            client_id: Some("sdk".into()),
-            expected_manifest_cid_hex: Some("C0FFEE".into()),
-            blinded_cid_b64: Some("YmFzZQ".into()),
-            salt_epoch: Some(7),
-            expected_cache_version: None,
-        };
-
-        annotate_scoreboard_with_gateway_context(&mut metadata, &config);
-
-        let object = metadata
-            .as_object()
-            .expect("metadata should stay a JSON object");
-        assert_eq!(
-            object
-                .get("gateway_manifest_id")
-                .and_then(JsonValue::as_str),
-            Some("abcdef00abcdef00abcdef00abcdef00abcdef00abcdef00abcdef00abcdef00")
-        );
-        assert_eq!(
-            object
-                .get("gateway_manifest_cid")
-                .and_then(JsonValue::as_str),
-            Some("c0ffee")
-        );
-        assert_eq!(
-            object
-                .get("gateway_manifest_provided")
-                .and_then(JsonValue::as_bool),
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn gateway_scoreboard_metadata_handles_missing_envelope_and_cid() {
-        let mut metadata = ensure_scoreboard_metadata(None, Some("region:test"), 0);
-        let config = SorafsGatewayFetchConfig {
-            manifest_id_hex: "feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface"
-                .into(),
-            chunker_handle: "sorafs.sf1@1.0.0".into(),
-            manifest_envelope_b64: None,
-            client_id: None,
-            expected_manifest_cid_hex: None,
-            blinded_cid_b64: None,
-            salt_epoch: None,
-            expected_cache_version: None,
-        };
-
-        annotate_scoreboard_with_gateway_context(&mut metadata, &config);
-
-        let object = metadata
-            .as_object()
-            .expect("metadata should stay a JSON object");
-        assert_eq!(
-            object
-                .get("gateway_manifest_id")
-                .and_then(JsonValue::as_str),
-            Some("feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface")
-        );
-        assert!(
-            object
-                .get("gateway_manifest_cid")
-                .is_some_and(JsonValue::is_null)
-        );
-        assert_eq!(
-            object
-                .get("gateway_manifest_provided")
-                .and_then(JsonValue::as_bool),
-            Some(false)
-        );
-    }
-
-    #[test]
-    fn get_uaid_portfolio_parses_payload() {
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let client = client_with_base_url(base_url());
-        let uaid_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let payload = format!(
-            r#"{{
-  "uaid":"uaid:{uaid_hex}",
-  "totals":{{"accounts":2,"positions":3}},
-  "dataspaces":[
-    {{
-      "dataspace_id":7,
-      "dataspace_alias":"retail",
-      "accounts":[
-        {{
-          "account_id":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-          "label":"primary",
-          "assets":[
-            {{
-              "asset_id":"62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
-              "asset_definition_id":"62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
-              "quantity":"500"
-            }}
-          ]
-        }}
-      ]
-    }}
-  ]
-}}"#
-        );
-        let uaid_upper = uaid_hex.to_uppercase();
-        let response = json_response(StatusCode::OK, &payload);
-        let result = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_uaid_portfolio(&format!("UAID:{uaid_upper}"))
-        })
-        .expect("portfolio call succeeds");
-
-        assert_eq!(result.uaid, format!("uaid:{uaid_hex}"));
-        assert_eq!(result.totals.accounts, 2);
-        assert_eq!(result.totals.positions, 3);
-        assert_eq!(result.dataspaces.len(), 1);
-        let dataspace = &result.dataspaces[0];
-        assert_eq!(dataspace.dataspace_id, 7);
-        assert_eq!(dataspace.dataspace_alias.as_deref(), Some("retail"));
-        assert_eq!(dataspace.accounts.len(), 1);
-        assert_eq!(dataspace.accounts[0].assets.len(), 1);
-        assert_eq!(
-            dataspace.accounts[0].assets[0].asset_id,
-            "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
-        );
-        assert_eq!(
-            dataspace.accounts[0].assets[0].asset_definition_id,
-            "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
-        );
-        assert_eq!(dataspace.accounts[0].assets[0].quantity, "500");
-
-        let snapshot = snapshots
-            .lock()
-            .expect("snapshot lock")
-            .first()
-            .cloned()
-            .expect("snapshot captured");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(
-            snapshot.url.path(),
-            format!("/v1/accounts/uaid:{uaid_hex}/portfolio")
-        );
-        assert!(
-            snapshot
-                .headers
-                .iter()
-                .any(|(name, value)| name.eq_ignore_ascii_case("accept")
-                    && value == APPLICATION_JSON),
-            "missing Accept header"
-        );
-    }
-
-    #[test]
-    fn get_uaid_portfolio_with_query_encodes_asset_id_filter() {
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let client = client_with_base_url(base_url());
-        let uaid_hex = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543211";
-        let asset_definition = iroha_data_model::asset::AssetDefinitionId::parse_address_literal(
-            "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
-        )
-        .expect("asset definition literal");
-        let asset_account = client.account.clone();
-        let asset_id =
-            iroha_data_model::asset::AssetId::new(asset_definition, asset_account).to_string();
-        let payload = format!(
-            r#"{{
-  "uaid":"uaid:{uaid_hex}",
-  "totals":{{"accounts":0,"positions":0}},
-  "dataspaces":[]
-}}"#
-        );
-        let response = json_response(StatusCode::OK, &payload);
-        with_mock_http(respond_with(&snapshots, response), || {
-            client.get_uaid_portfolio_with_query(
-                &format!("uaid:{uaid_hex}"),
-                Some(UaidPortfolioQuery {
-                    asset_id: Some(asset_id.clone()),
-                }),
-            )
-        })
-        .expect("portfolio call succeeds");
-
-        let snapshot = snapshots
-            .lock()
-            .expect("snapshot lock")
-            .first()
-            .cloned()
-            .expect("snapshot captured");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert!(
-            snapshot
-                .url
-                .query_pairs()
-                .any(|(name, value)| name == "asset_id" && value == asset_id)
-        );
-    }
-
-    #[test]
-    fn get_uaid_bindings_parses_payload() {
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let client = client_with_base_url(base_url());
-        let uaid_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab";
-        let payload = format!(
-            r#"{{
-  "uaid":"uaid:{uaid_hex}",
-  "dataspaces":[
-    {{
-      "dataspace_id":0,
-      "dataspace_alias":"universal",
-      "accounts":["sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"]
-    }},
-    {{
-      "dataspace_id":11,
-      "dataspace_alias":"cbdc",
-      "accounts":[
-        "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
-      ]
-    }}
-  ]
-}}"#
-        );
-        let response = json_response(StatusCode::OK, &payload);
-        let result = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_uaid_bindings(&format!("uaid:{uaid_hex}"))
-        })
-        .expect("bindings call succeeds");
-        assert_eq!(result.dataspaces.len(), 2);
-        assert_eq!(result.dataspaces[1].accounts.len(), 2);
-
-        let snapshot = snapshots
-            .lock()
-            .expect("snapshot lock")
-            .first()
-            .cloned()
-            .expect("snapshot captured");
-        assert_eq!(
-            snapshot.url.path(),
-            format!("/v1/space-directory/uaids/uaid:{uaid_hex}")
-        );
-    }
-
-    #[test]
-    fn get_uaid_manifests_supports_query_and_parsing() {
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let client = client_with_base_url(base_url());
-        let uaid_hex = "0f4d86b20839a8ddbe8a1a3d21cf1c502d49f3f79f0fa1cd88d5f24c56c0ab11";
-        let manifest_hash = "b1".repeat(32);
-        let manifest_json = include_str!(
-            "../../../fixtures/space_directory/capability/cbdc_wholesale.manifest.json"
-        );
-        let payload = format!(
-            r#"{{
-  "uaid":"uaid:{uaid}",
-  "total":1,
-  "manifests":[
-    {{
-      "dataspace_id":11,
-      "dataspace_alias":"cbdc",
-      "manifest_hash":"{hash}",
-      "status":"Active",
-      "lifecycle":{{"activated_epoch":4097,"expired_epoch":null,"revocation":null}},
-      "accounts":["sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"],
-      "manifest":{manifest}
-    }}
-  ]
-}}"#,
-            manifest = manifest_json.trim(),
-            uaid = uaid_hex,
-            hash = manifest_hash.as_str()
-        );
-        let response = json_response(StatusCode::OK, &payload);
-        let query = UaidManifestQuery {
-            dataspace_id: Some(11),
-            status: Some(UaidManifestStatusFilter::Inactive),
-            limit: Some(5),
-            offset: Some(2),
-        };
-        let result = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_uaid_manifests(&format!("uaid:{uaid_hex}"), Some(query))
-        })
-        .expect("manifests call succeeds");
-
-        assert_eq!(result.total, Some(1));
-        assert_eq!(result.manifests.len(), 1);
-        let record = &result.manifests[0];
-        assert_eq!(record.status, UaidManifestStatus::Active);
-        assert_eq!(record.manifest.entries.len(), 2);
-        assert_eq!(record.lifecycle.activated_epoch, Some(4097));
-        assert_eq!(record.manifest_hash, manifest_hash);
-
-        let snapshot = snapshots
-            .lock()
-            .expect("snapshot lock")
-            .first()
-            .cloned()
-            .expect("snapshot captured");
-        assert_eq!(
-            snapshot.url.path(),
-            format!("/v1/space-directory/uaids/uaid:{uaid_hex}/manifests")
-        );
-        assert_eq!(
-            snapshot.url.query(),
-            Some("dataspace=11&status=inactive&limit=5&offset=2")
-        );
-    }
-
-    #[test]
-    fn get_public_lane_validators_omits_query_params() {
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let client = client_with_base_url(base_url());
-        let response = json_response(StatusCode::OK, r#"{"lane_id":7,"total":0,"items":[]}"#);
-        let snapshot_store = Arc::clone(&snapshots);
-        let payload = with_mock_http(respond_with(&snapshot_store, response), || {
-            client.get_public_lane_validators(LaneId::new(7))
-        })
-        .expect("request succeeds");
-        assert_eq!(payload["lane_id"].as_u64(), Some(7));
-        let snapshot = snapshots
-            .lock()
-            .expect("snapshot lock")
-            .first()
-            .cloned()
-            .expect("snapshot captured");
-        assert_eq!(snapshot.url.path(), "/v1/nexus/public-lanes/7/validators");
-        assert_eq!(snapshot.url.query(), None);
-    }
-
-    #[test]
-    fn get_lane_lifecycle_status_requests_typed_negotiated_snapshot() {
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let client = client_with_base_url(base_url());
-        let expected = lifecycle_status_fixture(true);
-        let body = norito::json::to_string(&expected).expect("lifecycle status JSON");
-        let response = json_response(StatusCode::OK, &body);
-        let snapshot_store = Arc::clone(&snapshots);
-        let actual = with_mock_http(respond_with(&snapshot_store, response), || {
-            client.get_lane_lifecycle_status()
-        })
-        .expect("lifecycle status request succeeds");
-        assert_eq!(actual, expected);
-
-        let snapshot = snapshots
-            .lock()
-            .expect("snapshot lock")
-            .first()
-            .cloned()
-            .expect("snapshot captured");
-        assert_eq!(snapshot.url.path(), torii_uri::NEXUS_LANE_LIFECYCLE);
-        assert!(snapshot.headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("accept")
-                && value == client.wire_format_preference.accept_header()
-        }));
-    }
-
-    #[test]
-    fn submit_lane_lifecycle_rejects_disabled_status_without_posting_transaction() {
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let client = client_with_base_url(base_url());
-        let status = lifecycle_status_fixture(false);
-        let body = norito::json::to_string(&status).expect("lifecycle status JSON");
-        let response = json_response(StatusCode::OK, &body);
-        let snapshot_store = Arc::clone(&snapshots);
-        let error = with_mock_http(respond_with(&snapshot_store, response), || {
-            client.submit_lane_lifecycle_blocking(LaneLifecyclePlan::default())
-        })
-        .expect_err("disabled Nexus must fail before transaction submission");
-        assert!(error.to_string().contains("disabled"));
-        assert_eq!(snapshots.lock().expect("snapshot lock").len(), 1);
-    }
-
-    #[test]
-    fn get_public_lane_stake_filters_validator() {
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let client = client_with_base_url(base_url());
-        let response = json_response(StatusCode::OK, r#"{"lane_id":1,"total":0,"items":[]}"#);
-        let snapshot_store = Arc::clone(&snapshots);
-        let payload = with_mock_http(respond_with(&snapshot_store, response), || {
-            client.get_public_lane_stake(
-                LaneId::new(1),
-                Some("sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE"),
-            )
-        })
-        .expect("request succeeds");
-        assert_eq!(payload["total"].as_u64(), Some(0));
-        let snapshot = snapshots
-            .lock()
-            .expect("snapshot lock")
-            .first()
-            .cloned()
-            .expect("snapshot captured");
-        assert_eq!(snapshot.url.path(), "/v1/nexus/public-lanes/1/stake");
-        assert!(snapshot.url.query_pairs().any(|pair| pair
-            == (
-                "validator".into(),
-                "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE".into()
-            )));
-    }
-
-    #[test]
-    fn get_public_lane_pending_rewards_sets_filters() {
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let client = client_with_base_url(base_url());
-        let response = json_response(StatusCode::OK, r#"{"lane_id":0,"total":0,"items":[]}"#);
-        let snapshot_store = Arc::clone(&snapshots);
-        let payload = with_mock_http(respond_with(&snapshot_store, response), || {
-            client.get_public_lane_pending_rewards(
-                LaneId::new(0),
-                "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
-                Some(5),
-            )
-        })
-        .expect("request succeeds");
-        assert_eq!(payload["total"].as_u64(), Some(0));
-        let snapshot = snapshots
-            .lock()
-            .expect("snapshot lock")
-            .first()
-            .cloned()
-            .expect("snapshot captured");
-        assert_eq!(
-            snapshot.url.path(),
-            "/v1/nexus/public-lanes/0/rewards/pending"
-        );
-        let pairs: Vec<_> = snapshot.url.query_pairs().collect();
-        assert!(pairs.contains(&(
-            "account".into(),
-            "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE".into()
-        )));
-        assert!(pairs.contains(&("upto_epoch".into(), "5".into())));
-    }
-
-    #[test]
-    fn get_explorer_account_qr_parses_payload_and_omits_query_params() {
-        let account_id = ALICE_ID.to_string();
-        let address = AccountAddress::from_account_id(&ALICE_ID).expect("address from account");
-        let i105_literal = address.to_i105().expect("i105 literal");
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let client = client_with_base_url(base_url());
-        let payload = format!(
-            r#"{{
-  "canonical_id":"{account_id}",
-  "literal":"{i105_literal}",
-  "network_prefix":73,
-  "error_correction":"M",
-  "modules":192,
-  "qr_version":5,
-  "svg":"<svg i105 />"
-}}"#
-        );
-        let response = json_response(StatusCode::OK, &payload);
-        let snapshot_store = Arc::clone(&snapshots);
-        let qr = with_mock_http(respond_with(&snapshot_store, response), || {
-            client.get_explorer_account_qr(&account_id)
-        })
-        .expect("explorer QR request succeeds");
-        assert_eq!(qr.canonical_id, account_id);
-        assert_eq!(qr.literal, i105_literal);
-        assert_eq!(qr.network_prefix, 73);
-        assert_eq!(qr.modules, 192);
-        assert_eq!(qr.qr_version, 5);
-        assert_eq!(qr.error_correction, "M");
-        let snapshot = snapshots
-            .lock()
-            .expect("snapshot lock")
-            .first()
-            .cloned()
-            .expect("snapshot captured");
-        let expected_url = join_torii_url(
-            &client.torii_url,
-            &format!("v1/explorer/accounts/{account_id}/qr"),
-        );
-        assert_eq!(snapshot.url.path(), expected_url.path());
-        assert_eq!(snapshot.url.query(), None);
-        assert!(
-            snapshot.headers.iter().any(|(name, value)| {
-                name.eq_ignore_ascii_case("accept") && value == APPLICATION_JSON
-            }),
-            "request should set Accept: application/json"
-        );
-    }
-
-    #[test]
-    fn txs_same_except_for_nonce_have_different_hashes() {
-        let client = Client::new(Config {
-            transaction_add_nonce: true,
-            ..config_factory()
-        });
-
-        let build_transaction = || {
-            client.build_transaction(
-                Vec::<InstructionBox>::new(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                Metadata::default(),
-            )
-        };
-        let tx1 = build_transaction();
-        let tx2 = build_transaction();
-        assert_ne!(tx1.hash(), tx2.hash());
-
-        let tx2 = {
-            let mut tx = TransactionBuilder::new(
-                client.chain.clone(),
-                client.account.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_executable(tx1.instructions().clone())
-            .with_metadata(tx1.metadata().clone());
-
-            tx.set_creation_time(tx1.creation_time());
-            if let Some(nonce) = tx1.nonce() {
-                tx.set_nonce(nonce);
-            }
-            if let Some(transaction_ttl) = client.transaction_ttl {
-                tx.set_ttl(transaction_ttl);
-            }
-
-            client.sign_transaction(tx)
-        };
-        assert_eq!(tx1.hash(), tx2.hash());
-    }
-
-    #[test]
-    fn try_sign_transaction_attaches_verifiable_signature() {
-        let client = client_with_base_url(base_url());
-        let builder = TransactionBuilder::new(
-            client.chain.clone(),
-            client.account.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "client checked signing".into())])
-        .with_metadata(Metadata::default());
-
-        let tx = client
-            .try_sign_transaction(builder)
-            .expect("client transaction signing should succeed");
-
-        tx.verify_signature()
-            .expect("client transaction signature must verify");
-        assert_eq!(tx.authority(), &client.account);
-    }
-
-    #[test]
-    fn submit_transaction_uses_norito_content_type_header_and_signed_transaction_payload() {
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let capabilities_body = compatible_capabilities_body();
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: RequestSnapshot| {
-                let path = snapshot.url.path().to_string();
-                store.lock().expect("snapshot lock").push(snapshot);
-                let response = if path == "/v1/node/capabilities" {
-                    json_response(StatusCode::OK, &capabilities_body)
-                } else {
-                    HttpResponse::builder()
-                        .status(StatusCode::OK)
-                        .body(Vec::new())
-                        .expect("response build")
-                };
-                Ok(response)
-            }
-        };
-
-        with_mock_http(responder, || {
-            let mut client = client_with_base_url(base_url());
-            client
-                .headers
-                .insert("Content-Type".to_string(), "text/plain".to_string());
-            let tx = client.build_transaction(
-                Vec::<InstructionBox>::new(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                Metadata::default(),
-            );
-            client
-                .submit_transaction(&tx)
-                .expect("transaction submission succeeds");
-        });
-
-        let store_guard = store.lock().expect("snapshot lock");
-        assert_eq!(
-            store_guard.len(),
-            2,
-            "expected node capabilities + transaction requests"
-        );
-        let capabilities_snapshot = store_guard
-            .iter()
-            .find(|snapshot| snapshot.url.path() == "/v1/node/capabilities")
-            .expect("capabilities snapshot captured");
-        assert_single_accept_header(capabilities_snapshot, APPLICATION_JSON);
-        let snapshot = store_guard
-            .iter()
-            .find(|snapshot| snapshot.url.path() == torii_uri::TRANSACTION)
-            .cloned()
-            .expect("transaction snapshot captured");
-        let content_type_headers: Vec<_> = snapshot
-            .headers
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-            .collect();
-        assert_eq!(
-            content_type_headers.len(),
-            1,
-            "expected a single Content-Type header: {:?}",
-            snapshot.headers
-        );
-        assert_eq!(
-            content_type_headers[0].1.as_str(),
-            APPLICATION_NORITO,
-            "transaction requests must advertise Norito payloads"
-        );
-        SignedTransaction::decode_all_versioned(&snapshot.body)
-            .expect("transaction request body must be a versioned SignedTransaction");
-        assert!(
-            TransactionEntrypoint::decode_all_versioned(&snapshot.body).is_err(),
-            "public /transaction requests must not use internal TransactionEntrypoint envelopes"
-        );
-    }
-
-    #[test]
-    fn get_node_capabilities_json_requests_json_accept() {
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, &compatible_capabilities_body());
-
-        with_mock_http(respond_with(&store, response), || {
-            let client = client_with_base_url(base_url());
-            let capabilities = client
-                .get_node_capabilities_json()
-                .expect("node capabilities should decode");
-            assert_eq!(
-                parse_required_u64(
-                    capabilities.get("data_model_version"),
-                    "node capabilities data_model_version"
-                )
-                .expect("data model version field"),
-                u64::from(DATA_MODEL_VERSION)
-            );
-        });
-
-        let store_guard = store.lock().expect("snapshot lock");
-        assert_eq!(store_guard.len(), 1);
-        assert_eq!(store_guard[0].url.path(), "/v1/node/capabilities");
-        assert_single_accept_header(&store_guard[0], APPLICATION_JSON);
-    }
-
-    #[test]
-    fn prepared_transaction_payload_preserves_hash_and_versioned_bytes() {
-        let client = client_with_base_url(base_url());
-        let tx = client.build_transaction(
-            Vec::<InstructionBox>::new(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            Metadata::default(),
-        );
-        let prepared = client.prepare_transaction_payload(&tx);
-
-        assert_eq!(prepared.hash(), tx.hash());
-        SignedTransaction::decode_all_versioned(prepared.as_bytes())
-            .expect("prepared payload must be a versioned SignedTransaction");
-        assert!(
-            TransactionEntrypoint::decode_all_versioned(prepared.as_bytes()).is_err(),
-            "prepared payload must not use internal TransactionEntrypoint envelopes"
-        );
-    }
-
-    #[test]
-    fn prepared_transaction_payload_allows_foreign_chain_for_server_rejection_tests() {
-        let client = client_with_base_url(base_url());
-        let (authority, keypair) = gen_account_in("foreign-chain-authority");
-        let tx = TransactionBuilder::new(
-            ChainId::from("foreign-chain"),
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions(Vec::<InstructionBox>::new())
-        .try_sign(keypair.private_key())
-        .expect("foreign-chain fixture transaction should sign");
-        let prepared = client.prepare_transaction_payload(&tx);
-
-        assert_eq!(prepared.hash(), tx.hash());
-        let decoded = SignedTransaction::decode_all_versioned(prepared.as_bytes())
-            .expect("prepared payload must decode as the original signed transaction");
-        assert_eq!(decoded.chain(), tx.chain());
-    }
-
-    #[test]
-    fn submit_prepared_transaction_payload_reuses_encoded_body() {
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let capabilities_body = compatible_capabilities_body();
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: RequestSnapshot| {
-                let path = snapshot.url.path().to_string();
-                store.lock().expect("snapshot lock").push(snapshot);
-                let response = if path == "/v1/node/capabilities" {
-                    json_response(StatusCode::OK, &capabilities_body)
-                } else {
-                    HttpResponse::builder()
-                        .status(StatusCode::OK)
-                        .body(Vec::new())
-                        .expect("response build")
-                };
-                Ok(response)
-            }
-        };
-
-        let expected_hash = with_mock_http(responder, || {
-            let mut client = client_with_base_url(base_url());
-            client
-                .headers
-                .insert("Content-Type".to_string(), "text/plain".to_string());
-            let tx = client.build_transaction(
-                Vec::<InstructionBox>::new(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                Metadata::default(),
-            );
-            let prepared = client.prepare_transaction_payload(&tx);
-            let hash = client
-                .submit_prepared_transaction_payload(&prepared)
-                .expect("prepared transaction submission succeeds");
-            assert_eq!(hash, prepared.hash());
-            hash
-        });
-
-        let store_guard = store.lock().expect("snapshot lock");
-        let snapshot = store_guard
-            .iter()
-            .find(|snapshot| snapshot.url.path() == torii_uri::TRANSACTION)
-            .cloned()
-            .expect("transaction snapshot captured");
-        let submitted = SignedTransaction::decode_all_versioned(&snapshot.body)
-            .expect("transaction request body must be a versioned SignedTransaction");
-        assert_eq!(submitted.hash(), expected_hash);
-    }
-
-    #[test]
-    fn submit_transaction_rejects_mismatched_data_model_version() {
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let mismatched = DATA_MODEL_VERSION + 1;
-        let capabilities_body = capabilities_body_with(
-            Some(mismatched),
-            Some(&signed_transaction_schema_hash_hex()),
-        );
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot| {
-                store.lock().expect("snapshot lock").push(snapshot);
-                Ok(json_response(StatusCode::OK, &capabilities_body))
-            }
-        };
-
-        with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            let tx = client.build_transaction(
-                Vec::<InstructionBox>::new(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                Metadata::default(),
-            );
-            let err = client
-                .submit_transaction(&tx)
-                .expect_err("transaction submission should fail");
-            let err = err
-                .downcast_ref::<DataModelCompatibilityError>()
-                .expect("compatibility error");
-            assert!(
-                matches!(
-                    err,
-                    DataModelCompatibilityError::Mismatch {
-                        expected: DATA_MODEL_VERSION,
-                        actual,
-                    } if *actual == mismatched
-                ),
-                "unexpected error: {err:?}"
-            );
-        });
-
-        let store_guard = store.lock().expect("snapshot lock");
-        assert_eq!(
-            store_guard.len(),
-            1,
-            "only node capabilities should be fetched"
-        );
-        assert_eq!(store_guard[0].url.path(), "/v1/node/capabilities");
-    }
-
-    #[test]
-    fn submit_transaction_rejects_missing_data_model_version() {
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let responder = respond_with(&store, json_response(StatusCode::OK, "{}"));
-
-        with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            let tx = client.build_transaction(
-                Vec::<InstructionBox>::new(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                Metadata::default(),
-            );
-            let err = client
-                .submit_transaction(&tx)
-                .expect_err("transaction submission should fail");
-            let err = err
-                .downcast_ref::<DataModelCompatibilityError>()
-                .expect("compatibility error");
-            assert!(
-                matches!(
-                    err,
-                    DataModelCompatibilityError::Missing {
-                        expected: DATA_MODEL_VERSION
-                    }
-                ),
-                "unexpected error: {err:?}"
-            );
-        });
-
-        let store_guard = store.lock().expect("snapshot lock");
-        assert_eq!(
-            store_guard.len(),
-            1,
-            "only node capabilities should be fetched"
-        );
-        assert_eq!(store_guard[0].url.path(), "/v1/node/capabilities");
-    }
-
-    #[test]
-    fn submit_transaction_rejects_missing_signed_transaction_schema_hash() {
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let responder = respond_with(
-            &store,
-            json_response(
-                StatusCode::OK,
-                &capabilities_body_with(Some(DATA_MODEL_VERSION), None),
-            ),
-        );
-
-        with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            let tx = client.build_transaction(
-                Vec::<InstructionBox>::new(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                Metadata::default(),
-            );
-            let err = client
-                .submit_transaction(&tx)
-                .expect_err("transaction submission should fail");
-            let err = err
-                .downcast_ref::<TransactionSchemaCompatibilityError>()
-                .expect("schema compatibility error");
-            assert!(
-                matches!(
-                    err,
-                    TransactionSchemaCompatibilityError::Missing { expected }
-                    if *expected == signed_transaction_schema_hash_hex()
-                ),
-                "unexpected error: {err:?}"
-            );
-        });
-
-        let store_guard = store.lock().expect("snapshot lock");
-        assert_eq!(
-            store_guard.len(),
-            1,
-            "only node capabilities should be fetched"
-        );
-        assert_eq!(store_guard[0].url.path(), "/v1/node/capabilities");
-    }
-
-    #[test]
-    fn submit_transaction_rejects_invalid_signed_transaction_schema_hash() {
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let responder = respond_with(
-            &store,
-            json_response(
-                StatusCode::OK,
-                &capabilities_body_with(Some(DATA_MODEL_VERSION), Some("ABC123")),
-            ),
-        );
-
-        with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            let tx = client.build_transaction(
-                Vec::<InstructionBox>::new(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                Metadata::default(),
-            );
-            let err = client
-                .submit_transaction(&tx)
-                .expect_err("transaction submission should fail");
-            let err = err
-                .downcast_ref::<TransactionSchemaCompatibilityError>()
-                .expect("schema compatibility error");
-            assert!(
-                matches!(
-                    err,
-                    TransactionSchemaCompatibilityError::Invalid {
-                        expected,
-                        actual,
-                        details,
-                    } if *expected == signed_transaction_schema_hash_hex()
-                        && actual.as_deref() == Some("ABC123")
-                        && details.contains("32 lowercase hex chars")
-                ),
-                "unexpected error: {err:?}"
-            );
-        });
-
-        let store_guard = store.lock().expect("snapshot lock");
-        assert_eq!(
-            store_guard.len(),
-            1,
-            "only node capabilities should be fetched"
-        );
-        assert_eq!(store_guard[0].url.path(), "/v1/node/capabilities");
-    }
-
-    #[test]
-    fn submit_transaction_rejects_mismatched_signed_transaction_schema_hash() {
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let responder = respond_with(
-            &store,
-            json_response(
-                StatusCode::OK,
-                &capabilities_body_with(
-                    Some(DATA_MODEL_VERSION),
-                    Some("00000000000000000000000000000000"),
-                ),
-            ),
-        );
-
-        with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            let tx = client.build_transaction(
-                Vec::<InstructionBox>::new(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                Metadata::default(),
-            );
-            let err = client
-                .submit_transaction(&tx)
-                .expect_err("transaction submission should fail");
-            let err = err
-                .downcast_ref::<TransactionSchemaCompatibilityError>()
-                .expect("schema compatibility error");
-            assert!(
-                matches!(
-                    err,
-                    TransactionSchemaCompatibilityError::Mismatch { expected, actual }
-                    if *expected == signed_transaction_schema_hash_hex()
-                        && actual == "00000000000000000000000000000000"
-                ),
-                "unexpected error: {err:?}"
-            );
-        });
-
-        let store_guard = store.lock().expect("snapshot lock");
-        assert_eq!(
-            store_guard.len(),
-            1,
-            "only node capabilities should be fetched"
-        );
-        assert_eq!(store_guard[0].url.path(), "/v1/node/capabilities");
-    }
-
-    #[test]
-    fn submit_transaction_tolerates_rate_limited_capabilities_probe() {
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: RequestSnapshot| {
-                let path = snapshot.url.path().to_string();
-                store.lock().expect("snapshot lock").push(snapshot);
-                let response = if path == "/v1/node/capabilities" {
-                    HttpResponse::builder()
-                        .status(StatusCode::TOO_MANY_REQUESTS)
-                        .body(b"rate limited".to_vec())
-                        .expect("response build")
-                } else {
-                    HttpResponse::builder()
-                        .status(StatusCode::OK)
-                        .body(Vec::new())
-                        .expect("response build")
-                };
-                Ok(response)
-            }
-        };
-
-        with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            let tx = client.build_transaction(
-                Vec::<InstructionBox>::new(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                Metadata::default(),
-            );
-            client.submit_transaction(&tx).expect(
-                "transaction submission should proceed despite transient capability throttling",
-            );
-            let cached = client
-                .data_model_compatibility
-                .lock()
-                .expect("data model compatibility lock")
-                .clone();
-            assert!(
-                matches!(cached, DataModelCompatibility::Unchecked),
-                "rate-limited probe must not mark compatibility state as checked"
-            );
-        });
-
-        let store_guard = store.lock().expect("snapshot lock");
-        assert_eq!(
-            store_guard.len(),
-            2,
-            "expected node capabilities + transaction requests"
-        );
-        assert_eq!(store_guard[0].url.path(), "/v1/node/capabilities");
-        assert_eq!(store_guard[1].url.path(), torii_uri::TRANSACTION);
-    }
-
-    #[test]
-    fn submit_transaction_tolerates_missing_capabilities_probe() {
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: RequestSnapshot| {
-                let path = snapshot.url.path().to_string();
-                store.lock().expect("snapshot lock").push(snapshot);
-                let response = if path == "/v1/node/capabilities" {
-                    HttpResponse::builder()
-                        .status(StatusCode::NOT_FOUND)
-                        .body(b"not found".to_vec())
-                        .expect("response build")
-                } else {
-                    HttpResponse::builder()
-                        .status(StatusCode::OK)
-                        .body(Vec::new())
-                        .expect("response build")
-                };
-                Ok(response)
-            }
-        };
-
-        with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            let tx = client.build_transaction(
-                Vec::<InstructionBox>::new(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                Metadata::default(),
-            );
-            client.submit_transaction(&tx).expect(
-                "transaction submission should proceed when the capability advert is unavailable",
-            );
-            let cached = client
-                .data_model_compatibility
-                .lock()
-                .expect("data model compatibility lock")
-                .clone();
-            assert!(
-                matches!(cached, DataModelCompatibility::Unchecked),
-                "404 probe must not mark compatibility state as checked"
-            );
-        });
-
-        let store_guard = store.lock().expect("snapshot lock");
-        assert_eq!(
-            store_guard.len(),
-            2,
-            "expected node capabilities + transaction requests"
-        );
-        assert_eq!(store_guard[0].url.path(), "/v1/node/capabilities");
-        assert_eq!(store_guard[1].url.path(), torii_uri::TRANSACTION);
-    }
-
-    #[test]
-    fn submit_transaction_tolerates_server_error_capabilities_probe() {
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: RequestSnapshot| {
-                let path = snapshot.url.path().to_string();
-                store.lock().expect("snapshot lock").push(snapshot);
-                let response = if path == "/v1/node/capabilities" {
-                    HttpResponse::builder()
-                        .status(StatusCode::BAD_GATEWAY)
-                        .body(b"bad gateway".to_vec())
-                        .expect("response build")
-                } else {
-                    HttpResponse::builder()
-                        .status(StatusCode::OK)
-                        .body(Vec::new())
-                        .expect("response build")
-                };
-                Ok(response)
-            }
-        };
-
-        with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            let tx = client.build_transaction(
-                Vec::<InstructionBox>::new(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                Metadata::default(),
-            );
-            client.submit_transaction(&tx).expect(
-                "transaction submission should proceed despite transient capability server errors",
-            );
-            let cached = client
-                .data_model_compatibility
-                .lock()
-                .expect("data model compatibility lock")
-                .clone();
-            assert!(
-                matches!(cached, DataModelCompatibility::Unchecked),
-                "server-error probe must not mark compatibility state as checked"
-            );
-        });
-
-        let store_guard = store.lock().expect("snapshot lock");
-        assert_eq!(
-            store_guard.len(),
-            2,
-            "expected node capabilities + transaction requests"
-        );
-        assert_eq!(store_guard[0].url.path(), "/v1/node/capabilities");
-        assert_eq!(store_guard[1].url.path(), torii_uri::TRANSACTION);
-    }
-
-    #[test]
-    fn submit_transaction_blocking_returns_submit_rejection_without_waiting_for_timeout() {
-        use iroha_data_model::query::{
-            QueryOutput, QueryOutputBatchBox, QueryOutputBatchBoxTuple, QueryResponse,
-        };
-
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let capabilities_body = compatible_capabilities_body();
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: RequestSnapshot| {
-                let path = snapshot.url.path().to_string();
-                store.lock().expect("snapshot lock").push(snapshot);
-                let response = match path.as_str() {
-                    "/v1/node/capabilities" => json_response(StatusCode::OK, &capabilities_body),
-                    p if p == torii_uri::TRANSACTION => json_response(
-                        StatusCode::BAD_REQUEST,
-                        r#"{"code":"transaction_rejected","message":"failed to accept transaction: missing gas limit in fee payment intent"}"#,
-                    ),
-                    p if p == torii_uri::QUERY => {
-                        let response = QueryResponse::Iterable(QueryOutput {
-                            batch: QueryOutputBatchBoxTuple::from_batch(
-                                QueryOutputBatchBox::CommittedTransaction(Vec::new()),
-                            ),
-                            remaining_items: Some(0),
-                            has_more: false,
-                            continue_cursor: None,
-                        });
-                        HttpResponse::builder()
-                            .status(StatusCode::OK)
-                            .header("content-type", APPLICATION_NORITO)
-                            .body(
-                                norito::to_bytes(&response)
-                                    .expect("encode norito committed query response"),
-                            )
-                            .expect("response build")
-                    }
-                    "/v1/pipeline/transactions/status" => HttpResponse::builder()
-                        .status(StatusCode::NO_CONTENT)
-                        .body(Vec::new())
-                        .expect("response build"),
-                    other => panic!("unexpected request path: {other}"),
-                };
-                Ok(response)
-            }
-        };
-
-        with_mock_http(responder, || {
-            let mut client =
-                client_with_base_url(Url::parse("http://127.0.0.1:1/").expect("valid URL"));
-            client.transaction_status_timeout = Duration::from_secs(2);
-            let tx = client.build_transaction(
-                Vec::<InstructionBox>::new(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                Metadata::default(),
-            );
-            let started = Instant::now();
-            let err = client
-                .submit_transaction_blocking(&tx)
-                .expect_err("transaction submission should fail immediately");
-            let elapsed = started.elapsed();
-
-            assert!(
-                elapsed < Duration::from_secs(1),
-                "submit rejection should not wait for the 2s status timeout; elapsed={elapsed:?}"
-            );
-            assert!(
-                err.to_string()
-                    .contains("missing gas limit in fee payment intent")
-            );
-        });
-    }
-
-    #[test]
-    fn submit_transaction_reuses_compatibility_cache_across_equivalent_clients() {
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let capabilities_body = compatible_capabilities_body();
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: RequestSnapshot| {
-                let path = snapshot.url.path().to_string();
-                store.lock().expect("snapshot lock").push(snapshot);
-                let response = if path == "/v1/node/capabilities" {
-                    json_response(StatusCode::OK, &capabilities_body)
-                } else {
-                    HttpResponse::builder()
-                        .status(StatusCode::OK)
-                        .body(Vec::new())
-                        .expect("response build")
-                };
-                Ok(response)
-            }
-        };
-
-        with_mock_http(responder, || {
-            let config = Config {
-                torii_api_url: base_url(),
-                ..config_factory()
-            };
-            let client_a = Client::new(config.clone());
-            let client_b = Client::new(config);
-
-            let tx_a = client_a.build_transaction(
-                Vec::<InstructionBox>::new(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                Metadata::default(),
-            );
-            client_a
-                .submit_transaction(&tx_a)
-                .expect("first transaction submission succeeds");
-
-            let tx_b = client_b.build_transaction(
-                Vec::<InstructionBox>::new(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                Metadata::default(),
-            );
-            client_b
-                .submit_transaction(&tx_b)
-                .expect("second transaction submission succeeds");
-        });
-
-        let store_guard = store.lock().expect("snapshot lock");
-        let capability_requests = store_guard
-            .iter()
-            .filter(|snapshot| snapshot.url.path() == "/v1/node/capabilities")
-            .count();
-        let tx_requests = store_guard
-            .iter()
-            .filter(|snapshot| snapshot.url.path() == torii_uri::TRANSACTION)
-            .count();
-        assert_eq!(
-            capability_requests, 1,
-            "capabilities probe should be shared"
-        );
-        assert_eq!(
-            tx_requests, 2,
-            "both transaction submissions should be sent"
-        );
-    }
-
-    #[test]
-    fn authorization_header() {
-        let config = Config {
-            basic_auth: Some(BasicAuth {
-                web_login: LOGIN.parse().expect("Failed to create valid `WebLogin`"),
-                password: SecretString::new(PASSWORD.to_owned()),
-            }),
-            ..config_factory()
-        };
-        let client = Client::with_headers(config, HashMap::new());
-
-        let value = client
-            .headers
-            .get("Authorization")
-            .expect("Expected `Authorization` header");
-        let expected_value = format!("Basic {ENCRYPTED_CREDENTIALS}");
-        assert_eq!(value, &expected_value);
-    }
-
-    #[test]
-    fn canonical_query_string_sorts_and_encodes() {
-        let canonical = Client::canonical_query_string(Some("b=2&a=3&b=1&space=a+b"));
-        assert_eq!(canonical, "a=3&b=1&b=2&space=a+b");
-    }
-
-    #[test]
-    fn get_config_includes_operator_signature_headers_when_key_configured() {
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let mut client = client_with_base_url(base_url());
-        client.set_operator_key_pair(checked_random_keypair());
-
-        with_mock_http(
-            respond_with(
-                &snapshots,
-                Response::builder()
-                    .status(StatusCode::UNAUTHORIZED)
-                    .body(Vec::new())
-                    .expect("response build"),
-            ),
-            || {
-                let _err = client
-                    .get_config()
-                    .expect_err("mocked unauthorized response should fail");
-            },
-        );
-
-        let snapshot = snapshots
-            .lock()
-            .expect("lock snapshots")
-            .first()
-            .cloned()
-            .expect("request snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(snapshot.url.path(), torii_uri::CONFIGURATION);
-        assert!(
-            snapshot
-                .headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(HEADER_OPERATOR_PUBLIC_KEY)),
-            "missing operator public key header"
-        );
-        assert!(
-            snapshot
-                .headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(HEADER_OPERATOR_TIMESTAMP_MS)),
-            "missing operator timestamp header"
-        );
-        assert!(
-            snapshot
-                .headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(HEADER_OPERATOR_NONCE)),
-            "missing operator nonce header"
-        );
-        assert!(
-            snapshot
-                .headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(HEADER_OPERATOR_SIGNATURE)),
-            "missing operator signature header"
-        );
-    }
-
-    #[test]
-    fn set_config_includes_operator_signature_headers_when_key_configured() {
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let mut client = client_with_base_url(base_url());
-        client.set_operator_key_pair(checked_random_keypair());
-
-        let update = ConfigUpdateDTO {
-            logger: LoggerDTO {
-                level: iroha_data_model::Level::INFO,
-                filter: None,
-            },
-            network_acl: None,
-            network: None,
-            soranet_handshake: None,
-            transport: None,
-            compute_pricing: None,
-        };
-
-        with_mock_http(
-            respond_with(
-                &snapshots,
-                Response::builder()
-                    .status(StatusCode::BAD_REQUEST)
-                    .body(Vec::new())
-                    .expect("response build"),
-            ),
-            || {
-                let _err = client
-                    .set_config(&update)
-                    .expect_err("mocked bad request response should fail");
-            },
-        );
-
-        let snapshot = snapshots
-            .lock()
-            .expect("lock snapshots")
-            .first()
-            .cloned()
-            .expect("request snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.path(), torii_uri::CONFIGURATION);
-        assert!(
-            snapshot
-                .headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(HEADER_OPERATOR_PUBLIC_KEY)),
-            "missing operator public key header"
-        );
-        assert!(
-            snapshot
-                .headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(HEADER_OPERATOR_TIMESTAMP_MS)),
-            "missing operator timestamp header"
-        );
-        assert!(
-            snapshot
-                .headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(HEADER_OPERATOR_NONCE)),
-            "missing operator nonce header"
-        );
-        assert!(
-            snapshot
-                .headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(HEADER_OPERATOR_SIGNATURE)),
-            "missing operator signature header"
-        );
-    }
-
-    #[test]
-    fn sumeragi_operator_endpoints_include_signature_headers_when_key_configured() {
-        type SumeragiEndpointCase = (&'static str, fn(&Client) -> Result<norito::json::Value>);
-        let cases: [SumeragiEndpointCase; 2] = [
-            (
-                "/v1/sumeragi/pacemaker",
-                Client::get_sumeragi_pacemaker_json,
-            ),
-            ("/v1/sumeragi/phases", Client::get_sumeragi_phases_json),
-        ];
-
-        for (path, request) in cases {
-            let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-            let mut client = client_with_base_url(base_url());
-            client.set_operator_key_pair(checked_random_keypair());
-
-            with_mock_http(
-                respond_with(
-                    &snapshots,
-                    Response::builder()
-                        .status(StatusCode::UNAUTHORIZED)
-                        .body(Vec::new())
-                        .expect("response build"),
-                ),
-                || {
-                    let _err =
-                        request(&client).expect_err("mocked unauthorized response should fail");
-                },
-            );
-
-            let snapshot = snapshots
-                .lock()
-                .expect("lock snapshots")
-                .first()
-                .cloned()
-                .expect("request snapshot");
-            assert_eq!(snapshot.method, HttpMethod::GET);
-            assert_eq!(snapshot.url.path(), path);
-            assert!(
-                snapshot.headers.iter().any(|(name, value)| {
-                    name.eq_ignore_ascii_case("accept") && value == APPLICATION_JSON
-                }),
-                "request should set Accept: application/json"
-            );
-            assert!(
-                snapshot
-                    .headers
-                    .iter()
-                    .any(|(name, _)| name.eq_ignore_ascii_case(HEADER_OPERATOR_PUBLIC_KEY)),
-                "missing operator public key header"
-            );
-            assert!(
-                snapshot
-                    .headers
-                    .iter()
-                    .any(|(name, _)| name.eq_ignore_ascii_case(HEADER_OPERATOR_TIMESTAMP_MS)),
-                "missing operator timestamp header"
-            );
-            assert!(
-                snapshot
-                    .headers
-                    .iter()
-                    .any(|(name, _)| name.eq_ignore_ascii_case(HEADER_OPERATOR_NONCE)),
-                "missing operator nonce header"
-            );
-            assert!(
-                snapshot
-                    .headers
-                    .iter()
-                    .any(|(name, _)| name.eq_ignore_ascii_case(HEADER_OPERATOR_SIGNATURE)),
-                "missing operator signature header"
-            );
-            assert!(
-                snapshot
-                    .headers
-                    .iter()
-                    .any(|(name, value)| name.eq_ignore_ascii_case("Accept")
-                        && value == APPLICATION_JSON),
-                "{path} JSON helper must request JSON"
-            );
-        }
-    }
-
-    #[test]
-    fn sumeragi_json_endpoints_request_json() {
-        type SumeragiEndpointCase = (&'static str, fn(&Client) -> Result<norito::json::Value>);
-        let cases: [SumeragiEndpointCase; 3] = [
-            ("/v1/sumeragi/leader", Client::get_sumeragi_leader_json),
-            ("/v1/sumeragi/params", Client::get_sumeragi_params_json),
-            (
-                "/v1/sumeragi/telemetry",
-                Client::get_sumeragi_telemetry_json,
-            ),
-        ];
-
-        for (path, request) in cases {
-            let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-            with_mock_http(
-                respond_with(&snapshots, json_response(StatusCode::OK, "{}")),
-                || request(&client_with_base_url(base_url())),
-            )
-            .expect("JSON endpoint request should decode mocked payload");
-
-            let snapshot = snapshots
-                .lock()
-                .expect("lock snapshots")
-                .first()
-                .cloned()
-                .expect("request snapshot");
-            assert_eq!(snapshot.method, HttpMethod::GET);
-            assert_eq!(snapshot.url.path(), path);
-            assert!(
-                snapshot
-                    .headers
-                    .iter()
-                    .any(|(name, value)| name.eq_ignore_ascii_case("Accept")
-                        && value == APPLICATION_JSON),
-                "{path} JSON helper must request JSON"
-            );
-        }
-    }
-
-    #[test]
-    fn sumeragi_json_endpoints_reject_malformed_ok_payloads() {
-        type SumeragiEndpointCase = (&'static str, fn(&Client) -> Result<norito::json::Value>);
-        let cases: [SumeragiEndpointCase; 3] = [
-            ("/v1/sumeragi/leader", Client::get_sumeragi_leader_json),
-            ("/v1/sumeragi/params", Client::get_sumeragi_params_json),
-            (
-                "/v1/sumeragi/telemetry",
-                Client::get_sumeragi_telemetry_json,
-            ),
-        ];
-
-        for (path, request) in cases {
-            let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-            let err = with_mock_http(
-                respond_with(&snapshots, json_response(StatusCode::OK, r#"{"broken":"#)),
-                || request(&client_with_base_url(base_url())),
-            )
-            .expect_err("malformed successful JSON payload should fail");
-
-            assert!(
-                err.to_string().contains("failed to decode JSON payload"),
-                "{path} returned unexpected error: {err}"
-            );
-            let snapshot = snapshots
-                .lock()
-                .expect("lock snapshots")
-                .first()
-                .cloned()
-                .expect("request snapshot");
-            assert_eq!(snapshot.method, HttpMethod::GET);
-            assert_eq!(snapshot.url.path(), path);
-            assert!(
-                snapshot
-                    .headers
-                    .iter()
-                    .any(|(name, value)| name.eq_ignore_ascii_case("Accept")
-                        && value == APPLICATION_JSON),
-                "{path} JSON helper must request JSON"
-            );
-        }
-    }
-
-    #[test]
-    fn sumeragi_json_endpoints_reject_non_ok_responses_with_context() {
-        type SumeragiEndpointCase = (
-            &'static str,
-            &'static str,
-            fn(&Client) -> Result<norito::json::Value>,
-        );
-        let cases: [SumeragiEndpointCase; 3] = [
-            (
-                "/v1/sumeragi/leader",
-                "Failed to get sumeragi leader",
-                Client::get_sumeragi_leader_json,
-            ),
-            (
-                "/v1/sumeragi/params",
-                "Failed to get sumeragi params",
-                Client::get_sumeragi_params_json,
-            ),
-            (
-                "/v1/sumeragi/telemetry",
-                "Failed to get sumeragi telemetry",
-                Client::get_sumeragi_telemetry_json,
-            ),
-        ];
-
-        for (path, context, request) in cases {
-            let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-            let err = with_mock_http(
-                respond_with(
-                    &snapshots,
-                    json_response(StatusCode::TOO_MANY_REQUESTS, "rate limited"),
-                ),
-                || request(&client_with_base_url(base_url())),
-            )
-            .expect_err("non-OK JSON endpoint response should fail");
-
-            let message = err.to_string();
-            assert!(
-                message.contains(context),
-                "{path} missing context: {message}"
-            );
-            assert!(message.contains("429"), "{path} missing status: {message}");
-            assert!(
-                message.contains("rate limited"),
-                "{path} missing response body: {message}"
-            );
-            let snapshot = snapshots
-                .lock()
-                .expect("lock snapshots")
-                .first()
-                .cloned()
-                .expect("request snapshot");
-            assert_eq!(snapshot.method, HttpMethod::GET);
-            assert_eq!(snapshot.url.path(), path);
-            assert!(
-                snapshot
-                    .headers
-                    .iter()
-                    .any(|(name, value)| name.eq_ignore_ascii_case("Accept")
-                        && value == APPLICATION_JSON),
-                "{path} JSON helper must request JSON"
-            );
-        }
-    }
-
-    #[test]
-    fn sumeragi_vrf_json_endpoints_request_json_and_reject_malformed_payloads() {
-        type SumeragiEndpointCase = (&'static str, fn(&Client) -> Result<norito::json::Value>);
-
-        fn penalties(client: &Client) -> Result<norito::json::Value> {
-            client.get_sumeragi_vrf_penalties_json(7)
-        }
-
-        fn epoch(client: &Client) -> Result<norito::json::Value> {
-            client.get_sumeragi_vrf_epoch_json(7)
-        }
-
-        let cases: [SumeragiEndpointCase; 2] = [
-            ("/v1/sumeragi/vrf/penalties/7", penalties),
-            ("/v1/sumeragi/vrf/epoch/7", epoch),
-        ];
-
-        for (path, request) in cases {
-            let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-            with_mock_http(
-                respond_with(&snapshots, json_response(StatusCode::OK, "{}")),
-                || request(&client_with_base_url(base_url())),
-            )
-            .expect("VRF JSON endpoint should decode mocked payload");
-
-            let snapshot = snapshots
-                .lock()
-                .expect("lock snapshots")
-                .first()
-                .cloned()
-                .expect("request snapshot");
-            assert_eq!(snapshot.method, HttpMethod::GET);
-            assert_eq!(snapshot.url.path(), path);
-            assert!(
-                snapshot
-                    .headers
-                    .iter()
-                    .any(|(name, value)| name.eq_ignore_ascii_case("Accept")
-                        && value == APPLICATION_JSON),
-                "{path} JSON helper must request JSON"
-            );
-
-            let malformed_snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-            let err = with_mock_http(
-                respond_with(
-                    &malformed_snapshots,
-                    json_response(StatusCode::OK, r#"{"broken":"#),
-                ),
-                || request(&client_with_base_url(base_url())),
-            )
-            .expect_err("malformed successful VRF JSON payload should fail");
-
-            assert!(
-                err.to_string().contains("failed to decode JSON payload"),
-                "{path} returned unexpected error: {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn sumeragi_vrf_json_endpoints_reject_non_ok_responses_with_context() {
-        type SumeragiEndpointCase = (
-            &'static str,
-            &'static str,
-            fn(&Client) -> Result<norito::json::Value>,
-        );
-
-        fn penalties(client: &Client) -> Result<norito::json::Value> {
-            client.get_sumeragi_vrf_penalties_json(9)
-        }
-
-        fn epoch(client: &Client) -> Result<norito::json::Value> {
-            client.get_sumeragi_vrf_epoch_json(9)
-        }
-
-        let cases: [SumeragiEndpointCase; 2] = [
-            (
-                "/v1/sumeragi/vrf/penalties/9",
-                "Failed to get sumeragi vrf penalties",
-                penalties,
-            ),
-            (
-                "/v1/sumeragi/vrf/epoch/9",
-                "Failed to get sumeragi vrf epoch",
-                epoch,
-            ),
-        ];
-
-        for (path, context, request) in cases {
-            let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-            let err = with_mock_http(
-                respond_with(
-                    &snapshots,
-                    json_response(
-                        StatusCode::BAD_GATEWAY,
-                        "upstream consensus snapshot failed",
-                    ),
-                ),
-                || request(&client_with_base_url(base_url())),
-            )
-            .expect_err("non-OK VRF JSON endpoint response should fail");
-
-            let message = err.to_string();
-            assert!(
-                message.contains(context),
-                "{path} missing context: {message}"
-            );
-            assert!(message.contains("502"), "{path} missing status: {message}");
-            assert!(
-                message.contains("upstream consensus snapshot failed"),
-                "{path} missing response body: {message}"
-            );
-            let snapshot = snapshots
-                .lock()
-                .expect("lock snapshots")
-                .first()
-                .cloned()
-                .expect("request snapshot");
-            assert_eq!(snapshot.method, HttpMethod::GET);
-            assert_eq!(snapshot.url.path(), path);
-            assert!(
-                snapshot
-                    .headers
-                    .iter()
-                    .any(|(name, value)| name.eq_ignore_ascii_case("Accept")
-                        && value == APPLICATION_JSON),
-                "{path} JSON helper must request JSON"
-            );
-        }
-    }
-
-    #[test]
-    fn sumeragi_operator_json_endpoints_reject_duplicate_key_payloads() {
-        type SumeragiEndpointCase = (&'static str, fn(&Client) -> Result<norito::json::Value>);
-        let cases: [SumeragiEndpointCase; 2] = [
-            (
-                "/v1/sumeragi/pacemaker",
-                Client::get_sumeragi_pacemaker_json,
-            ),
-            ("/v1/sumeragi/phases", Client::get_sumeragi_phases_json),
-        ];
-
-        for (path, request) in cases {
-            let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-            let mut client = client_with_base_url(base_url());
-            client.set_operator_key_pair(checked_random_keypair());
-
-            let err = with_mock_http(
-                respond_with(
-                    &snapshots,
-                    json_response(StatusCode::OK, r#"{"dup":1,"dup":2}"#),
-                ),
-                || request(&client),
-            )
-            .expect_err("duplicate-key successful JSON payload should fail");
-
-            assert!(
-                err.to_string().contains("failed to decode JSON payload"),
-                "{path} returned unexpected error: {err}"
-            );
-            let snapshot = snapshots
-                .lock()
-                .expect("lock snapshots")
-                .first()
-                .cloned()
-                .expect("request snapshot");
-            assert_eq!(snapshot.method, HttpMethod::GET);
-            assert_eq!(snapshot.url.path(), path);
-            assert!(
-                snapshot
-                    .headers
-                    .iter()
-                    .any(|(name, _)| name.eq_ignore_ascii_case(HEADER_OPERATOR_PUBLIC_KEY)),
-                "missing operator public key header"
-            );
-            assert!(
-                snapshot
-                    .headers
-                    .iter()
-                    .any(|(name, _)| name.eq_ignore_ascii_case(HEADER_OPERATOR_TIMESTAMP_MS)),
-                "missing operator timestamp header"
-            );
-            assert!(
-                snapshot
-                    .headers
-                    .iter()
-                    .any(|(name, _)| name.eq_ignore_ascii_case(HEADER_OPERATOR_NONCE)),
-                "missing operator nonce header"
-            );
-            assert!(
-                snapshot
-                    .headers
-                    .iter()
-                    .any(|(name, _)| name.eq_ignore_ascii_case(HEADER_OPERATOR_SIGNATURE)),
-                "missing operator signature header"
-            );
-            assert!(
-                snapshot
-                    .headers
-                    .iter()
-                    .any(|(name, value)| name.eq_ignore_ascii_case("Accept")
-                        && value == APPLICATION_JSON),
-                "{path} JSON helper must request JSON"
-            );
-        }
-    }
-
-    #[test]
-    fn sumeragi_operator_json_endpoints_reject_non_ok_responses_with_context() {
-        type SumeragiEndpointCase = (
-            &'static str,
-            &'static str,
-            fn(&Client) -> Result<norito::json::Value>,
-        );
-        let cases: [SumeragiEndpointCase; 2] = [
-            (
-                "/v1/sumeragi/pacemaker",
-                "Failed to get sumeragi pacemaker",
-                Client::get_sumeragi_pacemaker_json,
-            ),
-            (
-                "/v1/sumeragi/phases",
-                "Failed to get sumeragi phases",
-                Client::get_sumeragi_phases_json,
-            ),
-        ];
-
-        for (path, context, request) in cases {
-            let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-            let mut client = client_with_base_url(base_url());
-            client.set_operator_key_pair(checked_random_keypair());
-
-            let err = with_mock_http(
-                respond_with(
-                    &snapshots,
-                    json_response(StatusCode::FORBIDDEN, "operator key rejected"),
-                ),
-                || request(&client),
-            )
-            .expect_err("non-OK operator JSON endpoint response should fail");
-
-            let message = err.to_string();
-            assert!(
-                message.contains(context),
-                "{path} missing context: {message}"
-            );
-            assert!(message.contains("403"), "{path} missing status: {message}");
-            assert!(
-                message.contains("operator key rejected"),
-                "{path} missing response body: {message}"
-            );
-            let snapshot = snapshots
-                .lock()
-                .expect("lock snapshots")
-                .first()
-                .cloned()
-                .expect("request snapshot");
-            assert_eq!(snapshot.method, HttpMethod::GET);
-            assert_eq!(snapshot.url.path(), path);
-            assert!(
-                snapshot
-                    .headers
-                    .iter()
-                    .any(|(name, _)| name.eq_ignore_ascii_case(HEADER_OPERATOR_PUBLIC_KEY)),
-                "missing operator public key header"
-            );
-            assert!(
-                snapshot
-                    .headers
-                    .iter()
-                    .any(|(name, _)| name.eq_ignore_ascii_case(HEADER_OPERATOR_SIGNATURE)),
-                "missing operator signature header"
-            );
-            assert!(
-                snapshot
-                    .headers
-                    .iter()
-                    .any(|(name, value)| name.eq_ignore_ascii_case("Accept")
-                        && value == APPLICATION_JSON),
-                "{path} JSON helper must request JSON"
-            );
-        }
-    }
-
-    #[test]
-    fn transaction_response_handler_returns_err_on_bad_request() {
-        let response = Response::builder()
-            .status(StatusCode::BAD_REQUEST)
-            .body(Vec::new())
-            .unwrap();
-        assert!(TransactionResponseHandler::handle(&response).is_err());
-    }
-
-    #[test]
-    fn transaction_response_handler_accepts_accepted() {
-        let response = Response::builder()
-            .status(StatusCode::ACCEPTED)
-            .body(Vec::new())
-            .unwrap();
-        assert!(TransactionResponseHandler::handle(&response).is_ok());
-    }
-
-    #[test]
-    fn decode_status_response_returns_err_on_internal_server_error() {
-        let response = Response::builder()
-            .status(StatusCode::INTERNAL_SERVER_ERROR)
-            .body(Vec::new())
-            .expect("Failed to build response");
-        assert!(Client::decode_status_for_test(&response).is_err());
-    }
-
-    #[test]
-    fn decode_parameters_response_returns_err_on_bad_status() {
-        let response = Response::builder()
-            .status(StatusCode::BAD_REQUEST)
-            .body(Vec::new())
-            .expect("Failed to build response");
-        assert!(decode_parameters_for_test(&response).is_err());
-    }
-
-    #[test]
-    fn decode_parameters_response_parses_json_payload() {
-        let params = iroha_data_model::parameter::Parameters::default();
-        let body = norito::json::to_vec(&params).expect("serialize parameters");
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "application/json")
-            .body(body)
-            .expect("build response");
-
-        let decoded = decode_parameters_for_test(&response).expect("decode parameters");
-        assert_eq!(decoded, params);
-    }
-
-    #[test]
-    fn decode_status_allows_json_fallback() {
-        use iroha_telemetry::metrics::{BuildStatus, CryptoStatus, StackStatus, Status as S};
-        // Minimal JSON body with required fields
-        let body = norito::json::to_vec(&S {
-            build: BuildStatus::default(),
-            observed_at_ms: 0,
-            peers: 0,
-            blocks: 0,
-            blocks_non_empty: 0,
-            commit_time_ms: 0,
-            txs_approved: 0,
-            txs_rejected: 0,
-            last_rejection_at_ms: None,
-            txs_rejected_recent_5m: 0,
-            uptime: Uptime(Duration::from_secs(0)),
-            view_changes: 0,
-            queue_size: 0,
-            queue_queued: 0,
-            queue_inflight: 0,
-            last_block_committed_at_ms: 0,
-            last_non_empty_block_committed_at_ms: 0,
-            time_since_last_block_ms: 0,
-            time_since_last_non_empty_block_ms: 0,
-            da_reschedule_total: 0,
-            tx_gossip: TxGossipSnapshot::default(),
-            crypto: CryptoStatus::default(),
-            stack: StackStatus::default(),
-            offline: None,
-            sumeragi: None,
-            governance: GovernanceStatus::default(),
-            offline: None,
-            teu_lane_commit: Vec::new(),
-            teu_dataspace_backlog: Vec::new(),
-            dataspace_catalog: Vec::new(),
-            nexus: None,
-            sorafs_micropayments: Vec::new(),
-            taikai_ingest: Vec::new(),
-            taikai_alias_rotations: Vec::new(),
-            da_receipt_cursors: Vec::new(),
-        })
-        .unwrap();
-
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "application/json")
-            .body(body)
-            .unwrap();
-
-        let decoded = Client::decode_status_for_test(&response).expect("json fallback should work");
-        assert_eq!(decoded.peers, 0);
-    }
-
-    #[test]
-    fn decode_status_prefers_framed_payload() {
-        use iroha_telemetry::metrics::Status as S;
-
-        let status = S {
-            peers: 5,
-            blocks: 9,
-            ..S::default()
-        };
-
-        let body = norito::to_bytes(&status).expect("serialize status");
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(body)
-            .unwrap();
-
-        let decoded = Client::decode_status_for_test(&response).expect("framed decode should work");
-        assert_eq!(decoded.peers, status.peers);
-        assert_eq!(decoded.blocks, status.blocks);
-    }
-
-    fn sample_sumeragi_status() -> SumeragiV2Status {
-        sample_sumeragi_v2_status(12, 5, 2)
-    }
-
-    #[test]
-    fn get_sumeragi_status_prefers_norito_and_handles_json() {
-        let status = sample_sumeragi_status();
-
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let client = client_with_base_url(base_url());
-        let norito_body = norito::to_bytes(&status).expect("serialize status");
-        let norito_response = Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(norito_body)
-            .unwrap();
-        let decoded = with_mock_http(respond_with(&snapshots, norito_response), || {
-            client.get_sumeragi_status()
-        })
-        .expect("call succeeds");
-        assert_eq!(decoded, status);
-        let snapshot = snapshots
-            .lock()
-            .expect("lock snapshots")
-            .first()
-            .cloned()
-            .expect("snapshot captured");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(snapshot.url.path(), "/v1/sumeragi/status");
-        let accept_header: HashMap<_, _> = snapshot
-            .headers
-            .iter()
-            .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
-            .collect();
-        assert_eq!(
-            accept_header.get("accept"),
-            Some(&APPLICATION_NORITO.to_owned()),
-            "client should request Norito payloads for sumeragi status"
-        );
-
-        let json_snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let json_body =
-            norito::json::to_vec(&status).expect("serialize sumeragi status to JSON payload");
-        let json_response = Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(json_body)
-            .unwrap();
-        let decoded_json = with_mock_http(respond_with(&json_snapshots, json_response), || {
-            client.get_sumeragi_status()
-        })
-        .expect("json call succeeds");
-        assert_eq!(decoded_json, status);
-    }
-
-    #[test]
-    fn get_sumeragi_status_rejects_unknown_json_fields() {
-        let client = client_with_base_url(base_url());
-        let mut value =
-            norito::json::to_value(&sample_sumeragi_status()).expect("serialize status fixture");
-        value.as_object_mut().expect("status object").insert(
-            "legacy_height".to_owned(),
-            norito::json::Value::from(12_u64),
-        );
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(norito::json::to_vec(&value).expect("encode adversarial status JSON"))
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let result = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_sumeragi_status()
-        });
-        assert!(result.is_err(), "unknown status fields must be rejected");
-    }
-
-    #[test]
-    fn get_sumeragi_status_rejects_structurally_impossible_norito_and_json() {
-        let client = client_with_base_url(base_url());
-
-        let mut wrong_protocol = sample_sumeragi_status();
-        wrong_protocol.protocol_version += 1;
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(norito::to_bytes(&wrong_protocol).expect("serialize invalid status"))
-            .unwrap();
-        let error = with_mock_http(
-            respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-            || client.get_sumeragi_status(),
-        )
-        .expect_err("wrong protocol must be rejected after Norito decode");
-        assert!(error.to_string().contains("Invalid Sumeragi v2 status"));
-
-        let mut impossible_phase = sample_sumeragi_status();
-        impossible_phase.phase = SumeragiV2StatusPhase::PendingApply;
-        impossible_phase.body_state = SumeragiV2BodyState::Applied;
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(norito::json::to_vec(&impossible_phase).expect("serialize invalid status"))
-            .unwrap();
-        let error = with_mock_http(
-            respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-            || client.get_sumeragi_status(),
-        )
-        .expect_err("inconsistent commit frontier must be rejected after JSON decode");
-        assert!(error.to_string().contains("Invalid Sumeragi v2 status"));
-
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(norito::json::to_vec(&wrong_protocol).expect("serialize invalid status"))
-            .unwrap();
-        let error = with_mock_http(
-            respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-            || client.get_sumeragi_status_json(),
-        )
-        .expect_err("JSON projection helper must validate the typed snapshot");
-        assert!(error.to_string().contains("Invalid Sumeragi v2 status"));
-    }
-
-    #[test]
-    fn get_sumeragi_status_json_requests_json_and_falls_back_to_norito() {
-        let mut status = sample_sumeragi_status();
-        status.height = 43;
-        status.view = 7;
-        status.phase = SumeragiV2StatusPhase::Prepare;
-        status.body_state = SumeragiV2BodyState::Validated;
-        status.last_committed_height = 42;
-        let expected_json =
-            norito::json::to_value(&status).expect("serialize exact Sumeragi v2 status");
-
-        let json_snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let json_body =
-            norito::json::to_vec(&status).expect("serialize sumeragi status endpoint JSON payload");
-        let json_response = Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(json_body)
-            .unwrap();
-        let decoded_json = with_mock_http(respond_with(&json_snapshots, json_response), || {
-            client_with_base_url(base_url()).get_sumeragi_status_json()
-        })
-        .expect("json call succeeds");
-        assert_eq!(decoded_json, expected_json);
-        let json_snapshot = json_snapshots
-            .lock()
-            .expect("lock snapshots")
-            .first()
-            .cloned()
-            .expect("snapshot captured");
-        let json_accept_header: HashMap<_, _> = json_snapshot
-            .headers
-            .iter()
-            .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
-            .collect();
-        assert_eq!(
-            json_accept_header.get("accept"),
-            Some(&APPLICATION_JSON.to_owned()),
-            "json helper should request JSON payloads for sumeragi status"
-        );
-
-        let norito_snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let norito_body = norito::to_bytes(&status).expect("serialize status");
-        let norito_response = Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(norito_body)
-            .unwrap();
-        let decoded_norito =
-            with_mock_http(respond_with(&norito_snapshots, norito_response), || {
-                client_with_base_url(base_url()).get_sumeragi_status_json()
-            })
-            .expect("norito fallback succeeds");
-        assert_eq!(decoded_norito, expected_json);
-
-        let mislabeled_json_snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let mislabeled_json_response = Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(norito::json::to_vec(&status).expect("serialize status endpoint JSON payload"))
-            .unwrap();
-        let decoded_mislabeled_json = with_mock_http(
-            respond_with(&mislabeled_json_snapshots, mislabeled_json_response),
-            || client_with_base_url(base_url()).get_sumeragi_status_json(),
-        )
-        .expect("json fallback succeeds for mislabeled status payload");
-        assert_eq!(decoded_mislabeled_json, expected_json);
-    }
-
-    #[test]
-    fn get_sumeragi_diagnostics_verifies_lane_relay_envelopes() {
-        let client = client_with_base_url(base_url());
-        let (status, relay_envelope) = sample_sumeragi_status_with_relay();
-        assert_eq!(status.lane_relay_envelopes, vec![relay_envelope]);
-        let body = norito::to_bytes(&status).expect("encode status payload");
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(body)
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let decoded = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_sumeragi_diagnostics()
-        })
-        .expect("decode sumeragi status");
-        assert_eq!(decoded.lane_settlement_commitments.len(), 1);
-        assert_eq!(decoded.lane_relay_envelopes.len(), 1);
-    }
-
-    #[test]
-    fn get_sumeragi_diagnostics_rejects_invalid_lane_relay_hash() {
-        let client = client_with_base_url(base_url());
-        let (mut status, relay_envelope) = sample_sumeragi_status_with_relay();
-        let mut tampered = relay_envelope;
-        tampered.settlement_hash =
-            HashOf::from_untyped_unchecked(Hash::prehashed([0xFF; Hash::LENGTH]));
-        status.lane_relay_envelopes = vec![tampered];
-        let body = norito::to_bytes(&status).expect("encode status payload");
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(body)
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let result = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_sumeragi_diagnostics()
-        });
-        assert!(result.is_err(), "tampered relay should be rejected");
-    }
-
-    #[test]
-    fn get_sumeragi_diagnostics_rejects_malformed_autonomous_execution() {
-        let client = client_with_base_url(base_url());
-        let (mut status, _) = sample_sumeragi_status_with_relay();
-        status.autonomous_lane_executions = vec![SumeragiAutonomousLaneExecution {
-            lane_id: LaneId::new(1),
-            dataspace_id: DataSpaceId::new(7),
-            lane_incarnation: Hash::new(b"client-autonomous-incarnation"),
-            lane_block_height: 1,
-            lane_block_view: 0,
-            proposal_height: 1,
-            proposal_view: Some(0),
-            reservation_owner_hash: Hash::new(b"client-autonomous-owner"),
-            proposal_identity_hash: Hash::new(b"client-autonomous-provisional-slot"),
-            reservation_group_hash: Hash::new(b"client-autonomous-reservation-group"),
-            proposal_hash: None,
-            descriptor_hash: None,
-            executable_payload_hash: None,
-            source_bundle_hash: None,
-            merge_entry_hash: None,
-            application_block_height: None,
-            application_block_hash: None,
-            reservation_count: 1,
-            transaction_count: 1,
-            highest_durable_stage: SumeragiAutonomousLaneExecutionStage::ReservationsDurable,
-            stuck_reason: Some(
-                SumeragiAutonomousLaneExecutionStuckReason::AwaitingExecutablePayload,
-            ),
-        }];
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(norito::to_bytes(&status).expect("encode malformed autonomous diagnostics"))
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let error = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_sumeragi_diagnostics()
-        })
-        .expect_err("malformed autonomous execution must fail closed");
-        assert!(
-            error
-                .to_string()
-                .contains("Invalid autonomous lane diagnostics payload")
-        );
-    }
-
-    #[test]
-    fn get_sumeragi_diagnostics_rejects_duplicate_autonomous_execution_identity() {
-        let client = client_with_base_url(base_url());
-        let (mut status, _) = sample_sumeragi_status_with_relay();
-        let row = SumeragiAutonomousLaneExecution {
-            lane_id: LaneId::new(1),
-            dataspace_id: DataSpaceId::new(7),
-            lane_incarnation: Hash::new(b"client-autonomous-incarnation"),
-            lane_block_height: 1,
-            lane_block_view: 0,
-            proposal_height: 1,
-            proposal_view: None,
-            reservation_owner_hash: Hash::new(b"client-autonomous-owner"),
-            proposal_identity_hash: Hash::new(b"client-autonomous-provisional-slot"),
-            reservation_group_hash: Hash::new(b"client-autonomous-reservation-group"),
-            proposal_hash: None,
-            descriptor_hash: None,
-            executable_payload_hash: None,
-            source_bundle_hash: None,
-            merge_entry_hash: None,
-            application_block_height: None,
-            application_block_hash: None,
-            reservation_count: 1,
-            transaction_count: 1,
-            highest_durable_stage: SumeragiAutonomousLaneExecutionStage::ReservationsDurable,
-            stuck_reason: Some(
-                SumeragiAutonomousLaneExecutionStuckReason::AwaitingExecutablePayload,
-            ),
-        };
-        row.validate()
-            .expect("Queue-only client fixture must honestly omit proposal view and final hashes");
-        status.autonomous_lane_executions = vec![row, row];
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(norito::to_bytes(&status).expect("encode duplicate autonomous diagnostics"))
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let error = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_sumeragi_diagnostics()
-        })
-        .expect_err("duplicate autonomous execution identity must fail closed");
-        assert!(
-            error
-                .to_string()
-                .contains("Invalid autonomous lane diagnostics payload")
-        );
-    }
-
-    #[test]
-    fn get_sumeragi_diagnostics_rejects_malformed_native_amx_receipts_in_every_container() {
-        let client = client_with_base_url(base_url());
-        let malformed_receipt = |settlement: &LaneBlockCommitment| NativeAmxReceipt {
-            version: 2,
-            source_id: [0xA5; Hash::LENGTH],
-            chain_id_hash: Hash::new(b"client-native-amx-chain"),
-            plan_digest: Hash::new(b"client-native-amx-plan"),
-            lane_id: settlement.lane_id,
-            dataspace_id: settlement.dataspace_id,
-            lane_incarnation: settlement.lane_incarnation,
-            authority_context_height: 12,
-            lane_block_height: settlement.block_height,
-            lane_block_view: 1,
-            coordinator_proposal_hash: Hash::new(b"client-native-amx-proposal"),
-            legs: Vec::new(),
-        };
-
-        let (mut direct, _) = sample_sumeragi_status_with_relay();
-        let receipt = malformed_receipt(&direct.lane_settlement_commitments[0]);
-        direct.lane_settlement_commitments[0]
-            .native_amx_receipts
-            .push(receipt);
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(norito::to_bytes(&direct).expect("encode malformed direct settlement"))
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let error = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_sumeragi_diagnostics()
-        })
-        .expect_err("malformed direct Native AMX receipt must fail closed");
-        assert!(
-            error
-                .to_string()
-                .contains("Invalid Native AMX receipt diagnostics payload")
-        );
-
-        let (mut relayed, _) = sample_sumeragi_status_with_relay();
-        let receipt = malformed_receipt(&relayed.lane_relay_envelopes[0].settlement_commitment);
-        relayed.lane_relay_envelopes[0]
-            .settlement_commitment
-            .native_amx_receipts
-            .push(receipt);
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(norito::to_bytes(&relayed).expect("encode malformed relay settlement"))
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let error = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_sumeragi_diagnostics()
-        })
-        .expect_err("malformed relayed Native AMX receipt must fail closed");
-        assert!(
-            error
-                .to_string()
-                .contains("Invalid Native AMX receipt diagnostics payload")
-        );
-    }
-
-    #[test]
-    fn get_sumeragi_diagnostics_rejects_malformed_json_payload() {
-        let client = client_with_base_url(base_url());
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(br#"{"lane_relay_envelopes":["#.to_vec())
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let result = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_sumeragi_diagnostics()
-        });
-        assert!(result.is_err(), "malformed json should be rejected");
-    }
-
-    #[test]
-    fn get_sumeragi_diagnostics_rejects_json_payload_missing_required_fields() {
-        let client = client_with_base_url(base_url());
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(br"{}".to_vec())
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let result = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_sumeragi_diagnostics()
-        });
-        assert!(
-            result.is_err(),
-            "structurally invalid json payload should be rejected"
-        );
-
-        let (status, _) = sample_sumeragi_status_with_relay();
-        let mut value = norito::json::to_value(&status).expect("serialize diagnostics fixture");
-        value
-            .as_object_mut()
-            .expect("diagnostics object")
-            .remove("autonomous_lane_executions");
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(norito::json::to_vec(&value).expect("encode incomplete diagnostics JSON"))
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let result = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_sumeragi_diagnostics()
-        });
-        assert!(
-            result.is_err(),
-            "the first-release autonomous diagnostics vector is required"
-        );
-    }
-
-    #[test]
-    fn get_sumeragi_diagnostics_rejects_unknown_json_fields() {
-        let client = client_with_base_url(base_url());
-        let (status, _) = sample_sumeragi_status_with_relay();
-        let mut value = norito::json::to_value(&status).expect("serialize diagnostics fixture");
-        value
-            .as_object_mut()
-            .expect("diagnostics object")
-            .insert("canonical".to_owned(), norito::json::Value::Null);
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(norito::json::to_vec(&value).expect("encode adversarial diagnostics JSON"))
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let result = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_sumeragi_diagnostics()
-        });
-        assert!(
-            result.is_err(),
-            "unknown diagnostics fields must be rejected"
-        );
-    }
-
-    #[test]
-    fn get_sumeragi_diagnostics_rejects_zero_npos_seed() {
-        let client = client_with_base_url(base_url());
-        let (mut status, _) = sample_sumeragi_status_with_relay();
-        status.npos = Some(
-            iroha_data_model::block::consensus::SumeragiNposDiagnostics {
-                epoch_length_blocks: NonZeroU64::new(100).unwrap(),
-                vrf_commit_deadline_offset: NonZeroU64::new(20).unwrap(),
-                vrf_reveal_deadline_offset: NonZeroU64::new(40).unwrap(),
-                epoch_seed: [0; 32],
-                prf_height: 12,
-                prf_view: 5,
-                vrf_penalty_epoch: 1,
-                vrf_committed_no_reveal_total: 0,
-                vrf_no_participation_total: 0,
-                vrf_late_reveals_total: 0,
-            },
-        );
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(norito::json::to_vec(&status).expect("encode invalid diagnostics JSON"))
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let error = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_sumeragi_diagnostics()
-        })
-        .expect_err("zero NPoS seed must be rejected");
-        assert!(error.to_string().contains("epoch seed must be non-zero"));
-    }
-
-    #[test]
-    fn get_sumeragi_diagnostics_accepts_json_payload_without_content_type_header() {
-        let client = client_with_base_url(base_url());
-        let (status, relay_envelope) = sample_sumeragi_status_with_relay();
-        let body = norito::json::to_vec(&status).expect("encode status payload as json");
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .body(body)
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let decoded = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_sumeragi_diagnostics()
-        })
-        .expect("decode sumeragi status without content type");
-        assert_eq!(decoded.lane_relay_envelopes, vec![relay_envelope]);
-    }
-
-    #[test]
-    fn get_cross_lane_transfer_proofs_returns_verified_envelopes() {
-        let client = client_with_base_url(base_url());
-        let (status, relay_envelope) = sample_sumeragi_status_with_relay();
-        let body = norito::to_bytes(&status).expect("encode status payload");
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(body)
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let proofs = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_cross_lane_transfer_proofs()
-        })
-        .expect("decode lane relays");
-        assert_eq!(proofs.len(), 1);
-        assert_eq!(proofs[0].envelope(), &relay_envelope);
-    }
-
-    #[test]
-    fn get_cross_lane_transfer_proofs_accepts_json_status_payload() {
-        let client = client_with_base_url(base_url());
-        let (status, relay_envelope) = sample_sumeragi_status_with_relay();
-        let body = norito::json::to_vec(&status).expect("encode status payload as json");
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(body)
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let proofs = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_cross_lane_transfer_proofs()
-        })
-        .expect("decode lane relays from json payload");
-        assert_eq!(proofs.len(), 1);
-        assert_eq!(proofs[0].envelope(), &relay_envelope);
-    }
-
-    #[test]
-    fn get_cross_lane_transfer_proofs_returns_empty_for_empty_envelopes() {
-        let client = client_with_base_url(base_url());
-        let (mut status, _) = sample_sumeragi_status_with_relay();
-        status.lane_relay_envelopes = Vec::new();
-        let body = norito::to_bytes(&status).expect("encode status payload");
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(body)
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let proofs = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_cross_lane_transfer_proofs()
-        })
-        .expect("empty relay list should decode");
-        assert!(proofs.is_empty(), "expected no cross-lane proofs");
-    }
-
-    #[test]
-    fn get_cross_lane_transfer_proofs_rejects_duplicate_keys() {
-        let client = client_with_base_url(base_url());
-        let (mut status, relay_envelope) = sample_sumeragi_status_with_relay();
-        status.lane_relay_envelopes = vec![relay_envelope.clone(), relay_envelope];
-        let body = norito::to_bytes(&status).expect("encode status payload");
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(body)
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let err = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_cross_lane_transfer_proofs()
-        })
-        .expect_err("duplicates should be rejected");
-        assert!(
-            err.to_string().contains("duplicate relay envelope"),
-            "expected duplicate detection error, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn get_cross_lane_transfer_proofs_rejects_duplicate_keys_from_json_payload() {
-        let client = client_with_base_url(base_url());
-        let (mut status, relay_envelope) = sample_sumeragi_status_with_relay();
-        status.lane_relay_envelopes = vec![relay_envelope.clone(), relay_envelope];
-        let body = norito::json::to_vec(&status).expect("encode status payload as json");
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(body)
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let err = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_cross_lane_transfer_proofs()
-        })
-        .expect_err("duplicate json relay tuples should be rejected");
-        assert!(
-            err.to_string().contains("duplicate relay envelope"),
-            "expected duplicate detection error, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn get_cross_lane_transfer_proofs_accepts_distinct_dataspaces_on_same_lane_and_height() {
-        let client = client_with_base_url(base_url());
-        let (mut status, relay_envelope) = sample_sumeragi_status_with_relay();
-        let second = make_lane_relay_for_status(
-            relay_envelope.lane_id,
-            DataSpaceId::new(relay_envelope.dataspace_id.as_u64() + 1),
-            relay_envelope.block_height,
-            1_700_000_100_000,
-        );
-        status.lane_relay_envelopes = vec![relay_envelope.clone(), second.clone()];
-        let body = norito::to_bytes(&status).expect("encode status payload");
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(body)
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let proofs = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_cross_lane_transfer_proofs()
-        })
-        .expect("decode lane relays");
-        assert_eq!(proofs.len(), 2);
-        assert!(
-            proofs
-                .iter()
-                .any(|proof| proof.envelope() == &relay_envelope)
-        );
-        assert!(proofs.iter().any(|proof| proof.envelope() == &second));
-    }
-
-    #[test]
-    fn get_cross_lane_transfer_proofs_accepts_distinct_lanes_on_same_dataspace_and_height() {
-        let client = client_with_base_url(base_url());
-        let (mut status, relay_envelope) = sample_sumeragi_status_with_relay();
-        let second = make_lane_relay_for_status(
-            LaneId::new(relay_envelope.lane_id.as_u32() + 1),
-            relay_envelope.dataspace_id,
-            relay_envelope.block_height,
-            1_700_000_105_000,
-        );
-        status.lane_relay_envelopes = vec![relay_envelope.clone(), second.clone()];
-        let body = norito::to_bytes(&status).expect("encode status payload");
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(body)
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let proofs = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_cross_lane_transfer_proofs()
-        })
-        .expect("decode lane relays");
-        assert_eq!(proofs.len(), 2);
-        assert!(
-            proofs
-                .iter()
-                .any(|proof| proof.envelope() == &relay_envelope)
-        );
-        assert!(proofs.iter().any(|proof| proof.envelope() == &second));
-    }
-
-    #[test]
-    fn get_cross_lane_transfer_proofs_preserves_envelope_order() {
-        let client = client_with_base_url(base_url());
-        let (mut status, first) = sample_sumeragi_status_with_relay();
-        let second = make_lane_relay_for_status(
-            LaneId::new(first.lane_id.as_u32() + 2),
-            DataSpaceId::new(first.dataspace_id.as_u64() + 3),
-            first.block_height + 4,
-            1_700_000_115_000,
-        );
-        status.lane_relay_envelopes = vec![second.clone(), first.clone()];
-        let body = norito::to_bytes(&status).expect("encode status payload");
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(body)
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let proofs = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_cross_lane_transfer_proofs()
-        })
-        .expect("decode ordered lane relays");
-        assert_eq!(proofs.len(), 2);
-        assert_eq!(proofs[0].envelope(), &second, "first proof order mismatch");
-        assert_eq!(proofs[1].envelope(), &first, "second proof order mismatch");
-    }
-
-    #[test]
-    fn get_cross_lane_transfer_proofs_accepts_same_lane_dataspace_across_heights() {
-        let client = client_with_base_url(base_url());
-        let (mut status, relay_envelope) = sample_sumeragi_status_with_relay();
-        let second = make_lane_relay_for_status(
-            relay_envelope.lane_id,
-            relay_envelope.dataspace_id,
-            relay_envelope.block_height + 1,
-            1_700_000_110_000,
-        );
-        status.lane_relay_envelopes = vec![relay_envelope.clone(), second.clone()];
-        let body = norito::to_bytes(&status).expect("encode status payload");
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(body)
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let proofs = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_cross_lane_transfer_proofs()
-        })
-        .expect("decode lane relays");
-        assert_eq!(proofs.len(), 2);
-        assert!(
-            proofs
-                .iter()
-                .any(|proof| proof.envelope() == &relay_envelope)
-        );
-        assert!(proofs.iter().any(|proof| proof.envelope() == &second));
-    }
-
-    #[test]
-    fn get_cross_lane_transfer_proofs_reports_invalid_relay_before_duplicate_error() {
-        let client = client_with_base_url(base_url());
-        let (mut status, relay_envelope) = sample_sumeragi_status_with_relay();
-        let mut tampered_duplicate = relay_envelope.clone();
-        tampered_duplicate.settlement_hash =
-            HashOf::from_untyped_unchecked(Hash::prehashed([0xAB; Hash::LENGTH]));
-        status.lane_relay_envelopes = vec![relay_envelope, tampered_duplicate];
-        let body = norito::to_bytes(&status).expect("encode status payload");
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(body)
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let err = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_cross_lane_transfer_proofs()
-        })
-        .expect_err("invalid relay must be rejected");
-        let message = err.to_string();
-        assert!(
-            message.contains("Invalid lane relay envelope in status payload"),
-            "unexpected error message: {message}"
-        );
-        assert!(
-            !message.contains("duplicate relay envelope"),
-            "duplicate detection should not run before relay verification: {message}"
-        );
-    }
-
-    #[test]
-    fn get_cross_lane_transfer_proofs_reports_invalid_relay_before_duplicate_error_from_json_payload()
-     {
-        let client = client_with_base_url(base_url());
-        let (mut status, relay_envelope) = sample_sumeragi_status_with_relay();
-        let mut tampered_duplicate = relay_envelope.clone();
-        tampered_duplicate.settlement_hash =
-            HashOf::from_untyped_unchecked(Hash::prehashed([0xAC; Hash::LENGTH]));
-        status.lane_relay_envelopes = vec![relay_envelope, tampered_duplicate];
-        let body = norito::json::to_vec(&status).expect("encode status payload as json");
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(body)
-            .unwrap();
-        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let err = with_mock_http(respond_with(&snapshots, response), || {
-            client.get_cross_lane_transfer_proofs()
-        })
-        .expect_err("invalid json relay must be rejected");
-        let message = err.to_string();
-        assert!(
-            message.contains("Invalid lane relay envelope in status payload"),
-            "unexpected error message: {message}"
-        );
-        assert!(
-            !message.contains("duplicate relay envelope"),
-            "duplicate detection should not run before relay verification: {message}"
-        );
-    }
-
-    #[test]
-    fn sorafs_pin_filter_sets_query_params() {
-        let client = Client::new(config_factory());
-        let url = join_torii_url(&client.torii_url, "v1/sorafs/pin");
-        let filter = SorafsPinListFilter {
-            limit: Some(25),
-            offset: Some(5),
-            status: Some("approved"),
-        };
-        let request = filter
-            .apply(client.default_request(HttpMethod::GET, url))
-            .build()
-            .expect("build request");
-        assert_eq!(
-            request.uri().query(),
-            Some("limit=25&offset=5&status=approved")
-        );
-    }
-
-    #[test]
-    fn sorafs_alias_filter_sets_query_params() {
-        let client = Client::new(config_factory());
-        let url = join_torii_url(&client.torii_url, "v1/sorafs/aliases");
-        let filter = SorafsAliasListFilter {
-            limit: Some(10),
-            offset: Some(3),
-            namespace: Some("docs"),
-            manifest_digest: Some("deadbeef"),
-        };
-        let request = filter
-            .apply(client.default_request(HttpMethod::GET, url))
-            .build()
-            .expect("build request");
-        assert_eq!(
-            request.uri().query(),
-            Some("limit=10&offset=3&namespace=docs&manifest_digest=deadbeef")
-        );
-    }
-
-    #[test]
-    fn sorafs_replication_filter_sets_query_params() {
-        let client = Client::new(config_factory());
-        let url = join_torii_url(&client.torii_url, "v1/sorafs/replication");
-        let filter = SorafsReplicationListFilter {
-            limit: Some(50),
-            offset: Some(2),
-            status: Some("completed"),
-            manifest_digest: Some("abc123"),
-        };
-        let request = filter
-            .apply(client.default_request(HttpMethod::GET, url))
-            .build()
-            .expect("build request");
-        assert_eq!(
-            request.uri().query(),
-            Some("limit=50&offset=2&status=completed&manifest_digest=abc123")
-        );
-    }
-
-    #[test]
-    fn sorafs_repair_filters_set_finalized_cursor_params() {
-        let client = Client::new(config_factory());
-        let url = join_torii_url(&client.torii_url, "v1/sorafs/audit/repair/tasks");
-        let filter = SorafsRepairTasksFilter {
-            finalized: SorafsRepairFinalizedAnchor {
-                expected_finalized_height: Some(7),
-                expected_finalized_block_hash_hex: Some("11"),
-            },
-            limit: Some(25),
-            after_task_id_hex: Some("22"),
-        };
-        let request = filter
-            .apply(client.default_request(HttpMethod::GET, url))
-            .build()
-            .expect("build request");
-        assert_eq!(
-            request.uri().query(),
-            Some(
-                "expected_finalized_height=7&expected_finalized_block_hash_hex=11&limit=25&after_task_id_hex=22"
-            )
-        );
-    }
-
-    #[test]
-    fn sorafs_repair_status_targets_finalized_status_endpoint() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let finalized = SorafsRepairFinalizedAnchor {
-            expected_finalized_height: Some(9),
-            expected_finalized_block_hash_hex: Some("bb"),
-        };
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .get_sorafs_repair_status(&finalized)
-                .expect("repair status request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(snapshot.url.path(), "/v1/sorafs/audit/repair/status");
-        assert_eq!(
-            snapshot.url.query(),
-            Some("expected_finalized_height=9&expected_finalized_block_hash_hex=bb")
-        );
-    }
-
-    #[test]
-    fn sorafs_repair_task_targets_ticket_endpoint() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let finalized = SorafsRepairFinalizedAnchor::default();
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .get_sorafs_repair_task("REP-9", &finalized)
-                .expect("repair task request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(snapshot.url.path(), "/v1/sorafs/audit/repair/tasks/REP-9");
-        assert_eq!(snapshot.url.query(), None);
-    }
-
-    #[test]
-    fn sorafs_repair_task_rejects_route_shaping_ticket_ids() {
-        let client = client_with_base_url(base_url());
-        let finalized = SorafsRepairFinalizedAnchor::default();
-        for ticket_id in [
-            "REP-9/../../status",
-            "REP-9?limit=500",
-            "REP-9#fragment",
-            "REP-9\nX-Injected: true",
-            "rep-9",
-        ] {
-            let error = client
-                .get_sorafs_repair_task(ticket_id, &finalized)
-                .expect_err("noncanonical ticket ID must fail before request construction");
-            assert!(
-                error
-                    .to_string()
-                    .contains("invalid SoraFS repair ticket identifier"),
-                "unexpected error for {ticket_id:?}: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn sorafs_hedging_billing_methods_send_exact_signed_requests() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let checkpoint = "11".repeat(32);
-        let statement_id = "22".repeat(32);
-        let after_statement_id = "33".repeat(32);
-        let projection_cursor = "44".repeat(32);
-        let request_nonce = "55".repeat(32);
-        let proof = SorafsBillingAcknowledgementProof::try_from_hex(&request_nonce, vec![0xA5; 48])
-            .expect("canonical acknowledgement proof");
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .get_sorafs_billing_status()
-                .expect("billing status request");
-            client
-                .get_sorafs_billing_statements(SorafsBillingStatementListFilter {
-                    expected_checkpoint_fingerprint_hex: &checkpoint,
-                    after_statement_id_hex: Some(&after_statement_id),
-                    limit: 25,
-                })
-                .expect("billing statements request");
-            client
-                .get_sorafs_billing_statement(&statement_id, &checkpoint)
-                .expect("billing statement request");
-            client
-                .post_sorafs_billing_statement_acknowledgement(&statement_id, &checkpoint, &proof)
-                .expect("billing acknowledgement request");
-            client
-                .get_sorafs_billing_reconciliation()
-                .expect("billing reconciliation request");
-            client
-                .get_sorafs_hedging_exposure(SorafsHedgingProjectionFilter {
-                    expected_checkpoint_fingerprint_hex: &checkpoint,
-                    after_hex: Some(&projection_cursor),
-                    limit: 50,
-                })
-                .expect("hedging exposure request");
-            client
-                .get_sorafs_hedging_intents(SorafsHedgingProjectionFilter {
-                    expected_checkpoint_fingerprint_hex: &checkpoint,
-                    after_hex: None,
-                    limit: 100,
-                })
-                .expect("hedging intents request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        assert_eq!(snapshots.len(), 7);
-        for (index, snapshot) in snapshots.iter().enumerate() {
-            assert_canonical_account_signed_request(&client, snapshot);
-            assert_eq!(
-                snapshot.max_response_bytes,
-                if index == 2 {
-                    SORAFS_BILLING_STATEMENT_RESPONSE_MAX_BYTES_V1
-                } else {
-                    SORAFS_HEDGING_BILLING_JSON_RESPONSE_MAX_BYTES_V1
-                },
-                "route {index} must retain its endpoint-specific response bound",
-            );
-        }
-
-        assert_eq!(snapshots[0].method, HttpMethod::GET);
-        assert_eq!(snapshots[0].url.path(), "/v1/sorafs/billing/status");
-        assert_eq!(snapshots[0].url.query(), None);
-        assert_single_accept_header(&snapshots[0], APPLICATION_JSON);
-
-        assert_eq!(snapshots[1].method, HttpMethod::GET);
-        assert_eq!(snapshots[1].url.path(), "/v1/sorafs/billing/statements");
-        assert_eq!(
-            snapshots[1].url.query(),
-            Some(
-                format!(
-                    "expected_checkpoint_fingerprint={checkpoint}&after_statement_id={after_statement_id}&limit=25"
-                )
-                .as_str()
-            )
-        );
-        assert_single_accept_header(&snapshots[1], APPLICATION_JSON);
-
-        assert_eq!(snapshots[2].method, HttpMethod::GET);
-        assert_eq!(
-            snapshots[2].url.path(),
-            format!("/v1/sorafs/billing/statements/{statement_id}")
-        );
-        assert_eq!(
-            snapshots[2].url.query(),
-            Some(format!("expected_checkpoint_fingerprint={checkpoint}").as_str())
-        );
-        assert_single_accept_header(&snapshots[2], APPLICATION_NORITO);
-
-        assert_eq!(snapshots[3].method, HttpMethod::POST);
-        assert_eq!(
-            snapshots[3].url.path(),
-            format!("/v1/sorafs/billing/statements/{statement_id}/acknowledgements")
-        );
-        assert_eq!(
-            snapshots[3].url.query(),
-            Some(format!("expected_checkpoint_fingerprint={checkpoint}").as_str())
-        );
-        assert_single_accept_header(&snapshots[3], APPLICATION_JSON);
-        let acknowledgement_headers: HashMap<_, _> = snapshots[3].headers.iter().cloned().collect();
-        assert_eq!(
-            acknowledgement_headers.get("content-type"),
-            Some(&APPLICATION_NORITO.to_owned())
-        );
-        assert_eq!(
-            snapshots[3].body,
-            norito::to_bytes(&proof).expect("encode expected acknowledgement proof")
-        );
-
-        assert_eq!(snapshots[4].method, HttpMethod::GET);
-        assert_eq!(snapshots[4].url.path(), "/v1/sorafs/billing/reconciliation");
-        assert_eq!(snapshots[4].url.query(), None);
-        assert_single_accept_header(&snapshots[4], APPLICATION_JSON);
-
-        assert_eq!(snapshots[5].method, HttpMethod::GET);
-        assert_eq!(snapshots[5].url.path(), "/v1/sorafs/hedging/exposure");
-        assert_eq!(
-            snapshots[5].url.query(),
-            Some(
-                format!(
-                    "expected_checkpoint_fingerprint={checkpoint}&after={projection_cursor}&limit=50"
-                )
-                .as_str()
-            )
-        );
-        assert_single_accept_header(&snapshots[5], APPLICATION_JSON);
-
-        assert_eq!(snapshots[6].method, HttpMethod::GET);
-        assert_eq!(snapshots[6].url.path(), "/v1/sorafs/hedging/intents");
-        assert_eq!(
-            snapshots[6].url.query(),
-            Some(format!("expected_checkpoint_fingerprint={checkpoint}&limit=100").as_str())
-        );
-        assert_single_accept_header(&snapshots[6], APPLICATION_JSON);
-    }
-
-    #[test]
-    fn sorafs_hedging_billing_inputs_are_strict_and_bounded() {
-        let client = client_with_base_url(base_url());
-        let checkpoint = "11".repeat(32);
-        let statement_id = "22".repeat(32);
-
-        for invalid in [
-            "AA".repeat(32),
-            format!("0x{}", "11".repeat(32)),
-            format!(" {}", "11".repeat(32)),
-            "00".repeat(32),
-            "11".repeat(31),
-        ] {
-            let list_error = client
-                .get_sorafs_billing_statements(SorafsBillingStatementListFilter {
-                    expected_checkpoint_fingerprint_hex: &invalid,
-                    after_statement_id_hex: None,
-                    limit: 1,
-                })
-                .expect_err("noncanonical checkpoint must fail before sending");
-            assert!(
-                list_error.to_string().contains("checkpoint fingerprint"),
-                "unexpected checkpoint error for {invalid:?}: {list_error}"
-            );
-
-            let statement_error = client
-                .get_sorafs_billing_statement(&invalid, &checkpoint)
-                .expect_err("noncanonical statement identifier must fail before sending");
-            assert!(
-                statement_error.to_string().contains("statement identifier"),
-                "unexpected statement error for {invalid:?}: {statement_error}"
-            );
-        }
-
-        for limit in [0, 101] {
-            let error = client
-                .get_sorafs_hedging_exposure(SorafsHedgingProjectionFilter {
-                    expected_checkpoint_fingerprint_hex: &checkpoint,
-                    after_hex: None,
-                    limit,
-                })
-                .expect_err("out-of-range page limit must fail before sending");
-            assert!(error.to_string().contains("page limit"));
-        }
-
-        let uppercase_cursor = "AA".repeat(32);
-        let cursor_error = client
-            .get_sorafs_hedging_intents(SorafsHedgingProjectionFilter {
-                expected_checkpoint_fingerprint_hex: &checkpoint,
-                after_hex: Some(&uppercase_cursor),
-                limit: 1,
-            })
-            .expect_err("uppercase cursor must fail before sending");
-        assert!(cursor_error.to_string().contains("projection cursor"));
-
-        let empty_proof = SorafsBillingAcknowledgementProof::try_from_hex(&checkpoint, Vec::new())
-            .expect_err("empty acknowledgement proof must fail");
-        assert!(empty_proof.to_string().contains("authentication proof"));
-        let zero_nonce = SorafsBillingAcknowledgementProof::try_from_hex(&"00".repeat(32), vec![1])
-            .expect_err("zero acknowledgement nonce must fail");
-        assert!(zero_nonce.to_string().contains("request nonce"));
-
-        let proof = SorafsBillingAcknowledgementProof::try_from_hex(&checkpoint, vec![1])
-            .expect("valid proof");
-        let uppercase_checkpoint = "AA".repeat(32);
-        let acknowledgement_error = client
-            .post_sorafs_billing_statement_acknowledgement(
-                &statement_id,
-                &uppercase_checkpoint,
-                &proof,
-            )
-            .expect_err("uppercase acknowledgement anchor must fail before sending");
-        assert!(
-            acknowledgement_error
-                .to_string()
-                .contains("checkpoint fingerprint")
-        );
-    }
-
-    #[test]
-    fn sorafs_moderation_quarantine_filter_sets_query_params() {
-        let client = Client::new(config_factory());
-        let url = join_torii_url(&client.torii_url, "v1/sorafs/moderation/quarantine");
-        let filter = SorafsModerationQuarantineFilter { limit: Some(25) };
-        let request = filter
-            .apply(client.default_request(HttpMethod::GET, url))
-            .build()
-            .expect("build request");
-        assert_eq!(request.uri().query(), Some("limit=25"));
-    }
-
-    #[test]
-    fn sorafs_moderation_quarantine_list_targets_endpoint() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let filter = SorafsModerationQuarantineFilter { limit: Some(7) };
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .get_sorafs_moderation_quarantine(filter)
-                .expect("moderation quarantine list request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(snapshot.url.path(), "/v1/sorafs/moderation/quarantine");
-        assert_eq!(snapshot.url.query(), Some("limit=7"));
-    }
-
-    #[test]
-    fn sorafs_moderation_model_registry_filter_sets_query_params() {
-        let client = Client::new(config_factory());
-        let url = join_torii_url(&client.torii_url, "v1/sorafs/moderation/model-registry");
-        let filter = SorafsModerationModelRegistryFilter { limit: Some(25) };
-        let request = filter
-            .apply(client.default_request(HttpMethod::GET, url))
-            .build()
-            .expect("build request");
-        assert_eq!(request.uri().query(), Some("limit=25"));
-    }
-
-    #[test]
-    fn sorafs_moderation_model_registry_list_targets_endpoint() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let filter = SorafsModerationModelRegistryFilter { limit: Some(11) };
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .get_sorafs_moderation_model_registry(filter)
-                .expect("moderation model registry list request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(snapshot.url.path(), "/v1/sorafs/moderation/model-registry");
-        assert_eq!(snapshot.url.query(), Some("limit=11"));
-    }
-
-    #[test]
-    fn sorafs_moderation_model_registry_repro_manifest_sends_signed_request() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::ACCEPTED, r#"{"schema":"repro"}"#);
-        let manifest_bytes = b"canonical repro manifest bytes";
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .post_sorafs_moderation_model_registry_repro_manifest(manifest_bytes)
-                .expect("moderation model registry repro request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(
-            snapshot.url.path(),
-            "/v1/sorafs/moderation/model-registry/repro-manifests"
-        );
-        let headers: HashMap<_, _> = snapshot.headers.iter().cloned().collect();
-        assert!(headers.contains_key(HEADER_ACCOUNT));
-        assert!(headers.contains_key(HEADER_SIGNATURE));
-        assert!(headers.contains_key(HEADER_TIMESTAMP_MS));
-        assert!(headers.contains_key(HEADER_NONCE));
-        assert_eq!(
-            headers.get("content-type"),
-            Some(&APPLICATION_JSON.to_owned())
-        );
-        assert_eq!(headers.get("accept"), Some(&APPLICATION_JSON.to_owned()));
-
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode request body");
-        let expected_manifest_b64 =
-            base64::engine::general_purpose::STANDARD.encode(manifest_bytes);
-        assert_eq!(
-            body.get("manifest_b64").and_then(JsonValue::as_str),
-            Some(expected_manifest_b64.as_str())
-        );
-    }
-
-    #[test]
-    fn sorafs_moderation_model_registry_corpus_sends_signed_request() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::ACCEPTED, r#"{"schema":"corpus"}"#);
-        let manifest_bytes = b"canonical corpus manifest bytes";
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .post_sorafs_moderation_model_registry_corpus(manifest_bytes)
-                .expect("moderation model registry corpus request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(
-            snapshot.url.path(),
-            "/v1/sorafs/moderation/model-registry/corpora"
-        );
-        let headers: HashMap<_, _> = snapshot.headers.iter().cloned().collect();
-        assert!(headers.contains_key(HEADER_ACCOUNT));
-        assert!(headers.contains_key(HEADER_SIGNATURE));
-        assert!(headers.contains_key(HEADER_TIMESTAMP_MS));
-        assert!(headers.contains_key(HEADER_NONCE));
-
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode request body");
-        let expected_manifest_b64 =
-            base64::engine::general_purpose::STANDARD.encode(manifest_bytes);
-        assert_eq!(
-            body.get("manifest_b64").and_then(JsonValue::as_str),
-            Some(expected_manifest_b64.as_str())
-        );
-    }
-
-    #[test]
-    fn sorafs_moderation_model_registry_rejects_empty_manifest() {
-        let client = client_with_base_url(base_url());
-        let err = client
-            .post_sorafs_moderation_model_registry_repro_manifest(&[])
-            .expect_err("empty manifest must be rejected");
-        assert!(err.to_string().contains("manifest_bytes"));
-    }
-
-    fn moderation_ballot_context_fixture() -> SoraFsModerationBallotContextV1 {
-        SoraFsModerationBallotContextV1 {
-            version: SORAFS_MODERATION_BALLOT_CONTEXT_VERSION_V1,
-            case_id: "case-401".to_string(),
-            evidence_bundle_digest: [0xA1; 32],
-            appeal_finance_config_version: "appeal-fee-v1".to_string(),
-            panel_roster_hash: [0xB2; 32],
-            policy_reference: "moderation-policy-v1".to_string(),
-            evidence_uri: Some("dag://evidence/case-401".to_string()),
-        }
-    }
-
-    fn moderation_ballot_reveal_fixture() -> SoraFsModerationBallotRevealV1 {
-        SoraFsModerationBallotRevealV1 {
-            version: SORAFS_MODERATION_BALLOT_REVEAL_VERSION_V1,
-            context: moderation_ballot_context_fixture(),
-            round_id: "round-7".to_string(),
-            juror_id: "juror-1@moderation".to_string(),
-            choice: SoraFsModerationVoteChoice::Uphold,
-            nonce: vec![0xC3; 32],
-            revealed_at_unix_ms: 0,
-        }
-    }
-
-    fn moderation_ballot_commit_fixture() -> SoraFsModerationBallotCommitV1 {
-        let reveal = moderation_ballot_reveal_fixture();
-        SoraFsModerationBallotCommitV1 {
-            version: SORAFS_MODERATION_BALLOT_COMMIT_VERSION_V1,
-            context: reveal.context.clone(),
-            round_id: reveal.round_id.clone(),
-            juror_id: reveal.juror_id.clone(),
-            commitment_blake2b_256: reveal.compute_commitment(),
-            committed_at_unix_ms: 0,
-        }
-    }
-
-    #[test]
-    fn sorafs_moderation_ballots_filter_sets_query_params() {
-        let client = Client::new(config_factory());
-        let url = join_torii_url(&client.torii_url, "v1/sorafs/moderation/ballots");
-        let filter = SorafsModerationBallotsFilter { limit: Some(25) };
-        let request = filter
-            .apply(client.default_request(HttpMethod::GET, url))
-            .build()
-            .expect("build request");
-        assert_eq!(request.uri().query(), Some("limit=25"));
-    }
-
-    #[test]
-    fn sorafs_moderation_ballot_events_filter_sets_query_params() {
-        let client = Client::new(config_factory());
-        let url = join_torii_url(&client.torii_url, "v1/sorafs/moderation/ballots/events");
-        let filter = SorafsModerationBallotEventsFilter {
-            since: Some(40),
-            limit: Some(25),
-        };
-        let request = filter
-            .apply(client.default_request(HttpMethod::GET, url))
-            .build()
-            .expect("build request");
-        assert_eq!(request.uri().query(), Some("since=40&limit=25"));
-    }
-
-    #[test]
-    fn sorafs_moderation_ballots_list_targets_endpoint() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let filter = SorafsModerationBallotsFilter { limit: Some(13) };
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .get_sorafs_moderation_ballots(filter)
-                .expect("moderation ballots list request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(snapshot.url.path(), "/v1/sorafs/moderation/ballots");
-        assert_eq!(snapshot.url.query(), Some("limit=13"));
-    }
-
-    #[test]
-    fn sorafs_moderation_ballot_get_targets_endpoint() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let filter = SorafsModerationBallotsFilter { limit: Some(5) };
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .get_sorafs_moderation_ballot("case/401", "round 7", filter)
-                .expect("moderation ballot get request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(
-            snapshot.url.path(),
-            "/v1/sorafs/moderation/ballots/case%2F401/round%207"
-        );
-        assert_eq!(snapshot.url.query(), Some("limit=5"));
-    }
-
-    #[test]
-    fn sorafs_moderation_ballot_no_show_plan_targets_endpoint() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .get_sorafs_moderation_ballot_no_show_plan("case/401", "round 7")
-                .expect("moderation ballot no-show plan request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(
-            snapshot.url.path(),
-            "/v1/sorafs/moderation/ballots/case%2F401/round%207/no-show-plan"
-        );
-        assert_eq!(snapshot.url.query(), None);
-    }
-
-    #[test]
-    fn sorafs_moderation_ballot_no_show_plan_rejects_blank_round_id() {
-        let client = client_with_base_url(base_url());
-        let err = client
-            .get_sorafs_moderation_ballot_no_show_plan("case-401", "   ")
-            .expect_err("blank round id must be rejected");
-        assert!(err.to_string().contains("round_id"));
-    }
-
-    #[test]
-    fn sorafs_moderation_ballot_events_targets_endpoint() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let filter = SorafsModerationBallotEventsFilter {
-            since: Some(10),
-            limit: Some(2),
-        };
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .get_sorafs_moderation_ballot_events(filter)
-                .expect("moderation ballot events request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(snapshot.url.path(), "/v1/sorafs/moderation/ballots/events");
-        assert_eq!(snapshot.url.query(), Some("since=10&limit=2"));
-    }
-
-    #[test]
-    fn sorafs_moderation_signed_transaction_routes_use_exact_versioned_norito() {
-        use iroha_data_model::isi::sorafs::SubmitSorafsModerationCommit;
-
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let capabilities_body = compatible_capabilities_body();
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: RequestSnapshot| {
-                let path = snapshot.url.path().to_owned();
-                store.lock().expect("snapshot lock").push(snapshot);
-                let response = if path == "/v1/node/capabilities" {
-                    json_response(StatusCode::OK, &capabilities_body)
-                } else {
-                    HttpResponse::builder()
-                        .status(StatusCode::ACCEPTED)
-                        .body(Vec::new())
-                        .expect("response build")
-                };
-                Ok(response)
-            }
-        };
-        let expected_routes = [
-            (
-                SorafsModerationCommandRoute::SubmitAppeal,
-                "/v1/sorafs/moderation/ballots",
-            ),
-            (
-                SorafsModerationCommandRoute::RegisterEligibility,
-                "/v1/sorafs/moderation/ballots/eligibility",
-            ),
-            (
-                SorafsModerationCommandRoute::FinalizeSortition,
-                "/v1/sorafs/moderation/ballots/sortition",
-            ),
-            (
-                SorafsModerationCommandRoute::AcceptAssignment,
-                "/v1/sorafs/moderation/ballots/assignments/accept",
-            ),
-            (
-                SorafsModerationCommandRoute::ActivateCase,
-                "/v1/sorafs/moderation/ballots/activate",
-            ),
-            (
-                SorafsModerationCommandRoute::SubmitCommit,
-                "/v1/sorafs/moderation/ballots/commits",
-            ),
-            (
-                SorafsModerationCommandRoute::RaiseChallenge,
-                "/v1/sorafs/moderation/ballots/challenges",
-            ),
-            (
-                SorafsModerationCommandRoute::ResolveChallenge,
-                "/v1/sorafs/moderation/ballots/challenges/resolve",
-            ),
-            (
-                SorafsModerationCommandRoute::SubmitReveal,
-                "/v1/sorafs/moderation/ballots/reveals",
-            ),
-            (
-                SorafsModerationCommandRoute::FinalizeCase,
-                "/v1/sorafs/moderation/ballots/tally",
-            ),
-        ];
-
-        let expected_hash = with_mock_http(responder, || {
-            let mut client = client_with_base_url(base_url());
-            client.add_transaction_nonce = true;
-            client.transaction_ttl = Some(Duration::from_secs(1));
-            let commit = moderation_ballot_commit_fixture();
-            let commit_payload = to_bytes(&commit).expect("encode canonical commit");
-            let transaction = client
-                .try_build_sorafs_moderation_transaction(SubmitSorafsModerationCommit::new(
-                    commit_payload.clone(),
-                ))
-                .expect("build exact moderation transaction");
-            transaction
-                .verify_signature()
-                .expect("moderation transaction signature");
-            assert_eq!(
-                transaction.time_to_live(),
-                Some(SORAFS_MODERATION_TRANSACTION_TTL)
-            );
-            assert!(transaction.nonce().is_none());
-            assert!(transaction.metadata().is_empty());
-            let Executable::Instructions(instructions) = transaction.instructions() else {
-                panic!("moderation transaction must contain instructions");
-            };
-            assert_eq!(instructions.len(), 1);
-            let embedded = instructions[0]
-                .as_any()
-                .downcast_ref::<SubmitSorafsModerationCommit>()
-                .expect("exact commit instruction");
-            assert_eq!(embedded.commit_payload(), &commit_payload);
-
-            for (route, _) in expected_routes {
-                client
-                    .post_sorafs_moderation_transaction(route, &transaction)
-                    .expect("moderation transaction route submission");
-            }
-            transaction.hash()
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        assert_eq!(snapshots.len(), expected_routes.len() + 1);
-        for (_, path) in expected_routes {
-            let snapshot = snapshots
-                .iter()
-                .find(|snapshot| snapshot.url.path() == path)
-                .unwrap_or_else(|| panic!("missing moderation route request {path}"));
-            assert_eq!(snapshot.method, HttpMethod::POST);
-            assert_eq!(
-                snapshot
-                    .headers
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-                    .map(|(_, value)| value.as_str()),
-                Some(APPLICATION_NORITO)
-            );
-            assert!(
-                !snapshot
-                    .headers
-                    .iter()
-                    .any(|(name, _)| name.eq_ignore_ascii_case(HEADER_SIGNATURE)),
-                "native transaction routes must not add competing app-auth signatures"
-            );
-            let decoded = SignedTransaction::decode_all_versioned(&snapshot.body)
-                .expect("moderation request body is a versioned SignedTransaction");
-            assert_eq!(decoded.hash(), expected_hash);
-        }
-    }
-
-    #[test]
-    fn sorafs_transparency_readback_filter_sets_query_params() {
-        let client = Client::new(config_factory());
-        let url = join_torii_url(&client.torii_url, "v1/sorafs/transparency/cycles");
-        let filter = SorafsTransparencyReadbackFilter { limit: Some(25) };
-        let request = filter
-            .apply(client.default_request(HttpMethod::GET, url))
-            .build()
-            .expect("build request");
-        assert_eq!(request.uri().query(), Some("limit=25"));
-    }
-
-    #[test]
-    fn sorafs_transparency_cycles_list_targets_endpoint() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let filter = SorafsTransparencyReadbackFilter { limit: Some(13) };
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .get_sorafs_transparency_cycles(filter)
-                .expect("transparency cycles list request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(snapshot.url.path(), "/v1/sorafs/transparency/cycles");
-        assert_eq!(snapshot.url.query(), Some("limit=13"));
-    }
-
-    #[test]
-    fn sorafs_transparency_cycle_get_normalizes_hex_id() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let filter = SorafsTransparencyReadbackFilter { limit: Some(5) };
-        let cycle_id = format!("0x{}", "AB".repeat(16));
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .get_sorafs_transparency_cycle(&cycle_id, filter)
-                .expect("transparency cycle get request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(
-            snapshot.url.path(),
-            format!("/v1/sorafs/transparency/cycles/{}", "ab".repeat(16))
-        );
-        assert_eq!(snapshot.url.query(), Some("limit=5"));
-    }
-
-    #[test]
-    fn sorafs_transparency_cycle_entry_get_normalizes_hex_ids() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let cycle_id = format!("0x{}", "AA".repeat(16));
-        let entry_id = "BB".repeat(16);
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .get_sorafs_transparency_cycle_entry(&cycle_id, &entry_id)
-                .expect("transparency cycle entry get request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(
-            snapshot.url.path(),
-            format!(
-                "/v1/sorafs/transparency/cycles/{}/entries/{}",
-                "aa".repeat(16),
-                "bb".repeat(16)
-            )
-        );
-        assert!(snapshot.url.query().is_none());
-    }
-
-    #[test]
-    fn sorafs_transparency_explorer_targets_endpoint() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let filter = SorafsTransparencyReadbackFilter { limit: Some(9) };
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .get_sorafs_transparency_explorer(filter)
-                .expect("transparency explorer request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(snapshot.url.path(), "/v1/sorafs/transparency/explorer");
-        assert_eq!(snapshot.url.query(), Some("limit=9"));
-    }
-
-    #[test]
-    fn sorafs_transparency_token_issuances_targets_endpoint() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let filter = SorafsTransparencyReadbackFilter { limit: Some(7) };
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .get_sorafs_transparency_token_issuances(filter)
-                .expect("transparency token issuance request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(snapshot.url.path(), "/v1/sorafs/transparency/tokens");
-        assert_eq!(snapshot.url.query(), Some("limit=7"));
-    }
-
-    #[test]
-    fn sorafs_transparency_source_entry_sends_signed_json_request() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::ACCEPTED, r#"{"schema":"source"}"#);
-        let payload = norito::json::to_vec(&norito::json!({
-            "event_id": "legal-hold-1",
-            "occurred_at_unix": 1_800_000_500_u64,
-            "subject": "case-401",
-            "payload_digest_hex": ("a1".repeat(32)),
-        }))
-        .expect("encode source entry payload");
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .post_sorafs_transparency_source_entry_json("legal hold", &payload)
-                .expect("transparency source entry request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(
-            snapshot.url.path(),
-            "/v1/sorafs/transparency/source-entries/legal%20hold"
-        );
-        let headers: HashMap<_, _> = snapshot.headers.iter().cloned().collect();
-        assert!(headers.contains_key(HEADER_ACCOUNT));
-        assert!(headers.contains_key(HEADER_SIGNATURE));
-        assert!(headers.contains_key(HEADER_TIMESTAMP_MS));
-        assert!(headers.contains_key(HEADER_NONCE));
-        assert_eq!(
-            headers.get("content-type"),
-            Some(&APPLICATION_JSON.to_owned())
-        );
-        assert_eq!(headers.get("accept"), Some(&APPLICATION_JSON.to_owned()));
-
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode request body");
-        assert_eq!(
-            body.get("event_id").and_then(JsonValue::as_str),
-            Some("legal-hold-1")
-        );
-        assert_eq!(
-            body.get("payload_digest_hex").and_then(JsonValue::as_str),
-            Some("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")
-        );
-    }
-
-    #[test]
-    fn sorafs_transparency_source_entry_rejects_empty_json_payload() {
-        let client = client_with_base_url(base_url());
-        let err = client
-            .post_sorafs_transparency_source_entry_json("legal-hold-notice", &[])
-            .expect_err("empty payload must be rejected");
-        assert!(err.to_string().contains("payload"));
-    }
-
-    #[test]
-    fn sorafs_transparency_token_issuance_sends_signed_json_request() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(
-            StatusCode::ACCEPTED,
-            r#"{"schema":"sorafs.transparency.proof_token_issuance.ingest.v1"}"#,
-        );
-        let payload = norito::json::to_vec(&norito::json!({
-            "token_b64": "proof-token-frame",
-            "signer_key_hex": ("a1".repeat(32)),
-            "evidence_digest_hex": ("b2".repeat(32)),
-            "policy_digest_hex": ("c3".repeat(32)),
-            "metadata": [
-                { "key": "producer", "value": "gateway-a" }
-            ]
-        }))
-        .expect("encode proof-token issuance payload");
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .post_sorafs_transparency_token_issuance_json(&payload)
-                .expect("proof-token issuance request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(
-            snapshot.url.path(),
-            "/v1/sorafs/transparency/tokens/issuances"
-        );
-        let headers: HashMap<_, _> = snapshot.headers.iter().cloned().collect();
-        assert!(headers.contains_key(HEADER_ACCOUNT));
-        assert!(headers.contains_key(HEADER_SIGNATURE));
-        assert!(headers.contains_key(HEADER_TIMESTAMP_MS));
-        assert!(headers.contains_key(HEADER_NONCE));
-        assert_eq!(
-            headers.get("content-type"),
-            Some(&APPLICATION_JSON.to_owned())
-        );
-        assert_eq!(headers.get("accept"), Some(&APPLICATION_JSON.to_owned()));
-
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode request body");
-        assert_eq!(
-            body.get("token_b64").and_then(JsonValue::as_str),
-            Some("proof-token-frame")
-        );
-        assert_eq!(
-            body.get("signer_key_hex").and_then(JsonValue::as_str),
-            Some("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")
-        );
-    }
-
-    #[test]
-    fn sorafs_transparency_token_issuance_rejects_empty_json_payload() {
-        let client = client_with_base_url(base_url());
-        let err = client
-            .post_sorafs_transparency_token_issuance_json(&[])
-            .expect_err("empty payload must be rejected");
-        assert!(err.to_string().contains("payload"));
-    }
-
-    #[test]
-    fn sorafs_transparency_privacy_aggregate_source_event_sends_signed_json_request() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::ACCEPTED, r#"{"schema":"source-event"}"#);
-        let payload = norito::json::to_vec(&norito::json!({
-            "event_id": "privacy-event-1",
-            "occurred_at_unix": 1_800_000_500_u64,
-            "population_label": "moderation.global",
-            "subject_digest_hex": ("b2".repeat(32)),
-            "metrics": [
-                { "key": "quarantined", "value": 3_u64, "unit": "count" }
-            ],
-            "policy_digest_hex": ("a1".repeat(32)),
-        }))
-        .expect("encode privacy aggregate source-event payload");
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .post_sorafs_transparency_privacy_aggregate_source_event_json(&payload)
-                .expect("privacy aggregate source-event request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(
-            snapshot.url.path(),
-            "/v1/sorafs/transparency/privacy-aggregates/source-events"
-        );
-        let headers: HashMap<_, _> = snapshot.headers.iter().cloned().collect();
-        assert!(headers.contains_key(HEADER_ACCOUNT));
-        assert!(headers.contains_key(HEADER_SIGNATURE));
-        assert!(headers.contains_key(HEADER_TIMESTAMP_MS));
-        assert!(headers.contains_key(HEADER_NONCE));
-        assert_eq!(
-            headers.get("content-type"),
-            Some(&APPLICATION_JSON.to_owned())
-        );
-        assert_eq!(headers.get("accept"), Some(&APPLICATION_JSON.to_owned()));
-
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode request body");
-        assert_eq!(
-            body.get("event_id").and_then(JsonValue::as_str),
-            Some("privacy-event-1")
-        );
-        assert_eq!(
-            body.get("population_label").and_then(JsonValue::as_str),
-            Some("moderation.global")
-        );
-    }
-
-    #[test]
-    fn sorafs_transparency_privacy_aggregate_publish_due_sends_signed_json_request() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, r#"{"schema":"publish-due"}"#);
-        let payload = norito::json::to_vec(&norito::json!({
-            "now_unix": 1_800_000_800_u64,
-            "previous_block_hash_hex": ("d4".repeat(32)),
-        }))
-        .expect("encode privacy aggregate publish-due payload");
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .post_sorafs_transparency_privacy_aggregate_publish_due_json(&payload)
-                .expect("privacy aggregate publish-due request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(
-            snapshot.url.path(),
-            "/v1/sorafs/transparency/privacy-aggregates/publish-due"
-        );
-        let headers: HashMap<_, _> = snapshot.headers.iter().cloned().collect();
-        assert!(headers.contains_key(HEADER_ACCOUNT));
-        assert!(headers.contains_key(HEADER_SIGNATURE));
-        assert!(headers.contains_key(HEADER_TIMESTAMP_MS));
-        assert!(headers.contains_key(HEADER_NONCE));
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode request body");
-        assert!(body.get("cycle_prf_output_hex").is_none());
-        assert_eq!(
-            body.get("previous_block_hash_hex")
-                .and_then(JsonValue::as_str),
-            Some("d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4")
-        );
-    }
-
-    #[test]
-    fn sorafs_transparency_privacy_aggregate_json_rejects_empty_payload() {
-        let client = client_with_base_url(base_url());
-        let err = client
-            .post_sorafs_transparency_privacy_aggregate_source_event_json(&[])
-            .expect_err("empty source-event payload must be rejected");
-        assert!(err.to_string().contains("privacy aggregate source event"));
-        let err = client
-            .post_sorafs_transparency_privacy_aggregate_publish_due_json(&[])
-            .expect_err("empty publish-due payload must be rejected");
-        assert!(err.to_string().contains("privacy aggregate publish-due"));
-    }
-
-    #[test]
-    fn sorafs_moderation_screening_filter_sets_query_params() {
-        let client = Client::new(config_factory());
-        let url = join_torii_url(&client.torii_url, "v1/sorafs/moderation/screening-results");
-        let filter = SorafsModerationScreeningResultsFilter { limit: Some(25) };
-        let request = filter
-            .apply(client.default_request(HttpMethod::GET, url))
-            .build()
-            .expect("build request");
-        assert_eq!(request.uri().query(), Some("limit=25"));
-    }
-
-    #[test]
-    fn sorafs_moderation_screening_list_targets_endpoint() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, "{}");
-        let filter = SorafsModerationScreeningResultsFilter { limit: Some(9) };
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .get_sorafs_moderation_screening_results(filter)
-                .expect("moderation screening list request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(
-            snapshot.url.path(),
-            "/v1/sorafs/moderation/screening-results"
-        );
-        assert_eq!(snapshot.url.query(), Some("limit=9"));
-    }
-
-    #[test]
-    fn sorafs_moderation_screening_submit_sends_signed_request() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::ACCEPTED, r#"{"schema":"screening"}"#);
-        let idempotency_key = "AA".repeat(32);
-        let idempotency_key_lower = idempotency_key.to_ascii_lowercase();
-        let authority_b64 =
-            base64::engine::general_purpose::STANDARD.encode(b"canonical signed-result fixture");
-        let request = SorafsModerationScreeningResultRequest {
-            idempotency_key_hex: &idempotency_key,
-            evidence_kind: "signed_result",
-            authority_b64: &authority_b64,
-            committee_member_results_b64: &[],
-        };
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .post_sorafs_moderation_screening_result(&request)
-                .expect("moderation screening submit request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(
-            snapshot.url.path(),
-            "/v1/sorafs/moderation/screening-results"
-        );
-        let headers: HashMap<_, _> = snapshot.headers.iter().cloned().collect();
-        assert!(headers.contains_key(HEADER_ACCOUNT));
-        assert!(headers.contains_key(HEADER_SIGNATURE));
-        assert!(headers.contains_key(HEADER_TIMESTAMP_MS));
-        assert!(headers.contains_key(HEADER_NONCE));
-        assert_eq!(
-            headers.get("content-type"),
-            Some(&APPLICATION_JSON.to_owned())
-        );
-        assert_eq!(headers.get("accept"), Some(&APPLICATION_JSON.to_owned()));
-
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode request body");
-        assert_eq!(
-            body.get("idempotency_key_hex").and_then(JsonValue::as_str),
-            Some(idempotency_key_lower.as_str())
-        );
-        assert_eq!(
-            body.get("evidence_kind").and_then(JsonValue::as_str),
-            Some("signed_result")
-        );
-        assert_eq!(
-            body.get("authority_b64").and_then(JsonValue::as_str),
-            Some(authority_b64.as_str())
-        );
-        assert_eq!(
-            body.get("committee_member_results_b64")
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(0)
-        );
-    }
-
-    #[test]
-    fn sorafs_moderation_screening_submit_rejects_missing_runtime_authority() {
-        let client = client_with_base_url(base_url());
-        let idempotency_key = "11".repeat(32);
-        let request = SorafsModerationScreeningResultRequest {
-            idempotency_key_hex: &idempotency_key,
-            evidence_kind: "signed_result",
-            authority_b64: "",
-            committee_member_results_b64: &[],
-        };
-        let err = client
-            .post_sorafs_moderation_screening_result(&request)
-            .expect_err("missing signed authority must be rejected");
-        assert!(err.to_string().contains("authority_b64"));
-    }
-
-    #[test]
-    fn sorafs_moderation_quarantine_review_sends_signed_request() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::ACCEPTED, r#"{"schema":"review"}"#);
-        let quarantine_id = "AB".repeat(16);
-        let request = SorafsModerationQuarantineReviewRequest {
-            reviewed_by: " operator@moderation ",
-            reviewed_at_unix: Some(1_800_000_210),
-            notes: Some(" verified evidence "),
-        };
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .post_sorafs_moderation_quarantine_review(&quarantine_id, &request)
-                .expect("moderation quarantine review request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(
-            snapshot.url.path(),
-            &format!(
-                "/v1/sorafs/moderation/quarantine/{}/review",
-                quarantine_id.to_ascii_lowercase()
-            )
-        );
-        let headers: HashMap<_, _> = snapshot.headers.iter().cloned().collect();
-        assert!(headers.contains_key(HEADER_ACCOUNT));
-        assert!(headers.contains_key(HEADER_SIGNATURE));
-        assert!(headers.contains_key(HEADER_TIMESTAMP_MS));
-        assert!(headers.contains_key(HEADER_NONCE));
-        assert_eq!(
-            headers.get("content-type"),
-            Some(&APPLICATION_JSON.to_owned())
-        );
-        assert_eq!(headers.get("accept"), Some(&APPLICATION_JSON.to_owned()));
-
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode request body");
-        assert_eq!(
-            body.get("reviewed_by").and_then(JsonValue::as_str),
-            Some("operator@moderation")
-        );
-        assert_eq!(
-            body.get("reviewed_at_unix").and_then(JsonValue::as_u64),
-            Some(1_800_000_210)
-        );
-        assert_eq!(
-            body.get("notes").and_then(JsonValue::as_str),
-            Some("verified evidence")
-        );
-    }
-
-    #[test]
-    fn sorafs_moderation_quarantine_release_sends_signed_request() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::ACCEPTED, r#"{"schema":"release"}"#);
-        let quarantine_id = "CD".repeat(16);
-        let request = SorafsModerationQuarantineReleaseRequest {
-            release_authority: "release-authority@moderation",
-            released_at_unix: Some(1_800_000_220),
-            notes: None,
-        };
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .post_sorafs_moderation_quarantine_release(&quarantine_id, &request)
-                .expect("moderation quarantine release request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(
-            snapshot.url.path(),
-            &format!(
-                "/v1/sorafs/moderation/quarantine/{}/release",
-                quarantine_id.to_ascii_lowercase()
-            )
-        );
-        let headers: HashMap<_, _> = snapshot.headers.iter().cloned().collect();
-        assert!(headers.contains_key(HEADER_ACCOUNT));
-        assert!(headers.contains_key(HEADER_SIGNATURE));
-        assert!(headers.contains_key(HEADER_TIMESTAMP_MS));
-        assert!(headers.contains_key(HEADER_NONCE));
-
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode request body");
-        assert_eq!(
-            body.get("release_authority").and_then(JsonValue::as_str),
-            Some("release-authority@moderation")
-        );
-        assert_eq!(
-            body.get("released_at_unix").and_then(JsonValue::as_u64),
-            Some(1_800_000_220)
-        );
-        assert!(body.get("notes").is_some_and(JsonValue::is_null));
-    }
-
-    #[test]
-    fn sorafs_moderation_quarantine_appeal_handoff_sends_signed_json_request() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, r#"{"schema":"appeal_handoff"}"#);
-        let quarantine_id = "9A".repeat(16);
-        let payload = norito::json::to_vec(&norito::json!({
-            "class": "content",
-            "backlog": 3_u64,
-            "evidence_size_mb": 9_u64,
-            "payer_account": "payer",
-            "destination_account": "treasury",
-            "asset_definition_id": "xor#wonderland"
-        }))
-        .expect("encode appeal handoff payload");
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .post_sorafs_moderation_quarantine_appeal_handoff_json(&quarantine_id, &payload)
-                .expect("moderation quarantine appeal handoff request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(
-            snapshot.url.path(),
-            &format!(
-                "/v1/sorafs/moderation/quarantine/{}/appeal-handoff",
-                quarantine_id.to_ascii_lowercase()
-            )
-        );
-        let headers: HashMap<_, _> = snapshot.headers.iter().cloned().collect();
-        assert!(headers.contains_key(HEADER_ACCOUNT));
-        assert!(headers.contains_key(HEADER_SIGNATURE));
-        assert!(headers.contains_key(HEADER_TIMESTAMP_MS));
-        assert!(headers.contains_key(HEADER_NONCE));
-        assert_eq!(
-            headers.get("content-type"),
-            Some(&APPLICATION_JSON.to_owned())
-        );
-        assert_eq!(headers.get("accept"), Some(&APPLICATION_JSON.to_owned()));
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode request body");
-        assert_eq!(
-            body.get("class").and_then(JsonValue::as_str),
-            Some("content")
-        );
-    }
-
-    #[test]
-    fn sorafs_moderation_quarantine_operator_panel_sends_signed_get_request() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, r#"{"schema":"operator_panel"}"#);
-        let quarantine_id = "B8".repeat(16);
-        let filter = SorafsModerationQuarantineFilter { limit: Some(3) };
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .get_sorafs_moderation_quarantine_operator_panel(&quarantine_id, filter)
-                .expect("moderation quarantine operator panel request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(
-            snapshot.url.path(),
-            &format!(
-                "/v1/sorafs/moderation/quarantine/{}/operator-panel",
-                quarantine_id.to_ascii_lowercase()
-            )
-        );
-        assert_eq!(snapshot.url.query(), Some("limit=3"));
-        assert!(snapshot.body.is_empty());
-        let headers: HashMap<_, _> = snapshot.headers.iter().cloned().collect();
-        assert!(headers.contains_key(HEADER_ACCOUNT));
-        assert!(headers.contains_key(HEADER_SIGNATURE));
-        assert!(headers.contains_key(HEADER_TIMESTAMP_MS));
-        assert!(headers.contains_key(HEADER_NONCE));
-        assert_eq!(headers.get("accept"), Some(&APPLICATION_JSON.to_owned()));
-        let timestamp_ms = headers
-            .get(HEADER_TIMESTAMP_MS)
-            .expect("timestamp header")
-            .parse::<u64>()
-            .expect("timestamp header should parse");
-        let nonce = headers.get(HEADER_NONCE).expect("nonce header");
-        let signature_bytes = base64::engine::general_purpose::STANDARD
-            .decode(
-                headers
-                    .get(HEADER_SIGNATURE)
-                    .expect("signature header")
-                    .as_bytes(),
-            )
-            .expect("signature header should decode");
-        let signature = Signature::try_from_bytes(&signature_bytes)
-            .expect("operator-panel signature header must pass checked admission");
-        let signed_message = Client::operator_request_message(
-            &HttpMethod::GET,
-            &snapshot.url,
-            &[],
-            timestamp_ms,
-            nonce,
-        );
-        signature
-            .verify(client.key_pair.public_key(), &signed_message)
-            .expect("signature must cover filtered operator-panel URL");
-    }
-
-    #[test]
-    fn sorafs_moderation_quarantine_object_store_sends_signed_request() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::ACCEPTED, r#"{"schema":"object"}"#);
-        let quarantine_id = "EF".repeat(16);
-        let request = SorafsModerationQuarantineObjectStoreRequest {
-            payload: b"quarantine payload fixture",
-            captured_at_unix: Some(1_800_000_310),
-            content_type: Some(" application/octet-stream "),
-            notes: Some(" sealed locally "),
-        };
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .post_sorafs_moderation_quarantine_object(&quarantine_id, &request)
-                .expect("moderation quarantine object store request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(
-            snapshot.url.path(),
-            &format!(
-                "/v1/sorafs/moderation/quarantine/{}/object",
-                quarantine_id.to_ascii_lowercase()
-            )
-        );
-        let headers: HashMap<_, _> = snapshot.headers.iter().cloned().collect();
-        assert!(headers.contains_key(HEADER_ACCOUNT));
-        assert!(headers.contains_key(HEADER_SIGNATURE));
-        assert!(headers.contains_key(HEADER_TIMESTAMP_MS));
-        assert!(headers.contains_key(HEADER_NONCE));
-        assert_eq!(
-            headers.get("content-type"),
-            Some(&APPLICATION_JSON.to_owned())
-        );
-        assert_eq!(headers.get("accept"), Some(&APPLICATION_JSON.to_owned()));
-
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode request body");
-        let expected_payload_b64 =
-            base64::engine::general_purpose::STANDARD.encode(request.payload);
-        assert_eq!(
-            body.get("payload_b64").and_then(JsonValue::as_str),
-            Some(expected_payload_b64.as_str())
-        );
-        assert_eq!(
-            body.get("captured_at_unix").and_then(JsonValue::as_u64),
-            Some(1_800_000_310)
-        );
-        assert_eq!(
-            body.get("content_type").and_then(JsonValue::as_str),
-            Some("application/octet-stream")
-        );
-        assert_eq!(
-            body.get("notes").and_then(JsonValue::as_str),
-            Some("sealed locally")
-        );
-    }
-
-    #[test]
-    fn sorafs_moderation_quarantine_object_read_sends_signed_request() {
-        let client = client_with_base_url(base_url());
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, r#"{"schema":"object.payload"}"#);
-        let quarantine_id = "12".repeat(16);
-
-        with_mock_http(respond_with(&store, response), || {
-            client
-                .get_sorafs_moderation_quarantine_object(&quarantine_id)
-                .expect("moderation quarantine object read request");
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        let snapshot = snapshots.first().expect("snapshot");
-        assert_eq!(snapshot.method, HttpMethod::GET);
-        assert_eq!(
-            snapshot.url.path(),
-            &format!("/v1/sorafs/moderation/quarantine/{quarantine_id}/object")
-        );
-        assert!(snapshot.body.is_empty());
-        let headers: HashMap<_, _> = snapshot.headers.iter().cloned().collect();
-        assert!(headers.contains_key(HEADER_ACCOUNT));
-        assert!(headers.contains_key(HEADER_SIGNATURE));
-        assert!(headers.contains_key(HEADER_TIMESTAMP_MS));
-        assert!(headers.contains_key(HEADER_NONCE));
-        assert_eq!(headers.get("accept"), Some(&APPLICATION_JSON.to_owned()));
-    }
-
-    #[test]
-    fn sorafs_moderation_quarantine_transition_rejects_bad_id() {
-        let client = client_with_base_url(base_url());
-        let request = SorafsModerationQuarantineReviewRequest {
-            reviewed_by: "operator@moderation",
-            reviewed_at_unix: Some(1),
-            notes: None,
-        };
-        let err = client
-            .post_sorafs_moderation_quarantine_review("deadbeef", &request)
-            .expect_err("short quarantine id must be rejected");
-        assert!(err.to_string().contains("quarantine_id_hex"));
-    }
-
-    #[test]
-    fn sorafs_repair_signed_transaction_routes_use_versioned_norito() {
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let capabilities_body = compatible_capabilities_body();
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: RequestSnapshot| {
-                let path = snapshot.url.path().to_owned();
-                store.lock().expect("snapshot lock").push(snapshot);
-                let response = if path == "/v1/node/capabilities" {
-                    json_response(StatusCode::OK, &capabilities_body)
-                } else {
-                    HttpResponse::builder()
-                        .status(StatusCode::ACCEPTED)
-                        .body(Vec::new())
-                        .expect("response build")
-                };
-                Ok(response)
-            }
-        };
-
-        let expected_routes = [
-            (
-                SorafsRepairCommandRoute::Report,
-                "/v1/sorafs/audit/repair/report",
-            ),
-            (
-                SorafsRepairCommandRoute::Slash,
-                "/v1/sorafs/audit/repair/slash",
-            ),
-            (
-                SorafsRepairCommandRoute::Claim,
-                "/v1/sorafs/audit/repair/claim",
-            ),
-            (
-                SorafsRepairCommandRoute::Heartbeat,
-                "/v1/sorafs/audit/repair/heartbeat",
-            ),
-            (
-                SorafsRepairCommandRoute::Complete,
-                "/v1/sorafs/audit/repair/complete",
-            ),
-            (
-                SorafsRepairCommandRoute::Fail,
-                "/v1/sorafs/audit/repair/fail",
-            ),
-            (
-                SorafsRepairCommandRoute::Appeal,
-                "/v1/sorafs/audit/repair/appeal",
-            ),
-        ];
-
-        let expected_hash = with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            let transaction = client.build_transaction(
-                [iroha_data_model::isi::sorafs::SubmitSorafsRepairTask::new(
-                    [0x51; 32],
-                    vec![0x01],
-                )],
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                Metadata::default(),
-            );
-            for (route, _) in expected_routes {
-                client
-                    .post_sorafs_repair_transaction(route, &transaction)
-                    .expect("repair transaction route submission");
-            }
-            transaction.hash()
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        assert_eq!(snapshots.len(), expected_routes.len() + 1);
-        for (_, path) in expected_routes {
-            let snapshot = snapshots
-                .iter()
-                .find(|snapshot| snapshot.url.path() == path)
-                .unwrap_or_else(|| panic!("missing repair route request {path}"));
-            assert_eq!(snapshot.method, HttpMethod::POST);
-            assert_eq!(
-                snapshot
-                    .headers
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-                    .map(|(_, value)| value.as_str()),
-                Some(APPLICATION_NORITO)
-            );
-            let decoded = SignedTransaction::decode_all_versioned(&snapshot.body)
-                .expect("repair request body is a versioned SignedTransaction");
-            assert_eq!(decoded.hash(), expected_hash);
-        }
-    }
-
-    #[test]
-    fn sorafs_reserve_signed_transaction_routes_use_versioned_norito() {
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let capabilities_body = compatible_capabilities_body();
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: RequestSnapshot| {
-                let path = snapshot.url.path().to_owned();
-                store.lock().expect("snapshot lock").push(snapshot);
-                let response = if path == "/v1/node/capabilities" {
-                    json_response(StatusCode::OK, &capabilities_body)
-                } else {
-                    HttpResponse::builder()
-                        .status(StatusCode::ACCEPTED)
-                        .body(Vec::new())
-                        .expect("response build")
-                };
-                Ok(response)
-            }
-        };
-
-        let movement_id = [0x62; 32];
-        let appeal_id = [0x63; 32];
-        let expected_routes = [
-            (
-                SorafsReserveCommandRoute::TopUp,
-                "/v1/sorafs/reserve/top-up".to_owned(),
-            ),
-            (
-                SorafsReserveCommandRoute::Withdrawal,
-                "/v1/sorafs/reserve/withdraw".to_owned(),
-            ),
-            (
-                SorafsReserveCommandRoute::MovementDecision(movement_id),
-                format!(
-                    "/v1/sorafs/reserve/movements/{}/decision",
-                    hex::encode(movement_id)
-                ),
-            ),
-            (
-                SorafsReserveCommandRoute::CreditDraw,
-                "/v1/sorafs/reserve/credit/draw".to_owned(),
-            ),
-            (
-                SorafsReserveCommandRoute::CreditRepay,
-                "/v1/sorafs/reserve/credit/repay".to_owned(),
-            ),
-            (
-                SorafsReserveCommandRoute::Appeal,
-                "/v1/sorafs/reserve/appeals".to_owned(),
-            ),
-            (
-                SorafsReserveCommandRoute::AppealDecision(appeal_id),
-                format!(
-                    "/v1/sorafs/reserve/appeals/{}/decision",
-                    hex::encode(appeal_id)
-                ),
-            ),
-        ];
-
-        let expected_hash = with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            let transaction = client.build_transaction(
-                [
-                    iroha_data_model::isi::sorafs::RequestSorafsReserveMovement::new(
-                        movement_id,
-                        iroha_data_model::sorafs::capacity::ProviderId::new([0x64; 32]),
-                        iroha_data_model::sorafs::reserve::ReserveMovementKindV1::TopUp,
-                        "1".parse().expect("reserve quantity"),
-                        1,
-                        [0x65; 32],
-                    ),
-                ],
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                Metadata::default(),
-            );
-            for (route, _) in &expected_routes {
-                client
-                    .post_sorafs_reserve_transaction(*route, &transaction)
-                    .expect("reserve transaction route submission");
-            }
-            transaction.hash()
-        });
-
-        let snapshots = store.lock().expect("snapshot store");
-        assert_eq!(snapshots.len(), expected_routes.len() + 1);
-        for (_, path) in expected_routes {
-            let snapshot = snapshots
-                .iter()
-                .find(|snapshot| snapshot.url.path() == path)
-                .unwrap_or_else(|| panic!("missing reserve route request {path}"));
-            assert_eq!(snapshot.method, HttpMethod::POST);
-            assert_eq!(
-                snapshot
-                    .headers
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-                    .map(|(_, value)| value.as_str()),
-                Some(APPLICATION_NORITO)
-            );
-            let decoded = SignedTransaction::decode_all_versioned(&snapshot.body)
-                .expect("reserve request body is a versioned SignedTransaction");
-            assert_eq!(decoded.hash(), expected_hash);
-        }
-    }
-
-    #[test]
-    fn sorafs_reserve_filters_carry_finalized_exclusive_cursors() {
-        let mut movement_url = join_torii_url(&base_url(), "v1/sorafs/reserve/movements");
-        SorafsReserveMovementReadbackFilter {
-            finalized: SorafsReserveFinalizedAnchor {
-                expected_finalized_height: Some(7),
-                expected_finalized_block_hash_hex: Some("11"),
-            },
-            limit: Some(25),
-            after_movement_id_hex: Some("22"),
-        }
-        .apply_to_url(&mut movement_url);
-        assert_eq!(
-            movement_url.query(),
-            Some(
-                "expected_finalized_height=7&expected_finalized_block_hash_hex=11&limit=25&after_movement_id_hex=22"
-            )
-        );
-
-        let mut event_url = join_torii_url(&base_url(), "v1/sorafs/reserve/events");
-        SorafsReserveEventsReadbackFilter {
-            finalized: SorafsReserveFinalizedAnchor::default(),
-            limit: Some(50),
-            after_sequence: Some(12),
-            after_block_height: Some(7),
-            after_block_hash_hex: Some("aa"),
-            after_event_index: Some(3),
-        }
-        .apply_to_url(&mut event_url);
-        assert_eq!(
-            event_url.query(),
-            Some(
-                "limit=50&after_sequence=12&after_block_height=7&after_block_hash_hex=aa&after_event_index=3"
-            )
-        );
-    }
-
-    #[test]
-    fn sorafs_repair_event_filter_carries_complete_exclusive_cursor() {
-        let client = Client::new(config_factory());
-        let url = join_torii_url(&client.torii_url, "v1/sorafs/audit/repair/events");
-        let filter = SorafsRepairEventsFilter {
-            finalized: SorafsRepairFinalizedAnchor::default(),
-            limit: Some(50),
-            after_sequence: Some(12),
-            after_block_height: Some(7),
-            after_block_hash_hex: Some("aa"),
-            after_event_index: Some(3),
-        };
-        let request = filter
-            .apply(client.default_request(HttpMethod::GET, url))
-            .build()
-            .expect("build request");
-        assert_eq!(
-            request.uri().query(),
-            Some(
-                "limit=50&after_sequence=12&after_block_height=7&after_block_hash_hex=aa&after_event_index=3"
-            )
-        );
-    }
-
-    include!("client/uaid_literal_tests.rs");
-
-    #[test]
-    fn sumeragi_qc_snapshot_roundtrip_to_json_preserves_fields() {
-        let qc = SumeragiQcSnapshot {
-            highest_qc: SumeragiQcEntry {
-                height: 14,
-                view: 6,
-                subject_block_hash: None,
-            },
-            locked_qc: SumeragiQcEntry {
-                height: 13,
-                view: 5,
-                subject_block_hash: None,
-            },
-        };
-
-        let json = sumeragi_qc_json_payload(qc);
-        let highest = json
-            .get("highest_qc")
-            .and_then(norito::json::Value::as_object)
-            .expect("highest qc object");
-        assert_eq!(
-            highest.get("height").and_then(norito::json::Value::as_u64),
-            Some(14)
-        );
-        assert_eq!(
-            highest.get("view").and_then(norito::json::Value::as_u64),
-            Some(6)
-        );
-        let locked = json
-            .get("locked_qc")
-            .and_then(norito::json::Value::as_object)
-            .expect("locked qc object");
-        assert_eq!(
-            locked.get("height").and_then(norito::json::Value::as_u64),
-            Some(13)
-        );
-        assert_eq!(
-            locked.get("view").and_then(norito::json::Value::as_u64),
-            Some(5)
-        );
-    }
-
-    #[test]
-    fn build_da_proof_artifact_matches_cli_schema() {
-        let (bundle, payload) = sample_da_manifest_bundle();
-        let metadata = DaProofArtifactMetadata::new(
-            "artifacts/sample_manifest.norito",
-            "artifacts/sample_payload.car",
-        );
-        let artifact = Client::build_da_proof_artifact(
-            &bundle,
-            &payload,
-            &DaProofConfig::default(),
-            &metadata,
-        )
-        .expect("artifact");
-        let map = artifact.as_object().expect("artifact object");
-        assert_eq!(
-            map.get("manifest_path").and_then(JsonValue::as_str),
-            Some("artifacts/sample_manifest.norito")
-        );
-        assert_eq!(
-            map.get("payload_path").and_then(JsonValue::as_str),
-            Some("artifacts/sample_payload.car")
-        );
-        assert!(
-            map.get("proofs")
-                .and_then(JsonValue::as_array)
-                .is_some_and(|array| !array.is_empty()),
-            "proof array missing"
-        );
-    }
-
-    #[test]
-    fn write_da_proof_artifact_persists_json() {
-        let (bundle, payload) = sample_da_manifest_bundle();
-        let metadata =
-            DaProofArtifactMetadata::new("manifests/latest.norito", "payloads/latest.car");
-        let temp_dir = tempdir().expect("temp dir");
-        let output_path = temp_dir.path().join("proofs/proof.json");
-        Client::write_da_proof_artifact(
-            &bundle,
-            &payload,
-            &DaProofConfig::default(),
-            &metadata,
-            &output_path,
-            true,
-        )
-        .expect("write artifact");
-        let contents = std::fs::read_to_string(&output_path).expect("read proof artefact");
-        assert!(contents.contains("manifests/latest.norito"));
-        assert!(contents.ends_with('\n'));
-    }
-
-    fn manifest_bundle_from_payload(payload: &[u8]) -> DaManifestBundle {
-        let mut store = ChunkStore::new();
-        store
-            .ingest_bytes(payload)
-            .expect("sample payload must be accepted by the chunk store");
-        let profile = ErasureProfile::default();
-        let data_shards = usize::from(profile.data_shards);
-        let chunk_commitments = store
-            .chunks()
-            .iter()
-            .enumerate()
-            .map(|(idx, chunk)| {
-                let idx = u32::try_from(idx).expect("chunk index fits in u32");
-                let stripe_id = u32::try_from(idx as usize / data_shards).unwrap_or(u32::MAX);
-                ChunkCommitment::new_with_role(
-                    idx,
-                    chunk.offset,
-                    chunk.length,
-                    ChunkDigest::new(chunk.blake3),
-                    ChunkRole::Data,
-                    stripe_id,
-                )
-            })
-            .collect::<Vec<_>>();
-        let blob_hash = BlobDigest::new(*store.payload_digest().as_bytes());
-        let chunk_root = BlobDigest::new(*store.por_tree().root());
-        let chunk_size = chunk_commitments
-            .first()
-            .map_or(0, |commitment| commitment.length);
-        let total_stripes = u32::try_from(
-            chunk_commitments
-                .len()
-                .div_ceil(usize::from(profile.data_shards)),
-        )
-        .expect("stripe count fits in u32");
-        let shards_per_stripe =
-            u32::from(profile.data_shards.saturating_add(profile.parity_shards));
-        let ticket_bytes = *blake3::hash(payload).as_bytes();
-        let manifest = DaManifestV1 {
-            version: DaManifestV1::VERSION,
-            client_blob_id: blob_hash,
-            lane_id: LaneId::new(0),
-            epoch: 0,
-            blob_class: BlobClass::NexusLaneSidecar,
-            codec: BlobCodec::new("application/octet-stream"),
-            blob_hash,
-            chunk_root,
-            storage_ticket: StorageTicketId::new(ticket_bytes),
-            total_size: payload.len() as u64,
-            chunk_size,
-            total_stripes,
-            shards_per_stripe,
-            erasure_profile: profile,
-            retention_policy: RetentionPolicy::default(),
-            rent_quote: DaRentQuote::default(),
-            chunks: chunk_commitments,
-            ipa_commitment: chunk_root,
-            metadata: ExtraMetadata::default(),
-            issued_at_unix: 0,
-        };
-        let manifest_bytes = norito::to_bytes(&manifest).expect("serialize manifest");
-        let chunk_plan = try_chunk_fetch_plan_to_json(
-            &crate::da::build_car_plan_from_manifest(&manifest).expect("build manifest CAR plan"),
-        )
-        .expect("render canonical chunk fetch plan");
-        DaManifestBundle {
-            storage_ticket_hex: hex::encode(manifest.storage_ticket.as_ref()),
-            client_blob_id_hex: hex::encode(manifest.client_blob_id.as_ref()),
-            blob_hash_hex: hex::encode(manifest.blob_hash.as_ref()),
-            chunk_root_hex: hex::encode(manifest.chunk_root.as_ref()),
-            manifest_hash_hex: hex::encode(blake3::hash(&manifest_bytes).as_bytes()),
-            lane_id: u64::from(manifest.lane_id.as_u32()),
-            epoch: manifest.epoch,
-            manifest_len: manifest_bytes.len() as u64,
-            manifest_bytes,
-            manifest_json: JsonValue::Null,
-            chunk_plan,
-        }
-    }
-
-    fn sample_da_proof_policy_bundle() -> DaProofPolicyBundle {
-        DaProofPolicyBundle::new(Vec::new())
-    }
-
-    fn sample_da_commitment_record() -> DaCommitmentRecord {
-        DaCommitmentRecord {
-            lane_id: LaneId::new(7),
-            epoch: 2,
-            sequence: 5,
-            client_blob_id: BlobDigest::new([0x61; 32]),
-            manifest_hash: ManifestDigest::new([0x62; 32]),
-            proof_scheme: DaProofScheme::MerkleSha256,
-            chunk_root: Hash::prehashed([0x63; Hash::LENGTH]),
-            proof_digest: None,
-            retention_class: RetentionPolicy::default(),
-            storage_ticket: StorageTicketId::new([0x64; 32]),
-            acknowledgement_sig: iroha_crypto::Signature::try_from_bytes(&[0x65; 64])
-                .expect("checked iroha client DA commitment acknowledgement signature fixture"),
-        }
-    }
-
-    fn sample_da_commitment_with_location() -> DaCommitmentWithLocation {
-        DaCommitmentWithLocation {
-            commitment: sample_da_commitment_record(),
-            location: DaCommitmentLocation {
-                block_height: 9,
-                index_in_bundle: 1,
-            },
-        }
-    }
-
-    fn sample_da_commitment_proof() -> DaCommitmentProof {
-        DaCommitmentProof {
-            commitment: sample_da_commitment_record(),
-            location: DaCommitmentLocation {
-                block_height: 9,
-                index_in_bundle: 1,
-            },
-            bundle_hash: HashOf::<DaCommitmentBundle>::from_untyped_unchecked(Hash::prehashed(
-                [0x66; Hash::LENGTH],
-            )),
-            bundle_len: 1,
-            root: Hash::prehashed([0x67; Hash::LENGTH]),
-            path: Vec::new(),
-        }
-    }
-
-    fn sample_da_pin_intent_with_location() -> DaPinIntentWithLocation {
-        DaPinIntentWithLocation {
-            intent: DaPinIntent::new(
-                LaneId::new(4),
-                6,
-                8,
-                StorageTicketId::new([0x70; 32]),
-                ManifestDigest::new([0x71; 32]),
-            ),
-            location: DaCommitmentLocation {
-                block_height: 10,
-                index_in_bundle: 0,
-            },
-        }
-    }
-
-    fn sample_da_pin_intent_proof() -> DaPinIntentProof {
-        let located = sample_da_pin_intent_with_location();
-        DaPinIntentProof {
-            intent: located.intent,
-            location: located.location,
-            bundle_hash: HashOf::<DaPinIntentBundle>::from_untyped_unchecked(Hash::prehashed(
-                [0x72; Hash::LENGTH],
-            )),
-            bundle_len: 1,
-            root: Hash::prehashed([0x73; Hash::LENGTH]),
-            path: Vec::new(),
-        }
-    }
-
-    fn sample_da_manifest_bundle() -> (DaManifestBundle, Vec<u8>) {
-        let payload = vec![0xAB; 32];
-        let bundle = manifest_bundle_from_payload(&payload);
-        (bundle, payload)
-    }
-
-    fn sccp_client_with_base_url(url: Url) -> Client {
-        let mut client = client_with_base_url(url);
-        client.chain = ChainId::from(iroha_sccp::SCCP_TAIRA_FINALITY_CHAIN_ID_V1);
-        client
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn sample_sccp_capabilities() -> SccpCapabilities {
-        SccpCapabilities {
-            version: 1,
-            registry_revision: format!("0x{}", "12".repeat(32)),
-            registry_path: "/v1/sccp/registry".to_owned(),
-            message_bundle_path: "/v1/sccp/proofs/message/{message_id}".to_owned(),
-            proof_request_path: "/v1/sccp/proof-requests/{message_id}".to_owned(),
-            recent_messages_path: "/v1/sccp/messages/recent".to_owned(),
-            registry_limits: SccpRegistryLimits {
-                max_governed_lanes: 16,
-                max_live_governed_routes: 64,
-                max_live_routes_per_lane: 8,
-                max_retained_routes_per_lane: 64,
-                max_retained_native_trust_anchors_per_lane: 4_096,
-            },
-            resource_limits: SccpResourceLimits {
-                max_outbound_messages_per_block: 512,
-                max_outbound_message_payload_bytes: 4_096,
-                max_pending_outbound_messages: 65_536,
-                max_pending_outbound_payload_bytes: 256 * 1024 * 1024,
-                max_proofs_per_transaction: 1,
-                max_proofs_per_block: 4,
-                max_proof_bytes_per_proof: 8 * 1024 * 1024,
-                max_proof_bytes_per_transaction: 8 * 1024 * 1024,
-                max_proof_bytes_per_block: 32 * 1024 * 1024,
-                max_native_headers_per_transaction: 1_004,
-                max_native_headers_per_block: 4_016,
-                max_ethereum_light_client_updates_per_transaction: 128,
-                max_ethereum_light_client_updates_per_block: 512,
-                max_native_header_bytes_per_transaction: 8 * 1024 * 1024,
-                max_native_header_bytes_per_block: 32 * 1024 * 1024,
-                max_secp256k1_recoveries_per_transaction: 1_005,
-                max_secp256k1_recoveries_per_block: 4_020,
-                max_bls_aggregate_checks_per_transaction: 1_004,
-                max_bls_aggregate_checks_per_block: 4_016,
-                max_bls_signer_contributions_per_transaction: 131_713,
-                max_bls_signer_contributions_per_block: 526_852,
-                max_bn254_pairing_checks_per_transaction: 1,
-                max_bn254_pairing_checks_per_block: 4,
-            },
-            proof_submit_path: Some("/v1/bridge/proofs/submit".to_owned()),
-            native_message_submit_path: Some("/v1/bridge/messages".to_owned()),
-        }
-    }
-
-    fn sample_privacy_capabilities() -> PrivacyCapabilitySnapshotV1 {
-        let snapshot = PrivacyCapabilitySnapshotV1 {
-            version: PRIVACY_CAPABILITY_SNAPSHOT_VERSION_V1,
-            committed_height: 42,
-            consensus_policy: PrivacyConsensusPolicyV1::taira_default(),
-            protocols: PrivacyProtocolIdV1::ALL
-                .into_iter()
-                .map(|protocol_id| PrivacyCapabilityRowV1 {
-                    protocol_id,
-                    compiled_profile: PrivacyCompiledProfileResultV1::Unavailable(
-                        PrivacyCompiledProfileUnavailableReasonV1::EngineUnavailable,
-                    ),
-                    activation: None,
-                })
-                .collect(),
-        };
-        snapshot
-            .validate()
-            .expect("canonical privacy capability fixture");
-        snapshot
-    }
-
-    fn sample_sccp_recent_messages() -> SccpRecentMessages {
-        SccpRecentMessages {
-            items: vec![SccpRecentMessage {
-                height: 42,
-                commitment_index: 0,
-                message_id_hex: "67".repeat(32),
-                kind: "transfer".to_owned(),
-                source_profile: "sora-taira".to_owned(),
-                target_profile: "tron-nile".to_owned(),
-                destination_binding_hash: format!("0x{}", "56".repeat(32)),
-                route_configuration_hash: format!("0x{}", "57".repeat(32)),
-                target_domain: iroha_sccp::SCCP_DOMAIN_TRON,
-                asset_id: Some("xor".to_owned()),
-                route_id: Some(iroha_sccp::SCCP_TAIRA_TRON_XOR_ROUTE_ID_V1.to_owned()),
-                recipient: None,
-                amount: "0.000000077".parse().expect("valid quantity"),
-                payload_projection: iroha_sccp::SccpPayloadProjectionV1::Transfer(
-                    iroha_sccp::SccpTransferProjectionV1 {
-                        version: 1,
-                        source_domain: iroha_sccp::SCCP_DOMAIN_SORA,
-                        dest_domain: iroha_sccp::SCCP_DOMAIN_TRON,
-                        nonce: 7,
-                        route_revision: 1,
-                        asset_home_domain: iroha_sccp::SCCP_DOMAIN_SORA,
-                        asset_id: iroha_sccp::SccpNormalizedCodecValueV1::CanonicalText {
-                            value: "xor".to_owned(),
-                        },
-                        amount: 77,
-                        sender: iroha_sccp::SccpNormalizedCodecValueV1::CanonicalText {
-                            value: "alice".to_owned(),
-                        },
-                        recipient: iroha_sccp::SccpNormalizedCodecValueV1::TronAddress21 {
-                            bytes: {
-                                let mut bytes = [0x91; 21];
-                                bytes[0] = 0x41;
-                                bytes
-                            },
-                        },
-                        route_id: iroha_sccp::SccpNormalizedCodecValueV1::CanonicalText {
-                            value: iroha_sccp::SCCP_TAIRA_TRON_XOR_ROUTE_ID_V1.to_owned(),
-                        },
-                    },
-                ),
-                links: SccpRecentMessageLinks {
-                    bundle_path: format!("/v1/sccp/proofs/message/{}", "67".repeat(32)),
-                    proof_request_path: format!("/v1/sccp/proof-requests/{}", "67".repeat(32)),
-                },
-            }],
-            next: None,
-        }
-    }
-
-    fn sample_sccp_governance_draft_request() -> SccpRouteGovernanceDraftRequest {
-        SccpRouteGovernanceDraftRequest {
-            action: iroha_data_model::isi::bridge::SccpRouteGovernanceActionV1::Remove(
-                iroha_data_model::bridge::SccpRouteKeyV1 {
-                    lane_id: iroha_data_model::bridge::SccpLaneIdV1 {
-                        source: iroha_data_model::bridge::SccpNetworkV1::EthereumMainnet,
-                        target: iroha_data_model::bridge::SccpNetworkV1::SoraTaira,
-                    },
-                    route_id: iroha_sccp::SCCP_TAIRA_ETH_XOR_ROUTE_ID_V1.to_owned(),
-                    asset_key: iroha_sccp::SCCP_TAIRA_XOR_ASSET_KEY_V1.to_owned(),
-                    revision: 1,
-                },
-            ),
-            window: Some(iroha_data_model::isi::governance::AtWindow {
-                lower: 10,
-                upper: 20,
-            }),
-            mode: Some(iroha_data_model::isi::governance::VotingMode::Zk),
-        }
-    }
-
-    fn sccp_governance_draft_response(
-        request: &SccpRouteGovernanceDraftRequest,
-    ) -> SccpRouteGovernanceDraftResponse {
-        use iroha_data_model::isi::Instruction;
-
-        let instruction = iroha_data_model::isi::governance::ProposeSccpRouteGovernance {
-            action: request.action.clone(),
-            window: request.window,
-            mode: request.mode,
-        };
-        let boxed: iroha_data_model::isi::InstructionBox = instruction.into();
-        let wire_id = Instruction::id(&*boxed).to_string();
-        let payload = Instruction::dyn_encode(&*boxed);
-        let framed = iroha_data_model::isi::frame_instruction_payload(&wire_id, &payload)
-            .expect("frame SCCP governance instruction");
-        SccpRouteGovernanceDraftResponse {
-            ok: true,
-            proposal_id: hex::encode(
-                sccp_route_governance_proposal_id(&request.action).expect("proposal id"),
-            ),
-            tx_instructions: vec![SccpRouteGovernanceInstructionDraft {
-                wire_id,
-                payload_hex: hex::encode(framed),
-            }],
-        }
-    }
-
-    #[test]
-    fn get_privacy_capabilities_decodes_one_canonical_typed_snapshot() {
-        let payload = sample_privacy_capabilities();
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(norito::to_bytes(&payload).expect("encode privacy capabilities"))
-            .expect("response build");
-
-        let decoded = with_mock_http(respond_with(&store, response), || {
-            client_with_base_url(base_url()).get_privacy_capabilities()
-        })
-        .expect("typed privacy capabilities");
-
-        assert_eq!(decoded, payload);
-        let snapshot = store.lock().expect("snapshot lock")[0].clone();
-        assert_eq!(snapshot.url.path(), "/v1/privacy/capabilities");
-        assert_eq!(
-            snapshot.max_response_bytes,
-            PRIVACY_CAPABILITIES_RESPONSE_MAX_BYTES
-        );
-        assert_single_accept_header(&snapshot, APPLICATION_NORITO);
-    }
-
-    #[test]
-    fn get_privacy_capabilities_json_validates_before_returning() {
-        let payload = sample_privacy_capabilities();
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&payload).expect("encode privacy capabilities JSON"),
-        );
-
-        let decoded = with_mock_http(respond_with(&store, response), || {
-            client_with_base_url(base_url()).get_privacy_capabilities_json()
-        })
-        .expect("validated privacy capabilities JSON");
-
-        assert_eq!(
-            decoded,
-            norito::json::to_value(&payload).expect("canonical privacy capability JSON value")
-        );
-        let snapshot = store.lock().expect("snapshot lock")[0].clone();
-        assert_eq!(snapshot.url.path(), "/v1/privacy/capabilities");
-        assert_eq!(
-            snapshot.max_response_bytes,
-            PRIVACY_CAPABILITIES_RESPONSE_MAX_BYTES
-        );
-        assert_single_accept_header(&snapshot, APPLICATION_JSON);
-    }
-
-    #[test]
-    fn privacy_capability_clients_reject_structural_and_transport_adversaries() {
-        let valid = sample_privacy_capabilities();
-        let invoke_json = |payload: &PrivacyCapabilitySnapshotV1| {
-            let response = json_response(
-                StatusCode::OK,
-                &norito::json::to_json(payload).expect("encode hostile privacy capabilities"),
-            );
-            with_mock_http(
-                respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-                || client_with_base_url(base_url()).get_privacy_capabilities_json(),
-            )
-        };
-
-        let mut wrong_version = valid.clone();
-        wrong_version.version += 1;
-        let error = invoke_json(&wrong_version).expect_err("unknown snapshot version must reject");
-        assert!(
-            error.to_string().contains("invalid privacy capabilities"),
-            "{error}"
-        );
-
-        let mut reordered = valid.clone();
-        reordered.protocols.swap(0, 1);
-        let error = invoke_json(&reordered).expect_err("reordered protocol rows must reject");
-        assert!(
-            error.to_string().contains("invalid privacy capabilities"),
-            "{error}"
-        );
-
-        let mut omitted = valid.clone();
-        omitted.protocols.pop();
-        let error = invoke_json(&omitted).expect_err("omitted protocol row must reject");
-        assert!(
-            error.to_string().contains("invalid privacy capabilities"),
-            "{error}"
-        );
-
-        let mut unknown_field =
-            norito::json::to_value(&valid).expect("privacy capability JSON value");
-        unknown_field
-            .as_object_mut()
-            .expect("privacy capability object")
-            .insert("legacy_protocols".into(), JsonValue::from(true));
-        let response = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&unknown_field).expect("hostile privacy capability JSON"),
-        );
-        let error = with_mock_http(
-            respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-            || client_with_base_url(base_url()).get_privacy_capabilities_json(),
-        )
-        .expect_err("unknown top-level field must reject");
-        assert!(
-            error
-                .to_string()
-                .contains("decode typed privacy capabilities"),
-            "{error}"
-        );
-
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "application/problem+json")
-            .body(norito::json::to_vec(&valid).expect("privacy capability JSON"))
-            .expect("response build");
-        let error = with_mock_http(
-            respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-            || client_with_base_url(base_url()).get_privacy_capabilities_json(),
-        )
-        .expect_err("JSON suffix media type must not weaken the exact endpoint contract");
-        assert!(
-            error.to_string().contains("invalid content type"),
-            "{error}"
-        );
-
-        let mut trailing = norito::to_bytes(&valid).expect("privacy capability Norito");
-        trailing.push(0xA5);
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(trailing)
-            .expect("response build");
-        let error = with_mock_http(
-            respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-            || client_with_base_url(base_url()).get_privacy_capabilities(),
-        )
-        .expect_err("trailing Norito bytes must reject");
-        assert!(
-            error.to_string().contains("decode privacy capabilities")
-                || error
-                    .to_string()
-                    .contains("not one canonical Norito payload"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn get_sccp_capabilities_decodes_the_closed_surface() {
-        let payload = sample_sccp_capabilities();
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(norito::to_bytes(&payload).expect("encode capabilities"))
-            .expect("response build");
-
-        let decoded = with_mock_http(respond_with(&store, response), || {
-            client_with_base_url(base_url()).get_sccp_capabilities()
-        })
-        .expect("SCCP capabilities");
-
-        assert_eq!(decoded, payload);
-        let snapshot = store.lock().expect("snapshot lock")[0].clone();
-        assert_eq!(snapshot.url.path(), "/v1/sccp/capabilities");
-        assert_eq!(
-            snapshot.max_response_bytes,
-            SCCP_CAPABILITIES_RESPONSE_MAX_BYTES
-        );
-        assert_single_accept_header(&snapshot, APPLICATION_NORITO);
-        let encoded = norito::json::to_json(&decoded).expect("capabilities JSON");
-        for retired in ["manifests", "artifacts", "jobs", "solana", "ton_"] {
-            assert!(
-                !encoded.contains(retired),
-                "retired surface leaked: {retired}"
-            );
-        }
-    }
-
-    #[test]
-    fn sccp_json_media_type_is_exact_and_parameter_tolerant() {
-        assert!(Client::is_sccp_json_content_type("application/json"));
-        assert!(Client::is_sccp_json_content_type(
-            "Application/JSON; charset=utf-8"
-        ));
-        for hostile in [
-            "",
-            "text/json",
-            "application/problem+json",
-            "application/x-norito",
-        ] {
-            assert!(
-                !Client::is_sccp_json_content_type(hostile),
-                "noncanonical SCCP JSON media type must reject: {hostile}"
-            );
-        }
-    }
-
-    #[test]
-    fn sccp_json_discovery_applies_endpoint_specific_response_limits() {
-        let capabilities = norito::json::to_vec(&sample_sccp_capabilities())
-            .expect("encode SCCP capabilities JSON");
-        let registry = norito::json::to_vec(&iroha_data_model::bridge::SccpRegistryV1::default())
-            .expect("encode SCCP registry JSON");
-        let recent = norito::json::to_vec(&sample_sccp_recent_messages())
-            .expect("encode recent SCCP messages JSON");
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: RequestSnapshot| {
-                let body = match snapshot.url.path() {
-                    "/v1/sccp/capabilities" => capabilities.clone(),
-                    "/v1/sccp/registry" => registry.clone(),
-                    "/v1/sccp/messages/recent" => recent.clone(),
-                    path => panic!("unexpected SCCP JSON discovery path: {path}"),
-                };
-                store.lock().expect("snapshot lock").push(snapshot);
-                Ok(HttpResponse::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", APPLICATION_JSON)
-                    .body(body)
-                    .expect("JSON response build"))
-            }
-        };
-
-        with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            client
-                .get_sccp_capabilities_json()
-                .expect("SCCP capabilities JSON");
-            client.get_sccp_registry_json().expect("SCCP registry JSON");
-            client
-                .get_sccp_recent_messages_json()
-                .expect("recent SCCP messages JSON");
-        });
-
-        let snapshots = store.lock().expect("snapshot lock");
-        assert_eq!(snapshots.len(), 3);
-        assert_eq!(
-            snapshots[0].max_response_bytes,
-            SCCP_CAPABILITIES_RESPONSE_MAX_BYTES
-        );
-        assert_eq!(
-            snapshots[1].max_response_bytes,
-            SCCP_JSON_RESPONSE_MAX_BYTES
-        );
-        assert_eq!(
-            snapshots[2].max_response_bytes,
-            SCCP_RECENT_RESPONSE_MAX_BYTES
-        );
-    }
-
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the test keeps the complete fixed and zero-valued SCCP capability-limit rejection matrix together"
-    )]
-    fn sccp_capability_resource_limits_fail_closed() {
-        let valid = sample_sccp_capabilities();
-        validate_sccp_capabilities(&valid).expect("valid SCCP capability limits");
-
-        let registry_mutations: [fn(&mut SccpCapabilities); 5] = [
-            |value: &mut SccpCapabilities| value.registry_limits.max_governed_lanes = 15,
-            |value: &mut SccpCapabilities| {
-                value.registry_limits.max_live_governed_routes = 63;
-            },
-            |value: &mut SccpCapabilities| {
-                value.registry_limits.max_live_routes_per_lane = 7;
-            },
-            |value: &mut SccpCapabilities| {
-                value.registry_limits.max_retained_routes_per_lane = 63;
-            },
-            |value: &mut SccpCapabilities| {
-                value
-                    .registry_limits
-                    .max_retained_native_trust_anchors_per_lane = 4_095;
-            },
-        ];
-        for mutate in registry_mutations {
-            let mut hostile = valid.clone();
-            mutate(&mut hostile);
-            let _ = validate_sccp_capabilities(&hostile)
-                .expect_err("drifted fixed SCCP registry limit must reject");
-        }
-
-        macro_rules! assert_zero_resource_limit_rejects {
-            ($($field:ident),+ $(,)?) => {
-                $({
-                    let mut hostile = valid.clone();
-                    hostile.resource_limits.$field = 0;
-                    let _ = validate_sccp_capabilities(&hostile).expect_err(concat!(
-                        "zero SCCP resource limit must reject: ",
-                        stringify!($field),
-                    ));
-                })+
-            };
-        }
-        assert_zero_resource_limit_rejects!(
-            max_outbound_messages_per_block,
-            max_outbound_message_payload_bytes,
-            max_pending_outbound_messages,
-            max_pending_outbound_payload_bytes,
-            max_proofs_per_transaction,
-            max_proofs_per_block,
-            max_proof_bytes_per_proof,
-            max_proof_bytes_per_transaction,
-            max_proof_bytes_per_block,
-            max_native_headers_per_transaction,
-            max_native_headers_per_block,
-            max_ethereum_light_client_updates_per_transaction,
-            max_ethereum_light_client_updates_per_block,
-            max_native_header_bytes_per_transaction,
-            max_native_header_bytes_per_block,
-            max_secp256k1_recoveries_per_transaction,
-            max_secp256k1_recoveries_per_block,
-            max_bls_aggregate_checks_per_transaction,
-            max_bls_aggregate_checks_per_block,
-            max_bls_signer_contributions_per_transaction,
-            max_bls_signer_contributions_per_block,
-            max_bn254_pairing_checks_per_transaction,
-            max_bn254_pairing_checks_per_block,
-        );
-
-        macro_rules! assert_unsafe_json_resource_limit_rejects {
-            ($($field:ident),+ $(,)?) => {
-                $({
-                    let mut hostile = valid.clone();
-                    hostile.resource_limits.$field =
-                        iroha_data_model::bridge::SCCP_V1_JSON_SAFE_INTEGER_MAX + 1;
-                    let error = validate_sccp_capabilities(&hostile).expect_err(concat!(
-                        "non-portable SCCP JSON resource limit must reject: ",
-                        stringify!($field),
-                    ));
-                    assert!(error.to_string().contains("JSON-safe integer maximum"));
-                })+
-            };
-        }
-        assert_unsafe_json_resource_limit_rejects!(
-            max_outbound_message_payload_bytes,
-            max_pending_outbound_messages,
-            max_pending_outbound_payload_bytes,
-            max_proof_bytes_per_proof,
-            max_proof_bytes_per_transaction,
-            max_proof_bytes_per_block,
-            max_native_header_bytes_per_transaction,
-            max_native_header_bytes_per_block,
-        );
-
-        let mut drifted_outbox = valid.clone();
-        drifted_outbox
-            .resource_limits
-            .max_outbound_messages_per_block = 511;
-        let _ = validate_sccp_capabilities(&drifted_outbox)
-            .expect_err("drifted fixed SCCP outbound message cap must reject");
-        let mut drifted_payload = valid.clone();
-        drifted_payload
-            .resource_limits
-            .max_outbound_message_payload_bytes = 4_095;
-        let _ = validate_sccp_capabilities(&drifted_payload)
-            .expect_err("drifted fixed SCCP outbound payload cap must reject");
-
-        let mut per_proof_over_transaction = valid.clone();
-        per_proof_over_transaction
-            .resource_limits
-            .max_proof_bytes_per_proof = per_proof_over_transaction
-            .resource_limits
-            .max_proof_bytes_per_transaction
-            + 1;
-        let _ = validate_sccp_capabilities(&per_proof_over_transaction)
-            .expect_err("per-proof bytes above transaction bytes must reject");
-
-        macro_rules! assert_transaction_over_block_rejects {
-            ($(($transaction:ident, $block:ident)),+ $(,)?) => {
-                $({
-                    let mut hostile = valid.clone();
-                    hostile.resource_limits.$transaction =
-                        hostile.resource_limits.$block + 1;
-                    let _ = validate_sccp_capabilities(&hostile).expect_err(concat!(
-                        "transaction SCCP resource limit above block limit must reject: ",
-                        stringify!($transaction),
-                    ));
-                })+
-            };
-        }
-        assert_transaction_over_block_rejects!(
-            (max_proofs_per_transaction, max_proofs_per_block),
-            (max_proof_bytes_per_transaction, max_proof_bytes_per_block),
-            (
-                max_native_headers_per_transaction,
-                max_native_headers_per_block
-            ),
-            (
-                max_ethereum_light_client_updates_per_transaction,
-                max_ethereum_light_client_updates_per_block
-            ),
-            (
-                max_native_header_bytes_per_transaction,
-                max_native_header_bytes_per_block
-            ),
-            (
-                max_secp256k1_recoveries_per_transaction,
-                max_secp256k1_recoveries_per_block
-            ),
-            (
-                max_bls_aggregate_checks_per_transaction,
-                max_bls_aggregate_checks_per_block
-            ),
-            (
-                max_bls_signer_contributions_per_transaction,
-                max_bls_signer_contributions_per_block
-            ),
-            (
-                max_bn254_pairing_checks_per_transaction,
-                max_bn254_pairing_checks_per_block
-            ),
-        );
-    }
-
-    #[test]
-    fn get_sccp_capabilities_json_requires_typed_semantics_and_content_type() {
-        let payload = sample_sccp_capabilities();
-        let payload_json = norito::json::to_json(&payload).expect("encode capabilities JSON");
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, &payload_json);
-        let decoded = with_mock_http(respond_with(&store, response), || {
-            client_with_base_url(base_url()).get_sccp_capabilities_json()
-        })
-        .expect("typed SCCP capabilities JSON");
-        assert_eq!(
-            decoded,
-            norito::json::to_value(&payload).expect("canonical capability JSON value")
-        );
-        assert_single_accept_header(&store.lock().expect("snapshot lock")[0], APPLICATION_JSON);
-
-        let mut invalid = payload.clone();
-        invalid.version = 2;
-        let response = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&invalid).expect("encode invalid capabilities"),
-        );
-        let error = with_mock_http(
-            respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-            || client_with_base_url(base_url()).get_sccp_capabilities_json(),
-        )
-        .expect_err("unsupported capability version must reject");
-        assert!(error.to_string().contains("invalid SCCP capabilities"));
-
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "application/octet-stream")
-            .body(payload_json.into_bytes())
-            .expect("response build");
-        let error = with_mock_http(
-            respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-            || client_with_base_url(base_url()).get_sccp_capabilities_json(),
-        )
-        .expect_err("wrong capabilities content type must reject");
-        assert!(error.to_string().contains("invalid content type"));
-    }
-
-    #[test]
-    fn sccp_json_responses_reject_unknown_top_level_and_nested_fields() {
-        let mut capability =
-            norito::json::to_value(&sample_sccp_capabilities()).expect("capability JSON value");
-        capability
-            .as_object_mut()
-            .expect("capability object")
-            .insert("future_surface".into(), JsonValue::from(true));
-        let response = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&capability).expect("hostile capability JSON"),
-        );
-        let _ = with_mock_http(
-            respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-            || client_with_base_url(base_url()).get_sccp_capabilities_json(),
-        )
-        .expect_err("unknown capability fields must reject");
-
-        let mut recent =
-            norito::json::to_value(&sample_sccp_recent_messages()).expect("recent JSON value");
-        recent
-            .as_object_mut()
-            .and_then(|root| root.get_mut("items"))
-            .and_then(JsonValue::as_array_mut)
-            .and_then(|items| items.first_mut())
-            .and_then(JsonValue::as_object_mut)
-            .and_then(|item| item.get_mut("links"))
-            .and_then(JsonValue::as_object_mut)
-            .expect("nested SCCP recent links")
-            .insert("artifact_path".into(), JsonValue::from("/retired"));
-        let response = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&recent).expect("hostile recent JSON"),
-        );
-        let _ = with_mock_http(
-            respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-            || client_with_base_url(base_url()).get_sccp_recent_messages_json(),
-        )
-        .expect_err("unknown nested recent-message fields must reject");
-
-        let request = sample_sccp_governance_draft_request();
-        let mut governance = norito::json::to_value(&sccp_governance_draft_response(&request))
-            .expect("governance response JSON value");
-        governance
-            .as_object_mut()
-            .and_then(|root| root.get_mut("tx_instructions"))
-            .and_then(JsonValue::as_array_mut)
-            .and_then(|instructions| instructions.first_mut())
-            .and_then(JsonValue::as_object_mut)
-            .expect("nested governance instruction")
-            .insert("signer".into(), JsonValue::from("hostile"));
-        let response = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&governance).expect("hostile governance JSON"),
-        );
-        let _ = with_mock_http(
-            respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-            || client_with_base_url(base_url()).post_sccp_route_governance_draft(&request),
-        )
-        .expect_err("unknown nested governance response fields must reject");
-    }
-
-    #[test]
-    fn sccp_governance_draft_is_typed_locally_signed_and_response_bound() {
-        let request = sample_sccp_governance_draft_request();
-        let response_payload = sccp_governance_draft_response(&request);
-        let response_json =
-            norito::json::to_json(&response_payload).expect("encode SCCP governance response");
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = json_response(StatusCode::OK, &response_json);
-
-        let decoded = with_mock_http(respond_with(&store, response), || {
-            client_with_base_url(base_url()).post_sccp_route_governance_draft(&request)
-        })
-        .expect("valid SCCP governance draft");
-        assert_eq!(decoded, response_payload);
-        let snapshots = store.lock().expect("snapshot lock");
-        assert_eq!(snapshots.len(), 1);
-        assert_eq!(
-            snapshots[0].url.path(),
-            iroha_torii_shared::uri::GOV_PROPOSE_SCCP_ROUTE_GOVERNANCE
-        );
-        assert_eq!(snapshots[0].method, HttpMethod::POST);
-        let body: JsonValue =
-            norito::json::from_slice(&snapshots[0].body).expect("typed draft request JSON");
-        let fields = body.as_object().expect("draft request object");
-        assert_eq!(
-            fields
-                .keys()
-                .map(String::as_str)
-                .collect::<std::collections::BTreeSet<_>>(),
-            std::collections::BTreeSet::from(["action", "window", "mode"])
-        );
-        assert_eq!(fields.get("mode").and_then(JsonValue::as_str), Some("Zk"));
-        for forbidden in ["authority", "private_key", "signer", "manifest"] {
-            assert!(!fields.contains_key(forbidden));
-        }
-    }
-
-    #[test]
-    fn sccp_governance_draft_rejects_local_and_server_malleability() {
-        let mut invalid_window = sample_sccp_governance_draft_request();
-        invalid_window.window = Some(iroha_data_model::isi::governance::AtWindow {
-            lower: 21,
-            upper: 20,
-        });
-        let _ = with_mock_http(
-            |_| panic!("invalid governance window must fail before HTTP"),
-            || client_with_base_url(base_url()).post_sccp_route_governance_draft(&invalid_window),
-        )
-        .expect_err("reversed governance window must reject");
-
-        let request = sample_sccp_governance_draft_request();
-        let mut wrong = request.clone();
-        wrong.mode = Some(iroha_data_model::isi::governance::VotingMode::Plain);
-        let mut hostile = sccp_governance_draft_response(&wrong);
-        hostile.proposal_id = hex::encode(
-            sccp_route_governance_proposal_id(&request.action).expect("same action proposal id"),
-        );
-        let response = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&hostile).expect("hostile draft response"),
-        );
-        let error = with_mock_http(
-            respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-            || client_with_base_url(base_url()).post_sccp_route_governance_draft(&request),
-        )
-        .expect_err("cross-mode instruction response must reject");
-        assert!(error.to_string().contains("does not match"));
-
-        let mut wrong_id = sccp_governance_draft_response(&request);
-        wrong_id.proposal_id = "11".repeat(32);
-        let response = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&wrong_id).expect("wrong-id response"),
-        );
-        let _ = with_mock_http(
-            respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-            || client_with_base_url(base_url()).post_sccp_route_governance_draft(&request),
-        )
-        .expect_err("wrong proposal id must reject");
-    }
-
-    #[test]
-    fn get_sccp_registry_decodes_and_validates_the_typed_registry() {
-        let registry = iroha_data_model::bridge::SccpRegistryV1::default();
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(norito::to_bytes(&registry).expect("encode registry"))
-            .expect("response build");
-
-        let decoded = with_mock_http(respond_with(&store, response), || {
-            client_with_base_url(base_url()).get_sccp_registry()
-        })
-        .expect("SCCP registry");
-
-        assert_eq!(decoded, registry);
-        let snapshot = store.lock().expect("snapshot lock")[0].clone();
-        assert_eq!(snapshot.url.path(), "/v1/sccp/registry");
-        assert_eq!(
-            snapshot.max_response_bytes,
-            SCCP_NATIVE_NORITO_RESPONSE_MAX_BYTES
-        );
-        assert_single_accept_header(&snapshot, APPLICATION_NORITO);
-    }
-
-    #[test]
-    fn get_sccp_registry_rejects_semantically_invalid_norito() {
-        let invalid = iroha_data_model::bridge::SccpRegistryV1 {
-            version: 2,
-            lanes: Vec::new(),
-        };
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(norito::to_bytes(&invalid).expect("encode invalid registry"))
-            .expect("response build");
-
-        let error = with_mock_http(
-            respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-            || client_with_base_url(base_url()).get_sccp_registry(),
-        )
-        .expect_err("invalid registry must fail");
-        assert!(error.to_string().contains("invalid SCCP registry"));
-    }
-
-    #[test]
-    fn get_sccp_recent_messages_uses_only_canonical_window_fields() {
-        let payload = sample_sccp_recent_messages();
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(norito::to_bytes(&payload).expect("encode recent messages"))
-            .expect("response build");
-
-        let decoded = with_mock_http(respond_with(&store, response), || {
-            client_with_base_url(base_url()).get_sccp_recent_messages_with_query(
-                SccpRecentMessagesQuery {
-                    from: Some(42),
-                    after_index: Some(12),
-                    limit: Some(7),
-                },
-            )
-        })
-        .expect("recent SCCP messages");
-
-        assert_eq!(decoded, payload);
-        let snapshot = store.lock().expect("snapshot lock")[0].clone();
-        assert_eq!(snapshot.url.path(), "/v1/sccp/messages/recent");
-        assert_eq!(snapshot.url.query(), Some("from=42&after_index=12&limit=7"));
-        assert_eq!(snapshot.max_response_bytes, SCCP_RECENT_RESPONSE_MAX_BYTES);
-        assert_single_accept_header(&snapshot, APPLICATION_NORITO);
-
-        for query in [
-            SccpRecentMessagesQuery {
-                from: Some(0),
-                after_index: None,
-                limit: Some(1),
-            },
-            SccpRecentMessagesQuery {
-                from: Some(1),
-                after_index: None,
-                limit: Some(0),
-            },
-            SccpRecentMessagesQuery {
-                from: Some(1),
-                after_index: None,
-                limit: Some(51),
-            },
-            SccpRecentMessagesQuery {
-                from: Some(1),
-                after_index: None,
-                limit: Some(u64::MAX),
-            },
-            SccpRecentMessagesQuery {
-                from: None,
-                after_index: Some(0),
-                limit: Some(1),
-            },
-            SccpRecentMessagesQuery {
-                from: Some(1),
-                after_index: Some(512),
-                limit: Some(1),
-            },
-        ] {
-            assert!(query.validate().is_err());
-            let error = with_mock_http(
-                |_| panic!("invalid SCCP history window must fail before HTTP"),
-                || client_with_base_url(base_url()).get_sccp_recent_messages_with_query(query),
-            )
-            .expect_err("invalid SCCP history window must reject");
-            assert!(error.to_string().contains("SCCP recent query"));
-        }
-    }
-
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the test keeps the canonical SCCP recent-message bounds, alias, cursor, and payload mutation matrix together"
-    )]
-    fn sccp_recent_messages_reject_bounds_duplicates_aliases_and_malformed_items() {
-        let valid = sample_sccp_recent_messages();
-        validate_sccp_recent_messages(&valid).expect("valid recent response");
-
-        let mut solana = valid.clone();
-        solana.items[0].target_profile = iroha_data_model::bridge::SccpNetworkV1::SolanaTestnet
-            .profile_key()
-            .to_owned();
-        solana.items[0].target_domain = iroha_sccp::SCCP_DOMAIN_SOLANA;
-        solana.items[0].route_id = Some(iroha_sccp::SCCP_TAIRA_SOL_XOR_ROUTE_ID_V1.to_owned());
-        let iroha_sccp::SccpPayloadProjectionV1::Transfer(transfer) =
-            &mut solana.items[0].payload_projection;
-        transfer.dest_domain = iroha_sccp::SCCP_DOMAIN_SOLANA;
-        transfer.recipient =
-            iroha_sccp::SccpNormalizedCodecValueV1::SolanaPubkey32 { bytes: [0x93; 32] };
-        transfer.route_id = iroha_sccp::SccpNormalizedCodecValueV1::CanonicalText {
-            value: iroha_sccp::SCCP_TAIRA_SOL_XOR_ROUTE_ID_V1.to_owned(),
-        };
-        validate_sccp_recent_messages(&solana).expect("valid Solana recent response");
-
-        let mut zero_solana_recipient = solana.clone();
-        let iroha_sccp::SccpPayloadProjectionV1::Transfer(transfer) =
-            &mut zero_solana_recipient.items[0].payload_projection;
-        transfer.recipient =
-            iroha_sccp::SccpNormalizedCodecValueV1::SolanaPubkey32 { bytes: [0; 32] };
-        assert!(validate_sccp_recent_messages(&zero_solana_recipient).is_err());
-
-        let mut duplicate = valid.clone();
-        duplicate.items.push(duplicate.items[0].clone());
-        assert!(validate_sccp_recent_messages(&duplicate).is_err());
-
-        let mut out_of_range_index = valid.clone();
-        out_of_range_index.items[0].commitment_index = 512;
-        assert!(validate_sccp_recent_messages(&out_of_range_index).is_err());
-
-        let mut wrong_cursor = valid.clone();
-        wrong_cursor.next = Some(SccpRecentCursor {
-            from: 42,
-            after_index: 1,
-        });
-        assert!(validate_sccp_recent_messages(&wrong_cursor).is_err());
-
-        let mut exact_cursor = valid.clone();
-        exact_cursor.next = Some(SccpRecentCursor {
-            from: 42,
-            after_index: 0,
-        });
-        validate_sccp_recent_messages(&exact_cursor).expect("exact compound cursor validates");
-
-        let mut aliased = valid.clone();
-        aliased.items[0].route_configuration_hash =
-            format!("0x{}", aliased.items[0].message_id_hex);
-        assert!(validate_sccp_recent_messages(&aliased).is_err());
-
-        let mut overflow = valid.clone();
-        overflow.items[0].amount = u128::MAX.into();
-        assert!(validate_sccp_recent_messages(&overflow).is_err());
-
-        let mut retired = valid.clone();
-        retired.items[0].target_profile = "solana-mainnet-beta".to_owned();
-        assert!(validate_sccp_recent_messages(&retired).is_err());
-
-        let mut wrong_link = valid.clone();
-        wrong_link.items[0].links.proof_request_path = "/v1/sccp/jobs/retired".to_owned();
-        assert!(validate_sccp_recent_messages(&wrong_link).is_err());
-
-        let mut wrong_projection_amount = valid.clone();
-        let iroha_sccp::SccpPayloadProjectionV1::Transfer(transfer) =
-            &mut wrong_projection_amount.items[0].payload_projection;
-        transfer.amount += 1;
-        assert!(validate_sccp_recent_messages(&wrong_projection_amount).is_err());
-
-        let mut wrong_asset = valid.clone();
-        wrong_asset.items[0].asset_id = Some("other-asset".to_owned());
-        assert!(validate_sccp_recent_messages(&wrong_asset).is_err());
-
-        let mut wrong_route = valid.clone();
-        wrong_route.items[0].route_id = Some("other-route".to_owned());
-        assert!(validate_sccp_recent_messages(&wrong_route).is_err());
-
-        let mut impossible_recipient_summary = valid.clone();
-        impossible_recipient_summary.items[0].recipient = Some("text-recipient".to_owned());
-        assert!(validate_sccp_recent_messages(&impossible_recipient_summary).is_err());
-
-        let mut impossible_recipient_projection = valid.clone();
-        let iroha_sccp::SccpPayloadProjectionV1::Transfer(transfer) =
-            &mut impossible_recipient_projection.items[0].payload_projection;
-        transfer.recipient = iroha_sccp::SccpNormalizedCodecValueV1::CanonicalText {
-            value: "text-recipient".to_owned(),
-        };
-        impossible_recipient_projection.items[0].recipient = Some("text-recipient".to_owned());
-        assert!(validate_sccp_recent_messages(&impossible_recipient_projection).is_err());
-
-        let mut wrong_projection_domain = valid.clone();
-        let iroha_sccp::SccpPayloadProjectionV1::Transfer(transfer) =
-            &mut wrong_projection_domain.items[0].payload_projection;
-        transfer.dest_domain = iroha_sccp::SCCP_DOMAIN_ETH;
-        assert!(validate_sccp_recent_messages(&wrong_projection_domain).is_err());
-
-        let mut noncanonical_projection_text = valid.clone();
-        let iroha_sccp::SccpPayloadProjectionV1::Transfer(transfer) =
-            &mut noncanonical_projection_text.items[0].payload_projection;
-        transfer.asset_id = iroha_sccp::SccpNormalizedCodecValueV1::CanonicalText {
-            value: String::new(),
-        };
-        noncanonical_projection_text.items[0].asset_id = Some(String::new());
-        assert!(validate_sccp_recent_messages(&noncanonical_projection_text).is_err());
-
-        let mut noncanonical_tron_recipient = valid.clone();
-        let iroha_sccp::SccpPayloadProjectionV1::Transfer(transfer) =
-            &mut noncanonical_tron_recipient.items[0].payload_projection;
-        transfer.recipient =
-            iroha_sccp::SccpNormalizedCodecValueV1::TronAddress21 { bytes: [0x91; 21] };
-        assert!(validate_sccp_recent_messages(&noncanonical_tron_recipient).is_err());
-
-        let mut missing_projection =
-            norito::json::to_value(&valid).expect("recent response JSON value");
-        let first_item = missing_projection
-            .as_object_mut()
-            .and_then(|root| root.get_mut("items"))
-            .and_then(norito::json::Value::as_array_mut)
-            .and_then(|items| items.first_mut())
-            .and_then(norito::json::Value::as_object_mut)
-            .expect("first recent response item");
-        assert!(first_item.remove("payload_projection").is_some());
-        assert!(
-            norito::json::from_value::<SccpRecentMessages>(missing_projection).is_err(),
-            "required payload projection must not default during JSON decoding"
-        );
-        let mut missing_index = norito::json::to_value(&valid).expect("recent response JSON value");
-        let first_item = missing_index
-            .as_object_mut()
-            .and_then(|root| root.get_mut("items"))
-            .and_then(norito::json::Value::as_array_mut)
-            .and_then(|items| items.first_mut())
-            .and_then(norito::json::Value::as_object_mut)
-            .expect("first recent response item");
-        assert!(first_item.remove("commitment_index").is_some());
-        assert!(
-            norito::json::from_value::<SccpRecentMessages>(missing_index).is_err(),
-            "required commitment index must not default during JSON decoding"
-        );
-
-        let template = valid.items[0].clone();
-        let mut oversized = SccpRecentMessages {
-            items: Vec::new(),
-            next: None,
-        };
-        for index in 0_u8..51 {
-            let mut item = template.clone();
-            item.height = u64::from(51 - index);
-            item.message_id_hex = format!("{:02x}", index + 1).repeat(32);
-            item.links.bundle_path = format!("/v1/sccp/proofs/message/{}", item.message_id_hex);
-            item.links.proof_request_path =
-                format!("/v1/sccp/proof-requests/{}", item.message_id_hex);
-            oversized.items.push(item);
-        }
-        assert!(validate_sccp_recent_messages(&oversized).is_err());
-    }
-
-    #[test]
-    fn sccp_bundle_and_proof_request_json_reads_are_query_free() {
-        let fixture = iroha_sccp::sccp_exact_outbound_test_fixture_v1();
-        let message_id = hex::encode(fixture.bundle.commitment.message_id);
-        for (is_bundle, expected_path, body) in [
-            (
-                true,
-                format!("/v1/sccp/proofs/message/{message_id}"),
-                norito::json::to_json(&fixture.bundle).expect("bundle JSON"),
-            ),
-            (
-                false,
-                format!("/v1/sccp/proof-requests/{message_id}"),
-                norito::json::to_json(&fixture.request).expect("request JSON"),
-            ),
-        ] {
-            let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-            let response = json_response(StatusCode::OK, &body);
-            let value = with_mock_http(respond_with(&store, response), || {
-                let client = client_with_base_url(base_url());
-                if is_bundle {
-                    client.get_sccp_message_bundle_json(&format!("0x{}", message_id.to_uppercase()))
-                } else {
-                    client.get_sccp_groth16_proof_request_json(&message_id)
-                }
-            })
-            .expect("SCCP JSON read");
-            assert_eq!(value.get("version").and_then(JsonValue::as_u64), Some(1));
-            let snapshot = store.lock().expect("snapshot lock")[0].clone();
-            assert_eq!(snapshot.url.path(), expected_path);
-            assert_eq!(snapshot.url.query(), None);
-            assert_eq!(snapshot.max_response_bytes, SCCP_JSON_RESPONSE_MAX_BYTES);
-            assert_single_accept_header(&snapshot, APPLICATION_JSON);
-        }
-    }
-
-    #[test]
-    fn sccp_typed_readbacks_accept_the_shared_exact_fixture() {
-        let fixture = iroha_sccp::sccp_exact_outbound_test_fixture_v1();
-        let message_id = hex::encode(fixture.bundle.commitment.message_id);
-        let bundle_bytes = norito::to_bytes(&fixture.bundle).expect("encode shared SCCP bundle");
-        let request_bytes =
-            iroha_sccp::encode_canonical_sccp_groth16_bn254_proof_request_v1(&fixture.request)
-                .expect("canonical shared SCCP proof request");
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let responder = {
-            let store = Arc::clone(&store);
-            let bundle_path = format!("/v1/sccp/proofs/message/{message_id}");
-            let request_path = format!("/v1/sccp/proof-requests/{message_id}");
-            move |snapshot: RequestSnapshot| {
-                let body = match snapshot.url.path() {
-                    path if path == bundle_path => bundle_bytes.clone(),
-                    path if path == request_path => request_bytes.clone(),
-                    path => panic!("unexpected SCCP readback path: {path}"),
-                };
-                store.lock().expect("snapshot lock").push(snapshot);
-                Ok(HttpResponse::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", APPLICATION_NORITO)
-                    .body(body)
-                    .expect("response build"))
-            }
-        };
-
-        let (bundle, request) = with_mock_http(responder, || {
-            let client = client_with_base_url(base_url());
-            (
-                client.get_sccp_message_bundle(&message_id),
-                client.get_sccp_groth16_proof_request(&format!("0X{}", message_id.to_uppercase())),
-            )
-        });
-
-        assert_eq!(bundle.expect("typed SCCP bundle"), fixture.bundle);
-        assert_eq!(request.expect("typed SCCP proof request"), fixture.request);
-        let snapshots = store.lock().expect("snapshot lock");
-        assert_eq!(snapshots.len(), 2);
-        for snapshot in snapshots.iter() {
-            assert_eq!(snapshot.url.query(), None);
-            assert_single_accept_header(snapshot, APPLICATION_NORITO);
-            let expected_limit = if snapshot.url.path().contains("proof-requests") {
-                SCCP_DESTINATION_NORITO_RESPONSE_MAX_BYTES
-            } else {
-                SCCP_NATIVE_NORITO_RESPONSE_MAX_BYTES
-            };
-            assert_eq!(snapshot.max_response_bytes, expected_limit);
-        }
-    }
-
-    #[test]
-    fn sccp_typed_readbacks_reject_cross_message_and_trailing_data() {
-        let fixture = iroha_sccp::sccp_exact_outbound_test_fixture_v1();
-        let different_message_id = "ab".repeat(32);
-        assert_ne!(
-            different_message_id,
-            hex::encode(fixture.bundle.commitment.message_id)
-        );
-
-        let bundle_bytes = norito::to_bytes(&fixture.bundle).expect("encode shared SCCP bundle");
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(bundle_bytes)
-            .expect("response build");
-        let error = with_mock_http(
-            respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-            || client_with_base_url(base_url()).get_sccp_message_bundle(&different_message_id),
-        )
-        .expect_err("cross-message bundle must fail");
-        assert!(error.to_string().contains("different message id"));
-
-        let mut request_bytes =
-            iroha_sccp::encode_canonical_sccp_groth16_bn254_proof_request_v1(&fixture.request)
-                .expect("canonical shared SCCP proof request");
-        request_bytes.push(0);
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(request_bytes)
-            .expect("response build");
-        let error = with_mock_http(
-            respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-            || {
-                client_with_base_url(base_url()).get_sccp_groth16_proof_request(&hex::encode(
-                    fixture.request.public_inputs.message_id,
-                ))
-            },
-        )
-        .expect_err("trailing proof-request bytes must fail");
-        assert!(error.to_string().contains("noncanonical"));
-    }
-
-    #[test]
-    fn sccp_bundle_readback_rejects_adversarial_structure_mutations() {
-        let fixture = iroha_sccp::sccp_exact_outbound_test_fixture_v1();
-        let message_id = hex::encode(fixture.bundle.commitment.message_id);
-        let mut candidates = Vec::new();
-
-        let mut aliased_context = fixture.bundle.clone();
-        aliased_context.commitment.context.route_configuration_hash =
-            aliased_context.commitment.context.destination_binding_hash;
-        candidates.push(aliased_context);
-
-        let mut invalid_lane = fixture.bundle.clone();
-        invalid_lane.commitment.context.lane.target =
-            iroha_data_model::bridge::SccpNetworkV1::SoraTaira;
-        candidates.push(invalid_lane);
-
-        let mut zero_amount = fixture.bundle.clone();
-        let iroha_sccp::SccpPayloadV1::Transfer(transfer) = &mut zero_amount.payload;
-        transfer.amount = 0;
-        candidates.push(zero_amount);
-
-        let mut wrong_codec = fixture.bundle.clone();
-        let iroha_sccp::SccpPayloadV1::Transfer(transfer) = &mut wrong_codec.payload;
-        transfer.recipient_codec = iroha_sccp::SCCP_CODEC_TRON_ADDRESS21;
-        candidates.push(wrong_codec);
-
-        let mut oversized_merkle = fixture.bundle.clone();
-        oversized_merkle.merkle_proof.steps = vec![
-            iroha_sccp::SccpMerkleStepV1 {
-                sibling_hash: [0x71; 32],
-                sibling_is_left: false,
-            };
-            iroha_sccp::SCCP_TAIRA_MAX_MERKLE_PROOF_STEPS_V1
-                + 1
-        ];
-        candidates.push(oversized_merkle);
-
-        for candidate in candidates {
-            let response = HttpResponse::builder()
-                .status(StatusCode::OK)
-                .header("content-type", APPLICATION_NORITO)
-                .body(norito::to_bytes(&candidate).expect("encode adversarial SCCP bundle"))
-                .expect("response build");
-            let _ = with_mock_http(
-                respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-                || client_with_base_url(base_url()).get_sccp_message_bundle(&message_id),
-            )
-            .expect_err("adversarial SCCP bundle must fail closed");
-        }
-
-        let mut trailing = norito::to_bytes(&fixture.bundle).expect("encode shared SCCP bundle");
-        trailing.push(0);
-        let response = HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_NORITO)
-            .body(trailing)
-            .expect("response build");
-        let _ = with_mock_http(
-            respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-            || client_with_base_url(base_url()).get_sccp_message_bundle(&message_id),
-        )
-        .expect_err("trailing SCCP bundle bytes must fail closed");
-    }
-
-    #[test]
-    fn sccp_message_id_normalization_rejects_ambiguous_and_zero_forms() {
-        for hostile in [
-            "",
-            "ab",
-            &"00".repeat(32),
-            &format!(" {}", "ab".repeat(32)),
-            &format!("{} ", "ab".repeat(32)),
-            &format!("0x0X{}", "ab".repeat(32)),
-            &format!("0x{}", "gg".repeat(32)),
-        ] {
-            assert!(
-                normalize_message_id_hex(hostile).is_err(),
-                "hostile message id accepted: {hostile:?}"
-            );
-        }
-        assert_eq!(
-            normalize_message_id_hex(&format!("0X{}", "AB".repeat(32))).expect("normalized id"),
-            "ab".repeat(32)
-        );
-    }
-
-    #[test]
-    fn exact_submit_request_json_exposes_no_route_override_fields() {
-        let request = SccpDestinationProofSubmitRequest {
-            authority: ALICE_ID.clone(),
-            fee_payment: FeePaymentIntent::authority(Vec::new(), None),
-            signature_b64: None,
-            transaction_payload_b64: None,
-            destination_proof_b64: "AQ==".to_owned(),
-            creation_time_ms: Some(1),
-        };
-        let value: JsonValue = norito::json::from_slice(
-            &norito::json::to_vec(&request).expect("encode destination request"),
-        )
-        .expect("decode destination request");
-        let fields = value.as_object().expect("request object");
-        assert_eq!(
-            fields
-                .keys()
-                .map(String::as_str)
-                .collect::<std::collections::BTreeSet<_>>(),
-            std::collections::BTreeSet::from([
-                "authority",
-                "fee_payment",
-                "signature_b64",
-                "transaction_payload_b64",
-                "destination_proof_b64",
-                "creation_time_ms",
-            ])
-        );
-        for retired in [
-            "message_bundle_b64",
-            "proof_bytes_hex",
-            "network_id_hex",
-            "verifier_address_hex",
-            "bridge_address_hex",
-            "tron_verifier_address",
-            "private_key",
-        ] {
-            assert!(!fields.contains_key(retired));
-        }
-    }
-
-    fn destination_direct_submit_fixture() -> (
-        Client,
-        KeyPair,
-        SccpDestinationProofSubmitRequest,
-        TransactionBuilder,
-        [u8; 32],
-    ) {
-        use base64::Engine as _;
-        use iroha_data_model::{
-            bridge::{BridgeProof, BridgeProofPayload, BridgeProofRange},
-            isi::bridge::SubmitBridgeProof,
-        };
-
-        let fixture = iroha_sccp::sccp_exact_outbound_test_fixture_v1();
-        let artifact_bytes =
-            iroha_sccp::encode_canonical_sccp_groth16_bn254_proof_artifact_v1(&fixture.artifact)
-                .expect("canonical shared SCCP destination artifact");
-        let key_pair = KeyPair::try_from_seed(
-            b"iroha:client:sccp:detached-submit".to_vec(),
-            Algorithm::Secp256k1,
-        )
-        .expect("derive generic SCCP detached-sign fixture");
-        let authority = iroha_data_model::account::AccountId::new(key_pair.public_key().clone());
-        let creation_time_ms = 1_700_000_099_001_u64;
-        let bridge_proof = BridgeProof {
-            range: BridgeProofRange {
-                start_height: fixture.request.public_inputs.finality_height,
-                end_height: fixture.request.public_inputs.finality_height,
-            },
-            payload: BridgeProofPayload::SccpDestination(fixture.bridge_proof.clone()),
-        };
-        let client = sccp_client_with_base_url(base_url());
-        let mut builder = TransactionBuilder::new(
-            client.chain.clone(),
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        );
-        builder.set_creation_time(Duration::from_millis(creation_time_ms));
-        let builder = builder.with_instructions([SubmitBridgeProof::new(bridge_proof)]);
-        let signature = Signature::try_new(key_pair.private_key(), &builder.payload_hash_bytes())
-            .expect("sign exact SCCP transaction payload with generic authority algorithm");
-        let transaction = builder.clone().build_with_signature(signature.clone());
-        transaction
-            .verify_signature()
-            .expect("generic SCCP detached signature verifies");
-        let mut tx_hash = [0_u8; 32];
-        tx_hash.copy_from_slice(transaction.hash().as_ref());
-        let request = SccpDestinationProofSubmitRequest {
-            authority,
-            fee_payment: FeePaymentIntent::authority(Vec::new(), None),
-            signature_b64: Some(
-                base64::engine::general_purpose::STANDARD.encode(signature.payload()),
-            ),
-            transaction_payload_b64: Some(
-                base64::engine::general_purpose::STANDARD.encode(builder.encode_payload()),
-            ),
-            destination_proof_b64: base64::engine::general_purpose::STANDARD.encode(artifact_bytes),
-            creation_time_ms: Some(creation_time_ms),
-        };
-        (client, key_pair, request, builder, tx_hash)
-    }
-
-    fn resign_destination_request(
-        request: &mut SccpDestinationProofSubmitRequest,
-        builder: &TransactionBuilder,
-        key_pair: &KeyPair,
-    ) {
-        use base64::Engine as _;
-
-        let signature = Signature::try_new(key_pair.private_key(), &builder.payload_hash_bytes())
-            .expect("re-sign adversarial SCCP payload");
-        request.signature_b64 =
-            Some(base64::engine::general_purpose::STANDARD.encode(signature.payload()));
-        request.transaction_payload_b64 =
-            Some(base64::engine::general_purpose::STANDARD.encode(builder.encode_payload()));
-    }
-
-    #[test]
-    fn destination_direct_submit_reuses_exact_payload_and_binds_response_hash() {
-        use base64::Engine as _;
-
-        let (client, _key_pair, request, builder, tx_hash) = destination_direct_submit_fixture();
-        let fixture = iroha_sccp::sccp_exact_outbound_test_fixture_v1();
-        let response_payload = SccpBridgeSubmitResponse {
-            submitted: true,
-            payload_kind: "transfer".to_owned(),
-            message_id_hex: hex::encode(fixture.bundle.commitment.message_id),
-            backend: fixture.request.backend.backend_label().to_owned(),
-            counterparty_domain: fixture.request.target_network.domain_id(),
-            counterparty_chain: fixture.request.target_network.profile_key().to_owned(),
-            route_configuration_hash_hex: hex::encode(fixture.request.route_configuration_hash),
-            range_start_height: fixture.request.public_inputs.finality_height,
-            range_end_height: fixture.request.public_inputs.finality_height,
-            creation_time_ms: request.creation_time_ms.expect("explicit creation time"),
-            tx_hash_hex: Some(hex::encode(tx_hash)),
-            transaction_payload_b64: None,
-            signing_message_b64: None,
-        };
-        let response = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&response_payload).expect("encode submit response"),
-        );
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let decoded = with_mock_http(respond_with(&store, response), || {
-            client.post_sccp_destination_proof(&request)
-        })
-        .expect("exact signed SCCP payload submits");
-        assert_eq!(decoded, response_payload);
-        let snapshot = store.lock().expect("snapshot lock")[0].clone();
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode direct submit request");
-        let expected_payload_b64 =
-            base64::engine::general_purpose::STANDARD.encode(builder.encode_payload());
-        assert_eq!(
-            body.get("transaction_payload_b64")
-                .and_then(JsonValue::as_str),
-            Some(expected_payload_b64.as_str())
-        );
-
-        let mut wrong_hash = response_payload;
-        wrong_hash.tx_hash_hex = Some(hex::encode([0xA5; 32]));
-        let response = json_response(
-            StatusCode::OK,
-            &norito::json::to_json(&wrong_hash).expect("encode hostile hash response"),
-        );
-        let _ = with_mock_http(
-            respond_with(&Arc::new(Mutex::new(Vec::new())), response),
-            || client.post_sccp_destination_proof(&request),
-        )
-        .expect_err("server cannot substitute a transaction hash");
-    }
-
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the test keeps every signed destination-payload mutation in one pre-HTTP fail-closed matrix"
-    )]
-    fn destination_direct_submit_rejects_payload_mutations_before_http() {
-        use base64::Engine as _;
-        use iroha_data_model::{
-            bridge::{BridgeProof, BridgeProofPayload, BridgeProofRange},
-            isi::bridge::SubmitBridgeProof,
-        };
-
-        let (client, key_pair, request, builder, _tx_hash) = destination_direct_submit_fixture();
-        let (canonical_payload, _) = decode_sccp_bridge_transaction_payload(
-            request
-                .transaction_payload_b64
-                .as_deref()
-                .expect("fixture transaction payload"),
-        )
-        .expect("decode fixture transaction payload");
-        let reject_without_http = |candidate: &SccpDestinationProofSubmitRequest, label: &str| {
-            let panic_message = format!("{label} must reject before HTTP");
-            let _ = with_mock_http(
-                move |_| panic!("{panic_message}"),
-                || client.post_sccp_destination_proof(candidate),
-            )
-            .expect_err(label);
-        };
-
-        let mut candidate = request.clone();
-        let mut wrong_chain = TransactionBuilder::new(
-            ChainId::from("00000000-0000-0000-0000-000000000000"),
-            canonical_payload.authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        );
-        wrong_chain.set_creation_time(Duration::from_millis(canonical_payload.creation_time_ms));
-        let wrong_chain = wrong_chain.with_executable(canonical_payload.instructions.clone());
-        resign_destination_request(&mut candidate, &wrong_chain, &key_pair);
-        reject_without_http(&candidate, "wrong payload chain");
-
-        let attacker = KeyPair::try_from_seed(
-            b"iroha:client:sccp:wrong-authority".to_vec(),
-            Algorithm::Secp256k1,
-        )
-        .expect("derive attacker key");
-        let mut wrong_authority = TransactionBuilder::new(
-            client.chain.clone(),
-            iroha_data_model::account::AccountId::new(attacker.public_key().clone()),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        );
-        wrong_authority
-            .set_creation_time(Duration::from_millis(canonical_payload.creation_time_ms));
-        let wrong_authority =
-            wrong_authority.with_executable(canonical_payload.instructions.clone());
-        candidate = request.clone();
-        resign_destination_request(&mut candidate, &wrong_authority, &attacker);
-        reject_without_http(&candidate, "wrong payload authority");
-
-        let mut wrong_time = TransactionBuilder::new(
-            client.chain.clone(),
-            canonical_payload.authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        );
-        wrong_time.set_creation_time(Duration::from_millis(
-            canonical_payload.creation_time_ms + 1,
-        ));
-        let wrong_time = wrong_time.with_executable(canonical_payload.instructions.clone());
-        candidate = request.clone();
-        resign_destination_request(&mut candidate, &wrong_time, &key_pair);
-        reject_without_http(&candidate, "mismatched payload creation time");
-
-        let mut ttl = builder.clone();
-        ttl.set_ttl(Duration::from_secs(1));
-        candidate = request.clone();
-        resign_destination_request(&mut candidate, &ttl, &key_pair);
-        reject_without_http(&candidate, "payload TTL");
-
-        let mut nonce = builder.clone();
-        nonce.set_nonce(NonZeroU32::new(1).expect("nonzero nonce"));
-        candidate = request.clone();
-        resign_destination_request(&mut candidate, &nonce, &key_pair);
-        reject_without_http(&candidate, "payload nonce");
-
-        let mut metadata = Metadata::default();
-        metadata.insert(
-            "gas_asset_id".parse().expect("metadata key"),
-            iroha_primitives::json::Json::new("xor#taira".to_owned()),
-        );
-        let hostile_metadata = builder.clone().with_metadata(metadata);
-        candidate = request.clone();
-        resign_destination_request(&mut candidate, &hostile_metadata, &key_pair);
-        reject_without_http(&candidate, "retired gas asset metadata");
-
-        let fixture = iroha_sccp::sccp_exact_outbound_test_fixture_v1();
-        let mut wrong_hash = fixture.request.route_configuration_hash;
-        wrong_hash[0] ^= 1;
-        let mut wrong_destination = fixture.bridge_proof.clone();
-        wrong_destination.route_configuration_hash = wrong_hash;
-        let wrong_proof = BridgeProof {
-            range: BridgeProofRange {
-                start_height: fixture.request.public_inputs.finality_height,
-                end_height: fixture.request.public_inputs.finality_height,
-            },
-            payload: BridgeProofPayload::SccpDestination(wrong_destination),
-        };
-        let mut wrong_proof_builder = TransactionBuilder::new(
-            client.chain.clone(),
-            canonical_payload.authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        );
-        wrong_proof_builder
-            .set_creation_time(Duration::from_millis(canonical_payload.creation_time_ms));
-        let wrong_proof_builder =
-            wrong_proof_builder.with_instructions([SubmitBridgeProof::new(wrong_proof)]);
-        candidate = request.clone();
-        resign_destination_request(&mut candidate, &wrong_proof_builder, &key_pair);
-        reject_without_http(&candidate, "different bridge proof");
-
-        let attacker_signature =
-            Signature::try_new(attacker.private_key(), &builder.payload_hash_bytes())
-                .expect("attacker signs exact payload hash");
-        candidate = request.clone();
-        candidate.signature_b64 =
-            Some(base64::engine::general_purpose::STANDARD.encode(attacker_signature.payload()));
-        reject_without_http(&candidate, "signature from another authority");
-
-        let mut payload_bytes = base64::engine::general_purpose::STANDARD
-            .decode(
-                request
-                    .transaction_payload_b64
-                    .as_deref()
-                    .expect("fixture transaction payload"),
-            )
-            .expect("decode canonical payload base64");
-        payload_bytes.push(0);
-        candidate = request.clone();
-        candidate.transaction_payload_b64 =
-            Some(base64::engine::general_purpose::STANDARD.encode(payload_bytes));
-        reject_without_http(&candidate, "trailing transaction payload bytes");
-    }
-
-    #[test]
-    fn destination_submit_rejects_wrong_client_chain_and_mixed_state_before_http() {
-        let (mut client, _key_pair, mut request, _builder, _tx_hash) =
-            destination_direct_submit_fixture();
-        client.chain = ChainId::from("00000000-0000-0000-0000-000000000000");
-        let _ = with_mock_http(
-            |_| panic!("wrong configured chain must reject before HTTP"),
-            || client.post_sccp_destination_proof(&request),
-        )
-        .expect_err("non-Taira client chain must reject");
-
-        let client = sccp_client_with_base_url(base_url());
-        request.transaction_payload_b64 = None;
-        let _ = with_mock_http(
-            |_| panic!("mixed signing state must reject before HTTP"),
-            || client.post_sccp_destination_proof(&request),
-        )
-        .expect_err("signature without payload must reject");
-    }
-
-    #[test]
-    fn destination_submit_preflight_rejects_malformed_artifacts_before_http() {
-        use base64::Engine as _;
-
-        let mut request = SccpDestinationProofSubmitRequest {
-            authority: ALICE_ID.clone(),
-            fee_payment: FeePaymentIntent::authority(Vec::new(), None),
-            signature_b64: None,
-            transaction_payload_b64: None,
-            destination_proof_b64: String::new(),
-            creation_time_ms: Some(1),
-        };
-        for hostile in [
-            String::new(),
-            "AQ".to_owned(),
-            base64::engine::general_purpose::STANDARD.encode([0_u8]),
-            base64::engine::general_purpose::STANDARD.encode([1_u8, 2, 3]),
-        ] {
-            request.destination_proof_b64 = hostile;
-            let error = sccp_client_with_base_url(base_url())
-                .post_sccp_destination_proof(&request)
-                .expect_err("malformed artifact must fail before HTTP");
-            assert!(
-                error.to_string().contains("destination_proof_b64")
-                    || error.to_string().contains("invalid destination")
-            );
-        }
-
-        request.destination_proof_b64 = "AQ==".to_owned();
-        request.creation_time_ms = Some(0);
-        assert!(
-            sccp_client_with_base_url(base_url())
-                .post_sccp_destination_proof(&request)
-                .expect_err("zero time")
-                .to_string()
-                .contains("positive")
-        );
-        request.creation_time_ms = Some(1);
-        request.signature_b64 = Some("AQ==".to_owned());
-        assert!(
-            sccp_client_with_base_url(base_url())
-                .post_sccp_destination_proof(&request)
-                .expect_err("signature without its prepared payload")
-                .to_string()
-                .contains("signing state")
-        );
-        request.signature_b64 = None;
-        request.transaction_payload_b64 = Some("AQ==".to_owned());
-        assert!(
-            sccp_client_with_base_url(base_url())
-                .post_sccp_destination_proof(&request)
-                .expect_err("prepared payload without its signature")
-                .to_string()
-                .contains("signing state")
-        );
-        request.signature_b64 = Some(base64::engine::general_purpose::STANDARD.encode([0_u8; 64]));
-        assert!(
-            sccp_client_with_base_url(base_url())
-                .post_sccp_destination_proof(&request)
-                .expect_err("all-zero generic signature")
-                .to_string()
-                .contains("admitted signature")
-        );
-    }
-
-    #[test]
-    fn destination_submit_uses_the_shared_artifact_and_binds_the_prepared_transaction() {
-        use base64::Engine as _;
-        use iroha_data_model::bridge::{BridgeProof, BridgeProofPayload, BridgeProofRange};
-        use iroha_data_model::isi::bridge::SubmitBridgeProof;
-
-        let fixture = iroha_sccp::sccp_exact_outbound_test_fixture_v1();
-        let artifact_bytes =
-            iroha_sccp::encode_canonical_sccp_groth16_bn254_proof_artifact_v1(&fixture.artifact)
-                .expect("canonical shared SCCP destination artifact");
-        let creation_time_ms = 1_700_000_000_123_u64;
-        let request = SccpDestinationProofSubmitRequest {
-            authority: ALICE_ID.clone(),
-            fee_payment: FeePaymentIntent::authority(Vec::new(), None),
-            signature_b64: None,
-            transaction_payload_b64: None,
-            destination_proof_b64: base64::engine::general_purpose::STANDARD
-                .encode(&artifact_bytes),
-            creation_time_ms: Some(creation_time_ms),
-        };
-        let client = sccp_client_with_base_url(base_url());
-        let height = fixture.request.public_inputs.finality_height;
-        let bridge_proof = BridgeProof {
-            range: BridgeProofRange {
-                start_height: height,
-                end_height: height,
-            },
-            payload: BridgeProofPayload::SccpDestination(fixture.bridge_proof.clone()),
-        };
-        let mut builder = TransactionBuilder::new(
-            client.chain.clone(),
-            ALICE_ID.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        );
-        builder.set_creation_time(Duration::from_millis(creation_time_ms));
-        let builder = builder.with_instructions([SubmitBridgeProof::new(bridge_proof)]);
-        let response_payload = SccpBridgeSubmitResponse {
-            submitted: false,
-            payload_kind: "transfer".to_owned(),
-            message_id_hex: hex::encode(fixture.bundle.commitment.message_id),
-            backend: fixture.request.backend.backend_label().to_owned(),
-            counterparty_domain: fixture.request.target_network.domain_id(),
-            counterparty_chain: fixture.request.target_network.profile_key().to_owned(),
-            route_configuration_hash_hex: hex::encode(fixture.request.route_configuration_hash),
-            range_start_height: height,
-            range_end_height: height,
-            creation_time_ms,
-            tx_hash_hex: None,
-            transaction_payload_b64: Some(
-                base64::engine::general_purpose::STANDARD.encode(builder.encode_payload()),
-            ),
-            signing_message_b64: Some(
-                base64::engine::general_purpose::STANDARD.encode(builder.payload_hash_bytes()),
-            ),
-        };
-        let response_json =
-            norito::json::to_json(&response_payload).expect("encode prepared response");
-        let response = json_response(StatusCode::OK, &response_json);
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-
-        let decoded = with_mock_http(respond_with(&store, response), || {
-            client.post_sccp_destination_proof(&request)
-        })
-        .expect("exact destination proof preparation");
-
-        assert_eq!(decoded, response_payload);
-        let snapshot = store.lock().expect("snapshot lock")[0].clone();
-        assert_eq!(snapshot.method, HttpMethod::POST);
-        assert_eq!(snapshot.url.path(), "/v1/bridge/proofs/submit");
-        assert_eq!(snapshot.url.query(), None);
-        assert_eq!(snapshot.max_response_bytes, SCCP_JSON_RESPONSE_MAX_BYTES);
-        assert_single_accept_header(&snapshot, APPLICATION_JSON);
-        let body: JsonValue =
-            norito::json::from_slice(&snapshot.body).expect("decode exact destination request");
-        let fields = body.as_object().expect("destination request object");
-        assert_eq!(fields.len(), 6);
-        assert_eq!(
-            fields
-                .get("destination_proof_b64")
-                .and_then(JsonValue::as_str),
-            Some(request.destination_proof_b64.as_str())
-        );
-        let submitted_artifact = base64::engine::general_purpose::STANDARD
-            .decode(request.destination_proof_b64.as_bytes())
-            .expect("decode captured artifact");
-        assert_eq!(submitted_artifact, artifact_bytes);
-        assert_eq!(
-            iroha_sccp::decode_canonical_sccp_groth16_bn254_proof_artifact_v1(&submitted_artifact)
-                .expect("decode captured exact artifact"),
-            fixture.artifact
-        );
-    }
-
-    #[test]
-    fn native_submit_preflight_rejects_malformed_envelopes_before_http() {
-        let mut request = SccpNativeMessageSubmitRequest {
-            authority: ALICE_ID.clone(),
-            fee_payment: FeePaymentIntent::authority(Vec::new(), None),
-            signature_b64: None,
-            transaction_payload_b64: None,
-            native_proof_b64: "AQ==".to_owned(),
-            creation_time_ms: Some(1),
-        };
-        let error = sccp_client_with_base_url(base_url())
-            .post_sccp_native_message(&request)
-            .expect_err("malformed native proof must fail");
-        assert!(error.to_string().contains("native SCCP proof"));
-
-        request.native_proof_b64 = "AQ".to_owned();
-        assert!(
-            sccp_client_with_base_url(base_url())
-                .post_sccp_native_message(&request)
-                .expect_err("noncanonical base64")
-                .to_string()
-                .contains("canonical padded base64")
-        );
-        request.native_proof_b64 = "AQ==".to_owned();
-        request.creation_time_ms = Some(0);
-        assert!(
-            sccp_client_with_base_url(base_url())
-                .post_sccp_native_message(&request)
-                .expect_err("zero creation time")
-                .to_string()
-                .contains("positive")
-        );
-    }
-
-    fn native_submit_fixture(
-        activation: iroha_data_model::bridge::SccpRouteActivationV1,
-    ) -> (
-        SccpNativeMessageSubmitRequest,
-        iroha_data_model::bridge::SccpRegistryV1,
-        iroha_sccp::SccpNativeInboundMessageProofV1,
-        Vec<u8>,
-        [u8; 32],
-    ) {
-        use base64::Engine as _;
-
-        let (proof, source_identity, trust_anchor) =
-            iroha_sccp::sccp_native_ethereum_transfer_inbound_test_fixture_v1();
-        let route = iroha_sccp::sccp_exact_evm_governed_route_test_fixture_v1(
-            iroha_data_model::bridge::SccpNetworkV1::EthereumMainnet,
-            activation,
-        );
-        assert_eq!(route.source_identity, source_identity);
-        let route_configuration_hash = route
-            .route_configuration_hash()
-            .expect("fixture route configuration");
-        let lane_id = route.lane_id;
-        let registry = iroha_data_model::bridge::SccpRegistryV1 {
-            version: 1,
-            lanes: vec![iroha_data_model::bridge::SccpGovernedLaneV1 {
-                lane_id,
-                native_trust_anchors: vec![trust_anchor],
-                current_native_trust_anchor_hash: Some(trust_anchor.anchor_hash),
-                routes: vec![route],
-            }],
-        };
-        registry.validate().expect("valid native registry fixture");
-        let proof_bytes = iroha_sccp::encode_sccp_native_inbound_message_proof_v1(&proof)
-            .expect("canonical native proof fixture");
-        let request = SccpNativeMessageSubmitRequest {
-            authority: ALICE_ID.clone(),
-            fee_payment: FeePaymentIntent::authority(Vec::new(), None),
-            signature_b64: None,
-            transaction_payload_b64: None,
-            native_proof_b64: base64::engine::general_purpose::STANDARD.encode(&proof_bytes),
-            creation_time_ms: Some(1_700_000_000_321),
-        };
-        (
-            request,
-            registry,
-            proof,
-            proof_bytes,
-            route_configuration_hash,
-        )
-    }
-
-    #[test]
-    fn native_submit_binds_governed_route_before_building_the_post() {
-        use base64::Engine as _;
-        use iroha_data_model::bridge::{BridgeProof, BridgeProofPayload, BridgeProofRange};
-        use iroha_data_model::isi::bridge::SubmitBridgeProof;
-
-        let (request, registry, proof, proof_bytes, route_configuration_hash) =
-            native_submit_fixture(iroha_data_model::bridge::SccpRouteActivationV1::Bidirectional);
-        let client = sccp_client_with_base_url(base_url());
-        let source_height = proof.source.source_finality.height;
-        let bridge_proof = BridgeProof {
-            range: BridgeProofRange {
-                start_height: source_height,
-                end_height: source_height,
-            },
-            payload: BridgeProofPayload::NativeProtocol(
-                iroha_data_model::bridge::BridgeNativeProtocolProofV1 {
-                    backend: proof.source.proof.backend(),
-                    route_configuration_hash,
-                    encoded_envelope: proof_bytes,
-                },
-            ),
-        };
-        let mut builder = TransactionBuilder::new(
-            client.chain.clone(),
-            ALICE_ID.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        );
-        builder.set_creation_time(Duration::from_millis(
-            request.creation_time_ms.expect("fixed creation time"),
-        ));
-        let builder = builder.with_instructions([SubmitBridgeProof::new(bridge_proof)]);
-        let response_payload = SccpBridgeSubmitResponse {
-            submitted: false,
-            payload_kind: "transfer".to_owned(),
-            message_id_hex: hex::encode(proof.source.message_id),
-            backend: proof.source.proof.backend().backend_label().to_owned(),
-            counterparty_domain: proof.source.lane.source.domain_id(),
-            counterparty_chain: proof.source.lane.source.profile_key().to_owned(),
-            route_configuration_hash_hex: hex::encode(route_configuration_hash),
-            range_start_height: source_height,
-            range_end_height: source_height,
-            creation_time_ms: request.creation_time_ms.expect("fixed creation time"),
-            tx_hash_hex: None,
-            transaction_payload_b64: Some(
-                base64::engine::general_purpose::STANDARD.encode(builder.encode_payload()),
-            ),
-            signing_message_b64: Some(
-                base64::engine::general_purpose::STANDARD.encode(builder.payload_hash_bytes()),
-            ),
-        };
-        let registry_bytes = norito::to_bytes(&registry).expect("encode registry response");
-        let response_json =
-            norito::json::to_vec(&response_payload).expect("encode native response");
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: RequestSnapshot| {
-                let response = match snapshot.url.path() {
-                    "/v1/sccp/registry" => HttpResponse::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", APPLICATION_NORITO)
-                        .body(registry_bytes.clone())
-                        .expect("registry response"),
-                    "/v1/bridge/messages" => HttpResponse::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", APPLICATION_JSON)
-                        .body(response_json.clone())
-                        .expect("native response"),
-                    path => panic!("unexpected native SCCP request path: {path}"),
-                };
-                store.lock().expect("snapshot lock").push(snapshot);
-                Ok(response)
-            }
-        };
-
-        let decoded = with_mock_http(responder, || client.post_sccp_native_message(&request))
-            .expect("exact governed native preparation");
-        assert_eq!(decoded, response_payload);
-        let snapshots = store.lock().expect("snapshot lock");
-        assert_eq!(snapshots.len(), 2);
-        assert_eq!(snapshots[0].url.path(), "/v1/sccp/registry");
-        assert_eq!(snapshots[0].method, HttpMethod::GET);
-        assert_eq!(
-            snapshots[0].max_response_bytes,
-            SCCP_NATIVE_NORITO_RESPONSE_MAX_BYTES
-        );
-        assert_eq!(snapshots[1].url.path(), "/v1/bridge/messages");
-        assert_eq!(snapshots[1].method, HttpMethod::POST);
-        assert_eq!(
-            snapshots[1].max_response_bytes,
-            SCCP_JSON_RESPONSE_MAX_BYTES
-        );
-    }
-
-    #[test]
-    fn native_submit_rejects_inactive_or_stale_governance_before_post() {
-        use base64::Engine as _;
-
-        let (request, mut registry, _proof, _proof_bytes, _route_configuration_hash) =
-            native_submit_fixture(iroha_data_model::bridge::SccpRouteActivationV1::Staged);
-        let registry_bytes = norito::to_bytes(&registry).expect("encode inactive registry");
-        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
-        let responder = {
-            let store = Arc::clone(&store);
-            move |snapshot: RequestSnapshot| {
-                assert_eq!(snapshot.url.path(), "/v1/sccp/registry");
-                store.lock().expect("snapshot lock").push(snapshot);
-                Ok(HttpResponse::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", APPLICATION_NORITO)
-                    .body(registry_bytes.clone())
-                    .expect("inactive registry response"))
-            }
-        };
-        let error = with_mock_http(responder, || {
-            sccp_client_with_base_url(base_url()).post_sccp_native_message(&request)
-        })
-        .expect_err("inactive governed route must reject before POST");
-        assert!(
-            error
-                .to_string()
-                .contains("no inbound-active governed route")
-        );
-        let snapshots = store.lock().expect("snapshot lock");
-        assert_eq!(snapshots.len(), 1);
-        assert_eq!(snapshots[0].method, HttpMethod::GET);
-
-        let (mut request, exact_registry, mut proof, _proof_bytes, _route_configuration_hash) =
-            native_submit_fixture(iroha_data_model::bridge::SccpRouteActivationV1::Bidirectional);
-        registry = exact_registry;
-        registry.lanes[0]
-            .native_trust_anchors
-            .last_mut()
-            .expect("fixture trust anchor")
-            .anchor_hash[0] ^= 1;
-        registry.lanes[0].current_native_trust_anchor_hash = Some(
-            registry.lanes[0]
-                .native_trust_anchors
-                .last()
-                .expect("fixture trust anchor")
-                .anchor_hash,
-        );
-        registry
-            .validate()
-            .expect("stale but structurally valid registry");
-        let stale_anchor = *registry.lanes[0]
-            .native_trust_anchors
-            .last()
-            .expect("fixture trust anchor");
-        proof.source.trust_anchor = stale_anchor;
-        let iroha_sccp::SccpNativeSourceProofV1::EthereumBeacon(native) = &mut proof.source.proof
-        else {
-            unreachable!("Ethereum fixture uses the beacon backend")
-        };
-        native.trusted_anchor_hash = stale_anchor.anchor_hash;
-        request.native_proof_b64 = base64::engine::general_purpose::STANDARD.encode(
-            iroha_sccp::encode_sccp_native_inbound_message_proof_v1(&proof)
-                .expect("encode structurally valid stale native proof"),
-        );
-        let expectation = preflight_sccp_native_submit(&request).expect("local native preflight");
-        assert!(
-            resolve_sccp_expected_route_configuration_hash(&expectation, Some(&registry))
-                .expect_err("stale governed anchor must reject")
-                .to_string()
-                .contains("failed governed verification")
-        );
-    }
-
-    #[test]
-    fn bridge_submit_response_rejects_unknown_missing_and_aliased_roles() {
-        let expectation = SccpBridgeSubmitExpectation {
-            authority: ALICE_ID.clone(),
-            fee_payment: FeePaymentIntent::authority(Vec::new(), None),
-            creation_time_ms: Some(9),
-            payload_kind: "transfer".to_owned(),
-            message_id: [1; 32],
-            counterparty: iroha_data_model::bridge::SccpNetworkV1::TronNile,
-            backend: "bridge/sccp/native/tron-dpos-v1".to_owned(),
-            route_binding: SccpBridgeExpectedRouteBinding::Exact([2; 32]),
-            range_start_height: 7,
-            range_end_height: 7,
-            proof_payload: SccpBridgeExpectedProofPayload::Native {
-                encoded_envelope: vec![1],
-                backend: iroha_data_model::bridge::BridgeNativeProofBackendV1::TronDpos,
-            },
-        };
-        let valid = JsonValue::Object(JsonMap::from_iter([
-            ("submitted".into(), JsonValue::from(true)),
-            ("payload_kind".into(), JsonValue::from("transfer")),
-            (
-                "message_id_hex".into(),
-                JsonValue::from(hex::encode([1; 32])),
-            ),
-            (
-                "backend".into(),
-                JsonValue::from("bridge/sccp/native/tron-dpos-v1"),
-            ),
-            ("counterparty_domain".into(), JsonValue::from(5_u64)),
-            ("counterparty_chain".into(), JsonValue::from("tron-nile")),
-            (
-                "route_configuration_hash_hex".into(),
-                JsonValue::from(hex::encode([2; 32])),
-            ),
-            ("range_start_height".into(), JsonValue::from(7_u64)),
-            ("range_end_height".into(), JsonValue::from(7_u64)),
-            ("creation_time_ms".into(), JsonValue::from(9_u64)),
-            ("tx_hash_hex".into(), JsonValue::from(hex::encode([3; 32]))),
-            ("transaction_payload_b64".into(), JsonValue::Null),
-            ("signing_message_b64".into(), JsonValue::Null),
-        ]));
-        assert!(
-            decode_sccp_bridge_submit_response(
-                valid.clone(),
-                &expectation,
-                [2; 32],
-                &ChainId::from("00000000-0000-0000-0000-000000000000"),
-                Some([3; 32]),
-            )
-            .is_ok()
-        );
-
-        let mut unknown = valid.clone();
-        unknown
-            .as_object_mut()
-            .expect("object")
-            .insert("route_override".into(), JsonValue::from("hostile"));
-        assert!(
-            decode_sccp_bridge_submit_response(
-                unknown,
-                &expectation,
-                [2; 32],
-                &ChainId::from("00000000-0000-0000-0000-000000000000"),
-                Some([3; 32]),
-            )
-            .expect_err("unknown response field")
-            .to_string()
-            .contains("unknown field")
-        );
-
-        let mut missing = valid.clone();
-        missing
-            .as_object_mut()
-            .expect("object")
-            .remove("route_configuration_hash_hex");
-        assert!(
-            decode_sccp_bridge_submit_response(
-                missing,
-                &expectation,
-                [2; 32],
-                &ChainId::from("00000000-0000-0000-0000-000000000000"),
-                Some([3; 32]),
-            )
-            .expect_err("missing response field")
-            .to_string()
-            .contains("missing required field")
-        );
-
-        let mut alias = valid;
-        alias.as_object_mut().expect("object").insert(
-            "route_configuration_hash_hex".into(),
-            JsonValue::from(hex::encode([1; 32])),
-        );
-        assert!(
-            decode_sccp_bridge_submit_response(
-                alias,
-                &expectation,
-                [2; 32],
-                &ChainId::from("00000000-0000-0000-0000-000000000000"),
-                Some([3; 32]),
-            )
-            .is_err()
-        );
-    }
-    fn manifest_bundle_response(bundle: &mut DaManifestBundle) -> HttpResponse<Vec<u8>> {
-        let manifest: DaManifestV1 =
-            norito::decode_from_bytes(&bundle.manifest_bytes).expect("decode manifest");
-        if bundle.manifest_json.is_null() {
-            bundle.manifest_json =
-                norito::json::value::to_value(&manifest).expect("render manifest json");
-        }
-        if bundle.chunk_plan.is_null() {
-            bundle.chunk_plan = try_chunk_fetch_plan_to_json(
-                &crate::da::build_car_plan_from_manifest(&manifest)
-                    .expect("build manifest CAR plan"),
-            )
-            .expect("render canonical chunk fetch plan");
-        }
-        let manifest_b64 = base64::engine::general_purpose::STANDARD.encode(&bundle.manifest_bytes);
-        let mut response_map = JsonMap::from_iter([
-            (
-                "storage_ticket".into(),
-                JsonValue::String(bundle.storage_ticket_hex.clone()),
-            ),
-            (
-                "client_blob_id".into(),
-                JsonValue::String(bundle.client_blob_id_hex.clone()),
-            ),
-            (
-                "blob_hash".into(),
-                JsonValue::String(bundle.blob_hash_hex.clone()),
-            ),
-            (
-                "chunk_root".into(),
-                JsonValue::String(bundle.chunk_root_hex.clone()),
-            ),
-            (
-                "manifest_hash".into(),
-                JsonValue::String(bundle.manifest_hash_hex.clone()),
-            ),
-            ("lane_id".into(), JsonValue::from(bundle.lane_id)),
-            ("epoch".into(), JsonValue::from(bundle.epoch)),
-            ("manifest_len".into(), JsonValue::from(bundle.manifest_len)),
-            ("manifest_norito".into(), JsonValue::String(manifest_b64)),
-            ("manifest".into(), bundle.manifest_json.clone()),
-            ("chunk_plan".into(), bundle.chunk_plan.clone()),
-        ]);
-        let response_value = JsonValue::Object(response_map);
-        HttpResponse::builder()
-            .status(StatusCode::OK)
-            .header("content-type", APPLICATION_JSON)
-            .body(norito::json::to_vec(&response_value).expect("encode manifest response"))
-            .expect("response build")
-    }
-
-    fn sample_fetch_session(payload: &[u8]) -> SorafsFetchOutcome {
-        let provider = Arc::new(FetchProvider::new("provider-1"));
-        let outcome = FetchOutcome {
-            chunks: vec![payload.to_owned()],
-            chunk_receipts: vec![ChunkReceipt {
-                chunk_index: 0,
-                provider: provider.id().clone(),
-                attempts: 1,
-                latency_ms: 0.0,
-                bytes: u32::try_from(payload.len()).expect("payload length fits u32"),
-            }],
-            provider_reports: vec![ProviderReport {
-                provider: provider.clone(),
-                successes: 1,
-                failures: 0,
-                disabled: false,
-            }],
-        };
-        SorafsFetchOutcome {
-            outcome,
-            policy_report: PolicyReport {
-                policy: AnonymityPolicy::GuardPq,
-                effective_policy: AnonymityPolicy::GuardPq,
-                total_candidates: 1,
-                pq_candidates: 1,
-                selected_soranet_total: 1,
-                selected_pq: 1,
-                status: PolicyStatus::Met,
-                fallback_reason: None,
-            },
-            local_proxy_manifest: None,
-            car_verification: None,
-            taikai_cache_stats: None,
-            taikai_cache_queue: None,
-        }
-    }
-
-    #[cfg(test)]
-    mod join_torii_url {
-        use url::Url;
-
-        use super::*;
-
-        fn do_test(url: &str, path: &str, expected: &str) {
-            let url = Url::parse(url).unwrap();
-            let actual = join_torii_url(&url, path);
-            assert_eq!(actual.as_str(), expected);
-        }
-
-        #[test]
-        fn path_with_slash() {
-            do_test("https://iroha.jp/", "/query", "https://iroha.jp/query");
-            do_test(
-                "https://iroha.jp/peer-1/",
-                "/query",
-                "https://iroha.jp/peer-1/query",
-            );
-        }
-
-        #[test]
-        fn path_without_slash() {
-            do_test("https://iroha.jp/", "query", "https://iroha.jp/query");
-            do_test(
-                "https://iroha.jp/peer-1/",
-                "query",
-                "https://iroha.jp/peer-1/query",
-            );
-        }
-
-        #[test]
-        #[should_panic(expected = "Torii url must end with trailing slash")]
-        fn panic_if_url_without_trailing_slash() {
-            do_test("https://iroha.jp/peer-1", "query", "should panic");
-        }
-    }
-
-    #[test]
-    fn tx_rejection_preserves_find_error() {
-        use crate::data_model::{
-            prelude::*,
-            query::error::{FindError, QueryExecutionFail},
-            transaction::error::TransactionRejectionReason,
-        };
-
-        let asset_def: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "xor".parse().unwrap(),
-        );
-        let reason = TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(
-            crate::data_model::isi::error::InstructionExecutionError::Query(
-                QueryExecutionFail::Find(FindError::AssetDefinition(asset_def)),
-            ),
-        ));
-
-        let err = tx_rejection_to_report(&reason);
-
-        let needle = "Failed to find asset definition:";
-        let mut found = err.to_string().contains(needle);
-        let mut e: &(dyn std::error::Error + 'static) = err.as_ref();
-        while !found {
-            match e.source() {
-                Some(src) => {
-                    if src.to_string().contains(needle) {
-                        found = true;
-                        break;
-                    }
-                    e = src;
-                }
-                None => break,
-            }
-        }
-        assert!(found, "error chain should contain find message: {err:?}");
-    }
-}
+mod tests;
 
 #[cfg(test)]
-mod response_report {
-    use super::*;
-
-    #[test]
-    fn json_media_types_are_limited_to_application_types() {
-        assert!(Client::is_json_content_type("application/json"));
-        assert!(Client::is_json_content_type(
-            "application/problem+json; charset=utf-8"
-        ));
-        assert!(!Client::is_json_content_type("text/json"));
-        assert!(!Client::is_json_content_type("text/problem+json"));
-    }
-
-    #[test]
-    fn json_error_decoder_rejects_retired_text_json_alias() {
-        let envelope = ErrorEnvelope::new("request_invalid", "invalid request");
-        let body = norito::json::to_vec(&envelope).expect("encode JSON error envelope");
-        let supported = Response::builder()
-            .status(StatusCode::BAD_REQUEST)
-            .header(http::header::CONTENT_TYPE, "application/problem+json")
-            .body(body.clone())
-            .expect("supported response");
-        let retired = Response::builder()
-            .status(StatusCode::BAD_REQUEST)
-            .header(http::header::CONTENT_TYPE, "text/json")
-            .body(body)
-            .expect("retired response");
-
-        assert!(decode_json_error_body(&supported).is_some());
-        assert!(decode_json_error_body(&retired).is_none());
-    }
-
-    #[test]
-    fn with_msg_returns_err_on_non_utf8_body() {
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .body(vec![0xff])
-            .unwrap();
-        assert!(ResponseReport::with_msg("test", &response).is_err());
-    }
-
-    #[test]
-    fn with_msg_decodes_norito_error_envelope() {
-        let envelope = ErrorEnvelope::new("queue_error", "transaction already committed");
-        let body = to_bytes(&envelope).expect("encode error envelope");
-        let response = Response::builder()
-            .status(StatusCode::CONFLICT)
-            .header(http::header::CONTENT_TYPE, APPLICATION_NORITO)
-            .body(body)
-            .unwrap();
-        let report = match ResponseReport::with_msg("Unexpected transaction response", &response) {
-            Ok(report) => report,
-            Err(err) => panic!("expected norito decode, got error: {}", err.0),
-        };
-        let text = report.0.to_string();
-        assert!(text.contains("queue_error"));
-        assert!(text.contains("transaction already committed"));
-    }
-
-    #[test]
-    fn with_msg_does_not_decode_norito_envelope_with_json_content_type() {
-        let envelope = ErrorEnvelope::new("queue_error", "transaction already committed");
-        let body = to_bytes(&envelope).expect("encode error envelope");
-        let response = Response::builder()
-            .status(StatusCode::CONFLICT)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(body)
-            .unwrap();
-
-        assert!(
-            ResponseReport::with_msg("Unexpected transaction response", &response).is_err(),
-            "binary Norito error envelopes must only be decoded for Norito content types"
-        );
-    }
-
-    #[test]
-    fn with_msg_decodes_shared_error_envelope_queue_details() {
-        let envelope = ErrorEnvelope::new("queue_full", "transaction queue is at capacity")
-            .with_details(iroha_torii_shared::ErrorDetails {
-                reject_code: Some("PRTRY:QUEUE_FULL".to_owned()),
-                queue: Some(iroha_torii_shared::QueueErrorSnapshot {
-                    state: "saturated".to_owned(),
-                    queued: 24,
-                    capacity: 24,
-                    saturated: true,
-                }),
-                retry_after_seconds: Some(1),
-                ..Default::default()
-            });
-        let body = to_bytes(&envelope).expect("encode queue error envelope");
-        let response = Response::builder()
-            .status(StatusCode::TOO_MANY_REQUESTS)
-            .header(http::header::CONTENT_TYPE, APPLICATION_NORITO)
-            .body(body)
-            .unwrap();
-        let report = match ResponseReport::with_msg("Unexpected transaction response", &response) {
-            Ok(report) => report,
-            Err(err) => panic!("expected queue envelope decode, got error: {}", err.0),
-        };
-        let text = report.0.to_string();
-        assert!(text.contains("PRTRY:QUEUE_FULL"));
-        assert!(text.contains("queue_full"));
-        assert!(text.contains("queued=24/24"));
-        assert!(text.contains("retry_after_seconds=1"));
-        assert!(text.contains("transaction queue is at capacity"));
-    }
-
-    #[test]
-    fn with_msg_decodes_shared_error_envelope_axt_details_without_reject_code() {
-        let envelope = ErrorEnvelope::new("axt_rejected", "AXT policy rejected the transaction")
-            .with_details(iroha_torii_shared::ErrorDetails {
-                reject_code: None,
-                queue: None,
-                retry_after_seconds: None,
-                endpoint: Some("/v1/pipeline/transactions".to_owned()),
-                axt: Some(iroha_torii_shared::AxtErrorDetails {
-                    code: Some("AXT_RULE_DENIED".to_owned()),
-                    reason: Some("rule denied".to_owned()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            });
-        let body = to_bytes(&envelope).expect("encode axt error envelope");
-        let response = Response::builder()
-            .status(StatusCode::BAD_REQUEST)
-            .header(http::header::CONTENT_TYPE, APPLICATION_NORITO)
-            .body(body)
-            .unwrap();
-        let report = match ResponseReport::with_msg("Unexpected transaction response", &response) {
-            Ok(report) => report,
-            Err(err) => panic!("expected axt envelope decode, got error: {}", err.0),
-        };
-        let text = report.0.to_string();
-        assert!(text.contains("axt_rejected"));
-        assert!(text.contains("AXT policy rejected the transaction"));
-        assert!(text.contains("endpoint=/v1/pipeline/transactions"));
-        assert!(text.contains("axt_code=AXT_RULE_DENIED"));
-        assert!(!text.contains("reject_code="));
-    }
-
-    #[test]
-    fn with_msg_reports_route_diagnostics_headers() {
-        let response = Response::builder()
-            .status(StatusCode::SERVICE_UNAVAILABLE)
-            .header("x-iroha-reject-code", "route_unavailable")
-            .header("x-iroha-route-lane-id", "2")
-            .header("x-iroha-route-dataspace-id", "10")
-            .header(
-                "x-iroha-route-unavailable-reason",
-                "authoritative_peers_offline",
-            )
-            .header("x-iroha-fanout-routes-attempted", "3")
-            .header("x-iroha-fanout-routes-succeeded", "1")
-            .body(b"route unavailable".to_vec())
-            .unwrap();
-
-        let report = match ResponseReport::with_msg("Unexpected transaction response", &response) {
-            Ok(report) => report,
-            Err(err) => panic!("expected utf-8 response report, got error: {}", err.0),
-        };
-        let text = report.0.to_string();
-
-        assert!(text.contains("reject code: route_unavailable"));
-        assert!(text.contains("route lane: 2"));
-        assert!(text.contains("route dataspace: 10"));
-        assert!(text.contains("route unavailable reason: authoritative_peers_offline"));
-        assert!(text.contains("fanout attempted: 3"));
-        assert!(text.contains("fanout succeeded: 1"));
-    }
-}
+mod response_report;

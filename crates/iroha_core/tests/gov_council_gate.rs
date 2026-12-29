@@ -99,6 +99,15 @@ fn roster_root(bodies: &iroha_data_model::governance::types::ParliamentBodies) -
     root
 }
 
+fn rules_signer(bodies: &ParliamentBodies) -> AccountId {
+    bodies
+        .rosters
+        .get(&ParliamentBody::RulesCommittee)
+        .and_then(|roster| roster.members.first())
+        .cloned()
+        .expect("rules signer")
+}
+
 fn sample_deploy_proposal(deploy_nonce: u64) -> ProposalKind {
     ProposalKind::DeployContract(DeployContractProposal {
         contract_address: sample_contract_address(&ALICE_ID, deploy_nonce),
@@ -127,12 +136,7 @@ fn sample_runtime_upgrade_proposal() -> ProposalKind {
     })
 }
 
-fn seed_referendum_and_proposal_with_kind(
-    state: &mut State,
-    pid: [u8; 32],
-    rid: &str,
-    kind: ProposalKind,
-) {
+fn seed_proposal_fixture(state: &mut State, pid: [u8; 32], rid: Option<&str>, kind: ProposalKind) {
     let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(header);
     let mut stx = block.transaction();
@@ -166,23 +170,26 @@ fn seed_referendum_and_proposal_with_kind(
         },
     );
 
-    let h_start = header
-        .height()
-        .get()
-        .saturating_add(state.gov.min_enactment_delay);
-    let h_end = h_start.saturating_add(state.gov.window_span.saturating_sub(1));
-    let referendum = iroha_core::state::GovernanceReferendumRecord {
-        h_start,
-        h_end,
-        status: iroha_core::state::GovernanceReferendumStatus::Proposed,
-        mode: iroha_core::state::GovernanceReferendumMode::Zk,
-    };
-    stx.world
-        .governance_referenda_mut()
-        .insert(rid.to_string(), referendum);
+    let referendum = rid.map(|_| {
+        let h_start = header
+            .height()
+            .get()
+            .saturating_add(stx.gov.min_enactment_delay);
+        iroha_core::state::GovernanceReferendumRecord {
+            h_start,
+            h_end: h_start.saturating_add(stx.gov.window_span.saturating_sub(1)),
+            status: iroha_core::state::GovernanceReferendumStatus::Proposed,
+            mode: iroha_core::state::GovernanceReferendumMode::Zk,
+        }
+    });
+    if let (Some(rid), Some(referendum)) = (rid, referendum) {
+        stx.world
+            .governance_referenda_mut()
+            .insert(rid.to_string(), referendum);
+    }
     let pipeline = iroha_core::state::GovernancePipeline::seeded(
         header.height().get(),
-        Some(&referendum),
+        referendum.as_ref(),
         &stx.gov,
     );
     let proposal = iroha_core::state::GovernanceProposalRecord {
@@ -197,64 +204,36 @@ fn seed_referendum_and_proposal_with_kind(
     };
     stx.world.governance_proposals_mut().insert(pid, proposal);
     stx.apply();
-    block.commit().expect("commit genesis block");
+    block.commit().expect("commit proposal fixture block");
+}
+
+fn seed_referendum_and_proposal_with_kind(
+    state: &mut State,
+    pid: [u8; 32],
+    rid: &str,
+    kind: ProposalKind,
+) {
+    seed_proposal_fixture(state, pid, Some(rid), kind);
 }
 
 fn seed_referendum_and_proposal(state: &mut State, pid: [u8; 32], rid: &str) {
     seed_referendum_and_proposal_with_kind(state, pid, rid, sample_deploy_proposal(0));
 }
 
-fn seed_proposal_without_referendum(state: &mut State, pid: [u8; 32]) {
-    let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
-    let mut stx = block.transaction();
-    let council = iroha_core::governance::state::ParliamentTerm {
-        epoch: 0,
-        members: vec![ALICE_ID.clone(), BOB_ID.clone()],
-        candidate_count: 2,
-        ..Default::default()
-    };
-    stx.world.council_mut().insert(0, council);
-    stx.world.parliament_bodies_mut().insert(
-        0,
-        ParliamentBodies {
-            selection_epoch: 0,
-            rosters: all_stage_bodies()
-                .into_iter()
-                .map(|body| {
-                    (
-                        body,
-                        ParliamentRoster {
-                            body,
-                            epoch: 0,
-                            members: vec![ALICE_ID.clone(), BOB_ID.clone()],
-                            alternates: Vec::new(),
-                            candidate_count: 2,
-                            derived_by: CouncilDerivationKind::Manual,
-                        },
-                    )
-                })
-                .collect(),
-        },
-    );
+fn seeded_council(seed: u8) -> (State, [u8; 32], String) {
+    seeded_council_with_kind(seed, sample_deploy_proposal(0))
+}
 
-    let pipeline =
-        iroha_core::state::GovernancePipeline::seeded(header.height().get(), None, &stx.gov);
-    stx.world.governance_proposals_mut().insert(
-        pid,
-        iroha_core::state::GovernanceProposalRecord {
-            proposer: ALICE_ID.clone(),
-            kind: sample_deploy_proposal(0),
-            created_height: header.height().get(),
-            status: iroha_core::state::GovernanceProposalStatus::Proposed,
-            pipeline,
-            parliament_snapshot: None,
-            finalization_evidence: None,
-            enacted_at_height: None,
-        },
-    );
-    stx.apply();
-    block.commit().expect("commit proposal-only block");
+fn seeded_council_with_kind(seed: u8, kind: ProposalKind) -> (State, [u8; 32], String) {
+    let mut state = setup_council_state();
+    let pid = [seed; 32];
+    let rid = hex::encode(pid);
+    seed_referendum_and_proposal_with_kind(&mut state, pid, &rid, kind);
+    (state, pid, rid)
+}
+
+fn seed_proposal_without_referendum(state: &mut State, pid: [u8; 32]) {
+    seed_proposal_fixture(state, pid, None, sample_deploy_proposal(0));
 }
 
 fn referendum_status(state: &State, rid: &str) -> iroha_core::state::GovernanceReferendumStatus {
@@ -266,6 +245,49 @@ fn referendum_status(state: &State, rid: &str) -> iroha_core::state::GovernanceR
         .copied()
         .expect("referendum present")
         .status
+}
+
+fn proposal_status(state: &State, pid: [u8; 32]) -> iroha_core::state::GovernanceProposalStatus {
+    state
+        .view()
+        .world()
+        .governance_proposals()
+        .get(&pid)
+        .expect("proposal present")
+        .status
+}
+
+fn stage_approval(
+    state: &State,
+    rid: &str,
+    body: ParliamentBody,
+) -> iroha_core::state::GovernanceStageApproval {
+    state
+        .view()
+        .world()
+        .governance_stage_approvals()
+        .get(rid)
+        .and_then(|approvals| approvals.stages.get(&body))
+        .cloned()
+        .expect("parliament stage approval present")
+}
+
+fn has_stage_approvals(state: &State, rid: &str) -> bool {
+    state
+        .view()
+        .world()
+        .governance_stage_approvals()
+        .get(rid)
+        .is_some()
+}
+
+fn has_stage_approval(state: &State, rid: &str, body: ParliamentBody) -> bool {
+    state
+        .view()
+        .world()
+        .governance_stage_approvals()
+        .get(rid)
+        .is_some_and(|approvals| approvals.stages.contains_key(&body))
 }
 
 fn approve_at_height(
@@ -318,6 +340,30 @@ fn expect_ballot_error_at_height(
     signer: &AccountId,
     decision: ParliamentDecision,
 ) -> String {
+    ballot_error_at_height(state, height, body, pid, signer, decision).0
+}
+
+fn expect_ballot_error_without_record_at_height(
+    state: &State,
+    height: u64,
+    body: ParliamentBody,
+    pid: [u8; 32],
+    signer: &AccountId,
+    decision: ParliamentDecision,
+) -> String {
+    let (error, has_record) = ballot_error_at_height(state, height, body, pid, signer, decision);
+    assert!(!has_record, "rejected ballot must not leave a stage record");
+    error
+}
+
+fn ballot_error_at_height(
+    state: &State,
+    height: u64,
+    body: ParliamentBody,
+    pid: [u8; 32],
+    signer: &AccountId,
+    decision: ParliamentDecision,
+) -> (String, bool) {
     let height = NonZeroU64::new(height).expect("non-zero height");
     let mut block = state.block(BlockHeader::new(height, None, None, None, 0, 0));
     let mut stx = block.transaction();
@@ -328,7 +374,12 @@ fn expect_ballot_error_at_height(
     }
     .execute(signer, &mut stx)
     .expect_err("parliament ballot must fail");
-    format!("{err:?}")
+    let has_record = stx
+        .world
+        .governance_stage_approvals()
+        .get(&hex::encode(pid))
+        .is_some();
+    (format!("{err:?}"), has_record)
 }
 
 fn set_body_roster_at_height(
@@ -499,10 +550,7 @@ fn seed_snapshot_proposal(
 
 #[test]
 fn referendum_opens_after_council_quorum() {
-    let mut state = setup_council_state();
-    let pid = [0xAA; 32];
-    let rid = hex::encode(pid);
-    seed_referendum_and_proposal(&mut state, pid, &rid);
+    let (mut state, pid, rid) = seeded_council(0xAA);
 
     let block2 = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
     block2.commit().expect("commit height 2");
@@ -558,10 +606,7 @@ fn referendum_opens_after_council_quorum() {
 
 #[test]
 fn body_rejection_closes_and_prevents_later_opening() {
-    let mut state = setup_council_state();
-    let pid = [0xCD; 32];
-    let rid = hex::encode(pid);
-    seed_referendum_and_proposal(&mut state, pid, &rid);
+    let (state, pid, rid) = seeded_council(0xCD);
 
     let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
     let mut stx = block.transaction();
@@ -580,13 +625,7 @@ fn body_rejection_closes_and_prevents_later_opening() {
         iroha_core::state::GovernanceReferendumStatus::Closed
     );
     assert!(matches!(
-        state
-            .view()
-            .world()
-            .governance_proposals()
-            .get(&pid)
-            .expect("proposal")
-            .status,
+        proposal_status(&state, pid),
         iroha_core::state::GovernanceProposalStatus::Rejected
     ));
 
@@ -637,17 +676,7 @@ fn duplicate_rejections_do_not_count_twice_for_rejection_quorum() {
         ParliamentDecision::Reject,
     );
 
-    let approvals = state
-        .view()
-        .world()
-        .governance_stage_approvals()
-        .get(&rid)
-        .cloned()
-        .expect("rules rejection record");
-    let rules = approvals
-        .stages
-        .get(&ParliamentBody::RulesCommittee)
-        .expect("rules stage");
+    let rules = stage_approval(&state, &rid, ParliamentBody::RulesCommittee);
     assert_eq!(
         rules.rejections.len(),
         1,
@@ -671,13 +700,7 @@ fn duplicate_rejections_do_not_count_twice_for_rejection_quorum() {
         iroha_core::state::GovernanceReferendumStatus::Closed
     );
     assert!(matches!(
-        state
-            .view()
-            .world()
-            .governance_proposals()
-            .get(&pid)
-            .expect("proposal")
-            .status,
+        proposal_status(&state, pid),
         iroha_core::state::GovernanceProposalStatus::Rejected
     ));
 }
@@ -713,17 +736,7 @@ fn duplicate_approvals_do_not_count_twice_for_body_quorum() {
         &ALICE_ID,
     );
 
-    let approvals = state
-        .view()
-        .world()
-        .governance_stage_approvals()
-        .get(&rid)
-        .cloned()
-        .expect("rules approval record");
-    let rules = approvals
-        .stages
-        .get(&ParliamentBody::RulesCommittee)
-        .expect("rules stage");
+    let rules = stage_approval(&state, &rid, ParliamentBody::RulesCommittee);
     assert_eq!(
         rules.approvers.len(),
         1,
@@ -739,10 +752,7 @@ fn duplicate_approvals_do_not_count_twice_for_body_quorum() {
 
 #[test]
 fn changed_approval_to_rejection_removes_approval_and_closes() {
-    let mut state = setup_council_state();
-    let pid = [0xD3; 32];
-    let rid = hex::encode(pid);
-    seed_referendum_and_proposal(&mut state, pid, &rid);
+    let (mut state, pid, rid) = seeded_council(0xD3);
     set_body_roster_at_height(
         &mut state,
         2,
@@ -769,17 +779,7 @@ fn changed_approval_to_rejection_removes_approval_and_closes() {
         ParliamentDecision::Reject,
     );
 
-    let approvals = state
-        .view()
-        .world()
-        .governance_stage_approvals()
-        .get(&rid)
-        .cloned()
-        .expect("rules decision record");
-    let rules = approvals
-        .stages
-        .get(&ParliamentBody::RulesCommittee)
-        .expect("rules stage");
+    let rules = stage_approval(&state, &rid, ParliamentBody::RulesCommittee);
     assert!(
         rules.approvers.is_empty(),
         "changed decision must remove the earlier approval"
@@ -790,13 +790,7 @@ fn changed_approval_to_rejection_removes_approval_and_closes() {
         iroha_core::state::GovernanceReferendumStatus::Closed
     );
     assert!(matches!(
-        state
-            .view()
-            .world()
-            .governance_proposals()
-            .get(&pid)
-            .expect("proposal")
-            .status,
+        proposal_status(&state, pid),
         iroha_core::state::GovernanceProposalStatus::Rejected
     ));
 }
@@ -842,17 +836,7 @@ fn changed_rejection_to_abstain_removes_veto_pressure_without_closing() {
         ParliamentDecision::Reject,
     );
 
-    let approvals = state
-        .view()
-        .world()
-        .governance_stage_approvals()
-        .get(&rid)
-        .cloned()
-        .expect("rules decision record");
-    let rules = approvals
-        .stages
-        .get(&ParliamentBody::RulesCommittee)
-        .expect("rules stage");
+    let rules = stage_approval(&state, &rid, ParliamentBody::RulesCommittee);
     assert!(rules.approvers.is_empty());
     assert!(rules.abstentions.contains(&*ALICE_ID));
     assert!(!rules.rejections.contains(&*ALICE_ID));
@@ -866,23 +850,14 @@ fn changed_rejection_to_abstain_removes_veto_pressure_without_closing() {
         iroha_core::state::GovernanceReferendumStatus::Proposed
     );
     assert!(!matches!(
-        state
-            .view()
-            .world()
-            .governance_proposals()
-            .get(&pid)
-            .expect("proposal")
-            .status,
+        proposal_status(&state, pid),
         iroha_core::state::GovernanceProposalStatus::Rejected
     ));
 }
 
 #[test]
 fn alternates_cannot_vote_until_promoted_into_members() {
-    let mut state = setup_council_state();
-    let pid = [0xE1; 32];
-    let rid = hex::encode(pid);
-    seed_referendum_and_proposal(&mut state, pid, &rid);
+    let (mut state, pid, rid) = seeded_council(0xE1);
     set_body_roster_at_height(
         &mut state,
         2,
@@ -892,25 +867,18 @@ fn alternates_cannot_vote_until_promoted_into_members() {
         vec![BOB_ID.clone()],
     );
 
-    {
-        let mut block = state.block(BlockHeader::new(nonzero!(3_u64), None, None, None, 0, 0));
-        let mut stx = block.transaction();
-        let err = CastParliamentBallot {
-            body: ParliamentBody::RulesCommittee,
-            proposal_id: pid,
-            decision: ParliamentDecision::Approve,
-        }
-        .execute(&BOB_ID, &mut stx)
-        .expect_err("alternate must not vote before promotion");
-        assert!(
-            format!("{err:?}").contains("only seated parliament members"),
-            "unexpected alternate-vote error: {err:?}"
-        );
-        assert!(
-            stx.world.governance_stage_approvals().get(&rid).is_none(),
-            "rejected alternate vote must not leave a stage record"
-        );
-    }
+    let err = expect_ballot_error_without_record_at_height(
+        &state,
+        3,
+        ParliamentBody::RulesCommittee,
+        pid,
+        &BOB_ID,
+        ParliamentDecision::Approve,
+    );
+    assert!(
+        err.contains("only seated parliament members"),
+        "unexpected alternate-vote error: {err}"
+    );
 
     set_body_roster_at_height(
         &mut state,
@@ -922,27 +890,14 @@ fn alternates_cannot_vote_until_promoted_into_members() {
     );
     approve_at_height(&mut state, 5, ParliamentBody::RulesCommittee, pid, &BOB_ID);
 
-    let approvals = state
-        .view()
-        .world()
-        .governance_stage_approvals()
-        .get(&rid)
-        .cloned()
-        .expect("rules approval record");
-    let rules = approvals
-        .stages
-        .get(&ParliamentBody::RulesCommittee)
-        .expect("rules stage");
+    let rules = stage_approval(&state, &rid, ParliamentBody::RulesCommittee);
     assert!(rules.approvers.contains(&*BOB_ID));
     assert!(!rules.approvers.contains(&*ALICE_ID));
 }
 
 #[test]
 fn body_membership_is_not_shared_across_rosters() {
-    let mut state = setup_council_state();
-    let pid = [0xE2; 32];
-    let rid = hex::encode(pid);
-    seed_referendum_and_proposal(&mut state, pid, &rid);
+    let (mut state, pid, rid) = seeded_council(0xE2);
     set_body_roster_at_height(
         &mut state,
         2,
@@ -990,12 +945,7 @@ fn body_membership_is_not_shared_across_rosters() {
         );
     }
     assert!(
-        state
-            .view()
-            .world()
-            .governance_stage_approvals()
-            .get(&rid)
-            .is_none(),
+        !has_stage_approvals(&state, &rid),
         "failed cross-body votes must not record approvals"
     );
 
@@ -1016,15 +966,7 @@ fn body_membership_is_not_shared_across_rosters() {
 
 #[test]
 fn runtime_upgrade_remains_closed_until_fma_quorum() {
-    let mut state = setup_council_state();
-    let pid = [0xE3; 32];
-    let rid = hex::encode(pid);
-    seed_referendum_and_proposal_with_kind(
-        &mut state,
-        pid,
-        &rid,
-        sample_runtime_upgrade_proposal(),
-    );
+    let (mut state, pid, rid) = seeded_council_with_kind(0xE3, sample_runtime_upgrade_proposal());
 
     for (idx, body) in deployment_stage_bodies().into_iter().enumerate() {
         approve_at_height(
@@ -1046,25 +988,16 @@ fn runtime_upgrade_remains_closed_until_fma_quorum() {
         referendum_status(&state, &rid),
         iroha_core::state::GovernanceReferendumStatus::Open
     );
-    let approvals = state
-        .view()
-        .world()
-        .governance_stage_approvals()
-        .get(&rid)
-        .cloned()
-        .expect("stage approvals");
+    let approval = stage_approval(&state, &rid, ParliamentBody::FmaCommittee);
     assert!(
-        approvals.quorum_met(ParliamentBody::FmaCommittee, 0),
+        approval.epoch == 0 && approval.quorum_met(),
         "FMA quorum should be recorded for runtime upgrades"
     );
 }
 
 #[test]
 fn abstain_neither_approves_nor_rejects_and_later_decision_replaces_it() {
-    let mut state = setup_council_state();
-    let pid = [0xE4; 32];
-    let rid = hex::encode(pid);
-    seed_referendum_and_proposal(&mut state, pid, &rid);
+    let (mut state, pid, rid) = seeded_council(0xE4);
     set_body_roster_at_height(
         &mut state,
         2,
@@ -1082,17 +1015,7 @@ fn abstain_neither_approves_nor_rejects_and_later_decision_replaces_it() {
         &ALICE_ID,
         ParliamentDecision::Abstain,
     );
-    let approvals = state
-        .view()
-        .world()
-        .governance_stage_approvals()
-        .get(&rid)
-        .cloned()
-        .expect("rules abstention record");
-    let rules = approvals
-        .stages
-        .get(&ParliamentBody::RulesCommittee)
-        .expect("rules stage");
+    let rules = stage_approval(&state, &rid, ParliamentBody::RulesCommittee);
     assert!(rules.approvers.is_empty());
     assert!(rules.rejections.is_empty());
     assert!(rules.abstentions.contains(&*ALICE_ID));
@@ -1109,17 +1032,7 @@ fn abstain_neither_approves_nor_rejects_and_later_decision_replaces_it() {
         &ALICE_ID,
         ParliamentDecision::Approve,
     );
-    let approvals = state
-        .view()
-        .world()
-        .governance_stage_approvals()
-        .get(&rid)
-        .cloned()
-        .expect("rules approval record");
-    let rules = approvals
-        .stages
-        .get(&ParliamentBody::RulesCommittee)
-        .expect("rules stage");
+    let rules = stage_approval(&state, &rid, ParliamentBody::RulesCommittee);
     assert!(rules.approvers.contains(&*ALICE_ID));
     assert!(
         rules.abstentions.is_empty(),
@@ -1129,10 +1042,7 @@ fn abstain_neither_approves_nor_rejects_and_later_decision_replaces_it() {
 
 #[test]
 fn deploy_fma_ballots_are_rejected_and_cannot_substitute_or_veto() {
-    let mut state = setup_council_state();
-    let pid = [0xE5; 32];
-    let rid = hex::encode(pid);
-    seed_referendum_and_proposal(&mut state, pid, &rid);
+    let (mut state, pid, rid) = seeded_council(0xE5);
 
     for (idx, body) in [
         ParliamentBody::RulesCommittee,
@@ -1187,18 +1097,8 @@ fn deploy_fma_ballots_are_rejected_and_cannot_substitute_or_veto() {
         iroha_core::state::GovernanceReferendumStatus::Proposed,
         "non-required FMA rejection must not veto a deploy proposal"
     );
-    let approvals = state
-        .view()
-        .world()
-        .governance_stage_approvals()
-        .get(&rid)
-        .cloned()
-        .expect("stage approvals");
     assert!(
-        approvals
-            .stages
-            .get(&ParliamentBody::FmaCommittee)
-            .is_none(),
+        !has_stage_approval(&state, &rid, ParliamentBody::FmaCommittee),
         "non-required FMA ballots must not create stage records"
     );
 
@@ -1217,10 +1117,7 @@ fn deploy_fma_ballots_are_rejected_and_cannot_substitute_or_veto() {
 
 #[test]
 fn post_open_stage_ballots_are_rejected_and_cannot_reclose_referendum() {
-    let mut state = setup_council_state();
-    let pid = [0xE8; 32];
-    let rid = hex::encode(pid);
-    seed_referendum_and_proposal(&mut state, pid, &rid);
+    let (mut state, pid, rid) = seeded_council(0xE8);
 
     for (idx, body) in deployment_stage_bodies().into_iter().enumerate() {
         approve_at_height(
@@ -1254,13 +1151,7 @@ fn post_open_stage_ballots_are_rejected_and_cannot_reclose_referendum() {
         "late parliament rejection must not close an already-open referendum"
     );
     assert!(!matches!(
-        state
-            .view()
-            .world()
-            .governance_proposals()
-            .get(&pid)
-            .expect("proposal")
-            .status,
+        proposal_status(&state, pid),
         iroha_core::state::GovernanceProposalStatus::Rejected
     ));
 }
@@ -1286,12 +1177,7 @@ fn stage_ballots_after_referendum_window_are_rejected_without_records() {
         "unexpected late-window ballot error: {err}"
     );
     assert!(
-        state
-            .view()
-            .world()
-            .governance_stage_approvals()
-            .get(&rid)
-            .is_none(),
+        !has_stage_approvals(&state, &rid),
         "late-window ballot must not create stage records"
     );
 }
@@ -1314,12 +1200,7 @@ fn missing_proposal_or_referendum_rejects_ballot_without_records() {
         "unexpected missing-proposal error: {err}"
     );
     assert!(
-        missing_state
-            .view()
-            .world()
-            .governance_stage_approvals()
-            .get(&missing_rid)
-            .is_none(),
+        !has_stage_approvals(&missing_state, &missing_rid),
         "missing proposal must not create stage records"
     );
 
@@ -1340,12 +1221,7 @@ fn missing_proposal_or_referendum_rejects_ballot_without_records() {
         "unexpected missing-referendum error: {err}"
     );
     assert!(
-        no_referendum_state
-            .view()
-            .world()
-            .governance_stage_approvals()
-            .get(&no_referendum_rid)
-            .is_none(),
+        !has_stage_approvals(&no_referendum_state, &no_referendum_rid),
         "missing referendum must not create stage records"
     );
 }
@@ -1371,12 +1247,7 @@ fn epoch_rollover_rejects_ballots_without_fresh_council_roster() {
         "unexpected epoch-rollover error: {err}"
     );
     assert!(
-        state
-            .view()
-            .world()
-            .governance_stage_approvals()
-            .get(&rid)
-            .is_none(),
+        !has_stage_approvals(&state, &rid),
         "stale previous-epoch roster must not be reused for a new epoch ballot"
     );
     assert_eq!(
@@ -1392,29 +1263,18 @@ fn malformed_body_rosters_reject_ballots_without_records() {
     let missing_rid = hex::encode(missing_pid);
     seed_referendum_and_proposal(&mut missing_state, missing_pid, &missing_rid);
     remove_body_roster_at_height(&mut missing_state, 2, 0, ParliamentBody::AgendaCouncil);
-    {
-        let mut block =
-            missing_state.block(BlockHeader::new(nonzero!(3_u64), None, None, None, 0, 0));
-        let mut stx = block.transaction();
-        let err = CastParliamentBallot {
-            body: ParliamentBody::AgendaCouncil,
-            proposal_id: missing_pid,
-            decision: ParliamentDecision::Approve,
-        }
-        .execute(&ALICE_ID, &mut stx)
-        .expect_err("missing body roster must reject ballots");
-        assert!(
-            format!("{err:?}").contains("parliament roster missing"),
-            "unexpected missing-roster error: {err:?}"
-        );
-        assert!(
-            stx.world
-                .governance_stage_approvals()
-                .get(&missing_rid)
-                .is_none(),
-            "missing roster rejection must not record approvals"
-        );
-    }
+    let err = expect_ballot_error_without_record_at_height(
+        &missing_state,
+        3,
+        ParliamentBody::AgendaCouncil,
+        missing_pid,
+        &ALICE_ID,
+        ParliamentDecision::Approve,
+    );
+    assert!(
+        err.contains("parliament roster missing"),
+        "unexpected missing-roster error: {err}"
+    );
 
     let mut empty_state = setup_council_state();
     let empty_pid = [0xE7; 32];
@@ -1428,25 +1288,17 @@ fn malformed_body_rosters_reject_ballots_without_records() {
         Vec::new(),
         vec![ALICE_ID.clone()],
     );
-    let mut block = empty_state.block(BlockHeader::new(nonzero!(3_u64), None, None, None, 0, 0));
-    let mut stx = block.transaction();
-    let err = CastParliamentBallot {
-        body: ParliamentBody::AgendaCouncil,
-        proposal_id: empty_pid,
-        decision: ParliamentDecision::Approve,
-    }
-    .execute(&ALICE_ID, &mut stx)
-    .expect_err("empty body roster must reject ballots");
-    assert!(
-        format!("{err:?}").contains("parliament roster empty"),
-        "unexpected empty-roster error: {err:?}"
+    let err = expect_ballot_error_without_record_at_height(
+        &empty_state,
+        3,
+        ParliamentBody::AgendaCouncil,
+        empty_pid,
+        &ALICE_ID,
+        ParliamentDecision::Approve,
     );
     assert!(
-        stx.world
-            .governance_stage_approvals()
-            .get(&empty_rid)
-            .is_none(),
-        "empty roster rejection must not record approvals"
+        err.contains("parliament roster empty"),
+        "unexpected empty-roster error: {err}"
     );
 }
 
@@ -1480,12 +1332,7 @@ fn spoofed_roster_metadata_rejects_ballots_without_records() {
         "unexpected body-mismatch error: {err}"
     );
     assert!(
-        body_mismatch_state
-            .view()
-            .world()
-            .governance_stage_approvals()
-            .get(&body_mismatch_rid)
-            .is_none(),
+        !has_stage_approvals(&body_mismatch_state, &body_mismatch_rid),
         "spoofed body metadata must not create stage records"
     );
 
@@ -1517,12 +1364,7 @@ fn spoofed_roster_metadata_rejects_ballots_without_records() {
         "unexpected roster-epoch error: {err}"
     );
     assert!(
-        epoch_mismatch_state
-            .view()
-            .world()
-            .governance_stage_approvals()
-            .get(&epoch_mismatch_rid)
-            .is_none(),
+        !has_stage_approvals(&epoch_mismatch_state, &epoch_mismatch_rid),
         "stale embedded epoch must not create stage records"
     );
 }
@@ -1568,29 +1410,17 @@ fn tampered_parliament_snapshot_commitment_rejects_ballots() {
     let pid = [0xBD; 32];
     let rid = hex::encode(pid);
     let bodies = seed_snapshot_proposal(&mut state, pid, &rid, 2, Some([0xFF; 32]));
-    let signer = bodies
-        .rosters
-        .get(&ParliamentBody::RulesCommittee)
-        .and_then(|roster| roster.members.first())
-        .cloned()
-        .expect("rules signer");
-
-    let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
-    let mut stx = block.transaction();
-    let err = CastParliamentBallot {
-        body: ParliamentBody::RulesCommittee,
-        proposal_id: pid,
-        decision: ParliamentDecision::Approve,
-    }
-    .execute(&signer, &mut stx)
-    .expect_err("tampered snapshot root must reject ballots");
-    assert!(
-        format!("{err:?}").contains("snapshot commitment mismatch"),
-        "unexpected snapshot commitment error: {err:?}"
+    let err = expect_ballot_error_without_record_at_height(
+        &state,
+        2,
+        ParliamentBody::RulesCommittee,
+        pid,
+        &rules_signer(&bodies),
+        ParliamentDecision::Approve,
     );
     assert!(
-        stx.world.governance_stage_approvals().get(&rid).is_none(),
-        "tampered snapshot must not leave approval records"
+        err.contains("snapshot commitment mismatch"),
+        "unexpected snapshot commitment error: {err}"
     );
     assert_eq!(
         referendum_status(&state, &rid),
@@ -1608,29 +1438,17 @@ fn mismatched_snapshot_epoch_rejects_ballots_before_roster_use() {
     mutate_snapshot_at_height(&mut state, 2, pid, |snapshot| {
         snapshot.bodies.selection_epoch = snapshot.selection_epoch.saturating_add(1);
     });
-    let signer = bodies
-        .rosters
-        .get(&ParliamentBody::RulesCommittee)
-        .and_then(|roster| roster.members.first())
-        .cloned()
-        .expect("rules signer");
-
-    let mut block = state.block(BlockHeader::new(nonzero!(3_u64), None, None, None, 0, 0));
-    let mut stx = block.transaction();
-    let err = CastParliamentBallot {
-        body: ParliamentBody::RulesCommittee,
-        proposal_id: pid,
-        decision: ParliamentDecision::Approve,
-    }
-    .execute(&signer, &mut stx)
-    .expect_err("snapshot epoch mismatch must reject ballots");
-    assert!(
-        format!("{err:?}").contains("snapshot epoch mismatch"),
-        "unexpected snapshot epoch error: {err:?}"
+    let err = expect_ballot_error_without_record_at_height(
+        &state,
+        3,
+        ParliamentBody::RulesCommittee,
+        pid,
+        &rules_signer(&bodies),
+        ParliamentDecision::Approve,
     );
     assert!(
-        stx.world.governance_stage_approvals().get(&rid).is_none(),
-        "mismatched snapshot must not leave approval records"
+        err.contains("snapshot epoch mismatch"),
+        "unexpected snapshot epoch error: {err}"
     );
     assert_eq!(
         referendum_status(&state, &rid),
@@ -1654,29 +1472,17 @@ fn snapshot_roster_metadata_mismatch_rejects_ballots_even_with_matching_root() {
         roster.body = ParliamentBody::AgendaCouncil;
         snapshot.roster_root = roster_root(&snapshot.bodies);
     });
-    let signer = bodies
-        .rosters
-        .get(&ParliamentBody::RulesCommittee)
-        .and_then(|roster| roster.members.first())
-        .cloned()
-        .expect("rules signer");
-
-    let mut block = state.block(BlockHeader::new(nonzero!(3_u64), None, None, None, 0, 0));
-    let mut stx = block.transaction();
-    let err = CastParliamentBallot {
-        body: ParliamentBody::RulesCommittee,
-        proposal_id: pid,
-        decision: ParliamentDecision::Approve,
-    }
-    .execute(&signer, &mut stx)
-    .expect_err("snapshot roster body mismatch must reject ballots");
-    assert!(
-        format!("{err:?}").contains("roster body mismatch"),
-        "unexpected snapshot roster-mismatch error: {err:?}"
+    let err = expect_ballot_error_without_record_at_height(
+        &state,
+        3,
+        ParliamentBody::RulesCommittee,
+        pid,
+        &rules_signer(&bodies),
+        ParliamentDecision::Approve,
     );
     assert!(
-        stx.world.governance_stage_approvals().get(&rid).is_none(),
-        "spoofed snapshot roster must not leave approval records"
+        err.contains("roster body mismatch"),
+        "unexpected snapshot roster-mismatch error: {err}"
     );
     assert_eq!(
         referendum_status(&state, &rid),

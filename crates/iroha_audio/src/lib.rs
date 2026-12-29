@@ -274,37 +274,46 @@ mod tests {
         pcm
     }
 
+    fn config(frame_samples: u16, backend: BackendPreference) -> EncoderConfig {
+        EncoderConfig {
+            frame_samples,
+            backend,
+            ..EncoderConfig::default()
+        }
+    }
+
+    fn backend_config(backend: BackendPreference) -> EncoderConfig {
+        EncoderConfig {
+            backend,
+            ..EncoderConfig::default()
+        }
+    }
+
+    fn max_abs_error(actual: &[i16], expected: &[i16]) -> i32 {
+        actual
+            .iter()
+            .zip(expected)
+            .map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs())
+            .max()
+            .unwrap()
+    }
+
     #[test]
     fn adpcm_roundtrip_stereo() {
-        let config = EncoderConfig {
-            frame_samples: 64,
-            layout: ChannelLayout::Stereo,
-            backend: BackendPreference::Adpcm,
-            ..EncoderConfig::default()
-        };
+        let config = config(64, BackendPreference::Adpcm);
         let mut encoder = Encoder::new(config).expect("encoder");
         let mut decoder = Decoder::new(config).expect("decoder");
         let pcm = sine_pcm(64, 2);
         let encoded = encoder.encode(&pcm).expect("encode");
         let decoded = decoder.decode(&encoded).expect("decode");
         assert_eq!(decoded.len(), pcm.len());
-        let max_err = decoded
-            .iter()
-            .zip(pcm.iter())
-            .map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs())
-            .max()
-            .unwrap();
+        let max_err = max_abs_error(&decoded, &pcm);
         assert!(max_err <= 11_000);
     }
 
     #[test]
     fn adpcm_encoder_rejects_invalid_length() {
-        let config = EncoderConfig {
-            frame_samples: 32,
-            layout: ChannelLayout::Stereo,
-            backend: BackendPreference::Adpcm,
-            ..EncoderConfig::default()
-        };
+        let config = config(32, BackendPreference::Adpcm);
         let mut encoder = Encoder::new(config).expect("encoder");
         let err = encoder.encode(&[0i16; 10]).expect_err("length mismatch");
         assert!(matches!(err, CodecError::InvalidPcmLength { .. }));
@@ -312,10 +321,7 @@ mod tests {
 
     #[test]
     fn adpcm_decoder_rejects_bad_header() {
-        let config = EncoderConfig {
-            backend: BackendPreference::Adpcm,
-            ..EncoderConfig::default()
-        };
+        let config = backend_config(BackendPreference::Adpcm);
         let mut decoder = Decoder::new(config).expect("decoder");
         let err = decoder.decode(&[1, 0, 0, 0]).expect_err("version mismatch");
         assert!(matches!(err, CodecError::UnsupportedVersion(1)));
@@ -323,11 +329,7 @@ mod tests {
 
     #[test]
     fn adpcm_golden_payload_is_stable() {
-        let config = EncoderConfig {
-            frame_samples: 48,
-            backend: BackendPreference::Adpcm,
-            ..EncoderConfig::default()
-        };
+        let config = config(48, BackendPreference::Adpcm);
         let mut encoder = Encoder::new(config).expect("encoder");
         let pcm = sine_pcm(config.frame_samples as usize, config.layout.channel_count());
         let encoded = encoder.encode(&pcm).expect("encode");
@@ -341,12 +343,7 @@ mod tests {
 
     #[test]
     fn native_roundtrip_stereo() {
-        let config = EncoderConfig {
-            frame_samples: 96,
-            layout: ChannelLayout::Stereo,
-            backend: BackendPreference::Native,
-            ..EncoderConfig::default()
-        };
+        let config = config(96, BackendPreference::Native);
         let mut encoder = Encoder::new(config).expect("native encoder");
         let mut decoder = Decoder::new(config).expect("native decoder");
         let pcm = sine_pcm(96, 2);
@@ -354,12 +351,7 @@ mod tests {
         assert!(!encoded.is_empty(), "native codec must produce payload");
         let decoded = decoder.decode(&encoded).expect("decode");
         assert_eq!(decoded.len(), pcm.len());
-        let max_err = decoded
-            .iter()
-            .zip(pcm.iter())
-            .map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs())
-            .max()
-            .unwrap();
+        let max_err = max_abs_error(&decoded, &pcm);
         assert!(
             max_err <= 6_000,
             "max reconstruction error too high: {max_err}"
@@ -368,10 +360,7 @@ mod tests {
 
     #[test]
     fn native_decoder_rejects_bad_version() {
-        let config = EncoderConfig {
-            backend: BackendPreference::Native,
-            ..EncoderConfig::default()
-        };
+        let config = backend_config(BackendPreference::Native);
         let mut decoder = Decoder::new(config).expect("decoder");
         let payload = [1, 2, 0, 0, 0];
         let err = decoder.decode(&payload).expect_err("version mismatch");
@@ -380,11 +369,7 @@ mod tests {
 
     #[test]
     fn native_golden_payload_is_stable() {
-        let config = EncoderConfig {
-            frame_samples: 48,
-            backend: BackendPreference::Native,
-            ..EncoderConfig::default()
-        };
+        let config = config(48, BackendPreference::Native);
         let mut encoder = Encoder::new(config).expect("encoder");
         let pcm = sine_pcm(config.frame_samples as usize, config.layout.channel_count());
         let encoded = encoder.encode(&pcm).expect("encode");
@@ -400,12 +385,7 @@ mod tests {
     #[cfg(feature = "libopus")]
     #[test]
     fn opus_roundtrip_stereo() {
-        let config = EncoderConfig {
-            frame_samples: 240,
-            layout: ChannelLayout::Stereo,
-            backend: BackendPreference::Libopus,
-            ..EncoderConfig::default()
-        };
+        let config = config(240, BackendPreference::Libopus);
         let mut encoder = Encoder::new(config).expect("libopus encoder");
         let mut decoder = Decoder::new(config).expect("libopus decoder");
         let pcm = sine_pcm(240, 2);
@@ -421,10 +401,7 @@ mod tests {
     #[cfg(not(feature = "libopus"))]
     #[test]
     fn libopus_preference_requires_feature() {
-        let err = match Encoder::new(EncoderConfig {
-            backend: BackendPreference::Libopus,
-            ..EncoderConfig::default()
-        }) {
+        let err = match Encoder::new(backend_config(BackendPreference::Libopus)) {
             Ok(_) => panic!("libopus backend must be unavailable without feature"),
             Err(err) => err,
         };

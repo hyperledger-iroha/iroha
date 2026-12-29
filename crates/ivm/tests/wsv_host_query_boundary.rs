@@ -1,5 +1,7 @@
 //! Strict V1 `SMARTCONTRACT_EXECUTE_QUERY` request boundary in the mock WSV host.
 
+use crate::common::make_raw_pointer_tlv as make_tlv;
+use crate::common::sample_account;
 use iroha_data_model::query::{QueryRequest, SingularQueryBox, executor::FindParameters};
 use iroha_primitives::json::Json;
 use ivm::{
@@ -8,25 +10,6 @@ use ivm::{
     syscalls,
 };
 use ivm_abi::codec::encode_canonical_norito;
-
-fn sample_account() -> AccountId {
-    AccountId::new(
-        "ed012059C8A4DA1EBB5380F74ABA51F502714652FDCCE9611FAFB9904E4A3C4D382774"
-            .parse()
-            .expect("public key"),
-    )
-}
-
-fn make_tlv(pointer_type: PointerType, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(7 + payload.len() + iroha_crypto::Hash::LENGTH);
-    out.extend_from_slice(&(pointer_type as u16).to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload);
-    let hash: [u8; 32] = iroha_crypto::Hash::new(payload).into();
-    out.extend_from_slice(&hash);
-    out
-}
 
 fn execute_query(
     host: &mut WsvHost,

@@ -692,6 +692,92 @@ async fn wait_for_tx_applied(
     }
 }
 
+async fn submit_contract_mutation(
+    http: &reqwest::Client,
+    client: &iroha::client::Client,
+    route: &str,
+    body: &norito::json::Value,
+    stage: &str,
+) -> Result<()> {
+    let baseline = client.get_status()?.txs_approved;
+    let response = http
+        .post(client.torii_url.join(route)?)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(norito::json::to_json(body)?)
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        return Err(eyre!("{stage} returned {status}: {body}"));
+    }
+    let payload: norito::json::Value = norito::json::from_str(&response.text().await?)?;
+    if payload
+        .get("submitted")
+        .and_then(norito::json::Value::as_bool)
+        == Some(false)
+    {
+        return Err(eyre!(
+            "{stage} produced unsigned scaffold instead of submitting: {payload:?}"
+        ));
+    }
+    if let Some(tx_hash) = payload
+        .get("tx_hash_hex")
+        .and_then(norito::json::Value::as_str)
+    {
+        wait_for_tx_applied(
+            http,
+            &client.torii_url,
+            tx_hash,
+            Duration::from_secs(30),
+            stage,
+        )
+        .await?;
+    } else {
+        wait_for_approved_txs(client, baseline, Duration::from_secs(30), stage).await?;
+    }
+    Ok(())
+}
+
+fn contract_state_call_body(
+    authority: &str,
+    private_key: &str,
+    entrypoint: &str,
+) -> norito::json::Value {
+    norito::json::object([
+        (
+            "authority",
+            norito::json::to_value(authority).expect("serialize authority"),
+        ),
+        (
+            "private_key",
+            norito::json::to_value(private_key).expect("serialize private key"),
+        ),
+        (
+            "namespace",
+            norito::json::to_value("apps").expect("serialize namespace"),
+        ),
+        (
+            "contract_id",
+            norito::json::to_value("contract_state_probe.v1").expect("serialize contract id"),
+        ),
+        (
+            "entrypoint",
+            norito::json::to_value(entrypoint).expect("serialize entrypoint"),
+        ),
+        (
+            "fee_payment",
+            norito::json::to_value(&FeePaymentIntent::authority(
+                Vec::new(),
+                NonZeroU64::new(10_000),
+            ))
+            .expect("serialize fee payment intent"),
+        ),
+    ])
+    .expect("serialize contract call body")
+}
+
 pub(super) fn deploy_contract_locally_signed(
     client: &iroha::client::Client,
     artifact: &[u8],
@@ -1574,6 +1660,7 @@ async fn contract_state_survives_across_calls_in_sora_profile_network() -> Resul
         iroha_test_samples::ALICE_KEYPAIR.private_key().clone(),
     );
     let authority_literal = iroha_test_samples::ALICE_ID.to_string();
+    let private_key_literal = format!("{pk}");
 
     let activate_body = norito::json::object([
         (
@@ -1582,7 +1669,7 @@ async fn contract_state_survives_across_calls_in_sora_profile_network() -> Resul
         ),
         (
             "private_key",
-            norito::json::to_value(&format!("{pk}")).expect("serialize private key"),
+            norito::json::to_value(&private_key_literal).expect("serialize private key"),
         ),
         (
             "namespace",
@@ -1598,198 +1685,28 @@ async fn contract_state_survives_across_calls_in_sora_profile_network() -> Resul
         ),
     ])
     .expect("serialize activate body");
-    let activate_baseline = client.get_status()?.txs_approved;
-    let activate_resp = http
-        .post(client.torii_url.join("/v1/contracts/instance/activate")?)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .body(norito::json::to_json(&activate_body)?)
-        .send()
-        .await?;
-    if !activate_resp.status().is_success() {
-        let status = activate_resp.status();
-        let body = activate_resp.text().await.unwrap_or_default();
-        return Err(eyre!("activate returned {status}: {body}"));
-    }
-    let activate_payload: norito::json::Value =
-        norito::json::from_str(&activate_resp.text().await?)?;
-    if activate_payload
-        .get("submitted")
-        .and_then(norito::json::Value::as_bool)
-        == Some(false)
-    {
-        return Err(eyre!(
-            "activate produced unsigned scaffold instead of submitting: {activate_payload:?}"
-        ));
-    }
-    if let Some(activate_tx_hash) = activate_payload
-        .get("tx_hash_hex")
-        .and_then(norito::json::Value::as_str)
-    {
-        wait_for_tx_applied(
-            &http,
-            &client.torii_url,
-            activate_tx_hash,
-            Duration::from_secs(30),
-            "activate",
-        )
-        .await?;
-    } else {
-        wait_for_approved_txs(
-            &client,
-            activate_baseline,
-            Duration::from_secs(30),
-            "activate",
-        )
-        .await?;
-    }
+    submit_contract_mutation(
+        &http,
+        &client,
+        "/v1/contracts/instance/activate",
+        &activate_body,
+        "activate",
+    )
+    .await?;
 
-    let hajimari_body = norito::json::object([
-        (
-            "authority",
-            norito::json::to_value(&authority_literal).expect("serialize authority"),
-        ),
-        (
-            "private_key",
-            norito::json::to_value(&format!("{pk}")).expect("serialize private key"),
-        ),
-        (
-            "namespace",
-            norito::json::to_value("apps").expect("serialize namespace"),
-        ),
-        (
-            "contract_id",
-            norito::json::to_value("contract_state_probe.v1").expect("serialize contract id"),
-        ),
-        (
-            "entrypoint",
-            norito::json::to_value("hajimari").expect("serialize entrypoint"),
-        ),
-        (
-            "fee_payment",
-            norito::json::to_value(&FeePaymentIntent::authority(
-                Vec::new(),
-                NonZeroU64::new(10_000),
-            ))
-            .expect("serialize fee payment intent"),
-        ),
-    ])
-    .expect("serialize hajimari body");
-    let hajimari_baseline = client.get_status()?.txs_approved;
-    let hajimari_resp = http
-        .post(client.torii_url.join("/v1/contracts/call")?)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .body(norito::json::to_json(&hajimari_body)?)
-        .send()
-        .await?;
-    if !hajimari_resp.status().is_success() {
-        let status = hajimari_resp.status();
-        let body = hajimari_resp.text().await.unwrap_or_default();
-        return Err(eyre!("hajimari returned {status}: {body}"));
-    }
-    let hajimari_payload: norito::json::Value =
-        norito::json::from_str(&hajimari_resp.text().await?)?;
-    if hajimari_payload
-        .get("submitted")
-        .and_then(norito::json::Value::as_bool)
-        == Some(false)
-    {
-        return Err(eyre!(
-            "hajimari produced unsigned scaffold instead of submitting: {hajimari_payload:?}"
-        ));
-    }
-    if let Some(hajimari_tx_hash) = hajimari_payload
-        .get("tx_hash_hex")
-        .and_then(norito::json::Value::as_str)
-    {
-        wait_for_tx_applied(
-            &http,
-            &client.torii_url,
-            hajimari_tx_hash,
-            Duration::from_secs(30),
-            "hajimari",
-        )
-        .await?;
-    } else {
-        wait_for_approved_txs(
-            &client,
-            hajimari_baseline,
-            Duration::from_secs(30),
-            "hajimari",
-        )
-        .await?;
-    }
+    let hajimari_body =
+        contract_state_call_body(&authority_literal, &private_key_literal, "hajimari");
+    submit_contract_mutation(
+        &http,
+        &client,
+        "/v1/contracts/call",
+        &hajimari_body,
+        "hajimari",
+    )
+    .await?;
 
-    let verify_body = norito::json::object([
-        (
-            "authority",
-            norito::json::to_value(&authority_literal).expect("serialize authority"),
-        ),
-        (
-            "private_key",
-            norito::json::to_value(&format!("{pk}")).expect("serialize private key"),
-        ),
-        (
-            "namespace",
-            norito::json::to_value("apps").expect("serialize namespace"),
-        ),
-        (
-            "contract_id",
-            norito::json::to_value("contract_state_probe.v1").expect("serialize contract id"),
-        ),
-        (
-            "entrypoint",
-            norito::json::to_value("verify").expect("serialize entrypoint"),
-        ),
-        (
-            "fee_payment",
-            norito::json::to_value(&FeePaymentIntent::authority(
-                Vec::new(),
-                NonZeroU64::new(10_000),
-            ))
-            .expect("serialize fee payment intent"),
-        ),
-    ])
-    .expect("serialize verify body");
-    let verify_baseline = client.get_status()?.txs_approved;
-    let verify_resp = http
-        .post(client.torii_url.join("/v1/contracts/call")?)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .body(norito::json::to_json(&verify_body)?)
-        .send()
-        .await?;
-    if !verify_resp.status().is_success() {
-        let status = verify_resp.status();
-        let body = verify_resp.text().await.unwrap_or_default();
-        return Err(eyre!("verify returned {status}: {body}"));
-    }
-    let verify_payload: norito::json::Value = norito::json::from_str(&verify_resp.text().await?)?;
-    if verify_payload
-        .get("submitted")
-        .and_then(norito::json::Value::as_bool)
-        == Some(false)
-    {
-        return Err(eyre!(
-            "verify produced unsigned scaffold instead of submitting: {verify_payload:?}"
-        ));
-    }
-    if let Some(verify_tx_hash) = verify_payload
-        .get("tx_hash_hex")
-        .and_then(norito::json::Value::as_str)
-    {
-        wait_for_tx_applied(
-            &http,
-            &client.torii_url,
-            verify_tx_hash,
-            Duration::from_secs(30),
-            "verify",
-        )
-        .await?;
-    } else {
-        wait_for_approved_txs(&client, verify_baseline, Duration::from_secs(30), "verify").await?;
-    }
+    let verify_body = contract_state_call_body(&authority_literal, &private_key_literal, "verify");
+    submit_contract_mutation(&http, &client, "/v1/contracts/call", &verify_body, "verify").await?;
 
     let mut state_url = client.torii_url.join("/v1/contracts/state")?;
     state_url

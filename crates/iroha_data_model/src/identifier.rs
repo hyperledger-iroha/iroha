@@ -366,18 +366,47 @@ mod tests {
             .expect("derive checked identifier fixture keypair")
     }
 
-    fn checked_signature<T: norito::codec::Encode>(
+    fn checked_signature(
         signer: &KeyPair,
-        payload: &T,
-    ) -> SignatureOf<T> {
+        payload: &IdentifierResolutionReceiptPayload,
+    ) -> SignatureOf<IdentifierResolutionReceiptPayload> {
         SignatureOf::try_new(signer.private_key(), payload)
             .expect("sign checked identifier fixture payload")
+    }
+
+    fn receipt_with_signature(
+        payload: IdentifierResolutionReceiptPayload,
+        signature: &SignatureOf<IdentifierResolutionReceiptPayload>,
+    ) -> IdentifierResolutionReceipt {
+        IdentifierResolutionReceipt {
+            payload,
+            attestation: RamLfeReceiptAttestation::Signed(
+                Signature::try_from_bytes(signature.payload())
+                    .expect("checked identifier receipt fixture signature passes admission"),
+            ),
+        }
     }
 
     fn with_malformed_ed25519_r(signature: &Signature, replacement_r: &[u8; 32]) -> Signature {
         let mut bytes = signature.payload().to_vec();
         bytes[..replacement_r.len()].copy_from_slice(replacement_r);
         Signature::from_bytes(&bytes)
+    }
+
+    fn assert_security_binding_rejected(
+        label: &str,
+        mutate: fn(&mut IdentifierResolutionReceiptPayload),
+    ) {
+        let signer = checked_random_keypair();
+        let payload = live_identifier_resolution_payload_fixture();
+        let signature = checked_signature(&signer, &payload);
+        let mut receipt = receipt_with_signature(payload, &signature);
+        mutate(&mut receipt.payload);
+        assert!(
+            receipt.verify(signer.public_key()).is_err(),
+            "mutating {} must invalidate identifier receipt signature",
+            label
+        );
     }
 
     #[test]
@@ -416,7 +445,9 @@ mod tests {
             expires_at_ms: Some(1_777_777_877_000),
         };
         let opening_signer = checked_random_keypair();
-        let opening_signature = checked_signature(&opening_signer, &opening_payload);
+        let opening_signature =
+            SignatureOf::try_new(opening_signer.private_key(), &opening_payload)
+                .expect("sign checked identifier fixture payload");
         opening_signature
             .verify(opening_signer.public_key(), &opening_payload)
             .expect("checked identifier output-opening fixture signature verifies");
@@ -448,13 +479,7 @@ mod tests {
         };
         let signer = checked_random_keypair();
         let signature = checked_signature(&signer, &payload);
-        let receipt = IdentifierResolutionReceipt {
-            payload: payload.clone(),
-            attestation: RamLfeReceiptAttestation::Signed(
-                iroha_crypto::Signature::try_from_bytes(signature.payload())
-                    .expect("checked identifier receipt fixture signature passes admission"),
-            ),
-        };
+        let receipt = receipt_with_signature(payload.clone(), &signature);
 
         assert_eq!(receipt.payload_bytes(), payload.encode());
         signature
@@ -572,13 +597,7 @@ mod tests {
         let mut payload = live_identifier_resolution_payload_fixture();
         let signer = checked_random_keypair();
         let signature = checked_signature(&signer, &payload);
-        let mut receipt = IdentifierResolutionReceipt {
-            payload: payload.clone(),
-            attestation: RamLfeReceiptAttestation::Signed(
-                Signature::try_from_bytes(signature.payload())
-                    .expect("checked identifier receipt fixture signature passes admission"),
-            ),
-        };
+        let mut receipt = receipt_with_signature(payload.clone(), &signature);
 
         payload.opening.payload.opened_output_hash = Hash::new(b"tampered-opened-output");
         receipt.payload = payload;
@@ -590,69 +609,47 @@ mod tests {
 
     #[test]
     fn identifier_resolution_receipt_rejects_mutation_of_security_bindings() {
-        macro_rules! assert_rejected {
-            ($label:literal, |$payload:ident| $body:block) => {{
-                let signer = checked_random_keypair();
-                let payload = live_identifier_resolution_payload_fixture();
-                let signature = checked_signature(&signer, &payload);
-                let mut receipt = IdentifierResolutionReceipt {
-                    payload,
-                    attestation: RamLfeReceiptAttestation::Signed(
-                        Signature::try_from_bytes(signature.payload())
-                            .expect("checked identifier receipt fixture signature passes admission"),
-                    ),
-                };
-                let $payload = &mut receipt.payload;
-                $body
-                assert!(
-                    receipt.verify(signer.public_key()).is_err(),
-                    "mutating {} must invalidate identifier receipt signature",
-                    $label
-                );
-            }};
-        }
-
-        assert_rejected!("policy_id", |payload| {
+        assert_security_binding_rejected("policy_id", |payload| {
             payload.policy_id = IdentifierPolicyId::from_str("phone#retail").expect("valid policy");
         });
-        assert_rejected!("execution.program_id", |payload| {
+        assert_security_binding_rejected("execution.program_id", |payload| {
             payload.execution.program_id =
                 RamLfeProgramId::from_str("phone_retail").expect("valid program");
         });
-        assert_rejected!("execution.backend", |payload| {
+        assert_security_binding_rejected("execution.backend", |payload| {
             payload.execution.backend = RamLfeBackend::BfvAffineSha3_256V1;
         });
-        assert_rejected!("execution.input_ciphertext_hash", |payload| {
+        assert_security_binding_rejected("execution.input_ciphertext_hash", |payload| {
             payload.execution.input_ciphertext_hash = Hash::new(b"tampered-input");
         });
-        assert_rejected!("execution.output_ciphertext_hash", |payload| {
+        assert_security_binding_rejected("execution.output_ciphertext_hash", |payload| {
             payload.execution.output_ciphertext_hash = Hash::new(b"tampered-output");
         });
-        assert_rejected!("execution.parameter_digest", |payload| {
+        assert_security_binding_rejected("execution.parameter_digest", |payload| {
             payload.execution.parameter_digest = Hash::new(b"tampered-parameters");
         });
-        assert_rejected!("execution.evaluation_key_digest", |payload| {
+        assert_security_binding_rejected("execution.evaluation_key_digest", |payload| {
             payload.execution.evaluation_key_digest = Hash::new(b"tampered-eval-keys");
         });
-        assert_rejected!("opening.payload.input_ciphertext_hash", |payload| {
+        assert_security_binding_rejected("opening.payload.input_ciphertext_hash", |payload| {
             payload.opening.payload.input_ciphertext_hash = Hash::new(b"tampered-opening-input");
         });
-        assert_rejected!("opening.payload.output_ciphertext_hash", |payload| {
+        assert_security_binding_rejected("opening.payload.output_ciphertext_hash", |payload| {
             payload.opening.payload.output_ciphertext_hash = Hash::new(b"tampered-opening-output");
         });
-        assert_rejected!("opening.signature", |payload| {
+        assert_security_binding_rejected("opening.signature", |payload| {
             payload.opening.signature = Signature::from_bytes(&[0x42; 64]);
         });
-        assert_rejected!("opaque_id", |payload| {
+        assert_security_binding_rejected("opaque_id", |payload| {
             payload.opaque_id = OpaqueAccountId::from_hash(Hash::new(b"tampered-opaque"));
         });
-        assert_rejected!("receipt_hash", |payload| {
+        assert_security_binding_rejected("receipt_hash", |payload| {
             payload.receipt_hash = Hash::new(b"tampered-receipt");
         });
-        assert_rejected!("uaid", |payload| {
+        assert_security_binding_rejected("uaid", |payload| {
             payload.uaid = UniversalAccountId::from_hash(Hash::new(b"tampered-uaid"));
         });
-        assert_rejected!("account_id", |payload| {
+        assert_security_binding_rejected("account_id", |payload| {
             payload.account_id = AccountId::new(checked_random_keypair().public_key().clone());
         });
     }
@@ -805,7 +802,8 @@ mod tests {
             expires_at_ms: Some(1_776_812_500_694),
         };
         let signer = checked_seed_keypair(0x51);
-        let signature = checked_signature(&signer, &payload);
+        let signature = SignatureOf::try_new(signer.private_key(), &payload)
+            .expect("sign checked identifier fixture payload");
         signature
             .verify(signer.public_key(), &payload)
             .expect("checked live identifier output-opening fixture signature verifies");

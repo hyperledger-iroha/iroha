@@ -9,156 +9,36 @@ use norito::json::{self, Value};
 
 const SOURCE_NAME: &str = "security/secret-flow.ko";
 
-#[derive(Clone, Copy)]
-struct RejectCase {
-    name: &'static str,
-    source: &'static str,
-    code: &'static str,
-    primary: &'static str,
+#[derive(Debug, norito::json::JsonDeserialize)]
+struct SecretSecurityDiagnosticsFixture {
+    format_version: u32,
+    cases: Vec<RejectCase>,
 }
 
-const REJECT_CASES: &[RejectCase] = &[
-    RejectCase {
-        name: "direct-secret-control-flow",
-        source: r#"seiyaku Privacy {
-    kotoage fn direct() authorize("UsePrivacy") {
-        let Secret<int> value = crypto::private_input(0);
-        if value { return; }
-    }
-}"#,
-        code: "E_SECRET_CONTROL_FLOW",
-        primary: "if value { return; }",
-    },
-    RejectCase {
-        name: "helper-transitive-secret-control-flow",
-        source: r#"seiyaku Privacy {
-    fn relay(Secret<int> value) -> Secret<int> { return value; }
-    kotoage fn transitive() authorize("UsePrivacy") {
-        let Secret<int> value = crypto::private_input(0);
-        if relay(value) { return; }
-    }
-}"#,
-        code: "E_SECRET_CONTROL_FLOW",
-        primary: "if relay(value) { return; }",
-    },
-    RejectCase {
-        name: "public-secret-return",
-        source: r#"seiyaku Privacy {
-    kotoage fn expose() -> Secret<int> authorize("UsePrivacy") {
-        return crypto::private_input(0);
-    }
-}"#,
-        code: "E_SECRET_PUBLIC_RETURN",
-        primary: "Secret<int>",
-    },
-    RejectCase {
-        name: "public-secret-parameter",
-        source: r#"seiyaku Privacy {
-    kotoage fn accept(Secret<int> value) authorize("UsePrivacy") {}
-}"#,
-        code: "E_SECRET_PUBLIC_PARAMETER",
-        primary: "Secret<int>",
-    },
-    RejectCase {
-        name: "secret-log",
-        source: r#"seiyaku Privacy {
-    kotoage fn log_secret() authorize("UsePrivacy") {
-        let Secret<int> value = crypto::private_input(0);
-        debug::info(value);
-    }
-}"#,
-        code: "E_SECRET_LOG",
-        primary: "debug::info(value)",
-    },
-    RejectCase {
-        name: "secret-bearing-durable-state-type",
-        source: r#"seiyaku Privacy {
-    state Secret<int> leaked;
-    hajimari() {}
-}"#,
-        code: "E_SECRET_STATE_TYPE",
-        primary: "Secret<int>",
-    },
-    RejectCase {
-        name: "secret-durable-state-key",
-        source: r#"seiyaku Privacy {
-    state StateMap<int, int> values;
-    kotoage fn write() authorize("UsePrivacy") {
-        let Secret<int> key = crypto::private_input(0);
-        values[key] = 1;
-    }
-}"#,
-        code: "E_SECRET_STATE_KEY",
-        primary: "values[key] = 1;",
-    },
-    RejectCase {
-        name: "secret-durable-state-value",
-        source: r#"seiyaku Privacy {
-    state StateMap<int, int> values;
-    kotoage fn write() authorize("UsePrivacy") {
-        let Secret<int> value = crypto::private_input(0);
-        values[0] = value;
-    }
-}"#,
-        code: "E_SECRET_STATE_WRITE",
-        primary: "values[0] = value;",
-    },
-    RejectCase {
-        name: "secret-raw-state-host-sink",
-        source: r#"seiyaku Privacy {
-    kotoage fn write() authorize("UsePrivacy") {
-        let Secret<int> path = crypto::private_input(0);
-        state::set(path: path, value: 1);
-    }
-}"#,
-        code: "E_SECRET_STATE_SINK",
-        primary: "state::set(path: path, value: 1)",
-    },
-    RejectCase {
-        name: "secret-ledger-query-sink",
-        source: r#"seiyaku Privacy {
-    kotoage fn query() authorize("UsePrivacy") {
-        let Secret<int> id = crypto::private_input(0);
-        let result = ledger::query::account(id: id);
-    }
-}"#,
-        code: "E_SECRET_HOST_SINK",
-        primary: "ledger::query::account(id: id)",
-    },
-    RejectCase {
-        name: "secret-ledger-write-sink",
-        source: r#"seiyaku Privacy {
-    kotoage fn register() authorize("UsePrivacy") {
-        let Secret<int> domain = crypto::private_input(0);
-        ledger::domain::register(domain: domain);
-    }
-}"#,
-        code: "E_SECRET_HOST_SINK",
-        primary: "ledger::domain::register(domain: domain)",
-    },
-    RejectCase {
-        name: "secret-private-input-index",
-        source: r#"seiyaku Privacy {
-    kotoage fn dynamic_index() authorize("UsePrivacy") {
-        let Secret<int> index = crypto::private_input(0);
-        let Secret<int> value = crypto::private_input(index);
-    }
-}"#,
-        code: "E_SECRET_PRIVATE_INPUT_INDEX",
-        primary: "crypto::private_input(index)",
-    },
-    RejectCase {
-        name: "mixed-public-secret-commitment",
-        source: r#"seiyaku Privacy {
-    kotoage fn weak_commitment() authorize("UsePrivacy") {
-        let Secret<int> value = crypto::private_input(0);
-        let commitment = crypto::valcom(left: value, right: 7);
-    }
-}"#,
-        code: "E_SECRET_MIXED_COMMITMENT",
-        primary: "crypto::valcom(left: value, right: 7)",
-    },
-];
+#[derive(Debug, norito::json::JsonDeserialize)]
+struct RejectCase {
+    name: String,
+    source: String,
+    code: String,
+    primary: String,
+}
+
+fn reject_cases() -> Vec<RejectCase> {
+    let fixture: SecretSecurityDiagnosticsFixture = norito::json::from_slice(include_bytes!(
+        "fixtures/secret_security_diagnostics_v1.json"
+    ))
+    .expect("secret-security diagnostic fixture must decode as Norito JSON");
+    assert_eq!(
+        fixture.format_version, 1,
+        "unsupported secret-security diagnostic fixture version"
+    );
+    assert_eq!(
+        fixture.cases.len(),
+        13,
+        "secret-security fixture must preserve the ordered V1 corpus"
+    );
+    fixture.cases
+}
 
 fn zk_session() -> CompilerSession {
     CompilerSession::new(CompilerOptions {
@@ -175,13 +55,13 @@ fn request(source: &str) -> CompileRequest<'_> {
     }
 }
 
-fn reject_with_check_and_build(case: RejectCase) -> DiagnosticBundle {
+fn reject_with_check_and_build(case: &RejectCase) -> DiagnosticBundle {
     let session = zk_session();
     let check = session
-        .check(request(case.source))
+        .check(request(case.source.as_str()))
         .expect_err("security-invalid source must fail `check`");
     let build = session
-        .build(request(case.source))
+        .build(request(case.source.as_str()))
         .expect_err("security-invalid source must fail `build`");
     assert_eq!(
         check, build,
@@ -191,10 +71,15 @@ fn reject_with_check_and_build(case: RejectCase) -> DiagnosticBundle {
     check
 }
 
-fn assert_rejection(case: RejectCase, bundle: &DiagnosticBundle) {
+fn assert_rejection(case: &RejectCase, bundle: &DiagnosticBundle) {
     assert_eq!(bundle.diagnostics.len(), 1, "{}: {bundle:?}", case.name);
     let diagnostic = &bundle.diagnostics[0];
-    assert_eq!(diagnostic.code, case.code, "{}: {diagnostic:?}", case.name);
+    assert_eq!(
+        diagnostic.code,
+        case.code.as_str(),
+        "{}: {diagnostic:?}",
+        case.name
+    );
     assert_eq!(
         diagnostic.phase,
         DiagnosticPhase::Semantic,
@@ -203,7 +88,7 @@ fn assert_rejection(case: RejectCase, bundle: &DiagnosticBundle) {
     );
     assert_eq!(diagnostic.severity, Severity::Error);
     assert!(
-        !diagnostic.message.starts_with(case.code)
+        !diagnostic.message.starts_with(case.code.as_str())
             && !diagnostic.message.starts_with(&format!("[{}]", case.code))
             && !diagnostic.message.contains(&format!("{}:", case.code)),
         "{}: diagnostic message embeds its stable code: {:?}",
@@ -224,13 +109,13 @@ fn assert_rejection(case: RejectCase, bundle: &DiagnosticBundle) {
     let end = usize::try_from(range.end).expect("source offset fits usize");
     assert_eq!(
         &case.source[start..end],
-        case.primary,
+        case.primary.as_str(),
         "{}: primary span must identify the security-relevant construct",
         case.name
     );
     let expected_start = case
         .source
-        .find(case.primary)
+        .find(case.primary.as_str())
         .unwrap_or_else(|| panic!("{}: primary fixture text is absent", case.name));
     assert_eq!(
         (start, end),
@@ -242,7 +127,8 @@ fn assert_rejection(case: RejectCase, bundle: &DiagnosticBundle) {
 
 #[test]
 fn compiler_session_rejects_every_public_secret_flow_with_exact_diagnostics() {
-    for case in REJECT_CASES.iter().copied() {
+    let cases = reject_cases();
+    for case in &cases {
         let bundle = reject_with_check_and_build(case);
         assert_rejection(case, &bundle);
     }
@@ -272,7 +158,8 @@ fn approved_all_secret_commitment_checks_and_builds() {
 
 #[test]
 fn human_json_and_sarif_preserve_the_same_secret_security_record() {
-    let case = REJECT_CASES[0];
+    let cases = reject_cases();
+    let case = &cases[0];
     let bundle = reject_with_check_and_build(case);
     assert_rejection(case, &bundle);
     let diagnostic = &bundle.diagnostics[0];

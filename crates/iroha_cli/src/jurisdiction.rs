@@ -11,9 +11,9 @@ use std::{
 };
 
 use eyre::{Context, Result, eyre};
-use iroha_core::jurisdiction::JdgSdnEnforcer;
 use iroha_data_model::jurisdiction::{
-    JdgAttestation, JdgBlockRange, JdgSdnKeyRecord, JdgSdnPolicy, JdgSdnRotationPolicy,
+    JdgAttestation, JdgBlockRange, JdgSdnKeyRecord, JdgSdnPolicy, JdgSdnRegistry,
+    JdgSdnRotationPolicy,
 };
 use iroha_data_model::nexus::DataSpaceId;
 use norito::json::{self, JsonDeserialize, JsonSerialize};
@@ -66,7 +66,7 @@ fn verify_attestation<C: RunContext>(args: &VerifyArgs, context: &mut C) -> Resu
         },
     };
 
-    let enforcer = if let Some(path) = args.sdn_registry.as_ref() {
+    let registry = if let Some(path) = args.sdn_registry.as_ref() {
         Some(load_sdn_enforcer(path, policy).wrap_err("failed to load SDN registry payload")?)
     } else {
         None
@@ -75,7 +75,7 @@ fn verify_attestation<C: RunContext>(args: &VerifyArgs, context: &mut C) -> Resu
     let summary = validate_attestation(
         &attestation,
         policy,
-        enforcer.as_ref(),
+        registry.as_ref(),
         args.current_height,
         args.expect_dataspace.map(DataSpaceId::new),
     )?;
@@ -87,7 +87,7 @@ fn verify_attestation<C: RunContext>(args: &VerifyArgs, context: &mut C) -> Resu
 fn validate_attestation(
     attestation: &JdgAttestation,
     policy: JdgSdnPolicy,
-    enforcer: Option<&JdgSdnEnforcer>,
+    registry: Option<&JdgSdnRegistry>,
     current_height: Option<u64>,
     expected_dataspace: Option<DataSpaceId>,
 ) -> Result<VerificationSummary> {
@@ -119,9 +119,9 @@ fn validate_attestation(
         }
     }
 
-    if let Some(enforcer) = enforcer {
-        enforcer
-            .validate(attestation)
+    if let Some(registry) = registry {
+        attestation
+            .validate_with_sdn_registry(registry, &policy)
             .wrap_err("attestation failed SDN validation")?;
     } else {
         attestation
@@ -132,7 +132,7 @@ fn validate_attestation(
     Ok(VerificationSummary::from_attestation(
         attestation,
         policy,
-        enforcer.is_some(),
+        registry.is_some(),
     ))
 }
 
@@ -145,15 +145,22 @@ fn load_attestation(path: Option<&PathBuf>) -> Result<JdgAttestation> {
     norito::decode_from_reader(&mut cursor).map_err(|err| eyre!("decode attestation: {err}"))
 }
 
-fn load_sdn_enforcer(path: &PathBuf, policy: JdgSdnPolicy) -> Result<JdgSdnEnforcer> {
+fn load_sdn_enforcer(path: &PathBuf, policy: JdgSdnPolicy) -> Result<JdgSdnRegistry> {
     let bytes = read_input_bytes(Some(path))?;
-    if let Ok(records) = json::from_slice::<Vec<JdgSdnKeyRecord>>(&bytes) {
-        return JdgSdnEnforcer::from_records(policy, records)
-            .map_err(|err| eyre!("SDN registry violates rotation policy: {err}"));
+    let records = if let Ok(records) = json::from_slice::<Vec<JdgSdnKeyRecord>>(&bytes) {
+        records
+    } else {
+        let mut cursor = Cursor::new(bytes);
+        norito::decode_from_reader(&mut cursor)
+            .map_err(|err| eyre!("decode SDN registry: {err}"))?
+    };
+    let mut registry = JdgSdnRegistry::default();
+    for (index, record) in records.into_iter().enumerate() {
+        registry
+            .register_key(record, &policy.rotation)
+            .map_err(|err| eyre!("SDN registry key {index} violates rotation policy: {err}"))?;
     }
-    let mut cursor = Cursor::new(bytes);
-    JdgSdnEnforcer::from_reader(&mut cursor, policy)
-        .map_err(|err| eyre!("decode SDN registry: {err}"))
+    Ok(registry)
 }
 
 fn read_input_bytes(path: Option<&PathBuf>) -> Result<Vec<u8>> {

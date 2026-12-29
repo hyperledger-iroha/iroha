@@ -1,0 +1,4 @@
+
+seiyaku OuterCaller {
+  view fn main() -> int { return 0; }
+}

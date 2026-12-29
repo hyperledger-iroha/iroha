@@ -10,6 +10,7 @@ mod cross_lane;
 mod global_commit;
 mod lane_registry;
 mod localnet_npos;
+mod multilane_fixture;
 mod multilane_kura_layout;
 mod multilane_pipeline;
 mod multilane_router;

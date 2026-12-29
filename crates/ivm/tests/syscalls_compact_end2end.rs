@@ -1,6 +1,6 @@
 use ivm::{IVM, syscalls};
 
-mod common;
+use crate::common;
 use common::assemble_syscalls;
 
 #[test]

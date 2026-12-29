@@ -29,7 +29,7 @@ norito = { workspace = true, default-features = false, features = ["node-codec"]
 base64 = { workspace = true }
 hex = { workspace = true }
 rand_core_06 = { workspace = true }
-sorafs_manifest = { workspace = true }
+sorafs_manifest = { path = "../sorafs_manifest", default-features = false, features = ["reference-ffi"] }
 sorafs_car = { workspace = true, features = ["manifest"] }
 blake3 = { workspace = true }
 sorafs_chunker = { workspace = true }

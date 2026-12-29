@@ -13,9 +13,9 @@ mod poly;
 mod vect;
 mod zint31;
 
-use super::{DEGREE, LOG_DEGREE, MODULUS, Trapdoor, comm};
+use super::{DEGREE, LOG_DEGREE, MODULUS, Trapdoor, ZeroizingArray, comm};
 use comm::PRNG as _;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 pub(super) const MAX_PARITY_ATTEMPTS_PER_POLYNOMIAL: u32 = 128;
 
@@ -49,11 +49,11 @@ pub(super) fn generate_from_seed(seed: &[u8], max_candidates: u32) -> Option<Tra
     }
 
     let mut workspace = Workspace::new();
-    let mut f = Zeroizing::new(Box::new([0_i8; DEGREE]));
-    let mut g = Zeroizing::new(Box::new([0_i8; DEGREE]));
-    let mut capital_f = Zeroizing::new(Box::new([0_i8; DEGREE]));
-    let mut capital_g = Zeroizing::new(Box::new([0_i8; DEGREE]));
-    let mut h = Zeroizing::new(Box::new([0_u16; DEGREE]));
+    let mut f = ZeroizingArray::zeroed();
+    let mut g = ZeroizingArray::zeroed();
+    let mut capital_f = ZeroizingArray::zeroed();
+    let mut capital_g = ZeroizingArray::zeroed();
+    let mut h = ZeroizingArray::zeroed();
     let mut generator = comm::shake::SHAKE256_PRNG::new(seed);
 
     for _ in 0..max_candidates {
@@ -119,8 +119,12 @@ pub(super) fn generate_from_seed(seed: &[u8], max_candidates: u32) -> Option<Tra
             h.as_mut(),
             division_temporary,
         );
-        if ntru_equation_holds(f.as_ref(), g.as_ref(), capital_f.as_ref(), capital_g.as_ref())
-            && public_key_equation_holds(f.as_ref(), g.as_ref(), h.as_ref())
+        if ntru_equation_holds(
+            f.as_ref(),
+            g.as_ref(),
+            capital_f.as_ref(),
+            capital_g.as_ref(),
+        ) && public_key_equation_holds(f.as_ref(), g.as_ref(), h.as_ref())
         {
             return Some(Trapdoor {
                 f,
@@ -140,19 +144,15 @@ fn ntru_equation_holds(
     capital_f: &[i8; DEGREE],
     capital_g: &[i8; DEGREE],
 ) -> bool {
-    let mut equation = Zeroizing::new(Box::new([0_i64; DEGREE]));
+    let mut equation = ZeroizingArray::zeroed();
     negacyclic_accumulate_i8(equation.as_mut(), f, capital_g, 1);
     negacyclic_accumulate_i8(equation.as_mut(), g, capital_f, -1);
     equation[0] == i64::from(MODULUS) && equation[1..].iter().all(|value| *value == 0)
 }
 
-fn public_key_equation_holds(
-    f: &[i8; DEGREE],
-    g: &[i8; DEGREE],
-    h: &[u16; DEGREE],
-) -> bool {
+fn public_key_equation_holds(f: &[i8; DEGREE], g: &[i8; DEGREE], h: &[u16; DEGREE]) -> bool {
     let modulus = i64::from(MODULUS);
-    let mut product = Zeroizing::new(Box::new([0_i64; DEGREE]));
+    let mut product = ZeroizingArray::<i64, DEGREE>::zeroed();
     for (left_index, left) in f.iter().copied().enumerate() {
         for (right_index, right) in h.iter().copied().enumerate() {
             let degree = left_index + right_index;
@@ -165,8 +165,7 @@ fn public_key_equation_holds(
         }
     }
     for destination in 0..DEGREE {
-        if product[destination].rem_euclid(modulus)
-            != i64::from(g[destination]).rem_euclid(modulus)
+        if product[destination].rem_euclid(modulus) != i64::from(g[destination]).rem_euclid(modulus)
         {
             return false;
         }
@@ -188,8 +187,7 @@ fn negacyclic_accumulate_i8(
             } else {
                 (degree - DEGREE, -1_i64)
             };
-            output[destination] +=
-                outer_sign * wrap_sign * i64::from(left) * i64::from(right);
+            output[destination] += outer_sign * wrap_sign * i64::from(left) * i64::from(right);
         }
     }
 }

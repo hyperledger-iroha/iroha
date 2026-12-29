@@ -2,8 +2,6 @@
 
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 
-#[path = "../json_neon_index.rs"]
-mod json_neon_index;
 #[path = "../json_numbers.rs"]
 mod json_numbers;
 #[path = "../json_parse_string_prop.rs"]
@@ -26,8 +24,6 @@ mod json_tuple_struct;
 mod json_value_serde_parity;
 #[path = "../json_writer_canon.rs"]
 mod json_writer_canon;
-#[path = "../minor_version_subset.rs"]
-mod minor_version_subset;
 #[path = "../ncb.rs"]
 mod ncb;
 #[path = "../ncb_enum.rs"]

@@ -2,49 +2,17 @@
 #[cfg(feature = "zk-halo2-ipa-poseidon")]
 use ivm::halo2::{ECPoint, MintCircuit, MintPublic, MintWitness, verify_merkle_path};
 #[cfg(feature = "zk-halo2-ipa-poseidon")]
-use ivm::{pedersen_commit_truncated, poseidon2, poseidon6};
+use ivm::{pedersen_commit_truncated, poseidon2};
 
 #[cfg(feature = "zk-halo2-ipa-poseidon")]
+#[cfg(feature = "zk-halo2-ipa-poseidon")]
 fn poseidon_hash(inputs: &[u64]) -> u64 {
-    if inputs.is_empty() {
-        return 0;
+    match inputs {
+        [] => 0,
+        [input] => poseidon2(*input, 0),
+        [left, right] => poseidon2(*left, *right),
+        _ => crate::poseidon_test_common::poseidon_hash6(inputs),
     }
-    if inputs.len() == 1 {
-        return poseidon2(inputs[0], 0);
-    }
-    if inputs.len() == 2 {
-        return poseidon2(inputs[0], inputs[1]);
-    }
-
-    let mut idx = 0usize;
-    let mut acc = 0u64;
-    let mut first = true;
-    while idx < inputs.len() {
-        if first {
-            let take = (inputs.len() - idx).min(6);
-            let mut state = [0u64; 6];
-            state[..take].copy_from_slice(&inputs[idx..idx + take]);
-            if take < 6 {
-                state[take] = inputs.len() as u64;
-            }
-            acc = poseidon6(state);
-            idx += take;
-            first = false;
-        } else {
-            let take = (inputs.len() - idx).min(5);
-            let mut state = [0u64; 6];
-            state[0] = acc;
-            if take > 0 {
-                state[1..1 + take].copy_from_slice(&inputs[idx..idx + take]);
-            }
-            if take < 5 {
-                state[take + 1] = (inputs.len() - idx) as u64;
-            }
-            acc = poseidon6(state);
-            idx += take;
-        }
-    }
-    acc
 }
 
 #[cfg(feature = "zk-halo2-ipa-poseidon")]

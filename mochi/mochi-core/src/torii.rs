@@ -742,6 +742,31 @@ fn smoke_transaction_result_in_block(
         })
 }
 
+fn smoke_transaction_result_in_event(
+    event: &EventBox,
+    tx_hash: &HashOf<SignedTransaction>,
+) -> Option<ToriiResult<u64>> {
+    let EventBox::Pipeline(PipelineEventBox::Transaction(event)) = event else {
+        return None;
+    };
+    if event.hash() != tx_hash {
+        return None;
+    }
+    use iroha_data_model::events::pipeline::TransactionStatus;
+    match event.status() {
+        TransactionStatus::Rejected(reason) => Some(Err(ToriiError::SmokeRejected {
+            hash: tx_hash.to_string(),
+            reason: format!("{reason:?}"),
+        })),
+        TransactionStatus::Expired => Some(Err(ToriiError::SmokeRejected {
+            hash: tx_hash.to_string(),
+            reason: "expired".to_owned(),
+        })),
+        TransactionStatus::Approved => event.block_height().map(std::num::NonZeroU64::get).map(Ok),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Default)]
 struct ReadinessSmokeAttemptCursor {
     next_index: usize,
@@ -1170,6 +1195,25 @@ impl ExplorerPaginationMeta {
     }
 }
 
+fn parse_explorer_page<'a>(
+    value: &'a json::Value,
+    context: &str,
+) -> ToriiResult<(ExplorerPaginationMeta, &'a [json::Value])> {
+    let record = value
+        .as_object()
+        .ok_or_else(|| decode_error(context, "must be a JSON object"))?;
+    let pagination = record
+        .get("pagination")
+        .ok_or_else(|| decode_error(context, "missing pagination field"))
+        .and_then(ExplorerPaginationMeta::from_json)?;
+    let items = record
+        .get("items")
+        .ok_or_else(|| decode_error(context, "missing items field"))?
+        .as_array()
+        .ok_or_else(|| decode_error(&format!("{context}.items"), "must be a JSON array"))?;
+    Ok((pagination, items))
+}
+
 /// Explorer block summary returned by `/v1/blocks` endpoints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExplorerBlockRecord {
@@ -1253,19 +1297,7 @@ pub struct ExplorerBlocksPage {
 
 impl ExplorerBlocksPage {
     fn from_json(value: &json::Value) -> ToriiResult<Self> {
-        let record = value
-            .as_object()
-            .ok_or_else(|| decode_error("explorer blocks response", "must be a JSON object"))?;
-        let pagination = record
-            .get("pagination")
-            .ok_or_else(|| decode_error("explorer blocks response", "missing pagination field"))
-            .and_then(ExplorerPaginationMeta::from_json)?;
-        let items_value = record
-            .get("items")
-            .ok_or_else(|| decode_error("explorer blocks response", "missing items field"))?;
-        let items_array = items_value.as_array().ok_or_else(|| {
-            decode_error("explorer blocks response.items", "must be a JSON array")
-        })?;
+        let (pagination, items_array) = parse_explorer_page(value, "explorer blocks response")?;
         let mut items = Vec::with_capacity(items_array.len());
         for (index, entry) in items_array.iter().enumerate() {
             let record = ExplorerBlockRecord::from_json(entry).map_err(|err| {
@@ -1380,19 +1412,7 @@ pub struct ExplorerAccountsPage {
 
 impl ExplorerAccountsPage {
     fn from_json(value: &json::Value) -> ToriiResult<Self> {
-        let doc = value
-            .as_object()
-            .ok_or_else(|| decode_error("explorer accounts page", "must be a JSON object"))?;
-        let pagination = doc
-            .get("pagination")
-            .ok_or_else(|| decode_error("explorer accounts page", "missing pagination field"))
-            .and_then(ExplorerPaginationMeta::from_json)?;
-        let items_value = doc
-            .get("items")
-            .ok_or_else(|| decode_error("explorer accounts page", "missing items field"))?;
-        let items = items_value
-            .as_array()
-            .ok_or_else(|| decode_error("explorer accounts page.items", "must be a JSON array"))?;
+        let (pagination, items) = parse_explorer_page(value, "explorer accounts page")?;
         let mut parsed = Vec::with_capacity(items.len());
         for (index, entry) in items.iter().enumerate() {
             let record = ExplorerAccountRecord::from_json(entry).map_err(|err| {
@@ -1497,19 +1517,7 @@ pub struct ExplorerDomainsPage {
 
 impl ExplorerDomainsPage {
     fn from_json(value: &json::Value) -> ToriiResult<Self> {
-        let record = value
-            .as_object()
-            .ok_or_else(|| decode_error("explorer domains response", "must be a JSON object"))?;
-        let pagination = record
-            .get("pagination")
-            .ok_or_else(|| decode_error("explorer domains response", "missing pagination field"))
-            .and_then(ExplorerPaginationMeta::from_json)?;
-        let items_value = record
-            .get("items")
-            .ok_or_else(|| decode_error("explorer domains response", "missing items field"))?;
-        let items_array = items_value.as_array().ok_or_else(|| {
-            decode_error("explorer domains response.items", "must be a JSON array")
-        })?;
+        let (pagination, items_array) = parse_explorer_page(value, "explorer domains response")?;
         let mut items = Vec::with_capacity(items_array.len());
         for (index, entry) in items_array.iter().enumerate() {
             let record = ExplorerDomainRecord::from_json(entry).map_err(|err| {
@@ -1606,30 +1614,8 @@ pub struct ExplorerAssetDefinitionsPage {
 
 impl ExplorerAssetDefinitionsPage {
     fn from_json(value: &json::Value) -> ToriiResult<Self> {
-        let record = value.as_object().ok_or_else(|| {
-            decode_error(
-                "explorer asset definitions response",
-                "must be a JSON object",
-            )
-        })?;
-        let pagination = record
-            .get("pagination")
-            .ok_or_else(|| {
-                decode_error(
-                    "explorer asset definitions response",
-                    "missing pagination field",
-                )
-            })
-            .and_then(ExplorerPaginationMeta::from_json)?;
-        let items_value = record.get("items").ok_or_else(|| {
-            decode_error("explorer asset definitions response", "missing items field")
-        })?;
-        let items_array = items_value.as_array().ok_or_else(|| {
-            decode_error(
-                "explorer asset definitions response.items",
-                "must be a JSON array",
-            )
-        })?;
+        let (pagination, items_array) =
+            parse_explorer_page(value, "explorer asset definitions response")?;
         let mut items = Vec::with_capacity(items_array.len());
         for (index, entry) in items_array.iter().enumerate() {
             let record = ExplorerAssetDefinitionRecord::from_json(entry).map_err(|err| {
@@ -1704,19 +1690,7 @@ pub struct ExplorerAssetsPage {
 
 impl ExplorerAssetsPage {
     fn from_json(value: &json::Value) -> ToriiResult<Self> {
-        let record = value
-            .as_object()
-            .ok_or_else(|| decode_error("explorer assets response", "must be a JSON object"))?;
-        let pagination = record
-            .get("pagination")
-            .ok_or_else(|| decode_error("explorer assets response", "missing pagination field"))
-            .and_then(ExplorerPaginationMeta::from_json)?;
-        let items_value = record
-            .get("items")
-            .ok_or_else(|| decode_error("explorer assets response", "missing items field"))?;
-        let items_array = items_value.as_array().ok_or_else(|| {
-            decode_error("explorer assets response.items", "must be a JSON array")
-        })?;
+        let (pagination, items_array) = parse_explorer_page(value, "explorer assets response")?;
         let mut items = Vec::with_capacity(items_array.len());
         for (index, entry) in items_array.iter().enumerate() {
             let record = ExplorerAssetRecord::from_json(entry).map_err(|err| {
@@ -1786,19 +1760,7 @@ pub struct ExplorerNftsPage {
 
 impl ExplorerNftsPage {
     fn from_json(value: &json::Value) -> ToriiResult<Self> {
-        let record = value
-            .as_object()
-            .ok_or_else(|| decode_error("explorer nfts response", "must be a JSON object"))?;
-        let pagination = record
-            .get("pagination")
-            .ok_or_else(|| decode_error("explorer nfts response", "missing pagination field"))
-            .and_then(ExplorerPaginationMeta::from_json)?;
-        let items_value = record
-            .get("items")
-            .ok_or_else(|| decode_error("explorer nfts response", "missing items field"))?;
-        let items_array = items_value
-            .as_array()
-            .ok_or_else(|| decode_error("explorer nfts response.items", "must be a JSON array"))?;
+        let (pagination, items_array) = parse_explorer_page(value, "explorer nfts response")?;
         let mut items = Vec::with_capacity(items_array.len());
         for (index, entry) in items_array.iter().enumerate() {
             let record = ExplorerNftRecord::from_json(entry).map_err(|err| {
@@ -1918,6 +1880,38 @@ pub struct TriggerListQuery {
     pub limit: Option<u32>,
     /// Offset applied to the listing.
     pub offset: Option<u32>,
+}
+
+fn ensure_success(response: reqwest::Response) -> ToriiResult<reqwest::Response> {
+    if response.status().is_success() {
+        Ok(response)
+    } else {
+        Err(ToriiError::UnexpectedStatus {
+            status: response.status(),
+            reject_code: None,
+            message: None,
+        })
+    }
+}
+
+type HttpQueryParams = Vec<(&'static str, String)>;
+
+fn push_u64_query(params: &mut HttpQueryParams, key: &'static str, value: Option<u64>) {
+    if let Some(value) = value {
+        params.push((key, value.to_string()));
+    }
+}
+
+fn push_u32_query(params: &mut HttpQueryParams, key: &'static str, value: Option<u32>) {
+    if let Some(value) = value {
+        params.push((key, value.to_string()));
+    }
+}
+
+fn push_trimmed_query(params: &mut HttpQueryParams, key: &'static str, value: Option<&str>) {
+    if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+        params.push((key, value.to_owned()));
+    }
 }
 
 fn decode_error(context: &str, message: impl Into<String>) -> ToriiError {
@@ -2900,31 +2894,10 @@ impl ToriiClient {
                     message = event_rx.recv() => {
                         match message {
                             Ok(EventStreamEvent::Event { event, .. }) => {
-                                if let EventBox::Pipeline(PipelineEventBox::Transaction(tx_event)) = event.as_ref()
-                                    && tx_event.hash() == &tx_hash
+                                if let Some(result) =
+                                    smoke_transaction_result_in_event(event.as_ref(), &tx_hash)
                                 {
-                                    match tx_event.status() {
-                                        iroha_data_model::events::pipeline::TransactionStatus::Rejected(reason) => {
-                                            return Err(ToriiError::SmokeRejected {
-                                                hash: tx_hash_str.clone(),
-                                                reason: format!("{reason:?}"),
-                                            });
-                                        }
-                                        iroha_data_model::events::pipeline::TransactionStatus::Expired => {
-                                            return Err(ToriiError::SmokeRejected {
-                                                hash: tx_hash_str.clone(),
-                                                reason: "expired".to_owned(),
-                                            });
-                                        }
-                                        iroha_data_model::events::pipeline::TransactionStatus::Approved => {
-                                            if let Some(height) =
-                                                tx_event.block_height().map(std::num::NonZeroU64::get)
-                                            {
-                                                return Ok(height);
-                                            }
-                                        }
-                                        _ => {}
-                                    }
+                                    return result;
                                 }
                             }
                             Ok(EventStreamEvent::DecodeError { error }) => {
@@ -2984,26 +2957,16 @@ impl ToriiClient {
         tx_hash: &str,
     ) -> ToriiResult<Option<SmokeTransactionStatus>> {
         let url = self.pipeline_transaction_status_endpoint()?;
-        let response = self
-            .http
-            .get(url)
-            .query(&[("hash", tx_hash)])
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
+        let value = self
+            .fetch_optional_json_request(
+                self.http
+                    .get(url)
+                    .query(&[("hash", tx_hash)])
+                    .header(reqwest::header::ACCEPT, "application/json"),
+                None,
+            )
             .await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !response.status().is_success() {
-            return Err(ToriiError::UnexpectedStatus {
-                status: response.status(),
-                reject_code: None,
-                message: None,
-            });
-        }
-        let bytes = response.bytes().await?;
-        let value = json::from_slice(&bytes).map_err(|err| ToriiError::Decode(err.to_string()))?;
-        parse_pipeline_smoke_status(&value)
+        value.as_ref().map_or(Ok(None), parse_pipeline_smoke_status)
     }
 
     async fn fetch_explorer_transaction_status(
@@ -3011,25 +2974,15 @@ impl ToriiClient {
         tx_hash: &str,
     ) -> ToriiResult<Option<SmokeTransactionStatus>> {
         let url = self.explorer_transaction_endpoint(tx_hash)?;
-        let response = self
-            .http
-            .get(url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
+        let value = self
+            .fetch_optional_json_request(
+                self.http
+                    .get(url)
+                    .header(reqwest::header::ACCEPT, "application/json"),
+                None,
+            )
             .await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !response.status().is_success() {
-            return Err(ToriiError::UnexpectedStatus {
-                status: response.status(),
-                reject_code: None,
-                message: None,
-            });
-        }
-        let bytes = response.bytes().await?;
-        let value = json::from_slice(&bytes).map_err(|err| ToriiError::Decode(err.to_string()))?;
-        parse_explorer_smoke_status(&value)
+        value.as_ref().map_or(Ok(None), parse_explorer_smoke_status)
     }
 
     /// Submit a signed query and decode the response into a typed [`QueryOutput`].
@@ -3041,22 +2994,11 @@ impl ToriiClient {
     /// Fetch the Torii status snapshot.
     pub async fn fetch_status(&self) -> ToriiResult<TelemetryStatus> {
         let url = self.status_endpoint()?;
-        let response = self
-            .http
-            .get(url)
-            .header(reqwest::header::ACCEPT, NORITO_MIME_TYPE)
-            .send()
+        let body = self
+            .get_success(url, Some(NORITO_MIME_TYPE))
+            .await?
+            .bytes()
             .await?;
-
-        if !response.status().is_success() {
-            return Err(ToriiError::UnexpectedStatus {
-                status: response.status(),
-                reject_code: None,
-                message: None,
-            });
-        }
-
-        let body = response.bytes().await?;
         decode_norito_with_alignment(body.as_ref()).or_else(|_| {
             norito::codec::decode_adaptive(body.as_ref())
                 .map_err(|err| ToriiError::Decode(err.to_string()))
@@ -3077,22 +3019,11 @@ impl ToriiClient {
     /// Fetch the exact reducer-owned Sumeragi v2 status snapshot.
     pub async fn fetch_sumeragi_status(&self) -> ToriiResult<SumeragiV2Status> {
         let url = self.sumeragi_status_endpoint()?;
-        let response = self
-            .http
-            .get(url)
-            .header(reqwest::header::ACCEPT, NORITO_MIME_TYPE)
-            .send()
+        let body = self
+            .get_success(url, Some(NORITO_MIME_TYPE))
+            .await?
+            .bytes()
             .await?;
-
-        if !response.status().is_success() {
-            return Err(ToriiError::UnexpectedStatus {
-                status: response.status(),
-                reject_code: None,
-                message: None,
-            });
-        }
-
-        let body = response.bytes().await?;
         let status: SumeragiV2Status = decode_norito_with_alignment(body.as_ref())?;
         status
             .validate()
@@ -3103,22 +3034,11 @@ impl ToriiClient {
     /// Fetch non-authoritative Sumeragi pipeline, queue, election, and lane diagnostics.
     pub async fn fetch_sumeragi_diagnostics(&self) -> ToriiResult<SumeragiDiagnosticsStatus> {
         let url = self.sumeragi_diagnostics_endpoint()?;
-        let response = self
-            .http
-            .get(url)
-            .header(reqwest::header::ACCEPT, NORITO_MIME_TYPE)
-            .send()
+        let body = self
+            .get_success(url, Some(NORITO_MIME_TYPE))
+            .await?
+            .bytes()
             .await?;
-
-        if !response.status().is_success() {
-            return Err(ToriiError::UnexpectedStatus {
-                status: response.status(),
-                reject_code: None,
-                message: None,
-            });
-        }
-
-        let body = response.bytes().await?;
         let diagnostics: SumeragiDiagnosticsStatus = decode_norito_with_alignment(body.as_ref())?;
         if let Some(npos) = diagnostics.npos {
             npos.validate()
@@ -3240,15 +3160,7 @@ impl ToriiClient {
     /// Fetch the exposed metrics payload as plain text (Prometheus format).
     pub async fn fetch_metrics(&self) -> ToriiResult<String> {
         let url = self.metrics_endpoint()?;
-        let response = self.http.get(url).send().await?;
-        if !response.status().is_success() {
-            return Err(ToriiError::UnexpectedStatus {
-                status: response.status(),
-                reject_code: None,
-                message: None,
-            });
-        }
-        Ok(response.text().await?)
+        Ok(self.get_success(url, None).await?.text().await?)
     }
 
     /// Fetch and parse the Prometheus metrics payload into a structured snapshot.
@@ -3260,21 +3172,12 @@ impl ToriiClient {
     /// Fetch a single block from the Explorer API.
     pub async fn fetch_block(&self, height: u64) -> ToriiResult<Option<ExplorerBlockRecord>> {
         let url = self.block_by_height_endpoint(height)?;
-        let response = self.http.get(url).send().await?;
-        match response.status() {
-            StatusCode::OK => {
-                let bytes = response.bytes().await?;
-                let value =
-                    json::from_slice(&bytes).map_err(|err| ToriiError::Decode(err.to_string()))?;
-                ExplorerBlockRecord::from_json(&value).map(Some)
-            }
-            StatusCode::NOT_FOUND => Ok(None),
-            status => Err(ToriiError::UnexpectedStatus {
-                status,
-                reject_code: None,
-                message: None,
-            }),
-        }
+        self.fetch_optional_json_request(self.http.get(url), Some(StatusCode::OK))
+            .await?
+            .as_ref()
+            .map_or(Ok(None), |value| {
+                ExplorerBlockRecord::from_json(value).map(Some)
+            })
     }
 
     /// List blocks from the Explorer API using optional pagination parameters.
@@ -3283,27 +3186,10 @@ impl ToriiClient {
         query: ExplorerBlocksQuery,
     ) -> ToriiResult<ExplorerBlocksPage> {
         let url = self.blocks_endpoint()?;
-        let mut request = self.http.get(url);
-        let mut params: Vec<(&str, String)> = Vec::new();
-        if let Some(offset) = query.offset_height {
-            params.push(("offset_height", offset.to_string()));
-        }
-        if let Some(limit) = query.limit {
-            params.push(("limit", limit.to_string()));
-        }
-        if !params.is_empty() {
-            request = request.query(&params);
-        }
-        let response = request.send().await?;
-        if !response.status().is_success() {
-            return Err(ToriiError::UnexpectedStatus {
-                status: response.status(),
-                reject_code: None,
-                message: None,
-            });
-        }
-        let bytes = response.bytes().await?;
-        let value = json::from_slice(&bytes).map_err(|err| ToriiError::Decode(err.to_string()))?;
+        let mut params = HttpQueryParams::new();
+        push_u64_query(&mut params, "offset_height", query.offset_height);
+        push_u32_query(&mut params, "limit", query.limit);
+        let value = self.fetch_json_query(url, &params).await?;
         ExplorerBlocksPage::from_json(&value)
     }
 
@@ -3313,39 +3199,12 @@ impl ToriiClient {
         query: ExplorerAccountsQuery,
     ) -> ToriiResult<ExplorerAccountsPage> {
         let url = self.explorer_accounts_endpoint()?;
-        let mut request = self.http.get(url);
-        let mut params: Vec<(&str, String)> = Vec::new();
-        if let Some(page) = query.page {
-            params.push(("page", page.to_string()));
-        }
-        if let Some(per_page) = query.per_page {
-            params.push(("per_page", per_page.to_string()));
-        }
-        if let Some(domain) = query.domain {
-            let trimmed = domain.trim();
-            if !trimmed.is_empty() {
-                params.push(("domain", trimmed.to_owned()));
-            }
-        }
-        if let Some(asset) = query.with_asset {
-            let trimmed = asset.trim();
-            if !trimmed.is_empty() {
-                params.push(("with_asset", trimmed.to_owned()));
-            }
-        }
-        if !params.is_empty() {
-            request = request.query(&params);
-        }
-        let response = request.send().await?;
-        if !response.status().is_success() {
-            return Err(ToriiError::UnexpectedStatus {
-                status: response.status(),
-                reject_code: None,
-                message: None,
-            });
-        }
-        let bytes = response.bytes().await?;
-        let value = json::from_slice(&bytes).map_err(|err| ToriiError::Decode(err.to_string()))?;
+        let mut params = HttpQueryParams::new();
+        push_u64_query(&mut params, "page", query.page);
+        push_u64_query(&mut params, "per_page", query.per_page);
+        push_trimmed_query(&mut params, "domain", query.domain.as_deref());
+        push_trimmed_query(&mut params, "with_asset", query.with_asset.as_deref());
+        let value = self.fetch_json_query(url, &params).await?;
         ExplorerAccountsPage::from_json(&value)
     }
 
@@ -3355,35 +3214,11 @@ impl ToriiClient {
         query: ExplorerDomainsQuery,
     ) -> ToriiResult<ExplorerDomainsPage> {
         let url = self.explorer_domains_endpoint()?;
-        let mut request = self.http.get(url);
-        let mut params: Vec<(&str, String)> = Vec::new();
-        if let Some(page) = query.page {
-            params.push(("page", page.to_string()));
-        }
-        if let Some(per_page) = query.per_page {
-            params.push(("per_page", per_page.to_string()));
-        }
-        if let Some(owned_by) = query
-            .owned_by
-            .as_ref()
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-        {
-            params.push(("owned_by", owned_by.to_owned()));
-        }
-        if !params.is_empty() {
-            request = request.query(&params);
-        }
-        let response = request.send().await?;
-        if !response.status().is_success() {
-            return Err(ToriiError::UnexpectedStatus {
-                status: response.status(),
-                reject_code: None,
-                message: None,
-            });
-        }
-        let bytes = response.bytes().await?;
-        let value = json::from_slice(&bytes).map_err(|err| ToriiError::Decode(err.to_string()))?;
+        let mut params = HttpQueryParams::new();
+        push_u64_query(&mut params, "page", query.page);
+        push_u64_query(&mut params, "per_page", query.per_page);
+        push_trimmed_query(&mut params, "owned_by", query.owned_by.as_deref());
+        let value = self.fetch_json_query(url, &params).await?;
         ExplorerDomainsPage::from_json(&value)
     }
 
@@ -3393,43 +3228,12 @@ impl ToriiClient {
         query: ExplorerAssetDefinitionsQuery,
     ) -> ToriiResult<ExplorerAssetDefinitionsPage> {
         let url = self.explorer_asset_definitions_endpoint()?;
-        let mut request = self.http.get(url);
-        let mut params: Vec<(&str, String)> = Vec::new();
-        if let Some(page) = query.page {
-            params.push(("page", page.to_string()));
-        }
-        if let Some(per_page) = query.per_page {
-            params.push(("per_page", per_page.to_string()));
-        }
-        if let Some(domain) = query
-            .domain
-            .as_ref()
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-        {
-            params.push(("domain", domain.to_owned()));
-        }
-        if let Some(owned_by) = query
-            .owned_by
-            .as_ref()
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-        {
-            params.push(("owned_by", owned_by.to_owned()));
-        }
-        if !params.is_empty() {
-            request = request.query(&params);
-        }
-        let response = request.send().await?;
-        if !response.status().is_success() {
-            return Err(ToriiError::UnexpectedStatus {
-                status: response.status(),
-                reject_code: None,
-                message: None,
-            });
-        }
-        let bytes = response.bytes().await?;
-        let value = json::from_slice(&bytes).map_err(|err| ToriiError::Decode(err.to_string()))?;
+        let mut params = HttpQueryParams::new();
+        push_u64_query(&mut params, "page", query.page);
+        push_u64_query(&mut params, "per_page", query.per_page);
+        push_trimmed_query(&mut params, "domain", query.domain.as_deref());
+        push_trimmed_query(&mut params, "owned_by", query.owned_by.as_deref());
+        let value = self.fetch_json_query(url, &params).await?;
         ExplorerAssetDefinitionsPage::from_json(&value)
     }
 
@@ -3439,43 +3243,12 @@ impl ToriiClient {
         query: ExplorerAssetsQuery,
     ) -> ToriiResult<ExplorerAssetsPage> {
         let url = self.explorer_assets_endpoint()?;
-        let mut request = self.http.get(url);
-        let mut params: Vec<(&str, String)> = Vec::new();
-        if let Some(page) = query.page {
-            params.push(("page", page.to_string()));
-        }
-        if let Some(per_page) = query.per_page {
-            params.push(("per_page", per_page.to_string()));
-        }
-        if let Some(owned_by) = query
-            .owned_by
-            .as_ref()
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-        {
-            params.push(("owned_by", owned_by.to_owned()));
-        }
-        if let Some(definition) = query
-            .definition
-            .as_ref()
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-        {
-            params.push(("definition", definition.to_owned()));
-        }
-        if !params.is_empty() {
-            request = request.query(&params);
-        }
-        let response = request.send().await?;
-        if !response.status().is_success() {
-            return Err(ToriiError::UnexpectedStatus {
-                status: response.status(),
-                reject_code: None,
-                message: None,
-            });
-        }
-        let bytes = response.bytes().await?;
-        let value = json::from_slice(&bytes).map_err(|err| ToriiError::Decode(err.to_string()))?;
+        let mut params = HttpQueryParams::new();
+        push_u64_query(&mut params, "page", query.page);
+        push_u64_query(&mut params, "per_page", query.per_page);
+        push_trimmed_query(&mut params, "owned_by", query.owned_by.as_deref());
+        push_trimmed_query(&mut params, "definition", query.definition.as_deref());
+        let value = self.fetch_json_query(url, &params).await?;
         ExplorerAssetsPage::from_json(&value)
     }
 
@@ -3485,108 +3258,37 @@ impl ToriiClient {
         query: ExplorerNftsQuery,
     ) -> ToriiResult<ExplorerNftsPage> {
         let url = self.explorer_nfts_endpoint()?;
-        let mut request = self.http.get(url);
-        let mut params: Vec<(&str, String)> = Vec::new();
-        if let Some(page) = query.page {
-            params.push(("page", page.to_string()));
-        }
-        if let Some(per_page) = query.per_page {
-            params.push(("per_page", per_page.to_string()));
-        }
-        if let Some(owned_by) = query
-            .owned_by
-            .as_ref()
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-        {
-            params.push(("owned_by", owned_by.to_owned()));
-        }
-        if let Some(domain) = query
-            .domain
-            .as_ref()
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-        {
-            params.push(("domain", domain.to_owned()));
-        }
-        if !params.is_empty() {
-            request = request.query(&params);
-        }
-        let response = request.send().await?;
-        if !response.status().is_success() {
-            return Err(ToriiError::UnexpectedStatus {
-                status: response.status(),
-                reject_code: None,
-                message: None,
-            });
-        }
-        let bytes = response.bytes().await?;
-        let value = json::from_slice(&bytes).map_err(|err| ToriiError::Decode(err.to_string()))?;
+        let mut params = HttpQueryParams::new();
+        push_u64_query(&mut params, "page", query.page);
+        push_u64_query(&mut params, "per_page", query.per_page);
+        push_trimmed_query(&mut params, "owned_by", query.owned_by.as_deref());
+        push_trimmed_query(&mut params, "domain", query.domain.as_deref());
+        let value = self.fetch_json_query(url, &params).await?;
         ExplorerNftsPage::from_json(&value)
     }
 
     /// List triggers exposed by `/v1/triggers`.
     pub async fn list_triggers(&self, query: TriggerListQuery) -> ToriiResult<TriggerListPage> {
         let url = self.triggers_endpoint()?;
-        let mut request = self.http.get(url);
-        let mut params: Vec<(&str, String)> = Vec::new();
-        if let Some(namespace) = query
-            .namespace
-            .as_ref()
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-        {
-            params.push(("namespace", namespace.to_owned()));
-        }
-        if let Some(authority) = query
-            .authority
-            .as_ref()
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-        {
-            params.push(("authority", authority.to_owned()));
-        }
-        if let Some(limit) = query.limit {
-            params.push(("limit", limit.to_string()));
-        }
-        if let Some(offset) = query.offset {
-            params.push(("offset", offset.to_string()));
-        }
-        if !params.is_empty() {
-            request = request.query(&params);
-        }
-        let response = request.send().await?;
-        if !response.status().is_success() {
-            return Err(ToriiError::UnexpectedStatus {
-                status: response.status(),
-                reject_code: None,
-                message: None,
-            });
-        }
-        let bytes = response.bytes().await?;
-        let value = json::from_slice(&bytes).map_err(|err| ToriiError::Decode(err.to_string()))?;
+        let mut params = HttpQueryParams::new();
+        push_trimmed_query(&mut params, "namespace", query.namespace.as_deref());
+        push_trimmed_query(&mut params, "authority", query.authority.as_deref());
+        push_u32_query(&mut params, "limit", query.limit);
+        push_u32_query(&mut params, "offset", query.offset);
+        let value = self.fetch_json_query(url, &params).await?;
         TriggerListPage::from_json(&value)
     }
 
     /// Fetch a single trigger definition.
     pub async fn get_trigger(&self, trigger_id: &str) -> ToriiResult<Option<TriggerRecord>> {
         let url = self.trigger_record_endpoint(trigger_id)?;
-        let response = self.http.get(url).send().await?;
-        match response.status() {
-            StatusCode::OK => {
-                let bytes = response.bytes().await?;
-                let value =
-                    json::from_slice(&bytes).map_err(|err| ToriiError::Decode(err.to_string()))?;
-                TriggerRecord::from_json(&value, &format!("trigger response `{trigger_id}`"))
+        self.fetch_optional_json_request(self.http.get(url), Some(StatusCode::OK))
+            .await?
+            .as_ref()
+            .map_or(Ok(None), |value| {
+                TriggerRecord::from_json(value, &format!("trigger response `{trigger_id}`"))
                     .map(Some)
-            }
-            StatusCode::NOT_FOUND => Ok(None),
-            status => Err(ToriiError::UnexpectedStatus {
-                status,
-                reject_code: None,
-                message: None,
-            }),
-        }
+            })
     }
 
     /// Register or update a trigger definition.
@@ -3688,37 +3390,76 @@ impl ToriiClient {
             .map_err(ToriiError::InvalidEndpoint)
     }
 
-    async fn fetch_json(&self, url: Url) -> ToriiResult<json::Value> {
-        let response = self.http.get(url).send().await?;
-        if !response.status().is_success() {
+    async fn get_success(
+        &self,
+        url: Url,
+        accept: Option<&'static str>,
+    ) -> ToriiResult<reqwest::Response> {
+        let mut request = self.http.get(url);
+        if let Some(accept) = accept {
+            request = request.header(reqwest::header::ACCEPT, accept);
+        }
+        ensure_success(request.send().await?)
+    }
+
+    async fn fetch_optional_json_request(
+        &self,
+        request: reqwest::RequestBuilder,
+        expected_success: Option<StatusCode>,
+    ) -> ToriiResult<Option<json::Value>> {
+        let response = request.send().await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if expected_success.is_some_and(|expected| response.status() != expected) {
             return Err(ToriiError::UnexpectedStatus {
                 status: response.status(),
                 reject_code: None,
                 message: None,
             });
         }
+        let bytes = ensure_success(response)?.bytes().await?;
+        json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|err| ToriiError::Decode(err.to_string()))
+    }
+
+    async fn fetch_json_request(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> ToriiResult<json::Value> {
+        let response = ensure_success(request.send().await?)?;
         let bytes = response.bytes().await?;
         json::from_slice(&bytes).map_err(|err| ToriiError::Decode(err.to_string()))
     }
 
+    async fn fetch_json(&self, url: Url) -> ToriiResult<json::Value> {
+        self.fetch_json_request(self.http.get(url)).await
+    }
+
+    async fn fetch_json_query(
+        &self,
+        url: Url,
+        params: &HttpQueryParams,
+    ) -> ToriiResult<json::Value> {
+        let request = self.http.get(url);
+        self.fetch_json_request(if params.is_empty() {
+            request
+        } else {
+            request.query(params)
+        })
+        .await
+    }
+
     async fn post_json(&self, url: Url, payload: &json::Value) -> ToriiResult<json::Value> {
         let body = json::to_vec(payload).map_err(|err| ToriiError::Decode(err.to_string()))?;
-        let response = self
-            .http
-            .post(url)
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            return Err(ToriiError::UnexpectedStatus {
-                status: response.status(),
-                reject_code: None,
-                message: None,
-            });
-        }
-        let bytes = response.bytes().await?;
-        json::from_slice(&bytes).map_err(|err| ToriiError::Decode(err.to_string()))
+        self.fetch_json_request(
+            self.http
+                .post(url)
+                .header("Content-Type", "application/json")
+                .body(body),
+        )
+        .await
     }
 
     async fn post_notification(&self, url: Url, payload: &json::Value) -> ToriiResult<()> {
@@ -3900,31 +3641,10 @@ where
                 message = event_rx.recv() => {
                     match message {
                         Ok(EventStreamEvent::Event { event, .. }) => {
-                            if let EventBox::Pipeline(PipelineEventBox::Transaction(tx_event)) = event.as_ref()
-                                && tx_event.hash() == &tx_hash
+                            if let Some(result) =
+                                smoke_transaction_result_in_event(event.as_ref(), &tx_hash)
                             {
-                                match tx_event.status() {
-                                    iroha_data_model::events::pipeline::TransactionStatus::Rejected(reason) => {
-                                        return Err(ToriiError::SmokeRejected {
-                                            hash: tx_hash_str.clone(),
-                                            reason: format!("{reason:?}"),
-                                        });
-                                    }
-                                    iroha_data_model::events::pipeline::TransactionStatus::Expired => {
-                                        return Err(ToriiError::SmokeRejected {
-                                            hash: tx_hash_str.clone(),
-                                            reason: "expired".to_owned(),
-                                        });
-                                    }
-                                    iroha_data_model::events::pipeline::TransactionStatus::Approved => {
-                                        if let Some(height) =
-                                            tx_event.block_height().map(std::num::NonZeroU64::get)
-                                        {
-                                            return Ok(height);
-                                        }
-                                    }
-                                    _ => {}
-                                }
+                                return result;
                             }
                         }
                         Ok(EventStreamEvent::DecodeError { error }) => {
@@ -4090,15 +3810,23 @@ pub enum BlockStreamEvent {
     Closed,
 }
 
-/// High-level helper that consumes WebSocket frames and publishes decoded blocks.
-pub struct BlockStream {
+trait DecodedStreamEvent: Clone + Send + 'static {
+    fn binary(frame: Vec<u8>) -> Self;
+    fn text(text: String) -> Self;
+    fn stream_error(message: String) -> Self;
+    fn lagged(skipped: usize) -> Self;
+    fn closed() -> Self;
+    fn is_closed(&self) -> bool;
+}
+
+struct DecodedStream<E> {
     subscription: WsSubscription,
-    sender: broadcast::Sender<BlockStreamEvent>,
-    initial_receiver: std::sync::Mutex<Option<broadcast::Receiver<BlockStreamEvent>>>,
+    sender: broadcast::Sender<E>,
+    initial_receiver: std::sync::Mutex<Option<broadcast::Receiver<E>>>,
     decode_handle: JoinHandle<()>,
 }
 
-impl BlockStream {
+impl<E: DecodedStreamEvent> DecodedStream<E> {
     fn new(subscription: WsSubscription) -> Self {
         let mut receiver = subscription.subscribe();
         let (sender, _) = broadcast::channel(128);
@@ -4109,29 +3837,7 @@ impl BlockStream {
             loop {
                 match receiver.recv().await {
                     Ok(WsFrame::Binary(frame)) => {
-                        let raw_len = frame.len();
-                        match norito::decode_from_bytes::<BlockMessage>(&frame) {
-                            Ok(message) => {
-                                let block: SignedBlock = message.into();
-                                let block = Arc::<SignedBlock>::new(block);
-                                let summary = BlockSummary::from_block(block.as_ref());
-                                let event = BlockStreamEvent::Block {
-                                    summary,
-                                    block,
-                                    raw_len,
-                                };
-                                let _ = forwarder.send(event);
-                            }
-                            Err(err) => {
-                                let _ = forwarder.send(BlockStreamEvent::DecodeError {
-                                    error: BlockStreamDecodeError::new(
-                                        BlockDecodeStage::Frame,
-                                        raw_len,
-                                        err.to_string(),
-                                    ),
-                                });
-                            }
-                        }
+                        let _ = forwarder.send(E::binary(frame));
                     }
                     Ok(WsFrame::Text(text)) => {
                         let truncated = if text.len() > 256 {
@@ -4139,29 +3845,21 @@ impl BlockStream {
                         } else {
                             text
                         };
-                        let _ = forwarder.send(BlockStreamEvent::Text { text: truncated });
+                        let _ = forwarder.send(E::text(truncated));
                     }
                     Ok(WsFrame::Error(message)) => {
-                        let _ = forwarder.send(BlockStreamEvent::DecodeError {
-                            error: BlockStreamDecodeError::new(
-                                BlockDecodeStage::Stream,
-                                0,
-                                message,
-                            ),
-                        });
+                        let _ = forwarder.send(E::stream_error(message));
                         break;
                     }
                     Ok(WsFrame::Closed) => {
-                        let _ = forwarder.send(BlockStreamEvent::Closed);
+                        let _ = forwarder.send(E::closed());
                         break;
                     }
                     Err(RecvError::Lagged(skipped)) => {
-                        let _ = forwarder.send(BlockStreamEvent::Lagged {
-                            skipped: lag_to_usize(skipped),
-                        });
+                        let _ = forwarder.send(E::lagged(lag_to_usize(skipped)));
                     }
                     Err(RecvError::Closed) => {
-                        let _ = forwarder.send(BlockStreamEvent::Closed);
+                        let _ = forwarder.send(E::closed());
                         break;
                     }
                 }
@@ -4176,26 +3874,96 @@ impl BlockStream {
         }
     }
 
-    /// Acquire a receiver for decoded block events.
-    pub fn subscribe(&self) -> broadcast::Receiver<BlockStreamEvent> {
+    fn subscribe(&self, poisoned: &str) -> broadcast::Receiver<E> {
         self.initial_receiver
             .lock()
-            .expect("block stream receiver lock poisoned")
+            .expect(poisoned)
             .take()
             .unwrap_or_else(|| self.sender.subscribe())
     }
 
-    /// Abort both the raw WebSocket subscription and decoder task.
-    pub fn abort(&self) {
+    fn abort(&self) {
         self.subscription.abort();
         if !self.decode_handle.is_finished() {
             self.decode_handle.abort();
         }
     }
 
+    fn is_finished(&self) -> bool {
+        self.subscription.is_finished() && self.decode_handle.is_finished()
+    }
+}
+
+impl DecodedStreamEvent for BlockStreamEvent {
+    fn binary(frame: Vec<u8>) -> Self {
+        let raw_len = frame.len();
+        match norito::decode_from_bytes::<BlockMessage>(&frame) {
+            Ok(message) => {
+                let block = Arc::<SignedBlock>::new(message.into());
+                Self::Block {
+                    summary: BlockSummary::from_block(block.as_ref()),
+                    block,
+                    raw_len,
+                }
+            }
+            Err(error) => Self::DecodeError {
+                error: BlockStreamDecodeError::new(
+                    BlockDecodeStage::Frame,
+                    raw_len,
+                    error.to_string(),
+                ),
+            },
+        }
+    }
+
+    fn text(text: String) -> Self {
+        Self::Text { text }
+    }
+
+    fn stream_error(message: String) -> Self {
+        Self::DecodeError {
+            error: BlockStreamDecodeError::new(BlockDecodeStage::Stream, 0, message),
+        }
+    }
+
+    fn lagged(skipped: usize) -> Self {
+        Self::Lagged { skipped }
+    }
+
+    fn closed() -> Self {
+        Self::Closed
+    }
+
+    fn is_closed(&self) -> bool {
+        matches!(self, Self::Closed)
+    }
+}
+
+/// High-level helper that consumes WebSocket frames and publishes decoded blocks.
+pub struct BlockStream {
+    inner: DecodedStream<BlockStreamEvent>,
+}
+
+impl BlockStream {
+    fn new(subscription: WsSubscription) -> Self {
+        Self {
+            inner: DecodedStream::new(subscription),
+        }
+    }
+
+    /// Acquire a receiver for decoded block events.
+    pub fn subscribe(&self) -> broadcast::Receiver<BlockStreamEvent> {
+        self.inner.subscribe("block stream receiver lock poisoned")
+    }
+
+    /// Abort both the raw WebSocket subscription and decoder task.
+    pub fn abort(&self) {
+        self.inner.abort();
+    }
+
     /// Check whether the underlying tasks finished.
     pub fn is_finished(&self) -> bool {
-        self.subscription.is_finished() && self.decode_handle.is_finished()
+        self.inner.is_finished()
     }
 }
 
@@ -4714,117 +4482,120 @@ pub enum EventStreamEvent {
     Closed,
 }
 
+impl DecodedStreamEvent for EventStreamEvent {
+    fn binary(frame: Vec<u8>) -> Self {
+        let raw_len = frame.len();
+        match norito::decode_from_bytes::<EventMessage>(&frame) {
+            Ok(message) => {
+                let event_box: EventBox = message.into();
+                Self::Event {
+                    summary: EventSummary::from_event(&event_box),
+                    event: Arc::new(event_box),
+                    raw_len,
+                }
+            }
+            Err(error) => Self::DecodeError {
+                error: EventStreamDecodeError::new(
+                    EventDecodeStage::Frame,
+                    raw_len,
+                    error.to_string(),
+                ),
+            },
+        }
+    }
+
+    fn text(text: String) -> Self {
+        Self::Text { text }
+    }
+
+    fn stream_error(message: String) -> Self {
+        Self::DecodeError {
+            error: EventStreamDecodeError::new(EventDecodeStage::Stream, 0, message),
+        }
+    }
+
+    fn lagged(skipped: usize) -> Self {
+        Self::Lagged { skipped }
+    }
+
+    fn closed() -> Self {
+        Self::Closed
+    }
+
+    fn is_closed(&self) -> bool {
+        matches!(self, Self::Closed)
+    }
+}
+
 /// High-level helper that consumes WebSocket frames and publishes decoded events.
 pub struct EventStream {
-    subscription: WsSubscription,
-    sender: broadcast::Sender<EventStreamEvent>,
-    initial_receiver: std::sync::Mutex<Option<broadcast::Receiver<EventStreamEvent>>>,
-    decode_handle: JoinHandle<()>,
+    inner: DecodedStream<EventStreamEvent>,
 }
 
 impl EventStream {
     fn new(subscription: WsSubscription) -> Self {
-        let mut receiver = subscription.subscribe();
-        let (sender, _) = broadcast::channel(128);
-        let initial_receiver = sender.subscribe();
-        let forwarder = sender.clone();
-
-        let decode_handle = tokio::spawn(async move {
-            loop {
-                match receiver.recv().await {
-                    Ok(WsFrame::Binary(frame)) => {
-                        let raw_len = frame.len();
-                        match norito::decode_from_bytes::<EventMessage>(&frame) {
-                            Ok(message) => {
-                                let event_box: EventBox = message.into();
-                                let summary = EventSummary::from_event(&event_box);
-                                let event = Arc::new(event_box);
-                                let _ = forwarder.send(EventStreamEvent::Event {
-                                    summary,
-                                    event,
-                                    raw_len,
-                                });
-                            }
-                            Err(err) => {
-                                let _ = forwarder.send(EventStreamEvent::DecodeError {
-                                    error: EventStreamDecodeError::new(
-                                        EventDecodeStage::Frame,
-                                        raw_len,
-                                        err.to_string(),
-                                    ),
-                                });
-                            }
-                        }
-                    }
-                    Ok(WsFrame::Text(text)) => {
-                        let truncated = if text.len() > 256 {
-                            format!("{}…", &text[..255])
-                        } else {
-                            text
-                        };
-                        let _ = forwarder.send(EventStreamEvent::Text { text: truncated });
-                    }
-                    Ok(WsFrame::Error(message)) => {
-                        let _ = forwarder.send(EventStreamEvent::DecodeError {
-                            error: EventStreamDecodeError::new(
-                                EventDecodeStage::Stream,
-                                0,
-                                message,
-                            ),
-                        });
-                        break;
-                    }
-                    Ok(WsFrame::Closed) => {
-                        let _ = forwarder.send(EventStreamEvent::Closed);
-                        break;
-                    }
-                    Err(RecvError::Lagged(skipped)) => {
-                        let _ = forwarder.send(EventStreamEvent::Lagged {
-                            skipped: lag_to_usize(skipped),
-                        });
-                    }
-                    Err(RecvError::Closed) => {
-                        let _ = forwarder.send(EventStreamEvent::Closed);
-                        break;
-                    }
-                }
-            }
-        });
-
         Self {
-            subscription,
-            sender,
-            initial_receiver: std::sync::Mutex::new(Some(initial_receiver)),
-            decode_handle,
+            inner: DecodedStream::new(subscription),
         }
     }
 
     /// Acquire a receiver for decoded events.
     pub fn subscribe(&self) -> broadcast::Receiver<EventStreamEvent> {
-        self.initial_receiver
-            .lock()
-            .expect("event stream receiver lock poisoned")
-            .take()
-            .unwrap_or_else(|| self.sender.subscribe())
+        self.inner.subscribe("event stream receiver lock poisoned")
     }
 
     /// Abort both the raw WebSocket subscription and decoder task.
     pub fn abort(&self) {
-        self.subscription.abort();
-        if !self.decode_handle.is_finished() {
-            self.decode_handle.abort();
-        }
+        self.inner.abort();
     }
 
     /// Check whether the underlying tasks finished.
     pub fn is_finished(&self) -> bool {
-        self.subscription.is_finished() && self.decode_handle.is_finished()
+        self.inner.is_finished()
     }
 }
 
 impl Drop for EventStream {
     fn drop(&mut self) {
         self.abort();
+    }
+}
+
+trait ManagedStreamEvent: DecodedStreamEvent {
+    type Stream;
+    const LABEL: &'static str;
+
+    fn open(subscription: WsSubscription) -> (Self::Stream, broadcast::Receiver<Self>);
+    fn abort(stream: &Self::Stream);
+}
+
+impl ManagedStreamEvent for BlockStreamEvent {
+    type Stream = BlockStream;
+    const LABEL: &'static str = "Block";
+
+    fn open(subscription: WsSubscription) -> (Self::Stream, broadcast::Receiver<Self>) {
+        let stream = BlockStream::new(subscription);
+        let receiver = stream.subscribe();
+        (stream, receiver)
+    }
+
+    fn abort(stream: &Self::Stream) {
+        stream.abort();
+    }
+}
+
+impl ManagedStreamEvent for EventStreamEvent {
+    type Stream = EventStream;
+    const LABEL: &'static str = "Event";
+
+    fn open(subscription: WsSubscription) -> (Self::Stream, broadcast::Receiver<Self>) {
+        let stream = EventStream::new(subscription);
+        let receiver = stream.subscribe();
+        (stream, receiver)
+    }
+
+    fn abort(stream: &Self::Stream) {
+        stream.abort();
     }
 }
 
@@ -4865,7 +4636,13 @@ impl ManagedBlockStream {
         let run_sender = sender.clone();
         let run_alias = alias.clone();
         let worker = handle.spawn(async move {
-            run_managed_block_stream(run_alias, run_factory, run_sender, &mut shutdown_rx).await;
+            run_managed_stream::<BlockStreamEvent, _, _>(
+                run_alias,
+                run_factory,
+                run_sender,
+                &mut shutdown_rx,
+            )
+            .await;
         });
 
         Self {
@@ -4906,12 +4683,14 @@ impl Drop for ManagedBlockStream {
     }
 }
 
-async fn run_managed_block_stream<F, Fut>(
+async fn run_managed_stream<E, F, Fut>(
     alias: Arc<str>,
     factory: Arc<F>,
-    sender: broadcast::Sender<BlockStreamEvent>,
+    sender: broadcast::Sender<E>,
     shutdown: &mut watch::Receiver<bool>,
 ) where
+    E: ManagedStreamEvent,
+    E::Stream: Send,
     F: Fn() -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ToriiResult<WsSubscription>> + Send + 'static,
 {
@@ -4925,19 +4704,12 @@ async fn run_managed_block_stream<F, Fut>(
         let subscription = match (factory.as_ref())().await {
             Ok(subscription) => subscription,
             Err(err) => {
-                let _ = sender.send(BlockStreamEvent::DecodeError {
-                    error: BlockStreamDecodeError::new(
-                        BlockDecodeStage::Stream,
-                        0,
-                        err.to_string(),
-                    ),
-                });
-                let _ = sender.send(BlockStreamEvent::Text {
-                    text: format!(
-                        "Block stream `{}` reconnecting after error: {err}",
-                        alias.as_ref()
-                    ),
-                });
+                let _ = sender.send(E::stream_error(err.to_string()));
+                let _ = sender.send(E::text(format!(
+                    "{} stream `{}` reconnecting after error: {err}",
+                    E::LABEL,
+                    alias.as_ref()
+                )));
 
                 if wait_for_shutdown_or_delay(shutdown, backoff).await {
                     break;
@@ -4948,15 +4720,16 @@ async fn run_managed_block_stream<F, Fut>(
         };
 
         if has_connected {
-            let _ = sender.send(BlockStreamEvent::Text {
-                text: format!("Block stream `{}` reconnected.", alias.as_ref()),
-            });
+            let _ = sender.send(E::text(format!(
+                "{} stream `{}` reconnected.",
+                E::LABEL,
+                alias.as_ref()
+            )));
         } else {
             has_connected = true;
         }
         backoff = INITIAL_BACKOFF;
-        let block_stream = BlockStream::new(subscription);
-        let mut receiver = block_stream.subscribe();
+        let (stream, mut receiver) = E::open(subscription);
         let mut should_stop = false;
 
         loop {
@@ -4979,14 +4752,12 @@ async fn run_managed_block_stream<F, Fut>(
                     match item {
                         Ok(event) => {
                             let _ = sender.send(event.clone());
-                            if matches!(event, BlockStreamEvent::Closed) {
+                            if event.is_closed() {
                                 break;
                             }
                         }
                         Err(RecvError::Lagged(skipped)) => {
-                            let _ = sender.send(BlockStreamEvent::Lagged {
-                                skipped: lag_to_usize(skipped),
-                            });
+                            let _ = sender.send(E::lagged(lag_to_usize(skipped)));
                         }
                         Err(RecvError::Closed) => {
                             break;
@@ -4996,7 +4767,7 @@ async fn run_managed_block_stream<F, Fut>(
             }
         }
 
-        block_stream.abort();
+        E::abort(&stream);
         if should_stop || shutdown_requested(shutdown) {
             break;
         }
@@ -5038,7 +4809,13 @@ impl ManagedEventStream {
         let run_sender = sender.clone();
         let run_alias = alias.clone();
         let worker = handle.spawn(async move {
-            run_managed_event_stream(run_alias, run_factory, run_sender, &mut shutdown_rx).await;
+            run_managed_stream::<EventStreamEvent, _, _>(
+                run_alias,
+                run_factory,
+                run_sender,
+                &mut shutdown_rx,
+            )
+            .await;
         });
 
         Self {
@@ -5076,107 +4853,6 @@ impl ManagedEventStream {
 impl Drop for ManagedEventStream {
     fn drop(&mut self) {
         self.abort();
-    }
-}
-
-async fn run_managed_event_stream<F, Fut>(
-    alias: Arc<str>,
-    factory: Arc<F>,
-    sender: broadcast::Sender<EventStreamEvent>,
-    shutdown: &mut watch::Receiver<bool>,
-) where
-    F: Fn() -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = ToriiResult<WsSubscription>> + Send + 'static,
-{
-    let mut backoff = INITIAL_BACKOFF;
-    let mut has_connected = false;
-    loop {
-        if shutdown_requested(shutdown) {
-            break;
-        }
-
-        let subscription = match (factory.as_ref())().await {
-            Ok(subscription) => subscription,
-            Err(err) => {
-                let _ = sender.send(EventStreamEvent::DecodeError {
-                    error: EventStreamDecodeError::new(
-                        EventDecodeStage::Stream,
-                        0,
-                        err.to_string(),
-                    ),
-                });
-                let _ = sender.send(EventStreamEvent::Text {
-                    text: format!(
-                        "Event stream `{}` reconnecting after error: {err}",
-                        alias.as_ref()
-                    ),
-                });
-
-                if wait_for_shutdown_or_delay(shutdown, backoff).await {
-                    break;
-                }
-                backoff = (backoff.saturating_mul(2)).min(MAX_BACKOFF);
-                continue;
-            }
-        };
-
-        if has_connected {
-            let _ = sender.send(EventStreamEvent::Text {
-                text: format!("Event stream `{}` reconnected.", alias.as_ref()),
-            });
-        } else {
-            has_connected = true;
-        }
-        backoff = INITIAL_BACKOFF;
-        let event_stream = EventStream::new(subscription);
-        let mut receiver = event_stream.subscribe();
-        let mut should_stop = false;
-
-        loop {
-            tokio::select! {
-                changed = shutdown.changed() => {
-                    match changed {
-                        Ok(_) => {
-                            if shutdown_requested(shutdown) {
-                                should_stop = true;
-                                break;
-                            }
-                        }
-                        Err(_) => {
-                            should_stop = true;
-                            break;
-                        }
-                    }
-                }
-                item = receiver.recv() => {
-                    match item {
-                        Ok(event) => {
-                            let _ = sender.send(event.clone());
-                            if matches!(event, EventStreamEvent::Closed) {
-                                break;
-                            }
-                        }
-                        Err(RecvError::Lagged(skipped)) => {
-                            let _ = sender.send(EventStreamEvent::Lagged {
-                                skipped: lag_to_usize(skipped),
-                            });
-                        }
-                        Err(RecvError::Closed) => {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        event_stream.abort();
-        if should_stop || shutdown_requested(shutdown) {
-            break;
-        }
-
-        if wait_for_shutdown_or_delay(shutdown, backoff).await {
-            break;
-        }
     }
 }
 
@@ -5513,6 +5189,7 @@ mod tests {
         account::AccountId,
         asset::{AssetDefinitionId, AssetId},
         block::consensus::{ExecWitness, ExecWitnessMsg},
+        domain::DomainId,
         events::{
             EventBox, SharedDataEvent,
             data::{
@@ -5531,7 +5208,7 @@ mod tests {
         peer::PeerId,
         prelude::Quantity,
         query::{
-            QueryOutput, QueryOutputBatchBox, QueryOutputBatchBoxTuple, QueryRequest,
+            QueryOutput, QueryOutputBatchBox, QueryOutputBatchBoxTuple, QueryRequest, SignedQuery,
             executor::FindExecutorDataModel, prelude::SingularQueryBox,
         },
         transaction::signed::TransactionBuilder,
@@ -5626,6 +5303,62 @@ mod tests {
                 );
                 None
             })
+    }
+
+    const EXPLORER_ACCOUNT_ID: &str = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
+    const EXPLORER_OWNER_ID: &str = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D";
+    const EXPLORER_ASSET_DEFINITION_ID: &str = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
+
+    fn test_ws_subscription() -> (broadcast::Sender<WsFrame>, WsSubscription) {
+        let (sender, _) = broadcast::channel(8);
+        let subscription = WsSubscription {
+            sender: sender.clone(),
+            handle: tokio::spawn(async {}),
+        };
+        (sender, subscription)
+    }
+
+    fn recording_ws_subscription(
+        senders: &Arc<Mutex<Vec<broadcast::Sender<WsFrame>>>>,
+        notify: &Arc<Notify>,
+    ) -> WsSubscription {
+        let (sender, _) = broadcast::channel(16);
+        let subscription = WsSubscription {
+            sender: sender.clone(),
+            handle: tokio::spawn(async {}),
+        };
+        senders.lock().expect("factory mutex poisoned").push(sender);
+        notify.notify_waiters();
+        subscription
+    }
+
+    fn latest_recorded_sender(
+        senders: &Arc<Mutex<Vec<broadcast::Sender<WsFrame>>>>,
+        context: &str,
+    ) -> broadcast::Sender<WsFrame> {
+        senders
+            .lock()
+            .expect("sender mutex poisoned")
+            .last()
+            .expect(context)
+            .clone()
+    }
+
+    fn signed_executor_query() -> SignedQuery {
+        let keypair = KeyPair::random();
+        QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
+            FindExecutorDataModel,
+        ))
+        .with_authority(AccountId::new(keypair.public_key().clone()))
+        .sign(&keypair)
+    }
+
+    fn unexpected_status_error(status: StatusCode) -> ToriiError {
+        ToriiError::UnexpectedStatus {
+            status,
+            reject_code: None,
+            message: None,
+        }
     }
 
     fn lifecycle_status(enabled: bool) -> LaneLifecycleStatusV1 {
@@ -5899,6 +5632,90 @@ mod tests {
         norito::json::to_string(&value).expect("serialize mock json body")
     }
 
+    fn mcp_initialize_request() -> norito::json::Value {
+        norito::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "mochi-local-sandbox",
+                    "version": "1"
+                }
+            }
+        })
+    }
+
+    fn mcp_initialized_notification() -> norito::json::Value {
+        norito::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        })
+    }
+
+    fn mcp_tools_list_request() -> norito::json::Value {
+        norito::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        })
+    }
+
+    fn expect_unexpected_status(error: ToriiError, expected: StatusCode) {
+        match error {
+            ToriiError::UnexpectedStatus { status, .. } => assert_eq!(status, expected),
+            other => panic!("expected UnexpectedStatus, got {other:?}"),
+        }
+    }
+
+    fn expect_decode_error(error: ToriiError) {
+        match error {
+            ToriiError::Decode(message) => assert!(!message.is_empty()),
+            other => panic!("expected Decode error, got {other:?}"),
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum MockRequest {
+        SubmitTransaction,
+        SubmitQuery,
+        Status,
+        SumeragiStatus,
+        Configuration,
+        Metrics,
+    }
+
+    impl MockRequest {
+        fn path(self) -> &'static str {
+            match self {
+                Self::SubmitTransaction => "/v1/pipeline/transactions",
+                Self::SubmitQuery => "/v1/query",
+                Self::Status => "/status",
+                Self::SumeragiStatus => "/v1/sumeragi/status",
+                Self::Configuration => "/v1/configuration",
+                Self::Metrics => "/metrics",
+            }
+        }
+
+        fn is_post(self) -> bool {
+            matches!(self, Self::SubmitTransaction | Self::SubmitQuery)
+        }
+
+        async fn send(self, client: &ToriiClient) -> ToriiResult<()> {
+            match self {
+                Self::SubmitTransaction => client.submit_transaction(&[1, 2, 3]).await,
+                Self::SubmitQuery => client.submit_query(&[]).await.map(|_| ()),
+                Self::Status => client.fetch_status().await.map(|_| ()),
+                Self::SumeragiStatus => client.fetch_sumeragi_status().await.map(|_| ()),
+                Self::Configuration => client.fetch_configuration().await.map(|_| ()),
+                Self::Metrics => client.fetch_metrics().await.map(|_| ()),
+            }
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn validate_local_mcp_accepts_curated_iroha_tools() {
         let Some(server) = try_start_mock_server() else {
@@ -5919,19 +5736,7 @@ mod tests {
         let initialize = server.mock(|when, then| {
             when.method(POST)
                 .path("/v1/mcp")
-                .body(mock_json_body(norito::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2025-06-18",
-                        "capabilities": {},
-                        "clientInfo": {
-                            "name": "mochi-local-sandbox",
-                            "version": "1"
-                        }
-                    }
-                })));
+                .body(mock_json_body(mcp_initialize_request()));
             then.status(200)
                 .header("content-type", "application/json")
                 .body(mock_json_body(norito::json!({
@@ -5950,21 +5755,13 @@ mod tests {
         let initialized = server.mock(|when, then| {
             when.method(POST)
                 .path("/v1/mcp")
-                .body(mock_json_body(norito::json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/initialized"
-                })));
+                .body(mock_json_body(mcp_initialized_notification()));
             then.status(202);
         });
         let tools_list = server.mock(|when, then| {
             when.method(POST)
                 .path("/v1/mcp")
-                .body(mock_json_body(norito::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/list",
-                    "params": {}
-                })));
+                .body(mock_json_body(mcp_tools_list_request()));
             then.status(200)
                 .header("content-type", "application/json")
                 .body(mock_json_body(norito::json!({
@@ -6014,19 +5811,7 @@ mod tests {
         server.mock(|when, then| {
             when.method(POST)
                 .path("/v1/mcp")
-                .body(mock_json_body(norito::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2025-06-18",
-                        "capabilities": {},
-                        "clientInfo": {
-                            "name": "mochi-local-sandbox",
-                            "version": "1"
-                        }
-                    }
-                })));
+                .body(mock_json_body(mcp_initialize_request()));
             then.status(200)
                 .header("content-type", "application/json")
                 .body(mock_json_body(norito::json!({
@@ -6038,21 +5823,13 @@ mod tests {
         server.mock(|when, then| {
             when.method(POST)
                 .path("/v1/mcp")
-                .body(mock_json_body(norito::json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/initialized"
-                })));
+                .body(mock_json_body(mcp_initialized_notification()));
             then.status(202);
         });
         server.mock(|when, then| {
             when.method(POST)
                 .path("/v1/mcp")
-                .body(mock_json_body(norito::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/list",
-                    "params": {}
-                })));
+                .body(mock_json_body(mcp_tools_list_request()));
             then.status(200)
                 .header("content-type", "application/json")
                 .body(mock_json_body(norito::json!({
@@ -6092,211 +5869,82 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn submit_transaction_returns_unexpected_status_on_non_success() {
-        let Some(server) = try_start_mock_server() else {
-            return;
-        };
-        let mock = server.mock(|when, then| {
-            when.method(POST).path("/v1/pipeline/transactions");
-            then.status(503);
-        });
+    async fn requests_report_their_exact_non_success_status() {
+        let cases = [
+            (MockRequest::SubmitTransaction, 503, false),
+            (MockRequest::SubmitQuery, 500, false),
+            (MockRequest::Status, 503, false),
+            (MockRequest::Status, 502, true),
+            (MockRequest::SumeragiStatus, 500, false),
+            (MockRequest::SumeragiStatus, 503, false),
+            (MockRequest::Configuration, 404, false),
+            (MockRequest::Metrics, 503, false),
+        ];
+        for (request, status, require_accept) in cases {
+            let Some(server) = try_start_mock_server() else {
+                return;
+            };
+            let mock = server.mock(|when, then| {
+                let when = if request.is_post() {
+                    when.method(POST)
+                } else {
+                    when.method(GET)
+                }
+                .path(request.path());
+                if require_accept {
+                    when.header("accept", NORITO_MIME_TYPE);
+                }
+                then.status(status);
+            });
 
-        let client = ToriiClient::new(server.url("/")).expect("client");
-        let err = client
-            .submit_transaction(&[1, 2, 3])
-            .await
-            .expect_err("non-success status should error");
+            let client = ToriiClient::new(server.url("/")).expect("client");
+            let err = match request.send(&client).await {
+                Ok(()) => panic!("{request:?} returned success for HTTP {status}"),
+                Err(err) => err,
+            };
 
-        mock.assert();
-        match err {
-            ToriiError::UnexpectedStatus { status, .. } => {
-                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            }
-            other => panic!("expected UnexpectedStatus, got {other:?}"),
+            mock.assert();
+            expect_unexpected_status(
+                err,
+                StatusCode::from_u16(status).expect("valid test status"),
+            );
         }
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn fetch_status_returns_unexpected_status_with_accept_header() {
-        let Some(server) = try_start_mock_server() else {
-            return;
-        };
-        let mock = server.mock(|when, then| {
-            when.method(GET).path("/status");
-            then.status(503);
-        });
+    async fn requests_report_decode_errors_for_invalid_payloads() {
+        let cases: &[(MockRequest, &[u8], bool, bool)] = &[
+            (MockRequest::Status, &[0xAA, 0xBB], false, false),
+            (MockRequest::Status, &[0, 1, 2, 3, 4], true, false),
+            (MockRequest::SumeragiStatus, &[0x10, 0x42], false, false),
+            (MockRequest::Configuration, b"not-json", false, false),
+            (MockRequest::Configuration, b"{not-json}", false, true),
+        ];
+        for &(request, body, require_accept, json_content_type) in cases {
+            let Some(server) = try_start_mock_server() else {
+                return;
+            };
+            let mock = server.mock(|when, then| {
+                let when = when.method(GET).path(request.path());
+                if require_accept {
+                    when.header("accept", NORITO_MIME_TYPE);
+                }
+                let then = then.status(200);
+                if json_content_type {
+                    then.header("content-type", "application/json").body(body);
+                } else {
+                    then.body(body);
+                }
+            });
 
-        let client = ToriiClient::new(server.url("/")).expect("client");
-        let err = client
-            .fetch_status()
-            .await
-            .expect_err("non-success status should error");
+            let client = ToriiClient::new(server.url("/")).expect("client");
+            let err = match request.send(&client).await {
+                Ok(()) => panic!("{request:?} accepted an invalid payload"),
+                Err(err) => err,
+            };
 
-        mock.assert();
-        match err {
-            ToriiError::UnexpectedStatus { status, .. } => {
-                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            }
-            other => panic!("expected UnexpectedStatus, got {other:?}"),
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn fetch_status_returns_decode_error_on_invalid_payload() {
-        let Some(server) = try_start_mock_server() else {
-            return;
-        };
-        let mock = server.mock(|when, then| {
-            when.method(GET).path("/status");
-            then.status(200).body(vec![0xAA, 0xBB]);
-        });
-
-        let client = ToriiClient::new(server.url("/")).expect("client");
-        let err = client
-            .fetch_status()
-            .await
-            .expect_err("invalid payload should fail");
-
-        mock.assert();
-        match err {
-            ToriiError::Decode(message) => {
-                assert!(
-                    !message.is_empty(),
-                    "decode error should propagate message: {message:?}"
-                );
-            }
-            other => panic!("expected Decode error, got {other:?}"),
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn fetch_sumeragi_status_returns_unexpected_status_on_non_success() {
-        let Some(server) = try_start_mock_server() else {
-            return;
-        };
-        let mock = server.mock(|when, then| {
-            when.method(GET).path("/v1/sumeragi/status");
-            then.status(500);
-        });
-
-        let client = ToriiClient::new(server.url("/")).expect("client");
-        let err = client
-            .fetch_sumeragi_status()
-            .await
-            .expect_err("non-success status should error");
-
-        mock.assert();
-        match err {
-            ToriiError::UnexpectedStatus { status, .. } => {
-                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-            }
-            other => panic!("expected UnexpectedStatus, got {other:?}"),
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn fetch_sumeragi_status_returns_decode_error_on_invalid_payload() {
-        let Some(server) = try_start_mock_server() else {
-            return;
-        };
-        let mock = server.mock(|when, then| {
-            when.method(GET).path("/v1/sumeragi/status");
-            then.status(200).body(vec![0x10, 0x42]);
-        });
-
-        let client = ToriiClient::new(server.url("/")).expect("client");
-        let err = client
-            .fetch_sumeragi_status()
-            .await
-            .expect_err("invalid payload should fail");
-
-        mock.assert();
-        match err {
-            ToriiError::Decode(message) => {
-                assert!(
-                    !message.is_empty(),
-                    "decode error should propagate message: {message:?}"
-                );
-            }
-            other => panic!("expected Decode error, got {other:?}"),
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn fetch_configuration_returns_unexpected_status_on_non_success() {
-        let Some(server) = try_start_mock_server() else {
-            return;
-        };
-        let mock = server.mock(|when, then| {
-            when.method(GET).path("/v1/configuration");
-            then.status(404);
-        });
-
-        let client = ToriiClient::new(server.url("/")).expect("client");
-        let err = client
-            .fetch_configuration()
-            .await
-            .expect_err("non-success status should error");
-
-        mock.assert();
-        match err {
-            ToriiError::UnexpectedStatus { status, .. } => {
-                assert_eq!(status, StatusCode::NOT_FOUND);
-            }
-            other => panic!("expected UnexpectedStatus, got {other:?}"),
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn fetch_configuration_returns_decode_error_on_invalid_json() {
-        let Some(server) = try_start_mock_server() else {
-            return;
-        };
-        let mock = server.mock(|when, then| {
-            when.method(GET).path("/v1/configuration");
-            then.status(200).body("not-json");
-        });
-
-        let client = ToriiClient::new(server.url("/")).expect("client");
-        let err = client
-            .fetch_configuration()
-            .await
-            .expect_err("invalid json should fail");
-
-        mock.assert();
-        match err {
-            ToriiError::Decode(message) => {
-                assert!(
-                    !message.is_empty(),
-                    "decode error should propagate message: {message:?}"
-                );
-            }
-            other => panic!("expected Decode error, got {other:?}"),
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn fetch_metrics_returns_unexpected_status_on_non_success() {
-        let Some(server) = try_start_mock_server() else {
-            return;
-        };
-        let mock = server.mock(|when, then| {
-            when.method(GET).path("/metrics");
-            then.status(503);
-        });
-
-        let client = ToriiClient::new(server.url("/")).expect("client");
-        let err = client
-            .fetch_metrics()
-            .await
-            .expect_err("non-success status should error");
-
-        mock.assert();
-        match err {
-            ToriiError::UnexpectedStatus { status, .. } => {
-                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            }
-            other => panic!("expected UnexpectedStatus, got {other:?}"),
+            mock.assert();
+            expect_decode_error(err);
         }
     }
 
@@ -6347,31 +5995,6 @@ mod tests {
         mock.assert();
         assert_eq!(fetched.queue_size, status.queue_size);
         assert_eq!(fetched.txs_approved, status.txs_approved);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn submit_query_returns_unexpected_status_on_non_success() {
-        let Some(server) = try_start_mock_server() else {
-            return;
-        };
-        let mock = server.mock(|when, then| {
-            when.method(POST).path("/v1/query");
-            then.status(500);
-        });
-
-        let client = ToriiClient::new(server.url("/")).expect("client");
-        let err = client
-            .submit_query(&[])
-            .await
-            .expect_err("non-success status should error");
-
-        mock.assert();
-        match err {
-            ToriiError::UnexpectedStatus { status, .. } => {
-                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-            }
-            other => panic!("expected UnexpectedStatus, got {other:?}"),
-        }
     }
 
     #[test]
@@ -6631,6 +6254,74 @@ mod tests {
         block
     }
 
+    fn first_transaction_hash(block: &SignedBlock) -> iroha_crypto::HashOf<SignedTransaction> {
+        block
+            .transactions_vec()
+            .first()
+            .expect("sample block tx")
+            .hash()
+    }
+
+    fn sample_transaction_hash() -> iroha_crypto::HashOf<SignedTransaction> {
+        first_transaction_hash(&sample_block())
+    }
+
+    fn spawn_event_smoke_wait() -> (
+        iroha_crypto::HashOf<SignedTransaction>,
+        broadcast::Sender<EventStreamEvent>,
+        JoinHandle<ToriiResult<u64>>,
+    ) {
+        let tx_hash = sample_transaction_hash();
+        let (_block_tx, block_rx) = broadcast::channel(8);
+        let (event_tx, event_rx) = broadcast::channel(8);
+        let handle = tokio::spawn(async move {
+            submit_and_wait_for_commit_with_receivers(
+                tx_hash,
+                SmokeCommitOptions::new(Duration::from_secs(1)),
+                async { Ok(()) },
+                block_rx,
+                event_rx,
+            )
+            .await
+        });
+        (tx_hash, event_tx, handle)
+    }
+
+    fn assert_decoded_block_event(
+        event: BlockStreamEvent,
+        expected_block: &SignedBlock,
+        expected_raw_len: usize,
+    ) {
+        let expected_summary = BlockSummary::from_block(expected_block);
+        let (summary, block, raw_len) = match event {
+            BlockStreamEvent::Block {
+                summary,
+                block,
+                raw_len,
+            } => (summary, block, raw_len),
+            other => panic!("expected block event, got {other:?}"),
+        };
+        assert_eq!(raw_len, expected_raw_len);
+        assert_eq!(summary.height, expected_summary.height);
+        assert_eq!(
+            summary.transaction_count,
+            expected_summary.transaction_count
+        );
+        assert_eq!(
+            summary.rejected_transaction_count,
+            expected_summary.rejected_transaction_count
+        );
+        assert_eq!(summary.signature_count, expected_summary.signature_count);
+        assert_eq!(summary.hash_hex, expected_summary.hash_hex);
+        assert_eq!(
+            summary.view_change_index,
+            expected_summary.view_change_index
+        );
+        assert_eq!(summary.creation_time_ms, expected_summary.creation_time_ms);
+        assert_eq!(summary.is_genesis, expected_summary.is_genesis);
+        assert_eq!(block.as_ref(), expected_block);
+    }
+
     #[test]
     fn committed_block_rejection_is_not_reported_as_smoke_success() {
         use iroha_data_model::transaction::error::{
@@ -6642,11 +6333,7 @@ mod tests {
         });
         let expected_reason = format!("{rejection:?}");
         let block = sample_block_with_result(Err(rejection));
-        let tx_hash = block
-            .transactions_vec()
-            .first()
-            .expect("sample block tx")
-            .hash();
+        let tx_hash = first_transaction_hash(&block);
 
         match smoke_transaction_result_in_block(&block, &tx_hash) {
             Some(Err(ToriiError::SmokeRejected { hash, reason })) => {
@@ -6660,11 +6347,7 @@ mod tests {
     #[test]
     fn block_hash_presence_without_aligned_result_is_not_smoke_success() {
         let block = sample_block();
-        let tx_hash = block
-            .transactions_vec()
-            .first()
-            .expect("sample block tx")
-            .hash();
+        let tx_hash = first_transaction_hash(&block);
         assert!(smoke_transaction_result_in_block(&block, &tx_hash).is_none());
     }
 
@@ -6673,11 +6356,7 @@ mod tests {
         let block = sample_block_with_result(Ok(
             iroha_data_model::transaction::DataTriggerSequence::default(),
         ));
-        let tx_hash = block
-            .transactions_vec()
-            .first()
-            .expect("sample block tx")
-            .hash();
+        let tx_hash = first_transaction_hash(&block);
         let expected_height = block.header().height().get();
         let block: SignedBlock =
             norito::decode_from_bytes::<BlockMessage>(&block_stream_frame(&block))
@@ -6721,12 +6400,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn submit_and_wait_for_commit_times_out_without_events() {
-        let block = sample_block();
-        let tx_hash = block
-            .transactions_vec()
-            .first()
-            .expect("sample block tx")
-            .hash();
+        let tx_hash = sample_transaction_hash();
 
         let (_block_tx, block_rx) = broadcast::channel(8);
         let (_event_tx, event_rx) = broadcast::channel(8);
@@ -6750,27 +6424,7 @@ mod tests {
             nexus::{DataSpaceId, LaneId},
         };
 
-        let block = sample_block();
-        let tx_hash = block
-            .transactions_vec()
-            .first()
-            .expect("sample block tx")
-            .hash();
-        let task_tx_hash = tx_hash;
-
-        let (_block_tx, block_rx) = broadcast::channel(8);
-        let (event_tx, event_rx) = broadcast::channel(8);
-
-        let handle = tokio::spawn(async move {
-            submit_and_wait_for_commit_with_receivers(
-                task_tx_hash,
-                SmokeCommitOptions::new(Duration::from_secs(1)),
-                async { Ok(()) },
-                block_rx,
-                event_rx,
-            )
-            .await
-        });
+        let (tx_hash, event_tx, handle) = spawn_event_smoke_wait();
 
         let event_box = EventBox::Pipeline(PipelineEventBox::Transaction(TransactionEvent {
             hash: tx_hash,
@@ -6807,27 +6461,7 @@ mod tests {
             transaction::error::{TransactionLimitError, TransactionRejectionReason},
         };
 
-        let block = sample_block();
-        let tx_hash = block
-            .transactions_vec()
-            .first()
-            .expect("sample block tx")
-            .hash();
-        let task_tx_hash = tx_hash;
-
-        let (_block_tx, block_rx) = broadcast::channel(8);
-        let (event_tx, event_rx) = broadcast::channel(8);
-
-        let handle = tokio::spawn(async move {
-            submit_and_wait_for_commit_with_receivers(
-                task_tx_hash,
-                SmokeCommitOptions::new(Duration::from_secs(1)),
-                async { Ok(()) },
-                block_rx,
-                event_rx,
-            )
-            .await
-        });
+        let (tx_hash, event_tx, handle) = spawn_event_smoke_wait();
 
         let rejection = Box::new(TransactionRejectionReason::LimitCheck(
             TransactionLimitError {
@@ -6907,29 +6541,17 @@ mod tests {
         EventMessage::new(event)
     }
 
-    fn time_event_fixture_message() -> EventMessage {
-        decode_norito_with_alignment(EVENT_MESSAGE_FIXTURE).expect("decode event fixture")
+    fn encode_event_fixture(message: &EventMessage, context: &str) -> Vec<u8> {
+        let (payload, flags) = norito::codec::encode_with_header_flags(message);
+        norito::core::frame_bare_with_header_flags::<EventMessage>(&payload, flags).expect(context)
     }
 
-    fn pipeline_event_fixture_message() -> EventMessage {
-        decode_norito_with_alignment(PIPELINE_EVENT_MESSAGE_FIXTURE)
-            .expect("decode pipeline event fixture")
-    }
-
-    fn data_event_fixture_message() -> EventMessage {
-        decode_norito_with_alignment(DATA_EVENT_MESSAGE_FIXTURE).expect("decode data event fixture")
-    }
-
-    fn time_event_fixture_event() -> EventBox {
-        time_event_fixture_message().into()
-    }
-
-    fn pipeline_event_fixture_event() -> EventBox {
-        pipeline_event_fixture_message().into()
-    }
-
-    fn data_event_fixture_event() -> EventBox {
-        data_event_fixture_message().into()
+    fn write_fixture(relative_path: &str, bytes: &[u8], context: &str) {
+        let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative_path);
+        if let Some(parent) = fixture_path.parent() {
+            fs::create_dir_all(parent).expect("create fixture dir");
+        }
+        fs::write(&fixture_path, bytes).expect(context);
     }
 
     fn encode_status_payload(status: &TelemetryStatus) -> Vec<u8> {
@@ -6985,6 +6607,168 @@ mod tests {
         }
     }
 
+    fn sample_http_status() -> TelemetryStatus {
+        TelemetryStatus {
+            build: Default::default(),
+            peers: 2,
+            blocks: 5,
+            blocks_non_empty: 3,
+            commit_time_ms: 42,
+            da_reschedule_total: 0,
+            txs_approved: 7,
+            txs_rejected: 1,
+            last_rejection_at_ms: None,
+            txs_rejected_recent_5m: 0,
+            uptime: Uptime(Duration::from_secs(123)),
+            view_changes: 0,
+            queue_size: 4,
+            ..TelemetryStatus::default()
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum StatusPayloadEncoding {
+        Adaptive,
+        Framed,
+    }
+
+    #[derive(Clone, Copy)]
+    enum SumeragiStatusExpectation {
+        Valid,
+        InvalidCommitPhase,
+    }
+
+    async fn assert_status_payload_roundtrip(encoding: StatusPayloadEncoding) {
+        let Some(server) = try_start_mock_server() else {
+            return;
+        };
+        let status = sample_http_status();
+        let encoded = match encoding {
+            StatusPayloadEncoding::Adaptive => norito::codec::encode_adaptive(&status),
+            StatusPayloadEncoding::Framed => {
+                norito::to_bytes(&status).expect("encode framed status")
+            }
+        };
+        let mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/status")
+                .header("accept", NORITO_MIME_TYPE);
+            then.status(200)
+                .header("content-type", NORITO_MIME_TYPE)
+                .body(encoded);
+        });
+
+        let client = ToriiClient::new(server.url("/")).expect("client");
+        let decoded = client.fetch_status().await.expect("status");
+
+        mock.assert();
+        assert_eq!(decoded.blocks, status.blocks);
+        assert_eq!(decoded.queue_size, status.queue_size);
+    }
+
+    async fn assert_sumeragi_status_response(expectation: SumeragiStatusExpectation) {
+        let Some(server) = try_start_mock_server() else {
+            return;
+        };
+        let mut status = sample_sumeragi_status_wire();
+        if matches!(expectation, SumeragiStatusExpectation::InvalidCommitPhase) {
+            status.phase = iroha_data_model::block::consensus_v2::SumeragiV2StatusPhase::Commit;
+            assert!(status.validate().is_err(), "fixture must be invalid");
+        }
+        let encoded = encode_sumeragi_status_payload(&status);
+        let mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/v1/sumeragi/status")
+                .header("accept", NORITO_MIME_TYPE);
+            then.status(200)
+                .header("content-type", NORITO_MIME_TYPE)
+                .body(encoded);
+        });
+
+        let client = ToriiClient::new(server.url("/")).expect("client");
+        let result = client.fetch_sumeragi_status().await;
+        mock.assert();
+        match expectation {
+            SumeragiStatusExpectation::Valid => {
+                let decoded = result.expect("status payload");
+                assert_eq!(decoded, status);
+            }
+            SumeragiStatusExpectation::InvalidCommitPhase => {
+                let err = result.expect_err("invalid status invariants must fail");
+                assert!(matches!(err, ToriiError::Decode(_)));
+            }
+        }
+    }
+
+    fn mock_status_route(server: &MockServer, queue_size: u64) {
+        let body = encode_status_payload(&TelemetryStatus {
+            queue_size,
+            ..TelemetryStatus::default()
+        });
+        server.mock(|when, then| {
+            when.method(GET).path("/status");
+            then.status(200)
+                .header("content-type", NORITO_MIME_TYPE)
+                .body(body);
+        });
+    }
+
+    fn mock_sumeragi_route(server: &MockServer, succeeds: bool) {
+        if succeeds {
+            let body = encode_sumeragi_status_payload(&sample_sumeragi_status_wire());
+            server.mock(|when, then| {
+                when.method(GET).path("/v1/sumeragi/status");
+                then.status(200)
+                    .header("content-type", NORITO_MIME_TYPE)
+                    .body(body);
+            });
+        } else {
+            server.mock(|when, then| {
+                when.method(GET).path("/v1/sumeragi/status");
+                then.status(503);
+            });
+        }
+    }
+
+    async fn assert_managed_status_stream_stops(stream: ManagedStatusStream) {
+        stream.abort();
+        sleep(Duration::from_millis(10)).await;
+        assert!(stream.is_finished());
+    }
+
+    fn test_status_snapshot(queue_size: u64) -> ToriiStatusSnapshot {
+        let status = TelemetryStatus {
+            queue_size,
+            ..TelemetryStatus::default()
+        };
+        let metrics = StatusMetrics::from_samples(None, &status);
+        ToriiStatusSnapshot::new(Instant::now(), status, metrics)
+    }
+
+    async fn next_status_monitor_state(
+        receiver: &mut watch::Receiver<StatusMonitorState>,
+        context: &str,
+    ) -> StatusMonitorState {
+        timeout(Duration::from_secs(1), receiver.changed())
+            .await
+            .expect(context)
+            .expect("channel open");
+        let state = receiver.borrow().clone();
+        state
+    }
+
+    async fn next_metrics_monitor_state(
+        receiver: &mut watch::Receiver<MetricsMonitorState>,
+        context: &str,
+    ) -> MetricsMonitorState {
+        timeout(Duration::from_secs(1), receiver.changed())
+            .await
+            .expect(context)
+            .expect("channel open");
+        let state = receiver.borrow().clone();
+        state
+    }
+
     #[test]
     #[ignore]
     fn regenerate_block_wire_fixture() {
@@ -6992,70 +6776,54 @@ mod tests {
             .canonical_wire()
             .expect("canonical wire")
             .into_vec();
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let fixture_path = root.join("tests/fixtures/canonical_block_wire.bin");
-        if let Some(parent) = fixture_path.parent() {
-            fs::create_dir_all(parent).expect("create fixture dir");
-        }
-        fs::write(&fixture_path, &wire).expect("write fixture");
+        write_fixture(
+            "tests/fixtures/canonical_block_wire.bin",
+            &wire,
+            "write fixture",
+        );
     }
 
     #[test]
     #[ignore]
     fn regenerate_time_event_message_fixture() {
         let message = sample_time_event_message();
-        let (payload, flags) = norito::codec::encode_with_header_flags(&message);
-        let bytes = norito::core::frame_bare_with_header_flags::<EventMessage>(&payload, flags)
-            .expect("frame event message");
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let fixture_path = root.join("tests/fixtures/canonical_event_message.bin");
-        if let Some(parent) = fixture_path.parent() {
-            fs::create_dir_all(parent).expect("create fixture dir");
-        }
-        fs::write(&fixture_path, &bytes).expect("write event fixture");
+        let bytes = encode_event_fixture(&message, "frame event message");
+        write_fixture(
+            "tests/fixtures/canonical_event_message.bin",
+            &bytes,
+            "write event fixture",
+        );
     }
 
     #[test]
     #[ignore]
     fn regenerate_pipeline_event_message_fixture() {
         let message = sample_pipeline_event_message();
-        let (payload, flags) = norito::codec::encode_with_header_flags(&message);
-        let bytes = norito::core::frame_bare_with_header_flags::<EventMessage>(&payload, flags)
-            .expect("frame pipeline event message");
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let fixture_path = root.join("tests/fixtures/canonical_pipeline_event_message.bin");
-        if let Some(parent) = fixture_path.parent() {
-            fs::create_dir_all(parent).expect("create fixture dir");
-        }
-        fs::write(&fixture_path, &bytes).expect("write pipeline event fixture");
+        let bytes = encode_event_fixture(&message, "frame pipeline event message");
+        write_fixture(
+            "tests/fixtures/canonical_pipeline_event_message.bin",
+            &bytes,
+            "write pipeline event fixture",
+        );
     }
 
     #[test]
     #[ignore]
     fn regenerate_data_event_message_fixture() {
         let message = sample_data_event_message();
-        let (payload, flags) = norito::codec::encode_with_header_flags(&message);
-        let bytes = norito::core::frame_bare_with_header_flags::<EventMessage>(&payload, flags)
-            .expect("frame data event message");
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let fixture_path = root.join("tests/fixtures/canonical_data_event_message.bin");
-        if let Some(parent) = fixture_path.parent() {
-            fs::create_dir_all(parent).expect("create fixture dir");
-        }
-        fs::write(&fixture_path, &bytes).expect("write data event fixture");
+        let bytes = encode_event_fixture(&message, "frame data event message");
+        write_fixture(
+            "tests/fixtures/canonical_data_event_message.bin",
+            &bytes,
+            "write data event fixture",
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn block_stream_decodes_block_events() {
         let expected_block = sample_block();
-        let expected_summary = BlockSummary::from_block(&expected_block);
         let frame = block_stream_frame(&expected_block);
-        let (sender, _) = broadcast::channel(8);
-        let handle = tokio::spawn(async {});
-        let subscription = WsSubscription {
-            sender: sender.clone(),
-            handle,
-        };
+        let (sender, subscription) = test_ws_subscription();
         let stream = BlockStream::new(subscription);
         let mut receiver = stream.subscribe();
 
@@ -7068,34 +6836,7 @@ mod tests {
             .await
             .expect("timely block event")
             .expect("block event value");
-        match event {
-            BlockStreamEvent::Block {
-                summary,
-                block,
-                raw_len,
-            } => {
-                assert_eq!(raw_len, frame.len());
-                assert_eq!(summary.height, expected_summary.height);
-                assert_eq!(
-                    summary.transaction_count,
-                    expected_summary.transaction_count
-                );
-                assert_eq!(
-                    summary.rejected_transaction_count,
-                    expected_summary.rejected_transaction_count
-                );
-                assert_eq!(summary.signature_count, expected_summary.signature_count);
-                assert_eq!(summary.hash_hex, expected_summary.hash_hex);
-                assert_eq!(
-                    summary.view_change_index,
-                    expected_summary.view_change_index
-                );
-                assert_eq!(summary.creation_time_ms, expected_summary.creation_time_ms);
-                assert_eq!(summary.is_genesis, expected_summary.is_genesis);
-                assert_eq!(block.as_ref(), &expected_block);
-            }
-            other => panic!("expected block event, got {other:?}"),
-        }
+        assert_decoded_block_event(event, &expected_block, frame.len());
 
         stream.abort();
     }
@@ -7155,35 +6896,11 @@ mod tests {
             .expect("block event value");
 
         let expected_block = sample_block();
-        let expected_summary = BlockSummary::from_block(&expected_block);
-        match event {
-            BlockStreamEvent::Block {
-                summary,
-                block,
-                raw_len,
-            } => {
-                assert_eq!(raw_len, block_stream_frame(&expected_block).len());
-                assert_eq!(summary.hash_hex, expected_summary.hash_hex);
-                assert_eq!(summary.height, expected_summary.height);
-                assert_eq!(summary.signature_count, expected_summary.signature_count);
-                assert_eq!(
-                    summary.transaction_count,
-                    expected_summary.transaction_count
-                );
-                assert_eq!(
-                    summary.rejected_transaction_count,
-                    expected_summary.rejected_transaction_count
-                );
-                assert_eq!(
-                    summary.view_change_index,
-                    expected_summary.view_change_index
-                );
-                assert_eq!(summary.creation_time_ms, expected_summary.creation_time_ms);
-                assert_eq!(summary.is_genesis, expected_summary.is_genesis);
-                assert_eq!(block.as_ref(), &expected_block);
-            }
-            other => panic!("expected block event, got {other:?}"),
-        }
+        assert_decoded_block_event(
+            event,
+            &expected_block,
+            block_stream_frame(&expected_block).len(),
+        );
 
         stream.abort();
         server.await.expect("server task finished");
@@ -7191,12 +6908,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn block_stream_rejects_unwrapped_signed_block_wire() {
-        let (sender, _) = broadcast::channel(8);
-        let handle = tokio::spawn(async {});
-        let subscription = WsSubscription {
-            sender: sender.clone(),
-            handle,
-        };
+        let (sender, subscription) = test_ws_subscription();
         let stream = BlockStream::new(subscription);
         let mut receiver = stream.subscribe();
 
@@ -7218,12 +6930,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn block_stream_reports_decode_errors() {
-        let (sender, _) = broadcast::channel(8);
-        let handle = tokio::spawn(async {});
-        let subscription = WsSubscription {
-            sender: sender.clone(),
-            handle,
-        };
+        let (sender, subscription) = test_ws_subscription();
         let stream = BlockStream::new(subscription);
         let mut receiver = stream.subscribe();
 
@@ -7252,12 +6959,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn event_stream_reports_decode_errors() {
-        let (sender, _) = broadcast::channel(8);
-        let handle = tokio::spawn(async {});
-        let subscription = WsSubscription {
-            sender: sender.clone(),
-            handle,
-        };
+        let (sender, subscription) = test_ws_subscription();
         let stream = EventStream::new(subscription);
         let mut receiver = stream.subscribe();
 
@@ -7281,23 +6983,22 @@ mod tests {
         stream.abort();
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn event_stream_decodes_time_events() {
-        let expected_event = sample_time_event_box();
-        assert_eq!(time_event_fixture_event(), expected_event);
+    async fn assert_event_stream_fixture(
+        frame: &[u8],
+        expected_event: EventBox,
+        category: EventCategory,
+    ) {
+        let decoded: EventBox = decode_norito_with_alignment::<EventMessage>(frame)
+            .expect("decode fixture message")
+            .into();
+        assert_eq!(decoded, expected_event);
         let expected_summary = EventSummary::from_event(&expected_event);
-
-        let (sender, _) = broadcast::channel(8);
-        let handle = tokio::spawn(async {});
-        let subscription = WsSubscription {
-            sender: sender.clone(),
-            handle,
-        };
+        let (sender, subscription) = test_ws_subscription();
         let stream = EventStream::new(subscription);
         let mut receiver = stream.subscribe();
 
         sender
-            .send(WsFrame::Binary(EVENT_MESSAGE_FIXTURE.to_vec()))
+            .send(WsFrame::Binary(frame.to_vec()))
             .expect("send event frame");
         sender.send(WsFrame::Closed).expect("send close");
 
@@ -7311,18 +7012,10 @@ mod tests {
                 event,
                 raw_len,
             } => {
-                assert_eq!(raw_len, EVENT_MESSAGE_FIXTURE.len());
-                assert_eq!(emitted_summary.category, EventCategory::Time);
+                assert_eq!(raw_len, frame.len());
+                assert_eq!(emitted_summary.category, category);
                 assert_eq!(emitted_summary.label, expected_summary.label);
                 assert_eq!(emitted_summary.detail, expected_summary.detail);
-                match (event.as_ref(), &expected_event) {
-                    (EventBox::Time(actual), EventBox::Time(expected)) => {
-                        assert_eq!(actual.interval().since(), expected.interval().since());
-                        assert_eq!(actual.interval().length(), expected.interval().length());
-                    }
-                    (other, _) => panic!("expected time event, got {other:?}"),
-                }
-
                 assert_eq!(event.as_ref(), &expected_event);
             }
             other => panic!("expected decoded event, got {other:?}"),
@@ -7332,51 +7025,27 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn event_stream_decodes_pipeline_events() {
-        let expected_event_box = sample_pipeline_event_box();
-        assert_eq!(pipeline_event_fixture_event(), expected_event_box);
-        let expected_summary = EventSummary::from_event(&expected_event_box);
-        let expected_event = Arc::new(expected_event_box);
-
-        let (sender, _) = broadcast::channel(8);
-        let handle = tokio::spawn(async {});
-        let subscription = WsSubscription {
-            sender: sender.clone(),
-            handle,
-        };
-        let stream = EventStream::new(subscription);
-        let mut receiver = stream.subscribe();
-
-        sender
-            .send(WsFrame::Binary(PIPELINE_EVENT_MESSAGE_FIXTURE.to_vec()))
-            .expect("send pipeline event frame");
-        sender.send(WsFrame::Closed).expect("send close");
-
-        let event = timeout(Duration::from_secs(1), receiver.recv())
-            .await
-            .expect("timely pipeline event")
-            .expect("pipeline event value");
-        match event {
-            EventStreamEvent::Event {
-                summary: emitted_summary,
-                event,
-                raw_len,
-            } => {
-                assert_eq!(raw_len, PIPELINE_EVENT_MESSAGE_FIXTURE.len());
-                assert_eq!(emitted_summary.category, EventCategory::Pipeline);
-                assert_eq!(emitted_summary.label, expected_summary.label);
-                assert_eq!(emitted_summary.detail, expected_summary.detail);
-                match (event.as_ref(), expected_event.as_ref()) {
-                    (EventBox::Pipeline(actual), EventBox::Pipeline(expected)) => {
-                        assert_eq!(actual, expected);
-                    }
-                    (other, _) => panic!("expected pipeline event, got {other:?}"),
-                }
-            }
-            other => panic!("expected decoded pipeline event, got {other:?}"),
+    async fn event_stream_decodes_canonical_event_fixtures() {
+        let cases: [(&[u8], EventBox, EventCategory); 3] = [
+            (
+                EVENT_MESSAGE_FIXTURE,
+                sample_time_event_box(),
+                EventCategory::Time,
+            ),
+            (
+                PIPELINE_EVENT_MESSAGE_FIXTURE,
+                sample_pipeline_event_box(),
+                EventCategory::Pipeline,
+            ),
+            (
+                DATA_EVENT_MESSAGE_FIXTURE,
+                sample_data_event_box(),
+                EventCategory::Data,
+            ),
+        ];
+        for (frame, expected_event, category) in cases {
+            assert_event_stream_fixture(frame, expected_event, category).await;
         }
-
-        stream.abort();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -7449,84 +7118,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn event_stream_decodes_data_events() {
-        let expected_event_box = sample_data_event_box();
-        assert_eq!(data_event_fixture_event(), expected_event_box);
-        let expected_summary = EventSummary::from_event(&expected_event_box);
-        let expected_event = Arc::new(expected_event_box);
-
-        let (sender, _) = broadcast::channel(8);
-        let handle = tokio::spawn(async {});
-        let subscription = WsSubscription {
-            sender: sender.clone(),
-            handle,
-        };
-        let stream = EventStream::new(subscription);
-        let mut receiver = stream.subscribe();
-
-        sender
-            .send(WsFrame::Binary(DATA_EVENT_MESSAGE_FIXTURE.to_vec()))
-            .expect("send data event frame");
-        sender.send(WsFrame::Closed).expect("send close");
-
-        let event = timeout(Duration::from_secs(1), receiver.recv())
-            .await
-            .expect("timely data event")
-            .expect("data event value");
-        match event {
-            EventStreamEvent::Event {
-                summary: emitted_summary,
-                event,
-                raw_len,
-            } => {
-                assert_eq!(raw_len, DATA_EVENT_MESSAGE_FIXTURE.len());
-                assert_eq!(emitted_summary.category, EventCategory::Data);
-                assert_eq!(emitted_summary.label, expected_summary.label);
-                assert_eq!(emitted_summary.detail, expected_summary.detail);
-                match (event.as_ref(), expected_event.as_ref()) {
-                    (EventBox::Data(actual), EventBox::Data(expected)) => {
-                        assert_eq!(actual.as_ref(), expected.as_ref());
-                    }
-                    (other, _) => panic!("expected data event, got {other:?}"),
-                }
-            }
-            other => panic!("expected decoded data event, got {other:?}"),
-        }
-
-        stream.abort();
-    }
-
-    #[test]
-    fn time_event_message_matches_fixture() {
-        let message = time_event_fixture_message();
-        let decoded_again: EventBox =
-            decode_norito_with_alignment::<EventMessage>(EVENT_MESSAGE_FIXTURE)
-                .expect("decode fixture message")
-                .into();
-        assert_eq!(EventBox::from(message), decoded_again);
-    }
-
-    #[test]
-    fn pipeline_event_message_matches_fixture() {
-        let message = pipeline_event_fixture_message();
-        let decoded_again: EventBox =
-            decode_norito_with_alignment::<EventMessage>(PIPELINE_EVENT_MESSAGE_FIXTURE)
-                .expect("decode pipeline fixture")
-                .into();
-        assert_eq!(EventBox::from(message), decoded_again);
-    }
-
-    #[test]
-    fn data_event_message_matches_fixture() {
-        let message = data_event_fixture_message();
-        let decoded_again: EventBox =
-            decode_norito_with_alignment::<EventMessage>(DATA_EVENT_MESSAGE_FIXTURE)
-                .expect("decode data fixture")
-                .into();
-        assert_eq!(EventBox::from(message), decoded_again);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn managed_block_stream_reconnects_and_forwards_events() {
         let handle = tokio::runtime::Handle::current();
         let senders = Arc::new(Mutex::new(Vec::<broadcast::Sender<WsFrame>>::new()));
@@ -7538,17 +7129,7 @@ mod tests {
             move || {
                 let senders = senders.clone();
                 let notify = notify.clone();
-                async move {
-                    let (sender, _) = broadcast::channel(16);
-                    let task = tokio::spawn(async {});
-                    let subscription = WsSubscription {
-                        sender: sender.clone(),
-                        handle: task,
-                    };
-                    senders.lock().expect("factory mutex poisoned").push(sender);
-                    notify.notify_waiters();
-                    Ok(subscription)
-                }
+                async move { Ok(recording_ws_subscription(&senders, &notify)) }
             }
         };
 
@@ -7558,10 +7139,7 @@ mod tests {
         notify.notified().await;
         assert_eq!(stream.alias(), "reconnect-peer");
         tokio::task::yield_now().await;
-        let first_sender = {
-            let guard = senders.lock().expect("sender mutex poisoned");
-            guard.last().expect("first sender present").clone()
-        };
+        let first_sender = latest_recorded_sender(&senders, "first sender present");
 
         first_sender
             .send(WsFrame::Text("hello".to_owned()))
@@ -7591,10 +7169,7 @@ mod tests {
         notify.notified().await;
         tokio::task::yield_now().await;
 
-        let second_sender = {
-            let guard = senders.lock().expect("sender mutex poisoned");
-            guard.last().expect("second sender present").clone()
-        };
+        let second_sender = latest_recorded_sender(&senders, "second sender present");
         second_sender
             .send(WsFrame::Text("reconnected".to_owned()))
             .expect("send reconnection frame");
@@ -7641,17 +7216,7 @@ mod tests {
             move || {
                 let senders = senders.clone();
                 let notify = notify.clone();
-                async move {
-                    let (sender, _) = broadcast::channel(16);
-                    let task = tokio::spawn(async {});
-                    let subscription = WsSubscription {
-                        sender: sender.clone(),
-                        handle: task,
-                    };
-                    senders.lock().expect("factory mutex poisoned").push(sender);
-                    notify.notify_waiters();
-                    Ok(subscription)
-                }
+                async move { Ok(recording_ws_subscription(&senders, &notify)) }
             }
         };
 
@@ -7661,10 +7226,7 @@ mod tests {
         notify.notified().await;
         assert_eq!(stream.alias(), "events-peer");
         tokio::task::yield_now().await;
-        let first_sender = {
-            let guard = senders.lock().expect("sender mutex poisoned");
-            guard.last().expect("first sender present").clone()
-        };
+        let first_sender = latest_recorded_sender(&senders, "first sender present");
 
         first_sender
             .send(WsFrame::Text("hello-events".to_owned()))
@@ -7694,10 +7256,7 @@ mod tests {
         notify.notified().await;
         tokio::task::yield_now().await;
 
-        let second_sender = {
-            let guard = senders.lock().expect("sender mutex poisoned");
-            guard.last().expect("second sender present").clone()
-        };
+        let second_sender = latest_recorded_sender(&senders, "second sender present");
         second_sender
             .send(WsFrame::Text("reconnected-events".to_owned()))
             .expect("send reconnection frame");
@@ -7736,26 +7295,8 @@ mod tests {
         let Some(server) = try_start_mock_server() else {
             return;
         };
-        let status = TelemetryStatus {
-            queue_size: 7,
-            ..TelemetryStatus::default()
-        };
-        let body = encode_status_payload(&status);
-        let sumeragi = sample_sumeragi_status_wire();
-        let sumeragi_body = encode_sumeragi_status_payload(&sumeragi);
-
-        server.mock(|when, then| {
-            when.method(GET).path("/status");
-            then.status(200)
-                .header("content-type", NORITO_MIME_TYPE)
-                .body(body.clone());
-        });
-        server.mock(|when, then| {
-            when.method(GET).path("/v1/sumeragi/status");
-            then.status(200)
-                .header("content-type", NORITO_MIME_TYPE)
-                .body(sumeragi_body.clone());
-        });
+        mock_status_route(&server, 7);
+        mock_sumeragi_route(&server, true);
         server.mock(|when, then| {
             when.method(GET).path("/metrics");
             then.status(200)
@@ -7787,9 +7328,7 @@ mod tests {
             other => panic!("expected status snapshot event, got {other:?}"),
         }
 
-        stream.abort();
-        sleep(Duration::from_millis(10)).await;
-        assert!(stream.is_finished());
+        assert_managed_status_stream_stops(stream).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -7822,9 +7361,7 @@ mod tests {
             other => panic!("expected status error event, got {other:?}"),
         }
 
-        stream.abort();
-        sleep(Duration::from_millis(10)).await;
-        assert!(stream.is_finished());
+        assert_managed_status_stream_stops(stream).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -7832,22 +7369,8 @@ mod tests {
         let Some(server) = try_start_mock_server() else {
             return;
         };
-        let status = TelemetryStatus {
-            queue_size: 3,
-            ..TelemetryStatus::default()
-        };
-        let body = encode_status_payload(&status);
-
-        server.mock(|when, then| {
-            when.method(GET).path("/status");
-            then.status(200)
-                .header("content-type", NORITO_MIME_TYPE)
-                .body(body.clone());
-        });
-        server.mock(|when, then| {
-            when.method(GET).path("/v1/sumeragi/status");
-            then.status(503);
-        });
+        mock_status_route(&server, 3);
+        mock_sumeragi_route(&server, false);
         server.mock(|when, then| {
             when.method(GET).path("/metrics");
             then.status(200).body("queue_size 3");
@@ -7894,9 +7417,7 @@ mod tests {
             other => panic!("expected snapshot event, got {other:?}"),
         }
 
-        stream.abort();
-        sleep(Duration::from_millis(10)).await;
-        assert!(stream.is_finished());
+        assert_managed_status_stream_stops(stream).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -7904,26 +7425,8 @@ mod tests {
         let Some(server) = try_start_mock_server() else {
             return;
         };
-        let status = TelemetryStatus {
-            queue_size: 2,
-            ..TelemetryStatus::default()
-        };
-        let body = encode_status_payload(&status);
-        let sumeragi = sample_sumeragi_status_wire();
-        let sumeragi_body = encode_sumeragi_status_payload(&sumeragi);
-
-        server.mock(|when, then| {
-            when.method(GET).path("/status");
-            then.status(200)
-                .header("content-type", NORITO_MIME_TYPE)
-                .body(body.clone());
-        });
-        server.mock(|when, then| {
-            when.method(GET).path("/v1/sumeragi/status");
-            then.status(200)
-                .header("content-type", NORITO_MIME_TYPE)
-                .body(sumeragi_body.clone());
-        });
+        mock_status_route(&server, 2);
+        mock_sumeragi_route(&server, true);
         let metrics_mock = server.mock(|when, then| {
             when.method(GET).path("/metrics");
             then.status(200)
@@ -7967,9 +7470,7 @@ mod tests {
         );
         assert_eq!(metrics_mock.calls(), 1);
 
-        stream.abort();
-        sleep(Duration::from_millis(10)).await;
-        assert!(stream.is_finished());
+        assert_managed_status_stream_stops(stream).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -7977,26 +7478,8 @@ mod tests {
         let Some(server) = try_start_mock_server() else {
             return;
         };
-        let status = TelemetryStatus {
-            queue_size: 4,
-            ..TelemetryStatus::default()
-        };
-        let body = encode_status_payload(&status);
-        let sumeragi = sample_sumeragi_status_wire();
-        let sumeragi_body = encode_sumeragi_status_payload(&sumeragi);
-
-        server.mock(|when, then| {
-            when.method(GET).path("/status");
-            then.status(200)
-                .header("content-type", NORITO_MIME_TYPE)
-                .body(body.clone());
-        });
-        server.mock(|when, then| {
-            when.method(GET).path("/v1/sumeragi/status");
-            then.status(200)
-                .header("content-type", NORITO_MIME_TYPE)
-                .body(sumeragi_body.clone());
-        });
+        mock_status_route(&server, 4);
+        mock_sumeragi_route(&server, true);
         let metrics_mock = server.mock(|when, then| {
             when.method(GET).path("/metrics");
             then.status(200).body("queue_size 4");
@@ -8026,9 +7509,7 @@ mod tests {
         }
         assert_eq!(metrics_mock.calls(), 0);
 
-        stream.abort();
-        sleep(Duration::from_millis(10)).await;
-        assert!(stream.is_finished());
+        assert_managed_status_stream_stops(stream).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -8036,26 +7517,8 @@ mod tests {
         let Some(server) = try_start_mock_server() else {
             return;
         };
-        let status = TelemetryStatus {
-            queue_size: 5,
-            ..TelemetryStatus::default()
-        };
-        let body = encode_status_payload(&status);
-        let sumeragi = sample_sumeragi_status_wire();
-        let sumeragi_body = encode_sumeragi_status_payload(&sumeragi);
-
-        server.mock(|when, then| {
-            when.method(GET).path("/status");
-            then.status(200)
-                .header("content-type", NORITO_MIME_TYPE)
-                .body(body.clone());
-        });
-        server.mock(|when, then| {
-            when.method(GET).path("/v1/sumeragi/status");
-            then.status(200)
-                .header("content-type", NORITO_MIME_TYPE)
-                .body(sumeragi_body.clone());
-        });
+        mock_status_route(&server, 5);
+        mock_sumeragi_route(&server, true);
         server.mock(|when, then| {
             when.method(GET).path("/metrics");
             then.status(503);
@@ -8087,9 +7550,7 @@ mod tests {
             other => panic!("expected snapshot with metrics error, got {other:?}"),
         }
 
-        stream.abort();
-        sleep(Duration::from_millis(10)).await;
-        assert!(stream.is_finished());
+        assert_managed_status_stream_stops(stream).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -8376,13 +7837,7 @@ mod tests {
             then.status(200).body(encoded.clone());
         });
 
-        let keypair = KeyPair::random();
-        let account_id = AccountId::new(keypair.public_key().clone());
-        let signed_query = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
-            FindExecutorDataModel,
-        ))
-        .with_authority(account_id)
-        .sign(&keypair);
+        let signed_query = signed_executor_query();
 
         let client = ToriiClient::new(server.url("/")).expect("client");
         let response = client
@@ -8406,13 +7861,7 @@ mod tests {
             then.status(500);
         });
 
-        let keypair = KeyPair::random();
-        let account_id = AccountId::new(keypair.public_key().clone());
-        let signed_query = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
-            FindExecutorDataModel,
-        ))
-        .with_authority(account_id)
-        .sign(&keypair);
+        let signed_query = signed_executor_query();
 
         let client = ToriiClient::new(server.url("/")).expect("client");
         let err = client
@@ -8421,12 +7870,7 @@ mod tests {
             .expect_err("non-success status should error");
 
         mock.assert();
-        match err {
-            ToriiError::UnexpectedStatus { status, .. } => {
-                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-            }
-            other => panic!("expected UnexpectedStatus, got {other:?}"),
-        }
+        expect_unexpected_status(err, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -8439,13 +7883,7 @@ mod tests {
             then.status(200).body(vec![0, 1, 2, 3]);
         });
 
-        let keypair = KeyPair::random();
-        let account_id = AccountId::new(keypair.public_key().clone());
-        let signed_query = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
-            FindExecutorDataModel,
-        ))
-        .with_authority(account_id)
-        .sign(&keypair);
+        let signed_query = signed_executor_query();
 
         let client = ToriiClient::new(server.url("/")).expect("client");
         let err = client
@@ -8459,83 +7897,12 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn fetch_status_decodes_norito_payload() {
-        let Some(server) = try_start_mock_server() else {
-            return;
-        };
-        let status = TelemetryStatus {
-            build: Default::default(),
-            peers: 2,
-            blocks: 5,
-            blocks_non_empty: 3,
-            commit_time_ms: 42,
-            da_reschedule_total: 0,
-            txs_approved: 7,
-            txs_rejected: 1,
-            last_rejection_at_ms: None,
-            txs_rejected_recent_5m: 0,
-            uptime: Uptime(Duration::from_secs(123)),
-            view_changes: 0,
-            queue_size: 4,
-            ..TelemetryStatus::default()
-        };
-        let encoded = norito::codec::encode_adaptive(&status);
-
-        let mock = server.mock(|when, then| {
-            when.method(GET)
-                .path("/status")
-                .header("accept", NORITO_MIME_TYPE);
-            then.status(200)
-                .header("content-type", NORITO_MIME_TYPE)
-                .body(encoded.clone());
-        });
-
-        let client = ToriiClient::new(server.url("/")).expect("client");
-        let decoded = client.fetch_status().await.expect("status");
-
-        mock.assert();
-        assert_eq!(decoded.blocks, status.blocks);
-        assert_eq!(decoded.queue_size, status.queue_size);
+        assert_status_payload_roundtrip(StatusPayloadEncoding::Adaptive).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn fetch_status_decodes_framed_norito_payload() {
-        let Some(server) = try_start_mock_server() else {
-            return;
-        };
-
-        let status = TelemetryStatus {
-            build: Default::default(),
-            peers: 2,
-            blocks: 5,
-            blocks_non_empty: 3,
-            commit_time_ms: 42,
-            da_reschedule_total: 0,
-            txs_approved: 7,
-            txs_rejected: 1,
-            last_rejection_at_ms: None,
-            txs_rejected_recent_5m: 0,
-            uptime: Uptime(Duration::from_secs(123)),
-            view_changes: 0,
-            queue_size: 4,
-            ..TelemetryStatus::default()
-        };
-        let encoded = norito::to_bytes(&status).expect("encode framed status");
-
-        let mock = server.mock(|when, then| {
-            when.method(GET)
-                .path("/status")
-                .header("accept", NORITO_MIME_TYPE);
-            then.status(200)
-                .header("content-type", NORITO_MIME_TYPE)
-                .body(encoded.clone());
-        });
-
-        let client = ToriiClient::new(server.url("/")).expect("client");
-        let decoded = client.fetch_status().await.expect("status");
-
-        mock.assert();
-        assert_eq!(decoded.blocks, status.blocks);
-        assert_eq!(decoded.queue_size, status.queue_size);
+        assert_status_payload_roundtrip(StatusPayloadEncoding::Framed).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -8659,182 +8026,13 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn fetch_status_reports_decode_error_for_invalid_payload() {
-        let Some(server) = try_start_mock_server() else {
-            return;
-        };
-        let mock = server.mock(|when, then| {
-            when.method(GET)
-                .path("/status")
-                .header("accept", NORITO_MIME_TYPE);
-            then.status(200).body(vec![0, 1, 2, 3, 4]);
-        });
-
-        let client = ToriiClient::new(server.url("/")).expect("client");
-        let err = client
-            .fetch_status()
-            .await
-            .expect_err("invalid payload should fail");
-
-        mock.assert();
-        matches!(err, ToriiError::Decode(_));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn fetch_sumeragi_status_decodes_payload() {
-        let Some(server) = try_start_mock_server() else {
-            return;
-        };
-        let status = sample_sumeragi_status_wire();
-        let mut encoded = Vec::new();
-        norito::core::to_bytes_in(&status, &mut encoded).expect("encode framed status");
-
-        let mock = server.mock(|when, then| {
-            when.method(GET)
-                .path("/v1/sumeragi/status")
-                .header("accept", NORITO_MIME_TYPE);
-            then.status(200)
-                .header("content-type", NORITO_MIME_TYPE)
-                .body(encoded.clone());
-        });
-
-        let client = ToriiClient::new(server.url("/")).expect("client");
-        let decoded = client
-            .fetch_sumeragi_status()
-            .await
-            .expect("status payload");
-
-        mock.assert();
-        assert_eq!(decoded, status);
+        assert_sumeragi_status_response(SumeragiStatusExpectation::Valid).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn fetch_sumeragi_status_rejects_semantically_invalid_payload() {
-        let Some(server) = try_start_mock_server() else {
-            return;
-        };
-        let mut status = sample_sumeragi_status_wire();
-        status.phase = iroha_data_model::block::consensus_v2::SumeragiV2StatusPhase::Commit;
-        assert!(status.validate().is_err(), "fixture must be invalid");
-        let mut encoded = Vec::new();
-        norito::core::to_bytes_in(&status, &mut encoded).expect("encode framed status");
-
-        let mock = server.mock(|when, then| {
-            when.method(GET)
-                .path("/v1/sumeragi/status")
-                .header("accept", NORITO_MIME_TYPE);
-            then.status(200)
-                .header("content-type", NORITO_MIME_TYPE)
-                .body(encoded.clone());
-        });
-
-        let client = ToriiClient::new(server.url("/")).expect("client");
-        let err = client
-            .fetch_sumeragi_status()
-            .await
-            .expect_err("invalid status invariants must fail");
-
-        mock.assert();
-        assert!(matches!(err, ToriiError::Decode(_)));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn fetch_sumeragi_status_reports_unexpected_status() {
-        let Some(server) = try_start_mock_server() else {
-            return;
-        };
-        let mock = server.mock(|when, then| {
-            when.method(GET).path("/v1/sumeragi/status");
-            then.status(503);
-        });
-
-        let client = ToriiClient::new(server.url("/")).expect("client");
-        let err = client
-            .fetch_sumeragi_status()
-            .await
-            .expect_err("non-success status should error");
-
-        mock.assert();
-        match err {
-            ToriiError::UnexpectedStatus { status, .. } => {
-                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            }
-            other => panic!("expected UnexpectedStatus, got {other:?}"),
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn fetch_status_returns_unexpected_status_on_non_success() {
-        let Some(server) = try_start_mock_server() else {
-            return;
-        };
-        let mock = server.mock(|when, then| {
-            when.method(GET)
-                .path("/status")
-                .header("accept", NORITO_MIME_TYPE);
-            then.status(502);
-        });
-
-        let client = ToriiClient::new(server.url("/")).expect("client");
-        let err = client
-            .fetch_status()
-            .await
-            .expect_err("non-success response should error");
-
-        mock.assert();
-        match err {
-            ToriiError::UnexpectedStatus { status, .. } => {
-                assert_eq!(status, StatusCode::BAD_GATEWAY);
-            }
-            other => panic!("expected UnexpectedStatus, got {other:?}"),
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn fetch_configuration_reports_decode_error() {
-        let Some(server) = try_start_mock_server() else {
-            return;
-        };
-        let mock = server.mock(|when, then| {
-            when.method(GET).path("/v1/configuration");
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(&b"{not-json}"[..]);
-        });
-
-        let client = ToriiClient::new(server.url("/")).expect("client");
-        let err = client
-            .fetch_configuration()
-            .await
-            .expect_err("malformed json should error");
-
-        mock.assert();
-        matches!(err, ToriiError::Decode(_));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn fetch_metrics_returns_unexpected_status_on_error() {
-        let Some(server) = try_start_mock_server() else {
-            return;
-        };
-        let mock = server.mock(|when, then| {
-            when.method(GET).path("/metrics");
-            then.status(503);
-        });
-
-        let client = ToriiClient::new(server.url("/")).expect("client");
-        let err = client
-            .fetch_metrics()
-            .await
-            .expect_err("non-success response should error");
-
-        mock.assert();
-        match err {
-            ToriiError::UnexpectedStatus { status, .. } => {
-                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            }
-            other => panic!("expected UnexpectedStatus, got {other:?}"),
-        }
+        assert_sumeragi_status_response(SumeragiStatusExpectation::InvalidCommitPhase).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -8899,12 +8097,7 @@ mod tests {
             .expect_err("non-success response should error");
 
         mock.assert();
-        match err {
-            ToriiError::UnexpectedStatus { status, .. } => {
-                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            }
-            other => panic!("expected UnexpectedStatus, got {other:?}"),
-        }
+        expect_unexpected_status(err, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]
@@ -9027,15 +8220,7 @@ state_tiered_hot_entries 10
         let Some(server) = try_start_mock_server() else {
             return;
         };
-        let body = r#"{
-  "hash":"aa00bb11",
-  "height":7,
-  "created_at":"2026-01-01T00:00:00Z",
-  "prev_block_hash":"cc22dd33",
-  "transactions_hash":"ee44ff55",
-  "transactions_rejected":1,
-  "transactions_total":2
-}"#;
+        let body = concat!(include_str!("fixtures/v1/torii-01.json"), r#"}"#);
         let mock = server.mock(|when, then| {
             when.method(GET).path("/v1/blocks/7");
             then.status(200)
@@ -9078,25 +8263,7 @@ state_tiered_hot_entries 10
         let Some(server) = try_start_mock_server() else {
             return;
         };
-        let body = r#"{
-  "pagination":{"page":1,"per_page":2,"total_pages":2,"total_items":4},
-  "items":[
-    {
-      "hash":"aa00bb11",
-      "height":5,
-      "created_at":"2026-01-01T00:00:00Z",
-      "transactions_rejected":0,
-      "transactions_total":1
-    },
-    {
-      "block_hash":"cc22dd33",
-      "height":"6",
-      "createdAt":"2026-01-01T01:00:00Z",
-      "transactionsRejected":"1",
-      "transactionsTotal":"3"
-    }
-  ]
-}"#;
+        let body = concat!(include_str!("fixtures/v1/torii-02.json"), r#"}"#);
         let mock = server.mock(|when, then| {
             when.method(GET)
                 .path("/v1/blocks")
@@ -9126,14 +8293,7 @@ state_tiered_hot_entries 10
 
     #[test]
     fn metrics_parser_ignores_comments_and_labels() {
-        let body = r#"
-# HELP queue_size number of txs
-queue_size 3
-view_changes 1
-accounts{domain="wonderland"} 10
-sumeragi_tx_queue_capacity 64
-state_tiered_cold_entries 2
-"#;
+        let body = include_str!("fixtures/v1/torii-01.prom");
         let now = Instant::now();
         let snapshot = ToriiMetricsSnapshot::from_prometheus(now, body);
         assert_eq!(snapshot.queue_size, Some(3.0));
@@ -9237,22 +8397,13 @@ state_tiered_cold_entries 2
                 let counter = Arc::clone(&counter);
                 async move {
                     let value = counter.fetch_add(1, Ordering::SeqCst) as u64 + 1;
-                    let status = TelemetryStatus {
-                        queue_size: value,
-                        ..TelemetryStatus::default()
-                    };
-                    let metrics = StatusMetrics::from_samples(None, &status);
-                    Ok(ToriiStatusSnapshot::new(Instant::now(), status, metrics))
+                    Ok(test_status_snapshot(value))
                 }
             }
         });
 
         let mut receiver = monitor.subscribe();
-        timeout(Duration::from_secs(1), receiver.changed())
-            .await
-            .expect("monitor emitted value")
-            .expect("channel open");
-        let state = receiver.borrow().clone();
+        let state = next_status_monitor_state(&mut receiver, "monitor emitted value").await;
         assert!(state.has_snapshot(), "monitor should publish snapshots");
         assert!(
             state.last_success_at.is_some(),
@@ -9282,37 +8433,20 @@ state_tiered_cold_entries 2
                 async move {
                     let attempt = step.fetch_add(1, Ordering::SeqCst);
                     if attempt == 0 {
-                        Err(ToriiError::UnexpectedStatus {
-                            status: StatusCode::SERVICE_UNAVAILABLE,
-                            reject_code: None,
-                            message: None,
-                        })
+                        Err(unexpected_status_error(StatusCode::SERVICE_UNAVAILABLE))
                     } else {
-                        let status = TelemetryStatus {
-                            queue_size: attempt as u64,
-                            ..TelemetryStatus::default()
-                        };
-                        let metrics = StatusMetrics::from_samples(None, &status);
-                        Ok(ToriiStatusSnapshot::new(Instant::now(), status, metrics))
+                        Ok(test_status_snapshot(attempt as u64))
                     }
                 }
             }
         });
 
         let mut receiver = monitor.subscribe();
-        timeout(Duration::from_secs(1), receiver.changed())
-            .await
-            .expect("first update")
-            .expect("channel open");
-        let first = receiver.borrow().clone();
+        let first = next_status_monitor_state(&mut receiver, "first update").await;
         assert!(first.last_error.is_some());
         assert!(!first.has_snapshot());
 
-        timeout(Duration::from_secs(1), receiver.changed())
-            .await
-            .expect("second update")
-            .expect("channel open");
-        let second = receiver.borrow().clone();
+        let second = next_status_monitor_state(&mut receiver, "second update").await;
         assert!(second.last_error.is_none());
         assert_eq!(
             second
@@ -9337,29 +8471,16 @@ state_tiered_cold_entries 2
                 async move {
                     let attempt = step.fetch_add(1, Ordering::SeqCst);
                     if attempt == 0 {
-                        let status = TelemetryStatus {
-                            queue_size: 7,
-                            ..TelemetryStatus::default()
-                        };
-                        let metrics = StatusMetrics::from_samples(None, &status);
-                        Ok(ToriiStatusSnapshot::new(Instant::now(), status, metrics))
+                        Ok(test_status_snapshot(7))
                     } else {
-                        Err(ToriiError::UnexpectedStatus {
-                            status: StatusCode::BAD_GATEWAY,
-                            reject_code: None,
-                            message: None,
-                        })
+                        Err(unexpected_status_error(StatusCode::BAD_GATEWAY))
                     }
                 }
             }
         });
 
         let mut receiver = monitor.subscribe();
-        timeout(Duration::from_secs(1), receiver.changed())
-            .await
-            .expect("first update")
-            .expect("channel open");
-        let first = receiver.borrow().clone();
+        let first = next_status_monitor_state(&mut receiver, "first update").await;
         let first_timestamp = first
             .last_success_at
             .expect("first poll should record success timestamp");
@@ -9372,11 +8493,7 @@ state_tiered_cold_entries 2
         );
         assert!(first.last_error.is_none(), "first poll should succeed");
 
-        timeout(Duration::from_secs(1), receiver.changed())
-            .await
-            .expect("second update")
-            .expect("channel open");
-        let second = receiver.borrow().clone();
+        let second = next_status_monitor_state(&mut receiver, "second update").await;
         assert_eq!(
             second.last_success_at,
             Some(first_timestamp),
@@ -9404,21 +8521,16 @@ state_tiered_cold_entries 2
                 let counter = Arc::clone(&counter);
                 async move {
                     let value = counter.fetch_add(1, Ordering::SeqCst) as f64 + 1.0;
-                    let snapshot = ToriiMetricsSnapshot::from_prometheus(
+                    Ok(ToriiMetricsSnapshot::from_prometheus(
                         Instant::now(),
                         &format!("queue_size {value}\n"),
-                    );
-                    Ok(snapshot)
+                    ))
                 }
             }
         });
 
         let mut receiver = monitor.subscribe();
-        timeout(Duration::from_secs(1), receiver.changed())
-            .await
-            .expect("monitor emitted value")
-            .expect("channel open");
-        let state = receiver.borrow().clone();
+        let state = next_metrics_monitor_state(&mut receiver, "monitor emitted value").await;
         assert!(state.has_snapshot(), "monitor should publish snapshots");
         assert!(
             state.last_success_at.is_some(),
@@ -9449,11 +8561,7 @@ state_tiered_cold_entries 2
                 async move {
                     let attempt = step.fetch_add(1, Ordering::SeqCst);
                     if attempt == 0 {
-                        Err(ToriiError::UnexpectedStatus {
-                            status: StatusCode::GATEWAY_TIMEOUT,
-                            reject_code: None,
-                            message: None,
-                        })
+                        Err(unexpected_status_error(StatusCode::GATEWAY_TIMEOUT))
                     } else {
                         Ok(ToriiMetricsSnapshot::from_prometheus(
                             Instant::now(),
@@ -9465,19 +8573,11 @@ state_tiered_cold_entries 2
         });
 
         let mut receiver = monitor.subscribe();
-        timeout(Duration::from_secs(1), receiver.changed())
-            .await
-            .expect("first update")
-            .expect("channel open");
-        let first = receiver.borrow().clone();
+        let first = next_metrics_monitor_state(&mut receiver, "first update").await;
         assert!(first.last_error.is_some());
         assert!(!first.has_snapshot());
 
-        timeout(Duration::from_secs(1), receiver.changed())
-            .await
-            .expect("second update")
-            .expect("channel open");
-        let second = receiver.borrow().clone();
+        let second = next_metrics_monitor_state(&mut receiver, "second update").await;
         assert!(second.last_error.is_none());
         assert!(
             matches!(
@@ -9508,22 +8608,14 @@ state_tiered_cold_entries 2
                             "queue_size 2\n",
                         ))
                     } else {
-                        Err(ToriiError::UnexpectedStatus {
-                            status: StatusCode::BAD_GATEWAY,
-                            reject_code: None,
-                            message: None,
-                        })
+                        Err(unexpected_status_error(StatusCode::BAD_GATEWAY))
                     }
                 }
             }
         });
 
         let mut receiver = monitor.subscribe();
-        timeout(Duration::from_secs(1), receiver.changed())
-            .await
-            .expect("first update")
-            .expect("channel open");
-        let first = receiver.borrow().clone();
+        let first = next_metrics_monitor_state(&mut receiver, "first update").await;
         let first_timestamp = first
             .last_success_at
             .expect("poll should record success timestamp");
@@ -9533,11 +8625,7 @@ state_tiered_cold_entries 2
         );
         assert!(first.last_error.is_none());
 
-        timeout(Duration::from_secs(1), receiver.changed())
-            .await
-            .expect("second update")
-            .expect("channel open");
-        let second = receiver.borrow().clone();
+        let second = next_metrics_monitor_state(&mut receiver, "second update").await;
         assert!(
             second.last_success_at == Some(first_timestamp),
             "failed poll should retain last_success_at"
@@ -9643,14 +8731,8 @@ state_tiered_cold_entries 2
             "owned_nfts": 1
         });
         let record = ExplorerAccountRecord::from_json(&value).expect("record");
-        assert_eq!(
-            record.id,
-            "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE"
-        );
-        assert_eq!(
-            record.i105_address,
-            "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE"
-        );
+        assert_eq!(record.id, EXPLORER_ACCOUNT_ID);
+        assert_eq!(record.i105_address, EXPLORER_ACCOUNT_ID);
         assert_eq!(record.network_prefix, 42);
         assert_eq!(record.metadata, norito::json!({ "role": "admin" }));
         assert_eq!(record.owned_domains, 2);
@@ -9683,10 +8765,7 @@ state_tiered_cold_entries 2
         assert_eq!(page.pagination.page, 1);
         assert_eq!(page.pagination.per_page, 10);
         assert_eq!(page.items.len(), 1);
-        assert_eq!(
-            page.items[0].id,
-            "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE"
-        );
+        assert_eq!(page.items[0].id, EXPLORER_ACCOUNT_ID);
     }
 
     #[test]
@@ -9703,10 +8782,7 @@ state_tiered_cold_entries 2
         let record = ExplorerDomainRecord::from_json(&value).expect("record");
         assert_eq!(record.id, "sora");
         assert_eq!(record.logo.as_deref(), Some("https://example/logo.svg"));
-        assert_eq!(
-            record.owned_by,
-            "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"
-        );
+        assert_eq!(record.owned_by, EXPLORER_OWNER_ID);
         assert_eq!(record.accounts, 5);
         assert_eq!(record.assets, 3);
         assert_eq!(record.nfts, 1);
@@ -9734,13 +8810,10 @@ state_tiered_cold_entries 2
             "assets": 10
         });
         let record = ExplorerAssetDefinitionRecord::from_json(&value).expect("record");
-        assert_eq!(record.id, "62Fk4FPcMuLvW5QjDGNF2a4jAmjM");
+        assert_eq!(record.id, EXPLORER_ASSET_DEFINITION_ID);
         assert_eq!(record.mintable, "Infinitely");
         assert_eq!(record.assets, 10);
-        assert_eq!(
-            record.owned_by,
-            "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"
-        );
+        assert_eq!(record.owned_by, EXPLORER_OWNER_ID);
     }
 
     #[test]
@@ -9753,7 +8826,7 @@ state_tiered_cold_entries 2
         });
         let page = ExplorerAssetDefinitionsPage::from_json(&value).expect("page");
         assert_eq!(page.items.len(), 1);
-        assert_eq!(page.items[0].id, "62Fk4FPcMuLvW5QjDGNF2a4jAmjM");
+        assert_eq!(page.items[0].id, EXPLORER_ASSET_DEFINITION_ID);
     }
 
     #[test]
@@ -9765,11 +8838,8 @@ state_tiered_cold_entries 2
             "value": "10.0"
         });
         let record = ExplorerAssetRecord::from_json(&value).expect("record");
-        assert_eq!(record.id, "62Fk4FPcMuLvW5QjDGNF2a4jAmjM");
-        assert_eq!(
-            record.account_id,
-            "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"
-        );
+        assert_eq!(record.id, EXPLORER_ASSET_DEFINITION_ID);
+        assert_eq!(record.account_id, EXPLORER_OWNER_ID);
         assert_eq!(record.value, "10.0");
     }
 
@@ -9783,7 +8853,7 @@ state_tiered_cold_entries 2
         });
         let page = ExplorerAssetsPage::from_json(&value).expect("page");
         assert_eq!(page.items.len(), 1);
-        assert_eq!(page.items[0].definition_id, "62Fk4FPcMuLvW5QjDGNF2a4jAmjM");
+        assert_eq!(page.items[0].definition_id, EXPLORER_ASSET_DEFINITION_ID);
     }
 
     #[test]
@@ -9795,10 +8865,7 @@ state_tiered_cold_entries 2
         });
         let record = ExplorerNftRecord::from_json(&value).expect("record");
         assert_eq!(record.id, "art#gallery");
-        assert_eq!(
-            record.owned_by,
-            "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"
-        );
+        assert_eq!(record.owned_by, EXPLORER_OWNER_ID);
         assert_eq!(record.metadata, norito::json!({ "uri": "ipfs://cid" }));
     }
 
@@ -9810,10 +8877,7 @@ state_tiered_cold_entries 2
         });
         let page = ExplorerNftsPage::from_json(&value).expect("page");
         assert_eq!(page.items.len(), 1);
-        assert_eq!(
-            page.items[0].owned_by,
-            "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"
-        );
+        assert_eq!(page.items[0].owned_by, EXPLORER_OWNER_ID);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -9883,10 +8947,7 @@ state_tiered_cold_entries 2
                 .path("/v1/explorer/domains")
                 .query_param("page", "1")
                 .query_param("per_page", "10")
-                .query_param(
-                    "owned_by",
-                    "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
-                );
+                .query_param("owned_by", EXPLORER_OWNER_ID);
             then.status(200)
                 .body(norito::json::to_string(&body).expect("serialize"));
         });
@@ -9896,7 +8957,7 @@ state_tiered_cold_entries 2
             .fetch_explorer_domains_page(ExplorerDomainsQuery {
                 page: Some(1),
                 per_page: Some(10),
-                owned_by: Some("sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D".into()),
+                owned_by: Some(EXPLORER_OWNER_ID.into()),
             })
             .await
             .expect("page");
@@ -9921,10 +8982,7 @@ state_tiered_cold_entries 2
                 .query_param("page", "2")
                 .query_param("per_page", "5")
                 .query_param("domain", "sora")
-                .query_param(
-                    "owned_by",
-                    "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
-                );
+                .query_param("owned_by", EXPLORER_OWNER_ID);
             then.status(200)
                 .body(norito::json::to_string(&body).expect("serialize"));
         });
@@ -9935,7 +8993,7 @@ state_tiered_cold_entries 2
                 page: Some(2),
                 per_page: Some(5),
                 domain: Some("sora".into()),
-                owned_by: Some("sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D".into()),
+                owned_by: Some(EXPLORER_OWNER_ID.into()),
             })
             .await
             .expect("page");
@@ -9958,10 +9016,7 @@ state_tiered_cold_entries 2
                 .path("/v1/explorer/assets")
                 .query_param("page", "1")
                 .query_param("per_page", "50")
-                .query_param(
-                    "owned_by",
-                    "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
-                )
+                .query_param("owned_by", EXPLORER_OWNER_ID)
                 .query_param("definition", "usd#sora");
             then.status(200)
                 .body(norito::json::to_string(&body).expect("serialize"));
@@ -9971,7 +9026,7 @@ state_tiered_cold_entries 2
             .fetch_explorer_assets_page(ExplorerAssetsQuery {
                 page: Some(1),
                 per_page: Some(50),
-                owned_by: Some("sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D".into()),
+                owned_by: Some(EXPLORER_OWNER_ID.into()),
                 definition: Some("usd#sora".into()),
             })
             .await
@@ -9998,10 +9053,7 @@ state_tiered_cold_entries 2
                 .path("/v1/explorer/nfts")
                 .query_param("page", "3")
                 .query_param("per_page", "5")
-                .query_param(
-                    "owned_by",
-                    "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
-                )
+                .query_param("owned_by", EXPLORER_OWNER_ID)
                 .query_param("domain", "gallery");
             then.status(200)
                 .body(norito::json::to_string(&body).expect("serialize"));
@@ -10011,7 +9063,7 @@ state_tiered_cold_entries 2
             .fetch_explorer_nfts_page(ExplorerNftsQuery {
                 page: Some(3),
                 per_page: Some(5),
-                owned_by: Some("sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D".into()),
+                owned_by: Some(EXPLORER_OWNER_ID.into()),
                 domain: Some("gallery".into()),
             })
             .await

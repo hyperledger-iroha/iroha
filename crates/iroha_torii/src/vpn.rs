@@ -1796,6 +1796,13 @@ mod tests {
         Arc::new(inner)
     }
 
+    fn vpn_account_app(seed: u8) -> (KeyPair, AccountId, SharedAppState) {
+        let key_pair = checked_vpn_ed25519_keypair(seed);
+        let account = account_id_for(&key_pair);
+        let app = vpn_enabled_app_with_operator(world_with_account(&account), &account);
+        (key_pair, account, app)
+    }
+
     fn metering_public_key_hex(key_pair: &KeyPair) -> String {
         let (_, payload) = key_pair
             .public_key()
@@ -1875,22 +1882,99 @@ mod tests {
         quote: &VpnQuoteResponseDto,
         metering_keys: &KeyPair,
     ) -> VpnSessionResponseDto {
-        let method = Method::POST;
-        let uri: Uri = "/v1/vpn/sessions".parse().expect("session uri");
-        let body = norito::json::to_vec(&VpnSessionCreateRequestDto {
+        let request = session_request_for_quote(quote, metering_keys);
+        let response = create_session_request(app, account, key_pair, request)
+            .await
+            .expect("session");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        read_json(response).await
+    }
+
+    fn session_request_for_quote(
+        quote: &VpnQuoteResponseDto,
+        metering_keys: &KeyPair,
+    ) -> VpnSessionCreateRequestDto {
+        VpnSessionCreateRequestDto {
             exit_class: quote.exit_class.clone(),
             quote_id: quote.quote_id.clone(),
             payment_tx_hash: quote.quote_id.clone(),
-            metering_public_key_hex: metering_public_key_hex(&metering_keys),
-        })
-        .expect("session body");
+            metering_public_key_hex: metering_public_key_hex(metering_keys),
+        }
+    }
+
+    async fn create_session_request(
+        app: SharedAppState,
+        account: &AccountId,
+        key_pair: &KeyPair,
+        request: VpnSessionCreateRequestDto,
+    ) -> Result<Response, Error> {
+        let method = Method::POST;
+        let uri: Uri = "/v1/vpn/sessions".parse().expect("session uri");
+        let body = norito::json::to_vec(&request).expect("session body");
         let headers = signed_app_headers(account, key_pair, &method, &uri, body.as_ref());
-        let response = handle_create_vpn_session(app, &method, &uri, &headers, body.as_ref())
-            .await
-            .expect("session")
-            .into_response();
-        assert_eq!(response.status(), StatusCode::CREATED);
-        read_json(response).await
+        handle_create_vpn_session(app, &method, &uri, &headers, body.as_ref()).await
+    }
+
+    async fn active_session_fixture(
+        seed: u8,
+    ) -> (
+        SharedAppState,
+        KeyPair,
+        AccountId,
+        VpnSessionResponseDto,
+        VpnSessionRecord,
+    ) {
+        let (key_pair, account, app) = vpn_account_app(seed);
+        let (quote, metering_keys) =
+            create_quote_for_account(app.clone(), &account, &key_pair, "standard").await;
+        let session =
+            create_session_for_quote(app.clone(), &account, &key_pair, &quote, &metering_keys)
+                .await;
+        let record = app
+            .vpn_sessions
+            .get(&session.session_id)
+            .expect("active session")
+            .clone();
+        (app, key_pair, account, session, record)
+    }
+
+    async fn get_session_request(
+        app: SharedAppState,
+        account: &AccountId,
+        key_pair: &KeyPair,
+        session_id: &str,
+    ) -> Result<Response, Error> {
+        let method = Method::GET;
+        let uri: Uri = format!("/v1/vpn/sessions/{}", session_id)
+            .parse()
+            .expect("get uri");
+        let headers = signed_app_headers(account, key_pair, &method, &uri, &[]);
+        handle_get_vpn_session(app, &method, &uri, &headers, session_id).await
+    }
+
+    async fn delete_session_request(
+        app: SharedAppState,
+        account: &AccountId,
+        key_pair: &KeyPair,
+        session_id: &str,
+    ) -> Result<Response, Error> {
+        let method = Method::DELETE;
+        let uri: Uri = format!("/v1/vpn/sessions/{}", session_id)
+            .parse()
+            .expect("delete uri");
+        let headers = signed_app_headers(account, key_pair, &method, &uri, &[]);
+        handle_delete_vpn_session(app, &method, &uri, &headers, session_id).await
+    }
+
+    async fn list_receipts_request(
+        app: SharedAppState,
+        account: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<Response, Error> {
+        let method = Method::GET;
+        let uri: Uri = "/v1/vpn/receipts".parse().expect("receipts uri");
+        let headers = signed_app_headers(account, key_pair, &method, &uri, &[]);
+        handle_list_vpn_receipts(app, &method, &uri, &headers).await
     }
 
     fn sample_session_record(account_id: &AccountId) -> VpnSessionRecord {
@@ -1998,12 +2082,94 @@ mod tests {
         }
     }
 
+    fn insert_active_lease(app: &SharedAppState, record: &VpnSessionRecord) {
+        app.state
+            .insert_vpn_lease_for_testing(lease_record_from_session_record(
+                record,
+                VpnLeaseStatusV1::Active,
+                None,
+            ));
+    }
+
     struct ReceiptFixture {
         body: Vec<u8>,
         relay_receipt: VpnSessionReceiptV1,
         voucher: VpnUsageVoucherV1,
         earned_fee: Quantity,
         quote_id: [u8; 32],
+    }
+
+    struct ReceiptScenario {
+        app: SharedAppState,
+        user: AccountId,
+        user_keys: KeyPair,
+        operator: AccountId,
+        operator_keys: KeyPair,
+        metering_keys: KeyPair,
+        fixture: ReceiptFixture,
+        active_record: VpnSessionRecord,
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReceiptTamper {
+        WrongMeteringKey,
+        InflatedEarnedFee,
+        VoucherHashSubstitution,
+        PaymentHash,
+        AccountHash,
+        RelayId,
+        ByteCounter,
+        Uptime,
+        EndBeforeStart,
+        VoucherSignature,
+        VoucherSequence,
+        ReceiptSessionId,
+        VoucherSessionId,
+        ReceiptQuoteId,
+        VoucherQuoteId,
+        VoucherRelayId,
+        MalformedReceiptHex,
+        MalformedVoucherHex,
+        VoucherTrailingNoritoBytes,
+        LeaseIdWrongLength,
+        LeaseIdNonHex,
+        UnknownReceiptLease,
+    }
+
+    impl ReceiptTamper {
+        const fn expected_error(self) -> &'static str {
+            match self {
+                Self::WrongMeteringKey => "public key does not match",
+                Self::InflatedEarnedFee => "earned fee does not match",
+                Self::VoucherHashSubstitution => "does not commit",
+                Self::PaymentHash => "payment hash does not match",
+                Self::AccountHash => "account hash does not match",
+                Self::RelayId => "relay id does not match",
+                Self::ByteCounter => "byte counters do not match",
+                Self::Uptime => "uptime is below",
+                Self::EndBeforeStart => "end timestamp precedes",
+                Self::VoucherSignature => "signature failed",
+                Self::VoucherSequence => "voucher sequence does not match",
+                Self::ReceiptSessionId | Self::VoucherSessionId => "session id does not match",
+                Self::ReceiptQuoteId | Self::VoucherQuoteId => "quote id does not match",
+                Self::VoucherRelayId => "relay id does not match",
+                Self::MalformedReceiptHex => "relay_receipt_hex",
+                Self::MalformedVoucherHex => "client_voucher_hex",
+                Self::VoucherTrailingNoritoBytes => "client_voucher_hex is not valid Norito",
+                Self::LeaseIdWrongLength => "lease_id_hex must decode to 32 bytes",
+                Self::LeaseIdNonHex => "lease_id_hex",
+                Self::UnknownReceiptLease => "does not match an on-chain native VPN lease",
+            }
+        }
+
+        const fn failure_context(self) -> &'static str {
+            match self {
+                Self::WrongMeteringKey => "wrong metering key must fail",
+                Self::InflatedEarnedFee => "inflated earned fee must fail",
+                Self::VoucherHashSubstitution => "voucher substitution must fail",
+                _ => "adversarial receipt must fail",
+            }
+        }
     }
 
     fn receipt_submit_body(
@@ -2076,17 +2242,16 @@ mod tests {
         }
     }
 
-    async fn active_wsv_receipt_fixture() -> (
-        SharedAppState,
-        AccountId,
-        KeyPair,
-        AccountId,
-        KeyPair,
-        KeyPair,
-        ReceiptFixture,
-    ) {
-        let user_keys = checked_vpn_ed25519_keypair(0x55);
-        let operator_keys = checked_vpn_ed25519_keypair(0x56);
+    async fn active_wsv_receipt_fixture() -> ReceiptScenario {
+        let scenario = receipt_fixture_with_seeds(0x55, 0x56).await;
+        insert_active_lease(&scenario.app, &scenario.active_record);
+        scenario.app.vpn_sessions.clear();
+        scenario
+    }
+
+    async fn receipt_fixture_with_seeds(user_seed: u8, operator_seed: u8) -> ReceiptScenario {
+        let user_keys = checked_vpn_ed25519_keypair(user_seed);
+        let operator_keys = checked_vpn_ed25519_keypair(operator_seed);
         let user = account_id_for(&user_keys);
         let operator = account_id_for(&operator_keys);
         let app = vpn_enabled_app_with_operator(
@@ -2103,15 +2268,8 @@ mod tests {
             .expect("active session")
             .clone();
         let fixture = receipt_fixture_for_session(&session, &active_record, &user, &metering_keys);
-        app.state
-            .insert_vpn_lease_for_testing(lease_record_from_session_record(
-                &active_record,
-                VpnLeaseStatusV1::Active,
-                None,
-            ));
-        app.vpn_sessions.clear();
 
-        (
+        ReceiptScenario {
             app,
             user,
             user_keys,
@@ -2119,7 +2277,149 @@ mod tests {
             operator_keys,
             metering_keys,
             fixture,
+            active_record,
+        }
+    }
+
+    async fn assert_receipt_tamper_rejected(tamper: ReceiptTamper) {
+        let ReceiptScenario {
+            app,
+            operator,
+            operator_keys,
+            metering_keys,
+            fixture,
+            ..
+        } = active_wsv_receipt_fixture().await;
+        let ReceiptFixture {
+            mut relay_receipt,
+            mut voucher,
+            earned_fee,
+            quote_id,
+            ..
+        } = fixture;
+        let body = match tamper {
+            ReceiptTamper::WrongMeteringKey => {
+                let wrong_metering_keys = checked_vpn_ed25519_keypair(0x7B);
+                voucher =
+                    VpnUsageVoucherV1::try_sign(voucher.body, wrong_metering_keys.private_key())
+                        .expect("checked wrong-metering-key voucher");
+                relay_receipt.client_voucher_hash = voucher.hash();
+                receipt_submit_body(&relay_receipt, &voucher)
+            }
+            ReceiptTamper::InflatedEarnedFee => {
+                relay_receipt.earned_fee = earned_fee
+                    .checked_add(&Quantity::one())
+                    .expect("tampered earned fee remains representable");
+                receipt_submit_body(&relay_receipt, &voucher)
+            }
+            ReceiptTamper::VoucherHashSubstitution => {
+                voucher.body.sequence = voucher.body.sequence.saturating_add(1);
+                voucher = VpnUsageVoucherV1::try_sign(voucher.body, metering_keys.private_key())
+                    .expect("checked changed voucher");
+                receipt_submit_body(&relay_receipt, &voucher)
+            }
+            ReceiptTamper::PaymentHash => {
+                relay_receipt.payment_tx_hash[0] ^= 0x01;
+                receipt_submit_body(&relay_receipt, &voucher)
+            }
+            ReceiptTamper::AccountHash => {
+                relay_receipt.account_hash[0] ^= 0x01;
+                receipt_submit_body(&relay_receipt, &voucher)
+            }
+            ReceiptTamper::RelayId => {
+                relay_receipt.relay_id[0] ^= 0x01;
+                receipt_submit_body(&relay_receipt, &voucher)
+            }
+            ReceiptTamper::ByteCounter => {
+                relay_receipt.ingress_bytes = relay_receipt.ingress_bytes.saturating_add(1);
+                receipt_submit_body(&relay_receipt, &voucher)
+            }
+            ReceiptTamper::Uptime => {
+                relay_receipt.uptime_secs = 0;
+                receipt_submit_body(&relay_receipt, &voucher)
+            }
+            ReceiptTamper::EndBeforeStart => {
+                relay_receipt.started_at_ms = 10_000;
+                relay_receipt.ended_at_ms = 9_999;
+                receipt_submit_body(&relay_receipt, &voucher)
+            }
+            ReceiptTamper::VoucherSignature => {
+                voucher.body.issued_at_ms = voucher.body.issued_at_ms.saturating_add(1);
+                relay_receipt.client_voucher_hash = voucher.hash();
+                receipt_submit_body(&relay_receipt, &voucher)
+            }
+            ReceiptTamper::VoucherSequence => {
+                relay_receipt.highest_voucher_sequence =
+                    relay_receipt.highest_voucher_sequence.saturating_add(1);
+                receipt_submit_body(&relay_receipt, &voucher)
+            }
+            ReceiptTamper::ReceiptSessionId => {
+                relay_receipt.session_id[0] ^= 0x01;
+                receipt_submit_body(&relay_receipt, &voucher)
+            }
+            ReceiptTamper::VoucherSessionId => {
+                voucher.body.session_id[0] ^= 0x01;
+                receipt_submit_body(&relay_receipt, &voucher)
+            }
+            ReceiptTamper::ReceiptQuoteId => {
+                relay_receipt.quote_id[0] ^= 0x01;
+                receipt_submit_body_with_lease_id(&relay_receipt, &voucher, hex::encode(quote_id))
+            }
+            ReceiptTamper::VoucherQuoteId => {
+                voucher.body.quote_id[0] ^= 0x01;
+                receipt_submit_body(&relay_receipt, &voucher)
+            }
+            ReceiptTamper::VoucherRelayId => {
+                voucher.body.relay_id[0] ^= 0x01;
+                receipt_submit_body(&relay_receipt, &voucher)
+            }
+            ReceiptTamper::MalformedReceiptHex => {
+                norito::json::to_vec(&VpnReceiptSubmitRequestDto {
+                    relay_receipt_hex: "not-hex".to_owned(),
+                    client_voucher_hex: hex::encode(voucher.encode()),
+                    lease_id_hex: String::new(),
+                })
+                .expect("receipt request")
+            }
+            ReceiptTamper::MalformedVoucherHex => {
+                norito::json::to_vec(&VpnReceiptSubmitRequestDto {
+                    relay_receipt_hex: hex::encode(relay_receipt.encode()),
+                    client_voucher_hex: "not-hex".to_owned(),
+                    lease_id_hex: String::new(),
+                })
+                .expect("receipt request")
+            }
+            ReceiptTamper::VoucherTrailingNoritoBytes => {
+                let mut encoded_voucher = voucher.encode();
+                encoded_voucher.push(0);
+                norito::json::to_vec(&VpnReceiptSubmitRequestDto {
+                    relay_receipt_hex: hex::encode(relay_receipt.encode()),
+                    client_voucher_hex: hex::encode(encoded_voucher),
+                    lease_id_hex: String::new(),
+                })
+                .expect("receipt request")
+            }
+            ReceiptTamper::LeaseIdWrongLength => {
+                receipt_submit_body_with_lease_id(&relay_receipt, &voucher, "aa".to_owned())
+            }
+            ReceiptTamper::LeaseIdNonHex => {
+                receipt_submit_body_with_lease_id(&relay_receipt, &voucher, "not-hex".to_owned())
+            }
+            ReceiptTamper::UnknownReceiptLease => {
+                relay_receipt.quote_id[0] ^= 0x01;
+                receipt_submit_body(&relay_receipt, &voucher)
+            }
+        };
+
+        submit_receipt_body_expect_error(
+            app,
+            &operator,
+            &operator_keys,
+            body,
+            tamper.expected_error(),
+            tamper.failure_context(),
         )
+        .await;
     }
 
     async fn submit_receipt_expect_error(
@@ -2131,7 +2431,15 @@ mod tests {
         expected: &str,
     ) {
         let body = receipt_submit_body(relay_receipt, voucher);
-        submit_receipt_body_expect_error(app, operator, operator_keys, body, expected).await;
+        submit_receipt_body_expect_error(
+            app,
+            operator,
+            operator_keys,
+            body,
+            expected,
+            "adversarial receipt must fail",
+        )
+        .await;
     }
 
     async fn submit_receipt_body_expect_error(
@@ -2140,19 +2448,28 @@ mod tests {
         operator_keys: &KeyPair,
         body: Vec<u8>,
         expected: &str,
+        failure_context: &str,
     ) {
-        let method = Method::POST;
-        let uri: Uri = "/v1/vpn/receipts".parse().expect("receipts uri");
-        let headers = signed_app_headers(operator, operator_keys, &method, &uri, body.as_ref());
-
-        let error = handle_submit_vpn_receipt(app, &method, &uri, &headers, body.as_ref())
+        let error = submit_receipt_request(app, operator, operator_keys, body.as_ref())
             .await
-            .expect_err("adversarial receipt must fail");
+            .expect_err(failure_context);
 
         assert!(
             format!("{error:?}").contains(expected),
             "expected `{expected}` in {error:?}"
         );
+    }
+
+    async fn submit_receipt_request(
+        app: SharedAppState,
+        operator: &AccountId,
+        operator_keys: &KeyPair,
+        body: &[u8],
+    ) -> Result<Response, Error> {
+        let method = Method::POST;
+        let uri: Uri = "/v1/vpn/receipts".parse().expect("receipts uri");
+        let headers = signed_app_headers(operator, operator_keys, &method, &uri, body);
+        handle_submit_vpn_receipt(app, &method, &uri, &headers, body).await
     }
 
     async fn read_json<T>(response: axum::response::Response) -> T
@@ -2299,8 +2616,14 @@ mod tests {
     #[tokio::test]
     async fn submit_vpn_receipt_canonicalizes_explicit_lease_id() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
+        let ReceiptScenario {
+            app,
+            user,
+            operator,
+            operator_keys,
+            fixture,
+            ..
+        } = active_wsv_receipt_fixture().await;
         let canonical_lease_id = hex::encode(fixture.quote_id);
         let submitted_lease_id = format!("0X{}", canonical_lease_id.to_uppercase());
         let body = receipt_submit_body_with_lease_id(
@@ -2308,15 +2631,10 @@ mod tests {
             &fixture.voucher,
             submitted_lease_id.clone(),
         );
-        let method = Method::POST;
-        let uri: Uri = "/v1/vpn/receipts".parse().expect("receipts uri");
-        let headers = signed_app_headers(&operator, &operator_keys, &method, &uri, body.as_ref());
-
         let response =
-            handle_submit_vpn_receipt(app.clone(), &method, &uri, &headers, body.as_ref())
+            submit_receipt_request(app.clone(), &operator, &operator_keys, body.as_ref())
                 .await
-                .expect("uppercase explicit lease id should be accepted")
-                .into_response();
+                .expect("uppercase explicit lease id should be accepted");
         let receipt: VpnReceiptResponseDto = read_json(response).await;
 
         assert_eq!(receipt.lease_id_hex, canonical_lease_id);
@@ -2331,28 +2649,15 @@ mod tests {
     #[tokio::test]
     async fn create_vpn_session_canonicalizes_payment_hash() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let key_pair = checked_vpn_ed25519_keypair(0x8A);
-        let account = account_id_for(&key_pair);
-        let app = vpn_enabled_app_with_operator(world_with_account(&account), &account);
+        let (key_pair, account, app) = vpn_account_app(0x8A);
         let (quote, metering_keys) =
             create_quote_for_account(app.clone(), &account, &key_pair, "standard").await;
-        let method = Method::POST;
-        let uri: Uri = "/v1/vpn/sessions".parse().expect("session uri");
         let submitted_payment_hash = format!("0X{}", quote.quote_id.to_uppercase());
-        let body = norito::json::to_vec(&VpnSessionCreateRequestDto {
-            exit_class: quote.exit_class.clone(),
-            quote_id: quote.quote_id.clone(),
-            payment_tx_hash: submitted_payment_hash.clone(),
-            metering_public_key_hex: metering_public_key_hex(&metering_keys),
-        })
-        .expect("session body");
-        let headers = signed_app_headers(&account, &key_pair, &method, &uri, body.as_ref());
-
-        let response =
-            handle_create_vpn_session(app.clone(), &method, &uri, &headers, body.as_ref())
-                .await
-                .expect("uppercase payment hash should be accepted")
-                .into_response();
+        let mut request = session_request_for_quote(&quote, &metering_keys);
+        request.payment_tx_hash = submitted_payment_hash.clone();
+        let response = create_session_request(app.clone(), &account, &key_pair, request)
+            .await
+            .expect("uppercase payment hash should be accepted");
         let session: VpnSessionResponseDto = read_json(response).await;
 
         assert_eq!(session.payment_tx_hash, quote.quote_id);
@@ -2484,9 +2789,7 @@ mod tests {
     #[tokio::test]
     async fn create_vpn_quote_rejects_non_hex_metering_key() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let key_pair = checked_vpn_ed25519_keypair(0x5D);
-        let account = account_id_for(&key_pair);
-        let app = vpn_enabled_app_with_operator(world_with_account(&account), &account);
+        let (key_pair, account, app) = vpn_account_app(0x5D);
         let method = Method::POST;
         let uri: Uri = "/v1/vpn/quotes".parse().expect("quote uri");
         let body = norito::json::to_vec(&VpnQuoteCreateRequestDto {
@@ -2516,18 +2819,8 @@ mod tests {
         );
         let (quote, metering_keys) =
             create_quote_for_account(app.clone(), &user, &user_keys, "standard").await;
-        let method = Method::POST;
-        let uri: Uri = "/v1/vpn/sessions".parse().expect("session uri");
-        let body = norito::json::to_vec(&VpnSessionCreateRequestDto {
-            exit_class: quote.exit_class.clone(),
-            quote_id: quote.quote_id.clone(),
-            payment_tx_hash: quote.quote_id.clone(),
-            metering_public_key_hex: metering_public_key_hex(&metering_keys),
-        })
-        .expect("session body");
-        let headers = signed_app_headers(&other, &other_keys, &method, &uri, body.as_ref());
-
-        let error = handle_create_vpn_session(app, &method, &uri, &headers, body.as_ref())
+        let request = session_request_for_quote(&quote, &metering_keys);
+        let error = create_session_request(app, &other, &other_keys, request)
             .await
             .expect_err("wrong account must not consume quote");
 
@@ -2537,23 +2830,12 @@ mod tests {
     #[tokio::test]
     async fn create_vpn_session_rejects_exit_class_mismatch() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let key_pair = checked_vpn_ed25519_keypair(0x61);
-        let account = account_id_for(&key_pair);
-        let app = vpn_enabled_app_with_operator(world_with_account(&account), &account);
+        let (key_pair, account, app) = vpn_account_app(0x61);
         let (quote, metering_keys) =
             create_quote_for_account(app.clone(), &account, &key_pair, "low-latency").await;
-        let method = Method::POST;
-        let uri: Uri = "/v1/vpn/sessions".parse().expect("session uri");
-        let body = norito::json::to_vec(&VpnSessionCreateRequestDto {
-            exit_class: "standard".to_owned(),
-            quote_id: quote.quote_id.clone(),
-            payment_tx_hash: quote.quote_id.clone(),
-            metering_public_key_hex: metering_public_key_hex(&metering_keys),
-        })
-        .expect("session body");
-        let headers = signed_app_headers(&account, &key_pair, &method, &uri, body.as_ref());
-
-        let error = handle_create_vpn_session(app, &method, &uri, &headers, body.as_ref())
+        let mut request = session_request_for_quote(&quote, &metering_keys);
+        request.exit_class = "standard".to_owned();
+        let error = create_session_request(app, &account, &key_pair, request)
             .await
             .expect_err("exit class mismatch must fail");
 
@@ -2563,24 +2845,12 @@ mod tests {
     #[tokio::test]
     async fn create_vpn_session_rejects_metering_key_mismatch() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let key_pair = checked_vpn_ed25519_keypair(0x62);
-        let account = account_id_for(&key_pair);
-        let app = vpn_enabled_app_with_operator(world_with_account(&account), &account);
+        let (key_pair, account, app) = vpn_account_app(0x62);
         let (quote, _metering_keys) =
             create_quote_for_account(app.clone(), &account, &key_pair, "standard").await;
         let wrong_metering_keys = checked_vpn_ed25519_keypair(0x63);
-        let method = Method::POST;
-        let uri: Uri = "/v1/vpn/sessions".parse().expect("session uri");
-        let body = norito::json::to_vec(&VpnSessionCreateRequestDto {
-            exit_class: quote.exit_class.clone(),
-            quote_id: quote.quote_id.clone(),
-            payment_tx_hash: quote.quote_id.clone(),
-            metering_public_key_hex: metering_public_key_hex(&wrong_metering_keys),
-        })
-        .expect("session body");
-        let headers = signed_app_headers(&account, &key_pair, &method, &uri, body.as_ref());
-
-        let error = handle_create_vpn_session(app, &method, &uri, &headers, body.as_ref())
+        let request = session_request_for_quote(&quote, &wrong_metering_keys);
+        let error = create_session_request(app, &account, &key_pair, request)
             .await
             .expect_err("metering key mismatch must fail");
 
@@ -2590,23 +2860,12 @@ mod tests {
     #[tokio::test]
     async fn create_vpn_session_rejects_empty_payment_hash() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let key_pair = checked_vpn_ed25519_keypair(0x64);
-        let account = account_id_for(&key_pair);
-        let app = vpn_enabled_app_with_operator(world_with_account(&account), &account);
+        let (key_pair, account, app) = vpn_account_app(0x64);
         let (quote, metering_keys) =
             create_quote_for_account(app.clone(), &account, &key_pair, "standard").await;
-        let method = Method::POST;
-        let uri: Uri = "/v1/vpn/sessions".parse().expect("session uri");
-        let body = norito::json::to_vec(&VpnSessionCreateRequestDto {
-            exit_class: quote.exit_class.clone(),
-            quote_id: quote.quote_id.clone(),
-            payment_tx_hash: String::new(),
-            metering_public_key_hex: metering_public_key_hex(&metering_keys),
-        })
-        .expect("session body");
-        let headers = signed_app_headers(&account, &key_pair, &method, &uri, body.as_ref());
-
-        let error = handle_create_vpn_session(app, &method, &uri, &headers, body.as_ref())
+        let mut request = session_request_for_quote(&quote, &metering_keys);
+        request.payment_tx_hash = String::new();
+        let error = create_session_request(app, &account, &key_pair, request)
             .await
             .expect_err("empty payment hash must fail");
 
@@ -2616,9 +2875,7 @@ mod tests {
     #[tokio::test]
     async fn create_get_delete_and_list_vpn_session_roundtrip_for_signed_account() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let key_pair = checked_vpn_ed25519_keypair(0x65);
-        let account = account_id_for(&key_pair);
-        let app = vpn_enabled_app_with_operator(world_with_account(&account), &account);
+        let (key_pair, account, app) = vpn_account_app(0x65);
         let (quote, metering_keys) =
             create_quote_for_account(app.clone(), &account, &key_pair, "low-latency").await;
         assert_eq!(quote.lease_id_hex, quote.quote_id);
@@ -2658,59 +2915,24 @@ mod tests {
         assert_eq!(session.tunnel_addresses.len(), 2);
         assert_eq!(app.vpn_sessions.len(), 1);
 
-        let get_method = Method::GET;
-        let get_uri: Uri = format!("/v1/vpn/sessions/{}", session.session_id)
-            .parse()
-            .expect("get uri");
-        let get_headers = signed_app_headers(&account, &key_pair, &get_method, &get_uri, &[]);
-        let active = handle_get_vpn_session(
-            app.clone(),
-            &get_method,
-            &get_uri,
-            &get_headers,
-            &session.session_id,
-        )
-        .await
-        .expect("active")
-        .into_response();
+        let active = get_session_request(app.clone(), &account, &key_pair, &session.session_id)
+            .await
+            .expect("active");
         let active_body: VpnSessionResponseDto = read_json(active).await;
         assert_eq!(active_body.session_id, session.session_id);
         assert_eq!(active_body.connected_at_ms, session.connected_at_ms);
 
-        let delete_method = Method::DELETE;
-        let delete_uri: Uri = format!("/v1/vpn/sessions/{}", session.session_id)
-            .parse()
-            .expect("delete uri");
-        let delete_headers =
-            signed_app_headers(&account, &key_pair, &delete_method, &delete_uri, &[]);
-        let deleted = handle_delete_vpn_session(
-            app.clone(),
-            &delete_method,
-            &delete_uri,
-            &delete_headers,
-            &session.session_id,
-        )
-        .await
-        .expect("deleted")
-        .into_response();
+        let deleted = delete_session_request(app.clone(), &account, &key_pair, &session.session_id)
+            .await
+            .expect("deleted");
         let deleted_body: VpnReceiptResponseDto = read_json(deleted).await;
         assert_eq!(deleted_body.status, "disconnected");
         assert_eq!(deleted_body.receipt_source, "torii");
         assert_eq!(app.vpn_sessions.len(), 0);
 
-        let receipts_method = Method::GET;
-        let receipts_uri: Uri = "/v1/vpn/receipts".parse().expect("receipts uri");
-        let receipts_headers =
-            signed_app_headers(&account, &key_pair, &receipts_method, &receipts_uri, &[]);
-        let receipts = handle_list_vpn_receipts(
-            app.clone(),
-            &receipts_method,
-            &receipts_uri,
-            &receipts_headers,
-        )
-        .await
-        .expect("receipts")
-        .into_response();
+        let receipts = list_receipts_request(app.clone(), &account, &key_pair)
+            .await
+            .expect("receipts");
         let receipts_body: VpnReceiptListResponseDto = read_json(receipts).await;
         assert_eq!(receipts_body.total, 1);
         assert_eq!(receipts_body.items[0].session_id, session.session_id);
@@ -2719,36 +2941,13 @@ mod tests {
     #[tokio::test]
     async fn get_vpn_session_reconstructs_active_record_from_wsv_after_cache_loss() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let key_pair = checked_vpn_ed25519_keypair(0x66);
-        let account = account_id_for(&key_pair);
-        let app = vpn_enabled_app_with_operator(world_with_account(&account), &account);
-        let (quote, metering_keys) =
-            create_quote_for_account(app.clone(), &account, &key_pair, "standard").await;
-        let session =
-            create_session_for_quote(app.clone(), &account, &key_pair, &quote, &metering_keys)
-                .await;
-        let active_record = app
-            .vpn_sessions
-            .get(&session.session_id)
-            .expect("active session")
-            .clone();
-        app.state
-            .insert_vpn_lease_for_testing(lease_record_from_session_record(
-                &active_record,
-                VpnLeaseStatusV1::Active,
-                None,
-            ));
+        let (app, key_pair, account, session, active_record) = active_session_fixture(0x66).await;
+        insert_active_lease(&app, &active_record);
         app.vpn_sessions.clear();
 
-        let method = Method::GET;
-        let uri: Uri = format!("/v1/vpn/sessions/{}", session.session_id)
-            .parse()
-            .expect("get uri");
-        let headers = signed_app_headers(&account, &key_pair, &method, &uri, &[]);
-        let response = handle_get_vpn_session(app, &method, &uri, &headers, &session.session_id)
+        let response = get_session_request(app, &account, &key_pair, &session.session_id)
             .await
-            .expect("wsv session")
-            .into_response();
+            .expect("wsv session");
         assert_eq!(response.status(), StatusCode::OK);
         let body: VpnSessionResponseDto = read_json(response).await;
 
@@ -2761,34 +2960,16 @@ mod tests {
     #[tokio::test]
     async fn get_vpn_session_does_not_reconstruct_expired_wsv_lease() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let key_pair = checked_vpn_ed25519_keypair(0x67);
-        let account = account_id_for(&key_pair);
-        let app = vpn_enabled_app_with_operator(world_with_account(&account), &account);
-        let (quote, metering_keys) =
-            create_quote_for_account(app.clone(), &account, &key_pair, "standard").await;
-        let session =
-            create_session_for_quote(app.clone(), &account, &key_pair, &quote, &metering_keys)
-                .await;
-        let active_record = app
-            .vpn_sessions
-            .get(&session.session_id)
-            .expect("active session")
-            .clone();
+        let (app, key_pair, account, session, active_record) = active_session_fixture(0x67).await;
         let mut lease_record =
             lease_record_from_session_record(&active_record, VpnLeaseStatusV1::Active, None);
         lease_record.expires_at_ms = now_ms().saturating_sub(1);
         app.state.insert_vpn_lease_for_testing(lease_record);
         app.vpn_sessions.clear();
 
-        let method = Method::GET;
-        let uri: Uri = format!("/v1/vpn/sessions/{}", session.session_id)
-            .parse()
-            .expect("get uri");
-        let headers = signed_app_headers(&account, &key_pair, &method, &uri, &[]);
-        let response = handle_get_vpn_session(app, &method, &uri, &headers, &session.session_id)
+        let response = get_session_request(app, &account, &key_pair, &session.session_id)
             .await
-            .expect("expired wsv session")
-            .into_response();
+            .expect("expired wsv session");
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
@@ -2796,19 +2977,7 @@ mod tests {
     #[tokio::test]
     async fn get_vpn_session_does_not_reconstruct_non_active_wsv_lease() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let key_pair = checked_vpn_ed25519_keypair(0x68);
-        let account = account_id_for(&key_pair);
-        let app = vpn_enabled_app_with_operator(world_with_account(&account), &account);
-        let (quote, metering_keys) =
-            create_quote_for_account(app.clone(), &account, &key_pair, "standard").await;
-        let session =
-            create_session_for_quote(app.clone(), &account, &key_pair, &quote, &metering_keys)
-                .await;
-        let active_record = app
-            .vpn_sessions
-            .get(&session.session_id)
-            .expect("active session")
-            .clone();
+        let (app, key_pair, account, session, active_record) = active_session_fixture(0x68).await;
         app.state
             .insert_vpn_lease_for_testing(lease_record_from_session_record(
                 &active_record,
@@ -2817,15 +2986,9 @@ mod tests {
             ));
         app.vpn_sessions.clear();
 
-        let method = Method::GET;
-        let uri: Uri = format!("/v1/vpn/sessions/{}", session.session_id)
-            .parse()
-            .expect("get uri");
-        let headers = signed_app_headers(&account, &key_pair, &method, &uri, &[]);
-        let response = handle_get_vpn_session(app, &method, &uri, &headers, &session.session_id)
+        let response = get_session_request(app, &account, &key_pair, &session.session_id)
             .await
-            .expect("settled wsv session")
-            .into_response();
+            .expect("settled wsv session");
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
@@ -2851,20 +3014,10 @@ mod tests {
             .get(&session.session_id)
             .expect("active session")
             .clone();
-        app.state
-            .insert_vpn_lease_for_testing(lease_record_from_session_record(
-                &active_record,
-                VpnLeaseStatusV1::Active,
-                None,
-            ));
+        insert_active_lease(&app, &active_record);
         app.vpn_sessions.clear();
 
-        let method = Method::GET;
-        let uri: Uri = format!("/v1/vpn/sessions/{}", session.session_id)
-            .parse()
-            .expect("get uri");
-        let headers = signed_app_headers(&intruder, &intruder_keys, &method, &uri, &[]);
-        let error = handle_get_vpn_session(app, &method, &uri, &headers, &session.session_id)
+        let error = get_session_request(app, &intruder, &intruder_keys, &session.session_id)
             .await
             .expect_err("wrong account must fail");
 
@@ -2874,9 +3027,7 @@ mod tests {
     #[tokio::test]
     async fn vpn_quote_create_rejects_replayed_nonce() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let key_pair = checked_vpn_ed25519_keypair(0x6B);
-        let account = account_id_for(&key_pair);
-        let app = vpn_enabled_app_with_operator(world_with_account(&account), &account);
+        let (key_pair, account, app) = vpn_account_app(0x6B);
         let method = Method::POST;
         let uri: Uri = "/v1/vpn/quotes".parse().expect("uri");
         let body = norito::json::to_vec(&VpnQuoteCreateRequestDto {
@@ -2915,34 +3066,19 @@ mod tests {
             create_session_for_quote(app.clone(), &owner, &owner_keys, &quote, &metering_keys)
                 .await;
 
-        let delete_method = Method::DELETE;
-        let delete_uri: Uri = format!("/v1/vpn/sessions/{}", session.session_id)
-            .parse()
-            .expect("delete uri");
-        let delete_headers =
-            signed_app_headers(&intruder, &intruder_keys, &delete_method, &delete_uri, &[]);
-
-        let error = match handle_delete_vpn_session(
-            app,
-            &delete_method,
-            &delete_uri,
-            &delete_headers,
-            &session.session_id,
-        )
-        .await
-        {
-            Ok(_) => panic!("wrong account should fail"),
-            Err(error) => error,
-        };
+        let error =
+            match delete_session_request(app, &intruder, &intruder_keys, &session.session_id).await
+            {
+                Ok(_) => panic!("wrong account should fail"),
+                Err(error) => error,
+            };
         assert!(format!("{error:?}").contains("different account"));
     }
 
     #[tokio::test]
     async fn recreating_session_moves_previous_session_into_receipts() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let key_pair = checked_vpn_ed25519_keypair(0x6F);
-        let account = account_id_for(&key_pair);
-        let app = vpn_enabled_app_with_operator(world_with_account(&account), &account);
+        let (key_pair, account, app) = vpn_account_app(0x6F);
 
         let (first_quote, first_metering_keys) =
             create_quote_for_account(app.clone(), &account, &key_pair, "standard").await;
@@ -2966,19 +3102,9 @@ mod tests {
         )
         .await;
 
-        let receipts_method = Method::GET;
-        let receipts_uri: Uri = "/v1/vpn/receipts".parse().expect("receipts uri");
-        let receipts_headers =
-            signed_app_headers(&account, &key_pair, &receipts_method, &receipts_uri, &[]);
-        let receipts = handle_list_vpn_receipts(
-            app.clone(),
-            &receipts_method,
-            &receipts_uri,
-            &receipts_headers,
-        )
-        .await
-        .expect("receipts")
-        .into_response();
+        let receipts = list_receipts_request(app.clone(), &account, &key_pair)
+            .await
+            .expect("receipts");
         let receipts_body: VpnReceiptListResponseDto = read_json(receipts).await;
         assert_eq!(receipts_body.total, 1);
         assert_eq!(receipts_body.items[0].status, "replaced");
@@ -2988,9 +3114,7 @@ mod tests {
     #[tokio::test]
     async fn list_vpn_receipts_reconstructs_settled_records_from_wsv() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let key_pair = checked_vpn_ed25519_keypair(0x70);
-        let account = account_id_for(&key_pair);
-        let app = vpn_enabled_app_with_operator(world_with_account(&account), &account);
+        let (key_pair, account, app) = vpn_account_app(0x70);
         let record = sample_session_record(&account);
         let relay_receipt = VpnSessionReceiptV1 {
             session_id: relay_session_id_from_session_id(&record.session_id),
@@ -3017,13 +3141,9 @@ mod tests {
                 Some(relay_receipt),
             ));
 
-        let method = Method::GET;
-        let uri: Uri = "/v1/vpn/receipts".parse().expect("receipts uri");
-        let headers = signed_app_headers(&account, &key_pair, &method, &uri, &[]);
-        let response = handle_list_vpn_receipts(app, &method, &uri, &headers)
+        let response = list_receipts_request(app, &account, &key_pair)
             .await
-            .expect("receipts")
-            .into_response();
+            .expect("receipts");
         let body: VpnReceiptListResponseDto = read_json(response).await;
 
         assert_eq!(body.total, 1);
@@ -3074,22 +3194,10 @@ mod tests {
             first_session.tunnel_addresses,
             second_session.tunnel_addresses
         );
-        let delete_method = Method::DELETE;
-        let delete_uri: Uri = format!("/v1/vpn/sessions/{}", first_session.session_id)
-            .parse()
-            .expect("delete uri");
-        let delete_headers = signed_app_headers(
+        delete_session_request(
+            app.clone(),
             &first_account,
             &first_keys,
-            &delete_method,
-            &delete_uri,
-            &[],
-        );
-        handle_delete_vpn_session(
-            app.clone(),
-            &delete_method,
-            &delete_uri,
-            &delete_headers,
             &first_session.session_id,
         )
         .await
@@ -3116,24 +3224,14 @@ mod tests {
     #[tokio::test]
     async fn submit_vpn_receipt_allows_expired_session_within_wsv_grace() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let user_keys = checked_vpn_ed25519_keypair(0x74);
-        let operator_keys = checked_vpn_ed25519_keypair(0x75);
-        let user = account_id_for(&user_keys);
-        let operator = account_id_for(&operator_keys);
-        let app = vpn_enabled_app_with_operator(
-            world_with_accounts(&[user.clone(), operator.clone()]),
-            &operator,
-        );
-        let (quote, metering_keys) =
-            create_quote_for_account(app.clone(), &user, &user_keys, "standard").await;
-        let session =
-            create_session_for_quote(app.clone(), &user, &user_keys, &quote, &metering_keys).await;
-        let active_record = app
-            .vpn_sessions
-            .get(&session.session_id)
-            .expect("active session")
-            .clone();
-        let fixture = receipt_fixture_for_session(&session, &active_record, &user, &metering_keys);
+        let ReceiptScenario {
+            app,
+            operator,
+            operator_keys,
+            fixture,
+            active_record,
+            ..
+        } = receipt_fixture_with_seeds(0x74, 0x75).await;
         let mut lease_record =
             lease_record_from_session_record(&active_record, VpnLeaseStatusV1::Active, None);
         lease_record.expires_at_ms = now_ms().saturating_sub(1_000);
@@ -3141,20 +3239,14 @@ mod tests {
         app.state.insert_vpn_lease_for_testing(lease_record);
         app.vpn_sessions.clear();
 
-        let method = Method::POST;
-        let uri: Uri = "/v1/vpn/receipts".parse().expect("receipts uri");
-        let headers = signed_app_headers(
+        let response = submit_receipt_request(
+            app.clone(),
             &operator,
             &operator_keys,
-            &method,
-            &uri,
             fixture.body.as_ref(),
-        );
-        let response =
-            handle_submit_vpn_receipt(app.clone(), &method, &uri, &headers, fixture.body.as_ref())
-                .await
-                .expect("settled within grace")
-                .into_response();
+        )
+        .await
+        .expect("settled within grace");
 
         assert_eq!(response.status(), StatusCode::CREATED);
         let settled: VpnReceiptResponseDto = read_json(response).await;
@@ -3166,24 +3258,14 @@ mod tests {
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_after_wsv_grace() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let user_keys = checked_vpn_ed25519_keypair(0x76);
-        let operator_keys = checked_vpn_ed25519_keypair(0x77);
-        let user = account_id_for(&user_keys);
-        let operator = account_id_for(&operator_keys);
-        let app = vpn_enabled_app_with_operator(
-            world_with_accounts(&[user.clone(), operator.clone()]),
-            &operator,
-        );
-        let (quote, metering_keys) =
-            create_quote_for_account(app.clone(), &user, &user_keys, "standard").await;
-        let session =
-            create_session_for_quote(app.clone(), &user, &user_keys, &quote, &metering_keys).await;
-        let active_record = app
-            .vpn_sessions
-            .get(&session.session_id)
-            .expect("active session")
-            .clone();
-        let fixture = receipt_fixture_for_session(&session, &active_record, &user, &metering_keys);
+        let ReceiptScenario {
+            app,
+            operator,
+            operator_keys,
+            fixture,
+            active_record,
+            ..
+        } = receipt_fixture_with_seeds(0x76, 0x77).await;
         let mut lease_record =
             lease_record_from_session_record(&active_record, VpnLeaseStatusV1::Active, None);
         lease_record.expires_at_ms = now_ms().saturating_sub(10_000);
@@ -3191,19 +3273,9 @@ mod tests {
         app.state.insert_vpn_lease_for_testing(lease_record);
         app.vpn_sessions.clear();
 
-        let method = Method::POST;
-        let uri: Uri = "/v1/vpn/receipts".parse().expect("receipts uri");
-        let headers = signed_app_headers(
-            &operator,
-            &operator_keys,
-            &method,
-            &uri,
-            fixture.body.as_ref(),
-        );
-        let error =
-            handle_submit_vpn_receipt(app.clone(), &method, &uri, &headers, fixture.body.as_ref())
-                .await
-                .expect_err("settlement after grace must fail");
+        let error = submit_receipt_request(app, &operator, &operator_keys, fixture.body.as_ref())
+            .await
+            .expect_err("settlement after grace must fail");
 
         assert!(format!("{error:?}").contains("grace window expired"));
     }
@@ -3211,13 +3283,14 @@ mod tests {
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_non_operator_signature_after_cache_loss() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, user, user_keys, _operator, _operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let method = Method::POST;
-        let uri: Uri = "/v1/vpn/receipts".parse().expect("receipts uri");
-        let headers = signed_app_headers(&user, &user_keys, &method, &uri, fixture.body.as_ref());
-
-        let error = handle_submit_vpn_receipt(app, &method, &uri, &headers, fixture.body.as_ref())
+        let ReceiptScenario {
+            app,
+            user,
+            user_keys,
+            fixture,
+            ..
+        } = active_wsv_receipt_fixture().await;
+        let error = submit_receipt_request(app, &user, &user_keys, fixture.body.as_ref())
             .await
             .expect_err("non-operator receipt signer must fail");
 
@@ -3227,8 +3300,13 @@ mod tests {
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_exact_signed_request_replay() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
+        let ReceiptScenario {
+            app,
+            operator,
+            operator_keys,
+            fixture,
+            ..
+        } = active_wsv_receipt_fixture().await;
         let method = Method::POST;
         let uri: Uri = "/v1/vpn/receipts".parse().expect("receipts uri");
         let headers = signed_app_headers(
@@ -3277,12 +3355,7 @@ mod tests {
             .expect("active session")
             .clone();
         let fixture = receipt_fixture_for_session(&session, &active_record, &user, &metering_keys);
-        app.state
-            .insert_vpn_lease_for_testing(lease_record_from_session_record(
-                &active_record,
-                VpnLeaseStatusV1::Active,
-                None,
-            ));
+        insert_active_lease(&app, &active_record);
 
         let (other_quote, other_metering_keys) =
             create_quote_for_account(app.clone(), &other_user, &other_user_keys, "standard").await;
@@ -3299,12 +3372,7 @@ mod tests {
             .get(&other_session.session_id)
             .expect("other active session")
             .clone();
-        app.state
-            .insert_vpn_lease_for_testing(lease_record_from_session_record(
-                &other_record,
-                VpnLeaseStatusV1::Active,
-                None,
-            ));
+        insert_active_lease(&app, &other_record);
         app.vpn_sessions.clear();
 
         let body = receipt_submit_body_with_lease_id(
@@ -3312,11 +3380,7 @@ mod tests {
             &fixture.voucher,
             other_session.quote_id.clone(),
         );
-        let method = Method::POST;
-        let uri: Uri = "/v1/vpn/receipts".parse().expect("receipts uri");
-        let headers = signed_app_headers(&operator, &operator_keys, &method, &uri, body.as_ref());
-
-        let error = handle_submit_vpn_receipt(app.clone(), &method, &uri, &headers, body.as_ref())
+        let error = submit_receipt_request(app.clone(), &operator, &operator_keys, body.as_ref())
             .await
             .expect_err("explicit mismatched lease id must fail");
 
@@ -3327,446 +3391,145 @@ mod tests {
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_wrong_metering_key_after_cache_loss() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let wrong_metering_keys = checked_vpn_ed25519_keypair(0x7B);
-        let voucher =
-            VpnUsageVoucherV1::try_sign(fixture.voucher.body, wrong_metering_keys.private_key())
-                .expect("checked wrong-metering-key voucher");
-        let mut relay_receipt = fixture.relay_receipt;
-        relay_receipt.client_voucher_hash = voucher.hash();
-        let body = receipt_submit_body(&relay_receipt, &voucher);
-        let method = Method::POST;
-        let uri: Uri = "/v1/vpn/receipts".parse().expect("receipts uri");
-        let headers = signed_app_headers(&operator, &operator_keys, &method, &uri, body.as_ref());
-
-        let error = handle_submit_vpn_receipt(app, &method, &uri, &headers, body.as_ref())
-            .await
-            .expect_err("wrong metering key must fail");
-
-        assert!(format!("{error:?}").contains("public key does not match"));
+        assert_receipt_tamper_rejected(ReceiptTamper::WrongMeteringKey).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_relay_earned_fee_inflation_after_cache_loss() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let mut relay_receipt = fixture.relay_receipt;
-        relay_receipt.earned_fee = fixture
-            .earned_fee
-            .checked_add(&Quantity::one())
-            .expect("tampered earned fee remains representable");
-        let body = receipt_submit_body(&relay_receipt, &fixture.voucher);
-        let method = Method::POST;
-        let uri: Uri = "/v1/vpn/receipts".parse().expect("receipts uri");
-        let headers = signed_app_headers(&operator, &operator_keys, &method, &uri, body.as_ref());
-
-        let error = handle_submit_vpn_receipt(app, &method, &uri, &headers, body.as_ref())
-            .await
-            .expect_err("inflated earned fee must fail");
-
-        assert!(format!("{error:?}").contains("earned fee does not match"));
+        assert_receipt_tamper_rejected(ReceiptTamper::InflatedEarnedFee).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_voucher_hash_substitution_after_cache_loss() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let mut voucher = fixture.voucher.clone();
-        voucher.body.sequence = voucher.body.sequence.saturating_add(1);
-        voucher = VpnUsageVoucherV1::try_sign(voucher.body, metering_keys.private_key())
-            .expect("checked changed voucher");
-        let body = receipt_submit_body(&fixture.relay_receipt, &voucher);
-        let method = Method::POST;
-        let uri: Uri = "/v1/vpn/receipts".parse().expect("receipts uri");
-        let headers = signed_app_headers(&operator, &operator_keys, &method, &uri, body.as_ref());
-
-        let error = handle_submit_vpn_receipt(app, &method, &uri, &headers, body.as_ref())
-            .await
-            .expect_err("voucher substitution must fail");
-
-        assert!(format!("{error:?}").contains("does not commit"));
+        assert_receipt_tamper_rejected(ReceiptTamper::VoucherHashSubstitution).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_payment_hash_substitution_after_cache_loss() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let mut relay_receipt = fixture.relay_receipt;
-        relay_receipt.payment_tx_hash[0] ^= 0x01;
-
-        submit_receipt_expect_error(
-            app,
-            &operator,
-            &operator_keys,
-            &relay_receipt,
-            &fixture.voucher,
-            "payment hash does not match",
-        )
-        .await;
+        assert_receipt_tamper_rejected(ReceiptTamper::PaymentHash).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_account_hash_substitution_after_cache_loss() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let mut relay_receipt = fixture.relay_receipt;
-        relay_receipt.account_hash[0] ^= 0x01;
-
-        submit_receipt_expect_error(
-            app,
-            &operator,
-            &operator_keys,
-            &relay_receipt,
-            &fixture.voucher,
-            "account hash does not match",
-        )
-        .await;
+        assert_receipt_tamper_rejected(ReceiptTamper::AccountHash).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_relay_id_substitution_after_cache_loss() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let mut relay_receipt = fixture.relay_receipt;
-        relay_receipt.relay_id[0] ^= 0x01;
-
-        submit_receipt_expect_error(
-            app,
-            &operator,
-            &operator_keys,
-            &relay_receipt,
-            &fixture.voucher,
-            "relay id does not match",
-        )
-        .await;
+        assert_receipt_tamper_rejected(ReceiptTamper::RelayId).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_byte_counter_mismatch_after_cache_loss() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let mut relay_receipt = fixture.relay_receipt;
-        relay_receipt.ingress_bytes = relay_receipt.ingress_bytes.saturating_add(1);
-
-        submit_receipt_expect_error(
-            app,
-            &operator,
-            &operator_keys,
-            &relay_receipt,
-            &fixture.voucher,
-            "byte counters do not match",
-        )
-        .await;
+        assert_receipt_tamper_rejected(ReceiptTamper::ByteCounter).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_uptime_below_voucher_active_time_after_cache_loss() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let mut relay_receipt = fixture.relay_receipt;
-        relay_receipt.uptime_secs = 0;
-
-        submit_receipt_expect_error(
-            app,
-            &operator,
-            &operator_keys,
-            &relay_receipt,
-            &fixture.voucher,
-            "uptime is below",
-        )
-        .await;
+        assert_receipt_tamper_rejected(ReceiptTamper::Uptime).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_end_before_start_after_cache_loss() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let mut relay_receipt = fixture.relay_receipt;
-        relay_receipt.started_at_ms = 10_000;
-        relay_receipt.ended_at_ms = 9_999;
-
-        submit_receipt_expect_error(
-            app,
-            &operator,
-            &operator_keys,
-            &relay_receipt,
-            &fixture.voucher,
-            "end timestamp precedes",
-        )
-        .await;
+        assert_receipt_tamper_rejected(ReceiptTamper::EndBeforeStart).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_voucher_signature_tamper_after_cache_loss() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let mut voucher = fixture.voucher.clone();
-        voucher.body.issued_at_ms = voucher.body.issued_at_ms.saturating_add(1);
-        let mut relay_receipt = fixture.relay_receipt;
-        relay_receipt.client_voucher_hash = voucher.hash();
-
-        submit_receipt_expect_error(
-            app,
-            &operator,
-            &operator_keys,
-            &relay_receipt,
-            &voucher,
-            "signature failed",
-        )
-        .await;
+        assert_receipt_tamper_rejected(ReceiptTamper::VoucherSignature).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_voucher_sequence_mismatch_after_cache_loss() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let mut relay_receipt = fixture.relay_receipt;
-        relay_receipt.highest_voucher_sequence =
-            relay_receipt.highest_voucher_sequence.saturating_add(1);
-
-        submit_receipt_expect_error(
-            app,
-            &operator,
-            &operator_keys,
-            &relay_receipt,
-            &fixture.voucher,
-            "voucher sequence does not match",
-        )
-        .await;
+        assert_receipt_tamper_rejected(ReceiptTamper::VoucherSequence).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_receipt_session_id_mismatch_after_cache_loss() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let mut relay_receipt = fixture.relay_receipt;
-        relay_receipt.session_id[0] ^= 0x01;
-
-        submit_receipt_expect_error(
-            app,
-            &operator,
-            &operator_keys,
-            &relay_receipt,
-            &fixture.voucher,
-            "session id does not match",
-        )
-        .await;
+        assert_receipt_tamper_rejected(ReceiptTamper::ReceiptSessionId).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_voucher_session_id_mismatch_after_cache_loss() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let mut voucher = fixture.voucher.clone();
-        voucher.body.session_id[0] ^= 0x01;
-
-        submit_receipt_expect_error(
-            app,
-            &operator,
-            &operator_keys,
-            &fixture.relay_receipt,
-            &voucher,
-            "session id does not match",
-        )
-        .await;
+        assert_receipt_tamper_rejected(ReceiptTamper::VoucherSessionId).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_receipt_quote_id_mismatch_after_cache_loss() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let mut relay_receipt = fixture.relay_receipt;
-        relay_receipt.quote_id[0] ^= 0x01;
-        let body = receipt_submit_body_with_lease_id(
-            &relay_receipt,
-            &fixture.voucher,
-            hex::encode(fixture.quote_id),
-        );
-
-        submit_receipt_body_expect_error(
-            app,
-            &operator,
-            &operator_keys,
-            body,
-            "quote id does not match",
-        )
-        .await;
+        assert_receipt_tamper_rejected(ReceiptTamper::ReceiptQuoteId).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_voucher_quote_id_mismatch_after_cache_loss() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let mut voucher = fixture.voucher.clone();
-        voucher.body.quote_id[0] ^= 0x01;
-
-        submit_receipt_expect_error(
-            app,
-            &operator,
-            &operator_keys,
-            &fixture.relay_receipt,
-            &voucher,
-            "quote id does not match",
-        )
-        .await;
+        assert_receipt_tamper_rejected(ReceiptTamper::VoucherQuoteId).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_voucher_relay_id_mismatch_after_cache_loss() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let mut voucher = fixture.voucher.clone();
-        voucher.body.relay_id[0] ^= 0x01;
-
-        submit_receipt_expect_error(
-            app,
-            &operator,
-            &operator_keys,
-            &fixture.relay_receipt,
-            &voucher,
-            "relay id does not match",
-        )
-        .await;
+        assert_receipt_tamper_rejected(ReceiptTamper::VoucherRelayId).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_malformed_relay_receipt_hex() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let body = norito::json::to_vec(&VpnReceiptSubmitRequestDto {
-            relay_receipt_hex: "not-hex".to_owned(),
-            client_voucher_hex: hex::encode(fixture.voucher.encode()),
-            lease_id_hex: String::new(),
-        })
-        .expect("receipt request");
-
-        submit_receipt_body_expect_error(app, &operator, &operator_keys, body, "relay_receipt_hex")
-            .await;
+        assert_receipt_tamper_rejected(ReceiptTamper::MalformedReceiptHex).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_malformed_client_voucher_hex() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let body = norito::json::to_vec(&VpnReceiptSubmitRequestDto {
-            relay_receipt_hex: hex::encode(fixture.relay_receipt.encode()),
-            client_voucher_hex: "not-hex".to_owned(),
-            lease_id_hex: String::new(),
-        })
-        .expect("receipt request");
-
-        submit_receipt_body_expect_error(
-            app,
-            &operator,
-            &operator_keys,
-            body,
-            "client_voucher_hex",
-        )
-        .await;
+        assert_receipt_tamper_rejected(ReceiptTamper::MalformedVoucherHex).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_client_voucher_trailing_norito_bytes() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let mut encoded_voucher = fixture.voucher.encode();
-        encoded_voucher.push(0);
-        let body = norito::json::to_vec(&VpnReceiptSubmitRequestDto {
-            relay_receipt_hex: hex::encode(fixture.relay_receipt.encode()),
-            client_voucher_hex: hex::encode(encoded_voucher),
-            lease_id_hex: String::new(),
-        })
-        .expect("receipt request");
-
-        submit_receipt_body_expect_error(
-            app,
-            &operator,
-            &operator_keys,
-            body,
-            "client_voucher_hex is not valid Norito",
-        )
-        .await;
+        assert_receipt_tamper_rejected(ReceiptTamper::VoucherTrailingNoritoBytes).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_explicit_lease_id_wrong_length() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let body = receipt_submit_body_with_lease_id(
-            &fixture.relay_receipt,
-            &fixture.voucher,
-            "aa".to_owned(),
-        );
-
-        submit_receipt_body_expect_error(
-            app,
-            &operator,
-            &operator_keys,
-            body,
-            "lease_id_hex must decode to 32 bytes",
-        )
-        .await;
+        assert_receipt_tamper_rejected(ReceiptTamper::LeaseIdWrongLength).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_explicit_lease_id_non_hex() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let body = receipt_submit_body_with_lease_id(
-            &fixture.relay_receipt,
-            &fixture.voucher,
-            "not-hex".to_owned(),
-        );
-
-        submit_receipt_body_expect_error(app, &operator, &operator_keys, body, "lease_id_hex")
-            .await;
+        assert_receipt_tamper_rejected(ReceiptTamper::LeaseIdNonHex).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_unknown_receipt_lease_id_after_cache_loss() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
-        let mut relay_receipt = fixture.relay_receipt;
-        relay_receipt.quote_id[0] ^= 0x01;
-
-        submit_receipt_expect_error(
-            app,
-            &operator,
-            &operator_keys,
-            &relay_receipt,
-            &fixture.voucher,
-            "does not match an on-chain native VPN lease",
-        )
-        .await;
+        assert_receipt_tamper_rejected(ReceiptTamper::UnknownReceiptLease).await;
     }
 
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_settled_lease_after_cache_loss() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
+        let ReceiptScenario {
+            app,
+            operator,
+            operator_keys,
+            fixture,
+            ..
+        } = active_wsv_receipt_fixture().await;
         let mut lease = lease_record_by_id(&app, &fixture.quote_id).expect("active lease");
         lease.status = VpnLeaseStatusV1::Settled;
         lease.settled_at_ms = Some(fixture.relay_receipt.ended_at_ms);
@@ -3795,8 +3558,13 @@ mod tests {
     #[tokio::test]
     async fn submit_vpn_receipt_rejects_refunded_lease_after_cache_loss() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let (app, _user, _user_keys, operator, operator_keys, _metering_keys, fixture) =
-            active_wsv_receipt_fixture().await;
+        let ReceiptScenario {
+            app,
+            operator,
+            operator_keys,
+            fixture,
+            ..
+        } = active_wsv_receipt_fixture().await;
         let mut lease = lease_record_by_id(&app, &fixture.quote_id).expect("active lease");
         lease.status = VpnLeaseStatusV1::Refunded;
         lease.refunded_at_ms = Some(now_ms());
@@ -3816,83 +3584,33 @@ mod tests {
     #[tokio::test]
     async fn submit_vpn_receipt_requires_operator_and_client_voucher() {
         let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
-        let user_keys = checked_vpn_ed25519_keypair(0x7D);
-        let operator_keys = checked_vpn_ed25519_keypair(0x7E);
-        let user = account_id_for(&user_keys);
-        let operator = account_id_for(&operator_keys);
-        let app = vpn_enabled_app_with_operator(
-            world_with_accounts(&[user.clone(), operator.clone()]),
-            &operator,
-        );
-        let (quote, metering_keys) =
-            create_quote_for_account(app.clone(), &user, &user_keys, "standard").await;
-        let session =
-            create_session_for_quote(app.clone(), &user, &user_keys, &quote, &metering_keys).await;
-        let active_record = app
-            .vpn_sessions
-            .get(&session.session_id)
-            .expect("active session")
-            .clone();
-        app.state
-            .insert_vpn_lease_for_testing(lease_record_from_session_record(
-                &active_record,
-                VpnLeaseStatusV1::Active,
-                None,
-            ));
-
-        let relay_session_id = relay_session_id_from_session_id(&session.session_id);
-        let quote_id = decode_hex_32(&session.quote_id, "quote").expect("quote id");
-        let relay_id = relay_id_from_endpoint(&session.relay_endpoint);
-        let voucher_body = VpnUsageVoucherBodyV1 {
-            session_id: relay_session_id,
-            quote_id,
-            relay_id,
-            sequence: 3,
-            ingress_bytes: 1_024,
-            egress_bytes: 2_048,
-            active_ms: 10_000,
-            issued_at_ms: now_ms(),
-        };
-        let voucher = VpnUsageVoucherV1::try_sign(voucher_body, metering_keys.private_key())
-            .expect("checked usage voucher fixture");
-        let earned_fee = {
-            let record = app
-                .vpn_sessions
-                .get(&session.session_id)
-                .expect("active session record");
-            session_earned_fee(&record, &voucher).expect("fixture tariff arithmetic")
-        };
-        let receipt = VpnSessionReceiptV1 {
-            session_id: relay_session_id,
-            quote_id,
-            payment_tx_hash: decode_hex_32(&session.payment_tx_hash, "payment").expect("payment"),
-            account_hash: account_hash(&user),
-            relay_id,
-            ingress_bytes: 1_024,
-            egress_bytes: 2_048,
-            cover_bytes: 128,
-            uptime_secs: 10,
-            started_at_ms: session.connected_at_ms,
-            ended_at_ms: now_ms(),
-            exit_class: VpnExitClassV1::Standard,
-            meter_hash: [0x44; 32],
-            earned_fee: earned_fee.clone(),
-            highest_voucher_sequence: voucher.body.sequence,
-            client_voucher_hash: voucher.hash(),
-        };
-        let body = norito::json::to_vec(&VpnReceiptSubmitRequestDto {
-            relay_receipt_hex: hex::encode(receipt.encode()),
-            client_voucher_hex: hex::encode(voucher.encode()),
-            lease_id_hex: String::new(),
-        })
-        .expect("receipt request");
+        let ReceiptScenario {
+            app,
+            operator,
+            operator_keys,
+            fixture,
+            active_record,
+            ..
+        } = receipt_fixture_with_seeds(0x7D, 0x7E).await;
+        insert_active_lease(&app, &active_record);
+        let expected_refunded_fee = lease_record_by_id(&app, &fixture.quote_id)
+            .expect("active session record")
+            .lease_fee
+            .checked_sub(&fixture.earned_fee)
+            .expect("fixture earned fee does not exceed lease fee");
         let method = Method::POST;
         let uri: Uri = "/v1/vpn/receipts".parse().expect("receipts uri");
-        let headers = signed_app_headers(&operator, &operator_keys, &method, &uri, body.as_ref());
+        let headers = signed_app_headers(
+            &operator,
+            &operator_keys,
+            &method,
+            &uri,
+            fixture.body.as_ref(),
+        );
         app.vpn_sessions.clear();
 
         let response =
-            handle_submit_vpn_receipt(app.clone(), &method, &uri, &headers, body.as_ref())
+            handle_submit_vpn_receipt(app.clone(), &method, &uri, &headers, fixture.body.as_ref())
                 .await
                 .expect("settled")
                 .into_response();
@@ -3900,15 +3618,9 @@ mod tests {
         let settled: VpnReceiptResponseDto = read_json(response).await;
         assert_eq!(settled.status, "settled");
         assert_eq!(settled.receipt_source, "relay");
-        assert_eq!(settled.earned_fee, earned_fee);
-        assert_eq!(
-            settled.refunded_fee,
-            session
-                .lease_fee
-                .checked_sub(&earned_fee)
-                .expect("fixture earned fee does not exceed lease fee")
-        );
-        assert_eq!(settled.lease_id_hex, session.quote_id);
+        assert_eq!(settled.earned_fee, fixture.earned_fee);
+        assert_eq!(settled.refunded_fee, expected_refunded_fee);
+        assert_eq!(settled.lease_id_hex, hex::encode(fixture.quote_id));
         assert_eq!(settled.tx_instructions.len(), 1);
         let settle_instruction = settled
             .settle_lease_instruction
@@ -3925,9 +3637,9 @@ mod tests {
             .as_any()
             .downcast_ref::<SettleVpnLease>()
             .expect("settle vpn lease instruction");
-        assert_eq!(settle.lease_id, quote_id);
-        assert_eq!(settle.relay_receipt, receipt);
-        assert_eq!(settle.client_voucher, voucher);
+        assert_eq!(settle.lease_id, fixture.quote_id);
+        assert_eq!(settle.relay_receipt, fixture.relay_receipt);
+        assert_eq!(settle.client_voucher, fixture.voucher);
         assert_eq!(app.vpn_sessions.len(), 0);
     }
 }

@@ -81,6 +81,17 @@ fn make_header() -> Vec<u8> {
     .encode()
 }
 
+fn test_block_header(height: u64) -> iroha_data_model::block::BlockHeader {
+    iroha_data_model::block::BlockHeader::new(
+        core::num::NonZeroU64::new(height).unwrap(),
+        None,
+        None,
+        None,
+        0,
+        0,
+    )
+}
+
 fn scall_program(syscall: u32) -> Vec<u8> {
     let mut code = Vec::new();
     code.extend_from_slice(
@@ -136,14 +147,7 @@ fn host_bridges_nft_mint_and_transfer() {
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();
     let state = State::new_for_testing(World::new(), kura, query_handle);
-    let header = iroha_data_model::block::BlockHeader::new(
-        core::num::NonZeroU64::new(1).unwrap(),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
+    let header = test_block_header(1);
     {
         let mut block = state.block(header);
         let mut tx = block.transaction();
@@ -195,14 +199,7 @@ fn host_bridges_nft_mint_and_transfer() {
     );
 
     // Apply queued NFT_TRANSFER_ASSET in a new block scope
-    let header_transfer = iroha_data_model::block::BlockHeader::new(
-        core::num::NonZeroU64::new(2).unwrap(),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
+    let header_transfer = test_block_header(2);
     {
         let mut block = state.block(header_transfer);
         let mut tx = block.transaction();
@@ -242,14 +239,7 @@ fn host_rejects_insufficient_asset_transfer() {
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();
     let state = State::new_for_testing(World::new(), kura, query_handle);
-    let header = iroha_data_model::block::BlockHeader::new(
-        core::num::NonZeroU64::new(1).unwrap(),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
+    let header = test_block_header(1);
     let mut block = state.block(header);
     let mut tx = block.transaction();
     let domain_id: DomainId = DomainId::try_new("wonder", "universal").unwrap();
@@ -302,14 +292,7 @@ fn host_rejects_insufficient_asset_transfer() {
         .unwrap_or_else(|err| panic!("run syscall 0x2C: {err:?}"));
 
     // Apply queued transfer: should be rejected due to insufficient funds
-    let header = iroha_data_model::block::BlockHeader::new(
-        core::num::NonZeroU64::new(2).unwrap(),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
+    let header = test_block_header(2);
     let mut block = state.block(header);
     let mut tx = block.transaction();
     let result = host.apply_queued(&mut tx, &from);
@@ -350,14 +333,7 @@ fn host_batches_transfer_v1_calls() {
     let kura = Kura::blank_kura_for_testing();
     let query = LiveQueryStore::start_test();
     let state = State::new_for_testing(world, kura, query);
-    let header = iroha_data_model::block::BlockHeader::new(
-        core::num::NonZeroU64::new(1).unwrap(),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
+    let header = test_block_header(1);
     let mut block = state.block(header);
     let mut tx = block.transaction();
     tx.tx_call_hash = Some(Hash::prehashed([0x55; Hash::LENGTH]));
@@ -477,14 +453,7 @@ fn host_rejects_nft_transfer_from_non_owner() {
         [nft],
     );
     let state = State::new_for_testing(world, kura, query_handle);
-    let header = iroha_data_model::block::BlockHeader::new(
-        core::num::NonZeroU64::new(1).unwrap(),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
+    let header = test_block_header(1);
     let mut block = state.block(header);
     let mut tx = block.transaction();
 
@@ -520,14 +489,7 @@ fn host_bridges_set_account_detail() {
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();
     let state = State::new_for_testing(World::new(), kura, query_handle);
-    let header = iroha_data_model::block::BlockHeader::new(
-        core::num::NonZeroU64::new(1).unwrap(),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
+    let header = test_block_header(1);
     {
         let mut block = state.block(header);
         let mut tx = block.transaction();
@@ -593,14 +555,7 @@ fn host_bridges_mint_asset() {
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();
     let state = State::new_for_testing(World::new(), kura, query_handle);
-    let header = iroha_data_model::block::BlockHeader::new(
-        core::num::NonZeroU64::new(1).unwrap(),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
+    let header = test_block_header(1);
     {
         let mut block = state.block(header);
         let mut tx = block.transaction();
@@ -677,14 +632,7 @@ fn host_bridges_nft_set_metadata_and_burn() {
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();
     let state = State::new_for_testing(World::new(), kura, query_handle);
-    let header = iroha_data_model::block::BlockHeader::new(
-        core::num::NonZeroU64::new(1).unwrap(),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
+    let header = test_block_header(1);
     {
         let mut block = state.block(header);
         let mut tx = block.transaction();

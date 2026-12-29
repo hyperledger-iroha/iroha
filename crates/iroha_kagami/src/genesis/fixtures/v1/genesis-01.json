@@ -1,0 +1,8 @@
+{
+            "chain": "0",
+            "chain_discriminant": 1,
+            "executor": null,
+            "ivm_dir": ".",
+            "transactions": [
+                {}
+            ]

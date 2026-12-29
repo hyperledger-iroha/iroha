@@ -3580,6 +3580,30 @@ mod tests {
         )
     }
 
+    fn execution_events(program: &ProgramV1) -> Result<Vec<ExpectedAccessV1>, P256ValueBusErrorV1> {
+        execution_events_v1(
+            &program.initial,
+            &program.linked,
+            &program.equalities,
+            &program.bridges,
+            &program.arithmetic,
+        )
+    }
+
+    fn assert_challenge_rejected(program: &ProgramV1, challenge: P256ValueBusChallengesV1) {
+        assert_eq!(
+            build_zk_x509_p256_value_bus_trace_v1(
+                &program.initial,
+                &program.linked,
+                &program.equalities,
+                &program.bridges,
+                &program.arithmetic,
+                challenge,
+            ),
+            Err(P256ValueBusErrorV1::Challenge)
+        );
+    }
+
     fn validate(
         trace: &P256ValueBusTraceV1,
         program: &ProgramV1,
@@ -3639,14 +3663,7 @@ mod tests {
     }
 
     fn raw_trace(program: &ProgramV1) -> P256ValueBusTraceV1 {
-        let execution = execution_events_v1(
-            &program.initial,
-            &program.linked,
-            &program.equalities,
-            &program.bridges,
-            &program.arithmetic,
-        )
-        .expect("raw execution events");
+        let execution = execution_events(program).expect("raw execution events");
         let sorted = sorted_events_v1(&execution).expect("raw sorted events");
         P256ValueBusTraceV1 {
             execution: build_endpoint_v1(
@@ -3668,14 +3685,7 @@ mod tests {
         assert_eq!(trace.execution.segments.len(), 8);
         assert_eq!(trace.sorted.segments.len(), 8);
 
-        let execution = execution_events_v1(
-            &program.initial,
-            &program.linked,
-            &program.equalities,
-            &program.bridges,
-            &program.arithmetic,
-        )
-        .expect("execution schedule");
+        let execution = execution_events(&program).expect("execution schedule");
         assert_eq!(execution.len(), 8 * P256_VALUE_BUS_SEGMENT_ROWS_V1);
         assert_eq!(
             execution
@@ -4029,14 +4039,7 @@ mod tests {
     fn every_source_bound_execution_access_is_checked_pointwise() {
         let program = program(0);
         let trace = build(&program).expect("canonical value bus");
-        let expected = execution_events_v1(
-            &program.initial,
-            &program.linked,
-            &program.equalities,
-            &program.bridges,
-            &program.arithmetic,
-        )
-        .expect("execution schedule");
+        let expected = execution_events(&program).expect("execution schedule");
         let mut mutations = 0_usize;
         for (ordinal, event) in expected.iter().enumerate() {
             if !event.source_bound {
@@ -4059,14 +4062,7 @@ mod tests {
     fn all_tuple_fields_bits_products_and_inactive_padding_are_constrained() {
         let program = program(0);
         let trace = build(&program).expect("canonical value bus");
-        let expected = execution_events_v1(
-            &program.initial,
-            &program.linked,
-            &program.equalities,
-            &program.bridges,
-            &program.arithmetic,
-        )
-        .expect("execution schedule");
+        let expected = execution_events(&program).expect("execution schedule");
 
         for bit in 0..P256_VALUE_BUS_LIMBS_V1 {
             let mut row = trace.execution.segments[0].rows[0];
@@ -4181,14 +4177,7 @@ mod tests {
         assert_eq!(build(&changed), Err(P256ValueBusErrorV1::Source));
 
         let trace = build(&canonical).expect("canonical value bus");
-        let expected = execution_events_v1(
-            &canonical.initial,
-            &canonical.linked,
-            &canonical.equalities,
-            &canonical.bridges,
-            &canonical.arithmetic,
-        )
-        .expect("canonical execution events");
+        let expected = execution_events(&canonical).expect("canonical execution events");
         let mut duplicate_events = expected.clone();
         let P256ValueBusFixedAccessV1::Active {
             id,
@@ -5186,59 +5175,19 @@ mod tests {
         let program = program(0);
         let mut bad = challenges();
         bad.lanes[1].terms[4] = F::ZERO;
-        assert_eq!(
-            build_zk_x509_p256_value_bus_trace_v1(
-                &program.initial,
-                &program.linked,
-                &program.equalities,
-                &program.bridges,
-                &program.arithmetic,
-                bad,
-            ),
-            Err(P256ValueBusErrorV1::Challenge)
-        );
+        assert_challenge_rejected(&program, bad);
 
         let mut bad = challenges();
         bad.lanes[2] = bad.lanes[0];
-        assert_eq!(
-            build_zk_x509_p256_value_bus_trace_v1(
-                &program.initial,
-                &program.linked,
-                &program.equalities,
-                &program.bridges,
-                &program.arithmetic,
-                bad,
-            ),
-            Err(P256ValueBusErrorV1::Challenge)
-        );
+        assert_challenge_rejected(&program, bad);
 
         let mut bad = challenges();
         bad.lanes[2].terms[6] = bad.lanes[0].terms[1];
-        assert_eq!(
-            build_zk_x509_p256_value_bus_trace_v1(
-                &program.initial,
-                &program.linked,
-                &program.equalities,
-                &program.bridges,
-                &program.arithmetic,
-                bad,
-            ),
-            Err(P256ValueBusErrorV1::Challenge)
-        );
+        assert_challenge_rejected(&program, bad);
 
         let mut bad = challenges();
         bad.lanes[0].terms[0] = F(u64::MAX);
-        assert_eq!(
-            build_zk_x509_p256_value_bus_trace_v1(
-                &program.initial,
-                &program.linked,
-                &program.equalities,
-                &program.bridges,
-                &program.arithmetic,
-                bad,
-            ),
-            Err(P256ValueBusErrorV1::Challenge)
-        );
+        assert_challenge_rejected(&program, bad);
 
         let mut transcript =
             TransparentTranscriptV1::new(b"p256-value-bus-test", &[0x51; 32], &[0xa7; 32])

@@ -6,7 +6,13 @@ use std::{
     sync::Once,
 };
 
-use iroha_config::parameters::{actual::Root as ActualConfig, user::Root as UserConfig};
+use iroha_config::parameters::{
+    actual::{FastpqExecutionMode, FastpqPoseidonMode, Root as ActualConfig},
+    defaults::zk::fastpq::{
+        PROOF_SIDECAR_MAX_BYTES, PROOF_SIDECAR_MAX_RETRIES, PROOF_SIDECAR_QUEUE_CAP,
+    },
+    user::Root as UserConfig,
+};
 use iroha_config_base::{env::MockEnv, read::ConfigReader};
 
 fn fixtures_dir() -> PathBuf {
@@ -29,6 +35,17 @@ fn load_with_env(env: MockEnv) -> ActualConfig {
         .expect("config should parse")
 }
 
+fn load_panics(env: MockEnv) -> bool {
+    panic::catch_unwind(AssertUnwindSafe(|| {
+        let _ = load_with_env(env);
+    }))
+    .is_err()
+}
+
+fn one_var_env(key: &str, value: &str) -> MockEnv {
+    MockEnv::with_map(HashMap::from([(key.to_owned(), value.to_owned())]))
+}
+
 #[test]
 fn metal_queue_overrides_parse_from_env() {
     let env = MockEnv::with_map(HashMap::from([
@@ -48,83 +65,48 @@ fn metal_queue_overrides_parse_from_env() {
     ]));
 
     let cfg = load_with_env(env);
-    assert_eq!(cfg.zk.fastpq.metal_queue_fanout, Some(3));
-    assert_eq!(cfg.zk.fastpq.metal_queue_column_threshold, Some(24));
-    assert_eq!(cfg.zk.fastpq.device_class.as_deref(), Some("apple-m4"));
-    assert_eq!(cfg.zk.fastpq.chip_family.as_deref(), Some("m4"));
-    assert_eq!(cfg.zk.fastpq.gpu_kind.as_deref(), Some("integrated"));
-    assert_eq!(cfg.zk.fastpq.metal_max_in_flight, Some(5));
-    assert_eq!(cfg.zk.fastpq.metal_threadgroup_width, Some(128));
-    assert!(cfg.zk.fastpq.metal_trace);
-    assert!(cfg.zk.fastpq.metal_debug_enum);
-    assert!(cfg.zk.fastpq.metal_debug_fused);
+    let fastpq = &cfg.zk.fastpq;
+    assert_eq!(fastpq.metal_queue_fanout, Some(3));
+    assert_eq!(fastpq.metal_queue_column_threshold, Some(24));
+    assert_eq!(fastpq.device_class.as_deref(), Some("apple-m4"));
+    assert_eq!(fastpq.chip_family.as_deref(), Some("m4"));
+    assert_eq!(fastpq.gpu_kind.as_deref(), Some("integrated"));
+    assert_eq!(fastpq.metal_max_in_flight, Some(5));
+    assert_eq!(fastpq.metal_threadgroup_width, Some(128));
+    assert!(fastpq.metal_trace);
+    assert!(fastpq.metal_debug_enum);
+    assert!(fastpq.metal_debug_fused);
+    assert_eq!(fastpq.execution_mode, FastpqExecutionMode::Cpu);
+    assert_eq!(fastpq.poseidon_mode, FastpqPoseidonMode::Cpu);
+    assert_eq!(fastpq.proof_sidecar_queue_cap, PROOF_SIDECAR_QUEUE_CAP);
     assert_eq!(
-        cfg.zk.fastpq.execution_mode,
-        iroha_config::parameters::actual::FastpqExecutionMode::Cpu
+        fastpq.proof_sidecar_max_bytes.get(),
+        PROOF_SIDECAR_MAX_BYTES.get()
     );
-    assert_eq!(
-        cfg.zk.fastpq.poseidon_mode,
-        iroha_config::parameters::actual::FastpqPoseidonMode::Cpu
-    );
-    assert_eq!(
-        cfg.zk.fastpq.proof_sidecar_queue_cap,
-        iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_QUEUE_CAP
-    );
-    assert_eq!(
-        cfg.zk.fastpq.proof_sidecar_max_bytes.get(),
-        iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_MAX_BYTES.get()
-    );
-    assert_eq!(
-        cfg.zk.fastpq.proof_sidecar_max_retries,
-        iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_MAX_RETRIES
-    );
+    assert_eq!(fastpq.proof_sidecar_max_retries, PROOF_SIDECAR_MAX_RETRIES);
 }
 
 #[test]
 fn metal_queue_overrides_reject_invalid_values() {
-    let bad_fanout = MockEnv::with_map(HashMap::from([(
-        "FASTPQ_METAL_QUEUE_FANOUT".to_string(),
-        "0".to_string(),
-    )]));
-    let bad_threshold = MockEnv::with_map(HashMap::from([(
-        "FASTPQ_METAL_COLUMN_THRESHOLD".to_string(),
-        "0".to_string(),
-    )]));
-    let bad_max_in_flight = MockEnv::with_map(HashMap::from([(
-        "FASTPQ_METAL_MAX_IN_FLIGHT".to_string(),
-        "0".to_string(),
-    )]));
-    let bad_threadgroup = MockEnv::with_map(HashMap::from([(
-        "FASTPQ_METAL_THREADGROUP".to_string(),
-        "0".to_string(),
-    )]));
+    let bad_fanout = one_var_env("FASTPQ_METAL_QUEUE_FANOUT", "0");
+    let bad_threshold = one_var_env("FASTPQ_METAL_COLUMN_THRESHOLD", "0");
+    let bad_max_in_flight = one_var_env("FASTPQ_METAL_MAX_IN_FLIGHT", "0");
+    let bad_threadgroup = one_var_env("FASTPQ_METAL_THREADGROUP", "0");
 
-    let fanout_panic = panic::catch_unwind(AssertUnwindSafe(|| {
-        let _ = load_with_env(bad_fanout);
-    }));
-    assert!(fanout_panic.is_err(), "fanout <1 must be rejected");
+    assert!(load_panics(bad_fanout), "fanout <1 must be rejected");
 
-    let threshold_panic = panic::catch_unwind(AssertUnwindSafe(|| {
-        let _ = load_with_env(bad_threshold);
-    }));
     assert!(
-        threshold_panic.is_err(),
+        load_panics(bad_threshold),
         "column threshold <=0 must be rejected"
     );
 
-    let max_in_flight_panic = panic::catch_unwind(AssertUnwindSafe(|| {
-        let _ = load_with_env(bad_max_in_flight);
-    }));
     assert!(
-        max_in_flight_panic.is_err(),
+        load_panics(bad_max_in_flight),
         "max_in_flight <=0 must be rejected"
     );
 
-    let threadgroup_panic = panic::catch_unwind(AssertUnwindSafe(|| {
-        let _ = load_with_env(bad_threadgroup);
-    }));
     assert!(
-        threadgroup_panic.is_err(),
+        load_panics(bad_threadgroup),
         "threadgroup width <=0 must be rejected"
     );
 }

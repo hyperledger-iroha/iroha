@@ -656,6 +656,249 @@
         assert_eq!(runtime.round_tag(), rebound);
     }
 
+    fn body_receipts(
+        context: &wire::HeightContext,
+        manifest: &wire::PayloadManifest,
+    ) -> (DurableBodyReceipt, ValidatedBodyReceipt) {
+        let durable = DurableBodyReceipt::for_test(
+            context.id(),
+            manifest.round,
+            manifest.subject,
+            HashOf::new(manifest),
+        );
+        let validated = ValidatedBodyReceipt::for_test(durable.clone());
+        (durable, validated)
+    }
+
+    const fn retired_completions(
+        body_available: usize,
+        body_stored: usize,
+        validation: usize,
+        local_proposal: usize,
+    ) -> RetiredBodyPipelineCompletions {
+        RetiredBodyPipelineCompletions {
+            body_available,
+            body_stored,
+            validation,
+            local_proposal,
+        }
+    }
+
+    fn assert_fail_closed_application(
+        runtime: &mut SerializedV2Runtime<SumeragiV2Adapter>,
+        tag: EventTag,
+        subject: wire::BlockSubject,
+    ) {
+        assert_eq!(
+            runtime.enqueue_application_completed(tag, subject),
+            Err(EnqueueError::FailClosed)
+        );
+        assert!(matches!(
+            runtime.step(Instant::now()),
+            Err(RuntimeError::FailClosed)
+        ));
+    }
+
+    struct BodyPipelineAtValidation {
+        proposal: wire::ConsensusMessageV2,
+        tag: EventTag,
+        manifest: wire::PayloadManifest,
+        durable: DurableBodyReceipt,
+    }
+
+    fn drive_proposal_to_validation(
+        runtime: &mut SerializedV2Runtime<SumeragiV2Adapter>,
+        context: &wire::HeightContext,
+        keys: &[KeyPair],
+        marker: u8,
+        now: Instant,
+    ) -> BodyPipelineAtValidation {
+        let proposal = signed_runtime_proposal(context, keys, marker);
+        runtime
+            .enqueue_network(proposal.clone())
+            .expect("enqueue authenticated proposal");
+        let proposal_effects = match runtime
+            .step_and_take_scheduler_ownership_for_test(now)
+            .expect("dispatch authenticated proposal")
+        {
+            RuntimeStep::Advanced(effects) => effects,
+            RuntimeStep::Idle => panic!("proposal dispatch unexpectedly idle"),
+        };
+        let (tag, manifest) = match proposal_effects.as_slice() {
+            [
+                AdapterEffect::FetchBody {
+                    tag,
+                    manifest: Some(manifest),
+                    ..
+                },
+            ] => (*tag, manifest.clone()),
+            effects => panic!("unexpected proposal effects: {effects:?}"),
+        };
+
+        runtime
+            .enqueue_body_available(tag, manifest.clone())
+            .expect("enqueue reconstructed body");
+        assert!(matches!(
+            runtime
+                .step_and_take_scheduler_ownership_for_test(now)
+                .expect("dispatch reconstructed body"),
+            RuntimeStep::Advanced(ref effects)
+                if matches!(effects.as_slice(), [AdapterEffect::StoreBody { .. }])
+        ));
+        let (durable, _) = body_receipts(context, &manifest);
+        runtime
+            .enqueue_body_stored(tag, manifest.round, manifest.subject, durable.clone())
+            .expect("enqueue durable-body completion");
+        assert!(matches!(
+            runtime
+                .step_and_take_scheduler_ownership_for_test(now)
+                .expect("dispatch durable-body completion"),
+            RuntimeStep::Advanced(ref effects)
+                if matches!(effects.as_slice(), [AdapterEffect::ValidateBody { .. }])
+        ));
+        BodyPipelineAtValidation {
+            proposal,
+            tag,
+            manifest,
+            durable,
+        }
+    }
+
+    struct PendingPrepareVote {
+        proposal: wire::ConsensusMessageV2,
+        manifest: wire::PayloadManifest,
+        sign_tag: EventTag,
+        signature_preimage: Vec<u8>,
+        ownership: RuntimeEffectOwnership,
+    }
+
+    fn drive_proposal_to_prepare_vote(
+        runtime: &mut SerializedV2Runtime<SumeragiV2Adapter>,
+        context: &wire::HeightContext,
+        keys: &[KeyPair],
+        marker: u8,
+        now: Instant,
+    ) -> PendingPrepareVote {
+        let BodyPipelineAtValidation {
+            proposal,
+            tag,
+            manifest,
+            durable,
+        } = drive_proposal_to_validation(runtime, context, keys, marker, now);
+        runtime
+            .enqueue_validation_succeeded(
+                tag,
+                manifest.round,
+                manifest.subject,
+                ValidatedBodyReceipt::for_test(durable),
+            )
+            .expect("enqueue validated-body completion");
+        let validation_step = runtime
+            .step(now)
+            .expect("dispatch validated-body completion");
+        runtime
+            .take_last_scheduler_ownership()
+            .expect("validation retains exact scheduler ownership");
+        let RuntimeStep::Advanced(validation_effects) = validation_step else {
+            panic!("validation dispatch unexpectedly idle")
+        };
+        let [ownership]: [RuntimeEffectOwnership; 1] = runtime
+            .take_effect_ownership(validation_effects.len())
+            .expect("Prepare signature request retains its lifecycle owner")
+            .try_into()
+            .expect("Prepare signature request has one exact owner");
+        let (sign_tag, signature_preimage) = match validation_effects.as_slice() {
+            [
+                AdapterEffect::Sign {
+                    tag,
+                    request: SignRequest::Vote(vote),
+                },
+            ] if vote.phase == wire::GlobalPhase::Prepare
+                && vote.round == manifest.round
+                && vote.subject == manifest.subject =>
+            {
+                (*tag, vote.signature_preimage())
+            }
+            effects => panic!("unexpected validation effects: {effects:?}"),
+        };
+        runtime
+            .set_external_lifecycle_owners(vec![ownership.owner().clone()])
+            .expect("publish pending Prepare signer owner");
+        PendingPrepareVote {
+            proposal,
+            manifest,
+            sign_tag,
+            signature_preimage,
+            ownership,
+        }
+    }
+
+    fn install_timeout_signing_fence_for_test(
+        runtime: &mut SerializedV2Runtime<SumeragiV2Adapter>,
+        owner_tag: EventTag,
+    ) -> (EventTag, Vec<u8>) {
+        let effects = runtime
+            .driver
+            .timeout_elapsed(owner_tag)
+            .expect("install a local TimeoutVote signing fence")
+            .into_effects();
+        match effects.as_slice() {
+            [
+                AdapterEffect::Sign {
+                    tag,
+                    request: SignRequest::TimeoutVote(vote),
+                },
+            ] => (*tag, vote.signature_preimage()),
+            effects => panic!("unexpected timeout effects: {effects:?}"),
+        }
+    }
+
+    struct PendingTimeoutVote {
+        deadline: Instant,
+        sign_tag: EventTag,
+        signature_preimage: Vec<u8>,
+        ownership: RuntimeEffectOwnership,
+    }
+
+    fn open_timeout_vote_signing(
+        runtime: &mut SerializedV2Runtime<SumeragiV2Adapter>,
+        start: Instant,
+    ) -> PendingTimeoutVote {
+        let deadline = start + runtime.round_timeout();
+        let timeout_step = runtime
+            .step(deadline)
+            .expect("absolute deadline opens TimeoutVote signing");
+        runtime
+            .take_last_scheduler_ownership()
+            .expect("timeout retains exact scheduler ownership");
+        let RuntimeStep::Advanced(timeout_effects) = timeout_step else {
+            panic!("absolute deadline unexpectedly idled")
+        };
+        let [ownership]: [RuntimeEffectOwnership; 1] = runtime
+            .take_effect_ownership(timeout_effects.len())
+            .expect("TimeoutVote Sign retains its timeout root")
+            .try_into()
+            .expect("TimeoutVote Sign has one exact owner");
+        let (sign_tag, signature_preimage) = match timeout_effects.as_slice() {
+            [
+                AdapterEffect::Sign {
+                    tag,
+                    request: SignRequest::TimeoutVote(vote),
+                },
+            ] => (*tag, vote.signature_preimage()),
+            effects => panic!("unexpected timeout effects: {effects:?}"),
+        };
+        runtime
+            .set_external_lifecycle_owners(vec![ownership.owner().clone()])
+            .expect("publish pending TimeoutVote signer owner");
+        PendingTimeoutVote {
+            deadline,
+            sign_tag,
+            signature_preimage,
+            ownership,
+        }
+    }
+
     #[test]
     fn body_available_rebind_accepts_same_view_higher_generation() {
         let directory = TempDir::new().expect("temporary same-view rebind directory");

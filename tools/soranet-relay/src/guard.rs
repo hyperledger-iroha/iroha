@@ -608,16 +608,52 @@ mod tests {
         _temp: NamedTempFile,
     }
 
+    impl SnapshotFixture {
+        fn load_entry(&self) -> GuardDirectoryEntry {
+            load_guard_entry_at(
+                &self.config,
+                &self.relay_id,
+                &self.descriptor_commit,
+                self.at_unix,
+            )
+            .expect("guard snapshot validates")
+        }
+    }
+
+    struct PersistedProofFixture {
+        snapshot: SnapshotFixture,
+        entry: GuardDirectoryEntry,
+        proof: GuardPinningProof,
+        _dir: tempfile::TempDir,
+    }
+
+    fn persisted_proof_fixture() -> PersistedProofFixture {
+        let snapshot = snapshot_fixture();
+        let entry = snapshot.load_entry();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let proof_path = dir.path().join("guard_proof.json");
+        persist_guard_pinning_proof(
+            &proof_path,
+            snapshot.config.snapshot_path(),
+            &entry,
+            &snapshot.relay_id,
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(7),
+        )
+        .expect("proof serializes");
+        let proof_bytes = std::fs::read(&proof_path).expect("load proof");
+        let proof = json::from_slice(&proof_bytes).expect("decode guard proof");
+        PersistedProofFixture {
+            snapshot,
+            entry,
+            proof,
+            _dir: dir,
+        }
+    }
+
     #[test]
     fn load_guard_entry_validates_snapshot() {
         let fixture = snapshot_fixture();
-        let entry = load_guard_entry_at(
-            &fixture.config,
-            &fixture.relay_id,
-            &fixture.descriptor_commit,
-            fixture.at_unix,
-        )
-        .expect("guard snapshot validates");
+        let entry = fixture.load_entry();
         assert_eq!(
             entry.bundle.certificate.descriptor_commit,
             fixture.descriptor_commit
@@ -722,13 +758,7 @@ mod tests {
         use std::{fs, time::Duration};
 
         let fixture = snapshot_fixture();
-        let entry = load_guard_entry_at(
-            &fixture.config,
-            &fixture.relay_id,
-            &fixture.descriptor_commit,
-            fixture.at_unix,
-        )
-        .expect("guard snapshot validates");
+        let entry = fixture.load_entry();
         let dir = tempfile::tempdir().expect("temp dir");
         let proof_path = dir.path().join("guard_proof.json");
         persist_guard_pinning_proof(
@@ -763,100 +793,45 @@ mod tests {
 
     #[test]
     fn verify_guard_pinning_proof_accepts_valid_metadata() {
-        use std::{fs, time::Duration};
-
-        let fixture = snapshot_fixture();
-        let entry = load_guard_entry_at(
-            &fixture.config,
-            &fixture.relay_id,
-            &fixture.descriptor_commit,
-            fixture.at_unix,
-        )
-        .expect("guard snapshot validates");
-        let dir = tempfile::tempdir().expect("temp dir");
-        let proof_path = dir.path().join("guard_proof.json");
-        persist_guard_pinning_proof(
-            &proof_path,
-            fixture.config.snapshot_path(),
-            &entry,
-            &fixture.relay_id,
-            SystemTime::UNIX_EPOCH + Duration::from_secs(7),
-        )
-        .expect("proof serializes");
-        let proof_bytes = fs::read(&proof_path).expect("load proof");
-        let proof: GuardPinningProof = json::from_slice(&proof_bytes).expect("decode guard proof");
-        let snapshot_bytes = fs::read(fixture.config.snapshot_path()).expect("snapshot contents");
+        let fixture = persisted_proof_fixture();
+        let snapshot_bytes =
+            std::fs::read(fixture.snapshot.config.snapshot_path()).expect("snapshot contents");
         let snapshot =
             GuardDirectorySnapshotV2::inspect_bytes(&snapshot_bytes).expect("snapshot decodes");
-        verify_guard_pinning_proof(&snapshot, &proof).expect("proof validates");
+        verify_guard_pinning_proof(&snapshot, &fixture.proof).expect("proof validates");
     }
 
     #[test]
     fn guard_pinning_proof_accessors_surface_metadata() {
-        use std::{fs, time::Duration};
-
-        let fixture = snapshot_fixture();
-        let entry = load_guard_entry_at(
-            &fixture.config,
-            &fixture.relay_id,
-            &fixture.descriptor_commit,
-            fixture.at_unix,
-        )
-        .expect("guard snapshot validates");
-        let dir = tempfile::tempdir().expect("temp dir");
-        let proof_path = dir.path().join("guard_proof.json");
-        persist_guard_pinning_proof(
-            &proof_path,
-            fixture.config.snapshot_path(),
-            &entry,
-            &fixture.relay_id,
-            SystemTime::UNIX_EPOCH + Duration::from_secs(7),
-        )
-        .expect("proof serializes");
-        let proof_bytes = fs::read(&proof_path).expect("load proof");
-        let proof: GuardPinningProof = json::from_slice(&proof_bytes).expect("decode guard proof");
+        let fixture = persisted_proof_fixture();
 
         let expected_snapshot = fixture
+            .snapshot
             .config
             .snapshot_path()
             .to_string_lossy()
             .into_owned();
-        assert_eq!(proof.snapshot_path(), expected_snapshot);
-        assert_eq!(proof.relay_id_hex(), hex_encode(fixture.relay_id));
-        assert_eq!(proof.directory_hash_hex(), hex_encode(entry.directory_hash));
-        assert_eq!(proof.recorded_at_unix(), 7);
+        assert_eq!(fixture.proof.snapshot_path(), expected_snapshot);
+        assert_eq!(
+            fixture.proof.relay_id_hex(),
+            hex_encode(fixture.snapshot.relay_id)
+        );
+        assert_eq!(
+            fixture.proof.directory_hash_hex(),
+            hex_encode(fixture.entry.directory_hash)
+        );
+        assert_eq!(fixture.proof.recorded_at_unix(), 7);
     }
 
     #[test]
     fn verify_guard_pinning_proof_detects_descriptor_mismatch() {
-        use std::{fs, time::Duration};
-
-        let fixture = snapshot_fixture();
-        let entry = load_guard_entry_at(
-            &fixture.config,
-            &fixture.relay_id,
-            &fixture.descriptor_commit,
-            fixture.at_unix,
-        )
-        .expect("guard snapshot validates");
-        let dir = tempfile::tempdir().expect("temp dir");
-        let proof_path = dir.path().join("guard_proof.json");
-        persist_guard_pinning_proof(
-            &proof_path,
-            fixture.config.snapshot_path(),
-            &entry,
-            &fixture.relay_id,
-            SystemTime::UNIX_EPOCH + Duration::from_secs(7),
-        )
-        .expect("proof serializes");
-        let proof_bytes = fs::read(&proof_path).expect("load proof");
-        let mut proof: GuardPinningProof =
-            json::from_slice(&proof_bytes).expect("decode guard proof");
-        proof.descriptor_commit_hex = "00".repeat(32);
-        let snapshot_bytes = fs::read(fixture.config.snapshot_path()).expect("snapshot contents");
+        let mut fixture = persisted_proof_fixture();
+        fixture.proof.descriptor_commit_hex = "00".repeat(32);
+        let snapshot_bytes =
+            std::fs::read(fixture.snapshot.config.snapshot_path()).expect("snapshot contents");
         let snapshot =
             GuardDirectorySnapshotV2::inspect_bytes(&snapshot_bytes).expect("snapshot decodes");
-        let err = verify_guard_pinning_proof(&snapshot, &proof)
+        let err = verify_guard_pinning_proof(&snapshot, &fixture.proof)
             .expect_err("descriptor mismatch must be rejected");
         matches!(
             err,

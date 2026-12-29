@@ -1012,32 +1012,7 @@ mod tests {
 
     #[test]
     fn parse_valid_config_resolves_relative_paths() {
-        let (dir, path) = temp_file(
-            r#"
-[supervisor]
-data_root = "./data"
-build_binaries = true
-readiness_smoke = false
-profile = "four-peer-bft"
-chain_id = "dev-chain"
-genesis_profile = "iroha3-dev"
-vrf_seed_hex = "abcd"
-
-[supervisor.restart]
-mode = "on_failure"
-max_restarts = 5
-backoff_ms = 2500
-
-[ports]
-torii_start = 12000
-p2p_start = 13000
-
-[binaries]
-irohad = "./bin/irohad"
-kagami = "/opt/iroha/bin/kagami"
-iroha_cli = "./tools/iroha_cli"
-"#,
-        );
+        let (dir, path) = temp_file(include_str!("fixtures/v1/config-01.toml"));
 
         let config =
             parse_bundle_config(&path, &fs::read_to_string(&path).unwrap()).expect("config parsed");
@@ -1182,26 +1157,7 @@ profile = { peer_count = 3, consensus_mode = "npos", genesis_profile = "iroha3-d
 
     #[test]
     fn parse_bundle_config_parses_nexus_sumeragi_and_torii_tables() {
-        let (_dir, path) = temp_file(
-            r#"
-[nexus]
-enabled = true
-lane_count = 2
-
-[[nexus.lane_catalog]]
-index = 0
-alias = "core"
-dataspace = "universal"
-
-[sumeragi]
-msg_channel_cap_votes = 16
-
-[torii]
-  [torii.da_ingest]
-  replay_cache_store_dir = "./da/replay"
-  manifest_store_dir = "./da/manifests"
-"#,
-        );
+        let (_dir, path) = temp_file(include_str!("fixtures/v1/config-02.toml"));
 
         let config =
             parse_bundle_config(&path, &fs::read_to_string(&path).unwrap()).expect("config parsed");
@@ -1505,31 +1461,7 @@ backoff_ms = 1000
         fs::write(
             &path,
             format!(
-                r#"
-note = "keep-root"
-
-[supervisor]
-data_root = "{data_root}"
-profile = "single-peer"
-chain_id = "existing-chain"
-custom = "preserve-me"
-
-[ports]
-torii_start = 11000
-custom_flag = true
-
-[binaries]
-irohad = "{irohad}"
-extra = "/opt/keep/binary"
-
-[nexus]
-enabled = true
-lane_count = 2
-extra_lane = "keep"
-
-[sumeragi]
-extra_setting = "keep"
-"#,
+                include_str!("fixtures/v1/config-03.toml"),
                 data_root = data_root.display(),
                 irohad = irohad.display(),
             ),

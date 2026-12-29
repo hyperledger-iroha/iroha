@@ -3147,6 +3147,28 @@ mod tests {
         )
     }
 
+    async fn resolve_test_signer(
+        signer: &Arc<TestGovernedCompletionSignerV1>,
+        owner_authority: &TestOwnerAuthorityV1,
+        provider_id: ProviderId,
+    ) -> GovernedCompletionSignerV1 {
+        governed_signer_adapter(Arc::clone(signer), owner_authority.clone(), provider_id)
+            .resolve(signer_resolution_context(signer.authority().clone()))
+            .await
+            .expect("resolve governed signer")
+            .expect("governed signer")
+    }
+
+    async fn assert_signing_mutation_unavailable(mutation: TestSignerMutationV1) {
+        let (signer, owner_authority, provider_id, payload) =
+            test_governed_signer(test_signer_policy(1), Some(mutation));
+        let governed = resolve_test_signer(&signer, &owner_authority, provider_id).await;
+        assert_eq!(
+            governed.sign(payload).await,
+            Err(ProviderIngestCompletionSignerErrorV1::Unavailable)
+        );
+    }
+
     #[test]
     fn governed_signer_resolver_rejects_stale_advertised_binding() {
         let (signer, _owner_authority, _provider_id, _payload) =
@@ -3254,13 +3276,7 @@ mod tests {
     async fn governed_signer_pins_assignment_revision_before_hsm_signing() {
         let (signer, owner_authority, provider_id, exact_payload) =
             test_governed_signer(test_signer_policy(1), None);
-        let provider_owner = signer.authority().clone();
-        let adapter = governed_signer_adapter(Arc::clone(&signer), owner_authority, provider_id);
-        let governed = adapter
-            .resolve(signer_resolution_context(provider_owner))
-            .await
-            .expect("resolve governed signer")
-            .expect("governed signer");
+        let governed = resolve_test_signer(&signer, &owner_authority, provider_id).await;
 
         let signed = governed
             .sign(exact_payload.clone())
@@ -3285,13 +3301,7 @@ mod tests {
     async fn governed_signer_rejects_provider_substitution_before_hsm_signing() {
         let (signer, owner_authority, provider_id, _exact_payload) =
             test_governed_signer(test_signer_policy(1), None);
-        let provider_owner = signer.authority().clone();
-        let adapter = governed_signer_adapter(Arc::clone(&signer), owner_authority, provider_id);
-        let governed = adapter
-            .resolve(signer_resolution_context(provider_owner))
-            .await
-            .expect("resolve governed signer")
-            .expect("governed signer");
+        let governed = resolve_test_signer(&signer, &owner_authority, provider_id).await;
 
         let substituted_payload =
             test_completion_payload(&signer.key, ProviderId::new([0x42; 32]), 8, 1);
@@ -3308,55 +3318,20 @@ mod tests {
 
     #[tokio::test]
     async fn governed_signer_rechecks_policy_after_signing() {
-        let (signer, owner_authority, provider_id, payload) = test_governed_signer(
-            test_signer_policy(1),
-            Some(TestSignerMutationV1::Policy(test_signer_policy(2))),
-        );
-        let provider_owner = signer.authority().clone();
-        let adapter = governed_signer_adapter(signer, owner_authority, provider_id);
-        let governed = adapter
-            .resolve(signer_resolution_context(provider_owner))
-            .await
-            .expect("resolve governed signer")
-            .expect("governed signer");
-
-        assert_eq!(
-            governed.sign(payload).await,
-            Err(ProviderIngestCompletionSignerErrorV1::Unavailable)
-        );
+        assert_signing_mutation_unavailable(TestSignerMutationV1::Policy(test_signer_policy(2)))
+            .await;
     }
 
     #[tokio::test]
     async fn governed_signer_rechecks_qualification_after_signing() {
-        let (signer, owner_authority, provider_id, payload) = test_governed_signer(
-            test_signer_policy(1),
-            Some(TestSignerMutationV1::QualificationRevision(2)),
-        );
-        let provider_owner = signer.authority().clone();
-        let adapter = governed_signer_adapter(signer, owner_authority, provider_id);
-        let governed = adapter
-            .resolve(signer_resolution_context(provider_owner))
-            .await
-            .expect("resolve governed signer")
-            .expect("governed signer");
-
-        assert_eq!(
-            governed.sign(payload).await,
-            Err(ProviderIngestCompletionSignerErrorV1::Unavailable)
-        );
+        assert_signing_mutation_unavailable(TestSignerMutationV1::QualificationRevision(2)).await;
     }
 
     #[tokio::test]
     async fn governed_signer_surfaces_policy_rotation_before_authorization() {
         let (signer, owner_authority, provider_id, _payload) =
             test_governed_signer(test_signer_policy(1), None);
-        let provider_owner = signer.authority().clone();
-        let adapter = governed_signer_adapter(Arc::clone(&signer), owner_authority, provider_id);
-        let governed = adapter
-            .resolve(signer_resolution_context(provider_owner))
-            .await
-            .expect("resolve governed signer")
-            .expect("governed signer");
+        let governed = resolve_test_signer(&signer, &owner_authority, provider_id).await;
 
         *signer.policy.lock().expect("signer policy lock") = test_signer_policy(2);
 
@@ -3374,14 +3349,7 @@ mod tests {
         let replacement_owner = AccountId::new(replacement_key.public_key().clone());
         let (signer, owner_authority, provider_id, _payload) =
             test_governed_signer(test_signer_policy(1), None);
-        let provider_owner = signer.authority().clone();
-        let adapter =
-            governed_signer_adapter(Arc::clone(&signer), owner_authority.clone(), provider_id);
-        let governed = adapter
-            .resolve(signer_resolution_context(provider_owner))
-            .await
-            .expect("resolve governed signer")
-            .expect("governed signer");
+        let governed = resolve_test_signer(&signer, &owner_authority, provider_id).await;
 
         owner_authority.replace(replacement_owner);
 
@@ -3396,22 +3364,7 @@ mod tests {
         let replacement_key = KeyPair::try_from_seed(vec![0x32; 32], Algorithm::Ed25519)
             .expect("derive replacement owner");
         let replacement_owner = AccountId::new(replacement_key.public_key().clone());
-        let (signer, owner_authority, provider_id, payload) = test_governed_signer(
-            test_signer_policy(1),
-            Some(TestSignerMutationV1::Owner(replacement_owner)),
-        );
-        let provider_owner = signer.authority().clone();
-        let adapter = governed_signer_adapter(signer, owner_authority, provider_id);
-        let governed = adapter
-            .resolve(signer_resolution_context(provider_owner))
-            .await
-            .expect("resolve governed signer")
-            .expect("governed signer");
-
-        assert_eq!(
-            governed.sign(payload).await,
-            Err(ProviderIngestCompletionSignerErrorV1::Unavailable)
-        );
+        assert_signing_mutation_unavailable(TestSignerMutationV1::Owner(replacement_owner)).await;
     }
 
     #[test]
@@ -3727,39 +3680,31 @@ mod tests {
             height: 9,
             block_hash: cursor_hash,
         };
-        assert!(!completed_cursor_matches_committed_chain(
-            None,
-            10,
-            head_hash,
-            &committed_hashes
-        ));
-        assert!(completed_cursor_matches_committed_chain(
-            Some(cursor),
-            10,
-            head_hash,
-            &committed_hashes
-        ));
-        assert!(!completed_cursor_matches_committed_chain(
-            Some(ProviderIngestFinalizedCursorV1 {
-                height: 9,
-                block_hash: [0xA9; 32],
-            }),
-            10,
-            head_hash,
-            &committed_hashes
-        ));
-        assert!(!completed_cursor_matches_committed_chain(
-            Some(cursor),
-            10,
-            [0xAA; 32],
-            &committed_hashes
-        ));
-        assert!(!completed_cursor_matches_committed_chain(
-            Some(cursor),
-            9,
-            cursor_hash,
-            &committed_hashes
-        ));
+        for (completed, committed_height, committed_head, expected) in [
+            (None, 10, head_hash, false),
+            (Some(cursor), 10, head_hash, true),
+            (
+                Some(ProviderIngestFinalizedCursorV1 {
+                    height: 9,
+                    block_hash: [0xA9; 32],
+                }),
+                10,
+                head_hash,
+                false,
+            ),
+            (Some(cursor), 10, [0xAA; 32], false),
+            (Some(cursor), 9, cursor_hash, false),
+        ] {
+            assert_eq!(
+                completed_cursor_matches_committed_chain(
+                    completed,
+                    committed_height,
+                    committed_head,
+                    &committed_hashes,
+                ),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -3773,37 +3718,31 @@ mod tests {
         };
         let head_hash = *committed_hashes[9].as_ref();
 
-        assert!(completion_payload_anchor_matches_committed_chain(
-            cursor,
-            9,
-            10,
-            head_hash,
-            &committed_hashes,
-        ));
-        assert!(!completion_payload_anchor_matches_committed_chain(
-            ProviderIngestFinalizedCursorV1 {
-                block_hash: [0xA9; 32],
-                ..cursor
-            },
-            9,
-            10,
-            head_hash,
-            &committed_hashes,
-        ));
-        assert!(!completion_payload_anchor_matches_committed_chain(
-            cursor,
-            10,
-            10,
-            head_hash,
-            &committed_hashes,
-        ));
-        assert!(!completion_payload_anchor_matches_committed_chain(
-            cursor,
-            9,
-            10,
-            [0xAA; 32],
-            &committed_hashes,
-        ));
+        for (anchor, completion_epoch, committed_head, expected) in [
+            (cursor, 9, head_hash, true),
+            (
+                ProviderIngestFinalizedCursorV1 {
+                    block_hash: [0xA9; 32],
+                    ..cursor
+                },
+                9,
+                head_hash,
+                false,
+            ),
+            (cursor, 10, head_hash, false),
+            (cursor, 9, [0xAA; 32], false),
+        ] {
+            assert_eq!(
+                completion_payload_anchor_matches_committed_chain(
+                    anchor,
+                    completion_epoch,
+                    10,
+                    committed_head,
+                    &committed_hashes,
+                ),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -4060,43 +3999,37 @@ mod tests {
 
     #[tokio::test]
     async fn daemon_dependency_probe_preserves_rejected_and_unavailable_outcomes() {
-        let unavailable = probe_runtime_dependencies(
-            test_readiness_source(Err(ProviderIngestSourceFetchErrorV1::Unavailable)),
-            test_readiness_resolver(Ok(())),
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        )
-        .await;
-        assert_eq!(unavailable, RuntimeDependencyProbeV1::Unavailable);
-
-        let source_rejected = probe_runtime_dependencies(
-            test_readiness_source(Err(ProviderIngestSourceFetchErrorV1::Rejected)),
-            test_readiness_resolver(Ok(())),
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        )
-        .await;
-        assert_eq!(source_rejected, RuntimeDependencyProbeV1::Rejected);
-
-        let signer_unavailable = probe_runtime_dependencies(
-            test_readiness_source(Ok(())),
-            test_readiness_resolver(Err(
-                ProviderIngestCompletionSignerResolverErrorV1::Unavailable,
-            )),
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        )
-        .await;
-        assert_eq!(signer_unavailable, RuntimeDependencyProbeV1::Unavailable);
-
-        let signer_rejected = probe_runtime_dependencies(
-            test_readiness_source(Ok(())),
-            test_readiness_resolver(Err(ProviderIngestCompletionSignerResolverErrorV1::Rejected)),
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        )
-        .await;
-        assert_eq!(signer_rejected, RuntimeDependencyProbeV1::Rejected);
+        for (source_readiness, signer_readiness, expected) in [
+            (
+                Err(ProviderIngestSourceFetchErrorV1::Unavailable),
+                Ok(()),
+                RuntimeDependencyProbeV1::Unavailable,
+            ),
+            (
+                Err(ProviderIngestSourceFetchErrorV1::Rejected),
+                Ok(()),
+                RuntimeDependencyProbeV1::Rejected,
+            ),
+            (
+                Ok(()),
+                Err(ProviderIngestCompletionSignerResolverErrorV1::Unavailable),
+                RuntimeDependencyProbeV1::Unavailable,
+            ),
+            (
+                Ok(()),
+                Err(ProviderIngestCompletionSignerResolverErrorV1::Rejected),
+                RuntimeDependencyProbeV1::Rejected,
+            ),
+        ] {
+            let actual = probe_runtime_dependencies(
+                test_readiness_source(source_readiness),
+                test_readiness_resolver(signer_readiness),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .await;
+            assert_eq!(actual, expected);
+        }
     }
 
     #[tokio::test]

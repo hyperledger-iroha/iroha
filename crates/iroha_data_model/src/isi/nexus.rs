@@ -483,12 +483,10 @@ impl_decode_fields!(WithdrawFeeSponsorProgram {
 mod tests {
     use std::num::NonZeroU64;
 
-    use iroha_crypto::{Algorithm, KeyPair};
-    use iroha_primitives::numeric::{Numeric, Quantity};
-    use norito::codec::{Decode, Encode};
-    use norito::core::DecodeFromSlice;
-
     use super::*;
+    use crate::isi::test_utils::{
+        assert_registry_decodes_named as assert_registry_decodes, assert_slice_roundtrip,
+    };
     use crate::{
         block::{BlockHeader, consensus::LaneBlockCommitment},
         nexus::{
@@ -496,6 +494,9 @@ mod tests {
             FeeSponsorProgramRevision, FeeSponsorRule, FeeSponsorRuleEffect, LaneId,
         },
     };
+    use iroha_crypto::{Algorithm, KeyPair};
+    use iroha_primitives::numeric::{Numeric, Quantity};
+    use norito::codec::{Decode, Encode};
 
     #[derive(Encode)]
     struct ForgedRegisterVerifiedFeeSponsorVaultAllocation {
@@ -643,37 +644,6 @@ mod tests {
                 epoch_length_blocks: NonZeroU64::new(100).expect("nonzero epoch"),
             }],
         }
-    }
-
-    fn assert_slice_roundtrip<T>(value: T)
-    where
-        T: Clone + PartialEq + core::fmt::Debug + norito::codec::Encode,
-        for<'a> T: DecodeFromSlice<'a>,
-    {
-        let bytes = value.encode();
-        let (decoded, used) = T::decode_from_slice(&bytes).expect("decode from slice");
-        assert_eq!(used, bytes.len());
-        assert_eq!(decoded, value);
-    }
-
-    fn assert_registry_decodes<T>(
-        registry: &crate::isi::InstructionRegistry,
-        wire_id: &'static str,
-        value: T,
-    ) where
-        T: crate::isi::Instruction
-            + norito::codec::Encode
-            + 'static
-            + norito::core::NoritoSerialize,
-        for<'de> T: norito::core::NoritoDeserialize<'de>,
-    {
-        let (payload, flags) = norito::codec::encode_with_header_flags(&value);
-        let framed =
-            norito::core::frame_bare_with_header_flags::<T>(&payload, flags).expect("frame");
-        let decoded = crate::isi::InstructionRegistry::decode(registry, wire_id, &framed)
-            .expect("registered")
-            .expect("decode");
-        assert_eq!(crate::isi::Instruction::dyn_encode(&*decoded), payload);
     }
 
     #[test]

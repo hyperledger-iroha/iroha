@@ -1,0 +1,8 @@
+
+seiyaku CompilerFixture {
+
+fn main() {
+  ledger::escrow::anonymous::open_offer(Name::parse("deal"));
+}
+
+}

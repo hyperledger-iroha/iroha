@@ -28,8 +28,6 @@ use std::{
 
 #[cfg(test)]
 use iroha::client::AccountAliasListItemV1;
-#[cfg(test)]
-use iroha_i18n::{Bundle, Language, Localizer};
 
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
@@ -733,18 +731,13 @@ fn render_alias_by_account_text(dto: &AccountAliasesByAccountV1) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CliOutputFormat;
+    use crate::{CliOutputFormat, test_context::TestContext};
     use clap::Parser;
     use iroha::{
         config::{self, Config},
         crypto::{Algorithm, KeyPair},
-        data_model::{
-            Metadata,
-            prelude::{AccountId, ChainId},
-        },
+        data_model::prelude::{AccountId, ChainId},
     };
-    use norito::json::JsonSerialize;
-    use std::fmt::Display;
     use url::Url;
 
     #[derive(Parser, Debug)]
@@ -953,83 +946,28 @@ mod tests {
         .expect("digests are not secret token values");
     }
 
-    struct TestContext {
-        cfg: Config,
-        printed: Vec<String>,
-        i18n: Localizer,
-        output_format: CliOutputFormat,
-    }
-
-    impl TestContext {
-        fn new(output_format: CliOutputFormat) -> Self {
-            let kp = checked_alias_key_fixture();
-            let account = AccountId::new(kp.public_key().clone());
-            let cfg = Config {
-                chain: ChainId::from("test-chain"),
-                account,
-                account_chain_discriminant:
-                    iroha_config::parameters::defaults::common::chain_discriminant(),
-                key_pair: kp,
-                basic_auth: None,
-                torii_api_url: Url::parse("http://localhost/").unwrap(),
-                torii_request_timeout: config::DEFAULT_TORII_REQUEST_TIMEOUT,
-                transaction_ttl: config::DEFAULT_TRANSACTION_TIME_TO_LIVE,
-                transaction_status_timeout: config::DEFAULT_TRANSACTION_STATUS_TIMEOUT,
-                transaction_add_nonce: config::DEFAULT_TRANSACTION_NONCE,
-                connect_queue_root: config::default_connect_queue_root(),
-                soracloud_http_witness_file: None,
-                sorafs_alias_cache: crate::config_utils::default_alias_cache_policy(),
-                sorafs_anonymity_policy: crate::config_utils::default_anonymity_policy(),
-                sorafs_rollout_phase: crate::config_utils::default_rollout_phase(),
-            };
-            Self {
-                cfg,
-                printed: Vec::new(),
-                i18n: Localizer::new(Bundle::Cli, Language::English),
-                output_format,
-            }
-        }
-    }
-
-    impl RunContext for TestContext {
-        fn config(&self) -> &Config {
-            &self.cfg
-        }
-
-        fn transaction_metadata(&self) -> Option<&Metadata> {
-            None
-        }
-
-        fn input_instructions(&self) -> bool {
-            false
-        }
-
-        fn output_instructions(&self) -> bool {
-            false
-        }
-
-        fn i18n(&self) -> &Localizer {
-            &self.i18n
-        }
-
-        fn output_format(&self) -> crate::CliOutputFormat {
-            self.output_format
-        }
-
-        fn print_data<T>(&mut self, data: &T) -> Result<()>
-        where
-            T: JsonSerialize + ?Sized,
-        {
-            let bytes = norito::json::to_vec(data)?;
-            let out = String::from_utf8(bytes).map_err(|err| eyre!(err.to_string()))?;
-            self.printed.push(out);
-            Ok(())
-        }
-
-        fn println(&mut self, data: impl Display) -> Result<()> {
-            self.printed.push(data.to_string());
-            Ok(())
-        }
+    fn test_context(output_format: CliOutputFormat) -> TestContext {
+        let key_pair = checked_alias_key_fixture();
+        let account = AccountId::new(key_pair.public_key().clone());
+        let config = Config {
+            chain: ChainId::from("test-chain"),
+            account,
+            account_chain_discriminant:
+                iroha_config::parameters::defaults::common::chain_discriminant(),
+            key_pair,
+            basic_auth: None,
+            torii_api_url: Url::parse("http://localhost/").unwrap(),
+            torii_request_timeout: config::DEFAULT_TORII_REQUEST_TIMEOUT,
+            transaction_ttl: config::DEFAULT_TRANSACTION_TIME_TO_LIVE,
+            transaction_status_timeout: config::DEFAULT_TRANSACTION_STATUS_TIMEOUT,
+            transaction_add_nonce: config::DEFAULT_TRANSACTION_NONCE,
+            connect_queue_root: config::default_connect_queue_root(),
+            soracloud_http_witness_file: None,
+            sorafs_alias_cache: crate::config_utils::default_alias_cache_policy(),
+            sorafs_anonymity_policy: crate::config_utils::default_anonymity_policy(),
+            sorafs_rollout_phase: crate::config_utils::default_rollout_phase(),
+        };
+        TestContext::with_config(output_format, config).with_compact_json()
     }
 
     fn sample_account_id() -> AccountId {
@@ -1040,7 +978,7 @@ mod tests {
 
     #[test]
     fn resolve_helper_prints_result() {
-        let mut ctx = TestContext::new(CliOutputFormat::Json);
+        let mut ctx = test_context(CliOutputFormat::Json);
         alias_resolve_with(&mut ctx, "alice@centralbank", false, |_, _| {
             Ok(Some(AccountAliasResolutionV1::try_new(
                 "alice@centralbank"
@@ -1073,7 +1011,7 @@ mod tests {
 
     #[test]
     fn resolve_helper_handles_not_found() {
-        let mut ctx = TestContext::new(CliOutputFormat::Json);
+        let mut ctx = test_context(CliOutputFormat::Json);
         let err = alias_resolve_with(&mut ctx, "alice@centralbank", false, |_, _| Ok(None))
             .expect_err("expected error");
         assert!(
@@ -1084,7 +1022,7 @@ mod tests {
 
     #[test]
     fn resolve_index_helper_handles_not_implemented() {
-        let mut ctx = TestContext::new(CliOutputFormat::Json);
+        let mut ctx = test_context(CliOutputFormat::Json);
         let err = alias_resolve_index_with(&mut ctx, 0, |_, _| Err(eyre!("not ready")))
             .expect_err("expected error");
         assert!(err.to_string().contains("not ready"));
@@ -1092,7 +1030,7 @@ mod tests {
 
     #[test]
     fn resolve_index_helper_prints_result() {
-        let mut ctx = TestContext::new(CliOutputFormat::Json);
+        let mut ctx = test_context(CliOutputFormat::Json);
         alias_resolve_index_with(&mut ctx, 0, |_, _| {
             Ok(Some(AccountAliasIndexResolutionV1::try_new(
                 AliasIndex(0),
@@ -1125,7 +1063,7 @@ mod tests {
 
     #[test]
     fn alias_by_account_helper_prints_result() {
-        let mut ctx = TestContext::new(CliOutputFormat::Json);
+        let mut ctx = test_context(CliOutputFormat::Json);
         alias_by_account_with(
             &mut ctx,
             SAMPLE_ACCOUNT_ID,

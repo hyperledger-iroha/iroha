@@ -7,7 +7,7 @@ set -euo pipefail
 #   the printed hex digests across runners.
 
 echo "[merkle] computing shielded empty roots and small trees.."
-cargo test -p iroha_crypto --test merkle_shielded_vectors -- --nocapture
+cargo test -p iroha_crypto --test iroha_crypto_group_01 merkle_shielded_vectors:: -- --nocapture
 
 cat <<'NOTE'
 To enable strict cross-arch parity:

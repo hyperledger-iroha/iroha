@@ -110,31 +110,23 @@ reserve flows, manifests, telemetry payloads, and QR generation.
    `fixtures/account/address_vectors.json`, converts them via `iroha tools address normalize`, and audits
    the result to ensure parse errors are zero and no `domain.kind="local12"` entries remain.
 
-`torii_address_local8_total{endpoint}` plus
+`torii_address_domain_total{endpoint,domain_kind="local12"}` plus
 `torii_address_collision_total{endpoint,kind="local12_digest"}`,
 `torii_address_collision_domain_total{endpoint,domain}`, and the Grafana board
 `dashboards/grafana/address_ingest.json` provide the enforcement signal: once production dashboards
-show zero legitimate Local submissions and zero Local-12 collisions for 30 consecutive days, Torii
-will flip the Local-8 gate to hard-fail on mainnet, followed by Local-12 once global domains have
-matching registry entries.
-Consider the CLI output the operator-facing notice for this freeze. The accompanying
+show zero Local-12 submissions and zero collisions for 30 consecutive days, Torii
+can reject Local-12 once global domains have matching registry entries. Local-8
+telemetry and its standalone gate command are already retired. The accompanying
 Alertmanager pack (`dashboards/alerts/address_ingest_rules.yml`) surfaces three guardrails:
 
-- `AddressLocal8Resurgence` pages whenever any context reports a fresh Local-8 increment. Treat this
-  as a release blocker—identify the offending SDK surface via the dashboards, ship a fix, and keep
-  the gate closed until the signal returns to zero.
 - `AddressLocal12Collision` fires when two Local-12 labels hash to the same digest. Pause manifest
   promotions, run the Local → Global toolkit to audit the digest mapping, and coordinate with Nexus
   governance before reissuing the registry entry or re-enabling downstream rollouts.
+- `AddressLocal12Traffic` fires when a production surface still receives a Local-12 selector.
+  Identify and migrate the offending SDK before continuing the cutover.
 - `AddressInvalidRatioSlo` warns when the fleet-wide invalid ratio exceeds the 0.1 % SLO for ten
   minutes. Investigate `torii_address_invalid_total` by reason/context and coordinate with the
   responsible SDK team before declaring the incident resolved.
-
-`torii_address_format_total{endpoint,format}` complements the ingest metrics by counting every
-`canonical I105 literal rendering` request that Torii serves. Dashboard the metric alongside
-`torii_address_invalid_total` to prove that wallet/explorer traffic is gradually switching to the
-i105 output before you disable Local selectors, and wire alert thresholds to catch any sudden
-fallback to the default i105 responses.
 
 ### Release note snippet (wallet & explorer)
 

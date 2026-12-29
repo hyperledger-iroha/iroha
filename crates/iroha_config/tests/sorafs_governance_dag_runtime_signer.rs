@@ -154,24 +154,14 @@ fn governance_dag_runtime_signer_and_producer_store_project_exact_bindings() {
         storage.governance_dag_publisher_public_key_hex.as_deref(),
         Some(public_key.as_str())
     );
-    assert!(!storage.governance_dag_service.enabled);
+    let service = &storage.governance_dag_service;
+    assert!(!service.enabled);
     assert_eq!(
-        storage
-            .governance_dag_service
-            .checkpoint_store_handle
-            .as_deref(),
+        service.checkpoint_store_handle.as_deref(),
         Some("sealed://governance-dag/producer-checkpoint-primary")
     );
-    assert_eq!(
-        storage.governance_dag_service.checkpoint_store_revision,
-        Some(31)
-    );
-    assert_eq!(
-        storage
-            .governance_dag_service
-            .checkpoint_store_policy_digest,
-        Some([0x81; 32])
-    );
+    assert_eq!(service.checkpoint_store_revision, Some(31));
+    assert_eq!(service.checkpoint_store_policy_digest, Some([0x81; 32]));
 }
 
 #[test]

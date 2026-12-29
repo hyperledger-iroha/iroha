@@ -2156,15 +2156,7 @@ mod tests {
             .iter()
             .find(|auth| auth.label() == "Bob (dev)")
             .expect("Bob signer present");
-        let manifest_json = r#"{
-  "version": 1,
-  "uaid": "uaid:62af083a61d42ca6c269585b9a33c563f4e0a5c0726614f7a98b6aab6b98f70b",
-  "dataspace": 12,
-  "issued_ms": 1710000000000,
-  "activation_epoch": 500,
-  "expiry_epoch": 550,
-  "entries": []
-}"#;
+        let manifest_json = concat!(include_str!("fixtures/v1/compose-01.json"), r#"}"#);
         let draft = InstructionDraft::publish_space_directory_manifest_from_json(manifest_json)
             .expect("space directory draft");
 

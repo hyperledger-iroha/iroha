@@ -1,14 +1,9 @@
-use std::{io::Write as _, path::PathBuf};
+use std::io::Write as _;
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use tempfile::NamedTempFile;
 
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
+use super::workspace_root;
 
 #[test]
 fn iso_bridge_lint_defaults_pass() {

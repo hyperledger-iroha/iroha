@@ -807,6 +807,12 @@ fn parse_asset_id(value: &str) -> PyResult<AssetId> {
     Ok(AssetId::with_scope(definition, account, scope))
 }
 
+fn parse_asset_definition_id(value: &str) -> PyResult<AssetDefinitionId> {
+    value.parse().map_err(|err| {
+        PyValueError::new_err(format!("invalid asset definition id `{value}`: {err}"))
+    })
+}
+
 fn require_single_signatory<'a>(account: &'a AccountId, context: &str) -> PyResult<&'a PublicKey> {
     account.try_signatory().ok_or_else(|| {
         PyValueError::new_err(format!(
@@ -837,6 +843,12 @@ fn ensure_allowed_kwargs<'py>(
         }
     }
     Ok(())
+}
+
+fn parse_ed25519_account(value: &str) -> PyResult<AccountId> {
+    let account = parse_account_id(value)?;
+    ensure_ed25519_account(&account)?;
+    Ok(account)
 }
 
 fn dict_require<'py, F>(dict: &Bound<'py, PyDict>, key: &str, err: F) -> PyResult<Bound<'py, PyAny>>
@@ -5736,36 +5748,85 @@ fn confidential_transfer_proof_v2_py_dict(
     py: Python<'_>,
     proof: iroha_core::zk::confidential_v2::ConfidentialTransferProofV2,
 ) -> PyResult<Py<PyDict>> {
-    let result = PyDict::new(py);
-    result.set_item(
-        "nullifiers",
-        confidential_bytes_list_py(py, &proof.nullifiers)?,
-    )?;
-    result.set_item(
-        "output_commitments",
-        confidential_bytes_list_py(py, &proof.output_commitments)?,
-    )?;
-    result.set_item("root", PyBytes::new(py, &proof.root))?;
-    result.set_item("proof", PyBytes::new(py, &proof.proof.bytes))?;
-    Ok(result.unbind())
+    confidential_proof_py_dict(
+        py,
+        &proof.nullifiers,
+        &proof.output_commitments,
+        &proof.root,
+        &proof.proof.bytes,
+    )
 }
 
 fn confidential_unshield_proof_v3_py_dict(
     py: Python<'_>,
     proof: iroha_core::zk::confidential_v2::ConfidentialUnshieldProofV3,
 ) -> PyResult<Py<PyDict>> {
+    confidential_proof_py_dict(
+        py,
+        &proof.nullifiers,
+        &proof.output_commitments,
+        &proof.root,
+        &proof.proof.bytes,
+    )
+}
+
+fn confidential_proof_py_dict(
+    py: Python<'_>,
+    nullifiers: &[[u8; 32]],
+    output_commitments: &[[u8; 32]],
+    root: &[u8; 32],
+    proof: &[u8],
+) -> PyResult<Py<PyDict>> {
     let result = PyDict::new(py);
-    result.set_item(
-        "nullifiers",
-        confidential_bytes_list_py(py, &proof.nullifiers)?,
-    )?;
+    result.set_item("nullifiers", confidential_bytes_list_py(py, nullifiers)?)?;
     result.set_item(
         "output_commitments",
-        confidential_bytes_list_py(py, &proof.output_commitments)?,
+        confidential_bytes_list_py(py, output_commitments)?,
     )?;
-    result.set_item("root", PyBytes::new(py, &proof.root))?;
-    result.set_item("proof", PyBytes::new(py, &proof.proof.bytes))?;
+    result.set_item("root", PyBytes::new(py, root))?;
+    result.set_item("proof", PyBytes::new(py, proof))?;
     Ok(result.unbind())
+}
+
+struct ConfidentialProofPyContext {
+    chain_id: ChainId,
+    asset_definition_id: String,
+    spend_key: [u8; 32],
+    root_hint: [u8; 32],
+    vk_circuit_id: String,
+    vk_box: VerifyingKeyBox,
+}
+
+fn confidential_proof_py_context(
+    chain_id: &str,
+    asset_definition_id: &str,
+    spend_key: &Bound<'_, PyAny>,
+    root_hint: &Bound<'_, PyAny>,
+    vk_backend: &str,
+    vk_circuit_id: &str,
+    vk_bytes: &Bound<'_, PyAny>,
+) -> PyResult<ConfidentialProofPyContext> {
+    let chain_id = parse_chain_id(chain_id)?;
+    let asset_definition_id = parse_asset_definition_id(asset_definition_id)?;
+    let vk_backend = vk_backend.trim();
+    if vk_backend.is_empty() {
+        return Err(PyValueError::new_err("vk_backend must be non-empty"));
+    }
+    let vk_circuit_id = vk_circuit_id.trim();
+    if vk_circuit_id.is_empty() {
+        return Err(PyValueError::new_err("vk_circuit_id must be non-empty"));
+    }
+    Ok(ConfidentialProofPyContext {
+        chain_id,
+        asset_definition_id: asset_definition_id.to_string(),
+        spend_key: py_fixed_array::<32>(spend_key, "spend_key")?,
+        root_hint: py_fixed_array::<32>(root_hint, "root_hint")?,
+        vk_circuit_id: vk_circuit_id.to_owned(),
+        vk_box: VerifyingKeyBox::new(
+            vk_backend.to_owned(),
+            py_bytes_or_base64(vk_bytes, "vk_bytes")?,
+        ),
+    })
 }
 
 #[pyfunction]
@@ -5795,37 +5856,28 @@ fn build_confidential_transfer_proof_v2_py(
     vk_circuit_id: &str,
     vk_bytes: &Bound<'_, PyAny>,
 ) -> PyResult<Py<PyDict>> {
-    let chain_id = parse_chain_id(chain_id)?;
-    let asset_definition_id: AssetDefinitionId = asset_definition_id.parse().map_err(|err| {
-        PyValueError::new_err(format!(
-            "invalid asset definition id `{asset_definition_id}`: {err}"
-        ))
-    })?;
-    let spend_key = py_fixed_array::<32>(spend_key, "spend_key")?;
+    let context = confidential_proof_py_context(
+        chain_id,
+        asset_definition_id,
+        spend_key,
+        root_hint,
+        vk_backend,
+        vk_circuit_id,
+        vk_bytes,
+    )?;
     let tree_commitments = py_fixed_array_list(tree_commitments, "tree_commitments")?;
     let inputs = parse_confidential_transfer_inputs_py(inputs)?;
     let outputs = parse_confidential_transfer_outputs_py(outputs)?;
-    let root_hint = py_fixed_array::<32>(root_hint, "root_hint")?;
-    let vk_backend = vk_backend.trim();
-    if vk_backend.is_empty() {
-        return Err(PyValueError::new_err("vk_backend must be non-empty"));
-    }
-    let vk_circuit_id = vk_circuit_id.trim();
-    if vk_circuit_id.is_empty() {
-        return Err(PyValueError::new_err("vk_circuit_id must be non-empty"));
-    }
-    let vk_bytes = py_bytes_or_base64(vk_bytes, "vk_bytes")?;
-    let vk_box = VerifyingKeyBox::new(vk_backend.to_owned(), vk_bytes);
     let proof = iroha_core::zk::confidential_v2::build_confidential_transfer_proof_v2(
-        &chain_id,
-        &asset_definition_id.to_string(),
-        &spend_key,
+        &context.chain_id,
+        &context.asset_definition_id,
+        &context.spend_key,
         &tree_commitments,
         &inputs,
         &outputs,
-        root_hint,
-        vk_circuit_id,
-        &vk_box,
+        context.root_hint,
+        &context.vk_circuit_id,
+        &context.vk_box,
     )
     .map_err(PyValueError::new_err)?;
     confidential_transfer_proof_v2_py_dict(py, proof)
@@ -5858,37 +5910,28 @@ fn build_confidential_transfer_proof_v2_with_paths_py(
     vk_circuit_id: &str,
     vk_bytes: &Bound<'_, PyAny>,
 ) -> PyResult<Py<PyDict>> {
-    let chain_id = parse_chain_id(chain_id)?;
-    let asset_definition_id: AssetDefinitionId = asset_definition_id.parse().map_err(|err| {
-        PyValueError::new_err(format!(
-            "invalid asset definition id `{asset_definition_id}`: {err}"
-        ))
-    })?;
-    let spend_key = py_fixed_array::<32>(spend_key, "spend_key")?;
+    let context = confidential_proof_py_context(
+        chain_id,
+        asset_definition_id,
+        spend_key,
+        root_hint,
+        vk_backend,
+        vk_circuit_id,
+        vk_bytes,
+    )?;
     let input_paths = parse_confidential_merkle_paths_py(input_paths)?;
     let inputs = parse_confidential_transfer_inputs_py(inputs)?;
     let outputs = parse_confidential_transfer_outputs_py(outputs)?;
-    let root_hint = py_fixed_array::<32>(root_hint, "root_hint")?;
-    let vk_backend = vk_backend.trim();
-    if vk_backend.is_empty() {
-        return Err(PyValueError::new_err("vk_backend must be non-empty"));
-    }
-    let vk_circuit_id = vk_circuit_id.trim();
-    if vk_circuit_id.is_empty() {
-        return Err(PyValueError::new_err("vk_circuit_id must be non-empty"));
-    }
-    let vk_bytes = py_bytes_or_base64(vk_bytes, "vk_bytes")?;
-    let vk_box = VerifyingKeyBox::new(vk_backend.to_owned(), vk_bytes);
     let proof = iroha_core::zk::confidential_v2::build_confidential_transfer_proof_v2_with_paths(
-        &chain_id,
-        &asset_definition_id.to_string(),
-        &spend_key,
+        &context.chain_id,
+        &context.asset_definition_id,
+        &context.spend_key,
         &input_paths,
         &inputs,
         &outputs,
-        root_hint,
-        vk_circuit_id,
-        &vk_box,
+        context.root_hint,
+        &context.vk_circuit_id,
+        &context.vk_box,
     )
     .map_err(PyValueError::new_err)?;
     confidential_transfer_proof_v2_py_dict(py, proof)
@@ -6036,39 +6079,30 @@ fn build_confidential_unshield_proof_v3_py(
     vk_circuit_id: &str,
     vk_bytes: &Bound<'_, PyAny>,
 ) -> PyResult<Py<PyDict>> {
-    let chain_id = parse_chain_id(chain_id)?;
-    let asset_definition_id: AssetDefinitionId = asset_definition_id.parse().map_err(|err| {
-        PyValueError::new_err(format!(
-            "invalid asset definition id `{asset_definition_id}`: {err}"
-        ))
-    })?;
-    let spend_key = py_fixed_array::<32>(spend_key, "spend_key")?;
+    let context = confidential_proof_py_context(
+        chain_id,
+        asset_definition_id,
+        spend_key,
+        root_hint,
+        vk_backend,
+        vk_circuit_id,
+        vk_bytes,
+    )?;
     let tree_commitments = py_fixed_array_list(tree_commitments, "tree_commitments")?;
     let inputs = parse_confidential_unshield_inputs_py(inputs)?;
     let outputs = parse_confidential_unshield_outputs_py(outputs)?;
     let public_amount = parse_confidential_amount_py(public_amount, "public_amount")?;
-    let root_hint = py_fixed_array::<32>(root_hint, "root_hint")?;
-    let vk_backend = vk_backend.trim();
-    if vk_backend.is_empty() {
-        return Err(PyValueError::new_err("vk_backend must be non-empty"));
-    }
-    let vk_circuit_id = vk_circuit_id.trim();
-    if vk_circuit_id.is_empty() {
-        return Err(PyValueError::new_err("vk_circuit_id must be non-empty"));
-    }
-    let vk_bytes = py_bytes_or_base64(vk_bytes, "vk_bytes")?;
-    let vk_box = VerifyingKeyBox::new(vk_backend.to_owned(), vk_bytes);
     let proof = iroha_core::zk::confidential_v2::build_confidential_unshield_proof_v3(
-        &chain_id,
-        &asset_definition_id.to_string(),
-        &spend_key,
+        &context.chain_id,
+        &context.asset_definition_id,
+        &context.spend_key,
         &tree_commitments,
         &inputs,
         &outputs,
         public_amount,
-        root_hint,
-        vk_circuit_id,
-        &vk_box,
+        context.root_hint,
+        &context.vk_circuit_id,
+        &context.vk_box,
     )
     .map_err(PyValueError::new_err)?;
     confidential_unshield_proof_v3_py_dict(py, proof)
@@ -6103,39 +6137,30 @@ fn build_confidential_unshield_proof_v3_with_paths_py(
     vk_circuit_id: &str,
     vk_bytes: &Bound<'_, PyAny>,
 ) -> PyResult<Py<PyDict>> {
-    let chain_id = parse_chain_id(chain_id)?;
-    let asset_definition_id: AssetDefinitionId = asset_definition_id.parse().map_err(|err| {
-        PyValueError::new_err(format!(
-            "invalid asset definition id `{asset_definition_id}`: {err}"
-        ))
-    })?;
-    let spend_key = py_fixed_array::<32>(spend_key, "spend_key")?;
+    let context = confidential_proof_py_context(
+        chain_id,
+        asset_definition_id,
+        spend_key,
+        root_hint,
+        vk_backend,
+        vk_circuit_id,
+        vk_bytes,
+    )?;
     let input_paths = parse_confidential_merkle_paths_py(input_paths)?;
     let inputs = parse_confidential_unshield_inputs_py(inputs)?;
     let outputs = parse_confidential_unshield_outputs_py(outputs)?;
     let public_amount = parse_confidential_amount_py(public_amount, "public_amount")?;
-    let root_hint = py_fixed_array::<32>(root_hint, "root_hint")?;
-    let vk_backend = vk_backend.trim();
-    if vk_backend.is_empty() {
-        return Err(PyValueError::new_err("vk_backend must be non-empty"));
-    }
-    let vk_circuit_id = vk_circuit_id.trim();
-    if vk_circuit_id.is_empty() {
-        return Err(PyValueError::new_err("vk_circuit_id must be non-empty"));
-    }
-    let vk_bytes = py_bytes_or_base64(vk_bytes, "vk_bytes")?;
-    let vk_box = VerifyingKeyBox::new(vk_backend.to_owned(), vk_bytes);
     let proof = iroha_core::zk::confidential_v2::build_confidential_unshield_proof_v3_with_paths(
-        &chain_id,
-        &asset_definition_id.to_string(),
-        &spend_key,
+        &context.chain_id,
+        &context.asset_definition_id,
+        &context.spend_key,
         &input_paths,
         &inputs,
         &outputs,
         public_amount,
-        root_hint,
-        vk_circuit_id,
-        &vk_box,
+        context.root_hint,
+        &context.vk_circuit_id,
+        &context.vk_box,
     )
     .map_err(PyValueError::new_err)?;
     confidential_unshield_proof_v3_py_dict(py, proof)
@@ -6328,6 +6353,10 @@ mod tests {
 
     fn authority_fee_payment_json() -> &'static str {
         r#"{"payer":"authority","value":{"charge_limits":[],"gas_limit":null}}"#
+    }
+
+    fn assert_json_field(map: &json::Map, key: &str, expected: json::Value) {
+        assert_eq!(map.get(key), Some(&expected), "unexpected `{key}` value");
     }
 
     #[test]
@@ -6543,6 +6572,80 @@ mod tests {
                 burst_bytes: Some(8 * 1024 * 1024),
             }),
             transport_hints: None,
+        }
+    }
+
+    struct LocalFetchFixture {
+        _tempdir: tempfile::TempDir,
+        payload: Vec<u8>,
+        plan_json: String,
+        providers: Vec<PyLocalProviderSpec>,
+        chunk_count: usize,
+    }
+
+    fn local_fetch_fixture(
+        payload_len: usize,
+        byte_modulus: usize,
+        max_concurrent: usize,
+        include_metadata: bool,
+    ) -> LocalFetchFixture {
+        let tempdir = tempdir().expect("tempdir");
+        let payload = (0..payload_len)
+            .map(|index| (index % byte_modulus) as u8)
+            .collect::<Vec<_>>();
+        let providers = ["alpha", "beta"]
+            .map(|name| {
+                let path = tempdir.path().join(format!("{name}.bin"));
+                fs::write(&path, &payload).expect("write local fetch payload");
+                PyLocalProviderSpec {
+                    name: name.to_owned(),
+                    path: path.to_string_lossy().into_owned(),
+                    max_concurrent: Some(max_concurrent),
+                    weight: None,
+                    metadata: include_metadata.then(|| provider_metadata(&format!("{name}-id"))),
+                }
+            })
+            .to_vec();
+        let plan = CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT)
+            .expect("local fetch plan");
+        let chunk_count = plan
+            .try_chunk_fetch_specs()
+            .expect("valid local fetch plan")
+            .len();
+        LocalFetchFixture {
+            _tempdir: tempdir,
+            payload,
+            plan_json: sorafs_car::fetch_plan::chunk_fetch_plan_to_string(&plan)
+                .expect("serialise local fetch plan"),
+            providers,
+            chunk_count,
+        }
+    }
+
+    fn test_dict_list<'py>(dict: &Bound<'py, PyDict>, key: &str) -> Bound<'py, PyList> {
+        dict.get_item(key)
+            .expect("test dict lookup")
+            .unwrap_or_else(|| panic!("missing test dict field `{key}`"))
+            .cast_into::<PyList>()
+            .unwrap_or_else(|_| panic!("test dict field `{key}` must be a list"))
+    }
+
+    fn assert_receipt_providers(
+        dict: &Bound<'_, PyDict>,
+        expected_count: usize,
+        expected_provider: &str,
+    ) {
+        let receipts = test_dict_list(dict, "chunk_receipts");
+        assert_eq!(receipts.len(), expected_count);
+        for entry in receipts.iter() {
+            let mapping = entry.cast::<PyDict>().expect("chunk receipt dict");
+            let provider = mapping
+                .get_item("provider")
+                .expect("provider lookup")
+                .expect("provider field")
+                .extract::<String>()
+                .expect("provider string");
+            assert_eq!(provider, expected_provider);
         }
     }
 
@@ -6797,8 +6900,9 @@ mod tests {
     }
 
     #[test]
-    fn privacy_bridge_abi_version_python_function_matches_first_release() {
+    fn bridge_abi_versions_match_the_first_release() {
         assert_eq!(privacy_bridge_abi_version_py(), 21);
+        assert_eq!(connect_norito_bridge_abi_version_py(), 21);
     }
 
     #[test]
@@ -6859,15 +6963,6 @@ mod tests {
             iroha_data_model::privacy::PrivacyCompiledProfileCatalogArchiveValidationStatusV1::InvalidCatalog
                 .code()
         );
-    }
-
-    #[test]
-    fn jindo_python_result_separates_classification_from_ledger_effect() {
-        assert_eq!(
-            JINDO_ACTION_EXECUTION_CLASSIFICATION_V1,
-            "action_verification_and_finality_only"
-        );
-        assert_eq!(jindo_action_ledger_effect_v1(), None);
     }
 
     #[test]
@@ -7035,14 +7130,14 @@ mod tests {
 
     #[test]
     fn component_python_results_separate_classification_from_ledger_effect() {
+        let verification_only = "action_verification_and_finality_only";
+        assert_eq!(JINDO_ACTION_EXECUTION_CLASSIFICATION_V1, verification_only);
+        assert_eq!(jindo_action_ledger_effect_v1(), None);
         assert_eq!(
             VERANGE_ACTION_EXECUTION_CLASSIFICATION_V1,
-            "action_verification_and_finality_only"
+            verification_only
         );
-        assert_eq!(
-            VEGA_ACTION_EXECUTION_CLASSIFICATION_V1,
-            "action_verification_and_finality_only"
-        );
+        assert_eq!(VEGA_ACTION_EXECUTION_CLASSIFICATION_V1, verification_only);
     }
 
     #[test]
@@ -7380,6 +7475,10 @@ mod tests {
     fn component_python_inspectors_reject_empty_and_malformed_signed_wire() {
         ensure_python();
         Python::attach(|py| {
+            let result = PyDict::new(py);
+            set_bytes(py, &result, "digest", &[0xA5; 32]).expect("set byte field");
+            set_count(&result, "count", 2, "count overflowed").expect("set count field");
+            assert_eq!(result.len(), 2);
             for malformed in [&[][..], &[0xA5, 0x5A][..]] {
                 assert!(inspect_signed_privacy_verange_action_v1_py(py, malformed).is_err());
                 assert!(inspect_signed_privacy_vega_action_v1_py(py, malformed).is_err());
@@ -7623,12 +7722,36 @@ mod tests {
                 "action_verification_and_finality_only"
             );
             assert_eq!(result.ledger_effect(), None);
-        });
-    }
 
-    #[test]
-    fn native_sdk_bridge_abi_version_is_exactly_twenty_one() {
-        assert_eq!(connect_norito_bridge_abi_version_py(), 21);
+            let expected_statement_bytes = result.statement_bytes;
+            let expected_statement_digest = result.statement_digest;
+            let expected_coefficient_counts = result.coefficient_counts.clone();
+            let result = Py::new(py, result).expect("wrap Jindo result as a Python object");
+            assert_eq!(
+                result
+                    .getattr(py, "statement_bytes")
+                    .expect("generated statement_bytes getter")
+                    .extract::<u32>(py)
+                    .expect("statement_bytes integer"),
+                expected_statement_bytes
+            );
+            assert_eq!(
+                result
+                    .getattr(py, "statement_digest")
+                    .expect("generated statement_digest getter")
+                    .extract::<Vec<u8>>(py)
+                    .expect("statement_digest bytes"),
+                expected_statement_digest
+            );
+            assert_eq!(
+                result
+                    .getattr(py, "coefficient_counts")
+                    .expect("generated coefficient_counts getter")
+                    .extract::<Vec<u32>>(py)
+                    .expect("coefficient_counts list"),
+                expected_coefficient_counts
+            );
+        });
     }
 
     #[test]
@@ -7867,7 +7990,7 @@ mod tests {
     }
 
     #[test]
-    fn python_scoreboard_metadata_records_policy_labels() {
+    fn python_scoreboard_metadata_records_policy_labels_and_defaults() {
         let metadata = python_scoreboard_metadata(
             3,
             0,
@@ -7887,47 +8010,15 @@ mod tests {
         let map = metadata
             .as_object()
             .expect("scoreboard metadata should be an object");
-        assert_eq!(
-            map.get("gateway_provider_count")
-                .and_then(json::Value::as_u64),
-            Some(0)
-        );
-        assert_eq!(
-            map.get("gateway_manifest_provided")
-                .and_then(json::Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            map.get("transport_policy").and_then(json::Value::as_str),
-            Some("direct-only")
-        );
-        assert_eq!(
-            map.get("transport_policy_override")
-                .and_then(json::Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            map.get("transport_policy_override_label")
-                .and_then(json::Value::as_str),
-            Some("direct-only")
-        );
-        assert_eq!(
-            map.get("anonymity_policy").and_then(json::Value::as_str),
-            Some("anon-strict-pq")
-        );
-        assert_eq!(
-            map.get("anonymity_policy_override")
-                .and_then(json::Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            map.get("telemetry_region").and_then(json::Value::as_str),
-            Some("iad-prod")
-        );
-    }
+        assert_json_field(map, "gateway_provider_count", json::Value::from(0_u64));
+        assert_json_field(map, "gateway_manifest_provided", json::Value::Bool(false));
+        assert_json_field(map, "transport_policy", "direct-only".into());
+        assert_json_field(map, "transport_policy_override", json::Value::Bool(true));
+        assert_json_field(map, "transport_policy_override_label", "direct-only".into());
+        assert_json_field(map, "anonymity_policy", "anon-strict-pq".into());
+        assert_json_field(map, "anonymity_policy_override", json::Value::Bool(true));
+        assert_json_field(map, "telemetry_region", "iad-prod".into());
 
-    #[test]
-    fn python_scoreboard_metadata_defaults_soranet_first() {
         let metadata = python_scoreboard_metadata(
             1,
             0,
@@ -7947,27 +8038,11 @@ mod tests {
         let map = metadata
             .as_object()
             .expect("scoreboard metadata should be an object");
-        assert_eq!(
-            map.get("transport_policy").and_then(json::Value::as_str),
-            Some("soranet-first")
-        );
-        assert_eq!(
-            map.get("transport_policy_override")
-                .and_then(json::Value::as_bool),
-            Some(false)
-        );
-        assert!(
-            map.get("transport_policy_override_label")
-                .is_some_and(json::Value::is_null)
-        );
-        assert_eq!(
-            map.get("anonymity_policy").and_then(json::Value::as_str),
-            Some("anon-guard-pq")
-        );
-        assert!(
-            map.get("anonymity_policy_override_label")
-                .is_some_and(json::Value::is_null)
-        );
+        assert_json_field(map, "transport_policy", "soranet-first".into());
+        assert_json_field(map, "transport_policy_override", json::Value::Bool(false));
+        assert_json_field(map, "transport_policy_override_label", json::Value::Null);
+        assert_json_field(map, "anonymity_policy", "anon-guard-pq".into());
+        assert_json_field(map, "anonymity_policy_override_label", json::Value::Null);
     }
 
     #[test]
@@ -8076,16 +8151,8 @@ mod tests {
         let map = metadata
             .as_object()
             .expect("scoreboard metadata should be an object");
-        assert_eq!(
-            map.get("gateway_provider_count")
-                .and_then(json::Value::as_u64),
-            Some(2)
-        );
-        assert_eq!(
-            map.get("gateway_manifest_provided")
-                .and_then(json::Value::as_bool),
-            Some(true)
-        );
+        assert_json_field(map, "gateway_provider_count", json::Value::from(2_u64));
+        assert_json_field(map, "gateway_manifest_provided", json::Value::Bool(true));
     }
 
     #[test]
@@ -8829,8 +8896,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_time_trigger_kwargs_handles_known_arguments() {
+    fn parse_time_trigger_kwargs_accepts_known_and_rejects_unknown_arguments() {
         ensure_python();
+        assert!(parse_trigger_id("").is_err());
         Python::attach(|py| {
             let kwargs = PyDict::new(py);
             kwargs.set_item("period_ms", 150_u64).unwrap();
@@ -8840,13 +8908,7 @@ mod tests {
             assert_eq!(parsed.period_ms, Some(150));
             assert_eq!(parsed.repeats, Some(3));
             assert!(parsed.metadata.is_some());
-        });
-    }
 
-    #[test]
-    fn parse_time_trigger_kwargs_rejects_unknown_keys() {
-        ensure_python();
-        Python::attach(|py| {
             let kwargs = PyDict::new(py);
             kwargs.set_item("unexpected", 1).unwrap();
             let err = parse_time_trigger_kwargs(Some(&kwargs)).expect_err("expect error");
@@ -9136,42 +9198,13 @@ mod tests {
     #[test]
     fn sorafs_multi_fetch_local_executes_plan() {
         ensure_python();
-        let tempdir = tempdir().expect("tempdir");
-        let payload = (0..(8 * 1024))
-            .map(|idx| (idx % 251) as u8)
-            .collect::<Vec<_>>();
-        let alpha_path = tempdir.path().join("alpha.bin");
-        let beta_path = tempdir.path().join("beta.bin");
-        fs::write(&alpha_path, &payload).expect("write alpha payload");
-        fs::write(&beta_path, &payload).expect("write beta payload");
-
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let plan_json =
-            sorafs_car::fetch_plan::chunk_fetch_plan_to_string(&plan).expect("serialise plan");
-
-        let providers = vec![
-            PyLocalProviderSpec {
-                name: "alpha".to_owned(),
-                path: alpha_path.to_string_lossy().into_owned(),
-                max_concurrent: Some(1),
-                weight: None,
-                metadata: None,
-            },
-            PyLocalProviderSpec {
-                name: "beta".to_owned(),
-                path: beta_path.to_string_lossy().into_owned(),
-                max_concurrent: Some(1),
-                weight: None,
-                metadata: None,
-            },
-        ];
+        let fixture = local_fetch_fixture(8 * 1024, 251, 1, false);
 
         Python::attach(|py| {
             let result = sorafs_multi_fetch_local_py(
                 py,
-                &plan_json,
-                providers.clone(),
+                &fixture.plan_json,
+                fixture.providers.clone(),
                 Some(PyMultiFetchOptions {
                     max_peers: Some(1),
                     ..Default::default()
@@ -9185,7 +9218,7 @@ mod tests {
                 .expect("payload key")
                 .expect("payload missing");
             let payload_value = payload_obj.cast::<PyBytes>().expect("payload bytes");
-            assert_eq!(payload_value.as_bytes(), payload.as_slice());
+            assert_eq!(payload_value.as_bytes(), fixture.payload.as_slice());
 
             let reports_obj = dict
                 .get_item("provider_reports")
@@ -9203,29 +9236,7 @@ mod tests {
                 .expect("provider str");
             assert_eq!(provider_name, "alpha");
 
-            let receipts_obj = dict
-                .get_item("chunk_receipts")
-                .expect("chunk_receipts key")
-                .expect("chunk_receipts missing");
-            let receipts = receipts_obj.cast::<PyList>().expect("chunk_receipts list");
-            assert_eq!(
-                receipts.len(),
-                plan.try_chunk_fetch_specs().expect("valid CAR plan").len()
-            );
-            assert!(receipts.iter().all(|entry| {
-                entry
-                    .cast::<PyDict>()
-                    .ok()
-                    .and_then(|mapping| {
-                        mapping
-                            .get_item("provider")
-                            .ok()
-                            .and_then(|opt| opt)
-                            .and_then(|value| value.extract::<String>().ok())
-                    })
-                    .map(|value| value == "alpha")
-                    .unwrap_or(false)
-            }));
+            assert_receipt_providers(dict, fixture.chunk_count, "alpha");
         });
     }
 
@@ -9254,36 +9265,7 @@ mod tests {
     #[test]
     fn sorafs_multi_fetch_local_returns_scoreboard_and_filters_providers() {
         ensure_python();
-        let tempdir = tempdir().expect("tempdir");
-        let payload = (0..(4 * 1024))
-            .map(|idx| (idx % 191) as u8)
-            .collect::<Vec<_>>();
-        let alpha_path = tempdir.path().join("alpha.bin");
-        let beta_path = tempdir.path().join("beta.bin");
-        fs::write(&alpha_path, &payload).expect("write alpha payload");
-        fs::write(&beta_path, &payload).expect("write beta payload");
-
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let plan_json =
-            sorafs_car::fetch_plan::chunk_fetch_plan_to_string(&plan).expect("serialise plan");
-
-        let providers = vec![
-            PyLocalProviderSpec {
-                name: "alpha".to_owned(),
-                path: alpha_path.to_string_lossy().into_owned(),
-                max_concurrent: Some(2),
-                weight: None,
-                metadata: Some(provider_metadata("alpha-id")),
-            },
-            PyLocalProviderSpec {
-                name: "beta".to_owned(),
-                path: beta_path.to_string_lossy().into_owned(),
-                max_concurrent: Some(2),
-                weight: None,
-                metadata: Some(provider_metadata("beta-id")),
-            },
-        ];
+        let fixture = local_fetch_fixture(4 * 1024, 191, 2, true);
 
         Python::attach(|py| {
             let telemetry = vec![
@@ -9312,8 +9294,8 @@ mod tests {
             ];
             let result = sorafs_multi_fetch_local_py(
                 py,
-                &plan_json,
-                providers.clone(),
+                &fixture.plan_json,
+                fixture.providers.clone(),
                 Some(PyMultiFetchOptions {
                     use_scoreboard: Some(true),
                     return_scoreboard: Some(true),
@@ -9395,70 +9377,20 @@ mod tests {
                 .expect("provider str");
             assert_eq!(provider_name, "alpha");
 
-            let receipts_obj = dict
-                .get_item("chunk_receipts")
-                .expect("chunk_receipts")
-                .expect("chunk_receipts missing");
-            let receipts = receipts_obj.cast::<PyList>().expect("chunk_receipts list");
-            assert_eq!(
-                receipts.len(),
-                plan.try_chunk_fetch_specs().expect("valid CAR plan").len()
-            );
-            assert!(receipts.iter().all(|entry| {
-                entry
-                    .cast::<PyDict>()
-                    .ok()
-                    .and_then(|mapping| {
-                        mapping
-                            .get_item("provider")
-                            .ok()
-                            .and_then(|opt| opt)
-                            .and_then(|value| value.extract::<String>().ok())
-                    })
-                    .map(|value| value == "alpha")
-                    .unwrap_or(false)
-            }));
+            assert_receipt_providers(dict, fixture.chunk_count, "alpha");
         });
     }
 
     #[test]
     fn sorafs_multi_fetch_local_applies_score_policy() {
         ensure_python();
-        let tempdir = tempdir().expect("tempdir");
-        let payload = (0..256).map(|idx| (idx % 127) as u8).collect::<Vec<_>>();
-        let alpha_path = tempdir.path().join("alpha_policy.bin");
-        let beta_path = tempdir.path().join("beta_policy.bin");
-        fs::write(&alpha_path, &payload).expect("write alpha payload");
-        fs::write(&beta_path, &payload).expect("write beta payload");
-
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let plan_json =
-            sorafs_car::fetch_plan::chunk_fetch_plan_to_string(&plan).expect("serialise plan");
-        let chunk_count = plan.try_chunk_fetch_specs().expect("valid CAR plan").len() as u64;
-
-        let providers = vec![
-            PyLocalProviderSpec {
-                name: "alpha".to_owned(),
-                path: alpha_path.to_string_lossy().into_owned(),
-                max_concurrent: Some(1),
-                weight: None,
-                metadata: None,
-            },
-            PyLocalProviderSpec {
-                name: "beta".to_owned(),
-                path: beta_path.to_string_lossy().into_owned(),
-                max_concurrent: Some(1),
-                weight: None,
-                metadata: None,
-            },
-        ];
+        let fixture = local_fetch_fixture(256, 127, 1, false);
 
         Python::attach(|py| {
             let denied = sorafs_multi_fetch_local_py(
                 py,
-                &plan_json,
-                providers.clone(),
+                &fixture.plan_json,
+                fixture.providers.clone(),
                 Some(PyMultiFetchOptions {
                     deny_providers: Some(vec!["alpha".to_string()]),
                     ..Default::default()
@@ -9496,34 +9428,13 @@ mod tests {
                 }
             }
             assert_eq!(alpha_successes.unwrap_or_default(), 0);
-            assert_eq!(beta_successes, Some(chunk_count));
-
-            let denied_receipts_obj = denied_dict
-                .get_item("chunk_receipts")
-                .expect("chunk_receipts")
-                .expect("chunk_receipts missing");
-            let denied_receipts = denied_receipts_obj
-                .cast::<PyList>()
-                .expect("chunk_receipts list");
-            assert!(denied_receipts.iter().all(|entry| {
-                entry
-                    .cast::<PyDict>()
-                    .ok()
-                    .and_then(|mapping| {
-                        mapping
-                            .get_item("provider")
-                            .ok()
-                            .and_then(|opt| opt)
-                            .and_then(|value| value.extract::<String>().ok())
-                    })
-                    .map(|value| value == "beta")
-                    .unwrap_or(false)
-            }));
+            assert_eq!(beta_successes, Some(fixture.chunk_count as u64));
+            assert_receipt_providers(denied_dict, fixture.chunk_count, "beta");
 
             let boosted = sorafs_multi_fetch_local_py(
                 py,
-                &plan_json,
-                providers,
+                &fixture.plan_json,
+                fixture.providers.clone(),
                 Some(PyMultiFetchOptions {
                     boost_providers: Some(vec![PyProviderBoost {
                         provider: "beta".to_string(),
@@ -9534,50 +9445,23 @@ mod tests {
             )
             .expect("multi-fetch with boost policy succeeds");
             let boosted_dict = boosted.bind(py);
-            let boosted_receipts_obj = boosted_dict
-                .get_item("chunk_receipts")
-                .expect("chunk_receipts")
-                .expect("chunk_receipts missing");
-            let boosted_receipts = boosted_receipts_obj
-                .cast::<PyList>()
-                .expect("chunk_receipts list");
-            assert!(boosted_receipts.iter().all(|entry| {
-                entry
-                    .cast::<PyDict>()
-                    .ok()
-                    .and_then(|mapping| {
-                        mapping
-                            .get_item("provider")
-                            .ok()
-                            .and_then(|opt| opt)
-                            .and_then(|value| value.extract::<String>().ok())
-                    })
-                    .map(|value| value == "beta")
-                    .unwrap_or(false)
-            }));
+            assert_receipt_providers(boosted_dict, fixture.chunk_count, "beta");
         });
     }
 
-    fn expect_poseidon2(a: u64, b: u64, gpu: Option<u64>) {
-        let expected = ivm::poseidon2(a, b);
+    fn expect_cuda_u64(expected: u64, gpu: Option<u64>) {
         match gpu {
             Some(value) => assert_eq!(value, expected),
             None => assert!(!super::cuda_available_py() || super::cuda_disabled_py()),
         }
     }
 
-    fn expect_poseidon6(inputs: [u64; 6], gpu: Option<u64>) {
-        let expected = ivm::poseidon6(inputs);
-        match gpu {
-            Some(value) => assert_eq!(value, expected),
-            None => assert!(!super::cuda_available_py() || super::cuda_disabled_py()),
-        }
-    }
-
-    fn expect_bn254<F>(a: [u64; 4], b: [u64; 4], gpu: Option<[u64; 4]>, reference_impl: F)
-    where
-        F: Fn(FieldElem, FieldElem) -> FieldElem,
-    {
+    fn expect_bn254(
+        a: [u64; 4],
+        b: [u64; 4],
+        gpu: Option<[u64; 4]>,
+        reference_impl: fn(FieldElem, FieldElem) -> FieldElem,
+    ) {
         let expected = reference_impl(FieldElem(a), FieldElem(b)).0;
         match gpu {
             Some(value) => assert_eq!(value, expected),
@@ -9585,14 +9469,12 @@ mod tests {
         }
     }
 
-    fn expect_bn254_many<F>(
+    fn expect_bn254_many(
         lhs: &[[u64; 4]],
         rhs: &[[u64; 4]],
         gpu: Option<Vec<[u64; 4]>>,
-        reference_impl: F,
-    ) where
-        F: Fn(FieldElem, FieldElem) -> FieldElem,
-    {
+        reference_impl: fn(FieldElem, FieldElem) -> FieldElem,
+    ) {
         let expected: Vec<[u64; 4]> = lhs
             .iter()
             .copied()
@@ -9606,47 +9488,24 @@ mod tests {
     }
 
     #[test]
-    fn cuda_probes_reflect_ivm_state() {
+    fn cuda_wrappers_match_cpu() {
         assert_eq!(super::cuda_available_py(), ivm::cuda_available());
         assert_eq!(super::cuda_disabled_py(), ivm::cuda_disabled());
-    }
-
-    #[test]
-    fn poseidon2_wrapper_matches_cpu() {
-        expect_poseidon2(1, 2, super::poseidon2_cuda_py(1, 2));
-    }
-
-    #[test]
-    fn poseidon6_wrapper_matches_cpu() {
-        expect_poseidon6(
-            [1, 2, 3, 4, 5, 6],
+        expect_cuda_u64(ivm::poseidon2(1, 2), super::poseidon2_cuda_py(1, 2));
+        let poseidon6_inputs = [1, 2, 3, 4, 5, 6];
+        expect_cuda_u64(
+            ivm::poseidon6(poseidon6_inputs),
             super::poseidon6_cuda_py([1, 2, 3, 4, 5, 6]),
         );
-    }
-
-    #[test]
-    fn bn254_add_wrapper_matches_cpu() {
         let a = [1, 0, 0, 0];
         let b = [2, 0, 0, 0];
         expect_bn254(a, b, super::bn254_add_cuda_py(a, b), bn254_vec::add);
-    }
-
-    #[test]
-    fn bn254_sub_wrapper_matches_cpu() {
         let a = [5, 0, 0, 0];
         let b = [3, 0, 0, 0];
         expect_bn254(a, b, super::bn254_sub_cuda_py(a, b), bn254_vec::sub);
-    }
-
-    #[test]
-    fn bn254_mul_wrapper_matches_cpu() {
         let a = [7, 0, 0, 0];
         let b = [11, 0, 0, 0];
         expect_bn254(a, b, super::bn254_mul_cuda_py(a, b), bn254_vec::mul);
-    }
-
-    #[test]
-    fn bn254_add_many_wrapper_matches_cpu() {
         let lhs = vec![[1, 0, 0, 0], [2, 0, 0, 0], [9, 0, 0, 0]];
         let rhs = vec![[2, 0, 0, 0], [3, 0, 0, 0], [4, 0, 0, 0]];
         expect_bn254_many(
@@ -9661,10 +9520,6 @@ mod tests {
         } else {
             assert!(empty.is_none());
         }
-    }
-
-    #[test]
-    fn bn254_sub_many_wrapper_matches_cpu() {
         let lhs = vec![[5, 0, 0, 0], [8, 0, 0, 0], [13, 0, 0, 0]];
         let rhs = vec![[3, 0, 0, 0], [2, 0, 0, 0], [6, 0, 0, 0]];
         expect_bn254_many(
@@ -9673,10 +9528,6 @@ mod tests {
             super::bn254_sub_cuda_many_py(lhs.clone(), rhs.clone()),
             bn254_vec::sub_scalar,
         );
-    }
-
-    #[test]
-    fn bn254_mul_many_wrapper_matches_cpu() {
         let lhs = vec![[7, 0, 0, 0], [11, 0, 0, 0], [5, 0, 0, 0]];
         let rhs = vec![[11, 0, 0, 0], [7, 0, 0, 0], [9, 0, 0, 0]];
         expect_bn254_many(
@@ -10168,11 +10019,27 @@ fn json_string_value(value: json::Value, context: &str) -> PyResult<String> {
     }
 }
 
+fn parse_rwa_id(value: &str) -> PyResult<RwaId> {
+    value
+        .parse()
+        .map_err(|err| PyValueError::new_err(format!("invalid RWA id `{value}`: {err}")))
+}
+
+fn parse_trigger_id(value: &str) -> PyResult<TriggerId> {
+    value
+        .parse()
+        .map_err(|err| PyValueError::new_err(format!("invalid trigger id `{value}`: {err}")))
+}
+
+fn parse_metadata_key(value: &str) -> PyResult<Name> {
+    value
+        .parse()
+        .map_err(|err| PyValueError::new_err(format!("invalid metadata key `{value}`: {err}")))
+}
+
 fn json_rwa_id_value(value: json::Value, context: &str) -> PyResult<RwaId> {
     let literal = json_string_value(value, context)?;
-    literal
-        .parse()
-        .map_err(|err| PyValueError::new_err(format!("invalid RWA id `{literal}`: {err}")))
+    parse_rwa_id(&literal)
 }
 
 fn json_rwa_parent_refs_value(value: json::Value, context: &str) -> PyResult<Vec<RwaParentRef>> {
@@ -10446,8 +10313,8 @@ fn parse_transfer_asset_batch_entries(
                     "duplicate payment id `{leg_id}`"
                 )));
             }
-            let destination = parse_account_id(&json_object_string(&mut fields, "to", &context)?)?;
-            ensure_ed25519_account(&destination)?;
+            let destination =
+                parse_ed25519_account(&json_object_string(&mut fields, "to", &context)?)?;
             let amount = parse_typed_quantity(
                 &json_object_string(&mut fields, "amount", &context)?,
                 "payment amount",
@@ -10840,8 +10707,7 @@ struct PyAccountId {
 impl PyAccountId {
     #[new]
     fn new(value: &str) -> PyResult<Self> {
-        let id = parse_account_id(value)?;
-        ensure_ed25519_account(&id)?;
+        let id = parse_ed25519_account(value)?;
         Ok(Self { inner: id })
     }
 
@@ -10889,9 +10755,7 @@ struct PyAssetDefinitionId {
 impl PyAssetDefinitionId {
     #[new]
     fn new(value: &str) -> PyResult<Self> {
-        let inner = value.parse().map_err(|err| {
-            PyValueError::new_err(format!("invalid asset definition id `{value}`: {err}"))
-        })?;
+        let inner = parse_asset_definition_id(value)?;
         Ok(Self { inner })
     }
 
@@ -11363,8 +11227,7 @@ impl Instruction {
         program_id: &str,
         beneficiary: &str,
     ) -> PyResult<Self> {
-        let beneficiary = parse_account_id(beneficiary)?;
-        ensure_ed25519_account(&beneficiary)?;
+        let beneficiary = parse_ed25519_account(beneficiary)?;
         Ok(Instruction::new(
             iroha_data_model::isi::nexus::EnrollFeeSponsorBeneficiary {
                 program_id: parse_fee_sponsor_program_id(program_id)?,
@@ -11381,8 +11244,7 @@ impl Instruction {
         program_id: &str,
         beneficiary: &str,
     ) -> PyResult<Self> {
-        let beneficiary = parse_account_id(beneficiary)?;
-        ensure_ed25519_account(&beneficiary)?;
+        let beneficiary = parse_ed25519_account(beneficiary)?;
         Ok(Instruction::new(
             iroha_data_model::isi::nexus::UnenrollFeeSponsorBeneficiary {
                 program_id: parse_fee_sponsor_program_id(program_id)?,
@@ -11441,8 +11303,7 @@ impl Instruction {
                 "invalid fee sponsor asset definition `{asset_definition_id}`: {err}"
             ))
         })?;
-        let destination = parse_account_id(destination)?;
-        ensure_ed25519_account(&destination)?;
+        let destination = parse_ed25519_account(destination)?;
         Ok(Instruction::new(
             iroha_data_model::isi::nexus::WithdrawFeeSponsorProgram {
                 program_id: parse_fee_sponsor_program_id(program_id)?,
@@ -11503,15 +11364,8 @@ impl Instruction {
         confidential_policy: Option<&str>,
         metadata: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Self> {
-        let definition_id: AssetDefinitionId = definition_id.parse().map_err(|err| {
-            PyValueError::new_err(format!(
-                "invalid asset definition id `{definition_id}`: {err}"
-            ))
-        })?;
-        {
-            let owner = parse_account_id(owner)?;
-            ensure_ed25519_account(&owner)?;
-        }
+        let definition_id = parse_asset_definition_id(definition_id)?;
+        let _owner = parse_ed25519_account(owner)?;
 
         let spec = numeric_spec_from_optional_scale(scale)?;
         let mut new_asset = AssetDefinition::new(definition_id, spec);
@@ -11569,11 +11423,7 @@ impl Instruction {
         vk_unshield: Option<&Bound<'py, PyAny>>,
         vk_shield: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Self> {
-        let asset: AssetDefinitionId = asset_definition_id.parse().map_err(|err| {
-            PyValueError::new_err(format!(
-                "invalid asset definition id `{asset_definition_id}`: {err}"
-            ))
-        })?;
+        let asset = parse_asset_definition_id(asset_definition_id)?;
         let instruction = RegisterZkAsset::new(
             asset,
             parse_zk_asset_mode(mode)?,
@@ -11606,13 +11456,8 @@ impl Instruction {
         nonce: &Bound<'py, PyAny>,
         ciphertext: &Bound<'py, PyAny>,
     ) -> PyResult<Self> {
-        let asset: AssetDefinitionId = asset_definition_id.parse().map_err(|err| {
-            PyValueError::new_err(format!(
-                "invalid asset definition id `{asset_definition_id}`: {err}"
-            ))
-        })?;
-        let from = parse_account_id(from_account_id)?;
-        ensure_ed25519_account(&from)?;
+        let asset = parse_asset_definition_id(asset_definition_id)?;
+        let from = parse_ed25519_account(from_account_id)?;
         let amount = parse_asset_quantity(amount, "amount")?;
         let note_commitment = py_fixed_array::<32>(note_commitment, "note_commitment")?;
         let ephemeral_public_key =
@@ -11638,11 +11483,7 @@ impl Instruction {
         proof: &Bound<'py, PyAny>,
         root_hint: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Self> {
-        let asset: AssetDefinitionId = asset_definition_id.parse().map_err(|err| {
-            PyValueError::new_err(format!(
-                "invalid asset definition id `{asset_definition_id}`: {err}"
-            ))
-        })?;
+        let asset = parse_asset_definition_id(asset_definition_id)?;
         let inputs = py_fixed_array_list(inputs, "inputs")?;
         if inputs.is_empty() {
             return Err(PyValueError::new_err(
@@ -11676,13 +11517,8 @@ impl Instruction {
         outputs: Option<&Bound<'py, PyAny>>,
         root_hint: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Self> {
-        let asset: AssetDefinitionId = asset_definition_id.parse().map_err(|err| {
-            PyValueError::new_err(format!(
-                "invalid asset definition id `{asset_definition_id}`: {err}"
-            ))
-        })?;
-        let to = parse_account_id(to_account_id)?;
-        ensure_ed25519_account(&to)?;
+        let asset = parse_asset_definition_id(asset_definition_id)?;
+        let to = parse_ed25519_account(to_account_id)?;
         let public_amount = parse_asset_quantity(public_amount, "public_amount")?;
         let inputs = py_fixed_array_list(inputs, "inputs")?;
         if inputs.is_empty() {
@@ -11735,8 +11571,7 @@ impl Instruction {
         destination: &str,
     ) -> PyResult<Self> {
         let asset_id = parse_asset_id(asset_id)?;
-        let destination: AccountId = parse_account_id(destination)?;
-        ensure_ed25519_account(&destination)?;
+        let destination = parse_ed25519_account(destination)?;
         let quantity = parse_asset_quantity(quantity, "asset quantity")?;
         let instruction = Transfer::asset_quantity(asset_id, quantity, destination);
         Ok(Instruction::new(instruction.into()))
@@ -11751,13 +11586,8 @@ impl Instruction {
         payments_json: &str,
         mode: &str,
     ) -> PyResult<Self> {
-        let source = parse_account_id(source_account)?;
-        ensure_ed25519_account(&source)?;
-        let asset_definition: AssetDefinitionId = asset_definition_id.parse().map_err(|error| {
-            PyValueError::new_err(format!(
-                "invalid asset definition id `{asset_definition_id}`: {error}"
-            ))
-        })?;
+        let source = parse_ed25519_account(source_account)?;
+        let asset_definition = parse_asset_definition_id(asset_definition_id)?;
         let entries =
             parse_transfer_asset_batch_entries(payments_json, &source, &asset_definition)?;
         let mode = match mode {
@@ -11785,14 +11615,8 @@ impl Instruction {
         outgoing: &str,
         reason: Option<String>,
     ) -> PyResult<Self> {
-        let account_id = parse_account_id(account_id)?;
-        ensure_ed25519_account(&account_id)?;
-        let asset_definition_id: AssetDefinitionId =
-            asset_definition_id.parse().map_err(|error| {
-                PyValueError::new_err(format!(
-                    "invalid asset definition id `{asset_definition_id}`: {error}"
-                ))
-            })?;
+        let account_id = parse_ed25519_account(account_id)?;
+        let asset_definition_id = parse_asset_definition_id(asset_definition_id)?;
         iroha_data_model::asset::validate_asset_transfer_availability_reason(reason.as_deref())
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         let parse_availability = |value: &str, field: &str| match value {
@@ -11824,14 +11648,8 @@ impl Instruction {
         asset_definition_id: &str,
         blacklisted: bool,
     ) -> PyResult<Self> {
-        let account_id = parse_account_id(account_id)?;
-        ensure_ed25519_account(&account_id)?;
-        let asset_definition_id: AssetDefinitionId =
-            asset_definition_id.parse().map_err(|error| {
-                PyValueError::new_err(format!(
-                    "invalid asset definition id `{asset_definition_id}`: {error}"
-                ))
-            })?;
+        let account_id = parse_ed25519_account(account_id)?;
+        let asset_definition_id = parse_asset_definition_id(asset_definition_id)?;
         Ok(Instruction::new(
             SetAssetTransferBlacklist::new(account_id, asset_definition_id, blacklisted).into(),
         ))
@@ -11844,14 +11662,8 @@ impl Instruction {
         asset_definition_id: &str,
         limits: &Bound<'_, PyAny>,
     ) -> PyResult<Self> {
-        let account_id = parse_account_id(account_id)?;
-        ensure_ed25519_account(&account_id)?;
-        let asset_definition_id: AssetDefinitionId =
-            asset_definition_id.parse().map_err(|error| {
-                PyValueError::new_err(format!(
-                    "invalid asset definition id `{asset_definition_id}`: {error}"
-                ))
-            })?;
+        let account_id = parse_ed25519_account(account_id)?;
+        let asset_definition_id = parse_asset_definition_id(asset_definition_id)?;
         Ok(Instruction::new(
             SetAssetTransferControl::new(
                 account_id,
@@ -11869,14 +11681,8 @@ impl Instruction {
         asset_definition_id: &str,
         holding_limit: Option<&str>,
     ) -> PyResult<Self> {
-        let account_id = parse_account_id(account_id)?;
-        ensure_ed25519_account(&account_id)?;
-        let asset_definition_id: AssetDefinitionId =
-            asset_definition_id.parse().map_err(|error| {
-                PyValueError::new_err(format!(
-                    "invalid asset definition id `{asset_definition_id}`: {error}"
-                ))
-            })?;
+        let account_id = parse_ed25519_account(account_id)?;
+        let asset_definition_id = parse_asset_definition_id(asset_definition_id)?;
         let holding_limit = holding_limit
             .map(|value| parse_typed_quantity(value, "asset holding limit"))
             .transpose()?;
@@ -11899,17 +11705,11 @@ impl Instruction {
         evidence_hashes: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Self> {
         let escrow_id = parse_escrow_id(escrow_id, "escrow_id")?;
-        let asset_definition: AssetDefinitionId = asset_definition_id.parse().map_err(|err| {
-            PyValueError::new_err(format!(
-                "invalid asset definition id `{asset_definition_id}`: {err}"
-            ))
-        })?;
-        let destination = parse_account_id(destination)?;
-        ensure_ed25519_account(&destination)?;
+        let asset_definition = parse_asset_definition_id(asset_definition_id)?;
+        let destination = parse_ed25519_account(destination)?;
         let release_authority = match release_authority {
             Some(value) => {
-                let account = parse_account_id(value)?;
-                ensure_ed25519_account(&account)?;
+                let account = parse_ed25519_account(value)?;
                 Some(account)
             }
             None => None,
@@ -11949,13 +11749,8 @@ impl Instruction {
             ));
         }
         let escrow_id = parse_escrow_id(escrow_id, "escrow_id")?;
-        let asset_definition: AssetDefinitionId = asset_definition_id.parse().map_err(|err| {
-            PyValueError::new_err(format!(
-                "invalid asset definition id `{asset_definition_id}`: {err}"
-            ))
-        })?;
-        let beneficiary = parse_account_id(beneficiary)?;
-        ensure_ed25519_account(&beneficiary)?;
+        let asset_definition = parse_asset_definition_id(asset_definition_id)?;
+        let beneficiary = parse_ed25519_account(beneficiary)?;
         let amount = parse_typed_quantity(amount, "conditional escrow amount")?;
         if amount.is_zero() {
             return Err(PyValueError::new_err(
@@ -12076,8 +11871,7 @@ impl Instruction {
         name: &str,
         payload: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Self> {
-        let destination: AccountId = parse_account_id(destination)?;
-        ensure_ed25519_account(&destination)?;
+        let destination = parse_ed25519_account(destination)?;
         let permission_name: Ident = name.parse().map_err(|err| {
             PyValueError::new_err(format!("invalid permission name `{name}`: {err}"))
         })?;
@@ -12095,8 +11889,7 @@ impl Instruction {
         name: &str,
         payload: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Self> {
-        let destination: AccountId = parse_account_id(destination)?;
-        ensure_ed25519_account(&destination)?;
+        let destination = parse_ed25519_account(destination)?;
         let permission_name: Ident = name.parse().map_err(|err| {
             PyValueError::new_err(format!("invalid permission name `{name}`: {err}"))
         })?;
@@ -12114,11 +11907,8 @@ impl Instruction {
         key: &str,
         value: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Self> {
-        let account_id = parse_account_id(account_id)?;
-        ensure_ed25519_account(&account_id)?;
-        let key: Name = key
-            .parse()
-            .map_err(|err| PyValueError::new_err(format!("invalid metadata key `{key}`: {err}")))?;
+        let account_id = parse_ed25519_account(account_id)?;
+        let key = parse_metadata_key(key)?;
         let json_value = py_to_json_value(cls.py(), value)?;
         let instruction = SetKeyValue::account(account_id, key, json_value);
         Ok(Instruction::new(instruction.into()))
@@ -12130,11 +11920,8 @@ impl Instruction {
         account_id: &str,
         key: &str,
     ) -> PyResult<Self> {
-        let account_id = parse_account_id(account_id)?;
-        ensure_ed25519_account(&account_id)?;
-        let key: Name = key
-            .parse()
-            .map_err(|err| PyValueError::new_err(format!("invalid metadata key `{key}`: {err}")))?;
+        let account_id = parse_ed25519_account(account_id)?;
+        let key = parse_metadata_key(key)?;
         let instruction = RemoveKeyValue::account(account_id, key);
         Ok(Instruction::new(instruction.into()))
     }
@@ -12170,14 +11957,11 @@ impl Instruction {
         let agreement_id = RepoAgreementId::from_str(agreement_id).map_err(|err| {
             PyValueError::new_err(format!("invalid repo agreement id `{agreement_id}`: {err}"))
         })?;
-        let initiator = parse_account_id(initiator)?;
-        ensure_ed25519_account(&initiator)?;
-        let counterparty = parse_account_id(counterparty)?;
-        ensure_ed25519_account(&counterparty)?;
+        let initiator = parse_ed25519_account(initiator)?;
+        let counterparty = parse_ed25519_account(counterparty)?;
         let custodian = match custodian {
             Some(value) => {
-                let account = parse_account_id(value)?;
-                ensure_ed25519_account(&account)?;
+                let account = parse_ed25519_account(value)?;
                 Some(account)
             }
             None => None,
@@ -12296,10 +12080,8 @@ impl Instruction {
         domain_id: &str,
         destination: &str,
     ) -> PyResult<Self> {
-        let source = parse_account_id(source)?;
-        ensure_ed25519_account(&source)?;
-        let destination = parse_account_id(destination)?;
-        ensure_ed25519_account(&destination)?;
+        let source = parse_ed25519_account(source)?;
+        let destination = parse_ed25519_account(destination)?;
         let domain_id = DomainId::parse_fully_qualified(domain_id).map_err(|err| {
             PyValueError::new_err(format!("invalid domain id `{domain_id}`: {err}"))
         })?;
@@ -12314,15 +12096,9 @@ impl Instruction {
         definition_id: &str,
         destination: &str,
     ) -> PyResult<Self> {
-        let source = parse_account_id(source)?;
-        ensure_ed25519_account(&source)?;
-        let destination = parse_account_id(destination)?;
-        ensure_ed25519_account(&destination)?;
-        let definition_id: AssetDefinitionId = definition_id.parse().map_err(|err| {
-            PyValueError::new_err(format!(
-                "invalid asset definition id `{definition_id}`: {err}"
-            ))
-        })?;
+        let source = parse_ed25519_account(source)?;
+        let destination = parse_ed25519_account(destination)?;
+        let definition_id = parse_asset_definition_id(definition_id)?;
         let instruction = Transfer::asset_definition(source, definition_id, destination);
         Ok(Instruction::new(instruction.into()))
     }
@@ -12334,10 +12110,8 @@ impl Instruction {
         nft_id: &str,
         destination: &str,
     ) -> PyResult<Self> {
-        let source = parse_account_id(source)?;
-        ensure_ed25519_account(&source)?;
-        let destination = parse_account_id(destination)?;
-        ensure_ed25519_account(&destination)?;
+        let source = parse_ed25519_account(source)?;
+        let destination = parse_ed25519_account(destination)?;
         let nft_id: NftId = nft_id
             .parse()
             .map_err(|err| PyValueError::new_err(format!("invalid NFT id `{nft_id}`: {err}")))?;
@@ -12353,13 +12127,9 @@ impl Instruction {
         quantity: &str,
         destination: &str,
     ) -> PyResult<Self> {
-        let source = parse_account_id(source)?;
-        ensure_ed25519_account(&source)?;
-        let destination = parse_account_id(destination)?;
-        ensure_ed25519_account(&destination)?;
-        let rwa_id: RwaId = rwa_id
-            .parse()
-            .map_err(|err| PyValueError::new_err(format!("invalid RWA id `{rwa_id}`: {err}")))?;
+        let source = parse_ed25519_account(source)?;
+        let destination = parse_ed25519_account(destination)?;
+        let rwa_id = parse_rwa_id(rwa_id)?;
         let quantity = parse_typed_quantity(quantity, "RWA transfer quantity")?;
         let instruction = iroha_data_model::isi::rwa::TransferRwa {
             source,
@@ -12372,9 +12142,7 @@ impl Instruction {
 
     #[classmethod]
     fn redeem_rwa(_cls: &Bound<'_, PyType>, rwa_id: &str, quantity: &str) -> PyResult<Self> {
-        let rwa_id: RwaId = rwa_id
-            .parse()
-            .map_err(|err| PyValueError::new_err(format!("invalid RWA id `{rwa_id}`: {err}")))?;
+        let rwa_id = parse_rwa_id(rwa_id)?;
         let quantity = parse_typed_quantity(quantity, "RWA redeem quantity")?;
         let instruction = iroha_data_model::isi::rwa::RedeemRwa {
             rwa: rwa_id,
@@ -12385,27 +12153,21 @@ impl Instruction {
 
     #[classmethod]
     fn freeze_rwa(_cls: &Bound<'_, PyType>, rwa_id: &str) -> PyResult<Self> {
-        let rwa_id: RwaId = rwa_id
-            .parse()
-            .map_err(|err| PyValueError::new_err(format!("invalid RWA id `{rwa_id}`: {err}")))?;
+        let rwa_id = parse_rwa_id(rwa_id)?;
         let instruction = iroha_data_model::isi::rwa::FreezeRwa { rwa: rwa_id };
         Ok(Instruction::new(instruction.into()))
     }
 
     #[classmethod]
     fn unfreeze_rwa(_cls: &Bound<'_, PyType>, rwa_id: &str) -> PyResult<Self> {
-        let rwa_id: RwaId = rwa_id
-            .parse()
-            .map_err(|err| PyValueError::new_err(format!("invalid RWA id `{rwa_id}`: {err}")))?;
+        let rwa_id = parse_rwa_id(rwa_id)?;
         let instruction = iroha_data_model::isi::rwa::UnfreezeRwa { rwa: rwa_id };
         Ok(Instruction::new(instruction.into()))
     }
 
     #[classmethod]
     fn hold_rwa(_cls: &Bound<'_, PyType>, rwa_id: &str, quantity: &str) -> PyResult<Self> {
-        let rwa_id: RwaId = rwa_id
-            .parse()
-            .map_err(|err| PyValueError::new_err(format!("invalid RWA id `{rwa_id}`: {err}")))?;
+        let rwa_id = parse_rwa_id(rwa_id)?;
         let quantity = parse_typed_quantity(quantity, "RWA hold quantity")?;
         let instruction = iroha_data_model::isi::rwa::HoldRwa {
             rwa: rwa_id,
@@ -12416,9 +12178,7 @@ impl Instruction {
 
     #[classmethod]
     fn release_rwa(_cls: &Bound<'_, PyType>, rwa_id: &str, quantity: &str) -> PyResult<Self> {
-        let rwa_id: RwaId = rwa_id
-            .parse()
-            .map_err(|err| PyValueError::new_err(format!("invalid RWA id `{rwa_id}`: {err}")))?;
+        let rwa_id = parse_rwa_id(rwa_id)?;
         let quantity = parse_typed_quantity(quantity, "RWA release quantity")?;
         let instruction = iroha_data_model::isi::rwa::ReleaseRwa {
             rwa: rwa_id,
@@ -12434,11 +12194,8 @@ impl Instruction {
         quantity: &str,
         destination: &str,
     ) -> PyResult<Self> {
-        let destination = parse_account_id(destination)?;
-        ensure_ed25519_account(&destination)?;
-        let rwa_id: RwaId = rwa_id
-            .parse()
-            .map_err(|err| PyValueError::new_err(format!("invalid RWA id `{rwa_id}`: {err}")))?;
+        let destination = parse_ed25519_account(destination)?;
+        let rwa_id = parse_rwa_id(rwa_id)?;
         let quantity = parse_typed_quantity(quantity, "RWA force-transfer quantity")?;
         let instruction = iroha_data_model::isi::rwa::ForceTransferRwa {
             rwa: rwa_id,
@@ -12454,9 +12211,7 @@ impl Instruction {
         rwa_id: &str,
         controls: &Bound<'py, PyAny>,
     ) -> PyResult<Self> {
-        let rwa_id: RwaId = rwa_id
-            .parse()
-            .map_err(|err| PyValueError::new_err(format!("invalid RWA id `{rwa_id}`: {err}")))?;
+        let rwa_id = parse_rwa_id(rwa_id)?;
         let controls = py_to_json_model::<RwaControlPolicy>(cls.py(), controls, "controls")?;
         let instruction = iroha_data_model::isi::rwa::SetRwaControls {
             rwa: rwa_id,
@@ -12473,12 +12228,8 @@ impl Instruction {
         key: &str,
         value: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Self> {
-        let rwa_id: RwaId = rwa_id
-            .parse()
-            .map_err(|err| PyValueError::new_err(format!("invalid RWA id `{rwa_id}`: {err}")))?;
-        let key: Name = key
-            .parse()
-            .map_err(|err| PyValueError::new_err(format!("invalid metadata key `{key}`: {err}")))?;
+        let rwa_id = parse_rwa_id(rwa_id)?;
+        let key = parse_metadata_key(key)?;
         let json_value = py_to_json_value(cls.py(), value)?;
         let instruction = SetKeyValue::rwa(rwa_id, key, json_value);
         Ok(Instruction::new(instruction.into()))
@@ -12486,12 +12237,8 @@ impl Instruction {
 
     #[classmethod]
     fn remove_rwa_key_value(_cls: &Bound<'_, PyType>, rwa_id: &str, key: &str) -> PyResult<Self> {
-        let rwa_id: RwaId = rwa_id
-            .parse()
-            .map_err(|err| PyValueError::new_err(format!("invalid RWA id `{rwa_id}`: {err}")))?;
-        let key: Name = key
-            .parse()
-            .map_err(|err| PyValueError::new_err(format!("invalid metadata key `{key}`: {err}")))?;
+        let rwa_id = parse_rwa_id(rwa_id)?;
+        let key = parse_metadata_key(key)?;
         let instruction = RemoveKeyValue::rwa(rwa_id, key);
         Ok(Instruction::new(instruction.into()))
     }
@@ -12512,11 +12259,8 @@ impl Instruction {
             ));
         }
 
-        let trigger_id: TriggerId = trigger_id.parse().map_err(|err| {
-            PyValueError::new_err(format!("invalid trigger id `{trigger_id}`: {err}"))
-        })?;
-        let authority = parse_account_id(authority)?;
-        ensure_ed25519_account(&authority)?;
+        let trigger_id = parse_trigger_id(trigger_id)?;
+        let authority = parse_ed25519_account(authority)?;
 
         if start_ms == 0 {
             return Err(PyValueError::new_err("start_ms must be greater than zero"));
@@ -12582,11 +12326,8 @@ impl Instruction {
             ));
         }
 
-        let trigger_id: TriggerId = trigger_id.parse().map_err(|err| {
-            PyValueError::new_err(format!("invalid trigger id `{trigger_id}`: {err}"))
-        })?;
-        let authority = parse_account_id(authority)?;
-        ensure_ed25519_account(&authority)?;
+        let trigger_id = parse_trigger_id(trigger_id)?;
+        let authority = parse_ed25519_account(authority)?;
 
         let repeats = match repeats {
             Some(0) => {
@@ -12625,9 +12366,7 @@ impl Instruction {
         trigger_id: &str,
         args: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Self> {
-        let trigger_id: TriggerId = trigger_id.parse().map_err(|err| {
-            PyValueError::new_err(format!("invalid trigger id `{trigger_id}`: {err}"))
-        })?;
+        let trigger_id = parse_trigger_id(trigger_id)?;
         let instruction = ExecuteTrigger::new(trigger_id);
         let py = cls.py();
         let instruction = match args {
@@ -12642,9 +12381,7 @@ impl Instruction {
 
     #[classmethod]
     fn unregister_trigger(_cls: &Bound<'_, PyType>, trigger_id: &str) -> PyResult<Self> {
-        let trigger_id: TriggerId = trigger_id.parse().map_err(|err| {
-            PyValueError::new_err(format!("invalid trigger id `{trigger_id}`: {err}"))
-        })?;
+        let trigger_id = parse_trigger_id(trigger_id)?;
         let instruction = Unregister::trigger(trigger_id);
         Ok(Instruction::new(instruction.into()))
     }
@@ -12660,9 +12397,7 @@ impl Instruction {
                 "repetitions must be greater than zero",
             ));
         }
-        let trigger_id: TriggerId = trigger_id.parse().map_err(|err| {
-            PyValueError::new_err(format!("invalid trigger id `{trigger_id}`: {err}"))
-        })?;
+        let trigger_id = parse_trigger_id(trigger_id)?;
         let instruction = Mint::trigger_repetitions(repetitions, trigger_id);
         Ok(Instruction::new(instruction.into()))
     }
@@ -12678,9 +12413,7 @@ impl Instruction {
                 "repetitions must be greater than zero",
             ));
         }
-        let trigger_id: TriggerId = trigger_id.parse().map_err(|err| {
-            PyValueError::new_err(format!("invalid trigger id `{trigger_id}`: {err}"))
-        })?;
+        let trigger_id = parse_trigger_id(trigger_id)?;
         let instruction = Burn::trigger_repetitions(repetitions, trigger_id);
         Ok(Instruction::new(instruction.into()))
     }
@@ -13651,8 +13384,7 @@ impl TransactionBuilder {
         require_non_blank_unpadded(chain_id, "chain_id")?;
         require_non_blank_unpadded(authority, "authority")?;
         let chain_id = parse_chain_id(chain_id)?;
-        let authority = parse_account_id(authority)?;
-        ensure_ed25519_account(&authority)?;
+        let authority = parse_ed25519_account(authority)?;
         let fee_payment = parse_fee_payment_intent_json(fee_payment_json)?;
         let creation_time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -15489,81 +15221,30 @@ const ZK_X509_LEDGER_EFFECT_V1: &str = "zk_x509_certificate_nullifier";
 /// envelope, digests, and byte counts; witness material is never returned.
 #[pyclass(frozen, module = "iroha_python._crypto")]
 struct PrivacyNativeActionBuildResultV1 {
+    #[pyo3(get)]
     envelope: Py<SignedTransactionEnvelope>,
+    #[pyo3(get)]
     protocol_id: String,
+    #[pyo3(get)]
     operation_schema: &'static str,
+    #[pyo3(get)]
     transaction_hash: [u8; 32],
+    #[pyo3(get)]
     transaction_intent_digest: [u8; 32],
+    #[pyo3(get)]
     statement_digest: [u8; 32],
+    #[pyo3(get)]
     proof_envelope_hash: [u8; 32],
+    #[pyo3(get)]
     statement_bytes: u32,
+    #[pyo3(get)]
     proof_bytes: u32,
+    #[pyo3(get)]
     encoded_proof_envelope_bytes: u32,
+    #[pyo3(get)]
     adaptive_signed_transaction_bytes: u32,
+    #[pyo3(get)]
     versioned_signed_transaction_bytes: u32,
-}
-
-#[pymethods]
-impl PrivacyNativeActionBuildResultV1 {
-    #[getter]
-    fn envelope(&self, py: Python<'_>) -> Py<SignedTransactionEnvelope> {
-        self.envelope.clone_ref(py)
-    }
-
-    #[getter]
-    fn protocol_id(&self) -> &str {
-        &self.protocol_id
-    }
-
-    #[getter]
-    const fn operation_schema(&self) -> &'static str {
-        self.operation_schema
-    }
-
-    #[getter]
-    fn transaction_hash<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.transaction_hash)
-    }
-
-    #[getter]
-    fn transaction_intent_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.transaction_intent_digest)
-    }
-
-    #[getter]
-    fn statement_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.statement_digest)
-    }
-
-    #[getter]
-    fn proof_envelope_hash<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.proof_envelope_hash)
-    }
-
-    #[getter]
-    const fn statement_bytes(&self) -> u32 {
-        self.statement_bytes
-    }
-
-    #[getter]
-    const fn proof_bytes(&self) -> u32 {
-        self.proof_bytes
-    }
-
-    #[getter]
-    const fn encoded_proof_envelope_bytes(&self) -> u32 {
-        self.encoded_proof_envelope_bytes
-    }
-
-    #[getter]
-    const fn adaptive_signed_transaction_bytes(&self) -> u32 {
-        self.adaptive_signed_transaction_bytes
-    }
-
-    #[getter]
-    const fn versioned_signed_transaction_bytes(&self) -> u32 {
-        self.versioned_signed_transaction_bytes
-    }
 }
 
 /// Public metadata for one canonical signed ZK-ACE transparent transfer.
@@ -15572,30 +15253,40 @@ impl PrivacyNativeActionBuildResultV1 {
 /// every exit path. The proof is exposed only inside the signed transaction.
 #[pyclass(frozen, module = "iroha_python._crypto")]
 struct PrivacyZkAceTransferActionBuildResultV1 {
+    #[pyo3(get)]
     envelope: Py<SignedTransactionEnvelope>,
+    #[pyo3(get)]
     transaction_intent_digest: [u8; 32],
+    #[pyo3(get)]
     statement_digest: [u8; 32],
+    #[pyo3(get)]
     proof_envelope_hash: [u8; 32],
+    #[pyo3(get)]
     statement_bytes: u32,
+    #[pyo3(get)]
     proof_bytes: u32,
+    #[pyo3(get)]
     encoded_proof_envelope_bytes: u32,
+    #[pyo3(get)]
     adaptive_signed_transaction_bytes: u32,
+    #[pyo3(get)]
     policy_id: [u8; 32],
+    #[pyo3(get)]
     authorization_epoch: u64,
+    #[pyo3(get)]
     source_account_id: String,
+    #[pyo3(get)]
     destination_account_id: String,
+    #[pyo3(get)]
     asset_definition_id: String,
+    #[pyo3(get)]
     amount: String,
+    #[pyo3(get)]
     replay_nullifier: [u8; 32],
 }
 
 #[pymethods]
 impl PrivacyZkAceTransferActionBuildResultV1 {
-    #[getter]
-    fn envelope(&self, py: Python<'_>) -> Py<SignedTransactionEnvelope> {
-        self.envelope.clone_ref(py)
-    }
-
     #[getter]
     fn protocol_id(&self) -> &'static str {
         PrivacyProtocolIdV1::ZkAcePqAuthorizationV0.canonical_label()
@@ -15604,76 +15295,6 @@ impl PrivacyZkAceTransferActionBuildResultV1 {
     #[getter]
     const fn action_kind(&self) -> &'static str {
         "transparent_transfer"
-    }
-
-    #[getter]
-    fn transaction_intent_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.transaction_intent_digest)
-    }
-
-    #[getter]
-    fn statement_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.statement_digest)
-    }
-
-    #[getter]
-    fn proof_envelope_hash<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.proof_envelope_hash)
-    }
-
-    #[getter]
-    const fn statement_bytes(&self) -> u32 {
-        self.statement_bytes
-    }
-
-    #[getter]
-    const fn proof_bytes(&self) -> u32 {
-        self.proof_bytes
-    }
-
-    #[getter]
-    const fn encoded_proof_envelope_bytes(&self) -> u32 {
-        self.encoded_proof_envelope_bytes
-    }
-
-    #[getter]
-    const fn adaptive_signed_transaction_bytes(&self) -> u32 {
-        self.adaptive_signed_transaction_bytes
-    }
-
-    #[getter]
-    fn policy_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.policy_id)
-    }
-
-    #[getter]
-    const fn authorization_epoch(&self) -> u64 {
-        self.authorization_epoch
-    }
-
-    #[getter]
-    fn source_account_id(&self) -> &str {
-        &self.source_account_id
-    }
-
-    #[getter]
-    fn destination_account_id(&self) -> &str {
-        &self.destination_account_id
-    }
-
-    #[getter]
-    fn asset_definition_id(&self) -> &str {
-        &self.asset_definition_id
-    }
-
-    #[getter]
-    fn amount(&self) -> &str {
-        &self.amount
-    }
-
-    #[getter]
-    fn replay_nullifier<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.replay_nullifier)
     }
 
     #[getter]
@@ -15705,15 +15326,35 @@ impl PrivacyZkAceTransferActionBuildResultV1 {
 /// opening, randomness, or duplicate proof byte surface.
 #[pyclass(frozen, module = "iroha_python._crypto")]
 struct PrivacyJindoActionBuildResultV1 {
+    /// Exact signed transaction envelope to submit.
+    #[pyo3(get)]
     envelope: Py<SignedTransactionEnvelope>,
+    /// Canonical transaction-intent digest.
+    #[pyo3(get)]
     transaction_intent_digest: [u8; 32],
+    /// Canonical typed-statement digest.
+    #[pyo3(get)]
     statement_digest: [u8; 32],
+    /// Hash of the exact canonical privacy proof envelope.
+    #[pyo3(get)]
     proof_envelope_hash: [u8; 32],
+    /// Canonical encoded typed-statement byte count.
+    #[pyo3(get)]
     statement_bytes: u32,
+    /// Native proof byte count.
+    #[pyo3(get)]
     proof_bytes: u32,
+    /// Canonical encoded proof-envelope byte count.
+    #[pyo3(get)]
     encoded_proof_envelope_bytes: u32,
+    /// Canonical adaptive signed-transaction byte count.
+    #[pyo3(get)]
     adaptive_signed_transaction_bytes: u32,
+    /// Number of committed witness polynomials.
+    #[pyo3(get)]
     polynomial_count: u32,
+    /// Canonical coefficient counts in commitment order.
+    #[pyo3(get)]
     coefficient_counts: Vec<u32>,
 }
 
@@ -15725,66 +15366,6 @@ const fn jindo_action_ledger_effect_v1() -> Option<&'static str> {
 
 #[pymethods]
 impl PrivacyJindoActionBuildResultV1 {
-    /// Exact signed transaction envelope to submit.
-    #[getter]
-    fn envelope(&self, py: Python<'_>) -> Py<SignedTransactionEnvelope> {
-        self.envelope.clone_ref(py)
-    }
-
-    /// Canonical transaction-intent digest.
-    #[getter]
-    fn transaction_intent_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.transaction_intent_digest)
-    }
-
-    /// Canonical typed-statement digest.
-    #[getter]
-    fn statement_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.statement_digest)
-    }
-
-    /// Hash of the exact canonical privacy proof envelope.
-    #[getter]
-    fn proof_envelope_hash<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.proof_envelope_hash)
-    }
-
-    /// Canonical encoded typed-statement byte count.
-    #[getter]
-    const fn statement_bytes(&self) -> u32 {
-        self.statement_bytes
-    }
-
-    /// Native proof byte count.
-    #[getter]
-    const fn proof_bytes(&self) -> u32 {
-        self.proof_bytes
-    }
-
-    /// Canonical encoded proof-envelope byte count.
-    #[getter]
-    const fn encoded_proof_envelope_bytes(&self) -> u32 {
-        self.encoded_proof_envelope_bytes
-    }
-
-    /// Canonical adaptive signed-transaction byte count.
-    #[getter]
-    const fn adaptive_signed_transaction_bytes(&self) -> u32 {
-        self.adaptive_signed_transaction_bytes
-    }
-
-    /// Number of committed witness polynomials.
-    #[getter]
-    const fn polynomial_count(&self) -> u32 {
-        self.polynomial_count
-    }
-
-    /// Canonical coefficient counts in commitment order.
-    #[getter]
-    fn coefficient_counts(&self) -> Vec<u32> {
-        self.coefficient_counts.clone()
-    }
-
     /// Explicit execution classification for Jindo V1.
     #[getter]
     fn execution_classification(&self) -> &'static str {
@@ -15819,18 +15400,44 @@ impl PrivacyJindoActionBuildResultV1 {
 /// exposes their ordered commitments but no witness or duplicate proof bytes.
 #[pyclass(frozen, module = "iroha_python._crypto")]
 struct PrivacyVeRangeActionBuildResultV1 {
+    /// Exact signed transaction envelope to submit.
+    #[pyo3(get)]
     envelope: Py<SignedTransactionEnvelope>,
+    /// Canonical transaction-intent digest.
+    #[pyo3(get)]
     transaction_intent_digest: [u8; 32],
+    /// Canonical typed-statement digest.
+    #[pyo3(get)]
     statement_digest: [u8; 32],
+    /// Hash of the exact canonical privacy proof envelope.
+    #[pyo3(get)]
     proof_envelope_hash: [u8; 32],
+    /// Canonical encoded typed-statement byte count.
+    #[pyo3(get)]
     statement_bytes: u32,
+    /// Native proof byte count.
+    #[pyo3(get)]
     proof_bytes: u32,
+    /// Canonical encoded proof-envelope byte count.
+    #[pyo3(get)]
     encoded_proof_envelope_bytes: u32,
+    /// Canonical adaptive signed-transaction byte count.
+    #[pyo3(get)]
     adaptive_signed_transaction_bytes: u32,
+    /// Public asset definition whose atomic values were committed.
+    #[pyo3(get)]
     asset_definition_id: String,
+    /// Exact public VeRange policy identifier.
+    #[pyo3(get)]
     policy_id: [u8; 32],
+    /// Exact selected range width.
+    #[pyo3(get)]
     bit_length: u16,
+    /// Number of ordered commitments proved.
+    #[pyo3(get)]
     aggregation_count: u32,
+    /// Ordered public P-256 value commitments.
+    #[pyo3(get)]
     value_commitments: Vec<[u8; 33]>,
 }
 
@@ -15838,91 +15445,10 @@ const VERANGE_ACTION_EXECUTION_CLASSIFICATION_V1: &str = "action_verification_an
 
 #[pymethods]
 impl PrivacyVeRangeActionBuildResultV1 {
-    /// Exact signed transaction envelope to submit.
-    #[getter]
-    fn envelope(&self, py: Python<'_>) -> Py<SignedTransactionEnvelope> {
-        self.envelope.clone_ref(py)
-    }
-
     /// Exact first-release protocol identifier.
     #[getter]
     fn protocol_id(&self) -> &'static str {
         PrivacyProtocolIdV1::VeRangeTransparentRangeV1.canonical_label()
-    }
-
-    /// Canonical transaction-intent digest.
-    #[getter]
-    fn transaction_intent_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.transaction_intent_digest)
-    }
-
-    /// Canonical typed-statement digest.
-    #[getter]
-    fn statement_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.statement_digest)
-    }
-
-    /// Hash of the exact canonical privacy proof envelope.
-    #[getter]
-    fn proof_envelope_hash<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.proof_envelope_hash)
-    }
-
-    /// Canonical encoded typed-statement byte count.
-    #[getter]
-    const fn statement_bytes(&self) -> u32 {
-        self.statement_bytes
-    }
-
-    /// Native proof byte count.
-    #[getter]
-    const fn proof_bytes(&self) -> u32 {
-        self.proof_bytes
-    }
-
-    /// Canonical encoded proof-envelope byte count.
-    #[getter]
-    const fn encoded_proof_envelope_bytes(&self) -> u32 {
-        self.encoded_proof_envelope_bytes
-    }
-
-    /// Canonical adaptive signed-transaction byte count.
-    #[getter]
-    const fn adaptive_signed_transaction_bytes(&self) -> u32 {
-        self.adaptive_signed_transaction_bytes
-    }
-
-    /// Public asset definition whose atomic values were committed.
-    #[getter]
-    fn asset_definition_id(&self) -> &str {
-        &self.asset_definition_id
-    }
-
-    /// Exact public VeRange policy identifier.
-    #[getter]
-    fn policy_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.policy_id)
-    }
-
-    /// Exact selected range width.
-    #[getter]
-    const fn bit_length(&self) -> u16 {
-        self.bit_length
-    }
-
-    /// Number of ordered commitments proved.
-    #[getter]
-    const fn aggregation_count(&self) -> u32 {
-        self.aggregation_count
-    }
-
-    /// Ordered public P-256 value commitments.
-    #[getter]
-    fn value_commitments(&self, py: Python<'_>) -> Vec<Py<PyBytes>> {
-        self.value_commitments
-            .iter()
-            .map(|commitment| Py::from(PyBytes::new(py, commitment)))
-            .collect()
     }
 
     /// Explicit execution classification for VeRange V1.
@@ -16257,25 +15783,65 @@ impl PrivacyVegaActionPreparationV1 {
 /// This result contains only the exact public statement and proof metrics.
 #[pyclass(frozen, module = "iroha_python._crypto")]
 struct PrivacyVegaActionBuildResultV1 {
+    /// Exact signed transaction envelope to submit.
+    #[pyo3(get)]
     envelope: Py<SignedTransactionEnvelope>,
+    /// Canonical transaction-intent digest.
+    #[pyo3(get)]
     transaction_intent_digest: [u8; 32],
+    /// Canonical typed-statement digest.
+    #[pyo3(get)]
     statement_digest: [u8; 32],
+    /// Hash of the exact canonical privacy proof envelope.
+    #[pyo3(get)]
     proof_envelope_hash: [u8; 32],
+    /// Canonical encoded typed-statement byte count.
+    #[pyo3(get)]
     statement_bytes: u32,
+    /// Native proof byte count.
+    #[pyo3(get)]
     proof_bytes: u32,
+    /// Canonical encoded proof-envelope byte count.
+    #[pyo3(get)]
     encoded_proof_envelope_bytes: u32,
+    /// Canonical adaptive signed-transaction byte count.
+    #[pyo3(get)]
     adaptive_signed_transaction_bytes: u32,
+    /// Trusted block timestamp used for UTC date binding.
+    #[pyo3(get)]
     trusted_block_timestamp_ms: u64,
+    /// Governed issuer identifier.
+    #[pyo3(get)]
     issuer_id: [u8; 32],
+    /// Exact governed issuer-record epoch.
+    #[pyo3(get)]
     issuer_record_epoch: u64,
+    /// Digest of the exact governed issuer record.
+    #[pyo3(get)]
     issuer_record_digest: [u8; 32],
+    /// Public issuer P-256 key.
+    #[pyo3(get)]
     issuer_public_key: [u8; 33],
+    /// Public chain- and session-bound holder-device digest `H_dev`.
+    #[pyo3(get)]
     device_authentication_digest: [u8; 32],
+    /// Public presentation year.
+    #[pyo3(get)]
     presentation_year: u16,
+    /// Public presentation month.
+    #[pyo3(get)]
     presentation_month: u8,
+    /// Public presentation day.
+    #[pyo3(get)]
     presentation_day: u8,
+    /// Public minimum-age threshold.
+    #[pyo3(get)]
     minimum_age_years: u8,
+    /// Public reader challenge.
+    #[pyo3(get)]
     reader_challenge: [u8; 32],
+    /// Public canonical session-transcript digest.
+    #[pyo3(get)]
     session_transcript_digest: [u8; 32],
 }
 
@@ -16283,130 +15849,10 @@ const VEGA_ACTION_EXECUTION_CLASSIFICATION_V1: &str = "action_verification_and_f
 
 #[pymethods]
 impl PrivacyVegaActionBuildResultV1 {
-    /// Exact signed transaction envelope to submit.
-    #[getter]
-    fn envelope(&self, py: Python<'_>) -> Py<SignedTransactionEnvelope> {
-        self.envelope.clone_ref(py)
-    }
-
     /// Exact first-release protocol identifier.
     #[getter]
     fn protocol_id(&self) -> &'static str {
         PrivacyProtocolIdV1::VegaExistingCredentialZkV0.canonical_label()
-    }
-
-    /// Canonical transaction-intent digest.
-    #[getter]
-    fn transaction_intent_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.transaction_intent_digest)
-    }
-
-    /// Canonical typed-statement digest.
-    #[getter]
-    fn statement_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.statement_digest)
-    }
-
-    /// Hash of the exact canonical privacy proof envelope.
-    #[getter]
-    fn proof_envelope_hash<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.proof_envelope_hash)
-    }
-
-    /// Canonical encoded typed-statement byte count.
-    #[getter]
-    const fn statement_bytes(&self) -> u32 {
-        self.statement_bytes
-    }
-
-    /// Native proof byte count.
-    #[getter]
-    const fn proof_bytes(&self) -> u32 {
-        self.proof_bytes
-    }
-
-    /// Canonical encoded proof-envelope byte count.
-    #[getter]
-    const fn encoded_proof_envelope_bytes(&self) -> u32 {
-        self.encoded_proof_envelope_bytes
-    }
-
-    /// Canonical adaptive signed-transaction byte count.
-    #[getter]
-    const fn adaptive_signed_transaction_bytes(&self) -> u32 {
-        self.adaptive_signed_transaction_bytes
-    }
-
-    /// Trusted block timestamp used for UTC date binding.
-    #[getter]
-    const fn trusted_block_timestamp_ms(&self) -> u64 {
-        self.trusted_block_timestamp_ms
-    }
-
-    /// Governed issuer identifier.
-    #[getter]
-    fn issuer_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.issuer_id)
-    }
-
-    /// Exact governed issuer-record epoch.
-    #[getter]
-    const fn issuer_record_epoch(&self) -> u64 {
-        self.issuer_record_epoch
-    }
-
-    /// Digest of the exact governed issuer record.
-    #[getter]
-    fn issuer_record_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.issuer_record_digest)
-    }
-
-    /// Public issuer P-256 key.
-    #[getter]
-    fn issuer_public_key<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.issuer_public_key)
-    }
-
-    /// Public chain- and session-bound holder-device digest `H_dev`.
-    #[getter]
-    fn device_authentication_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.device_authentication_digest)
-    }
-
-    /// Public presentation year.
-    #[getter]
-    const fn presentation_year(&self) -> u16 {
-        self.presentation_year
-    }
-
-    /// Public presentation month.
-    #[getter]
-    const fn presentation_month(&self) -> u8 {
-        self.presentation_month
-    }
-
-    /// Public presentation day.
-    #[getter]
-    const fn presentation_day(&self) -> u8 {
-        self.presentation_day
-    }
-
-    /// Public minimum-age threshold.
-    #[getter]
-    const fn minimum_age_years(&self) -> u8 {
-        self.minimum_age_years
-    }
-
-    /// Public reader challenge.
-    #[getter]
-    fn reader_challenge<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.reader_challenge)
-    }
-
-    /// Public canonical session-transcript digest.
-    #[getter]
-    fn session_transcript_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.session_transcript_digest)
     }
 
     /// Explicit execution classification for Vega V0.
@@ -16449,36 +15895,52 @@ const ZK_AMS_PROVISION_ACCOUNT_LEDGER_EFFECT_V1: &str = "zk_ams_provision_accoun
 /// Public metadata for one canonical signed ZK-AMS admission batch.
 #[pyclass(frozen, module = "iroha_python._crypto")]
 struct PrivacyZkAmsBatchAdmissionActionBuildResultV1 {
+    #[pyo3(get)]
     envelope: Py<SignedTransactionEnvelope>,
+    #[pyo3(get)]
     transaction_intent_digest: [u8; 32],
+    #[pyo3(get)]
     statement_digest: [u8; 32],
+    #[pyo3(get)]
     proof_envelope_hash: [u8; 32],
+    #[pyo3(get)]
     statement_bytes: u32,
+    #[pyo3(get)]
     proof_bytes: u32,
+    #[pyo3(get)]
     encoded_proof_envelope_bytes: u32,
+    #[pyo3(get)]
     adaptive_signed_transaction_bytes: u32,
+    #[pyo3(get)]
     issuer_id: [u8; 32],
+    #[pyo3(get)]
     issuer_public_key: [u8; 33],
+    #[pyo3(get)]
     issuer_policy_record_digest: [u8; 32],
+    #[pyo3(get)]
     registry_id: [u8; 32],
+    #[pyo3(get)]
     registry_record_digest: [u8; 32],
+    #[pyo3(get)]
     policy_id: [u8; 32],
+    #[pyo3(get)]
     policy_digest: [u8; 32],
+    #[pyo3(get)]
     account_registry_root: [u8; 32],
+    #[pyo3(get)]
     account_registry_root_epoch: u64,
+    #[pyo3(get)]
     next_account_registry_root: [u8; 32],
+    #[pyo3(get)]
     next_account_registry_root_epoch: u64,
+    #[pyo3(get)]
     phc_hashes: Vec<[u8; 32]>,
+    #[pyo3(get)]
     seed_public_keys: Vec<[u8; 32]>,
 }
 
 #[pymethods]
 impl PrivacyZkAmsBatchAdmissionActionBuildResultV1 {
-    #[getter]
-    fn envelope(&self, py: Python<'_>) -> Py<SignedTransactionEnvelope> {
-        self.envelope.clone_ref(py)
-    }
-
     #[getter]
     fn protocol_id(&self) -> &'static str {
         PrivacyProtocolIdV1::IrohaZkAmsV1.canonical_label()
@@ -16490,114 +15952,8 @@ impl PrivacyZkAmsBatchAdmissionActionBuildResultV1 {
     }
 
     #[getter]
-    fn transaction_intent_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.transaction_intent_digest)
-    }
-
-    #[getter]
-    fn statement_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.statement_digest)
-    }
-
-    #[getter]
-    fn proof_envelope_hash<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.proof_envelope_hash)
-    }
-
-    #[getter]
-    const fn statement_bytes(&self) -> u32 {
-        self.statement_bytes
-    }
-
-    #[getter]
-    const fn proof_bytes(&self) -> u32 {
-        self.proof_bytes
-    }
-
-    #[getter]
-    const fn encoded_proof_envelope_bytes(&self) -> u32 {
-        self.encoded_proof_envelope_bytes
-    }
-
-    #[getter]
-    const fn adaptive_signed_transaction_bytes(&self) -> u32 {
-        self.adaptive_signed_transaction_bytes
-    }
-
-    #[getter]
-    fn issuer_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.issuer_id)
-    }
-
-    #[getter]
-    fn issuer_public_key<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.issuer_public_key)
-    }
-
-    #[getter]
-    fn issuer_policy_record_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.issuer_policy_record_digest)
-    }
-
-    #[getter]
-    fn registry_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.registry_id)
-    }
-
-    #[getter]
-    fn registry_record_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.registry_record_digest)
-    }
-
-    #[getter]
-    fn policy_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.policy_id)
-    }
-
-    #[getter]
-    fn policy_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.policy_digest)
-    }
-
-    #[getter]
-    fn account_registry_root<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.account_registry_root)
-    }
-
-    #[getter]
-    const fn account_registry_root_epoch(&self) -> u64 {
-        self.account_registry_root_epoch
-    }
-
-    #[getter]
-    fn next_account_registry_root<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.next_account_registry_root)
-    }
-
-    #[getter]
-    const fn next_account_registry_root_epoch(&self) -> u64 {
-        self.next_account_registry_root_epoch
-    }
-
-    #[getter]
     fn anchor_count(&self) -> u32 {
         u32::try_from(self.phc_hashes.len()).expect("ZK-AMS batch is bounded to eight")
-    }
-
-    #[getter]
-    fn phc_hashes(&self, py: Python<'_>) -> Vec<Py<PyBytes>> {
-        self.phc_hashes
-            .iter()
-            .map(|value| Py::from(PyBytes::new(py, value)))
-            .collect()
-    }
-
-    #[getter]
-    fn seed_public_keys(&self, py: Python<'_>) -> Vec<Py<PyBytes>> {
-        self.seed_public_keys
-            .iter()
-            .map(|value| Py::from(PyBytes::new(py, value)))
-            .collect()
     }
 
     #[getter]
@@ -16614,35 +15970,50 @@ impl PrivacyZkAmsBatchAdmissionActionBuildResultV1 {
 /// Public metadata for one canonical signed ZK-AMS account provisioning.
 #[pyclass(frozen, module = "iroha_python._crypto")]
 struct PrivacyZkAmsProvisionAccountActionBuildResultV1 {
+    #[pyo3(get)]
     envelope: Py<SignedTransactionEnvelope>,
+    #[pyo3(get)]
     transaction_intent_digest: [u8; 32],
+    #[pyo3(get)]
     statement_digest: [u8; 32],
+    #[pyo3(get)]
     proof_envelope_hash: [u8; 32],
+    #[pyo3(get)]
     statement_bytes: u32,
+    #[pyo3(get)]
     proof_bytes: u32,
+    #[pyo3(get)]
     encoded_proof_envelope_bytes: u32,
+    #[pyo3(get)]
     adaptive_signed_transaction_bytes: u32,
+    #[pyo3(get)]
     issuer_id: [u8; 32],
+    #[pyo3(get)]
     issuer_public_key: [u8; 33],
+    #[pyo3(get)]
     issuer_policy_record_digest: [u8; 32],
+    #[pyo3(get)]
     registry_id: [u8; 32],
+    #[pyo3(get)]
     registry_record_digest: [u8; 32],
+    #[pyo3(get)]
     policy_id: [u8; 32],
+    #[pyo3(get)]
     policy_digest: [u8; 32],
+    #[pyo3(get)]
     account_registry_root: [u8; 32],
+    #[pyo3(get)]
     account_registry_root_epoch: u64,
+    #[pyo3(get)]
     admitted_seed_key_ring: Vec<[u8; 32]>,
+    #[pyo3(get)]
     account_id: String,
+    #[pyo3(get)]
     key_image: [u8; 32],
 }
 
 #[pymethods]
 impl PrivacyZkAmsProvisionAccountActionBuildResultV1 {
-    #[getter]
-    fn envelope(&self, py: Python<'_>) -> Py<SignedTransactionEnvelope> {
-        self.envelope.clone_ref(py)
-    }
-
     #[getter]
     fn protocol_id(&self) -> &'static str {
         PrivacyProtocolIdV1::IrohaZkAmsV1.canonical_label()
@@ -16654,107 +16025,9 @@ impl PrivacyZkAmsProvisionAccountActionBuildResultV1 {
     }
 
     #[getter]
-    fn transaction_intent_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.transaction_intent_digest)
-    }
-
-    #[getter]
-    fn statement_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.statement_digest)
-    }
-
-    #[getter]
-    fn proof_envelope_hash<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.proof_envelope_hash)
-    }
-
-    #[getter]
-    const fn statement_bytes(&self) -> u32 {
-        self.statement_bytes
-    }
-
-    #[getter]
-    const fn proof_bytes(&self) -> u32 {
-        self.proof_bytes
-    }
-
-    #[getter]
-    const fn encoded_proof_envelope_bytes(&self) -> u32 {
-        self.encoded_proof_envelope_bytes
-    }
-
-    #[getter]
-    const fn adaptive_signed_transaction_bytes(&self) -> u32 {
-        self.adaptive_signed_transaction_bytes
-    }
-
-    #[getter]
-    fn issuer_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.issuer_id)
-    }
-
-    #[getter]
-    fn issuer_public_key<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.issuer_public_key)
-    }
-
-    #[getter]
-    fn issuer_policy_record_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.issuer_policy_record_digest)
-    }
-
-    #[getter]
-    fn registry_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.registry_id)
-    }
-
-    #[getter]
-    fn registry_record_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.registry_record_digest)
-    }
-
-    #[getter]
-    fn policy_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.policy_id)
-    }
-
-    #[getter]
-    fn policy_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.policy_digest)
-    }
-
-    #[getter]
-    fn account_registry_root<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.account_registry_root)
-    }
-
-    #[getter]
-    const fn account_registry_root_epoch(&self) -> u64 {
-        self.account_registry_root_epoch
-    }
-
-    #[getter]
-    fn admitted_seed_key_ring(&self, py: Python<'_>) -> Vec<Py<PyBytes>> {
-        self.admitted_seed_key_ring
-            .iter()
-            .map(|value| Py::from(PyBytes::new(py, value)))
-            .collect()
-    }
-
-    #[getter]
     fn ring_size(&self) -> u32 {
         u32::try_from(self.admitted_seed_key_ring.len())
             .expect("ZK-AMS ring is bounded to 64 entries")
-    }
-
-    #[getter]
-    fn account_id(&self) -> &str {
-        &self.account_id
-    }
-
-    #[getter]
-    fn key_image<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.key_image)
     }
 
     #[getter]
@@ -16773,31 +16046,42 @@ const BOOTLE_LANTERN_ACTION_EXECUTION_CLASSIFICATION_V1: &str = "presentation_ac
 /// Public metadata for one canonical signed Bootle/Lantern presentation.
 #[pyclass(frozen, module = "iroha_python._crypto")]
 struct PrivacyBootleLanternPresentationActionBuildResultV1 {
+    #[pyo3(get)]
     envelope: Py<SignedTransactionEnvelope>,
+    #[pyo3(get)]
     transaction_intent_digest: [u8; 32],
+    #[pyo3(get)]
     statement_digest: [u8; 32],
+    #[pyo3(get)]
     proof_envelope_hash: [u8; 32],
+    #[pyo3(get)]
     statement_bytes: u32,
+    #[pyo3(get)]
     proof_bytes: u32,
+    #[pyo3(get)]
     encoded_proof_envelope_bytes: u32,
+    #[pyo3(get)]
     adaptive_signed_transaction_bytes: u32,
+    #[pyo3(get)]
     issuer_id: [u8; 32],
+    #[pyo3(get)]
     policy_id: [u8; 32],
+    #[pyo3(get)]
     issuer_policy_epoch: u64,
+    #[pyo3(get)]
     issuer_policy_record_digest: [u8; 32],
+    #[pyo3(get)]
     issuer_parameter_id: [u8; 32],
+    #[pyo3(get)]
     issuer_parameter_digest: [u8; 32],
+    #[pyo3(get)]
     disclosure_indices: Vec<u8>,
+    #[pyo3(get)]
     disclosed_attribute_values: Vec<[u8; 8]>,
 }
 
 #[pymethods]
 impl PrivacyBootleLanternPresentationActionBuildResultV1 {
-    #[getter]
-    fn envelope(&self, py: Python<'_>) -> Py<SignedTransactionEnvelope> {
-        self.envelope.clone_ref(py)
-    }
-
     #[getter]
     fn protocol_id(&self) -> &'static str {
         PrivacyProtocolIdV1::IrohaBootleLanternAnoncredV1.canonical_label()
@@ -16806,84 +16090,6 @@ impl PrivacyBootleLanternPresentationActionBuildResultV1 {
     #[getter]
     const fn action_kind(&self) -> &'static str {
         "presentation"
-    }
-
-    #[getter]
-    fn transaction_intent_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.transaction_intent_digest)
-    }
-
-    #[getter]
-    fn statement_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.statement_digest)
-    }
-
-    #[getter]
-    fn proof_envelope_hash<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.proof_envelope_hash)
-    }
-
-    #[getter]
-    const fn statement_bytes(&self) -> u32 {
-        self.statement_bytes
-    }
-
-    #[getter]
-    const fn proof_bytes(&self) -> u32 {
-        self.proof_bytes
-    }
-
-    #[getter]
-    const fn encoded_proof_envelope_bytes(&self) -> u32 {
-        self.encoded_proof_envelope_bytes
-    }
-
-    #[getter]
-    const fn adaptive_signed_transaction_bytes(&self) -> u32 {
-        self.adaptive_signed_transaction_bytes
-    }
-
-    #[getter]
-    fn issuer_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.issuer_id)
-    }
-
-    #[getter]
-    fn policy_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.policy_id)
-    }
-
-    #[getter]
-    const fn issuer_policy_epoch(&self) -> u64 {
-        self.issuer_policy_epoch
-    }
-
-    #[getter]
-    fn issuer_policy_record_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.issuer_policy_record_digest)
-    }
-
-    #[getter]
-    fn issuer_parameter_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.issuer_parameter_id)
-    }
-
-    #[getter]
-    fn issuer_parameter_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.issuer_parameter_digest)
-    }
-
-    #[getter]
-    fn disclosure_indices(&self) -> Vec<u8> {
-        self.disclosure_indices.clone()
-    }
-
-    #[getter]
-    fn disclosed_attribute_values(&self, py: Python<'_>) -> Vec<Py<PyBytes>> {
-        self.disclosed_attribute_values
-            .iter()
-            .map(|value| Py::from(PyBytes::new(py, value)))
-            .collect()
     }
 
     #[getter]
@@ -16900,12 +16106,19 @@ impl PrivacyBootleLanternPresentationActionBuildResultV1 {
 /// Signed transaction outputs exposed to Python.
 #[pyclass(module = "iroha_python._crypto")]
 struct SignedTransactionEnvelope {
+    #[pyo3(get)]
     chain_id: String,
+    #[pyo3(get)]
     authority: String,
+    #[pyo3(get)]
     signed_transaction: Vec<u8>,
+    #[pyo3(get)]
     signed_transaction_versioned: Vec<u8>,
+    #[pyo3(get)]
     hash: [u8; Hash::LENGTH],
+    #[pyo3(get)]
     signature: Vec<u8>,
+    #[pyo3(get)]
     public_key: Vec<u8>,
 }
 
@@ -17008,41 +16221,6 @@ impl SignedTransactionEnvelope {
             signature,
             public_key,
         })
-    }
-
-    #[getter]
-    fn chain_id(&self) -> &str {
-        &self.chain_id
-    }
-
-    #[getter]
-    fn authority(&self) -> &str {
-        &self.authority
-    }
-
-    #[getter]
-    fn signed_transaction<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.signed_transaction)
-    }
-
-    #[getter]
-    fn signed_transaction_versioned<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.signed_transaction_versioned)
-    }
-
-    #[getter]
-    fn hash<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.hash)
-    }
-
-    #[getter]
-    fn signature<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.signature)
-    }
-
-    #[getter]
-    fn public_key<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.public_key)
     }
 
     /// Return the transaction hash as a hex string.
@@ -17222,8 +16400,7 @@ fn sign_query_request(
     private_key: &[u8],
     request: QueryRequest,
 ) -> PyResult<Vec<u8>> {
-    let authority = parse_account_id(authority)?;
-    ensure_ed25519_account(&authority)?;
+    let authority = parse_ed25519_account(authority)?;
     let private = parse_private_key(private_key)?;
     let key_pair = KeyPair::from_private_key(private).map_err(|error| {
         PyValueError::new_err(format!("failed to reconstruct key pair: {error}"))
@@ -18202,14 +17379,12 @@ fn python_authenticated_privacy_action_envelope_v1<'a>(
     Ok((transaction_intent_digest, envelope))
 }
 
-fn python_privacy_action_inspection_result_v1<'py>(
+fn python_privacy_action_inspection_metrics_v1<'py>(
     py: Python<'py>,
     signed: &SignedTransaction,
     signed_transaction_versioned: &[u8],
     transaction_intent_digest: PrivacyTransactionIntentDigestV1,
     envelope: &PrivacyProofEnvelopeV1,
-    execution_classification: &str,
-    ledger_effect: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let statement_encoding = norito::to_bytes(&envelope.statement).map_err(|_| {
         PyValueError::new_err("signed_transaction_versioned privacy statement could not be encoded")
@@ -18232,23 +17407,25 @@ fn python_privacy_action_inspection_result_v1<'py>(
     let proof_envelope_hash = Hash::new(&envelope_encoding);
     let transaction_hash = signed.hash();
     let result = PyDict::new(py);
-    result.set_item(
-        "transaction_hash",
-        PyBytes::new(py, transaction_hash.as_ref()),
-    )?;
-    result.set_item(
+    set_bytes(py, &result, "transaction_hash", transaction_hash.as_ref())?;
+    set_bytes(
+        py,
+        &result,
         "transaction_intent_digest",
-        PyBytes::new(py, transaction_intent_digest.as_bytes()),
+        transaction_intent_digest.as_bytes(),
     )?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "statement_digest",
-        PyBytes::new(py, envelope.statement_digest.as_bytes()),
+        envelope.statement_digest.as_bytes(),
     )?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "proof_envelope_hash",
-        PyBytes::new(py, proof_envelope_hash.as_ref()),
+        proof_envelope_hash.as_ref(),
     )?;
-    result.set_item("protocol_id", envelope.protocol_id.canonical_label())?;
     result.set_item("statement_bytes", statement_bytes)?;
     result.set_item("proof_bytes", proof_bytes)?;
     result.set_item("encoded_proof_envelope_bytes", encoded_proof_envelope_bytes)?;
@@ -18260,12 +17437,53 @@ fn python_privacy_action_inspection_result_v1<'py>(
         "submitted_versioned_transaction_bytes",
         submitted_versioned_transaction_bytes,
     )?;
+    Ok(result)
+}
+
+fn python_privacy_action_inspection_result_v1<'py>(
+    py: Python<'py>,
+    signed: &SignedTransaction,
+    signed_transaction_versioned: &[u8],
+    transaction_intent_digest: PrivacyTransactionIntentDigestV1,
+    envelope: &PrivacyProofEnvelopeV1,
+    execution_classification: &str,
+    ledger_effect: Option<&str>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let result = python_privacy_action_inspection_metrics_v1(
+        py,
+        signed,
+        signed_transaction_versioned,
+        transaction_intent_digest,
+        envelope,
+    )?;
+    result.set_item("protocol_id", envelope.protocol_id.canonical_label())?;
     result.set_item("execution_classification", execution_classification)?;
     match ledger_effect {
         Some(effect) => result.set_item("ledger_effect", effect)?,
         None => result.set_item("ledger_effect", py.None())?,
     }
     Ok(result)
+}
+
+fn set_bytes<'py>(
+    py: Python<'py>,
+    result: &Bound<'py, PyDict>,
+    field: &str,
+    bytes: &[u8],
+) -> PyResult<()> {
+    result.set_item(field, PyBytes::new(py, bytes))
+}
+
+fn set_count(
+    result: &Bound<'_, PyDict>,
+    field: &str,
+    count: usize,
+    overflow_message: &'static str,
+) -> PyResult<()> {
+    result.set_item(
+        field,
+        u32::try_from(count).map_err(|_| PyValueError::new_err(overflow_message))?,
+    )
 }
 
 #[pyfunction]
@@ -18301,18 +17519,15 @@ fn inspect_signed_privacy_zk_ace_transfer_action_v1_py(
         Some(ZK_ACE_TRANSFER_LEDGER_EFFECT_V1),
     )?;
     result.set_item("action_kind", "transparent_transfer")?;
-    result.set_item(
+    let s = statement;
+    set_bytes(
+        py,
+        &result,
         "identity_commitment",
-        PyBytes::new(py, statement.identity_commitment.as_bytes()),
+        s.identity_commitment.as_bytes(),
     )?;
-    result.set_item(
-        "policy_id",
-        PyBytes::new(py, statement.policy_id.as_bytes()),
-    )?;
-    result.set_item(
-        "policy_digest",
-        PyBytes::new(py, statement.policy_digest.as_bytes()),
-    )?;
+    set_bytes(py, &result, "policy_id", s.policy_id.as_bytes())?;
+    set_bytes(py, &result, "policy_digest", s.policy_digest.as_bytes())?;
     result.set_item("source_account_id", statement.source.to_string())?;
     result.set_item("destination_account_id", statement.destination.to_string())?;
     result.set_item(
@@ -18321,9 +17536,11 @@ fn inspect_signed_privacy_zk_ace_transfer_action_v1_py(
     )?;
     result.set_item("amount", statement.amount.to_string())?;
     result.set_item("authorization_epoch", statement.authorization_epoch)?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "replay_nullifier",
-        PyBytes::new(py, statement.replay_nullifier.as_bytes()),
+        s.replay_nullifier.as_bytes(),
     )?;
     Ok(result.unbind())
 }
@@ -18336,89 +17553,30 @@ fn inspect_signed_privacy_jindo_action_v1_py(
     signed_transaction_versioned: &[u8],
 ) -> PyResult<Py<PyDict>> {
     let signed = decode_canonical_signed_transaction_v1(signed_transaction_versioned)?;
-    signed.verify_signature().map_err(|_| {
-        PyValueError::new_err("signed_transaction_versioned has an invalid authority signature")
-    })?;
-    let (transaction_intent_digest, submission) = signed
-        .privacy_transaction_intent_binding_if_present_v1()
-        .map_err(|_| {
-            PyValueError::new_err(
-                "signed_transaction_versioned has an invalid privacy intent binding",
-            )
-        })?
-        .ok_or_else(|| {
-            PyValueError::new_err("signed_transaction_versioned contains no direct privacy action")
-        })?;
-    let envelope = &submission.envelope;
-    if envelope.protocol_id != PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV0 {
-        return Err(PyValueError::new_err(
-            "signed_transaction_versioned is not a Jindo action",
-        ));
-    }
-    envelope
-        .validate_with_limits(&PrivacyConsensusLimitsV1::taira_default())
-        .map_err(|_| {
-            PyValueError::new_err(
-                "signed_transaction_versioned has an invalid Jindo proof envelope",
-            )
-        })?;
+    let (transaction_intent_digest, envelope) = python_authenticated_privacy_action_envelope_v1(
+        &signed,
+        PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV0,
+        "Jindo",
+    )?;
     let PrivacyStatementV1::IrohaJindoPolynomialCommitmentV0(statement) = &envelope.statement
     else {
         return Err(PyValueError::new_err(
             "signed_transaction_versioned has a mismatched Jindo statement",
         ));
     };
-    let statement_encoding = norito::to_bytes(&envelope.statement).map_err(|_| {
-        PyValueError::new_err("signed_transaction_versioned Jindo statement could not be encoded")
-    })?;
-    let envelope_encoding = norito::to_bytes(envelope).map_err(|_| {
-        PyValueError::new_err("signed_transaction_versioned Jindo envelope could not be encoded")
-    })?;
-    let statement_bytes = u32::try_from(statement_encoding.len())
-        .map_err(|_| PyValueError::new_err("Jindo statement byte length overflowed"))?;
-    let proof_bytes = u32::try_from(envelope.proof.bytes().as_bytes().len())
-        .map_err(|_| PyValueError::new_err("Jindo proof byte length overflowed"))?;
-    let encoded_proof_envelope_bytes = u32::try_from(envelope_encoding.len())
-        .map_err(|_| PyValueError::new_err("Jindo envelope byte length overflowed"))?;
-    let adaptive_signed_transaction_bytes =
-        u32::try_from(norito::codec::encode_adaptive(&signed).len())
-            .map_err(|_| PyValueError::new_err("adaptive transaction byte length overflowed"))?;
-    let submitted_versioned_transaction_bytes =
-        u32::try_from(signed_transaction_versioned.len())
-            .map_err(|_| PyValueError::new_err("versioned transaction byte length overflowed"))?;
-    let polynomial_count = u32::try_from(statement.polynomial_commitments.len())
-        .map_err(|_| PyValueError::new_err("Jindo polynomial count overflowed"))?;
-    let proof_envelope_hash = Hash::new(&envelope_encoding);
-    let transaction_hash = signed.hash();
-    let result = PyDict::new(py);
-    result.set_item(
-        "transaction_hash",
-        PyBytes::new(py, transaction_hash.as_ref()),
+    let result = python_privacy_action_inspection_metrics_v1(
+        py,
+        &signed,
+        signed_transaction_versioned,
+        transaction_intent_digest,
+        envelope,
     )?;
-    result.set_item(
-        "transaction_intent_digest",
-        PyBytes::new(py, transaction_intent_digest.as_bytes()),
+    set_count(
+        &result,
+        "polynomial_count",
+        statement.polynomial_commitments.len(),
+        "Jindo polynomial count overflowed",
     )?;
-    result.set_item(
-        "statement_digest",
-        PyBytes::new(py, envelope.statement_digest.as_bytes()),
-    )?;
-    result.set_item(
-        "proof_envelope_hash",
-        PyBytes::new(py, proof_envelope_hash.as_ref()),
-    )?;
-    result.set_item("statement_bytes", statement_bytes)?;
-    result.set_item("proof_bytes", proof_bytes)?;
-    result.set_item("encoded_proof_envelope_bytes", encoded_proof_envelope_bytes)?;
-    result.set_item(
-        "adaptive_signed_transaction_bytes",
-        adaptive_signed_transaction_bytes,
-    )?;
-    result.set_item(
-        "submitted_versioned_transaction_bytes",
-        submitted_versioned_transaction_bytes,
-    )?;
-    result.set_item("polynomial_count", polynomial_count)?;
     Ok(result.unbind())
 }
 
@@ -18453,10 +17611,7 @@ fn inspect_signed_privacy_verange_action_v1_py(
         "asset_definition_id",
         statement.asset_definition_id.to_string(),
     )?;
-    result.set_item(
-        "policy_id",
-        PyBytes::new(py, statement.policy_id.as_bytes()),
-    )?;
+    set_bytes(py, &result, "policy_id", statement.policy_id.as_bytes())?;
     result.set_item("bit_length", statement.bit_length.bits())?;
     result.set_item("aggregation_count", statement.aggregation_count)?;
     let commitments = PyList::empty(py);
@@ -18499,34 +17654,42 @@ fn inspect_signed_privacy_vega_action_v1_py(
     result.set_item("digest_algorithm", "SHA-256")?;
     result.set_item("issuer_authentication_algorithm", "COSE_Sign1/ES256")?;
     result.set_item("device_authentication_algorithm", "COSE_Sign1/ES256")?;
-    result.set_item(
-        "issuer_id",
-        PyBytes::new(py, statement.issuer_id.as_bytes()),
-    )?;
+    let s = statement;
+    set_bytes(py, &result, "issuer_id", s.issuer_id.as_bytes())?;
     result.set_item("issuer_record_epoch", statement.issuer_record_epoch)?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "issuer_record_digest",
-        PyBytes::new(py, statement.issuer_record_digest.as_bytes()),
+        s.issuer_record_digest.as_bytes(),
     )?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "issuer_public_key",
-        PyBytes::new(py, statement.issuer_public_key.as_bytes()),
+        s.issuer_public_key.as_bytes(),
     )?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "device_authentication_digest",
-        PyBytes::new(py, statement.device_authentication_digest.as_bytes()),
+        s.device_authentication_digest.as_bytes(),
     )?;
     result.set_item("presentation_year", statement.presentation_date.year)?;
     result.set_item("presentation_month", statement.presentation_date.month)?;
     result.set_item("presentation_day", statement.presentation_date.day)?;
     result.set_item("minimum_age_years", statement.minimum_age_years)?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "reader_challenge",
-        PyBytes::new(py, statement.reader_challenge.as_bytes()),
+        s.reader_challenge.as_bytes(),
     )?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "session_transcript_digest",
-        PyBytes::new(py, statement.session_transcript_digest.as_bytes()),
+        s.session_transcript_digest.as_bytes(),
     )?;
     Ok(result.unbind())
 }
@@ -18572,42 +17735,52 @@ fn inspect_signed_privacy_zk_x509_identity_presentation_action_v1_py(
         Some(ZK_X509_LEDGER_EFFECT_V1),
     )?;
     result.set_item("action_kind", "identity_presentation")?;
-    result.set_item(
-        "trust_anchor_id",
-        PyBytes::new(py, statement.trust_anchor_id.as_bytes()),
-    )?;
-    result.set_item(
+    let s = statement;
+    set_bytes(py, &result, "trust_anchor_id", s.trust_anchor_id.as_bytes())?;
+    set_bytes(
+        py,
+        &result,
         "certificate_policy_id",
-        PyBytes::new(py, statement.certificate_policy_id.as_bytes()),
+        s.certificate_policy_id.as_bytes(),
     )?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "trust_anchor_record_digest",
-        PyBytes::new(py, statement.trust_anchor_record_digest.as_bytes()),
+        s.trust_anchor_record_digest.as_bytes(),
     )?;
     result.set_item(
         "trust_anchor_record_epoch",
         statement.trust_anchor_record_epoch,
     )?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "certificate_policy_record_digest",
-        PyBytes::new(py, statement.certificate_policy_record_digest.as_bytes()),
+        s.certificate_policy_record_digest.as_bytes(),
     )?;
     result.set_item(
         "certificate_policy_record_epoch",
         statement.certificate_policy_record_epoch,
     )?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "crl_record_digest",
-        PyBytes::new(py, statement.crl_record_digest.as_bytes()),
+        s.crl_record_digest.as_bytes(),
     )?;
     result.set_item("crl_record_epoch", statement.crl_record_epoch)?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "subject_public_key_digest",
-        PyBytes::new(py, statement.subject_public_key_digest.as_bytes()),
+        s.subject_public_key_digest.as_bytes(),
     )?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "ca_membership_root",
-        PyBytes::new(py, statement.ca_membership_root.as_bytes()),
+        s.ca_membership_root.as_bytes(),
     )?;
     result.set_item(
         "ca_membership_root_epoch",
@@ -18661,13 +17834,17 @@ fn inspect_signed_privacy_zk_x509_identity_presentation_action_v1_py(
         statement.presentation_not_after_unix_seconds,
     )?;
     result.set_item("wallet_account", statement.wallet_account.to_string())?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "wallet_challenge",
-        PyBytes::new(py, statement.wallet_challenge.as_bytes()),
+        s.wallet_challenge.as_bytes(),
     )?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "certificate_nullifier",
-        PyBytes::new(py, statement.certificate_nullifier.as_bytes()),
+        s.certificate_nullifier.as_bytes(),
     )?;
     Ok(result.unbind())
 }
@@ -18690,33 +17867,32 @@ fn python_zk_ams_action_inspection_result_v1<'py>(
         ZK_AMS_ACTION_EXECUTION_CLASSIFICATION_V1,
         Some(ledger_effect),
     )?;
-    result.set_item(
-        "issuer_id",
-        PyBytes::new(py, statement.issuer_id.as_bytes()),
-    )?;
-    result.set_item(
+    set_bytes(py, &result, "issuer_id", statement.issuer_id.as_bytes())?;
+    set_bytes(
+        py,
+        &result,
         "issuer_public_key",
-        PyBytes::new(py, statement.issuer_public_key.as_bytes()),
+        statement.issuer_public_key.as_bytes(),
     )?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "issuer_policy_record_digest",
-        PyBytes::new(py, statement.issuer_policy_record_digest.as_bytes()),
+        statement.issuer_policy_record_digest.as_bytes(),
     )?;
-    result.set_item(
-        "registry_id",
-        PyBytes::new(py, statement.registry_id.as_bytes()),
-    )?;
-    result.set_item(
+    set_bytes(py, &result, "registry_id", statement.registry_id.as_bytes())?;
+    set_bytes(
+        py,
+        &result,
         "registry_record_digest",
-        PyBytes::new(py, statement.registry_record_digest.as_bytes()),
+        statement.registry_record_digest.as_bytes(),
     )?;
-    result.set_item(
-        "policy_id",
-        PyBytes::new(py, statement.policy_id.as_bytes()),
-    )?;
-    result.set_item(
+    set_bytes(py, &result, "policy_id", statement.policy_id.as_bytes())?;
+    set_bytes(
+        py,
+        &result,
         "policy_digest",
-        PyBytes::new(py, statement.policy_digest.as_bytes()),
+        statement.policy_digest.as_bytes(),
     )?;
     Ok(result)
 }
@@ -18762,26 +17938,31 @@ fn inspect_signed_privacy_zk_ams_batch_admission_action_v1_py(
         ZK_AMS_BATCH_ADMISSION_LEDGER_EFFECT_V1,
     )?;
     result.set_item("action_kind", "batch_admission")?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "account_registry_root",
-        PyBytes::new(py, batch.account_registry_root.as_bytes()),
+        batch.account_registry_root.as_bytes(),
     )?;
     result.set_item(
         "account_registry_root_epoch",
         batch.account_registry_root_epoch,
     )?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "next_account_registry_root",
-        PyBytes::new(py, batch.next_account_registry_root.as_bytes()),
+        batch.next_account_registry_root.as_bytes(),
     )?;
     result.set_item(
         "next_account_registry_root_epoch",
         batch.next_account_registry_root_epoch,
     )?;
-    result.set_item(
+    set_count(
+        &result,
         "anchor_count",
-        u32::try_from(batch.anchors.len())
-            .map_err(|_| PyValueError::new_err("ZK-AMS anchor count overflowed"))?,
+        batch.anchors.len(),
+        "ZK-AMS anchor count overflowed",
     )?;
     let phc_hashes = PyList::empty(py);
     let seed_public_keys = PyList::empty(py);
@@ -18835,18 +18016,21 @@ fn inspect_signed_privacy_zk_ams_provision_account_action_v1_py(
         ZK_AMS_PROVISION_ACCOUNT_LEDGER_EFFECT_V1,
     )?;
     result.set_item("action_kind", "provision_account")?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "account_registry_root",
-        PyBytes::new(py, provision.account_registry_root.as_bytes()),
+        provision.account_registry_root.as_bytes(),
     )?;
     result.set_item(
         "account_registry_root_epoch",
         provision.account_registry_root_epoch,
     )?;
-    result.set_item(
+    set_count(
+        &result,
         "ring_size",
-        u32::try_from(provision.admitted_seed_key_ring.len())
-            .map_err(|_| PyValueError::new_err("ZK-AMS ring size overflowed"))?,
+        provision.admitted_seed_key_ring.len(),
+        "ZK-AMS ring size overflowed",
     )?;
     let ring = PyList::empty(py);
     for key in &provision.admitted_seed_key_ring {
@@ -18854,10 +18038,7 @@ fn inspect_signed_privacy_zk_ams_provision_account_action_v1_py(
     }
     result.set_item("admitted_seed_key_ring", ring)?;
     result.set_item("account_id", provision.account_id.to_string())?;
-    result.set_item(
-        "key_image",
-        PyBytes::new(py, provision.key_image.as_bytes()),
-    )?;
+    set_bytes(py, &result, "key_image", provision.key_image.as_bytes())?;
     Ok(result.unbind())
 }
 
@@ -18897,26 +18078,27 @@ fn inspect_signed_privacy_bootle_lantern_presentation_action_v1_py(
         None,
     )?;
     result.set_item("action_kind", "presentation")?;
-    result.set_item(
-        "issuer_id",
-        PyBytes::new(py, statement.issuer_id.as_bytes()),
-    )?;
-    result.set_item(
-        "policy_id",
-        PyBytes::new(py, statement.policy_id.as_bytes()),
-    )?;
+    let s = statement;
+    set_bytes(py, &result, "issuer_id", s.issuer_id.as_bytes())?;
+    set_bytes(py, &result, "policy_id", s.policy_id.as_bytes())?;
     result.set_item("issuer_policy_epoch", statement.issuer_policy_epoch)?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "issuer_policy_record_digest",
-        PyBytes::new(py, statement.issuer_policy_record_digest.as_bytes()),
+        s.issuer_policy_record_digest.as_bytes(),
     )?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "issuer_parameter_id",
-        PyBytes::new(py, statement.issuer_parameter_id.as_bytes()),
+        s.issuer_parameter_id.as_bytes(),
     )?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "issuer_parameter_digest",
-        PyBytes::new(py, statement.issuer_parameter_digest.as_bytes()),
+        s.issuer_parameter_digest.as_bytes(),
     )?;
     result.set_item(
         "disclosure_indices",
@@ -18973,28 +18155,34 @@ fn inspect_signed_privacy_anonymous_pgc_payment_action_v1_py(
         "asset_definition_id",
         statement.asset_definition_id.to_string(),
     )?;
-    result.set_item("pool_id", PyBytes::new(py, statement.pool_id.as_bytes()))?;
-    result.set_item(
+    let s = statement;
+    set_bytes(py, &result, "pool_id", s.pool_id.as_bytes())?;
+    set_bytes(
+        py,
+        &result,
         "account_state_root",
-        PyBytes::new(py, statement.account_state_root.as_bytes()),
+        s.account_state_root.as_bytes(),
     )?;
     result.set_item(
         "account_state_root_epoch",
         statement.account_state_root_epoch,
     )?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "next_account_state_root",
-        PyBytes::new(py, statement.next_account_state_root.as_bytes()),
+        s.next_account_state_root.as_bytes(),
     )?;
     result.set_item(
         "next_account_state_root_epoch",
         statement.next_account_state_root_epoch,
     )?;
     result.set_item("recipient_count", statement.recipient_count)?;
-    result.set_item(
+    set_count(
+        &result,
         "anonymity_set_size",
-        u32::try_from(statement.anonymity_set_public_keys.len())
-            .map_err(|_| PyValueError::new_err("Anonymous-PGC account count overflowed"))?,
+        statement.anonymity_set_public_keys.len(),
+        "Anonymous-PGC account count overflowed",
     )?;
     Ok(result.unbind())
 }
@@ -19039,14 +18227,15 @@ fn inspect_signed_privacy_orchard_note_action_v1_py(
         "asset_definition_id",
         statement.asset_definition_id.to_string(),
     )?;
-    result.set_item("pool_id", PyBytes::new(py, statement.pool_id.as_bytes()))?;
-    result.set_item("anchor", PyBytes::new(py, statement.anchor.as_bytes()))?;
+    set_bytes(py, &result, "pool_id", statement.pool_id.as_bytes())?;
+    set_bytes(py, &result, "anchor", statement.anchor.as_bytes())?;
     result.set_item("anchor_epoch", statement.anchor_epoch)?;
     result.set_item("expiry_height", statement.expiry_height)?;
-    result.set_item(
+    set_count(
+        &result,
         "action_count",
-        u32::try_from(statement.actions.len())
-            .map_err(|_| PyValueError::new_err("Orchard action count overflowed"))?,
+        statement.actions.len(),
+        "Orchard action count overflowed",
     )?;
     Ok(result.unbind())
 }
@@ -19089,17 +18278,19 @@ fn inspect_signed_privacy_fcmp_membership_payment_action_v1_py(
         "asset_definition_id",
         statement.asset_definition_id.to_string(),
     )?;
-    result.set_item("pool_id", PyBytes::new(py, statement.pool_id.as_bytes()))?;
+    set_bytes(py, &result, "pool_id", statement.pool_id.as_bytes())?;
     result.set_item("root_epoch", statement.root_epoch)?;
-    result.set_item(
+    set_count(
+        &result,
         "input_count",
-        u32::try_from(statement.inputs.len())
-            .map_err(|_| PyValueError::new_err("FCMP++ input count overflowed"))?,
+        statement.inputs.len(),
+        "FCMP++ input count overflowed",
     )?;
-    result.set_item(
+    set_count(
+        &result,
         "output_count",
-        u32::try_from(statement.outputs.len())
-            .map_err(|_| PyValueError::new_err("FCMP++ output count overflowed"))?,
+        statement.outputs.len(),
+        "FCMP++ output count overflowed",
     )?;
     Ok(result.unbind())
 }
@@ -19143,30 +18334,24 @@ fn inspect_signed_privacy_ivm_private_note_action_v1_py(
         "asset_definition_id",
         statement.asset_definition_id.to_string(),
     )?;
-    result.set_item("pool_id", PyBytes::new(py, statement.pool_id.as_bytes()))?;
-    result.set_item(
-        "program_id",
-        PyBytes::new(py, statement.program_id.as_bytes()),
-    )?;
-    result.set_item(
-        "action_digest",
-        PyBytes::new(py, statement.action_digest.as_bytes()),
-    )?;
-    result.set_item(
-        "state_root",
-        PyBytes::new(py, statement.state_root.as_bytes()),
-    )?;
+    let s = statement;
+    set_bytes(py, &result, "pool_id", s.pool_id.as_bytes())?;
+    set_bytes(py, &result, "program_id", s.program_id.as_bytes())?;
+    set_bytes(py, &result, "action_digest", s.action_digest.as_bytes())?;
+    set_bytes(py, &result, "state_root", s.state_root.as_bytes())?;
     result.set_item("root_epoch", statement.root_epoch)?;
     result.set_item("execution_epoch", statement.execution_epoch)?;
-    result.set_item(
+    set_count(
+        &result,
         "nullifier_count",
-        u32::try_from(statement.nullifiers.len())
-            .map_err(|_| PyValueError::new_err("private-IVM nullifier count overflowed"))?,
+        statement.nullifiers.len(),
+        "private-IVM nullifier count overflowed",
     )?;
-    result.set_item(
+    set_count(
+        &result,
         "output_count",
-        u32::try_from(statement.output_commitments.len())
-            .map_err(|_| PyValueError::new_err("private-IVM output count overflowed"))?,
+        statement.output_commitments.len(),
+        "private-IVM output count overflowed",
     )?;
     Ok(result.unbind())
 }
@@ -19211,27 +18396,34 @@ fn inspect_signed_privacy_pq_masp_note_action_v1_py(
         "asset_definition_id",
         statement.asset_definition_id.to_string(),
     )?;
-    result.set_item("pool_id", PyBytes::new(py, statement.pool_id.as_bytes()))?;
-    result.set_item("anchor", PyBytes::new(py, statement.anchor.as_bytes()))?;
+    let s = statement;
+    set_bytes(py, &result, "pool_id", s.pool_id.as_bytes())?;
+    set_bytes(py, &result, "anchor", s.anchor.as_bytes())?;
     result.set_item("anchor_epoch", statement.anchor_epoch)?;
     result.set_item("authorization_epoch", statement.authorization_epoch)?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "authorization_key_digest",
-        PyBytes::new(py, statement.authorization_key_digest.as_bytes()),
+        s.authorization_key_digest.as_bytes(),
     )?;
-    result.set_item(
+    set_bytes(
+        py,
+        &result,
         "note_encryption_key_digest",
-        PyBytes::new(py, statement.note_encryption_key_digest.as_bytes()),
+        s.note_encryption_key_digest.as_bytes(),
     )?;
-    result.set_item(
+    set_count(
+        &result,
         "nullifier_count",
-        u32::try_from(statement.nullifiers.len())
-            .map_err(|_| PyValueError::new_err("PQ-MASP nullifier count overflowed"))?,
+        statement.nullifiers.len(),
+        "PQ-MASP nullifier count overflowed",
     )?;
-    result.set_item(
+    set_count(
+        &result,
         "output_count",
-        u32::try_from(statement.output_commitments.len())
-            .map_err(|_| PyValueError::new_err("PQ-MASP output count overflowed"))?,
+        statement.output_commitments.len(),
+        "PQ-MASP output count overflowed",
     )?;
     Ok(result.unbind())
 }

@@ -1,0 +1,4 @@
+
+seiyaku DurableOwner {
+  view fn inspect() -> int { return 0; }
+}

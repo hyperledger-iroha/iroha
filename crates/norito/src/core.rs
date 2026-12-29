@@ -236,6 +236,14 @@ fn owned_bytes_from_ctx<A>(archived: &Archived<A>) -> Result<&[u8], Error> {
     Ok(&payload[offset..])
 }
 
+fn decode_archived_from_ctx<'a, A, T>(archived: &'a Archived<A>) -> Result<T, Error>
+where
+    T: DecodeFromSlice<'a>,
+{
+    let (value, _) = T::decode_from_slice(owned_bytes_from_ctx(archived)?)?;
+    Ok(value)
+}
+
 fn parse_owned_payload(bytes: &[u8]) -> Result<(&[u8], usize), Error> {
     let (len, hdr) = read_len_from_slice(bytes)?;
     let end = hdr.checked_add(len).ok_or(Error::LengthMismatch)?;
@@ -468,6 +476,17 @@ fn len_prefixed_payload_len_with_flags(payload_len: usize, flags: u8) -> Option<
 #[inline]
 fn len_prefixed_payload_len(payload_len: usize) -> Option<usize> {
     len_prefixed_payload_len_with_flags(payload_len, effective_layout_flags())
+}
+
+fn owned_payload_len_hint<T: NoritoSerialize + ?Sized>(value: &T) -> Option<usize> {
+    value
+        .encoded_len_exact()
+        .or_else(|| value.encoded_len_hint())
+        .and_then(len_prefixed_payload_len)
+}
+
+fn owned_payload_len_exact<T: NoritoSerialize + ?Sized>(value: &T) -> Option<usize> {
+    value.encoded_len_exact().and_then(len_prefixed_payload_len)
 }
 
 #[inline]
@@ -1451,10 +1470,11 @@ pub struct PayloadCtxGuard {
     flags_guard: Option<DecodeFlagsGuard>,
 }
 impl PayloadCtxGuard {
-    pub fn enter(bytes: &[u8]) -> Self {
-        let prev = payload_ctx_state();
+    fn inherited_settings(
+        prev: &Option<PayloadCtxState>,
+    ) -> (Option<[u8; 16]>, Option<u8>, Option<u8>) {
         let schema = prev.as_ref().and_then(|state| state.schema);
-        let (flags_opt, hint_opt) = if let Some(ref state) = prev {
+        let (flags, hint) = if let Some(state) = prev {
             if state.flags_active {
                 (Some(state.flags), Some(state.flags_hint))
             } else if let Some(effective) = current_decode_flags_effective() {
@@ -1467,104 +1487,86 @@ impl PayloadCtxGuard {
         } else {
             (None, None)
         };
-        set_payload_ctx_state(bytes, schema, flags_opt, hint_opt);
-        let flags_guard = if !decode_flags_active() {
-            match (flags_opt, hint_opt) {
-                (Some(flags), Some(hint)) => Some(DecodeFlagsGuard::enter_with_hint(flags, hint)),
-                (Some(flags), None) => Some(DecodeFlagsGuard::enter_with_hint(flags, flags)),
-                (None, Some(hint)) => Some(DecodeFlagsGuard::enter_with_hint(hint, hint)),
-                _ => None,
-            }
+        (schema, flags, hint)
+    }
+
+    fn inherited_flags_guard(flags: Option<u8>, hint: Option<u8>) -> Option<DecodeFlagsGuard> {
+        if decode_flags_active() {
+            return None;
+        }
+        match (flags, hint) {
+            (Some(flags), Some(hint)) => Some(DecodeFlagsGuard::enter_with_hint(flags, hint)),
+            (Some(flags), None) => Some(DecodeFlagsGuard::enter_with_hint(flags, flags)),
+            (None, Some(hint)) => Some(DecodeFlagsGuard::enter_with_hint(hint, hint)),
+            (None, None) => None,
+        }
+    }
+
+    fn enter_inherited(bytes: &[u8], logical_len: Option<usize>) -> Self {
+        let prev = payload_ctx_state();
+        let (schema, flags, hint) = Self::inherited_settings(&prev);
+        if let Some(logical_len) = logical_len {
+            set_payload_ctx_state_with_len(bytes, logical_len, schema, flags, hint);
+        } else {
+            set_payload_ctx_state(bytes, schema, flags, hint);
+        }
+        let flags_guard = Self::inherited_flags_guard(flags, hint);
+        Self { prev, flags_guard }
+    }
+
+    fn enter_explicit(
+        bytes: &[u8],
+        logical_len: Option<usize>,
+        schema: Option<[u8; 16]>,
+        flags: u8,
+        hint: u8,
+    ) -> Self {
+        let prev = payload_ctx_state();
+        let prev_active = decode_flags_active();
+        let prev_flags = get_decode_flags();
+        let prev_hint = DECODE_FLAGS_HINT.with(|cell| cell.get());
+        if let Some(logical_len) = logical_len {
+            set_payload_ctx_state_with_len(bytes, logical_len, schema, Some(flags), Some(hint));
+        } else {
+            set_payload_ctx_state(bytes, schema, Some(flags), Some(hint));
+        }
+        let flags_guard = if !prev_active || prev_flags != flags || prev_hint != hint {
+            Some(DecodeFlagsGuard::enter_with_hint(flags, hint))
         } else {
             None
         };
-        PayloadCtxGuard { prev, flags_guard }
+        Self { prev, flags_guard }
+    }
+
+    pub fn enter(bytes: &[u8]) -> Self {
+        Self::enter_inherited(bytes, None)
     }
 
     /// Install a payload context with an explicit logical length while preserving
     /// any active schema/flag state from the current decode context.
     pub fn enter_with_len(bytes: &[u8], logical_len: usize) -> Self {
-        let prev = payload_ctx_state();
-        let schema = prev.as_ref().and_then(|state| state.schema);
-        let (flags_opt, hint_opt) = if let Some(ref state) = prev {
-            if state.flags_active {
-                (Some(state.flags), Some(state.flags_hint))
-            } else if let Some(effective) = current_decode_flags_effective() {
-                (Some(effective), Some(effective))
-            } else {
-                (None, None)
-            }
-        } else if let Some(effective) = current_decode_flags_effective() {
-            (Some(effective), Some(effective))
-        } else {
-            (None, None)
-        };
-        set_payload_ctx_state_with_len(bytes, logical_len, schema, flags_opt, hint_opt);
-        let flags_guard = if !decode_flags_active() {
-            match (flags_opt, hint_opt) {
-                (Some(flags), Some(hint)) => Some(DecodeFlagsGuard::enter_with_hint(flags, hint)),
-                (Some(flags), None) => Some(DecodeFlagsGuard::enter_with_hint(flags, flags)),
-                (None, Some(hint)) => Some(DecodeFlagsGuard::enter_with_hint(hint, hint)),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        PayloadCtxGuard { prev, flags_guard }
+        Self::enter_inherited(bytes, Some(logical_len))
     }
 
     pub fn enter_with_schema(bytes: &[u8], schema: [u8; 16]) -> Self {
         let prev = payload_ctx_state();
         set_payload_ctx_with_schema(bytes, schema);
-        PayloadCtxGuard {
+        Self {
             prev,
             flags_guard: None,
         }
     }
 
     pub fn enter_with_flags(bytes: &[u8], flags: u8) -> Self {
-        let prev = payload_ctx_state();
-        let prev_active = decode_flags_active();
-        let prev_flags = get_decode_flags();
-        let prev_hint = DECODE_FLAGS_HINT.with(|c| c.get());
-        set_payload_ctx_with_flags(bytes, flags);
-        let needs_guard = !prev_active || prev_flags != flags || prev_hint != flags;
-        let flags_guard = if needs_guard {
-            Some(DecodeFlagsGuard::enter_with_hint(flags, flags))
-        } else {
-            None
-        };
-        PayloadCtxGuard { prev, flags_guard }
+        Self::enter_explicit(bytes, None, None, flags, flags)
     }
 
     pub fn enter_with_flags_hint(bytes: &[u8], flags: u8, hint: u8) -> Self {
-        let prev = payload_ctx_state();
-        let prev_active = decode_flags_active();
-        let prev_flags = get_decode_flags();
-        let prev_hint = DECODE_FLAGS_HINT.with(|c| c.get());
-        set_payload_ctx_state(bytes, None, Some(flags), Some(hint));
-        let needs_guard = !prev_active || prev_flags != flags || prev_hint != hint;
-        let flags_guard = if needs_guard {
-            Some(DecodeFlagsGuard::enter_with_hint(flags, hint))
-        } else {
-            None
-        };
-        PayloadCtxGuard { prev, flags_guard }
+        Self::enter_explicit(bytes, None, None, flags, hint)
     }
 
     pub fn enter_with_schema_and_flags(bytes: &[u8], schema: [u8; 16], flags: u8) -> Self {
-        let prev = payload_ctx_state();
-        let prev_active = decode_flags_active();
-        let prev_flags = get_decode_flags();
-        let prev_hint = DECODE_FLAGS_HINT.with(|c| c.get());
-        set_payload_ctx_with_schema_and_flags(bytes, schema, flags);
-        let needs_guard = !prev_active || prev_flags != flags || prev_hint != flags;
-        let flags_guard = if needs_guard {
-            Some(DecodeFlagsGuard::enter_with_hint(flags, flags))
-        } else {
-            None
-        };
-        PayloadCtxGuard { prev, flags_guard }
+        Self::enter_explicit(bytes, None, Some(schema), flags, flags)
     }
 
     pub fn enter_with_schema_flags_hint(
@@ -1573,35 +1575,13 @@ impl PayloadCtxGuard {
         flags: u8,
         hint: u8,
     ) -> Self {
-        let prev = payload_ctx_state();
-        let prev_active = decode_flags_active();
-        let prev_flags = get_decode_flags();
-        let prev_hint = DECODE_FLAGS_HINT.with(|c| c.get());
-        set_payload_ctx_state(bytes, Some(schema), Some(flags), Some(hint));
-        let needs_guard = !prev_active || prev_flags != flags || prev_hint != hint;
-        let flags_guard = if needs_guard {
-            Some(DecodeFlagsGuard::enter_with_hint(flags, hint))
-        } else {
-            None
-        };
-        PayloadCtxGuard { prev, flags_guard }
+        Self::enter_explicit(bytes, None, Some(schema), flags, hint)
     }
 
     /// Install a payload context using `logical_len` bytes from `bytes` while tracking
     /// decode flags.
     pub fn enter_with_flags_len(bytes: &[u8], logical_len: usize, flags: u8) -> Self {
-        let prev = payload_ctx_state();
-        let prev_active = decode_flags_active();
-        let prev_flags = get_decode_flags();
-        let prev_hint = DECODE_FLAGS_HINT.with(|c| c.get());
-        set_payload_ctx_state_with_len(bytes, logical_len, None, Some(flags), Some(flags));
-        let needs_guard = !prev_active || prev_flags != flags || prev_hint != flags;
-        let flags_guard = if needs_guard {
-            Some(DecodeFlagsGuard::enter_with_hint(flags, flags))
-        } else {
-            None
-        };
-        PayloadCtxGuard { prev, flags_guard }
+        Self::enter_explicit(bytes, Some(logical_len), None, flags, flags)
     }
 
     /// Install a payload context using `logical_len` bytes and explicit flags + hint.
@@ -1611,18 +1591,7 @@ impl PayloadCtxGuard {
         flags: u8,
         hint: u8,
     ) -> Self {
-        let prev = payload_ctx_state();
-        let prev_active = decode_flags_active();
-        let prev_flags = get_decode_flags();
-        let prev_hint = DECODE_FLAGS_HINT.with(|c| c.get());
-        set_payload_ctx_state_with_len(bytes, logical_len, None, Some(flags), Some(hint));
-        let needs_guard = !prev_active || prev_flags != flags || prev_hint != hint;
-        let flags_guard = if needs_guard {
-            Some(DecodeFlagsGuard::enter_with_hint(flags, hint))
-        } else {
-            None
-        };
-        PayloadCtxGuard { prev, flags_guard }
+        Self::enter_explicit(bytes, Some(logical_len), None, flags, hint)
     }
 }
 impl Drop for PayloadCtxGuard {
@@ -2987,19 +2956,7 @@ where
         }
         let elem_start = packed.len();
         encode_elem(item, &mut packed)?;
-        let elem_len = packed
-            .len()
-            .checked_sub(elem_start)
-            .ok_or(Error::LengthMismatch)?;
-        total = total
-            .checked_add(u64::try_from(elem_len).map_err(|_| Error::LengthMismatch)?)
-            .ok_or(Error::LengthMismatch)?;
-        let offset_pos = idx
-            .checked_add(1)
-            .and_then(|offset| offset.checked_mul(core::mem::size_of::<u64>()))
-            .ok_or(Error::LengthMismatch)?;
-        packed[offset_pos..offset_pos + core::mem::size_of::<u64>()]
-            .copy_from_slice(&total.to_le_bytes());
+        record_packed_field_offset(&mut packed, elem_start, &mut total, idx, 0)?;
         count += 1;
     }
     if count != len {
@@ -3030,14 +2987,7 @@ where
         }
         let flags = effective_layout_flags();
         for item in slice {
-            buf.clear();
-            serialize_to_buffer(item, &mut buf)?;
-            write_len_with_flags(
-                writer,
-                u64::try_from(buf.len()).map_err(|_| Error::LengthMismatch)?,
-                flags,
-            )?;
-            writer.write_all(&buf)?;
+            write_buffered_field(writer, item, &mut buf, flags)?;
         }
         return Ok(());
     }
@@ -3068,140 +3018,67 @@ where
     for (idx, item) in slice.iter().enumerate() {
         let elem_start = packed.len();
         serialize_to_buffer(item, &mut packed)?;
-        let elem_len = packed
-            .len()
-            .checked_sub(elem_start)
-            .ok_or(Error::LengthMismatch)?;
-        total = total
-            .checked_add(u64::try_from(elem_len).map_err(|_| Error::LengthMismatch)?)
-            .ok_or(Error::LengthMismatch)?;
-        let offset_pos = idx
-            .checked_add(1)
-            .and_then(|offset| offset.checked_mul(core::mem::size_of::<u64>()))
-            .ok_or(Error::LengthMismatch)?;
-        packed[offset_pos..offset_pos + core::mem::size_of::<u64>()]
-            .copy_from_slice(&total.to_le_bytes());
+        record_packed_field_offset(&mut packed, elem_start, &mut total, idx, 0)?;
     }
     writer.write_all(&packed)?;
     Ok(())
 }
 
-fn sequence_encoded_len_hint<'a, T, I>(len: usize, items: I) -> Option<usize>
+fn encoded_len_for(value: &dyn NoritoSerialize, allow_hint: bool) -> Option<usize> {
+    let exact = value.encoded_len_exact();
+    if allow_hint {
+        exact.or_else(|| value.encoded_len_hint())
+    } else {
+        exact
+    }
+}
+
+fn sequence_encoded_len<'a, T, I>(len: usize, items: I, allow_hint: bool) -> Option<usize>
 where
     T: NoritoSerialize + 'a,
     I: IntoIterator<Item = &'a T>,
 {
     let mut total = 8usize;
-    if use_packed_seq() {
-        let entries = len.checked_add(1)?;
-        total = total.checked_add(entries.checked_mul(8)?)?;
-        for item in items {
-            let elem_len = item
-                .encoded_len_exact()
-                .or_else(|| item.encoded_len_hint())?;
-            total = total.checked_add(elem_len)?;
-        }
-        return Some(total);
+    let packed = use_packed_seq();
+    if packed {
+        total = total.checked_add(len.checked_add(1)?.checked_mul(8)?)?;
     }
-
-    let flags = effective_layout_flags();
+    let flags = if packed { 0 } else { effective_layout_flags() };
     for item in items {
-        let elem_len = item
-            .encoded_len_exact()
-            .or_else(|| item.encoded_len_hint())?;
-        total = total.checked_add(len_prefix_len_with_flags(elem_len, flags))?;
-        total = total.checked_add(elem_len)?;
+        let item_len = encoded_len_for(item, allow_hint)?;
+        if !packed {
+            total = total.checked_add(len_prefix_len_with_flags(item_len, flags))?;
+        }
+        total = total.checked_add(item_len)?;
     }
     Some(total)
 }
 
-fn sequence_encoded_len_exact<'a, T, I>(len: usize, items: I) -> Option<usize>
-where
-    T: NoritoSerialize + 'a,
-    I: IntoIterator<Item = &'a T>,
-{
-    let mut total = 8usize;
-    if use_packed_seq() {
-        let entries = len.checked_add(1)?;
-        total = total.checked_add(entries.checked_mul(8)?)?;
-        for item in items {
-            total = total.checked_add(item.encoded_len_exact()?)?;
-        }
-        return Some(total);
-    }
-
-    let flags = effective_layout_flags();
-    for item in items {
-        let elem_len = item.encoded_len_exact()?;
-        total = total.checked_add(len_prefix_len_with_flags(elem_len, flags))?;
-        total = total.checked_add(elem_len)?;
-    }
-    Some(total)
-}
-
-fn map_encoded_len_hint<'a, K, V, I>(len: usize, entries: I) -> Option<usize>
+fn map_encoded_len<'a, K, V, I>(len: usize, entries: I, allow_hint: bool) -> Option<usize>
 where
     K: NoritoSerialize + 'a,
     V: NoritoSerialize + 'a,
     I: IntoIterator<Item = (&'a K, &'a V)>,
 {
     let mut total = 8usize;
-    if use_packed_seq() {
+    let packed = use_packed_seq();
+    if packed {
         let table_len = len
             .checked_add(1)?
             .checked_mul(core::mem::size_of::<u64>())?;
         total = total.checked_add(table_len.checked_mul(2)?)?;
-        for (key, value) in entries {
-            let key_len = key.encoded_len_exact().or_else(|| key.encoded_len_hint())?;
-            let value_len = value
-                .encoded_len_exact()
-                .or_else(|| value.encoded_len_hint())?;
-            total = total.checked_add(key_len)?;
-            total = total.checked_add(value_len)?;
-        }
-        return Some(total);
     }
-
-    let flags = effective_layout_flags();
+    let flags = if packed { 0 } else { effective_layout_flags() };
     for (key, value) in entries {
-        let key_len = key.encoded_len_exact().or_else(|| key.encoded_len_hint())?;
-        let value_len = value
-            .encoded_len_exact()
-            .or_else(|| value.encoded_len_hint())?;
-        total = total.checked_add(len_prefix_len_with_flags(key_len, flags))?;
-        total = total.checked_add(key_len)?;
-        total = total.checked_add(len_prefix_len_with_flags(value_len, flags))?;
-        total = total.checked_add(value_len)?;
-    }
-    Some(total)
-}
-
-fn map_encoded_len_exact<'a, K, V, I>(len: usize, entries: I) -> Option<usize>
-where
-    K: NoritoSerialize + 'a,
-    V: NoritoSerialize + 'a,
-    I: IntoIterator<Item = (&'a K, &'a V)>,
-{
-    let mut total = 8usize;
-    if use_packed_seq() {
-        let table_len = len
-            .checked_add(1)?
-            .checked_mul(core::mem::size_of::<u64>())?;
-        total = total.checked_add(table_len.checked_mul(2)?)?;
-        for (key, value) in entries {
-            total = total.checked_add(key.encoded_len_exact()?)?;
-            total = total.checked_add(value.encoded_len_exact()?)?;
+        let key_len = encoded_len_for(key, allow_hint)?;
+        let value_len = encoded_len_for(value, allow_hint)?;
+        if !packed {
+            total = total.checked_add(len_prefix_len_with_flags(key_len, flags))?;
         }
-        return Some(total);
-    }
-
-    let flags = effective_layout_flags();
-    for (key, value) in entries {
-        let key_len = key.encoded_len_exact()?;
-        let value_len = value.encoded_len_exact()?;
-        total = total.checked_add(len_prefix_len_with_flags(key_len, flags))?;
         total = total.checked_add(key_len)?;
-        total = total.checked_add(len_prefix_len_with_flags(value_len, flags))?;
+        if !packed {
+            total = total.checked_add(len_prefix_len_with_flags(value_len, flags))?;
+        }
         total = total.checked_add(value_len)?;
     }
     Some(total)
@@ -3231,6 +3108,121 @@ where
         }
     }
     max_len
+}
+
+fn write_buffered_field(
+    writer: &mut Encoder<'_>,
+    value: &dyn NoritoSerialize,
+    buffer: &mut Vec<u8>,
+    flags: u8,
+) -> Result<(), Error> {
+    buffer.clear();
+    serialize_to_buffer(value, buffer)?;
+    write_len_with_flags(
+        writer,
+        u64::try_from(buffer.len()).map_err(|_| Error::LengthMismatch)?,
+        flags,
+    )?;
+    writer.write_all(buffer)?;
+    Ok(())
+}
+
+fn record_packed_field_offset(
+    packed: &mut [u8],
+    field_start: usize,
+    total: &mut u64,
+    index: usize,
+    table_base: usize,
+) -> Result<(), Error> {
+    let field_len = packed
+        .len()
+        .checked_sub(field_start)
+        .ok_or(Error::LengthMismatch)?;
+    *total = total
+        .checked_add(u64::try_from(field_len).map_err(|_| Error::LengthMismatch)?)
+        .ok_or(Error::LengthMismatch)?;
+    let offset_pos = index
+        .checked_add(1)
+        .and_then(|offset| offset.checked_mul(core::mem::size_of::<u64>()))
+        .and_then(|offset| table_base.checked_add(offset))
+        .ok_or(Error::LengthMismatch)?;
+    packed[offset_pos..offset_pos + core::mem::size_of::<u64>()]
+        .copy_from_slice(&total.to_le_bytes());
+    Ok(())
+}
+
+fn encode_map_payloads<'a, K, V, I>(
+    writer: &mut Encoder<'_>,
+    len: usize,
+    entries: I,
+) -> Result<(), Error>
+where
+    K: NoritoSerialize + 'a,
+    V: NoritoSerialize + 'a,
+    I: Clone + IntoIterator<Item = (&'a K, &'a V)>,
+{
+    write_seq_len(
+        writer,
+        u64::try_from(len).map_err(|_| Error::LengthMismatch)?,
+    )?;
+    if !use_packed_seq() {
+        let mut buffer = Vec::new();
+        if let Some(max_field_len) = map_max_field_len_hint(entries.clone()) {
+            buffer
+                .try_reserve(max_field_len)
+                .map_err(|_| Error::LengthMismatch)?;
+        }
+        let flags = effective_layout_flags();
+        for (key, value) in entries {
+            write_buffered_field(writer, key, &mut buffer, flags)?;
+            write_buffered_field(writer, value, &mut buffer, flags)?;
+        }
+        return Ok(());
+    }
+
+    note_fixed_offsets_emitted();
+    let table_len = len
+        .checked_add(1)
+        .and_then(|count| count.checked_mul(core::mem::size_of::<u64>()))
+        .ok_or(Error::LengthMismatch)?;
+    let mut packed = vec![0; table_len.checked_mul(2).ok_or(Error::LengthMismatch)?];
+    let mut data_reserve = 0usize;
+    for (key, value) in entries.clone() {
+        if let Some(hint) = key.encoded_len_exact().or_else(|| key.encoded_len_hint()) {
+            data_reserve = data_reserve
+                .checked_add(hint)
+                .ok_or(Error::LengthMismatch)?;
+        }
+        if let Some(hint) = value
+            .encoded_len_exact()
+            .or_else(|| value.encoded_len_hint())
+        {
+            data_reserve = data_reserve
+                .checked_add(hint)
+                .ok_or(Error::LengthMismatch)?;
+        }
+    }
+    if data_reserve > 0 {
+        packed
+            .try_reserve(data_reserve)
+            .map_err(|_| Error::LengthMismatch)?;
+    }
+
+    let mut key_total = 0u64;
+    for (index, (key, _)) in entries.clone().into_iter().enumerate() {
+        let field_start = packed.len();
+        serialize_to_buffer(key, &mut packed)?;
+        record_packed_field_offset(&mut packed, field_start, &mut key_total, index, 0)?;
+    }
+
+    let mut value_total = 0u64;
+    for (index, (_, value)) in entries.into_iter().enumerate() {
+        let field_start = packed.len();
+        serialize_to_buffer(value, &mut packed)?;
+        record_packed_field_offset(&mut packed, field_start, &mut value_total, index, table_len)?;
+    }
+    writer.write_all(&packed)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3790,63 +3782,25 @@ where
 fn decode_length_prefixed_sequence_legacy<'a, T>(
     bytes: &'a [u8],
     len: usize,
-    mut offset: usize,
+    offset: usize,
 ) -> Result<(Vec<T>, usize), Error>
 where
     T: for<'de> NoritoDeserialize<'de> + NoritoSerialize,
 {
     let mut out = try_decode_vec_with_capacity(len)?;
-    for _ in 0..len {
-        let (elem_len, header_len) = read_len_dyn_slice(&bytes[offset..])?;
-        offset = offset
-            .checked_add(header_len)
-            .ok_or(Error::LengthMismatch)?;
-        let data_start = offset;
-        let expected_end = data_start
-            .checked_add(elem_len)
-            .ok_or(Error::LengthMismatch)?;
-        if crate::debug_trace_enabled() {
-            eprintln!(
-                "Vec::<{}> element header_len={} elem_len={} offset_start={}",
-                core::any::type_name::<T>(),
-                header_len,
-                elem_len,
-                data_start
-            );
-        }
-        if expected_end > bytes.len() {
-            return Err(Error::LengthMismatch);
-        }
-        let decode_input = if elem_len == 0 {
-            &bytes[data_start..]
-        } else {
-            &bytes[data_start..expected_end]
-        };
-        let (value, used) = decode_field_canonical::<T>(decode_input)?;
-        if used > bytes.len().saturating_sub(data_start) {
-            return Err(Error::LengthMismatch);
-        }
-        if elem_len != 0 && used != elem_len {
-            return Err(Error::LengthMismatch);
-        }
-        if elem_len == 0 && used == 0 && core::mem::size_of::<T>() != 0 {
-            return Err(Error::LengthMismatch);
-        }
-        let consumed = if elem_len == 0 { used } else { elem_len };
-        let data_end = data_start
-            .checked_add(consumed)
-            .ok_or(Error::LengthMismatch)?;
-        record_slice_access(&bytes[data_start..data_end], consumed);
-        out.push(value);
-        offset = data_end;
-    }
-    Ok((out, offset))
+    let used =
+        decode_length_prefixed_sequence_legacy_with::<T, _>(bytes, len, offset, true, |value| {
+            out.push(value);
+            Ok(())
+        })?;
+    Ok((out, used))
 }
 
 fn decode_length_prefixed_sequence_legacy_with<'a, T, F>(
     bytes: &'a [u8],
     len: usize,
     mut offset: usize,
+    trace: bool,
     mut on_value: F,
 ) -> Result<usize, Error>
 where
@@ -3862,6 +3816,15 @@ where
         let expected_end = data_start
             .checked_add(elem_len)
             .ok_or(Error::LengthMismatch)?;
+        if trace && crate::debug_trace_enabled() {
+            eprintln!(
+                "Vec::<{}> element header_len={} elem_len={} offset_start={}",
+                core::any::type_name::<T>(),
+                header_len,
+                elem_len,
+                data_start
+            );
+        }
         if expected_end > bytes.len() {
             return Err(Error::LengthMismatch);
         }
@@ -3908,7 +3871,9 @@ where
         && core::mem::size_of::<T>() != 0
         && plan.spans.iter().any(SequenceSpan::is_empty)
     {
-        return decode_length_prefixed_sequence_legacy_with::<T, _>(bytes, len, offset, on_value);
+        return decode_length_prefixed_sequence_legacy_with::<T, _>(
+            bytes, len, offset, false, on_value,
+        );
     }
 
     for span in &plan.spans {
@@ -3999,17 +3964,26 @@ impl<'a, T: DecodeFromSlice<'a> + 'static, const N: usize> DecodeFromSlice<'a> f
     }
 }
 
+fn prepare_collection_reservation<T>(bytes: &[u8], map: bool) -> Result<(usize, usize), Error> {
+    let (len, _) = inspect_seq_len_slice(bytes)?;
+    if map {
+        validate_current_map_reservation(bytes, len)?;
+    } else {
+        validate_current_sequence_reservation(bytes, len)?;
+    }
+    let allocation_bytes = len
+        .checked_mul(core::mem::size_of::<T>())
+        .ok_or(Error::LengthMismatch)?;
+    reserve_decode_allocation(allocation_bytes)?;
+    Ok((len, allocation_bytes))
+}
+
 impl<'a, T> DecodeFromSlice<'a> for VecDeque<T>
 where
     T: for<'de> NoritoDeserialize<'de> + NoritoSerialize,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let (len, _) = inspect_seq_len_slice(bytes)?;
-        validate_current_sequence_reservation(bytes, len)?;
-        let allocation_bytes = len
-            .checked_mul(core::mem::size_of::<T>())
-            .ok_or(Error::LengthMismatch)?;
-        reserve_decode_allocation(allocation_bytes)?;
+        let (len, allocation_bytes) = prepare_collection_reservation::<T>(bytes, false)?;
         let mut deque = VecDeque::new();
         deque
             .try_reserve(len)
@@ -4043,12 +4017,7 @@ where
     T: for<'de> NoritoDeserialize<'de> + NoritoSerialize + Ord,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let (len, _) = inspect_seq_len_slice(bytes)?;
-        validate_current_sequence_reservation(bytes, len)?;
-        let allocation_bytes = len
-            .checked_mul(core::mem::size_of::<T>())
-            .ok_or(Error::LengthMismatch)?;
-        reserve_decode_allocation(allocation_bytes)?;
+        let (len, allocation_bytes) = prepare_collection_reservation::<T>(bytes, false)?;
         let mut heap = BinaryHeap::new();
         heap.try_reserve(len).map_err(|_| Error::AllocationFailed {
             bytes: limit_to_u64(allocation_bytes),
@@ -4082,12 +4051,7 @@ where
     T: for<'de> NoritoDeserialize<'de> + NoritoSerialize + Eq + Hash + Ord,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let (len, _) = inspect_seq_len_slice(bytes)?;
-        validate_current_sequence_reservation(bytes, len)?;
-        let allocation_bytes = len
-            .checked_mul(core::mem::size_of::<T>())
-            .ok_or(Error::LengthMismatch)?;
-        reserve_decode_allocation(allocation_bytes)?;
+        let (len, allocation_bytes) = prepare_collection_reservation::<T>(bytes, false)?;
         let mut out = HashSet::new();
         out.try_reserve(len).map_err(|_| Error::AllocationFailed {
             bytes: limit_to_u64(allocation_bytes),
@@ -4100,6 +4064,43 @@ where
         })?;
         Ok((out, used))
     }
+}
+
+fn packed_map_field<'a>(
+    bytes: &'a [u8],
+    offsets: &[u8],
+    index: usize,
+    data_start: usize,
+    data_end: usize,
+) -> Result<&'a [u8], Error> {
+    let start_offset = read_fixed_offset_usize_at(offsets, index)?;
+    let end_offset = read_fixed_offset_usize_at(offsets, index + 1)?;
+    let start = data_start
+        .checked_add(start_offset)
+        .ok_or(Error::LengthMismatch)?;
+    let end = data_start
+        .checked_add(end_offset)
+        .ok_or(Error::LengthMismatch)?;
+    if end > data_end || start > end {
+        return Err(Error::LengthMismatch);
+    }
+    let field = bytes.get(start..end).ok_or(Error::LengthMismatch)?;
+    record_slice_access(field, field.len());
+    Ok(field)
+}
+
+fn length_prefixed_field(bytes: &[u8], offset: usize) -> Result<(&[u8], usize), Error> {
+    let (len, header_len) = read_len_dyn_slice(&bytes[offset..])?;
+    let start = offset
+        .checked_add(header_len)
+        .ok_or(Error::LengthMismatch)?;
+    let end = start.checked_add(len).ok_or(Error::LengthMismatch)?;
+    if end > bytes.len() {
+        return Err(Error::LengthMismatch);
+    }
+    let field = &bytes[start..end];
+    record_slice_access(field, len);
+    Ok((field, end))
 }
 
 fn decode_map_entries<'a, K, V, F>(
@@ -4147,41 +4148,17 @@ where
         }
 
         for idx in 0..len {
-            let key_start_offset = read_fixed_offset_usize_at(key_offsets, idx)?;
-            let key_end_offset = read_fixed_offset_usize_at(key_offsets, idx + 1)?;
-            let key_start = key_data_start
-                .checked_add(key_start_offset)
-                .ok_or(Error::LengthMismatch)?;
-            let key_end = key_data_start
-                .checked_add(key_end_offset)
-                .ok_or(Error::LengthMismatch)?;
-            if key_end > key_data_end || key_start > key_end {
-                return Err(Error::LengthMismatch);
-            }
-            let key_slice = bytes.get(key_start..key_end).ok_or(Error::LengthMismatch)?;
-            record_slice_access(key_slice, key_end - key_start);
+            let key_slice =
+                packed_map_field(bytes, key_offsets, idx, key_data_start, key_data_end)?;
             let (key, key_used) = decode_field_canonical::<K>(key_slice)?;
-            if key_used != key_end - key_start {
+            if key_used != key_slice.len() {
                 return Err(Error::LengthMismatch);
             }
 
-            let value_start_offset = read_fixed_offset_usize_at(value_offsets, idx)?;
-            let value_end_offset = read_fixed_offset_usize_at(value_offsets, idx + 1)?;
-            let value_start = val_data_start
-                .checked_add(value_start_offset)
-                .ok_or(Error::LengthMismatch)?;
-            let value_end = val_data_start
-                .checked_add(value_end_offset)
-                .ok_or(Error::LengthMismatch)?;
-            if value_end > val_data_end || value_start > value_end {
-                return Err(Error::LengthMismatch);
-            }
-            let value_slice = bytes
-                .get(value_start..value_end)
-                .ok_or(Error::LengthMismatch)?;
-            record_slice_access(value_slice, value_end - value_start);
+            let value_slice =
+                packed_map_field(bytes, value_offsets, idx, val_data_start, val_data_end)?;
             let (value, value_used) = decode_field_canonical::<V>(value_slice)?;
-            if value_used != value_end - value_start {
+            if value_used != value_slice.len() {
                 return Err(Error::LengthMismatch);
             }
             on_entry(key, value)?;
@@ -4190,30 +4167,16 @@ where
     }
 
     for _ in 0..len {
-        let (key_len, key_hdr) = read_len_dyn_slice(&bytes[offset..])?;
-        offset = offset.checked_add(key_hdr).ok_or(Error::LengthMismatch)?;
-        let key_end = offset.checked_add(key_len).ok_or(Error::LengthMismatch)?;
-        if key_end > bytes.len() {
-            return Err(Error::LengthMismatch);
-        }
-        let key_slice = &bytes[offset..key_end];
-        record_slice_access(key_slice, key_len);
+        let (key_slice, key_end) = length_prefixed_field(bytes, offset)?;
         let (key, key_used) = decode_field_canonical::<K>(key_slice)?;
-        if key_used != key_len {
+        if key_used != key_slice.len() {
             return Err(Error::LengthMismatch);
         }
         offset = key_end;
 
-        let (value_len, value_hdr) = read_len_dyn_slice(&bytes[offset..])?;
-        offset = offset.checked_add(value_hdr).ok_or(Error::LengthMismatch)?;
-        let value_end = offset.checked_add(value_len).ok_or(Error::LengthMismatch)?;
-        if value_end > bytes.len() {
-            return Err(Error::LengthMismatch);
-        }
-        let value_slice = &bytes[offset..value_end];
-        record_slice_access(value_slice, value_len);
+        let (value_slice, value_end) = length_prefixed_field(bytes, offset)?;
         let (value, value_used) = decode_field_canonical::<V>(value_slice)?;
-        if value_used != value_len {
+        if value_used != value_slice.len() {
             return Err(Error::LengthMismatch);
         }
         offset = value_end;
@@ -4245,12 +4208,7 @@ where
     V: for<'de> NoritoDeserialize<'de> + NoritoSerialize,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let (len, _) = inspect_seq_len_slice(bytes)?;
-        validate_current_map_reservation(bytes, len)?;
-        let allocation_bytes = len
-            .checked_mul(core::mem::size_of::<(K, V)>())
-            .ok_or(Error::LengthMismatch)?;
-        reserve_decode_allocation(allocation_bytes)?;
+        let (len, allocation_bytes) = prepare_collection_reservation::<(K, V)>(bytes, true)?;
         let mut out = HashMap::new();
         out.try_reserve(len).map_err(|_| Error::AllocationFailed {
             bytes: limit_to_u64(allocation_bytes),
@@ -4271,121 +4229,15 @@ where
     V: NoritoSerialize,
 {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        let len = self.len();
-        write_seq_len(
-            writer,
-            u64::try_from(len).map_err(|_| Error::LengthMismatch)?,
-        )?;
-
-        let packed = use_packed_seq();
-        if !packed {
-            let mut buffer = Vec::new();
-            if let Some(max_field_len) = map_max_field_len_hint(self.iter()) {
-                buffer
-                    .try_reserve(max_field_len)
-                    .map_err(|_| Error::LengthMismatch)?;
-            }
-            let flags = effective_layout_flags();
-            for (key, value) in self.iter() {
-                buffer.clear();
-                serialize_to_buffer(key, &mut buffer)?;
-                write_len_with_flags(
-                    writer,
-                    u64::try_from(buffer.len()).map_err(|_| Error::LengthMismatch)?,
-                    flags,
-                )?;
-                writer.write_all(&buffer)?;
-
-                buffer.clear();
-                serialize_to_buffer(value, &mut buffer)?;
-                write_len_with_flags(
-                    writer,
-                    u64::try_from(buffer.len()).map_err(|_| Error::LengthMismatch)?,
-                    flags,
-                )?;
-                writer.write_all(&buffer)?;
-            }
-            return Ok(());
-        }
-
-        note_fixed_offsets_emitted();
-        let table_len = len
-            .checked_add(1)
-            .and_then(|entries| entries.checked_mul(core::mem::size_of::<u64>()))
-            .ok_or(Error::LengthMismatch)?;
-        let tables_len = table_len.checked_mul(2).ok_or(Error::LengthMismatch)?;
-        let mut packed = vec![0; tables_len];
-        let mut data_reserve = 0usize;
-        for (key, value) in self.iter() {
-            if let Some(hint) = key.encoded_len_exact().or_else(|| key.encoded_len_hint()) {
-                data_reserve = data_reserve
-                    .checked_add(hint)
-                    .ok_or(Error::LengthMismatch)?;
-            }
-            if let Some(hint) = value
-                .encoded_len_exact()
-                .or_else(|| value.encoded_len_hint())
-            {
-                data_reserve = data_reserve
-                    .checked_add(hint)
-                    .ok_or(Error::LengthMismatch)?;
-            }
-        }
-        if data_reserve > 0 {
-            packed
-                .try_reserve(data_reserve)
-                .map_err(|_| Error::LengthMismatch)?;
-        }
-
-        let mut key_total = 0u64;
-        for (idx, (key, _)) in self.iter().enumerate() {
-            let elem_start = packed.len();
-            serialize_to_buffer(key, &mut packed)?;
-            let elem_len = packed
-                .len()
-                .checked_sub(elem_start)
-                .ok_or(Error::LengthMismatch)?;
-            key_total = key_total
-                .checked_add(u64::try_from(elem_len).map_err(|_| Error::LengthMismatch)?)
-                .ok_or(Error::LengthMismatch)?;
-            let offset_pos = idx
-                .checked_add(1)
-                .and_then(|offset| offset.checked_mul(core::mem::size_of::<u64>()))
-                .ok_or(Error::LengthMismatch)?;
-            packed[offset_pos..offset_pos + core::mem::size_of::<u64>()]
-                .copy_from_slice(&key_total.to_le_bytes());
-        }
-
-        let mut value_total = 0u64;
-        for (idx, (_, value)) in self.iter().enumerate() {
-            let elem_start = packed.len();
-            serialize_to_buffer(value, &mut packed)?;
-            let elem_len = packed
-                .len()
-                .checked_sub(elem_start)
-                .ok_or(Error::LengthMismatch)?;
-            value_total = value_total
-                .checked_add(u64::try_from(elem_len).map_err(|_| Error::LengthMismatch)?)
-                .ok_or(Error::LengthMismatch)?;
-            let offset_pos = idx
-                .checked_add(1)
-                .and_then(|offset| offset.checked_mul(core::mem::size_of::<u64>()))
-                .and_then(|offset| table_len.checked_add(offset))
-                .ok_or(Error::LengthMismatch)?;
-            packed[offset_pos..offset_pos + core::mem::size_of::<u64>()]
-                .copy_from_slice(&value_total.to_le_bytes());
-        }
-
-        writer.write_all(&packed)?;
-        Ok(())
+        encode_map_payloads(writer, self.len(), self.iter())
     }
 
     fn encoded_len_hint(&self) -> Option<usize> {
-        map_encoded_len_hint(self.len(), self.iter())
+        map_encoded_len(self.len(), self.iter(), true)
     }
 
     fn encoded_len_exact(&self) -> Option<usize> {
-        map_encoded_len_exact(self.len(), self.iter())
+        map_encoded_len(self.len(), self.iter(), false)
     }
 }
 
@@ -4399,18 +4251,7 @@ where
     }
 
     fn try_deserialize(archived: &'a Archived<BTreeMap<K, V>>) -> Result<Self, Error> {
-        let ptr = archived as *const _ as *const u8;
-        let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-        let offset = (ptr as usize)
-            .checked_sub(base)
-            .ok_or(Error::LengthMismatch)?;
-        if offset > total {
-            return Err(Error::LengthMismatch);
-        }
-        let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-        let bytes = &payload[offset..];
-        let (map, _used) = <BTreeMap<K, V> as DecodeFromSlice>::decode_from_slice(bytes)?;
-        Ok(map)
+        decode_archived_from_ctx(archived)
     }
 }
 
@@ -4421,122 +4262,16 @@ where
 {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
         let mut entries: Vec<_> = self.iter().collect();
-        entries.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
-        let len = entries.len();
-        write_seq_len(
-            writer,
-            u64::try_from(len).map_err(|_| Error::LengthMismatch)?,
-        )?;
-
-        let packed = use_packed_seq();
-        if !packed {
-            let mut buffer = Vec::new();
-            if let Some(max_field_len) = map_max_field_len_hint(entries.iter().copied()) {
-                buffer
-                    .try_reserve(max_field_len)
-                    .map_err(|_| Error::LengthMismatch)?;
-            }
-            let flags = effective_layout_flags();
-            for (key, value) in entries.into_iter() {
-                buffer.clear();
-                serialize_to_buffer(key, &mut buffer)?;
-                write_len_with_flags(
-                    writer,
-                    u64::try_from(buffer.len()).map_err(|_| Error::LengthMismatch)?,
-                    flags,
-                )?;
-                writer.write_all(&buffer)?;
-
-                buffer.clear();
-                serialize_to_buffer(value, &mut buffer)?;
-                write_len_with_flags(
-                    writer,
-                    u64::try_from(buffer.len()).map_err(|_| Error::LengthMismatch)?,
-                    flags,
-                )?;
-                writer.write_all(&buffer)?;
-            }
-            return Ok(());
-        }
-
-        note_fixed_offsets_emitted();
-        let table_len = len
-            .checked_add(1)
-            .and_then(|entries| entries.checked_mul(core::mem::size_of::<u64>()))
-            .ok_or(Error::LengthMismatch)?;
-        let tables_len = table_len.checked_mul(2).ok_or(Error::LengthMismatch)?;
-        let mut packed = vec![0; tables_len];
-        let mut data_reserve = 0usize;
-        for &(key, value) in &entries {
-            if let Some(hint) = key.encoded_len_exact().or_else(|| key.encoded_len_hint()) {
-                data_reserve = data_reserve
-                    .checked_add(hint)
-                    .ok_or(Error::LengthMismatch)?;
-            }
-            if let Some(hint) = value
-                .encoded_len_exact()
-                .or_else(|| value.encoded_len_hint())
-            {
-                data_reserve = data_reserve
-                    .checked_add(hint)
-                    .ok_or(Error::LengthMismatch)?;
-            }
-        }
-        if data_reserve > 0 {
-            packed
-                .try_reserve(data_reserve)
-                .map_err(|_| Error::LengthMismatch)?;
-        }
-
-        let mut key_total = 0u64;
-        for (idx, &(key, _)) in entries.iter().enumerate() {
-            let elem_start = packed.len();
-            serialize_to_buffer(key, &mut packed)?;
-            let elem_len = packed
-                .len()
-                .checked_sub(elem_start)
-                .ok_or(Error::LengthMismatch)?;
-            key_total = key_total
-                .checked_add(u64::try_from(elem_len).map_err(|_| Error::LengthMismatch)?)
-                .ok_or(Error::LengthMismatch)?;
-            let offset_pos = idx
-                .checked_add(1)
-                .and_then(|offset| offset.checked_mul(core::mem::size_of::<u64>()))
-                .ok_or(Error::LengthMismatch)?;
-            packed[offset_pos..offset_pos + core::mem::size_of::<u64>()]
-                .copy_from_slice(&key_total.to_le_bytes());
-        }
-
-        let mut value_total = 0u64;
-        for (idx, &(_, value)) in entries.iter().enumerate() {
-            let elem_start = packed.len();
-            serialize_to_buffer(value, &mut packed)?;
-            let elem_len = packed
-                .len()
-                .checked_sub(elem_start)
-                .ok_or(Error::LengthMismatch)?;
-            value_total = value_total
-                .checked_add(u64::try_from(elem_len).map_err(|_| Error::LengthMismatch)?)
-                .ok_or(Error::LengthMismatch)?;
-            let offset_pos = idx
-                .checked_add(1)
-                .and_then(|offset| offset.checked_mul(core::mem::size_of::<u64>()))
-                .and_then(|offset| table_len.checked_add(offset))
-                .ok_or(Error::LengthMismatch)?;
-            packed[offset_pos..offset_pos + core::mem::size_of::<u64>()]
-                .copy_from_slice(&value_total.to_le_bytes());
-        }
-
-        writer.write_all(&packed)?;
-        Ok(())
+        entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+        encode_map_payloads(writer, entries.len(), entries.iter().copied())
     }
 
     fn encoded_len_hint(&self) -> Option<usize> {
-        map_encoded_len_hint(self.len(), self.iter())
+        map_encoded_len(self.len(), self.iter(), true)
     }
 
     fn encoded_len_exact(&self) -> Option<usize> {
-        map_encoded_len_exact(self.len(), self.iter())
+        map_encoded_len(self.len(), self.iter(), false)
     }
 }
 
@@ -4550,18 +4285,7 @@ where
     }
 
     fn try_deserialize(archived: &'a Archived<HashMap<K, V>>) -> Result<Self, Error> {
-        let ptr = archived as *const _ as *const u8;
-        let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-        let offset = (ptr as usize)
-            .checked_sub(base)
-            .ok_or(Error::LengthMismatch)?;
-        if offset > total {
-            return Err(Error::LengthMismatch);
-        }
-        let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-        let bytes = &payload[offset..];
-        let (map, _used) = <HashMap<K, V> as DecodeFromSlice>::decode_from_slice(bytes)?;
-        Ok(map)
+        decode_archived_from_ctx(archived)
     }
 }
 
@@ -4580,11 +4304,11 @@ where
     }
 
     fn encoded_len_hint(&self) -> Option<usize> {
-        sequence_encoded_len_hint(self.len(), self.iter())
+        sequence_encoded_len(self.len(), self.iter(), true)
     }
 
     fn encoded_len_exact(&self) -> Option<usize> {
-        sequence_encoded_len_exact(self.len(), self.iter())
+        sequence_encoded_len(self.len(), self.iter(), false)
     }
 }
 
@@ -4597,18 +4321,7 @@ where
     }
 
     fn try_deserialize(archived: &'a Archived<BTreeSet<T>>) -> Result<Self, Error> {
-        let ptr = archived as *const _ as *const u8;
-        let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-        let offset = (ptr as usize)
-            .checked_sub(base)
-            .ok_or(Error::LengthMismatch)?;
-        if offset > total {
-            return Err(Error::LengthMismatch);
-        }
-        let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-        let bytes = &payload[offset..];
-        let (set, _used) = <BTreeSet<T> as DecodeFromSlice>::decode_from_slice(bytes)?;
-        Ok(set)
+        decode_archived_from_ctx(archived)
     }
 }
 
@@ -4629,11 +4342,11 @@ where
     }
 
     fn encoded_len_hint(&self) -> Option<usize> {
-        sequence_encoded_len_hint(self.len(), self.iter())
+        sequence_encoded_len(self.len(), self.iter(), true)
     }
 
     fn encoded_len_exact(&self) -> Option<usize> {
-        sequence_encoded_len_exact(self.len(), self.iter())
+        sequence_encoded_len(self.len(), self.iter(), false)
     }
 }
 
@@ -4646,19 +4359,21 @@ where
     }
 
     fn try_deserialize(archived: &'a Archived<HashSet<T>>) -> Result<Self, Error> {
-        let ptr = archived as *const _ as *const u8;
-        let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-        let offset = (ptr as usize)
-            .checked_sub(base)
-            .ok_or(Error::LengthMismatch)?;
-        if offset > total {
-            return Err(Error::LengthMismatch);
-        }
-        let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-        let bytes = &payload[offset..];
-        let (set, _used) = <HashSet<T> as DecodeFromSlice>::decode_from_slice(bytes)?;
-        Ok(set)
+        decode_archived_from_ctx(archived)
     }
+}
+
+fn decode_owned_value<'a, T>(bytes: &'a [u8]) -> Result<(T, usize), Error>
+where
+    T: NoritoSerialize + for<'de> NoritoDeserialize<'de>,
+{
+    let _depth_guard = OwnedValueDecodeDepthGuard::enter()?;
+    let (payload, used) = parse_owned_payload(bytes)?;
+    let (value, consumed) = decode_field_canonical::<T>(payload)?;
+    if consumed != payload.len() {
+        return Err(Error::LengthMismatch);
+    }
+    Ok((value, used))
 }
 
 impl<'a, T> DecodeFromSlice<'a> for Box<T>
@@ -4666,12 +4381,7 @@ where
     T: NoritoSerialize + for<'de> NoritoDeserialize<'de>,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let _depth_guard = OwnedValueDecodeDepthGuard::enter()?;
-        let (payload, used) = parse_owned_payload(bytes)?;
-        let (value, consumed) = decode_field_canonical::<T>(payload)?;
-        if consumed != payload.len() {
-            return Err(Error::LengthMismatch);
-        }
+        let (value, used) = decode_owned_value(bytes)?;
         Ok((Box::new(value), used))
     }
 }
@@ -4681,12 +4391,7 @@ where
     T: NoritoSerialize + for<'de> NoritoDeserialize<'de>,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let _depth_guard = OwnedValueDecodeDepthGuard::enter()?;
-        let (payload, used) = parse_owned_payload(bytes)?;
-        let (value, consumed) = decode_field_canonical::<T>(payload)?;
-        if consumed != payload.len() {
-            return Err(Error::LengthMismatch);
-        }
+        let (value, used) = decode_owned_value(bytes)?;
         Ok((Rc::new(value), used))
     }
 }
@@ -4696,12 +4401,7 @@ where
     T: NoritoSerialize + for<'de> NoritoDeserialize<'de>,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let _depth_guard = OwnedValueDecodeDepthGuard::enter()?;
-        let (payload, used) = parse_owned_payload(bytes)?;
-        let (value, consumed) = decode_field_canonical::<T>(payload)?;
-        if consumed != payload.len() {
-            return Err(Error::LengthMismatch);
-        }
+        let (value, used) = decode_owned_value(bytes)?;
         Ok((Arc::new(value), used))
     }
 }
@@ -6229,13 +5929,42 @@ impl<'a> NoritoDeserialize<'a> for f64 {
     }
 }
 
+fn serialize_str_payload(writer: &mut Encoder<'_>, value: &str) -> Result<(), Error> {
+    let bytes = value.as_bytes();
+    let len = u64::try_from(bytes.len()).map_err(|_| Error::LengthMismatch)?;
+    write_len_with_flags(writer, len, effective_layout_flags())?;
+    writer.write_all(bytes)?;
+    Ok(())
+}
+
+fn str_bytes_from_ctx<A>(archived: &Archived<A>) -> Result<&[u8], Error> {
+    let ptr = archived as *const _ as *const u8;
+    let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
+    let ptr_us = ptr as usize;
+    if ptr_us < base || ptr_us >= base + total {
+        return Err(Error::LengthMismatch);
+    }
+    let (len, header_len) = read_len_dyn_at_ptr(ptr)?;
+    let start = (ptr_us - base) + header_len;
+    let end = start.checked_add(len).ok_or(Error::LengthMismatch)?;
+    if end > total {
+        return Err(Error::LengthMismatch);
+    }
+    let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
+    unsafe { record_payload_access(payload.as_ptr().add(start), len) };
+    Ok(&payload[start..end])
+}
+
+fn str_bytes_from_slice(bytes: &[u8]) -> Result<(&[u8], usize), Error> {
+    let (len, header_len) = read_len_dyn_slice(bytes)?;
+    let end = header_len.checked_add(len).ok_or(Error::LengthMismatch)?;
+    let data = bytes.get(header_len..end).ok_or(Error::LengthMismatch)?;
+    Ok((data, end))
+}
+
 impl NoritoSerialize for String {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        let bytes = self.as_bytes();
-        let len = u64::try_from(bytes.len()).map_err(|_| Error::LengthMismatch)?;
-        write_len_with_flags(writer, len, effective_layout_flags())?;
-        writer.write_all(bytes)?;
-        Ok(())
+        serialize_str_payload(writer, self)
     }
     fn encoded_len_hint(&self) -> Option<usize> {
         len_prefixed_payload_len(self.len())
@@ -6252,24 +5981,7 @@ impl<'a> NoritoDeserialize<'a> for String {
     }
 
     fn try_deserialize(archived: &'a Archived<String>) -> Result<Self, Error> {
-        let ptr = archived as *const _ as *const u8;
-        let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-        let ptr_us = ptr as usize;
-        if ptr_us < base || ptr_us >= base + total {
-            return Err(Error::LengthMismatch);
-        }
-        let (len, hdr) = read_len_dyn_at_ptr(ptr)?;
-        let off = (ptr_us - base) + hdr;
-        let end = off.checked_add(len).ok_or(Error::LengthMismatch)?;
-        if end > total {
-            return Err(Error::LengthMismatch);
-        }
-        let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-        unsafe {
-            record_payload_access(payload.as_ptr().add(off), len);
-        }
-        let bytes = &payload[off..end];
-        String::from_utf8(bytes.to_vec()).map_err(|_| Error::InvalidUtf8)
+        String::from_utf8(str_bytes_from_ctx(archived)?.to_vec()).map_err(|_| Error::InvalidUtf8)
     }
 }
 
@@ -6279,11 +5991,7 @@ impl NoritoSerialize for &str {
     }
 
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        let bytes = self.as_bytes();
-        let len = u64::try_from(bytes.len()).map_err(|_| Error::LengthMismatch)?;
-        write_len_with_flags(writer, len, effective_layout_flags())?;
-        writer.write_all(bytes)?;
-        Ok(())
+        serialize_str_payload(writer, self)
     }
     fn encoded_len_hint(&self) -> Option<usize> {
         len_prefixed_payload_len(self.len())
@@ -6304,48 +6012,27 @@ impl<'a> NoritoDeserialize<'a> for &'a str {
     }
 
     fn try_deserialize(archived: &'a Archived<&'a str>) -> Result<Self, Error> {
-        let ptr = archived as *const _ as *const u8;
-        let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-        let ptr_us = ptr as usize;
-        if ptr_us < base || ptr_us >= base + total {
-            return Err(Error::LengthMismatch);
-        }
-        let (len, hdr) = read_len_dyn_at_ptr(ptr)?;
-        let off = (ptr_us - base) + hdr;
-        let end = off.checked_add(len).ok_or(Error::LengthMismatch)?;
-        if end > total {
-            return Err(Error::LengthMismatch);
-        }
-        let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-        unsafe {
-            record_payload_access(payload.as_ptr().add(off), len);
-        }
-        let bytes = &payload[off..end];
-        std::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)
+        std::str::from_utf8(str_bytes_from_ctx(archived)?).map_err(|_| Error::InvalidUtf8)
     }
 }
 
 // Strict-safe implementations for decoding from slices (no raw pointers)
 impl<'a> DecodeFromSlice<'a> for String {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let (len, hdr) = read_len_dyn_slice(bytes)?;
-        let end = hdr.checked_add(len).ok_or(Error::LengthMismatch)?;
-        let data = bytes.get(hdr..end).ok_or(Error::LengthMismatch)?;
+        let (data, used) = str_bytes_from_slice(bytes)?;
         let s =
             String::from_utf8(data.to_vec()).map_err(|_| Error::Message("invalid utf8".into()))?;
-        record_slice_access(bytes, end);
-        Ok((s, end))
+        record_slice_access(bytes, used);
+        Ok((s, used))
     }
 }
 
 impl<'a> DecodeFromSlice<'a> for &'a str {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let (len, hdr) = read_len_dyn_slice(bytes)?;
-        let end = hdr.checked_add(len).ok_or(Error::LengthMismatch)?;
-        let data = bytes.get(hdr..end).ok_or(Error::LengthMismatch)?;
+        let (data, used) = str_bytes_from_slice(bytes)?;
         let s = std::str::from_utf8(data).map_err(|_| Error::Message("invalid utf8".into()))?;
-        record_slice_access(bytes, end);
-        Ok((s, end))
+        record_slice_access(bytes, used);
+        Ok((s, used))
     }
 }
 
@@ -6355,11 +6042,7 @@ impl NoritoSerialize for Cow<'_, str> {
     }
 
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        let bytes = self.as_ref().as_bytes();
-        let len = u64::try_from(bytes.len()).map_err(|_| Error::LengthMismatch)?;
-        write_len_with_flags(writer, len, effective_layout_flags())?;
-        writer.write_all(bytes)?;
-        Ok(())
+        serialize_str_payload(writer, self)
     }
     fn encoded_len_hint(&self) -> Option<usize> {
         len_prefixed_payload_len(self.len())
@@ -6417,15 +6100,10 @@ impl<T: NoritoSerialize> NoritoSerialize for Box<T> {
         serialize_owned(writer, &**self)
     }
     fn encoded_len_hint(&self) -> Option<usize> {
-        (**self)
-            .encoded_len_exact()
-            .or_else(|| (**self).encoded_len_hint())
-            .and_then(len_prefixed_payload_len)
+        owned_payload_len_hint(&**self)
     }
     fn encoded_len_exact(&self) -> Option<usize> {
-        (**self)
-            .encoded_len_exact()
-            .and_then(len_prefixed_payload_len)
+        owned_payload_len_exact(&**self)
     }
 }
 
@@ -6438,9 +6116,7 @@ where
     }
 
     fn try_deserialize(archived: &'a Archived<Box<T>>) -> Result<Self, Error> {
-        let bytes = owned_bytes_from_ctx(archived)?;
-        let (value, _) = <Box<T> as DecodeFromSlice>::decode_from_slice(bytes)?;
-        Ok(value)
+        decode_archived_from_ctx(archived)
     }
 }
 
@@ -6449,15 +6125,10 @@ impl<T: NoritoSerialize> NoritoSerialize for Rc<T> {
         serialize_owned(writer, &**self)
     }
     fn encoded_len_hint(&self) -> Option<usize> {
-        (**self)
-            .encoded_len_exact()
-            .or_else(|| (**self).encoded_len_hint())
-            .and_then(len_prefixed_payload_len)
+        owned_payload_len_hint(&**self)
     }
     fn encoded_len_exact(&self) -> Option<usize> {
-        (**self)
-            .encoded_len_exact()
-            .and_then(len_prefixed_payload_len)
+        owned_payload_len_exact(&**self)
     }
 }
 
@@ -6470,9 +6141,7 @@ where
     }
 
     fn try_deserialize(archived: &'a Archived<Rc<T>>) -> Result<Self, Error> {
-        let bytes = owned_bytes_from_ctx(archived)?;
-        let (value, _) = <Rc<T> as DecodeFromSlice>::decode_from_slice(bytes)?;
-        Ok(value)
+        decode_archived_from_ctx(archived)
     }
 }
 
@@ -6481,15 +6150,10 @@ impl<T: NoritoSerialize> NoritoSerialize for Arc<T> {
         serialize_owned(writer, &**self)
     }
     fn encoded_len_hint(&self) -> Option<usize> {
-        (**self)
-            .encoded_len_exact()
-            .or_else(|| (**self).encoded_len_hint())
-            .and_then(len_prefixed_payload_len)
+        owned_payload_len_hint(&**self)
     }
     fn encoded_len_exact(&self) -> Option<usize> {
-        (**self)
-            .encoded_len_exact()
-            .and_then(len_prefixed_payload_len)
+        owned_payload_len_exact(&**self)
     }
 }
 
@@ -6502,9 +6166,7 @@ where
     }
 
     fn try_deserialize(archived: &'a Archived<Arc<T>>) -> Result<Self, Error> {
-        let bytes = owned_bytes_from_ctx(archived)?;
-        let (value, _) = <Arc<T> as DecodeFromSlice>::decode_from_slice(bytes)?;
-        Ok(value)
+        decode_archived_from_ctx(archived)
     }
 }
 
@@ -7376,11 +7038,11 @@ impl<T: NoritoSerialize> NoritoSerialize for VecDeque<T> {
     }
 
     fn encoded_len_hint(&self) -> Option<usize> {
-        sequence_encoded_len_hint(self.len(), self.iter())
+        sequence_encoded_len(self.len(), self.iter(), true)
     }
 
     fn encoded_len_exact(&self) -> Option<usize> {
-        sequence_encoded_len_exact(self.len(), self.iter())
+        sequence_encoded_len(self.len(), self.iter(), false)
     }
 }
 
@@ -7393,18 +7055,7 @@ where
     }
 
     fn try_deserialize(archived: &'a Archived<VecDeque<T>>) -> Result<Self, Error> {
-        let ptr = archived as *const _ as *const u8;
-        let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-        let offset = (ptr as usize)
-            .checked_sub(base)
-            .ok_or(Error::LengthMismatch)?;
-        if offset > total {
-            return Err(Error::LengthMismatch);
-        }
-        let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-        let bytes = &payload[offset..];
-        let (deque, _used) = <VecDeque<T> as DecodeFromSlice>::decode_from_slice(bytes)?;
-        Ok(deque)
+        decode_archived_from_ctx(archived)
     }
 }
 
@@ -7420,11 +7071,11 @@ impl<T: NoritoSerialize> NoritoSerialize for LinkedList<T> {
     }
 
     fn encoded_len_hint(&self) -> Option<usize> {
-        sequence_encoded_len_hint(self.len(), self.iter())
+        sequence_encoded_len(self.len(), self.iter(), true)
     }
 
     fn encoded_len_exact(&self) -> Option<usize> {
-        sequence_encoded_len_exact(self.len(), self.iter())
+        sequence_encoded_len(self.len(), self.iter(), false)
     }
 }
 
@@ -7437,18 +7088,7 @@ where
     }
 
     fn try_deserialize(archived: &'a Archived<LinkedList<T>>) -> Result<Self, Error> {
-        let ptr = archived as *const _ as *const u8;
-        let (base, total) = payload_ctx().ok_or(Error::MissingPayloadContext)?;
-        let offset = (ptr as usize)
-            .checked_sub(base)
-            .ok_or(Error::LengthMismatch)?;
-        if offset > total {
-            return Err(Error::LengthMismatch);
-        }
-        let payload = unsafe { std::slice::from_raw_parts(base as *const u8, total) };
-        let bytes = &payload[offset..];
-        let (list, _used) = <LinkedList<T> as DecodeFromSlice>::decode_from_slice(bytes)?;
-        Ok(list)
+        decode_archived_from_ctx(archived)
     }
 }
 
@@ -7468,11 +7108,11 @@ where
         )
     }
     fn encoded_len_hint(&self) -> Option<usize> {
-        sequence_encoded_len_hint(self.len(), self.iter())
+        sequence_encoded_len(self.len(), self.iter(), true)
     }
 
     fn encoded_len_exact(&self) -> Option<usize> {
-        sequence_encoded_len_exact(self.len(), self.iter())
+        sequence_encoded_len(self.len(), self.iter(), false)
     }
 }
 
@@ -7612,14 +7252,14 @@ impl<T: NoritoSerialize> NoritoSerialize for Vec<T> {
         if core::any::type_name::<T>() == "u8" {
             return self.len().checked_add(8);
         }
-        sequence_encoded_len_hint(self.len(), self.iter())
+        sequence_encoded_len(self.len(), self.iter(), true)
     }
 
     fn encoded_len_exact(&self) -> Option<usize> {
         if core::any::type_name::<T>() == "u8" {
             return self.len().checked_add(8);
         }
-        sequence_encoded_len_exact(self.len(), self.iter())
+        sequence_encoded_len(self.len(), self.iter(), false)
     }
 }
 

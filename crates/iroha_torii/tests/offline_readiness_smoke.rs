@@ -23,8 +23,7 @@ use iroha_core::{
 use iroha_data_model::{ChainId, peer::PeerId};
 use tower::ServiceExt as _;
 
-#[path = "fixtures.rs"]
-mod fixtures;
+use crate::fixtures;
 
 fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
     iroha_torii::test_utils::mk_minimal_root_cfg()

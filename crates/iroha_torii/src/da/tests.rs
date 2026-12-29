@@ -62,9 +62,9 @@ use norito::{
     to_bytes,
 };
 use reqwest::Url;
-use sorafs_car::{CarBuildPlan, PersistedChunkRecord};
+use sorafs_car::{CarBuildPlan, DirectoryChunkSinkOutput, PersistedChunkRecord};
 use sorafs_manifest::{
-    BLAKE3_256_MULTIHASH_CODE, ChunkingProfileV1, CouncilSignature, ProfileId,
+    ChunkingProfileV1, CouncilSignature, ProfileId,
     pdp::{PdpCommitmentV1, PdpMerkleTreeV1},
     pin_registry::{
         AliasBindingV1, AliasProofBundleV1, alias_merkle_root, alias_proof_signature_digest,
@@ -335,6 +335,73 @@ fn write_sample_manifest_artifact(
     (context, artifact, manifest_hash)
 }
 
+struct ManifestSpoolFixture {
+    dir: tempfile::TempDir,
+    context: ManifestFixtureContext,
+    ticket: StorageTicketId,
+    path: PathBuf,
+}
+
+fn manifest_spool_fixture() -> ManifestSpoolFixture {
+    let dir = tempdir().expect("dir");
+    let context = sample_manifest_context_for(BlobClass::NexusLaneSidecar);
+    let ticket = context.artifacts.storage_ticket;
+    let path = spool_artifact_path_for_key(
+        dir.path(),
+        "manifest-",
+        context.request.lane_id,
+        context.request.epoch,
+        context.request.sequence,
+        &ticket,
+        *context.artifacts.fingerprint.as_bytes(),
+    );
+    ManifestSpoolFixture {
+        dir,
+        context,
+        ticket,
+        path,
+    }
+}
+
+struct PdpSpoolFixture {
+    dir: tempfile::TempDir,
+    ticket: StorageTicketId,
+    path: PathBuf,
+}
+
+fn pdp_spool_fixture() -> PdpSpoolFixture {
+    let dir = tempdir().expect("dir");
+    let ticket = StorageTicketId::new([0x99; 32]);
+    let path = spool_artifact_path(dir.path(), "pdp-commitment-", &ticket, 2, [0x55; 32]);
+    PdpSpoolFixture { dir, ticket, path }
+}
+
+fn pdp_sidecar_path(dir: &Path, context: &ManifestFixtureContext) -> PathBuf {
+    spool_artifact_path_for_key(
+        dir,
+        "pdp-commitment-",
+        context.request.lane_id,
+        context.request.epoch,
+        context.request.sequence,
+        &context.artifacts.storage_ticket,
+        *context.artifacts.fingerprint.as_bytes(),
+    )
+}
+
+fn attach_fixture_pdp_header(
+    dir: &Path,
+    artifact: &persistence::LoadedManifestArtifact,
+    manifest_hash: &BlobDigest,
+) -> Result<Response, ResponseError> {
+    attach_pdp_commitment_header_from_spool(
+        dir,
+        artifact,
+        manifest_hash,
+        utils::respond_value_with_format(Value::Object(Default::default()), ResponseFormat::Json),
+        ResponseFormat::Json,
+    )
+}
+
 #[tokio::test]
 async fn da_spooler_executes_batch_before_ack() {
     let marker = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -427,69 +494,46 @@ async fn da_spooler_reports_action_panic_before_ack() {
 
 #[test]
 fn load_manifest_from_spool_locates_ticket() {
-    let dir = tempdir().expect("dir");
-    let context = sample_manifest_context_for(BlobClass::NexusLaneSidecar);
-    let ticket = context.artifacts.storage_ticket;
-    let path = spool_artifact_path_for_key(
-        dir.path(),
-        "manifest-",
-        context.request.lane_id,
-        context.request.epoch,
-        context.request.sequence,
-        &ticket,
-        *context.artifacts.fingerprint.as_bytes(),
-    );
-    fs::write(&path, &context.artifacts.encoded).expect("manifest file");
+    let fixture = manifest_spool_fixture();
+    fs::write(&fixture.path, &fixture.context.artifacts.encoded).expect("manifest file");
 
-    let bytes = persistence::load_manifest_from_spool(dir.path(), &ticket).expect("manifest bytes");
-    assert_eq!(bytes, context.artifacts.encoded);
+    let bytes = persistence::load_manifest_from_spool(fixture.dir.path(), &fixture.ticket)
+        .expect("manifest bytes");
+    assert_eq!(bytes, fixture.context.artifacts.encoded);
 
     let missing = StorageTicketId::new([0x55; 32]);
-    let err =
-        persistence::load_manifest_from_spool(dir.path(), &missing).expect_err("missing ticket");
+    let err = persistence::load_manifest_from_spool(fixture.dir.path(), &missing)
+        .expect_err("missing ticket");
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
 }
 
 #[test]
 fn load_pdp_commitment_from_spool_locates_ticket() {
-    let dir = tempdir().expect("dir");
-    let ticket = StorageTicketId::new([0x99; 32]);
-    let path = spool_artifact_path(dir.path(), "pdp-commitment-", &ticket, 2, [0x55; 32]);
+    let fixture = pdp_spool_fixture();
     let commitment = sample_pdp_commitment_for_tests();
     let bytes = encode_pdp_commitment_bytes(&commitment).expect("encode commitment");
-    fs::write(&path, &bytes).expect("commitment file");
+    fs::write(&fixture.path, &bytes).expect("commitment file");
 
-    let loaded =
-        persistence::load_pdp_commitment_from_spool(dir.path(), &ticket).expect("commitment");
+    let loaded = persistence::load_pdp_commitment_from_spool(fixture.dir.path(), &fixture.ticket)
+        .expect("commitment");
     assert_eq!(loaded, bytes);
 
     let missing = StorageTicketId::new([0x55; 32]);
-    let err = persistence::load_pdp_commitment_from_spool(dir.path(), &missing)
+    let err = persistence::load_pdp_commitment_from_spool(fixture.dir.path(), &missing)
         .expect_err("missing commitment");
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
 }
 
 #[test]
 fn load_manifest_from_spool_ignores_unrelated_flat_artifacts() {
-    let dir = tempdir().expect("dir");
-    let context = sample_manifest_context_for(BlobClass::NexusLaneSidecar);
-    let ticket = context.artifacts.storage_ticket;
-    let path = spool_artifact_path_for_key(
-        dir.path(),
-        "manifest-",
-        context.request.lane_id,
-        context.request.epoch,
-        context.request.sequence,
-        &ticket,
-        *context.artifacts.fingerprint.as_bytes(),
-    );
-    fs::write(&path, &context.artifacts.encoded).expect("manifest file");
-    fs::create_dir(dir.path().join("manifest-malformed.norito"))
+    let fixture = manifest_spool_fixture();
+    fs::write(&fixture.path, &fixture.context.artifacts.encoded).expect("manifest file");
+    fs::create_dir(fixture.dir.path().join("manifest-malformed.norito"))
         .expect("create unrelated malformed flat artifact");
 
-    let loaded = persistence::load_manifest_from_spool(dir.path(), &ticket)
+    let loaded = persistence::load_manifest_from_spool(fixture.dir.path(), &fixture.ticket)
         .expect("ticket-indexed manifest");
-    assert_eq!(loaded, context.artifacts.encoded);
+    assert_eq!(loaded, fixture.context.artifacts.encoded);
 }
 
 #[test]
@@ -511,24 +555,13 @@ fn load_manifest_from_spool_rejects_manifest_shaped_directory() {
 
 #[test]
 fn load_manifest_from_spool_rejects_body_ticket_mismatch() {
-    let dir = tempdir().expect("dir");
-    let context = sample_manifest_context_for(BlobClass::NexusLaneSidecar);
-    let ticket = context.artifacts.storage_ticket;
-    let path = spool_artifact_path_for_key(
-        dir.path(),
-        "manifest-",
-        context.request.lane_id,
-        context.request.epoch,
-        context.request.sequence,
-        &ticket,
-        *context.artifacts.fingerprint.as_bytes(),
-    );
-    let mut manifest = context.artifacts.manifest.clone();
+    let fixture = manifest_spool_fixture();
+    let mut manifest = fixture.context.artifacts.manifest.clone();
     manifest.storage_ticket = StorageTicketId::new([0x99; 32]);
     let bytes = to_bytes(&manifest).expect("encode mismatched manifest");
-    fs::write(&path, bytes).expect("manifest file");
+    fs::write(&fixture.path, bytes).expect("manifest file");
 
-    let err = persistence::load_manifest_from_spool(dir.path(), &ticket)
+    let err = persistence::load_manifest_from_spool(fixture.dir.path(), &fixture.ticket)
         .expect_err("body ticket mismatch must fail");
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
@@ -536,27 +569,16 @@ fn load_manifest_from_spool_rejects_body_ticket_mismatch() {
 
 #[test]
 fn load_manifest_from_spool_rejects_fingerprint_mismatch() {
-    let dir = tempdir().expect("dir");
-    let context = sample_manifest_context_for(BlobClass::NexusLaneSidecar);
-    let ticket = context.artifacts.storage_ticket;
-    let path = spool_artifact_path_for_key(
-        dir.path(),
-        "manifest-",
-        context.request.lane_id,
-        context.request.epoch,
-        context.request.sequence,
-        &ticket,
-        *context.artifacts.fingerprint.as_bytes(),
-    );
-    let mut manifest = context.artifacts.manifest.clone();
+    let fixture = manifest_spool_fixture();
+    let mut manifest = fixture.context.artifacts.manifest.clone();
     manifest.blob_hash = BlobDigest::new([0xA5; 32]);
     fs::write(
-        &path,
+        &fixture.path,
         to_bytes(&manifest).expect("encode tampered manifest"),
     )
     .expect("manifest file");
 
-    let err = persistence::load_manifest_from_spool(dir.path(), &ticket)
+    let err = persistence::load_manifest_from_spool(fixture.dir.path(), &fixture.ticket)
         .expect_err("canonical manifest fingerprint mismatch must fail");
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
@@ -596,28 +618,24 @@ fn load_manifest_from_spool_rejects_ticket_shard_symlink() {
 
 #[test]
 fn load_pdp_commitment_from_spool_ignores_unrelated_flat_artifacts() {
-    let dir = tempdir().expect("dir");
-    let ticket = StorageTicketId::new([0x99; 32]);
-    let path = spool_artifact_path(dir.path(), "pdp-commitment-", &ticket, 2, [0x55; 32]);
+    let fixture = pdp_spool_fixture();
     let commitment = sample_pdp_commitment_for_tests();
     let bytes = encode_pdp_commitment_bytes(&commitment).expect("encode commitment");
-    fs::write(path, &bytes).expect("commitment");
-    fs::create_dir(dir.path().join("pdp-commitment-malformed.norito"))
+    fs::write(fixture.path, &bytes).expect("commitment");
+    fs::create_dir(fixture.dir.path().join("pdp-commitment-malformed.norito"))
         .expect("create unrelated malformed flat artifact");
 
-    let loaded =
-        persistence::load_pdp_commitment_from_spool(dir.path(), &ticket).expect("commitment");
+    let loaded = persistence::load_pdp_commitment_from_spool(fixture.dir.path(), &fixture.ticket)
+        .expect("commitment");
     assert_eq!(loaded, bytes);
 }
 
 #[test]
 fn load_pdp_commitment_from_spool_rejects_commitment_shaped_directory() {
-    let dir = tempdir().expect("dir");
-    let ticket = StorageTicketId::new([0x99; 32]);
-    let path = spool_artifact_path(dir.path(), "pdp-commitment-", &ticket, 2, [0x55; 32]);
-    fs::create_dir(path).expect("create PDP-shaped directory");
+    let fixture = pdp_spool_fixture();
+    fs::create_dir(fixture.path).expect("create PDP-shaped directory");
 
-    let err = persistence::load_pdp_commitment_from_spool(dir.path(), &ticket)
+    let err = persistence::load_pdp_commitment_from_spool(fixture.dir.path(), &fixture.ticket)
         .expect_err("PDP-shaped directory must fail closed");
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
@@ -661,18 +679,16 @@ fn load_pdp_commitment_from_spool_rejects_spool_dir_symlink() {
 
 #[test]
 fn load_pdp_commitment_from_spool_rejects_invalid_body() {
-    let dir = tempdir().expect("dir");
-    let ticket = StorageTicketId::new([0x99; 32]);
-    let path = spool_artifact_path(dir.path(), "pdp-commitment-", &ticket, 2, [0x55; 32]);
+    let fixture = pdp_spool_fixture();
     let mut commitment = sample_pdp_commitment_for_tests();
     commitment.manifest_digest = [0; 32];
     fs::write(
-        &path,
+        &fixture.path,
         encode_pdp_commitment_bytes(&commitment).expect("encode commitment"),
     )
     .expect("commitment file");
 
-    let err = persistence::load_pdp_commitment_from_spool(dir.path(), &ticket)
+    let err = persistence::load_pdp_commitment_from_spool(fixture.dir.path(), &fixture.ticket)
         .expect_err("invalid PDP body must fail");
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
@@ -691,17 +707,8 @@ fn pdp_commitment_header_value_matches_base64_payload() {
 fn manifest_response_pdp_header_is_optional_when_missing() {
     let dir = tempdir().expect("dir");
     let (_context, manifest_artifact, manifest_hash) = write_sample_manifest_artifact(dir.path());
-    let response =
-        utils::respond_value_with_format(Value::Object(Default::default()), ResponseFormat::Json);
-
-    let response = attach_pdp_commitment_header_from_spool(
-        dir.path(),
-        &manifest_artifact,
-        &manifest_hash,
-        response,
-        ResponseFormat::Json,
-    )
-    .expect("missing PDP commitment should remain optional");
+    let response = attach_fixture_pdp_header(dir.path(), &manifest_artifact, &manifest_hash)
+        .expect("missing PDP commitment should remain optional");
 
     assert!(
         !response
@@ -715,31 +722,13 @@ fn manifest_response_pdp_header_is_optional_when_missing() {
 fn manifest_response_attaches_pdp_commitment_header() {
     let dir = tempdir().expect("dir");
     let (context, manifest_artifact, manifest_hash) = write_sample_manifest_artifact(dir.path());
-    let ticket = context.artifacts.storage_ticket;
     let mut commitment = sample_pdp_commitment_for_tests();
     commitment.manifest_digest = *manifest_hash.as_bytes();
     let bytes = encode_pdp_commitment_bytes(&commitment).expect("encode commitment");
-    let path = spool_artifact_path_for_key(
-        dir.path(),
-        "pdp-commitment-",
-        context.request.lane_id,
-        context.request.epoch,
-        context.request.sequence,
-        &ticket,
-        *context.artifacts.fingerprint.as_bytes(),
-    );
+    let path = pdp_sidecar_path(dir.path(), &context);
     fs::write(&path, &bytes).expect("commitment file");
-    let response =
-        utils::respond_value_with_format(Value::Object(Default::default()), ResponseFormat::Json);
-
-    let response = attach_pdp_commitment_header_from_spool(
-        dir.path(),
-        &manifest_artifact,
-        &manifest_hash,
-        response,
-        ResponseFormat::Json,
-    )
-    .expect("valid PDP commitment should attach");
+    let response = attach_fixture_pdp_header(dir.path(), &manifest_artifact, &manifest_hash)
+        .expect("valid PDP commitment should attach");
 
     let header = response
         .headers()
@@ -752,28 +741,10 @@ fn manifest_response_attaches_pdp_commitment_header() {
 fn manifest_response_rejects_corrupt_pdp_commitment_sidecar() {
     let dir = tempdir().expect("dir");
     let (context, manifest_artifact, manifest_hash) = write_sample_manifest_artifact(dir.path());
-    let ticket = context.artifacts.storage_ticket;
-    let path = spool_artifact_path_for_key(
-        dir.path(),
-        "pdp-commitment-",
-        context.request.lane_id,
-        context.request.epoch,
-        context.request.sequence,
-        &ticket,
-        *context.artifacts.fingerprint.as_bytes(),
-    );
+    let path = pdp_sidecar_path(dir.path(), &context);
     fs::write(&path, b"not a PDP commitment").expect("commitment file");
-    let response =
-        utils::respond_value_with_format(Value::Object(Default::default()), ResponseFormat::Json);
-
-    let err = attach_pdp_commitment_header_from_spool(
-        dir.path(),
-        &manifest_artifact,
-        &manifest_hash,
-        response,
-        ResponseFormat::Json,
-    )
-    .expect_err("corrupt PDP commitment should fail manifest response");
+    let err = attach_fixture_pdp_header(dir.path(), &manifest_artifact, &manifest_hash)
+        .expect_err("corrupt PDP commitment should fail manifest response");
     let response = axum::response::IntoResponse::into_response(err);
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
@@ -782,32 +753,14 @@ fn manifest_response_rejects_corrupt_pdp_commitment_sidecar() {
 fn manifest_response_rejects_pdp_commitment_manifest_digest_mismatch() {
     let dir = tempdir().expect("dir");
     let (context, manifest_artifact, manifest_hash) = write_sample_manifest_artifact(dir.path());
-    let ticket = context.artifacts.storage_ticket;
     let mut commitment = sample_pdp_commitment_for_tests();
     commitment.manifest_digest = *manifest_hash.as_bytes();
     commitment.manifest_digest[0] ^= 0xFF;
     let bytes = encode_pdp_commitment_bytes(&commitment).expect("encode commitment");
-    let path = spool_artifact_path_for_key(
-        dir.path(),
-        "pdp-commitment-",
-        context.request.lane_id,
-        context.request.epoch,
-        context.request.sequence,
-        &ticket,
-        *context.artifacts.fingerprint.as_bytes(),
-    );
+    let path = pdp_sidecar_path(dir.path(), &context);
     fs::write(&path, &bytes).expect("digest-mismatched PDP commitment");
-    let response =
-        utils::respond_value_with_format(Value::Object(Default::default()), ResponseFormat::Json);
-
-    let err = attach_pdp_commitment_header_from_spool(
-        dir.path(),
-        &manifest_artifact,
-        &manifest_hash,
-        response,
-        ResponseFormat::Json,
-    )
-    .expect_err("wrong-digest PDP commitment should fail manifest response");
+    let err = attach_fixture_pdp_header(dir.path(), &manifest_artifact, &manifest_hash)
+        .expect_err("wrong-digest PDP commitment should fail manifest response");
     let response = axum::response::IntoResponse::into_response(err);
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
@@ -1037,6 +990,25 @@ fn taikai_manifest_fixture() -> (DaIngestRequest, ManifestArtifacts) {
     (request, manifest)
 }
 
+fn assert_taikai_manifest_rejected(
+    request: &DaIngestRequest,
+    fixture: &ManifestArtifacts,
+    candidate: &DaManifestV1,
+) {
+    let err = verify_manifest_against_request(
+        request,
+        candidate,
+        &request.retention_policy,
+        &candidate.metadata,
+        &candidate.chunks,
+        fixture.blob_hash,
+        fixture.chunk_root,
+        &fixture.manifest.rent_quote,
+    )
+    .expect_err("invalid Taikai manifest must be rejected");
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+}
+
 #[test]
 fn verify_manifest_rejects_cache_hint_mismatch() {
     let (request, manifest) = taikai_manifest_fixture();
@@ -1060,18 +1032,7 @@ fn verify_manifest_rejects_cache_hint_mismatch() {
     }
     hint_entry.value = json::to_vec(&hint).expect("encode cache hint");
 
-    let err = verify_manifest_against_request(
-        &request,
-        &tampered,
-        &request.retention_policy,
-        &tampered.metadata,
-        &tampered.chunks,
-        manifest.blob_hash,
-        manifest.chunk_root,
-        &manifest.manifest.rent_quote,
-    )
-    .expect_err("cache hint digest mismatch must be rejected");
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert_taikai_manifest_rejected(&request, &manifest, &tampered);
 }
 
 #[test]
@@ -1083,18 +1044,7 @@ fn verify_manifest_rejects_missing_proof_tier() {
         .items
         .retain(|entry| entry.key != taikai::META_DA_PROOF_TIER);
 
-    let err = verify_manifest_against_request(
-        &request,
-        &tampered,
-        &request.retention_policy,
-        &tampered.metadata,
-        &tampered.chunks,
-        manifest.blob_hash,
-        manifest.chunk_root,
-        &manifest.manifest.rent_quote,
-    )
-    .expect_err("missing proof tier must be rejected");
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert_taikai_manifest_rejected(&request, &manifest, &tampered);
 }
 
 fn sample_pdp_commitment_for_tests() -> PdpCommitmentV1 {
@@ -1102,18 +1052,10 @@ fn sample_pdp_commitment_for_tests() -> PdpCommitmentV1 {
     PdpCommitmentV1::from_tree(
         &tree,
         [0x11; 32],
-        ChunkingProfileV1 {
-            profile_id: ProfileId(0xAB),
-            namespace: "inline".to_owned(),
-            name: "inline".to_owned(),
-            semver: "1.0.0".to_owned(),
-            min_size: 64 * 1024,
-            target_size: 64 * 1024,
-            max_size: 64 * 1024,
-            break_mask: 1,
-            multihash_code: BLAKE3_256_MULTIHASH_CODE,
-            aliases: vec!["inline.inline@1.0.0".to_owned()],
-        },
+        ChunkingProfileV1::from_descriptor(
+            sorafs_manifest::chunker_registry::lookup(ProfileId(1))
+                .expect("canonical SF1 profile exists"),
+        ),
         32,
         1_707_300_000,
     )
@@ -1163,25 +1105,6 @@ fn encode_alias_proof_bytes(
     to_bytes(&bundle).expect("encode alias proof")
 }
 
-fn build_ssm_bytes(
-    manifest_hash: BlobDigest,
-    car_digest: BlobDigest,
-    envelope_hash: BlobDigest,
-    segment_sequence: u64,
-    generated_at_unix: u64,
-    expires_at_hint: u64,
-) -> Vec<u8> {
-    build_ssm_bytes_with_publisher_algorithm(
-        manifest_hash,
-        car_digest,
-        envelope_hash,
-        segment_sequence,
-        generated_at_unix,
-        expires_at_hint,
-        Algorithm::Ed25519,
-    )
-}
-
 fn build_ssm_bytes_with_publisher_algorithm(
     manifest_hash: BlobDigest,
     car_digest: BlobDigest,
@@ -1191,10 +1114,11 @@ fn build_ssm_bytes_with_publisher_algorithm(
     expires_at_hint: u64,
     publisher_algorithm: Algorithm,
 ) -> Vec<u8> {
+    let manifest_cid = sorafs_manifest::canonical_manifest_root_cid(*manifest_hash.as_bytes());
     let alias_proof = encode_alias_proof_bytes(
         "sora",
         "docs",
-        b"cid-placeholder",
+        &manifest_cid,
         1,
         32,
         generated_at_unix,
@@ -1266,7 +1190,50 @@ fn sample_trm_bytes() -> Vec<u8> {
     to_bytes(&sample_trm_manifest()).expect("encode trm")
 }
 
-fn taikai_envelope_fixture() -> taikai_ingest::EnvelopeArtifacts {
+struct TaikaiValidationFixture {
+    manifest_hash: BlobDigest,
+    envelope: taikai_ingest::EnvelopeArtifacts,
+}
+
+impl TaikaiValidationFixture {
+    fn ssm_bytes(&self, algorithm: Algorithm, manifest_hash: BlobDigest) -> Vec<u8> {
+        let now_secs = crate::sorafs::unix_now_secs();
+        build_ssm_bytes_with_publisher_algorithm(
+            manifest_hash,
+            self.envelope.car_digest,
+            BlobDigest::from_hash(blake3_hash(&self.envelope.envelope_bytes)),
+            self.envelope.telemetry.segment_sequence,
+            now_secs,
+            now_secs + 600,
+            algorithm,
+        )
+    }
+
+    fn validate_ssm(&self, bytes: &[u8]) -> Result<taikai::TaikaiSsmOutcome, (StatusCode, String)> {
+        let alias_policy = crate::sorafs::AliasCachePolicy::new(
+            Duration::from_secs(600),
+            Duration::from_secs(60),
+            Duration::from_secs(1_200),
+            Duration::from_secs(60),
+            Duration::from_secs(120),
+            Duration::from_secs(10_000),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        let (_, telemetry) = telemetry_handle_for_tests();
+        taikai::validate_taikai_ssm(
+            bytes,
+            &self.manifest_hash,
+            &self.envelope.car_digest,
+            &self.envelope.envelope_bytes,
+            self.envelope.telemetry.segment_sequence,
+            &alias_policy,
+            &telemetry,
+        )
+    }
+}
+
+fn taikai_validation_fixture() -> TaikaiValidationFixture {
     let mut request = sample_request();
     request.metadata = taikai_metadata();
     let canonical = normalize_payload(&request).expect("normalize payload");
@@ -1284,14 +1251,18 @@ fn taikai_envelope_fixture() -> taikai_ingest::EnvelopeArtifacts {
         &rent_policy,
     )
     .expect("manifest");
-    taikai_ingest::build_envelope(
+    let envelope = taikai_ingest::build_envelope(
         &request,
         &manifest,
         &chunk_store,
         canonical.as_slice(),
         None,
     )
-    .expect("envelope")
+    .expect("envelope");
+    TaikaiValidationFixture {
+        manifest_hash: manifest.manifest_hash,
+        envelope,
+    }
 }
 
 fn sample_request() -> DaIngestRequest {
@@ -1540,8 +1511,8 @@ fn validate_request_rejects_unbounded_erasure_work_before_allocation() {
     let mut request = sample_request();
     request.total_size = MAX_CANONICAL_PAYLOAD_BYTES;
     request.chunk_size = MAX_CHUNK_SIZE_BYTES;
-    request.erasure_profile.data_shards = 1;
-    request.erasure_profile.parity_shards = 3;
+    request.erasure_profile.data_shards = 2;
+    request.erasure_profile.parity_shards = 2;
     request.erasure_profile.row_parity_stripes = 1;
     let err = validate_request_shape(&request)
         .expect_err("retained row-parity matrix must fit the workspace budget");
@@ -1710,6 +1681,7 @@ fn lane_proof_scheme_rejects_future_created_autoscale_lane_before_committed_heig
         iroha_data_model::nexus::AUTOSCALE_META_CREATED_HEIGHT.to_owned(),
         "7".to_owned(),
     );
+    iroha_core::state::attach_synthetic_autoscale_committee_for_test(&mut elastic_lane);
     let mut nexus = nexus_with_catalog(lane_catalog_with_lanes(vec![
         ModelLaneConfig::default(),
         elastic_lane,
@@ -1730,21 +1702,13 @@ fn lane_proof_scheme_rejects_future_created_autoscale_lane_before_committed_heig
 
 #[test]
 fn taikai_envelope_generation_requires_metadata() {
-    let request = sample_request();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata = request.metadata.clone();
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        0,
-        &rent_policy,
-    )
-    .expect("manifest");
+    let ResolvedManifestFixture {
+        request,
+        canonical,
+        chunk_store,
+        manifest,
+        ..
+    } = resolved_manifest_fixture(0);
 
     let err = match taikai_ingest::build_envelope(
         &request,
@@ -1763,20 +1727,13 @@ fn taikai_envelope_generation_requires_metadata() {
 fn taikai_envelope_generation_computes_pointers() {
     let mut request = sample_request();
     request.metadata = taikai_metadata();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata = request.metadata.clone();
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1,
-        &rent_policy,
-    )
-    .expect("manifest");
+    let ResolvedManifestFixture {
+        request,
+        canonical,
+        chunk_store,
+        manifest,
+        ..
+    } = resolved_manifest_fixture_for(request, 1);
 
     let artifacts = taikai_ingest::build_envelope(
         &request,
@@ -1813,20 +1770,13 @@ fn taikai_envelope_generation_computes_pointers() {
 fn taikai_envelope_calls_chunking_observer() {
     let mut request = sample_request();
     request.metadata = taikai_metadata();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata = request.metadata.clone();
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1,
-        &rent_policy,
-    )
-    .expect("manifest");
+    let ResolvedManifestFixture {
+        request,
+        canonical,
+        chunk_store,
+        manifest,
+        ..
+    } = resolved_manifest_fixture_for(request, 1);
 
     let called = Cell::new(0u32);
     let observer = |_: Duration| {
@@ -1845,6 +1795,64 @@ fn taikai_envelope_calls_chunking_observer() {
     assert_eq!(called.get(), 1);
 }
 
+#[derive(Clone, Copy)]
+enum TaikaiArtifactKind {
+    Envelope,
+    Indexes,
+    RoutingManifest,
+    SigningManifest,
+}
+
+fn persist_taikai_artifact_fixture(
+    kind: TaikaiArtifactKind,
+    dir: &Path,
+    lane_id: LaneId,
+    epoch: u64,
+    sequence: u64,
+    storage_ticket: &StorageTicketId,
+    fingerprint: &ReplayFingerprint,
+) -> PathBuf {
+    let result = match kind {
+        TaikaiArtifactKind::Envelope => taikai_ingest::persist_envelope(
+            dir,
+            lane_id,
+            epoch,
+            sequence,
+            storage_ticket,
+            fingerprint,
+            b"envelope",
+        ),
+        TaikaiArtifactKind::Indexes => taikai_ingest::persist_indexes(
+            dir,
+            lane_id,
+            epoch,
+            sequence,
+            storage_ticket,
+            fingerprint,
+            b"indexes",
+        ),
+        TaikaiArtifactKind::RoutingManifest => taikai_ingest::persist_trm(
+            dir,
+            lane_id,
+            epoch,
+            sequence,
+            storage_ticket,
+            fingerprint,
+            b"trm",
+        ),
+        TaikaiArtifactKind::SigningManifest => taikai_ingest::persist_ssm(
+            dir,
+            lane_id,
+            epoch,
+            sequence,
+            storage_ticket,
+            fingerprint,
+            b"ssm",
+        ),
+    };
+    result.expect("persist Taikai artifact").expect("path")
+}
+
 #[test]
 fn taikai_artifacts_persist_idempotent() {
     let dir = tempdir().expect("tempdir");
@@ -1854,109 +1862,40 @@ fn taikai_artifacts_persist_idempotent() {
     let storage_ticket = StorageTicketId::new([0x11; 32]);
     let fingerprint = ReplayFingerprint::from_hash(blake3::hash(b"fingerprint"));
 
-    let envelope_path = taikai_ingest::persist_envelope(
-        dir.path(),
-        lane_id,
-        epoch,
-        sequence,
-        &storage_ticket,
-        &fingerprint,
-        b"envelope",
-    )
-    .expect("persist envelope")
-    .expect("path");
-    assert!(envelope_path.exists());
+    use TaikaiArtifactKind::{Envelope, Indexes, RoutingManifest, SigningManifest};
 
-    let index_path = taikai_ingest::persist_indexes(
-        dir.path(),
-        lane_id,
-        epoch,
-        sequence,
-        &storage_ticket,
-        &fingerprint,
-        b"indexes",
-    )
-    .expect("persist indexes")
-    .expect("path");
-    assert!(index_path.exists());
-
-    let trm_path = taikai_ingest::persist_trm(
-        dir.path(),
-        lane_id,
-        epoch,
-        sequence,
-        &storage_ticket,
-        &fingerprint,
-        b"trm",
-    )
-    .expect("persist trm")
-    .expect("path");
-    assert!(trm_path.exists());
-
-    let ssm_path = taikai_ingest::persist_ssm(
-        dir.path(),
-        lane_id,
-        epoch,
-        sequence,
-        &storage_ticket,
-        &fingerprint,
-        b"ssm",
-    )
-    .expect("persist ssm")
-    .expect("path");
-    assert!(ssm_path.exists());
-
-    let envelope_second = taikai_ingest::persist_envelope(
-        dir.path(),
-        lane_id,
-        epoch,
-        sequence,
-        &storage_ticket,
-        &fingerprint,
-        b"envelope",
-    )
-    .expect("persist envelope second")
-    .expect("path");
-    assert_eq!(envelope_path, envelope_second);
-
-    let index_second = taikai_ingest::persist_indexes(
-        dir.path(),
-        lane_id,
-        epoch,
-        sequence,
-        &storage_ticket,
-        &fingerprint,
-        b"indexes",
-    )
-    .expect("persist indexes second")
-    .expect("path");
-    assert_eq!(index_path, index_second);
-
-    let ssm_second = taikai_ingest::persist_ssm(
-        dir.path(),
-        lane_id,
-        epoch,
-        sequence,
-        &storage_ticket,
-        &fingerprint,
-        b"ssm",
-    )
-    .expect("persist ssm second")
-    .expect("path");
-    assert_eq!(ssm_path, ssm_second);
-
-    let trm_second = taikai_ingest::persist_trm(
-        dir.path(),
-        lane_id,
-        epoch,
-        sequence,
-        &storage_ticket,
-        &fingerprint,
-        b"trm",
-    )
-    .expect("persist trm second")
-    .expect("path");
-    assert_eq!(trm_path, trm_second);
+    let first = [Envelope, Indexes, RoutingManifest, SigningManifest].map(|kind| {
+        let path = persist_taikai_artifact_fixture(
+            kind,
+            dir.path(),
+            lane_id,
+            epoch,
+            sequence,
+            &storage_ticket,
+            &fingerprint,
+        );
+        assert!(path.exists());
+        path
+    });
+    for (kind, first_index) in [
+        (Envelope, 0),
+        (Indexes, 1),
+        (SigningManifest, 3),
+        (RoutingManifest, 2),
+    ] {
+        assert_eq!(
+            first[first_index],
+            persist_taikai_artifact_fixture(
+                kind,
+                dir.path(),
+                lane_id,
+                epoch,
+                sequence,
+                &storage_ticket,
+                &fingerprint,
+            )
+        );
+    }
 
     let err = taikai_ingest::persist_envelope(
         dir.path(),
@@ -2061,84 +2000,39 @@ fn taikai_artifact_persistence_converges_under_same_process_writers() {
     );
 }
 
-#[derive(Default)]
-struct MockAnchorSender {
+enum AnchorSendBehavior {
+    Succeed,
+    FailAll,
+    FailFirst,
+    BlockSentinel(Box<PathBuf>),
+    BlockFirstSentinel(Box<BTreeMap<String, PathBuf>>),
+}
+
+struct TestAnchorSender {
     calls: AsyncMutex<Vec<(Url, String, Option<String>)>>,
+    behavior: AnchorSendBehavior,
 }
 
-#[async_trait]
-impl AnchorSender for MockAnchorSender {
-    async fn send(
-        &self,
-        endpoint: &Url,
-        body: String,
-        api_token: Option<&str>,
-    ) -> Result<(), AnchorSendError> {
-        self.calls
-            .lock()
-            .await
-            .push((endpoint.clone(), body, api_token.map(str::to_owned)));
-        Ok(())
-    }
-}
-
-struct BlockingSentinelAnchorSender {
-    calls: AsyncMutex<Vec<(Url, String, Option<String>)>>,
-    sentinel_path: PathBuf,
-}
-
-#[async_trait]
-impl AnchorSender for BlockingSentinelAnchorSender {
-    async fn send(
-        &self,
-        endpoint: &Url,
-        body: String,
-        api_token: Option<&str>,
-    ) -> Result<(), AnchorSendError> {
-        {
-            self.calls
-                .lock()
-                .await
-                .push((endpoint.clone(), body, api_token.map(str::to_owned)));
+impl Default for TestAnchorSender {
+    fn default() -> Self {
+        Self {
+            calls: AsyncMutex::new(Vec::new()),
+            behavior: AnchorSendBehavior::Succeed,
         }
-        async_fs::create_dir(&self.sentinel_path)
-            .await
-            .expect("block sentinel path");
-        Ok(())
     }
 }
 
-#[derive(Default)]
-struct FailingAnchorSender {
-    calls: AsyncMutex<Vec<(Url, String, Option<String>)>>,
-}
-
-#[async_trait]
-impl AnchorSender for FailingAnchorSender {
-    async fn send(
-        &self,
-        endpoint: &Url,
-        body: String,
-        api_token: Option<&str>,
-    ) -> Result<(), AnchorSendError> {
-        self.calls
-            .lock()
-            .await
-            .push((endpoint.clone(), body, api_token.map(str::to_owned)));
-        Err(Box::new(std::io::Error::new(
-            ErrorKind::ConnectionRefused,
-            "anchor service unavailable",
-        )))
+impl TestAnchorSender {
+    fn with_behavior(behavior: AnchorSendBehavior) -> Self {
+        Self {
+            calls: AsyncMutex::new(Vec::new()),
+            behavior,
+        }
     }
 }
 
-#[derive(Default)]
-struct FirstFailingAnchorSender {
-    calls: AsyncMutex<Vec<(Url, String, Option<String>)>>,
-}
-
 #[async_trait]
-impl AnchorSender for FirstFailingAnchorSender {
+impl AnchorSender for TestAnchorSender {
     async fn send(
         &self,
         endpoint: &Url,
@@ -2150,42 +2044,36 @@ impl AnchorSender for FirstFailingAnchorSender {
             calls.push((endpoint.clone(), body.clone(), api_token.map(str::to_owned)));
             calls.len()
         };
-        if call_count == 1 {
-            return Err(Box::new(std::io::Error::new(
-                ErrorKind::ConnectionRefused,
-                "anchor service unavailable for first upload",
-            )));
-        }
-        Ok(())
-    }
-}
-
-struct FirstBlockingSentinelAnchorSender {
-    calls: AsyncMutex<Vec<(Url, String, Option<String>)>>,
-    sentinel_paths_by_body: BTreeMap<String, PathBuf>,
-}
-
-#[async_trait]
-impl AnchorSender for FirstBlockingSentinelAnchorSender {
-    async fn send(
-        &self,
-        endpoint: &Url,
-        body: String,
-        api_token: Option<&str>,
-    ) -> Result<(), AnchorSendError> {
-        let call_count = {
-            let mut calls = self.calls.lock().await;
-            calls.push((endpoint.clone(), body.clone(), api_token.map(str::to_owned)));
-            calls.len()
-        };
-        if call_count == 1 {
-            let sentinel_path = self
-                .sentinel_paths_by_body
-                .get(&body)
-                .expect("first upload body should have a sentinel path");
-            async_fs::create_dir(sentinel_path)
+        match &self.behavior {
+            AnchorSendBehavior::Succeed => {}
+            AnchorSendBehavior::FailAll => {
+                return Err(Box::new(std::io::Error::new(
+                    ErrorKind::ConnectionRefused,
+                    "anchor service unavailable",
+                )));
+            }
+            AnchorSendBehavior::FailFirst if call_count == 1 => {
+                return Err(Box::new(std::io::Error::new(
+                    ErrorKind::ConnectionRefused,
+                    "anchor service unavailable for first upload",
+                )));
+            }
+            AnchorSendBehavior::FailFirst => {}
+            AnchorSendBehavior::BlockSentinel(path) => {
+                async_fs::create_dir(path.as_ref())
+                    .await
+                    .expect("block sentinel path");
+            }
+            AnchorSendBehavior::BlockFirstSentinel(paths) if call_count == 1 => {
+                async_fs::create_dir(
+                    paths
+                        .get(&body)
+                        .expect("first upload body should have a sentinel path"),
+                )
                 .await
                 .expect("block first sentinel path");
+            }
+            AnchorSendBehavior::BlockFirstSentinel(_) => {}
         }
         Ok(())
     }
@@ -2213,6 +2101,90 @@ async fn write_minimal_taikai_anchor_artifacts(spool_dir: &Path, base_id: &str) 
     )
     .await
     .expect("write ssm");
+}
+
+const TAIKAI_BASE_A: &str = "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const TAIKAI_BASE_B: &str = "00000001-0000000000000002-0000000000000004-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+fn taikai_anchor_config(api_token: Option<&str>) -> DaTaikaiAnchor {
+    DaTaikaiAnchor {
+        endpoint: Url::parse("http://localhost/anchor").unwrap(),
+        api_token: api_token.map(str::to_owned),
+        poll_interval: Duration::from_secs(5),
+    }
+}
+
+fn taikai_spool_path(spool_dir: &Path, prefix: &str, base_id: &str, suffix: &str) -> PathBuf {
+    spool_dir.join(format!("{prefix}{base_id}{suffix}"))
+}
+
+fn taikai_sentinel_path(spool_dir: &Path, base_id: &str) -> PathBuf {
+    taikai_spool_path(
+        spool_dir,
+        TAIKAI_ANCHOR_SENTINEL_PREFIX,
+        base_id,
+        TAIKAI_ANCHOR_SENTINEL_SUFFIX,
+    )
+}
+
+async fn minimal_taikai_anchor_spool() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempdir().expect("tempdir");
+    let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
+    write_minimal_taikai_anchor_artifacts(&spool_dir, TAIKAI_BASE_A).await;
+    (dir, spool_dir)
+}
+
+async fn two_taikai_anchor_spool() -> (tempfile::TempDir, PathBuf, [&'static str; 2]) {
+    let dir = tempdir().expect("tempdir");
+    let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
+    let base_ids = [TAIKAI_BASE_A, TAIKAI_BASE_B];
+    for (base_id, label) in base_ids.iter().zip(["first", "second"]) {
+        write_minimal_taikai_anchor_artifacts(&spool_dir, base_id).await;
+        async_fs::write(
+            spool_dir.join(format!("taikai-indexes-{base_id}.json")),
+            format!(r#"{{"case":"{label}"}}"#),
+        )
+        .await
+        .expect("write distinct indexes");
+    }
+    (dir, spool_dir, base_ids)
+}
+
+fn pending_base_id_for_body(
+    pending: &[taikai_ingest::PendingUpload],
+    body: &str,
+    expectation: &str,
+) -> String {
+    pending
+        .iter()
+        .find(|upload| upload.body() == body)
+        .map(|upload| upload.base_id().to_owned())
+        .expect(expectation)
+}
+
+fn pending_base_ids_for_first_two_calls(
+    pending: &[taikai_ingest::PendingUpload],
+    calls: &[(Url, String, Option<String>)],
+) -> (String, String) {
+    let failed = pending_base_id_for_body(
+        pending,
+        &calls[0].1,
+        "failed upload body should come from pending set",
+    );
+    let succeeded = pending_base_id_for_body(
+        pending,
+        &calls[1].1,
+        "successful upload body should come from pending set",
+    );
+    assert_ne!(failed, succeeded);
+    (failed, succeeded)
+}
+
+async fn expect_pending_upload_error(spool_dir: &Path, expectation: &str) -> String {
+    match collect_pending_uploads(spool_dir).await {
+        Ok(_) => panic!("{expectation}"),
+        Err(error) => error,
+    }
 }
 
 #[cfg(unix)]
@@ -2245,12 +2217,53 @@ fn assert_path_remains_symlink(path: &Path, target: &Path) {
     assert!(target.exists(), "symlink target should not be removed");
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum TaikaiSymlinkArtifact {
+    Sentinel,
+    Envelope,
+    Indexes,
+    RoutingManifest,
+    LineageHint,
+}
+
+#[cfg(unix)]
+impl TaikaiSymlinkArtifact {
+    fn path(self, spool_dir: &Path) -> PathBuf {
+        match self {
+            Self::Sentinel => taikai_sentinel_path(spool_dir, TAIKAI_BASE_A),
+            Self::Envelope => spool_dir.join(format!("taikai-envelope-{TAIKAI_BASE_A}.norito")),
+            Self::Indexes => spool_dir.join(format!("taikai-indexes-{TAIKAI_BASE_A}.json")),
+            Self::RoutingManifest => spool_dir.join(format!("taikai-trm-{TAIKAI_BASE_A}.norito")),
+            Self::LineageHint => spool_dir.join(format!("taikai-lineage-{TAIKAI_BASE_A}.json")),
+        }
+    }
+
+    const fn target_contents(self) -> &'static [u8] {
+        match self {
+            Self::Sentinel => b"uploaded",
+            Self::Envelope => b"envelope-bytes",
+            Self::Indexes | Self::LineageHint => b"{}",
+            Self::RoutingManifest => b"trm-bytes",
+        }
+    }
+
+    const fn error_label(self) -> &'static str {
+        match self {
+            Self::Sentinel => "Taikai anchor sentinel",
+            Self::Envelope => "Taikai envelope",
+            Self::Indexes => "Taikai indexes JSON",
+            Self::RoutingManifest => "Taikai routing manifest",
+            Self::LineageHint => "Taikai lineage hint JSON",
+        }
+    }
+}
+
 #[tokio::test]
 async fn taikai_collect_pending_uploads_sorts_by_base_id() {
     let dir = tempdir().expect("tempdir");
     let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
-    let base_a = "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    let base_b = "00000001-0000000000000002-0000000000000004-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    let (base_a, base_b) = (TAIKAI_BASE_A, TAIKAI_BASE_B);
     write_minimal_taikai_anchor_artifacts(&spool_dir, base_b).await;
     write_minimal_taikai_anchor_artifacts(&spool_dir, base_a).await;
 
@@ -2270,7 +2283,7 @@ async fn taikai_anchor_processing_generates_payload_and_sentinel() {
         .await
         .expect("create spool");
 
-    let base_id = "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let base_id = TAIKAI_BASE_A;
     let envelope_path = spool_dir.join(format!("taikai-envelope-{base_id}.norito"));
     async_fs::write(&envelope_path, b"envelope-bytes")
         .await
@@ -2327,11 +2340,7 @@ async fn taikai_anchor_processing_generates_payload_and_sentinel() {
     .await
     .expect("write lineage hint");
 
-    let anchor_cfg = DaTaikaiAnchor {
-        endpoint: Url::parse("http://localhost/anchor").unwrap(),
-        api_token: Some("secret-token".to_string()),
-        poll_interval: Duration::from_secs(5),
-    };
+    let anchor_cfg = taikai_anchor_config(Some("secret-token"));
 
     let pending = collect_pending_uploads(&spool_dir)
         .await
@@ -2374,7 +2383,7 @@ async fn taikai_anchor_processing_generates_payload_and_sentinel() {
         "idempotent request capture persistence should not leave temporary artifacts"
     );
 
-    let sender = MockAnchorSender::default();
+    let sender = TestAnchorSender::default();
     process_batch(&spool_dir, &anchor_cfg, &sender)
         .await
         .expect("process batch");
@@ -2402,20 +2411,12 @@ async fn taikai_anchor_processing_generates_payload_and_sentinel() {
 
 #[tokio::test]
 async fn taikai_anchor_processing_reports_anchor_delivery_failure() {
-    let dir = tempdir().expect("tempdir");
-    let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
-    let base_id = "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    write_minimal_taikai_anchor_artifacts(&spool_dir, base_id).await;
-    let sentinel = spool_dir.join(format!(
-        "{TAIKAI_ANCHOR_SENTINEL_PREFIX}{base_id}{TAIKAI_ANCHOR_SENTINEL_SUFFIX}"
-    ));
+    let (_dir, spool_dir) = minimal_taikai_anchor_spool().await;
+    let base_id = TAIKAI_BASE_A;
+    let sentinel = taikai_sentinel_path(&spool_dir, base_id);
 
-    let anchor_cfg = DaTaikaiAnchor {
-        endpoint: Url::parse("http://localhost/anchor").unwrap(),
-        api_token: None,
-        poll_interval: Duration::from_secs(5),
-    };
-    let sender = FailingAnchorSender::default();
+    let anchor_cfg = taikai_anchor_config(None);
+    let sender = TestAnchorSender::with_behavior(AnchorSendBehavior::FailAll);
 
     let err = process_batch(&spool_dir, &anchor_cfg, &sender)
         .await
@@ -2448,21 +2449,7 @@ async fn taikai_anchor_processing_reports_anchor_delivery_failure() {
 
 #[tokio::test]
 async fn taikai_anchor_processing_continues_after_anchor_delivery_failure() {
-    let dir = tempdir().expect("tempdir");
-    let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
-    let base_ids = [
-        "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        "00000001-0000000000000002-0000000000000004-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-    ];
-    for (base_id, label) in base_ids.iter().zip(["first", "second"]) {
-        write_minimal_taikai_anchor_artifacts(&spool_dir, base_id).await;
-        async_fs::write(
-            spool_dir.join(format!("taikai-indexes-{base_id}.json")),
-            format!(r#"{{"case":"{label}"}}"#),
-        )
-        .await
-        .expect("write distinct indexes");
-    }
+    let (_dir, spool_dir, _base_ids) = two_taikai_anchor_spool().await;
 
     let pending_before = collect_pending_uploads(&spool_dir)
         .await
@@ -2474,12 +2461,8 @@ async fn taikai_anchor_processing_continues_after_anchor_delivery_failure() {
         "test fixture bodies must identify which upload failed"
     );
 
-    let anchor_cfg = DaTaikaiAnchor {
-        endpoint: Url::parse("http://localhost/anchor").unwrap(),
-        api_token: None,
-        poll_interval: Duration::from_secs(5),
-    };
-    let sender = FirstFailingAnchorSender::default();
+    let anchor_cfg = taikai_anchor_config(None);
+    let sender = TestAnchorSender::with_behavior(AnchorSendBehavior::FailFirst);
 
     let err = process_batch(&spool_dir, &anchor_cfg, &sender)
         .await
@@ -2500,35 +2483,21 @@ async fn taikai_anchor_processing_continues_after_anchor_delivery_failure() {
         "batch processing must attempt later uploads after a delivery failure"
     );
 
-    let failed_base_id = pending_before
-        .iter()
-        .find(|pending| pending.body() == calls[0].1.as_str())
-        .map(|pending| pending.base_id().to_string())
-        .expect("failed upload body should come from pending set");
-    let succeeded_base_id = pending_before
-        .iter()
-        .find(|pending| pending.body() == calls[1].1.as_str())
-        .map(|pending| pending.base_id().to_string())
-        .expect("successful upload body should come from pending set");
-    assert_ne!(failed_base_id, succeeded_base_id);
+    let (failed_base_id, succeeded_base_id) =
+        pending_base_ids_for_first_two_calls(&pending_before, &calls);
     assert!(
         err.contains(&failed_base_id),
         "delivery error should identify failed artifact: {err}"
     );
 
-    let sentinel_path = |base_id: &str| {
-        spool_dir.join(format!(
-            "{TAIKAI_ANCHOR_SENTINEL_PREFIX}{base_id}{TAIKAI_ANCHOR_SENTINEL_SUFFIX}"
-        ))
-    };
     assert!(
-        async_fs::metadata(sentinel_path(&failed_base_id))
+        async_fs::metadata(taikai_sentinel_path(&spool_dir, &failed_base_id))
             .await
             .is_err(),
         "failed delivery must not mark the upload as anchored"
     );
     assert!(
-        async_fs::metadata(sentinel_path(&succeeded_base_id))
+        async_fs::metadata(taikai_sentinel_path(&spool_dir, &succeeded_base_id))
             .await
             .is_ok(),
         "later successful delivery should be marked as anchored"
@@ -2543,22 +2512,10 @@ async fn taikai_anchor_processing_continues_after_anchor_delivery_failure() {
 
 #[tokio::test]
 async fn taikai_anchor_processing_reports_all_anchor_delivery_failures() {
-    let dir = tempdir().expect("tempdir");
-    let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
-    let base_ids = [
-        "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        "00000001-0000000000000002-0000000000000004-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-    ];
-    for base_id in base_ids {
-        write_minimal_taikai_anchor_artifacts(&spool_dir, base_id).await;
-    }
+    let (_dir, spool_dir, base_ids) = two_taikai_anchor_spool().await;
 
-    let anchor_cfg = DaTaikaiAnchor {
-        endpoint: Url::parse("http://localhost/anchor").unwrap(),
-        api_token: None,
-        poll_interval: Duration::from_secs(5),
-    };
-    let sender = FailingAnchorSender::default();
+    let anchor_cfg = taikai_anchor_config(None);
+    let sender = TestAnchorSender::with_behavior(AnchorSendBehavior::FailAll);
 
     let err = process_batch(&spool_dir, &anchor_cfg, &sender)
         .await
@@ -2580,14 +2537,11 @@ async fn taikai_anchor_processing_reports_all_anchor_delivery_failures() {
         "batch processing must attempt every pending upload"
     );
 
-    let sentinel_path = |base_id: &str| {
-        spool_dir.join(format!(
-            "{TAIKAI_ANCHOR_SENTINEL_PREFIX}{base_id}{TAIKAI_ANCHOR_SENTINEL_SUFFIX}"
-        ))
-    };
     for base_id in base_ids {
         assert!(
-            async_fs::metadata(sentinel_path(base_id)).await.is_err(),
+            async_fs::metadata(taikai_sentinel_path(&spool_dir, base_id))
+                .await
+                .is_err(),
             "failed delivery must not mark upload as anchored"
         );
     }
@@ -2606,21 +2560,7 @@ async fn taikai_anchor_processing_reports_all_anchor_delivery_failures() {
 
 #[tokio::test]
 async fn taikai_anchor_processing_continues_after_sentinel_persistence_failure() {
-    let dir = tempdir().expect("tempdir");
-    let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
-    let base_ids = [
-        "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        "00000001-0000000000000002-0000000000000004-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-    ];
-    for (base_id, label) in base_ids.iter().zip(["first", "second"]) {
-        write_minimal_taikai_anchor_artifacts(&spool_dir, base_id).await;
-        async_fs::write(
-            spool_dir.join(format!("taikai-indexes-{base_id}.json")),
-            format!(r#"{{"case":"{label}"}}"#),
-        )
-        .await
-        .expect("write distinct indexes");
-    }
+    let (_dir, spool_dir, _base_ids) = two_taikai_anchor_spool().await;
 
     let pending_before = collect_pending_uploads(&spool_dir)
         .await
@@ -2631,23 +2571,15 @@ async fn taikai_anchor_processing_continues_after_sentinel_persistence_failure()
         .map(|pending| {
             (
                 pending.body().to_string(),
-                spool_dir.join(format!(
-                    "{TAIKAI_ANCHOR_SENTINEL_PREFIX}{}{TAIKAI_ANCHOR_SENTINEL_SUFFIX}",
-                    pending.base_id()
-                )),
+                taikai_sentinel_path(&spool_dir, pending.base_id()),
             )
         })
         .collect();
 
-    let anchor_cfg = DaTaikaiAnchor {
-        endpoint: Url::parse("http://localhost/anchor").unwrap(),
-        api_token: None,
-        poll_interval: Duration::from_secs(5),
-    };
-    let sender = FirstBlockingSentinelAnchorSender {
-        calls: AsyncMutex::new(Vec::new()),
+    let anchor_cfg = taikai_anchor_config(None);
+    let sender = TestAnchorSender::with_behavior(AnchorSendBehavior::BlockFirstSentinel(Box::new(
         sentinel_paths_by_body,
-    };
+    )));
 
     let err = process_batch(&spool_dir, &anchor_cfg, &sender)
         .await
@@ -2664,27 +2596,14 @@ async fn taikai_anchor_processing_continues_after_sentinel_persistence_failure()
         "batch processing must attempt later uploads after a sentinel failure"
     );
 
-    let failed_base_id = pending_before
-        .iter()
-        .find(|pending| pending.body() == calls[0].1.as_str())
-        .map(|pending| pending.base_id().to_string())
-        .expect("failed upload body should come from pending set");
-    let succeeded_base_id = pending_before
-        .iter()
-        .find(|pending| pending.body() == calls[1].1.as_str())
-        .map(|pending| pending.base_id().to_string())
-        .expect("successful upload body should come from pending set");
-    assert_ne!(failed_base_id, succeeded_base_id);
+    let (failed_base_id, succeeded_base_id) =
+        pending_base_ids_for_first_two_calls(&pending_before, &calls);
     assert!(
         err.contains(&failed_base_id),
         "sentinel error should identify failed artifact path: {err}"
     );
 
-    let sentinel_path = |base_id: &str| {
-        spool_dir.join(format!(
-            "{TAIKAI_ANCHOR_SENTINEL_PREFIX}{base_id}{TAIKAI_ANCHOR_SENTINEL_SUFFIX}"
-        ))
-    };
+    let sentinel_path = |base_id| taikai_sentinel_path(&spool_dir, base_id);
     assert!(
         async_fs::metadata(sentinel_path(&failed_base_id))
             .await
@@ -2719,23 +2638,14 @@ async fn taikai_anchor_processing_continues_after_sentinel_persistence_failure()
 
 #[tokio::test]
 async fn taikai_anchor_processing_rejects_unpersistable_sentinel_after_upload() {
-    let dir = tempdir().expect("tempdir");
-    let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
-    let base_id = "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    write_minimal_taikai_anchor_artifacts(&spool_dir, base_id).await;
-    let sentinel = spool_dir.join(format!(
-        "{TAIKAI_ANCHOR_SENTINEL_PREFIX}{base_id}{TAIKAI_ANCHOR_SENTINEL_SUFFIX}"
-    ));
+    let (_dir, spool_dir) = minimal_taikai_anchor_spool().await;
+    let base_id = TAIKAI_BASE_A;
+    let sentinel = taikai_sentinel_path(&spool_dir, base_id);
 
-    let anchor_cfg = DaTaikaiAnchor {
-        endpoint: Url::parse("http://localhost/anchor").unwrap(),
-        api_token: None,
-        poll_interval: Duration::from_secs(5),
-    };
-    let sender = BlockingSentinelAnchorSender {
-        calls: AsyncMutex::new(Vec::new()),
-        sentinel_path: sentinel.clone(),
-    };
+    let anchor_cfg = taikai_anchor_config(None);
+    let sender = TestAnchorSender::with_behavior(AnchorSendBehavior::BlockSentinel(Box::new(
+        sentinel.clone(),
+    )));
 
     let err = process_batch(&spool_dir, &anchor_cfg, &sender)
         .await
@@ -2762,10 +2672,9 @@ async fn taikai_anchor_processing_rejects_unpersistable_sentinel_after_upload() 
         "failed sentinel persistence should clean up temporary artifacts"
     );
 
-    let err = match collect_pending_uploads(&spool_dir).await {
-        Ok(_) => panic!("non-file sentinel must reject later anchor collection"),
-        Err(err) => err,
-    };
+    let err =
+        expect_pending_upload_error(&spool_dir, "non-file sentinel must reject later collection")
+            .await;
     assert!(
         err.contains("is not a regular file"),
         "unexpected anchor collection error: {err}"
@@ -2780,29 +2689,8 @@ async fn taikai_anchor_processing_rejects_unpersistable_sentinel_after_upload() 
 async fn taikai_anchor_collection_rejects_malformed_base_id() {
     let dir = tempdir().expect("tempdir");
     let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
-    async_fs::create_dir_all(&spool_dir)
-        .await
-        .expect("create spool");
-
     let base_id = "not-a-production-base-id";
-    async_fs::write(
-        spool_dir.join(format!("taikai-envelope-{base_id}.norito")),
-        b"envelope-bytes",
-    )
-    .await
-    .expect("write envelope");
-    async_fs::write(
-        spool_dir.join(format!("taikai-indexes-{base_id}.json")),
-        b"{}",
-    )
-    .await
-    .expect("write indexes");
-    async_fs::write(
-        spool_dir.join(format!("taikai-ssm-{base_id}.norito")),
-        b"ssm-bytes",
-    )
-    .await
-    .expect("write ssm");
+    write_minimal_taikai_anchor_artifacts(&spool_dir, base_id).await;
 
     let err = match collect_pending_uploads(&spool_dir).await {
         Ok(_) => panic!("malformed base id must reject anchor collection"),
@@ -2821,21 +2709,15 @@ async fn taikai_anchor_collection_rejects_malformed_base_id() {
 
 #[tokio::test]
 async fn taikai_anchor_collection_rejects_non_file_sentinel() {
-    let dir = tempdir().expect("tempdir");
-    let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
-    let base_id = "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    write_minimal_taikai_anchor_artifacts(&spool_dir, base_id).await;
-    let sentinel = spool_dir.join(format!(
-        "{TAIKAI_ANCHOR_SENTINEL_PREFIX}{base_id}{TAIKAI_ANCHOR_SENTINEL_SUFFIX}"
-    ));
+    let (_dir, spool_dir) = minimal_taikai_anchor_spool().await;
+    let base_id = TAIKAI_BASE_A;
+    let sentinel = taikai_sentinel_path(&spool_dir, base_id);
     async_fs::create_dir(&sentinel)
         .await
         .expect("create sentinel directory");
 
-    let err = match collect_pending_uploads(&spool_dir).await {
-        Ok(_) => panic!("non-file sentinel must reject anchor collection"),
-        Err(err) => err,
-    };
+    let err =
+        expect_pending_upload_error(&spool_dir, "non-file sentinel must reject collection").await;
 
     assert!(
         err.contains("is not a regular file"),
@@ -2849,30 +2731,33 @@ async fn taikai_anchor_collection_rejects_non_file_sentinel() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn taikai_anchor_collection_rejects_symlinked_sentinel() {
-    let dir = tempdir().expect("tempdir");
-    let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
-    let base_id = "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    write_minimal_taikai_anchor_artifacts(&spool_dir, base_id).await;
-    let sentinel = spool_dir.join(format!(
-        "{TAIKAI_ANCHOR_SENTINEL_PREFIX}{base_id}{TAIKAI_ANCHOR_SENTINEL_SUFFIX}"
-    ));
-    let target = replace_path_with_symlink(&sentinel, b"uploaded").await;
+async fn taikai_anchor_collection_rejects_symlinked_artifacts() {
+    for case in [
+        TaikaiSymlinkArtifact::Sentinel,
+        TaikaiSymlinkArtifact::Envelope,
+        TaikaiSymlinkArtifact::Indexes,
+        TaikaiSymlinkArtifact::RoutingManifest,
+        TaikaiSymlinkArtifact::LineageHint,
+    ] {
+        let (_dir, spool_dir) = minimal_taikai_anchor_spool().await;
+        let path = case.path(&spool_dir);
+        let target = replace_path_with_symlink(&path, case.target_contents()).await;
+        let err = expect_pending_upload_error(
+            &spool_dir,
+            "symlinked Taikai artifact must reject collection",
+        )
+        .await;
 
-    let err = match collect_pending_uploads(&spool_dir).await {
-        Ok(_) => panic!("symlinked sentinel must reject anchor collection"),
-        Err(err) => err,
-    };
-
-    assert!(
-        err.contains("Taikai anchor sentinel") && err.contains("is not a regular file"),
-        "unexpected anchor collection error: {err}"
-    );
-    assert!(
-        err.contains(&sentinel.display().to_string()),
-        "error should identify symlinked sentinel path: {err}"
-    );
-    assert_path_remains_symlink(&sentinel, &target);
+        assert!(
+            err.contains(case.error_label()) && err.contains("is not a regular file"),
+            "{case:?}: unexpected anchor collection error: {err}"
+        );
+        assert!(
+            err.contains(&path.display().to_string()),
+            "{case:?}: error should identify symlinked path: {err}"
+        );
+        assert_path_remains_symlink(&path, &target);
+    }
 }
 
 #[cfg(unix)]
@@ -2899,58 +2784,6 @@ async fn taikai_anchor_collection_rejects_symlinked_spool_root() {
     assert_path_remains_symlink(&spool_dir, &target);
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn taikai_anchor_collection_rejects_symlinked_envelope() {
-    let dir = tempdir().expect("tempdir");
-    let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
-    let base_id = "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    write_minimal_taikai_anchor_artifacts(&spool_dir, base_id).await;
-    let envelope = spool_dir.join(format!("taikai-envelope-{base_id}.norito"));
-    let target = replace_path_with_symlink(&envelope, b"envelope-bytes").await;
-
-    let err = match collect_pending_uploads(&spool_dir).await {
-        Ok(_) => panic!("symlinked envelope must reject anchor collection"),
-        Err(err) => err,
-    };
-
-    assert!(
-        err.contains("Taikai envelope") && err.contains("is not a regular file"),
-        "unexpected anchor collection error: {err}"
-    );
-    assert!(
-        err.contains(&envelope.display().to_string()),
-        "error should identify symlinked envelope path: {err}"
-    );
-    assert_path_remains_symlink(&envelope, &target);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn taikai_anchor_collection_rejects_symlinked_required_companion() {
-    let dir = tempdir().expect("tempdir");
-    let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
-    let base_id = "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    write_minimal_taikai_anchor_artifacts(&spool_dir, base_id).await;
-    let indexes = spool_dir.join(format!("taikai-indexes-{base_id}.json"));
-    let target = replace_path_with_symlink(&indexes, b"{}").await;
-
-    let err = match collect_pending_uploads(&spool_dir).await {
-        Ok(_) => panic!("symlinked indexes companion must reject anchor collection"),
-        Err(err) => err,
-    };
-
-    assert!(
-        err.contains("Taikai indexes JSON") && err.contains("is not a regular file"),
-        "unexpected anchor collection error: {err}"
-    );
-    assert!(
-        err.contains(&indexes.display().to_string()),
-        "error should identify symlinked indexes path: {err}"
-    );
-    assert_path_remains_symlink(&indexes, &target);
-}
-
 #[tokio::test]
 async fn taikai_anchor_collection_rejects_missing_required_artifacts() {
     let dir = tempdir().expect("tempdir");
@@ -2958,7 +2791,7 @@ async fn taikai_anchor_collection_rejects_missing_required_artifacts() {
     async_fs::create_dir_all(&spool_dir)
         .await
         .expect("create spool");
-    let base_id = "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let base_id = TAIKAI_BASE_A;
     async_fs::write(
         spool_dir.join(format!("taikai-envelope-{base_id}.norito")),
         b"envelope-bytes",
@@ -2982,119 +2815,35 @@ async fn taikai_anchor_collection_rejects_missing_required_artifacts() {
 }
 
 #[tokio::test]
-async fn taikai_anchor_collection_rejects_corrupt_indexes_json() {
-    let dir = tempdir().expect("tempdir");
-    let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
-    let base_id = "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    write_minimal_taikai_anchor_artifacts(&spool_dir, base_id).await;
-    async_fs::write(
-        spool_dir.join(format!("taikai-indexes-{base_id}.json")),
-        b"{not-json",
-    )
-    .await
-    .expect("write corrupt indexes");
+async fn taikai_anchor_collection_rejects_corrupt_json_companions() {
+    for (artifact, expected_error) in [
+        ("indexes", "failed to parse Taikai indexes JSON"),
+        ("lineage", "failed to parse Taikai lineage hint JSON"),
+    ] {
+        let (_dir, spool_dir) = minimal_taikai_anchor_spool().await;
+        async_fs::write(
+            spool_dir.join(format!("taikai-{artifact}-{TAIKAI_BASE_A}.json")),
+            b"{not-json",
+        )
+        .await
+        .expect("write corrupt Taikai JSON companion");
+        let err = expect_pending_upload_error(
+            &spool_dir,
+            "corrupt Taikai JSON companion must reject collection",
+        )
+        .await;
 
-    let err = match collect_pending_uploads(&spool_dir).await {
-        Ok(_) => panic!("corrupt indexes JSON must reject anchor collection"),
-        Err(err) => err,
-    };
-
-    assert!(
-        err.contains("failed to parse Taikai indexes JSON"),
-        "unexpected anchor collection error: {err}"
-    );
-    assert!(
-        err.contains(base_id),
-        "error should identify affected base id: {err}"
-    );
-}
-
-#[tokio::test]
-async fn taikai_anchor_collection_rejects_corrupt_lineage_hint() {
-    let dir = tempdir().expect("tempdir");
-    let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
-    let base_id = "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    write_minimal_taikai_anchor_artifacts(&spool_dir, base_id).await;
-    async_fs::write(
-        spool_dir.join(format!("taikai-lineage-{base_id}.json")),
-        b"{not-json",
-    )
-    .await
-    .expect("write corrupt lineage");
-
-    let err = match collect_pending_uploads(&spool_dir).await {
-        Ok(_) => panic!("corrupt lineage hint must reject anchor collection"),
-        Err(err) => err,
-    };
-
-    assert!(
-        err.contains("failed to parse Taikai lineage hint JSON"),
-        "unexpected anchor collection error: {err}"
-    );
-    assert!(
-        err.contains(base_id),
-        "error should identify affected base id: {err}"
-    );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn taikai_anchor_collection_rejects_symlinked_optional_trm() {
-    let dir = tempdir().expect("tempdir");
-    let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
-    let base_id = "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    write_minimal_taikai_anchor_artifacts(&spool_dir, base_id).await;
-    let trm = spool_dir.join(format!("taikai-trm-{base_id}.norito"));
-    let target = replace_path_with_symlink(&trm, b"trm-bytes").await;
-
-    let err = match collect_pending_uploads(&spool_dir).await {
-        Ok(_) => panic!("symlinked optional TRM must reject anchor collection"),
-        Err(err) => err,
-    };
-
-    assert!(
-        err.contains("Taikai routing manifest") && err.contains("is not a regular file"),
-        "unexpected anchor collection error: {err}"
-    );
-    assert!(
-        err.contains(&trm.display().to_string()),
-        "error should identify symlinked TRM path: {err}"
-    );
-    assert_path_remains_symlink(&trm, &target);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn taikai_anchor_collection_rejects_symlinked_optional_lineage_hint() {
-    let dir = tempdir().expect("tempdir");
-    let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
-    let base_id = "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    write_minimal_taikai_anchor_artifacts(&spool_dir, base_id).await;
-    let lineage = spool_dir.join(format!("taikai-lineage-{base_id}.json"));
-    let target = replace_path_with_symlink(&lineage, b"{}").await;
-
-    let err = match collect_pending_uploads(&spool_dir).await {
-        Ok(_) => panic!("symlinked optional lineage hint must reject anchor collection"),
-        Err(err) => err,
-    };
-
-    assert!(
-        err.contains("Taikai lineage hint JSON") && err.contains("is not a regular file"),
-        "unexpected anchor collection error: {err}"
-    );
-    assert!(
-        err.contains(&lineage.display().to_string()),
-        "error should identify symlinked lineage hint path: {err}"
-    );
-    assert_path_remains_symlink(&lineage, &target);
+        assert!(
+            err.contains(expected_error) && err.contains(TAIKAI_BASE_A),
+            "{artifact}: unexpected anchor collection error: {err}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn taikai_anchor_collection_rejects_blocked_request_capture() {
-    let dir = tempdir().expect("tempdir");
-    let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
-    let base_id = "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    write_minimal_taikai_anchor_artifacts(&spool_dir, base_id).await;
+    let (_dir, spool_dir) = minimal_taikai_anchor_spool().await;
+    let base_id = TAIKAI_BASE_A;
     let request_capture = spool_dir.join(format!(
         "{TAIKAI_ANCHOR_REQUEST_PREFIX}{base_id}{TAIKAI_ANCHOR_REQUEST_SUFFIX}"
     ));
@@ -3102,10 +2851,8 @@ async fn taikai_anchor_collection_rejects_blocked_request_capture() {
         .await
         .expect("block request capture path");
 
-    let err = match collect_pending_uploads(&spool_dir).await {
-        Ok(_) => panic!("blocked request capture must reject anchor collection"),
-        Err(err) => err,
-    };
+    let err =
+        expect_pending_upload_error(&spool_dir, "blocked capture must reject collection").await;
 
     assert!(
         err.contains("failed to persist Taikai anchor request payload"),
@@ -3119,10 +2866,8 @@ async fn taikai_anchor_collection_rejects_blocked_request_capture() {
 
 #[tokio::test]
 async fn taikai_anchor_collection_rejects_mismatched_request_capture() {
-    let dir = tempdir().expect("tempdir");
-    let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
-    let base_id = "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    write_minimal_taikai_anchor_artifacts(&spool_dir, base_id).await;
+    let (_dir, spool_dir) = minimal_taikai_anchor_spool().await;
+    let base_id = TAIKAI_BASE_A;
     let request_capture = spool_dir.join(format!(
         "{TAIKAI_ANCHOR_REQUEST_PREFIX}{base_id}{TAIKAI_ANCHOR_REQUEST_SUFFIX}"
     ));
@@ -3130,10 +2875,8 @@ async fn taikai_anchor_collection_rejects_mismatched_request_capture() {
         .await
         .expect("write stale request capture");
 
-    let err = match collect_pending_uploads(&spool_dir).await {
-        Ok(_) => panic!("mismatched request capture must reject anchor collection"),
-        Err(err) => err,
-    };
+    let err =
+        expect_pending_upload_error(&spool_dir, "mismatched capture must reject collection").await;
 
     assert!(
         err.contains("different contents"),
@@ -3153,15 +2896,7 @@ fn taikai_trm_lineage_guard_rejects_overlapping_windows() {
     manifest.segment_window = TaikaiSegmentWindow::new(0, 15);
     let alias = manifest.alias_binding.clone();
     let first_digest = trm_digest_hex(0xAA);
-    {
-        let mut guard = taikai_ingest::TrmLineageGuard::new(spool_dir, &alias)
-            .expect("guard")
-            .expect("enabled");
-        guard.validate(&manifest, &first_digest).expect("valid");
-        guard
-            .commit(manifest.segment_window, &first_digest)
-            .expect("commit");
-    }
+    commit_taikai_lineage(spool_dir, &manifest, &first_digest);
 
     let mut overlap = manifest.clone();
     overlap.segment_window = TaikaiSegmentWindow::new(10, 20);
@@ -3178,7 +2913,22 @@ fn trm_digest_hex(byte: u8) -> String {
     hex::encode([byte; 32])
 }
 
-fn taikai_lineage_state_path(spool_dir: &Path) -> PathBuf {
+fn commit_taikai_lineage(spool_dir: &Path, manifest: &TaikaiRoutingManifestV1, digest: &str) {
+    let mut guard = taikai_ingest::TrmLineageGuard::new(spool_dir, &manifest.alias_binding)
+        .expect("guard")
+        .expect("enabled");
+    guard.validate(manifest, digest).expect("valid");
+    guard
+        .commit(manifest.segment_window, digest)
+        .expect("commit");
+}
+
+fn taikai_named_spool_path(
+    spool_dir: &Path,
+    prefix: &str,
+    suffix: &str,
+    expectation: &str,
+) -> PathBuf {
     fs::read_dir(spool_dir.join(TAIKAI_SPOOL_SUBDIR))
         .expect("read taikai spool")
         .filter_map(Result::ok)
@@ -3186,31 +2936,32 @@ fn taikai_lineage_state_path(spool_dir: &Path) -> PathBuf {
         .find(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    name.starts_with(TAIKAI_TRM_LINEAGE_PREFIX)
-                        && name.ends_with(TAIKAI_TRM_LINEAGE_SUFFIX)
-                })
+                .is_some_and(|name| name.starts_with(prefix) && name.ends_with(suffix))
         })
-        .expect("lineage state path")
+        .expect(expectation)
+}
+
+fn taikai_lineage_state_path(spool_dir: &Path) -> PathBuf {
+    taikai_named_spool_path(
+        spool_dir,
+        TAIKAI_TRM_LINEAGE_PREFIX,
+        TAIKAI_TRM_LINEAGE_SUFFIX,
+        "lineage state path",
+    )
 }
 
 fn taikai_lock_path(spool_dir: &Path) -> PathBuf {
-    fs::read_dir(spool_dir.join(TAIKAI_SPOOL_SUBDIR))
-        .expect("read taikai spool")
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    name.starts_with(TAIKAI_TRM_LOCK_PREFIX)
-                        && name.ends_with(TAIKAI_TRM_LOCK_SUFFIX)
-                })
-        })
-        .expect("Taikai TRM lock path")
+    taikai_named_spool_path(
+        spool_dir,
+        TAIKAI_TRM_LOCK_PREFIX,
+        TAIKAI_TRM_LOCK_SUFFIX,
+        "Taikai TRM lock path",
+    )
 }
 
-fn mutate_taikai_lineage_state(spool_dir: &Path, mutate: impl FnOnce(&mut Value)) {
+type TaikaiLineageMutation = fn(&mut Value);
+
+fn mutate_taikai_lineage_state(spool_dir: &Path, mutate: TaikaiLineageMutation) {
     let path = taikai_lineage_state_path(spool_dir);
     let contents = fs::read_to_string(&path).expect("read lineage state");
     let mut value: Value = json::from_str(&contents).expect("decode lineage state");
@@ -3222,22 +2973,14 @@ fn mutate_taikai_lineage_state(spool_dir: &Path, mutate: impl FnOnce(&mut Value)
     .expect("write mutated lineage state");
 }
 
-fn assert_mutated_lineage_state_rejected(mutate: impl FnOnce(&mut Value), expected_message: &str) {
+fn assert_mutated_lineage_state_rejected(mutate: TaikaiLineageMutation, expected_message: &str) {
     let dir = tempdir().expect("tempdir");
     let spool_dir = dir.path();
     let mut manifest = sample_trm_manifest();
     manifest.segment_window = TaikaiSegmentWindow::new(0, 8);
     let alias = manifest.alias_binding.clone();
     let digest = trm_digest_hex(0xAB);
-    {
-        let mut guard = taikai_ingest::TrmLineageGuard::new(spool_dir, &alias)
-            .expect("guard")
-            .expect("enabled");
-        guard.validate(&manifest, &digest).expect("valid");
-        guard
-            .commit(manifest.segment_window, &digest)
-            .expect("commit");
-    }
+    commit_taikai_lineage(spool_dir, &manifest, &digest);
     mutate_taikai_lineage_state(spool_dir, mutate);
 
     let err = match taikai_ingest::TrmLineageGuard::new(spool_dir, &alias) {
@@ -3252,54 +2995,47 @@ fn assert_mutated_lineage_state_rejected(mutate: impl FnOnce(&mut Value), expect
 }
 
 #[test]
-fn taikai_trm_lineage_guard_rejects_unsupported_state_version() {
-    assert_mutated_lineage_state_rejected(
-        |value| {
-            value
-                .as_object_mut()
-                .expect("lineage object")
-                .insert("version".into(), Value::from(2));
-        },
-        "unsupported Taikai routing manifest lineage record version",
-    );
-}
-
-#[test]
-fn taikai_trm_lineage_guard_rejects_alias_mismatch() {
-    assert_mutated_lineage_state_rejected(
-        |value| {
-            value
-                .as_object_mut()
-                .expect("lineage object")
-                .insert("alias_name".into(), Value::from("other-alias"));
-        },
-        "belongs to alias",
-    );
-}
-
-#[test]
-fn taikai_trm_lineage_guard_rejects_invalid_manifest_digest() {
-    assert_mutated_lineage_state_rejected(
-        |value| {
-            value
-                .as_object_mut()
-                .expect("lineage object")
-                .insert("manifest_digest_hex".into(), Value::from("deadbeef"));
-        },
-        "manifest_digest_hex must be 32-byte hex",
-    );
-}
-
-#[test]
-fn taikai_trm_lineage_guard_rejects_inverted_window() {
-    assert_mutated_lineage_state_rejected(
-        |value| {
-            let map = value.as_object_mut().expect("lineage object");
-            map.insert("window_start_sequence".into(), Value::from(20));
-            map.insert("window_end_sequence".into(), Value::from(10));
-        },
-        "window_start_sequence exceeds window_end_sequence",
-    );
+fn taikai_trm_lineage_guard_rejects_mutated_state_records() {
+    let cases: [(TaikaiLineageMutation, &str); 4] = [
+        (
+            |value| {
+                value
+                    .as_object_mut()
+                    .expect("lineage object")
+                    .insert("version".into(), Value::from(2));
+            },
+            "unsupported Taikai routing manifest lineage record version",
+        ),
+        (
+            |value| {
+                value
+                    .as_object_mut()
+                    .expect("lineage object")
+                    .insert("alias_name".into(), Value::from("other-alias"));
+            },
+            "belongs to alias",
+        ),
+        (
+            |value| {
+                value
+                    .as_object_mut()
+                    .expect("lineage object")
+                    .insert("manifest_digest_hex".into(), Value::from("deadbeef"));
+            },
+            "manifest_digest_hex must be 32-byte hex",
+        ),
+        (
+            |value| {
+                let map = value.as_object_mut().expect("lineage object");
+                map.insert("window_start_sequence".into(), Value::from(20));
+                map.insert("window_end_sequence".into(), Value::from(10));
+            },
+            "window_start_sequence exceeds window_end_sequence",
+        ),
+    ];
+    for (mutate, expected_message) in cases {
+        assert_mutated_lineage_state_rejected(mutate, expected_message);
+    }
 }
 
 #[cfg(unix)]
@@ -3312,15 +3048,7 @@ fn taikai_trm_lineage_guard_rejects_state_symlink() {
     manifest.segment_window = TaikaiSegmentWindow::new(0, 8);
     let alias = manifest.alias_binding.clone();
     let digest = trm_digest_hex(0xAB);
-    {
-        let mut guard = taikai_ingest::TrmLineageGuard::new(spool_dir, &alias)
-            .expect("guard")
-            .expect("enabled");
-        guard.validate(&manifest, &digest).expect("valid");
-        guard
-            .commit(manifest.segment_window, &digest)
-            .expect("commit");
-    }
+    commit_taikai_lineage(spool_dir, &manifest, &digest);
     let state_path = taikai_lineage_state_path(spool_dir);
     let state_target = spool_dir
         .join(TAIKAI_SPOOL_SUBDIR)
@@ -3629,185 +3357,36 @@ fn take_trm_entry_returns_payload_and_strips_metadata() {
 
 #[test]
 fn validate_taikai_ssm_accepts_matching_payload() {
-    let mut request = sample_request();
-    request.metadata = taikai_metadata();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encrypt");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1,
-        &rent_policy,
-    )
-    .expect("manifest");
-    let taikai = taikai_ingest::build_envelope(
-        &request,
-        &manifest,
-        &chunk_store,
-        canonical.as_slice(),
-        None,
-    )
-    .expect("envelope");
-    let now_secs = crate::sorafs::unix_now_secs();
-    let ssm_bytes = build_ssm_bytes(
-        manifest.manifest_hash,
-        taikai.car_digest,
-        BlobDigest::from_hash(blake3_hash(&taikai.envelope_bytes)),
-        taikai.telemetry.segment_sequence,
-        now_secs,
-        now_secs + 600,
-    );
-    let alias_policy = crate::sorafs::AliasCachePolicy::new(
-        Duration::from_secs(600),
-        Duration::from_secs(60),
-        Duration::from_secs(1_200),
-        Duration::from_secs(60),
-        Duration::from_secs(120),
-        Duration::from_secs(10_000),
-        Duration::from_secs(60),
-        Duration::from_secs(60),
-    );
-    let (_, telemetry) = telemetry_handle_for_tests();
-    let outcome = taikai::validate_taikai_ssm(
-        &ssm_bytes,
-        &manifest.manifest_hash,
-        &taikai.car_digest,
-        &taikai.envelope_bytes,
-        taikai.telemetry.segment_sequence,
-        &alias_policy,
-        &telemetry,
-    )
-    .expect("ssm valid");
+    let fixture = taikai_validation_fixture();
+    let ssm_bytes = fixture.ssm_bytes(Algorithm::Ed25519, fixture.manifest_hash);
+    let outcome = fixture.validate_ssm(&ssm_bytes).expect("ssm valid");
     assert_eq!(outcome.alias_label, "sora/docs");
 }
 
 #[test]
 fn validate_taikai_ssm_rejects_manifest_mismatch() {
-    let mut request = sample_request();
-    request.metadata = taikai_metadata();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encrypt");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1,
-        &rent_policy,
-    )
-    .expect("manifest");
-    let taikai = taikai_ingest::build_envelope(
-        &request,
-        &manifest,
-        &chunk_store,
-        canonical.as_slice(),
-        None,
-    )
-    .expect("envelope");
-    let now_secs = crate::sorafs::unix_now_secs();
-    let bad_ssm = build_ssm_bytes(
+    let fixture = taikai_validation_fixture();
+    let bad_ssm = fixture.ssm_bytes(
+        Algorithm::Ed25519,
         BlobDigest::from_hash(blake3_hash(b"other-manifest")),
-        taikai.car_digest,
-        BlobDigest::from_hash(blake3_hash(&taikai.envelope_bytes)),
-        taikai.telemetry.segment_sequence,
-        now_secs,
-        now_secs + 600,
     );
-    let alias_policy = crate::sorafs::AliasCachePolicy::new(
-        Duration::from_secs(600),
-        Duration::from_secs(60),
-        Duration::from_secs(1_200),
-        Duration::from_secs(60),
-        Duration::from_secs(120),
-        Duration::from_secs(10_000),
-        Duration::from_secs(60),
-        Duration::from_secs(60),
-    );
-    let (_, telemetry) = telemetry_handle_for_tests();
-    let err = taikai::validate_taikai_ssm(
-        &bad_ssm,
-        &manifest.manifest_hash,
-        &taikai.car_digest,
-        &taikai.envelope_bytes,
-        taikai.telemetry.segment_sequence,
-        &alias_policy,
-        &telemetry,
-    )
-    .expect_err("manifest mismatch must fail");
+    let err = fixture
+        .validate_ssm(&bad_ssm)
+        .expect_err("manifest mismatch must fail");
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
 }
 
 #[test]
 fn validate_taikai_ssm_rejects_tampered_signature() {
-    let mut request = sample_request();
-    request.metadata = taikai_metadata();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encrypt");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1,
-        &rent_policy,
-    )
-    .expect("manifest");
-    let taikai = taikai_ingest::build_envelope(
-        &request,
-        &manifest,
-        &chunk_store,
-        canonical.as_slice(),
-        None,
-    )
-    .expect("envelope");
-    let now_secs = crate::sorafs::unix_now_secs();
-    let mut ssm_bytes = build_ssm_bytes(
-        manifest.manifest_hash,
-        taikai.car_digest,
-        BlobDigest::from_hash(blake3_hash(&taikai.envelope_bytes)),
-        taikai.telemetry.segment_sequence,
-        now_secs,
-        now_secs + 600,
-    );
+    let fixture = taikai_validation_fixture();
+    let mut ssm_bytes = fixture.ssm_bytes(Algorithm::Ed25519, fixture.manifest_hash);
     // Flip a byte in the signature payload to break verification.
     if let Some(last) = ssm_bytes.last_mut() {
         *last ^= 0xFF;
     }
-    let alias_policy = crate::sorafs::AliasCachePolicy::new(
-        Duration::from_secs(600),
-        Duration::from_secs(60),
-        Duration::from_secs(1_200),
-        Duration::from_secs(60),
-        Duration::from_secs(120),
-        Duration::from_secs(10_000),
-        Duration::from_secs(60),
-        Duration::from_secs(60),
-    );
-    let (_, telemetry) = telemetry_handle_for_tests();
-    let err = taikai::validate_taikai_ssm(
-        &ssm_bytes,
-        &manifest.manifest_hash,
-        &taikai.car_digest,
-        &taikai.envelope_bytes,
-        taikai.telemetry.segment_sequence,
-        &alias_policy,
-        &telemetry,
-    )
-    .expect_err("tampered signature must fail");
+    let err = fixture
+        .validate_ssm(&ssm_bytes)
+        .expect_err("tampered signature must fail");
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
 }
 
@@ -3819,63 +3398,13 @@ fn validate_taikai_ssm_rejects_malformed_ed25519_signature_r() {
         0xff, 0x7f,
     ];
 
-    let mut request = sample_request();
-    request.metadata = taikai_metadata();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encrypt");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1,
-        &rent_policy,
-    )
-    .expect("manifest");
-    let taikai = taikai_ingest::build_envelope(
-        &request,
-        &manifest,
-        &chunk_store,
-        canonical.as_slice(),
-        None,
-    )
-    .expect("envelope");
-    let now_secs = crate::sorafs::unix_now_secs();
-    let ssm_bytes = build_ssm_bytes(
-        manifest.manifest_hash,
-        taikai.car_digest,
-        BlobDigest::from_hash(blake3_hash(&taikai.envelope_bytes)),
-        taikai.telemetry.segment_sequence,
-        now_secs,
-        now_secs + 600,
-    );
+    let fixture = taikai_validation_fixture();
+    let ssm_bytes = fixture.ssm_bytes(Algorithm::Ed25519, fixture.manifest_hash);
     let signing_manifest: TaikaiSegmentSigningManifestV1 =
         norito::decode_from_bytes(&ssm_bytes).expect("decode signing manifest");
-    let alias_policy = crate::sorafs::AliasCachePolicy::new(
-        Duration::from_secs(600),
-        Duration::from_secs(60),
-        Duration::from_secs(1_200),
-        Duration::from_secs(60),
-        Duration::from_secs(120),
-        Duration::from_secs(10_000),
-        Duration::from_secs(60),
-        Duration::from_secs(60),
-    );
-    let (_, telemetry) = telemetry_handle_for_tests();
-    taikai::validate_taikai_ssm(
-        &ssm_bytes,
-        &manifest.manifest_hash,
-        &taikai.car_digest,
-        &taikai.envelope_bytes,
-        taikai.telemetry.segment_sequence,
-        &alias_policy,
-        &telemetry,
-    )
-    .expect("valid SSM should verify before mutation");
+    fixture
+        .validate_ssm(&ssm_bytes)
+        .expect("valid SSM should verify before mutation");
 
     let mut small_order_r = [0_u8; 32];
     small_order_r[0] = 1;
@@ -3889,16 +3418,9 @@ fn validate_taikai_ssm_rejects_malformed_ed25519_signature_r() {
         malformed.signature =
             SignatureOf::from_signature(Signature::from_bytes(&signature_payload));
         let malformed_ssm = to_bytes(&malformed).expect("encode malformed signing manifest");
-        let err = taikai::validate_taikai_ssm(
-            &malformed_ssm,
-            &manifest.manifest_hash,
-            &taikai.car_digest,
-            &taikai.envelope_bytes,
-            taikai.telemetry.segment_sequence,
-            &alias_policy,
-            &telemetry,
-        )
-        .expect_err("malformed Taikai SSM signature R must fail");
+        let err = fixture
+            .validate_ssm(&malformed_ssm)
+            .expect_err("malformed Taikai SSM signature R must fail");
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
         let message = &err.1;
         assert!(
@@ -3910,64 +3432,13 @@ fn validate_taikai_ssm_rejects_malformed_ed25519_signature_r() {
 
 #[test]
 fn validate_taikai_ssm_rejects_malformed_mldsa_signature_lengths() {
-    let mut request = sample_request();
-    request.metadata = taikai_metadata();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encrypt");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1,
-        &rent_policy,
-    )
-    .expect("manifest");
-    let taikai = taikai_ingest::build_envelope(
-        &request,
-        &manifest,
-        &chunk_store,
-        canonical.as_slice(),
-        None,
-    )
-    .expect("envelope");
-    let now_secs = crate::sorafs::unix_now_secs();
-    let ssm_bytes = build_ssm_bytes_with_publisher_algorithm(
-        manifest.manifest_hash,
-        taikai.car_digest,
-        BlobDigest::from_hash(blake3_hash(&taikai.envelope_bytes)),
-        taikai.telemetry.segment_sequence,
-        now_secs,
-        now_secs + 600,
-        Algorithm::MlDsa,
-    );
+    let fixture = taikai_validation_fixture();
+    let ssm_bytes = fixture.ssm_bytes(Algorithm::MlDsa, fixture.manifest_hash);
     let signing_manifest: TaikaiSegmentSigningManifestV1 =
         norito::decode_from_bytes(&ssm_bytes).expect("decode ML-DSA signing manifest");
-    let alias_policy = crate::sorafs::AliasCachePolicy::new(
-        Duration::from_secs(600),
-        Duration::from_secs(60),
-        Duration::from_secs(1_200),
-        Duration::from_secs(60),
-        Duration::from_secs(120),
-        Duration::from_secs(10_000),
-        Duration::from_secs(60),
-        Duration::from_secs(60),
-    );
-    let (_, telemetry) = telemetry_handle_for_tests();
-    taikai::validate_taikai_ssm(
-        &ssm_bytes,
-        &manifest.manifest_hash,
-        &taikai.car_digest,
-        &taikai.envelope_bytes,
-        taikai.telemetry.segment_sequence,
-        &alias_policy,
-        &telemetry,
-    )
-    .expect("valid ML-DSA SSM should verify before mutation");
+    fixture
+        .validate_ssm(&ssm_bytes)
+        .expect("valid ML-DSA SSM should verify before mutation");
 
     let mut extended = signing_manifest.signature.payload().to_vec();
     extended.push(0);
@@ -3983,16 +3454,9 @@ fn validate_taikai_ssm_rejects_malformed_mldsa_signature_lengths() {
         malformed.signature =
             SignatureOf::from_signature(Signature::from_bytes(&signature_payload));
         let malformed_ssm = to_bytes(&malformed).expect("encode malformed ML-DSA signing manifest");
-        let err = taikai::validate_taikai_ssm(
-            &malformed_ssm,
-            &manifest.manifest_hash,
-            &taikai.car_digest,
-            &taikai.envelope_bytes,
-            taikai.telemetry.segment_sequence,
-            &alias_policy,
-            &telemetry,
-        )
-        .expect_err("malformed Taikai SSM ML-DSA signature length must fail");
+        let err = fixture
+            .validate_ssm(&malformed_ssm)
+            .expect_err("malformed Taikai SSM ML-DSA signature length must fail");
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
         let message = &err.1;
         assert!(
@@ -4004,31 +3468,7 @@ fn validate_taikai_ssm_rejects_malformed_mldsa_signature_lengths() {
 
 #[test]
 fn validate_taikai_trm_accepts_matching_manifest() {
-    let mut request = sample_request();
-    request.metadata = taikai_metadata();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encrypt");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1,
-        &rent_policy,
-    )
-    .expect("manifest");
-    let taikai = taikai_ingest::build_envelope(
-        &request,
-        &manifest,
-        &chunk_store,
-        canonical.as_slice(),
-        None,
-    )
-    .expect("envelope");
+    let taikai = taikai_validation_fixture().envelope;
     let routing_manifest =
         taikai::validate_taikai_trm(&sample_trm_bytes(), &taikai).expect("trm valid");
     assert_eq!(
@@ -4044,31 +3484,7 @@ fn validate_taikai_trm_accepts_matching_manifest() {
 
 #[test]
 fn validate_taikai_trm_rejects_mismatched_event() {
-    let mut request = sample_request();
-    request.metadata = taikai_metadata();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encrypt");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1,
-        &rent_policy,
-    )
-    .expect("manifest");
-    let taikai = taikai_ingest::build_envelope(
-        &request,
-        &manifest,
-        &chunk_store,
-        canonical.as_slice(),
-        None,
-    )
-    .expect("envelope");
+    let taikai = taikai_validation_fixture().envelope;
     let mut trm = sample_trm_manifest();
     trm.event_id = TaikaiEventId::new(Name::from_str("other-event").unwrap());
     let trm_bytes = to_bytes(&trm).expect("encode trm");
@@ -4078,7 +3494,7 @@ fn validate_taikai_trm_rejects_mismatched_event() {
 
 #[test]
 fn validate_taikai_trm_rejects_invalid_version() {
-    let taikai = taikai_envelope_fixture();
+    let taikai = taikai_validation_fixture().envelope;
     let mut trm = sample_trm_manifest();
     trm.version = TaikaiRoutingManifestV1::VERSION + 1;
     let trm_bytes = to_bytes(&trm).expect("encode trm");
@@ -4093,7 +3509,7 @@ fn validate_taikai_trm_rejects_invalid_version() {
 
 #[test]
 fn validate_taikai_trm_rejects_invalid_window() {
-    let taikai = taikai_envelope_fixture();
+    let taikai = taikai_validation_fixture().envelope;
     let mut trm = sample_trm_manifest();
     trm.segment_window = TaikaiSegmentWindow::new(50, 40);
     let trm_bytes = to_bytes(&trm).expect("encode trm");
@@ -4106,16 +3522,20 @@ fn validate_taikai_trm_rejects_invalid_window() {
     );
 }
 
-#[test]
-fn normalize_payload_handles_gzip() {
+fn gzip_request_with_size_delta(delta: u64) -> (DaIngestRequest, Vec<u8>) {
     let mut request = sample_request();
     let canonical = request.payload.clone();
     let mut encoder = GzEncoder::new(Vec::new(), FlateCompression::default());
     encoder.write_all(&canonical).expect("write gzip payload");
-    let compressed = encoder.finish().expect("finish gzip payload");
-    request.payload = compressed;
+    request.payload = encoder.finish().expect("finish gzip payload");
     request.compression = Compression::Gzip;
-    request.total_size = canonical.len() as u64;
+    request.total_size = (canonical.len() as u64) + delta;
+    (request, canonical)
+}
+
+#[test]
+fn normalize_payload_handles_gzip() {
+    let (request, canonical) = gzip_request_with_size_delta(0);
 
     let normalized = normalize_payload(&request).expect("normalize gzip payload");
     assert_eq!(normalized.as_slice(), canonical.as_slice());
@@ -4123,14 +3543,7 @@ fn normalize_payload_handles_gzip() {
 
 #[test]
 fn normalize_payload_rejects_size_mismatch() {
-    let mut request = sample_request();
-    let canonical = request.payload.clone();
-    let mut encoder = GzEncoder::new(Vec::new(), FlateCompression::default());
-    encoder.write_all(&canonical).expect("write gzip payload");
-    let compressed = encoder.finish().expect("finish gzip payload");
-    request.payload = compressed;
-    request.compression = Compression::Gzip;
-    request.total_size = (canonical.len() as u64) + 1;
+    let (request, _canonical) = gzip_request_with_size_delta(1);
 
     let err = match normalize_payload(&request) {
         Ok(_) => panic!("expected normalization to reject mismatched size"),
@@ -4200,6 +3613,28 @@ fn decompress_reader_rejects_unbounded_expected_len_without_reading() {
         "unexpected error message: {}",
         err.1
     );
+}
+
+fn build_fixture_receipt(
+    signer: &KeyPair,
+    request: &DaIngestRequest,
+    queued_at_unix: u64,
+    manifest: &ManifestArtifacts,
+    pdp_bytes: Vec<u8>,
+) -> DaIngestReceipt {
+    build_receipt(
+        signer,
+        request,
+        queued_at_unix,
+        manifest.blob_hash,
+        manifest.chunk_root,
+        manifest.manifest_hash,
+        manifest.storage_ticket,
+        pdp_bytes,
+        manifest.manifest.rent_quote.clone(),
+        stripe_layout_from_manifest(&manifest.manifest),
+    )
+    .expect("build receipt")
 }
 
 #[test]
@@ -4276,22 +3711,13 @@ fn build_receipt_signs_with_operator_key() {
 
 #[test]
 fn build_receipt_computes_chunk_root_from_payload() {
-    let request = sample_request();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_000_000,
-        &rent_policy,
-    )
-    .expect("resolve manifest");
+    let ResolvedManifestFixture {
+        request,
+        canonical,
+        chunk_store,
+        manifest,
+        ..
+    } = resolved_manifest_fixture(1_701_000_000);
     let pdp_commitment = compute_pdp_commitment(
         &manifest.manifest_hash,
         &manifest.manifest,
@@ -4312,21 +3738,14 @@ fn build_receipt_computes_chunk_root_from_payload() {
     );
     let encoded_commitment =
         encode_pdp_commitment_bytes(&pdp_commitment).expect("encode commitment");
-    let stripe_layout = stripe_layout_from_manifest(&manifest.manifest);
     let signer = checked_random_keypair();
-    let receipt = build_receipt(
+    let receipt = build_fixture_receipt(
         &signer,
         &request,
         1_701_000_000,
-        manifest.blob_hash,
-        manifest.chunk_root,
-        manifest.manifest_hash,
-        manifest.storage_ticket,
+        &manifest,
         encoded_commitment,
-        manifest.manifest.rent_quote,
-        stripe_layout,
-    )
-    .expect("build receipt");
+    );
     assert_eq!(receipt.chunk_root, manifest.chunk_root);
     assert_eq!(
         manifest.chunk_root,
@@ -4416,21 +3835,14 @@ fn build_receipt_prefers_chunk_root_from_manifest() {
     .expect("pdp commitment");
     let encoded_commitment =
         encode_pdp_commitment_bytes(&pdp_commitment).expect("encode commitment");
-    let stripe_layout = stripe_layout_from_manifest(&manifest.manifest);
     let signer = checked_random_keypair();
-    let receipt = build_receipt(
+    let receipt = build_fixture_receipt(
         &signer,
         &request,
         1_701_000_123,
-        manifest.blob_hash,
-        manifest.chunk_root,
-        manifest.manifest_hash,
-        manifest.storage_ticket,
+        &manifest,
         encoded_commitment,
-        manifest.manifest.rent_quote,
-        stripe_layout,
-    )
-    .expect("build receipt");
+    );
     assert_eq!(receipt.chunk_root, manifest_chunk_root);
 }
 
@@ -4519,19 +3931,24 @@ fn ipa_params_len_for_commitment_count_rejects_power_of_two_overflow() {
     );
 }
 
-#[test]
-fn build_chunk_commitments_rejects_row_parity_base_offset_overflow() {
+fn row_parity_overflow_request(data_shards: u16, parity_shards: u16) -> DaIngestRequest {
     let mut request = sample_request();
     request.chunk_size = MIN_CHUNK_SIZE_BYTES;
     request.payload = vec![0xA5, 0x5A];
     request.total_size = u64::MAX - 1;
     request.erasure_profile = ErasureProfile {
-        data_shards: 1,
-        parity_shards: 1,
+        data_shards,
+        parity_shards,
         row_parity_stripes: 1,
         chunk_alignment: 2,
         fec_scheme: FecScheme::Rs12_10,
     };
+    request
+}
+
+#[test]
+fn build_chunk_commitments_rejects_row_parity_base_offset_overflow() {
+    let request = row_parity_overflow_request(1, 1);
 
     let chunk_store = build_chunk_store(&request, request.payload.as_slice());
 
@@ -4548,17 +3965,7 @@ fn build_chunk_commitments_rejects_row_parity_base_offset_overflow() {
 
 #[test]
 fn build_chunk_commitments_rejects_row_parity_chunk_offset_overflow() {
-    let mut request = sample_request();
-    request.chunk_size = MIN_CHUNK_SIZE_BYTES;
-    request.payload = vec![0xA5, 0x5A];
-    request.total_size = u64::MAX - 1;
-    request.erasure_profile = ErasureProfile {
-        data_shards: 2,
-        parity_shards: 0,
-        row_parity_stripes: 1,
-        chunk_alignment: 2,
-        fec_scheme: FecScheme::Rs12_10,
-    };
+    let request = row_parity_overflow_request(2, 0);
 
     let chunk_store = build_chunk_store(&request, request.payload.as_slice());
 
@@ -4573,26 +3980,117 @@ fn build_chunk_commitments_rejects_row_parity_chunk_offset_overflow() {
     );
 }
 
+fn resolve_test_manifest(
+    request: &DaIngestRequest,
+    retention_policy: &RetentionPolicy,
+    queued_at_unix: u64,
+    rent_policy: &DaRentPolicyV1,
+) -> Result<ManifestArtifacts, (StatusCode, String)> {
+    let canonical = normalize_payload(request)
+        .expect("normalize payload")
+        .into_vec();
+    let chunk_store = build_chunk_store(request, &canonical);
+    let metadata =
+        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
+    resolve_manifest(
+        request,
+        &chunk_store,
+        &canonical,
+        &metadata,
+        retention_policy,
+        queued_at_unix,
+        rent_policy,
+    )
+}
+
+struct ResolvedManifestFixture {
+    request: DaIngestRequest,
+    canonical: Vec<u8>,
+    chunk_store: ChunkStore,
+    metadata: ExtraMetadata,
+    manifest: ManifestArtifacts,
+}
+
+fn resolved_manifest_fixture_for(
+    request: DaIngestRequest,
+    queued_at_unix: u64,
+) -> ResolvedManifestFixture {
+    let canonical = normalize_payload(&request)
+        .expect("normalize payload")
+        .into_vec();
+    let chunk_store = build_chunk_store(&request, &canonical);
+    let metadata =
+        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
+    let manifest = resolve_manifest(
+        &request,
+        &chunk_store,
+        &canonical,
+        &metadata,
+        &request.retention_policy,
+        queued_at_unix,
+        &DaRentPolicyV1::default(),
+    )
+    .expect("manifest");
+    ResolvedManifestFixture {
+        request,
+        canonical,
+        chunk_store,
+        metadata,
+        manifest,
+    }
+}
+
+fn resolved_manifest_fixture(queued_at_unix: u64) -> ResolvedManifestFixture {
+    resolved_manifest_fixture_for(sample_request(), queued_at_unix)
+}
+
+struct DaCommitmentFixture {
+    request: DaIngestRequest,
+    manifest: ManifestArtifacts,
+    pdp_bytes: Vec<u8>,
+    record: DaCommitmentRecord,
+}
+
+fn da_commitment_fixture(queued_at_unix: u64) -> DaCommitmentFixture {
+    let ResolvedManifestFixture {
+        request,
+        chunk_store: _,
+        manifest,
+        ..
+    } = resolved_manifest_fixture(queued_at_unix);
+    let mut pdp_commitment = sample_pdp_commitment_for_tests();
+    pdp_commitment.manifest_digest = *manifest.manifest_hash.as_bytes();
+    let pdp_bytes = encode_pdp_commitment_bytes(&pdp_commitment).expect("encode commitment");
+    let receipt = build_fixture_receipt(
+        &checked_random_keypair(),
+        &request,
+        queued_at_unix,
+        &manifest,
+        pdp_bytes.clone(),
+    );
+    let record = build_da_commitment_record(
+        &request,
+        &manifest,
+        &request.retention_policy,
+        &receipt.operator_signature,
+        &pdp_bytes,
+        DaProofScheme::MerkleSha256,
+    );
+    DaCommitmentFixture {
+        request,
+        manifest,
+        pdp_bytes,
+        record,
+    }
+}
+
 #[test]
 fn persist_manifest_for_sorafs_writes_and_is_idempotent() {
     let temp_dir = tempdir().expect("temp dir");
     let manifest_dir = temp_dir.path();
-    let request = sample_request();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_000_555,
-        &rent_policy,
-    )
-    .expect("manifest");
+    let ResolvedManifestFixture {
+        request, manifest, ..
+    } = resolved_manifest_fixture(1_701_000_555);
 
     let first_path = persistence::persist_manifest_for_sorafs(
         manifest_dir,
@@ -4659,22 +4157,13 @@ fn persist_manifest_for_sorafs_writes_and_is_idempotent() {
 fn persist_pdp_commitment_writes_and_is_idempotent() {
     let temp_dir = tempdir().expect("temp dir");
     let manifest_dir = temp_dir.path();
-    let request = sample_request();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_000_777,
-        &rent_policy,
-    )
-    .expect("manifest");
+    let ResolvedManifestFixture {
+        request,
+        canonical,
+        chunk_store,
+        manifest,
+        ..
+    } = resolved_manifest_fixture(1_701_000_777);
 
     let commitment = compute_pdp_commitment(
         &manifest.manifest_hash,
@@ -4727,47 +4216,12 @@ fn persist_pdp_commitment_writes_and_is_idempotent() {
 
 #[test]
 fn build_da_commitment_record_reflects_artifacts() {
-    let request = sample_request();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_500_000,
-        &rent_policy,
-    )
-    .expect("manifest");
-    let mut pdp_commitment = sample_pdp_commitment_for_tests();
-    pdp_commitment.manifest_digest = *manifest.manifest_hash.as_bytes();
-    let pdp_bytes = encode_pdp_commitment_bytes(&pdp_commitment).expect("encode commitment");
-    let stripe_layout = stripe_layout_from_manifest(&manifest.manifest);
-    let receipt = build_receipt(
-        &checked_random_keypair(),
-        &request,
-        1_701_500_000,
-        manifest.blob_hash,
-        manifest.chunk_root,
-        manifest.manifest_hash,
-        manifest.storage_ticket,
-        pdp_bytes.clone(),
-        manifest.manifest.rent_quote.clone(),
-        stripe_layout,
-    )
-    .expect("build receipt");
-    let record = build_da_commitment_record(
-        &request,
-        &manifest,
-        &request.retention_policy,
-        &receipt.operator_signature,
-        &pdp_bytes,
-        DaProofScheme::MerkleSha256,
-    );
+    let DaCommitmentFixture {
+        request,
+        manifest,
+        record,
+        ..
+    } = da_commitment_fixture(1_701_500_000);
     assert_eq!(record.lane_id, request.lane_id);
     assert_eq!(record.epoch, request.epoch);
     assert_eq!(record.sequence, request.sequence);
@@ -4786,47 +4240,12 @@ fn build_da_commitment_record_reflects_artifacts() {
 fn persist_da_commitment_record_writes_and_is_idempotent() {
     let temp_dir = tempdir().expect("temp dir");
     let manifest_dir = temp_dir.path();
-    let request = sample_request();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_600_000,
-        &rent_policy,
-    )
-    .expect("manifest");
-    let mut pdp_commitment = sample_pdp_commitment_for_tests();
-    pdp_commitment.manifest_digest = *manifest.manifest_hash.as_bytes();
-    let pdp_bytes = encode_pdp_commitment_bytes(&pdp_commitment).expect("encode commitment");
-    let stripe_layout = stripe_layout_from_manifest(&manifest.manifest);
-    let receipt = build_receipt(
-        &checked_random_keypair(),
-        &request,
-        1_701_600_000,
-        manifest.blob_hash,
-        manifest.chunk_root,
-        manifest.manifest_hash,
-        manifest.storage_ticket,
-        pdp_bytes.clone(),
-        manifest.manifest.rent_quote.clone(),
-        stripe_layout,
-    )
-    .expect("build receipt");
-    let record = build_da_commitment_record(
-        &request,
-        &manifest,
-        &request.retention_policy,
-        &receipt.operator_signature,
-        &pdp_bytes,
-        DaProofScheme::MerkleSha256,
-    );
+    let DaCommitmentFixture {
+        request,
+        manifest,
+        record,
+        ..
+    } = da_commitment_fixture(1_701_600_000);
     let first_path = persistence::persist_da_commitment_record(
         manifest_dir,
         &record,
@@ -4861,47 +4280,12 @@ fn persist_da_commitment_record_writes_and_is_idempotent() {
 fn persist_da_commitment_schedule_entry_writes_bundle() {
     let temp_dir = tempdir().expect("temp dir");
     let manifest_dir = temp_dir.path();
-    let request = sample_request();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_600_000,
-        &rent_policy,
-    )
-    .expect("manifest");
-    let mut pdp_commitment = sample_pdp_commitment_for_tests();
-    pdp_commitment.manifest_digest = *manifest.manifest_hash.as_bytes();
-    let pdp_bytes = encode_pdp_commitment_bytes(&pdp_commitment).expect("encode commitment");
-    let stripe_layout = stripe_layout_from_manifest(&manifest.manifest);
-    let receipt = build_receipt(
-        &checked_random_keypair(),
-        &request,
-        1_701_600_000,
-        manifest.blob_hash,
-        manifest.chunk_root,
-        manifest.manifest_hash,
-        manifest.storage_ticket,
-        pdp_bytes.clone(),
-        manifest.manifest.rent_quote.clone(),
-        stripe_layout,
-    )
-    .expect("build receipt");
-    let record = build_da_commitment_record(
-        &request,
-        &manifest,
-        &request.retention_policy,
-        &receipt.operator_signature,
-        &pdp_bytes,
-        DaProofScheme::MerkleSha256,
-    );
+    let DaCommitmentFixture {
+        request,
+        manifest,
+        pdp_bytes,
+        record,
+    } = da_commitment_fixture(1_701_600_000);
     let schedule_path = persistence::persist_da_commitment_schedule_entry(
         manifest_dir,
         &record,
@@ -4938,19 +4322,11 @@ fn persist_da_pin_intent_writes_file() {
         ALICE_ID.to_string().into_bytes(),
         MetadataVisibility::Public,
     ));
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    let manifest = resolve_manifest(
+    let manifest = resolve_test_manifest(
         &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
         &request.retention_policy,
         1_701_700_123,
-        &rent_policy,
+        &DaRentPolicyV1::default(),
     )
     .expect("manifest");
     let alias =
@@ -5156,20 +4532,13 @@ fn persist_spool_artifacts_reject_existing_mismatched_targets() {
     pdp_commitment.manifest_digest = *manifest.manifest_hash.as_bytes();
     let pdp_bytes = encode_pdp_commitment_bytes(&pdp_commitment).expect("encode commitment");
     let signer = checked_random_keypair();
-    let stripe_layout = stripe_layout_from_manifest(&manifest.manifest);
-    let receipt = build_receipt(
+    let receipt = build_fixture_receipt(
         &signer,
         &request,
         1_701_000_999,
-        manifest.blob_hash,
-        manifest.chunk_root,
-        manifest.manifest_hash,
-        manifest.storage_ticket,
+        &manifest,
         pdp_bytes.clone(),
-        manifest.manifest.rent_quote.clone(),
-        stripe_layout,
-    )
-    .expect("build receipt");
+    );
     let record = build_da_commitment_record(
         &request,
         &manifest,
@@ -5444,6 +4813,19 @@ fn receipt_file_count(dir: &Path) -> usize {
         .count()
 }
 
+fn open_receipt_log_fixture(
+    dir: &Path,
+    cursor_store: &Arc<ReplayCursorStore>,
+    signer: &KeyPair,
+) -> DaReceiptLog {
+    DaReceiptLog::open(
+        dir.to_path_buf(),
+        Arc::clone(cursor_store),
+        signer.public_key().clone(),
+    )
+    .expect("open receipt log fixture")
+}
+
 fn temp_artifact_names(dir: &Path) -> Vec<String> {
     if !dir.exists() {
         return Vec::new();
@@ -5580,129 +4962,156 @@ fn persist_da_receipt_converges_under_same_process_writers() {
     );
 }
 
-#[test]
-fn load_da_receipts_rejects_unsupported_versions() {
-    let temp_dir = tempdir().expect("temp dir");
-    let manifest_dir = temp_dir.path();
-    let signer = checked_random_keypair();
-    let lane_id = LaneId::new(3);
-    let receipt = test_receipt(&signer, lane_id, 5, 7, 0xAB);
-    let stored = persistence::StoredDaReceipt {
-        version: persistence::STORED_RECEIPT_VERSION + 1,
-        sequence: 7,
-        receipt: receipt.clone(),
-    };
-    let bytes = to_bytes(&stored).expect("encode receipt");
-    let path = manifest_dir.join(receipt_spool_file_name(
-        &receipt,
-        7,
-        receipt_fingerprint_bytes(&receipt),
-    ));
-    fs::write(&path, bytes).expect("write receipt");
-
-    let err = persistence::load_da_receipts(manifest_dir)
-        .expect_err("unsupported receipt versions must reject the receipt load");
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+#[derive(Clone, Copy)]
+enum LoadDaReceiptsRejectionCase {
+    UnsupportedVersion,
+    FilenameBodyMismatch,
+    FilenameTicketMismatch,
+    ReceiptShapedDirectory,
+    ConflictingManifestDuplicate,
+    FilenameFingerprintMismatch,
 }
 
 #[test]
-fn load_da_receipts_rejects_filename_body_mismatch() {
-    let temp_dir = tempdir().expect("temp dir");
-    let manifest_dir = temp_dir.path();
-    let signer = checked_random_keypair();
-    let lane_id = LaneId::new(3);
-    let receipt = test_receipt(&signer, lane_id, 5, 7, 0xAC);
-    let stored = persistence::StoredDaReceipt {
-        version: persistence::STORED_RECEIPT_VERSION,
-        sequence: 7,
-        receipt: receipt.clone(),
-    };
-    let bytes = to_bytes(&stored).expect("encode receipt");
-    let path = manifest_dir.join(receipt_spool_file_name(
-        &receipt,
-        8,
-        receipt_fingerprint_bytes(&receipt),
-    ));
-    fs::write(&path, bytes).expect("write receipt");
+fn load_da_receipts_rejection_cases() {
+    use LoadDaReceiptsRejectionCase as Case;
 
-    let err = persistence::load_da_receipts(manifest_dir)
-        .expect_err("filename/body mismatches must reject the receipt load");
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-}
+    let labels = [
+        "load_da_receipts_rejects_unsupported_versions",
+        "load_da_receipts_rejects_filename_body_mismatch",
+        "load_da_receipts_rejects_filename_ticket_mismatch",
+        "load_da_receipts_rejects_receipt_shaped_directory",
+        "load_da_receipts_rejects_same_manifest_duplicate_with_different_receipt",
+        "load_da_receipts_rejects_filename_fingerprint_mismatch",
+    ];
+    let cases = [
+        Case::UnsupportedVersion,
+        Case::FilenameBodyMismatch,
+        Case::FilenameTicketMismatch,
+        Case::ReceiptShapedDirectory,
+        Case::ConflictingManifestDuplicate,
+        Case::FilenameFingerprintMismatch,
+    ];
+    for (label, case) in labels.into_iter().zip(cases) {
+        let temp_dir = tempdir().expect("temp dir");
+        let manifest_dir = temp_dir.path();
+        let signer = checked_random_keypair();
+        let seed = match case {
+            Case::UnsupportedVersion => 0xAB,
+            Case::FilenameBodyMismatch => 0xAC,
+            Case::FilenameTicketMismatch => 0xAD,
+            Case::ReceiptShapedDirectory => 0xAE,
+            Case::ConflictingManifestDuplicate => 0xAF,
+            Case::FilenameFingerprintMismatch => 0xB1,
+        };
+        let receipt = test_receipt(&signer, LaneId::new(3), 5, 7, seed);
+        let mut directory_paths = None;
 
-#[test]
-fn load_da_receipts_rejects_filename_ticket_mismatch() {
-    let temp_dir = tempdir().expect("temp dir");
-    let manifest_dir = temp_dir.path();
-    let signer = checked_random_keypair();
-    let lane_id = LaneId::new(3);
-    let receipt = test_receipt(&signer, lane_id, 5, 7, 0xAD);
-    let stored = persistence::StoredDaReceipt {
-        version: persistence::STORED_RECEIPT_VERSION,
-        sequence: 7,
-        receipt: receipt.clone(),
-    };
-    let bytes = to_bytes(&stored).expect("encode receipt");
-    let mut filename_receipt = receipt;
-    filename_receipt.storage_ticket = StorageTicketId::new([0x99; 32]);
-    let path = manifest_dir.join(receipt_spool_file_name(
-        &filename_receipt,
-        7,
-        receipt_fingerprint_bytes(&filename_receipt),
-    ));
-    fs::write(&path, bytes).expect("write receipt");
+        match case {
+            Case::UnsupportedVersion => {
+                let stored = persistence::StoredDaReceipt {
+                    version: persistence::STORED_RECEIPT_VERSION + 1,
+                    sequence: 7,
+                    receipt: receipt.clone(),
+                };
+                let path = manifest_dir.join(receipt_spool_file_name(
+                    &receipt,
+                    7,
+                    receipt_fingerprint_bytes(&receipt),
+                ));
+                fs::write(path, to_bytes(&stored).expect("encode receipt")).expect("write receipt");
+            }
+            Case::FilenameBodyMismatch => write_stored_receipt_fixture(
+                manifest_dir,
+                &receipt,
+                7,
+                &receipt,
+                8,
+                receipt_fingerprint_bytes(&receipt),
+            ),
+            Case::FilenameTicketMismatch => {
+                let mut filename_receipt = receipt.clone();
+                filename_receipt.storage_ticket = StorageTicketId::new([0x99; 32]);
+                write_stored_receipt_fixture(
+                    manifest_dir,
+                    &receipt,
+                    7,
+                    &filename_receipt,
+                    7,
+                    receipt_fingerprint_bytes(&filename_receipt),
+                );
+            }
+            Case::ReceiptShapedDirectory => {
+                let fingerprint = receipt_fingerprint_bytes(&receipt);
+                let first = manifest_dir.join(receipt_spool_file_name(&receipt, 7, fingerprint));
+                let later = manifest_dir.join(receipt_spool_file_name(&receipt, 8, fingerprint));
+                fs::create_dir(&later).expect("create later receipt-shaped directory");
+                fs::create_dir(&first).expect("create first receipt-shaped directory");
+                directory_paths = Some((first, later));
+            }
+            Case::ConflictingManifestDuplicate => {
+                let mut conflicting = test_receipt(&signer, LaneId::new(3), 5, 7, 0xB0);
+                conflicting.manifest_hash = receipt.manifest_hash;
+                let unsigned =
+                    persistence::unsigned_receipt_bytes(&conflicting, 7).expect("unsigned bytes");
+                conflicting.operator_signature = checked_signature(signer.private_key(), &unsigned);
+                for receipt in [&receipt, &conflicting] {
+                    write_stored_receipt_fixture(
+                        manifest_dir,
+                        receipt,
+                        7,
+                        receipt,
+                        7,
+                        receipt_fingerprint_bytes(receipt),
+                    );
+                }
+            }
+            Case::FilenameFingerprintMismatch => {
+                for fingerprint in [[0xC2; 32], [0xC3; 32]] {
+                    write_stored_receipt_fixture(
+                        manifest_dir,
+                        &receipt,
+                        7,
+                        &receipt,
+                        7,
+                        fingerprint,
+                    );
+                }
+            }
+        }
 
-    let err = persistence::load_da_receipts(manifest_dir)
-        .expect_err("filename/body ticket mismatches must reject the receipt load");
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-}
-
-#[test]
-fn load_da_receipts_rejects_receipt_shaped_directory() {
-    let temp_dir = tempdir().expect("temp dir");
-    let manifest_dir = temp_dir.path();
-    let signer = checked_random_keypair();
-    let receipt = test_receipt(&signer, LaneId::new(3), 5, 7, 0xAE);
-    let first_path = manifest_dir.join(receipt_spool_file_name(
-        &receipt,
-        7,
-        receipt_fingerprint_bytes(&receipt),
-    ));
-    let later_path = manifest_dir.join(receipt_spool_file_name(
-        &receipt,
-        8,
-        receipt_fingerprint_bytes(&receipt),
-    ));
-    fs::create_dir(&later_path).expect("create later receipt-shaped directory");
-    fs::create_dir(&first_path).expect("create first receipt-shaped directory");
-
-    let err = persistence::load_da_receipts(manifest_dir)
-        .expect_err("receipt-shaped directory must reject receipt loading");
-
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    let message = err.to_string();
-    assert!(
-        message.contains("is not a regular file"),
-        "unexpected receipt load error: {err}"
-    );
-    assert!(
-        message.contains(
-            first_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .expect("receipt fixture path is UTF-8")
-        ),
-        "receipt load should reject the first canonical path: {message}"
-    );
-    assert!(
-        !message.contains(
-            later_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .expect("receipt fixture path is UTF-8")
-        ),
-        "receipt load should stop at the first canonical path: {message}"
-    );
+        let err = persistence::load_da_receipts(manifest_dir).expect_err(label);
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{label}");
+        let message = err.to_string();
+        match case {
+            Case::ReceiptShapedDirectory => {
+                let (first, later) = directory_paths.expect("directory fixture paths");
+                let first = first
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .expect("receipt fixture path is UTF-8");
+                let later = later
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .expect("receipt fixture path is UTF-8");
+                assert!(
+                    message.contains("is not a regular file"),
+                    "{label}: {message}"
+                );
+                assert!(message.contains(first), "{label}: {message}");
+                assert!(!message.contains(later), "{label}: {message}");
+            }
+            Case::ConflictingManifestDuplicate => assert!(
+                message.contains("conflicting duplicate DA receipt"),
+                "{label}: {message}"
+            ),
+            Case::FilenameFingerprintMismatch => assert!(
+                message.contains("mismatches body storage ticket"),
+                "{label}: {message}"
+            ),
+            _ => {}
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -5733,70 +5142,6 @@ fn load_da_receipts_rejects_spool_dir_symlink() {
     assert!(
         target.exists(),
         "spool symlink target should not be removed"
-    );
-}
-
-#[test]
-fn load_da_receipts_rejects_same_manifest_duplicate_with_different_receipt() {
-    let temp_dir = tempdir().expect("temp dir");
-    let manifest_dir = temp_dir.path();
-    let signer = checked_random_keypair();
-    let receipt = test_receipt(&signer, LaneId::new(3), 5, 7, 0xAF);
-    let mut conflicting = test_receipt(&signer, LaneId::new(3), 5, 7, 0xB0);
-    conflicting.manifest_hash = receipt.manifest_hash;
-    let unsigned = persistence::unsigned_receipt_bytes(&conflicting, 7).expect("unsigned bytes");
-    conflicting.operator_signature = checked_signature(signer.private_key(), &unsigned);
-
-    for receipt in [&receipt, &conflicting] {
-        let stored = persistence::StoredDaReceipt {
-            version: persistence::STORED_RECEIPT_VERSION,
-            sequence: 7,
-            receipt: receipt.clone(),
-        };
-        let bytes = to_bytes(&stored).expect("encode receipt");
-        let path = manifest_dir.join(receipt_spool_file_name(
-            receipt,
-            7,
-            receipt_fingerprint_bytes(receipt),
-        ));
-        fs::write(path, bytes).expect("write duplicate receipt");
-    }
-
-    let err = persistence::load_da_receipts(manifest_dir)
-        .expect_err("conflicting duplicate receipts must reject the receipt load");
-
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    assert!(
-        err.to_string().contains("conflicting duplicate DA receipt"),
-        "unexpected receipt load error: {err}"
-    );
-}
-
-#[test]
-fn load_da_receipts_rejects_filename_fingerprint_mismatch() {
-    let temp_dir = tempdir().expect("temp dir");
-    let manifest_dir = temp_dir.path();
-    let signer = checked_random_keypair();
-    let receipt = test_receipt(&signer, LaneId::new(3), 5, 7, 0xB1);
-    let stored = persistence::StoredDaReceipt {
-        version: persistence::STORED_RECEIPT_VERSION,
-        sequence: 7,
-        receipt: receipt.clone(),
-    };
-    let bytes = to_bytes(&stored).expect("encode receipt");
-
-    for fingerprint in [[0xC2; 32], [0xC3; 32]] {
-        let path = manifest_dir.join(receipt_spool_file_name(&receipt, 7, fingerprint));
-        fs::write(path, &bytes).expect("write duplicate receipt");
-    }
-
-    let err = persistence::load_da_receipts(manifest_dir)
-        .expect_err("filename fingerprint mismatch must reject the receipt load");
-
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    assert!(
-        err.to_string().contains("mismatches body storage ticket"),
-        "unexpected receipt load error: {err}"
     );
 }
 
@@ -5846,12 +5191,7 @@ fn da_receipt_log_enforces_ordering_and_dedupe() {
     let lane_epoch = LaneEpoch::new(LaneId::new(4), 9);
     let cursor_store = Arc::new(ReplayCursorStore::in_memory());
     let signer = checked_random_keypair();
-    let log = DaReceiptLog::open(
-        temp_dir.path().to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    )
-    .unwrap();
+    let log = open_receipt_log_fixture(temp_dir.path(), &cursor_store, &signer);
 
     let receipt = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 1);
     assert!(matches!(
@@ -6012,12 +5352,7 @@ fn da_receipt_log_rejected_append_does_not_advance_replay_cursor() {
     let lane_epoch = LaneEpoch::new(LaneId::new(4), 19);
     let cursor_store = Arc::new(ReplayCursorStore::in_memory());
     let signer = checked_fixture_ed25519_keypair(0x64);
-    let log = DaReceiptLog::open(
-        temp_dir.path().to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    )
-    .unwrap();
+    let log = open_receipt_log_fixture(temp_dir.path(), &cursor_store, &signer);
 
     let first = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 0xE1);
     assert!(matches!(
@@ -6055,15 +5390,10 @@ fn da_receipt_log_recovers_after_cursor_failure_post_file_write() {
     let cursor_store =
         Arc::new(ReplayCursorStore::empty(cursor_dir.path().to_path_buf()).expect("cursor store"));
     let signer = checked_fixture_ed25519_keypair(0x65);
-    let log = DaReceiptLog::open(
-        receipt_dir.path().to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    )
-    .unwrap();
-    let main_path = replay_cursor_main_path(cursor_dir.path());
-    let tmp_path = persistence::replay_cursor_temp_path(&main_path);
-    fs::create_dir(&tmp_path).expect("block cursor temp path");
+    let log = open_receipt_log_fixture(receipt_dir.path(), &cursor_store, &signer);
+    let journal_path = replay_cursor_journal_path(cursor_dir.path());
+    fs::remove_file(&journal_path).expect("remove open cursor journal path");
+    fs::create_dir(&journal_path).expect("block cursor journal path");
 
     let receipt = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 0xF1);
     let fingerprint = test_fingerprint(0xF1);
@@ -6086,12 +5416,16 @@ fn da_receipt_log_recovers_after_cursor_failure_post_file_write() {
     );
     assert_replay_cursor_sequences(&cursor_store, &[]);
 
-    fs::remove_dir(&tmp_path).expect("unblock cursor temp path");
+    drop(log);
+    drop(cursor_store);
+    fs::remove_dir(&journal_path).expect("unblock cursor journal path");
+    let cursor_store = Arc::new(
+        ReplayCursorStore::open(cursor_dir.path().to_path_buf()).expect("reopen cursor store"),
+    );
+    let log = open_receipt_log_fixture(receipt_dir.path(), &cursor_store, &signer);
     assert!(matches!(
         log.append(lane_epoch, 1, receipt, fingerprint).unwrap(),
-        ReceiptInsertOutcome::Stored {
-            cursor_advanced: true
-        }
+        ReceiptInsertOutcome::Duplicate { .. }
     ));
     assert_eq!(
         receipt_file_count(receipt_dir.path()),
@@ -6108,12 +5442,7 @@ fn da_receipt_log_rejects_conflicting_preexisting_receipt_without_cursor_advance
     let lane_epoch = LaneEpoch::new(LaneId::new(4), 21);
     let cursor_store = Arc::new(ReplayCursorStore::in_memory());
     let signer = checked_fixture_ed25519_keypair(0x66);
-    let log = DaReceiptLog::open(
-        receipt_dir.path().to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    )
-    .unwrap();
+    let log = open_receipt_log_fixture(receipt_dir.path(), &cursor_store, &signer);
 
     let receipt = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 0xF2);
     let fingerprint = test_fingerprint(0xF2);
@@ -6199,12 +5528,7 @@ fn da_receipt_log_duplicate_reload_rejects_receipt_symlink_replacement() {
     let lane_epoch = LaneEpoch::new(LaneId::new(4), 10);
     let cursor_store = Arc::new(ReplayCursorStore::in_memory());
     let signer = checked_fixture_ed25519_keypair(0x67);
-    let log = DaReceiptLog::open(
-        receipt_dir.path().to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    )
-    .expect("open receipt log");
+    let log = open_receipt_log_fixture(receipt_dir.path(), &cursor_store, &signer);
     let receipt = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 0xA2);
     let fingerprint = test_fingerprint(0xA2);
     assert!(matches!(
@@ -6310,26 +5634,15 @@ fn duplicate_da_ingest_reuses_durable_artifacts_after_timestamp_retry() {
 
     let signer = checked_random_keypair();
     let lane_epoch = LaneEpoch::new(request.lane_id, request.epoch);
-    let receipt = build_receipt(
+    let receipt = build_fixture_receipt(
         &signer,
         &request,
         1_701_000_999,
-        manifest.blob_hash,
-        manifest.chunk_root,
-        manifest.manifest_hash,
-        manifest.storage_ticket,
+        &manifest,
         pdp_bytes.clone(),
-        manifest.manifest.rent_quote.clone(),
-        stripe_layout_from_manifest(&manifest.manifest),
-    )
-    .expect("build receipt");
+    );
     let cursor_store = Arc::new(ReplayCursorStore::in_memory());
-    let log = DaReceiptLog::open(
-        spool_dir.to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    )
-    .expect("open receipt log");
+    let log = open_receipt_log_fixture(spool_dir, &cursor_store, &signer);
     assert!(matches!(
         log.append(
             lane_epoch,
@@ -6360,12 +5673,7 @@ fn duplicate_da_ingest_reuses_durable_artifacts_after_timestamp_retry() {
     );
 
     let reopened_cursor = Arc::new(ReplayCursorStore::in_memory());
-    let reopened_log = DaReceiptLog::open(
-        spool_dir.to_path_buf(),
-        reopened_cursor,
-        signer.public_key().clone(),
-    )
-    .expect("reopen durable receipt log");
+    let reopened_log = open_receipt_log_fixture(spool_dir, &reopened_cursor, &signer);
     let recovered_after_restart = load_duplicate_da_artifacts_if_receipt_present(
         &reopened_log,
         spool_dir,
@@ -6401,19 +5709,7 @@ fn da_receipt_log_rejects_receipt_hash_mismatch_against_ticket_manifest_on_open(
     .expect("PDP commitment");
     let pdp_bytes = encode_pdp_commitment_bytes(&pdp_commitment).expect("encode PDP commitment");
     let signer = checked_fixture_ed25519_keypair(0x68);
-    let receipt = build_receipt(
-        &signer,
-        &request,
-        1_701_000_999,
-        manifest.blob_hash,
-        manifest.chunk_root,
-        manifest.manifest_hash,
-        manifest.storage_ticket,
-        pdp_bytes,
-        manifest.manifest.rent_quote.clone(),
-        stripe_layout_from_manifest(&manifest.manifest),
-    )
-    .expect("build receipt");
+    let receipt = build_fixture_receipt(&signer, &request, 1_701_000_999, &manifest, pdp_bytes);
     let stored = persistence::StoredDaReceipt {
         version: persistence::STORED_RECEIPT_VERSION,
         sequence: request.sequence,
@@ -6470,12 +5766,7 @@ fn da_receipt_log_rejects_invalid_signature() {
     let lane_epoch = LaneEpoch::new(LaneId::new(5), 7);
     let cursor_store = Arc::new(ReplayCursorStore::in_memory());
     let signer = checked_random_keypair();
-    let log = DaReceiptLog::open(
-        temp_dir.path().to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    )
-    .expect("open log");
+    let log = open_receipt_log_fixture(temp_dir.path(), &cursor_store, &signer);
 
     let mut receipt = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 4);
     let unsigned = persistence::unsigned_receipt_bytes(&receipt, 1).expect("unsigned bytes");
@@ -6495,12 +5786,7 @@ fn da_receipt_log_rejects_sequence_rebound_signature() {
     let lane_epoch = LaneEpoch::new(LaneId::new(5), 8);
     let cursor_store = Arc::new(ReplayCursorStore::in_memory());
     let signer = checked_random_keypair();
-    let log = DaReceiptLog::open(
-        temp_dir.path().to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    )
-    .expect("open log");
+    let log = open_receipt_log_fixture(temp_dir.path(), &cursor_store, &signer);
 
     let receipt = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 5);
     let outcome = log.append(lane_epoch, 2, receipt, test_fingerprint(5));
@@ -6523,12 +5809,7 @@ fn da_receipt_log_reloads_from_disk() {
     let cursor_store = Arc::new(ReplayCursorStore::in_memory());
     let signer = checked_random_keypair();
     {
-        let log = DaReceiptLog::open(
-            temp_dir.path().to_path_buf(),
-            Arc::clone(&cursor_store),
-            signer.public_key().clone(),
-        )
-        .unwrap();
+        let log = open_receipt_log_fixture(temp_dir.path(), &cursor_store, &signer);
         let first = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 9);
         let second = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 2, 10);
         log.append(lane_epoch, 1, first.clone(), test_fingerprint(9))
@@ -6538,12 +5819,7 @@ fn da_receipt_log_reloads_from_disk() {
     }
 
     let cursor_store = Arc::new(ReplayCursorStore::in_memory());
-    let reopened = DaReceiptLog::open(
-        temp_dir.path().to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    )
-    .unwrap();
+    let reopened = open_receipt_log_fixture(temp_dir.path(), &cursor_store, &signer);
     let entries = reopened.receipts_for(lane_epoch);
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].sequence, 1);
@@ -6561,350 +5837,253 @@ fn da_receipt_log_reloads_from_disk() {
     );
 }
 
-#[test]
-fn da_receipt_log_rejects_sequence_gap_on_open() {
-    let temp_dir = tempdir().expect("temp dir");
-    let lane_epoch = LaneEpoch::new(LaneId::new(6), 18);
-    let signer = checked_fixture_ed25519_keypair(0x69);
-
-    for (sequence, seed) in [(1, 0x94), (3, 0x95)] {
-        let receipt = test_receipt(
-            &signer,
-            lane_epoch.lane_id,
-            lane_epoch.epoch,
-            sequence,
-            seed,
-        );
-        let stored = persistence::StoredDaReceipt {
-            version: persistence::STORED_RECEIPT_VERSION,
-            sequence,
-            receipt: receipt.clone(),
-        };
-        let bytes = to_bytes(&stored).expect("encode receipt");
-        let path = temp_dir.path().join(receipt_spool_file_name(
-            &receipt,
-            sequence,
-            receipt_fingerprint_bytes(&receipt),
-        ));
-        fs::write(path, bytes).expect("write receipt");
-    }
-
-    let cursor_store = Arc::new(ReplayCursorStore::in_memory());
-    let err = match DaReceiptLog::open(
-        temp_dir.path().to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    ) {
-        Ok(_) => panic!("receipt-log recovery must reject missing receipt sequences"),
-        Err(err) => err,
-    };
-
-    assert!(
-        format!("{err:?}").contains("missing DA receipt sequence"),
-        "unexpected receipt-log recovery error: {err:?}"
-    );
-    assert!(
-        cursor_store.highest_sequences().is_empty(),
-        "gap receipt logs must not seed replay cursors"
-    );
-}
-
-#[test]
-fn da_receipt_log_rejects_same_manifest_duplicate_with_different_receipt_on_open() {
-    let temp_dir = tempdir().expect("temp dir");
-    let lane_epoch = LaneEpoch::new(LaneId::new(6), 16);
-    let signer = checked_random_keypair();
-    let receipt = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 0x91);
-    let mut conflicting = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 0x92);
-    conflicting.manifest_hash = receipt.manifest_hash;
-    let unsigned = persistence::unsigned_receipt_bytes(&conflicting, 1).expect("unsigned bytes");
-    conflicting.operator_signature = checked_signature(signer.private_key(), &unsigned);
-
-    for receipt in [&receipt, &conflicting] {
-        let stored = persistence::StoredDaReceipt {
-            version: persistence::STORED_RECEIPT_VERSION,
-            sequence: 1,
-            receipt: receipt.clone(),
-        };
-        let bytes = to_bytes(&stored).expect("encode receipt");
-        let path = temp_dir.path().join(receipt_spool_file_name(
-            receipt,
-            1,
-            receipt_fingerprint_bytes(receipt),
-        ));
-        fs::write(path, bytes).expect("write duplicate receipt");
-    }
-
-    let cursor_store = Arc::new(ReplayCursorStore::in_memory());
-    let err = match DaReceiptLog::open(
-        temp_dir.path().to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    ) {
-        Ok(_) => panic!("conflicting duplicate receipt must reject receipt-log recovery"),
-        Err(err) => err,
-    };
-
-    assert!(
-        format!("{err:?}").contains("conflicting duplicate receipt"),
-        "unexpected receipt-log recovery error: {err:?}"
-    );
-    assert!(
-        cursor_store.highest_sequences().is_empty(),
-        "conflicting duplicate receipts must not seed replay cursors"
-    );
-}
-
-#[test]
-fn da_receipt_log_rejects_same_receipt_under_wrong_fingerprint_on_open() {
-    let temp_dir = tempdir().expect("temp dir");
-    let lane_epoch = LaneEpoch::new(LaneId::new(6), 17);
-    let signer = checked_random_keypair();
-    let receipt = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 0x93);
+fn write_stored_receipt_fixture(
+    dir: &Path,
+    receipt: &DaIngestReceipt,
+    stored_sequence: u64,
+    filename_receipt: &DaIngestReceipt,
+    filename_sequence: u64,
+    fingerprint: [u8; 32],
+) {
     let stored = persistence::StoredDaReceipt {
         version: persistence::STORED_RECEIPT_VERSION,
-        sequence: 1,
+        sequence: stored_sequence,
         receipt: receipt.clone(),
     };
     let bytes = to_bytes(&stored).expect("encode receipt");
+    let path = dir.join(receipt_spool_file_name(
+        filename_receipt,
+        filename_sequence,
+        fingerprint,
+    ));
+    fs::write(path, bytes).expect("write durable receipt fixture");
+}
 
-    for fingerprint in [receipt_fingerprint_bytes(&receipt), [0xA4; 32]] {
-        let path = temp_dir
-            .path()
-            .join(receipt_spool_file_name(&receipt, 1, fingerprint));
-        fs::write(path, &bytes).expect("write duplicate receipt");
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiptLogOpenRejectionCase {
+    SequenceGap,
+    ConflictingManifestDuplicate,
+    WrongFingerprintDuplicate,
+    SequenceReboundSignature,
+    CorruptEntry,
+    ReceiptShapedDirectory,
+    FilenameBodyMismatch,
+    FilenameTicketMismatch,
+    CursorSeedFailure,
+}
 
-    let cursor_store = Arc::new(ReplayCursorStore::in_memory());
-    let err = match DaReceiptLog::open(
-        temp_dir.path().to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    ) {
-        Ok(_) => {
-            panic!("same receipt under different fingerprints must reject receipt-log recovery")
+#[test]
+fn da_receipt_log_open_rejection_cases() {
+    use ReceiptLogOpenRejectionCase as Case;
+
+    let labels = [
+        "da_receipt_log_rejects_sequence_gap_on_open",
+        "da_receipt_log_rejects_same_manifest_duplicate_with_different_receipt_on_open",
+        "da_receipt_log_rejects_same_receipt_under_wrong_fingerprint_on_open",
+        "da_receipt_log_rejects_sequence_rebound_signature_on_open",
+        "da_receipt_log_rejects_invalid_entries_on_open",
+        "da_receipt_log_rejects_receipt_shaped_directory_on_open",
+        "da_receipt_log_rejects_filename_body_mismatch_on_open",
+        "da_receipt_log_rejects_filename_ticket_mismatch_on_open",
+        "da_receipt_log_rejects_replay_cursor_seed_failures_on_open",
+    ];
+    let cases = [
+        Case::SequenceGap,
+        Case::ConflictingManifestDuplicate,
+        Case::WrongFingerprintDuplicate,
+        Case::SequenceReboundSignature,
+        Case::CorruptEntry,
+        Case::ReceiptShapedDirectory,
+        Case::FilenameBodyMismatch,
+        Case::FilenameTicketMismatch,
+        Case::CursorSeedFailure,
+    ];
+    for (label, case) in labels.into_iter().zip(cases) {
+        let temp_dir = tempdir().expect("temp dir");
+        let lane_epoch = match case {
+            Case::SequenceGap => LaneEpoch::new(LaneId::new(6), 18),
+            Case::ConflictingManifestDuplicate => LaneEpoch::new(LaneId::new(6), 16),
+            Case::WrongFingerprintDuplicate => LaneEpoch::new(LaneId::new(6), 17),
+            Case::SequenceReboundSignature => LaneEpoch::new(LaneId::new(6), 13),
+            Case::CorruptEntry | Case::ReceiptShapedDirectory => LaneEpoch::new(LaneId::new(1), 1),
+            Case::FilenameBodyMismatch => LaneEpoch::new(LaneId::new(6), 12),
+            Case::FilenameTicketMismatch => LaneEpoch::new(LaneId::new(6), 14),
+            Case::CursorSeedFailure => LaneEpoch::new(LaneId::new(6), 15),
+        };
+        let signer = if case == Case::SequenceGap {
+            checked_fixture_ed25519_keypair(0x69)
+        } else {
+            checked_random_keypair()
+        };
+        let make_receipt = |sequence, seed| {
+            test_receipt(
+                &signer,
+                lane_epoch.lane_id,
+                lane_epoch.epoch,
+                sequence,
+                seed,
+            )
+        };
+
+        match case {
+            Case::SequenceGap => {
+                for (sequence, seed) in [(1, 0x94), (3, 0x95)] {
+                    let receipt = make_receipt(sequence, seed);
+                    write_stored_receipt_fixture(
+                        temp_dir.path(),
+                        &receipt,
+                        sequence,
+                        &receipt,
+                        sequence,
+                        receipt_fingerprint_bytes(&receipt),
+                    );
+                }
+            }
+            Case::ConflictingManifestDuplicate => {
+                let receipt = make_receipt(1, 0x91);
+                let mut conflicting = make_receipt(1, 0x92);
+                conflicting.manifest_hash = receipt.manifest_hash;
+                let unsigned =
+                    persistence::unsigned_receipt_bytes(&conflicting, 1).expect("unsigned bytes");
+                conflicting.operator_signature = checked_signature(signer.private_key(), &unsigned);
+                for receipt in [&receipt, &conflicting] {
+                    write_stored_receipt_fixture(
+                        temp_dir.path(),
+                        receipt,
+                        1,
+                        receipt,
+                        1,
+                        receipt_fingerprint_bytes(receipt),
+                    );
+                }
+            }
+            Case::WrongFingerprintDuplicate => {
+                let receipt = make_receipt(1, 0x93);
+                for fingerprint in [receipt_fingerprint_bytes(&receipt), [0xA4; 32]] {
+                    write_stored_receipt_fixture(
+                        temp_dir.path(),
+                        &receipt,
+                        1,
+                        &receipt,
+                        1,
+                        fingerprint,
+                    );
+                }
+            }
+            Case::SequenceReboundSignature => {
+                let receipt = make_receipt(1, 9);
+                write_stored_receipt_fixture(
+                    temp_dir.path(),
+                    &receipt,
+                    2,
+                    &receipt,
+                    2,
+                    receipt_fingerprint_bytes(&receipt),
+                );
+            }
+            Case::CorruptEntry => {
+                let receipt = make_receipt(1, 0xAA);
+                let path = temp_dir.path().join(receipt_spool_file_name(
+                    &receipt,
+                    1,
+                    receipt_fingerprint_bytes(&receipt),
+                ));
+                fs::write(path, b"corrupt").expect("write corrupt receipt");
+            }
+            Case::ReceiptShapedDirectory => {
+                let receipt = make_receipt(1, 0xAB);
+                let path = temp_dir.path().join(receipt_spool_file_name(
+                    &receipt,
+                    1,
+                    receipt_fingerprint_bytes(&receipt),
+                ));
+                fs::create_dir(path).expect("create receipt-shaped directory");
+            }
+            Case::FilenameBodyMismatch => {
+                let receipt = make_receipt(1, 8);
+                write_stored_receipt_fixture(
+                    temp_dir.path(),
+                    &receipt,
+                    1,
+                    &receipt,
+                    2,
+                    receipt_fingerprint_bytes(&receipt),
+                );
+            }
+            Case::FilenameTicketMismatch => {
+                let receipt = make_receipt(1, 0x8A);
+                let mut filename_receipt = receipt.clone();
+                filename_receipt.storage_ticket = StorageTicketId::new([0x99; 32]);
+                write_stored_receipt_fixture(
+                    temp_dir.path(),
+                    &receipt,
+                    1,
+                    &filename_receipt,
+                    1,
+                    receipt_fingerprint_bytes(&filename_receipt),
+                );
+            }
+            Case::CursorSeedFailure => {
+                let receipt = make_receipt(1, 0x8B);
+                persistence::persist_da_receipt(
+                    temp_dir.path(),
+                    &receipt,
+                    1,
+                    &test_fingerprint(0x8B),
+                )
+                .expect("persist receipt")
+                .expect("receipt path");
+            }
         }
-        Err(err) => err,
-    };
 
-    assert!(
-        format!("{err:?}").contains("mismatches body storage ticket"),
-        "unexpected receipt-log recovery error: {err:?}"
-    );
-    assert!(
-        cursor_store.highest_sequences().is_empty(),
-        "ambiguous duplicate receipts must not seed replay cursors"
-    );
-}
+        let retained = LaneEpoch::new(LaneId::new(7), 15);
+        let cursor_store = if case == Case::CursorSeedFailure {
+            let store = Arc::new(ReplayCursorStore::in_memory_with_max_lane_epochs(
+                NonZeroUsize::new(1).unwrap(),
+            ));
+            store
+                .record(retained, 9)
+                .expect("seed the sole bounded replay cursor");
+            store
+        } else {
+            Arc::new(ReplayCursorStore::in_memory())
+        };
+        let err = match DaReceiptLog::open(
+            temp_dir.path().to_path_buf(),
+            Arc::clone(&cursor_store),
+            signer.public_key().clone(),
+        ) {
+            Ok(_) => panic!("{label}"),
+            Err(err) => err,
+        };
+        let expected_error = match case {
+            Case::SequenceGap => "missing DA receipt sequence",
+            Case::ConflictingManifestDuplicate => "conflicting duplicate receipt",
+            Case::WrongFingerprintDuplicate => "mismatches body storage ticket",
+            Case::SequenceReboundSignature => "failed to verify durable DA receipt",
+            Case::CorruptEntry | Case::FilenameBodyMismatch | Case::FilenameTicketMismatch => {
+                "failed to load durable DA receipt"
+            }
+            Case::ReceiptShapedDirectory => "is not a regular file",
+            Case::CursorSeedFailure => "failed to seed receipt cursor from disk",
+        };
+        assert!(
+            format!("{err:?}").contains(expected_error),
+            "{label}: {err:?}"
+        );
 
-#[test]
-fn da_receipt_log_rejects_sequence_rebound_signature_on_open() {
-    let temp_dir = tempdir().expect("temp dir");
-    let lane_epoch = LaneEpoch::new(LaneId::new(6), 13);
-    let cursor_store = Arc::new(ReplayCursorStore::in_memory());
-    let signer = checked_random_keypair();
-    let receipt = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 9);
-    let stored = persistence::StoredDaReceipt {
-        version: persistence::STORED_RECEIPT_VERSION,
-        sequence: 2,
-        receipt: receipt.clone(),
-    };
-    let bytes = to_bytes(&stored).expect("encode receipt");
-    let path = temp_dir.path().join(receipt_spool_file_name(
-        &receipt,
-        2,
-        receipt_fingerprint_bytes(&receipt),
-    ));
-    fs::write(&path, bytes).expect("write rebound receipt");
-
-    let err = match DaReceiptLog::open(
-        temp_dir.path().to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    ) {
-        Ok(_) => panic!("sequence-rebound receipt must reject receipt-log recovery"),
-        Err(err) => err,
-    };
-
-    assert!(
-        format!("{err:?}").contains("failed to verify durable DA receipt"),
-        "unexpected receipt-log recovery error: {err:?}"
-    );
-    assert!(
-        cursor_store.highest_sequences().is_empty(),
-        "sequence-rebound receipt must not seed replay cursors"
-    );
-}
-
-#[test]
-fn da_receipt_log_rejects_invalid_entries_on_open() {
-    let temp_dir = tempdir().expect("temp dir");
-    let signer = checked_random_keypair();
-    let corrupt_receipt = test_receipt(&signer, LaneId::new(1), 1, 1, 0xAA);
-    let bad_path = temp_dir.path().join(receipt_spool_file_name(
-        &corrupt_receipt,
-        1,
-        receipt_fingerprint_bytes(&corrupt_receipt),
-    ));
-    fs::write(&bad_path, b"corrupt").expect("write corrupt receipt");
-
-    let cursor_store = Arc::new(ReplayCursorStore::in_memory());
-    let err = match DaReceiptLog::open(
-        temp_dir.path().to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    ) {
-        Ok(_) => panic!("corrupt receipt must reject receipt-log recovery"),
-        Err(err) => err,
-    };
-
-    assert!(
-        format!("{err:?}").contains("failed to load durable DA receipt"),
-        "unexpected receipt-log recovery error: {err:?}"
-    );
-}
-
-#[test]
-fn da_receipt_log_rejects_receipt_shaped_directory_on_open() {
-    let temp_dir = tempdir().expect("temp dir");
-    let signer = checked_random_keypair();
-    let receipt = test_receipt(&signer, LaneId::new(1), 1, 1, 0xAB);
-    let path = temp_dir.path().join(receipt_spool_file_name(
-        &receipt,
-        1,
-        receipt_fingerprint_bytes(&receipt),
-    ));
-    fs::create_dir(&path).expect("create receipt-shaped directory");
-
-    let cursor_store = Arc::new(ReplayCursorStore::in_memory());
-    let err = match DaReceiptLog::open(
-        temp_dir.path().to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    ) {
-        Ok(_) => panic!("receipt-shaped directory must reject receipt-log recovery"),
-        Err(err) => err,
-    };
-
-    assert!(
-        format!("{err:?}").contains("is not a regular file"),
-        "unexpected receipt-log recovery error: {err:?}"
-    );
-    assert!(
-        cursor_store.highest_sequences().is_empty(),
-        "receipt-shaped directories must not seed replay cursors"
-    );
-}
-
-#[test]
-fn da_receipt_log_rejects_filename_body_mismatch_on_open() {
-    let temp_dir = tempdir().expect("temp dir");
-    let lane_epoch = LaneEpoch::new(LaneId::new(6), 12);
-    let cursor_store = Arc::new(ReplayCursorStore::in_memory());
-    let signer = checked_random_keypair();
-    let receipt = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 8);
-    let stored = persistence::StoredDaReceipt {
-        version: persistence::STORED_RECEIPT_VERSION,
-        sequence: 1,
-        receipt: receipt.clone(),
-    };
-    let bytes = to_bytes(&stored).expect("encode receipt");
-    let mismatched_path = temp_dir.path().join(receipt_spool_file_name(
-        &receipt,
-        2,
-        receipt_fingerprint_bytes(&receipt),
-    ));
-    fs::write(&mismatched_path, bytes).expect("write mismatched receipt");
-
-    let err = match DaReceiptLog::open(
-        temp_dir.path().to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    ) {
-        Ok(_) => panic!("filename/body mismatch must reject receipt-log recovery"),
-        Err(err) => err,
-    };
-
-    assert!(
-        format!("{err:?}").contains("failed to load durable DA receipt"),
-        "unexpected receipt-log recovery error: {err:?}"
-    );
-    assert!(cursor_store.highest_sequences().is_empty());
-}
-
-#[test]
-fn da_receipt_log_rejects_filename_ticket_mismatch_on_open() {
-    let temp_dir = tempdir().expect("temp dir");
-    let lane_epoch = LaneEpoch::new(LaneId::new(6), 14);
-    let cursor_store = Arc::new(ReplayCursorStore::in_memory());
-    let signer = checked_random_keypair();
-    let receipt = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 0x8A);
-    let stored = persistence::StoredDaReceipt {
-        version: persistence::STORED_RECEIPT_VERSION,
-        sequence: 1,
-        receipt: receipt.clone(),
-    };
-    let bytes = to_bytes(&stored).expect("encode receipt");
-    let mut filename_receipt = receipt;
-    filename_receipt.storage_ticket = StorageTicketId::new([0x99; 32]);
-    let mismatched_path = temp_dir.path().join(receipt_spool_file_name(
-        &filename_receipt,
-        1,
-        receipt_fingerprint_bytes(&filename_receipt),
-    ));
-    fs::write(&mismatched_path, bytes).expect("write mismatched receipt");
-
-    let err = match DaReceiptLog::open(
-        temp_dir.path().to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    ) {
-        Ok(_) => panic!("filename/body ticket mismatch must reject receipt-log recovery"),
-        Err(err) => err,
-    };
-
-    assert!(
-        format!("{err:?}").contains("failed to load durable DA receipt"),
-        "unexpected receipt-log recovery error: {err:?}"
-    );
-    assert!(cursor_store.highest_sequences().is_empty());
-}
-
-#[test]
-fn da_receipt_log_rejects_replay_cursor_seed_failures_on_open() {
-    let receipt_dir = tempdir().expect("receipt dir");
-    let lane_epoch = LaneEpoch::new(LaneId::new(6), 15);
-    let signer = checked_random_keypair();
-    let receipt = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 0x8B);
-    persistence::persist_da_receipt(receipt_dir.path(), &receipt, 1, &test_fingerprint(0x8B))
-        .expect("persist receipt")
-        .expect("receipt path");
-
-    let cursor_store = Arc::new(ReplayCursorStore::in_memory_with_max_lane_epochs(
-        NonZeroUsize::new(1).unwrap(),
-    ));
-    let retained = LaneEpoch::new(LaneId::new(7), 15);
-    cursor_store
-        .record(retained, 9)
-        .expect("seed the sole bounded replay cursor");
-
-    let err = match DaReceiptLog::open(
-        receipt_dir.path().to_path_buf(),
-        Arc::clone(&cursor_store),
-        signer.public_key().clone(),
-    ) {
-        Ok(_) => panic!("cursor seed failures must reject receipt-log recovery"),
-        Err(err) => err,
-    };
-
-    assert!(
-        format!("{err:?}").contains("failed to seed receipt cursor from disk"),
-        "unexpected cursor seed error: {err:?}"
-    );
-    assert!(
-        cursor_store.highest_sequences() == vec![(retained, 9)],
-        "failed cursor seeding must not mutate bounded cursor memory"
-    );
+        match case {
+            Case::CorruptEntry => {}
+            Case::CursorSeedFailure => assert!(
+                cursor_store.highest_sequences() == vec![(retained, 9)],
+                "failed cursor seeding must not mutate bounded cursor memory"
+            ),
+            _ => assert!(
+                cursor_store.highest_sequences().is_empty(),
+                "{label}: rejected receipt log must not seed replay cursors"
+            ),
+        }
+    }
 }
 
 #[test]
@@ -7126,222 +6305,171 @@ fn replay_cursor_store_rejects_existing_temp_without_truncating() {
 
 #[cfg(unix)]
 #[test]
-fn replay_cursor_store_open_rejects_dir_symlink() {
+fn replay_cursor_store_rejects_root_symlink_operations() {
     use std::os::unix::fs::symlink;
 
-    let temp = tempdir().expect("tempdir");
-    let target = temp.path().join("cursor-root-target");
-    fs::create_dir(&target).expect("create cursor target directory");
-    let lane_epoch = LaneEpoch::new(LaneId::new(2), 9);
-    fs::write(
-        replay_cursor_main_path(&target),
-        replay_cursor_snapshot_bytes(&[(lane_epoch, 42)]),
-    )
-    .expect("write target cursor snapshot");
-    let link = temp.path().join("cursor-root-link");
-    symlink(&target, &link).expect("create cursor root symlink");
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Operation {
+        Open,
+        Empty,
+        Record,
+    }
 
-    let err = match ReplayCursorStore::open(link.clone()) {
-        Ok(_) => panic!("symlinked replay cursor root must reject open"),
-        Err(err) => err,
-    };
+    let labels = [
+        "replay_cursor_store_open_rejects_dir_symlink",
+        "replay_cursor_store_empty_rejects_dir_symlink",
+        "replay_cursor_store_record_rejects_dir_symlink_replacement",
+    ];
+    for (label, operation) in
+        labels
+            .into_iter()
+            .zip([Operation::Open, Operation::Empty, Operation::Record])
+    {
+        let temp = tempdir().expect("tempdir");
+        let root_name = match operation {
+            Operation::Open => "cursor-root-link",
+            Operation::Empty => "cursor-empty-link",
+            Operation::Record => "cursor-root",
+        };
+        let target_name = match operation {
+            Operation::Empty => "cursor-empty-target",
+            Operation::Open | Operation::Record => "cursor-root-target",
+        };
+        let root = temp.path().join(root_name);
+        let store = if operation == Operation::Record {
+            fs::create_dir(&root).expect("create cursor root");
+            let store = ReplayCursorStore::open(root.clone()).expect("open store");
+            fs::remove_file(replay_cursor_journal_path(&root))
+                .expect("remove open cursor journal path");
+            fs::remove_dir(&root).expect("remove cursor root");
+            Some(store)
+        } else {
+            None
+        };
+        let target = temp.path().join(target_name);
+        fs::create_dir(&target).expect("create cursor target directory");
+        if operation == Operation::Open {
+            let lane_epoch = LaneEpoch::new(LaneId::new(2), 9);
+            fs::write(
+                replay_cursor_main_path(&target),
+                replay_cursor_snapshot_bytes(&[(lane_epoch, 42)]),
+            )
+            .expect("write target cursor snapshot");
+        }
+        symlink(&target, &root).expect("create cursor root symlink");
 
-    assert!(
-        format!("{err:?}").contains("DA replay directory"),
-        "unexpected cursor root symlink error: {err:?}"
-    );
-    assert!(
-        fs::symlink_metadata(&link)
-            .expect("inspect cursor root symlink")
-            .file_type()
-            .is_symlink(),
-        "failed open should leave cursor root symlink visible"
-    );
-    assert!(
-        replay_cursor_main_path(&target).exists(),
-        "cursor root symlink target should remain for operator repair"
-    );
+        let err = match operation {
+            Operation::Open => ReplayCursorStore::open(root.clone()).map(|_| ()),
+            Operation::Empty => ReplayCursorStore::empty(root.clone()).map(|_| ()),
+            Operation::Record => store
+                .as_ref()
+                .expect("record case store")
+                .record(LaneEpoch::new(LaneId::new(2), 9), 42),
+        }
+        .unwrap_err();
+        let expected_error = match operation {
+            Operation::Open | Operation::Empty => "DA replay directory",
+            Operation::Record => "DA replay journal directory",
+        };
+        assert!(
+            format!("{err:?}").contains(expected_error),
+            "{label}: unexpected cursor root symlink error: {err:?}"
+        );
+        assert!(
+            fs::symlink_metadata(&root)
+                .expect("inspect cursor root symlink")
+                .file_type()
+                .is_symlink(),
+            "{label}: failed operation should leave cursor root symlink visible"
+        );
+
+        match operation {
+            Operation::Open => assert!(
+                replay_cursor_main_path(&target).exists(),
+                "cursor root symlink target should remain for operator repair"
+            ),
+            Operation::Empty => {}
+            Operation::Record => {
+                assert_replay_cursor_sequences(store.as_ref().expect("record case store"), &[]);
+                assert!(!replay_cursor_main_path(&target).exists());
+                assert!(
+                    !persistence::replay_cursor_temp_path(&replay_cursor_main_path(&target))
+                        .exists()
+                );
+                assert!(!replay_cursor_journal_path(&target).exists());
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
 #[test]
-fn replay_cursor_store_empty_rejects_dir_symlink() {
+fn replay_cursor_store_open_rejects_symlink_paths() {
     use std::os::unix::fs::symlink;
 
-    let temp = tempdir().expect("tempdir");
-    let target = temp.path().join("cursor-empty-target");
-    fs::create_dir(&target).expect("create cursor target directory");
-    let link = temp.path().join("cursor-empty-link");
-    symlink(&target, &link).expect("create cursor root symlink");
+    #[derive(Clone, Copy)]
+    enum PathKind {
+        Main,
+        Journal,
+        Temp,
+    }
 
-    let err = match ReplayCursorStore::empty(link.clone()) {
-        Ok(_) => panic!("symlinked replay cursor root must reject empty store creation"),
-        Err(err) => err,
-    };
+    let labels = [
+        "replay_cursor_store_open_rejects_main_snapshot_symlink",
+        "replay_cursor_store_open_rejects_journal_symlink",
+        "replay_cursor_store_open_rejects_temp_snapshot_symlink",
+    ];
+    for (label, kind) in labels
+        .into_iter()
+        .zip([PathKind::Main, PathKind::Journal, PathKind::Temp])
+    {
+        let temp = tempdir().expect("tempdir");
+        let main_path = replay_cursor_main_path(temp.path());
+        let (link_path, target_path) = match kind {
+            PathKind::Main => (main_path, temp.path().join("cursor-symlink-target.json")),
+            PathKind::Journal => (
+                replay_cursor_journal_path(temp.path()),
+                temp.path().join("cursor-journal-symlink-target"),
+            ),
+            PathKind::Temp => (
+                persistence::replay_cursor_temp_path(&main_path),
+                temp.path().join("cursor-temp-symlink-target.json"),
+            ),
+        };
+        if matches!(kind, PathKind::Journal) {
+            fs::write(&target_path, []).expect("write journal symlink target");
+        } else {
+            let lane_epoch = LaneEpoch::new(LaneId::new(2), 9);
+            fs::write(
+                &target_path,
+                replay_cursor_snapshot_bytes(&[(lane_epoch, 42)]),
+            )
+            .expect("write cursor symlink target");
+        }
+        symlink(&target_path, &link_path).expect("create cursor symlink");
 
-    assert!(
-        format!("{err:?}").contains("DA replay directory"),
-        "unexpected cursor root symlink error: {err:?}"
-    );
-    assert!(
-        fs::symlink_metadata(&link)
-            .expect("inspect cursor root symlink")
-            .file_type()
-            .is_symlink(),
-        "failed empty store creation should leave cursor root symlink visible"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn replay_cursor_store_record_rejects_dir_symlink_replacement() {
-    use std::os::unix::fs::symlink;
-
-    let temp = tempdir().expect("tempdir");
-    let path = temp.path().join("cursor-root");
-    fs::create_dir(&path).expect("create cursor root");
-    let store = ReplayCursorStore::open(path.clone()).expect("open store");
-    fs::remove_file(replay_cursor_journal_path(&path)).expect("remove open cursor journal path");
-    fs::remove_dir(&path).expect("remove cursor root");
-    let target = temp.path().join("cursor-root-target");
-    fs::create_dir(&target).expect("create cursor target directory");
-    symlink(&target, &path).expect("replace cursor root with symlink");
-    let lane_epoch = LaneEpoch::new(LaneId::new(2), 9);
-
-    let err = store
-        .record(lane_epoch, 42)
-        .expect_err("symlinked replay cursor root replacement must reject persistence");
-
-    assert!(
-        format!("{err:?}").contains("DA replay snapshot directory"),
-        "unexpected cursor root replacement error: {err:?}"
-    );
-    assert_replay_cursor_sequences(&store, &[]);
-    assert!(
-        fs::symlink_metadata(&path)
-            .expect("inspect replacement root symlink")
-            .file_type()
-            .is_symlink(),
-        "failed record should leave replacement cursor root symlink visible"
-    );
-    assert!(
-        !replay_cursor_main_path(&target).exists(),
-        "cursor root symlink target must not receive the main snapshot"
-    );
-    assert!(
-        !persistence::replay_cursor_temp_path(&replay_cursor_main_path(&target)).exists(),
-        "cursor root symlink target must not receive the temp snapshot"
-    );
-    assert!(
-        !replay_cursor_journal_path(&target).exists(),
-        "cursor root symlink target must not receive a journal entry"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn replay_cursor_store_open_rejects_main_snapshot_symlink() {
-    use std::os::unix::fs::symlink;
-
-    let temp = tempdir().expect("tempdir");
-    let main_path = replay_cursor_main_path(temp.path());
-    let target_path = temp.path().join("cursor-symlink-target.json");
-    let lane_epoch = LaneEpoch::new(LaneId::new(2), 9);
-    fs::write(
-        &target_path,
-        replay_cursor_snapshot_bytes(&[(lane_epoch, 42)]),
-    )
-    .expect("write cursor symlink target");
-    symlink(&target_path, &main_path).expect("create cursor snapshot symlink");
-
-    let err = match ReplayCursorStore::open(temp.path().to_path_buf()) {
-        Ok(_) => panic!("symlinked main replay cursor snapshot must reject open"),
-        Err(err) => err,
-    };
-
-    assert!(
-        format!("{err:?}").contains("not a regular file"),
-        "unexpected cursor symlink error: {err:?}"
-    );
-    assert!(
-        fs::symlink_metadata(&main_path)
-            .expect("inspect cursor symlink")
-            .file_type()
-            .is_symlink(),
-        "failed open should leave main cursor symlink visible"
-    );
-    assert!(
-        target_path.exists(),
-        "cursor symlink target should remain for operator repair"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn replay_cursor_store_open_rejects_journal_symlink() {
-    use std::os::unix::fs::symlink;
-
-    let temp = tempdir().expect("tempdir");
-    let journal_path = replay_cursor_journal_path(temp.path());
-    let target_path = temp.path().join("cursor-journal-symlink-target");
-    fs::write(&target_path, []).expect("write journal symlink target");
-    symlink(&target_path, &journal_path).expect("create cursor journal symlink");
-
-    let err = match ReplayCursorStore::open(temp.path().to_path_buf()) {
-        Ok(_) => panic!("symlinked replay cursor journal must reject open"),
-        Err(err) => err,
-    };
-
-    assert!(
-        format!("{err:?}").contains("not a regular file"),
-        "unexpected cursor journal symlink error: {err:?}"
-    );
-    assert!(
-        fs::symlink_metadata(&journal_path)
-            .expect("inspect cursor journal symlink")
-            .file_type()
-            .is_symlink(),
-        "failed open should leave cursor journal symlink visible"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn replay_cursor_store_open_rejects_temp_snapshot_symlink() {
-    use std::os::unix::fs::symlink;
-
-    let temp = tempdir().expect("tempdir");
-    let main_path = replay_cursor_main_path(temp.path());
-    let tmp_path = persistence::replay_cursor_temp_path(&main_path);
-    let target_path = temp.path().join("cursor-temp-symlink-target.json");
-    let lane_epoch = LaneEpoch::new(LaneId::new(2), 9);
-    fs::write(
-        &target_path,
-        replay_cursor_snapshot_bytes(&[(lane_epoch, 42)]),
-    )
-    .expect("write cursor temp symlink target");
-    symlink(&target_path, &tmp_path).expect("create cursor temp snapshot symlink");
-
-    let err = match ReplayCursorStore::open(temp.path().to_path_buf()) {
-        Ok(_) => panic!("symlinked temp replay cursor snapshot must reject open"),
-        Err(err) => err,
-    };
-
-    assert!(
-        format!("{err:?}").contains("not a regular file"),
-        "unexpected cursor temp symlink error: {err:?}"
-    );
-    assert!(
-        fs::symlink_metadata(&tmp_path)
-            .expect("inspect cursor temp symlink")
-            .file_type()
-            .is_symlink(),
-        "failed open should leave temp cursor symlink visible"
-    );
-    assert!(
-        target_path.exists(),
-        "cursor temp symlink target should remain for operator repair"
-    );
+        let err = match ReplayCursorStore::open(temp.path().to_path_buf()) {
+            Ok(_) => panic!("{label}"),
+            Err(err) => err,
+        };
+        assert!(
+            format!("{err:?}").contains("not a regular file"),
+            "{label}: unexpected cursor symlink error: {err:?}"
+        );
+        assert!(
+            fs::symlink_metadata(&link_path)
+                .expect("inspect cursor symlink")
+                .file_type()
+                .is_symlink(),
+            "{label}: failed open should leave cursor symlink visible"
+        );
+        if !matches!(kind, PathKind::Journal) {
+            assert!(
+                target_path.exists(),
+                "{label}: cursor symlink target should remain for operator repair"
+            );
+        }
+    }
 }
 
 fn replay_cursor_main_path(dir: &Path) -> PathBuf {
@@ -7458,254 +6586,207 @@ fn replay_cursor_store_persists_canonical_snapshot_order() {
     );
 }
 
-#[test]
-fn replay_cursor_store_open_promotes_temp_snapshot() {
-    let temp = tempdir().expect("tempdir");
-    let main_path = replay_cursor_main_path(temp.path());
-    let tmp_path = persistence::replay_cursor_temp_path(&main_path);
-    let lane_epoch = LaneEpoch::new(LaneId::new(2), 9);
-    fs::write(&tmp_path, replay_cursor_snapshot_bytes(&[(lane_epoch, 42)]))
-        .expect("write temp snapshot");
-
-    let store = ReplayCursorStore::open(temp.path().to_path_buf()).expect("open store");
-
-    assert!(main_path.exists(), "temp snapshot should be promoted");
-    assert!(
-        !tmp_path.exists(),
-        "promoted temp snapshot should be removed"
-    );
-    assert_replay_cursor_sequences(&store, &[(lane_epoch, 42)]);
+#[derive(Clone, Copy)]
+enum ReplayCursorSnapshotFixture {
+    Absent,
+    Snapshot(&'static [(u32, u64, u64)]),
+    Corrupt,
+    Directory,
+    Duplicate(&'static [(u32, u64, u64)]),
+    Version(&'static [(u32, u64, u64)], i32),
 }
 
-#[test]
-fn replay_cursor_store_open_promotes_newer_temp_snapshot() {
-    let temp = tempdir().expect("tempdir");
-    let main_path = replay_cursor_main_path(temp.path());
-    let tmp_path = persistence::replay_cursor_temp_path(&main_path);
-    let lane_epoch = LaneEpoch::new(LaneId::new(2), 9);
-    fs::write(
-        &main_path,
-        replay_cursor_snapshot_bytes(&[(lane_epoch, 41)]),
-    )
-    .expect("write main snapshot");
-    fs::write(&tmp_path, replay_cursor_snapshot_bytes(&[(lane_epoch, 42)]))
-        .expect("write temp snapshot");
-
-    let store = ReplayCursorStore::open(temp.path().to_path_buf()).expect("open store");
-
-    assert!(main_path.exists(), "newer temp should be promoted");
-    assert!(!tmp_path.exists(), "newer temp should be consumed");
-    assert_replay_cursor_sequences(&store, &[(lane_epoch, 42)]);
+#[derive(Clone, Copy)]
+enum ReplayCursorSnapshotOutcome {
+    Opened(&'static [(u32, u64, u64)]),
+    Rejected(&'static str),
 }
 
-#[test]
-fn replay_cursor_store_open_removes_corrupt_temp_snapshot() {
-    let temp = tempdir().expect("tempdir");
-    let main_path = replay_cursor_main_path(temp.path());
-    let tmp_path = persistence::replay_cursor_temp_path(&main_path);
-    let lane_epoch = LaneEpoch::new(LaneId::new(2), 9);
-    fs::write(
-        &main_path,
-        replay_cursor_snapshot_bytes(&[(lane_epoch, 42)]),
-    )
-    .expect("write main snapshot");
-    fs::write(&tmp_path, b"corrupt").expect("write corrupt temp snapshot");
-
-    let store = ReplayCursorStore::open(temp.path().to_path_buf()).expect("open store");
-
-    assert!(
-        !tmp_path.exists(),
-        "corrupt temp snapshot should be removed"
-    );
-    assert_replay_cursor_sequences(&store, &[(lane_epoch, 42)]);
+fn replay_cursor_case_entries(entries: &[(u32, u64, u64)]) -> Vec<(LaneEpoch, u64)> {
+    entries
+        .iter()
+        .map(|&(lane, epoch, sequence)| (LaneEpoch::new(LaneId::new(lane), epoch), sequence))
+        .collect()
 }
 
-#[test]
-fn replay_cursor_store_open_rejects_unremovable_corrupt_temp_snapshot() {
-    let temp = tempdir().expect("tempdir");
-    let main_path = replay_cursor_main_path(temp.path());
-    let tmp_path = persistence::replay_cursor_temp_path(&main_path);
-    let lane_epoch = LaneEpoch::new(LaneId::new(2), 9);
-    fs::write(
-        &main_path,
-        replay_cursor_snapshot_bytes(&[(lane_epoch, 42)]),
-    )
-    .expect("write main snapshot");
-    fs::create_dir(&tmp_path).expect("block corrupt temp snapshot cleanup");
-
-    let err = match ReplayCursorStore::open(temp.path().to_path_buf()) {
-        Ok(_) => panic!("unremovable corrupt temp snapshot should reject recovery"),
-        Err(err) => err,
+fn write_replay_cursor_snapshot_fixture(path: &Path, fixture: ReplayCursorSnapshotFixture) {
+    let bytes = match fixture {
+        ReplayCursorSnapshotFixture::Absent => return,
+        ReplayCursorSnapshotFixture::Snapshot(entries) => {
+            replay_cursor_snapshot_bytes(&replay_cursor_case_entries(entries))
+        }
+        ReplayCursorSnapshotFixture::Corrupt => b"corrupt".to_vec(),
+        ReplayCursorSnapshotFixture::Directory => {
+            fs::create_dir(path).expect("create snapshot directory");
+            return;
+        }
+        ReplayCursorSnapshotFixture::Duplicate(entries) => {
+            replay_cursor_snapshot_bytes_with_duplicate_entry(&replay_cursor_case_entries(entries))
+        }
+        ReplayCursorSnapshotFixture::Version(entries, version) => {
+            replay_cursor_snapshot_bytes_with_version(&replay_cursor_case_entries(entries), version)
+        }
     };
-
-    assert!(
-        format!("{err:?}").contains("failed to remove DA replay cursor temp snapshot"),
-        "unexpected error: {err:?}"
-    );
-    assert!(
-        tmp_path.exists(),
-        "failed cleanup should leave temp path visible for operator repair"
-    );
+    fs::write(path, bytes).expect("write snapshot fixture");
 }
 
 #[test]
-fn replay_cursor_store_open_rejects_orphan_corrupt_temp_snapshot() {
-    let temp = tempdir().expect("tempdir");
-    let main_path = replay_cursor_main_path(temp.path());
-    let tmp_path = persistence::replay_cursor_temp_path(&main_path);
-    fs::write(&tmp_path, b"corrupt").expect("write corrupt temp snapshot");
+fn replay_cursor_store_snapshot_open_cases() {
+    use ReplayCursorSnapshotFixture::{Absent, Corrupt, Directory, Duplicate, Snapshot, Version};
+    use ReplayCursorSnapshotOutcome::{Opened, Rejected};
 
-    let err = match ReplayCursorStore::open(temp.path().to_path_buf()) {
-        Ok(_) => panic!("orphan corrupt temp snapshot should be rejected"),
-        Err(err) => err,
-    };
+    let one_41 = &[(2, 9, 41)];
+    let one_42 = &[(2, 9, 42)];
+    let two_ascending = &[(2, 9, 41), (2, 10, 42)];
+    let main_conflict = &[(2, 9, 41), (3, 9, 50)];
+    let temp_conflict = &[(2, 9, 42), (3, 9, 49)];
+    let labels = [
+        "replay_cursor_store_open_promotes_temp_snapshot",
+        "replay_cursor_store_open_promotes_newer_temp_snapshot",
+        "replay_cursor_store_open_removes_corrupt_temp_snapshot",
+        "replay_cursor_store_open_rejects_unremovable_corrupt_temp_snapshot",
+        "replay_cursor_store_open_rejects_orphan_corrupt_temp_snapshot",
+        "replay_cursor_store_open_rejects_duplicate_main_snapshot",
+        "replay_cursor_store_open_rejects_snapshot_over_global_capacity",
+        "replay_cursor_store_open_recovers_temp_when_main_version_unsupported",
+        "replay_cursor_store_open_rejects_unpromotable_temp_snapshot",
+        "replay_cursor_store_open_discards_conflicting_temp_snapshot",
+    ];
+    let cases = [
+        (
+            Absent,
+            Snapshot(one_42),
+            None,
+            Opened(one_42),
+            Some(true),
+            Some(false),
+        ),
+        (
+            Snapshot(one_41),
+            Snapshot(one_42),
+            None,
+            Opened(one_42),
+            Some(true),
+            Some(false),
+        ),
+        (
+            Snapshot(one_42),
+            Corrupt,
+            None,
+            Opened(one_42),
+            None,
+            Some(false),
+        ),
+        (
+            Snapshot(one_42),
+            Directory,
+            None,
+            Rejected("failed to remove DA replay cursor temp snapshot"),
+            None,
+            Some(true),
+        ),
+        (
+            Absent,
+            Corrupt,
+            None,
+            Rejected("failed to decode DA replay snapshot"),
+            Some(false),
+            Some(true),
+        ),
+        (
+            Duplicate(one_42),
+            Absent,
+            None,
+            Rejected("duplicate DA replay cursor entry"),
+            None,
+            None,
+        ),
+        (
+            Snapshot(two_ascending),
+            Absent,
+            Some(1),
+            Rejected("exceeding configured maximum 1"),
+            None,
+            None,
+        ),
+        (
+            Version(one_41, 2),
+            Snapshot(one_42),
+            None,
+            Opened(one_42),
+            Some(true),
+            Some(false),
+        ),
+        (
+            Directory,
+            Snapshot(one_42),
+            None,
+            Rejected("failed to promote DA replay cursor temp snapshot"),
+            None,
+            None,
+        ),
+        (
+            Snapshot(main_conflict),
+            Snapshot(temp_conflict),
+            None,
+            Opened(main_conflict),
+            None,
+            Some(false),
+        ),
+    ];
 
-    assert!(
-        format!("{err:?}").contains("failed to decode DA replay snapshot"),
-        "unexpected error: {err:?}"
-    );
-    assert!(
-        tmp_path.exists(),
-        "orphan corrupt temp snapshot should remain for operator inspection"
-    );
-    assert!(
-        !main_path.exists(),
-        "corrupt temp snapshot must not be promoted into the main cursor path"
-    );
-}
+    for (label, (main, temp_snapshot, max_lane_epochs, outcome, main_exists, temp_exists)) in
+        labels.into_iter().zip(cases)
+    {
+        let temp = tempdir().expect("tempdir");
+        let main_path = replay_cursor_main_path(temp.path());
+        let tmp_path = persistence::replay_cursor_temp_path(&main_path);
+        write_replay_cursor_snapshot_fixture(&main_path, main);
+        write_replay_cursor_snapshot_fixture(&tmp_path, temp_snapshot);
+        let result = max_lane_epochs.map_or_else(
+            || ReplayCursorStore::open(temp.path().to_path_buf()),
+            |max| {
+                ReplayCursorStore::open_with_max_lane_epochs(
+                    temp.path().to_path_buf(),
+                    NonZeroUsize::new(max).unwrap(),
+                )
+            },
+        );
 
-#[test]
-fn replay_cursor_store_open_rejects_duplicate_main_snapshot() {
-    let temp = tempdir().expect("tempdir");
-    let main_path = replay_cursor_main_path(temp.path());
-    let lane_epoch = LaneEpoch::new(LaneId::new(2), 9);
-    fs::write(
-        &main_path,
-        replay_cursor_snapshot_bytes_with_duplicate_entry(&[(lane_epoch, 42)]),
-    )
-    .expect("write duplicate main snapshot");
-
-    let err = match ReplayCursorStore::open(temp.path().to_path_buf()) {
-        Ok(_) => panic!("duplicate main snapshot should be rejected"),
-        Err(err) => err,
-    };
-    assert!(
-        format!("{err:?}").contains("duplicate DA replay cursor entry"),
-        "unexpected error: {err:?}"
-    );
-}
-
-#[test]
-fn replay_cursor_store_open_rejects_snapshot_over_global_capacity() {
-    let temp = tempdir().expect("tempdir");
-    let main_path = replay_cursor_main_path(temp.path());
-    let first = LaneEpoch::new(LaneId::new(2), 9);
-    let second = LaneEpoch::new(LaneId::new(2), 10);
-    fs::write(
-        &main_path,
-        replay_cursor_snapshot_bytes(&[(first, 41), (second, 42)]),
-    )
-    .expect("write over-capacity snapshot");
-
-    let err = match ReplayCursorStore::open_with_max_lane_epochs(
-        temp.path().to_path_buf(),
-        NonZeroUsize::new(1).unwrap(),
-    ) {
-        Ok(_) => panic!("over-capacity replay cursor snapshot must fail closed"),
-        Err(err) => err,
-    };
-    assert!(
-        format!("{err:?}").contains("exceeding configured maximum 1"),
-        "unexpected over-capacity snapshot error: {err:?}"
-    );
-}
-
-#[test]
-fn replay_cursor_store_open_recovers_temp_when_main_version_unsupported() {
-    let temp = tempdir().expect("tempdir");
-    let main_path = replay_cursor_main_path(temp.path());
-    let tmp_path = persistence::replay_cursor_temp_path(&main_path);
-    let lane_epoch = LaneEpoch::new(LaneId::new(2), 9);
-    fs::write(
-        &main_path,
-        replay_cursor_snapshot_bytes_with_version(&[(lane_epoch, 41)], 2),
-    )
-    .expect("write unsupported main snapshot");
-    fs::write(&tmp_path, replay_cursor_snapshot_bytes(&[(lane_epoch, 42)]))
-        .expect("write recoverable temp snapshot");
-
-    let store = ReplayCursorStore::open(temp.path().to_path_buf()).expect("recover from temp");
-
-    assert!(main_path.exists(), "valid temp should be promoted");
-    assert!(!tmp_path.exists(), "promoted temp should be consumed");
-    assert_replay_cursor_sequences(&store, &[(lane_epoch, 42)]);
-}
-
-#[test]
-fn replay_cursor_store_open_rejects_unpromotable_temp_snapshot() {
-    let temp = tempdir().expect("tempdir");
-    let main_path = replay_cursor_main_path(temp.path());
-    let tmp_path = persistence::replay_cursor_temp_path(&main_path);
-    let lane_epoch = LaneEpoch::new(LaneId::new(2), 9);
-    fs::create_dir(&main_path).expect("block main snapshot path");
-    fs::write(&tmp_path, replay_cursor_snapshot_bytes(&[(lane_epoch, 42)]))
-        .expect("write temp snapshot");
-
-    let err = match ReplayCursorStore::open(temp.path().to_path_buf()) {
-        Ok(_) => panic!("unpromotable temp snapshot should be rejected"),
-        Err(err) => err,
-    };
-    assert!(
-        format!("{err:?}").contains("failed to promote DA replay cursor temp snapshot"),
-        "unexpected error: {err:?}"
-    );
-}
-
-#[test]
-fn replay_cursor_store_open_discards_conflicting_temp_snapshot() {
-    let temp = tempdir().expect("tempdir");
-    let main_path = replay_cursor_main_path(temp.path());
-    let tmp_path = persistence::replay_cursor_temp_path(&main_path);
-    let lane_a = LaneEpoch::new(LaneId::new(2), 9);
-    let lane_b = LaneEpoch::new(LaneId::new(3), 9);
-    fs::write(
-        &main_path,
-        replay_cursor_snapshot_bytes(&[(lane_a, 41), (lane_b, 50)]),
-    )
-    .expect("write main snapshot");
-    fs::write(
-        &tmp_path,
-        replay_cursor_snapshot_bytes(&[(lane_a, 42), (lane_b, 49)]),
-    )
-    .expect("write conflicting temp snapshot");
-
-    let store = ReplayCursorStore::open(temp.path().to_path_buf()).expect("open store");
-
-    assert!(
-        !tmp_path.exists(),
-        "conflicting temp snapshot should be removed"
-    );
-    assert_replay_cursor_sequences(&store, &[(lane_a, 41), (lane_b, 50)]);
+        match outcome {
+            Opened(expected) => {
+                let store = result.unwrap_or_else(|err| panic!("{label}: {err:?}"));
+                assert_replay_cursor_sequences(&store, &replay_cursor_case_entries(expected));
+            }
+            Rejected(expected_error) => {
+                let err = match result {
+                    Ok(_) => panic!("{label}"),
+                    Err(err) => err,
+                };
+                assert!(
+                    format!("{err:?}").contains(expected_error),
+                    "{label}: unexpected replay cursor open error: {err:?}"
+                );
+            }
+        }
+        if let Some(expected) = main_exists {
+            assert_eq!(main_path.exists(), expected, "{label}: main snapshot state");
+        }
+        if let Some(expected) = temp_exists {
+            assert_eq!(tmp_path.exists(), expected, "{label}: temp snapshot state");
+        }
+    }
 }
 
 #[test]
 fn resolve_manifest_emits_parity_chunks() {
-    let request = sample_request();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
-    let rent_policy = DaRentPolicyV1::default();
-    let artifacts = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_000_111,
-        &rent_policy,
-    )
-    .expect("resolve manifest with parity");
+    let ResolvedManifestFixture {
+        request,
+        canonical,
+        chunk_store,
+        manifest: artifacts,
+        ..
+    } = resolved_manifest_fixture(1_701_000_111);
 
     let expected = build_chunk_commitments(&request, &chunk_store, canonical.as_slice())
         .expect("expected chunk commitments");
@@ -7740,24 +6821,14 @@ fn resolve_manifest_emits_parity_chunks() {
 
 #[test]
 fn resolve_manifest_rejects_malformed_request_manifest_without_panicking() {
-    let mut request = sample_request();
-    let canonical = normalize_payload(&request)
-        .expect("normalize payload")
-        .into_vec();
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
+    let ResolvedManifestFixture {
+        mut request,
+        canonical,
+        chunk_store,
+        metadata,
+        manifest: valid,
+    } = resolved_manifest_fixture(1_701_000_112);
     let rent_policy = DaRentPolicyV1::default();
-    let valid = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_000_112,
-        &rent_policy,
-    )
-    .expect("resolve valid manifest");
     let mut malformed = to_bytes(&valid.manifest).expect("encode valid manifest");
     malformed.truncate(malformed.len().saturating_sub(1));
     request.norito_manifest = Some(malformed);
@@ -7788,10 +6859,6 @@ fn resolve_manifest_rejects_malformed_request_manifest_without_panicking() {
 #[test]
 fn resolve_manifest_uses_provided_rent_policy() {
     let request = sample_request();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
     let rent_policy = DaRentPolicyV1::from_components(
         "0.75".parse().expect("canonical XOR rate"),
         1_500,
@@ -7799,11 +6866,8 @@ fn resolve_manifest_uses_provided_rent_policy() {
         125,
         "0.002".parse().expect("canonical XOR egress credit"),
     );
-    let artifacts = resolve_manifest(
+    let artifacts = resolve_test_manifest(
         &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
         &request.retention_policy,
         1_701_001_000,
         &rent_policy,
@@ -7841,21 +6905,14 @@ fn rent_usage_from_request_rejects_retention_month_overflow() {
 #[test]
 fn resolve_manifest_rejects_retention_month_overflow() {
     let request = sample_request();
-    let canonical = normalize_payload(&request).expect("normalize payload");
-    let chunk_store = build_chunk_store(&request, canonical.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
     let mut retention = request.retention_policy.clone();
     retention.hot_retention_secs = u64::from(u32::MAX)
         .checked_mul(SECS_PER_MONTH)
         .and_then(|secs| secs.checked_add(1))
         .expect("overflow threshold fits into u64");
 
-    let err = resolve_manifest(
+    let err = resolve_test_manifest(
         &request,
-        &chunk_store,
-        canonical.as_slice(),
-        &metadata,
         &retention,
         1_701_001_001,
         &DaRentPolicyV1::default(),
@@ -7873,12 +6930,6 @@ fn resolve_manifest_rejects_retention_month_overflow() {
 #[test]
 fn resolve_manifest_applies_enforced_retention_policy() {
     let request = sample_request();
-    let canonical_bytes = normalize_payload(&request)
-        .expect("normalize payload")
-        .into_vec();
-    let chunk_store = build_chunk_store(&request, canonical_bytes.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
     let enforced = RetentionPolicy {
         hot_retention_secs: 99,
         cold_retention_secs: 199,
@@ -7887,15 +6938,11 @@ fn resolve_manifest_applies_enforced_retention_policy() {
         governance_tag: GovernanceTag::new("da.test"),
     };
 
-    let rent_policy = DaRentPolicyV1::default();
-    let artifacts = resolve_manifest(
+    let artifacts = resolve_test_manifest(
         &request,
-        &chunk_store,
-        canonical_bytes.as_slice(),
-        &metadata,
         &enforced,
         1_701_000_555,
-        &rent_policy,
+        &DaRentPolicyV1::default(),
     )
     .expect("resolve manifest with enforced retention");
 
@@ -7904,24 +6951,14 @@ fn resolve_manifest_applies_enforced_retention_policy() {
 
 #[test]
 fn provided_manifest_must_match_enforced_retention_policy() {
-    let mut request = sample_request();
-    let canonical_bytes = normalize_payload(&request)
-        .expect("normalize payload")
-        .into_vec();
-    let chunk_store = build_chunk_store(&request, canonical_bytes.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
+    let ResolvedManifestFixture {
+        mut request,
+        canonical,
+        chunk_store,
+        metadata,
+        manifest: artifacts,
+    } = resolved_manifest_fixture(1_701_000_600);
     let rent_policy = DaRentPolicyV1::default();
-    let artifacts = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical_bytes.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_000_600,
-        &rent_policy,
-    )
-    .expect("resolve manifest");
     request.norito_manifest = Some(to_bytes(&artifacts.manifest).expect("encode manifest"));
 
     let strict_policy = RetentionPolicy {
@@ -7934,7 +6971,7 @@ fn provided_manifest_must_match_enforced_retention_policy() {
     let err = resolve_manifest(
         &request,
         &chunk_store,
-        canonical_bytes.as_slice(),
+        canonical.as_slice(),
         &metadata,
         &strict_policy,
         1_701_000_601,
@@ -7946,24 +6983,14 @@ fn provided_manifest_must_match_enforced_retention_policy() {
 
 #[test]
 fn provided_manifest_with_wrong_parity_is_rejected() {
-    let mut request = sample_request();
-    let canonical_bytes = normalize_payload(&request)
-        .expect("normalize payload")
-        .into_vec();
-    let chunk_store = build_chunk_store(&request, canonical_bytes.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
+    let ResolvedManifestFixture {
+        mut request,
+        canonical,
+        chunk_store,
+        metadata,
+        manifest: artifacts,
+    } = resolved_manifest_fixture(1_701_000_222);
     let rent_policy = DaRentPolicyV1::default();
-    let artifacts = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical_bytes.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_000_222,
-        &rent_policy,
-    )
-    .expect("resolve manifest");
 
     let mut tampered = artifacts.manifest.clone();
     let first_parity = tampered
@@ -7977,7 +7004,7 @@ fn provided_manifest_with_wrong_parity_is_rejected() {
     let err = match resolve_manifest(
         &request,
         &chunk_store,
-        canonical_bytes.as_slice(),
+        canonical.as_slice(),
         &metadata,
         &request.retention_policy,
         1_701_000_333,
@@ -7991,24 +7018,14 @@ fn provided_manifest_with_wrong_parity_is_rejected() {
 
 #[test]
 fn provided_manifest_with_wrong_ipa_commitment_is_rejected() {
-    let mut request = sample_request();
-    let canonical_bytes = normalize_payload(&request)
-        .expect("normalize payload")
-        .into_vec();
-    let chunk_store = build_chunk_store(&request, canonical_bytes.as_slice());
-    let metadata =
-        encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encryption");
+    let ResolvedManifestFixture {
+        mut request,
+        canonical,
+        chunk_store,
+        metadata,
+        manifest: artifacts,
+    } = resolved_manifest_fixture(1_701_000_920);
     let rent_policy = DaRentPolicyV1::default();
-    let artifacts = resolve_manifest(
-        &request,
-        &chunk_store,
-        canonical_bytes.as_slice(),
-        &metadata,
-        &request.retention_policy,
-        1_701_000_920,
-        &rent_policy,
-    )
-    .expect("resolve manifest");
 
     let mut tampered = artifacts.manifest.clone();
     tampered.ipa_commitment = BlobDigest::new([0xAB; 32]);
@@ -8016,7 +7033,7 @@ fn provided_manifest_with_wrong_ipa_commitment_is_rejected() {
     let err = resolve_manifest(
         &request,
         &chunk_store,
-        canonical_bytes.as_slice(),
+        canonical.as_slice(),
         &metadata,
         &request.retention_policy,
         1_701_000_921,
@@ -8090,21 +7107,29 @@ fn public_metadata_cannot_declare_encryption() {
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
 }
 
-#[test]
-fn governance_metadata_rejects_label_mismatch() {
-    let key = [0x22u8; 32];
-    let encryptor = SymmetricEncryptor::<ChaCha20Poly1305>::new_with_key(&key).expect("encryptor");
+fn encrypted_governance_metadata_fixture(
+    key: &[u8; 32],
+    label: Option<&str>,
+) -> (ExtraMetadata, Vec<u8>) {
+    let encryptor = SymmetricEncryptor::<ChaCha20Poly1305>::new_with_key(key).expect("encryptor");
     let ciphertext = encryptor
         .encrypt_easy(b"gov-notes".as_ref(), b"payload".as_ref())
         .expect("encrypt payload");
     let metadata = ExtraMetadata {
         items: vec![MetadataEntry::with_encryption(
             "gov-notes",
-            ciphertext,
+            ciphertext.clone(),
             MetadataVisibility::GovernanceOnly,
-            MetadataEncryption::chacha20poly1305_with_label(Some("secondary")),
+            MetadataEncryption::chacha20poly1305_with_label(label.map(str::to_owned)),
         )],
     };
+    (metadata, ciphertext)
+}
+
+#[test]
+fn governance_metadata_rejects_label_mismatch() {
+    let key = [0x22u8; 32];
+    let (metadata, _) = encrypted_governance_metadata_fixture(&key, Some("secondary"));
     let err = match encrypt_governance_metadata(&metadata, Some(&key), Some("primary")) {
         Ok(_) => panic!("expected label mismatch to be rejected"),
         Err(err) => err,
@@ -8115,18 +7140,7 @@ fn governance_metadata_rejects_label_mismatch() {
 #[test]
 fn governance_metadata_requires_label_when_expected() {
     let key = [0x33u8; 32];
-    let encryptor = SymmetricEncryptor::<ChaCha20Poly1305>::new_with_key(&key).expect("encryptor");
-    let ciphertext = encryptor
-        .encrypt_easy(b"gov-notes".as_ref(), b"payload".as_ref())
-        .expect("encrypt payload");
-    let metadata = ExtraMetadata {
-        items: vec![MetadataEntry::with_encryption(
-            "gov-notes",
-            ciphertext,
-            MetadataVisibility::GovernanceOnly,
-            MetadataEncryption::chacha20poly1305_with_label(None::<String>),
-        )],
-    };
+    let (metadata, _) = encrypted_governance_metadata_fixture(&key, None);
     let err = match encrypt_governance_metadata(&metadata, Some(&key), Some("primary")) {
         Ok(_) => panic!("expected missing label to be rejected"),
         Err(err) => err,
@@ -8137,18 +7151,7 @@ fn governance_metadata_requires_label_when_expected() {
 #[test]
 fn governance_metadata_accepts_matching_label_ciphertext() {
     let key = [0x44u8; 32];
-    let encryptor = SymmetricEncryptor::<ChaCha20Poly1305>::new_with_key(&key).expect("encryptor");
-    let ciphertext = encryptor
-        .encrypt_easy(b"gov-notes".as_ref(), b"payload".as_ref())
-        .expect("encrypt payload");
-    let metadata = ExtraMetadata {
-        items: vec![MetadataEntry::with_encryption(
-            "gov-notes",
-            ciphertext.clone(),
-            MetadataVisibility::GovernanceOnly,
-            MetadataEncryption::chacha20poly1305_with_label(Some("primary")),
-        )],
-    };
+    let (metadata, ciphertext) = encrypted_governance_metadata_fixture(&key, Some("primary"));
     let processed =
         encrypt_governance_metadata(&metadata, Some(&key), Some("primary")).expect("process");
     let entry = processed
@@ -8163,18 +7166,31 @@ fn governance_metadata_accepts_matching_label_ciphertext() {
     );
 }
 
-#[test]
-fn streaming_chunk_ingest_matches_fixture() {
+fn streaming_chunk_fixture() -> (
+    DaIngestRequest,
+    Vec<u8>,
+    ChunkStore,
+    DirectoryChunkSinkOutput,
+) {
     let (request, canonical_payload) = sample_request_with_payload();
     let chunk_profile = chunk_profile_for_request(request.chunk_size);
     let plan = CarBuildPlan::single_file_with_profile(&canonical_payload, chunk_profile)
         .expect("plan derivation succeeds");
     let mut streaming_store = ChunkStore::with_profile(chunk_profile);
     let chunk_dir = tempdir().expect("chunk dir");
+    let chunk_dir_path = fs::canonicalize(chunk_dir.path())
+        .expect("canonical chunk dir")
+        .join("chunks");
     let mut payload_cursor: &[u8] = canonical_payload.as_slice();
     let stream_output = streaming_store
-        .ingest_plan_stream_to_directory(&plan, &mut payload_cursor, chunk_dir.path())
+        .ingest_plan_stream_to_directory(&plan, &mut payload_cursor, &chunk_dir_path)
         .expect("streaming ingest succeeds");
+    (request, canonical_payload, streaming_store, stream_output)
+}
+
+#[test]
+fn streaming_chunk_ingest_matches_fixture() {
+    let (request, canonical_payload, streaming_store, stream_output) = streaming_chunk_fixture();
     assert_eq!(
         stream_output.total_bytes, request.total_size,
         "persisted byte count should match total_size"
@@ -8276,16 +7292,7 @@ fn regenerate_da_ingest_fixtures() {
         fixtures_dir().display()
     );
 
-    let (request, canonical_payload) = sample_request_with_payload();
-    let chunk_profile = chunk_profile_for_request(request.chunk_size);
-    let plan = CarBuildPlan::single_file_with_profile(&canonical_payload, chunk_profile)
-        .expect("plan derivation succeeds");
-    let mut streaming_store = ChunkStore::with_profile(chunk_profile);
-    let chunk_dir = tempdir().expect("chunk dir");
-    let mut payload_cursor: &[u8] = canonical_payload.as_slice();
-    let stream_output = streaming_store
-        .ingest_plan_stream_to_directory(&plan, &mut payload_cursor, chunk_dir.path())
-        .expect("streaming ingest succeeds");
+    let (request, canonical_payload, streaming_store, stream_output) = streaming_chunk_fixture();
     let metadata =
         encrypt_governance_metadata(&request.metadata, None, None).expect("encrypt metadata");
     let rent_policy = DaRentPolicyV1::default();
@@ -8389,6 +7396,25 @@ fn sample_manifest_context_for(blob_class: BlobClass) -> ManifestFixtureContext 
 }
 const METRIC_ASSERT_EPSILON: f64 = 1e-6;
 
+fn assert_metric_line_value(line: &str, expected: f64) {
+    let actual = parse_metric_value(line);
+    assert!(
+        (actual - expected).abs() < METRIC_ASSERT_EPSILON,
+        "expected metric value {expected}, got {actual}"
+    );
+}
+
+fn sample_da_rent_quote() -> DaRentQuote {
+    DaRentQuote {
+        base_rent: XorQuantity::try_from_micro(1_000_000).expect("valid legacy micro-XOR"),
+        protocol_reserve: XorQuantity::try_from_micro(250_000).expect("valid legacy micro-XOR"),
+        provider_reward: XorQuantity::try_from_micro(750_000).expect("valid legacy micro-XOR"),
+        pdp_bonus: XorQuantity::try_from_micro(50_000).expect("valid legacy micro-XOR"),
+        potr_bonus: XorQuantity::try_from_micro(25_000).expect("valid legacy micro-XOR"),
+        egress_credit_per_gib: XorQuantity::try_from_micro(1_500).expect("valid legacy micro-XOR"),
+    }
+}
+
 #[test]
 fn record_taikai_ingest_metrics_updates_histograms() {
     let (metrics, telemetry) = telemetry_handle_for_tests();
@@ -8409,33 +7435,21 @@ fn record_taikai_ingest_metrics_updates_histograms() {
         "taikai_ingest_segment_latency_ms_sum{cluster=\"cluster-a\"",
     );
     assert!(latency_line.contains(r#"stream="stream-main""#));
-    let latency = parse_metric_value(latency_line);
-    assert!(
-        (latency - 150.0).abs() < METRIC_ASSERT_EPSILON,
-        "expected ingest latency sum to equal 150.0, got {latency}"
-    );
+    assert_metric_line_value(latency_line, 150.0);
 
     let drift_line = find_metric_line(
         &dump,
         "taikai_ingest_live_edge_drift_ms_sum{cluster=\"cluster-a\"",
     );
     assert!(drift_line.contains(r#"stream="stream-main""#));
-    let drift = parse_metric_value(drift_line);
-    assert!(
-        (drift - 37.0).abs() < METRIC_ASSERT_EPSILON,
-        "expected live-edge drift sum to equal 37.0, got {drift}"
-    );
+    assert_metric_line_value(drift_line, 37.0);
 
     let signed_drift_line = find_metric_line(
         &dump,
         "taikai_ingest_live_edge_drift_signed_ms{cluster=\"cluster-a\"",
     );
     assert!(signed_drift_line.contains(r#"stream="stream-main""#));
-    let signed_drift = parse_metric_value(signed_drift_line);
-    assert!(
-        (signed_drift + 37.0).abs() < METRIC_ASSERT_EPSILON,
-        "expected signed live-edge drift gauge to equal -37.0, got {signed_drift}"
-    );
+    assert_metric_line_value(signed_drift_line, -37.0);
 }
 
 #[test]
@@ -8452,11 +7466,7 @@ fn record_taikai_ingest_error_counts_by_status() {
     let error_line = find_metric_line(&dump, "taikai_ingest_errors_total{cluster=\"cluster-a\"");
     assert!(error_line.contains(r#"stream="stream-main""#));
     assert!(error_line.contains(r#"reason="Bad Request""#));
-    let errors = parse_metric_value(error_line);
-    assert!(
-        (errors - 1.0).abs() < METRIC_ASSERT_EPSILON,
-        "expected error counter to equal 1.0, got {errors}"
-    );
+    assert_metric_line_value(error_line, 1.0);
 }
 
 #[test]
@@ -8476,11 +7486,7 @@ fn record_taikai_alias_rotation_event_updates_metrics() {
             && metric_line.contains("stream=\"stage-a\""),
         "metric labels should reflect cluster/event/stream"
     );
-    let value = parse_metric_value(metric_line);
-    assert!(
-        (value - 1.0).abs() < METRIC_ASSERT_EPSILON,
-        "expected alias rotation counter to increment"
-    );
+    assert_metric_line_value(metric_line, 1.0);
 
     let snapshots = metrics.taikai_alias_rotation_status();
     assert_eq!(snapshots.len(), 1);
@@ -8500,20 +7506,7 @@ fn record_taikai_alias_rotation_event_updates_metrics() {
 #[test]
 fn record_da_rent_quote_metrics_accumulates_values() {
     let (metrics, telemetry) = telemetry_handle_for_tests();
-    let quote = DaRentQuote {
-        base_rent: XorQuantity::try_from_micro(1_000_000)
-            .expect("legacy micro-XOR value is representable"),
-        protocol_reserve: XorQuantity::try_from_micro(250_000)
-            .expect("legacy micro-XOR value is representable"),
-        provider_reward: XorQuantity::try_from_micro(750_000)
-            .expect("legacy micro-XOR value is representable"),
-        pdp_bonus: XorQuantity::try_from_micro(50_000)
-            .expect("legacy micro-XOR value is representable"),
-        potr_bonus: XorQuantity::try_from_micro(25_000)
-            .expect("legacy micro-XOR value is representable"),
-        egress_credit_per_gib: XorQuantity::try_from_micro(1_500)
-            .expect("legacy micro-XOR value is representable"),
-    };
+    let quote = sample_da_rent_quote();
 
     record_da_rent_quote_metrics(&telemetry, "cluster-a", StorageClass::Warm, 4, 3, &quote);
 
@@ -8523,11 +7516,7 @@ fn record_da_rent_quote_metrics_accumulates_values() {
         "torii_da_rent_gib_months_total{cluster=\"cluster-a\"",
     );
     assert!(gib_line.contains(r#"storage_class="warm""#));
-    let gib_months = parse_metric_value(gib_line);
-    assert!(
-        (gib_months - 12.0).abs() < METRIC_ASSERT_EPSILON,
-        "expected 12 GiB-months recorded"
-    );
+    assert_metric_line_value(gib_line, 12.0);
 
     for (metric, expected) in [
         ("torii_da_rent_base_micro_total", 1_000_000.0),
@@ -8540,11 +7529,7 @@ fn record_da_rent_quote_metrics_accumulates_values() {
             &dump,
             &format!("{metric}{{cluster=\"cluster-a\",storage_class=\"warm\""),
         );
-        let value = parse_metric_value(line);
-        assert!(
-            (value - expected).abs() < METRIC_ASSERT_EPSILON,
-            "metric {metric} expected {expected}, got {value}"
-        );
+        assert_metric_line_value(line, expected);
     }
 }
 
@@ -8560,20 +7545,7 @@ fn record_da_chunking_metrics_observes_histogram() {
 #[tokio::test]
 async fn da_rent_metrics_exposed_via_metrics_handler_snapshot() {
     let (metrics, telemetry) = telemetry_handle_for_tests_with_profile(TelemetryProfile::Extended);
-    let quote = DaRentQuote {
-        base_rent: XorQuantity::try_from_micro(1_000_000)
-            .expect("legacy micro-XOR value is representable"),
-        protocol_reserve: XorQuantity::try_from_micro(250_000)
-            .expect("legacy micro-XOR value is representable"),
-        provider_reward: XorQuantity::try_from_micro(750_000)
-            .expect("legacy micro-XOR value is representable"),
-        pdp_bonus: XorQuantity::try_from_micro(50_000)
-            .expect("legacy micro-XOR value is representable"),
-        potr_bonus: XorQuantity::try_from_micro(25_000)
-            .expect("legacy micro-XOR value is representable"),
-        egress_credit_per_gib: XorQuantity::try_from_micro(1_500)
-            .expect("legacy micro-XOR value is representable"),
-    };
+    let quote = sample_da_rent_quote();
 
     record_da_rent_quote_metrics(&telemetry, "cluster-a", StorageClass::Warm, 4, 3, &quote);
 
@@ -8713,140 +7685,98 @@ fn record_da_receipt_metrics_tracks_outcomes_and_cursor() {
     assert_eq!(cursor, 5, "cursor gauge should reflect stored sequence");
 }
 
+fn assert_da_spool_rejection_case(
+    label: &str,
+    action: &'static str,
+    output: Result<DaSpoolActionOutput, String>,
+    expected_status: Option<StatusCode>,
+) {
+    let mut batch = DaSpoolBatch::new();
+    batch.push(DaSpoolAction::new(action, move || output));
+    let report = batch.execute_sync();
+    let response = da_spool_rejection_response(&report, ResponseFormat::Json);
+    assert_eq!(
+        response.as_ref().map(|response| response.status()),
+        expected_status,
+        "unexpected rejection response for {label}",
+    );
+}
+
 #[test]
-fn da_spool_rejection_response_allows_committed_receipt_outcomes() {
-    for receipt_outcome in [
+fn da_spool_rejection_response_classifies_all_action_outcomes() {
+    let accepted = [
         ReceiptInsertOutcome::Stored {
             cursor_advanced: true,
         },
         ReceiptInsertOutcome::Duplicate {
             path: PathBuf::from("receipt.norito"),
         },
-    ] {
-        let mut batch = DaSpoolBatch::new();
-        batch.push(DaSpoolAction::new("receipt_log", move || {
-            Ok(DaSpoolActionOutput::ReceiptOutcome(receipt_outcome))
-        }));
-        let report = batch.execute_sync();
-
-        assert!(
-            da_spool_rejection_response(&report, ResponseFormat::Json).is_none(),
-            "accepted receipt outcomes must not be converted into errors"
+    ];
+    for (index, outcome) in accepted.into_iter().enumerate() {
+        assert_da_spool_rejection_case(
+            if index == 0 {
+                "stored receipt"
+            } else {
+                "duplicate receipt"
+            },
+            "receipt_log",
+            Ok(DaSpoolActionOutput::ReceiptOutcome(outcome)),
+            None,
         );
     }
-}
-
-#[test]
-fn da_spool_rejection_response_rejects_stale_receipt_outcome() {
-    let mut batch = DaSpoolBatch::new();
-    batch.push(DaSpoolAction::new("receipt_log", || {
-        Ok(DaSpoolActionOutput::ReceiptOutcome(
+    for (label, outcome) in [
+        (
+            "stale receipt",
             ReceiptInsertOutcome::StaleSequence { highest: 9 },
-        ))
-    }));
-    let report = batch.execute_sync();
-    let response = da_spool_rejection_response(&report, ResponseFormat::Json)
-        .expect("stale receipt must produce a conflict response");
-
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-}
-
-#[test]
-fn da_spool_rejection_response_rejects_sequence_gap_outcome() {
-    let mut batch = DaSpoolBatch::new();
-    batch.push(DaSpoolAction::new("receipt_log", || {
-        Ok(DaSpoolActionOutput::ReceiptOutcome(
+        ),
+        (
+            "sequence gap",
             ReceiptInsertOutcome::SequenceGap {
                 expected_next: 10,
                 observed: 12,
             },
-        ))
-    }));
-    let report = batch.execute_sync();
-    let response = da_spool_rejection_response(&report, ResponseFormat::Json)
-        .expect("sequence gap receipt must produce a conflict response");
-
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-}
-
-#[test]
-fn da_spool_rejection_response_rejects_receipt_conflict_outcome() {
-    let mut batch = DaSpoolBatch::new();
-    batch.push(DaSpoolAction::new("receipt_log", || {
-        Ok(DaSpoolActionOutput::ReceiptOutcome(
+        ),
+        (
+            "receipt conflict",
             ReceiptInsertOutcome::ReceiptConflict {
                 path: PathBuf::from("receipt.norito"),
             },
-        ))
-    }));
-    let report = batch.execute_sync();
-    let response = da_spool_rejection_response(&report, ResponseFormat::Json)
-        .expect("receipt conflict must produce a conflict response");
-
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-}
-
-#[test]
-fn da_spool_rejection_response_rejects_duplicate_fingerprint_conflict_outcome() {
-    let mut batch = DaSpoolBatch::new();
-    batch.push(DaSpoolAction::new("receipt_log", || {
-        Ok(DaSpoolActionOutput::ReceiptOutcome(
+        ),
+        (
+            "duplicate fingerprint conflict",
             ReceiptInsertOutcome::DuplicateFingerprintConflict {
                 path: PathBuf::from("receipt.norito"),
                 expected: test_fingerprint(0xA1),
                 observed: test_fingerprint(0xA2),
             },
-        ))
-    }));
-    let report = batch.execute_sync();
-    let response = da_spool_rejection_response(&report, ResponseFormat::Json)
-        .expect("duplicate fingerprint conflict must produce a conflict response");
-
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-}
-
-#[test]
-fn da_spool_rejection_response_rejects_manifest_conflict_outcome() {
-    let mut batch = DaSpoolBatch::new();
-    batch.push(DaSpoolAction::new("receipt_log", || {
-        Ok(DaSpoolActionOutput::ReceiptOutcome(
+        ),
+        (
+            "manifest conflict",
             ReceiptInsertOutcome::ManifestConflict {
                 expected: BlobDigest::new([1; 32]),
                 observed: BlobDigest::new([2; 32]),
             },
-        ))
-    }));
-    let report = batch.execute_sync();
-    let response = da_spool_rejection_response(&report, ResponseFormat::Json)
-        .expect("manifest conflict must produce a conflict response");
-
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-}
-
-#[test]
-fn da_spool_rejection_response_rejects_missing_receipt_log_outcome() {
-    let mut batch = DaSpoolBatch::new();
-    batch.push(DaSpoolAction::new("manifest", || {
-        Ok(DaSpoolActionOutput::None)
-    }));
-    let report = batch.execute_sync();
-    let response = da_spool_rejection_response(&report, ResponseFormat::Json)
-        .expect("missing receipt log outcome must fail closed");
-
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-}
-
-#[test]
-fn da_spool_rejection_response_rejects_spool_action_errors() {
-    let mut batch = DaSpoolBatch::new();
-    batch.push(DaSpoolAction::new("manifest", || {
-        Err("disk full".to_owned())
-    }));
-    let report = batch.execute_sync();
-    let response = da_spool_rejection_response(&report, ResponseFormat::Json)
-        .expect("spool action errors must fail closed");
-
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        ),
+    ] {
+        assert_da_spool_rejection_case(
+            label,
+            "receipt_log",
+            Ok(DaSpoolActionOutput::ReceiptOutcome(outcome)),
+            Some(StatusCode::CONFLICT),
+        );
+    }
+    assert_da_spool_rejection_case(
+        "missing receipt outcome",
+        "manifest",
+        Ok(DaSpoolActionOutput::None),
+        Some(StatusCode::INTERNAL_SERVER_ERROR),
+    );
+    assert_da_spool_rejection_case(
+        "spool action error",
+        "manifest",
+        Err("disk full".to_owned()),
+        Some(StatusCode::INTERNAL_SERVER_ERROR),
+    );
 }
 
 fn telemetry_handle_for_tests_with_profile(

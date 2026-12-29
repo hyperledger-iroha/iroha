@@ -105,6 +105,24 @@ fn oracle_config() -> OracleConfig {
     }
 }
 
+fn single_voter_oracle_config() -> OracleConfig {
+    let mut config = oracle_config();
+    config.governance.intake_min_votes = nonzero!(1_usize);
+    config.governance.rules_min_votes = nonzero!(1_usize);
+    config.governance.cop_min_votes = OracleChangeThresholds {
+        low: nonzero!(1_usize),
+        medium: nonzero!(1_usize),
+        high: nonzero!(1_usize),
+    };
+    config.governance.technical_min_votes = nonzero!(1_usize);
+    config.governance.policy_jury_min_votes = OracleChangeThresholds {
+        low: nonzero!(1_usize),
+        medium: nonzero!(1_usize),
+        high: nonzero!(1_usize),
+    };
+    config
+}
+
 fn feed_config(feed_id: FeedId, providers: Vec<AccountId>) -> FeedConfig {
     let committee_size = u16::try_from(providers.len()).expect("provider count fits");
     FeedConfig {
@@ -127,6 +145,24 @@ fn feed_config(feed_id: FeedId, providers: Vec<AccountId>) -> FeedConfig {
     }
 }
 
+fn two_provider_feed(
+    feed_id: &FeedId,
+    provider_a: &AccountId,
+    provider_b: &AccountId,
+) -> FeedConfig {
+    feed_config(
+        feed_id.clone(),
+        vec![provider_a.clone(), provider_b.clone()],
+    )
+}
+
+fn oracle_participants() -> ((AccountId, KeyPair), (AccountId, KeyPair)) {
+    (
+        iroha_test_samples::gen_account_in("validators"),
+        iroha_test_samples::gen_account_in("validators"),
+    )
+}
+
 fn checked_signature_of<T: norito::codec::Encode>(
     private_key: &PrivateKey,
     payload: &T,
@@ -142,19 +178,14 @@ fn observation(
     request_hash: Hash,
     value: i128,
 ) -> Observation {
-    let body = ObservationBody {
-        feed_id: feed_id.clone(),
-        feed_config_version: FeedConfigVersion(1),
+    observation_with_outcome(
+        provider,
+        signer,
+        feed_id,
         slot,
-        provider_id: provider,
-        connector_id: "http-bin".to_string(),
-        connector_version: 1,
         request_hash,
-        outcome: ObservationOutcome::Value(ObservationValue::new(value, 5)),
-        timestamp_ms: Some(1_700_000_000_000),
-    };
-    let signature = checked_signature_of(signer.private_key(), &body);
-    Observation { body, signature }
+        ObservationOutcome::Value(ObservationValue::new(value, 5)),
+    )
 }
 
 fn error_observation(
@@ -165,6 +196,24 @@ fn error_observation(
     request_hash: Hash,
     code: ObservationErrorCode,
 ) -> Observation {
+    observation_with_outcome(
+        provider,
+        signer,
+        feed_id,
+        slot,
+        request_hash,
+        ObservationOutcome::Error(code),
+    )
+}
+
+fn observation_with_outcome(
+    provider: AccountId,
+    signer: &KeyPair,
+    feed_id: &FeedId,
+    slot: u64,
+    request_hash: Hash,
+    outcome: ObservationOutcome,
+) -> Observation {
     let body = ObservationBody {
         feed_id: feed_id.clone(),
         feed_config_version: FeedConfigVersion(1),
@@ -173,7 +222,7 @@ fn error_observation(
         connector_id: "http-bin".to_string(),
         connector_version: 1,
         request_hash,
-        outcome: ObservationOutcome::Error(code),
+        outcome,
         timestamp_ms: Some(1_700_000_000_000),
     };
     let signature = checked_signature_of(signer.private_key(), &body);
@@ -235,6 +284,141 @@ fn assert_rejects_with(
     );
 }
 
+fn register_feed(tx: &mut StateTransaction<'_, '_>, authority: &AccountId, feed: FeedConfig) {
+    RegisterOracleFeed { feed }
+        .execute(authority, tx)
+        .expect("register feed");
+}
+
+fn assert_feed_registration_rejected(
+    tx: &mut StateTransaction<'_, '_>,
+    authority: &AccountId,
+    feed: FeedConfig,
+    expected: &str,
+) {
+    assert_rejects_with(RegisterOracleFeed { feed }.execute(authority, tx), expected);
+}
+
+fn submit_observation(
+    tx: &mut StateTransaction<'_, '_>,
+    authority: &AccountId,
+    observation: Observation,
+) {
+    SubmitOracleObservation { observation }
+        .execute(authority, tx)
+        .expect("submit observation");
+}
+
+fn assert_observation_rejected(
+    tx: &mut StateTransaction<'_, '_>,
+    authority: &AccountId,
+    observation: Observation,
+    expected: &str,
+) {
+    assert_rejects_with(
+        SubmitOracleObservation { observation }.execute(authority, tx),
+        expected,
+    );
+}
+
+fn aggregate_feed(
+    tx: &mut StateTransaction<'_, '_>,
+    authority: &AccountId,
+    feed_id: FeedId,
+    slot: FeedSlot,
+    request_hash: Hash,
+    evidence_hashes: Vec<Hash>,
+) {
+    AggregateOracleFeed {
+        feed_id,
+        slot,
+        request_hash,
+        evidence_hashes,
+    }
+    .execute(authority, tx)
+    .expect("aggregate feed");
+}
+
+fn assert_aggregation_rejected(
+    tx: &mut StateTransaction<'_, '_>,
+    authority: &AccountId,
+    feed_id: FeedId,
+    slot: FeedSlot,
+    request_hash: Hash,
+    expected: &str,
+) {
+    assert_rejects_with(
+        AggregateOracleFeed {
+            feed_id,
+            slot,
+            request_hash,
+            evidence_hashes: Vec::new(),
+        }
+        .execute(authority, tx),
+        expected,
+    );
+}
+
+fn propose_oracle_change(
+    tx: &mut StateTransaction<'_, '_>,
+    authority: &AccountId,
+    change_id: OracleChangeId,
+    feed: FeedConfig,
+    class: OracleChangeClass,
+    payload_hash: Hash,
+    evidence_hashes: Vec<Hash>,
+) -> Result<(), iroha_data_model::isi::error::InstructionExecutionError> {
+    execute_boxed(
+        ProposeOracleChange {
+            change_id,
+            feed,
+            class,
+            payload_hash,
+            evidence_hashes,
+        },
+        authority,
+        tx,
+    )
+}
+
+fn vote_oracle_change(
+    tx: &mut StateTransaction<'_, '_>,
+    authority: &AccountId,
+    change_id: OracleChangeId,
+    stage: OracleChangeStage,
+    approve: bool,
+    evidence_hashes: Vec<Hash>,
+) -> Result<(), iroha_data_model::isi::error::InstructionExecutionError> {
+    execute_boxed(
+        VoteOracleChangeStage {
+            change_id,
+            stage,
+            approve,
+            evidence_hashes,
+        },
+        authority,
+        tx,
+    )
+}
+
+fn rollback_oracle_change(
+    tx: &mut StateTransaction<'_, '_>,
+    authority: &AccountId,
+    change_id: OracleChangeId,
+    stage: Option<OracleChangeStage>,
+    reason: &str,
+) -> Result<(), iroha_data_model::isi::error::InstructionExecutionError> {
+    execute_boxed(
+        RollbackOracleChange {
+            change_id,
+            stage,
+            reason: reason.to_string(),
+        },
+        authority,
+        tx,
+    )
+}
+
 fn role_with_permission(role_id: RoleId, permission: impl Into<Permission>) -> Role {
     let mut permissions = BTreeSet::new();
     permissions.insert(permission.into());
@@ -280,6 +464,17 @@ fn world_with_provider_role_permission(
     );
     world.grant_role_for_tests(provider.clone(), role_id);
     world
+}
+
+fn state_with_oracle(world: World, config: OracleConfig) -> State {
+    let mut state = State::with_telemetry(
+        world,
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+        test_telemetry(),
+    );
+    state.set_oracle(config);
+    state
 }
 
 fn header(height: u64) -> BlockHeader {
@@ -336,11 +531,7 @@ fn oracle_state_with_accounts(
     for provider in providers {
         grant_oracle_operator_permissions(&mut world, provider);
     }
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let telemetry = test_telemetry();
-    let mut state = State::with_telemetry(world, kura, query, telemetry);
-    state.set_oracle(oracle_config());
+    let state = state_with_oracle(world, oracle_config());
     (state, asset_def_id, reward_pool, slash_receiver)
 }
 
@@ -354,20 +545,20 @@ fn aggregate_round(
     evidence_hashes: Vec<Hash>,
 ) {
     for (provider, signer) in providers {
-        SubmitOracleObservation {
-            observation: observation(provider.clone(), signer, feed_id, slot, request, value),
-        }
-        .execute(provider, tx)
-        .expect("submit observation");
+        submit_observation(
+            tx,
+            provider,
+            observation(provider.clone(), signer, feed_id, slot, request, value),
+        );
     }
-    AggregateOracleFeed {
-        feed_id: feed_id.clone(),
+    aggregate_feed(
+        tx,
+        providers[0].0,
+        feed_id.clone(),
         slot,
-        request_hash: request,
+        request,
         evidence_hashes,
-    }
-    .execute(providers[0].0, tx)
-    .expect("aggregate slot");
+    );
 }
 
 fn record_twitter_binding_round(
@@ -377,24 +568,8 @@ fn record_twitter_binding_round(
     feed_config: &FeedConfig,
     attestation: &TwitterBindingAttestation,
 ) {
-    RegisterOracleFeed {
-        feed: feed_config.clone(),
-    }
-    .execute(provider, tx)
-    .expect("register feed");
-    SubmitOracleObservation {
-        observation: twitter_binding_observation(provider, signer, feed_config, attestation),
-    }
-    .execute(provider, tx)
-    .expect("submit twitter binding observation");
-    AggregateOracleFeed {
-        feed_id: feed_config.feed_id.clone(),
-        slot: attestation.slot,
-        request_hash: attestation.request_hash,
-        evidence_hashes: Vec::new(),
-    }
-    .execute(provider, tx)
-    .expect("aggregate twitter binding slot");
+    register_feed(tx, provider, feed_config.clone());
+    aggregate_twitter_binding(tx, provider, signer, feed_config, attestation);
     RecordTwitterBinding {
         attestation: attestation.clone(),
         feed_id: feed_config.feed_id.clone(),
@@ -405,8 +580,7 @@ fn record_twitter_binding_round(
 
 #[test]
 fn oracle_flow_persists_history_and_prunes() {
-    let (provider_a, signer_a) = iroha_test_samples::gen_account_in("validators");
-    let (provider_b, signer_b) = iroha_test_samples::gen_account_in("validators");
+    let ((provider_a, signer_a), (provider_b, signer_b)) = oracle_participants();
     let feed_id: FeedId = "price_xor_usd".parse().expect("feed id");
 
     let (mut state, _, _, _) =
@@ -418,16 +592,9 @@ fn oracle_flow_persists_history_and_prunes() {
     // First round: register feed, buffer observations, aggregate, and persist history.
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    let mut config = feed_config(
-        feed_id.clone(),
-        vec![provider_a.clone(), provider_b.clone()],
-    );
+    let mut config = two_provider_feed(&feed_id, &provider_a, &provider_b);
     config.replay_window_slots = nonzero!(1_u64);
-    RegisterOracleFeed {
-        feed: config.clone(),
-    }
-    .execute(&provider_a, &mut stx)
-    .expect("register feed");
+    register_feed(&mut stx, &provider_a, config.clone());
 
     let req0 = Hash::new(b"req-0");
     aggregate_round(
@@ -502,11 +669,11 @@ fn oracle_rejects_wrong_authority() {
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    RegisterOracleFeed {
-        feed: feed_config(feed_id.clone(), vec![provider.clone()]),
-    }
-    .execute(&provider, &mut stx)
-    .expect("register feed");
+    register_feed(
+        &mut stx,
+        &provider,
+        feed_config(feed_id.clone(), vec![provider.clone()]),
+    );
 
     let req = Hash::new(b"req-unauthorized");
     let err = SubmitOracleObservation {
@@ -528,13 +695,7 @@ fn oracle_register_requires_typed_permission_and_accepts_role_permission() {
         DomainId::try_new("validators", "universal").expect("domain");
     let domain = Domain::new(validator_domain_id).build(&provider);
     let account = Account::new(provider.clone()).build(&provider);
-    let mut state = State::with_telemetry(
-        World::with([domain], [account], []),
-        Kura::blank_kura_for_testing(),
-        LiveQueryStore::start_test(),
-        test_telemetry(),
-    );
-    state.set_oracle(oracle_config());
+    let state = state_with_oracle(World::with([domain], [account], []), oracle_config());
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
@@ -557,13 +718,7 @@ fn oracle_register_requires_typed_permission_and_accepts_role_permission() {
         role_id,
         oracle_permission::CanRegisterOracleFeed,
     );
-    let mut state = State::with_telemetry(
-        role_world,
-        Kura::blank_kura_for_testing(),
-        LiveQueryStore::start_test(),
-        test_telemetry(),
-    );
-    state.set_oracle(oracle_config());
+    let state = state_with_oracle(role_world, oracle_config());
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
@@ -583,34 +738,16 @@ fn oracle_register_requires_typed_permission_and_accepts_role_permission() {
 
 #[test]
 fn oracle_instruction_box_dispatch_covers_operator_surface() {
-    let (provider_a, signer_a) = iroha_test_samples::gen_account_in("validators");
-    let (provider_b, signer_b) = iroha_test_samples::gen_account_in("validators");
+    let ((provider_a, signer_a), (provider_b, signer_b)) = oracle_participants();
     let feed_id: FeedId = "dispatch_price_feed".parse().expect("feed id");
     let (mut state, _, _, _) =
         oracle_state_with_accounts(&[provider_a.clone(), provider_b.clone()]);
 
-    let mut cfg = oracle_config();
-    cfg.governance.intake_min_votes = nonzero!(1_usize);
-    cfg.governance.rules_min_votes = nonzero!(1_usize);
-    cfg.governance.cop_min_votes = OracleChangeThresholds {
-        low: nonzero!(1_usize),
-        medium: nonzero!(1_usize),
-        high: nonzero!(1_usize),
-    };
-    cfg.governance.technical_min_votes = nonzero!(1_usize);
-    cfg.governance.policy_jury_min_votes = OracleChangeThresholds {
-        low: nonzero!(1_usize),
-        medium: nonzero!(1_usize),
-        high: nonzero!(1_usize),
-    };
-    state.set_oracle(cfg);
+    state.set_oracle(single_voter_oracle_config());
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    let config = feed_config(
-        feed_id.clone(),
-        vec![provider_a.clone(), provider_b.clone()],
-    );
+    let config = two_provider_feed(&feed_id, &provider_a, &provider_b);
     execute_boxed(
         RegisterOracleFeed {
             feed: config.clone(),
@@ -673,52 +810,37 @@ fn oracle_instruction_box_dispatch_covers_operator_surface() {
 
     let change_id = OracleChangeId(Hash::new(b"dispatch-change"));
     let change_feed_id: FeedId = "dispatch_change_feed".parse().expect("feed id");
-    execute_boxed(
-        ProposeOracleChange {
-            change_id,
-            feed: feed_config(change_feed_id, vec![provider_a.clone(), provider_b.clone()]),
-            class: OracleChangeClass::Low,
-            payload_hash: Hash::new(b"dispatch-change-payload"),
-            evidence_hashes: vec![Hash::new(b"dispatch-intake")],
-        },
-        &provider_a,
+    propose_oracle_change(
         &mut stx,
+        &provider_a,
+        change_id,
+        feed_config(change_feed_id, vec![provider_a.clone(), provider_b.clone()]),
+        OracleChangeClass::Low,
+        Hash::new(b"dispatch-change-payload"),
+        vec![Hash::new(b"dispatch-intake")],
     )
     .expect("dispatch propose change");
-    execute_boxed(
-        VoteOracleChangeStage {
-            change_id,
-            stage: OracleChangeStage::Intake,
-            approve: true,
-            evidence_hashes: vec![Hash::new(b"dispatch-vote")],
-        },
-        &provider_a,
+    vote_oracle_change(
         &mut stx,
+        &provider_a,
+        change_id,
+        OracleChangeStage::Intake,
+        true,
+        vec![Hash::new(b"dispatch-vote")],
     )
     .expect("dispatch vote stage");
-    execute_boxed(
-        RollbackOracleChange {
-            change_id,
-            stage: Some(OracleChangeStage::RulesCommittee),
-            reason: "operator rollback".to_string(),
-        },
-        &provider_a,
+    rollback_oracle_change(
         &mut stx,
+        &provider_a,
+        change_id,
+        Some(OracleChangeStage::RulesCommittee),
+        "operator rollback",
     )
     .expect("dispatch rollback change");
 
-    let twitter_kit = iroha_data_model::oracle::kits::twitter_follow_binding();
-    let mut twitter_feed = twitter_kit.feed_config;
-    twitter_feed.providers = vec![provider_a.clone()];
-    twitter_feed.min_signers = 1;
-    twitter_feed.committee_size = 1;
-    twitter_feed.feed_id = TWITTER_FOLLOW_FEED_ID.parse().expect("feed id");
+    let twitter_feed = twitter_feed_config(&provider_a);
     let uaid = UniversalAccountId::from_hash(Hash::new(b"dispatch-uaid"));
-    let binding_hash = KeyedHash::new(
-        defaults::oracle::twitter_binding_pepper_id(),
-        defaults::oracle::twitter_binding_pepper_id(),
-        b"dispatch-user",
-    );
+    let binding_hash = twitter_binding_hash(b"dispatch-user");
     let attestation = twitter_binding_attestation(&twitter_feed, &uaid, binding_hash.clone(), 100);
     execute_boxed(
         RegisterOracleFeed {
@@ -798,13 +920,7 @@ fn oracle_register_rejects_invalid_feed_configs() {
     let (provider_b, _) = iroha_test_samples::gen_account_in("validators");
     let feed_id: FeedId = "invalid_feed_config".parse().expect("feed id");
     let world = world_with_providers(&[provider_a.clone(), provider_b.clone()]);
-    let mut state = State::with_telemetry(
-        world,
-        Kura::blank_kura_for_testing(),
-        LiveQueryStore::start_test(),
-        test_telemetry(),
-    );
-    state.set_oracle(oracle_config());
+    let state = state_with_oracle(world, oracle_config());
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
@@ -814,75 +930,50 @@ fn oracle_register_rejects_invalid_feed_configs() {
         vec![provider_a.clone(), provider_a.clone()],
     );
     duplicate.committee_size = 2;
-    assert_rejects_with(
-        execute_boxed(
-            RegisterOracleFeed { feed: duplicate },
-            &provider_a,
-            &mut stx,
-        ),
+    assert_feed_registration_rejected(
+        &mut stx,
+        &provider_a,
+        duplicate,
         "duplicate oracle provider",
     );
 
     let mut zero_quorum = feed_config(feed_id.clone(), vec![provider_a.clone()]);
     zero_quorum.min_signers = 0;
-    assert_rejects_with(
-        execute_boxed(
-            RegisterOracleFeed { feed: zero_quorum },
-            &provider_a,
-            &mut stx,
-        ),
-        "at least one signer",
-    );
+    assert_feed_registration_rejected(&mut stx, &provider_a, zero_quorum, "at least one signer");
 
     let mut oversized_committee = feed_config(feed_id.clone(), vec![provider_a.clone()]);
     oversized_committee.committee_size = 2;
-    assert_rejects_with(
-        execute_boxed(
-            RegisterOracleFeed {
-                feed: oversized_committee,
-            },
-            &provider_a,
-            &mut stx,
-        ),
+    assert_feed_registration_rejected(
+        &mut stx,
+        &provider_a,
+        oversized_committee,
         "committee_size 2 exceeds providers 1",
     );
 
     let mut min_exceeds_committee = feed_config(feed_id.clone(), vec![provider_a.clone()]);
     min_exceeds_committee.min_signers = 2;
-    assert_rejects_with(
-        execute_boxed(
-            RegisterOracleFeed {
-                feed: min_exceeds_committee,
-            },
-            &provider_a,
-            &mut stx,
-        ),
+    assert_feed_registration_rejected(
+        &mut stx,
+        &provider_a,
+        min_exceeds_committee,
         "min_signers 2 exceeds committee_size 1",
     );
 
     let mut invalid_error_rate = feed_config(feed_id.clone(), vec![provider_a.clone()]);
     invalid_error_rate.max_error_rate_bps = 10_001;
-    assert_rejects_with(
-        execute_boxed(
-            RegisterOracleFeed {
-                feed: invalid_error_rate,
-            },
-            &provider_a,
-            &mut stx,
-        ),
+    assert_feed_registration_rejected(
+        &mut stx,
+        &provider_a,
+        invalid_error_rate,
         "max_error_rate_bps 10001 exceeds 10000",
     );
 
     let mut replay_exceeds_history = feed_config(feed_id, vec![provider_a]);
     replay_exceeds_history.replay_window_slots = nonzero!(5_u64);
-    assert_rejects_with(
-        execute_boxed(
-            RegisterOracleFeed {
-                feed: replay_exceeds_history,
-            },
-            &provider_b,
-            &mut stx,
-        ),
+    assert_feed_registration_rejected(
+        &mut stx,
+        &provider_b,
+        replay_exceeds_history,
         "replay_window_slots 5 exceeds retained history depth 4",
     );
 }
@@ -893,89 +984,57 @@ fn oracle_register_rejects_empty_oversized_and_duplicate_version_configs() {
     let (provider_b, _) = iroha_test_samples::gen_account_in("validators");
     let feed_id: FeedId = "invalid_feed_config_adversarial".parse().expect("feed id");
     let world = world_with_providers(&[provider_a.clone(), provider_b.clone()]);
-    let mut state = State::with_telemetry(
-        world,
-        Kura::blank_kura_for_testing(),
-        LiveQueryStore::start_test(),
-        test_telemetry(),
-    );
-    state.set_oracle(oracle_config());
+    let state = state_with_oracle(world, oracle_config());
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
 
     let mut empty_providers = feed_config(feed_id.clone(), vec![provider_a.clone()]);
     empty_providers.providers.clear();
-    assert_rejects_with(
-        execute_boxed(
-            RegisterOracleFeed {
-                feed: empty_providers,
-            },
-            &provider_a,
-            &mut stx,
-        ),
+    assert_feed_registration_rejected(
+        &mut stx,
+        &provider_a,
+        empty_providers,
         "must list at least one provider",
     );
 
     let mut zero_committee = feed_config(feed_id.clone(), vec![provider_a.clone()]);
     zero_committee.committee_size = 0;
-    assert_rejects_with(
-        execute_boxed(
-            RegisterOracleFeed {
-                feed: zero_committee,
-            },
-            &provider_a,
-            &mut stx,
-        ),
+    assert_feed_registration_rejected(
+        &mut stx,
+        &provider_a,
+        zero_committee,
         "non-zero committee size",
     );
 
-    let mut too_many_observers = feed_config(
-        feed_id.clone(),
-        vec![provider_a.clone(), provider_b.clone()],
-    );
+    let mut too_many_observers = two_provider_feed(&feed_id, &provider_a, &provider_b);
     too_many_observers.max_observers = 1;
-    assert_rejects_with(
-        execute_boxed(
-            RegisterOracleFeed {
-                feed: too_many_observers,
-            },
-            &provider_a,
-            &mut stx,
-        ),
+    assert_feed_registration_rejected(
+        &mut stx,
+        &provider_a,
+        too_many_observers,
         "allows 2/1 observers",
     );
 
     let mut committee_exceeds_observers = feed_config(feed_id.clone(), vec![provider_a.clone()]);
     committee_exceeds_observers.committee_size = 2;
     committee_exceeds_observers.max_observers = 1;
-    assert_rejects_with(
-        execute_boxed(
-            RegisterOracleFeed {
-                feed: committee_exceeds_observers,
-            },
-            &provider_a,
-            &mut stx,
-        ),
+    assert_feed_registration_rejected(
+        &mut stx,
+        &provider_a,
+        committee_exceeds_observers,
         "committee_size 2 exceeds max_observers 1",
     );
 
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: feed_config(feed_id.clone(), vec![provider_a.clone()]),
-        },
-        &provider_a,
+    register_feed(
         &mut stx,
-    )
-    .expect("register baseline version");
-    assert_rejects_with(
-        execute_boxed(
-            RegisterOracleFeed {
-                feed: feed_config(feed_id, vec![provider_a]),
-            },
-            &provider_b,
-            &mut stx,
-        ),
+        &provider_a,
+        feed_config(feed_id.clone(), vec![provider_a.clone()]),
+    );
+    assert_feed_registration_rejected(
+        &mut stx,
+        &provider_b,
+        feed_config(feed_id, vec![provider_a]),
         "already registered with version 1 (incoming 1)",
     );
 }
@@ -985,27 +1044,16 @@ fn oracle_operator_calls_reject_unregistered_feed_and_missing_change() {
     let (provider, _) = iroha_test_samples::gen_account_in("validators");
     let feed_id: FeedId = "missing_operator_feed".parse().expect("feed id");
     let world = world_with_providers(std::slice::from_ref(&provider));
-    let mut state = State::with_telemetry(
-        world,
-        Kura::blank_kura_for_testing(),
-        LiveQueryStore::start_test(),
-        test_telemetry(),
-    );
-    state.set_oracle(oracle_config());
+    let state = state_with_oracle(world, oracle_config());
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    assert_rejects_with(
-        execute_boxed(
-            AggregateOracleFeed {
-                feed_id: feed_id.clone(),
-                slot: 1,
-                request_hash: Hash::new(b"missing-feed-aggregate"),
-                evidence_hashes: Vec::new(),
-            },
-            &provider,
-            &mut stx,
-        ),
+    assert_aggregation_rejected(
+        &mut stx,
+        &provider,
+        feed_id.clone(),
+        1,
+        Hash::new(b"missing-feed-aggregate"),
         "is not registered",
     );
     assert_rejects_with(
@@ -1025,15 +1073,13 @@ fn oracle_operator_calls_reject_unregistered_feed_and_missing_change() {
         "is not registered",
     );
     assert_rejects_with(
-        execute_boxed(
-            VoteOracleChangeStage {
-                change_id: OracleChangeId(Hash::new(b"missing-vote-change")),
-                stage: OracleChangeStage::Intake,
-                approve: true,
-                evidence_hashes: Vec::new(),
-            },
-            &provider,
+        vote_oracle_change(
             &mut stx,
+            &provider,
+            OracleChangeId(Hash::new(b"missing-vote-change")),
+            OracleChangeStage::Intake,
+            true,
+            Vec::new(),
         ),
         "is not registered",
     );
@@ -1041,8 +1087,7 @@ fn oracle_operator_calls_reject_unregistered_feed_and_missing_change() {
 
 #[test]
 fn oracle_observations_reject_unknown_provider_tampering_duplicates_and_version_mismatch() {
-    let (provider_a, signer_a) = iroha_test_samples::gen_account_in("validators");
-    let (provider_b, signer_b) = iroha_test_samples::gen_account_in("validators");
+    let ((provider_a, signer_a), (provider_b, signer_b)) = oracle_participants();
     let (outsider, outsider_signer) = iroha_test_samples::gen_account_in("validators");
     let feed_id: FeedId = "observation_adversarial_guards".parse().expect("feed id");
     let (state, _, _, _) =
@@ -1050,30 +1095,23 @@ fn oracle_observations_reject_unknown_provider_tampering_duplicates_and_version_
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: feed_config(
-                feed_id.clone(),
-                vec![provider_a.clone(), provider_b.clone()],
-            ),
-        },
-        &provider_a,
+    register_feed(
         &mut stx,
-    )
-    .expect("register feed");
+        &provider_a,
+        two_provider_feed(&feed_id, &provider_a, &provider_b),
+    );
 
-    assert_rejects_with(
-        SubmitOracleObservation {
-            observation: observation(
-                outsider.clone(),
-                &outsider_signer,
-                &feed_id,
-                1,
-                Hash::new(b"unknown-provider"),
-                10,
-            ),
-        }
-        .execute(&outsider, &mut stx),
+    assert_observation_rejected(
+        &mut stx,
+        &outsider,
+        observation(
+            outsider.clone(),
+            &outsider_signer,
+            &feed_id,
+            1,
+            Hash::new(b"unknown-provider"),
+            10,
+        ),
         "is not part of feed",
     );
 
@@ -1086,11 +1124,10 @@ fn oracle_observations_reject_unknown_provider_tampering_duplicates_and_version_
         10,
     );
     tampered.body.outcome = ObservationOutcome::Value(ObservationValue::new(11, 5));
-    assert_rejects_with(
-        SubmitOracleObservation {
-            observation: tampered,
-        }
-        .execute(&provider_a, &mut stx),
+    assert_observation_rejected(
+        &mut stx,
+        &provider_a,
+        tampered,
         "invalid observation signature",
     );
 
@@ -1104,74 +1141,52 @@ fn oracle_observations_reject_unknown_provider_tampering_duplicates_and_version_
     );
     wrong_version.body.feed_config_version = FeedConfigVersion(2);
     wrong_version.signature = checked_signature_of(signer_b.private_key(), &wrong_version.body);
-    assert_rejects_with(
-        SubmitOracleObservation {
-            observation: wrong_version,
-        }
-        .execute(&provider_b, &mut stx),
+    assert_observation_rejected(
+        &mut stx,
+        &provider_b,
+        wrong_version,
         "feed config version mismatch",
     );
 
     let request = Hash::new(b"duplicate-observation");
     let valid = observation(provider_a.clone(), &signer_a, &feed_id, 4, request, 42);
-    SubmitOracleObservation {
-        observation: valid.clone(),
-    }
-    .execute(&provider_a, &mut stx)
-    .expect("submit first observation");
-    assert_rejects_with(
-        SubmitOracleObservation { observation: valid }.execute(&provider_a, &mut stx),
-        "duplicate observation",
-    );
+    submit_observation(&mut stx, &provider_a, valid.clone());
+    assert_observation_rejected(&mut stx, &provider_a, valid, "duplicate observation");
 }
 
 #[test]
 fn oracle_invalid_signature_does_not_poison_window_or_count_for_quorum() {
-    let (provider_a, signer_a) = iroha_test_samples::gen_account_in("validators");
-    let (provider_b, signer_b) = iroha_test_samples::gen_account_in("validators");
+    let ((provider_a, signer_a), (provider_b, signer_b)) = oracle_participants();
     let feed_id: FeedId = "invalid_signature_window_guard".parse().expect("feed id");
     let (state, _, _, _) = oracle_state_with_accounts(&[provider_a.clone(), provider_b.clone()]);
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    let mut config = feed_config(
-        feed_id.clone(),
-        vec![provider_a.clone(), provider_b.clone()],
-    );
+    let mut config = two_provider_feed(&feed_id, &provider_a, &provider_b);
     config.min_signers = 2;
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: config.clone(),
-        },
-        &provider_a,
-        &mut stx,
-    )
-    .expect("register feed");
+    register_feed(&mut stx, &provider_a, config.clone());
 
     let request = Hash::new(b"invalid-signature-window");
     let mut tampered = observation(provider_a.clone(), &signer_a, &feed_id, 6, request, 60);
     tampered.body.outcome = ObservationOutcome::Value(ObservationValue::new(61, 5));
-    assert_rejects_with(
-        SubmitOracleObservation {
-            observation: tampered,
-        }
-        .execute(&provider_a, &mut stx),
+    assert_observation_rejected(
+        &mut stx,
+        &provider_a,
+        tampered,
         "invalid observation signature",
     );
 
-    SubmitOracleObservation {
-        observation: observation(provider_b.clone(), &signer_b, &feed_id, 6, request, 60),
-    }
-    .execute(&provider_b, &mut stx)
-    .expect("submit valid observation after rejected tamper");
-    assert_rejects_with(
-        AggregateOracleFeed {
-            feed_id: feed_id.clone(),
-            slot: 6,
-            request_hash: request,
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&provider_b, &mut stx),
+    submit_observation(
+        &mut stx,
+        &provider_b,
+        observation(provider_b.clone(), &signer_b, &feed_id, 6, request, 60),
+    );
+    assert_aggregation_rejected(
+        &mut stx,
+        &provider_b,
+        feed_id.clone(),
+        6,
+        request,
         "insufficient oracle quorum",
     );
 
@@ -1180,19 +1195,19 @@ fn oracle_invalid_signature_does_not_poison_window_or_count_for_quorum() {
     }
     .execute(&provider_b, &mut stx)
     .expect_err("authority mismatch should still reject");
-    SubmitOracleObservation {
-        observation: observation(provider_a.clone(), &signer_a, &feed_id, 6, request, 60),
-    }
-    .execute(&provider_a, &mut stx)
-    .expect("submit valid replacement observation");
-    AggregateOracleFeed {
-        feed_id: feed_id.clone(),
-        slot: 6,
-        request_hash: request,
-        evidence_hashes: Vec::new(),
-    }
-    .execute(&provider_a, &mut stx)
-    .expect("valid quorum after tamper rejection");
+    submit_observation(
+        &mut stx,
+        &provider_a,
+        observation(provider_a.clone(), &signer_a, &feed_id, 6, request, 60),
+    );
+    aggregate_feed(
+        &mut stx,
+        &provider_a,
+        feed_id.clone(),
+        6,
+        request,
+        Vec::new(),
+    );
 
     assert_eq!(
         stx.world
@@ -1206,55 +1221,41 @@ fn oracle_invalid_signature_does_not_poison_window_or_count_for_quorum() {
 
 #[test]
 fn oracle_feed_upgrade_rejects_stale_version_observations_and_old_windows() {
-    let (provider_a, signer_a) = iroha_test_samples::gen_account_in("validators");
-    let (provider_b, signer_b) = iroha_test_samples::gen_account_in("validators");
+    let ((provider_a, signer_a), (provider_b, signer_b)) = oracle_participants();
     let feed_id: FeedId = "feed_upgrade_observation_guards".parse().expect("feed id");
     let (state, _, _, _) = oracle_state_with_accounts(&[provider_a.clone(), provider_b.clone()]);
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: feed_config(
-                feed_id.clone(),
-                vec![provider_a.clone(), provider_b.clone()],
-            ),
-        },
-        &provider_a,
+    register_feed(
         &mut stx,
-    )
-    .expect("register v1 feed");
+        &provider_a,
+        two_provider_feed(&feed_id, &provider_a, &provider_b),
+    );
 
     let request = Hash::new(b"upgrade-stale-window");
-    SubmitOracleObservation {
-        observation: observation(provider_a.clone(), &signer_a, &feed_id, 1, request, 10),
-    }
-    .execute(&provider_a, &mut stx)
-    .expect("buffer v1 observation");
-
-    let mut upgraded = feed_config(
-        feed_id.clone(),
-        vec![provider_a.clone(), provider_b.clone()],
+    submit_observation(
+        &mut stx,
+        &provider_a,
+        observation(provider_a.clone(), &signer_a, &feed_id, 1, request, 10),
     );
-    upgraded.feed_config_version = FeedConfigVersion(2);
-    execute_boxed(RegisterOracleFeed { feed: upgraded }, &provider_a, &mut stx)
-        .expect("register v2 feed");
 
-    assert_rejects_with(
-        SubmitOracleObservation {
-            observation: observation(provider_b.clone(), &signer_b, &feed_id, 1, request, 10),
-        }
-        .execute(&provider_b, &mut stx),
+    let mut upgraded = two_provider_feed(&feed_id, &provider_a, &provider_b);
+    upgraded.feed_config_version = FeedConfigVersion(2);
+    register_feed(&mut stx, &provider_a, upgraded);
+
+    assert_observation_rejected(
+        &mut stx,
+        &provider_b,
+        observation(provider_b.clone(), &signer_b, &feed_id, 1, request, 10),
         "feed config version mismatch",
     );
-    assert_rejects_with(
-        AggregateOracleFeed {
-            feed_id,
-            slot: 1,
-            request_hash: request,
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&provider_a, &mut stx),
+    assert_aggregation_rejected(
+        &mut stx,
+        &provider_a,
+        feed_id,
+        1,
+        request,
         "insufficient oracle quorum",
     );
 }
@@ -1268,71 +1269,49 @@ fn oracle_register_rejects_current_version_replay_and_downgrade_after_upgrade() 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
     let feed_v1 = feed_config(feed_id.clone(), vec![provider.clone()]);
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: feed_v1.clone(),
-        },
-        &provider,
-        &mut stx,
-    )
-    .expect("register v1 feed");
+    register_feed(&mut stx, &provider, feed_v1.clone());
 
     let mut feed_v2 = feed_v1.clone();
     feed_v2.feed_config_version = FeedConfigVersion(2);
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: feed_v2.clone(),
-        },
-        &provider,
-        &mut stx,
-    )
-    .expect("register v2 feed");
+    register_feed(&mut stx, &provider, feed_v2.clone());
 
-    assert_rejects_with(
-        execute_boxed(RegisterOracleFeed { feed: feed_v1 }, &provider, &mut stx),
+    assert_feed_registration_rejected(
+        &mut stx,
+        &provider,
+        feed_v1,
         "already registered with version 2 (incoming 1)",
     );
-    assert_rejects_with(
-        execute_boxed(RegisterOracleFeed { feed: feed_v2 }, &provider, &mut stx),
+    assert_feed_registration_rejected(
+        &mut stx,
+        &provider,
+        feed_v2,
         "already registered with version 2 (incoming 2)",
     );
 }
 
 #[test]
 fn oracle_observations_reject_inactive_slot_and_connector_mismatch() {
-    let (provider_a, signer_a) = iroha_test_samples::gen_account_in("validators");
-    let (provider_b, signer_b) = iroha_test_samples::gen_account_in("validators");
+    let ((provider_a, signer_a), (provider_b, signer_b)) = oracle_participants();
     let feed_id: FeedId = "observation_metadata_guards".parse().expect("feed id");
     let (state, _, _, _) = oracle_state_with_accounts(&[provider_a.clone(), provider_b.clone()]);
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    let mut config = feed_config(
-        feed_id.clone(),
-        vec![provider_a.clone(), provider_b.clone()],
-    );
+    let mut config = two_provider_feed(&feed_id, &provider_a, &provider_b);
     config.cadence_slots = nonzero!(2_u64);
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: config.clone(),
-        },
-        &provider_a,
-        &mut stx,
-    )
-    .expect("register feed");
+    register_feed(&mut stx, &provider_a, config.clone());
 
-    assert_rejects_with(
-        SubmitOracleObservation {
-            observation: observation(
-                provider_a.clone(),
-                &signer_a,
-                &feed_id,
-                3,
-                Hash::new(b"inactive-slot"),
-                10,
-            ),
-        }
-        .execute(&provider_a, &mut stx),
+    assert_observation_rejected(
+        &mut stx,
+        &provider_a,
+        observation(
+            provider_a.clone(),
+            &signer_a,
+            &feed_id,
+            3,
+            Hash::new(b"inactive-slot"),
+            10,
+        ),
         "slot 3 is not active for cadence 2",
     );
 
@@ -1346,50 +1325,36 @@ fn oracle_observations_reject_inactive_slot_and_connector_mismatch() {
     );
     wrong_connector.body.connector_id = "evil-bin".to_string();
     wrong_connector.signature = checked_signature_of(signer_b.private_key(), &wrong_connector.body);
-    assert_rejects_with(
-        SubmitOracleObservation {
-            observation: wrong_connector,
-        }
-        .execute(&provider_b, &mut stx),
-        "connector mismatch",
-    );
+    assert_observation_rejected(&mut stx, &provider_b, wrong_connector, "connector mismatch");
 }
 
 #[test]
 fn oracle_observations_reject_unregistered_feed_connector_version_and_processed_window() {
-    let (provider_a, signer_a) = iroha_test_samples::gen_account_in("validators");
-    let (provider_b, signer_b) = iroha_test_samples::gen_account_in("validators");
+    let ((provider_a, signer_a), (provider_b, signer_b)) = oracle_participants();
     let feed_id: FeedId = "observation_processed_guards".parse().expect("feed id");
     let (state, _, _, _) = oracle_state_with_accounts(&[provider_a.clone(), provider_b.clone()]);
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    assert_rejects_with(
-        SubmitOracleObservation {
-            observation: observation(
-                provider_a.clone(),
-                &signer_a,
-                &feed_id,
-                1,
-                Hash::new(b"unregistered-feed"),
-                10,
-            ),
-        }
-        .execute(&provider_a, &mut stx),
+    assert_observation_rejected(
+        &mut stx,
+        &provider_a,
+        observation(
+            provider_a.clone(),
+            &signer_a,
+            &feed_id,
+            1,
+            Hash::new(b"unregistered-feed"),
+            10,
+        ),
         "is not registered",
     );
 
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: feed_config(
-                feed_id.clone(),
-                vec![provider_a.clone(), provider_b.clone()],
-            ),
-        },
-        &provider_a,
+    register_feed(
         &mut stx,
-    )
-    .expect("register feed");
+        &provider_a,
+        two_provider_feed(&feed_id, &provider_a, &provider_b),
+    );
 
     let mut wrong_connector_version = observation(
         provider_a.clone(),
@@ -1402,11 +1367,10 @@ fn oracle_observations_reject_unregistered_feed_connector_version_and_processed_
     wrong_connector_version.body.connector_version = 2;
     wrong_connector_version.signature =
         checked_signature_of(signer_a.private_key(), &wrong_connector_version.body);
-    assert_rejects_with(
-        SubmitOracleObservation {
-            observation: wrong_connector_version,
-        }
-        .execute(&provider_a, &mut stx),
+    assert_observation_rejected(
+        &mut stx,
+        &provider_a,
+        wrong_connector_version,
         "connector mismatch",
     );
 
@@ -1420,95 +1384,72 @@ fn oracle_observations_reject_unregistered_feed_connector_version_and_processed_
         20,
         Vec::new(),
     );
-    assert_rejects_with(
-        SubmitOracleObservation {
-            observation: observation(provider_a.clone(), &signer_a, &feed_id, 2, request, 21),
-        }
-        .execute(&provider_a, &mut stx),
+    assert_observation_rejected(
+        &mut stx,
+        &provider_a,
+        observation(provider_a.clone(), &signer_a, &feed_id, 2, request, 21),
         "already processed",
     );
 }
 
 #[test]
 fn oracle_aggregation_rejects_insufficient_quorum_replay_and_stale_windows() {
-    let (provider_a, signer_a) = iroha_test_samples::gen_account_in("validators");
-    let (provider_b, signer_b) = iroha_test_samples::gen_account_in("validators");
+    let ((provider_a, signer_a), (provider_b, signer_b)) = oracle_participants();
     let feed_id: FeedId = "aggregation_guards".parse().expect("feed id");
     let (state, _, _, _) = oracle_state_with_accounts(&[provider_a.clone(), provider_b.clone()]);
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    let mut config = feed_config(
-        feed_id.clone(),
-        vec![provider_a.clone(), provider_b.clone()],
-    );
+    let mut config = two_provider_feed(&feed_id, &provider_a, &provider_b);
     config.min_signers = 2;
     config.replay_window_slots = nonzero!(1_u64);
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: config.clone(),
-        },
-        &provider_a,
-        &mut stx,
-    )
-    .expect("register feed");
+    register_feed(&mut stx, &provider_a, config.clone());
 
     let request_1 = Hash::new(b"quorum-request-1");
-    SubmitOracleObservation {
-        observation: observation(provider_a.clone(), &signer_a, &feed_id, 1, request_1, 10),
-    }
-    .execute(&provider_a, &mut stx)
-    .expect("submit first observation");
-    assert_rejects_with(
-        AggregateOracleFeed {
-            feed_id: feed_id.clone(),
-            slot: 1,
-            request_hash: request_1,
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&provider_a, &mut stx),
+    submit_observation(
+        &mut stx,
+        &provider_a,
+        observation(provider_a.clone(), &signer_a, &feed_id, 1, request_1, 10),
+    );
+    assert_aggregation_rejected(
+        &mut stx,
+        &provider_a,
+        feed_id.clone(),
+        1,
+        request_1,
         "insufficient oracle quorum",
     );
 
     let (state, _, _, _) = oracle_state_with_accounts(&[provider_a.clone(), provider_b.clone()]);
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: config.clone(),
-        },
-        &provider_a,
-        &mut stx,
-    )
-    .expect("register fresh feed");
+    register_feed(&mut stx, &provider_a, config.clone());
 
     let request_2 = Hash::new(b"quorum-request-2");
     for (provider, signer, value) in [
         (&provider_a, &signer_a, 20_i128),
         (&provider_b, &signer_b, 20_i128),
     ] {
-        SubmitOracleObservation {
-            observation: observation(provider.clone(), signer, &feed_id, 2, request_2, value),
-        }
-        .execute(provider, &mut stx)
-        .expect("submit quorum observation");
+        submit_observation(
+            &mut stx,
+            provider,
+            observation(provider.clone(), signer, &feed_id, 2, request_2, value),
+        );
     }
-    AggregateOracleFeed {
-        feed_id: feed_id.clone(),
-        slot: 2,
-        request_hash: request_2,
-        evidence_hashes: Vec::new(),
-    }
-    .execute(&provider_a, &mut stx)
-    .expect("aggregate quorum window");
-    assert_rejects_with(
-        AggregateOracleFeed {
-            feed_id: feed_id.clone(),
-            slot: 2,
-            request_hash: request_2,
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&provider_a, &mut stx),
+    aggregate_feed(
+        &mut stx,
+        &provider_a,
+        feed_id.clone(),
+        2,
+        request_2,
+        Vec::new(),
+    );
+    assert_aggregation_rejected(
+        &mut stx,
+        &provider_a,
+        feed_id.clone(),
+        2,
+        request_2,
         "already processed",
     );
 
@@ -1524,73 +1465,59 @@ fn oracle_aggregation_rejects_insufficient_quorum_replay_and_stale_windows() {
     );
 
     let stale_request = Hash::new(b"quorum-request-stale");
-    assert_rejects_with(
-        SubmitOracleObservation {
-            observation: observation(
-                provider_a.clone(),
-                &signer_a,
-                &feed_id,
-                1,
-                stale_request,
-                12,
-            ),
-        }
-        .execute(&provider_a, &mut stx),
+    assert_observation_rejected(
+        &mut stx,
+        &provider_a,
+        observation(
+            provider_a.clone(),
+            &signer_a,
+            &feed_id,
+            1,
+            stale_request,
+            12,
+        ),
         "stale oracle window",
     );
 }
 
 #[test]
 fn oracle_aggregation_wrong_request_does_not_consume_matching_window() {
-    let (provider_a, signer_a) = iroha_test_samples::gen_account_in("validators");
-    let (provider_b, signer_b) = iroha_test_samples::gen_account_in("validators");
+    let ((provider_a, signer_a), (provider_b, signer_b)) = oracle_participants();
     let feed_id: FeedId = "aggregation_request_isolation".parse().expect("feed id");
     let (state, _, _, _) = oracle_state_with_accounts(&[provider_a.clone(), provider_b.clone()]);
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    let mut config = feed_config(
-        feed_id.clone(),
-        vec![provider_a.clone(), provider_b.clone()],
-    );
+    let mut config = two_provider_feed(&feed_id, &provider_a, &provider_b);
     config.min_signers = 2;
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: config.clone(),
-        },
-        &provider_a,
-        &mut stx,
-    )
-    .expect("register feed");
+    register_feed(&mut stx, &provider_a, config.clone());
 
     let request = Hash::new(b"correct-aggregate-request");
     for (provider, signer) in [(&provider_a, &signer_a), (&provider_b, &signer_b)] {
-        SubmitOracleObservation {
-            observation: observation(provider.clone(), signer, &feed_id, 5, request, 55),
-        }
-        .execute(provider, &mut stx)
-        .expect("submit matching observation");
+        submit_observation(
+            &mut stx,
+            provider,
+            observation(provider.clone(), signer, &feed_id, 5, request, 55),
+        );
     }
 
-    assert_rejects_with(
-        AggregateOracleFeed {
-            feed_id: feed_id.clone(),
-            slot: 5,
-            request_hash: Hash::new(b"wrong-aggregate-request"),
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&provider_a, &mut stx),
+    assert_aggregation_rejected(
+        &mut stx,
+        &provider_a,
+        feed_id.clone(),
+        5,
+        Hash::new(b"wrong-aggregate-request"),
         "insufficient oracle quorum",
     );
 
-    AggregateOracleFeed {
-        feed_id: feed_id.clone(),
-        slot: 5,
-        request_hash: request,
-        evidence_hashes: vec![Hash::new(b"request-isolation-evidence")],
-    }
-    .execute(&provider_a, &mut stx)
-    .expect("matching request window remains aggregatable");
+    aggregate_feed(
+        &mut stx,
+        &provider_a,
+        feed_id.clone(),
+        5,
+        request,
+        vec![Hash::new(b"request-isolation-evidence")],
+    );
 
     let history = stx
         .world
@@ -1604,8 +1531,7 @@ fn oracle_aggregation_wrong_request_does_not_consume_matching_window() {
 
 #[test]
 fn oracle_aggregation_rejects_unauthorized_empty_mismatched_scale_and_stale_manual_windows() {
-    let (provider_a, signer_a) = iroha_test_samples::gen_account_in("validators");
-    let (provider_b, signer_b) = iroha_test_samples::gen_account_in("validators");
+    let ((provider_a, signer_a), (provider_b, signer_b)) = oracle_participants();
     let (outsider, _) = iroha_test_samples::gen_account_in("validators");
     let feed_id: FeedId = "aggregation_adversarial_guards".parse().expect("feed id");
     let (state, _, _, _) =
@@ -1613,90 +1539,63 @@ fn oracle_aggregation_rejects_unauthorized_empty_mismatched_scale_and_stale_manu
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    let mut config = feed_config(
-        feed_id.clone(),
-        vec![provider_a.clone(), provider_b.clone()],
-    );
+    let mut config = two_provider_feed(&feed_id, &provider_a, &provider_b);
     config.min_signers = 2;
     config.replay_window_slots = nonzero!(1_u64);
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: config.clone(),
-        },
-        &provider_a,
-        &mut stx,
-    )
-    .expect("register feed");
+    register_feed(&mut stx, &provider_a, config.clone());
 
-    assert_rejects_with(
-        AggregateOracleFeed {
-            feed_id: feed_id.clone(),
-            slot: 1,
-            request_hash: Hash::new(b"unauthorized-aggregate"),
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&outsider, &mut stx),
+    assert_aggregation_rejected(
+        &mut stx,
+        &outsider,
+        feed_id.clone(),
+        1,
+        Hash::new(b"unauthorized-aggregate"),
         "is not part of feed",
     );
 
-    assert_rejects_with(
-        AggregateOracleFeed {
-            feed_id: feed_id.clone(),
-            slot: 1,
-            request_hash: Hash::new(b"empty-aggregate"),
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&provider_a, &mut stx),
+    assert_aggregation_rejected(
+        &mut stx,
+        &provider_a,
+        feed_id.clone(),
+        1,
+        Hash::new(b"empty-aggregate"),
         "insufficient oracle quorum",
     );
 
     let request = Hash::new(b"mismatched-scale");
-    SubmitOracleObservation {
-        observation: observation(provider_a.clone(), &signer_a, &feed_id, 2, request, 10),
-    }
-    .execute(&provider_a, &mut stx)
-    .expect("submit first scale");
+    submit_observation(
+        &mut stx,
+        &provider_a,
+        observation(provider_a.clone(), &signer_a, &feed_id, 2, request, 10),
+    );
     let mut scaled = observation(provider_b.clone(), &signer_b, &feed_id, 2, request, 10);
     scaled.body.outcome = ObservationOutcome::Value(ObservationValue::new(10, 6));
     scaled.signature = checked_signature_of(signer_b.private_key(), &scaled.body);
-    SubmitOracleObservation {
-        observation: scaled,
-    }
-    .execute(&provider_b, &mut stx)
-    .expect("submit mismatched scale");
-    assert_rejects_with(
-        AggregateOracleFeed {
-            feed_id: feed_id.clone(),
-            slot: 2,
-            request_hash: request,
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&provider_a, &mut stx),
+    submit_observation(&mut stx, &provider_b, scaled);
+    assert_aggregation_rejected(
+        &mut stx,
+        &provider_a,
+        feed_id.clone(),
+        2,
+        request,
         "mismatched scales",
     );
 
     let (state, _, _, _) = oracle_state_with_accounts(&[provider_a.clone(), provider_b.clone()]);
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: config.clone(),
-        },
-        &provider_a,
-        &mut stx,
-    )
-    .expect("register fresh feed");
+    register_feed(&mut stx, &provider_a, config.clone());
 
     let stale_request = Hash::new(b"stale-manual-window");
     for (provider, signer, value) in [
         (&provider_a, &signer_a, 20_i128),
         (&provider_b, &signer_b, 20_i128),
     ] {
-        SubmitOracleObservation {
-            observation: observation(provider.clone(), signer, &feed_id, 1, stale_request, value),
-        }
-        .execute(provider, &mut stx)
-        .expect("buffer stale candidate");
+        submit_observation(
+            &mut stx,
+            provider,
+            observation(provider.clone(), signer, &feed_id, 1, stale_request, value),
+        );
     }
     aggregate_round(
         &mut stx,
@@ -1707,22 +1606,19 @@ fn oracle_aggregation_rejects_unauthorized_empty_mismatched_scale_and_stale_manu
         30,
         Vec::new(),
     );
-    assert_rejects_with(
-        AggregateOracleFeed {
-            feed_id,
-            slot: 1,
-            request_hash: stale_request,
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&provider_a, &mut stx),
+    assert_aggregation_rejected(
+        &mut stx,
+        &provider_a,
+        feed_id,
+        1,
+        stale_request,
         "stale oracle window",
     );
 }
 
 #[test]
 fn oracle_aggregation_rejects_value_overflow_and_all_outlier_quorum_collapse() {
-    let (provider_a, signer_a) = iroha_test_samples::gen_account_in("validators");
-    let (provider_b, signer_b) = iroha_test_samples::gen_account_in("validators");
+    let ((provider_a, signer_a), (provider_b, signer_b)) = oracle_participants();
     let feed_id: FeedId = "aggregation_value_guards".parse().expect("feed id");
     let (state, _, _, _) = oracle_state_with_accounts(&[provider_a.clone(), provider_b.clone()]);
 
@@ -1730,18 +1626,13 @@ fn oracle_aggregation_rejects_value_overflow_and_all_outlier_quorum_collapse() {
     let mut stx = sb.transaction();
     let mut config = feed_config(feed_id.clone(), vec![provider_a.clone()]);
     config.max_value_len = 4;
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: config.clone(),
-        },
-        &provider_a,
-        &mut stx,
-    )
-    .expect("register small-value feed");
+    register_feed(&mut stx, &provider_a, config.clone());
 
     let request = Hash::new(b"value-too-long");
-    SubmitOracleObservation {
-        observation: observation(
+    submit_observation(
+        &mut stx,
+        &provider_a,
+        observation(
             provider_a.clone(),
             &signer_a,
             &feed_id,
@@ -1749,82 +1640,63 @@ fn oracle_aggregation_rejects_value_overflow_and_all_outlier_quorum_collapse() {
             request,
             i128::MAX,
         ),
-    }
-    .execute(&provider_a, &mut stx)
-    .expect("submit oversized value");
-    assert_rejects_with(
-        AggregateOracleFeed {
-            feed_id: feed_id.clone(),
-            slot: 1,
-            request_hash: request,
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&provider_a, &mut stx),
+    );
+    assert_aggregation_rejected(
+        &mut stx,
+        &provider_a,
+        feed_id.clone(),
+        1,
+        request,
         "observation value too long",
     );
 
     let (state, _, _, _) = oracle_state_with_accounts(&[provider_a.clone(), provider_b.clone()]);
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    let mut config = feed_config(
-        feed_id.clone(),
-        vec![provider_a.clone(), provider_b.clone()],
-    );
+    let mut config = two_provider_feed(&feed_id, &provider_a, &provider_b);
     config.min_signers = 1;
     config.outlier_policy = OutlierPolicy::Absolute(AbsoluteOutlier { max_delta: 0 });
-    execute_boxed(RegisterOracleFeed { feed: config }, &provider_a, &mut stx)
-        .expect("register strict outlier feed");
+    register_feed(&mut stx, &provider_a, config);
 
     let request = Hash::new(b"all-outliers");
     for (provider, signer, value) in [
         (&provider_a, &signer_a, 0_i128),
         (&provider_b, &signer_b, 10_i128),
     ] {
-        SubmitOracleObservation {
-            observation: observation(provider.clone(), signer, &feed_id, 2, request, value),
-        }
-        .execute(provider, &mut stx)
-        .expect("submit outlier candidate");
+        submit_observation(
+            &mut stx,
+            provider,
+            observation(provider.clone(), signer, &feed_id, 2, request, value),
+        );
     }
-    assert_rejects_with(
-        AggregateOracleFeed {
-            feed_id,
-            slot: 2,
-            request_hash: request,
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&provider_a, &mut stx),
+    assert_aggregation_rejected(
+        &mut stx,
+        &provider_a,
+        feed_id,
+        2,
+        request,
         "insufficient oracle quorum",
     );
 }
 
 #[test]
 fn oracle_aggregation_rejects_error_rate_spikes_and_mismatched_error_quorum() {
-    let (provider_a, signer_a) = iroha_test_samples::gen_account_in("validators");
-    let (provider_b, signer_b) = iroha_test_samples::gen_account_in("validators");
+    let ((provider_a, signer_a), (provider_b, signer_b)) = oracle_participants();
     let feed_id: FeedId = "error_outcome_adversarial".parse().expect("feed id");
 
     let (state, _, _, _) = oracle_state_with_accounts(&[provider_a.clone(), provider_b.clone()]);
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    let mut config = feed_config(
-        feed_id.clone(),
-        vec![provider_a.clone(), provider_b.clone()],
-    );
+    let mut config = two_provider_feed(&feed_id, &provider_a, &provider_b);
     config.min_signers = 1;
     config.max_error_rate_bps = 250;
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: config.clone(),
-        },
-        &provider_a,
-        &mut stx,
-    )
-    .expect("register feed");
+    register_feed(&mut stx, &provider_a, config.clone());
 
     let request = Hash::new(b"error-rate-spike");
-    SubmitOracleObservation {
-        observation: error_observation(
+    submit_observation(
+        &mut stx,
+        &provider_a,
+        error_observation(
             provider_a.clone(),
             &signer_a,
             &feed_id,
@@ -1832,42 +1704,28 @@ fn oracle_aggregation_rejects_error_rate_spikes_and_mismatched_error_quorum() {
             request,
             ObservationErrorCode::Timeout,
         ),
-    }
-    .execute(&provider_a, &mut stx)
-    .expect("submit error observation");
-    SubmitOracleObservation {
-        observation: observation(provider_b.clone(), &signer_b, &feed_id, 1, request, 100),
-    }
-    .execute(&provider_b, &mut stx)
-    .expect("submit value observation");
-    assert_rejects_with(
-        AggregateOracleFeed {
-            feed_id: feed_id.clone(),
-            slot: 1,
-            request_hash: request,
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&provider_a, &mut stx),
+    );
+    submit_observation(
+        &mut stx,
+        &provider_b,
+        observation(provider_b.clone(), &signer_b, &feed_id, 1, request, 100),
+    );
+    assert_aggregation_rejected(
+        &mut stx,
+        &provider_a,
+        feed_id.clone(),
+        1,
+        request,
         "oracle error rate exceeded",
     );
 
     let (state, _, _, _) = oracle_state_with_accounts(&[provider_a.clone(), provider_b.clone()]);
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    let mut config = feed_config(
-        feed_id.clone(),
-        vec![provider_a.clone(), provider_b.clone()],
-    );
+    let mut config = two_provider_feed(&feed_id, &provider_a, &provider_b);
     config.min_signers = 2;
     config.max_error_rate_bps = 10_000;
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: config.clone(),
-        },
-        &provider_a,
-        &mut stx,
-    )
-    .expect("register feed");
+    register_feed(&mut stx, &provider_a, config.clone());
 
     let request = Hash::new(b"mismatched-error-quorum");
     for (provider, signer, code) in [
@@ -1878,28 +1736,25 @@ fn oracle_aggregation_rejects_error_rate_spikes_and_mismatched_error_quorum() {
         ),
         (&provider_b, &signer_b, ObservationErrorCode::Timeout),
     ] {
-        SubmitOracleObservation {
-            observation: error_observation(provider.clone(), signer, &feed_id, 2, request, code),
-        }
-        .execute(provider, &mut stx)
-        .expect("submit error observation");
+        submit_observation(
+            &mut stx,
+            provider,
+            error_observation(provider.clone(), signer, &feed_id, 2, request, code),
+        );
     }
-    assert_rejects_with(
-        AggregateOracleFeed {
-            feed_id,
-            slot: 2,
-            request_hash: request,
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&provider_a, &mut stx),
+    assert_aggregation_rejected(
+        &mut stx,
+        &provider_a,
+        feed_id,
+        2,
+        request,
         "insufficient oracle quorum",
     );
 }
 
 #[test]
 fn oracle_dispute_rejects_non_feed_target_wrong_request_and_missing_resolution() {
-    let (challenger, challenger_signer) = iroha_test_samples::gen_account_in("validators");
-    let (target, target_signer) = iroha_test_samples::gen_account_in("validators");
+    let ((challenger, challenger_signer), (target, target_signer)) = oracle_participants();
     let (outsider, _) = iroha_test_samples::gen_account_in("validators");
     let feed_id: FeedId = "dispute_exact_anchor_guards".parse().expect("feed id");
     let (state, _, _, _) =
@@ -1909,14 +1764,7 @@ fn oracle_dispute_rejects_non_feed_target_wrong_request_and_missing_resolution()
     let mut stx = sb.transaction();
     let mut config = feed_config(feed_id.clone(), vec![challenger.clone(), target.clone()]);
     config.min_signers = 2;
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: config.clone(),
-        },
-        &challenger,
-        &mut stx,
-    )
-    .expect("register feed");
+    register_feed(&mut stx, &challenger, config.clone());
 
     let request = Hash::new(b"exact-dispute-anchor");
     aggregate_round(
@@ -1979,8 +1827,7 @@ fn oracle_dispute_rejects_non_feed_target_wrong_request_and_missing_resolution()
 
 #[test]
 fn oracle_dispute_rejects_old_version_anchor_after_feed_upgrade() {
-    let (challenger, challenger_signer) = iroha_test_samples::gen_account_in("validators");
-    let (target, target_signer) = iroha_test_samples::gen_account_in("validators");
+    let ((challenger, challenger_signer), (target, target_signer)) = oracle_participants();
     let feed_id: FeedId = "dispute_upgrade_anchor_guard".parse().expect("feed id");
     let (state, _, _, _) = oracle_state_with_accounts(&[challenger.clone(), target.clone()]);
 
@@ -1988,14 +1835,7 @@ fn oracle_dispute_rejects_old_version_anchor_after_feed_upgrade() {
     let mut stx = sb.transaction();
     let mut config_v1 = feed_config(feed_id.clone(), vec![challenger.clone(), target.clone()]);
     config_v1.min_signers = 2;
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: config_v1.clone(),
-        },
-        &challenger,
-        &mut stx,
-    )
-    .expect("register v1 feed");
+    register_feed(&mut stx, &challenger, config_v1.clone());
 
     let request = Hash::new(b"old-version-dispute-anchor");
     aggregate_round(
@@ -2037,8 +1877,7 @@ fn oracle_dispute_rejects_old_version_anchor_after_feed_upgrade() {
 
 #[test]
 fn oracle_dispute_rejects_oversized_bond_without_recording_dispute() {
-    let (challenger, challenger_signer) = iroha_test_samples::gen_account_in("validators");
-    let (target, target_signer) = iroha_test_samples::gen_account_in("validators");
+    let ((challenger, challenger_signer), (target, target_signer)) = oracle_participants();
     let feed_id: FeedId = "dispute_bond_guard_feed".parse().expect("feed id");
     let (state, _, _, _) = oracle_state_with_accounts(&[challenger.clone(), target.clone()]);
 
@@ -2046,14 +1885,7 @@ fn oracle_dispute_rejects_oversized_bond_without_recording_dispute() {
     let mut stx = sb.transaction();
     let mut config = feed_config(feed_id.clone(), vec![challenger.clone(), target.clone()]);
     config.min_signers = 2;
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: config.clone(),
-        },
-        &challenger,
-        &mut stx,
-    )
-    .expect("register feed");
+    register_feed(&mut stx, &challenger, config.clone());
 
     let request = Hash::new(b"oversized-bond-dispute");
     aggregate_round(
@@ -2091,8 +1923,7 @@ fn oracle_dispute_rejects_oversized_bond_without_recording_dispute() {
 
 #[test]
 fn oracle_dispute_requires_history_anchor_evidence_and_target_relevance() {
-    let (challenger, challenger_signer) = iroha_test_samples::gen_account_in("validators");
-    let (target, target_signer) = iroha_test_samples::gen_account_in("validators");
+    let ((challenger, challenger_signer), (target, target_signer)) = oracle_participants();
     let (uninvolved, _) = iroha_test_samples::gen_account_in("validators");
     let feed_id: FeedId = "dispute_anchor_guards".parse().expect("feed id");
     let (state, _, _, _) =
@@ -2106,14 +1937,7 @@ fn oracle_dispute_requires_history_anchor_evidence_and_target_relevance() {
     );
     config.min_signers = 2;
     config.committee_size = 3;
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: config.clone(),
-        },
-        &challenger,
-        &mut stx,
-    )
-    .expect("register feed");
+    register_feed(&mut stx, &challenger, config.clone());
 
     let request = Hash::new(b"dispute-anchor");
     assert_rejects_with(
@@ -2178,8 +2002,7 @@ fn oracle_dispute_requires_history_anchor_evidence_and_target_relevance() {
 
 #[test]
 fn oracle_dispute_rejects_stale_duplicate_unauthorized_and_repeat_resolution() {
-    let (challenger, challenger_signer) = iroha_test_samples::gen_account_in("validators");
-    let (target, target_signer) = iroha_test_samples::gen_account_in("validators");
+    let ((challenger, challenger_signer), (target, target_signer)) = oracle_participants();
     let (outsider, _) = iroha_test_samples::gen_account_in("validators");
     let feed_id: FeedId = "dispute_adversarial_guards".parse().expect("feed id");
     let (state, _, _, _) = oracle_state_with_accounts(&[challenger.clone(), target.clone()]);
@@ -2189,14 +2012,7 @@ fn oracle_dispute_rejects_stale_duplicate_unauthorized_and_repeat_resolution() {
     let mut config = feed_config(feed_id.clone(), vec![challenger.clone(), target.clone()]);
     config.min_signers = 2;
     config.dispute_window_slots = nonzero!(1_u64);
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: config.clone(),
-        },
-        &challenger,
-        &mut stx,
-    )
-    .expect("register feed");
+    register_feed(&mut stx, &challenger, config.clone());
 
     let stale_request = Hash::new(b"stale-dispute");
     aggregate_round(
@@ -2319,39 +2135,29 @@ fn oracle_change_votes_reject_missing_permission_and_stage_jumps() {
         &provider,
         oracle_permission::CanProposeOracleChange,
     );
-    let mut state = State::with_telemetry(
-        world,
-        Kura::blank_kura_for_testing(),
-        LiveQueryStore::start_test(),
-        test_telemetry(),
-    );
-    state.set_oracle(oracle_config());
+    let state = state_with_oracle(world, oracle_config());
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
     let change_id = OracleChangeId(Hash::new(b"stage-missing-permission"));
-    execute_boxed(
-        ProposeOracleChange {
-            change_id,
-            feed: feed_config(feed_id.clone(), vec![provider.clone()]),
-            class: OracleChangeClass::Low,
-            payload_hash: Hash::new(b"payload"),
-            evidence_hashes: Vec::new(),
-        },
-        &provider,
+    propose_oracle_change(
         &mut stx,
+        &provider,
+        change_id,
+        feed_config(feed_id.clone(), vec![provider.clone()]),
+        OracleChangeClass::Low,
+        Hash::new(b"payload"),
+        Vec::new(),
     )
     .expect("propose change");
     assert_rejects_with(
-        execute_boxed(
-            VoteOracleChangeStage {
-                change_id,
-                stage: OracleChangeStage::Intake,
-                approve: true,
-                evidence_hashes: Vec::new(),
-            },
-            &provider,
+        vote_oracle_change(
             &mut stx,
+            &provider,
+            change_id,
+            OracleChangeStage::Intake,
+            true,
+            Vec::new(),
         ),
         "does not have `CanVoteOracleChangeStage`",
     );
@@ -2359,66 +2165,52 @@ fn oracle_change_votes_reject_missing_permission_and_stage_jumps() {
     let (provider, _) = iroha_test_samples::gen_account_in("validators");
     let feed_id: FeedId = "stage_jump_feed".parse().expect("feed id");
     let world = world_with_providers(std::slice::from_ref(&provider));
-    let mut state = State::with_telemetry(
-        world,
-        Kura::blank_kura_for_testing(),
-        LiveQueryStore::start_test(),
-        test_telemetry(),
-    );
     let mut cfg = oracle_config();
     cfg.governance.intake_min_votes = nonzero!(1_usize);
     cfg.governance.rules_min_votes = nonzero!(1_usize);
-    state.set_oracle(cfg);
+    let state = state_with_oracle(world, cfg);
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
     let change_id = OracleChangeId(Hash::new(b"stage-jump"));
-    execute_boxed(
-        ProposeOracleChange {
-            change_id,
-            feed: feed_config(feed_id, vec![provider.clone()]),
-            class: OracleChangeClass::Low,
-            payload_hash: Hash::new(b"payload"),
-            evidence_hashes: Vec::new(),
-        },
-        &provider,
+    propose_oracle_change(
         &mut stx,
+        &provider,
+        change_id,
+        feed_config(feed_id, vec![provider.clone()]),
+        OracleChangeClass::Low,
+        Hash::new(b"payload"),
+        Vec::new(),
     )
     .expect("propose change");
     assert_rejects_with(
-        execute_boxed(
-            VoteOracleChangeStage {
-                change_id,
-                stage: OracleChangeStage::RulesCommittee,
-                approve: true,
-                evidence_hashes: Vec::new(),
-            },
-            &provider,
+        vote_oracle_change(
             &mut stx,
+            &provider,
+            change_id,
+            OracleChangeStage::RulesCommittee,
+            true,
+            Vec::new(),
         ),
         "cannot vote future oracle change stage",
     );
-    execute_boxed(
-        VoteOracleChangeStage {
-            change_id,
-            stage: OracleChangeStage::Intake,
-            approve: true,
-            evidence_hashes: Vec::new(),
-        },
-        &provider,
+    vote_oracle_change(
         &mut stx,
+        &provider,
+        change_id,
+        OracleChangeStage::Intake,
+        true,
+        Vec::new(),
     )
     .expect("advance intake");
     assert_rejects_with(
-        execute_boxed(
-            VoteOracleChangeStage {
-                change_id,
-                stage: OracleChangeStage::Intake,
-                approve: true,
-                evidence_hashes: Vec::new(),
-            },
-            &provider,
+        vote_oracle_change(
             &mut stx,
+            &provider,
+            change_id,
+            OracleChangeStage::Intake,
+            true,
+            Vec::new(),
         ),
         "cannot vote past oracle change stage",
     );
@@ -2430,42 +2222,32 @@ fn oracle_change_duplicate_vote_does_not_satisfy_quorum() {
     let (provider_b, _) = iroha_test_samples::gen_account_in("validators");
     let feed_id: FeedId = "duplicate_vote_quorum_feed".parse().expect("feed id");
     let world = world_with_providers(&[provider_a.clone(), provider_b.clone()]);
-    let mut state = State::with_telemetry(
-        world,
-        Kura::blank_kura_for_testing(),
-        LiveQueryStore::start_test(),
-        test_telemetry(),
-    );
     let mut cfg = oracle_config();
     cfg.governance.intake_min_votes = nonzero!(2_usize);
-    state.set_oracle(cfg);
+    let state = state_with_oracle(world, cfg);
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
     let change_id = OracleChangeId(Hash::new(b"duplicate-vote-quorum"));
-    execute_boxed(
-        ProposeOracleChange {
-            change_id,
-            feed: feed_config(feed_id, vec![provider_a.clone()]),
-            class: OracleChangeClass::Low,
-            payload_hash: Hash::new(b"duplicate-vote-payload"),
-            evidence_hashes: Vec::new(),
-        },
-        &provider_a,
+    propose_oracle_change(
         &mut stx,
+        &provider_a,
+        change_id,
+        feed_config(feed_id, vec![provider_a.clone()]),
+        OracleChangeClass::Low,
+        Hash::new(b"duplicate-vote-payload"),
+        Vec::new(),
     )
     .expect("propose change");
 
     for _ in 0..2 {
-        execute_boxed(
-            VoteOracleChangeStage {
-                change_id,
-                stage: OracleChangeStage::Intake,
-                approve: true,
-                evidence_hashes: vec![Hash::new(b"duplicate-vote-evidence")],
-            },
-            &provider_a,
+        vote_oracle_change(
             &mut stx,
+            &provider_a,
+            change_id,
+            OracleChangeStage::Intake,
+            true,
+            vec![Hash::new(b"duplicate-vote-evidence")],
         )
         .expect("duplicate vote is accepted but must not count twice");
     }
@@ -2488,15 +2270,13 @@ fn oracle_change_duplicate_vote_does_not_satisfy_quorum() {
         Some(OracleChangeStage::Intake)
     );
 
-    execute_boxed(
-        VoteOracleChangeStage {
-            change_id,
-            stage: OracleChangeStage::Intake,
-            approve: true,
-            evidence_hashes: vec![Hash::new(b"second-voter-evidence")],
-        },
-        &provider_b,
+    vote_oracle_change(
         &mut stx,
+        &provider_b,
+        change_id,
+        OracleChangeStage::Intake,
+        true,
+        vec![Hash::new(b"second-voter-evidence")],
     )
     .expect("second distinct voter satisfies quorum");
     let proposal = stx
@@ -2528,54 +2308,42 @@ fn oracle_change_stage_permission_is_specific_even_when_role_grants_intake() {
         &provider,
         oracle_permission::CanProposeOracleChange,
     );
-    let mut state = State::with_telemetry(
-        world,
-        Kura::blank_kura_for_testing(),
-        LiveQueryStore::start_test(),
-        test_telemetry(),
-    );
     let mut cfg = oracle_config();
     cfg.governance.intake_min_votes = nonzero!(1_usize);
     cfg.governance.rules_min_votes = nonzero!(1_usize);
-    state.set_oracle(cfg);
+    let state = state_with_oracle(world, cfg);
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
     let change_id = OracleChangeId(Hash::new(b"stage-specific-role"));
-    execute_boxed(
-        ProposeOracleChange {
-            change_id,
-            feed: feed_config(feed_id, vec![provider.clone()]),
-            class: OracleChangeClass::Low,
-            payload_hash: Hash::new(b"stage-specific-role-payload"),
-            evidence_hashes: Vec::new(),
-        },
-        &provider,
+    propose_oracle_change(
         &mut stx,
+        &provider,
+        change_id,
+        feed_config(feed_id, vec![provider.clone()]),
+        OracleChangeClass::Low,
+        Hash::new(b"stage-specific-role-payload"),
+        Vec::new(),
     )
     .expect("propose change");
-    execute_boxed(
-        VoteOracleChangeStage {
-            change_id,
-            stage: OracleChangeStage::Intake,
-            approve: true,
-            evidence_hashes: Vec::new(),
-        },
-        &provider,
+    vote_oracle_change(
         &mut stx,
+        &provider,
+        change_id,
+        OracleChangeStage::Intake,
+        true,
+        Vec::new(),
     )
     .expect("role-granted intake vote succeeds");
 
     assert_rejects_with(
-        execute_boxed(
-            VoteOracleChangeStage {
-                change_id,
-                stage: OracleChangeStage::RulesCommittee,
-                approve: true,
-                evidence_hashes: Vec::new(),
-            },
-            &provider,
+        vote_oracle_change(
             &mut stx,
+            &provider,
+            change_id,
+            OracleChangeStage::RulesCommittee,
+            true,
+            Vec::new(),
         ),
         "does not have `CanVoteOracleChangeStage`",
     );
@@ -2586,27 +2354,7 @@ fn oracle_change_proposal_rejects_invalid_feeds_and_terminal_enacted_operations(
     let (provider, _) = iroha_test_samples::gen_account_in("validators");
     let feed_id: FeedId = "change_invalid_feed_guard".parse().expect("feed id");
     let world = world_with_providers(std::slice::from_ref(&provider));
-    let mut state = State::with_telemetry(
-        world,
-        Kura::blank_kura_for_testing(),
-        LiveQueryStore::start_test(),
-        test_telemetry(),
-    );
-    let mut cfg = oracle_config();
-    cfg.governance.intake_min_votes = nonzero!(1_usize);
-    cfg.governance.rules_min_votes = nonzero!(1_usize);
-    cfg.governance.cop_min_votes = OracleChangeThresholds {
-        low: nonzero!(1_usize),
-        medium: nonzero!(1_usize),
-        high: nonzero!(1_usize),
-    };
-    cfg.governance.technical_min_votes = nonzero!(1_usize);
-    cfg.governance.policy_jury_min_votes = OracleChangeThresholds {
-        low: nonzero!(1_usize),
-        medium: nonzero!(1_usize),
-        high: nonzero!(1_usize),
-    };
-    state.set_oracle(cfg);
+    let state = state_with_oracle(world, single_voter_oracle_config());
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
@@ -2614,16 +2362,14 @@ fn oracle_change_proposal_rejects_invalid_feeds_and_terminal_enacted_operations(
         feed_config(feed_id.clone(), vec![provider.clone(), provider.clone()]);
     duplicate_provider.committee_size = 2;
     assert_rejects_with(
-        execute_boxed(
-            ProposeOracleChange {
-                change_id: OracleChangeId(Hash::new(b"invalid-duplicate-provider-change")),
-                feed: duplicate_provider,
-                class: OracleChangeClass::Low,
-                payload_hash: Hash::new(b"invalid-duplicate-provider-payload"),
-                evidence_hashes: Vec::new(),
-            },
-            &provider,
+        propose_oracle_change(
             &mut stx,
+            &provider,
+            OracleChangeId(Hash::new(b"invalid-duplicate-provider-change")),
+            duplicate_provider,
+            OracleChangeClass::Low,
+            Hash::new(b"invalid-duplicate-provider-payload"),
+            Vec::new(),
         ),
         "duplicate oracle provider",
     );
@@ -2631,31 +2377,27 @@ fn oracle_change_proposal_rejects_invalid_feeds_and_terminal_enacted_operations(
     let mut invalid_quorum = feed_config(feed_id.clone(), vec![provider.clone()]);
     invalid_quorum.min_signers = 2;
     assert_rejects_with(
-        execute_boxed(
-            ProposeOracleChange {
-                change_id: OracleChangeId(Hash::new(b"invalid-quorum-change")),
-                feed: invalid_quorum,
-                class: OracleChangeClass::Low,
-                payload_hash: Hash::new(b"invalid-quorum-payload"),
-                evidence_hashes: Vec::new(),
-            },
-            &provider,
+        propose_oracle_change(
             &mut stx,
+            &provider,
+            OracleChangeId(Hash::new(b"invalid-quorum-change")),
+            invalid_quorum,
+            OracleChangeClass::Low,
+            Hash::new(b"invalid-quorum-payload"),
+            Vec::new(),
         ),
         "min_signers 2 exceeds committee_size 1",
     );
 
     let change_id = OracleChangeId(Hash::new(b"enacted-terminal-change"));
-    execute_boxed(
-        ProposeOracleChange {
-            change_id,
-            feed: feed_config(feed_id, vec![provider.clone()]),
-            class: OracleChangeClass::Low,
-            payload_hash: Hash::new(b"enacted-terminal-payload"),
-            evidence_hashes: Vec::new(),
-        },
-        &provider,
+    propose_oracle_change(
         &mut stx,
+        &provider,
+        change_id,
+        feed_config(feed_id, vec![provider.clone()]),
+        OracleChangeClass::Low,
+        Hash::new(b"enacted-terminal-payload"),
+        Vec::new(),
     )
     .expect("propose valid change");
     for stage in [
@@ -2666,41 +2408,28 @@ fn oracle_change_proposal_rejects_invalid_feeds_and_terminal_enacted_operations(
         OracleChangeStage::PolicyJury,
         OracleChangeStage::Enactment,
     ] {
-        execute_boxed(
-            VoteOracleChangeStage {
-                change_id,
-                stage,
-                approve: true,
-                evidence_hashes: Vec::new(),
-            },
-            &provider,
-            &mut stx,
-        )
-        .expect("advance valid change");
+        vote_oracle_change(&mut stx, &provider, change_id, stage, true, Vec::new())
+            .expect("advance valid change");
     }
 
     assert_rejects_with(
-        execute_boxed(
-            VoteOracleChangeStage {
-                change_id,
-                stage: OracleChangeStage::Enactment,
-                approve: true,
-                evidence_hashes: Vec::new(),
-            },
-            &provider,
+        vote_oracle_change(
             &mut stx,
+            &provider,
+            change_id,
+            OracleChangeStage::Enactment,
+            true,
+            Vec::new(),
         ),
         "already finalized",
     );
     assert_rejects_with(
-        execute_boxed(
-            RollbackOracleChange {
-                change_id,
-                stage: None,
-                reason: "too late after enactment".to_string(),
-            },
-            &provider,
+        rollback_oracle_change(
             &mut stx,
+            &provider,
+            change_id,
+            None,
+            "too late after enactment",
         ),
         "already finalized",
     );
@@ -2711,64 +2440,44 @@ fn oracle_change_rejects_vote_and_rollback_after_terminal_rejection() {
     let (provider, _) = iroha_test_samples::gen_account_in("validators");
     let feed_id: FeedId = "change_terminal_guard_feed".parse().expect("feed id");
     let world = world_with_providers(std::slice::from_ref(&provider));
-    let mut state = State::with_telemetry(
-        world,
-        Kura::blank_kura_for_testing(),
-        LiveQueryStore::start_test(),
-        test_telemetry(),
-    );
-    state.set_oracle(oracle_config());
+    let state = state_with_oracle(world, oracle_config());
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
     let change_id = OracleChangeId(Hash::new(b"terminal-change"));
-    execute_boxed(
-        ProposeOracleChange {
-            change_id,
-            feed: feed_config(feed_id, vec![provider.clone()]),
-            class: OracleChangeClass::Low,
-            payload_hash: Hash::new(b"terminal-payload"),
-            evidence_hashes: Vec::new(),
-        },
-        &provider,
+    propose_oracle_change(
         &mut stx,
+        &provider,
+        change_id,
+        feed_config(feed_id, vec![provider.clone()]),
+        OracleChangeClass::Low,
+        Hash::new(b"terminal-payload"),
+        Vec::new(),
     )
     .expect("propose change");
-    execute_boxed(
-        VoteOracleChangeStage {
-            change_id,
-            stage: OracleChangeStage::Intake,
-            approve: false,
-            evidence_hashes: vec![Hash::new(b"reject-evidence")],
-        },
-        &provider,
+    vote_oracle_change(
         &mut stx,
+        &provider,
+        change_id,
+        OracleChangeStage::Intake,
+        false,
+        vec![Hash::new(b"reject-evidence")],
     )
     .expect("reject intake");
 
     assert_rejects_with(
-        execute_boxed(
-            VoteOracleChangeStage {
-                change_id,
-                stage: OracleChangeStage::Intake,
-                approve: true,
-                evidence_hashes: Vec::new(),
-            },
-            &provider,
+        vote_oracle_change(
             &mut stx,
+            &provider,
+            change_id,
+            OracleChangeStage::Intake,
+            true,
+            Vec::new(),
         ),
         "already finalized",
     );
     assert_rejects_with(
-        execute_boxed(
-            RollbackOracleChange {
-                change_id,
-                stage: None,
-                reason: "too late".to_string(),
-            },
-            &provider,
-            &mut stx,
-        ),
+        rollback_oracle_change(&mut stx, &provider, change_id, None, "too late"),
         "already finalized",
     );
 }
@@ -2778,61 +2487,36 @@ fn oracle_change_rejects_duplicate_id_and_late_enactment_conflict() {
     let (provider, _) = iroha_test_samples::gen_account_in("validators");
     let feed_id: FeedId = "change_late_conflict_feed".parse().expect("feed id");
     let world = world_with_providers(std::slice::from_ref(&provider));
-    let mut state = State::with_telemetry(
-        world,
-        Kura::blank_kura_for_testing(),
-        LiveQueryStore::start_test(),
-        test_telemetry(),
-    );
-    let mut cfg = oracle_config();
-    cfg.governance.intake_min_votes = nonzero!(1_usize);
-    cfg.governance.rules_min_votes = nonzero!(1_usize);
-    cfg.governance.cop_min_votes = OracleChangeThresholds {
-        low: nonzero!(1_usize),
-        medium: nonzero!(1_usize),
-        high: nonzero!(1_usize),
-    };
-    cfg.governance.technical_min_votes = nonzero!(1_usize);
-    cfg.governance.policy_jury_min_votes = OracleChangeThresholds {
-        low: nonzero!(1_usize),
-        medium: nonzero!(1_usize),
-        high: nonzero!(1_usize),
-    };
-    state.set_oracle(cfg);
+    let state = state_with_oracle(world, single_voter_oracle_config());
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
     let change_id = OracleChangeId(Hash::new(b"change-duplicate-conflict"));
     let feed = feed_config(feed_id.clone(), vec![provider.clone()]);
-    execute_boxed(
-        ProposeOracleChange {
-            change_id,
-            feed: feed.clone(),
-            class: OracleChangeClass::Low,
-            payload_hash: Hash::new(b"change-conflict-payload"),
-            evidence_hashes: vec![Hash::new(b"change-conflict-evidence")],
-        },
-        &provider,
+    propose_oracle_change(
         &mut stx,
+        &provider,
+        change_id,
+        feed.clone(),
+        OracleChangeClass::Low,
+        Hash::new(b"change-conflict-payload"),
+        vec![Hash::new(b"change-conflict-evidence")],
     )
     .expect("propose change");
     assert_rejects_with(
-        execute_boxed(
-            ProposeOracleChange {
-                change_id,
-                feed: feed.clone(),
-                class: OracleChangeClass::Low,
-                payload_hash: Hash::new(b"duplicate-payload"),
-                evidence_hashes: Vec::new(),
-            },
-            &provider,
+        propose_oracle_change(
             &mut stx,
+            &provider,
+            change_id,
+            feed.clone(),
+            OracleChangeClass::Low,
+            Hash::new(b"duplicate-payload"),
+            Vec::new(),
         ),
         "already exists",
     );
 
-    execute_boxed(RegisterOracleFeed { feed }, &provider, &mut stx)
-        .expect("register conflicting feed before enactment");
+    register_feed(&mut stx, &provider, feed);
 
     for stage in [
         OracleChangeStage::Intake,
@@ -2841,29 +2525,18 @@ fn oracle_change_rejects_duplicate_id_and_late_enactment_conflict() {
         OracleChangeStage::TechnicalAudit,
         OracleChangeStage::PolicyJury,
     ] {
-        execute_boxed(
-            VoteOracleChangeStage {
-                change_id,
-                stage,
-                approve: true,
-                evidence_hashes: Vec::new(),
-            },
-            &provider,
-            &mut stx,
-        )
-        .expect("advance change stage");
+        vote_oracle_change(&mut stx, &provider, change_id, stage, true, Vec::new())
+            .expect("advance change stage");
     }
 
     assert_rejects_with(
-        execute_boxed(
-            VoteOracleChangeStage {
-                change_id,
-                stage: OracleChangeStage::Enactment,
-                approve: true,
-                evidence_hashes: Vec::new(),
-            },
-            &provider,
+        vote_oracle_change(
             &mut stx,
+            &provider,
+            change_id,
+            OracleChangeStage::Enactment,
+            true,
+            Vec::new(),
         ),
         "already registered with version 1 (incoming 1)",
     );
@@ -2877,105 +2550,81 @@ fn oracle_change_rejects_unauthorized_proposal_unknown_change_and_rollback_stage
         DomainId::try_new("validators", "universal").expect("domain");
     let domain = Domain::new(validator_domain_id).build(&provider);
     let account = Account::new(provider.clone()).build(&provider);
-    let mut state = State::with_telemetry(
-        World::with([domain], [account], []),
-        Kura::blank_kura_for_testing(),
-        LiveQueryStore::start_test(),
-        test_telemetry(),
-    );
-    state.set_oracle(oracle_config());
+    let state = state_with_oracle(World::with([domain], [account], []), oracle_config());
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
     assert_rejects_with(
-        execute_boxed(
-            ProposeOracleChange {
-                change_id: OracleChangeId(Hash::new(b"unauthorized-proposal")),
-                feed: feed_config(feed_id.clone(), vec![provider.clone()]),
-                class: OracleChangeClass::Low,
-                payload_hash: Hash::new(b"unauthorized-payload"),
-                evidence_hashes: Vec::new(),
-            },
-            &provider,
+        propose_oracle_change(
             &mut stx,
+            &provider,
+            OracleChangeId(Hash::new(b"unauthorized-proposal")),
+            feed_config(feed_id.clone(), vec![provider.clone()]),
+            OracleChangeClass::Low,
+            Hash::new(b"unauthorized-payload"),
+            Vec::new(),
         ),
         "does not have `CanProposeOracleChange`",
     );
 
     let world = world_with_providers(std::slice::from_ref(&provider));
-    let mut state = State::with_telemetry(
-        world,
-        Kura::blank_kura_for_testing(),
-        LiveQueryStore::start_test(),
-        test_telemetry(),
-    );
     let mut cfg = oracle_config();
     cfg.governance.intake_min_votes = nonzero!(1_usize);
-    state.set_oracle(cfg);
+    let state = state_with_oracle(world, cfg);
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
     let change_id = OracleChangeId(Hash::new(b"rollback-stage-jump"));
-    execute_boxed(
-        ProposeOracleChange {
-            change_id,
-            feed: feed_config(feed_id, vec![provider.clone()]),
-            class: OracleChangeClass::Low,
-            payload_hash: Hash::new(b"rollback-payload"),
-            evidence_hashes: Vec::new(),
-        },
-        &provider,
+    propose_oracle_change(
         &mut stx,
+        &provider,
+        change_id,
+        feed_config(feed_id, vec![provider.clone()]),
+        OracleChangeClass::Low,
+        Hash::new(b"rollback-payload"),
+        Vec::new(),
     )
     .expect("propose change");
 
     assert_rejects_with(
-        execute_boxed(
-            RollbackOracleChange {
-                change_id,
-                stage: Some(OracleChangeStage::RulesCommittee),
-                reason: "skip forward".to_string(),
-            },
-            &provider,
+        rollback_oracle_change(
             &mut stx,
+            &provider,
+            change_id,
+            Some(OracleChangeStage::RulesCommittee),
+            "skip forward",
         ),
         "cannot roll back future oracle change stage",
     );
 
-    execute_boxed(
-        VoteOracleChangeStage {
-            change_id,
-            stage: OracleChangeStage::Intake,
-            approve: true,
-            evidence_hashes: Vec::new(),
-        },
-        &provider,
+    vote_oracle_change(
         &mut stx,
+        &provider,
+        change_id,
+        OracleChangeStage::Intake,
+        true,
+        Vec::new(),
     )
     .expect("advance intake");
 
     assert_rejects_with(
-        execute_boxed(
-            RollbackOracleChange {
-                change_id,
-                stage: Some(OracleChangeStage::Intake),
-                reason: "skip backward".to_string(),
-            },
-            &provider,
+        rollback_oracle_change(
             &mut stx,
+            &provider,
+            change_id,
+            Some(OracleChangeStage::Intake),
+            "skip backward",
         ),
         "cannot roll back past oracle change stage",
     );
 
     assert_rejects_with(
-        execute_boxed(
-            RollbackOracleChange {
-                change_id: OracleChangeId(Hash::new(b"missing-change")),
-                stage: None,
-                reason: "missing".to_string(),
-            },
-            &provider,
+        rollback_oracle_change(
             &mut stx,
+            &provider,
+            OracleChangeId(Hash::new(b"missing-change")),
+            None,
+            "missing",
         ),
         "is not registered",
     );
@@ -2983,25 +2632,14 @@ fn oracle_change_rejects_unauthorized_proposal_unknown_change_and_rollback_stage
 
 #[test]
 fn oracle_queries_return_feeds_history_stats_disputes_changes_and_bindings() {
-    let (provider_a, signer_a) = iroha_test_samples::gen_account_in("validators");
-    let (provider_b, signer_b) = iroha_test_samples::gen_account_in("validators");
+    let ((provider_a, signer_a), (provider_b, signer_b)) = oracle_participants();
     let feed_id: FeedId = "query_surface_feed".parse().expect("feed id");
     let (state, _, _, _) = oracle_state_with_accounts(&[provider_a.clone(), provider_b.clone()]);
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    let config = feed_config(
-        feed_id.clone(),
-        vec![provider_a.clone(), provider_b.clone()],
-    );
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: config.clone(),
-        },
-        &provider_a,
-        &mut stx,
-    )
-    .expect("register feed");
+    let config = two_provider_feed(&feed_id, &provider_a, &provider_b);
+    register_feed(&mut stx, &provider_a, config.clone());
     let request = Hash::new(b"query-request");
     aggregate_round(
         &mut stx,
@@ -3029,19 +2667,17 @@ fn oracle_queries_return_feeds_history_stats_disputes_changes_and_bindings() {
     let dispute_id = dispute_id(&feed_id, 10, request, &provider_a, &provider_b);
     let change_id = OracleChangeId(Hash::new(b"query-change"));
     let change_feed_id: FeedId = "query_change_feed".parse().expect("feed id");
-    execute_boxed(
-        ProposeOracleChange {
-            change_id,
-            feed: feed_config(
-                change_feed_id.clone(),
-                vec![provider_a.clone(), provider_b.clone()],
-            ),
-            class: OracleChangeClass::Low,
-            payload_hash: Hash::new(b"query-change-payload"),
-            evidence_hashes: Vec::new(),
-        },
-        &provider_a,
+    propose_oracle_change(
         &mut stx,
+        &provider_a,
+        change_id,
+        feed_config(
+            change_feed_id.clone(),
+            vec![provider_a.clone(), provider_b.clone()],
+        ),
+        OracleChangeClass::Low,
+        Hash::new(b"query-change-payload"),
+        Vec::new(),
     )
     .expect("propose change");
 
@@ -3155,8 +2791,7 @@ fn oracle_queries_return_feeds_history_stats_disputes_changes_and_bindings() {
 
 #[test]
 fn oracle_iter_queries_do_not_leak_unrelated_feed_records() {
-    let (provider_a, signer_a) = iroha_test_samples::gen_account_in("validators");
-    let (provider_b, signer_b) = iroha_test_samples::gen_account_in("validators");
+    let ((provider_a, signer_a), (provider_b, signer_b)) = oracle_participants();
     let feed_a: FeedId = "query_isolation_a".parse().expect("feed id");
     let feed_b: FeedId = "query_isolation_b".parse().expect("feed id");
     let missing_feed: FeedId = "query_isolation_missing".parse().expect("feed id");
@@ -3165,13 +2800,9 @@ fn oracle_iter_queries_do_not_leak_unrelated_feed_records() {
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
     for feed_id in [&feed_a, &feed_b] {
-        let mut config = feed_config(
-            feed_id.clone(),
-            vec![provider_a.clone(), provider_b.clone()],
-        );
+        let mut config = two_provider_feed(&feed_id, &provider_a, &provider_b);
         config.min_signers = 2;
-        execute_boxed(RegisterOracleFeed { feed: config }, &provider_a, &mut stx)
-            .expect("register feed");
+        register_feed(&mut stx, &provider_a, config);
     }
 
     let request_a = Hash::new(b"query-isolation-a");
@@ -3302,8 +2933,7 @@ fn asset_value(view: &impl WorldReadOnly, asset_id: &AssetId) -> Quantity {
 
 #[test]
 fn oracle_applies_rewards_and_penalties() {
-    let (provider_a, signer_a) = iroha_test_samples::gen_account_in("validators");
-    let (provider_b, signer_b) = iroha_test_samples::gen_account_in("validators");
+    let ((provider_a, signer_a), (provider_b, signer_b)) = oracle_participants();
     let (provider_c, signer_c) = iroha_test_samples::gen_account_in("validators");
     let feed_id: FeedId = "price_xor_usd".parse().expect("feed id");
 
@@ -3318,36 +2948,21 @@ fn oracle_applies_rewards_and_penalties() {
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    RegisterOracleFeed {
-        feed: config.clone(),
-    }
-    .execute(&provider_a, &mut stx)
-    .expect("register feed");
+    register_feed(&mut stx, &provider_a, config.clone());
 
     let req = Hash::new(b"reward-penalty");
-    SubmitOracleObservation {
-        observation: observation(provider_a.clone(), &signer_a, &feed_id, 42, req, 10),
+    for (provider, signer, value) in [
+        (&provider_a, &signer_a, 10),
+        (&provider_b, &signer_b, 12),
+        (&provider_c, &signer_c, 100),
+    ] {
+        submit_observation(
+            &mut stx,
+            provider,
+            observation(provider.clone(), signer, &feed_id, 42, req, value),
+        );
     }
-    .execute(&provider_a, &mut stx)
-    .expect("submit observation a");
-    SubmitOracleObservation {
-        observation: observation(provider_b.clone(), &signer_b, &feed_id, 42, req, 12),
-    }
-    .execute(&provider_b, &mut stx)
-    .expect("submit observation b");
-    SubmitOracleObservation {
-        observation: observation(provider_c.clone(), &signer_c, &feed_id, 42, req, 100),
-    }
-    .execute(&provider_c, &mut stx)
-    .expect("submit observation c");
-    AggregateOracleFeed {
-        feed_id: feed_id.clone(),
-        slot: 42,
-        request_hash: req,
-        evidence_hashes: Vec::new(),
-    }
-    .execute(&provider_a, &mut stx)
-    .expect("aggregate slot");
+    aggregate_feed(&mut stx, &provider_a, feed_id.clone(), 42, req, Vec::new());
     stx.apply();
     sb.commit().expect("commit block");
 
@@ -3406,8 +3021,7 @@ fn oracle_applies_rewards_and_penalties() {
 
 #[test]
 fn oracle_dispute_bond_and_resolution_flow() {
-    let (challenger, challenger_signer) = iroha_test_samples::gen_account_in("validators");
-    let (target, target_signer) = iroha_test_samples::gen_account_in("validators");
+    let ((challenger, challenger_signer), (target, target_signer)) = oracle_participants();
     let feed_id: FeedId = "price_xor_usd".parse().expect("feed id");
 
     let (state, asset_def_id, _reward_pool, slash_receiver) =
@@ -3417,11 +3031,7 @@ fn oracle_dispute_bond_and_resolution_flow() {
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
 
-    RegisterOracleFeed {
-        feed: config.clone(),
-    }
-    .execute(&challenger, &mut stx)
-    .expect("register feed");
+    register_feed(&mut stx, &challenger, config.clone());
 
     let slot = 10;
     let request = Hash::new(b"dispute-request");
@@ -3494,26 +3104,7 @@ fn oracle_change_pipeline_applies_feed() {
     let (provider, _) = iroha_test_samples::gen_account_in("validators");
     let feed_id: FeedId = "change_price_feed".parse().expect("feed id");
     let world = world_with_providers(std::slice::from_ref(&provider));
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let telemetry = test_telemetry();
-    let mut state = State::with_telemetry(world, kura, query, telemetry);
-
-    let mut cfg = oracle_config();
-    cfg.governance.intake_min_votes = nonzero!(1_usize);
-    cfg.governance.rules_min_votes = nonzero!(1_usize);
-    cfg.governance.cop_min_votes = OracleChangeThresholds {
-        low: nonzero!(1_usize),
-        medium: nonzero!(1_usize),
-        high: nonzero!(1_usize),
-    };
-    cfg.governance.technical_min_votes = nonzero!(1_usize);
-    cfg.governance.policy_jury_min_votes = OracleChangeThresholds {
-        low: nonzero!(1_usize),
-        medium: nonzero!(1_usize),
-        high: nonzero!(1_usize),
-    };
-    state.set_oracle(cfg);
+    let state = state_with_oracle(world, single_voter_oracle_config());
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
@@ -3580,11 +3171,6 @@ fn oracle_change_deadline_rolls_back() {
     let (provider, _) = iroha_test_samples::gen_account_in("validators");
     let feed_id: FeedId = "change_deadline_feed".parse().expect("feed id");
     let world = world_with_providers(std::slice::from_ref(&provider));
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let telemetry = test_telemetry();
-    let mut state = State::with_telemetry(world, kura, query, telemetry);
-
     let mut cfg = oracle_config();
     cfg.governance.intake_sla_blocks = 1;
     cfg.governance.rules_sla_blocks = 1;
@@ -3592,7 +3178,7 @@ fn oracle_change_deadline_rolls_back() {
     cfg.governance.technical_sla_blocks = 1;
     cfg.governance.policy_jury_sla_blocks = 1;
     cfg.governance.enact_sla_blocks = 1;
-    state.set_oracle(cfg);
+    let state = state_with_oracle(world, cfg);
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
@@ -3674,55 +3260,59 @@ fn twitter_binding_observation(
     Observation { body, signature }
 }
 
+fn twitter_feed_config(provider: &AccountId) -> FeedConfig {
+    let mut feed = iroha_data_model::oracle::kits::twitter_follow_binding().feed_config;
+    feed.providers = vec![provider.clone()];
+    feed.min_signers = 1;
+    feed.committee_size = 1;
+    feed.feed_id = TWITTER_FOLLOW_FEED_ID.parse().expect("feed id");
+    feed
+}
+
+fn twitter_binding_hash(user: &[u8]) -> KeyedHash {
+    KeyedHash::new(
+        defaults::oracle::twitter_binding_pepper_id(),
+        defaults::oracle::twitter_binding_pepper_id(),
+        user,
+    )
+}
+
+fn aggregate_twitter_binding(
+    tx: &mut StateTransaction<'_, '_>,
+    provider: &AccountId,
+    signer: &KeyPair,
+    feed: &FeedConfig,
+    attestation: &TwitterBindingAttestation,
+) {
+    submit_observation(
+        tx,
+        provider,
+        twitter_binding_observation(provider, signer, feed, attestation),
+    );
+    aggregate_feed(
+        tx,
+        provider,
+        feed.feed_id.clone(),
+        attestation.slot,
+        attestation.request_hash,
+        Vec::new(),
+    );
+}
+
 #[test]
 fn record_twitter_binding_updates_registry_and_index() {
     let (provider, signer) = iroha_test_samples::gen_account_in("validators");
-    let feed_id: FeedId = TWITTER_FOLLOW_FEED_ID.parse().expect("feed id");
     let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid-123"));
 
     let (state, _, _, _) = oracle_state_with_accounts(std::slice::from_ref(&provider));
 
-    let kit = iroha_data_model::oracle::kits::twitter_follow_binding();
-    let mut feed_config = kit.feed_config;
-    feed_config.providers = vec![provider.clone()];
-    feed_config.min_signers = 1;
-    feed_config.committee_size = 1;
-    feed_config.feed_id = feed_id.clone();
-    let binding_hash = KeyedHash::new(
-        defaults::oracle::twitter_binding_pepper_id(),
-        defaults::oracle::twitter_binding_pepper_id(),
-        b"user-123",
-    );
+    let feed_config = twitter_feed_config(&provider);
+    let binding_hash = twitter_binding_hash(b"user-123");
     let attestation = twitter_binding_attestation(&feed_config, &uaid, binding_hash.clone(), 1_000);
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    RegisterOracleFeed {
-        feed: feed_config.clone(),
-    }
-    .execute(&provider, &mut stx)
-    .expect("register feed");
-
-    SubmitOracleObservation {
-        observation: twitter_binding_observation(&provider, &signer, &feed_config, &attestation),
-    }
-    .execute(&provider, &mut stx)
-    .expect("submit twitter binding observation");
-    AggregateOracleFeed {
-        feed_id: feed_id.clone(),
-        slot: attestation.slot,
-        request_hash: attestation.request_hash,
-        evidence_hashes: Vec::new(),
-    }
-    .execute(&provider, &mut stx)
-    .expect("aggregate twitter binding slot");
-
-    RecordTwitterBinding {
-        attestation: attestation.clone(),
-        feed_id: feed_id.clone(),
-    }
-    .execute(&provider, &mut stx)
-    .expect("record twitter binding");
+    record_twitter_binding_round(&mut stx, &provider, &signer, &feed_config, &attestation);
     stx.apply();
     sb.commit().expect("commit block");
 
@@ -3752,29 +3342,13 @@ fn record_twitter_binding_rejects_wrong_feed_pepper_missing_history_and_missing_
 
     let (state, _, _, _) = oracle_state_with_accounts(std::slice::from_ref(&provider));
 
-    let kit = iroha_data_model::oracle::kits::twitter_follow_binding();
-    let mut feed_config = kit.feed_config;
-    feed_config.providers = vec![provider.clone()];
-    feed_config.min_signers = 1;
-    feed_config.committee_size = 1;
-    feed_config.feed_id = feed_id.clone();
-    let binding_hash = KeyedHash::new(
-        defaults::oracle::twitter_binding_pepper_id(),
-        defaults::oracle::twitter_binding_pepper_id(),
-        b"user-negative",
-    );
+    let feed_config = twitter_feed_config(&provider);
+    let binding_hash = twitter_binding_hash(b"user-negative");
     let attestation = twitter_binding_attestation(&feed_config, &uaid, binding_hash.clone(), 5_000);
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: feed_config.clone(),
-        },
-        &provider,
-        &mut stx,
-    )
-    .expect("register twitter feed");
+    register_feed(&mut stx, &provider, feed_config.clone());
 
     assert_rejects_with(
         execute_boxed(
@@ -3834,17 +3408,8 @@ fn record_twitter_binding_rejects_missing_registered_feed_before_binding_lookup(
     let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid-missing-twitter-feed"));
     let (state, _, _, _) = oracle_state_with_accounts(std::slice::from_ref(&provider));
 
-    let kit = iroha_data_model::oracle::kits::twitter_follow_binding();
-    let mut feed_config = kit.feed_config;
-    feed_config.providers = vec![provider.clone()];
-    feed_config.min_signers = 1;
-    feed_config.committee_size = 1;
-    feed_config.feed_id = feed_id.clone();
-    let binding_hash = KeyedHash::new(
-        defaults::oracle::twitter_binding_pepper_id(),
-        defaults::oracle::twitter_binding_pepper_id(),
-        b"user-missing-twitter-feed",
-    );
+    let feed_config = twitter_feed_config(&provider);
+    let binding_hash = twitter_binding_hash(b"user-missing-twitter-feed");
     let attestation = twitter_binding_attestation(&feed_config, &uaid, binding_hash.clone(), 1_000);
 
     let mut sb = state.block(header(1));
@@ -3889,37 +3454,17 @@ fn record_twitter_binding_requires_management_permission_before_history_checks()
         [],
     );
     grant_oracle_operator_permissions(&mut world, &provider);
-    let mut state = State::with_telemetry(
-        world,
-        Kura::blank_kura_for_testing(),
-        LiveQueryStore::start_test(),
-        test_telemetry(),
-    );
-    state.set_oracle(oracle_config());
+    let state = state_with_oracle(world, oracle_config());
 
     let feed_id: FeedId = TWITTER_FOLLOW_FEED_ID.parse().expect("feed id");
     let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid-permission-negative"));
-    let kit = iroha_data_model::oracle::kits::twitter_follow_binding();
-    let mut feed_config = kit.feed_config;
-    feed_config.providers = vec![provider.clone()];
-    feed_config.min_signers = 1;
-    feed_config.committee_size = 1;
-    feed_config.feed_id = feed_id.clone();
-    let binding_hash = KeyedHash::new(
-        defaults::oracle::twitter_binding_pepper_id(),
-        defaults::oracle::twitter_binding_pepper_id(),
-        b"user-permission-negative",
-    );
+    let feed_config = twitter_feed_config(&provider);
+    let binding_hash = twitter_binding_hash(b"user-permission-negative");
     let attestation = twitter_binding_attestation(&feed_config, &uaid, binding_hash.clone(), 1_000);
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    execute_boxed(
-        RegisterOracleFeed { feed: feed_config },
-        &provider,
-        &mut stx,
-    )
-    .expect("register twitter feed");
+    register_feed(&mut stx, &provider, feed_config);
 
     assert_rejects_with(
         execute_boxed(
@@ -3953,42 +3498,14 @@ fn record_twitter_binding_rejects_attestation_value_not_anchored_to_history() {
 
     let (state, _, _, _) = oracle_state_with_accounts(std::slice::from_ref(&provider));
 
-    let kit = iroha_data_model::oracle::kits::twitter_follow_binding();
-    let mut feed_config = kit.feed_config;
-    feed_config.providers = vec![provider.clone()];
-    feed_config.min_signers = 1;
-    feed_config.committee_size = 1;
-    feed_config.feed_id = feed_id.clone();
-    let binding_hash = KeyedHash::new(
-        defaults::oracle::twitter_binding_pepper_id(),
-        defaults::oracle::twitter_binding_pepper_id(),
-        b"user-history-mismatch",
-    );
+    let feed_config = twitter_feed_config(&provider);
+    let binding_hash = twitter_binding_hash(b"user-history-mismatch");
     let attestation = twitter_binding_attestation(&feed_config, &uaid, binding_hash.clone(), 1_000);
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: feed_config.clone(),
-        },
-        &provider,
-        &mut stx,
-    )
-    .expect("register twitter feed");
-    SubmitOracleObservation {
-        observation: twitter_binding_observation(&provider, &signer, &feed_config, &attestation),
-    }
-    .execute(&provider, &mut stx)
-    .expect("submit twitter binding observation");
-    AggregateOracleFeed {
-        feed_id: feed_id.clone(),
-        slot: attestation.slot,
-        request_hash: attestation.request_hash,
-        evidence_hashes: Vec::new(),
-    }
-    .execute(&provider, &mut stx)
-    .expect("aggregate twitter binding slot");
+    register_feed(&mut stx, &provider, feed_config.clone());
+    aggregate_twitter_binding(&mut stx, &provider, &signer, &feed_config, &attestation);
 
     let mut mismatched = attestation;
     mismatched.binding_hash = KeyedHash::new(
@@ -4018,29 +3535,13 @@ fn record_twitter_binding_rejects_version_ttl_and_non_provider_revoke() {
 
     let (state, _, _, _) = oracle_state_with_accounts(&[provider.clone(), outsider.clone()]);
 
-    let kit = iroha_data_model::oracle::kits::twitter_follow_binding();
-    let mut feed_config = kit.feed_config;
-    feed_config.providers = vec![provider.clone()];
-    feed_config.min_signers = 1;
-    feed_config.committee_size = 1;
-    feed_config.feed_id = feed_id.clone();
-    let binding_hash = KeyedHash::new(
-        defaults::oracle::twitter_binding_pepper_id(),
-        defaults::oracle::twitter_binding_pepper_id(),
-        b"user-ttl-negative",
-    );
+    let feed_config = twitter_feed_config(&provider);
+    let binding_hash = twitter_binding_hash(b"user-ttl-negative");
     let attestation = twitter_binding_attestation(&feed_config, &uaid, binding_hash.clone(), 5_000);
 
     let mut sb = state.block(header(1));
     let mut stx = sb.transaction();
-    execute_boxed(
-        RegisterOracleFeed {
-            feed: feed_config.clone(),
-        },
-        &provider,
-        &mut stx,
-    )
-    .expect("register twitter feed");
+    register_feed(&mut stx, &provider, feed_config.clone());
 
     let mut wrong_version = attestation.clone();
     wrong_version.feed_config_version = FeedConfigVersion(2);
@@ -4086,19 +3587,7 @@ fn record_twitter_binding_rejects_version_ttl_and_non_provider_revoke() {
         "below min",
     );
 
-    SubmitOracleObservation {
-        observation: twitter_binding_observation(&provider, &signer, &feed_config, &attestation),
-    }
-    .execute(&provider, &mut stx)
-    .expect("submit twitter binding observation");
-    AggregateOracleFeed {
-        feed_id: feed_id.clone(),
-        slot: attestation.slot,
-        request_hash: attestation.request_hash,
-        evidence_hashes: Vec::new(),
-    }
-    .execute(&provider, &mut stx)
-    .expect("aggregate twitter binding slot");
+    aggregate_twitter_binding(&mut stx, &provider, &signer, &feed_config, &attestation);
     RecordTwitterBinding {
         attestation,
         feed_id,
@@ -4127,17 +3616,8 @@ fn record_twitter_binding_rejects_expired_and_duplicates_and_allows_revoke() {
 
     let (state, _, _, _) = oracle_state_with_accounts(std::slice::from_ref(&provider));
 
-    let kit = iroha_data_model::oracle::kits::twitter_follow_binding();
-    let mut feed_config = kit.feed_config;
-    feed_config.providers = vec![provider.clone()];
-    feed_config.min_signers = 1;
-    feed_config.committee_size = 1;
-    feed_config.feed_id = feed_id.clone();
-    let binding_hash = KeyedHash::new(
-        defaults::oracle::twitter_binding_pepper_id(),
-        defaults::oracle::twitter_binding_pepper_id(),
-        b"user-456",
-    );
+    let feed_config = twitter_feed_config(&provider);
+    let binding_hash = twitter_binding_hash(b"user-456");
     let base_attestation =
         twitter_binding_attestation(&feed_config, &uaid, binding_hash.clone(), 5_000);
 

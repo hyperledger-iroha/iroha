@@ -570,12 +570,12 @@ impl UnregisterBox {
 #[cfg(test)]
 mod tests {
     use iroha_crypto::{Algorithm, KeyPair, PublicKey};
-    use norito::{
-        codec::{Decode, Encode},
-        core::DecodeFromSlice,
-    };
+    use norito::codec::{Decode, Encode};
 
     use super::*;
+    use crate::isi::test_utils::{
+        assert_registry_decodes_named as assert_registry_decodes, assert_slice_roundtrip,
+    };
     use crate::peer::PeerId;
 
     fn public_key(seed: u8) -> PublicKey {
@@ -616,34 +616,6 @@ mod tests {
                 slot: Some(7),
             }),
         }
-    }
-
-    fn assert_slice_roundtrip<T>(value: T)
-    where
-        T: Encode + for<'de> DecodeFromSlice<'de> + PartialEq + core::fmt::Debug,
-    {
-        let bytes = value.encode();
-        let (decoded, used) = T::decode_from_slice(&bytes).expect("decode from slice");
-        assert_eq!(used, bytes.len());
-        assert_eq!(decoded, value);
-    }
-
-    fn assert_registry_decodes<T>(registry: &crate::isi::InstructionRegistry, name: &str, value: T)
-    where
-        T: crate::isi::Instruction
-            + Encode
-            + 'static
-            + norito::core::NoritoSerialize
-            + core::fmt::Debug,
-        for<'de> T: norito::core::NoritoDeserialize<'de>,
-    {
-        let (payload, flags) = norito::codec::encode_with_header_flags(&value);
-        let framed =
-            norito::core::frame_bare_with_header_flags::<T>(&payload, flags).expect("frame isi");
-        let decoded = crate::isi::InstructionRegistry::decode(registry, name, &framed)
-            .unwrap_or_else(|| panic!("registered {name}"))
-            .unwrap_or_else(|err| panic!("decode {name}: {err}"));
-        assert_eq!(crate::isi::Instruction::dyn_encode(&*decoded), payload);
     }
 
     #[test]

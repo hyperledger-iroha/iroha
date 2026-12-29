@@ -2,26 +2,16 @@
 
 use std::collections::BTreeMap;
 
+use crate::common;
+use common::make_raw_pointer_tlv as make_tlv;
 use hex::decode;
-use iroha_crypto::{Hash, Sm2PrivateKey, Sm2PublicKey, Sm3Digest};
+use iroha_crypto::{Sm2PrivateKey, Sm2PublicKey, Sm3Digest};
 use iroha_data_model::prelude::Name;
 use iroha_primitives::json::Json;
 use ivm::{IVM, PointerType, ProgramMetadata, kotodama::compiler::Compiler as KotodamaCompiler};
-mod common;
 
 fn new_sm_host() -> ivm::host::DefaultHost {
     ivm::host::DefaultHost::new().with_sm_enabled(true)
-}
-
-fn make_tlv(pointer_type: PointerType, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(7 + payload.len() + 32);
-    out.extend_from_slice(&(pointer_type as u16).to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = Hash::new(payload).into();
-    out.extend_from_slice(&h);
-    out
 }
 
 fn install_sm_entrypoint(

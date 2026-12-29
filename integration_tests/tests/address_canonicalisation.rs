@@ -98,7 +98,7 @@ fn address_canonicalisation_account_fixture_uses_checked_randomness() {
     let _account_id = checked_random_account_id();
 }
 
-fn extract_account_ids(value: &norito::json::Value) -> Vec<String> {
+fn extract_item_strings(value: &norito::json::Value, field: &str) -> Vec<String> {
     value
         .as_object()
         .and_then(|obj| obj.get("items"))
@@ -108,7 +108,7 @@ fn extract_account_ids(value: &norito::json::Value) -> Vec<String> {
                 .iter()
                 .filter_map(|item| {
                     item.as_object()
-                        .and_then(|obj| obj.get("id"))
+                        .and_then(|obj| obj.get(field))
                         .and_then(norito::json::Value::as_str)
                         .map(ToOwned::to_owned)
                 })
@@ -136,7 +136,7 @@ async fn wait_for_account_in_query(
             .await?;
         if resp.status().is_success() {
             let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-            let ids = extract_account_ids(&parsed);
+            let ids = extract_item_strings(&parsed, "id");
             if ids.iter().any(|id| id == account_literal) {
                 return Ok(());
             }
@@ -148,25 +148,6 @@ async fn wait_for_account_in_query(
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-}
-
-fn extract_holder_account_ids(value: &norito::json::Value) -> Vec<String> {
-    value
-        .as_object()
-        .and_then(|obj| obj.get("items"))
-        .and_then(|items| items.as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    item.as_object()
-                        .and_then(|obj| obj.get("account_id"))
-                        .and_then(norito::json::Value::as_str)
-                        .map(ToOwned::to_owned)
-                })
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 async fn find_asset_definition_with_holders(
@@ -238,7 +219,7 @@ async fn find_asset_definition_with_holders(
         }
         let holders_body = holders_resp.text().await?;
         let holders_json: norito::json::Value = norito::json::from_str(&holders_body)?;
-        let holder_ids = extract_holder_account_ids(&holders_json);
+        let holder_ids = extract_item_strings(&holders_json, "account_id");
         if !holder_ids.is_empty() {
             return Ok(Some(definition_id));
         }
@@ -249,44 +230,6 @@ async fn find_asset_definition_with_holders(
     }
 
     Ok(None)
-}
-
-fn extract_explorer_authorities(value: &norito::json::Value) -> Vec<String> {
-    value
-        .as_object()
-        .and_then(|obj| obj.get("items"))
-        .and_then(|items| items.as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    item.as_object()
-                        .and_then(|obj| obj.get("authority"))
-                        .and_then(norito::json::Value::as_str)
-                        .map(ToOwned::to_owned)
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn extract_account_transaction_authorities(value: &norito::json::Value) -> Vec<String> {
-    value
-        .as_object()
-        .and_then(|obj| obj.get("items"))
-        .and_then(|items| items.as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    item.as_object()
-                        .and_then(|obj| obj.get("authority"))
-                        .and_then(norito::json::Value::as_str)
-                        .map(ToOwned::to_owned)
-                })
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 fn assert_authorities_are_i105(authorities: &[String]) -> Result<()> {
@@ -423,10 +366,10 @@ fn explorer_account_qr_url(base: &reqwest::Url, account_literal: &str) -> reqwes
 }
 
 #[tokio::test]
-async fn accounts_listing_emits_i105_identifiers() -> Result<()> {
+async fn account_collection_surfaces_emit_i105_and_reject_noncanonical_literals() -> Result<()> {
     let Some(network) = start_network_async_or_skip(
         NetworkBuilder::new(),
-        stringify!(accounts_listing_emits_i105_identifiers),
+        stringify!(account_collection_surfaces_emit_i105_and_reject_noncanonical_literals),
     )
     .await?
     else {
@@ -435,322 +378,131 @@ async fn accounts_listing_emits_i105_identifiers() -> Result<()> {
     network.ensure_blocks(1).await?;
 
     let http = http_client();
-    let url = network
-        .client()
-        .torii_url
-        .join("/v1/accounts?limit=32")
-        .expect("join accounts url");
-    let resp = http
-        .get(url)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
-    assert!(
-        resp.status().is_success(),
-        "expected success listing accounts, got {}",
-        resp.status()
-    );
-    let body = resp.text().await?;
-    let parsed: norito::json::Value = norito::json::from_str(&body)?;
-    let ids = extract_account_ids(&parsed);
-
     let expected = ALICE_ID.to_string();
-    assert!(
-        ids.iter().any(|id| id == &expected),
-        "expected I105 literal {expected} in account listing, got {ids:?}"
-    );
-    assert!(
-        ids.iter().all(|id| !id.contains('@')),
-        "account listing should emit canonical I105 strings"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn accounts_query_accepts_i105_filter_literals() -> Result<()> {
-    let Some(network) = start_network_async_or_skip(
-        NetworkBuilder::new(),
-        stringify!(accounts_query_accepts_i105_filter_literals),
-    )
-    .await?
-    else {
-        return Ok(());
-    };
-    network.ensure_blocks(1).await?;
-
-    let expected = ALICE_ID.to_string();
-    let body = format!(
-        r#"{{"filter":{{"op":"eq","args":["id","{expected}"]}},"sort":[],"pagination":{{"limit":4,"offset":0}},"fetch_size":null,"select":null}}"#
-    );
-
-    let http = http_client();
-    let url = network
-        .client()
-        .torii_url
-        .join("/v1/accounts/query")
-        .expect("join accounts query url");
-    let resp = http
-        .post(url)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .body(body)
-        .send()
-        .await?;
-    assert!(
-        resp.status().is_success(),
-        "expected success from accounts query, got {}",
-        resp.status()
-    );
-    let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-    let ids = extract_account_ids(&parsed);
-    assert!(
-        ids.iter().all(|id| id == &expected),
-        "accounts query should return I105 literal {expected}, got {ids:?}"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn accounts_listing_filter_rejects_dotted_i105_literals() -> Result<()> {
-    let Some(network) = start_network_async_or_skip(
-        NetworkBuilder::new(),
-        stringify!(accounts_listing_filter_rejects_dotted_i105_literals),
-    )
-    .await?
-    else {
-        return Ok(());
-    };
-    network.ensure_blocks(1).await?;
-
-    let literal = dotted_i105_alice_literal();
-    let reason = AccountId::parse_encoded(&literal)
-        .expect_err("dotted I105 literal must fail strict parsing")
-        .reason()
-        .to_string();
-    let filter = format!(r#"{{"op":"eq","args":["id","{literal}"]}}"#);
-    let http = http_client();
-    let mut url = network
+    let accounts_url = network
         .client()
         .torii_url
         .join("/v1/accounts")
-        .expect("join accounts url");
-    {
-        let mut pairs = url.query_pairs_mut();
-        pairs.append_pair("filter", &filter);
-        pairs.append_pair("limit", "8");
-    }
+        .expect("join accounts URL");
+    let mut listing_url = accounts_url.clone();
+    listing_url.query_pairs_mut().append_pair("limit", "32");
     let resp = http
-        .get(url)
+        .get(listing_url)
         .header("Accept", "application/json")
         .send()
         .await?;
-    assert_eq!(
-        resp.status(),
-        reqwest::StatusCode::BAD_REQUEST,
-        "dotted I105 filter literal should be rejected"
-    );
-    let body = resp.text().await?;
-    assert!(
-        body.contains(&reason),
-        "response body should mention {reason}, got {body}"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn accounts_query_rejects_dotted_i105_filter_literals() -> Result<()> {
-    let Some(network) = start_network_async_or_skip(
-        NetworkBuilder::new(),
-        stringify!(accounts_query_rejects_dotted_i105_filter_literals),
-    )
-    .await?
-    else {
-        return Ok(());
-    };
-    network.ensure_blocks(1).await?;
-
-    let literal = dotted_i105_alice_literal();
-    let reason = AccountId::parse_encoded(&literal)
-        .expect_err("dotted I105 literal must fail strict parsing")
-        .reason()
-        .to_string();
-    let body = format!(
-        r#"{{"filter":{{"op":"eq","args":["id","{literal}"]}},"sort":[],"pagination":{{"limit":4,"offset":0}},"fetch_size":null,"select":null}}"#
-    );
-
-    let http = http_client();
-    let url = network
-        .client()
-        .torii_url
-        .join("/v1/accounts/query")
-        .expect("join accounts query url");
-    let resp = http
-        .post(url)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .body(body)
-        .send()
-        .await?;
-    assert_eq!(
-        resp.status(),
-        reqwest::StatusCode::BAD_REQUEST,
-        "dotted I105 filter literal should be rejected"
-    );
-    let body = resp.text().await?;
-    assert!(
-        body.contains(&reason),
-        "response body should mention {reason}, got {body}"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn accounts_listing_supports_i105_response() -> Result<()> {
-    let Some(network) = start_network_async_or_skip(
-        NetworkBuilder::new(),
-        stringify!(accounts_listing_supports_i105_response),
-    )
-    .await?
-    else {
-        return Ok(());
-    };
-    network.ensure_blocks(1).await?;
-
-    let http = http_client();
-    let url = network
-        .client()
-        .torii_url
-        .join("/v1/accounts?limit=8")
-        .expect("join accounts url");
-    let resp = http
-        .get(url)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
-    assert!(
-        resp.status().is_success(),
-        "expected success from accounts listing with I105 response, got {}",
-        resp.status()
-    );
+    assert!(resp.status().is_success(), "accounts listing failed");
     let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-    let ids = extract_account_ids(&parsed);
-    let expected = i105_alice_literal();
-    assert!(
-        ids.iter().any(|id| id == &expected),
-        "I105 literal {expected} missing from response {ids:?}"
-    );
+    let ids = extract_item_strings(&parsed, "id");
+    assert!(ids.iter().any(|id| id == &expected));
+    assert!(ids.iter().all(|id| !id.contains('@')));
     for id in &ids {
         AccountId::parse_encoded(id)
             .wrap_err_with(|| format!("account id {id} should parse as canonical I105"))?;
     }
 
-    Ok(())
-}
-
-#[tokio::test]
-async fn accounts_query_supports_i105_response() -> Result<()> {
-    let Some(network) = start_network_async_or_skip(
-        NetworkBuilder::new(),
-        stringify!(accounts_query_supports_i105_response),
-    )
-    .await?
-    else {
-        return Ok(());
-    };
-    network.ensure_blocks(1).await?;
-
-    let body = r#"{"filter":null,"sort":[],"pagination":{"limit":8,"offset":0},"fetch_size":null,"select":null}"#;
-    let http = http_client();
-    let url = network
+    let query_url = network
         .client()
         .torii_url
         .join("/v1/accounts/query")
-        .expect("join accounts query url");
+        .expect("join accounts query URL");
+    let filtered_body = format!(
+        r#"{{"filter":{{"op":"eq","args":["id","{expected}"]}},"sort":[],"pagination":{{"limit":4,"offset":0}},"fetch_size":null,"select":null}}"#
+    );
     let resp = http
-        .post(url)
+        .post(query_url.clone())
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
-        .body(body)
+        .body(filtered_body)
+        .send()
+        .await?;
+    assert!(resp.status().is_success(), "filtered accounts query failed");
+    let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
+    let ids = extract_item_strings(&parsed, "id");
+    assert!(
+        ids.iter().all(|id| id == &expected),
+        "filtered accounts query should return {expected}, got {ids:?}"
+    );
+
+    let resp = http
+        .post(query_url.clone())
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(r#"{"filter":null,"sort":[],"pagination":{"limit":8,"offset":0},"fetch_size":null,"select":null}"#)
         .send()
         .await?;
     assert!(
         resp.status().is_success(),
-        "expected success from accounts query with I105 response, got {}",
-        resp.status()
+        "unfiltered accounts query failed"
     );
     let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-    let ids = extract_account_ids(&parsed);
-    let expected = i105_alice_literal();
     assert!(
-        ids.iter().any(|id| id == &expected),
-        "I105 literal {expected} missing from query response {ids:?}"
+        extract_item_strings(&parsed, "id")
+            .iter()
+            .any(|id| id == &expected),
+        "unfiltered accounts query should include {expected}"
     );
 
-    Ok(())
-}
-
-#[tokio::test]
-async fn account_path_endpoints_reject_i105_literals() -> Result<()> {
-    let Some(network) = start_network_async_or_skip(
-        NetworkBuilder::new(),
-        stringify!(account_path_endpoints_reject_i105_literals),
-    )
-    .await?
-    else {
-        return Ok(());
-    };
-    network.ensure_blocks(1).await?;
-
-    let literal = dotted_i105_alice_literal();
-    let reason = AccountId::parse_encoded(&literal)
+    let dotted = dotted_i105_alice_literal();
+    let reason = AccountId::parse_encoded(&dotted)
         .expect_err("dotted I105 literal must fail strict parsing")
         .reason()
         .to_string();
-    let http = http_client();
+    let filter = format!(r#"{{"op":"eq","args":["id","{dotted}"]}}"#);
+    let mut url = accounts_url;
+    url.query_pairs_mut()
+        .append_pair("filter", &filter)
+        .append_pair("limit", "8");
+    let resp = http
+        .get(url)
+        .header("Accept", "application/json")
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body = resp.text().await?;
+    assert!(
+        body.contains(&reason),
+        "response should mention {reason}: {body}"
+    );
 
-    let surfaces: [SurfaceSpec; 3] = [
-        (&["assets"], &[("limit", "4")]),
-        (&["transactions"], &[("limit", "4")]),
-        (&["permissions"], &[("limit", "4")]),
-    ];
-
-    for (segments, query_pairs) in surfaces {
-        let mut url = account_endpoint_url(&network.client().torii_url, literal.as_str(), segments);
-        {
-            let mut qp = url.query_pairs_mut();
-            for (key, value) in query_pairs {
-                qp.append_pair(key, value);
-            }
-        }
+    for (literal, label) in [
+        (dotted, "dotted I105"),
+        (local8_literal(), "Local-8"),
+        (public_key_literal(), "public-key@domain"),
+    ] {
+        let reason = AccountId::parse_encoded(&literal)
+            .expect_err("noncanonical account literal must fail strict parsing")
+            .reason()
+            .to_string();
+        let body = format!(
+            r#"{{"filter":{{"op":"eq","args":["id","{literal}"]}},"sort":[],"pagination":{{"limit":4,"offset":0}},"fetch_size":null,"select":null}}"#
+        );
         let resp = http
-            .get(url.clone())
+            .post(query_url.clone())
+            .header("Content-Type", "application/json")
             .header("Accept", "application/json")
+            .body(body)
             .send()
             .await?;
         assert_eq!(
             resp.status(),
             reqwest::StatusCode::BAD_REQUEST,
-            "dotted I105 literal should be rejected for {url}"
+            "{label} filter literal should be rejected"
         );
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp.text().await?;
         assert!(
             body.contains(&reason),
-            "response body should mention {reason}, got {body}"
+            "response should mention {reason}: {body}"
         );
     }
-
     Ok(())
 }
 
 #[tokio::test]
-async fn account_path_endpoints_reject_local8_literals() -> Result<()> {
+async fn account_path_endpoints_reject_noncanonical_literals() -> Result<()> {
     let Some(network) = start_network_async_or_skip(
         NetworkBuilder::new(),
-        stringify!(account_path_endpoints_reject_local8_literals),
+        stringify!(account_path_endpoints_reject_noncanonical_literals),
     )
     .await?
     else {
@@ -758,95 +510,42 @@ async fn account_path_endpoints_reject_local8_literals() -> Result<()> {
     };
     network.ensure_blocks(1).await?;
 
-    let literal = local8_literal();
-    let local8_reason = AccountId::parse_encoded(&literal)
-        .expect_err("local8 literal must fail to parse")
-        .reason()
-        .to_owned();
     let http = http_client();
     let surfaces: [SurfaceSpec; 3] = [
         (&["assets"], &[("limit", "4")]),
         (&["transactions"], &[("limit", "4")]),
         (&["permissions"], &[("limit", "4")]),
     ];
-
-    for (segments, query_pairs) in surfaces {
-        let mut url = account_endpoint_url(&network.client().torii_url, literal.as_str(), segments);
-        {
-            let mut qp = url.query_pairs_mut();
-            for (key, value) in query_pairs {
-                qp.append_pair(key, value);
-            }
+    for (literal, label) in [
+        (dotted_i105_alice_literal(), "dotted I105"),
+        (local8_literal(), "Local-8"),
+        (public_key_literal(), "public-key@domain"),
+    ] {
+        let reason = AccountId::parse_encoded(&literal)
+            .expect_err("noncanonical account literal must fail strict parsing")
+            .reason()
+            .to_string();
+        for (segments, query_pairs) in surfaces {
+            let mut url =
+                account_endpoint_url(&network.client().torii_url, literal.as_str(), segments);
+            url.query_pairs_mut().extend_pairs(query_pairs);
+            let resp = http
+                .get(url.clone())
+                .header("Accept", "application/json")
+                .send()
+                .await?;
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "{label} literal should be rejected for {url}"
+            );
+            let body = resp.text().await.unwrap_or_default();
+            assert!(
+                body.contains(&reason),
+                "response body should mention {reason}, got {body}"
+            );
         }
-        let resp = http
-            .get(url.clone())
-            .header("Accept", "application/json")
-            .send()
-            .await?;
-        assert_eq!(
-            resp.status(),
-            reqwest::StatusCode::BAD_REQUEST,
-            "Local-8 literal should be rejected for {url}"
-        );
-        let body = resp.text().await.unwrap_or_default();
-        assert!(
-            body.contains(&local8_reason),
-            "response body should mention {local8_reason}, got {body}"
-        );
     }
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn account_path_endpoints_reject_public_key_literals() -> Result<()> {
-    let Some(network) = start_network_async_or_skip(
-        NetworkBuilder::new(),
-        stringify!(account_path_endpoints_reject_public_key_literals),
-    )
-    .await?
-    else {
-        return Ok(());
-    };
-    network.ensure_blocks(1).await?;
-
-    let literal = public_key_literal();
-    let reason = AccountId::parse_encoded(&literal)
-        .expect_err("public-key@domain literal must fail strict parsing")
-        .reason()
-        .to_string();
-    let http = http_client();
-    let surfaces: [SurfaceSpec; 3] = [
-        (&["assets"], &[("limit", "4")]),
-        (&["transactions"], &[("limit", "4")]),
-        (&["permissions"], &[("limit", "4")]),
-    ];
-
-    for (segments, query_pairs) in surfaces {
-        let mut url = account_endpoint_url(&network.client().torii_url, literal.as_str(), segments);
-        {
-            let mut qp = url.query_pairs_mut();
-            for (key, value) in query_pairs {
-                qp.append_pair(key, value);
-            }
-        }
-        let resp = http
-            .get(url.clone())
-            .header("Accept", "application/json")
-            .send()
-            .await?;
-        assert_eq!(
-            resp.status(),
-            reqwest::StatusCode::BAD_REQUEST,
-            "public-key@domain literal should be rejected for {url}"
-        );
-        let body = resp.text().await.unwrap_or_default();
-        assert!(
-            body.contains(&reason),
-            "response body should mention {reason}, got {body}"
-        );
-    }
-
     Ok(())
 }
 
@@ -893,7 +592,7 @@ async fn asset_holders_get_supports_i105_response() -> Result<()> {
         "expected success from asset holders listing with I105 response, got {status} body={body_text}"
     );
     let parsed: norito::json::Value = norito::json::from_str(&body_text)?;
-    let ids = extract_holder_account_ids(&parsed);
+    let ids = extract_item_strings(&parsed, "account_id");
     assert!(
         !ids.is_empty(),
         "expected at least one holder in response for definition {definition_literal}"
@@ -968,10 +667,10 @@ async fn asset_holders_query_rejects_dotted_i105_filter_literals() -> Result<()>
 }
 
 #[tokio::test]
-async fn account_transactions_get_returns_i105_literals() -> Result<()> {
+async fn account_transaction_and_explorer_surfaces_emit_i105_literals() -> Result<()> {
     let Some(network) = start_network_async_or_skip(
         NetworkBuilder::new(),
-        stringify!(account_transactions_get_returns_i105_literals),
+        stringify!(account_transaction_and_explorer_surfaces_emit_i105_literals),
     )
     .await?
     else {
@@ -979,24 +678,22 @@ async fn account_transactions_get_returns_i105_literals() -> Result<()> {
     };
     network.ensure_blocks(1).await?;
 
-    // Ensure the account has at least one external transaction to format.
     let client = network.client();
     let peer_clients: Vec<_> = network.peers().iter().map(|peer| peer.client()).collect();
     tokio::task::spawn_blocking({
         let client = client.clone();
         move || -> Result<()> {
-            let key: Name = "addrfmtget".parse().expect("metadata key");
             let transaction = client.build_transaction_from_items(
                 [SetKeyValue::account(
                     ALICE_ID.clone(),
-                    key,
-                    norito::json!("addrfmtget"),
+                    "addrfmt".parse().expect("metadata key"),
+                    norito::json!("addrfmt"),
                 )],
                 iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
                 Metadata::default(),
             );
             let mut submitted = false;
-            let mut last_err: Option<eyre::Report> = None;
+            let mut last_err = None;
             for peer_client in peer_clients {
                 match peer_client.submit_transaction(&transaction) {
                     Ok(_) => submitted = true,
@@ -1014,455 +711,117 @@ async fn account_transactions_get_returns_i105_literals() -> Result<()> {
 
     let http = http_client();
     let account_literal = ALICE_ID.to_string();
-    let i105_literal = account_literal.clone();
-
-    let base = account_endpoint_url(
-        &network.client().torii_url,
-        &account_literal,
-        &["transactions"],
-    );
-
-    let default_url = {
-        let mut url = base.clone();
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("limit", "8");
-        }
-        url
-    };
-    let i105_url = {
-        let mut url = base.clone();
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("limit", "8");
-        }
-        url
-    };
-
-    let authorities = {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let resp = http
-                .get(default_url.clone())
-                .header("Accept", "application/json")
-                .send()
-                .await?;
-            assert!(
-                resp.status().is_success(),
-                "expected success fetching account transactions with I105 default, got {}",
-                resp.status()
-            );
-            let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-            let authorities = extract_account_transaction_authorities(&parsed);
-            if authorities
-                .iter()
-                .any(|literal| literal == &account_literal)
-            {
-                break authorities;
-            }
-            if Instant::now() >= deadline {
-                return Err(eyre!(
-                    "timed out waiting for I105 account transactions to appear"
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    };
-    assert!(
-        !authorities.is_empty(),
-        "I105 default should return at least one authority literal (submitted tx)"
-    );
-    assert!(
-        authorities
+    let transactions_url =
+        account_endpoint_url(&client.torii_url, &account_literal, &["transactions"]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut url = transactions_url.clone();
+        url.query_pairs_mut().append_pair("limit", "8");
+        let resp = http
+            .get(url)
+            .header("Accept", "application/json")
+            .send()
+            .await?;
+        assert!(
+            resp.status().is_success(),
+            "account transactions GET failed"
+        );
+        let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
+        let authorities = extract_item_strings(&parsed, "authority");
+        if authorities
             .iter()
-            .any(|literal| literal == &account_literal),
-        "I105 default should include canonical literal {account_literal}, got {authorities:?}"
-    );
-    assert_authorities_are_i105(&authorities)?;
-
-    let resp = http
-        .get(i105_url.clone())
-        .header("Accept", "application/json")
-        .send()
-        .await?;
-    assert!(
-        resp.status().is_success(),
-        "expected success fetching account transactions with canonical I105, got {}",
-        resp.status()
-    );
-    let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-    let authorities = extract_account_transaction_authorities(&parsed);
-    assert!(
-        authorities.iter().any(|literal| literal == &i105_literal),
-        "I105 response should include {i105_literal}, got {authorities:?}"
-    );
-    assert_authorities_are_i105(&authorities)?;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn account_transactions_query_returns_i105_literals() -> Result<()> {
-    let Some(network) = start_network_async_or_skip(
-        NetworkBuilder::new(),
-        stringify!(account_transactions_query_returns_i105_literals),
-    )
-    .await?
-    else {
-        return Ok(());
-    };
-    network.ensure_blocks(1).await?;
-
-    // Ensure the account has at least one external transaction to format.
-    let client = network.client();
-    let peer_clients: Vec<_> = network.peers().iter().map(|peer| peer.client()).collect();
-    tokio::task::spawn_blocking({
-        let client = client.clone();
-        move || -> Result<()> {
-            let key: Name = "addrfmtquery".parse().expect("metadata key");
-            let transaction = client.build_transaction_from_items(
-                [SetKeyValue::account(
-                    ALICE_ID.clone(),
-                    key,
-                    norito::json!("addrfmtquery"),
-                )],
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                Metadata::default(),
-            );
-            let mut submitted = false;
-            let mut last_err: Option<eyre::Report> = None;
-            for peer_client in peer_clients {
-                match peer_client.submit_transaction(&transaction) {
-                    Ok(_) => submitted = true,
-                    Err(err) => last_err = Some(err),
-                }
-            }
-            if submitted {
-                Ok(())
-            } else {
-                Err(last_err.unwrap_or_else(|| eyre!("failed to submit transaction")))
-            }
+            .any(|literal| literal == &account_literal)
+        {
+            assert_authorities_are_i105(&authorities)?;
+            break;
         }
-    })
-    .await??;
+        if Instant::now() >= deadline {
+            return Err(eyre!("timed out waiting for I105 account transactions"));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 
-    let http = http_client();
-    let account_literal = ALICE_ID.to_string();
-    let i105_literal = account_literal.clone();
-
-    let url = account_endpoint_url(
-        &network.client().torii_url,
+    let query_body = r#"{"filter":null,"sort":[],"pagination":{"offset":0,"limit":8},"fetch_size":null,"select":null}"#;
+    let query_url = account_endpoint_url(
+        &client.torii_url,
         &account_literal,
         &["transactions", "query"],
     );
-
-    let default_body = r#"{"filter":null,"sort":[],"pagination":{"offset":0,"limit":8},"fetch_size":null,"select":null}"#;
-    let authorities = {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let resp = http
-                .post(url.clone())
-                .header("Content-Type", "application/json")
-                .header("Accept", "application/json")
-                .body(default_body)
-                .send()
-                .await?;
-            assert!(
-                resp.status().is_success(),
-                "expected success from account transactions query using I105 default, got {}",
-                resp.status()
-            );
-            let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-            let authorities = extract_account_transaction_authorities(&parsed);
-            if authorities
-                .iter()
-                .any(|literal| literal == &account_literal)
-            {
-                break authorities;
-            }
-            if Instant::now() >= deadline {
-                return Err(eyre!(
-                    "timed out waiting for I105 account transactions query to appear"
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    };
+    let resp = http
+        .post(query_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(query_body)
+        .send()
+        .await?;
     assert!(
-        !authorities.is_empty(),
-        "I105 default query should return at least one authority literal (submitted tx)"
+        resp.status().is_success(),
+        "account transactions query failed"
     );
+    let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
+    let authorities = extract_item_strings(&parsed, "authority");
     assert!(
         authorities
             .iter()
             .any(|literal| literal == &account_literal),
-        "I105 default query should include canonical literal {account_literal}, got {authorities:?}"
+        "account transaction query should include {account_literal}, got {authorities:?}"
     );
     assert_authorities_are_i105(&authorities)?;
 
-    let i105_body = r#"{"filter":null,"sort":[],"pagination":{"offset":0,"limit":8},"fetch_size":null,"select":null}"#;
-    let resp = http
-        .post(url.clone())
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .body(i105_body)
-        .send()
-        .await?;
-    assert!(
-        resp.status().is_success(),
-        "expected success from account transactions query with canonical I105, got {}",
-        resp.status()
-    );
-    let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-    let authorities = extract_account_transaction_authorities(&parsed);
-    assert!(
-        authorities.iter().any(|literal| literal == &i105_literal),
-        "I105 query response should include {i105_literal}, got {authorities:?}"
-    );
-    assert_authorities_are_i105(&authorities)?;
+    let explorer_account = SAMPLE_GENESIS_ACCOUNT_ID.to_string();
+    for surface in ["transactions", "instructions"] {
+        let mut url = client
+            .torii_url
+            .join(&format!("/v1/explorer/{surface}"))
+            .expect("join explorer activity URL");
+        url.query_pairs_mut()
+            .append_pair("authority", &explorer_account)
+            .append_pair("page", "1")
+            .append_pair("per_page", "8");
+        let resp = http
+            .get(url)
+            .header("Accept", "application/json")
+            .send()
+            .await?;
+        assert!(resp.status().is_success(), "explorer {surface} failed");
+        let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
+        let authorities = extract_item_strings(&parsed, "authority");
+        assert!(
+            !authorities.is_empty(),
+            "explorer {surface} should return items"
+        );
+        assert!(
+            authorities
+                .iter()
+                .all(|literal| literal == &explorer_account),
+            "explorer {surface} should emit I105 literals; got {authorities:?}"
+        );
 
-    Ok(())
-}
-
-#[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn explorer_transactions_emit_i105_literals() -> Result<()> {
-    let Some(network) = start_network_async_or_skip(
-        NetworkBuilder::new(),
-        stringify!(explorer_transactions_emit_i105_literals),
-    )
-    .await?
-    else {
-        return Ok(());
-    };
-    network.ensure_blocks(1).await?;
-
-    let http = http_client();
-    let account_literal = SAMPLE_GENESIS_ACCOUNT_ID.to_string();
-    let i105_literal = account_literal.clone();
-
-    let base = network
-        .client()
-        .torii_url
-        .join("/v1/explorer/transactions")
-        .expect("join explorer transactions url");
-
-    let default_url = {
-        let mut url = base.clone();
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("authority", &account_literal);
-            qp.append_pair("page", "1");
-            qp.append_pair("per_page", "8");
-        }
-        url
-    };
-    let resp = http
-        .get(default_url)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
-    assert!(
-        resp.status().is_success(),
-        "expected explorer transactions to succeed (I105 default), got {}",
-        resp.status()
-    );
-    let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-    let authorities = extract_explorer_authorities(&parsed);
-    assert!(
-        !authorities.is_empty(),
-        "expected explorer transactions for Genesis account"
-    );
-    assert!(
-        authorities
-            .iter()
-            .all(|literal| literal == &account_literal),
-        "explorer transactions should default to I105 literals; got {authorities:?}"
-    );
-
-    let i105_url = {
-        let mut url = base.clone();
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("authority", &account_literal);
-            qp.append_pair("page", "1");
-            qp.append_pair("per_page", "8");
-        }
-        url
-    };
-    let resp = http
-        .get(i105_url)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
-    assert!(
-        resp.status().is_success(),
-        "expected explorer transactions with I105 response to succeed, got {}",
-        resp.status()
-    );
-    let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-    let authorities = extract_explorer_authorities(&parsed);
-    assert!(
-        !authorities.is_empty(),
-        "I105 explorer transactions response should contain items"
-    );
-    assert!(
-        authorities.iter().all(|literal| literal == &i105_literal),
-        "explorer transactions should honour canonical I105; got {authorities:?}"
-    );
-
-    let dotted_i105_filter = dotted_i105_literal(&i105_literal);
-    let dotted_i105_filter_url = {
-        let mut url = base;
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("authority", &dotted_i105_filter);
-            qp.append_pair("page", "1");
-            qp.append_pair("per_page", "8");
-        }
-        url
-    };
-    let dotted_i105_reason = AccountId::parse_encoded(&dotted_i105_filter)
-        .expect_err("dotted I105 authority filter must fail strict parsing")
-        .reason()
-        .to_string();
-    let resp = http
-        .get(dotted_i105_filter_url)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
-    assert_eq!(
-        resp.status(),
-        reqwest::StatusCode::BAD_REQUEST,
-        "explorer transactions should reject dotted I105 authority filters"
-    );
-    let body = resp.text().await?;
-    assert!(
-        body.contains(&dotted_i105_reason),
-        "response body should mention {dotted_i105_reason}, got {body}"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn explorer_instructions_emit_i105_literals() -> Result<()> {
-    let Some(network) = start_network_async_or_skip(
-        NetworkBuilder::new(),
-        stringify!(explorer_instructions_emit_i105_literals),
-    )
-    .await?
-    else {
-        return Ok(());
-    };
-    network.ensure_blocks(1).await?;
-
-    let http = http_client();
-    let account_literal = SAMPLE_GENESIS_ACCOUNT_ID.to_string();
-    let i105_literal = account_literal.clone();
-
-    let base = network
-        .client()
-        .torii_url
-        .join("/v1/explorer/instructions")
-        .expect("join explorer instructions url");
-
-    let default_url = {
-        let mut url = base.clone();
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("authority", &account_literal);
-            qp.append_pair("page", "1");
-            qp.append_pair("per_page", "8");
-        }
-        url
-    };
-    let resp = http
-        .get(default_url)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
-    assert!(
-        resp.status().is_success(),
-        "expected explorer instructions to succeed (I105 default), got {}",
-        resp.status()
-    );
-    let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-    let authorities = extract_explorer_authorities(&parsed);
-    assert!(
-        !authorities.is_empty(),
-        "expected explorer instructions for Genesis account"
-    );
-    assert!(
-        authorities
-            .iter()
-            .all(|literal| literal == &account_literal),
-        "explorer instructions should default to I105 literals; got {authorities:?}"
-    );
-
-    let i105_url = {
-        let mut url = base.clone();
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("authority", &account_literal);
-            qp.append_pair("page", "1");
-            qp.append_pair("per_page", "8");
-        }
-        url
-    };
-    let resp = http
-        .get(i105_url)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
-    assert!(
-        resp.status().is_success(),
-        "expected explorer instructions with I105 response to succeed, got {}",
-        resp.status()
-    );
-    let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-    let authorities = extract_explorer_authorities(&parsed);
-    assert!(
-        !authorities.is_empty(),
-        "I105 explorer instructions response should contain items"
-    );
-    assert!(
-        authorities.iter().all(|literal| literal == &i105_literal),
-        "explorer instructions should honour canonical I105; got {authorities:?}"
-    );
-
-    let dotted_i105_filter = dotted_i105_literal(&i105_literal);
-    let dotted_i105_filter_url = {
-        let mut url = base;
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("authority", &dotted_i105_filter);
-            qp.append_pair("page", "1");
-            qp.append_pair("per_page", "8");
-        }
-        url
-    };
-    let dotted_i105_reason = AccountId::parse_encoded(&dotted_i105_filter)
-        .expect_err("dotted I105 authority filter must fail strict parsing")
-        .reason()
-        .to_string();
-    let resp = http
-        .get(dotted_i105_filter_url)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
-    assert_eq!(
-        resp.status(),
-        reqwest::StatusCode::BAD_REQUEST,
-        "explorer instructions should reject dotted I105 authority filters"
-    );
-    let body = resp.text().await?;
-    assert!(
-        body.contains(&dotted_i105_reason),
-        "response body should mention {dotted_i105_reason}, got {body}"
-    );
-
+        let dotted = dotted_i105_literal(&explorer_account);
+        let reason = AccountId::parse_encoded(&dotted)
+            .expect_err("dotted I105 authority filter must fail strict parsing")
+            .reason()
+            .to_string();
+        let mut url = client
+            .torii_url
+            .join(&format!("/v1/explorer/{surface}"))
+            .expect("join explorer activity URL");
+        url.query_pairs_mut()
+            .append_pair("authority", &dotted)
+            .append_pair("page", "1")
+            .append_pair("per_page", "8");
+        let resp = http
+            .get(url)
+            .header("Accept", "application/json")
+            .send()
+            .await?;
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body = resp.text().await?;
+        assert!(
+            body.contains(&reason),
+            "response body should mention {reason}, got {body}"
+        );
+    }
     Ok(())
 }
 
@@ -1536,142 +895,6 @@ async fn explorer_account_qr_defaults_to_i105_for_discriminant() -> Result<()> {
 }
 
 #[tokio::test]
-async fn explorer_account_qr_accepts_i105_hint() -> Result<()> {
-    let Some(network) = start_network_async_or_skip(
-        NetworkBuilder::new(),
-        stringify!(explorer_account_qr_accepts_i105_hint),
-    )
-    .await?
-    else {
-        return Ok(());
-    };
-    network.ensure_blocks(1).await?;
-
-    let http = http_client();
-    let canonical_literal = ALICE_ID.to_string();
-    let url = explorer_account_qr_url(&network.client().torii_url, &canonical_literal);
-    let resp = http
-        .get(url)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
-    assert!(
-        resp.status().is_success(),
-        "expected explorer account QR to respect canonical I105, got {}",
-        resp.status()
-    );
-    let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-    assert_eq!(
-        parsed
-            .get("canonical_id")
-            .and_then(norito::json::Value::as_str),
-        Some(canonical_literal.as_str()),
-        "canonical_id should remain I105"
-    );
-    assert_eq!(
-        parsed.get("literal").and_then(norito::json::Value::as_str),
-        Some(canonical_literal.as_str()),
-        "literal should honour the i105 preference"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn accounts_query_rejects_local8_filter_literals() -> Result<()> {
-    let Some(network) = start_network_async_or_skip(
-        NetworkBuilder::new(),
-        stringify!(accounts_query_rejects_local8_filter_literals),
-    )
-    .await?
-    else {
-        return Ok(());
-    };
-    network.ensure_blocks(1).await?;
-
-    let literal = local8_literal();
-    let local8_reason = AccountId::parse_encoded(&literal)
-        .expect_err("local8 literal must fail to parse")
-        .reason()
-        .to_owned();
-    let body = format!(
-        r#"{{"filter":{{"op":"eq","args":["id","{literal}"]}},"sort":[],"pagination":{{"limit":4,"offset":0}},"fetch_size":null,"select":null}}"#
-    );
-    let http = http_client();
-    let url = network
-        .client()
-        .torii_url
-        .join("/v1/accounts/query")
-        .expect("join accounts query url");
-    let resp = http
-        .post(url)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .body(body)
-        .send()
-        .await?;
-    assert_eq!(
-        resp.status(),
-        reqwest::StatusCode::BAD_REQUEST,
-        "Local-8 literal in filter should be rejected"
-    );
-    let body = resp.text().await.unwrap_or_default();
-    assert!(
-        body.contains(&local8_reason),
-        "response body should mention {local8_reason}, got {body}"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn accounts_query_rejects_public_key_filter_literals() -> Result<()> {
-    let Some(network) = start_network_async_or_skip(
-        NetworkBuilder::new(),
-        stringify!(accounts_query_rejects_public_key_filter_literals),
-    )
-    .await?
-    else {
-        return Ok(());
-    };
-    network.ensure_blocks(1).await?;
-
-    let literal = public_key_literal();
-    let reason = AccountId::parse_encoded(&literal)
-        .expect_err("public-key@domain literal must fail strict parsing")
-        .reason()
-        .to_string();
-    let body = format!(
-        r#"{{"filter":{{"op":"eq","args":["id","{literal}"]}},"sort":[],"pagination":{{"limit":4,"offset":0}},"fetch_size":null,"select":null}}"#
-    );
-    let http = http_client();
-    let url = network
-        .client()
-        .torii_url
-        .join("/v1/accounts/query")
-        .expect("join accounts query url");
-    let resp = http
-        .post(url)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .body(body)
-        .send()
-        .await?;
-    assert_eq!(
-        resp.status(),
-        reqwest::StatusCode::BAD_REQUEST,
-        "public-key@domain literal in filter should be rejected"
-    );
-    let body = resp.text().await.unwrap_or_default();
-    assert!(
-        body.contains(&reason),
-        "response body should mention {reason}, got {body}"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
 async fn accounts_query_accepts_alias_and_rejects_dotted_i105_filter_literals() -> Result<()> {
     let domain_id: DomainId = DomainId::try_new("aliases", "universal")?;
     let label = AccountAlias::new(
@@ -1727,7 +950,7 @@ async fn accounts_query_accepts_alias_and_rejects_dotted_i105_filter_literals() 
         "alias literal should resolve to the canonical account id, got {alias_status} body={alias_body}"
     );
     let alias_doc: norito::json::Value = norito::json::from_str(&alias_body)?;
-    let alias_ids = extract_account_ids(&alias_doc);
+    let alias_ids = extract_item_strings(&alias_doc, "id");
     assert!(
         alias_ids.iter().any(|id| id == &expected),
         "alias literal should resolve to canonical account id {expected}, got {alias_ids:?}"

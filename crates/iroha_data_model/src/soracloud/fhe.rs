@@ -1328,6 +1328,83 @@ impl FheGovernanceBundleV1 {
     }
 }
 
+fn validate_soracloud_fhe_proof_attachment_v1(
+    manifest: &'static str,
+    proof: &ProofAttachment,
+    circuit_id: &str,
+    backend_reason: &'static str,
+) -> Result<[u8; 32], SoracloudManifestError> {
+    if proof.backend.as_str().trim().is_empty() {
+        return Err(SoracloudManifestError::EmptyField {
+            manifest,
+            field: "proof.backend",
+        });
+    }
+    if proof.backend != BFV_FULL_BOOTSTRAP_PROOF_BACKEND_V1 {
+        return Err(SoracloudManifestError::InvalidField {
+            manifest,
+            field: "proof.backend",
+            reason: backend_reason.to_string(),
+        });
+    }
+    if proof.proof.backend != proof.backend {
+        return Err(SoracloudManifestError::InvalidField {
+            manifest,
+            field: "proof.proof.backend",
+            reason: "must match proof.backend".to_string(),
+        });
+    }
+    if proof.proof.bytes.is_empty() {
+        return Err(SoracloudManifestError::EmptyField {
+            manifest,
+            field: "proof.proof.bytes",
+        });
+    }
+    if proof.vk_ref.backend != proof.backend {
+        return Err(SoracloudManifestError::InvalidField {
+            manifest,
+            field: "proof.vk_ref.backend",
+            reason: "must match proof.backend".to_string(),
+        });
+    }
+    if proof.vk_ref.name.trim().is_empty() {
+        return Err(SoracloudManifestError::EmptyField {
+            manifest,
+            field: "proof.vk_ref.name",
+        });
+    }
+    if proof.vk_ref.name != circuit_id {
+        return Err(SoracloudManifestError::InvalidField {
+            manifest,
+            field: "proof.vk_ref.name",
+            reason: "must use the canonical v1 circuit id".to_string(),
+        });
+    }
+    if let Some((field, reason)) = proof.structural_error() {
+        return Err(SoracloudManifestError::InvalidField {
+            manifest,
+            field: "proof",
+            reason: format!("{field} {reason}"),
+        });
+    }
+    let vk_commitment =
+        proof
+            .vk_commitment
+            .ok_or_else(|| SoracloudManifestError::InvalidField {
+                manifest,
+                field: "proof.vk_commitment",
+                reason: "must be present and match verifier-key hash".to_string(),
+            })?;
+    if proof.envelope_hash.is_none() {
+        return Err(SoracloudManifestError::InvalidField {
+            manifest,
+            field: "proof.envelope_hash",
+            reason: "must be present and match proof bytes".to_string(),
+        });
+    }
+    Ok(vk_commitment)
+}
+
 /// Proof envelope admitting a client-provided BFV ciphertext as Soracloud FHE input.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
 #[cfg_attr(
@@ -1421,68 +1498,12 @@ impl SoracloudFheInputAdmissionProofV1 {
                 *digest,
             )?;
         }
-        if self.proof.backend.as_str().trim().is_empty() {
-            return Err(SoracloudManifestError::EmptyField {
-                manifest: "soracloud fhe input admission proof",
-                field: "proof.backend",
-            });
-        }
-        validate_soracloud_fhe_input_admission_backend(self.proof.backend.as_str())?;
-        if self.proof.proof.backend != self.proof.backend {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe input admission proof",
-                field: "proof.proof.backend",
-                reason: "must match proof.backend".to_string(),
-            });
-        }
-        if self.proof.proof.bytes.is_empty() {
-            return Err(SoracloudManifestError::EmptyField {
-                manifest: "soracloud fhe input admission proof",
-                field: "proof.proof.bytes",
-            });
-        }
-        if self.proof.vk_ref.backend != self.proof.backend {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe input admission proof",
-                field: "proof.vk_ref.backend",
-                reason: "must match proof.backend".to_string(),
-            });
-        }
-        if self.proof.vk_ref.name.trim().is_empty() {
-            return Err(SoracloudManifestError::EmptyField {
-                manifest: "soracloud fhe input admission proof",
-                field: "proof.vk_ref.name",
-            });
-        }
-        if self.proof.vk_ref.name != SORACLOUD_FHE_INPUT_ADMISSION_CIRCUIT_ID_V1 {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe input admission proof",
-                field: "proof.vk_ref.name",
-                reason: "must use the canonical v1 circuit id".to_string(),
-            });
-        }
-        if let Some((field, reason)) = self.proof.structural_error() {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe input admission proof",
-                field: "proof",
-                reason: format!("{field} {reason}"),
-            });
-        }
-        let vk_commitment =
-            self.proof
-                .vk_commitment
-                .ok_or_else(|| SoracloudManifestError::InvalidField {
-                    manifest: "soracloud fhe input admission proof",
-                    field: "proof.vk_commitment",
-                    reason: "must be present and match verifier-key hash".to_string(),
-                })?;
-        if self.proof.envelope_hash.is_none() {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe input admission proof",
-                field: "proof.envelope_hash",
-                reason: "must be present and match proof bytes".to_string(),
-            });
-        }
+        let vk_commitment = validate_soracloud_fhe_proof_attachment_v1(
+            "soracloud fhe input admission proof",
+            &self.proof,
+            SORACLOUD_FHE_INPUT_ADMISSION_CIRCUIT_ID_V1,
+            "must use the canonical BFV STARK/FRI backend",
+        )?;
         validate_soracloud_fhe_input_admission_bound_capacity(
             self.residual_multiple_bound,
             self.bound_mode,
@@ -1530,68 +1551,12 @@ impl SoracloudFhePublicKeyProofV1 {
             "statement_hash",
             self.statement_hash,
         )?;
-        if self.proof.backend.as_str().trim().is_empty() {
-            return Err(SoracloudManifestError::EmptyField {
-                manifest: "soracloud fhe public-key proof",
-                field: "proof.backend",
-            });
-        }
-        validate_soracloud_fhe_public_key_proof_backend(self.proof.backend.as_str())?;
-        if self.proof.proof.backend != self.proof.backend {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe public-key proof",
-                field: "proof.proof.backend",
-                reason: "must match proof.backend".to_string(),
-            });
-        }
-        if self.proof.proof.bytes.is_empty() {
-            return Err(SoracloudManifestError::EmptyField {
-                manifest: "soracloud fhe public-key proof",
-                field: "proof.proof.bytes",
-            });
-        }
-        if self.proof.vk_ref.backend != self.proof.backend {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe public-key proof",
-                field: "proof.vk_ref.backend",
-                reason: "must match proof.backend".to_string(),
-            });
-        }
-        if self.proof.vk_ref.name.trim().is_empty() {
-            return Err(SoracloudManifestError::EmptyField {
-                manifest: "soracloud fhe public-key proof",
-                field: "proof.vk_ref.name",
-            });
-        }
-        if self.proof.vk_ref.name != SORACLOUD_FHE_PUBLIC_KEY_PROOF_CIRCUIT_ID_V1 {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe public-key proof",
-                field: "proof.vk_ref.name",
-                reason: "must use the canonical v1 circuit id".to_string(),
-            });
-        }
-        if let Some((field, reason)) = self.proof.structural_error() {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe public-key proof",
-                field: "proof",
-                reason: format!("{field} {reason}"),
-            });
-        }
-        let vk_commitment =
-            self.proof
-                .vk_commitment
-                .ok_or_else(|| SoracloudManifestError::InvalidField {
-                    manifest: "soracloud fhe public-key proof",
-                    field: "proof.vk_commitment",
-                    reason: "must be present and match verifier-key hash".to_string(),
-                })?;
-        if self.proof.envelope_hash.is_none() {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe public-key proof",
-                field: "proof.envelope_hash",
-                reason: "must be present and match proof bytes".to_string(),
-            });
-        }
+        let vk_commitment = validate_soracloud_fhe_proof_attachment_v1(
+            "soracloud fhe public-key proof",
+            &self.proof,
+            SORACLOUD_FHE_PUBLIC_KEY_PROOF_CIRCUIT_ID_V1,
+            "must use the canonical BFV STARK/FRI backend",
+        )?;
         validate_soracloud_fhe_public_key_proof_open_verify_envelope(
             &self.proof.proof.bytes,
             vk_commitment,
@@ -1635,68 +1600,12 @@ impl SoracloudFheBootstrapKeyProofV1 {
             "statement_hash",
             self.statement_hash,
         )?;
-        if self.proof.backend.as_str().trim().is_empty() {
-            return Err(SoracloudManifestError::EmptyField {
-                manifest: "soracloud fhe bootstrap key proof",
-                field: "proof.backend",
-            });
-        }
-        validate_soracloud_fhe_bootstrap_key_proof_backend(self.proof.backend.as_str())?;
-        if self.proof.proof.backend != self.proof.backend {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe bootstrap key proof",
-                field: "proof.proof.backend",
-                reason: "must match proof.backend".to_string(),
-            });
-        }
-        if self.proof.proof.bytes.is_empty() {
-            return Err(SoracloudManifestError::EmptyField {
-                manifest: "soracloud fhe bootstrap key proof",
-                field: "proof.proof.bytes",
-            });
-        }
-        if self.proof.vk_ref.backend != self.proof.backend {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe bootstrap key proof",
-                field: "proof.vk_ref.backend",
-                reason: "must match proof.backend".to_string(),
-            });
-        }
-        if self.proof.vk_ref.name.trim().is_empty() {
-            return Err(SoracloudManifestError::EmptyField {
-                manifest: "soracloud fhe bootstrap key proof",
-                field: "proof.vk_ref.name",
-            });
-        }
-        if self.proof.vk_ref.name != SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_CIRCUIT_ID_V1 {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe bootstrap key proof",
-                field: "proof.vk_ref.name",
-                reason: "must use the canonical v1 circuit id".to_string(),
-            });
-        }
-        if let Some((field, reason)) = self.proof.structural_error() {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe bootstrap key proof",
-                field: "proof",
-                reason: format!("{field} {reason}"),
-            });
-        }
-        let vk_commitment =
-            self.proof
-                .vk_commitment
-                .ok_or_else(|| SoracloudManifestError::InvalidField {
-                    manifest: "soracloud fhe bootstrap key proof",
-                    field: "proof.vk_commitment",
-                    reason: "must be present and match verifier-key hash".to_string(),
-                })?;
-        if self.proof.envelope_hash.is_none() {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe bootstrap key proof",
-                field: "proof.envelope_hash",
-                reason: "must be present and match proof bytes".to_string(),
-            });
-        }
+        let vk_commitment = validate_soracloud_fhe_proof_attachment_v1(
+            "soracloud fhe bootstrap key proof",
+            &self.proof,
+            SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_CIRCUIT_ID_V1,
+            "must use the canonical BFV STARK/FRI backend",
+        )?;
         validate_soracloud_fhe_bootstrap_key_proof_open_verify_envelope(
             &self.proof.proof.bytes,
             vk_commitment,
@@ -1740,68 +1649,12 @@ impl SoracloudFheFullBootstrapMaterialProofV1 {
             "statement_hash",
             self.statement_hash,
         )?;
-        if self.proof.backend.as_str().trim().is_empty() {
-            return Err(SoracloudManifestError::EmptyField {
-                manifest: "soracloud fhe full-bootstrap material proof",
-                field: "proof.backend",
-            });
-        }
-        validate_soracloud_fhe_full_bootstrap_material_proof_backend(self.proof.backend.as_str())?;
-        if self.proof.proof.backend != self.proof.backend {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe full-bootstrap material proof",
-                field: "proof.proof.backend",
-                reason: "must match proof.backend".to_string(),
-            });
-        }
-        if self.proof.proof.bytes.is_empty() {
-            return Err(SoracloudManifestError::EmptyField {
-                manifest: "soracloud fhe full-bootstrap material proof",
-                field: "proof.proof.bytes",
-            });
-        }
-        if self.proof.vk_ref.backend != self.proof.backend {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe full-bootstrap material proof",
-                field: "proof.vk_ref.backend",
-                reason: "must match proof.backend".to_string(),
-            });
-        }
-        if self.proof.vk_ref.name.trim().is_empty() {
-            return Err(SoracloudManifestError::EmptyField {
-                manifest: "soracloud fhe full-bootstrap material proof",
-                field: "proof.vk_ref.name",
-            });
-        }
-        if self.proof.vk_ref.name != SORACLOUD_FHE_FULL_BOOTSTRAP_MATERIAL_PROOF_CIRCUIT_ID_V1 {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe full-bootstrap material proof",
-                field: "proof.vk_ref.name",
-                reason: "must use the canonical v1 circuit id".to_string(),
-            });
-        }
-        if let Some((field, reason)) = self.proof.structural_error() {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe full-bootstrap material proof",
-                field: "proof",
-                reason: format!("{field} {reason}"),
-            });
-        }
-        let vk_commitment =
-            self.proof
-                .vk_commitment
-                .ok_or_else(|| SoracloudManifestError::InvalidField {
-                    manifest: "soracloud fhe full-bootstrap material proof",
-                    field: "proof.vk_commitment",
-                    reason: "must be present and match verifier-key hash".to_string(),
-                })?;
-        if self.proof.envelope_hash.is_none() {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe full-bootstrap material proof",
-                field: "proof.envelope_hash",
-                reason: "must be present and match proof bytes".to_string(),
-            });
-        }
+        let vk_commitment = validate_soracloud_fhe_proof_attachment_v1(
+            "soracloud fhe full-bootstrap material proof",
+            &self.proof,
+            SORACLOUD_FHE_FULL_BOOTSTRAP_MATERIAL_PROOF_CIRCUIT_ID_V1,
+            "must use the canonical BFV full-bootstrap STARK/FRI backend",
+        )?;
         validate_soracloud_fhe_full_bootstrap_material_proof_open_verify_envelope(
             &self.proof.proof.bytes,
             vk_commitment,
@@ -1845,68 +1698,12 @@ impl SoracloudFheFullBootstrapExecutionProofV1 {
             "statement_hash",
             self.statement_hash,
         )?;
-        if self.proof.backend.as_str().trim().is_empty() {
-            return Err(SoracloudManifestError::EmptyField {
-                manifest: "soracloud fhe full-bootstrap execution proof",
-                field: "proof.backend",
-            });
-        }
-        validate_soracloud_fhe_full_bootstrap_execution_proof_backend(self.proof.backend.as_str())?;
-        if self.proof.proof.backend != self.proof.backend {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe full-bootstrap execution proof",
-                field: "proof.proof.backend",
-                reason: "must match proof.backend".to_string(),
-            });
-        }
-        if self.proof.proof.bytes.is_empty() {
-            return Err(SoracloudManifestError::EmptyField {
-                manifest: "soracloud fhe full-bootstrap execution proof",
-                field: "proof.proof.bytes",
-            });
-        }
-        if self.proof.vk_ref.backend != self.proof.backend {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe full-bootstrap execution proof",
-                field: "proof.vk_ref.backend",
-                reason: "must match proof.backend".to_string(),
-            });
-        }
-        if self.proof.vk_ref.name.trim().is_empty() {
-            return Err(SoracloudManifestError::EmptyField {
-                manifest: "soracloud fhe full-bootstrap execution proof",
-                field: "proof.vk_ref.name",
-            });
-        }
-        if self.proof.vk_ref.name != SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1 {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe full-bootstrap execution proof",
-                field: "proof.vk_ref.name",
-                reason: "must use the canonical v1 circuit id".to_string(),
-            });
-        }
-        if let Some((field, reason)) = self.proof.structural_error() {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe full-bootstrap execution proof",
-                field: "proof",
-                reason: format!("{field} {reason}"),
-            });
-        }
-        let vk_commitment =
-            self.proof
-                .vk_commitment
-                .ok_or_else(|| SoracloudManifestError::InvalidField {
-                    manifest: "soracloud fhe full-bootstrap execution proof",
-                    field: "proof.vk_commitment",
-                    reason: "must be present and match verifier-key hash".to_string(),
-                })?;
-        if self.proof.envelope_hash.is_none() {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest: "soracloud fhe full-bootstrap execution proof",
-                field: "proof.envelope_hash",
-                reason: "must be present and match proof bytes".to_string(),
-            });
-        }
+        let vk_commitment = validate_soracloud_fhe_proof_attachment_v1(
+            "soracloud fhe full-bootstrap execution proof",
+            &self.proof,
+            SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1,
+            "must use the canonical BFV full-bootstrap STARK/FRI backend",
+        )?;
         validate_soracloud_fhe_full_bootstrap_execution_proof_open_verify_envelope(
             &self.proof.proof.bytes,
             vk_commitment,
@@ -1914,71 +1711,6 @@ impl SoracloudFheFullBootstrapExecutionProofV1 {
         )?;
         Ok(())
     }
-}
-
-fn validate_soracloud_fhe_input_admission_backend(
-    backend: &str,
-) -> Result<(), SoracloudManifestError> {
-    if backend == BFV_FULL_BOOTSTRAP_PROOF_BACKEND_V1 {
-        return Ok(());
-    }
-    Err(SoracloudManifestError::InvalidField {
-        manifest: "soracloud fhe input admission proof",
-        field: "proof.backend",
-        reason: "must use the canonical BFV STARK/FRI backend".to_string(),
-    })
-}
-
-fn validate_soracloud_fhe_public_key_proof_backend(
-    backend: &str,
-) -> Result<(), SoracloudManifestError> {
-    if backend == BFV_FULL_BOOTSTRAP_PROOF_BACKEND_V1 {
-        return Ok(());
-    }
-    Err(SoracloudManifestError::InvalidField {
-        manifest: "soracloud fhe public-key proof",
-        field: "proof.backend",
-        reason: "must use the canonical BFV STARK/FRI backend".to_string(),
-    })
-}
-
-fn validate_soracloud_fhe_bootstrap_key_proof_backend(
-    backend: &str,
-) -> Result<(), SoracloudManifestError> {
-    if backend == BFV_FULL_BOOTSTRAP_PROOF_BACKEND_V1 {
-        return Ok(());
-    }
-    Err(SoracloudManifestError::InvalidField {
-        manifest: "soracloud fhe bootstrap key proof",
-        field: "proof.backend",
-        reason: "must use the canonical BFV STARK/FRI backend".to_string(),
-    })
-}
-
-fn validate_soracloud_fhe_full_bootstrap_material_proof_backend(
-    backend: &str,
-) -> Result<(), SoracloudManifestError> {
-    if backend == BFV_FULL_BOOTSTRAP_PROOF_BACKEND_V1 {
-        return Ok(());
-    }
-    Err(SoracloudManifestError::InvalidField {
-        manifest: "soracloud fhe full-bootstrap material proof",
-        field: "proof.backend",
-        reason: "must use the canonical BFV full-bootstrap STARK/FRI backend".to_string(),
-    })
-}
-
-fn validate_soracloud_fhe_full_bootstrap_execution_proof_backend(
-    backend: &str,
-) -> Result<(), SoracloudManifestError> {
-    if backend == BFV_FULL_BOOTSTRAP_PROOF_BACKEND_V1 {
-        return Ok(());
-    }
-    Err(SoracloudManifestError::InvalidField {
-        manifest: "soracloud fhe full-bootstrap execution proof",
-        field: "proof.backend",
-        reason: "must use the canonical BFV full-bootstrap STARK/FRI backend".to_string(),
-    })
 }
 
 fn validate_soracloud_fhe_statement_hash(
@@ -2397,453 +2129,170 @@ fn ascii_windows_contains(haystack: &[u8], needle: &[u8]) -> bool {
             .any(|window| window == needle)
 }
 
-fn validate_soracloud_fhe_input_admission_open_verify_envelope(
-    proof_bytes: &[u8],
-    vk_commitment: [u8; 32],
-    statement_hash: Hash,
-) -> Result<(), SoracloudManifestError> {
-    if proof_bytes.len() > SORACLOUD_FHE_INPUT_ADMISSION_MAX_OPEN_VERIFY_BYTES {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe input admission proof",
-            field: "proof.proof.bytes",
-            reason: format!(
-                "OpenVerifyEnvelope length {} exceeds maximum {}",
-                proof_bytes.len(),
-                SORACLOUD_FHE_INPUT_ADMISSION_MAX_OPEN_VERIFY_BYTES
-            ),
-        });
-    }
-    let envelope = norito::decode_canonical::<OpenVerifyEnvelope>(proof_bytes).map_err(|err| {
-        SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe input admission proof",
-            field: "proof.proof.bytes",
-            reason: format!("must encode a Soracloud FHE OpenVerifyEnvelope: {err}"),
-        }
-    })?;
-    envelope
-        .validate_with_bounds(soracloud_fhe_input_admission_open_verify_bounds())
-        .map_err(|err| SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe input admission proof",
-            field: "proof.proof.bytes",
-            reason: format!("invalid OpenVerifyEnvelope shape: {err}"),
-        })?;
-    if envelope.backend != BackendTag::Stark {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe input admission proof",
-            field: "proof.proof.bytes",
-            reason: "OpenVerifyEnvelope backend must be STARK".to_string(),
-        });
-    }
-    if envelope.circuit_id != SORACLOUD_FHE_INPUT_ADMISSION_CIRCUIT_ID_V1 {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe input admission proof",
-            field: "proof.proof.bytes",
-            reason: "OpenVerifyEnvelope circuit id must be canonical v1".to_string(),
-        });
-    }
-    if envelope.public_inputs != SORACLOUD_FHE_INPUT_ADMISSION_PUBLIC_INPUTS_SCHEMA_V1 {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe input admission proof",
-            field: "proof.proof.bytes",
-            reason: "OpenVerifyEnvelope public-input schema must be canonical v1".to_string(),
-        });
-    }
-    if vk_commitment != envelope.vk_hash {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe input admission proof",
-            field: "proof.vk_commitment",
-            reason: "must match OpenVerifyEnvelope.vk_hash".to_string(),
-        });
-    }
-    let open_proof = norito::decode_canonical::<StarkFriOpenProofV1>(&envelope.proof_bytes)
-        .map_err(|err| SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe input admission proof",
-            field: "proof.proof.bytes",
-            reason: format!(
-                "OpenVerifyEnvelope proof bytes must encode STARK public inputs: {err}"
-            ),
-        })?;
-    if open_proof.version != 1 {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe input admission proof",
-            field: "proof.proof.bytes",
-            reason: "STARK public-input wrapper version must be 1".to_string(),
-        });
-    }
-    let expected_public_inputs = vec![vec![<[u8; Hash::LENGTH]>::from(statement_hash)]];
-    if open_proof.public_inputs != expected_public_inputs {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe input admission proof",
-            field: "proof.proof.bytes",
-            reason: "STARK public inputs must match statement_hash".to_string(),
-        });
-    }
-    validate_soracloud_fhe_stark_native_envelope_bytes(
-        "soracloud fhe input admission proof",
-        &open_proof.envelope_bytes,
-        SORACLOUD_FHE_INPUT_ADMISSION_MAX_NATIVE_ENVELOPE_BYTES,
-    )?;
-    Ok(())
+struct SoracloudFheOpenVerifyProfile {
+    manifest: &'static str,
+    max_envelope_bytes: usize,
+    bounds: OpenVerifyEnvelopeBounds,
+    circuit_id: &'static str,
+    public_inputs_schema: &'static [u8],
+    max_native_envelope_bytes: usize,
 }
 
-fn validate_soracloud_fhe_public_key_proof_open_verify_envelope(
+fn validate_soracloud_fhe_open_verify_envelope(
     proof_bytes: &[u8],
     vk_commitment: [u8; 32],
     statement_hash: Hash,
+    profile: SoracloudFheOpenVerifyProfile,
 ) -> Result<(), SoracloudManifestError> {
-    if proof_bytes.len() > SORACLOUD_FHE_PUBLIC_KEY_PROOF_MAX_OPEN_VERIFY_BYTES {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe public-key proof",
-            field: "proof.proof.bytes",
-            reason: format!(
+    let invalid = |field, reason| SoracloudManifestError::InvalidField {
+        manifest: profile.manifest,
+        field,
+        reason,
+    };
+    if proof_bytes.len() > profile.max_envelope_bytes {
+        return Err(invalid(
+            "proof.proof.bytes",
+            format!(
                 "OpenVerifyEnvelope length {} exceeds maximum {}",
                 proof_bytes.len(),
-                SORACLOUD_FHE_PUBLIC_KEY_PROOF_MAX_OPEN_VERIFY_BYTES
+                profile.max_envelope_bytes
             ),
-        });
+        ));
     }
     let envelope = norito::decode_canonical::<OpenVerifyEnvelope>(proof_bytes).map_err(|err| {
-        SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe public-key proof",
-            field: "proof.proof.bytes",
-            reason: format!("must encode a Soracloud FHE OpenVerifyEnvelope: {err}"),
-        }
+        invalid(
+            "proof.proof.bytes",
+            format!("must encode a Soracloud FHE OpenVerifyEnvelope: {err}"),
+        )
     })?;
     envelope
-        .validate_with_bounds(soracloud_fhe_public_key_proof_open_verify_bounds())
-        .map_err(|err| SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe public-key proof",
-            field: "proof.proof.bytes",
-            reason: format!("invalid OpenVerifyEnvelope shape: {err}"),
+        .validate_with_bounds(profile.bounds)
+        .map_err(|err| {
+            invalid(
+                "proof.proof.bytes",
+                format!("invalid OpenVerifyEnvelope shape: {err}"),
+            )
         })?;
     if envelope.backend != BackendTag::Stark {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe public-key proof",
-            field: "proof.proof.bytes",
-            reason: "OpenVerifyEnvelope backend must be STARK".to_string(),
-        });
+        return Err(invalid(
+            "proof.proof.bytes",
+            "OpenVerifyEnvelope backend must be STARK".to_string(),
+        ));
     }
-    if envelope.circuit_id != SORACLOUD_FHE_PUBLIC_KEY_PROOF_CIRCUIT_ID_V1 {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe public-key proof",
-            field: "proof.proof.bytes",
-            reason: "OpenVerifyEnvelope circuit id must be canonical v1".to_string(),
-        });
+    if envelope.circuit_id != profile.circuit_id {
+        return Err(invalid(
+            "proof.proof.bytes",
+            "OpenVerifyEnvelope circuit id must be canonical v1".to_string(),
+        ));
     }
-    if envelope.public_inputs != SORACLOUD_FHE_PUBLIC_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1 {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe public-key proof",
-            field: "proof.proof.bytes",
-            reason: "OpenVerifyEnvelope public-input schema must be canonical v1".to_string(),
-        });
+    if envelope.public_inputs != profile.public_inputs_schema {
+        return Err(invalid(
+            "proof.proof.bytes",
+            "OpenVerifyEnvelope public-input schema must be canonical v1".to_string(),
+        ));
     }
     if vk_commitment != envelope.vk_hash {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe public-key proof",
-            field: "proof.vk_commitment",
-            reason: "must match OpenVerifyEnvelope.vk_hash".to_string(),
-        });
+        return Err(invalid(
+            "proof.vk_commitment",
+            "must match OpenVerifyEnvelope.vk_hash".to_string(),
+        ));
     }
     let open_proof = norito::decode_canonical::<StarkFriOpenProofV1>(&envelope.proof_bytes)
-        .map_err(|err| SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe public-key proof",
-            field: "proof.proof.bytes",
-            reason: format!(
-                "OpenVerifyEnvelope proof bytes must encode STARK public inputs: {err}"
-            ),
+        .map_err(|err| {
+            invalid(
+                "proof.proof.bytes",
+                format!("OpenVerifyEnvelope proof bytes must encode STARK public inputs: {err}"),
+            )
         })?;
     if open_proof.version != 1 {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe public-key proof",
-            field: "proof.proof.bytes",
-            reason: "STARK public-input wrapper version must be 1".to_string(),
-        });
+        return Err(invalid(
+            "proof.proof.bytes",
+            "STARK public-input wrapper version must be 1".to_string(),
+        ));
     }
     let expected_public_inputs = vec![vec![<[u8; Hash::LENGTH]>::from(statement_hash)]];
     if open_proof.public_inputs != expected_public_inputs {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe public-key proof",
-            field: "proof.proof.bytes",
-            reason: "STARK public inputs must match statement_hash".to_string(),
-        });
+        return Err(invalid(
+            "proof.proof.bytes",
+            "STARK public inputs must match statement_hash".to_string(),
+        ));
     }
     validate_soracloud_fhe_stark_native_envelope_bytes(
-        "soracloud fhe public-key proof",
+        profile.manifest,
         &open_proof.envelope_bytes,
-        SORACLOUD_FHE_PUBLIC_KEY_PROOF_MAX_NATIVE_ENVELOPE_BYTES,
-    )?;
-    Ok(())
+        profile.max_native_envelope_bytes,
+    )
 }
 
-fn validate_soracloud_fhe_bootstrap_key_proof_open_verify_envelope(
-    proof_bytes: &[u8],
-    vk_commitment: [u8; 32],
-    statement_hash: Hash,
-) -> Result<(), SoracloudManifestError> {
-    if proof_bytes.len() > SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_MAX_OPEN_VERIFY_BYTES {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe bootstrap key proof",
-            field: "proof.proof.bytes",
-            reason: format!(
-                "OpenVerifyEnvelope length {} exceeds maximum {}",
-                proof_bytes.len(),
-                SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_MAX_OPEN_VERIFY_BYTES
-            ),
-        });
-    }
-    let envelope = norito::decode_canonical::<OpenVerifyEnvelope>(proof_bytes).map_err(|err| {
-        SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe bootstrap key proof",
-            field: "proof.proof.bytes",
-            reason: format!("must encode a Soracloud FHE OpenVerifyEnvelope: {err}"),
+macro_rules! define_soracloud_fhe_open_verify_validator {
+    ($name:ident, $manifest:literal, $max:ident, $bounds:ident, $circuit:ident, $schema:ident, $native_max:ident) => {
+        fn $name(
+            proof_bytes: &[u8],
+            vk_commitment: [u8; 32],
+            statement_hash: Hash,
+        ) -> Result<(), SoracloudManifestError> {
+            validate_soracloud_fhe_open_verify_envelope(
+                proof_bytes,
+                vk_commitment,
+                statement_hash,
+                SoracloudFheOpenVerifyProfile {
+                    manifest: $manifest,
+                    max_envelope_bytes: $max,
+                    bounds: $bounds(),
+                    circuit_id: $circuit,
+                    public_inputs_schema: $schema,
+                    max_native_envelope_bytes: $native_max,
+                },
+            )
         }
-    })?;
-    envelope
-        .validate_with_bounds(soracloud_fhe_bootstrap_key_proof_open_verify_bounds())
-        .map_err(|err| SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe bootstrap key proof",
-            field: "proof.proof.bytes",
-            reason: format!("invalid OpenVerifyEnvelope shape: {err}"),
-        })?;
-    if envelope.backend != BackendTag::Stark {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe bootstrap key proof",
-            field: "proof.proof.bytes",
-            reason: "OpenVerifyEnvelope backend must be STARK".to_string(),
-        });
-    }
-    if envelope.circuit_id != SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_CIRCUIT_ID_V1 {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe bootstrap key proof",
-            field: "proof.proof.bytes",
-            reason: "OpenVerifyEnvelope circuit id must be canonical v1".to_string(),
-        });
-    }
-    if envelope.public_inputs != SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1 {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe bootstrap key proof",
-            field: "proof.proof.bytes",
-            reason: "OpenVerifyEnvelope public-input schema must be canonical v1".to_string(),
-        });
-    }
-    if vk_commitment != envelope.vk_hash {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe bootstrap key proof",
-            field: "proof.vk_commitment",
-            reason: "must match OpenVerifyEnvelope.vk_hash".to_string(),
-        });
-    }
-    let open_proof = norito::decode_canonical::<StarkFriOpenProofV1>(&envelope.proof_bytes)
-        .map_err(|err| SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe bootstrap key proof",
-            field: "proof.proof.bytes",
-            reason: format!(
-                "OpenVerifyEnvelope proof bytes must encode STARK public inputs: {err}"
-            ),
-        })?;
-    if open_proof.version != 1 {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe bootstrap key proof",
-            field: "proof.proof.bytes",
-            reason: "STARK public-input wrapper version must be 1".to_string(),
-        });
-    }
-    let expected_public_inputs = vec![vec![<[u8; Hash::LENGTH]>::from(statement_hash)]];
-    if open_proof.public_inputs != expected_public_inputs {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe bootstrap key proof",
-            field: "proof.proof.bytes",
-            reason: "STARK public inputs must match statement_hash".to_string(),
-        });
-    }
-    validate_soracloud_fhe_stark_native_envelope_bytes(
-        "soracloud fhe bootstrap key proof",
-        &open_proof.envelope_bytes,
-        SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_MAX_NATIVE_ENVELOPE_BYTES,
-    )?;
-    Ok(())
+    };
 }
 
-fn validate_soracloud_fhe_full_bootstrap_material_proof_open_verify_envelope(
-    proof_bytes: &[u8],
-    vk_commitment: [u8; 32],
-    statement_hash: Hash,
-) -> Result<(), SoracloudManifestError> {
-    if proof_bytes.len() > SORACLOUD_FHE_FULL_BOOTSTRAP_MATERIAL_PROOF_MAX_OPEN_VERIFY_BYTES {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe full-bootstrap material proof",
-            field: "proof.proof.bytes",
-            reason: format!(
-                "OpenVerifyEnvelope length {} exceeds maximum {}",
-                proof_bytes.len(),
-                SORACLOUD_FHE_FULL_BOOTSTRAP_MATERIAL_PROOF_MAX_OPEN_VERIFY_BYTES
-            ),
-        });
-    }
-    let envelope = norito::decode_canonical::<OpenVerifyEnvelope>(proof_bytes).map_err(|err| {
-        SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe full-bootstrap material proof",
-            field: "proof.proof.bytes",
-            reason: format!("must encode a Soracloud FHE OpenVerifyEnvelope: {err}"),
-        }
-    })?;
-    envelope
-        .validate_with_bounds(soracloud_fhe_full_bootstrap_material_proof_open_verify_bounds())
-        .map_err(|err| SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe full-bootstrap material proof",
-            field: "proof.proof.bytes",
-            reason: format!("invalid OpenVerifyEnvelope shape: {err}"),
-        })?;
-    if envelope.backend != BackendTag::Stark {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe full-bootstrap material proof",
-            field: "proof.proof.bytes",
-            reason: "OpenVerifyEnvelope backend must be STARK".to_string(),
-        });
-    }
-    if envelope.circuit_id != SORACLOUD_FHE_FULL_BOOTSTRAP_MATERIAL_PROOF_CIRCUIT_ID_V1 {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe full-bootstrap material proof",
-            field: "proof.proof.bytes",
-            reason: "OpenVerifyEnvelope circuit id must be canonical v1".to_string(),
-        });
-    }
-    if envelope.public_inputs != SORACLOUD_FHE_FULL_BOOTSTRAP_MATERIAL_PROOF_PUBLIC_INPUTS_SCHEMA_V1
-    {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe full-bootstrap material proof",
-            field: "proof.proof.bytes",
-            reason: "OpenVerifyEnvelope public-input schema must be canonical v1".to_string(),
-        });
-    }
-    if vk_commitment != envelope.vk_hash {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe full-bootstrap material proof",
-            field: "proof.vk_commitment",
-            reason: "must match OpenVerifyEnvelope.vk_hash".to_string(),
-        });
-    }
-    let open_proof = norito::decode_canonical::<StarkFriOpenProofV1>(&envelope.proof_bytes)
-        .map_err(|err| SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe full-bootstrap material proof",
-            field: "proof.proof.bytes",
-            reason: format!(
-                "OpenVerifyEnvelope proof bytes must encode STARK public inputs: {err}"
-            ),
-        })?;
-    if open_proof.version != 1 {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe full-bootstrap material proof",
-            field: "proof.proof.bytes",
-            reason: "STARK public-input wrapper version must be 1".to_string(),
-        });
-    }
-    let expected_public_inputs = vec![vec![<[u8; Hash::LENGTH]>::from(statement_hash)]];
-    if open_proof.public_inputs != expected_public_inputs {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe full-bootstrap material proof",
-            field: "proof.proof.bytes",
-            reason: "STARK public inputs must match statement_hash".to_string(),
-        });
-    }
-    validate_soracloud_fhe_stark_native_envelope_bytes(
-        "soracloud fhe full-bootstrap material proof",
-        &open_proof.envelope_bytes,
-        SORACLOUD_FHE_FULL_BOOTSTRAP_MATERIAL_PROOF_MAX_NATIVE_ENVELOPE_BYTES,
-    )?;
-    Ok(())
-}
-
-fn validate_soracloud_fhe_full_bootstrap_execution_proof_open_verify_envelope(
-    proof_bytes: &[u8],
-    vk_commitment: [u8; 32],
-    statement_hash: Hash,
-) -> Result<(), SoracloudManifestError> {
-    if proof_bytes.len() > SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_MAX_OPEN_VERIFY_BYTES {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe full-bootstrap execution proof",
-            field: "proof.proof.bytes",
-            reason: format!(
-                "OpenVerifyEnvelope length {} exceeds maximum {}",
-                proof_bytes.len(),
-                SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_MAX_OPEN_VERIFY_BYTES
-            ),
-        });
-    }
-    let envelope = norito::decode_canonical::<OpenVerifyEnvelope>(proof_bytes).map_err(|err| {
-        SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe full-bootstrap execution proof",
-            field: "proof.proof.bytes",
-            reason: format!("must encode a Soracloud FHE OpenVerifyEnvelope: {err}"),
-        }
-    })?;
-    envelope
-        .validate_with_bounds(soracloud_fhe_full_bootstrap_execution_proof_open_verify_bounds())
-        .map_err(|err| SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe full-bootstrap execution proof",
-            field: "proof.proof.bytes",
-            reason: format!("invalid OpenVerifyEnvelope shape: {err}"),
-        })?;
-    if envelope.backend != BackendTag::Stark {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe full-bootstrap execution proof",
-            field: "proof.proof.bytes",
-            reason: "OpenVerifyEnvelope backend must be STARK".to_string(),
-        });
-    }
-    if envelope.circuit_id != SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1 {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe full-bootstrap execution proof",
-            field: "proof.proof.bytes",
-            reason: "OpenVerifyEnvelope circuit id must be canonical v1".to_string(),
-        });
-    }
-    if envelope.public_inputs
-        != SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_PUBLIC_INPUTS_SCHEMA_V1
-    {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe full-bootstrap execution proof",
-            field: "proof.proof.bytes",
-            reason: "OpenVerifyEnvelope public-input schema must be canonical v1".to_string(),
-        });
-    }
-    if vk_commitment != envelope.vk_hash {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe full-bootstrap execution proof",
-            field: "proof.vk_commitment",
-            reason: "must match OpenVerifyEnvelope.vk_hash".to_string(),
-        });
-    }
-    let open_proof = norito::decode_canonical::<StarkFriOpenProofV1>(&envelope.proof_bytes)
-        .map_err(|err| SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe full-bootstrap execution proof",
-            field: "proof.proof.bytes",
-            reason: format!(
-                "OpenVerifyEnvelope proof bytes must encode STARK public inputs: {err}"
-            ),
-        })?;
-    if open_proof.version != 1 {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe full-bootstrap execution proof",
-            field: "proof.proof.bytes",
-            reason: "STARK public-input wrapper version must be 1".to_string(),
-        });
-    }
-    let expected_public_inputs = vec![vec![<[u8; Hash::LENGTH]>::from(statement_hash)]];
-    if open_proof.public_inputs != expected_public_inputs {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest: "soracloud fhe full-bootstrap execution proof",
-            field: "proof.proof.bytes",
-            reason: "STARK public inputs must match statement_hash".to_string(),
-        });
-    }
-    validate_soracloud_fhe_stark_native_envelope_bytes(
-        "soracloud fhe full-bootstrap execution proof",
-        &open_proof.envelope_bytes,
-        SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_MAX_NATIVE_ENVELOPE_BYTES,
-    )?;
-    Ok(())
-}
+define_soracloud_fhe_open_verify_validator!(
+    validate_soracloud_fhe_input_admission_open_verify_envelope,
+    "soracloud fhe input admission proof",
+    SORACLOUD_FHE_INPUT_ADMISSION_MAX_OPEN_VERIFY_BYTES,
+    soracloud_fhe_input_admission_open_verify_bounds,
+    SORACLOUD_FHE_INPUT_ADMISSION_CIRCUIT_ID_V1,
+    SORACLOUD_FHE_INPUT_ADMISSION_PUBLIC_INPUTS_SCHEMA_V1,
+    SORACLOUD_FHE_INPUT_ADMISSION_MAX_NATIVE_ENVELOPE_BYTES
+);
+define_soracloud_fhe_open_verify_validator!(
+    validate_soracloud_fhe_public_key_proof_open_verify_envelope,
+    "soracloud fhe public-key proof",
+    SORACLOUD_FHE_PUBLIC_KEY_PROOF_MAX_OPEN_VERIFY_BYTES,
+    soracloud_fhe_public_key_proof_open_verify_bounds,
+    SORACLOUD_FHE_PUBLIC_KEY_PROOF_CIRCUIT_ID_V1,
+    SORACLOUD_FHE_PUBLIC_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1,
+    SORACLOUD_FHE_PUBLIC_KEY_PROOF_MAX_NATIVE_ENVELOPE_BYTES
+);
+define_soracloud_fhe_open_verify_validator!(
+    validate_soracloud_fhe_bootstrap_key_proof_open_verify_envelope,
+    "soracloud fhe bootstrap key proof",
+    SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_MAX_OPEN_VERIFY_BYTES,
+    soracloud_fhe_bootstrap_key_proof_open_verify_bounds,
+    SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_CIRCUIT_ID_V1,
+    SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1,
+    SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_MAX_NATIVE_ENVELOPE_BYTES
+);
+define_soracloud_fhe_open_verify_validator!(
+    validate_soracloud_fhe_full_bootstrap_material_proof_open_verify_envelope,
+    "soracloud fhe full-bootstrap material proof",
+    SORACLOUD_FHE_FULL_BOOTSTRAP_MATERIAL_PROOF_MAX_OPEN_VERIFY_BYTES,
+    soracloud_fhe_full_bootstrap_material_proof_open_verify_bounds,
+    SORACLOUD_FHE_FULL_BOOTSTRAP_MATERIAL_PROOF_CIRCUIT_ID_V1,
+    SORACLOUD_FHE_FULL_BOOTSTRAP_MATERIAL_PROOF_PUBLIC_INPUTS_SCHEMA_V1,
+    SORACLOUD_FHE_FULL_BOOTSTRAP_MATERIAL_PROOF_MAX_NATIVE_ENVELOPE_BYTES
+);
+define_soracloud_fhe_open_verify_validator!(
+    validate_soracloud_fhe_full_bootstrap_execution_proof_open_verify_envelope,
+    "soracloud fhe full-bootstrap execution proof",
+    SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_MAX_OPEN_VERIFY_BYTES,
+    soracloud_fhe_full_bootstrap_execution_proof_open_verify_bounds,
+    SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1,
+    SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_PUBLIC_INPUTS_SCHEMA_V1,
+    SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_MAX_NATIVE_ENVELOPE_BYTES
+);
 
 /// Return shared `OpenVerifyEnvelope` bounds for Soracloud FHE input admission.
 ///
@@ -4643,4 +4092,3 @@ impl SoraDeploymentBundleV1 {
         Ok(())
     }
 }
-

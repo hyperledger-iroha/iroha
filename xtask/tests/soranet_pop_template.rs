@@ -7,9 +7,7 @@ use tempfile::tempdir;
 
 #[test]
 fn soranet_pop_template_renders_fixture() {
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask crate resides in workspace root");
+    let workspace_root = super::workspace_parent().expect("xtask crate resides in workspace root");
     let descriptor = workspace_root
         .join("fixtures")
         .join("soranet_pop")
@@ -74,9 +72,7 @@ fn soranet_pop_template_renders_fixture() {
 
 #[test]
 fn soranet_pop_template_writes_resolver_config() {
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask crate resides in workspace root");
+    let workspace_root = super::workspace_parent().expect("xtask crate resides in workspace root");
     let descriptor = workspace_root
         .join("fixtures")
         .join("soranet_pop")
@@ -128,9 +124,7 @@ fn soranet_pop_template_writes_resolver_config() {
 
 #[test]
 fn soranet_pop_validate_reports_metadata() {
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask crate resides in workspace root");
+    let workspace_root = super::workspace_parent().expect("xtask crate resides in workspace root");
     let descriptor = workspace_root
         .join("fixtures")
         .join("soranet_pop")
@@ -199,9 +193,7 @@ fn soranet_pop_validate_reports_metadata() {
 
 #[test]
 fn soranet_pop_policy_report_emits_monitoring_pack() {
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask crate resides in workspace root");
+    let workspace_root = super::workspace_parent().expect("xtask crate resides in workspace root");
     let descriptor = workspace_root.join("fixtures/soranet_pop/lab_pop.json");
     let roa_bundle = workspace_root.join("fixtures/soranet_pop/lab_roas.json");
     let temp = tempdir().expect("tempdir");
@@ -303,9 +295,7 @@ fn soranet_pop_policy_report_emits_monitoring_pack() {
 
 #[test]
 fn soranet_pop_bundle_embeds_route_health_probe() {
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask crate resides in workspace root");
+    let workspace_root = super::workspace_parent().expect("xtask crate resides in workspace root");
     let descriptor = workspace_root.join("fixtures/soranet_pop/lab_pop.json");
     let roa_bundle = workspace_root.join("fixtures/soranet_pop/lab_roas.json");
     let temp = tempdir().expect("tempdir");
@@ -353,9 +343,7 @@ fn soranet_pop_bundle_embeds_route_health_probe() {
 
 #[test]
 fn soranet_pop_bundle_writes_manifest_and_assets() {
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask crate resides in workspace root");
+    let workspace_root = super::workspace_parent().expect("xtask crate resides in workspace root");
     let descriptor = workspace_root
         .join("fixtures")
         .join("soranet_pop")
@@ -496,9 +484,7 @@ fn soranet_pop_bundle_writes_manifest_and_assets() {
 
 #[test]
 fn soranet_popctl_aliases_pop_bundle() {
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask crate resides in workspace root");
+    let workspace_root = super::workspace_parent().expect("xtask crate resides in workspace root");
     let descriptor = workspace_root
         .join("fixtures")
         .join("soranet_pop")

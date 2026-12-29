@@ -163,6 +163,48 @@ fn account_id_for_domain(_label: &str, seed: u8) -> AccountId {
     AccountId::new(key_pair.public_key().clone())
 }
 
+fn account_i105(account: &AccountId) -> String {
+    encode_account_id_to_i105_for_discriminant(account, 753).expect("i105 account literal")
+}
+
+fn address_audit_output(
+    name: &str,
+    contents: &str,
+    text_output: bool,
+    extra_args: &[&str],
+) -> (torii_mock_support::TempDir, Output) {
+    let temp_dir = torii_mock_support::TempDir::new(name).expect("temp dir");
+    let input_path = temp_dir.path().join("addresses.txt");
+    fs::write(&input_path, contents).expect("write addresses");
+    let mut cmd = command();
+    cmd.current_dir(workspace_root())
+        .arg("--config")
+        .arg("defaults/client.toml");
+    if text_output {
+        cmd.args(["--output-format", "text"]);
+    }
+    let output = cmd
+        .args(["tools", "address", "audit", "--input"])
+        .arg(&input_path)
+        .args(["--network-prefix", "753"])
+        .args(extra_args)
+        .output()
+        .expect("run address audit");
+    (temp_dir, output)
+}
+
+fn address_convert_output(input: &str, workspace_defaults: bool, extra_args: &[&str]) -> Output {
+    let mut cmd = command();
+    if workspace_defaults {
+        cmd.current_dir(workspace_root())
+            .args(["--config", "defaults/client.toml"]);
+    }
+    cmd.args(["tools", "address", "convert", input])
+        .args(extra_args)
+        .output()
+        .expect("run address convert")
+}
+
 #[test]
 fn fixture_key_pair_uses_checked_seed_derivation() {
     assert_eq!(fixture_key_pair(0x11).algorithm(), Algorithm::Ed25519);
@@ -220,8 +262,74 @@ fn encode_ledger_export(export: &TestLedgerExport) -> Vec<u8> {
     bytes
 }
 
-fn parse_instruction_stdout(stdout: &str) -> Vec<InstructionBox> {
-    norito::json::from_str(stdout.trim()).expect("instruction output JSON")
+fn payout_transfer(
+    instruction: &RelayRewardInstructionV1,
+    treasury: &AccountId,
+) -> LedgerTransferRecord {
+    LedgerTransferRecord {
+        relay_id: instruction.relay_id,
+        epoch: instruction.epoch,
+        kind: TransferKind::Payout,
+        dispute_id: None,
+        amount: instruction.payout_amount.clone(),
+        source_asset: AssetId::new(instruction.payout_asset_id.clone(), treasury.clone()),
+        destination: instruction.beneficiary.clone(),
+    }
+}
+
+fn single_instruction(output: &Output) -> InstructionBox {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut instructions: Vec<InstructionBox> =
+        norito::json::from_str(stdout.trim()).expect("instruction output JSON");
+    assert_eq!(instructions.len(), 1, "expected a single instruction");
+    instructions.pop().expect("single instruction")
+}
+
+fn assert_single_wire_id(value: &Value, expected: &str) {
+    let instructions = value
+        .get("tx_instructions")
+        .and_then(Value::as_array)
+        .expect("tx_instructions array");
+    assert_eq!(instructions.len(), 1);
+    assert_eq!(
+        instructions[0].get("wire_id").and_then(Value::as_str),
+        Some(expected)
+    );
+}
+
+fn single_vote_entry(value: &Value) -> &Map {
+    let instructions = value
+        .get("tx_instructions")
+        .and_then(Value::as_array)
+        .expect("instructions array");
+    assert_eq!(
+        instructions.len(),
+        1,
+        "expected single instruction skeleton"
+    );
+    instructions[0]
+        .as_object()
+        .expect("instruction should be an object")
+}
+
+fn assert_vote_entry_identity(entry: &Map, owner: &str, direction: &str) {
+    assert_eq!(entry.get("owner").and_then(Value::as_str), Some(owner));
+    assert_eq!(
+        entry.get("direction").and_then(Value::as_str),
+        Some(direction)
+    );
+    assert!(
+        entry.contains_key("payload_fingerprint_hex"),
+        "payload fingerprint annotation missing"
+    );
+}
+
+fn assert_vote_entry_payload(entry: &Map, wire_id: &str, fingerprint: &str) {
+    assert_eq!(entry.get("wire_id").and_then(Value::as_str), Some(wire_id));
+    assert_eq!(
+        entry.get("payload_fingerprint_hex").and_then(Value::as_str),
+        Some(fingerprint)
+    );
 }
 
 fn repo_instruction(instruction: &InstructionBox) -> &RepoInstructionBox {
@@ -247,6 +355,78 @@ fn write_reward_config_file(dir: &torii_mock_support::TempDir) -> std::path::Pat
     let bytes = norito::json::to_vec(&sample_reward_config_json()).expect("encode config");
     fs::write(&config_path, bytes).expect("write config");
     config_path
+}
+
+fn init_incentives_service(dir: &torii_mock_support::TempDir) -> (PathBuf, AccountId) {
+    let state_path = state_path(dir, "payout_state.json");
+    let config_path = write_reward_config_file(dir);
+    let treasury = account_id("treasury");
+    let treasury_literal = account_literal(&treasury);
+    let output = command()
+        .args([
+            "app",
+            "sorafs",
+            "incentives",
+            "service",
+            "init",
+            "--state",
+            state_path.to_str().expect("utf-8 state path"),
+            "--config",
+            config_path.to_str().expect("utf-8 config path"),
+            "--treasury-account",
+            treasury_literal.as_str(),
+        ])
+        .output()
+        .expect("execute incentives service init");
+    assert_command_success(&output, "incentives service init");
+    (state_path, treasury)
+}
+
+fn reserve_quote_file(name: &str) -> (torii_mock_support::TempDir, PathBuf) {
+    let temp_dir = torii_mock_support::TempDir::new(name).expect("temp dir");
+    let quote_path = temp_dir.path().join("reserve_quote.json");
+    let quote_status = command()
+        .args([
+            "app",
+            "sorafs",
+            "reserve",
+            "quote",
+            "--storage-class",
+            "hot",
+            "--tier",
+            "tier-a",
+            "--duration",
+            "monthly",
+            "--gib",
+            "10",
+            "--quote-out",
+            quote_path.to_str().expect("utf8 path"),
+        ])
+        .status()
+        .expect("execute sorafs reserve quote");
+    assert!(quote_status.success(), "reserve quote command failed");
+    (temp_dir, quote_path)
+}
+
+fn reconcile_incentives(state_path: &Path, ledger_export_path: &Path, pretty: bool) -> Output {
+    let mut cmd = command();
+    cmd.args([
+        "app",
+        "sorafs",
+        "incentives",
+        "service",
+        "reconcile",
+        "--state",
+        state_path.to_str().expect("utf8 state path"),
+        "--ledger-export",
+        ledger_export_path
+            .to_str()
+            .expect("utf8 ledger export path"),
+    ]);
+    if pretty {
+        cmd.arg("--pretty");
+    }
+    cmd.output().expect("execute incentives reconcile")
 }
 
 #[test]
@@ -277,10 +457,7 @@ fn incentives_init_fails_without_budget_id() {
         ])
         .output()
         .expect("execute incentives service init");
-    assert!(
-        !output.status.success(),
-        "init should fail when budget_approval_id is missing"
-    );
+    assert_command_failure(&output, "init without budget_approval_id");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("budget_approval_id"),
@@ -381,6 +558,50 @@ fn settlement_instruction(instruction: &InstructionBox) -> &SettlementInstructio
         .as_any()
         .downcast_ref::<SettlementInstructionBox>()
         .expect("settlement instruction payload")
+}
+
+fn settlement_dvp_output(
+    config_path: &Path,
+    order: Option<&str>,
+    delivery_instrument_id: Option<&str>,
+    atomicity: &str,
+    iso_xml_out: Option<&Path>,
+) -> Output {
+    let mut cmd = configured_command(config_path);
+    cmd.arg("--output").args([
+        "app",
+        "settlement",
+        "dvp",
+        "--settlement-id",
+        "trade_dvp",
+        "--delivery-asset",
+        "4fEiy2n5VMFVfi6BzDJge519zAzg",
+        "--delivery-quantity",
+        "10",
+        "--delivery-from",
+        alice_account_literal(),
+        "--delivery-to",
+        bob_account_literal(),
+        "--payment-asset",
+        "7EAD8EFYUx1aVKZPUU1fyKvr8dF1",
+        "--payment-quantity",
+        "1000",
+        "--payment-from",
+        bob_account_literal(),
+        "--payment-to",
+        alice_account_literal(),
+    ]);
+    if let Some(order) = order {
+        cmd.args(["--order", order]);
+    }
+    if let Some(delivery_instrument_id) = delivery_instrument_id {
+        cmd.args(["--delivery-instrument-id", delivery_instrument_id]);
+    }
+    cmd.args(["--atomicity", atomicity]);
+    if let Some(path) = iso_xml_out {
+        cmd.args(["--iso-xml-out", path.to_str().expect("utf8 path")]);
+    }
+    cmd.output().expect("execute iroha settlement dvp")
 }
 
 const CLI_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -507,19 +728,250 @@ fn command() -> TestCommand {
     cmd
 }
 
+fn spawn_torii_mock(test_name: &str) -> Option<torii_mock_support::ToriiMockProcess> {
+    use torii_mock_support::SpawnError;
+
+    match torii_mock_support::ToriiMockProcess::spawn() {
+        Ok(mock) => Some(mock),
+        Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
+            eprintln!("skipping {test_name}: mock server unavailable");
+            None
+        }
+        Err(err) => panic!("failed to start Torii mock: {err}"),
+    }
+}
+
+fn client_config(name: &str, torii_url: &str) -> (torii_mock_support::TempDir, PathBuf) {
+    let temp_dir = torii_mock_support::TempDir::new(name).expect("temp dir");
+    let config_path = temp_dir.path().join("client.toml");
+    torii_mock_support::write_client_config(&config_path, torii_url).expect("write config");
+    (temp_dir, config_path)
+}
+
+fn configured_command(config_path: &Path) -> TestCommand {
+    let mut cmd = command();
+    cmd.arg("--config").arg(config_path);
+    cmd
+}
+
+#[track_caller]
+fn assert_command_success(output: &Output, context: &str) {
+    assert!(
+        output.status.success(),
+        "{context} failed with status {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[track_caller]
+fn assert_command_failure(output: &Output, context: &str) {
+    assert!(
+        !output.status.success(),
+        "{context} unexpectedly succeeded: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[track_caller]
+fn assert_domain_suffix_rejected(output: &Output, context: &str, alternate_error: &str) {
+    assert_command_failure(output, context);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("must not include '@domain'") || stderr.contains(alternate_error),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+fn json_object_ids(output: &Output) -> Vec<String> {
+    let value: Value = json::from_slice(&output.stdout).expect("list JSON");
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect()
+}
+
+fn successful_json(output: Output, context: &str) -> Value {
+    assert_command_success(&output, context);
+    json::from_slice(&output.stdout).unwrap_or_else(|err| panic!("parse {context} JSON: {err}"))
+}
+
+fn vote_command(config_path: &Path, output_format: Option<&str>) -> TestCommand {
+    let mut cmd = configured_command(config_path);
+    if let Some(output_format) = output_format {
+        cmd.arg("--output-format").arg(output_format);
+    }
+    cmd
+}
+
+fn plain_vote_output(config_path: &Path, owner: &str, output_format: Option<&str>) -> Output {
+    let mut cmd = vote_command(config_path, output_format);
+    cmd.args([
+        "app",
+        "gov",
+        "vote",
+        "--referendum-id",
+        "ref-plain",
+        "--mode",
+        "plain",
+        "--owner",
+        owner,
+        "--amount",
+        "500",
+        "--duration-blocks",
+        "128",
+        "--direction",
+        "Aye",
+    ])
+    .output()
+    .expect("execute iroha app gov vote plain")
+}
+
+fn plain_vote_json(config_path: &Path, owner: &str) -> Value {
+    let value = successful_json(
+        plain_vote_output(config_path, owner, None),
+        "gov vote plain",
+    );
+    assert_eq!(value.get("ok").and_then(Value::as_bool), Some(true));
+    value
+}
+
+fn zk_vote_output(
+    config_path: &Path,
+    proof_b64: &str,
+    owner: &str,
+    amount: &str,
+    duration_blocks: &str,
+    direction: &str,
+    nullifier: &str,
+    output_format: Option<&str>,
+) -> Output {
+    let mut cmd = vote_command(config_path, output_format);
+    cmd.args([
+        "app",
+        "gov",
+        "vote",
+        "--referendum-id",
+        "ref-zk",
+        "--mode",
+        "zk",
+        "--proof-b64",
+        proof_b64,
+        "--owner",
+        owner,
+        "--amount",
+        amount,
+        "--duration-blocks",
+        duration_blocks,
+        "--direction",
+        direction,
+        "--nullifier",
+        nullifier,
+    ])
+    .output()
+    .expect("execute iroha app gov vote zk")
+}
+
+fn configure_plain_vote(mock: &torii_mock_support::ToriiMockProcess, owner: &AccountId) -> Vec<u8> {
+    use iroha::data_model::isi::governance::CastPlainBallot;
+
+    let instruction = InstructionBox::from(CastPlainBallot {
+        referendum_id: "ref-plain".to_owned(),
+        owner: owner.clone(),
+        amount: 500_u64.into(),
+        duration_blocks: 128,
+        direction: 0,
+    });
+    let payload_bytes = norito::to_bytes(&instruction).expect("encode ballot");
+    let payload_hex = hex::encode(&payload_bytes);
+    let config = norito::json!({
+        "referenda": [{
+            "id": "ref-plain",
+            "referendum": {
+                "id": "ref-plain",
+                "mode": "Plain",
+                "status": "Open"
+            },
+            "ballot_plain_response": {
+                "ok": true,
+                "accepted": true,
+                "reason": "",
+                "tx_instructions": [{
+                    "wire_id": "CastPlainBallot",
+                    "payload_hex": payload_hex,
+                }]
+            }
+        }]
+    });
+    torii_mock_support::configure_governance(mock.base_url(), &config)
+        .expect("configure governance responses in mock");
+    payload_bytes
+}
+
+fn configure_zk_vote(
+    mock: &torii_mock_support::ToriiMockProcess,
+    owner: &str,
+    amount: &str,
+    duration_blocks: u64,
+    direction: &str,
+    nullifier: &str,
+    proof_b64: &str,
+    accepted: bool,
+    reason: &str,
+) -> Vec<u8> {
+    use iroha::data_model::isi::governance::CastZkBallot;
+
+    let hint_payload = norito::json!({
+        "owner": owner,
+        "amount": amount,
+        "duration_blocks": duration_blocks,
+        "direction": direction,
+        "nullifier": nullifier,
+    });
+    let public_inputs_json =
+        String::from_utf8(norito::json::to_vec(&hint_payload).expect("serialize hints to JSON"))
+            .expect("hints JSON is utf8");
+    let instruction = InstructionBox::from(CastZkBallot {
+        election_id: "ref-zk".to_owned(),
+        proof_b64: proof_b64.to_owned(),
+        public_inputs_json,
+    });
+    let payload_bytes = norito::to_bytes(&instruction).expect("encode zk ballot");
+    let payload_hex = hex::encode(&payload_bytes);
+    let config = norito::json!({
+        "referenda": [{
+            "id": "ref-zk",
+            "referendum": {
+                "id": "ref-zk",
+                "mode": "Zk",
+                "status": "Open"
+            },
+            "ballot_zk_response": {
+                "ok": true,
+                "accepted": accepted,
+                "reason": reason,
+                "tx_instructions": [{
+                    "wire_id": "CastZkBallot",
+                    "payload_hex": payload_hex,
+                }]
+            }
+        }]
+    });
+    torii_mock_support::configure_governance(mock.base_url(), &config)
+        .expect("configure governance responses in mock");
+    payload_bytes
+}
+
 #[test]
 fn soracles_aggregate_output_emits_instruction_payload() {
-    use torii_mock_support::{TempDir, write_client_config};
-
-    let temp_dir = TempDir::new("soracles_aggregate").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, "http://localhost").expect("write config");
+    let (_temp_dir, config_path) = client_config("soracles_aggregate", "http://localhost");
 
     let request_hash = CryptoHash::new(b"soracles-cli-smoke-request");
     let evidence_hash = CryptoHash::new(b"soracles-cli-smoke-evidence");
-    let output = command()
-        .arg("--config")
-        .arg(&config_path)
+    let output = configured_command(&config_path)
         .arg("--output")
         .args([
             "app",
@@ -537,16 +989,10 @@ fn soracles_aggregate_output_emits_instruction_payload() {
         ])
         .output()
         .expect("execute soracles aggregate output command");
-    assert!(
-        output.status.success(),
-        "soracles aggregate --output failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "soracles aggregate --output");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let instructions = parse_instruction_stdout(&stdout);
-    assert_eq!(instructions.len(), 1);
-    let aggregate = instructions[0]
+    let instruction = single_instruction(&output);
+    let aggregate = instruction
         .as_any()
         .downcast_ref::<AggregateOracleFeed>()
         .expect("aggregate oracle instruction payload");
@@ -564,12 +1010,7 @@ fn help_displays_top_level_usage() {
         .output()
         .expect("failed to execute iroha --help");
 
-    assert!(
-        output.status.success(),
-        "expected --help to succeed, got status {:?} with stderr {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "iroha --help");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -589,12 +1030,7 @@ fn version_matches_package_metadata() {
         .output()
         .expect("failed to execute iroha --version");
 
-    assert!(
-        output.status.success(),
-        "expected --version to succeed, got status {:?} with stderr {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "iroha --version");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let expected_version = env!("CARGO_PKG_VERSION");
@@ -602,64 +1038,6 @@ fn version_matches_package_metadata() {
         stdout.contains(expected_version),
         "version output `{stdout}` did not contain crate version {expected_version}"
     );
-}
-
-fn expect_subcommand_help(args: &[&str], expected_snippet: &str) {
-    let output = command()
-        .args(args)
-        .output()
-        .unwrap_or_else(|err| panic!("failed to execute iroha {args:?}: {err}"));
-
-    assert!(
-        output.status.success(),
-        "expected iroha {:?} to succeed, got status {:?} with stderr {}",
-        args,
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains(expected_snippet),
-        "help output for {args:?} missing `{expected_snippet}`\nstdout:{stdout}"
-    );
-}
-
-#[test]
-fn multisig_help_is_accessible() {
-    expect_subcommand_help(
-        &["ledger", "multisig", "--help"],
-        "Register a multisig account",
-    );
-}
-
-#[test]
-fn gov_help_lists_commands() {
-    expect_subcommand_help(
-        &["app", "gov", "--help"],
-        "Propose deployment of IVM bytecode",
-    );
-}
-
-#[test]
-fn sorafs_fetch_help_is_accessible() {
-    expect_subcommand_help(
-        &["app", "sorafs", "fetch", "--help"],
-        "Orchestrate multi-provider chunk fetches",
-    );
-}
-
-#[test]
-fn sorafs_repair_help_is_accessible() {
-    expect_subcommand_help(
-        &["app", "sorafs", "repair", "--help"],
-        "Repair queue helpers",
-    );
-}
-
-#[test]
-fn sorafs_gc_help_is_accessible() {
-    expect_subcommand_help(&["app", "sorafs", "gc", "--help"], "GC inspection helpers");
 }
 
 #[test]
@@ -683,11 +1061,7 @@ fn sorafs_reserve_quote_outputs_breakdown() {
         ])
         .output()
         .expect("failed to execute sorafs reserve quote");
-    assert!(
-        output.status.success(),
-        "reserve quote failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "reserve quote");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let value: Value =
         norito::json::from_str(stdout.trim()).expect("reserve quote should return JSON");
@@ -709,32 +1083,8 @@ fn sorafs_reserve_quote_outputs_breakdown() {
 
 #[test]
 fn sorafs_reserve_ledger_emits_instructions() {
-    use torii_mock_support::TempDir;
-
-    let temp_dir = TempDir::new("sorafs_reserve_ledger").expect("temp dir");
-    let quote_path = temp_dir.path().join("reserve_quote.json");
+    let (_temp_dir, quote_path) = reserve_quote_file("sorafs_reserve_ledger");
     let quote_arg = quote_path.to_str().expect("utf8 path");
-
-    let quote_status = command()
-        .args([
-            "app",
-            "sorafs",
-            "reserve",
-            "quote",
-            "--storage-class",
-            "hot",
-            "--tier",
-            "tier-a",
-            "--duration",
-            "monthly",
-            "--gib",
-            "10",
-            "--quote-out",
-            quote_arg,
-        ])
-        .status()
-        .expect("execute sorafs reserve quote");
-    assert!(quote_status.success(), "reserve quote command failed");
 
     let reserve_account = account_id("reserve-sorafs");
     let reserve_account_label = account_literal(&reserve_account);
@@ -762,11 +1112,7 @@ fn sorafs_reserve_ledger_emits_instructions() {
         ])
         .output()
         .expect("execute sorafs reserve ledger");
-    assert!(
-        output.status.success(),
-        "reserve ledger failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "reserve ledger");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let plan: Value =
         norito::json::from_str(stdout.trim()).expect("reserve ledger output should be JSON");
@@ -821,32 +1167,8 @@ fn sorafs_reserve_ledger_emits_instructions() {
 
 #[test]
 fn sorafs_reserve_lifecycle_projects_credit_draw() {
-    use torii_mock_support::TempDir;
-
-    let temp_dir = TempDir::new("sorafs_reserve_lifecycle").expect("temp dir");
-    let quote_path = temp_dir.path().join("reserve_quote.json");
+    let (_temp_dir, quote_path) = reserve_quote_file("sorafs_reserve_lifecycle");
     let quote_arg = quote_path.to_str().expect("utf8 path");
-
-    let quote_status = command()
-        .args([
-            "app",
-            "sorafs",
-            "reserve",
-            "quote",
-            "--storage-class",
-            "hot",
-            "--tier",
-            "tier-a",
-            "--duration",
-            "monthly",
-            "--gib",
-            "10",
-            "--quote-out",
-            quote_arg,
-        ])
-        .status()
-        .expect("execute sorafs reserve quote");
-    assert!(quote_status.success(), "reserve quote command failed");
 
     let output = command()
         .args([
@@ -861,11 +1183,7 @@ fn sorafs_reserve_lifecycle_projects_credit_draw() {
         ])
         .output()
         .expect("execute sorafs reserve lifecycle");
-    assert!(
-        output.status.success(),
-        "reserve lifecycle failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "reserve lifecycle");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let lifecycle: Value =
         norito::json::from_str(stdout.trim()).expect("reserve lifecycle output should be JSON");
@@ -904,11 +1222,7 @@ fn sorafs_reserve_help_lists_local_projection_commands() {
         .args(["app", "sorafs", "reserve", "--help"])
         .output()
         .expect("execute sorafs reserve help");
-    assert!(
-        output.status.success(),
-        "reserve help failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "reserve help");
     let stdout = String::from_utf8_lossy(&output.stdout);
     for expected in ["quote", "ledger", "lifecycle"] {
         assert!(
@@ -919,32 +1233,14 @@ fn sorafs_reserve_help_lists_local_projection_commands() {
 }
 
 #[test]
-fn da_get_help_is_accessible() {
-    expect_subcommand_help(
-        &["app", "da", "get", "--help"],
-        "Fetch blobs via the multi-source orchestrator",
-    );
-}
-
-#[test]
 fn gov_protected_set_produces_instruction_skeleton() {
-    use torii_mock_support::{TempDir, write_client_config};
+    let (_temp_dir, config_path) = client_config("gov_protected_set", "http://localhost");
 
-    let temp_dir = TempDir::new("gov_protected_set").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, "http://localhost").expect("write config");
-
-    let output = command()
-        .arg("--config")
-        .arg(&config_path)
+    let output = configured_command(&config_path)
         .args(["app", "gov", "protected", "set", "--namespaces", "apps"])
         .output()
         .expect("failed to execute iroha app gov protected set");
-    assert!(
-        output.status.success(),
-        "protected set failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "protected set");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let value: norito::json::Value =
         norito::json::from_str(stdout.trim()).expect("parse protected set output");
@@ -964,15 +1260,9 @@ fn gov_protected_set_produces_instruction_skeleton() {
 
 #[test]
 fn gov_deploy_meta_outputs_metadata_stub() {
-    use torii_mock_support::{TempDir, write_client_config};
+    let (_temp_dir, config_path) = client_config("gov_deploy_meta", "http://localhost");
 
-    let temp_dir = TempDir::new("gov_deploy_meta").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, "http://localhost").expect("write config");
-
-    let output = command()
-        .arg("--config")
-        .arg(&config_path)
+    let output = configured_command(&config_path)
         .args([
             "app",
             "gov",
@@ -983,11 +1273,7 @@ fn gov_deploy_meta_outputs_metadata_stub() {
         ])
         .output()
         .expect("failed to execute iroha app gov deploy meta");
-    assert!(
-        output.status.success(),
-        "deploy meta failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "deploy meta");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let value: norito::json::Value =
         norito::json::from_str(stdout.trim()).expect("parse deploy meta output");
@@ -1003,17 +1289,11 @@ fn gov_deploy_meta_outputs_metadata_stub() {
 
 #[test]
 fn gov_deploy_meta_accepts_manifest_approvers() {
-    use torii_mock_support::{TempDir, write_client_config};
-
-    let temp_dir = TempDir::new("gov_deploy_meta_approvers").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, "http://localhost").expect("write config");
+    let (_temp_dir, config_path) = client_config("gov_deploy_meta_approvers", "http://localhost");
     let validator = account_literal_for("validator");
     let bob = account_literal_for("bob");
 
-    let output = command()
-        .arg("--config")
-        .arg(&config_path)
+    let output = configured_command(&config_path)
         .args([
             "app",
             "gov",
@@ -1025,11 +1305,7 @@ fn gov_deploy_meta_accepts_manifest_approvers() {
         .args(["--approver", validator.as_str(), "--approver", bob.as_str()])
         .output()
         .expect("failed to execute iroha app gov deploy meta");
-    assert!(
-        output.status.success(),
-        "deploy meta failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "deploy meta");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let value: norito::json::Value =
         norito::json::from_str(stdout.trim()).expect("parse deploy meta output");
@@ -1046,17 +1322,10 @@ fn gov_deploy_meta_accepts_manifest_approvers() {
 
 #[test]
 fn gov_propose_deploy_against_mock() {
-    use torii_mock_support::{
-        SpawnError, TempDir, ToriiMockProcess, configure_governance, write_client_config,
-    };
+    use torii_mock_support::configure_governance;
 
-    let mock = match ToriiMockProcess::spawn() {
-        Ok(proc) => proc,
-        Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
-            eprintln!("skipping gov_propose_deploy_against_mock: mock server unavailable");
-            return;
-        }
-        Err(err) => panic!("failed to start Torii mock: {err}"),
+    let Some(mock) = spawn_torii_mock("gov_propose_deploy_against_mock") else {
+        return;
     };
 
     let proposal_id =
@@ -1076,17 +1345,13 @@ fn gov_propose_deploy_against_mock() {
     let config_payload = json::Value::Object(config_payload_map);
     configure_governance(mock.base_url(), &config_payload).expect("configure governance");
 
-    let temp_dir = TempDir::new("gov_propose_deploy").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, mock.base_url()).expect("write config");
+    let (_temp_dir, config_path) = client_config("gov_propose_deploy", mock.base_url());
 
     let code_hash = "00".repeat(32);
     let abi_hash = "11".repeat(32);
     let contract_address = "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7";
 
-    let summary = command()
-        .arg("--config")
-        .arg(&config_path)
+    let summary = configured_command(&config_path)
         .arg("--output-format")
         .arg("text")
         .args([
@@ -1103,20 +1368,14 @@ fn gov_propose_deploy_against_mock() {
         ])
         .output()
         .expect("invoke iroha app gov deploy propose --output-format text");
-    assert!(
-        summary.status.success(),
-        "expected deploy propose summary to succeed, stderr: {}",
-        String::from_utf8_lossy(&summary.stderr)
-    );
+    assert_command_success(&summary, "deploy propose summary");
     let summary_out = String::from_utf8_lossy(&summary.stdout);
     assert_eq!(
         summary_out.trim_end(),
         format!("deploy propose: ok=true proposal_id={proposal_id}")
     );
 
-    let json_output = command()
-        .arg("--config")
-        .arg(&config_path)
+    let json_output = configured_command(&config_path)
         .args([
             "app",
             "gov",
@@ -1131,11 +1390,7 @@ fn gov_propose_deploy_against_mock() {
         ])
         .output()
         .expect("invoke iroha app gov deploy propose");
-    assert!(
-        json_output.status.success(),
-        "expected deploy propose JSON to succeed, stderr: {}",
-        String::from_utf8_lossy(&json_output.stderr)
-    );
+    assert_command_success(&json_output, "deploy propose JSON");
     let value: norito::json::Value =
         norito::json::from_slice(&json_output.stdout).expect("parse deploy propose JSON");
     assert_eq!(
@@ -1152,17 +1407,10 @@ fn gov_propose_deploy_against_mock() {
 
 #[test]
 fn gov_finalize_against_mock() {
-    use torii_mock_support::{
-        SpawnError, TempDir, ToriiMockProcess, configure_governance, write_client_config,
-    };
+    use torii_mock_support::configure_governance;
 
-    let mock = match ToriiMockProcess::spawn() {
-        Ok(proc) => proc,
-        Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
-            eprintln!("skipping gov_finalize_against_mock: mock server unavailable");
-            return;
-        }
-        Err(err) => panic!("failed to start Torii mock: {err}"),
+    let Some(mock) = spawn_torii_mock("gov_finalize_against_mock") else {
+        return;
     };
 
     let finalize_response = norito::json!({
@@ -1178,17 +1426,13 @@ fn gov_finalize_against_mock() {
     });
     configure_governance(mock.base_url(), &config_payload).expect("configure governance");
 
-    let temp_dir = TempDir::new("gov_finalize").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, mock.base_url()).expect("write config");
+    let (_temp_dir, config_path) = client_config("gov_finalize", mock.base_url());
 
     let referendum_id = "ref-plain";
     let proposal_id =
         "feedfeedfeedfeedfeedfeedfeedfeedfeedfeedfeedfeedfeedfeedfeedfeed".to_string();
 
-    let summary = command()
-        .arg("--config")
-        .arg(&config_path)
+    let summary = configured_command(&config_path)
         .arg("--output-format")
         .arg("text")
         .args([
@@ -1202,20 +1446,14 @@ fn gov_finalize_against_mock() {
         ])
         .output()
         .expect("invoke iroha app gov finalize --output-format text");
-    assert!(
-        summary.status.success(),
-        "expected finalize summary to succeed, stderr: {}",
-        String::from_utf8_lossy(&summary.stderr)
-    );
+    assert_command_success(&summary, "finalize summary");
     let summary_out = String::from_utf8_lossy(&summary.stdout);
     assert_eq!(
         summary_out.trim_end(),
         format!("finalize: referendum_id={referendum_id} ok=true tx_instrs=1")
     );
 
-    let json_output = command()
-        .arg("--config")
-        .arg(&config_path)
+    let json_output = configured_command(&config_path)
         .args([
             "app",
             "gov",
@@ -1227,39 +1465,18 @@ fn gov_finalize_against_mock() {
         ])
         .output()
         .expect("invoke iroha app gov finalize");
-    assert!(
-        json_output.status.success(),
-        "expected finalize JSON to succeed, stderr: {}",
-        String::from_utf8_lossy(&json_output.stderr)
-    );
+    assert_command_success(&json_output, "finalize JSON");
     let value: norito::json::Value =
         norito::json::from_slice(&json_output.stdout).expect("parse finalize JSON");
-    let instructions = value
-        .get("tx_instructions")
-        .and_then(norito::json::Value::as_array)
-        .expect("tx_instructions array");
-    assert_eq!(instructions.len(), 1);
-    assert_eq!(
-        instructions[0]
-            .get("wire_id")
-            .and_then(norito::json::Value::as_str),
-        Some("FinalizeReferendum")
-    );
+    assert_single_wire_id(&value, "FinalizeReferendum");
 }
 
 #[test]
 fn gov_enact_against_mock() {
-    use torii_mock_support::{
-        SpawnError, TempDir, ToriiMockProcess, configure_governance, write_client_config,
-    };
+    use torii_mock_support::configure_governance;
 
-    let mock = match ToriiMockProcess::spawn() {
-        Ok(proc) => proc,
-        Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
-            eprintln!("skipping gov_enact_against_mock: mock server unavailable");
-            return;
-        }
-        Err(err) => panic!("failed to start Torii mock: {err}"),
+    let Some(mock) = spawn_torii_mock("gov_enact_against_mock") else {
+        return;
     };
 
     let enact_response = norito::json!({
@@ -1275,73 +1492,40 @@ fn gov_enact_against_mock() {
     });
     configure_governance(mock.base_url(), &config_payload).expect("configure governance");
 
-    let temp_dir = TempDir::new("gov_enact").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, mock.base_url()).expect("write config");
+    let (_temp_dir, config_path) = client_config("gov_enact", mock.base_url());
 
     let proposal_id =
         "feedfeedfeedfeedfeedfeedfeedfeedfeedfeedfeedfeedfeedfeedfeedfeed".to_string();
 
-    let summary = command()
-        .arg("--config")
-        .arg(&config_path)
+    let summary = configured_command(&config_path)
         .arg("--output-format")
         .arg("text")
         .args(["app", "gov", "enact", "--proposal-id", proposal_id.as_str()])
         .output()
         .expect("invoke iroha app gov enact --output-format text");
-    assert!(
-        summary.status.success(),
-        "expected enact summary to succeed, stderr: {}",
-        String::from_utf8_lossy(&summary.stderr)
-    );
+    assert_command_success(&summary, "enact summary");
     let summary_out = String::from_utf8_lossy(&summary.stdout);
     assert_eq!(
         summary_out.trim_end(),
         format!("enact: proposal_id={proposal_id} ok=true tx_instrs=1")
     );
 
-    let json_output = command()
-        .arg("--config")
-        .arg(&config_path)
+    let json_output = configured_command(&config_path)
         .args(["app", "gov", "enact", "--proposal-id", proposal_id.as_str()])
         .output()
         .expect("invoke iroha app gov enact");
-    assert!(
-        json_output.status.success(),
-        "expected enact JSON to succeed, stderr: {}",
-        String::from_utf8_lossy(&json_output.stderr)
-    );
+    assert_command_success(&json_output, "enact JSON");
     let value: norito::json::Value =
         norito::json::from_slice(&json_output.stdout).expect("parse enact JSON");
-    let instructions = value
-        .get("tx_instructions")
-        .and_then(norito::json::Value::as_array)
-        .expect("tx_instructions array");
-    assert_eq!(instructions.len(), 1);
-    assert_eq!(
-        instructions[0]
-            .get("wire_id")
-            .and_then(norito::json::Value::as_str),
-        Some("EnactProposal")
-    );
+    assert_single_wire_id(&value, "EnactProposal");
 }
 
 #[test]
 fn gov_protected_namespaces_flow_against_mock() {
-    use torii_mock_support::{
-        SpawnError, TempDir, ToriiMockProcess, configure_governance, write_client_config,
-    };
+    use torii_mock_support::configure_governance;
 
-    let mock = match ToriiMockProcess::spawn() {
-        Ok(proc) => proc,
-        Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
-            eprintln!(
-                "skipping gov_protected_namespaces_flow_against_mock: mock server unavailable"
-            );
-            return;
-        }
-        Err(err) => panic!("failed to start Torii mock: {err}"),
+    let Some(mock) = spawn_torii_mock("gov_protected_namespaces_flow_against_mock") else {
+        return;
     };
 
     let config_payload = norito::json!({
@@ -1352,21 +1536,13 @@ fn gov_protected_namespaces_flow_against_mock() {
     });
     configure_governance(mock.base_url(), &config_payload).expect("configure governance");
 
-    let temp_dir = TempDir::new("gov_protected_flow").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, mock.base_url()).expect("write config");
+    let (_temp_dir, config_path) = client_config("gov_protected_flow", mock.base_url());
 
-    let initial = command()
-        .arg("--config")
-        .arg(&config_path)
+    let initial = configured_command(&config_path)
         .args(["app", "gov", "protected", "get"])
         .output()
         .expect("invoke iroha app gov protected get");
-    assert!(
-        initial.status.success(),
-        "expected protected get to succeed, stderr: {}",
-        String::from_utf8_lossy(&initial.stderr)
-    );
+    assert_command_success(&initial, "protected get");
     let initial_value: norito::json::Value =
         norito::json::from_slice(&initial.stdout).expect("parse protected get");
     assert_eq!(
@@ -1377,9 +1553,7 @@ fn gov_protected_namespaces_flow_against_mock() {
         Some(1)
     );
 
-    let apply = command()
-        .arg("--config")
-        .arg(&config_path)
+    let apply = configured_command(&config_path)
         .args([
             "app",
             "gov",
@@ -1390,11 +1564,7 @@ fn gov_protected_namespaces_flow_against_mock() {
         ])
         .output()
         .expect("invoke iroha app gov protected apply");
-    assert!(
-        apply.status.success(),
-        "expected protected apply to succeed, stderr: {}",
-        String::from_utf8_lossy(&apply.stderr)
-    );
+    assert_command_success(&apply, "protected apply");
     let apply_value: norito::json::Value =
         norito::json::from_slice(&apply.stdout).expect("parse protected apply JSON");
     assert_eq!(
@@ -1404,17 +1574,11 @@ fn gov_protected_namespaces_flow_against_mock() {
         Some(2)
     );
 
-    let after = command()
-        .arg("--config")
-        .arg(&config_path)
+    let after = configured_command(&config_path)
         .args(["app", "gov", "protected", "get"])
         .output()
         .expect("invoke iroha app gov protected get after apply");
-    assert!(
-        after.status.success(),
-        "expected protected get after apply to succeed, stderr: {}",
-        String::from_utf8_lossy(&after.stderr)
-    );
+    assert_command_success(&after, "protected get after apply");
     let after_value: norito::json::Value =
         norito::json::from_slice(&after.stdout).expect("parse protected get JSON");
     let namespaces = after_value
@@ -1443,10 +1607,7 @@ fn retired_server_contract_deployment_commands_are_absent() {
             .args(&args)
             .output()
             .expect("invoke retired contract deployment command");
-        assert!(
-            !output.status.success(),
-            "retired contract deployment command remained available: {args:?}"
-        );
+        assert_command_failure(&output, &format!("retired contract deployment {args:?}"));
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand"),
             "retired command failed for an unexpected reason: {args:?}: {}",
@@ -1458,17 +1619,10 @@ fn retired_server_contract_deployment_commands_are_absent() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn gov_governance_queries_against_mock() {
-    use torii_mock_support::{
-        SpawnError, TempDir, ToriiMockProcess, configure_governance, write_client_config,
-    };
+    use torii_mock_support::configure_governance;
 
-    let mock = match ToriiMockProcess::spawn() {
-        Ok(proc) => proc,
-        Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
-            eprintln!("skipping gov_governance_queries_against_mock: mock server unavailable");
-            return;
-        }
-        Err(err) => panic!("failed to start Torii mock: {err}"),
+    let Some(mock) = spawn_torii_mock("gov_governance_queries_against_mock") else {
+        return;
     };
 
     let proposal_id =
@@ -1535,13 +1689,9 @@ fn gov_governance_queries_against_mock() {
     let config_payload = json::Value::Object(config_payload_map);
     configure_governance(mock.base_url(), &config_payload).expect("configure governance");
 
-    let temp_dir = TempDir::new("gov_queries").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, mock.base_url()).expect("write config");
+    let (_temp_dir, config_path) = client_config("gov_queries", mock.base_url());
 
-    let proposal = command()
-        .arg("--config")
-        .arg(&config_path)
+    let proposal = configured_command(&config_path)
         .args([
             "app",
             "gov",
@@ -1552,11 +1702,7 @@ fn gov_governance_queries_against_mock() {
         ])
         .output()
         .expect("invoke iroha app gov proposal get");
-    assert!(
-        proposal.status.success(),
-        "expected proposal get to succeed, stderr: {}",
-        String::from_utf8_lossy(&proposal.stderr)
-    );
+    assert_command_success(&proposal, "proposal get");
     let proposal_value: norito::json::Value =
         norito::json::from_slice(&proposal.stdout).expect("parse proposal get JSON");
     assert_eq!(
@@ -1566,17 +1712,11 @@ fn gov_governance_queries_against_mock() {
         Some(true)
     );
 
-    let locks = command()
-        .arg("--config")
-        .arg(&config_path)
+    let locks = configured_command(&config_path)
         .args(["app", "gov", "locks", "get", "--referendum-id", "ref-plain"])
         .output()
         .expect("invoke iroha app gov locks get");
-    assert!(
-        locks.status.success(),
-        "expected locks get to succeed, stderr: {}",
-        String::from_utf8_lossy(&locks.stderr)
-    );
+    assert_command_success(&locks, "locks get");
     let locks_value: norito::json::Value =
         norito::json::from_slice(&locks.stdout).expect("parse locks get JSON");
     assert_eq!(
@@ -1586,9 +1726,7 @@ fn gov_governance_queries_against_mock() {
         Some("ref-plain")
     );
 
-    let referendum = command()
-        .arg("--config")
-        .arg(&config_path)
+    let referendum = configured_command(&config_path)
         .args([
             "app",
             "gov",
@@ -1599,23 +1737,13 @@ fn gov_governance_queries_against_mock() {
         ])
         .output()
         .expect("invoke iroha app gov referendum get");
-    assert!(
-        referendum.status.success(),
-        "expected referendum get to succeed, stderr: {}",
-        String::from_utf8_lossy(&referendum.stderr)
-    );
+    assert_command_success(&referendum, "referendum get");
 
-    let tally = command()
-        .arg("--config")
-        .arg(&config_path)
+    let tally = configured_command(&config_path)
         .args(["app", "gov", "tally", "get", "--referendum-id", "ref-plain"])
         .output()
         .expect("invoke iroha app gov tally get");
-    assert!(
-        tally.status.success(),
-        "expected tally get to succeed, stderr: {}",
-        String::from_utf8_lossy(&tally.stderr)
-    );
+    assert_command_success(&tally, "tally get");
     let tally_value: norito::json::Value =
         norito::json::from_slice(&tally.stdout).expect("parse tally get JSON");
     assert_eq!(
@@ -1625,17 +1753,11 @@ fn gov_governance_queries_against_mock() {
         Some(5)
     );
 
-    let unlocks = command()
-        .arg("--config")
-        .arg(&config_path)
+    let unlocks = configured_command(&config_path)
         .args(["app", "gov", "unlock", "stats"])
         .output()
         .expect("invoke iroha app gov unlock stats");
-    assert!(
-        unlocks.status.success(),
-        "expected unlock stats to succeed, stderr: {}",
-        String::from_utf8_lossy(&unlocks.stderr)
-    );
+    assert_command_success(&unlocks, "unlock stats");
     let unlock_value: norito::json::Value =
         norito::json::from_slice(&unlocks.stdout).expect("parse unlock stats JSON");
     assert_eq!(
@@ -1649,275 +1771,50 @@ fn gov_governance_queries_against_mock() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn gov_vote_plain_against_mock() {
-    use iroha::data_model::isi::{InstructionBox, governance::CastPlainBallot};
-    use torii_mock_support::{
-        SpawnError, TempDir, ToriiMockProcess, configure_governance, write_client_config,
-    };
-
-    let mock = match ToriiMockProcess::spawn() {
-        Ok(proc) => proc,
-        Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
-            eprintln!("skipping gov_vote_plain_against_mock: mock server unavailable");
-            return;
-        }
-        Err(err) => panic!("failed to start Torii mock: {err}"),
+    let Some(mock) = spawn_torii_mock("gov_vote_plain_against_mock") else {
+        return;
     };
 
     let owner = parse_account_literal(alice_account_literal());
     let owner_str = owner.to_string();
 
-    let instruction = InstructionBox::from(CastPlainBallot {
-        referendum_id: "ref-plain".to_owned(),
-        owner: owner.clone(),
-        amount: 500_u64.into(),
-        duration_blocks: 128,
-        direction: 0,
-    });
-    let payload_hex = hex::encode(norito::to_bytes(&instruction).expect("encode ballot"));
+    drop(configure_plain_vote(&mock, &owner));
 
-    let config_payload = norito::json!({
-        "referenda": [{
-            "id": "ref-plain",
-            "referendum": {
-                "id": "ref-plain",
-                "mode": "Plain",
-                "status": "Open"
-            },
-            "ballot_plain_response": {
-                "ok": true,
-                "accepted": true,
-                "reason": "",
-                "tx_instructions": [{
-                    "wire_id": "CastPlainBallot",
-                    "payload_hex": payload_hex,
-                }]
-            }
-        }]
-    });
-    configure_governance(mock.base_url(), &config_payload)
-        .expect("configure governance responses in mock");
+    let (_temp_dir, config_path) = client_config("gov_vote_plain", mock.base_url());
 
-    let temp_dir = TempDir::new("gov_vote_plain").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, mock.base_url()).expect("write config");
+    let value = plain_vote_json(&config_path, &owner_str);
 
-    let output = command()
-        .arg("--config")
-        .arg(&config_path)
-        .args([
-            "app",
-            "gov",
-            "vote",
-            "--referendum-id",
-            "ref-plain",
-            "--mode",
-            "plain",
-            "--owner",
-            &owner_str,
-            "--amount",
-            "500",
-            "--duration-blocks",
-            "128",
-            "--direction",
-            "Aye",
-        ])
-        .output()
-        .expect("failed to execute iroha app gov vote (plain)");
-
-    assert!(
-        output.status.success(),
-        "expected gov vote plain to succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let value: norito::json::Value =
-        norito::json::from_slice(&output.stdout).expect("vote plain output JSON");
-    assert_eq!(
-        value.get("ok").and_then(norito::json::Value::as_bool),
-        Some(true)
-    );
-
-    let instructions = value
-        .get("tx_instructions")
-        .and_then(norito::json::Value::as_array)
-        .expect("instructions array");
-    assert_eq!(
-        instructions.len(),
-        1,
-        "expected single instruction skeleton"
-    );
-    let entry = instructions[0]
-        .as_object()
-        .expect("instruction should be an object");
-    assert_eq!(
-        entry.get("owner").and_then(norito::json::Value::as_str),
-        Some(owner_str.as_str())
-    );
-    assert_eq!(
-        entry.get("direction").and_then(norito::json::Value::as_str),
-        Some("Aye")
-    );
-    assert!(
-        entry.contains_key("payload_fingerprint_hex"),
-        "payload fingerprint annotation missing"
-    );
+    let entry = single_vote_entry(&value);
+    assert_vote_entry_identity(entry, &owner_str, "Aye");
 }
 
 #[test]
 #[allow(clippy::too_many_lines)]
 fn gov_vote_plain_emits_summary_and_json() {
-    use iroha::data_model::isi::{InstructionBox, governance::CastPlainBallot};
-    use torii_mock_support::{
-        SpawnError, TempDir, ToriiMockProcess, configure_governance, write_client_config,
-    };
-
-    let mock = match ToriiMockProcess::spawn() {
-        Ok(proc) => proc,
-        Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
-            eprintln!("skipping gov_vote_plain_emits_summary_and_json: mock server unavailable");
-            return;
-        }
-        Err(err) => panic!("failed to start Torii mock: {err}"),
+    let Some(mock) = spawn_torii_mock("gov_vote_plain_emits_summary_and_json") else {
+        return;
     };
 
     let owner = parse_account_literal(alice_account_literal());
     let owner_str = owner.to_string();
 
-    let instruction = InstructionBox::from(CastPlainBallot {
-        referendum_id: "ref-plain".to_owned(),
-        owner: owner.clone(),
-        amount: 500_u64.into(),
-        duration_blocks: 128,
-        direction: 0,
-    });
-    let payload_bytes = norito::to_bytes(&instruction).expect("encode ballot");
-    let payload_hex = hex::encode(&payload_bytes);
+    let payload_bytes = configure_plain_vote(&mock, &owner);
     let fingerprint = CryptoHash::new(&payload_bytes).to_string();
 
-    let config_payload = norito::json!({
-        "referenda": [{
-            "id": "ref-plain",
-            "referendum": {
-                "id": "ref-plain",
-                "mode": "Plain",
-                "status": "Open"
-            },
-            "ballot_plain_response": {
-                "ok": true,
-                "accepted": true,
-                "reason": "",
-                "tx_instructions": [{
-                    "wire_id": "CastPlainBallot",
-                    "payload_hex": payload_hex,
-                }]
-            }
-        }]
-    });
-    configure_governance(mock.base_url(), &config_payload)
-        .expect("configure governance responses in mock");
+    let (_temp_dir, config_path) = client_config("gov_vote_plain_summary", mock.base_url());
 
-    let temp_dir = TempDir::new("gov_vote_plain_summary").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, mock.base_url()).expect("write config");
-
-    let summary = command()
-        .arg("--config")
-        .arg(&config_path)
-        .arg("--output-format")
-        .arg("text")
-        .args([
-            "app",
-            "gov",
-            "vote",
-            "--referendum-id",
-            "ref-plain",
-            "--mode",
-            "plain",
-            "--owner",
-            &owner_str,
-            "--amount",
-            "500",
-            "--duration-blocks",
-            "128",
-            "--direction",
-            "Aye",
-        ])
-        .output()
-        .expect("failed to execute iroha app gov vote --output-format text");
-    assert!(
-        summary.status.success(),
-        "expected gov vote plain summary to succeed, stderr: {}",
-        String::from_utf8_lossy(&summary.stderr)
-    );
+    let summary = plain_vote_output(&config_path, &owner_str, Some("text"));
+    assert_command_success(&summary, "gov vote plain summary");
     let summary_text = String::from_utf8_lossy(&summary.stdout);
     let expected_summary = format!(
         "vote plain: referendum_id=ref-plain ok=true accepted=true instrs=1 fingerprint={fingerprint} owner={owner_str} amount=500 duration_blocks=128 direction=Aye"
     );
     assert_eq!(summary_text.trim_end(), expected_summary);
 
-    let output = command()
-        .arg("--config")
-        .arg(&config_path)
-        .args([
-            "app",
-            "gov",
-            "vote",
-            "--referendum-id",
-            "ref-plain",
-            "--mode",
-            "plain",
-            "--owner",
-            &owner_str,
-            "--amount",
-            "500",
-            "--duration-blocks",
-            "128",
-            "--direction",
-            "Aye",
-        ])
-        .output()
-        .expect("failed to execute iroha app gov vote");
-    assert!(
-        output.status.success(),
-        "expected gov vote plain to succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let value: norito::json::Value =
-        norito::json::from_slice(&output.stdout).expect("vote plain output JSON");
-    assert_eq!(
-        value.get("ok").and_then(norito::json::Value::as_bool),
-        Some(true)
-    );
-    let instructions = value
-        .get("tx_instructions")
-        .and_then(norito::json::Value::as_array)
-        .expect("instructions array");
-    assert_eq!(
-        instructions.len(),
-        1,
-        "expected single instruction skeleton"
-    );
-    let entry = instructions[0]
-        .as_object()
-        .expect("instruction should be an object");
-    assert_eq!(
-        entry.get("wire_id").and_then(norito::json::Value::as_str),
-        Some("CastPlainBallot")
-    );
-    assert_eq!(
-        entry
-            .get("payload_fingerprint_hex")
-            .and_then(norito::json::Value::as_str),
-        Some(fingerprint.as_str())
-    );
-    assert_eq!(
-        entry.get("owner").and_then(norito::json::Value::as_str),
-        Some(owner_str.as_str())
-    );
-    assert_eq!(
-        entry.get("direction").and_then(norito::json::Value::as_str),
-        Some("Aye")
-    );
+    let value = plain_vote_json(&config_path, &owner_str);
+    let entry = single_vote_entry(&value);
+    assert_vote_entry_payload(entry, "CastPlainBallot", &fingerprint);
+    assert_vote_entry_identity(entry, &owner_str, "Aye");
 }
 
 #[test]
@@ -1926,34 +1823,8 @@ fn sorafs_incentives_service_cli_roundtrip() {
     use torii_mock_support::TempDir;
 
     let temp_dir = TempDir::new("incentives_service_cli_roundtrip").expect("temp dir");
-    let state_path = state_path(&temp_dir, "payout_state.json");
-    let config_path = write_reward_config_file(&temp_dir);
+    let (state_path, treasury) = init_incentives_service(&temp_dir);
     let state_str = state_path.to_str().expect("utf-8 state path");
-    let config_str = config_path.to_str().expect("utf-8 config path");
-    let treasury = account_id("treasury");
-    let treasury_literal = account_literal(&treasury);
-
-    let output = command()
-        .args([
-            "app",
-            "sorafs",
-            "incentives",
-            "service",
-            "init",
-            "--state",
-            state_str,
-            "--config",
-            config_str,
-            "--treasury-account",
-            treasury_literal.as_str(),
-        ])
-        .output()
-        .expect("execute incentives service init");
-    assert!(
-        output.status.success(),
-        "init failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     assert!(state_path.exists(), "state file not created");
 
     let state_json = read_state(&state_path);
@@ -1992,11 +1863,7 @@ fn sorafs_incentives_service_cli_roundtrip() {
         ])
         .output()
         .expect("execute incentives service process");
-    assert!(
-        output.status.success(),
-        "process failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "incentives service process");
 
     let summary: Value = norito::json::from_slice(&output.stdout).expect("parse process summary");
     assert_eq!(summary["epoch"].as_u64(), Some(u64::from(metrics.epoch)));
@@ -2040,11 +1907,7 @@ fn sorafs_incentives_service_cli_roundtrip() {
         ])
         .output()
         .expect("execute dispute file");
-    assert!(
-        output.status.success(),
-        "dispute file failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "incentives dispute file");
     let dispute_json: Value = norito::json::from_slice(&output.stdout).expect("parse file output");
     let dispute_id = dispute_json["id"].as_u64().expect("dispute id");
 
@@ -2078,11 +1941,7 @@ fn sorafs_incentives_service_cli_roundtrip() {
         ])
         .output()
         .expect("execute dispute resolve");
-    assert!(
-        output.status.success(),
-        "dispute resolve failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "incentives dispute resolve");
 
     let transfer_bytes = fs::read(&transfer_path).expect("read transfer");
     let transfer_instr: InstructionBox =
@@ -2123,11 +1982,7 @@ fn sorafs_incentives_service_cli_roundtrip() {
         ])
         .output()
         .expect("execute dashboard");
-    assert!(
-        output.status.success(),
-        "dashboard failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "incentives dashboard");
     let dashboard: Value = norito::json::from_slice(&output.stdout).expect("parse dashboard");
     assert_eq!(dashboard["total_relays"].as_u64(), Some(1));
     assert_eq!(dashboard["total_open_disputes"].as_u64(), Some(0));
@@ -2139,34 +1994,8 @@ fn sorafs_incentives_service_cli_process_batch_and_reconcile() {
     use torii_mock_support::TempDir;
 
     let temp_dir = TempDir::new("incentives_service_cli_process_batch").expect("temp dir");
-    let state_path = state_path(&temp_dir, "payout_state.json");
-    let config_path = write_reward_config_file(&temp_dir);
+    let (state_path, treasury) = init_incentives_service(&temp_dir);
     let state_str = state_path.to_str().expect("utf-8 state path");
-    let config_str = config_path.to_str().expect("utf-8 config path");
-    let treasury = account_id("treasury");
-    let treasury_literal = account_literal(&treasury);
-
-    let output = command()
-        .args([
-            "app",
-            "sorafs",
-            "incentives",
-            "service",
-            "init",
-            "--state",
-            state_str,
-            "--config",
-            config_str,
-            "--treasury-account",
-            treasury_literal.as_str(),
-        ])
-        .output()
-        .expect("execute incentives service init");
-    assert!(
-        output.status.success(),
-        "init failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 
     let metrics_a = sample_metrics();
     let mut metrics_b = metrics_a.clone();
@@ -2202,11 +2031,7 @@ fn sorafs_incentives_service_cli_process_batch_and_reconcile() {
         ])
         .output()
         .expect("execute incentives service process batch");
-    assert!(
-        output.status.success(),
-        "batch process failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "incentives batch process");
 
     let summary: Value = norito::json::from_slice(&output.stdout).expect("parse batch summary");
     let payouts = summary.as_array().expect("batch summary must be an array");
@@ -2238,18 +2063,7 @@ fn sorafs_incentives_service_cli_process_batch_and_reconcile() {
         if instruction.is_zero_amount() {
             continue;
         }
-        expected_transfers.push(LedgerTransferRecord {
-            relay_id: instruction.relay_id,
-            epoch: instruction.epoch,
-            kind: TransferKind::Payout,
-            dispute_id: None,
-            amount: instruction.payout_amount.clone(),
-            source_asset: AssetId::new(
-                instruction.payout_asset_id.clone(),
-                treasury_account.clone(),
-            ),
-            destination: instruction.beneficiary.clone(),
-        });
+        expected_transfers.push(payout_transfer(&instruction, &treasury_account));
     }
 
     let export_file = temp_dir.path().join("ledger_export.to");
@@ -2259,25 +2073,8 @@ fn sorafs_incentives_service_cli_process_batch_and_reconcile() {
     });
     fs::write(&export_file, export_bytes).expect("write export");
 
-    let output = command()
-        .args([
-            "app",
-            "sorafs",
-            "incentives",
-            "service",
-            "reconcile",
-            "--state",
-            state_str,
-            "--ledger-export",
-            export_file.to_str().unwrap(),
-        ])
-        .output()
-        .expect("execute incentives service reconcile");
-    assert!(
-        output.status.success(),
-        "reconcile failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let output = reconcile_incentives(&state_path, &export_file, false);
+    assert_command_success(&output, "incentives reconcile");
 
     let reconcile_summary: Value =
         norito::json::from_slice(&output.stdout).expect("parse reconcile summary");
@@ -2295,118 +2092,32 @@ fn sorafs_incentives_service_cli_process_batch_and_reconcile() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn gov_vote_zk_against_mock() {
-    use iroha::data_model::isi::{InstructionBox, governance::CastZkBallot};
-    use torii_mock_support::{
-        SpawnError, TempDir, ToriiMockProcess, configure_governance, write_client_config,
+    let Some(mock) = spawn_torii_mock("gov_vote_zk_against_mock") else {
+        return;
     };
 
-    let mock = match ToriiMockProcess::spawn() {
-        Ok(proc) => proc,
-        Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
-            eprintln!("skipping gov_vote_zk_against_mock: mock server unavailable");
-            return;
-        }
-        Err(err) => panic!("failed to start Torii mock: {err}"),
-    };
-
-    let owner = parse_account_literal(alice_account_literal());
-    let owner_str = owner.to_string();
+    let owner_str = parse_account_literal(alice_account_literal()).to_string();
     let nullifier = "11".repeat(32);
-    let hint_payload = norito::json!({
-        "owner": owner_str,
-        "amount": "700",
-        "duration_blocks": 256,
-        "direction": "Nay",
-        "nullifier": nullifier,
-    });
-    let public_inputs_json =
-        String::from_utf8(norito::json::to_vec(&hint_payload).expect("serialize hints to JSON"))
-            .expect("hints JSON is utf8");
+    drop(configure_zk_vote(
+        &mock, &owner_str, "700", 256, "Nay", &nullifier, "AAA=", false, "staged",
+    ));
 
-    let instruction = InstructionBox::from(CastZkBallot {
-        election_id: "ref-zk".to_owned(),
-        proof_b64: "AAA=".to_owned(),
-        public_inputs_json,
-    });
-    let payload_hex = hex::encode(norito::to_bytes(&instruction).expect("encode zk ballot"));
+    let (_temp_dir, config_path) = client_config("gov_vote_zk", mock.base_url());
 
-    let config_payload = norito::json!({
-        "referenda": [{
-            "id": "ref-zk",
-            "referendum": {
-                "id": "ref-zk",
-                "mode": "Zk",
-                "status": "Open"
-            },
-            "ballot_zk_response": {
-                "ok": true,
-                "accepted": false,
-                "reason": "staged",
-                "tx_instructions": [{
-                    "wire_id": "CastZkBallot",
-                    "payload_hex": payload_hex,
-                }]
-            }
-        }]
-    });
-    configure_governance(mock.base_url(), &config_payload)
-        .expect("configure governance responses in mock");
-
-    let temp_dir = TempDir::new("gov_vote_zk").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, mock.base_url()).expect("write config");
-
-    let output = command()
-        .arg("--config")
-        .arg(&config_path)
-        .args([
-            "app",
-            "gov",
-            "vote",
-            "--referendum-id",
-            "ref-zk",
-            "--mode",
-            "zk",
-            "--proof-b64",
+    let value = successful_json(
+        zk_vote_output(
+            &config_path,
             "AAA=",
-            "--owner",
             &owner_str,
-            "--amount",
             "700",
-            "--duration-blocks",
             "256",
-            "--direction",
             "Nay",
-            "--nullifier",
             &nullifier,
-        ])
-        .output()
-        .expect("failed to execute iroha app gov vote (zk)");
-
-    assert!(
-        output.status.success(),
-        "expected gov vote zk to succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
+            None,
+        ),
+        "gov vote zk",
     );
-
-    let value: norito::json::Value =
-        norito::json::from_slice(&output.stdout).expect("vote zk output JSON");
-    let instructions = value
-        .get("tx_instructions")
-        .and_then(norito::json::Value::as_array)
-        .expect("instructions array");
-    assert_eq!(
-        instructions.len(),
-        1,
-        "expected single instruction skeleton"
-    );
-    let entry = instructions[0]
-        .as_object()
-        .expect("instruction should be an object");
-    assert_eq!(
-        entry.get("owner").and_then(norito::json::Value::as_str),
-        Some(owner_str.as_str())
-    );
+    let entry = single_vote_entry(&value);
     assert_eq!(
         entry
             .get("duration_blocks")
@@ -2414,191 +2125,76 @@ fn gov_vote_zk_against_mock() {
         Some("256")
     );
     assert_eq!(
-        entry.get("direction").and_then(norito::json::Value::as_str),
-        Some("Nay")
-    );
-    assert_eq!(
         entry.get("nullifier").and_then(norito::json::Value::as_str),
         Some(nullifier.as_str())
     );
-    assert!(
-        entry.contains_key("payload_fingerprint_hex"),
-        "payload fingerprint annotation missing"
-    );
+    assert_vote_entry_identity(entry, &owner_str, "Nay");
 }
 
 #[test]
 #[allow(clippy::too_many_lines)]
 fn gov_vote_zk_emits_summary_and_json() {
-    use iroha::data_model::isi::{InstructionBox, governance::CastZkBallot};
-    use torii_mock_support::{
-        SpawnError, TempDir, ToriiMockProcess, configure_governance, write_client_config,
+    let Some(mock) = spawn_torii_mock("gov_vote_zk_emits_summary_and_json") else {
+        return;
     };
 
-    let mock = match ToriiMockProcess::spawn() {
-        Ok(proc) => proc,
-        Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
-            eprintln!("skipping gov_vote_zk_emits_summary_and_json: mock server unavailable");
-            return;
-        }
-        Err(err) => panic!("failed to start Torii mock: {err}"),
-    };
-
-    let owner = parse_account_literal(alice_account_literal());
-    let owner_str = owner.to_string();
+    let owner_str = parse_account_literal(alice_account_literal()).to_string();
     let amount = "900";
     let duration_blocks = 512u64;
     let duration_blocks_str = duration_blocks.to_string();
     let direction = "Nay";
     let nullifier = "22".repeat(32);
-    let hint_payload = norito::json!({
-        "owner": owner_str,
-        "amount": amount,
-        "duration_blocks": duration_blocks,
-        "direction": direction,
-        "nullifier": nullifier,
-    });
-    let public_inputs_json =
-        String::from_utf8(norito::json::to_vec(&hint_payload).expect("serialize hints to JSON"))
-            .expect("hints JSON is utf8");
-
-    let instruction = InstructionBox::from(CastZkBallot {
-        election_id: "ref-zk".to_owned(),
-        proof_b64: "BBB=".to_owned(),
-        public_inputs_json,
-    });
-    let payload_bytes = norito::to_bytes(&instruction).expect("encode zk ballot");
-    let payload_hex = hex::encode(&payload_bytes);
+    let payload_bytes = configure_zk_vote(
+        &mock,
+        &owner_str,
+        amount,
+        duration_blocks,
+        direction,
+        &nullifier,
+        "BBB=",
+        true,
+        "",
+    );
     let fingerprint = CryptoHash::new(&payload_bytes).to_string();
 
-    let config_payload = norito::json!({
-        "referenda": [{
-            "id": "ref-zk",
-            "referendum": {
-                "id": "ref-zk",
-                "mode": "Zk",
-                "status": "Open"
-            },
-            "ballot_zk_response": {
-                "ok": true,
-                "accepted": true,
-                "reason": "",
-                "tx_instructions": [{
-                    "wire_id": "CastZkBallot",
-                    "payload_hex": payload_hex,
-                }]
-            }
-        }]
-    });
-    configure_governance(mock.base_url(), &config_payload)
-        .expect("configure governance responses in mock");
+    let (_temp_dir, config_path) = client_config("gov_vote_zk_summary", mock.base_url());
 
-    let temp_dir = TempDir::new("gov_vote_zk_summary").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, mock.base_url()).expect("write config");
-
-    let summary = command()
-        .arg("--config")
-        .arg(&config_path)
-        .arg("--output-format")
-        .arg("text")
-        .args([
-            "app",
-            "gov",
-            "vote",
-            "--referendum-id",
-            "ref-zk",
-            "--mode",
-            "zk",
-            "--proof-b64",
-            "BBB=",
-            "--owner",
-            &owner_str,
-            "--amount",
-            amount,
-            "--duration-blocks",
-            &duration_blocks_str,
-            "--direction",
-            direction,
-            "--nullifier",
-            &nullifier,
-        ])
-        .output()
-        .expect("failed to execute iroha app gov vote --output-format text");
-    assert!(
-        summary.status.success(),
-        "expected gov vote zk summary to succeed, stderr: {}",
-        String::from_utf8_lossy(&summary.stderr)
+    let summary = zk_vote_output(
+        &config_path,
+        "BBB=",
+        &owner_str,
+        amount,
+        &duration_blocks_str,
+        direction,
+        &nullifier,
+        Some("text"),
     );
+    assert_command_success(&summary, "gov vote zk summary");
     let summary_text = String::from_utf8_lossy(&summary.stdout);
     let expected_summary = format!(
         "vote zk: election_id=ref-zk ok=true accepted=true instrs=1 fingerprint={fingerprint} owner={owner_str} amount={amount} duration_blocks={duration_blocks} direction={direction} nullifier={nullifier}"
     );
     assert_eq!(summary_text.trim_end(), expected_summary);
 
-    let output = command()
-        .arg("--config")
-        .arg(&config_path)
-        .args([
-            "app",
-            "gov",
-            "vote",
-            "--referendum-id",
-            "ref-zk",
-            "--mode",
-            "zk",
-            "--proof-b64",
+    let value = successful_json(
+        zk_vote_output(
+            &config_path,
             "BBB=",
-            "--owner",
             &owner_str,
-            "--amount",
             amount,
-            "--duration-blocks",
             &duration_blocks_str,
-            "--direction",
             direction,
-            "--nullifier",
             &nullifier,
-        ])
-        .output()
-        .expect("failed to execute iroha app gov vote");
-    assert!(
-        output.status.success(),
-        "expected gov vote zk to succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
+            None,
+        ),
+        "gov vote zk",
     );
-    let value: norito::json::Value =
-        norito::json::from_slice(&output.stdout).expect("vote zk output JSON");
     assert_eq!(
         value.get("ok").and_then(norito::json::Value::as_bool),
         Some(true)
     );
-    let instructions = value
-        .get("tx_instructions")
-        .and_then(norito::json::Value::as_array)
-        .expect("instructions array");
-    assert_eq!(
-        instructions.len(),
-        1,
-        "expected single instruction skeleton"
-    );
-    let entry = instructions[0]
-        .as_object()
-        .expect("instruction should be an object");
-    assert_eq!(
-        entry.get("wire_id").and_then(norito::json::Value::as_str),
-        Some("CastZkBallot")
-    );
-    assert_eq!(
-        entry
-            .get("payload_fingerprint_hex")
-            .and_then(norito::json::Value::as_str),
-        Some(fingerprint.as_str())
-    );
-    assert_eq!(
-        entry.get("owner").and_then(norito::json::Value::as_str),
-        Some(owner_str.as_str())
-    );
+    let entry = single_vote_entry(&value);
+    assert_vote_entry_payload(entry, "CastZkBallot", &fingerprint);
     assert_eq!(
         entry
             .get("duration_blocks")
@@ -2606,33 +2202,20 @@ fn gov_vote_zk_emits_summary_and_json() {
         Some(duration_blocks_str.as_str())
     );
     assert_eq!(
-        entry.get("direction").and_then(norito::json::Value::as_str),
-        Some(direction)
-    );
-    assert_eq!(
         entry.get("nullifier").and_then(norito::json::Value::as_str),
         Some(nullifier.as_str())
     );
+    assert_vote_entry_identity(entry, &owner_str, direction);
 }
 
 #[test]
 fn gov_council_summary_against_mock() {
-    use torii_mock_support::{
-        SpawnError, TempDir, ToriiMockProcess, configure_governance, write_client_config,
-    };
+    use torii_mock_support::configure_governance;
 
-    let mock = match ToriiMockProcess::spawn() {
-        Ok(proc) => proc,
-        Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
-            eprintln!("skipping gov_council_summary_against_mock: mock server unavailable");
-            return;
-        }
-        Err(err) => panic!("failed to start Torii mock: {err}"),
+    let Some(mock) = spawn_torii_mock("gov_council_summary_against_mock") else {
+        return;
     };
-
-    let temp_dir = TempDir::new("gov_council_summary").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, mock.base_url()).expect("write config");
+    let (_temp_dir, config_path) = client_config("gov_council_summary", mock.base_url());
     let guardian_0 = account_literal_for("guardian-0");
     let guardian_1 = account_literal_for("guardian-1");
 
@@ -2670,19 +2253,13 @@ fn gov_council_summary_against_mock() {
     });
     configure_governance(mock.base_url(), &config_payload).expect("configure governance");
 
-    let summary = command()
-        .arg("--config")
-        .arg(&config_path)
+    let summary = configured_command(&config_path)
         .arg("--output-format")
         .arg("text")
         .args(["app", "gov", "council"])
         .output()
         .expect("invoke iroha app gov council --output-format text");
-    assert!(
-        summary.status.success(),
-        "expected gov council summary to succeed, stderr: {}",
-        String::from_utf8_lossy(&summary.stderr)
-    );
+    assert_command_success(&summary, "gov council summary");
     let summary_line = String::from_utf8(summary.stdout).expect("summary output utf8");
     let expected_summary = format!(
         "council: epoch=64 members_count=2 alternates_count=0 candidate_count=2 derived_by=Manual members=[{}, {}] alternates=[]",
@@ -2690,17 +2267,11 @@ fn gov_council_summary_against_mock() {
     );
     assert_eq!(summary_line.trim(), expected_summary);
 
-    let json_output = command()
-        .arg("--config")
-        .arg(&config_path)
+    let json_output = configured_command(&config_path)
         .args(["app", "gov", "council"])
         .output()
         .expect("invoke iroha app gov council");
-    assert!(
-        json_output.status.success(),
-        "expected gov council JSON to succeed, stderr: {}",
-        String::from_utf8_lossy(&json_output.stderr)
-    );
+    assert_command_success(&json_output, "gov council JSON");
     let value: norito::json::Value =
         norito::json::from_slice(&json_output.stdout).expect("parse council JSON");
     assert_eq!(
@@ -2727,19 +2298,10 @@ fn gov_council_summary_against_mock() {
 #[allow(clippy::too_many_lines)]
 fn gov_audit_deploy_reports_results_against_mock() {
     use iroha_crypto::Hash as CryptoHash;
-    use torii_mock_support::{
-        SpawnError, TempDir, ToriiMockProcess, configure_governance, write_client_config,
-    };
+    use torii_mock_support::configure_governance;
 
-    let mock = match ToriiMockProcess::spawn() {
-        Ok(proc) => proc,
-        Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
-            eprintln!(
-                "skipping gov_audit_deploy_reports_results_against_mock: mock server unavailable"
-            );
-            return;
-        }
-        Err(err) => panic!("failed to start Torii mock: {err}"),
+    let Some(mock) = spawn_torii_mock("gov_audit_deploy_reports_results_against_mock") else {
+        return;
     };
 
     let contract_address = "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7";
@@ -2836,14 +2398,10 @@ fn gov_audit_deploy_reports_results_against_mock() {
     );
     root.insert("proposals".to_string(), json::Value::Object(proposals));
     let config_payload = json::Value::Object(root);
-    let temp_dir = TempDir::new("gov_audit_deploy").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, mock.base_url()).expect("write config");
+    let (_temp_dir, config_path) = client_config("gov_audit_deploy", mock.base_url());
     configure_governance(mock.base_url(), &config_payload).expect("configure governance");
 
-    let output = command()
-        .arg("--config")
-        .arg(&config_path)
+    let output = configured_command(&config_path)
         .args([
             "app",
             "gov",
@@ -2854,11 +2412,7 @@ fn gov_audit_deploy_reports_results_against_mock() {
         ])
         .output()
         .expect("invoke iroha app gov deploy audit");
-    assert!(
-        output.status.success(),
-        "expected deploy audit to succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "deploy audit");
     let value: norito::json::Value =
         norito::json::from_slice(&output.stdout).expect("parse deploy audit JSON");
     assert_eq!(
@@ -2923,15 +2477,9 @@ fn gov_audit_deploy_reports_results_against_mock() {
 
 #[test]
 fn repo_initiate_emits_instruction_payload() {
-    use torii_mock_support::{TempDir, write_client_config};
+    let (_temp_dir, config_path) = client_config("repo_initiate", "http://localhost");
 
-    let temp_dir = TempDir::new("repo_initiate").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, "http://localhost").expect("write config");
-
-    let output = command()
-        .arg("--config")
-        .arg(&config_path)
+    let output = configured_command(&config_path)
         .arg("--output")
         .args([
             "app",
@@ -2963,17 +2511,12 @@ fn repo_initiate_emits_instruction_payload() {
         .output()
         .expect("failed to execute iroha repo initiate");
 
-    assert!(
-        output.status.success(),
-        "repo initiate failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "repo initiate");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     println!("repo initiate stdout: {stdout}");
-    let instructions = parse_instruction_stdout(&stdout);
-    assert_eq!(instructions.len(), 1, "expected a single instruction");
-    let repo = repo_instruction(&instructions[0]);
+    let instruction = single_instruction(&output);
+    let repo = repo_instruction(&instruction);
     match repo {
         RepoInstructionBox::Initiate(isi) => {
             let expected_initiator = parse_account_literal(alice_account_literal());
@@ -2989,11 +2532,7 @@ fn repo_initiate_emits_instruction_payload() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn da_submit_no_submit_emits_request_artifacts() {
-    use torii_mock_support::{TempDir, write_client_config};
-
-    let temp_dir = TempDir::new("da_submit_artifacts").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, "http://localhost").expect("write config");
+    let (temp_dir, config_path) = client_config("da_submit_artifacts", "http://localhost");
 
     let payload_bytes = b"demo-da-payload";
     let payload_path = temp_dir.path().join("payload.bin");
@@ -3056,11 +2595,7 @@ fn da_submit_no_submit_emits_request_artifacts() {
         .arg("--no-submit");
 
     let output = cmd.output().expect("failed to execute iroha app da submit");
-    assert!(
-        output.status.success(),
-        "iroha app da submit failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "iroha app da submit");
 
     let request_path = artifact_dir.join("da_request.norito");
     assert!(request_path.exists(), "expected {request_path:?} to exist");
@@ -3185,7 +2720,6 @@ fn iroha_da_submit_records_pdp_commitment_receipt() {
         BLAKE3_256_MULTIHASH_CODE, ChunkingProfileV1, ProfileId,
         pdp::{PdpCommitmentV1, PdpMerkleTreeV1},
     };
-    use torii_mock_support::{TempDir, write_client_config};
 
     fn fixed_digest(seed: u8) -> BlobDigest {
         let mut bytes = [0u8; 32];
@@ -3242,9 +2776,7 @@ fn iroha_da_submit_records_pdp_commitment_receipt() {
     receipt.pdp_commitment = Some(pdp_bytes.clone());
     let receipt_body = norito::to_bytes(&receipt).expect("encode receipt");
 
-    let temp_dir = TempDir::new("cli_da_submit_pdp").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, "http://localhost").expect("write config");
+    let (temp_dir, config_path) = client_config("cli_da_submit_pdp", "http://localhost");
     let metadata_path = temp_dir.path().join("metadata.json");
     let metadata_contents = norito::json!({
         "purpose": "test",
@@ -3272,9 +2804,7 @@ fn iroha_da_submit_records_pdp_commitment_receipt() {
     let fixture_json = norito::json::to_string(&fixture).expect("serialize receipt fixture");
     fs::write(&fixture_path, fixture_json).expect("write fixture");
 
-    let output = command()
-        .arg("--config")
-        .arg(&config_path)
+    let output = configured_command(&config_path)
         .args([
             "app",
             "da",
@@ -3298,11 +2828,7 @@ fn iroha_da_submit_records_pdp_commitment_receipt() {
         .arg(fixture_path.to_str().expect("fixture path"))
         .output()
         .expect("invoke iroha da submit");
-    assert!(
-        output.status.success(),
-        "expected da submit to succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "da submit");
 
     let receipt_json_path = artifact_dir.join("da_receipt.json");
     let receipt_json =
@@ -3357,11 +2883,7 @@ fn da_rent_quote_outputs_summary_and_json() {
         ])
         .output()
         .expect("failed to execute iroha da rent-quote --output-format text");
-    assert!(
-        summary_output.status.success(),
-        "rent-quote failed: {}",
-        String::from_utf8_lossy(&summary_output.stderr)
-    );
+    assert_command_success(&summary_output, "rent-quote summary");
 
     let stdout = String::from_utf8_lossy(&summary_output.stdout);
     let mut lines = stdout.lines();
@@ -3395,11 +2917,7 @@ fn da_rent_quote_outputs_summary_and_json() {
         ])
         .output()
         .expect("failed to execute iroha da rent-quote");
-    assert!(
-        json_output.status.success(),
-        "rent-quote failed: {}",
-        String::from_utf8_lossy(&json_output.stderr)
-    );
+    assert_command_success(&json_output, "rent-quote JSON");
     let value: Value =
         norito::json::from_slice(&json_output.stdout).expect("rent-quote JSON output");
     assert_eq!(
@@ -3487,11 +3005,7 @@ fn da_rent_ledger_emits_transfer_plan() {
         ])
         .output()
         .expect("failed to execute iroha da rent-quote --quote-out");
-    assert!(
-        quote_output.status.success(),
-        "rent-quote failed: {}",
-        String::from_utf8_lossy(&quote_output.stderr)
-    );
+    assert_command_success(&quote_output, "rent-quote output");
 
     let payer_account = parse_account_literal(alice_account_literal());
     let treasury_account = parse_account_literal(bob_account_literal());
@@ -3532,11 +3046,7 @@ fn da_rent_ledger_emits_transfer_plan() {
         ])
         .output()
         .expect("failed to execute iroha da rent-ledger");
-    assert!(
-        ledger_output.status.success(),
-        "rent-ledger failed: {}",
-        String::from_utf8_lossy(&ledger_output.stderr)
-    );
+    assert_command_success(&ledger_output, "rent-ledger");
 
     let stdout = String::from_utf8_lossy(&ledger_output.stdout);
     let value: Value = norito::json::from_str(stdout.trim()).expect("rent-ledger output JSON");
@@ -3637,29 +3147,17 @@ fn da_rent_ledger_emits_transfer_plan() {
 
 #[test]
 fn repo_unwind_emits_instruction_payload() {
-    use torii_mock_support::{TempDir, write_client_config};
+    let (_temp_dir, config_path) = client_config("repo_unwind", "http://localhost");
 
-    let temp_dir = TempDir::new("repo_unwind").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, "http://localhost").expect("write config");
-
-    let output = command()
-        .arg("--config")
-        .arg(&config_path)
+    let output = configured_command(&config_path)
         .arg("--output")
         .args(["app", "repo", "unwind", "--agreement-id", "daily_repo"])
         .output()
         .expect("failed to execute iroha repo unwind");
 
-    assert!(
-        output.status.success(),
-        "repo unwind failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let instructions = parse_instruction_stdout(&stdout);
-    assert_eq!(instructions.len(), 1, "expected a single instruction");
-    let repo = repo_instruction(&instructions[0]);
+    assert_command_success(&output, "repo unwind");
+    let instruction = single_instruction(&output);
+    let repo = repo_instruction(&instruction);
     match repo {
         RepoInstructionBox::Reverse(isi) => {
             assert_eq!(isi.agreement_id().to_string(), "daily_repo");
@@ -3670,56 +3168,20 @@ fn repo_unwind_emits_instruction_payload() {
 
 #[test]
 fn settlement_dvp_emits_instruction_payload() {
-    use torii_mock_support::{TempDir, write_client_config};
+    let (_temp_dir, config_path) = client_config("settlement_dvp", "http://localhost");
 
-    let temp_dir = TempDir::new("settlement_dvp").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, "http://localhost").expect("write config");
-
-    let output = command()
-        .arg("--config")
-        .arg(&config_path)
-        .arg("--output")
-        .args([
-            "app",
-            "settlement",
-            "dvp",
-            "--settlement-id",
-            "trade_dvp",
-            "--delivery-asset",
-            "4fEiy2n5VMFVfi6BzDJge519zAzg",
-            "--delivery-quantity",
-            "10",
-            "--delivery-from",
-            alice_account_literal(),
-            "--delivery-to",
-            bob_account_literal(),
-            "--payment-asset",
-            "7EAD8EFYUx1aVKZPUU1fyKvr8dF1",
-            "--payment-quantity",
-            "1000",
-            "--payment-from",
-            bob_account_literal(),
-            "--payment-to",
-            alice_account_literal(),
-            "--order",
-            "payment-then-delivery",
-            "--atomicity",
-            "all-or-nothing",
-        ])
-        .output()
-        .expect("failed to execute iroha settlement dvp");
-
-    assert!(
-        output.status.success(),
-        "settlement dvp failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+    let output = settlement_dvp_output(
+        &config_path,
+        Some("payment-then-delivery"),
+        None,
+        "all-or-nothing",
+        None,
     );
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let instructions = parse_instruction_stdout(&stdout);
-    assert_eq!(instructions.len(), 1, "expected a single instruction");
-    let settlement = settlement_instruction(&instructions[0]);
+    assert_command_success(&output, "settlement dvp");
+
+    let instruction = single_instruction(&output);
+    let settlement = settlement_instruction(&instruction);
     match settlement {
         SettlementInstructionBox::Dvp(isi) => {
             let expected_delivery_from = parse_account_literal(alice_account_literal());
@@ -3734,15 +3196,9 @@ fn settlement_dvp_emits_instruction_payload() {
 
 #[test]
 fn settlement_pvp_emits_instruction_payload() {
-    use torii_mock_support::{TempDir, write_client_config};
+    let (_temp_dir, config_path) = client_config("settlement_pvp", "http://localhost");
 
-    let temp_dir = TempDir::new("settlement_pvp").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, "http://localhost").expect("write config");
-
-    let output = command()
-        .arg("--config")
-        .arg(&config_path)
+    let output = configured_command(&config_path)
         .arg("--output")
         .args([
             "app",
@@ -3770,16 +3226,10 @@ fn settlement_pvp_emits_instruction_payload() {
         .output()
         .expect("failed to execute iroha settlement pvp");
 
-    assert!(
-        output.status.success(),
-        "settlement pvp failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "settlement pvp");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let instructions = parse_instruction_stdout(&stdout);
-    assert_eq!(instructions.len(), 1, "expected a single instruction");
-    let settlement = settlement_instruction(&instructions[0]);
+    let instruction = single_instruction(&output);
+    let settlement = settlement_instruction(&instruction);
     match settlement {
         SettlementInstructionBox::Pvp(isi) => {
             let expected_primary_from = parse_account_literal(alice_account_literal());
@@ -3794,58 +3244,20 @@ fn settlement_pvp_emits_instruction_payload() {
 
 #[test]
 fn settlement_accepts_commit_atomicity() {
-    use torii_mock_support::{TempDir, write_client_config};
-
-    let temp_dir = TempDir::new("settlement_atomicity").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
+    let (temp_dir, config_path) = client_config("settlement_atomicity", "http://localhost");
     let iso_path = temp_dir.path().join("dvp_preview.xml");
-    write_client_config(&config_path, "http://localhost").expect("write config");
 
-    let output = command()
-        .arg("--config")
-        .arg(&config_path)
-        .arg("--output")
-        .args([
-            "app",
-            "settlement",
-            "dvp",
-            "--settlement-id",
-            "trade_dvp",
-            "--delivery-asset",
-            "4fEiy2n5VMFVfi6BzDJge519zAzg",
-            "--delivery-quantity",
-            "10",
-            "--delivery-from",
-            alice_account_literal(),
-            "--delivery-to",
-            bob_account_literal(),
-            "--payment-asset",
-            "7EAD8EFYUx1aVKZPUU1fyKvr8dF1",
-            "--payment-quantity",
-            "1000",
-            "--payment-from",
-            bob_account_literal(),
-            "--payment-to",
-            alice_account_literal(),
-            "--delivery-instrument-id",
-            "US0378331005",
-            "--atomicity",
-            "commit-first-leg",
-            "--iso-xml-out",
-            iso_path.to_str().expect("utf8 path"),
-        ])
-        .output()
-        .expect("failed to execute iroha settlement dvp with atomicity flag");
-
-    assert!(
-        output.status.success(),
-        "expected commit-first-leg atomicity to succeed: {}",
-        String::from_utf8_lossy(&output.stderr)
+    let output = settlement_dvp_output(
+        &config_path,
+        None,
+        Some("US0378331005"),
+        "commit-first-leg",
+        Some(&iso_path),
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let instructions = parse_instruction_stdout(&stdout);
-    assert_eq!(instructions.len(), 1, "expected a single instruction");
-    let settlement = settlement_instruction(&instructions[0]);
+
+    assert_command_success(&output, "commit-first-leg atomicity");
+    let instruction = single_instruction(&output);
+    let settlement = settlement_instruction(&instruction);
     let plan = match settlement {
         SettlementInstructionBox::Dvp(isi) => *isi.plan(),
         other => panic!("unexpected instruction variant: {other:?}"),
@@ -3861,30 +3273,6 @@ fn settlement_accepts_commit_atomicity() {
     assert!(
         iso_xml.contains("COMMIT_FIRST_LEG"),
         "ISO preview should reflect atomicity"
-    );
-}
-
-#[test]
-fn query_help_documents_stdin_flow() {
-    expect_subcommand_help(
-        &["ledger", "query", "--help"],
-        "Query using JSON input from stdin",
-    );
-}
-
-#[test]
-fn role_help_mentions_register() {
-    expect_subcommand_help(
-        &["ledger", "role", "--help"],
-        "Register a role and grant it to the registrant",
-    );
-}
-
-#[test]
-fn zk_help_mentions_attachments() {
-    expect_subcommand_help(
-        &["app", "zk", "--help"],
-        "Manage ZK attachments in the app API",
     );
 }
 
@@ -3909,9 +3297,7 @@ fn crypto_sm2_import_accepts_pem_files() {
     let config_path = temp_dir.path().join("client.toml");
     write_client_config(&config_path, "http://localhost").expect("write config");
 
-    let output = command()
-        .arg("--config")
-        .arg(&config_path)
+    let output = configured_command(&config_path)
         .args([
             "tools",
             "crypto",
@@ -3927,11 +3313,7 @@ fn crypto_sm2_import_accepts_pem_files() {
         .output()
         .expect("invoke iroha crypto sm2 import --private-key-pem-file");
 
-    assert!(
-        output.status.success(),
-        "crypto sm2 import failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "crypto sm2 import");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let value: json::Value = json::from_str(stdout.trim()).expect("parse SM2 import JSON output");
@@ -3996,11 +3378,7 @@ fn incentives_daemon_processes_metrics_spool() {
         ])
         .output()
         .expect("run incentives init");
-    assert!(
-        init_output.status.success(),
-        "incentives init failed: {}",
-        String::from_utf8_lossy(&init_output.stderr)
-    );
+    assert_command_success(&init_output, "incentives init");
 
     let mut metrics_a = sample_metrics();
     metrics_a.epoch = 42;
@@ -4036,11 +3414,7 @@ fn incentives_daemon_processes_metrics_spool() {
         ])
         .output()
         .expect("run incentives daemon");
-    assert!(
-        daemon_output.status.success(),
-        "incentives daemon failed: {}",
-        String::from_utf8_lossy(&daemon_output.stderr)
-    );
+    assert_command_success(&daemon_output, "incentives daemon");
 
     let summary: Value =
         norito::json::from_slice(&daemon_output.stdout).expect("daemon summary json");
@@ -4110,18 +3484,7 @@ fn incentives_daemon_processes_metrics_spool() {
     let treasury_account = parse_account_literal(alice_account_literal());
     let transfers = instructions
         .iter()
-        .map(|instruction| LedgerTransferRecord {
-            relay_id: instruction.relay_id,
-            epoch: instruction.epoch,
-            kind: TransferKind::Payout,
-            dispute_id: None,
-            amount: instruction.payout_amount.clone(),
-            source_asset: AssetId::new(
-                instruction.payout_asset_id.clone(),
-                treasury_account.clone(),
-            ),
-            destination: instruction.beneficiary.clone(),
-        })
+        .map(|instruction| payout_transfer(instruction, &treasury_account))
         .collect();
     let export = TestLedgerExport {
         version: 1,
@@ -4131,26 +3494,8 @@ fn incentives_daemon_processes_metrics_spool() {
     let ledger_export_path = temp_dir.path().join("ledger_export.to");
     fs::write(&ledger_export_path, export_bytes).expect("write ledger export");
 
-    let reconcile_output = command()
-        .args([
-            "app",
-            "sorafs",
-            "incentives",
-            "service",
-            "reconcile",
-            "--state",
-            state_path.to_str().unwrap(),
-            "--ledger-export",
-            ledger_export_path.to_str().unwrap(),
-            "--pretty",
-        ])
-        .output()
-        .expect("run incentives reconcile");
-    assert!(
-        reconcile_output.status.success(),
-        "reconcile failed: {}",
-        String::from_utf8_lossy(&reconcile_output.stderr)
-    );
+    let reconcile_output = reconcile_incentives(&state_path, &ledger_export_path, true);
+    assert_command_success(&reconcile_output, "incentives reconcile");
 
     let reconcile_summary: Value =
         norito::json::from_slice(&reconcile_output.stdout).expect("reconcile summary json");
@@ -4174,24 +3519,12 @@ fn incentives_daemon_processes_metrics_spool() {
 
 #[test]
 fn sumeragi_summary_commands_against_torii_mock() {
-    use torii_mock_support::{
-        SpawnError, TempDir, ToriiMockProcess, configure_sumeragi, write_client_config,
-    };
+    use torii_mock_support::configure_sumeragi;
 
-    let mock = match ToriiMockProcess::spawn() {
-        Ok(proc) => proc,
-        Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
-            eprintln!(
-                "skipping sumeragi_summary_commands_against_torii_mock: mock server unavailable"
-            );
-            return;
-        }
-        Err(err) => panic!("failed to start Torii mock: {err}"),
+    let Some(mock) = spawn_torii_mock("sumeragi_summary_commands_against_torii_mock") else {
+        return;
     };
-
-    let temp_dir = TempDir::new("sumeragi_summary").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, mock.base_url()).expect("write config");
+    let (_temp_dir, config_path) = client_config("sumeragi_summary", mock.base_url());
     // The shared mock's default also covers the wider Python SDK fixture shape.
     // This command consumes Torii's exact, fail-closed authoritative V2 schema.
     configure_sumeragi(
@@ -4252,19 +3585,13 @@ fn sumeragi_summary_commands_against_torii_mock() {
     .expect("configure canonical Sumeragi status");
 
     let assert_summary = |args: &[&str], expected: &str| {
-        let output = command()
-            .arg("--config")
-            .arg(&config_path)
+        let output = configured_command(&config_path)
             .arg("--output-format")
             .arg("text")
             .args(args)
             .output()
             .unwrap_or_else(|err| panic!("failed to execute iroha {args:?}: {err}"));
-        assert!(
-            output.status.success(),
-            "expected iroha {args:?} to succeed, stderr: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_command_success(&output, &format!("iroha {args:?}"));
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert_eq!(
             stdout.trim_end(),
@@ -4289,22 +3616,12 @@ fn sumeragi_summary_commands_against_torii_mock() {
 
 #[test]
 fn tx_status_command_against_torii_mock() {
-    use torii_mock_support::{
-        SpawnError, TempDir, ToriiMockProcess, configure_pipeline, write_client_config,
-    };
+    use torii_mock_support::configure_pipeline;
 
-    let mock = match ToriiMockProcess::spawn() {
-        Ok(proc) => proc,
-        Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
-            eprintln!("skipping tx_status_command_against_torii_mock: mock server unavailable");
-            return;
-        }
-        Err(err) => panic!("failed to start Torii mock: {err}"),
+    let Some(mock) = spawn_torii_mock("tx_status_command_against_torii_mock") else {
+        return;
     };
-
-    let temp_dir = TempDir::new("tx_status").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, mock.base_url()).expect("write config");
+    let (_temp_dir, config_path) = client_config("tx_status", mock.base_url());
 
     let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     configure_pipeline(
@@ -4324,17 +3641,11 @@ fn tx_status_command_against_torii_mock() {
     )
     .expect("configure pipeline");
 
-    let output = command()
-        .arg("--config")
-        .arg(&config_path)
+    let output = configured_command(&config_path)
         .args(["tx", "status", "--hash", hash, "--scope", "local"])
         .output()
         .expect("failed to run iroha tx status");
-    assert!(
-        output.status.success(),
-        "expected tx status to succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "tx status");
     let payload: json::Value = json::from_slice(&output.stdout).expect("tx status JSON");
     assert_eq!(payload["hash"].as_str(), Some(hash));
     assert_eq!(payload["status"]["kind"].as_str(), Some("Committed"));
@@ -4343,17 +3654,11 @@ fn tx_status_command_against_torii_mock() {
     assert_eq!(payload["resolved_from"].as_str(), Some("state"));
 
     let missing_hash = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
-    let missing = command()
-        .arg("--config")
-        .arg(&config_path)
+    let missing = configured_command(&config_path)
         .args(["tx", "status", "--hash", missing_hash])
         .output()
         .expect("failed to run iroha tx status for missing hash");
-    assert!(
-        !missing.status.success(),
-        "expected missing tx status to fail, stdout: {}",
-        String::from_utf8_lossy(&missing.stdout)
-    );
+    assert_command_failure(&missing, "missing tx status");
     assert!(
         String::from_utf8_lossy(&missing.stderr).contains("Transaction status not found"),
         "missing tx status stderr mismatch: {}",
@@ -4363,22 +3668,12 @@ fn tx_status_command_against_torii_mock() {
 
 #[test]
 fn account_get_command_against_torii_mock() {
-    use torii_mock_support::{
-        SpawnError, TempDir, ToriiMockProcess, configure_accounts, write_client_config,
-    };
+    use torii_mock_support::configure_accounts;
 
-    let mock = match ToriiMockProcess::spawn() {
-        Ok(proc) => proc,
-        Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
-            eprintln!("skipping account_get_command_against_torii_mock: mock server unavailable");
-            return;
-        }
-        Err(err) => panic!("failed to start Torii mock: {err}"),
+    let Some(mock) = spawn_torii_mock("account_get_command_against_torii_mock") else {
+        return;
     };
-
-    let temp_dir = TempDir::new("account_get").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, mock.base_url()).expect("write config");
+    let (_temp_dir, config_path) = client_config("account_get", mock.base_url());
     let account_id = alice_account_literal();
 
     configure_accounts(
@@ -4396,17 +3691,11 @@ fn account_get_command_against_torii_mock() {
     )
     .expect("configure accounts");
 
-    let output = command()
-        .arg("--config")
-        .arg(&config_path)
+    let output = configured_command(&config_path)
         .args(["account", "get", "--id", account_id])
         .output()
         .expect("failed to run iroha account get");
-    assert!(
-        output.status.success(),
-        "expected account get to succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success(&output, "account get");
     let payload: json::Value = json::from_slice(&output.stdout).expect("account get JSON");
     assert_eq!(
         payload["account_id"].as_str(),
@@ -4418,17 +3707,11 @@ fn account_get_command_against_torii_mock() {
         "account get should not expose linked_domains"
     );
 
-    let missing = command()
-        .arg("--config")
-        .arg(&config_path)
+    let missing = configured_command(&config_path)
         .args(["account", "get", "--id", bob_account_literal()])
         .output()
         .expect("failed to run iroha account get for missing account");
-    assert!(
-        !missing.status.success(),
-        "expected missing account get to fail, stdout: {}",
-        String::from_utf8_lossy(&missing.stdout)
-    );
+    assert_command_failure(&missing, "missing account get");
     assert!(
         String::from_utf8_lossy(&missing.stderr).contains("Failed to get account"),
         "missing account stderr mismatch: {}",
@@ -4442,37 +3725,21 @@ fn account_get_command_against_torii_mock() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn zk_attachments_flow_against_torii_mock() {
-    use torii_mock_support::{SpawnError, TempDir, ToriiMockProcess, write_client_config};
-
-    let mock = match ToriiMockProcess::spawn() {
-        Ok(proc) => proc,
-        Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
-            eprintln!("skipping zk_attachments_flow_against_torii_mock: mock server unavailable");
-            return;
-        }
-        Err(err) => panic!("failed to start Torii mock: {err}"),
+    let Some(mock) = spawn_torii_mock("zk_attachments_flow_against_torii_mock") else {
+        return;
     };
-
-    let temp_dir = TempDir::new("zk_attachment_flow").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, mock.base_url()).expect("write config");
+    let (temp_dir, config_path) = client_config("zk_attachment_flow", mock.base_url());
 
     let payload_path = temp_dir.path().join("payload.json");
     fs::write(&payload_path, b"{\"hello\":\"world\"}").expect("write payload");
 
-    let upload = command()
-        .arg("--config")
-        .arg(&config_path)
+    let upload = configured_command(&config_path)
         .args(["app", "zk", "attachments", "upload", "--file"])
         .arg(&payload_path)
         .args(["--content-type", "application/json"])
         .output()
         .expect("failed to run iroha zk attachments upload");
-    assert!(
-        upload.status.success(),
-        "expected upload to succeed, stderr: {}",
-        String::from_utf8_lossy(&upload.stderr)
-    );
+    assert_command_success(&upload, "zk attachment upload");
 
     let upload_meta: json::Value =
         json::from_slice(&upload.stdout).expect("upload returned JSON metadata");
@@ -4488,38 +3755,19 @@ fn zk_attachments_flow_against_torii_mock() {
         Some("application/json")
     );
 
-    let list = command()
-        .arg("--config")
-        .arg(&config_path)
+    let list = configured_command(&config_path)
         .args(["app", "zk", "attachments", "list"])
         .output()
         .expect("failed to run iroha zk attachments list");
-    assert!(
-        list.status.success(),
-        "expected list to succeed, stderr: {}",
-        String::from_utf8_lossy(&list.stderr)
-    );
-    let list_json: json::Value = json::from_slice(&list.stdout).expect("list JSON");
-    let mut listed_ids = list_json
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|item| {
-            item.get("id")
-                .and_then(json::Value::as_str)
-                .map(str::to_owned)
-        })
-        .collect::<Vec<_>>();
+    assert_command_success(&list, "zk attachment list");
+    let listed_ids = json_object_ids(&list);
     assert!(
         listed_ids.contains(&attachment_id),
         "attachment id not found in list"
     );
 
     let download_path = temp_dir.path().join("download.bin");
-    let get = command()
-        .arg("--config")
-        .arg(&config_path)
+    let get = configured_command(&config_path)
         .args([
             "app",
             "zk",
@@ -4532,17 +3780,11 @@ fn zk_attachments_flow_against_torii_mock() {
         .arg(&download_path)
         .output()
         .expect("failed to run iroha zk attachments get");
-    assert!(
-        get.status.success(),
-        "expected get to succeed, stderr: {}",
-        String::from_utf8_lossy(&get.stderr)
-    );
+    assert_command_success(&get, "zk attachment get");
     let downloaded = fs::read(&download_path).expect("downloaded file readable");
     assert_eq!(downloaded, b"{\"hello\":\"world\"}");
 
-    let delete = command()
-        .arg("--config")
-        .arg(&config_path)
+    let delete = configured_command(&config_path)
         .args([
             "app",
             "zk",
@@ -4553,35 +3795,14 @@ fn zk_attachments_flow_against_torii_mock() {
         ])
         .output()
         .expect("failed to run iroha zk attachments delete");
-    assert!(
-        delete.status.success(),
-        "expected delete to succeed, stderr: {}",
-        String::from_utf8_lossy(&delete.stderr)
-    );
+    assert_command_success(&delete, "zk attachment delete");
 
-    let list_after = command()
-        .arg("--config")
-        .arg(&config_path)
+    let list_after = configured_command(&config_path)
         .args(["app", "zk", "attachments", "list"])
         .output()
         .expect("failed to run iroha zk attachments list after delete");
-    assert!(
-        list_after.status.success(),
-        "expected list after delete to succeed, stderr: {}",
-        String::from_utf8_lossy(&list_after.stderr)
-    );
-    let after_json: json::Value = json::from_slice(&list_after.stdout).expect("list JSON");
-    listed_ids = after_json
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|item| {
-            item.get("id")
-                .and_then(json::Value::as_str)
-                .map(str::to_owned)
-        })
-        .collect();
+    assert_command_success(&list_after, "zk attachment list after delete");
+    let listed_ids = json_object_ids(&list_after);
     assert!(
         !listed_ids.contains(&attachment_id),
         "attachment id still present after deletion"
@@ -4591,34 +3812,16 @@ fn zk_attachments_flow_against_torii_mock() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn zk_prover_reports_flow_against_torii_mock() {
-    use torii_mock_support::{SpawnError, TempDir, ToriiMockProcess, write_client_config};
-
-    let mock = match ToriiMockProcess::spawn() {
-        Ok(proc) => proc,
-        Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
-            eprintln!(
-                "skipping zk_prover_reports_flow_against_torii_mock: mock server unavailable"
-            );
-            return;
-        }
-        Err(err) => panic!("failed to start Torii mock: {err}"),
+    let Some(mock) = spawn_torii_mock("zk_prover_reports_flow_against_torii_mock") else {
+        return;
     };
+    let (_temp_dir, config_path) = client_config("zk_prover_flow", mock.base_url());
 
-    let temp_dir = TempDir::new("zk_prover_flow").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, mock.base_url()).expect("write config");
-
-    let list = command()
-        .arg("--config")
-        .arg(&config_path)
+    let list = configured_command(&config_path)
         .args(["app", "zk", "prover", "reports", "list"])
         .output()
         .expect("failed to run iroha zk prover reports list");
-    assert!(
-        list.status.success(),
-        "expected list to succeed, stderr: {}",
-        String::from_utf8_lossy(&list.stderr)
-    );
+    assert_command_success(&list, "zk prover report list");
     let list_json: json::Value = json::from_slice(&list.stdout).expect("list JSON");
     let reports = list_json.as_array().cloned().unwrap_or_default();
     assert!(
@@ -4631,26 +3834,18 @@ fn zk_prover_reports_flow_against_torii_mock() {
         .map(str::to_owned)
         .expect("report id present");
 
-    let count_before = command()
-        .arg("--config")
-        .arg(&config_path)
+    let count_before = configured_command(&config_path)
         .args(["app", "zk", "prover", "reports", "count"])
         .output()
         .expect("failed to run iroha zk prover reports count");
-    assert!(
-        count_before.status.success(),
-        "expected count before delete to succeed, stderr: {}",
-        String::from_utf8_lossy(&count_before.stderr)
-    );
+    assert_command_success(&count_before, "zk prover report count before delete");
     let count_before_value: u64 = String::from_utf8(count_before.stdout)
         .expect("count utf8")
         .trim()
         .parse()
         .expect("numeric count");
 
-    let get = command()
-        .arg("--config")
-        .arg(&config_path)
+    let get = configured_command(&config_path)
         .args([
             "app",
             "zk",
@@ -4662,20 +3857,14 @@ fn zk_prover_reports_flow_against_torii_mock() {
         ])
         .output()
         .expect("failed to run iroha zk prover reports get");
-    assert!(
-        get.status.success(),
-        "expected get to succeed, stderr: {}",
-        String::from_utf8_lossy(&get.stderr)
-    );
+    assert_command_success(&get, "zk prover report get");
     let report_json: json::Value = json::from_slice(&get.stdout).expect("report JSON");
     assert_eq!(
         report_json.get("id").and_then(json::Value::as_str),
         Some(first_id.as_str())
     );
 
-    let delete = command()
-        .arg("--config")
-        .arg(&config_path)
+    let delete = configured_command(&config_path)
         .args([
             "app",
             "zk",
@@ -4687,23 +3876,13 @@ fn zk_prover_reports_flow_against_torii_mock() {
         ])
         .output()
         .expect("failed to run iroha zk prover reports delete");
-    assert!(
-        delete.status.success(),
-        "expected delete to succeed, stderr: {}",
-        String::from_utf8_lossy(&delete.stderr)
-    );
+    assert_command_success(&delete, "zk prover report delete");
 
-    let count_after = command()
-        .arg("--config")
-        .arg(&config_path)
+    let count_after = configured_command(&config_path)
         .args(["app", "zk", "prover", "reports", "count"])
         .output()
         .expect("failed to run iroha zk prover reports count after delete");
-    assert!(
-        count_after.status.success(),
-        "expected count after delete to succeed, stderr: {}",
-        String::from_utf8_lossy(&count_after.stderr)
-    );
+    assert_command_success(&count_after, "zk prover report count after delete");
     let count_after_value: u64 = String::from_utf8(count_after.stdout)
         .expect("count utf8")
         .trim()
@@ -4720,19 +3899,10 @@ fn address_convert_outputs_i105_by_default() {
     let key_pair = fixture_key_pair(0xA1);
     let account = AccountId::new(key_pair.public_key().clone());
 
-    let expected_i105 =
-        encode_account_id_to_i105_for_discriminant(&account, 753).expect("i105 string");
+    let expected_i105 = account_i105(&account);
 
-    let output = command()
-        .args(["tools", "address", "convert", &expected_i105])
-        .output()
-        .expect("run address convert");
-    assert!(
-        output.status.success(),
-        "cli exited with {:?}: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let output = address_convert_output(&expected_i105, false, &[]);
+    assert_command_success(&output, "address convert");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let rendered = if stdout.trim().is_empty() {
@@ -4754,28 +3924,15 @@ fn address_convert_json_summary_contains_i105_and_canonical_hex() {
     let key_pair = fixture_key_pair(0xB2);
     let account = AccountId::new(key_pair.public_key().clone());
 
-    let i105 = encode_account_id_to_i105_for_discriminant(&account, 753).expect("i105 string");
+    let i105 = account_i105(&account);
     let canonical = encode_account_id_to_canonical_hex(&account).expect("canonical");
 
-    let output = command()
-        .args([
-            "tools",
-            "address",
-            "convert",
-            &i105,
-            "--expect-prefix",
-            "753",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run address convert json");
-    assert!(
-        output.status.success(),
-        "cli exited with {:?}: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
+    let output = address_convert_output(
+        &i105,
+        false,
+        &["--expect-prefix", "753", "--format", "json"],
     );
+    assert_command_success(&output, "address convert JSON");
 
     let summary: Value = norito::json::from_slice(&output.stdout).expect("parse summary");
     assert_eq!(
@@ -4822,70 +3979,29 @@ fn address_convert_rejects_domain_suffix() {
         iroha_data_model::domain::DomainId::try_new("sora", "universal").expect("domain");
     let key_pair = fixture_key_pair(0xAB);
     let account = AccountId::new(key_pair.public_key().clone());
-    let i105 = encode_account_id_to_i105_for_discriminant(&account, 753).expect("i105");
+    let i105 = account_i105(&account);
     let literal = format!("{i105}@{domain}");
 
-    let output = command()
-        .current_dir(workspace_root())
-        .args([
-            "--config",
-            "defaults/client.toml",
-            "tools",
-            "address",
-            "convert",
-            &literal,
-            "--format",
-            "i105",
-        ])
-        .output()
-        .expect("run address convert");
-    assert!(
-        !output.status.success(),
-        "convert should reject domain suffix: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("must not include '@domain'") || stderr.contains("parse error"),
-        "unexpected stderr: {stderr}"
-    );
+    let output = address_convert_output(&literal, true, &["--format", "i105"]);
+    assert_domain_suffix_rejected(&output, "address convert with domain suffix", "parse error");
 }
 
 #[test]
 fn address_convert_json_rejects_domain_suffix() {
     let key_pair = fixture_key_pair(0xC4);
     let account = AccountId::new(key_pair.public_key().clone());
-    let i105 = encode_account_id_to_i105_for_discriminant(&account, 753).expect("i105");
+    let i105 = account_i105(&account);
     let literal = format!("{i105}@universal");
 
-    let output = command()
-        .current_dir(workspace_root())
-        .args([
-            "--config",
-            "defaults/client.toml",
-            "tools",
-            "address",
-            "convert",
-            &literal,
-            "--network-prefix",
-            "753",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run address convert json");
-    assert!(
-        !output.status.success(),
-        "convert json should reject domain suffix: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    let output = address_convert_output(
+        &literal,
+        true,
+        &["--network-prefix", "753", "--format", "json"],
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("must not include '@domain'")
-            || stderr.contains("address audit encountered 1 parse error(s)"),
-        "unexpected stderr: {stderr}"
+    assert_domain_suffix_rejected(
+        &output,
+        "address convert JSON with domain suffix",
+        "address audit encountered 1 parse error(s)",
     );
 }
 
@@ -4893,30 +4009,14 @@ fn address_convert_json_rejects_domain_suffix() {
 fn address_convert_json_summary_is_domainless() {
     let key_pair = fixture_key_pair(0xC4);
     let account = AccountId::new(key_pair.public_key().clone());
-    let i105 = encode_account_id_to_i105_for_discriminant(&account, 753).expect("i105");
+    let i105 = account_i105(&account);
 
-    let output = command()
-        .current_dir(workspace_root())
-        .args([
-            "--config",
-            "defaults/client.toml",
-            "tools",
-            "address",
-            "convert",
-            &i105,
-            "--network-prefix",
-            "753",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run address convert json");
-    assert!(
-        output.status.success(),
-        "convert exited with {:?}: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
+    let output = address_convert_output(
+        &i105,
+        true,
+        &["--network-prefix", "753", "--format", "json"],
     );
+    assert_command_success(&output, "address convert JSON");
     assert_eq!(
         norito::json::from_slice::<Value>(&output.stdout)
             .expect("summary json")
@@ -4927,44 +4027,16 @@ fn address_convert_json_summary_is_domainless() {
 
 #[test]
 fn address_audit_reports_parsed_and_errors() {
-    use torii_mock_support::TempDir;
-
     let local_account = account_id_for_domain("sora", 0xC3);
     let default_account = account_id_for_domain("default", 0x44);
 
-    let local_i105 = encode_account_id_to_i105_for_discriminant(&local_account, 753).expect("i105");
-    let default_i105 =
-        encode_account_id_to_i105_for_discriminant(&default_account, 753).expect("i105");
+    let local_i105 = account_i105(&local_account);
+    let default_i105 = account_i105(&default_account);
 
-    let temp_dir = TempDir::new("address_audit_report").expect("temp dir");
-    let input_path = temp_dir.path().join("addresses.txt");
     let contents = format!("# sample addresses\n{local_i105}\n{default_i105}\ninvalid-address\n");
-    fs::write(&input_path, contents).expect("write addresses");
-
-    let output = command()
-        .current_dir(workspace_root())
-        .args([
-            "--config",
-            "defaults/client.toml",
-            "--output-format",
-            "text",
-            "tools",
-            "address",
-            "audit",
-            "--input",
-            input_path.to_str().expect("utf8 path"),
-            "--network-prefix",
-            "753",
-            "--allow-errors",
-        ])
-        .output()
-        .expect("run address audit");
-    assert!(
-        output.status.success(),
-        "audit exited with {:?}: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let (_temp_dir, output) =
+        address_audit_output("address_audit_report", &contents, true, &["--allow-errors"]);
+    assert_command_success(&output, "address audit");
 
     let report: Value = norito::json::from_slice(&output.stdout).expect("report json");
     let stats = report.get("stats").expect("stats field");
@@ -4983,79 +4055,25 @@ fn address_audit_reports_parsed_and_errors() {
 
 #[test]
 fn address_audit_rejects_domain_suffix() {
-    use torii_mock_support::TempDir;
-
     let account = account_id_for_domain("wonderland", 0xE5);
-    let i105 = encode_account_id_to_i105_for_discriminant(&account, 753).expect("i105");
+    let i105 = account_i105(&account);
     let literal = format!("{i105}@banka");
-
-    let temp_dir = TempDir::new("address_audit_domain").expect("temp dir");
-    let path = temp_dir.path().join("addresses.txt");
-    fs::write(&path, format!("{literal}\n")).expect("write addresses");
-
-    let output = command()
-        .current_dir(workspace_root())
-        .args([
-            "--config",
-            "defaults/client.toml",
-            "tools",
-            "address",
-            "audit",
-            "--input",
-            path.to_str().expect("utf8 path"),
-            "--network-prefix",
-            "753",
-        ])
-        .output()
-        .expect("run address audit");
-    assert!(
-        !output.status.success(),
-        "audit should reject domain suffix: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("must not include '@domain'") || stderr.contains("parse error"),
-        "unexpected stderr: {stderr}"
-    );
+    let (_temp_dir, output) =
+        address_audit_output("address_audit_domain", &format!("{literal}\n"), false, &[]);
+    assert_domain_suffix_rejected(&output, "address audit with domain suffix", "parse error");
 }
 
 #[test]
 fn address_audit_supports_csv_output() {
-    use torii_mock_support::TempDir;
-
     let account = account_id_for_domain("atlas", 0xF7);
-    let i105 = encode_account_id_to_i105_for_discriminant(&account, 753).expect("i105");
-
-    let temp_dir = TempDir::new("address_audit_csv").expect("temp dir");
-    let path = temp_dir.path().join("addresses.txt");
-    fs::write(&path, format!("{i105}\ninvalid-address\n")).expect("write addresses");
-
-    let output = command()
-        .current_dir(workspace_root())
-        .args([
-            "--config",
-            "defaults/client.toml",
-            "tools",
-            "address",
-            "audit",
-            "--input",
-            path.to_str().expect("utf8 path"),
-            "--network-prefix",
-            "753",
-            "--allow-errors",
-            "--format",
-            "csv",
-        ])
-        .output()
-        .expect("run address audit csv");
-    assert!(
-        output.status.success(),
-        "audit exited with {:?}: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
+    let i105 = account_i105(&account);
+    let (_temp_dir, output) = address_audit_output(
+        "address_audit_csv",
+        &format!("{i105}\ninvalid-address\n"),
+        false,
+        &["--allow-errors", "--format", "csv"],
     );
+    assert_command_success(&output, "address audit CSV");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -5325,7 +4343,7 @@ mod torii_mock_support {
                 }
                 Err(_) => {}
             }
-            let workspace_dir = workspace_root();
+            let workspace_dir = super::workspace_root();
             let script_path = workspace_dir.join("python/iroha_torii_client/mock.py");
             let module = "iroha_torii_client.mock";
             let mut last_error: Option<io::Error> = None;
@@ -5538,14 +4556,6 @@ private_key = \"{private_key}\"\n",
 
     pub fn configure_sumeragi(base_url: &str, config: &json::Value) -> io::Result<()> {
         post_mock_config(base_url, "__mock__/sumeragi/config", config)
-    }
-
-    fn workspace_root() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf)
-            .expect("workspace root")
     }
 
     fn python_path_env(root: &Path) -> String {

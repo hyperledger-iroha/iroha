@@ -65,7 +65,6 @@ use crate::privacy_engines::{
         TransparentStarkErrorV1, TransparentTranscriptV1, append_u16_v1, append_u32_v1,
         append_u64_v1, goldilocks_evaluate_coset_v1, goldilocks_ifft_v1,
         goldilocks_primitive_root_v1, sha256_frame_v1, transparent_stark_zk_mask_geometry_v1,
-        verify_grinding_nonce_v1,
     },
 };
 
@@ -292,6 +291,7 @@ const CA_DEEP_COMPOSITION_MIX_LABEL_V1: &[u8] =
     b"iroha:privacy:zk-x509:ca-accumulator:deep-composition-mix:v1";
 const CA_GRINDING_NONCE_DOMAIN_V1: &[u8] =
     b"iroha:privacy:zk-x509:ca-accumulator:grinding-nonce:v1";
+#[cfg(test)]
 const CA_BINDING_DIGEST_DOMAIN_V1: &[u8] = b"iroha:privacy:zk-x509:ca-accumulator:proof-binding:v1";
 
 const CA_AGGREGATE_PARAMETERS_V1: aggregate::AggregateStarkParametersV1 =
@@ -2619,96 +2619,23 @@ fn ca_fri_base_v1(
     let deep_next = deep_point.mul_base(native_root);
     let lde_root = goldilocks_primitive_root_v1(layout.common_lde_log2())
         .map_err(map_transparent_proof_error_v1)?;
-    let mut denominators = Vec::new();
-    denominators
-        .try_reserve_exact(
-            rows.checked_mul(2)
-                .ok_or(ZkX509CaAccumulatorProofErrorV1::Resource)?,
-        )
-        .map_err(|_| ZkX509CaAccumulatorProofErrorV1::Resource)?;
-    let mut x = F(GOLDILOCKS_GENERATOR_V1);
-    for _ in 0..rows {
-        let point = E::from_base(x);
-        denominators.push(point.sub(deep_point));
-        denominators.push(point.sub(deep_next));
-        x = x.mul(lde_root);
-    }
-    aggregate::batch_invert_fp4_nonzero_v1(&mut denominators)
-        .map_err(map_aggregate_proof_error_v1)?;
-    let mut result = Vec::new();
-    result
-        .try_reserve_exact(rows)
-        .map_err(|_| ZkX509CaAccumulatorProofErrorV1::Resource)?;
-    for index in 0..rows {
-        let current_inverse = denominators[2 * index];
-        let next_inverse = denominators[2 * index + 1];
-        let mut quotient = E::ZERO;
-        for (column, ((deep_current, deep_next), (mix_current, mix_next))) in
-            trace_material.base_lde.iter().zip(
-                deep_trace
-                    .base_current
-                    .iter()
-                    .zip(&deep_trace.base_next)
-                    .zip(
-                        coefficients
-                            .base_current
-                            .iter()
-                            .zip(&coefficients.base_next),
-                    ),
-            )
-        {
-            let value = E::from_base(column[index]);
-            quotient = quotient
-                .add(
-                    value
-                        .sub(*deep_current)
-                        .mul(current_inverse)
-                        .mul(*mix_current),
-                )
-                .add(value.sub(*deep_next).mul(next_inverse).mul(*mix_next));
-        }
-        for (column, ((deep_current, deep_next), (mix_current, mix_next))) in
-            trace_material.aux_lde.iter().zip(
-                deep_trace
-                    .aux_current
-                    .iter()
-                    .zip(&deep_trace.aux_next)
-                    .zip(coefficients.aux_current.iter().zip(&coefficients.aux_next)),
-            )
-        {
-            let value = E::from_base(column[index]);
-            quotient = quotient
-                .add(
-                    value
-                        .sub(*deep_current)
-                        .mul(current_inverse)
-                        .mul(*mix_current),
-                )
-                .add(value.sub(*deep_next).mul(next_inverse).mul(*mix_next));
-        }
-        for (chunk, (deep_value, coefficient)) in composition
-            .iter()
-            .zip(deep_composition.iter().zip(&mix.composition))
-        {
-            quotient = quotient.add(
-                chunk[index]
-                    .sub(*deep_value)
-                    .mul(current_inverse)
-                    .mul(*coefficient),
-            );
-        }
-        result.push(quotient);
-    }
-    Ok(result)
-}
-
-fn absorb_ca_grinding_nonce_v1(
-    transcript: &mut TransparentTranscriptV1,
-    nonce: u64,
-) -> Result<(), ZkX509CaAccumulatorProofErrorV1> {
-    transcript
-        .absorb(CA_GRINDING_NONCE_DOMAIN_V1, &[&nonce.to_be_bytes()])
-        .map_err(map_transparent_proof_error_v1)
+    aggregate::single_trace_group_deep_ali_codeword_v1(
+        &trace_material.base_lde,
+        &trace_material.aux_lde,
+        composition,
+        deep_point,
+        deep_next,
+        lde_root,
+        &deep_trace,
+        &deep_composition,
+        &coefficients.base_current,
+        &coefficients.base_next,
+        &coefficients.aux_current,
+        &coefficients.aux_next,
+        &mix.composition,
+        rows,
+    )
+    .map_err(map_aggregate_proof_error_v1)
 }
 
 fn ca_binding_from_claims_v1(
@@ -2952,32 +2879,20 @@ pub(crate) fn prove_zk_x509_ca_accumulator_stark_v1_with_rng<R: TryCryptoRng + ?
         &alphas,
         &layout,
     )?;
-    let mut composition_trees = Vec::new();
-    let mut composition_roots = Vec::new();
-    for (lane, chunks) in compositions.iter().enumerate() {
-        let tree = aggregate::composition_tree_v1(CA_AGGREGATE_DOMAINS_V1, lane, chunks)
-            .map_err(map_aggregate_proof_error_v1)?;
-        composition_roots.push(tree.root());
-        composition_trees.push(tree);
-    }
-    aggregate::absorb_composition_roots_v1(
+    let (composition_trees, composition_roots) = aggregate::commit_composition_lanes_v1(
         &mut transcript,
         CA_AGGREGATE_PARAMETERS_V1,
         CA_AGGREGATE_DOMAINS_V1,
-        &composition_roots,
+        &compositions,
     )
     .map_err(map_aggregate_proof_error_v1)?;
     let fri_masks =
         aggregate::build_fri_mask_oracles_v1(CA_AGGREGATE_PARAMETERS_V1, &layout, &mut checked_rng)
             .map_err(map_aggregate_proof_error_v1)?;
-    let fri_mask_roots = fri_masks
-        .iter()
-        .map(|mask| mask.tree.root())
-        .collect::<Vec<_>>();
-    aggregate::absorb_fri_mask_roots_v1(
+    let fri_mask_roots = aggregate::absorb_fri_mask_oracles_v1(
         &mut transcript,
         CA_AGGREGATE_PARAMETERS_V1,
-        &fri_mask_roots,
+        &fri_masks,
     )
     .map_err(map_aggregate_proof_error_v1)?;
     let trace_materials = vec![aggregate::AggregateTraceGroupMaterialV1 {
@@ -3027,7 +2942,12 @@ pub(crate) fn prove_zk_x509_ca_accumulator_stark_v1_with_rng<R: TryCryptoRng + ?
     let grinding_state = transcript.state();
     let grinding_nonce = grind_nonce_v1(&grinding_state, ZK_X509_GRINDING_BITS_V1)
         .map_err(map_transparent_proof_error_v1)?;
-    absorb_ca_grinding_nonce_v1(&mut transcript, grinding_nonce)?;
+    aggregate::absorb_grinding_nonce_v1(
+        &mut transcript,
+        CA_GRINDING_NONCE_DOMAIN_V1,
+        grinding_nonce,
+    )
+    .map_err(map_aggregate_proof_error_v1)?;
     let query_indices = aggregate::query_indices_v1(
         &transcript,
         CA_AGGREGATE_PARAMETERS_V1,
@@ -3035,63 +2955,22 @@ pub(crate) fn prove_zk_x509_ca_accumulator_stark_v1_with_rng<R: TryCryptoRng + ?
         &layout,
     )
     .map_err(map_aggregate_proof_error_v1)?;
-    let queries = query_indices
-        .iter()
-        .copied()
-        .map(|index| {
-            aggregate::build_query_v1(
-                CA_AGGREGATE_PARAMETERS_V1,
-                &layout,
-                index,
-                &trace_materials,
-                &compositions,
-                &fri_masks,
-                &fri_materials,
-            )
-            .map_err(map_aggregate_proof_error_v1)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let (trace_frontiers, composition_frontiers, fri_mask_frontiers, fri_round_frontiers) =
-        aggregate::build_all_frontiers_v1(
-            CA_AGGREGATE_PARAMETERS_V1,
-            &layout,
-            &queries,
-            &trace_materials,
-            &composition_trees,
-            &fri_masks,
-            &fri_materials,
-        )
-        .map_err(map_aggregate_proof_error_v1)?;
-    for (group, (base_frontier, aux_frontier)) in trace_group_proofs.iter_mut().zip(trace_frontiers)
-    {
-        group.base_frontier = base_frontier;
-        group.aux_frontier = aux_frontier;
-    }
-    let proof = aggregate::AggregateStarkProofV1 {
-        version: ZK_X509_PROOF_VERSION_V1,
-        trace_groups: trace_group_proofs,
+    let proof = aggregate::assemble_materialized_proof_v1(
+        ZK_X509_PROOF_VERSION_V1,
+        CA_AGGREGATE_PARAMETERS_V1,
+        &layout,
+        &query_indices,
+        trace_group_proofs,
+        &trace_materials,
+        &compositions,
+        &composition_trees,
         composition_roots,
-        composition_frontiers,
+        &fri_masks,
         fri_mask_roots,
-        fri_mask_frontiers,
-        fri_lanes: fri_materials
-            .into_iter()
-            .zip(fri_round_frontiers)
-            .map(
-                |(lane, round_frontiers)| aggregate::AggregateFriLaneProofV1 {
-                    roots: lane.roots,
-                    terminal_values: lane
-                        .terminal_values
-                        .into_iter()
-                        .map(|value| value.coefficients().map(F::value))
-                        .collect(),
-                    round_frontiers,
-                },
-            )
-            .collect(),
-        queries,
+        fri_materials,
         grinding_nonce,
-    };
+    )
+    .map_err(map_aggregate_proof_error_v1)?;
     let inner =
         aggregate::encode_proof_with_deep_v1(&proof, &deep, CA_AGGREGATE_PARAMETERS_V1, &layout)
             .map_err(map_aggregate_proof_error_v1)?;
@@ -3192,54 +3071,24 @@ fn verify_ca_accumulator_and_binding_v1(
     .map_err(map_aggregate_proof_error_v1)?;
     absorb_ca_terminal_claims_v1(&mut transcript, claims)?;
     let alphas = derive_ca_constraint_alphas_v1(&mut transcript)?;
-    aggregate::absorb_composition_roots_v1(
+    let deep_point = aggregate::absorb_composition_mask_and_deep_v1(
         &mut transcript,
+        &proof,
+        &deep,
         CA_AGGREGATE_PARAMETERS_V1,
         CA_AGGREGATE_DOMAINS_V1,
-        &proof.composition_roots,
+        &layout,
     )
     .map_err(map_aggregate_proof_error_v1)?;
-    aggregate::absorb_fri_mask_roots_v1(
-        &mut transcript,
-        CA_AGGREGATE_PARAMETERS_V1,
-        &proof.fri_mask_roots,
-    )
-    .map_err(map_aggregate_proof_error_v1)?;
-    let deep_point =
-        aggregate::derive_deep_point_v1(&mut transcript, CA_AGGREGATE_PARAMETERS_V1, &layout)
-            .map_err(map_aggregate_proof_error_v1)?;
-    aggregate::absorb_deep_openings_v1(&mut transcript, &deep, CA_AGGREGATE_PARAMETERS_V1, &layout)
-        .map_err(map_aggregate_proof_error_v1)?;
     let deep_mixes = derive_ca_deep_mixes_v1(&mut transcript, &layout)?;
-    let (fri_betas, terminals) = aggregate::verify_fri_commitments_v1(
+    let (fri_betas, terminals, expected_indices) = aggregate::verify_fri_and_openings_v1(
         &proof,
         CA_AGGREGATE_PARAMETERS_V1,
         CA_AGGREGATE_DOMAINS_V1,
         &layout,
         &mut transcript,
-    )
-    .map_err(map_aggregate_proof_error_v1)?;
-    let grinding_state = transcript.state();
-    verify_grinding_nonce_v1(
-        &grinding_state,
         ZK_X509_GRINDING_BITS_V1,
-        proof.grinding_nonce,
-    )
-    .map_err(|_| ZkX509CaAccumulatorProofErrorV1::TranscriptMismatch)?;
-    absorb_ca_grinding_nonce_v1(&mut transcript, proof.grinding_nonce)?;
-    let expected_indices = aggregate::query_indices_v1(
-        &transcript,
-        CA_AGGREGATE_PARAMETERS_V1,
-        CA_AGGREGATE_DOMAINS_V1,
-        &layout,
-    )
-    .map_err(map_aggregate_proof_error_v1)?;
-    aggregate::verify_all_merkle_openings_v1(
-        &proof,
-        CA_AGGREGATE_PARAMETERS_V1,
-        CA_AGGREGATE_DOMAINS_V1,
-        &layout,
-        &expected_indices,
+        CA_GRINDING_NONCE_DOMAIN_V1,
     )
     .map_err(map_aggregate_proof_error_v1)?;
     let fixed_columns =
@@ -3297,6 +3146,7 @@ pub(crate) fn ca_accumulator_subproof_binding_from_proof_v1(
 
 /// Verify then hash the canonical proof together with its exact public
 /// statement and verifier-owned schedule for the outer X5S1 envelope.
+#[cfg(test)]
 pub(crate) fn ca_accumulator_proof_binding_digest_v1(
     public: ZkX509CaAccumulatorStarkPublicV1,
     sha_schedule: &ZkX509ShaCallScheduleV1,

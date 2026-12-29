@@ -3552,6 +3552,61 @@ class IsoXsdFixtureVerifyTest(unittest.TestCase):
                 "minimal-profile",
             )
 
+    def test_profile_catalog_loader_accepts_contained_include_str_asset(self):
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root)
+            inline_catalog = write_profile_catalog(root / "inline_profiles.rs")
+            inline_match = VERIFIER.PROFILE_CATALOG_RE.search(
+                inline_catalog.read_text(encoding="utf-8")
+            )
+            self.assertIsNotNone(inline_match)
+            profile_catalog = root / "profiles.json"
+            profile_catalog.write_text(inline_match.group("body"), encoding="utf-8")
+            profile_source = root / "profiles.rs"
+            profile_source.write_text(
+                'const DEFAULT_PROFILES_JSON: &str = include_str!("profiles.json");\n',
+                encoding="utf-8",
+            )
+
+            profiles, source_sha256, catalog_sha256 = VERIFIER._load_profile_catalog(
+                profile_source,
+                display_label="profile catalog",
+            )
+
+            self.assertEqual(len(profiles), 1)
+            self.assertEqual(profiles[0]["id"], "minimal-profile")
+            self.assertEqual(
+                source_sha256,
+                VERIFIER.sha256_hex(profile_source.read_bytes()),
+            )
+            self.assertEqual(
+                catalog_sha256,
+                VERIFIER.sha256_hex(profile_catalog.read_bytes()),
+            )
+
+    def test_profile_catalog_loader_rejects_parent_include_str_asset(self):
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root)
+            manifest_path = write_minimal_tree(root, minimal_manifest())
+            profile_source = root / "catalog" / "profiles.rs"
+            profile_source.parent.mkdir()
+            profile_source.write_text(
+                'const DEFAULT_PROFILES_JSON: &str = include_str!("../profiles.json");\n',
+                encoding="utf-8",
+            )
+
+            rc, _stdout, stderr = run_verify(
+                [
+                    "--manifest",
+                    str(manifest_path),
+                    "--profile-catalog",
+                    str(profile_source),
+                ]
+            )
+
+            self.assertEqual(rc, 2)
+            self.assertIn("must not contain parent segments", stderr)
+
     def test_profile_catalog_loader_rejects_duplicate_active_constants(self):
         with tempfile.TemporaryDirectory() as raw_root:
             root = Path(raw_root)

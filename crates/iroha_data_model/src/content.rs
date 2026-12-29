@@ -4,11 +4,12 @@
 //! hash of the raw tar bytes serves as the bundle identifier and is used as the
 //! HTTP `ETag` when serving files through Torii.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, str};
 
 use iroha_crypto::Hash;
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
+use thiserror::Error;
 
 use crate::{
     account::AccountId,
@@ -47,6 +48,204 @@ impl ContentFileEntry {
     pub fn is_empty(&self) -> bool {
         self.length == 0
     }
+}
+
+/// Failure while parsing or indexing a canonical content tar archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum ContentArchiveError {
+    /// The archive cannot contain even one POSIX tar header.
+    #[error("tarball too small to contain header")]
+    TooSmall,
+    /// Content bundles accept regular files only.
+    #[error("only regular files are supported in content bundles")]
+    UnsupportedEntryType,
+    /// A tar entry did not contain a path.
+    #[error("empty path in tar entry")]
+    EmptyPath,
+    /// A path length could not be represented by the configured limit domain.
+    #[error("tar path length overflow")]
+    PathLengthOverflow,
+    /// A path exceeded the configured byte limit.
+    #[error("path exceeds max length ({actual} > {maximum})")]
+    PathTooLong {
+        /// Actual path length in bytes.
+        actual: u32,
+        /// Configured maximum path length in bytes.
+        maximum: u32,
+    },
+    /// Header arithmetic exceeded the host address domain.
+    #[error("tar header overflow")]
+    HeaderOverflow,
+    /// A payload length did not fit the host address domain.
+    #[error("tar payload size overflow")]
+    PayloadSizeOverflow,
+    /// Payload offset arithmetic exceeded the host address domain.
+    #[error("tar payload overflow")]
+    PayloadOverflow,
+    /// A declared payload crossed the archive boundary.
+    #[error("tar entry exceeds archive length")]
+    EntryOutOfBounds,
+    /// The archive contained more entries than configured.
+    #[error("tarball exceeds maximum file count")]
+    TooManyEntries,
+    /// No regular file was found before the canonical terminator.
+    #[error("content bundle contains no files")]
+    EmptyArchive,
+    /// The complete archive exceeded the configured byte limit.
+    #[error("content tarball exceeds configured size")]
+    ArchiveTooLarge,
+    /// A tar path field was not UTF-8.
+    #[error("tar header field is not utf-8")]
+    InvalidPathEncoding,
+    /// The octal size field was not UTF-8.
+    #[error("tar size field invalid utf-8")]
+    InvalidSizeEncoding,
+    /// The octal size field was malformed.
+    #[error("invalid tar size field")]
+    InvalidSize,
+    /// Padding arithmetic exceeded the host address domain.
+    #[error("tar padding overflow")]
+    PaddingOverflow,
+}
+
+/// Compute the deterministic hash of a content file index using canonical Norito encoding.
+#[must_use]
+pub fn hash_index(files: &[ContentFileEntry]) -> [u8; 32] {
+    let encoded = Encode::encode(&files.to_vec());
+    hash_bytes(&encoded)
+}
+
+/// Parse the regular-file index from a bounded POSIX tar archive.
+///
+/// # Errors
+///
+/// Returns [`ContentArchiveError`] when the archive is malformed or exceeds any supplied limit.
+pub fn parse_tar_index(
+    tarball: &[u8],
+    max_bundle_bytes: u64,
+    max_files: u32,
+    max_path_len: u32,
+) -> Result<Vec<ContentFileEntry>, ContentArchiveError> {
+    const HEADER_LEN: usize = 512;
+    if tarball.len() < HEADER_LEN {
+        return Err(ContentArchiveError::TooSmall);
+    }
+
+    let mut entries = Vec::new();
+    let mut offset = 0usize;
+    while offset
+        .checked_add(HEADER_LEN)
+        .is_some_and(|end| end <= tarball.len())
+    {
+        let header_end = offset
+            .checked_add(HEADER_LEN)
+            .ok_or(ContentArchiveError::HeaderOverflow)?;
+        let header = &tarball[offset..header_end];
+        if header.iter().all(|byte| *byte == 0) {
+            break;
+        }
+
+        let typeflag = header[156];
+        if !matches!(typeflag, 0 | b'0') {
+            return Err(ContentArchiveError::UnsupportedEntryType);
+        }
+
+        let name = parse_tar_string(&header[0..100])?;
+        let prefix = parse_tar_string(&header[345..500])?;
+        let path = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if path.is_empty() {
+            return Err(ContentArchiveError::EmptyPath);
+        }
+        let path_len =
+            u32::try_from(path.len()).map_err(|_| ContentArchiveError::PathLengthOverflow)?;
+        if path_len > max_path_len {
+            return Err(ContentArchiveError::PathTooLong {
+                actual: path_len,
+                maximum: max_path_len,
+            });
+        }
+
+        let size = parse_tar_size(&header[124..136])?;
+        let data_start = offset
+            .checked_add(HEADER_LEN)
+            .ok_or(ContentArchiveError::HeaderOverflow)?;
+        let size_usize =
+            usize::try_from(size).map_err(|_| ContentArchiveError::PayloadSizeOverflow)?;
+        let data_end = data_start
+            .checked_add(size_usize)
+            .ok_or(ContentArchiveError::PayloadOverflow)?;
+        if data_end > tarball.len() {
+            return Err(ContentArchiveError::EntryOutOfBounds);
+        }
+
+        let payload_offset =
+            u64::try_from(data_start).map_err(|_| ContentArchiveError::PayloadSizeOverflow)?;
+        entries.push(ContentFileEntry {
+            path,
+            offset: payload_offset,
+            length: size,
+            file_hash: hash_bytes(&tarball[data_start..data_end]),
+        });
+        let entry_count =
+            u32::try_from(entries.len()).map_err(|_| ContentArchiveError::TooManyEntries)?;
+        if entry_count > max_files {
+            return Err(ContentArchiveError::TooManyEntries);
+        }
+
+        let blocks = size_usize
+            .checked_add(HEADER_LEN - 1)
+            .ok_or(ContentArchiveError::PaddingOverflow)?
+            / HEADER_LEN;
+        let padding = blocks
+            .checked_mul(HEADER_LEN)
+            .ok_or(ContentArchiveError::PaddingOverflow)?;
+        offset = data_start
+            .checked_add(padding)
+            .ok_or(ContentArchiveError::PaddingOverflow)?;
+    }
+
+    if entries.is_empty() {
+        return Err(ContentArchiveError::EmptyArchive);
+    }
+    let archive_len =
+        u64::try_from(tarball.len()).map_err(|_| ContentArchiveError::ArchiveTooLarge)?;
+    if archive_len > max_bundle_bytes {
+        return Err(ContentArchiveError::ArchiveTooLarge);
+    }
+    Ok(entries)
+}
+
+fn parse_tar_string(bytes: &[u8]) -> Result<String, ContentArchiveError> {
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
+    str::from_utf8(&bytes[..end])
+        .map_err(|_| ContentArchiveError::InvalidPathEncoding)
+        .map(str::trim)
+        .map(ToOwned::to_owned)
+}
+
+fn parse_tar_size(bytes: &[u8]) -> Result<u64, ContentArchiveError> {
+    let end = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_digit() && *byte != b' ')
+        .unwrap_or(bytes.len());
+    let size = str::from_utf8(&bytes[..end])
+        .map_err(|_| ContentArchiveError::InvalidSizeEncoding)?
+        .trim();
+    u64::from_str_radix(size, 8).map_err(|_| ContentArchiveError::InvalidSize)
+}
+
+fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
+    let hash = Hash::new(bytes);
+    let mut output = [0u8; 32];
+    output.copy_from_slice(hash.as_ref());
+    output
 }
 
 /// Cache policy applied when serving bundle files.
@@ -249,10 +448,78 @@ pub struct ContentDaReceipt {
     pub served_at_unix: u64,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tar_entry(path: &str, payload: &[u8]) -> Vec<u8> {
+        const HEADER_LEN: usize = 512;
+        let mut archive = vec![0u8; HEADER_LEN];
+        archive[..path.len()].copy_from_slice(path.as_bytes());
+        let size = format!("{:0>11o}\0", payload.len());
+        archive[124..124 + size.len()].copy_from_slice(size.as_bytes());
+        archive[156] = b'0';
+        archive.extend_from_slice(payload);
+        let padding = (HEADER_LEN - payload.len() % HEADER_LEN) % HEADER_LEN;
+        archive.resize(archive.len() + padding + HEADER_LEN * 2, 0);
+        archive
+    }
+
+    #[test]
+    fn parse_tar_index_preserves_canonical_offsets_and_hashes() {
+        let payload = b"hello content";
+        let archive = tar_entry("index.html", payload);
+        let archive_len = u64::try_from(archive.len()).expect("archive length fits in u64");
+        let entries = parse_tar_index(&archive, archive_len, 1, 100).expect("canonical archive");
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "index.html");
+        assert_eq!(entries[0].offset, 512);
+        assert_eq!(
+            entries[0].length,
+            u64::try_from(payload.len()).expect("payload length fits in u64")
+        );
+        assert_eq!(entries[0].file_hash, hash_bytes(payload));
+    }
+
+    #[test]
+    fn parse_tar_index_enforces_each_external_limit() {
+        let archive = tar_entry("index.html", b"payload");
+        let archive_len = u64::try_from(archive.len()).expect("archive length fits in u64");
+        assert_eq!(
+            parse_tar_index(&archive, archive_len - 1, 1, 100),
+            Err(ContentArchiveError::ArchiveTooLarge)
+        );
+        assert_eq!(
+            parse_tar_index(&archive, archive_len, 0, 100),
+            Err(ContentArchiveError::TooManyEntries)
+        );
+        assert_eq!(
+            parse_tar_index(&archive, archive_len, 1, 3),
+            Err(ContentArchiveError::PathTooLong {
+                actual: 10,
+                maximum: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn hash_index_is_order_sensitive_and_stable() {
+        let first = parse_tar_index(&tar_entry("a", b"one"), 2_048, 1, 100).expect("first index");
+        let second = parse_tar_index(&tar_entry("b", b"two"), 2_048, 1, 100).expect("second index");
+        let ordered = [first[0].clone(), second[0].clone()];
+        let reversed = [second[0].clone(), first[0].clone()];
+
+        assert_eq!(hash_index(&ordered), hash_index(&ordered));
+        assert_ne!(hash_index(&ordered), hash_index(&reversed));
+    }
+}
+
 /// Re-export commonly used content types.
 pub mod prelude {
     pub use super::{
-        ContentAuthMode, ContentBundleId, ContentBundleManifest, ContentBundleRecord,
-        ContentCachePolicy, ContentChunk, ContentDaReceipt, ContentFileEntry, ContentRange,
+        ContentArchiveError, ContentAuthMode, ContentBundleId, ContentBundleManifest,
+        ContentBundleRecord, ContentCachePolicy, ContentChunk, ContentDaReceipt, ContentFileEntry,
+        ContentRange, hash_index, parse_tar_index,
     };
 }

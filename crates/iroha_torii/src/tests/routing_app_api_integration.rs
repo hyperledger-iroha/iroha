@@ -1,10 +1,12 @@
 #[cfg(all(test, feature = "app_api"))]
 #[allow(clippy::await_holding_lock)]
 mod app_api_integration_tests {
-    use std::borrow::Cow;
-    use std::sync::{LazyLock, Mutex, MutexGuard};
-
-    use axum::{Router, routing::post};
+    use super::*;
+    use crate::tests_runtime_handlers::mk_app_state_for_tests;
+    use axum::{
+        Router,
+        routing::{get, post},
+    };
     use http_body_util::BodyExt as _;
     use iroha_core::{
         block::{BlockBuilder, ValidBlock},
@@ -15,24 +17,25 @@ mod app_api_integration_tests {
         sumeragi::network_topology::Topology,
     };
     use norito::json;
+    use std::borrow::Cow;
+    use std::sync::{LazyLock, Mutex, MutexGuard};
     use tower::ServiceExt;
-
-    use super::*;
-    use crate::tests_runtime_handlers::mk_app_state_for_tests;
-
     static APP_QUERY_LIMITS_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
+    const TEST_ACCOUNT: &str = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
+    const TEST_TX_QUERY_URI: &str =
+        "/v1/accounts/sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE/transactions/query";
+    const TEST_ACCOUNT_ASSETS_QUERY_URI: &str =
+        "/v1/accounts/sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE/assets/query";
+    const TEST_ASSET_HOLDERS_QUERY_URI: &str = "/v1/assets/rose%23centralbank/holders/query";
     fn app_query_limits_guard() -> MutexGuard<'static, ()> {
         APP_QUERY_LIMITS_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-
     struct AppQueryLimitsOverride {
         _guard: MutexGuard<'static, ()>,
         previous: AppQueryLimits,
     }
-
     impl AppQueryLimitsOverride {
         fn new(limits: AppQueryLimits) -> Self {
             let guard = app_query_limits_guard();
@@ -44,41 +47,36 @@ mod app_api_integration_tests {
             }
         }
     }
-
     impl Drop for AppQueryLimitsOverride {
         fn drop(&mut self) {
             set_app_query_limits(self.previous);
         }
     }
-
     fn obj(pairs: Vec<(&'static str, Value)>) -> Value {
         crate::json_object(pairs)
     }
-
     fn arr(values: Vec<Value>) -> Value {
         crate::json_array(values)
     }
-
     fn val<T: json::JsonSerialize + ?Sized>(value: &T) -> Value {
         crate::json_value(value)
     }
-
+    fn json_string(value: Value) -> String {
+        norito::json::to_string(&value).expect("serialize request body")
+    }
     fn checked_app_api_keypair(
         seed: u8,
         algorithm: iroha_crypto::Algorithm,
-        context: &'static str,
     ) -> iroha_crypto::KeyPair {
-        checked_routing_fixture_keypair(seed, algorithm, context)
+        checked_routing_fixture_keypair(seed, algorithm, "app API test fixture")
     }
-
-    fn checked_app_api_account_id(seed: u8, context: &'static str) -> AccountId {
+    fn checked_app_api_account_id(seed: u8) -> AccountId {
         AccountId::new(
-            checked_app_api_keypair(seed, iroha_crypto::Algorithm::Ed25519, context)
+            checked_app_api_keypair(seed, iroha_crypto::Algorithm::Ed25519)
                 .public_key()
                 .clone(),
         )
     }
-
     fn state_with_assets(
         domain_id: DomainId,
         authority: AccountId,
@@ -102,15 +100,192 @@ mod app_api_integration_tests {
             LiveQueryStore::start_test(),
         ))
     }
-
+    fn two_asset_account_fixture(account_seed: u8) -> (Arc<State>, AccountId, AssetDefinitionId) {
+        let account_id = checked_app_api_account_id(account_seed);
+        let domain_id = DomainId::try_new("wonderland", "universal").unwrap();
+        let rose_definition = AssetDefinitionId::new(domain_id.clone(), "rose".parse().unwrap());
+        let lily_definition = AssetDefinitionId::new(domain_id.clone(), "lily".parse().unwrap());
+        let assets = vec![
+            Asset::new(
+                AssetId::new(rose_definition.clone(), account_id.clone()),
+                Quantity::from(10_u32),
+            ),
+            Asset::new(
+                AssetId::new(lily_definition.clone(), account_id.clone()),
+                Quantity::from(7_u32),
+            ),
+        ];
+        let state = state_with_assets(
+            domain_id,
+            account_id.clone(),
+            vec![account_id.clone()],
+            vec![rose_definition.clone(), lily_definition],
+            assets,
+        );
+        (state, account_id, rose_definition)
+    }
+    fn empty_state() -> Arc<State> {
+        Arc::new(State::new_for_testing(
+            World::new(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        ))
+    }
+    fn account_transactions_query_router(state: Arc<State>, telemetry: MaybeTelemetry) -> Router {
+        Router::new().route(
+            "/v1/accounts/{account_id}/transactions/query",
+            post(move |axum::extract::Path(account_id): axum::extract::Path<String>,
+                       crate::utils::extractors::NoritoJson(env): crate::utils::extractors::NoritoJson<QueryEnvelope>| {
+                let state = Arc::clone(&state);
+                let telemetry = telemetry.clone();
+                async move {
+                    handle_v1_account_transactions(
+                        state,
+                        axum::extract::Path(account_id),
+                        crate::utils::extractors::NoritoJson(env),
+                        telemetry,
+                    )
+                    .await
+                }
+            }),
+        )
+    }
+    fn account_assets_query_router(state: Arc<State>, telemetry: MaybeTelemetry) -> Router {
+        Router::new().route(
+            "/v1/accounts/{account_id}/assets/query",
+            post(move |axum::extract::Path(account_id): axum::extract::Path<String>,
+                       crate::utils::extractors::NoritoJson(env): crate::utils::extractors::NoritoJson<QueryEnvelope>| {
+                let state = Arc::clone(&state);
+                let telemetry = telemetry.clone();
+                async move {
+                    handle_v1_account_assets_query(
+                        state,
+                        axum::extract::Path(account_id),
+                        crate::utils::extractors::NoritoJson(env),
+                        telemetry,
+                    )
+                    .await
+                }
+            }),
+        )
+    }
+    fn asset_holders_query_router(state: Arc<State>, telemetry: MaybeTelemetry) -> Router {
+        Router::new().route(
+            "/v1/assets/{definition_id}/holders/query",
+            post(move |axum::extract::Path(definition_id): axum::extract::Path<String>,
+                       crate::utils::extractors::NoritoJson(env): crate::utils::extractors::NoritoJson<QueryEnvelope>| {
+                let state = Arc::clone(&state);
+                let telemetry = telemetry.clone();
+                async move {
+                    handle_v1_asset_holders_query(
+                        state,
+                        axum::extract::Path(definition_id),
+                        crate::utils::extractors::NoritoJson(env),
+                        telemetry,
+                    )
+                    .await
+                }
+            }),
+        )
+    }
+    fn account_assets_get_router(state: Arc<State>, telemetry: MaybeTelemetry) -> Router {
+        Router::new().route(
+            "/v1/accounts/{account_id}/assets",
+            get(move |axum::extract::Path(account_id): axum::extract::Path<String>,
+                      crate::NoritoQuery(params): crate::NoritoQuery<AccountAssetsGetParams>| {
+                let state = Arc::clone(&state);
+                let telemetry = telemetry.clone();
+                async move {
+                    handle_v1_account_assets(
+                        state,
+                        axum::extract::Path(account_id),
+                        crate::NoritoQuery(params),
+                        telemetry,
+                    )
+                    .await
+                }
+            }),
+        )
+    }
+    fn asset_holders_get_router(state: Arc<State>, telemetry: MaybeTelemetry) -> Router {
+        Router::new().route(
+            "/v1/assets/{definition_id}/holders",
+            get(move |axum::extract::Path(definition_id): axum::extract::Path<String>,
+                      crate::NoritoQuery(params): crate::NoritoQuery<AssetHolderGetParams>| {
+                let state = Arc::clone(&state);
+                let telemetry = telemetry.clone();
+                async move {
+                    handle_v1_asset_holders(
+                        state,
+                        axum::extract::Path(definition_id),
+                        crate::NoritoQuery(params),
+                        telemetry,
+                    )
+                    .await
+                }
+            }),
+        )
+    }
+    fn json_post(uri: String, body: String) -> http::Request<axum::body::Body> {
+        http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap()
+    }
+    fn get_request(uri: String) -> http::Request<axum::body::Body> {
+        http::Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap()
+    }
+    async fn response_value(response: axum::response::Response) -> Value {
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        norito::json::from_slice(&bytes).unwrap()
+    }
+    fn assert_canonical_holder_items(parsed: &Value, alice_id: &AccountId, bob_id: &AccountId) {
+        let items = parsed["items"].as_array().cloned().unwrap();
+        assert_eq!(parsed["total"].as_u64(), Some(2));
+        assert_eq!(items.len(), 2);
+        let expected = [i105_literal(alice_id), i105_literal(bob_id)];
+        for literal in expected {
+            assert!(items.iter().any(|item| {
+                item.as_object()
+                    .and_then(|obj| obj.get("account_id"))
+                    .and_then(norito::json::Value::as_str)
+                    .map(|value| value == literal)
+                    .unwrap_or(false)
+            }));
+        }
+    }
+    fn assert_alias_aggregate_items(parsed: &Value) {
+        let items = parsed["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[0]["primary_alias_domain"].as_str(),
+            Some("hbl.paynet")
+        );
+        assert_eq!(items[0]["user_count"].as_u64(), Some(2));
+        assert_eq!(items[0]["pkr_total"].as_str(), Some("15"));
+        assert_eq!(
+            items[1]["primary_alias_domain"].as_str(),
+            Some("ubl.paynet")
+        );
+        assert_eq!(items[1]["user_count"].as_u64(), Some(1));
+        assert_eq!(items[1]["pkr_total"].as_str(), Some("5"));
+    }
+    async fn assert_unprocessable(app: Router, uri: String, body: String) {
+        let response = app.oneshot(json_post(uri, body)).await.unwrap();
+        assert_eq!(response.status(), http::StatusCode::UNPROCESSABLE_ENTITY);
+    }
     #[test]
     fn collect_projected_account_assets_reads_only_scoped_account_assets() {
         let _guard = app_query_limits_guard();
-
-        let alice_id =
-            checked_app_api_account_id(0x75, "derive projected account assets Alice fixture key");
-        let bob_id =
-            checked_app_api_account_id(0x76, "derive projected account assets Bob fixture key");
+        let alice_id = checked_app_api_account_id(0x75);
+        let bob_id = checked_app_api_account_id(0x76);
         let domain_id = DomainId::try_new("wonderland", "universal").unwrap();
         let rose_def = AssetDefinitionId::new(domain_id.clone(), "rose".parse().unwrap());
         let lily_def = AssetDefinitionId::new(domain_id.clone(), "lily".parse().unwrap());
@@ -137,7 +312,6 @@ mod app_api_integration_tests {
         );
         let world = state.world_view();
         let scoped_accounts = vec![alice_id.clone()];
-
         let projected = collect_projected_account_assets(
             state.as_ref(),
             &world,
@@ -146,17 +320,14 @@ mod app_api_integration_tests {
             Some(&rose_def),
             None,
         );
-
         assert_eq!(projected.len(), 1);
         assert_eq!(projected[0].account_id, alice_id.to_string());
         assert_eq!(projected[0].asset, rose_def.to_string());
         assert_eq!(projected[0].quantity, Quantity::from(10_u32));
     }
-
     #[test]
     fn accumulate_asset_holder_quantity_respects_scope_filter() {
-        let account_id =
-            checked_app_api_account_id(0x77, "derive asset holder quantity fixture account key");
+        let account_id = checked_app_api_account_id(0x77);
         let domain_id = DomainId::try_new("wonderland", "universal").unwrap();
         let asset_def = AssetDefinitionId::new(domain_id, "rose".parse().unwrap());
         let global_asset_id = AssetId::new(asset_def.clone(), account_id.clone());
@@ -167,36 +338,32 @@ mod app_api_integration_tests {
         );
         let scope_filter = AssetBalanceScope::Global;
         let mut map = BTreeMap::new();
-
         accumulate_asset_holder_quantity(
             &mut map,
             &global_asset_id,
             &Quantity::from(10_u32),
             Some(&scope_filter),
         )
-        .expect("global holder quantity accumulation");
+        .unwrap();
         accumulate_asset_holder_quantity(
             &mut map,
             &scoped_asset_id,
             &Quantity::from(99_u32),
             Some(&scope_filter),
         )
-        .expect("filtered holder quantity accumulation");
-
+        .unwrap();
         assert_eq!(map.len(), 1);
         assert_eq!(
             map.get(&(account_id, AssetBalanceScope::Global)),
             Some(&Quantity::from(10_u32))
         );
     }
-
     #[test]
     fn explorer_circulating_quantity_rejects_inconsistent_locked_supply() {
         use iroha_primitives::numeric::Quantity;
-
         assert_eq!(
             explorer_circulating_quantity(&Quantity::from(100_u32), &Quantity::from(40_u32))
-                .expect("locked supply is within total"),
+                .unwrap(),
             Quantity::from(60_u32)
         );
         assert!(
@@ -204,13 +371,10 @@ mod app_api_integration_tests {
                 .is_err()
         );
     }
-
     #[test]
     fn asset_holder_filter_account_candidates_extracts_safe_exact_constraints() {
-        let alice_id =
-            checked_app_api_account_id(0x78, "derive asset holder candidate Alice fixture key");
-        let bob_id =
-            checked_app_api_account_id(0x79, "derive asset holder candidate Bob fixture key");
+        let alice_id = checked_app_api_account_id(0x78);
+        let bob_id = checked_app_api_account_id(0x79);
         let expr = FilterExpr::And(vec![
             FilterExpr::In(
                 FieldPath("account_id".into()),
@@ -225,11 +389,9 @@ mod app_api_integration_tests {
             ),
             FilterExpr::Gt(FieldPath("quantity".into()), Value::from(1_u64)),
         ]);
-
         let candidates = asset_holder_filter_account_candidates(Some(&expr)).unwrap();
         assert_eq!(candidates.len(), 1);
         assert!(candidates.contains(&alice_id));
-
         let unsafe_or = FilterExpr::Or(vec![
             FilterExpr::Eq(
                 FieldPath("account_id".into()),
@@ -239,33 +401,12 @@ mod app_api_integration_tests {
         ]);
         assert!(asset_holder_filter_account_candidates(Some(&unsafe_or)).is_none());
     }
-
     #[tokio::test]
     async fn tx_query_empty_ok() {
         let _guard = app_query_limits_guard();
-        let state = Arc::new(iroha_core::state::State::new_for_testing(
-            World::new(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
-
-        let app = Router::new().route(
-            "/v1/accounts/{account_id}/transactions/query",
-            post({
-                let state = state.clone();
-                move |axum::extract::Path(account_id): axum::extract::Path<String>,
-                      crate::utils::extractors::NoritoJson(env): crate::utils::extractors::NoritoJson<QueryEnvelope>| async move {
-                    handle_v1_account_transactions(
-                        state,
-                        axum::extract::Path(account_id),
-                        crate::utils::extractors::NoritoJson(env),
-                        crate::routing::MaybeTelemetry::for_tests(),
-                    )
-                    .await
-                }
-            }),
-        );
-
+        let state = empty_state();
+        let app =
+            account_transactions_query_router(Arc::clone(&state), MaybeTelemetry::for_tests());
         let req_body = json_string(crate::json_object(vec![
             json_entry("filter", Value::Null),
             json_entry(
@@ -273,23 +414,12 @@ mod app_api_integration_tests {
                 crate::json_object(vec![json_entry("limit", 10u64)]),
             ),
         ]));
-        let req = http::Request::builder()
-            .method("POST")
-            .uri("/v1/accounts/sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE/transactions/query")
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(req_body))
-            .unwrap();
-
+        let req = json_post(TEST_TX_QUERY_URI.to_owned(), req_body);
         let resp = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let s = String::from_utf8(bytes.to_vec()).unwrap();
-        let json: norito::json::Value = norito::json::from_str(&s).unwrap();
+        let json = response_value(resp).await;
         assert_eq!(json["total"].as_u64(), Some(0));
         assert!(json["items"].as_array().unwrap().is_empty());
     }
-
     #[tokio::test]
     async fn tx_query_sorted_total_counts_matches() {
         let _guard = app_query_limits_guard();
@@ -300,19 +430,9 @@ mod app_api_integration_tests {
             kura.clone(),
             query,
         ));
-
-        // Build three transactions with distinct timestamps
         let chain_id: ChainId = "00000000-0000-0000-0000-000000000000".parse().unwrap();
-        let kp_a = checked_app_api_keypair(
-            0x7A,
-            iroha_crypto::Algorithm::Ed25519,
-            "derive sorted transaction count account A fixture key",
-        );
-        let kp_b = checked_app_api_keypair(
-            0x7B,
-            iroha_crypto::Algorithm::Ed25519,
-            "derive sorted transaction count account B fixture key",
-        );
+        let kp_a = checked_app_api_keypair(0x7A, iroha_crypto::Algorithm::Ed25519);
+        let kp_b = checked_app_api_keypair(0x7B, iroha_crypto::Algorithm::Ed25519);
         let acc_a = AccountId::new(kp_a.public_key().clone());
         let acc_b = AccountId::new(kp_b.public_key().clone());
         let account_literal = acc_b.to_string();
@@ -351,13 +471,7 @@ mod app_api_integration_tests {
             .with_instructions::<InstructionBox>([])
             .sign(kp_b.private_key());
         let tx3 = AcceptedTransaction::new_unchecked(Cow::Owned(tx3));
-
-        // Commit
-        let leader = checked_app_api_keypair(
-            0x7C,
-            iroha_crypto::Algorithm::BlsNormal,
-            "derive sorted transaction count block leader fixture key",
-        );
+        let leader = checked_app_api_keypair(0x7C, iroha_crypto::Algorithm::BlsNormal);
         let _topo = Topology::new(vec![PeerId::new(leader.public_key().clone())]);
         let unverified = BlockBuilder::new(vec![tx1, tx2, tx3])
             .chain(0, state.view().latest_block().as_deref())
@@ -369,13 +483,7 @@ mod app_api_integration_tests {
             .unpack(|_| {});
         let committed = valid.clone().commit_unchecked().unpack(|_| {});
         crate::test_utils::finalize_committed_block(&state, st_block, committed);
-
-        // Sorted by timestamp, request middle page (offset=1, limit=1)
         let env = crate::filter::QueryEnvelope {
-            query: None,
-            filter: None,
-            select: None,
-            aggregate: None,
             sort: vec![crate::filter::SortKey {
                 key: crate::filter::FieldPath("timestamp_ms".into()),
                 order: crate::filter::Order::Asc,
@@ -384,8 +492,8 @@ mod app_api_integration_tests {
                 limit: Some(1),
                 offset: 1,
             },
-            fetch_size: None,
             count_mode: Some("exact".to_owned()),
+            ..Default::default()
         };
         let resp = handle_v1_account_transactions(
             state.clone(),
@@ -394,43 +502,19 @@ mod app_api_integration_tests {
             crate::routing::MaybeTelemetry::for_tests(),
         )
         .await
-        .expect("handler ok")
+        .unwrap()
         .into_response();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let s = String::from_utf8(bytes.to_vec()).unwrap();
-        let json: norito::json::Value = norito::json::from_str(&s).unwrap();
+        let json = response_value(resp).await;
         assert_eq!(json["total"].as_u64(), Some(2));
         assert_eq!(json["items"].as_array().unwrap().len(), 1);
         assert_eq!(json["items"][0]["timestamp_ms"].as_u64(), Some(3000));
     }
-
     #[tokio::test]
     async fn tx_query_rejects_invalid_authority_value() {
         let _guard = app_query_limits_guard();
-        let state = Arc::new(iroha_core::state::State::new_for_testing(
-            World::new(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
-
-        let app = Router::new().route(
-            "/v1/accounts/{account_id}/transactions/query",
-            post({
-                let state = state.clone();
-                move |axum::extract::Path(account_id): axum::extract::Path<String>,
-                      crate::utils::extractors::NoritoJson(env): crate::utils::extractors::NoritoJson<QueryEnvelope>| async move {
-                    handle_v1_account_transactions(
-                        state,
-                        axum::extract::Path(account_id),
-                        crate::utils::extractors::NoritoJson(env),
-                        crate::routing::MaybeTelemetry::for_tests(),
-                    )
-                    .await
-                }
-            }),
-        );
-
+        let state = empty_state();
+        let app =
+            account_transactions_query_router(Arc::clone(&state), MaybeTelemetry::for_tests());
         let body = json_string(obj(vec![
             (
                 "filter",
@@ -444,43 +528,14 @@ mod app_api_integration_tests {
             ),
             ("pagination", obj(vec![("limit", val(&10u64))])),
         ]));
-        let req = http::Request::builder()
-            .method("POST")
-            .uri("/v1/accounts/sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE/transactions/query")
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(body))
-            .unwrap();
-
-        let resp = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_unprocessable(app, TEST_TX_QUERY_URI.to_owned(), body).await;
     }
-
     #[tokio::test]
     async fn tx_query_rejects_invalid_entrypoint_hash_value() {
         let _guard = app_query_limits_guard();
-        let state = Arc::new(iroha_core::state::State::new_for_testing(
-            World::new(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
-        let app = Router::new().route(
-            "/v1/accounts/{account_id}/transactions/query",
-            post({
-                let state = state.clone();
-                move |axum::extract::Path(account_id): axum::extract::Path<String>,
-                      crate::utils::extractors::NoritoJson(env): crate::utils::extractors::NoritoJson<QueryEnvelope>| async move {
-                    handle_v1_account_transactions(
-                        state,
-                        axum::extract::Path(account_id),
-                        crate::utils::extractors::NoritoJson(env),
-                        crate::routing::MaybeTelemetry::for_tests(),
-                    )
-                    .await
-                }
-            }),
-        );
-
-        // Not-hex
+        let state = empty_state();
+        let app =
+            account_transactions_query_router(Arc::clone(&state), MaybeTelemetry::for_tests());
         let body = json_string(obj(vec![(
             "filter",
             obj(vec![
@@ -488,16 +543,7 @@ mod app_api_integration_tests {
                 ("args", arr(vec![val("entrypoint_hash"), val("not-a-hex")])),
             ]),
         )]));
-        let req = http::Request::builder()
-            .method("POST")
-            .uri("/v1/accounts/sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE/transactions/query")
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(body))
-            .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), http::StatusCode::UNPROCESSABLE_ENTITY);
-
-        // Wrong length
+        assert_unprocessable(app.clone(), TEST_TX_QUERY_URI.to_owned(), body).await;
         let body2 = json_string(obj(vec![(
             "filter",
             obj(vec![
@@ -505,42 +551,14 @@ mod app_api_integration_tests {
                 ("args", arr(vec![val("entrypoint_hash"), val("abcd")])),
             ]),
         )]));
-        let req2 = http::Request::builder()
-            .method("POST")
-            .uri("/v1/accounts/sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE/transactions/query")
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(body2))
-            .unwrap();
-        let resp2 = app.clone().oneshot(req2).await.unwrap();
-        assert_eq!(resp2.status(), http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_unprocessable(app.clone(), TEST_TX_QUERY_URI.to_owned(), body2).await;
     }
-
     #[tokio::test]
     async fn tx_query_rejects_excessive_set_size_and_depth() {
         let _guard = app_query_limits_guard();
-        let state = Arc::new(iroha_core::state::State::new_for_testing(
-            World::new(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
-        let app = Router::new().route(
-            "/v1/accounts/{account_id}/transactions/query",
-            post({
-                let state = state.clone();
-                move |axum::extract::Path(account_id): axum::extract::Path<String>,
-                      crate::utils::extractors::NoritoJson(env): crate::utils::extractors::NoritoJson<QueryEnvelope>| async move {
-                    handle_v1_account_transactions(
-                        state,
-                        axum::extract::Path(account_id),
-                        crate::utils::extractors::NoritoJson(env),
-                        crate::routing::MaybeTelemetry::for_tests(),
-                    )
-                    .await
-                }
-            }),
-        );
-
-        // Build a large IN set (> 256)
+        let state = empty_state();
+        let app =
+            account_transactions_query_router(Arc::clone(&state), MaybeTelemetry::for_tests());
         let mut set = Vec::new();
         for _ in 0..300 {
             set.push(norito::json::Value::String(
@@ -554,16 +572,7 @@ mod app_api_integration_tests {
                 ("args", arr(vec![val("authority"), arr(set)])),
             ]),
         )]));
-        let req = http::Request::builder()
-            .method("POST")
-            .uri("/v1/accounts/sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE/transactions/query")
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(body))
-            .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), http::StatusCode::UNPROCESSABLE_ENTITY);
-
-        // Excessive nesting depth (> 10)
+        assert_unprocessable(app.clone(), TEST_TX_QUERY_URI.to_owned(), body).await;
         fn nest(mut inner: Value, depth: usize) -> Value {
             for _ in 0..depth {
                 inner = obj(vec![("op", val("not")), ("args", arr(vec![inner]))]);
@@ -573,43 +582,14 @@ mod app_api_integration_tests {
         let base = obj(vec![("op", val("exists")), ("args", val("authority"))]);
         let deep = nest(base, 12);
         let body2 = json_string(obj(vec![("filter", deep)]));
-        let req2 = http::Request::builder()
-            .method("POST")
-            .uri("/v1/accounts/sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE/transactions/query")
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(body2))
-            .unwrap();
-        let resp2 = app.clone().oneshot(req2).await.unwrap();
-        assert_eq!(resp2.status(), http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_unprocessable(app.clone(), TEST_TX_QUERY_URI.to_owned(), body2).await;
     }
-
     #[tokio::test]
     async fn tx_query_rejects_invalid_operator_for_authority() {
         let _guard = app_query_limits_guard();
-        let state = Arc::new(iroha_core::state::State::new_for_testing(
-            World::new(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
-
-        let app = Router::new().route(
-            "/v1/accounts/{account_id}/transactions/query",
-            post({
-                let state = state.clone();
-                move |axum::extract::Path(account_id): axum::extract::Path<String>,
-                      crate::utils::extractors::NoritoJson(env): crate::utils::extractors::NoritoJson<QueryEnvelope>| async move {
-                    handle_v1_account_transactions(
-                        state,
-                        axum::extract::Path(account_id),
-                        crate::utils::extractors::NoritoJson(env),
-                        crate::routing::MaybeTelemetry::for_tests(),
-                    )
-                    .await
-                }
-            }),
-        );
-
-        // Attempt to use a numeric comparison on a string field: authority < 1
+        let state = empty_state();
+        let app =
+            account_transactions_query_router(Arc::clone(&state), MaybeTelemetry::for_tests());
         let body = json_string(obj(vec![(
             "filter",
             obj(vec![
@@ -617,44 +597,13 @@ mod app_api_integration_tests {
                 ("args", arr(vec![val("authority"), val(&1u64)])),
             ]),
         )]));
-        let req = http::Request::builder()
-            .method("POST")
-            .uri("/v1/accounts/sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE/transactions/query")
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(body))
-            .unwrap();
-
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_unprocessable(app, TEST_TX_QUERY_URI.to_owned(), body).await;
     }
-
     #[tokio::test]
     async fn account_assets_query_rejects_invalid_operator_for_quantity() {
         let _guard = app_query_limits_guard();
-        let state = Arc::new(iroha_core::state::State::new_for_testing(
-            World::new(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
-
-        let app = Router::new().route(
-            "/v1/accounts/{account_id}/assets/query",
-            post({
-                let state = state.clone();
-                move |axum::extract::Path(account_id): axum::extract::Path<String>,
-                      crate::utils::extractors::NoritoJson(env): crate::utils::extractors::NoritoJson<QueryEnvelope>| async move {
-                    handle_v1_account_assets_query(
-                        state,
-                        axum::extract::Path(account_id),
-                        crate::utils::extractors::NoritoJson(env),
-                        crate::routing::MaybeTelemetry::disabled(),
-                    )
-                    .await
-                }
-            }),
-        );
-
-        // Attempt to compare quantity using a string
+        let state = empty_state();
+        let app = account_assets_query_router(Arc::clone(&state), MaybeTelemetry::disabled());
         let body = json_string(obj(vec![(
             "filter",
             obj(vec![
@@ -662,45 +611,14 @@ mod app_api_integration_tests {
                 ("args", arr(vec![val("quantity"), val("x")])),
             ]),
         )]));
-        // For invalid filter tests, the specific account id is irrelevant
-        let req = http::Request::builder()
-            .method("POST")
-            .uri("/v1/accounts/sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE/assets/query")
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(body))
-            .unwrap();
-
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_unprocessable(app, TEST_ACCOUNT_ASSETS_QUERY_URI.to_owned(), body).await;
     }
-
     #[tokio::test]
     async fn asset_holders_query_rejects_invalid_operator_for_account_id() {
         let _guard = app_query_limits_guard();
         let (state, _, _) = build_asset_holder_fixture_state();
-
         let telemetry = MaybeTelemetry::disabled();
-        let app = Router::new().route(
-            "/v1/assets/{definition_id}/holders/query",
-            post({
-                let state = state.clone();
-                let telemetry = telemetry.clone();
-                move |axum::extract::Path(def_id): axum::extract::Path<String>,
-                      crate::utils::extractors::NoritoJson(env): crate::utils::extractors::NoritoJson<QueryEnvelope>| async move {
-                    let telemetry = telemetry.clone();
-                    let state = state.clone();
-                    handle_v1_asset_holders_query(
-                        state,
-                        axum::extract::Path(def_id),
-                        crate::utils::extractors::NoritoJson(env),
-                        telemetry,
-                    )
-                    .await
-                }
-            }),
-        );
-
-        // Attempt to compare account_id numerically
+        let app = asset_holders_query_router(Arc::clone(&state), telemetry);
         let body = json_string(obj(vec![(
             "filter",
             obj(vec![
@@ -708,129 +626,28 @@ mod app_api_integration_tests {
                 ("args", arr(vec![val("account_id"), val(&1u64)])),
             ]),
         )]));
-        let req = http::Request::builder()
-            .method("POST")
-            .uri("/v1/assets/rose%23centralbank/holders/query")
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(body))
-            .unwrap();
-
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_unprocessable(app, TEST_ASSET_HOLDERS_QUERY_URI.to_owned(), body).await;
     }
-
     #[tokio::test]
     async fn account_assets_query_pagination_preserves_total() {
         let _guard = app_query_limits_guard();
-        let alice_id = checked_app_api_account_id(
-            0x7D,
-            "derive account assets query pagination fixture account key",
-        );
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let rose_def = AssetDefinitionId::new(domain_id.clone(), "rose".parse().unwrap());
-        let lily_def = AssetDefinitionId::new(domain_id.clone(), "lily".parse().unwrap());
-        let assets = vec![
-            Asset::new(
-                AssetId::new(rose_def.clone(), alice_id.clone()),
-                Quantity::from(10_u32),
-            ),
-            Asset::new(
-                AssetId::new(lily_def.clone(), alice_id.clone()),
-                Quantity::from(7_u32),
-            ),
-        ];
-        let state = state_with_assets(
-            domain_id,
-            alice_id.clone(),
-            vec![alice_id.clone()],
-            vec![rose_def, lily_def],
-            assets,
-        );
-
-        // Route under test
-        let app = Router::new().route(
-            "/v1/accounts/{account_id}/assets/query",
-            post({
-                let state = state.clone();
-                move |axum::extract::Path(account_id): axum::extract::Path<String>,
-                      crate::utils::extractors::NoritoJson(env): crate::utils::extractors::NoritoJson<QueryEnvelope>| async move {
-                    handle_v1_account_assets_query(
-                        state,
-                        axum::extract::Path(account_id),
-                        crate::utils::extractors::NoritoJson(env),
-                        crate::routing::MaybeTelemetry::disabled(),
-                    )
-                    .await
-                }
-            }),
-        );
-
-        // Ask for only 1 item, expect total to be 2
+        let (state, alice_id, _) = two_asset_account_fixture(0x7D);
+        let app = account_assets_query_router(Arc::clone(&state), MaybeTelemetry::disabled());
         let body = json_string(obj(vec![
             ("filter", Value::Null),
             ("pagination", obj(vec![("limit", val(&1u64))])),
         ]));
-        let req = http::Request::builder()
-            .method("POST")
-            .uri(&format!("/v1/accounts/{}/assets/query", alice_id))
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(body))
-            .unwrap();
-
+        let req = json_post(format!("/v1/accounts/{}/assets/query", alice_id), body);
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let s = String::from_utf8(bytes.to_vec()).unwrap();
-        let json: norito::json::Value = norito::json::from_str(&s).unwrap();
+        let json = response_value(resp).await;
         assert_eq!(json["total"].as_u64(), Some(2));
         assert_eq!(json["items"].as_array().unwrap().len(), 1);
     }
-
     #[tokio::test]
     async fn account_assets_query_sort_by_quantity_desc() {
         let _guard = app_query_limits_guard();
-        let alice_id = checked_app_api_account_id(
-            0x7E,
-            "derive account assets query sort fixture account key",
-        );
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let rose_def = AssetDefinitionId::new(domain_id.clone(), "rose".parse().unwrap());
-        let lily_def = AssetDefinitionId::new(domain_id.clone(), "lily".parse().unwrap());
-        let assets = vec![
-            Asset::new(
-                AssetId::new(rose_def.clone(), alice_id.clone()),
-                Quantity::from(10_u32),
-            ),
-            Asset::new(
-                AssetId::new(lily_def.clone(), alice_id.clone()),
-                Quantity::from(7_u32),
-            ),
-        ];
-        let state = state_with_assets(
-            domain_id,
-            alice_id.clone(),
-            vec![alice_id.clone()],
-            vec![rose_def, lily_def],
-            assets,
-        );
-
-        let app = Router::new().route(
-            "/v1/accounts/{account_id}/assets/query",
-            post({
-                let state = state.clone();
-                move |axum::extract::Path(account_id): axum::extract::Path<String>,
-                      crate::utils::extractors::NoritoJson(env): crate::utils::extractors::NoritoJson<QueryEnvelope>| async move {
-                    handle_v1_account_assets_query(
-                        state,
-                        axum::extract::Path(account_id),
-                        crate::utils::extractors::NoritoJson(env),
-                        crate::routing::MaybeTelemetry::disabled(),
-                    )
-                    .await
-                }
-            }),
-        );
-
+        let (state, alice_id, _) = two_asset_account_fixture(0x7E);
+        let app = account_assets_query_router(Arc::clone(&state), MaybeTelemetry::disabled());
         let body = json_string(obj(vec![
             ("filter", Value::Null),
             (
@@ -841,18 +658,9 @@ mod app_api_integration_tests {
                 ])]),
             ),
         ]));
-        let req = http::Request::builder()
-            .method("POST")
-            .uri(format!("/v1/accounts/{}/assets/query", alice_id))
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(body))
-            .unwrap();
-
+        let req = json_post(format!("/v1/accounts/{}/assets/query", alice_id), body);
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let s = String::from_utf8(bytes.to_vec()).unwrap();
-        let json: norito::json::Value = norito::json::from_str(&s).unwrap();
+        let json = response_value(resp).await;
         let items = json["items"].as_array().unwrap();
         assert_eq!(items.len(), 2);
         let first_qty = items[0]["quantity"].as_str().unwrap();
@@ -860,53 +668,23 @@ mod app_api_integration_tests {
         assert_eq!(first_qty, "10");
         assert_eq!(second_qty, "7");
     }
-
     #[tokio::test]
     async fn account_assets_query_rejects_limit_above_max_config() {
         let _limits = AppQueryLimitsOverride::new(AppQueryLimits::new(1, 3, 10, 1));
-        let state = Arc::new(iroha_core::state::State::new_for_testing(
-            World::new(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
-
-        let app = Router::new().route(
-            "/v1/accounts/{account_id}/assets/query",
-            post({
-                let state = state.clone();
-                move |axum::extract::Path(account_id): axum::extract::Path<String>,
-                      crate::utils::extractors::NoritoJson(env): crate::utils::extractors::NoritoJson<QueryEnvelope>| async move {
-                    handle_v1_account_assets_query(
-                        state,
-                        axum::extract::Path(account_id),
-                        crate::utils::extractors::NoritoJson(env),
-                        crate::routing::MaybeTelemetry::for_tests(),
-                    )
-                    .await
-                }
-            }),
-        );
-
+        let state = empty_state();
+        let app = account_assets_query_router(Arc::clone(&state), MaybeTelemetry::for_tests());
         let body = json_string(obj(vec![
             ("filter", Value::Null),
             ("pagination", obj(vec![("limit", val(&10u64))])),
         ]));
-        let req = http::Request::builder()
-            .method("POST")
-            .uri("/v1/accounts/sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE/assets/query")
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(body))
-            .unwrap();
-
+        let req = json_post(TEST_ACCOUNT_ASSETS_QUERY_URI.to_owned(), body);
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
     }
-
     #[tokio::test]
     async fn domains_query_respects_desc_sort() {
         let _guard = app_query_limits_guard();
-        let alice_id =
-            checked_app_api_account_id(0x7F, "derive domains query fixture authority key");
+        let alice_id = checked_app_api_account_id(0x7F);
         let alpha: DomainId = DomainId::try_new("alpha", "universal").unwrap();
         let omega: DomainId = DomainId::try_new("omega", "universal").unwrap();
         let gamma: DomainId = DomainId::try_new("gamma", "universal").unwrap();
@@ -924,7 +702,6 @@ mod app_api_integration_tests {
             Kura::blank_kura_for_testing(),
             LiveQueryStore::start_test(),
         ));
-
         let app = Router::new().route(
             "/v1/domains/query",
             post({
@@ -935,7 +712,6 @@ mod app_api_integration_tests {
                 }
             }),
         );
-
         let body = json_string(obj(vec![
             ("filter", Value::Null),
             (
@@ -943,107 +719,39 @@ mod app_api_integration_tests {
                 arr(vec![obj(vec![("key", val("id")), ("order", val("desc"))])]),
             ),
         ]));
-        let req = http::Request::builder()
-            .method("POST")
-            .uri("/v1/domains/query")
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(body))
-            .unwrap();
-
+        let req = json_post("/v1/domains/query".to_owned(), body);
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let s = String::from_utf8(bytes.to_vec()).unwrap();
-        let json: norito::json::Value = norito::json::from_str(&s).unwrap();
+        let json = response_value(resp).await;
         let items = json["items"].as_array().unwrap();
-        assert!(
-            items.len() >= 3,
-            "expected at least three domains in response"
-        );
+        assert!(items.len() >= 3);
         let ids: Vec<_> = items
             .iter()
             .map(|item| item["id"].as_str().unwrap().to_string())
             .collect();
-        assert!(
-            ids.windows(2).all(|w| w[0] >= w[1]),
-            "domain ids are not sorted descending: {ids:?}"
-        );
+        assert!(ids.windows(2).all(|w| w[0] >= w[1]));
     }
-
     #[tokio::test]
     async fn asset_holders_query_pagination_preserves_total() {
         let _guard = app_query_limits_guard();
         let (state, _, _) = build_asset_holder_fixture_state();
-
-        // Route under test
         let telemetry = MaybeTelemetry::disabled();
-        let app = Router::new().route(
-            "/v1/assets/{definition_id}/holders/query",
-            post({
-                let state = state.clone();
-                let telemetry = telemetry.clone();
-                move |axum::extract::Path(def_id): axum::extract::Path<String>,
-                      crate::utils::extractors::NoritoJson(env): crate::utils::extractors::NoritoJson<QueryEnvelope>| async move {
-                    let telemetry = telemetry.clone();
-                    let state = state.clone();
-                    handle_v1_asset_holders_query(
-                        state,
-                        axum::extract::Path(def_id),
-                        crate::utils::extractors::NoritoJson(env),
-                        telemetry,
-                    )
-                    .await
-                }
-            }),
-        );
-
-        // Ask for only 1 item, expect total to be 2
+        let app = asset_holders_query_router(Arc::clone(&state), telemetry);
         let body = json_string(obj(vec![
             ("filter", Value::Null),
             ("pagination", obj(vec![("limit", val(&1u64))])),
         ]));
-        let req = http::Request::builder()
-            .method("POST")
-            .uri("/v1/assets/rose%23centralbank/holders/query")
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(body))
-            .unwrap();
-
+        let req = json_post(TEST_ASSET_HOLDERS_QUERY_URI.to_owned(), body);
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let s = String::from_utf8(bytes.to_vec()).unwrap();
-        let json: norito::json::Value = norito::json::from_str(&s).unwrap();
+        let json = response_value(resp).await;
         assert_eq!(json["total"].as_u64(), Some(2));
         assert_eq!(json["items"].as_array().unwrap().len(), 1);
     }
-
     #[tokio::test]
     async fn asset_holders_query_sort_by_quantity_desc() {
         let _guard = app_query_limits_guard();
         let (state, _, _) = build_asset_holder_fixture_state();
-
         let telemetry = MaybeTelemetry::disabled();
-        let app = Router::new().route(
-            "/v1/assets/{definition_id}/holders/query",
-            post({
-                let state = state.clone();
-                let telemetry = telemetry.clone();
-                move |axum::extract::Path(def_id): axum::extract::Path<String>,
-                      crate::utils::extractors::NoritoJson(env): crate::utils::extractors::NoritoJson<QueryEnvelope>| async move {
-                    let telemetry = telemetry.clone();
-                    let state = state.clone();
-                    handle_v1_asset_holders_query(
-                        state,
-                        axum::extract::Path(def_id),
-                        crate::utils::extractors::NoritoJson(env),
-                        telemetry,
-                    )
-                    .await
-                }
-            }),
-        );
-
+        let app = asset_holders_query_router(Arc::clone(&state), telemetry);
         let body = json_string(obj(vec![
             ("filter", Value::Null),
             (
@@ -1054,18 +762,9 @@ mod app_api_integration_tests {
                 ])]),
             ),
         ]));
-        let req = http::Request::builder()
-            .method("POST")
-            .uri("/v1/assets/rose%23centralbank/holders/query")
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(body))
-            .unwrap();
-
+        let req = json_post(TEST_ASSET_HOLDERS_QUERY_URI.to_owned(), body);
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let s = String::from_utf8(bytes.to_vec()).unwrap();
-        let json: norito::json::Value = norito::json::from_str(&s).unwrap();
+        let json = response_value(resp).await;
         let items = json["items"].as_array().unwrap();
         assert_eq!(items.len(), 2);
         let first_qty = items[0]["quantity"].as_str().unwrap();
@@ -1073,33 +772,12 @@ mod app_api_integration_tests {
         assert_eq!(first_qty, "20");
         assert_eq!(second_qty, "10");
     }
-
     #[tokio::test]
     async fn asset_holders_query_filters_by_account_id() {
         let _guard = app_query_limits_guard();
         let (state, alice_id, _bob_id) = build_asset_holder_fixture_state();
-
         let telemetry = MaybeTelemetry::disabled();
-        let app = Router::new().route(
-            "/v1/assets/{definition_id}/holders/query",
-            post({
-                let state = state.clone();
-                let telemetry = telemetry.clone();
-                move |axum::extract::Path(def_id): axum::extract::Path<String>,
-                      crate::utils::extractors::NoritoJson(env): crate::utils::extractors::NoritoJson<QueryEnvelope>| async move {
-                    let telemetry = telemetry.clone();
-                    let state = state.clone();
-                    handle_v1_asset_holders_query(
-                        state,
-                        axum::extract::Path(def_id),
-                        crate::utils::extractors::NoritoJson(env),
-                        telemetry,
-                    )
-                    .await
-                }
-            }),
-        );
-
+        let app = asset_holders_query_router(Arc::clone(&state), telemetry);
         let body = json_string(obj(vec![(
             "filter",
             obj(vec![
@@ -1110,145 +788,40 @@ mod app_api_integration_tests {
                 ),
             ]),
         )]));
-        let req = http::Request::builder()
-            .method("POST")
-            .uri("/v1/assets/rose%23centralbank/holders/query")
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(body))
-            .unwrap();
-
+        let req = json_post(TEST_ASSET_HOLDERS_QUERY_URI.to_owned(), body);
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let s = String::from_utf8(bytes.to_vec()).unwrap();
-        let json: norito::json::Value = norito::json::from_str(&s).unwrap();
+        let json = response_value(resp).await;
         let items = json["items"].as_array().unwrap();
         assert_eq!(items.len(), 1);
         let account_id = items[0]["account_id"].as_str().unwrap();
         assert_eq!(account_id, alice_id.to_string());
     }
-
     #[tokio::test]
     async fn account_assets_get_pagination_preserves_total() {
         let _guard = app_query_limits_guard();
-        let alice_id = checked_app_api_account_id(
-            0x80,
-            "derive account assets GET pagination fixture account key",
-        );
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let rose_def = AssetDefinitionId::new(domain_id.clone(), "rose".parse().unwrap());
-        let lily_def = AssetDefinitionId::new(domain_id.clone(), "lily".parse().unwrap());
-        let assets = vec![
-            Asset::new(
-                AssetId::new(rose_def.clone(), alice_id.clone()),
-                Quantity::from(10_u32),
-            ),
-            Asset::new(
-                AssetId::new(lily_def.clone(), alice_id.clone()),
-                Quantity::from(7_u32),
-            ),
-        ];
-        let state = state_with_assets(
-            domain_id,
-            alice_id.clone(),
-            vec![alice_id.clone()],
-            vec![rose_def, lily_def],
-            assets,
-        );
-
+        let (state, alice_id, _) = two_asset_account_fixture(0x80);
         use axum::routing::get;
-        let app = Router::new().route(
-            "/v1/accounts/{account_id}/assets",
-            get({
-                let state = state.clone();
-                move |axum::extract::Path(account_id): axum::extract::Path<String>,
-                          crate::NoritoQuery(p): crate::NoritoQuery<AccountAssetsGetParams>| async move {
-                        handle_v1_account_assets(
-                            state,
-                            axum::extract::Path(account_id),
-                            crate::NoritoQuery(p),
-                            crate::routing::MaybeTelemetry::disabled(),
-                        )
-                        .await
-                    }
-            }),
-        );
-
-        // Preserve the account literal textual representation (I105 by default)
-        let req = http::Request::builder()
-            .method("GET")
-            .uri(format!("/v1/accounts/{}/assets?limit=1", alice_id))
-            .body(axum::body::Body::empty())
-            .unwrap();
+        let app = account_assets_get_router(Arc::clone(&state), MaybeTelemetry::disabled());
+        let req = get_request(format!("/v1/accounts/{}/assets?limit=1", alice_id));
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let s = String::from_utf8(bytes.to_vec()).unwrap();
-        let json: norito::json::Value = norito::json::from_str(&s).unwrap();
+        let json = response_value(resp).await;
         assert_eq!(json["total"].as_u64(), Some(2));
         assert_eq!(json["items"].as_array().unwrap().len(), 1);
     }
-
     #[tokio::test]
     async fn account_assets_get_filters_by_asset_and_scope() {
         let _guard = app_query_limits_guard();
-        let alice_id = checked_app_api_account_id(
-            0x81,
-            "derive account assets GET filter fixture account key",
-        );
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let rose_def = AssetDefinitionId::new(domain_id.clone(), "rose".parse().unwrap());
-        let lily_def = AssetDefinitionId::new(domain_id.clone(), "lily".parse().unwrap());
-        let assets = vec![
-            Asset::new(
-                AssetId::new(rose_def.clone(), alice_id.clone()),
-                Quantity::from(10_u32),
-            ),
-            Asset::new(
-                AssetId::new(lily_def.clone(), alice_id.clone()),
-                Quantity::from(7_u32),
-            ),
-        ];
-        let state = state_with_assets(
-            domain_id,
-            alice_id.clone(),
-            vec![alice_id.clone()],
-            vec![rose_def.clone(), lily_def],
-            assets,
-        );
-
+        let (state, alice_id, rose_def) = two_asset_account_fixture(0x81);
         use axum::routing::get;
-        let app = Router::new().route(
-            "/v1/accounts/{account_id}/assets",
-            get({
-                let state = state.clone();
-                move |axum::extract::Path(account_id): axum::extract::Path<String>,
-                      crate::NoritoQuery(p): crate::NoritoQuery<AccountAssetsGetParams>| async move {
-                    handle_v1_account_assets(
-                        state,
-                        axum::extract::Path(account_id),
-                        crate::NoritoQuery(p),
-                        crate::routing::MaybeTelemetry::disabled(),
-                    )
-                    .await
-                }
-            }),
-        );
-
+        let app = account_assets_get_router(Arc::clone(&state), MaybeTelemetry::disabled());
         let asset = rose_def.to_string();
-        let req = http::Request::builder()
-            .method("GET")
-            .uri(format!(
-                "/v1/accounts/{}/assets?asset={}&scope=global",
-                alice_id,
-                urlencoding::encode(&asset)
-            ))
-            .body(axum::body::Body::empty())
-            .unwrap();
+        let req = get_request(format!(
+            "/v1/accounts/{}/assets?asset={}&scope=global",
+            alice_id,
+            urlencoding::encode(&asset)
+        ));
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let json: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
+        let json = response_value(resp).await;
         assert_eq!(json["total"].as_u64(), Some(1));
         let items = json["items"].as_array().unwrap();
         assert_eq!(items.len(), 1);
@@ -1259,20 +832,14 @@ mod app_api_integration_tests {
             items[0]["account_id"].as_str(),
             Some(account_literal.as_str())
         );
-        assert!(
-            !items[0]["asset_name"].is_null(),
-            "asset_name should be populated"
-        );
+        assert!(!items[0]["asset_name"].is_null());
         assert!(items[0]["asset_alias"].is_null());
     }
-
     #[tokio::test]
     async fn account_assets_routes_return_dataspace_scoped_asset_holder_without_account_record() {
         let _guard = app_query_limits_guard();
-        let authority_id =
-            checked_app_api_account_id(0x82, "derive dataspace-scoped asset authority key");
-        let holder_id =
-            checked_app_api_account_id(0x83, "derive dataspace-scoped asset holder key");
+        let authority_id = checked_app_api_account_id(0x82);
+        let holder_id = checked_app_api_account_id(0x83);
         let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
         let kina_def = test_asset_definition_id_from_hex("550e8400e29b41d4a7164466554400dd");
         let dataspace_scope = iroha_data_model::asset::AssetBalanceScope::Dataspace(
@@ -1289,7 +856,6 @@ mod app_api_integration_tests {
             vec![kina_def.clone()],
             assets,
         );
-
         use axum::routing::get;
         let app = Router::new()
             .route(
@@ -1324,20 +890,13 @@ mod app_api_integration_tests {
                     }
                 }),
             );
-
         let holder_literal = holder_id.to_string();
         let asset_literal = kina_def.to_string();
-        let get_req = http::Request::builder()
-            .method("GET")
-            .uri(format!(
-                "/v1/accounts/{holder_literal}/assets?scope=dataspace:10"
-            ))
-            .body(axum::body::Body::empty())
-            .unwrap();
+        let get_req = get_request(format!(
+            "/v1/accounts/{holder_literal}/assets?scope=dataspace:10"
+        ));
         let get_resp = app.clone().oneshot(get_req).await.unwrap();
-        assert_eq!(get_resp.status(), http::StatusCode::OK);
-        let get_bytes = get_resp.into_body().collect().await.unwrap().to_bytes();
-        let get_json: norito::json::Value = norito::json::from_slice(&get_bytes).unwrap();
+        let get_json = response_value(get_resp).await;
         assert_eq!(get_json["total"].as_u64(), Some(1));
         let get_items = get_json["items"].as_array().unwrap();
         assert_eq!(
@@ -1347,36 +906,27 @@ mod app_api_integration_tests {
         assert_eq!(get_items[0]["asset"].as_str(), Some(asset_literal.as_str()));
         assert_eq!(get_items[0]["scope"].as_str(), Some("dataspace:10"));
         assert_eq!(get_items[0]["quantity"].as_str(), Some("81"));
-
         let query_body = json_string(obj(vec![
             ("filter", Value::Null),
             ("pagination", obj(vec![("limit", val(&10u64))])),
             ("count_mode", val("exact")),
         ]));
-        let query_req = http::Request::builder()
-            .method("POST")
-            .uri(format!("/v1/accounts/{holder_literal}/assets/query"))
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(query_body))
-            .unwrap();
+        let query_req = json_post(
+            format!("/v1/accounts/{holder_literal}/assets/query"),
+            query_body,
+        );
         let query_resp = app.oneshot(query_req).await.unwrap();
-        assert_eq!(query_resp.status(), http::StatusCode::OK);
-        let query_bytes = query_resp.into_body().collect().await.unwrap().to_bytes();
-        let query_json: norito::json::Value = norito::json::from_slice(&query_bytes).unwrap();
+        let query_json = response_value(query_resp).await;
         assert_eq!(query_json["total"].as_u64(), Some(1));
         assert_eq!(
             query_json["items"][0]["account_id"].as_str(),
             Some(holder_literal.as_str())
         );
     }
-
     #[tokio::test]
     async fn account_assets_get_rejects_limit_above_cap() {
         let _guard = app_query_limits_guard();
-        let alice_id = checked_app_api_account_id(
-            0x84,
-            "derive account assets GET limit validation fixture account key",
-        );
+        let alice_id = checked_app_api_account_id(0x84);
         let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
         let rose_def = AssetDefinitionId::new(domain_id.clone(), "rose".parse().unwrap());
         let assets = vec![Asset::new(
@@ -1391,7 +941,6 @@ mod app_api_integration_tests {
             assets,
         );
         let cap = app_query_limits().max_page_limit;
-
         let params = AccountAssetsGetParams {
             limit: Some(cap + 1),
             offset: 0,
@@ -1399,7 +948,6 @@ mod app_api_integration_tests {
             scope: None,
             count_mode: None,
         };
-
         let err = handle_v1_account_assets(
             state,
             axum::extract::Path(alice_id.to_string()),
@@ -1407,104 +955,43 @@ mod app_api_integration_tests {
             MaybeTelemetry::for_tests(),
         )
         .await;
-
         match err {
             Err(Error::AppQueryValidation { code, .. }) => assert_eq!(code, "invalid_pagination"),
             Err(other) => panic!("unexpected error: {other:?}"),
             Ok(_) => panic!("expected error for limit above cap"),
         }
     }
-
     #[tokio::test]
     async fn asset_holders_get_pagination_preserves_total() {
         let _guard = app_query_limits_guard();
         let (state, _, _) = build_asset_holder_fixture_state();
-
         use axum::routing::get;
         let telemetry = MaybeTelemetry::for_tests();
-        let app = Router::new().route(
-            "/v1/assets/{definition_id}/holders",
-            get({
-                let state = state.clone();
-                let telemetry = telemetry.clone();
-                move |axum::extract::Path(def_id): axum::extract::Path<String>,
-                      crate::NoritoQuery(p): crate::NoritoQuery<AssetHolderGetParams>| {
-                    let telemetry = telemetry.clone();
-                    let state = state.clone();
-                    async move {
-                        handle_v1_asset_holders(
-                            state,
-                            axum::extract::Path(def_id),
-                            crate::NoritoQuery(p),
-                            telemetry,
-                        )
-                        .await
-                    }
-                }
-            }),
+        let app = asset_holders_get_router(Arc::clone(&state), telemetry);
+        let req = get_request(
+            "/v1/assets/rose%23centralbank/holders?limit=1&count_mode=exact".to_owned(),
         );
-
-        let req = http::Request::builder()
-            .method("GET")
-            .uri("/v1/assets/rose%23centralbank/holders?limit=1&count_mode=exact")
-            .body(axum::body::Body::empty())
-            .unwrap();
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let s = String::from_utf8(bytes.to_vec()).unwrap();
-        let json: norito::json::Value = norito::json::from_str(&s).unwrap();
+        let json = response_value(resp).await;
         assert_eq!(json["total"].as_u64(), Some(2));
         assert_eq!(json["items"].as_array().unwrap().len(), 1);
     }
-
     #[tokio::test]
     async fn asset_holders_get_filters_by_account_id() {
         let _guard = app_query_limits_guard();
         let (state, alice_id, _) = build_asset_holder_fixture_state();
-
         use axum::routing::get;
         let telemetry = MaybeTelemetry::for_tests();
-        let app = Router::new().route(
-            "/v1/assets/{definition_id}/holders",
-            get({
-                let state = state.clone();
-                let telemetry = telemetry.clone();
-                move |axum::extract::Path(def_id): axum::extract::Path<String>,
-                      crate::NoritoQuery(p): crate::NoritoQuery<AssetHolderGetParams>| {
-                    let telemetry = telemetry.clone();
-                    let state = state.clone();
-                    async move {
-                        handle_v1_asset_holders(
-                            state,
-                            axum::extract::Path(def_id),
-                            crate::NoritoQuery(p),
-                            telemetry,
-                        )
-                        .await
-                    }
-                }
-            }),
-        );
-
+        let app = asset_holders_get_router(Arc::clone(&state), telemetry);
         let expected_account = alice_id.to_string();
-        let req = http::Request::builder()
-            .method("GET")
-            .uri(format!(
-                "/v1/assets/rose%23centralbank/holders?account_id={}&count_mode=exact",
-                urlencoding::encode(&expected_account)
-            ))
-            .body(axum::body::Body::empty())
-            .unwrap();
+        let req = get_request(format!(
+            "/v1/assets/rose%23centralbank/holders?account_id={}&count_mode=exact",
+            urlencoding::encode(&expected_account)
+        ));
         let resp = app.oneshot(req).await.unwrap();
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(
-            status,
-            http::StatusCode::OK,
-            "unexpected response body: {}",
-            String::from_utf8_lossy(&bytes)
-        );
+        assert_eq!(status, http::StatusCode::OK);
         let json: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
         assert_eq!(json["total"].as_u64(), Some(1));
         let items = json["items"].as_array().unwrap();
@@ -1514,50 +1001,18 @@ mod app_api_integration_tests {
             Some(expected_account.as_str())
         );
     }
-
     #[tokio::test]
     async fn asset_holders_get_filters_by_account_alias() {
         let _guard = app_query_limits_guard();
         let (state, alice_id, _) = build_asset_holder_fixture_state();
-
         use axum::routing::get;
         let telemetry = MaybeTelemetry::for_tests();
-        let app = Router::new().route(
-            "/v1/assets/{definition_id}/holders",
-            get({
-                let state = state.clone();
-                let telemetry = telemetry.clone();
-                move |axum::extract::Path(def_id): axum::extract::Path<String>,
-                      crate::NoritoQuery(p): crate::NoritoQuery<AssetHolderGetParams>| {
-                    let telemetry = telemetry.clone();
-                    let state = state.clone();
-                    async move {
-                        handle_v1_asset_holders(
-                            state,
-                            axum::extract::Path(def_id),
-                            crate::NoritoQuery(p),
-                            telemetry,
-                        )
-                        .await
-                    }
-                }
-            }),
-        );
-
-        let req = http::Request::builder()
-            .method("GET")
-            .uri("/v1/assets/rose%23centralbank/holders?account_id=treasury%40universal&count_mode=exact")
-            .body(axum::body::Body::empty())
-            .unwrap();
+        let app = asset_holders_get_router(Arc::clone(&state), telemetry);
+        let req = get_request("/v1/assets/rose%23centralbank/holders?account_id=treasury%40universal&count_mode=exact".to_owned());
         let resp = app.oneshot(req).await.unwrap();
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(
-            status,
-            http::StatusCode::OK,
-            "unexpected response body: {}",
-            String::from_utf8_lossy(&bytes)
-        );
+        assert_eq!(status, http::StatusCode::OK);
         let json: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
         assert_eq!(json["total"].as_u64(), Some(1));
         let items = json["items"].as_array().unwrap();
@@ -1568,7 +1023,6 @@ mod app_api_integration_tests {
             Some(expected_account.as_str())
         );
     }
-
     #[tokio::test]
     async fn asset_holders_get_rejects_limit_above_cap() {
         let _guard = app_query_limits_guard();
@@ -1581,7 +1035,6 @@ mod app_api_integration_tests {
             scope: None,
             count_mode: None,
         };
-
         let err = handle_v1_asset_holders(
             state,
             axum::extract::Path("rose#centralbank".to_string()),
@@ -1589,14 +1042,12 @@ mod app_api_integration_tests {
             MaybeTelemetry::for_tests(),
         )
         .await;
-
         match err {
             Err(Error::AppQueryValidation { code, .. }) => assert_eq!(code, "invalid_pagination"),
             Err(other) => panic!("unexpected error: {other:?}"),
             Ok(_) => panic!("expected error for limit above cap"),
         }
     }
-
     #[tokio::test]
     async fn asset_holders_get_rejects_legacy_aid_path_selector() {
         let _guard = app_query_limits_guard();
@@ -1608,7 +1059,6 @@ mod app_api_integration_tests {
             scope: None,
             count_mode: None,
         };
-
         let result = handle_v1_asset_holders(
             state,
             axum::extract::Path("prefix:550e8400e29b41d4a7164466554400dd".to_string()),
@@ -1616,83 +1066,31 @@ mod app_api_integration_tests {
             MaybeTelemetry::for_tests(),
         )
         .await;
-
         match result {
             Err(Error::Query(iroha_data_model::ValidationFail::NotPermitted(_))) => {}
             Err(other) => panic!("unexpected error: {other:?}"),
             Ok(_) => panic!("prefixed selector must be rejected"),
         }
     }
-
     #[tokio::test]
     async fn asset_holders_get_uses_canonical_i105_literals() {
         let _guard = app_query_limits_guard();
         use axum::routing::get;
-
         let (state, alice_id, bob_id) = build_asset_holder_fixture_state();
         let telemetry = MaybeTelemetry::for_tests();
-        let app = Router::new().route(
-            "/v1/assets/{definition_id}/holders",
-            get({
-                let state = state.clone();
-                let telemetry = telemetry.clone();
-                move |axum::extract::Path(def_id): axum::extract::Path<String>,
-                      crate::NoritoQuery(p): crate::NoritoQuery<AssetHolderGetParams>| {
-                    let telemetry = telemetry.clone();
-                    let state = state.clone();
-                    async move {
-                        handle_v1_asset_holders(
-                            state,
-                            axum::extract::Path(def_id),
-                            crate::NoritoQuery(p),
-                            telemetry,
-                        )
-                        .await
-                    }
-                }
-            }),
-        );
-
-        let req = http::Request::builder()
-            .method("GET")
-            .uri("/v1/assets/rose%23centralbank/holders?limit=4")
-            .body(axum::body::Body::empty())
-            .unwrap();
+        let app = asset_holders_get_router(Arc::clone(&state), telemetry);
+        let req = get_request("/v1/assets/rose%23centralbank/holders?limit=4".to_owned());
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), http::StatusCode::OK);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
-        let parsed: norito::json::Value = norito::json::from_slice(&body).expect("json response");
-        let items = parsed["items"]
-            .as_array()
-            .cloned()
-            .expect("items array should exist");
-        assert_eq!(parsed["total"].as_u64(), Some(2));
-        assert_eq!(items.len(), 2);
-
-        let expected = [i105_literal(&alice_id), i105_literal(&bob_id)];
-        for literal in expected {
-            assert!(
-                items.iter().any(|item| item
-                    .as_object()
-                    .and_then(|obj| obj.get("account_id"))
-                    .and_then(norito::json::Value::as_str)
-                    .map(|value| value == literal)
-                    .unwrap_or(false)),
-                "i105 literal {literal} missing from holders response"
-            );
-        }
+        let parsed: norito::json::Value = norito::json::from_slice(&body).unwrap();
+        assert_canonical_holder_items(&parsed, &alice_id, &bob_id);
     }
-
     #[tokio::test]
     async fn confidential_asset_transitions_reports_pending_window_metadata() {
         let _guard = app_query_limits_guard();
         use axum::routing::get;
-
-        let alice_id = checked_app_api_account_id(
-            0x85,
-            "derive confidential asset transition fixture account key",
-        );
-
+        let alice_id = checked_app_api_account_id(0x85);
         let vk_hash = Hash::new(b"vk-set-hash");
         let transition_id = Hash::new(b"transition-window");
         let expected_vk_hex = encode_hash_hex(&vk_hash);
@@ -1732,7 +1130,6 @@ mod app_api_integration_tests {
             LiveQueryStore::start_test(),
         ));
         bind_permanent_asset_alias_for_test(&state, &alice_id, &asset_def_id, "rose#centralbank");
-
         let app = Router::new().route(
             "/v1/confidential/assets/{definition_id}/transitions",
             get({
@@ -1743,13 +1140,7 @@ mod app_api_integration_tests {
                 }
             }),
         );
-
-        let req = http::Request::builder()
-            .method("GET")
-            .uri("/v1/confidential/assets/rose%23centralbank/transitions")
-            .body(axum::body::Body::empty())
-            .unwrap();
-
+        let req = get_request("/v1/confidential/assets/rose%23centralbank/transitions".to_owned());
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), http::StatusCode::OK);
         let bytes = http_body_util::BodyExt::collect(resp.into_body())
@@ -1781,37 +1172,27 @@ mod app_api_integration_tests {
         );
         assert!(json["block_height"].as_u64().is_some());
     }
-
     #[tokio::test]
     async fn confidential_asset_transitions_rejects_prefixed_path_selector() {
         let _guard = app_query_limits_guard();
         let (state, _, _) = build_asset_holder_fixture_state();
-
         let result = handle_v1_confidential_asset_transitions(
             state,
             axum::extract::Path("prefix:550e8400e29b41d4a7164466554400dd".to_string()),
         )
         .await;
-
         match result {
             Err(Error::Query(iroha_data_model::ValidationFail::NotPermitted(_))) => {}
             Err(other) => panic!("unexpected error: {other:?}"),
             Ok(_) => panic!("prefixed selector must be rejected"),
         }
     }
-
     #[tokio::test]
     async fn get_parameters_returns_json() {
         let _guard = app_query_limits_guard();
         use axum::routing::get;
         use iroha_core::{kura::Kura, query::store::LiveQueryStore, state::State};
-
-        let state = Arc::new(iroha_core::state::State::new_for_testing(
-            World::new(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
-
+        let state = empty_state();
         let app = Router::new().route(
             "/v1/parameters",
             get({
@@ -1819,122 +1200,38 @@ mod app_api_integration_tests {
                 move || async move { handle_v1_parameters(state.clone()).await }
             }),
         );
-
-        let req = http::Request::builder()
-            .method("GET")
-            .uri("/v1/parameters")
-            .body(axum::body::Body::empty())
-            .unwrap();
-
+        let req = get_request("/v1/parameters".to_owned());
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let s = String::from_utf8(bytes.to_vec()).unwrap();
-        let json: norito::json::Value = norito::json::from_str(&s).unwrap();
+        let json = response_value(resp).await;
         assert!(json.get("sumeragi").is_some());
         assert!(json.get("block").is_some());
         assert!(json.get("transaction").is_some());
     }
-
     #[tokio::test]
     async fn asset_holders_query_uses_canonical_i105_literals() {
         let _guard = app_query_limits_guard();
         use axum::routing::post;
-
         let (state, alice_id, bob_id) = build_asset_holder_fixture_state();
         let telemetry = MaybeTelemetry::for_tests();
-        let app = Router::new().route(
-            "/v1/assets/{definition_id}/holders/query",
-            post({
-                let state = state.clone();
-                let telemetry = telemetry.clone();
-                move |axum::extract::Path(def_id): axum::extract::Path<String>,
-                      crate::utils::extractors::NoritoJson(env): crate::utils::extractors::NoritoJson<
-                        QueryEnvelope,
-                    >| {
-                    let telemetry = telemetry.clone();
-                    let state = state.clone();
-                    async move {
-                        handle_v1_asset_holders_query(
-                            state,
-                            axum::extract::Path(def_id),
-                            crate::utils::extractors::NoritoJson(env),
-                            telemetry,
-                        )
-                        .await
-                    }
-                }
-            }),
-        );
-
+        let app = asset_holders_query_router(Arc::clone(&state), telemetry);
         let body = json_string(obj(vec![(
             "pagination",
             obj(vec![("limit", val(&8u64)), ("offset", val(&0u64))]),
         )]));
-        let req = http::Request::builder()
-            .method("POST")
-            .uri("/v1/assets/rose%23centralbank/holders/query")
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(body))
-            .unwrap();
+        let req = json_post(TEST_ASSET_HOLDERS_QUERY_URI.to_owned(), body);
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), http::StatusCode::OK);
         let payload = resp.into_body().collect().await.unwrap().to_bytes();
-        let parsed: norito::json::Value =
-            norito::json::from_slice(&payload).expect("json response");
-        let items = parsed["items"]
-            .as_array()
-            .cloned()
-            .expect("items array should exist");
-        assert_eq!(parsed["total"].as_u64(), Some(2));
-        assert_eq!(items.len(), 2);
-
-        let expected = [i105_literal(&alice_id), i105_literal(&bob_id)];
-        for literal in expected {
-            assert!(
-                items.iter().any(|item| item
-                    .as_object()
-                    .and_then(|obj| obj.get("account_id"))
-                    .and_then(norito::json::Value::as_str)
-                    .map(|value| value == literal)
-                    .unwrap_or(false)),
-                "i105 literal {literal} missing from holders query response"
-            );
-        }
+        let parsed: norito::json::Value = norito::json::from_slice(&payload).unwrap();
+        assert_canonical_holder_items(&parsed, &alice_id, &bob_id);
     }
-
     #[tokio::test]
     async fn asset_holders_query_filter_accepts_account_alias() {
         let _guard = app_query_limits_guard();
         use axum::routing::post;
-
         let (state, alice_id, _) = build_asset_holder_fixture_state();
         let telemetry = MaybeTelemetry::for_tests();
-        let app = Router::new().route(
-            "/v1/assets/{definition_id}/holders/query",
-            post({
-                let state = state.clone();
-                let telemetry = telemetry.clone();
-                move |axum::extract::Path(def_id): axum::extract::Path<String>,
-                      crate::utils::extractors::NoritoJson(env): crate::utils::extractors::NoritoJson<
-                        QueryEnvelope,
-                    >| {
-                    let telemetry = telemetry.clone();
-                    let state = state.clone();
-                    async move {
-                        handle_v1_asset_holders_query(
-                            state,
-                            axum::extract::Path(def_id),
-                            crate::utils::extractors::NoritoJson(env),
-                            telemetry,
-                        )
-                        .await
-                    }
-                }
-            }),
-        );
-
+        let app = asset_holders_query_router(Arc::clone(&state), telemetry);
         let body = json_string(obj(vec![
             (
                 "filter",
@@ -1951,20 +1248,12 @@ mod app_api_integration_tests {
                 obj(vec![("limit", val(&8u64)), ("offset", val(&0u64))]),
             ),
         ]));
-        let req = http::Request::builder()
-            .method("POST")
-            .uri("/v1/assets/rose%23centralbank/holders/query")
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(body))
-            .unwrap();
+        let req = json_post(TEST_ASSET_HOLDERS_QUERY_URI.to_owned(), body);
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), http::StatusCode::OK);
         let payload = resp.into_body().collect().await.unwrap().to_bytes();
-        let parsed: norito::json::Value =
-            norito::json::from_slice(&payload).expect("json response");
-        let items = parsed["items"]
-            .as_array()
-            .expect("items array should exist");
+        let parsed: norito::json::Value = norito::json::from_slice(&payload).unwrap();
+        let items = parsed["items"].as_array().unwrap();
         assert_eq!(parsed["total"].as_u64(), Some(1));
         assert_eq!(items.len(), 1);
         let expected_account = alice_id.to_string();
@@ -1973,80 +1262,42 @@ mod app_api_integration_tests {
             Some(expected_account.as_str())
         );
     }
-
     #[tokio::test]
     async fn asset_holders_query_aggregate_groups_pkrs_by_primary_alias_domain() {
         let _guard = app_query_limits_guard();
-
         let (state, _, _) = build_asset_holder_aggregate_fixture_state();
         let parsed = run_asset_holder_alias_aggregate_query(None, state).await;
-
         assert_eq!(parsed["total"].as_u64(), Some(2));
         assert_eq!(parsed["query_source"].as_str(), Some("live_debug"));
         assert!(parsed["indexed_height"].as_u64().is_some());
         assert!(parsed["indexed_block_hash"].is_string() || parsed["indexed_block_hash"].is_null());
-
-        let items = parsed["items"].as_array().expect("items array");
-        assert_eq!(items.len(), 2);
-        assert_eq!(
-            items[0]["primary_alias_domain"].as_str(),
-            Some("hbl.paynet")
-        );
-        assert_eq!(items[0]["user_count"].as_u64(), Some(2));
-        assert_eq!(items[0]["pkr_total"].as_str(), Some("15"));
-        assert_eq!(
-            items[1]["primary_alias_domain"].as_str(),
-            Some("ubl.paynet")
-        );
-        assert_eq!(items[1]["user_count"].as_u64(), Some(1));
-        assert_eq!(items[1]["pkr_total"].as_str(), Some("5"));
+        assert_alias_aggregate_items(&parsed);
     }
-
     #[tokio::test]
     async fn asset_holders_query_aggregate_uses_cached_projection_shards_when_published() {
         let _guard = app_query_limits_guard();
         clear_query_projection_archive_cache_for_tests();
-
         let (state, _, _) = build_asset_holder_aggregate_fixture_state();
         let published = publish_asset_holder_checkpoint_with_real_manifests(&state).await;
         for (archive, _) in &published {
             cache_query_projection_archive_for_query(archive.clone());
         }
-
         let parsed = run_asset_holder_alias_aggregate_query(None, state).await;
         assert_eq!(parsed["query_source"].as_str(), Some("projection_da_cache"));
-
-        let items = parsed["items"].as_array().expect("items array");
-        assert_eq!(items.len(), 2);
-        assert_eq!(
-            items[0]["primary_alias_domain"].as_str(),
-            Some("hbl.paynet")
-        );
-        assert_eq!(items[0]["user_count"].as_u64(), Some(2));
-        assert_eq!(items[0]["pkr_total"].as_str(), Some("15"));
-        assert_eq!(
-            items[1]["primary_alias_domain"].as_str(),
-            Some("ubl.paynet")
-        );
-        assert_eq!(items[1]["user_count"].as_u64(), Some(1));
-        assert_eq!(items[1]["pkr_total"].as_str(), Some("5"));
+        assert_alias_aggregate_items(&parsed);
         clear_query_projection_archive_cache_for_tests();
     }
-
     #[tokio::test]
     async fn asset_holders_query_aggregate_hydrates_projection_store_from_remote_provider() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         use axum::{
             Router,
             body::Bytes,
             extract::Path as AxumPath,
             routing::{get, post},
         };
-
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let _guard = app_query_limits_guard();
         clear_query_projection_archive_cache_for_tests();
-
         let (state, _, _) = build_asset_holder_aggregate_fixture_state();
         let published = publish_asset_holder_checkpoint_with_real_manifests(&state).await;
         let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
@@ -2054,28 +1305,22 @@ mod app_api_integration_tests {
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
             Err(err) => panic!("tcp bind failed: {err}"),
         };
-        let remote_origin = format!("http://{}", listener.local_addr().expect("listener addr"));
+        let remote_origin = format!("http://{}", listener.local_addr().unwrap());
         let fixture = make_projection_provider_fixture(&remote_origin);
         let manifest_requests = Arc::new(AtomicUsize::new(0));
         let fetch_requests = Arc::new(AtomicUsize::new(0));
         let mut manifest_responses = std::collections::HashMap::new();
         let mut fetch_responses = std::collections::HashMap::new();
-
         for (index, (archive, manifest)) in published.iter().enumerate() {
             let (payload, plan, manifest_for_storage) =
-                query_projection_archive_storage_artifacts(archive)
-                    .expect("projection archive storage artifacts");
-            let manifest_digest_hex = hex::encode(
-                manifest_for_storage
-                    .digest()
-                    .expect("digest projection archive manifest")
-                    .as_bytes(),
-            );
+                query_projection_archive_storage_artifacts(archive).unwrap();
+            let manifest_digest_hex =
+                hex::encode(manifest_for_storage.digest().unwrap().as_bytes());
             let manifest_response =
                 norito::json::to_value(&crate::sorafs::api::StorageManifestResponseDto {
                     manifest_id_hex: manifest_digest_hex.clone(),
                     manifest_b64: base64::engine::general_purpose::STANDARD
-                        .encode(norito::to_bytes(manifest).expect("encode manifest")),
+                        .encode(norito::to_bytes(manifest).unwrap()),
                     manifest_digest_hex: manifest_digest_hex.clone(),
                     payload_digest_hex: hex::encode(blake3::hash(&payload).as_bytes()),
                     content_length: plan.content_length,
@@ -2088,8 +1333,13 @@ mod app_api_integration_tests {
                     ),
                     stored_at_unix_secs: 1_700_000_000,
                     files: Vec::new(),
+                    file_count: 0,
+                    returned_file_count: 0,
+                    limit: 0,
+                    offset: 0,
+                    truncated_files: false,
                 })
-                .expect("serialize manifest response");
+                .unwrap();
             let fetch_response =
                 norito::json::to_value(&crate::sorafs::api::StorageFetchResponseDto {
                     manifest_id_hex: manifest_digest_hex.clone(),
@@ -2097,7 +1347,7 @@ mod app_api_integration_tests {
                     length: payload.len() as u64,
                     data_b64: base64::engine::general_purpose::STANDARD.encode(payload),
                 })
-                .expect("serialize fetch response");
+                .unwrap();
             manifest_responses.insert(manifest_digest_hex.clone(), manifest_response);
             fetch_responses.insert(manifest_digest_hex.clone(), fetch_response);
             seed_projection_registry_manifest_for_test(
@@ -2107,7 +1357,6 @@ mod app_api_integration_tests {
                 index.wrapping_add(1) as u8,
             );
         }
-
         let remote_router = Router::new()
             .route(
                 "/v1/sorafs/storage/manifest/{manifest_id_hex}",
@@ -2140,7 +1389,7 @@ mod app_api_integration_tests {
                             let request = norito::json::from_slice::<
                                 crate::sorafs::api::StorageFetchRequestDto,
                             >(&body)
-                            .expect("decode fetch request");
+                            .unwrap();
                             let Some(response) = fetch_responses.get(&request.manifest_id_hex)
                             else {
                                 return axum::http::StatusCode::NOT_FOUND.into_response();
@@ -2151,49 +1400,26 @@ mod app_api_integration_tests {
                 }),
             );
         let remote_server = tokio::spawn(async move {
-            axum::serve(listener, remote_router)
-                .await
-                .expect("serve remote storage routes");
+            axum::serve(listener, remote_router).await.unwrap();
         });
-
         let (app, _storage_dir) = app_state_with_projection_provider_fixture(&fixture);
         let parsed = run_asset_holder_alias_aggregate_query(Some(app.clone()), state.clone()).await;
         assert_eq!(
             parsed["query_source"].as_str(),
             Some("projection_da_hydrated")
         );
-        assert_eq!(
-            manifest_requests.load(Ordering::SeqCst),
-            published.len(),
-            "first aggregate query should fetch every missing shard manifest once",
-        );
-        assert_eq!(
-            fetch_requests.load(Ordering::SeqCst),
-            published.len(),
-            "first aggregate query should fetch every missing shard payload once",
-        );
-
+        assert_eq!(manifest_requests.load(Ordering::SeqCst), published.len(),);
+        assert_eq!(fetch_requests.load(Ordering::SeqCst), published.len(),);
         let cached = run_asset_holder_alias_aggregate_query(Some(app), state).await;
         assert_eq!(cached["query_source"].as_str(), Some("projection_da_cache"));
-        assert_eq!(
-            manifest_requests.load(Ordering::SeqCst),
-            published.len(),
-            "second aggregate query should reuse the hydrated local cache",
-        );
-        assert_eq!(
-            fetch_requests.load(Ordering::SeqCst),
-            published.len(),
-            "second aggregate query should reuse the hydrated local cache",
-        );
-
+        assert_eq!(manifest_requests.load(Ordering::SeqCst), published.len(),);
+        assert_eq!(fetch_requests.load(Ordering::SeqCst), published.len(),);
         remote_server.abort();
         clear_query_projection_archive_cache_for_tests();
     }
-
     fn build_asset_holder_fixture_state() -> (Arc<iroha_core::state::State>, AccountId, AccountId) {
-        let alice_id = checked_app_api_account_id(0x86, "derive asset holder fixture Alice key");
-        let bob_id = checked_app_api_account_id(0x87, "derive asset holder fixture Bob key");
-
+        let alice_id = checked_app_api_account_id(0x86);
+        let bob_id = checked_app_api_account_id(0x87);
         let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
         let rose_def: AssetDefinitionId =
             test_asset_definition_id_from_hex("550e8400e29b41d4a7164466554400dd");
@@ -2227,20 +1453,15 @@ mod app_api_integration_tests {
         ));
         bind_permanent_asset_alias_for_test(&state, &alice_id, &rose_def, "rose#centralbank");
         bind_account_alias_for_test(&state, &alice_id, "treasury@universal");
-
         (state, alice_id, bob_id)
     }
-
     fn build_asset_holder_aggregate_fixture_state()
     -> (Arc<iroha_core::state::State>, AccountId, AccountId) {
-        let alice_id = checked_app_api_account_id(0x88, "derive aggregate asset holder Alice key");
-        let bob_id = checked_app_api_account_id(0x89, "derive aggregate asset holder Bob key");
-        let hbl_settlement_id =
-            checked_app_api_account_id(0x8A, "derive HBL settlement asset holder key");
-        let ubl_settlement_id =
-            checked_app_api_account_id(0x8B, "derive UBL settlement asset holder key");
-        let ubl_user_id = checked_app_api_account_id(0x8C, "derive UBL user asset holder key");
-
+        let alice_id = checked_app_api_account_id(0x88);
+        let bob_id = checked_app_api_account_id(0x89);
+        let hbl_settlement_id = checked_app_api_account_id(0x8A);
+        let ubl_settlement_id = checked_app_api_account_id(0x8B);
+        let ubl_user_id = checked_app_api_account_id(0x8C);
         let domain_id: DomainId = DomainId::try_new("aggregate-holders", "universal").unwrap();
         let pkr_def: AssetDefinitionId =
             test_asset_definition_id_from_hex("550e8400e29b41d4a7164466554400de");
@@ -2311,9 +1532,9 @@ mod app_api_integration_tests {
                 fault_tolerance: 1,
             },
         ])
-        .expect("paynet dataspace catalog");
+        .unwrap();
         let lane_catalog = iroha_data_model::nexus::LaneCatalog::new(
-            std::num::NonZeroU32::new(2).expect("nonzero lane count"),
+            std::num::NonZeroU32::new(2).unwrap(),
             vec![
                 iroha_data_model::nexus::LaneConfig::default(),
                 iroha_data_model::nexus::LaneConfig {
@@ -2325,29 +1546,26 @@ mod app_api_integration_tests {
                 },
             ],
         )
-        .expect("paynet lane catalog");
+        .unwrap();
         Arc::get_mut(&mut state)
-            .expect("unique state")
+            .unwrap()
             .set_nexus(iroha_config::parameters::actual::Nexus {
                 enabled: true,
                 lane_catalog,
                 dataspace_catalog,
                 ..iroha_config::parameters::actual::Nexus::default()
             })
-            .expect("install paynet nexus config");
+            .unwrap();
         bind_permanent_asset_alias_for_test(&state, &alice_id, &pkr_def, "pkr#paynet");
         bind_account_alias_for_test(&state, &alice_id, "alice@hbl.paynet");
         bind_account_alias_for_test(&state, &bob_id, "bilal@hbl.paynet");
         bind_account_alias_for_test(&state, &ubl_user_id, "amir@ubl.paynet");
         bind_account_alias_for_test(&state, &hbl_settlement_id, "cbdc@hbl.paynet");
         bind_account_alias_for_test(&state, &ubl_settlement_id, "cbdc@ubl.paynet");
-
         (state, alice_id, bob_id)
     }
-
     fn asset_holder_alias_aggregate_query() -> QueryEnvelope {
         QueryEnvelope {
-            query: None,
             filter: Some(crate::filter::FilterExpr::And(vec![
                 crate::filter::FilterExpr::In(
                     crate::filter::FieldPath("primary_alias_domain".into()),
@@ -2364,7 +1582,6 @@ mod app_api_integration_tests {
                     ],
                 ),
             ])),
-            select: None,
             aggregate: Some(crate::filter::AggregateSpec {
                 group_by: vec![crate::filter::FieldPath("primary_alias_domain".into())],
                 metrics: vec![
@@ -2389,11 +1606,9 @@ mod app_api_integration_tests {
                 limit: Some(8),
                 offset: 0,
             },
-            fetch_size: None,
-            count_mode: None,
+            ..Default::default()
         }
     }
-
     async fn run_asset_holder_alias_aggregate_query(
         app: Option<crate::SharedAppState>,
         state: Arc<iroha_core::state::State>,
@@ -2406,21 +1621,15 @@ mod app_api_integration_tests {
             MaybeTelemetry::for_tests(),
         )
         .await
-        .expect("handler ok")
+        .unwrap()
         .into_response();
         assert_eq!(response.status(), http::StatusCode::OK);
-        let payload = response
-            .into_body()
-            .collect()
-            .await
-            .expect("body bytes")
-            .to_bytes();
-        norito::json::from_slice(&payload).expect("json response")
+        let payload = response.into_body().collect().await.unwrap().to_bytes();
+        norito::json::from_slice(&payload).unwrap()
     }
-
     fn default_projection_registry_block_header() -> iroha_data_model::block::BlockHeader {
         iroha_data_model::block::BlockHeader::new(
-            std::num::NonZeroU64::new(1).expect("non-zero block height"),
+            std::num::NonZeroU64::new(1).unwrap(),
             None,
             None,
             None,
@@ -2428,7 +1637,6 @@ mod app_api_integration_tests {
             0,
         )
     }
-
     fn default_projection_registry_chunker_handle()
     -> iroha_data_model::sorafs::pin_registry::ChunkerProfileHandle {
         let descriptor = sorafs_manifest::chunker_registry::default_descriptor();
@@ -2440,17 +1648,15 @@ mod app_api_integration_tests {
             multihash_code: descriptor.multihash_code,
         }
     }
-
     fn projection_query_sorafs_node_with_temp_storage()
     -> (sorafs_node::NodeHandle, tempfile::TempDir) {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let temp_dir = tempfile::tempdir().unwrap();
         let cfg = sorafs_node::config::StorageConfig::builder()
             .enabled(true)
             .data_dir(temp_dir.path().join("storage"))
             .build();
         (sorafs_node::NodeHandle::new(cfg), temp_dir)
     }
-
     fn seed_projection_registry_manifest_for_test(
         state: &iroha_core::state::State,
         manifest: &sorafs_manifest::ManifestV1,
@@ -2460,17 +1666,14 @@ mod app_api_integration_tests {
         let mut block = state.block(default_projection_registry_block_header());
         let mut tx = block.transaction();
         let manifest_digest = iroha_data_model::sorafs::pin_registry::ManifestDigest::new(
-            manifest
-                .digest()
-                .expect("compute manifest digest for registry seed")
-                .into(),
+            manifest.digest().unwrap().into(),
         );
         let manifest_root_cid =
             iroha_data_model::sorafs::pin_registry::ManifestRootCid::try_from_slice(
                 &manifest.root_cid,
             )
-            .expect("projection manifest must use a canonical root CID");
-        let issuer = checked_app_api_account_id(0x8D, "derive projection registry issuer key");
+            .unwrap();
+        let issuer = checked_app_api_account_id(0x8D);
         let policy = iroha_data_model::sorafs::pin_registry::PinPolicy::default();
         let content_length = manifest.content_length;
         let amount = state
@@ -2484,7 +1687,7 @@ mod app_api_integration_tests {
                 5,
                 policy.retention_epoch,
             )
-            .expect("projection registry fixture pin fee");
+            .unwrap();
         let mut manifest_record = iroha_data_model::sorafs::pin_registry::PinManifestRecord::new(
             manifest_digest.clone(),
             manifest_root_cid.clone(),
@@ -2511,7 +1714,6 @@ mod app_api_integration_tests {
         tx.world_mut_for_testing()
             .pin_manifests_mut_for_testing()
             .insert(manifest_digest.clone(), manifest_record);
-
         let order_id =
             iroha_data_model::sorafs::pin_registry::ReplicationOrderId::new([order_seed; 32]);
         let canonical_order = norito::to_bytes(&sorafs_manifest::capacity::ReplicationOrderV1 {
@@ -2535,7 +1737,7 @@ mod app_api_integration_tests {
             },
             metadata: Vec::new(),
         })
-        .expect("encode replication order");
+        .unwrap();
         tx.world_mut_for_testing()
             .replication_orders_mut_for_testing()
             .insert(
@@ -2575,32 +1777,24 @@ mod app_api_integration_tests {
                     status: iroha_data_model::sorafs::pin_registry::ReplicationOrderStatus::Completed(9),
                 },
             );
-
         tx.apply();
-        block
-            .commit()
-            .expect("commit projection registry seed block");
+        block.commit().unwrap();
     }
-
     #[derive(Clone)]
     struct ProjectionProviderFixture {
         advert: sorafs_manifest::ProviderAdvertV1,
         envelope: sorafs_manifest::ProviderAdmissionEnvelopeV1,
     }
-
     impl ProjectionProviderFixture {
         fn provider_id(&self) -> [u8; 32] {
             self.advert.body.provider_id
         }
-
         fn issued_at(&self) -> u64 {
             self.advert.issued_at
         }
     }
-
     fn make_projection_provider_fixture(host_pattern: &str) -> ProjectionProviderFixture {
         use ed25519_dalek::{Signer as _, SigningKey};
-
         let signing_key = SigningKey::from_bytes(&[0xA5; 32]);
         let provider_id = [0x11; 32];
         let stake_pool_id = [0x21; 32];
@@ -2616,7 +1810,7 @@ mod app_api_integration_tests {
             profile_aliases: Some(vec!["sorafs.sf1@1.0.0".to_owned(), "sorafs-sf1".to_owned()]),
             stake: sorafs_manifest::StakePointer {
                 pool_id: stake_pool_id,
-                stake_amount: "1000".parse().expect("canonical stake quantity"),
+                stake_amount: "1000".parse().unwrap(),
             },
             qos: sorafs_manifest::QosHints {
                 availability: sorafs_manifest::AvailabilityTier::Hot,
@@ -2638,7 +1832,7 @@ mod app_api_integration_tests {
                         supports_merkle_proof: true,
                     }
                     .to_bytes()
-                    .expect("encode range capability"),
+                    .unwrap(),
                 },
             ],
             endpoints: vec![sorafs_manifest::AdvertEndpoint {
@@ -2669,7 +1863,7 @@ mod app_api_integration_tests {
                 priority: 0,
             }]),
         };
-        body.validate().expect("fixture body must validate");
+        body.validate().unwrap();
         let mut advert = sorafs_manifest::ProviderAdvertV1 {
             version: sorafs_manifest::PROVIDER_ADVERT_VERSION_V1,
             issued_at,
@@ -2683,14 +1877,12 @@ mod app_api_integration_tests {
             signature_strict: true,
             allow_unknown_capabilities: false,
         };
-        let signature_payload = advert
-            .signature_payload_bytes()
-            .expect("serialize advert signature envelope");
+        let signature_payload = advert.signature_payload_bytes().unwrap();
         advert.signature.signature = signing_key.sign(&signature_payload).to_bytes().to_vec();
         let (vrf_public, vrf_private) = iroha_crypto::BlsNormal::keypair(
             iroha_crypto::KeyGenOption::UseSeed(provider_id.to_vec()),
         )
-        .expect("derive provider VRF fixture key");
+        .unwrap();
         let vrf_pair: iroha_crypto::KeyPair = (vrf_public, vrf_private).into();
         let proposal = sorafs_manifest::ProviderAdmissionProposalV1 {
             version: sorafs_manifest::PROVIDER_ADMISSION_PROPOSAL_VERSION_V1,
@@ -2700,7 +1892,7 @@ mod app_api_integration_tests {
             stake: body.stake.clone(),
             capabilities: body.capabilities.clone(),
             endpoints: vec![sorafs_manifest::EndpointAdmissionV1 {
-                endpoint: body.endpoints.first().cloned().expect("advert endpoint"),
+                endpoint: body.endpoints.first().cloned().unwrap(),
                 attestation: sorafs_manifest::EndpointAttestationV1 {
                     version: sorafs_manifest::ENDPOINT_ATTESTATION_VERSION_V1,
                     kind: sorafs_manifest::EndpointAttestationKind::Mtls,
@@ -2714,12 +1906,7 @@ mod app_api_integration_tests {
             }],
             advert_key: signing_key.verifying_key().to_bytes(),
             por_vrf_key: sorafs_manifest::ProviderVrfPublicKeyV1::BlsNormal(
-                vrf_pair
-                    .public_key()
-                    .to_bytes()
-                    .1
-                    .try_into()
-                    .expect("Normal BLS public key is 48 bytes"),
+                vrf_pair.public_key().to_bytes().1.try_into().unwrap(),
             ),
             jurisdiction_code: "US".to_owned(),
             contact_uri: Some("mailto:ops@example.test".to_owned()),
@@ -2733,10 +1920,8 @@ mod app_api_integration_tests {
                 priority: 0,
             }]),
         };
-        let proposal_digest =
-            sorafs_manifest::compute_proposal_digest(&proposal).expect("proposal digest");
-        let advert_body_digest =
-            sorafs_manifest::compute_advert_body_digest(&body).expect("advert body digest");
+        let proposal_digest = sorafs_manifest::compute_proposal_digest(&proposal).unwrap();
+        let advert_body_digest = sorafs_manifest::compute_advert_body_digest(&body).unwrap();
         let council_key = SigningKey::from_bytes(&[0x42; 32]);
         let mut envelope = sorafs_manifest::ProviderAdmissionEnvelopeV1 {
             version: sorafs_manifest::PROVIDER_ADMISSION_ENVELOPE_VERSION_V1,
@@ -2750,8 +1935,7 @@ mod app_api_integration_tests {
             notes: None,
         };
         let authorization_digest =
-            sorafs_manifest::compute_envelope_authorization_digest(&envelope)
-                .expect("envelope authorization digest");
+            sorafs_manifest::compute_envelope_authorization_digest(&envelope).unwrap();
         let council_signature = council_key.sign(&authorization_digest);
         envelope
             .council_signatures
@@ -2759,10 +1943,8 @@ mod app_api_integration_tests {
                 signer: council_key.verifying_key().to_bytes(),
                 signature: council_signature.to_bytes().to_vec(),
             });
-
         ProjectionProviderFixture { advert, envelope }
     }
-
     fn app_state_with_projection_provider_fixture(
         fixture: &ProjectionProviderFixture,
     ) -> (crate::SharedAppState, tempfile::TempDir) {
@@ -2774,10 +1956,10 @@ mod app_api_integration_tests {
                 .map(|signature| signature.signer),
             1,
         )
-        .expect("fixture council policy");
+        .unwrap();
         let admission =
             crate::sorafs::AdmissionRegistry::from_envelopes(policy, [fixture.envelope.clone()])
-                .expect("fixture envelope must validate");
+                .unwrap();
         let mut cache = crate::sorafs::ProviderAdvertCache::new(
             vec![
                 sorafs_manifest::CapabilityType::ToriiGateway,
@@ -2787,8 +1969,7 @@ mod app_api_integration_tests {
         );
         cache
             .ingest(fixture.advert.clone(), fixture.issued_at())
-            .expect("ingest fixture advert");
-
+            .unwrap();
         let (node, dir) = projection_query_sorafs_node_with_temp_storage();
         (
             crate::tests_runtime_handlers::reconfigure_sorafs_runtime_for_tests(
@@ -2799,7 +1980,6 @@ mod app_api_integration_tests {
             dir,
         )
     }
-
     async fn publish_asset_holder_checkpoint_with_real_manifests(
         state: &Arc<iroha_core::state::State>,
     ) -> Vec<(QueryProjectionShardArchive, sorafs_manifest::ManifestV1)> {
@@ -2813,12 +1993,8 @@ mod app_api_integration_tests {
             },
         )
         .await
-        .expect("projection catalog");
-        assert!(
-            !catalog.entries.is_empty(),
-            "fixture should produce holder shards"
-        );
-
+        .unwrap();
+        assert!(!catalog.entries.is_empty());
         let mut checkpoint_shards = Vec::new();
         let mut published = Vec::new();
         for (index, entry) in catalog.entries.iter().enumerate() {
@@ -2831,15 +2007,10 @@ mod app_api_integration_tests {
                 },
             )
             .await
-            .expect("projection shard export");
-            let (_, _, manifest) = query_projection_archive_storage_artifacts(&archive)
-                .expect("projection archive storage artifacts");
-            let manifest_digest = iroha_data_model::da::types::BlobDigest::new(
-                manifest
-                    .digest()
-                    .expect("digest projection archive manifest")
-                    .into(),
-            );
+            .unwrap();
+            let (_, _, manifest) = query_projection_archive_storage_artifacts(&archive).unwrap();
+            let manifest_digest =
+                iroha_data_model::da::types::BlobDigest::new(manifest.digest().unwrap().into());
             checkpoint_shards.push(
                 archive
                     .clone()
@@ -2849,19 +2020,18 @@ mod app_api_integration_tests {
                             [index.wrapping_add(1) as u8; 32],
                         ),
                     )
-                    .expect("checkpoint shard"),
+                    .unwrap(),
             );
             published.push((archive, manifest));
         }
         state.publish_query_projection_checkpoint(1_714_111_000, checkpoint_shards);
         published
     }
-
     fn i105_literal(account_id: &AccountId) -> String {
         let i105 = account_id
             .to_account_address()
             .and_then(|address| address.to_i105())
-            .expect("i105 encoding should succeed");
+            .unwrap();
         i105
     }
 }

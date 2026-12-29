@@ -3000,17 +3000,55 @@ mod tests {
         })
     }
 
-    fn por_entry(seed: u8) -> ReputationJournalEntryV1 {
+    fn try_por_entry(
+        payload: ReputationJournalPayloadV1,
+    ) -> Result<ReputationJournalEntryV1, ReputationJournalValidationError> {
         let policy = policy();
+        try_por_entry_for_policy(&policy, payload)
+    }
+
+    fn try_por_entry_for_policy(
+        policy: &ReputationJournalAuthorityPolicyV1,
+        payload: ReputationJournalPayloadV1,
+    ) -> Result<ReputationJournalEntryV1, ReputationJournalValidationError> {
         ReputationJournalEntryV1::try_new(
             ProviderId::new([0x22; 32]),
             policy.canonical_digest().expect("policy digest"),
             policy.por_recorder_authority.clone(),
             SOURCE_TIME,
             None,
-            por_payload(seed),
+            payload,
         )
-        .expect("valid PoR entry")
+    }
+
+    fn por_entry(seed: u8) -> ReputationJournalEntryV1 {
+        try_por_entry(por_payload(seed)).expect("valid PoR entry")
+    }
+
+    fn try_token_entry(
+        policy: &ReputationJournalAuthorityPolicyV1,
+        outcome: StreamTokenValidationOutcomeV1,
+    ) -> Result<ReputationJournalEntryV1, ReputationJournalValidationError> {
+        ReputationJournalEntryV1::try_new(
+            ProviderId::new([0x22; 32]),
+            policy.canonical_digest().expect("policy digest"),
+            policy.token_recorder_authority.clone(),
+            SOURCE_TIME,
+            None,
+            ReputationJournalPayloadV1::StreamTokenValidation(outcome),
+        )
+    }
+
+    #[cfg(feature = "json")]
+    fn insert_legacy_token_identity_aliases(fields: &mut norito::json::Map) {
+        fields.insert(
+            "validation_id".to_owned(),
+            norito::json::Value::String("11".repeat(32)),
+        );
+        fields.insert(
+            "request_digest".to_owned(),
+            norito::json::Value::String("12".repeat(32)),
+        );
     }
 
     fn finalized_event(
@@ -3018,13 +3056,31 @@ mod tests {
         event_index: u32,
         seed: u8,
     ) -> ReputationJournalFinalizedEventV1 {
+        event_record(
+            sequence,
+            5,
+            BLOCK_HASH,
+            event_index,
+            RECORDED_AT,
+            por_entry(seed),
+        )
+    }
+
+    fn event_record(
+        sequence: u64,
+        block_height: u64,
+        block_hash: [u8; 32],
+        event_index: u32,
+        recorded_at_unix_ms: u64,
+        entry: ReputationJournalEntryV1,
+    ) -> ReputationJournalFinalizedEventV1 {
         ReputationJournalFinalizedEventV1 {
             sequence,
-            block_height: 5,
-            block_hash: BLOCK_HASH,
+            block_height,
+            block_hash,
             event_index,
-            recorded_at_unix_ms: RECORDED_AT,
-            entry: por_entry(seed),
+            recorded_at_unix_ms,
+            entry,
         }
     }
 
@@ -3296,26 +3352,25 @@ mod tests {
     #[test]
     fn historical_finalized_event_rejects_an_inert_finalized_view() {
         let event = finalized_event(1, 0, 3);
-        let mut cursor = finalized_cursor();
-        cursor.block_hash = [0; 32];
-        assert_eq!(
-            event.validate(cursor),
-            Err(ReputationJournalValidationError::InvalidFinalizedCursor)
-        );
-
-        let mut cursor = finalized_cursor();
-        cursor.finalized_at_unix_ms = 0;
-        assert_eq!(
-            event.validate(cursor),
-            Err(ReputationJournalValidationError::InvalidFinalizedCursor)
-        );
-
-        let mut cursor = finalized_cursor();
-        cursor.finalized_at_unix_ms = u64::MAX;
-        assert_eq!(
-            event.validate(cursor),
-            Err(ReputationJournalValidationError::InvalidFinalizedCursor)
-        );
+        for cursor in [
+            ReputationJournalFinalizedCursorV1 {
+                block_hash: [0; 32],
+                ..finalized_cursor()
+            },
+            ReputationJournalFinalizedCursorV1 {
+                finalized_at_unix_ms: 0,
+                ..finalized_cursor()
+            },
+            ReputationJournalFinalizedCursorV1 {
+                finalized_at_unix_ms: u64::MAX,
+                ..finalized_cursor()
+            },
+        ] {
+            assert_eq!(
+                event.validate(cursor),
+                Err(ReputationJournalValidationError::InvalidFinalizedCursor)
+            );
+        }
     }
 
     #[test]
@@ -3330,15 +3385,8 @@ mod tests {
             outcome.responded_at_unix_ms = Some(SOURCE_TIME);
             outcome.verifier_latency_ms = Some(0);
 
-            let entry = ReputationJournalEntryV1::try_new(
-                ProviderId::new([0x22; 32]),
-                policy().canonical_digest().expect("policy digest"),
-                policy().por_recorder_authority,
-                SOURCE_TIME,
-                None,
-                payload,
-            )
-            .expect("whole-second source timestamps permit an exact zero-millisecond delta");
+            let entry = try_por_entry(payload)
+                .expect("whole-second source timestamps permit an exact zero-millisecond delta");
             let ReputationJournalPayloadV1::PorTerminal(outcome) = entry.payload else {
                 unreachable!()
             };
@@ -3357,14 +3405,7 @@ mod tests {
         };
         outcome.failed_samples = 1;
         assert_eq!(
-            ReputationJournalEntryV1::try_new(
-                ProviderId::new([0x22; 32]),
-                policy().canonical_digest().expect("policy digest"),
-                policy().por_recorder_authority,
-                SOURCE_TIME,
-                None,
-                payload,
-            ),
+            try_por_entry(payload),
             Err(ReputationJournalValidationError::ImpossiblePorStatus)
         );
 
@@ -3379,14 +3420,7 @@ mod tests {
         outcome.repair_task_id = Some([0x77; 32]);
         outcome.verifier_latency_ms = None;
         assert_eq!(
-            ReputationJournalEntryV1::try_new(
-                ProviderId::new([0x22; 32]),
-                policy().canonical_digest().expect("policy digest"),
-                policy().por_recorder_authority,
-                SOURCE_TIME,
-                None,
-                payload,
-            ),
+            try_por_entry(payload),
             Err(ReputationJournalValidationError::InvalidPorCounters)
         );
     }
@@ -3404,15 +3438,8 @@ mod tests {
         failed.proof_digest = None;
         failed.repair_task_id = Some([0x77; 32]);
         failed.verifier_latency_ms = None;
-        let failed_entry = ReputationJournalEntryV1::try_new(
-            ProviderId::new([0x22; 32]),
-            policy.canonical_digest().expect("policy digest"),
-            policy.por_recorder_authority.clone(),
-            SOURCE_TIME,
-            None,
-            failed_payload,
-        )
-        .expect("original failed PoR terminal");
+        let failed_entry = try_por_entry_for_policy(&policy, failed_payload)
+            .expect("original failed PoR terminal");
         let ReputationJournalPayloadV1::PorTerminal(failed) = &failed_entry.payload else {
             unreachable!()
         };
@@ -3441,15 +3468,8 @@ mod tests {
         excluded.proof_digest = None;
         excluded.repair_task_id = None;
         excluded.verifier_latency_ms = None;
-        let excluded_entry = ReputationJournalEntryV1::try_new(
-            ProviderId::new([0x22; 32]),
-            policy.canonical_digest().expect("policy digest"),
-            policy.por_recorder_authority.clone(),
-            SOURCE_TIME,
-            None,
-            excluded_payload.clone(),
-        )
-        .expect("non-attributable terminal");
+        let excluded_entry = try_por_entry_for_policy(&policy, excluded_payload.clone())
+            .expect("non-attributable terminal");
         let ReputationJournalPayloadV1::PorTerminal(excluded) = &excluded_entry.payload else {
             unreachable!()
         };
@@ -3462,14 +3482,7 @@ mod tests {
         };
         excluded.proof_digest = Some([0x99; 32]);
         assert_eq!(
-            ReputationJournalEntryV1::try_new(
-                ProviderId::new([0x22; 32]),
-                policy.canonical_digest().expect("policy digest"),
-                policy.por_recorder_authority,
-                SOURCE_TIME,
-                None,
-                excluded_payload,
-            ),
+            try_por_entry_for_policy(&policy, excluded_payload),
             Err(ReputationJournalValidationError::ImpossiblePorStatus)
         );
     }
@@ -3840,15 +3853,7 @@ mod tests {
             validated_at_unix_ms: SOURCE_TIME,
             status: StreamTokenValidationStatusV1::Accepted,
         };
-        let entry = ReputationJournalEntryV1::try_new(
-            ProviderId::new([0x22; 32]),
-            policy.canonical_digest().expect("policy digest"),
-            policy.token_recorder_authority.clone(),
-            SOURCE_TIME,
-            None,
-            ReputationJournalPayloadV1::StreamTokenValidation(accepted),
-        )
-        .expect("accepted token entry");
+        let entry = try_token_entry(&policy, accepted).expect("accepted token entry");
         entry
             .validate_against_policy(&policy)
             .expect("token recorder authority");
@@ -3878,14 +3883,7 @@ mod tests {
         malformed.status =
             StreamTokenValidationStatusV1::Excluded(StreamTokenExcludedKindV1::MalformedEncoding);
         assert_eq!(
-            ReputationJournalEntryV1::try_new(
-                ProviderId::new([0x22; 32]),
-                policy.canonical_digest().expect("policy digest"),
-                policy.token_recorder_authority.clone(),
-                SOURCE_TIME,
-                None,
-                ReputationJournalPayloadV1::StreamTokenValidation(malformed),
-            ),
+            try_token_entry(&policy, malformed),
             Err(ReputationJournalValidationError::TokenMaterialMismatch)
         );
 
@@ -3910,31 +3908,14 @@ mod tests {
                 }
                 _ => unreachable!(),
             };
-            assert_eq!(
-                ReputationJournalEntryV1::try_new(
-                    ProviderId::new([0x22; 32]),
-                    policy.canonical_digest().expect("policy digest"),
-                    policy.token_recorder_authority.clone(),
-                    SOURCE_TIME,
-                    None,
-                    ReputationJournalPayloadV1::StreamTokenValidation(invalid),
-                ),
-                Err(expected)
-            );
+            assert_eq!(try_token_entry(&policy, invalid), Err(expected));
         }
 
         let original_source = entry.source_id;
         let mut substituted_context = accepted;
         substituted_context.binding.request_context_digest[0] ^= 1;
-        let substituted = ReputationJournalEntryV1::try_new(
-            ProviderId::new([0x22; 32]),
-            policy.canonical_digest().expect("policy digest"),
-            policy.token_recorder_authority,
-            SOURCE_TIME,
-            None,
-            ReputationJournalPayloadV1::StreamTokenValidation(substituted_context),
-        )
-        .expect("substituted context remains structurally valid");
+        let substituted = try_token_entry(&policy, substituted_context)
+            .expect("substituted context remains structurally valid");
         assert_eq!(substituted.source_id, original_source);
         assert_ne!(substituted.event_id, entry.event_id);
         assert_ne!(
@@ -3947,14 +3928,7 @@ mod tests {
             let mut aliased =
                 norito::json::to_value(&accepted).expect("serialize token validation outcome");
             let fields = aliased.as_object_mut().expect("token outcome object");
-            fields.insert(
-                "validation_id".to_owned(),
-                norito::json::Value::String("11".repeat(32)),
-            );
-            fields.insert(
-                "request_digest".to_owned(),
-                norito::json::Value::String("12".repeat(32)),
-            );
+            insert_legacy_token_identity_aliases(fields);
             norito::json::value::from_value::<StreamTokenValidationOutcomeV1>(aliased)
                 .expect_err("legacy token identity aliases must be rejected beside the binding");
 
@@ -3981,14 +3955,7 @@ mod tests {
             assert!(!fields.contains_key("validation_id"));
             assert!(!fields.contains_key("request_digest"));
             fields.remove("binding");
-            fields.insert(
-                "validation_id".to_owned(),
-                norito::json::Value::String("11".repeat(32)),
-            );
-            fields.insert(
-                "request_digest".to_owned(),
-                norito::json::Value::String("12".repeat(32)),
-            );
+            insert_legacy_token_identity_aliases(fields);
             norito::json::value::from_value::<StreamTokenValidationOutcomeV1>(legacy)
                 .expect_err("caller-supplied legacy token identities must fail the V1 hard cut");
         }
@@ -4034,16 +4001,18 @@ mod tests {
         ));
 
         let large_events = (0..REPUTATION_JOURNAL_QUERY_MAX_ITEMS_V1)
-            .map(|index| ReputationJournalFinalizedEventV1 {
-                sequence: u64::try_from(index + 1).expect("bounded sequence"),
-                block_height: 5,
-                block_hash: BLOCK_HASH,
-                event_index: u32::try_from(index).expect("bounded event index"),
-                recorded_at_unix_ms: RECORDED_AT,
-                entry: resolved_dispute_entry(
-                    u32::try_from(index).expect("bounded dispute index"),
-                    "x".repeat(REPUTATION_JOURNAL_MAX_TEXT_BYTES_V1),
-                ),
+            .map(|index| {
+                event_record(
+                    u64::try_from(index + 1).expect("bounded sequence"),
+                    5,
+                    BLOCK_HASH,
+                    u32::try_from(index).expect("bounded event index"),
+                    RECORDED_AT,
+                    resolved_dispute_entry(
+                        u32::try_from(index).expect("bounded dispute index"),
+                        "x".repeat(REPUTATION_JOURNAL_MAX_TEXT_BYTES_V1),
+                    ),
+                )
             })
             .collect();
         assert!(matches!(
@@ -4152,22 +4121,8 @@ mod tests {
         )
         .expect("individually valid conflicting entry");
         let events = vec![
-            ReputationJournalFinalizedEventV1 {
-                sequence: 1,
-                block_height: 5,
-                block_hash: BLOCK_HASH,
-                event_index: 0,
-                recorded_at_unix_ms: RECORDED_AT,
-                entry: first,
-            },
-            ReputationJournalFinalizedEventV1 {
-                sequence: 2,
-                block_height: 5,
-                block_hash: BLOCK_HASH,
-                event_index: 1,
-                recorded_at_unix_ms: RECORDED_AT,
-                entry: second_entry,
-            },
+            event_record(1, 5, BLOCK_HASH, 0, RECORDED_AT, first),
+            event_record(2, 5, BLOCK_HASH, 1, RECORDED_AT, second_entry),
         ];
         assert_eq!(
             page(events).validate(),
@@ -4214,22 +4169,8 @@ mod tests {
         )
         .expect("resolve dispute");
         let events = vec![
-            ReputationJournalFinalizedEventV1 {
-                sequence: 1,
-                block_height: 4,
-                block_hash: [0x40; 32],
-                event_index: 9,
-                recorded_at_unix_ms: SOURCE_TIME - 500,
-                entry: opened.clone(),
-            },
-            ReputationJournalFinalizedEventV1 {
-                sequence: 2,
-                block_height: 5,
-                block_hash: BLOCK_HASH,
-                event_index: 0,
-                recorded_at_unix_ms: RECORDED_AT,
-                entry: resolved.clone(),
-            },
+            event_record(1, 4, [0x40; 32], 9, SOURCE_TIME - 500, opened.clone()),
+            event_record(2, 5, BLOCK_HASH, 0, RECORDED_AT, resolved.clone()),
         ];
         page(events)
             .validate()
@@ -4268,22 +4209,8 @@ mod tests {
             )
             .expect("substituted immutable dispute material remains structurally valid");
             let events = vec![
-                ReputationJournalFinalizedEventV1 {
-                    sequence: 1,
-                    block_height: 4,
-                    block_hash: [0x40; 32],
-                    event_index: 9,
-                    recorded_at_unix_ms: SOURCE_TIME - 500,
-                    entry: opened.clone(),
-                },
-                ReputationJournalFinalizedEventV1 {
-                    sequence: 2,
-                    block_height: 5,
-                    block_hash: BLOCK_HASH,
-                    event_index: 0,
-                    recorded_at_unix_ms: RECORDED_AT,
-                    entry: substituted,
-                },
+                event_record(1, 4, [0x40; 32], 9, SOURCE_TIME - 500, opened.clone()),
+                event_record(2, 5, BLOCK_HASH, 0, RECORDED_AT, substituted),
             ];
             assert_eq!(
                 page(events).validate(),

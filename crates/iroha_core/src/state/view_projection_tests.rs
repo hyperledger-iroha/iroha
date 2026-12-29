@@ -549,81 +549,14 @@ fn elections_mut_seeds_storage() {
 fn soracloud_runtime_records_are_visible_through_world_view() {
     let mut world = World::new();
     let service_name: Name = "portal".parse().expect("valid name");
-    let service_version = "2026.1".to_string();
-    let revision = SoraDeploymentBundleV1 {
-        schema_version: iroha_data_model::soracloud::SORA_DEPLOYMENT_BUNDLE_VERSION_V1,
-        container: iroha_data_model::soracloud::SoraContainerManifestV1 {
-            schema_version: iroha_data_model::soracloud::SORA_CONTAINER_MANIFEST_VERSION_V1,
-            runtime: iroha_data_model::soracloud::SoraContainerRuntimeV1::Ivm,
-            bundle_hash: Hash::new(b"bundle"),
-            bundle_path: "/bundle/service.ivm".to_string(),
-            entrypoint: "main".to_string(),
-            args: Vec::new(),
-            env: std::collections::BTreeMap::new(),
-            inrou: None,
-            required_config_names: Vec::new(),
-            required_secret_names: Vec::new(),
-            config_exports: Vec::new(),
-            capabilities: iroha_data_model::soracloud::SoraCapabilityPolicyV1 {
-                network: iroha_data_model::soracloud::SoraNetworkPolicyV1::Isolated,
-                allow_wallet_signing: false,
-                allow_state_writes: false,
-                allow_model_inference: false,
-                allow_model_training: false,
-            },
-            resources: iroha_data_model::soracloud::SoraResourceLimitsV1 {
-                cpu_millis: std::num::NonZeroU32::new(500).expect("nonzero"),
-                memory_bytes: std::num::NonZeroU64::new(16 * 1024 * 1024).expect("nonzero"),
-                ephemeral_storage_bytes: std::num::NonZeroU64::new(16 * 1024 * 1024)
-                    .expect("nonzero"),
-                max_open_files: std::num::NonZeroU32::new(256).expect("nonzero"),
-                max_tasks: std::num::NonZeroU16::new(16).expect("nonzero"),
-            },
-            lifecycle: iroha_data_model::soracloud::SoraLifecycleHooksV1 {
-                start_grace_secs: std::num::NonZeroU32::new(10).expect("nonzero"),
-                stop_grace_secs: std::num::NonZeroU32::new(10).expect("nonzero"),
-                healthcheck_path: Some("/health".to_string()),
-            },
-        },
-        service: iroha_data_model::soracloud::SoraServiceManifestV1 {
-            schema_version: iroha_data_model::soracloud::SORA_SERVICE_MANIFEST_VERSION_V1,
-            service_name: service_name.clone(),
-            service_version: service_version.clone(),
-            execution_plane:
-                iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::DeterministicService,
-            container: iroha_data_model::soracloud::SoraContainerManifestRefV1 {
-                manifest_hash: Hash::new(b"container"),
-                expected_schema_version:
-                    iroha_data_model::soracloud::SORA_CONTAINER_MANIFEST_VERSION_V1,
-            },
-            replicas: std::num::NonZeroU16::new(1).expect("nonzero"),
-            route: None,
-            rollout: iroha_data_model::soracloud::SoraRolloutPolicyV1 {
-                canary_percent: 0,
-                max_unavailable_replicas: 0,
-                health_window_secs: std::num::NonZeroU32::new(30).expect("nonzero"),
-                automatic_rollback_failures: std::num::NonZeroU32::new(1).expect("nonzero"),
-            },
-            economics: iroha_data_model::soracloud::SoraHttpServiceEconomicsV1::default(),
-            state_bindings: Vec::new(),
-            lease_volumes: Vec::new(),
-            handlers: vec![iroha_data_model::soracloud::SoraServiceHandlerV1 {
-                handler_name: "query".parse().expect("valid name"),
-                class: iroha_data_model::soracloud::SoraServiceHandlerClassV1::Query,
-                entrypoint: "serve_query".to_string(),
-                route_path: Some("/query".to_string()),
-                certified_response:
-                    iroha_data_model::soracloud::SoraCertifiedResponsePolicyV1::AuditReceipt,
-                mailbox: None,
-            }],
-            artifacts: vec![iroha_data_model::soracloud::SoraArtifactRefV1 {
-                kind: iroha_data_model::soracloud::SoraArtifactKindV1::StaticAsset,
-                artifact_hash: Hash::new(b"asset"),
-                artifact_path: "/public/index.html".to_string(),
-                handler_name: Some("query".parse().expect("valid name")),
-            }],
-        },
-    };
+    let revision = crate::soracloud_runtime::build_soracloud_hf_generated_service_bundle(
+        service_name.clone(),
+        "fixture-source",
+        "fixture-repository",
+        "fixture-revision",
+        "vision_model",
+    );
+    let service_version = revision.service.service_version.clone();
     world.soracloud_service_revisions_mut_for_testing().insert(
         (service_name.as_ref().to_owned(), service_version.clone()),
         revision,

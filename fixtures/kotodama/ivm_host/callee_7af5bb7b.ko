@@ -1,0 +1,4 @@
+
+seiyaku Callee {
+  view fn value() -> int { return 42; }
+}

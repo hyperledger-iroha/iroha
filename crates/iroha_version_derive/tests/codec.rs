@@ -1,4 +1,4 @@
-//! Versioned Norito codec tests for `iroha_version_derive`.
+//! Versioned Norito and JSON codec tests for `iroha_version_derive`.
 #[cfg(test)]
 mod tests {
     use iroha_version::{
@@ -12,7 +12,9 @@ mod tests {
         json::{JsonDeserialize, JsonSerialize},
     };
 
-    mod model_1 {
+    pub(super) mod model_1 {
+        #![allow(unused_results)]
+
         use super::*;
 
         declare_versioned!(VersionedMessage 1..3, Debug, Clone, iroha_macro::FromVariant);
@@ -56,7 +58,9 @@ mod tests {
         }
     }
 
-    mod model_2 {
+    pub(super) mod model_2 {
+        #![allow(unused_results)]
+
         use super::*;
 
         declare_versioned!(VersionedMessage 1..4, Debug, Clone, iroha_macro::FromVariant);
@@ -166,3 +170,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "json.rs"]
+mod json;

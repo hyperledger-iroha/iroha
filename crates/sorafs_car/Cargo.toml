@@ -15,6 +15,7 @@ manifest = [
     "dep:iroha_crypto",
     "dep:ed25519-dalek",
 ]
+reference-api = ["manifest", "sorafs_manifest/reference-api"]
 da_harness = [
     "manifest",
     "dep:eyre",
@@ -23,7 +24,7 @@ da_harness = [
     "dep:iroha_primitives",
 ]
 cli = [
-    "manifest",
+    "reference-api",
     "sorafs_manifest/pqc",
     "dep:ed25519-dalek",
     "dep:iroha_crypto",

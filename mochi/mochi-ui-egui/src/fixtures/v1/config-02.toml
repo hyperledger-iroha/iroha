@@ -1,0 +1,17 @@
+
+[nexus]
+enabled = true
+lane_count = 2
+
+[[nexus.lane_catalog]]
+index = 0
+alias = "core"
+dataspace = "universal"
+
+[sumeragi]
+msg_channel_cap_votes = 16
+
+[torii]
+  [torii.da_ingest]
+  replay_cache_store_dir = "./da/replay"
+  manifest_store_dir = "./da/manifests"

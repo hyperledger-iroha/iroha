@@ -1,0 +1,182 @@
+{
+  "schema": "sorafs.governance_dag.local_publish_index.v1",
+  "source": "filesystem",
+  "root": "__GOVERNANCE_ROOT__",
+  "generated_at": 1800000400,
+  "entry_count": 6,
+  "payload_kind_counts": {
+    "repair_audit": 1,
+    "reputation_snapshot": 1,
+    "appeal_finance_report": 1,
+    "appeal_finance_weekly_rollup": 1,
+    "appeal_finance_settlement_receipt": 1,
+    "proof_token_issuance": 1
+  },
+  "by_encoded_blake3": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": [
+      0
+    ],
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": [
+      1
+    ],
+    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd": [
+      2
+    ],
+    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc": [
+      3
+    ],
+    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee": [
+      4
+    ],
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff": [
+      5
+    ]
+  },
+  "by_payload_kind": {
+    "repair_audit": [
+      0
+    ],
+    "reputation_snapshot": [
+      1
+    ],
+    "appeal_finance_report": [
+      2
+    ],
+    "appeal_finance_weekly_rollup": [
+      3
+    ],
+    "appeal_finance_settlement_receipt": [
+      4
+    ],
+    "proof_token_issuance": [
+      5
+    ]
+  },
+  "entries": [
+    {
+      "position": 0,
+      "payload_kind": "repair_audit",
+      "encoded_path": "repairs/audit/00000000000000000001.to",
+      "json_path": "repairs/audit/00000000000000000001.json",
+      "encoded_blake3": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "encoded_len": 128,
+      "published_at_unix": 1800000300,
+      "labels": {
+        "ticket_id": "REP-123",
+        "status": "queued"
+      }
+    },
+    {
+      "position": 1,
+      "payload_kind": "reputation_snapshot",
+      "encoded_path": "reputation/snapshots/snapshot-a.to",
+      "json_path": "reputation/snapshots/snapshot-a.json",
+      "encoded_blake3": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "encoded_len": 256,
+      "published_at_unix": 1800000301,
+      "labels": {
+        "provider_count": 2
+      }
+    },
+    {
+      "position": 2,
+      "payload_kind": "appeal_finance_report",
+      "encoded_path": "appeals/finance/reports/case-appeal-dashboard/report.to",
+      "json_path": "appeals/finance/reports/case-appeal-dashboard/report.json",
+      "encoded_blake3": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "encoded_len": 320,
+      "published_at_unix": 1800000302,
+      "labels": {
+        "case_id": "case-appeal-dashboard",
+        "round_id": "round-1",
+        "report_id_hex": "42424242424242424242424242424242",
+        "outcome": "overturn",
+        "generated_at_unix_ms": 1800000090000,
+        "appeal_finance_config_version": "baseline-v1",
+        "deposit_xor": "420",
+        "refund_xor": "420",
+        "treasury_xor": "25",
+        "held_xor": "0",
+        "panel_size": 3,
+        "panel_reward_total_xor": "85",
+        "rewards_paid_total_xor": "60",
+        "rewards_forfeited_treasury_xor": "25",
+        "juror_payout_count": 2,
+        "no_show_count": 1
+      }
+    },
+    {
+      "position": 3,
+      "payload_kind": "appeal_finance_weekly_rollup",
+      "encoded_path": "appeals/finance/weekly/2026-W26/rollup.to",
+      "json_path": "appeals/finance/weekly/2026-W26/rollup.json",
+      "encoded_blake3": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "encoded_len": 384,
+      "published_at_unix": 1800000303,
+      "labels": {
+        "cycle": "2026-W26",
+        "generated_at_unix_ms": 1800000100000,
+        "report_count": 3,
+        "case_count": 2,
+        "config_version_count": 1,
+        "outcome_count": 2,
+        "juror_payout_count": 7,
+        "no_show_count": 1
+      }
+    },
+    {
+      "position": 4,
+      "payload_kind": "appeal_finance_settlement_receipt",
+      "encoded_path": "appeals/finance/settlement-receipts/case-appeal-dashboard/receipt.to",
+      "json_path": "appeals/finance/settlement-receipts/case-appeal-dashboard/receipt.json",
+      "encoded_blake3": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "encoded_len": 448,
+      "published_at_unix": 1800000304,
+      "labels": {
+        "case_id": "case-appeal-dashboard",
+        "round_id": "round-1",
+        "receipt_id_hex": "52525252525252525252525252525252",
+        "generated_at_unix_ms": 1800000110000,
+        "appeal_finance_config_version": "baseline-v1",
+        "appeal_finance_policy_digest_hex": "4444444444444444444444444444444444444444444444444444444444444444",
+        "outcome": "frivolous",
+        "escrow_id_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+        "submitted_step": "drawdown_non_refund",
+        "required_authority": "provider@sora",
+        "tx_hash_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "reconciliation_digest_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+        "reconciliation_status": "pending_forwarder_submission",
+        "observed_lifecycle_status": "locked",
+        "amount_xor": "420",
+        "deposit_xor": "420",
+        "refund_xor": "0",
+        "treasury_xor": "210",
+        "held_xor": "210",
+        "panel_size": 7,
+        "configured_signer_count": 1
+      }
+    },
+    {
+      "position": 5,
+      "payload_kind": "proof_token_issuance",
+      "encoded_path": "transparency/proof-tokens/61616161616161616161616161616161/issuance.to",
+      "json_path": "transparency/proof-tokens/61616161616161616161616161616161/issuance.json",
+      "encoded_blake3": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "encoded_len": 512,
+      "published_at_unix": 1800000305,
+      "labels": {
+        "token_id_hex": "61616161616161616161616161616161",
+        "issued_at_unix": 1800000305,
+        "expires_at_unix": 1800086705,
+        "moderation_action_code": 2,
+        "signer_key_hex": "6262626262626262626262626262626262626262626262626262626262626262",
+        "token_blake3_hex": "6363636363636363636363636363636363636363636363636363636363636363",
+        "blinded_digest_hex": "6464646464646464646464646464646464646464646464646464646464646464",
+        "entry_count": 2,
+        "first_entry_id": "denylist/global",
+        "evidence_digest_hex": "6565656565656565656565656565656565656565656565656565656565656565",
+        "policy_digest_hex": "6666666666666666666666666666666666666666666666666666666666666666"
+      }
+    }
+  ]
+}

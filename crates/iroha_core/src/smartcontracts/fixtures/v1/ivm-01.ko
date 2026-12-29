@@ -1,0 +1,10 @@
+
+                seiyaku LiquidityPolicy {
+                    error enum LiquidityError {
+                        BelowMinimum = 18,
+                    }
+
+                    kotoage fn reject() authorize("Test") {
+                        require(false, LiquidityError::BelowMinimum);
+                    }
+                }

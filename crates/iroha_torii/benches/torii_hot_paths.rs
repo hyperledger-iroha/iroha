@@ -500,6 +500,10 @@ async fn send_socket_request(
     std::hint::black_box(body.clone())
 }
 
+fn internal_error_response(error: String) -> axum::response::Response {
+    (StatusCode::INTERNAL_SERVER_ERROR, error).into_response()
+}
+
 fn signed_query_router(fixture: &QueryLoadFixture) -> Router {
     let query_store = fixture.query_store.clone();
     let state = Arc::clone(&fixture.state);
@@ -533,9 +537,7 @@ fn signed_query_router(fixture: &QueryLoadFixture) -> Router {
                 .await
                 {
                     Ok(response) => response.into_response(),
-                    Err(error) => {
-                        (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
-                    }
+                    Err(error) => internal_error_response(error.to_string()),
                 }
             }
         }),
@@ -555,9 +557,7 @@ fn accounts_query_router(fixture: &QueryLoadFixture) -> Router {
                     .await
                 {
                     Ok(response) => response.into_response(),
-                    Err(error) => {
-                        (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
-                    }
+                    Err(error) => internal_error_response(error.to_string()),
                 }
             }
         }),
@@ -584,9 +584,7 @@ fn account_assets_query_router(fixture: &QueryLoadFixture) -> Router {
                     .await
                     {
                         Ok(response) => response.into_response(),
-                        Err(error) => {
-                            (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
-                        }
+                        Err(error) => internal_error_response(error.to_string()),
                     }
                 }
             },
@@ -614,9 +612,7 @@ fn asset_holders_query_router(fixture: &QueryLoadFixture) -> Router {
                     .await
                     {
                         Ok(response) => response.into_response(),
-                        Err(error) => {
-                            (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
-                        }
+                        Err(error) => internal_error_response(error.to_string()),
                     }
                 }
             },
@@ -642,14 +638,19 @@ fn contracts_activity_router(fixture: &QueryLoadFixture) -> Router {
                     .await
                     {
                         Ok(response) => response.into_response(),
-                        Err(error) => {
-                            (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
-                        }
+                        Err(error) => internal_error_response(error.to_string()),
                     }
                 }
             },
         ),
     )
+}
+
+fn profile_pagination(profile: QueryLoadProfile) -> Pagination {
+    Pagination {
+        limit: Some(profile.page_limit as u64),
+        offset: 0,
+    }
 }
 
 fn account_alias_projection_envelope(profile: QueryLoadProfile) -> QueryEnvelope {
@@ -676,10 +677,7 @@ fn account_alias_projection_envelope(profile: QueryLoadProfile) -> QueryEnvelope
                 order: Order::Asc,
             },
         ],
-        pagination: Pagination {
-            limit: Some(profile.page_limit as u64),
-            offset: 0,
-        },
+        pagination: profile_pagination(profile),
         fetch_size: Some(profile.fetch_size as u64),
         count_mode: Some("bounded".to_owned()),
     }
@@ -698,10 +696,7 @@ fn asset_holders_envelope(profile: QueryLoadProfile) -> QueryEnvelope {
             key: FieldPath("quantity".to_owned()),
             order: Order::Desc,
         }],
-        pagination: Pagination {
-            limit: Some(profile.page_limit as u64),
-            offset: 0,
-        },
+        pagination: profile_pagination(profile),
         fetch_size: Some(profile.fetch_size as u64),
         count_mode: Some("bounded".to_owned()),
     }
@@ -736,10 +731,7 @@ fn account_assets_predicate_envelope(profile: QueryLoadProfile) -> QueryEnvelope
                 order: Order::Asc,
             },
         ],
-        pagination: Pagination {
-            limit: Some(profile.page_limit as u64),
-            offset: 0,
-        },
+        pagination: profile_pagination(profile),
         fetch_size: Some(profile.fetch_size as u64),
         count_mode: Some("bounded".to_owned()),
     }
@@ -792,10 +784,7 @@ fn generic_aggregate_envelope(profile: QueryLoadProfile) -> QueryEnvelope {
             key: FieldPath("primary_alias_domain".to_owned()),
             order: Order::Asc,
         }],
-        pagination: Pagination {
-            limit: Some(profile.page_limit as u64),
-            offset: 0,
-        },
+        pagination: profile_pagination(profile),
         fetch_size: Some(profile.fetch_size as u64),
         count_mode: Some("bounded".to_owned()),
     }
@@ -1062,6 +1051,62 @@ async fn run_signed_socket_profile(
     }
     assert_eq!(completed, profile.measured_ops);
     started.elapsed()
+}
+
+fn bench_app_http_workload(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    runtime: &tokio::runtime::Runtime,
+    profile: QueryLoadProfile,
+    router: Router,
+    template: HttpRequestTemplate,
+) {
+    group.bench_with_input(
+        BenchmarkId::new(profile.workload.label(), profile.name),
+        &profile,
+        |b, profile| {
+            b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
+                    total += runtime.block_on(run_app_http_profile(
+                        *profile,
+                        router.clone(),
+                        template.clone(),
+                    ));
+                }
+                total
+            });
+        },
+    );
+}
+
+fn bench_app_socket_workload(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    runtime: &tokio::runtime::Runtime,
+    profile: QueryLoadProfile,
+    client: reqwest::Client,
+    server: SocketBenchServer,
+    base_url: String,
+    template: HttpRequestTemplate,
+) {
+    group.bench_with_input(
+        BenchmarkId::new(profile.workload.label(), profile.name),
+        &profile,
+        |b, profile| {
+            b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
+                    total += runtime.block_on(run_app_socket_profile(
+                        *profile,
+                        client.clone(),
+                        base_url.clone(),
+                        template.clone(),
+                    ));
+                }
+                total
+            });
+        },
+    );
+    runtime.block_on(server.shutdown());
 }
 
 fn bench_signed_query_verify(c: &mut Criterion) {
@@ -1350,23 +1395,7 @@ fn bench_query_http_sustained(c: &mut Criterion) {
                     "/v1/accounts/query",
                     &account_alias_projection_envelope(profile),
                 );
-                group.bench_with_input(
-                    BenchmarkId::new(profile.workload.label(), profile.name),
-                    &profile,
-                    |b, profile| {
-                        b.iter_custom(|iters| {
-                            let mut total = Duration::ZERO;
-                            for _ in 0..iters {
-                                total += runtime.block_on(run_app_http_profile(
-                                    *profile,
-                                    router.clone(),
-                                    template.clone(),
-                                ));
-                            }
-                            total
-                        });
-                    },
-                );
+                bench_app_http_workload(&mut group, &runtime, profile, router, template);
             }
             QueryLoadWorkload::AccountAssetsPredicate => {
                 let router = account_assets_query_router(&fixture);
@@ -1377,23 +1406,7 @@ fn bench_query_http_sustained(c: &mut Criterion) {
                     ),
                     &account_assets_predicate_envelope(profile),
                 );
-                group.bench_with_input(
-                    BenchmarkId::new(profile.workload.label(), profile.name),
-                    &profile,
-                    |b, profile| {
-                        b.iter_custom(|iters| {
-                            let mut total = Duration::ZERO;
-                            for _ in 0..iters {
-                                total += runtime.block_on(run_app_http_profile(
-                                    *profile,
-                                    router.clone(),
-                                    template.clone(),
-                                ));
-                            }
-                            total
-                        });
-                    },
-                );
+                bench_app_http_workload(&mut group, &runtime, profile, router, template);
             }
             QueryLoadWorkload::AssetHolders => {
                 let router = asset_holders_query_router(&fixture);
@@ -1401,44 +1414,12 @@ fn bench_query_http_sustained(c: &mut Criterion) {
                     format!("/v1/assets/{}/holders/query", fixture.asset_definition_id),
                     &asset_holders_envelope(profile),
                 );
-                group.bench_with_input(
-                    BenchmarkId::new(profile.workload.label(), profile.name),
-                    &profile,
-                    |b, profile| {
-                        b.iter_custom(|iters| {
-                            let mut total = Duration::ZERO;
-                            for _ in 0..iters {
-                                total += runtime.block_on(run_app_http_profile(
-                                    *profile,
-                                    router.clone(),
-                                    template.clone(),
-                                ));
-                            }
-                            total
-                        });
-                    },
-                );
+                bench_app_http_workload(&mut group, &runtime, profile, router, template);
             }
             QueryLoadWorkload::ContractActivityPredicate => {
                 let router = contracts_activity_router(&fixture);
                 let template = HttpRequestTemplate::get(contracts_activity_uri(&fixture, profile));
-                group.bench_with_input(
-                    BenchmarkId::new(profile.workload.label(), profile.name),
-                    &profile,
-                    |b, profile| {
-                        b.iter_custom(|iters| {
-                            let mut total = Duration::ZERO;
-                            for _ in 0..iters {
-                                total += runtime.block_on(run_app_http_profile(
-                                    *profile,
-                                    router.clone(),
-                                    template.clone(),
-                                ));
-                            }
-                            total
-                        });
-                    },
-                );
+                bench_app_http_workload(&mut group, &runtime, profile, router, template);
             }
             QueryLoadWorkload::GenericAggregate => {
                 let router = accounts_query_router(&fixture);
@@ -1446,23 +1427,7 @@ fn bench_query_http_sustained(c: &mut Criterion) {
                     "/v1/accounts/query",
                     &generic_aggregate_envelope(profile),
                 );
-                group.bench_with_input(
-                    BenchmarkId::new(profile.workload.label(), profile.name),
-                    &profile,
-                    |b, profile| {
-                        b.iter_custom(|iters| {
-                            let mut total = Duration::ZERO;
-                            for _ in 0..iters {
-                                total += runtime.block_on(run_app_http_profile(
-                                    *profile,
-                                    router.clone(),
-                                    template.clone(),
-                                ));
-                            }
-                            total
-                        });
-                    },
-                );
+                bench_app_http_workload(&mut group, &runtime, profile, router, template);
             }
         }
     }
@@ -1524,25 +1489,9 @@ fn bench_query_http_socket_sustained(c: &mut Criterion) {
                     "/v1/accounts/query",
                     &account_alias_projection_envelope(profile),
                 );
-                group.bench_with_input(
-                    BenchmarkId::new(profile.workload.label(), profile.name),
-                    &profile,
-                    |b, profile| {
-                        b.iter_custom(|iters| {
-                            let mut total = Duration::ZERO;
-                            for _ in 0..iters {
-                                total += runtime.block_on(run_app_socket_profile(
-                                    *profile,
-                                    client.clone(),
-                                    base_url.clone(),
-                                    template.clone(),
-                                ));
-                            }
-                            total
-                        });
-                    },
+                bench_app_socket_workload(
+                    &mut group, &runtime, profile, client, server, base_url, template,
                 );
-                runtime.block_on(server.shutdown());
             }
             QueryLoadWorkload::AccountAssetsPredicate => {
                 let server = runtime.block_on(SocketBenchServer::spawn(
@@ -1556,25 +1505,9 @@ fn bench_query_http_socket_sustained(c: &mut Criterion) {
                     ),
                     &account_assets_predicate_envelope(profile),
                 );
-                group.bench_with_input(
-                    BenchmarkId::new(profile.workload.label(), profile.name),
-                    &profile,
-                    |b, profile| {
-                        b.iter_custom(|iters| {
-                            let mut total = Duration::ZERO;
-                            for _ in 0..iters {
-                                total += runtime.block_on(run_app_socket_profile(
-                                    *profile,
-                                    client.clone(),
-                                    base_url.clone(),
-                                    template.clone(),
-                                ));
-                            }
-                            total
-                        });
-                    },
+                bench_app_socket_workload(
+                    &mut group, &runtime, profile, client, server, base_url, template,
                 );
-                runtime.block_on(server.shutdown());
             }
             QueryLoadWorkload::AssetHolders => {
                 let server = runtime.block_on(SocketBenchServer::spawn(
@@ -1585,25 +1518,9 @@ fn bench_query_http_socket_sustained(c: &mut Criterion) {
                     format!("/v1/assets/{}/holders/query", fixture.asset_definition_id),
                     &asset_holders_envelope(profile),
                 );
-                group.bench_with_input(
-                    BenchmarkId::new(profile.workload.label(), profile.name),
-                    &profile,
-                    |b, profile| {
-                        b.iter_custom(|iters| {
-                            let mut total = Duration::ZERO;
-                            for _ in 0..iters {
-                                total += runtime.block_on(run_app_socket_profile(
-                                    *profile,
-                                    client.clone(),
-                                    base_url.clone(),
-                                    template.clone(),
-                                ));
-                            }
-                            total
-                        });
-                    },
+                bench_app_socket_workload(
+                    &mut group, &runtime, profile, client, server, base_url, template,
                 );
-                runtime.block_on(server.shutdown());
             }
             QueryLoadWorkload::ContractActivityPredicate => {
                 let server = runtime.block_on(SocketBenchServer::spawn(contracts_activity_router(
@@ -1611,25 +1528,9 @@ fn bench_query_http_socket_sustained(c: &mut Criterion) {
                 )));
                 let base_url = server.base_url.clone();
                 let template = HttpRequestTemplate::get(contracts_activity_uri(&fixture, profile));
-                group.bench_with_input(
-                    BenchmarkId::new(profile.workload.label(), profile.name),
-                    &profile,
-                    |b, profile| {
-                        b.iter_custom(|iters| {
-                            let mut total = Duration::ZERO;
-                            for _ in 0..iters {
-                                total += runtime.block_on(run_app_socket_profile(
-                                    *profile,
-                                    client.clone(),
-                                    base_url.clone(),
-                                    template.clone(),
-                                ));
-                            }
-                            total
-                        });
-                    },
+                bench_app_socket_workload(
+                    &mut group, &runtime, profile, client, server, base_url, template,
                 );
-                runtime.block_on(server.shutdown());
             }
             QueryLoadWorkload::GenericAggregate => {
                 let server =
@@ -1639,25 +1540,9 @@ fn bench_query_http_socket_sustained(c: &mut Criterion) {
                     "/v1/accounts/query",
                     &generic_aggregate_envelope(profile),
                 );
-                group.bench_with_input(
-                    BenchmarkId::new(profile.workload.label(), profile.name),
-                    &profile,
-                    |b, profile| {
-                        b.iter_custom(|iters| {
-                            let mut total = Duration::ZERO;
-                            for _ in 0..iters {
-                                total += runtime.block_on(run_app_socket_profile(
-                                    *profile,
-                                    client.clone(),
-                                    base_url.clone(),
-                                    template.clone(),
-                                ));
-                            }
-                            total
-                        });
-                    },
+                bench_app_socket_workload(
+                    &mut group, &runtime, profile, client, server, base_url, template,
                 );
-                runtime.block_on(server.shutdown());
             }
         }
     }

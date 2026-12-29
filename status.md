@@ -1,6 +1,38 @@
 # Status
 
-Last updated: 2026-08-01
+Last updated: 2026-08-11
+
+## 2026-08-11 First-party Rust source-budget hard ceiling achieved
+
+- Extended the source-file budget to count every indexed and unignored
+  untracked first-party `.rs` file in the candidate tree, excluding only
+  `vendor/`. The schema-2 baseline fixes the 4,638,696-line starting point,
+  ratchets every net reduction, refuses aggregate baseline growth, and keeps
+  the 4,174,826 hard 10% ceiling distinct from the 4,128,696 working target.
+- Exercised the schema-2 build profiler against the reduced ordinary-member
+  graph in an isolated offline target directory on arm64 macOS. The mixed-cache
+  build completed in 996.48 seconds with 446 rebuilt and 166 fresh Cargo units,
+  12,143,525,888 bytes peak process-tree RSS, and 70,766,968,035 target bytes.
+  The immediate same-fingerprint warm run completed in 0.584 seconds with all
+  612 units fresh, zero rebuilt, and 165,937,152 bytes peak RSS.
+- The final candidate tree contains 4,174,682 Rust lines, a reduction of
+  464,014 lines, or 10.003% of the baseline. This clears the hard ceiling by
+  144 lines; the lower working target remains open by 45,986 lines. Extracted
+  or newly generated Rust parts remain counted, so file splitting alone cannot
+  improve the aggregate result.
+- Source tranches use scoped formatting, diff/no-index hygiene, ordered
+  inventory, and strict duplication audits as static parity evidence. All 63
+  focused source-budget, profiling, target-inventory, and release-gate
+  regressions plus 17 build-support tests pass. Downward per-file and aggregate
+  ratchets are refreshed, and the full source-budget guard reports zero
+  findings. The hard reduction is complete; the lower working target and broad
+  release validation remain open.
+- The reduced default-member graph passes an offline locked `cargo check`, and
+  `iroha_core --lib --no-run` plus focused Iroha test-network and Izanami suites
+  compile or pass after fixture and extraction repairs. The default check still
+  reports 33 audited dead-code warnings in retained proof, consensus, and
+  detached-state scaffolding; these were not suppressed or removed merely to
+  make the warning count green.
 
 ## 2026-08-01 ABI-21 SDK/native gate closure in progress
 

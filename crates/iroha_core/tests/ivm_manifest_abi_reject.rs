@@ -5,8 +5,9 @@ use std::{borrow::Cow, num::NonZeroU64, sync::Arc};
 
 use iroha_core::smartcontracts::Execute; // bring trait for `.execute()` on ISIs
 use iroha_core::{
-    governance::manifest::LaneManifestRegistry, prelude::World,
-    smartcontracts::ivm::cache::IvmCache, state::State, tx::TransactionRejectionReason,
+    governance::manifest::LaneManifestRegistry, kura::Kura, prelude::World,
+    query::store::LiveQueryStore, smartcontracts::ivm::cache::IvmCache, state::State,
+    tx::TransactionRejectionReason,
 };
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
@@ -15,7 +16,6 @@ use iroha_data_model::{
     smart_contract::manifest,
 };
 use ivm::{ProgramMetadata, encoding};
-use nonzero_ext::nonzero;
 
 const TEST_GAS_LIMIT: u64 = 1_000_000;
 
@@ -135,28 +135,138 @@ fn install_current_lane_manifest_registry(state: &State) {
     ));
 }
 
+struct ManifestAdmissionFixture {
+    state: State,
+    account_id: AccountId,
+    chain: ChainId,
+    keypair: KeyPair,
+}
+
+fn manifest_admission_fixture() -> ManifestAdmissionFixture {
+    let keypair = checked_random_ivm_manifest_keypair();
+    let account_id = AccountId::of(keypair.public_key().clone());
+    let domain_id = DomainId::try_new("wonderland", "universal").unwrap();
+    let world = World::with(
+        [Domain::new(domain_id).build(&account_id)],
+        [Account::new(account_id.clone()).build(&account_id)],
+        std::iter::empty::<AssetDefinition>(),
+    );
+    let chain: ChainId = "chain".parse().unwrap();
+    let state = State::new_with_chain_for_testing(
+        world,
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+        chain.clone(),
+    );
+    install_current_lane_manifest_registry(&state);
+    ManifestAdmissionFixture {
+        state,
+        account_id,
+        chain,
+        keypair,
+    }
+}
+
+fn manifest_block_header(height: u64) -> iroha_data_model::block::BlockHeader {
+    iroha_data_model::block::BlockHeader::new(
+        NonZeroU64::new(height).expect("nonzero manifest admission height"),
+        None,
+        None,
+        None,
+        0,
+        0,
+    )
+}
+
+fn install_manifest_directly(
+    fixture: &ManifestAdmissionFixture,
+    code_hash: iroha_crypto::Hash,
+    manifest: manifest::ContractManifest,
+) {
+    let mut block = fixture.state.block(manifest_block_header(1));
+    let mut transaction = block.transaction();
+    let permission: iroha_data_model::permission::Permission =
+        iroha_executor_data_model::permission::smart_contract::CanRegisterSmartContractCode.into();
+    Grant::account_permission(permission, fixture.account_id.clone())
+        .execute(&fixture.account_id, &mut transaction)
+        .expect("grant permission");
+    transaction
+        .world
+        .contract_manifests_mut_for_testing()
+        .insert(code_hash, manifest.signed(&fixture.keypair));
+    transaction.apply();
+    let _ = block.commit();
+}
+
+fn register_and_activate_contract(
+    fixture: &ManifestAdmissionFixture,
+    program: Vec<u8>,
+    manifest: manifest::ContractManifest,
+    deploy_nonce: u64,
+) -> ContractAddress {
+    let code_hash = manifest
+        .code_hash
+        .expect("verified contract manifest must bind its artifact hash");
+    let contract_address = ContractAddress::derive(
+        iroha_data_model::account::address::chain_discriminant(),
+        &fixture.account_id,
+        deploy_nonce,
+        DataSpaceId::UNIVERSAL,
+    )
+    .expect("derive manifest admission contract address");
+    let mut block = fixture.state.block(manifest_block_header(1));
+    let mut transaction = block.transaction();
+    let permission: iroha_data_model::permission::Permission =
+        iroha_executor_data_model::permission::smart_contract::CanRegisterSmartContractCode.into();
+    Grant::account_permission(permission, fixture.account_id.clone())
+        .execute(&fixture.account_id, &mut transaction)
+        .expect("grant permission");
+    iroha_data_model::isi::smart_contract_code::RegisterSmartContractBytes {
+        code_hash,
+        code: program,
+    }
+    .execute(&fixture.account_id, &mut transaction)
+    .expect("register exact contract artifact");
+    iroha_data_model::isi::smart_contract_code::RegisterSmartContractCode {
+        manifest: manifest.signed(&fixture.keypair),
+    }
+    .execute(&fixture.account_id, &mut transaction)
+    .expect("register exact contract manifest");
+    Register::account(Account::new(contract_address.subject_id()))
+        .execute(&fixture.account_id, &mut transaction)
+        .expect("register non-signable contract-subject account");
+    iroha_data_model::isi::smart_contract_code::ActivateContractInstance {
+        contract_address: contract_address.clone(),
+        code_hash,
+    }
+    .execute(&fixture.account_id, &mut transaction)
+    .expect("activate manifest admission contract");
+    transaction.apply();
+    let _ = block.commit();
+    contract_address
+}
+
+fn validate_manifest_program(
+    fixture: &ManifestAdmissionFixture,
+    program: Vec<u8>,
+    metadata: Metadata,
+) -> iroha_data_model::transaction::signed::TransactionResultInner {
+    let mut block = fixture.state.block(manifest_block_header(2));
+    let transaction = iroha_data_model::transaction::TransactionBuilder::new(
+        fixture.chain.clone(),
+        fixture.account_id.clone(),
+        fee_payment_with_gas_limit(TEST_GAS_LIMIT),
+    )
+    .with_metadata(metadata)
+    .with_executable(Executable::Ivm(IvmBytecode::from_compiled(program)))
+    .sign(fixture.keypair.private_key());
+    let accepted = iroha_core::tx::AcceptedTransaction::new_unchecked(Cow::Owned(transaction));
+    block.validate_transaction(accepted, &mut IvmCache::new()).1
+}
+
 #[test]
 fn ivm_manifest_mismatched_abi_hash_rejected_at_admission() {
-    use iroha_core::{kura::Kura, query::store::LiveQueryStore};
-    use iroha_data_model::{
-        permission,
-        transaction::{Executable, TransactionBuilder},
-    };
-
-    // Build world with a domain and an authority account
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-
-    let kp = checked_random_ivm_manifest_keypair();
-    let (pubkey, _) = kp.clone().into_parts();
-    let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-    let account_id = AccountId::of(pubkey);
-    let domain = Domain::new(domain_id.clone()).build(&account_id);
-    let account = Account::new(account_id.clone()).build(&account_id);
-    let world = World::with([domain], [account], std::iter::empty::<AssetDefinition>());
-    let chain: ChainId = "chain".parse().unwrap();
-    let state = State::new_with_chain_for_testing(world, kura, query_handle, chain.clone());
-    install_current_lane_manifest_registry(&state);
+    let fixture = manifest_admission_fixture();
 
     // Prepare a minimal IVM program and its hashes
     let (prog, mut manifest) = minimal_contract_artifact(1);
@@ -168,44 +278,12 @@ fn ivm_manifest_mismatched_abi_hash_rejected_at_admission() {
     let mut wrong_abi = correct_abi;
     wrong_abi[0] ^= 0x5A; // flip a byte to make it wrong
 
-    // Block 1: grant permission and register a manifest with wrong abi_hash under the code_hash
-    let header1 =
-        iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block1 = state.block(header1);
-    let mut stx1 = block1.transaction();
-
-    // Grant CanRegisterSmartContractCode to the authority
-    let token = iroha_executor_data_model::permission::smart_contract::CanRegisterSmartContractCode;
-    let perm: permission::Permission = token.into();
-    Grant::account_permission(perm, account_id.clone())
-        .execute(&account_id, &mut stx1)
-        .expect("grant permission");
-
     // Register manifest with wrong abi_hash
     manifest.abi_hash = Some(iroha_crypto::Hash::prehashed(wrong_abi));
-    let manifest = manifest.signed(&kp);
-    stx1.world
-        .contract_manifests_mut_for_testing()
-        .insert(code_hash, manifest);
-    stx1.apply();
-    let _ = block1.commit();
+    install_manifest_directly(&fixture, code_hash, manifest);
 
     // Block 2: submit the IVM program; admission should reject due to abi_hash mismatch
-    let header2 =
-        iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-    let mut block2 = state.block(header2);
-    let tx = TransactionBuilder::new(
-        chain.clone(),
-        account_id.clone(),
-        fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-    )
-    .with_metadata(contract_entrypoint_metadata("main"))
-    .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-    .sign(kp.private_key());
-    let mut ivm_cache = IvmCache::new();
-
-    let accepted = iroha_core::tx::AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-    let (_hash, result) = block2.validate_transaction(accepted, &mut ivm_cache);
+    let result = validate_manifest_program(&fixture, prog, contract_entrypoint_metadata("main"));
     match result {
         Err(TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
             IvmAdmissionError::ManifestAbiHashMismatch(info),
@@ -221,100 +299,28 @@ fn ivm_manifest_mismatched_abi_hash_rejected_at_admission() {
 
 #[test]
 fn ivm_manifest_matching_abi_hash_accepted_at_admission() {
-    use iroha_core::{kura::Kura, query::store::LiveQueryStore};
-    use iroha_data_model::{
-        permission,
-        transaction::{Executable, TransactionBuilder},
-    };
-
-    // Build world with a domain and an authority account
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-
-    let kp = checked_random_ivm_manifest_keypair();
-    let (pubkey, _) = kp.clone().into_parts();
-    let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-    let account_id = AccountId::of(pubkey);
-    let domain = Domain::new(domain_id.clone()).build(&account_id);
-    let account = Account::new(account_id.clone()).build(&account_id);
-    let world = World::with([domain], [account], std::iter::empty::<AssetDefinition>());
-    let chain: ChainId = "chain".parse().unwrap();
-    let state = State::new_with_chain_for_testing(world, kura, query_handle, chain.clone());
-    install_current_lane_manifest_registry(&state);
+    let fixture = manifest_admission_fixture();
 
     // Prepare a minimal IVM program and its hashes
     let (prog, manifest) = minimal_contract_artifact(1);
-    let code_hash = manifest
-        .code_hash
-        .expect("verified contract manifest must bind its artifact hash");
-    let contract_address = ContractAddress::derive(
-        iroha_data_model::account::address::chain_discriminant(),
-        &account_id,
-        1,
-        DataSpaceId::UNIVERSAL,
-    )
-    .expect("derive manifest admission contract address");
     let policy = ivm::SyscallPolicy::AbiV1;
     let correct_abi = ivm::syscalls::compute_abi_hash(policy);
 
-    // Block 1: grant permission and register a manifest with correct abi_hash under the code_hash
-    let header1 =
-        iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block1 = state.block(header1);
-    let mut stx1 = block1.transaction();
-
-    // Grant permission
-    let token = iroha_executor_data_model::permission::smart_contract::CanRegisterSmartContractCode;
-    let perm: permission::Permission = token.into();
-    Grant::account_permission(perm, account_id.clone())
-        .execute(&account_id, &mut stx1)
-        .expect("grant permission");
-
     // Register and activate the exact self-describing artifact so raw dispatch
     // resolves through a live production contract identity.
-    iroha_data_model::isi::smart_contract_code::RegisterSmartContractBytes {
-        code_hash,
-        code: prog.clone(),
-    }
-    .execute(&account_id, &mut stx1)
-    .expect("register exact contract artifact");
     assert_eq!(
         manifest.abi_hash,
         Some(iroha_crypto::Hash::prehashed(correct_abi)),
         "verified contract manifest must bind the canonical ABI"
     );
-    let manifest = manifest.signed(&kp);
-    iroha_data_model::isi::smart_contract_code::RegisterSmartContractCode { manifest }
-        .execute(&account_id, &mut stx1)
-        .expect("register exact contract manifest");
-    Register::account(Account::new(contract_address.subject_id()))
-        .execute(&account_id, &mut stx1)
-        .expect("register non-signable contract-subject account");
-    iroha_data_model::isi::smart_contract_code::ActivateContractInstance {
-        contract_address: contract_address.clone(),
-        code_hash,
-    }
-    .execute(&account_id, &mut stx1)
-    .expect("activate manifest admission contract");
-    stx1.apply();
-    let _ = block1.commit();
+    let contract_address = register_and_activate_contract(&fixture, prog.clone(), manifest, 1);
 
     // Block 2: submit the IVM program; admission should accept due to matching abi_hash
-    let header2 =
-        iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-    let mut block2 = state.block(header2);
-    let tx = TransactionBuilder::new(
-        chain.clone(),
-        account_id.clone(),
-        fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-    )
-    .with_metadata(contract_dispatch_metadata("main", &contract_address))
-    .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-    .sign(kp.private_key());
-    let mut ivm_cache = IvmCache::new();
-
-    let accepted = iroha_core::tx::AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-    let (_hash, result) = block2.validate_transaction(accepted, &mut ivm_cache);
+    let result = validate_manifest_program(
+        &fixture,
+        prog,
+        contract_dispatch_metadata("main", &contract_address),
+    );
     assert!(
         result.is_ok(),
         "matching manifest abi_hash should allow admission, got {result:?}"
@@ -323,26 +329,7 @@ fn ivm_manifest_matching_abi_hash_accepted_at_admission() {
 
 #[test]
 fn ivm_manifest_without_abi_hash_is_rejected_at_admission() {
-    use iroha_core::{kura::Kura, query::store::LiveQueryStore};
-    use iroha_data_model::{
-        permission,
-        transaction::{Executable, TransactionBuilder},
-    };
-
-    // Build world with a domain and an authority account
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-
-    let kp = checked_random_ivm_manifest_keypair();
-    let (pubkey, _) = kp.clone().into_parts();
-    let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-    let account_id = AccountId::of(pubkey);
-    let domain = Domain::new(domain_id.clone()).build(&account_id);
-    let account = Account::new(account_id.clone()).build(&account_id);
-    let world = World::with([domain], [account], std::iter::empty::<AssetDefinition>());
-    let chain: ChainId = "chain".parse().unwrap();
-    let state = State::new_with_chain_for_testing(world, kura, query_handle, chain.clone());
-    install_current_lane_manifest_registry(&state);
+    let fixture = manifest_admission_fixture();
 
     // Prepare a minimal IVM program (v1) and its hashes
     let (prog, mut manifest) = minimal_contract_artifact(1);
@@ -350,44 +337,12 @@ fn ivm_manifest_without_abi_hash_is_rejected_at_admission() {
         .code_hash
         .expect("verified contract manifest must bind its artifact hash");
 
-    // Block 1: grant permission and register a manifest with only code_hash (no abi_hash)
-    let header1 =
-        iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block1 = state.block(header1);
-    let mut stx1 = block1.transaction();
-
-    // Grant permission
-    let token = iroha_executor_data_model::permission::smart_contract::CanRegisterSmartContractCode;
-    let perm: permission::Permission = token.into();
-    Grant::account_permission(perm, account_id.clone())
-        .execute(&account_id, &mut stx1)
-        .expect("grant permission");
-
     // Register manifest with code_hash only
     manifest.abi_hash = None;
-    let manifest = manifest.signed(&kp);
-    stx1.world
-        .contract_manifests_mut_for_testing()
-        .insert(code_hash, manifest);
-    stx1.apply();
-    let _ = block1.commit();
+    install_manifest_directly(&fixture, code_hash, manifest);
 
     // Block 2: a present V1 manifest is incomplete without its ABI binding.
-    let header2 =
-        iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-    let mut block2 = state.block(header2);
-    let tx = TransactionBuilder::new(
-        chain.clone(),
-        account_id.clone(),
-        fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-    )
-    .with_metadata(contract_entrypoint_metadata("main"))
-    .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-    .sign(kp.private_key());
-    let mut ivm_cache = IvmCache::new();
-
-    let accepted = iroha_core::tx::AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-    let (_hash, result) = block2.validate_transaction(accepted, &mut ivm_cache);
+    let result = validate_manifest_program(&fixture, prog, contract_entrypoint_metadata("main"));
     assert!(
         matches!(
             result,
@@ -401,93 +356,25 @@ fn ivm_manifest_without_abi_hash_is_rejected_at_admission() {
 
 #[test]
 fn ivm_manifest_matching_abi_hash_v1_accepted_at_admission() {
-    use iroha_core::{kura::Kura, query::store::LiveQueryStore};
-    use iroha_data_model::{
-        permission,
-        transaction::{Executable, TransactionBuilder},
-    };
-
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-
-    let kp = checked_random_ivm_manifest_keypair();
-    let (pubkey, _) = kp.clone().into_parts();
-    let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-    let account_id = AccountId::of(pubkey);
-    let domain = Domain::new(domain_id.clone()).build(&account_id);
-    let account = Account::new(account_id.clone()).build(&account_id);
-    let world = World::with([domain], [account], std::iter::empty::<AssetDefinition>());
-    let chain: ChainId = "chain".parse().unwrap();
-    let state = State::new_with_chain_for_testing(world, kura, query_handle, chain.clone());
-    install_current_lane_manifest_registry(&state);
+    let fixture = manifest_admission_fixture();
 
     let (prog, manifest) = minimal_contract_artifact(1);
-    let code_hash = manifest
-        .code_hash
-        .expect("verified contract manifest must bind its artifact hash");
-    let contract_address = ContractAddress::derive(
-        iroha_data_model::account::address::chain_discriminant(),
-        &account_id,
-        2,
-        DataSpaceId::UNIVERSAL,
-    )
-    .expect("derive manifest admission contract address");
     let abi_current = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
 
     // Block 1: grant permission and register manifest with v1 abi_hash
-    let header1 =
-        iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block1 = state.block(header1);
-    let mut stx1 = block1.transaction();
-    let token = iroha_executor_data_model::permission::smart_contract::CanRegisterSmartContractCode;
-    let perm: permission::Permission = token.into();
-    Grant::account_permission(perm, account_id.clone())
-        .execute(&account_id, &mut stx1)
-        .expect("grant permission");
-
-    iroha_data_model::isi::smart_contract_code::RegisterSmartContractBytes {
-        code_hash,
-        code: prog.clone(),
-    }
-    .execute(&account_id, &mut stx1)
-    .expect("register exact V1 contract artifact");
     assert_eq!(
         manifest.abi_hash,
         Some(iroha_crypto::Hash::prehashed(abi_current)),
         "verified V1 contract manifest must bind the canonical ABI"
     );
-    let manifest = manifest.signed(&kp);
-    iroha_data_model::isi::smart_contract_code::RegisterSmartContractCode { manifest }
-        .execute(&account_id, &mut stx1)
-        .expect("register exact V1 contract manifest");
-    Register::account(Account::new(contract_address.subject_id()))
-        .execute(&account_id, &mut stx1)
-        .expect("register non-signable V1 contract-subject account");
-    iroha_data_model::isi::smart_contract_code::ActivateContractInstance {
-        contract_address: contract_address.clone(),
-        code_hash,
-    }
-    .execute(&account_id, &mut stx1)
-    .expect("activate V1 manifest admission contract");
-    stx1.apply();
-    let _ = block1.commit();
+    let contract_address = register_and_activate_contract(&fixture, prog.clone(), manifest, 2);
 
     // Block 2: submit program; admission should accept
-    let header2 =
-        iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-    let mut block2 = state.block(header2);
-    let tx = TransactionBuilder::new(
-        chain.clone(),
-        account_id.clone(),
-        fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-    )
-    .with_metadata(contract_dispatch_metadata("main", &contract_address))
-    .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-    .sign(kp.private_key());
-    let mut ivm_cache = IvmCache::new();
-
-    let accepted = iroha_core::tx::AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-    let (_hash, result) = block2.validate_transaction(accepted, &mut ivm_cache);
+    let result = validate_manifest_program(
+        &fixture,
+        prog,
+        contract_dispatch_metadata("main", &contract_address),
+    );
     assert!(
         result.is_ok(),
         "v1 abi_hash should allow admission, got {result:?}"
@@ -496,25 +383,7 @@ fn ivm_manifest_matching_abi_hash_v1_accepted_at_admission() {
 
 #[test]
 fn ivm_manifest_unknown_syscall_rejected_before_execution() {
-    use iroha_core::{kura::Kura, query::store::LiveQueryStore};
-    use iroha_data_model::{
-        permission,
-        transaction::{Executable, TransactionBuilder},
-    };
-
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-
-    let kp = checked_random_ivm_manifest_keypair();
-    let (pubkey, _) = kp.clone().into_parts();
-    let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-    let account_id = AccountId::of(pubkey);
-    let domain = Domain::new(domain_id.clone()).build(&account_id);
-    let account = Account::new(account_id.clone()).build(&account_id);
-    let world = World::with([domain], [account], std::iter::empty::<AssetDefinition>());
-    let chain: ChainId = "chain".parse().unwrap();
-    let state = State::new_with_chain_for_testing(world, kura, query_handle, chain.clone());
-    install_current_lane_manifest_registry(&state);
+    let fixture = manifest_admission_fixture();
 
     let unknown_syscall = unlisted_syscall_number();
     let (valid_artifact, mut manifest) = minimal_contract_artifact(1);
@@ -527,42 +396,12 @@ fn ivm_manifest_unknown_syscall_rejected_before_execution() {
         "unknown-syscall artifact must have a distinct content hash"
     );
 
-    // Block 1: grant permission and register the manifest with the correct abi_hash.
-    let header1 =
-        iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block1 = state.block(header1);
-    let mut stx1 = block1.transaction();
-    let token = iroha_executor_data_model::permission::smart_contract::CanRegisterSmartContractCode;
-    let perm: permission::Permission = token.into();
-    Grant::account_permission(perm, account_id.clone())
-        .execute(&account_id, &mut stx1)
-        .expect("grant permission");
-
     manifest.code_hash = Some(code_hash);
     manifest.abi_hash = Some(iroha_crypto::Hash::prehashed(abi_hash));
-    let manifest = manifest.signed(&kp);
-    stx1.world
-        .contract_manifests_mut_for_testing()
-        .insert(code_hash, manifest);
-    stx1.apply();
-    let _ = block1.commit();
+    install_manifest_directly(&fixture, code_hash, manifest);
 
     // Block 2: submit the program with an unknown syscall; admission should reject before execution.
-    let header2 =
-        iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-    let mut block2 = state.block(header2);
-    let tx = TransactionBuilder::new(
-        chain.clone(),
-        account_id.clone(),
-        fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-    )
-    .with_metadata(contract_entrypoint_metadata("main"))
-    .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-    .sign(kp.private_key());
-    let mut ivm_cache = IvmCache::new();
-
-    let accepted = iroha_core::tx::AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-    let (_hash, result) = block2.validate_transaction(accepted, &mut ivm_cache);
+    let result = validate_manifest_program(&fixture, prog, contract_entrypoint_metadata("main"));
     assert!(
         matches!(
             result,

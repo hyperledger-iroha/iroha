@@ -51,18 +51,10 @@ fn ballot_proof_json_hex_hints_accept_prefixes() {
     use iroha_data_model::isi::governance::BallotProof;
     let root_hint = format!("blake2b32:0x{}", "aa".repeat(32));
     let nullifier = format!("0x{}", "bb".repeat(32));
-    let json = format!(
-        r#"{{
-            "backend": "halo2/ipa",
-            "envelope_bytes": "AAE=",
-            "root_hint": "{root_hint}",
-            "owner": null,
-            "nullifier": "{nullifier}",
-            "amount": null,
-            "duration_blocks": null,
-            "direction": null
-        }}"#
-    );
+    let json = format!(concat!(
+        include_str!("fixtures/v1/ballot-01.json.in"),
+        r#"        }}"#
+    ));
     let parsed: BallotProof = norito::json::from_str(&json).expect("parse");
     assert_eq!(parsed.root_hint, Some([0xAA; 32]));
     assert_eq!(parsed.nullifier, Some([0xBB; 32]));

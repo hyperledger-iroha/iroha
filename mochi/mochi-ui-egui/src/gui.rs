@@ -86,7 +86,7 @@ use mochi_core::{
     sandbox_root_for_workspace,
     supervisor::RestartPolicy,
     torii::{
-        ReadinessOptions, ReadinessSmokeOutcome, SmokeCommitOptions, StatusMetrics, ToriiErrorInfo,
+        ReadinessOptions, ReadinessSmokeOutcome, SmokeCommitOptions, ToriiErrorInfo,
         ToriiErrorKind, ToriiMetricsSnapshot, ToriiStatusSnapshot,
     },
     write_bootstrap_bundle,
@@ -139,8 +139,6 @@ const COMPOSER_MULTISIG_POLICY: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../fixtures/composer/multisig_policy.json"
 ));
-const SAMPLE_ALICE_PUBLIC_KEY: &str =
-    "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03";
 const SAMPLE_OTHER_PUBLIC_KEY: &str =
     "ed0120E9F632D3034BAB6BB26D92AC8FD93EF878D9C5E69E01B61B4C47101884EE2F99";
 const SAMPLE_ALICE_ACCOUNT_ID: &str = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D";
@@ -302,10 +300,7 @@ fn parse_cli_overrides() -> Result<ParsedCli, CliParseError> {
     Ok(parsed)
 }
 
-fn parse_cli_overrides_from<I>(args: I) -> Result<ParsedCli, CliParseError>
-where
-    I: IntoIterator<Item = OsString>,
-{
+fn parse_cli_overrides_from(args: Vec<OsString>) -> Result<ParsedCli, CliParseError> {
     let (command, args) = extract_cli_command(args)?;
     let mut overrides = CliOverrides::default();
     let mut iter = args.into_iter();
@@ -449,11 +444,9 @@ where
     })
 }
 
-fn extract_cli_command<I>(args: I) -> Result<(CliCommand, Vec<OsString>), CliParseError>
-where
-    I: IntoIterator<Item = OsString>,
-{
-    let mut args: Vec<OsString> = args.into_iter().collect();
+fn extract_cli_command(
+    mut args: Vec<OsString>,
+) -> Result<(CliCommand, Vec<OsString>), CliParseError> {
     let Some(first) = args.first() else {
         return Ok((CliCommand::Gui, args));
     };
@@ -593,18 +586,18 @@ fn env_value(key: &str) -> Result<Option<String>, CliParseError> {
     }
 }
 
-fn next_value<I>(iter: &mut I, flag: &str) -> Result<OsString, CliParseError>
-where
-    I: Iterator<Item = OsString>,
-{
+fn next_value(
+    iter: &mut std::vec::IntoIter<OsString>,
+    flag: &str,
+) -> Result<OsString, CliParseError> {
     iter.next()
         .ok_or_else(|| CliParseError::new(format!("expected value after {flag}")))
 }
 
-fn next_value_string<I>(iter: &mut I, flag: &str) -> Result<String, CliParseError>
-where
-    I: Iterator<Item = OsString>,
-{
+fn next_value_string(
+    iter: &mut std::vec::IntoIter<OsString>,
+    flag: &str,
+) -> Result<String, CliParseError> {
     next_value(iter, flag)?
         .into_string()
         .map_err(|_| CliParseError::new(format!("{flag} value must be valid UTF-8")))
@@ -1337,6 +1330,31 @@ impl ActivityView {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ActivityStreamKind {
+    Blocks,
+    Events,
+    Logs,
+}
+
+enum StreamControlAction {
+    None,
+    Connect,
+    Disconnect,
+}
+
+#[derive(Clone, Copy)]
+enum StatusPlotMetric {
+    QueueSize,
+    CommitLatency,
+}
+
+#[derive(Clone, Copy)]
+enum StatusDeltaMetric {
+    ViewChanges,
+    DaReschedules,
+}
+
 fn now_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1404,46 +1422,48 @@ enum ComposerInstructionKind {
 }
 
 impl ComposerInstructionKind {
-    fn label(self) -> &'static str {
+    fn metadata(self) -> (&'static str, InstructionPermission) {
         match self {
-            ComposerInstructionKind::MintAsset => "Mint asset",
-            ComposerInstructionKind::BurnAsset => "Burn asset",
-            ComposerInstructionKind::TransferAsset => "Transfer asset",
-            ComposerInstructionKind::RegisterAccount => "Register account",
-            ComposerInstructionKind::RegisterAssetDefinition => "Register asset definition",
-            ComposerInstructionKind::PublishSpaceDirectoryManifest => {
-                "Publish space directory manifest"
+            ComposerInstructionKind::MintAsset => ("Mint asset", InstructionPermission::MintAsset),
+            ComposerInstructionKind::BurnAsset => ("Burn asset", InstructionPermission::BurnAsset),
+            ComposerInstructionKind::TransferAsset => {
+                ("Transfer asset", InstructionPermission::TransferAsset)
             }
-            ComposerInstructionKind::RegisterPinManifest => "Register pin manifest",
-            ComposerInstructionKind::GrantRole => "Grant role",
-            ComposerInstructionKind::RevokeRole => "Revoke role",
-            ComposerInstructionKind::AccountAdmissionPolicy => "Account admission policy",
-            ComposerInstructionKind::MultisigPropose => "Multisig proposal",
+            ComposerInstructionKind::RegisterAccount => {
+                ("Register account", InstructionPermission::RegisterAccount)
+            }
+            ComposerInstructionKind::RegisterAssetDefinition => (
+                "Register asset definition",
+                InstructionPermission::RegisterAssetDefinition,
+            ),
+            ComposerInstructionKind::PublishSpaceDirectoryManifest => (
+                "Publish space directory manifest",
+                InstructionPermission::PublishSpaceDirectoryManifest,
+            ),
+            ComposerInstructionKind::RegisterPinManifest => (
+                "Register pin manifest",
+                InstructionPermission::RegisterPinManifest,
+            ),
+            ComposerInstructionKind::GrantRole => ("Grant role", InstructionPermission::GrantRole),
+            ComposerInstructionKind::RevokeRole => {
+                ("Revoke role", InstructionPermission::RevokeRole)
+            }
+            ComposerInstructionKind::AccountAdmissionPolicy => (
+                "Account admission policy",
+                InstructionPermission::AccountAdmissionPolicy,
+            ),
+            ComposerInstructionKind::MultisigPropose => {
+                ("Multisig proposal", InstructionPermission::MultisigPropose)
+            }
         }
     }
 
+    fn label(self) -> &'static str {
+        self.metadata().0
+    }
+
     fn permission(self) -> InstructionPermission {
-        match self {
-            ComposerInstructionKind::MintAsset => InstructionPermission::MintAsset,
-            ComposerInstructionKind::BurnAsset => InstructionPermission::BurnAsset,
-            ComposerInstructionKind::TransferAsset => InstructionPermission::TransferAsset,
-            ComposerInstructionKind::RegisterAccount => InstructionPermission::RegisterAccount,
-            ComposerInstructionKind::RegisterAssetDefinition => {
-                InstructionPermission::RegisterAssetDefinition
-            }
-            ComposerInstructionKind::PublishSpaceDirectoryManifest => {
-                InstructionPermission::PublishSpaceDirectoryManifest
-            }
-            ComposerInstructionKind::RegisterPinManifest => {
-                InstructionPermission::RegisterPinManifest
-            }
-            ComposerInstructionKind::GrantRole => InstructionPermission::GrantRole,
-            ComposerInstructionKind::RevokeRole => InstructionPermission::RevokeRole,
-            ComposerInstructionKind::AccountAdmissionPolicy => {
-                InstructionPermission::AccountAdmissionPolicy
-            }
-            ComposerInstructionKind::MultisigPropose => InstructionPermission::MultisigPropose,
-        }
+        self.metadata().1
     }
 }
 
@@ -1476,66 +1496,69 @@ fn draft_fixture_payload(fixture: &str, field: &str) -> String {
 }
 
 impl ComposerTemplate {
-    const fn label(self) -> &'static str {
+    const fn metadata(self) -> (&'static str, &'static str) {
         match self {
-            ComposerTemplate::MintRoseToSigner => "Mint rose sample",
-            ComposerTemplate::MintCabbageToSigner => "Mint cabbage sample",
-            ComposerTemplate::BurnRoseFromSigner => "Burn rose sample",
-            ComposerTemplate::TransferRoseToTeammate => "Transfer rose sample",
-            ComposerTemplate::TransferRoseImplicitReceive => "Implicit receive sample",
-            ComposerTemplate::RegisterAccountForDomain => "Register account sample",
-            ComposerTemplate::RegisterAssetDefinitionLily => "Register asset def. sample",
-            ComposerTemplate::SpaceDirectoryAxtTouch => "AXT touch manifest",
-            ComposerTemplate::SpaceDirectoryAmxHandle => "AMX handle manifest",
-            ComposerTemplate::PinManifestSample => "Pin manifest sample",
-            ComposerTemplate::AdmissionPolicyImplicitReceive => "Implicit receive policy",
-            ComposerTemplate::AdmissionPolicyExplicitOnly => "Explicit-only policy",
-            ComposerTemplate::MultisigProposeSample => "Multisig propose sample",
+            ComposerTemplate::MintRoseToSigner => (
+                "Mint rose sample",
+                "Prefill mint inputs using the bundled rose asset for the selected signer.",
+            ),
+            ComposerTemplate::MintCabbageToSigner => (
+                "Mint cabbage sample",
+                "Prefill mint inputs using the bundled cabbage asset for the selected signer.",
+            ),
+            ComposerTemplate::BurnRoseFromSigner => (
+                "Burn rose sample",
+                "Prefill burn inputs to retire rose supply held by the selected signer.",
+            ),
+            ComposerTemplate::TransferRoseToTeammate => (
+                "Transfer rose sample",
+                "Prefill a transfer from the selected signer to another development signer.",
+            ),
+            ComposerTemplate::TransferRoseImplicitReceive => (
+                "Implicit receive sample",
+                "Prefill a transfer that targets a new account to demo implicit receive.",
+            ),
+            ComposerTemplate::RegisterAccountForDomain => (
+                "Register account sample",
+                "Suggest registering `carol` in the selected signer's domain.",
+            ),
+            ComposerTemplate::RegisterAssetDefinitionLily => (
+                "Register asset def. sample",
+                "Suggest registering an infinitely mintable `lily` asset definition.",
+            ),
+            ComposerTemplate::SpaceDirectoryAxtTouch => (
+                "AXT touch manifest",
+                "Prefill a sample Space Directory manifest that allows AXT touches.",
+            ),
+            ComposerTemplate::SpaceDirectoryAmxHandle => (
+                "AMX handle manifest",
+                "Prefill a sample Space Directory manifest for AMX handle issuance.",
+            ),
+            ComposerTemplate::PinManifestSample => (
+                "Pin manifest sample",
+                "Prefill a sample SoraFS pin manifest registration.",
+            ),
+            ComposerTemplate::AdmissionPolicyImplicitReceive => (
+                "Implicit receive policy",
+                "Prefill an implicit-receive policy with caps, fee, and default role.",
+            ),
+            ComposerTemplate::AdmissionPolicyExplicitOnly => (
+                "Explicit-only policy",
+                "Prefill a policy that disables implicit account creation.",
+            ),
+            ComposerTemplate::MultisigProposeSample => (
+                "Multisig propose sample",
+                "Prefill a multisig proposal with a sample instruction batch.",
+            ),
         }
     }
 
+    const fn label(self) -> &'static str {
+        self.metadata().0
+    }
+
     const fn description(self) -> &'static str {
-        match self {
-            ComposerTemplate::MintRoseToSigner => {
-                "Prefill mint inputs using the bundled rose asset for the selected signer."
-            }
-            ComposerTemplate::MintCabbageToSigner => {
-                "Prefill mint inputs using the bundled cabbage asset for the selected signer."
-            }
-            ComposerTemplate::BurnRoseFromSigner => {
-                "Prefill burn inputs to retire rose supply held by the selected signer."
-            }
-            ComposerTemplate::TransferRoseToTeammate => {
-                "Prefill a transfer from the selected signer to another development signer."
-            }
-            ComposerTemplate::TransferRoseImplicitReceive => {
-                "Prefill a transfer that targets a new account to demo implicit receive."
-            }
-            ComposerTemplate::RegisterAccountForDomain => {
-                "Suggest registering `carol` in the selected signer's domain."
-            }
-            ComposerTemplate::RegisterAssetDefinitionLily => {
-                "Suggest registering an infinitely mintable `lily` asset definition."
-            }
-            ComposerTemplate::SpaceDirectoryAxtTouch => {
-                "Prefill a sample Space Directory manifest that allows AXT touches."
-            }
-            ComposerTemplate::SpaceDirectoryAmxHandle => {
-                "Prefill a sample Space Directory manifest for AMX handle issuance."
-            }
-            ComposerTemplate::PinManifestSample => {
-                "Prefill a sample SoraFS pin manifest registration."
-            }
-            ComposerTemplate::AdmissionPolicyImplicitReceive => {
-                "Prefill an implicit-receive policy with caps, fee, and default role."
-            }
-            ComposerTemplate::AdmissionPolicyExplicitOnly => {
-                "Prefill a policy that disables implicit account creation."
-            }
-            ComposerTemplate::MultisigProposeSample => {
-                "Prefill a multisig proposal with a sample instruction batch."
-            }
-        }
+        self.metadata().1
     }
 
     fn options_for(kind: ComposerInstructionKind) -> &'static [ComposerTemplate] {
@@ -1543,39 +1566,34 @@ impl ComposerTemplate {
             ComposerTemplate::MintRoseToSigner,
             ComposerTemplate::MintCabbageToSigner,
         ];
-        const BURN: &[ComposerTemplate] = &[ComposerTemplate::BurnRoseFromSigner];
         const TRANSFER: &[ComposerTemplate] = &[
             ComposerTemplate::TransferRoseToTeammate,
             ComposerTemplate::TransferRoseImplicitReceive,
         ];
-        const REGISTER_ACCOUNT: &[ComposerTemplate] = &[ComposerTemplate::RegisterAccountForDomain];
-        const REGISTER_ASSET_DEF: &[ComposerTemplate] =
-            &[ComposerTemplate::RegisterAssetDefinitionLily];
         const SPACE_DIRECTORY: &[ComposerTemplate] = &[
             ComposerTemplate::SpaceDirectoryAxtTouch,
             ComposerTemplate::SpaceDirectoryAmxHandle,
         ];
-        const PIN_MANIFEST: &[ComposerTemplate] = &[ComposerTemplate::PinManifestSample];
-        const GRANT_ROLE: &[ComposerTemplate] = &[];
-        const REVOKE_ROLE: &[ComposerTemplate] = &[];
         const ADMISSION_POLICY: &[ComposerTemplate] = &[
             ComposerTemplate::AdmissionPolicyImplicitReceive,
             ComposerTemplate::AdmissionPolicyExplicitOnly,
         ];
-        const MULTISIG_PROPOSE: &[ComposerTemplate] = &[ComposerTemplate::MultisigProposeSample];
 
         match kind {
             ComposerInstructionKind::MintAsset => MINT,
-            ComposerInstructionKind::BurnAsset => BURN,
+            ComposerInstructionKind::BurnAsset => &[ComposerTemplate::BurnRoseFromSigner],
             ComposerInstructionKind::TransferAsset => TRANSFER,
-            ComposerInstructionKind::RegisterAccount => REGISTER_ACCOUNT,
-            ComposerInstructionKind::RegisterAssetDefinition => REGISTER_ASSET_DEF,
+            ComposerInstructionKind::RegisterAccount => {
+                &[ComposerTemplate::RegisterAccountForDomain]
+            }
+            ComposerInstructionKind::RegisterAssetDefinition => {
+                &[ComposerTemplate::RegisterAssetDefinitionLily]
+            }
             ComposerInstructionKind::PublishSpaceDirectoryManifest => SPACE_DIRECTORY,
-            ComposerInstructionKind::RegisterPinManifest => PIN_MANIFEST,
-            ComposerInstructionKind::GrantRole => GRANT_ROLE,
-            ComposerInstructionKind::RevokeRole => REVOKE_ROLE,
+            ComposerInstructionKind::RegisterPinManifest => &[ComposerTemplate::PinManifestSample],
+            ComposerInstructionKind::GrantRole | ComposerInstructionKind::RevokeRole => &[],
             ComposerInstructionKind::AccountAdmissionPolicy => ADMISSION_POLICY,
-            ComposerInstructionKind::MultisigPropose => MULTISIG_PROPOSE,
+            ComposerInstructionKind::MultisigPropose => &[ComposerTemplate::MultisigProposeSample],
         }
     }
 
@@ -1588,95 +1606,63 @@ impl ComposerTemplate {
         let signer = app
             .composer_selected_signer
             .and_then(|index| signers.get(index))
-            .or_else(|| signers.first());
+            .or_else(|| signers.first())
+            .expect("development authorities must not be empty");
 
         match self {
-            ComposerTemplate::MintRoseToSigner => {
-                app.composer_instruction_kind = ComposerInstructionKind::MintAsset;
-                let rose = sample_rose_definition_literal();
-                let (owner, label) = signer
-                    .map(|authority| (authority.account_id(), authority.label()))
-                    .unwrap_or_else(|| {
-                        let fallback = development_signing_authorities()
-                            .first()
-                            .expect("development authorities must not be empty");
-                        (fallback.account_id(), fallback.label())
-                    });
+            ComposerTemplate::MintRoseToSigner
+            | ComposerTemplate::MintCabbageToSigner
+            | ComposerTemplate::BurnRoseFromSigner => {
+                let (kind, definition, quantity, action) = match self {
+                    ComposerTemplate::MintRoseToSigner => (
+                        ComposerInstructionKind::MintAsset,
+                        sample_rose_definition_literal(),
+                        "10",
+                        "rose mint",
+                    ),
+                    ComposerTemplate::MintCabbageToSigner => (
+                        ComposerInstructionKind::MintAsset,
+                        sample_cabbage_definition_literal(),
+                        "5",
+                        "cabbage mint",
+                    ),
+                    ComposerTemplate::BurnRoseFromSigner => (
+                        ComposerInstructionKind::BurnAsset,
+                        sample_rose_definition_literal(),
+                        "1",
+                        "rose burn",
+                    ),
+                    _ => unreachable!(),
+                };
+                app.composer_instruction_kind = kind;
                 app.composer_asset_id =
-                    template_asset_id(&rose, owner).unwrap_or_else(|| rose.clone());
-                app.composer_quantity = "10".to_owned();
+                    template_asset_id(&definition, signer.account_id()).unwrap_or(definition);
+                app.composer_quantity = quantity.to_owned();
                 app.composer_destination_account.clear();
-                app.last_info = Some(format!("Loaded rose mint template for {label}."));
+                app.last_info = Some(format!("Loaded {action} template for {}.", signer.label()));
             }
-            ComposerTemplate::MintCabbageToSigner => {
-                app.composer_instruction_kind = ComposerInstructionKind::MintAsset;
-                let cabbage = sample_cabbage_definition_literal();
-                let (owner, label) = signer
-                    .map(|authority| (authority.account_id(), authority.label()))
-                    .unwrap_or_else(|| {
-                        let fallback = development_signing_authorities()
-                            .first()
-                            .expect("development authorities must not be empty");
-                        (fallback.account_id(), fallback.label())
-                    });
-                app.composer_asset_id =
-                    template_asset_id(&cabbage, owner).unwrap_or_else(|| cabbage.clone());
-                app.composer_quantity = "5".to_owned();
-                app.composer_destination_account.clear();
-                app.last_info = Some(format!("Loaded cabbage mint template for {label}."));
-            }
-            ComposerTemplate::BurnRoseFromSigner => {
-                app.composer_instruction_kind = ComposerInstructionKind::BurnAsset;
-                let rose = sample_rose_definition_literal();
-                let (owner, label) = signer
-                    .map(|authority| (authority.account_id(), authority.label()))
-                    .unwrap_or_else(|| {
-                        let fallback = development_signing_authorities()
-                            .first()
-                            .expect("development authorities must not be empty");
-                        (fallback.account_id(), fallback.label())
-                    });
-                app.composer_asset_id =
-                    template_asset_id(&rose, owner).unwrap_or_else(|| rose.clone());
-                app.composer_quantity = "1".to_owned();
-                app.composer_destination_account.clear();
-                app.last_info = Some(format!("Loaded rose burn template for {label}."));
-            }
-            ComposerTemplate::TransferRoseToTeammate => {
+            ComposerTemplate::TransferRoseToTeammate
+            | ComposerTemplate::TransferRoseImplicitReceive => {
                 app.composer_instruction_kind = ComposerInstructionKind::TransferAsset;
-                let signer = signer.unwrap_or_else(|| {
-                    development_signing_authorities()
-                        .first()
-                        .expect("development authorities must not be empty")
-                });
                 let rose = sample_rose_definition_literal();
                 app.composer_asset_id =
                     template_asset_id(&rose, signer.account_id()).unwrap_or_else(|| rose.clone());
-                app.composer_quantity = "2".to_owned();
-                let destination = signers
-                    .iter()
-                    .find(|candidate| candidate.account_id() != signer.account_id())
-                    .map(|authority| account_literal(authority.account_id()))
-                    .unwrap_or_else(|| account_literal(signer.account_id()));
-                app.composer_destination_account = destination;
-                app.last_info = Some(format!(
-                    "Loaded rose transfer template for {}.",
-                    signer.label()
-                ));
-            }
-            ComposerTemplate::TransferRoseImplicitReceive => {
-                app.composer_instruction_kind = ComposerInstructionKind::TransferAsset;
-                let signer = signer.unwrap_or_else(|| {
-                    development_signing_authorities()
-                        .first()
-                        .expect("development authorities must not be empty")
-                });
-                let rose = sample_rose_definition_literal();
-                app.composer_asset_id =
-                    template_asset_id(&rose, signer.account_id()).unwrap_or_else(|| rose.clone());
-                app.composer_quantity = "1".to_owned();
-                app.composer_destination_account = sample_account_id(SAMPLE_OTHER_PUBLIC_KEY);
-                app.last_info = Some("Loaded implicit receive transfer template.".to_owned());
+                if matches!(self, ComposerTemplate::TransferRoseToTeammate) {
+                    app.composer_quantity = "2".to_owned();
+                    app.composer_destination_account = signers
+                        .iter()
+                        .find(|candidate| candidate.account_id() != signer.account_id())
+                        .map(|authority| account_literal(authority.account_id()))
+                        .unwrap_or_else(|| account_literal(signer.account_id()));
+                    app.last_info = Some(format!(
+                        "Loaded rose transfer template for {}.",
+                        signer.label()
+                    ));
+                } else {
+                    app.composer_quantity = "1".to_owned();
+                    app.composer_destination_account = sample_account_id(SAMPLE_OTHER_PUBLIC_KEY);
+                    app.last_info = Some("Loaded implicit receive transfer template.".to_owned());
+                }
             }
             ComposerTemplate::RegisterAccountForDomain => {
                 app.composer_instruction_kind = ComposerInstructionKind::RegisterAccount;
@@ -1690,21 +1676,25 @@ impl ComposerTemplate {
                 app.composer_mintability_tokens = 1;
                 app.last_info = Some("Loaded asset definition registration template.".to_owned());
             }
-            ComposerTemplate::SpaceDirectoryAxtTouch => {
+            ComposerTemplate::SpaceDirectoryAxtTouch
+            | ComposerTemplate::SpaceDirectoryAmxHandle => {
+                let (fixture, message) = match self {
+                    ComposerTemplate::SpaceDirectoryAxtTouch => (
+                        COMPOSER_DRAFT_SPACE_MANIFEST_TOUCH,
+                        "Loaded AXT touch manifest template.",
+                    ),
+                    ComposerTemplate::SpaceDirectoryAmxHandle => (
+                        COMPOSER_DRAFT_SPACE_MANIFEST_HANDLE,
+                        "Loaded AMX handle manifest template.",
+                    ),
+                    _ => unreachable!(),
+                };
                 app.composer_instruction_kind =
                     ComposerInstructionKind::PublishSpaceDirectoryManifest;
                 app.composer_space_directory_manifest_json =
-                    draft_fixture_payload(COMPOSER_DRAFT_SPACE_MANIFEST_TOUCH, "manifest");
+                    draft_fixture_payload(fixture, "manifest");
                 app.composer_pin_manifest_json.clear();
-                app.last_info = Some("Loaded AXT touch manifest template.".to_owned());
-            }
-            ComposerTemplate::SpaceDirectoryAmxHandle => {
-                app.composer_instruction_kind =
-                    ComposerInstructionKind::PublishSpaceDirectoryManifest;
-                app.composer_space_directory_manifest_json =
-                    draft_fixture_payload(COMPOSER_DRAFT_SPACE_MANIFEST_HANDLE, "manifest");
-                app.composer_pin_manifest_json.clear();
-                app.last_info = Some("Loaded AMX handle manifest template.".to_owned());
+                app.last_info = Some(message.to_owned());
             }
             ComposerTemplate::PinManifestSample => {
                 app.composer_instruction_kind = ComposerInstructionKind::RegisterPinManifest;
@@ -1713,31 +1703,10 @@ impl ComposerTemplate {
                 app.composer_space_directory_manifest_json.clear();
                 app.last_info = Some("Loaded pin manifest template.".to_owned());
             }
-            ComposerTemplate::AdmissionPolicyImplicitReceive => {
+            ComposerTemplate::AdmissionPolicyImplicitReceive
+            | ComposerTemplate::AdmissionPolicyExplicitOnly => {
                 app.composer_instruction_kind = ComposerInstructionKind::AccountAdmissionPolicy;
-                let domain = "wonderland.universal".to_owned();
-                app.composer_admission_domain = domain.clone();
-                app.composer_admission_mode = AccountAdmissionMode::ImplicitReceive;
-                app.composer_admission_max_per_tx = "3".to_owned();
-                app.composer_admission_max_per_block = "10".to_owned();
-                app.composer_admission_fee_enabled = true;
-                app.composer_admission_fee_asset = sample_rose_definition_literal();
-                app.composer_admission_fee_amount = "1".to_owned();
-                app.composer_admission_fee_destination_burn = true;
-                app.composer_admission_fee_destination_account.clear();
-                app.composer_admission_min_initial_amounts = format!(
-                    "{} = 5\n{} = 1",
-                    sample_rose_definition_id(),
-                    sample_cabbage_definition_id()
-                );
-                app.composer_admission_default_role = "basic_user".to_owned();
-                app.last_info = Some("Loaded implicit receive policy template.".to_owned());
-            }
-            ComposerTemplate::AdmissionPolicyExplicitOnly => {
-                app.composer_instruction_kind = ComposerInstructionKind::AccountAdmissionPolicy;
-                let domain = "wonderland.universal".to_owned();
-                app.composer_admission_domain = domain;
-                app.composer_admission_mode = AccountAdmissionMode::ExplicitOnly;
+                app.composer_admission_domain = "wonderland.universal".to_owned();
                 app.composer_admission_max_per_tx.clear();
                 app.composer_admission_max_per_block.clear();
                 app.composer_admission_fee_enabled = false;
@@ -1747,37 +1716,46 @@ impl ComposerTemplate {
                 app.composer_admission_fee_destination_account.clear();
                 app.composer_admission_min_initial_amounts.clear();
                 app.composer_admission_default_role.clear();
-                app.last_info = Some("Loaded explicit-only policy template.".to_owned());
+                if matches!(self, ComposerTemplate::AdmissionPolicyImplicitReceive) {
+                    app.composer_admission_mode = AccountAdmissionMode::ImplicitReceive;
+                    app.composer_admission_max_per_tx = "3".to_owned();
+                    app.composer_admission_max_per_block = "10".to_owned();
+                    app.composer_admission_fee_enabled = true;
+                    app.composer_admission_fee_asset = sample_rose_definition_literal();
+                    app.composer_admission_fee_amount = "1".to_owned();
+                    app.composer_admission_min_initial_amounts = format!(
+                        "{} = 5\n{} = 1",
+                        sample_rose_definition_id(),
+                        sample_cabbage_definition_id()
+                    );
+                    app.composer_admission_default_role = "basic_user".to_owned();
+                    app.last_info = Some("Loaded implicit receive policy template.".to_owned());
+                } else {
+                    app.composer_admission_mode = AccountAdmissionMode::ExplicitOnly;
+                    app.last_info = Some("Loaded explicit-only policy template.".to_owned());
+                }
             }
             ComposerTemplate::MultisigProposeSample => {
                 app.composer_instruction_kind = ComposerInstructionKind::MultisigPropose;
-                let owner = signer
-                    .map(|authority| account_literal(authority.account_id()))
-                    .unwrap_or_else(|| sample_account_id(SAMPLE_ALICE_PUBLIC_KEY));
-                app.composer_multisig_account = signers
+                let owner = account_literal(signer.account_id());
+                let other = signers
                     .iter()
                     .find(|candidate| account_literal(candidate.account_id()) != owner)
-                    .map(|authority| account_literal(authority.account_id()))
+                    .map(|authority| account_literal(authority.account_id()));
+                app.composer_multisig_account = other
+                    .clone()
                     .unwrap_or_else(|| sample_account_id(SAMPLE_OTHER_PUBLIC_KEY));
                 let mut instructions = COMPOSER_MULTISIG_INSTRUCTIONS.trim().to_owned();
                 instructions = instructions.replace(SAMPLE_ALICE_ACCOUNT_ID, &owner);
-                if let Some(other) = signers
-                    .iter()
-                    .find(|candidate| account_literal(candidate.account_id()) != owner)
-                {
-                    instructions = instructions
-                        .replace(SAMPLE_BOB_ACCOUNT_ID, &account_literal(other.account_id()));
+                if let Some(other) = &other {
+                    instructions = instructions.replace(SAMPLE_BOB_ACCOUNT_ID, other);
                 }
                 app.composer_multisig_instructions = instructions;
                 app.composer_multisig_ttl_enabled = true;
                 let mut policy_json = COMPOSER_MULTISIG_POLICY.trim().to_owned();
                 policy_json = policy_json.replace(SAMPLE_ALICE_ACCOUNT_ID, &owner);
-                if let Some(other) = signers
-                    .iter()
-                    .find(|candidate| account_literal(candidate.account_id()) != owner)
-                {
-                    policy_json = policy_json
-                        .replace(SAMPLE_BOB_ACCOUNT_ID, &account_literal(other.account_id()));
+                if let Some(other) = &other {
+                    policy_json = policy_json.replace(SAMPLE_BOB_ACCOUNT_ID, other);
                 }
                 app.composer_multisig_ttl_ms = json::from_str::<MultisigSpec>(&policy_json)
                     .map(|policy| policy.transaction_ttl_ms.get())
@@ -1885,6 +1863,13 @@ enum MaintenanceOutcome {
     Reset(Result<(), String>),
     Restore(Result<PathBuf, String>),
     LaneReset(Result<(), String>),
+}
+
+enum MaintenanceCleanup {
+    Snapshot,
+    Reset,
+    Restore,
+    LaneReset,
 }
 
 #[derive(Debug)]
@@ -2277,6 +2262,19 @@ impl SignerVaultDialog {
         self.dirty = true;
         self.status = None;
     }
+}
+
+struct SettingsRuntimeSnapshot {
+    data_root: String,
+    torii_port: String,
+    p2p_port: String,
+    chain_id: String,
+    nexus_enabled: bool,
+    nexus_lane_count: String,
+    nexus_lane_catalog: String,
+    nexus_dataspace_catalog: String,
+    torii_da_replay_dir: String,
+    torii_da_manifest_dir: String,
 }
 
 struct MochiApp {
@@ -2688,8 +2686,6 @@ impl MochiApp {
         };
         app.sync_raw_editor_from_drafts();
         app.initialize_settings_from_supervisor();
-        app.sync_log_export_dir_input();
-        app.sync_state_export_dir_input();
         app.initialize_first_run_wizard();
         app
     }
@@ -2865,14 +2861,8 @@ mod cli_tests {
     fn parse_cli_nexus_config_sets_table() {
         let temp = tempfile::tempdir().expect("temp dir");
         let config_path = temp.path().join("nexus.toml");
-        fs::write(
-            &config_path,
-            r#"
-enabled = true
-lane_count = 2
-"#,
-        )
-        .expect("write nexus config");
+        fs::write(&config_path, include_str!("fixtures/v1/gui-01.toml"))
+            .expect("write nexus config");
         let args = vec![
             OsString::from("--nexus-config"),
             OsString::from(config_path.as_os_str()),
@@ -3140,18 +3130,7 @@ lane_count = 2
 
         let script_path = root.join("kagami_cli_override.sh");
         let log_path = root.join("kagami_cli_override.log");
-        let script = r#"#!/bin/sh
-set -e
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
-printf '%s\n' "$@" >> "$SCRIPT_DIR/kagami_cli_override.log"
-if [ "$1" = "--version" ]; then
-  echo "kagami-stub iroha3"
-  exit 0
-fi
-cat <<'JSON'
-{"chain":"00000000-0000-0000-0000-000000000000","ivm_dir":".","consensus_mode":"Permissioned","transactions":[{"instructions":[]}]}
-JSON
-"#;
+        let script = include_str!("fixtures/v1/gui-01.sh");
         std::fs::write(&script_path, script).expect("write kagami CLI override stub");
         let mut perms = std::fs::metadata(&script_path)
             .expect("override stub metadata")
@@ -3190,14 +3169,7 @@ JSON
 
 impl Drop for MochiApp {
     fn drop(&mut self) {
-        if let Some(stream) = self.block_stream.take() {
-            stream.abort();
-        }
-        if let Some(stream) = self.event_stream.take() {
-            stream.abort();
-        }
-        self.block_receiver = None;
-        self.event_receiver = None;
+        self.abort_managed_activity_streams();
         self.log_receiver = None;
     }
 }
@@ -3329,22 +3301,77 @@ impl MochiApp {
         UiPalette::new()
     }
 
+    fn dashboard_panel_frame(palette: UiPalette) -> Frame {
+        Frame::new()
+            .fill(palette.panel_alt)
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(16, 14))
+    }
+
+    fn surface_card_frame(palette: UiPalette) -> Frame {
+        Frame::new()
+            .fill(palette.surface)
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(12, 10))
+    }
+
+    fn accent_inset_frame(palette: UiPalette) -> Frame {
+        Frame::new()
+            .fill(palette.surface)
+            .stroke(Stroke::new(1.0, palette.accent_soft))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 10))
+    }
+
+    fn selectable_dashboard_button(
+        ui: &mut egui::Ui,
+        label: &'static str,
+        selected: bool,
+        palette: UiPalette,
+    ) -> bool {
+        ui.add(
+            Button::selectable(selected, label)
+                .fill(if selected {
+                    palette.accent_soft
+                } else {
+                    palette.surface
+                })
+                .stroke(Stroke::new(
+                    1.0,
+                    if selected {
+                        palette.accent
+                    } else {
+                        palette.border
+                    },
+                ))
+                .corner_radius(CornerRadius::same(8)),
+        )
+        .clicked()
+    }
+
     fn profile_name(supervisor: &Supervisor) -> String {
         supervisor.profile().label()
     }
 
-    fn copy_text(ui: &mut egui::Ui, text: impl Into<String>) {
-        let text = text.into();
+    fn copy_text(ui: &mut egui::Ui, text: String) {
         ui.output_mut(|output| {
             output.commands.push(OutputCommand::CopyText(text));
         });
+    }
+
+    fn copy_text_with_info(&mut self, ui: &mut egui::Ui, text: String, message: String) {
+        Self::copy_text(ui, text);
+        self.last_info = Some(message);
+        self.last_error = None;
     }
 
     fn queue_settings_apply(
         &mut self,
         force_start_after_rebuild: bool,
         close_dialog: bool,
-        success_message: impl Into<String>,
+        success_message: &'static str,
     ) {
         if force_start_after_rebuild {
             self.auto_block_stream = true;
@@ -3354,7 +3381,7 @@ impl MochiApp {
         self.pending_settings_apply = Some(PendingSettingsApply {
             force_start_after_rebuild,
             close_dialog,
-            success_message: success_message.into(),
+            success_message: success_message.to_owned(),
         });
     }
 
@@ -3910,94 +3937,78 @@ impl MochiApp {
             match update.outcome {
                 MaintenanceOutcome::Snapshot(Ok(path)) => {
                     let message = format!("Snapshot exported to {}", path.display());
-                    self.last_info = Some(message.clone());
-                    self.last_error = None;
-                    self.complete_maintenance(message);
-                    self.maintenance_dialog = None;
-                    self.maintenance_snapshot_label.clear();
+                    self.finish_maintenance_update(
+                        supervisor_slot,
+                        message,
+                        MaintenanceCleanup::Snapshot,
+                    );
                 }
-                MaintenanceOutcome::Snapshot(Err(err)) => {
-                    self.last_info = None;
-                    self.last_error = Some(err.clone());
-                    self.fail_maintenance(err);
-                }
+                MaintenanceOutcome::Snapshot(Err(err)) => self.finish_maintenance_error(err),
                 MaintenanceOutcome::Reset(Ok(())) => {
-                    self.reset_runtime_state_after_maintenance();
                     let message = "Local network reset and genesis regenerated.".to_owned();
-                    self.last_info = Some(message.clone());
-                    self.last_error = None;
-                    self.complete_maintenance(message);
-                    self.maintenance_dialog = None;
-                    self.maintenance_snapshot_label.clear();
-                    if let Some(supervisor) = supervisor_slot.as_ref()
-                        && supervisor.is_any_running()
-                    {
-                        let aliases = supervisor
-                            .peers()
-                            .iter()
-                            .filter(|peer| matches!(peer.state(), PeerState::Running))
-                            .map(|peer| peer.alias().to_owned())
-                            .collect::<Vec<_>>();
-                        self.spawn_readiness_checks(supervisor, aliases);
-                    }
+                    self.finish_maintenance_update(
+                        supervisor_slot,
+                        message,
+                        MaintenanceCleanup::Reset,
+                    );
                 }
-                MaintenanceOutcome::Reset(Err(err)) => {
-                    self.last_info = None;
-                    self.last_error = Some(err.clone());
-                    self.fail_maintenance(err);
-                }
+                MaintenanceOutcome::Reset(Err(err)) => self.finish_maintenance_error(err),
                 MaintenanceOutcome::Restore(Ok(path)) => {
-                    self.reset_runtime_state_after_maintenance();
                     let message = format!("Snapshot restored from {}", path.display());
-                    self.last_info = Some(message.clone());
-                    self.last_error = None;
-                    self.complete_maintenance(message);
-                    self.maintenance_dialog = None;
-                    self.maintenance_restore_input.clear();
-                    if let Some(supervisor) = supervisor_slot.as_ref()
-                        && supervisor.is_any_running()
-                    {
-                        let aliases = supervisor
-                            .peers()
-                            .iter()
-                            .filter(|peer| matches!(peer.state(), PeerState::Running))
-                            .map(|peer| peer.alias().to_owned())
-                            .collect::<Vec<_>>();
-                        self.spawn_readiness_checks(supervisor, aliases);
-                    }
+                    self.finish_maintenance_update(
+                        supervisor_slot,
+                        message,
+                        MaintenanceCleanup::Restore,
+                    );
                 }
-                MaintenanceOutcome::Restore(Err(err)) => {
-                    self.last_info = None;
-                    self.last_error = Some(err.clone());
-                    self.fail_maintenance(err);
-                }
+                MaintenanceOutcome::Restore(Err(err)) => self.finish_maintenance_error(err),
                 MaintenanceOutcome::LaneReset(Ok(())) => {
-                    self.reset_runtime_state_after_maintenance();
                     let message = "Lane reset complete.".to_owned();
-                    self.last_info = Some(message.clone());
-                    self.last_error = None;
-                    self.complete_maintenance(message);
-                    self.maintenance_dialog = None;
-                    self.lane_reset_selection = None;
-                    if let Some(supervisor) = supervisor_slot.as_ref()
-                        && supervisor.is_any_running()
-                    {
-                        let aliases = supervisor
-                            .peers()
-                            .iter()
-                            .filter(|peer| matches!(peer.state(), PeerState::Running))
-                            .map(|peer| peer.alias().to_owned())
-                            .collect::<Vec<_>>();
-                        self.spawn_readiness_checks(supervisor, aliases);
-                    }
+                    self.finish_maintenance_update(
+                        supervisor_slot,
+                        message,
+                        MaintenanceCleanup::LaneReset,
+                    );
                 }
-                MaintenanceOutcome::LaneReset(Err(err)) => {
-                    self.last_info = None;
-                    self.last_error = Some(err.clone());
-                    self.fail_maintenance(err);
-                }
+                MaintenanceOutcome::LaneReset(Err(err)) => self.finish_maintenance_error(err),
             }
         }
+    }
+
+    fn finish_maintenance_update(
+        &mut self,
+        supervisor_slot: &Option<Supervisor>,
+        message: String,
+        cleanup: MaintenanceCleanup,
+    ) {
+        let refresh_readiness = !matches!(cleanup, MaintenanceCleanup::Snapshot);
+        if refresh_readiness {
+            self.reset_runtime_state_after_maintenance();
+        }
+        self.last_info = Some(message.clone());
+        self.last_error = None;
+        self.complete_maintenance(message);
+        self.maintenance_dialog = None;
+        match cleanup {
+            MaintenanceCleanup::Snapshot | MaintenanceCleanup::Reset => {
+                self.maintenance_snapshot_label.clear()
+            }
+            MaintenanceCleanup::Restore => self.maintenance_restore_input.clear(),
+            MaintenanceCleanup::LaneReset => self.lane_reset_selection = None,
+        }
+        if refresh_readiness
+            && let Some(supervisor) = supervisor_slot.as_ref()
+            && supervisor.is_any_running()
+        {
+            let aliases = Self::running_peer_aliases(supervisor);
+            self.spawn_readiness_checks(supervisor, aliases);
+        }
+    }
+
+    fn finish_maintenance_error(&mut self, error: String) {
+        self.last_info = None;
+        self.last_error = Some(error.clone());
+        self.fail_maintenance(error);
     }
 
     fn schedule_pending_maintenance(&mut self, supervisor_slot: &mut Option<Supervisor>) {
@@ -4228,10 +4239,7 @@ impl MochiApp {
             .unwrap_or(true)
     }
 
-    fn spawn_readiness_checks<I>(&mut self, supervisor: &Supervisor, aliases: I)
-    where
-        I: IntoIterator<Item = String>,
-    {
+    fn spawn_readiness_checks(&mut self, supervisor: &Supervisor, aliases: Vec<String>) {
         let smoke_enabled = self.configured_readiness_smoke();
         let status_options =
             ReadinessOptions::new(READINESS_TIMEOUT).with_poll_interval(READINESS_POLL_INTERVAL);
@@ -4528,16 +4536,7 @@ impl MochiApp {
                     Some(format!("Receiver lagged and skipped {skipped} frame(s)."));
             }
             BlockStreamEvent::Text { text } => {
-                let lowered = text.to_ascii_lowercase();
-                if lowered.contains("reconnecting") {
-                    snapshot.connected = false;
-                }
-                if lowered.contains("reconnected") || lowered.contains("started") {
-                    snapshot.connected = true;
-                }
-                if lowered.contains("stopped") {
-                    snapshot.connected = false;
-                }
+                Self::update_stream_connection(&mut snapshot.connected, text);
                 for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
                     let event = Self::system_log_event(&alias, line.to_owned());
                     self.log_events.push(event);
@@ -4571,20 +4570,24 @@ impl MochiApp {
                 ));
             }
             EventStreamEvent::Text { text } => {
-                let lowered = text.to_ascii_lowercase();
-                if lowered.contains("reconnecting") {
-                    snapshot.connected = false;
-                }
-                if lowered.contains("reconnected") || lowered.contains("started") {
-                    snapshot.connected = true;
-                }
-                if lowered.contains("stopped") {
-                    snapshot.connected = false;
-                }
+                Self::update_stream_connection(&mut snapshot.connected, text);
             }
             EventStreamEvent::Closed => {
                 snapshot.connected = false;
             }
+        }
+    }
+
+    fn update_stream_connection(connected: &mut bool, message: &str) {
+        let message = message.to_ascii_lowercase();
+        if message.contains("reconnecting") {
+            *connected = false;
+        }
+        if message.contains("reconnected") || message.contains("started") {
+            *connected = true;
+        }
+        if message.contains("stopped") {
+            *connected = false;
         }
     }
 
@@ -4874,10 +4877,6 @@ impl MochiApp {
                     detail.push_str(" • height=");
                     detail.push_str(height);
                 }
-                if let Some(reason) = rejection_reason.as_ref() {
-                    detail.push_str(" • reason=");
-                    detail.push_str(&truncate(reason, 160));
-                }
                 let mut badges = vec![EventBadge::new(
                     "hash",
                     hash_hex.clone(),
@@ -4892,14 +4891,7 @@ impl MochiApp {
                         Color32::from_rgb(170, 220, 170),
                     ));
                 }
-                if let Some(reason) = rejection_reason {
-                    badges.push(EventBadge::new(
-                        "reason",
-                        reason.clone(),
-                        Some(truncate(&reason, 160)),
-                        Color32::from_rgb(255, 140, 140),
-                    ));
-                }
+                Self::append_rejection(&mut detail, &mut badges, rejection_reason);
                 RenderedEventLine::new(
                     alias,
                     format!(
@@ -4934,10 +4926,6 @@ impl MochiApp {
                     hash_hex,
                     raw_len
                 );
-                if let Some(reason) = rejection_reason.as_ref() {
-                    detail.push_str(" • reason=");
-                    detail.push_str(&truncate(reason, 160));
-                }
                 let mut badges = vec![
                     EventBadge::new(
                         "hash",
@@ -4952,14 +4940,7 @@ impl MochiApp {
                         Color32::from_rgb(170, 220, 170),
                     ),
                 ];
-                if let Some(reason) = rejection_reason {
-                    badges.push(EventBadge::new(
-                        "reason",
-                        reason.clone(),
-                        Some(truncate(&reason, 160)),
-                        Color32::from_rgb(255, 140, 140),
-                    ));
-                }
+                Self::append_rejection(&mut detail, &mut badges, rejection_reason);
                 RenderedEventLine::new(
                     alias,
                     format!(
@@ -5010,6 +4991,20 @@ impl MochiApp {
                     base_kind,
                 )
             }
+        }
+    }
+
+    fn append_rejection(detail: &mut String, badges: &mut Vec<EventBadge>, reason: Option<String>) {
+        if let Some(reason) = reason {
+            let summary = truncate(&reason, 160);
+            detail.push_str(" • reason=");
+            detail.push_str(&summary);
+            badges.push(EventBadge::new(
+                "reason",
+                reason,
+                Some(summary),
+                Color32::from_rgb(255, 140, 140),
+            ));
         }
     }
 
@@ -5409,7 +5404,7 @@ impl MochiApp {
         }
     }
 
-    fn reset_runtime_state_after_maintenance(&mut self) {
+    fn abort_managed_activity_streams(&mut self) {
         if let Some(stream) = self.block_stream.take() {
             stream.abort();
         }
@@ -5418,6 +5413,10 @@ impl MochiApp {
         }
         self.block_receiver = None;
         self.event_receiver = None;
+    }
+
+    fn reset_runtime_state_after_maintenance(&mut self) {
+        self.abort_managed_activity_streams();
         if self.log_receiver.is_some() {
             self.stop_log_stream(false);
         }
@@ -5458,91 +5457,19 @@ impl MochiApp {
     }
 
     fn initialize_settings_from_supervisor(&mut self) {
-        let nexus_table = self
-            .supervisor
-            .as_ref()
-            .and_then(|supervisor| supervisor.nexus_config_overrides())
-            .or_else(|| {
-                self.bundle_config
-                    .as_ref()
-                    .and_then(|cfg| cfg.config.nexus.as_ref())
-            });
-        let torii_table = self
-            .supervisor
-            .as_ref()
-            .and_then(|supervisor| supervisor.torii_config_overrides())
-            .or_else(|| {
-                self.bundle_config
-                    .as_ref()
-                    .and_then(|cfg| cfg.config.torii.as_ref())
-            });
-
-        if let Some(supervisor) = self.supervisor.as_ref() {
-            let workspace_root = self
-                .configured_workspace_root_path(Some(supervisor))
-                .unwrap_or_else(|| Self::supervisor_base_data_root(supervisor));
-            self.settings_data_root_input = workspace_root.display().to_string();
-            if let Some(port) = Self::infer_torii_base_port(supervisor) {
-                self.settings_torii_port_input = port.to_string();
-            } else {
-                self.settings_torii_port_input.clear();
-            }
-            if let Some(port) = Self::infer_p2p_base_port(supervisor) {
-                self.settings_p2p_port_input = port.to_string();
-            } else {
-                self.settings_p2p_port_input.clear();
-            }
-            self.settings_chain_id_input = supervisor.chain_id().to_owned();
-            self.settings_profile_input.clear();
-            self.settings_build_binaries = self.configured_build_binaries();
-            self.settings_readiness_smoke = self.configured_readiness_smoke();
-        } else {
-            self.settings_data_root_input = self
-                .configured_workspace_root_path(None)
-                .map(|path| path.display().to_string())
-                .unwrap_or_default();
-            self.settings_torii_port_input.clear();
-            self.settings_p2p_port_input.clear();
-            self.settings_chain_id_input.clear();
-            self.settings_profile_input.clear();
-            self.settings_build_binaries = self.configured_build_binaries();
-            self.settings_readiness_smoke = self.configured_readiness_smoke();
-        }
-
-        self.settings_nexus_enabled = nexus_table
-            .and_then(|table| table.get("enabled").and_then(TomlValue::as_bool))
-            .unwrap_or_else(|| nexus_table.is_some());
-        self.settings_nexus_lane_count_input = nexus_table
-            .and_then(|table| table.get("lane_count").and_then(TomlValue::as_integer))
-            .and_then(|value| u32::try_from(value).ok())
-            .map(|value| value.to_string())
-            .unwrap_or_default();
-        self.settings_nexus_lane_catalog_input =
-            Self::format_toml_array_input(nexus_table, "lane_catalog");
-        self.settings_nexus_dataspace_catalog_input =
-            Self::format_toml_array_input(nexus_table, "dataspace_catalog");
-
-        self.settings_torii_da_replay_dir_input = torii_table
-            .and_then(|table| table.get("da_ingest").and_then(TomlValue::as_table))
-            .and_then(|ingest| {
-                ingest
-                    .get("replay_cache_store_dir")
-                    .and_then(TomlValue::as_str)
-            })
-            .unwrap_or_default()
-            .to_string();
-        self.settings_torii_da_manifest_dir_input = torii_table
-            .and_then(|table| table.get("da_ingest").and_then(TomlValue::as_table))
-            .and_then(|ingest| ingest.get("manifest_store_dir").and_then(TomlValue::as_str))
-            .unwrap_or_default()
-            .to_string();
-        self.lane_reset_selection = None;
-
-        self.sync_log_export_dir_input();
-        self.sync_state_export_dir_input();
+        let snapshot = self.settings_runtime_snapshot(self.supervisor.as_ref());
+        self.apply_settings_runtime_snapshot(snapshot);
     }
 
     fn initialize_settings_from_runtime(&mut self, supervisor: Option<&Supervisor>) {
+        let snapshot = self.settings_runtime_snapshot(supervisor);
+        self.apply_settings_runtime_snapshot(snapshot);
+    }
+
+    fn settings_runtime_snapshot(
+        &self,
+        supervisor: Option<&Supervisor>,
+    ) -> SettingsRuntimeSnapshot {
         let nexus_table = supervisor
             .and_then(|runtime| runtime.nexus_config_overrides())
             .or_else(|| {
@@ -5557,68 +5484,72 @@ impl MochiApp {
                     .as_ref()
                     .and_then(|cfg| cfg.config.torii.as_ref())
             });
-
-        if let Some(supervisor) = supervisor {
-            let workspace_root = self
-                .configured_workspace_root_path(Some(supervisor))
-                .unwrap_or_else(|| Self::supervisor_base_data_root(supervisor));
-            self.settings_data_root_input = workspace_root.display().to_string();
-            if let Some(port) = Self::infer_torii_base_port(supervisor) {
-                self.settings_torii_port_input = port.to_string();
-            } else {
-                self.settings_torii_port_input.clear();
-            }
-            if let Some(port) = Self::infer_p2p_base_port(supervisor) {
-                self.settings_p2p_port_input = port.to_string();
-            } else {
-                self.settings_p2p_port_input.clear();
-            }
-            self.settings_chain_id_input = supervisor.chain_id().to_owned();
-            self.settings_profile_input.clear();
-            self.settings_build_binaries = self.configured_build_binaries();
-            self.settings_readiness_smoke = self.configured_readiness_smoke();
-        } else {
-            self.settings_data_root_input = self
-                .configured_workspace_root_path(None)
-                .map(|path| path.display().to_string())
-                .unwrap_or_default();
-            self.settings_torii_port_input.clear();
-            self.settings_p2p_port_input.clear();
-            self.settings_chain_id_input.clear();
-            self.settings_profile_input.clear();
-            self.settings_build_binaries = self.configured_build_binaries();
-            self.settings_readiness_smoke = self.configured_readiness_smoke();
+        let data_root = supervisor.map_or_else(
+            || {
+                self.configured_workspace_root_path(None)
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default()
+            },
+            |supervisor| {
+                self.configured_workspace_root_path(Some(supervisor))
+                    .unwrap_or_else(|| Self::supervisor_base_data_root(supervisor))
+                    .display()
+                    .to_string()
+            },
+        );
+        let da_ingest = torii_table
+            .and_then(|table| table.get("da_ingest"))
+            .and_then(TomlValue::as_table);
+        SettingsRuntimeSnapshot {
+            data_root,
+            torii_port: supervisor
+                .and_then(Self::infer_torii_base_port)
+                .map_or_else(String::new, |port| port.to_string()),
+            p2p_port: supervisor
+                .and_then(Self::infer_p2p_base_port)
+                .map_or_else(String::new, |port| port.to_string()),
+            chain_id: supervisor.map_or_else(String::new, |runtime| runtime.chain_id().to_owned()),
+            nexus_enabled: nexus_table
+                .and_then(|table| table.get("enabled").and_then(TomlValue::as_bool))
+                .unwrap_or_else(|| nexus_table.is_some()),
+            nexus_lane_count: nexus_table
+                .and_then(|table| table.get("lane_count").and_then(TomlValue::as_integer))
+                .and_then(|value| u32::try_from(value).ok())
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            nexus_lane_catalog: Self::format_toml_array_input(nexus_table, "lane_catalog"),
+            nexus_dataspace_catalog: Self::format_toml_array_input(
+                nexus_table,
+                "dataspace_catalog",
+            ),
+            torii_da_replay_dir: da_ingest
+                .and_then(|ingest| ingest.get("replay_cache_store_dir"))
+                .and_then(TomlValue::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            torii_da_manifest_dir: da_ingest
+                .and_then(|ingest| ingest.get("manifest_store_dir"))
+                .and_then(TomlValue::as_str)
+                .unwrap_or_default()
+                .to_owned(),
         }
+    }
 
-        self.settings_nexus_enabled = nexus_table
-            .and_then(|table| table.get("enabled").and_then(TomlValue::as_bool))
-            .unwrap_or_else(|| nexus_table.is_some());
-        self.settings_nexus_lane_count_input = nexus_table
-            .and_then(|table| table.get("lane_count").and_then(TomlValue::as_integer))
-            .and_then(|value| u32::try_from(value).ok())
-            .map(|value| value.to_string())
-            .unwrap_or_default();
-        self.settings_nexus_lane_catalog_input =
-            Self::format_toml_array_input(nexus_table, "lane_catalog");
-        self.settings_nexus_dataspace_catalog_input =
-            Self::format_toml_array_input(nexus_table, "dataspace_catalog");
-
-        self.settings_torii_da_replay_dir_input = torii_table
-            .and_then(|table| table.get("da_ingest").and_then(TomlValue::as_table))
-            .and_then(|ingest| {
-                ingest
-                    .get("replay_cache_store_dir")
-                    .and_then(TomlValue::as_str)
-            })
-            .unwrap_or_default()
-            .to_string();
-        self.settings_torii_da_manifest_dir_input = torii_table
-            .and_then(|table| table.get("da_ingest").and_then(TomlValue::as_table))
-            .and_then(|ingest| ingest.get("manifest_store_dir").and_then(TomlValue::as_str))
-            .unwrap_or_default()
-            .to_string();
+    fn apply_settings_runtime_snapshot(&mut self, snapshot: SettingsRuntimeSnapshot) {
+        self.settings_data_root_input = snapshot.data_root;
+        self.settings_torii_port_input = snapshot.torii_port;
+        self.settings_p2p_port_input = snapshot.p2p_port;
+        self.settings_chain_id_input = snapshot.chain_id;
+        self.settings_profile_input.clear();
+        self.settings_build_binaries = self.configured_build_binaries();
+        self.settings_readiness_smoke = self.configured_readiness_smoke();
+        self.settings_nexus_enabled = snapshot.nexus_enabled;
+        self.settings_nexus_lane_count_input = snapshot.nexus_lane_count;
+        self.settings_nexus_lane_catalog_input = snapshot.nexus_lane_catalog;
+        self.settings_nexus_dataspace_catalog_input = snapshot.nexus_dataspace_catalog;
+        self.settings_torii_da_replay_dir_input = snapshot.torii_da_replay_dir;
+        self.settings_torii_da_manifest_dir_input = snapshot.torii_da_manifest_dir;
         self.lane_reset_selection = None;
-
         self.sync_log_export_dir_input();
         self.sync_state_export_dir_input();
     }
@@ -6227,17 +6158,8 @@ impl MochiApp {
                 let Some(table) = entry.as_table() else {
                     continue;
                 };
-                let lane_id = table
-                    .get("index")
-                    .or_else(|| table.get("id"))
-                    .and_then(toml_u32)
-                    .or_else(|| u32::try_from(idx).ok())
-                    .unwrap_or(0);
+                let (lane_id, alias) = lane_catalog_identity(table, idx);
                 max_index = Some(max_index.map_or(lane_id, |prev| prev.max(lane_id)));
-                let alias = table
-                    .get("alias")
-                    .and_then(toml_string)
-                    .unwrap_or_else(|| default_lane_alias(lane_id));
                 aliases.insert(lane_id, alias);
             }
         }
@@ -6513,6 +6435,40 @@ impl MochiApp {
         }
     }
 
+    fn render_recipe_copy_buttons(
+        &mut self,
+        ui: &mut egui::Ui,
+        launch_recipe: &str,
+        app_env_recipe: Option<&str>,
+        status_recipe: Option<&str>,
+    ) {
+        if ui.button("Copy launch recipe").clicked() {
+            self.copy_text_with_info(
+                ui,
+                launch_recipe.to_owned(),
+                "Copied the current launch recipe.".to_owned(),
+            );
+        }
+        if let Some(recipe) = app_env_recipe
+            && ui.button("Copy app env").clicked()
+        {
+            self.copy_text_with_info(
+                ui,
+                recipe.to_owned(),
+                "Copied a local app bootstrap snippet.".to_owned(),
+            );
+        }
+        if let Some(recipe) = status_recipe
+            && ui.button("Copy /status curl").clicked()
+        {
+            self.copy_text_with_info(
+                ui,
+                recipe.to_owned(),
+                "Copied a /status probe command.".to_owned(),
+            );
+        }
+    }
+
     fn render_overview_bar(
         &mut self,
         ui: &mut egui::Ui,
@@ -6615,26 +6571,12 @@ impl MochiApp {
                         });
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Copy launch recipe").clicked() {
-                            Self::copy_text(ui, launch_recipe.clone());
-                            app.last_info = Some("Copied the current launch recipe.".to_owned());
-                            app.last_error = None;
-                        }
-                        if let Some(env_recipe) = app_env_recipe.as_ref()
-                            && ui.button("Copy app env").clicked()
-                        {
-                            Self::copy_text(ui, env_recipe.clone());
-                            app.last_info =
-                                Some("Copied a local app bootstrap snippet.".to_owned());
-                            app.last_error = None;
-                        }
-                        if let Some(status_recipe) = status_recipe.as_ref()
-                            && ui.button("Copy /status curl").clicked()
-                        {
-                            Self::copy_text(ui, status_recipe.clone());
-                            app.last_info = Some("Copied a /status probe command.".to_owned());
-                            app.last_error = None;
-                        }
+                        app.render_recipe_copy_buttons(
+                            ui,
+                            &launch_recipe,
+                            app_env_recipe.as_deref(),
+                            status_recipe.as_deref(),
+                        );
                     });
                 };
                 let render_metrics = |ui: &mut egui::Ui, app: &Self| {
@@ -6741,7 +6683,8 @@ impl MochiApp {
                                 self.auto_log_stream = true;
                                 self.last_info = Some("Devnet started.".to_owned());
                                 self.last_error = None;
-                                let aliases = peer_rows.iter().map(|row| row.alias.clone());
+                                let aliases =
+                                    peer_rows.iter().map(|row| row.alias.clone()).collect();
                                 self.spawn_readiness_checks(supervisor, aliases);
                             }
                             Err(err) => {
@@ -7497,22 +7440,12 @@ impl MochiApp {
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                     for view in ActivityView::all() {
                         let selected = self.activity_view == view;
-                        let button = Button::selectable(selected, view.label())
-                            .fill(if selected {
-                                palette.accent_soft
-                            } else {
-                                palette.surface
-                            })
-                            .stroke(Stroke::new(
-                                1.0,
-                                if selected {
-                                    palette.accent
-                                } else {
-                                    palette.border
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(8));
-                        if ui.add(button).clicked() {
+                        if Self::selectable_dashboard_button(
+                            ui,
+                            view.label(),
+                            selected,
+                            palette,
+                        ) {
                             self.activity_view = view;
                         }
                     }
@@ -7558,12 +7491,7 @@ impl MochiApp {
         let workspace_label = self.effective_workspace_recipe(supervisor);
         let launch_recipe = self.launch_recipe(supervisor);
 
-        Frame::new()
-            .fill(palette.panel_alt)
-            .stroke(Stroke::new(1.0, palette.border))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::symmetric(16, 14))
-            .show(ui, |ui| {
+        Self::dashboard_panel_frame(palette).show(ui, |ui| {
                 ui.label(RichText::new("Friendly quickstart").strong().size(18.0));
                 ui.label(
                     "Set up the local loop once, then restart it with one click whenever you need a fresh chain.",
@@ -7573,22 +7501,12 @@ impl MochiApp {
                     ui.label(RichText::new("Preset").small().color(palette.text_muted));
                     for preset in [ProfilePreset::SinglePeer, ProfilePreset::FourPeerBft] {
                         let selected = selected_preset == preset;
-                        let button = Button::selectable(selected, preset.label())
-                            .fill(if selected {
-                                palette.accent_soft
-                            } else {
-                                palette.surface
-                            })
-                            .stroke(Stroke::new(
-                                1.0,
-                                if selected {
-                                    palette.accent
-                                } else {
-                                    palette.border
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(8));
-                        if ui.add(button).clicked() {
+                        if Self::selectable_dashboard_button(
+                            ui,
+                            preset.label(),
+                            selected,
+                            palette,
+                        ) {
                             self.set_quickstart_preset(preset);
                         }
                     }
@@ -7642,12 +7560,7 @@ impl MochiApp {
                     .color(palette.text_muted),
                 );
                 ui.add_space(10.0);
-                Frame::new()
-                    .fill(palette.surface)
-                    .stroke(Stroke::new(1.0, palette.accent_soft))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
+                Self::accent_inset_frame(palette).show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new("Terminal recipe").strong());
                             if ui.small_button("Copy recipe").clicked() {
@@ -7733,49 +7646,25 @@ impl MochiApp {
         let app_env_recipe = self.app_env_recipe(supervisor, peer_rows);
         let status_recipe = self.status_probe_recipe(peer_rows);
 
-        Frame::new()
-            .fill(palette.panel_alt)
-            .stroke(Stroke::new(1.0, palette.border))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::symmetric(16, 14))
-            .show(ui, |ui| {
+        Self::dashboard_panel_frame(palette).show(ui, |ui| {
                 ui.label(RichText::new("Connect your app").strong().size(18.0));
                 ui.label(
                     "Copy endpoints and development identities without digging through peer configs or the signing vault first.",
                 );
                 ui.add_space(10.0);
-                Frame::new()
-                    .fill(palette.surface)
-                    .stroke(Stroke::new(1.0, palette.accent_soft))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
+                Self::accent_inset_frame(palette).show(ui, |ui| {
                         ui.label(RichText::new("Handy snippets").strong());
                         ui.small(
                             "Copy/paste friendly recipes for your shell, your app bootstrap, or a quick sanity check against Torii.",
                         );
                         ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
-                            if ui.button("Copy launch recipe").clicked() {
-                                Self::copy_text(ui, launch_recipe.clone());
-                                self.last_info = Some("Copied the current launch recipe.".to_owned());
-                                self.last_error = None;
-                            }
-                            if let Some(env_recipe) = app_env_recipe.as_ref()
-                                && ui.button("Copy app env").clicked()
-                            {
-                                Self::copy_text(ui, env_recipe.clone());
-                                self.last_info =
-                                    Some("Copied a local app bootstrap snippet.".to_owned());
-                                self.last_error = None;
-                            }
-                            if let Some(status_recipe) = status_recipe.as_ref()
-                                && ui.button("Copy /status curl").clicked()
-                            {
-                                Self::copy_text(ui, status_recipe.clone());
-                                self.last_info = Some("Copied a /status probe command.".to_owned());
-                                self.last_error = None;
-                            }
+                            self.render_recipe_copy_buttons(
+                                ui,
+                                &launch_recipe,
+                                app_env_recipe.as_deref(),
+                                status_recipe.as_deref(),
+                            );
                         });
                         if let Some(env_recipe) = app_env_recipe.as_ref() {
                             ui.add_space(6.0);
@@ -7930,149 +7819,141 @@ impl MochiApp {
 
     fn render_peer_card(&mut self, ui: &mut egui::Ui, supervisor: &mut Supervisor, row: &PeerRow) {
         let palette = Self::palette();
-        Frame::new()
-            .fill(palette.surface)
-            .stroke(Stroke::new(1.0, palette.border))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.heading(&row.alias);
-                    let state_color = Self::peer_state_color(row.state);
-                    ui.colored_label(state_color, row.state.label());
-                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                        let start_clicked = ui
-                            .add_enabled(
-                                !matches!(row.state, PeerState::Running),
-                                egui::Button::new("Start node"),
-                            )
-                            .clicked();
-                        let stop_clicked = ui
-                            .add_enabled(
-                                matches!(row.state, PeerState::Running),
-                                egui::Button::new("Stop node"),
-                            )
-                            .clicked();
-                        if start_clicked {
-                            match supervisor.start_peer(&row.alias) {
-                                Ok(()) => {
-                                    self.last_info = Some(format!("Started {}.", row.alias));
-                                    self.last_error = None;
-                                    self.spawn_readiness_checks(
-                                        supervisor,
-                                        vec![row.alias.clone()],
-                                    );
-                                }
-                                Err(err) => {
-                                    self.last_error =
-                                        Some(format!("Failed to start {}: {err}", row.alias));
-                                    self.last_info = None;
-                                }
+        Self::surface_card_frame(palette).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading(&row.alias);
+                let state_color = Self::peer_state_color(row.state);
+                ui.colored_label(state_color, row.state.label());
+                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                    let start_clicked = ui
+                        .add_enabled(
+                            !matches!(row.state, PeerState::Running),
+                            egui::Button::new("Start node"),
+                        )
+                        .clicked();
+                    let stop_clicked = ui
+                        .add_enabled(
+                            matches!(row.state, PeerState::Running),
+                            egui::Button::new("Stop node"),
+                        )
+                        .clicked();
+                    if start_clicked {
+                        match supervisor.start_peer(&row.alias) {
+                            Ok(()) => {
+                                self.last_info = Some(format!("Started {}.", row.alias));
+                                self.last_error = None;
+                                self.spawn_readiness_checks(supervisor, vec![row.alias.clone()]);
+                            }
+                            Err(err) => {
+                                self.last_error =
+                                    Some(format!("Failed to start {}: {err}", row.alias));
+                                self.last_info = None;
                             }
                         }
-                        if stop_clicked {
-                            match supervisor.stop_peer(&row.alias) {
-                                Ok(()) => {
-                                    self.last_info = Some(format!("Stopped {}.", row.alias));
-                                    self.last_error = None;
-                                }
-                                Err(err) => {
-                                    self.last_error =
-                                        Some(format!("Failed to stop {}: {err}", row.alias));
-                                    self.last_info = None;
-                                }
+                    }
+                    if stop_clicked {
+                        match supervisor.stop_peer(&row.alias) {
+                            Ok(()) => {
+                                self.last_info = Some(format!("Stopped {}.", row.alias));
+                                self.last_error = None;
+                            }
+                            Err(err) => {
+                                self.last_error =
+                                    Some(format!("Failed to stop {}: {err}", row.alias));
+                                self.last_info = None;
                             }
                         }
-                    });
+                    }
                 });
-                ui.add_space(4.0);
-                ui.small(format!("Torii: {}", row.torii));
-                if let Some(api) = &row.api_base {
-                    ui.small(format!("API base: {api}"));
-                } else if let Some(err) = &row.api_error {
-                    ui.small(format!("API error: {err}"));
-                }
-                ui.collapsing("Paths", |ui| {
-                    ui.small(format!("Config: {}", row.config));
-                    ui.small(format!("Logs: {}", row.logs));
-                });
-
-                if let Some(snapshot) = self.block_snapshots.get(&row.alias) {
-                    let (status_text, status_color) = snapshot.status_label();
-                    ui.add_space(6.0);
-                    ui.colored_label(status_color, status_text);
-                    if let Some(summary) = &snapshot.last_summary {
-                        ui.small(format!(
-                            "Height {} • Tx {} • Rejected {} • Signatures {} • View {}",
-                            summary.height,
-                            summary.transaction_count,
-                            summary.rejected_transaction_count,
-                            summary.signature_count,
-                            summary.view_change_index,
-                        ));
-                    } else {
-                        ui.small("No block data yet.");
-                    }
-                    if let Some(error) = &snapshot.last_error {
-                        ui.small(format!("Last block error: {error}"));
-                    }
-                }
-
-                if let Some(status_snapshot) = self.status_snapshots.get(&row.alias) {
-                    let (status_text, status_color) = status_snapshot.status_label();
-                    ui.colored_label(status_color, status_text);
-                    if let Some(delta) = status_snapshot.delta_summary() {
-                        ui.small(delta);
-                    }
-                    if let Some(membership) = status_snapshot.membership_summary() {
-                        ui.small(membership);
-                    }
-                    if let Some(sealed) = status_snapshot.sealed_summary() {
-                        ui.colored_label(Color32::from_rgb(220, 140, 80), sealed);
-                    }
-                }
-
-                if let Some(event_snapshot) = self.event_snapshots.get(&row.alias) {
-                    let (status_text, status_color) = event_snapshot.status_label();
-                    ui.colored_label(status_color, status_text);
-                    ui.small(event_snapshot.summary_text());
-                }
-
-                if let Some(snapshot) = self.log_snapshots.get(&row.alias)
-                    && !snapshot.label.is_empty()
-                {
-                    let ts = snapshot
-                        .timestamp
-                        .map(Self::format_timestamp)
-                        .unwrap_or_else(|| "—".to_owned());
-                    ui.colored_label(
-                        snapshot.color,
-                        format!("Latest log: {} ({ts})", snapshot.label),
-                    );
-                }
-
-                let readiness_inflight = self.readiness_inflight.contains(&row.alias);
-                if let Some(view) = self.readiness_results.get(&row.alias) {
-                    ui.add_space(6.0);
-                    if let Some((label, color)) = view.summary() {
-                        ui.colored_label(color, label);
-                    } else {
-                        ui.colored_label(Color32::from_gray(170), "Readiness unknown");
-                    }
-                    if readiness_inflight {
-                        ui.small("probe in progress…");
-                    }
-                    if let Some(detail) = view.detail() {
-                        ui.small(detail);
-                    }
-                    if let Some(age) = view.age_seconds() {
-                        ui.small(format!("checked {:.1}s ago", age));
-                    }
-                } else if readiness_inflight {
-                    ui.add_space(6.0);
-                    ui.colored_label(Color32::from_rgb(240, 192, 96), "Readiness checking…");
-                }
             });
+            ui.add_space(4.0);
+            ui.small(format!("Torii: {}", row.torii));
+            if let Some(api) = &row.api_base {
+                ui.small(format!("API base: {api}"));
+            } else if let Some(err) = &row.api_error {
+                ui.small(format!("API error: {err}"));
+            }
+            ui.collapsing("Paths", |ui| {
+                ui.small(format!("Config: {}", row.config));
+                ui.small(format!("Logs: {}", row.logs));
+            });
+
+            if let Some(snapshot) = self.block_snapshots.get(&row.alias) {
+                let (status_text, status_color) = snapshot.status_label();
+                ui.add_space(6.0);
+                ui.colored_label(status_color, status_text);
+                if let Some(summary) = &snapshot.last_summary {
+                    ui.small(format!(
+                        "Height {} • Tx {} • Rejected {} • Signatures {} • View {}",
+                        summary.height,
+                        summary.transaction_count,
+                        summary.rejected_transaction_count,
+                        summary.signature_count,
+                        summary.view_change_index,
+                    ));
+                } else {
+                    ui.small("No block data yet.");
+                }
+                if let Some(error) = &snapshot.last_error {
+                    ui.small(format!("Last block error: {error}"));
+                }
+            }
+
+            if let Some(status_snapshot) = self.status_snapshots.get(&row.alias) {
+                let (status_text, status_color) = status_snapshot.status_label();
+                ui.colored_label(status_color, status_text);
+                if let Some(delta) = status_snapshot.delta_summary() {
+                    ui.small(delta);
+                }
+                if let Some(membership) = status_snapshot.membership_summary() {
+                    ui.small(membership);
+                }
+                if let Some(sealed) = status_snapshot.sealed_summary() {
+                    ui.colored_label(Color32::from_rgb(220, 140, 80), sealed);
+                }
+            }
+
+            if let Some(event_snapshot) = self.event_snapshots.get(&row.alias) {
+                let (status_text, status_color) = event_snapshot.status_label();
+                ui.colored_label(status_color, status_text);
+                ui.small(event_snapshot.summary_text());
+            }
+
+            if let Some(snapshot) = self.log_snapshots.get(&row.alias)
+                && !snapshot.label.is_empty()
+            {
+                let ts = snapshot
+                    .timestamp
+                    .map(Self::format_timestamp)
+                    .unwrap_or_else(|| "—".to_owned());
+                ui.colored_label(
+                    snapshot.color,
+                    format!("Latest log: {} ({ts})", snapshot.label),
+                );
+            }
+
+            let readiness_inflight = self.readiness_inflight.contains(&row.alias);
+            if let Some(view) = self.readiness_results.get(&row.alias) {
+                ui.add_space(6.0);
+                if let Some((label, color)) = view.summary() {
+                    ui.colored_label(color, label);
+                } else {
+                    ui.colored_label(Color32::from_gray(170), "Readiness unknown");
+                }
+                if readiness_inflight {
+                    ui.small("probe in progress…");
+                }
+                if let Some(detail) = view.detail() {
+                    ui.small(detail);
+                }
+                if let Some(age) = view.age_seconds() {
+                    ui.small(format!("checked {:.1}s ago", age));
+                }
+            } else if readiness_inflight {
+                ui.add_space(6.0);
+                ui.colored_label(Color32::from_rgb(240, 192, 96), "Readiness checking…");
+            }
+        });
     }
 
     fn peer_state_color(state: PeerState) -> Color32 {
@@ -8097,198 +7978,180 @@ impl MochiApp {
             return;
         }
 
-        Frame::new()
-            .fill(palette.surface)
-            .stroke(Stroke::new(1.0, palette.border))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.small(format!(
-                    "Average queue: {} • Average commit latency: {} • Throughput: {}",
-                    metrics.queue_text(),
-                    metrics.latency_text(),
-                    metrics.throughput_text()
-                ));
-                ui.add_space(8.0);
-                egui::CollapsingHeader::new("Core charts")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Queue depth").strong());
-                        Plot::new("mochi_queue_plot")
-                            .legend(Legend::default())
-                            .height(170.0)
-                            .show(ui, |plot_ui| {
-                                for alias in peer_aliases {
-                                    if let Some(points) = self.queue_plot_points(alias) {
-                                        plot_ui.line(Line::new(alias.clone(), points));
-                                    }
+        Self::surface_card_frame(palette).show(ui, |ui| {
+            ui.small(format!(
+                "Average queue: {} • Average commit latency: {} • Throughput: {}",
+                metrics.queue_text(),
+                metrics.latency_text(),
+                metrics.throughput_text()
+            ));
+            ui.add_space(8.0);
+            egui::CollapsingHeader::new("Core charts")
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Queue depth").strong());
+                    Plot::new("mochi_queue_plot")
+                        .legend(Legend::default())
+                        .height(170.0)
+                        .show(ui, |plot_ui| {
+                            for alias in peer_aliases {
+                                if let Some(points) = self.queue_plot_points(alias) {
+                                    plot_ui.line(Line::new(alias.clone(), points));
                                 }
-                            });
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("Commit latency").strong());
-                        Plot::new("mochi_commit_latency_plot")
-                            .legend(Legend::default())
-                            .height(170.0)
-                            .show(ui, |plot_ui| {
-                                for alias in peer_aliases {
-                                    if let Some(points) = self.commit_latency_plot_points(alias) {
-                                        plot_ui.line(Line::new(alias.clone(), points));
-                                    }
-                                }
-                            });
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("Approved throughput").strong());
-                        Plot::new("mochi_throughput_plot")
-                            .legend(Legend::default())
-                            .height(170.0)
-                            .show(ui, |plot_ui| {
-                                for alias in peer_aliases {
-                                    if let Some(points) = self.throughput_plot_points(alias) {
-                                        plot_ui.line(Line::new(alias.clone(), points));
-                                    }
-                                }
-                            });
-                    });
-                ui.add_space(8.0);
-                egui::CollapsingHeader::new("Consensus internals")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Consensus queue").strong());
-                        Plot::new("mochi_consensus_queue_plot")
-                            .legend(Legend::default())
-                            .height(160.0)
-                            .show(ui, |plot_ui| {
-                                for alias in peer_aliases {
-                                    if let Some(points) = self.consensus_queue_plot_points(alias) {
-                                        plot_ui.line(Line::new(alias.clone(), points));
-                                    }
-                                }
-                            });
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("View changes").strong());
-                        Plot::new("mochi_view_change_plot")
-                            .legend(Legend::default())
-                            .height(130.0)
-                            .show(ui, |plot_ui| {
-                                for alias in peer_aliases {
-                                    if let Some(points) = self.view_change_plot_points(alias) {
-                                        plot_ui.line(Line::new(alias.clone(), points));
-                                    }
-                                }
-                            });
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("DA reschedules").strong());
-                        Plot::new("mochi_da_reschedule_plot")
-                            .legend(Legend::default())
-                            .height(130.0)
-                            .show(ui, |plot_ui| {
-                                for alias in peer_aliases {
-                                    if let Some(points) = self.reschedule_plot_points(alias) {
-                                        plot_ui.line(Line::new(alias.clone(), points));
-                                    }
-                                }
-                            });
-                    });
-                ui.add_space(8.0);
-                ui.label(RichText::new("Peer status").strong());
-                for alias in peer_aliases {
-                    if let Some(snapshot) = self.status_snapshots.get(alias) {
-                        let (label, color) = snapshot.status_label();
-                        ui.colored_label(color, format!("{alias}: {label}"));
-                        if let Some(delta) = snapshot.delta_summary() {
-                            ui.small(delta);
-                        }
-                        if let Some(sealed) = snapshot.sealed_summary() {
-                            ui.colored_label(Color32::from_rgb(220, 140, 80), sealed);
-                        }
-                        if let Some(consensus) = snapshot.consensus_queue_summary() {
-                            ui.small(consensus);
-                        }
-                        if let Some(storage) = snapshot.storage_summary() {
-                            ui.small(storage);
-                        }
-                        if let Some((message, color)) = snapshot.metrics_error_label() {
-                            ui.colored_label(color, message);
-                        }
-                        if let Some(view) = self.readiness_results.get(alias) {
-                            if let Some((summary, color)) = view.summary() {
-                                ui.colored_label(color, format!("{alias} readiness: {summary}"));
                             }
-                            if let Some(detail) = view.detail() {
-                                ui.small(detail);
+                        });
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Commit latency").strong());
+                    Plot::new("mochi_commit_latency_plot")
+                        .legend(Legend::default())
+                        .height(170.0)
+                        .show(ui, |plot_ui| {
+                            for alias in peer_aliases {
+                                if let Some(points) = self.commit_latency_plot_points(alias) {
+                                    plot_ui.line(Line::new(alias.clone(), points));
+                                }
                             }
+                        });
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Approved throughput").strong());
+                    Plot::new("mochi_throughput_plot")
+                        .legend(Legend::default())
+                        .height(170.0)
+                        .show(ui, |plot_ui| {
+                            for alias in peer_aliases {
+                                if let Some(points) = self.throughput_plot_points(alias) {
+                                    plot_ui.line(Line::new(alias.clone(), points));
+                                }
+                            }
+                        });
+                });
+            ui.add_space(8.0);
+            egui::CollapsingHeader::new("Consensus internals")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Consensus queue").strong());
+                    Plot::new("mochi_consensus_queue_plot")
+                        .legend(Legend::default())
+                        .height(160.0)
+                        .show(ui, |plot_ui| {
+                            for alias in peer_aliases {
+                                if let Some(points) = self.consensus_queue_plot_points(alias) {
+                                    plot_ui.line(Line::new(alias.clone(), points));
+                                }
+                            }
+                        });
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("View changes").strong());
+                    Plot::new("mochi_view_change_plot")
+                        .legend(Legend::default())
+                        .height(130.0)
+                        .show(ui, |plot_ui| {
+                            for alias in peer_aliases {
+                                if let Some(points) = self.view_change_plot_points(alias) {
+                                    plot_ui.line(Line::new(alias.clone(), points));
+                                }
+                            }
+                        });
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("DA reschedules").strong());
+                    Plot::new("mochi_da_reschedule_plot")
+                        .legend(Legend::default())
+                        .height(130.0)
+                        .show(ui, |plot_ui| {
+                            for alias in peer_aliases {
+                                if let Some(points) = self.reschedule_plot_points(alias) {
+                                    plot_ui.line(Line::new(alias.clone(), points));
+                                }
+                            }
+                        });
+                });
+            ui.add_space(8.0);
+            ui.label(RichText::new("Peer status").strong());
+            for alias in peer_aliases {
+                if let Some(snapshot) = self.status_snapshots.get(alias) {
+                    let (label, color) = snapshot.status_label();
+                    ui.colored_label(color, format!("{alias}: {label}"));
+                    if let Some(delta) = snapshot.delta_summary() {
+                        ui.small(delta);
+                    }
+                    if let Some(sealed) = snapshot.sealed_summary() {
+                        ui.colored_label(Color32::from_rgb(220, 140, 80), sealed);
+                    }
+                    if let Some(consensus) = snapshot.consensus_queue_summary() {
+                        ui.small(consensus);
+                    }
+                    if let Some(storage) = snapshot.storage_summary() {
+                        ui.small(storage);
+                    }
+                    if let Some((message, color)) = snapshot.metrics_error_label() {
+                        ui.colored_label(color, message);
+                    }
+                    if let Some(view) = self.readiness_results.get(alias) {
+                        if let Some((summary, color)) = view.summary() {
+                            ui.colored_label(color, format!("{alias} readiness: {summary}"));
+                        }
+                        if let Some(detail) = view.detail() {
+                            ui.small(detail);
                         }
                     }
                 }
-                ui.add_space(6.0);
-                egui::CollapsingHeader::new("Lane status")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        for alias in peer_aliases {
-                            let Some(snapshot) = self.status_snapshots.get(alias) else {
-                                continue;
-                            };
-                            let rows = snapshot.lane_status_rows(lane_catalog);
-                            if rows.is_empty() {
-                                continue;
-                            }
-                            ui.label(format!("Peer {alias}"));
-                            egui::Grid::new(format!("mochi_lane_status_{alias}"))
-                                .num_columns(8)
-                                .striped(true)
-                                .show(ui, |ui| {
-                                    ui.label("Lane");
-                                    ui.label("Dataspace");
-                                    ui.label("Block");
-                                    ui.label("Relay");
-                                    ui.label("Lag");
-                                    ui.label("RBC bytes");
-                                    ui.label("DA cursor");
-                                    ui.label("Relay ingest");
-                                    ui.end_row();
-                                    for row in rows {
-                                        ui.label(format!("{} ({})", row.lane_id, row.alias));
-                                        ui.label(&row.dataspace);
-                                        ui.label(row.block_height_label());
-                                        ui.label(row.relay_height_label());
-                                        ui.label(row.relay_lag_label());
-                                        ui.label(row.rbc_bytes_label());
-                                        ui.label(row.da_cursor_label());
-                                        ui.colored_label(
-                                            row.relay_state.color(),
-                                            row.relay_state.label(),
-                                        );
-                                        ui.end_row();
-                                    }
-                                });
-                            ui.add_space(6.0);
+            }
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new("Lane status")
+                .default_open(false)
+                .show(ui, |ui| {
+                    for alias in peer_aliases {
+                        let Some(snapshot) = self.status_snapshots.get(alias) else {
+                            continue;
+                        };
+                        let rows = snapshot.lane_status_rows(lane_catalog);
+                        if rows.is_empty() {
+                            continue;
                         }
-                    });
-            });
+                        ui.label(format!("Peer {alias}"));
+                        egui::Grid::new(format!("mochi_lane_status_{alias}"))
+                            .num_columns(8)
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.label("Lane");
+                                ui.label("Dataspace");
+                                ui.label("Block");
+                                ui.label("Relay");
+                                ui.label("Lag");
+                                ui.label("RBC bytes");
+                                ui.label("DA cursor");
+                                ui.label("Relay ingest");
+                                ui.end_row();
+                                for row in rows {
+                                    ui.label(format!("{} ({})", row.lane_id, row.alias));
+                                    ui.label(&row.dataspace);
+                                    ui.label(row.block_height_label());
+                                    ui.label(row.relay_height_label());
+                                    ui.label(row.relay_lag_label());
+                                    ui.label(row.rbc_bytes_label());
+                                    ui.label(row.da_cursor_label());
+                                    ui.colored_label(
+                                        row.relay_state.color(),
+                                        row.relay_state.label(),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                        ui.add_space(6.0);
+                    }
+                });
+        });
     }
 
     fn queue_plot_points(&self, alias: &str) -> Option<PlotPoints<'_>> {
-        let history = self.status_history.get(alias)?;
-        if history.len() < 2 {
-            return None;
-        }
-        let first = history.front()?;
-        let base = first.timestamp;
-        let points: PlotPoints = history
-            .iter()
-            .map(|sample| {
-                let x = sample
-                    .timestamp
-                    .saturating_duration_since(base)
-                    .as_secs_f64();
-                let y = sample.snapshot.status.queue_size as f64;
-                [x, y]
-            })
-            .collect();
-        Some(points)
+        self.status_plot_points(alias, StatusPlotMetric::QueueSize)
     }
 
     fn commit_latency_plot_points(&self, alias: &str) -> Option<PlotPoints<'_>> {
+        self.status_plot_points(alias, StatusPlotMetric::CommitLatency)
+    }
+
+    fn status_plot_points(&self, alias: &str, metric: StatusPlotMetric) -> Option<PlotPoints<'_>> {
         let history = self.status_history.get(alias)?;
         if history.len() < 2 {
             return None;
@@ -8302,7 +8165,12 @@ impl MochiApp {
                     .timestamp
                     .saturating_duration_since(base)
                     .as_secs_f64();
-                let y = sample.snapshot.metrics.commit_latency_ms as f64;
+                let y = match metric {
+                    StatusPlotMetric::QueueSize => sample.snapshot.status.queue_size as f64,
+                    StatusPlotMetric::CommitLatency => {
+                        sample.snapshot.metrics.commit_latency_ms as f64
+                    }
+                };
                 [x, y]
             })
             .collect();
@@ -8340,21 +8208,35 @@ impl MochiApp {
     }
 
     fn consensus_queue_plot_points(&self, alias: &str) -> Option<PlotPoints<'static>> {
-        self.metrics_plot_points(alias, |metrics| metrics.sumeragi_tx_queue_depth)
+        let history = self.status_history.get(alias)?;
+        let base = history.front()?.timestamp;
+        let samples = history
+            .iter()
+            .filter_map(|entry| {
+                let y = entry.metrics.as_ref()?.sumeragi_tx_queue_depth?;
+                let x = entry
+                    .timestamp
+                    .saturating_duration_since(base)
+                    .as_secs_f64();
+                Some(PlotPoint::new(x, y))
+            })
+            .collect::<Vec<_>>();
+        (samples.len() >= 2).then_some(PlotPoints::Owned(samples))
     }
 
     fn view_change_plot_points(&self, alias: &str) -> Option<PlotPoints<'static>> {
-        self.status_delta_plot_points(alias, |metrics| metrics.view_change_delta.into())
+        self.status_delta_plot_points(alias, StatusDeltaMetric::ViewChanges)
     }
 
     fn reschedule_plot_points(&self, alias: &str) -> Option<PlotPoints<'static>> {
-        self.status_delta_plot_points(alias, |metrics| metrics.da_reschedule_delta)
+        self.status_delta_plot_points(alias, StatusDeltaMetric::DaReschedules)
     }
 
-    fn status_delta_plot_points<F>(&self, alias: &str, mut mapper: F) -> Option<PlotPoints<'static>>
-    where
-        F: FnMut(&StatusMetrics) -> u64,
-    {
+    fn status_delta_plot_points(
+        &self,
+        alias: &str,
+        metric: StatusDeltaMetric,
+    ) -> Option<PlotPoints<'static>> {
         let history = self.status_history.get(alias)?;
         if history.len() < 2 {
             return None;
@@ -8363,7 +8245,10 @@ impl MochiApp {
         let mut samples = Vec::new();
         for entry in history.iter().skip(1) {
             let metrics = &entry.snapshot.metrics;
-            let magnitude = mapper(metrics);
+            let magnitude = match metric {
+                StatusDeltaMetric::ViewChanges => metrics.view_change_delta.into(),
+                StatusDeltaMetric::DaReschedules => metrics.da_reschedule_delta,
+            };
             if magnitude == 0 {
                 continue;
             }
@@ -8382,77 +8267,167 @@ impl MochiApp {
         }
     }
 
-    fn metrics_plot_points<F>(&self, alias: &str, mut value: F) -> Option<PlotPoints<'static>>
-    where
-        F: FnMut(&ToriiMetricsSnapshot) -> Option<f64>,
-    {
-        let history = self.status_history.get(alias)?;
-        if history.is_empty() {
-            return None;
-        }
-        let base = history.front()?.timestamp;
-        let mut samples = Vec::new();
-        for entry in history.iter() {
-            let Some(metrics) = entry.metrics.as_ref() else {
-                continue;
-            };
-            let Some(y) = value(metrics) else {
-                continue;
-            };
-            let x = entry
-                .timestamp
-                .saturating_duration_since(base)
-                .as_secs_f64();
-            samples.push(PlotPoint::new(x, y));
-        }
-        if samples.len() < 2 {
-            None
-        } else {
-            Some(PlotPoints::Owned(samples))
+    fn render_activity_panel(&self, ui: &mut egui::Ui, metrics: &DashboardMetrics) {
+        let palette = Self::palette();
+        Self::surface_card_frame(palette).show(ui, |ui| {
+            ui.label(RichText::new("Recent block activity").strong());
+            if self.block_events.is_empty() {
+                ui.small("No block events yet.");
+            } else {
+                for event in self.block_events.iter().rev().take(5) {
+                    ui.small(Self::format_block_event(event));
+                }
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new("Recent event stream").strong());
+            if self.event_events.is_empty() {
+                ui.small("No event frames yet.");
+            } else {
+                for event in self.event_events.iter().rev().take(5) {
+                    let line = Self::render_event_line(event);
+                    ui.small(line.summary);
+                }
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new("Latest logs").strong());
+            if self.log_events.is_empty() {
+                ui.small("No logs captured yet.");
+            } else {
+                for event in self.log_events.iter().rev().take(5) {
+                    ui.small(Self::format_log_event(event));
+                }
+            }
+            ui.add_space(6.0);
+            ui.small(format!(
+                "{} block frames buffered • {} event frames • {} log entries",
+                metrics.pending_block_events, metrics.pending_event_frames, metrics.stored_logs
+            ));
+        });
+    }
+
+    fn stream_frame() -> Frame {
+        Frame::new()
+            .fill(Color32::from_rgb(22, 30, 40))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(46, 64, 84)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 10))
+    }
+
+    fn render_stream_connection_status(ui: &mut egui::Ui, connected: bool) {
+        ui.label(format!(
+            "Connection: {}",
+            if connected { "active" } else { "inactive" }
+        ));
+    }
+
+    fn render_stream_error(ui: &mut egui::Ui, error: Option<&str>) {
+        if let Some(error) = error {
+            ui.colored_label(
+                Color32::from_rgb(200, 64, 64),
+                format!("Last error: {error}"),
+            );
         }
     }
 
-    fn render_activity_panel(&self, ui: &mut egui::Ui, metrics: &DashboardMetrics) {
-        let palette = Self::palette();
-        Frame::new()
-            .fill(palette.surface)
-            .stroke(Stroke::new(1.0, palette.border))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.label(RichText::new("Recent block activity").strong());
-                if self.block_events.is_empty() {
-                    ui.small("No block events yet.");
-                } else {
-                    for event in self.block_events.iter().rev().take(5) {
-                        ui.small(Self::format_block_event(event));
-                    }
-                }
-                ui.add_space(6.0);
-                ui.label(RichText::new("Recent event stream").strong());
-                if self.event_events.is_empty() {
-                    ui.small("No event frames yet.");
-                } else {
-                    for event in self.event_events.iter().rev().take(5) {
-                        let line = Self::render_event_line(event);
-                        ui.small(line.summary);
-                    }
-                }
-                ui.add_space(6.0);
-                ui.label(RichText::new("Latest logs").strong());
-                if self.log_events.is_empty() {
-                    ui.small("No logs captured yet.");
-                } else {
-                    for event in self.log_events.iter().rev().take(5) {
-                        ui.small(Self::format_log_event(event));
-                    }
-                }
-                ui.add_space(6.0);
-                ui.small(format!(
-                    "{} block frames buffered • {} event frames • {} log entries",
-                    metrics.pending_block_events, metrics.pending_event_frames, metrics.stored_logs
-                ));
-            });
+    fn render_stream_peer_selector(
+        ui: &mut egui::Ui,
+        supervisor: &Supervisor,
+        peer_aliases: &[String],
+        selection: &mut Option<String>,
+        widget_id: &'static str,
+        wrapped: bool,
+    ) -> (String, bool, bool) {
+        Self::ensure_selection(selection, peer_aliases);
+        let mut chosen = selection.clone().unwrap_or_else(|| peer_aliases[0].clone());
+        Self::stream_frame().show(ui, |ui| {
+            let content = |ui: &mut egui::Ui| {
+                ui.label("Peer:");
+                ComboBox::from_id_salt(widget_id)
+                    .selected_text(chosen.clone())
+                    .show_ui(ui, |ui| {
+                        for alias in peer_aliases {
+                            ui.selectable_value(&mut chosen, alias.clone(), alias);
+                        }
+                    });
+                let running = Self::peer_is_running(supervisor, &chosen);
+                ui.label(
+                    RichText::new(if running { "Running" } else { "Stopped" })
+                        .small()
+                        .color(if running {
+                            Color32::from_rgb(120, 210, 150)
+                        } else {
+                            Color32::from_rgb(200, 140, 96)
+                        }),
+                );
+            };
+            if wrapped {
+                ui.horizontal_wrapped(content);
+            } else {
+                ui.horizontal(content);
+            }
+        });
+        let changed = selection.as_ref() != Some(&chosen);
+        if changed {
+            *selection = Some(chosen.clone());
+        }
+        let running = Self::peer_is_running(supervisor, &chosen);
+        (chosen, changed, running)
+    }
+
+    fn render_stream_controls(
+        ui: &mut egui::Ui,
+        kind: ActivityStreamKind,
+        chosen: &str,
+        chosen_running: bool,
+        active_alias: Option<&str>,
+        auto_follow: bool,
+    ) -> StreamControlAction {
+        let (stream_name, active_prefix) = match kind {
+            ActivityStreamKind::Blocks => ("block", "Streaming blocks from"),
+            ActivityStreamKind::Events => ("event", "Streaming events from"),
+            ActivityStreamKind::Logs => ("log", "Tailing logs from"),
+        };
+        let Some(active_alias) = active_alias else {
+            let verb = if matches!(kind, ActivityStreamKind::Blocks) && !auto_follow {
+                "Connect"
+            } else {
+                "Reconnect"
+            };
+            return if ui
+                .add_enabled(
+                    chosen_running,
+                    egui::Button::new(format!("{verb} {stream_name} stream to {chosen}")),
+                )
+                .clicked()
+            {
+                StreamControlAction::Connect
+            } else {
+                StreamControlAction::None
+            };
+        };
+
+        let mut action = StreamControlAction::None;
+        ui.horizontal(|ui| {
+            ui.label(format!("{active_prefix} {active_alias}"));
+            if auto_follow {
+                ui.small("Auto-follow keeps this stream attached to a running debug peer.");
+            }
+            let reconnect_label = if active_alias == chosen {
+                format!("Reconnect {chosen}")
+            } else {
+                format!("Switch to {chosen}")
+            };
+            if ui
+                .add_enabled(chosen_running, egui::Button::new(reconnect_label))
+                .clicked()
+            {
+                action = StreamControlAction::Connect;
+            }
+            if ui.button("Disconnect").clicked() {
+                action = StreamControlAction::Disconnect;
+            }
+        });
+        action
     }
 
     fn render_blocks_view(
@@ -8466,45 +8441,14 @@ impl MochiApp {
             return;
         }
 
-        Self::ensure_selection(&mut self.selected_peer, peer_aliases);
-        let mut chosen = self
-            .selected_peer
-            .clone()
-            .unwrap_or_else(|| peer_aliases[0].clone());
-
-        Frame::new()
-            .fill(Color32::from_rgb(22, 30, 40))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(46, 64, 84)))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Peer:");
-                    ComboBox::from_id_salt("mochi_block_stream_peer_selector")
-                        .selected_text(chosen.clone())
-                        .show_ui(ui, |ui| {
-                            for alias in peer_aliases {
-                                ui.selectable_value(&mut chosen, alias.clone(), alias);
-                            }
-                        });
-                    let running = Self::peer_is_running(supervisor, &chosen);
-                    ui.label(
-                        RichText::new(if running { "Running" } else { "Stopped" })
-                            .small()
-                            .color(if running {
-                                Color32::from_rgb(120, 210, 150)
-                            } else {
-                                Color32::from_rgb(200, 140, 96)
-                            }),
-                    );
-                });
-            });
-
-        let selection_changed = self.selected_peer.as_ref() != Some(&chosen);
-        if selection_changed {
-            self.selected_peer = Some(chosen.clone());
-        }
-        let chosen_running = Self::peer_is_running(supervisor, &chosen);
+        let (chosen, selection_changed, chosen_running) = Self::render_stream_peer_selector(
+            ui,
+            supervisor,
+            peer_aliases,
+            &mut self.selected_peer,
+            "mochi_block_stream_peer_selector",
+            true,
+        );
         if selection_changed
             && self.auto_block_stream
             && chosen_running
@@ -8515,128 +8459,86 @@ impl MochiApp {
         }
 
         if let Some(snapshot) = self.block_snapshots.get(chosen.as_str()) {
-            Frame::new()
-                .fill(Color32::from_rgb(22, 30, 40))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(46, 64, 84)))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.label(format!(
-                        "Connection: {}",
-                        if snapshot.connected {
-                            "active"
-                        } else {
-                            "inactive"
-                        }
+            Self::stream_frame().show(ui, |ui| {
+                Self::render_stream_connection_status(ui, snapshot.connected);
+                if let Some(summary) = &snapshot.last_summary {
+                    ui.small(format!("Last block height: {}", summary.height));
+                    ui.small(format!("Tx count: {}", summary.transaction_count));
+                    ui.small(format!(
+                        "Rejected tx: {}",
+                        summary.rejected_transaction_count
                     ));
-                    if let Some(summary) = &snapshot.last_summary {
-                        ui.small(format!("Last block height: {}", summary.height));
-                        ui.small(format!("Tx count: {}", summary.transaction_count));
-                        ui.small(format!(
-                            "Rejected tx: {}",
-                            summary.rejected_transaction_count
-                        ));
-                        ui.small(format!("Signatures: {}", summary.signature_count));
-                        ui.small(format!("Result view: {}", summary.view_change_index));
-                    } else {
-                        ui.small("No blocks received yet.");
-                    }
-                    if let Some(error) = &snapshot.last_error {
-                        ui.colored_label(
-                            Color32::from_rgb(200, 64, 64),
-                            format!("Last error: {error}"),
-                        );
-                    }
-                });
+                    ui.small(format!("Signatures: {}", summary.signature_count));
+                    ui.small(format!("Result view: {}", summary.view_change_index));
+                } else {
+                    ui.small("No blocks received yet.");
+                }
+                Self::render_stream_error(ui, snapshot.last_error.as_deref());
+            });
         }
 
         if !chosen_running {
             ui.small("Selected peer is stopped. Start the devnet or pick a running peer to inspect blocks.");
         }
 
-        if self.block_stream.is_none() {
-            let button_label = if self.auto_block_stream {
-                format!("Reconnect block stream to {chosen}")
-            } else {
-                format!("Connect block stream to {chosen}")
-            };
-            if ui
-                .add_enabled(chosen_running, egui::Button::new(button_label))
-                .clicked()
-            {
+        let had_stream = self.block_stream.is_some();
+        let active_alias =
+            had_stream.then(|| self.block_stream_peer.as_deref().unwrap_or(chosen.as_str()));
+        match Self::render_stream_controls(
+            ui,
+            ActivityStreamKind::Blocks,
+            &chosen,
+            chosen_running,
+            active_alias,
+            self.auto_block_stream,
+        ) {
+            StreamControlAction::Connect => {
                 self.auto_block_stream = true;
                 if let Err(err) = self.start_block_stream_for(supervisor, &chosen) {
-                    self.last_error = Some(err.clone());
-                    let error_event = BlockStreamEvent::DecodeError {
-                        error: BlockStreamDecodeError {
-                            stage: BlockDecodeStage::Stream,
-                            raw_len: 0,
-                            message: err,
-                        },
-                    };
-                    self.record_stream_event(Some(chosen.clone()), &error_event);
-                    Self::push_block_event(
-                        &mut self.block_events,
-                        Some(chosen.clone()),
-                        error_event,
-                    );
+                    if had_stream {
+                        self.last_error = Some(err);
+                    } else {
+                        self.last_error = Some(err.clone());
+                        let error_event = BlockStreamEvent::DecodeError {
+                            error: BlockStreamDecodeError {
+                                stage: BlockDecodeStage::Stream,
+                                raw_len: 0,
+                                message: err,
+                            },
+                        };
+                        self.record_stream_event(Some(chosen.clone()), &error_event);
+                        Self::push_block_event(
+                            &mut self.block_events,
+                            Some(chosen.clone()),
+                            error_event,
+                        );
+                    }
                 }
             }
-        } else {
-            let active_alias = self
-                .block_stream_peer
-                .clone()
-                .unwrap_or_else(|| chosen.clone());
-            ui.horizontal(|ui| {
-                ui.label(format!("Streaming blocks from {active_alias}"));
-                if self.auto_block_stream {
-                    ui.small("Auto-follow keeps this stream attached to a running debug peer.");
-                }
-                let reconnect_label = if active_alias == chosen {
-                    format!("Reconnect {chosen}")
-                } else {
-                    format!("Switch to {chosen}")
-                };
-                if ui
-                    .add_enabled(chosen_running, egui::Button::new(reconnect_label))
-                    .clicked()
-                {
-                    self.auto_block_stream = true;
-                    if let Err(err) = self.start_block_stream_for(supervisor, &chosen) {
-                        self.last_error = Some(err);
-                    }
-                }
-                if ui.button("Disconnect").clicked() {
-                    self.stop_block_stream(true);
-                }
-            });
+            StreamControlAction::Disconnect => self.stop_block_stream(true),
+            StreamControlAction::None => {}
         }
 
-        Frame::new()
-            .fill(Color32::from_rgb(22, 30, 40))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(46, 64, 84)))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("Clear block buffer").clicked() {
-                        self.block_events.clear();
-                    }
-                    ui.label(format!(
-                        "Stored frames: {} (showing most recent 20)",
-                        self.block_events.len()
-                    ));
-                });
-                if self.block_events.is_empty() {
-                    ui.label("No block events received yet.");
-                } else {
-                    ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
-                        for event in self.block_events.iter().rev().take(20) {
-                            ui.small(Self::format_block_event(event));
-                        }
-                    });
+        Self::stream_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Clear block buffer").clicked() {
+                    self.block_events.clear();
                 }
+                ui.label(format!(
+                    "Stored frames: {} (showing most recent 20)",
+                    self.block_events.len()
+                ));
             });
+            if self.block_events.is_empty() {
+                ui.label("No block events received yet.");
+            } else {
+                ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                    for event in self.block_events.iter().rev().take(20) {
+                        ui.small(Self::format_block_event(event));
+                    }
+                });
+            }
+        });
     }
 
     fn render_events_view(
@@ -8650,45 +8552,14 @@ impl MochiApp {
             return;
         }
 
-        Self::ensure_selection(&mut self.event_selected_peer, peer_aliases);
-        let mut chosen = self
-            .event_selected_peer
-            .clone()
-            .unwrap_or_else(|| peer_aliases[0].clone());
-
-        Frame::new()
-            .fill(Color32::from_rgb(22, 30, 40))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(46, 64, 84)))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Peer:");
-                    ComboBox::from_id_salt("mochi_event_stream_peer_selector")
-                        .selected_text(chosen.clone())
-                        .show_ui(ui, |ui| {
-                            for alias in peer_aliases {
-                                ui.selectable_value(&mut chosen, alias.clone(), alias);
-                            }
-                        });
-                    let running = Self::peer_is_running(supervisor, &chosen);
-                    ui.label(
-                        RichText::new(if running { "Running" } else { "Stopped" })
-                            .small()
-                            .color(if running {
-                                Color32::from_rgb(120, 210, 150)
-                            } else {
-                                Color32::from_rgb(200, 140, 96)
-                            }),
-                    );
-                });
-            });
-
-        let selection_changed = self.event_selected_peer.as_ref() != Some(&chosen);
-        if selection_changed {
-            self.event_selected_peer = Some(chosen.clone());
-        }
-        let chosen_running = Self::peer_is_running(supervisor, &chosen);
+        let (chosen, selection_changed, chosen_running) = Self::render_stream_peer_selector(
+            ui,
+            supervisor,
+            peer_aliases,
+            &mut self.event_selected_peer,
+            "mochi_event_stream_peer_selector",
+            false,
+        );
         if selection_changed
             && self.auto_event_stream
             && chosen_running
@@ -8699,99 +8570,64 @@ impl MochiApp {
         }
 
         if let Some(snapshot) = self.event_snapshots.get(chosen.as_str()) {
-            Frame::new()
-                .fill(Color32::from_rgb(22, 30, 40))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(46, 64, 84)))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.label(format!(
-                        "Connection: {}",
-                        if snapshot.connected {
-                            "active"
-                        } else {
-                            "inactive"
-                        }
+            Self::stream_frame().show(ui, |ui| {
+                Self::render_stream_connection_status(ui, snapshot.connected);
+                if let Some(summary) = &snapshot.last_summary {
+                    ui.small(format!(
+                        "Last event: {} — {}",
+                        summary.category.label(),
+                        summary.label
                     ));
-                    if let Some(summary) = &snapshot.last_summary {
-                        ui.small(format!(
-                            "Last event: {} — {}",
-                            summary.category.label(),
-                            summary.label
-                        ));
-                        if let Some(detail) = &summary.detail {
-                            ui.small(truncate(detail, 160));
-                        }
-                    } else {
-                        ui.small("No events received yet.");
+                    if let Some(detail) = &summary.detail {
+                        ui.small(truncate(detail, 160));
                     }
-                    if let Some(error) = &snapshot.last_error {
-                        ui.colored_label(
-                            Color32::from_rgb(200, 64, 64),
-                            format!("Last error: {error}"),
-                        );
-                    }
-                });
+                } else {
+                    ui.small("No events received yet.");
+                }
+                Self::render_stream_error(ui, snapshot.last_error.as_deref());
+            });
         }
 
         if !chosen_running {
             ui.small("Selected peer is stopped. Start the devnet or pick a running peer to inspect events.");
         }
 
-        if self.event_stream.is_none() {
-            if ui
-                .add_enabled(
-                    chosen_running,
-                    egui::Button::new(format!("Reconnect event stream to {chosen}")),
-                )
-                .clicked()
-            {
+        let had_stream = self.event_stream.is_some();
+        let active_alias =
+            had_stream.then(|| self.event_stream_peer.as_deref().unwrap_or(chosen.as_str()));
+        match Self::render_stream_controls(
+            ui,
+            ActivityStreamKind::Events,
+            &chosen,
+            chosen_running,
+            active_alias,
+            self.auto_event_stream,
+        ) {
+            StreamControlAction::Connect => {
                 self.auto_event_stream = true;
                 if let Err(err) = self.start_event_stream_for(supervisor, &chosen) {
-                    self.last_error = Some(err.clone());
-                    let error_event = EventStreamEvent::DecodeError {
-                        error: EventStreamDecodeError {
-                            stage: EventDecodeStage::Stream,
-                            raw_len: 0,
-                            message: err,
-                        },
-                    };
-                    self.record_event_stream_event(Some(chosen.clone()), &error_event);
-                    Self::push_event_event(
-                        &mut self.event_events,
-                        Some(chosen.clone()),
-                        error_event,
-                    );
-                }
-            }
-        } else {
-            let active_alias = self
-                .event_stream_peer
-                .clone()
-                .unwrap_or_else(|| chosen.clone());
-            ui.horizontal(|ui| {
-                ui.label(format!("Streaming events from {active_alias}"));
-                if self.auto_event_stream {
-                    ui.small("Auto-follow keeps this stream attached to a running debug peer.");
-                }
-                let reconnect_label = if active_alias == chosen {
-                    format!("Reconnect {chosen}")
-                } else {
-                    format!("Switch to {chosen}")
-                };
-                if ui
-                    .add_enabled(chosen_running, egui::Button::new(reconnect_label))
-                    .clicked()
-                {
-                    self.auto_event_stream = true;
-                    if let Err(err) = self.start_event_stream_for(supervisor, &chosen) {
+                    if had_stream {
                         self.last_error = Some(err);
+                    } else {
+                        self.last_error = Some(err.clone());
+                        let error_event = EventStreamEvent::DecodeError {
+                            error: EventStreamDecodeError {
+                                stage: EventDecodeStage::Stream,
+                                raw_len: 0,
+                                message: err,
+                            },
+                        };
+                        self.record_event_stream_event(Some(chosen.clone()), &error_event);
+                        Self::push_event_event(
+                            &mut self.event_events,
+                            Some(chosen.clone()),
+                            error_event,
+                        );
                     }
                 }
-                if ui.button("Disconnect").clicked() {
-                    self.stop_event_stream(true);
-                }
-            });
+            }
+            StreamControlAction::Disconnect => self.stop_event_stream(true),
+            StreamControlAction::None => {}
         }
 
         let rendered_events: Vec<RenderedEventLine> = self
@@ -8803,65 +8639,59 @@ impl MochiApp {
         alias_set.extend(rendered_events.iter().map(|line| line.alias.clone()));
         let alias_options: Vec<String> = alias_set.into_iter().collect();
 
-        Frame::new()
-            .fill(Color32::from_rgb(22, 30, 40))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(46, 64, 84)))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Search:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.event_filter.search)
-                            .desired_width(220.0),
-                    );
-                    if ui.button("Reset filters").clicked() {
-                        self.event_filter.reset();
-                    }
-                });
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Categories:");
-                    ui.checkbox(&mut self.event_filter.show_pipeline, "Pipeline");
-                    ui.checkbox(&mut self.event_filter.show_data, "Data");
-                    ui.checkbox(&mut self.event_filter.show_time, "Time");
-                    ui.checkbox(
-                        &mut self.event_filter.show_execute_trigger,
-                        "Execute Trigger",
-                    );
-                    ui.checkbox(
-                        &mut self.event_filter.show_trigger_completed,
-                        "Trigger Completed",
-                    );
-                });
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Stream frames:");
-                    ui.checkbox(&mut self.event_filter.show_text, "Text");
-                    ui.checkbox(&mut self.event_filter.show_decode_errors, "Decode errors");
-                    ui.checkbox(&mut self.event_filter.show_lagged, "Lagged");
-                    ui.checkbox(&mut self.event_filter.show_closed, "Closed");
-                });
-                if !alias_options.is_empty() {
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Peers:");
-                        let has_filters = self.event_filter.has_alias_filters();
-                        if ui
-                            .add_enabled(has_filters, egui::Button::new("Show all"))
-                            .clicked()
-                        {
-                            self.event_filter.clear_aliases();
-                        }
-                        for alias in &alias_options {
-                            let mut enabled = self.event_filter.alias_selected(alias);
-                            if ui.checkbox(&mut enabled, alias).changed() {
-                                self.event_filter.toggle_alias(alias, enabled);
-                            }
-                        }
-                    });
+        Self::stream_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Search:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.event_filter.search).desired_width(220.0),
+                );
+                if ui.button("Reset filters").clicked() {
+                    self.event_filter.reset();
                 }
             });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Categories:");
+                ui.checkbox(&mut self.event_filter.show_pipeline, "Pipeline");
+                ui.checkbox(&mut self.event_filter.show_data, "Data");
+                ui.checkbox(&mut self.event_filter.show_time, "Time");
+                ui.checkbox(
+                    &mut self.event_filter.show_execute_trigger,
+                    "Execute Trigger",
+                );
+                ui.checkbox(
+                    &mut self.event_filter.show_trigger_completed,
+                    "Trigger Completed",
+                );
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Stream frames:");
+                ui.checkbox(&mut self.event_filter.show_text, "Text");
+                ui.checkbox(&mut self.event_filter.show_decode_errors, "Decode errors");
+                ui.checkbox(&mut self.event_filter.show_lagged, "Lagged");
+                ui.checkbox(&mut self.event_filter.show_closed, "Closed");
+            });
+            if !alias_options.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Peers:");
+                    let has_filters = self.event_filter.has_alias_filters();
+                    if ui
+                        .add_enabled(has_filters, egui::Button::new("Show all"))
+                        .clicked()
+                    {
+                        self.event_filter.clear_aliases();
+                    }
+                    for alias in &alias_options {
+                        let mut enabled = self.event_filter.alias_selected(alias);
+                        if ui.checkbox(&mut enabled, alias).changed() {
+                            self.event_filter.toggle_alias(alias, enabled);
+                        }
+                    }
+                });
+            }
+        });
 
         let query = self.event_filter.normalized_query();
         let matching_indices: Vec<usize> = rendered_events
@@ -8885,81 +8715,75 @@ impl MochiApp {
             )
         });
 
-        Frame::new()
-            .fill(Color32::from_rgb(22, 30, 40))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(46, 64, 84)))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("Clear event buffer").clicked() {
-                        self.event_events.clear();
-                        display_items.clear();
-                    }
-                    if ui
-                        .add_enabled(
-                            text_export_enabled,
-                            egui::Button::new("Copy filtered (text)"),
-                        )
-                        .clicked()
-                    {
-                        let export = collect_event_text(&matching_indices, &rendered_events);
-                        if export.is_empty() {
-                            self.last_error = Some(
-                                "No events matched the current filters; nothing copied.".to_owned(),
-                            );
-                        } else {
-                            Self::copy_text(ui, export);
-                            self.last_info =
-                                Some("Filtered events copied to clipboard.".to_owned());
-                        }
-                    }
-                    if ui
-                        .add_enabled(
-                            json_export_enabled,
-                            egui::Button::new("Copy filtered (JSON)"),
-                        )
-                        .clicked()
-                    {
-                        match collect_event_json(&matching_indices, &self.event_events) {
-                            Ok(json) => {
-                                Self::copy_text(ui, json);
-                                self.last_info =
-                                    Some("Filtered structured events copied as JSON.".to_owned());
-                            }
-                            Err(err) => {
-                                self.last_error = Some(err);
-                            }
-                        }
-                    }
-                    let showing = display_items.len();
-                    ui.label(format!(
-                        "Stored frames: {} (matching {total_matching}, showing newest {showing})",
-                        self.event_events.len()
-                    ));
-                });
-                if display_items.is_empty() {
-                    ui.label(if self.event_events.is_empty() {
-                        "No event frames received yet."
-                    } else {
-                        "No event frames match the current filters."
-                    });
-                } else {
-                    ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 6.0;
-                        for (idx, line) in display_items.drain(..) {
-                            let entry = self.event_events[idx].clone();
-                            self.render_event_entry(
-                                ui,
-                                &entry,
-                                line,
-                                "Event summary copied to clipboard.",
-                            );
-                            ui.separator();
-                        }
-                    });
+        Self::stream_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Clear event buffer").clicked() {
+                    self.event_events.clear();
+                    display_items.clear();
                 }
+                if ui
+                    .add_enabled(
+                        text_export_enabled,
+                        egui::Button::new("Copy filtered (text)"),
+                    )
+                    .clicked()
+                {
+                    let export = collect_event_text(&matching_indices, &rendered_events);
+                    if export.is_empty() {
+                        self.last_error = Some(
+                            "No events matched the current filters; nothing copied.".to_owned(),
+                        );
+                    } else {
+                        Self::copy_text(ui, export);
+                        self.last_info = Some("Filtered events copied to clipboard.".to_owned());
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        json_export_enabled,
+                        egui::Button::new("Copy filtered (JSON)"),
+                    )
+                    .clicked()
+                {
+                    match collect_event_json(&matching_indices, &self.event_events) {
+                        Ok(json) => {
+                            Self::copy_text(ui, json);
+                            self.last_info =
+                                Some("Filtered structured events copied as JSON.".to_owned());
+                        }
+                        Err(err) => {
+                            self.last_error = Some(err);
+                        }
+                    }
+                }
+                let showing = display_items.len();
+                ui.label(format!(
+                    "Stored frames: {} (matching {total_matching}, showing newest {showing})",
+                    self.event_events.len()
+                ));
             });
+            if display_items.is_empty() {
+                ui.label(if self.event_events.is_empty() {
+                    "No event frames received yet."
+                } else {
+                    "No event frames match the current filters."
+                });
+            } else {
+                ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    for (idx, line) in display_items.drain(..) {
+                        let entry = self.event_events[idx].clone();
+                        self.render_event_entry(
+                            ui,
+                            &entry,
+                            line,
+                            "Event summary copied to clipboard.",
+                        );
+                        ui.separator();
+                    }
+                });
+            }
+        });
     }
 
     fn render_state_entry(&mut self, ui: &mut egui::Ui, entry: StateEntry) {
@@ -9114,45 +8938,14 @@ impl MochiApp {
             return;
         }
 
-        Self::ensure_selection(&mut self.log_selected_peer, peer_aliases);
-        let mut chosen = self
-            .log_selected_peer
-            .clone()
-            .unwrap_or_else(|| peer_aliases[0].clone());
-
-        Frame::new()
-            .fill(Color32::from_rgb(22, 30, 40))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(46, 64, 84)))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Peer:");
-                    ComboBox::from_id_salt("mochi_log_peer_selector")
-                        .selected_text(chosen.clone())
-                        .show_ui(ui, |ui| {
-                            for alias in peer_aliases {
-                                ui.selectable_value(&mut chosen, alias.clone(), alias);
-                            }
-                        });
-                    let running = Self::peer_is_running(supervisor, &chosen);
-                    ui.label(
-                        RichText::new(if running { "Running" } else { "Stopped" })
-                            .small()
-                            .color(if running {
-                                Color32::from_rgb(120, 210, 150)
-                            } else {
-                                Color32::from_rgb(200, 140, 96)
-                            }),
-                    );
-                });
-            });
-
-        let selection_changed = self.log_selected_peer.as_ref() != Some(&chosen);
-        if selection_changed {
-            self.log_selected_peer = Some(chosen.clone());
-        }
-        let chosen_running = Self::peer_is_running(supervisor, &chosen);
+        let (chosen, selection_changed, chosen_running) = Self::render_stream_peer_selector(
+            ui,
+            supervisor,
+            peer_aliases,
+            &mut self.log_selected_peer,
+            "mochi_log_peer_selector",
+            false,
+        );
         if selection_changed
             && self.auto_log_stream
             && chosen_running
@@ -9176,76 +8969,46 @@ impl MochiApp {
         });
 
         if let Some(snapshot) = self.log_snapshots.get(chosen.as_str()) {
-            Frame::new()
-                .fill(Color32::from_rgb(22, 30, 40))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(46, 64, 84)))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    let connected = self.log_stream_peer.as_deref() == Some(chosen.as_str());
-                    ui.label(format!(
-                        "Connection: {}",
-                        if connected { "active" } else { "inactive" }
-                    ));
-                    if !snapshot.label.is_empty() {
-                        ui.colored_label(
-                            snapshot.color,
-                            format!("Latest line: {}", snapshot.label),
-                        );
-                    }
-                    if let Some(timestamp) = snapshot.timestamp {
-                        ui.small(format!("Last update: {timestamp} ms"));
-                    } else {
-                        ui.small("Logs stay attached while the selected peer is running.");
-                    }
-                });
+            Self::stream_frame().show(ui, |ui| {
+                let connected = self.log_stream_peer.as_deref() == Some(chosen.as_str());
+                ui.label(format!(
+                    "Connection: {}",
+                    if connected { "active" } else { "inactive" }
+                ));
+                if !snapshot.label.is_empty() {
+                    ui.colored_label(snapshot.color, format!("Latest line: {}", snapshot.label));
+                }
+                if let Some(timestamp) = snapshot.timestamp {
+                    ui.small(format!("Last update: {timestamp} ms"));
+                } else {
+                    ui.small("Logs stay attached while the selected peer is running.");
+                }
+            });
         }
 
         if !chosen_running {
             ui.small("Selected peer is stopped. Start the devnet or pick a running peer to inspect logs.");
         }
 
-        if self.log_receiver.is_none() {
-            if ui
-                .add_enabled(
-                    chosen_running,
-                    egui::Button::new(format!("Reconnect log stream to {chosen}")),
-                )
-                .clicked()
-            {
+        let receiver_active = self.log_receiver.is_some();
+        let active_alias =
+            receiver_active.then(|| self.log_stream_peer.as_deref().unwrap_or(chosen.as_str()));
+        match Self::render_stream_controls(
+            ui,
+            ActivityStreamKind::Logs,
+            &chosen,
+            chosen_running,
+            active_alias,
+            self.auto_log_stream,
+        ) {
+            StreamControlAction::Connect => {
                 self.auto_log_stream = true;
                 if let Err(err) = self.start_log_stream_for(supervisor, &chosen) {
                     self.last_error = Some(err);
                 }
             }
-        } else {
-            let active_alias = self
-                .log_stream_peer
-                .clone()
-                .unwrap_or_else(|| chosen.clone());
-            ui.horizontal(|ui| {
-                ui.label(format!("Tailing logs from {active_alias}"));
-                if self.auto_log_stream {
-                    ui.small("Auto-follow keeps this stream attached to a running debug peer.");
-                }
-                let reconnect_label = if active_alias == chosen {
-                    format!("Reconnect {chosen}")
-                } else {
-                    format!("Switch to {chosen}")
-                };
-                if ui
-                    .add_enabled(chosen_running, egui::Button::new(reconnect_label))
-                    .clicked()
-                {
-                    self.auto_log_stream = true;
-                    if let Err(err) = self.start_log_stream_for(supervisor, &chosen) {
-                        self.last_error = Some(err);
-                    }
-                }
-                if ui.button("Disconnect").clicked() {
-                    self.stop_log_stream(true);
-                }
-            });
+            StreamControlAction::Disconnect => self.stop_log_stream(true),
+            StreamControlAction::None => {}
         }
 
         let display_alias = self
@@ -9344,27 +9107,22 @@ impl MochiApp {
             });
         }
 
-        Frame::new()
-            .fill(Color32::from_rgb(22, 30, 40))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(46, 64, 84)))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                if self.log_events.is_empty() {
-                    ui.label("No log entries received yet.");
-                    return;
+        Self::stream_frame().show(ui, |ui| {
+            if self.log_events.is_empty() {
+                ui.label("No log entries received yet.");
+                return;
+            }
+            if filtered_logs.is_empty() {
+                ui.label("No log entries match the current filters.");
+                return;
+            }
+            ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                for (idx, text) in filtered_logs.iter().rev().take(60) {
+                    let event = &self.log_events[*idx];
+                    ui.colored_label(Self::log_event_color(event), text);
                 }
-                if filtered_logs.is_empty() {
-                    ui.label("No log entries match the current filters.");
-                    return;
-                }
-                ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                    for (idx, text) in filtered_logs.iter().rev().take(60) {
-                        let event = &self.log_events[*idx];
-                        ui.colored_label(Self::log_event_color(event), text);
-                    }
-                });
             });
+        });
     }
 
     fn render_state_view(
@@ -9761,71 +9519,51 @@ impl MochiApp {
     }
 
     fn apply_state_export_action(&mut self, ui: &mut egui::Ui, action: StateExportAction) {
-        match action {
-            StateExportAction::CopyJson(entries) => {
-                let count = entries.len();
-                let refs: Vec<&StateEntry> = entries.iter().collect();
-                match collect_state_json(&refs) {
-                    Ok(json_text) => {
-                        Self::copy_text(ui, json_text);
-                        self.last_info = Some(format!("Copied {count} state entries as JSON."));
-                        self.last_error = None;
-                    }
-                    Err(err) => {
-                        self.last_info = None;
-                        self.last_error = Some(err);
-                    }
-                }
+        let entries = match &action {
+            StateExportAction::CopyJson(entries)
+            | StateExportAction::CopyNorito(entries)
+            | StateExportAction::SaveJson(entries)
+            | StateExportAction::SaveNorito(entries) => entries,
+        };
+        let count = entries.len();
+        let refs = entries.iter().collect::<Vec<_>>();
+        let result = match &action {
+            StateExportAction::CopyJson(_) => collect_state_json(&refs)
+                .map(|text| (Some(text), format!("Copied {count} state entries as JSON."))),
+            StateExportAction::CopyNorito(_) => collect_state_norito(&refs).map(|text| {
+                (
+                    Some(text),
+                    format!("Copied {count} state entries as Norito bytes."),
+                )
+            }),
+            StateExportAction::SaveJson(_) => {
+                save_state_json_to_file(&refs, self.state_export_dir.as_deref()).map(|path| {
+                    (
+                        None,
+                        format!("Saved {count} state entries to {}.", path.display()),
+                    )
+                })
             }
-            StateExportAction::CopyNorito(entries) => {
-                let count = entries.len();
-                let refs: Vec<&StateEntry> = entries.iter().collect();
-                match collect_state_norito(&refs) {
-                    Ok(hex_dump) => {
-                        Self::copy_text(ui, hex_dump);
-                        self.last_info =
-                            Some(format!("Copied {count} state entries as Norito bytes."));
-                        self.last_error = None;
-                    }
-                    Err(err) => {
-                        self.last_info = None;
-                        self.last_error = Some(err);
-                    }
-                }
+            StateExportAction::SaveNorito(_) => {
+                save_state_norito_to_file(&refs, self.state_export_dir.as_deref()).map(|path| {
+                    (
+                        None,
+                        format!("Saved {count} state entries to {}.", path.display()),
+                    )
+                })
             }
-            StateExportAction::SaveJson(entries) => {
-                let count = entries.len();
-                let refs: Vec<&StateEntry> = entries.iter().collect();
-                match save_state_json_to_file(&refs, self.state_export_dir.as_deref()) {
-                    Ok(path) => {
-                        self.last_info = Some(format!(
-                            "Saved {count} state entries to {}.",
-                            path.display()
-                        ));
-                        self.last_error = None;
-                    }
-                    Err(err) => {
-                        self.last_info = None;
-                        self.last_error = Some(err);
-                    }
+        };
+        match result {
+            Ok((clipboard, message)) => {
+                if let Some(text) = clipboard {
+                    Self::copy_text(ui, text);
                 }
+                self.last_info = Some(message);
+                self.last_error = None;
             }
-            StateExportAction::SaveNorito(entries) => {
-                let count = entries.len();
-                let refs: Vec<&StateEntry> = entries.iter().collect();
-                match save_state_norito_to_file(&refs, self.state_export_dir.as_deref()) {
-                    Ok(path) => {
-                        self.last_info = Some(format!(
-                            "Saved {count} state entries to {}.",
-                            path.display()
-                        ));
-                        self.last_error = None;
-                    }
-                    Err(err) => {
-                        self.last_info = None;
-                        self.last_error = Some(err);
-                    }
-                }
+            Err(error) => {
+                self.last_info = None;
+                self.last_error = Some(error);
             }
         }
     }
@@ -9935,10 +9673,7 @@ impl MochiApp {
         });
         ui.add_space(6.0);
 
-        ui.horizontal(|ui| {
-            ui.label("Chain ID");
-            ui.text_edit_singleline(&mut self.composer_chain_id);
-        });
+        Self::render_labeled_text_input(ui, "Chain ID", &mut self.composer_chain_id);
         ui.add_space(6.0);
         self.render_composer_advanced_options(ui);
         self.render_composer_mode_selector(ui);
@@ -10544,6 +10279,13 @@ impl MochiApp {
         }
     }
 
+    fn render_labeled_text_input(ui: &mut egui::Ui, label: &'static str, input: &mut String) {
+        ui.horizontal(|ui| {
+            ui.label(label);
+            ui.text_edit_singleline(input);
+        });
+    }
+
     fn render_composer_build_step(&mut self, ui: &mut egui::Ui, supervisor: &Supervisor) {
         const COMMON_KINDS: [ComposerInstructionKind; 5] = [
             ComposerInstructionKind::MintAsset,
@@ -10621,14 +10363,8 @@ impl MochiApp {
             ComposerInstructionKind::MintAsset
             | ComposerInstructionKind::BurnAsset
             | ComposerInstructionKind::TransferAsset => {
-                ui.horizontal(|ui| {
-                    ui.label("Asset ID");
-                    ui.text_edit_singleline(&mut self.composer_asset_id);
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Quantity");
-                    ui.text_edit_singleline(&mut self.composer_quantity);
-                });
+                Self::render_labeled_text_input(ui, "Asset ID", &mut self.composer_asset_id);
+                Self::render_labeled_text_input(ui, "Quantity", &mut self.composer_quantity);
             }
             _ => {}
         }
@@ -10637,10 +10373,11 @@ impl MochiApp {
             self.composer_instruction_kind,
             ComposerInstructionKind::TransferAsset
         ) {
-            ui.horizontal(|ui| {
-                ui.label("Destination");
-                ui.text_edit_singleline(&mut self.composer_destination_account);
-            });
+            Self::render_labeled_text_input(
+                ui,
+                "Destination",
+                &mut self.composer_destination_account,
+            );
             ui.small(
                 "Implicit receives follow the domain admission policy (caps, fees, default role).",
             );
@@ -10650,20 +10387,18 @@ impl MochiApp {
             self.composer_instruction_kind,
             ComposerInstructionKind::RegisterAccount
         ) {
-            ui.horizontal(|ui| {
-                ui.label("Account ID");
-                ui.text_edit_singleline(&mut self.composer_account_id);
-            });
+            Self::render_labeled_text_input(ui, "Account ID", &mut self.composer_account_id);
         }
 
         if matches!(
             self.composer_instruction_kind,
             ComposerInstructionKind::RegisterAssetDefinition
         ) {
-            ui.horizontal(|ui| {
-                ui.label("Definition ID");
-                ui.text_edit_singleline(&mut self.composer_asset_definition_id);
-            });
+            Self::render_labeled_text_input(
+                ui,
+                "Definition ID",
+                &mut self.composer_asset_definition_id,
+            );
             ui.horizontal(|ui| {
                 ui.label("Mintable");
                 ComboBox::from_id_salt("mochi_composer_mintable_selector")
@@ -10748,10 +10483,7 @@ impl MochiApp {
             self.composer_instruction_kind,
             ComposerInstructionKind::AccountAdmissionPolicy
         ) {
-            ui.horizontal(|ui| {
-                ui.label("Domain ID");
-                ui.text_edit_singleline(&mut self.composer_admission_domain);
-            });
+            Self::render_labeled_text_input(ui, "Domain ID", &mut self.composer_admission_domain);
             ui.horizontal(|ui| {
                 ui.label("Mode");
                 ComboBox::from_id_salt("mochi_composer_admission_mode")
@@ -10785,14 +10517,16 @@ impl MochiApp {
                 );
             });
             if self.composer_admission_fee_enabled {
-                ui.horizontal(|ui| {
-                    ui.label("Fee asset definition");
-                    ui.text_edit_singleline(&mut self.composer_admission_fee_asset);
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Fee amount");
-                    ui.text_edit_singleline(&mut self.composer_admission_fee_amount);
-                });
+                Self::render_labeled_text_input(
+                    ui,
+                    "Fee asset definition",
+                    &mut self.composer_admission_fee_asset,
+                );
+                Self::render_labeled_text_input(
+                    ui,
+                    "Fee amount",
+                    &mut self.composer_admission_fee_amount,
+                );
                 ui.horizontal(|ui| {
                     ui.label("Fee destination");
                     let selected = if self.composer_admission_fee_destination_burn {
@@ -10838,10 +10572,11 @@ impl MochiApp {
                     .desired_rows(3)
                     .hint_text(format!("{} = 5", sample_rose_definition_id())),
             );
-            ui.horizontal(|ui| {
-                ui.label("Default role on create");
-                ui.text_edit_singleline(&mut self.composer_admission_default_role);
-            });
+            Self::render_labeled_text_input(
+                ui,
+                "Default role on create",
+                &mut self.composer_admission_default_role,
+            );
             ui.small("Implicit creates grant the default role after AccountCreated when set.");
             if matches!(
                 self.composer_admission_mode,
@@ -10855,24 +10590,19 @@ impl MochiApp {
             self.composer_instruction_kind,
             ComposerInstructionKind::GrantRole | ComposerInstructionKind::RevokeRole
         ) {
-            ui.horizontal(|ui| {
-                ui.label("Role ID");
-                ui.text_edit_singleline(&mut self.composer_role_id);
-            });
-            ui.horizontal(|ui| {
-                ui.label("Account ID");
-                ui.text_edit_singleline(&mut self.composer_role_account);
-            });
+            Self::render_labeled_text_input(ui, "Role ID", &mut self.composer_role_id);
+            Self::render_labeled_text_input(ui, "Account ID", &mut self.composer_role_account);
         }
 
         if matches!(
             self.composer_instruction_kind,
             ComposerInstructionKind::MultisigPropose
         ) {
-            ui.horizontal(|ui| {
-                ui.label("Multisig account");
-                ui.text_edit_singleline(&mut self.composer_multisig_account);
-            });
+            Self::render_labeled_text_input(
+                ui,
+                "Multisig account",
+                &mut self.composer_multisig_account,
+            );
             ui.label("Proposal instructions (draft JSON)");
             ui.add(
                 egui::TextEdit::multiline(&mut self.composer_multisig_instructions)
@@ -11245,6 +10975,130 @@ impl MochiApp {
         }
     }
 
+    fn required_composer_input(
+        input: &mut String,
+        missing_message: &'static str,
+    ) -> Result<String, String> {
+        let normalized = input.trim().to_owned();
+        *input = normalized.clone();
+        if normalized.is_empty() {
+            Err(missing_message.to_owned())
+        } else {
+            Ok(normalized)
+        }
+    }
+
+    fn composer_asset_inputs(&mut self) -> Result<(String, String), String> {
+        let asset = Self::required_composer_input(
+            &mut self.composer_asset_id,
+            "Asset identifier is required.",
+        )?;
+        let quantity =
+            Self::required_composer_input(&mut self.composer_quantity, "Quantity is required.")?;
+        Ok((asset, quantity))
+    }
+
+    fn build_composer_instruction(&mut self) -> Result<InstructionDraft, String> {
+        let result = match self.composer_instruction_kind {
+            ComposerInstructionKind::MintAsset | ComposerInstructionKind::BurnAsset => {
+                let (asset, quantity) = self.composer_asset_inputs()?;
+                if matches!(
+                    self.composer_instruction_kind,
+                    ComposerInstructionKind::MintAsset
+                ) {
+                    InstructionDraft::mint_from_input(&asset, &quantity)
+                } else {
+                    InstructionDraft::burn_from_input(&asset, &quantity)
+                }
+            }
+            ComposerInstructionKind::TransferAsset => {
+                let (asset, quantity) = self.composer_asset_inputs()?;
+                let destination = Self::required_composer_input(
+                    &mut self.composer_destination_account,
+                    "Destination account is required for transfers.",
+                )?;
+                InstructionDraft::transfer_from_input(&asset, &quantity, &destination)
+            }
+            ComposerInstructionKind::RegisterAccount => {
+                let account = Self::required_composer_input(
+                    &mut self.composer_account_id,
+                    "Account identifier is required.",
+                )?;
+                InstructionDraft::register_account_from_input(&account)
+            }
+            ComposerInstructionKind::RegisterAssetDefinition => {
+                let definition = Self::required_composer_input(
+                    &mut self.composer_asset_definition_id,
+                    "Asset definition identifier is required.",
+                )?;
+                InstructionDraft::register_asset_definition_from_input(
+                    &definition,
+                    self.composer_asset_definition_mintable,
+                )
+            }
+            ComposerInstructionKind::PublishSpaceDirectoryManifest => {
+                let manifest = Self::required_composer_input(
+                    &mut self.composer_space_directory_manifest_json,
+                    "Manifest JSON is required.",
+                )?;
+                InstructionDraft::publish_space_directory_manifest_from_json(&manifest)
+            }
+            ComposerInstructionKind::RegisterPinManifest => {
+                let manifest = Self::required_composer_input(
+                    &mut self.composer_pin_manifest_json,
+                    "Pin manifest JSON is required.",
+                )?;
+                InstructionDraft::register_pin_manifest_from_json(&manifest)
+            }
+            ComposerInstructionKind::GrantRole | ComposerInstructionKind::RevokeRole => {
+                let role = Self::required_composer_input(
+                    &mut self.composer_role_id,
+                    "Role identifier is required.",
+                )?;
+                let account = Self::required_composer_input(
+                    &mut self.composer_role_account,
+                    "Target account is required.",
+                )?;
+                if matches!(
+                    self.composer_instruction_kind,
+                    ComposerInstructionKind::GrantRole
+                ) {
+                    InstructionDraft::grant_role_from_input(&role, &account)
+                } else {
+                    InstructionDraft::revoke_role_from_input(&role, &account)
+                }
+            }
+            ComposerInstructionKind::AccountAdmissionPolicy => {
+                let (domain, policy) = self.parse_account_admission_policy()?;
+                InstructionDraft::account_admission_policy_from_input(&domain, policy)
+            }
+            ComposerInstructionKind::MultisigPropose => {
+                let account = Self::required_composer_input(
+                    &mut self.composer_multisig_account,
+                    "Multisig account is required.",
+                )?;
+                let instructions = Self::required_composer_input(
+                    &mut self.composer_multisig_instructions,
+                    "Multisig proposal instructions are required.",
+                )?;
+                if self.composer_multisig_ttl_enabled
+                    && !self.composer_multisig_policy_json.trim().is_empty()
+                {
+                    let policy = Self::parse_multisig_policy(&self.composer_multisig_policy_json)?;
+                    let cap = policy.transaction_ttl_ms.get();
+                    if self.composer_multisig_ttl_ms > cap {
+                        return Err(format!("Proposal TTL exceeds policy cap ({cap} ms)."));
+                    }
+                }
+                let ttl = self
+                    .composer_multisig_ttl_enabled
+                    .then_some(self.composer_multisig_ttl_ms);
+                InstructionDraft::multisig_propose_from_json(&account, &instructions, ttl)
+            }
+        };
+        result.map_err(|error| error.to_string())
+    }
+
     fn add_instruction_to_batch(&mut self, supervisor: Option<&Supervisor>) {
         let signers = if let Some(supervisor) = supervisor {
             supervisor.signers()
@@ -11270,184 +11124,7 @@ impl MochiApp {
             return;
         }
 
-        let result = match self.composer_instruction_kind {
-            ComposerInstructionKind::MintAsset => {
-                let asset = self.composer_asset_id.trim().to_owned();
-                self.composer_asset_id = asset.clone();
-                if asset.is_empty() {
-                    self.composer_error = Some("Asset identifier is required.".to_owned());
-                    return;
-                }
-                let quantity = self.composer_quantity.trim().to_owned();
-                self.composer_quantity = quantity.clone();
-                if quantity.is_empty() {
-                    self.composer_error = Some("Quantity is required.".to_owned());
-                    return;
-                }
-                InstructionDraft::mint_from_input(&asset, &quantity)
-            }
-            ComposerInstructionKind::BurnAsset => {
-                let asset = self.composer_asset_id.trim().to_owned();
-                self.composer_asset_id = asset.clone();
-                if asset.is_empty() {
-                    self.composer_error = Some("Asset identifier is required.".to_owned());
-                    return;
-                }
-                let quantity = self.composer_quantity.trim().to_owned();
-                self.composer_quantity = quantity.clone();
-                if quantity.is_empty() {
-                    self.composer_error = Some("Quantity is required.".to_owned());
-                    return;
-                }
-                InstructionDraft::burn_from_input(&asset, &quantity)
-            }
-            ComposerInstructionKind::TransferAsset => {
-                let asset = self.composer_asset_id.trim().to_owned();
-                self.composer_asset_id = asset.clone();
-                if asset.is_empty() {
-                    self.composer_error = Some("Asset identifier is required.".to_owned());
-                    return;
-                }
-                let quantity = self.composer_quantity.trim().to_owned();
-                self.composer_quantity = quantity.clone();
-                if quantity.is_empty() {
-                    self.composer_error = Some("Quantity is required.".to_owned());
-                    return;
-                }
-                let destination = self.composer_destination_account.trim().to_owned();
-                self.composer_destination_account = destination.clone();
-                if destination.is_empty() {
-                    self.composer_error =
-                        Some("Destination account is required for transfers.".to_owned());
-                    return;
-                }
-                InstructionDraft::transfer_from_input(&asset, &quantity, &destination)
-            }
-            ComposerInstructionKind::RegisterAccount => {
-                let account = self.composer_account_id.trim().to_owned();
-                self.composer_account_id = account.clone();
-                if account.is_empty() {
-                    self.composer_error = Some("Account identifier is required.".to_owned());
-                    return;
-                }
-                InstructionDraft::register_account_from_input(&account)
-            }
-            ComposerInstructionKind::RegisterAssetDefinition => {
-                let definition = self.composer_asset_definition_id.trim().to_owned();
-                self.composer_asset_definition_id = definition.clone();
-                if definition.is_empty() {
-                    self.composer_error =
-                        Some("Asset definition identifier is required.".to_owned());
-                    return;
-                }
-                InstructionDraft::register_asset_definition_from_input(
-                    &definition,
-                    self.composer_asset_definition_mintable,
-                )
-            }
-            ComposerInstructionKind::PublishSpaceDirectoryManifest => {
-                let manifest = self
-                    .composer_space_directory_manifest_json
-                    .trim()
-                    .to_owned();
-                self.composer_space_directory_manifest_json = manifest.clone();
-                if manifest.is_empty() {
-                    self.composer_error = Some("Manifest JSON is required.".to_owned());
-                    return;
-                }
-                InstructionDraft::publish_space_directory_manifest_from_json(&manifest)
-            }
-            ComposerInstructionKind::RegisterPinManifest => {
-                let manifest = self.composer_pin_manifest_json.trim().to_owned();
-                self.composer_pin_manifest_json = manifest.clone();
-                if manifest.is_empty() {
-                    self.composer_error = Some("Pin manifest JSON is required.".to_owned());
-                    return;
-                }
-                InstructionDraft::register_pin_manifest_from_json(&manifest)
-            }
-            ComposerInstructionKind::GrantRole => {
-                let role = self.composer_role_id.trim().to_owned();
-                self.composer_role_id = role.clone();
-                if role.is_empty() {
-                    self.composer_error = Some("Role identifier is required.".to_owned());
-                    return;
-                }
-                let account = self.composer_role_account.trim().to_owned();
-                self.composer_role_account = account.clone();
-                if account.is_empty() {
-                    self.composer_error = Some("Target account is required.".to_owned());
-                    return;
-                }
-                InstructionDraft::grant_role_from_input(&role, &account)
-            }
-            ComposerInstructionKind::RevokeRole => {
-                let role = self.composer_role_id.trim().to_owned();
-                self.composer_role_id = role.clone();
-                if role.is_empty() {
-                    self.composer_error = Some("Role identifier is required.".to_owned());
-                    return;
-                }
-                let account = self.composer_role_account.trim().to_owned();
-                self.composer_role_account = account.clone();
-                if account.is_empty() {
-                    self.composer_error = Some("Target account is required.".to_owned());
-                    return;
-                }
-                InstructionDraft::revoke_role_from_input(&role, &account)
-            }
-            ComposerInstructionKind::AccountAdmissionPolicy => {
-                let (domain, policy) = match self.parse_account_admission_policy() {
-                    Ok(value) => value,
-                    Err(err) => {
-                        self.composer_error = Some(err);
-                        return;
-                    }
-                };
-                InstructionDraft::account_admission_policy_from_input(&domain, policy)
-            }
-            ComposerInstructionKind::MultisigPropose => {
-                let account = self.composer_multisig_account.trim().to_owned();
-                self.composer_multisig_account = account.clone();
-                if account.is_empty() {
-                    self.composer_error = Some("Multisig account is required.".to_owned());
-                    return;
-                }
-                let instructions = self.composer_multisig_instructions.trim().to_owned();
-                self.composer_multisig_instructions = instructions.clone();
-                if instructions.is_empty() {
-                    self.composer_error =
-                        Some("Multisig proposal instructions are required.".to_owned());
-                    return;
-                }
-                if self.composer_multisig_ttl_enabled
-                    && !self.composer_multisig_policy_json.trim().is_empty()
-                {
-                    match Self::parse_multisig_policy(&self.composer_multisig_policy_json) {
-                        Ok(policy) => {
-                            let cap = policy.transaction_ttl_ms.get();
-                            if self.composer_multisig_ttl_ms > cap {
-                                self.composer_error =
-                                    Some(format!("Proposal TTL exceeds policy cap ({cap} ms)."));
-                                return;
-                            }
-                        }
-                        Err(err) => {
-                            self.composer_error = Some(err);
-                            return;
-                        }
-                    }
-                }
-                let ttl = if self.composer_multisig_ttl_enabled {
-                    Some(self.composer_multisig_ttl_ms)
-                } else {
-                    None
-                };
-                InstructionDraft::multisig_propose_from_json(&account, &instructions, ttl)
-            }
-        };
-
-        match result {
+        match self.build_composer_instruction() {
             Ok(draft) => {
                 self.composer_drafts.push(draft);
                 if let Err(err) = signer.validate_drafts(&self.composer_drafts) {
@@ -11461,9 +11138,7 @@ impl MochiApp {
                 self.composer_submit_success = None;
                 self.sync_raw_editor_from_drafts();
             }
-            Err(err) => {
-                self.composer_error = Some(err.to_string());
-            }
+            Err(error) => self.composer_error = Some(error),
         }
     }
 
@@ -12180,15 +11855,27 @@ struct BlockStreamSnapshot {
 
 impl BlockStreamSnapshot {
     fn status_label(&self) -> (String, Color32) {
-        if let Some(error) = &self.last_error {
-            (truncate(error, 48), Color32::from_rgb(200, 64, 64))
-        } else if self.connected {
-            ("Connected".to_owned(), Color32::from_rgb(80, 160, 80))
-        } else if self.last_summary.is_some() {
-            ("Idle".to_owned(), Color32::from_rgb(200, 160, 64))
-        } else {
-            ("Inactive".to_owned(), Color32::from_gray(150))
-        }
+        stream_snapshot_status(
+            self.last_error.as_deref(),
+            self.connected,
+            self.last_summary.is_some(),
+        )
+    }
+}
+
+fn stream_snapshot_status(
+    last_error: Option<&str>,
+    connected: bool,
+    has_activity: bool,
+) -> (String, Color32) {
+    if let Some(error) = last_error {
+        (truncate(error, 48), Color32::from_rgb(200, 64, 64))
+    } else if connected {
+        ("Connected".to_owned(), Color32::from_rgb(80, 160, 80))
+    } else if has_activity {
+        ("Idle".to_owned(), Color32::from_rgb(200, 160, 64))
+    } else {
+        ("Inactive".to_owned(), Color32::from_gray(150))
     }
 }
 
@@ -12832,6 +12519,20 @@ fn toml_string(value: &TomlValue) -> Option<String> {
     }
 }
 
+fn lane_catalog_identity(table: &TomlTable, fallback_index: usize) -> (u32, String) {
+    let lane_id = table
+        .get("index")
+        .or_else(|| table.get("id"))
+        .and_then(toml_u32)
+        .or_else(|| u32::try_from(fallback_index).ok())
+        .unwrap_or(0);
+    let alias = table
+        .get("alias")
+        .and_then(toml_string)
+        .unwrap_or_else(|| default_lane_alias(lane_id));
+    (lane_id, alias)
+}
+
 fn lane_catalog_snapshot(nexus: Option<&TomlTable>) -> LaneCatalogSnapshot {
     let mut snapshot = LaneCatalogSnapshot::default();
     let Some(nexus) = nexus else {
@@ -12862,16 +12563,7 @@ fn lane_catalog_snapshot(nexus: Option<&TomlTable>) -> LaneCatalogSnapshot {
             let Some(table) = entry.as_table() else {
                 continue;
             };
-            let lane_id = table
-                .get("index")
-                .or_else(|| table.get("id"))
-                .and_then(toml_u32)
-                .or_else(|| u32::try_from(idx).ok())
-                .unwrap_or(0);
-            let alias = table
-                .get("alias")
-                .and_then(toml_string)
-                .unwrap_or_else(|| default_lane_alias(lane_id));
+            let (lane_id, alias) = lane_catalog_identity(table, idx);
             snapshot.lane_aliases.insert(lane_id, alias);
 
             let dataspace_id = table
@@ -12972,27 +12664,19 @@ struct LaneStatusRow {
 
 impl LaneStatusRow {
     fn block_height_label(&self) -> String {
-        self.block_height
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| "—".to_owned())
+        optional_u64_label(self.block_height)
     }
 
     fn relay_height_label(&self) -> String {
-        self.relay_height
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| "—".to_owned())
+        optional_u64_label(self.relay_height)
     }
 
     fn relay_lag_label(&self) -> String {
-        self.relay_lag
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| "—".to_owned())
+        optional_u64_label(self.relay_lag)
     }
 
     fn rbc_bytes_label(&self) -> String {
-        self.rbc_bytes
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| "—".to_owned())
+        optional_u64_label(self.rbc_bytes)
     }
 
     fn da_cursor_label(&self) -> String {
@@ -13002,6 +12686,10 @@ impl LaneStatusRow {
             _ => "—".to_owned(),
         }
     }
+}
+
+fn optional_u64_label(value: Option<u64>) -> String {
+    value.map_or_else(|| "—".to_owned(), |value| value.to_string())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -13382,15 +13070,11 @@ impl EventSnapshot {
     }
 
     fn status_label(&self) -> (String, Color32) {
-        if let Some(error) = &self.last_error {
-            (truncate(error, 48), Color32::from_rgb(200, 64, 64))
-        } else if self.connected {
-            ("Connected".to_owned(), Color32::from_rgb(80, 160, 80))
-        } else if self.last_summary.is_some() {
-            ("Idle".to_owned(), Color32::from_rgb(200, 160, 64))
-        } else {
-            ("Inactive".to_owned(), Color32::from_gray(150))
-        }
+        stream_snapshot_status(
+            self.last_error.as_deref(),
+            self.connected,
+            self.last_summary.is_some(),
+        )
     }
 }
 
@@ -13433,8 +13117,8 @@ mod tests {
     };
     use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
     use mochi_core::{
-        ExposedPrivateKey, TelemetryStatus, ToriiError, TxGossipSnapshot,
-        torii::{GovernanceStatus, StatusMetrics, Uptime},
+        ExposedPrivateKey, TelemetryStatus, ToriiError,
+        torii::{StatusMetrics, Uptime},
     };
     use norito::json::{self, Value};
 
@@ -14101,15 +13785,7 @@ mod tests {
     #[test]
     fn parse_multisig_policy_parses_json() {
         let account = account_literal(&ALICE_ID);
-        let json = format!(
-            r#"{{
-  "signatories": {{
-    "{account}": 1
-  }},
-  "quorum": 1,
-  "transaction_ttl_ms": 3600000
-}}"#
-        );
+        let json = format!(concat!(include_str!("fixtures/v1/gui-01.json.in"), r#"}}"#));
         let spec = MochiApp::parse_multisig_policy(&json).expect("policy should parse");
         assert!(spec.signatories.contains_key(&*ALICE_ID));
         assert_eq!(spec.quorum.get(), 1);
@@ -14188,21 +13864,9 @@ mod tests {
             eprintln!("Skipping snapshot maintenance test due to socket restrictions");
             return;
         }
-        let _lock = env_lock().lock().expect("env lock");
-        let temp = tempfile::tempdir().expect("temp dir");
-
-        let kagami_stub = install_kagami_stub(temp.path());
-        let irohad_stub = install_noop_stub(temp.path(), "irohad_snapshot_stub.sh");
-        let log_path = temp.path().join("kagami_snapshot.log");
-
-        let _log_guard = TestEnvGuard::set("MOCHI_TEST_KAGAMI_LOG", &log_path);
-        let _kagami_guard = TestEnvGuard::set("MOCHI_KAGAMI", &kagami_stub);
-        let _irohad_guard = TestEnvGuard::set("MOCHI_IROHAD", &irohad_stub);
-
-        let data_root = temp.path().join("snapshot-data");
-        let _data_guard = TestEnvGuard::set("MOCHI_DATA_ROOT", &data_root);
-
-        let mut app = MochiApp::default();
+        let mut fixture = TestAppFixture::new("snapshot", false, true);
+        let log_path = fixture.log_path.clone().expect("kagami log path");
+        let app = &mut fixture.app;
         let mut supervisor_slot = app.supervisor.take();
         let initial_invocations = genesis_invocation_count(&log_path);
 
@@ -14216,34 +13880,7 @@ mod tests {
         });
         app.schedule_pending_maintenance(&mut supervisor_slot);
 
-        for _ in 0..100 {
-            app.poll_maintenance_updates(&mut supervisor_slot);
-            if !matches!(app.maintenance_state, MaintenanceState::Running(_)) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-
-        assert!(
-            !matches!(app.maintenance_state, MaintenanceState::Running(_)),
-            "snapshot maintenance did not finish in time"
-        );
-        assert!(
-            supervisor_slot.is_some(),
-            "supervisor should be restored after maintenance"
-        );
-
-        app.supervisor = supervisor_slot;
-        let supervisor = app.supervisor.as_ref().expect("supervisor restored");
-        match &app.maintenance_state {
-            MaintenanceState::Completed { message } => {
-                assert!(
-                    message.contains("Snapshot exported"),
-                    "expected completion message, got `{message}`"
-                );
-            }
-            other => panic!("snapshot maintenance did not complete: {other:?}"),
-        }
+        let supervisor = await_maintenance(app, &mut supervisor_slot, 100, "Snapshot exported");
 
         let snapshots_dir = supervisor.paths().snapshots_dir();
         let snapshot_slug = "smoke-snapshot-42";
@@ -14280,21 +13917,9 @@ mod tests {
             eprintln!("Skipping reset maintenance test due to socket restrictions");
             return;
         }
-        let _lock = env_lock().lock().expect("env lock");
-        let temp = tempfile::tempdir().expect("temp dir");
-
-        let kagami_stub = install_kagami_stub(temp.path());
-        let irohad_stub = install_noop_stub(temp.path(), "irohad_reset_stub.sh");
-        let log_path = temp.path().join("kagami_reset.log");
-
-        let _log_guard = TestEnvGuard::set("MOCHI_TEST_KAGAMI_LOG", &log_path);
-        let _kagami_guard = TestEnvGuard::set("MOCHI_KAGAMI", &kagami_stub);
-        let _irohad_guard = TestEnvGuard::set("MOCHI_IROHAD", &irohad_stub);
-
-        let data_root = temp.path().join("reset-data");
-        let _data_guard = TestEnvGuard::set("MOCHI_DATA_ROOT", &data_root);
-
-        let mut app = MochiApp::default();
+        let mut fixture = TestAppFixture::new("reset", false, true);
+        let log_path = fixture.log_path.clone().expect("kagami log path");
+        let app = &mut fixture.app;
         let mut supervisor_slot = app.supervisor.take();
 
         {
@@ -14315,34 +13940,7 @@ mod tests {
         app.maintenance_command = Some(MaintenanceCommand::Reset);
         app.schedule_pending_maintenance(&mut supervisor_slot);
 
-        for _ in 0..120 {
-            app.poll_maintenance_updates(&mut supervisor_slot);
-            if !matches!(app.maintenance_state, MaintenanceState::Running(_)) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-
-        assert!(
-            !matches!(app.maintenance_state, MaintenanceState::Running(_)),
-            "reset maintenance did not finish in time"
-        );
-        assert!(
-            supervisor_slot.is_some(),
-            "supervisor should be restored after maintenance"
-        );
-
-        app.supervisor = supervisor_slot;
-        let supervisor = app.supervisor.as_ref().expect("supervisor restored");
-        match &app.maintenance_state {
-            MaintenanceState::Completed { message } => {
-                assert!(
-                    message.contains("reset"),
-                    "expected reset completion message, got `{message}`"
-                );
-            }
-            other => panic!("reset maintenance did not complete: {other:?}"),
-        }
+        let supervisor = await_maintenance(app, &mut supervisor_slot, 120, "reset");
 
         for peer in supervisor.peers() {
             let storage_dir = supervisor.paths().peer_dir(peer.alias()).join("storage");
@@ -14385,21 +13983,8 @@ mod tests {
             eprintln!("Skipping restore maintenance test due to socket restrictions");
             return;
         }
-        let _lock = env_lock().lock().expect("env lock");
-        let temp = tempfile::tempdir().expect("temp dir");
-
-        let kagami_stub = install_kagami_stub(temp.path());
-        let irohad_stub = install_noop_stub(temp.path(), "irohad_restore_stub.sh");
-        let log_path = temp.path().join("kagami_restore.log");
-
-        let _log_guard = TestEnvGuard::set("MOCHI_TEST_KAGAMI_LOG", &log_path);
-        let _kagami_guard = TestEnvGuard::set("MOCHI_KAGAMI", &kagami_stub);
-        let _irohad_guard = TestEnvGuard::set("MOCHI_IROHAD", &irohad_stub);
-
-        let data_root = temp.path().join("restore-data");
-        let _data_guard = TestEnvGuard::set("MOCHI_DATA_ROOT", &data_root);
-
-        let mut app = MochiApp::default();
+        let mut fixture = TestAppFixture::new("restore", false, true);
+        let app = &mut fixture.app;
         let mut supervisor_slot = app.supervisor.take();
         let supervisor = supervisor_slot.as_mut().expect("supervisor ready");
 
@@ -14428,34 +14013,7 @@ mod tests {
         app.maintenance_command = Some(MaintenanceCommand::Restore { target });
         app.schedule_pending_maintenance(&mut supervisor_slot);
 
-        for _ in 0..120 {
-            app.poll_maintenance_updates(&mut supervisor_slot);
-            if !matches!(app.maintenance_state, MaintenanceState::Running(_)) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-
-        assert!(
-            !matches!(app.maintenance_state, MaintenanceState::Running(_)),
-            "restore maintenance did not finish in time"
-        );
-        assert!(
-            supervisor_slot.is_some(),
-            "supervisor should be restored after maintenance"
-        );
-
-        app.supervisor = supervisor_slot;
-        let supervisor = app.supervisor.as_ref().expect("supervisor restored");
-        match &app.maintenance_state {
-            MaintenanceState::Completed { message } => {
-                assert!(
-                    message.contains("restored"),
-                    "expected restore completion message, got `{message}`"
-                );
-            }
-            other => panic!("restore maintenance did not complete: {other:?}"),
-        }
+        let supervisor = await_maintenance(app, &mut supervisor_slot, 120, "restored");
 
         let restored_marker =
             fs::read(marker_path).expect("read storage marker after restore completed");
@@ -15304,7 +14862,6 @@ mod tests {
         let now = Instant::now();
 
         let initial = TelemetryStatus {
-            build: Default::default(),
             peers: 2,
             blocks: 10,
             blocks_non_empty: 8,
@@ -15312,22 +14869,8 @@ mod tests {
             da_reschedule_total: 2,
             txs_approved: 5,
             txs_rejected: 1,
-            last_rejection_at_ms: None,
-            txs_rejected_recent_5m: 0,
             uptime: Uptime(Duration::from_secs(5)),
-            view_changes: 0,
             queue_size: 4,
-            crypto: Default::default(),
-            stack: Default::default(),
-            sumeragi: None,
-            governance: GovernanceStatus::default(),
-            teu_lane_commit: Vec::new(),
-            teu_dataspace_backlog: Vec::new(),
-            tx_gossip: TxGossipSnapshot::default(),
-            sorafs_micropayments: Vec::new(),
-            taikai_ingest: Vec::new(),
-            taikai_alias_rotations: Vec::new(),
-            da_receipt_cursors: Vec::new(),
             ..TelemetryStatus::default()
         };
         let mut sumeragi_initial = sample_sumeragi_status_wire();
@@ -15356,7 +14899,6 @@ mod tests {
         assert!(membership_summary.contains("leader 1"));
 
         let updated = TelemetryStatus {
-            build: Default::default(),
             peers: 3,
             blocks: 11,
             blocks_non_empty: 9,
@@ -15369,17 +14911,6 @@ mod tests {
             uptime: Uptime(Duration::from_secs(6)),
             view_changes: 1,
             queue_size: 9,
-            crypto: Default::default(),
-            stack: Default::default(),
-            sumeragi: None,
-            governance: GovernanceStatus::default(),
-            teu_lane_commit: Vec::new(),
-            teu_dataspace_backlog: Vec::new(),
-            tx_gossip: TxGossipSnapshot::default(),
-            sorafs_micropayments: Vec::new(),
-            taikai_ingest: Vec::new(),
-            taikai_alias_rotations: Vec::new(),
-            da_receipt_cursors: Vec::new(),
             ..TelemetryStatus::default()
         };
         let mut sumeragi_updated = sample_sumeragi_status_wire();
@@ -15424,30 +14955,13 @@ mod tests {
         let now = Instant::now();
 
         let status = TelemetryStatus {
-            build: Default::default(),
             peers: 2,
             blocks: 10,
             blocks_non_empty: 8,
             commit_time_ms: 42,
-            da_reschedule_total: 0,
             txs_approved: 4,
-            txs_rejected: 0,
-            last_rejection_at_ms: None,
-            txs_rejected_recent_5m: 0,
             uptime: Uptime(Duration::from_secs(5)),
-            view_changes: 0,
             queue_size: 3,
-            crypto: Default::default(),
-            stack: Default::default(),
-            sumeragi: None,
-            governance: GovernanceStatus::default(),
-            teu_lane_commit: Vec::new(),
-            teu_dataspace_backlog: Vec::new(),
-            tx_gossip: TxGossipSnapshot::default(),
-            sorafs_micropayments: Vec::new(),
-            taikai_ingest: Vec::new(),
-            taikai_alias_rotations: Vec::new(),
-            da_receipt_cursors: Vec::new(),
             ..TelemetryStatus::default()
         };
         let snapshot = ToriiStatusSnapshot {
@@ -15652,24 +15166,8 @@ mod tests {
             eprintln!("Skipping mint template test due to socket restrictions");
             return;
         }
-        let _lock = env_lock().lock().expect("env lock");
-        let temp = tempfile::tempdir().expect("tempdir");
-        let kagami_stub = install_kagami_stub(temp.path());
-        let irohad_stub = install_noop_stub(temp.path(), "irohad_stub.sh");
-        let config_dir = temp.path().join("config");
-        fs::create_dir_all(&config_dir).expect("config dir");
-        let config_path = config_dir.join("local.toml");
-        fs::write(&config_path, "[supervisor]\n").expect("write config stub");
-        let data_root = temp
-            .path()
-            .join(format!("mochi-data-{}", std::process::id()));
-        let _kagami_guard = TestEnvGuard::set("MOCHI_KAGAMI", &kagami_stub);
-        let _irohad_guard = TestEnvGuard::set("MOCHI_IROHAD", &irohad_stub);
-        let _config_guard = TestEnvGuard::set("MOCHI_CONFIG", &config_path);
-        let _data_guard = TestEnvGuard::set("MOCHI_DATA_ROOT", &data_root);
-        reset_cli_overrides_for_tests();
-
-        let mut app = MochiApp::default();
+        let mut fixture = TestAppFixture::new("composer", true, false);
+        let app = &mut fixture.app;
         app.composer_selected_signer = Some(0);
         let signers = development_signing_authorities();
 
@@ -15705,24 +15203,8 @@ mod tests {
             eprintln!("Skipping burn template test due to socket restrictions");
             return;
         }
-        let _lock = env_lock().lock().expect("env lock");
-        let temp = tempfile::tempdir().expect("tempdir");
-        let kagami_stub = install_kagami_stub(temp.path());
-        let irohad_stub = install_noop_stub(temp.path(), "irohad_stub.sh");
-        let config_dir = temp.path().join("config");
-        fs::create_dir_all(&config_dir).expect("config dir");
-        let config_path = config_dir.join("local.toml");
-        fs::write(&config_path, "[supervisor]\n").expect("write config stub");
-        let data_root = temp
-            .path()
-            .join(format!("mochi-data-{}", std::process::id()));
-        let _kagami_guard = TestEnvGuard::set("MOCHI_KAGAMI", &kagami_stub);
-        let _irohad_guard = TestEnvGuard::set("MOCHI_IROHAD", &irohad_stub);
-        let _config_guard = TestEnvGuard::set("MOCHI_CONFIG", &config_path);
-        let _data_guard = TestEnvGuard::set("MOCHI_DATA_ROOT", &data_root);
-        reset_cli_overrides_for_tests();
-
-        let mut app = MochiApp::default();
+        let mut fixture = TestAppFixture::new("composer", true, false);
+        let app = &mut fixture.app;
         app.composer_selected_signer = Some(0);
         let signers = development_signing_authorities();
 
@@ -15758,24 +15240,8 @@ mod tests {
             eprintln!("Skipping transfer template test due to socket restrictions");
             return;
         }
-        let _lock = env_lock().lock().expect("env lock");
-        let temp = tempfile::tempdir().expect("tempdir");
-        let kagami_stub = install_kagami_stub(temp.path());
-        let irohad_stub = install_noop_stub(temp.path(), "irohad_stub.sh");
-        let config_dir = temp.path().join("config");
-        fs::create_dir_all(&config_dir).expect("config dir");
-        let config_path = config_dir.join("local.toml");
-        fs::write(&config_path, "[supervisor]\n").expect("write config stub");
-        let data_root = temp
-            .path()
-            .join(format!("mochi-data-{}", std::process::id()));
-        let _kagami_guard = TestEnvGuard::set("MOCHI_KAGAMI", &kagami_stub);
-        let _irohad_guard = TestEnvGuard::set("MOCHI_IROHAD", &irohad_stub);
-        let _config_guard = TestEnvGuard::set("MOCHI_CONFIG", &config_path);
-        let _data_guard = TestEnvGuard::set("MOCHI_DATA_ROOT", &data_root);
-        reset_cli_overrides_for_tests();
-
-        let mut app = MochiApp::default();
+        let mut fixture = TestAppFixture::new("composer", true, false);
+        let app = &mut fixture.app;
         app.composer_selected_signer = Some(0);
         let signers = development_signing_authorities();
 
@@ -16462,6 +15928,84 @@ mod tests {
         LOCK.get_or_init(|| Mutex::new(()))
     }
 
+    struct TestAppFixture {
+        app: MochiApp,
+        _temp: tempfile::TempDir,
+        log_path: Option<PathBuf>,
+        _log_guard: Option<TestEnvGuard>,
+        _kagami_guard: TestEnvGuard,
+        _irohad_guard: TestEnvGuard,
+        _config_guard: Option<TestEnvGuard>,
+        _data_guard: TestEnvGuard,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl TestAppFixture {
+        fn new(stem: &str, configure_bundle: bool, capture_kagami: bool) -> Self {
+            let lock = env_lock().lock().expect("env lock");
+            let temp = tempfile::tempdir().expect("temp dir");
+            let kagami_stub = install_kagami_stub(temp.path());
+            let irohad_stub = install_noop_stub(temp.path(), &format!("irohad_{stem}_stub.sh"));
+            let kagami_guard = TestEnvGuard::set("MOCHI_KAGAMI", &kagami_stub);
+            let irohad_guard = TestEnvGuard::set("MOCHI_IROHAD", &irohad_stub);
+            let log_path = capture_kagami.then(|| temp.path().join(format!("kagami_{stem}.log")));
+            let log_guard = log_path
+                .as_deref()
+                .map(|path| TestEnvGuard::set("MOCHI_TEST_KAGAMI_LOG", path));
+            let config_guard = configure_bundle.then(|| {
+                let config_dir = temp.path().join("config");
+                fs::create_dir_all(&config_dir).expect("config dir");
+                let config_path = config_dir.join("local.toml");
+                fs::write(&config_path, "[supervisor]\n").expect("write config stub");
+                TestEnvGuard::set("MOCHI_CONFIG", &config_path)
+            });
+            let data_root = temp.path().join(format!("{stem}-data"));
+            let data_guard = TestEnvGuard::set("MOCHI_DATA_ROOT", &data_root);
+            reset_cli_overrides_for_tests();
+            let app = MochiApp::default();
+            Self {
+                app,
+                _temp: temp,
+                log_path,
+                _log_guard: log_guard,
+                _kagami_guard: kagami_guard,
+                _irohad_guard: irohad_guard,
+                _config_guard: config_guard,
+                _data_guard: data_guard,
+                _lock: lock,
+            }
+        }
+    }
+
+    fn await_maintenance<'a>(
+        app: &'a mut MochiApp,
+        supervisor_slot: &mut Option<Supervisor>,
+        attempts: usize,
+        completion_fragment: &str,
+    ) -> &'a Supervisor {
+        for _ in 0..attempts {
+            app.poll_maintenance_updates(supervisor_slot);
+            if !matches!(app.maintenance_state, MaintenanceState::Running(_)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !matches!(app.maintenance_state, MaintenanceState::Running(_)),
+            "maintenance did not finish in time"
+        );
+        app.supervisor = supervisor_slot.take();
+        assert!(app.supervisor.is_some(), "supervisor should be restored");
+        match &app.maintenance_state {
+            MaintenanceState::Completed { message } => assert!(
+                message.contains(completion_fragment),
+                "expected completion message containing `{completion_fragment}`, got `{message}`"
+            ),
+            other => panic!("maintenance did not complete: {other:?}"),
+        }
+        app.supervisor.as_ref().expect("supervisor restored")
+    }
+
     fn genesis_invocation_count(path: &Path) -> usize {
         if !path.exists() {
             return 0;
@@ -16475,39 +16019,12 @@ mod tests {
         install_stub_script(
             root,
             "kagami_stub.sh",
-            r#"#!/bin/sh
-set -e
-if [ "$1" = "--version" ]; then
-  echo "kagami-stub iroha3"
-  exit 0
-fi
-if [ "$1" = "verify" ]; then
-  exit 0
-fi
-if [ "$1" = "genesis" ] && [ "$2" = "generate" ]; then
-  LOG_FILE="${MOCHI_TEST_KAGAMI_LOG:-}"
-  if [ -n "$LOG_FILE" ]; then
-    printf '%s\n' "$@" >> "$LOG_FILE"
-  fi
-  cat <<'JSON'
-{"chain":"00000000-0000-0000-0000-000000000000","ivm_dir":".","consensus_mode":"Permissioned","transactions":[{"instructions":[]}]}
-JSON
-else
-  printf 'unexpected invocation: %s\n' "$0 $*" >&2
-  exit 1
-fi
-"#,
+            include_str!("fixtures/v1/gui-02.sh"),
         )
     }
 
     fn install_noop_stub(root: &Path, name: &str) -> PathBuf {
-        install_stub_script(
-            root,
-            name,
-            r#"#!/bin/sh
-exit 0
-"#,
-        )
+        install_stub_script(root, name, include_str!("fixtures/v1/gui-03.sh"))
     }
 
     fn install_stub_script(root: &Path, name: &str, contents: &str) -> PathBuf {

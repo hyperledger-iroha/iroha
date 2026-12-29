@@ -1,0 +1,41 @@
+{
+  "schema": "sorafs.governance_dag.local_publish_index.v1",
+  "source": "filesystem",
+  "root": "__GOVERNANCE_ROOT__",
+  "generated_at": 1800000090,
+  "entry_count": 1,
+  "payload_kind_counts": {
+    "transparency_ledger_publication": 1
+  },
+  "by_encoded_blake3": {
+    "__ENCODED_BLAKE3_KEY__": [
+      0
+    ]
+  },
+  "by_payload_kind": {
+    "transparency_ledger_publication": [
+      0
+    ]
+  },
+  "entries": [
+    {
+      "position": 0,
+      "payload_kind": "transparency_ledger_publication",
+      "encoded_path": "__ENCODED_PATH__",
+      "json_path": "__JSON_PATH__",
+      "encoded_blake3": "__ENCODED_BLAKE3__",
+      "encoded_len": "__ENCODED_LEN__",
+      "published_at_unix": 1800000080,
+      "labels": {
+        "cycle_id_hex": "__CYCLE_ID_HEX__",
+        "cycle_start_unix": "__CYCLE_START_UNIX__",
+        "cycle_end_unix": "__CYCLE_END_UNIX__",
+        "generated_at_unix": "__GENERATED_AT_UNIX__",
+        "entry_count": "__ENTRY_COUNT__",
+        "entry_root_hex": "__ENTRY_ROOT_HEX__",
+        "block_hash_hex": "__BLOCK_HASH_HEX__",
+        "publication_hash_hex": "__PUBLICATION_HASH_HEX__"
+      }
+    }
+  ]
+}

@@ -14,9 +14,11 @@ use std::{
     process::ExitCode,
 };
 
+use build_support::report::{
+    ReportError, Result, require_f64, require_object, require_string, require_u64, summary_paths,
+    value_type,
+};
 use norito::json::{self, Map, Value};
-
-type Result<T> = std::result::Result<T, ReportError>;
 
 fn main() -> ExitCode {
     match emit_report(io::stdout().lock()) {
@@ -39,15 +41,12 @@ fn emit_report(mut writer: impl Write) -> Result<()> {
 
 fn run_with_args(writer: &mut impl Write, args: &[String]) -> Result<()> {
     let root = match args {
-        [] => {
-            let env = std::env::var("SUMERAGI_DA_ARTIFACT_DIR").map_err(|_| {
-                ReportError::Input(
-                    "provide an artifact directory argument or set SUMERAGI_DA_ARTIFACT_DIR".into(),
-                )
-            })?;
-            PathBuf::from(env)
-        }
-        [dir] => PathBuf::from(dir),
+        [] => PathBuf::from(std::env::var("SUMERAGI_DA_ARTIFACT_DIR").map_err(|_| {
+            ReportError::Input(
+                "provide an artifact directory argument or set SUMERAGI_DA_ARTIFACT_DIR".into(),
+            )
+        })?),
+        [directory] => PathBuf::from(directory),
         _ => {
             return Err(ReportError::Input(
                 "expected at most one argument (artifact directory)".into(),
@@ -61,38 +60,7 @@ fn run_with_args(writer: &mut impl Write, args: &[String]) -> Result<()> {
 }
 
 fn generate_report(root: &Path) -> Result<String> {
-    if !root.exists() {
-        return Err(ReportError::Input(format!(
-            "artifact directory {} does not exist",
-            root.display()
-        )));
-    }
-    if !root.is_dir() {
-        return Err(ReportError::Input(format!(
-            "artifact path {} is not a directory",
-            root.display()
-        )));
-    }
-
-    let mut summary_paths = Vec::new();
-    for entry in root.read_dir()? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() {
-            let path = entry.path();
-            if path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with(".summary.json"))
-            {
-                summary_paths.push(path);
-            }
-        }
-    }
-
-    summary_paths.sort();
-    if summary_paths.is_empty() {
-        return Err(ReportError::EmptyDataset(root.to_path_buf()));
-    }
+    let summary_paths = summary_paths(root)?;
 
     let mut samples = Vec::with_capacity(summary_paths.len());
     for path in summary_paths {
@@ -698,173 +666,10 @@ impl Stats {
     }
 }
 
-#[derive(Debug)]
-enum ReportError {
-    Io(io::Error),
-    Input(String),
-    Fmt(std::fmt::Error),
-    Json {
-        path: PathBuf,
-        message: String,
-    },
-    MissingField {
-        path: PathBuf,
-        field: String,
-    },
-    InvalidType {
-        path: PathBuf,
-        field: String,
-        expected: &'static str,
-        actual: &'static str,
-    },
-    EmptyDataset(PathBuf),
-    Inconsistent {
-        scenario: String,
-        detail: String,
-    },
-}
-
-impl std::fmt::Display for ReportError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(err) => write!(f, "io error: {err}"),
-            Self::Input(msg) => write!(f, "{msg}"),
-            Self::Fmt(err) => write!(f, "formatting error: {err}"),
-            Self::Json { path, message } => {
-                write!(f, "failed to parse JSON {}: {message}", path.display())
-            }
-            Self::MissingField { path, field } => {
-                write!(f, "missing field `{field}` in {}", path.display())
-            }
-            Self::InvalidType {
-                path,
-                field,
-                expected,
-                actual,
-            } => {
-                write!(
-                    f,
-                    "field `{field}` in {} expected {expected} but found {actual}",
-                    path.display()
-                )
-            }
-            Self::EmptyDataset(root) => {
-                write!(f, "no *.summary.json files found in {}", root.display())
-            }
-            Self::Inconsistent { scenario, detail } => {
-                write!(f, "scenario `{scenario}` has inconsistent data: {detail}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for ReportError {}
-
-impl From<io::Error> for ReportError {
-    fn from(err: io::Error) -> Self {
-        Self::Io(err)
-    }
-}
-
-impl From<std::fmt::Error> for ReportError {
-    fn from(err: std::fmt::Error) -> Self {
-        Self::Fmt(err)
-    }
-}
-
 const USAGE: &str = "Usage: sumeragi_da_report [ARTIFACT_DIR]\n\n\
 Generate a Markdown report from Sumeragi DA integration test summaries.\n\
 Pass the directory containing *.summary.json artifacts as the first argument,\n\
 or set SUMERAGI_DA_ARTIFACT_DIR. Use --help to display this message.\n";
-
-fn require_object<'a>(map: &'a Map, key: &str, path: &Path) -> Result<&'a Map> {
-    map.get(key).map_or_else(
-        || {
-            Err(ReportError::MissingField {
-                path: path.to_path_buf(),
-                field: key.into(),
-            })
-        },
-        |value| match value {
-            Value::Object(obj) => Ok(obj),
-            other => Err(ReportError::InvalidType {
-                path: path.to_path_buf(),
-                field: key.into(),
-                expected: "object",
-                actual: value_type(other),
-            }),
-        },
-    )
-}
-
-fn require_u64(map: &Map, key: &str, path: &Path) -> Result<u64> {
-    map.get(key).map_or_else(
-        || {
-            Err(ReportError::MissingField {
-                path: path.to_path_buf(),
-                field: key.into(),
-            })
-        },
-        |value| {
-            value.as_u64().ok_or_else(|| ReportError::InvalidType {
-                path: path.to_path_buf(),
-                field: key.into(),
-                expected: "u64",
-                actual: value_type(value),
-            })
-        },
-    )
-}
-
-fn require_f64(map: &Map, key: &str, path: &Path) -> Result<f64> {
-    map.get(key).map_or_else(
-        || {
-            Err(ReportError::MissingField {
-                path: path.to_path_buf(),
-                field: key.into(),
-            })
-        },
-        |value| {
-            value.as_f64().ok_or_else(|| ReportError::InvalidType {
-                path: path.to_path_buf(),
-                field: key.into(),
-                expected: "f64",
-                actual: value_type(value),
-            })
-        },
-    )
-}
-
-fn require_string(map: &Map, key: &str, path: &Path) -> Result<String> {
-    map.get(key).map_or_else(
-        || {
-            Err(ReportError::MissingField {
-                path: path.to_path_buf(),
-                field: key.into(),
-            })
-        },
-        |value| match value {
-            Value::String(s) => Ok(s.clone()),
-            other => Err(ReportError::InvalidType {
-                path: path.to_path_buf(),
-                field: key.into(),
-                expected: "string",
-                actual: value_type(other),
-            }),
-        },
-    )
-}
-
-fn value_type(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "bool",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
 
 fn u64_to_f64(value: u64) -> f64 {
     const TWO_POW_32: f64 = 4_294_967_296.0;
@@ -926,28 +731,10 @@ mod tests {
         let dir = test_directory("queue_metrics");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("scenario.summary.json");
-        let json = r#"{
-            "scenario": "queue_test",
-            "peers": 4,
-            "payload_bytes": 1024,
-            "timings": {
-                "rbc_deliver_ms": 900,
-                "commit_ms": 1100,
-                "throughput_mib_s": 3.7
-            },
-            "rbc": {
-                "height": 2,
-                "view": 1,
-                "total_chunks": 10,
-                "received_chunks": 10,
-                "ready_count": 3,
-                "block_hash": "abcdef"
-            },
-            "queue": {
-                "bg_post_queue_depth_max": 3.0,
-                "p2p_queue_dropped_total_max": 1.0
-            }
-        }"#;
+        let json = concat!(
+            include_str!("fixtures/v1/da-report-01.json"),
+            r#"        }"#
+        );
         fs::write(&path, json).unwrap();
         let sample = ScenarioSample::from_path(path.clone()).unwrap();
         let queue = sample.queue.expect("queue metrics present");
@@ -1000,32 +787,10 @@ mod tests {
         let dir = test_directory("sample_parses");
         let path = dir.join("scenario.summary.json");
         fs::create_dir_all(&dir).unwrap();
-        let json = r#"{
-            "scenario": "sumeragi_rbc_da_large_payload_four_peers",
-            "peers": 4,
-            "payload_bytes": 11010048,
-            "timings": {
-                "rbc_deliver_ms": 3200,
-                "commit_ms": 3500,
-                "rbc_delivered_seconds": 3.2,
-                "commit_elapsed_seconds": 3.5,
-                "throughput_mib_s": 3.1
-            },
-            "rbc": {
-                "height": 12,
-                "view": 2,
-                "total_chunks": 168,
-                "received_chunks": 168,
-                "ready_count": 4,
-                "block_hash": "abcd1234efgh5678"
-            },
-            "per_peer_metrics": [
-                {"peer_index": 0, "payload_bytes": 11010048, "deliver_total": 1, "ready_total": 1},
-                {"peer_index": 1, "payload_bytes": 11010048, "deliver_total": 1, "ready_total": 1},
-                {"peer_index": 2, "payload_bytes": 11010048, "deliver_total": 1, "ready_total": 1},
-                {"peer_index": 3, "payload_bytes": 11010048, "deliver_total": 1, "ready_total": 1}
-            ]
-        }"#;
+        let json = concat!(
+            include_str!("fixtures/v1/da-report-02.json"),
+            r#"        }"#
+        );
         File::create(&path)
             .unwrap()
             .write_all(json.as_bytes())

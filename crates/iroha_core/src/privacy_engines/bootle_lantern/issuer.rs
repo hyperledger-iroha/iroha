@@ -105,11 +105,9 @@ impl BootleLanternIssuerKeyPairV1 {
         checked
             .try_fill_bytes(seed.as_mut())
             .map_err(|_| BootleLanternIssuanceErrorV1::RandomnessUnavailable)?;
-        let trapdoor = falcon512::generate_from_seed(
-            seed.as_ref(),
-            MAX_BOOTLE_LANTERN_ISSUER_KEYGEN_CANDIDATES_V1,
-        )
-        .ok_or(BootleLanternIssuanceErrorV1::IssuerKeyGenerationExhausted)?;
+        let trapdoor =
+            falcon512::generate_from_seed(&seed, MAX_BOOTLE_LANTERN_ISSUER_KEYGEN_CANDIDATES_V1)
+                .ok_or(BootleLanternIssuanceErrorV1::IssuerKeyGenerationExhausted)?;
         let public_matrix = public_matrix_from_falcon_h_v1(trapdoor.h.as_ref())?;
         public_matrix
             .validate_r512_multiplication_structure_v1()
@@ -514,7 +512,7 @@ pub fn issuer_blind_issue_with_rng_v1<RTag: CryptoRng + RngCore, RPreimage: Cryp
             .try_fill_bytes(seed.as_mut())
             .map_err(|_| BootleLanternIssuanceErrorV1::RandomnessUnavailable)?;
         if let Some(candidate) =
-            falcon512::sample_preimage_from_seed(&issuer.trapdoor, &falcon_target, seed.as_ref())
+            falcon512::sample_preimage_from_seed(&issuer.trapdoor, &falcon_target, &seed)
         {
             preimage = Some(candidate);
             break;

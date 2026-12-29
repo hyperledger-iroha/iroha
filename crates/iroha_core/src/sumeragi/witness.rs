@@ -686,6 +686,7 @@ mod tests {
         asset::{Asset, AssetDefinition},
         block::BlockHeader,
         domain::Domain,
+        fastpq::TransferDeltaTranscript,
         metadata::Metadata,
         nft::Nft,
         permission::{Permission, Permissions},
@@ -888,6 +889,56 @@ mod tests {
             },
             digest,
         )
+    }
+
+    fn standard_fastpq_transcript(batch_hash_byte: u8) -> (Hash, TransferTranscript, Hash) {
+        let asset = AssetDefinitionId::new(
+            DomainId::try_new("wonderland", "universal").unwrap(),
+            "rose".parse().unwrap(),
+        );
+        let delta = TransferDeltaTranscript {
+            from_account: (*ALICE_ID).clone(),
+            to_account: (*BOB_ID).clone(),
+            asset_definition: asset,
+            amount: Quantity::from(5u32),
+            from_balance_before: Quantity::from(100u32),
+            from_balance_after: Quantity::from(95u32),
+            to_balance_before: Quantity::from(0u32),
+            to_balance_after: Quantity::from(5u32),
+            from_smt_witness: iroha_data_model::fastpq::TransferSmtWitness::default(),
+            to_smt_witness: iroha_data_model::fastpq::TransferSmtWitness::default(),
+        };
+        let batch_hash = Hash::prehashed([batch_hash_byte; Hash::LENGTH]);
+        let transcript = TransferTranscript {
+            batch_hash,
+            deltas: vec![delta.clone()],
+            authority_digest: crate::fastpq::authority_digest(&ALICE_ID),
+            poseidon_preimage_digest: None,
+        };
+        let expected_digest = crate::fastpq::poseidon_preimage_digest(&delta, &batch_hash);
+        (batch_hash, transcript, expected_digest)
+    }
+
+    fn witness_root(witness: &ExecWitness) -> Hash {
+        let reads = witness
+            .reads
+            .iter()
+            .map(|kv| KvPair::new(kv.key.clone(), kv.value.clone()))
+            .collect::<Vec<_>>();
+        let writes = witness
+            .writes
+            .iter()
+            .map(|kv| KvPair::new(kv.key.clone(), kv.value.clone()))
+            .collect::<Vec<_>>();
+        compute_post_state_root(&reads, &writes)
+    }
+
+    fn rose_asset() -> AssetId {
+        let asset_definition = AssetDefinitionId::new(
+            DomainId::try_new("wonderland", "universal").unwrap(),
+            "rose".parse().unwrap(),
+        );
+        AssetId::new(asset_definition, (*ALICE_ID).clone())
     }
 
     #[test]
@@ -1245,16 +1296,7 @@ mod tests {
         record_read_asset_def_total(&ad, Some(&tot_pre));
         record_write_asset_def_total(&ad, &tot_post);
         let w1 = drain_exec_witness();
-        let r1 = compute_post_state_root(
-            &w1.reads
-                .iter()
-                .map(|kv| KvPair::new(kv.key.clone(), kv.value.clone()))
-                .collect::<Vec<_>>(),
-            &w1.writes
-                .iter()
-                .map(|kv| KvPair::new(kv.key.clone(), kv.value.clone()))
-                .collect::<Vec<_>>(),
-        );
+        let r1 = witness_root(&w1);
 
         // Second run (identical)
         start_block();
@@ -1263,16 +1305,7 @@ mod tests {
         record_read_asset_def_total(&ad, Some(&tot_pre));
         record_write_asset_def_total(&ad, &tot_post);
         let w2 = drain_exec_witness();
-        let r2 = compute_post_state_root(
-            &w2.reads
-                .iter()
-                .map(|kv| KvPair::new(kv.key.clone(), kv.value.clone()))
-                .collect::<Vec<_>>(),
-            &w2.writes
-                .iter()
-                .map(|kv| KvPair::new(kv.key.clone(), kv.value.clone()))
-                .collect::<Vec<_>>(),
-        );
+        let r2 = witness_root(&w2);
         assert_eq!(r1, r2);
     }
 
@@ -1580,38 +1613,9 @@ mod tests {
 
     #[test]
     fn records_fastpq_transcripts() {
-        use iroha_data_model::{
-            asset::id::AssetDefinitionId,
-            fastpq::{TransferDeltaTranscript, TransferTranscript},
-        };
-        use iroha_test_samples::{ALICE_ID, BOB_ID};
-
         let _guard = exec_witness_guard();
         start_block();
-        let asset = AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let delta = TransferDeltaTranscript {
-            from_account: (*ALICE_ID).clone(),
-            to_account: (*BOB_ID).clone(),
-            asset_definition: asset,
-            amount: Quantity::from(5u32),
-            from_balance_before: Quantity::from(100u32),
-            from_balance_after: Quantity::from(95u32),
-            to_balance_before: Quantity::from(0u32),
-            to_balance_after: Quantity::from(5u32),
-            from_smt_witness: iroha_data_model::fastpq::TransferSmtWitness::default(),
-            to_smt_witness: iroha_data_model::fastpq::TransferSmtWitness::default(),
-        };
-        let batch_hash = Hash::prehashed([0x11; Hash::LENGTH]);
-        let transcript = TransferTranscript {
-            batch_hash,
-            deltas: vec![delta.clone()],
-            authority_digest: crate::fastpq::authority_digest(&ALICE_ID),
-            poseidon_preimage_digest: None,
-        };
-        let expected_digest = crate::fastpq::poseidon_preimage_digest(&delta, &batch_hash);
+        let (batch_hash, transcript, expected_digest) = standard_fastpq_transcript(0x11);
         record_fastpq_transcript(&transcript);
 
         let witness = drain_exec_witness();
@@ -1631,38 +1635,9 @@ mod tests {
 
     #[test]
     fn apply_fastpq_transcript_digests_updates_recorded_witness_copy() {
-        use iroha_data_model::{
-            asset::id::AssetDefinitionId,
-            fastpq::{TransferDeltaTranscript, TransferTranscript},
-        };
-        use iroha_test_samples::{ALICE_ID, BOB_ID};
-
         let _guard = exec_witness_guard();
         start_block();
-        let asset = AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let delta = TransferDeltaTranscript {
-            from_account: (*ALICE_ID).clone(),
-            to_account: (*BOB_ID).clone(),
-            asset_definition: asset,
-            amount: Quantity::from(5u32),
-            from_balance_before: Quantity::from(100u32),
-            from_balance_after: Quantity::from(95u32),
-            to_balance_before: Quantity::from(0u32),
-            to_balance_after: Quantity::from(5u32),
-            from_smt_witness: iroha_data_model::fastpq::TransferSmtWitness::default(),
-            to_smt_witness: iroha_data_model::fastpq::TransferSmtWitness::default(),
-        };
-        let batch_hash = Hash::prehashed([0x33; Hash::LENGTH]);
-        let transcript = TransferTranscript {
-            batch_hash,
-            deltas: vec![delta.clone()],
-            authority_digest: crate::fastpq::authority_digest(&ALICE_ID),
-            poseidon_preimage_digest: None,
-        };
-        let expected_digest = crate::fastpq::poseidon_preimage_digest(&delta, &batch_hash);
+        let (batch_hash, transcript, expected_digest) = standard_fastpq_transcript(0x33);
         record_fastpq_transcript(&transcript);
 
         let mut finalized = std::collections::BTreeMap::new();
@@ -1683,38 +1658,9 @@ mod tests {
 
     #[test]
     fn snapshot_finalizes_single_fastpq_transcript_without_clearing() {
-        use iroha_data_model::{
-            asset::id::AssetDefinitionId,
-            fastpq::{TransferDeltaTranscript, TransferTranscript},
-        };
-        use iroha_test_samples::{ALICE_ID, BOB_ID};
-
         let _guard = exec_witness_guard();
         start_block();
-        let asset = AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let delta = TransferDeltaTranscript {
-            from_account: (*ALICE_ID).clone(),
-            to_account: (*BOB_ID).clone(),
-            asset_definition: asset,
-            amount: Quantity::from(5u32),
-            from_balance_before: Quantity::from(100u32),
-            from_balance_after: Quantity::from(95u32),
-            to_balance_before: Quantity::from(0u32),
-            to_balance_after: Quantity::from(5u32),
-            from_smt_witness: iroha_data_model::fastpq::TransferSmtWitness::default(),
-            to_smt_witness: iroha_data_model::fastpq::TransferSmtWitness::default(),
-        };
-        let batch_hash = Hash::prehashed([0x22; Hash::LENGTH]);
-        let transcript = TransferTranscript {
-            batch_hash,
-            deltas: vec![delta.clone()],
-            authority_digest: crate::fastpq::authority_digest(&ALICE_ID),
-            poseidon_preimage_digest: None,
-        };
-        let expected_digest = crate::fastpq::poseidon_preimage_digest(&delta, &batch_hash);
+        let (batch_hash, transcript, expected_digest) = standard_fastpq_transcript(0x22);
         record_fastpq_transcript(&transcript);
 
         let snapshot = snapshot_exec_witness();
@@ -1734,14 +1680,10 @@ mod tests {
 
     #[test]
     fn inactive_recorder_ignores_out_of_block_records() {
-        use iroha_data_model::{asset::id::AssetDefinitionId, fastpq::TransferTranscript};
+        use iroha_data_model::fastpq::TransferTranscript;
         let _guard = exec_witness_guard();
         let _ = drain_exec_witness();
-        let asset_definition = AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let asset = AssetId::new(asset_definition, (*ALICE_ID).clone());
+        let asset = rose_asset();
         record_read_asset(&asset, Some(&Quantity::from(7u32)));
         record_fastpq_transcript(&TransferTranscript {
             batch_hash: Hash::prehashed([0x22; Hash::LENGTH]),
@@ -1759,11 +1701,7 @@ mod tests {
 
     #[test]
     fn guard_drop_clears_unfinished_capture() {
-        let asset_definition = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let asset = AssetId::new(asset_definition, (*ALICE_ID).clone());
+        let asset = rose_asset();
         let guard = exec_witness_guard();
         start_block();
         record_read_asset(&asset, Some(&Quantity::from(11u32)));

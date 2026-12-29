@@ -2,6 +2,11 @@
 
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 
+#[path = "../common.rs"]
+mod common;
+#[path = "../sha256_test_common.rs"]
+mod sha256_test_common;
+
 #[path = "../shifts_prop.rs"]
 mod shifts_prop;
 #[path = "../simd_tail_misalignment.rs"]
@@ -14,8 +19,6 @@ mod simple_execute;
 mod simple_run;
 #[path = "../sm_syscalls.rs"]
 mod sm_syscalls;
-#[path = "../streaming_access_contract.rs"]
-mod streaming_access_contract;
 #[path = "../syscall_names_complete.rs"]
 mod syscall_names_complete;
 #[path = "../syscall_unknown.rs"]

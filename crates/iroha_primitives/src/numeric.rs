@@ -3097,15 +3097,14 @@ mod tests {
 
     #[test]
     fn check_add() {
-        let a = Numeric::new(10, 0);
-        let b = Numeric::new(9, 3);
-
-        assert_eq!(a.checked_add(b), Some(Numeric::new(10009, 3)));
-
-        let a = Numeric::new(1, 2);
-        let b = Numeric::new(999, 2);
-
-        assert_eq!(a.checked_add(b), Some(Numeric::new(1000, 2)));
+        for (lhs, lhs_scale, rhs, rhs_scale, sum, sum_scale) in
+            [(10, 0, 9, 3, 10009, 3), (1, 2, 999, 2, 1000, 2)]
+        {
+            assert_eq!(
+                Numeric::new(lhs, lhs_scale).checked_add(Numeric::new(rhs, rhs_scale)),
+                Some(Numeric::new(sum, sum_scale))
+            );
+        }
     }
 
     #[test]
@@ -3262,34 +3261,29 @@ mod tests {
     #[test]
     fn numeric_spec_allows_trailing_zero_scale_reduction() {
         let integer_spec = NumericSpec::integer();
-        assert!(integer_spec.check(&Numeric::new(100, 2)).is_ok());
-        assert!(matches!(
-            integer_spec.check(&Numeric::new(101, 2)),
-            Err(NumericSpecError::ScaleTooHigh)
-        ));
-
         let fractional_spec = NumericSpec::fractional(1);
-        assert!(fractional_spec.check(&Numeric::new(120, 2)).is_ok());
-        assert!(matches!(
-            fractional_spec.check(&Numeric::new(121, 2)),
-            Err(NumericSpecError::ScaleTooHigh)
-        ));
+        for (spec, accepted, rejected) in [
+            (integer_spec, Numeric::new(100, 2), Numeric::new(101, 2)),
+            (fractional_spec, Numeric::new(120, 2), Numeric::new(121, 2)),
+        ] {
+            assert!(spec.check(&accepted).is_ok());
+            assert!(matches!(
+                spec.check(&rejected),
+                Err(NumericSpecError::ScaleTooHigh)
+            ));
+        }
     }
 
     #[test]
     fn trim_trailing_zeros_normalises_scale() {
-        assert_eq!(
-            Numeric::new(1000, 3).trim_trailing_zeros(),
-            Numeric::new(1, 0)
-        );
-        assert_eq!(
-            Numeric::new(1230, 2).trim_trailing_zeros(),
-            Numeric::new(123, 1)
-        );
-        assert_eq!(
-            Numeric::new(1234, 2).trim_trailing_zeros(),
-            Numeric::new(1234, 2)
-        );
+        for (mantissa, scale, expected_mantissa, expected_scale) in
+            [(1000, 3, 1, 0), (1230, 2, 123, 1), (1234, 2, 1234, 2)]
+        {
+            assert_eq!(
+                Numeric::new(mantissa, scale).trim_trailing_zeros(),
+                Numeric::new(expected_mantissa, expected_scale)
+            );
+        }
     }
 
     // Ensure Norito codec round-trips the value without loss.
@@ -3468,22 +3462,18 @@ mod tests {
             .checked_sub(&BigInt::one())
             .expect("generic bigint can represent the lower neighbor");
 
-        assert_eq!(
-            Numeric::try_new(above_maximum.clone(), 0),
-            Err(NumericError::MantissaTooLarge)
-        );
-        assert_eq!(
-            Numeric::try_new(below_minimum.clone(), 0),
-            Err(NumericError::MantissaTooLarge)
-        );
-        assert_eq!(
-            Numeric::try_new_raw(above_maximum, 0),
-            Err(NumericError::MantissaTooLarge)
-        );
-        assert_eq!(
-            Numeric::try_new_raw(below_minimum, 0),
-            Err(NumericError::MantissaTooLarge)
-        );
+        for value in [&above_maximum, &below_minimum] {
+            assert_eq!(
+                Numeric::try_new(value.clone(), 0),
+                Err(NumericError::MantissaTooLarge)
+            );
+        }
+        for value in [above_maximum, below_minimum] {
+            assert_eq!(
+                Numeric::try_new_raw(value, 0),
+                Err(NumericError::MantissaTooLarge)
+            );
+        }
     }
 
     #[test]
@@ -3661,15 +3651,16 @@ mod tests {
     #[test]
     fn aggregate_decimal_product_rounds_only_its_final_result() {
         let panel_multiplier = decimal("0.7142857142857142857142857143");
+        let factors = [
+            decimal("1.06"),
+            decimal("1.08"),
+            decimal("1.2"),
+            panel_multiplier,
+            Numeric::one(),
+        ];
         let result = Quantity::from(150_u32)
             .try_product_decimals_round(
-                [
-                    &decimal("1.06"),
-                    &decimal("1.08"),
-                    &decimal("1.2"),
-                    &panel_multiplier,
-                    &Numeric::one(),
-                ],
+                factors.iter(),
                 MAX_DECIMAL_SCALE,
                 RoundingMode::NearestEven,
             )
@@ -3678,13 +3669,7 @@ mod tests {
         assert_eq!(
             Quantity::from(150_u32)
                 .try_product_decimals_round(
-                    [
-                        &decimal("1.06"),
-                        &decimal("1.08"),
-                        &decimal("1.2"),
-                        &panel_multiplier,
-                        &Numeric::one(),
-                    ],
+                    factors.iter(),
                     XOR_QUANTITY_SCALE,
                     RoundingMode::NearestEven,
                 )
@@ -4768,18 +4753,52 @@ mod tests {
         })
     }
 
+    const REFERENCE_ROUNDING_MODES: [RoundingMode; 7] = [
+        RoundingMode::TowardZero,
+        RoundingMode::AwayFromZero,
+        RoundingMode::Floor,
+        RoundingMode::Ceil,
+        RoundingMode::NearestEven,
+        RoundingMode::NearestAway,
+        RoundingMode::NearestTowardZero,
+    ];
+
+    fn assert_reference_basics(
+        lhs: &Numeric,
+        rhs: &Numeric,
+        lhs_ref: &ReferenceDecimal,
+        rhs_ref: &ReferenceDecimal,
+        context: &str,
+    ) {
+        assert_eq!(
+            reference_result(lhs.try_decimal_add(rhs)),
+            reference_add_or_sub(lhs_ref, rhs_ref, false),
+            "add: {context}"
+        );
+        assert_eq!(
+            reference_result(lhs.try_decimal_sub(rhs)),
+            reference_add_or_sub(lhs_ref, rhs_ref, true),
+            "subtract: {context}"
+        );
+        assert_eq!(
+            reference_result(lhs.try_decimal_mul(rhs)),
+            reference_multiply(lhs_ref, rhs_ref),
+            "multiply: {context}"
+        );
+        assert_eq!(
+            reference_class_result(lhs.classify_exact_division(rhs)),
+            reference_exact_class(lhs_ref, rhs_ref),
+            "exact classification: {context}"
+        );
+        assert_eq!(
+            reference_result(lhs.try_decimal_div_exact(rhs)),
+            reference_exact_divide(lhs_ref, rhs_ref),
+            "exact division: {context}"
+        );
+    }
+
     #[test]
     fn randomized_decimal_arithmetic_matches_independent_rational_reference() {
-        const ROUNDING_MODES: [RoundingMode; 7] = [
-            RoundingMode::TowardZero,
-            RoundingMode::AwayFromZero,
-            RoundingMode::Floor,
-            RoundingMode::Ceil,
-            RoundingMode::NearestEven,
-            RoundingMode::NearestAway,
-            RoundingMode::NearestTowardZero,
-        ];
-
         // Fixed xorshift seed makes failures reproducible without coupling the
         // oracle to a random-number crate or host entropy.
         let mut random = 0x6a09_e667_f3bc_c909_u64;
@@ -4800,39 +4819,15 @@ mod tests {
             let output_scale = u32::try_from(next() % 29).expect("bounded scale");
             let lhs = Numeric::new(lhs_mantissa, lhs_scale);
             let rhs = Numeric::new(rhs_mantissa, rhs_scale);
-            let lhs_reference = ReferenceDecimal::read(&lhs);
-            let rhs_reference = ReferenceDecimal::read(&rhs);
+            let lhs_ref = ReferenceDecimal::read(&lhs);
+            let rhs_ref = ReferenceDecimal::read(&rhs);
             let context = format!("case={case}, lhs={lhs}, rhs={rhs}, output_scale={output_scale}");
 
-            assert_eq!(
-                reference_result(lhs.try_decimal_add(&rhs)),
-                reference_add_or_sub(&lhs_reference, &rhs_reference, false),
-                "add: {context}"
-            );
-            assert_eq!(
-                reference_result(lhs.try_decimal_sub(&rhs)),
-                reference_add_or_sub(&lhs_reference, &rhs_reference, true),
-                "subtract: {context}"
-            );
-            assert_eq!(
-                reference_result(lhs.try_decimal_mul(&rhs)),
-                reference_multiply(&lhs_reference, &rhs_reference),
-                "multiply: {context}"
-            );
-            assert_eq!(
-                reference_class_result(lhs.classify_exact_division(&rhs)),
-                reference_exact_class(&lhs_reference, &rhs_reference),
-                "exact classification: {context}"
-            );
-            assert_eq!(
-                reference_result(lhs.try_decimal_div_exact(&rhs)),
-                reference_exact_divide(&lhs_reference, &rhs_reference),
-                "exact division: {context}"
-            );
-            for mode in ROUNDING_MODES {
+            assert_reference_basics(&lhs, &rhs, &lhs_ref, &rhs_ref, &context);
+            for mode in REFERENCE_ROUNDING_MODES {
                 assert_eq!(
                     reference_result(lhs.try_decimal_div_round(&rhs, output_scale, mode)),
-                    reference_rounded_divide(&lhs_reference, &rhs_reference, output_scale, mode,),
+                    reference_rounded_divide(&lhs_ref, &rhs_ref, output_scale, mode,),
                     "rounded division ({mode:?}): {context}"
                 );
             }
@@ -4842,16 +4837,6 @@ mod tests {
     #[allow(clippy::too_many_lines)] // The full-width matrix stays together so its corpus cannot drift between helpers.
     #[test]
     fn full_width_decimal_arithmetic_matches_independent_rational_reference() {
-        const ROUNDING_MODES: [RoundingMode; 7] = [
-            RoundingMode::TowardZero,
-            RoundingMode::AwayFromZero,
-            RoundingMode::Floor,
-            RoundingMode::Ceil,
-            RoundingMode::NearestEven,
-            RoundingMode::NearestAway,
-            RoundingMode::NearestTowardZero,
-        ];
-
         fn numeric_from_reference(mantissa: &ReferenceInt, scale: u32) -> Numeric {
             let bounded = mantissa
                 .to_string()
@@ -4911,47 +4896,18 @@ mod tests {
                     scales[(index + usize::try_from(lhs_scale).unwrap_or(0)) % scales.len()];
                 let lhs = numeric_from_reference(lhs_mantissa, lhs_scale);
                 let rhs = numeric_from_reference(rhs_mantissa, rhs_scale);
-                let lhs_reference = ReferenceDecimal::read(&lhs);
-                let rhs_reference = ReferenceDecimal::read(&rhs);
+                let lhs_ref = ReferenceDecimal::read(&lhs);
+                let rhs_ref = ReferenceDecimal::read(&rhs);
                 let context = format!(
                     "case={case}, lhs={lhs}, rhs={rhs}, lhs_scale={lhs_scale}, rhs_scale={rhs_scale}"
                 );
 
-                assert_eq!(
-                    reference_result(lhs.try_decimal_add(&rhs)),
-                    reference_add_or_sub(&lhs_reference, &rhs_reference, false),
-                    "add: {context}"
-                );
-                assert_eq!(
-                    reference_result(lhs.try_decimal_sub(&rhs)),
-                    reference_add_or_sub(&lhs_reference, &rhs_reference, true),
-                    "subtract: {context}"
-                );
-                assert_eq!(
-                    reference_result(lhs.try_decimal_mul(&rhs)),
-                    reference_multiply(&lhs_reference, &rhs_reference),
-                    "multiply: {context}"
-                );
-                assert_eq!(
-                    reference_class_result(lhs.classify_exact_division(&rhs)),
-                    reference_exact_class(&lhs_reference, &rhs_reference),
-                    "exact classification: {context}"
-                );
-                assert_eq!(
-                    reference_result(lhs.try_decimal_div_exact(&rhs)),
-                    reference_exact_divide(&lhs_reference, &rhs_reference),
-                    "exact division: {context}"
-                );
+                assert_reference_basics(&lhs, &rhs, &lhs_ref, &rhs_ref, &context);
                 for &output_scale in &output_scales {
-                    for mode in ROUNDING_MODES {
+                    for mode in REFERENCE_ROUNDING_MODES {
                         assert_eq!(
                             reference_result(lhs.try_decimal_div_round(&rhs, output_scale, mode),),
-                            reference_rounded_divide(
-                                &lhs_reference,
-                                &rhs_reference,
-                                output_scale,
-                                mode,
-                            ),
+                            reference_rounded_divide(&lhs_ref, &rhs_ref, output_scale, mode),
                             "rounded division ({mode:?}, scale={output_scale}): {context}"
                         );
                     }

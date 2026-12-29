@@ -581,20 +581,8 @@
             .arm_live_clocks(now)
             .expect("arm runtime before authenticated ingress");
         let round_tag = runtime.round_tag();
-        let timeout_effects = runtime
-            .driver
-            .timeout_elapsed(round_tag)
-            .expect("install a local signing fence")
-            .into_effects();
-        let (signature_tag, signature_preimage) = match timeout_effects.as_slice() {
-            [
-                AdapterEffect::Sign {
-                    tag,
-                    request: SignRequest::TimeoutVote(vote),
-                },
-            ] => (*tag, vote.signature_preimage()),
-            effects => panic!("unexpected timeout effects: {effects:?}"),
-        };
+        let (signature_tag, signature_preimage) =
+            install_timeout_signing_fence_for_test(&mut runtime, round_tag);
 
         let message = signed_runtime_proposal(&context, &keys, 0x78);
         let semantic_origin = PeerId::new(keys[0].public_key().clone());
@@ -696,21 +684,7 @@
             .arm_live_clocks(now)
             .expect("arm runtime before Busy-deferred aggregate ingress");
         let owner_tag = runtime.round_tag();
-        let timeout = runtime
-            .driver
-            .timeout_elapsed(owner_tag)
-            .expect("install a signer fence before aggregate dispatch");
-        assert!(
-            matches!(
-                timeout.effects(),
-                [AdapterEffect::Sign {
-                    request: SignRequest::TimeoutVote(_),
-                    ..
-                }]
-            ),
-            "unexpected timeout effects: {:?}",
-            timeout.effects()
-        );
+        let _ = install_timeout_signing_fence_for_test(&mut runtime, owner_tag);
 
         let message =
             wire::ConsensusMessageV2::new(wire::ConsensusMessageV2Payload::QuorumCertificate(
@@ -899,17 +873,7 @@
             .arm_live_clocks(now)
             .expect("arm runtime before Busy-deferred aggregate ingress");
         let owner_tag = runtime.round_tag();
-        let timeout = runtime
-            .driver
-            .timeout_elapsed(owner_tag)
-            .expect("install a signer fence before aggregate dispatch");
-        assert!(matches!(
-            timeout.effects(),
-            [AdapterEffect::Sign {
-                request: SignRequest::TimeoutVote(_),
-                ..
-            }]
-        ));
+        let _ = install_timeout_signing_fence_for_test(&mut runtime, owner_tag);
 
         let message =
             wire::ConsensusMessageV2::new(wire::ConsensusMessageV2Payload::QuorumCertificate(
@@ -1054,20 +1018,8 @@
             .arm_live_clocks(now)
             .expect("arm runtime before authenticated ingress");
         let owner_tag = runtime.round_tag();
-        let timeout_effects = runtime
-            .driver
-            .timeout_elapsed(owner_tag)
-            .expect("install a local signing fence")
-            .into_effects();
-        let (signature_tag, signature_preimage) = match timeout_effects.as_slice() {
-            [
-                AdapterEffect::Sign {
-                    tag,
-                    request: SignRequest::TimeoutVote(vote),
-                },
-            ] => (*tag, vote.signature_preimage()),
-            effects => panic!("unexpected timeout effects: {effects:?}"),
-        };
+        let (signature_tag, signature_preimage) =
+            install_timeout_signing_fence_for_test(&mut runtime, owner_tag);
         let message =
             wire::ConsensusMessageV2::new(wire::ConsensusMessageV2Payload::TimeoutCertificate(
                 signed_runtime_timeout_certificate(&context, &keys),

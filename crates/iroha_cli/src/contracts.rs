@@ -3849,13 +3849,9 @@ mod tests {
     }
 
     fn minimal_view_contract_program() -> Vec<u8> {
-        let source = r#"
-            seiyaku Demo {
-                view fn inspect() -> int {
-                    return 7;
-                }
-            }
-        "#;
+        let source = include_str!(
+            "contracts/fixtures/default_contract_gas_limit_covers_strict_argument_admission_floor_01.ko"
+        );
         let compiler = ivm::KotodamaCompiler::new();
         let (program, _manifest) = compiler
             .compile_source_with_manifest(source)
@@ -3908,22 +3904,9 @@ mod tests {
 
     #[test]
     fn contract_manifest_rejects_retired_init_table() {
-        let value = toml::from_str::<toml::Value>(
-            r#"
-            bundle_name = "demo"
-
-            [[contracts]]
-            name = "demo.greeter"
-            alias = "greeter::universal"
-            source = "greeter.ko"
-
-            [[init]]
-            id = "seed"
-            contract = "demo.greeter"
-            entrypoint = "hajimari"
-            gas_limit = 1000
-            "#,
-        )
+        let value = toml::from_str::<toml::Value>(include_str!(
+            "contracts/fixtures/contract_manifest_rejects_retired_init_table_01.toml"
+        ))
         .expect("parse retired manifest spelling");
         let error = parse_contract_app_manifest(value)
             .expect_err("the English lifecycle table must not be accepted");
@@ -3937,15 +3920,9 @@ mod tests {
 
     #[test]
     fn toml_to_json_value_preserves_nested_tables() {
-        let value = toml::from_str::<toml::Value>(
-            r#"
-            retries = 2
-            enabled = true
-            [nested]
-            label = "alpha"
-            values = [1, 2]
-            "#,
-        )
+        let value = toml::from_str::<toml::Value>(include_str!(
+            "contracts/fixtures/toml_to_json_value_preserves_nested_tables_01.toml"
+        ))
         .expect("parse toml");
         let json = toml_to_json_value(value).expect("convert to json");
         assert_eq!(
@@ -4106,35 +4083,18 @@ mod tests {
         let contract_path = contracts_dir.join("greeter.ko");
         fs::write(
             &contract_path,
-            r#"
-                seiyaku Greeter {
-                    hajimari(int value) {}
-                    view fn status() -> int { return 7; }
-                }
-            "#,
+            include_str!(
+                "contracts/fixtures/build_contract_app_bundle_compiles_manifest_sources_01.ko"
+            ),
         )
         .expect("write contract");
 
         let manifest_path = dir.path().join("iroha.app.toml");
         fs::write(
             &manifest_path,
-            r#"
-                bundle_name = "demo"
-                default_dataspace = "universal"
-
-                [[contracts]]
-                name = "demo.greeter"
-                alias = "greeter"
-                source = "contracts/greeter.ko"
-                artifact = "artifacts/greeter.to"
-
-                [[hajimari]]
-                id = "seed"
-                contract = "demo.greeter"
-                entrypoint = "hajimari"
-                gas_limit = 1000
-                payload = { value = "7" }
-            "#,
+            include_str!(
+                "contracts/fixtures/build_contract_app_bundle_compiles_manifest_sources_02.toml"
+            ),
         )
         .expect("write manifest");
 
@@ -4187,30 +4147,13 @@ mod tests {
         fs::create_dir_all(&contracts_dir).expect("create contracts dir");
         fs::write(
             contracts_dir.join("greeter.ko"),
-            r#"
-                seiyaku Greeter {
-                    kotoage fn run() authorize("Run") {}
-                }
-            "#,
+            include_str!("contracts/fixtures/build_contract_app_bundle_rejects_non_hajimari_lifecycle_calls_01.ko"),
         )
         .expect("write contract");
         let manifest_path = dir.path().join("iroha.app.toml");
         fs::write(
             &manifest_path,
-            r#"
-                bundle_name = "demo"
-
-                [[contracts]]
-                name = "demo.greeter"
-                alias = "greeter::universal"
-                source = "contracts/greeter.ko"
-
-                [[hajimari]]
-                id = "seed"
-                contract = "demo.greeter"
-                entrypoint = "run"
-                gas_limit = 1000
-            "#,
+            include_str!("contracts/fixtures/build_contract_app_bundle_rejects_non_hajimari_lifecycle_calls_02.toml"),
         )
         .expect("write manifest");
 
@@ -4234,33 +4177,14 @@ mod tests {
 
         fs::write(
             contracts_dir.join("greeter.ko"),
-            r#"
-                seiyaku Greeter {
-                    state int Counter;
-                    hajimari(int value) { Counter = value; }
-                    view fn status() -> int { return Counter; }
-                }
-            "#,
+            include_str!("contracts/fixtures/dev_build_manifest_emits_interface_source_map_and_budget_sidecars_01.ko"),
         )
         .expect("write contract");
 
         let manifest_path = dir.path().join("iroha.contracts.toml");
         fs::write(
             &manifest_path,
-            r#"
-                bundle_name = "demo"
-                default_dataspace = "universal"
-
-                [profiles.local]
-                client_config = "client.toml"
-                default_gas_limit = 500000
-
-                [[contracts]]
-                name = "demo.greeter"
-                alias = "greeter"
-                source = "contracts/greeter.ko"
-                artifact = "artifacts/greeter.to"
-            "#,
+            include_str!("contracts/fixtures/dev_build_manifest_emits_interface_source_map_and_budget_sidecars_02.toml"),
         )
         .expect("write manifest");
 
@@ -4361,25 +4285,18 @@ mod tests {
         fs::create_dir_all(&contracts_dir).expect("create contracts dir");
         fs::write(
             contracts_dir.join("greeter.ko"),
-            r#"
-                seiyaku Greeter {
-                    view fn status(int unused) -> int { return 7; }
-                }
-            "#,
+            include_str!(
+                "contracts/fixtures/dev_lint_report_preserves_canonical_diagnostic_records_01.ko"
+            ),
         )
         .expect("write contract");
 
         let manifest_path = dir.path().join("iroha.contracts.toml");
         fs::write(
             &manifest_path,
-            r#"
-                bundle_name = "demo"
-
-                [[contracts]]
-                name = "demo.greeter"
-                alias = "greeter::universal"
-                source = "contracts/greeter.ko"
-            "#,
+            include_str!(
+                "contracts/fixtures/dev_lint_report_preserves_canonical_diagnostic_records_02.toml"
+            ),
         )
         .expect("write manifest");
 
@@ -4484,31 +4401,13 @@ mod tests {
         let project_path = dir.path().join("kotodama.project.json");
         fs::write(
             &project_path,
-            r#"{
-                "version": 1,
-                "root": "contracts/app.ko",
-                "imports": [{"alias": "Math", "package": "example/math@1.0.0"}],
-                "packages": [{
-                    "identity": "example/math@1.0.0",
-                    "modules": ["modules/math.ko"],
-                    "exports": ["value"],
-                    "imports": []
-                }]
-            }"#,
+            include_str!("contracts/fixtures/dev_build_and_lint_share_the_explicit_locked_kotodama_project_01.json"),
         )
         .expect("write locked project");
         let manifest_path = dir.path().join("iroha.contracts.toml");
         fs::write(
             &manifest_path,
-            r#"
-                bundle_name = "demo"
-
-                [[contracts]]
-                name = "demo.app"
-                alias = "app::universal"
-                kotodama_project = "kotodama.project.json"
-                artifact = "artifacts/app.to"
-            "#,
+            include_str!("contracts/fixtures/dev_build_and_lint_share_the_explicit_locked_kotodama_project_02.toml"),
         )
         .expect("write developer manifest");
 
@@ -4553,17 +4452,9 @@ mod tests {
 
     #[test]
     fn contract_manifest_rejects_unknown_contract_graph_fields() {
-        let value = toml::from_str::<toml::Value>(
-            r#"
-                bundle_name = "demo"
-
-                [[contracts]]
-                name = "demo.app"
-                alias = "app::universal"
-                source = "app.ko"
-                wildcard_imports = true
-            "#,
-        )
+        let value = toml::from_str::<toml::Value>(include_str!(
+            "contracts/fixtures/contract_manifest_rejects_unknown_contract_graph_fields_01.toml"
+        ))
         .expect("parse manifest fixture");
         let error = parse_contract_app_manifest(value)
             .expect_err("unknown graph authority must fail closed");
@@ -4751,37 +4642,14 @@ mod tests {
 
         fs::write(
             contracts_dir.join("greeter.ko"),
-            r#"
-                seiyaku Greeter {
-                    view fn status(int value) -> int { return value; }
-                }
-            "#,
+            include_str!("contracts/fixtures/prepare_dev_smoke_cases_validates_payloads_and_profile_defaults_01.ko"),
         )
         .expect("write contract");
 
         let manifest_path = dir.path().join("iroha.contracts.toml");
         fs::write(
             &manifest_path,
-            r#"
-                bundle_name = "demo"
-                default_dataspace = "universal"
-
-                [profiles.local]
-                default_gas_limit = 123456
-
-                [[contracts]]
-                name = "demo.greeter"
-                alias = "greeter"
-                source = "contracts/greeter.ko"
-                artifact = "artifacts/greeter.to"
-
-                [[smoke]]
-                id = "status"
-                contract = "demo.greeter"
-                entrypoint = "status"
-                payload = { value = "7" }
-                expected_result = "7"
-            "#,
+            include_str!("contracts/fixtures/prepare_dev_smoke_cases_validates_payloads_and_profile_defaults_02.toml"),
         )
         .expect("write manifest");
 
@@ -4813,23 +4681,9 @@ mod tests {
     #[test]
     fn contract_payload_validation_rejects_adversarial_shapes() {
         let account = fixture_account(0x11).to_string();
-        let program = compile_contract_program(
-            r#"
-            seiyaku Demo {
-                kotoage fn submit(int amount, AccountId recipient) -> int authorize("Submit") {
-                    return amount;
-                }
-
-                kotoage fn upload(AccountId owner, Name tag, bytes payload) -> int authorize("Upload") {
-                    return 1;
-                }
-
-                view fn ping() -> int {
-                    return 1;
-                }
-            }
-            "#,
-        );
+        let program = compile_contract_program(include_str!(
+            "contracts/fixtures/contract_payload_validation_rejects_adversarial_shapes_01.ko"
+        ));
         let submit = embedded_entrypoint(&program, "submit");
         let upload = embedded_entrypoint(&program, "upload");
         let ping = embedded_entrypoint(&program, "ping");
@@ -4925,36 +4779,16 @@ mod tests {
 
         fs::write(
             contracts_dir.join("greeter.ko"),
-            r#"
-                seiyaku Greeter {
-                    view fn status(int value) -> int { return value; }
-                }
-            "#,
+            include_str!(
+                "contracts/fixtures/prepare_dev_smoke_cases_rejects_adversarial_payload_drift_01.ko"
+            ),
         )
         .expect("write contract");
 
         let manifest_path = dir.path().join("iroha.contracts.toml");
         fs::write(
             &manifest_path,
-            r#"
-                bundle_name = "demo"
-                default_dataspace = "universal"
-
-                [profiles.local]
-                default_gas_limit = 123456
-
-                [[contracts]]
-                name = "demo.greeter"
-                alias = "greeter"
-                source = "contracts/greeter.ko"
-                artifact = "artifacts/greeter.to"
-
-                [[smoke]]
-                id = "status_with_extra_field"
-                contract = "demo.greeter"
-                entrypoint = "status"
-                payload = { value = "7", unexpected = 9 }
-            "#,
+            include_str!("contracts/fixtures/prepare_dev_smoke_cases_rejects_adversarial_payload_drift_02.toml"),
         )
         .expect("write manifest");
 
@@ -4982,33 +4816,14 @@ mod tests {
 
         fs::write(
             contracts_dir.join("greeter.ko"),
-            r#"
-                seiyaku Greeter {
-                    view fn status(int value) -> int { return value; }
-                }
-            "#,
+            include_str!("contracts/fixtures/prepare_dev_smoke_cases_rejects_non_object_parameter_payloads_01.ko"),
         )
         .expect("write contract");
 
         let manifest_path = dir.path().join("iroha.contracts.toml");
         fs::write(
             &manifest_path,
-            r#"
-                bundle_name = "demo"
-                default_dataspace = "universal"
-
-                [[contracts]]
-                name = "demo.greeter"
-                alias = "greeter"
-                source = "contracts/greeter.ko"
-                artifact = "artifacts/greeter.to"
-
-                [[smoke]]
-                id = "array_payload"
-                contract = "demo.greeter"
-                entrypoint = "status"
-                payload = [7]
-            "#,
+            include_str!("contracts/fixtures/prepare_dev_smoke_cases_rejects_non_object_parameter_payloads_02.toml"),
         )
         .expect("write manifest");
 
@@ -5034,36 +4849,14 @@ mod tests {
 
         fs::write(
             contracts_dir.join("greeter.ko"),
-            r#"
-                seiyaku Greeter {
-                    view fn status(int value) -> int { return value; }
-                }
-            "#,
+            include_str!("contracts/fixtures/prepare_dev_smoke_cases_rejects_unknown_entrypoints_and_modes_01.ko"),
         )
         .expect("write contract");
 
         let manifest_path = dir.path().join("iroha.contracts.toml");
         fs::write(
             &manifest_path,
-            r#"
-                bundle_name = "demo"
-                default_dataspace = "universal"
-
-                [profiles.local]
-                default_gas_limit = 123456
-
-                [[contracts]]
-                name = "demo.greeter"
-                alias = "greeter"
-                source = "contracts/greeter.ko"
-                artifact = "artifacts/greeter.to"
-
-                [[smoke]]
-                id = "missing_entrypoint"
-                contract = "demo.greeter"
-                entrypoint = "missing"
-                payload = {}
-            "#,
+            include_str!("contracts/fixtures/prepare_dev_smoke_cases_rejects_unknown_entrypoints_and_modes_02.toml"),
         )
         .expect("write manifest");
 
@@ -5082,26 +4875,7 @@ mod tests {
 
         fs::write(
             &manifest_path,
-            r#"
-                bundle_name = "demo"
-                default_dataspace = "universal"
-
-                [profiles.local]
-                default_gas_limit = 123456
-
-                [[contracts]]
-                name = "demo.greeter"
-                alias = "greeter"
-                source = "contracts/greeter.ko"
-                artifact = "artifacts/greeter.to"
-
-                [[smoke]]
-                id = "bad_mode"
-                contract = "demo.greeter"
-                mode = "stream"
-                entrypoint = "status"
-                payload = { value = "7" }
-            "#,
+            include_str!("contracts/fixtures/prepare_dev_smoke_cases_rejects_unknown_entrypoints_and_modes_03.toml"),
         )
         .expect("rewrite manifest");
         let err = prepare_dev_smoke_cases(&manifest_path, "local")
@@ -5119,22 +4893,9 @@ mod tests {
         let manifest_path = dir.path().join("iroha.contracts.toml");
         fs::write(
             &manifest_path,
-            r#"
-                bundle_name = "demo"
-                default_dataspace = "universal"
-
-                [[contracts]]
-                name = "demo.greeter"
-                alias = "greeter"
-                source = "contracts/greeter.ko"
-                artifact = "artifacts/greeter.to"
-
-                [[smoke]]
-                id = "unknown_contract"
-                contract = "demo.missing"
-                entrypoint = "status"
-                payload = {}
-            "#,
+            include_str!(
+                "contracts/fixtures/prepare_dev_smoke_cases_rejects_unknown_contracts_01.toml"
+            ),
         )
         .expect("write manifest");
 
@@ -5157,29 +4918,14 @@ mod tests {
 
         fs::write(
             contracts_dir.join("greeter.ko"),
-            r#"
-                seiyaku Greeter {
-                    state int Counter;
-                    hajimari(int value) { Counter = value; }
-                    view fn status() -> int { return Counter; }
-                }
-            "#,
+            include_str!("contracts/fixtures/dev_build_manifest_locked_rejects_missing_and_stale_generated_outputs_01.ko"),
         )
         .expect("write contract");
 
         let manifest_path = dir.path().join("iroha.contracts.toml");
         fs::write(
             &manifest_path,
-            r#"
-                bundle_name = "demo"
-                default_dataspace = "universal"
-
-                [[contracts]]
-                name = "demo.greeter"
-                alias = "greeter"
-                source = "contracts/greeter.ko"
-                artifact = "artifacts/greeter.to"
-            "#,
+            include_str!("contracts/fixtures/dev_build_manifest_locked_rejects_missing_and_stale_generated_outputs_02.toml"),
         )
         .expect("write manifest");
 
@@ -5388,13 +5134,9 @@ mod tests {
         let mut ctx = TestContext::new(authority);
         let dir = tempfile::tempdir().expect("tempdir");
         let source_path = dir.path().join("debug_view_with_path.ko");
-        let source = r#"
-            seiyaku Demo {
-                view fn inspect() -> int {
-                    return 7;
-                }
-            }
-        "#;
+        let source = include_str!(
+            "contracts/fixtures/debug_view_uses_hash_bound_source_map_for_snippets_01.ko"
+        );
         std::fs::write(&source_path, source).expect("write source");
         let (program, source_map) =
             compile_contract_program_with_source_map(source, &source_path.display().to_string());
@@ -5463,13 +5205,9 @@ mod tests {
     fn debug_source_map_rejects_mismatched_artifact_hash() {
         let dir = tempfile::tempdir().expect("tempdir");
         let source_path = dir.path().join("debug_view_mismatch.ko");
-        let source = r#"
-            seiyaku Demo {
-                view fn inspect() -> int {
-                    return 7;
-                }
-            }
-        "#;
+        let source = include_str!(
+            "contracts/fixtures/debug_source_map_rejects_mismatched_artifact_hash_01.ko"
+        );
         let (program, source_map) =
             compile_contract_program_with_source_map(source, &source_path.display().to_string());
         let mut source_map: norito::json::Value =
@@ -5544,23 +5282,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let embedded_path = dir.path().join("embedded.ko");
         let override_path = dir.path().join("override.ko");
-        let source = r#"
-            seiyaku Demo {
-                view fn inspect() -> int {
-                    return 7;
-                }
-            }
-        "#;
+        let source = include_str!(
+            "contracts/fixtures/debug_view_source_file_override_beats_sidecar_path_01.ko"
+        );
         std::fs::write(&embedded_path, source).expect("write embedded source");
         std::fs::write(
             &override_path,
-            r#"
-                seiyaku Demo {
-                    view fn inspect() -> int {
-                        return 99;
-                    }
-                }
-            "#,
+            include_str!(
+                "contracts/fixtures/debug_view_source_file_override_beats_sidecar_path_02.ko"
+            ),
         )
         .expect("write override source");
         let (program, source_map) =
@@ -5610,18 +5340,9 @@ mod tests {
     fn debug_call_executes_public_entrypoint_and_reports_side_effects() {
         let authority = fixture_account(0x31);
         let mut ctx = TestContext::new(authority);
-        let source = r#"
-            seiyaku Demo {
-                state int counter;
-                hajimari() { counter = 0; }
-
-                kotoage fn bump() -> int authorize("Admin") {
-                    counter = counter + 1;
-                    ledger::domain::register(DomainId::parse("debugcall.universal"));
-                    return counter;
-                }
-            }
-        "#;
+        let source = include_str!(
+            "contracts/fixtures/debug_call_executes_public_entrypoint_and_reports_side_effects_01.ko"
+        );
         let program = compile_contract_program(&source);
         let code_b64 = base64::engine::general_purpose::STANDARD.encode(&program);
         let durable_state_json = format!(
@@ -5733,17 +5454,9 @@ mod tests {
         let authority_key_pair = fixture_key_pair(0x33);
         let authority = AccountId::new(authority_key_pair.public_key().clone());
         let mut ctx = TestContext::new(authority.clone());
-        let source = r#"
-            seiyaku Demo {
-                state StateMap<int, int> Counters;
-
-                kotoage fn bump(int amount) -> int authorize("Admin") {
-                    ledger::domain::register(DomainId::parse("debugparity.universal"));
-                    Counters[0] = amount;
-                    return Counters.get(0).unwrap_or(0);
-                }
-            }
-        "#;
+        let source = include_str!(
+            "contracts/fixtures/debug_call_matches_overlay_for_public_by_call_execution_01.ko"
+        );
         let program = compile_contract_program(source);
         let code_b64 = base64::engine::general_purpose::STANDARD.encode(&program);
         let payload_json = r#"{"amount":"7"}"#.to_owned();

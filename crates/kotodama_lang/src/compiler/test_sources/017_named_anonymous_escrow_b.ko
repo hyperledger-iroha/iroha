@@ -1,0 +1,11 @@
+
+seiyaku CompilerFixture {
+
+kotoage fn main() authorize("EscrowAdmin") {
+  let evidence = b"01";
+  ledger::escrow::anonymous::accept(Name::parse("shielded_offer"));
+  ledger::escrow::anonymous::mark_payment_sent(Name::parse("shielded_offer"));
+  ledger::escrow::anonymous::open_dispute(Name::parse("shielded_offer"), evidence);
+}
+
+}

@@ -1,0 +1,10 @@
+
+[[peers]]
+name = "alpha"
+p2p_port = 2000
+api_port = 9000
+
+[[peers]]
+name = "beta"
+p2p_port = 2001
+api_port = 9001

@@ -1475,7 +1475,7 @@ mod tests {
             },
         };
 
-        with_seeded_kaigi_state_transaction(&domain, &[], |stx| {
+        with_kaigi_state_transaction(Some(&domain), &[], |stx| {
             execute_private_transaction(&tx, stx)
                 .expect("the dedicated entrypoint is authorized by its verified proof");
 
@@ -1591,7 +1591,7 @@ mod tests {
             domain.clone(),
             Name::from_str("transparent-proof").expect("call name"),
         );
-        with_seeded_kaigi_state_transaction(&domain, &[], |stx| {
+        with_kaigi_state_transaction(Some(&domain), &[], |stx| {
             let error = CreateKaigi {
                 call: NewKaigi::with_defaults(call_id.clone(), host.clone()),
                 commitment: None,
@@ -1664,7 +1664,7 @@ mod tests {
             proof: Some(&proof),
         };
 
-        with_state_transaction(|stx| {
+        with_kaigi_state_transaction(None, &[], |stx| {
             privacy::verify_roster_join(stx, &artifacts, &expected_root).unwrap();
         });
     }
@@ -1745,50 +1745,25 @@ mod tests {
         }
     }
 
-    fn with_state_transaction<F>(mut f: F)
+    fn with_kaigi_state_transaction<F>(domain: Option<&DomainId>, accounts: &[AccountId], mut f: F)
     where
         F: FnMut(&mut StateTransaction<'_, '_>),
     {
         let kura = Kura::blank_kura_for_testing();
         let query = LiveQueryStore::start_test();
-
-        let state = State::new(World::default(), kura, query);
-
-        let header = iroha_data_model::block::BlockHeader::new(
-            NonZeroU64::new(1).expect("non-zero height"),
-            None,
-            None,
-            None,
-            0,
-            0,
-        );
-        let mut block = state.block(header);
-        {
-            let mut stx = block.transaction();
-            f(&mut stx);
-        }
-    }
-
-    fn with_seeded_kaigi_state_transaction<F>(domain: &DomainId, accounts: &[AccountId], mut f: F)
-    where
-        F: FnMut(&mut StateTransaction<'_, '_>),
-    {
-        let kura = Kura::blank_kura_for_testing();
-        let query = LiveQueryStore::start_test();
-        let seeded_domain = Domain::new(domain.clone()).build(&ALICE_ID);
-        let seeded_accounts = accounts
-            .iter()
-            .cloned()
-            .map(|account| Account::new(account).build(&ALICE_ID));
-        let state = State::new(
+        let world = if let Some(domain) = domain {
             World::with(
-                [seeded_domain],
-                seeded_accounts,
+                [Domain::new(domain.clone()).build(&ALICE_ID)],
+                accounts
+                    .iter()
+                    .cloned()
+                    .map(|account| Account::new(account).build(&ALICE_ID)),
                 std::iter::empty::<AssetDefinition>(),
-            ),
-            kura,
-            query,
-        );
+            )
+        } else {
+            World::default()
+        };
+        let state = State::new(world, kura, query);
 
         let header = iroha_data_model::block::BlockHeader::new(
             NonZeroU64::new(1).expect("non-zero height"),
@@ -1809,7 +1784,7 @@ mod tests {
     fn transparent_join_and_leave_updates_participants_only() {
         let (mut record, host, participant) = new_record(KaigiPrivacyMode::Transparent);
 
-        with_state_transaction(|stx| {
+        with_kaigi_state_transaction(None, &[], |stx| {
             let grant = process_join(
                 stx,
                 &mut record,
@@ -1862,7 +1837,7 @@ mod tests {
         let join_proof = [1u8];
         let leave_proof = [2u8];
 
-        with_state_transaction(|stx| {
+        with_kaigi_state_transaction(None, &[], |stx| {
             let join_root = record.roster_root();
             let grant = process_join(
                 stx,
@@ -1930,7 +1905,7 @@ mod tests {
         };
         let second_nullifier = sample_nullifier(0xDD);
 
-        with_state_transaction(|stx| {
+        with_kaigi_state_transaction(None, &[], |stx| {
             let first_root = record.roster_root();
             process_join(
                 stx,
@@ -1970,15 +1945,7 @@ mod tests {
         let (domain, host, _participant) = sample_ids();
         let call = KaigiId::new(domain.clone(), Name::from_str("relayed").unwrap());
 
-        with_state_transaction(|stx| {
-            Register::domain(Domain::new(domain.clone()))
-                .execute(&ALICE_ID, stx)
-                .expect("register domain");
-            Register::account(Account::new(host.clone()))
-                .execute(&ALICE_ID, stx)
-                .expect("register host account");
-            stx.world.take_external_events();
-
+        with_kaigi_state_transaction(Some(&domain), std::slice::from_ref(&host), |stx| {
             let mut template = NewKaigi::with_defaults(call.clone(), host.clone());
             template.privacy_mode = KaigiPrivacyMode::ZkRosterV1;
             template.relay_manifest = Some(sample_manifest());
@@ -2015,7 +1982,7 @@ mod tests {
         let commitment = sample_commitment();
         let nullifier = sample_nullifier(0xA1);
 
-        with_seeded_kaigi_state_transaction(&domain, std::slice::from_ref(&host), |stx| {
+        with_kaigi_state_transaction(Some(&domain), std::slice::from_ref(&host), |stx| {
             let mut template = NewKaigi::with_defaults(call.clone(), host.clone());
             template.privacy_mode = KaigiPrivacyMode::ZkRosterV1;
 
@@ -2029,15 +1996,7 @@ mod tests {
             .execute(&host, stx)
             .expect("create private kaigi");
 
-            let key = kaigi_metadata_key(&call.call_name).expect("metadata key");
-            let domain = stx.world.domain(&call.domain_id).expect("domain");
-            let record: KaigiRecord = domain
-                .metadata()
-                .get(&key)
-                .expect("record metadata")
-                .clone()
-                .try_into_any_norito()
-                .expect("deserialize metadata");
+            let record = stored_kaigi_record(stx, &call);
             assert_eq!(record.host_commitment.as_ref(), Some(&commitment));
             assert_eq!(record.status, KaigiStatus::Active);
         });
@@ -2051,7 +2010,7 @@ mod tests {
         let create_nullifier = sample_nullifier(0xA2);
         let end_nullifier = sample_nullifier(0xA3);
 
-        with_seeded_kaigi_state_transaction(&domain, &[host.clone(), participant.clone()], |stx| {
+        with_kaigi_state_transaction(Some(&domain), &[host.clone(), participant.clone()], |stx| {
             let mut template = NewKaigi::with_defaults(call.clone(), host.clone());
             template.privacy_mode = KaigiPrivacyMode::ZkRosterV1;
             CreateKaigi {
@@ -2075,15 +2034,7 @@ mod tests {
             .execute(&participant, stx)
             .expect("end private kaigi with host proof");
 
-            let key = kaigi_metadata_key(&call.call_name).expect("metadata key");
-            let domain = stx.world.domain(&call.domain_id).expect("domain");
-            let record: KaigiRecord = domain
-                .metadata()
-                .get(&key)
-                .expect("record metadata")
-                .clone()
-                .try_into_any_norito()
-                .expect("deserialize metadata");
+            let record = stored_kaigi_record(stx, &call);
             assert_eq!(record.status, KaigiStatus::Ended);
             assert_eq!(record.ended_at_ms, Some(55));
             assert!(
@@ -2100,50 +2051,12 @@ mod tests {
         let (domain, host, _participant) = sample_ids();
         let call = KaigiId::new(domain.clone(), Name::from_str("manifest-update").unwrap());
 
-        with_state_transaction(|stx| {
-            Register::domain(Domain::new(domain.clone()))
-                .execute(&ALICE_ID, stx)
-                .expect("register domain");
-            Register::account(Account::new(host.clone()))
-                .execute(&ALICE_ID, stx)
-                .expect("register host");
-            stx.world.take_external_events();
-
-            CreateKaigi {
-                call: NewKaigi::with_defaults(call.clone(), host.clone()),
-                commitment: None,
-                nullifier: None,
-                roster_root: None,
-                proof: None,
-            }
-            .execute(&host, stx)
-            .expect("create kaigi");
+        with_kaigi_state_transaction(Some(&domain), std::slice::from_ref(&host), |stx| {
+            create_default_kaigi(stx, &call, &host);
             stx.world.take_external_events();
 
             let manifest = sample_manifest();
-            for hop in &manifest.hops {
-                let relay_domain: DomainId =
-                    DomainId::try_new("relay", "universal").expect("relay domain");
-                if stx.world.domain(&relay_domain).is_err() {
-                    Register::domain(Domain::new(relay_domain.clone()))
-                        .execute(&ALICE_ID, stx)
-                        .expect("register relay domain");
-                }
-                Register::account(Account::new(hop.relay_id.clone()))
-                    .execute(&ALICE_ID, stx)
-                    .expect("register relay account");
-                add_relay_to_allowlist(stx, &relay_domain, &hop.relay_id);
-                RegisterKaigiRelay {
-                    relay: KaigiRelayRegistration {
-                        relay_id: hop.relay_id.clone(),
-                        hpke_public_key: hop.hpke_public_key.clone(),
-                        bandwidth_class: 1,
-                    },
-                }
-                .execute(&hop.relay_id, stx)
-                .expect("register relay");
-                stx.world.take_external_events();
-            }
+            register_manifest_relays(stx, &manifest, RelayRegistrationDrain::Combined);
             SetKaigiRelayManifest {
                 call_id: call.clone(),
                 relay_manifest: Some(manifest.clone()),
@@ -2157,15 +2070,7 @@ mod tests {
             assert_eq!(summary.hop_count, 3);
             assert_eq!(summary.expiry_ms, 42);
 
-            let key = kaigi_metadata_key(&call.call_name).expect("metadata key");
-            let domain = stx.world.domain(&call.domain_id).expect("domain");
-            let record: KaigiRecord = domain
-                .metadata()
-                .get(&key)
-                .expect("record metadata")
-                .clone()
-                .try_into_any_norito()
-                .expect("deserialize metadata");
+            let record = stored_kaigi_record(stx, &call);
             let stored_manifest = record.relay_manifest.expect("stored relay manifest");
             assert_eq!(stored_manifest.expiry_ms, manifest.expiry_ms);
             assert_eq!(stored_manifest.hops.len(), manifest.hops.len());
@@ -2185,27 +2090,8 @@ mod tests {
         let (domain, host, participant) = sample_ids();
         let call = KaigiId::new(domain.clone(), Name::from_str("manifest-authz").unwrap());
 
-        with_state_transaction(|stx| {
-            Register::domain(Domain::new(domain.clone()))
-                .execute(&ALICE_ID, stx)
-                .expect("register domain");
-            Register::account(Account::new(host.clone()))
-                .execute(&ALICE_ID, stx)
-                .expect("register host");
-            Register::account(Account::new(participant.clone()))
-                .execute(&ALICE_ID, stx)
-                .expect("register participant");
-            stx.world.take_external_events();
-
-            CreateKaigi {
-                call: NewKaigi::with_defaults(call.clone(), host.clone()),
-                commitment: None,
-                nullifier: None,
-                roster_root: None,
-                proof: None,
-            }
-            .execute(&host, stx)
-            .expect("create kaigi");
+        with_kaigi_state_transaction(Some(&domain), &[host.clone(), participant.clone()], |stx| {
+            create_default_kaigi(stx, &call, &host);
             stx.world.take_external_events();
 
             let err = SetKaigiRelayManifest {
@@ -2228,18 +2114,7 @@ mod tests {
         let (domain, host, _) = sample_ids();
         let (relay_id, _) = gen_account_in(domain.clone());
 
-        with_state_transaction(|stx| {
-            Register::domain(Domain::new(domain.clone()))
-                .execute(&ALICE_ID, stx)
-                .expect("register domain");
-            Register::account(Account::new(host.clone()))
-                .execute(&ALICE_ID, stx)
-                .expect("register host");
-            Register::account(Account::new(relay_id.clone()))
-                .execute(&ALICE_ID, stx)
-                .expect("register relay account");
-            stx.world.take_external_events();
-
+        with_kaigi_state_transaction(Some(&domain), &[host, relay_id.clone()], |stx| {
             let allowlist_key = kaigi_relay_allowlist_key().expect("allowlist key");
             let allowlist = KaigiRelayAllowlist::default();
             let allowlist_json = Json::try_new(allowlist).expect("serialize allowlist");
@@ -2272,106 +2147,96 @@ mod tests {
         let (relay_b, _) = gen_account_in(domain.clone());
         let (relay_c, _) = gen_account_in(domain.clone());
 
-        with_state_transaction(|stx| {
-            Register::domain(Domain::new(domain.clone()))
-                .execute(&ALICE_ID, stx)
-                .expect("register domain");
-            Register::account(Account::new(host.clone()))
-                .execute(&ALICE_ID, stx)
-                .expect("register host");
-            for relay in [&relay_a, &relay_b, &relay_c] {
-                Register::account(Account::new(relay.clone()))
-                    .execute(&ALICE_ID, stx)
-                    .expect("register relay account");
-            }
-            stx.world.take_external_events();
+        with_kaigi_state_transaction(
+            Some(&domain),
+            &[
+                host.clone(),
+                relay_a.clone(),
+                relay_b.clone(),
+                relay_c.clone(),
+            ],
+            |stx| {
+                let allowlist_key = kaigi_relay_allowlist_key().expect("allowlist key");
+                let mut allowlist = KaigiRelayAllowlist::default();
+                allowlist.allowed_relays.extend([
+                    relay_a.clone(),
+                    relay_b.clone(),
+                    relay_c.clone(),
+                ]);
+                let allowlist_json = Json::try_new(allowlist).expect("serialize allowlist");
+                stx.world
+                    .domain_mut(&domain)
+                    .expect("domain exists")
+                    .metadata_mut()
+                    .insert(allowlist_key, allowlist_json);
 
-            let allowlist_key = kaigi_relay_allowlist_key().expect("allowlist key");
-            let mut allowlist = KaigiRelayAllowlist::default();
-            allowlist
-                .allowed_relays
-                .extend([relay_a.clone(), relay_b.clone(), relay_c.clone()]);
-            let allowlist_json = Json::try_new(allowlist).expect("serialize allowlist");
-            stx.world
-                .domain_mut(&domain)
-                .expect("domain exists")
-                .metadata_mut()
-                .insert(allowlist_key, allowlist_json);
-
-            let registrations = [
-                (relay_a.clone(), vec![1, 2, 3]),
-                (relay_b.clone(), vec![4, 5, 6]),
-                (relay_c.clone(), vec![7, 8, 9]),
-            ];
-            for (relay, hpke_key) in &registrations {
-                RegisterKaigiRelay {
-                    relay: KaigiRelayRegistration {
-                        relay_id: relay.clone(),
-                        hpke_public_key: hpke_key.clone(),
-                        bandwidth_class: 1,
-                    },
+                let registrations = [
+                    (relay_a.clone(), vec![1, 2, 3]),
+                    (relay_b.clone(), vec![4, 5, 6]),
+                    (relay_c.clone(), vec![7, 8, 9]),
+                ];
+                for (relay, hpke_key) in &registrations {
+                    RegisterKaigiRelay {
+                        relay: KaigiRelayRegistration {
+                            relay_id: relay.clone(),
+                            hpke_public_key: hpke_key.clone(),
+                            bandwidth_class: 1,
+                        },
+                    }
+                    .execute(relay, stx)
+                    .expect("register relay");
                 }
-                .execute(relay, stx)
-                .expect("register relay");
-            }
-            stx.world.take_external_events();
+                stx.world.take_external_events();
 
-            let call = KaigiId::new(
-                domain.clone(),
-                Name::from_str("relay-outage").expect("call name"),
-            );
-            CreateKaigi {
-                call: NewKaigi::with_defaults(call.clone(), host.clone()),
-                commitment: None,
-                nullifier: None,
-                roster_root: None,
-                proof: None,
-            }
-            .execute(&host, stx)
-            .expect("create kaigi");
-            stx.world.take_external_events();
+                let call = KaigiId::new(
+                    domain.clone(),
+                    Name::from_str("relay-outage").expect("call name"),
+                );
+                create_default_kaigi(stx, &call, &host);
+                stx.world.take_external_events();
 
-            let feedback = KaigiRelayFeedback {
-                relay_id: relay_a.clone(),
-                call: call.clone(),
-                reported_by: host.clone(),
-                status: KaigiRelayHealthStatus::Unavailable,
-                reported_at_ms: 7,
-                notes: Some("offline".to_owned()),
-            };
-            store_relay_feedback(stx, &feedback).expect("store feedback");
-            stx.world.take_external_events();
+                let feedback = KaigiRelayFeedback {
+                    relay_id: relay_a.clone(),
+                    call: call.clone(),
+                    reported_by: host.clone(),
+                    status: KaigiRelayHealthStatus::Unavailable,
+                    reported_at_ms: 7,
+                    notes: Some("offline".to_owned()),
+                };
+                store_relay_feedback(stx, &feedback).expect("store feedback");
+                stx.world.take_external_events();
 
-            let manifest = KaigiRelayManifest {
-                hops: vec![
-                    KaigiRelayHop {
-                        relay_id: relay_a.clone(),
-                        hpke_public_key: vec![1, 2, 3],
-                        weight: 1,
-                    },
-                    KaigiRelayHop {
-                        relay_id: relay_b.clone(),
-                        hpke_public_key: vec![4, 5, 6],
-                        weight: 1,
-                    },
-                    KaigiRelayHop {
-                        relay_id: relay_c.clone(),
-                        hpke_public_key: vec![7, 8, 9],
-                        weight: 1,
-                    },
-                ],
-                expiry_ms: 100,
-            };
-            let result = SetKaigiRelayManifest {
-                call_id: call,
-                relay_manifest: Some(manifest),
-            }
-            .execute(&host, stx);
-            assert!(
-                matches!(result, Err(Error::InvalidParameter(_))),
-                "manifest updates must reject relays flagged as unavailable"
-            );
-        });
+                let manifest = KaigiRelayManifest {
+                    hops: vec![
+                        KaigiRelayHop {
+                            relay_id: relay_a.clone(),
+                            hpke_public_key: vec![1, 2, 3],
+                            weight: 1,
+                        },
+                        KaigiRelayHop {
+                            relay_id: relay_b.clone(),
+                            hpke_public_key: vec![4, 5, 6],
+                            weight: 1,
+                        },
+                        KaigiRelayHop {
+                            relay_id: relay_c.clone(),
+                            hpke_public_key: vec![7, 8, 9],
+                            weight: 1,
+                        },
+                    ],
+                    expiry_ms: 100,
+                };
+                let result = SetKaigiRelayManifest {
+                    call_id: call,
+                    relay_manifest: Some(manifest),
+                }
+                .execute(&host, stx);
+                assert!(
+                    matches!(result, Err(Error::InvalidParameter(_))),
+                    "manifest updates must reject relays flagged as unavailable"
+                );
+            },
+        );
     }
 
     #[test]
@@ -2379,15 +2244,7 @@ mod tests {
         let (domain, host, _participant) = sample_ids();
         let call = KaigiId::new(domain.clone(), Name::from_str("manifest-clear").unwrap());
 
-        with_state_transaction(|stx| {
-            Register::domain(Domain::new(domain.clone()))
-                .execute(&ALICE_ID, stx)
-                .expect("register domain");
-            Register::account(Account::new(host.clone()))
-                .execute(&ALICE_ID, stx)
-                .expect("register host");
-            stx.world.take_external_events();
-
+        with_kaigi_state_transaction(Some(&domain), std::slice::from_ref(&host), |stx| {
             let mut template = NewKaigi::with_defaults(call.clone(), host.clone());
             template.relay_manifest = Some(sample_manifest());
             CreateKaigi {
@@ -2414,15 +2271,7 @@ mod tests {
             assert_eq!(summary.hop_count, 0);
             assert_eq!(summary.expiry_ms, 0);
 
-            let key = kaigi_metadata_key(&call.call_name).expect("metadata key");
-            let domain = stx.world.domain(&call.domain_id).expect("domain");
-            let record: KaigiRecord = domain
-                .metadata()
-                .get(&key)
-                .expect("record metadata")
-                .clone()
-                .try_into_any_norito()
-                .expect("deserialize metadata");
+            let record = stored_kaigi_record(stx, &call);
             assert!(record.relay_manifest.is_none());
         });
     }
@@ -2437,15 +2286,8 @@ mod tests {
             bandwidth_class: 5,
         };
 
-        with_state_transaction(|stx| {
-            Register::domain(Domain::new(domain_id.clone()))
-                .execute(&ALICE_ID, stx)
-                .expect("register domain");
-            Register::account(Account::new(relay_id.clone()))
-                .execute(&ALICE_ID, stx)
-                .expect("register relay account");
+        with_kaigi_state_transaction(Some(&domain_id), std::slice::from_ref(&relay_id), |stx| {
             add_relay_to_allowlist(stx, &domain_id, &relay_id);
-            stx.world.take_external_events();
 
             RegisterKaigiRelay {
                 relay: registration.clone(),
@@ -2483,7 +2325,7 @@ mod tests {
         let (domain, host, _participant) = sample_ids();
         let call = KaigiId::new(domain.clone(), Name::from_str("manifest-validate").unwrap());
 
-        with_state_transaction(|stx| {
+        with_kaigi_state_transaction(None, &[], |stx| {
             Register::domain(Domain::new(domain.clone()))
                 .execute(&ALICE_ID, stx)
                 .expect("register host domain");
@@ -2492,15 +2334,7 @@ mod tests {
                 .expect("register host account");
             stx.world.take_external_events();
 
-            CreateKaigi {
-                call: NewKaigi::with_defaults(call.clone(), host.clone()),
-                commitment: None,
-                nullifier: None,
-                roster_root: None,
-                proof: None,
-            }
-            .execute(&host, stx)
-            .expect("create kaigi");
+            create_default_kaigi(stx, &call, &host);
             stx.world.take_external_events();
 
             let manifest = sample_manifest();
@@ -2526,31 +2360,7 @@ mod tests {
                 other => panic!("unexpected error variant {other:?}"),
             }
 
-            for hop in &manifest.hops {
-                let relay_domain: DomainId =
-                    DomainId::try_new("relay", "universal").expect("relay domain");
-                if stx.world.domain(&relay_domain).is_err() {
-                    Register::domain(Domain::new(relay_domain.clone()))
-                        .execute(&ALICE_ID, stx)
-                        .expect("register relay domain");
-                }
-                Register::account(Account::new(hop.relay_id.clone()))
-                    .execute(&ALICE_ID, stx)
-                    .expect("register relay account");
-                stx.world.take_external_events();
-                add_relay_to_allowlist(stx, &relay_domain, &hop.relay_id);
-
-                RegisterKaigiRelay {
-                    relay: KaigiRelayRegistration {
-                        relay_id: hop.relay_id.clone(),
-                        hpke_public_key: hop.hpke_public_key.clone(),
-                        bandwidth_class: 1,
-                    },
-                }
-                .execute(&hop.relay_id, stx)
-                .expect("register relay");
-                stx.world.take_external_events();
-            }
+            register_manifest_relays(stx, &manifest, RelayRegistrationDrain::AccountFirst);
 
             SetKaigiRelayManifest {
                 call_id: call.clone(),
@@ -2574,15 +2384,7 @@ mod tests {
         let (mut record, host, participant) = new_record(KaigiPrivacyMode::Transparent);
 
         let domain = record.id.domain_id.clone();
-        with_state_transaction(|stx| {
-            Register::domain(Domain::new(domain.clone()))
-                .execute(&ALICE_ID, stx)
-                .expect("register domain");
-            Register::account(Account::new(host.clone()))
-                .execute(&ALICE_ID, stx)
-                .expect("register host account");
-            stx.world.take_external_events();
-
+        with_kaigi_state_transaction(Some(&domain), std::slice::from_ref(&host), |stx| {
             create_call(stx, &record, &host);
             stx.world.take_external_events();
 
@@ -2611,7 +2413,7 @@ mod tests {
         let commitment = sample_commitment();
         let join_nullifier = sample_nullifier(0xCC);
 
-        with_state_transaction(|stx| {
+        with_kaigi_state_transaction(None, &[], |stx| {
             stx.world.take_external_events();
             let join_root = record.roster_root();
             process_join(
@@ -2639,7 +2441,7 @@ mod tests {
         let call_id = record.id.clone();
 
         let domain = call_id.domain_id.clone();
-        with_state_transaction(|stx| {
+        with_kaigi_state_transaction(None, &[], |stx| {
             Register::domain(Domain::new(domain.clone()))
                 .execute(&ALICE_ID, stx)
                 .expect("register domain");
@@ -2651,15 +2453,7 @@ mod tests {
                 .expect("register participant");
             stx.world.take_external_events();
 
-            CreateKaigi {
-                call: NewKaigi::with_defaults(call_id.clone(), host.clone()),
-                commitment: None,
-                nullifier: None,
-                roster_root: None,
-                proof: None,
-            }
-            .execute(&host, stx)
-            .expect("create kaigi");
+            create_default_kaigi(stx, &call_id, &host);
 
             JoinKaigi {
                 call_id: call_id.clone(),
@@ -2698,15 +2492,7 @@ mod tests {
         let (record, host, _participant) = new_record(KaigiPrivacyMode::Transparent);
 
         let domain = record.id.domain_id.clone();
-        with_state_transaction(|stx| {
-            Register::domain(Domain::new(domain.clone()))
-                .execute(&ALICE_ID, stx)
-                .expect("register domain");
-            Register::account(Account::new(host.clone()))
-                .execute(&ALICE_ID, stx)
-                .expect("register host");
-            stx.world.take_external_events();
-
+        with_kaigi_state_transaction(Some(&domain), std::slice::from_ref(&host), |stx| {
             create_call(stx, &record, &host);
             stx.world.take_external_events();
 
@@ -2753,9 +2539,65 @@ mod tests {
         domain.metadata_mut().insert(key, value);
     }
 
+    #[derive(Clone, Copy)]
+    enum RelayRegistrationDrain {
+        Combined,
+        AccountFirst,
+    }
+
+    fn register_manifest_relays(
+        stx: &mut StateTransaction<'_, '_>,
+        manifest: &KaigiRelayManifest,
+        drain: RelayRegistrationDrain,
+    ) {
+        for hop in &manifest.hops {
+            let relay_domain: DomainId =
+                DomainId::try_new("relay", "universal").expect("relay domain");
+            if stx.world.domain(&relay_domain).is_err() {
+                Register::domain(Domain::new(relay_domain.clone()))
+                    .execute(&ALICE_ID, stx)
+                    .expect("register relay domain");
+            }
+            Register::account(Account::new(hop.relay_id.clone()))
+                .execute(&ALICE_ID, stx)
+                .expect("register relay account");
+            if matches!(drain, RelayRegistrationDrain::AccountFirst) {
+                stx.world.take_external_events();
+            }
+            add_relay_to_allowlist(stx, &relay_domain, &hop.relay_id);
+            RegisterKaigiRelay {
+                relay: KaigiRelayRegistration {
+                    relay_id: hop.relay_id.clone(),
+                    hpke_public_key: hop.hpke_public_key.clone(),
+                    bandwidth_class: 1,
+                },
+            }
+            .execute(&hop.relay_id, stx)
+            .expect("register relay");
+            stx.world.take_external_events();
+        }
+    }
+
+    fn stored_kaigi_record(stx: &StateTransaction<'_, '_>, call: &KaigiId) -> KaigiRecord {
+        let key = kaigi_metadata_key(&call.call_name).expect("metadata key");
+        stx.world
+            .domain(&call.domain_id)
+            .expect("domain")
+            .metadata()
+            .get(&key)
+            .expect("record metadata")
+            .clone()
+            .try_into_any_norito()
+            .expect("deserialize metadata")
+    }
+
     fn create_call(stx: &mut StateTransaction<'_, '_>, record: &KaigiRecord, host: &AccountId) {
+        create_default_kaigi(stx, &record.id, host);
+    }
+
+    fn create_default_kaigi(stx: &mut StateTransaction<'_, '_>, call: &KaigiId, host: &AccountId) {
         CreateKaigi {
-            call: NewKaigi::with_defaults(record.id.clone(), host.clone()),
+            call: NewKaigi::with_defaults(call.clone(), host.clone()),
             commitment: None,
             nullifier: None,
             roster_root: None,

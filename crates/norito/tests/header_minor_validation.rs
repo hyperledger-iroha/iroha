@@ -3,7 +3,7 @@
 use crc64fast::Digest;
 use norito::{
     core::{Compression, Error, NoritoSerialize, VERSION_MAJOR, VERSION_MINOR, header_flags},
-    decode_from_bytes,
+    decode_from_bytes, from_bytes,
 };
 
 #[derive(NoritoSerialize)]
@@ -30,9 +30,10 @@ fn frame_payload<T: NoritoSerialize>(minor: u8, flags: u8, payload: &[u8]) -> Ve
 
 #[test]
 fn header_minor_mismatch_is_rejected() {
-    let minor = VERSION_MINOR.wrapping_add(1);
-    let bytes = frame_payload::<()>(minor, 0, &[]);
-    let err = decode_from_bytes::<()>(&bytes).expect_err("minor mismatch must be rejected");
+    let minor = header_flags::PACKED_SEQ | header_flags::PACKED_STRUCT;
+    let mut bytes = norito::to_bytes(&vec![1u32, 2, 3]).expect("serialize test payload");
+    bytes[5] = minor;
+    let err = from_bytes::<Vec<u32>>(&bytes).expect_err("minor mismatch must be rejected");
     assert!(matches!(
         err,
         Error::UnsupportedMinorVersion { found, .. } if found == minor

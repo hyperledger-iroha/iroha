@@ -1,7 +1,7 @@
 #![cfg(feature = "ivm_zk_tests")]
-use ivm::{IVM, encoding, halo2::VMExecutionCircuit, instruction, kotodama::wide as kwide};
-mod common;
+use crate::common;
 use common::assemble_zk;
+use ivm::{IVM, encoding, halo2::VMExecutionCircuit, instruction, kotodama::wide as kwide};
 
 #[test]
 fn vm_execution_circuit_pass() {

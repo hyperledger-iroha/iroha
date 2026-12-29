@@ -1,0 +1,23 @@
+
+[supervisor]
+data_root = "./data"
+build_binaries = true
+readiness_smoke = false
+profile = "four-peer-bft"
+chain_id = "dev-chain"
+genesis_profile = "iroha3-dev"
+vrf_seed_hex = "abcd"
+
+[supervisor.restart]
+mode = "on_failure"
+max_restarts = 5
+backoff_ms = 2500
+
+[ports]
+torii_start = 12000
+p2p_start = 13000
+
+[binaries]
+irohad = "./bin/irohad"
+kagami = "/opt/iroha/bin/kagami"
+iroha_cli = "./tools/iroha_cli"

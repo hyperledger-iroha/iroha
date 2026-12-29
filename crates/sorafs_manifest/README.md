@@ -34,6 +34,24 @@ let bytes = manifest.encode().expect("serialize manifest");
 let digest = manifest.digest().expect("hash manifest");
 ```
 
+## Feature boundaries
+
+Default builds preserve the complete historical API. Focused consumers can
+disable default features and opt into only the required capability:
+
+- `pqc` enables post-quantum hybrid-envelope support.
+- `pop-halo2` enables PoP proof generation, verification, and deterministic
+  Halo2 key material. PoP wire types, bounded validation, and Pasta commitment
+  helpers remain available without it.
+- `reference-api` enables the reference-validator schemas and entry points.
+- `reference-ffi` enables the C ABI and also enables `reference-api`.
+- `gateway-fixtures` exposes checked-in gateway conformance metadata.
+
+For example, a wire-only consumer can use
+`default-features = false`, while a PoP runtime can add
+`features = ["pqc", "pop-halo2"]` without compiling the reference or fixture
+surfaces.
+
 ### CLI helper
 
 The `sorafs_manifest_builder` binary emits chunk metadata and a manifest for

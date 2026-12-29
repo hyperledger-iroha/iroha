@@ -2,6 +2,12 @@
 
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 
+#[path = "../common.rs"]
+mod common;
+#[cfg(feature = "cuda")]
+#[path = "../sha256_test_common.rs"]
+mod sha256_test_common;
+
 #[path = "../dynamic_memory.rs"]
 mod dynamic_memory;
 #[path = "../ecadd_circuit.rs"]

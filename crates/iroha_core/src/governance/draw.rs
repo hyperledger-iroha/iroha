@@ -361,11 +361,55 @@ mod tests {
 
     use super::*;
 
+    const ALL_BODIES: [ParliamentBody; 7] = [
+        ParliamentBody::RulesCommittee,
+        ParliamentBody::AgendaCouncil,
+        ParliamentBody::InterestPanel,
+        ParliamentBody::ReviewPanel,
+        ParliamentBody::PolicyJury,
+        ParliamentBody::OversightCommittee,
+        ParliamentBody::FmaCommittee,
+    ];
+
     fn mk_account(seed: u8) -> AccountId {
         let keypair = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
             .expect("derive governance draw fixture account key");
         let (public_key, _) = keypair.into_parts();
         AccountId::new(public_key)
+    }
+
+    fn four_accounts() -> [AccountId; 4] {
+        [mk_account(1), mk_account(2), mk_account(3), mk_account(4)]
+    }
+
+    fn five_accounts() -> [AccountId; 5] {
+        [
+            mk_account(1),
+            mk_account(2),
+            mk_account(3),
+            mk_account(4),
+            mk_account(5),
+        ]
+    }
+
+    fn uniform_body_config(committee_size: usize) -> Governance {
+        Governance {
+            rules_committee_size: committee_size,
+            agenda_council_size: committee_size,
+            interest_panel_size: committee_size,
+            review_panel_size: committee_size,
+            policy_jury_size: committee_size,
+            oversight_committee_size: committee_size,
+            fma_committee_size: committee_size,
+            parliament_alternate_size: Some(2),
+            ..Governance::default()
+        }
+    }
+
+    fn roster_entry_counts(members: &[AccountId], alternates: &[AccountId]) -> (usize, usize) {
+        let combined: Vec<_> = members.iter().chain(alternates.iter()).collect();
+        let unique: BTreeSet<_> = combined.iter().copied().collect();
+        (combined.len(), unique.len())
     }
 
     #[test]
@@ -407,7 +451,7 @@ mod tests {
         let chain_id: ChainId = "citizen-demo".into();
         let beacon = [7u8; 32];
         let epoch = 9u64;
-        let accounts = [mk_account(1), mk_account(2), mk_account(3), mk_account(4)];
+        let accounts = four_accounts();
         let floor_bonds = [
             (&accounts[0], 150u128),
             (&accounts[1], 150u128),
@@ -433,7 +477,7 @@ mod tests {
         let chain_id: ChainId = "citizen-demo".into();
         let beacon = [9u8; 32];
         let epoch = 12u64;
-        let accounts = [mk_account(1), mk_account(2), mk_account(3), mk_account(4)];
+        let accounts = four_accounts();
         let baseline = [
             (&accounts[0], 100u128),
             (&accounts[1], 100u128),
@@ -454,15 +498,9 @@ mod tests {
 
         assert_eq!(baseline_draw.members, duplicated_draw.members);
         assert_eq!(baseline_draw.alternates, duplicated_draw.alternates);
-        let combined: Vec<_> = duplicated_draw
-            .members
-            .iter()
-            .chain(duplicated_draw.alternates.iter())
-            .collect();
-        let unique: BTreeSet<_> = combined.iter().copied().collect();
+        let counts = roster_entry_counts(&duplicated_draw.members, &duplicated_draw.alternates);
         assert_eq!(
-            combined.len(),
-            unique.len(),
+            counts.0, counts.1,
             "duplicate citizen entries must not create duplicate seats"
         );
     }
@@ -472,24 +510,8 @@ mod tests {
         let chain_id: ChainId = "body-demo".into();
         let beacon = [0xA5; 32];
         let epoch = 14u64;
-        let accounts = [
-            mk_account(1),
-            mk_account(2),
-            mk_account(3),
-            mk_account(4),
-            mk_account(5),
-        ];
-        let cfg = Governance {
-            rules_committee_size: 2,
-            agenda_council_size: 2,
-            interest_panel_size: 2,
-            review_panel_size: 2,
-            policy_jury_size: 2,
-            oversight_committee_size: 2,
-            fma_committee_size: 2,
-            parliament_alternate_size: Some(2),
-            ..Governance::default()
-        };
+        let accounts = five_accounts();
+        let cfg = uniform_body_config(2);
         let baseline = accounts.iter().map(|account| (account, 100u128));
         let inflated = [
             (&accounts[0], 100u128),
@@ -518,15 +540,7 @@ mod tests {
             CouncilDerivationKind::Manual,
         );
 
-        for body in [
-            ParliamentBody::RulesCommittee,
-            ParliamentBody::AgendaCouncil,
-            ParliamentBody::InterestPanel,
-            ParliamentBody::ReviewPanel,
-            ParliamentBody::PolicyJury,
-            ParliamentBody::OversightCommittee,
-            ParliamentBody::FmaCommittee,
-        ] {
+        for body in ALL_BODIES {
             let baseline = baseline_bodies.rosters.get(&body).expect("baseline roster");
             let inflated = inflated_bodies.rosters.get(&body).expect("inflated roster");
             assert_eq!(baseline.members, inflated.members, "{body:?} members");
@@ -535,15 +549,9 @@ mod tests {
                 "{body:?} alternates"
             );
             assert_eq!(inflated.candidate_count, 5);
-            let combined: Vec<_> = inflated
-                .members
-                .iter()
-                .chain(inflated.alternates.iter())
-                .collect();
-            let unique: BTreeSet<_> = combined.iter().copied().collect();
+            let counts = roster_entry_counts(&inflated.members, &inflated.alternates);
             assert_eq!(
-                combined.len(),
-                unique.len(),
+                counts.0, counts.1,
                 "{body:?} duplicate bonded candidates must not create duplicate seats"
             );
         }
@@ -577,15 +585,7 @@ mod tests {
             CouncilDerivationKind::Sortition,
         );
 
-        for body in [
-            ParliamentBody::RulesCommittee,
-            ParliamentBody::AgendaCouncil,
-            ParliamentBody::InterestPanel,
-            ParliamentBody::ReviewPanel,
-            ParliamentBody::PolicyJury,
-            ParliamentBody::OversightCommittee,
-            ParliamentBody::FmaCommittee,
-        ] {
+        for body in ALL_BODIES {
             let roster = bodies.rosters.get(&body).expect("one-citizen roster");
             assert_eq!(roster.members, [citizen.clone()]);
             assert!(roster.alternates.is_empty());
@@ -617,17 +617,7 @@ mod tests {
             mk_account(9),
             mk_account(10),
         ];
-        let cfg = Governance {
-            rules_committee_size: 3,
-            agenda_council_size: 3,
-            interest_panel_size: 3,
-            review_panel_size: 3,
-            policy_jury_size: 3,
-            oversight_committee_size: 3,
-            fma_committee_size: 3,
-            parliament_alternate_size: Some(2),
-            ..Governance::default()
-        };
+        let cfg = uniform_body_config(3);
         let bodies = derive_parliament_bodies_from_bonded_citizens(
             &cfg,
             &chain_id,
@@ -637,25 +627,17 @@ mod tests {
             CouncilDerivationKind::Manual,
         );
 
-        let distinct_member_lists: BTreeSet<_> = [
-            ParliamentBody::RulesCommittee,
-            ParliamentBody::AgendaCouncil,
-            ParliamentBody::InterestPanel,
-            ParliamentBody::ReviewPanel,
-            ParliamentBody::PolicyJury,
-            ParliamentBody::OversightCommittee,
-            ParliamentBody::FmaCommittee,
-        ]
-        .into_iter()
-        .map(|body| {
-            bodies
-                .rosters
-                .get(&body)
-                .expect("body roster")
-                .members
-                .clone()
-        })
-        .collect();
+        let distinct_member_lists: BTreeSet<_> = ALL_BODIES
+            .into_iter()
+            .map(|body| {
+                bodies
+                    .rosters
+                    .get(&body)
+                    .expect("body roster")
+                    .members
+                    .clone()
+            })
+            .collect();
         assert!(
             distinct_member_lists.len() > 1,
             "body draws must not clone one shared membership list across all parliament bodies"
@@ -729,17 +711,7 @@ mod tests {
             mk_account(5),
             mk_account(6),
         ];
-        let cfg = Governance {
-            rules_committee_size: 2,
-            agenda_council_size: 2,
-            interest_panel_size: 2,
-            review_panel_size: 2,
-            policy_jury_size: 2,
-            oversight_committee_size: 2,
-            fma_committee_size: 2,
-            parliament_alternate_size: Some(2),
-            ..Governance::default()
-        };
+        let cfg = uniform_body_config(2);
         let forward = accounts.iter().map(|account| (account, 100u128));
         let reverse = accounts.iter().rev().map(|account| (account, 100u128));
 
@@ -770,24 +742,8 @@ mod tests {
         let chain_id: ChainId = "body-demo".into();
         let beacon = [0x5A; 32];
         let epoch = 15u64;
-        let accounts = [
-            mk_account(1),
-            mk_account(2),
-            mk_account(3),
-            mk_account(4),
-            mk_account(5),
-        ];
-        let cfg = Governance {
-            rules_committee_size: 3,
-            agenda_council_size: 3,
-            interest_panel_size: 3,
-            review_panel_size: 3,
-            policy_jury_size: 3,
-            oversight_committee_size: 3,
-            fma_committee_size: 3,
-            parliament_alternate_size: Some(2),
-            ..Governance::default()
-        };
+        let accounts = five_accounts();
+        let cfg = uniform_body_config(3);
         let council = super::super::state::ParliamentTerm {
             epoch,
             members: vec![
@@ -808,15 +764,9 @@ mod tests {
 
         let bodies = derive_parliament_bodies(&cfg, &chain_id, epoch, &beacon, &council);
         for (body, roster) in bodies.rosters {
-            let combined: Vec<_> = roster
-                .members
-                .iter()
-                .chain(roster.alternates.iter())
-                .collect();
-            let unique: BTreeSet<_> = combined.iter().copied().collect();
+            let counts = roster_entry_counts(&roster.members, &roster.alternates);
             assert_eq!(
-                combined.len(),
-                unique.len(),
+                counts.0, counts.1,
                 "{body:?} member/alternate overlap must be deduplicated before body selection"
             );
         }

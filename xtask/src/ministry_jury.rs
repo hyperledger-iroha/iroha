@@ -501,15 +501,7 @@ mod tests {
         let temp = NamedTempFile::new().expect("temp file");
         fs::write(
             temp.path(),
-            r#"{
-                "format_version": 1,
-                "jurors": [
-                    {"juror_id": "citizen:ada", "pop_identity": "pop:ada"},
-                    {"juror_id": "citizen:ben", "pop_identity": "pop:ben"},
-                    {"juror_id": "citizen:chai", "pop_identity": "pop:chai"},
-                    {"juror_id": "citizen:dina", "pop_identity": "pop:dina"}
-                ]
-            }"#,
+            concat!(include_str!("fixtures/v1/jury-01.json"), r#"            }"#),
         )
         .expect("write roster");
         let options = SortitionOptions {

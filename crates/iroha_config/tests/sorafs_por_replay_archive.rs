@@ -75,17 +75,7 @@ fn native_signer_bindings() -> String {
             .to_i105_for_discriminant(defaults::common::CHAIN_DISCRIMINANT)
             .expect("test authority must encode as I105");
         let policy_digest_hex = hex::encode([seed; 32]);
-        format!(
-            r#"
-[sorafs.storage.native_transaction_signers.{role}]
-handle = "hsm://sorafs/{handle_role}/por-replay-primary"
-authority = "{authority}"
-algorithm = "ed25519"
-public_key_hex = "{public_key_hex}"
-revision = 1
-policy_digest_hex = "{policy_digest_hex}"
-"#
-        )
+        format!(include_str!("fixtures/v1/por-01.toml"))
     })
     .collect::<Vec<_>>()
     .join("")
@@ -104,47 +94,7 @@ fn enabled_overlay(
     let publisher_public_key_hex = ed25519_public_key_hex(0x85);
     let state_dir = toml_path(&absolute_state_dir());
     let trust_policy_path = toml_path(&absolute_trust_policy_path());
-    format!(
-        r#"
-[sorafs.storage]
-enabled = true
-reputation_trust_policy_path = "{trust_policy_path}"
-
-[sorafs.storage.reputation_runtime]
-enabled = true
-state_dir = "{state_dir}"
-window_start_height = 10
-window_end_height = 20
-finalized_query_handle = "ledger.finalized.por-replay-primary"
-journal_checkpoint_provider_handle = "sealed.reputation.journal.por-replay-primary"
-journal_checkpoint_provider_revision = 1
-journal_checkpoint_provider_policy_digest_hex = "6060606060606060606060606060606060606060606060606060606060606060"
-journal_transaction_submitter_handle = "queue.reputation.por-replay-primary"
-journal_transaction_submitter_revision = 11
-journal_transaction_submitter_policy_digest_hex = "6161616161616161616161616161616161616161616161616161616161616161"
-threshold_signer_handle = "hsm.reputation.por-replay-primary"
-threshold_signer_revision = 12
-threshold_signer_policy_digest_hex = "6262626262626262626262626262626262626262626262626262626262626262"
-governance_dag_handle = "governance.dag.por-replay-primary"
-governance_dag_revision = 13
-governance_dag_policy_digest_hex = "6363636363636363636363636363636363636363636363636363636363636363"
-governance_publisher_peer_id = "12D3KooWPorReplayPrimary"
-governance_publisher_public_key_hex = "{publisher_public_key_hex}"
-
-[sorafs.storage.por_replay_archive]
-enabled = true
-handle = "{handle}"
-archive_id_hex = "{archive_id_hex}"
-revision = {revision}
-policy_digest_hex = "{policy_digest_hex}"
-signing_public_key_hex = "{signing_public_key_hex}"
-poll_interval_ms = {poll_interval_ms}
-max_records_per_tick = {max_records_per_tick}
-max_successor_receipts = 1024
-max_successor_proof_bytes = 1048576
-{native_signers}
-"#
-    )
+    format!(include_str!("fixtures/v1/por-02.toml"))
 }
 
 #[test]
@@ -370,15 +320,7 @@ poll_interval_ms = 900
 #[test]
 fn enabled_archive_requires_storage_and_committed_reputation_runtime() {
     let source = format!(
-        r#"
-[sorafs.storage.por_replay_archive]
-enabled = true
-handle = "hsm://sorafs/por-replay-archive/primary"
-archive_id_hex = "{}"
-revision = 1
-policy_digest_hex = "{}"
-signing_public_key_hex = "{}"
-"#,
+        include_str!("fixtures/v1/por-03.toml"),
         "81".repeat(32),
         "82".repeat(32),
         ed25519_public_key_hex(0x83)

@@ -120,6 +120,7 @@ test('generator input inventory is exact and binds every release surface', async
     'java/norito_java',
     'csharp',
     'artifacts/openapi/allowed_signers.json',
+    'artifacts/openapi/versions/current/torii.json',
     OPENAPI_CARGO_LOCK_PIN_PATH,
     'release/version-map.toml',
     'specs/sdk/android/generated/codegen_hash_tree.json',
@@ -145,6 +146,11 @@ test('generator input inventory rejects omitted and substituted paths', async ()
     text.replace(
       `${OPENAPI_CARGO_LOCK_PIN_PATH}\n`,
       'release/openapi-cargo-lock-v1.alias\n',
+    ),
+    text.replace('artifacts/openapi/versions/current/torii.json\n', ''),
+    text.replace(
+      'artifacts/openapi/versions/current/torii.json\n',
+      'artifacts/openapi/versions/current/torii.alias.json\n',
     ),
     text.replace('python/iroha_torii_client\n', ''),
     text.replace(
@@ -234,7 +240,7 @@ test('generator input-tree V2 digest matches the fixed cross-language vector', a
       treeBytes: Buffer.from('tree-fixture-v1\0'),
       ignoredInputBytes: Buffer.from('lock-fixture-v1\n'),
     }),
-    '6f93a76e9e1490ce1ff577bbd6d0c32760f0a9656920e122000608cc6bbc0e41',
+    '7051466a403db25d5fb5a245146092f441a1ad1354d16c5c5dce848794381b95',
   );
 });
 

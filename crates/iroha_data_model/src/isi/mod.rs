@@ -46,6 +46,8 @@ pub mod endorsement;
 pub mod governance;
 /// Ministry agenda intake instructions.
 pub mod ministry;
+#[cfg(test)]
+mod test_utils;
 
 /// Owned trait-object wrapper for any [`crate::isi::Instruction`].
 ///
@@ -200,1062 +202,7 @@ impl Ord for InstructionBox {
 impl crate::seal::Instruction for InstructionBox {}
 
 // Allow direct boxing of standalone instructions that are not part of a grouped enum.
-impl From<crate::isi::zk::VerifyProof> for InstructionBox {
-    fn from(i: crate::isi::zk::VerifyProof) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::PruneProofs> for InstructionBox {
-    fn from(i: crate::isi::zk::PruneProofs) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RegisterPrivacyProtocolActivationV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RegisterPrivacyProtocolActivationV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::SchedulePrivacyConsensusPolicyTighteningV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::SchedulePrivacyConsensusPolicyTighteningV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::SchedulePrivacyProtocolLimitsTighteningV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::SchedulePrivacyProtocolLimitsTighteningV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::TransitionPrivacyProtocolLifecycleV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::TransitionPrivacyProtocolLifecycleV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::PublishPrivacyRootV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::PublishPrivacyRootV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::BootstrapPrivacyOrchardPoolV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::BootstrapPrivacyOrchardPoolV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::BootstrapPrivacyProofManagedPoolV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::BootstrapPrivacyProofManagedPoolV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::BootstrapPrivacyPgcAccountsV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::BootstrapPrivacyPgcAccountsV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::BootstrapPrivacyZkAmsRegistryV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::BootstrapPrivacyZkAmsRegistryV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RegisterPrivacyZkAcePolicyV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RegisterPrivacyZkAcePolicyV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RotatePrivacyZkAcePolicyV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RotatePrivacyZkAcePolicyV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RevokePrivacyZkAcePolicyV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RevokePrivacyZkAcePolicyV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RegisterPrivacyBootleLanternIssuerPolicyV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RegisterPrivacyBootleLanternIssuerPolicyV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RotatePrivacyBootleLanternIssuerPolicyV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RotatePrivacyBootleLanternIssuerPolicyV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RevokePrivacyBootleLanternIssuerPolicyV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RevokePrivacyBootleLanternIssuerPolicyV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RegisterPrivacyVegaIssuerV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RegisterPrivacyVegaIssuerV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RotatePrivacyVegaIssuerV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RotatePrivacyVegaIssuerV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RevokePrivacyVegaIssuerV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RevokePrivacyVegaIssuerV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RegisterPrivacyZkX509TrustAnchorV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RegisterPrivacyZkX509TrustAnchorV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RotatePrivacyZkX509TrustAnchorV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RotatePrivacyZkX509TrustAnchorV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RevokePrivacyZkX509TrustAnchorV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RevokePrivacyZkX509TrustAnchorV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RegisterPrivacyZkX509CertificatePolicyV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RegisterPrivacyZkX509CertificatePolicyV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RotatePrivacyZkX509CertificatePolicyV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RotatePrivacyZkX509CertificatePolicyV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RevokePrivacyZkX509CertificatePolicyV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RevokePrivacyZkX509CertificatePolicyV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RegisterPrivacyZkX509CrlV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RegisterPrivacyZkX509CrlV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RotatePrivacyZkX509CrlV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RotatePrivacyZkX509CrlV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RevokePrivacyZkX509CrlV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RevokePrivacyZkX509CrlV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::SubmitPrivacyProofV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::SubmitPrivacyProofV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::bridge::SubmitBridgeProof> for InstructionBox {
-    fn from(i: crate::isi::bridge::SubmitBridgeProof) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::bridge::RecordBridgeReceipt> for InstructionBox {
-    fn from(i: crate::isi::bridge::RecordBridgeReceipt) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::bridge::RecordSccpMessage> for InstructionBox {
-    fn from(i: crate::isi::bridge::RecordSccpMessage) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::bridge::ApplySccpRouteGovernance> for InstructionBox {
-    fn from(i: crate::isi::bridge::ApplySccpRouteGovernance) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::asset_alias::SetAssetDefinitionAlias> for InstructionBox {
-    fn from(i: crate::isi::asset_alias::SetAssetDefinitionAlias) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::asset_alias::SetAssetDefinitionBalancePolicy> for InstructionBox {
-    fn from(i: crate::isi::asset_alias::SetAssetDefinitionBalancePolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::asset_transfer_control::SetAssetTransferAvailability> for InstructionBox {
-    fn from(i: crate::isi::asset_transfer_control::SetAssetTransferAvailability) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::asset_transfer_control::SetAssetTransferBlacklist> for InstructionBox {
-    fn from(i: crate::isi::asset_transfer_control::SetAssetTransferBlacklist) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::asset_transfer_control::SetAssetTransferControl> for InstructionBox {
-    fn from(i: crate::isi::asset_transfer_control::SetAssetTransferControl) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::asset_transfer_control::SetAssetHoldingLimit> for InstructionBox {
-    fn from(i: crate::isi::asset_transfer_control::SetAssetHoldingLimit) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-// Allow direct boxing of ZK asset and voting instructions
-impl From<crate::isi::zk::RegisterZkAsset> for InstructionBox {
-    fn from(i: crate::isi::zk::RegisterZkAsset) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::ScheduleConfidentialPolicyTransition> for InstructionBox {
-    fn from(i: crate::isi::zk::ScheduleConfidentialPolicyTransition) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::CancelConfidentialPolicyTransition> for InstructionBox {
-    fn from(i: crate::isi::zk::CancelConfidentialPolicyTransition) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::Shield> for InstructionBox {
-    fn from(i: crate::isi::zk::Shield) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::ZkTransfer> for InstructionBox {
-    fn from(i: crate::isi::zk::ZkTransfer) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::Unshield> for InstructionBox {
-    fn from(i: crate::isi::zk::Unshield) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::CreateElection> for InstructionBox {
-    fn from(i: crate::isi::zk::CreateElection) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::SubmitBallot> for InstructionBox {
-    fn from(i: crate::isi::zk::SubmitBallot) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::FinalizeElection> for InstructionBox {
-    fn from(i: crate::isi::zk::FinalizeElection) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::staking::ActivatePublicLaneValidator> for InstructionBox {
-    fn from(i: crate::isi::staking::ActivatePublicLaneValidator) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::staking::ExitPublicLaneValidator> for InstructionBox {
-    fn from(i: crate::isi::staking::ExitPublicLaneValidator) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::staking::RebindPublicLaneValidatorPeer> for InstructionBox {
-    fn from(i: crate::isi::staking::RebindPublicLaneValidatorPeer) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::kaigi::CreateKaigi> for InstructionBox {
-    fn from(i: crate::isi::kaigi::CreateKaigi) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::kaigi::JoinKaigi> for InstructionBox {
-    fn from(i: crate::isi::kaigi::JoinKaigi) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::kaigi::LeaveKaigi> for InstructionBox {
-    fn from(i: crate::isi::kaigi::LeaveKaigi) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::kaigi::EndKaigi> for InstructionBox {
-    fn from(i: crate::isi::kaigi::EndKaigi) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::kaigi::RecordKaigiUsage> for InstructionBox {
-    fn from(i: crate::isi::kaigi::RecordKaigiUsage) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::kaigi::SetKaigiRelayManifest> for InstructionBox {
-    fn from(i: crate::isi::kaigi::SetKaigiRelayManifest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::kaigi::RegisterKaigiRelay> for InstructionBox {
-    fn from(i: crate::isi::kaigi::RegisterKaigiRelay) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::kaigi::ReportKaigiRelayHealth> for InstructionBox {
-    fn from(i: crate::isi::kaigi::ReportKaigiRelayHealth) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::nexus::SetLaneRelayEmergencyValidators> for InstructionBox {
-    fn from(i: crate::isi::nexus::SetLaneRelayEmergencyValidators) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::nexus::RegisterVerifiedLaneRelay> for InstructionBox {
-    fn from(i: crate::isi::nexus::RegisterVerifiedLaneRelay) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::nexus::RegisterVerifiedFeeSponsorVaultAllocation> for InstructionBox {
-    fn from(i: crate::isi::nexus::RegisterVerifiedFeeSponsorVaultAllocation) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-macro_rules! impl_nexus_program_instruction_box {
-    ($($ty:ident),+ $(,)?) => {
-        $(
-            impl From<crate::isi::nexus::$ty> for InstructionBox {
-                fn from(i: crate::isi::nexus::$ty) -> Self {
-                    InstructionBox(Box::new(i))
-                }
-            }
-        )+
-    };
-}
-
-impl_nexus_program_instruction_box!(
-    CreateFeeSponsorProgram,
-    StageFeeSponsorProgramRevision,
-    ActivateFeeSponsorProgramRevision,
-    PauseFeeSponsorProgram,
-    BeginCloseFeeSponsorProgram,
-    CloseFeeSponsorProgram,
-    EnrollFeeSponsorBeneficiary,
-    UnenrollFeeSponsorBeneficiary,
-    FundFeeSponsorProgram,
-    WithdrawFeeSponsorProgram,
-);
-
-impl From<crate::isi::identifier::RegisterIdentifierPolicy> for InstructionBox {
-    fn from(i: crate::isi::identifier::RegisterIdentifierPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::identifier::ActivateIdentifierPolicy> for InstructionBox {
-    fn from(i: crate::isi::identifier::ActivateIdentifierPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::identifier::ClaimIdentifier> for InstructionBox {
-    fn from(i: crate::isi::identifier::ClaimIdentifier) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::identifier::RevokeIdentifier> for InstructionBox {
-    fn from(i: crate::isi::identifier::RevokeIdentifier) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::DeploySoracloudService> for InstructionBox {
-    fn from(i: crate::isi::soracloud::DeploySoracloudService) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::UpgradeSoracloudService> for InstructionBox {
-    fn from(i: crate::isi::soracloud::UpgradeSoracloudService) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::DeploySoracloudAppInfra> for InstructionBox {
-    fn from(i: crate::isi::soracloud::DeploySoracloudAppInfra) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::UpgradeSoracloudAppInfra> for InstructionBox {
-    fn from(i: crate::isi::soracloud::UpgradeSoracloudAppInfra) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RollbackSoracloudService> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RollbackSoracloudService) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::SetSoracloudServiceConfig> for InstructionBox {
-    fn from(i: crate::isi::soracloud::SetSoracloudServiceConfig) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::DeleteSoracloudServiceConfig> for InstructionBox {
-    fn from(i: crate::isi::soracloud::DeleteSoracloudServiceConfig) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::SetSoracloudServiceSecret> for InstructionBox {
-    fn from(i: crate::isi::soracloud::SetSoracloudServiceSecret) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::DeleteSoracloudServiceSecret> for InstructionBox {
-    fn from(i: crate::isi::soracloud::DeleteSoracloudServiceSecret) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::MutateSoracloudState> for InstructionBox {
-    fn from(i: crate::isi::soracloud::MutateSoracloudState) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RunSoracloudFheJob> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RunSoracloudFheJob) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RecordSoracloudDecryptionRequest> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RecordSoracloudDecryptionRequest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::JoinSoracloudHfSharedLease> for InstructionBox {
-    fn from(i: crate::isi::soracloud::JoinSoracloudHfSharedLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::LeaveSoracloudHfSharedLease> for InstructionBox {
-    fn from(i: crate::isi::soracloud::LeaveSoracloudHfSharedLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RenewSoracloudHfSharedLease> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RenewSoracloudHfSharedLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::AdvertiseSoracloudModelHost> for InstructionBox {
-    fn from(i: crate::isi::soracloud::AdvertiseSoracloudModelHost) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::HeartbeatSoracloudModelHost> for InstructionBox {
-    fn from(i: crate::isi::soracloud::HeartbeatSoracloudModelHost) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::WithdrawSoracloudModelHost> for InstructionBox {
-    fn from(i: crate::isi::soracloud::WithdrawSoracloudModelHost) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::ReconcileSoracloudModelHosts> for InstructionBox {
-    fn from(i: crate::isi::soracloud::ReconcileSoracloudModelHosts) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::AdvertiseSoracloudInrouHost> for InstructionBox {
-    fn from(i: crate::isi::soracloud::AdvertiseSoracloudInrouHost) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::WithdrawSoracloudInrouHost> for InstructionBox {
-    fn from(i: crate::isi::soracloud::WithdrawSoracloudInrouHost) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::ReconcileSoracloudInrouPlacements> for InstructionBox {
-    fn from(i: crate::isi::soracloud::ReconcileSoracloudInrouPlacements) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::ReportSoracloudModelHostViolation> for InstructionBox {
-    fn from(i: crate::isi::soracloud::ReportSoracloudModelHostViolation) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::DeploySoracloudAgentApartment> for InstructionBox {
-    fn from(i: crate::isi::soracloud::DeploySoracloudAgentApartment) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RenewSoracloudAgentLease> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RenewSoracloudAgentLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RestartSoracloudAgentApartment> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RestartSoracloudAgentApartment) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RevokeSoracloudAgentPolicy> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RevokeSoracloudAgentPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RequestSoracloudAgentWalletSpend> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RequestSoracloudAgentWalletSpend) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::ApproveSoracloudAgentWalletSpend> for InstructionBox {
-    fn from(i: crate::isi::soracloud::ApproveSoracloudAgentWalletSpend) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::EnqueueSoracloudAgentMessage> for InstructionBox {
-    fn from(i: crate::isi::soracloud::EnqueueSoracloudAgentMessage) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::AcknowledgeSoracloudAgentMessage> for InstructionBox {
-    fn from(i: crate::isi::soracloud::AcknowledgeSoracloudAgentMessage) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::AllowSoracloudAgentAutonomyArtifact> for InstructionBox {
-    fn from(i: crate::isi::soracloud::AllowSoracloudAgentAutonomyArtifact) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RunSoracloudAgentAutonomy> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RunSoracloudAgentAutonomy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RecordSoracloudAgentAutonomyExecution> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RecordSoracloudAgentAutonomyExecution) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::StartSoracloudTrainingJob> for InstructionBox {
-    fn from(i: crate::isi::soracloud::StartSoracloudTrainingJob) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::CheckpointSoracloudTrainingJob> for InstructionBox {
-    fn from(i: crate::isi::soracloud::CheckpointSoracloudTrainingJob) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RetrySoracloudTrainingJob> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RetrySoracloudTrainingJob) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RegisterSoracloudModelArtifact> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RegisterSoracloudModelArtifact) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RegisterSoracloudModelWeight> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RegisterSoracloudModelWeight) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::PromoteSoracloudModelWeight> for InstructionBox {
-    fn from(i: crate::isi::soracloud::PromoteSoracloudModelWeight) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RollbackSoracloudModelWeight> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RollbackSoracloudModelWeight) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RegisterSoracloudUploadedModelBundle> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RegisterSoracloudUploadedModelBundle) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::FinalizeSoracloudUploadedModelBundle> for InstructionBox {
-    fn from(i: crate::isi::soracloud::FinalizeSoracloudUploadedModelBundle) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::AdvanceSoracloudRollout> for InstructionBox {
-    fn from(i: crate::isi::soracloud::AdvanceSoracloudRollout) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::SetSoracloudRuntimeState> for InstructionBox {
-    fn from(i: crate::isi::soracloud::SetSoracloudRuntimeState) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::SetSoracloudInrouReplicaRuntimeState> for InstructionBox {
-    fn from(i: crate::isi::soracloud::SetSoracloudInrouReplicaRuntimeState) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::ClearSoracloudInrouReplicaRuntimeState> for InstructionBox {
-    fn from(i: crate::isi::soracloud::ClearSoracloudInrouReplicaRuntimeState) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::ReportSoracloudServiceLeaseUsage> for InstructionBox {
-    fn from(i: crate::isi::soracloud::ReportSoracloudServiceLeaseUsage) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RecordSoracloudMailboxMessage> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RecordSoracloudMailboxMessage) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RecordSoracloudRuntimeReceipt> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RecordSoracloudRuntimeReceipt) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::soracloud::RecordSoracloudPrivateUploadedModelExecutionReceipt>
-    for InstructionBox
-{
-    fn from(i: crate::isi::soracloud::RecordSoracloudPrivateUploadedModelExecutionReceipt) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-// Allow direct boxing of runtime upgrade instructions
-impl From<crate::isi::runtime_upgrade::ProposeRuntimeUpgrade> for InstructionBox {
-    fn from(i: crate::isi::runtime_upgrade::ProposeRuntimeUpgrade) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::runtime_upgrade::ActivateRuntimeUpgrade> for InstructionBox {
-    fn from(i: crate::isi::runtime_upgrade::ActivateRuntimeUpgrade) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::runtime_upgrade::CancelRuntimeUpgrade> for InstructionBox {
-    fn from(i: crate::isi::runtime_upgrade::CancelRuntimeUpgrade) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-// Allow direct boxing of verifying-keys registry instructions
-impl From<crate::isi::verifying_keys::RegisterVerifyingKey> for InstructionBox {
-    fn from(i: crate::isi::verifying_keys::RegisterVerifyingKey) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::verifying_keys::UpdateVerifyingKey> for InstructionBox {
-    fn from(i: crate::isi::verifying_keys::UpdateVerifyingKey) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-// Allow direct boxing of consensus key lifecycle instructions.
-impl From<crate::isi::consensus_keys::RegisterConsensusKey> for InstructionBox {
-    fn from(i: crate::isi::consensus_keys::RegisterConsensusKey) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::consensus_keys::RotateConsensusKey> for InstructionBox {
-    fn from(i: crate::isi::consensus_keys::RotateConsensusKey) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::consensus_keys::DisableConsensusKey> for InstructionBox {
-    fn from(i: crate::isi::consensus_keys::DisableConsensusKey) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-// Domain endorsement management instructions.
-impl From<crate::isi::endorsement::RegisterDomainCommittee> for InstructionBox {
-    fn from(i: crate::isi::endorsement::RegisterDomainCommittee) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::endorsement::SetDomainEndorsementPolicy> for InstructionBox {
-    fn from(i: crate::isi::endorsement::SetDomainEndorsementPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::endorsement::SubmitDomainEndorsement> for InstructionBox {
-    fn from(i: crate::isi::endorsement::SubmitDomainEndorsement) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-// Allow direct boxing of social incentive instructions.
-impl From<crate::isi::social::ClaimTwitterFollowReward> for InstructionBox {
-    fn from(i: crate::isi::social::ClaimTwitterFollowReward) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::social::SendToTwitter> for InstructionBox {
-    fn from(i: crate::isi::social::SendToTwitter) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::social::CancelTwitterEscrow> for InstructionBox {
-    fn from(i: crate::isi::social::CancelTwitterEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-// Allow direct boxing of native asset escrow instructions.
-impl From<crate::isi::escrow::OpenAssetEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::OpenAssetEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::AcceptAssetEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::AcceptAssetEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::MarkEscrowPaymentSent> for InstructionBox {
-    fn from(i: crate::isi::escrow::MarkEscrowPaymentSent) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::ReleaseAssetEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::ReleaseAssetEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::CancelAssetEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::CancelAssetEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::OpenEscrowDispute> for InstructionBox {
-    fn from(i: crate::isi::escrow::OpenEscrowDispute) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::ResolveEscrowDispute> for InstructionBox {
-    fn from(i: crate::isi::escrow::ResolveEscrowDispute) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::OpenAssetLock> for InstructionBox {
-    fn from(i: crate::isi::escrow::OpenAssetLock) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::OpenConditionalEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::OpenConditionalEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::AttestEscrowCondition> for InstructionBox {
-    fn from(i: crate::isi::escrow::AttestEscrowCondition) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::ExpireConditionalEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::ExpireConditionalEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::DrawdownAssetLock> for InstructionBox {
-    fn from(i: crate::isi::escrow::DrawdownAssetLock) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::CancelAssetLock> for InstructionBox {
-    fn from(i: crate::isi::escrow::CancelAssetLock) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::ExpireAssetLock> for InstructionBox {
-    fn from(i: crate::isi::escrow::ExpireAssetLock) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::OpenAnonymousAssetEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::OpenAnonymousAssetEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::AcceptAnonymousAssetEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::AcceptAnonymousAssetEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::MarkAnonymousEscrowPaymentSent> for InstructionBox {
-    fn from(i: crate::isi::escrow::MarkAnonymousEscrowPaymentSent) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::ReleaseAnonymousAssetEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::ReleaseAnonymousAssetEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::CancelAnonymousAssetEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::CancelAnonymousAssetEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::OpenAnonymousEscrowDispute> for InstructionBox {
-    fn from(i: crate::isi::escrow::OpenAnonymousEscrowDispute) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::ResolveAnonymousEscrowDispute> for InstructionBox {
-    fn from(i: crate::isi::escrow::ResolveAnonymousEscrowDispute) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-// Allow direct boxing of SoraNet VPN lease escrow instructions.
-impl From<crate::isi::vpn::OpenVpnLeaseEscrow> for InstructionBox {
-    fn from(i: crate::isi::vpn::OpenVpnLeaseEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::vpn::SettleVpnLease> for InstructionBox {
-    fn from(i: crate::isi::vpn::SettleVpnLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::vpn::RefundExpiredVpnLease> for InstructionBox {
-    fn from(i: crate::isi::vpn::RefundExpiredVpnLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-// Allow direct boxing of SoraFS capacity marketplace instructions.
-impl From<crate::isi::sorafs::RegisterCapacityDeclaration> for InstructionBox {
-    fn from(i: crate::isi::sorafs::RegisterCapacityDeclaration) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::RecordCapacityTelemetry> for InstructionBox {
-    fn from(i: crate::isi::sorafs::RecordCapacityTelemetry) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::RegisterCapacityDispute> for InstructionBox {
-    fn from(i: crate::isi::sorafs::RegisterCapacityDispute) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::ResolveSorafsCapacityDispute> for InstructionBox {
-    fn from(i: crate::isi::sorafs::ResolveSorafsCapacityDispute) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-// Allow direct boxing of SoraFS pin registry instructions
-impl From<crate::isi::sorafs::RegisterPinManifest> for InstructionBox {
-    fn from(i: crate::isi::sorafs::RegisterPinManifest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::ApprovePinManifest> for InstructionBox {
-    fn from(i: crate::isi::sorafs::ApprovePinManifest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::RetirePinManifest> for InstructionBox {
-    fn from(i: crate::isi::sorafs::RetirePinManifest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-// Allow direct boxing of content lane instructions.
-impl From<crate::isi::content::PublishContentBundle> for InstructionBox {
-    fn from(i: crate::isi::content::PublishContentBundle) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::content::RetireContentBundle> for InstructionBox {
-    fn from(i: crate::isi::content::RetireContentBundle) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::prelude::BindManifestAlias> for InstructionBox {
-    fn from(i: crate::prelude::BindManifestAlias) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::prelude::IssueReplicationOrder> for InstructionBox {
-    fn from(i: crate::prelude::IssueReplicationOrder) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::prelude::CompleteReplicationOrder> for InstructionBox {
-    fn from(i: crate::prelude::CompleteReplicationOrder) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::prelude::ReviseReplicationOrderAssignments> for InstructionBox {
-    fn from(i: crate::prelude::ReviseReplicationOrderAssignments) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::prelude::ExpireReplicationOrder> for InstructionBox {
-    fn from(i: crate::prelude::ExpireReplicationOrder) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::prelude::SetProviderIngestCompletionAuthority> for InstructionBox {
-    fn from(i: crate::prelude::SetProviderIngestCompletionAuthority) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::prelude::RevokeProviderIngestCompletionAuthority> for InstructionBox {
-    fn from(i: crate::prelude::RevokeProviderIngestCompletionAuthority) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::prelude::SetPricingSchedule> for InstructionBox {
-    fn from(i: crate::prelude::SetPricingSchedule) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::prelude::UpsertProviderCredit> for InstructionBox {
-    fn from(i: crate::prelude::UpsertProviderCredit) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SetSorafsOrderbookPolicy> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SetSorafsOrderbookPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SubmitSorafsOrderbookOrder> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SubmitSorafsOrderbookOrder) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::CancelSorafsOrderbookOrder> for InstructionBox {
-    fn from(i: crate::isi::sorafs::CancelSorafsOrderbookOrder) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::MatchSorafsOrderbook> for InstructionBox {
-    fn from(i: crate::isi::sorafs::MatchSorafsOrderbook) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::MaintainSorafsOrderbook> for InstructionBox {
-    fn from(i: crate::isi::sorafs::MaintainSorafsOrderbook) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::RecordSorafsOrderbookSettlementReceipt> for InstructionBox {
-    fn from(i: crate::isi::sorafs::RecordSorafsOrderbookSettlementReceipt) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SubmitSorafsRepairTask> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SubmitSorafsRepairTask) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::ApplySorafsRepairTaskAction> for InstructionBox {
-    fn from(i: crate::isi::sorafs::ApplySorafsRepairTaskAction) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SubmitSorafsRepairAppeal> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SubmitSorafsRepairAppeal) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SetSorafsProofOutcomeSignerPolicy> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SetSorafsProofOutcomeSignerPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SubmitSorafsProofOutcome> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SubmitSorafsProofOutcome) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SetSorafsReputationJournalAuthorityPolicy> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SetSorafsReputationJournalAuthorityPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::AppendSorafsPorReputationJournalEntry> for InstructionBox {
-    fn from(i: crate::isi::sorafs::AppendSorafsPorReputationJournalEntry) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::AppendSorafsStreamTokenReputationJournalEntry> for InstructionBox {
-    fn from(i: crate::isi::sorafs::AppendSorafsStreamTokenReputationJournalEntry) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-macro_rules! impl_sorafs_reserve_instruction_box {
+macro_rules! impl_direct_instruction_box {
     ($($instruction:ty),+ $(,)?) => {
         $(
             impl From<$instruction> for InstructionBox {
@@ -1266,7 +213,206 @@ macro_rules! impl_sorafs_reserve_instruction_box {
         )+
     };
 }
-impl_sorafs_reserve_instruction_box!(
+
+impl_direct_instruction_box!(
+    crate::isi::zk::VerifyProof,
+    crate::isi::zk::PruneProofs,
+    crate::isi::privacy::RegisterPrivacyProtocolActivationV1,
+    crate::isi::privacy::SchedulePrivacyConsensusPolicyTighteningV1,
+    crate::isi::privacy::SchedulePrivacyProtocolLimitsTighteningV1,
+    crate::isi::privacy::TransitionPrivacyProtocolLifecycleV1,
+    crate::isi::privacy::PublishPrivacyRootV1,
+    crate::isi::privacy::BootstrapPrivacyOrchardPoolV1,
+    crate::isi::privacy::BootstrapPrivacyProofManagedPoolV1,
+    crate::isi::privacy::BootstrapPrivacyPgcAccountsV1,
+    crate::isi::privacy::BootstrapPrivacyZkAmsRegistryV1,
+    crate::isi::privacy::RegisterPrivacyZkAcePolicyV1,
+    crate::isi::privacy::RotatePrivacyZkAcePolicyV1,
+    crate::isi::privacy::RevokePrivacyZkAcePolicyV1,
+    crate::isi::privacy::RegisterPrivacyBootleLanternIssuerPolicyV1,
+    crate::isi::privacy::RotatePrivacyBootleLanternIssuerPolicyV1,
+    crate::isi::privacy::RevokePrivacyBootleLanternIssuerPolicyV1,
+    crate::isi::privacy::RegisterPrivacyVegaIssuerV1,
+    crate::isi::privacy::RotatePrivacyVegaIssuerV1,
+    crate::isi::privacy::RevokePrivacyVegaIssuerV1,
+    crate::isi::privacy::RegisterPrivacyZkX509TrustAnchorV1,
+    crate::isi::privacy::RotatePrivacyZkX509TrustAnchorV1,
+    crate::isi::privacy::RevokePrivacyZkX509TrustAnchorV1,
+    crate::isi::privacy::RegisterPrivacyZkX509CertificatePolicyV1,
+    crate::isi::privacy::RotatePrivacyZkX509CertificatePolicyV1,
+    crate::isi::privacy::RevokePrivacyZkX509CertificatePolicyV1,
+    crate::isi::privacy::RegisterPrivacyZkX509CrlV1,
+    crate::isi::privacy::RotatePrivacyZkX509CrlV1,
+    crate::isi::privacy::RevokePrivacyZkX509CrlV1,
+    crate::isi::privacy::SubmitPrivacyProofV1,
+    crate::isi::bridge::SubmitBridgeProof,
+    crate::isi::bridge::RecordBridgeReceipt,
+    crate::isi::bridge::RecordSccpMessage,
+    crate::isi::bridge::ApplySccpRouteGovernance,
+    crate::isi::asset_alias::SetAssetDefinitionAlias,
+    crate::isi::asset_alias::SetAssetDefinitionBalancePolicy,
+    crate::isi::asset_transfer_control::SetAssetTransferAvailability,
+    crate::isi::asset_transfer_control::SetAssetTransferBlacklist,
+    crate::isi::asset_transfer_control::SetAssetTransferControl,
+    crate::isi::asset_transfer_control::SetAssetHoldingLimit,
+    crate::isi::zk::RegisterZkAsset,
+    crate::isi::zk::ScheduleConfidentialPolicyTransition,
+    crate::isi::zk::CancelConfidentialPolicyTransition,
+    crate::isi::zk::Shield,
+    crate::isi::zk::ZkTransfer,
+    crate::isi::zk::Unshield,
+    crate::isi::zk::CreateElection,
+    crate::isi::zk::SubmitBallot,
+    crate::isi::zk::FinalizeElection,
+    crate::isi::staking::ActivatePublicLaneValidator,
+    crate::isi::staking::ExitPublicLaneValidator,
+    crate::isi::staking::RebindPublicLaneValidatorPeer,
+    crate::isi::kaigi::CreateKaigi,
+    crate::isi::kaigi::JoinKaigi,
+    crate::isi::kaigi::LeaveKaigi,
+    crate::isi::kaigi::EndKaigi,
+    crate::isi::kaigi::RecordKaigiUsage,
+    crate::isi::kaigi::SetKaigiRelayManifest,
+    crate::isi::kaigi::RegisterKaigiRelay,
+    crate::isi::kaigi::ReportKaigiRelayHealth,
+    crate::isi::nexus::SetLaneRelayEmergencyValidators,
+    crate::isi::nexus::RegisterVerifiedLaneRelay,
+    crate::isi::nexus::RegisterVerifiedFeeSponsorVaultAllocation,
+    crate::isi::nexus::CreateFeeSponsorProgram,
+    crate::isi::nexus::StageFeeSponsorProgramRevision,
+    crate::isi::nexus::ActivateFeeSponsorProgramRevision,
+    crate::isi::nexus::PauseFeeSponsorProgram,
+    crate::isi::nexus::BeginCloseFeeSponsorProgram,
+    crate::isi::nexus::CloseFeeSponsorProgram,
+    crate::isi::nexus::EnrollFeeSponsorBeneficiary,
+    crate::isi::nexus::UnenrollFeeSponsorBeneficiary,
+    crate::isi::nexus::FundFeeSponsorProgram,
+    crate::isi::nexus::WithdrawFeeSponsorProgram,
+    crate::isi::identifier::RegisterIdentifierPolicy,
+    crate::isi::identifier::ActivateIdentifierPolicy,
+    crate::isi::identifier::ClaimIdentifier,
+    crate::isi::identifier::RevokeIdentifier,
+    crate::isi::soracloud::DeploySoracloudService,
+    crate::isi::soracloud::UpgradeSoracloudService,
+    crate::isi::soracloud::DeploySoracloudAppInfra,
+    crate::isi::soracloud::UpgradeSoracloudAppInfra,
+    crate::isi::soracloud::RollbackSoracloudService,
+    crate::isi::soracloud::SetSoracloudServiceConfig,
+    crate::isi::soracloud::DeleteSoracloudServiceConfig,
+    crate::isi::soracloud::SetSoracloudServiceSecret,
+    crate::isi::soracloud::DeleteSoracloudServiceSecret,
+    crate::isi::soracloud::MutateSoracloudState,
+    crate::isi::soracloud::RunSoracloudFheJob,
+    crate::isi::soracloud::RecordSoracloudDecryptionRequest,
+    crate::isi::soracloud::JoinSoracloudHfSharedLease,
+    crate::isi::soracloud::LeaveSoracloudHfSharedLease,
+    crate::isi::soracloud::RenewSoracloudHfSharedLease,
+    crate::isi::soracloud::AdvertiseSoracloudModelHost,
+    crate::isi::soracloud::HeartbeatSoracloudModelHost,
+    crate::isi::soracloud::WithdrawSoracloudModelHost,
+    crate::isi::soracloud::ReconcileSoracloudModelHosts,
+    crate::isi::soracloud::AdvertiseSoracloudInrouHost,
+    crate::isi::soracloud::WithdrawSoracloudInrouHost,
+    crate::isi::soracloud::ReconcileSoracloudInrouPlacements,
+    crate::isi::soracloud::ReportSoracloudModelHostViolation,
+    crate::isi::soracloud::DeploySoracloudAgentApartment,
+    crate::isi::soracloud::RenewSoracloudAgentLease,
+    crate::isi::soracloud::RestartSoracloudAgentApartment,
+    crate::isi::soracloud::RevokeSoracloudAgentPolicy,
+    crate::isi::soracloud::RequestSoracloudAgentWalletSpend,
+    crate::isi::soracloud::ApproveSoracloudAgentWalletSpend,
+    crate::isi::soracloud::EnqueueSoracloudAgentMessage,
+    crate::isi::soracloud::AcknowledgeSoracloudAgentMessage,
+    crate::isi::soracloud::AllowSoracloudAgentAutonomyArtifact,
+    crate::isi::soracloud::RunSoracloudAgentAutonomy,
+    crate::isi::soracloud::RecordSoracloudAgentAutonomyExecution,
+    crate::isi::soracloud::StartSoracloudTrainingJob,
+    crate::isi::soracloud::CheckpointSoracloudTrainingJob,
+    crate::isi::soracloud::RetrySoracloudTrainingJob,
+    crate::isi::soracloud::RegisterSoracloudModelArtifact,
+    crate::isi::soracloud::RegisterSoracloudModelWeight,
+    crate::isi::soracloud::PromoteSoracloudModelWeight,
+    crate::isi::soracloud::RollbackSoracloudModelWeight,
+    crate::isi::soracloud::RegisterSoracloudUploadedModelBundle,
+    crate::isi::soracloud::FinalizeSoracloudUploadedModelBundle,
+    crate::isi::soracloud::AdvanceSoracloudRollout,
+    crate::isi::soracloud::SetSoracloudRuntimeState,
+    crate::isi::soracloud::SetSoracloudInrouReplicaRuntimeState,
+    crate::isi::soracloud::ClearSoracloudInrouReplicaRuntimeState,
+    crate::isi::soracloud::ReportSoracloudServiceLeaseUsage,
+    crate::isi::soracloud::RecordSoracloudMailboxMessage,
+    crate::isi::soracloud::RecordSoracloudRuntimeReceipt,
+    crate::isi::soracloud::RecordSoracloudPrivateUploadedModelExecutionReceipt,
+    crate::isi::runtime_upgrade::ProposeRuntimeUpgrade,
+    crate::isi::runtime_upgrade::ActivateRuntimeUpgrade,
+    crate::isi::runtime_upgrade::CancelRuntimeUpgrade,
+    crate::isi::verifying_keys::RegisterVerifyingKey,
+    crate::isi::verifying_keys::UpdateVerifyingKey,
+    crate::isi::consensus_keys::RegisterConsensusKey,
+    crate::isi::consensus_keys::RotateConsensusKey,
+    crate::isi::consensus_keys::DisableConsensusKey,
+    crate::isi::endorsement::RegisterDomainCommittee,
+    crate::isi::endorsement::SetDomainEndorsementPolicy,
+    crate::isi::endorsement::SubmitDomainEndorsement,
+    crate::isi::social::ClaimTwitterFollowReward,
+    crate::isi::social::SendToTwitter,
+    crate::isi::social::CancelTwitterEscrow,
+    crate::isi::escrow::OpenAssetEscrow,
+    crate::isi::escrow::AcceptAssetEscrow,
+    crate::isi::escrow::MarkEscrowPaymentSent,
+    crate::isi::escrow::ReleaseAssetEscrow,
+    crate::isi::escrow::CancelAssetEscrow,
+    crate::isi::escrow::OpenEscrowDispute,
+    crate::isi::escrow::ResolveEscrowDispute,
+    crate::isi::escrow::OpenAssetLock,
+    crate::isi::escrow::OpenConditionalEscrow,
+    crate::isi::escrow::AttestEscrowCondition,
+    crate::isi::escrow::ExpireConditionalEscrow,
+    crate::isi::escrow::DrawdownAssetLock,
+    crate::isi::escrow::CancelAssetLock,
+    crate::isi::escrow::ExpireAssetLock,
+    crate::isi::escrow::OpenAnonymousAssetEscrow,
+    crate::isi::escrow::AcceptAnonymousAssetEscrow,
+    crate::isi::escrow::MarkAnonymousEscrowPaymentSent,
+    crate::isi::escrow::ReleaseAnonymousAssetEscrow,
+    crate::isi::escrow::CancelAnonymousAssetEscrow,
+    crate::isi::escrow::OpenAnonymousEscrowDispute,
+    crate::isi::escrow::ResolveAnonymousEscrowDispute,
+    crate::isi::vpn::OpenVpnLeaseEscrow,
+    crate::isi::vpn::SettleVpnLease,
+    crate::isi::vpn::RefundExpiredVpnLease,
+    crate::isi::sorafs::RegisterCapacityDeclaration,
+    crate::isi::sorafs::RecordCapacityTelemetry,
+    crate::isi::sorafs::RegisterCapacityDispute,
+    crate::isi::sorafs::ResolveSorafsCapacityDispute,
+    crate::isi::sorafs::RegisterPinManifest,
+    crate::isi::sorafs::ApprovePinManifest,
+    crate::isi::sorafs::RetirePinManifest,
+    crate::isi::content::PublishContentBundle,
+    crate::isi::content::RetireContentBundle,
+    crate::prelude::BindManifestAlias,
+    crate::prelude::IssueReplicationOrder,
+    crate::prelude::CompleteReplicationOrder,
+    crate::prelude::ReviseReplicationOrderAssignments,
+    crate::prelude::ExpireReplicationOrder,
+    crate::prelude::SetProviderIngestCompletionAuthority,
+    crate::prelude::RevokeProviderIngestCompletionAuthority,
+    crate::prelude::SetPricingSchedule,
+    crate::prelude::UpsertProviderCredit,
+    crate::isi::sorafs::SetSorafsOrderbookPolicy,
+    crate::isi::sorafs::SubmitSorafsOrderbookOrder,
+    crate::isi::sorafs::CancelSorafsOrderbookOrder,
+    crate::isi::sorafs::MatchSorafsOrderbook,
+    crate::isi::sorafs::MaintainSorafsOrderbook,
+    crate::isi::sorafs::RecordSorafsOrderbookSettlementReceipt,
+    crate::isi::sorafs::SubmitSorafsRepairTask,
+    crate::isi::sorafs::ApplySorafsRepairTaskAction,
+    crate::isi::sorafs::SubmitSorafsRepairAppeal,
+    crate::isi::sorafs::SetSorafsProofOutcomeSignerPolicy,
+    crate::isi::sorafs::SubmitSorafsProofOutcome,
+    crate::isi::sorafs::SetSorafsReputationJournalAuthorityPolicy,
+    crate::isi::sorafs::AppendSorafsPorReputationJournalEntry,
+    crate::isi::sorafs::AppendSorafsStreamTokenReputationJournalEntry,
     crate::isi::sorafs::SetSorafsReservePolicy,
     crate::isi::sorafs::RegisterSorafsReserveAccount,
     crate::isi::sorafs::RequestSorafsReserveMovement,
@@ -1277,509 +423,107 @@ impl_sorafs_reserve_instruction_box!(
     crate::isi::sorafs::RepaySorafsReserveCredit,
     crate::isi::sorafs::SubmitSorafsReserveAppeal,
     crate::isi::sorafs::DecideSorafsReserveAppeal,
+    crate::isi::sorafs::SetSorafsPopIssuerPolicy,
+    crate::isi::sorafs::CommitSorafsPopCredentialBatch,
+    crate::isi::sorafs::PublishSorafsPopRevocationList,
+    crate::isi::sorafs::SetSorafsModerationPolicy,
+    crate::isi::sorafs::SubmitSorafsModerationAppeal,
+    crate::isi::sorafs::RegisterSorafsModerationJurorEligibility,
+    crate::isi::sorafs::FinalizeSorafsModerationSortition,
+    crate::isi::sorafs::AcceptSorafsModerationJurorAssignment,
+    crate::isi::sorafs::ActivateSorafsModerationCase,
+    crate::isi::sorafs::SubmitSorafsModerationCommit,
+    crate::isi::sorafs::RaiseSorafsModerationChallenge,
+    crate::isi::sorafs::ResolveSorafsModerationChallenge,
+    crate::isi::sorafs::SubmitSorafsModerationReveal,
+    crate::isi::sorafs::FinalizeSorafsModerationCase,
+    crate::isi::space_directory::PublishSpaceDirectoryManifest,
+    crate::isi::space_directory::RevokeSpaceDirectoryManifest,
+    crate::isi::space_directory::ExpireSpaceDirectoryManifest,
+    crate::isi::alias_setup::EnsureAlias,
+    crate::isi::alias_setup::RenewAliasLease,
+    crate::isi::alias_setup::ConfigureAliasAutoRenew,
+    crate::isi::alias_setup::RebindAccountAlias,
+    crate::isi::alias_setup::CompareAndSetPrimaryAccountAlias,
+    crate::isi::account_alias_lease::AcquireAccountAliasLease,
+    crate::isi::domain_link::SetAccountAliasBinding,
+    crate::isi::account_recovery::ReplaceAccountController,
+    crate::isi::account_recovery::SetAccountRecoveryPolicy,
+    crate::isi::account_recovery::ClearAccountRecoveryPolicy,
+    crate::isi::account_recovery::ProposeAccountRecovery,
+    crate::isi::account_recovery::ApproveAccountRecovery,
+    crate::isi::account_recovery::CancelAccountRecovery,
+    crate::isi::account_recovery::FinalizeAccountRecovery,
+    crate::isi::contract_alias::SetContractAlias,
+    crate::isi::musubi::PublishMusubiRelease,
+    crate::isi::musubi::YankMusubiRelease,
+    crate::isi::musubi::SetMusubiShortAlias,
+    crate::isi::musubi::AssertMusubiReleaseExists,
+    crate::isi::offline::TopUpKagemushaRecursiveV4,
+    crate::isi::offline::RedeemKagemushaRecursiveV4,
+    crate::isi::offline::ActivateKagemushaRecursiveReleaseV4,
+    crate::isi::offline::RegisterOfflineDeviceAttestation,
+    crate::isi::offline::SetOfflineDeviceAttestationPolicy,
+    crate::isi::oracle::RegisterOracleFeed,
+    crate::isi::oracle::SubmitOracleObservation,
+    crate::isi::oracle::AggregateOracleFeed,
+    crate::isi::oracle::OpenOracleDispute,
+    crate::isi::oracle::ResolveOracleDispute,
+    crate::isi::oracle::ProposeOracleChange,
+    crate::isi::oracle::VoteOracleChangeStage,
+    crate::isi::oracle::RollbackOracleChange,
+    crate::isi::oracle::SubmitDefiOracleAttestation,
+    crate::isi::oracle::RecordTwitterBinding,
+    crate::isi::oracle::RevokeTwitterBinding,
+    crate::isi::soradns::SubmitDirectoryDraft,
+    crate::isi::soradns::PublishDirectory,
+    crate::isi::soradns::RevokeResolver,
+    crate::isi::soradns::UnrevokeResolver,
+    crate::isi::soradns::AddReleaseSigner,
+    crate::isi::soradns::RemoveReleaseSigner,
+    crate::isi::soradns::SetDirectoryRotationPolicy,
+    crate::isi::staking::RegisterPublicLaneValidator,
+    crate::isi::staking::BondPublicLaneStake,
+    crate::isi::staking::SchedulePublicLaneUnbond,
+    crate::isi::staking::FinalizePublicLaneUnbond,
+    crate::isi::staking::SlashPublicLaneValidator,
+    crate::isi::staking::CancelConsensusEvidencePenalty,
+    crate::isi::staking::RecordPublicLaneRewards,
+    crate::isi::staking::ClaimPublicLaneRewards,
+    crate::isi::confidential::PublishPedersenParams,
+    crate::isi::confidential::SetPedersenParamsLifecycle,
+    crate::isi::confidential::PublishPoseidonParams,
+    crate::isi::confidential::SetPoseidonParamsLifecycle,
 );
-impl From<crate::isi::sorafs::SetSorafsPopIssuerPolicy> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SetSorafsPopIssuerPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::CommitSorafsPopCredentialBatch> for InstructionBox {
-    fn from(i: crate::isi::sorafs::CommitSorafsPopCredentialBatch) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::PublishSorafsPopRevocationList> for InstructionBox {
-    fn from(i: crate::isi::sorafs::PublishSorafsPopRevocationList) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SetSorafsModerationPolicy> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SetSorafsModerationPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SubmitSorafsModerationAppeal> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SubmitSorafsModerationAppeal) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::RegisterSorafsModerationJurorEligibility> for InstructionBox {
-    fn from(i: crate::isi::sorafs::RegisterSorafsModerationJurorEligibility) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::FinalizeSorafsModerationSortition> for InstructionBox {
-    fn from(i: crate::isi::sorafs::FinalizeSorafsModerationSortition) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::AcceptSorafsModerationJurorAssignment> for InstructionBox {
-    fn from(i: crate::isi::sorafs::AcceptSorafsModerationJurorAssignment) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::ActivateSorafsModerationCase> for InstructionBox {
-    fn from(i: crate::isi::sorafs::ActivateSorafsModerationCase) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SubmitSorafsModerationCommit> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SubmitSorafsModerationCommit) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::RaiseSorafsModerationChallenge> for InstructionBox {
-    fn from(i: crate::isi::sorafs::RaiseSorafsModerationChallenge) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::ResolveSorafsModerationChallenge> for InstructionBox {
-    fn from(i: crate::isi::sorafs::ResolveSorafsModerationChallenge) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SubmitSorafsModerationReveal> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SubmitSorafsModerationReveal) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::FinalizeSorafsModerationCase> for InstructionBox {
-    fn from(i: crate::isi::sorafs::FinalizeSorafsModerationCase) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::space_directory::PublishSpaceDirectoryManifest> for InstructionBox {
-    fn from(i: crate::isi::space_directory::PublishSpaceDirectoryManifest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::space_directory::RevokeSpaceDirectoryManifest> for InstructionBox {
-    fn from(i: crate::isi::space_directory::RevokeSpaceDirectoryManifest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::space_directory::ExpireSpaceDirectoryManifest> for InstructionBox {
-    fn from(i: crate::isi::space_directory::ExpireSpaceDirectoryManifest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::alias_setup::EnsureAlias> for InstructionBox {
-    fn from(i: crate::isi::alias_setup::EnsureAlias) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::alias_setup::RenewAliasLease> for InstructionBox {
-    fn from(i: crate::isi::alias_setup::RenewAliasLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::alias_setup::ConfigureAliasAutoRenew> for InstructionBox {
-    fn from(i: crate::isi::alias_setup::ConfigureAliasAutoRenew) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::alias_setup::RebindAccountAlias> for InstructionBox {
-    fn from(i: crate::isi::alias_setup::RebindAccountAlias) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::alias_setup::CompareAndSetPrimaryAccountAlias> for InstructionBox {
-    fn from(i: crate::isi::alias_setup::CompareAndSetPrimaryAccountAlias) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_alias_lease::AcquireAccountAliasLease> for InstructionBox {
-    fn from(i: crate::isi::account_alias_lease::AcquireAccountAliasLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::domain_link::SetAccountAliasBinding> for InstructionBox {
-    fn from(i: crate::isi::domain_link::SetAccountAliasBinding) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_recovery::ReplaceAccountController> for InstructionBox {
-    fn from(i: crate::isi::account_recovery::ReplaceAccountController) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_recovery::SetAccountRecoveryPolicy> for InstructionBox {
-    fn from(i: crate::isi::account_recovery::SetAccountRecoveryPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_recovery::ClearAccountRecoveryPolicy> for InstructionBox {
-    fn from(i: crate::isi::account_recovery::ClearAccountRecoveryPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_recovery::ProposeAccountRecovery> for InstructionBox {
-    fn from(i: crate::isi::account_recovery::ProposeAccountRecovery) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_recovery::ApproveAccountRecovery> for InstructionBox {
-    fn from(i: crate::isi::account_recovery::ApproveAccountRecovery) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_recovery::CancelAccountRecovery> for InstructionBox {
-    fn from(i: crate::isi::account_recovery::CancelAccountRecovery) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_recovery::FinalizeAccountRecovery> for InstructionBox {
-    fn from(i: crate::isi::account_recovery::FinalizeAccountRecovery) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::contract_alias::SetContractAlias> for InstructionBox {
-    fn from(i: crate::isi::contract_alias::SetContractAlias) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-// Allow direct boxing of Musubi package registry instructions.
-impl From<crate::isi::musubi::PublishMusubiRelease> for InstructionBox {
-    fn from(i: crate::isi::musubi::PublishMusubiRelease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::musubi::YankMusubiRelease> for InstructionBox {
-    fn from(i: crate::isi::musubi::YankMusubiRelease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::musubi::SetMusubiShortAlias> for InstructionBox {
-    fn from(i: crate::isi::musubi::SetMusubiShortAlias) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::musubi::AssertMusubiReleaseExists> for InstructionBox {
-    fn from(i: crate::isi::musubi::AssertMusubiReleaseExists) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::offline::TopUpKagemushaRecursiveV4> for InstructionBox {
-    fn from(i: crate::isi::offline::TopUpKagemushaRecursiveV4) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::offline::RedeemKagemushaRecursiveV4> for InstructionBox {
-    fn from(i: crate::isi::offline::RedeemKagemushaRecursiveV4) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::offline::ActivateKagemushaRecursiveReleaseV4> for InstructionBox {
-    fn from(i: crate::isi::offline::ActivateKagemushaRecursiveReleaseV4) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::offline::RegisterOfflineDeviceAttestation> for InstructionBox {
-    fn from(i: crate::isi::offline::RegisterOfflineDeviceAttestation) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::offline::SetOfflineDeviceAttestationPolicy> for InstructionBox {
-    fn from(i: crate::isi::offline::SetOfflineDeviceAttestationPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-// Allow direct boxing of oracle feed instructions.
-impl From<crate::isi::oracle::RegisterOracleFeed> for InstructionBox {
-    fn from(i: crate::isi::oracle::RegisterOracleFeed) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::oracle::SubmitOracleObservation> for InstructionBox {
-    fn from(i: crate::isi::oracle::SubmitOracleObservation) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::oracle::AggregateOracleFeed> for InstructionBox {
-    fn from(i: crate::isi::oracle::AggregateOracleFeed) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::oracle::OpenOracleDispute> for InstructionBox {
-    fn from(i: crate::isi::oracle::OpenOracleDispute) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::oracle::ResolveOracleDispute> for InstructionBox {
-    fn from(i: crate::isi::oracle::ResolveOracleDispute) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::oracle::ProposeOracleChange> for InstructionBox {
-    fn from(i: crate::isi::oracle::ProposeOracleChange) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::oracle::VoteOracleChangeStage> for InstructionBox {
-    fn from(i: crate::isi::oracle::VoteOracleChangeStage) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::oracle::RollbackOracleChange> for InstructionBox {
-    fn from(i: crate::isi::oracle::RollbackOracleChange) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::oracle::SubmitDefiOracleAttestation> for InstructionBox {
-    fn from(i: crate::isi::oracle::SubmitDefiOracleAttestation) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::oracle::RecordTwitterBinding> for InstructionBox {
-    fn from(i: crate::isi::oracle::RecordTwitterBinding) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::oracle::RevokeTwitterBinding> for InstructionBox {
-    fn from(i: crate::isi::oracle::RevokeTwitterBinding) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-// Allow direct boxing of SoraDNS resolver-directory instructions.
-impl From<crate::isi::soradns::SubmitDirectoryDraft> for InstructionBox {
-    fn from(i: crate::isi::soradns::SubmitDirectoryDraft) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::soradns::PublishDirectory> for InstructionBox {
-    fn from(i: crate::isi::soradns::PublishDirectory) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::soradns::RevokeResolver> for InstructionBox {
-    fn from(i: crate::isi::soradns::RevokeResolver) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::soradns::UnrevokeResolver> for InstructionBox {
-    fn from(i: crate::isi::soradns::UnrevokeResolver) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::soradns::AddReleaseSigner> for InstructionBox {
-    fn from(i: crate::isi::soradns::AddReleaseSigner) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::soradns::RemoveReleaseSigner> for InstructionBox {
-    fn from(i: crate::isi::soradns::RemoveReleaseSigner) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::soradns::SetDirectoryRotationPolicy> for InstructionBox {
-    fn from(i: crate::isi::soradns::SetDirectoryRotationPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-// Allow direct boxing of public lane staking instructions.
-impl From<crate::isi::staking::RegisterPublicLaneValidator> for InstructionBox {
-    fn from(i: crate::isi::staking::RegisterPublicLaneValidator) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::staking::BondPublicLaneStake> for InstructionBox {
-    fn from(i: crate::isi::staking::BondPublicLaneStake) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::staking::SchedulePublicLaneUnbond> for InstructionBox {
-    fn from(i: crate::isi::staking::SchedulePublicLaneUnbond) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::staking::FinalizePublicLaneUnbond> for InstructionBox {
-    fn from(i: crate::isi::staking::FinalizePublicLaneUnbond) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::staking::SlashPublicLaneValidator> for InstructionBox {
-    fn from(i: crate::isi::staking::SlashPublicLaneValidator) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::staking::CancelConsensusEvidencePenalty> for InstructionBox {
-    fn from(i: crate::isi::staking::CancelConsensusEvidencePenalty) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::staking::RecordPublicLaneRewards> for InstructionBox {
-    fn from(i: crate::isi::staking::RecordPublicLaneRewards) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::staking::ClaimPublicLaneRewards> for InstructionBox {
-    fn from(i: crate::isi::staking::ClaimPublicLaneRewards) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-// Allow direct boxing of confidential parameter registry instructions
-impl From<crate::isi::confidential::PublishPedersenParams> for InstructionBox {
-    fn from(i: crate::isi::confidential::PublishPedersenParams) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::confidential::SetPedersenParamsLifecycle> for InstructionBox {
-    fn from(i: crate::isi::confidential::SetPedersenParamsLifecycle) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::confidential::PublishPoseidonParams> for InstructionBox {
-    fn from(i: crate::isi::confidential::PublishPoseidonParams) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::confidential::SetPoseidonParamsLifecycle> for InstructionBox {
-    fn from(i: crate::isi::confidential::SetPoseidonParamsLifecycle) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
 // Allow direct boxing of governance instructions
 #[cfg(feature = "governance")]
-impl From<crate::isi::governance::ProposeDeployContract> for InstructionBox {
-    fn from(i: crate::isi::governance::ProposeDeployContract) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-#[cfg(feature = "governance")]
-impl From<crate::isi::governance::ProposeRuntimeUpgradeProposal> for InstructionBox {
-    fn from(i: crate::isi::governance::ProposeRuntimeUpgradeProposal) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-#[cfg(feature = "governance")]
-impl From<crate::isi::governance::ProposeSccpRouteGovernance> for InstructionBox {
-    fn from(i: crate::isi::governance::ProposeSccpRouteGovernance) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-#[cfg(feature = "governance")]
-impl From<crate::isi::governance::ProposeValidationFeePolicy> for InstructionBox {
-    fn from(i: crate::isi::governance::ProposeValidationFeePolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-#[cfg(feature = "governance")]
-impl From<crate::isi::governance::ProposeValidationFeePayoutLifecycle> for InstructionBox {
-    fn from(i: crate::isi::governance::ProposeValidationFeePayoutLifecycle) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-#[cfg(feature = "governance")]
-impl From<crate::isi::governance::CastZkBallot> for InstructionBox {
-    fn from(i: crate::isi::governance::CastZkBallot) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-#[cfg(feature = "governance")]
-impl From<crate::isi::governance::CastPlainBallot> for InstructionBox {
-    fn from(i: crate::isi::governance::CastPlainBallot) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-#[cfg(feature = "governance")]
-impl From<crate::isi::governance::SlashGovernanceLock> for InstructionBox {
-    fn from(i: crate::isi::governance::SlashGovernanceLock) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-#[cfg(feature = "governance")]
-impl From<crate::isi::governance::RestituteGovernanceLock> for InstructionBox {
-    fn from(i: crate::isi::governance::RestituteGovernanceLock) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
+impl_direct_instruction_box!(
+    crate::isi::governance::ProposeDeployContract,
+    crate::isi::governance::ProposeRuntimeUpgradeProposal,
+    crate::isi::governance::ProposeSccpRouteGovernance,
+    crate::isi::governance::ProposeValidationFeePolicy,
+    crate::isi::governance::ProposeValidationFeePayoutLifecycle,
+    crate::isi::governance::CastZkBallot,
+    crate::isi::governance::CastPlainBallot,
+    crate::isi::governance::SlashGovernanceLock,
+    crate::isi::governance::RestituteGovernanceLock,
+);
 // Allow direct boxing of asset metadata helpers
-impl From<crate::isi::transparent::SetAssetKeyValue> for InstructionBox {
-    fn from(i: crate::isi::transparent::SetAssetKeyValue) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::transparent::RemoveAssetKeyValue> for InstructionBox {
-    fn from(i: crate::isi::transparent::RemoveAssetKeyValue) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::transparent::AddSignatory> for InstructionBox {
-    fn from(i: crate::isi::transparent::AddSignatory) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::transparent::RemoveSignatory> for InstructionBox {
-    fn from(i: crate::isi::transparent::RemoveSignatory) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-
-impl From<crate::isi::transparent::SetAccountQuorum> for InstructionBox {
-    fn from(i: crate::isi::transparent::SetAccountQuorum) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(
+    crate::isi::transparent::SetAssetKeyValue,
+    crate::isi::transparent::RemoveAssetKeyValue,
+    crate::isi::transparent::AddSignatory,
+    crate::isi::transparent::RemoveSignatory,
+    crate::isi::transparent::SetAccountQuorum,
+);
 #[cfg(feature = "governance")]
-impl From<crate::isi::governance::EnactReferendum> for InstructionBox {
-    fn from(i: crate::isi::governance::EnactReferendum) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-#[cfg(feature = "governance")]
-impl From<crate::isi::governance::FinalizeReferendum> for InstructionBox {
-    fn from(i: crate::isi::governance::FinalizeReferendum) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-#[cfg(feature = "governance")]
-impl From<crate::isi::governance::ApproveGovernanceProposal> for InstructionBox {
-    fn from(i: crate::isi::governance::ApproveGovernanceProposal) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-#[cfg(feature = "governance")]
-impl From<crate::isi::governance::CastParliamentBallot> for InstructionBox {
-    fn from(i: crate::isi::governance::CastParliamentBallot) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::ministry::SubmitAgendaProposal> for InstructionBox {
-    fn from(i: crate::isi::ministry::SubmitAgendaProposal) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(
+    crate::isi::governance::EnactReferendum,
+    crate::isi::governance::FinalizeReferendum,
+    crate::isi::governance::ApproveGovernanceProposal,
+    crate::isi::governance::CastParliamentBallot,
+);
+impl_direct_instruction_box!(crate::isi::ministry::SubmitAgendaProposal,);
 
 /// Object-safe cloning support for [`Instruction`] trait objects.
 pub trait InstructionDynClone {

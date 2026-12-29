@@ -1,4 +1,73 @@
 
+    fn read_snapshot_for_state_with_zk(
+        store_dir: &Path,
+        kura: &Arc<Kura>,
+        state: &State,
+        key_pair: &KeyPair,
+        zk: &iroha_config::parameters::actual::Zk,
+        #[cfg(feature = "telemetry")] telemetry: StateTelemetry,
+    ) -> Result<State, TryReadError> {
+        try_read_snapshot(
+            store_dir,
+            kura,
+            LiveQueryStore::start_test,
+            BlockCount(state.view().height()),
+            TEST_CHUNK_SIZE,
+            key_pair.public_key(),
+            &state.chain_id,
+            zk,
+            #[cfg(feature = "telemetry")]
+            telemetry,
+        )
+    }
+
+    fn read_snapshot_for_state(
+        store_dir: &Path,
+        kura: &Arc<Kura>,
+        state: &State,
+        key_pair: &KeyPair,
+        #[cfg(feature = "telemetry")] telemetry: StateTelemetry,
+    ) -> Result<State, TryReadError> {
+        read_snapshot_for_state_with_zk(
+            store_dir,
+            kura,
+            state,
+            key_pair,
+            &crate::state::default_zk_config(),
+            #[cfg(feature = "telemetry")]
+            telemetry,
+        )
+    }
+
+    fn write_snapshot_signature_fixture(
+        key_pair: KeyPair,
+    ) -> (tempfile::TempDir, std::path::PathBuf, State, KeyPair) {
+        let tmp_root = tempdir().expect("temporary snapshot root");
+        let store_dir = tmp_root.path().join("snapshot");
+        let state = state_factory();
+        try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).expect("snapshot write");
+        (tmp_root, store_dir, state, key_pair)
+    }
+
+    fn snapshot_signature_read_error(
+        store_dir: &Path,
+        state: &State,
+        key_pair: &KeyPair,
+        rejection_message: &str,
+    ) -> TryReadError {
+        match read_snapshot_for_state(
+            store_dir,
+            &Kura::blank_kura_for_testing(),
+            state,
+            key_pair,
+            #[cfg(feature = "telemetry")]
+            StateTelemetry::default(),
+        ) {
+            Ok(_) => panic!("{rejection_message}"),
+            Err(error) => error,
+        }
+    }
+
     #[self::test]
     async fn creates_all_dirs_while_writing_snapshots() {
         let tmp_root = tempdir().unwrap();
@@ -22,15 +91,11 @@
 
         try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).unwrap();
         let kura = Kura::blank_kura_for_testing();
-        let snapshot_state = try_read_snapshot(
+        let snapshot_state = read_snapshot_for_state(
             &store_dir,
             &kura,
-            LiveQueryStore::start_test,
-            BlockCount(state.view().height()),
-            TEST_CHUNK_SIZE,
-            key_pair.public_key(),
-            &state.chain_id,
-            &crate::state::default_zk_config(),
+            &state,
+            &key_pair,
             #[cfg(feature = "telemetry")]
             StateTelemetry::new(<_>::default(), true),
         )
@@ -248,15 +313,11 @@
         let payload = std::fs::read(current_generation_artifact(&store_dir, SNAPSHOT_FILE_NAME))
             .expect("read signed snapshot payload");
         let kura = Kura::blank_kura_for_testing();
-        let restored = try_read_snapshot(
+        let restored = read_snapshot_for_state(
             &store_dir,
             &kura,
-            LiveQueryStore::start_test,
-            BlockCount(0),
-            TEST_CHUNK_SIZE,
-            key_pair.public_key(),
-            &state.chain_id,
-            &crate::state::default_zk_config(),
+            &state,
+            &key_pair,
             #[cfg(feature = "telemetry")]
             StateTelemetry::new(<_>::default(), true),
         )
@@ -449,15 +510,11 @@
             let store_dir = tmp_root.path().join(label);
             let adversarial_bytes = exact_snapshot_payload_bytes(&state);
             write_snapshot_bundle_from_bytes(&store_dir, &adversarial_bytes, &snapshot_key);
-            let error = match try_read_snapshot(
+            let error = match read_snapshot_for_state(
                 &store_dir,
                 &kura,
-                LiveQueryStore::start_test,
-                BlockCount(1),
-                TEST_CHUNK_SIZE,
-                snapshot_key.public_key(),
-                &state.chain_id,
-                &crate::state::default_zk_config(),
+                &state,
+                &snapshot_key,
                 #[cfg(feature = "telemetry")]
                 StateTelemetry::new(<_>::default(), true),
             ) {
@@ -509,15 +566,11 @@
             json::from_slice(&snapshot_bytes).expect("snapshot JSON should parse");
         assert!(snapshot_world_has_field(&snapshot_value, "sccp_registry"));
 
-        let snapshot_state = try_read_snapshot(
+        let snapshot_state = read_snapshot_for_state(
             &store_dir,
             &kura,
-            LiveQueryStore::start_test,
-            BlockCount(state.view().height()),
-            TEST_CHUNK_SIZE,
-            key_pair.public_key(),
-            &state.chain_id,
-            &crate::state::default_zk_config(),
+            &state,
+            &key_pair,
             #[cfg(feature = "telemetry")]
             StateTelemetry::new(<_>::default(), true),
         )
@@ -575,15 +628,11 @@
             let key_pair = checked_random_snapshot_keypair();
             write_snapshot_bundle_from_bytes(&store_dir, serialized.as_bytes(), &key_pair);
 
-            let error = match try_read_snapshot(
+            let error = match read_snapshot_for_state(
                 &store_dir,
                 &kura,
-                LiveQueryStore::start_test,
-                BlockCount(0),
-                TEST_CHUNK_SIZE,
-                key_pair.public_key(),
-                &state.chain_id,
-                &crate::state::default_zk_config(),
+                &state,
+                &key_pair,
                 #[cfg(feature = "telemetry")]
                 StateTelemetry::new(<_>::default(), true),
             ) {
@@ -616,14 +665,11 @@
         let mut serialized = String::new();
         serialize_state_snapshot(&state, &mut serialized, true);
         write_snapshot_bundle_from_bytes(&store_dir, serialized.as_bytes(), &key_pair);
-        let restored = try_read_snapshot(
+        let restored = read_snapshot_for_state_with_zk(
             &store_dir,
             &kura,
-            LiveQueryStore::start_test,
-            BlockCount(1),
-            TEST_CHUNK_SIZE,
-            key_pair.public_key(),
-            &state.chain_id,
+            &state,
+            &key_pair,
             &state.zk_snapshot(),
             #[cfg(feature = "telemetry")]
             StateTelemetry::new(<_>::default(), true),
@@ -655,14 +701,11 @@
         serialize_state_snapshot(&state, &mut serialized, true);
         write_snapshot_bundle_from_bytes(&store_dir, serialized.as_bytes(), &key_pair);
 
-        let error = match try_read_snapshot(
+        let error = match read_snapshot_for_state_with_zk(
             &store_dir,
             &kura,
-            LiveQueryStore::start_test,
-            BlockCount(1),
-            TEST_CHUNK_SIZE,
-            key_pair.public_key(),
-            &state.chain_id,
+            &state,
+            &key_pair,
             &state.zk_snapshot(),
             #[cfg(feature = "telemetry")]
             StateTelemetry::new(<_>::default(), true),
@@ -743,15 +786,11 @@
             let key_pair = checked_random_snapshot_keypair();
             write_snapshot_bundle_from_bytes(&store_dir, serialized.as_bytes(), &key_pair);
 
-            let result = try_read_snapshot(
+            let result = read_snapshot_for_state(
                 &store_dir,
                 &kura,
-                LiveQueryStore::start_test,
-                BlockCount(0),
-                TEST_CHUNK_SIZE,
-                key_pair.public_key(),
-                &state.chain_id,
-                &crate::state::default_zk_config(),
+                &state,
+                &key_pair,
                 #[cfg(feature = "telemetry")]
                 StateTelemetry::new(<_>::default(), true),
             );
@@ -1043,14 +1082,11 @@
                 .expect("read exact retained SCCP material")
                 .expect("exact retained SCCP material exists");
 
-            let error = match try_read_snapshot(
+            let error = match read_snapshot_for_state_with_zk(
                 &store_dir,
                 &kura,
-                LiveQueryStore::start_test,
-                BlockCount(1),
-                TEST_CHUNK_SIZE,
-                key_pair.public_key(),
-                &state.chain_id,
+                &state,
+                &key_pair,
                 &state.zk_snapshot(),
                 #[cfg(feature = "telemetry")]
                 StateTelemetry::new(<_>::default(), true),
@@ -1114,15 +1150,11 @@
             "new snapshots must carry exact SCCP pending usage"
         );
 
-        let snapshot_state = try_read_snapshot(
+        let snapshot_state = read_snapshot_for_state(
             &store_dir,
             &kura,
-            LiveQueryStore::start_test,
-            BlockCount(state.view().height()),
-            TEST_CHUNK_SIZE,
-            key_pair.public_key(),
-            &state.chain_id,
-            &crate::state::default_zk_config(),
+            &state,
+            &key_pair,
             #[cfg(feature = "telemetry")]
             StateTelemetry::new(<_>::default(), true),
         )
@@ -1211,14 +1243,11 @@
         incompatible.sccp.max_pending_outbound_payload_bytes =
             NonZeroU64::new(payload_bytes - 1).expect("fixture payload exceeds one byte");
 
-        let error = match try_read_snapshot(
+        let error = match read_snapshot_for_state_with_zk(
             &store_dir,
             &kura,
-            LiveQueryStore::start_test,
-            BlockCount(1),
-            TEST_CHUNK_SIZE,
-            key_pair.public_key(),
-            &state.chain_id,
+            &state,
+            &key_pair,
             &incompatible,
             #[cfg(feature = "telemetry")]
             StateTelemetry::new(<_>::default(), true),
@@ -1309,12 +1338,8 @@
 
     #[self::test]
     async fn snapshot_write_signature_file_uses_checked_signing_and_verifies_digest() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
-
-        try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).expect("snapshot write");
+        let (_tmp_root, store_dir, _state, key_pair) =
+            write_snapshot_signature_fixture(checked_random_snapshot_keypair());
 
         let digest_hex = std::fs::read_to_string(current_generation_artifact(
             &store_dir,
@@ -1336,12 +1361,8 @@
 
     #[self::test]
     async fn snapshot_read_rejects_wrong_key_signature_for_matching_digest() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
-
-        try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).expect("snapshot write");
+        let (_tmp_root, store_dir, state, key_pair) =
+            write_snapshot_signature_fixture(checked_random_snapshot_keypair());
 
         let digest_hex = std::fs::read_to_string(current_generation_artifact(
             &store_dir,
@@ -1358,95 +1379,59 @@
         )
         .expect("replace snapshot signature");
 
-        let Err(error) = try_read_snapshot(
+        let error = snapshot_signature_read_error(
             &store_dir,
-            &Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test,
-            BlockCount(state.view().height()),
-            TEST_CHUNK_SIZE,
-            key_pair.public_key(),
-            &state.chain_id,
-            &crate::state::default_zk_config(),
-            #[cfg(feature = "telemetry")]
-            StateTelemetry::default(),
-        ) else {
-            panic!("snapshot with wrong-key signature should be rejected")
-        };
+            &state,
+            &key_pair,
+            "snapshot with wrong-key signature should be rejected",
+        );
 
         assert!(matches!(error, TryReadError::SignatureInvalid(_)));
     }
 
     #[self::test]
     async fn snapshot_read_rejects_noncanonical_uppercase_signature_hex() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
-
-        try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).expect("snapshot write");
+        let (_tmp_root, store_dir, state, key_pair) =
+            write_snapshot_signature_fixture(checked_random_snapshot_keypair());
         let signature_path = current_generation_artifact(&store_dir, SNAPSHOT_SIGNATURE_FILE_NAME);
         let signature_hex = std::fs::read_to_string(&signature_path).expect("signature hex");
         std::fs::write(&signature_path, signature_hex.to_ascii_uppercase())
             .expect("replace signature with equivalent noncanonical hex");
 
-        let Err(error) = try_read_snapshot(
+        let error = snapshot_signature_read_error(
             &store_dir,
-            &Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test,
-            BlockCount(state.view().height()),
-            TEST_CHUNK_SIZE,
-            key_pair.public_key(),
-            &state.chain_id,
-            &crate::state::default_zk_config(),
-            #[cfg(feature = "telemetry")]
-            StateTelemetry::default(),
-        ) else {
-            panic!("uppercase signature hex must not be accepted");
-        };
+            &state,
+            &key_pair,
+            "uppercase signature hex must not be accepted",
+        );
 
         assert!(matches!(error, TryReadError::SignatureMalformed(_)));
     }
 
     #[self::test]
     async fn snapshot_read_rejects_all_zero_signature_sidecar_before_verification() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
-
-        try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).expect("snapshot write");
+        let (_tmp_root, store_dir, state, key_pair) =
+            write_snapshot_signature_fixture(checked_random_snapshot_keypair());
         std::fs::write(
             current_generation_artifact(&store_dir, SNAPSHOT_SIGNATURE_FILE_NAME),
             "00".repeat(64),
         )
         .expect("replace snapshot signature");
 
-        let Err(error) = try_read_snapshot(
+        let error = snapshot_signature_read_error(
             &store_dir,
-            &Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test,
-            BlockCount(state.view().height()),
-            TEST_CHUNK_SIZE,
-            key_pair.public_key(),
-            &state.chain_id,
-            &crate::state::default_zk_config(),
-            #[cfg(feature = "telemetry")]
-            StateTelemetry::default(),
-        ) else {
-            panic!("snapshot with all-zero signature should be rejected")
-        };
+            &state,
+            &key_pair,
+            "snapshot with all-zero signature should be rejected",
+        );
 
         assert!(matches!(error, TryReadError::SignatureMalformed(_)));
     }
 
     #[self::test]
     async fn snapshot_read_rejects_malformed_ed25519_signature_r_before_verification() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
-
-        try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).expect("snapshot write");
+        let (_tmp_root, store_dir, state, key_pair) =
+            write_snapshot_signature_fixture(checked_random_snapshot_keypair());
         let signature_hex = std::fs::read_to_string(current_generation_artifact(
             &store_dir,
             SNAPSHOT_SIGNATURE_FILE_NAME,
@@ -1466,20 +1451,12 @@
             )
             .expect("replace snapshot signature");
 
-            let Err(error) = try_read_snapshot(
+            let error = snapshot_signature_read_error(
                 &store_dir,
-                &Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test,
-                BlockCount(state.view().height()),
-                TEST_CHUNK_SIZE,
-                key_pair.public_key(),
-                &state.chain_id,
-                &crate::state::default_zk_config(),
-                #[cfg(feature = "telemetry")]
-                StateTelemetry::default(),
-            ) else {
-                panic!("snapshot with malformed Ed25519 signature R should be rejected")
-            };
+                &state,
+                &key_pair,
+                "snapshot with malformed Ed25519 signature R should be rejected",
+            );
 
             assert!(
                 matches!(error, TryReadError::SignatureMalformed(_)),
@@ -1490,14 +1467,10 @@
 
     #[self::test]
     async fn snapshot_read_rejects_malformed_mldsa_signature_lengths_before_verification() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
         let key_pair =
             KeyPair::try_from_seed(b"snapshot-mldsa-signature".to_vec(), Algorithm::MlDsa)
                 .expect("snapshot ML-DSA fixture key generation should succeed");
-
-        try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).expect("snapshot write");
+        let (_tmp_root, store_dir, state, key_pair) = write_snapshot_signature_fixture(key_pair);
         let signature_hex = std::fs::read_to_string(current_generation_artifact(
             &store_dir,
             SNAPSHOT_SIGNATURE_FILE_NAME,
@@ -1522,20 +1495,12 @@
             )
             .expect("replace snapshot signature");
 
-            let Err(error) = try_read_snapshot(
+            let error = snapshot_signature_read_error(
                 &store_dir,
-                &Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test,
-                BlockCount(state.view().height()),
-                TEST_CHUNK_SIZE,
-                key_pair.public_key(),
-                &state.chain_id,
-                &crate::state::default_zk_config(),
-                #[cfg(feature = "telemetry")]
-                StateTelemetry::default(),
-            ) else {
-                panic!("snapshot with malformed ML-DSA signature length should be rejected")
-            };
+                &state,
+                &key_pair,
+                "snapshot with malformed ML-DSA signature length should be rejected",
+            );
 
             assert!(
                 matches!(error, TryReadError::SignatureMalformed(_)),
@@ -1568,15 +1533,11 @@
             "new snapshots must carry Kagemusha replay keys"
         );
 
-        let snapshot_state = try_read_snapshot(
+        let snapshot_state = read_snapshot_for_state(
             &store_dir,
             &Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test,
-            BlockCount(state.view().height()),
-            TEST_CHUNK_SIZE,
-            key_pair.public_key(),
-            &state.chain_id,
-            &crate::state::default_zk_config(),
+            &state,
+            &key_pair,
             #[cfg(feature = "telemetry")]
             StateTelemetry::new(<_>::default(), true),
         )
@@ -1617,15 +1578,11 @@
 
         write_snapshot_bundle_from_bytes(&store_dir, &legacy_bytes, &key_pair);
 
-        let error = match try_read_snapshot(
+        let error = match read_snapshot_for_state(
             &store_dir,
             &kura,
-            LiveQueryStore::start_test,
-            BlockCount(state.view().height()),
-            TEST_CHUNK_SIZE,
-            key_pair.public_key(),
-            &state.chain_id,
-            &crate::state::default_zk_config(),
+            &state,
+            &key_pair,
             #[cfg(feature = "telemetry")]
             StateTelemetry::new(<_>::default(), true),
         ) {
@@ -1651,15 +1608,11 @@
 
         write_snapshot_bundle_from_bytes(&store_dir, &legacy_bytes, &key_pair);
 
-        let error = match try_read_snapshot(
+        let error = match read_snapshot_for_state(
             &store_dir,
             &kura,
-            LiveQueryStore::start_test,
-            BlockCount(state.view().height()),
-            TEST_CHUNK_SIZE,
-            key_pair.public_key(),
-            &state.chain_id,
-            &crate::state::default_zk_config(),
+            &state,
+            &key_pair,
             #[cfg(feature = "telemetry")]
             StateTelemetry::new(<_>::default(), true),
         ) {

@@ -82,6 +82,111 @@ pub(crate) trait DeliveryRecord {
     fn set_signed_transaction(&mut self, transaction: Option<Self::Transaction>);
 }
 
+/// Mutable view over the byte-backed delivery fields embedded in typed checkpoints.
+///
+/// Keeping this as a view preserves every domain checkpoint's v1 wire layout while
+/// ensuring the shared transition functions are monomorphized only once for the
+/// four forwarders that retain canonical transaction bytes.
+pub(crate) struct ByteDeliveryMut<'a> {
+    state: &'a mut StoredDeliveryStateV1,
+    attempts: &'a mut u32,
+    baseline_finalized_height: &'a mut u64,
+    baseline_finalized_block_hash: &'a mut [u8; 32],
+    signed_transaction_bytes: &'a mut Option<Vec<u8>>,
+}
+
+impl<'a> ByteDeliveryMut<'a> {
+    /// Borrow one typed checkpoint entry's common delivery fields.
+    pub(crate) fn new(
+        state: &'a mut StoredDeliveryStateV1,
+        attempts: &'a mut u32,
+        baseline_finalized_height: &'a mut u64,
+        baseline_finalized_block_hash: &'a mut [u8; 32],
+        signed_transaction_bytes: &'a mut Option<Vec<u8>>,
+    ) -> Self {
+        Self {
+            state,
+            attempts,
+            baseline_finalized_height,
+            baseline_finalized_block_hash,
+            signed_transaction_bytes,
+        }
+    }
+}
+
+impl DeliveryRecord for ByteDeliveryMut<'_> {
+    type Transaction = Vec<u8>;
+
+    fn delivery_state(&self) -> StoredDeliveryStateV1 {
+        *self.state
+    }
+
+    fn set_delivery_state(&mut self, state: StoredDeliveryStateV1) {
+        *self.state = state;
+    }
+
+    fn attempts(&self) -> u32 {
+        *self.attempts
+    }
+
+    fn set_attempts(&mut self, attempts: u32) {
+        *self.attempts = attempts;
+    }
+
+    fn baseline_finalized_height(&self) -> u64 {
+        *self.baseline_finalized_height
+    }
+
+    fn set_baseline_finalized_height(&mut self, height: u64) {
+        *self.baseline_finalized_height = height;
+    }
+
+    fn baseline_finalized_block_hash(&self) -> [u8; 32] {
+        *self.baseline_finalized_block_hash
+    }
+
+    fn set_baseline_finalized_block_hash(&mut self, block_hash: [u8; 32]) {
+        *self.baseline_finalized_block_hash = block_hash;
+    }
+
+    fn signed_transaction(&self) -> Option<&Self::Transaction> {
+        self.signed_transaction_bytes.as_ref()
+    }
+
+    fn set_signed_transaction(&mut self, transaction: Option<Self::Transaction>) {
+        *self.signed_transaction_bytes = transaction;
+    }
+}
+
+/// Immutable byte-delivery fields used by checkpoint and runtime validation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ByteDeliverySnapshot<'a> {
+    state: StoredDeliveryStateV1,
+    attempts: u32,
+    baseline_finalized_height: u64,
+    baseline_finalized_block_hash: [u8; 32],
+    signed_transaction_bytes: Option<&'a [u8]>,
+}
+
+impl<'a> ByteDeliverySnapshot<'a> {
+    /// Capture the common delivery fields without copying an envelope.
+    pub(crate) const fn new(
+        state: StoredDeliveryStateV1,
+        attempts: u32,
+        baseline_finalized_height: u64,
+        baseline_finalized_block_hash: [u8; 32],
+        signed_transaction_bytes: Option<&'a [u8]>,
+    ) -> Self {
+        Self {
+            state,
+            attempts,
+            baseline_finalized_height,
+            baseline_finalized_block_hash,
+            signed_transaction_bytes,
+        }
+    }
+}
+
 /// Finalized block anchor used to prove retry absence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FinalizedCursorV1 {
@@ -149,6 +254,144 @@ pub(crate) fn validate_delivery<R: DeliveryRecord>(entry: &R, max_attempts: u32)
         }
     };
     valid_state && entry.attempts() <= max_attempts
+}
+
+/// Validate byte-backed delivery fields whose finalized cursor is retained from admission.
+///
+/// `require_active_attempt` distinguishes the legacy appeal-finance v1 checkpoint,
+/// which accepted zero-attempt active states, from the reserve, repair, and
+/// orderbook checkpoints that require an attempt for `Signing` and later states.
+pub(crate) fn validate_retained_cursor_byte_delivery(
+    delivery: ByteDeliverySnapshot<'_>,
+    max_attempts: u32,
+    require_active_attempt: bool,
+) -> bool {
+    let has_baseline = delivery.baseline_finalized_height != 0
+        && delivery.baseline_finalized_block_hash != [0; 32];
+    let active_attempt_is_valid = !require_active_attempt || delivery.attempts != 0;
+    let state_is_valid = match delivery.state {
+        StoredDeliveryStateV1::Ready => delivery.signed_transaction_bytes.is_none(),
+        StoredDeliveryStateV1::Signing => {
+            delivery.signed_transaction_bytes.is_none() && active_attempt_is_valid
+        }
+        StoredDeliveryStateV1::Signed
+        | StoredDeliveryStateV1::Ambiguous
+        | StoredDeliveryStateV1::Submitted => {
+            delivery.signed_transaction_bytes.is_some() && active_attempt_is_valid
+        }
+    };
+    has_baseline && state_is_valid && delivery.attempts <= max_attempts
+}
+
+/// Reset a byte-backed signer-only crash state without changing its admission cursor.
+pub(crate) fn recover_interrupted_signing_preserving_cursor(
+    delivery: &mut ByteDeliveryMut<'_>,
+) -> bool {
+    if delivery.delivery_state() != StoredDeliveryStateV1::Signing {
+        return false;
+    }
+    delivery.set_delivery_state(StoredDeliveryStateV1::Ready);
+    true
+}
+
+fn claim_byte_delivery(
+    delivery: &mut ByteDeliveryMut<'_>,
+    max_attempts: u32,
+) -> Result<(), DeliveryTransitionError> {
+    if delivery.delivery_state() != StoredDeliveryStateV1::Ready
+        || delivery.signed_transaction().is_some()
+    {
+        return Err(DeliveryTransitionError::InvalidTransition);
+    }
+    if delivery.attempts() >= max_attempts {
+        return Err(DeliveryTransitionError::RetryExhausted);
+    }
+    let attempts = delivery
+        .attempts()
+        .checked_add(1)
+        .ok_or(DeliveryTransitionError::RetryExhausted)?;
+    delivery.set_attempts(attempts);
+    delivery.set_delivery_state(StoredDeliveryStateV1::Signing);
+    Ok(())
+}
+
+/// Claim a byte-backed delivery while retaining its finalized admission cursor.
+pub(crate) fn claim_byte_delivery_preserving_cursor(
+    delivery: &mut ByteDeliveryMut<'_>,
+    max_attempts: u32,
+) -> Result<(), DeliveryTransitionError> {
+    validate_finalized_cursor(FinalizedCursorV1 {
+        height: delivery.baseline_finalized_height(),
+        block_hash: delivery.baseline_finalized_block_hash(),
+    })?;
+    claim_byte_delivery(delivery, max_attempts)
+}
+
+/// Claim a byte-backed delivery and replace its finalized signing cursor.
+pub(crate) fn claim_byte_delivery_at_cursor(
+    delivery: &mut ByteDeliveryMut<'_>,
+    cursor: FinalizedCursorV1,
+    max_attempts: u32,
+) -> Result<(), DeliveryTransitionError> {
+    validate_finalized_cursor(cursor)?;
+    if delivery.delivery_state() != StoredDeliveryStateV1::Ready
+        || delivery.signed_transaction().is_some()
+        || delivery.attempts() >= max_attempts
+    {
+        return Err(if delivery.attempts() >= max_attempts {
+            DeliveryTransitionError::RetryExhausted
+        } else {
+            DeliveryTransitionError::InvalidTransition
+        });
+    }
+    let attempts = delivery
+        .attempts()
+        .checked_add(1)
+        .ok_or(DeliveryTransitionError::RetryExhausted)?;
+    delivery.set_attempts(attempts);
+    delivery.set_baseline_finalized_height(cursor.height);
+    delivery.set_baseline_finalized_block_hash(cursor.block_hash);
+    delivery.set_delivery_state(StoredDeliveryStateV1::Signing);
+    Ok(())
+}
+
+/// Attach exact bytes after an attempt was consumed by a retained-cursor claim.
+pub(crate) fn store_signed_bytes_after_claim(
+    delivery: &mut ByteDeliveryMut<'_>,
+    transaction: Vec<u8>,
+) -> Result<(), DeliveryTransitionError> {
+    if delivery.delivery_state() != StoredDeliveryStateV1::Signing
+        || delivery.signed_transaction().is_some()
+        || delivery.attempts() == 0
+    {
+        return Err(DeliveryTransitionError::InvalidTransition);
+    }
+    delivery.set_signed_transaction(Some(transaction));
+    delivery.set_delivery_state(StoredDeliveryStateV1::Signed);
+    Ok(())
+}
+
+/// Release a byte-backed signing claim without changing its retained cursor or attempt.
+pub(crate) fn release_byte_signing_claim_preserving_cursor(
+    delivery: &mut ByteDeliveryMut<'_>,
+) -> Result<(), DeliveryTransitionError> {
+    if delivery.delivery_state() != StoredDeliveryStateV1::Signing
+        || delivery.signed_transaction().is_some()
+    {
+        return Err(DeliveryTransitionError::InvalidTransition);
+    }
+    delivery.set_delivery_state(StoredDeliveryStateV1::Ready);
+    Ok(())
+}
+
+/// Release an attempted byte-backed claim while retaining its cursor and attempt.
+pub(crate) fn release_attempted_byte_signing_claim_preserving_cursor(
+    delivery: &mut ByteDeliveryMut<'_>,
+) -> Result<(), DeliveryTransitionError> {
+    if delivery.attempts() == 0 {
+        return Err(DeliveryTransitionError::InvalidTransition);
+    }
+    release_byte_signing_claim_preserving_cursor(delivery)
 }
 
 /// Durably claim a ready entry before invoking an isolated signer.
@@ -294,6 +537,68 @@ pub(crate) fn mark_transaction_rejected<R: DeliveryRecord>(
     entry.set_baseline_finalized_block_hash([0; 32]);
     entry.set_signed_transaction(None);
     RetryBoundOutcome::Pending
+}
+
+/// Digest exact retained transaction bytes.
+#[must_use]
+pub(crate) fn transaction_digest(bytes: &[u8]) -> [u8; 32] {
+    *blake3::hash(bytes).as_bytes()
+}
+
+/// Hash domain-separated, length-prefixed byte components.
+///
+/// Returns `None` only on platforms where a component length cannot be
+/// represented by the fixed u64 wire prefix.
+pub(crate) fn length_prefixed_digest(domain: &[u8], components: &[&[u8]]) -> Option<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(domain);
+    for component in components {
+        let length = u64::try_from(component.len()).ok()?;
+        hasher.update(&length.to_le_bytes());
+        hasher.update(component);
+    }
+    Some(*hasher.finalize().as_bytes())
+}
+
+/// Derive a typed forwarder's operation identifier from stable semantic parts.
+#[must_use]
+pub(crate) fn operation_id_digest(
+    domain: &[u8],
+    identity_scope_tag: u8,
+    identity_digest: [u8; 32],
+    semantic_digest: [u8; 32],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(domain);
+    hasher.update(&[identity_scope_tag]);
+    hasher.update(&identity_digest);
+    hasher.update(&semantic_digest);
+    *hasher.finalize().as_bytes()
+}
+
+/// Construct bounded Norito decode limits from one encoded-size budget.
+pub(crate) fn decode_limits(
+    encoded_bytes: usize,
+    max_bytes: usize,
+    element_amplification: usize,
+    allocation_amplification: usize,
+    fixed_allocation: usize,
+    max_depth: usize,
+) -> Option<norito::DecodeLimits> {
+    if encoded_bytes == 0 || encoded_bytes > max_bytes {
+        return None;
+    }
+    let total_elements = encoded_bytes.checked_mul(element_amplification)?;
+    let total_allocated_bytes = encoded_bytes
+        .checked_mul(allocation_amplification)?
+        .checked_add(fixed_allocation)?;
+    Some(norito::DecodeLimits::new(
+        max_bytes,
+        max_bytes,
+        total_elements,
+        total_allocated_bytes,
+        max_depth,
+    ))
 }
 
 /// Hardened checkpoint-store error shared by all wrappers.

@@ -1,0 +1,10 @@
+
+[gov]
+citizenship_escrow_account = "{citizenship_escrow_account}"
+bond_escrow_account = "{bond_escrow_account}"
+slash_receiver_account = "{slash_receiver_account}"
+viral_incentive_pool_account = "{slash_receiver_account}"
+viral_escrow_account = "{slash_receiver_account}"
+
+[gov.sorafs_telemetry]
+submitters = [{telemetry_submitters}]

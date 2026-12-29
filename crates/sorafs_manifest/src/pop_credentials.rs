@@ -1091,12 +1091,14 @@ pub fn build_pop_revocation_non_membership_path_v1(
 }
 
 /// Return the deterministic, pinned V1 parameter and verifying-key fingerprints.
+#[cfg(feature = "pop-halo2")]
 pub fn pop_membership_verifier_material_v1()
 -> Result<PopMembershipVerifierMaterialV1, PopCredentialValidationError> {
     zk::verifier_material_v1()
 }
 
 /// Create a privacy-preserving PoP membership proof for a verifier challenge.
+#[cfg(feature = "pop-halo2")]
 pub fn prove_pop_membership_v1(
     credential: &PopCredentialV1,
     commitment_root: &PopCommitmentRootV1,
@@ -1145,6 +1147,7 @@ pub fn prove_pop_membership_v1(
 }
 
 /// Verify a PoP membership proof against signed active root and revocation state.
+#[cfg(feature = "pop-halo2")]
 pub fn verify_pop_membership_proof_v1(
     proof: &PopMembershipProofV1,
     commitment_root: &PopCommitmentRootV1,
@@ -1529,6 +1532,7 @@ fn validate_pop_issuer_publications_v1(
     Ok(())
 }
 
+#[cfg(feature = "pop-halo2")]
 fn validate_pop_verifier_publications_v1(
     commitment_root: &PopCommitmentRootV1,
     revocation_list: &PopRevocationListV1,
@@ -1547,6 +1551,7 @@ fn validate_pop_verifier_publications_v1(
     Ok(())
 }
 
+#[cfg(feature = "pop-halo2")]
 fn validate_pop_active_publications_v1(
     credential: &PopCredentialV1,
     commitment_root: &PopCommitmentRootV1,
@@ -1587,7 +1592,47 @@ fn validate_text_list(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "pop-halo2")))]
+mod protocol_primitive_tests {
+    use super::*;
+
+    fn scalar(value: u64) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        bytes[..8].copy_from_slice(&value.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn pasta_commitments_and_wire_validation_do_not_require_halo2() {
+        let holder_commitment =
+            derive_pop_holder_commitment_v1(scalar(1), scalar(2)).expect("holder commitment");
+        assert_ne!(holder_commitment, [0; 32]);
+        validate_canonical_scalar("holder commitment", holder_commitment)
+            .expect("canonical holder commitment");
+
+        let revocation_root = pop_revocation_root_v1(&[]).expect("empty revocation root");
+        assert_ne!(revocation_root, [0; 32]);
+        let path = build_pop_revocation_non_membership_path_v1(&[], scalar(3))
+            .expect("empty sparse-tree path");
+        assert_eq!(
+            path.siblings.len(),
+            usize::from(POP_REVOCATION_TREE_DEPTH_V1)
+        );
+
+        PopMembershipVerifierMaterialV1 {
+            circuit_id: zk::POP_MEMBERSHIP_CIRCUIT_ID_V1.to_owned(),
+            circuit_k: zk::POP_MEMBERSHIP_CIRCUIT_K_V1,
+            credential_tree_depth: POP_CREDENTIAL_TREE_DEPTH_V1,
+            revocation_tree_depth: POP_REVOCATION_TREE_DEPTH_V1,
+            parameter_digest: [1; 32],
+            verifying_key_digest: [2; 32],
+        }
+        .validate()
+        .expect("wire-level verifier metadata");
+    }
+}
+
+#[cfg(all(test, feature = "pop-halo2"))]
 mod tests {
     use super::*;
     use std::sync::OnceLock;

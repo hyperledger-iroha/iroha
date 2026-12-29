@@ -52,6 +52,7 @@ export const OPENAPI_GENERATOR_INPUT_PATHS = Object.freeze([
   'IrohaSwift',
   'Makefile',
   'artifacts/openapi/allowed_signers.json',
+  'artifacts/openapi/versions/current/torii.json',
   'ci',
   'ci/check_android_codegen.sh',
   'ci/check_openapi_spec.sh',

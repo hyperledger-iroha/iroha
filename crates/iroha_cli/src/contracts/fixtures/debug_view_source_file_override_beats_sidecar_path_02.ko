@@ -1,0 +1,7 @@
+
+                seiyaku Demo {
+                    view fn inspect() -> int {
+                        return 99;
+                    }
+                }
+            

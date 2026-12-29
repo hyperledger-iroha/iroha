@@ -7,61 +7,33 @@
 use std::{collections::BTreeMap, fs, num::NonZeroU64, path::Path, str::FromStr};
 
 use iroha_crypto::{Hash, Signature, SignatureOf};
-use iroha_data_model::{
-    account::AccountId,
-    oracle::{
-        AbsoluteOutlier, AggregationRule, ConnectorRequest, ConnectorRequestMethod, FeedConfig,
-        FeedConfigVersion, FeedEvent, FeedId, KeyedHash, Observation, ObservationBody,
-        ObservationOutcome, ObservationValue, OutlierPolicy, Report, RiskClass,
-        aggregate_observations,
-    },
-};
+use iroha_data_model::{account::AccountId, oracle::*};
 use norito::{
     json::{self, FastJsonWrite, JsonDeserialize, JsonSerialize},
     literal,
 };
 
-const PRICE_FEED_CONFIG_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/oracle/feed_config_price_xor_usd.json"
-));
-const PRICE_CONNECTOR_REQUEST_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/oracle/connector_request_price_xor_usd.json"
-));
-const PRICE_OBSERVATION_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/oracle/observation_price_xor_usd.json"
-));
-const PRICE_REPORT_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/oracle/report_price_xor_usd.json"
-));
-const PRICE_FEED_EVENT_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/oracle/feed_event_price_xor_usd.json"
-));
+const PRICE_FEED_CONFIG_FIXTURE: &str =
+    include_str!("../../../fixtures/oracle/feed_config_price_xor_usd.json");
+const PRICE_CONNECTOR_REQUEST_FIXTURE: &str =
+    include_str!("../../../fixtures/oracle/connector_request_price_xor_usd.json");
+const PRICE_OBSERVATION_FIXTURE: &str =
+    include_str!("../../../fixtures/oracle/observation_price_xor_usd.json");
+const PRICE_REPORT_FIXTURE: &str =
+    include_str!("../../../fixtures/oracle/report_price_xor_usd.json");
+const PRICE_FEED_EVENT_FIXTURE: &str =
+    include_str!("../../../fixtures/oracle/feed_event_price_xor_usd.json");
 
-const FOLLOW_FEED_CONFIG_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/oracle/feed_config_twitter_follow.json"
-));
-const FOLLOW_CONNECTOR_REQUEST_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/oracle/connector_request_twitter_follow.json"
-));
-const FOLLOW_OBSERVATION_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/oracle/observation_twitter_follow.json"
-));
-const FOLLOW_REPORT_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/oracle/report_twitter_follow.json"
-));
-const FOLLOW_FEED_EVENT_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/oracle/feed_event_twitter_follow.json"
-));
+const FOLLOW_FEED_CONFIG_FIXTURE: &str =
+    include_str!("../../../fixtures/oracle/feed_config_twitter_follow.json");
+const FOLLOW_CONNECTOR_REQUEST_FIXTURE: &str =
+    include_str!("../../../fixtures/oracle/connector_request_twitter_follow.json");
+const FOLLOW_OBSERVATION_FIXTURE: &str =
+    include_str!("../../../fixtures/oracle/observation_twitter_follow.json");
+const FOLLOW_REPORT_FIXTURE: &str =
+    include_str!("../../../fixtures/oracle/report_twitter_follow.json");
+const FOLLOW_FEED_EVENT_FIXTURE: &str =
+    include_str!("../../../fixtures/oracle/feed_event_twitter_follow.json");
 
 #[test]
 fn price_reference_fixtures_are_canonical() {

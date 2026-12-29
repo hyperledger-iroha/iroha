@@ -1,9 +1,8 @@
 //! Canonical bounded segmented transparent proof container for zk-X509 AIRs.
 //!
-//! This module is deliberately below the governed engine boundary. It
-//! implements the complete commitment, quotient, Merkle-opening, binary-FRI,
-//! grinding, and exact-codec machinery for the verifier-fixed cross-segment
-//! byte-memory table and the numeric output-projection AIR.
+//! This module is deliberately below the governed engine boundary. It implements the complete
+//! commitment, quotient, Merkle-opening, binary-FRI, grinding, and exact-codec machinery for the
+//! verifier-fixed cross-segment byte-memory table and the numeric output-projection AIR.
 //!
 //! The protocol order is fixed:
 //!
@@ -18,9 +17,8 @@
 //! 9. grind the completed commitment transcript;
 //! 10. derive 58 unique query positions from the post-grinding transcript.
 //!
-//! Proof dimensions are reconstructed from the verifier statement.  The wire
-//! contains no caller-selected parameter and the strict reader rejects every
-//! truncation and trailing suffix.
+//! Proof dimensions are reconstructed from the verifier statement.  The wire contains no
+//! caller-selected parameter and the strict reader rejects every truncation and trailing suffix.
 
 mod main_aggregate;
 
@@ -44,6 +42,7 @@ pub(crate) use main_aggregate::{
 
 use std::collections::BTreeMap;
 
+use ZkX509StarkErrorV1::*;
 use iroha_data_model::privacy::IrohaZkX509StarkP256StatementV1;
 #[cfg(test)]
 use iroha_data_model::privacy::PrivacyStatementV1;
@@ -282,9 +281,35 @@ use crate::privacy_engines::{
         GOLDILOCKS_GENERATOR_V1, GoldilocksFieldV1 as F, GoldilocksFp4V1 as E,
         TransparentStarkErrorV1, TransparentTranscriptV1, append_u16_v1, append_u32_v1,
         goldilocks_batch_invert_v1, goldilocks_primitive_root_v1, sha256_frame_v1,
-        verify_grinding_nonce_v1,
     },
 };
+
+use self::{
+    AGGREGATE_DOMAINS_V1 as AGG_DOMAINS, AGGREGATE_PARAMETERS_V1 as AGG_PARAMS,
+    AggregateProofLayoutV1 as ProofLayout, AggregateStarkErrorV1 as AggregateError,
+    GOLDILOCKS_GENERATOR_V1 as GENERATOR, MainP256RegistrationBindingV1 as P256Binding,
+    P256_SIGNATURE_COUNT_V1 as P256_SIGNATURES, P256TerminalRegistrationV1 as P256Terminals,
+    RegisteredSegmentLayoutV1 as SegmentLayout,
+    ZK_X509_CREDENTIAL_MAIN_BASE_ROOT_COUNT_V1 as MAIN_BASE_ROOTS,
+    ZK_X509_DER_STARK_AUX_WIDTH_V1 as DER_AUX_WIDTH,
+    ZK_X509_DER_STARK_BASE_WIDTH_V1 as DER_BASE_WIDTH,
+    ZK_X509_DER_STARK_FIXED_WIDTH_V1 as DER_FIXED_WIDTH,
+    ZK_X509_DER_STARK_TRACE_SIZE_V1 as DER_TRACE_SIZE,
+    ZK_X509_MAIN_COMMON_LDE_LOG2_V1 as MAIN_LDE_LOG2,
+    ZK_X509_MAX_NATIVE_TRACE_LOG2_V1 as MAX_NATIVE_LOG2,
+    ZK_X509_SHA_SEGMENT_COUNT_V1 as SHA_SEGMENTS,
+    ZkX509CredentialMainPostBaseChallengesV1 as MainChallenges, ZkX509StarkErrorV1 as StarkError,
+    goldilocks_primitive_root_v1 as primitive_root, map_aggregate_error_v1 as map_agg_error,
+    map_transparent_error_v1 as map_stark_error,
+    validate_p256_main_registration_order_v1 as validate_p256_order,
+};
+
+type StarkUnit = Result<(), ZkX509StarkErrorV1>;
+type StarkIndex = Result<usize, ZkX509StarkErrorV1>;
+type StarkFields = Result<Vec<F>, ZkX509StarkErrorV1>;
+type StarkExtension = Result<E, ZkX509StarkErrorV1>;
+type StarkField = Result<F, ZkX509StarkErrorV1>;
+type StarkP256Binding = Result<P256Binding, ZkX509StarkErrorV1>;
 
 /// Complete proof-system descriptor for the implemented aggregate adapters.
 ///
@@ -292,6 +317,7 @@ use crate::privacy_engines::{
 pub(crate) const ZK_X509_SEGMENTED_STARK_DESCRIPTOR_V1: &[u8] = b"zk-x509-aggregate-stark-v1-incompatible:wire=outer-X5S1-containing-exactly-one-X5M1-main-and-one-X5C1-ca:X5M1-claims-plus-length-delimited-aggregate-only-no-fixed-sidecar-no-legacy:exact-statement-derived-shape:goldilocks-fp4-w4=7:main-common-lde-log25:compact-ca-local-lde-log14:ordered-native-stride-trace-groups:verifier-owned-logical-adapter-registration:exact-column-ranges-widths-constraint-counts-and-degrees-transcript-bound:64-column-physical-budget-chunks:main-49-registrations-6-groups-logs5,8,15,16,18,19-80-chunks:compact-ca-dedicated-log7-13-chunks:sha256-vector-row-merkle:sha-fixed-algebraic-width472-verifier-derived-no-proof-bytes:p256-fixed-algebraic-width404-verifier-derived-no-proof-bytes:fixed-openings-canonical-sorted-unique-current-next-union-max116-after-grinding:x5b1-shared-challenge-pre-aux=all-six-main-base-roots-then-ca-base-root+main-profile+ca-profile+main-public+ca-public+sample-exact272-goldilocks-post-base-challenges-in-11-family-order=sha-call28,rfc48,projection28,io20,der52,sha-word-memory16,sha-word-base-fold4,p256-value28,p256-cross16,p256-scalar20,p256-arithmetic-copy12+opaque-main-post-base-session:main-io=statement-compiled-40+5d-declarations-logical55922+4736d-active-rows-padded-to262144:rfc5280-output-role-products=18-independent-four-lane-aux-accumulators:all-aux-roots-and-X5M1-terminal-claims-before-fp4-constraint-alphas:one-fp4-composition-lane:main-four-composition-chunks:ca-three-composition-chunks:fri-rate1over32:binary-fri:affine-batching-m3-arities2,2,2:58-uniform-distinct-queries-without-replacement:main-terminal1024-degree31:ca-terminal512-degree15:main-mask802-coefficients:ca-mask306-coefficients:one-transcript-derived-deep-point-per-subproof-current+next-openings:grinding20:p256-four-independent-base-field-bus-lanes-per-family:all-roots-transcript-ordered:subproof-machinery-complete:X5M1-codec-and-accounting-complete:full-main-production-provider-verifier=complete:activation=governance-gated";
 
 const PROOF_MAGIC_V1: [u8; 4] = *b"X5S1";
+const GRINDING_NONCE_LABEL_V1: &[u8] = b"zk-x509-grinding-nonce-v1";
 const SECURITY_LANES: usize = ZK_X509_COMPOSITION_LANES_V1 as usize;
 const QUERY_COUNT: usize = ZK_X509_FRI_QUERY_COUNT_V1 as usize;
 #[cfg(test)]
@@ -304,9 +330,8 @@ const TERMINAL_DEGREE_BOUND: usize = ZK_X509_FRI_TERMINAL_DEGREE_BOUND_V1 as usi
 const COMPOSITION_DEGREE_CHUNKS: usize = ZK_X509_COMPOSITION_DEGREE_CHUNKS_V1 as usize;
 /// Inclusive degree of the trace mask multiplier.
 ///
-/// Haböck--Al Kindi Equation (3), with reduced AIR degree six, Fp4
-/// extension degree four, one DEEP point, and 58 FRI queries, requires
-/// `h = 802` randomizer coefficients.
+/// Haböck--Al Kindi Equation (3), with reduced AIR degree six, Fp4 extension degree four, one DEEP
+/// point, and 58 FRI queries, requires `h = 802` randomizer coefficients.
 const MASK_DEGREE: usize = ZK_X509_TRACE_MASK_DEGREE_V1 as usize;
 const _: () = assert!(MASK_DEGREE == 801);
 const DER_QUOTIENT_COSET_LOG2_V1: u8 = 22;
@@ -315,7 +340,7 @@ const DER_MAXIMUM_QUOTIENT_DEGREE_V1: usize = ZK_X509_DER_STARK_MAXIMUM_QUOTIENT
 const _: () = assert!(DER_MAXIMUM_QUOTIENT_DEGREE_V1 == 3_151_335);
 const _: () = assert!(
     DER_MAXIMUM_QUOTIENT_DEGREE_V1 < DER_QUOTIENT_COSET_SIZE_V1
-        && DER_QUOTIENT_COSET_SIZE_V1 / ZK_X509_DER_STARK_TRACE_SIZE_V1 == 8
+        && DER_QUOTIENT_COSET_SIZE_V1 / DER_TRACE_SIZE == 8
 );
 const IO_LANES: usize = IO_PERMUTATION_LANES_V1;
 const IO_BASE_WIDTH: usize = 28;
@@ -324,8 +349,8 @@ const IO_FIXED_WIDTH: usize = 17;
 const IO_CONSTRAINT_COUNT: usize = 91;
 const IO_CONSTRAINT_DEGREE: u8 = 4;
 const MIN_TRACE_LOG2: u8 = 4;
-/// Smallest byte-memory trace whose rate-1/64 FRI domain can carry both the
-/// release mask and all four exact quotient chunks.
+/// Smallest byte-memory trace whose rate-1/64 FRI domain can carry both the release mask and all
+/// four exact quotient chunks.
 ///
 /// At log nine the masked trace has degree 1313 while FRI accepts only degree
 /// 1023. Log ten raises the FRI input bound to 2047 and the four-chunk
@@ -353,7 +378,7 @@ const _: () = assert!(
 const CALCULATED_FULL_PROFILE_LOGICAL_REGISTRATIONS_V1: usize = 1
     + 1
     + 1
-    + ZK_X509_SHA_SEGMENT_COUNT_V1
+    + SHA_SEGMENTS
     + 1
     + 4 * P256_CERTIFICATE_REGISTRATION_COUNT_V1
     + P256_WALLET_REGISTRATION_COUNT_V1;
@@ -365,8 +390,7 @@ const MAIN_BASE_COMMITMENT_NATIVE_LOGS_V1: [u8; FULL_PROFILE_TRACE_GROUPS_V1] =
 const _: () = assert!(
     CALCULATED_FULL_PROFILE_LOGICAL_REGISTRATIONS_V1 == FULL_PROFILE_LOGICAL_REGISTRATIONS_V1
 );
-const _: () = assert!(FULL_PROFILE_TRACE_GROUPS_V1 == ZK_X509_CREDENTIAL_MAIN_BASE_ROOT_COUNT_V1);
-
+const _: () = assert!(FULL_PROFILE_TRACE_GROUPS_V1 == MAIN_BASE_ROOTS);
 const AGGREGATE_PARAMETERS_V1: aggregate::AggregateStarkParametersV1 =
     aggregate::AggregateStarkParametersV1 {
         proof_magic: PROOF_MAGIC_V1,
@@ -385,7 +409,6 @@ const AGGREGATE_PARAMETERS_V1: aggregate::AggregateStarkParametersV1 =
         maximum_aux_columns_per_instance: ZK_X509_PHYSICAL_COMMITMENT_CHUNK_COLUMNS_V1 as usize,
         maximum_proof_bytes: ZK_X509_MAX_PROOF_BYTES_V1 as usize,
     };
-
 const CA_BLOWUP_LOG2_V1: u8 = ZK_X509_CA_FRI_LDE_LOG2_V1 - ZK_X509_CA_ACCUMULATOR_TRACE_LOG2_V1;
 const CA_TERMINAL_SIZE_V1: usize = 1 << ZK_X509_CA_FRI_TERMINAL_LOG2_V1;
 const CA_MASK_DEGREE_V1: usize = ZK_X509_CA_TRACE_MASK_DEGREE_V1 as usize;
@@ -394,7 +417,6 @@ const _: () = assert!(CA_BLOWUP_LOG2_V1 == 7);
 const _: () = assert!(CA_TERMINAL_SIZE_V1 == 512);
 const _: () = assert!(CA_MASK_DEGREE_V1 == 305);
 const _: () = assert!(CA_COMPOSITION_DEGREE_CHUNKS_V1 == 3);
-
 const CA_AGGREGATE_PARAMETERS_V1: aggregate::AggregateStarkParametersV1 =
     aggregate::AggregateStarkParametersV1 {
         proof_magic: PROOF_MAGIC_V1,
@@ -413,7 +435,6 @@ const CA_AGGREGATE_PARAMETERS_V1: aggregate::AggregateStarkParametersV1 =
         maximum_aux_columns_per_instance: ZK_X509_PHYSICAL_COMMITMENT_CHUNK_COLUMNS_V1 as usize,
         maximum_proof_bytes: ZK_X509_MAX_PROOF_BYTES_V1 as usize,
     };
-
 const EXEC_CHANNEL: usize = 0;
 const EXEC_OFFSET: usize = 1;
 const EXEC_VALUE: usize = 2;
@@ -428,7 +449,6 @@ const SORT_WRITE: usize = 17;
 const SORT_ROLE: usize = 18;
 const SORT_INSTANCE: usize = 19;
 const SORT_BITS: usize = 20;
-
 const AUX_EXEC_BEFORE: usize = 0;
 const AUX_SORT_BEFORE: usize = AUX_EXEC_BEFORE + IO_LANES;
 const AUX_EXEC_AFTER: usize = AUX_SORT_BEFORE + IO_LANES;
@@ -444,10 +464,8 @@ const AUX_CONT_EXEC_START: usize = AUX_CONT_MEMORY_END + 1;
 const AUX_CONT_EXEC_END: usize = AUX_CONT_EXEC_START + IO_LANES;
 const AUX_CONT_SORT_START: usize = AUX_CONT_EXEC_END + IO_LANES;
 const AUX_CONT_SORT_END: usize = AUX_CONT_SORT_START + IO_LANES;
-
 const _: () = assert!(IO_LANES == 4);
 const _: () = assert!(AUX_CONT_SORT_END + IO_LANES == IO_AUX_WIDTH);
-
 const FIX_EXEC_CHANNEL: usize = 0;
 const FIX_EXEC_OFFSET: usize = 1;
 const FIX_EXEC_WRITE: usize = 2;
@@ -465,7 +483,6 @@ const FIX_ACTIVE: usize = 13;
 const FIX_FIRST: usize = 14;
 const FIX_LAST_ACTIVE: usize = 15;
 const FIX_TRANSITION: usize = 16;
-
 const BASE_LEAF_DOMAIN: &[u8] = b"iroha:privacy:zk-x509:stark:base-leaf:v1";
 const BASE_NODE_DOMAIN: &[u8] = b"iroha:privacy:zk-x509:stark:base-node:v1";
 const AUX_LEAF_DOMAIN: &[u8] = b"iroha:privacy:zk-x509:stark:aux-leaf:v1";
@@ -490,7 +507,6 @@ const MAIN_LAYOUT_DOMAIN_V1: &[u8] = b"iroha:privacy:zk-x509:stark:main-aggregat
 const P256_LAYOUT_DOMAIN_V1: &[u8] = b"iroha:privacy:zk-x509:stark:p256-aggregate-layout:v1";
 #[cfg(test)]
 const P256_REGISTRATION_DOMAIN_V1: &[u8] = b"iroha:privacy:zk-x509:stark:p256-registration:v1";
-
 #[cfg(test)]
 const DER_PROOF_MAGIC_V1: [u8; 4] = *b"X5P1";
 const DER_PROOF_CLAIM_COUNT_V1: usize = 2 * ZK_X509_DER_STARK_BUS_LANES_V1;
@@ -503,7 +519,6 @@ const DER_PROOF_LENGTH_OFFSET_V1: usize =
 const DER_PROOF_ENVELOPE_BYTES_V1: usize = DER_PROOF_LENGTH_OFFSET_V1 + 4;
 #[cfg(test)]
 const DER_SEGMENTED_PROOF_DESCRIPTOR_V1: &[u8] = b"zk-x509-der-segmented-proof-v1:wire=X5P1:version1:strict-der-adapter0:claim-count8:typed-lane-records=input-byte-type1-lanes0-3-then-node-type2-lanes0-3:no-duplicate-or-reordered-claims:canonical-goldilocks-u64be:exact-u32-length-prefixed-X5S1-payload:statement-frame=X5H1-document-count-u16-document-lengths-u16-parser-rows-u32-comparator-rows-u32:terminal-claim-transcript-frame=X5C1:query-only-verifier-fixed-columns:first-release";
-
 const MAIN_PROOF_MAGIC_V1: [u8; 4] = *b"X5M1";
 const MAIN_PROOF_ADAPTER_COUNT_V1: u16 = 4;
 const MAIN_PROOF_HEADER_BYTES_V1: usize = 4 + 2 + 2;
@@ -523,7 +538,6 @@ const _: () = assert!(ZK_X509_MAIN_PROOF_ENVELOPE_FIXED_BYTES_V1 == 11_952);
 const _: () = assert!(
     ZK_X509_MAIN_PROOF_ENVELOPE_FIXED_BYTES_V1 == ZK_X509_MAIN_CLAIM_ENVELOPE_BYTES_V1 as usize
 );
-
 const AGGREGATE_DOMAINS_V1: aggregate::AggregateStarkDomainsV1 =
     aggregate::AggregateStarkDomainsV1 {
         base_leaf: BASE_LEAF_DOMAIN,
@@ -548,17 +562,15 @@ const AGGREGATE_DOMAINS_V1: aggregate::AggregateStarkDomainsV1 =
 pub(crate) struct ZkX509IoStarkStatementV1 {
     declarations: Vec<ZkX509IoChannelDeclarationV1>,
 }
-
 impl ZkX509IoStarkStatementV1 {
     /// Construct the sole canonical statement topology.
     pub(crate) fn new(
         declarations: Vec<ZkX509IoChannelDeclarationV1>,
     ) -> Result<Self, ZkX509StarkErrorV1> {
-        validate_declarations_v1(&declarations)
-            .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
+        validate_declarations_v1(&declarations).map_err(|_| InvalidStatement)?;
         let rows = io_active_rows_v1(&declarations)?;
-        if rows > byte_memory_capacity_v1().map_err(|_| ZkX509StarkErrorV1::InvalidStatement)? {
-            return Err(ZkX509StarkErrorV1::InvalidStatement);
+        if rows > byte_memory_capacity_v1().map_err(|_| InvalidStatement)? {
+            return Err(InvalidStatement);
         }
         let layout = SegmentLayoutV1::for_io(rows)?;
         layout.validate()?;
@@ -633,26 +645,22 @@ pub(crate) enum ZkX509StarkErrorV1 {
     #[error("zk-X509 STARK internal invariant failed")]
     InternalInvariant,
 }
-
-impl From<ZkX509IoAirErrorV1> for ZkX509StarkErrorV1 {
+impl From<ZkX509IoAirErrorV1> for StarkError {
     fn from(_: ZkX509IoAirErrorV1) -> Self {
         Self::IoWitness
     }
 }
-
-impl From<ZkX509ProjectionAirErrorV1> for ZkX509StarkErrorV1 {
+impl From<ZkX509ProjectionAirErrorV1> for StarkError {
     fn from(_: ZkX509ProjectionAirErrorV1) -> Self {
         Self::ProjectionWitness
     }
 }
-
-impl From<ZkX509DerStarkErrorV1> for ZkX509StarkErrorV1 {
+impl From<ZkX509DerStarkErrorV1> for StarkError {
     fn from(_: ZkX509DerStarkErrorV1) -> Self {
         Self::DerWitness
     }
 }
-
-impl From<ZkX509AccumulatorStarkErrorV1> for ZkX509StarkErrorV1 {
+impl From<ZkX509AccumulatorStarkErrorV1> for StarkError {
     fn from(error: ZkX509AccumulatorStarkErrorV1) -> Self {
         match error {
             ZkX509AccumulatorStarkErrorV1::Resource => Self::AllocationFailure,
@@ -663,8 +671,7 @@ impl From<ZkX509AccumulatorStarkErrorV1> for ZkX509StarkErrorV1 {
         }
     }
 }
-
-impl From<P256AggregateAdapterErrorV1> for ZkX509StarkErrorV1 {
+impl From<P256AggregateAdapterErrorV1> for StarkError {
     fn from(error: P256AggregateAdapterErrorV1) -> Self {
         match error {
             P256AggregateAdapterErrorV1::Resource => Self::AllocationFailure,
@@ -694,17 +701,16 @@ pub(crate) struct ZkX509MainTerminalClaimsV1 {
 
 /// RFC output roles consumed by the four SHA RFC-product streams.
 ///
-/// The role code is part of each independently challenge-compressed tuple.
-/// Multiplying the four role-addressed RFC products and all four streams from
-/// all four physical SHA segments therefore proves equality of the complete
-/// verifier-owned multiset without a division or a witness-selected role.
+/// The role code is part of each independently challenge-compressed tuple. Multiplying the four
+/// role-addressed RFC products and all four streams from all four physical SHA segments therefore
+/// proves equality of the complete verifier-owned multiset without a division or a witness-selected
+/// role.
 const MAIN_RFC_SHA_CONSUMER_ROLES_V1: [ZkX509Rfc5280OutputRoleV1; 4] = [
     ZkX509Rfc5280OutputRoleV1::CertificateTbsSha,
     ZkX509Rfc5280OutputRoleV1::CrlTbsP256Message,
     ZkX509Rfc5280OutputRoleV1::CrlCommitment,
     ZkX509Rfc5280OutputRoleV1::IssuerSpkiSha,
 ];
-
 fn zk_x509_main_rfc_sha_terminal_products_match_v1(
     rfc: ZkX509Rfc5280StarkTerminalClaimsV1,
     sha: ZkX509ShaSegmentTerminalClaimsV1,
@@ -756,36 +762,32 @@ pub(crate) fn encode_zk_x509_main_proof_envelope_v1(
             .chain(&claims.der.node)
             .any(|value| F::canonical(value.0).is_none())
     {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
     validate_zk_x509_der_rfc_terminal_equalities_v1(claims.der, claims.rfc5280)
-        .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?;
+        .map_err(|_| InternalInvariant)?;
     let rfc = claims
         .rfc5280
         .encode_x5r1_v1()
-        .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?;
-    let sha = claims
-        .sha
-        .encode_x5q1_v1()
-        .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?;
+        .map_err(|_| InternalInvariant)?;
+    let sha = claims.sha.encode_x5q1_v1().map_err(|_| InternalInvariant)?;
     if !zk_x509_main_rfc_sha_terminal_products_match_v1(claims.rfc5280, claims.sha) {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
-    main_p256_terminal_registrations_v1(&claims.p256)
-        .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?;
+    main_p256_terminal_registrations_v1(&claims.p256).map_err(|_| InternalInvariant)?;
     let p256 = claims
         .p256
         .encode_x5v1_v1()
-        .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?;
-    let encoded_len = zk_x509_main_proof_envelope_encoded_len_v1(aggregate_proof.len())
-        .ok_or(ZkX509StarkErrorV1::ProofTooLarge)?;
+        .map_err(|_| InternalInvariant)?;
+    let encoded_len =
+        zk_x509_main_proof_envelope_encoded_len_v1(aggregate_proof.len()).ok_or(ProofTooLarge)?;
     if encoded_len > ZK_X509_MAIN_AGGREGATE_MAX_PROOF_BYTES_V1 {
-        return Err(ZkX509StarkErrorV1::ProofTooLarge);
+        return Err(ProofTooLarge);
     }
     let mut encoded = Vec::new();
     encoded
         .try_reserve_exact(encoded_len)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     encoded.extend_from_slice(&MAIN_PROOF_MAGIC_V1);
     append_u16_v1(&mut encoded, ZK_X509_PROOF_VERSION_V1);
     append_u16_v1(&mut encoded, MAIN_PROOF_ADAPTER_COUNT_V1);
@@ -797,40 +799,32 @@ pub(crate) fn encode_zk_x509_main_proof_envelope_v1(
     encoded.extend_from_slice(&p256);
     append_u32_v1(
         &mut encoded,
-        u32::try_from(aggregate_proof.len()).map_err(|_| ZkX509StarkErrorV1::ProofTooLarge)?,
+        u32::try_from(aggregate_proof.len()).map_err(|_| ProofTooLarge)?,
     );
     encoded.extend_from_slice(aggregate_proof);
     if encoded.len() != encoded_len {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
     Ok(encoded)
 }
 
-/// Absorb every MAIN cross-adapter terminal before deriving constraint
-/// coefficients.
+/// Absorb every MAIN cross-adapter terminal before deriving constraint coefficients.
 pub(crate) fn absorb_zk_x509_main_terminal_claims_v1(
     transcript: &mut TransparentTranscriptV1,
     claims: ZkX509MainTerminalClaimsV1,
 ) -> Result<(), ZkX509StarkErrorV1> {
     validate_zk_x509_der_rfc_terminal_equalities_v1(claims.der, claims.rfc5280)
-        .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
+        .map_err(|_| InvalidStatement)?;
     let rfc = claims
         .rfc5280
         .encode_x5r1_v1()
-        .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
-    let sha = claims
-        .sha
-        .encode_x5q1_v1()
-        .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
+        .map_err(|_| InvalidStatement)?;
+    let sha = claims.sha.encode_x5q1_v1().map_err(|_| InvalidStatement)?;
     if !zk_x509_main_rfc_sha_terminal_products_match_v1(claims.rfc5280, claims.sha) {
-        return Err(ZkX509StarkErrorV1::InvalidStatement);
+        return Err(InvalidStatement);
     }
-    main_p256_terminal_registrations_v1(&claims.p256)
-        .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
-    let p256 = claims
-        .p256
-        .encode_x5v1_v1()
-        .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
+    main_p256_terminal_registrations_v1(&claims.p256).map_err(|_| InvalidStatement)?;
+    let p256 = claims.p256.encode_x5v1_v1().map_err(|_| InvalidStatement)?;
     let mut der = [0_u8; MAIN_PROOF_DER_CLAIM_BYTES_V1];
     for (encoded, value) in der
         .chunks_exact_mut(8)
@@ -843,61 +837,48 @@ pub(crate) fn absorb_zk_x509_main_terminal_claims_v1(
             MAIN_TERMINAL_CLAIMS_DOMAIN_V1,
             &[ZK_X509_MAIN_PROOF_DESCRIPTOR_V1, &der, &rfc, &sha, &p256],
         )
-        .map_err(map_transparent_error_v1)
+        .map_err(map_stark_error)
 }
-
-fn main_envelope_u32_v1(encoded: &[u8], offset: usize) -> Result<usize, ZkX509StarkErrorV1> {
-    let end = offset
-        .checked_add(4)
-        .ok_or(ZkX509StarkErrorV1::MalformedProof)?;
+fn main_envelope_u32_v1(encoded: &[u8], offset: usize) -> StarkIndex {
+    let end = offset.checked_add(4).ok_or(MalformedProof)?;
     usize::try_from(u32::from_be_bytes(
         encoded
             .get(offset..end)
-            .ok_or(ZkX509StarkErrorV1::MalformedProof)?
+            .ok_or(MalformedProof)?
             .try_into()
-            .map_err(|_| ZkX509StarkErrorV1::MalformedProof)?,
+            .map_err(|_| MalformedProof)?,
     ))
-    .map_err(|_| ZkX509StarkErrorV1::MalformedProof)
+    .map_err(|_| MalformedProof)
 }
 
-/// Decode exactly one MAIN frame, rejecting aliases, omissions, reordering,
-/// noncanonical fields, length mismatches, and suffixes.
+/// Decode exactly one MAIN frame, rejecting aliases, omissions, reordering, noncanonical fields,
+/// length mismatches, and suffixes.
 pub(crate) fn decode_zk_x509_main_proof_envelope_v1<'a>(
     encoded: &'a [u8],
 ) -> Result<ZkX509MainProofEnvelopeV1<'a>, ZkX509StarkErrorV1> {
     if encoded.len() > ZK_X509_MAIN_AGGREGATE_MAX_PROOF_BYTES_V1 {
-        return Err(ZkX509StarkErrorV1::ProofTooLarge);
+        return Err(ProofTooLarge);
     }
     if encoded.len() < ZK_X509_MAIN_PROOF_ENVELOPE_FIXED_BYTES_V1 + PROOF_MAGIC_V1.len()
         || encoded[..4] != MAIN_PROOF_MAGIC_V1
-        || u16::from_be_bytes(
-            encoded[4..6]
-                .try_into()
-                .map_err(|_| ZkX509StarkErrorV1::MalformedProof)?,
-        ) != ZK_X509_PROOF_VERSION_V1
-        || u16::from_be_bytes(
-            encoded[6..8]
-                .try_into()
-                .map_err(|_| ZkX509StarkErrorV1::MalformedProof)?,
-        ) != MAIN_PROOF_ADAPTER_COUNT_V1
+        || u16::from_be_bytes(encoded[4..6].try_into().map_err(|_| MalformedProof)?)
+            != ZK_X509_PROOF_VERSION_V1
+        || u16::from_be_bytes(encoded[6..8].try_into().map_err(|_| MalformedProof)?)
+            != MAIN_PROOF_ADAPTER_COUNT_V1
     {
-        return Err(ZkX509StarkErrorV1::MalformedProof);
+        return Err(MalformedProof);
     }
     let mut der_fields = [F::ZERO; DER_PROOF_CLAIM_COUNT_V1];
     for (index, target) in der_fields.iter_mut().enumerate() {
         let start = MAIN_PROOF_HEADER_BYTES_V1
-            .checked_add(
-                index
-                    .checked_mul(8)
-                    .ok_or(ZkX509StarkErrorV1::MalformedProof)?,
-            )
-            .ok_or(ZkX509StarkErrorV1::MalformedProof)?;
+            .checked_add(index.checked_mul(8).ok_or(MalformedProof)?)
+            .ok_or(MalformedProof)?;
         let raw = u64::from_be_bytes(
             encoded[start..start + 8]
                 .try_into()
-                .map_err(|_| ZkX509StarkErrorV1::MalformedProof)?,
+                .map_err(|_| MalformedProof)?,
         );
-        *target = F::canonical(raw).ok_or(ZkX509StarkErrorV1::NonCanonicalField)?;
+        *target = F::canonical(raw).ok_or(NonCanonicalField)?;
     }
     let rfc_end = MAIN_PROOF_RFC_OFFSET_V1 + ZK_X509_RFC5280_TERMINAL_CLAIM_BYTES_V1;
     let sha_end = MAIN_PROOF_SHA_OFFSET_V1 + ZK_X509_SHA_SEGMENT_TERMINAL_CLAIM_BYTES_V1;
@@ -905,43 +886,42 @@ pub(crate) fn decode_zk_x509_main_proof_envelope_v1<'a>(
     let rfc5280 = ZkX509Rfc5280StarkTerminalClaimsV1::decode_x5r1_v1(
         &encoded[MAIN_PROOF_RFC_OFFSET_V1..rfc_end],
     )
-    .map_err(|_| ZkX509StarkErrorV1::MalformedProof)?;
+    .map_err(|_| MalformedProof)?;
     let der = ZkX509DerStarkTerminalClaimsV1 {
         input_byte: der_fields[..ZK_X509_DER_STARK_BUS_LANES_V1]
             .try_into()
-            .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?,
+            .map_err(|_| InternalInvariant)?,
         node: der_fields[ZK_X509_DER_STARK_BUS_LANES_V1..]
             .try_into()
-            .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?,
+            .map_err(|_| InternalInvariant)?,
     };
-    validate_zk_x509_der_rfc_terminal_equalities_v1(der, rfc5280)
-        .map_err(|_| ZkX509StarkErrorV1::MalformedProof)?;
+    validate_zk_x509_der_rfc_terminal_equalities_v1(der, rfc5280).map_err(|_| MalformedProof)?;
     let sha = ZkX509ShaSegmentTerminalClaimsV1::decode_x5q1_v1(
         &encoded[MAIN_PROOF_SHA_OFFSET_V1..sha_end],
     )
-    .map_err(|_| ZkX509StarkErrorV1::MalformedProof)?;
+    .map_err(|_| MalformedProof)?;
     if !zk_x509_main_rfc_sha_terminal_products_match_v1(rfc5280, sha) {
-        return Err(ZkX509StarkErrorV1::MalformedProof);
+        return Err(MalformedProof);
     }
     let p256 =
         ZkX509P256TerminalClaimsV1::decode_x5v1_v1(&encoded[MAIN_PROOF_P256_OFFSET_V1..p256_end])
-            .map_err(|_| ZkX509StarkErrorV1::MalformedProof)?;
-    main_p256_terminal_registrations_v1(&p256).map_err(|_| ZkX509StarkErrorV1::MalformedProof)?;
+            .map_err(|_| MalformedProof)?;
+    main_p256_terminal_registrations_v1(&p256).map_err(|_| MalformedProof)?;
     let aggregate_len = main_envelope_u32_v1(encoded, MAIN_PROOF_AGGREGATE_LENGTH_OFFSET_V1)?;
     let aggregate_start = MAIN_PROOF_AGGREGATE_LENGTH_OFFSET_V1
         .checked_add(4)
-        .ok_or(ZkX509StarkErrorV1::MalformedProof)?;
+        .ok_or(MalformedProof)?;
     let aggregate_end = aggregate_start
         .checked_add(aggregate_len)
-        .ok_or(ZkX509StarkErrorV1::MalformedProof)?;
+        .ok_or(MalformedProof)?;
     let aggregate_proof = encoded
         .get(aggregate_start..aggregate_end)
-        .ok_or(ZkX509StarkErrorV1::MalformedProof)?;
+        .ok_or(MalformedProof)?;
     if aggregate_end != encoded.len()
         || aggregate_proof.len() < PROOF_MAGIC_V1.len()
         || aggregate_proof[..4] != PROOF_MAGIC_V1
     {
-        return Err(ZkX509StarkErrorV1::MalformedProof);
+        return Err(MalformedProof);
     }
     Ok(ZkX509MainProofEnvelopeV1 {
         claims: ZkX509MainTerminalClaimsV1 {
@@ -953,31 +933,27 @@ pub(crate) fn decode_zk_x509_main_proof_envelope_v1<'a>(
         aggregate_proof,
     })
 }
-
-fn map_aggregate_error_v1(error: AggregateStarkErrorV1) -> ZkX509StarkErrorV1 {
+fn map_aggregate_error_v1(error: AggregateError) -> StarkError {
     match error {
-        AggregateStarkErrorV1::InvalidLayout | AggregateStarkErrorV1::InvalidProofShape => {
-            ZkX509StarkErrorV1::ProfileMismatch
-        }
-        AggregateStarkErrorV1::MalformedProof => ZkX509StarkErrorV1::MalformedProof,
-        AggregateStarkErrorV1::ProofTooLarge => ZkX509StarkErrorV1::ProofTooLarge,
-        AggregateStarkErrorV1::NonCanonicalField => ZkX509StarkErrorV1::NonCanonicalField,
-        AggregateStarkErrorV1::TraceOpening => ZkX509StarkErrorV1::TraceOpening,
-        AggregateStarkErrorV1::ConstraintOpening => ZkX509StarkErrorV1::ConstraintOpening,
-        AggregateStarkErrorV1::DeepOpening => ZkX509StarkErrorV1::ConstraintOpening,
-        AggregateStarkErrorV1::FriOpening => ZkX509StarkErrorV1::FriOpening,
-        AggregateStarkErrorV1::FriDegree => ZkX509StarkErrorV1::FriDegree,
-        AggregateStarkErrorV1::TranscriptMismatch => ZkX509StarkErrorV1::TranscriptMismatch,
-        AggregateStarkErrorV1::AllocationFailure => ZkX509StarkErrorV1::AllocationFailure,
-        AggregateStarkErrorV1::RandomnessUnavailable => ZkX509StarkErrorV1::RandomnessUnavailable,
-        AggregateStarkErrorV1::InternalInvariant => ZkX509StarkErrorV1::InternalInvariant,
+        AggregateError::InvalidLayout | AggregateError::InvalidProofShape => ProfileMismatch,
+        AggregateError::MalformedProof => MalformedProof,
+        AggregateError::ProofTooLarge => ProofTooLarge,
+        AggregateError::NonCanonicalField => NonCanonicalField,
+        AggregateError::TraceOpening => TraceOpening,
+        AggregateError::ConstraintOpening => ConstraintOpening,
+        AggregateError::DeepOpening => ConstraintOpening,
+        AggregateError::FriOpening => FriOpening,
+        AggregateError::FriDegree => FriDegree,
+        AggregateError::TranscriptMismatch => TranscriptMismatch,
+        AggregateError::AllocationFailure => AllocationFailure,
+        AggregateError::RandomnessUnavailable => RandomnessUnavailable,
+        AggregateError::InternalInvariant => InternalInvariant,
     }
 }
-
-fn map_fixed_algebraic_error_v1(error: ZkX509FixedAlgebraicErrorV1) -> ZkX509StarkErrorV1 {
+fn map_fixed_algebraic_error_v1(error: ZkX509FixedAlgebraicErrorV1) -> StarkError {
     match error {
-        ZkX509FixedAlgebraicErrorV1::InvalidQuery => ZkX509StarkErrorV1::TraceOpening,
-        ZkX509FixedAlgebraicErrorV1::AllocationFailure => ZkX509StarkErrorV1::AllocationFailure,
+        ZkX509FixedAlgebraicErrorV1::InvalidQuery => TraceOpening,
+        ZkX509FixedAlgebraicErrorV1::AllocationFailure => AllocationFailure,
         ZkX509FixedAlgebraicErrorV1::InvalidDomain
         | ZkX509FixedAlgebraicErrorV1::InvalidWidth
         | ZkX509FixedAlgebraicErrorV1::InvalidAtom
@@ -986,34 +962,32 @@ fn map_fixed_algebraic_error_v1(error: ZkX509FixedAlgebraicErrorV1) -> ZkX509Sta
         | ZkX509FixedAlgebraicErrorV1::LimitExceeded
         | ZkX509FixedAlgebraicErrorV1::IntegerOverflow
         | ZkX509FixedAlgebraicErrorV1::DivisionByZero
-        | ZkX509FixedAlgebraicErrorV1::InternalInvariant => ZkX509StarkErrorV1::ProfileMismatch,
+        | ZkX509FixedAlgebraicErrorV1::InternalInvariant => ProfileMismatch,
         #[cfg(test)]
-        ZkX509FixedAlgebraicErrorV1::DescriptorMismatch => ZkX509StarkErrorV1::ProfileMismatch,
+        ZkX509FixedAlgebraicErrorV1::DescriptorMismatch => ProfileMismatch,
     }
 }
-
-fn map_sha_fixed_algebraic_error_v1(error: ZkX509ShaFixedAlgebraicErrorV1) -> ZkX509StarkErrorV1 {
+fn map_sha_fixed_algebraic_error_v1(error: ZkX509ShaFixedAlgebraicErrorV1) -> StarkError {
     match error {
-        ZkX509ShaFixedAlgebraicErrorV1::Resource => ZkX509StarkErrorV1::AllocationFailure,
+        ZkX509ShaFixedAlgebraicErrorV1::Resource => AllocationFailure,
         ZkX509ShaFixedAlgebraicErrorV1::Topology | ZkX509ShaFixedAlgebraicErrorV1::Algebraic => {
-            ZkX509StarkErrorV1::ProfileMismatch
+            ProfileMismatch
         }
     }
 }
-
-fn map_p256_fixed_algebraic_error_v1(error: ZkX509P256FixedAlgebraicErrorV1) -> ZkX509StarkErrorV1 {
+fn map_p256_fixed_algebraic_error_v1(error: ZkX509P256FixedAlgebraicErrorV1) -> StarkError {
     match error {
-        ZkX509P256FixedAlgebraicErrorV1::Resource => ZkX509StarkErrorV1::AllocationFailure,
-        ZkX509P256FixedAlgebraicErrorV1::Topology => ZkX509StarkErrorV1::ProfileMismatch,
+        ZkX509P256FixedAlgebraicErrorV1::Resource => AllocationFailure,
+        ZkX509P256FixedAlgebraicErrorV1::Topology => ProfileMismatch,
         ZkX509P256FixedAlgebraicErrorV1::Algebraic(error) => map_fixed_algebraic_error_v1(error),
     }
 }
 
 /// Stable identity of one physical opened-row evaluator.
 ///
-/// Every identity is part of the sole first-release registration. Numeric
-/// material must exist before the full proof API is enabled; an identity or
-/// descriptor alone never satisfies registration.
+/// Every identity is part of the sole first-release registration. Numeric material must exist
+/// before the full proof API is enabled; an identity or descriptor alone never satisfies
+/// registration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u16)]
 enum SegmentAdapterIdV1 {
@@ -1030,42 +1004,38 @@ enum SegmentAdapterIdV1 {
     P256ValueBus = 11,
     P256ScalarBitBus = 12,
 }
-
 impl SegmentAdapterIdV1 {
     const fn wire(self) -> u16 {
         self as u16
     }
 }
-
-fn p256_instance_v1(signature: usize, local: u16) -> Result<u16, ZkX509StarkErrorV1> {
-    if signature >= P256_SIGNATURE_COUNT_V1 || local >= P256_SIGNATURE_INSTANCE_STRIDE_V1 {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+fn p256_instance_v1(signature: usize, local: u16) -> Result<u16, StarkError> {
+    if signature >= P256_SIGNATURES || local >= P256_SIGNATURE_INSTANCE_STRIDE_V1 {
+        return Err(ProfileMismatch);
     }
     u16::try_from(signature)
         .ok()
         .and_then(|signature| signature.checked_mul(P256_SIGNATURE_INSTANCE_STRIDE_V1))
         .and_then(|base| base.checked_add(local))
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)
+        .ok_or(ProfileMismatch)
 }
-
 fn p256_instance_parts_v1(instance: u16) -> Option<(usize, u16)> {
     let signature = usize::from(instance / P256_SIGNATURE_INSTANCE_STRIDE_V1);
-    (signature < P256_SIGNATURE_COUNT_V1)
+    (signature < P256_SIGNATURES)
         .then_some((signature, instance % P256_SIGNATURE_INSTANCE_STRIDE_V1))
 }
 
-/// Translate one verifier-owned MAIN slice into the sole central P-256
-/// registration identity and revalidate every shared native dimension.
+/// Translate one verifier-owned MAIN slice into the sole central P-256 registration identity and
+/// revalidate every shared native dimension.
 ///
-/// The MAIN layout represents the binding sink as value-bus local instance
-/// two, while the central source gives it its own adapter identity at local
-/// instance zero. All other mappings are exact.
+/// The MAIN layout represents the binding sink as value-bus local instance two, while the central
+/// source gives it its own adapter identity at local instance zero. All other mappings are exact.
 fn p256_main_registration_from_main_layout_v1(
-    registration: RegisteredSegmentLayoutV1,
-) -> Result<P256MainRegistrationV1, ZkX509StarkErrorV1> {
+    registration: SegmentLayout,
+) -> Result<P256MainRegistrationV1, StarkError> {
     registration.segment.validate()?;
-    let (signature, local) = p256_instance_parts_v1(registration.segment.instance)
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+    let (signature, local) =
+        p256_instance_parts_v1(registration.segment.instance).ok_or(ProfileMismatch)?;
     let (adapter, central_local) = match (registration.segment.adapter, local) {
         (SegmentAdapterIdV1::P256ValueBus, 0 | 1) => {
             (P256MainAdapterV1::ValueBus, usize::from(local))
@@ -1078,23 +1048,20 @@ fn p256_main_registration_from_main_layout_v1(
         }
         (SegmentAdapterIdV1::P256LowS, 0) => (P256MainAdapterV1::WalletLowS, 0),
         (SegmentAdapterIdV1::P256ScalarBitBus, 0) => (P256MainAdapterV1::ScalarBitBus, 0),
-        _ => return Err(ZkX509StarkErrorV1::ProfileMismatch),
+        _ => return Err(ProfileMismatch),
     };
     let central = P256MainRegistrationV1::new_v1(signature, adapter, central_local)
-        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
-    let shape = central
-        .shape_v1()
-        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
+        .map_err(|_| ProfileMismatch)?;
+    let shape = central.shape_v1().map_err(|_| ProfileMismatch)?;
     if shape.trace_size != registration.segment.trace_size()
         || shape.base_width != registration.segment.base_width
         || shape.aux_width != registration.segment.aux_width
         || shape.fixed_width != registration.segment.fixed_width
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     Ok(central)
 }
-
 const REQUIRED_FULL_PROFILE_ADAPTERS_V1: [SegmentAdapterIdV1; 11] = [
     SegmentAdapterIdV1::ByteMemory,
     SegmentAdapterIdV1::StrictDer,
@@ -1108,7 +1075,6 @@ const REQUIRED_FULL_PROFILE_ADAPTERS_V1: [SegmentAdapterIdV1; 11] = [
     SegmentAdapterIdV1::P256ValueBus,
     SegmentAdapterIdV1::P256ScalarBitBus,
 ];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SegmentLayoutV1 {
     adapter: SegmentAdapterIdV1,
@@ -1121,12 +1087,11 @@ struct SegmentLayoutV1 {
     fixed_width: usize,
     constraint_count: usize,
     constraint_degree: u8,
-    /// Exact number of 64-column streaming commitment slices allocated by
-    /// the release plan. This is explicit because the compact-CA adapter
-    /// streams its thirteen base and two auxiliary slices independently.
+    /// Exact number of 64-column streaming commitment slices allocated by the release plan. This is
+    /// explicit because the compact-CA adapter streams its thirteen base and two auxiliary slices
+    /// independently.
     physical_chunks: usize,
 }
-
 #[derive(Clone, Copy)]
 struct SegmentDegreeCapacityProfileV1 {
     mask_degree: usize,
@@ -1138,19 +1103,17 @@ struct SegmentDegreeCapacityProfileV1 {
     terminal_degree_bound: usize,
     composition_degree_chunks: usize,
 }
-
 const MAIN_DEGREE_CAPACITY_PROFILE_V1: SegmentDegreeCapacityProfileV1 =
     SegmentDegreeCapacityProfileV1 {
         mask_degree: MASK_DEGREE,
         minimum_trace_log2: MIN_TRACE_LOG2,
-        maximum_trace_log2: ZK_X509_MAX_NATIVE_TRACE_LOG2_V1,
+        maximum_trace_log2: MAX_NATIVE_LOG2,
         minimum_blowup_log2: BLOWUP_LOG2,
-        maximum_lde_log2: ZK_X509_MAIN_COMMON_LDE_LOG2_V1,
+        maximum_lde_log2: MAIN_LDE_LOG2,
         terminal_log2: TERMINAL_LOG2,
         terminal_degree_bound: TERMINAL_DEGREE_BOUND,
         composition_degree_chunks: COMPOSITION_DEGREE_CHUNKS,
     };
-
 const CA_DEGREE_CAPACITY_PROFILE_V1: SegmentDegreeCapacityProfileV1 =
     SegmentDegreeCapacityProfileV1 {
         mask_degree: CA_MASK_DEGREE_V1,
@@ -1162,63 +1125,61 @@ const CA_DEGREE_CAPACITY_PROFILE_V1: SegmentDegreeCapacityProfileV1 =
         terminal_degree_bound: ZK_X509_CA_FRI_TERMINAL_DEGREE_BOUND_V1 as usize,
         composition_degree_chunks: CA_COMPOSITION_DEGREE_CHUNKS_V1,
     };
-
 fn checked_segment_degree_capacity_for_profile_v1(
     trace_log2: u8,
     lde_log2: u8,
     constraint_degree: u8,
     profile: SegmentDegreeCapacityProfileV1,
-) -> Result<(usize, usize), ZkX509StarkErrorV1> {
+) -> Result<(usize, usize), StarkError> {
     let minimum_lde_log2 = trace_log2
         .checked_add(profile.minimum_blowup_log2)
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
     if !(profile.minimum_trace_log2..=profile.maximum_trace_log2).contains(&trace_log2)
         || !(2..=ZK_X509_MAX_CONSTRAINT_DEGREE_V1).contains(&constraint_degree)
         || !(minimum_lde_log2..=profile.maximum_lde_log2).contains(&lde_log2)
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let fri_rounds = lde_log2
         .checked_sub(profile.terminal_log2)
         .filter(|rounds| *rounds != 0)
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
     let trace_size = 1_usize
         .checked_shl(u32::from(trace_log2))
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
     let maximum_masked_trace_degree = trace_size
         .checked_add(profile.mask_degree)
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
     let maximum_quotient_degree = usize::from(constraint_degree)
         .checked_mul(maximum_masked_trace_degree)
         .and_then(|degree| degree.checked_sub(trace_size))
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
     let fold_factor = 1_usize
         .checked_shl(u32::from(fri_rounds))
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
     let maximum_fri_input_degree = profile
         .terminal_degree_bound
         .checked_add(1)
         .and_then(|terminal_coefficients| terminal_coefficients.checked_mul(fold_factor))
         .and_then(|coefficient_capacity| coefficient_capacity.checked_sub(1))
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
     let maximum_composition_degree = maximum_fri_input_degree
         .checked_add(1)
         .and_then(|chunk_size| chunk_size.checked_mul(profile.composition_degree_chunks))
         .and_then(|coefficient_capacity| coefficient_capacity.checked_sub(1))
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
     if maximum_masked_trace_degree > maximum_fri_input_degree
         || maximum_quotient_degree > maximum_composition_degree
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     Ok((maximum_quotient_degree, maximum_fri_input_degree))
 }
-
 fn checked_segment_degree_capacity_v1(
     trace_log2: u8,
     lde_log2: u8,
     constraint_degree: u8,
-) -> Result<(usize, usize), ZkX509StarkErrorV1> {
+) -> Result<(usize, usize), StarkError> {
     checked_segment_degree_capacity_for_profile_v1(
         trace_log2,
         lde_log2,
@@ -1226,12 +1187,11 @@ fn checked_segment_degree_capacity_v1(
         MAIN_DEGREE_CAPACITY_PROFILE_V1,
     )
 }
-
 fn checked_compact_ca_degree_capacity_v1(
     trace_log2: u8,
     lde_log2: u8,
     constraint_degree: u8,
-) -> Result<(usize, usize), ZkX509StarkErrorV1> {
+) -> Result<(usize, usize), StarkError> {
     checked_segment_degree_capacity_for_profile_v1(
         trace_log2,
         lde_log2,
@@ -1239,7 +1199,6 @@ fn checked_compact_ca_degree_capacity_v1(
         CA_DEGREE_CAPACITY_PROFILE_V1,
     )
 }
-
 impl SegmentLayoutV1 {
     fn main_capacity_lde_log2_v1(self) -> u8 {
         if matches!(
@@ -1255,13 +1214,12 @@ impl SegmentLayoutV1 {
             // arithmetic groups, so all smaller component polynomials are
             // committed on the verifier-fixed MAIN log25 domain. The
             // aggregate layout validates that actual common domain again.
-            ZK_X509_MAIN_COMMON_LDE_LOG2_V1
+            MAIN_LDE_LOG2
         } else {
             self.lde_log2
         }
     }
-
-    fn with_checked_main_degree_capacity_v1(self) -> Result<Self, ZkX509StarkErrorV1> {
+    fn with_checked_main_degree_capacity_v1(self) -> Result<Self, StarkError> {
         checked_segment_degree_capacity_v1(
             self.trace_log2,
             self.main_capacity_lde_log2_v1(),
@@ -1269,9 +1227,8 @@ impl SegmentLayoutV1 {
         )?;
         Ok(self)
     }
-
     #[cfg(test)]
-    fn with_checked_compact_ca_degree_capacity_v1(self) -> Result<Self, ZkX509StarkErrorV1> {
+    fn with_checked_compact_ca_degree_capacity_v1(self) -> Result<Self, StarkError> {
         checked_compact_ca_degree_capacity_v1(
             self.trace_log2,
             self.lde_log2,
@@ -1279,17 +1236,13 @@ impl SegmentLayoutV1 {
         )?;
         Ok(self)
     }
-
-    fn for_io(active_rows: usize) -> Result<Self, ZkX509StarkErrorV1> {
+    fn for_io(active_rows: usize) -> Result<Self, StarkError> {
         let padded = active_rows
             .max(1_usize << IO_MIN_SECURE_TRACE_LOG2_V1)
             .checked_next_power_of_two()
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-        let trace_log2 =
-            u8::try_from(padded.ilog2()).map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
-        let lde_log2 = trace_log2
-            .checked_add(BLOWUP_LOG2)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+            .ok_or(ProfileMismatch)?;
+        let trace_log2 = u8::try_from(padded.ilog2()).map_err(|_| ProfileMismatch)?;
+        let lde_log2 = trace_log2.checked_add(BLOWUP_LOG2).ok_or(ProfileMismatch)?;
         Self {
             adapter: SegmentAdapterIdV1::ByteMemory,
             instance: 0,
@@ -1305,8 +1258,7 @@ impl SegmentLayoutV1 {
         }
         .with_checked_main_degree_capacity_v1()
     }
-
-    fn for_full_io() -> Result<Self, ZkX509StarkErrorV1> {
+    fn for_full_io() -> Result<Self, StarkError> {
         // In the full MAIN registration `active_rows` is the transcript-bound
         // fixed table extent, not the statement-dependent logical prefix.
         // `IoTraceMaterialV1::logical_active_rows` separately controls the
@@ -1317,33 +1269,31 @@ impl SegmentLayoutV1 {
         layout.lde_log2 = 18 + BLOWUP_LOG2;
         layout.with_checked_main_degree_capacity_v1()
     }
-
-    fn for_der(active_rows: usize) -> Result<Self, ZkX509StarkErrorV1> {
+    fn for_der(active_rows: usize) -> Result<Self, StarkError> {
         let lde_log2 = ZK_X509_DER_STARK_TRACE_LOG2_V1
             .checked_add(BLOWUP_LOG2)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+            .ok_or(ProfileMismatch)?;
         Self {
             adapter: SegmentAdapterIdV1::StrictDer,
             instance: 0,
             active_rows,
             trace_log2: ZK_X509_DER_STARK_TRACE_LOG2_V1,
             lde_log2,
-            base_width: ZK_X509_DER_STARK_BASE_WIDTH_V1,
-            aux_width: ZK_X509_DER_STARK_AUX_WIDTH_V1,
-            fixed_width: ZK_X509_DER_STARK_FIXED_WIDTH_V1,
+            base_width: DER_BASE_WIDTH,
+            aux_width: DER_AUX_WIDTH,
+            fixed_width: DER_FIXED_WIDTH,
             constraint_count: ZK_X509_DER_STARK_CONSTRAINT_COUNT_V1,
             constraint_degree: ZK_X509_DER_STARK_CONSTRAINT_DEGREE_V1,
-            physical_chunks: ZK_X509_DER_STARK_BASE_WIDTH_V1
-                .max(ZK_X509_DER_STARK_AUX_WIDTH_V1)
+            physical_chunks: DER_BASE_WIDTH
+                .max(DER_AUX_WIDTH)
                 .div_ceil(usize::from(ZK_X509_PHYSICAL_COMMITMENT_CHUNK_COLUMNS_V1)),
         }
         .with_checked_main_degree_capacity_v1()
     }
-
-    fn for_rfc5280(active_rows: usize) -> Result<Self, ZkX509StarkErrorV1> {
+    fn for_rfc5280(active_rows: usize) -> Result<Self, StarkError> {
         let lde_log2 = ZK_X509_RFC5280_STARK_TRACE_LOG2_V1
             .checked_add(BLOWUP_LOG2)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+            .ok_or(ProfileMismatch)?;
         Self {
             adapter: SegmentAdapterIdV1::Rfc5280,
             instance: 0,
@@ -1361,13 +1311,10 @@ impl SegmentLayoutV1 {
         }
         .with_checked_main_degree_capacity_v1()
     }
-
-    fn for_projection() -> Result<Self, ZkX509StarkErrorV1> {
-        let trace_log2 = u8::try_from(ZK_X509_PROJECTION_TRACE_SIZE_V1.ilog2())
-            .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
-        let lde_log2 = trace_log2
-            .checked_add(BLOWUP_LOG2)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+    fn for_projection() -> Result<Self, StarkError> {
+        let trace_log2 =
+            u8::try_from(ZK_X509_PROJECTION_TRACE_SIZE_V1.ilog2()).map_err(|_| ProfileMismatch)?;
+        let lde_log2 = trace_log2.checked_add(BLOWUP_LOG2).ok_or(ProfileMismatch)?;
         Self {
             adapter: SegmentAdapterIdV1::Projection,
             instance: 0,
@@ -1383,16 +1330,15 @@ impl SegmentLayoutV1 {
         }
         .with_checked_main_degree_capacity_v1()
     }
-
-    fn for_sha_segment(instance: u16, active_rows: usize) -> Result<Self, ZkX509StarkErrorV1> {
-        let lde_log2 = ZK_X509_MAX_NATIVE_TRACE_LOG2_V1
+    fn for_sha_segment(instance: u16, active_rows: usize) -> Result<Self, StarkError> {
+        let lde_log2 = MAX_NATIVE_LOG2
             .checked_add(BLOWUP_LOG2)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+            .ok_or(ProfileMismatch)?;
         Self {
             adapter: SegmentAdapterIdV1::Sha256CallBus,
             instance,
             active_rows,
-            trace_log2: ZK_X509_MAX_NATIVE_TRACE_LOG2_V1,
+            trace_log2: MAX_NATIVE_LOG2,
             lde_log2,
             base_width: ZK_X509_SHA_BATCH_BASE_WIDTH_V1,
             aux_width: ZK_X509_SHA_BATCH_AUX_WIDTH_V1,
@@ -1403,9 +1349,8 @@ impl SegmentLayoutV1 {
         }
         .with_checked_main_degree_capacity_v1()
     }
-
     #[cfg(test)]
-    fn for_ca_accumulator() -> Result<Self, ZkX509StarkErrorV1> {
+    fn for_ca_accumulator() -> Result<Self, StarkError> {
         Self {
             adapter: SegmentAdapterIdV1::CaAccumulator,
             instance: 0,
@@ -1421,7 +1366,6 @@ impl SegmentLayoutV1 {
         }
         .with_checked_compact_ca_degree_capacity_v1()
     }
-
     fn for_p256_component(
         adapter: SegmentAdapterIdV1,
         instance: u16,
@@ -1431,13 +1375,11 @@ impl SegmentLayoutV1 {
         fixed_width: usize,
         constraint_count: usize,
         constraint_degree: u8,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+    ) -> Result<Self, StarkError> {
         let active_rows = 1_usize
             .checked_shl(u32::from(trace_log2))
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-        let lde_log2 = trace_log2
-            .checked_add(BLOWUP_LOG2)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+            .ok_or(ProfileMismatch)?;
+        let lde_log2 = trace_log2.checked_add(BLOWUP_LOG2).ok_or(ProfileMismatch)?;
         Self {
             adapter,
             instance,
@@ -1455,26 +1397,22 @@ impl SegmentLayoutV1 {
         }
         .with_checked_main_degree_capacity_v1()
     }
-
     fn trace_size(self) -> usize {
         1_usize << self.trace_log2
     }
-
     fn lde_size(self) -> usize {
         1_usize << self.lde_log2
     }
-
-    fn column_chunks(self) -> Result<usize, ZkX509StarkErrorV1> {
+    fn column_chunks(self) -> StarkIndex {
         let minimum = self
             .base_width
             .max(self.aux_width)
             .div_ceil(usize::from(ZK_X509_PHYSICAL_COMMITMENT_CHUNK_COLUMNS_V1));
         (self.physical_chunks >= minimum && self.physical_chunks != 0)
             .then_some(self.physical_chunks)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)
+            .ok_or(ProfileMismatch)
     }
-
-    fn validate(self) -> Result<(), ZkX509StarkErrorV1> {
+    fn validate(self) -> StarkUnit {
         let capacity_profile = if self.adapter == SegmentAdapterIdV1::CaAccumulator {
             checked_compact_ca_degree_capacity_v1(
                 self.trace_log2,
@@ -1493,15 +1431,15 @@ impl SegmentLayoutV1 {
         let expected_lde_log2 = self
             .trace_log2
             .checked_add(capacity_profile.minimum_blowup_log2)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+            .ok_or(ProfileMismatch)?;
         let fri_rounds = self
             .lde_log2
             .checked_sub(capacity_profile.terminal_log2)
             .filter(|rounds| *rounds != 0)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+            .ok_or(ProfileMismatch)?;
         let terminal_size = 1_usize
             .checked_shl(u32::from(capacity_profile.terminal_log2))
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+            .ok_or(ProfileMismatch)?;
         let paired_chunks = self
             .base_width
             .max(self.aux_width)
@@ -1522,7 +1460,7 @@ impl SegmentLayoutV1 {
             || (self.adapter != SegmentAdapterIdV1::CaAccumulator
                 && self.physical_chunks != paired_chunks)
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         match self.adapter {
             SegmentAdapterIdV1::ByteMemory
@@ -1535,10 +1473,10 @@ impl SegmentLayoutV1 {
             SegmentAdapterIdV1::StrictDer
                 if self.instance == 0
                     && self.trace_log2 == ZK_X509_DER_STARK_TRACE_LOG2_V1
-                    && self.active_rows <= ZK_X509_DER_STARK_TRACE_SIZE_V1
-                    && self.base_width == ZK_X509_DER_STARK_BASE_WIDTH_V1
-                    && self.aux_width == ZK_X509_DER_STARK_AUX_WIDTH_V1
-                    && self.fixed_width == ZK_X509_DER_STARK_FIXED_WIDTH_V1
+                    && self.active_rows <= DER_TRACE_SIZE
+                    && self.base_width == DER_BASE_WIDTH
+                    && self.aux_width == DER_AUX_WIDTH
+                    && self.fixed_width == DER_FIXED_WIDTH
                     && self.constraint_count == ZK_X509_DER_STARK_CONSTRAINT_COUNT_V1
                     && self.constraint_degree == ZK_X509_DER_STARK_CONSTRAINT_DEGREE_V1 => {}
             SegmentAdapterIdV1::Rfc5280
@@ -1559,8 +1497,8 @@ impl SegmentLayoutV1 {
                     && self.constraint_count == ZK_X509_PROJECTION_STARK_CONSTRAINT_COUNT_V1
                     && self.constraint_degree == ZK_X509_PROJECTION_STARK_CONSTRAINT_DEGREE_V1 => {}
             SegmentAdapterIdV1::Sha256CallBus
-                if usize::from(self.instance) < ZK_X509_SHA_SEGMENT_COUNT_V1
-                    && self.trace_log2 == ZK_X509_MAX_NATIVE_TRACE_LOG2_V1
+                if usize::from(self.instance) < SHA_SEGMENTS
+                    && self.trace_log2 == MAX_NATIVE_LOG2
                     && self.active_rows
                         == ZK_X509_SHA_SEGMENT_ACTIVE_ROWS_V1[usize::from(self.instance)]
                     && self.base_width == ZK_X509_SHA_BATCH_BASE_WIDTH_V1
@@ -1657,29 +1595,27 @@ impl SegmentLayoutV1 {
                         == P256_SCALAR_BIT_BUS_REGISTERED_CONSTRAINT_COUNT_V1
                     && self.constraint_degree == P256_SCALAR_BIT_BUS_STARK_CONSTRAINT_DEGREE_V1 => {
             }
-            _ => return Err(ZkX509StarkErrorV1::ProfileMismatch),
+            _ => return Err(ProfileMismatch),
         }
         Ok(())
     }
 }
-
 #[cfg(test)]
 fn canonical_accumulator_segment_layouts_v1()
--> Result<[SegmentLayoutV1; ACCUMULATOR_REGISTRATION_COUNT_V1], ZkX509StarkErrorV1> {
+-> Result<[SegmentLayoutV1; ACCUMULATOR_REGISTRATION_COUNT_V1], StarkError> {
     Ok([SegmentLayoutV1::for_ca_accumulator()?])
 }
-
 fn canonical_p256_segment_layouts_for_signature_v1(
     role: P256EcdsaRoleV1,
     signature: usize,
-) -> Result<Vec<SegmentLayoutV1>, ZkX509StarkErrorV1> {
-    let expected_role = if signature == P256_SIGNATURE_COUNT_V1 - 1 {
+) -> Result<Vec<SegmentLayoutV1>, StarkError> {
+    let expected_role = if signature == P256_SIGNATURES - 1 {
         P256EcdsaRoleV1::WalletOwnership
     } else {
         P256EcdsaRoleV1::CertificateOrCrl
     };
     if role != expected_role {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let expected_count = match role {
         P256EcdsaRoleV1::CertificateOrCrl => P256_CERTIFICATE_REGISTRATION_COUNT_V1,
@@ -1688,7 +1624,7 @@ fn canonical_p256_segment_layouts_for_signature_v1(
     let mut segments = Vec::new();
     segments
         .try_reserve_exact(expected_count)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     for instance in 0..2 {
         segments.push(SegmentLayoutV1::for_p256_component(
             SegmentAdapterIdV1::P256Reduction,
@@ -1781,30 +1717,28 @@ fn canonical_p256_segment_layouts_for_signature_v1(
         )?);
     }
     if segments.len() != expected_count {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     Ok(segments)
 }
-
 #[cfg(test)]
 fn canonical_p256_segment_layouts_v1(
     role: P256EcdsaRoleV1,
-) -> Result<Vec<SegmentLayoutV1>, ZkX509StarkErrorV1> {
+) -> Result<Vec<SegmentLayoutV1>, StarkError> {
     let signature = match role {
         P256EcdsaRoleV1::CertificateOrCrl => 0,
-        P256EcdsaRoleV1::WalletOwnership => P256_SIGNATURE_COUNT_V1 - 1,
+        P256EcdsaRoleV1::WalletOwnership => P256_SIGNATURES - 1,
     };
     canonical_p256_segment_layouts_for_signature_v1(role, signature)
 }
-
-fn canonical_sha_segment_layouts_v1() -> Result<Vec<SegmentLayoutV1>, ZkX509StarkErrorV1> {
+fn canonical_sha_segment_layouts_v1() -> Result<Vec<SegmentLayoutV1>, StarkError> {
     ZK_X509_SHA_SEGMENT_ACTIVE_ROWS_V1
         .iter()
         .copied()
         .enumerate()
         .map(|(instance, active_rows)| {
             SegmentLayoutV1::for_sha_segment(
-                u16::try_from(instance).map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+                u16::try_from(instance).map_err(|_| ProfileMismatch)?,
                 active_rows,
             )
         })
@@ -1813,17 +1747,16 @@ fn canonical_sha_segment_layouts_v1() -> Result<Vec<SegmentLayoutV1>, ZkX509Star
 
 /// Reconstruct the sole complete fixed-capacity X5S1 registration.
 ///
-/// Private witness code never supplies an adapter, instance, width, active
-/// count, family boundary, order, or padding boundary. Public values affect
-/// verifier-fixed input bindings inside these registrations, never the proof
-/// container geometry.
-fn canonical_full_profile_segment_layouts_v1() -> Result<Vec<SegmentLayoutV1>, ZkX509StarkErrorV1> {
+/// Private witness code never supplies an adapter, instance, width, active count, family boundary,
+/// order, or padding boundary. Public values affect verifier-fixed input bindings inside these
+/// registrations, never the proof container geometry.
+fn canonical_full_profile_segment_layouts_v1() -> Result<Vec<SegmentLayoutV1>, StarkError> {
     let mut segments = Vec::new();
     segments
         .try_reserve_exact(FULL_PROFILE_LOGICAL_REGISTRATIONS_V1)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
-    for signature in 0..P256_SIGNATURE_COUNT_V1 {
-        let role = if signature + 1 == P256_SIGNATURE_COUNT_V1 {
+        .map_err(|_| AllocationFailure)?;
+    for signature in 0..P256_SIGNATURES {
+        let role = if signature + 1 == P256_SIGNATURES {
             P256EcdsaRoleV1::WalletOwnership
         } else {
             P256EcdsaRoleV1::CertificateOrCrl
@@ -1837,7 +1770,7 @@ fn canonical_full_profile_segment_layouts_v1() -> Result<Vec<SegmentLayoutV1>, Z
     segments.push(SegmentLayoutV1::for_rfc5280(
         ZK_X509_RFC5280_STARK_TRACE_SIZE_V1,
     )?);
-    segments.push(SegmentLayoutV1::for_der(ZK_X509_DER_STARK_TRACE_SIZE_V1)?);
+    segments.push(SegmentLayoutV1::for_der(DER_TRACE_SIZE)?);
     segments.extend(canonical_sha_segment_layouts_v1()?);
     segments
         .sort_unstable_by_key(|segment| (segment.trace_log2, segment.adapter, segment.instance));
@@ -1849,19 +1782,19 @@ fn canonical_full_profile_segment_layouts_v1() -> Result<Vec<SegmentLayoutV1>, Z
         || segments.iter().try_fold(0_usize, |chunks, segment| {
             chunks
                 .checked_add(segment.column_chunks()?)
-                .ok_or(ZkX509StarkErrorV1::ProfileMismatch)
+                .ok_or(ProfileMismatch)
         })? != FULL_PROFILE_PHYSICAL_CHUNKS_V1
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     Ok(segments)
 }
 
 /// One canonical trace-commitment group in the aggregate proof.
 ///
-/// Segments with the same native trace size share one vector-row Merkle
-/// commitment. Every group is evaluated on the proof's common LDE domain;
-/// `next_stride` is therefore derived, never supplied by the proof.
+/// Segments with the same native trace size share one vector-row Merkle commitment. Every group is
+/// evaluated on the proof's common LDE domain; `next_stride` is therefore derived, never supplied
+/// by the proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TraceGroupLayoutV1 {
     native_trace_log2: u8,
@@ -1870,7 +1803,6 @@ struct TraceGroupLayoutV1 {
     base_width: usize,
     aux_width: usize,
 }
-
 impl TraceGroupLayoutV1 {
     fn as_shared(self) -> aggregate::AggregateTraceGroupLayoutV1 {
         aggregate::AggregateTraceGroupLayoutV1 {
@@ -1880,11 +1812,10 @@ impl TraceGroupLayoutV1 {
             aux_width: self.aux_width,
         }
     }
-
-    fn next_stride(self, common_lde_log2: u8) -> Result<usize, ZkX509StarkErrorV1> {
+    fn next_stride(self, common_lde_log2: u8) -> StarkIndex {
         self.as_shared()
             .next_stride(common_lde_log2)
-            .map_err(map_aggregate_error_v1)
+            .map_err(map_agg_error)
     }
 }
 
@@ -1897,18 +1828,16 @@ struct RegisteredSegmentLayoutV1 {
     aux_start: usize,
     column_chunks: usize,
 }
-
-impl RegisteredSegmentLayoutV1 {
-    fn base_end(self) -> Result<usize, ZkX509StarkErrorV1> {
+impl SegmentLayout {
+    fn base_end(self) -> StarkIndex {
         self.base_start
             .checked_add(self.segment.base_width)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)
+            .ok_or(ProfileMismatch)
     }
-
-    fn aux_end(self) -> Result<usize, ZkX509StarkErrorV1> {
+    fn aux_end(self) -> StarkIndex {
         self.aux_start
             .checked_add(self.segment.aux_width)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)
+            .ok_or(ProfileMismatch)
     }
 }
 
@@ -1917,32 +1846,29 @@ impl RegisteredSegmentLayoutV1 {
 struct AggregateProofLayoutV1 {
     common_lde_log2: u8,
     trace_groups: Vec<TraceGroupLayoutV1>,
-    registered_segments: Vec<RegisteredSegmentLayoutV1>,
+    registered_segments: Vec<SegmentLayout>,
 }
-
-impl AggregateProofLayoutV1 {
+impl ProofLayout {
     #[cfg(test)]
-    fn for_segments(layouts: &[SegmentLayoutV1]) -> Result<Self, ZkX509StarkErrorV1> {
+    fn for_segments(layouts: &[SegmentLayoutV1]) -> Result<Self, StarkError> {
         Self::for_segments_with_equal_log_bucketing_v1(layouts, false)
     }
-
-    fn for_equal_log_buckets_v1(layouts: &[SegmentLayoutV1]) -> Result<Self, ZkX509StarkErrorV1> {
+    fn for_equal_log_buckets_v1(layouts: &[SegmentLayoutV1]) -> Result<Self, StarkError> {
         Self::for_segments_with_equal_log_bucketing_v1(layouts, true)
     }
-
     fn for_segments_with_equal_log_bucketing_v1(
         layouts: &[SegmentLayoutV1],
         bucket_equal_logs: bool,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+    ) -> Result<Self, StarkError> {
         if layouts.is_empty() || layouts.len() > FULL_PROFILE_LOGICAL_REGISTRATIONS_V1 {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let mut previous_key = None;
         for layout in layouts {
             layout.validate()?;
             let key = (layout.trace_log2, layout.adapter, layout.instance);
             if previous_key.is_some_and(|previous| previous >= key) {
-                return Err(ZkX509StarkErrorV1::ProfileMismatch);
+                return Err(ProfileMismatch);
             }
             previous_key = Some(key);
         }
@@ -1970,24 +1896,22 @@ impl AggregateProofLayoutV1 {
                 });
                 trace_groups.len() - 1
             };
-            let group = trace_groups
-                .get_mut(trace_group)
-                .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+            let group = trace_groups.get_mut(trace_group).ok_or(InternalInvariant)?;
             let base_start = group.base_width;
             let aux_start = group.aux_width;
             group.base_width = group
                 .base_width
                 .checked_add(segment.base_width)
-                .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+                .ok_or(ProfileMismatch)?;
             group.aux_width = group
                 .aux_width
                 .checked_add(segment.aux_width)
-                .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+                .ok_or(ProfileMismatch)?;
             group.column_chunks = group
                 .column_chunks
                 .checked_add(column_chunks)
-                .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-            registered_segments.push(RegisteredSegmentLayoutV1 {
+                .ok_or(ProfileMismatch)?;
+            registered_segments.push(SegmentLayout {
                 segment,
                 trace_group,
                 base_start,
@@ -1997,7 +1921,7 @@ impl AggregateProofLayoutV1 {
         }
         let maximum_native_log2 = trace_groups
             .last()
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?
+            .ok_or(ProfileMismatch)?
             .native_trace_log2;
         let compact_ca =
             layouts.len() == 1 && layouts[0].adapter == SegmentAdapterIdV1::CaAccumulator;
@@ -2006,7 +1930,7 @@ impl AggregateProofLayoutV1 {
         } else {
             maximum_native_log2
                 .checked_add(BLOWUP_LOG2)
-                .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?
+                .ok_or(ProfileMismatch)?
         };
         let layout = Self {
             common_lde_log2,
@@ -2016,33 +1940,29 @@ impl AggregateProofLayoutV1 {
         layout.validate()?;
         Ok(layout)
     }
-
     #[cfg(test)]
-    fn for_accumulators_v1() -> Result<Self, ZkX509StarkErrorV1> {
+    fn for_accumulators_v1() -> Result<Self, StarkError> {
         let layout = Self::for_segments(&canonical_accumulator_segment_layouts_v1()?)?;
         layout.validate_accumulator_registration_v1()?;
         Ok(layout)
     }
-
     #[cfg(test)]
-    fn for_p256_v1(role: P256EcdsaRoleV1) -> Result<Self, ZkX509StarkErrorV1> {
+    fn for_p256_v1(role: P256EcdsaRoleV1) -> Result<Self, StarkError> {
         let layout = Self::for_equal_log_buckets_v1(&canonical_p256_segment_layouts_v1(role)?)?;
         layout.validate_p256_registration_v1(role)?;
         Ok(layout)
     }
-
-    fn for_full_profile_v1() -> Result<Self, ZkX509StarkErrorV1> {
+    fn for_full_profile_v1() -> Result<Self, StarkError> {
         let segments = canonical_full_profile_segment_layouts_v1()?;
         let layout = Self::for_equal_log_buckets_v1(&segments)?;
         layout.validate_exact_full_profile_registration_v1()?;
         Ok(layout)
     }
-
     fn registered_segment(
         &self,
         adapter: SegmentAdapterIdV1,
         instance: u16,
-    ) -> Result<RegisteredSegmentLayoutV1, ZkX509StarkErrorV1> {
+    ) -> Result<SegmentLayout, StarkError> {
         let mut matches = self
             .registered_segments
             .iter()
@@ -2050,33 +1970,29 @@ impl AggregateProofLayoutV1 {
             .filter(|registration| {
                 registration.segment.adapter == adapter && registration.segment.instance == instance
             });
-        let registration = matches.next().ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        let registration = matches.next().ok_or(ProfileMismatch)?;
         if matches.next().is_some() {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         Ok(registration)
     }
-
     fn common_lde_size(&self) -> usize {
         1_usize << self.common_lde_log2
     }
-
     #[cfg(test)]
     fn fri_rounds(&self) -> usize {
         usize::from(self.common_lde_log2 - self.parameters_v1().terminal_log2)
     }
-
     fn parameters_v1(&self) -> aggregate::AggregateStarkParametersV1 {
         if self.registered_segments.len() == 1
             && self.registered_segments[0].segment.adapter == SegmentAdapterIdV1::CaAccumulator
         {
             CA_AGGREGATE_PARAMETERS_V1
         } else {
-            AGGREGATE_PARAMETERS_V1
+            AGG_PARAMS
         }
     }
-
-    fn as_shared(&self) -> Result<aggregate::AggregateProofLayoutV1, ZkX509StarkErrorV1> {
+    fn as_shared(&self) -> Result<aggregate::AggregateProofLayoutV1, StarkError> {
         let parameters = self.parameters_v1();
         let shared = aggregate::AggregateProofLayoutV1::new(
             parameters,
@@ -2086,17 +2002,16 @@ impl AggregateProofLayoutV1 {
                 .map(TraceGroupLayoutV1::as_shared)
                 .collect(),
         )
-        .map_err(map_aggregate_error_v1)?;
+        .map_err(map_agg_error)?;
         if shared.common_lde_log2() != self.common_lde_log2 {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         Ok(shared)
     }
-
-    fn validate(&self) -> Result<(), ZkX509StarkErrorV1> {
+    fn validate(&self) -> StarkUnit {
         self.as_shared()?;
         if self.registered_segments.is_empty() {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let mut previous_key = None;
         let mut next_base = vec![0_usize; self.trace_groups.len()];
@@ -2125,7 +2040,7 @@ impl AggregateProofLayoutV1 {
             if previous_key.is_some_and(|previous| previous >= key)
                 || registration.trace_group >= self.trace_groups.len()
             {
-                return Err(ZkX509StarkErrorV1::ProfileMismatch);
+                return Err(ProfileMismatch);
             }
             let group = self.trace_groups[registration.trace_group];
             if group.native_trace_log2 != registration.segment.trace_log2
@@ -2133,13 +2048,13 @@ impl AggregateProofLayoutV1 {
                 || registration.aux_start != next_aux[registration.trace_group]
                 || registration.column_chunks != registration.segment.column_chunks()?
             {
-                return Err(ZkX509StarkErrorV1::ProfileMismatch);
+                return Err(ProfileMismatch);
             }
             next_base[registration.trace_group] = registration.base_end()?;
             next_aux[registration.trace_group] = registration.aux_end()?;
             chunks[registration.trace_group] = chunks[registration.trace_group]
                 .checked_add(registration.column_chunks)
-                .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+                .ok_or(ProfileMismatch)?;
             previous_key = Some(key);
         }
         if self
@@ -2152,12 +2067,11 @@ impl AggregateProofLayoutV1 {
                 group.base_width != base || group.aux_width != aux || group.column_chunks != chunks
             })
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         Ok(())
     }
-
-    fn validate_full_profile_registration(&self) -> Result<(), ZkX509StarkErrorV1> {
+    fn validate_full_profile_registration(&self) -> StarkUnit {
         self.validate()?;
         if REQUIRED_FULL_PROFILE_ADAPTERS_V1.iter().any(|required| {
             !self
@@ -2165,7 +2079,7 @@ impl AggregateProofLayoutV1 {
                 .iter()
                 .any(|registration| registration.segment.adapter == *required)
         }) {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         if self.registered_segments.len() != FULL_PROFILE_LOGICAL_REGISTRATIONS_V1
             || self.trace_groups.len() != FULL_PROFILE_TRACE_GROUPS_V1
@@ -2175,27 +2089,25 @@ impl AggregateProofLayoutV1 {
                 .try_fold(0_usize, |chunks, group| {
                     chunks
                         .checked_add(group.column_chunks)
-                        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)
+                        .ok_or(ProfileMismatch)
                 })?
                 != FULL_PROFILE_PHYSICAL_CHUNKS_V1
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         Ok(())
     }
-
-    fn validate_exact_full_profile_registration_v1(&self) -> Result<(), ZkX509StarkErrorV1> {
+    fn validate_exact_full_profile_registration_v1(&self) -> StarkUnit {
         self.validate_full_profile_registration()?;
         let expected =
             Self::for_equal_log_buckets_v1(&canonical_full_profile_segment_layouts_v1()?)?;
         if self != &expected {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         Ok(())
     }
-
     #[cfg(test)]
-    fn validate_accumulator_instance_set_v1(&self) -> Result<(), ZkX509StarkErrorV1> {
+    fn validate_accumulator_instance_set_v1(&self) -> StarkUnit {
         self.validate()?;
         let expected_segments = canonical_accumulator_segment_layouts_v1()?;
         let mut accumulator_registrations = [None; ACCUMULATOR_REGISTRATION_COUNT_V1];
@@ -2210,17 +2122,17 @@ impl AggregateProofLayoutV1 {
         {
             let slot = accumulator_registrations
                 .get_mut(count)
-                .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+                .ok_or(ProfileMismatch)?;
             *slot = Some(registration);
             count += 1;
         }
         if count != ACCUMULATOR_REGISTRATION_COUNT_V1 {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let mut previous_group = None;
         for (registration, expected) in accumulator_registrations.into_iter().zip(expected_segments)
         {
-            let registration = registration.ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+            let registration = registration.ok_or(ProfileMismatch)?;
             let group = self.trace_groups.get(registration.trace_group);
             if previous_group.is_some_and(|previous| previous >= registration.trace_group)
                 || registration.segment != expected
@@ -2239,28 +2151,23 @@ impl AggregateProofLayoutV1 {
                     .count()
                     != 1
             {
-                return Err(ZkX509StarkErrorV1::ProfileMismatch);
+                return Err(ProfileMismatch);
             }
             previous_group = Some(registration.trace_group);
         }
         Ok(())
     }
-
     #[cfg(test)]
-    fn validate_accumulator_registration_v1(&self) -> Result<(), ZkX509StarkErrorV1> {
+    fn validate_accumulator_registration_v1(&self) -> StarkUnit {
         self.validate_accumulator_instance_set_v1()?;
         let expected = Self::for_segments(&canonical_accumulator_segment_layouts_v1()?)?;
         if self != &expected {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         Ok(())
     }
-
     #[cfg(test)]
-    fn validate_p256_instance_set_v1(
-        &self,
-        role: P256EcdsaRoleV1,
-    ) -> Result<(), ZkX509StarkErrorV1> {
+    fn validate_p256_instance_set_v1(&self, role: P256EcdsaRoleV1) -> StarkUnit {
         self.validate()?;
         let expected_segments = canonical_p256_segment_layouts_v1(role)?;
         let registrations = self
@@ -2280,25 +2187,21 @@ impl AggregateProofLayoutV1 {
             })
             .collect::<Vec<_>>();
         if registrations.len() != expected_segments.len() {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         for (registration, expected) in registrations.into_iter().zip(expected_segments) {
             if registration.segment != expected {
-                return Err(ZkX509StarkErrorV1::ProfileMismatch);
+                return Err(ProfileMismatch);
             }
         }
         Ok(())
     }
-
     #[cfg(test)]
-    fn validate_p256_registration_v1(
-        &self,
-        role: P256EcdsaRoleV1,
-    ) -> Result<(), ZkX509StarkErrorV1> {
+    fn validate_p256_registration_v1(&self, role: P256EcdsaRoleV1) -> StarkUnit {
         self.validate_p256_instance_set_v1(role)?;
         let expected = Self::for_equal_log_buckets_v1(&canonical_p256_segment_layouts_v1(role)?)?;
         if self != &expected {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         Ok(())
     }
@@ -2317,15 +2220,13 @@ pub(crate) struct ZkX509MainRegistrationShapeV1 {
 
 /// Reconstruct and validate the exact 49-registration MAIN topology.
 ///
-/// This is intentionally verifier-owned and accepts no witness-dependent
-/// dimensions.  MAIN assembly calls it before handing material to the
-/// aggregate prover.
+/// This is intentionally verifier-owned and accepts no witness-dependent dimensions.  MAIN assembly
+/// calls it before handing material to the aggregate prover.
 pub(crate) fn validate_zk_x509_main_registration_shape_v1()
 -> Result<ZkX509MainRegistrationShapeV1, ZkX509StarkErrorV1> {
-    let layout = AggregateProofLayoutV1::for_full_profile_v1()?;
+    let layout = ProofLayout::for_full_profile_v1()?;
     let physical_chunks = layout.trace_groups.iter().try_fold(0_usize, |sum, group| {
-        sum.checked_add(group.column_chunks)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)
+        sum.checked_add(group.column_chunks).ok_or(ProfileMismatch)
     })?;
     let shape = ZkX509MainRegistrationShapeV1 {
         logical_registrations: layout.registered_segments.len(),
@@ -2336,16 +2237,16 @@ pub(crate) fn validate_zk_x509_main_registration_shape_v1()
         || shape.trace_groups != FULL_PROFILE_TRACE_GROUPS_V1
         || shape.physical_chunks != FULL_PROFILE_PHYSICAL_CHUNKS_V1
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     Ok(shape)
 }
 
 /// Complete verifier-owned first-release MAIN profile.
 ///
-/// The registration census and sole 28-field compiled-profile digest are
-/// constructed together. Fixed rows are evaluated from the manifest-bound
-/// algebraic schedules and never selected by a caller.
+/// The registration census and sole 28-field compiled-profile digest are constructed together.
+/// Fixed rows are evaluated from the manifest-bound algebraic schedules and never selected by a
+/// caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ZkX509MainVerifierProfileV1 {
     /// Exact 49-registration topology.
@@ -2354,21 +2255,18 @@ pub(crate) struct ZkX509MainVerifierProfileV1 {
     pub(crate) compiled_profile_digest: [u8; 32],
 }
 
-/// Construct the sole MAIN verifier profile from independently pinned
-/// release material.
+/// Construct the sole MAIN verifier profile from independently pinned release material.
 pub(crate) fn construct_zk_x509_main_verifier_profile_v1()
 -> Result<ZkX509MainVerifierProfileV1, ZkX509StarkErrorV1> {
     let registration = validate_zk_x509_main_registration_shape_v1()?;
-    let compiled =
-        construct_zk_x509_compiled_profile_v1().map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
+    let compiled = construct_zk_x509_compiled_profile_v1().map_err(|_| ProfileMismatch)?;
     Ok(ZkX509MainVerifierProfileV1 {
         registration,
         compiled_profile_digest: compiled.digest(),
     })
 }
 
-/// Reject any supplied MAIN profile that differs from the verifier-owned
-/// release pins.
+/// Reject any supplied MAIN profile that differs from the verifier-owned release pins.
 pub(crate) fn validate_zk_x509_main_verifier_profile_v1(
     supplied: ZkX509MainVerifierProfileV1,
 ) -> Result<(), ZkX509StarkErrorV1> {
@@ -2376,82 +2274,76 @@ pub(crate) fn validate_zk_x509_main_verifier_profile_v1(
     if supplied.registration != expected.registration
         || supplied.compiled_profile_digest != expected.compiled_profile_digest
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     Ok(())
 }
 
-/// Verifier-derived fixed rows are evaluated only after MAIN grinding and
-/// query derivation. Construction is private so a caller cannot substitute a
-/// query set, schedule digest, or fixed row.
+/// Verifier-derived fixed rows are evaluated only after MAIN grinding and query derivation.
+/// Construction is private so a caller cannot substitute a query set, schedule digest, or fixed
+/// row.
 const MAIN_LOG19_QUERY_SCHEDULE_DOMAIN_V1: &[u8] = b"iroha.zk-x509.main.log19-query-schedule.v1";
 
 /// Transcript-order current/next pairs for MAIN's native-log19 group.
 ///
-/// The canonical sorted-unique union is used by both algebraic evaluators,
-/// while the ordered pairs retain transcript order and current/next pairing.
+/// The canonical sorted-unique union is used by both algebraic evaluators, while the ordered pairs
+/// retain transcript order and current/next pairing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MainLog19VerifierQueryScheduleV1 {
     pairs: [(usize, usize); QUERY_COUNT],
     indices: Vec<u64>,
     order_digest: [u8; 32],
 }
-
 fn main_log19_query_schedule_digest_v1(
     pairs: &[(usize, usize); QUERY_COUNT],
-) -> Result<[u8; 32], ZkX509StarkErrorV1> {
+) -> Result<[u8; 32], StarkError> {
     let mut encoded = Vec::new();
     encoded
         .try_reserve_exact(QUERY_COUNT * 2 * core::mem::size_of::<u64>())
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     for (current, next) in pairs {
         encoded.extend_from_slice(
             &u64::try_from(*current)
-                .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?
+                .map_err(|_| ProfileMismatch)?
                 .to_be_bytes(),
         );
         encoded.extend_from_slice(
             &u64::try_from(*next)
-                .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?
+                .map_err(|_| ProfileMismatch)?
                 .to_be_bytes(),
         );
     }
-    sha256_frame_v1(MAIN_LOG19_QUERY_SCHEDULE_DOMAIN_V1, &[&encoded])
-        .map_err(map_transparent_error_v1)
+    sha256_frame_v1(MAIN_LOG19_QUERY_SCHEDULE_DOMAIN_V1, &[&encoded]).map_err(map_stark_error)
 }
-
 impl MainLog19VerifierQueryScheduleV1 {
-    fn from_query_coordinates_v1(query_coordinates: &[usize]) -> Result<Self, ZkX509StarkErrorV1> {
-        let query_coordinates: [usize; QUERY_COUNT] = query_coordinates
-            .try_into()
-            .map_err(|_| ZkX509StarkErrorV1::TraceOpening)?;
-        let common_lde_size = 1_usize
-            .checked_shl(u32::from(ZK_X509_MAIN_COMMON_LDE_LOG2_V1))
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+    fn from_query_coordinates_v1(query_coordinates: &[usize]) -> Result<Self, StarkError> {
+        let query_coordinates: [usize; QUERY_COUNT] =
+            query_coordinates.try_into().map_err(|_| TraceOpening)?;
+        let common_lde_size = checked_lde_size_v1(MAIN_LDE_LOG2)?;
         let mut sorted_current = query_coordinates;
         sorted_current.sort_unstable();
         if sorted_current
             .windows(2)
             .any(|pair| pair.first() == pair.get(1))
         {
-            return Err(ZkX509StarkErrorV1::TraceOpening);
+            return Err(TraceOpening);
         }
         let mut pairs = [(0_usize, 0_usize); QUERY_COUNT];
         let mut indices = Vec::new();
         indices
             .try_reserve_exact(VERIFIER_GENERATED_FIXED_MAX_SAMPLED_OPENINGS_V1)
-            .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+            .map_err(|_| AllocationFailure)?;
         for (target, current) in pairs.iter_mut().zip(query_coordinates) {
             if current >= common_lde_size {
-                return Err(ZkX509StarkErrorV1::TraceOpening);
+                return Err(TraceOpening);
             }
             let next = current
                 .checked_add(P256_MAIN_LOG19_NEXT_STRIDE_V1)
-                .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?
+                .ok_or(ProfileMismatch)?
                 % common_lde_size;
             *target = (current, next);
-            indices.push(u64::try_from(current).map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?);
-            indices.push(u64::try_from(next).map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?);
+            indices.push(u64::try_from(current).map_err(|_| ProfileMismatch)?);
+            indices.push(u64::try_from(next).map_err(|_| ProfileMismatch)?);
         }
         indices.sort_unstable();
         indices.dedup();
@@ -2459,7 +2351,7 @@ impl MainLog19VerifierQueryScheduleV1 {
             || indices.len() > VERIFIER_GENERATED_FIXED_MAX_SAMPLED_OPENINGS_V1
             || indices.len() > ZK_X509_FIXED_ALGEBRAIC_MAX_QUERIES_V1
         {
-            return Err(ZkX509StarkErrorV1::TraceOpening);
+            return Err(TraceOpening);
         }
         let order_digest = main_log19_query_schedule_digest_v1(&pairs)?;
         Ok(Self {
@@ -2468,17 +2360,15 @@ impl MainLog19VerifierQueryScheduleV1 {
             order_digest,
         })
     }
-
-    fn validate_v1(&self) -> Result<(), ZkX509StarkErrorV1> {
+    fn validate_v1(&self) -> StarkUnit {
         let query_coordinates = self.pairs.map(|(current, _)| current);
         let expected = Self::from_query_coordinates_v1(&query_coordinates)?;
         if self != &expected {
-            return Err(ZkX509StarkErrorV1::TraceOpening);
+            return Err(TraceOpening);
         }
         Ok(())
     }
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ZkX509MainVerifierDerivedFixedOpeningsV1 {
     query_schedule: MainLog19VerifierQueryScheduleV1,
@@ -2486,21 +2376,20 @@ struct ZkX509MainVerifierDerivedFixedOpeningsV1 {
     p256_log19: ZkX509FixedAlgebraicOpeningsV1,
 }
 
-/// Evaluate both manifest-bound schedules against the post-grinding query
-/// union. No proof or service supplies fixed bytes.
+/// Evaluate both manifest-bound schedules against the post-grinding query union. No proof or
+/// service supplies fixed bytes.
 fn derive_zk_x509_main_fixed_openings_after_grinding_v1(
     verifier_profile: ZkX509MainVerifierProfileV1,
     sha_shape: ZkX509ShaCallPublicShapeV1,
     query_coordinates: &[usize],
-) -> Result<ZkX509MainVerifierDerivedFixedOpeningsV1, ZkX509StarkErrorV1> {
+) -> Result<ZkX509MainVerifierDerivedFixedOpeningsV1, StarkError> {
     validate_zk_x509_main_verifier_profile_v1(verifier_profile)?;
     derive_zk_x509_main_fixed_openings_after_profile_validation_v1(sha_shape, query_coordinates)
 }
-
 fn derive_zk_x509_main_fixed_openings_after_profile_validation_v1(
     sha_shape: ZkX509ShaCallPublicShapeV1,
     query_coordinates: &[usize],
-) -> Result<ZkX509MainVerifierDerivedFixedOpeningsV1, ZkX509StarkErrorV1> {
+) -> Result<ZkX509MainVerifierDerivedFixedOpeningsV1, StarkError> {
     let query_schedule =
         MainLog19VerifierQueryScheduleV1::from_query_coordinates_v1(query_coordinates)?;
     let sha_schedule = zk_x509_sha_fixed_algebraic_schedule_v1(sha_shape)
@@ -2520,7 +2409,7 @@ fn derive_zk_x509_main_fixed_openings_after_profile_validation_v1(
         || usize::from(sha.width_v1()) != ZK_X509_SHA_FIXED_ALGEBRAIC_WIDTH_V1
         || usize::from(p256_log19.width_v1()) != ZK_X509_P256_FIXED_ALGEBRAIC_WIDTH_V1
     {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
     Ok(ZkX509MainVerifierDerivedFixedOpeningsV1 {
         query_schedule,
@@ -2531,15 +2420,15 @@ fn derive_zk_x509_main_fixed_openings_after_profile_validation_v1(
 
 /// Ordered base-commitment phase for the sole six-group MAIN registration.
 ///
-/// The session is intentionally private to this module: future production
-/// prover and verifier entry points drive it while committing or decoding each
-/// canonical group. No caller can mint pre-auxiliary state from a root array.
+/// The session is intentionally private to this module: future production prover and verifier entry
+/// points drive it while committing or decoding each canonical group. No caller can mint
+/// pre-auxiliary state from a root array.
 struct ZkX509MainBaseCommitmentSessionV1 {
-    layout: AggregateProofLayoutV1,
+    layout: ProofLayout,
     consensus_context_digest: [u8; 32],
     main_profile_digest: [u8; 32],
-    roots: [[u8; 32]; ZK_X509_CREDENTIAL_MAIN_BASE_ROOT_COUNT_V1],
-    recorded: [bool; ZK_X509_CREDENTIAL_MAIN_BASE_ROOT_COUNT_V1],
+    roots: [[u8; 32]; MAIN_BASE_ROOTS],
+    recorded: [bool; MAIN_BASE_ROOTS],
     next_group: usize,
 }
 
@@ -2550,9 +2439,8 @@ struct ZkX509MainBaseCommitmentSessionV1 {
 pub(super) struct ZkX509CompletedMainBaseCommitmentSessionV1 {
     consensus_context_digest: [u8; 32],
     main_profile_digest: [u8; 32],
-    roots: [[u8; 32]; ZK_X509_CREDENTIAL_MAIN_BASE_ROOT_COUNT_V1],
+    roots: [[u8; 32]; MAIN_BASE_ROOTS],
 }
-
 impl ZkX509CompletedMainBaseCommitmentSessionV1 {
     pub(super) fn into_pre_aux_parts_v1(
         self,
@@ -2568,13 +2456,12 @@ impl ZkX509CompletedMainBaseCommitmentSessionV1 {
         )
     }
 }
-
 impl ZkX509MainBaseCommitmentSessionV1 {
     fn new_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         consensus_context_digest: [u8; 32],
         verifier_profile: ZkX509MainVerifierProfileV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+    ) -> Result<Self, StarkError> {
         validate_zk_x509_main_verifier_profile_v1(verifier_profile)?;
         Self::new_after_profile_validation_v1(
             layout,
@@ -2583,17 +2470,16 @@ impl ZkX509MainBaseCommitmentSessionV1 {
         )
     }
 
-    /// Initialize chronology only after the caller has validated the release
-    /// profile. This remains private: production reaches it exclusively
-    /// through `new_v1`, while unit tests exercise the isolated chronology
-    /// state machine with explicit test profiles.
+    /// Initialize chronology only after the caller has validated the release profile. This remains
+    /// private: production reaches it exclusively through `new_v1`, while unit tests exercise the
+    /// isolated chronology state machine with explicit test profiles.
     fn new_after_profile_validation_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         consensus_context_digest: [u8; 32],
         main_profile_digest: [u8; 32],
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+    ) -> Result<Self, StarkError> {
         layout.validate_exact_full_profile_registration_v1()?;
-        if layout.trace_groups.len() != ZK_X509_CREDENTIAL_MAIN_BASE_ROOT_COUNT_V1
+        if layout.trace_groups.len() != MAIN_BASE_ROOTS
             || layout
                 .trace_groups
                 .iter()
@@ -2602,24 +2488,23 @@ impl ZkX509MainBaseCommitmentSessionV1 {
             || consensus_context_digest == [0_u8; 32]
             || main_profile_digest == [0_u8; 32]
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let session = Self {
             layout: layout.clone(),
             consensus_context_digest,
             main_profile_digest,
-            roots: [[0_u8; 32]; ZK_X509_CREDENTIAL_MAIN_BASE_ROOT_COUNT_V1],
-            recorded: [false; ZK_X509_CREDENTIAL_MAIN_BASE_ROOT_COUNT_V1],
+            roots: [[0_u8; 32]; MAIN_BASE_ROOTS],
+            recorded: [false; MAIN_BASE_ROOTS],
             next_group: 0,
         };
         session.validate_state_v1()?;
         Ok(session)
     }
-
-    fn validate_state_v1(&self) -> Result<(), ZkX509StarkErrorV1> {
+    fn validate_state_v1(&self) -> StarkUnit {
         self.layout.validate_exact_full_profile_registration_v1()?;
-        if self.layout.trace_groups.len() != ZK_X509_CREDENTIAL_MAIN_BASE_ROOT_COUNT_V1
-            || self.next_group > ZK_X509_CREDENTIAL_MAIN_BASE_ROOT_COUNT_V1
+        if self.layout.trace_groups.len() != MAIN_BASE_ROOTS
+            || self.next_group > MAIN_BASE_ROOTS
             || self
                 .layout
                 .trace_groups
@@ -2639,73 +2524,64 @@ impl ZkX509MainBaseCommitmentSessionV1 {
                 .enumerate()
                 .any(|(index, root)| (*root == [0_u8; 32]) != (index >= self.next_group))
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         Ok(())
     }
-
     fn accept_base_root_v1(
         &mut self,
         group_index: usize,
         native_trace_log2: u8,
         root: [u8; 32],
-    ) -> Result<(), ZkX509StarkErrorV1> {
+    ) -> StarkUnit {
         self.validate_state_v1()?;
         let expected_index = self.next_group;
         let expected_log = MAIN_BASE_COMMITMENT_NATIVE_LOGS_V1
             .get(expected_index)
             .copied()
-            .ok_or(ZkX509StarkErrorV1::TranscriptMismatch)?;
+            .ok_or(TranscriptMismatch)?;
         let layout_log = self
             .layout
             .trace_groups
             .get(expected_index)
             .map(|group| group.native_trace_log2)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+            .ok_or(ProfileMismatch)?;
         if group_index != expected_index
             || native_trace_log2 != expected_log
             || native_trace_log2 != layout_log
             || self.recorded[expected_index]
             || root == [0_u8; 32]
         {
-            return Err(ZkX509StarkErrorV1::TranscriptMismatch);
+            return Err(TranscriptMismatch);
         }
         self.roots[expected_index] = root;
         self.recorded[expected_index] = true;
-        self.next_group = self
-            .next_group
-            .checked_add(1)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        self.next_group = self.next_group.checked_add(1).ok_or(ProfileMismatch)?;
         self.validate_state_v1()
     }
-
     #[cfg(any(test, feature = "privacy-release-evidence"))]
     fn accept_streaming_base_commitment_v1(
         &mut self,
         group_index: usize,
         commitment: &aggregate::StreamingRowCommitmentResultV1,
-    ) -> Result<(), ZkX509StarkErrorV1> {
+    ) -> StarkUnit {
         let native_trace_log2 = self
             .layout
             .trace_groups
             .get(group_index)
             .map(|group| group.native_trace_log2)
-            .ok_or(ZkX509StarkErrorV1::TranscriptMismatch)?;
+            .ok_or(TranscriptMismatch)?;
         self.accept_base_root_v1(group_index, native_trace_log2, commitment.commitment.root)
     }
-
-    fn accept_decoded_base_groups_v1(
-        &mut self,
-        trace_groups: &[TraceGroupProofV1],
-    ) -> Result<(), ZkX509StarkErrorV1> {
+    fn accept_decoded_base_groups_v1(&mut self, trace_groups: &[TraceGroupProofV1]) -> StarkUnit {
         self.validate_state_v1()?;
         if self.next_group != 0
-            || trace_groups.len() != ZK_X509_CREDENTIAL_MAIN_BASE_ROOT_COUNT_V1
+            || trace_groups.len() != MAIN_BASE_ROOTS
             || trace_groups
                 .iter()
                 .any(|group| group.base_root == [0_u8; 32])
         {
-            return Err(ZkX509StarkErrorV1::TranscriptMismatch);
+            return Err(TranscriptMismatch);
         }
         for (group_index, group) in trace_groups.iter().enumerate() {
             self.accept_base_root_v1(
@@ -2716,13 +2592,10 @@ impl ZkX509MainBaseCommitmentSessionV1 {
         }
         Ok(())
     }
-
-    fn complete_v1(self) -> Result<ZkX509CompletedMainBaseCommitmentSessionV1, ZkX509StarkErrorV1> {
+    fn complete_v1(self) -> Result<ZkX509CompletedMainBaseCommitmentSessionV1, StarkError> {
         self.validate_state_v1()?;
-        if self.next_group != ZK_X509_CREDENTIAL_MAIN_BASE_ROOT_COUNT_V1
-            || self.recorded.iter().any(|recorded| !*recorded)
-        {
-            return Err(ZkX509StarkErrorV1::TranscriptMismatch);
+        if self.next_group != MAIN_BASE_ROOTS || self.recorded.iter().any(|recorded| !*recorded) {
+            return Err(TranscriptMismatch);
         }
         Ok(ZkX509CompletedMainBaseCommitmentSessionV1 {
             consensus_context_digest: self.consensus_context_digest,
@@ -2730,24 +2603,21 @@ impl ZkX509MainBaseCommitmentSessionV1 {
             roots: self.roots,
         })
     }
-
-    fn finish_pre_aux_v1(self) -> Result<ZkX509CredentialMainPreAuxV1, ZkX509StarkErrorV1> {
+    fn finish_pre_aux_v1(self) -> Result<ZkX509CredentialMainPreAuxV1, StarkError> {
         Ok(ZkX509CredentialMainPreAuxV1::from_completed_main_base_session_v1(self.complete_v1()?))
     }
 }
-
 #[cfg(test)]
 #[derive(Clone)]
 struct IoTraceMaterialV1 {
     layout: SegmentLayoutV1,
-    /// Statement-compiled non-padding prefix; independent of the fixed MAIN
-    /// registration extent carried by `layout.active_rows`.
+    /// Statement-compiled non-padding prefix; independent of the fixed MAIN registration extent
+    /// carried by `layout.active_rows`.
     logical_active_rows: usize,
     base_columns: Vec<Vec<F>>,
     aux_columns: Vec<Vec<F>>,
     fixed_columns: Vec<Vec<F>>,
 }
-
 #[cfg(test)]
 #[derive(Clone)]
 struct ProjectionTraceMaterialV1 {
@@ -2762,21 +2632,19 @@ struct ProjectionTraceMaterialV1 {
 #[cfg(test)]
 struct P256TraceRegistrationV1 {
     role: P256EcdsaRoleV1,
-    layout: AggregateProofLayoutV1,
+    layout: ProofLayout,
 }
-
 #[cfg(test)]
 impl P256TraceRegistrationV1 {
-    fn new_v1(role: P256EcdsaRoleV1) -> Result<Self, ZkX509StarkErrorV1> {
+    fn new_v1(role: P256EcdsaRoleV1) -> Result<Self, StarkError> {
         let registration = Self {
             role,
-            layout: AggregateProofLayoutV1::for_p256_v1(role)?,
+            layout: ProofLayout::for_p256_v1(role)?,
         };
         registration.validate()?;
         Ok(registration)
     }
-
-    fn validate(&self) -> Result<(), ZkX509StarkErrorV1> {
+    fn validate(&self) -> StarkUnit {
         self.layout.validate_p256_registration_v1(self.role)
     }
 }
@@ -2789,37 +2657,26 @@ struct P256AggregateChallengesV1 {
     scalar: P256ScalarBitBusChallengesV1,
     arithmetic_copy: P256ArithmeticCopyChallengesV1,
 }
-
 impl P256AggregateChallengesV1 {
-    fn validate(self) -> Result<(), ZkX509StarkErrorV1> {
-        self.value
-            .validate()
-            .map_err(|_| ZkX509StarkErrorV1::P256Witness)?;
-        self.cross
-            .validate()
-            .map_err(|_| ZkX509StarkErrorV1::P256Witness)?;
-        self.scalar
-            .validate_v1()
-            .map_err(|_| ZkX509StarkErrorV1::P256Witness)?;
-        self.arithmetic_copy
-            .validate_v1()
-            .map_err(ZkX509StarkErrorV1::from)
+    fn validate(self) -> StarkUnit {
+        self.value.validate().map_err(|_| P256Witness)?;
+        self.cross.validate().map_err(|_| P256Witness)?;
+        self.scalar.validate_v1().map_err(|_| P256Witness)?;
+        self.arithmetic_copy.validate_v1().map_err(StarkError::from)
     }
 }
-
 #[cfg(test)]
 fn derive_p256_aggregate_challenges_v1(
     transcript: &mut TransparentTranscriptV1,
-) -> Result<P256AggregateChallengesV1, ZkX509StarkErrorV1> {
+) -> Result<P256AggregateChallengesV1, StarkError> {
     let challenges = P256AggregateChallengesV1 {
-        value: derive_zk_x509_p256_value_bus_challenges_v1(transcript)
-            .map_err(map_transparent_error_v1)?,
+        value: derive_zk_x509_p256_value_bus_challenges_v1(transcript).map_err(map_stark_error)?,
         cross: derive_zk_x509_p256_cross_trace_challenges_v1(transcript)
-            .map_err(map_transparent_error_v1)?,
+            .map_err(map_stark_error)?,
         scalar: derive_zk_x509_p256_scalar_bit_bus_challenges_v1(transcript)
-            .map_err(map_transparent_error_v1)?,
+            .map_err(map_stark_error)?,
         arithmetic_copy: derive_p256_arithmetic_copy_challenges_v1(transcript)
-            .map_err(map_transparent_error_v1)?,
+            .map_err(map_stark_error)?,
     };
     challenges.validate()?;
     Ok(challenges)
@@ -2832,45 +2689,42 @@ struct P256TerminalRegistrationV1 {
     cross_sources: Vec<P256CrossTraceTerminalClaimV1>,
     sink: [F; P256_CROSS_TRACE_LANES_V1],
 }
-
-impl P256TerminalRegistrationV1 {
-    fn validate(&self, role: P256EcdsaRoleV1) -> Result<(), ZkX509StarkErrorV1> {
-        let bus_residues = evaluate_p256_bus_terminal_claim_equalities_v1(self.buses)
-            .map_err(ZkX509StarkErrorV1::from)?;
+impl P256Terminals {
+    fn validate(&self, role: P256EcdsaRoleV1) -> StarkUnit {
+        let bus_residues =
+            evaluate_p256_bus_terminal_claim_equalities_v1(self.buses).map_err(StarkError::from)?;
         let cross_residues = evaluate_p256_cross_trace_terminal_claim_equalities_v1(
             role,
             &self.cross_sources,
             self.sink,
         )
-        .map_err(ZkX509StarkErrorV1::from)?;
+        .map_err(StarkError::from)?;
         if bus_residues
             .iter()
             .chain(&cross_residues)
             .any(|residue| *residue != F::ZERO)
         {
-            return Err(ZkX509StarkErrorV1::P256Witness);
+            return Err(P256Witness);
         }
         Ok(())
     }
-
     fn cross_claim(
         &self,
         role: P256CrossTraceTerminalRoleV1,
-    ) -> Result<P256CrossTraceTerminalClaimV1, ZkX509StarkErrorV1> {
+    ) -> Result<P256CrossTraceTerminalClaimV1, StarkError> {
         let mut matches = self
             .cross_sources
             .iter()
             .copied()
             .filter(|claim| claim.role == role);
-        let claim = matches.next().ok_or(ZkX509StarkErrorV1::P256Witness)?;
+        let claim = matches.next().ok_or(P256Witness)?;
         if matches.next().is_some() {
-            return Err(ZkX509StarkErrorV1::P256Witness);
+            return Err(P256Witness);
         }
         Ok(claim)
     }
 }
-
-impl Drop for P256TerminalRegistrationV1 {
+impl Drop for P256Terminals {
     fn drop(&mut self) {
         zeroize_p256_terminal_registration_v1(self);
     }
@@ -2878,20 +2732,19 @@ impl Drop for P256TerminalRegistrationV1 {
 
 /// Verifier-side P-256 fixed openings paired with the proof terminal envelope.
 ///
-/// Native base and auxiliary columns are streamed by the providers in
-/// `p256_aggregate_adapter`; retaining only these sampled verifier-derived
-/// rows keeps verification bounded independently of the million-row value bus.
+/// Native base and auxiliary columns are streamed by the providers in `p256_aggregate_adapter`;
+/// retaining only these sampled verifier-derived rows keeps verification bounded independently of
+/// the million-row value bus.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg(test)]
 struct P256OpenedMaterialV1 {
     registration: P256TraceRegistrationV1,
-    terminals: P256TerminalRegistrationV1,
+    terminals: P256Terminals,
     fixed_openings: Vec<BTreeMap<usize, Vec<F>>>,
 }
-
 #[cfg(test)]
 impl P256OpenedMaterialV1 {
-    fn validate(&self) -> Result<(), ZkX509StarkErrorV1> {
+    fn validate(&self) -> StarkUnit {
         self.registration.validate()?;
         self.terminals.validate(self.registration.role)?;
         if self.fixed_openings.len() != self.registration.layout.registered_segments.len()
@@ -2906,39 +2759,32 @@ impl P256OpenedMaterialV1 {
                             .any(|row| row.len() != registration.segment.fixed_width)
                 })
         {
-            return Err(ZkX509StarkErrorV1::P256Witness);
+            return Err(P256Witness);
         }
         Ok(())
     }
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ZkX509SegmentedStarkProofV1 {
     aggregate: aggregate::AggregateStarkProofV1,
     deep: aggregate::AggregateDeepProofV1,
 }
-
 impl core::ops::Deref for ZkX509SegmentedStarkProofV1 {
     type Target = aggregate::AggregateStarkProofV1;
-
     fn deref(&self) -> &Self::Target {
         &self.aggregate
     }
 }
-
 impl core::ops::DerefMut for ZkX509SegmentedStarkProofV1 {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.aggregate
     }
 }
-
 type TraceGroupProofV1 = aggregate::AggregateTraceGroupProofV1;
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 type FriLaneProofV1 = aggregate::AggregateFriLaneProofV1;
-
 #[cfg(test)]
 type FriLaneMaterialV1 = aggregate::AggregateFriLaneMaterialV1;
-
 fn role_field_v1(role: ZkX509IoSegmentRoleV1) -> F {
     F(match role {
         ZkX509IoSegmentRoleV1::StrictDer => 1,
@@ -2951,27 +2797,18 @@ fn role_field_v1(role: ZkX509IoSegmentRoleV1) -> F {
         ZkX509IoSegmentRoleV1::PublicInput => 7,
     })
 }
-
-fn io_active_rows_v1(
-    declarations: &[ZkX509IoChannelDeclarationV1],
-) -> Result<usize, ZkX509StarkErrorV1> {
+fn io_active_rows_v1(declarations: &[ZkX509IoChannelDeclarationV1]) -> StarkIndex {
     declarations.iter().try_fold(0_usize, |rows, declaration| {
         let endpoints = declaration
             .consumers
             .len()
             .checked_add(1)
-            .ok_or(ZkX509StarkErrorV1::InvalidStatement)?;
-        let bytes = usize::try_from(declaration.byte_len)
-            .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
-        rows.checked_add(
-            endpoints
-                .checked_mul(bytes)
-                .ok_or(ZkX509StarkErrorV1::InvalidStatement)?,
-        )
-        .ok_or(ZkX509StarkErrorV1::InvalidStatement)
+            .ok_or(InvalidStatement)?;
+        let bytes = usize::try_from(declaration.byte_len).map_err(|_| InvalidStatement)?;
+        rows.checked_add(endpoints.checked_mul(bytes).ok_or(InvalidStatement)?)
+            .ok_or(InvalidStatement)
     })
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn access_base_fields_v1(access: IoAccessV1, row: &mut [F], offset: usize, bits: usize) {
     row[offset] = access.channel;
@@ -2984,7 +2821,6 @@ fn access_base_fields_v1(access: IoAccessV1, row: &mut [F], offset: usize, bits:
         row[bits + bit] = F((access.value.0 >> bit) & 1);
     }
 }
-
 #[cfg(test)]
 fn access_fixed_fields_v1(access: IoAccessV1, row: &mut [F], offset: usize) {
     row[offset] = access.channel;
@@ -2993,7 +2829,6 @@ fn access_fixed_fields_v1(access: IoAccessV1, row: &mut [F], offset: usize) {
     row[offset + 3] = role_field_v1(access.endpoint.role);
     row[offset + 4] = F(u64::from(access.endpoint.instance));
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MainIoAccessTopologyV1 {
     channel: F,
@@ -3002,23 +2837,21 @@ struct MainIoAccessTopologyV1 {
     role: F,
     instance: F,
 }
-
 impl MainIoAccessTopologyV1 {
     fn new_v1(
         channel: u32,
         offset: usize,
         is_write: bool,
         endpoint: ZkX509IoEndpointV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+    ) -> Result<Self, StarkError> {
         Ok(Self {
             channel: F(u64::from(channel)),
-            offset: F(u64::try_from(offset).map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?),
+            offset: F(u64::try_from(offset).map_err(|_| InvalidStatement)?),
             is_write: if is_write { F::ONE } else { F::ZERO },
             role: role_field_v1(endpoint.role),
             instance: F(u64::from(endpoint.instance)),
         })
     }
-
     fn write_fixed_fields_v1(self, row: &mut [F], offset: usize) {
         row[offset] = self.channel;
         row[offset + 1] = self.offset;
@@ -3026,7 +2859,6 @@ impl MainIoAccessTopologyV1 {
         row[offset + 3] = self.role;
         row[offset + 4] = self.instance;
     }
-
     #[cfg(any(test, feature = "privacy-release-evidence"))]
     fn matches_access_v1(self, access: IoAccessV1) -> bool {
         self.channel == access.channel
@@ -3035,19 +2867,16 @@ impl MainIoAccessTopologyV1 {
             && self.role == role_field_v1(access.endpoint.role)
             && self.instance == F(u64::from(access.endpoint.instance))
     }
-
     fn same_address_v1(self, other: Self) -> bool {
         self.channel == other.channel && self.offset == other.offset
     }
 }
 
-/// Verifier-owned MAIN I/O fixed schedule compiled only from public channel
-/// declarations.
+/// Verifier-owned MAIN I/O fixed schedule compiled only from public channel declarations.
 ///
-/// The schedule deliberately stores no byte value from an execution or sorted
-/// witness. Execution-order and address-order topology are compiled directly
-/// from declarations, and public bytes are retained only for the dedicated
-/// public-input selector.
+/// The schedule deliberately stores no byte value from an execution or sorted witness.
+/// Execution-order and address-order topology are compiled directly from declarations, and public
+/// bytes are retained only for the dedicated public-input selector.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MainIoFixedScheduleV1 {
     layout: SegmentLayoutV1,
@@ -3056,36 +2885,31 @@ struct MainIoFixedScheduleV1 {
     sorted: Vec<MainIoAccessTopologyV1>,
     execution_public_values: Vec<Option<F>>,
 }
-
 impl MainIoFixedScheduleV1 {
     fn compile_v1(
         layout: SegmentLayoutV1,
         statement: &ZkX509IoStarkStatementV1,
         logical_active_rows: usize,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+    ) -> Result<Self, StarkError> {
         validate_io_logical_geometry_v1(layout, logical_active_rows)?;
-        validate_declarations_v1(statement.declarations())
-            .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
+        validate_declarations_v1(statement.declarations()).map_err(|_| InvalidStatement)?;
         if io_active_rows_v1(statement.declarations())? != logical_active_rows {
-            return Err(ZkX509StarkErrorV1::InvalidStatement);
+            return Err(InvalidStatement);
         }
-
         let mut execution = Vec::new();
         let mut sorted = Vec::new();
         let mut execution_public_values = Vec::new();
         execution
             .try_reserve_exact(logical_active_rows)
-            .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+            .map_err(|_| AllocationFailure)?;
         sorted
             .try_reserve_exact(logical_active_rows)
-            .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+            .map_err(|_| AllocationFailure)?;
         execution_public_values
             .try_reserve_exact(logical_active_rows)
-            .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
-
+            .map_err(|_| AllocationFailure)?;
         for declaration in statement.declarations() {
-            let byte_len = usize::try_from(declaration.byte_len)
-                .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
+            let byte_len = usize::try_from(declaration.byte_len).map_err(|_| InvalidStatement)?;
             for offset in 0..byte_len {
                 execution.push(MainIoAccessTopologyV1::new_v1(
                     declaration.channel,
@@ -3110,7 +2934,7 @@ impl MainIoFixedScheduleV1 {
                                 .as_ref()
                                 .and_then(|value| value.get(offset))
                                 .copied()
-                                .ok_or(ZkX509StarkErrorV1::InvalidStatement)?,
+                                .ok_or(InvalidStatement)?,
                         )))
                     } else {
                         None
@@ -3118,7 +2942,6 @@ impl MainIoFixedScheduleV1 {
                     execution_public_values.push(public_value);
                 }
             }
-
             // This is exactly the stable `(channel, offset, write/read)` order
             // used by the native I/O table builder: one write followed by the
             // declaration-canonical consumer order for each address.
@@ -3143,7 +2966,7 @@ impl MainIoFixedScheduleV1 {
             || sorted.len() != logical_active_rows
             || execution_public_values.len() != logical_active_rows
         {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
+            return Err(InternalInvariant);
         }
         Ok(Self {
             layout,
@@ -3153,10 +2976,9 @@ impl MainIoFixedScheduleV1 {
             execution_public_values,
         })
     }
-
-    fn fixed_row_v1(&self, index: usize) -> Result<[F; IO_FIXED_WIDTH], ZkX509StarkErrorV1> {
+    fn fixed_row_v1(&self, index: usize) -> Result<[F; IO_FIXED_WIDTH], StarkError> {
         if index >= self.layout.trace_size() {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let mut fixed = [F::ZERO; IO_FIXED_WIDTH];
         if index < self.logical_active_rows {
@@ -3180,9 +3002,8 @@ impl MainIoFixedScheduleV1 {
         fixed[FIX_TRANSITION] = transition;
         Ok(fixed)
     }
-
     #[cfg(any(test, feature = "privacy-release-evidence"))]
-    fn fixed_columns_v1(&self) -> Result<Vec<Vec<F>>, ZkX509StarkErrorV1> {
+    fn fixed_columns_v1(&self) -> Result<Vec<Vec<F>>, StarkError> {
         let mut fixed_columns =
             allocate_column_matrix_v1(IO_FIXED_WIDTH, self.layout.trace_size())?;
         for index in 0..self.layout.trace_size() {
@@ -3190,13 +3011,12 @@ impl MainIoFixedScheduleV1 {
         }
         Ok(fixed_columns)
     }
-
     #[cfg(any(test, feature = "privacy-release-evidence"))]
     fn validate_witness_topology_v1(
         &self,
         execution: &[IoAccessV1],
         sorted: &[IoAccessV1],
-    ) -> Result<(), ZkX509StarkErrorV1> {
+    ) -> StarkUnit {
         if execution.len() != self.logical_active_rows
             || sorted.len() != self.logical_active_rows
             || execution
@@ -3210,18 +3030,17 @@ impl MainIoFixedScheduleV1 {
                 .zip(self.sorted.iter().copied())
                 .any(|(actual, expected)| !expected.matches_access_v1(actual))
         {
-            return Err(ZkX509StarkErrorV1::WitnessStatementMismatch);
+            return Err(WitnessStatementMismatch);
         }
         Ok(())
     }
 }
-
 #[cfg(test)]
 fn transpose_array_rows_v1<const WIDTH: usize>(
     rows: &[[F; WIDTH]],
-) -> Result<Vec<Vec<F>>, ZkX509StarkErrorV1> {
+) -> Result<Vec<Vec<F>>, StarkError> {
     if rows.is_empty() {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
     let mut columns = (0..WIDTH)
         .map(|_| Vec::with_capacity(rows.len()))
@@ -3233,74 +3052,56 @@ fn transpose_array_rows_v1<const WIDTH: usize>(
     }
     Ok(columns)
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
-fn allocate_column_matrix_v1(width: usize, rows: usize) -> Result<Vec<Vec<F>>, ZkX509StarkErrorV1> {
+fn allocate_column_matrix_v1(width: usize, rows: usize) -> Result<Vec<Vec<F>>, StarkError> {
     let mut columns = Vec::new();
     columns
         .try_reserve_exact(width)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     for _ in 0..width {
         let mut column = Vec::new();
         column
             .try_reserve_exact(rows)
-            .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+            .map_err(|_| AllocationFailure)?;
         columns.push(column);
     }
     Ok(columns)
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
-fn push_row_to_columns_v1(columns: &mut [Vec<F>], row: &[F]) -> Result<(), ZkX509StarkErrorV1> {
+fn push_row_to_columns_v1(columns: &mut [Vec<F>], row: &[F]) -> StarkUnit {
     if columns.len() != row.len() {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
     for (column, value) in columns.iter_mut().zip(row.iter().copied()) {
         column.push(value);
     }
     Ok(())
 }
-
 #[cfg(test)]
-fn row_at_v1(columns: &[Vec<F>], index: usize) -> Result<Vec<F>, ZkX509StarkErrorV1> {
+fn row_at_v1(columns: &[Vec<F>], index: usize) -> StarkFields {
     columns
         .iter()
-        .map(|column| {
-            column
-                .get(index)
-                .copied()
-                .ok_or(ZkX509StarkErrorV1::InternalInvariant)
-        })
+        .map(|column| column.get(index).copied().ok_or(InternalInvariant))
         .collect()
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
-fn copy_row_at_v1(
-    columns: &[Vec<F>],
-    index: usize,
-    row: &mut [F],
-) -> Result<(), ZkX509StarkErrorV1> {
+fn copy_row_at_v1(columns: &[Vec<F>], index: usize, row: &mut [F]) -> StarkUnit {
     if columns.len() != row.len() {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
     for (value, column) in row.iter_mut().zip(columns) {
-        *value = column
-            .get(index)
-            .copied()
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+        *value = column.get(index).copied().ok_or(InternalInvariant)?;
     }
     Ok(())
 }
-
 #[cfg(test)]
 fn topology_witnesses_v1(
     declarations: &[ZkX509IoChannelDeclarationV1],
-) -> Result<Vec<ZkX509IoChannelWitnessV1>, ZkX509StarkErrorV1> {
+) -> Result<Vec<ZkX509IoChannelWitnessV1>, StarkError> {
     declarations
         .iter()
         .map(|declaration| {
-            let byte_len = usize::try_from(declaration.byte_len)
-                .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
+            let byte_len = usize::try_from(declaration.byte_len).map_err(|_| InvalidStatement)?;
             let common_value = declaration
                 .public_value
                 .clone()
@@ -3310,10 +3111,7 @@ fn topology_witnesses_v1(
                 .iter()
                 .map(|endpoint| {
                     if endpoint.role == ZkX509IoSegmentRoleV1::PublicInput {
-                        declaration
-                            .public_value
-                            .clone()
-                            .ok_or(ZkX509StarkErrorV1::InvalidStatement)
+                        declaration.public_value.clone().ok_or(InvalidStatement)
                     } else {
                         Ok(common_value.clone())
                     }
@@ -3327,53 +3125,50 @@ fn topology_witnesses_v1(
         })
         .collect()
 }
-
 #[cfg(test)]
 fn public_value_for_access_v1(
     declarations: &[ZkX509IoChannelDeclarationV1],
     access: IoAccessV1,
-) -> Result<Option<u8>, ZkX509StarkErrorV1> {
+) -> Result<Option<u8>, StarkError> {
     if access.endpoint.role != ZkX509IoSegmentRoleV1::PublicInput {
         return Ok(None);
     }
     let declaration = declarations
-        .get(usize::try_from(access.channel.0).map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?)
-        .ok_or(ZkX509StarkErrorV1::InvalidStatement)?;
+        .get(usize::try_from(access.channel.0).map_err(|_| InvalidStatement)?)
+        .ok_or(InvalidStatement)?;
     declaration
         .public_value
         .as_ref()
         .and_then(|value| value.get(access.offset.0 as usize))
         .copied()
         .map(Some)
-        .ok_or(ZkX509StarkErrorV1::InvalidStatement)
+        .ok_or(InvalidStatement)
 }
-
 fn validate_io_logical_geometry_v1(
     layout: SegmentLayoutV1,
     logical_active_rows: usize,
-) -> Result<(), ZkX509StarkErrorV1> {
+) -> StarkUnit {
     layout.validate()?;
     if logical_active_rows == 0
         || logical_active_rows > layout.trace_size()
         || logical_active_rows > ZK_X509_IO_FIXED_CAPACITY_ROWS_V1
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let focused = SegmentLayoutV1::for_io(logical_active_rows)?;
     let full = SegmentLayoutV1::for_full_io()?;
     if layout != focused && layout != full {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     Ok(())
 }
-
 fn io_fixed_selector_fields_v1(
     index: usize,
     logical_active_rows: usize,
     trace_size: usize,
-) -> Result<[F; 4], ZkX509StarkErrorV1> {
+) -> Result<[F; 4], StarkError> {
     if logical_active_rows == 0 || logical_active_rows > trace_size || index >= trace_size {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     Ok([
         F(u64::from(index < logical_active_rows)),
@@ -3382,24 +3177,22 @@ fn io_fixed_selector_fields_v1(
         F(u64::from(index + 1 < trace_size)),
     ])
 }
-
 #[cfg(test)]
 fn build_io_base_and_fixed_columns_for_layout_v1(
     statement: &ZkX509IoStarkStatementV1,
     witnesses: &[ZkX509IoChannelWitnessV1],
     layout: SegmentLayoutV1,
     logical_active_rows: usize,
-) -> Result<(Vec<Vec<F>>, Vec<Vec<F>>, Vec<IoAccessV1>, Vec<IoAccessV1>), ZkX509StarkErrorV1> {
+) -> Result<(Vec<Vec<F>>, Vec<Vec<F>>, Vec<IoAccessV1>, Vec<IoAccessV1>), StarkError> {
     let fixed_schedule = MainIoFixedScheduleV1::compile_v1(layout, statement, logical_active_rows)?;
     build_io_base_and_fixed_columns_from_schedule_v1(statement, witnesses, &fixed_schedule)
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn build_io_base_and_fixed_columns_from_schedule_v1(
     statement: &ZkX509IoStarkStatementV1,
     witnesses: &[ZkX509IoChannelWitnessV1],
     fixed_schedule: &MainIoFixedScheduleV1,
-) -> Result<(Vec<Vec<F>>, Vec<Vec<F>>, Vec<IoAccessV1>, Vec<IoAccessV1>), ZkX509StarkErrorV1> {
+) -> Result<(Vec<Vec<F>>, Vec<Vec<F>>, Vec<IoAccessV1>, Vec<IoAccessV1>), StarkError> {
     let layout = fixed_schedule.layout;
     let logical_active_rows = fixed_schedule.logical_active_rows;
     if witnesses.len() != statement.declarations.len()
@@ -3408,17 +3201,16 @@ fn build_io_base_and_fixed_columns_from_schedule_v1(
             .zip(&statement.declarations)
             .any(|(witness, declaration)| witness.declaration != *declaration)
     {
-        return Err(ZkX509StarkErrorV1::WitnessStatementMismatch);
+        return Err(WitnessStatementMismatch);
     }
     let (declarations, execution, sorted) = build_zk_x509_io_base_tables_v1(witnesses)?;
     if declarations != statement.declarations {
-        return Err(ZkX509StarkErrorV1::WitnessStatementMismatch);
+        return Err(WitnessStatementMismatch);
     }
     if execution.len() != logical_active_rows || sorted.len() != logical_active_rows {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
     fixed_schedule.validate_witness_topology_v1(&execution, &sorted)?;
-
     let mut base_columns = allocate_column_matrix_v1(IO_BASE_WIDTH, layout.trace_size())?;
     for index in 0..layout.trace_size() {
         let mut base = [F::ZERO; IO_BASE_WIDTH];
@@ -3433,7 +3225,6 @@ fn build_io_base_and_fixed_columns_from_schedule_v1(
     let fixed_columns = fixed_schedule.fixed_columns_v1()?;
     Ok((base_columns, fixed_columns, execution, sorted))
 }
-
 #[cfg(test)]
 fn build_io_base_and_fixed_columns_v1(
     statement: &ZkX509IoStarkStatementV1,
@@ -3446,7 +3237,7 @@ fn build_io_base_and_fixed_columns_v1(
         Vec<IoAccessV1>,
         Vec<IoAccessV1>,
     ),
-    ZkX509StarkErrorV1,
+    StarkError,
 > {
     let logical_active_rows = io_active_rows_v1(&statement.declarations)?;
     let layout = SegmentLayoutV1::for_io(logical_active_rows)?;
@@ -3459,7 +3250,6 @@ fn build_io_base_and_fixed_columns_v1(
         )?;
     Ok((layout, base_columns, fixed_columns, execution, sorted))
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn build_io_aux_columns_v1(
     statement: &ZkX509IoStarkStatementV1,
@@ -3469,7 +3259,7 @@ fn build_io_aux_columns_v1(
     logical_active_rows: usize,
     expected_execution: &[IoAccessV1],
     expected_sorted: &[IoAccessV1],
-) -> Result<Vec<Vec<F>>, ZkX509StarkErrorV1> {
+) -> Result<Vec<Vec<F>>, StarkError> {
     validate_io_logical_geometry_v1(layout, logical_active_rows)?;
     let trace = build_zk_x509_io_trace_v1(witnesses, challenges)?;
     if trace.declarations != statement.declarations
@@ -3479,15 +3269,12 @@ fn build_io_aux_columns_v1(
         || expected_execution.len() != logical_active_rows
         || expected_sorted.len() != logical_active_rows
     {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
-    let final_row = trace
-        .permutation_rows
-        .last()
-        .ok_or(ZkX509StarkErrorV1::IoWitness)?;
+    let final_row = trace.permutation_rows.last().ok_or(IoWitness)?;
     let mut aux_columns = allocate_column_matrix_v1(IO_AUX_WIDTH, layout.trace_size())?;
     let logical_active_rows_field =
-        F(u64::try_from(logical_active_rows).map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?);
+        F(u64::try_from(logical_active_rows).map_err(|_| ProfileMismatch)?);
     for index in 0..layout.trace_size() {
         let mut row = [F::ZERO; IO_AUX_WIDTH];
         if let Some(source) = trace.permutation_rows.get(index) {
@@ -3526,14 +3313,13 @@ fn build_io_aux_columns_v1(
     }
     Ok(aux_columns)
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn validate_io_base_phase_shape_v1(
     layout: SegmentLayoutV1,
     logical_active_rows: usize,
     base_columns: &[Vec<F>],
     fixed_columns: &[Vec<F>],
-) -> Result<(), ZkX509StarkErrorV1> {
+) -> StarkUnit {
     validate_io_logical_geometry_v1(layout, logical_active_rows)?;
     let trace_size = layout.trace_size();
     if base_columns.len() != IO_BASE_WIDTH
@@ -3543,7 +3329,7 @@ fn validate_io_base_phase_shape_v1(
             .chain(fixed_columns)
             .any(|column| column.len() != trace_size)
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     if base_columns
         .iter()
@@ -3551,7 +3337,7 @@ fn validate_io_base_phase_shape_v1(
         .flatten()
         .any(|value| F::canonical(value.0).is_none())
     {
-        return Err(ZkX509StarkErrorV1::IoWitness);
+        return Err(IoWitness);
     }
     for index in 0..trace_size {
         let [active, first, last_active, transition] =
@@ -3561,7 +3347,7 @@ fn validate_io_base_phase_shape_v1(
             || fixed_columns[FIX_LAST_ACTIVE][index] != last_active
             || fixed_columns[FIX_TRANSITION][index] != transition
         {
-            return Err(ZkX509StarkErrorV1::IoWitness);
+            return Err(IoWitness);
         }
         if index >= logical_active_rows
             && (base_columns.iter().any(|column| column[index] != F::ZERO)
@@ -3570,12 +3356,11 @@ fn validate_io_base_phase_shape_v1(
                     .enumerate()
                     .any(|(column, values)| column != FIX_TRANSITION && values[index] != F::ZERO))
         {
-            return Err(ZkX509StarkErrorV1::IoWitness);
+            return Err(IoWitness);
         }
     }
     Ok(())
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn validate_io_bound_material_shape_v1(
     layout: SegmentLayoutV1,
@@ -3583,23 +3368,23 @@ fn validate_io_bound_material_shape_v1(
     base_columns: &[Vec<F>],
     aux_columns: &[Vec<F>],
     fixed_columns: &[Vec<F>],
-) -> Result<(), ZkX509StarkErrorV1> {
+) -> StarkUnit {
     validate_io_base_phase_shape_v1(layout, logical_active_rows, base_columns, fixed_columns)?;
     let trace_size = layout.trace_size();
     if aux_columns.len() != IO_AUX_WIDTH
         || aux_columns.iter().any(|column| column.len() != trace_size)
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     if aux_columns
         .iter()
         .flatten()
         .any(|value| F::canonical(value.0).is_none())
     {
-        return Err(ZkX509StarkErrorV1::IoWitness);
+        return Err(IoWitness);
     }
     let logical_active_rows_field =
-        F(u64::try_from(logical_active_rows).map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?);
+        F(u64::try_from(logical_active_rows).map_err(|_| ProfileMismatch)?);
     for index in 0..trace_size {
         for (column, expected) in [
             (AUX_CONT_SEGMENT_INDEX, F::ZERO),
@@ -3611,22 +3396,19 @@ fn validate_io_bound_material_shape_v1(
             (AUX_CONT_MEMORY_END, logical_active_rows_field),
         ] {
             if aux_columns[column][index] != expected {
-                return Err(ZkX509StarkErrorV1::IoWitness);
+                return Err(IoWitness);
             }
         }
         for start in [AUX_CONT_EXEC_START, AUX_CONT_SORT_START] {
             if (0..IO_LANES).any(|lane| aux_columns[start + lane][index] != F::ONE) {
-                return Err(ZkX509StarkErrorV1::IoWitness);
+                return Err(IoWitness);
             }
         }
     }
     Ok(())
 }
-
 #[cfg(test)]
-fn validate_io_trace_material_shape_v1(
-    material: &IoTraceMaterialV1,
-) -> Result<(), ZkX509StarkErrorV1> {
+fn validate_io_trace_material_shape_v1(material: &IoTraceMaterialV1) -> StarkUnit {
     validate_io_bound_material_shape_v1(
         material.layout,
         material.logical_active_rows,
@@ -3635,7 +3417,6 @@ fn validate_io_trace_material_shape_v1(
         &material.fixed_columns,
     )
 }
-
 #[cfg(test)]
 fn build_projection_base_material_v1(
     statement: &IrohaZkX509StarkP256StatementV1,
@@ -3647,7 +3428,7 @@ fn build_projection_base_material_v1(
         Vec<Vec<F>>,
         Vec<Vec<F>>,
     ),
-    ZkX509StarkErrorV1,
+    StarkError,
 > {
     let layout = SegmentLayoutV1::for_projection()?;
     layout.validate()?;
@@ -3657,23 +3438,20 @@ fn build_projection_base_material_v1(
         || trace.fixed.rows.len() != layout.trace_size()
         || fixed_rows.len() != layout.trace_size()
     {
-        return Err(ZkX509StarkErrorV1::ProjectionWitness);
+        return Err(ProjectionWitness);
     }
     let base_columns = transpose_array_rows_v1(&trace.base.rows)?;
     let fixed_columns = transpose_array_rows_v1(&fixed_rows)?;
     Ok((layout, trace, base_columns, fixed_columns))
 }
-
 #[cfg(test)]
 fn derive_projection_challenges_v1(
     transcript: &mut TransparentTranscriptV1,
-) -> Result<ZkX509ProjectionChallengesV1, ZkX509StarkErrorV1> {
+) -> Result<ZkX509ProjectionChallengesV1, StarkError> {
     let mut sampled = [F::ZERO; ZK_X509_PROJECTION_COPY_LANES_V1 * 7];
     for (index, challenge) in sampled.iter_mut().enumerate() {
         let label = ZK_X509_PROJECTION_CHALLENGE_LABELS_V1[index / 7][index % 7];
-        *challenge = transcript
-            .challenge_field(label)
-            .map_err(map_transparent_error_v1)?;
+        *challenge = transcript.challenge_field(label).map_err(map_stark_error)?;
     }
     Ok(ZkX509ProjectionChallengesV1 {
         copy: core::array::from_fn(|lane| ZkX509ProjectionCopyChallengesV1 {
@@ -3689,19 +3467,14 @@ fn derive_projection_challenges_v1(
         }),
     })
 }
-
 #[cfg(test)]
 fn derive_der_challenges_v1(
     transcript: &mut TransparentTranscriptV1,
-) -> Result<ZkX509DerStarkChallengesV1, ZkX509StarkErrorV1> {
-    let challenges =
-        derive_zk_x509_der_stark_challenges_v1(transcript).map_err(map_transparent_error_v1)?;
-    challenges
-        .validate()
-        .map_err(|_| ZkX509StarkErrorV1::TranscriptMismatch)?;
+) -> Result<ZkX509DerStarkChallengesV1, StarkError> {
+    let challenges = derive_zk_x509_der_stark_challenges_v1(transcript).map_err(map_stark_error)?;
+    challenges.validate().map_err(|_| TranscriptMismatch)?;
     Ok(challenges)
 }
-
 #[cfg(test)]
 fn build_projection_trace_material_v1(
     layout: SegmentLayoutV1,
@@ -3709,10 +3482,10 @@ fn build_projection_trace_material_v1(
     base_columns: Vec<Vec<F>>,
     fixed_columns: Vec<Vec<F>>,
     challenges: ZkX509ProjectionChallengesV1,
-) -> Result<ProjectionTraceMaterialV1, ZkX509StarkErrorV1> {
+) -> Result<ProjectionTraceMaterialV1, StarkError> {
     let aux = build_zk_x509_projection_aux_trace_v1(&trace.base, &trace.fixed, challenges)?;
     if aux.rows.len() != layout.trace_size() {
-        return Err(ZkX509StarkErrorV1::ProjectionWitness);
+        return Err(ProjectionWitness);
     }
     Ok(ProjectionTraceMaterialV1 {
         layout,
@@ -3721,16 +3494,12 @@ fn build_projection_trace_material_v1(
         fixed_columns,
     })
 }
-
 #[cfg(test)]
-fn io_public_digest_v1(
-    statement: &ZkX509IoStarkStatementV1,
-) -> Result<[u8; 32], ZkX509StarkErrorV1> {
+fn io_public_digest_v1(statement: &ZkX509IoStarkStatementV1) -> Result<[u8; 32], StarkError> {
     let mut encoding = Vec::new();
     append_u16_v1(
         &mut encoding,
-        u16::try_from(statement.declarations.len())
-            .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?,
+        u16::try_from(statement.declarations.len()).map_err(|_| InvalidStatement)?,
     );
     for declaration in &statement.declarations {
         append_u32_v1(&mut encoding, declaration.channel);
@@ -3738,8 +3507,7 @@ fn io_public_digest_v1(
         append_u16_v1(&mut encoding, declaration.producer.instance);
         append_u16_v1(
             &mut encoding,
-            u16::try_from(declaration.consumers.len())
-                .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?,
+            u16::try_from(declaration.consumers.len()).map_err(|_| InvalidStatement)?,
         );
         for consumer in &declaration.consumers {
             encoding.push(role_field_v1(consumer.role).0 as u8);
@@ -3751,22 +3519,18 @@ fn io_public_digest_v1(
                 encoding.push(1);
                 append_u32_v1(
                     &mut encoding,
-                    u32::try_from(value.len()).map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?,
+                    u32::try_from(value.len()).map_err(|_| InvalidStatement)?,
                 );
                 encoding.extend_from_slice(value);
             }
             None => encoding.push(0),
         }
     }
-    sha256_frame_v1(PUBLIC_DIGEST_DOMAIN, &[&encoding])
-        .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)
+    sha256_frame_v1(PUBLIC_DIGEST_DOMAIN, &[&encoding]).map_err(|_| InvalidStatement)
 }
-
 #[cfg(test)]
-fn der_public_digest_v1(shape: &ZkX509DerStarkShapeV1) -> Result<[u8; 32], ZkX509StarkErrorV1> {
-    shape
-        .validate()
-        .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
+fn der_public_digest_v1(shape: &ZkX509DerStarkShapeV1) -> Result<[u8; 32], StarkError> {
+    shape.validate().map_err(|_| InvalidStatement)?;
     sha256_frame_v1(
         DER_PUBLIC_DIGEST_DOMAIN,
         &[
@@ -3775,16 +3539,15 @@ fn der_public_digest_v1(shape: &ZkX509DerStarkShapeV1) -> Result<[u8; 32], ZkX50
             shape.transcript_bytes(),
         ],
     )
-    .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)
+    .map_err(|_| InvalidStatement)
 }
-
 #[cfg(test)]
 fn projection_public_digest_v1(
     statement: &IrohaZkX509StarkP256StatementV1,
-) -> Result<[u8; 32], ZkX509StarkErrorV1> {
+) -> Result<[u8; 32], StarkError> {
     let statement_digest = PrivacyStatementV1::IrohaZkX509StarkP256V0(statement.clone())
         .digest()
-        .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
+        .map_err(|_| InvalidStatement)?;
     sha256_frame_v1(
         PROJECTION_PUBLIC_DIGEST_DOMAIN,
         &[
@@ -3792,9 +3555,8 @@ fn projection_public_digest_v1(
             ZK_X509_PROJECTION_AIR_DESCRIPTOR_V1,
         ],
     )
-    .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)
+    .map_err(|_| InvalidStatement)
 }
-
 fn io_compress_access_v1(
     row: &[F],
     offset: usize,
@@ -3807,7 +3569,6 @@ fn io_compress_access_v1(
         .add(challenge.value.mul(row[offset + 2]))
         .add(challenge.is_write.mul(row[offset + 3]))
 }
-
 fn io_constraint_residues_v1(
     layout: SegmentLayoutV1,
     logical_active_rows: usize,
@@ -3817,7 +3578,7 @@ fn io_constraint_residues_v1(
     next_aux: &[F],
     fixed: &[F],
     challenges: ZkX509IoChallengesV1,
-) -> Result<Vec<F>, ZkX509StarkErrorV1> {
+) -> StarkFields {
     if current_base.len() != IO_BASE_WIDTH
         || next_base.len() != IO_BASE_WIDTH
         || current_aux.len() != IO_AUX_WIDTH
@@ -3827,7 +3588,7 @@ fn io_constraint_residues_v1(
         || logical_active_rows > layout.trace_size()
         || logical_active_rows > ZK_X509_IO_FIXED_CAPACITY_ROWS_V1
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let mut residues = Vec::with_capacity(IO_CONSTRAINT_COUNT);
     for (trace, expected) in [
@@ -3898,8 +3659,7 @@ fn io_constraint_residues_v1(
                 .mul(current_aux[AUX_EXEC_AFTER + lane].sub(current_aux[AUX_SORT_AFTER + lane])),
         );
     }
-    let logical_active_rows =
-        F(u64::try_from(logical_active_rows).map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?);
+    let logical_active_rows = F(u64::try_from(logical_active_rows).map_err(|_| ProfileMismatch)?);
     for (column, expected) in [
         (AUX_CONT_SEGMENT_INDEX, F::ZERO),
         (AUX_CONT_GLOBAL_START, F::ZERO),
@@ -3930,11 +3690,10 @@ fn io_constraint_residues_v1(
         }
     }
     if residues.len() != IO_CONSTRAINT_COUNT {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
     Ok(residues)
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn validate_io_bound_constraints_v1(
     layout: SegmentLayoutV1,
@@ -3943,7 +3702,7 @@ fn validate_io_bound_constraints_v1(
     aux_columns: &[Vec<F>],
     fixed_columns: &[Vec<F>],
     challenges: ZkX509IoChallengesV1,
-) -> Result<(), ZkX509StarkErrorV1> {
+) -> StarkUnit {
     validate_io_bound_material_shape_v1(
         layout,
         logical_active_rows,
@@ -3974,17 +3733,16 @@ fn validate_io_bound_constraints_v1(
             challenges,
         )?;
         if residues.iter().any(|value| *value != F::ZERO) {
-            return Err(ZkX509StarkErrorV1::IoWitness);
+            return Err(IoWitness);
         }
     }
     Ok(())
 }
-
 #[cfg(test)]
 fn validate_io_base_constraints_v1(
     material: &IoTraceMaterialV1,
     challenges: ZkX509IoChallengesV1,
-) -> Result<(), ZkX509StarkErrorV1> {
+) -> StarkUnit {
     validate_io_bound_constraints_v1(
         material.layout,
         material.logical_active_rows,
@@ -3994,76 +3752,63 @@ fn validate_io_base_constraints_v1(
         challenges,
     )
 }
-
-fn map_transparent_error_v1(error: TransparentStarkErrorV1) -> ZkX509StarkErrorV1 {
+fn map_transparent_error_v1(error: TransparentStarkErrorV1) -> StarkError {
     match error {
-        TransparentStarkErrorV1::RandomnessUnavailable => ZkX509StarkErrorV1::RandomnessUnavailable,
-        TransparentStarkErrorV1::AllocationFailure => ZkX509StarkErrorV1::AllocationFailure,
-        TransparentStarkErrorV1::NonCanonicalField => ZkX509StarkErrorV1::NonCanonicalField,
-        TransparentStarkErrorV1::FriDegree => ZkX509StarkErrorV1::FriDegree,
-        TransparentStarkErrorV1::MalformedProof => ZkX509StarkErrorV1::MalformedProof,
+        TransparentStarkErrorV1::RandomnessUnavailable => RandomnessUnavailable,
+        TransparentStarkErrorV1::AllocationFailure => AllocationFailure,
+        TransparentStarkErrorV1::NonCanonicalField => NonCanonicalField,
+        TransparentStarkErrorV1::FriDegree => FriDegree,
+        TransparentStarkErrorV1::MalformedProof => MalformedProof,
         TransparentStarkErrorV1::InvalidGrinding
         | TransparentStarkErrorV1::ChallengeSamplingExhausted
-        | TransparentStarkErrorV1::QuerySamplingExhausted => ZkX509StarkErrorV1::TranscriptMismatch,
+        | TransparentStarkErrorV1::QuerySamplingExhausted => TranscriptMismatch,
         TransparentStarkErrorV1::InvalidMerkleOpening
-        | TransparentStarkErrorV1::InvalidMerkleShape => ZkX509StarkErrorV1::TraceOpening,
-        _ => ZkX509StarkErrorV1::InternalInvariant,
+        | TransparentStarkErrorV1::InvalidMerkleShape => TraceOpening,
+        _ => InternalInvariant,
     }
 }
-
 #[cfg(test)]
 fn masked_lde_columns_v1<R: TryRngCore>(
     columns: &[Vec<F>],
     layout: SegmentLayoutV1,
     rng: &mut R,
-) -> Result<Vec<Vec<F>>, ZkX509StarkErrorV1> {
+) -> Result<Vec<Vec<F>>, StarkError> {
     columns
         .iter()
         .map(|column| {
             masked_trace_lde_column_v1(column, layout.trace_log2, layout.lde_log2, MASK_DEGREE, rng)
-                .map_err(map_transparent_error_v1)
+                .map_err(map_stark_error)
         })
         .collect()
 }
-
 #[cfg(test)]
 fn fixed_lde_columns_v1(
     columns: &[Vec<F>],
     layout: SegmentLayoutV1,
-) -> Result<Vec<Vec<F>>, ZkX509StarkErrorV1> {
-    let trace_root =
-        goldilocks_primitive_root_v1(layout.trace_log2).map_err(map_transparent_error_v1)?;
-    let lde_root =
-        goldilocks_primitive_root_v1(layout.lde_log2).map_err(map_transparent_error_v1)?;
+) -> Result<Vec<Vec<F>>, StarkError> {
+    let trace_root = primitive_root(layout.trace_log2).map_err(map_stark_error)?;
+    let lde_root = primitive_root(layout.lde_log2).map_err(map_stark_error)?;
     columns
         .iter()
         .map(|column| {
             if column.len() != layout.trace_size() {
-                return Err(ZkX509StarkErrorV1::InternalInvariant);
+                return Err(InternalInvariant);
             }
             let mut coefficients = column.clone();
-            goldilocks_ifft_v1(&mut coefficients, trace_root).map_err(map_transparent_error_v1)?;
-            goldilocks_evaluate_coset_v1(
-                &coefficients,
-                layout.lde_size(),
-                lde_root,
-                F(GOLDILOCKS_GENERATOR_V1),
-            )
-            .map_err(map_transparent_error_v1)
+            goldilocks_ifft_v1(&mut coefficients, trace_root).map_err(map_stark_error)?;
+            goldilocks_evaluate_coset_v1(&coefficients, layout.lde_size(), lde_root, F(GENERATOR))
+                .map_err(map_stark_error)
         })
         .collect()
 }
-
 fn sampled_verifier_generated_fixed_openings_v1<const WIDTH: usize>(
     segment: SegmentLayoutV1,
     common_lde_log2: u8,
     opening_indices: &[usize],
-    mut fixed_row: impl FnMut(usize) -> Result<[F; WIDTH], ZkX509StarkErrorV1>,
-) -> Result<BTreeMap<usize, Vec<F>>, ZkX509StarkErrorV1> {
+    mut fixed_row: impl FnMut(usize) -> Result<[F; WIDTH], StarkError>,
+) -> Result<BTreeMap<usize, Vec<F>>, StarkError> {
     segment.validate()?;
-    let common_lde_size = 1_usize
-        .checked_shl(u32::from(common_lde_log2))
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+    let common_lde_size = checked_lde_size_v1(common_lde_log2)?;
     if WIDTH != segment.fixed_width
         || common_lde_log2 < segment.lde_log2
         || opening_indices.is_empty()
@@ -4073,19 +3818,16 @@ fn sampled_verifier_generated_fixed_openings_v1<const WIDTH: usize>(
             .any(|index| *index >= common_lde_size)
         || opening_indices.windows(2).any(|pair| pair[0] >= pair[1])
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
-    let trace_root =
-        goldilocks_primitive_root_v1(segment.trace_log2).map_err(map_transparent_error_v1)?;
-    let common_lde_root =
-        goldilocks_primitive_root_v1(common_lde_log2).map_err(map_transparent_error_v1)?;
-    let inverse_trace_size =
-        F(u64::try_from(segment.trace_size()).map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?)
-            .inv()
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+    let trace_root = primitive_root(segment.trace_log2).map_err(map_stark_error)?;
+    let common_lde_root = primitive_root(common_lde_log2).map_err(map_stark_error)?;
+    let inverse_trace_size = F(u64::try_from(segment.trace_size()).map_err(|_| ProfileMismatch)?)
+        .inv()
+        .ok_or(InternalInvariant)?;
     let mut openings = BTreeMap::new();
     for index in opening_indices.iter().copied() {
-        let x = F(GOLDILOCKS_GENERATOR_V1).mul(common_lde_root.pow(index as u128));
+        let x = F(GENERATOR).mul(common_lde_root.pow(index as u128));
         let common = x
             .pow(segment.trace_size() as u128)
             .sub(F::ONE)
@@ -4093,13 +3835,13 @@ fn sampled_verifier_generated_fixed_openings_v1<const WIDTH: usize>(
         let mut inverse_denominators = Vec::new();
         inverse_denominators
             .try_reserve_exact(segment.trace_size())
-            .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+            .map_err(|_| AllocationFailure)?;
         let mut trace_point = F::ONE;
         for _ in 0..segment.trace_size() {
             inverse_denominators.push(x.sub(trace_point));
             trace_point = trace_point.mul(trace_root);
         }
-        goldilocks_batch_invert_v1(&mut inverse_denominators).map_err(map_transparent_error_v1)?;
+        goldilocks_batch_invert_v1(&mut inverse_denominators).map_err(map_stark_error)?;
         let mut opened = [F::ZERO; WIDTH];
         trace_point = F::ONE;
         for (row_index, inverse_denominator) in inverse_denominators.iter().copied().enumerate() {
@@ -4110,48 +3852,44 @@ fn sampled_verifier_generated_fixed_openings_v1<const WIDTH: usize>(
             trace_point = trace_point.mul(trace_root);
         }
         if openings.insert(index, opened.to_vec()).is_some() {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
     }
     Ok(openings)
 }
-
 #[cfg(test)]
 static DER_FIXED_OPENING_EVALUATIONS_V1: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
-
 #[cfg(test)]
 const DER_FIXED_MAX_SAMPLED_OPENINGS_V1: usize = QUERY_COUNT * 2;
-
 #[cfg(test)]
 fn checked_der_fixed_sampled_work_v1(
     active_rows: usize,
     trace_size: usize,
     opening_count: usize,
-) -> Result<usize, ZkX509StarkErrorV1> {
+) -> StarkIndex {
     if active_rows == 0
         || active_rows > trace_size
         || opening_count == 0
         || opening_count > DER_FIXED_MAX_SAMPLED_OPENINGS_V1
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let sampled_roots = active_rows
         .checked_add(usize::from(active_rows < trace_size))
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
     let sampled_work = sampled_roots
         .checked_mul(opening_count)
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
     let maximum_work = trace_size
         .checked_add(1)
         .and_then(|roots| roots.checked_mul(DER_FIXED_MAX_SAMPLED_OPENINGS_V1))
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
     if sampled_work > maximum_work {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     Ok(sampled_work)
 }
-
 #[cfg(test)]
 fn der_fixed_row_at_point_for_shape_v1(
     document_count: usize,
@@ -4159,44 +3897,40 @@ fn der_fixed_row_at_point_for_shape_v1(
     active_rows: usize,
     trace_log2: u8,
     x: F,
-) -> Result<[F; ZK_X509_DER_STARK_FIXED_WIDTH_V1], ZkX509StarkErrorV1> {
+) -> Result<[F; DER_FIXED_WIDTH], StarkError> {
     let trace_size = 1_usize
         .checked_shl(u32::from(trace_log2))
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
     if document_count == 0
         || parser_rows == 0
         || parser_rows > active_rows
         || active_rows > trace_size
         || x.pow(trace_size as u128) == F::ONE
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
-    let trace_root = goldilocks_primitive_root_v1(trace_log2).map_err(map_transparent_error_v1)?;
+    let trace_root = primitive_root(trace_log2).map_err(map_stark_error)?;
     let mut inverse_denominators = Vec::new();
     inverse_denominators
         .try_reserve_exact(active_rows + usize::from(active_rows < trace_size))
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     let mut trace_point = F::ONE;
     for _ in 0..active_rows {
         inverse_denominators.push(x.sub(trace_point));
         trace_point = trace_point.mul(trace_root);
     }
-    let last_trace_point = trace_root
-        .inv()
-        .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+    let last_trace_point = trace_root.inv().ok_or(InternalInvariant)?;
     if active_rows < trace_size {
         inverse_denominators.push(x.sub(last_trace_point));
     }
-    goldilocks_batch_invert_v1(&mut inverse_denominators).map_err(map_transparent_error_v1)?;
-    let inverse_trace_size =
-        F(u64::try_from(trace_size).map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?)
-            .inv()
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+    goldilocks_batch_invert_v1(&mut inverse_denominators).map_err(map_stark_error)?;
+    let inverse_trace_size = F(u64::try_from(trace_size).map_err(|_| ProfileMismatch)?)
+        .inv()
+        .ok_or(InternalInvariant)?;
     let common = x
         .pow(trace_size as u128)
         .sub(F::ONE)
         .mul(inverse_trace_size);
-
     let parser_continue_end = parser_rows - 1;
     let mut prefix = F::ZERO;
     let mut parser_continue = F::ZERO;
@@ -4244,16 +3978,15 @@ fn der_fixed_row_at_point_for_shape_v1(
     }
     if active_rows == trace_size {
         if prefix != F::ONE {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
+            return Err(InternalInvariant);
         }
     } else {
         last_aggregate = common
             .mul(last_trace_point)
             .mul(inverse_denominators[active_rows]);
     }
-
     let comparator_present = parser_rows < active_rows;
-    let mut row = [F::ZERO; ZK_X509_DER_STARK_FIXED_WIDTH_V1];
+    let mut row = [F::ZERO; DER_FIXED_WIDTH];
     row[DER_FIX_ACTIVE] = active;
     row[FIX_FIRST_ACTIVE] = first;
     row[DER_FIX_LAST_ACTIVE] = last_active;
@@ -4270,18 +4003,16 @@ fn der_fixed_row_at_point_for_shape_v1(
     row[FIX_PADDING] = F::ONE.sub(active);
     row[FIX_FIRST_AGGREGATE] = first;
     row[FIX_LAST_AGGREGATE] = last_aggregate;
-    row[FIX_FINAL_DOCUMENT] =
-        F(u64::try_from(document_count - 1).map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?);
+    row[FIX_FINAL_DOCUMENT] = F(u64::try_from(document_count - 1).map_err(|_| InternalInvariant)?);
     row[FIX_PARSER_CONTINUE] = parser_continue;
     Ok(row)
 }
-
 #[cfg(test)]
 fn der_fixed_row_at_point_v1(
     schedule: &ZkX509DerStarkFixedScheduleV1,
     trace_log2: u8,
     x: F,
-) -> Result<[F; ZK_X509_DER_STARK_FIXED_WIDTH_V1], ZkX509StarkErrorV1> {
+) -> Result<[F; DER_FIXED_WIDTH], StarkError> {
     der_fixed_row_at_point_for_shape_v1(
         1,
         super::der_stark::ZK_X509_DER_STARK_MAX_PARSER_ROWS_V1,
@@ -4290,15 +4021,14 @@ fn der_fixed_row_at_point_v1(
         x,
     )
 }
-
 #[cfg(test)]
 fn der_fixed_openings_v1(
     schedule: &ZkX509DerStarkFixedScheduleV1,
     layout: SegmentLayoutV1,
     opening_indices: &[usize],
-) -> Result<BTreeMap<usize, [F; ZK_X509_DER_STARK_FIXED_WIDTH_V1]>, ZkX509StarkErrorV1> {
+) -> Result<BTreeMap<usize, [F; DER_FIXED_WIDTH]>, StarkError> {
     if layout.adapter != SegmentAdapterIdV1::StrictDer
-        || layout.fixed_width != ZK_X509_DER_STARK_FIXED_WIDTH_V1
+        || layout.fixed_width != DER_FIXED_WIDTH
         || opening_indices.is_empty()
         || opening_indices.len() > DER_FIXED_MAX_SAMPLED_OPENINGS_V1
         || opening_indices
@@ -4306,7 +4036,7 @@ fn der_fixed_openings_v1(
             .any(|index| *index >= layout.lde_size())
         || opening_indices.windows(2).any(|pair| pair[0] >= pair[1])
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     checked_der_fixed_sampled_work_v1(
         schedule.active_rows(),
@@ -4315,11 +4045,10 @@ fn der_fixed_openings_v1(
     )?;
     #[cfg(test)]
     DER_FIXED_OPENING_EVALUATIONS_V1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let lde_root =
-        goldilocks_primitive_root_v1(layout.lde_log2).map_err(map_transparent_error_v1)?;
+    let lde_root = primitive_root(layout.lde_log2).map_err(map_stark_error)?;
     let mut rows = BTreeMap::new();
     for index in opening_indices.iter().copied() {
-        let x = F(GOLDILOCKS_GENERATOR_V1).mul(lde_root.pow(index as u128));
+        let x = F(GENERATOR).mul(lde_root.pow(index as u128));
         if rows
             .insert(
                 index,
@@ -4327,12 +4056,11 @@ fn der_fixed_openings_v1(
             )
             .is_some()
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
     }
     Ok(rows)
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RegisteredRetainedProverPlanV1 {
@@ -4341,15 +4069,14 @@ struct RegisteredRetainedProverPlanV1 {
     quotient_next_stride: usize,
     maximum_quotient_degree: usize,
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn registered_retained_prover_plan_v1(
     segment: SegmentLayoutV1,
     common_lde_log2: u8,
-) -> Result<RegisteredRetainedProverPlanV1, ZkX509StarkErrorV1> {
+) -> Result<RegisteredRetainedProverPlanV1, StarkError> {
     segment.validate()?;
     if common_lde_log2 < segment.lde_log2 {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let (maximum_quotient_degree, _) = checked_segment_degree_capacity_v1(
         segment.trace_log2,
@@ -4359,15 +4086,15 @@ fn registered_retained_prover_plan_v1(
     let quotient_coset_rows = maximum_quotient_degree
         .checked_add(1)
         .and_then(|rows| rows.checked_next_power_of_two())
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-    let quotient_coset_log2 = u8::try_from(quotient_coset_rows.ilog2())
-        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
+    let quotient_coset_log2 =
+        u8::try_from(quotient_coset_rows.ilog2()).map_err(|_| ProfileMismatch)?;
     let quotient_next_stride = quotient_coset_rows
         .checked_div(segment.trace_size())
         .filter(|stride| *stride != 0 && quotient_coset_rows % segment.trace_size() == 0)
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
     if quotient_coset_log2 > common_lde_log2 {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     Ok(RegisteredRetainedProverPlanV1 {
         quotient_coset_log2,
@@ -4376,7 +4103,6 @@ fn registered_retained_prover_plan_v1(
         maximum_quotient_degree,
     })
 }
-
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DerRetainedProverAllocationPlanV1 {
@@ -4389,34 +4115,33 @@ struct DerRetainedProverAllocationPlanV1 {
     encrypted_trace_scratch_bytes: usize,
     common_domain_trace_matrix_bytes: usize,
 }
-
 #[cfg(test)]
 fn der_retained_prover_allocation_plan_v1(
     layout: SegmentLayoutV1,
-) -> Result<DerRetainedProverAllocationPlanV1, ZkX509StarkErrorV1> {
+) -> Result<DerRetainedProverAllocationPlanV1, StarkError> {
     layout.validate()?;
     if layout.adapter != SegmentAdapterIdV1::StrictDer {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let retained = registered_retained_prover_plan_v1(layout, layout.lde_log2)?;
     let masked_coefficient_count = layout
         .trace_size()
         .checked_add(MASK_DEGREE)
         .and_then(|highest_degree| highest_degree.checked_add(1))
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
     let retained_masked_coefficient_bytes = layout
         .base_width
         .checked_add(layout.aux_width)
         .and_then(|width| width.checked_mul(masked_coefficient_count))
         .and_then(|fields| fields.checked_mul(core::mem::size_of::<F>()))
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
     let quotient_trace_matrix_bytes = layout
         .base_width
         .checked_add(layout.aux_width)
         .and_then(|width| width.checked_add(layout.fixed_width))
         .and_then(|width| width.checked_mul(retained.quotient_coset_rows))
         .and_then(|fields| fields.checked_mul(core::mem::size_of::<F>()))
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
     let plan = DerRetainedProverAllocationPlanV1 {
         quotient_coset_log2: retained.quotient_coset_log2,
         quotient_coset_rows: retained.quotient_coset_rows,
@@ -4432,23 +4157,19 @@ fn der_retained_prover_allocation_plan_v1(
         || plan.quotient_next_stride != 8
         || plan.maximum_quotient_degree != DER_MAXIMUM_QUOTIENT_DEGREE_V1
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     Ok(plan)
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct ZeroizingBaseColumnsV1(Vec<Vec<F>>);
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl core::ops::Deref for ZeroizingBaseColumnsV1 {
     type Target = [Vec<F>];
-
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl Drop for ZeroizingBaseColumnsV1 {
     fn drop(&mut self) {
@@ -4457,32 +4178,26 @@ impl Drop for ZeroizingBaseColumnsV1 {
         }
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct ZeroizingExtensionColumnV1(Vec<E>);
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl core::ops::Deref for ZeroizingExtensionColumnV1 {
     type Target = [E];
-
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl Drop for ZeroizingExtensionColumnV1 {
     fn drop(&mut self) {
         self.0.fill(E::ZERO);
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct RetainedCompositionMaterialV1 {
     evaluations: Vec<Vec<Vec<E>>>,
     coefficient_chunks: Vec<Vec<Vec<E>>>,
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl Drop for RetainedCompositionMaterialV1 {
     fn drop(&mut self) {
@@ -4498,29 +4213,26 @@ impl Drop for RetainedCompositionMaterialV1 {
         }
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn fp4_coset_coefficients_v1(
     evaluations: &[E],
     coset_log2: u8,
-) -> Result<ZeroizingExtensionColumnV1, ZkX509StarkErrorV1> {
+) -> Result<ZeroizingExtensionColumnV1, StarkError> {
     let expected = 1_usize
         .checked_shl(u32::from(coset_log2))
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
     if evaluations.len() != expected || evaluations.iter().any(|value| !value.is_canonical()) {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
-    let root = goldilocks_primitive_root_v1(coset_log2).map_err(map_transparent_error_v1)?;
-    let inverse_shift = F(GOLDILOCKS_GENERATOR_V1)
-        .inv()
-        .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+    let root = primitive_root(coset_log2).map_err(map_stark_error)?;
+    let inverse_shift = F(GENERATOR).inv().ok_or(InternalInvariant)?;
     let mut coefficients = ZeroizingExtensionColumnV1(Vec::new());
     coefficients
         .0
         .try_reserve_exact(expected)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     coefficients.0.extend_from_slice(evaluations);
-    goldilocks_fp4_ifft_v1(&mut coefficients.0, root).map_err(map_transparent_error_v1)?;
+    goldilocks_fp4_ifft_v1(&mut coefficients.0, root).map_err(map_stark_error)?;
     let mut inverse_shift_power = F::ONE;
     for coefficient in &mut coefficients.0 {
         *coefficient = coefficient.mul_base(inverse_shift_power);
@@ -4528,78 +4240,72 @@ fn fp4_coset_coefficients_v1(
     }
     Ok(coefficients)
 }
-
 #[cfg(test)]
 fn der_fixed_columns_on_coset_v1(
     schedule: &ZkX509DerStarkFixedScheduleV1,
     layout: SegmentLayoutV1,
     evaluation_log2: u8,
-) -> Result<ZeroizingBaseColumnsV1, ZkX509StarkErrorV1> {
+) -> Result<ZeroizingBaseColumnsV1, StarkError> {
     if layout.adapter != SegmentAdapterIdV1::StrictDer
-        || layout.fixed_width != ZK_X509_DER_STARK_FIXED_WIDTH_V1
+        || layout.fixed_width != DER_FIXED_WIDTH
         || evaluation_log2 <= layout.trace_log2
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let evaluation_size = 1_usize
         .checked_shl(u32::from(evaluation_log2))
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-    let trace_root =
-        goldilocks_primitive_root_v1(layout.trace_log2).map_err(map_transparent_error_v1)?;
-    let evaluation_root =
-        goldilocks_primitive_root_v1(evaluation_log2).map_err(map_transparent_error_v1)?;
+        .ok_or(ProfileMismatch)?;
+    let trace_root = primitive_root(layout.trace_log2).map_err(map_stark_error)?;
+    let evaluation_root = primitive_root(evaluation_log2).map_err(map_stark_error)?;
     let mut columns = ZeroizingBaseColumnsV1(Vec::new());
     columns
         .0
-        .try_reserve_exact(ZK_X509_DER_STARK_FIXED_WIDTH_V1)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
-    for column in 0..ZK_X509_DER_STARK_FIXED_WIDTH_V1 {
+        .try_reserve_exact(DER_FIXED_WIDTH)
+        .map_err(|_| AllocationFailure)?;
+    for column in 0..DER_FIXED_WIDTH {
         let mut coefficients = build_zk_x509_der_stark_native_fixed_column_v1(schedule, column)
-            .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?;
+            .map_err(|_| InternalInvariant)?;
         if coefficients.len() != layout.trace_size() {
             coefficients.fill(F::ZERO);
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
+            return Err(InternalInvariant);
         }
-        goldilocks_ifft_v1(&mut coefficients, trace_root).map_err(map_transparent_error_v1)?;
+        goldilocks_ifft_v1(&mut coefficients, trace_root).map_err(map_stark_error)?;
         let evaluations = goldilocks_evaluate_coset_v1(
             &coefficients,
             evaluation_size,
             evaluation_root,
-            F(GOLDILOCKS_GENERATOR_V1),
+            F(GENERATOR),
         )
-        .map_err(map_transparent_error_v1)?;
+        .map_err(map_stark_error)?;
         coefficients.fill(F::ZERO);
         columns.0.push(evaluations);
     }
     Ok(columns)
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn composition_coefficient_chunks_v1(
     quotient_coefficients: &[E],
     maximum_quotient_degree: usize,
     shared_layout: &aggregate::AggregateProofLayoutV1,
-) -> Result<Vec<Vec<E>>, ZkX509StarkErrorV1> {
+) -> Result<Vec<Vec<E>>, StarkError> {
     let first_forbidden = maximum_quotient_degree
         .checked_add(1)
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
     if quotient_coefficients
         .get(first_forbidden..)
         .is_some_and(|tail| tail.iter().any(|coefficient| *coefficient != E::ZERO))
     {
-        return Err(ZkX509StarkErrorV1::ConstraintOpening);
+        return Err(ConstraintOpening);
     }
     let chunk_size = shared_layout
-        .fri_degree_cap(AGGREGATE_PARAMETERS_V1)
-        .map_err(map_aggregate_error_v1)?;
+        .fri_degree_cap(AGG_PARAMS)
+        .map_err(map_agg_error)?;
     let mut chunks = Vec::new();
     chunks
         .try_reserve_exact(COMPOSITION_DEGREE_CHUNKS)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     for chunk in 0..COMPOSITION_DEGREE_CHUNKS {
-        let start = chunk
-            .checked_mul(chunk_size)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        let start = chunk.checked_mul(chunk_size).ok_or(ProfileMismatch)?;
         if start >= quotient_coefficients.len() {
             chunks.push(Vec::new());
             continue;
@@ -4607,10 +4313,10 @@ fn composition_coefficient_chunks_v1(
         let end = start
             .checked_add(chunk_size)
             .map(|end| end.min(quotient_coefficients.len()))
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+            .ok_or(ProfileMismatch)?;
         let source = quotient_coefficients
             .get(start..end)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+            .ok_or(InternalInvariant)?;
         let retained_length = source
             .iter()
             .rposition(|coefficient| *coefficient != E::ZERO)
@@ -4618,17 +4324,12 @@ fn composition_coefficient_chunks_v1(
         let mut coefficients = Vec::new();
         coefficients
             .try_reserve_exact(retained_length)
-            .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
-        coefficients.extend_from_slice(
-            source
-                .get(..retained_length)
-                .ok_or(ZkX509StarkErrorV1::InternalInvariant)?,
-        );
+            .map_err(|_| AllocationFailure)?;
+        coefficients.extend_from_slice(source.get(..retained_length).ok_or(InternalInvariant)?);
         chunks.push(coefficients);
     }
     Ok(chunks)
 }
-
 #[cfg(test)]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn der_composition_material_from_polynomials_v1(
@@ -4640,10 +4341,10 @@ fn der_composition_material_from_polynomials_v1(
     public: ZkX509DerStarkPublicTerminalsV1,
     claims: ZkX509DerStarkTerminalClaimsV1,
     alphas: &[Vec<E>],
-) -> Result<RetainedCompositionMaterialV1, ZkX509StarkErrorV1> {
+) -> Result<RetainedCompositionMaterialV1, StarkError> {
     let plan = der_retained_prover_allocation_plan_v1(layout)?;
-    if base_polynomials.width() != ZK_X509_DER_STARK_BASE_WIDTH_V1
-        || aux_polynomials.width() != ZK_X509_DER_STARK_AUX_WIDTH_V1
+    if base_polynomials.width() != DER_BASE_WIDTH
+        || aux_polynomials.width() != DER_AUX_WIDTH
         || base_polynomials.native_trace_log2() != layout.trace_log2
         || aux_polynomials.native_trace_log2() != layout.trace_log2
         || base_polynomials.commitment_lde_log2() != layout.lde_log2
@@ -4653,14 +4354,14 @@ fn der_composition_material_from_polynomials_v1(
             .iter()
             .any(|lane| lane.len() != ZK_X509_DER_STARK_CONSTRAINT_COUNT_V1)
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let base_coset = base_polynomials
         .evaluate_columns_on_coset_v1(plan.quotient_coset_log2)
-        .map_err(map_aggregate_error_v1)?;
+        .map_err(map_agg_error)?;
     let aux_coset = aux_polynomials
         .evaluate_columns_on_coset_v1(plan.quotient_coset_log2)
-        .map_err(map_aggregate_error_v1)?;
+        .map_err(map_agg_error)?;
     let fixed_coset = der_fixed_columns_on_coset_v1(schedule, layout, plan.quotient_coset_log2)?;
     if base_coset
         .iter()
@@ -4670,7 +4371,7 @@ fn der_composition_material_from_polynomials_v1(
             .iter()
             .any(|column| column.len() != plan.quotient_coset_rows)
     {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
     let mut numerators = (0..SECURITY_LANES)
         .map(|_| {
@@ -4678,27 +4379,26 @@ fn der_composition_material_from_polynomials_v1(
             numerator
                 .0
                 .try_reserve_exact(plan.quotient_coset_rows)
-                .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
-            Ok::<_, ZkX509StarkErrorV1>(numerator)
+                .map_err(|_| AllocationFailure)?;
+            Ok::<_, StarkError>(numerator)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut residues = Vec::new();
     residues
         .try_reserve_exact(ZK_X509_DER_STARK_CONSTRAINT_COUNT_V1)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     for index in 0..plan.quotient_coset_rows {
         let next = (index + plan.quotient_next_stride) % plan.quotient_coset_rows;
-        let current_base: [F; ZK_X509_DER_STARK_BASE_WIDTH_V1] =
+        let current_base: [F; DER_BASE_WIDTH] =
             core::array::from_fn(|column| base_coset[column][index]);
-        let next_base: [F; ZK_X509_DER_STARK_BASE_WIDTH_V1] =
+        let next_base: [F; DER_BASE_WIDTH] =
             core::array::from_fn(|column| base_coset[column][next]);
-        let current_aux: [F; ZK_X509_DER_STARK_AUX_WIDTH_V1] =
+        let current_aux: [F; DER_AUX_WIDTH] =
             core::array::from_fn(|column| aux_coset[column][index]);
-        let next_aux: [F; ZK_X509_DER_STARK_AUX_WIDTH_V1] =
-            core::array::from_fn(|column| aux_coset[column][next]);
-        let current_fixed: [F; ZK_X509_DER_STARK_FIXED_WIDTH_V1] =
+        let next_aux: [F; DER_AUX_WIDTH] = core::array::from_fn(|column| aux_coset[column][next]);
+        let current_fixed: [F; DER_FIXED_WIDTH] =
             core::array::from_fn(|column| fixed_coset[column][index]);
-        let next_fixed: [F; ZK_X509_DER_STARK_FIXED_WIDTH_V1] =
+        let next_fixed: [F; DER_FIXED_WIDTH] =
             core::array::from_fn(|column| fixed_coset[column][next]);
         evaluate_zk_x509_der_stark_residues_into_v1(
             &current_base,
@@ -4712,9 +4412,9 @@ fn der_composition_material_from_polynomials_v1(
             claims,
             &mut residues,
         )
-        .map_err(|_| ZkX509StarkErrorV1::ConstraintOpening)?;
+        .map_err(|_| ConstraintOpening)?;
         if residues.len() != ZK_X509_DER_STARK_CONSTRAINT_COUNT_V1 {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
+            return Err(InternalInvariant);
         }
         for lane in 0..SECURITY_LANES {
             numerators[lane].0.push(
@@ -4730,16 +4430,15 @@ fn der_composition_material_from_polynomials_v1(
     drop(base_coset);
     drop(aux_coset);
     drop(fixed_coset);
-
-    let shared_layout = AggregateProofLayoutV1::for_segments(&[layout])?.as_shared()?;
+    let shared_layout = ProofLayout::for_segments(&[layout])?.as_shared()?;
     let mut evaluations = Vec::new();
     let mut coefficient_chunks = Vec::new();
     evaluations
         .try_reserve_exact(SECURITY_LANES)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     coefficient_chunks
         .try_reserve_exact(SECURITY_LANES)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     for numerator in &numerators {
         let quotient = ZeroizingExtensionColumnV1(
             aggregate::quotient_evaluations_from_constraint_coset_v1(
@@ -4747,7 +4446,7 @@ fn der_composition_material_from_polynomials_v1(
                 layout.trace_log2,
                 plan.quotient_coset_log2,
             )
-            .map_err(map_aggregate_error_v1)?,
+            .map_err(map_agg_error)?,
         );
         let coefficients = fp4_coset_coefficients_v1(&quotient, plan.quotient_coset_log2)?;
         coefficient_chunks.push(composition_coefficient_chunks_v1(
@@ -4760,10 +4459,10 @@ fn der_composition_material_from_polynomials_v1(
                 &quotient,
                 plan.quotient_coset_log2,
                 plan.maximum_quotient_degree,
-                AGGREGATE_PARAMETERS_V1,
+                AGG_PARAMS,
                 &shared_layout,
             )
-            .map_err(map_aggregate_error_v1)?,
+            .map_err(map_agg_error)?,
         );
     }
     Ok(RetainedCompositionMaterialV1 {
@@ -4771,7 +4470,6 @@ fn der_composition_material_from_polynomials_v1(
         coefficient_chunks,
     })
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn accumulate_base_deep_quotient_v1(
     coefficients: &[F],
@@ -4779,16 +4477,16 @@ fn accumulate_base_deep_quotient_v1(
     expected_value: E,
     scale: E,
     accumulator: &mut [E],
-) -> Result<(), ZkX509StarkErrorV1> {
+) -> StarkUnit {
     let Some((&constant, higher)) = coefficients.split_first() else {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     };
     if higher.len() > accumulator.len() {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let Some((&leading, middle)) = higher.split_last() else {
         if E::from_base(constant) != expected_value {
-            return Err(ZkX509StarkErrorV1::ConstraintOpening);
+            return Err(ConstraintOpening);
         }
         return Ok(());
     };
@@ -4799,11 +4497,10 @@ fn accumulate_base_deep_quotient_v1(
         accumulator[degree] = accumulator[degree].add(quotient_coefficient.mul(scale));
     }
     if E::from_base(constant).add(point.mul(quotient_coefficient)) != expected_value {
-        return Err(ZkX509StarkErrorV1::ConstraintOpening);
+        return Err(ConstraintOpening);
     }
     Ok(())
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn accumulate_extension_deep_quotient_v1(
     coefficients: &[E],
@@ -4811,19 +4508,19 @@ fn accumulate_extension_deep_quotient_v1(
     expected_value: E,
     scale: E,
     accumulator: &mut [E],
-) -> Result<(), ZkX509StarkErrorV1> {
+) -> StarkUnit {
     let Some((&constant, higher)) = coefficients.split_first() else {
         if expected_value != E::ZERO {
-            return Err(ZkX509StarkErrorV1::ConstraintOpening);
+            return Err(ConstraintOpening);
         }
         return Ok(());
     };
     if higher.len() > accumulator.len() {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let Some((&leading, middle)) = higher.split_last() else {
         if constant != expected_value {
-            return Err(ZkX509StarkErrorV1::ConstraintOpening);
+            return Err(ConstraintOpening);
         }
         return Ok(());
     };
@@ -4834,39 +4531,38 @@ fn accumulate_extension_deep_quotient_v1(
         accumulator[degree] = accumulator[degree].add(quotient_coefficient.mul(scale));
     }
     if constant.add(point.mul(quotient_coefficient)) != expected_value {
-        return Err(ZkX509StarkErrorV1::ConstraintOpening);
+        return Err(ConstraintOpening);
     }
     Ok(())
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn evaluate_retained_composition_coefficients_at_deep_v1(
     coefficient_chunks: &[Vec<Vec<E>>],
     point: E,
-) -> Result<Vec<Vec<E>>, ZkX509StarkErrorV1> {
+) -> Result<Vec<Vec<E>>, StarkError> {
     if !point.is_canonical()
         || coefficient_chunks.len() != SECURITY_LANES
         || coefficient_chunks
             .iter()
             .any(|lane| lane.len() != COMPOSITION_DEGREE_CHUNKS)
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let coefficient_cap = 1_usize
         .checked_shl(u32::from(
-            ZK_X509_MAIN_COMMON_LDE_LOG2_V1
+            MAIN_LDE_LOG2
                 .checked_sub(TERMINAL_LOG2)
-                .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?,
+                .ok_or(ProfileMismatch)?,
         ))
         .and_then(|fold_factor| (TERMINAL_DEGREE_BOUND + 1).checked_mul(fold_factor))
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
     if coefficient_chunks.iter().flatten().any(|coefficients| {
         coefficients.len() > coefficient_cap
             || coefficients
                 .iter()
                 .any(|coefficient| !coefficient.is_canonical())
     }) {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     Ok(coefficient_chunks
         .iter()
@@ -4885,7 +4581,6 @@ fn evaluate_retained_composition_coefficients_at_deep_v1(
         })
         .collect())
 }
-
 #[cfg(test)]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn der_fri_bases_from_polynomials_v1(
@@ -4897,10 +4592,10 @@ fn der_fri_bases_from_polynomials_v1(
     deep_point: E,
     deep_trace: &aggregate::AggregateOpenedDeepTraceGroupV1,
     deep_compositions: &[Vec<E>],
-) -> Result<Vec<Vec<E>>, ZkX509StarkErrorV1> {
+) -> Result<Vec<Vec<E>>, StarkError> {
     let _plan = der_retained_prover_allocation_plan_v1(layout)?;
-    if base_polynomials.width() != ZK_X509_DER_STARK_BASE_WIDTH_V1
-        || aux_polynomials.width() != ZK_X509_DER_STARK_AUX_WIDTH_V1
+    if base_polynomials.width() != DER_BASE_WIDTH
+        || aux_polynomials.width() != DER_AUX_WIDTH
         || base_polynomials.native_trace_log2() != layout.trace_log2
         || aux_polynomials.native_trace_log2() != layout.trace_log2
         || base_polynomials.commitment_lde_log2() != layout.lde_log2
@@ -4911,29 +4606,28 @@ fn der_fri_bases_from_polynomials_v1(
             .any(|lane| lane.len() != COMPOSITION_DEGREE_CHUNKS)
         || mixes.len() != SECURITY_LANES
         || mixes.iter().any(|mix| {
-            mix.base.len() != ZK_X509_DER_STARK_BASE_WIDTH_V1
-                || mix.base_next.len() != ZK_X509_DER_STARK_BASE_WIDTH_V1
-                || mix.aux.len() != ZK_X509_DER_STARK_AUX_WIDTH_V1
-                || mix.aux_next.len() != ZK_X509_DER_STARK_AUX_WIDTH_V1
+            mix.base.len() != DER_BASE_WIDTH
+                || mix.base_next.len() != DER_BASE_WIDTH
+                || mix.aux.len() != DER_AUX_WIDTH
+                || mix.aux_next.len() != DER_AUX_WIDTH
                 || mix.composition.len() != COMPOSITION_DEGREE_CHUNKS
         })
-        || deep_trace.base_current.len() != ZK_X509_DER_STARK_BASE_WIDTH_V1
-        || deep_trace.base_next.len() != ZK_X509_DER_STARK_BASE_WIDTH_V1
-        || deep_trace.aux_current.len() != ZK_X509_DER_STARK_AUX_WIDTH_V1
-        || deep_trace.aux_next.len() != ZK_X509_DER_STARK_AUX_WIDTH_V1
+        || deep_trace.base_current.len() != DER_BASE_WIDTH
+        || deep_trace.base_next.len() != DER_BASE_WIDTH
+        || deep_trace.aux_current.len() != DER_AUX_WIDTH
+        || deep_trace.aux_next.len() != DER_AUX_WIDTH
         || deep_compositions.len() != SECURITY_LANES
         || deep_compositions
             .iter()
             .any(|values| values.len() != COMPOSITION_DEGREE_CHUNKS)
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
-    let shared_layout = AggregateProofLayoutV1::for_segments(&[layout])?.as_shared()?;
+    let shared_layout = ProofLayout::for_segments(&[layout])?.as_shared()?;
     let coefficient_cap = shared_layout
-        .fri_degree_cap(AGGREGATE_PARAMETERS_V1)
-        .map_err(map_aggregate_error_v1)?;
-    let native_root =
-        goldilocks_primitive_root_v1(layout.trace_log2).map_err(map_transparent_error_v1)?;
+        .fri_degree_cap(AGG_PARAMS)
+        .map_err(map_agg_error)?;
+    let native_root = primitive_root(layout.trace_log2).map_err(map_stark_error)?;
     let deep_next_point = deep_point.mul_base(native_root);
     let mut accumulators = (0..SECURITY_LANES)
         .map(|_| {
@@ -4941,15 +4635,15 @@ fn der_fri_bases_from_polynomials_v1(
             accumulator
                 .0
                 .try_reserve_exact(coefficient_cap)
-                .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+                .map_err(|_| AllocationFailure)?;
             accumulator.0.resize(coefficient_cap, E::ZERO);
-            Ok::<_, ZkX509StarkErrorV1>(accumulator)
+            Ok::<_, StarkError>(accumulator)
         })
         .collect::<Result<Vec<_>, _>>()?;
     for column in 0..base_polynomials.width() {
         let coefficients = base_polynomials
             .column_coefficients_v1(column)
-            .map_err(map_aggregate_error_v1)?;
+            .map_err(map_agg_error)?;
         for lane in 0..SECURITY_LANES {
             accumulate_base_deep_quotient_v1(
                 coefficients,
@@ -4970,7 +4664,7 @@ fn der_fri_bases_from_polynomials_v1(
     for column in 0..aux_polynomials.width() {
         let coefficients = aux_polynomials
             .column_coefficients_v1(column)
-            .map_err(map_aggregate_error_v1)?;
+            .map_err(map_agg_error)?;
         for lane in 0..SECURITY_LANES {
             accumulate_base_deep_quotient_v1(
                 coefficients,
@@ -4999,8 +4693,7 @@ fn der_fri_bases_from_polynomials_v1(
             )?;
         }
     }
-    let lde_root =
-        goldilocks_primitive_root_v1(layout.lde_log2).map_err(map_transparent_error_v1)?;
+    let lde_root = primitive_root(layout.lde_log2).map_err(map_stark_error)?;
     accumulators
         .iter()
         .map(|coefficients| {
@@ -5008,13 +4701,12 @@ fn der_fri_bases_from_polynomials_v1(
                 coefficients,
                 layout.lde_size(),
                 lde_root,
-                F(GOLDILOCKS_GENERATOR_V1),
+                F(GENERATOR),
             )
-            .map_err(map_transparent_error_v1)
+            .map_err(map_stark_error)
         })
         .collect()
 }
-
 #[cfg(test)]
 fn row_tree_v1(
     domain: &[u8],
@@ -5022,45 +4714,26 @@ fn row_tree_v1(
     segment: usize,
     columns: &[Vec<F>],
     rows: usize,
-) -> Result<Sha256MerkleTreeV1, ZkX509StarkErrorV1> {
-    aggregate::row_tree_v1(domain, node_domain, segment, columns, rows)
-        .map_err(map_aggregate_error_v1)
+) -> Result<Sha256MerkleTreeV1, StarkError> {
+    aggregate::row_tree_v1(domain, node_domain, segment, columns, rows).map_err(map_agg_error)
 }
-
 #[cfg(test)]
-fn composition_tree_v1(
-    lane: usize,
-    chunks: &[Vec<E>],
-) -> Result<Sha256MerkleTreeV1, ZkX509StarkErrorV1> {
-    aggregate::composition_tree_v1(AGGREGATE_DOMAINS_V1, lane, chunks)
-        .map_err(map_aggregate_error_v1)
+fn fri_tree_v1(lane: usize, round: usize, values: &[E]) -> Result<Sha256MerkleTreeV1, StarkError> {
+    aggregate::fri_tree_v1(AGG_DOMAINS, lane, round, values).map_err(map_agg_error)
 }
-
 #[cfg(test)]
-fn fri_tree_v1(
-    lane: usize,
-    round: usize,
-    values: &[E],
-) -> Result<Sha256MerkleTreeV1, ZkX509StarkErrorV1> {
-    aggregate::fri_tree_v1(AGGREGATE_DOMAINS_V1, lane, round, values)
-        .map_err(map_aggregate_error_v1)
-}
-
-#[cfg(test)]
-fn new_transcript_v1(
-    public_digest: &[u8; 32],
-) -> Result<TransparentTranscriptV1, ZkX509StarkErrorV1> {
-    let compiled_profile_digest = recompute_zk_x509_compiled_profile_digest_v1()
-        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
+fn new_transcript_v1(public_digest: &[u8; 32]) -> Result<TransparentTranscriptV1, StarkError> {
+    let compiled_profile_digest =
+        recompute_zk_x509_compiled_profile_digest_v1().map_err(|_| ProfileMismatch)?;
     let mut transcript =
         TransparentTranscriptV1::new(ZK_X509_SUITE_V1, &compiled_profile_digest, public_digest)
-            .map_err(map_transparent_error_v1)?;
+            .map_err(map_stark_error)?;
     transcript
         .absorb(
             b"zk-x509-segmented-stark-profile-v1",
             &[ZK_X509_SEGMENTED_STARK_DESCRIPTOR_V1],
         )
-        .map_err(map_transparent_error_v1)?;
+        .map_err(map_stark_error)?;
     Ok(transcript)
 }
 
@@ -5068,7 +4741,7 @@ fn new_transcript_v1(
 fn new_main_transcript_v1(
     public_digest: &[u8; 32],
     verifier_profile: ZkX509MainVerifierProfileV1,
-) -> Result<TransparentTranscriptV1, ZkX509StarkErrorV1> {
+) -> Result<TransparentTranscriptV1, StarkError> {
     validate_zk_x509_main_verifier_profile_v1(verifier_profile)?;
     new_main_transcript_after_profile_validation_v1(
         public_digest,
@@ -5078,42 +4751,41 @@ fn new_main_transcript_v1(
 
 /// Initialize MAIN after the independent release-profile validation step.
 ///
-/// This split mirrors the MAIN base-commitment session: production reaches it
-/// only through `new_main_transcript_v1`, while tests can exercise transcript
-/// separation before the sole compiled-manifest pin is installed.
+/// This split mirrors the MAIN base-commitment session: production reaches it only through
+/// `new_main_transcript_v1`, while tests can exercise transcript separation before the sole
+/// compiled-manifest pin is installed.
 fn new_main_transcript_after_profile_validation_v1(
     public_digest: &[u8; 32],
     release_profile_digest: [u8; 32],
-) -> Result<TransparentTranscriptV1, ZkX509StarkErrorV1> {
+) -> Result<TransparentTranscriptV1, StarkError> {
     if release_profile_digest == [0_u8; 32] {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let mut transcript =
         TransparentTranscriptV1::new(ZK_X509_SUITE_V1, &release_profile_digest, public_digest)
-            .map_err(map_transparent_error_v1)?;
+            .map_err(map_stark_error)?;
     transcript
         .absorb(
             b"zk-x509-segmented-stark-profile-v1",
             &[ZK_X509_SEGMENTED_STARK_DESCRIPTOR_V1],
         )
-        .map_err(map_transparent_error_v1)?;
+        .map_err(map_stark_error)?;
     transcript
         .absorb(
             b"zk-x509-main-release-profile-v1",
             &[&release_profile_digest],
         )
-        .map_err(map_transparent_error_v1)?;
+        .map_err(map_stark_error)?;
     Ok(transcript)
 }
-
 fn absorb_aggregate_layout_v1(
     transcript: &mut TransparentTranscriptV1,
     layout_domain: &[u8],
-    layout: &AggregateProofLayoutV1,
-) -> Result<(), ZkX509StarkErrorV1> {
+    layout: &ProofLayout,
+) -> StarkUnit {
     layout.validate()?;
-    let registration_count = u16::try_from(layout.registered_segments.len())
-        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
+    let registration_count =
+        u16::try_from(layout.registered_segments.len()).map_err(|_| ProfileMismatch)?;
     let mut registration = Vec::new();
     registration
         .try_reserve_exact(
@@ -5123,11 +4795,11 @@ fn absorb_aggregate_layout_v1(
                         .registered_segments
                         .len()
                         .checked_mul(33)
-                        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?,
+                        .ok_or(ProfileMismatch)?,
                 )
-                .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?,
+                .ok_or(ProfileMismatch)?,
         )
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     registration.extend_from_slice(b"X5R1");
     append_u16_v1(&mut registration, registration_count);
     for registered in &layout.registered_segments {
@@ -5135,50 +4807,42 @@ fn absorb_aggregate_layout_v1(
         append_u16_v1(&mut registration, registered.segment.instance);
         append_u16_v1(
             &mut registration,
-            u16::try_from(registered.trace_group)
-                .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+            u16::try_from(registered.trace_group).map_err(|_| ProfileMismatch)?,
         );
         append_u32_v1(
             &mut registration,
-            u32::try_from(registered.segment.active_rows)
-                .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+            u32::try_from(registered.segment.active_rows).map_err(|_| ProfileMismatch)?,
         );
         registration.push(registered.segment.trace_log2);
         registration.push(registered.segment.lde_log2);
         append_u16_v1(
             &mut registration,
-            u16::try_from(registered.base_start)
-                .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+            u16::try_from(registered.base_start).map_err(|_| ProfileMismatch)?,
         );
         append_u16_v1(
             &mut registration,
-            u16::try_from(registered.segment.base_width)
-                .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+            u16::try_from(registered.segment.base_width).map_err(|_| ProfileMismatch)?,
         );
         append_u16_v1(
             &mut registration,
-            u16::try_from(registered.aux_start).map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+            u16::try_from(registered.aux_start).map_err(|_| ProfileMismatch)?,
         );
         append_u16_v1(
             &mut registration,
-            u16::try_from(registered.segment.aux_width)
-                .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+            u16::try_from(registered.segment.aux_width).map_err(|_| ProfileMismatch)?,
         );
         append_u16_v1(
             &mut registration,
-            u16::try_from(registered.segment.fixed_width)
-                .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+            u16::try_from(registered.segment.fixed_width).map_err(|_| ProfileMismatch)?,
         );
         append_u16_v1(
             &mut registration,
-            u16::try_from(registered.segment.constraint_count)
-                .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+            u16::try_from(registered.segment.constraint_count).map_err(|_| ProfileMismatch)?,
         );
         registration.push(registered.segment.constraint_degree);
         append_u16_v1(
             &mut registration,
-            u16::try_from(registered.column_chunks)
-                .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+            u16::try_from(registered.column_chunks).map_err(|_| ProfileMismatch)?,
         );
     }
     transcript
@@ -5186,15 +4850,15 @@ fn absorb_aggregate_layout_v1(
             b"zk-x509-registered-segment-layout-v1",
             &[layout_domain, &registration],
         )
-        .map_err(map_transparent_error_v1)?;
+        .map_err(map_stark_error)?;
     aggregate::absorb_layout_v1(
         transcript,
         layout.parameters_v1(),
-        AGGREGATE_DOMAINS_V1,
+        AGG_DOMAINS,
         layout_domain,
         &layout.as_shared()?,
     )
-    .map_err(map_aggregate_error_v1)
+    .map_err(map_agg_error)
 }
 
 /// Bind one exact role-specific P-256 registration before base commitments.
@@ -5202,7 +4866,7 @@ fn absorb_aggregate_layout_v1(
 fn absorb_p256_registration_v1(
     transcript: &mut TransparentTranscriptV1,
     registration: &P256TraceRegistrationV1,
-) -> Result<(), ZkX509StarkErrorV1> {
+) -> StarkUnit {
     registration.validate()?;
     absorb_aggregate_layout_v1(transcript, P256_LAYOUT_DOMAIN_V1, &registration.layout)?;
     let role = [match registration.role {
@@ -5210,7 +4874,7 @@ fn absorb_p256_registration_v1(
         P256EcdsaRoleV1::WalletOwnership => 2,
     }];
     let segment_count = u16::try_from(registration.layout.registered_segments.len())
-        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?
+        .map_err(|_| ProfileMismatch)?
         .to_be_bytes();
     transcript
         .absorb(
@@ -5220,13 +4884,13 @@ fn absorb_p256_registration_v1(
                 &ZK_X509_P256_AGGREGATE_ADAPTER_DESCRIPTOR_SHA256_V1,
             ],
         )
-        .map_err(map_transparent_error_v1)?;
+        .map_err(map_stark_error)?;
     transcript
         .absorb(
             P256_REGISTRATION_DOMAIN_V1,
             &[b"X5E1", &role, &segment_count],
         )
-        .map_err(map_transparent_error_v1)
+        .map_err(map_stark_error)
 }
 
 /// Bind all proof-carried P-256 terminals after auxiliary roots.
@@ -5234,8 +4898,8 @@ fn absorb_p256_registration_v1(
 fn absorb_p256_terminal_registration_v1(
     transcript: &mut TransparentTranscriptV1,
     role: P256EcdsaRoleV1,
-    terminals: &P256TerminalRegistrationV1,
-) -> Result<(), ZkX509StarkErrorV1> {
+    terminals: &P256Terminals,
+) -> StarkUnit {
     terminals.validate(role)?;
     absorb_p256_terminal_claims_v1(
         transcript,
@@ -5244,31 +4908,31 @@ fn absorb_p256_terminal_registration_v1(
         &terminals.cross_sources,
         terminals.sink,
     )
-    .map_err(ZkX509StarkErrorV1::from)
+    .map_err(StarkError::from)
 }
 
-/// Absorb DER terminal claims in the sole legal cross-adapter role order:
-/// input bytes first, parsed-node events second, and lane order within role.
+/// Absorb DER terminal claims in the sole legal cross-adapter role order: input bytes first,
+/// parsed-node events second, and lane order within role.
 ///
-/// Provers and verifiers call this only after all auxiliary roots and before
-/// deriving constraint alphas, FRI mixes, or queries.
+/// Provers and verifiers call this only after all auxiliary roots and before deriving constraint
+/// alphas, FRI mixes, or queries.
 #[cfg(test)]
 fn absorb_der_terminal_claims_v1(
     transcript: &mut TransparentTranscriptV1,
     claims: ZkX509DerStarkTerminalClaimsV1,
-) -> Result<(), ZkX509StarkErrorV1> {
+) -> StarkUnit {
     if claims
         .input_byte
         .iter()
         .chain(&claims.node)
         .any(|value| F::canonical(value.0).is_none())
     {
-        return Err(ZkX509StarkErrorV1::InvalidStatement);
+        return Err(InvalidStatement);
     }
     let mut encoding = Vec::new();
     encoding
         .try_reserve_exact(4 + 2 + 2 + 2 + 2 * (2 + 2 + 3 * 8))
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     encoding.extend_from_slice(b"X5C1");
     append_u16_v1(&mut encoding, SegmentAdapterIdV1::StrictDer.wire());
     append_u16_v1(&mut encoding, 0);
@@ -5285,9 +4949,8 @@ fn absorb_der_terminal_claims_v1(
     }
     transcript
         .absorb(DER_TERMINAL_CLAIMS_DOMAIN, &[&encoding])
-        .map_err(map_transparent_error_v1)
+        .map_err(map_stark_error)
 }
-
 #[cfg(test)]
 fn encode_der_segmented_proof_envelope_v1(
     claims: ZkX509DerStarkTerminalClaimsV1,
@@ -5301,18 +4964,18 @@ fn encode_der_segmented_proof_envelope_v1(
             .chain(&claims.node)
             .any(|value| F::canonical(value.0).is_none())
     {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
     let encoded_len = DER_PROOF_ENVELOPE_BYTES_V1
         .checked_add(aggregate_proof.len())
-        .ok_or(ZkX509StarkErrorV1::ProofTooLarge)?;
+        .ok_or(ProofTooLarge)?;
     if encoded_len > ZK_X509_MAX_PROOF_BYTES_V1 as usize {
-        return Err(ZkX509StarkErrorV1::ProofTooLarge);
+        return Err(ProofTooLarge);
     }
     let mut encoded = Vec::new();
     encoded
         .try_reserve_exact(encoded_len)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     encoded.extend_from_slice(&DER_PROOF_MAGIC_V1);
     append_u16_v1(&mut encoded, ZK_X509_PROOF_VERSION_V1);
     append_u16_v1(&mut encoded, SegmentAdapterIdV1::StrictDer.wire());
@@ -5333,46 +4996,33 @@ fn encode_der_segmented_proof_envelope_v1(
     }
     append_u32_v1(
         &mut encoded,
-        u32::try_from(aggregate_proof.len()).map_err(|_| ZkX509StarkErrorV1::ProofTooLarge)?,
+        u32::try_from(aggregate_proof.len()).map_err(|_| ProofTooLarge)?,
     );
     encoded.extend_from_slice(aggregate_proof);
     if encoded.len() != encoded_len {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
     Ok(encoded)
 }
-
 #[cfg(test)]
 fn decode_der_segmented_proof_envelope_v1(
     encoded: &[u8],
-) -> Result<(ZkX509DerStarkTerminalClaimsV1, &[u8]), ZkX509StarkErrorV1> {
+) -> Result<(ZkX509DerStarkTerminalClaimsV1, &[u8]), StarkError> {
     if encoded.len() > ZK_X509_MAX_PROOF_BYTES_V1 as usize {
-        return Err(ZkX509StarkErrorV1::ProofTooLarge);
+        return Err(ProofTooLarge);
     }
     if encoded.len() < DER_PROOF_ENVELOPE_BYTES_V1
         || encoded[..4] != DER_PROOF_MAGIC_V1
-        || u16::from_be_bytes(
-            encoded[4..6]
-                .try_into()
-                .map_err(|_| ZkX509StarkErrorV1::MalformedProof)?,
-        ) != ZK_X509_PROOF_VERSION_V1
-        || u16::from_be_bytes(
-            encoded[6..8]
-                .try_into()
-                .map_err(|_| ZkX509StarkErrorV1::MalformedProof)?,
-        ) != SegmentAdapterIdV1::StrictDer.wire()
-        || u16::from_be_bytes(
-            encoded[8..10]
-                .try_into()
-                .map_err(|_| ZkX509StarkErrorV1::MalformedProof)?,
-        ) != 0
+        || u16::from_be_bytes(encoded[4..6].try_into().map_err(|_| MalformedProof)?)
+            != ZK_X509_PROOF_VERSION_V1
+        || u16::from_be_bytes(encoded[6..8].try_into().map_err(|_| MalformedProof)?)
+            != SegmentAdapterIdV1::StrictDer.wire()
+        || u16::from_be_bytes(encoded[8..10].try_into().map_err(|_| MalformedProof)?) != 0
         || usize::from(u16::from_be_bytes(
-            encoded[10..12]
-                .try_into()
-                .map_err(|_| ZkX509StarkErrorV1::MalformedProof)?,
+            encoded[10..12].try_into().map_err(|_| MalformedProof)?,
         )) != DER_PROOF_CLAIM_COUNT_V1
     {
-        return Err(ZkX509StarkErrorV1::MalformedProof);
+        return Err(MalformedProof);
     }
     let mut fields = [F::ZERO; DER_PROOF_CLAIM_COUNT_V1];
     for (claim_index, slot) in fields.iter_mut().enumerate() {
@@ -5380,89 +5030,80 @@ fn decode_der_segmented_proof_envelope_v1(
             .checked_add(
                 claim_index
                     .checked_mul(DER_PROOF_CLAIM_RECORD_BYTES_V1)
-                    .ok_or(ZkX509StarkErrorV1::MalformedProof)?,
+                    .ok_or(MalformedProof)?,
             )
-            .ok_or(ZkX509StarkErrorV1::MalformedProof)?;
+            .ok_or(MalformedProof)?;
         let expected_type = if claim_index < ZK_X509_DER_STARK_BUS_LANES_V1 {
             1
         } else {
             2
         };
         let expected_lane = u16::try_from(claim_index % ZK_X509_DER_STARK_BUS_LANES_V1)
-            .map_err(|_| ZkX509StarkErrorV1::MalformedProof)?;
+            .map_err(|_| MalformedProof)?;
         let actual_type = u16::from_be_bytes(
             encoded[start..start + 2]
                 .try_into()
-                .map_err(|_| ZkX509StarkErrorV1::MalformedProof)?,
+                .map_err(|_| MalformedProof)?,
         );
         let actual_lane = u16::from_be_bytes(
             encoded[start + 2..start + 4]
                 .try_into()
-                .map_err(|_| ZkX509StarkErrorV1::MalformedProof)?,
+                .map_err(|_| MalformedProof)?,
         );
         if actual_type != expected_type || actual_lane != expected_lane {
-            return Err(ZkX509StarkErrorV1::MalformedProof);
+            return Err(MalformedProof);
         }
         let raw = u64::from_be_bytes(
             encoded[start + 4..start + DER_PROOF_CLAIM_RECORD_BYTES_V1]
                 .try_into()
-                .map_err(|_| ZkX509StarkErrorV1::MalformedProof)?,
+                .map_err(|_| MalformedProof)?,
         );
-        *slot = F::canonical(raw).ok_or(ZkX509StarkErrorV1::NonCanonicalField)?;
+        *slot = F::canonical(raw).ok_or(NonCanonicalField)?;
     }
     let aggregate_len = usize::try_from(u32::from_be_bytes(
         encoded[DER_PROOF_LENGTH_OFFSET_V1..DER_PROOF_ENVELOPE_BYTES_V1]
             .try_into()
-            .map_err(|_| ZkX509StarkErrorV1::MalformedProof)?,
+            .map_err(|_| MalformedProof)?,
     ))
-    .map_err(|_| ZkX509StarkErrorV1::MalformedProof)?;
+    .map_err(|_| MalformedProof)?;
     let expected_len = DER_PROOF_ENVELOPE_BYTES_V1
         .checked_add(aggregate_len)
-        .ok_or(ZkX509StarkErrorV1::MalformedProof)?;
+        .ok_or(MalformedProof)?;
     if aggregate_len == 0 || encoded.len() != expected_len {
-        return Err(ZkX509StarkErrorV1::MalformedProof);
+        return Err(MalformedProof);
     }
     let claims = ZkX509DerStarkTerminalClaimsV1 {
         input_byte: fields[..ZK_X509_DER_STARK_BUS_LANES_V1]
             .try_into()
-            .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?,
+            .map_err(|_| InternalInvariant)?,
         node: fields[ZK_X509_DER_STARK_BUS_LANES_V1..]
             .try_into()
-            .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?,
+            .map_err(|_| InternalInvariant)?,
     };
     Ok((claims, &encoded[DER_PROOF_ENVELOPE_BYTES_V1..]))
 }
-
 #[cfg(test)]
 fn evaluate_der_terminal_claim_opening_v1(
     last_aggregate: F,
     aux: &[F],
     claims: ZkX509DerStarkTerminalClaimsV1,
-) -> Result<[F; 2 * ZK_X509_DER_STARK_BUS_LANES_V1], ZkX509StarkErrorV1> {
-    let aux: &[F; ZK_X509_DER_STARK_AUX_WIDTH_V1] = aux
-        .try_into()
-        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
+) -> Result<[F; 2 * ZK_X509_DER_STARK_BUS_LANES_V1], StarkError> {
+    let aux: &[F; DER_AUX_WIDTH] = aux.try_into().map_err(|_| ProfileMismatch)?;
     Ok(evaluate_zk_x509_der_stark_terminal_claim_residues_v1(
         last_aggregate,
         aux,
         claims,
     ))
 }
-
 fn challenge_vector_v1(
     transcript: &mut TransparentTranscriptV1,
     label: &[u8],
     count: usize,
-) -> Result<Vec<E>, ZkX509StarkErrorV1> {
+) -> Result<Vec<E>, StarkError> {
     (0..count)
-        .map(|_| {
-            transcript
-                .challenge_fp4(label)
-                .map_err(map_transparent_error_v1)
-        })
+        .map(|_| transcript.challenge_fp4(label).map_err(map_stark_error))
         .collect()
 }
-
 #[derive(Clone)]
 struct FriMixV1 {
     base: Vec<E>,
@@ -5471,11 +5112,10 @@ struct FriMixV1 {
     aux_next: Vec<E>,
     composition: Vec<E>,
 }
-
 fn derive_constraint_alphas_v1(
     transcript: &mut TransparentTranscriptV1,
-    layout: &AggregateProofLayoutV1,
-) -> Result<Vec<Vec<Vec<E>>>, ZkX509StarkErrorV1> {
+    layout: &ProofLayout,
+) -> Result<Vec<Vec<Vec<E>>>, StarkError> {
     layout
         .registered_segments
         .iter()
@@ -5492,11 +5132,10 @@ fn derive_constraint_alphas_v1(
         })
         .collect()
 }
-
 fn derive_fri_mixes_v1(
     transcript: &mut TransparentTranscriptV1,
-    layout: &AggregateProofLayoutV1,
-) -> Result<Vec<Vec<FriMixV1>>, ZkX509StarkErrorV1> {
+    layout: &ProofLayout,
+) -> Result<Vec<Vec<FriMixV1>>, StarkError> {
     let composition_chunks = layout.parameters_v1().composition_degree_chunks;
     let composition = (0..SECURITY_LANES)
         .map(|_| {
@@ -5541,22 +5180,21 @@ fn derive_fri_mixes_v1(
         })
         .collect()
 }
-
 fn aggregate_deep_lane_mixes_v1(
     mixes: &[Vec<FriMixV1>],
-    layout: &AggregateProofLayoutV1,
-) -> Result<Vec<aggregate::AggregateDeepLaneMixV1>, ZkX509StarkErrorV1> {
+    layout: &ProofLayout,
+) -> Result<Vec<aggregate::AggregateDeepLaneMixV1>, StarkError> {
     if mixes.len() != layout.trace_groups.len()
         || mixes.iter().any(|lanes| lanes.len() != SECURITY_LANES)
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let mut lane_mixes = Vec::with_capacity(SECURITY_LANES);
     for lane in 0..SECURITY_LANES {
         let trace_groups = mixes
             .iter()
             .map(|lanes| {
-                let mix = lanes.get(lane).ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+                let mix = lanes.get(lane).ok_or(ProfileMismatch)?;
                 Ok(aggregate::AggregateDeepTraceGroupMixV1 {
                     base_current: mix.base.clone(),
                     base_next: mix.base_next.clone(),
@@ -5564,18 +5202,18 @@ fn aggregate_deep_lane_mixes_v1(
                     aux_next: mix.aux_next.clone(),
                 })
             })
-            .collect::<Result<Vec<_>, ZkX509StarkErrorV1>>()?;
+            .collect::<Result<Vec<_>, StarkError>>()?;
         let composition = mixes
             .first()
             .and_then(|lanes| lanes.get(lane))
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?
+            .ok_or(ProfileMismatch)?
             .composition
             .clone();
         if mixes
             .iter()
             .any(|lanes| lanes.get(lane).map(|mix| &mix.composition) != Some(&composition))
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         lane_mixes.push(aggregate::AggregateDeepLaneMixV1 {
             trace_groups,
@@ -5587,30 +5225,28 @@ fn aggregate_deep_lane_mixes_v1(
         layout.parameters_v1(),
         &layout.as_shared()?,
     )
-    .map_err(map_aggregate_error_v1)?;
+    .map_err(map_agg_error)?;
     Ok(lane_mixes)
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn canonical_deep_values_v1(
     deep: &aggregate::AggregateDeepProofV1,
-    layout: &AggregateProofLayoutV1,
-) -> Result<(Vec<aggregate::AggregateOpenedDeepTraceGroupV1>, Vec<Vec<E>>), ZkX509StarkErrorV1> {
+    layout: &ProofLayout,
+) -> Result<(Vec<aggregate::AggregateOpenedDeepTraceGroupV1>, Vec<Vec<E>>), StarkError> {
     let shared_layout = layout.as_shared()?;
     let parameters = layout.parameters_v1();
     let trace_groups = aggregate::canonical_deep_trace_groups_v1(deep, parameters, &shared_layout)
-        .map_err(map_aggregate_error_v1)?;
+        .map_err(map_agg_error)?;
     let composition_values = deep
         .composition_values
         .iter()
         .map(|values| {
             aggregate::canonical_fp4_fields_v1(values, parameters.composition_degree_chunks)
-                .map_err(map_aggregate_error_v1)
+                .map_err(map_agg_error)
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok((trace_groups, composition_values))
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn fp4_values_to_wire_v1(values: Vec<E>) -> Vec<[u64; 4]> {
     values
@@ -5618,7 +5254,6 @@ fn fp4_values_to_wire_v1(values: Vec<E>) -> Vec<[u64; 4]> {
         .map(|value| value.coefficients().map(F::value))
         .collect()
 }
-
 #[cfg(test)]
 fn composition_lanes_v1(
     material: &IoTraceMaterialV1,
@@ -5627,18 +5262,17 @@ fn composition_lanes_v1(
     fixed_lde: &[Vec<F>],
     challenges: ZkX509IoChallengesV1,
     alphas: &[Vec<E>],
-) -> Result<Vec<Vec<Vec<E>>>, ZkX509StarkErrorV1> {
+) -> Result<Vec<Vec<Vec<E>>>, StarkError> {
     if alphas.len() != SECURITY_LANES
         || alphas
             .iter()
             .any(|lane| lane.len() != material.layout.constraint_count)
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let layout = material.layout;
-    let lde_root =
-        goldilocks_primitive_root_v1(layout.lde_log2).map_err(map_transparent_error_v1)?;
-    let mut x = F(GOLDILOCKS_GENERATOR_V1);
+    let lde_root = primitive_root(layout.lde_log2).map_err(map_stark_error)?;
+    let mut x = F(GENERATOR);
     let mut lanes = (0..SECURITY_LANES)
         .map(|_| Vec::with_capacity(layout.lde_size()))
         .collect::<Vec<_>>();
@@ -5658,7 +5292,7 @@ fn composition_lanes_v1(
             .pow(layout.trace_size() as u128)
             .sub(F::ONE)
             .inv()
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+            .ok_or(InternalInvariant)?;
         for lane in 0..SECURITY_LANES {
             let value = residues
                 .iter()
@@ -5671,20 +5305,15 @@ fn composition_lanes_v1(
         }
         x = x.mul(lde_root);
     }
-    let shared_layout = AggregateProofLayoutV1::for_segments(&[layout])?.as_shared()?;
+    let shared_layout = ProofLayout::for_segments(&[layout])?.as_shared()?;
     lanes
         .iter()
         .map(|lane| {
-            aggregate::split_composition_evaluations_v1(
-                lane,
-                AGGREGATE_PARAMETERS_V1,
-                &shared_layout,
-            )
-            .map_err(map_aggregate_error_v1)
+            aggregate::split_composition_evaluations_v1(lane, AGG_PARAMS, &shared_layout)
+                .map_err(map_agg_error)
         })
         .collect()
 }
-
 #[cfg(test)]
 fn quotient_value_v1(
     layout: SegmentLayoutV1,
@@ -5697,7 +5326,7 @@ fn quotient_value_v1(
     fixed: &[F],
     challenges: ZkX509IoChallengesV1,
     alphas: &[E],
-) -> Result<E, ZkX509StarkErrorV1> {
+) -> StarkExtension {
     let residues = io_constraint_residues_v1(
         layout,
         logical_active_rows,
@@ -5709,13 +5338,13 @@ fn quotient_value_v1(
         challenges,
     )?;
     if residues.len() != alphas.len() {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let inverse_vanishing = x
         .pow(layout.trace_size() as u128)
         .sub(F::ONE)
         .inv()
-        .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+        .ok_or(InternalInvariant)?;
     Ok(residues
         .iter()
         .zip(alphas)
@@ -5724,21 +5353,20 @@ fn quotient_value_v1(
         })
         .mul_base(inverse_vanishing))
 }
-
 fn accumulator_quotient_value_v1(
     layout: SegmentLayoutV1,
     x: F,
     residues: &[F],
     alphas: &[E],
-) -> Result<E, ZkX509StarkErrorV1> {
+) -> StarkExtension {
     if residues.len() != layout.constraint_count || alphas.len() != layout.constraint_count {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let inverse_vanishing = x
         .pow(layout.trace_size() as u128)
         .sub(F::ONE)
         .inv()
-        .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+        .ok_or(InternalInvariant)?;
     Ok(residues
         .iter()
         .zip(alphas)
@@ -5747,7 +5375,6 @@ fn accumulator_quotient_value_v1(
         })
         .mul_base(inverse_vanishing))
 }
-
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn der_quotient_value_v1(
@@ -5763,25 +5390,14 @@ fn der_quotient_value_v1(
     public: ZkX509DerStarkPublicTerminalsV1,
     claims: ZkX509DerStarkTerminalClaimsV1,
     alphas: &[E],
-) -> Result<E, ZkX509StarkErrorV1> {
-    let current_base: &[F; ZK_X509_DER_STARK_BASE_WIDTH_V1] = current_base
-        .try_into()
-        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
-    let next_base: &[F; ZK_X509_DER_STARK_BASE_WIDTH_V1] = next_base
-        .try_into()
-        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
-    let current_aux: &[F; ZK_X509_DER_STARK_AUX_WIDTH_V1] = current_aux
-        .try_into()
-        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
-    let next_aux: &[F; ZK_X509_DER_STARK_AUX_WIDTH_V1] = next_aux
-        .try_into()
-        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
-    let fixed: &[F; ZK_X509_DER_STARK_FIXED_WIDTH_V1] = fixed
-        .try_into()
-        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
-    let next_fixed: &[F; ZK_X509_DER_STARK_FIXED_WIDTH_V1] = next_fixed
-        .try_into()
-        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
+) -> StarkExtension {
+    let current_base: &[F; DER_BASE_WIDTH] =
+        current_base.try_into().map_err(|_| ProfileMismatch)?;
+    let next_base: &[F; DER_BASE_WIDTH] = next_base.try_into().map_err(|_| ProfileMismatch)?;
+    let current_aux: &[F; DER_AUX_WIDTH] = current_aux.try_into().map_err(|_| ProfileMismatch)?;
+    let next_aux: &[F; DER_AUX_WIDTH] = next_aux.try_into().map_err(|_| ProfileMismatch)?;
+    let fixed: &[F; DER_FIXED_WIDTH] = fixed.try_into().map_err(|_| ProfileMismatch)?;
+    let next_fixed: &[F; DER_FIXED_WIDTH] = next_fixed.try_into().map_err(|_| ProfileMismatch)?;
     let residues = evaluate_zk_x509_der_stark_residues_v1(
         current_base,
         next_base,
@@ -5793,15 +5409,15 @@ fn der_quotient_value_v1(
         public,
         claims,
     )
-    .map_err(|_| ZkX509StarkErrorV1::ConstraintOpening)?;
+    .map_err(|_| ConstraintOpening)?;
     if residues.len() != layout.constraint_count || residues.len() != alphas.len() {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let inverse_vanishing = x
         .pow(layout.trace_size() as u128)
         .sub(F::ONE)
         .inv()
-        .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+        .ok_or(InternalInvariant)?;
     Ok(residues
         .iter()
         .zip(alphas)
@@ -5810,7 +5426,6 @@ fn der_quotient_value_v1(
         })
         .mul_base(inverse_vanishing))
 }
-
 fn projection_constraint_residues_v1(
     current_base: &[F],
     next_base: &[F],
@@ -5818,22 +5433,17 @@ fn projection_constraint_residues_v1(
     next_aux: &[F],
     fixed: &[F],
     challenges: ZkX509ProjectionChallengesV1,
-) -> Result<Vec<F>, ZkX509StarkErrorV1> {
-    let current_base: &[F; ZK_X509_PROJECTION_BASE_WIDTH_V1] = current_base
-        .try_into()
-        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
-    let next_base: &[F; ZK_X509_PROJECTION_BASE_WIDTH_V1] = next_base
-        .try_into()
-        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
-    let current_aux: &[F; ZK_X509_PROJECTION_AUX_WIDTH_V1] = current_aux
-        .try_into()
-        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
-    let next_aux: &[F; ZK_X509_PROJECTION_AUX_WIDTH_V1] = next_aux
-        .try_into()
-        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
-    let fixed: &[F; ZK_X509_PROJECTION_STARK_FIXED_WIDTH_V1] = fixed
-        .try_into()
-        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
+) -> StarkFields {
+    let current_base: &[F; ZK_X509_PROJECTION_BASE_WIDTH_V1] =
+        current_base.try_into().map_err(|_| ProfileMismatch)?;
+    let next_base: &[F; ZK_X509_PROJECTION_BASE_WIDTH_V1] =
+        next_base.try_into().map_err(|_| ProfileMismatch)?;
+    let current_aux: &[F; ZK_X509_PROJECTION_AUX_WIDTH_V1] =
+        current_aux.try_into().map_err(|_| ProfileMismatch)?;
+    let next_aux: &[F; ZK_X509_PROJECTION_AUX_WIDTH_V1] =
+        next_aux.try_into().map_err(|_| ProfileMismatch)?;
+    let fixed: &[F; ZK_X509_PROJECTION_STARK_FIXED_WIDTH_V1] =
+        fixed.try_into().map_err(|_| ProfileMismatch)?;
     evaluate_zk_x509_projection_stark_residues_v1(
         current_base,
         next_base,
@@ -5844,7 +5454,6 @@ fn projection_constraint_residues_v1(
     )
     .map_err(Into::into)
 }
-
 #[cfg(test)]
 fn projection_composition_lanes_v1(
     material: &ProjectionTraceMaterialV1,
@@ -5853,18 +5462,17 @@ fn projection_composition_lanes_v1(
     fixed_lde: &[Vec<F>],
     challenges: ZkX509ProjectionChallengesV1,
     alphas: &[Vec<E>],
-) -> Result<Vec<Vec<Vec<E>>>, ZkX509StarkErrorV1> {
+) -> Result<Vec<Vec<Vec<E>>>, StarkError> {
     if alphas.len() != SECURITY_LANES
         || alphas
             .iter()
             .any(|lane| lane.len() != material.layout.constraint_count)
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let layout = material.layout;
-    let lde_root =
-        goldilocks_primitive_root_v1(layout.lde_log2).map_err(map_transparent_error_v1)?;
-    let mut x = F(GOLDILOCKS_GENERATOR_V1);
+    let lde_root = primitive_root(layout.lde_log2).map_err(map_stark_error)?;
+    let mut x = F(GENERATOR);
     let mut lanes = (0..SECURITY_LANES)
         .map(|_| Vec::with_capacity(layout.lde_size()))
         .collect::<Vec<_>>();
@@ -5879,13 +5487,13 @@ fn projection_composition_lanes_v1(
             challenges,
         )?;
         if residues.len() != layout.constraint_count {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let inverse_vanishing = x
             .pow(layout.trace_size() as u128)
             .sub(F::ONE)
             .inv()
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+            .ok_or(InternalInvariant)?;
         for lane in 0..SECURITY_LANES {
             lanes[lane].push(
                 residues
@@ -5899,25 +5507,20 @@ fn projection_composition_lanes_v1(
         }
         x = x.mul(lde_root);
     }
-    let shared_layout = AggregateProofLayoutV1::for_segments(&[layout])?.as_shared()?;
+    let shared_layout = ProofLayout::for_segments(&[layout])?.as_shared()?;
     lanes
         .iter()
         .map(|lane| {
-            aggregate::split_composition_evaluations_v1(
-                lane,
-                AGGREGATE_PARAMETERS_V1,
-                &shared_layout,
-            )
-            .map_err(map_aggregate_error_v1)
+            aggregate::split_composition_evaluations_v1(lane, AGG_PARAMS, &shared_layout)
+                .map_err(map_agg_error)
         })
         .collect()
 }
-
 #[cfg(test)]
 fn validate_projection_base_constraints_v1(
     material: &ProjectionTraceMaterialV1,
     challenges: ZkX509ProjectionChallengesV1,
-) -> Result<(), ZkX509StarkErrorV1> {
+) -> StarkUnit {
     let rows = material.layout.trace_size();
     for index in 0..rows {
         let next = (index + 1) % rows;
@@ -5932,12 +5535,11 @@ fn validate_projection_base_constraints_v1(
         if residues.len() != material.layout.constraint_count
             || residues.iter().any(|residue| *residue != F::ZERO)
         {
-            return Err(ZkX509StarkErrorV1::ProjectionWitness);
+            return Err(ProjectionWitness);
         }
     }
     Ok(())
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 #[allow(clippy::too_many_arguments)]
 fn projection_quotient_value_v1(
@@ -5950,7 +5552,7 @@ fn projection_quotient_value_v1(
     fixed: &[F],
     challenges: ZkX509ProjectionChallengesV1,
     alphas: &[E],
-) -> Result<E, ZkX509StarkErrorV1> {
+) -> StarkExtension {
     let residues = projection_constraint_residues_v1(
         current_base,
         next_base,
@@ -5960,13 +5562,13 @@ fn projection_quotient_value_v1(
         challenges,
     )?;
     if residues.len() != layout.constraint_count || residues.len() != alphas.len() {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let inverse_vanishing = x
         .pow(layout.trace_size() as u128)
         .sub(F::ONE)
         .inv()
-        .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+        .ok_or(InternalInvariant)?;
     Ok(residues
         .iter()
         .zip(alphas)
@@ -5975,7 +5577,6 @@ fn projection_quotient_value_v1(
         })
         .mul_base(inverse_vanishing))
 }
-
 #[cfg(test)]
 fn mix_fri_base_v1(
     layout: SegmentLayoutV1,
@@ -5986,120 +5587,35 @@ fn mix_fri_base_v1(
     deep_point: E,
     deep_trace: &aggregate::AggregateOpenedDeepTraceGroupV1,
     deep_composition: &[E],
-) -> Result<Vec<E>, ZkX509StarkErrorV1> {
-    let rows = composition
-        .first()
-        .map(Vec::len)
-        .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
-    if base_lde.len() != mix.base.len()
-        || base_lde.len() != mix.base_next.len()
-        || aux_lde.len() != mix.aux.len()
-        || aux_lde.len() != mix.aux_next.len()
-        || composition.len() != mix.composition.len()
-        || deep_trace.base_current.len() != base_lde.len()
-        || deep_trace.base_next.len() != base_lde.len()
-        || deep_trace.aux_current.len() != aux_lde.len()
-        || deep_trace.aux_next.len() != aux_lde.len()
-        || deep_composition.len() != composition.len()
-        || rows != layout.lde_size()
-        || composition.iter().any(|chunk| chunk.len() != rows)
-        || base_lde
-            .iter()
-            .chain(aux_lde)
-            .any(|column| column.len() != rows)
-    {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+) -> Result<Vec<E>, StarkError> {
+    let rows = composition.first().map(Vec::len).ok_or(InternalInvariant)?;
+    if rows != layout.lde_size() {
+        return Err(InternalInvariant);
     }
-    let lde_root =
-        goldilocks_primitive_root_v1(layout.lde_log2).map_err(map_transparent_error_v1)?;
-    let native_root =
-        goldilocks_primitive_root_v1(layout.trace_log2).map_err(map_transparent_error_v1)?;
+    let lde_root = primitive_root(layout.lde_log2).map_err(map_stark_error)?;
+    let native_root = primitive_root(layout.trace_log2).map_err(map_stark_error)?;
     let deep_next_point = deep_point.mul_base(native_root);
-    let mut result = Vec::new();
-    result
-        .try_reserve_exact(rows)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
-    for start in (0..rows).step_by(aggregate::DEFAULT_ENCRYPTED_TRACE_SCRATCH_CHUNK_ROWS_V1) {
-        let end = start
-            .checked_add(aggregate::DEFAULT_ENCRYPTED_TRACE_SCRATCH_CHUNK_ROWS_V1)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?
-            .min(rows);
-        let mut inverse_denominators = Vec::new();
-        inverse_denominators
-            .try_reserve_exact(
-                end.checked_sub(start)
-                    .and_then(|length| length.checked_mul(2))
-                    .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?,
-            )
-            .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
-        let mut x_base = F(GOLDILOCKS_GENERATOR_V1).mul(
-            lde_root.pow(u128::try_from(start).map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?),
-        );
-        for _ in start..end {
-            let query_point = E::from_base(x_base);
-            inverse_denominators.push(query_point.sub(deep_point));
-            inverse_denominators.push(query_point.sub(deep_next_point));
-            x_base = x_base.mul(lde_root);
-        }
-        aggregate::batch_invert_fp4_nonzero_v1(&mut inverse_denominators)
-            .map_err(map_aggregate_error_v1)?;
-        for index in start..end {
-            let local_index = index - start;
-            let current_inverse = inverse_denominators[2 * local_index];
-            let next_inverse = inverse_denominators[2 * local_index + 1];
-            let mut quotient = E::ZERO;
-            for (column_index, column) in base_lde.iter().enumerate() {
-                let value = E::from_base(column[index]);
-                quotient = quotient.add(
-                    value
-                        .sub(deep_trace.base_current[column_index])
-                        .mul(current_inverse)
-                        .mul(mix.base[column_index]),
-                );
-                quotient = quotient.add(
-                    value
-                        .sub(deep_trace.base_next[column_index])
-                        .mul(next_inverse)
-                        .mul(mix.base_next[column_index]),
-                );
-            }
-            for (column_index, column) in aux_lde.iter().enumerate() {
-                let value = E::from_base(column[index]);
-                quotient = quotient.add(
-                    value
-                        .sub(deep_trace.aux_current[column_index])
-                        .mul(current_inverse)
-                        .mul(mix.aux[column_index]),
-                );
-                quotient = quotient.add(
-                    value
-                        .sub(deep_trace.aux_next[column_index])
-                        .mul(next_inverse)
-                        .mul(mix.aux_next[column_index]),
-                );
-            }
-            for (chunk_index, (chunk, coefficient)) in
-                composition.iter().zip(&mix.composition).enumerate()
-            {
-                quotient = quotient.add(
-                    chunk[index]
-                        .sub(deep_composition[chunk_index])
-                        .mul(current_inverse)
-                        .mul(*coefficient),
-                );
-            }
-            result.push(quotient);
-        }
-    }
-    Ok(result)
+    aggregate::single_trace_group_deep_ali_codeword_v1(
+        base_lde,
+        aux_lde,
+        composition,
+        deep_point,
+        deep_next_point,
+        lde_root,
+        deep_trace,
+        deep_composition,
+        &mix.base,
+        &mix.base_next,
+        &mix.aux,
+        &mix.aux_next,
+        &mix.composition,
+        rows,
+    )
+    .map_err(map_agg_error)
 }
-
-fn mix_opened_composition_chunks_v1(
-    chunks: &[E],
-    mix: &FriMixV1,
-) -> Result<E, AggregateStarkErrorV1> {
+fn mix_opened_composition_chunks_v1(chunks: &[E], mix: &FriMixV1) -> Result<E, AggregateError> {
     if chunks.is_empty() || chunks.len() != mix.composition.len() {
-        return Err(AggregateStarkErrorV1::ConstraintOpening);
+        return Err(AggregateError::ConstraintOpening);
     }
     Ok(chunks
         .iter()
@@ -6108,62 +5624,54 @@ fn mix_opened_composition_chunks_v1(
             sum.add(value.mul(*coefficient))
         }))
 }
-
 #[cfg(test)]
 fn build_fri_lane_v1(
     lane: usize,
     layout: SegmentLayoutV1,
     base_values: Vec<E>,
     transcript: &mut TransparentTranscriptV1,
-) -> Result<FriLaneMaterialV1, ZkX509StarkErrorV1> {
-    let aggregate_layout = AggregateProofLayoutV1::for_segments(&[layout])?;
+) -> Result<FriLaneMaterialV1, StarkError> {
+    let aggregate_layout = ProofLayout::for_segments(&[layout])?;
     let parameters = aggregate_layout.parameters_v1();
     aggregate::build_fri_lane_v1(
         parameters,
-        AGGREGATE_DOMAINS_V1,
+        AGG_DOMAINS,
         &aggregate_layout.as_shared()?,
         lane,
         base_values,
         transcript,
     )
-    .map_err(map_aggregate_error_v1)
+    .map_err(map_agg_error)
 }
-
 #[cfg(test)]
-fn maximum_encoded_aggregate_proof_bytes_v1(
-    layout: &AggregateProofLayoutV1,
-) -> Result<usize, ZkX509StarkErrorV1> {
+fn maximum_encoded_aggregate_proof_bytes_v1(layout: &ProofLayout) -> StarkIndex {
     aggregate::maximum_encoded_proof_with_deep_bytes_v1(
         layout.parameters_v1(),
         &layout.as_shared()?,
     )
-    .map_err(map_aggregate_error_v1)
+    .map_err(map_agg_error)
 }
-
 #[cfg(test)]
 fn exact_encoded_aggregate_proof_bytes_v1(
     proof: &ZkX509SegmentedStarkProofV1,
-    layout: &AggregateProofLayoutV1,
-) -> Result<usize, ZkX509StarkErrorV1> {
+    layout: &ProofLayout,
+) -> StarkIndex {
     aggregate::exact_encoded_proof_with_deep_bytes_v1(
         &proof.aggregate,
         &proof.deep,
         layout.parameters_v1(),
         &layout.as_shared()?,
     )
-    .map_err(map_aggregate_error_v1)
+    .map_err(map_agg_error)
 }
-
 #[cfg(test)]
 fn canonical_multiproof_frontier_v1(
     tree: &Sha256MerkleTreeV1,
     leaf_count: usize,
     indices: &[usize],
-) -> Result<Vec<[u8; 32]>, ZkX509StarkErrorV1> {
-    aggregate::canonical_multiproof_frontier_v1(tree, leaf_count, indices)
-        .map_err(map_aggregate_error_v1)
+) -> Result<Vec<[u8; 32]>, StarkError> {
+    aggregate::canonical_multiproof_frontier_v1(tree, leaf_count, indices).map_err(map_agg_error)
 }
-
 #[cfg(test)]
 fn verify_canonical_multiproof_v1(
     node_domain: &[u8],
@@ -6175,11 +5683,10 @@ fn verify_canonical_multiproof_v1(
     aggregate::verify_canonical_multiproof_v1(node_domain, root, leaf_count, leaves, frontier)
         .map_err(|_| ())
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn encode_zk_x509_segmented_stark_proof_v1(
     proof: &ZkX509SegmentedStarkProofV1,
-    layout: &AggregateProofLayoutV1,
+    layout: &ProofLayout,
 ) -> Result<Vec<u8>, ZkX509StarkErrorV1> {
     aggregate::encode_proof_with_deep_v1(
         &proof.aggregate,
@@ -6187,58 +5694,47 @@ fn encode_zk_x509_segmented_stark_proof_v1(
         layout.parameters_v1(),
         &layout.as_shared()?,
     )
-    .map_err(map_aggregate_error_v1)
+    .map_err(map_agg_error)
 }
-
 fn decode_zk_x509_segmented_stark_proof_v1(
     bytes: &[u8],
-    layout: &AggregateProofLayoutV1,
-) -> Result<ZkX509SegmentedStarkProofV1, ZkX509StarkErrorV1> {
+    layout: &ProofLayout,
+) -> Result<ZkX509SegmentedStarkProofV1, StarkError> {
     let (aggregate, deep) =
         aggregate::decode_proof_with_deep_v1(bytes, layout.parameters_v1(), &layout.as_shared()?)
-            .map_err(map_aggregate_error_v1)?;
+            .map_err(map_agg_error)?;
     Ok(ZkX509SegmentedStarkProofV1 { aggregate, deep })
 }
-
+#[cfg(test)]
 fn query_indices_v1(
     transcript: &TransparentTranscriptV1,
-    layout: &AggregateProofLayoutV1,
-) -> Result<Vec<usize>, ZkX509StarkErrorV1> {
+    layout: &ProofLayout,
+) -> Result<Vec<usize>, StarkError> {
     aggregate::query_indices_v1(
         transcript,
         layout.parameters_v1(),
-        AGGREGATE_DOMAINS_V1,
+        AGG_DOMAINS,
         &layout.as_shared()?,
     )
-    .map_err(map_aggregate_error_v1)
-}
-
-fn absorb_grinding_nonce_v1(
-    transcript: &mut TransparentTranscriptV1,
-    nonce: u64,
-) -> Result<(), ZkX509StarkErrorV1> {
-    transcript
-        .absorb(b"zk-x509-grinding-nonce-v1", &[&nonce.to_be_bytes()])
-        .map_err(map_transparent_error_v1)
+    .map_err(map_agg_error)
 }
 
 /// Construct the canonical byte-memory segmented proof with an injected RNG.
 ///
-/// The injected fallible RNG is used by deterministic KATs and entropy-failure
-/// tests. Production callers of this currently internal API use `OsRng`.
+/// The injected fallible RNG is used by deterministic KATs and entropy-failure tests. Production
+/// callers of this currently internal API use `OsRng`.
 #[cfg(test)]
 pub(crate) fn prove_zk_x509_io_segmented_stark_v1_with_rng<R: TryRngCore>(
     statement: &ZkX509IoStarkStatementV1,
     witnesses: &[ZkX509IoChannelWitnessV1],
     rng: &mut R,
 ) -> Result<Vec<u8>, ZkX509StarkErrorV1> {
-    validate_declarations_v1(&statement.declarations)
-        .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
+    validate_declarations_v1(&statement.declarations).map_err(|_| InvalidStatement)?;
     let public_digest = io_public_digest_v1(statement)?;
     let (layout, base_columns, fixed_columns, execution, sorted) =
         build_io_base_and_fixed_columns_v1(statement, witnesses)?;
     let layouts = [layout];
-    let aggregate_layout = AggregateProofLayoutV1::for_segments(&layouts)?;
+    let aggregate_layout = ProofLayout::for_segments(&layouts)?;
     let shared_layout = aggregate_layout.as_shared()?;
     let base_lde = masked_lde_columns_v1(&base_columns, layout, rng)?;
     let base_tree = row_tree_v1(
@@ -6260,11 +5756,10 @@ pub(crate) fn prove_zk_x509_io_segmented_stark_v1_with_rng<R: TryRngCore>(
         base_frontier: Vec::new(),
         aux_frontier: Vec::new(),
     }];
-    aggregate::absorb_base_roots_v1(&mut transcript, AGGREGATE_DOMAINS_V1, &trace_group_proofs)
-        .map_err(map_aggregate_error_v1)?;
-
+    aggregate::absorb_base_roots_v1(&mut transcript, AGG_DOMAINS, &trace_group_proofs)
+        .map_err(map_agg_error)?;
     let io_challenges =
-        derive_zk_x509_io_challenges_v1(&mut transcript).map_err(map_transparent_error_v1)?;
+        derive_zk_x509_io_challenges_v1(&mut transcript).map_err(map_stark_error)?;
     let logical_active_rows = io_active_rows_v1(&statement.declarations)?;
     let aux_columns = build_io_aux_columns_v1(
         statement,
@@ -6292,9 +5787,8 @@ pub(crate) fn prove_zk_x509_io_segmented_stark_v1_with_rng<R: TryRngCore>(
         layout.lde_size(),
     )?;
     trace_group_proofs[0].aux_root = aux_tree.root();
-    aggregate::absorb_aux_roots_v1(&mut transcript, AGGREGATE_DOMAINS_V1, &trace_group_proofs)
-        .map_err(map_aggregate_error_v1)?;
-
+    aggregate::absorb_aux_roots_v1(&mut transcript, AGG_DOMAINS, &trace_group_proofs)
+        .map_err(map_agg_error)?;
     let alphas = derive_constraint_alphas_v1(&mut transcript, &aggregate_layout)?;
     let fixed_lde = fixed_lde_columns_v1(&trace_material.fixed_columns, layout)?;
     let compositions = composition_lanes_v1(
@@ -6305,54 +5799,36 @@ pub(crate) fn prove_zk_x509_io_segmented_stark_v1_with_rng<R: TryRngCore>(
         io_challenges,
         &alphas[0],
     )?;
-    let mut composition_trees = Vec::with_capacity(SECURITY_LANES);
-    let mut composition_roots = Vec::with_capacity(SECURITY_LANES);
-    for lane in 0..SECURITY_LANES {
-        let tree = composition_tree_v1(lane, &compositions[lane])?;
-        composition_roots.push(tree.root());
-        composition_trees.push(tree);
-    }
-    aggregate::absorb_composition_roots_v1(
+    let (composition_trees, composition_roots) = aggregate::commit_composition_lanes_v1(
         &mut transcript,
-        AGGREGATE_PARAMETERS_V1,
-        AGGREGATE_DOMAINS_V1,
-        &composition_roots,
+        AGG_PARAMS,
+        AGG_DOMAINS,
+        &compositions,
     )
-    .map_err(map_aggregate_error_v1)?;
-    let fri_masks =
-        aggregate::build_fri_mask_oracles_v1(AGGREGATE_PARAMETERS_V1, &shared_layout, rng)
-            .map_err(map_aggregate_error_v1)?;
-    let fri_mask_roots = fri_masks
-        .iter()
-        .map(|mask| mask.tree.root())
-        .collect::<Vec<_>>();
-    aggregate::absorb_fri_mask_roots_v1(&mut transcript, AGGREGATE_PARAMETERS_V1, &fri_mask_roots)
-        .map_err(map_aggregate_error_v1)?;
-
+    .map_err(map_agg_error)?;
+    let fri_masks = aggregate::build_fri_mask_oracles_v1(AGG_PARAMS, &shared_layout, rng)
+        .map_err(map_agg_error)?;
+    let fri_mask_roots =
+        aggregate::absorb_fri_mask_oracles_v1(&mut transcript, AGG_PARAMS, &fri_masks)
+            .map_err(map_agg_error)?;
     let trace_materials = vec![aggregate::AggregateTraceGroupMaterialV1 {
         base_lde,
         aux_lde,
         base_tree,
         aux_tree,
     }];
-    let deep_point =
-        aggregate::derive_deep_point_v1(&mut transcript, AGGREGATE_PARAMETERS_V1, &shared_layout)
-            .map_err(map_aggregate_error_v1)?;
+    let deep_point = aggregate::derive_deep_point_v1(&mut transcript, AGG_PARAMS, &shared_layout)
+        .map_err(map_agg_error)?;
     let deep = aggregate::build_materialized_deep_proof_v1(
         &trace_materials,
         &compositions,
-        AGGREGATE_PARAMETERS_V1,
+        AGG_PARAMS,
         &shared_layout,
         deep_point,
     )
-    .map_err(map_aggregate_error_v1)?;
-    aggregate::absorb_deep_openings_v1(
-        &mut transcript,
-        &deep,
-        AGGREGATE_PARAMETERS_V1,
-        &shared_layout,
-    )
-    .map_err(map_aggregate_error_v1)?;
+    .map_err(map_agg_error)?;
+    aggregate::absorb_deep_openings_v1(&mut transcript, &deep, AGG_PARAMS, &shared_layout)
+        .map_err(map_agg_error)?;
     let (deep_trace_groups, deep_compositions) =
         canonical_deep_values_v1(&deep, &aggregate_layout)?;
     let mixes = derive_fri_mixes_v1(&mut transcript, &aggregate_layout)?;
@@ -6368,72 +5844,32 @@ pub(crate) fn prove_zk_x509_io_segmented_stark_v1_with_rng<R: TryRngCore>(
             &deep_trace_groups[0],
             &deep_compositions[lane],
         )?;
-        aggregate::add_fri_mask_oracle_v1(&mut base, &fri_masks[lane])
-            .map_err(map_aggregate_error_v1)?;
+        aggregate::add_fri_mask_oracle_v1(&mut base, &fri_masks[lane]).map_err(map_agg_error)?;
         fri_lanes.push(build_fri_lane_v1(lane, layout, base, &mut transcript)?);
     }
     let grinding_state = transcript.state();
-    let grinding_nonce = grind_nonce_v1(&grinding_state, ZK_X509_GRINDING_BITS_V1)
-        .map_err(map_transparent_error_v1)?;
-    absorb_grinding_nonce_v1(&mut transcript, grinding_nonce)?;
-
-    let queries = query_indices_v1(&transcript, &aggregate_layout)?
-        .into_iter()
-        .map(|index| {
-            aggregate::build_query_v1(
-                AGGREGATE_PARAMETERS_V1,
-                &shared_layout,
-                index,
-                &trace_materials,
-                &compositions,
-                &fri_masks,
-                &fri_lanes,
-            )
-            .map_err(map_aggregate_error_v1)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let (trace_frontiers, composition_frontiers, fri_mask_frontiers, fri_round_frontiers) =
-        aggregate::build_all_frontiers_v1(
-            AGGREGATE_PARAMETERS_V1,
-            &shared_layout,
-            &queries,
-            &trace_materials,
-            &composition_trees,
-            &fri_masks,
-            &fri_lanes,
-        )
-        .map_err(map_aggregate_error_v1)?;
-    for (group, (base_frontier, aux_frontier)) in trace_group_proofs.iter_mut().zip(trace_frontiers)
-    {
-        group.base_frontier = base_frontier;
-        group.aux_frontier = aux_frontier;
-    }
-    let proof = ZkX509SegmentedStarkProofV1 {
-        aggregate: aggregate::AggregateStarkProofV1 {
-            version: ZK_X509_PROOF_VERSION_V1,
-            trace_groups: trace_group_proofs,
-            composition_roots,
-            composition_frontiers,
-            fri_mask_roots,
-            fri_mask_frontiers,
-            fri_lanes: fri_lanes
-                .into_iter()
-                .zip(fri_round_frontiers)
-                .map(|(lane, round_frontiers)| FriLaneProofV1 {
-                    roots: lane.roots,
-                    terminal_values: lane
-                        .terminal_values
-                        .into_iter()
-                        .map(|value| value.coefficients().map(F::value))
-                        .collect(),
-                    round_frontiers,
-                })
-                .collect(),
-            queries,
-            grinding_nonce,
-        },
-        deep,
-    };
+    let grinding_nonce =
+        grind_nonce_v1(&grinding_state, ZK_X509_GRINDING_BITS_V1).map_err(map_stark_error)?;
+    aggregate::absorb_grinding_nonce_v1(&mut transcript, GRINDING_NONCE_LABEL_V1, grinding_nonce)
+        .map_err(map_agg_error)?;
+    let query_indices = query_indices_v1(&transcript, &aggregate_layout)?;
+    let aggregate = aggregate::assemble_materialized_proof_v1(
+        ZK_X509_PROOF_VERSION_V1,
+        AGG_PARAMS,
+        &shared_layout,
+        &query_indices,
+        trace_group_proofs,
+        &trace_materials,
+        &compositions,
+        &composition_trees,
+        composition_roots,
+        &fri_masks,
+        fri_mask_roots,
+        fri_lanes,
+        grinding_nonce,
+    )
+    .map_err(map_agg_error)?;
+    let proof = ZkX509SegmentedStarkProofV1 { aggregate, deep };
     let encoded = encode_zk_x509_segmented_stark_proof_v1(&proof, &aggregate_layout)?;
     verify_zk_x509_io_segmented_stark_v1(statement, &encoded)?;
     Ok(encoded)
@@ -6441,9 +5877,8 @@ pub(crate) fn prove_zk_x509_io_segmented_stark_v1_with_rng<R: TryRngCore>(
 
 /// Prove the registered projection AIR with injected masking entropy.
 ///
-/// This bounded proof constrains the projection trace itself. Its SHA and DER
-/// byte channels remain deliberately outside this proof until the aggregate
-/// cross-segment I/O registration is complete.
+/// This bounded proof constrains the projection trace itself. Its SHA and DER byte channels remain
+/// deliberately outside this proof until the aggregate cross-segment I/O registration is complete.
 #[cfg(test)]
 pub(crate) fn prove_zk_x509_projection_segmented_stark_v1_with_rng<R: TryRngCore>(
     statement: &IrohaZkX509StarkP256StatementV1,
@@ -6454,7 +5889,7 @@ pub(crate) fn prove_zk_x509_projection_segmented_stark_v1_with_rng<R: TryRngCore
     let (layout, trace, base_columns, fixed_columns) =
         build_projection_base_material_v1(statement, witness)?;
     let layouts = [layout];
-    let aggregate_layout = AggregateProofLayoutV1::for_segments(&layouts)?;
+    let aggregate_layout = ProofLayout::for_segments(&layouts)?;
     let shared_layout = aggregate_layout.as_shared()?;
     let base_lde = masked_lde_columns_v1(&base_columns, layout, rng)?;
     let base_tree = row_tree_v1(
@@ -6476,9 +5911,8 @@ pub(crate) fn prove_zk_x509_projection_segmented_stark_v1_with_rng<R: TryRngCore
         base_frontier: Vec::new(),
         aux_frontier: Vec::new(),
     }];
-    aggregate::absorb_base_roots_v1(&mut transcript, AGGREGATE_DOMAINS_V1, &trace_group_proofs)
-        .map_err(map_aggregate_error_v1)?;
-
+    aggregate::absorb_base_roots_v1(&mut transcript, AGG_DOMAINS, &trace_group_proofs)
+        .map_err(map_agg_error)?;
     let projection_challenges = derive_projection_challenges_v1(&mut transcript)?;
     let material = build_projection_trace_material_v1(
         layout,
@@ -6497,9 +5931,8 @@ pub(crate) fn prove_zk_x509_projection_segmented_stark_v1_with_rng<R: TryRngCore
         layout.lde_size(),
     )?;
     trace_group_proofs[0].aux_root = aux_tree.root();
-    aggregate::absorb_aux_roots_v1(&mut transcript, AGGREGATE_DOMAINS_V1, &trace_group_proofs)
-        .map_err(map_aggregate_error_v1)?;
-
+    aggregate::absorb_aux_roots_v1(&mut transcript, AGG_DOMAINS, &trace_group_proofs)
+        .map_err(map_agg_error)?;
     let alphas = derive_constraint_alphas_v1(&mut transcript, &aggregate_layout)?;
     let fixed_lde = fixed_lde_columns_v1(&material.fixed_columns, layout)?;
     let compositions = projection_composition_lanes_v1(
@@ -6510,54 +5943,36 @@ pub(crate) fn prove_zk_x509_projection_segmented_stark_v1_with_rng<R: TryRngCore
         projection_challenges,
         &alphas[0],
     )?;
-    let mut composition_trees = Vec::with_capacity(SECURITY_LANES);
-    let mut composition_roots = Vec::with_capacity(SECURITY_LANES);
-    for lane in 0..SECURITY_LANES {
-        let tree = composition_tree_v1(lane, &compositions[lane])?;
-        composition_roots.push(tree.root());
-        composition_trees.push(tree);
-    }
-    aggregate::absorb_composition_roots_v1(
+    let (composition_trees, composition_roots) = aggregate::commit_composition_lanes_v1(
         &mut transcript,
-        AGGREGATE_PARAMETERS_V1,
-        AGGREGATE_DOMAINS_V1,
-        &composition_roots,
+        AGG_PARAMS,
+        AGG_DOMAINS,
+        &compositions,
     )
-    .map_err(map_aggregate_error_v1)?;
-    let fri_masks =
-        aggregate::build_fri_mask_oracles_v1(AGGREGATE_PARAMETERS_V1, &shared_layout, rng)
-            .map_err(map_aggregate_error_v1)?;
-    let fri_mask_roots = fri_masks
-        .iter()
-        .map(|mask| mask.tree.root())
-        .collect::<Vec<_>>();
-    aggregate::absorb_fri_mask_roots_v1(&mut transcript, AGGREGATE_PARAMETERS_V1, &fri_mask_roots)
-        .map_err(map_aggregate_error_v1)?;
-
+    .map_err(map_agg_error)?;
+    let fri_masks = aggregate::build_fri_mask_oracles_v1(AGG_PARAMS, &shared_layout, rng)
+        .map_err(map_agg_error)?;
+    let fri_mask_roots =
+        aggregate::absorb_fri_mask_oracles_v1(&mut transcript, AGG_PARAMS, &fri_masks)
+            .map_err(map_agg_error)?;
     let trace_materials = vec![aggregate::AggregateTraceGroupMaterialV1 {
         base_lde,
         aux_lde,
         base_tree,
         aux_tree,
     }];
-    let deep_point =
-        aggregate::derive_deep_point_v1(&mut transcript, AGGREGATE_PARAMETERS_V1, &shared_layout)
-            .map_err(map_aggregate_error_v1)?;
+    let deep_point = aggregate::derive_deep_point_v1(&mut transcript, AGG_PARAMS, &shared_layout)
+        .map_err(map_agg_error)?;
     let deep = aggregate::build_materialized_deep_proof_v1(
         &trace_materials,
         &compositions,
-        AGGREGATE_PARAMETERS_V1,
+        AGG_PARAMS,
         &shared_layout,
         deep_point,
     )
-    .map_err(map_aggregate_error_v1)?;
-    aggregate::absorb_deep_openings_v1(
-        &mut transcript,
-        &deep,
-        AGGREGATE_PARAMETERS_V1,
-        &shared_layout,
-    )
-    .map_err(map_aggregate_error_v1)?;
+    .map_err(map_agg_error)?;
+    aggregate::absorb_deep_openings_v1(&mut transcript, &deep, AGG_PARAMS, &shared_layout)
+        .map_err(map_agg_error)?;
     let (deep_trace_groups, deep_compositions) =
         canonical_deep_values_v1(&deep, &aggregate_layout)?;
     let mixes = derive_fri_mixes_v1(&mut transcript, &aggregate_layout)?;
@@ -6573,77 +5988,36 @@ pub(crate) fn prove_zk_x509_projection_segmented_stark_v1_with_rng<R: TryRngCore
             &deep_trace_groups[0],
             &deep_compositions[lane],
         )?;
-        aggregate::add_fri_mask_oracle_v1(&mut base, &fri_masks[lane])
-            .map_err(map_aggregate_error_v1)?;
+        aggregate::add_fri_mask_oracle_v1(&mut base, &fri_masks[lane]).map_err(map_agg_error)?;
         fri_lanes.push(build_fri_lane_v1(lane, layout, base, &mut transcript)?);
     }
     let grinding_state = transcript.state();
-    let grinding_nonce = grind_nonce_v1(&grinding_state, ZK_X509_GRINDING_BITS_V1)
-        .map_err(map_transparent_error_v1)?;
-    absorb_grinding_nonce_v1(&mut transcript, grinding_nonce)?;
-
-    let queries = query_indices_v1(&transcript, &aggregate_layout)?
-        .into_iter()
-        .map(|index| {
-            aggregate::build_query_v1(
-                AGGREGATE_PARAMETERS_V1,
-                &shared_layout,
-                index,
-                &trace_materials,
-                &compositions,
-                &fri_masks,
-                &fri_lanes,
-            )
-            .map_err(map_aggregate_error_v1)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let (trace_frontiers, composition_frontiers, fri_mask_frontiers, fri_round_frontiers) =
-        aggregate::build_all_frontiers_v1(
-            AGGREGATE_PARAMETERS_V1,
-            &shared_layout,
-            &queries,
-            &trace_materials,
-            &composition_trees,
-            &fri_masks,
-            &fri_lanes,
-        )
-        .map_err(map_aggregate_error_v1)?;
-    for (group, (base_frontier, aux_frontier)) in trace_group_proofs.iter_mut().zip(trace_frontiers)
-    {
-        group.base_frontier = base_frontier;
-        group.aux_frontier = aux_frontier;
-    }
-    let proof = ZkX509SegmentedStarkProofV1 {
-        aggregate: aggregate::AggregateStarkProofV1 {
-            version: ZK_X509_PROOF_VERSION_V1,
-            trace_groups: trace_group_proofs,
-            composition_roots,
-            composition_frontiers,
-            fri_mask_roots,
-            fri_mask_frontiers,
-            fri_lanes: fri_lanes
-                .into_iter()
-                .zip(fri_round_frontiers)
-                .map(|(lane, round_frontiers)| FriLaneProofV1 {
-                    roots: lane.roots,
-                    terminal_values: lane
-                        .terminal_values
-                        .into_iter()
-                        .map(|value| value.coefficients().map(F::value))
-                        .collect(),
-                    round_frontiers,
-                })
-                .collect(),
-            queries,
-            grinding_nonce,
-        },
-        deep,
-    };
+    let grinding_nonce =
+        grind_nonce_v1(&grinding_state, ZK_X509_GRINDING_BITS_V1).map_err(map_stark_error)?;
+    aggregate::absorb_grinding_nonce_v1(&mut transcript, GRINDING_NONCE_LABEL_V1, grinding_nonce)
+        .map_err(map_agg_error)?;
+    let query_indices = query_indices_v1(&transcript, &aggregate_layout)?;
+    let aggregate = aggregate::assemble_materialized_proof_v1(
+        ZK_X509_PROOF_VERSION_V1,
+        AGG_PARAMS,
+        &shared_layout,
+        &query_indices,
+        trace_group_proofs,
+        &trace_materials,
+        &compositions,
+        &composition_trees,
+        composition_roots,
+        &fri_masks,
+        fri_mask_roots,
+        fri_lanes,
+        grinding_nonce,
+    )
+    .map_err(map_agg_error)?;
+    let proof = ZkX509SegmentedStarkProofV1 { aggregate, deep };
     let encoded = encode_zk_x509_segmented_stark_proof_v1(&proof, &aggregate_layout)?;
     verify_zk_x509_projection_segmented_stark_v1(statement, &encoded)?;
     Ok(encoded)
 }
-
 #[cfg(test)]
 #[allow(clippy::too_many_lines)]
 fn build_zk_x509_der_segmented_stark_proof_v1_with_rng<R: TryRngCore>(
@@ -6651,16 +6025,13 @@ fn build_zk_x509_der_segmented_stark_proof_v1_with_rng<R: TryRngCore>(
     documents: &[&[u8]],
     rng: &mut R,
 ) -> Result<Vec<u8>, ZkX509StarkErrorV1> {
-    shape
-        .validate()
-        .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
-    let base =
-        build_zk_x509_der_stark_base_v1(documents).map_err(|_| ZkX509StarkErrorV1::DerWitness)?;
-    let schedule = compile_zk_x509_der_stark_fixed_schedule_v1(shape.clone())
-        .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
+    shape.validate().map_err(|_| InvalidStatement)?;
+    let base = build_zk_x509_der_stark_base_v1(documents).map_err(|_| DerWitness)?;
+    let schedule =
+        compile_zk_x509_der_stark_fixed_schedule_v1(shape.clone()).map_err(|_| InvalidStatement)?;
     let layout = SegmentLayoutV1::for_der(schedule.active_rows())?;
     layout.validate()?;
-    let aggregate_layout = AggregateProofLayoutV1::for_segments(&[layout])?;
+    let aggregate_layout = ProofLayout::for_segments(&[layout])?;
     let shared_layout = aggregate_layout.as_shared()?;
     let public_digest = der_public_digest_v1(shape)?;
     let mut transcript = new_transcript_v1(&public_digest)?;
@@ -6669,65 +6040,60 @@ fn build_zk_x509_der_segmented_stark_proof_v1_with_rng<R: TryRngCore>(
         b"iroha:privacy:zk-x509:der-aggregate-layout:v1",
         &aggregate_layout,
     )?;
-
     let (base_commitment, base_polynomials) = aggregate::commit_masked_trace_polynomial_columns_v1(
         BASE_LEAF_DOMAIN,
         BASE_NODE_DOMAIN,
         0,
         layout.trace_log2,
         layout.lde_log2,
-        ZK_X509_DER_STARK_BASE_WIDTH_V1,
+        DER_BASE_WIDTH,
         MASK_DEGREE,
         &[],
         rng,
         |column| {
             build_zk_x509_der_stark_native_base_column_v1(&base, column)
-                .map_err(|_| AggregateStarkErrorV1::InternalInvariant)
+                .map_err(|_| AggregateError::InternalInvariant)
         },
     )
-    .map_err(map_aggregate_error_v1)?;
+    .map_err(map_agg_error)?;
     let mut trace_group_proofs = vec![TraceGroupProofV1 {
         base_root: base_commitment.commitment.root,
         aux_root: [0; 32],
         base_frontier: Vec::new(),
         aux_frontier: Vec::new(),
     }];
-    aggregate::absorb_base_roots_v1(&mut transcript, AGGREGATE_DOMAINS_V1, &trace_group_proofs)
-        .map_err(map_aggregate_error_v1)?;
-
+    aggregate::absorb_base_roots_v1(&mut transcript, AGG_DOMAINS, &trace_group_proofs)
+        .map_err(map_agg_error)?;
     let challenges = derive_der_challenges_v1(&mut transcript)?;
     let public = derive_zk_x509_der_stark_public_terminals_v1(shape, challenges)
-        .map_err(|_| ZkX509StarkErrorV1::TranscriptMismatch)?;
-    let trace = build_zk_x509_der_stark_trace_v1(base, challenges)
-        .map_err(|_| ZkX509StarkErrorV1::DerWitness)?;
-    let claims =
-        zk_x509_der_stark_terminal_claims_v1(&trace).map_err(|_| ZkX509StarkErrorV1::DerWitness)?;
+        .map_err(|_| TranscriptMismatch)?;
+    let trace = build_zk_x509_der_stark_trace_v1(base, challenges).map_err(|_| DerWitness)?;
+    let claims = zk_x509_der_stark_terminal_claims_v1(&trace).map_err(|_| DerWitness)?;
     let (aux_commitment, aux_polynomials) = aggregate::commit_masked_trace_polynomial_columns_v1(
         AUX_LEAF_DOMAIN,
         AUX_NODE_DOMAIN,
         0,
         layout.trace_log2,
         layout.lde_log2,
-        ZK_X509_DER_STARK_AUX_WIDTH_V1,
+        DER_AUX_WIDTH,
         MASK_DEGREE,
         &[],
         rng,
         |column| {
             build_zk_x509_der_stark_native_aux_column_v1(&trace, column)
-                .map_err(|_| AggregateStarkErrorV1::InternalInvariant)
+                .map_err(|_| AggregateError::InternalInvariant)
         },
     )
-    .map_err(map_aggregate_error_v1)?;
+    .map_err(map_agg_error)?;
     // The retained masked polynomials are the sole post-commitment source.
     // Release the native 76+196-column trace before allocating the larger
     // degree-seven quotient coset.
     drop(trace);
     trace_group_proofs[0].aux_root = aux_commitment.commitment.root;
-    aggregate::absorb_aux_roots_v1(&mut transcript, AGGREGATE_DOMAINS_V1, &trace_group_proofs)
-        .map_err(map_aggregate_error_v1)?;
+    aggregate::absorb_aux_roots_v1(&mut transcript, AGG_DOMAINS, &trace_group_proofs)
+        .map_err(map_agg_error)?;
     absorb_der_terminal_claims_v1(&mut transcript, claims)?;
     let alphas = derive_constraint_alphas_v1(&mut transcript, &aggregate_layout)?;
-
     let composition_material = der_composition_material_from_polynomials_v1(
         layout,
         &schedule,
@@ -6739,52 +6105,41 @@ fn build_zk_x509_der_segmented_stark_proof_v1_with_rng<R: TryRngCore>(
         &alphas[0],
     )?;
     let compositions = &composition_material.evaluations;
-
     let mut composition_roots = Vec::new();
     composition_roots
         .try_reserve_exact(SECURITY_LANES)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     for (lane, composition) in compositions.iter().enumerate() {
         composition_roots.push(
-            aggregate::streaming_composition_commitment_v1(
-                AGGREGATE_DOMAINS_V1,
-                lane,
-                composition,
-                &[],
-            )
-            .map_err(map_aggregate_error_v1)?
-            .root,
+            aggregate::streaming_composition_commitment_v1(AGG_DOMAINS, lane, composition, &[])
+                .map_err(map_agg_error)?
+                .root,
         );
     }
     aggregate::absorb_composition_roots_v1(
         &mut transcript,
-        AGGREGATE_PARAMETERS_V1,
-        AGGREGATE_DOMAINS_V1,
+        AGG_PARAMS,
+        AGG_DOMAINS,
         &composition_roots,
     )
-    .map_err(map_aggregate_error_v1)?;
-    let fri_masks =
-        aggregate::build_fri_mask_oracles_v1(AGGREGATE_PARAMETERS_V1, &shared_layout, rng)
-            .map_err(map_aggregate_error_v1)?;
-    let fri_mask_roots = fri_masks
-        .iter()
-        .map(|mask| mask.tree.root())
-        .collect::<Vec<_>>();
-    aggregate::absorb_fri_mask_roots_v1(&mut transcript, AGGREGATE_PARAMETERS_V1, &fri_mask_roots)
-        .map_err(map_aggregate_error_v1)?;
-    let deep_point =
-        aggregate::derive_deep_point_v1(&mut transcript, AGGREGATE_PARAMETERS_V1, &shared_layout)
-            .map_err(map_aggregate_error_v1)?;
+    .map_err(map_agg_error)?;
+    let fri_masks = aggregate::build_fri_mask_oracles_v1(AGG_PARAMS, &shared_layout, rng)
+        .map_err(map_agg_error)?;
+    let fri_mask_roots =
+        aggregate::absorb_fri_mask_oracles_v1(&mut transcript, AGG_PARAMS, &fri_masks)
+            .map_err(map_agg_error)?;
+    let deep_point = aggregate::derive_deep_point_v1(&mut transcript, AGG_PARAMS, &shared_layout)
+        .map_err(map_agg_error)?;
     let (base_current, base_next) = aggregate::evaluate_masked_trace_polynomial_columns_at_deep_v1(
         &base_polynomials,
         deep_point,
     )
-    .map_err(map_aggregate_error_v1)?;
+    .map_err(map_agg_error)?;
     let (aux_current, aux_next) = aggregate::evaluate_masked_trace_polynomial_columns_at_deep_v1(
         &aux_polynomials,
         deep_point,
     )
-    .map_err(map_aggregate_error_v1)?;
+    .map_err(map_agg_error)?;
     let deep_composition_values = evaluate_retained_composition_coefficients_at_deep_v1(
         &composition_material.coefficient_chunks,
         deep_point,
@@ -6801,13 +6156,8 @@ fn build_zk_x509_der_segmented_stark_proof_v1_with_rng<R: TryRngCore>(
             .map(fp4_values_to_wire_v1)
             .collect(),
     };
-    aggregate::absorb_deep_openings_v1(
-        &mut transcript,
-        &deep,
-        AGGREGATE_PARAMETERS_V1,
-        &shared_layout,
-    )
-    .map_err(map_aggregate_error_v1)?;
+    aggregate::absorb_deep_openings_v1(&mut transcript, &deep, AGG_PARAMS, &shared_layout)
+        .map_err(map_agg_error)?;
     let (deep_trace_groups, deep_compositions) =
         canonical_deep_values_v1(&deep, &aggregate_layout)?;
     let mixes = derive_fri_mixes_v1(&mut transcript, &aggregate_layout)?;
@@ -6822,28 +6172,24 @@ fn build_zk_x509_der_segmented_stark_proof_v1_with_rng<R: TryRngCore>(
         &deep_compositions,
     )?;
     for (base, mask) in fri_bases.iter_mut().zip(&fri_masks) {
-        aggregate::add_fri_mask_oracle_v1(base, mask).map_err(map_aggregate_error_v1)?;
+        aggregate::add_fri_mask_oracle_v1(base, mask).map_err(map_agg_error)?;
     }
     let mut fri_materials = Vec::new();
     fri_materials
         .try_reserve_exact(SECURITY_LANES)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     for lane in 0..SECURITY_LANES {
-        let base_values = core::mem::take(
-            fri_bases
-                .get_mut(lane)
-                .ok_or(ZkX509StarkErrorV1::InternalInvariant)?,
-        );
+        let base_values = core::mem::take(fri_bases.get_mut(lane).ok_or(InternalInvariant)?);
         fri_materials.push(
             aggregate::build_streaming_fri_lane_v1(
-                AGGREGATE_PARAMETERS_V1,
-                AGGREGATE_DOMAINS_V1,
+                AGG_PARAMS,
+                AGG_DOMAINS,
                 &shared_layout,
                 lane,
                 base_values,
                 &mut transcript,
             )
-            .map_err(map_aggregate_error_v1)?,
+            .map_err(map_agg_error)?,
         );
     }
     fri_bases = der_fri_bases_from_polynomials_v1(
@@ -6857,29 +6203,29 @@ fn build_zk_x509_der_segmented_stark_proof_v1_with_rng<R: TryRngCore>(
         &deep_compositions,
     )?;
     for (base, mask) in fri_bases.iter_mut().zip(&fri_masks) {
-        aggregate::add_fri_mask_oracle_v1(base, mask).map_err(map_aggregate_error_v1)?;
+        aggregate::add_fri_mask_oracle_v1(base, mask).map_err(map_agg_error)?;
     }
-
     let grinding_state = transcript.state();
-    let grinding_nonce = grind_nonce_v1(&grinding_state, ZK_X509_GRINDING_BITS_V1)
-        .map_err(map_transparent_error_v1)?;
-    absorb_grinding_nonce_v1(&mut transcript, grinding_nonce)?;
+    let grinding_nonce =
+        grind_nonce_v1(&grinding_state, ZK_X509_GRINDING_BITS_V1).map_err(map_stark_error)?;
+    aggregate::absorb_grinding_nonce_v1(&mut transcript, GRINDING_NONCE_LABEL_V1, grinding_nonce)
+        .map_err(map_agg_error)?;
     let query_indices = query_indices_v1(&transcript, &aggregate_layout)?;
     let query_skeleton = query_indices
         .iter()
         .map(|index| {
             Ok(aggregate::AggregateQueryProofV1 {
-                index: u32::try_from(*index).map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?,
+                index: u32::try_from(*index).map_err(|_| InternalInvariant)?,
                 trace_groups: Vec::new(),
                 composition_values: Vec::new(),
                 fri_mask_values: Vec::new(),
                 fri_lanes: Vec::new(),
             })
         })
-        .collect::<Result<Vec<_>, ZkX509StarkErrorV1>>()?;
+        .collect::<Result<Vec<_>, StarkError>>()?;
     let trace_opening_indices =
         aggregate::trace_group_opening_indices_v1(&query_skeleton, &shared_layout, 0)
-            .map_err(map_aggregate_error_v1)?;
+            .map_err(map_agg_error)?;
     let base_openings = aggregate::replay_masked_trace_polynomial_columns_v1(
         BASE_LEAF_DOMAIN,
         BASE_NODE_DOMAIN,
@@ -6887,7 +6233,7 @@ fn build_zk_x509_der_segmented_stark_proof_v1_with_rng<R: TryRngCore>(
         &base_polynomials,
         &trace_opening_indices,
     )
-    .map_err(map_aggregate_error_v1)?;
+    .map_err(map_agg_error)?;
     let aux_openings = aggregate::replay_masked_trace_polynomial_columns_v1(
         AUX_LEAF_DOMAIN,
         AUX_NODE_DOMAIN,
@@ -6895,34 +6241,33 @@ fn build_zk_x509_der_segmented_stark_proof_v1_with_rng<R: TryRngCore>(
         &aux_polynomials,
         &trace_opening_indices,
     )
-    .map_err(map_aggregate_error_v1)?;
+    .map_err(map_agg_error)?;
     if base_openings.commitment.root != trace_group_proofs[0].base_root
         || aux_openings.commitment.root != trace_group_proofs[0].aux_root
     {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
     trace_group_proofs[0].base_frontier = base_openings.commitment.frontier;
     trace_group_proofs[0].aux_frontier = aux_openings.commitment.frontier;
     drop(base_polynomials);
     drop(aux_polynomials);
-
     let composition_opening_indices =
         aggregate::composition_opening_indices_v1(&query_skeleton, &shared_layout)
-            .map_err(map_aggregate_error_v1)?;
+            .map_err(map_agg_error)?;
     let mut composition_frontiers = Vec::new();
     composition_frontiers
         .try_reserve_exact(SECURITY_LANES)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     for (lane, composition) in compositions.iter().enumerate() {
         let commitment = aggregate::streaming_composition_commitment_v1(
-            AGGREGATE_DOMAINS_V1,
+            AGG_DOMAINS,
             lane,
             composition,
             &composition_opening_indices,
         )
-        .map_err(map_aggregate_error_v1)?;
+        .map_err(map_agg_error)?;
         if commitment.root != composition_roots[lane] {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
+            return Err(InternalInvariant);
         }
         composition_frontiers.push(commitment.frontier);
     }
@@ -6934,70 +6279,68 @@ fn build_zk_x509_der_segmented_stark_proof_v1_with_rng<R: TryRngCore>(
                 aggregate_layout.common_lde_size(),
                 &composition_opening_indices,
             )
-            .map_err(map_aggregate_error_v1)
+            .map_err(map_agg_error)
         })
         .collect::<Result<Vec<_>, _>>()?;
-
     let mut fri_openings = Vec::new();
     fri_openings
         .try_reserve_exact(SECURITY_LANES)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     for (lane, (base_values, material)) in fri_bases.into_iter().zip(&fri_materials).enumerate() {
         fri_openings.push(
             aggregate::open_streaming_fri_lane_v1(
-                AGGREGATE_PARAMETERS_V1,
-                AGGREGATE_DOMAINS_V1,
+                AGG_PARAMS,
+                AGG_DOMAINS,
                 &shared_layout,
                 lane,
                 base_values,
                 material,
                 &query_indices,
             )
-            .map_err(map_aggregate_error_v1)?,
+            .map_err(map_agg_error)?,
         );
     }
-
     let mut queries = Vec::new();
     queries
         .try_reserve_exact(query_indices.len())
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     let next_stride = aggregate_layout
         .trace_groups
         .first()
-        .ok_or(ZkX509StarkErrorV1::InternalInvariant)?
+        .ok_or(InternalInvariant)?
         .next_stride(aggregate_layout.common_lde_log2)?;
     for (query_position, index) in query_indices.iter().copied().enumerate() {
         let next = (index + next_stride) % aggregate_layout.common_lde_size();
         let base_current = base_openings
             .opened_rows
             .get(&index)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?
+            .ok_or(InternalInvariant)?
             .iter()
             .map(|value| value.0)
             .collect();
         let base_next = base_openings
             .opened_rows
             .get(&next)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?
+            .ok_or(InternalInvariant)?
             .iter()
             .map(|value| value.0)
             .collect();
         let aux_current = aux_openings
             .opened_rows
             .get(&index)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?
+            .ok_or(InternalInvariant)?
             .iter()
             .map(|value| value.0)
             .collect();
         let aux_next = aux_openings
             .opened_rows
             .get(&next)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?
+            .ok_or(InternalInvariant)?
             .iter()
             .map(|value| value.0)
             .collect();
         queries.push(aggregate::AggregateQueryProofV1 {
-            index: u32::try_from(index).map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?,
+            index: u32::try_from(index).map_err(|_| InternalInvariant)?,
             trace_groups: vec![aggregate::AggregateTraceGroupQueryV1 {
                 base_current,
                 base_next,
@@ -7022,12 +6365,11 @@ fn build_zk_x509_der_segmented_stark_proof_v1_with_rng<R: TryRngCore>(
                     lane.queries
                         .get(query_position)
                         .cloned()
-                        .ok_or(ZkX509StarkErrorV1::InternalInvariant)
+                        .ok_or(InternalInvariant)
                 })
                 .collect::<Result<Vec<_>, _>>()?,
         });
     }
-
     let fri_lanes = fri_materials
         .into_iter()
         .zip(fri_openings)
@@ -7059,10 +6401,9 @@ fn build_zk_x509_der_segmented_stark_proof_v1_with_rng<R: TryRngCore>(
         encode_zk_x509_segmented_stark_proof_v1(&aggregate_proof, &aggregate_layout)?;
     encode_der_segmented_proof_envelope_v1(claims, &aggregate_bytes)
 }
-
 #[cfg(test)]
 struct IoOpenedRowEvaluatorV1<'a> {
-    aggregate_layout: &'a AggregateProofLayoutV1,
+    aggregate_layout: &'a ProofLayout,
     layout: SegmentLayoutV1,
     logical_active_rows: usize,
     fixed_lde: &'a [Vec<F>],
@@ -7071,12 +6412,11 @@ struct IoOpenedRowEvaluatorV1<'a> {
     mixes: &'a [FriMixV1],
     lde_root: F,
 }
-
 #[cfg(test)]
 struct DerOpenedRowEvaluatorV1<'a> {
-    aggregate_layout: &'a AggregateProofLayoutV1,
+    aggregate_layout: &'a ProofLayout,
     layout: SegmentLayoutV1,
-    fixed_openings: &'a BTreeMap<usize, [F; ZK_X509_DER_STARK_FIXED_WIDTH_V1]>,
+    fixed_openings: &'a BTreeMap<usize, [F; DER_FIXED_WIDTH]>,
     challenges: ZkX509DerStarkChallengesV1,
     public: ZkX509DerStarkPublicTerminalsV1,
     claims: ZkX509DerStarkTerminalClaimsV1,
@@ -7084,7 +6424,6 @@ struct DerOpenedRowEvaluatorV1<'a> {
     mixes: &'a [FriMixV1],
     lde_root: F,
 }
-
 #[derive(Clone, Copy)]
 struct RegisteredOpenedRowsV1<'a> {
     base_current: &'a [F],
@@ -7092,140 +6431,263 @@ struct RegisteredOpenedRowsV1<'a> {
     aux_current: &'a [F],
     aux_next: &'a [F],
 }
-
+fn canonical_opened_rows_v1(
+    registration: SegmentLayout,
+    opening: &RegisteredOpenedRowsV1<'_>,
+) -> bool {
+    opening.base_current.len() == registration.segment.base_width
+        && opening.base_next.len() == registration.segment.base_width
+        && opening.aux_current.len() == registration.segment.aux_width
+        && opening.aux_next.len() == registration.segment.aux_width
+        && opening
+            .base_current
+            .iter()
+            .chain(opening.base_next)
+            .chain(opening.aux_current)
+            .chain(opening.aux_next)
+            .all(|value| F::canonical(value.0).is_some())
+}
+fn checked_lde_size_v1(log2: u8) -> StarkIndex {
+    1_usize.checked_shl(u32::from(log2)).ok_or(ProfileMismatch)
+}
+fn validate_opened_query_v1(
+    common_lde_log2: u8,
+    registration: SegmentLayout,
+    query_index: usize,
+    next_query_index: usize,
+    expected_next_query_index: usize,
+    x: F,
+    opening: &RegisteredOpenedRowsV1<'_>,
+) -> StarkUnit {
+    let common_lde_size = checked_lde_size_v1(common_lde_log2)?;
+    if query_index >= common_lde_size
+        || next_query_index >= common_lde_size
+        || next_query_index != expected_next_query_index
+        || F::canonical(x.0).is_none()
+        || !canonical_opened_rows_v1(registration, opening)
+    {
+        return Err(ProfileMismatch);
+    }
+    let root = primitive_root(common_lde_log2).map_err(map_stark_error)?;
+    if x != F(GENERATOR).mul(root.pow(query_index as u128)) {
+        return Err(ProfileMismatch);
+    }
+    Ok(())
+}
+fn missing_vector_fixed_openings_v1(
+    cache: &BTreeMap<usize, Vec<F>>,
+    indices: [usize; 2],
+) -> Result<Vec<usize>, StarkError> {
+    let mut missing = indices
+        .into_iter()
+        .filter(|index| !cache.contains_key(index))
+        .collect::<Vec<_>>();
+    missing.sort_unstable();
+    missing.dedup();
+    if !missing.is_empty()
+        && cache
+            .len()
+            .checked_add(missing.len())
+            .filter(|count| *count <= VERIFIER_GENERATED_FIXED_MAX_SAMPLED_OPENINGS_V1)
+            .is_none()
+    {
+        return Err(ProfileMismatch);
+    }
+    Ok(missing)
+}
+fn install_vector_fixed_openings_v1(
+    cache: &mut BTreeMap<usize, Vec<F>>,
+    sampled: BTreeMap<usize, Vec<F>>,
+) -> StarkUnit {
+    if sampled.keys().any(|index| cache.contains_key(index)) {
+        return Err(InternalInvariant);
+    }
+    cache.extend(sampled);
+    Ok(())
+}
+fn cached_vector_fixed_rows_v1(
+    cache: &BTreeMap<usize, Vec<F>>,
+    indices: [usize; 2],
+    fixed_width: usize,
+) -> Result<(&[F], &[F]), StarkError> {
+    let current = cache.get(&indices[0]).ok_or(InternalInvariant)?;
+    let next = cache.get(&indices[1]).ok_or(InternalInvariant)?;
+    if current.len() != fixed_width
+        || next.len() != fixed_width
+        || current
+            .iter()
+            .chain(next)
+            .any(|value| F::canonical(value.0).is_none())
+    {
+        return Err(InternalInvariant);
+    }
+    Ok((current, next))
+}
 fn registered_opened_rows_v1<'a>(
-    aggregate_layout: &AggregateProofLayoutV1,
-    registration: RegisteredSegmentLayoutV1,
+    aggregate_layout: &ProofLayout,
+    registration: SegmentLayout,
     trace_groups: &'a [aggregate::AggregateOpenedTraceGroupV1],
-) -> Result<RegisteredOpenedRowsV1<'a>, AggregateStarkErrorV1> {
+) -> Result<RegisteredOpenedRowsV1<'a>, AggregateError> {
     if trace_groups.len() != aggregate_layout.trace_groups.len() {
-        return Err(AggregateStarkErrorV1::ConstraintOpening);
+        return Err(AggregateError::ConstraintOpening);
     }
     let group = trace_groups
         .get(registration.trace_group)
-        .ok_or(AggregateStarkErrorV1::ConstraintOpening)?;
+        .ok_or(AggregateError::ConstraintOpening)?;
     let expected = aggregate_layout
         .trace_groups
         .get(registration.trace_group)
-        .ok_or(AggregateStarkErrorV1::ConstraintOpening)?;
+        .ok_or(AggregateError::ConstraintOpening)?;
     if group.base_current.len() != expected.base_width
         || group.base_next.len() != expected.base_width
         || group.aux_current.len() != expected.aux_width
         || group.aux_next.len() != expected.aux_width
     {
-        return Err(AggregateStarkErrorV1::ConstraintOpening);
+        return Err(AggregateError::ConstraintOpening);
     }
     let base_end = registration
         .base_end()
-        .map_err(|_| AggregateStarkErrorV1::ConstraintOpening)?;
+        .map_err(|_| AggregateError::ConstraintOpening)?;
     let aux_end = registration
         .aux_end()
-        .map_err(|_| AggregateStarkErrorV1::ConstraintOpening)?;
+        .map_err(|_| AggregateError::ConstraintOpening)?;
     Ok(RegisteredOpenedRowsV1 {
         base_current: group
             .base_current
             .get(registration.base_start..base_end)
-            .ok_or(AggregateStarkErrorV1::ConstraintOpening)?,
+            .ok_or(AggregateError::ConstraintOpening)?,
         base_next: group
             .base_next
             .get(registration.base_start..base_end)
-            .ok_or(AggregateStarkErrorV1::ConstraintOpening)?,
+            .ok_or(AggregateError::ConstraintOpening)?,
         aux_current: group
             .aux_current
             .get(registration.aux_start..aux_end)
-            .ok_or(AggregateStarkErrorV1::ConstraintOpening)?,
+            .ok_or(AggregateError::ConstraintOpening)?,
         aux_next: group
             .aux_next
             .get(registration.aux_start..aux_end)
-            .ok_or(AggregateStarkErrorV1::ConstraintOpening)?,
+            .ok_or(AggregateError::ConstraintOpening)?,
     })
 }
 
 /// One native trace-column implementation behind the unified MAIN boundary.
 ///
-/// The verifier-owned registration is passed into every operation. Providers
-/// never supply adapter identities, instances, ranges, widths, or native
-/// logarithms themselves.
+/// The verifier-owned registration is passed into every operation. Providers never supply adapter
+/// identities, instances, ranges, widths, or native logarithms themselves.
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 trait MainTraceGroupSourceV1 {
     fn native_base_column_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         local_column: usize,
-    ) -> Result<ZeroizingMainTraceColumnV1, ZkX509StarkErrorV1>;
-
+    ) -> Result<ZeroizingMainTraceColumnV1, StarkError>;
     fn native_aux_column_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         local_column: usize,
-    ) -> Result<ZeroizingMainTraceColumnV1, ZkX509StarkErrorV1>;
+    ) -> Result<ZeroizingMainTraceColumnV1, StarkError>;
 }
 
-/// A copied witness column which is overwritten before its allocation is
-/// released.
+/// A copied witness column which is overwritten before its allocation is released.
 #[derive(Debug, PartialEq, Eq)]
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct ZeroizingMainTraceColumnV1(Vec<F>);
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl ZeroizingMainTraceColumnV1 {
     fn into_vec_v1(mut self) -> Vec<F> {
         core::mem::take(&mut self.0)
     }
-
     fn zeroize_private_v1(&mut self) {
         self.0.fill(F::ZERO);
         self.0.clear();
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl core::ops::Deref for ZeroizingMainTraceColumnV1 {
     type Target = [F];
-
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl core::ops::DerefMut for ZeroizingMainTraceColumnV1 {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl PartialEq<Vec<F>> for ZeroizingMainTraceColumnV1 {
     fn eq(&self, other: &Vec<F>) -> bool {
         self.0.as_slice() == other.as_slice()
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl Drop for ZeroizingMainTraceColumnV1 {
     fn drop(&mut self) {
         self.zeroize_private_v1();
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MainP256RegistrationBindingV1 {
-    main: RegisteredSegmentLayoutV1,
+    main: SegmentLayout,
     p256: P256MainRegistrationV1,
 }
-
+fn unique_p256_binding_v1(
+    bindings: &[P256Binding],
+    registration: SegmentLayout,
+) -> StarkP256Binding {
+    let mut matches = bindings
+        .iter()
+        .copied()
+        .filter(|binding| binding.main == registration);
+    let binding = matches.next().ok_or(ProfileMismatch)?;
+    if matches.next().is_some() {
+        return Err(InternalInvariant);
+    }
+    Ok(binding)
+}
+fn unique_p256_binding_index_v1(
+    bindings: &[P256Binding],
+    registration: SegmentLayout,
+) -> StarkIndex {
+    let mut matches = bindings
+        .iter()
+        .enumerate()
+        .filter(|(_, binding)| binding.main == registration)
+        .map(|(index, _)| index);
+    let index = matches.next().ok_or(ProfileMismatch)?;
+    if matches.next().is_some() {
+        return Err(InternalInvariant);
+    }
+    Ok(index)
+}
+fn unique_registration_index_v1(
+    registrations: &[SegmentLayout],
+    registration: SegmentLayout,
+) -> StarkIndex {
+    let mut matches = registrations
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| **candidate == registration)
+        .map(|(index, _)| index);
+    let index = matches.next().ok_or(ProfileMismatch)?;
+    if matches.next().is_some() {
+        return Err(InternalInvariant);
+    }
+    Ok(index)
+}
 fn canonical_p256_main_layout_bindings_v1(
-    layout: &AggregateProofLayoutV1,
-) -> Result<Vec<MainP256RegistrationBindingV1>, ZkX509StarkErrorV1> {
+    layout: &ProofLayout,
+) -> Result<Vec<P256Binding>, StarkError> {
     layout.validate_exact_full_profile_registration_v1()?;
     let mut bindings = Vec::new();
     bindings
         .try_reserve_exact(
-            P256_CERTIFICATE_REGISTRATION_COUNT_V1 * (P256_SIGNATURE_COUNT_V1 - 1)
+            P256_CERTIFICATE_REGISTRATION_COUNT_V1 * (P256_SIGNATURES - 1)
                 + P256_WALLET_REGISTRATION_COUNT_V1,
         )
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     for main in layout
         .registered_segments
         .iter()
@@ -7242,20 +6704,19 @@ fn canonical_p256_main_layout_bindings_v1(
             )
         })
     {
-        bindings.push(MainP256RegistrationBindingV1 {
+        bindings.push(P256Binding {
             main,
             p256: p256_main_registration_from_main_layout_v1(main)?,
         });
     }
-
     // Validate the complete central order independently of MAIN's
     // equal-native-log order, then prove a one-to-one association with all
     // MAIN P-256 slices.
     let mut central_order = Vec::new();
     central_order
         .try_reserve_exact(bindings.len())
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
-    for signature in 0..P256_SIGNATURE_COUNT_V1 {
+        .map_err(|_| AllocationFailure)?;
+    for signature in 0..P256_SIGNATURES {
         for (adapter, local) in [
             (P256MainAdapterV1::ValueBus, 0),
             (P256MainAdapterV1::ValueBus, 1),
@@ -7266,13 +6727,13 @@ fn canonical_p256_main_layout_bindings_v1(
         ] {
             central_order.push(
                 P256MainRegistrationV1::new_v1(signature, adapter, local)
-                    .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?,
+                    .map_err(|_| InternalInvariant)?,
             );
         }
-        if signature == P256_SIGNATURE_COUNT_V1 - 1 {
+        if signature == P256_SIGNATURES - 1 {
             central_order.push(
                 P256MainRegistrationV1::new_v1(signature, P256MainAdapterV1::WalletLowS, 0)
-                    .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?,
+                    .map_err(|_| InternalInvariant)?,
             );
         }
         for adapter in [
@@ -7281,12 +6742,11 @@ fn canonical_p256_main_layout_bindings_v1(
         ] {
             central_order.push(
                 P256MainRegistrationV1::new_v1(signature, adapter, 0)
-                    .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?,
+                    .map_err(|_| InternalInvariant)?,
             );
         }
     }
-    validate_p256_main_registration_order_v1(&central_order)
-        .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?;
+    validate_p256_order(&central_order).map_err(|_| InternalInvariant)?;
     if bindings.len() != central_order.len()
         || central_order.iter().any(|expected| {
             bindings
@@ -7296,11 +6756,10 @@ fn canonical_p256_main_layout_bindings_v1(
                 != 1
         })
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     Ok(bindings)
 }
-
 const P256_MAIN_LOG5_REGISTRATION_COUNT_V1: usize = 11;
 const P256_MAIN_LOG5_BASE_WIDTH_V1: usize =
     10 * P256_REDUCTION_BASE_WIDTH_V1 + P256_LOW_S_BASE_WIDTH_V1;
@@ -7308,10 +6767,9 @@ const P256_MAIN_LOG5_AUX_WIDTH_V1: usize =
     10 * P256_REDUCTION_AGGREGATE_AUX_WIDTH_V1 + P256_LOW_S_AGGREGATE_AUX_WIDTH_V1;
 const _: () = assert!(P256_MAIN_LOG5_BASE_WIDTH_V1 == 596);
 const _: () = assert!(P256_MAIN_LOG5_AUX_WIDTH_V1 == 204);
-
 fn canonical_p256_main_log5_bindings_v1(
-    layout: &AggregateProofLayoutV1,
-) -> Result<Vec<MainP256RegistrationBindingV1>, ZkX509StarkErrorV1> {
+    layout: &ProofLayout,
+) -> Result<Vec<P256Binding>, StarkError> {
     let bindings = canonical_p256_main_layout_bindings_v1(layout)?;
     let log5 = bindings
         .into_iter()
@@ -7320,31 +6778,24 @@ fn canonical_p256_main_log5_bindings_v1(
     let mut expected = Vec::new();
     expected
         .try_reserve_exact(P256_MAIN_LOG5_REGISTRATION_COUNT_V1)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
-    for signature in 0..P256_SIGNATURE_COUNT_V1 {
+        .map_err(|_| AllocationFailure)?;
+    for signature in 0..P256_SIGNATURES {
         for local in 0..2 {
             expected.push(
                 P256MainRegistrationV1::new_v1(signature, P256MainAdapterV1::Reduction, local)
-                    .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?,
+                    .map_err(|_| InternalInvariant)?,
             );
         }
     }
     expected.push(
-        P256MainRegistrationV1::new_v1(
-            P256_SIGNATURE_COUNT_V1 - 1,
-            P256MainAdapterV1::WalletLowS,
-            0,
-        )
-        .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?,
+        P256MainRegistrationV1::new_v1(P256_SIGNATURES - 1, P256MainAdapterV1::WalletLowS, 0)
+            .map_err(|_| InternalInvariant)?,
     );
     let group = log5
         .first()
         .map(|binding| binding.main.trace_group)
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-    let group_layout = layout
-        .trace_groups
-        .get(group)
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
+    let group_layout = layout.trace_groups.get(group).ok_or(ProfileMismatch)?;
     if log5.len() != P256_MAIN_LOG5_REGISTRATION_COUNT_V1
         || log5
             .iter()
@@ -7356,15 +6807,14 @@ fn canonical_p256_main_log5_bindings_v1(
         || group_layout.aux_width != P256_MAIN_LOG5_AUX_WIDTH_V1
         || group_layout.column_chunks != P256_MAIN_LOG5_REGISTRATION_COUNT_V1
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     Ok(log5)
 }
-
 const P256_MAIN_LOG16_REGISTRATION_COUNT_V1: usize = 10;
 const P256_MAIN_LOG16_BASE_WIDTH_V1: usize =
-    P256_SIGNATURE_COUNT_V1 * (P256_WINDOW_BASE_WIDTH_V1 + P256_BINDING_SINK_BASE_WIDTH_V1);
-const P256_MAIN_LOG16_AUX_WIDTH_V1: usize = P256_SIGNATURE_COUNT_V1
+    P256_SIGNATURES * (P256_WINDOW_BASE_WIDTH_V1 + P256_BINDING_SINK_BASE_WIDTH_V1);
+const P256_MAIN_LOG16_AUX_WIDTH_V1: usize = P256_SIGNATURES
     * (P256_WINDOW_AGGREGATE_AUX_WIDTH_V1
         + super::p256_cross_trace_bus::P256_CROSS_TRACE_SINK_AUX_WIDTH_V1);
 const P256_MAIN_LOG16_PHYSICAL_CHUNKS_V1: usize = 10;
@@ -7373,19 +6823,18 @@ const _: () = assert!(P256_MAIN_LOG16_BASE_WIDTH_V1 == 430);
 const _: () = assert!(P256_MAIN_LOG16_AUX_WIDTH_V1 == 375);
 const _: () = assert!(P256_MAIN_LOG16_PHYSICAL_CHUNKS_V1 == 10);
 const _: () = assert!(
-    P256_MAIN_LOG16_NEXT_STRIDE_V1
-        == 1 << (ZK_X509_MAIN_COMMON_LDE_LOG2_V1 - P256_WINDOW_AGGREGATE_TRACE_LOG2_V1)
+    P256_MAIN_LOG16_NEXT_STRIDE_V1 == 1 << (MAIN_LDE_LOG2 - P256_WINDOW_AGGREGATE_TRACE_LOG2_V1)
 );
 
-/// The sole native-log-sixteen P-256 registration order: all five vertical
-/// window batches followed by all five external-binding sinks.
+/// The sole native-log-sixteen P-256 registration order: all five vertical window batches followed
+/// by all five external-binding sinks.
 ///
-/// MAIN sorts equal-log registrations by adapter identity and global instance.
-/// Reconstructing the expected central identities here prevents either a
-/// caller-selected topology or an accidental interleaving of the two AIRs.
+/// MAIN sorts equal-log registrations by adapter identity and global instance. Reconstructing the
+/// expected central identities here prevents either a caller-selected topology or an accidental
+/// interleaving of the two AIRs.
 fn canonical_p256_main_log16_bindings_v1(
-    layout: &AggregateProofLayoutV1,
-) -> Result<Vec<MainP256RegistrationBindingV1>, ZkX509StarkErrorV1> {
+    layout: &ProofLayout,
+) -> Result<Vec<P256Binding>, StarkError> {
     let bindings = canonical_p256_main_layout_bindings_v1(layout)?;
     let log16 = bindings
         .into_iter()
@@ -7394,27 +6843,24 @@ fn canonical_p256_main_log16_bindings_v1(
     let mut expected = Vec::new();
     expected
         .try_reserve_exact(P256_MAIN_LOG16_REGISTRATION_COUNT_V1)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
-    for signature in 0..P256_SIGNATURE_COUNT_V1 {
+        .map_err(|_| AllocationFailure)?;
+    for signature in 0..P256_SIGNATURES {
         expected.push(
             P256MainRegistrationV1::new_v1(signature, P256MainAdapterV1::WindowBatch, 0)
-                .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?,
+                .map_err(|_| InternalInvariant)?,
         );
     }
-    for signature in 0..P256_SIGNATURE_COUNT_V1 {
+    for signature in 0..P256_SIGNATURES {
         expected.push(
             P256MainRegistrationV1::new_v1(signature, P256MainAdapterV1::BindingSink, 0)
-                .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?,
+                .map_err(|_| InternalInvariant)?,
         );
     }
     let group = log16
         .first()
         .map(|binding| binding.main.trace_group)
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-    let group_layout = layout
-        .trace_groups
-        .get(group)
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
+    let group_layout = layout.trace_groups.get(group).ok_or(ProfileMismatch)?;
     if log16.len() != P256_MAIN_LOG16_REGISTRATION_COUNT_V1
         || log16
             .iter()
@@ -7450,11 +6896,10 @@ fn canonical_p256_main_log16_bindings_v1(
         || group_layout.aux_width != P256_MAIN_LOG16_AUX_WIDTH_V1
         || group_layout.column_chunks != P256_MAIN_LOG16_PHYSICAL_CHUNKS_V1
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     Ok(log16)
 }
-
 const P256_MAIN_LOG19_REGISTRATION_COUNT_V1: usize = 15;
 const MAIN_LOG19_NON_P256_REGISTRATION_COUNT_V1: usize = 6;
 const MAIN_LOG19_REGISTRATION_COUNT_V1: usize = 21;
@@ -7463,9 +6908,9 @@ const MAIN_LOG19_AUX_WIDTH_V1: usize = 1_772;
 const MAIN_LOG19_PHYSICAL_CHUNKS_V1: usize = 52;
 const P256_MAIN_LOG19_BASE_START_V1: usize = 545;
 const P256_MAIN_LOG19_AUX_START_V1: usize = 772;
-const P256_MAIN_LOG19_BASE_WIDTH_V1: usize = P256_SIGNATURE_COUNT_V1
-    * (P256_ARITHMETIC_BASE_WIDTH_V1 + 2 * P256_VALUE_BUS_STARK_BASE_WIDTH_V1);
-const P256_MAIN_LOG19_AUX_WIDTH_V1: usize = P256_SIGNATURE_COUNT_V1
+const P256_MAIN_LOG19_BASE_WIDTH_V1: usize =
+    P256_SIGNATURES * (P256_ARITHMETIC_BASE_WIDTH_V1 + 2 * P256_VALUE_BUS_STARK_BASE_WIDTH_V1);
+const P256_MAIN_LOG19_AUX_WIDTH_V1: usize = P256_SIGNATURES
     * (P256_ARITHMETIC_AGGREGATE_AUX_WIDTH_V1
         + P256_VALUE_EXECUTION_AGGREGATE_AUX_WIDTH_V1
         + P256_VALUE_BUS_STARK_AUX_WIDTH_V1);
@@ -7503,41 +6948,34 @@ const _: () = assert!(
 );
 const _: () = assert!(P256_MAIN_LOG19_BASE_START_V1 + P256_MAIN_LOG19_BASE_WIDTH_V1 == 1_940);
 const _: () = assert!(P256_MAIN_LOG19_AUX_START_V1 + P256_MAIN_LOG19_AUX_WIDTH_V1 == 1_772);
-const _: () = assert!(
-    P256_MAIN_LOG19_NEXT_STRIDE_V1
-        == 1 << (ZK_X509_MAIN_COMMON_LDE_LOG2_V1 - ZK_X509_MAX_NATIVE_TRACE_LOG2_V1)
-);
+const _: () = assert!(P256_MAIN_LOG19_NEXT_STRIDE_V1 == 1 << (MAIN_LDE_LOG2 - MAX_NATIVE_LOG2));
 
 /// Exact mixed log19 registration, including the six non-P-256 owners.
 ///
-/// This validation is deliberately stronger than selecting every segment
-/// whose logarithm happens to be 19. It fixes the registration identities,
-/// offsets, group geometry, and physical chunk count before a production
-/// verifier source can exist.
+/// This validation is deliberately stronger than selecting every segment whose logarithm happens to
+/// be 19. It fixes the registration identities, offsets, group geometry, and physical chunk count
+/// before a production verifier source can exist.
 fn canonical_main_log19_registrations_v1(
-    layout: &AggregateProofLayoutV1,
-) -> Result<Vec<RegisteredSegmentLayoutV1>, ZkX509StarkErrorV1> {
+    layout: &ProofLayout,
+) -> Result<Vec<SegmentLayout>, StarkError> {
     layout.validate_exact_full_profile_registration_v1()?;
     let registrations = layout
         .registered_segments
         .iter()
         .copied()
-        .filter(|registration| registration.segment.trace_log2 == ZK_X509_MAX_NATIVE_TRACE_LOG2_V1)
+        .filter(|registration| registration.segment.trace_log2 == MAX_NATIVE_LOG2)
         .collect::<Vec<_>>();
     let group = registrations
         .first()
         .map(|registration| registration.trace_group)
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-    let group_layout = layout
-        .trace_groups
-        .get(group)
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
+    let group_layout = layout.trace_groups.get(group).ok_or(ProfileMismatch)?;
     let non_p256_chunks = registrations
         .iter()
         .take(MAIN_LOG19_NON_P256_REGISTRATION_COUNT_V1)
         .try_fold(0_usize, |sum, registration| {
             sum.checked_add(registration.column_chunks)
-                .ok_or(ZkX509StarkErrorV1::ProfileMismatch)
+                .ok_or(ProfileMismatch)
         })?;
     if registrations.len() != MAIN_LOG19_REGISTRATION_COUNT_V1
         || registrations
@@ -7557,12 +6995,12 @@ fn canonical_main_log19_registrations_v1(
             .map(|registration| (registration.segment.adapter, registration.segment.instance))
             .ne(MAIN_LOG19_NON_P256_KEYS_V1)
         || non_p256_chunks != MAIN_LOG19_PHYSICAL_CHUNKS_V1 - P256_MAIN_LOG19_PHYSICAL_CHUNKS_V1
-        || group_layout.native_trace_log2 != ZK_X509_MAX_NATIVE_TRACE_LOG2_V1
+        || group_layout.native_trace_log2 != MAX_NATIVE_LOG2
         || group_layout.base_width != MAIN_LOG19_BASE_WIDTH_V1
         || group_layout.aux_width != MAIN_LOG19_AUX_WIDTH_V1
         || group_layout.column_chunks != MAIN_LOG19_PHYSICAL_CHUNKS_V1
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     canonical_p256_main_log19_bindings_v1(layout)?;
     Ok(registrations)
@@ -7570,43 +7008,39 @@ fn canonical_main_log19_registrations_v1(
 
 /// Exact P-256 subset of MAIN's mixed native-log19 group.
 ///
-/// The six DER/RFC/SHA registrations occupy the fixed prefix. P-256 then
-/// appears as all five arithmetic registrations followed by execution/sorted
-/// value-bus pairs in global signature order.
+/// The six DER/RFC/SHA registrations occupy the fixed prefix. P-256 then appears as all five
+/// arithmetic registrations followed by execution/sorted value-bus pairs in global signature order.
 fn canonical_p256_main_log19_bindings_v1(
-    layout: &AggregateProofLayoutV1,
-) -> Result<Vec<MainP256RegistrationBindingV1>, ZkX509StarkErrorV1> {
+    layout: &ProofLayout,
+) -> Result<Vec<P256Binding>, StarkError> {
     let bindings = canonical_p256_main_layout_bindings_v1(layout)?;
     let log19 = bindings
         .into_iter()
-        .filter(|binding| binding.main.segment.trace_log2 == ZK_X509_MAX_NATIVE_TRACE_LOG2_V1)
+        .filter(|binding| binding.main.segment.trace_log2 == MAX_NATIVE_LOG2)
         .collect::<Vec<_>>();
     let mut expected = Vec::new();
     expected
         .try_reserve_exact(P256_MAIN_LOG19_REGISTRATION_COUNT_V1)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
-    for signature in 0..P256_SIGNATURE_COUNT_V1 {
+        .map_err(|_| AllocationFailure)?;
+    for signature in 0..P256_SIGNATURES {
         expected.push(
             P256MainRegistrationV1::new_v1(signature, P256MainAdapterV1::Arithmetic, 0)
-                .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?,
+                .map_err(|_| InternalInvariant)?,
         );
     }
-    for signature in 0..P256_SIGNATURE_COUNT_V1 {
+    for signature in 0..P256_SIGNATURES {
         for local in 0..2 {
             expected.push(
                 P256MainRegistrationV1::new_v1(signature, P256MainAdapterV1::ValueBus, local)
-                    .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?,
+                    .map_err(|_| InternalInvariant)?,
             );
         }
     }
     let group = log19
         .first()
         .map(|binding| binding.main.trace_group)
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-    let group_layout = layout
-        .trace_groups
-        .get(group)
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        .ok_or(ProfileMismatch)?;
+    let group_layout = layout.trace_groups.get(group).ok_or(ProfileMismatch)?;
     let group_registration_count = layout
         .registered_segments
         .iter()
@@ -7614,7 +7048,7 @@ fn canonical_p256_main_log19_bindings_v1(
         .count();
     let p256_chunks = log19.iter().try_fold(0_usize, |sum, binding| {
         sum.checked_add(binding.main.column_chunks)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)
+            .ok_or(ProfileMismatch)
     })?;
     if log19.len() != P256_MAIN_LOG19_REGISTRATION_COUNT_V1
         || log19
@@ -7633,20 +7067,19 @@ fn canonical_p256_main_log19_bindings_v1(
             .map(|binding| binding.main.aux_start)
             .ne(P256_MAIN_LOG19_AUX_STARTS_V1)
         || group_registration_count != MAIN_LOG19_REGISTRATION_COUNT_V1
-        || group_layout.native_trace_log2 != ZK_X509_MAX_NATIVE_TRACE_LOG2_V1
+        || group_layout.native_trace_log2 != MAX_NATIVE_LOG2
         || group_layout.base_width != MAIN_LOG19_BASE_WIDTH_V1
         || group_layout.aux_width != MAIN_LOG19_AUX_WIDTH_V1
         || group_layout.column_chunks != MAIN_LOG19_PHYSICAL_CHUNKS_V1
         || p256_chunks != P256_MAIN_LOG19_PHYSICAL_CHUNKS_V1
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     Ok(log19)
 }
-
 fn p256_aggregate_challenges_from_post_base_v1(
-    post_base: ZkX509CredentialMainPostBaseChallengesV1,
-) -> Result<P256AggregateChallengesV1, ZkX509StarkErrorV1> {
+    post_base: MainChallenges,
+) -> Result<P256AggregateChallengesV1, StarkError> {
     let challenges = P256AggregateChallengesV1 {
         value: post_base.p256_value(),
         cross: post_base.p256_cross(),
@@ -7656,7 +7089,6 @@ fn p256_aggregate_challenges_from_post_base_v1(
     challenges.validate()?;
     Ok(challenges)
 }
-
 #[derive(Clone, Copy)]
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 enum MainP256Log5TracePhaseV1<'a> {
@@ -7666,69 +7098,51 @@ enum MainP256Log5TracePhaseV1<'a> {
 
 /// Borrowed trace replay for the ten reductions and wallet low-S adapter.
 ///
-/// The central five-signature source remains uniquely owned by the caller and
-/// can therefore be reused by the other native-log P-256 views without
-/// recompiling or duplicating any private trace material.
+/// The central five-signature source remains uniquely owned by the caller and can therefore be
+/// reused by the other native-log P-256 views without recompiling or duplicating any private trace
+/// material.
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct MainP256Log5TraceGroupSourceV1<'a> {
-    bindings: Vec<MainP256RegistrationBindingV1>,
+    bindings: Vec<P256Binding>,
     phase: MainP256Log5TracePhaseV1<'a>,
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl<'a> MainP256Log5TraceGroupSourceV1<'a> {
     fn for_base_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         source: &'a P256MainBaseSourceV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
-        validate_p256_main_registration_order_v1(&source.canonical_registrations_v1()?)
-            .map_err(|_| ZkX509StarkErrorV1::P256Witness)?;
+    ) -> Result<Self, StarkError> {
+        validate_p256_order(&source.canonical_registrations_v1()?).map_err(|_| P256Witness)?;
         Ok(Self {
             bindings: canonical_p256_main_log5_bindings_v1(layout)?,
             phase: MainP256Log5TracePhaseV1::Base(source),
         })
     }
-
     fn for_bound_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         source: &'a P256MainBoundSourceV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
-        validate_p256_main_registration_order_v1(&source.canonical_registrations_v1()?)
-            .map_err(|_| ZkX509StarkErrorV1::P256Witness)?;
+    ) -> Result<Self, StarkError> {
+        validate_p256_order(&source.canonical_registrations_v1()?).map_err(|_| P256Witness)?;
         source.post_base_v1()?;
         Ok(Self {
             bindings: canonical_p256_main_log5_bindings_v1(layout)?,
             phase: MainP256Log5TracePhaseV1::Bound(source),
         })
     }
-
-    fn binding_v1(
-        &self,
-        registration: RegisteredSegmentLayoutV1,
-    ) -> Result<MainP256RegistrationBindingV1, ZkX509StarkErrorV1> {
-        let mut matches = self
-            .bindings
-            .iter()
-            .copied()
-            .filter(|binding| binding.main == registration);
-        let binding = matches.next().ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-        if matches.next().is_some() {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
-        }
-        Ok(binding)
+    fn binding_v1(&self, registration: SegmentLayout) -> StarkP256Binding {
+        unique_p256_binding_v1(&self.bindings, registration)
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl MainTraceGroupSourceV1 for MainP256Log5TraceGroupSourceV1<'_> {
     fn native_base_column_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         local_column: usize,
-    ) -> Result<ZeroizingMainTraceColumnV1, ZkX509StarkErrorV1> {
+    ) -> Result<ZeroizingMainTraceColumnV1, StarkError> {
         let binding = self.binding_v1(registration)?;
         if local_column >= registration.segment.base_width {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let mut output = zeroed_main_trace_column_v1(registration.segment.trace_size())?;
         match self.phase {
@@ -7740,36 +7154,34 @@ impl MainTraceGroupSourceV1 for MainP256Log5TraceGroupSourceV1<'_> {
             }
         }
         if output.iter().any(|value| F::canonical(value.0).is_none()) {
-            return Err(ZkX509StarkErrorV1::P256Witness);
+            return Err(P256Witness);
         }
         Ok(output)
     }
-
     fn native_aux_column_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         local_column: usize,
-    ) -> Result<ZeroizingMainTraceColumnV1, ZkX509StarkErrorV1> {
+    ) -> Result<ZeroizingMainTraceColumnV1, StarkError> {
         let binding = self.binding_v1(registration)?;
         if local_column >= registration.segment.aux_width {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let source = match self.phase {
             MainP256Log5TracePhaseV1::Base(_) => {
-                return Err(ZkX509StarkErrorV1::TranscriptMismatch);
+                return Err(TranscriptMismatch);
             }
             MainP256Log5TracePhaseV1::Bound(source) => source,
         };
         let mut output = zeroed_main_trace_column_v1(registration.segment.trace_size())?;
         source.fill_aux_column_v1(binding.p256, local_column, &mut output)?;
         if output.iter().any(|value| F::canonical(value.0).is_none()) {
-            return Err(ZkX509StarkErrorV1::P256Witness);
+            return Err(P256Witness);
         }
         Ok(output)
     }
 }
-
-fn zeroize_p256_terminal_registration_v1(registration: &mut P256TerminalRegistrationV1) {
+fn zeroize_p256_terminal_registration_v1(registration: &mut P256Terminals) {
     registration.buses.value_execution.fill(F::ZERO);
     registration.buses.value_sorted.fill(F::ZERO);
     registration.buses.value_arithmetic_copy.fill(F::ZERO);
@@ -7786,24 +7198,22 @@ fn zeroize_p256_terminal_registration_v1(registration: &mut P256TerminalRegistra
     registration.sink.fill(F::ZERO);
 }
 
-/// Fixed-polynomial streaming and composition evaluation for the log-five
-/// prover, borrowing the one already-bound central P-256 capability.
+/// Fixed-polynomial streaming and composition evaluation for the log-five prover, borrowing the one
+/// already-bound central P-256 capability.
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct MainP256Log5ProverConstraintSourceV1<'a> {
     source: &'a P256MainBoundSourceV1,
-    bindings: Vec<MainP256RegistrationBindingV1>,
+    bindings: Vec<P256Binding>,
     challenges: P256AggregateChallengesV1,
-    terminals: [P256TerminalRegistrationV1; P256_SIGNATURE_COUNT_V1],
+    terminals: [P256Terminals; P256_SIGNATURES],
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl<'a> MainP256Log5ProverConstraintSourceV1<'a> {
     fn for_main_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         source: &'a P256MainBoundSourceV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
-        validate_p256_main_registration_order_v1(&source.canonical_registrations_v1()?)
-            .map_err(|_| ZkX509StarkErrorV1::P256Witness)?;
+    ) -> Result<Self, StarkError> {
+        validate_p256_order(&source.canonical_registrations_v1()?).map_err(|_| P256Witness)?;
         Ok(Self {
             source,
             bindings: canonical_p256_main_log5_bindings_v1(layout)?,
@@ -7811,69 +7221,39 @@ impl<'a> MainP256Log5ProverConstraintSourceV1<'a> {
             terminals: main_p256_terminal_registrations_v1(&source.terminal_claims_v1()?)?,
         })
     }
-
-    fn binding_v1(
-        &self,
-        registration: RegisteredSegmentLayoutV1,
-    ) -> Result<MainP256RegistrationBindingV1, ZkX509StarkErrorV1> {
-        let mut matches = self
-            .bindings
-            .iter()
-            .copied()
-            .filter(|binding| binding.main == registration);
-        let binding = matches.next().ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-        if matches.next().is_some() {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
-        }
-        Ok(binding)
+    fn binding_v1(&self, registration: SegmentLayout) -> StarkP256Binding {
+        unique_p256_binding_v1(&self.bindings, registration)
     }
-
     fn stream_fixed_polynomials_v1(
         &self,
-        mut consume: impl FnMut(
-            RegisteredSegmentLayoutV1,
-            usize,
-            &[F],
-        ) -> Result<(), ZkX509StarkErrorV1>,
-    ) -> Result<(), ZkX509StarkErrorV1> {
+        mut consume: impl FnMut(SegmentLayout, usize, &[F]) -> StarkUnit,
+    ) -> StarkUnit {
         for binding in self.bindings.iter().copied() {
-            let trace_root = goldilocks_primitive_root_v1(binding.main.segment.trace_log2)
-                .map_err(map_transparent_error_v1)?;
+            let trace_root =
+                primitive_root(binding.main.segment.trace_log2).map_err(map_stark_error)?;
             for local_column in 0..binding.main.segment.fixed_width {
                 let mut coefficients =
                     zeroed_main_trace_column_v1(binding.main.segment.trace_size())?;
                 self.source
                     .fill_fixed_column_v1(binding.p256, local_column, &mut coefficients)?;
-                goldilocks_ifft_v1(&mut coefficients, trace_root)
-                    .map_err(map_transparent_error_v1)?;
+                goldilocks_ifft_v1(&mut coefficients, trace_root).map_err(map_stark_error)?;
                 consume(binding.main, local_column, &coefficients)?;
             }
         }
         Ok(())
     }
-
     fn constraint_residues_v1(
         &self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         opening: RegisteredOpenedRowsV1<'_>,
         fixed: &[F],
-    ) -> Result<Vec<F>, ZkX509StarkErrorV1> {
+    ) -> StarkFields {
         let binding = self.binding_v1(registration)?;
         if fixed.len() != registration.segment.fixed_width
-            || opening.base_current.len() != registration.segment.base_width
-            || opening.base_next.len() != registration.segment.base_width
-            || opening.aux_current.len() != registration.segment.aux_width
-            || opening.aux_next.len() != registration.segment.aux_width
-            || opening
-                .base_current
-                .iter()
-                .chain(opening.base_next)
-                .chain(opening.aux_current)
-                .chain(opening.aux_next)
-                .chain(fixed)
-                .any(|value| F::canonical(value.0).is_none())
+            || !canonical_opened_rows_v1(registration, &opening)
+            || fixed.iter().any(|value| F::canonical(value.0).is_none())
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         p256_opened_residues_v1(
             registration,
@@ -7882,58 +7262,56 @@ impl<'a> MainP256Log5ProverConstraintSourceV1<'a> {
             self.challenges,
             self.terminals
                 .get(binding.p256.signature_v1())
-                .ok_or(ZkX509StarkErrorV1::InternalInvariant)?,
+                .ok_or(InternalInvariant)?,
         )
     }
-
     fn composition_value_v1(
         &self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         x: F,
         opening: RegisteredOpenedRowsV1<'_>,
         fixed: &[F],
         alphas: &[E],
-    ) -> Result<E, ZkX509StarkErrorV1> {
+    ) -> StarkExtension {
         if F::canonical(x.0).is_none() || alphas.len() != registration.segment.constraint_count {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let residues = self.constraint_residues_v1(registration, opening, fixed)?;
         accumulator_quotient_value_v1(registration.segment, x, &residues, alphas)
     }
 }
 
-/// Witness-free fixed preprocessing and opened-row evaluation for the eleven
-/// reductions in MAIN's native log-five group.
+/// Witness-free fixed preprocessing and opened-row evaluation for the eleven reductions in MAIN's
+/// native log-five group.
 ///
-/// One central verifier-fixed source is shared across all P-256 groups. This
-/// view owns only its bounded, registration-local opening caches.
+/// One central verifier-fixed source is shared across all P-256 groups. This view owns only its
+/// bounded, registration-local opening caches.
 struct MainP256Log5VerifierConstraintSourceV1<'a> {
-    bindings: Vec<MainP256RegistrationBindingV1>,
+    bindings: Vec<P256Binding>,
     common_lde_log2: u8,
     challenges: P256AggregateChallengesV1,
-    terminals: [P256TerminalRegistrationV1; P256_SIGNATURE_COUNT_V1],
+    terminals: [P256Terminals; P256_SIGNATURES],
     fixed: &'a P256MainVerifierFixedSourceV1,
     fixed_openings: Vec<BTreeMap<usize, Vec<F>>>,
 }
-
 impl<'a> MainP256Log5VerifierConstraintSourceV1<'a> {
     fn for_main_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         fixed: &'a P256MainVerifierFixedSourceV1,
-        post_base: ZkX509CredentialMainPostBaseChallengesV1,
+        post_base: MainChallenges,
         claims: ZkX509P256TerminalClaimsV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+    ) -> Result<Self, StarkError> {
         let bindings = canonical_p256_main_log5_bindings_v1(layout)?;
         if bindings
             .iter()
             .any(|binding| layout.common_lde_log2 < binding.main.segment.lde_log2)
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let mut fixed_openings = Vec::new();
         fixed_openings
             .try_reserve_exact(P256_MAIN_LOG5_REGISTRATION_COUNT_V1)
-            .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+            .map_err(|_| AllocationFailure)?;
         fixed_openings.resize_with(P256_MAIN_LOG5_REGISTRATION_COUNT_V1, BTreeMap::new);
         Ok(Self {
             bindings,
@@ -7944,84 +7322,44 @@ impl<'a> MainP256Log5VerifierConstraintSourceV1<'a> {
             fixed_openings,
         })
     }
-
-    fn common_lde_size_v1(&self) -> Result<usize, ZkX509StarkErrorV1> {
-        1_usize
-            .checked_shl(u32::from(self.common_lde_log2))
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)
+    fn common_lde_size_v1(&self) -> StarkIndex {
+        checked_lde_size_v1(self.common_lde_log2)
     }
-
-    fn binding_index_v1(
-        &self,
-        registration: RegisteredSegmentLayoutV1,
-    ) -> Result<usize, ZkX509StarkErrorV1> {
-        let mut matches = self
-            .bindings
-            .iter()
-            .enumerate()
-            .filter(|(_, binding)| binding.main == registration)
-            .map(|(index, _)| index);
-        let index = matches.next().ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-        if matches.next().is_some() {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
-        }
-        Ok(index)
+    fn binding_index_v1(&self, registration: SegmentLayout) -> StarkIndex {
+        unique_p256_binding_index_v1(&self.bindings, registration)
     }
-
-    fn next_query_index_v1(
-        &self,
-        registration_index: usize,
-        query_index: usize,
-    ) -> Result<usize, ZkX509StarkErrorV1> {
+    fn next_query_index_v1(&self, registration_index: usize, query_index: usize) -> StarkIndex {
         let registration = self
             .bindings
             .get(registration_index)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?
+            .ok_or(ProfileMismatch)?
             .main;
         let stride_log2 = self
             .common_lde_log2
             .checked_sub(registration.segment.trace_log2)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+            .ok_or(ProfileMismatch)?;
         let stride = 1_usize
             .checked_shl(u32::from(stride_log2))
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-        Ok(query_index
-            .checked_add(stride)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?
-            % self.common_lde_size_v1()?)
+            .ok_or(ProfileMismatch)?;
+        Ok(query_index.checked_add(stride).ok_or(ProfileMismatch)? % self.common_lde_size_v1()?)
     }
-
     fn ensure_fixed_openings_v1(
         &mut self,
         registration_index: usize,
         indices: [usize; 2],
-    ) -> Result<(), ZkX509StarkErrorV1> {
+    ) -> StarkUnit {
         let binding = *self
             .bindings
             .get(registration_index)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+            .ok_or(ProfileMismatch)?;
         let cache = self
             .fixed_openings
             .get(registration_index)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
-        let mut missing = indices
-            .into_iter()
-            .filter(|index| !cache.contains_key(index))
-            .collect::<Vec<_>>();
-        missing.sort_unstable();
-        missing.dedup();
+            .ok_or(InternalInvariant)?;
+        let missing = missing_vector_fixed_openings_v1(cache, indices)?;
         if missing.is_empty() {
             return Ok(());
         }
-        if cache
-            .len()
-            .checked_add(missing.len())
-            .filter(|count| *count <= VERIFIER_GENERATED_FIXED_MAX_SAMPLED_OPENINGS_V1)
-            .is_none()
-        {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
-        }
-
         // Sample into a temporary map. No rejected schedule or resource
         // request can partially consume the bounded cache.
         let sampled = match binding.p256.adapter_v1() {
@@ -8035,7 +7373,7 @@ impl<'a> MainP256Log5VerifierConstraintSourceV1<'a> {
                     self.fixed
                         .fixed_row_v1(binding.p256, row)?
                         .try_into()
-                        .map_err(|_: Vec<F>| ZkX509StarkErrorV1::InternalInvariant)
+                        .map_err(|_: Vec<F>| InternalInvariant)
                 },
             )?,
             P256MainAdapterV1::WalletLowS => {
@@ -8047,89 +7385,55 @@ impl<'a> MainP256Log5VerifierConstraintSourceV1<'a> {
                         self.fixed
                             .fixed_row_v1(binding.p256, row)?
                             .try_into()
-                            .map_err(|_: Vec<F>| ZkX509StarkErrorV1::InternalInvariant)
+                            .map_err(|_: Vec<F>| InternalInvariant)
                     },
                 )?
             }
-            _ => return Err(ZkX509StarkErrorV1::InternalInvariant),
+            _ => return Err(InternalInvariant),
         };
-        let cache = self
-            .fixed_openings
-            .get_mut(registration_index)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
-        if sampled.keys().any(|index| cache.contains_key(index)) {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
-        }
-        cache.extend(sampled);
-        Ok(())
+        install_vector_fixed_openings_v1(
+            self.fixed_openings
+                .get_mut(registration_index)
+                .ok_or(InternalInvariant)?,
+            sampled,
+        )
     }
-
     fn constraint_residues_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         query_index: usize,
         next_query_index: usize,
         x: F,
         opening: RegisteredOpenedRowsV1<'_>,
-    ) -> Result<Vec<F>, ZkX509StarkErrorV1> {
+    ) -> StarkFields {
         let registration_index = self.binding_index_v1(registration)?;
         let binding = *self
             .bindings
             .get(registration_index)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
-        let common_lde_size = self.common_lde_size_v1()?;
-        if query_index >= common_lde_size
-            || next_query_index >= common_lde_size
-            || next_query_index != self.next_query_index_v1(registration_index, query_index)?
-            || opening.base_current.len() != registration.segment.base_width
-            || opening.base_next.len() != registration.segment.base_width
-            || opening.aux_current.len() != registration.segment.aux_width
-            || opening.aux_next.len() != registration.segment.aux_width
-            || F::canonical(x.0).is_none()
-            || opening
-                .base_current
-                .iter()
-                .chain(opening.base_next)
-                .chain(opening.aux_current)
-                .chain(opening.aux_next)
-                .any(|value| F::canonical(value.0).is_none())
-        {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
-        }
-        let root =
-            goldilocks_primitive_root_v1(self.common_lde_log2).map_err(map_transparent_error_v1)?;
-        let expected_x = F(GOLDILOCKS_GENERATOR_V1).mul(root.pow(query_index as u128));
-        if x != expected_x {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
-        }
-
+            .ok_or(InternalInvariant)?;
+        validate_opened_query_v1(
+            self.common_lde_log2,
+            registration,
+            query_index,
+            next_query_index,
+            self.next_query_index_v1(registration_index, query_index)?,
+            x,
+            &opening,
+        )?;
         self.ensure_fixed_openings_v1(registration_index, [query_index, next_query_index])?;
-        let cache = self
-            .fixed_openings
-            .get(registration_index)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
-        let current = cache
-            .get(&query_index)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
-        let next = cache
-            .get(&next_query_index)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
-        if current.len() != registration.segment.fixed_width
-            || next.len() != registration.segment.fixed_width
-            || current
-                .iter()
-                .chain(next)
-                .any(|value| F::canonical(value.0).is_none())
-        {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
-        }
+        let (current, _) = cached_vector_fixed_rows_v1(
+            self.fixed_openings
+                .get(registration_index)
+                .ok_or(InternalInvariant)?,
+            [query_index, next_query_index],
+            registration.segment.fixed_width,
+        )?;
         let terminals = self
             .terminals
             .get(binding.p256.signature_v1())
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+            .ok_or(InternalInvariant)?;
         p256_opened_residues_v1(registration, opening, current, self.challenges, terminals)
     }
-
     #[cfg(test)]
     fn cached_openings_v1(&self, registration_index: usize) -> Option<usize> {
         self.fixed_openings
@@ -8137,7 +7441,6 @@ impl<'a> MainP256Log5VerifierConstraintSourceV1<'a> {
             .map(BTreeMap::len)
     }
 }
-
 #[derive(Clone, Copy)]
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 enum MainP256Log16TracePhaseV1<'a> {
@@ -8145,68 +7448,50 @@ enum MainP256Log16TracePhaseV1<'a> {
     Bound(&'a P256MainBoundSourceV1),
 }
 
-/// Borrowed trace replay for MAIN's five window batches and five binding
-/// sinks. The central P-256 source remains the sole owner of private rows.
+/// Borrowed trace replay for MAIN's five window batches and five binding sinks. The central P-256
+/// source remains the sole owner of private rows.
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct MainP256Log16TraceGroupSourceV1<'a> {
-    bindings: Vec<MainP256RegistrationBindingV1>,
+    bindings: Vec<P256Binding>,
     phase: MainP256Log16TracePhaseV1<'a>,
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl<'a> MainP256Log16TraceGroupSourceV1<'a> {
     fn for_base_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         source: &'a P256MainBaseSourceV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
-        validate_p256_main_registration_order_v1(&source.canonical_registrations_v1()?)
-            .map_err(|_| ZkX509StarkErrorV1::P256Witness)?;
+    ) -> Result<Self, StarkError> {
+        validate_p256_order(&source.canonical_registrations_v1()?).map_err(|_| P256Witness)?;
         Ok(Self {
             bindings: canonical_p256_main_log16_bindings_v1(layout)?,
             phase: MainP256Log16TracePhaseV1::Base(source),
         })
     }
-
     fn for_bound_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         source: &'a P256MainBoundSourceV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
-        validate_p256_main_registration_order_v1(&source.canonical_registrations_v1()?)
-            .map_err(|_| ZkX509StarkErrorV1::P256Witness)?;
+    ) -> Result<Self, StarkError> {
+        validate_p256_order(&source.canonical_registrations_v1()?).map_err(|_| P256Witness)?;
         source.post_base_v1()?;
         Ok(Self {
             bindings: canonical_p256_main_log16_bindings_v1(layout)?,
             phase: MainP256Log16TracePhaseV1::Bound(source),
         })
     }
-
-    fn binding_v1(
-        &self,
-        registration: RegisteredSegmentLayoutV1,
-    ) -> Result<MainP256RegistrationBindingV1, ZkX509StarkErrorV1> {
-        let mut matches = self
-            .bindings
-            .iter()
-            .copied()
-            .filter(|binding| binding.main == registration);
-        let binding = matches.next().ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-        if matches.next().is_some() {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
-        }
-        Ok(binding)
+    fn binding_v1(&self, registration: SegmentLayout) -> StarkP256Binding {
+        unique_p256_binding_v1(&self.bindings, registration)
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl MainTraceGroupSourceV1 for MainP256Log16TraceGroupSourceV1<'_> {
     fn native_base_column_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         local_column: usize,
-    ) -> Result<ZeroizingMainTraceColumnV1, ZkX509StarkErrorV1> {
+    ) -> Result<ZeroizingMainTraceColumnV1, StarkError> {
         let binding = self.binding_v1(registration)?;
         if local_column >= registration.segment.base_width {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let mut output = zeroed_main_trace_column_v1(registration.segment.trace_size())?;
         match self.phase {
@@ -8218,50 +7503,46 @@ impl MainTraceGroupSourceV1 for MainP256Log16TraceGroupSourceV1<'_> {
             }
         }
         if output.iter().any(|value| F::canonical(value.0).is_none()) {
-            return Err(ZkX509StarkErrorV1::P256Witness);
+            return Err(P256Witness);
         }
         Ok(output)
     }
-
     fn native_aux_column_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         local_column: usize,
-    ) -> Result<ZeroizingMainTraceColumnV1, ZkX509StarkErrorV1> {
+    ) -> Result<ZeroizingMainTraceColumnV1, StarkError> {
         let binding = self.binding_v1(registration)?;
         if local_column >= registration.segment.aux_width {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let MainP256Log16TracePhaseV1::Bound(source) = self.phase else {
-            return Err(ZkX509StarkErrorV1::TranscriptMismatch);
+            return Err(TranscriptMismatch);
         };
         let mut output = zeroed_main_trace_column_v1(registration.segment.trace_size())?;
         source.fill_aux_column_v1(binding.p256, local_column, &mut output)?;
         if output.iter().any(|value| F::canonical(value.0).is_none()) {
-            return Err(ZkX509StarkErrorV1::P256Witness);
+            return Err(P256Witness);
         }
         Ok(output)
     }
 }
 
-/// Fixed-polynomial streaming and opened-row composition for the bound
-/// log-sixteen prover.
+/// Fixed-polynomial streaming and opened-row composition for the bound log-sixteen prover.
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct MainP256Log16ProverConstraintSourceV1<'a> {
     source: &'a P256MainBoundSourceV1,
-    bindings: Vec<MainP256RegistrationBindingV1>,
+    bindings: Vec<P256Binding>,
     challenges: P256AggregateChallengesV1,
-    terminals: [P256TerminalRegistrationV1; P256_SIGNATURE_COUNT_V1],
+    terminals: [P256Terminals; P256_SIGNATURES],
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl<'a> MainP256Log16ProverConstraintSourceV1<'a> {
     fn for_main_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         source: &'a P256MainBoundSourceV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
-        validate_p256_main_registration_order_v1(&source.canonical_registrations_v1()?)
-            .map_err(|_| ZkX509StarkErrorV1::P256Witness)?;
+    ) -> Result<Self, StarkError> {
+        validate_p256_order(&source.canonical_registrations_v1()?).map_err(|_| P256Witness)?;
         Ok(Self {
             source,
             bindings: canonical_p256_main_log16_bindings_v1(layout)?,
@@ -8269,69 +7550,39 @@ impl<'a> MainP256Log16ProverConstraintSourceV1<'a> {
             terminals: main_p256_terminal_registrations_v1(&source.terminal_claims_v1()?)?,
         })
     }
-
-    fn binding_v1(
-        &self,
-        registration: RegisteredSegmentLayoutV1,
-    ) -> Result<MainP256RegistrationBindingV1, ZkX509StarkErrorV1> {
-        let mut matches = self
-            .bindings
-            .iter()
-            .copied()
-            .filter(|binding| binding.main == registration);
-        let binding = matches.next().ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-        if matches.next().is_some() {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
-        }
-        Ok(binding)
+    fn binding_v1(&self, registration: SegmentLayout) -> StarkP256Binding {
+        unique_p256_binding_v1(&self.bindings, registration)
     }
-
     fn stream_fixed_polynomials_v1(
         &self,
-        mut consume: impl FnMut(
-            RegisteredSegmentLayoutV1,
-            usize,
-            &[F],
-        ) -> Result<(), ZkX509StarkErrorV1>,
-    ) -> Result<(), ZkX509StarkErrorV1> {
+        mut consume: impl FnMut(SegmentLayout, usize, &[F]) -> StarkUnit,
+    ) -> StarkUnit {
         for binding in self.bindings.iter().copied() {
-            let trace_root = goldilocks_primitive_root_v1(binding.main.segment.trace_log2)
-                .map_err(map_transparent_error_v1)?;
+            let trace_root =
+                primitive_root(binding.main.segment.trace_log2).map_err(map_stark_error)?;
             for local_column in 0..binding.main.segment.fixed_width {
                 let mut coefficients =
                     zeroed_main_trace_column_v1(binding.main.segment.trace_size())?;
                 self.source
                     .fill_fixed_column_v1(binding.p256, local_column, &mut coefficients)?;
-                goldilocks_ifft_v1(&mut coefficients, trace_root)
-                    .map_err(map_transparent_error_v1)?;
+                goldilocks_ifft_v1(&mut coefficients, trace_root).map_err(map_stark_error)?;
                 consume(binding.main, local_column, &coefficients)?;
             }
         }
         Ok(())
     }
-
     fn constraint_residues_v1(
         &self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         opening: RegisteredOpenedRowsV1<'_>,
         fixed: &[F],
-    ) -> Result<Vec<F>, ZkX509StarkErrorV1> {
+    ) -> StarkFields {
         let binding = self.binding_v1(registration)?;
         if fixed.len() != registration.segment.fixed_width
-            || opening.base_current.len() != registration.segment.base_width
-            || opening.base_next.len() != registration.segment.base_width
-            || opening.aux_current.len() != registration.segment.aux_width
-            || opening.aux_next.len() != registration.segment.aux_width
-            || opening
-                .base_current
-                .iter()
-                .chain(opening.base_next)
-                .chain(opening.aux_current)
-                .chain(opening.aux_next)
-                .chain(fixed)
-                .any(|value| F::canonical(value.0).is_none())
+            || !canonical_opened_rows_v1(registration, &opening)
+            || fixed.iter().any(|value| F::canonical(value.0).is_none())
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         p256_opened_residues_v1(
             registration,
@@ -8340,59 +7591,56 @@ impl<'a> MainP256Log16ProverConstraintSourceV1<'a> {
             self.challenges,
             self.terminals
                 .get(binding.p256.signature_v1())
-                .ok_or(ZkX509StarkErrorV1::InternalInvariant)?,
+                .ok_or(InternalInvariant)?,
         )
     }
-
     fn composition_value_v1(
         &self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         x: F,
         opening: RegisteredOpenedRowsV1<'_>,
         fixed: &[F],
         alphas: &[E],
-    ) -> Result<E, ZkX509StarkErrorV1> {
+    ) -> StarkExtension {
         if F::canonical(x.0).is_none() || alphas.len() != registration.segment.constraint_count {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let residues = self.constraint_residues_v1(registration, opening, fixed)?;
         accumulator_quotient_value_v1(registration.segment, x, &residues, alphas)
     }
 }
 
-/// Witness-free fixed sampler and opened-row evaluator for all ten canonical
-/// log-sixteen registrations.
+/// Witness-free fixed sampler and opened-row evaluator for all ten canonical log-sixteen
+/// registrations.
 ///
-/// Each registration owns an independent bounded cache. Missing rows are
-/// sampled into a temporary map and committed only after every generated
-/// opening succeeds.
+/// Each registration owns an independent bounded cache. Missing rows are sampled into a temporary
+/// map and committed only after every generated opening succeeds.
 struct MainP256Log16VerifierConstraintSourceV1<'a> {
-    bindings: Vec<MainP256RegistrationBindingV1>,
+    bindings: Vec<P256Binding>,
     common_lde_log2: u8,
     fixed: &'a P256MainVerifierFixedSourceV1,
     challenges: P256AggregateChallengesV1,
-    terminals: [P256TerminalRegistrationV1; P256_SIGNATURE_COUNT_V1],
+    terminals: [P256Terminals; P256_SIGNATURES],
     fixed_openings: Vec<BTreeMap<usize, Vec<F>>>,
 }
-
 impl<'a> MainP256Log16VerifierConstraintSourceV1<'a> {
     fn for_main_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         fixed: &'a P256MainVerifierFixedSourceV1,
-        post_base: ZkX509CredentialMainPostBaseChallengesV1,
+        post_base: MainChallenges,
         claims: &ZkX509P256TerminalClaimsV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+    ) -> Result<Self, StarkError> {
         let bindings = canonical_p256_main_log16_bindings_v1(layout)?;
         if bindings.iter().any(|binding| {
             layout.common_lde_log2 < binding.main.segment.lde_log2
                 || binding.main.segment.trace_log2 != P256_WINDOW_AGGREGATE_TRACE_LOG2_V1
         }) {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let mut fixed_openings = Vec::new();
         fixed_openings
             .try_reserve_exact(P256_MAIN_LOG16_REGISTRATION_COUNT_V1)
-            .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+            .map_err(|_| AllocationFailure)?;
         fixed_openings.resize_with(P256_MAIN_LOG16_REGISTRATION_COUNT_V1, BTreeMap::new);
         Ok(Self {
             bindings,
@@ -8403,85 +7651,45 @@ impl<'a> MainP256Log16VerifierConstraintSourceV1<'a> {
             fixed_openings,
         })
     }
-
-    fn common_lde_size_v1(&self) -> Result<usize, ZkX509StarkErrorV1> {
-        1_usize
-            .checked_shl(u32::from(self.common_lde_log2))
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)
+    fn common_lde_size_v1(&self) -> StarkIndex {
+        checked_lde_size_v1(self.common_lde_log2)
     }
-
-    fn binding_index_v1(
-        &self,
-        registration: RegisteredSegmentLayoutV1,
-    ) -> Result<usize, ZkX509StarkErrorV1> {
-        let mut matches = self
-            .bindings
-            .iter()
-            .enumerate()
-            .filter(|(_, binding)| binding.main == registration)
-            .map(|(index, _)| index);
-        let index = matches.next().ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-        if matches.next().is_some() {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
-        }
-        Ok(index)
+    fn binding_index_v1(&self, registration: SegmentLayout) -> StarkIndex {
+        unique_p256_binding_index_v1(&self.bindings, registration)
     }
-
-    fn next_query_index_v1(
-        &self,
-        registration_index: usize,
-        query_index: usize,
-    ) -> Result<usize, ZkX509StarkErrorV1> {
+    fn next_query_index_v1(&self, registration_index: usize, query_index: usize) -> StarkIndex {
         let registration = self
             .bindings
             .get(registration_index)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?
+            .ok_or(ProfileMismatch)?
             .main;
         let stride_log2 = self
             .common_lde_log2
             .checked_sub(registration.segment.trace_log2)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+            .ok_or(ProfileMismatch)?;
         let stride = 1_usize
             .checked_shl(u32::from(stride_log2))
             .filter(|stride| *stride == P256_MAIN_LOG16_NEXT_STRIDE_V1)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-        Ok(query_index
-            .checked_add(stride)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?
-            % self.common_lde_size_v1()?)
+            .ok_or(ProfileMismatch)?;
+        Ok(query_index.checked_add(stride).ok_or(ProfileMismatch)? % self.common_lde_size_v1()?)
     }
-
     fn ensure_fixed_openings_v1(
         &mut self,
         registration_index: usize,
         indices: [usize; 2],
-    ) -> Result<(), ZkX509StarkErrorV1> {
+    ) -> StarkUnit {
         let binding = *self
             .bindings
             .get(registration_index)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+            .ok_or(ProfileMismatch)?;
         let cache = self
             .fixed_openings
             .get(registration_index)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
-        let mut missing = indices
-            .into_iter()
-            .filter(|index| !cache.contains_key(index))
-            .collect::<Vec<_>>();
-        missing.sort_unstable();
-        missing.dedup();
+            .ok_or(InternalInvariant)?;
+        let missing = missing_vector_fixed_openings_v1(cache, indices)?;
         if missing.is_empty() {
             return Ok(());
         }
-        if cache
-            .len()
-            .checked_add(missing.len())
-            .filter(|count| *count <= VERIFIER_GENERATED_FIXED_MAX_SAMPLED_OPENINGS_V1)
-            .is_none()
-        {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
-        }
-
         let sampled = match binding.p256.adapter_v1() {
             P256MainAdapterV1::WindowBatch => {
                 sampled_verifier_generated_fixed_openings_v1::<P256_WINDOW_AGGREGATE_FIXED_WIDTH_V1>(
@@ -8492,7 +7700,7 @@ impl<'a> MainP256Log16VerifierConstraintSourceV1<'a> {
                         self.fixed
                             .fixed_row_v1(binding.p256, row)?
                             .try_into()
-                            .map_err(|_: Vec<F>| ZkX509StarkErrorV1::InternalInvariant)
+                            .map_err(|_: Vec<F>| InternalInvariant)
                     },
                 )?
             }
@@ -8505,82 +7713,49 @@ impl<'a> MainP256Log16VerifierConstraintSourceV1<'a> {
                         self.fixed
                             .fixed_row_v1(binding.p256, row)?
                             .try_into()
-                            .map_err(|_: Vec<F>| ZkX509StarkErrorV1::InternalInvariant)
+                            .map_err(|_: Vec<F>| InternalInvariant)
                     },
                 )?
             }
-            _ => return Err(ZkX509StarkErrorV1::InternalInvariant),
+            _ => return Err(InternalInvariant),
         };
-        let cache = self
-            .fixed_openings
-            .get_mut(registration_index)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
-        if sampled.keys().any(|index| cache.contains_key(index)) {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
-        }
-        cache.extend(sampled);
-        Ok(())
+        install_vector_fixed_openings_v1(
+            self.fixed_openings
+                .get_mut(registration_index)
+                .ok_or(InternalInvariant)?,
+            sampled,
+        )
     }
-
     fn constraint_residues_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         query_index: usize,
         next_query_index: usize,
         x: F,
         opening: RegisteredOpenedRowsV1<'_>,
-    ) -> Result<Vec<F>, ZkX509StarkErrorV1> {
+    ) -> StarkFields {
         let registration_index = self.binding_index_v1(registration)?;
         let binding = *self
             .bindings
             .get(registration_index)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
-        let common_lde_size = self.common_lde_size_v1()?;
-        if query_index >= common_lde_size
-            || next_query_index >= common_lde_size
-            || next_query_index != self.next_query_index_v1(registration_index, query_index)?
-            || opening.base_current.len() != registration.segment.base_width
-            || opening.base_next.len() != registration.segment.base_width
-            || opening.aux_current.len() != registration.segment.aux_width
-            || opening.aux_next.len() != registration.segment.aux_width
-            || F::canonical(x.0).is_none()
-            || opening
-                .base_current
-                .iter()
-                .chain(opening.base_next)
-                .chain(opening.aux_current)
-                .chain(opening.aux_next)
-                .any(|value| F::canonical(value.0).is_none())
-        {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
-        }
-        let root =
-            goldilocks_primitive_root_v1(self.common_lde_log2).map_err(map_transparent_error_v1)?;
-        let expected_x = F(GOLDILOCKS_GENERATOR_V1).mul(root.pow(query_index as u128));
-        if x != expected_x {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
-        }
-
+            .ok_or(InternalInvariant)?;
+        validate_opened_query_v1(
+            self.common_lde_log2,
+            registration,
+            query_index,
+            next_query_index,
+            self.next_query_index_v1(registration_index, query_index)?,
+            x,
+            &opening,
+        )?;
         self.ensure_fixed_openings_v1(registration_index, [query_index, next_query_index])?;
-        let cache = self
-            .fixed_openings
-            .get(registration_index)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
-        let current = cache
-            .get(&query_index)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
-        let next = cache
-            .get(&next_query_index)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
-        if current.len() != registration.segment.fixed_width
-            || next.len() != registration.segment.fixed_width
-            || current
-                .iter()
-                .chain(next)
-                .any(|value| F::canonical(value.0).is_none())
-        {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
-        }
+        let (current, _) = cached_vector_fixed_rows_v1(
+            self.fixed_openings
+                .get(registration_index)
+                .ok_or(InternalInvariant)?,
+            [query_index, next_query_index],
+            registration.segment.fixed_width,
+        )?;
         p256_opened_residues_v1(
             registration,
             opening,
@@ -8588,10 +7763,9 @@ impl<'a> MainP256Log16VerifierConstraintSourceV1<'a> {
             self.challenges,
             self.terminals
                 .get(binding.p256.signature_v1())
-                .ok_or(ZkX509StarkErrorV1::InternalInvariant)?,
+                .ok_or(InternalInvariant)?,
         )
     }
-
     #[cfg(test)]
     fn cached_openings_v1(&self, registration_index: usize) -> Option<usize> {
         self.fixed_openings
@@ -8599,54 +7773,50 @@ impl<'a> MainP256Log16VerifierConstraintSourceV1<'a> {
             .map(BTreeMap::len)
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn map_main_sha_source_error_v1(
     error: super::sha_call_bus_stark::ZkX509ShaCallBusStarkErrorV1,
-) -> ZkX509StarkErrorV1 {
+) -> StarkError {
     use super::sha_call_bus_stark::ZkX509ShaCallBusStarkErrorV1 as Error;
     match error {
-        Error::Resource => ZkX509StarkErrorV1::AllocationFailure,
-        Error::Phase => ZkX509StarkErrorV1::TranscriptMismatch,
-        Error::Challenge => ZkX509StarkErrorV1::TranscriptMismatch,
+        Error::Resource => AllocationFailure,
+        Error::Phase => TranscriptMismatch,
+        Error::Challenge => TranscriptMismatch,
         Error::Topology
         | Error::LengthOrPadding
         | Error::InactiveCall
         | Error::Digest
-        | Error::Terminal => ZkX509StarkErrorV1::AccumulatorWitness,
+        | Error::Terminal => AccumulatorWitness,
         #[cfg(test)]
-        Error::Event => ZkX509StarkErrorV1::AccumulatorWitness,
+        Error::Event => AccumulatorWitness,
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn map_main_rfc_source_error_v1(
     error: super::rfc5280_stark::ZkX509Rfc5280StarkErrorV1,
-) -> ZkX509StarkErrorV1 {
+) -> StarkError {
     use super::rfc5280_stark::ZkX509Rfc5280StarkErrorV1 as Error;
     match error {
-        Error::Resource => ZkX509StarkErrorV1::AllocationFailure,
-        Error::Challenge => ZkX509StarkErrorV1::TranscriptMismatch,
+        Error::Resource => AllocationFailure,
+        Error::Challenge => TranscriptMismatch,
         Error::Shape
         | Error::Grammar
         | Error::Semantic
         | Error::Source
         | Error::Output
-        | Error::TerminalClaim => ZkX509StarkErrorV1::DerWitness,
+        | Error::TerminalClaim => DerWitness,
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn main_log19_sha_base_sources_v1<'a>(
     schedule: &'a ZkX509ShaCallScheduleV1,
     witnesses: &'a [ZkX509ShaCallWitnessV1; super::sha_call_bus_stark::ZK_X509_SHA_CALL_COUNT_V1],
-) -> Result<[ZkX509ShaBatchSegmentBaseSourceV1<'a>; ZK_X509_SHA_SEGMENT_COUNT_V1], ZkX509StarkErrorV1>
-{
+) -> Result<[ZkX509ShaBatchSegmentBaseSourceV1<'a>; SHA_SEGMENTS], StarkError> {
     let mut sources = Vec::new();
     sources
-        .try_reserve_exact(ZK_X509_SHA_SEGMENT_COUNT_V1)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
-    for segment in 0..ZK_X509_SHA_SEGMENT_COUNT_V1 {
+        .try_reserve_exact(SHA_SEGMENTS)
+        .map_err(|_| AllocationFailure)?;
+    for segment in 0..SHA_SEGMENTS {
         sources.push(
             ZkX509ShaBatchSegmentBaseSourceV1::new_v1(schedule, witnesses, segment)
                 .map_err(map_main_sha_source_error_v1)?,
@@ -8654,38 +7824,34 @@ fn main_log19_sha_base_sources_v1<'a>(
     }
     sources
         .try_into()
-        .map_err(|_: Vec<ZkX509ShaBatchSegmentBaseSourceV1<'a>>| {
-            ZkX509StarkErrorV1::InternalInvariant
-        })
+        .map_err(|_: Vec<ZkX509ShaBatchSegmentBaseSourceV1<'a>>| InternalInvariant)
 }
 
 /// Challenge-independent owner of the complete mixed native-log19 MAIN group.
 ///
-/// Strict DER, RFC 5280, the four SHA registrations, and all fifteen P-256
-/// registrations are routed from the verifier-owned registration.  The type
-/// deliberately has no auxiliary-column implementation: a successful X5B1
-/// transition consumes it and returns [`MainLog19BoundTraceGroupSourceV1`].
+/// Strict DER, RFC 5280, the four SHA registrations, and all fifteen P-256 registrations are routed
+/// from the verifier-owned registration.  The type deliberately has no auxiliary-column
+/// implementation: a successful X5B1 transition consumes it and returns
+/// [`MainLog19BoundTraceGroupSourceV1`].
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct MainLog19BaseTraceGroupSourceV1<'assembly, 'source> {
-    registrations: Vec<RegisteredSegmentLayoutV1>,
-    p256_bindings: Vec<MainP256RegistrationBindingV1>,
+    registrations: Vec<SegmentLayout>,
+    p256_bindings: Vec<P256Binding>,
     der: &'assembly ZkX509DerStarkBaseV1,
     rfc: &'assembly ZkX509Rfc5280StarkBaseMaterialV1,
-    sha: &'source [ZkX509ShaBatchSegmentBaseSourceV1<'assembly>; ZK_X509_SHA_SEGMENT_COUNT_V1],
+    sha: &'source [ZkX509ShaBatchSegmentBaseSourceV1<'assembly>; SHA_SEGMENTS],
     p256: &'source P256MainBaseSourceV1,
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl<'assembly, 'source> MainLog19BaseTraceGroupSourceV1<'assembly, 'source> {
     fn for_main_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         assembly: &'assembly ZkX509MainTraceAssemblyV1,
-        sha: &'source [ZkX509ShaBatchSegmentBaseSourceV1<'assembly>; ZK_X509_SHA_SEGMENT_COUNT_V1],
+        sha: &'source [ZkX509ShaBatchSegmentBaseSourceV1<'assembly>; SHA_SEGMENTS],
         p256: &'source P256MainBaseSourceV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+    ) -> Result<Self, StarkError> {
         validate_zk_x509_main_verifier_profile_v1(assembly.verifier_profile)?;
-        validate_p256_main_registration_order_v1(&p256.canonical_registrations_v1()?)
-            .map_err(|_| ZkX509StarkErrorV1::P256Witness)?;
+        validate_p256_order(&p256.canonical_registrations_v1()?).map_err(|_| P256Witness)?;
         Ok(Self {
             registrations: canonical_main_log19_registrations_v1(layout)?,
             p256_bindings: canonical_p256_main_log19_bindings_v1(layout)?,
@@ -8695,55 +7861,27 @@ impl<'assembly, 'source> MainLog19BaseTraceGroupSourceV1<'assembly, 'source> {
             p256,
         })
     }
-
-    fn registration_index_v1(
-        &self,
-        registration: RegisteredSegmentLayoutV1,
-    ) -> Result<usize, ZkX509StarkErrorV1> {
-        let mut matches = self
-            .registrations
-            .iter()
-            .enumerate()
-            .filter(|(_, candidate)| **candidate == registration)
-            .map(|(index, _)| index);
-        let index = matches.next().ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-        if matches.next().is_some() {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
-        }
-        Ok(index)
+    fn registration_index_v1(&self, registration: SegmentLayout) -> StarkIndex {
+        unique_registration_index_v1(&self.registrations, registration)
     }
-
-    fn p256_binding_v1(
-        &self,
-        registration: RegisteredSegmentLayoutV1,
-    ) -> Result<MainP256RegistrationBindingV1, ZkX509StarkErrorV1> {
-        let mut matches = self
-            .p256_bindings
-            .iter()
-            .copied()
-            .filter(|binding| binding.main == registration);
-        let binding = matches.next().ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-        if matches.next().is_some() {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
-        }
-        Ok(binding)
+    fn p256_binding_v1(&self, registration: SegmentLayout) -> StarkP256Binding {
+        unique_p256_binding_v1(&self.p256_bindings, registration)
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl MainTraceGroupSourceV1 for MainLog19BaseTraceGroupSourceV1<'_, '_> {
     fn native_base_column_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         local_column: usize,
-    ) -> Result<ZeroizingMainTraceColumnV1, ZkX509StarkErrorV1> {
+    ) -> Result<ZeroizingMainTraceColumnV1, StarkError> {
         let registration_index = self.registration_index_v1(registration)?;
         if local_column >= registration.segment.base_width {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let column = match registration_index {
             0 => build_zk_x509_der_stark_native_base_column_v1(self.der, local_column)
-                .map_err(ZkX509StarkErrorV1::from)?,
+                .map_err(StarkError::from)?,
             1 => self
                 .rfc
                 .build_base_column(local_column)
@@ -8766,16 +7904,14 @@ impl MainTraceGroupSourceV1 for MainLog19BaseTraceGroupSourceV1<'_, '_> {
         };
         Ok(ZeroizingMainTraceColumnV1(column))
     }
-
     fn native_aux_column_v1(
         &mut self,
-        _registration: RegisteredSegmentLayoutV1,
+        _registration: SegmentLayout,
         _local_column: usize,
-    ) -> Result<ZeroizingMainTraceColumnV1, ZkX509StarkErrorV1> {
-        Err(ZkX509StarkErrorV1::TranscriptMismatch)
+    ) -> Result<ZeroizingMainTraceColumnV1, StarkError> {
+        Err(TranscriptMismatch)
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn zeroize_main_der_trace_v1(trace: &mut ZkX509DerStarkTraceV1) {
     trace.base.zeroize_private_v1();
@@ -8784,25 +7920,20 @@ fn zeroize_main_der_trace_v1(trace: &mut ZkX509DerStarkTraceV1) {
     }
     trace.aux_rows.clear();
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct ZeroizingMainDerTraceGuardV1(Option<ZkX509DerStarkTraceV1>);
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl ZeroizingMainDerTraceGuardV1 {
     fn new_v1(trace: ZkX509DerStarkTraceV1) -> Self {
         Self(Some(trace))
     }
-
-    fn trace_v1(&self) -> Result<&ZkX509DerStarkTraceV1, ZkX509StarkErrorV1> {
-        self.0.as_ref().ok_or(ZkX509StarkErrorV1::InternalInvariant)
+    fn trace_v1(&self) -> Result<&ZkX509DerStarkTraceV1, StarkError> {
+        self.0.as_ref().ok_or(InternalInvariant)
     }
-
-    fn take_v1(&mut self) -> Result<ZkX509DerStarkTraceV1, ZkX509StarkErrorV1> {
-        self.0.take().ok_or(ZkX509StarkErrorV1::InternalInvariant)
+    fn take_v1(&mut self) -> Result<ZkX509DerStarkTraceV1, StarkError> {
+        self.0.take().ok_or(InternalInvariant)
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl Drop for ZeroizingMainDerTraceGuardV1 {
     fn drop(&mut self) {
@@ -8815,52 +7946,49 @@ impl Drop for ZeroizingMainDerTraceGuardV1 {
 
 /// Challenge-bound owner of the complete mixed native-log19 MAIN group.
 ///
-/// Construction consumes the pre-X5B1 owner and requires both the outer
-/// credential binding and the P-256 capability bound by that same token.
+/// Construction consumes the pre-X5B1 owner and requires both the outer credential binding and the
+/// P-256 capability bound by that same token.
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct MainLog19BoundTraceGroupSourceV1<'a> {
-    registrations: Vec<RegisteredSegmentLayoutV1>,
-    p256_bindings: Vec<MainP256RegistrationBindingV1>,
+    registrations: Vec<SegmentLayout>,
+    p256_bindings: Vec<P256Binding>,
     der: ZkX509DerStarkTraceV1,
     der_fixed: ZkX509DerStarkFixedScheduleV1,
     rfc: ZkX509Rfc5280StarkColumnProviderV1<'a>,
-    sha_base: [ZkX509ShaBatchSegmentBaseSourceV1<'a>; ZK_X509_SHA_SEGMENT_COUNT_V1],
-    sha_aux: [ZkX509ShaBatchSegmentAuxSourceV1<'a>; ZK_X509_SHA_SEGMENT_COUNT_V1],
+    sha_base: [ZkX509ShaBatchSegmentBaseSourceV1<'a>; SHA_SEGMENTS],
+    sha_aux: [ZkX509ShaBatchSegmentAuxSourceV1<'a>; SHA_SEGMENTS],
     sha_fixed: ZkX509ShaBatchFixedProviderV1,
     p256: P256MainBoundSourceV1,
-    post_base: ZkX509CredentialMainPostBaseChallengesV1,
+    post_base: MainChallenges,
     claims: ZkX509MainTerminalClaimsV1,
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl<'a> MainLog19BoundTraceGroupSourceV1<'a> {
-    /// Consume every challenge-independent log19 child exactly once under the
-    /// credential-derived X5B1 binding.
+    /// Consume every challenge-independent log19 child exactly once under the credential-derived
+    /// X5B1 binding.
     ///
-    /// This is deliberately the only transition into the bound mixed group.
-    /// In particular, callers cannot provide a separately bound P-256 source:
-    /// P-256 and all four SHA segments are transitioned here from the same
-    /// opaque credential capability.
+    /// This is deliberately the only transition into the bound mixed group. In particular, callers
+    /// cannot provide a separately bound P-256 source: P-256 and all four SHA segments are
+    /// transitioned here from the same opaque credential capability.
     fn bind_from_phase_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         assembly: &'a ZkX509MainTraceAssemblyV1,
-        mut sha: [ZkX509ShaBatchSegmentBaseSourceV1<'a>; ZK_X509_SHA_SEGMENT_COUNT_V1],
+        mut sha: [ZkX509ShaBatchSegmentBaseSourceV1<'a>; SHA_SEGMENTS],
         mut p256: P256MainBaseSourceV1,
         binding: ZkX509CredentialPreAuxBindingV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+    ) -> Result<Self, StarkError> {
         validate_zk_x509_main_verifier_profile_v1(assembly.verifier_profile)?;
         let registrations = canonical_main_log19_registrations_v1(layout)?;
         let p256_bindings = canonical_p256_main_log19_bindings_v1(layout)?;
         let post_base = binding.main_post_base();
         let p256 = p256.bind_v1(post_base)?;
         if p256.post_base_v1()? != post_base {
-            return Err(ZkX509StarkErrorV1::TranscriptMismatch);
+            return Err(TranscriptMismatch);
         }
-
         let mut sha_aux = Vec::new();
         sha_aux
-            .try_reserve_exact(ZK_X509_SHA_SEGMENT_COUNT_V1)
-            .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+            .try_reserve_exact(SHA_SEGMENTS)
+            .map_err(|_| AllocationFailure)?;
         for source in &mut sha {
             sha_aux.push(
                 source
@@ -8868,15 +7996,12 @@ impl<'a> MainLog19BoundTraceGroupSourceV1<'a> {
                     .map_err(map_main_sha_source_error_v1)?,
             );
         }
-        let sha_aux: [ZkX509ShaBatchSegmentAuxSourceV1<'a>; ZK_X509_SHA_SEGMENT_COUNT_V1] = sha_aux
+        let sha_aux: [ZkX509ShaBatchSegmentAuxSourceV1<'a>; SHA_SEGMENTS] = sha_aux
             .try_into()
-            .map_err(|_: Vec<ZkX509ShaBatchSegmentAuxSourceV1<'a>>| {
-                ZkX509StarkErrorV1::InternalInvariant
-            })?;
-
+            .map_err(|_: Vec<ZkX509ShaBatchSegmentAuxSourceV1<'a>>| InternalInvariant)?;
         let mut der = ZeroizingMainDerTraceGuardV1::new_v1(
             build_zk_x509_der_stark_trace_v1(assembly.der_base.clone(), post_base.der())
-                .map_err(ZkX509StarkErrorV1::from)?,
+                .map_err(StarkError::from)?,
         );
         let rfc = ZkX509Rfc5280StarkColumnProviderV1::new_v1(
             &assembly.rfc_base,
@@ -8887,30 +8012,27 @@ impl<'a> MainLog19BoundTraceGroupSourceV1<'a> {
         let mut sha_segments = Vec::new();
         let mut ca_calls = Vec::new();
         sha_segments
-            .try_reserve_exact(ZK_X509_SHA_SEGMENT_COUNT_V1)
-            .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+            .try_reserve_exact(SHA_SEGMENTS)
+            .map_err(|_| AllocationFailure)?;
         ca_calls
             .try_reserve_exact(ZK_X509_SHA_CA_CALL_COUNT_V1)
-            .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+            .map_err(|_| AllocationFailure)?;
         for (segment, source) in sha_aux.iter().enumerate() {
-            let mut column = zeroed_main_trace_column_v1(ZK_X509_DER_STARK_TRACE_SIZE_V1)?;
+            let mut column = zeroed_main_trace_column_v1(DER_TRACE_SIZE)?;
             let terminals = source
                 .fill_aux_column_with_air_terminals_v1(segment, 0, &mut column)
                 .map_err(map_main_sha_source_error_v1)?;
             sha_segments.push(terminals.segment);
             ca_calls.extend(terminals.ca_call_boundaries);
         }
-        let sha_segments: [ZkX509ShaSegmentTerminalV1; ZK_X509_SHA_SEGMENT_COUNT_V1] = sha_segments
+        let sha_segments: [ZkX509ShaSegmentTerminalV1; SHA_SEGMENTS] = sha_segments
             .try_into()
-            .map_err(|_: Vec<ZkX509ShaSegmentTerminalV1>| ZkX509StarkErrorV1::InternalInvariant)?;
+            .map_err(|_: Vec<ZkX509ShaSegmentTerminalV1>| InternalInvariant)?;
         let ca_calls: [ZkX509ShaCallBoundaryTerminalV1; ZK_X509_SHA_CA_CALL_COUNT_V1] = ca_calls
             .try_into()
-            .map_err(|_: Vec<ZkX509ShaCallBoundaryTerminalV1>| {
-                ZkX509StarkErrorV1::InternalInvariant
-            })?;
+            .map_err(|_: Vec<ZkX509ShaCallBoundaryTerminalV1>| InternalInvariant)?;
         let claims = ZkX509MainTerminalClaimsV1 {
-            der: zk_x509_der_stark_terminal_claims_v1(der.trace_v1()?)
-                .map_err(ZkX509StarkErrorV1::from)?,
+            der: zk_x509_der_stark_terminal_claims_v1(der.trace_v1()?).map_err(StarkError::from)?,
             rfc5280: rfc.terminal_claims_v1(),
             sha: ZkX509ShaSegmentTerminalClaimsV1::from_sha_air_terminals_v1(
                 sha_segments,
@@ -8922,16 +8044,15 @@ impl<'a> MainLog19BoundTraceGroupSourceV1<'a> {
         validate_zk_x509_der_rfc_terminal_equalities_v1(claims.der, claims.rfc5280)
             .map_err(map_main_rfc_source_error_v1)?;
         if !zk_x509_main_rfc_sha_terminal_products_match_v1(claims.rfc5280, claims.sha) {
-            return Err(ZkX509StarkErrorV1::TranscriptMismatch);
+            return Err(TranscriptMismatch);
         }
         let der_fixed = compile_zk_x509_der_stark_fixed_schedule_v1(ZkX509DerStarkShapeV1)
-            .map_err(ZkX509StarkErrorV1::from)?;
+            .map_err(StarkError::from)?;
         let sha_base =
             main_log19_sha_base_sources_v1(&assembly.sha_schedule, &assembly.sha_witnesses)?;
         let sha_fixed = ZkX509ShaBatchFixedProviderV1::new_v1(assembly.sha_schedule.shape())
             .map_err(map_main_sha_source_error_v1)?;
         let der = der.take_v1()?;
-
         Ok(Self {
             registrations,
             p256_bindings,
@@ -8946,60 +8067,30 @@ impl<'a> MainLog19BoundTraceGroupSourceV1<'a> {
             claims,
         })
     }
-
-    fn registration_index_v1(
-        &self,
-        registration: RegisteredSegmentLayoutV1,
-    ) -> Result<usize, ZkX509StarkErrorV1> {
-        let mut matches = self
-            .registrations
-            .iter()
-            .enumerate()
-            .filter(|(_, candidate)| **candidate == registration)
-            .map(|(index, _)| index);
-        let index = matches.next().ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-        if matches.next().is_some() {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
-        }
-        Ok(index)
+    fn registration_index_v1(&self, registration: SegmentLayout) -> StarkIndex {
+        unique_registration_index_v1(&self.registrations, registration)
     }
-
-    fn p256_binding_v1(
-        &self,
-        registration: RegisteredSegmentLayoutV1,
-    ) -> Result<MainP256RegistrationBindingV1, ZkX509StarkErrorV1> {
-        let mut matches = self
-            .p256_bindings
-            .iter()
-            .copied()
-            .filter(|binding| binding.main == registration);
-        let binding = matches.next().ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-        if matches.next().is_some() {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
-        }
-        Ok(binding)
+    fn p256_binding_v1(&self, registration: SegmentLayout) -> StarkP256Binding {
+        unique_p256_binding_v1(&self.p256_bindings, registration)
     }
-
     const fn terminal_claims_v1(&self) -> ZkX509MainTerminalClaimsV1 {
         self.claims
     }
-
     fn zeroize_private_v1(&mut self) {
         zeroize_main_der_trace_v1(&mut self.der);
     }
-
     fn native_fixed_column_v1(
         &self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         local_column: usize,
-    ) -> Result<ZeroizingMainTraceColumnV1, ZkX509StarkErrorV1> {
+    ) -> Result<ZeroizingMainTraceColumnV1, StarkError> {
         let registration_index = self.registration_index_v1(registration)?;
         if local_column >= registration.segment.fixed_width {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let column = match registration_index {
             0 => build_zk_x509_der_stark_native_fixed_column_v1(&self.der_fixed, local_column)
-                .map_err(ZkX509StarkErrorV1::from)?,
+                .map_err(StarkError::from)?,
             1 => self
                 .rfc
                 .build_fixed_column_v1(local_column)
@@ -9026,28 +8117,26 @@ impl<'a> MainLog19BoundTraceGroupSourceV1<'a> {
         Ok(ZeroizingMainTraceColumnV1(column))
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl Drop for MainLog19BoundTraceGroupSourceV1<'_> {
     fn drop(&mut self) {
         self.zeroize_private_v1();
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl MainTraceGroupSourceV1 for MainLog19BoundTraceGroupSourceV1<'_> {
     fn native_base_column_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         local_column: usize,
-    ) -> Result<ZeroizingMainTraceColumnV1, ZkX509StarkErrorV1> {
+    ) -> Result<ZeroizingMainTraceColumnV1, StarkError> {
         let registration_index = self.registration_index_v1(registration)?;
         if local_column >= registration.segment.base_width {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let column = match registration_index {
             0 => build_zk_x509_der_stark_native_base_column_v1(&self.der.base, local_column)
-                .map_err(ZkX509StarkErrorV1::from)?,
+                .map_err(StarkError::from)?,
             1 => self
                 .rfc
                 .build_base_column_v1(local_column)
@@ -9070,19 +8159,18 @@ impl MainTraceGroupSourceV1 for MainLog19BoundTraceGroupSourceV1<'_> {
         };
         Ok(ZeroizingMainTraceColumnV1(column))
     }
-
     fn native_aux_column_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         local_column: usize,
-    ) -> Result<ZeroizingMainTraceColumnV1, ZkX509StarkErrorV1> {
+    ) -> Result<ZeroizingMainTraceColumnV1, StarkError> {
         let registration_index = self.registration_index_v1(registration)?;
         if local_column >= registration.segment.aux_width {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let column = match registration_index {
             0 => build_zk_x509_der_stark_native_aux_column_v1(&self.der, local_column)
-                .map_err(ZkX509StarkErrorV1::from)?,
+                .map_err(StarkError::from)?,
             1 => self
                 .rfc
                 .build_aux_column_v1(local_column)
@@ -9107,29 +8195,27 @@ impl MainTraceGroupSourceV1 for MainLog19BoundTraceGroupSourceV1<'_> {
     }
 }
 
-/// Native fixed-polynomial and quotient owner for the complete mixed log19
-/// prover group.
+/// Native fixed-polynomial and quotient owner for the complete mixed log19 prover group.
 ///
-/// The source borrows the already-bound trace owner, so it is impossible to
-/// evaluate a challenge-dependent residue against a pre-X5B1 trace.
+/// The source borrows the already-bound trace owner, so it is impossible to evaluate a
+/// challenge-dependent residue against a pre-X5B1 trace.
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct MainLog19ProverConstraintSourceV1<'a, 'source> {
     source: &'source MainLog19BoundTraceGroupSourceV1<'a>,
     der_public: ZkX509DerStarkPublicTerminalsV1,
     p256_challenges: P256AggregateChallengesV1,
-    p256_terminals: [P256TerminalRegistrationV1; P256_SIGNATURE_COUNT_V1],
+    p256_terminals: [P256Terminals; P256_SIGNATURES],
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl<'a, 'source> MainLog19ProverConstraintSourceV1<'a, 'source> {
     fn for_main_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         source: &'source MainLog19BoundTraceGroupSourceV1<'a>,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+    ) -> Result<Self, StarkError> {
         if canonical_main_log19_registrations_v1(layout)? != source.registrations
             || source.p256.post_base_v1()? != source.post_base
         {
-            return Err(ZkX509StarkErrorV1::TranscriptMismatch);
+            return Err(TranscriptMismatch);
         }
         Ok(Self {
             source,
@@ -9137,110 +8223,77 @@ impl<'a, 'source> MainLog19ProverConstraintSourceV1<'a, 'source> {
                 &ZkX509DerStarkShapeV1,
                 source.post_base.der(),
             )
-            .map_err(ZkX509StarkErrorV1::from)?,
+            .map_err(StarkError::from)?,
             p256_challenges: p256_aggregate_challenges_from_post_base_v1(source.post_base)?,
             p256_terminals: main_p256_terminal_registrations_v1(&source.claims.p256)?,
         })
     }
-
     fn stream_fixed_polynomials_v1(
         &self,
-        mut consume: impl FnMut(
-            RegisteredSegmentLayoutV1,
-            usize,
-            &[F],
-        ) -> Result<(), ZkX509StarkErrorV1>,
-    ) -> Result<(), ZkX509StarkErrorV1> {
+        mut consume: impl FnMut(SegmentLayout, usize, &[F]) -> StarkUnit,
+    ) -> StarkUnit {
         for registration in self.source.registrations.iter().copied() {
-            let trace_root = goldilocks_primitive_root_v1(registration.segment.trace_log2)
-                .map_err(map_transparent_error_v1)?;
+            let trace_root =
+                primitive_root(registration.segment.trace_log2).map_err(map_stark_error)?;
             for local_column in 0..registration.segment.fixed_width {
                 let mut coefficients = self
                     .source
                     .native_fixed_column_v1(registration, local_column)?;
-                goldilocks_ifft_v1(&mut coefficients, trace_root)
-                    .map_err(map_transparent_error_v1)?;
+                goldilocks_ifft_v1(&mut coefficients, trace_root).map_err(map_stark_error)?;
                 consume(registration, local_column, &coefficients)?;
             }
         }
         Ok(())
     }
-
     fn constraint_residues_v1(
         &self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         opening: RegisteredOpenedRowsV1<'_>,
         fixed_current: &[F],
         fixed_next: &[F],
-    ) -> Result<Vec<F>, ZkX509StarkErrorV1> {
+    ) -> StarkFields {
         let registration_index = self.source.registration_index_v1(registration)?;
         if fixed_current.len() != registration.segment.fixed_width
             || fixed_next.len() != registration.segment.fixed_width
-            || opening.base_current.len() != registration.segment.base_width
-            || opening.base_next.len() != registration.segment.base_width
-            || opening.aux_current.len() != registration.segment.aux_width
-            || opening.aux_next.len() != registration.segment.aux_width
-            || opening
-                .base_current
+            || !canonical_opened_rows_v1(registration, &opening)
+            || fixed_current
                 .iter()
-                .chain(opening.base_next)
-                .chain(opening.aux_current)
-                .chain(opening.aux_next)
-                .chain(fixed_current)
                 .chain(fixed_next)
                 .any(|value| F::canonical(value.0).is_none())
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let residues = match registration_index {
             0 => evaluate_zk_x509_der_stark_residues_v1(
                 opening
                     .base_current
                     .try_into()
-                    .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
-                opening
-                    .base_next
-                    .try_into()
-                    .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+                    .map_err(|_| ProfileMismatch)?,
+                opening.base_next.try_into().map_err(|_| ProfileMismatch)?,
                 opening
                     .aux_current
                     .try_into()
-                    .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
-                opening
-                    .aux_next
-                    .try_into()
-                    .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
-                fixed_current
-                    .try_into()
-                    .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
-                fixed_next
-                    .try_into()
-                    .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+                    .map_err(|_| ProfileMismatch)?,
+                opening.aux_next.try_into().map_err(|_| ProfileMismatch)?,
+                fixed_current.try_into().map_err(|_| ProfileMismatch)?,
+                fixed_next.try_into().map_err(|_| ProfileMismatch)?,
                 self.source.post_base.der(),
                 self.der_public,
                 self.source.claims.der,
             )
-            .map_err(ZkX509StarkErrorV1::from)?,
+            .map_err(StarkError::from)?,
             1 => evaluate_zk_x509_rfc5280_stark_residues_v1(
                 opening
                     .base_current
                     .try_into()
-                    .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
-                opening
-                    .base_next
-                    .try_into()
-                    .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+                    .map_err(|_| ProfileMismatch)?,
+                opening.base_next.try_into().map_err(|_| ProfileMismatch)?,
                 opening
                     .aux_current
                     .try_into()
-                    .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
-                opening
-                    .aux_next
-                    .try_into()
-                    .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
-                fixed_current
-                    .try_into()
-                    .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+                    .map_err(|_| ProfileMismatch)?,
+                opening.aux_next.try_into().map_err(|_| ProfileMismatch)?,
+                fixed_current.try_into().map_err(|_| ProfileMismatch)?,
                 self.source.post_base.der(),
                 self.source.post_base.rfc5280(),
                 self.source.claims.rfc5280,
@@ -9250,19 +8303,19 @@ impl<'a, 'source> MainLog19ProverConstraintSourceV1<'a, 'source> {
                 let segment = registration_index - 2;
                 let current = ZkX509ShaBatchRowV1 {
                     base: *<&[F; ZK_X509_SHA_BATCH_BASE_WIDTH_V1]>::try_from(opening.base_current)
-                        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+                        .map_err(|_| ProfileMismatch)?,
                     aux: *<&[F; ZK_X509_SHA_BATCH_AUX_WIDTH_V1]>::try_from(opening.aux_current)
-                        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+                        .map_err(|_| ProfileMismatch)?,
                     fixed: *<&[F; ZK_X509_SHA_BATCH_FIXED_WIDTH_V1]>::try_from(fixed_current)
-                        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+                        .map_err(|_| ProfileMismatch)?,
                 };
                 let next = ZkX509ShaBatchRowV1 {
                     base: *<&[F; ZK_X509_SHA_BATCH_BASE_WIDTH_V1]>::try_from(opening.base_next)
-                        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+                        .map_err(|_| ProfileMismatch)?,
                     aux: *<&[F; ZK_X509_SHA_BATCH_AUX_WIDTH_V1]>::try_from(opening.aux_next)
-                        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+                        .map_err(|_| ProfileMismatch)?,
                     fixed: *<&[F; ZK_X509_SHA_BATCH_FIXED_WIDTH_V1]>::try_from(fixed_next)
-                        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+                        .map_err(|_| ProfileMismatch)?,
                 };
                 evaluate_zk_x509_sha_batch_residues_v1(
                     &current,
@@ -9284,27 +8337,26 @@ impl<'a, 'source> MainLog19ProverConstraintSourceV1<'a, 'source> {
                     self.p256_challenges,
                     self.p256_terminals
                         .get(binding.p256.signature_v1())
-                        .ok_or(ZkX509StarkErrorV1::InternalInvariant)?,
+                        .ok_or(InternalInvariant)?,
                 )?
             }
         };
         if residues.len() != registration.segment.constraint_count {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
+            return Err(InternalInvariant);
         }
         Ok(residues)
     }
-
     fn composition_value_v1(
         &self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         x: F,
         opening: RegisteredOpenedRowsV1<'_>,
         fixed_current: &[F],
         fixed_next: &[F],
         alphas: &[E],
-    ) -> Result<E, ZkX509StarkErrorV1> {
+    ) -> StarkExtension {
         if F::canonical(x.0).is_none() || alphas.len() != registration.segment.constraint_count {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         accumulator_quotient_value_v1(
             registration.segment,
@@ -9315,33 +8367,32 @@ impl<'a, 'source> MainLog19ProverConstraintSourceV1<'a, 'source> {
     }
 }
 
-/// Witness-free opened-row evaluation for the fifteen P-256 registrations in
-/// MAIN's mixed native-log19 group.
+/// Witness-free opened-row evaluation for the fifteen P-256 registrations in MAIN's mixed
+/// native-log19 group.
 ///
-/// The combined 404-column schedule is evaluated once at the verifier's
-/// post-grinding current/next union. All registrations then borrow their exact
-/// manifest-bound slice from that immutable result.
+/// The combined 404-column schedule is evaluated once at the verifier's post-grinding current/next
+/// union. All registrations then borrow their exact manifest-bound slice from that immutable
+/// result.
 struct MainP256Log19VerifierConstraintSourceV1 {
-    bindings: Vec<MainP256RegistrationBindingV1>,
+    bindings: Vec<P256Binding>,
     common_lde_log2: u8,
     challenges: P256AggregateChallengesV1,
-    terminals: [P256TerminalRegistrationV1; P256_SIGNATURE_COUNT_V1],
+    terminals: [P256Terminals; P256_SIGNATURES],
     fixed_openings: Option<ZkX509FixedAlgebraicOpeningsV1>,
 }
-
 impl MainP256Log19VerifierConstraintSourceV1 {
     fn for_main_v1(
-        layout: &AggregateProofLayoutV1,
-        post_base: ZkX509CredentialMainPostBaseChallengesV1,
+        layout: &ProofLayout,
+        post_base: MainChallenges,
         claims: ZkX509P256TerminalClaimsV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+    ) -> Result<Self, StarkError> {
         let bindings = canonical_p256_main_log19_bindings_v1(layout)?;
-        if layout.common_lde_log2 != ZK_X509_MAIN_COMMON_LDE_LOG2_V1
+        if layout.common_lde_log2 != MAIN_LDE_LOG2
             || bindings
                 .iter()
-                .any(|binding| binding.main.segment.trace_log2 != ZK_X509_MAX_NATIVE_TRACE_LOG2_V1)
+                .any(|binding| binding.main.segment.trace_log2 != MAX_NATIVE_LOG2)
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         Ok(Self {
             bindings,
@@ -9351,99 +8402,57 @@ impl MainP256Log19VerifierConstraintSourceV1 {
             fixed_openings: None,
         })
     }
-
-    fn common_lde_size_v1(&self) -> Result<usize, ZkX509StarkErrorV1> {
-        1_usize
-            .checked_shl(u32::from(self.common_lde_log2))
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)
+    fn common_lde_size_v1(&self) -> StarkIndex {
+        checked_lde_size_v1(self.common_lde_log2)
     }
-
-    fn binding_v1(
-        &self,
-        registration: RegisteredSegmentLayoutV1,
-    ) -> Result<MainP256RegistrationBindingV1, ZkX509StarkErrorV1> {
-        let mut matches = self
-            .bindings
-            .iter()
-            .copied()
-            .filter(|binding| binding.main == registration);
-        let binding = matches.next().ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-        if matches.next().is_some() {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
-        }
-        Ok(binding)
+    fn binding_v1(&self, registration: SegmentLayout) -> StarkP256Binding {
+        unique_p256_binding_v1(&self.bindings, registration)
     }
-
-    fn next_query_index_v1(&self, query_index: usize) -> Result<usize, ZkX509StarkErrorV1> {
+    fn next_query_index_v1(&self, query_index: usize) -> StarkIndex {
         Ok(query_index
             .checked_add(P256_MAIN_LOG19_NEXT_STRIDE_V1)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?
+            .ok_or(ProfileMismatch)?
             % self.common_lde_size_v1()?)
     }
-
     fn install_verifier_derived_fixed_openings_v1(
         &mut self,
         openings: ZkX509FixedAlgebraicOpeningsV1,
         expected_indices: &[u64],
-    ) -> Result<(), ZkX509StarkErrorV1> {
+    ) -> StarkUnit {
         if self.fixed_openings.is_some() {
-            return Err(ZkX509StarkErrorV1::TranscriptMismatch);
+            return Err(TranscriptMismatch);
         }
         validate_verifier_derived_p256_log19_fixed_openings_v1(&openings, expected_indices)?;
         self.fixed_openings = Some(openings);
         Ok(())
     }
-
     fn constraint_residues_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         query_index: usize,
         next_query_index: usize,
         x: F,
         opening: RegisteredOpenedRowsV1<'_>,
-    ) -> Result<Vec<F>, ZkX509StarkErrorV1> {
+    ) -> StarkFields {
         let binding = self.binding_v1(registration)?;
-        let common_lde_size = self.common_lde_size_v1()?;
-        if query_index >= common_lde_size
-            || next_query_index >= common_lde_size
-            || next_query_index != self.next_query_index_v1(query_index)?
-            || opening.base_current.len() != registration.segment.base_width
-            || opening.base_next.len() != registration.segment.base_width
-            || opening.aux_current.len() != registration.segment.aux_width
-            || opening.aux_next.len() != registration.segment.aux_width
-            || F::canonical(x.0).is_none()
-            || opening
-                .base_current
-                .iter()
-                .chain(opening.base_next)
-                .chain(opening.aux_current)
-                .chain(opening.aux_next)
-                .any(|value| F::canonical(value.0).is_none())
-        {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
-        }
-        let root =
-            goldilocks_primitive_root_v1(self.common_lde_log2).map_err(map_transparent_error_v1)?;
-        let expected_x = F(GOLDILOCKS_GENERATOR_V1).mul(root.pow(query_index as u128));
-        if x != expected_x {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
-        }
-        let fixed = self
-            .fixed_openings
-            .as_ref()
-            .ok_or(ZkX509StarkErrorV1::TranscriptMismatch)?;
+        validate_opened_query_v1(
+            self.common_lde_log2,
+            registration,
+            query_index,
+            next_query_index,
+            self.next_query_index_v1(query_index)?,
+            x,
+            &opening,
+        )?;
+        let fixed = self.fixed_openings.as_ref().ok_or(TranscriptMismatch)?;
         let current_combined = fixed
-            .row_for_query_v1(
-                u64::try_from(query_index).map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
-            )
+            .row_for_query_v1(u64::try_from(query_index).map_err(|_| ProfileMismatch)?)
             .map_err(map_fixed_algebraic_error_v1)?
-            .ok_or(ZkX509StarkErrorV1::TraceOpening)?;
+            .ok_or(TraceOpening)?;
         let next_combined = fixed
-            .row_for_query_v1(
-                u64::try_from(next_query_index).map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
-            )
+            .row_for_query_v1(u64::try_from(next_query_index).map_err(|_| ProfileMismatch)?)
             .map_err(map_fixed_algebraic_error_v1)?
-            .ok_or(ZkX509StarkErrorV1::TraceOpening)?;
+            .ok_or(TraceOpening)?;
         let current =
             zk_x509_p256_fixed_algebraic_row_for_registration_v1(current_combined, binding.p256)
                 .map_err(map_p256_fixed_algebraic_error_v1)?;
@@ -9453,7 +8462,7 @@ impl MainP256Log19VerifierConstraintSourceV1 {
         if current.len() != registration.segment.fixed_width
             || next.len() != registration.segment.fixed_width
         {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
+            return Err(InternalInvariant);
         }
         p256_opened_residues_v1(
             registration,
@@ -9462,10 +8471,9 @@ impl MainP256Log19VerifierConstraintSourceV1 {
             self.challenges,
             self.terminals
                 .get(binding.p256.signature_v1())
-                .ok_or(ZkX509StarkErrorV1::InternalInvariant)?,
+                .ok_or(InternalInvariant)?,
         )
     }
-
     #[cfg(test)]
     fn cached_openings_v1(&self) -> usize {
         self.fixed_openings
@@ -9473,11 +8481,10 @@ impl MainP256Log19VerifierConstraintSourceV1 {
             .map_or(0, ZkX509FixedAlgebraicOpeningsV1::len_v1)
     }
 }
-
 fn validate_verifier_derived_p256_log19_fixed_openings_v1(
     openings: &ZkX509FixedAlgebraicOpeningsV1,
     expected_indices: &[u64],
-) -> Result<(), ZkX509StarkErrorV1> {
+) -> StarkUnit {
     let schedule =
         zk_x509_p256_fixed_algebraic_schedule_v1().map_err(map_p256_fixed_algebraic_error_v1)?;
     if openings.is_empty_v1()
@@ -9486,30 +8493,27 @@ fn validate_verifier_derived_p256_log19_fixed_openings_v1(
         || usize::from(openings.width_v1()) != ZK_X509_P256_FIXED_ALGEBRAIC_WIDTH_V1
         || openings.schedule_digest_v1() != schedule.descriptor_digest_v1()
     {
-        return Err(ZkX509StarkErrorV1::TraceOpening);
+        return Err(TraceOpening);
     }
     Ok(())
 }
-
 const MAIN_LOG19_SHA_PUBLIC_FIXED_START_V1: usize = ZK_X509_SHA_FIXED_RFC_LENGTH_PAIR_V1;
 const MAIN_LOG19_SHA_PUBLIC_FIXED_WIDTH_V1: usize =
     ZK_X509_SHA_BATCH_FIXED_WIDTH_V1 - MAIN_LOG19_SHA_PUBLIC_FIXED_START_V1;
-const MAIN_LOG19_PUBLIC_FIXED_WIDTH_V1: usize = ZK_X509_RFC5280_STARK_FIXED_WIDTH_V1
-    + ZK_X509_SHA_SEGMENT_COUNT_V1 * MAIN_LOG19_SHA_PUBLIC_FIXED_WIDTH_V1;
+const MAIN_LOG19_PUBLIC_FIXED_WIDTH_V1: usize =
+    ZK_X509_RFC5280_STARK_FIXED_WIDTH_V1 + SHA_SEGMENTS * MAIN_LOG19_SHA_PUBLIC_FIXED_WIDTH_V1;
 const MAIN_LOG19_AFFINE_SEGMENT_GROWTH_V1: usize = 4_096;
 const _: () = assert!(MAIN_LOG19_SHA_PUBLIC_FIXED_START_V1 == 91);
 const _: () = assert!(MAIN_LOG19_SHA_PUBLIC_FIXED_WIDTH_V1 == 27);
 const _: () = assert!(MAIN_LOG19_PUBLIC_FIXED_WIDTH_V1 == 189);
 const _: () = assert!(MAIN_LOG19_PUBLIC_FIXED_WIDTH_V1 <= u8::MAX as usize);
-const _: () = assert!(
-    P256_MAIN_LOG19_NEXT_STRIDE_V1
-        == 1_usize << (ZK_X509_MAIN_COMMON_LDE_LOG2_V1 - ZK_X509_MAX_NATIVE_TRACE_LOG2_V1)
-);
+const _: () =
+    assert!(P256_MAIN_LOG19_NEXT_STRIDE_V1 == 1_usize << (MAIN_LDE_LOG2 - MAX_NATIVE_LOG2));
 
 /// One maximal affine range in a verifier-owned fixed column.
 ///
-/// `value(row) = start_value + step * (row - start)` for `start..end`.
-/// Zero ranges are implicit and never retained.
+/// `value(row) = start_value + step * (row - start)` for `start..end`. Zero ranges are implicit and
+/// never retained.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MainLog19PublicFixedAffineSegmentV1 {
     column: u8,
@@ -9518,7 +8522,6 @@ struct MainLog19PublicFixedAffineSegmentV1 {
     start_value: F,
     step: F,
 }
-
 #[derive(Clone, Copy)]
 struct MainLog19AffineTrackerV1 {
     initialized: bool,
@@ -9527,7 +8530,6 @@ struct MainLog19AffineTrackerV1 {
     previous: F,
     step: Option<F>,
 }
-
 impl MainLog19AffineTrackerV1 {
     const EMPTY: Self = Self {
         initialized: false,
@@ -9536,7 +8538,6 @@ impl MainLog19AffineTrackerV1 {
         previous: F::ZERO,
         step: None,
     };
-
     fn observe_v1(&mut self, row: u32, value: F) -> Option<(u32, u32, F, F)> {
         if !self.initialized {
             self.initialized = true;
@@ -9567,7 +8568,6 @@ impl MainLog19AffineTrackerV1 {
             }
         }
     }
-
     fn finish_v1(self, end: u32) -> Option<(u32, u32, F, F)> {
         self.initialized.then_some((
             self.start,
@@ -9578,41 +8578,37 @@ impl MainLog19AffineTrackerV1 {
     }
 }
 
-/// Canonical piecewise-affine representation of all verifier-generated public
-/// fixed columns in MAIN's native-log19 group.
+/// Canonical piecewise-affine representation of all verifier-generated public fixed columns in
+/// MAIN's native-log19 group.
 ///
-/// Long selector runs, counters, offsets, and statement-derived event ranges
-/// are retained structurally instead of materializing 3.5 million nonzero
-/// cells. All transcript queries are evaluated as one batch over this schedule.
+/// Long selector runs, counters, offsets, and statement-derived event ranges are retained
+/// structurally instead of materializing 3.5 million nonzero cells. All transcript queries are
+/// evaluated as one batch over this schedule.
 struct MainLog19PublicFixedAffineScheduleV1 {
     segments: Vec<MainLog19PublicFixedAffineSegmentV1>,
 }
-
 fn main_log19_public_fixed_row_v1(
     rfc: &ZkX509Rfc5280StarkFixedScheduleV1,
     sha: &ZkX509ShaBatchFixedProviderV1,
     row: usize,
-) -> Result<[F; MAIN_LOG19_PUBLIC_FIXED_WIDTH_V1], ZkX509StarkErrorV1> {
+) -> Result<[F; MAIN_LOG19_PUBLIC_FIXED_WIDTH_V1], StarkError> {
     let mut combined = [F::ZERO; MAIN_LOG19_PUBLIC_FIXED_WIDTH_V1];
-    let rfc_row = rfc
-        .fixed_row(row)
-        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
+    let rfc_row = rfc.fixed_row(row).map_err(|_| ProfileMismatch)?;
     combined[..ZK_X509_RFC5280_STARK_FIXED_WIDTH_V1].copy_from_slice(&rfc_row);
-    for segment in 0..ZK_X509_SHA_SEGMENT_COUNT_V1 {
+    for segment in 0..SHA_SEGMENTS {
         let sha_row = sha
             .fixed_row_v1(segment, row)
-            .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
+            .map_err(|_| ProfileMismatch)?;
         let start =
             ZK_X509_RFC5280_STARK_FIXED_WIDTH_V1 + segment * MAIN_LOG19_SHA_PUBLIC_FIXED_WIDTH_V1;
         combined[start..start + MAIN_LOG19_SHA_PUBLIC_FIXED_WIDTH_V1]
             .copy_from_slice(&sha_row[MAIN_LOG19_SHA_PUBLIC_FIXED_START_V1..]);
     }
     if combined.iter().any(|value| F::canonical(value.0).is_none()) {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
     Ok(combined)
 }
-
 impl MainLog19PublicFixedAffineScheduleV1 {
     fn push_v1(
         &mut self,
@@ -9621,25 +8617,25 @@ impl MainLog19PublicFixedAffineScheduleV1 {
         end: u32,
         start_value: F,
         step: F,
-    ) -> Result<(), ZkX509StarkErrorV1> {
+    ) -> StarkUnit {
         if start_value == F::ZERO && step == F::ZERO {
             return Ok(());
         }
         if column >= MAIN_LOG19_PUBLIC_FIXED_WIDTH_V1
             || start >= end
-            || usize::try_from(end).map_or(true, |end| end > ZK_X509_DER_STARK_TRACE_SIZE_V1)
+            || usize::try_from(end).map_or(true, |end| end > DER_TRACE_SIZE)
             || F::canonical(start_value.0).is_none()
             || F::canonical(step.0).is_none()
         {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
+            return Err(InternalInvariant);
         }
         if self.segments.len() == self.segments.capacity() {
             self.segments
                 .try_reserve(MAIN_LOG19_AFFINE_SEGMENT_GROWTH_V1)
-                .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+                .map_err(|_| AllocationFailure)?;
         }
         self.segments.push(MainLog19PublicFixedAffineSegmentV1 {
-            column: u8::try_from(column).map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?,
+            column: u8::try_from(column).map_err(|_| InternalInvariant)?,
             start,
             end,
             start_value,
@@ -9647,17 +8643,16 @@ impl MainLog19PublicFixedAffineScheduleV1 {
         });
         Ok(())
     }
-
     fn compile_v1(
         rfc: &ZkX509Rfc5280StarkFixedScheduleV1,
         sha: &ZkX509ShaBatchFixedProviderV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+    ) -> Result<Self, StarkError> {
         let mut schedule = Self {
             segments: Vec::new(),
         };
         let mut trackers = [MainLog19AffineTrackerV1::EMPTY; MAIN_LOG19_PUBLIC_FIXED_WIDTH_V1];
-        for row in 0..ZK_X509_DER_STARK_TRACE_SIZE_V1 {
-            let row_u32 = u32::try_from(row).map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?;
+        for row in 0..DER_TRACE_SIZE {
+            let row_u32 = u32::try_from(row).map_err(|_| InternalInvariant)?;
             let combined = main_log19_public_fixed_row_v1(rfc, sha, row)?;
             for (column, (tracker, value)) in trackers.iter_mut().zip(combined).enumerate() {
                 if let Some((start, end, start_value, step)) = tracker.observe_v1(row_u32, value) {
@@ -9665,8 +8660,7 @@ impl MainLog19PublicFixedAffineScheduleV1 {
                 }
             }
         }
-        let end = u32::try_from(ZK_X509_DER_STARK_TRACE_SIZE_V1)
-            .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?;
+        let end = u32::try_from(DER_TRACE_SIZE).map_err(|_| InternalInvariant)?;
         for (column, tracker) in trackers.into_iter().enumerate() {
             if let Some((start, end, start_value, step)) = tracker.finish_v1(end) {
                 schedule.push_v1(column, start, end, start_value, step)?;
@@ -9678,15 +8672,14 @@ impl MainLog19PublicFixedAffineScheduleV1 {
         schedule.validate_v1()?;
         Ok(schedule)
     }
-
-    fn validate_v1(&self) -> Result<(), ZkX509StarkErrorV1> {
+    fn validate_v1(&self) -> StarkUnit {
         if self.segments.is_empty()
             || self
                 .segments
                 .windows(2)
                 .any(|pair| (pair[0].column, pair[0].start) >= (pair[1].column, pair[1].start))
         {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
+            return Err(InternalInvariant);
         }
         let mut previous: [Option<MainLog19PublicFixedAffineSegmentV1>;
             MAIN_LOG19_PUBLIC_FIXED_WIDTH_V1] = [None; MAIN_LOG19_PUBLIC_FIXED_WIDTH_V1];
@@ -9694,41 +8687,36 @@ impl MainLog19PublicFixedAffineScheduleV1 {
             let column = usize::from(segment.column);
             if column >= MAIN_LOG19_PUBLIC_FIXED_WIDTH_V1
                 || segment.start >= segment.end
-                || usize::try_from(segment.end)
-                    .map_or(true, |end| end > ZK_X509_DER_STARK_TRACE_SIZE_V1)
+                || usize::try_from(segment.end).map_or(true, |end| end > DER_TRACE_SIZE)
                 || (segment.start_value == F::ZERO && segment.step == F::ZERO)
                 || F::canonical(segment.start_value.0).is_none()
                 || F::canonical(segment.step.0).is_none()
                 || previous[column].is_some_and(|prior| prior.end > segment.start)
             {
-                return Err(ZkX509StarkErrorV1::InternalInvariant);
+                return Err(InternalInvariant);
             }
             previous[column] = Some(*segment);
         }
         Ok(())
     }
-
     fn opened_all_v1(
         &self,
         query_schedule: &MainLog19VerifierQueryScheduleV1,
-    ) -> Result<BTreeMap<usize, MainLog19VerifierGeneratedFixedOpeningV1>, ZkX509StarkErrorV1> {
+    ) -> Result<BTreeMap<usize, MainLog19VerifierGeneratedFixedOpeningV1>, StarkError> {
         self.validate_v1()?;
         query_schedule.validate_v1()?;
-        let common_lde_size = 1_usize
-            .checked_shl(u32::from(ZK_X509_MAIN_COMMON_LDE_LOG2_V1))
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+        let common_lde_size = checked_lde_size_v1(MAIN_LDE_LOG2)?;
         let mut groups = BTreeMap::<usize, Vec<(usize, usize)>>::new();
         for index in query_schedule.indices.iter().copied() {
-            let index = usize::try_from(index).map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
+            let index = usize::try_from(index).map_err(|_| ProfileMismatch)?;
             if index >= common_lde_size {
-                return Err(ZkX509StarkErrorV1::TraceOpening);
+                return Err(TraceOpening);
             }
             groups
                 .entry(index % P256_MAIN_LOG19_NEXT_STRIDE_V1)
                 .or_default()
                 .push((index, index / P256_MAIN_LOG19_NEXT_STRIDE_V1));
         }
-
         let mut generated = BTreeMap::new();
         for (remainder, indices_and_shifts) in groups {
             let weights = main_log19_lagrange_weights_v1(remainder)?;
@@ -9736,7 +8724,7 @@ impl MainLog19PublicFixedAffineScheduleV1 {
             let mut combined = Vec::new();
             combined
                 .try_reserve_exact(indices_and_shifts.len())
-                .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+                .map_err(|_| AllocationFailure)?;
             combined.resize(
                 indices_and_shifts.len(),
                 [F::ZERO; MAIN_LOG19_PUBLIC_FIXED_WIDTH_V1],
@@ -9759,7 +8747,7 @@ impl MainLog19PublicFixedAffineScheduleV1 {
                     .insert(index, main_log19_generated_fixed_opening_v1(der, combined))
                     .is_some()
                 {
-                    return Err(ZkX509StarkErrorV1::InternalInvariant);
+                    return Err(InternalInvariant);
                 }
             }
         }
@@ -9770,53 +8758,42 @@ impl MainLog19PublicFixedAffineScheduleV1 {
                 .zip(query_schedule.indices.iter().copied())
                 .any(|(actual, expected)| u64::try_from(actual).ok() != Some(expected))
         {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
+            return Err(InternalInvariant);
         }
         Ok(generated)
     }
 }
-
-fn main_log19_weight_prefixes_v1(weights: &[F]) -> Result<(Vec<F>, Vec<F>), ZkX509StarkErrorV1> {
-    if weights.len() != ZK_X509_DER_STARK_TRACE_SIZE_V1
+fn main_log19_weight_prefixes_v1(weights: &[F]) -> Result<(Vec<F>, Vec<F>), StarkError> {
+    if weights.len() != DER_TRACE_SIZE
         || weights.iter().any(|value| F::canonical(value.0).is_none())
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let mut prefix = Vec::new();
     let mut linear_prefix = Vec::new();
     prefix
-        .try_reserve_exact(ZK_X509_DER_STARK_TRACE_SIZE_V1 + 1)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .try_reserve_exact(DER_TRACE_SIZE + 1)
+        .map_err(|_| AllocationFailure)?;
     linear_prefix
-        .try_reserve_exact(ZK_X509_DER_STARK_TRACE_SIZE_V1 + 1)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .try_reserve_exact(DER_TRACE_SIZE + 1)
+        .map_err(|_| AllocationFailure)?;
     prefix.push(F::ZERO);
     linear_prefix.push(F::ZERO);
     for (row, weight) in weights.iter().copied().enumerate() {
-        prefix.push(
-            prefix
-                .last()
-                .copied()
-                .ok_or(ZkX509StarkErrorV1::InternalInvariant)?
-                .add(weight),
-        );
+        prefix.push(prefix.last().copied().ok_or(InternalInvariant)?.add(weight));
         linear_prefix.push(
             linear_prefix
                 .last()
                 .copied()
-                .ok_or(ZkX509StarkErrorV1::InternalInvariant)?
-                .add(
-                    F(u64::try_from(row).map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?)
-                        .mul(weight),
-                ),
+                .ok_or(InternalInvariant)?
+                .add(F(u64::try_from(row).map_err(|_| InternalInvariant)?).mul(weight)),
         );
     }
     if prefix.last() != Some(&F::ONE) {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
     Ok((prefix, linear_prefix))
 }
-
 fn main_log19_affine_prefix_sum_v1(
     prefix: &[F],
     linear_prefix: &[F],
@@ -9824,42 +8801,38 @@ fn main_log19_affine_prefix_sum_v1(
     end: usize,
     start_value: F,
     step: F,
-) -> Result<F, ZkX509StarkErrorV1> {
+) -> StarkField {
     if start > end
-        || end > ZK_X509_DER_STARK_TRACE_SIZE_V1
-        || prefix.len() != ZK_X509_DER_STARK_TRACE_SIZE_V1 + 1
+        || end > DER_TRACE_SIZE
+        || prefix.len() != DER_TRACE_SIZE + 1
         || linear_prefix.len() != prefix.len()
     {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
     let weight_sum = prefix[end].sub(prefix[start]);
-    let relative_linear_sum = linear_prefix[end].sub(linear_prefix[start]).sub(
-        F(u64::try_from(start).map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?).mul(weight_sum),
-    );
+    let relative_linear_sum = linear_prefix[end]
+        .sub(linear_prefix[start])
+        .sub(F(u64::try_from(start).map_err(|_| InternalInvariant)?).mul(weight_sum));
     Ok(start_value
         .mul(weight_sum)
         .add(step.mul(relative_linear_sum)))
 }
-
 fn main_log19_shifted_affine_segment_sum_v1(
     prefix: &[F],
     linear_prefix: &[F],
     shift: usize,
     segment: MainLog19PublicFixedAffineSegmentV1,
-) -> Result<F, ZkX509StarkErrorV1> {
-    let rows = ZK_X509_DER_STARK_TRACE_SIZE_V1;
+) -> StarkField {
+    let rows = DER_TRACE_SIZE;
     if shift >= rows {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
-    let start =
-        usize::try_from(segment.start).map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?;
-    let end = usize::try_from(segment.end).map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?;
+    let start = usize::try_from(segment.start).map_err(|_| InternalInvariant)?;
+    let end = usize::try_from(segment.end).map_err(|_| InternalInvariant)?;
     let mut result = F::ZERO;
     let before_end = end.min(shift);
     if start < before_end {
-        let mapped_start = start
-            .checked_add(rows - shift)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+        let mapped_start = start.checked_add(rows - shift).ok_or(InternalInvariant)?;
         result = result.add(main_log19_affine_prefix_sum_v1(
             prefix,
             linear_prefix,
@@ -9871,10 +8844,9 @@ fn main_log19_shifted_affine_segment_sum_v1(
     }
     let after_start = start.max(shift);
     if after_start < end {
-        let value_at_after = segment.start_value.add(
-            segment.step.mul(F(u64::try_from(after_start - start)
-                .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?)),
-        );
+        let value_at_after = segment.start_value.add(segment.step.mul(F(
+            u64::try_from(after_start - start).map_err(|_| InternalInvariant)?,
+        )));
         result = result.add(main_log19_affine_prefix_sum_v1(
             prefix,
             linear_prefix,
@@ -9886,28 +8858,22 @@ fn main_log19_shifted_affine_segment_sum_v1(
     }
     Ok(result)
 }
-
-fn main_log19_shifted_weight_v1(
-    weights: &[F],
-    row: usize,
-    shift: usize,
-) -> Result<F, ZkX509StarkErrorV1> {
-    let rows = ZK_X509_DER_STARK_TRACE_SIZE_V1;
+fn main_log19_shifted_weight_v1(weights: &[F], row: usize, shift: usize) -> StarkField {
+    let rows = DER_TRACE_SIZE;
     if weights.len() != rows || row >= rows || shift >= rows {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
     Ok(weights[(row + rows - shift) % rows])
 }
-
 fn main_log19_shifted_weight_sum_v1(
     prefix: &[F],
     start: usize,
     end: usize,
     shift: usize,
-) -> Result<F, ZkX509StarkErrorV1> {
-    let rows = ZK_X509_DER_STARK_TRACE_SIZE_V1;
+) -> StarkField {
+    let rows = DER_TRACE_SIZE;
     if prefix.len() != rows + 1 || start > end || end > rows || shift >= rows {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
     let mut result = F::ZERO;
     let before_end = end.min(shift);
@@ -9921,16 +8887,14 @@ fn main_log19_shifted_weight_sum_v1(
     }
     Ok(result)
 }
-
 fn main_log19_der_fixed_opening_from_prefix_v1(
     weights: &[F],
     prefix: &[F],
     shift: usize,
-) -> Result<[F; ZK_X509_DER_STARK_FIXED_WIDTH_V1], ZkX509StarkErrorV1> {
-    let mut fixed = [F::ZERO; ZK_X509_DER_STARK_FIXED_WIDTH_V1];
+) -> Result<[F; DER_FIXED_WIDTH], StarkError> {
+    let mut fixed = [F::ZERO; DER_FIXED_WIDTH];
     fixed[FIX_FIRST_AGGREGATE] = main_log19_shifted_weight_v1(weights, 0, shift)?;
-    fixed[FIX_LAST_AGGREGATE] =
-        main_log19_shifted_weight_v1(weights, ZK_X509_DER_STARK_TRACE_SIZE_V1 - 1, shift)?;
+    fixed[FIX_LAST_AGGREGATE] = main_log19_shifted_weight_v1(weights, DER_TRACE_SIZE - 1, shift)?;
     fixed[FIX_FIRST_ACTIVE] = fixed[FIX_FIRST_AGGREGATE];
     fixed[DER_FIX_LAST_ACTIVE] = main_log19_shifted_weight_v1(
         weights,
@@ -9976,7 +8940,7 @@ fn main_log19_der_fixed_opening_from_prefix_v1(
     fixed[FIX_PADDING] = main_log19_shifted_weight_sum_v1(
         prefix,
         ZK_X509_DER_STARK_FIXED_NON_PADDING_ROWS_V1,
-        ZK_X509_DER_STARK_TRACE_SIZE_V1,
+        DER_TRACE_SIZE,
         shift,
     )?;
     if fixed[DER_FIX_ACTIVE].add(fixed[FIX_PADDING]) != F::ONE
@@ -9984,45 +8948,39 @@ fn main_log19_der_fixed_opening_from_prefix_v1(
         || fixed[FIX_PARSER_CONTINUE].add(fixed[FIX_LAST_PARSER]) != fixed[FIX_PARSER]
         || fixed[FIX_FINAL_DOCUMENT] != F::ZERO
     {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
     Ok(fixed)
 }
-
-fn main_log19_lagrange_weights_v1(query_index: usize) -> Result<Vec<F>, ZkX509StarkErrorV1> {
-    let common_lde_size = 1_usize
-        .checked_shl(u32::from(ZK_X509_MAIN_COMMON_LDE_LOG2_V1))
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+fn main_log19_lagrange_weights_v1(query_index: usize) -> StarkFields {
+    let common_lde_size = checked_lde_size_v1(MAIN_LDE_LOG2)?;
     if query_index >= common_lde_size {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
-    let trace_root = goldilocks_primitive_root_v1(ZK_X509_MAX_NATIVE_TRACE_LOG2_V1)
-        .map_err(map_transparent_error_v1)?;
-    let common_root = goldilocks_primitive_root_v1(ZK_X509_MAIN_COMMON_LDE_LOG2_V1)
-        .map_err(map_transparent_error_v1)?;
+    let trace_root = primitive_root(MAX_NATIVE_LOG2).map_err(map_stark_error)?;
+    let common_root = primitive_root(MAIN_LDE_LOG2).map_err(map_stark_error)?;
     if common_root.pow(P256_MAIN_LOG19_NEXT_STRIDE_V1 as u128) != trace_root {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
-    let x = F(GOLDILOCKS_GENERATOR_V1).mul(common_root.pow(query_index as u128));
-    let numerator = x.pow(ZK_X509_DER_STARK_TRACE_SIZE_V1 as u128).sub(F::ONE);
+    let x = F(GENERATOR).mul(common_root.pow(query_index as u128));
+    let numerator = x.pow(DER_TRACE_SIZE as u128).sub(F::ONE);
     if numerator == F::ZERO {
-        return Err(ZkX509StarkErrorV1::TranscriptMismatch);
+        return Err(TranscriptMismatch);
     }
-    let inverse_trace_size = F(u64::try_from(ZK_X509_DER_STARK_TRACE_SIZE_V1)
-        .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?)
-    .inv()
-    .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+    let inverse_trace_size = F(u64::try_from(DER_TRACE_SIZE).map_err(|_| InternalInvariant)?)
+        .inv()
+        .ok_or(InternalInvariant)?;
     let common = numerator.mul(inverse_trace_size);
     let mut denominators = Vec::new();
     denominators
-        .try_reserve_exact(ZK_X509_DER_STARK_TRACE_SIZE_V1)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .try_reserve_exact(DER_TRACE_SIZE)
+        .map_err(|_| AllocationFailure)?;
     let mut trace_point = F::ONE;
-    for _ in 0..ZK_X509_DER_STARK_TRACE_SIZE_V1 {
+    for _ in 0..DER_TRACE_SIZE {
         denominators.push(x.sub(trace_point));
         trace_point = trace_point.mul(trace_root);
     }
-    goldilocks_batch_invert_v1(&mut denominators).map_err(map_transparent_error_v1)?;
+    goldilocks_batch_invert_v1(&mut denominators).map_err(map_stark_error)?;
     trace_point = F::ONE;
     let mut sum = F::ZERO;
     for inverse in &mut denominators {
@@ -10031,26 +8989,23 @@ fn main_log19_lagrange_weights_v1(query_index: usize) -> Result<Vec<F>, ZkX509St
         trace_point = trace_point.mul(trace_root);
     }
     if trace_point != F::ONE || sum != F::ONE {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
     Ok(denominators)
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MainLog19VerifierGeneratedFixedOpeningV1 {
-    der: [F; ZK_X509_DER_STARK_FIXED_WIDTH_V1],
+    der: [F; DER_FIXED_WIDTH],
     rfc: ZkX509Rfc5280StarkFixedRowV1,
-    sha_public: [[F; MAIN_LOG19_SHA_PUBLIC_FIXED_WIDTH_V1]; ZK_X509_SHA_SEGMENT_COUNT_V1],
+    sha_public: [[F; MAIN_LOG19_SHA_PUBLIC_FIXED_WIDTH_V1]; SHA_SEGMENTS],
 }
-
 fn main_log19_generated_fixed_opening_v1(
-    der: [F; ZK_X509_DER_STARK_FIXED_WIDTH_V1],
+    der: [F; DER_FIXED_WIDTH],
     combined: [F; MAIN_LOG19_PUBLIC_FIXED_WIDTH_V1],
 ) -> MainLog19VerifierGeneratedFixedOpeningV1 {
     let mut rfc = [F::ZERO; ZK_X509_RFC5280_STARK_FIXED_WIDTH_V1];
     rfc.copy_from_slice(&combined[..ZK_X509_RFC5280_STARK_FIXED_WIDTH_V1]);
-    let mut sha_public =
-        [[F::ZERO; MAIN_LOG19_SHA_PUBLIC_FIXED_WIDTH_V1]; ZK_X509_SHA_SEGMENT_COUNT_V1];
+    let mut sha_public = [[F::ZERO; MAIN_LOG19_SHA_PUBLIC_FIXED_WIDTH_V1]; SHA_SEGMENTS];
     for (segment, target) in sha_public.iter_mut().enumerate() {
         let start =
             ZK_X509_RFC5280_STARK_FIXED_WIDTH_V1 + segment * MAIN_LOG19_SHA_PUBLIC_FIXED_WIDTH_V1;
@@ -10062,12 +9017,11 @@ fn main_log19_generated_fixed_opening_v1(
         sha_public,
     }
 }
-
 fn validate_verifier_derived_sha_fixed_openings_v1(
     openings: &ZkX509FixedAlgebraicOpeningsV1,
     expected_indices: &[u64],
     shape: ZkX509ShaCallPublicShapeV1,
-) -> Result<(), ZkX509StarkErrorV1> {
+) -> StarkUnit {
     let schedule =
         zk_x509_sha_fixed_algebraic_schedule_v1(shape).map_err(map_sha_fixed_algebraic_error_v1)?;
     if openings.is_empty_v1()
@@ -10076,47 +9030,44 @@ fn validate_verifier_derived_sha_fixed_openings_v1(
         || usize::from(openings.width_v1()) != ZK_X509_SHA_FIXED_ALGEBRAIC_WIDTH_V1
         || openings.schedule_digest_v1() != schedule.descriptor_digest_v1()
     {
-        return Err(ZkX509StarkErrorV1::TraceOpening);
+        return Err(TraceOpening);
     }
     Ok(())
 }
-
 fn expand_main_log19_sha_fixed_opening_v1(
     combined: &[F],
     public: &MainLog19VerifierGeneratedFixedOpeningV1,
-) -> Result<[[F; ZK_X509_SHA_BATCH_FIXED_WIDTH_V1]; ZK_X509_SHA_SEGMENT_COUNT_V1], ZkX509StarkErrorV1>
-{
+) -> Result<[[F; ZK_X509_SHA_BATCH_FIXED_WIDTH_V1]; SHA_SEGMENTS], StarkError> {
     if combined.len() != ZK_X509_SHA_FIXED_ALGEBRAIC_WIDTH_V1
         || combined.iter().any(|value| F::canonical(value.0).is_none())
     {
-        return Err(ZkX509StarkErrorV1::TraceOpening);
+        return Err(TraceOpening);
     }
-    let mut rows = [[F::ZERO; ZK_X509_SHA_BATCH_FIXED_WIDTH_V1]; ZK_X509_SHA_SEGMENT_COUNT_V1];
+    let mut rows = [[F::ZERO; ZK_X509_SHA_BATCH_FIXED_WIDTH_V1]; SHA_SEGMENTS];
     for (segment, row) in rows.iter_mut().enumerate() {
         let start = segment * ZK_X509_SHA_BATCH_FIXED_WIDTH_V1;
         row.copy_from_slice(&combined[start..start + ZK_X509_SHA_BATCH_FIXED_WIDTH_V1]);
         if row[MAIN_LOG19_SHA_PUBLIC_FIXED_START_V1..] != public.sha_public[segment] {
-            return Err(ZkX509StarkErrorV1::TraceOpening);
+            return Err(TraceOpening);
         }
     }
     Ok(rows)
 }
-
 struct MainLog19InstalledFixedOpeningsV1 {
     query_schedule: MainLog19VerifierQueryScheduleV1,
     generated: BTreeMap<usize, MainLog19VerifierGeneratedFixedOpeningV1>,
-    sha: BTreeMap<usize, [[F; ZK_X509_SHA_BATCH_FIXED_WIDTH_V1]; ZK_X509_SHA_SEGMENT_COUNT_V1]>,
+    sha: BTreeMap<usize, [[F; ZK_X509_SHA_BATCH_FIXED_WIDTH_V1]; SHA_SEGMENTS]>,
 }
 
 /// Closed verifier owner for MAIN's complete mixed native-log19 group.
 ///
-/// This is the only production route that can evaluate DER, RFC 5280, all
-/// four SHA registrations, and the fifteen P-256 registrations. It owns the
-/// exact 21-registration layout and cannot be initialized without the one
-/// verifier-derived opening token bound to all 58 transcript-order queries.
+/// This is the only production route that can evaluate DER, RFC 5280, all four SHA registrations,
+/// and the fifteen P-256 registrations. It owns the exact 21-registration layout and cannot be
+/// initialized without the one verifier-derived opening token bound to all 58 transcript-order
+/// queries.
 struct MainLog19VerifierConstraintSourceV1 {
-    registrations: Vec<RegisteredSegmentLayoutV1>,
-    post_base: ZkX509CredentialMainPostBaseChallengesV1,
+    registrations: Vec<SegmentLayout>,
+    post_base: MainChallenges,
     claims: ZkX509MainTerminalClaimsV1,
     der_public: ZkX509DerStarkPublicTerminalsV1,
     rfc_fixed: ZkX509Rfc5280StarkFixedScheduleV1,
@@ -10126,39 +9077,35 @@ struct MainLog19VerifierConstraintSourceV1 {
     p256: MainP256Log19VerifierConstraintSourceV1,
     fixed_openings: Option<MainLog19InstalledFixedOpeningsV1>,
 }
-
 impl MainLog19VerifierConstraintSourceV1 {
     fn for_main_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         rfc_statement: &ZkX509Rfc5280StatementV1,
-        post_base: ZkX509CredentialMainPostBaseChallengesV1,
+        post_base: MainChallenges,
         claims: ZkX509MainTerminalClaimsV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+    ) -> Result<Self, StarkError> {
         let registrations = canonical_main_log19_registrations_v1(layout)?;
         validate_zk_x509_der_rfc_terminal_equalities_v1(claims.der, claims.rfc5280)
-            .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
+            .map_err(|_| ProfileMismatch)?;
         if !zk_x509_main_rfc_sha_terminal_products_match_v1(claims.rfc5280, claims.sha) {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         claims
             .rfc5280
             .encode_x5r1_v1()
-            .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
-        claims
-            .sha
-            .encode_x5q1_v1()
-            .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
+            .map_err(|_| ProfileMismatch)?;
+        claims.sha.encode_x5q1_v1().map_err(|_| ProfileMismatch)?;
         let der_public =
             derive_zk_x509_der_stark_public_terminals_v1(&ZkX509DerStarkShapeV1, post_base.der())?;
         let rfc_shape = ZkX509Rfc5280StarkShapeV1::from_statement(rfc_statement)
-            .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
+            .map_err(|_| InvalidStatement)?;
         let rfc_fixed = compile_zk_x509_rfc5280_stark_fixed_schedule_v1(rfc_shape)
-            .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
+            .map_err(|_| InvalidStatement)?;
         let sha_shape = ZkX509ShaCallPublicShapeV1 {
             disclosed_attributes: rfc_statement.disclosed_attribute_indices.len(),
         };
-        let sha_fixed = ZkX509ShaBatchFixedProviderV1::new_v1(sha_shape)
-            .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
+        let sha_fixed =
+            ZkX509ShaBatchFixedProviderV1::new_v1(sha_shape).map_err(|_| InvalidStatement)?;
         let p256 =
             MainP256Log19VerifierConstraintSourceV1::for_main_v1(layout, post_base, claims.p256)?;
         Ok(Self {
@@ -10174,44 +9121,27 @@ impl MainLog19VerifierConstraintSourceV1 {
             fixed_openings: None,
         })
     }
-
     fn common_lde_size_v1(&self) -> usize {
-        1_usize << ZK_X509_MAIN_COMMON_LDE_LOG2_V1
+        1_usize << MAIN_LDE_LOG2
     }
-
-    fn next_query_index_v1(&self, query_index: usize) -> Result<usize, ZkX509StarkErrorV1> {
+    fn next_query_index_v1(&self, query_index: usize) -> StarkIndex {
         Ok(query_index
             .checked_add(P256_MAIN_LOG19_NEXT_STRIDE_V1)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?
+            .ok_or(ProfileMismatch)?
             % self.common_lde_size_v1())
     }
-
-    fn registration_index_v1(
-        &self,
-        registration: RegisteredSegmentLayoutV1,
-    ) -> Result<usize, ZkX509StarkErrorV1> {
-        let mut matches = self
-            .registrations
-            .iter()
-            .enumerate()
-            .filter(|(_, candidate)| **candidate == registration)
-            .map(|(index, _)| index);
-        let index = matches.next().ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-        if matches.next().is_some() {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
-        }
-        Ok(index)
+    fn registration_index_v1(&self, registration: SegmentLayout) -> StarkIndex {
+        unique_registration_index_v1(&self.registrations, registration)
     }
-
     fn install_verifier_derived_fixed_openings_v1(
         &mut self,
         derived: ZkX509MainVerifierDerivedFixedOpeningsV1,
-    ) -> Result<(), ZkX509StarkErrorV1> {
+    ) -> StarkUnit {
         if self.public_fixed.is_some()
             || self.fixed_openings.is_some()
             || self.p256.fixed_openings.is_some()
         {
-            return Err(ZkX509StarkErrorV1::TranscriptMismatch);
+            return Err(TranscriptMismatch);
         }
         let ZkX509MainVerifierDerivedFixedOpeningsV1 {
             query_schedule,
@@ -10228,7 +9158,6 @@ impl MainLog19VerifierConstraintSourceV1 {
             &p256_log19,
             &query_schedule.indices,
         )?;
-
         // Compile and open the verifier-owned public schedule exactly once for
         // the complete transcript query set. Every allocation, interpolation,
         // and algebraic-SHA consistency check completes in temporary storage before
@@ -10241,11 +9170,9 @@ impl MainLog19VerifierConstraintSourceV1 {
             let combined = sha
                 .row_for_query_v1(index)
                 .map_err(map_fixed_algebraic_error_v1)?
-                .ok_or(ZkX509StarkErrorV1::TraceOpening)?;
-            let index = usize::try_from(index).map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
-            let public = generated
-                .get(&index)
-                .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+                .ok_or(TraceOpening)?;
+            let index = usize::try_from(index).map_err(|_| ProfileMismatch)?;
+            let public = generated.get(&index).ok_or(InternalInvariant)?;
             if expanded_sha
                 .insert(
                     index,
@@ -10253,13 +9180,13 @@ impl MainLog19VerifierConstraintSourceV1 {
                 )
                 .is_some()
             {
-                return Err(ZkX509StarkErrorV1::InternalInvariant);
+                return Err(InternalInvariant);
             }
         }
         if generated.keys().copied().ne(expanded_sha.keys().copied())
             || expanded_sha.len() != query_schedule.indices.len()
         {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
+            return Err(InternalInvariant);
         }
         // The P-256 opening was fully validated above. Its installation is the
         // only fallible mutation point; the remaining moves are infallible.
@@ -10274,62 +9201,46 @@ impl MainLog19VerifierConstraintSourceV1 {
         self.fixed_openings = Some(installed);
         Ok(())
     }
-
     fn validate_opening_request_v1(
         &self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         query_index: usize,
         next_query_index: usize,
         x: F,
         opening: RegisteredOpenedRowsV1<'_>,
-    ) -> Result<usize, ZkX509StarkErrorV1> {
+    ) -> StarkIndex {
         let registration_index = self.registration_index_v1(registration)?;
-        let fixed = self
-            .fixed_openings
-            .as_ref()
-            .ok_or(ZkX509StarkErrorV1::TranscriptMismatch)?;
+        let fixed = self.fixed_openings.as_ref().ok_or(TranscriptMismatch)?;
         if !fixed
             .query_schedule
             .pairs
             .contains(&(query_index, next_query_index))
             || query_index >= self.common_lde_size_v1()
             || next_query_index != self.next_query_index_v1(query_index)?
-            || opening.base_current.len() != registration.segment.base_width
-            || opening.base_next.len() != registration.segment.base_width
-            || opening.aux_current.len() != registration.segment.aux_width
-            || opening.aux_next.len() != registration.segment.aux_width
             || F::canonical(x.0).is_none()
-            || opening
-                .base_current
-                .iter()
-                .chain(opening.base_next)
-                .chain(opening.aux_current)
-                .chain(opening.aux_next)
-                .any(|value| F::canonical(value.0).is_none())
+            || !canonical_opened_rows_v1(registration, &opening)
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
-        let root = goldilocks_primitive_root_v1(ZK_X509_MAIN_COMMON_LDE_LOG2_V1)
-            .map_err(map_transparent_error_v1)?;
-        if x != F(GOLDILOCKS_GENERATOR_V1).mul(root.pow(query_index as u128))
+        let root = primitive_root(MAIN_LDE_LOG2).map_err(map_stark_error)?;
+        if x != F(GENERATOR).mul(root.pow(query_index as u128))
             || fixed.generated.get(&query_index).is_none()
             || fixed.generated.get(&next_query_index).is_none()
             || fixed.sha.get(&query_index).is_none()
             || fixed.sha.get(&next_query_index).is_none()
         {
-            return Err(ZkX509StarkErrorV1::TraceOpening);
+            return Err(TraceOpening);
         }
         Ok(registration_index)
     }
-
     fn constraint_residues_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         query_index: usize,
         next_query_index: usize,
         x: F,
         opening: RegisteredOpenedRowsV1<'_>,
-    ) -> Result<Vec<F>, ZkX509StarkErrorV1> {
+    ) -> StarkFields {
         let registration_index = self.validate_opening_request_v1(
             registration,
             query_index,
@@ -10346,36 +9257,23 @@ impl MainLog19VerifierConstraintSourceV1 {
                 opening,
             );
         }
-        let fixed = self
-            .fixed_openings
-            .as_ref()
-            .ok_or(ZkX509StarkErrorV1::TranscriptMismatch)?;
-        let current_fixed = fixed
-            .generated
-            .get(&query_index)
-            .ok_or(ZkX509StarkErrorV1::TraceOpening)?;
-        let next_fixed = fixed
-            .generated
-            .get(&next_query_index)
-            .ok_or(ZkX509StarkErrorV1::TraceOpening)?;
+        let fixed = self.fixed_openings.as_ref().ok_or(TranscriptMismatch)?;
+        let current_fixed = fixed.generated.get(&query_index).ok_or(TraceOpening)?;
+        let next_fixed = fixed.generated.get(&next_query_index).ok_or(TraceOpening)?;
         let residues = match registration.segment.adapter {
             SegmentAdapterIdV1::StrictDer => {
-                let current: &[F; ZK_X509_DER_STARK_BASE_WIDTH_V1] = opening
+                let current: &[F; DER_BASE_WIDTH] = opening
                     .base_current
                     .try_into()
-                    .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
-                let next: &[F; ZK_X509_DER_STARK_BASE_WIDTH_V1] = opening
-                    .base_next
-                    .try_into()
-                    .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
-                let current_aux: &[F; ZK_X509_DER_STARK_AUX_WIDTH_V1] = opening
+                    .map_err(|_| ProfileMismatch)?;
+                let next: &[F; DER_BASE_WIDTH] =
+                    opening.base_next.try_into().map_err(|_| ProfileMismatch)?;
+                let current_aux: &[F; DER_AUX_WIDTH] = opening
                     .aux_current
                     .try_into()
-                    .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
-                let next_aux: &[F; ZK_X509_DER_STARK_AUX_WIDTH_V1] = opening
-                    .aux_next
-                    .try_into()
-                    .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
+                    .map_err(|_| ProfileMismatch)?;
+                let next_aux: &[F; DER_AUX_WIDTH] =
+                    opening.aux_next.try_into().map_err(|_| ProfileMismatch)?;
                 evaluate_zk_x509_der_stark_residues_v1(
                     current,
                     next,
@@ -10387,25 +9285,21 @@ impl MainLog19VerifierConstraintSourceV1 {
                     self.der_public,
                     self.claims.der,
                 )
-                .map_err(|_| ZkX509StarkErrorV1::ConstraintOpening)?
+                .map_err(|_| ConstraintOpening)?
             }
             SegmentAdapterIdV1::Rfc5280 => {
                 let current: &ZkX509Rfc5280StarkBaseRowV1 = opening
                     .base_current
                     .try_into()
-                    .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
-                let next: &ZkX509Rfc5280StarkBaseRowV1 = opening
-                    .base_next
-                    .try_into()
-                    .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
+                    .map_err(|_| ProfileMismatch)?;
+                let next: &ZkX509Rfc5280StarkBaseRowV1 =
+                    opening.base_next.try_into().map_err(|_| ProfileMismatch)?;
                 let current_aux: &ZkX509Rfc5280StarkAuxRowV1 = opening
                     .aux_current
                     .try_into()
-                    .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
-                let next_aux: &ZkX509Rfc5280StarkAuxRowV1 = opening
-                    .aux_next
-                    .try_into()
-                    .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?;
+                    .map_err(|_| ProfileMismatch)?;
+                let next_aux: &ZkX509Rfc5280StarkAuxRowV1 =
+                    opening.aux_next.try_into().map_err(|_| ProfileMismatch)?;
                 evaluate_zk_x509_rfc5280_stark_residues_v1(
                     current,
                     next,
@@ -10416,7 +9310,7 @@ impl MainLog19VerifierConstraintSourceV1 {
                     self.post_base.rfc5280(),
                     self.claims.rfc5280,
                 )
-                .map_err(|_| ZkX509StarkErrorV1::ConstraintOpening)?
+                .map_err(|_| ConstraintOpening)?
             }
             SegmentAdapterIdV1::Sha256CallBus => {
                 let segment = usize::from(registration.segment.instance);
@@ -10425,25 +9319,25 @@ impl MainLog19VerifierConstraintSourceV1 {
                     .get(&query_index)
                     .and_then(|rows| rows.get(segment))
                     .copied()
-                    .ok_or(ZkX509StarkErrorV1::TraceOpening)?;
+                    .ok_or(TraceOpening)?;
                 let next_sha_fixed = fixed
                     .sha
                     .get(&next_query_index)
                     .and_then(|rows| rows.get(segment))
                     .copied()
-                    .ok_or(ZkX509StarkErrorV1::TraceOpening)?;
+                    .ok_or(TraceOpening)?;
                 let current = ZkX509ShaBatchRowV1 {
                     base: *<&[F; ZK_X509_SHA_BATCH_BASE_WIDTH_V1]>::try_from(opening.base_current)
-                        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+                        .map_err(|_| ProfileMismatch)?,
                     aux: *<&[F; ZK_X509_SHA_BATCH_AUX_WIDTH_V1]>::try_from(opening.aux_current)
-                        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+                        .map_err(|_| ProfileMismatch)?,
                     fixed: current_sha_fixed,
                 };
                 let next = ZkX509ShaBatchRowV1 {
                     base: *<&[F; ZK_X509_SHA_BATCH_BASE_WIDTH_V1]>::try_from(opening.base_next)
-                        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+                        .map_err(|_| ProfileMismatch)?,
                     aux: *<&[F; ZK_X509_SHA_BATCH_AUX_WIDTH_V1]>::try_from(opening.aux_next)
-                        .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?,
+                        .map_err(|_| ProfileMismatch)?,
                     fixed: next_sha_fixed,
                 };
                 evaluate_zk_x509_sha_batch_residues_v1(
@@ -10457,19 +9351,18 @@ impl MainLog19VerifierConstraintSourceV1 {
                         .sha
                         .segments
                         .get(segment)
-                        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?,
+                        .ok_or(ProfileMismatch)?,
                     &self.claims.sha.ca_calls,
                 )
-                .map_err(|_| ZkX509StarkErrorV1::ConstraintOpening)?
+                .map_err(|_| ConstraintOpening)?
             }
-            _ => return Err(ZkX509StarkErrorV1::ProfileMismatch),
+            _ => return Err(ProfileMismatch),
         };
         if residues.len() != registration.segment.constraint_count {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
+            return Err(InternalInvariant);
         }
         Ok(residues)
     }
-
     #[cfg(test)]
     fn cached_openings_v1(&self) -> usize {
         self.fixed_openings
@@ -10480,25 +9373,24 @@ impl MainLog19VerifierConstraintSourceV1 {
 
 /// Test-only opened-row adversary interface.
 ///
-/// Production MAIN verification never accepts a dynamic implementation.
-/// Concrete verifier variants below are the only production constructors.
+/// Production MAIN verification never accepts a dynamic implementation. Concrete verifier variants
+/// below are the only production constructors.
 #[cfg(test)]
 trait MainOpenedConstraintTestSourceV1 {
     fn fixed_opened_rows_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         query_index: usize,
         next_query_index: usize,
-    ) -> Result<MainFixedOpenedRowsV1, ZkX509StarkErrorV1>;
-
+    ) -> Result<MainFixedOpenedRowsV1, StarkError>;
     fn constraint_residues_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         query_index: usize,
         x: F,
         opening: RegisteredOpenedRowsV1<'_>,
         fixed: &MainFixedOpenedRowsV1,
-    ) -> Result<Vec<F>, ZkX509StarkErrorV1>;
+    ) -> StarkFields;
 }
 
 /// Test-only fixed rows used to exercise malformed-provider rejection.
@@ -10508,59 +9400,51 @@ struct MainFixedOpenedRowsV1 {
     current: Vec<F>,
     next: Vec<F>,
 }
-
-fn validate_main_projection_registration_v1(
-    registration: RegisteredSegmentLayoutV1,
-) -> Result<(), ZkX509StarkErrorV1> {
+fn validate_main_projection_registration_v1(registration: SegmentLayout) -> StarkUnit {
     if registration.segment != SegmentLayoutV1::for_projection()? {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     Ok(())
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn copied_array_column_v1<const WIDTH: usize>(
     rows: &[[F; WIDTH]],
     local_column: usize,
-) -> Result<ZeroizingMainTraceColumnV1, ZkX509StarkErrorV1> {
+) -> Result<ZeroizingMainTraceColumnV1, StarkError> {
     if local_column >= WIDTH {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let mut column = Vec::new();
     column
         .try_reserve_exact(rows.len())
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     column.extend(rows.iter().map(|row| row[local_column]));
     Ok(ZeroizingMainTraceColumnV1(column))
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn copied_matrix_column_v1(
     columns: &[Vec<F>],
     expected_width: usize,
     expected_rows: usize,
     local_column: usize,
-) -> Result<ZeroizingMainTraceColumnV1, ZkX509StarkErrorV1> {
+) -> Result<ZeroizingMainTraceColumnV1, StarkError> {
     if columns.len() != expected_width || local_column >= expected_width {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
-    let source = columns
-        .get(local_column)
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+    let source = columns.get(local_column).ok_or(ProfileMismatch)?;
     if source.len() != expected_rows || source.iter().any(|value| F::canonical(value.0).is_none()) {
-        return Err(ZkX509StarkErrorV1::IoWitness);
+        return Err(IoWitness);
     }
     let mut column = Vec::new();
     column
         .try_reserve_exact(source.len())
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     column.extend_from_slice(source);
     Ok(ZeroizingMainTraceColumnV1(column))
 }
-
 fn main_p256_scalar_registrations_v1(
-    layout: &AggregateProofLayoutV1,
-) -> Result<[MainP256RegistrationBindingV1; P256_SIGNATURE_COUNT_V1], ZkX509StarkErrorV1> {
+    layout: &ProofLayout,
+) -> Result<[P256Binding; P256_SIGNATURES], StarkError> {
     let registrations = canonical_p256_main_layout_bindings_v1(layout)?
         .into_iter()
         .filter(|binding| {
@@ -10572,12 +9456,9 @@ fn main_p256_scalar_registrations_v1(
     let group = registrations
         .first()
         .map(|binding| binding.main.trace_group)
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-    let group_layout = layout
-        .trace_groups
-        .get(group)
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-    if registrations.len() != P256_SIGNATURE_COUNT_V1
+        .ok_or(ProfileMismatch)?;
+    let group_layout = layout.trace_groups.get(group).ok_or(ProfileMismatch)?;
+    if registrations.len() != P256_SIGNATURES
         || registrations
             .iter()
             .enumerate()
@@ -10592,38 +9473,34 @@ fn main_p256_scalar_registrations_v1(
             .iter()
             .any(|binding| binding.main.trace_group != group)
         || group_layout.native_trace_log2 != P256_SCALAR_BIT_BUS_AGGREGATE_TRACE_LOG2_V1
-        || group_layout.base_width
-            != P256_SIGNATURE_COUNT_V1 * P256_SCALAR_BIT_BUS_STARK_BASE_WIDTH_V1
-        || group_layout.aux_width
-            != P256_SIGNATURE_COUNT_V1 * P256_SCALAR_BIT_BUS_STARK_AUX_WIDTH_V1
-        || group_layout.column_chunks != P256_SIGNATURE_COUNT_V1
+        || group_layout.base_width != P256_SIGNATURES * P256_SCALAR_BIT_BUS_STARK_BASE_WIDTH_V1
+        || group_layout.aux_width != P256_SIGNATURES * P256_SCALAR_BIT_BUS_STARK_AUX_WIDTH_V1
+        || group_layout.column_chunks != P256_SIGNATURES
     {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     registrations
         .try_into()
-        .map_err(|_: Vec<MainP256RegistrationBindingV1>| ZkX509StarkErrorV1::InternalInvariant)
+        .map_err(|_: Vec<P256Binding>| InternalInvariant)
 }
-
 fn main_p256_scalar_registration_v1(
-    registrations: &[MainP256RegistrationBindingV1; P256_SIGNATURE_COUNT_V1],
-    registration: RegisteredSegmentLayoutV1,
-) -> Result<MainP256RegistrationBindingV1, ZkX509StarkErrorV1> {
+    registrations: &[P256Binding; P256_SIGNATURES],
+    registration: SegmentLayout,
+) -> StarkP256Binding {
     let mut matches = registrations
         .iter()
         .copied()
         .filter(|candidate| candidate.main == registration);
-    let matched = matches.next().ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+    let matched = matches.next().ok_or(ProfileMismatch)?;
     if matches.next().is_some() {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
     Ok(matched)
 }
-
 fn main_p256_terminal_registration_v1(
     claims: &ZkX509P256TerminalClaimsV1,
     signature: usize,
-) -> Result<P256TerminalRegistrationV1, ZkX509StarkErrorV1> {
+) -> Result<P256Terminals, StarkError> {
     let (buses, cross_sources, sink, role) =
         if let Some(claims) = claims.certificate_or_crl.get(signature) {
             (
@@ -10632,7 +9509,7 @@ fn main_p256_terminal_registration_v1(
                 claims.sink,
                 P256EcdsaRoleV1::CertificateOrCrl,
             )
-        } else if signature == P256_SIGNATURE_COUNT_V1 - 1 {
+        } else if signature == P256_SIGNATURES - 1 {
             (
                 claims.wallet.buses,
                 claims.wallet.cross_sources.as_slice(),
@@ -10640,14 +9517,14 @@ fn main_p256_terminal_registration_v1(
                 P256EcdsaRoleV1::WalletOwnership,
             )
         } else {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         };
     let mut owned_cross_sources = Vec::new();
     owned_cross_sources
         .try_reserve_exact(cross_sources.len())
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     owned_cross_sources.extend_from_slice(cross_sources);
-    let terminals = P256TerminalRegistrationV1 {
+    let terminals = P256Terminals {
         buses,
         cross_sources: owned_cross_sources,
         sink,
@@ -10655,114 +9532,104 @@ fn main_p256_terminal_registration_v1(
     terminals.validate(role)?;
     Ok(terminals)
 }
-
 fn main_p256_terminal_registrations_v1(
     claims: &ZkX509P256TerminalClaimsV1,
-) -> Result<[P256TerminalRegistrationV1; P256_SIGNATURE_COUNT_V1], ZkX509StarkErrorV1> {
+) -> Result<[P256Terminals; P256_SIGNATURES], StarkError> {
     let mut registrations = Vec::new();
     registrations
-        .try_reserve_exact(P256_SIGNATURE_COUNT_V1)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
-    for signature in 0..P256_SIGNATURE_COUNT_V1 {
+        .try_reserve_exact(P256_SIGNATURES)
+        .map_err(|_| AllocationFailure)?;
+    for signature in 0..P256_SIGNATURES {
         registrations.push(main_p256_terminal_registration_v1(claims, signature)?);
     }
     registrations
         .try_into()
-        .map_err(|_: Vec<P256TerminalRegistrationV1>| ZkX509StarkErrorV1::InternalInvariant)
+        .map_err(|_: Vec<P256Terminals>| InternalInvariant)
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
-fn zeroed_main_trace_column_v1(
-    rows: usize,
-) -> Result<ZeroizingMainTraceColumnV1, ZkX509StarkErrorV1> {
+fn zeroed_main_trace_column_v1(rows: usize) -> Result<ZeroizingMainTraceColumnV1, StarkError> {
     let mut values = Vec::new();
     values
         .try_reserve_exact(rows)
-        .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        .map_err(|_| AllocationFailure)?;
     values.resize(rows, F::ZERO);
     Ok(ZeroizingMainTraceColumnV1(values))
 }
 
-/// Exact five-signature scalar-bit trace source for the canonical MAIN log-8
-/// group.
+/// Exact five-signature scalar-bit trace source for the canonical MAIN log-8 group.
 ///
-/// This is a non-owning projection of the one central P-256 provider. The base
-/// view is constructed before X5B1 and cannot expose auxiliary columns. After
-/// the central provider consumes the opaque post-base token, callers drop that
-/// view and construct a bound view over the resulting capability.
+/// This is a non-owning projection of the one central P-256 provider. The base view is constructed
+/// before X5B1 and cannot expose auxiliary columns. After the central provider consumes the opaque
+/// post-base token, callers drop that view and construct a bound view over the resulting
+/// capability.
 #[derive(Clone, Copy)]
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 enum MainP256ScalarTraceViewV1<'a> {
     Base(&'a P256MainBaseSourceV1),
     Bound(&'a P256MainBoundSourceV1),
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct MainP256ScalarTraceGroupSourceV1<'a> {
-    registrations: [MainP256RegistrationBindingV1; P256_SIGNATURE_COUNT_V1],
+    registrations: [P256Binding; P256_SIGNATURES],
     view: MainP256ScalarTraceViewV1<'a>,
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl<'a> MainP256ScalarTraceGroupSourceV1<'a> {
     fn for_base_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         source: &'a P256MainBaseSourceV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+    ) -> Result<Self, StarkError> {
         let registrations = main_p256_scalar_registrations_v1(layout)?;
         let canonical = source.canonical_registrations_v1()?;
-        validate_p256_main_registration_order_v1(&canonical)?;
+        validate_p256_order(&canonical)?;
         if registrations.iter().any(|registration| {
             !canonical
                 .iter()
                 .any(|candidate| *candidate == registration.p256)
         }) {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         Ok(Self {
             registrations,
             view: MainP256ScalarTraceViewV1::Base(source),
         })
     }
-
     fn for_bound_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         source: &'a P256MainBoundSourceV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+    ) -> Result<Self, StarkError> {
         let registrations = main_p256_scalar_registrations_v1(layout)?;
         let canonical = source.canonical_registrations_v1()?;
-        validate_p256_main_registration_order_v1(&canonical)?;
+        validate_p256_order(&canonical)?;
         if registrations.iter().any(|registration| {
             !canonical
                 .iter()
                 .any(|candidate| *candidate == registration.p256)
         }) {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         Ok(Self {
             registrations,
             view: MainP256ScalarTraceViewV1::Bound(source),
         })
     }
-
     fn p256_registration_v1(
         &self,
-        registration: RegisteredSegmentLayoutV1,
-    ) -> Result<P256MainRegistrationV1, ZkX509StarkErrorV1> {
+        registration: SegmentLayout,
+    ) -> Result<P256MainRegistrationV1, StarkError> {
         Ok(main_p256_scalar_registration_v1(&self.registrations, registration)?.p256)
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl MainTraceGroupSourceV1 for MainP256ScalarTraceGroupSourceV1<'_> {
     fn native_base_column_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         local_column: usize,
-    ) -> Result<ZeroizingMainTraceColumnV1, ZkX509StarkErrorV1> {
+    ) -> Result<ZeroizingMainTraceColumnV1, StarkError> {
         let p256 = self.p256_registration_v1(registration)?;
         if local_column >= registration.segment.base_width {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let mut output = zeroed_main_trace_column_v1(registration.segment.trace_size())?;
         match self.view {
@@ -10774,55 +9641,50 @@ impl MainTraceGroupSourceV1 for MainP256ScalarTraceGroupSourceV1<'_> {
             }
         }
         if output.iter().any(|value| F::canonical(value.0).is_none()) {
-            return Err(ZkX509StarkErrorV1::P256Witness);
+            return Err(P256Witness);
         }
         Ok(output)
     }
-
     fn native_aux_column_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         local_column: usize,
-    ) -> Result<ZeroizingMainTraceColumnV1, ZkX509StarkErrorV1> {
+    ) -> Result<ZeroizingMainTraceColumnV1, StarkError> {
         let p256 = self.p256_registration_v1(registration)?;
         if local_column >= registration.segment.aux_width {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let mut output = zeroed_main_trace_column_v1(registration.segment.trace_size())?;
         let MainP256ScalarTraceViewV1::Bound(source) = self.view else {
-            return Err(ZkX509StarkErrorV1::TranscriptMismatch);
+            return Err(TranscriptMismatch);
         };
         source.fill_aux_column_v1(p256, local_column, &mut output.0)?;
         if output.iter().any(|value| F::canonical(value.0).is_none()) {
-            return Err(ZkX509StarkErrorV1::P256Witness);
+            return Err(P256Witness);
         }
         Ok(output)
     }
 }
 
-/// Fixed-polynomial and opened-row source for the five log-8 scalar buses on
-/// the prover side.
+/// Fixed-polynomial and opened-row source for the five log-8 scalar buses on the prover side.
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct MainP256ScalarProverConstraintSourceV1<'a> {
-    registrations: [MainP256RegistrationBindingV1; P256_SIGNATURE_COUNT_V1],
+    registrations: [P256Binding; P256_SIGNATURES],
     source: &'a P256MainBoundSourceV1,
     challenges: P256ScalarBitBusChallengesV1,
-    terminals: [P256TerminalRegistrationV1; P256_SIGNATURE_COUNT_V1],
+    terminals: [P256Terminals; P256_SIGNATURES],
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl<'a> MainP256ScalarProverConstraintSourceV1<'a> {
     fn for_main_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         source: &'a P256MainBoundSourceV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+    ) -> Result<Self, StarkError> {
         let registrations = main_p256_scalar_registrations_v1(layout)?;
         let canonical = source.canonical_registrations_v1()?;
-        validate_p256_main_registration_order_v1(&canonical)?;
+        validate_p256_order(&canonical)?;
         let challenges = source.post_base_v1()?.p256_scalar();
-        challenges
-            .validate_v1()
-            .map_err(|_| ZkX509StarkErrorV1::TranscriptMismatch)?;
+        challenges.validate_v1().map_err(|_| TranscriptMismatch)?;
         let terminals = main_p256_terminal_registrations_v1(&source.terminal_claims_v1()?)?;
         Ok(Self {
             registrations,
@@ -10831,35 +9693,29 @@ impl<'a> MainP256ScalarProverConstraintSourceV1<'a> {
             terminals,
         })
     }
-
     fn stream_fixed_polynomials_v1(
         &self,
-        mut consume: impl FnMut(
-            RegisteredSegmentLayoutV1,
-            usize,
-            &[F],
-        ) -> Result<(), ZkX509StarkErrorV1>,
-    ) -> Result<(), ZkX509StarkErrorV1> {
+        mut consume: impl FnMut(SegmentLayout, usize, &[F]) -> StarkUnit,
+    ) -> StarkUnit {
         for matched in self.registrations.iter().copied() {
-            let trace_root = goldilocks_primitive_root_v1(matched.main.segment.trace_log2)
-                .map_err(map_transparent_error_v1)?;
+            let trace_root =
+                primitive_root(matched.main.segment.trace_log2).map_err(map_stark_error)?;
             for local_column in 0..matched.main.segment.fixed_width {
                 let mut column = zeroed_main_trace_column_v1(matched.main.segment.trace_size())?;
                 self.source
                     .fill_fixed_column_v1(matched.p256, local_column, &mut column.0)?;
-                goldilocks_ifft_v1(&mut column, trace_root).map_err(map_transparent_error_v1)?;
+                goldilocks_ifft_v1(&mut column, trace_root).map_err(map_stark_error)?;
                 consume(matched.main, local_column, &column)?;
             }
         }
         Ok(())
     }
-
     fn constraint_residues_v1(
         &self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         opening: RegisteredOpenedRowsV1<'_>,
         fixed: &[F; P256_SCALAR_BIT_BUS_STARK_FIXED_WIDTH_V1],
-    ) -> Result<Vec<F>, ZkX509StarkErrorV1> {
+    ) -> StarkFields {
         let matched = main_p256_scalar_registration_v1(&self.registrations, registration)?;
         p256_scalar_opened_residues_v1(
             registration,
@@ -10868,56 +9724,52 @@ impl<'a> MainP256ScalarProverConstraintSourceV1<'a> {
             self.challenges,
             self.terminals
                 .get(matched.p256.signature_v1())
-                .ok_or(ZkX509StarkErrorV1::InternalInvariant)?,
+                .ok_or(InternalInvariant)?,
         )
     }
-
     fn composition_value_v1(
         &self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         x: F,
         opening: RegisteredOpenedRowsV1<'_>,
         fixed: &[F; P256_SCALAR_BIT_BUS_STARK_FIXED_WIDTH_V1],
         alphas: &[E],
-    ) -> Result<E, ZkX509StarkErrorV1> {
+    ) -> StarkExtension {
         if F::canonical(x.0).is_none() || alphas.len() != registration.segment.constraint_count {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let residues = self.constraint_residues_v1(registration, opening, fixed)?;
         accumulator_quotient_value_v1(registration.segment, x, &residues, alphas)
     }
 }
 
-/// Witness-free fixed sampler and opened-row evaluator for all five scalar
-/// buses in the production MAIN verifier.
+/// Witness-free fixed sampler and opened-row evaluator for all five scalar buses in the production
+/// MAIN verifier.
 struct MainP256ScalarVerifierConstraintSourceV1<'a> {
-    registrations: [MainP256RegistrationBindingV1; P256_SIGNATURE_COUNT_V1],
+    registrations: [P256Binding; P256_SIGNATURES],
     common_lde_log2: u8,
     fixed: &'a P256MainVerifierFixedSourceV1,
     challenges: P256ScalarBitBusChallengesV1,
-    terminals: [P256TerminalRegistrationV1; P256_SIGNATURE_COUNT_V1],
+    terminals: [P256Terminals; P256_SIGNATURES],
     fixed_openings:
-        [BTreeMap<usize, [F; P256_SCALAR_BIT_BUS_STARK_FIXED_WIDTH_V1]>; P256_SIGNATURE_COUNT_V1],
+        [BTreeMap<usize, [F; P256_SCALAR_BIT_BUS_STARK_FIXED_WIDTH_V1]>; P256_SIGNATURES],
 }
-
 impl<'a> MainP256ScalarVerifierConstraintSourceV1<'a> {
     fn for_main_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         fixed: &'a P256MainVerifierFixedSourceV1,
-        post_base: ZkX509CredentialMainPostBaseChallengesV1,
+        post_base: MainChallenges,
         claims: &ZkX509P256TerminalClaimsV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+    ) -> Result<Self, StarkError> {
         let registrations = main_p256_scalar_registrations_v1(layout)?;
         if registrations
             .iter()
             .any(|registration| layout.common_lde_log2 < registration.main.segment.lde_log2)
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let challenges = post_base.p256_scalar();
-        challenges
-            .validate_v1()
-            .map_err(|_| ZkX509StarkErrorV1::TranscriptMismatch)?;
+        challenges.validate_v1().map_err(|_| TranscriptMismatch)?;
         Ok(Self {
             registrations,
             common_lde_log2: layout.common_lde_log2,
@@ -10927,41 +9779,25 @@ impl<'a> MainP256ScalarVerifierConstraintSourceV1<'a> {
             fixed_openings: core::array::from_fn(|_| BTreeMap::new()),
         })
     }
-
-    fn common_lde_size_v1(&self) -> Result<usize, ZkX509StarkErrorV1> {
-        1_usize
-            .checked_shl(u32::from(self.common_lde_log2))
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)
+    fn common_lde_size_v1(&self) -> StarkIndex {
+        checked_lde_size_v1(self.common_lde_log2)
     }
-
-    fn next_query_index_v1(
-        &self,
-        registration: RegisteredSegmentLayoutV1,
-        query_index: usize,
-    ) -> Result<usize, ZkX509StarkErrorV1> {
+    fn next_query_index_v1(&self, registration: SegmentLayout, query_index: usize) -> StarkIndex {
         let stride_log2 = self
             .common_lde_log2
             .checked_sub(registration.segment.trace_log2)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+            .ok_or(ProfileMismatch)?;
         let stride = 1_usize
             .checked_shl(u32::from(stride_log2))
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-        Ok(query_index
-            .checked_add(stride)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?
-            % self.common_lde_size_v1()?)
+            .ok_or(ProfileMismatch)?;
+        Ok(query_index.checked_add(stride).ok_or(ProfileMismatch)? % self.common_lde_size_v1()?)
     }
-
-    fn ensure_fixed_openings_v1(
-        &mut self,
-        matched: MainP256RegistrationBindingV1,
-        indices: [usize; 2],
-    ) -> Result<(), ZkX509StarkErrorV1> {
+    fn ensure_fixed_openings_v1(&mut self, matched: P256Binding, indices: [usize; 2]) -> StarkUnit {
         let signature = matched.p256.signature_v1();
         let cache = self
             .fixed_openings
             .get(signature)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+            .ok_or(InternalInvariant)?;
         let mut missing = indices
             .into_iter()
             .filter(|index| !cache.contains_key(index))
@@ -10977,7 +9813,7 @@ impl<'a> MainP256ScalarVerifierConstraintSourceV1<'a> {
             .filter(|count| *count <= VERIFIER_GENERATED_FIXED_MAX_SAMPLED_OPENINGS_V1)
             .is_none()
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let sampled = sampled_verifier_generated_fixed_openings_v1::<
             P256_SCALAR_BIT_BUS_STARK_FIXED_WIDTH_V1,
@@ -10990,81 +9826,60 @@ impl<'a> MainP256ScalarVerifierConstraintSourceV1<'a> {
                     .fixed
                     .fixed_row_v1(matched.p256, row)?
                     .try_into()
-                    .map_err(|_: Vec<F>| ZkX509StarkErrorV1::InternalInvariant)?;
+                    .map_err(|_: Vec<F>| InternalInvariant)?;
                 Ok(fixed_row)
             },
         )?;
         let cache = self
             .fixed_openings
             .get_mut(signature)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+            .ok_or(InternalInvariant)?;
         let mut converted = BTreeMap::new();
         for (index, row) in sampled {
             converted.insert(
                 index,
-                row.try_into()
-                    .map_err(|_: Vec<F>| ZkX509StarkErrorV1::InternalInvariant)?,
+                row.try_into().map_err(|_: Vec<F>| InternalInvariant)?,
             );
         }
         if converted.keys().any(|index| cache.contains_key(index)) {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
+            return Err(InternalInvariant);
         }
         cache.extend(converted);
         Ok(())
     }
-
     fn constraint_residues_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         query_index: usize,
         next_query_index: usize,
         x: F,
         opening: RegisteredOpenedRowsV1<'_>,
-    ) -> Result<Vec<F>, ZkX509StarkErrorV1> {
+    ) -> StarkFields {
         let matched = main_p256_scalar_registration_v1(&self.registrations, registration)?;
-        if query_index >= self.common_lde_size_v1()?
-            || next_query_index >= self.common_lde_size_v1()?
-            || next_query_index != self.next_query_index_v1(registration, query_index)?
-            || opening.base_current.len() != registration.segment.base_width
-            || opening.base_next.len() != registration.segment.base_width
-            || opening.aux_current.len() != registration.segment.aux_width
-            || opening.aux_next.len() != registration.segment.aux_width
-            || opening
-                .base_current
-                .iter()
-                .chain(opening.base_next)
-                .chain(opening.aux_current)
-                .chain(opening.aux_next)
-                .any(|value| F::canonical(value.0).is_none())
-        {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
-        }
-        let root =
-            goldilocks_primitive_root_v1(self.common_lde_log2).map_err(map_transparent_error_v1)?;
-        let expected_x = F(GOLDILOCKS_GENERATOR_V1).mul(root.pow(query_index as u128));
-        if x != expected_x {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
-        }
-
+        validate_opened_query_v1(
+            self.common_lde_log2,
+            registration,
+            query_index,
+            next_query_index,
+            self.next_query_index_v1(registration, query_index)?,
+            x,
+            &opening,
+        )?;
         // Validate every caller-controlled coordinate and opening before the
         // bounded verifier-owned cache is allowed to change.
         self.ensure_fixed_openings_v1(matched, [query_index, next_query_index])?;
         let cache = self
             .fixed_openings
             .get(matched.p256.signature_v1())
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
-        let fixed = cache
-            .get(&query_index)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
-        let next_fixed = cache
-            .get(&next_query_index)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+            .ok_or(InternalInvariant)?;
+        let fixed = cache.get(&query_index).ok_or(InternalInvariant)?;
+        let next_fixed = cache.get(&next_query_index).ok_or(InternalInvariant)?;
         if fixed
             .iter()
             .chain(next_fixed)
             .any(|value| F::canonical(value.0).is_none())
         {
-            return Err(ZkX509StarkErrorV1::InternalInvariant);
+            return Err(InternalInvariant);
         }
         p256_scalar_opened_residues_v1(
             registration,
@@ -11073,54 +9888,48 @@ impl<'a> MainP256ScalarVerifierConstraintSourceV1<'a> {
             self.challenges,
             self.terminals
                 .get(matched.p256.signature_v1())
-                .ok_or(ZkX509StarkErrorV1::InternalInvariant)?,
+                .ok_or(InternalInvariant)?,
         )
     }
 }
-
-fn validate_main_io_registration_v1(
-    registration: RegisteredSegmentLayoutV1,
-) -> Result<(), ZkX509StarkErrorV1> {
+fn validate_main_io_registration_v1(registration: SegmentLayout) -> StarkUnit {
     if registration.segment != SegmentLayoutV1::for_full_io()? {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     Ok(())
 }
-
 fn compile_main_io_public_statement_v1(
     statement: &IrohaZkX509StarkP256StatementV1,
-) -> Result<(ZkX509IoStarkStatementV1, usize), ZkX509StarkErrorV1> {
-    let plan = compile_zk_x509_main_io_declarations_v1(statement)
-        .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
+) -> Result<(ZkX509IoStarkStatementV1, usize), StarkError> {
+    let plan = compile_zk_x509_main_io_declarations_v1(statement).map_err(|_| InvalidStatement)?;
     let logical_active_rows = plan.logical_active_rows;
     let io_statement = ZkX509IoStarkStatementV1::new(plan.declarations)?;
     if io_active_rows_v1(io_statement.declarations())? != logical_active_rows {
-        return Err(ZkX509StarkErrorV1::InternalInvariant);
+        return Err(InternalInvariant);
     }
     Ok((io_statement, logical_active_rows))
 }
 
-/// Compile the canonical log-18 MAIN I/O fixed schedule exclusively from the
-/// verifier's typed public statement.
+/// Compile the canonical log-18 MAIN I/O fixed schedule exclusively from the verifier's typed
+/// public statement.
 fn compile_main_io_fixed_schedule_v1(
     layout: SegmentLayoutV1,
     statement: &IrohaZkX509StarkP256StatementV1,
-) -> Result<(ZkX509IoStarkStatementV1, MainIoFixedScheduleV1), ZkX509StarkErrorV1> {
+) -> Result<(ZkX509IoStarkStatementV1, MainIoFixedScheduleV1), StarkError> {
     if layout != SegmentLayoutV1::for_full_io()? {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let (io_statement, logical_active_rows) = compile_main_io_public_statement_v1(statement)?;
     let fixed_schedule =
         MainIoFixedScheduleV1::compile_v1(layout, &io_statement, logical_active_rows)?;
     Ok((io_statement, fixed_schedule))
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn compile_main_io_statement_from_source_v1(
     statement: &IrohaZkX509StarkP256StatementV1,
     source: &ZkX509MainIoBaseMaterialV1,
     layout: SegmentLayoutV1,
-) -> Result<(ZkX509IoStarkStatementV1, MainIoFixedScheduleV1), ZkX509StarkErrorV1> {
+) -> Result<(ZkX509IoStarkStatementV1, MainIoFixedScheduleV1), StarkError> {
     let (io_statement, fixed_schedule) = compile_main_io_fixed_schedule_v1(layout, statement)?;
     if source.declarations.as_slice() != io_statement.declarations()
         || source.logical_active_rows != fixed_schedule.logical_active_rows
@@ -11133,14 +9942,14 @@ fn compile_main_io_statement_from_source_v1(
             .zip(io_statement.declarations())
             .any(|(witness, declaration)| witness.declaration != *declaration)
     {
-        return Err(ZkX509StarkErrorV1::WitnessStatementMismatch);
+        return Err(WitnessStatementMismatch);
     }
     let (declarations, execution, sorted) = build_zk_x509_io_base_tables_v1(&source.witnesses)?;
     if declarations != source.declarations
         || execution != source.execution
         || sorted != source.sorted
     {
-        return Err(ZkX509StarkErrorV1::IoWitness);
+        return Err(IoWitness);
     }
     fixed_schedule.validate_witness_topology_v1(&execution, &sorted)?;
     Ok((io_statement, fixed_schedule))
@@ -11148,28 +9957,27 @@ fn compile_main_io_statement_from_source_v1(
 
 /// Phased byte-memory source for the canonical MAIN log-18 group.
 ///
-/// Construction validates and materializes only challenge-independent columns.
-/// Auxiliary columns remain unavailable until the opaque joint post-base token
-/// is bound. No API accepts raw I/O challenges.
+/// Construction validates and materializes only challenge-independent columns. Auxiliary columns
+/// remain unavailable until the opaque joint post-base token is bound. No API accepts raw I/O
+/// challenges.
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct MainIoTraceGroupSourceV1<'a> {
-    registration: RegisteredSegmentLayoutV1,
+    registration: SegmentLayout,
     statement: ZkX509IoStarkStatementV1,
     source: &'a ZkX509MainIoBaseMaterialV1,
     base_columns: Vec<Vec<F>>,
     fixed_columns: Vec<Vec<F>>,
     aux_columns: Option<Vec<Vec<F>>>,
-    post_base: Option<ZkX509CredentialMainPostBaseChallengesV1>,
+    post_base: Option<MainChallenges>,
     bind_attempted: bool,
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl<'a> MainIoTraceGroupSourceV1<'a> {
     fn for_main_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         statement: &IrohaZkX509StarkP256StatementV1,
         source: &'a ZkX509MainIoBaseMaterialV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+    ) -> Result<Self, StarkError> {
         layout.validate_exact_full_profile_registration_v1()?;
         let registration = layout.registered_segment(SegmentAdapterIdV1::ByteMemory, 0)?;
         validate_main_io_registration_v1(registration)?;
@@ -11182,7 +9990,7 @@ impl<'a> MainIoTraceGroupSourceV1<'a> {
                 &fixed_schedule,
             )?;
         if execution != source.execution || sorted != source.sorted {
-            return Err(ZkX509StarkErrorV1::IoWitness);
+            return Err(IoWitness);
         }
         validate_io_base_phase_shape_v1(
             registration.segment,
@@ -11201,13 +10009,9 @@ impl<'a> MainIoTraceGroupSourceV1<'a> {
             bind_attempted: false,
         })
     }
-
-    fn bind_challenges_v1(
-        &mut self,
-        post_base: ZkX509CredentialMainPostBaseChallengesV1,
-    ) -> Result<(), ZkX509StarkErrorV1> {
+    fn bind_challenges_v1(&mut self, post_base: MainChallenges) -> StarkUnit {
         if self.bind_attempted || self.aux_columns.is_some() || self.post_base.is_some() {
-            return Err(ZkX509StarkErrorV1::TranscriptMismatch);
+            return Err(TranscriptMismatch);
         }
         // Consume the sole phase transition before any fallible work. A failed
         // attempt cannot be retried with another token.
@@ -11235,8 +10039,7 @@ impl<'a> MainIoTraceGroupSourceV1<'a> {
         self.post_base = Some(post_base);
         Ok(())
     }
-
-    fn validate_base_phase_v1(&self) -> Result<(), ZkX509StarkErrorV1> {
+    fn validate_base_phase_v1(&self) -> StarkUnit {
         validate_io_base_phase_shape_v1(
             self.registration.segment,
             self.source.logical_active_rows,
@@ -11244,15 +10047,9 @@ impl<'a> MainIoTraceGroupSourceV1<'a> {
             &self.fixed_columns,
         )
     }
-
-    fn validate_bound_phase_v1(&self) -> Result<(), ZkX509StarkErrorV1> {
-        let aux_columns = self
-            .aux_columns
-            .as_ref()
-            .ok_or(ZkX509StarkErrorV1::TranscriptMismatch)?;
-        let post_base = self
-            .post_base
-            .ok_or(ZkX509StarkErrorV1::TranscriptMismatch)?;
+    fn validate_bound_phase_v1(&self) -> StarkUnit {
+        let aux_columns = self.aux_columns.as_ref().ok_or(TranscriptMismatch)?;
+        let post_base = self.post_base.ok_or(TranscriptMismatch)?;
         validate_io_bound_constraints_v1(
             self.registration.segment,
             self.source.logical_active_rows,
@@ -11262,7 +10059,6 @@ impl<'a> MainIoTraceGroupSourceV1<'a> {
             post_base.io(),
         )
     }
-
     fn zeroize_private_buffers_v1(&mut self) {
         for column in &mut self.base_columns {
             column.fill(F::ZERO);
@@ -11284,23 +10080,21 @@ impl<'a> MainIoTraceGroupSourceV1<'a> {
         self.post_base = None;
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl Drop for MainIoTraceGroupSourceV1<'_> {
     fn drop(&mut self) {
         self.zeroize_private_buffers_v1();
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl MainTraceGroupSourceV1 for MainIoTraceGroupSourceV1<'_> {
     fn native_base_column_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         local_column: usize,
-    ) -> Result<ZeroizingMainTraceColumnV1, ZkX509StarkErrorV1> {
+    ) -> Result<ZeroizingMainTraceColumnV1, StarkError> {
         if registration != self.registration {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         copied_matrix_column_v1(
             &self.base_columns,
@@ -11309,19 +10103,15 @@ impl MainTraceGroupSourceV1 for MainIoTraceGroupSourceV1<'_> {
             local_column,
         )
     }
-
     fn native_aux_column_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         local_column: usize,
-    ) -> Result<ZeroizingMainTraceColumnV1, ZkX509StarkErrorV1> {
+    ) -> Result<ZeroizingMainTraceColumnV1, StarkError> {
         if registration != self.registration {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
-        let aux_columns = self
-            .aux_columns
-            .as_ref()
-            .ok_or(ZkX509StarkErrorV1::TranscriptMismatch)?;
+        let aux_columns = self.aux_columns.as_ref().ok_or(TranscriptMismatch)?;
         copied_matrix_column_v1(
             aux_columns,
             IO_AUX_WIDTH,
@@ -11333,83 +10123,67 @@ impl MainTraceGroupSourceV1 for MainIoTraceGroupSourceV1<'_> {
 
 /// MAIN I/O fixed-polynomial and composition source for the log-18 prover.
 ///
-/// It uses the same statement-only fixed compiler as the verifier and
-/// independently revalidates the prover's witness topology against that
-/// schedule. `MainIoTraceGroupSourceV1` performs the same check before any base
-/// column can enter the MAIN commitment session.
+/// It uses the same statement-only fixed compiler as the verifier and independently revalidates the
+/// prover's witness topology against that schedule. `MainIoTraceGroupSourceV1` performs the same
+/// check before any base column can enter the MAIN commitment session.
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct MainIoProverConstraintSourceV1 {
-    registration: RegisteredSegmentLayoutV1,
+    registration: SegmentLayout,
     challenges: ZkX509IoChallengesV1,
     fixed_schedule: MainIoFixedScheduleV1,
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl MainIoProverConstraintSourceV1 {
     fn for_main_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         statement: &IrohaZkX509StarkP256StatementV1,
         source: &ZkX509MainIoBaseMaterialV1,
-        post_base: ZkX509CredentialMainPostBaseChallengesV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+        post_base: MainChallenges,
+    ) -> Result<Self, StarkError> {
         layout.validate_exact_full_profile_registration_v1()?;
         let registration = layout.registered_segment(SegmentAdapterIdV1::ByteMemory, 0)?;
         validate_main_io_registration_v1(registration)?;
         let (_, fixed_schedule) =
             compile_main_io_statement_from_source_v1(statement, source, registration.segment)?;
         let challenges = post_base.io();
-        challenges
-            .validate()
-            .map_err(|_| ZkX509StarkErrorV1::TranscriptMismatch)?;
+        challenges.validate().map_err(|_| TranscriptMismatch)?;
         Ok(Self {
             registration,
             challenges,
             fixed_schedule,
         })
     }
-
     fn stream_fixed_polynomials_v1(
         &self,
-        mut consume: impl FnMut(usize, &[F]) -> Result<(), ZkX509StarkErrorV1>,
-    ) -> Result<(), ZkX509StarkErrorV1> {
-        let trace_root = goldilocks_primitive_root_v1(self.registration.segment.trace_log2)
-            .map_err(map_transparent_error_v1)?;
+        mut consume: impl FnMut(usize, &[F]) -> StarkUnit,
+    ) -> StarkUnit {
+        let trace_root =
+            primitive_root(self.registration.segment.trace_log2).map_err(map_stark_error)?;
         for local_column in 0..IO_FIXED_WIDTH {
             let mut column = Vec::new();
             column
                 .try_reserve_exact(self.registration.segment.trace_size())
-                .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+                .map_err(|_| AllocationFailure)?;
             for row in 0..self.registration.segment.trace_size() {
                 column.push(self.fixed_schedule.fixed_row_v1(row)?[local_column]);
             }
             let mut coefficients = ZeroizingMainTraceColumnV1(column);
-            goldilocks_ifft_v1(&mut coefficients, trace_root).map_err(map_transparent_error_v1)?;
+            goldilocks_ifft_v1(&mut coefficients, trace_root).map_err(map_stark_error)?;
             consume(local_column, &coefficients)?;
         }
         Ok(())
     }
-
     fn constraint_residues_v1(
         &self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         opening: RegisteredOpenedRowsV1<'_>,
         fixed: &[F; IO_FIXED_WIDTH],
-    ) -> Result<Vec<F>, ZkX509StarkErrorV1> {
+    ) -> StarkFields {
         if registration != self.registration
-            || opening.base_current.len() != registration.segment.base_width
-            || opening.base_next.len() != registration.segment.base_width
-            || opening.aux_current.len() != registration.segment.aux_width
-            || opening.aux_next.len() != registration.segment.aux_width
-            || opening
-                .base_current
-                .iter()
-                .chain(opening.base_next)
-                .chain(opening.aux_current)
-                .chain(opening.aux_next)
-                .chain(fixed)
-                .any(|value| F::canonical(value.0).is_none())
+            || !canonical_opened_rows_v1(registration, &opening)
+            || fixed.iter().any(|value| F::canonical(value.0).is_none())
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         io_constraint_residues_v1(
             registration.segment,
@@ -11422,17 +10196,16 @@ impl MainIoProverConstraintSourceV1 {
             self.challenges,
         )
     }
-
     fn composition_value_v1(
         &self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         x: F,
         opening: RegisteredOpenedRowsV1<'_>,
         fixed: &[F; IO_FIXED_WIDTH],
         alphas: &[E],
-    ) -> Result<E, ZkX509StarkErrorV1> {
+    ) -> StarkExtension {
         if F::canonical(x.0).is_none() || alphas.len() != registration.segment.constraint_count {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let residues = self.constraint_residues_v1(registration, opening, fixed)?;
         accumulator_quotient_value_v1(registration.segment, x, &residues, alphas)
@@ -11441,36 +10214,32 @@ impl MainIoProverConstraintSourceV1 {
 
 /// Verifier-generated MAIN I/O fixed openings and opened-row evaluator.
 ///
-/// Fixed rows come only from the typed public statement. The cache is bounded
-/// to the two coordinates needed for each canonical query, and all
-/// caller-controlled coordinates and opened values are checked before that
-/// cache can change.
+/// Fixed rows come only from the typed public statement. The cache is bounded to the two
+/// coordinates needed for each canonical query, and all caller-controlled coordinates and opened
+/// values are checked before that cache can change.
 struct MainIoVerifierConstraintSourceV1 {
-    registration: RegisteredSegmentLayoutV1,
+    registration: SegmentLayout,
     common_lde_log2: u8,
     challenges: ZkX509IoChallengesV1,
     fixed_schedule: MainIoFixedScheduleV1,
     fixed_openings: BTreeMap<usize, [F; IO_FIXED_WIDTH]>,
 }
-
 impl MainIoVerifierConstraintSourceV1 {
     fn for_main_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         statement: &IrohaZkX509StarkP256StatementV1,
-        post_base: ZkX509CredentialMainPostBaseChallengesV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+        post_base: MainChallenges,
+    ) -> Result<Self, StarkError> {
         layout.validate_exact_full_profile_registration_v1()?;
         let registration = layout.registered_segment(SegmentAdapterIdV1::ByteMemory, 0)?;
         validate_main_io_registration_v1(registration)?;
         if layout.common_lde_log2 < registration.segment.lde_log2 {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let (_, fixed_schedule) =
             compile_main_io_fixed_schedule_v1(registration.segment, statement)?;
         let challenges = post_base.io();
-        challenges
-            .validate()
-            .map_err(|_| ZkX509StarkErrorV1::TranscriptMismatch)?;
+        challenges.validate().map_err(|_| TranscriptMismatch)?;
         Ok(Self {
             registration,
             common_lde_log2: layout.common_lde_log2,
@@ -11479,28 +10248,20 @@ impl MainIoVerifierConstraintSourceV1 {
             fixed_openings: BTreeMap::new(),
         })
     }
-
-    fn common_lde_size_v1(&self) -> Result<usize, ZkX509StarkErrorV1> {
-        1_usize
-            .checked_shl(u32::from(self.common_lde_log2))
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)
+    fn common_lde_size_v1(&self) -> StarkIndex {
+        checked_lde_size_v1(self.common_lde_log2)
     }
-
-    fn next_query_index_v1(&self, query_index: usize) -> Result<usize, ZkX509StarkErrorV1> {
+    fn next_query_index_v1(&self, query_index: usize) -> StarkIndex {
         let stride_log2 = self
             .common_lde_log2
             .checked_sub(self.registration.segment.trace_log2)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+            .ok_or(ProfileMismatch)?;
         let stride = 1_usize
             .checked_shl(u32::from(stride_log2))
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-        Ok(query_index
-            .checked_add(stride)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?
-            % self.common_lde_size_v1()?)
+            .ok_or(ProfileMismatch)?;
+        Ok(query_index.checked_add(stride).ok_or(ProfileMismatch)? % self.common_lde_size_v1()?)
     }
-
-    fn ensure_fixed_openings_v1(&mut self, indices: [usize; 2]) -> Result<(), ZkX509StarkErrorV1> {
+    fn ensure_fixed_openings_v1(&mut self, indices: [usize; 2]) -> StarkUnit {
         let mut missing = indices
             .into_iter()
             .filter(|index| !self.fixed_openings.contains_key(index))
@@ -11517,7 +10278,7 @@ impl MainIoVerifierConstraintSourceV1 {
             .filter(|count| *count <= VERIFIER_GENERATED_FIXED_MAX_SAMPLED_OPENINGS_V1)
             .is_none()
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let sampled = sampled_verifier_generated_fixed_openings_v1(
             self.registration.segment,
@@ -11526,65 +10287,48 @@ impl MainIoVerifierConstraintSourceV1 {
             |row| self.fixed_schedule.fixed_row_v1(row),
         )?;
         for (index, row) in sampled {
-            let row: [F; IO_FIXED_WIDTH] = row
-                .try_into()
-                .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?;
+            let row: [F; IO_FIXED_WIDTH] = row.try_into().map_err(|_| InternalInvariant)?;
             if self.fixed_openings.insert(index, row).is_some() {
-                return Err(ZkX509StarkErrorV1::InternalInvariant);
+                return Err(InternalInvariant);
             }
         }
         Ok(())
     }
-
     fn constraint_residues_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         query_index: usize,
         next_query_index: usize,
         x: F,
         opening: RegisteredOpenedRowsV1<'_>,
-    ) -> Result<Vec<F>, ZkX509StarkErrorV1> {
-        if registration != self.registration
-            || query_index >= self.common_lde_size_v1()?
-            || next_query_index >= self.common_lde_size_v1()?
-            || next_query_index != self.next_query_index_v1(query_index)?
-            || opening.base_current.len() != registration.segment.base_width
-            || opening.base_next.len() != registration.segment.base_width
-            || opening.aux_current.len() != registration.segment.aux_width
-            || opening.aux_next.len() != registration.segment.aux_width
-            || F::canonical(x.0).is_none()
-            || opening
-                .base_current
-                .iter()
-                .chain(opening.base_next)
-                .chain(opening.aux_current)
-                .chain(opening.aux_next)
-                .any(|value| F::canonical(value.0).is_none())
-        {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+    ) -> StarkFields {
+        if registration != self.registration {
+            return Err(ProfileMismatch);
         }
-        let root =
-            goldilocks_primitive_root_v1(self.common_lde_log2).map_err(map_transparent_error_v1)?;
-        let expected_x = F(GOLDILOCKS_GENERATOR_V1).mul(root.pow(query_index as u128));
-        if x != expected_x {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
-        }
-
+        validate_opened_query_v1(
+            self.common_lde_log2,
+            registration,
+            query_index,
+            next_query_index,
+            self.next_query_index_v1(query_index)?,
+            x,
+            &opening,
+        )?;
         self.ensure_fixed_openings_v1([query_index, next_query_index])?;
         let current = self
             .fixed_openings
             .get(&query_index)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+            .ok_or(InternalInvariant)?;
         let next = self
             .fixed_openings
             .get(&next_query_index)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+            .ok_or(InternalInvariant)?;
         if current
             .iter()
             .chain(next)
             .any(|value| F::canonical(value.0).is_none())
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         io_constraint_residues_v1(
             registration.segment,
@@ -11599,30 +10343,29 @@ impl MainIoVerifierConstraintSourceV1 {
     }
 }
 
-/// Challenge-independent and challenge-bound native projection columns for
-/// the canonical MAIN log-15 group.
+/// Challenge-independent and challenge-bound native projection columns for the canonical MAIN
+/// log-15 group.
 ///
-/// Base columns are available immediately. Auxiliary columns remain
-/// inaccessible until the transcript-derived challenges are bound.
+/// Base columns are available immediately. Auxiliary columns remain inaccessible until the
+/// transcript-derived challenges are bound.
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct MainProjectionTraceGroupSourceV1<'a> {
-    registration: RegisteredSegmentLayoutV1,
+    registration: SegmentLayout,
     trace: &'a ZkX509ProjectionTraceV1,
     aux: Option<ZkX509ProjectionAuxTraceV1>,
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl<'a> MainProjectionTraceGroupSourceV1<'a> {
     fn for_main_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         statement: &IrohaZkX509StarkP256StatementV1,
         trace: &'a ZkX509ProjectionTraceV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+    ) -> Result<Self, StarkError> {
         layout.validate_exact_full_profile_registration_v1()?;
         let registration = layout.registered_segment(SegmentAdapterIdV1::Projection, 0)?;
         validate_main_projection_registration_v1(registration)?;
-        let fixed = compile_zk_x509_projection_fixed_trace_v1(statement)
-            .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
+        let fixed =
+            compile_zk_x509_projection_fixed_trace_v1(statement).map_err(|_| InvalidStatement)?;
         if trace.base.rows.len() != registration.segment.trace_size()
             || trace.fixed != fixed
             || trace
@@ -11632,7 +10375,7 @@ impl<'a> MainProjectionTraceGroupSourceV1<'a> {
                 .flatten()
                 .any(|value| F::canonical(value.0).is_none())
         {
-            return Err(ZkX509StarkErrorV1::ProjectionWitness);
+            return Err(ProjectionWitness);
         }
         Ok(Self {
             registration,
@@ -11640,13 +10383,9 @@ impl<'a> MainProjectionTraceGroupSourceV1<'a> {
             aux: None,
         })
     }
-
-    fn bind_challenges_v1(
-        &mut self,
-        post_base: ZkX509CredentialMainPostBaseChallengesV1,
-    ) -> Result<(), ZkX509StarkErrorV1> {
+    fn bind_challenges_v1(&mut self, post_base: MainChallenges) -> StarkUnit {
         if self.aux.is_some() {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let aux = build_zk_x509_projection_aux_trace_v1(
             &self.trace.base,
@@ -11654,12 +10393,11 @@ impl<'a> MainProjectionTraceGroupSourceV1<'a> {
             post_base.projection(),
         )?;
         if aux.rows.len() != self.registration.segment.trace_size() {
-            return Err(ZkX509StarkErrorV1::ProjectionWitness);
+            return Err(ProjectionWitness);
         }
         self.aux = Some(aux);
         Ok(())
     }
-
     fn zeroize_private_buffers_v1(&mut self) {
         if let Some(aux) = &mut self.aux {
             for row in &mut aux.rows {
@@ -11670,70 +10408,62 @@ impl<'a> MainProjectionTraceGroupSourceV1<'a> {
         self.aux = None;
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl Drop for MainProjectionTraceGroupSourceV1<'_> {
     fn drop(&mut self) {
         self.zeroize_private_buffers_v1();
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl MainTraceGroupSourceV1 for MainProjectionTraceGroupSourceV1<'_> {
     fn native_base_column_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         local_column: usize,
-    ) -> Result<ZeroizingMainTraceColumnV1, ZkX509StarkErrorV1> {
+    ) -> Result<ZeroizingMainTraceColumnV1, StarkError> {
         if registration != self.registration {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         copied_array_column_v1(&self.trace.base.rows, local_column)
     }
-
     fn native_aux_column_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         local_column: usize,
-    ) -> Result<ZeroizingMainTraceColumnV1, ZkX509StarkErrorV1> {
+    ) -> Result<ZeroizingMainTraceColumnV1, StarkError> {
         if registration != self.registration {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
-        let aux = self
-            .aux
-            .as_ref()
-            .ok_or(ZkX509StarkErrorV1::TranscriptMismatch)?;
+        let aux = self.aux.as_ref().ok_or(TranscriptMismatch)?;
         copied_array_column_v1(&aux.rows, local_column)
     }
 }
 
 /// Projection fixed-polynomial and composition source for the MAIN prover.
 ///
-/// Fixed columns are interpolated one at a time and handed to the caller
-/// through a scoped zeroizing buffer. This is deliberately separate from the
-/// bounded sampled-opening verifier below: a full prover traversal cannot
-/// consume, or exhaust, the verifier's 116-opening cache.
+/// Fixed columns are interpolated one at a time and handed to the caller through a scoped zeroizing
+/// buffer. This is deliberately separate from the bounded sampled-opening verifier below: a full
+/// prover traversal cannot consume, or exhaust, the verifier's 116-opening cache.
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct MainProjectionProverConstraintSourceV1 {
-    registration: RegisteredSegmentLayoutV1,
+    registration: SegmentLayout,
     challenges: ZkX509ProjectionChallengesV1,
     fixed_rows: Vec<[F; ZK_X509_PROJECTION_STARK_FIXED_WIDTH_V1]>,
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl MainProjectionProverConstraintSourceV1 {
     fn for_main_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         statement: &IrohaZkX509StarkP256StatementV1,
-        post_base: ZkX509CredentialMainPostBaseChallengesV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+        post_base: MainChallenges,
+    ) -> Result<Self, StarkError> {
         layout.validate_exact_full_profile_registration_v1()?;
         let registration = layout.registered_segment(SegmentAdapterIdV1::Projection, 0)?;
         validate_main_projection_registration_v1(registration)?;
         let fixed_rows = compile_zk_x509_projection_stark_fixed_rows_v1(statement)
-            .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
+            .map_err(|_| InvalidStatement)?;
         if fixed_rows.len() != registration.segment.trace_size() {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         Ok(Self {
             registration,
@@ -11741,34 +10471,32 @@ impl MainProjectionProverConstraintSourceV1 {
             fixed_rows,
         })
     }
-
     fn stream_fixed_polynomials_v1(
         &self,
-        mut consume: impl FnMut(usize, &[F]) -> Result<(), ZkX509StarkErrorV1>,
-    ) -> Result<(), ZkX509StarkErrorV1> {
-        let trace_root = goldilocks_primitive_root_v1(self.registration.segment.trace_log2)
-            .map_err(map_transparent_error_v1)?;
+        mut consume: impl FnMut(usize, &[F]) -> StarkUnit,
+    ) -> StarkUnit {
+        let trace_root =
+            primitive_root(self.registration.segment.trace_log2).map_err(map_stark_error)?;
         for local_column in 0..ZK_X509_PROJECTION_STARK_FIXED_WIDTH_V1 {
             let mut coefficients = copied_array_column_v1(&self.fixed_rows, local_column)?;
-            goldilocks_ifft_v1(&mut coefficients, trace_root).map_err(map_transparent_error_v1)?;
+            goldilocks_ifft_v1(&mut coefficients, trace_root).map_err(map_stark_error)?;
             consume(local_column, &coefficients)?;
         }
         Ok(())
     }
-
     #[allow(clippy::too_many_arguments)]
     fn composition_value_v1(
         &self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         x: F,
         opening: RegisteredOpenedRowsV1<'_>,
         fixed: &[F; ZK_X509_PROJECTION_STARK_FIXED_WIDTH_V1],
         alphas: &[E],
-    ) -> Result<E, ZkX509StarkErrorV1> {
+    ) -> StarkExtension {
         if registration != self.registration
             || alphas.len() != registration.segment.constraint_count
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         projection_quotient_value_v1(
             registration.segment,
@@ -11786,15 +10514,14 @@ impl MainProjectionProverConstraintSourceV1 {
 
 /// Test-only verifier-minted projection fixed opening.
 ///
-/// The registration and both query coordinates travel with the sampled rows.
-/// Constraint evaluation revalidates all four fields against the source cache,
-/// allowing tests to prove that caller-provided rows cannot be substituted for
-/// verifier reconstruction. Production evaluation never manufactures or
-/// exports this capability.
+/// The registration and both query coordinates travel with the sampled rows. Constraint evaluation
+/// revalidates all four fields against the source cache, allowing tests to prove that
+/// caller-provided rows cannot be substituted for verifier reconstruction. Production evaluation
+/// never manufactures or exports this capability.
 #[cfg(test)]
 #[derive(Debug)]
 struct MainProjectionVerifierFixedOpeningV1 {
-    registration: RegisteredSegmentLayoutV1,
+    registration: SegmentLayout,
     query_index: usize,
     next_query_index: usize,
     current: [F; ZK_X509_PROJECTION_STARK_FIXED_WIDTH_V1],
@@ -11803,33 +10530,31 @@ struct MainProjectionVerifierFixedOpeningV1 {
 
 /// Verifier-generated projection fixed rows and opened constraint evaluator.
 ///
-/// The fixed trace is compiled exclusively from the public statement and
-/// sampled directly on MAIN's common coset. It never reads prover-native
-/// projection material. This source is verifier-only and bounded to the exact
-/// number of fixed openings required by the canonical query schedule.
+/// The fixed trace is compiled exclusively from the public statement and sampled directly on MAIN's
+/// common coset. It never reads prover-native projection material. This source is verifier-only and
+/// bounded to the exact number of fixed openings required by the canonical query schedule.
 struct MainProjectionVerifierConstraintSourceV1 {
-    registration: RegisteredSegmentLayoutV1,
+    registration: SegmentLayout,
     common_lde_log2: u8,
     challenges: ZkX509ProjectionChallengesV1,
     fixed_rows: Vec<[F; ZK_X509_PROJECTION_STARK_FIXED_WIDTH_V1]>,
     fixed_openings: BTreeMap<usize, [F; ZK_X509_PROJECTION_STARK_FIXED_WIDTH_V1]>,
 }
-
 impl MainProjectionVerifierConstraintSourceV1 {
     fn for_main_v1(
-        layout: &AggregateProofLayoutV1,
+        layout: &ProofLayout,
         statement: &IrohaZkX509StarkP256StatementV1,
-        post_base: ZkX509CredentialMainPostBaseChallengesV1,
-    ) -> Result<Self, ZkX509StarkErrorV1> {
+        post_base: MainChallenges,
+    ) -> Result<Self, StarkError> {
         layout.validate_exact_full_profile_registration_v1()?;
         let registration = layout.registered_segment(SegmentAdapterIdV1::Projection, 0)?;
         validate_main_projection_registration_v1(registration)?;
         let fixed_rows = compile_zk_x509_projection_stark_fixed_rows_v1(statement)
-            .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
+            .map_err(|_| InvalidStatement)?;
         if fixed_rows.len() != registration.segment.trace_size()
             || layout.common_lde_log2 < registration.segment.lde_log2
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         Ok(Self {
             registration,
@@ -11839,28 +10564,21 @@ impl MainProjectionVerifierConstraintSourceV1 {
             fixed_openings: BTreeMap::new(),
         })
     }
-
-    fn common_lde_size_v1(&self) -> Result<usize, ZkX509StarkErrorV1> {
-        1_usize
-            .checked_shl(u32::from(self.common_lde_log2))
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)
+    fn common_lde_size_v1(&self) -> StarkIndex {
+        checked_lde_size_v1(self.common_lde_log2)
     }
-
-    fn next_query_index_v1(&self, query_index: usize) -> Result<usize, ZkX509StarkErrorV1> {
+    fn next_query_index_v1(&self, query_index: usize) -> StarkIndex {
         let stride_log2 = self
             .common_lde_log2
             .checked_sub(self.registration.segment.trace_log2)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+            .ok_or(ProfileMismatch)?;
         let stride = 1_usize
             .checked_shl(u32::from(stride_log2))
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-        let next = query_index
-            .checked_add(stride)
-            .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
+            .ok_or(ProfileMismatch)?;
+        let next = query_index.checked_add(stride).ok_or(ProfileMismatch)?;
         Ok(next % self.common_lde_size_v1()?)
     }
-
-    fn ensure_fixed_openings_v1(&mut self, indices: [usize; 2]) -> Result<(), ZkX509StarkErrorV1> {
+    fn ensure_fixed_openings_v1(&mut self, indices: [usize; 2]) -> StarkUnit {
         let mut missing = indices
             .into_iter()
             .filter(|index| !self.fixed_openings.contains_key(index))
@@ -11877,43 +10595,36 @@ impl MainProjectionVerifierConstraintSourceV1 {
             .filter(|count| *count <= VERIFIER_GENERATED_FIXED_MAX_SAMPLED_OPENINGS_V1)
             .is_none()
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         let sampled = sampled_verifier_generated_fixed_openings_v1(
             self.registration.segment,
             self.common_lde_log2,
             &missing,
-            |row| {
-                self.fixed_rows
-                    .get(row)
-                    .copied()
-                    .ok_or(ZkX509StarkErrorV1::InternalInvariant)
-            },
+            |row| self.fixed_rows.get(row).copied().ok_or(InternalInvariant),
         )?;
         for (index, row) in sampled {
-            let row: [F; ZK_X509_PROJECTION_STARK_FIXED_WIDTH_V1] = row
-                .try_into()
-                .map_err(|_| ZkX509StarkErrorV1::InternalInvariant)?;
+            let row: [F; ZK_X509_PROJECTION_STARK_FIXED_WIDTH_V1] =
+                row.try_into().map_err(|_| InternalInvariant)?;
             if self.fixed_openings.insert(index, row).is_some() {
-                return Err(ZkX509StarkErrorV1::InternalInvariant);
+                return Err(InternalInvariant);
             }
         }
         Ok(())
     }
-
     #[cfg(test)]
     fn verifier_fixed_opening_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         query_index: usize,
         next_query_index: usize,
-    ) -> Result<MainProjectionVerifierFixedOpeningV1, ZkX509StarkErrorV1> {
+    ) -> Result<MainProjectionVerifierFixedOpeningV1, StarkError> {
         if registration != self.registration
             || query_index >= self.common_lde_size_v1()?
             || next_query_index >= self.common_lde_size_v1()?
             || next_query_index != self.next_query_index_v1(query_index)?
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         self.ensure_fixed_openings_v1([query_index, next_query_index])?;
         Ok(MainProjectionVerifierFixedOpeningV1 {
@@ -11924,25 +10635,24 @@ impl MainProjectionVerifierConstraintSourceV1 {
                 .fixed_openings
                 .get(&query_index)
                 .copied()
-                .ok_or(ZkX509StarkErrorV1::InternalInvariant)?,
+                .ok_or(InternalInvariant)?,
             next: self
                 .fixed_openings
                 .get(&next_query_index)
                 .copied()
-                .ok_or(ZkX509StarkErrorV1::InternalInvariant)?,
+                .ok_or(InternalInvariant)?,
         })
     }
-
     #[cfg(test)]
     fn constraint_residues_from_fixed_opening_v1(
         &self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         query_index: usize,
         next_query_index: usize,
         x: F,
         opening: RegisteredOpenedRowsV1<'_>,
         fixed: &MainProjectionVerifierFixedOpeningV1,
-    ) -> Result<Vec<F>, ZkX509StarkErrorV1> {
+    ) -> StarkFields {
         if registration != self.registration
             || query_index >= self.common_lde_size_v1()?
             || next_query_index != self.next_query_index_v1(query_index)?
@@ -11957,13 +10667,12 @@ impl MainProjectionVerifierConstraintSourceV1 {
                 .chain(&fixed.next)
                 .any(|value| F::canonical(value.0).is_none())
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
-        let root =
-            goldilocks_primitive_root_v1(self.common_lde_log2).map_err(map_transparent_error_v1)?;
-        let expected_x = F(GOLDILOCKS_GENERATOR_V1).mul(root.pow(query_index as u128));
+        let root = primitive_root(self.common_lde_log2).map_err(map_stark_error)?;
+        let expected_x = F(GENERATOR).mul(root.pow(query_index as u128));
         if x != expected_x {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         projection_constraint_residues_v1(
             opening.base_current,
@@ -11974,40 +10683,26 @@ impl MainProjectionVerifierConstraintSourceV1 {
             self.challenges,
         )
     }
-
     fn constraint_residues_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         query_index: usize,
         next_query_index: usize,
         x: F,
         opening: RegisteredOpenedRowsV1<'_>,
-    ) -> Result<Vec<F>, ZkX509StarkErrorV1> {
-        if registration != self.registration
-            || query_index >= self.common_lde_size_v1()?
-            || next_query_index >= self.common_lde_size_v1()?
-            || next_query_index != self.next_query_index_v1(query_index)?
-            || opening.base_current.len() != registration.segment.base_width
-            || opening.base_next.len() != registration.segment.base_width
-            || opening.aux_current.len() != registration.segment.aux_width
-            || opening.aux_next.len() != registration.segment.aux_width
-            || opening
-                .base_current
-                .iter()
-                .chain(opening.base_next)
-                .chain(opening.aux_current)
-                .chain(opening.aux_next)
-                .any(|value| F::canonical(value.0).is_none())
-        {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+    ) -> StarkFields {
+        if registration != self.registration {
+            return Err(ProfileMismatch);
         }
-        let root =
-            goldilocks_primitive_root_v1(self.common_lde_log2).map_err(map_transparent_error_v1)?;
-        let expected_x = F(GOLDILOCKS_GENERATOR_V1).mul(root.pow(query_index as u128));
-        if x != expected_x {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
-        }
-
+        validate_opened_query_v1(
+            self.common_lde_log2,
+            registration,
+            query_index,
+            next_query_index,
+            self.next_query_index_v1(query_index)?,
+            x,
+            &opening,
+        )?;
         // Only the concrete verifier source can populate or read this cache.
         // All caller-controlled coordinates have already been validated, so a
         // rejected query cannot consume one of the bounded sampled openings.
@@ -12015,17 +10710,17 @@ impl MainProjectionVerifierConstraintSourceV1 {
         let current = self
             .fixed_openings
             .get(&query_index)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+            .ok_or(InternalInvariant)?;
         let next = self
             .fixed_openings
             .get(&next_query_index)
-            .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
+            .ok_or(InternalInvariant)?;
         if current
             .iter()
             .chain(next)
             .any(|value| F::canonical(value.0).is_none())
         {
-            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+            return Err(ProfileMismatch);
         }
         projection_constraint_residues_v1(
             opening.base_current,
@@ -12038,8 +10733,8 @@ impl MainProjectionVerifierConstraintSourceV1 {
     }
 }
 
-/// Closed association between one implementation and one canonical MAIN
-/// native-log group. No proof or caller-provided integer selects a group.
+/// Closed association between one implementation and one canonical MAIN native-log group. No proof
+/// or caller-provided integer selects a group.
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 enum MainTraceGroupProviderV1<'a> {
     Log5(&'a mut MainP256Log5TraceGroupSourceV1<'a>),
@@ -12055,7 +10750,6 @@ enum MainTraceGroupProviderV1<'a> {
     #[cfg(test)]
     TestLog16(&'a mut dyn MainTraceGroupSourceV1),
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl MainTraceGroupProviderV1<'_> {
     fn native_trace_log2_v1(&self) -> u8 {
@@ -12074,7 +10768,6 @@ impl MainTraceGroupProviderV1<'_> {
             Self::TestLog16(_) => 16,
         }
     }
-
     fn source_mut_v1(&mut self) -> &mut dyn MainTraceGroupSourceV1 {
         match self {
             Self::Log5(source) => *source,
@@ -12091,13 +10784,12 @@ impl MainTraceGroupProviderV1<'_> {
     }
 }
 
-/// Closed association between one verifier-safe opened-row implementation and
-/// one canonical MAIN native-log group.
+/// Closed association between one verifier-safe opened-row implementation and one canonical MAIN
+/// native-log group.
 ///
-/// Production variants always name a concrete verifier implementation. The
-/// dynamic variants only exist in unit tests so malformed-provider behavior
-/// remains testable without creating a production extension point capable of
-/// fabricating fixed openings.
+/// Production variants always name a concrete verifier implementation. The dynamic variants only
+/// exist in unit tests so malformed-provider behavior remains testable without creating a
+/// production extension point capable of fabricating fixed openings.
 enum MainOpenedGroupProviderV1<'a> {
     Log5(&'a mut MainP256Log5VerifierConstraintSourceV1<'a>),
     Log16(&'a mut MainP256Log16VerifierConstraintSourceV1<'a>),
@@ -12118,7 +10810,6 @@ enum MainOpenedGroupProviderV1<'a> {
     #[cfg(test)]
     TestLog19(&'a mut dyn MainOpenedConstraintTestSourceV1),
 }
-
 impl MainOpenedGroupProviderV1<'_> {
     fn native_trace_log2_v1(&self) -> u8 {
         match self {
@@ -12142,15 +10833,14 @@ impl MainOpenedGroupProviderV1<'_> {
             Self::TestLog19(_) => 19,
         }
     }
-
     fn constraint_residues_v1(
         &mut self,
-        registration: RegisteredSegmentLayoutV1,
+        registration: SegmentLayout,
         query_index: usize,
         next_query_index: usize,
         x: F,
         opening: RegisteredOpenedRowsV1<'_>,
-    ) -> Result<Vec<F>, ZkX509StarkErrorV1> {
+    ) -> StarkFields {
         match self {
             Self::Log5(source) => source.constraint_residues_v1(
                 registration,
@@ -12211,7 +10901,7 @@ impl MainOpenedGroupProviderV1<'_> {
                         .chain(&fixed.next)
                         .any(|value| F::canonical(value.0).is_none())
                 {
-                    return Err(ZkX509StarkErrorV1::ProfileMismatch);
+                    return Err(ProfileMismatch);
                 }
                 source.constraint_residues_v1(registration, query_index, x, opening, &fixed)
             }
@@ -12225,19 +10915,18 @@ pub(crate) fn verify_zk_x509_io_segmented_stark_v1(
     statement: &ZkX509IoStarkStatementV1,
     proof_bytes: &[u8],
 ) -> Result<(), ZkX509StarkErrorV1> {
-    validate_declarations_v1(&statement.declarations)
-        .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
+    validate_declarations_v1(&statement.declarations).map_err(|_| InvalidStatement)?;
     let active_rows = io_active_rows_v1(&statement.declarations)?;
-    if active_rows > byte_memory_capacity_v1().map_err(|_| ZkX509StarkErrorV1::InvalidStatement)? {
-        return Err(ZkX509StarkErrorV1::InvalidStatement);
+    if active_rows > byte_memory_capacity_v1().map_err(|_| InvalidStatement)? {
+        return Err(InvalidStatement);
     }
     let layout = SegmentLayoutV1::for_io(active_rows)?;
     layout.validate()?;
     let layouts = [layout];
-    let aggregate_layout = AggregateProofLayoutV1::for_segments(&layouts)?;
+    let aggregate_layout = ProofLayout::for_segments(&layouts)?;
     let proof = decode_zk_x509_segmented_stark_proof_v1(proof_bytes, &aggregate_layout)?;
     if proof.trace_groups.is_empty() {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let public_digest = io_public_digest_v1(statement)?;
     let mut transcript = new_transcript_v1(&public_digest)?;
@@ -12246,71 +10935,39 @@ pub(crate) fn verify_zk_x509_io_segmented_stark_v1(
         b"iroha:privacy:zk-x509:io-aggregate-layout:v1",
         &aggregate_layout,
     )?;
-    aggregate::absorb_base_roots_v1(&mut transcript, AGGREGATE_DOMAINS_V1, &proof.trace_groups)
-        .map_err(map_aggregate_error_v1)?;
+    aggregate::absorb_base_roots_v1(&mut transcript, AGG_DOMAINS, &proof.trace_groups)
+        .map_err(map_agg_error)?;
     let io_challenges =
-        derive_zk_x509_io_challenges_v1(&mut transcript).map_err(map_transparent_error_v1)?;
-    aggregate::absorb_aux_roots_v1(&mut transcript, AGGREGATE_DOMAINS_V1, &proof.trace_groups)
-        .map_err(map_aggregate_error_v1)?;
+        derive_zk_x509_io_challenges_v1(&mut transcript).map_err(map_stark_error)?;
+    aggregate::absorb_aux_roots_v1(&mut transcript, AGG_DOMAINS, &proof.trace_groups)
+        .map_err(map_agg_error)?;
     let alphas = derive_constraint_alphas_v1(&mut transcript, &aggregate_layout)?;
-    aggregate::absorb_composition_roots_v1(
-        &mut transcript,
-        AGGREGATE_PARAMETERS_V1,
-        AGGREGATE_DOMAINS_V1,
-        &proof.composition_roots,
-    )
-    .map_err(map_aggregate_error_v1)?;
-    aggregate::absorb_fri_mask_roots_v1(
-        &mut transcript,
-        AGGREGATE_PARAMETERS_V1,
-        &proof.fri_mask_roots,
-    )
-    .map_err(map_aggregate_error_v1)?;
     let shared_layout = aggregate_layout.as_shared()?;
-    let deep_point =
-        aggregate::derive_deep_point_v1(&mut transcript, AGGREGATE_PARAMETERS_V1, &shared_layout)
-            .map_err(map_aggregate_error_v1)?;
-    aggregate::absorb_deep_openings_v1(
+    let deep_point = aggregate::absorb_composition_mask_and_deep_v1(
         &mut transcript,
+        &proof,
         &proof.deep,
-        AGGREGATE_PARAMETERS_V1,
+        AGG_PARAMS,
+        AGG_DOMAINS,
         &shared_layout,
     )
-    .map_err(map_aggregate_error_v1)?;
+    .map_err(map_agg_error)?;
     let mixes = derive_fri_mixes_v1(&mut transcript, &aggregate_layout)?;
     let deep_mixes = aggregate_deep_lane_mixes_v1(&mixes, &aggregate_layout)?;
-    let (fri_betas, terminal_fields) = aggregate::verify_fri_commitments_v1(
+    let (fri_betas, terminal_fields, expected_indices) = aggregate::verify_fri_and_openings_v1(
         &proof,
-        AGGREGATE_PARAMETERS_V1,
-        AGGREGATE_DOMAINS_V1,
+        AGG_PARAMS,
+        AGG_DOMAINS,
         &shared_layout,
         &mut transcript,
-    )
-    .map_err(map_aggregate_error_v1)?;
-    let grinding_state = transcript.state();
-    verify_grinding_nonce_v1(
-        &grinding_state,
         ZK_X509_GRINDING_BITS_V1,
-        proof.grinding_nonce,
+        GRINDING_NONCE_LABEL_V1,
     )
-    .map_err(|_| ZkX509StarkErrorV1::TranscriptMismatch)?;
-    absorb_grinding_nonce_v1(&mut transcript, proof.grinding_nonce)?;
-    let expected_indices = query_indices_v1(&transcript, &aggregate_layout)?;
-
-    aggregate::verify_all_merkle_openings_v1(
-        &proof,
-        AGGREGATE_PARAMETERS_V1,
-        AGGREGATE_DOMAINS_V1,
-        &shared_layout,
-        &expected_indices,
-    )
-    .map_err(map_aggregate_error_v1)?;
-
+    .map_err(map_agg_error)?;
     let fixed_schedule = MainIoFixedScheduleV1::compile_v1(layout, statement, active_rows)?;
     let fixed_columns = fixed_schedule.fixed_columns_v1()?;
     let fixed_lde = fixed_lde_columns_v1(&fixed_columns, layout)?;
-    let lde_root =
-        goldilocks_primitive_root_v1(layout.lde_log2).map_err(map_transparent_error_v1)?;
+    let lde_root = primitive_root(layout.lde_log2).map_err(map_stark_error)?;
     let mut evaluator = IoOpenedRowEvaluatorV1 {
         aggregate_layout: &aggregate_layout,
         layout,
@@ -12326,14 +10983,14 @@ pub(crate) fn verify_zk_x509_io_segmented_stark_v1(
         &proof.deep,
         deep_point,
         &deep_mixes,
-        AGGREGATE_PARAMETERS_V1,
+        AGG_PARAMS,
         &shared_layout,
         &expected_indices,
         &fri_betas,
         &terminal_fields,
         &mut evaluator,
     )
-    .map_err(map_aggregate_error_v1)
+    .map_err(map_agg_error)
 }
 
 /// Verify the exact canonical registered strict-DER proof.
@@ -12342,20 +10999,17 @@ pub(crate) fn verify_zk_x509_der_segmented_stark_v1(
     shape: &ZkX509DerStarkShapeV1,
     proof_bytes: &[u8],
 ) -> Result<(), ZkX509StarkErrorV1> {
-    shape
-        .validate()
-        .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
-    let schedule = compile_zk_x509_der_stark_fixed_schedule_v1(shape.clone())
-        .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
+    shape.validate().map_err(|_| InvalidStatement)?;
+    let schedule =
+        compile_zk_x509_der_stark_fixed_schedule_v1(shape.clone()).map_err(|_| InvalidStatement)?;
     let layout = SegmentLayoutV1::for_der(schedule.active_rows())?;
     layout.validate()?;
-    let aggregate_layout = AggregateProofLayoutV1::for_segments(&[layout])?;
+    let aggregate_layout = ProofLayout::for_segments(&[layout])?;
     let (claims, aggregate_proof_bytes) = decode_der_segmented_proof_envelope_v1(proof_bytes)?;
     let proof = decode_zk_x509_segmented_stark_proof_v1(aggregate_proof_bytes, &aggregate_layout)?;
     if proof.trace_groups.len() != 1 {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
-
     let public_digest = der_public_digest_v1(shape)?;
     let mut transcript = new_transcript_v1(&public_digest)?;
     absorb_aggregate_layout_v1(
@@ -12363,71 +11017,41 @@ pub(crate) fn verify_zk_x509_der_segmented_stark_v1(
         b"iroha:privacy:zk-x509:der-aggregate-layout:v1",
         &aggregate_layout,
     )?;
-    aggregate::absorb_base_roots_v1(&mut transcript, AGGREGATE_DOMAINS_V1, &proof.trace_groups)
-        .map_err(map_aggregate_error_v1)?;
+    aggregate::absorb_base_roots_v1(&mut transcript, AGG_DOMAINS, &proof.trace_groups)
+        .map_err(map_agg_error)?;
     let challenges = derive_der_challenges_v1(&mut transcript)?;
     let public = derive_zk_x509_der_stark_public_terminals_v1(shape, challenges)
-        .map_err(|_| ZkX509StarkErrorV1::TranscriptMismatch)?;
-    aggregate::absorb_aux_roots_v1(&mut transcript, AGGREGATE_DOMAINS_V1, &proof.trace_groups)
-        .map_err(map_aggregate_error_v1)?;
+        .map_err(|_| TranscriptMismatch)?;
+    aggregate::absorb_aux_roots_v1(&mut transcript, AGG_DOMAINS, &proof.trace_groups)
+        .map_err(map_agg_error)?;
     absorb_der_terminal_claims_v1(&mut transcript, claims)?;
     let alphas = derive_constraint_alphas_v1(&mut transcript, &aggregate_layout)?;
-    aggregate::absorb_composition_roots_v1(
-        &mut transcript,
-        AGGREGATE_PARAMETERS_V1,
-        AGGREGATE_DOMAINS_V1,
-        &proof.composition_roots,
-    )
-    .map_err(map_aggregate_error_v1)?;
-    aggregate::absorb_fri_mask_roots_v1(
-        &mut transcript,
-        AGGREGATE_PARAMETERS_V1,
-        &proof.fri_mask_roots,
-    )
-    .map_err(map_aggregate_error_v1)?;
     let shared_layout = aggregate_layout.as_shared()?;
-    let deep_point =
-        aggregate::derive_deep_point_v1(&mut transcript, AGGREGATE_PARAMETERS_V1, &shared_layout)
-            .map_err(map_aggregate_error_v1)?;
-    aggregate::absorb_deep_openings_v1(
+    let deep_point = aggregate::absorb_composition_mask_and_deep_v1(
         &mut transcript,
+        &proof,
         &proof.deep,
-        AGGREGATE_PARAMETERS_V1,
+        AGG_PARAMS,
+        AGG_DOMAINS,
         &shared_layout,
     )
-    .map_err(map_aggregate_error_v1)?;
+    .map_err(map_agg_error)?;
     let mixes = derive_fri_mixes_v1(&mut transcript, &aggregate_layout)?;
     let deep_mixes = aggregate_deep_lane_mixes_v1(&mixes, &aggregate_layout)?;
-    let (fri_betas, terminal_fields) = aggregate::verify_fri_commitments_v1(
+    let (fri_betas, terminal_fields, expected_indices) = aggregate::verify_fri_and_openings_v1(
         &proof,
-        AGGREGATE_PARAMETERS_V1,
-        AGGREGATE_DOMAINS_V1,
+        AGG_PARAMS,
+        AGG_DOMAINS,
         &shared_layout,
         &mut transcript,
-    )
-    .map_err(map_aggregate_error_v1)?;
-    let grinding_state = transcript.state();
-    verify_grinding_nonce_v1(
-        &grinding_state,
         ZK_X509_GRINDING_BITS_V1,
-        proof.grinding_nonce,
+        GRINDING_NONCE_LABEL_V1,
     )
-    .map_err(|_| ZkX509StarkErrorV1::TranscriptMismatch)?;
-    absorb_grinding_nonce_v1(&mut transcript, proof.grinding_nonce)?;
-    let expected_indices = query_indices_v1(&transcript, &aggregate_layout)?;
-    aggregate::verify_all_merkle_openings_v1(
-        &proof,
-        AGGREGATE_PARAMETERS_V1,
-        AGGREGATE_DOMAINS_V1,
-        &shared_layout,
-        &expected_indices,
-    )
-    .map_err(map_aggregate_error_v1)?;
-
+    .map_err(map_agg_error)?;
     let next_stride = aggregate_layout
         .trace_groups
         .first()
-        .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?
+        .ok_or(ProfileMismatch)?
         .next_stride(aggregate_layout.common_lde_log2)?;
     let fixed_indices = expected_indices
         .iter()
@@ -12441,8 +11065,7 @@ pub(crate) fn verify_zk_x509_der_segmented_stark_v1(
         .into_iter()
         .collect::<Vec<_>>();
     let fixed_openings = der_fixed_openings_v1(&schedule, layout, &fixed_indices)?;
-    let lde_root =
-        goldilocks_primitive_root_v1(layout.lde_log2).map_err(map_transparent_error_v1)?;
+    let lde_root = primitive_root(layout.lde_log2).map_err(map_stark_error)?;
     let mut evaluator = DerOpenedRowEvaluatorV1 {
         aggregate_layout: &aggregate_layout,
         layout,
@@ -12459,14 +11082,14 @@ pub(crate) fn verify_zk_x509_der_segmented_stark_v1(
         &proof.deep,
         deep_point,
         &deep_mixes,
-        AGGREGATE_PARAMETERS_V1,
+        AGG_PARAMS,
         &shared_layout,
         &expected_indices,
         &fri_betas,
         &terminal_fields,
         &mut evaluator,
     )
-    .map_err(map_aggregate_error_v1)
+    .map_err(map_agg_error)
 }
 
 /// Verify the exact canonical registered projection proof.
@@ -12477,15 +11100,15 @@ pub(crate) fn verify_zk_x509_projection_segmented_stark_v1(
 ) -> Result<(), ZkX509StarkErrorV1> {
     let layout = SegmentLayoutV1::for_projection()?;
     layout.validate()?;
-    let fixed_rows = compile_zk_x509_projection_stark_fixed_rows_v1(statement)
-        .map_err(|_| ZkX509StarkErrorV1::InvalidStatement)?;
+    let fixed_rows =
+        compile_zk_x509_projection_stark_fixed_rows_v1(statement).map_err(|_| InvalidStatement)?;
     if fixed_rows.len() != layout.trace_size() {
-        return Err(ZkX509StarkErrorV1::InvalidStatement);
+        return Err(InvalidStatement);
     }
-    let aggregate_layout = AggregateProofLayoutV1::for_segments(&[layout])?;
+    let aggregate_layout = ProofLayout::for_segments(&[layout])?;
     let proof = decode_zk_x509_segmented_stark_proof_v1(proof_bytes, &aggregate_layout)?;
     if proof.trace_groups.len() != 1 {
-        return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        return Err(ProfileMismatch);
     }
     let public_digest = projection_public_digest_v1(statement)?;
     let mut transcript = new_transcript_v1(&public_digest)?;
@@ -12494,68 +11117,37 @@ pub(crate) fn verify_zk_x509_projection_segmented_stark_v1(
         b"iroha:privacy:zk-x509:projection-aggregate-layout:v1",
         &aggregate_layout,
     )?;
-    aggregate::absorb_base_roots_v1(&mut transcript, AGGREGATE_DOMAINS_V1, &proof.trace_groups)
-        .map_err(map_aggregate_error_v1)?;
+    aggregate::absorb_base_roots_v1(&mut transcript, AGG_DOMAINS, &proof.trace_groups)
+        .map_err(map_agg_error)?;
     let projection_challenges = derive_projection_challenges_v1(&mut transcript)?;
-    aggregate::absorb_aux_roots_v1(&mut transcript, AGGREGATE_DOMAINS_V1, &proof.trace_groups)
-        .map_err(map_aggregate_error_v1)?;
+    aggregate::absorb_aux_roots_v1(&mut transcript, AGG_DOMAINS, &proof.trace_groups)
+        .map_err(map_agg_error)?;
     let alphas = derive_constraint_alphas_v1(&mut transcript, &aggregate_layout)?;
-    aggregate::absorb_composition_roots_v1(
-        &mut transcript,
-        AGGREGATE_PARAMETERS_V1,
-        AGGREGATE_DOMAINS_V1,
-        &proof.composition_roots,
-    )
-    .map_err(map_aggregate_error_v1)?;
-    aggregate::absorb_fri_mask_roots_v1(
-        &mut transcript,
-        AGGREGATE_PARAMETERS_V1,
-        &proof.fri_mask_roots,
-    )
-    .map_err(map_aggregate_error_v1)?;
     let shared_layout = aggregate_layout.as_shared()?;
-    let deep_point =
-        aggregate::derive_deep_point_v1(&mut transcript, AGGREGATE_PARAMETERS_V1, &shared_layout)
-            .map_err(map_aggregate_error_v1)?;
-    aggregate::absorb_deep_openings_v1(
+    let deep_point = aggregate::absorb_composition_mask_and_deep_v1(
         &mut transcript,
+        &proof,
         &proof.deep,
-        AGGREGATE_PARAMETERS_V1,
+        AGG_PARAMS,
+        AGG_DOMAINS,
         &shared_layout,
     )
-    .map_err(map_aggregate_error_v1)?;
+    .map_err(map_agg_error)?;
     let mixes = derive_fri_mixes_v1(&mut transcript, &aggregate_layout)?;
     let deep_mixes = aggregate_deep_lane_mixes_v1(&mixes, &aggregate_layout)?;
-    let (fri_betas, terminal_fields) = aggregate::verify_fri_commitments_v1(
+    let (fri_betas, terminal_fields, expected_indices) = aggregate::verify_fri_and_openings_v1(
         &proof,
-        AGGREGATE_PARAMETERS_V1,
-        AGGREGATE_DOMAINS_V1,
+        AGG_PARAMS,
+        AGG_DOMAINS,
         &shared_layout,
         &mut transcript,
-    )
-    .map_err(map_aggregate_error_v1)?;
-    let grinding_state = transcript.state();
-    verify_grinding_nonce_v1(
-        &grinding_state,
         ZK_X509_GRINDING_BITS_V1,
-        proof.grinding_nonce,
+        GRINDING_NONCE_LABEL_V1,
     )
-    .map_err(|_| ZkX509StarkErrorV1::TranscriptMismatch)?;
-    absorb_grinding_nonce_v1(&mut transcript, proof.grinding_nonce)?;
-    let expected_indices = query_indices_v1(&transcript, &aggregate_layout)?;
-    aggregate::verify_all_merkle_openings_v1(
-        &proof,
-        AGGREGATE_PARAMETERS_V1,
-        AGGREGATE_DOMAINS_V1,
-        &shared_layout,
-        &expected_indices,
-    )
-    .map_err(map_aggregate_error_v1)?;
-
+    .map_err(map_agg_error)?;
     let fixed_columns = transpose_array_rows_v1(&fixed_rows)?;
     let fixed_lde = fixed_lde_columns_v1(&fixed_columns, layout)?;
-    let lde_root =
-        goldilocks_primitive_root_v1(layout.lde_log2).map_err(map_transparent_error_v1)?;
+    let lde_root = primitive_root(layout.lde_log2).map_err(map_stark_error)?;
     let mut evaluator = ProjectionOpenedRowEvaluatorV1 {
         aggregate_layout: &aggregate_layout,
         layout,
@@ -12570,16 +11162,15 @@ pub(crate) fn verify_zk_x509_projection_segmented_stark_v1(
         &proof.deep,
         deep_point,
         &deep_mixes,
-        AGGREGATE_PARAMETERS_V1,
+        AGG_PARAMS,
         &shared_layout,
         &expected_indices,
         &fri_betas,
         &terminal_fields,
         &mut evaluator,
     )
-    .map_err(map_aggregate_error_v1)
+    .map_err(map_agg_error)
 }
-
 #[cfg(test)]
 mod tests {
     include!("stark/support_and_io_tests.rs");

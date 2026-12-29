@@ -257,22 +257,7 @@ mod tests {
 
     #[test]
     fn parses_warning_line() {
-        let sample = r#"{
-            "reason": "compiler-message",
-            "package_id": "demo 0.1.0 (path+file:///demo)",
-            "message": {
-                "message": "unused variable: `x`",
-                "code": { "code": "clippy::unused_variable" },
-                "level": "warning",
-                "spans": [
-                    {
-                        "file_name": "src/lib.rs",
-                        "line_start": 42,
-                        "is_primary": true
-                    }
-                ]
-            }
-        }"#;
+        let sample = concat!(include_str!("fixtures/v1/clippy-01.jsonl"), r#"        }"#);
         let parsed = parse_warning_line(sample).unwrap();
         assert_eq!(parsed.0, "demo");
         assert_eq!(parsed.1.code.as_deref(), Some("clippy::unused_variable"));

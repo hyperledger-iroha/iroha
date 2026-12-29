@@ -1,6 +1,6 @@
-use ivm::{IVM, encoding, instruction};
-mod common;
+use crate::common;
 use common::assemble_zk;
+use ivm::{IVM, encoding, instruction};
 
 #[test]
 fn test_register_events_logged() {

@@ -1,29 +1,16 @@
 #[test]
 fn lane_block_application_receipt_persists_canonical_results_and_reloads() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let lane_block_height = 1;
-    let mut block = dummy_block_with_lane_payload_ownership(
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    )
-    .as_ref()
-    .clone();
+    let mut block =
+        dummy_block_with_lane_payload_ownership(lane_id, lane_entry.dataspace_id, 1_u64)
+            .as_ref()
+            .clone();
     attach_ok_results_to_block(&mut block);
     let block_hash = block.hash();
     let block_height = block.header().height().get();
     let expected_result = block.results().next().expect("dummy block result").clone();
-    let ownership = block
-        .execution_context()
-        .expect("execution context")
-        .lane_payload_ownerships
-        .first()
-        .expect("lane ownership")
-        .clone();
+    let ownership = lane_payload_ownership(&block);
     let proposal = lane_block_proposal_from_ownership(&ownership);
 
     let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
@@ -35,7 +22,7 @@ fn lane_block_application_receipt_persists_canonical_results_and_reloads() {
         .expect("duplicate lane application receipt persistence is idempotent");
 
     let receipt = kura
-        .read_lane_block_application_receipt(lane_id, lane_block_height)
+        .read_lane_block_application_receipt(lane_id, 1_u64)
         .expect("lane application receipt");
     assert_eq!(receipt.format_label(), "lane.application_receipt");
     assert_eq!(receipt.proposal, proposal);
@@ -71,7 +58,7 @@ fn lane_block_application_receipt_persists_canonical_results_and_reloads() {
     drop(kura);
     let (reloaded, _) = Kura::new(&config, &lane_config).expect("reopen kura");
     assert_eq!(
-        reloaded.read_lane_block_application_receipt(lane_id, lane_block_height),
+        reloaded.read_lane_block_application_receipt(lane_id, 1_u64),
         Some(receipt)
     );
     assert!(reloaded.lane_block_application_receipt_available(&proposal));
@@ -79,22 +66,13 @@ fn lane_block_application_receipt_persists_canonical_results_and_reloads() {
 
 #[test]
 fn receipt_repair_preflight_does_not_request_an_already_present_unowned_body() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
     let mut block = dummy_block_with_lane_payload_ownership(lane_id, lane_entry.dataspace_id, 1)
         .as_ref()
         .clone();
     attach_ok_results_to_block(&mut block);
-    let ownership = block
-        .execution_context()
-        .expect("execution context")
-        .lane_payload_ownerships
-        .first()
-        .expect("lane ownership")
-        .clone();
+    let ownership = lane_payload_ownership(&block);
     let mut unowned = lane_block_proposal_from_ownership(&ownership);
     unowned.descriptor.lane_block_height = 2;
     unowned.descriptor.previous_lane_block_height = 1;
@@ -115,8 +93,7 @@ fn receipt_repair_preflight_does_not_request_an_already_present_unowned_body() {
 
 fn lane_block_application_receipt_strict_retry_reissues_every_barrier() {
     for (label, failure) in strict_progress_sidecar_failure_modes() {
-        let temp_dir = TempDir::new().expect("create temp dir");
-        let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
+        let (temp_dir, config) = test_config("create temp dir", BLOCKS_IN_MEMORY);
         assert_eq!(
             config.fsync_mode,
             FsyncMode::Batched,
@@ -125,22 +102,12 @@ fn lane_block_application_receipt_strict_retry_reissues_every_barrier() {
         let lane_config = two_lane_runtime_config();
         let lane_id = LaneId::from(1);
         let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-        let lane_block_height = 1;
-        let mut block = dummy_block_with_lane_payload_ownership(
-            lane_id,
-            lane_entry.dataspace_id,
-            lane_block_height,
-        )
-        .as_ref()
-        .clone();
+        let mut block =
+            dummy_block_with_lane_payload_ownership(lane_id, lane_entry.dataspace_id, 1_u64)
+                .as_ref()
+                .clone();
         attach_ok_results_to_block(&mut block);
-        let ownership = block
-            .execution_context()
-            .expect("execution context")
-            .lane_payload_ownerships
-            .first()
-            .expect("lane ownership")
-            .clone();
+        let ownership = lane_payload_ownership(&block);
         let proposal = lane_block_proposal_from_ownership(&ownership);
 
         let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
@@ -160,7 +127,7 @@ fn lane_block_application_receipt_strict_retry_reissues_every_barrier() {
         );
         let readable =
             Kura::read_indexed_sidecar_from_paths::<LaneBlockApplicationReceiptArtifact, _>(
-                lane_block_height,
+                1_u64,
                 &data_path,
                 &index_path,
                 norito::decode_from_bytes::<LaneBlockApplicationReceiptArtifact>,
@@ -168,15 +135,13 @@ fn lane_block_application_receipt_strict_retry_reissues_every_barrier() {
             )
             .expect("failed barrier leaves exact page-cache receipt bytes readable");
         assert_eq!(readable, expected);
-        let first_data_len = fs::metadata(&data_path)
-            .expect("receipt data metadata")
-            .len();
+        let first_data_len = file_size(&data_path, "receipt data metadata");
 
         drop(kura);
         let (kura, _) = Kura::new(&config, &lane_config).expect("reopen Kura after fault");
         failure.inject();
         assert_eq!(
-            kura.read_lane_block_application_receipt(lane_id, lane_block_height),
+            kura.read_lane_block_application_receipt(lane_id, 1_u64),
             None,
             "a reopened public reader must not expose a receipt while its {label} barrier fails"
         );
@@ -194,9 +159,7 @@ fn lane_block_application_receipt_strict_retry_reissues_every_barrier() {
             "exact-existing receipt retry must reissue the {label} barrier"
         );
         assert_eq!(
-            fs::metadata(&data_path)
-                .expect("receipt data metadata")
-                .len(),
+            file_size(&data_path, "receipt data metadata"),
             first_data_len,
             "failed exact receipt retry must not append duplicate bytes"
         );
@@ -207,14 +170,12 @@ fn lane_block_application_receipt_strict_retry_reissues_every_barrier() {
             "complete canonical evidence must persist a receipt"
         );
         assert_eq!(
-            fs::metadata(&data_path)
-                .expect("receipt data metadata")
-                .len(),
+            file_size(&data_path, "receipt data metadata"),
             first_data_len,
             "successful exact receipt retry must not append duplicate bytes"
         );
         assert_eq!(
-            kura.read_lane_block_application_receipt(lane_id, lane_block_height),
+            kura.read_lane_block_application_receipt(lane_id, 1_u64),
             Some(expected),
             "receipt must become observable after every strict barrier succeeds"
         );
@@ -223,22 +184,13 @@ fn lane_block_application_receipt_strict_retry_reissues_every_barrier() {
 
 #[test]
 fn current_application_receipt_fails_closed_after_lane_recreation() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
     let mut block = dummy_block_with_lane_payload_ownership(lane_id, lane_entry.dataspace_id, 1)
         .as_ref()
         .clone();
     attach_ok_results_to_block(&mut block);
-    let ownership = block
-        .execution_context()
-        .expect("execution context")
-        .lane_payload_ownerships
-        .first()
-        .expect("lane ownership")
-        .clone();
+    let ownership = lane_payload_ownership(&block);
     let proposal = lane_block_proposal_from_ownership(&ownership);
 
     let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
@@ -328,8 +280,7 @@ fn current_application_receipt_fails_closed_after_lane_recreation() {
 #[test]
 fn merge_application_receipt_is_first_release_retirement_admissible_and_fails_closed_after_lane_recreation()
  {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
+    let (_temp_dir, config) = test_config("create temp dir", BLOCKS_IN_MEMORY);
     let lane_config = RuntimeLaneConfig::default();
     let lane_entry = lane_config.primary();
     let (kura, _) = Kura::new(&config, &lane_config).expect("initialize Kura");
@@ -454,31 +405,18 @@ fn merge_application_receipt_is_first_release_retirement_admissible_and_fails_cl
 
 #[test]
 fn lane_block_sidecars_remain_valid_for_hash_only_snapshot_anchor() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let lane_block_height = 1;
-    let mut block = dummy_block_with_lane_payload_ownership(
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    )
-    .as_ref()
-    .clone();
+    let mut block =
+        dummy_block_with_lane_payload_ownership(lane_id, lane_entry.dataspace_id, 1_u64)
+            .as_ref()
+            .clone();
     attach_ok_results_to_block(&mut block);
     let block_height = block.header().height().get();
     let block_height_usize =
         NonZeroUsize::new(usize::try_from(block_height).expect("dummy block height fits usize"))
             .expect("dummy block height is non-zero");
-    let ownership = block
-        .execution_context()
-        .expect("execution context")
-        .lane_payload_ownerships
-        .first()
-        .expect("lane ownership")
-        .clone();
+    let ownership = lane_payload_ownership(&block);
     let proposal = lane_block_proposal_from_ownership(&ownership);
 
     let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
@@ -492,10 +430,10 @@ fn lane_block_sidecars_remain_valid_for_hash_only_snapshot_anchor() {
     kura.persist_lane_block_application_receipt(&proposal)
         .expect("persist lane application receipt");
     let input = kura
-        .read_lane_block_execution_input(lane_id, lane_block_height)
+        .read_lane_block_execution_input(lane_id, 1_u64)
         .expect("lane execution input before snapshot pruning");
     let receipt = kura
-        .read_lane_block_application_receipt(lane_id, lane_block_height)
+        .read_lane_block_application_receipt(lane_id, 1_u64)
         .expect("lane application receipt before snapshot pruning");
 
     kura.force_hash_only_block_for_testing(block_height_usize)
@@ -508,12 +446,12 @@ fn lane_block_sidecars_remain_valid_for_hash_only_snapshot_anchor() {
         LaneBlockPayloadAvailability::MissingProposalBlock
     );
     assert_eq!(
-        kura.read_lane_block_execution_input(lane_id, lane_block_height),
+        kura.read_lane_block_execution_input(lane_id, 1_u64),
         Some(input.clone())
     );
     assert!(kura.lane_block_execution_input_available(&proposal));
     assert_eq!(
-        kura.read_lane_block_application_receipt(lane_id, lane_block_height),
+        kura.read_lane_block_application_receipt(lane_id, 1_u64),
         Some(receipt)
     );
     assert!(kura.lane_block_application_receipt_available(&proposal));
@@ -521,25 +459,10 @@ fn lane_block_sidecars_remain_valid_for_hash_only_snapshot_anchor() {
 
 #[test]
 fn lane_block_application_receipt_waits_for_committed_results() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let lane_block_height = 1;
-    let block = dummy_block_with_lane_payload_ownership(
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    );
-    let ownership = block
-        .execution_context()
-        .expect("execution context")
-        .lane_payload_ownerships
-        .first()
-        .expect("lane ownership")
-        .clone();
-    let proposal = lane_block_proposal_from_ownership(&ownership);
+    let (block, _ownership, proposal) =
+        lane_payload_components_for_kura(lane_id, lane_entry.dataspace_id, 1_u64);
 
     let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
     kura.store_block(block)
@@ -556,7 +479,7 @@ fn lane_block_application_receipt_waits_for_committed_results() {
         "if-ready receipt persistence should report not ready"
     );
     assert_eq!(
-        kura.read_lane_block_application_receipt(lane_id, lane_block_height),
+        kura.read_lane_block_application_receipt(lane_id, 1_u64),
         None
     );
     assert!(!kura.lane_block_application_receipt_available(&proposal));
@@ -564,25 +487,10 @@ fn lane_block_application_receipt_waits_for_committed_results() {
 
 #[test]
 fn lane_block_direct_application_receipt_persists_clean_preflight_results() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let lane_block_height = 1;
-    let block = dummy_block_with_lane_payload_ownership(
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    );
-    let ownership = block
-        .execution_context()
-        .expect("execution context")
-        .lane_payload_ownerships
-        .first()
-        .expect("lane ownership")
-        .clone();
-    let proposal = lane_block_proposal_from_ownership(&ownership);
+    let (block, _ownership, proposal) =
+        lane_payload_components_for_kura(lane_id, lane_entry.dataspace_id, 1_u64);
 
     let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
     kura.store_block(block)
@@ -595,11 +503,7 @@ fn lane_block_direct_application_receipt_persists_clean_preflight_results() {
     let recovered = kura
         .recover_lane_block_payload(&proposal)
         .expect("recover executable lane payload");
-    kura.persist_lane_block_execution_input(&recovered)
-        .expect("persist lane execution input");
-    let input = kura
-        .read_lane_block_execution_input(lane_id, lane_block_height)
-        .expect("lane execution input");
+    let input = persist_and_read_lane_execution_input_for_kura(&kura, &recovered);
     let state_hash = Some(HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
         b"direct application base state hash",
     )));
@@ -607,7 +511,7 @@ fn lane_block_direct_application_receipt_persists_clean_preflight_results() {
     kura.persist_lane_block_execution_preflight(&input, 7, state_hash, vec![result.clone()])
         .expect("persist clean lane execution preflight");
     let preflight = kura
-        .read_lane_block_execution_preflight(lane_id, lane_block_height)
+        .read_lane_block_execution_preflight(lane_id, 1_u64)
         .expect("lane execution preflight");
 
     kura.persist_direct_lane_block_application_receipt(&input, &preflight)
@@ -616,7 +520,7 @@ fn lane_block_direct_application_receipt_persists_clean_preflight_results() {
         .expect("direct lane application receipt persistence is idempotent");
 
     let receipt = kura
-        .read_lane_block_application_receipt(lane_id, lane_block_height)
+        .read_lane_block_application_receipt(lane_id, 1_u64)
         .expect("direct lane application receipt");
     assert_eq!(
         receipt.format,
@@ -635,7 +539,7 @@ fn lane_block_direct_application_receipt_persists_clean_preflight_results() {
     drop(kura);
     let (reloaded, _) = Kura::new(&config, &lane_config).expect("reload kura");
     assert_eq!(
-        reloaded.read_lane_block_application_receipt(lane_id, lane_block_height),
+        reloaded.read_lane_block_application_receipt(lane_id, 1_u64),
         Some(receipt)
     );
     assert!(reloaded.lane_block_application_receipt_available(&proposal));
@@ -643,37 +547,14 @@ fn lane_block_direct_application_receipt_persists_clean_preflight_results() {
 
 #[test]
 fn lane_block_direct_application_receipt_rejects_rejected_preflight() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let lane_block_height = 1;
-    let block = dummy_block_with_lane_payload_ownership(
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    );
-    let ownership = block
-        .execution_context()
-        .expect("execution context")
-        .lane_payload_ownerships
-        .first()
-        .expect("lane ownership")
-        .clone();
-    let proposal = lane_block_proposal_from_ownership(&ownership);
+    let (block, _ownership, proposal) =
+        lane_payload_components_for_kura(lane_id, lane_entry.dataspace_id, 1_u64);
 
     let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
-    kura.store_block(block)
-        .expect("store block with lane artifact");
-    let recovered = kura
-        .recover_lane_block_payload(&proposal)
-        .expect("recover executable lane payload");
-    kura.persist_lane_block_execution_input(&recovered)
-        .expect("persist lane execution input");
-    let input = kura
-        .read_lane_block_execution_input(lane_id, lane_block_height)
-        .expect("lane execution input");
+    let recovered = store_and_recover_lane_payload_for_kura(&kura, block, &proposal);
+    let input = persist_and_read_lane_execution_input_for_kura(&kura, &recovered);
     let state_hash = Some(HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
         b"rejected direct application base state hash",
     )));
@@ -687,7 +568,7 @@ fn lane_block_direct_application_receipt_rejects_rejected_preflight() {
     kura.persist_lane_block_execution_preflight(&input, 7, state_hash, vec![rejected])
         .expect("persist rejected lane execution preflight");
     let preflight = kura
-        .read_lane_block_execution_preflight(lane_id, lane_block_height)
+        .read_lane_block_execution_preflight(lane_id, 1_u64)
         .expect("lane execution preflight");
 
     assert!(
@@ -696,7 +577,7 @@ fn lane_block_direct_application_receipt_rejects_rejected_preflight() {
         "direct receipts must reject failed preflight evidence"
     );
     assert_eq!(
-        kura.read_lane_block_application_receipt(lane_id, lane_block_height),
+        kura.read_lane_block_application_receipt(lane_id, 1_u64),
         None
     );
     assert!(!kura.lane_block_application_receipt_available(&proposal));
@@ -704,27 +585,14 @@ fn lane_block_direct_application_receipt_rejects_rejected_preflight() {
 
 #[test]
 fn lane_block_application_receipt_read_rejects_tampered_sidecar() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let lane_block_height = 1;
-    let mut block = dummy_block_with_lane_payload_ownership(
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    )
-    .as_ref()
-    .clone();
+    let mut block =
+        dummy_block_with_lane_payload_ownership(lane_id, lane_entry.dataspace_id, 1_u64)
+            .as_ref()
+            .clone();
     attach_ok_results_to_block(&mut block);
-    let ownership = block
-        .execution_context()
-        .expect("execution context")
-        .lane_payload_ownerships
-        .first()
-        .expect("lane ownership")
-        .clone();
+    let ownership = lane_payload_ownership(&block);
     let proposal = lane_block_proposal_from_ownership(&ownership);
 
     let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
@@ -733,7 +601,7 @@ fn lane_block_application_receipt_read_rejects_tampered_sidecar() {
     kura.persist_lane_block_application_receipt(&proposal)
         .expect("persist lane application receipt");
     let mut tampered = kura
-        .read_lane_block_application_receipt(lane_id, lane_block_height)
+        .read_lane_block_application_receipt(lane_id, 1_u64)
         .expect("lane application receipt");
     tampered.result_hashes[0] = Hash::new(b"tampered persisted lane application receipt");
     let payload = tampered
@@ -742,21 +610,18 @@ fn lane_block_application_receipt_read_rejects_tampered_sidecar() {
     let (data_path, index_path) =
         Kura::lane_block_application_receipt_paths_for_entry(lane_entry, temp_dir.path());
     assert!(
-        Kura::append_indexed_sidecar(
+        append_batched_first_write_sidecar(
             &data_path,
             &index_path,
-            lane_block_height,
+            1_u64,
             &payload,
             "lane block application receipt",
-            FsyncMode::Batched,
-            None,
-            SidecarIndexOrigin::FirstWrite,
         ),
         "tampered sidecar should overwrite the indexed application receipt entry"
     );
 
     assert_eq!(
-        kura.read_lane_block_application_receipt(lane_id, lane_block_height),
+        kura.read_lane_block_application_receipt(lane_id, 1_u64),
         None,
         "tampered application receipt sidecars must be rejected on read"
     );
@@ -778,19 +643,12 @@ fn lane_block_application_receipt_reader_rejects_legacy_omitted_merge_evidence()
         results: Vec<TransactionResult>,
     }
 
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let lane_block_height = 1;
-    let mut block = dummy_block_with_lane_payload_ownership(
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    )
-    .as_ref()
-    .clone();
+    let mut block =
+        dummy_block_with_lane_payload_ownership(lane_id, lane_entry.dataspace_id, 1_u64)
+            .as_ref()
+            .clone();
     attach_ok_results_to_block(&mut block);
     let proposal = lane_block_proposal_from_ownership(
         block
@@ -807,7 +665,7 @@ fn lane_block_application_receipt_reader_rejects_legacy_omitted_merge_evidence()
     kura.persist_lane_block_application_receipt(&proposal)
         .expect("persist current lane application receipt");
     let current = kura
-        .read_lane_block_application_receipt(lane_id, lane_block_height)
+        .read_lane_block_application_receipt(lane_id, 1_u64)
         .expect("current lane application receipt");
     let legacy = LegacyLaneBlockApplicationReceiptArtifact {
         format: current.format,
@@ -824,15 +682,12 @@ fn lane_block_application_receipt_reader_rejects_legacy_omitted_merge_evidence()
     let (data_path, index_path) =
         Kura::lane_block_application_receipt_paths_for_entry(lane_entry, temp_dir.path());
     assert!(
-        Kura::append_indexed_sidecar(
+        append_batched_first_write_sidecar(
             &data_path,
             &index_path,
-            lane_block_height,
+            1_u64,
             &payload,
             "lane block application receipt",
-            FsyncMode::Batched,
-            None,
-            SidecarIndexOrigin::FirstWrite,
         ),
         "legacy application receipt should replace the indexed test entry"
     );
@@ -840,7 +695,7 @@ fn lane_block_application_receipt_reader_rejects_legacy_omitted_merge_evidence()
     assert_eq!(
         kura.read_lane_block_application_receipt_from_paths_locked(
             lane_id,
-            lane_block_height,
+            1_u64,
             &data_path,
             &index_path,
             false,
@@ -957,19 +812,12 @@ fn global_execution_input_rejects_unbound_autonomous_metadata() {
 
 #[test]
 fn lane_block_application_receipt_replaces_stale_rollback_evidence() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let lane_block_height = 1;
-    let mut original = dummy_block_with_lane_payload_ownership(
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    )
-    .as_ref()
-    .clone();
+    let mut original =
+        dummy_block_with_lane_payload_ownership(lane_id, lane_entry.dataspace_id, 1_u64)
+            .as_ref()
+            .clone();
     attach_ok_results_to_block(&mut original);
     let original_proposal = lane_block_proposal_from_ownership(
         original
@@ -986,24 +834,21 @@ fn lane_block_application_receipt_replaces_stale_rollback_evidence() {
     kura.persist_lane_block_application_receipt(&original_proposal)
         .expect("persist original receipt");
     let original_receipt = kura
-        .read_lane_block_application_receipt(lane_id, lane_block_height)
+        .read_lane_block_application_receipt(lane_id, 1_u64)
         .expect("original receipt");
 
     kura.prune_to_height(0).expect("roll back original carrier");
     assert_eq!(
-        kura.read_lane_block_application_receipt(lane_id, lane_block_height),
+        kura.read_lane_block_application_receipt(lane_id, 1_u64),
         None,
         "receipt must become stale when its global evidence is rolled back"
     );
 
     std::thread::sleep(Duration::from_millis(2));
-    let mut replacement = dummy_block_with_lane_payload_ownership(
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    )
-    .as_ref()
-    .clone();
+    let mut replacement =
+        dummy_block_with_lane_payload_ownership(lane_id, lane_entry.dataspace_id, 1_u64)
+            .as_ref()
+            .clone();
     attach_ok_results_to_block(&mut replacement);
     let replacement_hash = replacement.hash();
     assert_ne!(replacement_hash, original_receipt.application_block_hash);
@@ -1021,7 +866,7 @@ fn lane_block_application_receipt_replaces_stale_rollback_evidence() {
         .expect("stale receipt must not block replacement evidence");
 
     let replacement_receipt = kura
-        .read_lane_block_application_receipt(lane_id, lane_block_height)
+        .read_lane_block_application_receipt(lane_id, 1_u64)
         .expect("replacement receipt");
     assert_eq!(replacement_receipt.application_block_hash, replacement_hash);
     assert_ne!(replacement_receipt, original_receipt);
@@ -1029,32 +874,13 @@ fn lane_block_application_receipt_replaces_stale_rollback_evidence() {
 
 #[test]
 fn lane_block_execution_input_rejects_forged_entrypoint_hashes() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let lane_block_height = 1;
-    let block = dummy_block_with_lane_payload_ownership(
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    );
-    let ownership = block
-        .execution_context()
-        .expect("execution context")
-        .lane_payload_ownerships
-        .first()
-        .expect("lane ownership")
-        .clone();
-    let proposal = lane_block_proposal_from_ownership(&ownership);
+    let (block, _ownership, proposal) =
+        lane_payload_components_for_kura(lane_id, lane_entry.dataspace_id, 1_u64);
 
     let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
-    kura.store_block(block)
-        .expect("store block with lane artifact");
-    let recovered = kura
-        .recover_lane_block_payload(&proposal)
-        .expect("recover executable lane payload");
+    let recovered = store_and_recover_lane_payload_for_kura(&kura, block, &proposal);
     let mut forged = LaneBlockExecutionInputArtifact::new(recovered);
     forged.entrypoint_hashes[0] = Hash::new(b"forged lane execution input hash");
 
@@ -1063,44 +889,22 @@ fn lane_block_execution_input_rejects_forged_entrypoint_hashes() {
             .is_err(),
         "forged execution input hashes must not be persisted"
     );
-    assert_eq!(
-        kura.read_lane_block_execution_input(lane_id, lane_block_height),
-        None
-    );
+    assert_eq!(kura.read_lane_block_execution_input(lane_id, 1_u64), None);
 }
 
 #[test]
 fn lane_block_execution_input_read_rejects_tampered_sidecar() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let lane_block_height = 1;
-    let block = dummy_block_with_lane_payload_ownership(
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    );
-    let ownership = block
-        .execution_context()
-        .expect("execution context")
-        .lane_payload_ownerships
-        .first()
-        .expect("lane ownership")
-        .clone();
-    let proposal = lane_block_proposal_from_ownership(&ownership);
+    let (block, _ownership, proposal) =
+        lane_payload_components_for_kura(lane_id, lane_entry.dataspace_id, 1_u64);
 
     let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
-    kura.store_block(block)
-        .expect("store block with lane artifact");
-    let recovered = kura
-        .recover_lane_block_payload(&proposal)
-        .expect("recover executable lane payload");
+    let recovered = store_and_recover_lane_payload_for_kura(&kura, block, &proposal);
     kura.persist_lane_block_execution_input(&recovered)
         .expect("persist lane execution input");
     let mut tampered = kura
-        .read_lane_block_execution_input(lane_id, lane_block_height)
+        .read_lane_block_execution_input(lane_id, 1_u64)
         .expect("lane execution input");
     tampered.entrypoint_hashes[0] = Hash::new(b"tampered persisted lane execution input");
     let payload = tampered
@@ -1109,21 +913,18 @@ fn lane_block_execution_input_read_rejects_tampered_sidecar() {
     let (data_path, index_path) =
         Kura::lane_block_execution_input_paths_for_entry(lane_entry, temp_dir.path());
     assert!(
-        Kura::append_indexed_sidecar(
+        append_batched_first_write_sidecar(
             &data_path,
             &index_path,
-            lane_block_height,
+            1_u64,
             &payload,
             "lane block execution input",
-            FsyncMode::Batched,
-            None,
-            SidecarIndexOrigin::FirstWrite,
         ),
         "tampered sidecar should overwrite the indexed execution input entry"
     );
 
     assert_eq!(
-        kura.read_lane_block_execution_input(lane_id, lane_block_height),
+        kura.read_lane_block_execution_input(lane_id, 1_u64),
         None,
         "tampered execution input sidecars must be rejected on read"
     );
@@ -1132,7 +933,7 @@ fn lane_block_execution_input_read_rejects_tampered_sidecar() {
     kura.persist_lane_block_execution_input(&recovered)
         .expect("canonical recovery should overwrite stale execution input");
     let healed = kura
-        .read_lane_block_execution_input(lane_id, lane_block_height)
+        .read_lane_block_execution_input(lane_id, 1_u64)
         .expect("healed lane execution input");
     assert_eq!(healed, LaneBlockExecutionInputArtifact::new(recovered));
     assert!(
@@ -1152,17 +953,9 @@ fn lane_block_execution_input_reader_rejects_legacy_omitted_autonomous_binding()
         entrypoints: Vec<TransactionEntrypoint>,
     }
 
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let lane_block_height = 1;
-    let block = dummy_block_with_lane_payload_ownership(
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    );
+    let block = dummy_block_with_lane_payload_ownership(lane_id, lane_entry.dataspace_id, 1_u64);
     let proposal = lane_block_proposal_from_ownership(
         block
             .execution_context()
@@ -1173,11 +966,7 @@ fn lane_block_execution_input_reader_rejects_legacy_omitted_autonomous_binding()
     );
 
     let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
-    kura.store_block(block)
-        .expect("store block with lane artifact");
-    let recovered = kura
-        .recover_lane_block_payload(&proposal)
-        .expect("recover executable lane payload");
+    let recovered = store_and_recover_lane_payload_for_kura(&kura, block, &proposal);
     let current = LaneBlockExecutionInputArtifact::new(recovered);
     let legacy = LegacyLaneBlockExecutionInputArtifact {
         format: current.format,
@@ -1190,15 +979,12 @@ fn lane_block_execution_input_reader_rejects_legacy_omitted_autonomous_binding()
     let (data_path, index_path) =
         Kura::lane_block_execution_input_paths_for_entry(lane_entry, temp_dir.path());
     assert!(
-        Kura::append_indexed_sidecar(
+        append_batched_first_write_sidecar(
             &data_path,
             &index_path,
-            lane_block_height,
+            1_u64,
             &payload,
             "lane block execution input",
-            FsyncMode::Batched,
-            None,
-            SidecarIndexOrigin::FirstWrite,
         ),
         "legacy execution input should populate the indexed test entry"
     );
@@ -1206,7 +992,7 @@ fn lane_block_execution_input_reader_rejects_legacy_omitted_autonomous_binding()
     assert_eq!(
         kura.read_lane_block_execution_input_from_paths_locked(
             lane_id,
-            lane_block_height,
+            1_u64,
             &data_path,
             &index_path,
             false,
@@ -1218,32 +1004,13 @@ fn lane_block_execution_input_reader_rejects_legacy_omitted_autonomous_binding()
 
 #[test]
 fn lane_block_execution_input_read_heals_stale_canonical_artifact() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let lane_block_height = 1;
-    let block = dummy_block_with_lane_payload_ownership(
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    );
-    let ownership = block
-        .execution_context()
-        .expect("execution context")
-        .lane_payload_ownerships
-        .first()
-        .expect("lane ownership")
-        .clone();
-    let proposal = lane_block_proposal_from_ownership(&ownership);
+    let (block, ownership, proposal) =
+        lane_payload_components_for_kura(lane_id, lane_entry.dataspace_id, 1_u64);
 
     let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
-    kura.store_block(block)
-        .expect("store block with lane artifact");
-    let recovered = kura
-        .recover_lane_block_payload(&proposal)
-        .expect("recover executable lane payload");
+    let recovered = store_and_recover_lane_payload_for_kura(&kura, block, &proposal);
     kura.persist_lane_block_execution_input(&recovered)
         .expect("persist lane execution input");
     assert!(
@@ -1262,21 +1029,18 @@ fn lane_block_execution_input_read_heals_stale_canonical_artifact() {
         .expect("encode stale lane artifact");
     let (data_path, index_path) = Kura::lane_artifact_paths_for_entry(lane_entry, temp_dir.path());
     assert!(
-        Kura::append_indexed_sidecar(
+        append_batched_first_write_sidecar(
             &data_path,
             &index_path,
-            lane_block_height,
+            1_u64,
             &payload,
             "lane block artifact",
-            FsyncMode::Batched,
-            None,
-            SidecarIndexOrigin::FirstWrite,
         ),
         "stale lane artifact should overwrite the indexed artifact entry"
     );
 
     assert_eq!(
-        kura.read_lane_block_execution_input(lane_id, lane_block_height),
+        kura.read_lane_block_execution_input(lane_id, 1_u64),
         Some(LaneBlockExecutionInputArtifact::new(recovered.clone())),
         "canonical block recovery must heal a stale lane artifact before validating input"
     );
@@ -1285,7 +1049,7 @@ fn lane_block_execution_input_read_heals_stale_canonical_artifact() {
         "a stale sidecar must not suppress input recoverable from the canonical block"
     );
     assert_eq!(
-        kura.read_lane_block_artifact(lane_id, lane_block_height),
+        kura.read_lane_block_artifact(lane_id, 1_u64),
         Some(recovered.artifact),
         "healing must restore the canonical lane artifact"
     );
@@ -1293,37 +1057,14 @@ fn lane_block_execution_input_read_heals_stale_canonical_artifact() {
 
 #[test]
 fn lane_block_execution_preflight_persists_current_state_results_and_reloads() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let lane_block_height = 1;
-    let block = dummy_block_with_lane_payload_ownership(
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    );
-    let ownership = block
-        .execution_context()
-        .expect("execution context")
-        .lane_payload_ownerships
-        .first()
-        .expect("lane ownership")
-        .clone();
-    let proposal = lane_block_proposal_from_ownership(&ownership);
+    let (block, _ownership, proposal) =
+        lane_payload_components_for_kura(lane_id, lane_entry.dataspace_id, 1_u64);
 
     let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
-    kura.store_block(block)
-        .expect("store block with lane artifact");
-    let recovered = kura
-        .recover_lane_block_payload(&proposal)
-        .expect("recover executable lane payload");
-    kura.persist_lane_block_execution_input(&recovered)
-        .expect("persist lane execution input");
-    let input = kura
-        .read_lane_block_execution_input(lane_id, lane_block_height)
-        .expect("lane execution input");
+    let recovered = store_and_recover_lane_payload_for_kura(&kura, block, &proposal);
+    let input = persist_and_read_lane_execution_input_for_kura(&kura, &recovered);
     let state_hash = Some(HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
         b"preflight state hash",
     )));
@@ -1336,7 +1077,7 @@ fn lane_block_execution_preflight_persists_current_state_results_and_reloads() {
     kura.persist_lane_block_execution_preflight(&input, 7, state_hash.clone(), results.clone())
         .expect("idempotent lane execution preflight persist");
     let preflight = kura
-        .read_lane_block_execution_preflight(lane_id, lane_block_height)
+        .read_lane_block_execution_preflight(lane_id, 1_u64)
         .expect("lane execution preflight");
     assert_eq!(preflight.format_label(), "lane.execution_preflight");
     assert_eq!(preflight.proposal, proposal);
@@ -1380,44 +1121,21 @@ fn lane_block_execution_preflight_persists_current_state_results_and_reloads() {
     drop(kura);
     let (reloaded, _) = Kura::new(&config, &lane_config).expect("reload kura");
     assert_eq!(
-        reloaded.read_lane_block_execution_preflight(lane_id, lane_block_height),
+        reloaded.read_lane_block_execution_preflight(lane_id, 1_u64),
         Some(preflight)
     );
 }
 
 #[test]
 fn lane_block_execution_preflight_rejects_result_count_drift() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let lane_block_height = 1;
-    let block = dummy_block_with_lane_payload_ownership(
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    );
-    let ownership = block
-        .execution_context()
-        .expect("execution context")
-        .lane_payload_ownerships
-        .first()
-        .expect("lane ownership")
-        .clone();
-    let proposal = lane_block_proposal_from_ownership(&ownership);
+    let (block, _ownership, proposal) =
+        lane_payload_components_for_kura(lane_id, lane_entry.dataspace_id, 1_u64);
 
     let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
-    kura.store_block(block)
-        .expect("store block with lane artifact");
-    let recovered = kura
-        .recover_lane_block_payload(&proposal)
-        .expect("recover executable lane payload");
-    kura.persist_lane_block_execution_input(&recovered)
-        .expect("persist lane execution input");
-    let input = kura
-        .read_lane_block_execution_input(lane_id, lane_block_height)
-        .expect("lane execution input");
+    let recovered = store_and_recover_lane_payload_for_kura(&kura, block, &proposal);
+    let input = persist_and_read_lane_execution_input_for_kura(&kura, &recovered);
 
     let err = kura
         .persist_lane_block_execution_preflight(&input, 0, None, Vec::new())
@@ -1434,7 +1152,7 @@ fn lane_block_execution_preflight_rejects_result_count_drift() {
         other => panic!("unexpected error: {other:?}"),
     }
     assert_eq!(
-        kura.read_lane_block_execution_preflight(lane_id, lane_block_height),
+        kura.read_lane_block_execution_preflight(lane_id, 1_u64),
         None,
         "malformed preflight sidecar must not be readable after rejected persist"
     );
@@ -1442,37 +1160,15 @@ fn lane_block_execution_preflight_rejects_result_count_drift() {
 
 #[test]
 fn lane_block_direct_application_input_requires_predecessor_receipt() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
     let lane_block_height = 2;
-    let block = dummy_block_with_lane_payload_ownership(
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    );
-    let ownership = block
-        .execution_context()
-        .expect("execution context")
-        .lane_payload_ownerships
-        .first()
-        .expect("lane ownership")
-        .clone();
-    let proposal = lane_block_proposal_from_ownership(&ownership);
+    let (block, _ownership, proposal) =
+        lane_payload_components_for_kura(lane_id, lane_entry.dataspace_id, lane_block_height);
 
     let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
-    kura.store_block(block)
-        .expect("store block with lane artifact");
-    let recovered = kura
-        .recover_lane_block_payload(&proposal)
-        .expect("recover executable lane payload");
-    kura.persist_lane_block_execution_input(&recovered)
-        .expect("persist lane execution input");
-    let input = kura
-        .read_lane_block_execution_input(lane_id, lane_block_height)
-        .expect("lane execution input");
+    let recovered = store_and_recover_lane_payload_for_kura(&kura, block, &proposal);
+    let input = persist_and_read_lane_execution_input_for_kura(&kura, &recovered);
     let result = TransactionResult::new(TransactionResultInner::Ok(DataTriggerSequence::new()));
     kura.persist_lane_block_execution_preflight(&input, 0, None, vec![result])
         .expect("persist clean lane execution preflight");
@@ -1490,20 +1186,10 @@ fn lane_block_direct_application_input_requires_predecessor_receipt() {
 
 #[test]
 fn first_lane_block_requires_the_canonical_zero_predecessor() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let block = dummy_block_with_lane_payload_ownership(lane_id, lane_entry.dataspace_id, 1);
-    let ownership = block
-        .execution_context()
-        .expect("execution context")
-        .lane_payload_ownerships
-        .first()
-        .expect("lane ownership")
-        .clone();
-    let proposal = lane_block_proposal_from_ownership(&ownership);
+    let (_block, _ownership, proposal) =
+        lane_payload_components_for_kura(lane_id, lane_entry.dataspace_id, 1);
     let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
 
     assert!(
@@ -1524,10 +1210,7 @@ fn first_lane_block_requires_the_canonical_zero_predecessor() {
 
 #[test]
 fn lane_block_predecessor_receipt_rejects_missing_non_genesis_descriptor() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
     let lane_block_height = 12;
     let block = dummy_block_with_lane_payload_ownership(
@@ -1535,13 +1218,7 @@ fn lane_block_predecessor_receipt_rejects_missing_non_genesis_descriptor() {
         lane_entry.dataspace_id,
         lane_block_height,
     );
-    let ownership = block
-        .execution_context()
-        .expect("execution context")
-        .lane_payload_ownerships
-        .first()
-        .expect("lane ownership")
-        .clone();
+    let ownership = lane_payload_ownership(&block);
     let mut proposal = lane_block_proposal_from_ownership(&ownership);
     proposal.descriptor.previous_lane_block_descriptor_hash = None;
     proposal.descriptor.descriptor_hash = proposal.descriptor.computed_descriptor_hash();
@@ -1554,15 +1231,19 @@ fn lane_block_predecessor_receipt_rejects_missing_non_genesis_descriptor() {
     );
 }
 
-#[test]
-fn lane_block_direct_application_input_accepts_canonical_predecessor_receipt() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
-    let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let dataspace_id = lane_entry.dataspace_id;
+struct PredecessorSuccessorLaneBlocks {
+    predecessor_block: SignedBlock,
+    predecessor_ownership: SumeragiLanePayloadOwnership,
+    predecessor_proposal: LaneBlockProposalV1,
+    successor_block: SignedBlock,
+    successor_ownership: SumeragiLanePayloadOwnership,
+    successor_proposal: LaneBlockProposalV1,
+}
 
+fn predecessor_successor_lane_blocks(
+    lane_id: LaneId,
+    dataspace_id: DataSpaceId,
+) -> PredecessorSuccessorLaneBlocks {
     let mut generator = DummyBlocks::new();
     let mut predecessor_block = dummy_block_with_lane_payload_ownership_from_generator(
         &mut generator,
@@ -1581,7 +1262,6 @@ fn lane_block_direct_application_input_accepts_canonical_predecessor_receipt() {
         .expect("predecessor lane ownership")
         .clone();
     let predecessor_proposal = lane_block_proposal_from_ownership(&predecessor_ownership);
-
     let mut successor_block = dummy_block_with_lane_payload_ownership_from_generator(
         &mut generator,
         lane_id,
@@ -1595,6 +1275,30 @@ fn lane_block_direct_application_input_accepts_canonical_predecessor_receipt() {
         predecessor_proposal.descriptor.descriptor_hash,
     );
     let successor_proposal = lane_block_proposal_from_ownership(&successor_ownership);
+    PredecessorSuccessorLaneBlocks {
+        predecessor_block,
+        predecessor_ownership,
+        predecessor_proposal,
+        successor_block,
+        successor_ownership,
+        successor_proposal,
+    }
+}
+
+#[test]
+fn lane_block_direct_application_input_accepts_canonical_predecessor_receipt() {
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
+    let lane_entry = lane_config.entry(lane_id).expect("lane entry");
+    let dataspace_id = lane_entry.dataspace_id;
+
+    let PredecessorSuccessorLaneBlocks {
+        predecessor_block,
+        predecessor_ownership,
+        predecessor_proposal,
+        successor_block,
+        successor_ownership,
+        successor_proposal,
+    } = predecessor_successor_lane_blocks(lane_id, dataspace_id);
 
     let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
     kura.store_block(Arc::new(predecessor_block))
@@ -1705,64 +1409,30 @@ fn lane_block_direct_application_input_accepts_canonical_predecessor_receipt() {
 }
 
 fn predecessor_application_receipt_fails_closed_while_durability_barrier_fails() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
     let dataspace_id = lane_entry.dataspace_id;
 
-    let mut generator = DummyBlocks::new();
-    let mut predecessor_block = dummy_block_with_lane_payload_ownership_from_generator(
-        &mut generator,
-        lane_id,
-        dataspace_id,
-        1,
-    )
-    .as_ref()
-    .clone();
-    attach_ok_results_to_block(&mut predecessor_block);
-    let predecessor_ownership = predecessor_block
-        .execution_context()
-        .expect("predecessor execution context")
-        .lane_payload_ownerships
-        .first()
-        .expect("predecessor lane ownership")
-        .clone();
-    let predecessor_proposal = lane_block_proposal_from_ownership(&predecessor_ownership);
-
-    let mut successor_block = dummy_block_with_lane_payload_ownership_from_generator(
-        &mut generator,
-        lane_id,
-        dataspace_id,
-        2,
-    )
-    .as_ref()
-    .clone();
-    let successor_ownership = rebind_kura_lane_payload_predecessor(
-        &mut successor_block,
-        predecessor_proposal.descriptor.descriptor_hash,
-    );
-    let successor_proposal = lane_block_proposal_from_ownership(&successor_ownership);
+    let fixture = predecessor_successor_lane_blocks(lane_id, dataspace_id);
 
     let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
-    kura.store_block(Arc::new(predecessor_block))
+    kura.store_block(Arc::new(fixture.predecessor_block))
         .expect("store predecessor block with canonical results");
-    kura.persist_lane_block_application_receipt(&predecessor_proposal)
+    kura.persist_lane_block_application_receipt(&fixture.predecessor_proposal)
         .expect("persist predecessor application receipt");
     assert!(
-        kura.lane_block_predecessor_application_receipt_available(&successor_proposal),
+        kura.lane_block_predecessor_application_receipt_available(&fixture.successor_proposal),
         "durable predecessor receipt must authorize its exact successor"
     );
 
     for (label, failure) in strict_progress_sidecar_failure_modes() {
         failure.inject();
         assert!(
-            !kura.lane_block_predecessor_application_receipt_available(&successor_proposal),
+            !kura.lane_block_predecessor_application_receipt_available(&fixture.successor_proposal),
             "successor progress must fail closed while the predecessor receipt's {label} barrier fails"
         );
         assert!(
-            kura.lane_block_predecessor_application_receipt_available(&successor_proposal),
+            kura.lane_block_predecessor_application_receipt_available(&fixture.successor_proposal),
             "successor progress must recover after the predecessor receipt's {label} barrier succeeds"
         );
     }
@@ -1770,42 +1440,19 @@ fn predecessor_application_receipt_fails_closed_while_durability_barrier_fails()
 
 #[test]
 fn lane_block_execution_preflight_read_rejects_tampered_sidecar() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let lane_block_height = 1;
-    let block = dummy_block_with_lane_payload_ownership(
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    );
-    let ownership = block
-        .execution_context()
-        .expect("execution context")
-        .lane_payload_ownerships
-        .first()
-        .expect("lane ownership")
-        .clone();
-    let proposal = lane_block_proposal_from_ownership(&ownership);
+    let (block, _ownership, proposal) =
+        lane_payload_components_for_kura(lane_id, lane_entry.dataspace_id, 1_u64);
 
     let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
-    kura.store_block(block)
-        .expect("store block with lane artifact");
-    let recovered = kura
-        .recover_lane_block_payload(&proposal)
-        .expect("recover executable lane payload");
-    kura.persist_lane_block_execution_input(&recovered)
-        .expect("persist lane execution input");
-    let input = kura
-        .read_lane_block_execution_input(lane_id, lane_block_height)
-        .expect("lane execution input");
+    let recovered = store_and_recover_lane_payload_for_kura(&kura, block, &proposal);
+    let input = persist_and_read_lane_execution_input_for_kura(&kura, &recovered);
     let result = TransactionResult::new(TransactionResultInner::Ok(DataTriggerSequence::new()));
     kura.persist_lane_block_execution_preflight(&input, 0, None, vec![result])
         .expect("persist lane execution preflight");
     let mut tampered = kura
-        .read_lane_block_execution_preflight(lane_id, lane_block_height)
+        .read_lane_block_execution_preflight(lane_id, 1_u64)
         .expect("lane execution preflight");
     tampered.result_hashes[0] = Hash::new(b"tampered persisted lane preflight result");
     let payload = tampered
@@ -1814,21 +1461,18 @@ fn lane_block_execution_preflight_read_rejects_tampered_sidecar() {
     let (data_path, index_path) =
         Kura::lane_block_execution_preflight_paths_for_entry(lane_entry, temp_dir.path());
     assert!(
-        Kura::append_indexed_sidecar(
+        append_batched_first_write_sidecar(
             &data_path,
             &index_path,
-            lane_block_height,
+            1_u64,
             &payload,
             "lane block execution preflight",
-            FsyncMode::Batched,
-            None,
-            SidecarIndexOrigin::FirstWrite,
         ),
         "tampered sidecar should overwrite the indexed preflight entry"
     );
 
     assert_eq!(
-        kura.read_lane_block_execution_preflight(lane_id, lane_block_height),
+        kura.read_lane_block_execution_preflight(lane_id, 1_u64),
         None,
         "tampered execution preflight sidecars must be rejected on read"
     );
@@ -1840,27 +1484,14 @@ fn lane_block_execution_preflight_read_rejects_tampered_sidecar() {
 
 #[test]
 fn canonical_lane_block_application_receipt_overrides_conflicting_preflight() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let lane_block_height = 1;
-    let mut block = dummy_block_with_lane_payload_ownership(
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    )
-    .as_ref()
-    .clone();
+    let mut block =
+        dummy_block_with_lane_payload_ownership(lane_id, lane_entry.dataspace_id, 1_u64)
+            .as_ref()
+            .clone();
     attach_ok_results_to_block(&mut block);
-    let ownership = block
-        .execution_context()
-        .expect("execution context")
-        .lane_payload_ownerships
-        .first()
-        .expect("lane ownership")
-        .clone();
+    let ownership = lane_payload_ownership(&block);
     let proposal = lane_block_proposal_from_ownership(&ownership);
 
     let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
@@ -1869,11 +1500,7 @@ fn canonical_lane_block_application_receipt_overrides_conflicting_preflight() {
     let recovered = kura
         .recover_lane_block_payload(&proposal)
         .expect("recover executable lane payload");
-    kura.persist_lane_block_execution_input(&recovered)
-        .expect("persist lane execution input");
-    let input = kura
-        .read_lane_block_execution_input(lane_id, lane_block_height)
-        .expect("lane execution input");
+    let input = persist_and_read_lane_execution_input_for_kura(&kura, &recovered);
     let rejected = TransactionResult::new(TransactionResultInner::Err(
         iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
             iroha_data_model::ValidationFail::NotPermitted(
@@ -1892,7 +1519,7 @@ fn canonical_lane_block_application_receipt_overrides_conflicting_preflight() {
         .expect("persist canonical lane application receipt");
 
     assert!(
-        kura.read_lane_block_application_receipt(lane_id, lane_block_height)
+        kura.read_lane_block_application_receipt(lane_id, 1_u64)
             .is_some(),
         "canonical receipt should still be readable as forensic evidence"
     );
@@ -1911,25 +1538,20 @@ fn canonical_lane_block_application_receipt_overrides_conflicting_preflight() {
     assert!(reloaded.lane_block_application_receipt_available(&proposal));
 }
 
-#[test]
-fn lane_block_payload_availability_rejects_entrypoint_hash_drift() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+fn assert_lane_block_payload_rejected(
+    mutate: fn(&mut SumeragiLanePayloadOwnership),
+    expected: LaneBlockPayloadAvailability,
+    check_availability: bool,
+) {
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let lane_block_height = 1;
     let mut block = DummyBlocks::new().next().as_ref().clone();
-    let mut ownership = sample_lane_payload_ownership_for_kura(
-        &block,
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    );
-    ownership.accepted_transaction_hashes = vec![Hash::new(b"forged lane payload hash")];
+    let mut ownership =
+        sample_lane_payload_ownership_for_kura(&block, lane_id, lane_entry.dataspace_id, 1_u64);
+    mutate(&mut ownership);
     let replay_hashes = ownership
         .compute_replay_hashes()
-        .expect("forged lane ownership replay hashes compute");
+        .expect("mutated lane ownership replay hashes compute");
     ownership.subject_hash = replay_hashes.subject_hash;
     ownership.payload_ownership_hash = replay_hashes.payload_ownership_hash;
     ownership.rbc_instance_hash = replay_hashes.rbc_instance_hash;
@@ -1947,76 +1569,43 @@ fn lane_block_payload_availability_rejects_entrypoint_hash_drift() {
 
     let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
     kura.store_block(Arc::new(block))
-        .expect("store block with forged lane artifact");
+        .expect("store block with mutated lane artifact");
 
-    assert_eq!(
-        kura.lane_block_payload_availability(&proposal),
-        LaneBlockPayloadAvailability::EntrypointHashMismatch
-    );
-    assert_eq!(
-        kura.recover_lane_block_payload(&proposal),
-        Err(LaneBlockPayloadAvailability::EntrypointHashMismatch)
+    if check_availability {
+        assert_eq!(kura.lane_block_payload_availability(&proposal), expected);
+    }
+    assert_eq!(kura.recover_lane_block_payload(&proposal), Err(expected));
+}
+
+#[test]
+fn lane_block_payload_availability_rejects_entrypoint_hash_drift() {
+    assert_lane_block_payload_rejected(
+        |ownership| {
+            ownership.accepted_transaction_hashes = vec![Hash::new(b"forged lane payload hash")];
+        },
+        LaneBlockPayloadAvailability::EntrypointHashMismatch,
+        true,
     );
 }
 
 #[test]
 fn lane_block_payload_availability_rejects_missing_entrypoint_index() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
-    let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let lane_block_height = 1;
-    let mut block = DummyBlocks::new().next().as_ref().clone();
-    let mut ownership = sample_lane_payload_ownership_for_kura(
-        &block,
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    );
-    ownership.accepted_candidate_indices = vec![9];
-    ownership.accepted_transaction_hashes = vec![Hash::new(b"missing entrypoint hash")];
-    let replay_hashes = ownership
-        .compute_replay_hashes()
-        .expect("missing-index lane ownership replay hashes compute");
-    ownership.subject_hash = replay_hashes.subject_hash;
-    ownership.payload_ownership_hash = replay_hashes.payload_ownership_hash;
-    ownership.rbc_instance_hash = replay_hashes.rbc_instance_hash;
-    ownership.lane_block_descriptor_hash = Some(replay_hashes.lane_block_descriptor_hash);
-    let proposal = lane_block_proposal_from_ownership(&ownership);
-    let execution_context = BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new(
-        HashOf::<TransactionEntrypoint>::from_untyped_unchecked(
-            ownership.accepted_transaction_hashes[0],
-        ),
-        lane_id,
-        lane_entry.dataspace_id,
-    )])
-    .with_lane_payload_ownerships(vec![ownership]);
-    block.set_execution_context(Some(execution_context));
-
-    let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
-    kura.store_block(Arc::new(block))
-        .expect("store block with missing-index lane artifact");
-
-    assert_eq!(
-        kura.recover_lane_block_payload(&proposal),
-        Err(LaneBlockPayloadAvailability::MissingEntrypoint)
+    assert_lane_block_payload_rejected(
+        |ownership| {
+            ownership.accepted_candidate_indices = vec![9];
+            ownership.accepted_transaction_hashes = vec![Hash::new(b"missing entrypoint hash")];
+        },
+        LaneBlockPayloadAvailability::MissingEntrypoint,
+        false,
     );
 }
 
 #[test]
 fn certified_lane_block_persists_under_lane_segment_and_reloads() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let lane_block_height = 1;
-    let (session, signer_pops) = sample_committed_lane_block_session_for_kura(
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    );
+    let (session, signer_pops) =
+        sample_committed_lane_block_session_for_kura(lane_id, lane_entry.dataspace_id, 1_u64);
 
     let (kura, _) = Kura::new(&config, &lane_config).expect("init Kura");
     assert!(
@@ -2047,7 +1636,7 @@ fn certified_lane_block_persists_under_lane_segment_and_reloads() {
         .expect("duplicate certified lane block persistence is idempotent");
 
     let artifact = kura
-        .read_certified_lane_block_artifact(lane_id, lane_block_height)
+        .read_certified_lane_block_artifact(lane_id, 1_u64)
         .expect("certified lane block");
     assert_eq!(artifact.format_label(), "lane.certified_block");
     assert_eq!(artifact.proposal, session.proposal);
@@ -2069,17 +1658,14 @@ fn certified_lane_block_persists_under_lane_segment_and_reloads() {
     drop(kura);
     let (reloaded, _) = Kura::new(&config, &lane_config).expect("reopen kura");
     assert_eq!(
-        reloaded.read_certified_lane_block_artifact(lane_id, lane_block_height),
+        reloaded.read_certified_lane_block_artifact(lane_id, 1_u64),
         Some(artifact)
     );
 }
 
 #[test]
 fn latest_certified_frontier_reloads_and_repairs_a_missing_progress_pair() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
     let (session, signer_pops) = sample_committed_lane_block_session_at_proposal_height_for_kura(
         lane_id,
@@ -2120,10 +1706,7 @@ fn latest_certified_frontier_reloads_and_repairs_a_missing_progress_pair() {
 
 #[test]
 fn unchanged_latest_certified_frontier_does_not_repeat_pair_fsync() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
     let (session, signer_pops) =
         sample_committed_lane_block_session_for_kura(lane_id, lane_entry.dataspace_id, 1);
@@ -2153,10 +1736,7 @@ fn unchanged_latest_certified_frontier_does_not_repeat_pair_fsync() {
 
 #[test]
 fn unchanged_latest_certified_frontier_does_not_repeat_bls_validation() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
     let (session, signer_pops) =
         sample_committed_lane_block_session_for_kura(lane_id, lane_entry.dataspace_id, 1);
@@ -2185,10 +1765,7 @@ fn unchanged_latest_certified_frontier_does_not_repeat_bls_validation() {
 
 #[test]
 fn latest_certified_matching_reuses_attested_frontier_before_history_scan() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
     let (session, signer_pops) =
         sample_committed_lane_block_session_for_kura(lane_id, lane_entry.dataspace_id, 1);
@@ -2229,10 +1806,7 @@ fn latest_certified_matching_reuses_attested_frontier_before_history_scan() {
 
 #[test]
 fn latest_certified_frontier_validation_attestation_is_exact_artifact_bound() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
     let (session, signer_pops) =
         sample_committed_lane_block_session_for_kura(lane_id, lane_entry.dataspace_id, 1);
@@ -2248,7 +1822,7 @@ fn latest_certified_frontier_validation_attestation_is_exact_artifact_bound() {
 
     let (frontier_path, _) =
         Kura::latest_certified_lane_block_frontier_paths_for_entry(lane_entry, temp_dir.path());
-    let stored = fs::read(&frontier_path).expect("read attested frontier");
+    let stored = read_test_file(&frontier_path, "read attested frontier");
     let mut frontier = norito::decode_from_bytes::<LatestCertifiedLaneBlockFrontierV1>(&stored)
         .expect("decode attested frontier");
     *frontier
@@ -2274,10 +1848,7 @@ fn latest_certified_frontier_validation_attestation_is_exact_artifact_bound() {
 
 #[test]
 fn latest_certified_frontier_rejects_equal_height_conflict_before_publication() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
     let (first, first_pops) = sample_committed_lane_block_session_at_proposal_height_for_kura(
         lane_id,
@@ -2322,15 +1893,12 @@ fn latest_certified_frontier_rejects_equal_height_conflict_before_publication() 
         .expect("encode conflicting certificate");
     let (data_path, index_path) =
         Kura::certified_lane_block_paths_for_entry(lane_entry, temp_dir.path());
-    assert!(Kura::append_indexed_sidecar(
+    assert!(append_always_first_write_sidecar(
         &data_path,
         &index_path,
         1,
         &conflicting_payload,
         "certified lane block conflict fixture",
-        FsyncMode::Always,
-        None,
-        SidecarIndexOrigin::FirstWrite,
     ));
     assert_eq!(
         kura.latest_certified_lane_block_frontier(lane_id),
@@ -2343,49 +1911,66 @@ fn latest_certified_frontier_rejects_equal_height_conflict_before_publication() 
     );
 }
 
-#[test]
-fn latest_certified_frontier_reset_authority_crosses_height_and_repairs_crash() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
-    let lane_entry = lane_config.entry(lane_id).expect("lane entry");
+fn stage_certified_frontier_reset_crash(
+    config: &KuraConfig,
+    lane_config: &RuntimeLaneConfig,
+    lane_id: LaneId,
+    dataspace_id: DataSpaceId,
+) -> (
+    Arc<Kura>,
+    crate::state::CertifiedLaneBlockPersistenceAuthority,
+    CertifiedLaneBlockArtifact,
+    CertifiedLaneBlockArtifact,
+) {
     let (old_slot, old_slot_pops) = sample_committed_lane_block_session_at_proposal_height_for_kura(
         lane_id,
-        lane_entry.dataspace_id,
+        dataspace_id,
         1,
         90,
     );
     let (old_tip, old_tip_pops) = sample_committed_lane_block_session_at_proposal_height_for_kura(
         lane_id,
-        lane_entry.dataspace_id,
+        dataspace_id,
         513,
         100,
     );
     let (fresh, fresh_pops) = sample_committed_lane_block_session_at_proposal_height_for_kura(
         lane_id,
-        lane_entry.dataspace_id,
+        dataspace_id,
         1,
         101,
     );
     let authority = crate::state::CertifiedLaneBlockPersistenceAuthority::for_test(
         lane_id,
-        lane_entry.dataspace_id,
+        dataspace_id,
         fresh.proposal.descriptor.lane_incarnation,
         Some(100),
     );
     let expected = CertifiedLaneBlockArtifact::new(fresh.clone(), fresh_pops.clone());
-    let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
+    let old_artifact = CertifiedLaneBlockArtifact::new(old_slot.clone(), old_slot_pops.clone());
+    let (kura, _) = test_kura_with_default_lane_markers(config, lane_config);
     kura.persist_committed_lane_block_session(&old_slot, &old_slot_pops)
         .expect("persist pre-reset occupied slot");
     kura.persist_committed_lane_block_session(&old_tip, &old_tip_pops)
         .expect("persist high pre-reset tip");
-
     fail_next_bound_progress_append_data_sync_for_tests();
     assert!(
-        kura.persist_committed_lane_block_session_with_authority(&fresh, &fresh_pops, &authority,)
+        kura.persist_committed_lane_block_session_with_authority(&fresh, &fresh_pops, &authority)
             .is_err(),
-        "fault must interrupt after the lower post-reset frontier wins but before pair replacement"
+        "fault must leave the fresh frontier over the stale ordinary slot"
+    );
+    (kura, authority, expected, old_artifact)
+}
+
+#[test]
+fn latest_certified_frontier_reset_authority_crosses_height_and_repairs_crash() {
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
+    let lane_entry = lane_config.entry(lane_id).expect("lane entry");
+    let (kura, authority, expected, _) = stage_certified_frontier_reset_crash(
+        &config,
+        &lane_config,
+        lane_id,
+        lane_entry.dataspace_id,
     );
     drop(kura);
 
@@ -2403,48 +1988,13 @@ fn latest_certified_frontier_reset_authority_crosses_height_and_repairs_crash() 
 
 #[test]
 fn read_only_certified_frontier_preflight_plans_reused_slot_without_mutation() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let (old_slot, old_slot_pops) = sample_committed_lane_block_session_at_proposal_height_for_kura(
+    let (kura, authority, expected, old_artifact) = stage_certified_frontier_reset_crash(
+        &config,
+        &lane_config,
         lane_id,
         lane_entry.dataspace_id,
-        1,
-        90,
-    );
-    let (old_tip, old_tip_pops) = sample_committed_lane_block_session_at_proposal_height_for_kura(
-        lane_id,
-        lane_entry.dataspace_id,
-        513,
-        100,
-    );
-    let (fresh, fresh_pops) = sample_committed_lane_block_session_at_proposal_height_for_kura(
-        lane_id,
-        lane_entry.dataspace_id,
-        1,
-        101,
-    );
-    let authority = crate::state::CertifiedLaneBlockPersistenceAuthority::for_test(
-        lane_id,
-        lane_entry.dataspace_id,
-        fresh.proposal.descriptor.lane_incarnation,
-        Some(100),
-    );
-    let expected = CertifiedLaneBlockArtifact::new(fresh.clone(), fresh_pops.clone());
-    let old_artifact = CertifiedLaneBlockArtifact::new(old_slot.clone(), old_slot_pops.clone());
-    let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
-    kura.persist_committed_lane_block_session(&old_slot, &old_slot_pops)
-        .expect("persist pre-reset occupied slot");
-    kura.persist_committed_lane_block_session(&old_tip, &old_tip_pops)
-        .expect("persist high pre-reset tip");
-
-    fail_next_bound_progress_append_data_sync_for_tests();
-    assert!(
-        kura.persist_committed_lane_block_session_with_authority(&fresh, &fresh_pops, &authority,)
-            .is_err(),
-        "fixture must leave the fresh frontier over the stale ordinary slot"
     );
     drop(kura);
 
@@ -2454,9 +2004,9 @@ fn read_only_certified_frontier_preflight_plans_reused_slot_without_mutation() {
     let (frontier_path, build_path) =
         Kura::latest_certified_lane_block_frontier_paths_for_entry(lane_entry, temp_dir.path());
     let before = [
-        fs::read(&data_path).expect("read ordinary data before preflight"),
-        fs::read(&index_path).expect("read ordinary index before preflight"),
-        fs::read(&frontier_path).expect("read frontier before preflight"),
+        read_test_file(&data_path, "read ordinary data before preflight"),
+        read_test_file(&index_path, "read ordinary index before preflight"),
+        read_test_file(&frontier_path, "read frontier before preflight"),
     ];
     assert!(!build_path.exists());
     let revision = reopened.committed_lane_status_revision();
@@ -2475,9 +2025,9 @@ fn read_only_certified_frontier_preflight_plans_reused_slot_without_mutation() {
     assert_eq!(
         before,
         [
-            fs::read(&data_path).expect("read ordinary data after preflight"),
-            fs::read(&index_path).expect("read ordinary index after preflight"),
-            fs::read(&frontier_path).expect("read frontier after preflight"),
+            read_test_file(&data_path, "read ordinary data after preflight"),
+            read_test_file(&index_path, "read ordinary index after preflight"),
+            read_test_file(&frontier_path, "read frontier after preflight"),
         ],
         "read-only planning must not repair or rewrite Kura bytes",
     );
@@ -2491,10 +2041,7 @@ fn read_only_certified_frontier_preflight_plans_reused_slot_without_mutation() {
 
 #[test]
 fn latest_certified_frontier_absence_never_bootstraps_from_ordinary_history() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
     let (session, signer_pops) =
         sample_committed_lane_block_session_for_kura(lane_id, lane_entry.dataspace_id, 1);
@@ -2527,10 +2074,7 @@ fn latest_certified_frontier_absence_never_bootstraps_from_ordinary_history() {
 #[test]
 fn latest_certified_frontier_corruption_and_post_validation_substitution_fail_closed() {
     let make_kura = || {
-        let temp_dir = TempDir::new().expect("create temp dir");
-        let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-        let lane_config = two_lane_runtime_config();
-        let lane_id = LaneId::from(1);
+        let (temp_dir, config, lane_config, lane_id) = two_lane_test_config();
         let lane_entry = lane_config.entry(lane_id).expect("lane entry").clone();
         let (session, signer_pops) =
             sample_committed_lane_block_session_for_kura(lane_id, lane_entry.dataspace_id, 1);
@@ -2545,9 +2089,9 @@ fn latest_certified_frontier_corruption_and_post_validation_substitution_fail_cl
         &corrupt_entry,
         corrupt_dir.path(),
     );
-    let mut noncanonical = fs::read(&corrupt_path).expect("read frontier");
+    let mut noncanonical = read_test_file(&corrupt_path, "read frontier");
     noncanonical.push(0);
-    fs::write(&corrupt_path, noncanonical).expect("write noncanonical frontier");
+    fs::write(&corrupt_path, &noncanonical).expect("write noncanonical frontier");
     assert_eq!(
         corrupt_kura.latest_certified_lane_block_frontier(corrupt_lane),
         None
@@ -2561,10 +2105,10 @@ fn latest_certified_frontier_corruption_and_post_validation_substitution_fail_cl
     );
     let hook_path = substitute_path.clone();
     set_latest_certified_frontier_post_validation_hook_for_tests(move || {
-        let mut bytes = fs::read(&hook_path).expect("read authenticated frontier");
+        let mut bytes = read_test_file(&hook_path, "read authenticated frontier");
         let last = bytes.last_mut().expect("frontier is nonempty");
         *last ^= 1;
-        fs::write(&hook_path, bytes).expect("substitute frontier after validation");
+        fs::write(&hook_path, &bytes).expect("substitute frontier after validation");
     });
     assert_eq!(
         substitute_kura.latest_certified_lane_block_frontier(substitute_lane),
@@ -2585,10 +2129,7 @@ fn latest_certified_frontier_rejects_hardlink_and_symlink_paths() {
     use std::os::unix::fs::symlink;
 
     for hardlink in [true, false] {
-        let temp_dir = TempDir::new().expect("create temp dir");
-        let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-        let lane_config = two_lane_runtime_config();
-        let lane_id = LaneId::from(1);
+        let (temp_dir, config, lane_config, lane_id) = two_lane_test_config();
         let lane_entry = lane_config.entry(lane_id).expect("lane entry");
         let (session, signer_pops) =
             sample_committed_lane_block_session_for_kura(lane_id, lane_entry.dataspace_id, 1);
@@ -2639,8 +2180,7 @@ fn certified_lane_block_encoding_enforces_source_envelope() {
 
 fn certified_lane_block_strict_retry_reissues_every_barrier() {
     for (label, failure) in strict_progress_sidecar_failure_modes() {
-        let temp_dir = TempDir::new().expect("create temp dir");
-        let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
+        let (temp_dir, config) = test_config("create temp dir", BLOCKS_IN_MEMORY);
         assert_eq!(
             config.fsync_mode,
             FsyncMode::Batched,
@@ -2649,12 +2189,8 @@ fn certified_lane_block_strict_retry_reissues_every_barrier() {
         let lane_config = two_lane_runtime_config();
         let lane_id = LaneId::from(1);
         let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-        let lane_block_height = 1;
-        let (session, signer_pops) = sample_committed_lane_block_session_for_kura(
-            lane_id,
-            lane_entry.dataspace_id,
-            lane_block_height,
-        );
+        let (session, signer_pops) =
+            sample_committed_lane_block_session_for_kura(lane_id, lane_entry.dataspace_id, 1_u64);
         let expected = CertifiedLaneBlockArtifact::new(session.clone(), signer_pops.clone());
 
         let (kura, _) = Kura::new(&config, &lane_config).expect("init Kura");
@@ -2674,7 +2210,7 @@ fn certified_lane_block_strict_retry_reissues_every_barrier() {
             "injected {label} barrier failure must reject certificate persistence"
         );
         let readable = Kura::read_indexed_sidecar_from_paths::<CertifiedLaneBlockArtifact, _>(
-            lane_block_height,
+            1_u64,
             &data_path,
             &index_path,
             norito::decode_from_bytes::<CertifiedLaneBlockArtifact>,
@@ -2682,15 +2218,13 @@ fn certified_lane_block_strict_retry_reissues_every_barrier() {
         )
         .expect("failed barrier leaves exact page-cache certificate bytes readable");
         assert_eq!(readable, expected);
-        let first_data_len = fs::metadata(&data_path)
-            .expect("certified lane data metadata")
-            .len();
+        let first_data_len = file_size(&data_path, "certified lane data metadata");
 
         drop(kura);
         let (kura, _) = Kura::new(&config, &lane_config).expect("reopen Kura after fault");
         failure.inject();
         assert_eq!(
-            kura.read_certified_lane_block_artifact(lane_id, lane_block_height),
+            kura.read_certified_lane_block_artifact(lane_id, 1_u64),
             None,
             "a reopened public reader must not expose a certificate while its {label} barrier fails"
         );
@@ -2702,9 +2236,7 @@ fn certified_lane_block_strict_retry_reissues_every_barrier() {
             "exact-existing certificate retry must reissue the {label} barrier"
         );
         assert_eq!(
-            fs::metadata(&data_path)
-                .expect("certified lane data metadata")
-                .len(),
+            file_size(&data_path, "certified lane data metadata"),
             first_data_len,
             "failed exact certificate retry must not append duplicate bytes"
         );
@@ -2712,14 +2244,12 @@ fn certified_lane_block_strict_retry_reissues_every_barrier() {
         kura.persist_committed_lane_block_session(&session, &signer_pops)
             .expect("certificate retry after barrier recovery");
         assert_eq!(
-            fs::metadata(&data_path)
-                .expect("certified lane data metadata")
-                .len(),
+            file_size(&data_path, "certified lane data metadata"),
             first_data_len,
             "successful exact certificate retry must not append duplicate bytes"
         );
         assert_eq!(
-            kura.read_certified_lane_block_artifact(lane_id, lane_block_height),
+            kura.read_certified_lane_block_artifact(lane_id, 1_u64),
             Some(expected),
             "certificate must become observable after every strict barrier succeeds"
         );
@@ -2728,10 +2258,7 @@ fn certified_lane_block_strict_retry_reissues_every_barrier() {
 
 #[test]
 fn certified_lane_block_rejects_foreign_active_dataspace() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
     let (active, active_pops) =
         sample_committed_lane_block_session_for_kura(lane_id, lane_entry.dataspace_id, 2);
@@ -2756,10 +2283,7 @@ fn certified_lane_block_rejects_foreign_active_dataspace() {
 
 #[test]
 fn certified_lane_block_artifacts_for_dataspace_replays_ordered_active_backlog() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
     let (first, first_pops) =
         sample_committed_lane_block_session_for_kura(lane_id, lane_entry.dataspace_id, 1);
@@ -2841,102 +2365,62 @@ fn certified_lane_block_artifacts_for_dataspace_replays_ordered_active_backlog()
     );
 }
 
-#[test]
-fn certified_lane_block_read_rejects_qc_body_mismatch() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+fn assert_certified_lane_block_read_rejects_tampering(
+    mutate: fn(&mut CertifiedLaneBlockArtifact),
+    rejection: &str,
+) {
+    let (temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let lane_block_height = 1;
-    let (session, signer_pops) = sample_committed_lane_block_session_for_kura(
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    );
+    let (session, signer_pops) =
+        sample_committed_lane_block_session_for_kura(lane_id, lane_entry.dataspace_id, 1_u64);
 
     let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
     kura.persist_committed_lane_block_session(&session, &signer_pops)
         .expect("persist certified lane block");
     let mut tampered = CertifiedLaneBlockArtifact::new(session, signer_pops);
-    tampered.commit_qc.body.descriptor_hash = Hash::new(b"tampered descriptor");
+    mutate(&mut tampered);
     let payload = tampered
         .encode_framed()
         .expect("encode tampered certified lane block");
     let (data_path, index_path) =
         Kura::certified_lane_block_paths_for_entry(lane_entry, temp_dir.path());
     assert!(
-        Kura::append_indexed_sidecar(
+        append_batched_first_write_sidecar(
             &data_path,
             &index_path,
-            lane_block_height,
+            1_u64,
             &payload,
             "certified lane block",
-            FsyncMode::Batched,
-            None,
-            SidecarIndexOrigin::FirstWrite,
         ),
         "tampered sidecar overwrite should be written for read rejection test"
     );
 
     assert!(
-        kura.read_certified_lane_block_artifact(lane_id, lane_block_height)
+        kura.read_certified_lane_block_artifact(lane_id, 1_u64)
             .is_none(),
-        "certified lane block reads must reject QC bodies that drift from the proposal"
+        "{rejection}"
+    );
+}
+
+#[test]
+fn certified_lane_block_read_rejects_qc_body_mismatch() {
+    assert_certified_lane_block_read_rejects_tampering(
+        |artifact| artifact.commit_qc.body.descriptor_hash = Hash::new(b"tampered descriptor"),
+        "certified lane block reads must reject QC bodies that drift from the proposal",
     );
 }
 
 #[test]
 fn certified_lane_block_read_rejects_qc_signature_mismatch() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
-    let lane_entry = lane_config.entry(lane_id).expect("lane entry");
-    let lane_block_height = 1;
-    let (session, signer_pops) = sample_committed_lane_block_session_for_kura(
-        lane_id,
-        lane_entry.dataspace_id,
-        lane_block_height,
-    );
-
-    let (kura, _) = test_kura_with_default_lane_markers(&config, &lane_config);
-    kura.persist_committed_lane_block_session(&session, &signer_pops)
-        .expect("persist certified lane block");
-    let mut tampered = CertifiedLaneBlockArtifact::new(session, signer_pops);
-    tampered.commit_qc.bls_aggregate_signature[0] ^= 0x01;
-    let payload = tampered
-        .encode_framed()
-        .expect("encode tampered certified lane block");
-    let (data_path, index_path) =
-        Kura::certified_lane_block_paths_for_entry(lane_entry, temp_dir.path());
-    assert!(
-        Kura::append_indexed_sidecar(
-            &data_path,
-            &index_path,
-            lane_block_height,
-            &payload,
-            "certified lane block",
-            FsyncMode::Batched,
-            None,
-            SidecarIndexOrigin::FirstWrite,
-        ),
-        "tampered sidecar overwrite should be written for read rejection test"
-    );
-
-    assert!(
-        kura.read_certified_lane_block_artifact(lane_id, lane_block_height)
-            .is_none(),
-        "certified lane block reads must reject invalid QC aggregate signatures"
+    assert_certified_lane_block_read_rejects_tampering(
+        |artifact| artifact.commit_qc.bls_aggregate_signature[0] ^= 0x01,
+        "certified lane block reads must reject invalid QC aggregate signatures",
     );
 }
 
 #[test]
 fn latest_lane_block_artifact_returns_highest_valid_height() {
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let lane_config = two_lane_runtime_config();
-    let lane_id = LaneId::from(1);
+    let (_temp_dir, config, lane_config, lane_id) = two_lane_test_config();
     let lane_entry = lane_config.entry(lane_id).expect("lane entry");
     let mut generator = DummyBlocks::new();
     let first = dummy_block_with_lane_payload_ownership_from_generator(

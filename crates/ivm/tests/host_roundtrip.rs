@@ -2,45 +2,16 @@
 
 use ivm::{
     CoreHost, EmbeddedContractInterfaceV1, EmbeddedEntrypointDescriptor, EmbeddedStateDescriptor,
-    EmbeddedStateType, IVM, Memory, PointerType, ProgramMetadata, encoding, instruction,
-    state_value, syscalls,
+    EmbeddedStateType, IVM, Memory, PointerType, ProgramMetadata, encoding, instruction, syscalls,
 };
 
-mod common;
-
-fn make_tlv(pty: PointerType, payload: &[u8]) -> Vec<u8> {
-    let payload = common::payload_for_type(pty, payload);
-    let mut v = Vec::with_capacity(7 + payload.len() + 32);
-    v.extend_from_slice(&(pty as u16).to_be_bytes());
-    v.push(1);
-    v.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    v.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = iroha_crypto::Hash::new(payload).into();
-    v.extend_from_slice(&h);
-    v
-}
+use crate::common;
+use common::{encode_bytes_state_value as bytes_state_value, make_pointer_tlv as make_tlv};
 
 fn state_path_tlv(path: &str) -> Vec<u8> {
     let path: iroha_data_model::state_path::StatePath = path.parse().expect("canonical state path");
     let payload = norito::to_bytes(&path).expect("encode state path");
     make_tlv(PointerType::NoritoBytes, &payload)
-}
-
-fn bytes_state_value(value: &[u8]) -> Vec<u8> {
-    let schema = state_value::StateValueSchemaV1 {
-        nodes: vec![state_value::StateValueNodeV1::Leaf(
-            state_value::StateValueKindV1::Bytes,
-        )],
-    };
-    let schema_payload = norito::to_bytes(&schema).expect("encode bytes state schema");
-    let record = state_value::StateValueRecordV1 {
-        schema_hash: state_value::state_value_schema_hash_v1(&schema_payload),
-        atoms: vec![state_value::StateValueAtomV1::Pointer(make_tlv(
-            PointerType::Blob,
-            value,
-        ))],
-    };
-    norito::to_bytes(&record).expect("encode bytes state value")
 }
 
 fn state_program(number: u32, write: bool) -> Vec<u8> {

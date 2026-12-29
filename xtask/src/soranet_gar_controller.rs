@@ -878,41 +878,7 @@ mod tests {
         let config_path = temp.path().join("gar_controller.json");
         let output_dir = temp.path().join("out");
         let operator = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D";
-        let config_json = format!(
-            r#"{{
-  "base_subject": "soranet.gar",
-  "operator": "{operator}",
-  "pops": [
-    {{"label": "soranet-pop-sjc", "nats_subject": "soranet.gar.sjc"}},
-    {{"label": "soranet-pop-ams"}}
-  ],
-  "policies": [
-    {{
-      "gar_name": "docs.sora",
-      "canonical_host": "docs.gw.sora.net",
-      "policy_version": "m1",
-      "policy": {{
-        "license_sets": [],
-        "moderation_directives": [],
-        "cdn_policy": {{
-          "ttl_override_secs": 300,
-          "purge_tags": ["rollout"],
-          "moderation_slugs": [],
-          "rate_ceiling_rps": 2000,
-          "allow_regions": ["NA", "EU"],
-          "deny_regions": [],
-          "legal_hold": false
-        }},
-        "metrics_policy": null,
-        "telemetry_labels": ["gar.docs"],
-        "rpt_digest": null
-      }},
-      "cache_version": "m1",
-      "evidence_uris": ["sora://gar/docs/log"]
-    }}
-  ]
-}}"#
-        );
+        let config_json = format!(concat!(include_str!("fixtures/v1/gar-01.json.in"), r#"}}"#));
         fs::write(&config_path, config_json)?;
 
         let summary = run_gar_controller(GarControllerOptions {
@@ -988,41 +954,7 @@ mod tests {
         let config_path = temp.path().join("gar_controller.json");
         let output_dir = temp.path().join("out");
         let operator = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D";
-        let config_json = format!(
-            r#"{{
-  "base_subject": "soranet.gar",
-  "operator": "{operator}",
-  "pops": [
-    {{"label": "soranet-pop-sjc"}}
-  ],
-  "policies": [
-    {{
-      "gar_name": "docs.sora",
-      "canonical_host": "docs.gw.sora.net",
-      "policy_version": "m1",
-      "policy": {{
-        "license_sets": [],
-        "moderation_directives": [],
-        "cdn_policy": {{
-          "ttl_override_secs": 60,
-          "purge_tags": [],
-          "moderation_slugs": [],
-          "rate_ceiling_rps": 1000,
-          "allow_regions": [],
-          "deny_regions": [],
-          "legal_hold": false
-        }},
-        "metrics_policy": null,
-        "telemetry_labels": [],
-        "rpt_digest": null
-      }},
-      "cache_version": "m1",
-      "evidence_uris": ["sora://gar/docs/log"],
-      "expires_at_unix": 100
-    }}
-  ]
-}}"#
-        );
+        let config_json = format!(concat!(include_str!("fixtures/v1/gar-02.json.in"), r#"}}"#));
         fs::write(&config_path, config_json)?;
 
         let _summary = run_gar_controller(GarControllerOptions {

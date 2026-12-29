@@ -1,3 +1,4 @@
+use crate::common::make_raw_pointer_tlv;
 use iroha_data_model::zk::{BackendTag, OpenVerifyEnvelope};
 use ivm::{
     IVMHost,
@@ -16,21 +17,10 @@ fn build_envelope_bytes() -> Vec<u8> {
     norito::to_bytes(&envelope).expect("encode canonical envelope")
 }
 
-fn make_tlv(payload: &[u8]) -> Vec<u8> {
-    let mut tlv = Vec::with_capacity(2 + 1 + 4 + payload.len() + 32);
-    tlv.extend_from_slice(&u16::to_be_bytes(ivm::PointerType::NoritoBytes as u16));
-    tlv.push(1u8);
-    tlv.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    tlv.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = iroha_crypto::Hash::new(payload).into();
-    tlv.extend_from_slice(&h);
-    tlv
-}
-
 #[test]
 fn max_k_configuration_does_not_admit_without_verifier_registry() {
     let payload = build_envelope_bytes();
-    let tlv = make_tlv(&payload);
+    let tlv = make_raw_pointer_tlv(ivm::PointerType::NoritoBytes, &payload);
     let mut vm = ivm::IVM::new(u64::MAX);
     let ptr = vm.alloc_input_tlv(&tlv).expect("alloc");
     vm.set_register(10, ptr);
@@ -53,7 +43,7 @@ fn max_k_configuration_does_not_admit_without_verifier_registry() {
 #[test]
 fn verify_gated_by_enabled_flag_returns_zero() {
     let payload = build_envelope_bytes();
-    let tlv = make_tlv(&payload);
+    let tlv = make_raw_pointer_tlv(ivm::PointerType::NoritoBytes, &payload);
     let mut vm = ivm::IVM::new(u64::MAX);
     let ptr = vm.alloc_input_tlv(&tlv).expect("alloc");
     vm.set_register(10, ptr);

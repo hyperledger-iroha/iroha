@@ -711,23 +711,21 @@ mod contract_address_tests {
         )
     }
 
+    fn derive_contract_address(
+        chain_discriminant: u16,
+        authority: &AccountId,
+        nonce: u64,
+    ) -> Result<ContractAddress, ContractAddressError> {
+        ContractAddress::derive(chain_discriminant, authority, nonce, DataSpaceId::UNIVERSAL)
+    }
+
     #[test]
     fn contract_address_derivation_is_deterministic() {
         let authority = checked_random_account_id();
-        let first = ContractAddress::derive(
-            CHAIN_DISCRIMINANT_MAINNET,
-            &authority,
-            7,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("derive contract address");
-        let second = ContractAddress::derive(
-            CHAIN_DISCRIMINANT_MAINNET,
-            &authority,
-            7,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("derive contract address");
+        let first = derive_contract_address(CHAIN_DISCRIMINANT_MAINNET, &authority, 7)
+            .expect("derive contract address");
+        let second = derive_contract_address(CHAIN_DISCRIMINANT_MAINNET, &authority, 7)
+            .expect("derive contract address");
         assert_eq!(first, second);
         assert_eq!(
             first.dataspace_id().expect("dataspace"),
@@ -739,27 +737,12 @@ mod contract_address_tests {
     #[test]
     fn contract_address_derivation_changes_with_nonce_and_network() {
         let authority = checked_random_account_id();
-        let mainnet = ContractAddress::derive(
-            CHAIN_DISCRIMINANT_MAINNET,
-            &authority,
-            0,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("mainnet address");
-        let next_nonce = ContractAddress::derive(
-            CHAIN_DISCRIMINANT_MAINNET,
-            &authority,
-            1,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("nonce+1 address");
-        let taira = ContractAddress::derive(
-            CHAIN_DISCRIMINANT_TAIRA,
-            &authority,
-            0,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("taira address");
+        let mainnet = derive_contract_address(CHAIN_DISCRIMINANT_MAINNET, &authority, 0)
+            .expect("mainnet address");
+        let next_nonce = derive_contract_address(CHAIN_DISCRIMINANT_MAINNET, &authority, 1)
+            .expect("nonce+1 address");
+        let taira = derive_contract_address(CHAIN_DISCRIMINANT_TAIRA, &authority, 0)
+            .expect("taira address");
 
         assert_ne!(mainnet, next_nonce);
         assert_ne!(mainnet, taira);
@@ -769,20 +752,10 @@ mod contract_address_tests {
     #[test]
     fn contract_address_subject_is_deterministic_and_unique_per_address() {
         let authority = checked_random_account_id();
-        let first = ContractAddress::derive(
-            CHAIN_DISCRIMINANT_MAINNET,
-            &authority,
-            0,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("first contract address");
-        let second = ContractAddress::derive(
-            CHAIN_DISCRIMINANT_MAINNET,
-            &authority,
-            1,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("second contract address");
+        let first = derive_contract_address(CHAIN_DISCRIMINANT_MAINNET, &authority, 0)
+            .expect("first contract address");
+        let second = derive_contract_address(CHAIN_DISCRIMINANT_MAINNET, &authority, 1)
+            .expect("second contract address");
 
         assert_eq!(first.subject_id(), first.subject_id());
         assert_ne!(first.subject_id(), second.subject_id());
@@ -896,13 +869,8 @@ mod contract_address_tests {
     #[test]
     fn contract_address_norito_wire_is_validated_string_literal() {
         let authority = checked_random_account_id();
-        let address = ContractAddress::derive(
-            CHAIN_DISCRIMINANT_MAINNET,
-            &authority,
-            12,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("derive contract address");
+        let address = derive_contract_address(CHAIN_DISCRIMINANT_MAINNET, &authority, 12)
+            .expect("derive contract address");
         let address_bytes = norito::codec::Encode::encode(&address);
         let string_bytes = norito::codec::Encode::encode(&address.as_ref().to_owned());
         assert_eq!(address_bytes, string_bytes);

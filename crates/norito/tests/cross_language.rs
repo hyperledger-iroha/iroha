@@ -85,20 +85,7 @@ fn decode_java_adaptive_rows_fixture() {
 #[cfg(feature = "schema-structural")]
 #[test]
 fn structural_schema_hash_matches_bindings() {
-    let json = r#"
-    {
-        "Sample": {
-            "Struct": [
-                {"name": "id", "type": "u64"},
-                {"name": "name", "type": "String"},
-                {"name": "flag", "type": "bool"}
-            ]
-        },
-        "String": "String",
-        "bool": "bool",
-        "u64": {"Int": "FixedWidth"}
-    }
-    "#;
+    let json = concat!(include_str!("fixtures/v1/schema-01.json"), r#"    "#);
     let expected = hex_to_bytes("3ae1591741f666462fb7665720ddde6c");
     let actual = norito::core::schema_hash_structural_from_json_str(json)
         .expect("parse structural descriptor");

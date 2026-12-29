@@ -6,9 +6,9 @@
   "generator_source_sha256_hex": "26bbdedeaed0b3cb7e28e6d70755db206fa12d6c23dd5cd3aae080886489c9e3",
   "artifact": {
     "path": "torii.json",
-    "bytes": 1712743,
-    "sha256_hex": "020eca2c68e7b15471b3180f252d39a65c8e49280f0b369cc401134b21a2647d",
-    "blake3_hex": "0cbb8ed1fbba43bb873801f7a4c217fb3b847c10543805f209f50600a54e3112",
+    "bytes": 1735333,
+    "sha256_hex": "899199c18cb497d31f91164e0e97ebfb5ed0c51ebdc9b87bf3c644aeb5e51b87",
+    "blake3_hex": "26edd2fa96910a15fcff82877db5bd7ac40df9a7ee6e06b3d159bbc69e3e3e2c",
     "signature": null
   }
 }

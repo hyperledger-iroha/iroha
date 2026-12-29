@@ -231,6 +231,13 @@ impl FLR {
     pub(crate) const NZERO: Self = Self(1u64 << 63);
     pub(crate) const ONE: Self = Self::from_i64(1);
 
+    /// Restore one exact IEEE-754 binary64 bit pattern from a trusted
+    /// compile-time table.
+    #[inline(always)]
+    pub(crate) const fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+
     // Convert a signed 64-bit integer to an FLR value.
     // Source value j must be in [-(2^63-1),+(2^63-1)] (i.e. -2^63 is
     // not allowed).
@@ -779,4 +786,19 @@ impl FLR {
         0x7FFFFFFFFFFF4800,
         0x8000000000000000,
     ];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FLR;
+
+    #[test]
+    fn trusted_bit_constructor_preserves_the_exact_encoding() {
+        for value in [FLR::ZERO, FLR::NZERO, FLR::ONE, FLR::scaled(-7, -13)] {
+            assert_eq!(
+                FLR::from_bits(u64::from_le_bytes(value.encode())).encode(),
+                value.encode()
+            );
+        }
+    }
 }

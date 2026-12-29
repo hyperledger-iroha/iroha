@@ -1909,6 +1909,23 @@ fn test_account_id(signatory: &str, domain: &str) -> AccountId {
     )
 }
 
+#[cfg(test)]
+fn test_caller_account_id() -> AccountId {
+    test_account_id(
+        "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
+        "wonderland",
+    )
+}
+
+#[cfg(test)]
+fn test_host() -> WsvHost {
+    WsvHost::new_with_subject(
+        MockWorldStateView::new(),
+        test_caller_account_id(),
+        HashMap::new(),
+    )
+}
+
 /// ZK event stream for tests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZkEvent {
@@ -1973,32 +1990,7 @@ pub struct WsvHost {
 }
 
 #[derive(Clone)]
-struct WsvHostSnapshot {
-    wsv: MockWorldStateView,
-    caller: AccountId,
-    account_map: HashMap<u64, AccountId>,
-    asset_map: HashMap<u64, AssetDefinitionId>,
-    account_aliases: BTreeMap<String, MockAccountAliasBinding>,
-    public_inputs: BTreeMap<Name, Vec<u8>>,
-    zk_verified_transfer: bool,
-    zk_verified_unshield: bool,
-    zk_verified_ballot: VecDeque<[u8; 32]>,
-    zk_verified_tally: Option<[u8; 32]>,
-    zk_cfg: crate::host::ZkHalo2Config,
-    axt_state: Option<axt::HostAxtState>,
-    axt_policy: Arc<dyn AxtPolicy>,
-    axt_policy_overridden: bool,
-    sm_enabled: bool,
-    allow_contract_runtime_asset_transfer_bypass: bool,
-    contract_runtime_invoker: Option<AccountId>,
-    contract_runtime_address: Option<ContractAddress>,
-    contract_runtime_entrypoint: Option<String>,
-    fastpq_batch_entries: Option<Vec<(AccountId, AccountId, AssetDefinitionId, Quantity)>>,
-    actual_access: crate::host::AccessLog,
-    state_overlay: HashMap<StatePath, Option<Vec<u8>>>,
-    tx_active: bool,
-    schema: std::sync::Arc<dyn SchemaRegistry + Send + Sync>,
-}
+struct WsvHostSnapshot(WsvHost);
 
 impl WsvHost {
     /// Quote response-producing WSV helpers from pointer headers and ABI
@@ -2209,62 +2201,16 @@ impl WsvHost {
     }
 
     fn checkpoint_state(&self) -> WsvHostSnapshot {
-        WsvHostSnapshot {
-            wsv: self.wsv.clone(),
-            caller: self.caller.clone(),
-            account_map: self.account_map.clone(),
-            asset_map: self.asset_map.clone(),
-            account_aliases: self.account_aliases.clone(),
-            public_inputs: self.public_inputs.clone(),
-            zk_verified_transfer: self.zk_verified_transfer,
-            zk_verified_unshield: self.zk_verified_unshield,
-            zk_verified_ballot: self.zk_verified_ballot.clone(),
-            zk_verified_tally: self.zk_verified_tally,
-            zk_cfg: self.zk_cfg,
-            axt_state: self.axt_state.clone(),
-            axt_policy: Arc::clone(&self.axt_policy),
-            axt_policy_overridden: self.axt_policy_overridden,
-            sm_enabled: self.sm_enabled,
-            allow_contract_runtime_asset_transfer_bypass: self
-                .allow_contract_runtime_asset_transfer_bypass,
-            contract_runtime_invoker: self.contract_runtime_invoker.clone(),
-            contract_runtime_address: self.contract_runtime_address.clone(),
-            contract_runtime_entrypoint: self.contract_runtime_entrypoint.clone(),
-            fastpq_batch_entries: self.fastpq_batch_entries.clone(),
-            actual_access: self.actual_access.clone(),
-            state_overlay: self.state_overlay.clone(),
-            tx_active: self.tx_active,
-            schema: self.schema.clone(),
-        }
+        WsvHostSnapshot(self.clone())
     }
 
     fn restore_state(&mut self, snapshot: &WsvHostSnapshot) {
-        self.wsv = snapshot.wsv.clone();
-        self.wsv.sc_flush().expect("restore durable state snapshot");
-        self.caller = snapshot.caller.clone();
-        self.account_map = snapshot.account_map.clone();
-        self.asset_map = snapshot.asset_map.clone();
-        self.account_aliases = snapshot.account_aliases.clone();
-        self.public_inputs = snapshot.public_inputs.clone();
-        self.zk_verified_transfer = snapshot.zk_verified_transfer;
-        self.zk_verified_unshield = snapshot.zk_verified_unshield;
-        self.zk_verified_ballot = snapshot.zk_verified_ballot.clone();
-        self.zk_verified_tally = snapshot.zk_verified_tally;
-        self.zk_cfg = snapshot.zk_cfg;
-        self.axt_state = snapshot.axt_state.clone();
-        self.axt_policy = Arc::clone(&snapshot.axt_policy);
-        self.axt_policy_overridden = snapshot.axt_policy_overridden;
-        self.sm_enabled = snapshot.sm_enabled;
-        self.allow_contract_runtime_asset_transfer_bypass =
-            snapshot.allow_contract_runtime_asset_transfer_bypass;
-        self.contract_runtime_invoker = snapshot.contract_runtime_invoker.clone();
-        self.contract_runtime_address = snapshot.contract_runtime_address.clone();
-        self.contract_runtime_entrypoint = snapshot.contract_runtime_entrypoint.clone();
-        self.fastpq_batch_entries = snapshot.fastpq_batch_entries.clone();
-        self.actual_access = snapshot.actual_access.clone();
-        self.state_overlay = snapshot.state_overlay.clone();
-        self.tx_active = snapshot.tx_active;
-        self.schema = snapshot.schema.clone();
+        let restored = snapshot.0.clone();
+        restored
+            .wsv
+            .sc_flush()
+            .expect("restore durable state snapshot");
+        *self = restored;
         self.refresh_axt_policy();
     }
 
@@ -3304,6 +3250,34 @@ impl WsvHost {
         Self::alloc_tlv_payload(vm, PointerType::NoritoBytes, payload)
     }
 
+    fn ensure_type_allowed(vm: &IVM, pointer_type: PointerType) -> Result<(), VMError> {
+        if pointer_abi::is_type_allowed_for_policy(vm.syscall_policy(), pointer_type) {
+            Ok(())
+        } else {
+            Err(VMError::AbiTypeNotAllowed {
+                abi: vm.abi_version(),
+                type_id: pointer_type as u16,
+            })
+        }
+    }
+
+    fn decode_optional_quantity_reg(vm: &IVM, reg: usize) -> Result<Option<Quantity>, VMError> {
+        let layout = crate::sum::SumLayoutV1::option(1).map_err(|_| VMError::DecodeError)?;
+        let (is_some, words) = crate::sum::read_words(vm, vm.register(reg), layout)?;
+        if !is_some {
+            return Ok(None);
+        }
+        let pointer = words.first().copied().ok_or(VMError::DecodeError)?;
+        let tlv = vm.validate_tlv(pointer)?;
+        if tlv.type_id != PointerType::Quantity {
+            return Err(VMError::NoritoInvalid);
+        }
+        QuantityValueV1::decode_frame(tlv.payload)
+            .map(QuantityValueV1::into_quantity)
+            .map(Some)
+            .map_err(|_| VMError::DecodeError)
+    }
+
     fn decode_name_payload(&self, payload: &[u8]) -> Result<Name, VMError> {
         decode_canonical_norito(payload).map_err(|_| VMError::DecodeError)
     }
@@ -3668,13 +3642,7 @@ impl IVMHost for WsvHost {
                     return Err(VMError::NoritoInvalid);
                 }
                 // Enforce pointer-ABI policy for the value type
-                let policy = vm.syscall_policy();
-                if !pointer_abi::is_type_allowed_for_policy(policy, p_val.type_id) {
-                    return Err(VMError::AbiTypeNotAllowed {
-                        abi: vm.abi_version(),
-                        type_id: p_val.type_id as u16,
-                    });
-                }
+                Self::ensure_type_allowed(vm, p_val.type_id)?;
                 let (path, path_len) = self.decode_state_path_reg(vm, 10)?;
                 crate::host::validate_declared_state_path(vm, &path)?;
                 crate::host::validate_state_value_payload_len(p_val.payload.len())?;
@@ -3780,24 +3748,13 @@ impl IVMHost for WsvHost {
                 if tlv.type_id != PointerType::Name {
                     return Err(VMError::NoritoInvalid);
                 }
-                let policy = vm.syscall_policy();
-                if !pointer_abi::is_type_allowed_for_policy(policy, tlv.type_id) {
-                    return Err(VMError::AbiTypeNotAllowed {
-                        abi: vm.abi_version(),
-                        type_id: tlv.type_id as u16,
-                    });
-                }
+                Self::ensure_type_allowed(vm, tlv.type_id)?;
                 let name: Name = decode_canonical_norito(tlv.payload)?;
                 let Some(bytes) = self.public_inputs.get(&name) else {
                     return Err(VMError::PermissionDenied);
                 };
                 let tlv = pointer_abi::validate_tlv_bytes(bytes)?;
-                if !pointer_abi::is_type_allowed_for_policy(policy, tlv.type_id) {
-                    return Err(VMError::AbiTypeNotAllowed {
-                        abi: vm.abi_version(),
-                        type_id: tlv.type_id as u16,
-                    });
-                }
+                Self::ensure_type_allowed(vm, tlv.type_id)?;
                 let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                 let gas = PUBLIC_INPUT_GAS_BASE
                     .saturating_add(PUBLIC_INPUT_GAS_PER_BYTE.saturating_mul(len));
@@ -3817,13 +3774,7 @@ impl IVMHost for WsvHost {
                 if tlv.type_id != PointerType::NoritoBytes {
                     return Err(VMError::NoritoInvalid);
                 }
-                let policy = vm.syscall_policy();
-                if !pointer_abi::is_type_allowed_for_policy(policy, tlv.type_id) {
-                    return Err(VMError::AbiTypeNotAllowed {
-                        abi: vm.abi_version(),
-                        type_id: tlv.type_id as u16,
-                    });
-                }
+                Self::ensure_type_allowed(vm, tlv.type_id)?;
                 let input_len = tlv.payload.len();
                 let val: i64 =
                     decode_canonical_norito(tlv.payload).map_err(|_| VMError::DecodeError)?;
@@ -3840,14 +3791,7 @@ impl IVMHost for WsvHost {
                 // r10 = value (i64) -> r10 = &NoritoBytes (Norito-framed i64)
                 let val = vm.register(10) as i64;
                 let body = crate::host::canonical_norito_bytes(&val)?;
-                let mut out = Vec::with_capacity(7 + body.len() + 32);
-                out.extend_from_slice(&(PointerType::NoritoBytes as u16).to_be_bytes());
-                out.push(1);
-                out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-                out.extend_from_slice(&body);
-                let h: [u8; 32] = iroha_crypto::Hash::new(&body).into();
-                out.extend_from_slice(&h);
-                let p = vm.alloc_host_tlv(&out)?;
+                let p = Self::alloc_norito_bytes_tlv(vm, &body)?;
                 vm.set_register(10, p);
                 Ok(Self::numeric_payload_gas(0, body.len()))
             }
@@ -3856,25 +3800,12 @@ impl IVMHost for WsvHost {
                 if tlv.type_id != PointerType::Json {
                     return Err(VMError::NoritoInvalid);
                 }
-                let policy = vm.syscall_policy();
-                if !pointer_abi::is_type_allowed_for_policy(policy, tlv.type_id) {
-                    return Err(VMError::AbiTypeNotAllowed {
-                        abi: vm.abi_version(),
-                        type_id: tlv.type_id as u16,
-                    });
-                }
+                Self::ensure_type_allowed(vm, tlv.type_id)?;
                 let input_len = tlv.payload.len();
                 let json: iroha_primitives::json::Json =
                     decode_canonical_norito(tlv.payload).map_err(|_| VMError::DecodeError)?;
                 let body = encode_canonical_norito(&json)?;
-                let mut out = Vec::with_capacity(7 + body.len() + 32);
-                out.extend_from_slice(&(PointerType::NoritoBytes as u16).to_be_bytes());
-                out.push(1);
-                out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-                out.extend_from_slice(&body);
-                let h: [u8; 32] = iroha_crypto::Hash::new(&body).into();
-                out.extend_from_slice(&h);
-                let p = vm.alloc_host_tlv(&out)?;
+                let p = Self::alloc_norito_bytes_tlv(vm, &body)?;
                 vm.set_register(10, p);
                 Ok(Self::json_gas(input_len, body.len()))
             }
@@ -3892,28 +3823,14 @@ impl IVMHost for WsvHost {
                 let json: iroha_primitives::json::Json =
                     decode_canonical_norito(tlv.payload).map_err(|_| VMError::DecodeError)?;
                 let body = encode_canonical_norito(&json)?;
-                let mut out = Vec::with_capacity(7 + body.len() + 32);
-                out.extend_from_slice(&(PointerType::Json as u16).to_be_bytes());
-                out.push(1);
-                out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-                out.extend_from_slice(&body);
-                let h: [u8; 32] = iroha_crypto::Hash::new(&body).into();
-                out.extend_from_slice(&h);
-                let p = vm.alloc_host_tlv(&out)?;
+                let p = Self::alloc_tlv_payload(vm, PointerType::Json, &body)?;
                 vm.set_register(10, p);
                 Ok(Self::json_gas(input_len, body.len()))
             }
             crate::syscalls::SYSCALL_JSON_OBJECT => {
                 let out_json = Json::from(njson::Value::Object(njson::Map::new()));
                 let body = encode_canonical_norito(&out_json)?;
-                let mut out = Vec::with_capacity(7 + body.len() + 32);
-                out.extend_from_slice(&(PointerType::Json as u16).to_be_bytes());
-                out.push(1);
-                out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-                out.extend_from_slice(&body);
-                let h: [u8; 32] = CryptoHash::new(&body).into();
-                out.extend_from_slice(&h);
-                let p = vm.alloc_host_tlv(&out)?;
+                let p = Self::alloc_tlv_payload(vm, PointerType::Json, &body)?;
                 vm.set_register(10, p);
                 Ok(Self::json_gas(0, body.len()))
             }
@@ -3926,19 +3843,8 @@ impl IVMHost for WsvHost {
                 if json_tlv.type_id != PointerType::Json || key_tlv.type_id != PointerType::Name {
                     return Err(VMError::NoritoInvalid);
                 }
-                let policy = vm.syscall_policy();
-                if !pointer_abi::is_type_allowed_for_policy(policy, json_tlv.type_id) {
-                    return Err(VMError::AbiTypeNotAllowed {
-                        abi: vm.abi_version(),
-                        type_id: json_tlv.type_id as u16,
-                    });
-                }
-                if !pointer_abi::is_type_allowed_for_policy(policy, key_tlv.type_id) {
-                    return Err(VMError::AbiTypeNotAllowed {
-                        abi: vm.abi_version(),
-                        type_id: key_tlv.type_id as u16,
-                    });
-                }
+                Self::ensure_type_allowed(vm, json_tlv.type_id)?;
+                Self::ensure_type_allowed(vm, key_tlv.type_id)?;
 
                 let json: Json =
                     decode_canonical_norito(json_tlv.payload).map_err(|_| VMError::DecodeError)?;
@@ -3963,12 +3869,7 @@ impl IVMHost for WsvHost {
                         if value_tlv.type_id != PointerType::AccountId {
                             return Err(VMError::NoritoInvalid);
                         }
-                        if !pointer_abi::is_type_allowed_for_policy(policy, value_tlv.type_id) {
-                            return Err(VMError::AbiTypeNotAllowed {
-                                abi: vm.abi_version(),
-                                type_id: value_tlv.type_id as u16,
-                            });
-                        }
+                        Self::ensure_type_allowed(vm, value_tlv.type_id)?;
                         input_len = input_len.saturating_add(value_tlv.payload.len());
                         let account: AccountId = decode_canonical_norito(value_tlv.payload)
                             .map_err(|_| VMError::DecodeError)?;
@@ -3980,14 +3881,7 @@ impl IVMHost for WsvHost {
                 obj.insert(key_name.to_string(), field);
                 let out_json = Json::from(njson::Value::Object(obj));
                 let body = encode_canonical_norito(&out_json)?;
-                let mut out = Vec::with_capacity(7 + body.len() + 32);
-                out.extend_from_slice(&(PointerType::Json as u16).to_be_bytes());
-                out.push(1);
-                out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-                out.extend_from_slice(&body);
-                let h: [u8; 32] = CryptoHash::new(&body).into();
-                out.extend_from_slice(&h);
-                let p = vm.alloc_host_tlv(&out)?;
+                let p = Self::alloc_tlv_payload(vm, PointerType::Json, &body)?;
                 vm.set_register(10, p);
                 Ok(Self::json_gas(input_len, body.len()))
             }
@@ -3998,13 +3892,7 @@ impl IVMHost for WsvHost {
                     return Ok(Self::tlv_len_gas(0));
                 }
                 let tlv = vm.validate_tlv(addr)?;
-                let policy = vm.syscall_policy();
-                if !pointer_abi::is_type_allowed_for_policy(policy, tlv.type_id) {
-                    return Err(VMError::AbiTypeNotAllowed {
-                        abi: vm.abi_version(),
-                        type_id: tlv.type_id as u16,
-                    });
-                }
+                Self::ensure_type_allowed(vm, tlv.type_id)?;
                 let payload_len = tlv.payload.len();
                 vm.set_register(10, payload_len as u64);
                 Ok(Self::tlv_len_gas(payload_len))
@@ -4023,25 +3911,12 @@ impl IVMHost for WsvHost {
                 if tlv.type_id != PointerType::NoritoBytes {
                     return Err(VMError::NoritoInvalid);
                 }
-                let policy = vm.syscall_policy();
-                if !pointer_abi::is_type_allowed_for_policy(policy, tlv.type_id) {
-                    return Err(VMError::AbiTypeNotAllowed {
-                        abi: vm.abi_version(),
-                        type_id: tlv.type_id as u16,
-                    });
-                }
+                Self::ensure_type_allowed(vm, tlv.type_id)?;
                 let input_len = tlv.payload.len();
                 let nm: iroha_data_model::name::Name =
                     decode_canonical_norito(tlv.payload).map_err(|_| VMError::DecodeError)?;
                 let body = encode_canonical_norito(&nm)?;
-                let mut out = Vec::with_capacity(7 + body.len() + 32);
-                out.extend_from_slice(&(PointerType::Name as u16).to_be_bytes());
-                out.push(1);
-                out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-                out.extend_from_slice(&body);
-                let h: [u8; 32] = iroha_crypto::Hash::new(&body).into();
-                out.extend_from_slice(&h);
-                let p = vm.alloc_host_tlv(&out)?;
+                let p = Self::alloc_tlv_payload(vm, PointerType::Name, &body)?;
                 vm.set_register(10, p);
                 Ok(Self::name_decode_gas(input_len, body.len()))
             }
@@ -4051,13 +3926,7 @@ impl IVMHost for WsvHost {
                     return Err(VMError::NoritoInvalid);
                 }
                 let tlv = vm.validate_tlv(ptr)?;
-                let policy = vm.syscall_policy();
-                if !pointer_abi::is_type_allowed_for_policy(policy, tlv.type_id) {
-                    return Err(VMError::AbiTypeNotAllowed {
-                        abi: vm.abi_version(),
-                        type_id: tlv.type_id as u16,
-                    });
-                }
+                Self::ensure_type_allowed(vm, tlv.type_id)?;
                 let mut body = Vec::with_capacity(2 + 1 + 4 + tlv.payload.len() + 32);
                 body.extend_from_slice(&(tlv.type_id_raw().to_be_bytes()));
                 body.push(tlv.version);
@@ -4065,14 +3934,7 @@ impl IVMHost for WsvHost {
                 body.extend_from_slice(tlv.payload);
                 let inner_hash: [u8; 32] = iroha_crypto::Hash::new(tlv.payload).into();
                 body.extend_from_slice(&inner_hash);
-                let mut out = Vec::with_capacity(7 + body.len() + 32);
-                out.extend_from_slice(&(PointerType::NoritoBytes as u16).to_be_bytes());
-                out.push(1);
-                out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-                out.extend_from_slice(&body);
-                let outer_hash: [u8; 32] = iroha_crypto::Hash::new(&body).into();
-                out.extend_from_slice(&outer_hash);
-                let p = vm.alloc_host_tlv(&out)?;
+                let p = Self::alloc_norito_bytes_tlv(vm, &body)?;
                 vm.set_register(10, p);
                 Ok(Self::pointer_gas(body.len()))
             }
@@ -4087,7 +3949,6 @@ impl IVMHost for WsvHost {
                     return Err(VMError::NoritoInvalid);
                 }
                 let encoded_len = tlv.payload.len();
-                let policy = vm.syscall_policy();
                 let expected =
                     u16::try_from(vm.register(11)).map_err(|_| VMError::NoritoInvalid)?;
                 let inner = pointer_abi::validate_tlv_bytes(tlv.payload)
@@ -4095,12 +3956,7 @@ impl IVMHost for WsvHost {
                 if expected != 0 && expected != inner.type_id as u16 {
                     return Err(VMError::NoritoInvalid);
                 }
-                if !pointer_abi::is_type_allowed_for_policy(policy, inner.type_id) {
-                    return Err(VMError::AbiTypeNotAllowed {
-                        abi: vm.abi_version(),
-                        type_id: inner.type_id as u16,
-                    });
-                }
+                Self::ensure_type_allowed(vm, inner.type_id)?;
                 let mut out = Vec::with_capacity(7 + inner.payload.len() + 32);
                 out.extend_from_slice(&(inner.type_id as u16).to_be_bytes());
                 out.push(inner.version);
@@ -4387,14 +4243,7 @@ impl IVMHost for WsvHost {
                 let body = encode_canonical_norito(&resp)?;
                 let gas = Self::state_query_gas(input_len.saturating_add(body.len()));
                 preflight_reserved_syscall_gas(vm, gas)?;
-                let mut out = Vec::with_capacity(7 + body.len() + 32);
-                out.extend_from_slice(&(PointerType::NoritoBytes as u16).to_be_bytes());
-                out.push(1);
-                out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-                out.extend_from_slice(&body);
-                let h: [u8; 32] = iroha_crypto::Hash::new(&body).into();
-                out.extend_from_slice(&h);
-                let p = vm.alloc_host_tlv(&out)?;
+                let p = Self::alloc_norito_bytes_tlv(vm, &body)?;
                 vm.set_register(10, p);
                 Ok(gas)
             }
@@ -4418,14 +4267,7 @@ impl IVMHost for WsvHost {
                 let body = encode_canonical_norito(&resp)?;
                 let gas = Self::state_query_gas(input_len.saturating_add(body.len()));
                 preflight_reserved_syscall_gas(vm, gas)?;
-                let mut out = Vec::with_capacity(7 + body.len() + 32);
-                out.extend_from_slice(&(PointerType::NoritoBytes as u16).to_be_bytes());
-                out.push(1);
-                out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-                out.extend_from_slice(&body);
-                let h: [u8; 32] = iroha_crypto::Hash::new(&body).into();
-                out.extend_from_slice(&h);
-                let p = vm.alloc_host_tlv(&out)?;
+                let p = Self::alloc_norito_bytes_tlv(vm, &body)?;
                 vm.set_register(10, p);
                 Ok(gas)
             }
@@ -4721,23 +4563,7 @@ impl IVMHost for WsvHost {
             syscalls::SYSCALL_SET_ASSET_HOLDING_LIMIT => {
                 let account = self.decode_canonical_account_reg(vm, 10)?;
                 let asset_definition = self.decode_asset_reg(vm, 11)?;
-                let layout =
-                    crate::sum::SumLayoutV1::option(1).map_err(|_| VMError::DecodeError)?;
-                let (is_some, words) = crate::sum::read_words(vm, vm.register(12), layout)?;
-                let limit = if is_some {
-                    let pointer = words.first().copied().ok_or(VMError::DecodeError)?;
-                    let tlv = vm.validate_tlv(pointer)?;
-                    if tlv.type_id != PointerType::Quantity {
-                        return Err(VMError::NoritoInvalid);
-                    }
-                    Some(
-                        QuantityValueV1::decode_frame(tlv.payload)
-                            .map(QuantityValueV1::into_quantity)
-                            .map_err(|_| VMError::DecodeError)?,
-                    )
-                } else {
-                    None
-                };
+                let limit = Self::decode_optional_quantity_reg(vm, 12)?;
                 let permission = PermissionToken::SetAssetHoldingLimit {
                     account: account.clone(),
                     asset_definition: asset_definition.clone(),
@@ -4760,23 +4586,7 @@ impl IVMHost for WsvHost {
             syscalls::SYSCALL_SET_ASSET_TRANSFER_DAILY_LIMIT => {
                 let account = self.decode_canonical_account_reg(vm, 10)?;
                 let asset_definition = self.decode_asset_reg(vm, 11)?;
-                let layout =
-                    crate::sum::SumLayoutV1::option(1).map_err(|_| VMError::DecodeError)?;
-                let (is_some, words) = crate::sum::read_words(vm, vm.register(12), layout)?;
-                let cap = if is_some {
-                    let pointer = words.first().copied().ok_or(VMError::DecodeError)?;
-                    let tlv = vm.validate_tlv(pointer)?;
-                    if tlv.type_id != PointerType::Quantity {
-                        return Err(VMError::NoritoInvalid);
-                    }
-                    Some(
-                        QuantityValueV1::decode_frame(tlv.payload)
-                            .map(QuantityValueV1::into_quantity)
-                            .map_err(|_| VMError::DecodeError)?,
-                    )
-                } else {
-                    None
-                };
+                let cap = Self::decode_optional_quantity_reg(vm, 12)?;
                 let (account_domain, _dataspace_name, account_dataspace) =
                     self.account_transfer_control_scope(&account)?;
                 let permission = PermissionToken::SetAssetTransferDailyLimit {
@@ -4827,13 +4637,7 @@ impl IVMHost for WsvHost {
                 }
                 let resolved = crate::core_host::CoreHost::resolve_code_tlv_addr(vm, pointer);
                 let tlv = vm.validate_tlv(resolved)?;
-                let policy = vm.syscall_policy();
-                if !pointer_abi::is_type_allowed_for_policy(policy, tlv.type_id) {
-                    return Err(VMError::AbiTypeNotAllowed {
-                        abi: vm.abi_version(),
-                        type_id: tlv.type_id as u16,
-                    });
-                }
+                Self::ensure_type_allowed(vm, tlv.type_id)?;
                 if !matches!(
                     tlv.type_id,
                     PointerType::Blob | PointerType::NoritoBytes | PointerType::Json
@@ -5392,8 +5196,7 @@ mod tests_peer_json {
 mod tests_axt_policy_snapshot {
     use super::*;
 
-    #[test]
-    fn axt_policy_snapshot_model_roundtrips() {
+    fn axt_policy_fixture() -> (MockWorldStateView, DataSpaceId) {
         let mut wsv = MockWorldStateView::new();
         let dsid = DataSpaceId::new(7);
         wsv.set_axt_policy(
@@ -5406,6 +5209,12 @@ mod tests_axt_policy_snapshot {
                 current_slot: 42,
             },
         );
+        (wsv, dsid)
+    }
+
+    #[test]
+    fn axt_policy_snapshot_model_roundtrips() {
+        let (wsv, dsid) = axt_policy_fixture();
 
         let snapshot = wsv.axt_policy_snapshot_model();
         assert_eq!(snapshot.entries.len(), 1);
@@ -5431,18 +5240,7 @@ mod tests_axt_policy_snapshot {
 
     #[test]
     fn noncanonical_axt_policy_snapshot_is_rejected_without_mutation() {
-        let mut wsv = MockWorldStateView::new();
-        let dsid = DataSpaceId::new(7);
-        wsv.set_axt_policy(
-            dsid,
-            DataspaceAxtPolicy {
-                manifest_root: [0x11; 32],
-                target_lane: LaneId::new(3),
-                min_handle_era: 5,
-                min_sub_nonce: 9,
-                current_slot: 42,
-            },
-        );
+        let (mut wsv, _dsid) = axt_policy_fixture();
         let before = wsv.axt_policy_snapshot_model();
         let mut invalid = before.clone();
         invalid.version ^= 1;
@@ -6121,20 +5919,13 @@ mod tests_zk_asset_bindings;
 
 #[cfg(test)]
 mod tests_nft_decode {
-    use std::collections::HashMap;
-
     use super::*;
 
     #[test]
     fn decode_nft_payload_accepts_norito_encoded_bytes() {
         let nft_id: NftId = "n0$wonderland.universal".parse().unwrap();
         let payload = norito::to_bytes(&nft_id).expect("encode nft id");
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let host =
-            WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new());
+        let host = test_host();
 
         let decoded = host.decode_nft_payload(&payload).expect("decode ok");
         assert_eq!(decoded, nft_id);
@@ -6199,6 +5990,52 @@ mod tests_null_decode {
         out
     }
 
+    fn alloc_test_input(vm: &mut IVM, pointer_type: PointerType, payload: &[u8]) -> u64 {
+        vm.alloc_input_tlv(&make_tlv(pointer_type, payload))
+            .expect("allocate test input TLV")
+    }
+
+    fn test_vm(gas_limit: u64) -> IVM {
+        let mut vm = IVM::new(gas_limit);
+        vm.set_host(test_host());
+        vm
+    }
+
+    fn account_balance_vm() -> (AccountId, AssetDefinitionId, IVM) {
+        let caller = test_caller_account_id();
+        let asset = AssetDefinitionId::new(
+            DomainId::try_new("wonderland", "universal").expect("domain id"),
+            "rose".parse().expect("asset name"),
+        );
+        let wsv = MockWorldStateView::with_balances(&[(
+            (caller.clone(), asset.clone()),
+            Quantity::from(41_u64),
+        )]);
+        let host = WsvHost::new_with_subject(wsv, caller.clone(), HashMap::new());
+        let mut vm = IVM::new(u64::MAX);
+        vm.set_host(host);
+        (caller, asset, vm)
+    }
+
+    fn add_signatory_vm(account_payload: &[u8]) -> IVM {
+        let caller = test_caller_account_id();
+        let mut wsv = MockWorldStateView::new();
+        wsv.add_account_unchecked(caller.clone());
+        let host = WsvHost::new_with_subject(wsv, caller, HashMap::new());
+        let mut vm = IVM::new(u64::MAX);
+        vm.set_host(host);
+        let account_ptr = alloc_test_input(&mut vm, PointerType::AccountId, account_payload);
+        let signatory = Json::from_str_norito(
+            "\"ed012059C8A4DA1EBB5380F74ABA51F502714652FDCCE9611FAFB9904E4A3C4D382774\"",
+        )
+        .expect("json signatory");
+        let signatory_bytes = norito::to_bytes(&signatory).expect("encode signatory json");
+        let signatory_ptr = alloc_test_input(&mut vm, PointerType::Json, &signatory_bytes);
+        vm.set_register(10, account_ptr);
+        vm.set_register(11, signatory_ptr);
+        vm
+    }
+
     fn call_syscall(vm: &mut IVM, number: u32) -> Result<u64, VMError> {
         unsafe {
             let host_ptr = vm
@@ -6231,16 +6068,49 @@ mod tests_null_decode {
         Ok(actual)
     }
 
+    fn assert_norito_invalid(vm: &mut IVM, number: u32, frame: (PointerType, &[u8])) {
+        let pointer = alloc_test_input(vm, frame.0, frame.1);
+        vm.set_register(10, pointer);
+        assert_eq!(call_syscall(vm, number), Err(VMError::NoritoInvalid));
+    }
+
+    fn installed_wsv_host(vm: &mut IVM) -> &WsvHost {
+        vm.host_mut_any()
+            .expect("host")
+            .downcast_ref::<WsvHost>()
+            .expect("WsvHost")
+    }
+
+    fn run_admin_syscalls(
+        host: &mut WsvHost,
+        vm: &mut IVM,
+        caller: &AccountId,
+        role_permissions: &str,
+    ) -> (Result<u64, VMError>, Result<u64, VMError>) {
+        let role: Name = "operator".parse().expect("role name");
+        let role_payload = norito::to_bytes(&role).expect("encode role name");
+        let permissions = Json::from_str_norito(role_permissions).expect("role permissions json");
+        let permissions_payload = norito::to_bytes(&permissions).expect("encode permissions json");
+        let role_ptr = alloc_test_input(vm, PointerType::Name, &role_payload);
+        let permissions_ptr = alloc_test_input(vm, PointerType::Json, &permissions_payload);
+        vm.set_register(10, role_ptr);
+        vm.set_register(11, permissions_ptr);
+        let create = host.syscall(syscalls::SYSCALL_CREATE_ROLE, vm);
+
+        let account_payload = norito::to_bytes(caller).expect("encode account id");
+        let permission: Name = "BenefitSpend".parse().expect("permission name");
+        let permission_payload = norito::to_bytes(&permission).expect("encode permission name");
+        let account_ptr = alloc_test_input(vm, PointerType::AccountId, &account_payload);
+        let permission_ptr = alloc_test_input(vm, PointerType::Name, &permission_payload);
+        vm.set_register(10, account_ptr);
+        vm.set_register(11, permission_ptr);
+        let grant = host.syscall(syscalls::SYSCALL_GRANT_PERMISSION, vm);
+        (create, grant)
+    }
+
     #[test]
     fn decode_syscalls_accept_null_pointers() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let host =
-            WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new());
-        let mut vm = IVM::new(u64::MAX);
-        vm.set_host(host);
+        let mut vm = test_vm(u64::MAX);
 
         let cases = [
             syscalls::SYSCALL_DECODE_INT,
@@ -6260,12 +6130,7 @@ mod tests_null_decode {
 
     #[test]
     fn current_time_syscall_returns_host_time() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let mut host =
-            WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new());
+        let mut host = test_host();
         host.set_current_time_ms(1_717_171_717_000);
         let mut vm = IVM::new(u64::MAX);
 
@@ -6281,16 +6146,10 @@ mod tests_null_decode {
 
     #[test]
     fn debug_log_syscall_accepts_current_kotodama_payloads_and_charges_bytes() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let mut host = WsvHost::new_with_subject(MockWorldStateView::new(), caller, HashMap::new());
+        let mut host = test_host();
         let mut vm = IVM::new(u64::MAX);
         let payload = b"first-release-contract-event";
-        let pointer = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Blob, payload))
-            .expect("allocate debug log payload");
+        let pointer = alloc_test_input(&mut vm, PointerType::Blob, payload);
         vm.set_register(10, pointer);
 
         let quote = host
@@ -6306,11 +6165,7 @@ mod tests_null_decode {
 
     #[test]
     fn authority_response_quote_covers_actual_and_fits_default_budget() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let mut host = WsvHost::new_with_subject(MockWorldStateView::new(), caller, HashMap::new());
+        let mut host = test_host();
         let mut vm = IVM::new(1_000_000);
 
         let quote = host
@@ -6326,60 +6181,15 @@ mod tests_null_decode {
 
     #[test]
     fn add_signatory_syscall_accepts_account_id_payloads() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let mut wsv = MockWorldStateView::new();
-        wsv.add_account_unchecked(caller.clone());
-        let host = WsvHost::new_with_subject(wsv, caller.clone(), HashMap::new());
-        let mut vm = IVM::new(u64::MAX);
-        vm.set_host(host);
-
+        let caller = test_caller_account_id();
         let opaque_payload = norito::to_bytes(&caller).expect("encode account id");
-        let account_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::AccountId, &opaque_payload))
-            .expect("alloc account tlv");
-        let signatory = Json::from_str_norito(
-            "\"ed012059C8A4DA1EBB5380F74ABA51F502714652FDCCE9611FAFB9904E4A3C4D382774\"",
-        )
-        .expect("json signatory");
-        let signatory_bytes = norito::to_bytes(&signatory).expect("encode signatory json");
-        let signatory_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Json, &signatory_bytes))
-            .expect("alloc signatory tlv");
-
-        vm.set_register(10, account_ptr);
-        vm.set_register(11, signatory_ptr);
+        let mut vm = add_signatory_vm(&opaque_payload);
         call_syscall(&mut vm, syscalls::SYSCALL_ADD_SIGNATORY).expect("account payload accepted");
     }
 
     #[test]
     fn add_signatory_syscall_rejects_malformed_account_payloads() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let mut wsv = MockWorldStateView::new();
-        wsv.add_account_unchecked(caller.clone());
-        let host = WsvHost::new_with_subject(wsv, caller.clone(), HashMap::new());
-        let mut vm = IVM::new(u64::MAX);
-        vm.set_host(host);
-
-        let account_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::AccountId, b"not-an-account-id"))
-            .expect("alloc account tlv");
-        let signatory = Json::from_str_norito(
-            "\"ed012059C8A4DA1EBB5380F74ABA51F502714652FDCCE9611FAFB9904E4A3C4D382774\"",
-        )
-        .expect("json signatory");
-        let signatory_bytes = norito::to_bytes(&signatory).expect("encode signatory json");
-        let signatory_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Json, &signatory_bytes))
-            .expect("alloc signatory tlv");
-
-        vm.set_register(10, account_ptr);
-        vm.set_register(11, signatory_ptr);
+        let mut vm = add_signatory_vm(b"not-an-account-id");
         let err = call_syscall(&mut vm, syscalls::SYSCALL_ADD_SIGNATORY)
             .expect_err("malformed account payload should be rejected");
         assert!(matches!(err, VMError::DecodeError));
@@ -6387,30 +6197,12 @@ mod tests_null_decode {
 
     #[test]
     fn get_account_balance_syscall_accepts_account_id_payloads() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let asset = AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").expect("domain id"),
-            "rose".parse().expect("asset name"),
-        );
-        let wsv = MockWorldStateView::with_balances(&[(
-            (caller.clone(), asset.clone()),
-            Quantity::from(41_u64),
-        )]);
-        let host = WsvHost::new_with_subject(wsv, caller.clone(), HashMap::new());
-        let mut vm = IVM::new(u64::MAX);
-        vm.set_host(host);
+        let (caller, asset, mut vm) = account_balance_vm();
 
         let account_bytes = norito::to_bytes(&caller).expect("encode account subject");
-        let account_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::AccountId, &account_bytes))
-            .expect("alloc account tlv");
+        let account_ptr = alloc_test_input(&mut vm, PointerType::AccountId, &account_bytes);
         let asset_bytes = norito::to_bytes(&asset).expect("encode asset definition id");
-        let asset_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::AssetDefinitionId, &asset_bytes))
-            .expect("alloc asset tlv");
+        let asset_ptr = alloc_test_input(&mut vm, PointerType::AssetDefinitionId, &asset_bytes);
 
         vm.set_register(10, account_ptr);
         vm.set_register(11, asset_ptr);
@@ -6443,21 +6235,7 @@ mod tests_null_decode {
 
     #[test]
     fn get_account_balance_result_spills_to_owned_heap() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let asset = AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").expect("domain id"),
-            "rose".parse().expect("asset name"),
-        );
-        let wsv = MockWorldStateView::with_balances(&[(
-            (caller.clone(), asset.clone()),
-            Quantity::from(41_u64),
-        )]);
-        let host = WsvHost::new_with_subject(wsv, caller.clone(), HashMap::new());
-        let mut vm = IVM::new(u64::MAX);
-        vm.set_host(host);
+        let (caller, asset, mut vm) = account_balance_vm();
         vm.alloc_input_tlv(&vec![0; Memory::INPUT_SIZE as usize])
             .expect("fill INPUT exactly");
 
@@ -6491,19 +6269,10 @@ mod tests_null_decode {
 
     #[test]
     fn zk_verify_status_paths_charge_payload_bytes() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let host =
-            WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new());
-        let mut vm = IVM::new(u64::MAX);
-        vm.set_host(host);
+        let mut vm = test_vm(u64::MAX);
 
         let malformed = [0xff, 0x00, 0x01, 0x02];
-        let ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &malformed))
-            .expect("alloc malformed envelope");
+        let ptr = alloc_test_input(&mut vm, PointerType::NoritoBytes, &malformed);
         vm.set_register(10, ptr);
         let gas = call_syscall(&mut vm, syscalls::SYSCALL_ZK_VERIFY_TRANSFER).expect("zk verify");
 
@@ -6514,14 +6283,7 @@ mod tests_null_decode {
 
     #[test]
     fn zk_read_helpers_charge_request_and_response_bytes() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let host =
-            WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new());
-        let mut vm = IVM::new(u64::MAX);
-        vm.set_host(host);
+        let mut vm = test_vm(u64::MAX);
 
         let asset_id = AssetDefinitionId::new(
             DomainId::try_new("wonderland", "universal").expect("domain id"),
@@ -6532,9 +6294,7 @@ mod tests_null_decode {
             max: 4,
         };
         let roots_payload = norito::to_bytes(&roots_req).expect("encode roots request");
-        let roots_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &roots_payload))
-            .expect("alloc roots request");
+        let roots_ptr = alloc_test_input(&mut vm, PointerType::NoritoBytes, &roots_payload);
         vm.set_register(10, roots_ptr);
         let roots_quote =
             quote_syscall(&mut vm, syscalls::SYSCALL_ZK_ROOTS_GET).expect("quote roots get");
@@ -6550,9 +6310,7 @@ mod tests_null_decode {
             election_id: "election".to_string(),
         };
         let tally_payload = norito::to_bytes(&tally_req).expect("encode tally request");
-        let tally_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &tally_payload))
-            .expect("alloc tally request");
+        let tally_ptr = alloc_test_input(&mut vm, PointerType::NoritoBytes, &tally_payload);
         vm.set_register(10, tally_ptr);
         let tally_quote =
             quote_syscall(&mut vm, syscalls::SYSCALL_ZK_VOTE_GET_TALLY).expect("quote vote tally");
@@ -6568,10 +6326,7 @@ mod tests_null_decode {
 
     #[test]
     fn vote_tally_query_rejects_zero_and_over_max_shapes_and_returns_exact_max() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
+        let caller = test_caller_account_id();
         for corrupt_len in [0, DMZk::MAX_ELECTION_OPTIONS_V1 as usize + 1] {
             let mut wsv = MockWorldStateView::new();
             assert!(wsv.create_election(
@@ -6590,9 +6345,7 @@ mod tests_null_decode {
                 election_id: "corrupt".to_owned(),
             };
             let payload = encode_canonical_norito(&request).expect("encode tally request");
-            let request_ptr = vm
-                .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &payload))
-                .expect("allocate tally request");
+            let request_ptr = alloc_test_input(&mut vm, PointerType::NoritoBytes, &payload);
             vm.set_register(10, request_ptr);
 
             assert_eq!(
@@ -6626,9 +6379,7 @@ mod tests_null_decode {
             election_id: "max".to_owned(),
         };
         let payload = encode_canonical_norito(&request).expect("encode tally request");
-        let request_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &payload))
-            .expect("allocate tally request");
+        let request_ptr = alloc_test_input(&mut vm, PointerType::NoritoBytes, &payload);
         vm.set_register(10, request_ptr);
         call_syscall(&mut vm, syscalls::SYSCALL_ZK_VOTE_GET_TALLY)
             .expect("valid max-size tally response");
@@ -6645,10 +6396,7 @@ mod tests_null_decode {
 
     #[test]
     fn input_publish_tlv_rejects_oversized_envelope() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
+        let caller = test_caller_account_id();
         let host =
             WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new())
                 .with_zk_halo2_config(crate::host::ZkHalo2Config {
@@ -6659,9 +6407,7 @@ mod tests_null_decode {
         vm.set_host(host);
 
         let payload = vec![b'x'; 128];
-        let ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Json, &payload))
-            .expect("alloc oversized json tlv");
+        let ptr = alloc_test_input(&mut vm, PointerType::Json, &payload);
         vm.set_register(10, ptr);
         let err = call_syscall(&mut vm, syscalls::SYSCALL_INPUT_PUBLISH_TLV)
             .expect_err("oversized tlv should be rejected");
@@ -6670,14 +6416,7 @@ mod tests_null_decode {
 
     #[test]
     fn input_publish_tlv_charges_envelope_bytes() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let host =
-            WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new());
-        let mut vm = IVM::new(u64::MAX);
-        vm.set_host(host);
+        let mut vm = test_vm(u64::MAX);
 
         let tlv = make_tlv(PointerType::Json, b"{}");
         let ptr = vm.alloc_input_tlv(&tlv).expect("alloc json tlv");
@@ -6689,10 +6428,7 @@ mod tests_null_decode {
 
     #[test]
     fn direct_mutation_syscalls_charge_declared_gas() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
+        let caller = test_caller_account_id();
         let mut wsv = MockWorldStateView::new();
         wsv.add_account_unchecked(caller.clone());
         let host = WsvHost::new_with_subject(wsv, caller.clone(), HashMap::new());
@@ -6700,19 +6436,13 @@ mod tests_null_decode {
         vm.set_host(host);
 
         let account_payload = norito::to_bytes(&caller).expect("encode account id");
-        let account_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::AccountId, &account_payload))
-            .expect("alloc account tlv");
+        let account_ptr = alloc_test_input(&mut vm, PointerType::AccountId, &account_payload);
         let key: Name = "tier".parse().expect("name");
         let key_payload = norito::to_bytes(&key).expect("encode name");
-        let key_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Name, &key_payload))
-            .expect("alloc name tlv");
+        let key_ptr = alloc_test_input(&mut vm, PointerType::Name, &key_payload);
         let detail = Json::from_str_norito("{\"level\":3}").expect("json detail");
         let detail_payload = norito::to_bytes(&detail).expect("encode detail json");
-        let detail_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Json, &detail_payload))
-            .expect("alloc detail tlv");
+        let detail_ptr = alloc_test_input(&mut vm, PointerType::Json, &detail_payload);
 
         vm.set_register(10, account_ptr);
         vm.set_register(11, key_ptr);
@@ -6724,51 +6454,20 @@ mod tests_null_decode {
 
     #[test]
     fn direct_admin_syscalls_require_management_permissions() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
+        let caller = test_caller_account_id();
         let mut wsv = MockWorldStateView::new();
         wsv.add_account_unchecked(caller.clone());
         let mut host = WsvHost::new_with_subject(wsv, caller.clone(), HashMap::new());
         let mut vm = IVM::new(u64::MAX);
-
-        let role: Name = "operator".parse().expect("role name");
-        let role_payload = norito::to_bytes(&role).expect("encode role name");
-        let role_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Name, &role_payload))
-            .expect("alloc role name");
-        let perms = Json::from_str_norito("{\"permissions\":[\"manage_roles\"]}")
-            .expect("role permissions json");
-        let perms_payload = norito::to_bytes(&perms).expect("encode permissions json");
-        let perms_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Json, &perms_payload))
-            .expect("alloc permissions");
-        vm.set_register(10, role_ptr);
-        vm.set_register(11, perms_ptr);
-
-        let err = host
-            .syscall(syscalls::SYSCALL_CREATE_ROLE, &mut vm)
-            .expect_err("create_role must require ManageRoles");
-        assert!(matches!(err, VMError::PermissionDenied));
+        let (create, grant) = run_admin_syscalls(
+            &mut host,
+            &mut vm,
+            &caller,
+            "{\"permissions\":[\"manage_roles\"]}",
+        );
+        assert!(matches!(create, Err(VMError::PermissionDenied)));
         assert!(!host.wsv.roles.contains_key("operator"));
-
-        let account_payload = norito::to_bytes(&caller).expect("encode account id");
-        let account_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::AccountId, &account_payload))
-            .expect("alloc account");
-        let permission: Name = "BenefitSpend".parse().expect("permission name");
-        let permission_payload = norito::to_bytes(&permission).expect("encode permission name");
-        let permission_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Name, &permission_payload))
-            .expect("alloc permission");
-        vm.set_register(10, account_ptr);
-        vm.set_register(11, permission_ptr);
-
-        let err = host
-            .syscall(syscalls::SYSCALL_GRANT_PERMISSION, &mut vm)
-            .expect_err("grant_permission must require ManagePermissions");
-        assert!(matches!(err, VMError::PermissionDenied));
+        assert!(matches!(grant, Err(VMError::PermissionDenied)));
         assert!(!host.wsv.has_permission(
             &caller,
             &PermissionToken::Custom("BenefitSpend".to_string())
@@ -6777,49 +6476,22 @@ mod tests_null_decode {
 
     #[test]
     fn direct_admin_syscalls_succeed_with_management_permissions() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
+        let caller = test_caller_account_id();
         let mut wsv = MockWorldStateView::new();
         wsv.add_account_unchecked(caller.clone());
         wsv.grant_permission(&caller, PermissionToken::ManageRoles);
         wsv.grant_permission(&caller, PermissionToken::ManagePermissions);
         let mut host = WsvHost::new_with_subject(wsv, caller.clone(), HashMap::new());
         let mut vm = IVM::new(u64::MAX);
-
-        let role: Name = "operator".parse().expect("role name");
-        let role_payload = norito::to_bytes(&role).expect("encode role name");
-        let role_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Name, &role_payload))
-            .expect("alloc role name");
-        let perms = Json::from_str_norito("{\"permissions\":[\"manage_permissions\"]}")
-            .expect("role permissions json");
-        let perms_payload = norito::to_bytes(&perms).expect("encode permissions json");
-        let perms_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Json, &perms_payload))
-            .expect("alloc permissions");
-        vm.set_register(10, role_ptr);
-        vm.set_register(11, perms_ptr);
-
-        host.syscall(syscalls::SYSCALL_CREATE_ROLE, &mut vm)
-            .expect("create_role should accept ManageRoles caller");
+        let (create, grant) = run_admin_syscalls(
+            &mut host,
+            &mut vm,
+            &caller,
+            "{\"permissions\":[\"manage_permissions\"]}",
+        );
+        create.expect("create_role should accept ManageRoles caller");
         assert!(host.wsv.roles.contains_key("operator"));
-
-        let account_payload = norito::to_bytes(&caller).expect("encode account id");
-        let account_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::AccountId, &account_payload))
-            .expect("alloc account");
-        let permission: Name = "BenefitSpend".parse().expect("permission name");
-        let permission_payload = norito::to_bytes(&permission).expect("encode permission name");
-        let permission_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Name, &permission_payload))
-            .expect("alloc permission");
-        vm.set_register(10, account_ptr);
-        vm.set_register(11, permission_ptr);
-
-        host.syscall(syscalls::SYSCALL_GRANT_PERMISSION, &mut vm)
-            .expect("grant_permission should accept ManagePermissions caller");
+        grant.expect("grant_permission should accept ManagePermissions caller");
         assert!(host.wsv.has_permission(
             &caller,
             &PermissionToken::Custom("BenefitSpend".to_string())
@@ -6828,14 +6500,7 @@ mod tests_null_decode {
 
     #[test]
     fn smartcontract_query_accepts_only_canonical_query_request() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let host =
-            WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new());
-        let mut vm = IVM::new(u64::MAX);
-        vm.set_host(host);
+        let mut vm = test_vm(u64::MAX);
 
         let request =
             QueryRequest::Singular(iroha_data_model::query::SingularQueryBox::FindParameters(
@@ -6843,9 +6508,7 @@ mod tests_null_decode {
             ));
         let canonical_payload =
             encode_canonical_norito(&request).expect("encode canonical QueryRequest");
-        let ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &canonical_payload))
-            .expect("alloc canonical query");
+        let ptr = alloc_test_input(&mut vm, PointerType::NoritoBytes, &canonical_payload);
         vm.set_register(10, ptr);
 
         let alternate_flags =
@@ -6871,53 +6534,36 @@ mod tests_null_decode {
             norito::to_bytes(&request).expect("encode alternate-layout QueryRequest")
         };
         assert_ne!(alternate_payload, canonical_payload);
-        let ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &alternate_payload))
-            .expect("alloc alternate-layout query");
-        vm.set_register(10, ptr);
-        assert_eq!(
-            call_syscall(&mut vm, syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY),
-            Err(VMError::NoritoInvalid)
+        assert_norito_invalid(
+            &mut vm,
+            syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY,
+            (PointerType::NoritoBytes, &alternate_payload),
         );
-
-        let ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Json, &canonical_payload))
-            .expect("alloc wrong pointer type");
-        vm.set_register(10, ptr);
-        assert_eq!(
-            call_syscall(&mut vm, syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY),
-            Err(VMError::NoritoInvalid)
+        assert_norito_invalid(
+            &mut vm,
+            syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY,
+            (PointerType::Json, &canonical_payload),
         );
 
         let wrong_payload = encode_canonical_norito(&Json::from(norito::json::Value::Object(
             norito::json::Map::new(),
         )))
         .expect("encode wrong nominal type");
-        let ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &wrong_payload))
-            .expect("alloc wrong nominal payload");
-        vm.set_register(10, ptr);
-        assert_eq!(
-            call_syscall(&mut vm, syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY),
-            Err(VMError::NoritoInvalid)
+        assert_norito_invalid(
+            &mut vm,
+            syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY,
+            (PointerType::NoritoBytes, &wrong_payload),
         );
-
-        let ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &[0xFF]))
-            .expect("alloc malformed query");
-        vm.set_register(10, ptr);
-        assert_eq!(
-            call_syscall(&mut vm, syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY),
-            Err(VMError::NoritoInvalid)
+        assert_norito_invalid(
+            &mut vm,
+            syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY,
+            (PointerType::NoritoBytes, &[0xFF]),
         );
     }
 
     #[test]
     fn smartcontract_instruction_accepts_only_canonical_instruction_box() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
+        let caller = test_caller_account_id();
         let vote_vk = VerifyingKeyId::new("halo2/ipa", "canonical-box-ballot");
         let mut wsv = MockWorldStateView::new();
         wsv.insert_verifying_key(vote_vk.clone(), vec![0x02]);
@@ -6939,9 +6585,7 @@ mod tests_null_decode {
         };
         let boxed_payload = encode_canonical_norito(&DMInstructionBox::from(instruction.clone()))
             .expect("encode canonical InstructionBox");
-        let ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &boxed_payload))
-            .expect("alloc canonical instruction");
+        let ptr = alloc_test_input(&mut vm, PointerType::NoritoBytes, &boxed_payload);
         vm.set_register(10, ptr);
         vm.set_register(11, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT);
 
@@ -6959,10 +6603,7 @@ mod tests_null_decode {
             "canonical instruction decoding must restore ambient Norito flags"
         );
         assert_eq!(
-            vm.host_mut_any()
-                .expect("host")
-                .downcast_ref::<WsvHost>()
-                .expect("WsvHost")
+            installed_wsv_host(&mut vm)
                 .wsv
                 .elections
                 .get("canonical-box")
@@ -6976,13 +6617,10 @@ mod tests_null_decode {
         let direct_payload =
             encode_canonical_norito(&instruction).expect("encode direct concrete instruction");
         assert_ne!(direct_payload, boxed_payload);
-        let ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &direct_payload))
-            .expect("alloc direct instruction");
-        vm.set_register(10, ptr);
-        assert_eq!(
-            call_syscall(&mut vm, syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION),
-            Err(VMError::NoritoInvalid)
+        assert_norito_invalid(
+            &mut vm,
+            syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION,
+            (PointerType::NoritoBytes, &direct_payload),
         );
 
         let alternate_payload = {
@@ -6991,40 +6629,28 @@ mod tests_null_decode {
                 .expect("encode alternate-layout InstructionBox")
         };
         assert_ne!(alternate_payload, boxed_payload);
-        let ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &alternate_payload))
-            .expect("alloc alternate-layout instruction");
-        vm.set_register(10, ptr);
-        assert_eq!(
-            call_syscall(&mut vm, syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION),
-            Err(VMError::NoritoInvalid)
+        assert_norito_invalid(
+            &mut vm,
+            syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION,
+            (PointerType::NoritoBytes, &alternate_payload),
         );
-
-        let ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Json, &boxed_payload))
-            .expect("alloc wrong pointer type");
-        vm.set_register(10, ptr);
-        assert_eq!(
-            call_syscall(&mut vm, syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION),
-            Err(VMError::NoritoInvalid)
+        assert_norito_invalid(
+            &mut vm,
+            syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION,
+            (PointerType::Json, &boxed_payload),
         );
 
         let wrong_payload = encode_canonical_norito(&Json::from(norito::json::Value::Object(
             norito::json::Map::new(),
         )))
         .expect("encode wrong nominal type");
-        let ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &wrong_payload))
-            .expect("alloc wrong payload type");
-        vm.set_register(10, ptr);
-        assert_eq!(
-            call_syscall(&mut vm, syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION),
-            Err(VMError::NoritoInvalid)
+        assert_norito_invalid(
+            &mut vm,
+            syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION,
+            (PointerType::NoritoBytes, &wrong_payload),
         );
 
-        let canonical_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &boxed_payload))
-            .expect("alloc canonical instruction for tag checks");
+        let canonical_ptr = alloc_test_input(&mut vm, PointerType::NoritoBytes, &boxed_payload);
         vm.set_register(10, canonical_ptr);
         for tag in [
             0,
@@ -7052,9 +6678,7 @@ mod tests_null_decode {
         };
         let other_payload = encode_canonical_norito(&DMInstructionBox::from(other))
             .expect("encode unsupported InstructionBox");
-        let ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &other_payload))
-            .expect("alloc unsupported instruction");
+        let ptr = alloc_test_input(&mut vm, PointerType::NoritoBytes, &other_payload);
         vm.set_register(10, ptr);
         vm.set_register(11, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT);
         assert_eq!(
@@ -7062,10 +6686,7 @@ mod tests_null_decode {
             Err(VMError::PermissionDenied)
         );
         assert_eq!(
-            vm.host_mut_any()
-                .expect("host")
-                .downcast_ref::<WsvHost>()
-                .expect("WsvHost")
+            installed_wsv_host(&mut vm)
                 .wsv
                 .elections
                 .get("canonical-box")
@@ -7076,10 +6697,7 @@ mod tests_null_decode {
             "rejected frames must not mutate the election"
         );
         assert!(
-            !vm.host_mut_any()
-                .expect("host")
-                .downcast_ref::<WsvHost>()
-                .expect("WsvHost")
+            !installed_wsv_host(&mut vm)
                 .wsv
                 .elections
                 .contains_key("unsupported")
@@ -7098,9 +6716,7 @@ mod tests_null_decode {
             iroha_data_model::isi::bridge::RecordSccpMessage::new(context, vec![0xAA, 0xBB]);
         let record_payload = encode_canonical_norito(&DMInstructionBox::from(record))
             .expect("encode RecordSccpMessage InstructionBox");
-        let ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &record_payload))
-            .expect("alloc RecordSccpMessage");
+        let ptr = alloc_test_input(&mut vm, PointerType::NoritoBytes, &record_payload);
         vm.set_register(10, ptr);
         vm.set_register(
             11,
@@ -7188,9 +6804,7 @@ mod tests_null_decode {
             ),
         ]);
         let batch_payload = norito::to_bytes(&batch).expect("encode transfer batch");
-        let batch_ptr = apply_vm
-            .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &batch_payload))
-            .expect("alloc transfer batch");
+        let batch_ptr = alloc_test_input(&mut apply_vm, PointerType::NoritoBytes, &batch_payload);
         apply_vm.set_register(10, batch_ptr);
         assert_eq!(
             apply_host.syscall(syscalls::SYSCALL_TRANSFER_V1_BATCH_APPLY, &mut apply_vm),
@@ -7265,14 +6879,10 @@ mod tests_null_decode {
             let quantity = QuantityValueV1::new(Quantity::from(10_u64))
                 .encode_frame()
                 .expect("encode quantity");
-            let quantity_ptr = vm
-                .alloc_input_tlv(&make_tlv(PointerType::Quantity, &quantity))
-                .expect("allocate quantity");
+            let quantity_ptr = alloc_test_input(&mut vm, PointerType::Quantity, &quantity);
             let dataspace =
                 norito::to_bytes(&DataSpaceId::new(requested_dataspace)).expect("encode dataspace");
-            let dataspace_ptr = vm
-                .alloc_input_tlv(&make_tlv(PointerType::DataSpaceId, &dataspace))
-                .expect("allocate dataspace");
+            let dataspace_ptr = alloc_test_input(&mut vm, PointerType::DataSpaceId, &dataspace);
             vm.set_register(13, quantity_ptr);
             vm.set_register(14, dataspace_ptr);
             call_syscall(&mut vm, syscalls::SYSCALL_TRANSFER_ASSET_SCOPED)
@@ -7286,18 +6896,9 @@ mod tests_null_decode {
 
     #[test]
     fn decode_int_accepts_norito_i64() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
         let payload = norito::to_bytes(&29_i64).expect("encode i64");
-        let host =
-            WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new());
-        let mut vm = IVM::new(u64::MAX);
-        vm.set_host(host);
-        let ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &payload))
-            .expect("alloc tlv");
+        let mut vm = test_vm(u64::MAX);
+        let ptr = alloc_test_input(&mut vm, PointerType::NoritoBytes, &payload);
         vm.set_register(10, ptr);
         call_syscall(&mut vm, syscalls::SYSCALL_DECODE_INT).expect("decode int");
         assert_eq!(vm.register(10) as i64, 29);
@@ -7305,14 +6906,7 @@ mod tests_null_decode {
 
     #[test]
     fn wsv_codec_helpers_charge_payload_bytes() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let host =
-            WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new());
-        let mut vm = IVM::new(u64::MAX);
-        vm.set_host(host);
+        let mut vm = test_vm(u64::MAX);
         load_int_state_map_schema(&mut vm, "orders");
 
         vm.set_register(10, 42);
@@ -7330,15 +6924,11 @@ mod tests_null_decode {
 
         let base: Name = "orders".parse().expect("base name");
         let base_bytes = norito::to_bytes(&base).expect("encode base");
-        let base_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Name, &base_bytes))
-            .expect("alloc base");
+        let base_ptr = alloc_test_input(&mut vm, PointerType::Name, &base_bytes);
         let key_bytes =
             crate::numeric_tlv::encode_int(&iroha_primitives::bigint::BigInt::from_i128(7))
                 .expect("encode canonical int key");
-        let key_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &key_bytes))
-            .expect("alloc key");
+        let key_ptr = alloc_test_input(&mut vm, PointerType::NoritoBytes, &key_bytes);
         vm.set_register(10, base_ptr);
         vm.set_register(11, key_ptr);
         let path_norito_gas =
@@ -7358,9 +6948,7 @@ mod tests_null_decode {
 
         let json = Json::from_str_norito(r#"{"qty":10}"#).expect("json");
         let json_bytes = norito::to_bytes(&json).expect("encode json");
-        let json_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Json, &json_bytes))
-            .expect("alloc json");
+        let json_ptr = alloc_test_input(&mut vm, PointerType::Json, &json_bytes);
         vm.set_register(10, json_ptr);
         let json_encode_gas =
             call_syscall_with_quote(&mut vm, syscalls::SYSCALL_JSON_ENCODE).expect("json encode");
@@ -7390,9 +6978,7 @@ mod tests_null_decode {
 
         let key: Name = "answer".parse().expect("json key");
         let key_name_bytes = norito::to_bytes(&key).expect("encode key name");
-        let key_name_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Name, &key_name_bytes))
-            .expect("alloc key name");
+        let key_name_ptr = alloc_test_input(&mut vm, PointerType::Name, &key_name_bytes);
         let object_gas =
             call_syscall_with_quote(&mut vm, syscalls::SYSCALL_JSON_OBJECT).expect("json object");
         let object_ptr = vm.register(10);
@@ -7443,9 +7029,7 @@ mod tests_null_decode {
 
         let name: Name = "wonderland".parse().expect("name");
         let name_bytes = norito::to_bytes(&name).expect("encode name");
-        let name_norito_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &name_bytes))
-            .expect("alloc name bytes");
+        let name_norito_ptr = alloc_test_input(&mut vm, PointerType::NoritoBytes, &name_bytes);
         vm.set_register(10, name_norito_ptr);
         let name_decode_gas =
             call_syscall_with_quote(&mut vm, syscalls::SYSCALL_NAME_DECODE).expect("name decode");
@@ -7458,10 +7042,7 @@ mod tests_null_decode {
 
     #[test]
     fn decode_int_rejects_non_norito_i64_payloads() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
+        let caller = test_caller_account_id();
         let cases = vec![
             ("utf8-decimal", b"-41".to_vec()),
             (
@@ -7478,9 +7059,7 @@ mod tests_null_decode {
             );
             let mut vm = IVM::new(u64::MAX);
             vm.set_host(host);
-            let ptr = vm
-                .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &payload))
-                .expect("alloc tlv");
+            let ptr = alloc_test_input(&mut vm, PointerType::NoritoBytes, &payload);
             vm.set_register(10, ptr);
             let err = call_syscall(&mut vm, syscalls::SYSCALL_DECODE_INT)
                 .expect_err("decode_int should reject non-i64 payload");
@@ -7493,14 +7072,7 @@ mod tests_null_decode {
 
     #[test]
     fn name_decode_rejects_retired_and_noncanonical_payload_forms() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let host =
-            WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new());
-        let mut vm = IVM::new(u64::MAX);
-        vm.set_host(host);
+        let mut vm = test_vm(u64::MAX);
 
         let name: Name = "canonical".parse().expect("name");
         let canonical = norito::to_bytes(&name).expect("encode canonical Name");
@@ -7535,10 +7107,7 @@ mod tests_null_decode {
 
     #[test]
     fn json_decode_rejects_retired_blob_payload_forms() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
+        let caller = test_caller_account_id();
         let json = Json::from_str_norito(
             r#"{"fastpq_binding":{"verified_effect_type":"aed_to_pkr_settlement"}}"#,
         )
@@ -7552,9 +7121,7 @@ mod tests_null_decode {
             );
             let mut vm = IVM::new(u64::MAX);
             vm.set_host(host);
-            let ptr = vm
-                .alloc_input_tlv(&make_tlv(PointerType::Blob, payload))
-                .expect("allocate retired blob carrier");
+            let ptr = alloc_test_input(&mut vm, PointerType::Blob, payload);
             vm.set_register(10, ptr);
             assert_eq!(
                 call_syscall(&mut vm, syscalls::SYSCALL_JSON_DECODE),
@@ -7566,22 +7133,15 @@ mod tests_null_decode {
 
     #[test]
     fn get_public_input_reads_named_fixture_value() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
         let input_name: Name = "trigger_event_json".parse().expect("public input name");
         let input_value = make_tlv(PointerType::Json, br#"{"kind":"manual"}"#);
-        let host =
-            WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new())
-                .with_public_inputs(BTreeMap::from([(input_name.clone(), input_value.clone())]));
+        let host = test_host()
+            .with_public_inputs(BTreeMap::from([(input_name.clone(), input_value.clone())]));
         let mut vm = IVM::new(u64::MAX);
         vm.set_host(host);
 
         let name_bytes = norito::to_bytes(&input_name).expect("encode name");
-        let name_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Name, &name_bytes))
-            .expect("alloc name tlv");
+        let name_ptr = alloc_test_input(&mut vm, PointerType::Name, &name_bytes);
         vm.set_register(10, name_ptr);
         let quote =
             quote_syscall(&mut vm, syscalls::SYSCALL_GET_PUBLIC_INPUT).expect("quote public input");
@@ -7599,15 +7159,11 @@ mod tests_null_decode {
 
     #[test]
     fn large_public_input_dispatch_spills_to_heap_within_reserved_quote() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
         let input_name: Name = "large_payload".parse().expect("public input name");
         let payload = vec![0x5a; (Memory::INPUT_SIZE as usize) * 2];
         let input_value = make_tlv(PointerType::Blob, &payload);
-        let mut host = WsvHost::new_with_subject(MockWorldStateView::new(), caller, HashMap::new())
-            .with_public_inputs(BTreeMap::from([(input_name.clone(), input_value)]));
+        let mut host =
+            test_host().with_public_inputs(BTreeMap::from([(input_name.clone(), input_value)]));
         let mut vm = IVM::new(1_000_000);
         let code = [
             crate::encoding::wide::encode_sys(
@@ -7620,9 +7176,7 @@ mod tests_null_decode {
         .concat();
         vm.load_code(&code).expect("load public-input program");
         let name_payload = norito::to_bytes(&input_name).expect("encode input name");
-        let name_pointer = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Name, &name_payload))
-            .expect("allocate input name");
+        let name_pointer = alloc_test_input(&mut vm, PointerType::Name, &name_payload);
         vm.set_register(10, name_pointer);
 
         vm.run_with_host(&mut host)
@@ -7639,32 +7193,23 @@ mod tests_null_decode {
 
     #[test]
     fn schema_decode_rejects_blob() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let host =
-            WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new());
-        let mut vm = IVM::new(u64::MAX);
-        vm.set_host(host);
+        let mut vm = test_vm(u64::MAX);
 
         let schema: Name = "Order".parse().expect("schema name");
         let json = Json::from_str_norito(r#"{"qty":10, "side":"buy"}"#).expect("json");
         let schema_bytes = norito::to_bytes(&schema).expect("encode schema");
         let json_bytes = norito::to_bytes(&json).expect("encode json");
-        let p_schema = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Name, &schema_bytes))
-            .expect("alloc schema");
-        let p_json = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Json, &json_bytes))
-            .expect("alloc json");
+        let p_schema = alloc_test_input(&mut vm, PointerType::Name, &schema_bytes);
+        let p_json = alloc_test_input(&mut vm, PointerType::Json, &json_bytes);
         vm.set_register(10, p_schema);
         vm.set_register(11, p_json);
         call_syscall(&mut vm, syscalls::SYSCALL_SCHEMA_ENCODE).expect("encode ok");
-        let encoded = vm.validate_tlv(vm.register(10)).expect("encoded");
-        let p_blob = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Blob, encoded.payload))
-            .expect("alloc blob");
+        let encoded = vm
+            .validate_tlv(vm.register(10))
+            .expect("encoded")
+            .payload
+            .to_vec();
+        let p_blob = alloc_test_input(&mut vm, PointerType::Blob, &encoded);
         vm.set_register(10, p_schema);
         vm.set_register(11, p_blob);
         let err = call_syscall(&mut vm, syscalls::SYSCALL_SCHEMA_DECODE)
@@ -7674,25 +7219,14 @@ mod tests_null_decode {
 
     #[test]
     fn wsv_schema_helpers_charge_payload_bytes() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let host =
-            WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new());
-        let mut vm = IVM::new(u64::MAX);
-        vm.set_host(host);
+        let mut vm = test_vm(u64::MAX);
 
         let schema: Name = "Order".parse().expect("schema name");
         let json = Json::from_str_norito(r#"{"qty":10, "side":"buy"}"#).expect("json");
         let schema_bytes = norito::to_bytes(&schema).expect("encode schema");
         let json_bytes = norito::to_bytes(&json).expect("encode json");
-        let schema_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Name, &schema_bytes))
-            .expect("alloc schema");
-        let json_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Json, &json_bytes))
-            .expect("alloc json");
+        let schema_ptr = alloc_test_input(&mut vm, PointerType::Name, &schema_bytes);
+        let json_ptr = alloc_test_input(&mut vm, PointerType::Json, &json_bytes);
 
         vm.set_register(10, schema_ptr);
         vm.set_register(11, json_ptr);
@@ -7745,18 +7279,12 @@ mod tests_null_decode {
 
     #[test]
     fn prepare_codec_quote_is_bounded_and_side_effect_free_for_large_output() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let host = WsvHost::new_with_subject(MockWorldStateView::new(), caller, HashMap::new());
+        let host = test_host();
         let mut vm = IVM::new(u64::MAX);
         let json = Json::from_str_norito(&format!(r#"{{"payload":"{}"}}"#, "ab".repeat(8 * 1024)))
             .expect("large json");
         let payload = norito::to_bytes(&json).expect("encode large json");
-        let ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Json, &payload))
-            .expect("allocate large JSON TLV");
+        let ptr = alloc_test_input(&mut vm, PointerType::Json, &payload);
         vm.set_register(10, ptr);
         let original_r10 = vm.register(10);
         let writes_before = vm.memory.write_log();
@@ -7786,15 +7314,9 @@ mod tests_null_decode {
 
     #[test]
     fn prepare_codec_quote_does_not_decode_malformed_payload_before_debit() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let host = WsvHost::new_with_subject(MockWorldStateView::new(), caller, HashMap::new());
+        let host = test_host();
         let mut vm = IVM::new(10_000);
-        let ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Json, &[0xff, 0x00, 0x80]))
-            .expect("allocate malformed JSON TLV");
+        let ptr = alloc_test_input(&mut vm, PointerType::Json, &[0xff, 0x00, 0x80]);
         vm.set_register(10, ptr);
 
         let quote = host
@@ -7813,11 +7335,7 @@ mod tests_null_decode {
 
     #[test]
     fn bounded_prepare_rejects_forged_extent_without_cloning_or_mutation() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let host = WsvHost::new_with_subject(MockWorldStateView::new(), caller, HashMap::new());
+        let host = test_host();
         let mut vm = IVM::new(1_000_000);
         let mut header = [0_u8; 7];
         header[..2].copy_from_slice(&(PointerType::Json as u16).to_be_bytes());
@@ -7841,16 +7359,10 @@ mod tests_null_decode {
 
     #[test]
     fn bounded_prepare_accepts_maximal_practical_payload_under_default_budget() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let host = WsvHost::new_with_subject(MockWorldStateView::new(), caller, HashMap::new());
+        let host = test_host();
         let mut vm = IVM::new(1_000_000);
         let payload = vec![b'x'; gas::HOST_CODEC_MAX_INPUT_BYTES];
-        let pointer = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Json, &payload))
-            .expect("allocate maximum codec input");
+        let pointer = alloc_test_input(&mut vm, PointerType::Json, &payload);
         vm.set_register(10, pointer);
 
         let quote = host
@@ -7862,14 +7374,10 @@ mod tests_null_decode {
 
     #[test]
     fn insufficient_gas_prevents_prepare_from_querying_or_allocating() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
         let input_name: Name = "trigger_event_json".parse().expect("public input name");
         let input_value = make_tlv(PointerType::Json, br#"{"kind":"manual"}"#);
-        let host = WsvHost::new_with_subject(MockWorldStateView::new(), caller, HashMap::new())
-            .with_public_inputs(BTreeMap::from([(input_name.clone(), input_value)]));
+        let host =
+            test_host().with_public_inputs(BTreeMap::from([(input_name.clone(), input_value)]));
         let mut vm = IVM::new(1_000_000);
         let mut code = Vec::new();
         code.extend_from_slice(
@@ -7882,9 +7390,7 @@ mod tests_null_decode {
         code.extend_from_slice(&crate::encoding::wide::encode_halt().to_le_bytes());
         vm.load_code(&code).expect("load test program");
         let name_payload = norito::to_bytes(&input_name).expect("encode input name");
-        let name_pointer = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Name, &name_payload))
-            .expect("allocate input name");
+        let name_pointer = alloc_test_input(&mut vm, PointerType::Name, &name_payload);
         vm.set_register(10, name_pointer);
         vm.set_host(host);
         vm.set_gas_limit(PUBLIC_INPUT_GAS_BASE.saturating_sub(1));
@@ -7908,11 +7414,7 @@ mod tests_null_decode {
 
     #[test]
     fn bounded_codec_quote_refunds_unused_reserve() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let host = WsvHost::new_with_subject(MockWorldStateView::new(), caller, HashMap::new());
+        let host = test_host();
         let mut vm = IVM::new(1_000_000);
         let mut code = Vec::new();
         code.extend_from_slice(
@@ -7926,9 +7428,7 @@ mod tests_null_decode {
         vm.load_code(&code).expect("load test program");
         let json = Json::from_str_norito(r#"{"answer":42}"#).expect("valid JSON");
         let payload = norito::to_bytes(&json).expect("encode JSON");
-        let pointer = vm
-            .alloc_input_tlv(&make_tlv(PointerType::Json, &payload))
-            .expect("allocate JSON");
+        let pointer = alloc_test_input(&mut vm, PointerType::Json, &payload);
         vm.set_register(10, pointer);
         let quote = host
             .prepare_syscall(syscalls::SYSCALL_JSON_ENCODE, &vm)
@@ -7946,26 +7446,20 @@ mod tests_null_decode {
 
     #[test]
     fn json_quantity_getter_accepts_only_canonical_strings() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let mut host = WsvHost::new_with_subject(MockWorldStateView::new(), caller, HashMap::new());
+        let mut host = test_host();
         let mut vm = IVM::new(1_000_000);
         let json = Json::from_str_norito(r#"{"amount":"1.25"}"#).expect("quantity JSON");
-        let json_ptr = vm
-            .alloc_input_tlv(&make_tlv(
-                PointerType::Json,
-                &norito::to_bytes(&json).expect("encode JSON"),
-            ))
-            .expect("allocate JSON");
+        let json_ptr = alloc_test_input(
+            &mut vm,
+            PointerType::Json,
+            &norito::to_bytes(&json).expect("encode JSON"),
+        );
         let key: Name = "amount".parse().expect("amount key");
-        let key_ptr = vm
-            .alloc_input_tlv(&make_tlv(
-                PointerType::Name,
-                &norito::to_bytes(&key).expect("encode key"),
-            ))
-            .expect("allocate key");
+        let key_ptr = alloc_test_input(
+            &mut vm,
+            PointerType::Name,
+            &norito::to_bytes(&key).expect("encode key"),
+        );
         vm.set_register(10, json_ptr);
         vm.set_register(11, key_ptr);
 
@@ -7986,12 +7480,11 @@ mod tests_null_decode {
         assert_eq!(quantity.to_string(), "1.25");
 
         let negative = Json::from_str_norito(r#"{"amount":"-1"}"#).expect("negative JSON");
-        let negative_ptr = vm
-            .alloc_input_tlv(&make_tlv(
-                PointerType::Json,
-                &norito::to_bytes(&negative).expect("encode negative JSON"),
-            ))
-            .expect("allocate negative JSON");
+        let negative_ptr = alloc_test_input(
+            &mut vm,
+            PointerType::Json,
+            &norito::to_bytes(&negative).expect("encode negative JSON"),
+        );
         vm.set_register(10, negative_ptr);
         vm.set_register(11, key_ptr);
         host.syscall(syscalls::SYSCALL_JSON_GET_QUANTITY, &mut vm)
@@ -8008,11 +7501,7 @@ mod tests_null_decode {
 
     #[test]
     fn asset_amount_decoder_requires_canonical_amount_pointer() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let host = WsvHost::new_with_subject(MockWorldStateView::new(), caller, HashMap::new());
+        let host = test_host();
         let mut vm = IVM::new(1_000_000);
         let canonical: Quantity = "1.25".parse().expect("canonical quantity");
         let canonical_payload = QuantityValueV1::new(canonical.clone())
@@ -8062,29 +7551,23 @@ mod tests_null_decode {
 
         let legacy_numeric = Numeric::new(125_u32, 2);
         let legacy_payload = norito::to_bytes(&legacy_numeric).expect("encode legacy Numeric");
-        let legacy_ptr = vm
-            .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &legacy_payload))
-            .expect("allocate legacy Numeric pointer");
+        let legacy_ptr = alloc_test_input(&mut vm, PointerType::NoritoBytes, &legacy_payload);
         vm.set_register(12, legacy_ptr);
         assert_eq!(host.decode_amount_reg(&vm, 12), Err(VMError::NoritoInvalid));
 
         let wrong_schema_numeric = Numeric::new(1_250_u32, 3);
-        let wrong_schema_ptr = vm
-            .alloc_input_tlv(&make_tlv(
-                PointerType::Quantity,
-                &norito::to_bytes(&wrong_schema_numeric).expect("encode hostile Numeric payload"),
-            ))
-            .expect("allocate Quantity-tagged Numeric payload");
+        let wrong_schema_ptr = alloc_test_input(
+            &mut vm,
+            PointerType::Quantity,
+            &norito::to_bytes(&wrong_schema_numeric).expect("encode hostile Numeric payload"),
+        );
         vm.set_register(12, wrong_schema_ptr);
         assert_eq!(host.decode_amount_reg(&vm, 12), Err(VMError::DecodeError));
     }
 
     #[test]
     fn state_scan_quote_reserves_once_and_exact_execution_handles_adversarial_page() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
+        let caller = test_caller_account_id();
         let mut wsv = MockWorldStateView::new();
         for index in 0..1_024_u16 {
             let path: StatePath = format!("orders/{index:04}")
@@ -8100,12 +7583,11 @@ mod tests_null_decode {
         let host = WsvHost::new_with_subject(wsv, caller, HashMap::new());
         let mut vm = IVM::new(2_000_000);
         let prefix: StatePath = "orders".parse().expect("state prefix");
-        let prefix_ptr = vm
-            .alloc_input_tlv(&make_tlv(
-                PointerType::NoritoBytes,
-                &norito::to_bytes(&prefix).expect("encode prefix"),
-            ))
-            .expect("allocate prefix");
+        let prefix_ptr = alloc_test_input(
+            &mut vm,
+            PointerType::NoritoBytes,
+            &norito::to_bytes(&prefix).expect("encode prefix"),
+        );
         vm.set_register(10, prefix_ptr);
         vm.set_register(11, u64::MAX);
         vm.set_register(12, syscalls::STATE_KEYS_MAX_ITEMS);
@@ -8137,10 +7619,7 @@ mod tests_null_decode {
 
     #[test]
     fn state_scan_charges_all_text_prefix_candidates_before_overlay_selection() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
+        let caller = test_caller_account_id();
         let mut wsv = MockWorldStateView::new();
         for raw in ["orders-extra", "orders/00", "orders/02", "orders2/00"] {
             wsv.sc_set(raw, vec![1]).expect("insert state fixture");
@@ -8188,15 +7667,9 @@ mod tests_null_decode {
 
     #[test]
     fn state_scan_quote_does_not_trust_malformed_state_path_payload() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let host = WsvHost::new_with_subject(MockWorldStateView::new(), caller, HashMap::new());
+        let host = test_host();
         let mut vm = IVM::new(1_000);
-        let pointer = vm
-            .alloc_input_tlv(&make_tlv(PointerType::NoritoBytes, &[0xff, 0x80]))
-            .expect("allocate malformed StatePath TLV");
+        let pointer = alloc_test_input(&mut vm, PointerType::NoritoBytes, &[0xff, 0x80]);
         vm.set_register(10, pointer);
 
         assert_eq!(
@@ -8213,11 +7686,7 @@ mod tests_null_decode {
 
     #[test]
     fn wsv_host_tlv_eq_rejects_equal_invalid_raw_addresses() {
-        let caller: AccountId = test_account_id(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
-            "wonderland",
-        );
-        let mut host = WsvHost::new_with_subject(MockWorldStateView::new(), caller, HashMap::new());
+        let mut host = test_host();
         let mut vm = IVM::new(u64::MAX);
         vm.set_register(10, Memory::OUTPUT_START);
         vm.set_register(11, Memory::OUTPUT_START);

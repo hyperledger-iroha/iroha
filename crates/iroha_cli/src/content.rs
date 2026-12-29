@@ -10,14 +10,15 @@ use std::{
 use crate::{Run, RunContext};
 use eyre::{Result, WrapErr};
 use iroha::data_model::{
-    content::{ContentAuthMode, ContentBundleManifest, ContentCachePolicy},
+    content::{
+        ContentAuthMode, ContentBundleManifest, ContentCachePolicy, hash_index, parse_tar_index,
+    },
     da::types::{BlobClass, RetentionPolicy},
     isi,
     nexus::{DataSpaceId, LaneId, UniversalAccountId},
     prelude::*,
 };
 use iroha_config::parameters::{actual, defaults};
-use iroha_core::smartcontracts::isi::content::{hash_index, parse_tar_index};
 use iroha_crypto::Hash;
 
 #[derive(clap::Subcommand, Debug)]
@@ -260,10 +261,15 @@ fn build_manifest(
     cache_max_age_secs: Option<u32>,
     immutable: bool,
 ) -> Result<ContentBundleManifest> {
-    let files = parse_tar_index(tarball, defaults.max_files, defaults.max_path_len, defaults)
-        .wrap_err("failed to parse tarball index")?;
+    let files = parse_tar_index(
+        tarball,
+        defaults.max_bundle_bytes,
+        defaults.max_files,
+        defaults.max_path_len,
+    )
+    .wrap_err("failed to parse tarball index")?;
 
-    let index_hash = hash_index(&files).wrap_err("failed to hash index")?;
+    let index_hash = hash_index(&files);
     let cache_max_age = cache_max_age_secs
         .unwrap_or(defaults.default_cache_max_age_secs)
         .min(defaults.max_cache_max_age_secs)

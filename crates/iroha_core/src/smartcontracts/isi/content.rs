@@ -1,15 +1,13 @@
-use std::{collections::BTreeMap, str};
+use std::collections::BTreeMap;
 
+use super::*;
 use blake3::{Hasher, hash as blake3_hash};
 use iroha_crypto::Hash;
 use iroha_data_model::{
-    content::{ContentBundleManifest, ContentCachePolicy},
+    content::{ContentBundleManifest, ContentCachePolicy, hash_index, parse_tar_index},
     da::types::{BlobClass, RetentionPolicy},
     nexus::{DataSpaceId, LaneId},
 };
-use norito::codec::Encode;
-
-use super::*;
 impl Execute for iroha_data_model::isi::content::PublishContentBundle {
     #[allow(clippy::too_many_lines)]
     fn execute(
@@ -72,10 +70,11 @@ impl Execute for iroha_data_model::isi::content::PublishContentBundle {
 
         let files = parse_tar_index(
             &self.tarball,
+            config.max_bundle_bytes,
             config.max_files,
             config.max_path_len,
-            &state_transaction.content,
-        )?;
+        )
+        .map_err(|error| Error::InvariantViolation(error.to_string().into()))?;
 
         let manifest = build_manifest(bundle_id, &files, config, self.manifest.clone())?;
 
@@ -199,7 +198,7 @@ fn build_manifest(
     config: &iroha_config::parameters::actual::Content,
     provided: Option<ContentBundleManifest>,
 ) -> Result<ContentBundleManifest, Error> {
-    let index_hash = hash_index(files)?;
+    let index_hash = hash_index(files);
     let default_cache = ContentCachePolicy {
         max_age_seconds: config
             .default_cache_max_age_secs
@@ -262,157 +261,6 @@ fn build_manifest(
     }
 
     Ok(manifest)
-}
-
-/// Compute the deterministic hash of a content file index using the canonical Norito encoding.
-///
-/// # Errors
-///
-/// Returns [`Error::InvariantViolation`] when encoding fails.
-pub fn hash_index(files: &[ContentFileEntry]) -> Result<[u8; 32], Error> {
-    let buf = Encode::encode(&files.to_vec());
-    Ok(hash_bytes(&buf))
-}
-
-/// Public to allow tooling (CLI/xtask) to build manifests using the same parser.
-///
-/// # Errors
-///
-/// Returns [`Error`] when the tarball is malformed or exceeds configured limits.
-pub fn parse_tar_index(
-    tarball: &[u8],
-    max_files: u32,
-    max_path_len: u32,
-    config: &iroha_config::parameters::actual::Content,
-) -> Result<Vec<ContentFileEntry>, Error> {
-    const HEADER_LEN: usize = 512;
-    if tarball.len() < HEADER_LEN {
-        return Err(Error::InvariantViolation(
-            "tarball too small to contain header".into(),
-        ));
-    }
-
-    let mut entries = Vec::new();
-    let mut offset: usize = 0;
-    while offset + HEADER_LEN <= tarball.len() {
-        let header = &tarball[offset..offset + HEADER_LEN];
-        if header.iter().all(|b| *b == 0) {
-            break;
-        }
-
-        let name_raw = &header[0..100];
-        let size_raw = &header[124..136];
-        let typeflag = header[156];
-        let prefix_raw = &header[345..500];
-
-        if !matches!(typeflag, 0 | b'0') {
-            return Err(Error::InvariantViolation(
-                "only regular files are supported in content bundles".into(),
-            ));
-        }
-
-        let name = parse_tar_string(name_raw)?;
-        let prefix = parse_tar_string(prefix_raw)?;
-        let path = if prefix.is_empty() {
-            name
-        } else {
-            format!("{prefix}/{name}")
-        };
-
-        if path.is_empty() {
-            return Err(Error::InvariantViolation("empty path in tar entry".into()));
-        }
-        let path_len = u32::try_from(path.len())
-            .map_err(|_| Error::InvariantViolation("tar path length overflow".into()))?;
-        if path_len > max_path_len {
-            return Err(Error::InvariantViolation(
-                format!("path exceeds max length ({path_len} > {max_path_len})").into(),
-            ));
-        }
-
-        let size = parse_tar_size(size_raw)?;
-        let data_start = offset
-            .checked_add(HEADER_LEN)
-            .ok_or_else(|| Error::InvariantViolation("tar header overflow".into()))?;
-        let size_usize = usize::try_from(size)
-            .map_err(|_| Error::InvariantViolation("tar payload size overflow".into()))?;
-        let data_end = data_start
-            .checked_add(size_usize)
-            .ok_or_else(|| Error::InvariantViolation("tar payload overflow".into()))?;
-        if data_end > tarball.len() {
-            return Err(Error::InvariantViolation(
-                "tar entry exceeds archive length".into(),
-            ));
-        }
-
-        let payload = &tarball[data_start..data_end];
-        let file_hash = hash_file(payload);
-        entries.push(ContentFileEntry {
-            path,
-            offset: data_start as u64,
-            length: size,
-            file_hash,
-        });
-
-        let entry_count = u32::try_from(entries.len())
-            .map_err(|_| Error::InvariantViolation("too many tar entries".into()))?;
-        if entry_count > max_files {
-            return Err(Error::InvariantViolation(
-                "tarball exceeds maximum file count".into(),
-            ));
-        }
-
-        let padding = size_usize.div_ceil(HEADER_LEN) * HEADER_LEN;
-        offset = data_start + padding;
-    }
-
-    if entries.is_empty() {
-        return Err(Error::InvariantViolation(
-            "content bundle contains no files".into(),
-        ));
-    }
-
-    if tarball.len() as u64 > config.max_bundle_bytes {
-        return Err(Error::InvariantViolation(
-            "content tarball exceeds configured size".into(),
-        ));
-    }
-
-    Ok(entries)
-}
-
-fn parse_tar_string(bytes: &[u8]) -> Result<String, Error> {
-    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
-    let raw = &bytes[..end];
-    let s = str::from_utf8(raw)
-        .map_err(|_| Error::InvariantViolation("tar header field is not utf-8".into()))?
-        .trim()
-        .to_string();
-    Ok(s)
-}
-
-fn parse_tar_size(bytes: &[u8]) -> Result<u64, Error> {
-    let trimmed = bytes
-        .iter()
-        .take_while(|b| b.is_ascii_digit() || **b == b' ')
-        .copied()
-        .collect::<Vec<_>>();
-    let s = str::from_utf8(&trimmed)
-        .map_err(|_| Error::InvariantViolation("tar size field invalid utf-8".into()))?
-        .trim();
-    u64::from_str_radix(s, 8)
-        .map_err(|_| Error::InvariantViolation("invalid tar size field".into()))
-}
-
-fn hash_file(bytes: &[u8]) -> [u8; 32] {
-    hash_bytes(bytes)
-}
-
-fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
-    let hash = Hash::new(bytes);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(hash.as_ref());
-    out
 }
 
 fn compute_chunk_root(chunks: &[[u8; 32]]) -> [u8; 32] {
@@ -505,10 +353,7 @@ mod tests {
         let stored = tx.world.content_bundles.get(&bundle_id).cloned().unwrap();
         assert_eq!(stored.total_bytes, tar.len() as u64);
         assert_eq!(stored.files.len(), 2);
-        assert_eq!(
-            stored.manifest.index_hash,
-            hash_index(&stored.files).expect("compute index hash")
-        );
+        assert_eq!(stored.manifest.index_hash, hash_index(&stored.files));
         assert_eq!(stored.manifest.cache.max_age_seconds, 300);
         assert!(stored.manifest.cache.immutable);
         assert!(!stored.chunk_hashes.is_empty());

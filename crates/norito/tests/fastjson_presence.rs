@@ -29,11 +29,7 @@ impl JsonDeserialize for DemoOpt {
                 "opt" => {
                     p.skip_ws();
                     // Accept null for None; else parse u64
-                    if p.input_from_pos().as_bytes().starts_with(b"null") {
-                        p.consume_char(b'n')?;
-                        p.consume_char(b'u')?;
-                        p.consume_char(b'l')?;
-                        p.consume_char(b'l')?;
+                    if p.try_consume_null()? {
                         opt = Some(None);
                     } else {
                         opt = Some(Some(p.parse_u64()?));
@@ -105,43 +101,11 @@ fn missing_required_field_errors() {
     assert!(msg.contains("missing field `name`"), "msg was: {msg}");
 }
 
-#[derive(Debug, PartialEq, norito::derive::FastJson, norito::derive::FastJsonWrite)]
-struct DemoDup {
-    id: u64,
-    name: String,
-}
-
-impl JsonDeserialize for DemoDup {
-    fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, norito::json::Error> {
-        p.skip_ws();
-        p.consume_char(b'{')?;
-        let mut id = None;
-        let mut name = None;
-        loop {
-            p.skip_ws();
-            if p.try_consume_char(b'}')? {
-                break;
-            }
-            let k = p.parse_key()?;
-            match k.as_ref() {
-                "id" => id = Some(p.parse_u64()?),
-                "name" => name = Some(p.parse_string()?),
-                _ => return Err(norito::json::Error::Message("unexpected key".into())),
-            }
-            let _ = p.consume_comma_if_present()?;
-        }
-        Ok(DemoDup {
-            id: id.unwrap(),
-            name: name.unwrap(),
-        })
-    }
-}
-
 #[test]
 fn duplicate_field_detection() {
     // Duplicate key "id"
     let s = r#"{"id":1,"id":2,"name":"a"}"#;
-    let err = from_json_fast::<DemoDup>(s).expect_err("should detect duplicate");
+    let err = from_json_fast::<DemoReq>(s).expect_err("should detect duplicate");
     let msg = format!("{err}");
     assert!(msg.contains("duplicate field `id`"), "msg was: {msg}");
 }

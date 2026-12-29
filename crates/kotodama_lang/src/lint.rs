@@ -2251,7 +2251,48 @@ fn warn_if_unused_pointer_call(
 mod tests {
     use super::*;
     use crate::{i18n::Language, parser::parse_test_fragment as parse};
-    use iroha_data_model::DomainId;
+    use iroha_data_model::{
+        DomainId,
+        account::AccountId,
+        asset::{AssetDefinitionId, id::AssetId},
+    };
+
+    fn lint(source: &str, parse_context: &str) -> Vec<LintWarning> {
+        lint_program(&parse(source).expect(parse_context))
+    }
+
+    fn lint_unwrapped(source: &str) -> Vec<LintWarning> {
+        lint_program(&parse(source).unwrap())
+    }
+
+    fn has_warning(warnings: &[LintWarning], code: &str) -> bool {
+        warnings.iter().any(|warning| warning.code == code)
+    }
+
+    fn source_has_warning(source: &str, parse_context: &str, code: &str) -> bool {
+        has_warning(&lint(source, parse_context), code)
+    }
+
+    fn has_opaque_warning(source: &str, parse_context: &str) -> bool {
+        source_has_warning(source, parse_context, "opaque-access-hints")
+    }
+
+    fn unwrapped_source_has_warning(source: &str, code: &str) -> bool {
+        has_warning(&lint_unwrapped(source), code)
+    }
+
+    fn rose_asset_id() -> AssetId {
+        let account = AccountId::new(
+            "ed0120A98BAFB0663CE08D75EBD506FEC38A84E576A7C9B0897693ED4B04FD9EF2D18D"
+                .parse()
+                .expect("public key"),
+        );
+        let asset_definition = AssetDefinitionId::new(
+            DomainId::try_new("wonderland", "universal").unwrap(),
+            "rose".parse().unwrap(),
+        );
+        AssetId::of(asset_definition, account)
+    }
 
     #[test]
     fn record_expr_idents_collects_only_states() {
@@ -2274,7 +2315,7 @@ mod tests {
         let program = parse("state int counter; fn main() { let x = 1; }").unwrap();
         let mut warnings = Vec::new();
         lint_unused_state(&program, &mut warnings);
-        assert!(warnings.iter().any(|w| w.code == "unused-state"));
+        assert!(has_warning(&warnings, "unused-state"));
     }
 
     #[test]
@@ -2282,31 +2323,30 @@ mod tests {
         let program = parse("fn main() { return; let x = 1; }").unwrap();
         let mut warnings = Vec::new();
         lint_unreachable_after_return(&program, &mut warnings);
-        assert!(warnings.iter().any(|w| w.code == "unreachable-return"));
+        assert!(has_warning(&warnings, "unreachable-return"));
     }
 
     #[test]
     fn lint_program_combines_checks() {
-        let program = parse("state int counter; fn main() { return; let x = counter; }").unwrap();
-        let warnings = lint_program(&program);
+        let warnings = lint_unwrapped("state int counter; fn main() { return; let x = counter; }");
         assert_eq!(warnings.len(), 1, "only unreachable code should remain");
         assert_eq!(warnings[0].code, "unreachable-return");
     }
 
     #[test]
     fn lint_state_shadowing_flags_parameter() {
-        let program = parse("state int balance; fn main(int balance) {}").unwrap();
-        let warnings = lint_program(&program);
         assert!(
-            warnings.iter().any(|w| w.code == "state-shadowed"),
+            unwrapped_source_has_warning(
+                "state int balance; fn main(int balance) {}",
+                "state-shadowed"
+            ),
             "expected state-shadowed lint when parameter matches state"
         );
     }
 
     #[test]
     fn lint_unused_parameters_flags_param() {
-        let program = parse("fn main(int amount) { return; }").unwrap();
-        let warnings = lint_program(&program);
+        let warnings = lint_unwrapped("fn main(int amount) { return; }");
         let warning = warnings
             .iter()
             .find(|warning| warning.code == "unused-parameter")
@@ -2316,18 +2356,15 @@ mod tests {
 
     #[test]
     fn lint_unused_parameters_ignores_underscore() {
-        let program = parse("fn main(int _unused) {}").unwrap();
-        let warnings = lint_program(&program);
         assert!(
-            !warnings.iter().any(|w| w.code == "unused-parameter"),
+            !unwrapped_source_has_warning("fn main(int _unused) {}", "unused-parameter"),
             "underscore-prefixed arguments should not trigger unused-parameter lint"
         );
     }
 
     #[test]
     fn lint_warning_localizes_message() {
-        let program = parse("state int counter; fn main() {}").unwrap();
-        let warnings = lint_program(&program);
+        let warnings = lint_unwrapped("state int counter; fn main() {}");
         let msg = warnings
             .iter()
             .find(|w| w.code == "unused-state")
@@ -2341,92 +2378,75 @@ mod tests {
 
     #[test]
     fn lint_duplicate_pointer_literals_warns() {
-        let program = parse(
+        assert!(unwrapped_source_has_warning(
             "fn main() { let a = AccountId::parse(\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"); let b = AccountId::parse(\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"); }",
-        )
-        .unwrap();
-        let warnings = lint_program(&program);
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.code == "duplicate-pointer-literal")
-        );
+            "duplicate-pointer-literal"
+        ));
     }
 
     #[test]
     fn lint_duplicate_json_name_literals_are_allowed() {
-        let program =
-            parse(r#"fn main() { let p = json { amount: 1 }; let q = json { amount: 2 }; }"#)
-                .unwrap();
-        let warnings = lint_program(&program);
         assert!(
-            !warnings
-                .iter()
-                .any(|w| w.code == "duplicate-pointer-literal"),
+            !unwrapped_source_has_warning(
+                r#"fn main() { let p = json { amount: 1 }; let q = json { amount: 2 }; }"#,
+                "duplicate-pointer-literal"
+            ),
             "JSON field names are cheap and intentionally repeated across payload builders"
         );
     }
 
     #[test]
     fn lint_unused_pointer_constructor_warns() {
-        let program = parse(
+        assert!(unwrapped_source_has_warning(
             "fn main() { AccountId::parse(\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"); }",
-        )
-        .unwrap();
-        let warnings = lint_program(&program);
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.code == "unused-pointer-constructor")
-        );
+            "unused-pointer-constructor"
+        ));
     }
 
     #[test]
     fn lint_returned_pointer_constructor_is_consumed() {
-        let program = parse(
+        let warnings = lint_unwrapped(
             "fn account() -> AccountId { return AccountId::parse(\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"); }",
-        )
-        .unwrap();
-        let warnings = lint_program(&program);
+        );
         assert!(
-            !warnings
-                .iter()
-                .any(|warning| warning.code == "unused-pointer-constructor"),
+            !has_warning(&warnings, "unused-pointer-constructor"),
             "return values must not be reported as discarded: {warnings:?}"
         );
     }
 
     #[test]
     fn lint_nonliteral_trigger_spec_warns() {
-        let program =
-            parse("fn main() { let spec = Json::parse(\"{}\"); ledger::trigger::create(spec); }")
-                .expect("parse trigger");
-        let warnings = lint_program(&program);
-        assert!(warnings.iter().any(|w| w.code == "nonliteral-trigger-spec"));
+        assert!(source_has_warning(
+            "fn main() { let spec = Json::parse(\"{}\"); ledger::trigger::create(spec); }",
+            "parse trigger",
+            "nonliteral-trigger-spec"
+        ));
     }
 
     #[test]
     fn lint_literal_trigger_spec_is_silent() {
-        let program = parse("fn main() { ledger::trigger::create(Json::parse(\"{}\")); }")
-            .expect("parse trigger");
-        let warnings = lint_program(&program);
-        assert!(!warnings.iter().any(|w| w.code == "nonliteral-trigger-spec"));
+        assert!(!source_has_warning(
+            "fn main() { ledger::trigger::create(Json::parse(\"{}\")); }",
+            "parse trigger",
+            "nonliteral-trigger-spec"
+        ));
     }
 
     #[test]
     fn lint_nonliteral_state_map_key_is_silent() {
-        let program =
-            parse("state StateMap<int, int> Foo; fn main() { let k = 1; let _x = Foo.get(k); }")
-                .expect("parse map");
-        let warnings = lint_program(&program);
+        let warnings = lint(
+            "state StateMap<int, int> Foo; fn main() { let k = 1; let _x = Foo.get(k); }",
+            "parse map",
+        );
         assert!(warnings.is_empty());
     }
 
     #[test]
     fn lint_literal_state_map_key_is_silent() {
-        let program = parse("state StateMap<int, int> Foo; fn main() { let _x = Foo.get(1); }")
-            .expect("parse map");
-        let warnings = lint_program(&program);
+        let warnings = lint(
+            "state StateMap<int, int> Foo; fn main() { let _x = Foo.get(1); }",
+            "parse map",
+        );
         assert!(warnings.is_empty());
     }
 
@@ -2444,11 +2464,12 @@ fn main(Name k) { let _x = Foo.get(k); }"#,
     #[test]
     fn lint_nonliteral_state_path_warns() {
         for call in ["state::get(p)", "state::set(p, 1)", "state::delete(p)"] {
-            let program =
-                parse(&format!("fn main(bytes p) {{ {call}; }}")).expect("parse state path");
-            let warnings = lint_program(&program);
             assert!(
-                warnings.iter().any(|w| w.code == "nonliteral-state-path"),
+                source_has_warning(
+                    &format!("fn main(bytes p) {{ {call}; }}"),
+                    "parse state path",
+                    "nonliteral-state-path",
+                ),
                 "missing canonical state-path warning for {call}"
             );
         }
@@ -2461,10 +2482,12 @@ fn main(Name k) { let _x = Foo.get(k); }"#,
             "state::set(Name::parse(\"foo\").path(1), b\"value\")",
             "state::delete(Name::parse(\"foo\").path(1))",
         ] {
-            let program = parse(&format!("fn main() {{ {call}; }}")).expect("parse state path");
-            let warnings = lint_program(&program);
             assert!(
-                !warnings.iter().any(|w| w.code == "nonliteral-state-path"),
+                !source_has_warning(
+                    &format!("fn main() {{ {call}; }}"),
+                    "parse state path",
+                    "nonliteral-state-path",
+                ),
                 "literal canonical state path unexpectedly warned for {call}"
             );
         }
@@ -2472,64 +2495,59 @@ fn main(Name k) { let _x = Foo.get(k); }"#,
 
     #[test]
     fn lint_opaque_access_hints_warns() {
-        let program =
-            parse("fn main() { execute_query(Json::parse(\"{}\")); }").expect("parse opaque call");
-        let warnings = lint_program(&program);
-        assert!(warnings.iter().any(|w| w.code == "opaque-access-hints"));
+        assert!(has_opaque_warning(
+            "fn main() { execute_query(Json::parse(\"{}\")); }",
+            "parse opaque call"
+        ));
     }
 
     #[test]
     fn lint_nft_set_metadata_is_precise_access() {
-        let program = parse(
+        assert!(!has_opaque_warning(
             r#"fn main() {
   nft_set_metadata(NftId::parse("n0$wonderland.universal"), Name::parse("dpn_metadata"), Json::parse("{}"));
 }"#,
-        )
-        .expect("parse nft_set_metadata call");
-        let warnings = lint_program(&program);
-        assert!(!warnings.iter().any(|w| w.code == "opaque-access-hints"));
+            "parse nft_set_metadata call"
+        ));
     }
 
     #[test]
     fn lint_asset_registration_helpers_are_precise_access() {
-        let program = parse(
-            r#"
+        assert!(
+            !has_opaque_warning(
+                r#"
 fn main(AssetDefinitionId asset, AccountId owner) {
   register_asset(asset, "ROSE", 0, 1);
   create_new_asset(asset, "ROSE", 1, owner, 1);
 }
 "#,
-        )
-        .expect("parse asset registration helpers");
-        let warnings = lint_program(&program);
-        assert!(
-            !warnings.iter().any(|w| w.code == "opaque-access-hints"),
+                "parse asset registration helpers",
+            ),
             "asset registration helpers should use compiler-derived asset keys"
         );
     }
 
     #[test]
     fn lint_subscription_helpers_are_precise_access() {
-        let program = parse(
-            r#"
+        assert!(
+            !has_opaque_warning(
+                r#"
 fn main() {
   subscription_bill();
   subscription_record_usage();
 }
 "#,
-        )
-        .expect("parse subscription helpers");
-        let warnings = lint_program(&program);
-        assert!(
-            !warnings.iter().any(|w| w.code == "opaque-access-hints"),
+                "parse subscription helpers",
+            ),
             "subscription helpers should use fixed compiler-derived context keys"
         );
     }
 
     #[test]
     fn lint_inline_zk_builders_are_precise_access() {
-        let program = parse(
-            r#"
+        assert!(
+            !has_opaque_warning(
+                r#"
 fn main() {
   let _ballot = build_submit_ballot_inline(
     "election",
@@ -2550,19 +2568,17 @@ fn main() {
   );
 }
 "#,
-        )
-        .expect("parse inline ZK builders");
-        let warnings = lint_program(&program);
-        assert!(
-            !warnings.iter().any(|w| w.code == "opaque-access-hints"),
+                "parse inline ZK builders",
+            ),
             "inline ZK builders only construct payloads and should not warn about access hints"
         );
     }
 
     #[test]
     fn lint_transfer_domain_literal_target_is_precise_access() {
-        let program = parse(
-            r#"
+        assert!(
+            !has_opaque_warning(
+                r#"
 fn main() {
   ledger::domain::transfer(
     source: context::authority(),
@@ -2571,37 +2587,33 @@ fn main() {
   );
 }
 "#,
-        )
-        .expect("parse literal transfer_domain helper");
-        let warnings = lint_program(&program);
-        assert!(
-            !warnings.iter().any(|w| w.code == "opaque-access-hints"),
+                "parse literal transfer_domain helper",
+            ),
             "literal transfer_domain access should be compiler-derived"
         );
     }
 
     #[test]
     fn lint_transfer_domain_dynamic_target_still_warns() {
-        let program = parse(
-            r#"
+        assert!(
+            has_opaque_warning(
+                r#"
 fn main() {
   let target = context::authority();
   ledger::domain::transfer(source: context::authority(), domain: DomainId::parse("wonderland.universal"), destination: target);
 }
 "#,
-        )
-        .expect("parse dynamic transfer_domain helper");
-        let warnings = lint_program(&program);
-        assert!(
-            warnings.iter().any(|w| w.code == "opaque-access-hints"),
+                "parse dynamic transfer_domain helper",
+            ),
             "dynamic transfer_domain access should still warn"
         );
     }
 
     #[test]
     fn lint_native_escrow_literal_name_is_precise_access() {
-        let program = parse(
-            r#"
+        assert!(
+            !has_opaque_warning(
+                r#"
 fn main() {
   ledger::escrow::open_offer(offer: Name::parse("aitai_offer"), asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"), amount: 10);
   ledger::escrow::accept(Name::parse("aitai_offer"));
@@ -2612,48 +2624,41 @@ fn main() {
   ledger::escrow::resolve_dispute(offer: Name::parse("aitai_offer"), buyer_amount: 6, seller_amount: 4);
 }
 "#,
-        )
-        .expect("parse native escrow literal helpers");
-        let warnings = lint_program(&program);
-        assert!(
-            !warnings.iter().any(|w| w.code == "opaque-access-hints"),
+                "parse native escrow literal helpers",
+            ),
             "literal native escrow helpers should not warn"
         );
     }
 
     #[test]
     fn lint_dynamic_escrow_name_still_warns() {
-        let program = parse(
-            r#"
+        assert!(
+            has_opaque_warning(
+                r#"
 fn main() {
   let deal = Name::parse("aitai_offer");
   ledger::escrow::accept(deal);
 }
 "#,
-        )
-        .expect("parse dynamic escrow helper");
-        let warnings = lint_program(&program);
-        assert!(
-            warnings.iter().any(|w| w.code == "opaque-access-hints"),
+                "parse dynamic escrow helper",
+            ),
             "dynamic escrow names should still warn"
         );
     }
 
     #[test]
     fn lint_named_anonymous_escrow_literal_name_is_precise_access() {
-        let program = parse(
-            r#"
+        assert!(
+            !has_opaque_warning(
+                r#"
 fn main() {
   ledger::escrow::anonymous::accept(Name::parse("shielded_offer"));
   ledger::escrow::anonymous::mark_payment_sent(Name::parse("shielded_offer"));
   ledger::escrow::anonymous::open_dispute(Name::parse("shielded_offer"));
 }
 "#,
-        )
-        .expect("parse named anonymous escrow helpers");
-        let warnings = lint_program(&program);
-        assert!(
-            !warnings.iter().any(|w| w.code == "opaque-access-hints"),
+                "parse named anonymous escrow helpers",
+            ),
             "literal anonymous escrow lifecycle helpers should not warn"
         );
     }
@@ -2661,7 +2666,6 @@ fn main() {
     #[test]
     fn lint_anonymous_escrow_request_literal_is_precise_access() {
         use iroha_data_model::{
-            asset::AssetDefinitionId,
             isi::escrow::OpenAnonymousAssetEscrow,
             proof::{ProofAttachment, ProofBox, VerifyingKeyId},
         };
@@ -2694,21 +2698,19 @@ fn main() {
         let src = format!(
             r#"fn main() {{ ledger::escrow::anonymous::open_offer(b"{request_literal}"); }}"#
         );
-        let program = parse(&src).expect("parse anonymous escrow request helper");
-        let warnings = lint_program(&program);
         assert!(
-            !warnings.iter().any(|w| w.code == "opaque-access-hints"),
+            !has_opaque_warning(&src, "parse anonymous escrow request helper"),
             "decodable anonymous escrow request should not warn"
         );
     }
 
     #[test]
     fn lint_anonymous_escrow_malformed_request_still_warns() {
-        let program = parse(r#"fn main() { ledger::escrow::anonymous::open_offer(b"\x00"); }"#)
-            .expect("parse malformed anonymous escrow request helper");
-        let warnings = lint_program(&program);
         assert!(
-            warnings.iter().any(|w| w.code == "opaque-access-hints"),
+            has_opaque_warning(
+                r#"fn main() { ledger::escrow::anonymous::open_offer(b"\x00"); }"#,
+                "parse malformed anonymous escrow request helper",
+            ),
             "malformed anonymous escrow requests should still warn"
         );
     }
@@ -2725,41 +2727,23 @@ fn main() { subscription_bill(); }"#,
 
     #[test]
     fn lint_opaque_access_hints_execute_instruction_literal_is_silent() {
-        use iroha_data_model::{
-            account::AccountId,
-            asset::id::{AssetDefinitionId, AssetId},
-            isi::{InstructionBox, Mint},
-        };
+        use iroha_data_model::isi::{InstructionBox, Mint};
 
-        let account = AccountId::new(
-            "ed0120A98BAFB0663CE08D75EBD506FEC38A84E576A7C9B0897693ED4B04FD9EF2D18D"
-                .parse()
-                .expect("public key"),
-        );
-        let asset_def: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let asset_id = AssetId::of(asset_def, account);
+        let asset_id = rose_asset_id();
         let isi = InstructionBox::from(Mint::asset_quantity(1u32, asset_id));
         let bytes = norito::to_bytes(&isi).expect("encode InstructionBox");
         let hex_payload = format!("0x{}", hex::encode(bytes));
         let src = format!("fn main() {{ execute_instruction(norito_bytes(\"{hex_payload}\")); }}");
 
-        let program = parse(&src).expect("parse execute_instruction literal");
-        let warnings = lint_program(&program);
         assert!(
-            !warnings.iter().any(|w| w.code == "opaque-access-hints"),
+            !has_opaque_warning(&src, "parse execute_instruction literal"),
             "literal execute_instruction payloads should not warn"
         );
     }
 
     #[test]
     fn lint_opaque_access_hints_execute_instruction_escrow_literal_is_silent() {
-        use iroha_data_model::{
-            asset::AssetDefinitionId,
-            isi::{InstructionBox, escrow::OpenAssetEscrow},
-        };
+        use iroha_data_model::isi::{InstructionBox, escrow::OpenAssetEscrow};
         let escrow_name: iroha_data_model::name::Name = "aitai_offer".parse().expect("escrow name");
         let escrow_id = iroha_data_model::escrow::EscrowId::from_kotodama_name(&escrow_name);
         let asset_def: AssetDefinitionId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
@@ -2770,10 +2754,8 @@ fn main() { subscription_bill(); }"#,
         let hex_payload = format!("0x{}", hex::encode(bytes));
         let src = format!("fn main() {{ execute_instruction(norito_bytes(\"{hex_payload}\")); }}");
 
-        let program = parse(&src).expect("parse escrow execute_instruction literal");
-        let warnings = lint_program(&program);
         assert!(
-            !warnings.iter().any(|w| w.code == "opaque-access-hints"),
+            !has_opaque_warning(&src, "parse escrow execute_instruction literal"),
             "literal escrow execute_instruction payloads should not warn"
         );
     }
@@ -2781,22 +2763,11 @@ fn main() { subscription_bill(); }"#,
     #[test]
     fn lint_opaque_access_hints_execute_query_literal_is_silent() {
         use iroha_data_model::{
-            account::AccountId,
-            asset::id::{AssetDefinitionId, AssetId},
             query::asset::FindAssetById,
             query::{QueryRequest, SingularQueryBox},
         };
 
-        let account = AccountId::new(
-            "ed0120A98BAFB0663CE08D75EBD506FEC38A84E576A7C9B0897693ED4B04FD9EF2D18D"
-                .parse()
-                .expect("public key"),
-        );
-        let asset_def: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let asset_id = AssetId::of(asset_def, account);
+        let asset_id = rose_asset_id();
         let request = QueryRequest::Singular(SingularQueryBox::FindAssetById(FindAssetById::new(
             asset_id,
         )));
@@ -2804,10 +2775,8 @@ fn main() { subscription_bill(); }"#,
         let hex_payload = format!("0x{}", hex::encode(bytes));
         let src = format!("fn main() {{ execute_query(norito_bytes(\"{hex_payload}\")); }}");
 
-        let program = parse(&src).expect("parse execute_query literal");
-        let warnings = lint_program(&program);
         assert!(
-            !warnings.iter().any(|w| w.code == "opaque-access-hints"),
+            !has_opaque_warning(&src, "parse execute_query literal"),
             "literal execute_query payloads should not warn"
         );
     }

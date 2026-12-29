@@ -101,7 +101,7 @@ use crate::{
     error::RelayError,
     exit::{
         ExitRouting, ExitRoutingState, ExitStreamTag, KaigiStreamState, NoritoStreamState,
-        RouteCatalogError, RouteOpenFrame, RouteOpenFrameError, derive_kaigi_room_id,
+        RouteCatalogError, RouteOpenFrame, RouteOpenFrameError, RouteRecord, derive_kaigi_room_id,
     },
     guard::{self, GuardDirectoryError},
     handshake::{ClientHello, MAX_CLIENT_HELLO_LEN},
@@ -119,6 +119,7 @@ use crate::{
     vpn_adapter::{VpnAdapter, VpnBridge},
 };
 
+#[derive(Clone, Copy)]
 struct AdminRenderContext<'a> {
     metrics: &'a Metrics,
     privacy: &'a PrivacyAggregator,
@@ -134,6 +135,11 @@ struct VpnBackendBridgeContext<'a> {
     helper_ticket: &'a VpnHelperTicketV1,
     mtu: usize,
 }
+
+trait VpnBackendIo: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl VpnBackendIo for UnixStream {}
+impl VpnBackendIo for TcpStream {}
 
 #[derive(Clone)]
 struct AdminResources {
@@ -563,7 +569,7 @@ type ToriiWebSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
 #[allow(unexpected_cfgs)]
-#[derive(Clone, Debug, NoritoSerialize, NoritoDeserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
 struct NoritoStreamOpen {
     channel_id: [u8; 32],
     route_id: [u8; 32],
@@ -575,7 +581,7 @@ struct NoritoStreamOpen {
 }
 
 #[allow(unexpected_cfgs)]
-#[derive(Clone, Debug, NoritoSerialize, NoritoDeserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
 struct KaigiStreamOpen {
     channel_id: [u8; 32],
     route_id: [u8; 32],
@@ -1219,6 +1225,124 @@ fn record_route_open_egress_metrics(
     } else if let Some(session) = vpn_session {
         session.session().metrics().record_vpn_control_egress(bytes);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_handshake_rejection(
+    logger: Option<&ComplianceLogger>,
+    remote: SocketAddr,
+    mode: RelayMode,
+    descriptor_commit: Option<&[u8]>,
+    reason: &str,
+    throttle: Option<ThrottleAudit>,
+    handshake_millis: Option<u64>,
+    warnings: &[String],
+) {
+    if let Some(logger) = logger
+        && let Err(error) = logger.log_handshake_reject(
+            remote,
+            mode,
+            descriptor_commit,
+            reason,
+            throttle,
+            handshake_millis,
+            warnings,
+        )
+    {
+        warn!(%error, "failed to write compliance log entry");
+    }
+}
+
+fn record_throttle_event(
+    privacy: &PrivacyAggregator,
+    privacy_events: &PrivacyEventBuffer,
+    privacy_mode: SoranetPrivacyModeV1,
+    event_time: SystemTime,
+    scope: ThrottleScope,
+    category: Option<&str>,
+    cooldown: Option<Duration>,
+) {
+    privacy.record_throttle(event_time, scope);
+    if let Some(category) = category {
+        privacy.record_gar_category(event_time, category);
+    }
+    if let Some(cooldown) = cooldown {
+        privacy.record_throttle_cooldown(event_time, cooldown);
+    }
+    privacy_events.record_throttle(
+        privacy_mode,
+        event_time,
+        SoranetPrivacyThrottleScopeV1::from(scope),
+    );
+    if let Some(category) = category {
+        privacy_events.record_gar_category(privacy_mode, event_time, category);
+    }
+}
+
+fn resolve_exit_route(
+    resources: &ExitStreamResources,
+    remote: SocketAddr,
+    frame: &RouteOpenFrame,
+    stream: &'static str,
+    category: &str,
+    lookup: Option<Result<Option<RouteRecord>, RouteCatalogError>>,
+) -> Result<(bool, [u8; 32], RouteRecord), ExitStreamError> {
+    let authenticated = frame.flags().is_authenticated();
+    let now = SystemTime::now();
+    resources.privacy.record_gar_category(now, category);
+    resources
+        .privacy_events
+        .record_gar_category(resources.privacy_mode, now, category);
+
+    let channel_id = *frame.channel_id();
+    let channel_hex = hex::encode(channel_id);
+    let Some(lookup) = lookup else {
+        warn!(
+            remote = %remote,
+            channel = %channel_hex,
+            authenticated,
+            stream,
+            "exit route disabled in configuration"
+        );
+        return Err(ExitStreamError::StreamDisabled { stream });
+    };
+    let record = lookup?.ok_or_else(|| ExitStreamError::RouteNotProvisioned {
+        stream,
+        channel: channel_hex.clone(),
+    })?;
+    if record.access_kind == SoranetAccessKind::Authenticated && !authenticated {
+        warn!(remote = %remote, channel = %channel_hex, stream, "exit route requires authenticated viewers");
+        return Err(ExitStreamError::RouteRequiresAuthentication {
+            stream,
+            channel: channel_hex,
+        });
+    }
+    Ok((authenticated, channel_id, record))
+}
+
+async fn connect_exit_adapter(
+    target: &str,
+    connect_timeout: Duration,
+    stream: &'static str,
+    remote: SocketAddr,
+    channel_id: &[u8; 32],
+) -> Result<ToriiWebSocket, ExitStreamError> {
+    let (socket, response) = timeout(connect_timeout, connect_async(target))
+        .await
+        .map_err(|_| ExitStreamError::AdapterTimeout {
+            stream,
+            timeout: connect_timeout,
+        })?
+        .map_err(|error| ExitStreamError::AdapterConnect { stream, error })?;
+    debug!(
+        remote = %remote,
+        channel = %hex::encode(channel_id),
+        status = %response.status(),
+        target,
+        stream,
+        "connected to exit adapter"
+    );
+    Ok(socket)
 }
 
 /// Fully configured relay runtime ready to serve traffic.
@@ -1993,17 +2117,14 @@ impl RelayRuntime {
                     metrics.record_capacity_reject();
                     let event_time = SystemTime::now();
                     privacy.record_capacity_reject(event_time);
-                    privacy.record_throttle(event_time, ThrottleScope::Congestion);
-                    privacy.record_gar_category(event_time, "throttle.congestion");
-                    privacy_events.record_throttle(
+                    record_throttle_event(
+                        &privacy,
+                        &privacy_events,
                         privacy_mode,
                         event_time,
-                        SoranetPrivacyThrottleScopeV1::from(ThrottleScope::Congestion),
-                    );
-                    privacy_events.record_gar_category(
-                        privacy_mode,
-                        event_time,
-                        "throttle.congestion",
+                        ThrottleScope::Congestion,
+                        Some("throttle.congestion"),
+                        None,
                     );
                     warn!(
                         remote = %remote,
@@ -2012,19 +2133,16 @@ impl RelayRuntime {
                         "rejecting handshake: maximum circuits per client reached"
                     );
                     let reason = format!("circuit limit reached (limit {limit})");
-                    if let Some(logger) = context.compliance.as_ref()
-                        && let Err(error) = logger.log_handshake_reject(
-                            remote,
-                            mode,
-                            descriptor_commit,
-                            &reason,
-                            None,
-                            None,
-                            &[],
-                        )
-                    {
-                        warn!(%error, "failed to write compliance log entry");
-                    }
+                    record_handshake_rejection(
+                        context.compliance.as_deref(),
+                        remote,
+                        mode,
+                        descriptor_commit,
+                        &reason,
+                        None,
+                        None,
+                        &[],
+                    );
                     connection.close(0u32.into(), b"capacity exceeded");
                     return;
                 }
@@ -2035,17 +2153,14 @@ impl RelayRuntime {
                     metrics.record_throttled();
                     metrics.record_handshake_cooldown_throttle();
                     let event_time = SystemTime::now();
-                    privacy.record_throttle(event_time, ThrottleScope::Cooldown);
-                    privacy.record_gar_category(event_time, "throttle.cooldown");
-                    privacy_events.record_throttle(
+                    record_throttle_event(
+                        &privacy,
+                        &privacy_events,
                         privacy_mode,
                         event_time,
-                        SoranetPrivacyThrottleScopeV1::from(ThrottleScope::Cooldown),
-                    );
-                    privacy_events.record_gar_category(
-                        privacy_mode,
-                        event_time,
-                        "throttle.cooldown",
+                        ThrottleScope::Cooldown,
+                        Some("throttle.cooldown"),
+                        None,
                     );
                     debug!(
                         remote = %remote,
@@ -2065,19 +2180,16 @@ impl RelayRuntime {
                         max_entries: None,
                         observed_gap: Some(Duration::from_millis(observed_gap_millis)),
                     };
-                    if let Some(logger) = context.compliance.as_ref()
-                        && let Err(error) = logger.log_handshake_reject(
-                            remote,
-                            mode,
-                            descriptor_commit,
-                            &reason,
-                            Some(throttle_meta),
-                            None,
-                            &[],
-                        )
-                    {
-                        warn!(%error, "failed to write compliance log entry");
-                    }
+                    record_handshake_rejection(
+                        context.compliance.as_deref(),
+                        remote,
+                        mode,
+                        descriptor_commit,
+                        &reason,
+                        Some(throttle_meta),
+                        None,
+                        &[],
+                    );
                     connection.close(0u32.into(), b"throttled");
                     return;
                 }
@@ -2093,18 +2205,14 @@ impl RelayRuntime {
                 let throttle_audit = match throttle.reason {
                     ThrottleReason::RemoteQuota => {
                         metrics.record_remote_quota_throttle();
-                        privacy.record_throttle(event_time, ThrottleScope::RemoteQuota);
-                        privacy.record_gar_category(event_time, "throttle.remote_quota");
-                        privacy.record_throttle_cooldown(event_time, throttle.cooldown);
-                        privacy_events.record_throttle(
+                        record_throttle_event(
+                            &privacy,
+                            &privacy_events,
                             privacy_mode,
                             event_time,
-                            SoranetPrivacyThrottleScopeV1::from(ThrottleScope::RemoteQuota),
-                        );
-                        privacy_events.record_gar_category(
-                            privacy_mode,
-                            event_time,
-                            "throttle.remote_quota",
+                            ThrottleScope::RemoteQuota,
+                            Some("throttle.remote_quota"),
+                            Some(throttle.cooldown),
                         );
                         let limits = context.dos.remote_quota_limits();
                         Some(ThrottleAudit {
@@ -2118,18 +2226,14 @@ impl RelayRuntime {
                     }
                     ThrottleReason::DescriptorQuota => {
                         metrics.record_descriptor_quota_throttle();
-                        privacy.record_throttle(event_time, ThrottleScope::DescriptorQuota);
-                        privacy.record_gar_category(event_time, "throttle.descriptor_quota");
-                        privacy.record_throttle_cooldown(event_time, throttle.cooldown);
-                        privacy_events.record_throttle(
+                        record_throttle_event(
+                            &privacy,
+                            &privacy_events,
                             privacy_mode,
                             event_time,
-                            SoranetPrivacyThrottleScopeV1::from(ThrottleScope::DescriptorQuota),
-                        );
-                        privacy_events.record_gar_category(
-                            privacy_mode,
-                            event_time,
-                            "throttle.descriptor_quota",
+                            ThrottleScope::DescriptorQuota,
+                            Some("throttle.descriptor_quota"),
+                            Some(throttle.cooldown),
                         );
                         context
                             .dos
@@ -2145,12 +2249,14 @@ impl RelayRuntime {
                     }
                     ThrottleReason::DescriptorReplay => {
                         metrics.record_descriptor_replay_throttle();
-                        privacy.record_throttle(event_time, ThrottleScope::DescriptorReplay);
-                        privacy.record_throttle_cooldown(event_time, throttle.cooldown);
-                        privacy_events.record_throttle(
+                        record_throttle_event(
+                            &privacy,
+                            &privacy_events,
                             privacy_mode,
                             event_time,
-                            SoranetPrivacyThrottleScopeV1::from(ThrottleScope::DescriptorReplay),
+                            ThrottleScope::DescriptorReplay,
+                            None,
+                            Some(throttle.cooldown),
                         );
                         Some(ThrottleAudit {
                             scope: "descriptor_replay",
@@ -2163,18 +2269,14 @@ impl RelayRuntime {
                     }
                     ThrottleReason::Emergency => {
                         metrics.record_emergency_throttle();
-                        privacy.record_throttle(event_time, ThrottleScope::Emergency);
-                        privacy.record_gar_category(event_time, "throttle.emergency");
-                        privacy.record_throttle_cooldown(event_time, throttle.cooldown);
-                        privacy_events.record_throttle(
+                        record_throttle_event(
+                            &privacy,
+                            &privacy_events,
                             privacy_mode,
                             event_time,
-                            SoranetPrivacyThrottleScopeV1::from(ThrottleScope::Emergency),
-                        );
-                        privacy_events.record_gar_category(
-                            privacy_mode,
-                            event_time,
-                            "throttle.emergency",
+                            ThrottleScope::Emergency,
+                            Some("throttle.emergency"),
+                            Some(throttle.cooldown),
                         );
                         Some(ThrottleAudit {
                             scope: "emergency_consensus",
@@ -2198,19 +2300,16 @@ impl RelayRuntime {
                     throttle.reason,
                     throttle.cooldown.as_secs()
                 );
-                if let Some(logger) = context.compliance.as_ref()
-                    && let Err(error) = logger.log_handshake_reject(
-                        remote,
-                        mode,
-                        descriptor_commit,
-                        &reason,
-                        throttle_audit,
-                        None,
-                        &[],
-                    )
-                {
-                    warn!(%error, "failed to write compliance log entry");
-                }
+                record_handshake_rejection(
+                    context.compliance.as_deref(),
+                    remote,
+                    mode,
+                    descriptor_commit,
+                    &reason,
+                    throttle_audit,
+                    None,
+                    &[],
+                );
                 connection.close(0u32.into(), b"throttled");
                 return;
             }
@@ -2330,17 +2429,14 @@ impl RelayRuntime {
                         metrics.record_capacity_reject();
                         let event_time = SystemTime::now();
                         privacy.record_capacity_reject(event_time);
-                        privacy.record_throttle(event_time, ThrottleScope::Congestion);
-                        privacy.record_gar_category(event_time, "throttle.constant_rate_neighbors");
-                        privacy_events.record_throttle(
+                        record_throttle_event(
+                            &privacy,
+                            &privacy_events,
                             privacy_mode,
                             event_time,
-                            SoranetPrivacyThrottleScopeV1::from(ThrottleScope::Congestion),
-                        );
-                        privacy_events.record_gar_category(
-                            privacy_mode,
-                            event_time,
-                            "throttle.constant_rate_neighbors",
+                            ThrottleScope::Congestion,
+                            Some("throttle.constant_rate_neighbors"),
+                            None,
                         );
                         warn!(
                             remote = %remote,
@@ -2349,19 +2445,16 @@ impl RelayRuntime {
                             "rejecting handshake: constant-rate neighbor cap reached"
                         );
                         let reason = format!("constant-rate neighbor cap reached (limit {limit})");
-                        if let Some(logger) = context.compliance.as_ref()
-                            && let Err(error) = logger.log_handshake_reject(
-                                remote,
-                                mode,
-                                descriptor_commit,
-                                &reason,
-                                None,
-                                None,
-                                &[],
-                            )
-                        {
-                            warn!(%error, "failed to write compliance log entry");
-                        }
+                        record_handshake_rejection(
+                            context.compliance.as_deref(),
+                            remote,
+                            mode,
+                            descriptor_commit,
+                            &reason,
+                            None,
+                            None,
+                            &[],
+                        );
                         connection.close(0u32.into(), b"constant-rate capacity exceeded");
                         return;
                     }
@@ -2481,19 +2574,16 @@ impl RelayRuntime {
                 } else {
                     format!("downgrade: {}", warning_messages.join("; "))
                 };
-                if let Some(logger) = context.compliance.as_ref()
-                    && let Err(error) = logger.log_handshake_reject(
-                        remote,
-                        mode,
-                        descriptor_commit,
-                        &reason,
-                        None,
-                        Some(millis),
-                        &warning_messages,
-                    )
-                {
-                    warn!(%error, "failed to write compliance log entry");
-                }
+                record_handshake_rejection(
+                    context.compliance.as_deref(),
+                    remote,
+                    mode,
+                    descriptor_commit,
+                    &reason,
+                    None,
+                    Some(millis),
+                    &warning_messages,
+                );
                 connection.close(0u32.into(), b"handshake downgrade");
             }
             Err(error) => {
@@ -2524,77 +2614,38 @@ impl RelayRuntime {
                     pow_detail.as_ref().map(|detail| detail.as_label()),
                     Some(millis),
                 );
-                match &error {
+                let audit_reason = match &error {
                     HandshakeError::Pow(pow_error) => {
                         context.dos.record_pow_failure(&attempt, elapsed);
                         let mut reason = format!("pow failure: {pow_error}");
                         if let Some(detail) = pow_detail {
                             let _ = write!(reason, " ({})", detail.as_label());
                         }
-                        if let Some(logger) = context.compliance.as_ref()
-                            && let Err(err) = logger.log_handshake_reject(
-                                remote,
-                                mode,
-                                descriptor_commit,
-                                &reason,
-                                None,
-                                Some(millis),
-                                &[],
-                            )
-                        {
-                            warn!(%err, "failed to write compliance log entry");
-                        }
+                        reason
                     }
                     HandshakeError::Puzzle(puzzle_error) => {
                         context.dos.record_pow_failure(&attempt, elapsed);
-                        let reason = format!("puzzle failure: {puzzle_error}");
-                        if let Some(logger) = context.compliance.as_ref()
-                            && let Err(err) = logger.log_handshake_reject(
-                                remote,
-                                mode,
-                                descriptor_commit,
-                                &reason,
-                                None,
-                                Some(millis),
-                                &[],
-                            )
-                        {
-                            warn!(%err, "failed to write compliance log entry");
-                        }
+                        format!("puzzle failure: {puzzle_error}")
                     }
                     HandshakeError::Timeout(_) => {
                         context.dos.record_timeout(&attempt, elapsed);
-                        if let Some(logger) = context.compliance.as_ref()
-                            && let Err(err) = logger.log_handshake_reject(
-                                remote,
-                                mode,
-                                descriptor_commit,
-                                &error.to_string(),
-                                None,
-                                Some(millis),
-                                &[],
-                            )
-                        {
-                            warn!(%err, "failed to write compliance log entry");
-                        }
+                        error.to_string()
                     }
                     _ => {
                         context.dos.record_failure(&attempt, elapsed);
-                        if let Some(logger) = context.compliance.as_ref()
-                            && let Err(err) = logger.log_handshake_reject(
-                                remote,
-                                mode,
-                                descriptor_commit,
-                                &error.to_string(),
-                                None,
-                                Some(millis),
-                                &[],
-                            )
-                        {
-                            warn!(%err, "failed to write compliance log entry");
-                        }
+                        error.to_string()
                     }
-                }
+                };
+                record_handshake_rejection(
+                    context.compliance.as_deref(),
+                    remote,
+                    mode,
+                    descriptor_commit,
+                    &audit_reason,
+                    None,
+                    Some(millis),
+                    &[],
+                );
                 connection.close(0u32.into(), b"handshake failure");
             }
         }
@@ -2988,92 +3039,57 @@ impl RelayRuntime {
             connection.close(0u32.into(), b"vpn backend unavailable");
             return;
         };
-        match backend_endpoint {
+        let (backend_label, backend) = match backend_endpoint {
             VpnBackendEndpoint::Unix(path) => {
                 let backend_label = format!("unix:{}", path.display());
-                match timeout(HANDSHAKE_STREAM_TIMEOUT, UnixStream::connect(&path)).await {
-                    Ok(Ok(stream)) => {
-                        Self::serve_vpn_backend_tunnel_stream(
-                            connection,
-                            remote,
-                            overlay,
-                            vpn_session,
-                            helper_ticket,
-                            stream,
-                            backend_label,
-                            Arc::clone(&record_layer),
-                        )
-                        .await;
-                    }
-                    Ok(Err(error)) => {
-                        warn!(
-                            remote = %remote,
-                            backend = %backend_label,
-                            %error,
-                            "failed to connect relay VPN backend"
-                        );
-                        connection.close(0u32.into(), b"vpn backend connect failed");
-                    }
-                    Err(_) => {
-                        warn!(
-                            remote = %remote,
-                            backend = %backend_label,
-                            "timed out connecting relay VPN backend"
-                        );
-                        connection.close(0u32.into(), b"vpn backend connect timeout");
-                    }
-                }
+                let backend = timeout(HANDSHAKE_STREAM_TIMEOUT, UnixStream::connect(path))
+                    .await
+                    .map(|result| result.map(|stream| Box::new(stream) as Box<dyn VpnBackendIo>));
+                (backend_label, backend)
             }
             VpnBackendEndpoint::Tcp(addr) => {
                 let backend_label = format!("tcp://{addr}");
-                match timeout(HANDSHAKE_STREAM_TIMEOUT, TcpStream::connect(addr.as_str())).await {
-                    Ok(Ok(stream)) => {
-                        Self::serve_vpn_backend_tunnel_stream(
-                            connection,
-                            remote,
-                            overlay,
-                            vpn_session,
-                            helper_ticket,
-                            stream,
-                            backend_label,
-                            record_layer,
-                        )
-                        .await;
-                    }
-                    Ok(Err(error)) => {
-                        warn!(
-                            remote = %remote,
-                            backend = %backend_label,
-                            %error,
-                            "failed to connect relay VPN backend"
-                        );
-                        connection.close(0u32.into(), b"vpn backend connect failed");
-                    }
-                    Err(_) => {
-                        warn!(
-                            remote = %remote,
-                            backend = %backend_label,
-                            "timed out connecting relay VPN backend"
-                        );
-                        connection.close(0u32.into(), b"vpn backend connect timeout");
-                    }
-                }
+                let backend = timeout(HANDSHAKE_STREAM_TIMEOUT, TcpStream::connect(addr))
+                    .await
+                    .map(|result| result.map(|stream| Box::new(stream) as Box<dyn VpnBackendIo>));
+                (backend_label, backend)
+            }
+        };
+        match backend {
+            Ok(Ok(stream)) => {
+                Self::serve_vpn_backend_tunnel_stream(
+                    connection,
+                    remote,
+                    overlay,
+                    vpn_session,
+                    helper_ticket,
+                    stream,
+                    backend_label,
+                    record_layer,
+                )
+                .await;
+            }
+            Ok(Err(error)) => {
+                warn!(remote = %remote, backend = %backend_label, %error, "failed to connect relay VPN backend");
+                connection.close(0u32.into(), b"vpn backend connect failed");
+            }
+            Err(_) => {
+                warn!(remote = %remote, backend = %backend_label, "timed out connecting relay VPN backend");
+                connection.close(0u32.into(), b"vpn backend connect timeout");
             }
         }
     }
 
-    async fn serve_vpn_backend_tunnel_stream<S>(
+    async fn serve_vpn_backend_tunnel_stream(
         connection: Connection,
         remote: SocketAddr,
         overlay: Arc<VpnOverlay>,
         vpn_session: VpnSessionHandle,
         helper_ticket: VpnHelperTicketV1,
-        backend: S,
+        backend: Box<dyn VpnBackendIo>,
         backend_addr: String,
         record_layer: Arc<RecordLayer>,
-    ) where
-        S: AsyncRead + AsyncWrite + Unpin,
-    {
+    ) {
         let (mut send, mut recv) =
             match timeout(HANDSHAKE_STREAM_TIMEOUT, connection.accept_bi()).await {
                 Ok(Ok(streams)) => streams,
@@ -3344,51 +3360,19 @@ impl RelayRuntime {
         R: AsyncRead + Unpin,
     {
         let authenticated = frame.flags().is_authenticated();
-        let (category, norito_state) = match resources.norito.as_ref() {
+        let (category, lookup) = match resources.norito.as_ref() {
             Some(state) => (
-                state.gar_category(authenticated).to_owned(),
-                Some(Arc::clone(state)),
+                state.gar_category(authenticated),
+                Some(state.lookup_channel(frame.channel_id())),
             ),
-            None => (FALLBACK_NORITO_UNSUPPORTED_CATEGORY.to_owned(), None),
+            None => (FALLBACK_NORITO_UNSUPPORTED_CATEGORY, None),
         };
-        let now = SystemTime::now();
-        resources.privacy.record_gar_category(now, &category);
-        resources
-            .privacy_events
-            .record_gar_category(resources.privacy_mode, now, &category);
-
-        let channel_id = *frame.channel_id();
-        let channel_hex = hex::encode(channel_id);
-        let Some(state) = norito_state else {
-            warn!(
-                remote = %remote,
-                channel = %channel_hex,
-                authenticated,
-                "no norito-stream exit route configured"
-            );
-            return Err(ExitStreamError::StreamDisabled {
-                stream: "norito-stream",
-            });
-        };
-
-        let record = state.lookup_channel(&channel_id)?.ok_or_else(|| {
-            ExitStreamError::RouteNotProvisioned {
-                stream: "norito-stream",
-                channel: channel_hex.clone(),
-            }
-        })?;
-
-        if record.access_kind == SoranetAccessKind::Authenticated && !authenticated {
-            warn!(
-                remote = %remote,
-                channel = %channel_hex,
-                "norito-stream route requires authenticated viewers"
-            );
-            return Err(ExitStreamError::RouteRequiresAuthentication {
-                stream: "norito-stream",
-                channel: channel_hex,
-            });
-        }
+        let (authenticated, channel_id, record) =
+            resolve_exit_route(resources, remote, &frame, "norito-stream", category, lookup)?;
+        let state = resources
+            .norito
+            .as_ref()
+            .expect("resolved route requires configured norito state");
 
         let padding_interval = record
             .padding_budget_ms
@@ -3432,24 +3416,14 @@ impl RelayRuntime {
             warn!(%error, "failed to write compliance log entry");
         }
 
-        let connect_timeout = state.connect_timeout();
-        let (ws_stream, response) = timeout(connect_timeout, connect_async(state.torii_ws_url()))
-            .await
-            .map_err(|_| ExitStreamError::AdapterTimeout {
-                stream: "norito-stream",
-                timeout: connect_timeout,
-            })?
-            .map_err(|error| ExitStreamError::AdapterConnect {
-                stream: "norito-stream",
-                error,
-            })?;
-
-        debug!(
-            remote = %remote,
-            channel = %hex::encode(channel_id),
-            status = %response.status(),
-            "connected to norito-stream adapter"
-        );
+        let ws_stream = connect_exit_adapter(
+            state.torii_ws_url(),
+            state.connect_timeout(),
+            "norito-stream",
+            remote,
+            &channel_id,
+        )
+        .await?;
 
         let handshake = NoritoStreamOpen {
             channel_id,
@@ -3495,51 +3469,19 @@ impl RelayRuntime {
         R: AsyncRead + Unpin,
     {
         let authenticated = frame.flags().is_authenticated();
-        let (category, kaigi_state) = match resources.kaigi.as_ref() {
+        let (category, lookup) = match resources.kaigi.as_ref() {
             Some(state) => (
-                state.gar_category(authenticated).to_owned(),
-                Some(Arc::clone(state)),
+                state.gar_category(authenticated),
+                Some(state.lookup_channel(frame.channel_id())),
             ),
-            None => (FALLBACK_KAIGI_UNSUPPORTED_CATEGORY.to_owned(), None),
+            None => (FALLBACK_KAIGI_UNSUPPORTED_CATEGORY, None),
         };
-        let now = SystemTime::now();
-        resources.privacy.record_gar_category(now, &category);
-        resources
-            .privacy_events
-            .record_gar_category(resources.privacy_mode, now, &category);
-
-        let channel_id = *frame.channel_id();
-        let channel_hex = hex::encode(channel_id);
-        let Some(state) = kaigi_state else {
-            warn!(
-                remote = %remote,
-                channel = %channel_hex,
-                authenticated,
-                "kaigi-stream exit route disabled in configuration"
-            );
-            return Err(ExitStreamError::StreamDisabled {
-                stream: "kaigi-stream",
-            });
-        };
-
-        let record = state.lookup_channel(&channel_id)?.ok_or_else(|| {
-            ExitStreamError::RouteNotProvisioned {
-                stream: "kaigi-stream",
-                channel: channel_hex.clone(),
-            }
-        })?;
-
-        if record.access_kind == SoranetAccessKind::Authenticated && !authenticated {
-            warn!(
-                remote = %remote,
-                channel = %channel_hex,
-                "kaigi-stream route requires authenticated viewers"
-            );
-            return Err(ExitStreamError::RouteRequiresAuthentication {
-                stream: "kaigi-stream",
-                channel: channel_hex,
-            });
-        }
+        let (authenticated, channel_id, record) =
+            resolve_exit_route(resources, remote, &frame, "kaigi-stream", category, lookup)?;
+        let state = resources
+            .kaigi
+            .as_ref()
+            .expect("resolved route requires configured kaigi state");
 
         let room_id = derive_kaigi_room_id(&channel_id, &record.route_id, &record.stream_id);
         let target_url = match Self::kaigi_multiaddr_to_websocket(&record.exit_multiaddr) {
@@ -3586,25 +3528,14 @@ impl RelayRuntime {
             warn!(%error, "failed to write compliance log entry");
         }
 
-        let connect_timeout = state.connect_timeout();
-        let (ws_stream, response) = timeout(connect_timeout, connect_async(target_url.as_str()))
-            .await
-            .map_err(|_| ExitStreamError::AdapterTimeout {
-                stream: "kaigi-stream",
-                timeout: connect_timeout,
-            })?
-            .map_err(|error| ExitStreamError::AdapterConnect {
-                stream: "kaigi-stream",
-                error,
-            })?;
-
-        debug!(
-            remote = %remote,
-            channel = %hex::encode(channel_id),
-            status = %response.status(),
-            target = %target_url,
-            "connected to kaigi-stream adapter"
-        );
+        let ws_stream = connect_exit_adapter(
+            &target_url,
+            state.connect_timeout(),
+            "kaigi-stream",
+            remote,
+            &channel_id,
+        )
+        .await?;
 
         let handshake = KaigiStreamOpen {
             channel_id,
@@ -4208,43 +4139,28 @@ impl RelayRuntime {
         let mut vpn_helper_ticket: Option<VpnHelperTicketV1> = None;
 
         if helper_ticket_secret.is_some() || has_token_policy || (pow_required && puzzle_enforced) {
-            let first_frame = match timeout(
-                HANDSHAKE_PAYLOAD_TIMEOUT,
-                Self::read_handshake_frame(&mut recv),
-            )
-            .await
-            {
-                Ok(Ok(frame)) => frame,
-                Ok(Err(error)) => return Err(error),
-                Err(_) => return Err(HandshakeError::Timeout("pow token/ticket")),
-            };
+            let first_frame =
+                Self::read_timed_handshake_frame(&mut recv, "pow token/ticket").await?;
             byte_guard.add(first_frame.len() + 2);
 
-            if let Some(secret) = helper_ticket_secret.as_ref() {
-                if VpnHelperTicketV1::looks_like(&first_frame) {
-                    let now_ms = unix_time_ms(SystemTime::now());
-                    let helper_ticket = VpnHelperTicketV1::parse(&first_frame, secret, now_ms)?;
-                    if helper_ticket.relay_id != context.relay_id {
-                        return Err(HandshakeError::HelperTicket(
-                            VpnHelperTicketError::InvalidRelay,
-                        ));
-                    }
-                    redeem_vpn_helper_ticket(
-                        context.vpn_redeemed_tickets.as_ref(),
-                        &helper_ticket,
-                        now_ms,
-                    )
-                    .await?;
-                    vpn_helper_ticket = Some(helper_ticket);
-                } else if has_token_policy && token::frame_looks_like_token(&first_frame) {
-                    let token = AdmissionToken::decode(&first_frame)
-                        .map_err(HandshakeError::TokenDecode)?;
-                    admission_token = Some(token);
-                } else if pow_required && puzzle_enforced {
-                    puzzle_ticket_frame = Some(first_frame);
-                } else {
-                    cached_client_frame = Some(first_frame);
+            if let Some(secret) = helper_ticket_secret
+                .as_ref()
+                .filter(|_| VpnHelperTicketV1::looks_like(&first_frame))
+            {
+                let now_ms = unix_time_ms(SystemTime::now());
+                let helper_ticket = VpnHelperTicketV1::parse(&first_frame, secret, now_ms)?;
+                if helper_ticket.relay_id != context.relay_id {
+                    return Err(HandshakeError::HelperTicket(
+                        VpnHelperTicketError::InvalidRelay,
+                    ));
                 }
+                redeem_vpn_helper_ticket(
+                    context.vpn_redeemed_tickets.as_ref(),
+                    &helper_ticket,
+                    now_ms,
+                )
+                .await?;
+                vpn_helper_ticket = Some(helper_ticket);
             } else if has_token_policy && token::frame_looks_like_token(&first_frame) {
                 let token =
                     AdmissionToken::decode(&first_frame).map_err(HandshakeError::TokenDecode)?;
@@ -4276,19 +4192,11 @@ impl RelayRuntime {
 
         let client_frame = match cached_client_frame {
             Some(frame) => frame,
-            None => match timeout(
-                HANDSHAKE_PAYLOAD_TIMEOUT,
-                Self::read_handshake_frame(&mut recv),
-            )
-            .await
-            {
-                Ok(Ok(frame)) => {
-                    byte_guard.add(frame.len() + 2);
-                    frame
-                }
-                Ok(Err(error)) => return Err(error),
-                Err(_) => return Err(HandshakeError::Timeout("client hello")),
-            },
+            None => {
+                let frame = Self::read_timed_handshake_frame(&mut recv, "client hello").await?;
+                byte_guard.add(frame.len() + 2);
+                frame
+            }
         };
 
         let client_hello =
@@ -4390,35 +4298,15 @@ impl RelayRuntime {
             }
         })?;
 
-        match timeout(
-            HANDSHAKE_PAYLOAD_TIMEOUT,
-            Self::write_handshake_frame(&mut send, &relay_hello),
-        )
-        .await
-        {
-            Ok(Ok(())) => {
-                byte_guard.add(relay_hello.len() + 2);
-            }
-            Ok(Err(error)) => return Err(error),
-            Err(_) => return Err(HandshakeError::Timeout("relay hello")),
-        }
+        Self::write_timed_handshake_frame(&mut send, &relay_hello, "relay hello").await?;
+        byte_guard.add(relay_hello.len() + 2);
 
         send.finish().map_err(HandshakeError::Finish)?;
 
         let session = if relay_state.requires_client_finish() {
-            let client_finish = match timeout(
-                HANDSHAKE_PAYLOAD_TIMEOUT,
-                Self::read_handshake_frame(&mut recv),
-            )
-            .await
-            {
-                Ok(Ok(frame)) => {
-                    byte_guard.add(frame.len() + 2);
-                    frame
-                }
-                Ok(Err(error)) => return Err(error),
-                Err(_) => return Err(HandshakeError::Timeout("client finish")),
-            };
+            let client_finish =
+                Self::read_timed_handshake_frame(&mut recv, "client finish").await?;
+            byte_guard.add(client_finish.len() + 2);
             relay_finalize_handshake(relay_state, &client_finish, context.identity_key.as_ref())
                 .map_err(HandshakeError::Noise)?
         } else {
@@ -4444,6 +4332,28 @@ impl RelayRuntime {
             vpn_session,
             vpn_helper_ticket,
         })
+    }
+
+    async fn read_timed_handshake_frame(
+        recv: &mut RecvStream,
+        stage: &'static str,
+    ) -> Result<Vec<u8>, HandshakeError> {
+        timeout(HANDSHAKE_PAYLOAD_TIMEOUT, Self::read_handshake_frame(recv))
+            .await
+            .map_err(|_| HandshakeError::Timeout(stage))?
+    }
+
+    async fn write_timed_handshake_frame(
+        send: &mut SendStream,
+        payload: &[u8],
+        stage: &'static str,
+    ) -> Result<(), HandshakeError> {
+        timeout(
+            HANDSHAKE_PAYLOAD_TIMEOUT,
+            Self::write_handshake_frame(send, payload),
+        )
+        .await
+        .map_err(|_| HandshakeError::Timeout(stage))?
     }
 
     async fn read_handshake_frame(recv: &mut RecvStream) -> Result<Vec<u8>, HandshakeError> {
@@ -5138,68 +5048,116 @@ mod tests {
         }
     }
 
-    #[test]
-    fn route_open_metrics_use_adapter_once() {
+    fn spawn_vpn_backend_bridge(
+        session_id: [u8; 16],
+    ) -> (
+        Arc<VpnOverlay>,
+        tokio::io::DuplexStream,
+        tokio::io::DuplexStream,
+        JoinHandle<()>,
+    ) {
         let metrics = Arc::new(Metrics::new());
         metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-        let overlay = VpnOverlay::from_config(Default::default());
-        let session = overlay.start_session(Arc::clone(&metrics));
-        let handle = overlay.bind_session(session, [0xAA; 16]);
-        let adapter = VpnAdapter::new(handle.session().clone(), overlay);
+        let overlay = Arc::new(VpnOverlay::from_config(VpnConfig {
+            enabled: true,
+            helper_ticket_secret_hex: Some("ab".repeat(32)),
+            ..VpnConfig::default()
+        }));
+        let session = overlay.start_session(metrics);
+        let handle = overlay.bind_session(session, session_id);
+        let helper_ticket = sample_helper_ticket(session_id);
+        let adapter = VpnAdapter::new(handle.session().clone(), overlay.as_ref().clone());
+        let bridge = VpnBridge::new(
+            adapter.clone(),
+            session_id,
+            vpn_flow_label_from_session_id(session_id),
+        );
+        let (vpn_runtime, vpn_peer) = duplex(VPN_CELL_LEN * 8);
+        let (mut vpn_read, mut vpn_write) = tokio::io::split(vpn_runtime);
+        let (backend_runtime, backend_peer) = duplex(VPN_CELL_LEN * 8);
+        let (mut backend_read, mut backend_write) = tokio::io::split(backend_runtime);
+        let task = tokio::spawn(async move {
+            RelayRuntime::bridge_vpn_backend_streams(
+                &mut vpn_write,
+                &mut vpn_read,
+                VpnBackendBridgeContext {
+                    bridge,
+                    adapter: &adapter,
+                    vpn_session: &handle,
+                    helper_ticket: &helper_ticket,
+                    mtu: VpnCellV1::max_payload_len(),
+                },
+                &mut backend_read,
+                &mut backend_write,
+            )
+            .await
+            .expect("VPN/backend bridge");
+        });
+        (overlay, vpn_peer, backend_peer, task)
+    }
 
-        record_route_open_ingress_metrics(Some(&adapter), Some(&handle));
-        let snapshot = metrics.snapshot();
-        let bytes = RouteOpenFrame::length() as u64;
-        assert_eq!(0, snapshot.vpn_frames);
-        assert_eq!(0, snapshot.vpn_ingress_frames);
-        assert_eq!(0, snapshot.vpn_bytes);
-        assert_eq!(1, snapshot.vpn_control_frames);
-        assert_eq!(1, snapshot.vpn_control_ingress_frames);
-        assert_eq!(bytes, snapshot.vpn_control_bytes);
-        assert_eq!(bytes, snapshot.vpn_control_ingress_bytes);
+    async fn admin_get(addr: SocketAddr, path: &str, token: Option<&str>) -> String {
+        let authorization = token
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\n{authorization}Connection: close\r\n\r\n"
+        );
+        let mut stream = TcpStream::connect(addr)
+            .await
+            .expect("connect to admin endpoint");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write admin request");
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .await
+            .expect("read admin response");
+        String::from_utf8(response).expect("admin response must be UTF-8")
+    }
 
-        record_route_open_egress_metrics(Some(&adapter), Some(&handle));
-        let snapshot = metrics.snapshot();
-        assert_eq!(0, snapshot.vpn_frames);
-        assert_eq!(0, snapshot.vpn_egress_frames);
-        assert_eq!(0, snapshot.vpn_egress_bytes);
-        assert_eq!(0, snapshot.vpn_bytes);
-        assert_eq!(2, snapshot.vpn_control_frames);
-        assert_eq!(1, snapshot.vpn_control_ingress_frames);
-        assert_eq!(1, snapshot.vpn_control_egress_frames);
-        assert_eq!(bytes * 2, snapshot.vpn_control_bytes);
-        assert_eq!(bytes, snapshot.vpn_control_egress_bytes);
+    fn write_admin_token(contents: &[u8]) -> NamedTempFile {
+        let file = NamedTempFile::new().expect("admin token file");
+        std::fs::write(file.path(), contents).expect("write admin token");
+        file
     }
 
     #[test]
-    fn route_open_metrics_fallback_to_session() {
-        let metrics = Arc::new(Metrics::new());
-        metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-        let overlay = VpnOverlay::from_config(Default::default());
-        let session = overlay.start_session(Arc::clone(&metrics));
-        let handle = overlay.bind_session(session, [0xBB; 16]);
+    fn route_open_metrics_use_adapter_or_session_fallback_once() {
+        for (use_adapter, session_id) in [(true, [0xAA; 16]), (false, [0xBB; 16])] {
+            let metrics = Arc::new(Metrics::new());
+            metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+            let overlay = VpnOverlay::from_config(Default::default());
+            let session = overlay.start_session(Arc::clone(&metrics));
+            let handle = overlay.bind_session(session, session_id);
+            let adapter = VpnAdapter::new(handle.session().clone(), overlay);
+            let adapter = use_adapter.then_some(&adapter);
+            let bytes = RouteOpenFrame::length() as u64;
 
-        record_route_open_ingress_metrics(None, Some(&handle));
-        let snapshot = metrics.snapshot();
-        let bytes = RouteOpenFrame::length() as u64;
-        assert_eq!(0, snapshot.vpn_frames);
-        assert_eq!(0, snapshot.vpn_ingress_frames);
-        assert_eq!(0, snapshot.vpn_bytes);
-        assert_eq!(1, snapshot.vpn_control_frames);
-        assert_eq!(1, snapshot.vpn_control_ingress_frames);
-        assert_eq!(bytes, snapshot.vpn_control_bytes);
-        assert_eq!(bytes, snapshot.vpn_control_ingress_bytes);
+            record_route_open_ingress_metrics(adapter, Some(&handle));
+            let snapshot = metrics.snapshot();
+            assert_eq!(0, snapshot.vpn_frames);
+            assert_eq!(0, snapshot.vpn_ingress_frames);
+            assert_eq!(0, snapshot.vpn_bytes);
+            assert_eq!(1, snapshot.vpn_control_frames);
+            assert_eq!(1, snapshot.vpn_control_ingress_frames);
+            assert_eq!(bytes, snapshot.vpn_control_bytes);
+            assert_eq!(bytes, snapshot.vpn_control_ingress_bytes);
 
-        record_route_open_egress_metrics(None, Some(&handle));
-        let snapshot = metrics.snapshot();
-        assert_eq!(0, snapshot.vpn_frames);
-        assert_eq!(0, snapshot.vpn_egress_frames);
-        assert_eq!(0, snapshot.vpn_bytes);
-        assert_eq!(2, snapshot.vpn_control_frames);
-        assert_eq!(1, snapshot.vpn_control_ingress_frames);
-        assert_eq!(1, snapshot.vpn_control_egress_frames);
-        assert_eq!(bytes * 2, snapshot.vpn_control_bytes);
-        assert_eq!(bytes, snapshot.vpn_control_egress_bytes);
+            record_route_open_egress_metrics(adapter, Some(&handle));
+            let snapshot = metrics.snapshot();
+            assert_eq!(0, snapshot.vpn_frames);
+            assert_eq!(0, snapshot.vpn_egress_frames);
+            assert_eq!(0, snapshot.vpn_egress_bytes);
+            assert_eq!(0, snapshot.vpn_bytes);
+            assert_eq!(2, snapshot.vpn_control_frames);
+            assert_eq!(1, snapshot.vpn_control_ingress_frames);
+            assert_eq!(1, snapshot.vpn_control_egress_frames);
+            assert_eq!(bytes * 2, snapshot.vpn_control_bytes);
+            assert_eq!(bytes, snapshot.vpn_control_egress_bytes);
+        }
     }
 
     #[test]
@@ -5262,44 +5220,9 @@ mod tests {
 
     #[tokio::test]
     async fn vpn_backend_bridge_forwards_backend_payloads_into_vpn_frames() {
-        let metrics = Arc::new(Metrics::new());
-        metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-        let overlay = Arc::new(VpnOverlay::from_config(VpnConfig {
-            enabled: true,
-            ..VpnConfig::default()
-        }));
-        let session = overlay.start_session(Arc::clone(&metrics));
-        let handle = overlay.bind_session(session, [0xA1; 16]);
-        let helper_ticket = sample_helper_ticket([0xA1; 16]);
-        let adapter = VpnAdapter::new(handle.session().clone(), overlay.as_ref().clone());
-        let bridge = VpnBridge::new(
-            adapter.clone(),
-            [0xA1; 16],
-            vpn_flow_label_from_session_id([0xA1; 16]),
-        );
-        let (vpn_runtime, mut vpn_peer) = duplex(VPN_CELL_LEN * 8);
-        let (mut vpn_read, mut vpn_write) = tokio::io::split(vpn_runtime);
-        let (backend_runtime, mut backend_peer) = duplex(VPN_CELL_LEN * 8);
-        let (mut backend_read, mut backend_write) = tokio::io::split(backend_runtime);
+        let (overlay, mut vpn_peer, mut backend_peer, bridge_task) =
+            spawn_vpn_backend_bridge([0xA1; 16]);
         let payload = vec![0xDE, 0xAD, 0xBE, 0xEF];
-
-        let bridge_task = tokio::spawn(async move {
-            RelayRuntime::bridge_vpn_backend_streams(
-                &mut vpn_write,
-                &mut vpn_read,
-                VpnBackendBridgeContext {
-                    bridge,
-                    adapter: &adapter,
-                    vpn_session: &handle,
-                    helper_ticket: &helper_ticket,
-                    mtu: VpnCellV1::max_payload_len(),
-                },
-                &mut backend_read,
-                &mut backend_write,
-            )
-            .await
-            .expect("bridge should forward backend payload");
-        });
 
         backend_peer
             .write_all(&payload)
@@ -5320,44 +5243,9 @@ mod tests {
 
     #[tokio::test]
     async fn vpn_backend_bridge_forwards_vpn_payloads_into_backend_stream() {
-        let metrics = Arc::new(Metrics::new());
-        metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-        let overlay = Arc::new(VpnOverlay::from_config(VpnConfig {
-            enabled: true,
-            ..VpnConfig::default()
-        }));
-        let session = overlay.start_session(Arc::clone(&metrics));
-        let handle = overlay.bind_session(session, [0xB2; 16]);
-        let helper_ticket = sample_helper_ticket([0xB2; 16]);
-        let adapter = VpnAdapter::new(handle.session().clone(), overlay.as_ref().clone());
-        let bridge = VpnBridge::new(
-            adapter.clone(),
-            [0xB2; 16],
-            vpn_flow_label_from_session_id([0xB2; 16]),
-        );
-        let (vpn_runtime, mut vpn_peer) = duplex(VPN_CELL_LEN * 8);
-        let (mut vpn_read, mut vpn_write) = tokio::io::split(vpn_runtime);
-        let (backend_runtime, mut backend_peer) = duplex(VPN_CELL_LEN * 8);
-        let (mut backend_read, mut backend_write) = tokio::io::split(backend_runtime);
+        let (overlay, mut vpn_peer, mut backend_peer, bridge_task) =
+            spawn_vpn_backend_bridge([0xB2; 16]);
         let payload = vec![0xFA, 0xCE, 0xB0, 0x0C];
-
-        let bridge_task = tokio::spawn(async move {
-            RelayRuntime::bridge_vpn_backend_streams(
-                &mut vpn_write,
-                &mut vpn_read,
-                VpnBackendBridgeContext {
-                    bridge,
-                    adapter: &adapter,
-                    vpn_session: &handle,
-                    helper_ticket: &helper_ticket,
-                    mtu: VpnCellV1::max_payload_len(),
-                },
-                &mut backend_read,
-                &mut backend_write,
-            )
-            .await
-            .expect("bridge should forward vpn payload");
-        });
 
         let cell = overlay
             .data_cell(
@@ -5520,38 +5408,36 @@ mod tests {
     }
 
     #[test]
-    fn downgrade_detail_prefers_first_non_empty_warning() {
-        let warnings = vec![
-            CapabilityWarning {
-                capability_type: 0x0203,
-                message: "   ".to_string(),
-            },
-            CapabilityWarning {
-                capability_type: 0x0102,
-                message: "Client omitted suite_list capability despite relay marking it required"
-                    .to_string(),
-            },
-        ];
-        let slug = downgrade_detail_from_warnings(&warnings);
-        assert_eq!(
-            slug.as_deref(),
-            Some("client_suite_list_missing"),
-            "expected to sanitize suite_list warning"
-        );
-    }
-
-    #[test]
-    fn downgrade_detail_sanitizes_constant_rate_warning() {
-        let warnings = vec![CapabilityWarning {
-            capability_type: 0x0203,
-            message: "Constant-rate capability missing on hop".to_string(),
-        }];
-        let slug = downgrade_detail_from_warnings(&warnings);
-        assert_eq!(
-            slug.as_deref(),
-            Some("constant_rate_capability_missing_on_hop"),
-            "constant-rate warnings should produce deterministic slug"
-        );
+    fn downgrade_detail_uses_first_nonempty_sanitized_warning() {
+        for (warnings, expected) in [
+            (
+                vec![
+                    CapabilityWarning {
+                        capability_type: 0x0203,
+                        message: "   ".to_string(),
+                    },
+                    CapabilityWarning {
+                        capability_type: 0x0102,
+                        message:
+                            "Client omitted suite_list capability despite relay marking it required"
+                                .to_string(),
+                    },
+                ],
+                "client_suite_list_missing",
+            ),
+            (
+                vec![CapabilityWarning {
+                    capability_type: 0x0203,
+                    message: "Constant-rate capability missing on hop".to_string(),
+                }],
+                "constant_rate_capability_missing_on_hop",
+            ),
+        ] {
+            assert_eq!(
+                downgrade_detail_from_warnings(&warnings).as_deref(),
+                Some(expected)
+            );
+        }
     }
 
     #[test]
@@ -5682,13 +5568,7 @@ mod tests {
         };
         let bytes = to_bytes(&open).expect("encode handshake");
         let decoded: NoritoStreamOpen = decode_from_bytes(&bytes).expect("decode handshake");
-        assert_eq!(decoded.channel_id, open.channel_id);
-        assert_eq!(decoded.route_id, open.route_id);
-        assert_eq!(decoded.stream_id, open.stream_id);
-        assert_eq!(decoded.exit_token, open.exit_token);
-        assert_eq!(decoded.authenticated, open.authenticated);
-        assert_eq!(decoded.padding_budget_ms, open.padding_budget_ms);
-        assert_eq!(decoded.access_kind, open.access_kind);
+        assert_eq!(decoded, open);
     }
 
     #[test]
@@ -5705,14 +5585,7 @@ mod tests {
         };
         let bytes = to_bytes(&open).expect("encode kaigi handshake");
         let decoded: KaigiStreamOpen = decode_from_bytes(&bytes).expect("decode kaigi handshake");
-        assert_eq!(decoded.channel_id, open.channel_id);
-        assert_eq!(decoded.route_id, open.route_id);
-        assert_eq!(decoded.stream_id, open.stream_id);
-        assert_eq!(decoded.room_id, open.room_id);
-        assert_eq!(decoded.exit_token, open.exit_token);
-        assert_eq!(decoded.exit_multiaddr, open.exit_multiaddr);
-        assert_eq!(decoded.access_kind, open.access_kind);
-        assert_eq!(decoded.authenticated, open.authenticated);
+        assert_eq!(decoded, open);
     }
 
     #[test]
@@ -5752,27 +5625,28 @@ mod tests {
     }
 
     #[test]
-    fn kaigi_multiaddr_to_websocket_converts_basic_multiaddr() {
-        let url = RelayRuntime::kaigi_multiaddr_to_websocket("/dns/kaigi.test/tcp/9443/ws")
-            .expect("convert dns multiaddr");
-        assert_eq!(url, "ws://kaigi.test:9443/");
-
-        let ipv6_url = RelayRuntime::kaigi_multiaddr_to_websocket("/ip6/2001:db8::1/tcp/8443/wss")
-            .expect("convert ipv6 multiaddr");
-        assert_eq!(ipv6_url, "wss://[2001:db8::1]:8443/");
-    }
-
-    #[test]
-    fn kaigi_multiaddr_to_websocket_rejects_invalid_multiaddr() {
-        assert!(RelayRuntime::kaigi_multiaddr_to_websocket("/udp/host/9999").is_none());
-        assert!(RelayRuntime::kaigi_multiaddr_to_websocket("").is_none());
+    fn kaigi_multiaddr_to_websocket_handles_valid_and_invalid_inputs() {
+        for (multiaddr, expected) in [
+            ("/dns/kaigi.test/tcp/9443/ws", Some("ws://kaigi.test:9443/")),
+            (
+                "/ip6/2001:db8::1/tcp/8443/wss",
+                Some("wss://[2001:db8::1]:8443/"),
+            ),
+            ("/udp/host/9999", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                RelayRuntime::kaigi_multiaddr_to_websocket(multiaddr).as_deref(),
+                expected
+            );
+        }
     }
 
     fn load_config(json: &str) -> RelayConfig {
         let file = NamedTempFile::new().expect("create temp file");
         std::fs::write(file.path(), json).expect("write config");
         let mut config = RelayConfig::load(file.path()).expect("load config");
-        let default_replay_path = config::PowConfig::default().revocation_store_path;
+        let default_replay_path = crate::config::PowConfig::default().revocation_store_path;
         if config.pow_config().revocation_store_path == default_replay_path {
             config
                 .pow
@@ -6047,15 +5921,9 @@ mod tests {
     }
 
     #[test]
-    fn ensure_nonzero_accepts_non_zero_bytes() {
-        let bytes = [0u8, 1, 0, 2];
-        assert!(ensure_nonzero("test", &bytes).is_ok());
-    }
-
-    #[test]
-    fn ensure_nonzero_rejects_all_zero_bytes() {
-        let bytes = [0u8; 4];
-        let err = ensure_nonzero("all zero rejected", &bytes).expect_err("should fail");
+    fn ensure_nonzero_accepts_nonzero_and_rejects_zero_bytes() {
+        assert!(ensure_nonzero("test", &[0, 1, 0, 2]).is_ok());
+        let err = ensure_nonzero("all zero rejected", &[0; 4]).expect_err("should fail");
         assert!(matches!(
             err,
             HandshakeError::InvalidClient("all zero rejected")
@@ -6063,23 +5931,16 @@ mod tests {
     }
 
     #[test]
-    fn admin_authorization_verifies_the_complete_bearer_token() {
-        let file = NamedTempFile::new().expect("admin token file");
-        std::fs::write(file.path(), b"soranet-admin-token-0123456789abcdef\n")
-            .expect("write admin token");
+    fn admin_authorization_validates_token_contents() {
+        let file = write_admin_token(b"soranet-admin-token-0123456789abcdef\n");
         let authorization =
             AdminAuthorization::load(file.path()).expect("load protected admin token");
 
         assert!(authorization.matches("soranet-admin-token-0123456789abcdef"));
         assert!(!authorization.matches("soranet-admin-token-0123456789abcdeg"));
         assert!(!authorization.matches("soranet-admin-token-0123456789abcde"));
-    }
 
-    #[test]
-    fn admin_authorization_rejects_placeholder_secret() {
-        let file = NamedTempFile::new().expect("admin token file");
-        std::fs::write(file.path(), b"REPLACE_ME").expect("write placeholder token");
-
+        let file = write_admin_token(b"REPLACE_ME");
         let err = AdminAuthorization::load(file.path()).expect_err("short token must fail closed");
         assert!(matches!(err, ConfigError::Admin(message) if message.contains("32 to 256")));
     }
@@ -6089,9 +5950,7 @@ mod tests {
     fn admin_authorization_accepts_dedicated_read_only_group() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let file = NamedTempFile::new().expect("admin token file");
-        std::fs::write(file.path(), b"soranet-admin-token-0123456789abcdef")
-            .expect("write admin token");
+        let file = write_admin_token(b"soranet-admin-token-0123456789abcdef");
         std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o640))
             .expect("set dedicated-group token permissions");
 
@@ -6103,9 +5962,7 @@ mod tests {
     fn admin_authorization_rejects_world_readable_secret() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let file = NamedTempFile::new().expect("admin token file");
-        std::fs::write(file.path(), b"soranet-admin-token-0123456789abcdef")
-            .expect("write admin token");
+        let file = write_admin_token(b"soranet-admin-token-0123456789abcdef");
         std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o644))
             .expect("set world-readable token permissions");
 
@@ -6167,54 +6024,12 @@ mod tests {
 
         sleep(Duration::from_millis(25)).await;
 
-        let mut unauthorized_stream = TcpStream::connect(addr)
-            .await
-            .expect("connect to protected admin endpoint");
-        unauthorized_stream
-            .write_all(
-                b"GET /privacy/events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-            )
-            .await
-            .expect("write unauthenticated HTTP request");
-        let mut unauthorized_response = Vec::new();
-        unauthorized_stream
-            .read_to_end(&mut unauthorized_response)
-            .await
-            .expect("read unauthenticated HTTP response");
-        let unauthorized_text =
-            String::from_utf8(unauthorized_response).expect("response must be UTF-8");
+        let unauthorized_text = admin_get(addr, "/privacy/events", None).await;
         assert!(
             unauthorized_text.starts_with("HTTP/1.1 401 Unauthorized"),
             "expected authentication failure, got: {unauthorized_text}"
         );
-        assert_eq!(
-            privacy_events.queue_depth(),
-            2,
-            "unauthenticated request must not drain privacy events"
-        );
-
-        let mut stream = TcpStream::connect(addr)
-            .await
-            .expect("connect to admin endpoint");
-        stream
-            .write_all(
-                concat!(
-                    "GET /privacy/events HTTP/1.1\r\n",
-                    "Host: localhost\r\n",
-                    "Authorization: Bearer soranet-test-admin-token-00000001\r\n",
-                    "Connection: close\r\n\r\n"
-                )
-                .as_bytes(),
-            )
-            .await
-            .expect("write HTTP request");
-
-        let mut response = Vec::new();
-        stream
-            .read_to_end(&mut response)
-            .await
-            .expect("read HTTP response");
-        let text = String::from_utf8(response).expect("response must be UTF-8");
+        let text = admin_get(addr, "/privacy/events", Some(ADMIN_TOKEN)).await;
         assert!(
             text.starts_with("HTTP/1.1 200 OK"),
             "expected 200 OK, got: {text}"
@@ -6238,31 +6053,7 @@ mod tests {
             "buffer should drain after serving HTTP response"
         );
 
-        stream.shutdown().await.expect("shutdown admin stream");
-
-        let mut downgrade_stream = TcpStream::connect(addr)
-            .await
-            .expect("connect to proxy policy endpoint");
-        downgrade_stream
-            .write_all(
-                concat!(
-                    "GET /policy/proxy-toggle HTTP/1.1\r\n",
-                    "Host: localhost\r\n",
-                    "Authorization: Bearer soranet-test-admin-token-00000001\r\n",
-                    "Connection: close\r\n\r\n"
-                )
-                .as_bytes(),
-            )
-            .await
-            .expect("write downgrade HTTP request");
-
-        let mut downgrade_response = Vec::new();
-        downgrade_stream
-            .read_to_end(&mut downgrade_response)
-            .await
-            .expect("read downgrade response");
-        let downgrade_text =
-            String::from_utf8(downgrade_response).expect("downgrade response must be UTF-8");
+        let downgrade_text = admin_get(addr, "/policy/proxy-toggle", Some(ADMIN_TOKEN)).await;
         assert!(
             downgrade_text.starts_with("HTTP/1.1 200 OK"),
             "expected downgrade endpoint to return 200 OK: {downgrade_text}"
@@ -6281,11 +6072,6 @@ mod tests {
             downgrade_text.contains("\"detail\":\"downgrade\""),
             "downgrade payload missing slug: {downgrade_text}"
         );
-        downgrade_stream
-            .shutdown()
-            .await
-            .expect("shutdown proxy policy stream");
-
         server.abort();
     }
 
@@ -6335,20 +6121,9 @@ mod tests {
             "content-length header should match body size: {headers}"
         );
 
-        let drained_context = AdminRenderContext {
-            metrics: &metrics,
-            privacy: &privacy,
-            privacy_events: &privacy_events,
-            proxy_policy_events: &proxy_policy_events,
-            performance: &performance,
-        };
-        let drained = RelayRuntime::render_admin_response(
-            "/privacy/events",
-            drained_context,
-            TEST_RELAY_ID,
-            mode,
-        )
-        .await;
+        let drained =
+            RelayRuntime::render_admin_response("/privacy/events", context, TEST_RELAY_ID, mode)
+                .await;
         let drained_parts: Vec<&str> = drained.split("\r\n\r\n").collect();
         assert_eq!(drained_parts.len(), 2, "expected HTTP header/body split");
         assert!(

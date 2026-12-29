@@ -1,0 +1,1164 @@
+{
+  "format": "iroha-native-amx-v2-negative-control-catalog",
+  "fixture_version": 1,
+  "negative_controls": [
+    {
+      "expectation": "reject",
+      "id": "flattened_phase",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/body/phase",
+          "value": "prepare"
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "wrong_prepare_phase",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/body/phase",
+          "value": {
+            "detail": null,
+            "phase": "commit"
+          }
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "source_entrypoint_drift",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/commit_qc/body/tx_entrypoint_hash",
+          "value": "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "round_context_drift",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/commit_qc/body/round/context_id",
+          "value": [
+            "3ccd719df58a9ac1b2abbeb2a2e63e732f0c82b6905c005a397a2f128b0b4901"
+          ]
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "unordered_validator_set",
+      "mutations": [
+        {
+          "op": "swap",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/validator_set",
+          "value": {
+            "left": 0,
+            "right": 1
+          }
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "coherent_unordered_validator_set",
+      "mutations": [
+        {
+          "op": "swap",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/validator_set",
+          "value": {
+            "left": 0,
+            "right": 1
+          }
+        },
+        {
+          "op": "swap",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/validator_set_pops",
+          "value": {
+            "left": 0,
+            "right": 1
+          }
+        },
+        {
+          "op": "swap",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/commit_qc/validator_set",
+          "value": {
+            "left": 0,
+            "right": 1
+          }
+        },
+        {
+          "op": "swap",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/commit_qc/validator_set_pops",
+          "value": {
+            "left": 0,
+            "right": 1
+          }
+        },
+        {
+          "op": "swap",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/participant_proposal/descriptor/validator_set",
+          "value": {
+            "left": 0,
+            "right": 1
+          }
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "under_quorum_bitmap",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/signers_bitmap",
+          "value": [
+            3
+          ]
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "out_of_range_bitmap",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/signers_bitmap",
+          "value": [
+            135
+          ]
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "short_pop",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/validator_set_pops/0",
+          "value": [
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90
+          ]
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "zero_pop",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/validator_set_pops/0/0",
+          "value": 0
+        },
+        {
+          "op": "repeat",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/validator_set_pops/0",
+          "value": {
+            "count": 96,
+            "source_index": 0
+          }
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "long_pop",
+      "mutations": [
+        {
+          "op": "repeat",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/validator_set_pops/0",
+          "value": {
+            "count": 97,
+            "source_index": 0
+          }
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "short_aggregate_signature",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/bls_aggregate_signature",
+          "value": [
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90
+          ]
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "zero_aggregate_signature",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/bls_aggregate_signature",
+          "value": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "long_aggregate_signature",
+      "mutations": [
+        {
+          "op": "repeat",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/bls_aggregate_signature",
+          "value": {
+            "count": 97,
+            "source_index": 0
+          }
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "duplicate_participant_leg",
+      "mutations": [
+        {
+          "op": "copy",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1",
+          "value": {
+            "from": "/golden/receipt_group/native_amx_receipts/0/legs/0"
+          }
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "empty_participant_legs",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs",
+          "value": []
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "participant_leg_overflow",
+      "mutations": [
+        {
+          "op": "repeat",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs",
+          "value": {
+            "count": 256,
+            "source_index": 0
+          }
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "duplicate_group_source",
+      "mutations": [
+        {
+          "op": "copy",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/participant_settlement/receipts/1/source_id",
+          "value": {
+            "from": "/golden/receipt_group/native_amx_receipts/0/legs/0/participant_settlement/receipts/0/source_id"
+          }
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "missing_current_source",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/participant_settlement/receipts/0/source_id",
+          "value": "EFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEF"
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "group_tx_count_mismatch",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/participant_settlement/tx_count",
+          "value": 1
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "group_source_overflow",
+      "mutations": [
+        {
+          "op": "repeat",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/participant_settlement/receipts",
+          "value": {
+            "count": 4097,
+            "source_index": 0
+          }
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "participant_timestamp_drift",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/participant_settlement/receipts/1/timestamp_ms",
+          "value": 41
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "nonzero_participant_effect",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/participant_settlement/total_local_amount",
+          "value": "1"
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "nested_native_receipt",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/participant_settlement/native_amx_receipts",
+          "value": [
+            {}
+          ]
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "nested_fee_receipt",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/participant_settlement/nexus_fee_receipts",
+          "value": [
+            {}
+          ]
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "predecessor_hash_missing",
+      "mutations": [
+        {
+          "op": "remove",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/participant_proposal/descriptor/previous_lane_block_descriptor_hash"
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "receipt_source_duplicate",
+      "mutations": [
+        {
+          "op": "copy",
+          "path": "/golden/receipt_group/native_amx_receipts/1/source_id",
+          "value": {
+            "from": "/golden/receipt_group/native_amx_receipts/0/source_id"
+          }
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "outer_group_source_reorder",
+      "mutations": [
+        {
+          "op": "swap",
+          "path": "/golden/receipt_group/native_amx_receipts",
+          "value": {
+            "left": 0,
+            "right": 1
+          }
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "outer_group_source_substitution",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/1/source_id",
+          "value": "EFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEF"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/1/legs/0/prepare_qc/body/source_id",
+          "value": "EFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEF"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/1/legs/0/commit_qc/body/source_id",
+          "value": "EFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEF"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/1/legs/1/prepare_qc/body/source_id",
+          "value": "EFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEF"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/1/legs/1/commit_qc/body/source_id",
+          "value": "EFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEF"
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "unsupported_receipt_version",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/version",
+          "value": 1
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "lowercase_source_id",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/source_id",
+          "value": "abababababababababababababababababababababababababababababababab"
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "source_id_substituted_for_entrypoint_hash",
+      "mutations": [
+        {
+          "op": "copy",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/body/tx_entrypoint_hash",
+          "value": {
+            "from": "/golden/receipt_group/native_amx_receipts/0/source_id"
+          }
+        },
+        {
+          "op": "copy",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/commit_qc/body/tx_entrypoint_hash",
+          "value": {
+            "from": "/golden/receipt_group/native_amx_receipts/0/source_id"
+          }
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "entrypoint_hash_substituted_for_source_id",
+      "mutations": [
+        {
+          "op": "copy",
+          "path": "/golden/receipt_group/native_amx_receipts/0/source_id",
+          "value": {
+            "from": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/body/tx_entrypoint_hash"
+          }
+        },
+        {
+          "op": "copy",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/body/source_id",
+          "value": {
+            "from": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/body/tx_entrypoint_hash"
+          }
+        },
+        {
+          "op": "copy",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/commit_qc/body/source_id",
+          "value": {
+            "from": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/body/tx_entrypoint_hash"
+          }
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "wrong_entrypoint_hash_checksum",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/body/tx_entrypoint_hash",
+          "value": "hash:1111111111111111111111111111111111111111111111111111111111111111#0000"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/commit_qc/body/tx_entrypoint_hash",
+          "value": "hash:1111111111111111111111111111111111111111111111111111111111111111#0000"
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "wrong_entrypoint_hash_marker",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/body/tx_entrypoint_hash",
+          "value": "hash:E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2#4F70"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/commit_qc/body/tx_entrypoint_hash",
+          "value": "hash:E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2#4F70"
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "stale_same_route_incarnation",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/participant_proposal/descriptor/lane_incarnation",
+          "value": "hash:3785E747544E91837692064BEE0E390F638C80F2028DC30F2656DC168FD7DC81#D9DF"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/participant_settlement/lane_incarnation",
+          "value": "hash:3785E747544E91837692064BEE0E390F638C80F2028DC30F2656DC168FD7DC81#D9DF"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/prepare_qc/body/participant_lane_incarnation",
+          "value": "hash:3785E747544E91837692064BEE0E390F638C80F2028DC30F2656DC168FD7DC81#D9DF"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/commit_qc/body/participant_lane_incarnation",
+          "value": "hash:3785E747544E91837692064BEE0E390F638C80F2028DC30F2656DC168FD7DC81#D9DF"
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "same_route_coordinator_view_drift",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/participant_proposal/descriptor/lane_block_view",
+          "value": 10
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "same_route_mixed_role_deferral",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/0/participant_proposal/descriptor/accepted_transaction_hashes/0",
+          "value": "hash:07BAE6F998F2D195BD9481ADDFB26789F771FDD7F6BB476A9C3157F70FB85AB7#9781"
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "execution_commitment_merge_carrier_wrong_version",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/application_evidence/execution_commitment/merge_carrier/version",
+          "value": 2
+        }
+      ],
+      "validator": "application_evidence"
+    },
+    {
+      "expectation": "reject",
+      "id": "execution_commitment_missing_merge_carrier_field",
+      "mutations": [
+        {
+          "op": "remove",
+          "path": "/golden/application_evidence/execution_commitment/merge_carrier"
+        }
+      ],
+      "validator": "application_evidence"
+    },
+    {
+      "expectation": "reject",
+      "id": "stale_participant_application_incarnation",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/application_evidence/manifest_artifacts/0/leaf/lane_incarnation",
+          "value": "hash:3785E747544E91837692064BEE0E390F638C80F2028DC30F2656DC168FD7DC81#D9DF"
+        }
+      ],
+      "validator": "application_evidence"
+    },
+    {
+      "expectation": "reject",
+      "id": "same_route_participant_application_marker",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/application_evidence/manifest_artifacts/0/leaf/lane_id",
+          "value": 7
+        },
+        {
+          "op": "replace",
+          "path": "/golden/application_evidence/manifest_artifacts/0/leaf/dataspace_id",
+          "value": 11
+        },
+        {
+          "op": "replace",
+          "path": "/golden/application_evidence/manifest_artifacts/0/leaf/lane_incarnation",
+          "value": "hash:27146A48934D7179538FC7D9F474067D761989CED98D26A46AF5EB2575A7547D#8337"
+        }
+      ],
+      "validator": "application_evidence"
+    },
+    {
+      "expectation": "reject",
+      "id": "unanchored_mixed_role_participant",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/participant_proposal/descriptor/accepted_transaction_hashes/0",
+          "value": "hash:07BAE6F998F2D195BD9481ADDFB26789F771FDD7F6BB476A9C3157F70FB85AB7#9781"
+        }
+      ],
+      "validator": "application_evidence"
+    },
+    {
+      "expectation": "reject",
+      "id": "manifest_root_tampering",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/application_evidence/manifest_artifacts/0/manifest_root",
+          "value": "hash:4DB5B2659C2D15DC4F08D8501970ABE42451881A99A2522F09EC976743F64309#2270"
+        }
+      ],
+      "validator": "application_evidence"
+    },
+    {
+      "expectation": "reject",
+      "id": "manifest_proof_path_tampering",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/application_evidence/manifest_artifacts/0/proof/audit_path",
+          "value": [
+            "hash:4DB5B2659C2D15DC4F08D8501970ABE42451881A99A2522F09EC976743F64309#2270"
+          ]
+        }
+      ],
+      "validator": "application_evidence"
+    },
+    {
+      "expectation": "reject",
+      "id": "manifest_proof_position_tampering",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/application_evidence/manifest_artifacts/0/proof/leaf_index",
+          "value": 1
+        }
+      ],
+      "validator": "application_evidence"
+    },
+    {
+      "expectation": "reject",
+      "id": "application_block_substitution",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/application_evidence/manifest_artifacts/0/leaf/application_block_hash",
+          "value": "hash:4DB5B2659C2D15DC4F08D8501970ABE42451881A99A2522F09EC976743F64309#2270"
+        }
+      ],
+      "validator": "application_evidence"
+    },
+    {
+      "expectation": "reject",
+      "id": "coherent_forged_validator_set_hash",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/participant_proposal/descriptor/validator_set_hash",
+          "value": "hash:E6F0E406C7F6044DD5F1D0A01598B8F48CF28DA9B33A64B393E3DB544EDC030F#C087"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/participant_proposal/descriptor/descriptor_hash",
+          "value": "hash:FCD883BF1422608E654A7467A79AF38A736607D49094CE7EDDFBFCE777D30B5B#4F7E"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/participant_proposal/proposal_hash",
+          "value": "hash:B0E042F81E0CA72DB99AEB02775DB015CC5D52FF02771508DF67DFFDEFB24D4D#A138"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/prepare_qc/validator_set_hash",
+          "value": "hash:E6F0E406C7F6044DD5F1D0A01598B8F48CF28DA9B33A64B393E3DB544EDC030F#C087"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/prepare_qc/body/participant_validator_set_hash",
+          "value": "hash:E6F0E406C7F6044DD5F1D0A01598B8F48CF28DA9B33A64B393E3DB544EDC030F#C087"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/prepare_qc/body/participant_proposal_hash",
+          "value": "hash:B0E042F81E0CA72DB99AEB02775DB015CC5D52FF02771508DF67DFFDEFB24D4D#A138"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/commit_qc/validator_set_hash",
+          "value": "hash:E6F0E406C7F6044DD5F1D0A01598B8F48CF28DA9B33A64B393E3DB544EDC030F#C087"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/commit_qc/body/participant_validator_set_hash",
+          "value": "hash:E6F0E406C7F6044DD5F1D0A01598B8F48CF28DA9B33A64B393E3DB544EDC030F#C087"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/commit_qc/body/participant_proposal_hash",
+          "value": "hash:B0E042F81E0CA72DB99AEB02775DB015CC5D52FF02771508DF67DFFDEFB24D4D#A138"
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "coherent_stale_descriptor_hash",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/participant_proposal/descriptor/subject_hash",
+          "value": "hash:D03C51A39A1D9686C20AA1C4C9CC8623BC8B65594AA334D3587F6530EE8A4A3F#E490"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/participant_proposal/proposal_hash",
+          "value": "hash:C196E28223C53AA3CEBEE726107B85C0F99F1BC79F5F90E25D6940C6B0990D7D#8354"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/prepare_qc/body/participant_proposal_hash",
+          "value": "hash:C196E28223C53AA3CEBEE726107B85C0F99F1BC79F5F90E25D6940C6B0990D7D#8354"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/commit_qc/body/participant_proposal_hash",
+          "value": "hash:C196E28223C53AA3CEBEE726107B85C0F99F1BC79F5F90E25D6940C6B0990D7D#8354"
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "coherent_stale_proposal_hash",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/participant_proposal/proposal_hash",
+          "value": "hash:CAC625FC5BA0EA5D80ABD786EE721DFB8A812AD030C063DF20CAB5C06C8E93BB#4ECB"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/prepare_qc/body/participant_proposal_hash",
+          "value": "hash:CAC625FC5BA0EA5D80ABD786EE721DFB8A812AD030C063DF20CAB5C06C8E93BB#4ECB"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/commit_qc/body/participant_proposal_hash",
+          "value": "hash:CAC625FC5BA0EA5D80ABD786EE721DFB8A812AD030C063DF20CAB5C06C8E93BB#4ECB"
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "coherent_stale_settlement_hash",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/participant_settlement_hash",
+          "value": "hash:14CC44405D724C8BE603335C31197EEA13759DB0CC9953694D6025A1F1B8F4C9#420A"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/prepare_qc/body/participant_settlement_commitment",
+          "value": "hash:14CC44405D724C8BE603335C31197EEA13759DB0CC9953694D6025A1F1B8F4C9#420A"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/commit_qc/body/participant_settlement_commitment",
+          "value": "hash:14CC44405D724C8BE603335C31197EEA13759DB0CC9953694D6025A1F1B8F4C9#420A"
+        }
+      ],
+      "validator": "receipt_group"
+    },
+    {
+      "expectation": "reject",
+      "id": "non_canonical_validator_peer_id",
+      "mutations": [
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/participant_proposal/descriptor/validator_set/3",
+          "value": "not-a-canonical-bls-peer-id"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/prepare_qc/validator_set/3",
+          "value": "not-a-canonical-bls-peer-id"
+        },
+        {
+          "op": "replace",
+          "path": "/golden/receipt_group/native_amx_receipts/0/legs/1/commit_qc/validator_set/3",
+          "value": "not-a-canonical-bls-peer-id"
+        }
+      ],
+      "validator": "receipt_group"
+    }
+  ]
+}

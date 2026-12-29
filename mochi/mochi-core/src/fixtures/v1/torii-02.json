@@ -1,0 +1,18 @@
+{
+  "pagination":{"page":1,"per_page":2,"total_pages":2,"total_items":4},
+  "items":[
+    {
+      "hash":"aa00bb11",
+      "height":5,
+      "created_at":"2026-01-01T00:00:00Z",
+      "transactions_rejected":0,
+      "transactions_total":1
+    },
+    {
+      "block_hash":"cc22dd33",
+      "height":"6",
+      "createdAt":"2026-01-01T01:00:00Z",
+      "transactionsRejected":"1",
+      "transactionsTotal":"3"
+    }
+  ]

@@ -29,10 +29,10 @@ fn abi21_chain_request_size_caps_are_inclusive_and_fail_one_byte_over() {
         KAGEMUSHA_RECURSIVE_SPEND_TOPUP_REQUEST_MAX_BYTES_V4,
         KAGEMUSHA_RECURSIVE_SPEND_REDEEM_REQUEST_MAX_BYTES_V4,
     ] {
-        ensure_kagemusha_encoded_size_at_most(maximum, maximum)
+        ensure_encoded_size(maximum, maximum)
             .expect("the exact canonical request limit is accepted");
         assert!(matches!(
-            ensure_kagemusha_encoded_size_at_most(maximum + 1, maximum),
+            ensure_encoded_size(maximum + 1, maximum),
             Err(KagemushaValidationError::EncodedSizeExceeded { actual, max })
                 if actual == maximum + 1 && max == maximum
         ));

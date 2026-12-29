@@ -1,11 +1,23 @@
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Focused wrong-dataspace Torii ingress regression for transaction and query routing.
 
-use super::localnet_npos::npos_override_transactions;
+use super::{
+    localnet_npos::npos_override_transactions,
+    multilane_fixture::{
+        DS1_ID_U64, DS1_LANE_INDEX, DS1_MANIFEST_HASH, DS2_ID_U64, DS2_LANE_INDEX,
+        DS2_MANIFEST_HASH, ExpectedLaneValidatorBinding, MULTILANE_TOTAL_PEERS as TOTAL_PEERS,
+        MULTILANE_VALIDATORS_PER_LANE as VALIDATORS_PER_LANE, MultilaneConfigProfile, NEXUS_ALIAS,
+        NEXUS_ID_U64, NEXUS_LANE_INDEX, assert_fixture_manifest_hashes,
+        assert_multilane_policy_layout, deterministic_topology as fixture_topology,
+        lane_validator_snapshot, multilane_config_table, multilane_da_proof_policy_bundle,
+        multilane_genesis_transactions, nexus_fee_asset_definition_id,
+        routed_url as build_routed_url, stake_asset_definition_id, stake_asset_id_literal,
+        validator_authority_account, validator_authority_seed as indexed_seed,
+    },
+};
 
 use std::{
     collections::BTreeSet,
-    num::NonZeroU32,
     thread,
     time::{Duration, Instant},
 };
@@ -17,21 +29,16 @@ use iroha::{
     crypto::Hash,
     data_model::{
         Level, ValidationFail,
-        account::{Account, AccountId},
-        asset::{AssetDefinition, AssetDefinitionId, AssetId},
+        account::AccountId,
+        asset::{AssetDefinitionId, AssetId},
         block::consensus_v2::SumeragiV2Status,
         da::commitment::DaProofPolicyBundle,
-        domain::{Domain, DomainId},
-        isi::{
-            InstructionBox, Log, Mint, Register,
-            space_directory::PublishSpaceDirectoryManifest,
-            staking::{ActivatePublicLaneValidator, RegisterPublicLaneValidator},
-        },
+        domain::DomainId,
+        isi::{InstructionBox, Log, space_directory::PublishSpaceDirectoryManifest},
         metadata::Metadata,
         nexus::{
             Allowance, AllowanceWindow, AssetPermissionManifest, CapabilityScope, DataSpaceId,
-            LaneCatalog, LaneConfig as ModelLaneConfig, LaneId, LaneVisibility, ManifestEffect,
-            ManifestEntry, ManifestVersion, UniversalAccountId,
+            LaneId, ManifestEffect, ManifestEntry, ManifestVersion, UniversalAccountId,
         },
         peer::PeerId,
         prelude::{FindAssetById, Quantity},
@@ -39,8 +46,6 @@ use iroha::{
     },
     query::QueryError,
 };
-use iroha_config::parameters::actual::LaneConfig as ActualLaneConfig;
-use iroha_core::da::proof_policy_bundle;
 use iroha_crypto::{Algorithm, KeyPair, Signature};
 use iroha_data_model::query::error::{FindError, QueryExecutionFail};
 use iroha_test_network::{NetworkBuilder, genesis_factory_with_post_topology};
@@ -52,54 +57,14 @@ use iroha_torii::{
 use norito::{decode_from_bytes, json::Value as JsonValue};
 use reqwest::StatusCode as HttpStatusCode;
 use tokio::time::sleep;
-use toml::{Table, Value as TomlValue};
 
-const NEXUS_ALIAS: &str = "universal";
-const DS1_ALIAS: &str = "ds1";
-const DS2_ALIAS: &str = "ds2";
-const NEXUS_ID_U64: u64 = 0;
-const DS1_ID_U64: u64 = 1;
-const DS2_ID_U64: u64 = 2;
-const DS1_MANIFEST_HASH: &str = "0100000000000000000000000000000000000000000000000000000000000000";
-const DS2_MANIFEST_HASH: &str = "0200000000000000000000000000000000000000000000000000000000000000";
-const NEXUS_LANE_INDEX: u32 = 0;
-const DS1_LANE_INDEX: u32 = 1;
-const DS2_LANE_INDEX: u32 = 2;
-const TOTAL_PEERS: usize = 12;
-const VALIDATORS_PER_LANE: usize = 4;
-const VALIDATOR_STAKE: u64 = 2_000;
-const NEXUS_FEE_SEED_AMOUNT: u32 = 1_000_000;
 const STATUS_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const ALICE_WRONG_INGRESS_INDEX: usize = VALIDATORS_PER_LANE * 2;
 const BOB_WRONG_INGRESS_INDEX: usize = VALIDATORS_PER_LANE;
 
-fn stake_asset_definition_id() -> AssetDefinitionId {
-    AssetDefinitionId::new(
-        DomainId::try_new("nexus", "universal").expect("nexus domain"),
-        "xor".parse().expect("stake asset name"),
-    )
-}
-
-fn stake_asset_id_literal() -> String {
-    stake_asset_definition_id().to_string()
-}
-
-fn nexus_fee_asset_definition_id() -> AssetDefinitionId {
-    AssetDefinitionId::new(
-        DomainId::try_new("universal", "universal").expect("fee asset domain"),
-        "xor".parse().expect("fee asset name"),
-    )
-}
-
 fn routing_probe_gas_account_id() -> AccountId {
     ALICE_ID.clone()
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct ExpectedLaneValidatorBinding {
-    validator: String,
-    peer_id: String,
 }
 
 #[derive(Debug)]
@@ -123,16 +88,15 @@ struct RoutedTransactionSubmitResponse {
 }
 
 fn validator_authority_account_for_peer(index: usize) -> AccountId {
-    let keypair = KeyPair::try_from_seed(validator_authority_seed(index), Algorithm::Ed25519)
-        .expect("fixture tx/query routing validator authority key");
-    AccountId::new(keypair.public_key().clone())
+    validator_authority_account(
+        0xC1,
+        index,
+        "fixture tx/query routing validator authority key",
+    )
 }
 
 fn validator_authority_seed(index: usize) -> Vec<u8> {
-    let mut seed = vec![0_u8; 32];
-    seed[0] = 0xC1;
-    seed[1..9].copy_from_slice(&u64::try_from(index).unwrap_or(u64::MAX).to_le_bytes());
-    seed
+    indexed_seed(0xC1, index)
 }
 
 fn expected_lane_binding_for_peer(index: usize, peer_id: &PeerId) -> ExpectedLaneValidatorBinding {
@@ -143,7 +107,7 @@ fn expected_lane_binding_for_peer(index: usize, peer_id: &PeerId) -> ExpectedLan
 }
 
 fn localnet_builder() -> NetworkBuilder {
-    let gas_account_str = routing_probe_gas_account_id()
+    let gas_account = routing_probe_gas_account_id()
         .canonical_i105()
         .expect("canonical I105 gas account literal");
     NetworkBuilder::new()
@@ -163,337 +127,25 @@ fn localnet_builder() -> NetworkBuilder {
                 .set_da_proof_policies(Some(multilane_da_proof_policy_bundle()));
             genesis
         })
-        .with_config_layer(move |layer| {
-            let mut lane_nexus = Table::new();
-            lane_nexus.insert("index".into(), TomlValue::Integer(0));
-            lane_nexus.insert("alias".into(), TomlValue::String("lane-nexus".to_owned()));
-            lane_nexus.insert(
-                "dataspace".into(),
-                TomlValue::String(NEXUS_ALIAS.to_owned()),
-            );
-            lane_nexus.insert("visibility".into(), TomlValue::String("public".to_owned()));
-            lane_nexus.insert("metadata".into(), TomlValue::Table(Table::new()));
-
-            let mut lane_ds1 = Table::new();
-            lane_ds1.insert("index".into(), TomlValue::Integer(1));
-            lane_ds1.insert("alias".into(), TomlValue::String("lane-ds1".to_owned()));
-            lane_ds1.insert("dataspace".into(), TomlValue::String(DS1_ALIAS.to_owned()));
-            lane_ds1.insert(
-                "visibility".into(),
-                TomlValue::String("restricted".to_owned()),
-            );
-            lane_ds1.insert("metadata".into(), TomlValue::Table(Table::new()));
-
-            let mut lane_ds2 = Table::new();
-            lane_ds2.insert("index".into(), TomlValue::Integer(2));
-            lane_ds2.insert("alias".into(), TomlValue::String("lane-ds2".to_owned()));
-            lane_ds2.insert("dataspace".into(), TomlValue::String(DS2_ALIAS.to_owned()));
-            lane_ds2.insert(
-                "visibility".into(),
-                TomlValue::String("restricted".to_owned()),
-            );
-            lane_ds2.insert("metadata".into(), TomlValue::Table(Table::new()));
-
-            let mut ds_nexus = Table::new();
-            ds_nexus.insert("alias".into(), TomlValue::String(NEXUS_ALIAS.to_owned()));
-            ds_nexus.insert("id".into(), TomlValue::Integer(NEXUS_ID_U64 as i64));
-            ds_nexus.insert(
-                "description".into(),
-                TomlValue::String("main nexus dataspace".to_owned()),
-            );
-            ds_nexus.insert("fault_tolerance".into(), TomlValue::Integer(1));
-
-            let mut ds1 = Table::new();
-            ds1.insert("alias".into(), TomlValue::String(DS1_ALIAS.to_owned()));
-            ds1.insert("id".into(), TomlValue::Integer(DS1_ID_U64 as i64));
-            ds1.insert(
-                "manifest_hash".into(),
-                TomlValue::String(DS1_MANIFEST_HASH.to_owned()),
-            );
-            ds1.insert(
-                "description".into(),
-                TomlValue::String("private dataspace one".to_owned()),
-            );
-            ds1.insert("fault_tolerance".into(), TomlValue::Integer(1));
-
-            let mut ds2 = Table::new();
-            ds2.insert("alias".into(), TomlValue::String(DS2_ALIAS.to_owned()));
-            ds2.insert("id".into(), TomlValue::Integer(DS2_ID_U64 as i64));
-            ds2.insert(
-                "manifest_hash".into(),
-                TomlValue::String(DS2_MANIFEST_HASH.to_owned()),
-            );
-            ds2.insert(
-                "description".into(),
-                TomlValue::String("private dataspace two".to_owned()),
-            );
-            ds2.insert("fault_tolerance".into(), TomlValue::Integer(1));
-
-            let mut matcher_alice = Table::new();
-            matcher_alice.insert("account".into(), TomlValue::String(ALICE_ID.to_string()));
-            let mut rule_alice = Table::new();
-            rule_alice.insert("lane".into(), TomlValue::Integer(1));
-            rule_alice.insert("dataspace".into(), TomlValue::String(DS1_ALIAS.to_owned()));
-            rule_alice.insert("matcher".into(), TomlValue::Table(matcher_alice));
-
-            let mut matcher_bob = Table::new();
-            matcher_bob.insert("account".into(), TomlValue::String(BOB_ID.to_string()));
-            let mut rule_bob = Table::new();
-            rule_bob.insert("lane".into(), TomlValue::Integer(2));
-            rule_bob.insert("dataspace".into(), TomlValue::String(DS2_ALIAS.to_owned()));
-            rule_bob.insert("matcher".into(), TomlValue::Table(matcher_bob));
-
-            let mut policy = Table::new();
-            policy.insert("default_lane".into(), TomlValue::Integer(0));
-            policy.insert(
-                "default_dataspace".into(),
-                TomlValue::String(NEXUS_ALIAS.to_owned()),
-            );
-            policy.insert(
-                "rules".into(),
-                TomlValue::Array(vec![
-                    TomlValue::Table(rule_alice),
-                    TomlValue::Table(rule_bob),
-                ]),
-            );
-
-            layer
-                .write(["nexus", "enabled"], true)
-                .write(["nexus", "lane_count"], 3_i64)
-                .write(["norito", "allow_gpu_compression"], false)
-                .write(
-                    ["nexus", "lane_catalog"],
-                    TomlValue::Array(vec![
-                        TomlValue::Table(lane_nexus),
-                        TomlValue::Table(lane_ds1),
-                        TomlValue::Table(lane_ds2),
-                    ]),
-                )
-                .write(
-                    ["nexus", "dataspace_catalog"],
-                    TomlValue::Array(vec![
-                        TomlValue::Table(ds_nexus),
-                        TomlValue::Table(ds1),
-                        TomlValue::Table(ds2),
-                    ]),
-                )
-                .write(["nexus", "routing_policy"], TomlValue::Table(policy))
-                .write(
-                    ["nexus", "staking", "restricted_validator_mode"],
-                    "stake_elected",
-                )
-                .write(
-                    ["nexus", "staking", "public_validator_mode"],
-                    "stake_elected",
-                )
-                .write(
-                    ["nexus", "staking", "stake_asset_id"],
-                    stake_asset_id_literal(),
-                )
-                .write(
-                    ["nexus", "staking", "stake_escrow_account_id"],
-                    gas_account_str.clone(),
-                )
-                .write(
-                    ["nexus", "staking", "slash_sink_account_id"],
-                    gas_account_str.clone(),
-                )
-                .write(
-                    ["nexus", "staking", "max_validators"],
-                    VALIDATORS_PER_LANE as i64,
-                );
-        })
+        .with_config_table(multilane_config_table(
+            MultilaneConfigProfile::Standard,
+            ALICE_ID.to_string(),
+            BOB_ID.to_string(),
+            gas_account,
+            stake_asset_id_literal(),
+            VALIDATORS_PER_LANE as i64,
+        ))
 }
-
-fn multilane_da_proof_policy_bundle() -> DaProofPolicyBundle {
-    let lane_count = NonZeroU32::new(3).expect("lane count");
-    let lanes = vec![
-        ModelLaneConfig {
-            id: LaneId::new(NEXUS_LANE_INDEX),
-            dataspace_id: DataSpaceId::new(NEXUS_ID_U64),
-            alias: "lane-nexus".to_owned(),
-            visibility: LaneVisibility::Public,
-            ..ModelLaneConfig::default()
-        },
-        ModelLaneConfig {
-            id: LaneId::new(DS1_LANE_INDEX),
-            dataspace_id: DataSpaceId::new(DS1_ID_U64),
-            alias: "lane-ds1".to_owned(),
-            visibility: LaneVisibility::Restricted,
-            ..ModelLaneConfig::default()
-        },
-        ModelLaneConfig {
-            id: LaneId::new(DS2_LANE_INDEX),
-            dataspace_id: DataSpaceId::new(DS2_ID_U64),
-            alias: "lane-ds2".to_owned(),
-            visibility: LaneVisibility::Restricted,
-            ..ModelLaneConfig::default()
-        },
-    ];
-    let catalog = LaneCatalog::new(lane_count, lanes).expect("lane catalog");
-    let lane_config = ActualLaneConfig::from_catalog(&catalog);
-    proof_policy_bundle(&lane_config)
-}
-
 fn npos_multilane_genesis_post_topology_transactions(
     topology: &[PeerId],
 ) -> Vec<Vec<InstructionBox>> {
-    assert_eq!(
-        topology.len(),
-        TOTAL_PEERS,
-        "expected {TOTAL_PEERS} peers in genesis topology, got {}",
-        topology.len()
-    );
-
-    let nexus_domain: DomainId = DomainId::try_new("nexus", "universal").expect("nexus domain");
-    let universal_domain: DomainId =
-        DomainId::try_new("universal", "universal").expect("universal domain");
-    let ds1_domain: DomainId = DomainId::try_new("ds1", "universal").expect("ds1 domain");
-    let ds2_domain: DomainId = DomainId::try_new("ds2", "universal").expect("ds2 domain");
-    let stake_asset_id = stake_asset_definition_id();
-    let fee_asset_id = nexus_fee_asset_definition_id();
-    let ds1_asset_def = AssetDefinitionId::new(
-        DomainId::try_new("nexus", "universal").expect("asset definition domain"),
-        "ds1coin".parse().expect("asset definition name"),
-    );
-    let ds2_asset_def = AssetDefinitionId::new(
-        DomainId::try_new("nexus", "universal").expect("asset definition domain"),
-        "ds2coin".parse().expect("asset definition name"),
-    );
-
-    let mut bootstrap_tx = vec![
-        Register::domain(Domain::new(nexus_domain.clone())).into(),
-        Register::domain(Domain::new(universal_domain)).into(),
-        Register::domain(Domain::new(ds1_domain)).into(),
-        Register::domain(Domain::new(ds2_domain)).into(),
-        Register::asset_definition({
-            let __asset_definition_id = stake_asset_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        })
-        .into(),
-        Register::asset_definition({
-            let __asset_definition_id = fee_asset_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        })
-        .into(),
-        Register::asset_definition({
-            let __asset_definition_id = ds1_asset_def.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        })
-        .into(),
-        Register::asset_definition({
-            let __asset_definition_id = ds2_asset_def.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        })
-        .into(),
-        Mint::asset_quantity(
-            100_u32,
-            AssetId::new(ds1_asset_def.clone(), ALICE_ID.clone()),
-        )
-        .into(),
-        Mint::asset_quantity(
-            NEXUS_FEE_SEED_AMOUNT,
-            AssetId::new(fee_asset_id.clone(), ALICE_ID.clone()),
-        )
-        .into(),
-        Mint::asset_quantity(
-            NEXUS_FEE_SEED_AMOUNT,
-            AssetId::new(fee_asset_id.clone(), BOB_ID.clone()),
-        )
-        .into(),
-        Mint::asset_quantity(200_u32, AssetId::new(ds2_asset_def.clone(), BOB_ID.clone())).into(),
-    ];
-
-    for (index, peer) in topology.iter().enumerate() {
-        let lane_index = if index < VALIDATORS_PER_LANE {
-            NEXUS_LANE_INDEX
-        } else if index < VALIDATORS_PER_LANE * 2 {
-            DS1_LANE_INDEX
-        } else {
-            DS2_LANE_INDEX
-        };
-        let lane_id = LaneId::new(lane_index);
-        let validator_id = validator_authority_account_for_peer(index);
-        bootstrap_tx.push(Register::account(Account::new(validator_id.clone())).into());
-        bootstrap_tx.push(
-            Mint::asset_quantity(
-                VALIDATOR_STAKE,
-                AssetId::new(stake_asset_id.clone(), validator_id.clone()),
-            )
-            .into(),
-        );
-        bootstrap_tx.push(
-            Mint::asset_quantity(
-                NEXUS_FEE_SEED_AMOUNT,
-                AssetId::new(fee_asset_id.clone(), validator_id.clone()),
-            )
-            .into(),
-        );
-        bootstrap_tx.push(
-            RegisterPublicLaneValidator::new(
-                lane_id,
-                validator_id.clone(),
-                peer.clone(),
-                validator_id.clone(),
-                Quantity::from(VALIDATOR_STAKE),
-                Metadata::default(),
-            )
-            .into(),
-        );
-        bootstrap_tx.push(ActivatePublicLaneValidator::new(lane_id, validator_id).into());
-    }
-
-    vec![bootstrap_tx]
-}
-
-fn lane_validator_snapshot(
-    snapshot: &JsonValue,
-    context: &str,
-) -> Result<(usize, BTreeSet<ExpectedLaneValidatorBinding>)> {
-    let root = snapshot
-        .as_object()
-        .ok_or_else(|| eyre!("{context}: lane validator response is not an object"))?;
-    let total = root
-        .get("total")
-        .and_then(JsonValue::as_u64)
-        .ok_or_else(|| eyre!("{context}: lane validator response is missing total"))?;
-    let items = root
-        .get("items")
-        .and_then(JsonValue::as_array)
-        .ok_or_else(|| eyre!("{context}: lane validator response is missing items"))?;
-
-    let mut active = BTreeSet::new();
-    for item in items {
-        let entry = item
-            .as_object()
-            .ok_or_else(|| eyre!("{context}: validator entry is not an object"))?;
-        let validator = entry
-            .get("validator")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| eyre!("{context}: validator entry missing validator literal"))?;
-        let peer_id = entry
-            .get("peer_id")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| eyre!("{context}: validator entry missing peer_id literal"))?;
-        let status_type = entry
-            .get("status")
-            .and_then(JsonValue::as_object)
-            .and_then(|status| status.get("type"))
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| eyre!("{context}: validator entry missing status.type"))?;
-        if status_type == "Active" {
-            active.insert(ExpectedLaneValidatorBinding {
-                validator: validator.to_owned(),
-                peer_id: peer_id.to_owned(),
-            });
-        }
-    }
-
-    Ok((usize::try_from(total).unwrap_or(usize::MAX), active))
+    multilane_genesis_transactions(
+        topology,
+        Quantity::from(100_u32),
+        Quantity::from(200_u32),
+        false,
+        "fixture tx/query routing validator authority key",
+    )
 }
 
 fn wait_for_active_lane_validators(
@@ -658,55 +310,45 @@ fn routed_http_client() -> reqwest::Client {
     integration_tests::http::client_with_timeout(iroha::config::DEFAULT_TORII_REQUEST_TIMEOUT)
 }
 
+async fn decode_routed_json_response(
+    response: reqwest::Response,
+    path_segments: &[String],
+    query_pairs: &[(String, String)],
+) -> Result<RoutedJsonResponse> {
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response.bytes().await?;
+    let body_text = String::from_utf8_lossy(&body).into_owned();
+    let response_context = routed_response_context(status, &headers, path_segments, query_pairs);
+    let body = if routed_json_empty_body_is_transient(status, &body) {
+        JsonValue::Null
+    } else {
+        norito::json::from_slice(&body)
+            .wrap_err_with(|| format!("decode JSON body ({response_context}): {body_text}"))?
+    };
+    Ok(RoutedJsonResponse {
+        status,
+        body,
+        body_text,
+        routed_by: routed_header_string(&headers, "x-iroha-routed-by"),
+        route_lane_id: routed_header_string(&headers, "x-iroha-route-lane-id"),
+        route_dataspace_id: routed_header_string(&headers, "x-iroha-route-dataspace-id"),
+    })
+}
+
 async fn torii_json_get(
     client: &Client,
     path_segments: &[String],
     query_pairs: &[(String, String)],
 ) -> Result<RoutedJsonResponse> {
-    let mut url = client.torii_url.clone();
-    let torii_url_literal = url.to_string();
-    {
-        let mut segments = url
-            .path_segments_mut()
-            .map_err(|_| eyre!("torii URL `{torii_url_literal}` cannot accept path segments"))?;
-        segments.pop_if_empty();
-        for segment in path_segments {
-            segments.push(segment);
-        }
-    }
-    if !query_pairs.is_empty() {
-        let mut query = url.query_pairs_mut();
-        for (key, value) in query_pairs {
-            query.append_pair(key, value);
-        }
-    }
-
+    let url = build_routed_url(client, path_segments, query_pairs)?;
     let request = routed_http_client()
         .get(url)
         .header(reqwest::header::ACCEPT, "application/json");
     let response = add_client_headers(client, request, true, true)
         .send()
         .await?;
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body = response.bytes().await?;
-    let body_text = String::from_utf8_lossy(&body).into_owned();
-    let response_context = routed_response_context(status, &headers, path_segments, query_pairs);
-    let json_body = if routed_json_empty_body_is_transient(status, &body) {
-        JsonValue::Null
-    } else {
-        norito::json::from_slice(&body)
-            .wrap_err_with(|| format!("decode JSON body ({response_context}): {body_text}"))?
-    };
-
-    Ok(RoutedJsonResponse {
-        status,
-        body: json_body,
-        body_text,
-        routed_by: routed_header_string(&headers, "x-iroha-routed-by"),
-        route_lane_id: routed_header_string(&headers, "x-iroha-route-lane-id"),
-        route_dataspace_id: routed_header_string(&headers, "x-iroha-route-dataspace-id"),
-    })
+    decode_routed_json_response(response, path_segments, query_pairs).await
 }
 
 async fn torii_json_get_as_account(
@@ -715,24 +357,7 @@ async fn torii_json_get_as_account(
     path_segments: &[String],
     query_pairs: &[(String, String)],
 ) -> Result<RoutedJsonResponse> {
-    let mut url = client.torii_url.clone();
-    let torii_url_literal = url.to_string();
-    {
-        let mut segments = url
-            .path_segments_mut()
-            .map_err(|_| eyre!("torii URL `{torii_url_literal}` cannot accept path segments"))?;
-        segments.pop_if_empty();
-        for segment in path_segments {
-            segments.push(segment);
-        }
-    }
-    if !query_pairs.is_empty() {
-        let mut query = url.query_pairs_mut();
-        for (key, value) in query_pairs {
-            query.append_pair(key, value);
-        }
-    }
-
+    let url = build_routed_url(client, path_segments, query_pairs)?;
     let uri: Uri = url
         .as_str()
         .parse()
@@ -757,30 +382,12 @@ async fn torii_json_get_as_account(
         .header(HEADER_NONCE, nonce)
         .send()
         .await?;
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body = response.bytes().await?;
-    let body_text = String::from_utf8_lossy(&body).into_owned();
-    let response_context = routed_response_context(status, &headers, path_segments, query_pairs);
-    let json_body = if routed_json_empty_body_is_transient(status, &body) {
-        JsonValue::Null
-    } else {
-        norito::json::from_slice(&body)
-            .wrap_err_with(|| format!("decode JSON body ({response_context}): {body_text}"))?
-    };
-
-    Ok(RoutedJsonResponse {
-        status,
-        body: json_body,
-        body_text,
-        routed_by: routed_header_string(&headers, "x-iroha-routed-by"),
-        route_lane_id: routed_header_string(&headers, "x-iroha-route-lane-id"),
-        route_dataspace_id: routed_header_string(&headers, "x-iroha-route-dataspace-id"),
-    })
+    decode_routed_json_response(response, path_segments, query_pairs).await
 }
 
 async fn wait_for_torii_json_get(
     client: &Client,
+    account: Option<&AccountId>,
     path_segments: &[String],
     query_pairs: &[(String, String)],
     context: &str,
@@ -788,39 +395,13 @@ async fn wait_for_torii_json_get(
     let started = Instant::now();
     let mut last_error: Option<String> = None;
     while started.elapsed() <= STATUS_WAIT_TIMEOUT {
-        match torii_json_get(client, path_segments, query_pairs).await {
-            Ok(response) if !routed_json_response_is_transient(&response) => return Ok(response),
-            Ok(response) => {
-                last_error = Some(format!(
-                    "transient routed JSON response status {} body `{}`",
-                    response.status, response.body_text
-                ));
+        let response = match account {
+            Some(account) => {
+                torii_json_get_as_account(client, account, path_segments, query_pairs).await
             }
-            Err(err) => {
-                last_error = Some(err.to_string());
-            }
-        }
-        sleep(STATUS_POLL_INTERVAL).await;
-    }
-    let suffix = last_error
-        .map(|err| format!("; last routed JSON error: {err}"))
-        .unwrap_or_default();
-    Err(eyre!(
-        "{context}: timed out waiting for routed JSON response{suffix}"
-    ))
-}
-
-async fn wait_for_torii_json_get_as_account(
-    client: &Client,
-    account: &AccountId,
-    path_segments: &[String],
-    query_pairs: &[(String, String)],
-    context: &str,
-) -> Result<RoutedJsonResponse> {
-    let started = Instant::now();
-    let mut last_error: Option<String> = None;
-    while started.elapsed() <= STATUS_WAIT_TIMEOUT {
-        match torii_json_get_as_account(client, account, path_segments, query_pairs).await {
+            None => torii_json_get(client, path_segments, query_pairs).await,
+        };
+        match response {
             Ok(response) if !routed_json_response_is_transient(&response) => return Ok(response),
             Ok(response) => {
                 last_error = Some(format!(
@@ -1310,6 +891,7 @@ fn wrong_dataspace_ingress_routes_transactions_and_queries_across_permission_mod
 
     let alice_account = rt.block_on(wait_for_torii_json_get(
         &alice_via_ds2,
+        None,
         &["v1".to_owned(), "accounts".to_owned(), ALICE_ID.to_string()],
         &[],
         "alice account GET through ds2 ingress",
@@ -1333,9 +915,9 @@ fn wrong_dataspace_ingress_routes_transactions_and_queries_across_permission_mod
         "alice account GET through ds2 ingress did not return alice's canonical account id"
     );
 
-    let alice_assets = rt.block_on(wait_for_torii_json_get_as_account(
+    let alice_assets = rt.block_on(wait_for_torii_json_get(
         &alice_via_ds2,
-        &ALICE_ID,
+        Some(&ALICE_ID),
         &[
             "v1".to_owned(),
             "accounts".to_owned(),
@@ -1361,9 +943,9 @@ fn wrong_dataspace_ingress_routes_transactions_and_queries_across_permission_mod
         "alice assets query through ds2 ingress did not include ds1 asset definition"
     );
 
-    let bob_assets = rt.block_on(wait_for_torii_json_get_as_account(
+    let bob_assets = rt.block_on(wait_for_torii_json_get(
         &bob_via_ds1,
-        &BOB_ID,
+        Some(&BOB_ID),
         &[
             "v1".to_owned(),
             "accounts".to_owned(),
@@ -1389,9 +971,9 @@ fn wrong_dataspace_ingress_routes_transactions_and_queries_across_permission_mod
         "bob assets query through ds1 ingress did not include ds2 asset definition"
     );
 
-    let alice_assets_hidden_from_bob = rt.block_on(wait_for_torii_json_get_as_account(
+    let alice_assets_hidden_from_bob = rt.block_on(wait_for_torii_json_get(
         &bob_via_ds1,
-        &BOB_ID,
+        Some(&BOB_ID),
         &[
             "v1".to_owned(),
             "accounts".to_owned(),
@@ -1440,6 +1022,7 @@ fn wrong_dataspace_ingress_routes_transactions_and_queries_across_permission_mod
 
     let manifests_before = rt.block_on(wait_for_torii_json_get(
         &bob_via_ds1,
+        None,
         &[
             "v1".to_owned(),
             "space-directory".to_owned(),
@@ -1475,9 +1058,9 @@ fn wrong_dataspace_ingress_routes_transactions_and_queries_across_permission_mod
         "manifest should not exist before publish"
     );
 
-    let bob_manifest_permissions_api_before = rt.block_on(wait_for_torii_json_get_as_account(
+    let bob_manifest_permissions_api_before = rt.block_on(wait_for_torii_json_get(
         &bob_via_ds1,
-        &BOB_ID,
+        Some(&BOB_ID),
         &[
             "v1".to_owned(),
             "accounts".to_owned(),
@@ -1544,7 +1127,8 @@ mod tests {
         DataSpaceId, DomainId, ExpectedLaneValidatorBinding, KeyPair, LaneId, Level, Log,
         NEXUS_ALIAS, NEXUS_ID_U64, NEXUS_LANE_INDEX, PeerId, RoutedJsonResponse,
         RoutedTransactionSubmitResponse, SignedTransaction, TOTAL_PEERS,
-        account_assets_response_contains, encode_versioned_signed_transaction,
+        account_assets_response_contains, assert_fixture_manifest_hashes,
+        assert_multilane_policy_layout, encode_versioned_signed_transaction,
         expect_proxy_fanout_headers, expect_proxy_route_headers, expected_lane_binding_for_peer,
         lane_validator_snapshot, manifest_response_contains_dataspace,
         manifest_response_contains_status, multilane_da_proof_policy_bundle,
@@ -1555,9 +1139,7 @@ mod tests {
         validator_authority_seed,
     };
     use iroha::data_model::{
-        ChainId,
-        da::commitment::{DaProofPolicyBundle, DaProofScheme},
-        transaction::TransactionBuilder,
+        ChainId, da::commitment::DaProofPolicyBundle, transaction::TransactionBuilder,
     };
     use norito::{core::DecodeFromSlice, json::Value as JsonValue};
     use reqwest::{
@@ -1596,6 +1178,45 @@ mod tests {
         }
     }
 
+    fn assert_ds1_proxy_route_error(
+        response: RoutedJsonResponse,
+        context: &str,
+        expected_error: &str,
+    ) {
+        let err = expect_proxy_route_headers(
+            &response,
+            LaneId::new(DS1_LANE_INDEX),
+            DataSpaceId::new(DS1_ID_U64),
+            context,
+        )
+        .expect_err(context);
+        assert!(
+            err.to_string().contains(expected_error),
+            "expected `{expected_error}` in `{err}`"
+        );
+    }
+
+    fn assert_submit_transient(
+        body_text: &str,
+        routed_by: Option<&str>,
+        route_lane_id: Option<u32>,
+        route_dataspace_id: Option<u64>,
+        expected: bool,
+    ) {
+        let response = RoutedTransactionSubmitResponse {
+            status: HttpStatusCode::NOT_FOUND,
+            receipt: None,
+            body_text: body_text.to_owned(),
+            routed_by: routed_by.map(str::to_owned),
+            route_lane_id: route_lane_id.map(|lane| lane.to_string()),
+            route_dataspace_id: route_dataspace_id.map(|dataspace| dataspace.to_string()),
+        };
+        assert_eq!(
+            super::routed_submit_response_is_transient(&response),
+            expected
+        );
+    }
+
     fn ds2_asset_definition_id() -> AssetDefinitionId {
         AssetDefinitionId::new(
             DomainId::try_new("nexus", "universal").expect("asset domain"),
@@ -1604,39 +1225,16 @@ mod tests {
     }
 
     fn deterministic_topology(peer_count: usize) -> Vec<PeerId> {
-        (0..peer_count)
-            .map(|index| {
-                let mut seed = vec![0_u8; 32];
-                seed[0] = 0xE1;
-                seed[1..9].copy_from_slice(&u64::try_from(index).unwrap_or(u64::MAX).to_le_bytes());
-                let key_pair = KeyPair::try_from_seed(seed, Algorithm::Ed25519)
-                    .expect("fixture tx/query routing topology peer key");
-                PeerId::new(key_pair.public_key().clone())
-            })
-            .collect()
-    }
-
-    fn decode_manifest_hash_fixture(raw: &str) -> [u8; 32] {
-        assert_eq!(raw.len(), 64);
-        let mut hash = [0_u8; 32];
-        for (idx, chunk) in raw.as_bytes().chunks_exact(2).enumerate() {
-            let pair = std::str::from_utf8(chunk).expect("hex pair");
-            hash[idx] = u8::from_str_radix(pair, 16).expect("manifest hash hex");
-        }
-        hash
+        super::fixture_topology(
+            0xE1,
+            peer_count,
+            "fixture tx/query routing topology peer key",
+        )
     }
 
     #[test]
     fn dataspace_fixture_manifest_hashes_derive_config_ids() {
-        let ds1_hash = decode_manifest_hash_fixture(DS1_MANIFEST_HASH);
-        let ds2_hash = decode_manifest_hash_fixture(DS2_MANIFEST_HASH);
-
-        assert_eq!(NEXUS_ALIAS, "universal");
-        assert_eq!(NEXUS_ID_U64, DataSpaceId::UNIVERSAL.as_u64());
-        assert_eq!(DataSpaceId::from_hash(&ds1_hash).as_u64(), DS1_ID_U64);
-        assert_eq!(DataSpaceId::from_hash(&ds2_hash).as_u64(), DS2_ID_U64);
-        assert_ne!(DataSpaceId::from_hash(&ds1_hash), DataSpaceId::UNIVERSAL);
-        assert_ne!(DataSpaceId::from_hash(&ds2_hash), DataSpaceId::UNIVERSAL);
+        assert_fixture_manifest_hashes();
     }
 
     #[test]
@@ -1654,22 +1252,7 @@ mod tests {
 
     #[test]
     fn multilane_da_policy_bundle_matches_wrong_ingress_topology() {
-        let bundle = multilane_da_proof_policy_bundle();
-        let expected_hash = DaProofPolicyBundle::new(bundle.policies.clone()).policy_hash;
-
-        assert_eq!(bundle.version, DaProofPolicyBundle::VERSION_V1);
-        assert_eq!(bundle.policy_hash, expected_hash);
-        assert_eq!(bundle.policies.len(), 3);
-        assert_eq!(bundle.policies[0].lane_id.as_u32(), NEXUS_LANE_INDEX);
-        assert_eq!(bundle.policies[0].dataspace_id.as_u64(), NEXUS_ID_U64);
-        assert_eq!(bundle.policies[0].alias, "lane-nexus");
-        assert_eq!(bundle.policies[0].proof_scheme, DaProofScheme::MerkleSha256);
-        assert_eq!(bundle.policies[1].lane_id.as_u32(), DS1_LANE_INDEX);
-        assert_eq!(bundle.policies[1].dataspace_id.as_u64(), DS1_ID_U64);
-        assert_eq!(bundle.policies[1].alias, "lane-ds1");
-        assert_eq!(bundle.policies[2].lane_id.as_u32(), DS2_LANE_INDEX);
-        assert_eq!(bundle.policies[2].dataspace_id.as_u64(), DS2_ID_U64);
-        assert_eq!(bundle.policies[2].alias, "lane-ds2");
+        assert_multilane_policy_layout();
     }
 
     #[test]
@@ -1937,76 +1520,51 @@ mod tests {
         )
         .expect("matching route headers should pass");
 
-        let wrong_dataspace = routed_json_response_with_route(
-            Some("proxy"),
-            Some(&DS1_LANE_INDEX.to_string()),
-            Some(&DS2_ID_U64.to_string()),
-        );
-        let err = expect_proxy_route_headers(
-            &wrong_dataspace,
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
+        assert_ds1_proxy_route_error(
+            routed_json_response_with_route(
+                Some("proxy"),
+                Some(&DS1_LANE_INDEX.to_string()),
+                Some(&DS2_ID_U64.to_string()),
+            ),
             "ds1 routed response",
-        )
-        .expect_err("wrong dataspace header should fail");
-
-        assert!(err.to_string().contains("expected routed dataspace 1"));
+            "expected routed dataspace 1",
+        );
     }
 
     #[test]
     fn expect_proxy_route_headers_rejects_missing_proxy_and_wrong_lane() {
-        let local_response = routed_json_response_with_route(
-            Some("local"),
-            Some(&DS1_LANE_INDEX.to_string()),
-            Some(&DS1_ID_U64.to_string()),
-        );
-        let err = expect_proxy_route_headers(
-            &local_response,
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
+        assert_ds1_proxy_route_error(
+            routed_json_response_with_route(
+                Some("local"),
+                Some(&DS1_LANE_INDEX.to_string()),
+                Some(&DS1_ID_U64.to_string()),
+            ),
             "local response",
-        )
-        .expect_err("local response should not satisfy proxy route headers");
-        assert!(err.to_string().contains("expected proxied read"));
-
-        let wrong_lane = routed_json_response_with_route(
-            Some("proxy"),
-            Some(&(DS1_LANE_INDEX + 1).to_string()),
-            Some(&DS1_ID_U64.to_string()),
+            "expected proxied read",
         );
-        let err = expect_proxy_route_headers(
-            &wrong_lane,
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
+        assert_ds1_proxy_route_error(
+            routed_json_response_with_route(
+                Some("proxy"),
+                Some(&(DS1_LANE_INDEX + 1).to_string()),
+                Some(&DS1_ID_U64.to_string()),
+            ),
             "wrong lane response",
-        )
-        .expect_err("wrong lane header should fail");
-        assert!(err.to_string().contains("expected routed lane 1"));
+            "expected routed lane 1",
+        );
     }
 
     #[test]
     fn expect_proxy_route_headers_rejects_missing_lane_or_dataspace() {
-        let missing_lane =
-            routed_json_response_with_route(Some("proxy"), None, Some(&DS1_ID_U64.to_string()));
-        let err = expect_proxy_route_headers(
-            &missing_lane,
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
+        assert_ds1_proxy_route_error(
+            routed_json_response_with_route(Some("proxy"), None, Some(&DS1_ID_U64.to_string())),
             "missing lane response",
-        )
-        .expect_err("missing lane header should fail");
-        assert!(err.to_string().contains("expected routed lane 1"));
-
-        let missing_dataspace =
-            routed_json_response_with_route(Some("proxy"), Some(&DS1_LANE_INDEX.to_string()), None);
-        let err = expect_proxy_route_headers(
-            &missing_dataspace,
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
+            "expected routed lane 1",
+        );
+        assert_ds1_proxy_route_error(
+            routed_json_response_with_route(Some("proxy"), Some(&DS1_LANE_INDEX.to_string()), None),
             "missing dataspace response",
-        )
-        .expect_err("missing dataspace header should fail");
-        assert!(err.to_string().contains("expected routed dataspace 1"));
+            "expected routed dataspace 1",
+        );
     }
 
     #[test]
@@ -2335,22 +1893,14 @@ mod tests {
 
     #[test]
     fn routed_json_empty_body_is_transient_for_empty_timeout_statuses() {
-        assert!(routed_json_empty_body_is_transient(
+        for status in [
             HttpStatusCode::REQUEST_TIMEOUT,
-            b""
-        ));
-        assert!(routed_json_empty_body_is_transient(
             HttpStatusCode::BAD_GATEWAY,
-            b""
-        ));
-        assert!(routed_json_empty_body_is_transient(
             HttpStatusCode::SERVICE_UNAVAILABLE,
-            b""
-        ));
-        assert!(routed_json_empty_body_is_transient(
             HttpStatusCode::GATEWAY_TIMEOUT,
-            b""
-        ));
+        ] {
+            assert!(routed_json_empty_body_is_transient(status, b""));
+        }
     }
 
     #[test]
@@ -2401,57 +1951,33 @@ mod tests {
 
     #[test]
     fn routed_submit_response_is_transient_for_route_unavailable() {
-        let response = RoutedTransactionSubmitResponse {
-            status: HttpStatusCode::NOT_FOUND,
-            receipt: None,
-            body_text: r#"{"error":"route_unavailable"}"#.to_owned(),
-            routed_by: Some("proxy".to_owned()),
-            route_lane_id: None,
-            route_dataspace_id: None,
-        };
-
-        assert!(super::routed_submit_response_is_transient(&response));
+        assert_submit_transient(
+            r#"{"error":"route_unavailable"}"#,
+            Some("proxy"),
+            None,
+            None,
+            true,
+        );
     }
 
     #[test]
     fn routed_submit_response_is_not_transient_for_other_not_found() {
-        let response = RoutedTransactionSubmitResponse {
-            status: HttpStatusCode::NOT_FOUND,
-            receipt: None,
-            body_text: r#"{"error":"missing"}"#.to_owned(),
-            routed_by: Some("proxy".to_owned()),
-            route_lane_id: None,
-            route_dataspace_id: None,
-        };
-
-        assert!(!super::routed_submit_response_is_transient(&response));
+        assert_submit_transient(r#"{"error":"missing"}"#, Some("proxy"), None, None, false);
     }
 
     #[test]
     fn routed_submit_response_is_transient_for_empty_proxy_not_found() {
-        let response = RoutedTransactionSubmitResponse {
-            status: HttpStatusCode::NOT_FOUND,
-            receipt: None,
-            body_text: String::new(),
-            routed_by: Some("proxy".to_owned()),
-            route_lane_id: Some(DS2_LANE_INDEX.to_string()),
-            route_dataspace_id: Some(DS2_ID_U64.to_string()),
-        };
-
-        assert!(super::routed_submit_response_is_transient(&response));
+        assert_submit_transient(
+            "",
+            Some("proxy"),
+            Some(DS2_LANE_INDEX),
+            Some(DS2_ID_U64),
+            true,
+        );
     }
 
     #[test]
     fn routed_submit_response_is_transient_for_unmarked_empty_not_found() {
-        let response = RoutedTransactionSubmitResponse {
-            status: HttpStatusCode::NOT_FOUND,
-            receipt: None,
-            body_text: String::new(),
-            routed_by: None,
-            route_lane_id: None,
-            route_dataspace_id: None,
-        };
-
-        assert!(super::routed_submit_response_is_transient(&response));
+        assert_submit_transient("", None, None, None, true);
     }
 }

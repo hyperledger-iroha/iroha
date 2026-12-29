@@ -30,8 +30,9 @@ use norito::derive::{NoritoDeserialize, NoritoSerialize};
 use thiserror::Error;
 
 use crate::durable_transaction_forwarder::{
-    self as durable, AtomicCheckpointStore, CheckpointStoreError, DeliveryRecord,
-    DeliveryTransitionError, FinalizedCursorV1, RetryBoundOutcome, StoredDeliveryStateV1,
+    self as durable, AtomicCheckpointStore, ByteDeliveryMut, ByteDeliverySnapshot,
+    CheckpointStoreError, DeliveryTransitionError, FinalizedCursorV1, RetryBoundOutcome,
+    StoredDeliveryStateV1, transaction_digest,
 };
 
 /// Durable checkpoint schema version.
@@ -306,14 +307,15 @@ impl AppealFinanceSealedCheckpointRecordV1 {
             .map_err(|_| AppealFinanceTransactionForwarderError::ResourceLimitExceeded)?;
         let record = norito::decode_from_bytes_with_limits::<Self>(
             bytes,
-            decode_limits(
+            durable::decode_limits(
                 bytes.len(),
                 max_record_bytes,
                 CHECKPOINT_ELEMENT_AMPLIFICATION_LIMIT,
                 CHECKPOINT_ALLOCATION_AMPLIFICATION_LIMIT,
                 CHECKPOINT_ALLOCATION_FIXED_OVERHEAD_BYTES,
                 CHECKPOINT_MAX_NESTING_DEPTH,
-            )?,
+            )
+            .ok_or(AppealFinanceTransactionForwarderError::ResourceLimitExceeded)?,
         )
         .map_err(|_| AppealFinanceTransactionForwarderError::InvalidSealedCheckpoint)?;
         if norito::to_bytes(&record)
@@ -704,49 +706,25 @@ impl StoredPendingV1 {
             },
         }
     }
-}
 
-impl DeliveryRecord for StoredPendingV1 {
-    type Transaction = Vec<u8>;
-
-    fn delivery_state(&self) -> StoredDeliveryStateV1 {
-        self.state
+    fn delivery(&self) -> ByteDeliverySnapshot<'_> {
+        ByteDeliverySnapshot::new(
+            self.state,
+            self.attempts,
+            self.baseline_finalized_height,
+            self.baseline_finalized_block_hash,
+            self.signed_transaction_bytes.as_deref(),
+        )
     }
 
-    fn set_delivery_state(&mut self, state: StoredDeliveryStateV1) {
-        self.state = state;
-    }
-
-    fn attempts(&self) -> u32 {
-        self.attempts
-    }
-
-    fn set_attempts(&mut self, attempts: u32) {
-        self.attempts = attempts;
-    }
-
-    fn baseline_finalized_height(&self) -> u64 {
-        self.baseline_finalized_height
-    }
-
-    fn set_baseline_finalized_height(&mut self, height: u64) {
-        self.baseline_finalized_height = height;
-    }
-
-    fn baseline_finalized_block_hash(&self) -> [u8; 32] {
-        self.baseline_finalized_block_hash
-    }
-
-    fn set_baseline_finalized_block_hash(&mut self, block_hash: [u8; 32]) {
-        self.baseline_finalized_block_hash = block_hash;
-    }
-
-    fn signed_transaction(&self) -> Option<&Self::Transaction> {
-        self.signed_transaction_bytes.as_ref()
-    }
-
-    fn set_signed_transaction(&mut self, transaction: Option<Self::Transaction>) {
-        self.signed_transaction_bytes = transaction;
+    fn delivery_mut(&mut self) -> ByteDeliveryMut<'_> {
+        ByteDeliveryMut::new(
+            &mut self.state,
+            &mut self.attempts,
+            &mut self.baseline_finalized_height,
+            &mut self.baseline_finalized_block_hash,
+            &mut self.signed_transaction_bytes,
+        )
     }
 }
 
@@ -976,7 +954,8 @@ impl AppealFinanceTransactionForwarder {
             .pending
             .iter_mut()
             .fold(false, |recovered, entry| {
-                recover_interrupted_signing(entry) || recovered
+                durable::recover_interrupted_signing_preserving_cursor(&mut entry.delivery_mut())
+                    || recovered
             });
         let forwarder = Self {
             policy,
@@ -1173,9 +1152,9 @@ impl AppealFinanceTransactionForwarder {
             self.commit_candidate(&mut state, candidate)?;
             return Err(error);
         }
-        claim_for_signing(
-            &mut candidate.pending[position],
-            finalized_cursor,
+        durable::claim_byte_delivery_at_cursor(
+            &mut candidate.pending[position].delivery_mut(),
+            finalized_cursor.into(),
             self.policy.max_attempts,
         )?;
         let request = candidate.pending[position].request();
@@ -1209,7 +1188,10 @@ impl AppealFinanceTransactionForwarder {
         {
             return Err(AppealFinanceTransactionForwarderError::InvalidSignedTransaction);
         }
-        store_signed_transaction(entry, signed_transaction_bytes.to_vec())?;
+        durable::store_signed_bytes_after_claim(
+            &mut entry.delivery_mut(),
+            signed_transaction_bytes.to_vec(),
+        )?;
         let digest = transaction_digest(signed_transaction_bytes);
         self.commit_candidate(&mut state, candidate)?;
         Ok(digest)
@@ -1220,7 +1202,10 @@ impl AppealFinanceTransactionForwarder {
         &self,
         operation_id: [u8; 32],
     ) -> Result<(), AppealFinanceTransactionForwarderError> {
-        self.mutate_entry(operation_id, release_signing_claim_preserving_cursor)
+        self.mutate_entry(operation_id, |entry| {
+            durable::release_byte_signing_claim_preserving_cursor(&mut entry.delivery_mut())
+                .map_err(Into::into)
+        })
     }
 
     /// Consume one failed signing attempt, dead-lettering at the configured bound.
@@ -1261,7 +1246,9 @@ impl AppealFinanceTransactionForwarder {
     ) -> Result<Vec<u8>, AppealFinanceTransactionForwarderError> {
         let mut state = self.lock_state()?;
         let mut candidate = state.checkpoint.clone();
-        let bytes = durable::begin_submission(find_pending_mut(&mut candidate, operation_id)?)?;
+        let bytes = durable::begin_submission(
+            &mut find_pending_mut(&mut candidate, operation_id)?.delivery_mut(),
+        )?;
         self.commit_candidate(&mut state, candidate)?;
         Ok(bytes)
     }
@@ -1272,7 +1259,7 @@ impl AppealFinanceTransactionForwarder {
         operation_id: [u8; 32],
     ) -> Result<(), AppealFinanceTransactionForwarderError> {
         self.mutate_entry(operation_id, |entry| {
-            durable::mark_submitted(entry).map_err(Into::into)
+            durable::mark_submitted(&mut entry.delivery_mut()).map_err(Into::into)
         })
     }
 
@@ -1282,7 +1269,7 @@ impl AppealFinanceTransactionForwarder {
         operation_id: [u8; 32],
     ) -> Result<(), AppealFinanceTransactionForwarderError> {
         self.mutate_entry(operation_id, |entry| {
-            durable::mark_not_submitted(entry).map_err(Into::into)
+            durable::mark_not_submitted(&mut entry.delivery_mut()).map_err(Into::into)
         })
     }
 
@@ -1335,7 +1322,7 @@ impl AppealFinanceTransactionForwarder {
         let position = pending_position(&candidate, operation_id)?;
         validate_observed_cursor(&candidate.pending[position], observed_cursor)?;
         if durable::mark_finalized_absent(
-            &mut candidate.pending[position],
+            &mut candidate.pending[position].delivery_mut(),
             observed_cursor.into(),
             self.policy.max_attempts,
         )? == RetryBoundOutcome::Exhausted
@@ -1491,7 +1478,7 @@ impl AppealFinanceTransactionForwarder {
         let position = pending_position(&candidate, operation_id)?;
         validate_observed_cursor(&candidate.pending[position], observed_cursor)?;
         if durable::mark_transaction_rejected(
-            &mut candidate.pending[position],
+            &mut candidate.pending[position].delivery_mut(),
             self.policy.max_attempts,
         ) == RetryBoundOutcome::Exhausted
         {
@@ -2036,15 +2023,8 @@ fn semantic_digest(
         reconciliation_context: reconciliation_context.to_vec(),
     })
     .map_err(AppealFinanceTransactionForwarderError::CanonicalEncoding)?;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(SEMANTIC_DIGEST_DOMAIN_V1);
-    hasher.update(
-        &u64::try_from(bytes.len())
-            .map_err(|_| AppealFinanceTransactionForwarderError::ResourceLimitExceeded)?
-            .to_le_bytes(),
-    );
-    hasher.update(&bytes);
-    Ok(*hasher.finalize().as_bytes())
+    durable::length_prefixed_digest(SEMANTIC_DIGEST_DOMAIN_V1, &[&bytes])
+        .ok_or(AppealFinanceTransactionForwarderError::ResourceLimitExceeded)
 }
 
 fn operation_id_from_parts(
@@ -2052,16 +2032,12 @@ fn operation_id_from_parts(
     identity_digest: [u8; 32],
     semantic_digest: [u8; 32],
 ) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(OPERATION_ID_DOMAIN_V1);
-    hasher.update(&[scope.tag()]);
-    hasher.update(&identity_digest);
-    hasher.update(&semantic_digest);
-    *hasher.finalize().as_bytes()
-}
-
-fn transaction_digest(bytes: &[u8]) -> [u8; 32] {
-    *blake3::hash(bytes).as_bytes()
+    durable::operation_id_digest(
+        OPERATION_ID_DOMAIN_V1,
+        scope.tag(),
+        identity_digest,
+        semantic_digest,
+    )
 }
 
 fn find_pending_mut(
@@ -2122,76 +2098,7 @@ fn validate_observed_cursor(
 }
 
 fn validate_delivery(entry: &StoredPendingV1, max_attempts: u32) -> bool {
-    let has_baseline =
-        entry.baseline_finalized_height != 0 && entry.baseline_finalized_block_hash != [0; 32];
-    let valid_state = match entry.state {
-        StoredDeliveryStateV1::Ready | StoredDeliveryStateV1::Signing => {
-            entry.signed_transaction_bytes.is_none()
-        }
-        StoredDeliveryStateV1::Signed
-        | StoredDeliveryStateV1::Ambiguous
-        | StoredDeliveryStateV1::Submitted => entry.signed_transaction_bytes.is_some(),
-    };
-    has_baseline && valid_state && entry.attempts <= max_attempts
-}
-
-fn recover_interrupted_signing(entry: &mut StoredPendingV1) -> bool {
-    if entry.state != StoredDeliveryStateV1::Signing {
-        return false;
-    }
-    entry.state = StoredDeliveryStateV1::Ready;
-    true
-}
-
-fn claim_for_signing(
-    entry: &mut StoredPendingV1,
-    cursor: AppealFinanceFinalizedCursorV1,
-    max_attempts: u32,
-) -> Result<(), AppealFinanceTransactionForwarderError> {
-    validate_finalized_cursor(cursor)?;
-    if entry.state != StoredDeliveryStateV1::Ready
-        || entry.signed_transaction_bytes.is_some()
-        || entry.attempts >= max_attempts
-    {
-        return Err(if entry.attempts >= max_attempts {
-            AppealFinanceTransactionForwarderError::RetryExhausted
-        } else {
-            AppealFinanceTransactionForwarderError::InvalidTransition
-        });
-    }
-    entry.attempts = entry
-        .attempts
-        .checked_add(1)
-        .ok_or(AppealFinanceTransactionForwarderError::RetryExhausted)?;
-    entry.baseline_finalized_height = cursor.height;
-    entry.baseline_finalized_block_hash = cursor.block_hash;
-    entry.state = StoredDeliveryStateV1::Signing;
-    Ok(())
-}
-
-fn store_signed_transaction(
-    entry: &mut StoredPendingV1,
-    bytes: Vec<u8>,
-) -> Result<(), AppealFinanceTransactionForwarderError> {
-    if entry.state != StoredDeliveryStateV1::Signing
-        || entry.signed_transaction_bytes.is_some()
-        || entry.attempts == 0
-    {
-        return Err(AppealFinanceTransactionForwarderError::InvalidTransition);
-    }
-    entry.signed_transaction_bytes = Some(bytes);
-    entry.state = StoredDeliveryStateV1::Signed;
-    Ok(())
-}
-
-fn release_signing_claim_preserving_cursor(
-    entry: &mut StoredPendingV1,
-) -> Result<(), AppealFinanceTransactionForwarderError> {
-    if entry.state != StoredDeliveryStateV1::Signing || entry.signed_transaction_bytes.is_some() {
-        return Err(AppealFinanceTransactionForwarderError::InvalidTransition);
-    }
-    entry.state = StoredDeliveryStateV1::Ready;
-    Ok(())
+    durable::validate_retained_cursor_byte_delivery(entry.delivery(), max_attempts, false)
 }
 
 fn validate_checkpoint(
@@ -2603,7 +2510,7 @@ fn seal_checkpoint_record(
 fn checkpoint_decode_limits(
     encoded_bytes: usize,
 ) -> Result<norito::DecodeLimits, AppealFinanceTransactionForwarderError> {
-    decode_limits(
+    durable::decode_limits(
         encoded_bytes,
         encoded_bytes,
         CHECKPOINT_ELEMENT_AMPLIFICATION_LIMIT,
@@ -2611,13 +2518,14 @@ fn checkpoint_decode_limits(
         CHECKPOINT_ALLOCATION_FIXED_OVERHEAD_BYTES,
         CHECKPOINT_MAX_NESTING_DEPTH,
     )
+    .ok_or(AppealFinanceTransactionForwarderError::ResourceLimitExceeded)
 }
 
 fn transaction_decode_limits(
     encoded_bytes: usize,
     max_transaction_bytes: usize,
 ) -> Result<norito::DecodeLimits, AppealFinanceTransactionForwarderError> {
-    decode_limits(
+    durable::decode_limits(
         encoded_bytes,
         max_transaction_bytes,
         TRANSACTION_ELEMENT_AMPLIFICATION_LIMIT,
@@ -2625,33 +2533,7 @@ fn transaction_decode_limits(
         TRANSACTION_ALLOCATION_FIXED_OVERHEAD_BYTES,
         TRANSACTION_MAX_NESTING_DEPTH,
     )
-}
-
-fn decode_limits(
-    encoded_bytes: usize,
-    max_bytes: usize,
-    element_amplification: usize,
-    allocation_amplification: usize,
-    fixed_allocation: usize,
-    max_depth: usize,
-) -> Result<norito::DecodeLimits, AppealFinanceTransactionForwarderError> {
-    if encoded_bytes == 0 || encoded_bytes > max_bytes {
-        return Err(AppealFinanceTransactionForwarderError::ResourceLimitExceeded);
-    }
-    let total_elements = encoded_bytes
-        .checked_mul(element_amplification)
-        .ok_or(AppealFinanceTransactionForwarderError::ResourceLimitExceeded)?;
-    let total_allocated_bytes = encoded_bytes
-        .checked_mul(allocation_amplification)
-        .and_then(|bytes| bytes.checked_add(fixed_allocation))
-        .ok_or(AppealFinanceTransactionForwarderError::ResourceLimitExceeded)?;
-    Ok(norito::DecodeLimits::new(
-        max_bytes,
-        max_bytes,
-        total_elements,
-        total_allocated_bytes,
-        max_depth,
-    ))
+    .ok_or(AppealFinanceTransactionForwarderError::ResourceLimitExceeded)
 }
 
 /// Appeal-finance durable forwarding error.

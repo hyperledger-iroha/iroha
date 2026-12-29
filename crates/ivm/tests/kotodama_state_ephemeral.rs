@@ -1,11 +1,11 @@
 //! Durable `StateMap` lowering tests, including struct-valued entries.
 
+use crate::common;
 use iroha_primitives::{
     bigint::BigInt,
     numeric::{Numeric, Quantity},
 };
 use ivm::{CoreHost, IVM, kotodama::compiler::Compiler as KotodamaCompiler, numeric_tlv};
-mod common;
 
 fn execute_int_result(source: &str) -> i64 {
     let program = KotodamaCompiler::new()

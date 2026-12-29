@@ -10,7 +10,6 @@ use axum::http::Request;
 use http::StatusCode;
 use http_body_util::BodyExt as _;
 use iroha_core::{
-    kiso::KisoHandle,
     kura::Kura,
     query::store::LiveQueryStore,
     smartcontracts::Execute,
@@ -21,8 +20,9 @@ use iroha_data_model::DomainId;
 use iroha_data_model::Registrable as _;
 use iroha_data_model::isi::SetAssetDefinitionAlias;
 use iroha_data_model::prelude as dm;
-use iroha_torii::Torii;
 use tower::ServiceExt as _;
+
+use crate::fixtures;
 
 fn checked_asset_definition_ed25519_key_fixture() -> KeyPair {
     KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
@@ -97,31 +97,7 @@ fn seeded_state() -> (Arc<State>, dm::AssetDefinitionId, dm::AssetDefinitionId) 
 
 fn build_app(state: Arc<State>) -> axum::Router {
     let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let (kiso, _child) = KisoHandle::start(cfg.clone());
-    let kura = Kura::blank_kura_for_testing();
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let events_sender: iroha_core::EventsSender = tokio::sync::broadcast::channel(1).0;
-    let queue = Arc::new(iroha_core::queue::Queue::from_config(
-        queue_cfg,
-        events_sender,
-    ));
-    let (peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
-    let _ = peers_tx;
-    Torii::new_with_handle(
-        iroha_data_model::ChainId::from("test-chain"),
-        kiso,
-        cfg.torii.clone(),
-        queue,
-        tokio::sync::broadcast::channel(1).0,
-        LiveQueryStore::start_test(),
-        kura,
-        state,
-        cfg.common.key_pair.clone(),
-        iroha_torii::OnlinePeersProvider::new(peers_rx),
-        None,
-        iroha_torii::MaybeTelemetry::disabled(),
-    )
-    .api_router_for_tests()
+    fixtures::app_with_state(&cfg, state, fixtures::TestTelemetry::Disabled).0
 }
 
 fn loopback_connect_info() -> ConnectInfo<std::net::SocketAddr> {

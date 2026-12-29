@@ -1000,15 +1000,13 @@ fn to_pretty_json(value: &json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RunContext;
-    use eyre::{Result, eyre};
+    use crate::{CliOutputFormat, test_context::TestContext};
     use iroha::{
         config::Config,
         crypto::{Algorithm, KeyPair},
-        data_model::{metadata::Metadata, prelude::*},
+        data_model::prelude::*,
     };
-    use iroha_i18n::{Bundle, Language, Localizer};
-    use norito::json::{self, JsonSerialize};
+    use norito::json;
     use rand::rand_core::{TryCryptoRng, TryRngCore};
     use std::fmt;
     use url::Url;
@@ -1044,7 +1042,7 @@ mod tests {
 
     #[test]
     fn sm2_keygen_seed_produces_expected_public_key() {
-        let mut ctx = TestContext::new();
+        let mut ctx = test_context();
         let args = Sm2KeygenArgs {
             distid: Some("CN12345678901234".to_string()),
             seed_hex: Some(
@@ -1054,8 +1052,8 @@ mod tests {
             quiet: false,
         };
         args.run(&mut ctx).expect("sm2 keygen");
-        assert_eq!(ctx.json_outputs.len(), 1);
-        let value: json::Value = json::from_str(&ctx.json_outputs[0]).expect("valid JSON output");
+        assert_eq!(ctx.printed.len(), 1);
+        let value: json::Value = json::from_str(&ctx.printed[0]).expect("valid JSON output");
         let obj = value.as_object().expect("object");
         assert_eq!(
             obj.get("distid").expect("distid").as_str().expect("string"),
@@ -1114,7 +1112,7 @@ mod tests {
             .public_key()
             .to_public_key_pem()
             .expect("public pem");
-        let mut ctx = TestContext::new();
+        let mut ctx = test_context();
         Sm2ImportArgs {
             private_key_hex: None,
             private_key_file: None,
@@ -1128,8 +1126,8 @@ mod tests {
         }
         .run(&mut ctx)
         .expect("import sm2 pem");
-        assert_eq!(ctx.json_outputs.len(), 1);
-        let value: json::Value = json::from_str(&ctx.json_outputs[0]).expect("valid JSON");
+        assert_eq!(ctx.printed.len(), 1);
+        let value: json::Value = json::from_str(&ctx.printed[0]).expect("valid JSON");
         let obj = value.as_object().expect("object");
         assert_eq!(
             obj.get("distid").and_then(|v| v.as_str()).expect("distid"),
@@ -1147,7 +1145,7 @@ mod tests {
             .public_key()
             .to_public_key_pem()
             .expect("other public pem");
-        let mut ctx = TestContext::new();
+        let mut ctx = test_context();
         let err = Sm2ImportArgs {
             private_key_hex: None,
             private_key_file: None,
@@ -1173,7 +1171,7 @@ mod tests {
         let private =
             Sm2PrivateKey::from_seed("cli-export-pem", b"cli-export-pem").expect("seeded key");
         let private_hex = hex::encode_upper(private.secret_bytes());
-        let mut ctx = TestContext::new();
+        let mut ctx = test_context();
         Sm2ExportArgs {
             private_key_hex: Some(private_hex),
             private_key_file: None,
@@ -1186,8 +1184,8 @@ mod tests {
         }
         .run(&mut ctx)
         .expect("export sm2");
-        assert_eq!(ctx.lines.len(), 1);
-        let snippet = &ctx.lines[0];
+        assert_eq!(ctx.printed.len(), 1);
+        let snippet = &ctx.printed[0];
         assert!(
             snippet.contains("BEGIN PUBLIC KEY"),
             "snippet missing public key PEM block"
@@ -1215,7 +1213,7 @@ mod tests {
         let private =
             Sm2PrivateKey::from_seed("cli-export-pem", b"cli-export-pem").expect("seeded key");
         let private_pem = private.to_pkcs8_pem().expect("encode pem");
-        let mut ctx = TestContext::new();
+        let mut ctx = test_context();
         Sm2ExportArgs {
             private_key_hex: None,
             private_key_file: None,
@@ -1228,12 +1226,15 @@ mod tests {
         }
         .run(&mut ctx)
         .expect("export sm2 from pem");
-        assert!(!ctx.lines.is_empty(), "expected snippet output from export");
+        assert!(
+            !ctx.printed.is_empty(),
+            "expected snippet output from export"
+        );
     }
 
     #[test]
     fn sm3_hash_string_matches_known_vector() {
-        let mut ctx = TestContext::new();
+        let mut ctx = test_context();
         let args = Sm3HashArgs {
             data: Some("iroha".into()),
             data_hex: None,
@@ -1242,7 +1243,7 @@ mod tests {
             quiet: false,
         };
         args.run(&mut ctx).expect("sm3 hash");
-        let value: json::Value = json::from_str(&ctx.json_outputs[0]).expect("valid JSON output");
+        let value: json::Value = json::from_str(&ctx.printed[0]).expect("valid JSON output");
         let obj = value.as_object().expect("object");
         let digest = obj
             .get("digest_hex")
@@ -1259,7 +1260,7 @@ mod tests {
         let key = "00112233445566778899AABBCCDDEEFF";
         let nonce = "0102030405060708090A0B0C";
         let plaintext_hex = "DEADBEEF";
-        let mut ctx = TestContext::new();
+        let mut ctx = test_context();
 
         Sm4GcmSealArgs {
             key_hex: key.into(),
@@ -1273,8 +1274,8 @@ mod tests {
         }
         .run(&mut ctx)
         .expect("sm4 seal");
-        assert_eq!(ctx.json_outputs.len(), 1);
-        let seal_value: json::Value = json::from_str(&ctx.json_outputs[0]).expect("seal json");
+        assert_eq!(ctx.printed.len(), 1);
+        let seal_value: json::Value = json::from_str(&ctx.printed[0]).expect("seal json");
         let seal_obj = seal_value.as_object().expect("object");
         let ciphertext_hex = seal_obj
             .get("ciphertext_hex")
@@ -1285,7 +1286,7 @@ mod tests {
             .and_then(|v| v.as_str())
             .expect("tag");
 
-        let mut ctx_open = TestContext::new();
+        let mut ctx_open = test_context();
         Sm4GcmOpenArgs {
             key_hex: key.into(),
             nonce_hex: nonce.into(),
@@ -1299,7 +1300,7 @@ mod tests {
         }
         .run(&mut ctx_open)
         .expect("sm4 open");
-        let open_value: json::Value = json::from_str(&ctx_open.json_outputs[0]).expect("open json");
+        let open_value: json::Value = json::from_str(&ctx_open.printed[0]).expect("open json");
         let open_obj = open_value.as_object().expect("object");
         assert_eq!(
             open_obj
@@ -1315,7 +1316,7 @@ mod tests {
         let key = "00112233445566778899AABBCCDDEEFF";
         let nonce = "01020304050607";
         let plaintext_hex = "CAFEF00D";
-        let mut ctx = TestContext::new();
+        let mut ctx = test_context();
 
         Sm4CcmSealArgs {
             key_hex: key.into(),
@@ -1330,8 +1331,8 @@ mod tests {
         }
         .run(&mut ctx)
         .expect("sm4 ccm seal");
-        assert_eq!(ctx.json_outputs.len(), 1);
-        let seal_value: json::Value = json::from_str(&ctx.json_outputs[0]).expect("seal json");
+        assert_eq!(ctx.printed.len(), 1);
+        let seal_value: json::Value = json::from_str(&ctx.printed[0]).expect("seal json");
         let seal_obj = seal_value.as_object().expect("object");
         let ciphertext_hex = seal_obj
             .get("ciphertext_hex")
@@ -1342,7 +1343,7 @@ mod tests {
             .and_then(|v| v.as_str())
             .expect("tag");
 
-        let mut ctx_open = TestContext::new();
+        let mut ctx_open = test_context();
         Sm4CcmOpenArgs {
             key_hex: key.into(),
             nonce_hex: nonce.into(),
@@ -1357,7 +1358,7 @@ mod tests {
         }
         .run(&mut ctx_open)
         .expect("sm4 ccm open");
-        let open_value: json::Value = json::from_str(&ctx_open.json_outputs[0]).expect("open json");
+        let open_value: json::Value = json::from_str(&ctx_open.printed[0]).expect("open json");
         let open_obj = open_value.as_object().expect("object");
         assert_eq!(
             open_obj
@@ -1368,42 +1369,28 @@ mod tests {
         );
     }
 
-    struct TestContext {
-        cfg: Config,
-        json_outputs: Vec<String>,
-        lines: Vec<String>,
-        i18n: Localizer,
-    }
-
-    impl TestContext {
-        fn new() -> Self {
-            let key_pair = checked_crypto_ed25519_key_fixture();
-            let account_id = AccountId::new(key_pair.public_key().clone());
-            let cfg = Config {
-                chain: ChainId::from("00000000-0000-0000-0000-000000000000"),
-                account: account_id,
-                account_chain_discriminant:
-                    iroha_config::parameters::defaults::common::chain_discriminant(),
-                key_pair,
-                basic_auth: None,
-                torii_api_url: Url::parse("http://127.0.0.1/").unwrap(),
-                torii_request_timeout: iroha::config::DEFAULT_TORII_REQUEST_TIMEOUT,
-                transaction_ttl: iroha::config::DEFAULT_TRANSACTION_TIME_TO_LIVE,
-                transaction_status_timeout: iroha::config::DEFAULT_TRANSACTION_STATUS_TIMEOUT,
-                transaction_add_nonce: iroha::config::DEFAULT_TRANSACTION_NONCE,
-                connect_queue_root: iroha::config::default_connect_queue_root(),
-                soracloud_http_witness_file: None,
-                sorafs_alias_cache: crate::config_utils::default_alias_cache_policy(),
-                sorafs_anonymity_policy: crate::config_utils::default_anonymity_policy(),
-                sorafs_rollout_phase: crate::config_utils::default_rollout_phase(),
-            };
-            Self {
-                cfg,
-                json_outputs: Vec::new(),
-                lines: Vec::new(),
-                i18n: Localizer::new(Bundle::Cli, Language::English),
-            }
-        }
+    fn test_context() -> TestContext {
+        let key_pair = checked_crypto_ed25519_key_fixture();
+        let account_id = AccountId::new(key_pair.public_key().clone());
+        let config = Config {
+            chain: ChainId::from("00000000-0000-0000-0000-000000000000"),
+            account: account_id,
+            account_chain_discriminant:
+                iroha_config::parameters::defaults::common::chain_discriminant(),
+            key_pair,
+            basic_auth: None,
+            torii_api_url: Url::parse("http://127.0.0.1/").unwrap(),
+            torii_request_timeout: iroha::config::DEFAULT_TORII_REQUEST_TIMEOUT,
+            transaction_ttl: iroha::config::DEFAULT_TRANSACTION_TIME_TO_LIVE,
+            transaction_status_timeout: iroha::config::DEFAULT_TRANSACTION_STATUS_TIMEOUT,
+            transaction_add_nonce: iroha::config::DEFAULT_TRANSACTION_NONCE,
+            connect_queue_root: iroha::config::default_connect_queue_root(),
+            soracloud_http_witness_file: None,
+            sorafs_alias_cache: crate::config_utils::default_alias_cache_policy(),
+            sorafs_anonymity_policy: crate::config_utils::default_anonymity_policy(),
+            sorafs_rollout_phase: crate::config_utils::default_rollout_phase(),
+        };
+        TestContext::with_config(CliOutputFormat::Json, config)
     }
 
     fn checked_crypto_ed25519_key_fixture() -> KeyPair {
@@ -1420,42 +1407,6 @@ mod tests {
             .expect("crypto fixture key advertises a valid algorithm");
 
         assert_eq!(actual, Algorithm::Ed25519);
-    }
-
-    impl RunContext for TestContext {
-        fn config(&self) -> &Config {
-            &self.cfg
-        }
-
-        fn transaction_metadata(&self) -> Option<&Metadata> {
-            None
-        }
-
-        fn input_instructions(&self) -> bool {
-            false
-        }
-
-        fn output_instructions(&self) -> bool {
-            false
-        }
-
-        fn i18n(&self) -> &Localizer {
-            &self.i18n
-        }
-
-        fn print_data<T>(&mut self, data: &T) -> Result<()>
-        where
-            T: JsonSerialize + ?Sized,
-        {
-            let json = norito::json::to_json_pretty(data).map_err(|err| eyre!(err.to_string()))?;
-            self.json_outputs.push(json);
-            Ok(())
-        }
-
-        fn println(&mut self, data: impl std::fmt::Display) -> Result<()> {
-            self.lines.push(data.to_string());
-            Ok(())
-        }
     }
 
     #[test]

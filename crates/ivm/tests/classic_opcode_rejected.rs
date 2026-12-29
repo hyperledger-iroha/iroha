@@ -1,6 +1,6 @@
 use ivm::{IVM, VMError, encoding};
 
-mod common;
+use crate::common;
 use common::assemble;
 
 #[test]

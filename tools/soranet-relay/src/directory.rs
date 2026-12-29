@@ -1154,22 +1154,13 @@ mod tests {
     fn build_snapshot_rejects_all_zero_issuer_ed25519_key_material() {
         let dir = tempdir().expect("tempdir");
         let config_path = dir.path().join("directory.json");
-        let config = DirectoryBuildConfig {
-            directory_hash_hex: None,
-            published_at_unix: None,
-            valid_after_unix: None,
-            valid_until_unix: None,
-            issuers: vec![IssuerConfig {
-                label: Some("zero-issuer".to_string()),
-                ed25519_hex: hex::encode([0u8; 32]),
-                mldsa_hex: String::new(),
-            }],
-            bundles: vec![BundleConfig {
-                path: PathBuf::from("unused.cbor"),
-            }],
-            guard_pinning_proofs_dir: None,
-            guard_pinning_proofs: Vec::new(),
-        };
+        let config = single_issuer_config(
+            "zero-issuer",
+            hex::encode([0u8; 32]),
+            String::new(),
+            PathBuf::from("unused.cbor"),
+            None,
+        );
         write_directory_config(&config_path, &config);
 
         let err = build_snapshot_from_config(&config_path)
@@ -1193,22 +1184,13 @@ mod tests {
         let issuer_ed25519 = SigningKey::from_bytes(&[0x45; 32])
             .verifying_key()
             .to_bytes();
-        let config = DirectoryBuildConfig {
-            directory_hash_hex: None,
-            published_at_unix: None,
-            valid_after_unix: None,
-            valid_until_unix: None,
-            issuers: vec![IssuerConfig {
-                label: Some("governance".to_string()),
-                ed25519_hex: hex::encode(issuer_ed25519),
-                mldsa_hex: String::new(),
-            }],
-            bundles: vec![BundleConfig {
-                path: PathBuf::from("unused.cbor"),
-            }],
-            guard_pinning_proofs_dir: None,
-            guard_pinning_proofs: Vec::new(),
-        };
+        let config = single_issuer_config(
+            "governance",
+            hex::encode(issuer_ed25519),
+            String::new(),
+            PathBuf::from("unused.cbor"),
+            None,
+        );
         write_directory_config(&config_path, &config);
 
         let err = build_snapshot_from_config(&config_path)
@@ -1225,46 +1207,20 @@ mod tests {
 
     #[test]
     fn build_snapshot_from_config_roundtrip() {
-        let issuer_keys = generate_mldsa_keypair(MlDsaSuite::MlDsa65)
-            .expect("ML-DSA keypair generation should succeed");
-        let mut rng = StdRng::seed_from_u64(0xA55A55);
-        let mut ed_seed = [0u8; 32];
-        rng.fill_bytes(&mut ed_seed);
-        let signing_key = SigningKey::from_bytes(&ed_seed);
-        let ed_public = signing_key.verifying_key().to_bytes();
-        let fingerprint = compute_issuer_fingerprint(&ed_public, issuer_keys.public_key())
-            .expect("sample issuer fingerprint should compute");
-
-        let certificate = sample_certificate(fingerprint);
-        let bundle = certificate
-            .clone()
-            .issue(&signing_key, issuer_keys.secret_key())
-            .expect("issue");
+        let issued = issued_certificate_fixture(0xA55A55);
         let dir = tempdir().expect("tempdir");
         let bundle_path = dir.path().join("alpha.cbor");
-        fs::write(&bundle_path, bundle.to_cbor()).expect("write bundle");
+        fs::write(&bundle_path, issued.bundle.to_cbor()).expect("write bundle");
 
         let config_path = dir.path().join("directory.json");
-        let config = DirectoryBuildConfig {
-            directory_hash_hex: Some(hex::encode(bundle.certificate.directory_hash)),
-            published_at_unix: Some(bundle.certificate.published_at),
-            valid_after_unix: Some(bundle.certificate.valid_after),
-            valid_until_unix: Some(bundle.certificate.valid_until),
-            issuers: vec![IssuerConfig {
-                label: Some("governance".to_string()),
-                ed25519_hex: hex::encode(ed_public),
-                mldsa_hex: hex::encode(issuer_keys.public_key()),
-            }],
-            bundles: vec![BundleConfig {
-                path: bundle_path.clone(),
-            }],
-            guard_pinning_proofs_dir: None,
-            guard_pinning_proofs: Vec::new(),
-        };
+        let config = issued.directory_config(bundle_path.clone());
         write_directory_config(&config_path, &config);
 
         let bundle = build_snapshot_from_config(&config_path).expect("build snapshot");
-        assert_eq!(bundle.snapshot.directory_hash, certificate.directory_hash);
+        assert_eq!(
+            bundle.snapshot.directory_hash,
+            issued.certificate.directory_hash
+        );
         assert_eq!(bundle.metadata.certificates.len(), 1);
         assert_eq!(bundle.metadata.issuers.len(), 1);
         assert_eq!(
@@ -1273,11 +1229,11 @@ mod tests {
         );
         assert_eq!(
             bundle.metadata.certificates[0].relay_id_hex,
-            hex::encode(certificate.relay_id)
+            hex::encode(issued.certificate.relay_id)
         );
         assert_eq!(
             bundle.metadata.issuers[0].fingerprint_hex,
-            hex::encode(fingerprint)
+            hex::encode(issued.fingerprint)
         );
     }
 
@@ -1285,22 +1241,13 @@ mod tests {
     fn build_snapshot_rejects_small_order_issuer_ed25519_key_material() {
         let dir = tempdir().expect("tempdir");
         let config_path = dir.path().join("directory.json");
-        let config = DirectoryBuildConfig {
-            directory_hash_hex: None,
-            published_at_unix: None,
-            valid_after_unix: None,
-            valid_until_unix: None,
-            issuers: vec![IssuerConfig {
-                label: Some("weak-issuer".to_string()),
-                ed25519_hex: hex::encode(SMALL_ORDER_ED25519_POINT),
-                mldsa_hex: String::new(),
-            }],
-            bundles: vec![BundleConfig {
-                path: PathBuf::from("unused.cbor"),
-            }],
-            guard_pinning_proofs_dir: None,
-            guard_pinning_proofs: Vec::new(),
-        };
+        let config = single_issuer_config(
+            "weak-issuer",
+            hex::encode(SMALL_ORDER_ED25519_POINT),
+            String::new(),
+            PathBuf::from("unused.cbor"),
+            None,
+        );
         write_directory_config(&config_path, &config);
 
         let err = build_snapshot_from_config(&config_path)
@@ -1319,171 +1266,57 @@ mod tests {
 
     #[test]
     fn build_snapshot_ingests_guard_pinning_proofs() {
-        let issuer_keys = generate_mldsa_keypair(MlDsaSuite::MlDsa65)
-            .expect("ML-DSA keypair generation should succeed");
-        let mut rng = StdRng::seed_from_u64(0xBAD5EED);
-        let mut ed_seed = [0u8; 32];
-        rng.fill_bytes(&mut ed_seed);
-        let signing_key = SigningKey::from_bytes(&ed_seed);
-        let ed_public = signing_key.verifying_key().to_bytes();
-        let fingerprint = compute_issuer_fingerprint(&ed_public, issuer_keys.public_key())
-            .expect("sample issuer fingerprint should compute");
-
-        let certificate = sample_certificate(fingerprint);
-        let bundle = certificate
-            .clone()
-            .issue(&signing_key, issuer_keys.secret_key())
-            .expect("issue");
-
-        let dir = tempdir().expect("tempdir");
-        let bundle_path = dir.path().join("relay.cbor");
-        fs::write(&bundle_path, bundle.to_cbor()).expect("write bundle");
-
-        let config_path = dir.path().join("directory.json");
-        let snapshot_path = dir.path().join("snapshots/current.norito");
-        let proof_rel_path = PathBuf::from("evidence/entry.json");
-        let proof_abs_path = dir.path().join(&proof_rel_path);
-
-        let mut config = DirectoryBuildConfig {
-            directory_hash_hex: Some(hex::encode(bundle.certificate.directory_hash)),
-            published_at_unix: Some(bundle.certificate.published_at),
-            valid_after_unix: Some(bundle.certificate.valid_after),
-            valid_until_unix: Some(bundle.certificate.valid_until),
-            issuers: vec![IssuerConfig {
-                label: Some("governance".to_string()),
-                ed25519_hex: hex::encode(ed_public),
-                mldsa_hex: hex::encode(issuer_keys.public_key()),
-            }],
-            bundles: vec![BundleConfig {
-                path: bundle_path.clone(),
-            }],
-            guard_pinning_proofs_dir: None,
-            guard_pinning_proofs: Vec::new(),
-        };
-        write_directory_config(&config_path, &config);
-
-        // Build once to derive the snapshot bytes used by relays in production.
-        let initial_bundle =
-            build_snapshot_from_config(&config_path).expect("initial build succeeds");
-        let snapshot_bytes = initial_bundle.snapshot.to_bytes().expect("encode snapshot");
-        fs::create_dir_all(snapshot_path.parent().expect("snapshot dir")).expect("create dir");
-        fs::write(&snapshot_path, snapshot_bytes).expect("write snapshot");
-
-        let entry = GuardDirectoryEntry {
-            bundle: bundle.clone(),
-            directory_hash: certificate.directory_hash,
-            validation_phase: CertificateValidationPhase::Phase3RequireDual,
-        };
-        persist_guard_pinning_proof(
-            &proof_abs_path,
-            &snapshot_path,
-            &entry,
-            &certificate.relay_id,
-            SystemTime::UNIX_EPOCH + Duration::from_secs(42),
-        )
-        .expect("persist proof");
+        let mut fixture =
+            persisted_guard_pinning_fixture(0xBAD5EED, 42, false, "initial build succeeds");
 
         // Rebuild with guard pinning proofs so the metadata captures the evidence.
-        config.guard_pinning_proofs = vec![PinningProofConfig {
-            path: proof_rel_path.clone(),
+        fixture.config.guard_pinning_proofs = vec![PinningProofConfig {
+            path: fixture.proof_rel_path.clone(),
         }];
-        write_directory_config(&config_path, &config);
+        write_directory_config(&fixture.config_path, &fixture.config);
         let bundle_with_proof =
-            build_snapshot_from_config(&config_path).expect("build with proof succeeds");
+            build_snapshot_from_config(&fixture.config_path).expect("build with proof succeeds");
         assert_eq!(
             bundle_with_proof.metadata.guard_pinning_proofs.len(),
             1,
             "proof summary included in metadata"
         );
         let summary = &bundle_with_proof.metadata.guard_pinning_proofs[0];
-        assert_eq!(summary.relay_id_hex, hex::encode(certificate.relay_id));
-        assert_eq!(summary.path, proof_abs_path);
+        assert_eq!(
+            summary.relay_id_hex,
+            hex::encode(fixture.issued.certificate.relay_id)
+        );
+        assert_eq!(summary.path, fixture.proof_path);
         assert_eq!(
             summary.directory_hash_hex,
-            hex::encode(certificate.directory_hash)
+            hex::encode(fixture.issued.certificate.directory_hash)
         );
         assert_eq!(summary.validation_phase, "phase3_require_dual");
-        assert_eq!(summary.guard_weight, certificate.guard_weight);
+        assert_eq!(
+            summary.guard_weight,
+            fixture.issued.certificate.guard_weight
+        );
         assert_eq!(
             summary.bandwidth_bytes_per_sec,
-            certificate.bandwidth_bytes_per_sec
+            fixture.issued.certificate.bandwidth_bytes_per_sec
         );
     }
 
     #[test]
     fn build_snapshot_collects_guard_pinning_directory() {
-        let issuer_keys = generate_mldsa_keypair(MlDsaSuite::MlDsa65)
-            .expect("ML-DSA keypair generation should succeed");
-        let mut rng = StdRng::seed_from_u64(0xA11ECE44);
-        let mut ed_seed = [0u8; 32];
-        rng.fill_bytes(&mut ed_seed);
-        let signing_key = SigningKey::from_bytes(&ed_seed);
-        let ed_public = signing_key.verifying_key().to_bytes();
-        let fingerprint = compute_issuer_fingerprint(&ed_public, issuer_keys.public_key())
-            .expect("sample issuer fingerprint should compute");
-
-        let certificate = sample_certificate(fingerprint);
-        let bundle = certificate
-            .clone()
-            .issue(&signing_key, issuer_keys.secret_key())
-            .expect("issue");
-
-        let dir = tempdir().expect("tempdir");
-        let bundle_path = dir.path().join("relay.cbor");
-        fs::write(&bundle_path, bundle.to_cbor()).expect("write bundle");
-
-        let config_path = dir.path().join("directory.json");
-        let snapshot_path = dir.path().join("snapshots/current.norito");
-        let evidence_dir = dir.path().join("evidence");
-        fs::create_dir_all(&evidence_dir).expect("create evidence dir");
-        let proof_path = evidence_dir.join("entry.json");
-
-        let mut config = DirectoryBuildConfig {
-            directory_hash_hex: Some(hex::encode(bundle.certificate.directory_hash)),
-            published_at_unix: Some(bundle.certificate.published_at),
-            valid_after_unix: Some(bundle.certificate.valid_after),
-            valid_until_unix: Some(bundle.certificate.valid_until),
-            issuers: vec![IssuerConfig {
-                label: Some("governance".to_string()),
-                ed25519_hex: hex::encode(ed_public),
-                mldsa_hex: hex::encode(issuer_keys.public_key()),
-            }],
-            bundles: vec![BundleConfig {
-                path: bundle_path.clone(),
-            }],
-            guard_pinning_proofs_dir: None,
-            guard_pinning_proofs: Vec::new(),
-        };
-        write_directory_config(&config_path, &config);
-
-        let snapshot_bundle =
-            build_snapshot_from_config(&config_path).expect("initial snapshot build succeeds");
-        let snapshot_bytes = snapshot_bundle
-            .snapshot
-            .to_bytes()
-            .expect("encode snapshot");
-        fs::create_dir_all(snapshot_path.parent().expect("snapshot dir")).expect("create dir");
-        fs::write(&snapshot_path, snapshot_bytes).expect("write snapshot");
-
-        let entry = GuardDirectoryEntry {
-            bundle,
-            directory_hash: certificate.directory_hash,
-            validation_phase: CertificateValidationPhase::Phase3RequireDual,
-        };
-        persist_guard_pinning_proof(
-            &proof_path,
-            &snapshot_path,
-            &entry,
-            &certificate.relay_id,
-            SystemTime::UNIX_EPOCH + Duration::from_secs(42),
-        )
-        .expect("persist proof");
+        let mut fixture = persisted_guard_pinning_fixture(
+            0xA11ECE44,
+            42,
+            true,
+            "initial snapshot build succeeds",
+        );
 
         // Rebuild with guard_pinning_proofs_dir so the builder discovers evidence automatically.
-        config.guard_pinning_proofs_dir = Some(PathBuf::from("evidence"));
-        write_directory_config(&config_path, &config);
+        fixture.config.guard_pinning_proofs_dir = Some(PathBuf::from("evidence"));
+        write_directory_config(&fixture.config_path, &fixture.config);
 
-        let bundle_with_proof = build_snapshot_from_config(&config_path).expect("rebuild snapshot");
+        let bundle_with_proof =
+            build_snapshot_from_config(&fixture.config_path).expect("rebuild snapshot");
         assert_eq!(
             bundle_with_proof.metadata.guard_pinning_proofs.len(),
             1,
@@ -1492,127 +1325,42 @@ mod tests {
         let summary = &bundle_with_proof.metadata.guard_pinning_proofs[0];
         assert_eq!(
             summary.path,
-            proof_path.canonicalize().expect("canonicalize proof path"),
+            fixture
+                .proof_path
+                .canonicalize()
+                .expect("canonicalize proof path"),
             "proof summary path should canonicalize the discovered file"
         );
     }
 
     #[test]
     fn collect_guard_pinning_proofs_from_directory_verifies_entries() {
-        let issuer_keys = generate_mldsa_keypair(MlDsaSuite::MlDsa65)
-            .expect("ML-DSA keypair generation should succeed");
-        let mut rng = StdRng::seed_from_u64(0xA11ECE55);
-        let mut ed_seed = [0u8; 32];
-        rng.fill_bytes(&mut ed_seed);
-        let signing_key = SigningKey::from_bytes(&ed_seed);
-        let ed_public = signing_key.verifying_key().to_bytes();
-        let fingerprint = compute_issuer_fingerprint(&ed_public, issuer_keys.public_key())
-            .expect("sample issuer fingerprint should compute");
+        let fixture =
+            persisted_guard_pinning_fixture(0xA11ECE55, 7, true, "initial snapshot build succeeds");
 
-        let certificate = sample_certificate(fingerprint);
-        let bundle = certificate
-            .clone()
-            .issue(&signing_key, issuer_keys.secret_key())
-            .expect("issue");
-
-        let dir = tempdir().expect("tempdir");
-        let bundle_path = dir.path().join("relay.cbor");
-        fs::write(&bundle_path, bundle.to_cbor()).expect("write bundle");
-
-        let config_path = dir.path().join("directory.json");
-        let snapshot_path = dir.path().join("snapshots/current.norito");
-        let evidence_dir = dir.path().join("evidence");
-        fs::create_dir_all(&evidence_dir).expect("create evidence dir");
-        let proof_path = evidence_dir.join("entry.json");
-
-        let config = DirectoryBuildConfig {
-            directory_hash_hex: Some(hex::encode(bundle.certificate.directory_hash)),
-            published_at_unix: Some(bundle.certificate.published_at),
-            valid_after_unix: Some(bundle.certificate.valid_after),
-            valid_until_unix: Some(bundle.certificate.valid_until),
-            issuers: vec![IssuerConfig {
-                label: Some("governance".to_string()),
-                ed25519_hex: hex::encode(ed_public),
-                mldsa_hex: hex::encode(issuer_keys.public_key()),
-            }],
-            bundles: vec![BundleConfig {
-                path: bundle_path.clone(),
-            }],
-            guard_pinning_proofs_dir: None,
-            guard_pinning_proofs: Vec::new(),
-        };
-        write_directory_config(&config_path, &config);
-
-        let snapshot_bundle =
-            build_snapshot_from_config(&config_path).expect("initial snapshot build succeeds");
-        let snapshot_bytes = snapshot_bundle
-            .snapshot
-            .to_bytes()
-            .expect("encode snapshot");
-        fs::create_dir_all(snapshot_path.parent().expect("snapshot dir")).expect("create dir");
-        fs::write(&snapshot_path, snapshot_bytes).expect("write snapshot");
-
-        let entry = GuardDirectoryEntry {
-            bundle,
-            directory_hash: certificate.directory_hash,
-            validation_phase: CertificateValidationPhase::Phase3RequireDual,
-        };
-        persist_guard_pinning_proof(
-            &proof_path,
-            &snapshot_path,
-            &entry,
-            &certificate.relay_id,
-            SystemTime::UNIX_EPOCH + Duration::from_secs(7),
+        let summaries = collect_guard_pinning_proofs_from_directory(
+            &fixture.evidence_dir,
+            &fixture.snapshot_bundle.snapshot,
         )
-        .expect("persist proof");
-
-        let summaries =
-            collect_guard_pinning_proofs_from_directory(&evidence_dir, &snapshot_bundle.snapshot)
-                .expect("collect summaries");
+        .expect("collect summaries");
         assert_eq!(summaries.len(), 1);
-        assert_eq!(summaries[0].relay_id_hex, hex::encode(certificate.relay_id));
+        assert_eq!(
+            summaries[0].relay_id_hex,
+            hex::encode(fixture.issued.certificate.relay_id)
+        );
         assert_eq!(
             summaries[0].path,
-            proof_path.canonicalize().expect("canonicalize proof path")
+            fixture
+                .proof_path
+                .canonicalize()
+                .expect("canonicalize proof path")
         );
     }
 
     #[test]
     fn rotate_snapshot_reissues_certificates() {
-        let issuer_keys = generate_mldsa_keypair(MlDsaSuite::MlDsa65)
-            .expect("ML-DSA keypair generation should succeed");
-        let mut rng = StdRng::seed_from_u64(0xA55A56);
-        let mut ed_seed = [0u8; 32];
-        rng.fill_bytes(&mut ed_seed);
-        let signing_key = SigningKey::from_bytes(&ed_seed);
-        let ed_public = signing_key.verifying_key().to_bytes();
-        let fingerprint = compute_issuer_fingerprint(&ed_public, issuer_keys.public_key())
-            .expect("sample issuer fingerprint should compute");
-
-        let certificate = sample_certificate(fingerprint);
-        let bundle = certificate
-            .clone()
-            .issue(&signing_key, issuer_keys.secret_key())
-            .expect("issue");
-
-        let snapshot = GuardDirectorySnapshotV2 {
-            version: GUARD_DIRECTORY_VERSION_V2,
-            directory_hash: certificate.directory_hash,
-            published_at_unix: certificate.published_at,
-            valid_after_unix: certificate.valid_after,
-            valid_until_unix: certificate.valid_until,
-            validation_phase: encode_validation_phase(
-                CertificateValidationPhase::Phase3RequireDual,
-            ),
-            issuers: vec![GuardDirectoryIssuerV1 {
-                fingerprint,
-                ed25519_public: ed_public,
-                mldsa65_public: issuer_keys.public_key().to_vec(),
-            }],
-            relays: vec![GuardDirectoryRelayEntryV2 {
-                certificate: bundle.to_cbor(),
-            }],
-        };
+        let issued = issued_certificate_fixture(0xA55A56);
+        let snapshot = issued.snapshot(CertificateValidationPhase::Phase3RequireDual);
 
         let bytes = snapshot.to_bytes().expect("encode snapshot");
         let mut rng = StdRng::seed_from_u64(0xDEADBEEF);
@@ -1622,8 +1370,8 @@ mod tests {
             output.bundle.metadata.certificates.len(),
             snapshot.relays.len()
         );
-        assert_ne!(output.keys.fingerprint, fingerprint);
-        assert_ne!(output.keys.ed25519_public, ed_public);
+        assert_ne!(output.keys.fingerprint, issued.fingerprint);
+        assert_ne!(output.keys.ed25519_public, issued.ed_public);
 
         let new_verifying = VerifyingKey::from_bytes(&output.keys.ed25519_public).expect("key");
         for entry in &output.bundle.snapshot.relays {
@@ -1642,31 +1390,9 @@ mod tests {
     fn rotate_snapshot_rejects_pre_release_validation_phase() {
         let issuer_keys = generate_mldsa_keypair(MlDsaSuite::MlDsa65)
             .expect("ML-DSA keypair generation should succeed");
-        let signing_key = SigningKey::from_bytes(&[0x57; 32]);
-        let ed_public = signing_key.verifying_key().to_bytes();
-        let fingerprint = compute_issuer_fingerprint(&ed_public, issuer_keys.public_key())
-            .expect("sample issuer fingerprint should compute");
-        let certificate = sample_certificate(fingerprint);
-        let bundle = certificate
-            .clone()
-            .issue(&signing_key, issuer_keys.secret_key())
-            .expect("issue");
-        let snapshot = GuardDirectorySnapshotV2 {
-            version: GUARD_DIRECTORY_VERSION_V2,
-            directory_hash: certificate.directory_hash,
-            published_at_unix: certificate.published_at,
-            valid_after_unix: certificate.valid_after,
-            valid_until_unix: certificate.valid_until,
-            validation_phase: encode_validation_phase(CertificateValidationPhase::Phase2PreferDual),
-            issuers: vec![GuardDirectoryIssuerV1 {
-                fingerprint,
-                ed25519_public: ed_public,
-                mldsa65_public: issuer_keys.public_key().to_vec(),
-            }],
-            relays: vec![GuardDirectoryRelayEntryV2 {
-                certificate: bundle.to_cbor(),
-            }],
-        };
+        let issued =
+            finish_issued_certificate_fixture(issuer_keys, SigningKey::from_bytes(&[0x57; 32]));
+        let snapshot = issued.snapshot(CertificateValidationPhase::Phase2PreferDual);
         let bytes = snapshot.to_bytes().expect("encode snapshot");
         let mut rng = StdRng::seed_from_u64(0xBAD_CAFE);
 
@@ -1703,40 +1429,8 @@ mod tests {
 
         impl CryptoRng for ZeroRng {}
 
-        let issuer_keys = generate_mldsa_keypair(MlDsaSuite::MlDsa65)
-            .expect("ML-DSA keypair generation should succeed");
-        let mut rng = StdRng::seed_from_u64(0xA55A56);
-        let mut ed_seed = [0u8; 32];
-        rng.fill_bytes(&mut ed_seed);
-        let signing_key = SigningKey::from_bytes(&ed_seed);
-        let ed_public = signing_key.verifying_key().to_bytes();
-        let fingerprint = compute_issuer_fingerprint(&ed_public, issuer_keys.public_key())
-            .expect("sample issuer fingerprint should compute");
-
-        let certificate = sample_certificate(fingerprint);
-        let bundle = certificate
-            .clone()
-            .issue(&signing_key, issuer_keys.secret_key())
-            .expect("issue");
-
-        let snapshot = GuardDirectorySnapshotV2 {
-            version: GUARD_DIRECTORY_VERSION_V2,
-            directory_hash: certificate.directory_hash,
-            published_at_unix: certificate.published_at,
-            valid_after_unix: certificate.valid_after,
-            valid_until_unix: certificate.valid_until,
-            validation_phase: encode_validation_phase(
-                CertificateValidationPhase::Phase3RequireDual,
-            ),
-            issuers: vec![GuardDirectoryIssuerV1 {
-                fingerprint,
-                ed25519_public: ed_public,
-                mldsa65_public: issuer_keys.public_key().to_vec(),
-            }],
-            relays: vec![GuardDirectoryRelayEntryV2 {
-                certificate: bundle.to_cbor(),
-            }],
-        };
+        let issued = issued_certificate_fixture(0xA55A56);
+        let snapshot = issued.snapshot(CertificateValidationPhase::Phase3RequireDual);
 
         let bytes = snapshot.to_bytes().expect("encode snapshot");
         let mut rng = ZeroRng;
@@ -1748,6 +1442,172 @@ mod tests {
                 assert!(reason.contains("all zero"), "unexpected reason: {reason}");
             }
             other => panic!("unexpected directory rotation error: {other:?}"),
+        }
+    }
+
+    struct PersistedGuardPinningFixture {
+        _dir: tempfile::TempDir,
+        issued: IssuedCertificateFixture,
+        config_path: PathBuf,
+        evidence_dir: PathBuf,
+        proof_rel_path: PathBuf,
+        proof_path: PathBuf,
+        config: DirectoryBuildConfig,
+        snapshot_bundle: DirectorySnapshotBundle,
+    }
+
+    fn persisted_guard_pinning_fixture(
+        rng_seed: u64,
+        recorded_at_secs: u64,
+        create_evidence_dir: bool,
+        build_expectation: &str,
+    ) -> PersistedGuardPinningFixture {
+        let issued = issued_certificate_fixture(rng_seed);
+        let dir = tempdir().expect("tempdir");
+        let bundle_path = dir.path().join("relay.cbor");
+        fs::write(&bundle_path, issued.bundle.to_cbor()).expect("write bundle");
+
+        let config_path = dir.path().join("directory.json");
+        let snapshot_path = dir.path().join("snapshots/current.norito");
+        let evidence_dir = dir.path().join("evidence");
+        let proof_rel_path = PathBuf::from("evidence/entry.json");
+        let proof_path = if create_evidence_dir {
+            fs::create_dir_all(&evidence_dir).expect("create evidence dir");
+            evidence_dir.join("entry.json")
+        } else {
+            dir.path().join(&proof_rel_path)
+        };
+
+        let config = issued.directory_config(bundle_path.clone());
+        write_directory_config(&config_path, &config);
+
+        // Build once to derive the snapshot bytes used by relays in production.
+        let snapshot_bundle = build_snapshot_from_config(&config_path).expect(build_expectation);
+        let snapshot_bytes = snapshot_bundle
+            .snapshot
+            .to_bytes()
+            .expect("encode snapshot");
+        fs::create_dir_all(snapshot_path.parent().expect("snapshot dir")).expect("create dir");
+        fs::write(&snapshot_path, snapshot_bytes).expect("write snapshot");
+
+        let entry = GuardDirectoryEntry {
+            bundle: issued.bundle.clone(),
+            directory_hash: issued.certificate.directory_hash,
+            validation_phase: CertificateValidationPhase::Phase3RequireDual,
+        };
+        persist_guard_pinning_proof(
+            &proof_path,
+            &snapshot_path,
+            &entry,
+            &issued.certificate.relay_id,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(recorded_at_secs),
+        )
+        .expect("persist proof");
+
+        PersistedGuardPinningFixture {
+            _dir: dir,
+            issued,
+            config_path,
+            evidence_dir,
+            proof_rel_path,
+            proof_path,
+            config,
+            snapshot_bundle,
+        }
+    }
+
+    struct IssuedCertificateFixture {
+        issuer_keys: MlDsaKeyPair,
+        ed_public: [u8; 32],
+        fingerprint: [u8; 32],
+        certificate: RelayCertificateV2,
+        bundle: RelayCertificateBundleV2,
+    }
+
+    impl IssuedCertificateFixture {
+        fn directory_config(&self, bundle_path: PathBuf) -> DirectoryBuildConfig {
+            single_issuer_config(
+                "governance",
+                hex::encode(self.ed_public),
+                hex::encode(self.issuer_keys.public_key()),
+                bundle_path,
+                Some(&self.certificate),
+            )
+        }
+
+        fn snapshot(
+            &self,
+            validation_phase: CertificateValidationPhase,
+        ) -> GuardDirectorySnapshotV2 {
+            GuardDirectorySnapshotV2 {
+                version: GUARD_DIRECTORY_VERSION_V2,
+                directory_hash: self.certificate.directory_hash,
+                published_at_unix: self.certificate.published_at,
+                valid_after_unix: self.certificate.valid_after,
+                valid_until_unix: self.certificate.valid_until,
+                validation_phase: encode_validation_phase(validation_phase),
+                issuers: vec![GuardDirectoryIssuerV1 {
+                    fingerprint: self.fingerprint,
+                    ed25519_public: self.ed_public,
+                    mldsa65_public: self.issuer_keys.public_key().to_vec(),
+                }],
+                relays: vec![GuardDirectoryRelayEntryV2 {
+                    certificate: self.bundle.to_cbor(),
+                }],
+            }
+        }
+    }
+
+    fn issued_certificate_fixture(rng_seed: u64) -> IssuedCertificateFixture {
+        let issuer_keys = generate_mldsa_keypair(MlDsaSuite::MlDsa65)
+            .expect("ML-DSA keypair generation should succeed");
+        let mut rng = StdRng::seed_from_u64(rng_seed);
+        let mut ed_seed = [0u8; 32];
+        rng.fill_bytes(&mut ed_seed);
+        finish_issued_certificate_fixture(issuer_keys, SigningKey::from_bytes(&ed_seed))
+    }
+
+    fn finish_issued_certificate_fixture(
+        issuer_keys: MlDsaKeyPair,
+        signing_key: SigningKey,
+    ) -> IssuedCertificateFixture {
+        let ed_public = signing_key.verifying_key().to_bytes();
+        let fingerprint = compute_issuer_fingerprint(&ed_public, issuer_keys.public_key())
+            .expect("sample issuer fingerprint should compute");
+        let certificate = sample_certificate(fingerprint);
+        let bundle = certificate
+            .clone()
+            .issue(&signing_key, issuer_keys.secret_key())
+            .expect("issue");
+        IssuedCertificateFixture {
+            issuer_keys,
+            ed_public,
+            fingerprint,
+            certificate,
+            bundle,
+        }
+    }
+
+    fn single_issuer_config(
+        label: &str,
+        ed25519_hex: String,
+        mldsa_hex: String,
+        bundle_path: PathBuf,
+        certificate: Option<&RelayCertificateV2>,
+    ) -> DirectoryBuildConfig {
+        DirectoryBuildConfig {
+            directory_hash_hex: certificate.map(|value| hex::encode(value.directory_hash)),
+            published_at_unix: certificate.map(|value| value.published_at),
+            valid_after_unix: certificate.map(|value| value.valid_after),
+            valid_until_unix: certificate.map(|value| value.valid_until),
+            issuers: vec![IssuerConfig {
+                label: Some(label.to_string()),
+                ed25519_hex,
+                mldsa_hex,
+            }],
+            bundles: vec![BundleConfig { path: bundle_path }],
+            guard_pinning_proofs_dir: None,
+            guard_pinning_proofs: Vec::new(),
         }
     }
 

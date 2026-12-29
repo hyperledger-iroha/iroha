@@ -300,10 +300,10 @@ pub fn is_reserved_source_type_declaration(name: &str) -> bool {
 fn enforce_static_iteration_limit(form: &str, span: u128) -> Result<(), SemanticError> {
     let limit = u128::try_from(COLLECTION_ITERATION_LIMIT).expect("positive V1 iteration limit");
     if span > limit {
-        return Err(SemanticError {
-            code: "E_ITERATION_LIMIT",
-            message: format!("`{form}` span {span} exceeds the Kotodama V1 limit {limit}"),
-        });
+        return Err(sem_err(
+            "E_ITERATION_LIMIT",
+            format!("`{form}` span {span} exceeds the Kotodama V1 limit {limit}"),
+        ));
     }
     Ok(())
 }
@@ -773,6 +773,10 @@ pub struct SemanticError {
     pub(crate) message: String,
 }
 
+fn sem_err(code: &'static str, message: String) -> SemanticError {
+    SemanticError { code, message }
+}
+
 impl SemanticError {
     /// Return the stable machine-readable code.
     pub const fn code(&self) -> &'static str {
@@ -1236,9 +1240,11 @@ impl SemanticContext {
         let Some(arena) = arena.as_ref() else {
             return Ok(None);
         };
-        let id = id.ok_or_else(|| SemanticError {
-            code: "E_INTERNAL_RESOLUTION",
-            message: "production semantic input contains an unwrapped AST node".into(),
+        let id = id.ok_or_else(|| {
+            sem_err(
+                "E_INTERNAL_RESOLUTION",
+                "production semantic input contains an unwrapped AST node".into(),
+            )
         })?;
         let node = arena.node(id).cloned().ok_or_else(|| SemanticError {
             code: "E_INTERNAL_RESOLUTION",
@@ -1303,26 +1309,28 @@ impl SemanticContext {
         use crate::resolved::{ResolvedTarget, ResolvedValueTarget};
         let Some(target) = self.expression_target(expression)? else {
             if self.resolved_arena.borrow().is_some() {
-                return Err(SemanticError {
-                    code: "E_INTERNAL_RESOLUTION",
-                    message: format!("value `{name}` has no resolver-produced target"),
-                });
+                return Err(sem_err(
+                    "E_INTERNAL_RESOLUTION",
+                    format!("value `{name}` has no resolver-produced target"),
+                ));
             }
             return Ok(None);
         };
         let ResolvedTarget::Value(target) = target else {
-            return Err(SemanticError {
-                code: "E_INTERNAL_RESOLUTION",
-                message: format!("value `{name}` carries a non-value resolver target"),
-            });
+            return Err(sem_err(
+                "E_INTERNAL_RESOLUTION",
+                format!("value `{name}` carries a non-value resolver target"),
+            ));
         };
         let arena = self.resolved_arena.borrow();
         let arena = arena.as_ref().expect("resolved target requires arena");
         let ty = match target {
             ResolvedValueTarget::Binding(binding) => {
-                let binding = arena.binding(binding).ok_or_else(|| SemanticError {
-                    code: "E_INTERNAL_RESOLUTION",
-                    message: "value target references an unknown binding".into(),
+                let binding = arena.binding(binding).ok_or_else(|| {
+                    sem_err(
+                        "E_INTERNAL_RESOLUTION",
+                        "value target references an unknown binding".into(),
+                    )
                 })?;
                 if binding.name != name {
                     return Err(SemanticError {
@@ -1333,15 +1341,17 @@ impl SemanticContext {
                         ),
                     });
                 }
-                let node = expression.hir_id().ok_or_else(|| SemanticError {
-                    code: "E_INTERNAL_RESOLUTION",
-                    message: "resolved value use lost its stable HIR identity".into(),
+                let node = expression.hir_id().ok_or_else(|| {
+                    sem_err(
+                        "E_INTERNAL_RESOLUTION",
+                        "resolved value use lost its stable HIR identity".into(),
+                    )
                 })?;
                 if !arena.binding_visible_at(binding.id, node) {
-                    return Err(SemanticError {
-                        code: "E_INTERNAL_RESOLUTION",
-                        message: format!("binding `{name}` is outside the resolved lexical scope"),
-                    });
+                    return Err(sem_err(
+                        "E_INTERNAL_RESOLUTION",
+                        format!("binding `{name}` is outside the resolved lexical scope"),
+                    ));
                 }
                 let ty = vars
                     .get(&binding.name)
@@ -1356,17 +1366,19 @@ impl SemanticContext {
                 if let Some(previous) = binding_types.insert(binding.id, ty.clone())
                     && previous != ty
                 {
-                    return Err(SemanticError {
-                        code: "E_INTERNAL_RESOLUTION",
-                        message: format!("binding `{name}` acquired inconsistent semantic types"),
-                    });
+                    return Err(sem_err(
+                        "E_INTERNAL_RESOLUTION",
+                        format!("binding `{name}` acquired inconsistent semantic types"),
+                    ));
                 }
                 Some(ty)
             }
             ResolvedValueTarget::State(symbol) | ResolvedValueTarget::Const(symbol) => {
-                let symbol = arena.symbol(symbol).ok_or_else(|| SemanticError {
-                    code: "E_INTERNAL_RESOLUTION",
-                    message: "value target references an unknown symbol".into(),
+                let symbol = arena.symbol(symbol).ok_or_else(|| {
+                    sem_err(
+                        "E_INTERNAL_RESOLUTION",
+                        "value target references an unknown symbol".into(),
+                    )
                 })?;
                 if symbol.name != name {
                     return Err(SemanticError {
@@ -1405,9 +1417,11 @@ impl SemanticContext {
         let binding = arena
             .as_ref()
             .and_then(|arena| arena.binding(binding))
-            .ok_or_else(|| SemanticError {
-                code: "E_INTERNAL_RESOLUTION",
-                message: "List mutator receiver references an unknown lexical binding".into(),
+            .ok_or_else(|| {
+                sem_err(
+                    "E_INTERNAL_RESOLUTION",
+                    "List mutator receiver references an unknown lexical binding".into(),
+                )
             })?;
         Ok(binding.mutable)
     }
@@ -1422,26 +1436,28 @@ impl SemanticContext {
         use crate::resolved::{ResolvedCallTarget, ResolvedSymbolKind, ResolvedTarget};
         let Some(target) = self.expression_target(expression)? else {
             if self.resolved_arena.borrow().is_some() {
-                return Err(SemanticError {
-                    code: "E_INTERNAL_RESOLUTION",
-                    message: format!("call `{source_name}` has no resolver-produced target"),
-                });
+                return Err(sem_err(
+                    "E_INTERNAL_RESOLUTION",
+                    format!("call `{source_name}` has no resolver-produced target"),
+                ));
             }
             return Ok(());
         };
         let ResolvedTarget::Call(target) = target else {
-            return Err(SemanticError {
-                code: "E_INTERNAL_RESOLUTION",
-                message: format!("call `{source_name}` carries a non-call resolver target"),
-            });
+            return Err(sem_err(
+                "E_INTERNAL_RESOLUTION",
+                format!("call `{source_name}` carries a non-call resolver target"),
+            ));
         };
         let arena = self.resolved_arena.borrow();
         let arena = arena.as_ref().expect("resolved target requires arena");
         match target {
             ResolvedCallTarget::Function(symbol) => {
-                let symbol = arena.symbol(symbol).ok_or_else(|| SemanticError {
-                    code: "E_INTERNAL_RESOLUTION",
-                    message: "call references an unknown function symbol".into(),
+                let symbol = arena.symbol(symbol).ok_or_else(|| {
+                    sem_err(
+                        "E_INTERNAL_RESOLUTION",
+                        "call references an unknown function symbol".into(),
+                    )
                 })?;
                 if symbol.kind != ResolvedSymbolKind::Function || symbol.name != source_name {
                     return Err(SemanticError {
@@ -1464,18 +1480,20 @@ impl SemanticContext {
                 }
             }
             ResolvedCallTarget::Method if !implicit_receiver => {
-                return Err(SemanticError {
-                    code: "E_INTERNAL_RESOLUTION",
-                    message: format!("method target `{source_name}` lost its receiver"),
-                });
+                return Err(sem_err(
+                    "E_INTERNAL_RESOLUTION",
+                    format!("method target `{source_name}` lost its receiver"),
+                ));
             }
             ResolvedCallTarget::Method
             | ResolvedCallTarget::Intrinsic
             | ResolvedCallTarget::External => {}
             ResolvedCallTarget::Struct(symbol) => {
-                let symbol = arena.symbol(symbol).ok_or_else(|| SemanticError {
-                    code: "E_INTERNAL_RESOLUTION",
-                    message: "positional struct call references an unknown symbol".into(),
+                let symbol = arena.symbol(symbol).ok_or_else(|| {
+                    sem_err(
+                        "E_INTERNAL_RESOLUTION",
+                        "positional struct call references an unknown symbol".into(),
+                    )
                 })?;
                 if symbol.kind != ResolvedSymbolKind::Struct || symbol.name != source_name {
                     return Err(SemanticError {
@@ -1501,24 +1519,26 @@ impl SemanticContext {
             return Ok(());
         };
         let Some(target) = node.target.as_ref() else {
-            return Err(SemanticError {
-                code: "E_INTERNAL_RESOLUTION",
-                message: format!("assignment `{name}` has no resolver-produced target"),
-            });
+            return Err(sem_err(
+                "E_INTERNAL_RESOLUTION",
+                format!("assignment `{name}` has no resolver-produced target"),
+            ));
         };
         let ResolvedTarget::Assignment(target) = target else {
-            return Err(SemanticError {
-                code: "E_INTERNAL_RESOLUTION",
-                message: format!("assignment `{name}` carries a non-assignment resolver target"),
-            });
+            return Err(sem_err(
+                "E_INTERNAL_RESOLUTION",
+                format!("assignment `{name}` carries a non-assignment resolver target"),
+            ));
         };
         let arena = self.resolved_arena.borrow();
         let arena = arena.as_ref().expect("resolved target requires arena");
         match target {
             ResolvedValueTarget::Binding(binding) => {
-                let binding = arena.binding(*binding).ok_or_else(|| SemanticError {
-                    code: "E_INTERNAL_RESOLUTION",
-                    message: "assignment references an unknown binding".into(),
+                let binding = arena.binding(*binding).ok_or_else(|| {
+                    sem_err(
+                        "E_INTERNAL_RESOLUTION",
+                        "assignment references an unknown binding".into(),
+                    )
                 })?;
                 if binding.name != name || !arena.binding_visible_at(binding.id, node.id) {
                     return Err(SemanticError {
@@ -1530,9 +1550,11 @@ impl SemanticContext {
                 }
             }
             ResolvedValueTarget::State(symbol) | ResolvedValueTarget::Const(symbol) => {
-                let symbol = arena.symbol(*symbol).ok_or_else(|| SemanticError {
-                    code: "E_INTERNAL_RESOLUTION",
-                    message: "assignment references an unknown symbol".into(),
+                let symbol = arena.symbol(*symbol).ok_or_else(|| {
+                    sem_err(
+                        "E_INTERNAL_RESOLUTION",
+                        "assignment references an unknown symbol".into(),
+                    )
                 })?;
                 if symbol.name != name {
                     return Err(SemanticError {
@@ -1548,10 +1570,10 @@ impl SemanticContext {
             ResolvedValueTarget::ExternalConst
             | ResolvedValueTarget::ErrorCode(_)
             | ResolvedValueTarget::Intrinsic => {
-                return Err(SemanticError {
-                    code: "E_TYPE_ANNOTATION_MISMATCH",
-                    message: format!("resolved value `{name}` is not assignable"),
-                });
+                return Err(sem_err(
+                    "E_TYPE_ANNOTATION_MISMATCH",
+                    format!("resolved value `{name}` is not assignable"),
+                ));
             }
         }
         Ok(())
@@ -1565,10 +1587,10 @@ impl SemanticContext {
         use crate::resolved::{ResolvedSymbolKind, ResolvedTarget};
         let Some(target) = self.expression_target(expression)? else {
             if self.resolved_arena.borrow().is_some() {
-                return Err(SemanticError {
-                    code: "E_INTERNAL_RESOLUTION",
-                    message: format!("struct literal `{name}` has no resolver-produced target"),
-                });
+                return Err(sem_err(
+                    "E_INTERNAL_RESOLUTION",
+                    format!("struct literal `{name}` has no resolver-produced target"),
+                ));
             }
             return Ok(());
         };
@@ -1578,9 +1600,11 @@ impl SemanticContext {
                 let symbol = arena
                     .as_ref()
                     .and_then(|arena| arena.symbol(symbol))
-                    .ok_or_else(|| SemanticError {
-                        code: "E_INTERNAL_RESOLUTION",
-                        message: "struct literal references an unknown symbol".into(),
+                    .ok_or_else(|| {
+                        sem_err(
+                            "E_INTERNAL_RESOLUTION",
+                            "struct literal references an unknown symbol".into(),
+                        )
                     })?;
                 if symbol.kind != ResolvedSymbolKind::Struct || symbol.name != name {
                     return Err(SemanticError {
@@ -1624,32 +1648,34 @@ impl SemanticContext {
             return Ok(());
         };
         let Some(target) = node.target.as_ref() else {
-            return Err(SemanticError {
-                code: "E_INTERNAL_RESOLUTION",
-                message: format!("type `{name}` has no resolver-produced target"),
-            });
+            return Err(sem_err(
+                "E_INTERNAL_RESOLUTION",
+                format!("type `{name}` has no resolver-produced target"),
+            ));
         };
         let ResolvedTarget::Type(target) = target else {
-            return Err(SemanticError {
-                code: "E_INTERNAL_RESOLUTION",
-                message: format!("named type `{name}` carries a non-type resolver target"),
-            });
+            return Err(sem_err(
+                "E_INTERNAL_RESOLUTION",
+                format!("named type `{name}` carries a non-type resolver target"),
+            ));
         };
         match target {
             ResolvedTypeTarget::Builtin if !V1_SOURCE_TYPE_NAMES.contains(&name) => {
-                return Err(SemanticError {
-                    code: "E_INTERNAL_RESOLUTION",
-                    message: format!("type `{name}` is not in the canonical V1 builtin type table"),
-                });
+                return Err(sem_err(
+                    "E_INTERNAL_RESOLUTION",
+                    format!("type `{name}` is not in the canonical V1 builtin type table"),
+                ));
             }
             ResolvedTypeTarget::Struct(symbol) => {
                 let arena = self.resolved_arena.borrow();
                 let symbol = arena
                     .as_ref()
                     .and_then(|arena| arena.symbol(*symbol))
-                    .ok_or_else(|| SemanticError {
-                        code: "E_INTERNAL_RESOLUTION",
-                        message: "type target references an unknown struct".into(),
+                    .ok_or_else(|| {
+                        sem_err(
+                            "E_INTERNAL_RESOLUTION",
+                            "type target references an unknown struct".into(),
+                        )
                     })?;
                 if symbol.kind != ResolvedSymbolKind::Struct || symbol.name != name {
                     return Err(SemanticError {
@@ -1856,16 +1882,16 @@ fn validate_declaration_uniqueness(program: &Program) -> Result<Vec<String>, Sem
             is_reserved_source_declaration(name, is_function)
         };
         if reserved {
-            return Err(SemanticError {
-                code: "E_RESERVED_DECLARATION",
-                message: format!("{kind} `{name}` uses a compiler-reserved name"),
-            });
+            return Err(sem_err(
+                "E_RESERVED_DECLARATION",
+                format!("{kind} `{name}` uses a compiler-reserved name"),
+            ));
         }
         if let Some(previous_kind) = declarations.insert(name.to_owned(), kind) {
-            return Err(SemanticError {
-                code: "E_DUPLICATE_DECLARATION",
-                message: format!("declaration name `{name}` is already used by a {previous_kind}"),
-            });
+            return Err(sem_err(
+                "E_DUPLICATE_DECLARATION",
+                format!("declaration name `{name}` is already used by a {previous_kind}"),
+            ));
         }
         Ok(())
     };
@@ -1874,10 +1900,10 @@ fn validate_declaration_uniqueness(program: &Program) -> Result<Vec<String>, Sem
         match item {
             Item::Function(function) => {
                 if !functions.insert(function.name.as_str()) {
-                    return Err(SemanticError {
-                        code: "K2001",
-                        message: format!("duplicate function `{}`", function.name),
-                    });
+                    return Err(sem_err(
+                        "K2001",
+                        format!("duplicate function `{}`", function.name),
+                    ));
                 }
                 register_declaration(&function.name, "function", true, false)?;
                 let mut params = HashSet::new();
@@ -1895,10 +1921,10 @@ fn validate_declaration_uniqueness(program: &Program) -> Result<Vec<String>, Sem
             }
             Item::Struct(definition) => {
                 if !types.insert(definition.name.as_str()) {
-                    return Err(SemanticError {
-                        code: "K2001",
-                        message: format!("duplicate type `{}`", definition.name),
-                    });
+                    return Err(sem_err(
+                        "K2001",
+                        format!("duplicate type `{}`", definition.name),
+                    ));
                 }
                 register_declaration(&definition.name, "type", false, true)?;
                 let mut fields = HashSet::new();
@@ -1917,10 +1943,10 @@ fn validate_declaration_uniqueness(program: &Program) -> Result<Vec<String>, Sem
             }
             Item::ErrorEnum(definition) => {
                 if !types.insert(definition.name.as_str()) {
-                    return Err(SemanticError {
-                        code: "K2001",
-                        message: format!("duplicate type `{}`", definition.name),
-                    });
+                    return Err(sem_err(
+                        "K2001",
+                        format!("duplicate type `{}`", definition.name),
+                    ));
                 }
                 register_declaration(&definition.name, "type", false, true)?;
                 let mut variants = HashSet::new();
@@ -1960,28 +1986,28 @@ fn validate_declaration_uniqueness(program: &Program) -> Result<Vec<String>, Sem
             }
             Item::State(state) => {
                 if !states.insert(state.name.as_str()) {
-                    return Err(SemanticError {
-                        code: "K2001",
-                        message: format!("duplicate state `{}`", state.name),
-                    });
+                    return Err(sem_err(
+                        "K2001",
+                        format!("duplicate state `{}`", state.name),
+                    ));
                 }
                 register_declaration(&state.name, "state declaration", false, false)?;
             }
             Item::Const(constant) => {
                 if !consts.insert(constant.name.as_str()) {
-                    return Err(SemanticError {
-                        code: "K2001",
-                        message: format!("duplicate const `{}`", constant.name),
-                    });
+                    return Err(sem_err(
+                        "K2001",
+                        format!("duplicate const `{}`", constant.name),
+                    ));
                 }
                 register_declaration(&constant.name, "const declaration", false, false)?;
             }
             Item::Trigger(trigger) => {
                 if !triggers.insert(trigger.name.as_str()) {
-                    return Err(SemanticError {
-                        code: "K2001",
-                        message: format!("duplicate trigger `{}`", trigger.name),
-                    });
+                    return Err(sem_err(
+                        "K2001",
+                        format!("duplicate trigger `{}`", trigger.name),
+                    ));
                 }
                 register_declaration(&trigger.name, "trigger declaration", false, false)?;
             }
@@ -2116,10 +2142,10 @@ fn value_struct_cycle(context: &SemanticContext, struct_names: &[String]) -> Opt
 }
 
 fn value_struct_cycle_error(cycle: &[String]) -> SemanticError {
-    SemanticError {
-        code: "K2006",
-        message: format!("cyclic value struct definition: {}", cycle.join(" -> ")),
-    }
+    sem_err(
+        "K2006",
+        format!("cyclic value struct definition: {}", cycle.join(" -> ")),
+    )
 }
 
 fn validate_acyclic_value_structs(
@@ -2304,10 +2330,10 @@ fn validate_struct_resolution_budget(
     if order.len() != graph.len() {
         return Err(StructResolutionBudgetError {
             owner: None,
-            error: SemanticError {
-                code: "K2006",
-                message: "cyclic value struct definition reached named-type resolution".into(),
-            },
+            error: sem_err(
+                "K2006",
+                "cyclic value struct definition reached named-type resolution".into(),
+            ),
         });
     }
 
@@ -2551,10 +2577,10 @@ fn reject_test_surface_without_test_mode(
             &mut failures,
             &mut omitted,
             SemanticFailure {
-                error: SemanticError {
-                    code: "E_TEST_ONLY_PRODUCTION",
-                    message: "`koto_test` declarations require explicit compiler test mode".into(),
-                },
+                error: sem_err(
+                    "E_TEST_ONLY_PRODUCTION",
+                    "`koto_test` declarations require explicit compiler test mode".into(),
+                ),
                 location: None,
                 diagnostic: None,
             },
@@ -2601,10 +2627,10 @@ fn reject_test_surface_without_test_mode(
     }
     if omitted != 0 {
         failures.push(SemanticFailure {
-            error: SemanticError {
-                code: "K0004",
-                message: format!("{omitted} additional semantic error(s) were omitted"),
-            },
+            error: sem_err(
+                "K0004",
+                format!("{omitted} additional semantic error(s) were omitted"),
+            ),
             location: None,
             diagnostic: None,
         });
@@ -2657,10 +2683,10 @@ pub fn validate_linked_program(
             )
             .is_some()
         {
-            return Err(SemanticError {
-                code: "K2001",
-                message: format!("duplicate linked function `{}`", function.name),
-            });
+            return Err(sem_err(
+                "K2001",
+                format!("duplicate linked function `{}`", function.name),
+            ));
         }
     }
     context.function_returns.replace(returns);
@@ -2676,11 +2702,7 @@ pub fn validate_linked_program(
                 .collect(),
         );
         let summary = FunctionSummary {
-            direct_effects: FunctionEffects {
-                host_side_effects: block_contains_host_side_effects(&function.body),
-                emits_instructions: block_contains_instruction_emission(&function.body),
-                mutates_durable_state: block_mutates_durable_state(&context, &function.body),
-            },
+            direct_effects: block_effects(&context, &function.body),
             calls: collect_called_functions(&context, &function.body),
         };
         context
@@ -3190,19 +3212,21 @@ fn analyze_with_context(
             .insert(name.clone(), signature.return_type.clone())
             .is_some()
         {
-            return Err(SemanticError {
-                code: "E_DUPLICATE_DECLARATION",
-                message: format!("imported function `{name}` collides with a local function"),
-            }
+            return Err(sem_err(
+                "E_DUPLICATE_DECLARATION",
+                format!("imported function `{name}` collides with a local function"),
+            )
             .into());
         }
     }
     let mut resolved_consts = external_consts;
     for decl in const_decls {
         context.discard_diagnostic();
-        let declared = decl.ty.as_ref().ok_or_else(|| SemanticError {
-            code: "K2003",
-            message: format!("const `{}` requires an explicit type", decl.name),
+        let declared = decl.ty.as_ref().ok_or_else(|| {
+            sem_err(
+                "K2003",
+                format!("const `{}` requires an explicit type", decl.name),
+            )
         })?;
         let expected =
             resolve_struct_type_with_context(context, &convert_type_expr(context, declared)?)
@@ -3246,10 +3270,10 @@ fn analyze_with_context(
     let mut all_states = context.external_states.borrow().clone();
     for (name, ty) in &resolved_state {
         if all_states.insert(name.clone(), ty.clone()).is_some() {
-            return Err(SemanticError {
-                code: "K2005",
-                message: format!("target state `{name}` collides with a local state declaration"),
-            }
+            return Err(sem_err(
+                "K2005",
+                format!("target state `{name}` collides with a local state declaration"),
+            )
             .into());
         }
     }
@@ -3360,10 +3384,10 @@ fn analyze_with_context(
                         &mut failures,
                         &mut omitted_failures,
                         SemanticFailure {
-                            error: SemanticError {
-                                code: "K2001",
-                                message: format!("duplicate trigger `{}`", trigger.name),
-                            },
+                            error: sem_err(
+                                "K2001",
+                                format!("duplicate trigger `{}`", trigger.name),
+                            ),
                             location: Some(trigger.location),
                             diagnostic: None,
                         },
@@ -3388,10 +3412,10 @@ fn analyze_with_context(
     }
     if omitted_failures != 0 {
         failures.push(SemanticFailure {
-            error: SemanticError {
-                code: "K0004",
-                message: format!("{omitted_failures} additional semantic error(s) were omitted"),
-            },
+            error: sem_err(
+                "K0004",
+                format!("{omitted_failures} additional semantic error(s) were omitted"),
+            ),
             location: None,
             diagnostic: None,
         });
@@ -4280,11 +4304,12 @@ fn analyze_trigger(
     trigger: &TriggerDecl,
     fn_modifiers: &HashMap<String, FunctionModifiers>,
 ) -> Result<TypedTrigger, SemanticError> {
-    let name =
-        <Name as std::str::FromStr>::from_str(&trigger.name).map_err(|err| SemanticError {
-            code: "E_TRIGGER_INVALID_NAME",
-            message: format!("invalid trigger name `{}`: {}", trigger.name, err),
-        })?;
+    let name = <Name as std::str::FromStr>::from_str(&trigger.name).map_err(|err| {
+        sem_err(
+            "E_TRIGGER_INVALID_NAME",
+            format!("invalid trigger name `{}`: {}", trigger.name, err),
+        )
+    })?;
     let id = TriggerId::new(name);
 
     if trigger.call.namespace.is_none() {
@@ -4344,11 +4369,12 @@ fn analyze_trigger(
             EventFilterBox::Time(TimeEventFilter(execution))
         }
         TriggerFilter::Execute { trigger_id } => {
-            let target =
-                <Name as std::str::FromStr>::from_str(trigger_id).map_err(|err| SemanticError {
-                    code: "E_TRIGGER_INVALID_ID",
-                    message: format!("invalid execute trigger id `{trigger_id}`: {err}"),
-                })?;
+            let target = <Name as std::str::FromStr>::from_str(trigger_id).map_err(|err| {
+                sem_err(
+                    "E_TRIGGER_INVALID_ID",
+                    format!("invalid execute trigger id `{trigger_id}`: {err}"),
+                )
+            })?;
             let id = TriggerId::new(target);
             EventFilterBox::ExecuteTrigger(ExecuteTriggerEventFilter::new().for_trigger(id))
         }
@@ -4387,9 +4413,11 @@ fn analyze_trigger(
         Some(raw) => Some(
             AccountId::parse_encoded(raw)
                 .map(iroha_data_model::account::ParsedAccountId::into_account_id)
-                .map_err(|err| SemanticError {
-                    code: "E_TRIGGER_INVALID_AUTHORITY",
-                    message: format!("invalid trigger authority `{raw}`: {err}"),
+                .map_err(|err| {
+                    sem_err(
+                        "E_TRIGGER_INVALID_AUTHORITY",
+                        format!("invalid trigger authority `{raw}`: {err}"),
+                    )
                 })?,
         ),
         None => None,
@@ -4412,17 +4440,18 @@ fn trigger_metadata_from_entries(
 ) -> Result<Metadata, SemanticError> {
     let mut metadata = Metadata::default();
     for entry in entries {
-        let key =
-            <Name as std::str::FromStr>::from_str(&entry.key).map_err(|err| SemanticError {
-                code: "E_TRIGGER_INVALID_METADATA_KEY",
-                message: format!("invalid trigger metadata key `{}`: {err}", entry.key),
-            })?;
+        let key = <Name as std::str::FromStr>::from_str(&entry.key).map_err(|err| {
+            sem_err(
+                "E_TRIGGER_INVALID_METADATA_KEY",
+                format!("invalid trigger metadata key `{}`: {err}", entry.key),
+            )
+        })?;
         let json = json_from_expr(&entry.value)?;
         if metadata.insert(key, json).is_some() {
-            return Err(SemanticError {
-                code: "K2001",
-                message: format!("duplicate trigger metadata key `{}`", entry.key),
-            });
+            return Err(sem_err(
+                "K2001",
+                format!("duplicate trigger metadata key `{}`", entry.key),
+            ));
         }
     }
     Ok(metadata)
@@ -4439,10 +4468,10 @@ fn parse_json_literal(raw: &str) -> Result<json::Value, SemanticError> {
                 "Json::parse object key `{field}` is supplied more than once after string decoding"
             ),
         },
-        error => SemanticError {
-            code: "E_JSON_LITERAL_INVALID",
-            message: format!("invalid Json::parse literal: {error}"),
-        },
+        error => sem_err(
+            "E_JSON_LITERAL_INVALID",
+            format!("invalid Json::parse literal: {error}"),
+        ),
     })
 }
 
@@ -4480,16 +4509,13 @@ fn json_from_expr(expr: &Expr) -> Result<Json, SemanticError> {
             implicit_receiver,
         } if name == "Json::parse" => {
             if *implicit_receiver {
-                return Err(SemanticError {
-                    code: "E_MALFORMED_CALL",
-                    message: "Json::parse is a static constructor and has no receiver".into(),
-                });
+                return Err(sem_err(
+                    "E_MALFORMED_CALL",
+                    "Json::parse is a static constructor and has no receiver".into(),
+                ));
             }
             if args.is_empty() {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "Json::parse expects one argument".into(),
-                });
+                return Err(sem_err("K2003", "Json::parse expects one argument".into()));
             }
             let builtin = Builtin::PointerConstructor(PointerConstructor::Json);
             let signature = builtin.signature();
@@ -4513,16 +4539,13 @@ fn json_from_expr(expr: &Expr) -> Result<Json, SemanticError> {
                 builtin_named_only_reason(builtin, false),
             )?;
             if plan.ordered.len() != 1 {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "Json::parse expects one argument".into(),
-                });
+                return Err(sem_err("K2003", "Json::parse expects one argument".into()));
             }
             let Expr::String(raw) = plan.ordered[0].kind() else {
-                return Err(SemanticError {
-                    code: "E_JSON_LITERAL_REQUIRED",
-                    message: JSON_LITERAL_REQUIRED_MESSAGE.into(),
-                });
+                return Err(sem_err(
+                    "E_JSON_LITERAL_REQUIRED",
+                    JSON_LITERAL_REQUIRED_MESSAGE.into(),
+                ));
             };
             parse_json_literal(raw)?
         }
@@ -4534,15 +4557,17 @@ fn json_from_expr(expr: &Expr) -> Result<Json, SemanticError> {
             });
         }
         _ => {
-            return Err(SemanticError {
-                code: "E_TRIGGER_METADATA_VALUE",
-                message: "trigger metadata values must be JSON literals".into(),
-            });
+            return Err(sem_err(
+                "E_TRIGGER_METADATA_VALUE",
+                "trigger metadata values must be JSON literals".into(),
+            ));
         }
     };
-    Json::from_norito_value_ref(&value).map_err(|err| SemanticError {
-        code: "E_TRIGGER_METADATA_VALUE",
-        message: format!("invalid trigger metadata value: {err}"),
+    Json::from_norito_value_ref(&value).map_err(|err| {
+        sem_err(
+            "E_TRIGGER_METADATA_VALUE",
+            format!("invalid trigger metadata value: {err}"),
+        )
     })
 }
 
@@ -4572,15 +4597,12 @@ fn numeric_kind_to_type(kind: NumericKind) -> Type {
 
 fn typed_int_literal(value: &BigInt) -> Result<TypedExpr, SemanticError> {
     if value.to_twos_bytes().len() > MAX_MANTISSA_BYTES {
-        return Err(SemanticError {
-            code: "E_INT_LITERAL_OVERFLOW",
-            message: "integer literal is outside the signed 512-bit Kotodama int domain".into(),
-        });
+        return Err(sem_err(
+            "E_INT_LITERAL_OVERFLOW",
+            "integer literal is outside the signed 512-bit Kotodama int domain".into(),
+        ));
     }
-    Ok(TypedExpr {
-        expr: ExprKind::IntLiteral(value.clone()),
-        ty: Type::Int,
-    })
+    Ok(typed_expr(ExprKind::IntLiteral(value.clone()), Type::Int))
 }
 
 fn parse_decimal_literal(spelling: &str) -> Result<Numeric, SemanticError> {
@@ -4613,9 +4635,11 @@ fn parse_decimal_literal(spelling: &str) -> Result<Numeric, SemanticError> {
     }
     let mut mantissa_spelling = significant.to_owned();
     let mut scale = i64::try_from(fractional.len())
-        .map_err(|_| SemanticError {
-            code: "E_DECIMAL_SCALE_OVERFLOW",
-            message: "decimal literal scale exceeds the V1 maximum of 28".into(),
+        .map_err(|_| {
+            sem_err(
+                "E_DECIMAL_SCALE_OVERFLOW",
+                "decimal literal scale exceeds the V1 maximum of 28".into(),
+            )
         })?
         .checked_sub(exponent)
         .ok_or_else(|| SemanticError {
@@ -4627,15 +4651,17 @@ fn parse_decimal_literal(spelling: &str) -> Result<Numeric, SemanticError> {
             message: "decimal exponent is outside the representable V1 domain".into(),
         })?;
     if scale < 0 {
-        let zeros = usize::try_from(scale.unsigned_abs()).map_err(|_| SemanticError {
-            code: "E_DECIMAL_MANTISSA_OVERFLOW",
-            message: "decimal literal exceeds the signed 512-bit mantissa domain".into(),
+        let zeros = usize::try_from(scale.unsigned_abs()).map_err(|_| {
+            sem_err(
+                "E_DECIMAL_MANTISSA_OVERFLOW",
+                "decimal literal exceeds the signed 512-bit mantissa domain".into(),
+            )
         })?;
         if mantissa_spelling.len().saturating_add(zeros) > 154 {
-            return Err(SemanticError {
-                code: "E_DECIMAL_MANTISSA_OVERFLOW",
-                message: "decimal literal exceeds the signed 512-bit mantissa domain".into(),
-            });
+            return Err(sem_err(
+                "E_DECIMAL_MANTISSA_OVERFLOW",
+                "decimal literal exceeds the signed 512-bit mantissa domain".into(),
+            ));
         }
         mantissa_spelling.extend(core::iter::repeat_n('0', zeros));
         scale = 0;
@@ -4644,44 +4670,47 @@ fn parse_decimal_literal(spelling: &str) -> Result<Numeric, SemanticError> {
         mantissa_spelling.pop();
         scale -= 1;
     }
-    let scale = u32::try_from(scale).map_err(|_| SemanticError {
-        code: "E_DECIMAL_SCALE_OVERFLOW",
-        message: "decimal literal scale exceeds the V1 maximum of 28".into(),
+    let scale = u32::try_from(scale).map_err(|_| {
+        sem_err(
+            "E_DECIMAL_SCALE_OVERFLOW",
+            "decimal literal scale exceeds the V1 maximum of 28".into(),
+        )
     })?;
     if scale > 28 {
-        return Err(SemanticError {
-            code: "E_DECIMAL_SCALE_OVERFLOW",
-            message: format!("decimal literal has canonical scale {scale}; the V1 maximum is 28"),
-        });
+        return Err(sem_err(
+            "E_DECIMAL_SCALE_OVERFLOW",
+            format!("decimal literal has canonical scale {scale}; the V1 maximum is 28"),
+        ));
     }
     if negative {
         mantissa_spelling.insert(0, '-');
     }
-    let mantissa = mantissa_spelling
-        .parse::<BigInt>()
-        .map_err(|_| SemanticError {
-            code: "E_DECIMAL_MANTISSA_OVERFLOW",
-            message: "decimal literal exceeds the signed 512-bit mantissa domain".into(),
-        })?;
+    let mantissa = mantissa_spelling.parse::<BigInt>().map_err(|_| {
+        sem_err(
+            "E_DECIMAL_MANTISSA_OVERFLOW",
+            "decimal literal exceeds the signed 512-bit mantissa domain".into(),
+        )
+    })?;
     Numeric::try_new(mantissa, scale)
         .map_err(|error| match error {
-            NumericError::MantissaTooLarge => SemanticError {
-                code: "E_DECIMAL_MANTISSA_OVERFLOW",
-                message: "decimal literal exceeds the signed 512-bit mantissa domain".into(),
-            },
-            NumericError::ScaleTooLarge => SemanticError {
-                code: "E_DECIMAL_SCALE_OVERFLOW",
-                message: "decimal literal scale exceeds the V1 maximum of 28".into(),
-            },
-            NumericError::Malformed => SemanticError {
-                code: "E_DECIMAL_MALFORMED",
-                message: "invalid decimal literal".into(),
-            },
+            NumericError::MantissaTooLarge => sem_err(
+                "E_DECIMAL_MANTISSA_OVERFLOW",
+                "decimal literal exceeds the signed 512-bit mantissa domain".into(),
+            ),
+            NumericError::ScaleTooLarge => sem_err(
+                "E_DECIMAL_SCALE_OVERFLOW",
+                "decimal literal scale exceeds the V1 maximum of 28".into(),
+            ),
+            NumericError::Malformed => {
+                sem_err("E_DECIMAL_MALFORMED", "invalid decimal literal".into())
+            }
         })?
         .canonicalize_decimal()
-        .map_err(|error| SemanticError {
-            code: "E_DECIMAL_MALFORMED",
-            message: format!("invalid decimal literal: {error}"),
+        .map_err(|error| {
+            sem_err(
+                "E_DECIMAL_MALFORMED",
+                format!("invalid decimal literal: {error}"),
+            )
         })
 }
 
@@ -4754,10 +4783,10 @@ fn reorder_call_arguments(
 ) -> Result<CallArgumentPlan, SemanticError> {
     let receiver_count = usize::from(implicit_receiver);
     if args.len() < receiver_count {
-        return Err(SemanticError {
-            code: "E_MALFORMED_CALL",
-            message: format!("call `{call_name}` is missing its compiler-inserted receiver"),
-        });
+        return Err(sem_err(
+            "E_MALFORMED_CALL",
+            format!("call `{call_name}` is missing its compiler-inserted receiver"),
+        ));
     }
     let user_args = &args[receiver_count..];
     let Some(argument_names) = argument_names else {
@@ -4777,18 +4806,18 @@ fn reorder_call_arguments(
         });
     };
     if argument_names.len() != user_args.len() {
-        return Err(SemanticError {
-            code: "E_MALFORMED_CALL",
-            message: format!("call `{call_name}` has inconsistent named-argument metadata"),
-        });
+        return Err(sem_err(
+            "E_MALFORMED_CALL",
+            format!("call `{call_name}` has inconsistent named-argument metadata"),
+        ));
     }
 
     for name in argument_names {
         if !parameter_names.iter().any(|parameter| parameter == name) {
-            return Err(SemanticError {
-                code: "E_UNKNOWN_NAMED_ARGUMENT",
-                message: format!("call `{call_name}` has no parameter named `{name}`"),
-            });
+            return Err(sem_err(
+                "E_UNKNOWN_NAMED_ARGUMENT",
+                format!("call `{call_name}` has no parameter named `{name}`"),
+            ));
         }
     }
     let mut ordered = Vec::with_capacity(args.len());
@@ -4804,10 +4833,10 @@ fn reorder_call_arguments(
             .filter_map(|(position, name)| (name == parameter_name).then_some(position))
             .collect::<Vec<_>>();
         if positions.len() > 1 {
-            return Err(SemanticError {
-                code: "E_DUPLICATE_NAMED_ARGUMENT",
-                message: format!("named argument `{parameter_name}` is supplied more than once"),
-            });
+            return Err(sem_err(
+                "E_DUPLICATE_NAMED_ARGUMENT",
+                format!("named argument `{parameter_name}` is supplied more than once"),
+            ));
         }
         if let Some(position) = positions.first() {
             if let Some(omitted) = first_omitted_optional
@@ -4968,10 +4997,10 @@ fn explicit_numeric_conversion(
     if name == "decimal::to_int_trunc" {
         return Some((|| {
             if args.len() != 1 || resolve_struct_type(&args[0].ty) != Type::Decimal {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "decimal::to_int_trunc expects exactly one decimal argument".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "decimal::to_int_trunc expects exactly one decimal argument".into(),
+                ));
             }
             if let Some(crate::checked_arithmetic::ConstantNumeric::Decimal(value)) =
                 crate::checked_arithmetic::evaluate(&args[0]).map_err(|error| SemanticError {
@@ -4986,10 +5015,7 @@ fn explicit_numeric_conversion(
                         message: error.to_string(),
                     }
                 })?;
-                return Ok(TypedExpr {
-                    expr: ExprKind::IntLiteral(value),
-                    ty: Type::Int,
-                });
+                return Ok(typed_expr(ExprKind::IntLiteral(value), Type::Int));
             }
             Ok(TypedExpr {
                 expr: ExprKind::Call {
@@ -5010,22 +5036,22 @@ fn explicit_numeric_conversion(
     };
     Some((|| {
         if args.len() != 1 || resolve_struct_type(&args[0].ty) != source {
-            return Err(SemanticError {
-                code: "K2003",
-                message: format!("{name} expects exactly one {} argument", type_name(&source)),
-            });
+            return Err(sem_err(
+                "K2003",
+                format!("{name} expects exactly one {} argument", type_name(&source)),
+            ));
         }
         let argument = Box::new(args.into_iter().next().expect("one argument checked"));
         if recoverable {
-            return Ok(TypedExpr {
-                expr: ExprKind::NumericTryCast { expr: argument },
-                ty: Type::Result(Box::new(destination), Box::new(Type::Int)),
-            });
+            return Ok(typed_expr(
+                ExprKind::NumericTryCast { expr: argument },
+                Type::Result(Box::new(destination), Box::new(Type::Int)),
+            ));
         }
-        Ok(TypedExpr {
-            expr: ExprKind::NumericCast { expr: argument },
-            ty: destination,
-        })
+        Ok(typed_expr(
+            ExprKind::NumericCast { expr: argument },
+            destination,
+        ))
     })())
 }
 
@@ -5529,10 +5555,10 @@ fn is_transfer_batch_entry_tuple(ty: &Type) -> bool {
 
 fn ensure_transfer_batch_args(args: &mut [TypedExpr]) -> Result<(), SemanticError> {
     if args.is_empty() {
-        return Err(SemanticError {
-            code: "K2003",
-            message: "transfer_batch expects at least one entry".into(),
-        });
+        return Err(sem_err(
+            "K2003",
+            "transfer_batch expects at least one entry".into(),
+        ));
     }
     for argument in args.iter_mut() {
         let ExprKind::Tuple(items) = &mut argument.expr else {
@@ -5550,10 +5576,10 @@ fn ensure_transfer_batch_args(args: &mut [TypedExpr]) -> Result<(), SemanticErro
     {
         return Ok(());
     }
-    Err(SemanticError {
-        code: "K2003",
-        message: format!("transfer_batch expects {}", TRANSFER_BATCH_SIGNATURE),
-    })
+    Err(sem_err(
+        "K2003",
+        format!("transfer_batch expects {}", TRANSFER_BATCH_SIGNATURE),
+    ))
 }
 
 /// Recursively bind nested struct fields into `name#i#j` variables for convenient lowering.
@@ -5570,10 +5596,7 @@ fn bind_struct_fields_rec(
             // `base_expr` has already been captured by the synthetic binding
             // named `base_name`. Project from that binding so an effectful
             // aggregate expression is never evaluated once per field.
-            let captured = TypedExpr {
-                expr: ExprKind::Ident(base_name.to_owned()),
-                ty: base_expr.ty.clone(),
-            };
+            let captured = typed_expr(ExprKind::Ident(base_name.to_owned()), base_expr.ty.clone());
             let member = TypedExpr {
                 expr: ExprKind::Member {
                     object: Box::new(captured),
@@ -5612,10 +5635,10 @@ fn bind_tuple_fields_rec(
             // nested inside the literal.
             let element_expr = TypedExpr {
                 expr: ExprKind::Member {
-                    object: Box::new(TypedExpr {
-                        expr: ExprKind::Ident(base_name.to_owned()),
-                        ty: base_expr.ty.clone(),
-                    }),
+                    object: Box::new(typed_expr(
+                        ExprKind::Ident(base_name.to_owned()),
+                        base_expr.ty.clone(),
+                    )),
                     field: idx.to_string(),
                 },
                 ty: resolved_elem_ty.clone(),
@@ -5653,10 +5676,10 @@ fn analyze_function(
     }
     if func.modifiers.is_test {
         if !func.params.is_empty() {
-            return Err(SemanticError {
-                code: "E_TEST_FUNCTION_SIGNATURE",
-                message: format!("test function `{}` must not declare parameters", func.name),
-            });
+            return Err(sem_err(
+                "E_TEST_FUNCTION_SIGNATURE",
+                format!("test function `{}` must not declare parameters", func.name),
+            ));
         }
         if func.ret_ty.is_some() {
             return Err(SemanticError {
@@ -5760,26 +5783,22 @@ fn analyze_function(
     // Enforce declared return coverage and shape
     if let Some(t) = &expected_ret {
         if *t != Type::Unit && body.tail.is_none() && !typed_block_diverges(&body) {
-            return Err(SemanticError {
-                code: "E_MISSING_RETURN",
-                message: "not all paths return a value".into(),
-            });
+            return Err(sem_err(
+                "E_MISSING_RETURN",
+                "not all paths return a value".into(),
+            ));
         }
     } else {
         // No declared return type: disallow returning a value to avoid ambiguity
         if block_has_return_value(&func.body) {
-            return Err(SemanticError {
-                code: "K2003",
-                message: "function returns a value but has no declared return type".into(),
-            });
+            return Err(sem_err(
+                "K2003",
+                "function returns a value but has no declared return type".into(),
+            ));
         }
     }
     let summary = FunctionSummary {
-        direct_effects: FunctionEffects {
-            host_side_effects: block_contains_host_side_effects(&body),
-            emits_instructions: block_contains_instruction_emission(&body),
-            mutates_durable_state: block_mutates_durable_state(context, &body),
-        },
+        direct_effects: block_effects(context, &body),
         calls: collect_called_functions(context, &body),
     };
     context
@@ -5867,10 +5886,7 @@ fn invoke_entrypoint_literal(expr: &Expr) -> Option<String> {
 }
 
 fn typed_string_literal(value: String) -> TypedExpr {
-    TypedExpr {
-        expr: ExprKind::String(value),
-        ty: Type::String,
-    }
+    typed_expr(ExprKind::String(value), Type::String)
 }
 
 fn validate_require_error_variant(
@@ -5878,22 +5894,22 @@ fn validate_require_error_variant(
     args: &[Expr],
 ) -> Result<(), SemanticError> {
     if args.len() != 2 {
-        return Err(SemanticError {
-            code: "K2003",
-            message: "require expects (bool, ErrorEnum::Variant)".into(),
-        });
+        return Err(sem_err(
+            "K2003",
+            "require expects (bool, ErrorEnum::Variant)".into(),
+        ));
     }
     let Expr::Ident(error_variant) = args[1].kind() else {
-        return Err(SemanticError {
-            code: "K2003",
-            message: "require expects a declared error variant as its second argument".into(),
-        });
+        return Err(sem_err(
+            "K2003",
+            "require expects a declared error variant as its second argument".into(),
+        ));
     };
     if !context.error_codes.borrow().contains_key(error_variant) {
-        return Err(SemanticError {
-            code: "K2002",
-            message: format!("unknown error variant `{error_variant}`"),
-        });
+        return Err(sem_err(
+            "K2002",
+            format!("unknown error variant `{error_variant}`"),
+        ));
     }
     Ok(())
 }
@@ -5911,10 +5927,10 @@ fn analyze_invoke_entrypoint_call(
         });
     }
     if args.len() != 2 {
-        return Err(SemanticError {
-            code: "K2003",
-            message: "test::invoke_kotoage expects (string|Name literal, Json)".into(),
-        });
+        return Err(sem_err(
+            "K2003",
+            "test::invoke_kotoage expects (string|Name literal, Json)".into(),
+        ));
     }
 
     let target_name = invoke_entrypoint_literal(&args[0]).ok_or_else(|| SemanticError {
@@ -5925,10 +5941,10 @@ fn analyze_invoke_entrypoint_call(
     })?;
     let payload = analyze_expr(context, &args[1], vars)?;
     if payload.ty != Type::Json {
-        return Err(SemanticError {
-            code: "K2003",
-            message: "test::invoke_kotoage expects a Json payload as its second argument".into(),
-        });
+        return Err(sem_err(
+            "K2003",
+            "test::invoke_kotoage expects a Json payload as its second argument".into(),
+        ));
     }
 
     let ret_ty = runtime_entrypoint_return_type(context, &target_name)?;
@@ -5985,10 +6001,10 @@ fn runtime_entrypoint_return_type(
         return Ok(signature.return_type);
     }
 
-    Err(SemanticError {
-        code: "K2002",
-        message: format!("unknown runtime public or lifecycle target `{target_name}`"),
-    })
+    Err(sem_err(
+        "K2002",
+        format!("unknown runtime public or lifecycle target `{target_name}`"),
+    ))
 }
 
 fn analyze_invoke_entrypoint_as_call(
@@ -6005,25 +6021,16 @@ fn analyze_invoke_entrypoint_as_call(
         });
     }
     if args.len() != 3 {
-        return Err(SemanticError {
-            code: "K2003",
-            message: "test::invoke_kotoage_as expects (string|Name literal actor, string|Name literal kotoage, Json)".into(),
-        });
+        return Err(sem_err("K2003", "test::invoke_kotoage_as expects (string|Name literal actor, string|Name literal kotoage, Json)".into()));
     }
-    let actor = invoke_entrypoint_literal(&args[0]).ok_or_else(|| SemanticError {
-        code: "E_TEST_ACTOR_LITERAL",
-        message: "test::invoke_kotoage_as requires a literal actor alias such as \"issuer\" or Name::parse(\"issuer\")".into(),
-    })?;
-    let target_name = invoke_entrypoint_literal(&args[1]).ok_or_else(|| SemanticError {
-        code: "E_TEST_ENTRYPOINT_LITERAL",
-        message: "test::invoke_kotoage_as requires a literal public or lifecycle target such as \"run\" or Name::parse(\"run\")".into(),
-    })?;
+    let actor = invoke_entrypoint_literal(&args[0]).ok_or_else(|| sem_err("E_TEST_ACTOR_LITERAL", "test::invoke_kotoage_as requires a literal actor alias such as \"issuer\" or Name::parse(\"issuer\")".into()))?;
+    let target_name = invoke_entrypoint_literal(&args[1]).ok_or_else(|| sem_err("E_TEST_ENTRYPOINT_LITERAL", "test::invoke_kotoage_as requires a literal public or lifecycle target such as \"run\" or Name::parse(\"run\")".into()))?;
     let payload = analyze_expr(context, &args[2], vars)?;
     if payload.ty != Type::Json {
-        return Err(SemanticError {
-            code: "K2003",
-            message: "test::invoke_kotoage_as expects a Json payload as its third argument".into(),
-        });
+        return Err(sem_err(
+            "K2003",
+            "test::invoke_kotoage_as expects a Json payload as its third argument".into(),
+        ));
     }
     let ret_ty = runtime_entrypoint_return_type(context, &target_name)?;
 
@@ -6053,10 +6060,7 @@ fn analyze_expect_reject_as_call(
         });
     }
     if args.len() != 3 {
-        return Err(SemanticError {
-            code: "K2003",
-            message: "test::expect_reject_as expects (string|Name literal actor, string|Name literal kotoage, Json)".into(),
-        });
+        return Err(sem_err("K2003", "test::expect_reject_as expects (string|Name literal actor, string|Name literal kotoage, Json)".into()));
     }
     let actor = invoke_entrypoint_literal(&args[0]).ok_or_else(|| SemanticError {
         code: "E_TEST_ACTOR_LITERAL",
@@ -6072,10 +6076,10 @@ fn analyze_expect_reject_as_call(
     })?;
     let payload = analyze_expr(context, &args[2], vars)?;
     if payload.ty != Type::Json {
-        return Err(SemanticError {
-            code: "K2003",
-            message: "test::expect_reject_as expects a Json payload as its third argument".into(),
-        });
+        return Err(sem_err(
+            "K2003",
+            "test::expect_reject_as expects a Json payload as its third argument".into(),
+        ));
     }
     let _ = runtime_entrypoint_return_type(context, &target_name)?;
 
@@ -6097,16 +6101,16 @@ fn analyze_actor_account_call(
     args: &[Expr],
 ) -> Result<TypedExpr, SemanticError> {
     if !current_function_is_test(context) {
-        return Err(SemanticError {
-            code: "E_TEST_BUILTIN_CONTEXT",
-            message: "`actor_account` is only available inside #[test] Kotodama functions".into(),
-        });
+        return Err(sem_err(
+            "E_TEST_BUILTIN_CONTEXT",
+            "`actor_account` is only available inside #[test] Kotodama functions".into(),
+        ));
     }
     if args.len() != 1 {
-        return Err(SemanticError {
-            code: "K2003",
-            message: "actor_account expects (string|Name literal actor)".into(),
-        });
+        return Err(sem_err(
+            "K2003",
+            "actor_account expects (string|Name literal actor)".into(),
+        ));
     }
     let actor = invoke_entrypoint_literal(&args[0]).ok_or_else(|| SemanticError {
         code: "E_TEST_ACTOR_LITERAL",
@@ -6114,13 +6118,11 @@ fn analyze_actor_account_call(
             "actor_account requires a literal actor alias such as \"issuer\" or Name::parse(\"issuer\")"
                 .into(),
     })?;
-    Ok(TypedExpr {
-        expr: ExprKind::Call {
-            name: "actor_account".to_string(),
-            args: vec![typed_string_literal(actor)],
-        },
-        ty: Type::AccountId,
-    })
+    Ok(typed_call(
+        "actor_account",
+        vec![typed_string_literal(actor)],
+        Type::AccountId,
+    ))
 }
 
 fn analyze_actor_public_key_call(
@@ -6135,10 +6137,10 @@ fn analyze_actor_public_key_call(
         });
     }
     if args.len() != 1 {
-        return Err(SemanticError {
-            code: "K2003",
-            message: "actor_public_key expects (string|Name literal actor)".into(),
-        });
+        return Err(sem_err(
+            "K2003",
+            "actor_public_key expects (string|Name literal actor)".into(),
+        ));
     }
     let actor = invoke_entrypoint_literal(&args[0]).ok_or_else(|| SemanticError {
         code: "E_TEST_ACTOR_LITERAL",
@@ -6146,13 +6148,11 @@ fn analyze_actor_public_key_call(
             "actor_public_key requires a literal actor alias such as \"issuer\" or Name::parse(\"issuer\")"
                 .into(),
     })?;
-    Ok(TypedExpr {
-        expr: ExprKind::Call {
-            name: "actor_public_key".to_string(),
-            args: vec![typed_string_literal(actor)],
-        },
-        ty: Type::Bytes,
-    })
+    Ok(typed_call(
+        "actor_public_key",
+        vec![typed_string_literal(actor)],
+        Type::Bytes,
+    ))
 }
 
 fn analyze_actor_sign_call(
@@ -6161,16 +6161,16 @@ fn analyze_actor_sign_call(
     vars: &mut HashMap<String, Type>,
 ) -> Result<TypedExpr, SemanticError> {
     if !current_function_is_test(context) {
-        return Err(SemanticError {
-            code: "E_TEST_BUILTIN_CONTEXT",
-            message: "`actor_sign` is only available inside #[test] Kotodama functions".into(),
-        });
+        return Err(sem_err(
+            "E_TEST_BUILTIN_CONTEXT",
+            "`actor_sign` is only available inside #[test] Kotodama functions".into(),
+        ));
     }
     if args.len() != 2 {
-        return Err(SemanticError {
-            code: "K2003",
-            message: "actor_sign expects (string|Name literal actor, bytes)".into(),
-        });
+        return Err(sem_err(
+            "K2003",
+            "actor_sign expects (string|Name literal actor, bytes)".into(),
+        ));
     }
     let actor = invoke_entrypoint_literal(&args[0]).ok_or_else(|| SemanticError {
         code: "E_TEST_ACTOR_LITERAL",
@@ -6179,18 +6179,16 @@ fn analyze_actor_sign_call(
     })?;
     let message = analyze_expr(context, &args[1], vars)?;
     if !is_blob_like(&message.ty) {
-        return Err(SemanticError {
-            code: "K2003",
-            message: "actor_sign expects the message as bytes".into(),
-        });
+        return Err(sem_err(
+            "K2003",
+            "actor_sign expects the message as bytes".into(),
+        ));
     }
-    Ok(TypedExpr {
-        expr: ExprKind::Call {
-            name: "actor_sign".to_string(),
-            args: vec![typed_string_literal(actor), message],
-        },
-        ty: Type::Bytes,
-    })
+    Ok(typed_call(
+        "actor_sign",
+        vec![typed_string_literal(actor), message],
+        Type::Bytes,
+    ))
 }
 
 fn analyze_block(
@@ -6267,16 +6265,16 @@ fn validate_v1_bounded_for_shape(
         });
     };
     if !matches!(value.kind(), Expr::IntLiteral(value) if value.is_zero()) {
-        return Err(SemanticError {
-            code: "E_UNBOUNDED_LOOP",
-            message: "range loops must start from zero".into(),
-        });
+        return Err(sem_err(
+            "E_UNBOUNDED_LOOP",
+            "range loops must start from zero".into(),
+        ));
     }
     let Some(cond) = cond.as_ref() else {
-        return Err(SemanticError {
-            code: "E_UNBOUNDED_LOOP",
-            message: "bounded range loop is missing its compiler-proven condition".into(),
-        });
+        return Err(sem_err(
+            "E_UNBOUNDED_LOOP",
+            "bounded range loop is missing its compiler-proven condition".into(),
+        ));
     };
     let Expr::Binary {
         op: BinaryOp::Lt,
@@ -6284,34 +6282,34 @@ fn validate_v1_bounded_for_shape(
         right,
     } = cond.kind()
     else {
-        return Err(SemanticError {
-            code: "E_UNBOUNDED_LOOP",
-            message: "bounded range loop is missing its compiler-proven condition".into(),
-        });
+        return Err(sem_err(
+            "E_UNBOUNDED_LOOP",
+            "bounded range loop is missing its compiler-proven condition".into(),
+        ));
     };
     if !matches!(left.kind(), Expr::Ident(name) if name == variable)
         || !matches!(right.kind(), Expr::IntLiteral(value) if !value.is_negative())
     {
-        return Err(SemanticError {
-            code: "E_UNBOUNDED_LOOP",
-            message: "range bounds must be non-negative integer literals".into(),
-        });
+        return Err(sem_err(
+            "E_UNBOUNDED_LOOP",
+            "range bounds must be non-negative integer literals".into(),
+        ));
     }
     let Some(step) = step.as_deref() else {
-        return Err(SemanticError {
-            code: "E_UNBOUNDED_LOOP",
-            message: "bounded range loop is missing its canonical step".into(),
-        });
+        return Err(sem_err(
+            "E_UNBOUNDED_LOOP",
+            "bounded range loop is missing its canonical step".into(),
+        ));
     };
     let Statement::Assign {
         name,
         value: step_value,
     } = step.kind()
     else {
-        return Err(SemanticError {
-            code: "E_UNBOUNDED_LOOP",
-            message: "bounded range loop is missing its canonical step".into(),
-        });
+        return Err(sem_err(
+            "E_UNBOUNDED_LOOP",
+            "bounded range loop is missing its canonical step".into(),
+        ));
     };
     let Expr::Binary {
         op: BinaryOp::Add,
@@ -6319,19 +6317,19 @@ fn validate_v1_bounded_for_shape(
         right: step_right,
     } = step_value.kind()
     else {
-        return Err(SemanticError {
-            code: "E_UNBOUNDED_LOOP",
-            message: "bounded range loop is missing its canonical increment".into(),
-        });
+        return Err(sem_err(
+            "E_UNBOUNDED_LOOP",
+            "bounded range loop is missing its canonical increment".into(),
+        ));
     };
     if name != variable
         || !matches!(step_left.kind(), Expr::Ident(name) if name == variable)
         || !matches!(step_right.kind(), Expr::IntLiteral(value) if value == &BigInt::one())
     {
-        return Err(SemanticError {
-            code: "E_UNBOUNDED_LOOP",
-            message: "range loop control variables cannot be rewritten".into(),
-        });
+        return Err(sem_err(
+            "E_UNBOUNDED_LOOP",
+            "range loop control variables cannot be rewritten".into(),
+        ));
     }
     Ok(())
 }
@@ -6374,10 +6372,10 @@ fn analyze_statement_inner(
             .as_ref()
             .is_some_and(|node| node.target.is_some())
     {
-        return Err(SemanticError {
-            code: "E_INTERNAL_RESOLUTION",
-            message: "non-assignment statement carries a resolver assignment target".into(),
-        });
+        return Err(sem_err(
+            "E_INTERNAL_RESOLUTION",
+            "non-assignment statement carries a resolver assignment target".into(),
+        ));
     }
     match kind {
         Statement::Source { .. } | Statement::Resolved { .. } => {
@@ -6473,10 +6471,10 @@ fn analyze_statement_inner(
                             for (i, (_fname, fty)) in fields.iter().enumerate() {
                                 let val_expr = TypedExpr {
                                     expr: ExprKind::Member {
-                                        object: Box::new(TypedExpr {
-                                            expr: ExprKind::Ident(name.clone()),
-                                            ty: expr.ty.clone(),
-                                        }),
+                                        object: Box::new(typed_expr(
+                                            ExprKind::Ident(name.clone()),
+                                            expr.ty.clone(),
+                                        )),
                                         field: i.to_string(),
                                     },
                                     ty: fty.clone(),
@@ -6528,10 +6526,8 @@ fn analyze_statement_inner(
                                 });
                             }
                             let capture_name = context.fresh_aggregate_capture();
-                            let captured = TypedExpr {
-                                expr: ExprKind::Ident(capture_name.clone()),
-                                ty: expr.ty.clone(),
-                            };
+                            let captured =
+                                typed_expr(ExprKind::Ident(capture_name.clone()), expr.ty.clone());
                             vars.insert(capture_name.clone(), expr.ty.clone());
                             out.push(TypedStatement::Let {
                                 name: capture_name,
@@ -6575,10 +6571,8 @@ fn analyze_statement_inner(
                                 });
                             }
                             let capture_name = context.fresh_aggregate_capture();
-                            let captured = TypedExpr {
-                                expr: ExprKind::Ident(capture_name.clone()),
-                                ty: expr.ty.clone(),
-                            };
+                            let captured =
+                                typed_expr(ExprKind::Ident(capture_name.clone()), expr.ty.clone());
                             vars.insert(capture_name.clone(), expr.ty.clone());
                             out.push(TypedStatement::Let {
                                 name: capture_name,
@@ -6615,10 +6609,10 @@ fn analyze_statement_inner(
                             }
                         }
                         _ => {
-                            return Err(SemanticError {
-                                code: "K2003",
-                                message: "tuple destructuring expects a tuple or struct".into(),
-                            });
+                            return Err(sem_err(
+                                "K2003",
+                                "tuple destructuring expects a tuple or struct".into(),
+                            ));
                         }
                     }
                     Ok(out)
@@ -6628,17 +6622,17 @@ fn analyze_statement_inner(
         Statement::Assign { name, value } => {
             context.validate_assignment_target(statement_node.as_ref(), name)?;
             // Must exist
-            let expected = vars.get(name).cloned().ok_or_else(|| SemanticError {
-                code: "K2002",
-                message: format!("undefined variable {name}"),
-            })?;
+            let expected = vars
+                .get(name)
+                .cloned()
+                .ok_or_else(|| sem_err("K2002", format!("undefined variable {name}")))?;
             if is_state_binding(context, name)
                 && matches!(resolve_struct_type(&expected), Type::StateMap(_, _))
             {
-                return Err(SemanticError {
-                    code: "E_STATE_MAP_ALIAS",
-                    message: "state maps cannot be reassigned; use map indexing.".into(),
-                });
+                return Err(sem_err(
+                    "E_STATE_MAP_ALIAS",
+                    "state maps cannot be reassigned; use map indexing.".into(),
+                ));
             }
             ensure_mutable_assignment_target(context, name, mutable_bindings)?;
             let mut expr = analyze_expr_expected(context, value, vars, Some(&expected))?;
@@ -6735,17 +6729,17 @@ fn analyze_statement_inner(
                 Expr::Ident(name) => {
                     context.validate_value_target(target, name, vars)?;
                     // Simple compound assignment lowering: rebind SSA name
-                    let expected = vars.get(name).cloned().ok_or_else(|| SemanticError {
-                        code: "K2002",
-                        message: format!("undefined variable {name}"),
-                    })?;
+                    let expected = vars
+                        .get(name)
+                        .cloned()
+                        .ok_or_else(|| sem_err("K2002", format!("undefined variable {name}")))?;
                     if is_state_binding(context, name)
                         && matches!(resolve_struct_type(&expected), Type::StateMap(_, _))
                     {
-                        return Err(SemanticError {
-                            code: "E_STATE_MAP_ALIAS",
-                            message: "state maps cannot be reassigned; use map indexing.".into(),
-                        });
+                        return Err(sem_err(
+                            "E_STATE_MAP_ALIAS",
+                            "state maps cannot be reassigned; use map indexing.".into(),
+                        ));
                     }
                     ensure_mutable_assignment_target(context, name, mutable_bindings)?;
                     let mut expr = if *op == AssignOp::Set {
@@ -6777,10 +6771,7 @@ fn analyze_statement_inner(
                         return Ok(out);
                     }
                     let bin_op = assign_op_to_binary(*op).expect("compound op maps to binary op");
-                    let mut left = TypedExpr {
-                        expr: ExprKind::Ident(name.clone()),
-                        ty: expected.clone(),
-                    };
+                    let mut left = typed_expr(ExprKind::Ident(name.clone()), expected.clone());
                     coerce_contextual_numeric_literals(
                         bin_op,
                         Some(&expected),
@@ -6825,10 +6816,10 @@ fn analyze_statement_inner(
                     bind_tuple_fields_rec(&mut out, vars, name, &value_expr, &value_expr.ty);
                     Ok(out)
                 }
-                _ => Err(SemanticError {
-                    code: "E_INVALID_ASSIGNMENT_TARGET",
-                    message: "assignment target must be a variable or map index".into(),
-                }),
+                _ => Err(sem_err(
+                    "E_INVALID_ASSIGNMENT_TARGET",
+                    "assignment target must be a variable or map index".into(),
+                )),
             }
         }
         Statement::Expr(e) => Ok(vec![TypedStatement::Expr(analyze_expr(context, e, vars)?)]),
@@ -6840,28 +6831,28 @@ fn analyze_statement_inner(
             };
             if expected_ret.is_none() {
                 if tv.is_some() {
-                    return Err(SemanticError {
-                        code: "K2003",
-                        message: "returning a value requires a declared return type".into(),
-                    });
+                    return Err(sem_err(
+                        "K2003",
+                        "returning a value requires a declared return type".into(),
+                    ));
                 }
             } else if let Some(exp) = expected_ret {
                 match tv.as_mut() {
                     None => {
                         if !matches!(exp, Type::Unit) {
-                            return Err(SemanticError {
-                                code: "K2003",
-                                message: "return type mismatch: expected value".into(),
-                            });
+                            return Err(sem_err(
+                                "K2003",
+                                "return type mismatch: expected value".into(),
+                            ));
                         }
                     }
                     Some(expr) => {
                         apply_map_new_type_hint(expr, exp);
                         if matches!(exp, Type::Unit) {
-                            return Err(SemanticError {
-                                code: "K2003",
-                                message: "return type mismatch: unexpected value".into(),
-                            });
+                            return Err(sem_err(
+                                "K2003",
+                                "return type mismatch: unexpected value".into(),
+                            ));
                         }
                         if let Err(mut err) = ensure_assignable_and_coerce(exp, expr) {
                             err.code = "E_RETURN_TYPE_MISMATCH";
@@ -6875,19 +6866,19 @@ fn analyze_statement_inner(
         }
         Statement::Break => {
             if loop_depth == 0 {
-                return Err(SemanticError {
-                    code: "E_BREAK_OUTSIDE_LOOP",
-                    message: "`break` must appear inside a loop".into(),
-                });
+                return Err(sem_err(
+                    "E_BREAK_OUTSIDE_LOOP",
+                    "`break` must appear inside a loop".into(),
+                ));
             }
             Ok(vec![TypedStatement::Break])
         }
         Statement::Continue => {
             if loop_depth == 0 {
-                return Err(SemanticError {
-                    code: "E_CONTINUE_OUTSIDE_LOOP",
-                    message: "`continue` must appear inside a loop".into(),
-                });
+                return Err(sem_err(
+                    "E_CONTINUE_OUTSIDE_LOOP",
+                    "`continue` must appear inside a loop".into(),
+                ));
             }
             Ok(vec![TypedStatement::Continue])
         }
@@ -6899,10 +6890,7 @@ fn analyze_statement_inner(
             let cond_t = analyze_expr(context, cond, vars)?;
             crate::secret::reject_secret_control_flow(&cond_t)?;
             if cond_t.ty != Type::Bool {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "if condition must be bool".into(),
-                });
+                return Err(sem_err("K2003", "if condition must be bool".into()));
             }
             let then_block = analyze_block(
                 context,
@@ -6999,10 +6987,10 @@ fn analyze_statement_inner(
                     loop_depth,
                 )?;
                 if v.len() != 1 {
-                    return Err(SemanticError {
-                        code: "E_FOR_INITIALIZER",
-                        message: "for-loop initializer must be a simple let or expression".into(),
-                    });
+                    return Err(sem_err(
+                        "E_FOR_INITIALIZER",
+                        "for-loop initializer must be a simple let or expression".into(),
+                    ));
                 }
                 Some(Box::new(v.remove(0)))
             } else {
@@ -7014,10 +7002,7 @@ fn analyze_statement_inner(
                 let t = analyze_expr(context, c, &mut cond_vars)?;
                 crate::secret::reject_secret_control_flow(&t)?;
                 if t.ty != Type::Bool {
-                    return Err(SemanticError {
-                        code: "K2003",
-                        message: "for condition must be bool".into(),
-                    });
+                    return Err(sem_err("K2003", "for condition must be bool".into()));
                 }
                 Some(t)
             } else {
@@ -7034,10 +7019,10 @@ fn analyze_statement_inner(
                     loop_depth + 1,
                 )?;
                 if v.len() != 1 {
-                    return Err(SemanticError {
-                        code: "E_FOR_STEP",
-                        message: "for-loop step must be a simple let or expression".into(),
-                    });
+                    return Err(sem_err(
+                        "E_FOR_STEP",
+                        "for-loop step must be a simple let or expression".into(),
+                    ));
                 }
                 Some(Box::new(v.remove(0)))
             } else {
@@ -7120,10 +7105,7 @@ fn analyze_statement_inner(
                     };
                     if let Some(bound) = literal_bound {
                         if bound > 1 && !map_expr_is_state(context, &args[0]) {
-                            return Err(SemanticError {
-                                code: "E_MAP_BOUNDS",
-                                message: "ephemeral map iteration supports at most 1 element; reduce the bound or move the map into `state`.".into(),
-                            });
+                            return Err(sem_err("E_MAP_BOUNDS", "ephemeral map iteration supports at most 1 element; reduce the bound or move the map into `state`.".into()));
                         }
                         // E_ITER_MUTATION: forbid structural modifications to the iterated map inside the loop body
                         if let Expr::Ident(map_name) = args[0].kind()
@@ -7190,10 +7172,10 @@ fn analyze_statement_inner(
                     };
                     if let (Some(start), Some(end)) = (start, end) {
                         if end < start {
-                            return Err(SemanticError {
-                                code: "E_UNBOUNDED_ITERATION",
-                                message: "`.range(start, end)` requires end >= start".into(),
-                            });
+                            return Err(sem_err(
+                                "E_UNBOUNDED_ITERATION",
+                                "`.range(start, end)` requires end >= start".into(),
+                            ));
                         }
                         let span = end - start;
                         enforce_static_iteration_limit(
@@ -7224,16 +7206,10 @@ fn analyze_statement_inner(
                             bound_kind: StateMapIterationBoundKind::Range,
                         }]);
                     }
-                    return Err(SemanticError {
-                        code: "E_UNBOUNDED_ITERATION",
-                        message: "`.range(start, end)` requires non-negative int literals with a span no greater than 64".into(),
-                    });
+                    return Err(sem_err("E_UNBOUNDED_ITERATION", "`.range(start, end)` requires non-negative int literals with a span no greater than 64".into()));
                 }
             }
-            Err(SemanticError {
-                code: "E_UNBOUNDED_ITERATION",
-                message: "`for (k, v) in map` requires a literal bound; call `.take(N)` or `.range(start, end)` on the StateMap expression.".into(),
-            })
+            Err(sem_err("E_UNBOUNDED_ITERATION", "`for (k, v) in map` requires a literal bound; call `.take(N)` or `.range(start, end)` on the StateMap expression.".into()))
         }
     }
 }
@@ -7311,10 +7287,10 @@ fn query_page_type(view: Type) -> Result<Type, SemanticError> {
         name: view_name, ..
     } = &view
     else {
-        return Err(SemanticError {
-            code: "K2003",
-            message: "QueryPage<T> requires one of the five declared core query view types".into(),
-        });
+        return Err(sem_err(
+            "K2003",
+            "QueryPage<T> requires one of the five declared core query view types".into(),
+        ));
     };
     if !matches!(
         view_name.as_str(),
@@ -7364,22 +7340,6 @@ fn core_query_page_type(builtin: Builtin) -> Type {
             .expect("only projected plural core-query builtins request QueryPage types"),
     )
     .expect("projected plural core-query builtins use supported view types")
-}
-
-fn direct_json_getter_type(builtin: Builtin) -> Option<Type> {
-    let payload = match builtin {
-        Builtin::JsonGetIntDirect => Type::Int,
-        Builtin::JsonGetDecimalDirect => Type::Decimal,
-        Builtin::JsonGetQuantityDirect => Type::Quantity,
-        Builtin::JsonGetJsonDirect => Type::Json,
-        Builtin::JsonGetNameDirect => Type::Name,
-        Builtin::JsonGetAccountIdDirect => Type::AccountId,
-        Builtin::JsonGetAssetDefinitionIdDirect => Type::AssetDefinitionId,
-        Builtin::JsonGetNftIdDirect => Type::NftId,
-        Builtin::JsonGetBlobHexDirect => Type::Bytes,
-        _ => return None,
-    };
-    Some(Type::Option(Box::new(payload)))
 }
 
 fn canonicalize_builtin_result<T>(
@@ -7439,6 +7399,444 @@ fn coerce_builtin_exact_numeric_literals(
         coerce_exact_numeric_literal_to(argument, &expected)?;
     }
     Ok(())
+}
+
+fn typed_expr(expr: ExprKind, ty: Type) -> TypedExpr {
+    TypedExpr { expr, ty }
+}
+
+fn typed_call(name: &str, args: Vec<TypedExpr>, ty: Type) -> TypedExpr {
+    typed_expr(
+        ExprKind::Call {
+            name: name.to_owned(),
+            args,
+        },
+        ty,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum FixedBuiltinMessage {
+    Static(&'static str),
+    NameSuffix(&'static str),
+    SourceNameSuffix(&'static str),
+}
+
+impl FixedBuiltinMessage {
+    fn render(self, builtin: Builtin) -> String {
+        match self {
+            Self::Static(message) => message.to_owned(),
+            Self::NameSuffix(suffix) => format!("{}{suffix}", builtin.name()),
+            Self::SourceNameSuffix(suffix) => format!("{}{suffix}", builtin.source_name()),
+        }
+    }
+}
+
+fn fixed_builtin_message(builtin: Builtin) -> Option<FixedBuiltinMessage> {
+    use FixedBuiltinMessage as M;
+
+    Some(match builtin {
+        Builtin::StateGet => M::Static("state_get expects (bytes StatePath)"),
+        Builtin::StateSet => M::Static("state_set expects (bytes StatePath, bytes value)"),
+        Builtin::StateDel => M::Static("state_del expects (bytes StatePath)"),
+        Builtin::StateKeys => {
+            M::Static("state_keys expects (bytes StatePath, int offset, int limit)")
+        }
+        Builtin::StateHas => M::Static("state_has expects (bytes StatePath)"),
+        Builtin::StateLen => M::Static("state_len expects (bytes StatePath)"),
+        Builtin::StateCount => M::Static("state_count expects (bytes StatePath)"),
+        Builtin::QueryExecuteNorito => {
+            M::Static("query_execute_norito expects (bytes) pointer to NoritoBytes QueryRequest")
+        }
+        Builtin::QueryGetParameter => M::Static("query_get_parameter expects (Name|bytes)"),
+        Builtin::QueryGetContractManifest => {
+            M::Static("query_get_contract_manifest expects (bytes) Norito Hash")
+        }
+        Builtin::QueryGetContractInstance => {
+            M::Static("query_get_contract_instance expects (Name|bytes)")
+        }
+        Builtin::ZkRootsGet => {
+            M::Static("zk_roots_get expects (bytes) pointer to NoritoBytes RootsGetRequest")
+        }
+        Builtin::ZkVoteGetTally => M::Static(
+            "zk_vote_get_tally expects (bytes) pointer to NoritoBytes VoteGetTallyRequest",
+        ),
+        Builtin::VrfEpochSeed => {
+            M::Static("vrf_epoch_seed expects (bytes) pointer to NoritoBytes VrfEpochSeedRequest")
+        }
+        Builtin::BuildSubmitBallotInline => M::Static(
+            "build_submit_ballot_inline expects (string election_id, bytes ciphertext, bytes nullifier32, string backend, bytes proof, bytes vk)",
+        ),
+        Builtin::RecordSccpMessage
+        | Builtin::ScExecuteSubmitBallot
+        | Builtin::ScExecuteUnshield
+        | Builtin::ZkVerifyTransfer
+        | Builtin::ZkVerifyUnshield
+        | Builtin::ZkVerifyBatch
+        | Builtin::ZkVoteVerifyBallot
+        | Builtin::ZkVoteVerifyTally => M::NameSuffix(
+            " expects (bytes) where the argument is a pointer to NoritoBytes TLV in INPUT",
+        ),
+        Builtin::ExecuteQuery => M::NameSuffix(
+            " expects (bytes) where the argument is a pointer to NoritoBytes TLV in INPUT",
+        ),
+        Builtin::ResolveAccountAlias => M::Static("resolve_account_alias expects (string|bytes)"),
+        Builtin::SubscriptionBill | Builtin::SubscriptionRecordUsage => {
+            M::NameSuffix(" expects no arguments")
+        }
+        Builtin::VrfVerify => M::Static("vrf_verify expects one bytes-encoded VrfVerifyRequest"),
+        Builtin::VrfVerifyBatch => M::Static("vrf_verify_batch expects (bytes)"),
+        Builtin::Sm3Hash
+        | Builtin::Sha256Hash
+        | Builtin::Sha3Hash
+        | Builtin::Blake2b256Hash
+        | Builtin::Keccak256Hash
+        | Builtin::IrohaHash => M::NameSuffix(" expects (bytes) argument pointing to INPUT TLV"),
+        Builtin::Sm4GcmSeal | Builtin::Sm4GcmOpen => {
+            M::NameSuffix(" expects (bytes, bytes, bytes, bytes)")
+        }
+        Builtin::GetAccountBalance => {
+            M::Static("get_account_balance expects (AccountId, AssetDefinitionId)")
+        }
+        Builtin::GetPublicInput => M::Static("get_public_input expects (Name)"),
+        Builtin::DebugPrint => M::Static("debug_print expects (int value)"),
+        Builtin::DebugLog => M::Static("debug_log expects (Json|bytes payload)"),
+        Builtin::Require => M::Static("require expects (bool, ErrorEnum::Variant)"),
+        Builtin::Info => M::Static("info expects (string|int)"),
+        Builtin::AssertEq => M::Static("assert_eq expects two int args"),
+        Builtin::SetAccountDetail => {
+            M::Static("set_account_detail expects (AccountId, Name, Json)")
+        }
+        Builtin::MintAsset | Builtin::BurnAsset => {
+            M::NameSuffix(" expects (AccountId, AssetDefinitionId, quantity)")
+        }
+        Builtin::TransferAsset => M::Static(
+            "transfer_asset expects (AccountId, AccountId, AssetDefinitionId, quantity, DataSpaceId)",
+        ),
+        Builtin::SetAssetTransferAvailability => M::Static(
+            "ledger::asset::set_transfer_availability expects (AccountId, AssetDefinitionId, int, bool, bool, Option<string>)",
+        ),
+        Builtin::SetAssetTransferDailyLimit => M::Static(
+            "ledger::asset::set_transfer_daily_limit expects (AccountId, AssetDefinitionId, Option<quantity>)",
+        ),
+        Builtin::SetAssetHoldingLimit => M::Static(
+            "ledger::asset::set_holding_limit expects (AccountId, AssetDefinitionId, Option<quantity>)",
+        ),
+        Builtin::AccountRecoveryPropose => {
+            M::Static("ledger::account::recovery::propose expects (string, AccountId)")
+        }
+        Builtin::AccountRecoveryApprove
+        | Builtin::AccountRecoveryCancel
+        | Builtin::AccountRecoveryFinalize => M::SourceNameSuffix(" expects (string)"),
+        Builtin::NftMintAsset => M::Static("nft_mint_asset expects (NftId, AccountId)"),
+        Builtin::NftSetMetadata => M::Static("nft_set_metadata expects (NftId, Name, Json)"),
+        Builtin::NftBurnAsset => M::Static("nft_burn_asset expects (NftId)"),
+        Builtin::NftTransferAsset => {
+            M::Static("nft_transfer_asset expects (AccountId, NftId, AccountId)")
+        }
+        Builtin::RegisterDomain | Builtin::UnregisterDomain => M::NameSuffix(" expects (DomainId)"),
+        Builtin::TransferDomain => {
+            M::Static("transfer_domain expects (AccountId, DomainId, AccountId)")
+        }
+        Builtin::RegisterAccount | Builtin::UnregisterAccount => {
+            M::NameSuffix(" expects (AccountId)")
+        }
+        Builtin::RegisterAsset => {
+            M::Static("register_asset expects (AssetDefinitionId, string, int, int)")
+        }
+        Builtin::CreateNewAsset => {
+            M::Static("create_new_asset expects (AssetDefinitionId, string, int, AccountId, int)")
+        }
+        Builtin::UnregisterAsset => M::Static("unregister_asset expects (AssetDefinitionId)"),
+        Builtin::RegisterPeer
+        | Builtin::UnregisterPeer
+        | Builtin::CreateTrigger
+        | Builtin::RegisterTrigger => M::NameSuffix(" expects (Json)"),
+        Builtin::RemoveTrigger
+        | Builtin::UnregisterTrigger
+        | Builtin::EscrowAccept
+        | Builtin::EscrowMarkPaymentSent
+        | Builtin::EscrowRelease
+        | Builtin::EscrowCancel
+        | Builtin::AnonymousEscrowAccept
+        | Builtin::AnonymousEscrowMarkPaymentSent => M::NameSuffix(" expects (Name)"),
+        Builtin::SetTriggerEnabled => M::Static("set_trigger_enabled expects (Name, int)"),
+        Builtin::CreateRole => M::Static("create_role expects (Name, Json)"),
+        Builtin::DeleteRole => M::Static("delete_role expects (Name)"),
+        Builtin::GrantRole | Builtin::RevokeRole => M::NameSuffix(" expects (AccountId, Name)"),
+        Builtin::GrantPermission | Builtin::RevokePermission => {
+            M::NameSuffix(" expects (AccountId, Name|Json)")
+        }
+        Builtin::GrantContractEntrypoint | Builtin::RevokeContractEntrypoint => {
+            M::NameSuffix(" expects (AccountId, string)")
+        }
+        Builtin::AnonymousEscrowOpenOffer
+        | Builtin::AnonymousEscrowRelease
+        | Builtin::AnonymousEscrowCancel
+        | Builtin::AnonymousEscrowResolveDispute => {
+            M::NameSuffix(" expects (bytes) Norito request payload")
+        }
+        Builtin::Alloc => M::Static("alloc expects (int bytes)"),
+        Builtin::ProveExecution => M::Static("prove_execution expects no arguments"),
+        Builtin::GrowHeap => M::Static("grow_heap expects (int bytes)"),
+        Builtin::VerifyProof => {
+            M::Static("verify_proof expects (bytes) pointer to NoritoBytes OpenVerifyEnvelope")
+        }
+        Builtin::CommitOutput => M::Static("commit_output expects no arguments"),
+        Builtin::CreateNftsForAllUsers => {
+            M::Static("create_nfts_for_all_users expects no arguments")
+        }
+        Builtin::SetExecutionDepth => M::Static("set_execution_depth expects one int arg"),
+        Builtin::TransferV1BatchBegin | Builtin::TransferV1BatchEnd => M::NameSuffix(" expects ()"),
+        Builtin::TransferV1BatchApply => {
+            M::Static("transfer_v1_batch_apply expects (bytes) Norito TransferAssetBatch")
+        }
+        Builtin::AxtBegin => M::Static("axt_begin expects (AxtDescriptor)"),
+        Builtin::AxtCommit => M::Static("axt_commit expects no arguments"),
+        Builtin::DeactivateContractInstance
+        | Builtin::RemoveSmartContractBytes
+        | Builtin::RegisterSmartContractCode
+        | Builtin::RegisterSmartContractBytes
+        | Builtin::ActivateContractInstance => {
+            M::NameSuffix(" expects (bytes) pointer to NoritoBytes lifecycle request")
+        }
+        Builtin::SoracloudReadCommittedState
+        | Builtin::SoracloudEmitStateMutation
+        | Builtin::SoracloudEmitMailboxMessage
+        | Builtin::SoracloudAppendJournal
+        | Builtin::SoracloudPublishCheckpoint
+        | Builtin::SoracloudReadSecret
+        | Builtin::SoracloudReadCredential
+        | Builtin::SoracloudEgressFetch
+        | Builtin::SoracloudReadConfig
+        | Builtin::SoracloudReadSecretEnvelope => M::NameSuffix(" expects (SoracloudRequest)"),
+        Builtin::AddSignatory | Builtin::RemoveSignatory => {
+            M::NameSuffix(" expects (AccountId, Json)")
+        }
+        Builtin::Path => M::Static("path expects (Name, int|bytes)"),
+        Builtin::NameDecode => M::Static("name_decode expects (bytes)"),
+        Builtin::TlvEq => M::Static("tlv_eq expects (pointer-ABI, pointer-ABI)"),
+        Builtin::BytesLen => M::Static("bytes::len expects exactly one bytes argument"),
+        Builtin::JsonObject => M::Static("json_object expects no arguments"),
+        Builtin::JsonSetInt => M::Static("json_set_int expects (Json, Name, int)"),
+        Builtin::JsonSetAccountId => {
+            M::Static("json_set_account_id expects (Json, Name, AccountId)")
+        }
+        Builtin::EncodeInt => M::Static("encode_int expects (int)"),
+        Builtin::DecodeInt => M::Static("decode_int expects (bytes)"),
+        Builtin::EncodeJson => M::Static("encode_json expects (Json)"),
+        Builtin::DecodeJson => M::Static("decode_json expects (bytes)"),
+        Builtin::JsonSetIntDirect => M::Static("json_set_int_direct expects (Json, Name, int)"),
+        Builtin::JsonSetAccountIdDirect => {
+            M::Static("json_set_account_id_direct expects (Json, Name, AccountId)")
+        }
+        Builtin::JsonGetIntDirect => M::NameSuffix(" expects (Json, Name)"),
+        Builtin::JsonGetDecimalDirect => M::NameSuffix(" expects (Json, Name)"),
+        Builtin::JsonGetQuantityDirect => M::NameSuffix(" expects (Json, Name)"),
+        Builtin::JsonGetJsonDirect => M::NameSuffix(" expects (Json, Name)"),
+        Builtin::JsonGetNameDirect => M::NameSuffix(" expects (Json, Name)"),
+        Builtin::JsonGetAccountIdDirect => M::NameSuffix(" expects (Json, Name)"),
+        Builtin::JsonGetAssetDefinitionIdDirect => M::NameSuffix(" expects (Json, Name)"),
+        Builtin::JsonGetNftIdDirect => M::NameSuffix(" expects (Json, Name)"),
+        Builtin::JsonGetBlobHexDirect => M::NameSuffix(" expects (Json, Name)"),
+        Builtin::BuildPathKeyNoritoDirect => {
+            M::Static("build_path_key_norito_direct expects (Name, bytes)")
+        }
+        Builtin::SchemaEncode => M::Static("encode_schema expects (Name, Json)"),
+        Builtin::SchemaDecode => M::Static("decode_schema expects (Name, bytes)"),
+        Builtin::SchemaInfo => M::Static("schema_info expects (Name)"),
+        Builtin::SchemaEncodeDirect => M::Static("encode_schema_direct expects (Name, Json)"),
+        Builtin::SchemaDecodeDirect => M::Static("decode_schema_direct expects (Name, bytes)"),
+        Builtin::SchemaInfoDirect => M::Static("schema_info_direct expects (Name)"),
+        Builtin::NumericToInt => M::Static("numeric_to_int expects (quantity|int)"),
+        Builtin::NumericToIntDirect => {
+            M::Static("numeric_to_int_direct expects (int); quantity uses its nominal V1 syscall")
+        }
+        Builtin::WrappingNeg => M::Static("wrapping_neg expects (int)"),
+        Builtin::WrappingAdd | Builtin::WrappingSub | Builtin::WrappingMul => {
+            M::NameSuffix(" expects (int, int)")
+        }
+        Builtin::Isqrt | Builtin::Abs => M::NameSuffix(" expects (int)"),
+        Builtin::Min | Builtin::Max | Builtin::DivCeil | Builtin::Gcd | Builtin::Mean => {
+            M::NameSuffix(" expects (int, int)")
+        }
+        Builtin::Poseidon2 => M::SourceNameSuffix(" expects two int arguments"),
+        Builtin::Valcom => {
+            M::SourceNameSuffix(" expects two typed Secret<int|decimal|quantity> arguments")
+        }
+        Builtin::Poseidon6 => M::SourceNameSuffix(" expects six int args"),
+        Builtin::Pubkgen => M::SourceNameSuffix(" expects one int arg"),
+        Builtin::SetVl => M::Static("setvl expects one int arg"),
+        Builtin::GetInt => M::NameSuffix(" expects (Json, Name)"),
+        Builtin::GetDecimal => M::NameSuffix(" expects (Json, Name)"),
+        Builtin::GetQuantity => M::NameSuffix(" expects (Json, Name)"),
+        Builtin::GetJson => M::NameSuffix(" expects (Json, Name)"),
+        Builtin::GetName => M::NameSuffix(" expects (Json, Name)"),
+        Builtin::GetAccountId => M::NameSuffix(" expects (Json, Name)"),
+        Builtin::GetAssetDefinitionId => M::NameSuffix(" expects (Json, Name)"),
+        Builtin::GetNftId => M::NameSuffix(" expects (Json, Name)"),
+        Builtin::GetBlobHex => M::NameSuffix(" expects (Json, Name)"),
+        Builtin::Authority | Builtin::SysvarAuthority | Builtin::ContractSubject => {
+            M::NameSuffix(" expects no arguments")
+        }
+        Builtin::CurrentTimeMs | Builtin::BlockHeight | Builtin::BlockTimeMs => {
+            M::NameSuffix(" expects no arguments")
+        }
+        Builtin::ChainId | Builtin::ContractAddress | Builtin::Entrypoint => {
+            M::NameSuffix(" expects no arguments")
+        }
+        _ => return None,
+    })
+}
+
+fn fixed_builtin_arg_accepts(builtin: Builtin, index: usize, descriptor: &str, ty: &Type) -> bool {
+    match (builtin, index) {
+        (Builtin::DebugLog, 0) => ty == &Type::Json || is_blob_like(ty),
+        (Builtin::SetAssetTransferAvailability, 2) => ty == &Type::Int,
+        (Builtin::NumericToIntDirect, 0) => resolve_struct_type(ty) == Type::Int,
+        (Builtin::TlvEq, _) => {
+            let ty = resolve_struct_type(ty);
+            is_pointer_type(&ty) || is_blob_like(&ty) || ty == Type::Json
+        }
+        _ => match descriptor {
+            "AccountId" => ty == &Type::AccountId,
+            "AssetDefinitionId" => ty == &Type::AssetDefinitionId,
+            "AxtDescriptor" => ty == &Type::AxtDescriptor,
+            "DataSpaceId" => ty == &Type::DataSpaceId,
+            "DomainId" => ty == &Type::DomainId,
+            "DomainId|Name" => matches!(ty, Type::DomainId | Type::Name),
+            "ErrorEnum::Variant" => ty == &Type::Int,
+            "Json" => ty == &Type::Json,
+            "Name" => ty == &Type::Name,
+            "Name|Json" => matches!(ty, Type::Name | Type::Json),
+            "Name|bytes" => ty == &Type::Name || is_blob_like(ty),
+            "NftId" => ty == &Type::NftId,
+            "Option<quantity>" => resolve_struct_type(ty) == Type::Option(Box::new(Type::Quantity)),
+            "Option<string>" => resolve_struct_type(ty) == Type::Option(Box::new(Type::String)),
+            "Secret<int|decimal|quantity>" => crate::secret::is_secret_numeric(ty),
+            "SoracloudRequest" => resolve_struct_type(ty) == Type::SoracloudRequest,
+            "bool" => ty == &Type::Bool,
+            "bytes" => is_blob_like(ty),
+            "int" => is_int_like(ty),
+            "int|bytes" => is_int_like(ty) || is_blob_like(ty),
+            "pointer-ABI" => {
+                let ty = resolve_struct_type(ty);
+                is_pointer_type(&ty) || is_blob_like(&ty) || ty == Type::Json
+            }
+            "quantity" => ty == &Type::Quantity,
+            "string" => ty == &Type::String,
+            "string|bytes" => ty == &Type::String || is_blob_like(ty),
+            "string|int" => ty == &Type::String || is_int_like(ty),
+            "wide-numeric" => is_wide_numeric_type(ty),
+            _ => unreachable!("fixed builtin has unsupported argument descriptor `{descriptor}`"),
+        },
+    }
+}
+
+fn fixed_builtin_result_type(descriptor: &str) -> Type {
+    let option = |payload| Type::Option(Box::new(payload));
+    match descriptor {
+        "()" => Type::Unit,
+        "AccountId" => Type::AccountId,
+        "Json" => Type::Json,
+        "Name" => Type::Name,
+        "Option<AccountId>" => option(Type::AccountId),
+        "Option<AssetDefinitionId>" => option(Type::AssetDefinitionId),
+        "Option<Json>" => option(Type::Json),
+        "Option<Name>" => option(Type::Name),
+        "Option<NftId>" => option(Type::NftId),
+        "Option<bytes>" => option(Type::Bytes),
+        "Option<decimal>" => option(Type::Decimal),
+        "Option<int>" => option(Type::Int),
+        "Option<quantity>" => option(Type::Quantity),
+        "SoracloudResponse" => Type::SoracloudResponse,
+        "bool" => Type::Bool,
+        "bytes" => Type::Bytes,
+        "int" => Type::Int,
+        "quantity" => Type::Quantity,
+        _ => unreachable!("fixed builtin has unsupported result descriptor `{descriptor}`"),
+    }
+}
+
+fn analyze_fixed_builtin_call(
+    builtin: Builtin,
+    args: Vec<TypedExpr>,
+) -> Result<TypedExpr, SemanticError> {
+    let message = fixed_builtin_message(builtin).expect("remaining builtin has a fixed signature");
+    let signature = builtin.signature();
+    if args.len() != signature.parameters.len()
+        || args
+            .iter()
+            .enumerate()
+            .zip(signature.parameters.iter().copied())
+            .any(|((index, argument), descriptor)| {
+                !fixed_builtin_arg_accepts(builtin, index, descriptor, &argument.ty)
+            })
+    {
+        return Err(sem_err("K2003", message.render(builtin)));
+    }
+    Ok(typed_call(
+        builtin.name(),
+        args,
+        fixed_builtin_result_type(signature.return_type),
+    ))
+}
+
+fn analyze_map_get_or(
+    context: &SemanticContext,
+    builtin: Builtin,
+    mut args: Vec<TypedExpr>,
+) -> Result<TypedExpr, SemanticError> {
+    let name = builtin.name();
+    let original_len = args.len();
+    if original_len != 2 && original_len != 3 {
+        return Err(sem_err(
+            "K2003",
+            format!("{name} expects (StateMap<K,V>, K[, V])"),
+        ));
+    }
+    let (key, value) = match resolve_struct_type(&args[0].ty) {
+        Type::StateMap(key, value) => (*key, *value),
+        other => {
+            return Err(sem_err(
+                "K2003",
+                format!(
+                    "{name} expects StateMap<K,V> as first arg, got {}",
+                    type_name(&other)
+                ),
+            ));
+        }
+    };
+    let key = resolve_struct_type(&key);
+    let value = resolve_struct_type(&value);
+    ensure_assignable_and_coerce(&key, &mut args[1])?;
+    ensure_in_memory_map_word_types(context, &args[0])?;
+    if original_len == 3 {
+        ensure_assignable_and_coerce(&value, &mut args[2])?;
+    } else {
+        match resolve_struct_type(&value) {
+            Type::Int => args.push(typed_expr(ExprKind::IntLiteral(BigInt::zero()), Type::Int)),
+            other if is_pointer_type(&other) => {
+                return Err(sem_err(
+                    "K2003",
+                    format!(
+                        "{name} requires an explicit default for pointer-valued maps (value type {})",
+                        type_name(&other)
+                    ),
+                ));
+            }
+            other => {
+                return Err(sem_err(
+                    "K2003",
+                    format!(
+                        "{name} auto-default is only available for StateMap<*,int>; provide an explicit default for value type {}",
+                        type_name(&other)
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(typed_call(name, args, value))
 }
 
 fn analyze_surface_builtin_call(
@@ -7507,10 +7905,10 @@ fn analyze_surface_builtin_call(
                 });
             }
             let ExprKind::String(entrypoint) = arg_typed[1].kind() else {
-                return Err(SemanticError {
-                    code: "E_CONTRACT_ENTRYPOINT_LITERAL",
-                    message: "contract::invoke requires a literal `entrypoint` selector".into(),
-                });
+                return Err(sem_err(
+                    "E_CONTRACT_ENTRYPOINT_LITERAL",
+                    "contract::invoke requires a literal `entrypoint` selector".into(),
+                ));
             };
             if !ivm_abi::entrypoint::is_canonical_kotodama_identifier(entrypoint) {
                 return Err(SemanticError {
@@ -7527,36 +7925,24 @@ fn analyze_surface_builtin_call(
                             .into(),
                 });
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_owned(),
-                    args: arg_typed,
-                },
-                ty: Type::Quantity,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Quantity))
         }
         Builtin::PointerConstructor(constructor) => {
             let name = constructor.name();
             if arg_typed.len() != 1 {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{name} expects one argument"),
-                });
+                return Err(sem_err("K2003", format!("{name} expects one argument")));
             }
             let arg_ty = resolve_struct_type(&arg_typed[0].ty);
             let ty = pointer_constructor_type(constructor);
             if arg_ty != Type::String {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{name} expects string"),
-                });
+                return Err(sem_err("K2003", format!("{name} expects string")));
             }
             if constructor == PointerConstructor::Json {
                 let ExprKind::String(raw) = arg_typed[0].kind() else {
-                    return Err(SemanticError {
-                        code: "E_JSON_LITERAL_REQUIRED",
-                        message: JSON_LITERAL_REQUIRED_MESSAGE.into(),
-                    });
+                    return Err(sem_err(
+                        "E_JSON_LITERAL_REQUIRED",
+                        JSON_LITERAL_REQUIRED_MESSAGE.into(),
+                    ));
                 };
                 parse_json_literal(raw)?;
             }
@@ -7570,10 +7956,10 @@ fn analyze_surface_builtin_call(
         }
         Builtin::GetOrDefault => {
             if arg_typed.len() != 3 {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "get_or_default expects (StateMap<K,V>, K, V)".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "get_or_default expects (StateMap<K,V>, K, V)".into(),
+                ));
             }
             let (key_ty, value_ty) = match &arg_typed[0].ty {
                 Type::StateMap(k, v) => (k.as_ref().clone(), v.as_ref().clone()),
@@ -7594,32 +7980,24 @@ fn analyze_surface_builtin_call(
                 Type::StateMap(_, v) => *v,
                 _ => Type::Int,
             };
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: resolve_struct_type(&value_ty),
-            })
+            Ok(typed_call(
+                builtin.name(),
+                arg_typed,
+                resolve_struct_type(&value_ty),
+            ))
         }
         Builtin::Contains => {
             if arg_typed.len() != 2 {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "contains expects (StateMap<K,V>, K)".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "contains expects (StateMap<K,V>, K)".into(),
+                ));
             }
             match &arg_typed[0].ty {
                 Type::StateMap(k, _v) => {
                     ensure_assignable_and_coerce(&k.clone(), &mut arg_typed[1])?;
                     ensure_in_memory_map_word_types(context, &arg_typed[0])?;
-                    Ok(TypedExpr {
-                        expr: ExprKind::Call {
-                            name: builtin.name().to_string(),
-                            args: arg_typed,
-                        },
-                        ty: Type::Bool,
-                    })
+                    Ok(typed_call(builtin.name(), arg_typed, Type::Bool))
                 }
                 other => Err(SemanticError {
                     code: "K2003",
@@ -7630,71 +8008,7 @@ fn analyze_surface_builtin_call(
                 }),
             }
         }
-        Builtin::GetOr => {
-            let original_len = arg_typed.len();
-            if original_len != 2 && original_len != 3 {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "get_or expects (StateMap<K,V>, K[, V])".into(),
-                });
-            }
-            let mut call_args = arg_typed;
-            let map_ty = resolve_struct_type(&call_args[0].ty);
-            let (map_key_ty, map_value_ty) = match map_ty {
-                Type::StateMap(k, v) => (*k, *v),
-                other => {
-                    return Err(SemanticError {
-                        code: "K2003",
-                        message: format!(
-                            "get_or expects StateMap<K,V> as first arg, got {}",
-                            type_name(&other)
-                        ),
-                    });
-                }
-            };
-            let resolved_key_ty = resolve_struct_type(&map_key_ty);
-            let resolved_value_ty = resolve_struct_type(&map_value_ty);
-            ensure_assignable_and_coerce(&resolved_key_ty, &mut call_args[1])?;
-            ensure_in_memory_map_word_types(context, &call_args[0])?;
-
-            if original_len == 2 {
-                match resolve_struct_type(&resolved_value_ty) {
-                    Type::Int => {
-                        call_args.push(TypedExpr {
-                            expr: ExprKind::IntLiteral(BigInt::zero()),
-                            ty: Type::Int,
-                        });
-                    }
-                    other => {
-                        if is_pointer_type(&other) {
-                            return Err(SemanticError {
-                                code: "K2003",
-                                message: format!(
-                                    "get_or requires an explicit default for pointer-valued maps (value type {})",
-                                    type_name(&other)
-                                ),
-                            });
-                        }
-                        return Err(SemanticError {
-                            code: "K2003",
-                            message: format!(
-                                "get_or auto-default is only available for StateMap<*,int>; provide an explicit default for value type {}",
-                                type_name(&other)
-                            ),
-                        });
-                    }
-                }
-            } else {
-                ensure_assignable_and_coerce(&resolved_value_ty, &mut call_args[2])?;
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: call_args,
-                },
-                ty: resolved_value_ty,
-            })
-        }
+        Builtin::GetOr => analyze_map_get_or(context, builtin, arg_typed),
         Builtin::Ensure => {
             let in_view = context
                 .current_function_modifiers
@@ -7702,81 +8016,16 @@ fn analyze_surface_builtin_call(
                 .as_ref()
                 .is_some_and(|modifiers| modifiers.kind == FunctionKind::View);
             if in_view {
-                return Err(SemanticError {
-                    code: "K2004",
-                    message: "`view fn` functions cannot use mutating map helper `ensure`; use `get_or` instead".into(),
-                });
+                return Err(sem_err("K2004", "`view fn` functions cannot use mutating map helper `ensure`; use `get_or` instead".into()));
             }
-            let original_len = arg_typed.len();
-            if original_len != 2 && original_len != 3 {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "ensure expects (StateMap<K,V>, K[, V])".into(),
-                });
-            }
-            let mut call_args = arg_typed;
-            let map_ty = resolve_struct_type(&call_args[0].ty);
-            let (map_key_ty, map_value_ty) = match map_ty {
-                Type::StateMap(k, v) => (*k, *v),
-                other => {
-                    return Err(SemanticError {
-                        code: "K2003",
-                        message: format!(
-                            "ensure expects StateMap<K,V> as first arg, got {}",
-                            type_name(&other)
-                        ),
-                    });
-                }
-            };
-            let resolved_key_ty = resolve_struct_type(&map_key_ty);
-            let resolved_value_ty = resolve_struct_type(&map_value_ty);
-            ensure_assignable_and_coerce(&resolved_key_ty, &mut call_args[1])?;
-            ensure_in_memory_map_word_types(context, &call_args[0])?;
-
-            if original_len == 2 {
-                match resolve_struct_type(&resolved_value_ty) {
-                    Type::Int => {
-                        call_args.push(TypedExpr {
-                            expr: ExprKind::IntLiteral(BigInt::zero()),
-                            ty: Type::Int,
-                        });
-                    }
-                    other => {
-                        if is_pointer_type(&other) {
-                            return Err(SemanticError {
-                                code: "K2003",
-                                message: format!(
-                                    "ensure requires an explicit default for pointer-valued maps (value type {})",
-                                    type_name(&other)
-                                ),
-                            });
-                        }
-                        return Err(SemanticError {
-                            code: "K2003",
-                            message: format!(
-                                "ensure auto-default is only available for StateMap<*,int>; provide an explicit default for value type {}",
-                                type_name(&other)
-                            ),
-                        });
-                    }
-                }
-            } else {
-                ensure_assignable_and_coerce(&resolved_value_ty, &mut call_args[2])?;
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: call_args,
-                },
-                ty: resolved_value_ty,
-            })
+            analyze_map_get_or(context, builtin, arg_typed)
         }
         Builtin::StateMapRemove => {
             if arg_typed.len() != 2 {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "StateMap.remove expects exactly one key argument".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "StateMap.remove expects exactly one key argument".into(),
+                ));
             }
             if !typed_map_expr_is_state(context, &arg_typed[0]) {
                 return Err(SemanticError {
@@ -7786,28 +8035,22 @@ fn analyze_surface_builtin_call(
                 });
             }
             let Type::StateMap(key, value) = resolve_struct_type(&arg_typed[0].ty) else {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "StateMap.remove receiver must be StateMap<K, V>".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "StateMap.remove receiver must be StateMap<K, V>".into(),
+                ));
             };
             debug_assert!(is_supported_durable_value_type(&value));
             ensure_assignable_and_coerce(&key, &mut arg_typed[1])?;
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Option(value),
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Option(value)))
         }
         Builtin::KeysTake2 | Builtin::ValuesTake2 => {
             let name = builtin.name();
             if arg_typed.len() != 3 {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{name} expects (StateMap<int,int>, int start, int which)"),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    format!("{name} expects (StateMap<int,int>, int start, int which)"),
+                ));
             }
             match &arg_typed[0].ty {
                 Type::StateMap(k, v)
@@ -7826,25 +8069,19 @@ fn analyze_surface_builtin_call(
             if !matches!(resolve_struct_type(&arg_typed[1].ty), Type::Int)
                 || !matches!(resolve_struct_type(&arg_typed[2].ty), Type::Int)
             {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{name} expects (StateMap<int,int>, int, int)"),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    format!("{name} expects (StateMap<int,int>, int, int)"),
+                ));
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: name.to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Int,
-            })
+            Ok(typed_call(name, arg_typed, Type::Int))
         }
         Builtin::KeysValuesTake2 => {
             if arg_typed.len() != 3 {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "keys_values_take2 expects (StateMap<int,int>, int, int)".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "keys_values_take2 expects (StateMap<int,int>, int, int)".into(),
+                ));
             }
             match &arg_typed[0].ty {
                 Type::StateMap(k, v)
@@ -7863,129 +8100,16 @@ fn analyze_surface_builtin_call(
             if !matches!(resolve_struct_type(&arg_typed[1].ty), Type::Int)
                 || !matches!(resolve_struct_type(&arg_typed[2].ty), Type::Int)
             {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "keys_values_take2 expects (StateMap<int,int>, int, int)".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "keys_values_take2 expects (StateMap<int,int>, int, int)".into(),
+                ));
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Tuple(vec![Type::Int, Type::Int]),
-            })
-        }
-        Builtin::StateGet => {
-            if arg_typed.len() != 1 || !is_blob_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "state_get expects (bytes StatePath)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bytes,
-            })
-        }
-        Builtin::StateSet => {
-            if arg_typed.len() != 2
-                || !(is_blob_like(&arg_typed[0].ty) && is_blob_like(&arg_typed[1].ty))
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "state_set expects (bytes StatePath, bytes value)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::StateDel => {
-            if arg_typed.len() != 1 || !is_blob_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "state_del expects (bytes StatePath)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::StateKeys => {
-            if arg_typed.len() != 3
-                || !is_blob_like(&arg_typed[0].ty)
-                || !is_int_like(&arg_typed[1].ty)
-                || !is_int_like(&arg_typed[2].ty)
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "state_keys expects (bytes StatePath, int offset, int limit)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bytes,
-            })
-        }
-        Builtin::StateHas => {
-            if arg_typed.len() != 1 || !is_blob_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "state_has expects (bytes StatePath)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bool,
-            })
-        }
-        Builtin::StateLen => {
-            if arg_typed.len() != 1 || !is_blob_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "state_len expects (bytes StatePath)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Int,
-            })
-        }
-        Builtin::StateCount => {
-            if arg_typed.len() != 1 || !is_blob_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "state_count expects (bytes StatePath)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Int,
-            })
+            Ok(typed_call(
+                builtin.name(),
+                arg_typed,
+                Type::Tuple(vec![Type::Int, Type::Int]),
+            ))
         }
         Builtin::QueryGetAccount
         | Builtin::QueryGetAsset
@@ -8036,93 +8160,26 @@ fn analyze_surface_builtin_call(
                 });
             }
             if literal_int(&arg_typed[0]).is_some_and(|offset| offset.try_to_u64().is_none()) {
-                return Err(SemanticError {
-                    code: "E_QUERY_OFFSET",
-                    message: "query page offset must be non-negative and fit u64".into(),
-                });
+                return Err(sem_err(
+                    "E_QUERY_OFFSET",
+                    "query page offset must be non-negative and fit u64".into(),
+                ));
             }
             if literal_int(&arg_typed[1]).is_some_and(|limit| {
                 limit
                     .try_to_u64()
                     .is_none_or(|limit| !(1..=64).contains(&limit))
             }) {
-                return Err(SemanticError {
-                    code: "E_QUERY_LIMIT",
-                    message: "query page limit must be in 1..=64".into(),
-                });
+                return Err(sem_err(
+                    "E_QUERY_LIMIT",
+                    "query page limit must be in 1..=64".into(),
+                ));
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: core_query_page_type(builtin),
-            })
-        }
-        Builtin::QueryExecuteNorito
-        | Builtin::QueryGetParameter
-        | Builtin::QueryGetContractManifest
-        | Builtin::QueryGetContractInstance
-        | Builtin::ZkRootsGet
-        | Builtin::ZkVoteGetTally
-        | Builtin::VrfEpochSeed => {
-            if arg_typed.len() != 1 || !query_helper_accepts_arg(builtin, &arg_typed[0].ty) {
-                let expected = match builtin {
-                    Builtin::QueryExecuteNorito => {
-                        "query_execute_norito expects (bytes) pointer to NoritoBytes QueryRequest"
-                    }
-                    Builtin::QueryGetParameter => "query_get_parameter expects (Name|bytes)",
-                    Builtin::QueryGetContractManifest => {
-                        "query_get_contract_manifest expects (bytes) Norito Hash"
-                    }
-                    Builtin::QueryGetContractInstance => {
-                        "query_get_contract_instance expects (Name|bytes)"
-                    }
-                    Builtin::ZkRootsGet => {
-                        "zk_roots_get expects (bytes) pointer to NoritoBytes RootsGetRequest"
-                    }
-                    Builtin::ZkVoteGetTally => {
-                        "zk_vote_get_tally expects (bytes) pointer to NoritoBytes VoteGetTallyRequest"
-                    }
-                    Builtin::VrfEpochSeed => {
-                        "vrf_epoch_seed expects (bytes) pointer to NoritoBytes VrfEpochSeedRequest"
-                    }
-                    _ => unreachable!(),
-                };
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: expected.into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bytes,
-            })
-        }
-        Builtin::BuildSubmitBallotInline => {
-            if arg_typed.len() != 6
-                || !(arg_typed[0].ty == Type::String
-                    && is_blob_like(&arg_typed[1].ty)
-                    && is_blob_like(&arg_typed[2].ty)
-                    && arg_typed[3].ty == Type::String
-                    && is_blob_like(&arg_typed[4].ty)
-                    && is_blob_like(&arg_typed[5].ty))
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "build_submit_ballot_inline expects (string election_id, bytes ciphertext, bytes nullifier32, string backend, bytes proof, bytes vk)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bytes,
-            })
+            Ok(typed_call(
+                builtin.name(),
+                arg_typed,
+                core_query_page_type(builtin),
+            ))
         }
         Builtin::BuildUnshieldInline => {
             let valid_without_outputs = arg_typed.len() == 7
@@ -8143,10 +8200,7 @@ fn analyze_surface_builtin_call(
                 && is_blob_like(&arg_typed[6].ty)
                 && is_blob_like(&arg_typed[7].ty);
             if !(valid_without_outputs || valid_with_outputs) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "build_unshield_inline expects (AssetDefinitionId, AccountId, quantity amount, bytes inputs32, [bytes outputs32,] string backend, bytes proof, bytes vk)".into(),
-                });
+                return Err(sem_err("K2003", "build_unshield_inline expects (AssetDefinitionId, AccountId, quantity amount, bytes inputs32, [bytes outputs32,] string backend, bytes proof, bytes vk)".into()));
             }
             if let ExprKind::DecimalLiteral { value: amount, .. } = arg_typed[2].kind() {
                 if amount.scale() != 0 {
@@ -8166,166 +8220,11 @@ fn analyze_surface_builtin_call(
                     });
                 }
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bytes,
-            })
-        }
-        Builtin::RecordSccpMessage
-        | Builtin::ScExecuteSubmitBallot
-        | Builtin::ScExecuteUnshield => {
-            let name = builtin.name();
-            if arg_typed.len() != 1 || !is_blob_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!(
-                        "{name} expects (bytes) where the argument is a pointer to NoritoBytes TLV in INPUT"
-                    ),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: name.to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::ExecuteQuery => {
-            let name = builtin.name();
-            if arg_typed.len() != 1 || !is_blob_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!(
-                        "{name} expects (bytes) where the argument is a pointer to NoritoBytes TLV in INPUT"
-                    ),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: name.to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bytes,
-            })
-        }
-        Builtin::ResolveAccountAlias => {
-            if arg_typed.len() != 1
-                || !(arg_typed[0].ty == Type::String || is_blob_like(&arg_typed[0].ty))
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "resolve_account_alias expects (string|bytes)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::AccountId,
-            })
-        }
-        Builtin::SubscriptionBill | Builtin::SubscriptionRecordUsage => {
-            let name = builtin.name();
-            if !arg_typed.is_empty() {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{name} expects no arguments"),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: name.to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::ZkVerifyTransfer
-        | Builtin::ZkVerifyUnshield
-        | Builtin::ZkVerifyBatch
-        | Builtin::ZkVoteVerifyBallot
-        | Builtin::ZkVoteVerifyTally => {
-            let name = builtin.name();
-            if arg_typed.len() != 1 || !is_blob_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!(
-                        "{name} expects (bytes) where the argument is a pointer to NoritoBytes TLV in INPUT"
-                    ),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: name.to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::VrfVerify => {
-            if arg_typed.len() != 1 || !is_blob_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "vrf_verify expects one bytes-encoded VrfVerifyRequest".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bytes,
-            })
-        }
-        Builtin::VrfVerifyBatch => {
-            if arg_typed.len() != 1 || !is_blob_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "vrf_verify_batch expects (bytes)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bytes,
-            })
-        }
-        Builtin::Sm3Hash
-        | Builtin::Sha256Hash
-        | Builtin::Sha3Hash
-        | Builtin::Blake2b256Hash
-        | Builtin::Keccak256Hash
-        | Builtin::IrohaHash => {
-            if arg_typed.len() != 1 || !is_blob_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!(
-                        "{} expects (bytes) argument pointing to INPUT TLV",
-                        builtin.name()
-                    ),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bytes,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Bytes))
         }
         Builtin::Sm2Verify => {
             if arg_typed.len() != 3 && arg_typed.len() != 4 {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "sm2_verify expects (bytes, bytes, bytes) or (bytes, bytes, bytes, bytes) where arguments reference INPUT TLVs".into(),
-                });
+                return Err(sem_err("K2003", "sm2_verify expects (bytes, bytes, bytes) or (bytes, bytes, bytes, bytes) where arguments reference INPUT TLVs".into()));
             }
             if arg_typed[..3].iter().any(|t| !is_blob_like(&t.ty)) {
                 return Err(SemanticError {
@@ -8336,25 +8235,19 @@ fn analyze_surface_builtin_call(
                 });
             }
             if arg_typed.len() == 4 && !is_blob_like(&arg_typed[3].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "sm2_verify optional distid must be provided as bytes pointer".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "sm2_verify optional distid must be provided as bytes pointer".into(),
+                ));
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bool,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Bool))
         }
         Builtin::VerifySignature => {
             if arg_typed.len() != 4 {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "verify_signature expects (bytes, bytes, bytes, int) arguments".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "verify_signature expects (bytes, bytes, bytes, int) arguments".into(),
+                ));
             }
             if arg_typed[..3].iter().any(|t| !is_blob_like(&t.ty)) {
                 return Err(SemanticError {
@@ -8364,33 +8257,12 @@ fn analyze_surface_builtin_call(
                 });
             }
             if !is_int_like(&arg_typed[3].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "verify_signature expects scheme code as int".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "verify_signature expects scheme code as int".into(),
+                ));
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bool,
-            })
-        }
-        Builtin::Sm4GcmSeal | Builtin::Sm4GcmOpen => {
-            if arg_typed.len() != 4 || arg_typed.iter().any(|t| !is_blob_like(&t.ty)) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects (bytes, bytes, bytes, bytes)", builtin.name()),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bytes,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Bool))
         }
         Builtin::Sm4CcmSeal | Builtin::Sm4CcmOpen => {
             if arg_typed.len() != 4 && arg_typed.len() != 5 {
@@ -8417,83 +8289,12 @@ fn analyze_surface_builtin_call(
                 });
             }
             if arg_typed.len() == 5 && !is_int_like(&arg_typed[4].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} optional tag length must be int", builtin.name()),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    format!("{} optional tag length must be int", builtin.name()),
+                ));
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bytes,
-            })
-        }
-        Builtin::GetAccountBalance => {
-            if arg_typed.len() != 2
-                || !(arg_typed[0].ty == Type::AccountId
-                    && arg_typed[1].ty == Type::AssetDefinitionId)
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "get_account_balance expects (AccountId, AssetDefinitionId)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Quantity,
-            })
-        }
-        Builtin::GetPublicInput => {
-            if arg_typed.len() != 1 || arg_typed[0].ty != Type::Name {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "get_public_input expects (Name)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bytes,
-            })
-        }
-        Builtin::DebugPrint => {
-            if arg_typed.len() != 1 || !is_int_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "debug_print expects (int value)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::DebugLog => {
-            if arg_typed.len() != 1
-                || !(arg_typed[0].ty == Type::Json || is_blob_like(&arg_typed[0].ty))
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "debug_log expects (Json|bytes payload)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Bytes))
         }
         Builtin::Assert => {
             let ok = match arg_typed.len() {
@@ -8505,564 +8306,12 @@ fn analyze_surface_builtin_call(
                 _ => false,
             };
             if !ok {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "assert expects (bool) or (bool, string|int)".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "assert expects (bool) or (bool, string|int)".into(),
+                ));
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::Require => {
-            if arg_typed.len() != 2 || arg_typed[0].ty != Type::Bool || arg_typed[1].ty != Type::Int
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "require expects (bool, ErrorEnum::Variant)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::Info => {
-            if arg_typed.len() != 1
-                || !(arg_typed[0].ty == Type::String || is_int_like(&arg_typed[0].ty))
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "info expects (string|int)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::AssertEq => {
-            if arg_typed.len() != 2 || !arg_typed.iter().all(|t| is_int_like(&t.ty)) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "assert_eq expects two int args".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::SetAccountDetail => {
-            if arg_typed.len() != 3
-                || !(arg_typed[0].ty == Type::AccountId
-                    && arg_typed[1].ty == Type::Name
-                    && arg_typed[2].ty == Type::Json)
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "set_account_detail expects (AccountId, Name, Json)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::MintAsset | Builtin::BurnAsset => {
-            if arg_typed.len() != 3
-                || !(arg_typed[0].ty == Type::AccountId
-                    && arg_typed[1].ty == Type::AssetDefinitionId
-                    && arg_typed[2].ty == Type::Quantity)
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!(
-                        "{} expects (AccountId, AssetDefinitionId, quantity)",
-                        builtin.name()
-                    ),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::TransferAsset => {
-            if arg_typed.len() != 5
-                || !(arg_typed[0].ty == Type::AccountId
-                    && arg_typed[1].ty == Type::AccountId
-                    && arg_typed[2].ty == Type::AssetDefinitionId
-                    && arg_typed[3].ty == Type::Quantity
-                    && arg_typed[4].ty == Type::DataSpaceId)
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message:
-                        "transfer_asset expects (AccountId, AccountId, AssetDefinitionId, quantity, DataSpaceId)"
-                            .into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::SetAssetTransferAvailability => {
-            if arg_typed.len() != 6
-                || !(arg_typed[0].ty == Type::AccountId
-                    && arg_typed[1].ty == Type::AssetDefinitionId
-                    && arg_typed[2].ty == Type::Int
-                    && arg_typed[3].ty == Type::Bool
-                    && arg_typed[4].ty == Type::Bool
-                    && resolve_struct_type(&arg_typed[5].ty)
-                        == Type::Option(Box::new(Type::String)))
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message:
-                        "ledger::asset::set_transfer_availability expects (AccountId, AssetDefinitionId, int, bool, bool, Option<string>)"
-                            .into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::SetAssetTransferDailyLimit => {
-            if arg_typed.len() != 3
-                || !(arg_typed[0].ty == Type::AccountId
-                    && arg_typed[1].ty == Type::AssetDefinitionId
-                    && resolve_struct_type(&arg_typed[2].ty)
-                        == Type::Option(Box::new(Type::Quantity)))
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message:
-                        "ledger::asset::set_transfer_daily_limit expects (AccountId, AssetDefinitionId, Option<quantity>)"
-                            .into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::SetAssetHoldingLimit => {
-            if arg_typed.len() != 3
-                || !(arg_typed[0].ty == Type::AccountId
-                    && arg_typed[1].ty == Type::AssetDefinitionId
-                    && resolve_struct_type(&arg_typed[2].ty)
-                        == Type::Option(Box::new(Type::Quantity)))
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message:
-                        "ledger::asset::set_holding_limit expects (AccountId, AssetDefinitionId, Option<quantity>)"
-                            .into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::AccountRecoveryPropose => {
-            if arg_typed.len() != 2
-                || !(arg_typed[0].ty == Type::String && arg_typed[1].ty == Type::AccountId)
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "ledger::account::recovery::propose expects (string, AccountId)"
-                        .into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::AccountRecoveryApprove
-        | Builtin::AccountRecoveryCancel
-        | Builtin::AccountRecoveryFinalize => {
-            if arg_typed.len() != 1 || arg_typed[0].ty != Type::String {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects (string)", builtin.source_name()),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::NftMintAsset => {
-            if arg_typed.len() != 2
-                || !(arg_typed[0].ty == Type::NftId && arg_typed[1].ty == Type::AccountId)
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "nft_mint_asset expects (NftId, AccountId)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::NftSetMetadata => {
-            if arg_typed.len() != 3
-                || !(arg_typed[0].ty == Type::NftId
-                    && arg_typed[1].ty == Type::Name
-                    && arg_typed[2].ty == Type::Json)
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "nft_set_metadata expects (NftId, Name, Json)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::NftBurnAsset => {
-            if arg_typed.len() != 1 || arg_typed[0].ty != Type::NftId {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "nft_burn_asset expects (NftId)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::NftTransferAsset => {
-            if arg_typed.len() != 3
-                || !(arg_typed[0].ty == Type::AccountId
-                    && arg_typed[1].ty == Type::NftId
-                    && arg_typed[2].ty == Type::AccountId)
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "nft_transfer_asset expects (AccountId, NftId, AccountId)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::RegisterDomain | Builtin::UnregisterDomain => {
-            if arg_typed.len() != 1 || arg_typed[0].ty != Type::DomainId {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects (DomainId)", builtin.name()),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::TransferDomain => {
-            if arg_typed.len() != 3
-                || arg_typed[0].ty != Type::AccountId
-                || !matches!(arg_typed[1].ty, Type::DomainId | Type::Name)
-                || arg_typed[2].ty != Type::AccountId
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "transfer_domain expects (AccountId, DomainId, AccountId)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::RegisterAccount | Builtin::UnregisterAccount => {
-            if arg_typed.len() != 1 || arg_typed[0].ty != Type::AccountId {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects (AccountId)", builtin.name()),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::RegisterAsset => {
-            if arg_typed.len() != 4
-                || arg_typed[0].ty != Type::AssetDefinitionId
-                || arg_typed[1].ty != Type::String
-                || !is_int_like(&arg_typed[2].ty)
-                || !is_int_like(&arg_typed[3].ty)
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "register_asset expects (AssetDefinitionId, string, int, int)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::CreateNewAsset => {
-            if arg_typed.len() != 5
-                || arg_typed[0].ty != Type::AssetDefinitionId
-                || arg_typed[1].ty != Type::String
-                || !is_int_like(&arg_typed[2].ty)
-                || arg_typed[3].ty != Type::AccountId
-                || !is_int_like(&arg_typed[4].ty)
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message:
-                        "create_new_asset expects (AssetDefinitionId, string, int, AccountId, int)"
-                            .into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::UnregisterAsset => {
-            if arg_typed.len() != 1 || arg_typed[0].ty != Type::AssetDefinitionId {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "unregister_asset expects (AssetDefinitionId)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::RegisterPeer | Builtin::UnregisterPeer => {
-            let name = builtin.name();
-            if arg_typed.len() != 1 || arg_typed[0].ty != Type::Json {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{name} expects (Json)"),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: name.to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::CreateTrigger | Builtin::RegisterTrigger => {
-            let name = builtin.name();
-            if arg_typed.len() != 1 || arg_typed[0].ty != Type::Json {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{name} expects (Json)"),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: name.to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::RemoveTrigger | Builtin::UnregisterTrigger => {
-            let name = builtin.name();
-            if arg_typed.len() != 1 || arg_typed[0].ty != Type::Name {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{name} expects (Name)"),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: name.to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::SetTriggerEnabled => {
-            if arg_typed.len() != 2
-                || arg_typed[0].ty != Type::Name
-                || !is_int_like(&arg_typed[1].ty)
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "set_trigger_enabled expects (Name, int)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::CreateRole => {
-            if arg_typed.len() != 2
-                || arg_typed[0].ty != Type::Name
-                || arg_typed[1].ty != Type::Json
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "create_role expects (Name, Json)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::DeleteRole => {
-            if arg_typed.len() != 1 || arg_typed[0].ty != Type::Name {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "delete_role expects (Name)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::GrantRole | Builtin::RevokeRole => {
-            if arg_typed.len() != 2
-                || arg_typed[0].ty != Type::AccountId
-                || arg_typed[1].ty != Type::Name
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects (AccountId, Name)", builtin.name()),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::GrantPermission | Builtin::RevokePermission => {
-            if arg_typed.len() != 2
-                || arg_typed[0].ty != Type::AccountId
-                || !(arg_typed[1].ty == Type::Name || arg_typed[1].ty == Type::Json)
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects (AccountId, Name|Json)", builtin.name()),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::GrantContractEntrypoint | Builtin::RevokeContractEntrypoint => {
-            if arg_typed.len() != 2
-                || arg_typed[0].ty != Type::AccountId
-                || arg_typed[1].ty != Type::String
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects (AccountId, string)", builtin.name()),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Unit))
         }
         Builtin::EscrowOpenOffer => {
             if !(arg_typed.len() == 3 || arg_typed.len() == 4)
@@ -9078,50 +8327,19 @@ fn analyze_surface_builtin_call(
                             .into(),
                 });
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::EscrowAccept
-        | Builtin::EscrowMarkPaymentSent
-        | Builtin::EscrowRelease
-        | Builtin::EscrowCancel => {
-            let name = builtin.name();
-            if arg_typed.len() != 1 || arg_typed[0].ty != Type::Name {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{name} expects (Name)"),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: name.to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Unit))
         }
         Builtin::EscrowOpenDispute => {
             if !(arg_typed.len() == 1 || arg_typed.len() == 2)
                 || arg_typed[0].ty != Type::Name
                 || (arg_typed.len() == 2 && !is_blob_like(&arg_typed[1].ty))
             {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "escrow_open_dispute expects (Name[, bytes evidence_hashes])".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "escrow_open_dispute expects (Name[, bytes evidence_hashes])".into(),
+                ));
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Unit))
         }
         Builtin::EscrowResolveDispute => {
             if !(arg_typed.len() == 3 || arg_typed.len() == 4)
@@ -9136,48 +8354,7 @@ fn analyze_surface_builtin_call(
                         .into(),
                 });
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::AnonymousEscrowOpenOffer
-        | Builtin::AnonymousEscrowRelease
-        | Builtin::AnonymousEscrowCancel
-        | Builtin::AnonymousEscrowResolveDispute => {
-            let name = builtin.name();
-            if arg_typed.len() != 1 || !is_blob_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{name} expects (bytes) Norito request payload"),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: name.to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::AnonymousEscrowAccept | Builtin::AnonymousEscrowMarkPaymentSent => {
-            let name = builtin.name();
-            if arg_typed.len() != 1 || arg_typed[0].ty != Type::Name {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{name} expects (Name)"),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: name.to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Unit))
         }
         Builtin::AnonymousEscrowOpenDispute => {
             if !(arg_typed.len() == 1 || arg_typed.len() == 2)
@@ -9191,75 +8368,7 @@ fn analyze_surface_builtin_call(
                             .into(),
                 });
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::Alloc => {
-            if arg_typed.len() != 1 || !is_int_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "alloc expects (int bytes)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Int,
-            })
-        }
-        Builtin::ProveExecution => {
-            if !arg_typed.is_empty() {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "prove_execution expects no arguments".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bytes,
-            })
-        }
-        Builtin::GrowHeap => {
-            if arg_typed.len() != 1 || !is_int_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "grow_heap expects (int bytes)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Int,
-            })
-        }
-        Builtin::VerifyProof => {
-            if arg_typed.len() != 1 || !is_blob_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message:
-                        "verify_proof expects (bytes) pointer to NoritoBytes OpenVerifyEnvelope"
-                            .into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bool,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Unit))
         }
         Builtin::GetMerklePath => {
             let valid_arity = (2..=3).contains(&arg_typed.len());
@@ -9271,13 +8380,7 @@ fn analyze_surface_builtin_call(
                             .into(),
                 });
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Int,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Int))
         }
         Builtin::GetMerkleCompact | Builtin::GetRegisterMerkleCompact => {
             let valid_arity = (2..=4).contains(&arg_typed.len());
@@ -9290,20 +8393,14 @@ fn analyze_surface_builtin_call(
                     ),
                 });
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Int,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Int))
         }
         Builtin::GetPrivateInput => {
             if arg_typed.len() != 1 || !is_int_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects (int index)", builtin.source_name()),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    format!("{} expects (int index)", builtin.source_name()),
+                ));
             }
             if !context.zk_enabled {
                 return Err(SemanticError {
@@ -9341,114 +8438,15 @@ fn analyze_surface_builtin_call(
                     });
                 }
             };
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Secret(Box::new(payload)),
-            })
-        }
-        Builtin::CommitOutput => {
-            if !arg_typed.is_empty() {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "commit_output expects no arguments".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::CreateNftsForAllUsers => {
-            if !arg_typed.is_empty() {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "create_nfts_for_all_users expects no arguments".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::SetExecutionDepth => {
-            if arg_typed.len() != 1 || !is_int_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "set_execution_depth expects one int arg".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::TransferV1BatchBegin | Builtin::TransferV1BatchEnd => {
-            if !arg_typed.is_empty() {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects ()", builtin.name()),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::TransferV1BatchApply => {
-            if arg_typed.len() != 1 || !is_blob_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "transfer_v1_batch_apply expects (bytes) Norito TransferAssetBatch"
-                        .into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
+            Ok(typed_call(
+                builtin.name(),
+                arg_typed,
+                Type::Secret(Box::new(payload)),
+            ))
         }
         Builtin::TransferBatch => {
             ensure_transfer_batch_args(&mut arg_typed)?;
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::AxtBegin => {
-            if arg_typed.len() != 1 || arg_typed[0].ty != Type::AxtDescriptor {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "axt_begin expects (AxtDescriptor)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Unit))
         }
         Builtin::AxtTouch => {
             if arg_typed.is_empty()
@@ -9456,18 +8454,12 @@ fn analyze_surface_builtin_call(
                 || arg_typed[0].ty != Type::DataSpaceId
                 || (arg_typed.len() == 2 && !is_blob_like(&arg_typed[1].ty))
             {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "axt_touch expects (DataSpaceId[, bytes manifest])".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "axt_touch expects (DataSpaceId[, bytes manifest])".into(),
+                ));
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Unit))
         }
         Builtin::VerifyDsProof => {
             if arg_typed.is_empty()
@@ -9475,18 +8467,12 @@ fn analyze_surface_builtin_call(
                 || arg_typed[0].ty != Type::DataSpaceId
                 || (arg_typed.len() == 2 && arg_typed[1].ty != Type::ProofBlob)
             {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "verify_ds_proof expects (DataSpaceId[, ProofBlob])".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "verify_ds_proof expects (DataSpaceId[, ProofBlob])".into(),
+                ));
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Unit))
         }
         Builtin::UseAssetHandle => {
             if arg_typed.len() != 2 && arg_typed.len() != 3 {
@@ -9510,224 +8496,48 @@ fn analyze_surface_builtin_call(
                         .into(),
                 });
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::AxtCommit => {
-            if !arg_typed.is_empty() {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "axt_commit expects no arguments".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::DeactivateContractInstance
-        | Builtin::RemoveSmartContractBytes
-        | Builtin::RegisterSmartContractCode
-        | Builtin::RegisterSmartContractBytes
-        | Builtin::ActivateContractInstance => {
-            if arg_typed.len() != 1 || !is_blob_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!(
-                        "{} expects (bytes) pointer to NoritoBytes lifecycle request",
-                        builtin.name()
-                    ),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::SoracloudReadCommittedState
-        | Builtin::SoracloudEmitStateMutation
-        | Builtin::SoracloudEmitMailboxMessage
-        | Builtin::SoracloudAppendJournal
-        | Builtin::SoracloudPublishCheckpoint
-        | Builtin::SoracloudReadSecret
-        | Builtin::SoracloudReadCredential
-        | Builtin::SoracloudEgressFetch
-        | Builtin::SoracloudReadConfig
-        | Builtin::SoracloudReadSecretEnvelope => {
-            if arg_typed.len() != 1
-                || resolve_struct_type(&arg_typed[0].ty) != Type::SoracloudRequest
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects (SoracloudRequest)", builtin.name()),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::SoracloudResponse,
-            })
-        }
-        Builtin::AddSignatory | Builtin::RemoveSignatory => {
-            if arg_typed.len() != 2
-                || !(arg_typed[0].ty == Type::AccountId && arg_typed[1].ty == Type::Json)
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects (AccountId, Json)", builtin.name()),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Unit))
         }
         Builtin::SetAccountQuorum => {
             if arg_typed.len() != 2
                 || !(arg_typed[0].ty == Type::AccountId && arg_typed[1].ty == Type::Int)
             {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "set_account_quorum expects (AccountId, int)".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "set_account_quorum expects (AccountId, int)".into(),
+                ));
             }
             if literal_int(&arg_typed[1]).is_some_and(|quorum| {
                 quorum
                     .try_to_u64()
                     .is_none_or(|quorum| !(1..=u64::from(u16::MAX)).contains(&quorum))
             }) {
-                return Err(SemanticError {
-                    code: "E_QUORUM_RANGE",
-                    message: "account quorum must be in the protocol range 1..=65535".into(),
-                });
+                return Err(sem_err(
+                    "E_QUORUM_RANGE",
+                    "account quorum must be in the protocol range 1..=65535".into(),
+                ));
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::Path => {
-            if arg_typed.len() != 2 || arg_typed[0].ty != Type::Name {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "path expects (Name, int|bytes)".into(),
-                });
-            }
-            if !(is_int_like(&arg_typed[1].ty) || is_blob_like(&arg_typed[1].ty)) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "path expects (Name, int|bytes)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bytes,
-            })
-        }
-        Builtin::NameDecode => {
-            if arg_typed.len() != 1 || !is_blob_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "name_decode expects (bytes)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Name,
-            })
-        }
-        Builtin::TlvEq => {
-            if arg_typed.len() != 2 {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "tlv_eq expects (pointer-ABI, pointer-ABI)".into(),
-                });
-            }
-            for arg in &arg_typed {
-                let ty = resolve_struct_type(&arg.ty);
-                if !(is_pointer_type(&ty) || is_blob_like(&ty) || ty == Type::Json) {
-                    return Err(SemanticError {
-                        code: "K2003",
-                        message: "tlv_eq expects (pointer-ABI, pointer-ABI)".into(),
-                    });
-                }
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bool,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Unit))
         }
         Builtin::TlvLen => {
             if arg_typed.len() != 1 {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "tlv_len expects one argument".into(),
-                });
+                return Err(sem_err("K2003", "tlv_len expects one argument".into()));
             }
             let ty = resolve_struct_type(&arg_typed[0].ty);
             if !(is_pointer_type(&ty) || is_blob_like(&ty) || ty == Type::Json) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "tlv_len expects a pointer-ABI type, Json, or bytes argument".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "tlv_len expects a pointer-ABI type, Json, or bytes argument".into(),
+                ));
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Int,
-            })
-        }
-        Builtin::BytesLen => {
-            if arg_typed.len() != 1 || !is_blob_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "bytes::len expects exactly one bytes argument".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Int,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Int))
         }
         Builtin::PointerToNorito => {
             if arg_typed.len() != 1 {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "pointer_to_norito expects one argument".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "pointer_to_norito expects one argument".into(),
+                ));
             }
             let ty = resolve_struct_type(&arg_typed[0].ty);
             if !(is_pointer_type(&ty) || is_blob_like(&ty)) {
@@ -9737,367 +8547,31 @@ fn analyze_surface_builtin_call(
                         .into(),
                 });
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bytes,
-            })
-        }
-        Builtin::JsonObject => {
-            if !arg_typed.is_empty() {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "json_object expects no arguments".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Json,
-            })
-        }
-        Builtin::JsonSetInt => {
-            if arg_typed.len() != 3
-                || arg_typed[0].ty != Type::Json
-                || arg_typed[1].ty != Type::Name
-                || !is_int_like(&arg_typed[2].ty)
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "json_set_int expects (Json, Name, int)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Json,
-            })
-        }
-        Builtin::JsonSetAccountId => {
-            if arg_typed.len() != 3
-                || arg_typed[0].ty != Type::Json
-                || arg_typed[1].ty != Type::Name
-                || arg_typed[2].ty != Type::AccountId
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "json_set_account_id expects (Json, Name, AccountId)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Json,
-            })
-        }
-        Builtin::EncodeInt => {
-            if arg_typed.len() != 1 || !is_int_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "encode_int expects (int)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bytes,
-            })
-        }
-        Builtin::DecodeInt => {
-            if arg_typed.len() != 1 || !is_blob_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "decode_int expects (bytes)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Int,
-            })
-        }
-        Builtin::EncodeJson => {
-            if arg_typed.len() != 1 || arg_typed[0].ty != Type::Json {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "encode_json expects (Json)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bytes,
-            })
-        }
-        Builtin::DecodeJson => {
-            if arg_typed.len() != 1 || !is_blob_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "decode_json expects (bytes)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Json,
-            })
-        }
-        Builtin::JsonSetIntDirect => {
-            if arg_typed.len() != 3
-                || arg_typed[0].ty != Type::Json
-                || arg_typed[1].ty != Type::Name
-                || !is_int_like(&arg_typed[2].ty)
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "json_set_int_direct expects (Json, Name, int)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Json,
-            })
-        }
-        Builtin::JsonSetAccountIdDirect => {
-            if arg_typed.len() != 3
-                || arg_typed[0].ty != Type::Json
-                || arg_typed[1].ty != Type::Name
-                || arg_typed[2].ty != Type::AccountId
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "json_set_account_id_direct expects (Json, Name, AccountId)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Json,
-            })
-        }
-        Builtin::JsonGetIntDirect
-        | Builtin::JsonGetDecimalDirect
-        | Builtin::JsonGetQuantityDirect
-        | Builtin::JsonGetJsonDirect
-        | Builtin::JsonGetNameDirect
-        | Builtin::JsonGetAccountIdDirect
-        | Builtin::JsonGetAssetDefinitionIdDirect
-        | Builtin::JsonGetNftIdDirect
-        | Builtin::JsonGetBlobHexDirect => {
-            if arg_typed.len() != 2
-                || arg_typed[0].ty != Type::Json
-                || arg_typed[1].ty != Type::Name
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects (Json, Name)", builtin.name()),
-                });
-            }
-            let ty = direct_json_getter_type(builtin).expect("direct JSON getter type");
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty,
-            })
-        }
-        Builtin::BuildPathKeyNoritoDirect => {
-            if arg_typed.len() != 2
-                || arg_typed[0].ty != Type::Name
-                || !is_blob_like(&arg_typed[1].ty)
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "build_path_key_norito_direct expects (Name, bytes)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bytes,
-            })
-        }
-        Builtin::SchemaEncode => {
-            if arg_typed.len() != 2
-                || arg_typed[0].ty != Type::Name
-                || arg_typed[1].ty != Type::Json
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "encode_schema expects (Name, Json)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bytes,
-            })
-        }
-        Builtin::SchemaDecode => {
-            if arg_typed.len() != 2
-                || arg_typed[0].ty != Type::Name
-                || !is_blob_like(&arg_typed[1].ty)
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "decode_schema expects (Name, bytes)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Json,
-            })
-        }
-        Builtin::SchemaInfo => {
-            if arg_typed.len() != 1 || arg_typed[0].ty != Type::Name {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "schema_info expects (Name)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Json,
-            })
-        }
-        Builtin::SchemaEncodeDirect => {
-            if arg_typed.len() != 2
-                || arg_typed[0].ty != Type::Name
-                || arg_typed[1].ty != Type::Json
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "encode_schema_direct expects (Name, Json)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bytes,
-            })
-        }
-        Builtin::SchemaDecodeDirect => {
-            if arg_typed.len() != 2
-                || arg_typed[0].ty != Type::Name
-                || !is_blob_like(&arg_typed[1].ty)
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "decode_schema_direct expects (Name, bytes)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Json,
-            })
-        }
-        Builtin::SchemaInfoDirect => {
-            if arg_typed.len() != 1 || arg_typed[0].ty != Type::Name {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "schema_info_direct expects (Name)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Json,
-            })
-        }
-        Builtin::NumericToInt => {
-            if arg_typed.len() != 1 || !is_wide_numeric_type(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "numeric_to_int expects (quantity|int)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Int,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Bytes))
         }
         Builtin::NumericNeg => {
             if arg_typed.len() != 1 || !is_wide_numeric_type(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "numeric_neg expects (quantity|int)".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "numeric_neg expects (quantity|int)".into(),
+                ));
             }
-            Err(SemanticError {
-                code: "E_QUANTITY_NEGATION",
-                message: "numeric::neg is not defined for int or quantity values".into(),
-            })
-        }
-        Builtin::NumericToIntDirect => {
-            if arg_typed.len() != 1 || !matches!(resolve_struct_type(&arg_typed[0].ty), Type::Int) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message:
-                        "numeric_to_int_direct expects (int); quantity uses its nominal V1 syscall"
-                            .into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Int,
-            })
+            Err(sem_err(
+                "E_QUANTITY_NEGATION",
+                "numeric::neg is not defined for int or quantity values".into(),
+            ))
         }
         Builtin::NumericNegDirect => {
             if arg_typed.len() != 1 || !is_wide_numeric_type(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "numeric_neg_direct expects (quantity|int)".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "numeric_neg_direct expects (quantity|int)".into(),
+                ));
             }
-            Err(SemanticError {
-                code: "E_QUANTITY_NEGATION",
-                message: "numeric negation is not defined for int or quantity values".into(),
-            })
+            Err(sem_err(
+                "E_QUANTITY_NEGATION",
+                "numeric negation is not defined for int or quantity values".into(),
+            ))
         }
         Builtin::NumericAdd
         | Builtin::NumericSub
@@ -10113,10 +8587,10 @@ fn analyze_surface_builtin_call(
                 || !is_wide_numeric_type(&arg_typed[0].ty)
                 || !is_wide_numeric_type(&arg_typed[1].ty)
             {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects (quantity|int, quantity|int)", builtin.name()),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    format!("{} expects (quantity|int, quantity|int)", builtin.name()),
+                ));
             }
             let Some(result_ty) = numeric_result_type(&arg_typed[0].ty, &arg_typed[1].ty) else {
                 return Err(SemanticError {
@@ -10128,10 +8602,10 @@ fn analyze_surface_builtin_call(
                 });
             };
             if !is_wide_numeric_type(&result_ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects wide numeric operands", builtin.name()),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    format!("{} expects wide numeric operands", builtin.name()),
+                ));
             }
             if matches!(resolve_struct_type(&result_ty), Type::Quantity)
                 && matches!(builtin, Builtin::NumericRem | Builtin::NumericRemDirect)
@@ -10158,13 +8632,7 @@ fn analyze_surface_builtin_call(
                         .into(),
                 });
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: result_ty,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, result_ty))
         }
         Builtin::NumericEq
         | Builtin::NumericNe
@@ -10208,264 +8676,17 @@ fn analyze_surface_builtin_call(
                         .into(),
                 });
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bool,
-            })
-        }
-        Builtin::WrappingNeg => {
-            if arg_typed.len() != 1 || !matches!(resolve_struct_type(&arg_typed[0].ty), Type::Int) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "wrapping_neg expects (int)".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Int,
-            })
-        }
-        Builtin::WrappingAdd | Builtin::WrappingSub | Builtin::WrappingMul => {
-            if arg_typed.len() != 2
-                || arg_typed
-                    .iter()
-                    .any(|argument| !matches!(resolve_struct_type(&argument.ty), Type::Int))
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects (int, int)", builtin.name()),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Int,
-            })
-        }
-        Builtin::Isqrt | Builtin::Abs => {
-            let name = builtin.name();
-            if arg_typed.len() != 1 || !is_int_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{name} expects (int)"),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: name.to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Int,
-            })
-        }
-        Builtin::Min | Builtin::Max | Builtin::DivCeil | Builtin::Gcd | Builtin::Mean => {
-            let name = builtin.name();
-            if arg_typed.len() != 2
-                || !is_int_like(&arg_typed[0].ty)
-                || !is_int_like(&arg_typed[1].ty)
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{name} expects (int, int)"),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: name.to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Int,
-            })
-        }
-        Builtin::Poseidon2 => {
-            if arg_typed.len() != 2 || !arg_typed.iter().all(|arg| is_int_like(&arg.ty)) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects two int arguments", builtin.source_name()),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Int,
-            })
-        }
-        Builtin::Valcom => {
-            if arg_typed.len() != 2
-                || !arg_typed
-                    .iter()
-                    .all(|arg| crate::secret::is_secret_numeric(&arg.ty))
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!(
-                        "{} expects two typed Secret<int|decimal|quantity> arguments",
-                        builtin.source_name()
-                    ),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Int,
-            })
-        }
-        Builtin::Poseidon6 => {
-            if arg_typed.len() != 6 || !arg_typed.iter().all(|arg| is_int_like(&arg.ty)) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects six int args", builtin.source_name()),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Int,
-            })
-        }
-        Builtin::Pubkgen => {
-            if arg_typed.len() != 1 || !is_int_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects one int arg", builtin.source_name()),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Int,
-            })
-        }
-        Builtin::SetVl => {
-            if arg_typed.len() != 1 || !is_int_like(&arg_typed[0].ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "setvl expects one int arg".into(),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Unit,
-            })
-        }
-        Builtin::GetInt
-        | Builtin::GetDecimal
-        | Builtin::GetQuantity
-        | Builtin::GetJson
-        | Builtin::GetName
-        | Builtin::GetAccountId
-        | Builtin::GetAssetDefinitionId
-        | Builtin::GetNftId
-        | Builtin::GetBlobHex => {
-            if arg_typed.len() != 2
-                || arg_typed[0].ty != Type::Json
-                || arg_typed[1].ty != Type::Name
-            {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects (Json, Name)", builtin.name()),
-                });
-            }
-            let payload = match builtin {
-                Builtin::GetInt => Type::Int,
-                Builtin::GetDecimal => Type::Decimal,
-                Builtin::GetQuantity => Type::Quantity,
-                Builtin::GetJson => Type::Json,
-                Builtin::GetName => Type::Name,
-                Builtin::GetAccountId => Type::AccountId,
-                Builtin::GetAssetDefinitionId => Type::AssetDefinitionId,
-                Builtin::GetNftId => Type::NftId,
-                Builtin::GetBlobHex => Type::Bytes,
-                _ => unreachable!(),
-            };
-            let ty = Type::Option(Box::new(payload));
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Bool))
         }
         Builtin::TriggerEvent => {
             reject_public_trigger_event(context, builtin.name())?;
             if !arg_typed.is_empty() {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "trigger_event expects no arguments".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "trigger_event expects no arguments".into(),
+                ));
             }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Json,
-            })
-        }
-        Builtin::Authority | Builtin::SysvarAuthority | Builtin::ContractSubject => {
-            if !arg_typed.is_empty() {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects no arguments", builtin.name()),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::AccountId,
-            })
-        }
-        Builtin::CurrentTimeMs | Builtin::BlockHeight | Builtin::BlockTimeMs => {
-            if !arg_typed.is_empty() {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects no arguments", builtin.name()),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Int,
-            })
-        }
-        Builtin::ChainId | Builtin::ContractAddress | Builtin::Entrypoint => {
-            if !arg_typed.is_empty() {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: format!("{} expects no arguments", builtin.name()),
-                });
-            }
-            Ok(TypedExpr {
-                expr: ExprKind::Call {
-                    name: builtin.name().to_string(),
-                    args: arg_typed,
-                },
-                ty: Type::Bytes,
-            })
+            Ok(typed_call(builtin.name(), arg_typed, Type::Json))
         }
         Builtin::TestInvokeEntrypoint
         | Builtin::TestInvokeEntrypointAs
@@ -10475,6 +8696,7 @@ fn analyze_surface_builtin_call(
         | Builtin::TestActorSign => {
             unreachable!("test helpers are validated before generic builtin analysis")
         }
+        _ => analyze_fixed_builtin_call(builtin, arg_typed),
     }
 }
 
@@ -10694,16 +8916,16 @@ fn analyze_sum_pattern(
         (Type::Result(payload, _), SumVariant::ResultOk) => Some(payload.as_ref().clone()),
         (Type::Result(_, error), SumVariant::ResultErr) => Some(error.as_ref().clone()),
         (Type::Option(_), _) => {
-            return Err(SemanticError {
-                code: "E_PATTERN_FAMILY",
-                message: "Option values require `Option::some`/`Option::none` patterns".into(),
-            });
+            return Err(sem_err(
+                "E_PATTERN_FAMILY",
+                "Option values require `Option::some`/`Option::none` patterns".into(),
+            ));
         }
         (Type::Result(_, _), _) => {
-            return Err(SemanticError {
-                code: "E_PATTERN_FAMILY",
-                message: "Result values require `Result::ok`/`Result::err` patterns".into(),
-            });
+            return Err(sem_err(
+                "E_PATTERN_FAMILY",
+                "Result values require `Result::ok`/`Result::err` patterns".into(),
+            ));
         }
         (other, _) => {
             return Err(SemanticError {
@@ -10719,16 +8941,16 @@ fn analyze_sum_pattern(
         (Some(PatternBinding::Name(name)), Some(payload)) => Some((name.clone(), payload.clone())),
         (Some(PatternBinding::Wildcard), Some(_)) | (None, None) => None,
         (None, Some(_)) => {
-            return Err(SemanticError {
-                code: "E_PATTERN_PAYLOAD",
-                message: "active sum patterns require a payload binding or `_`".into(),
-            });
+            return Err(sem_err(
+                "E_PATTERN_PAYLOAD",
+                "active sum patterns require a payload binding or `_`".into(),
+            ));
         }
         (Some(_), None) => {
-            return Err(SemanticError {
-                code: "E_PATTERN_PAYLOAD",
-                message: "`Option::none` has no payload to bind".into(),
-            });
+            return Err(sem_err(
+                "E_PATTERN_PAYLOAD",
+                "`Option::none` has no payload to bind".into(),
+            ));
         }
     };
     Ok((
@@ -10748,10 +8970,10 @@ fn analyze_match_expression(
     expected: Option<&Type>,
 ) -> Result<TypedExpr, SemanticError> {
     if arms.is_empty() {
-        return Err(SemanticError {
-            code: "E_MATCH_EMPTY",
-            message: "match requires exhaustive arms".into(),
-        });
+        return Err(sem_err(
+            "E_MATCH_EMPTY",
+            "match requires exhaustive arms".into(),
+        ));
     }
     let mut seen = HashSet::new();
     let mut checked = Vec::with_capacity(arms.len());
@@ -10810,9 +9032,11 @@ fn analyze_match_expression(
             }
         }
         inferred.ok_or_else(|| {
-            missing_context.unwrap_or_else(|| SemanticError {
-                code: "E_DIVERGING_EXPRESSION_CONTEXT",
-                message: "a match whose arms all return requires an exact type context".into(),
+            missing_context.unwrap_or_else(|| {
+                sem_err(
+                    "E_DIVERGING_EXPRESSION_CONTEXT",
+                    "a match whose arms all return requires an exact type context".into(),
+                )
             })
         })?
     };
@@ -10857,16 +9081,16 @@ fn analyze_list_literal(
     let (expected_element, capacity) = match expected {
         Some(Type::List(element, capacity)) => (Some(*element), capacity),
         Some(other) => {
-            return Err(SemanticError {
-                code: "E_LIST_CONTEXT_TYPE",
-                message: format!("a list literal cannot initialize `{}`", type_name(&other)),
-            });
+            return Err(sem_err(
+                "E_LIST_CONTEXT_TYPE",
+                format!("a list literal cannot initialize `{}`", type_name(&other)),
+            ));
         }
         None if elements.is_empty() => {
-            return Err(SemanticError {
-                code: "E_LIST_EMPTY_CONTEXT",
-                message: "an empty list requires an exact `List<T, N>` type context".into(),
-            });
+            return Err(sem_err(
+                "E_LIST_EMPTY_CONTEXT",
+                "an empty list requires an exact `List<T, N>` type context".into(),
+            ));
         }
         None => {
             let capacity = u8::try_from(elements.len())
@@ -10915,10 +9139,7 @@ fn analyze_list_literal(
     }
     let list_type = Type::List(Box::new(element_type), capacity);
     validate_list_schemas(&list_type)?;
-    Ok(TypedExpr {
-        expr: ExprKind::List(typed),
-        ty: list_type,
-    })
+    Ok(typed_expr(ExprKind::List(typed), list_type))
 }
 
 fn analyze_list_comprehension(
@@ -10998,10 +9219,10 @@ fn analyze_list_comprehension(
     if let Some(condition) = &condition {
         crate::secret::reject_secret_control_flow(condition)?;
         if resolve_struct_type(&condition.ty) != Type::Bool {
-            return Err(SemanticError {
-                code: "E_LIST_COMPREHENSION_FILTER",
-                message: "comprehension filter must be bool".into(),
-            });
+            return Err(sem_err(
+                "E_LIST_COMPREHENSION_FILTER",
+                "comprehension filter must be bool".into(),
+            ));
         }
     }
     Ok(TypedExpr {
@@ -11173,10 +9394,10 @@ fn analyze_list_method_call(
                     Err(error) => return Some(Err(error)),
                 };
                 if resolve_struct_type(&argument.ty) != Type::Int {
-                    return Some(Err(SemanticError {
-                        code: "E_LIST_INDEX_TYPE",
-                        message: format!("List.{} expects an int index or limit", source_name),
-                    }));
+                    return Some(Err(sem_err(
+                        "E_LIST_INDEX_TYPE",
+                        format!("List.{} expects an int index or limit", source_name),
+                    )));
                 }
                 argument
             }
@@ -11186,10 +9407,10 @@ fn analyze_list_method_call(
                     Err(error) => return Some(Err(error)),
                 };
                 if resolve_struct_type(&argument.ty) != Type::Int {
-                    return Some(Err(SemanticError {
-                        code: "E_LIST_INDEX_TYPE",
-                        message: "List.try_set expects an int index".into(),
-                    }));
+                    return Some(Err(sem_err(
+                        "E_LIST_INDEX_TYPE",
+                        "List.try_set expects an int index".into(),
+                    )));
                 }
                 argument
             }
@@ -11212,9 +9433,11 @@ fn analyze_list_method_call(
         .into_iter()
         .enumerate()
         .map(|(index, argument)| {
-            argument.ok_or_else(|| SemanticError {
-                code: "E_MALFORMED_CALL",
-                message: format!("List.{source_name} did not analyze argument slot {index}"),
+            argument.ok_or_else(|| {
+                sem_err(
+                    "E_MALFORMED_CALL",
+                    format!("List.{source_name} did not analyze argument slot {index}"),
+                )
             })
         })
         .collect::<Result<Vec<_>, _>>()
@@ -11244,10 +9467,10 @@ fn analyze_list_method_call(
                 ExprKind::IntLiteral(limit) => Some(limit),
                 _ => None,
             }) else {
-                return Some(Err(SemanticError {
-                    code: "E_LIST_TAKE_CONST",
-                    message: "List.take limit must be a compile-time integer constant".into(),
-                }));
+                return Some(Err(sem_err(
+                    "E_LIST_TAKE_CONST",
+                    "List.take limit must be a compile-time integer constant".into(),
+                )));
             };
             let limit = match limit
                 .try_to_u64()
@@ -11344,10 +9567,10 @@ fn analyze_decimal_to_int_round_call(
         Err(error) => return Some(Err(error)),
     };
     if plan.ordered.len() != 2 {
-        return Some(Err(SemanticError {
-            code: "E_NUMERIC_ROUND_ARITY",
-            message: "decimal::to_int_round expects value and mode".into(),
-        }));
+        return Some(Err(sem_err(
+            "E_NUMERIC_ROUND_ARITY",
+            "decimal::to_int_round expects value and mode".into(),
+        )));
     }
     let mut value =
         match analyze_expr_expected(context, &plan.ordered[0], vars, Some(&Type::Decimal)) {
@@ -11379,15 +9602,9 @@ fn analyze_decimal_to_int_round_call(
                 }));
             }
         };
-        return Some(Ok(TypedExpr {
-            expr: ExprKind::IntLiteral(integer),
-            ty: Type::Int,
-        }));
+        return Some(Ok(typed_expr(ExprKind::IntLiteral(integer), Type::Int)));
     }
-    let mode = TypedExpr {
-        expr: ExprKind::IntLiteral(BigInt::from(tag)),
-        ty: Type::Int,
-    };
+    let mode = typed_expr(ExprKind::IntLiteral(BigInt::from(tag)), Type::Int);
     Some(Ok(retain_named_call_evaluation_order(
         TypedExpr {
             expr: ExprKind::Call {
@@ -11514,10 +9731,7 @@ fn analyze_numeric_round_method_call(
                     }));
                 };
                 rounding_mode = Some(mode);
-                TypedExpr {
-                    expr: ExprKind::IntLiteral(BigInt::from(mode_tag)),
-                    ty: Type::Int,
-                }
+                typed_expr(ExprKind::IntLiteral(BigInt::from(mode_tag)), Type::Int)
             }
             _ => unreachable!("rounded division has exactly four ABI slots"),
         };
@@ -11527,9 +9741,11 @@ fn analyze_numeric_round_method_call(
         .into_iter()
         .enumerate()
         .map(|(index, argument)| {
-            argument.ok_or_else(|| SemanticError {
-                code: "E_MALFORMED_CALL",
-                message: format!("{display_name} did not analyze argument slot {index}"),
+            argument.ok_or_else(|| {
+                sem_err(
+                    "E_MALFORMED_CALL",
+                    format!("{display_name} did not analyze argument slot {index}"),
+                )
             })
         })
         .collect::<Result<Vec<_>, _>>()
@@ -11546,17 +9762,17 @@ fn analyze_numeric_round_method_call(
             .try_to_u64()
             .is_none_or(|scale_value| scale_value > 28)
     {
-        return Some(Err(SemanticError {
-            code: "E_INVALID_SCALE",
-            message: format!("rounded numeric scale {scale_value} is outside 0..=28"),
-        }));
+        return Some(Err(sem_err(
+            "E_INVALID_SCALE",
+            format!("rounded numeric scale {scale_value} is outside 0..=28"),
+        )));
     }
     let rounding_mode = rounding_mode.expect("validated rounding mode slot");
     if numeric_literal_is_zero(&divisor) {
-        return Some(Err(SemanticError {
-            code: "E_DIVISION_BY_ZERO",
-            message: format!("{display_name} divisor must not be zero"),
-        }));
+        return Some(Err(sem_err(
+            "E_DIVISION_BY_ZERO",
+            format!("{display_name} divisor must not be zero"),
+        )));
     }
 
     let constant_scale = match scale.kind() {
@@ -11620,10 +9836,10 @@ fn analyze_numeric_round_method_call(
                 )));
             }
             _ => {
-                return Some(Err(SemanticError {
-                    code: "E_INTERNAL_NUMERIC_MATRIX",
-                    message: "rounded numeric operands violate their typed operator matrix".into(),
-                }));
+                return Some(Err(sem_err(
+                    "E_INTERNAL_NUMERIC_MATRIX",
+                    "rounded numeric operands violate their typed operator matrix".into(),
+                )));
             }
         };
         let folded = match folded {
@@ -11674,10 +9890,7 @@ fn analyze_expr_expected(
             ExprKind::JsonObject(_) | ExprKind::JsonArray(_)
         ) && let Err(error) = crate::abi_schema::json_construction_schema(&typed)
         {
-            return Err(SemanticError {
-                code: "E_JSON_SCHEMA_LIMIT",
-                message: error.to_string(),
-            });
+            return Err(sem_err("E_JSON_SCHEMA_LIMIT", error.to_string()));
         }
         context.record_typed_hir_node(expr, &typed.ty)?;
         Ok(typed)
@@ -11721,10 +9934,10 @@ fn analyze_expr_expected_inner(
             }
             let payload = resolve_struct_type(&value.ty);
             if !is_supported_sum_payload(&payload) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "Option<T> V1 payloads must be durable-value types".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "Option<T> V1 payloads must be durable-value types".into(),
+                ));
             }
             Ok(TypedExpr {
                 expr: ExprKind::OptionSome {
@@ -11749,22 +9962,16 @@ fn analyze_expr_expected_inner(
                     });
                 }
                 None => {
-                    return Err(SemanticError {
-                        code: "E_SUM_MISSING_CONTEXT",
-                        message: "`Option::none` requires an exact `Option<T>` context from an annotation, return type, field, or parameter".into(),
-                    });
+                    return Err(sem_err("E_SUM_MISSING_CONTEXT", "`Option::none` requires an exact `Option<T>` context from an annotation, return type, field, or parameter".into()));
                 }
             };
             if !is_supported_sum_payload(&payload) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "Option<T> V1 payloads must be durable-value types".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "Option<T> V1 payloads must be durable-value types".into(),
+                ));
             }
-            Ok(TypedExpr {
-                expr: ExprKind::OptionNone,
-                ty: Type::Option(payload),
-            })
+            Ok(typed_expr(ExprKind::OptionNone, Type::Option(payload)))
         }
         Expr::ResultOk(value) => {
             let (ok, error) = match expected
@@ -11773,25 +9980,22 @@ fn analyze_expr_expected_inner(
             {
                 Some(Type::Result(ok, error)) => (ok, error),
                 Some(other) => {
-                    return Err(SemanticError {
-                        code: "E_SUM_CONTEXT_TYPE",
-                        message: format!("`Result::ok` cannot initialize `{}`", type_name(&other)),
-                    });
+                    return Err(sem_err(
+                        "E_SUM_CONTEXT_TYPE",
+                        format!("`Result::ok` cannot initialize `{}`", type_name(&other)),
+                    ));
                 }
                 None => {
-                    return Err(SemanticError {
-                        code: "E_SUM_MISSING_CONTEXT",
-                        message: "`Result::ok` requires an exact `Result<T, E>` context so the inactive error type is known".into(),
-                    });
+                    return Err(sem_err("E_SUM_MISSING_CONTEXT", "`Result::ok` requires an exact `Result<T, E>` context so the inactive error type is known".into()));
                 }
             };
             let mut value = analyze_expr_expected(context, value, vars, Some(&ok))?;
             ensure_assignable_and_coerce(&ok, &mut value)?;
             if !is_supported_sum_payload(&ok) || !is_supported_sum_payload(&error) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "Result<T, E> V1 payloads must be durable-value types".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "Result<T, E> V1 payloads must be durable-value types".into(),
+                ));
             }
             Ok(TypedExpr {
                 expr: ExprKind::ResultOk {
@@ -11807,25 +10011,22 @@ fn analyze_expr_expected_inner(
             {
                 Some(Type::Result(ok, error_ty)) => (ok, error_ty),
                 Some(other) => {
-                    return Err(SemanticError {
-                        code: "E_SUM_CONTEXT_TYPE",
-                        message: format!("`Result::err` cannot initialize `{}`", type_name(&other)),
-                    });
+                    return Err(sem_err(
+                        "E_SUM_CONTEXT_TYPE",
+                        format!("`Result::err` cannot initialize `{}`", type_name(&other)),
+                    ));
                 }
                 None => {
-                    return Err(SemanticError {
-                        code: "E_SUM_MISSING_CONTEXT",
-                        message: "`Result::err` requires an exact `Result<T, E>` context so the inactive success type is known".into(),
-                    });
+                    return Err(sem_err("E_SUM_MISSING_CONTEXT", "`Result::err` requires an exact `Result<T, E>` context so the inactive success type is known".into()));
                 }
             };
             let mut error = analyze_expr_expected(context, error, vars, Some(&error_ty))?;
             ensure_assignable_and_coerce(&error_ty, &mut error)?;
             if !is_supported_sum_payload(&ok) || !is_supported_sum_payload(&error_ty) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "Result<T, E> V1 payloads must be durable-value types".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "Result<T, E> V1 payloads must be durable-value types".into(),
+                ));
             }
             Ok(TypedExpr {
                 expr: ExprKind::ResultErr {
@@ -11903,16 +10104,13 @@ fn analyze_expr_expected_inner(
             let condition = analyze_expr(context, condition, vars)?;
             crate::secret::reject_secret_control_flow(&condition)?;
             if condition.ty != Type::Bool {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "if condition must be bool".into(),
-                });
+                return Err(sem_err("K2003", "if condition must be bool".into()));
             }
             let Some(else_branch) = else_branch else {
-                return Err(SemanticError {
-                    code: "E_IF_EXPRESSION_ELSE",
-                    message: "expression-valued `if` requires an `else` block".into(),
-                });
+                return Err(sem_err(
+                    "E_IF_EXPRESSION_ELSE",
+                    "expression-valued `if` requires an `else` block".into(),
+                ));
             };
             let (then_branch, else_branch, ty) =
                 analyze_expression_branches(context, then_branch, else_branch, vars, expected)?;
@@ -11934,10 +10132,10 @@ fn analyze_expr_expected_inner(
             let value = analyze_expr(context, value, vars)?;
             let (pattern, binding) = analyze_sum_pattern(pattern, &value.ty)?;
             let Some(else_branch) = else_branch else {
-                return Err(SemanticError {
-                    code: "E_IF_LET_EXPRESSION_ELSE",
-                    message: "expression-valued `if let` requires an `else` block".into(),
-                });
+                return Err(sem_err(
+                    "E_IF_LET_EXPRESSION_ELSE",
+                    "expression-valued `if let` requires an `else` block".into(),
+                ));
             };
             let mut then_vars = vars.clone();
             if let Some((name, ty)) = binding {
@@ -11974,18 +10172,18 @@ fn analyze_expr_expected_inner(
             let c = analyze_expr(context, cond, vars)?;
             crate::secret::reject_secret_control_flow(&c)?;
             if c.ty != Type::Bool {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "conditional expects a bool condition".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "conditional expects a bool condition".into(),
+                ));
             }
             let t1 = analyze_expr_expected(context, then_expr, vars, expected)?;
             let t2 = analyze_expr_expected(context, else_expr, vars, Some(&t1.ty))?;
             if t1.ty != t2.ty {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "conditional branches must have the same type".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "conditional branches must have the same type".into(),
+                ));
             }
             Ok(TypedExpr {
                 expr: ExprKind::Conditional {
@@ -12016,10 +10214,7 @@ fn analyze_expr_expected_inner(
                 typed.push(element);
             }
             let tys = typed.iter().map(|t| t.ty.clone()).collect();
-            Ok(TypedExpr {
-                expr: ExprKind::Tuple(typed),
-                ty: Type::Tuple(tys),
-            })
+            Ok(typed_expr(ExprKind::Tuple(typed), Type::Tuple(tys)))
         }
         Expr::List(elements) => analyze_list_literal(context, elements, vars, expected),
         Expr::ListComprehension {
@@ -12063,10 +10258,7 @@ fn analyze_expr_expected_inner(
                     analyze_native_json_value(context, &entry.value, vars)?,
                 ));
             }
-            Ok(TypedExpr {
-                expr: ExprKind::JsonObject(typed_entries),
-                ty: Type::Json,
-            })
+            Ok(typed_expr(ExprKind::JsonObject(typed_entries), Type::Json))
         }
         Expr::JsonArray(elements) => {
             if elements.len() > 64 {
@@ -12082,10 +10274,7 @@ fn analyze_expr_expected_inner(
                 .iter()
                 .map(|element| analyze_native_json_value(context, element, vars))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(TypedExpr {
-                expr: ExprKind::JsonArray(elements),
-                ty: Type::Json,
-            })
+            Ok(typed_expr(ExprKind::JsonArray(elements), Type::Json))
         }
         Expr::IntLiteral(n) => typed_int_literal(n),
         Expr::DecimalLiteral(spelling) => {
@@ -12098,26 +10287,17 @@ fn analyze_expr_expected_inner(
                 ty: Type::Decimal,
             })
         }
-        Expr::Bool(b) => Ok(TypedExpr {
-            expr: ExprKind::Bool(*b),
-            ty: Type::Bool,
-        }),
-        Expr::String(s) => Ok(TypedExpr {
-            expr: ExprKind::String(s.clone()),
-            ty: Type::String,
-        }),
-        Expr::Bytes(bytes) => Ok(TypedExpr {
-            expr: ExprKind::Bytes(bytes.clone()),
-            ty: Type::Bytes,
-        }),
+        Expr::Bool(b) => Ok(typed_expr(ExprKind::Bool(*b), Type::Bool)),
+        Expr::String(s) => Ok(typed_expr(ExprKind::String(s.clone()), Type::String)),
+        Expr::Bytes(bytes) => Ok(typed_expr(ExprKind::Bytes(bytes.clone()), Type::Bytes)),
         Expr::Ident(name) => {
             if let Some((target, binding_ty)) = context.validate_value_target(expr, name, vars)? {
                 use crate::resolved::ResolvedValueTarget;
                 return match target {
-                    ResolvedValueTarget::Binding(_) => Ok(TypedExpr {
-                        expr: ExprKind::Ident(name.clone()),
-                        ty: binding_ty.expect("binding target supplies its semantic type"),
-                    }),
+                    ResolvedValueTarget::Binding(_) => Ok(typed_expr(
+                        ExprKind::Ident(name.clone()),
+                        binding_ty.expect("binding target supplies its semantic type"),
+                    )),
                     ResolvedValueTarget::State(_) | ResolvedValueTarget::ExternalState => vars
                         .get(name)
                         .cloned()
@@ -12152,15 +10332,15 @@ fn analyze_expr_expected_inner(
                             }
                         })?;
                         if code != resolved_code {
-                            return Err(SemanticError {
-                                code: "E_INTERNAL_RESOLUTION",
-                                message: format!("error code `{name}` changed after resolution"),
-                            });
+                            return Err(sem_err(
+                                "E_INTERNAL_RESOLUTION",
+                                format!("error code `{name}` changed after resolution"),
+                            ));
                         }
-                        Ok(TypedExpr {
-                            expr: ExprKind::IntLiteral(BigInt::from(code)),
-                            ty: Type::Int,
-                        })
+                        Ok(typed_expr(
+                            ExprKind::IntLiteral(BigInt::from(code)),
+                            Type::Int,
+                        ))
                     }
                     ResolvedValueTarget::Intrinsic => Err(SemanticError {
                         code: "E_INTRINSIC_CONTEXT",
@@ -12180,15 +10360,12 @@ fn analyze_expr_expected_inner(
                 return Ok(value);
             }
             if let Some(code) = context.error_codes.borrow().get(name).copied() {
-                return Ok(TypedExpr {
-                    expr: ExprKind::IntLiteral(BigInt::from(code)),
-                    ty: Type::Int,
-                });
+                return Ok(typed_expr(
+                    ExprKind::IntLiteral(BigInt::from(code)),
+                    Type::Int,
+                ));
             }
-            Err(SemanticError {
-                code: "K2002",
-                message: format!("undefined variable {name}"),
-            })
+            Err(sem_err("K2002", format!("undefined variable {name}")))
         }
         Expr::Unary { op, expr: inner } => {
             // A quantity cannot be negated. Keep the operand in its literal
@@ -12202,10 +10379,7 @@ fn analyze_expr_expected_inner(
             match op {
                 UnaryOp::Neg => {
                     let Some(kind) = numeric_kind(&inner_t.ty) else {
-                        return Err(SemanticError {
-                            code: "K2003",
-                            message: "unary '-' expects numeric".into(),
-                        });
+                        return Err(sem_err("K2003", "unary '-' expects numeric".into()));
                     };
                     if !matches!(kind, NumericKind::Int | NumericKind::Decimal) {
                         return Err(SemanticError {
@@ -12232,10 +10406,7 @@ fn analyze_expr_expected_inner(
                 }
                 UnaryOp::Not => {
                     if inner_t.ty != Type::Bool {
-                        return Err(SemanticError {
-                            code: "K2003",
-                            message: "unary '!' expects bool".into(),
-                        });
+                        return Err(sem_err("K2003", "unary '!' expects bool".into()));
                     }
                     Ok(TypedExpr {
                         expr: ExprKind::Unary {
@@ -12283,19 +10454,19 @@ fn analyze_expr_expected_inner(
                         });
                     }
                     other => {
-                        return Err(SemanticError {
-                            code: "K2003",
-                            message: format!("tuple index on non-tuple type {}", type_name(other)),
-                        });
+                        return Err(sem_err(
+                            "K2003",
+                            format!("tuple index on non-tuple type {}", type_name(other)),
+                        ));
                     }
                 }
             }
             // Named access on a tuple is invalid
             if matches!(&resolved_obj_ty, Type::Tuple(_)) {
-                return Err(SemanticError {
-                    code: "K2002",
-                    message: format!("unknown field '{field}' on tuple"),
-                });
+                return Err(sem_err(
+                    "K2002",
+                    format!("unknown field '{field}' on tuple"),
+                ));
             }
             // Struct named field: map to numeric index for lowering
             if let Type::Struct { name, fields } = &resolved_obj_ty {
@@ -12367,10 +10538,10 @@ fn analyze_expr_expected_inner(
                     ty,
                 });
             }
-            Err(SemanticError {
-                code: "K2002",
-                message: format!("unknown field '{field}' on type {}", type_name(&obj.ty)),
-            })
+            Err(sem_err(
+                "K2002",
+                format!("unknown field '{field}' on type {}", type_name(&obj.ty)),
+            ))
         }
         Expr::Index { target, index } => {
             let tgt = analyze_expr(context, target, vars)?;
@@ -12416,10 +10587,10 @@ fn analyze_expr_expected_inner(
                             .into(),
                     })
                 }
-                _ => Err(SemanticError {
-                    code: "K2003",
-                    message: "indexing not supported on this type".into(),
-                }),
+                _ => Err(sem_err(
+                    "K2003",
+                    "indexing not supported on this type".into(),
+                )),
             }
         }
         Expr::Binary { op, left, right } => {
@@ -12473,10 +10644,7 @@ fn analyze_expr_expected_inner(
                 }
                 And | Or => {
                     if left_t.ty != Type::Bool || right_t.ty != Type::Bool {
-                        return Err(SemanticError {
-                            code: "K2003",
-                            message: format!("{op:?} expects bool operands"),
-                        });
+                        return Err(sem_err("K2003", format!("{op:?} expects bool operands")));
                     }
                     Ok(TypedExpr {
                         expr: ExprKind::Binary {
@@ -12495,10 +10663,7 @@ fn analyze_expr_expected_inner(
                         && !(is_blob_like(&left_t.ty) && is_blob_like(&right_t.ty))
                         && !numeric_ok
                     {
-                        return Err(SemanticError {
-                            code: "K2003",
-                            message: "type mismatch in equality".into(),
-                        });
+                        return Err(sem_err("K2003", "type mismatch in equality".into()));
                     }
                     if !is_eq_comparable_type(&left_t.ty) {
                         return Err(SemanticError {
@@ -12544,10 +10709,10 @@ fn analyze_expr_expected_inner(
         Expr::StructLiteral { name, fields } => {
             context.validate_struct_literal_target(expr, name)?;
             let Some(declared_fields) = context.structs.borrow().get(name).cloned() else {
-                return Err(SemanticError {
-                    code: "E_UNKNOWN_STRUCT",
-                    message: format!("unknown struct type `{name}`"),
-                });
+                return Err(sem_err(
+                    "E_UNKNOWN_STRUCT",
+                    format!("unknown struct type `{name}`"),
+                ));
             };
             for (index, field) in fields.iter().enumerate() {
                 if fields[..index]
@@ -12566,10 +10731,10 @@ fn analyze_expr_expected_inner(
                     .iter()
                     .any(|(declared, _)| declared == &field.name)
                 {
-                    return Err(SemanticError {
-                        code: "E_UNKNOWN_STRUCT_FIELD",
-                        message: format!("struct `{name}` has no field named `{}`", field.name),
-                    });
+                    return Err(sem_err(
+                        "E_UNKNOWN_STRUCT_FIELD",
+                        format!("struct `{name}` has no field named `{}`", field.name),
+                    ));
                 }
             }
             for (declared_name, _) in &declared_fields {
@@ -12688,10 +10853,7 @@ fn analyze_expr_expected_inner(
                             .as_deref()
                             .is_some_and(|names| !names.iter().map(String::as_str).eq(["request"])))
                 {
-                    return Err(SemanticError {
-                        code: "E_RETIRED_VRF_VERIFY_ARGS",
-                        message: "the four-register VRF verify form is retired; pass one bytes-encoded VrfVerifyRequest as `request`".into(),
-                    });
+                    return Err(sem_err("E_RETIRED_VRF_VERIFY_ARGS", "the four-register VRF verify form is retired; pass one bytes-encoded VrfVerifyRequest as `request`".into()));
                 }
                 let signature = builtin.signature();
                 let receiver_count = usize::from(*implicit_receiver);
@@ -12782,10 +10944,10 @@ fn analyze_expr_expected_inner(
             ) && args.len() == 1
                 && !matches!(args[0].kind(), Expr::String(_))
             {
-                return Err(SemanticError {
-                    code: "E_JSON_LITERAL_REQUIRED",
-                    message: JSON_LITERAL_REQUIRED_MESSAGE.into(),
-                });
+                return Err(sem_err(
+                    "E_JSON_LITERAL_REQUIRED",
+                    JSON_LITERAL_REQUIRED_MESSAGE.into(),
+                ));
             }
             if let Some(builtin) = Builtin::from_name(&name)
                 && matches!(
@@ -12950,10 +11112,7 @@ fn analyze_expr_expected_inner(
             }
             match name.as_str() {
                 "Map::new" => {
-                    Err(SemanticError {
-                        code: "K2005",
-                        message: "ephemeral maps are not part of Kotodama V1; declare durable `StateMap<K, V>` state instead".into(),
-                    })
+                    Err(sem_err("K2005", "ephemeral maps are not part of Kotodama V1; declare durable `StateMap<K, V>` state instead".into()))
                 }
                 _ => {
                     let local_runtime_entrypoint = context
@@ -12979,10 +11138,7 @@ fn analyze_expr_expected_inner(
                     let Some(signature) =
                         context.function_params.borrow().get(&name).cloned()
                     else {
-                        return Err(SemanticError {
-                            code: "K2002",
-                            message: format!("unknown function or builtin `{source_name}`"),
-                        });
+                        return Err(sem_err("K2002", format!("unknown function or builtin `{source_name}`")));
                     };
                     if signature.len() != arg_typed.len() {
                         return Err(SemanticError {
@@ -13048,12 +11204,7 @@ fn analyze_sum_type_call(
             ty,
         })
     };
-    let error = |message: &str| {
-        Err(SemanticError {
-            code: "K2003",
-            message: message.to_owned(),
-        })
-    };
+    let error = |message: &str| Err(sem_err("K2003", message.to_owned()));
 
     Some(match name {
         STATE_MAP_GET_INTRINSIC => {
@@ -13074,10 +11225,7 @@ fn analyze_sum_type_call(
             }
             call(STATE_MAP_GET_INTRINSIC, args, Type::Option(value))
         }
-        "option::some" | "option::none" | "result::ok" | "result::err" => Err(SemanticError {
-            code: "E_LEGACY_SUM_CONSTRUCTOR",
-            message: "lowercase placeholder-based sum constructors are retired; use active-only `Option::some`, contextual `Option::none`, `Result::ok`, or `Result::err`".to_owned(),
-        }),
+        "option::some" | "option::none" | "result::ok" | "result::err" => Err(sem_err("E_LEGACY_SUM_CONSTRUCTOR", "lowercase placeholder-based sum constructors are retired; use active-only `Option::some`, contextual `Option::none`, `Result::ok`, or `Result::err`".to_owned())),
         "is_some" | "is_none" => {
             if args.len() != 1 || !matches!(resolve_struct_type(&args[0].ty), Type::Option(_)) {
                 return Some(error(&format!("{name} expects Option<T>")));
@@ -13172,18 +11320,9 @@ fn analyze_const_expr_inner(
                 ty: Type::Decimal,
             })
         }
-        Expr::Bool(value) => Ok(TypedExpr {
-            expr: ExprKind::Bool(*value),
-            ty: Type::Bool,
-        }),
-        Expr::String(value) => Ok(TypedExpr {
-            expr: ExprKind::String(value.clone()),
-            ty: Type::String,
-        }),
-        Expr::Bytes(value) => Ok(TypedExpr {
-            expr: ExprKind::Bytes(value.clone()),
-            ty: Type::Bytes,
-        }),
+        Expr::Bool(value) => Ok(typed_expr(ExprKind::Bool(*value), Type::Bool)),
+        Expr::String(value) => Ok(typed_expr(ExprKind::String(value.clone()), Type::String)),
+        Expr::Bytes(value) => Ok(typed_expr(ExprKind::Bytes(value.clone()), Type::Bytes)),
         Expr::Ident(name) => {
             if let Some((target, _)) = context.validate_value_target(expr, name, &HashMap::new())?
                 && !matches!(
@@ -13192,10 +11331,10 @@ fn analyze_const_expr_inner(
                         | crate::resolved::ResolvedValueTarget::ExternalConst
                 )
             {
-                return Err(SemanticError {
-                    code: "E_INTERNAL_RESOLUTION",
-                    message: format!("const initializer `{name}` carries a non-const target"),
-                });
+                return Err(sem_err(
+                    "E_INTERNAL_RESOLUTION",
+                    format!("const initializer `{name}` carries a non-const target"),
+                ));
             }
             consts.get(name).cloned().ok_or_else(|| SemanticError {
                 code: "K2002",
@@ -13214,10 +11353,10 @@ fn analyze_const_expr_inner(
                 expected.filter(|expected| resolve_struct_type(expected) != Type::Quantity);
             let inner = analyze_const_expr(context, inner, consts, unary_expected)?;
             if !matches!(resolve_struct_type(&inner.ty), Type::Int | Type::Decimal) {
-                return Err(SemanticError {
-                    code: "K2003",
-                    message: "const unary `-` expects int or decimal".into(),
-                });
+                return Err(sem_err(
+                    "K2003",
+                    "const unary `-` expects int or decimal".into(),
+                ));
             }
             let ty = inner.ty.clone();
             fold_constant_numeric(&TypedExpr {
@@ -13279,10 +11418,10 @@ fn analyze_const_expr_inner(
 fn fold_constant_numeric(expression: &TypedExpr) -> Result<TypedExpr, SemanticError> {
     match crate::checked_arithmetic::evaluate(expression) {
         Ok(Some(value)) => Ok(value.into_typed_expr()),
-        Ok(None) => Err(SemanticError {
-            code: "E_CONST_INITIALIZER",
-            message: "numeric constant depends on a runtime value".into(),
-        }),
+        Ok(None) => Err(sem_err(
+            "E_CONST_INITIALIZER",
+            "numeric constant depends on a runtime value".into(),
+        )),
         Err(error) => Err(SemanticError {
             code: error.code(),
             message: error.to_string(),
@@ -13297,9 +11436,11 @@ fn parse_declared_param_type(
 ) -> Result<TypedParam, SemanticError> {
     let ty = convert_type_expr(
         context,
-        param.ty.as_ref().ok_or_else(|| SemanticError {
-            code: "K2003",
-            message: format!("parameter `{}` requires an explicit type", param.name),
+        param.ty.as_ref().ok_or_else(|| {
+            sem_err(
+                "K2003",
+                format!("parameter `{}` requires an explicit type", param.name),
+            )
         })?,
     )?;
     let ty = resolve_struct_type_with_context(context, &ty).inspect_err(|_| {
@@ -13368,10 +11509,10 @@ fn convert_type_expr_inner(
     if matches!(kind, TypeExpr::Tuple(_) | TypeExpr::Const(_))
         && type_node.as_ref().is_some_and(|node| node.target.is_some())
     {
-        return Err(SemanticError {
-            code: "E_INTERNAL_RESOLUTION",
-            message: "unnamed type expression carries a resolver name target".into(),
-        });
+        return Err(sem_err(
+            "E_INTERNAL_RESOLUTION",
+            "unnamed type expression carries a resolver name target".into(),
+        ));
     }
     Ok(match kind {
         TypeExpr::Source { .. } | TypeExpr::Resolved { .. } => {
@@ -13408,10 +11549,7 @@ fn convert_type_expr_inner(
                 other => {
                     let is_declared_struct = context.structs.borrow().contains_key(other);
                     if !is_declared_struct {
-                        return Err(SemanticError {
-                            code: "K2002",
-                            message: format!("unknown type `{other}`"),
-                        });
+                        return Err(sem_err("K2002", format!("unknown type `{other}`")));
                     }
                     Type::NamedStruct(other.to_string())
                 }
@@ -13421,10 +11559,10 @@ fn convert_type_expr_inner(
             context.validate_named_type_target(type_node.as_ref(), base)?;
             if base == "StateMap" {
                 if args.len() != 2 {
-                    return Err(SemanticError {
-                        code: "K2003",
-                        message: "StateMap expects two type parameters".into(),
-                    });
+                    return Err(sem_err(
+                        "K2003",
+                        "StateMap expects two type parameters".into(),
+                    ));
                 }
                 let k = convert_type_expr(context, &args[0])?;
                 let v = convert_type_expr(context, &args[1])?;
@@ -13439,10 +11577,7 @@ fn convert_type_expr_inner(
                     });
                 }
                 if args.len() != 1 {
-                    return Err(SemanticError {
-                        code: "K2003",
-                        message: "Secret expects one type parameter".into(),
-                    });
+                    return Err(sem_err("K2003", "Secret expects one type parameter".into()));
                 }
                 let inner = convert_type_expr(context, &args[0])?;
                 if !matches!(inner, Type::Int | Type::Decimal | Type::Quantity) {
@@ -13457,18 +11592,15 @@ fn convert_type_expr_inner(
                 Type::Secret(Box::new(inner))
             } else if base == "Option" {
                 if args.len() != 1 {
-                    return Err(SemanticError {
-                        code: "K2003",
-                        message: "Option expects one type parameter".into(),
-                    });
+                    return Err(sem_err("K2003", "Option expects one type parameter".into()));
                 }
                 Type::Option(Box::new(convert_type_expr(context, &args[0])?))
             } else if base == "Result" {
                 if args.len() != 2 {
-                    return Err(SemanticError {
-                        code: "K2003",
-                        message: "Result expects two type parameters".into(),
-                    });
+                    return Err(sem_err(
+                        "K2003",
+                        "Result expects two type parameters".into(),
+                    ));
                 }
                 Type::Result(
                     Box::new(convert_type_expr(context, &args[0])?),
@@ -13476,10 +11608,10 @@ fn convert_type_expr_inner(
                 )
             } else if base == "List" {
                 if args.len() != 2 {
-                    return Err(SemanticError {
-                        code: "E_LIST_TYPE_ARITY",
-                        message: "List expects an element type and capacity".into(),
-                    });
+                    return Err(sem_err(
+                        "E_LIST_TYPE_ARITY",
+                        "List expects an element type and capacity".into(),
+                    ));
                 }
                 let element = convert_type_expr(context, &args[0])?;
                 let capacity_node = context.validate_type_node(&args[1])?;
@@ -13487,23 +11619,25 @@ fn convert_type_expr_inner(
                     .as_ref()
                     .is_some_and(|node| node.target.is_some())
                 {
-                    return Err(SemanticError {
-                        code: "E_INTERNAL_RESOLUTION",
-                        message: "List capacity carries a resolver name target".into(),
-                    });
+                    return Err(sem_err(
+                        "E_INTERNAL_RESOLUTION",
+                        "List capacity carries a resolver name target".into(),
+                    ));
                 }
                 let TypeExpr::Const(capacity) = args[1].kind() else {
-                    return Err(SemanticError {
-                        code: "E_LIST_CAPACITY_CONST",
-                        message: "List capacity must be an integer constant in 1..=64".into(),
-                    });
+                    return Err(sem_err(
+                        "E_LIST_CAPACITY_CONST",
+                        "List capacity must be an integer constant in 1..=64".into(),
+                    ));
                 };
                 let capacity = u8::try_from(*capacity)
                     .ok()
                     .filter(|capacity| (1..=64).contains(capacity))
-                    .ok_or_else(|| SemanticError {
-                        code: "E_LIST_CAPACITY",
-                        message: format!("List capacity {capacity} is outside 1..=64"),
+                    .ok_or_else(|| {
+                        sem_err(
+                            "E_LIST_CAPACITY",
+                            format!("List capacity {capacity} is outside 1..=64"),
+                        )
                     })?;
                 if list_element_contains_resource_handle(&element) {
                     return Err(SemanticError {
@@ -13519,17 +11653,14 @@ fn convert_type_expr_inner(
                 list
             } else if base == "QueryPage" {
                 if args.len() != 1 {
-                    return Err(SemanticError {
-                        code: "K2003",
-                        message: "QueryPage expects one core query view type parameter".into(),
-                    });
+                    return Err(sem_err(
+                        "K2003",
+                        "QueryPage expects one core query view type parameter".into(),
+                    ));
                 }
                 query_page_type(convert_type_expr(context, &args[0])?)?
             } else {
-                return Err(SemanticError {
-                    code: "K2002",
-                    message: format!("unknown generic type `{base}`"),
-                });
+                return Err(sem_err("K2002", format!("unknown generic type `{base}`")));
             }
         }
         TypeExpr::Tuple(elems) => {
@@ -13646,10 +11777,10 @@ fn ensure_assignable_and_coerce(
             && exact_numeric_literal_expression(expr)
         {
             if numeric_literal_is_negative(expr) {
-                return Err(SemanticError {
-                    code: "E_NEGATIVE_QUANTITY",
-                    message: "a contextual quantity literal cannot be negative".into(),
-                });
+                return Err(sem_err(
+                    "E_NEGATIVE_QUANTITY",
+                    "a contextual quantity literal cannot be negative".into(),
+                ));
             }
             let inner = expr.clone();
             let converted = TypedExpr {
@@ -13693,10 +11824,10 @@ fn ensure_assignable_and_coerce(
 fn fold_numeric_literal_cast(converted: TypedExpr) -> Result<TypedExpr, SemanticError> {
     match crate::checked_arithmetic::evaluate(&converted) {
         Ok(Some(value)) => Ok(value.into_typed_expr()),
-        Ok(None) => Err(SemanticError {
-            code: "E_INTERNAL_NUMERIC_MATRIX",
-            message: "contextual numeric literal unexpectedly depends on a runtime value".into(),
-        }),
+        Ok(None) => Err(sem_err(
+            "E_INTERNAL_NUMERIC_MATRIX",
+            "contextual numeric literal unexpectedly depends on a runtime value".into(),
+        )),
         Err(error) => Err(SemanticError {
             code: error.code(),
             message: error.to_string(),
@@ -13766,10 +11897,10 @@ fn resolve_struct_type_with_context(
     if let Type::NamedStruct(name) = ty
         && !context.resolved_named_types.borrow().contains_key(name)
     {
-        return Err(SemanticError {
-            code: "K2002",
-            message: format!("unknown canonical struct type `{name}`"),
-        });
+        return Err(sem_err(
+            "K2002",
+            format!("unknown canonical struct type `{name}`"),
+        ));
     }
     validate_use_site_type_resolution_budget(context, ty)?;
     Ok(materialize_struct_type_with_context(context, ty))
@@ -14156,37 +12287,206 @@ fn block_mutates_map(block: &TypedBlock, map_name: &str) -> bool {
             .is_some_and(|tail| expr_mutates_map(tail, map_name))
 }
 
-fn block_contains_host_side_effects(block: &TypedBlock) -> bool {
-    block
-        .statements
-        .iter()
-        .any(statement_contains_host_side_effects)
-        || block
-            .tail
-            .as_ref()
-            .is_some_and(|tail| expr_contains_host_side_effects(tail))
+fn block_effects(context: &SemanticContext, block: &TypedBlock) -> FunctionEffects {
+    let mut effects = FunctionEffects::default();
+    for statement in &block.statements {
+        effects.merge_from(statement_effects(context, statement));
+    }
+    if let Some(tail) = &block.tail {
+        effects.merge_from(expr_effects(context, tail));
+    }
+    effects
 }
 
-fn block_contains_instruction_emission(block: &TypedBlock) -> bool {
-    block
-        .statements
-        .iter()
-        .any(statement_contains_instruction_emission)
-        || block
-            .tail
-            .as_ref()
-            .is_some_and(|tail| expr_contains_instruction_emission(tail))
+fn statement_effects(context: &SemanticContext, statement: &TypedStatement) -> FunctionEffects {
+    match statement.kind() {
+        TypedStatement::Let { name, value } => {
+            let mut effects = expr_effects(context, value);
+            effects.mutates_durable_state |= is_state_binding(context, name);
+            effects
+        }
+        TypedStatement::Expr(expr) | TypedStatement::Return(Some(expr)) => {
+            expr_effects(context, expr)
+        }
+        TypedStatement::MapSet { map, key, value } => {
+            let mut effects = expr_effects(context, map);
+            effects.merge_from(expr_effects(context, key));
+            effects.merge_from(expr_effects(context, value));
+            effects.mutates_durable_state |= typed_map_expr_is_state(context, map);
+            effects
+        }
+        TypedStatement::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            let mut effects = expr_effects(context, cond);
+            effects.merge_from(block_effects(context, then_branch));
+            if let Some(branch) = else_branch {
+                effects.merge_from(block_effects(context, branch));
+            }
+            effects
+        }
+        TypedStatement::IfLet {
+            value,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            let mut effects = expr_effects(context, value);
+            effects.merge_from(block_effects(context, then_branch));
+            if let Some(branch) = else_branch {
+                effects.merge_from(block_effects(context, branch));
+            }
+            effects
+        }
+        TypedStatement::While { cond, body } => {
+            let mut effects = expr_effects(context, cond);
+            effects.merge_from(block_effects(context, body));
+            effects
+        }
+        TypedStatement::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            let mut effects = FunctionEffects::default();
+            if let Some(init) = init.as_deref() {
+                effects.merge_from(statement_effects(context, init));
+            }
+            if let Some(cond) = cond {
+                effects.merge_from(expr_effects(context, cond));
+            }
+            if let Some(step) = step.as_deref() {
+                effects.merge_from(statement_effects(context, step));
+            }
+            effects.merge_from(block_effects(context, body));
+            effects
+        }
+        TypedStatement::ForEachMap { map, body, .. } => {
+            let mut effects = expr_effects(context, map);
+            effects.merge_from(block_effects(context, body));
+            effects
+        }
+        TypedStatement::Return(None) | TypedStatement::Break | TypedStatement::Continue => {
+            FunctionEffects::default()
+        }
+    }
 }
 
-fn block_mutates_durable_state(context: &SemanticContext, block: &TypedBlock) -> bool {
-    block
-        .statements
-        .iter()
-        .any(|statement| statement_mutates_durable_state(context, statement))
-        || block
-            .tail
-            .as_ref()
-            .is_some_and(|tail| expr_mutates_durable_state(context, tail))
+fn expr_effects(context: &SemanticContext, expression: &TypedExpr) -> FunctionEffects {
+    match expression.kind() {
+        ExprKind::Call { name, args } | ExprKind::NamedCall { name, args, .. } => {
+            let mut effects = FunctionEffects::default();
+            if let Some(builtin) = Builtin::from_name(name) {
+                let builtin_effects = builtin.spec().effects;
+                effects.host_side_effects = builtin_effects.host_side_effects;
+                effects.emits_instructions = builtin_effects.emits_instructions;
+                effects.mutates_durable_state = builtin_effects.mutates_durable_state;
+                if builtin == Builtin::Ensure {
+                    effects.mutates_durable_state |= args
+                        .first()
+                        .is_some_and(|arg| typed_map_expr_is_state(context, arg));
+                }
+            }
+            for argument in evaluated_call_args(name, args) {
+                effects.merge_from(expr_effects(context, argument));
+            }
+            effects
+        }
+        ExprKind::Binary { left, right, .. } => {
+            let mut effects = expr_effects(context, left);
+            effects.merge_from(expr_effects(context, right));
+            effects
+        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::NumericCast { expr }
+        | ExprKind::NumericTryCast { expr }
+        | ExprKind::OptionSome { value: expr }
+        | ExprKind::ResultOk { value: expr }
+        | ExprKind::ResultErr { error: expr }
+        | ExprKind::Propagate { value: expr }
+        | ExprKind::Member { object: expr, .. } => expr_effects(context, expr),
+        ExprKind::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            let mut effects = expr_effects(context, cond);
+            effects.merge_from(expr_effects(context, then_expr));
+            effects.merge_from(expr_effects(context, else_expr));
+            effects
+        }
+        ExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            let mut effects = expr_effects(context, condition);
+            effects.merge_from(block_effects(context, then_branch));
+            effects.merge_from(block_effects(context, else_branch));
+            effects
+        }
+        ExprKind::IfLet {
+            value,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            let mut effects = expr_effects(context, value);
+            effects.merge_from(block_effects(context, then_branch));
+            effects.merge_from(block_effects(context, else_branch));
+            effects
+        }
+        ExprKind::Match { value, arms } => {
+            let mut effects = expr_effects(context, value);
+            for arm in arms {
+                effects.merge_from(block_effects(context, &arm.body));
+            }
+            effects
+        }
+        ExprKind::Tuple(items) | ExprKind::List(items) | ExprKind::JsonArray(items) => {
+            let mut effects = FunctionEffects::default();
+            for item in items {
+                effects.merge_from(expr_effects(context, item));
+            }
+            effects
+        }
+        ExprKind::ListComprehension {
+            expression,
+            source,
+            condition,
+            ..
+        } => {
+            let mut effects = expr_effects(context, source);
+            effects.merge_from(expr_effects(context, expression));
+            if let Some(condition) = condition {
+                effects.merge_from(expr_effects(context, condition));
+            }
+            effects
+        }
+        ExprKind::StructLiteral { fields, .. } | ExprKind::JsonObject(fields) => {
+            let mut effects = FunctionEffects::default();
+            for (_, value) in fields {
+                effects.merge_from(expr_effects(context, value));
+            }
+            effects
+        }
+        ExprKind::Index { target, index } => {
+            let mut effects = expr_effects(context, target);
+            effects.merge_from(expr_effects(context, index));
+            effects
+        }
+        ExprKind::IntLiteral(_)
+        | ExprKind::DecimalLiteral { .. }
+        | ExprKind::OptionNone
+        | ExprKind::Bool(_)
+        | ExprKind::String(_)
+        | ExprKind::Bytes(_)
+        | ExprKind::Ident(_) => FunctionEffects::default(),
+    }
 }
 
 fn is_state_identifier(context: &SemanticContext, name: &str) -> bool {
@@ -14640,10 +12940,10 @@ fn ensure_state_map_iter_supported(
 
 fn ensure_not_state_shadow(context: &SemanticContext, name: &str) -> Result<(), SemanticError> {
     if is_state_binding(context, name) {
-        return Err(SemanticError {
-            code: "E_STATE_SHADOWED",
-            message: format!("`{name}` shadows a state declaration"),
-        });
+        return Err(sem_err(
+            "E_STATE_SHADOWED",
+            format!("`{name}` shadows a state declaration"),
+        ));
     }
     Ok(())
 }
@@ -14655,22 +12955,22 @@ fn ensure_new_local_binding(
 ) -> Result<(), SemanticError> {
     ensure_not_state_shadow(context, name)?;
     if vars.contains_key(name) {
-        return Err(SemanticError {
-            code: "K2001",
-            message: format!("local binding `{name}` duplicates or shadows an existing binding"),
-        });
+        return Err(sem_err(
+            "K2001",
+            format!("local binding `{name}` duplicates or shadows an existing binding"),
+        ));
     }
     if context.consts.borrow().contains_key(name) {
-        return Err(SemanticError {
-            code: "K2001",
-            message: format!("local binding `{name}` shadows a const declaration"),
-        });
+        return Err(sem_err(
+            "K2001",
+            format!("local binding `{name}` shadows a const declaration"),
+        ));
     }
     if context.global_declarations.borrow().contains(name) {
-        return Err(SemanticError {
-            code: "K2001",
-            message: format!("local binding `{name}` shadows a source declaration"),
-        });
+        return Err(sem_err(
+            "K2001",
+            format!("local binding `{name}` shadows a source declaration"),
+        ));
     }
     Ok(())
 }
@@ -14834,9 +13134,11 @@ fn validate_scalar_state_initialization(
     let hajimari = functions
         .iter()
         .find(|function| function.modifiers.kind == FunctionKind::Hajimari)
-        .ok_or_else(|| SemanticError {
-            code: "E_STATE_HAJIMARI_REQUIRED",
-            message: "seiyaku scalar state requires a `hajimari()`/`始まり()` declaration".into(),
+        .ok_or_else(|| {
+            sem_err(
+                "E_STATE_HAJIMARI_REQUIRED",
+                "seiyaku scalar state requires a `hajimari()`/`始まり()` declaration".into(),
+            )
         })?;
 
     let required_set = required.iter().cloned().collect::<HashSet<_>>();
@@ -15377,5210 +13679,5 @@ fn enforce_permission_requirements(
     Ok(())
 }
 
-fn statement_contains_host_side_effects(stmt: &TypedStatement) -> bool {
-    match stmt.kind() {
-        TypedStatement::Expr(expr)
-        | TypedStatement::Return(Some(expr))
-        | TypedStatement::Let { value: expr, .. } => expr_contains_host_side_effects(expr),
-        TypedStatement::MapSet { map, key, value } => {
-            expr_contains_host_side_effects(map)
-                || expr_contains_host_side_effects(key)
-                || expr_contains_host_side_effects(value)
-        }
-        TypedStatement::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            expr_contains_host_side_effects(cond)
-                || block_contains_host_side_effects(then_branch)
-                || else_branch
-                    .as_ref()
-                    .map(block_contains_host_side_effects)
-                    .unwrap_or(false)
-        }
-        TypedStatement::IfLet {
-            value,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            expr_contains_host_side_effects(value)
-                || block_contains_host_side_effects(then_branch)
-                || else_branch
-                    .as_ref()
-                    .is_some_and(block_contains_host_side_effects)
-        }
-        TypedStatement::While { cond, body } => {
-            expr_contains_host_side_effects(cond) || block_contains_host_side_effects(body)
-        }
-        TypedStatement::For {
-            init,
-            cond,
-            step,
-            body,
-            ..
-        } => {
-            init.as_deref()
-                .map(statement_contains_host_side_effects)
-                .unwrap_or(false)
-                || cond
-                    .as_ref()
-                    .map(expr_contains_host_side_effects)
-                    .unwrap_or(false)
-                || step
-                    .as_deref()
-                    .map(statement_contains_host_side_effects)
-                    .unwrap_or(false)
-                || block_contains_host_side_effects(body)
-        }
-        TypedStatement::ForEachMap { map, body, .. } => {
-            expr_contains_host_side_effects(map) || block_contains_host_side_effects(body)
-        }
-        TypedStatement::Return(None) | TypedStatement::Break | TypedStatement::Continue => false,
-    }
-}
-
-fn statement_contains_instruction_emission(stmt: &TypedStatement) -> bool {
-    match stmt.kind() {
-        TypedStatement::Expr(expr)
-        | TypedStatement::Return(Some(expr))
-        | TypedStatement::Let { value: expr, .. } => expr_contains_instruction_emission(expr),
-        TypedStatement::MapSet { map, key, value } => {
-            expr_contains_instruction_emission(map)
-                || expr_contains_instruction_emission(key)
-                || expr_contains_instruction_emission(value)
-        }
-        TypedStatement::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            expr_contains_instruction_emission(cond)
-                || block_contains_instruction_emission(then_branch)
-                || else_branch
-                    .as_ref()
-                    .map(block_contains_instruction_emission)
-                    .unwrap_or(false)
-        }
-        TypedStatement::IfLet {
-            value,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            expr_contains_instruction_emission(value)
-                || block_contains_instruction_emission(then_branch)
-                || else_branch
-                    .as_ref()
-                    .is_some_and(block_contains_instruction_emission)
-        }
-        TypedStatement::While { cond, body } => {
-            expr_contains_instruction_emission(cond) || block_contains_instruction_emission(body)
-        }
-        TypedStatement::For {
-            init,
-            cond,
-            step,
-            body,
-            ..
-        } => {
-            init.as_deref()
-                .map(statement_contains_instruction_emission)
-                .unwrap_or(false)
-                || cond
-                    .as_ref()
-                    .map(expr_contains_instruction_emission)
-                    .unwrap_or(false)
-                || step
-                    .as_deref()
-                    .map(statement_contains_instruction_emission)
-                    .unwrap_or(false)
-                || block_contains_instruction_emission(body)
-        }
-        TypedStatement::ForEachMap { map, body, .. } => {
-            expr_contains_instruction_emission(map) || block_contains_instruction_emission(body)
-        }
-        TypedStatement::Return(None) | TypedStatement::Break | TypedStatement::Continue => false,
-    }
-}
-
-fn statement_mutates_durable_state(context: &SemanticContext, stmt: &TypedStatement) -> bool {
-    match stmt.kind() {
-        TypedStatement::Let { name, value } => {
-            is_state_binding(context, name) || expr_mutates_durable_state(context, value)
-        }
-        TypedStatement::Expr(expr) | TypedStatement::Return(Some(expr)) => {
-            expr_mutates_durable_state(context, expr)
-        }
-        TypedStatement::MapSet { map, key, value } => {
-            typed_map_expr_is_state(context, map)
-                || expr_mutates_durable_state(context, map)
-                || expr_mutates_durable_state(context, key)
-                || expr_mutates_durable_state(context, value)
-        }
-        TypedStatement::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            expr_mutates_durable_state(context, cond)
-                || block_mutates_durable_state(context, then_branch)
-                || else_branch
-                    .as_ref()
-                    .is_some_and(|branch| block_mutates_durable_state(context, branch))
-        }
-        TypedStatement::IfLet {
-            value,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            expr_mutates_durable_state(context, value)
-                || block_mutates_durable_state(context, then_branch)
-                || else_branch
-                    .as_ref()
-                    .is_some_and(|branch| block_mutates_durable_state(context, branch))
-        }
-        TypedStatement::While { cond, body } => {
-            expr_mutates_durable_state(context, cond) || block_mutates_durable_state(context, body)
-        }
-        TypedStatement::For {
-            init,
-            cond,
-            step,
-            body,
-            ..
-        } => {
-            init.as_deref()
-                .is_some_and(|statement| statement_mutates_durable_state(context, statement))
-                || cond
-                    .as_ref()
-                    .is_some_and(|expr| expr_mutates_durable_state(context, expr))
-                || step
-                    .as_deref()
-                    .is_some_and(|statement| statement_mutates_durable_state(context, statement))
-                || block_mutates_durable_state(context, body)
-        }
-        TypedStatement::ForEachMap { map, body, .. } => {
-            expr_mutates_durable_state(context, map) || block_mutates_durable_state(context, body)
-        }
-        TypedStatement::Return(None) | TypedStatement::Break | TypedStatement::Continue => false,
-    }
-}
-
-fn expr_contains_host_side_effects(expr: &TypedExpr) -> bool {
-    match expr.kind() {
-        ExprKind::Call { name, args } | ExprKind::NamedCall { name, args, .. } => {
-            Builtin::from_name(name).is_some_and(|builtin| builtin.spec().effects.host_side_effects)
-                || evaluated_call_args(name, args)
-                    .iter()
-                    .any(expr_contains_host_side_effects)
-        }
-        ExprKind::Binary { left, right, .. } => {
-            expr_contains_host_side_effects(left) || expr_contains_host_side_effects(right)
-        }
-        ExprKind::Unary { expr, .. }
-        | ExprKind::NumericCast { expr }
-        | ExprKind::NumericTryCast { expr }
-        | ExprKind::OptionSome { value: expr }
-        | ExprKind::ResultOk { value: expr }
-        | ExprKind::ResultErr { error: expr }
-        | ExprKind::Propagate { value: expr } => expr_contains_host_side_effects(expr),
-        ExprKind::Conditional {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            expr_contains_host_side_effects(cond)
-                || expr_contains_host_side_effects(then_expr)
-                || expr_contains_host_side_effects(else_expr)
-        }
-        ExprKind::If {
-            condition,
-            then_branch,
-            else_branch,
-        } => {
-            expr_contains_host_side_effects(condition)
-                || block_contains_host_side_effects(then_branch)
-                || block_contains_host_side_effects(else_branch)
-        }
-        ExprKind::IfLet {
-            value,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            expr_contains_host_side_effects(value)
-                || block_contains_host_side_effects(then_branch)
-                || block_contains_host_side_effects(else_branch)
-        }
-        ExprKind::Match { value, arms } => {
-            expr_contains_host_side_effects(value)
-                || arms
-                    .iter()
-                    .any(|arm| block_contains_host_side_effects(&arm.body))
-        }
-        ExprKind::Tuple(items) | ExprKind::List(items) => {
-            items.iter().any(expr_contains_host_side_effects)
-        }
-        ExprKind::ListComprehension {
-            expression,
-            source,
-            condition,
-            ..
-        } => {
-            expr_contains_host_side_effects(source)
-                || expr_contains_host_side_effects(expression)
-                || condition
-                    .as_deref()
-                    .is_some_and(expr_contains_host_side_effects)
-        }
-        ExprKind::StructLiteral { fields, .. } => fields
-            .iter()
-            .any(|(_, value)| expr_contains_host_side_effects(value)),
-        ExprKind::JsonObject(entries) => entries
-            .iter()
-            .any(|(_, value)| expr_contains_host_side_effects(value)),
-        ExprKind::JsonArray(items) => items.iter().any(expr_contains_host_side_effects),
-        ExprKind::Member { object, .. } => expr_contains_host_side_effects(object),
-        ExprKind::Index { target, index } => {
-            expr_contains_host_side_effects(target) || expr_contains_host_side_effects(index)
-        }
-        ExprKind::IntLiteral(_)
-        | ExprKind::DecimalLiteral { .. }
-        | ExprKind::OptionNone
-        | ExprKind::Bool(_)
-        | ExprKind::String(_)
-        | ExprKind::Bytes(_)
-        | ExprKind::Ident(_) => false,
-    }
-}
-
-fn expr_contains_instruction_emission(expr: &TypedExpr) -> bool {
-    match expr.kind() {
-        ExprKind::Call { name, args } | ExprKind::NamedCall { name, args, .. } => {
-            Builtin::from_name(name)
-                .is_some_and(|builtin| builtin.spec().effects.emits_instructions)
-                || evaluated_call_args(name, args)
-                    .iter()
-                    .any(expr_contains_instruction_emission)
-        }
-        ExprKind::Binary { left, right, .. } => {
-            expr_contains_instruction_emission(left) || expr_contains_instruction_emission(right)
-        }
-        ExprKind::Unary { expr, .. }
-        | ExprKind::NumericCast { expr }
-        | ExprKind::NumericTryCast { expr }
-        | ExprKind::OptionSome { value: expr }
-        | ExprKind::ResultOk { value: expr }
-        | ExprKind::ResultErr { error: expr }
-        | ExprKind::Propagate { value: expr } => expr_contains_instruction_emission(expr),
-        ExprKind::Conditional {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            expr_contains_instruction_emission(cond)
-                || expr_contains_instruction_emission(then_expr)
-                || expr_contains_instruction_emission(else_expr)
-        }
-        ExprKind::If {
-            condition,
-            then_branch,
-            else_branch,
-        } => {
-            expr_contains_instruction_emission(condition)
-                || block_contains_instruction_emission(then_branch)
-                || block_contains_instruction_emission(else_branch)
-        }
-        ExprKind::IfLet {
-            value,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            expr_contains_instruction_emission(value)
-                || block_contains_instruction_emission(then_branch)
-                || block_contains_instruction_emission(else_branch)
-        }
-        ExprKind::Match { value, arms } => {
-            expr_contains_instruction_emission(value)
-                || arms
-                    .iter()
-                    .any(|arm| block_contains_instruction_emission(&arm.body))
-        }
-        ExprKind::Tuple(items) | ExprKind::List(items) => {
-            items.iter().any(expr_contains_instruction_emission)
-        }
-        ExprKind::ListComprehension {
-            expression,
-            source,
-            condition,
-            ..
-        } => {
-            expr_contains_instruction_emission(source)
-                || expr_contains_instruction_emission(expression)
-                || condition
-                    .as_deref()
-                    .is_some_and(expr_contains_instruction_emission)
-        }
-        ExprKind::StructLiteral { fields, .. } => fields
-            .iter()
-            .any(|(_, value)| expr_contains_instruction_emission(value)),
-        ExprKind::JsonObject(entries) => entries
-            .iter()
-            .any(|(_, value)| expr_contains_instruction_emission(value)),
-        ExprKind::JsonArray(items) => items.iter().any(expr_contains_instruction_emission),
-        ExprKind::Member { object, .. } => expr_contains_instruction_emission(object),
-        ExprKind::Index { target, index } => {
-            expr_contains_instruction_emission(target) || expr_contains_instruction_emission(index)
-        }
-        ExprKind::IntLiteral(_)
-        | ExprKind::DecimalLiteral { .. }
-        | ExprKind::OptionNone
-        | ExprKind::Bool(_)
-        | ExprKind::String(_)
-        | ExprKind::Bytes(_)
-        | ExprKind::Ident(_) => false,
-    }
-}
-
-fn expr_mutates_durable_state(context: &SemanticContext, expr: &TypedExpr) -> bool {
-    match expr.kind() {
-        ExprKind::Call { name, args } | ExprKind::NamedCall { name, args, .. } => {
-            Builtin::from_name(name)
-                .is_some_and(|builtin| builtin.spec().effects.mutates_durable_state)
-                || (matches!(Builtin::from_name(name), Some(Builtin::Ensure))
-                    && args
-                        .first()
-                        .is_some_and(|arg| typed_map_expr_is_state(context, arg)))
-                || evaluated_call_args(name, args)
-                    .iter()
-                    .any(|arg| expr_mutates_durable_state(context, arg))
-        }
-        ExprKind::Binary { left, right, .. } => {
-            expr_mutates_durable_state(context, left) || expr_mutates_durable_state(context, right)
-        }
-        ExprKind::Unary { expr, .. }
-        | ExprKind::NumericCast { expr }
-        | ExprKind::NumericTryCast { expr }
-        | ExprKind::OptionSome { value: expr }
-        | ExprKind::ResultOk { value: expr }
-        | ExprKind::ResultErr { error: expr }
-        | ExprKind::Propagate { value: expr } => expr_mutates_durable_state(context, expr),
-        ExprKind::Conditional {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            expr_mutates_durable_state(context, cond)
-                || expr_mutates_durable_state(context, then_expr)
-                || expr_mutates_durable_state(context, else_expr)
-        }
-        ExprKind::If {
-            condition,
-            then_branch,
-            else_branch,
-        } => {
-            expr_mutates_durable_state(context, condition)
-                || block_mutates_durable_state(context, then_branch)
-                || block_mutates_durable_state(context, else_branch)
-        }
-        ExprKind::IfLet {
-            value,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            expr_mutates_durable_state(context, value)
-                || block_mutates_durable_state(context, then_branch)
-                || block_mutates_durable_state(context, else_branch)
-        }
-        ExprKind::Match { value, arms } => {
-            expr_mutates_durable_state(context, value)
-                || arms
-                    .iter()
-                    .any(|arm| block_mutates_durable_state(context, &arm.body))
-        }
-        ExprKind::Tuple(items) | ExprKind::List(items) => items
-            .iter()
-            .any(|item| expr_mutates_durable_state(context, item)),
-        ExprKind::ListComprehension {
-            expression,
-            source,
-            condition,
-            ..
-        } => {
-            expr_mutates_durable_state(context, source)
-                || expr_mutates_durable_state(context, expression)
-                || condition
-                    .as_deref()
-                    .is_some_and(|condition| expr_mutates_durable_state(context, condition))
-        }
-        ExprKind::StructLiteral { fields, .. } => fields
-            .iter()
-            .any(|(_, value)| expr_mutates_durable_state(context, value)),
-        ExprKind::JsonObject(entries) => entries
-            .iter()
-            .any(|(_, value)| expr_mutates_durable_state(context, value)),
-        ExprKind::JsonArray(items) => items
-            .iter()
-            .any(|item| expr_mutates_durable_state(context, item)),
-        ExprKind::Member { object, .. } => expr_mutates_durable_state(context, object),
-        ExprKind::Index { target, index } => {
-            expr_mutates_durable_state(context, target)
-                || expr_mutates_durable_state(context, index)
-        }
-        ExprKind::IntLiteral(_)
-        | ExprKind::DecimalLiteral { .. }
-        | ExprKind::OptionNone
-        | ExprKind::Bool(_)
-        | ExprKind::String(_)
-        | ExprKind::Bytes(_)
-        | ExprKind::Ident(_) => false,
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::parser::parse_test_fragment as parse;
-
-    fn shared_struct_dag_source(levels: usize, repeated_reads: usize) -> String {
-        let mut source = String::from("seiyaku SharedTypes {\n");
-        for index in 0..levels {
-            source.push_str(&format!(
-                "struct S{index:03} {{ S{:03} left; S{:03} right; }}\n",
-                index + 1,
-                index + 1
-            ));
-        }
-        source.push_str(&format!("struct S{levels:03} {{ int value; }}\n"));
-        source.push_str("state StateMap<int, S000> records;\nfn repeated_reads() {\n");
-        for index in 0..repeated_reads {
-            source.push_str(&format!("let value{index} = records.get(0);\n"));
-        }
-        source.push_str("}\n}\n");
-        source
-    }
-
-    #[test]
-    fn large_shared_struct_references_and_expression_checks_reuse_one_canonical_dag() {
-        let source = shared_struct_dag_source(14, 128);
-        let program = parse(&source).expect("parse repeated large-struct references");
-        let context = SemanticContext::new();
-        let typed = context
-            .analyze(&program)
-            .expect("canonical struct references must not multiply expanded work");
-
-        let canonical = context.resolved_named_types.borrow();
-        let Type::Struct {
-            fields: canonical_fields,
-            ..
-        } = canonical.get("S000").expect("canonical root struct")
-        else {
-            panic!("S000 must resolve to a canonical product type");
-        };
-        let Type::StateMap(_, state_value) = &typed.states[0].ty else {
-            panic!("fixture state must remain a StateMap");
-        };
-        let Type::Struct {
-            fields: state_fields,
-            ..
-        } = state_value.as_ref()
-        else {
-            panic!("StateMap value must resolve to S000");
-        };
-        assert!(Arc::ptr_eq(canonical_fields, state_fields));
-
-        let function = typed
-            .items
-            .iter()
-            .find_map(|item| {
-                let TypedItem::Function(function) = item;
-                (function.name == "repeated_reads").then_some(function)
-            })
-            .expect("typed repeated-read function");
-        let mut checked = 0_usize;
-        for statement in &function.body.statements {
-            let TypedStatement::Let { value, .. } = statement else {
-                continue;
-            };
-            let Type::Option(value) = &value.ty else {
-                continue;
-            };
-            let Type::Struct { fields, .. } = value.as_ref() else {
-                continue;
-            };
-            assert!(Arc::ptr_eq(canonical_fields, fields));
-            checked += 1;
-        }
-        assert_eq!(checked, 128);
-    }
-
-    #[test]
-    fn runtime_word_count_stops_at_the_fixed_register_window_for_shared_dags() {
-        let source = shared_struct_dag_source(14, 0);
-        let program = parse(&source).expect("parse shared word-count fixture");
-        let context = SemanticContext::new();
-        context
-            .analyze(&program)
-            .expect("shared word-count fixture must type-check");
-        let canonical = context.resolved_named_types.borrow();
-        let root = canonical.get("S000").expect("canonical shared root");
-
-        assert_eq!(
-            runtime_value_word_count_bounded(root, crate::regalloc::MAX_ARGUMENT_VALUES),
-            Some(crate::regalloc::MAX_ARGUMENT_VALUES + 1),
-            "word accounting must stop immediately after crossing the ABI window"
-        );
-    }
-
-    #[test]
-    fn modest_shared_struct_references_preserve_ordinary_semantics() {
-        let source = shared_struct_dag_source(8, 16);
-        let program = parse(&source).expect("parse modest shared references");
-        let typed = analyze(&program).expect("modest shared references must type-check");
-        assert_eq!(typed.states.len(), 1);
-        assert!(matches!(typed.states[0].ty, Type::StateMap(_, _)));
-    }
-
-    #[test]
-    fn compiler_owned_test_return_selector_is_reserved_for_functions() {
-        assert!(is_reserved_source_declaration(
-            crate::metadata::KOTO_TEST_RETURN_ENTRYPOINT,
-            true
-        ));
-        assert!(!is_reserved_source_declaration(
-            crate::metadata::KOTO_TEST_RETURN_ENTRYPOINT,
-            false
-        ));
-    }
-
-    #[test]
-    fn exact_amount_is_globally_retired_while_other_numeric_names_are_contextual() {
-        const EXPECTED: &[&str] = &[
-            "i8",
-            "i16",
-            "i32",
-            "i64",
-            "i128",
-            "isize",
-            "u8",
-            "u16",
-            "u32",
-            "u64",
-            "u128",
-            "usize",
-            "num",
-            "Int",
-            "Integer",
-            "float",
-            "f32",
-            "f64",
-            "Decimal",
-            "Fixed",
-            "FixedPoint",
-            "Amount",
-            "amount",
-            "money",
-            "Quantity",
-            "number",
-        ];
-        assert_eq!(V1_RETIRED_NUMERIC_TYPE_NAMES, EXPECTED);
-        assert_eq!(V1_FORBIDDEN_SOURCE_IDENTIFIERS, &["Amount"]);
-        for name in EXPECTED {
-            assert!(
-                is_reserved_source_type_declaration(name),
-                "retired numeric type `{name}` must remain reserved for declared types"
-            );
-            let globally_forbidden = *name == "Amount";
-            assert_eq!(
-                is_reserved_source_declaration(name, false),
-                globally_forbidden,
-                "unexpected value-namespace policy for retired numeric type `{name}`"
-            );
-            assert_eq!(
-                is_reserved_source_declaration(name, true),
-                globally_forbidden,
-                "unexpected function-namespace policy for retired numeric type `{name}`"
-            );
-        }
-    }
-
-    #[test]
-    fn retired_numeric_spellings_are_rejected_as_source_unit_identities() {
-        let program = parse("module i64 { fn run() {} }")
-            .expect("contextual retired source-unit identity parses");
-        let error = analyze(&program)
-            .expect_err("retired numeric spelling must not identify a source unit");
-        assert_eq!(error.code, "E_RESERVED_DECLARATION");
-        assert_eq!(
-            error.message,
-            "source unit `i64` uses a compiler-reserved name"
-        );
-    }
-
-    #[test]
-    fn production_projection_accepts_registered_intrinsics_and_rejects_fabricated_calls() {
-        let retained = HashSet::new();
-        let removed = HashSet::new();
-        let registered = [
-            STATE_MAP_GET_INTRINSIC,
-            LIST_LEN_INTRINSIC,
-            LIST_GET_INTRINSIC,
-            LIST_TRY_SET_INTRINSIC,
-            LIST_TRY_PUSH_INTRINSIC,
-            LIST_POP_INTRINSIC,
-            LIST_CONTAINS_INTRINSIC,
-            LIST_TAKE_INTRINSIC,
-            LIST_ENUMERATE_INTRINSIC,
-            DECIMAL_DIV_ROUND_INTRINSIC,
-            QUANTITY_DIV_ROUND_INTRINSIC,
-            QUANTITY_RATIO_ROUND_INTRINSIC,
-            DECIMAL_TO_INT_TRUNC_INTRINSIC,
-            DECIMAL_TO_INT_ROUND_INTRINSIC,
-            "is_some",
-            "is_none",
-            "is_ok",
-            "is_err",
-            "unwrap_or",
-            "unwrap_err_or",
-        ];
-        for name in registered {
-            assert!(
-                compiler_intrinsic_kind(name).is_some(),
-                "missing compiler intrinsic registry entry for {name}"
-            );
-            assert!(
-                is_reserved_source_declaration(name, true),
-                "compiler intrinsic {name} must not be shadowable by a source function"
-            );
-            let expression = TypedExpr {
-                expr: ExprKind::Call {
-                    name: name.to_owned(),
-                    args: Vec::new(),
-                },
-                ty: Type::Int,
-            };
-            validate_production_projection_expr(
-                &expression,
-                "retained_helper",
-                &retained,
-                &removed,
-                false,
-            )
-            .unwrap_or_else(|error| panic!("registered intrinsic {name} was rejected: {error:?}"));
-        }
-
-        let fabricated = TypedExpr {
-            expr: ExprKind::Call {
-                name: "__fabricated_projection_escape".to_owned(),
-                args: Vec::new(),
-            },
-            ty: Type::Int,
-        };
-        assert!(compiler_intrinsic_kind("__fabricated_projection_escape").is_none());
-        assert!(!is_reserved_source_declaration(
-            "__fabricated_projection_escape",
-            true
-        ));
-        let error = validate_production_projection_expr(
-            &fabricated,
-            "retained_helper",
-            &retained,
-            &removed,
-            false,
-        )
-        .expect_err("unregistered typed calls must fail closed");
-        assert_eq!(error.code, "K2002");
-        assert!(error.message.contains("__fabricated_projection_escape"));
-    }
-
-    #[test]
-    fn removed_test_function_cannot_hide_behind_an_intrinsic_name() {
-        let retained = HashSet::new();
-        let removed = HashSet::from(["is_some".to_owned()]);
-        let expression = TypedExpr {
-            expr: ExprKind::Call {
-                name: "is_some".to_owned(),
-                args: Vec::new(),
-            },
-            ty: Type::Bool,
-        };
-        let error = validate_production_projection_expr(
-            &expression,
-            "retained_helper",
-            &retained,
-            &removed,
-            false,
-        )
-        .expect_err("removed test calls must take precedence over intrinsic classification");
-        assert_eq!(error.code, "E_TEST_ONLY_PRODUCTION");
-    }
-
-    #[test]
-    fn pending_diagnostic_fills_first_spanless_failure_without_masking_structured_failure() {
-        let source = crate::source::SourceId(9);
-        let structured = crate::semantic_diagnostics::SemanticDiagnostic {
-            primary: crate::source::SourceRange::new(source, crate::source::TextRange::new(1, 2)),
-            labels: Vec::new(),
-            fix: None,
-        };
-        let pending = crate::semantic_diagnostics::SemanticDiagnostic {
-            primary: crate::source::SourceRange::new(source, crate::source::TextRange::new(3, 4)),
-            labels: Vec::new(),
-            fix: None,
-        };
-        let failure = |code, diagnostic| SemanticFailure {
-            error: SemanticError {
-                code,
-                message: "localized text".to_owned(),
-            },
-            location: None,
-            diagnostic,
-        };
-        let mut failures = SemanticFailures {
-            failures: vec![
-                failure("E_FIRST", Some(structured.clone())),
-                failure("E_SECOND", None),
-                failure("E_THIRD", None),
-            ],
-        };
-
-        attach_pending_diagnostic(&mut failures, Some(pending.clone()));
-
-        assert_eq!(failures.failures[0].diagnostic, Some(structured));
-        assert_eq!(failures.failures[1].diagnostic, Some(pending));
-        assert!(failures.failures[2].diagnostic.is_none());
-    }
-
-    fn sample_account_literal() -> String {
-        iroha_data_model::account::AccountId::new(
-            "ed0120A98BAFB0663CE08D75EBD506FEC38A84E576A7C9B0897693ED4B04FD9EF2D18D"
-                .parse()
-                .expect("public key"),
-        )
-        .to_string()
-    }
-
-    fn analyze_test(program: &Program) -> Result<TypedProgram, SemanticError> {
-        SemanticContext::with_capabilities(false, true).analyze(program)
-    }
-
-    fn analyze_error(source: &str) -> SemanticError {
-        let program = parse(source).expect("source should parse");
-        analyze(&program).expect_err("semantic analysis should reject source")
-    }
-
-    fn returned_expr(source: &str) -> TypedExpr {
-        let program = parse(source).expect("source should parse");
-        let typed = analyze(&program).expect("source should analyze");
-        typed
-            .items
-            .into_iter()
-            .find_map(|item| {
-                let TypedItem::Function(function) = item;
-                function.body.statements.into_iter().find_map(|statement| {
-                    if let TypedStatement::Return(Some(expr)) = statement {
-                        Some(expr)
-                    } else {
-                        None
-                    }
-                })
-            })
-            .expect("function return expression")
-    }
-
-    fn function_tail(source: &str) -> TypedExpr {
-        let program = parse(source).expect("source should parse");
-        let typed = analyze(&program).expect("source should analyze");
-        let TypedItem::Function(function) = typed.items.into_iter().next().expect("function item");
-        *function.body.tail.expect("function tail expression")
-    }
-
-    #[test]
-    fn list_literals_infer_exact_or_contextual_capacity() {
-        let exact = function_tail("fn exact() -> List<int, 2> { [1, 2] }");
-        assert_eq!(exact.ty, Type::List(Box::new(Type::Int), 2));
-        assert!(matches!(exact.expr, ExprKind::List(ref items) if items.len() == 2));
-
-        let contextual = function_tail("fn wider() -> List<int, 8> { [1, 2] }");
-        assert_eq!(contextual.ty, Type::List(Box::new(Type::Int), 8));
-
-        let inferred_program =
-            parse("fn inferred() { let values = [1, 2, 3]; }").expect("parse inferred List");
-        let inferred = analyze(&inferred_program).expect("analyze inferred List");
-        let TypedItem::Function(function) = &inferred.items[0];
-        let TypedStatement::Let { value, .. } = &function.body.statements[0] else {
-            panic!("expected List binding");
-        };
-        assert_eq!(value.ty, Type::List(Box::new(Type::Int), 3));
-    }
-
-    #[test]
-    fn empty_and_oversized_list_literals_fail_closed() {
-        let empty = function_tail("fn empty() -> List<int, 4> { [] }");
-        assert_eq!(empty.ty, Type::List(Box::new(Type::Int), 4));
-
-        let error = analyze_error("fn missing_context() { let values = []; }");
-        assert_eq!(error.code, "E_LIST_EMPTY_CONTEXT");
-
-        let values = std::iter::repeat_n("1", 65).collect::<Vec<_>>().join(", ");
-        let error = analyze_error(&format!("fn oversized() {{ let values = [{values}]; }}"));
-        assert_eq!(error.code, "E_LIST_CAPACITY");
-    }
-
-    #[test]
-    fn zero_sized_list_elements_are_rejected_at_every_semantic_boundary() {
-        for source in [
-            "struct Empty {} fn typed() -> List<Empty, 1> { [Empty {}] }",
-            "struct Empty {} fn inferred() { let values = [Empty {}]; }",
-            "struct Empty {} fn contextual() { let List<Empty, 2> values = []; }",
-            "struct Empty {} struct Pair { Empty left, Empty right } fn parameter(List<Pair, 1> values) { let _values = values; }",
-            "struct Empty {} fn nested(Option<List<Empty, 1>> value) { let _value = value; }",
-            "struct Empty {} struct Holder { List<Empty, 1> invalid } fn unused() { return; }",
-            "struct Empty {} fn comprehension() { let source = [1]; let values = [Empty {} for item in source]; }",
-        ] {
-            let error = analyze_error(source);
-            assert_eq!(error.code, "E_LIST_ZERO_SIZED_ELEMENT", "{source}");
-            assert!(error.message.contains("at least one word"));
-        }
-    }
-
-    #[test]
-    fn contextual_empty_lists_and_one_word_sum_handles_remain_valid() {
-        let ordinary = function_tail("fn empty() -> List<int, 4> { [] }");
-        assert_eq!(ordinary.ty, Type::List(Box::new(Type::Int), 4));
-
-        let sum_handle = function_tail(
-            "struct Empty {} fn values() -> List<Option<Empty>, 1> { [Option::none] }",
-        );
-        assert_eq!(
-            sum_handle.ty,
-            Type::List(
-                Box::new(Type::Option(Box::new(Type::Struct {
-                    name: "Empty".into(),
-                    fields: Arc::from(Vec::new()),
-                }))),
-                1,
-            )
-        );
-
-        let forward = function_tail(
-            "struct Holder { List<Value, 1> values } struct Value { int item } fn values() -> List<Value, 1> { [Value { item: 1 }] }",
-        );
-        assert!(matches!(forward.ty, Type::List(_, 1)));
-    }
-
-    #[test]
-    fn native_json_rejects_decoded_duplicate_keys_and_oversized_nodes() {
-        let error = analyze_error(
-            r#"fn duplicate(AccountId owner) -> Json {
-                json { owner: owner, "owner": owner }
-            }"#,
-        );
-        assert_eq!(error.code, "E_JSON_DUPLICATE_KEY");
-
-        let object_entries = (0..65)
-            .map(|index| format!("key{index}: {index}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let error = analyze_error(&format!(
-            "fn oversized_object() -> Json {{ json {{ {object_entries} }} }}"
-        ));
-        assert_eq!(error.code, "E_JSON_CAPACITY");
-
-        let array_elements = (0..65)
-            .map(|index| index.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let error = analyze_error(&format!(
-            "fn oversized_array() -> Json {{ json [{array_elements}] }}"
-        ));
-        assert_eq!(error.code, "E_JSON_CAPACITY");
-    }
-
-    #[test]
-    fn json_parse_literals_fail_during_semantic_analysis() {
-        let duplicate = analyze_error(
-            r#"fn duplicate() -> Json {
-                Json::parse("{\"owner\":1,\"owner\":2}")
-            }"#,
-        );
-        assert_eq!(duplicate.code, "E_JSON_DUPLICATE_KEY");
-        assert!(duplicate.message.contains("owner"), "{}", duplicate.message);
-
-        let malformed = analyze_error(
-            r#"fn malformed() -> Json {
-                Json::parse("{\"owner\":")
-            }"#,
-        );
-        assert_eq!(malformed.code, "E_JSON_LITERAL_INVALID");
-        assert!(
-            malformed.message.contains("Json::parse"),
-            "{}",
-            malformed.message
-        );
-    }
-
-    #[test]
-    fn json_parse_requires_a_direct_literal_but_native_json_remains_typed() {
-        for source in [
-            r#"fn decode(string raw) -> Json {
-                Json::parse(raw)
-            }"#,
-            r#"const string RAW = "{}";
-            fn decode() -> Json { Json::parse(RAW) }"#,
-            r#"fn decode() -> Json {
-                let string raw = "{}";
-                Json::parse(value: raw)
-            }"#,
-        ] {
-            let dynamic = analyze_error(source);
-            assert_eq!(dynamic.code, "E_JSON_LITERAL_REQUIRED", "{source}");
-            assert_eq!(dynamic.message, JSON_LITERAL_REQUIRED_MESSAGE, "{source}");
-        }
-
-        let native = parse(
-            r#"fn decode(string raw) -> Json {
-                json { amount: raw, typed: 7 }
-            }"#,
-        )
-        .expect("lowercase typed native JSON source should parse");
-        analyze(&native).expect("lowercase typed native JSON must remain available");
-    }
-
-    #[test]
-    fn native_json_requires_explicit_result_and_struct_conversion() {
-        let result =
-            analyze_error("fn invalid(Result<int, int> value) -> Json { json { value: value } }");
-        assert_eq!(result.code, "E_JSON_VALUE_TYPE");
-        assert!(result.message.contains("Result"), "{}", result.message);
-
-        let structure = analyze_error(
-            "struct Payload { int value } fn invalid(Payload value) -> Json { json { value: value } }",
-        );
-        assert_eq!(structure.code, "E_JSON_VALUE_TYPE");
-        assert!(
-            structure.message.contains("arbitrary struct"),
-            "{}",
-            structure.message
-        );
-    }
-
-    #[test]
-    fn native_json_rejects_recursive_schema_limits_during_semantic_checking() {
-        let children = std::iter::repeat_n("json [1, 2, 3, 4]", 64)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let expression = format!("json [{children}]");
-        let error = analyze_error(&format!(
-            "fn recursively_oversized() -> Json {{ {expression} }}"
-        ));
-        assert_eq!(error.code, "E_JSON_SCHEMA_LIMIT", "{}", error.message);
-        assert!(error.message.contains("V1"));
-
-        let long_keys = (0..64)
-            .map(|index| format!("\"key{index}{}\": {index}", "x".repeat(1_100)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let error = analyze_error(&format!(
-            "fn byte_oversized() -> Json {{ json {{ {long_keys} }} }}"
-        ));
-        assert_eq!(error.code, "E_JSON_SCHEMA_LIMIT", "{}", error.message);
-        assert!(error.message.contains("byte limit"), "{}", error.message);
-    }
-
-    #[test]
-    fn list_comprehensions_preserve_the_proven_source_maximum() {
-        let expression = function_tail(
-            "fn doubled() -> List<int, 8> { let List<int, 8> source = [1, 2]; [value * 2 for value in source if value > 0] }",
-        );
-        assert_eq!(expression.ty, Type::List(Box::new(Type::Int), 8));
-        assert!(matches!(
-            expression.expr,
-            ExprKind::ListComprehension { .. }
-        ));
-
-        let error = analyze_error(
-            "fn too_small() -> List<int, 4> { let List<int, 8> source = [1, 2]; [value for value in source if false] }",
-        );
-        assert_eq!(error.code, "E_LIST_COMPREHENSION_CAPACITY");
-        assert!(error.message.contains("filters do not reduce"));
-    }
-
-    #[test]
-    fn lists_allow_nested_structures_but_reject_resource_handles() {
-        let nested = function_tail(
-            "struct Pair { int left, bool right } fn nested() -> List<List<Pair, 2>, 2> { [[Pair { left: 1, right: true }]] }",
-        );
-        assert!(matches!(nested.ty, Type::List(_, 2)));
-
-        let error =
-            analyze_error("fn resources(List<Option<StateMap<int, int>>, 2> value) { return; }");
-        assert_eq!(error.code, "E_LIST_RESOURCE_ELEMENT");
-
-        let secret_source =
-            "fn resources(List<Option<Secret<int>>, 2> value) { let ignored = value; }";
-        let secret_program = parse(secret_source).expect("secret List source should parse");
-        let error = SemanticContext::with_zk_enabled(true)
-            .analyze(&secret_program)
-            .expect_err("nested Secret handles must not become List elements");
-        assert_eq!(error.code, "E_LIST_RESOURCE_ELEMENT");
-    }
-
-    #[test]
-    fn every_list_method_has_a_typed_safe_surface() {
-        let program = parse(
-            "fn methods() -> List<(int, int), 4> {\
-                 var List<int, 4> values = [1, 2];\
-                 let length = values.len();\
-                 let Option<int> first = values.get(0);\
-                 let changed = values.try_set(index: 0, value: 3);\
-                 let pushed = values.try_push(4);\
-                 let has_three = values.contains(3);\
-                 let Option<int> removed = values.pop();\
-                 let List<int, 2> head = values.take(2);\
-                 values.enumerate()\
-             }",
-        )
-        .expect("parse List methods");
-        let typed = analyze(&program).expect("analyze List methods");
-        let TypedItem::Function(function) = &typed.items[0];
-        assert_eq!(
-            function.body.tail.as_ref().expect("enumerate tail").ty,
-            Type::List(Box::new(Type::Tuple(vec![Type::Int, Type::Int])), 4)
-        );
-
-        let error =
-            analyze_error("fn immutable() { let List<int, 2> values = [1]; values.try_push(2); }");
-        assert_eq!(error.code, "E_LIST_MUTABLE_RECEIVER");
-
-        let error = analyze_error("fn temporary() { let pushed = [1].try_push(2); }");
-        assert_eq!(error.code, "E_LIST_MUTABLE_RECEIVER");
-
-        let error = analyze_error(
-            "fn ambiguous() { var List<int, 2> values = [1]; values.try_set(0, 1); }",
-        );
-        assert_eq!(error.code, "E_NAMED_ARGUMENTS_REQUIRED");
-
-        analyze(
-            &parse(
-                "fn distinct() { var List<string, 2> values = [\"a\"]; values.try_set(0, \"b\"); }",
-            )
-            .expect("parse distinct List.try_set types"),
-        )
-        .expect("distinct index/value types may remain positional");
-    }
-
-    #[test]
-    fn sourced_mutable_list_receiver_retains_its_binding_identity() {
-        let source = crate::source::SourceFile::new(
-            crate::source::SourceId(41),
-            "mutable-list.ko",
-            "seiyaku Lists { view fn main() { var List<int, 2> values = [1]; values.try_push(2); } }",
-        );
-        let (spanned, _) =
-            crate::parser::parse_source_spanned(&source, crate::source::FrontendBudget::v1())
-                .expect("parse sourced mutable List receiver");
-        analyze(&spanned.program).expect("source provenance must not hide the mutable binding");
-    }
-
-    #[test]
-    fn list_mutability_does_not_leak_between_sibling_lexical_bindings() {
-        for (index, body) in [
-            "if flag { var List<int, 2> values = [1]; } else { let List<int, 2> values = [1]; values.try_push(2); }",
-            "if flag { let List<int, 2> values = [1]; values.try_push(2); } else { var List<int, 2> values = [1]; }",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let text = format!("seiyaku Lists {{ view fn main(bool flag) {{ {body} }} }}");
-
-            let raw = parse(&text).expect("parse raw sibling List bindings");
-            let raw_error =
-                analyze(&raw).expect_err("raw-AST fallback must preserve lexical mutability");
-            assert_eq!(raw_error.code, "E_LIST_MUTABLE_RECEIVER", "{body}");
-
-            let source = crate::source::SourceFile::new(
-                crate::source::SourceId(42 + index as u32),
-                format!("list-sibling-{index}.ko"),
-                text,
-            );
-            let (spanned, _) =
-                crate::parser::parse_source_spanned(&source, crate::source::FrontendBudget::v1())
-                    .expect("parse sourced sibling List bindings");
-            let resolved =
-                crate::resolved::resolve(spanned, &source).expect("resolve sibling bindings");
-            let resolved_error = SemanticContext::new()
-                .analyze_resolved(&resolved)
-                .expect_err("BindingId mutability must reject the immutable sibling");
-            assert!(
-                resolved_error
-                    .failures
-                    .iter()
-                    .any(|failure| failure.error.code == "E_LIST_MUTABLE_RECEIVER"),
-                "{body}: {resolved_error:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn list_take_accepts_zero_and_rejects_limits_above_source_capacity() {
-        let zero = function_tail(
-            "fn zero() -> List<int, 1> { let List<int, 4> values = [1, 2]; values.take(0) }",
-        );
-        assert_eq!(zero.ty, Type::List(Box::new(Type::Int), 1));
-
-        for (source, code) in [
-            (
-                "fn above_source() { let List<int, 1> values = [1]; let head = values.take(2); }",
-                "E_LIST_TAKE_LIMIT",
-            ),
-            (
-                "fn large() { let values = [1]; let head = values.take(65); }",
-                "E_LIST_TAKE_LIMIT",
-            ),
-            (
-                "fn dynamic() { let values = [1]; let limit = 1; let head = values.take(limit); }",
-                "E_LIST_TAKE_CONST",
-            ),
-        ] {
-            let error = analyze_error(source);
-            assert_eq!(error.code, code, "{}", error.message);
-        }
-    }
-
-    #[test]
-    fn list_contains_accepts_recursive_durable_aggregates() {
-        let expression = function_tail(
-            r#"
-                struct Envelope {
-                    List<Option<int>, 2> labels,
-                    Result<(int, bool), int> outcome,
-                }
-
-                fn contains_nested() -> bool {
-                    let List<Envelope, 2> values = [
-                        Envelope {
-                            labels: [Option::none, Option::some(7)],
-                            outcome: Result::ok((9, true)),
-                        },
-                    ];
-                    values.contains(Envelope {
-                        labels: [Option::none, Option::some(7)],
-                        outcome: Result::ok((9, true)),
-                    })
-                }
-            "#,
-        );
-        assert_eq!(expression.ty, Type::Bool);
-        assert!(
-            matches!(expression.expr, ExprKind::Call { ref name, .. } if name == LIST_CONTAINS_INTRINSIC)
-        );
-    }
-
-    #[test]
-    fn unchecked_list_reads_and_writes_have_actionable_diagnostics() {
-        let error = analyze_error("fn read() { let values = [1]; let value = values[0]; }");
-        assert_eq!(error.code, "E_LIST_UNSAFE_INDEX");
-        assert!(
-            error.message.contains("values.get(index)")
-                || error.message.contains("list.get(index)")
-        );
-
-        let error = analyze_error("fn write() { var values = [1]; values[0] = 2; }");
-        assert_eq!(error.code, "E_LIST_UNSAFE_INDEX");
-        assert!(error.message.contains("try_set"));
-    }
-
-    #[test]
-    fn decimal_literals_are_exact_canonical_and_preserve_source_spelling() {
-        for (spelling, canonical) in [
-            ("0.0", "0"),
-            ("1.250_0", "1.25"),
-            ("1e3", "1000"),
-            ("1.5e-3", "0.0015"),
-            ("12.00e+2", "1200"),
-        ] {
-            let expression =
-                returned_expr(&format!("fn value() -> decimal {{ return {spelling}; }}"));
-            let ExprKind::DecimalLiteral {
-                value,
-                spelling: retained,
-            } = expression.expr
-            else {
-                panic!("expected exact decimal literal for {spelling}");
-            };
-            assert_eq!(retained, spelling);
-            assert_eq!(value.to_string(), canonical);
-        }
-    }
-
-    #[test]
-    fn decimal_literal_normalizes_before_enforcing_scale_twenty_eight() {
-        let removable = format!("0.{}10", "0".repeat(27));
-        let expression = returned_expr(&format!("fn value() -> decimal {{ return {removable}; }}"));
-        let ExprKind::DecimalLiteral { value, .. } = expression.expr else {
-            panic!("expected normalized decimal literal");
-        };
-        assert_eq!(value.mantissa().to_string(), "1");
-        assert_eq!(value.scale(), 28);
-
-        let zero = format!("0.{}", "0".repeat(80));
-        let expression = returned_expr(&format!("fn value() -> decimal {{ return {zero}; }}"));
-        let ExprKind::DecimalLiteral { value, .. } = expression.expr else {
-            panic!("expected canonical zero");
-        };
-        assert!(value.is_zero());
-        assert_eq!(value.scale(), 0);
-
-        let nonremovable = format!("0.{}1", "0".repeat(28));
-        let error = analyze_error(&format!(
-            "fn value() -> decimal {{ return {nonremovable}; }}"
-        ));
-        assert_eq!(error.code, "E_DECIMAL_SCALE_OVERFLOW");
-    }
-
-    #[test]
-    fn int_literal_accepts_both_signed_512_bit_endpoints_and_rejects_neighbors() {
-        fn decimal_plus_one(value: &str) -> String {
-            let mut digits = value.as_bytes().to_vec();
-            let mut carry = true;
-            for digit in digits.iter_mut().rev() {
-                if !carry {
-                    break;
-                }
-                if *digit == b'9' {
-                    *digit = b'0';
-                } else {
-                    *digit += 1;
-                    carry = false;
-                }
-            }
-            if carry {
-                digits.insert(0, b'1');
-            }
-            String::from_utf8(digits).expect("decimal digits")
-        }
-
-        let mut maximum_bytes = vec![0xff; 64];
-        maximum_bytes[63] = 0x7f;
-        let maximum = BigInt::from_twos_bytes(&maximum_bytes).expect("signed 512-bit maximum");
-        let mut minimum_bytes = vec![0; 64];
-        minimum_bytes[63] = 0x80;
-        let minimum = BigInt::from_twos_bytes(&minimum_bytes).expect("signed 512-bit minimum");
-
-        let maximum_expression =
-            returned_expr(&format!("fn value() -> int {{ return {maximum}; }}"));
-        assert!(matches!(maximum_expression.expr, ExprKind::IntLiteral(value) if value == maximum));
-        let minimum_expression =
-            returned_expr(&format!("fn value() -> int {{ return {minimum}; }}"));
-        assert!(matches!(minimum_expression.expr, ExprKind::IntLiteral(value) if value == minimum));
-
-        let above = decimal_plus_one(&maximum.to_string());
-        let below_magnitude = decimal_plus_one(minimum.to_string().trim_start_matches('-'));
-        for source in [
-            format!("fn value() -> int {{ return {above}; }}"),
-            format!("fn value() -> int {{ return -{below_magnitude}; }}"),
-        ] {
-            let error = parse(&source).expect_err("neighbor outside signed 512-bit range");
-            assert!(error.contains("E_INT_LITERAL_OVERFLOW"), "{error}");
-        }
-    }
-
-    #[test]
-    fn decimal_literal_accepts_signed_minimum_after_combining_unary_minus() {
-        let mut minimum_bytes = vec![0; MAX_MANTISSA_BYTES];
-        minimum_bytes[MAX_MANTISSA_BYTES - 1] = 0x80;
-        let minimum = BigInt::from_twos_bytes(&minimum_bytes).expect("signed 512-bit minimum");
-        let magnitude = minimum.to_string().trim_start_matches('-').to_owned();
-
-        let expression = returned_expr(&format!(
-            "fn value() -> decimal {{ return -{magnitude}.0; }}"
-        ));
-        assert!(matches!(
-            expression.expr,
-            ExprKind::DecimalLiteral { ref value, .. }
-                if value.mantissa() == &minimum && value.scale() == 0
-        ));
-
-        let error = analyze_error(&format!(
-            "fn value() -> decimal {{ return {magnitude}.0; }}"
-        ));
-        assert_eq!(error.code, "E_DECIMAL_MANTISSA_OVERFLOW");
-    }
-
-    #[test]
-    fn decimal_literal_ignores_leading_zeroes_before_width_checks() {
-        let expression = returned_expr(&format!(
-            "fn value() -> decimal {{ return {}1e1; }}",
-            "0".repeat(1_000)
-        ));
-        assert!(matches!(
-            expression.expr,
-            ExprKind::DecimalLiteral { ref value, .. } if value.to_string() == "10"
-        ));
-    }
-
-    #[test]
-    fn exact_constant_numeric_arithmetic_uses_runtime_primitives() {
-        for (source, expected) in [
-            ("1.20 + 2.3", "3.5"),
-            ("5.0 - 1.25", "3.75"),
-            ("1.5 * 2.0", "3"),
-            ("1.0 / 8.0", "0.125"),
-        ] {
-            let expression =
-                returned_expr(&format!("fn value() -> decimal {{ return {source}; }}"));
-            let ExprKind::DecimalLiteral { value, .. } = expression.expr else {
-                panic!("constant decimal expression {source} must fold");
-            };
-            assert_eq!(value.to_string(), expected);
-        }
-
-        for (source, expected_code) in [
-            (
-                "fn value() -> quantity { return 1 - 2; }",
-                "E_QUANTITY_UNDERFLOW",
-            ),
-            (
-                "fn value() -> decimal { return 1.0 / 0.0; }",
-                "E_DIVISION_BY_ZERO",
-            ),
-            (
-                "fn value() -> decimal { return 1.0 / 3.0; }",
-                "E_REPEATING_DECIMAL",
-            ),
-            (
-                "fn value() -> decimal { return 0.000000000000001 * 0.000000000000001; }",
-                "E_DECIMAL_SCALE_OVERFLOW",
-            ),
-        ] {
-            let error = analyze_error(source);
-            assert_eq!(error.code, expected_code, "{}", error.message);
-        }
-    }
-
-    #[test]
-    fn exact_literals_inherit_decimal_and_quantity_expression_context() {
-        let program = parse(
-            "const decimal EIGHTH = 1 / 8; \
-             fn value(quantity balance) -> (bool, quantity, quantity) { \
-                 return (balance == 0, balance + 1, balance * 2); \
-             } \
-             fn tuple_literals() -> (decimal, quantity) { \
-                 return (1 / 8, 2); \
-             }",
-        )
-        .expect("parse contextual numeric literals");
-        analyze(&program).expect("exact literals must inherit their numeric expression context");
-
-        let repeating = analyze_error("const decimal THIRD = 1 / 3;");
-        assert_eq!(repeating.code, "E_REPEATING_DECIMAL");
-
-        let underflow = analyze_error("const quantity INVALID = 1 - 2;");
-        assert_eq!(underflow.code, "E_QUANTITY_UNDERFLOW");
-
-        let negative = analyze_error("const quantity INVALID = -1;");
-        assert_eq!(negative.code, "E_NEGATIVE_QUANTITY");
-
-        let scaled =
-            returned_expr("fn scaled(quantity balance) -> quantity { return balance / 2; }");
-        assert_eq!(scaled.ty, Type::Quantity);
-        let ratio = returned_expr("fn ratio(quantity balance) -> decimal { return balance / 2; }");
-        assert_eq!(ratio.ty, Type::Decimal);
-    }
-
-    include!("semantic/tests/numeric_rounding_modes.rs");
-
-    #[test]
-    fn unknown_rounding_spellings_are_rejected() {
-        for mode in ["nearest", "bankers", "nearest_toward"] {
-            let error = analyze_error(&format!(
-                "fn value() -> decimal {{ 1.0.div_round(\
-                    divisor: 8.0, scale: 2, mode: Rounding::{mode}) }}"
-            ));
-            assert_eq!(error.code, "E_NUMERIC_ROUNDING_MODE", "mode={mode}");
-            assert_eq!(
-                error.message,
-                format!(
-                    "decimal.div_round mode must be one of {}",
-                    V1_ROUNDING_PATHS.join(", ")
-                ),
-                "mode={mode}",
-            );
-        }
-    }
-
-    #[test]
-    fn rounded_numeric_methods_reject_noncanonical_signatures() {
-        let positional = analyze_error(
-            "fn value(decimal input) -> decimal { \
-                input.div_round(2.0, 2, Rounding::nearest_even) }",
-        );
-        assert_eq!(positional.code, "E_NAMED_ARGUMENTS_REQUIRED");
-
-        let int_receiver = analyze_error(
-            "fn value(int input) -> decimal { \
-                input.div_round( \
-                    divisor: 2.0, scale: 2, mode: Rounding::nearest_even) }",
-        );
-        assert_eq!(int_receiver.code, "E_NUMERIC_ROUND_RECEIVER");
-
-        let decimal_ratio = analyze_error(
-            "fn value(decimal input, quantity divisor) -> decimal { \
-                input.ratio_round( \
-                    divisor: divisor, scale: 2, mode: Rounding::nearest_even) }",
-        );
-        assert_eq!(decimal_ratio.code, "E_NUMERIC_ROUND_RECEIVER");
-
-        for scale in ["-1", "29"] {
-            let error = analyze_error(&format!(
-                "fn value(decimal input) -> decimal {{ \
-                    input.div_round( \
-                        divisor: 2.0, scale: {scale}, mode: Rounding::nearest_even) }}"
-            ));
-            assert_eq!(error.code, "E_INVALID_SCALE", "scale={scale}");
-        }
-    }
-
-    #[test]
-    fn named_numeric_conversions_preserve_failure_and_rounding_policy() {
-        let recoverable = returned_expr(
-            "fn convert(decimal value) -> Result<quantity, int> { \
-                return quantity::try_from_decimal(value: value); }",
-        );
-        assert_eq!(
-            recoverable.ty,
-            Type::Result(Box::new(Type::Quantity), Box::new(Type::Int))
-        );
-        assert!(matches!(recoverable.expr, ExprKind::NumericTryCast { .. }));
-
-        let truncated =
-            returned_expr("fn value() -> int { return decimal::to_int_trunc(value: -1.9); }");
-        assert!(
-            matches!(truncated.expr, ExprKind::IntLiteral(ref value) if value.try_to_i64() == Some(-1))
-        );
-        let rounded = returned_expr(
-            "fn value() -> int { return decimal::to_int_round(\
-                value: 2.5, mode: Rounding::nearest_even); }",
-        );
-        assert!(
-            matches!(rounded.expr, ExprKind::IntLiteral(ref value) if value.try_to_i64() == Some(2))
-        );
-    }
-
-    #[test]
-    fn named_struct_fields_retain_source_evaluation_order() {
-        let expr = returned_expr(
-            "struct Transfer { int source, string destination, quantity amount } fn build() -> Transfer { return Transfer { amount: 10, destination: \"sink\", source: 7 }; }",
-        );
-        assert!(matches!(expr.ty, Type::Struct { ref name, .. } if name == "Transfer"));
-        let ExprKind::StructLiteral { name, fields } = expr.expr else {
-            panic!("expected typed struct literal");
-        };
-        assert_eq!(name, "Transfer");
-        assert_eq!(
-            fields
-                .iter()
-                .map(|(field, _)| field.as_str())
-                .collect::<Vec<_>>(),
-            ["amount", "destination", "source"]
-        );
-        assert!(matches!(fields[0].1.expr, ExprKind::DecimalLiteral { .. }));
-        assert!(matches!(fields[1].1.expr, ExprKind::String(ref value) if value == "sink"));
-        assert!(
-            matches!(fields[2].1.expr, ExprKind::IntLiteral(ref value) if value == &BigInt::from(7_i64))
-        );
-    }
-
-    #[test]
-    fn struct_literals_reject_unknown_missing_and_positional_fields() {
-        for (source, code) in [
-            (
-                "struct Pair { int first, string second } fn build() -> Pair { return Pair { first: 1, second: \"two\", third: 3 }; }",
-                "E_UNKNOWN_STRUCT_FIELD",
-            ),
-            (
-                "struct Pair { int first, string second } fn build() -> Pair { return Pair { first: 1 }; }",
-                "E_MISSING_STRUCT_FIELD",
-            ),
-            (
-                "struct Pair { int first, string second } fn build() -> Pair { return Pair(1, \"two\"); }",
-                "E_POSITIONAL_STRUCT",
-            ),
-        ] {
-            let error = analyze_error(source);
-            assert_eq!(error.code, code, "{}", error.message);
-        }
-    }
-
-    #[test]
-    fn named_user_call_arguments_are_reordered_to_parameter_order() {
-        let program = parse(
-            "fn target(int first, string second) -> int { return first; } fn main() -> int { return target(second: \"two\", first: 1); }",
-        )
-        .expect("parse named user call");
-        let typed = analyze(&program).expect("analyze named user call");
-        let main = typed
-            .items
-            .into_iter()
-            .find_map(|item| {
-                let TypedItem::Function(function) = item;
-                (function.name == "main").then_some(function)
-            })
-            .expect("main function");
-        let TypedStatement::Return(Some(call)) = &main.body.statements[0] else {
-            panic!("expected returned call");
-        };
-        let ExprKind::NamedCall {
-            args,
-            evaluation_order,
-            ..
-        } = &call.expr
-        else {
-            panic!("expected typed call");
-        };
-        assert!(matches!(args[0].expr, ExprKind::IntLiteral(ref value) if value == &BigInt::one()));
-        assert!(matches!(args[1].expr, ExprKind::String(ref value) if value == "two"));
-        assert_eq!(evaluation_order, &[1, 0]);
-    }
-
-    #[test]
-    fn named_user_calls_reject_unknown_missing_and_ambiguous_positional_arguments() {
-        for (source, code) in [
-            (
-                "fn target(int first, string second) {} fn main() { target(first: 1, third: \"three\"); }",
-                "E_UNKNOWN_NAMED_ARGUMENT",
-            ),
-            (
-                "fn target(int first, string second) {} fn main() { target(first: 1); }",
-                "E_MISSING_NAMED_ARGUMENT",
-            ),
-            (
-                "fn target(int left, int right) {} fn main() { target(1, 2); }",
-                "E_NAMED_ARGUMENTS_REQUIRED",
-            ),
-        ] {
-            let error = analyze_error(source);
-            assert_eq!(error.code, code, "{}", error.message);
-        }
-
-        let named =
-            parse("fn target(int left, int right) {} fn main() { target(right: 2, left: 1); }")
-                .expect("parse repeated-type named call");
-        analyze(&named).expect("named repeated-type call should type-check");
-    }
-
-    #[test]
-    fn named_argument_plans_reject_optional_holes_without_compacting_abi_slots() {
-        let parameters = vec![
-            "required".to_owned(),
-            "first_optional".to_owned(),
-            "second_optional".to_owned(),
-        ];
-        let required = [true, false, false];
-        let args = vec![
-            Expr::IntLiteral(BigInt::one()),
-            Expr::IntLiteral(BigInt::from(3_u32)),
-        ];
-        let names = vec!["required".to_owned(), "second_optional".to_owned()];
-        let error = reorder_call_arguments(
-            "internal_optional_fixture",
-            &args,
-            Some(&names),
-            false,
-            &parameters,
-            &required,
-            None,
-        )
-        .expect_err("a later optional argument cannot occupy an earlier omitted ABI slot");
-        assert_eq!(error.code, "E_NAMED_ARGUMENT_HOLE");
-        assert!(error.message.contains("first_optional"));
-        assert!(error.message.contains("second_optional"));
-
-        let trailing_names = vec!["required".to_owned()];
-        let trailing = reorder_call_arguments(
-            "internal_optional_fixture",
-            &args[..1],
-            Some(&trailing_names),
-            false,
-            &parameters,
-            &required,
-            None,
-        )
-        .expect("omitting only a trailing optional suffix remains canonical");
-        assert_eq!(trailing.ordered.len(), 1);
-        assert_eq!(trailing.evaluation_order, [0]);
-
-        let interior_optional_parameters = vec![
-            "required".to_owned(),
-            "optional_payload".to_owned(),
-            "required_trailer".to_owned(),
-        ];
-        let interior_required = [true, false, true];
-        let interior_args = vec![
-            Expr::IntLiteral(BigInt::one()),
-            Expr::IntLiteral(BigInt::from(2_u32)),
-        ];
-        let interior_names = vec!["required".to_owned(), "required_trailer".to_owned()];
-        let interior = reorder_call_arguments(
-            "compacted_optional_fixture",
-            &interior_args,
-            Some(&interior_names),
-            false,
-            &interior_optional_parameters,
-            &interior_required,
-            None,
-        )
-        .expect("a required trailer unambiguously follows an omitted optional payload");
-        assert_eq!(interior.ordered.len(), 2);
-        assert_eq!(interior.evaluation_order, [0, 1]);
-    }
-
-    #[test]
-    fn privileged_and_effectful_calls_with_three_parameters_require_names() {
-        let privileged = analyze_error(
-            "kotoage fn publish(int first, string second, bool third) authorize(\"Publish\") {} fn main() { publish(1, \"two\", true); }",
-        );
-        assert_eq!(privileged.code, "E_NAMED_ARGUMENTS_REQUIRED");
-
-        let effectful = analyze_error(
-            "fn main(AccountId account, Name key, Json value) { ledger::account::set_detail(account, key, value); }",
-        );
-        assert_eq!(effectful.code, "E_NAMED_ARGUMENTS_REQUIRED");
-
-        let transitive = analyze_error(
-            "fn sink(AccountId account, Name key, Json value) { ledger::account::set_detail(account: account, key: key, value: value); } fn wrapper(AccountId account, Name key, Json value) { sink(account: account, key: key, value: value); } fn main(AccountId account, Name key, Json value) { wrapper(account, key, value); }",
-        );
-        assert_eq!(transitive.code, "E_NAMED_ARGUMENTS_REQUIRED");
-    }
-
-    #[test]
-    fn named_method_arguments_do_not_mix_with_the_receiver() {
-        let program = parse(
-            "fn lookup(Json object, Name key) -> Option<int> { return object.get_int(key: key); }",
-        )
-        .expect("parse named method call");
-        analyze(&program).expect("implicit receiver must not count as a positional argument");
-    }
-
-    #[test]
-    fn pagination_calls_require_offset_and_limit_names() {
-        let positional =
-            analyze_error("fn page(bytes path) -> bytes { return state::keys(path, 0, 10); }");
-        assert_eq!(positional.code, "E_NAMED_ARGUMENTS_REQUIRED");
-
-        let named = parse(
-            "fn page(bytes path) -> bytes { return state::keys(limit: 10, path: path, offset: 0); }",
-        )
-        .expect("parse named pagination call");
-        analyze(&named).expect("named pagination call should type-check");
-    }
-
-    #[test]
-    fn durable_state_calls_reject_legacy_name_path_carriers() {
-        for source in [
-            "fn read() { let _value = state::get(Name::parse(\"legacy\")); }",
-            "fn write(bytes value) { state::set(path: Name::parse(\"legacy\"), value: value); }",
-            "fn delete() { state::delete(Name::parse(\"legacy\")); }",
-            "fn scan() { let _keys = state::keys(path: Name::parse(\"legacy\"), offset: 0, limit: 1); }",
-        ] {
-            let error = analyze_error(source);
-            assert_eq!(error.code, "K2003", "{source}");
-            assert!(
-                error.message.contains("bytes StatePath"),
-                "{source}: {}",
-                error.message
-            );
-        }
-
-        let canonical = parse(
-            "fn read(Name base) -> bytes { let bytes path = base.path(1); return state::get(path); }",
-        )
-        .expect("parse StatePath-producing helper");
-        analyze(&canonical).expect("base.path must produce a state-call-compatible bytes value");
-    }
-
-    #[test]
-    fn state_path_method_rejects_wrong_receiver_and_segment_types() {
-        for source in [
-            "fn invalid(string base) { let _path = base.path(1); }",
-            "fn invalid(Name base) { let _path = base.path(true); }",
-        ] {
-            let error = analyze_error(source);
-            assert_eq!(error.code, "K2003", "{source}");
-            assert_eq!(error.message, "path expects (Name, int|bytes)", "{source}");
-        }
-    }
-
-    #[test]
-    fn duplicate_top_level_declarations_are_rejected() {
-        let cases = [
-            (
-                "fn repeated() {} fn repeated() {}",
-                "duplicate function `repeated`",
-            ),
-            (
-                "struct Repeated { int value; } struct Repeated { int value; }",
-                "duplicate type `Repeated`",
-            ),
-            (
-                "state int repeated; state int repeated;",
-                "duplicate state `repeated`",
-            ),
-            (
-                "const int repeated = 1; const int repeated = 2;",
-                "duplicate const `repeated`",
-            ),
-        ];
-
-        for (source, expected) in cases {
-            let err = analyze_error(source);
-            assert_eq!(err.message, expected);
-        }
-    }
-
-    #[test]
-    fn cross_kind_declaration_collisions_are_rejected() {
-        let err = analyze_error("struct Shared { int value; } fn Shared() {}");
-        assert_eq!(err.code, "E_DUPLICATE_DECLARATION");
-        assert_eq!(
-            err.message,
-            "declaration name `Shared` is already used by a type"
-        );
-    }
-
-    #[test]
-    fn compiler_owned_declaration_names_are_rejected() {
-        for (source, expected) in [
-            (
-                "fn account_id(string value) -> int { return 1; }",
-                "function `account_id` uses a compiler-reserved name",
-            ),
-            (
-                "fn __kotodama_link_private() {}",
-                "function `__kotodama_link_private` uses a compiler-reserved name",
-            ),
-            (
-                "struct Option { int value; }",
-                "type `Option` uses a compiler-reserved name",
-            ),
-        ] {
-            let error = analyze_error(source);
-            assert_eq!(error.code, "E_RESERVED_DECLARATION");
-            assert_eq!(error.message, expected);
-        }
-    }
-
-    #[test]
-    fn duplicate_function_parameters_are_rejected() {
-        let err = analyze_error("fn repeated(int value, bool value) {}");
-        assert_eq!(
-            err.message,
-            "duplicate parameter `value` in function `repeated`"
-        );
-    }
-
-    #[test]
-    fn duplicate_struct_fields_are_rejected() {
-        let err = analyze_error("struct Repeated { int value; bool value; }");
-        assert_eq!(err.message, "duplicate field `value` in type `Repeated`");
-    }
-
-    #[test]
-    fn error_codes_are_contract_global_and_require_is_typed() {
-        let duplicate = analyze_error(
-            "error enum Payment { Unauthorized = 1001 } \
-             error enum Settlement { Expired = 1001 }",
-        );
-        assert_eq!(
-            duplicate.message,
-            "error code 1001 is assigned to both `Payment::Unauthorized` and `Settlement::Expired`"
-        );
-
-        let accepted = parse(
-            "error enum Payment { Unauthorized = 1001 } \
-             fn pay(bool allowed) { require(allowed, Payment::Unauthorized); }",
-        )
-        .expect("parse typed require");
-        let typed = analyze(&accepted).expect("declared error variant is accepted");
-        assert_eq!(typed.error_codes.len(), 1);
-        assert_eq!(typed.error_codes[0].namespace, "Payment");
-        assert_eq!(typed.error_codes[0].name, "Unauthorized");
-        assert_eq!(typed.error_codes[0].code, 1001);
-
-        for invalid in [
-            "require(true);",
-            "require(true, 1001);",
-            "require(true, \"unauthorized\");",
-            "require(true, Payment::Missing);",
-        ] {
-            let program = parse(&format!(
-                "error enum Payment {{ Unauthorized = 1001 }} fn pay() {{ {invalid} }}"
-            ))
-            .expect("invalid require shape still parses");
-            let error = analyze(&program).expect_err("untyped require must fail");
-            assert!(
-                error.message.contains("require") || error.message.contains("error variant"),
-                "unexpected error for `{invalid}`: {error:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn semantic_analysis_rejects_ast_parameters_without_types() {
-        let mut program = parse("fn f(int value) {}").expect("parse typed parameter");
-        let Item::Function(function) = &mut program.items[0] else {
-            panic!("expected function")
-        };
-        function.params[0].ty = None;
-        let err = analyze(&program).expect_err("typeless parameter AST must be rejected");
-        assert_eq!(err.message, "parameter `value` requires an explicit type");
-    }
-
-    #[test]
-    fn semantic_analysis_rejects_ast_consts_without_types() {
-        let mut program = parse("const int VALUE = 1;").expect("parse typed const");
-        let Item::Const(declaration) = &mut program.items[0] else {
-            panic!("expected const")
-        };
-        declaration.ty = None;
-        let err = analyze(&program).expect_err("typeless const AST must be rejected");
-        assert_eq!(err.message, "const `VALUE` requires an explicit type");
-    }
-
-    #[test]
-    fn unknown_path_and_generic_types_are_rejected() {
-        let path_err = analyze_error("fn use_missing(Missing value) {}");
-        assert_eq!(path_err.message, "unknown type `Missing`");
-
-        let generic_err = analyze_error("fn generic(Missing<int> value) {}");
-        assert_eq!(generic_err.message, "unknown generic type `Missing`");
-    }
-
-    #[test]
-    fn opaque_host_capability_types_are_not_source_types() {
-        for name in [
-            "AxtDescriptor",
-            "AssetHandle",
-            "ProofBlob",
-            "SoracloudRequest",
-            "SoracloudResponse",
-        ] {
-            let error = analyze_error(&format!("fn f({name} value) {{}}"));
-            assert_eq!(error.message, format!("unknown type `{name}`"));
-        }
-    }
-
-    #[test]
-    fn option_and_result_type_expressions_are_recognized() {
-        let context = SemanticContext::new();
-        let option = TypeExpr::Generic {
-            base: "Option".into(),
-            args: vec![TypeExpr::Path("int".into())],
-        };
-        assert_eq!(
-            convert_type_expr(&context, &option).expect("Option type"),
-            Type::Option(Box::new(Type::Int))
-        );
-
-        let result = TypeExpr::Generic {
-            base: "Result".into(),
-            args: vec![TypeExpr::Path("int".into()), TypeExpr::Path("bool".into())],
-        };
-        assert_eq!(
-            convert_type_expr(&context, &result).expect("Result type"),
-            Type::Result(Box::new(Type::Int), Box::new(Type::Bool))
-        );
-
-        let helpers = parse(
-            "fn option_helper(Option<int> value) {} \
-             fn result_helper(Result<int, bool> value) {}",
-        )
-        .expect("private helper types parse");
-        analyze(&helpers).expect("private helpers accept Option/Result parameters");
-
-        let public = parse(
-            "seiyaku Demo { kotoage fn call(Option<int> value, Result<int, bool> outcome) authorize(\"Call\") {} }",
-        )
-        .expect("public sum parameters parse");
-        analyze(&public).expect("one-shot V1 argument records support Option and Result");
-
-        let unsupported = analyze_error(
-            "seiyaku Demo { kotoage fn call(StateMap<int, int> value) authorize(\"Call\") {} }",
-        );
-        assert!(
-            unsupported
-                .message
-                .contains("unsupported V1 boundary type `StateMap<int, int>`"),
-            "unexpected error: {}",
-            unsupported.message
-        );
-    }
-
-    #[test]
-    fn forward_declared_struct_types_are_accepted() {
-        let program = parse(
-            "struct First { Second second; } \
-             struct Second { int value; } \
-             fn read(First first) -> int { return first.second.value; }",
-        )
-        .expect("source should parse");
-        analyze(&program).expect("forward-declared struct references should resolve");
-    }
-
-    #[test]
-    fn reusable_context_clears_all_declaration_registries() {
-        let context = SemanticContext::new();
-        let declared = parse(
-            "struct SessionOnly { int value; } \
-             fn read(SessionOnly value) -> int { return value.value; }",
-        )
-        .expect("declared source");
-        context.analyze(&declared).expect("first analysis");
-
-        let undeclared = parse("fn read(SessionOnly value) -> int { return value.value; }")
-            .expect("undeclared source parses");
-        let error = context
-            .analyze(&undeclared)
-            .expect_err("the previous source's type must not leak");
-        assert_eq!(error.message, "unknown type `SessionOnly`");
-
-        context
-            .analyze(&declared)
-            .expect("context remains reusable after a failed analysis");
-    }
-
-    #[test]
-    fn internal_named_struct_references_are_nominal() {
-        let alpha = Type::NamedStruct("Alpha".to_string());
-        let another_alpha = Type::NamedStruct("Alpha".to_string());
-        let beta = Type::NamedStruct("Beta".to_string());
-
-        ensure_assignable(&alpha, &another_alpha)
-            .expect("same named struct reference should be assignable");
-        let err = ensure_assignable(&alpha, &beta)
-            .expect_err("unrelated named struct references must not be assignable");
-        assert!(err.message.contains("expected Alpha, got Beta"));
-    }
-
-    #[test]
-    fn cyclic_value_structs_are_rejected_before_resolution() {
-        let direct = analyze_error("struct Node { Node next; } state Node root;");
-        assert_eq!(
-            direct.message,
-            "cyclic value struct definition: Node -> Node"
-        );
-
-        let indirect = analyze_error(
-            "struct Left { Right right; } \
-             struct Right { Left left; } \
-             state Left root;",
-        );
-        assert_eq!(
-            indirect.message,
-            "cyclic value struct definition: Left -> Right -> Left"
-        );
-    }
-
-    #[test]
-    fn get_private_input_requires_build_configured_zk_mode() {
-        let err = analyze_error("fn read() -> int { return crypto::private_input(0); }");
-        assert_eq!(
-            err.message,
-            "builtin `crypto::private_input` requires ZK mode in compiler build configuration"
-        );
-
-        let source = r#"
-            seiyaku ZkContract {
-                fn read() -> Secret<int> { return crypto::private_input(0); }
-            }
-            "#;
-        let program = parse(source).expect("ZK-enabled source should parse");
-        SemanticContext::with_zk_enabled(true)
-            .analyze(&program)
-            .expect("build-configured ZK mode should permit private input access");
-    }
-
-    #[test]
-    fn return_type_match() {
-        let ok1 = analyze(&parse("fn f() -> bool { return true; } ").unwrap());
-        assert!(ok1.is_ok());
-        let ok2 = analyze(&parse("fn g() -> int { return 1; } ").unwrap());
-        assert!(ok2.is_ok());
-        let ok3 = analyze(&parse("fn h() { return; } ").unwrap());
-        assert!(ok3.is_ok());
-    }
-
-    #[test]
-    fn return_type_mismatch() {
-        let err = analyze(&parse("fn f() -> bool { return 1; } ").unwrap());
-        assert!(err.is_err());
-        let err2 = analyze(&parse("fn h() { return 1; } ").unwrap());
-        assert!(err2.is_err());
-    }
-
-    #[test]
-    fn non_unit_must_return_all_paths() {
-        let err = analyze(&parse("fn f() -> int { if true { return 1; } } ").unwrap());
-        assert!(err.is_err());
-        let ok =
-            analyze(&parse("fn g() -> int { if true { return 1; } else { return 2; } } ").unwrap());
-        assert!(ok.is_ok());
-    }
-
-    #[test]
-    fn return_value_requires_declared_type() {
-        let err = analyze(&parse("fn f() { return 1; } ").unwrap());
-        assert!(err.is_err());
-        let ok = analyze(&parse("fn g() { return; } ").unwrap());
-        assert!(ok.is_ok());
-    }
-
-    #[test]
-    fn param_type_enforcement_primitives() {
-        // Boolean-to-integer coercion is intentionally absent from V1.
-        let bool_arithmetic = analyze(&parse("fn f(bool x) { let y = x + 1; } ").unwrap());
-        assert!(bool_arithmetic.is_err());
-        // string param cannot be used in arithmetic
-        let err2 = analyze(&parse("fn g(string s) { let y = s + 1; } ").unwrap());
-        assert!(err2.is_err());
-        // Canonical parameters always declare their type.
-        let ok = analyze(&parse("fn h(int x, int y) -> int { return x + y; } ").unwrap());
-        assert!(ok.is_ok());
-    }
-
-    #[test]
-    fn typed_id_parameters_reject_arithmetic() {
-        // Typed ledger identifiers are not numeric.
-        let err = analyze(&parse("fn f(AccountId who) { let y = who + 1; } ").unwrap());
-        assert!(err.is_err());
-        // Equality on same named struct references is allowed
-        let ok =
-            analyze(&parse("fn g(AccountId a, AccountId b) -> bool { return a == b; } ").unwrap());
-        assert!(ok.is_ok());
-    }
-
-    #[test]
-    fn tuple_bindings_flatten_members() {
-        let program = parse("fn f() { let pair = (1, 2); } ").unwrap();
-        let typed = analyze(&program).expect("analysis ok");
-        let TypedItem::Function(func) = &typed.items[0];
-        let names: Vec<String> = func
-            .body
-            .statements
-            .iter()
-            .filter_map(|stmt| match stmt {
-                TypedStatement::Let { name, .. } => Some(name.clone()),
-                _ => None,
-            })
-            .collect();
-        let suffixes: Vec<String> = names
-            .into_iter()
-            .map(|name| name.rsplit("::").next().unwrap().to_string())
-            .collect();
-        assert_eq!(suffixes, vec!["pair", "pair#0", "pair#1"]);
-    }
-
-    #[test]
-    fn struct_destructuring_uses_declaration_order_for_out_of_order_literals() {
-        let program = parse(
-            "struct Pair { int first, string second } \
-             fn f() { \
-                 let pair = Pair { second: \"two\", first: 1 }; \
-                 let (left, right) = Pair { second: \"four\", first: 3 }; \
-             }",
-        )
-        .expect("parse named struct literals");
-        let typed = analyze(&program).expect("analyze named struct literals");
-        let TypedItem::Function(function) = &typed.items[0];
-
-        let binding = |suffix: &str| {
-            function
-                .body
-                .statements
-                .iter()
-                .find_map(|statement| match statement {
-                    TypedStatement::Let { name, value }
-                        if name.rsplit("::").next() == Some(suffix) =>
-                    {
-                        Some(value)
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("missing binding `{suffix}`"))
-        };
-
-        let is_projection = |value: &TypedExpr, base: Option<&str>, index: &str| {
-            matches!(
-                &value.expr,
-                ExprKind::Member { object, field }
-                    if field == index
-                        && matches!(
-                            object.kind(),
-                            ExprKind::Ident(name)
-                                if base.is_none_or(|base| {
-                                    name.rsplit("::").next() == Some(base)
-                                })
-                        )
-            )
-        };
-        assert!(is_projection(binding("pair#0"), Some("pair"), "0"));
-        assert!(is_projection(binding("pair#1"), Some("pair"), "1"));
-        assert!(is_projection(binding("left"), None, "0"));
-        assert!(is_projection(binding("right"), None, "1"));
-    }
-
-    #[test]
-    fn state_map_iteration_accepts_pointer_keys() {
-        let program = parse(
-            "state StateMap<Name, int> Items; \
-             fn main() { \
-                 for (k, v) in Items.take(1) { \
-                     let _x = v; \
-                 } \
-             }",
-        )
-        .expect("parse state map");
-        analyze(&program).expect("canonical StateMap iteration supports typed pointer keys");
-    }
-
-    #[test]
-    fn static_state_map_iteration_limit_is_inclusive_and_fail_closed() {
-        for iteration in ["M.take(64)", "M.range(10, 74)"] {
-            let program = parse(&format!(
-                "state StateMap<int, int> M; \
-                 fn main() {{ for (key, value) in {iteration} {{ let _value = value; }} }}"
-            ))
-            .expect("boundary iteration source parses");
-            analyze(&program).unwrap_or_else(|error| {
-                panic!("boundary iteration `{iteration}` must be accepted: {error:?}")
-            });
-        }
-
-        for (iteration, expected_form) in [
-            ("M.take(65)", "StateMap.take(N)"),
-            ("M.range(10, 75)", "StateMap.range(start, end)"),
-        ] {
-            let program = parse(&format!(
-                "state StateMap<int, int> M; \
-                 fn main() {{ for (key, value) in {iteration} {{ let _value = value; }} }}"
-            ))
-            .expect("over-limit iteration source parses");
-            let error = analyze(&program).expect_err("bound above 64 must fail semantically");
-            assert_eq!(error.code, "E_ITERATION_LIMIT");
-            assert_eq!(
-                error.message,
-                format!("`{expected_form}` span 65 exceeds the Kotodama V1 limit 64")
-            );
-        }
-    }
-
-    #[test]
-    fn dynamic_map_take_rejects_non_literal_bounds() {
-        let program = parse(
-            "state StateMap<int, int> M; \
-             fn main(int n) { \
-                 for (k, v) in M.take(n) { \
-                     let _x = v; \
-                 } \
-             }",
-        )
-        .expect("parse dynamic take");
-        let error = analyze(&program).expect_err("dynamic take must fail closed in V1");
-        assert!(
-            error
-                .message
-                .contains("requires a non-negative int literal")
-        );
-    }
-
-    #[test]
-    fn dynamic_map_range_rejects_non_literal_bounds() {
-        let program = parse(
-            "state StateMap<int, int> M; \
-             fn main(int start, int end) { \
-                 for (k, v) in M.range(start, end) { \
-                     let _x = v; \
-                 } \
-             }",
-        )
-        .expect("parse dynamic range");
-        let error = analyze(&program).expect_err("dynamic range must fail closed in V1");
-        assert!(error.message.contains("requires non-negative int literals"));
-    }
-
-    #[test]
-    fn state_map_alias_is_rejected() {
-        let program = parse(
-            "state StateMap<int, int> M; \
-             fn main() { \
-                 let m = M; \
-             }",
-        )
-        .expect("parse state map alias");
-        let err = analyze(&program).expect_err("aliasing a state map should error");
-        assert_eq!(err.code, "E_STATE_MAP_ALIAS");
-    }
-
-    #[test]
-    fn state_map_reassignment_is_rejected() {
-        let program = parse(
-            "state StateMap<int, int> M; \
-             fn main() { \
-                 M = StateMap::new(); \
-             }",
-        )
-        .expect("parse state map reassignment");
-        let err = analyze(&program).expect_err("reassigning a state map should error");
-        assert_eq!(err.code, "E_STATE_MAP_ALIAS");
-    }
-
-    #[test]
-    fn state_map_cannot_be_passed_to_user_fn() {
-        let program = parse(
-            "state StateMap<int, int> M; \
-             fn f(StateMap<int, int> m) { let _x = 0; } \
-             fn main() { f(M); }",
-        )
-        .expect("parse state map arg");
-        let err = analyze(&program).expect_err("passing state map to user fn should error");
-        assert_eq!(err.code, "E_STATE_MAP_ALIAS");
-    }
-
-    #[test]
-    fn scalar_state_requires_hajimari() {
-        let err = analyze_error("state int counter; fn read() -> int { return counter; }");
-        assert_eq!(err.code, "E_STATE_HAJIMARI_REQUIRED");
-        assert_eq!(
-            err.message,
-            "seiyaku scalar state requires a `hajimari()`/`始まり()` declaration"
-        );
-    }
-
-    #[test]
-    fn scalar_state_hajimari_reports_every_missing_write() {
-        let err = analyze_error("state int first; state int second; hajimari() { first = 0; }");
-        assert_eq!(err.code, "E_STATE_HAJIMARI_INCOMPLETE");
-        assert_eq!(
-            err.message,
-            "hajimari() must initialize every scalar state on every normal return or fallthrough path; missing: second"
-        );
-    }
-
-    #[test]
-    fn scalar_state_initialization_intersects_conditional_paths() {
-        let accepted = parse(
-            "state int value; \
-             hajimari() { if true { value = 1; } else { value = 2; } }",
-        )
-        .expect("parse complete conditional hajimari");
-        analyze(&accepted).expect("both conditional paths initialize scalar state");
-
-        let err = analyze_error(
-            "state int value; \
-             hajimari() { if true { value = 1; } }",
-        );
-        assert_eq!(err.code, "E_STATE_HAJIMARI_INCOMPLETE");
-    }
-
-    #[test]
-    fn scalar_state_initialization_checks_early_returns() {
-        let err = analyze_error(
-            "state int value; \
-             hajimari() { if true { return; } value = 1; }",
-        );
-        assert_eq!(err.code, "E_STATE_HAJIMARI_INCOMPLETE");
-
-        let accepted = parse(
-            "state int value; \
-             hajimari() { if true { value = 1; return; } value = 2; }",
-        )
-        .expect("parse initialized early return");
-        analyze(&accepted).expect("every normal exit initializes scalar state");
-    }
-
-    #[test]
-    fn scalar_state_initialization_does_not_trust_optional_execution() {
-        let loop_error = analyze_error(
-            "state int value; \
-             hajimari() { for index in range(1) { value = index; } }",
-        );
-        assert_eq!(loop_error.code, "E_STATE_HAJIMARI_INCOMPLETE");
-
-        let short_circuit_error = analyze_error(
-            "state int value; \
-             fn seed() -> bool { value = 1; return true; } \
-             hajimari() { let ignored = false && seed(); }",
-        );
-        assert_eq!(short_circuit_error.code, "E_STATE_HAJIMARI_INCOMPLETE");
-    }
-
-    #[test]
-    fn scalar_state_hajimari_accepts_transitive_complete_initialization() {
-        let program = parse(
-            "state int counter; \
-             struct Ledger { int total; } \
-             state Ledger ledger; \
-             fn seed() { counter = 0; ledger = Ledger { total: 0 }; } \
-             hajimari() { seed(); }",
-        )
-        .expect("parse transitive scalar hajimari");
-        analyze(&program).expect("transitive hajimari writes should initialize every scalar state");
-    }
-
-    #[test]
-    fn map_assignment_requires_map_target() {
-        let program = parse("fn f() { let x = 1; x[0] = 2; }").expect("parse map assignment");
-        let err = analyze(&program).expect_err("non-map assignment should error");
-        assert!(err.message.contains("map assignment expects StateMap<K,V>"));
-    }
-
-    #[test]
-    fn assignment_rejects_bool_to_int() {
-        let program =
-            parse("fn f() { var int x = true; x = false; }").expect("parse bool assignment");
-        analyze(&program).expect_err("bool assignment must not coerce to int");
-    }
-
-    #[test]
-    fn immutable_local_reassignment_is_rejected() {
-        let err = analyze_error("fn f() { let value = 1; value = 2; }");
-        assert_eq!(err.code, "E_IMMUTABLE_ASSIGNMENT");
-        assert_eq!(
-            err.message,
-            "cannot assign to immutable binding `value`; declare a mutable local with `var`"
-        );
-    }
-
-    #[test]
-    fn mutable_local_reassignment_is_accepted() {
-        let program = parse("fn f() -> int { var value = 1; value += 2; return value; }")
-            .expect("parse mutable binding");
-        analyze(&program).expect("var bindings should permit reassignment");
-    }
-
-    #[test]
-    fn function_parameters_are_immutable() {
-        let err = analyze_error("fn f(int value) { value = 2; }");
-        assert_eq!(err.code, "E_IMMUTABLE_ASSIGNMENT");
-        assert_eq!(
-            err.message,
-            "cannot assign to immutable binding `value`; declare a mutable local with `var`"
-        );
-    }
-
-    #[test]
-    fn local_declarations_cannot_duplicate_or_shadow_bindings() {
-        for source in [
-            "fn f() { let value = 1; let value = 2; }",
-            "fn f(int value) { let value = 2; }",
-            "fn f() { let (left, left) = (1, 2); }",
-        ] {
-            analyze_error(source);
-        }
-    }
-
-    #[test]
-    fn parameters_and_locals_cannot_shadow_any_source_declaration() {
-        for source in [
-            "seiyaku App { fn helper() {} fn inspect(int helper) {} }",
-            "seiyaku App { struct Receipt { int value; } fn inspect() { let Receipt = 1; } }",
-            "seiyaku App { fn inspect() { let App = 1; } }",
-        ] {
-            let program = parse(source).expect("parse global shadowing fixture");
-            let error = analyze(&program).expect_err("global shadowing must be rejected");
-            assert!(
-                error.message.contains("shadows a source declaration"),
-                "unexpected shadowing error for {source}: {error:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn source_unit_identity_cannot_be_redeclared_inside_the_unit() {
-        let program = parse("seiyaku App { fn App() {} }").expect("parse identity collision");
-        let error = analyze(&program).expect_err("unit identity collision must be rejected");
-        assert!(
-            error.message.contains("already used by a source unit"),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn break_requires_loop_context() {
-        let program = parse("fn f() { break; }").expect("parse break");
-        let err = analyze(&program).expect_err("break outside loop should error");
-        assert_eq!(err.code, "E_BREAK_OUTSIDE_LOOP");
-    }
-
-    #[test]
-    fn continue_requires_loop_context() {
-        let program = parse("fn f() { continue; }").expect("parse continue");
-        let err = analyze(&program).expect_err("continue outside loop should error");
-        assert_eq!(err.code, "E_CONTINUE_OUTSIDE_LOOP");
-    }
-
-    #[test]
-    fn state_shadowing_is_rejected_in_let() {
-        let program =
-            parse("state int counter; fn f() { let counter = 1; }").expect("parse shadowing let");
-        let err = analyze(&program).expect_err("state shadowing should error");
-        assert_eq!(err.code, "E_STATE_SHADOWED");
-    }
-
-    #[test]
-    fn state_shadowing_is_rejected_in_params() {
-        let program =
-            parse("state int counter; fn f(int counter) {}").expect("parse shadowing param");
-        let err = analyze(&program).expect_err("state shadowing should error");
-        assert_eq!(err.code, "E_STATE_SHADOWED");
-    }
-
-    #[test]
-    fn state_shadowing_is_rejected_in_map_loop_vars() {
-        let program = parse(
-            "state int counter; state StateMap<int, int> M; \
-             fn f() { for (counter, v) in M.take(1) { let _x = v; } }",
-        )
-        .expect("parse shadowing loop vars");
-        let err = analyze(&program).expect_err("state shadowing should error");
-        assert_eq!(err.code, "E_STATE_SHADOWED");
-    }
-
-    #[test]
-    fn c_style_for_is_rejected_before_semantic_analysis() {
-        for source in [
-            "fn f() { for let pair = (1, 2); pair.0 < 3; {} }",
-            "fn f() { for let i = 0; i < 1; let pair = (1, 2) {} }",
-        ] {
-            let err = parse(source).expect_err("C-style loops are outside the V1 surface");
-            assert!(err.contains("only `for item in range(end)`"));
-        }
-    }
-
-    #[test]
-    fn manually_constructed_while_ast_cannot_bypass_v1_frontend_rules() {
-        let mut program = parse("fn f() {}").expect("parse base program");
-        let Item::Function(function) = &mut program.items[0] else {
-            panic!("expected function item");
-        };
-        function.body.statements.push(Statement::While {
-            cond: Expr::Bool(true),
-            body: Block {
-                statements: Vec::new(),
-                tail: None,
-            },
-        });
-        let error = analyze(&program).expect_err("while AST must fail closed");
-        assert_eq!(error.code, "E_UNBOUNDED_LOOP");
-    }
-
-    #[test]
-    fn manually_constructed_dynamic_for_ast_cannot_bypass_v1_frontend_rules() {
-        let mut program = parse("fn f() {}").expect("parse base program");
-        let Item::Function(function) = &mut program.items[0] else {
-            panic!("expected function item");
-        };
-        function.body.statements.push(Statement::For {
-            line: 1,
-            init: Some(Box::new(Statement::Let {
-                mutable: true,
-                pat: Pattern::Name("i".to_owned()),
-                ty: None,
-                value: Expr::IntLiteral(BigInt::zero()),
-            })),
-            cond: Some(Expr::Binary {
-                op: BinaryOp::Lt,
-                left: Box::new(Expr::Ident("i".to_owned())),
-                right: Box::new(Expr::Ident("dynamic_bound".to_owned())),
-            }),
-            step: Some(Box::new(Statement::Assign {
-                name: "i".to_owned(),
-                value: Expr::Binary {
-                    op: BinaryOp::Add,
-                    left: Box::new(Expr::Ident("i".to_owned())),
-                    right: Box::new(Expr::IntLiteral(BigInt::one())),
-                },
-            })),
-            body: Block {
-                statements: Vec::new(),
-                tail: None,
-            },
-        });
-        let error = analyze(&program).expect_err("dynamic for AST must fail closed");
-        assert_eq!(error.code, "E_UNBOUNDED_LOOP");
-    }
-
-    #[test]
-    fn equality_rejects_tuple_types() {
-        let program = parse("fn f() { let a = (1, 2); let b = (1, 2); let _x = a == b; }")
-            .expect("parse tuple equality");
-        let err = analyze(&program).expect_err("tuple equality should error");
-        assert!(err.message.contains("equality is not supported"));
-    }
-
-    #[test]
-    fn pointer_constructor_accepts_string_binding() {
-        let program = parse("fn f() { let s = \"wonderland\"; let _n = Name::parse(s); }")
-            .expect("parse pointer constructor");
-        analyze(&program).expect("string binding should be allowed");
-    }
-
-    #[test]
-    fn flat_pointer_constructor_spellings_are_rejected() {
-        for (flat, canonical) in [
-            ("account_id", "AccountId::parse"),
-            ("asset_definition", "AssetDefinitionId::parse"),
-            ("asset_id", "AssetId::parse"),
-            ("nft_id", "NftId::parse"),
-            ("name", "Name::parse"),
-            ("json", "Json::parse"),
-            ("domain_id", "DomainId::parse"),
-            ("dataspace_id", "DataSpaceId::parse"),
-        ] {
-            let source = format!("fn f() {{ let _value = {flat}(\"x\"); }}");
-            let program = parse(&source).expect("flat builtin call parses before resolution");
-            let error = analyze(&program).expect_err("flat builtin spelling must fail closed");
-            assert!(
-                error
-                    .message
-                    .contains("legacy or non-canonical builtin spelling"),
-                "{error:?}"
-            );
-            assert!(error.message.contains(canonical), "{error:?}");
-        }
-    }
-
-    #[test]
-    fn flat_builtin_spellings_are_rejected_in_favour_of_namespaces() {
-        for (flat_call, canonical) in [
-            ("wrapping_add(left: 1, right: 2)", "math::wrapping_add"),
-            ("info(1)", "debug::info"),
-            ("assert(true)", "test::assert"),
-            ("assert_eq(actual: 1, expected: 1)", "test::assert_eq"),
-            ("actor_account(\"issuer\")", "test::actor_account"),
-            (
-                "invoke_entrypoint(\"run\", Json::parse(\"{}\"))",
-                "test::invoke_kotoage",
-            ),
-            ("trigger_event()", "context::trigger_event"),
-        ] {
-            let source = format!("fn f() {{ let _value = {flat_call}; }}");
-            let program = parse(&source).expect("flat builtin call parses before resolution");
-            let error = SemanticContext::with_capabilities(false, true)
-                .analyze(&program)
-                .expect_err("flat builtin spelling must fail closed");
-            assert!(
-                error
-                    .message
-                    .contains("legacy or non-canonical builtin spelling"),
-                "{error:?}"
-            );
-            assert!(error.message.contains(canonical), "{error:?}");
-        }
-    }
-
-    #[test]
-    fn japanese_branded_capability_segments_normalize_to_the_canonical_registry() {
-        let program = parse(
-            r#"
-            seiyaku BrandedCapabilities {
-                kotoage fn inspect() authorize("Inspect") {
-                    let _selector = context::言挙げ();
-                    ledger::誓約::grant_kotoage(
-                        account: context::authority(),
-                        言挙げ: "inspect",
-                    );
-                }
-            }
-            "#,
-        )
-        .expect("parse Japanese branded capability path");
-        analyze(&program).expect("Japanese capability segments must resolve canonically");
-    }
-
-    #[test]
-    fn canonical_builtin_diagnostics_replace_only_identifier_tokens() {
-        assert_eq!(
-            replace_identifier_token(
-                "info expects a value; compiler configuration is unchanged",
-                "info",
-                "debug::info",
-            ),
-            "debug::info expects a value; compiler configuration is unchanged"
-        );
-        assert_eq!(
-            replace_identifier_token(
-                "__invoke_entrypoint__run targets invoke_entrypoint",
-                "invoke_entrypoint",
-                "test::invoke_kotoage",
-            ),
-            "__invoke_entrypoint__run targets test::invoke_kotoage"
-        );
-    }
-
-    #[test]
-    fn for_body_bindings_do_not_escape_loop() {
-        let program = parse(
-            "fn f() { \
-                for i in range(1) { \
-                    let x = 1; \
-                } \
-                let _y = x; \
-            }",
-        )
-        .expect("parse for loop");
-        let err = analyze(&program).expect_err("body bindings should not escape");
-        assert!(err.message.contains("undefined variable"));
-    }
-
-    #[test]
-    fn tuple_pattern_requires_tuple_type() {
-        let program = parse("fn f() { let (a, b) = 1; }").expect("parse tuple pattern");
-        let err = analyze(&program).expect_err("non-tuple destructuring should error");
-        assert!(err.message.contains("tuple destructuring expects a tuple"));
-    }
-
-    #[test]
-    fn tuple_pattern_requires_arity_match() {
-        let program = parse("fn f() { let (a, b, c) = (1, 2); }").expect("parse tuple pattern");
-        let err = analyze(&program).expect_err("tuple arity mismatch should error");
-        assert!(
-            err.message
-                .contains("tuple destructuring expects 2 bindings")
-        );
-    }
-
-    #[test]
-    fn struct_pattern_requires_arity_match() {
-        let program = parse(
-            "struct Pair { int a, int b } \
-             fn f() { let (a) = Pair { a: 1, b: 2 }; }",
-        )
-        .expect("parse struct pattern");
-        let err = analyze(&program).expect_err("struct arity mismatch should error");
-        assert!(
-            err.message
-                .contains("struct destructuring expects 2 bindings")
-        );
-    }
-
-    #[test]
-    fn assert_rejects_extra_args() {
-        let program = parse("fn f() { test::assert(true, false); }").expect("parse assert");
-        let err = SemanticContext::with_capabilities(false, true)
-            .analyze(&program)
-            .expect_err("assert message type should error");
-        assert!(
-            err.message
-                .contains("assert expects (bool) or (bool, string|int)")
-        );
-    }
-
-    #[test]
-    fn in_memory_map_constructor_is_rejected() {
-        let program = parse("fn f() { let StateMap<Name, int> m = StateMap::new(); let _x = m; }")
-            .expect("parse StateMap::new");
-        let err = analyze(&program).expect_err("V1 StateMap values must be durable state");
-        assert!(
-            err.message
-                .contains("StateMap values may only refer directly to top-level durable state")
-                || err.code == "E_STATE_MAP_ALIAS"
-                || err
-                    .message
-                    .contains("unknown function or builtin `StateMap::new`"),
-            "unexpected error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn bytes_equality_is_allowed() {
-        let program =
-            parse(r#"fn f() { let bytes b = b"hi"; let bytes c = b"hi"; let _x = b == c; }"#)
-                .expect("parse bytes equality");
-        analyze(&program).expect("bytes equality should be allowed");
-    }
-
-    #[test]
-    fn bytes_literal_types_as_bytes() {
-        let program = parse(r#"fn f() { let bytes b = b"ab"; }"#).expect("parse bytes literal");
-        let typed = analyze(&program).expect("analyze bytes literal");
-        let TypedItem::Function(f) = &typed.items[0];
-        let stmt = f.body.statements.first().expect("statement present");
-        match stmt {
-            TypedStatement::Let { value, .. } => {
-                assert!(matches!(value.expr, ExprKind::Bytes(_)));
-                assert_eq!(value.ty, Type::Bytes);
-            }
-            other => panic!("expected let statement, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn state_map_key_type_is_validated() {
-        let program = parse("state StateMap<Json, int> M; fn f() {}").expect("parse state map");
-        let err = analyze(&program).expect_err("state map key should be validated");
-        assert!(
-            err.message
-                .contains("StateMap key type `Json` is not supported"),
-            "unexpected error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn durable_state_map_key_domain_matches_generated_policy() {
-        let supported = [
-            Type::Int,
-            Type::Decimal,
-            Type::Quantity,
-            Type::Bool,
-            Type::String,
-            Type::Bytes,
-            Type::DataSpaceId,
-            Type::AccountId,
-            Type::AssetDefinitionId,
-            Type::AssetId,
-            Type::NftId,
-            Type::DomainId,
-            Type::Name,
-        ];
-        let expected_names = V1_STATE_MAP_KEY_TYPE_NAMES
-            .iter()
-            .map(|name| (*name).to_owned())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            supported.iter().map(type_name).collect::<Vec<_>>(),
-            expected_names
-        );
-        assert!(supported.iter().all(is_supported_durable_key_type));
-
-        for unsupported in [
-            Type::Json,
-            Type::AxtDescriptor,
-            Type::AssetHandle,
-            Type::ProofBlob,
-            Type::SoracloudRequest,
-            Type::SoracloudResponse,
-        ] {
-            assert!(
-                !is_supported_durable_key_type(&unsupported),
-                "{} must not enter the durable key ABI",
-                type_name(&unsupported)
-            );
-        }
-    }
-
-    #[test]
-    fn field_assignment_is_rejected() {
-        let program = parse("fn f() { let t = (1, 2); t.0 = 3; }").expect("parse field assignment");
-        let err = analyze(&program).expect_err("field assignment should error");
-        assert!(err.message.contains("assignment target must be"));
-    }
-
-    #[test]
-    fn info_accepts_int() {
-        let program = parse("fn f() { debug::info(42); }").expect("parse info");
-        analyze(&program).expect("info should accept int");
-    }
-
-    #[test]
-    fn view_entrypoints_reject_observable_debug_logging() {
-        let program = parse("seiyaku Demo { view fn inspect() { debug::info(42); } }")
-            .expect("parse debug logging in a view");
-        let error = analyze(&program).expect_err("views must not emit observable logs");
-        assert!(
-            error.message.contains("view") && error.message.contains("host side effects"),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn vector_length_control_is_not_a_source_builtin() {
-        let program = parse("fn f() { runtime::set_vector_length(8); }").expect("parse setvl");
-        let error = analyze(&program).expect_err("vector metadata is compiler-owned");
-        assert!(
-            error
-                .message
-                .contains("unknown function or builtin `runtime::set_vector_length`"),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn trigger_event_accepts_no_args() {
-        let program = parse(
-            "fn f() { let ev = context::trigger_event(); let _kind = ev.get_name(Name::parse(\"kind\")); }",
-        )
-        .expect("parse trigger_event");
-        analyze(&program).expect("trigger_event should type-check");
-    }
-
-    #[test]
-    fn public_entrypoints_reject_trigger_event() {
-        let program = parse(
-            "seiyaku Demo { kotoage fn f() authorize(\"InspectTrigger\") { let _ev = context::trigger_event(); } }",
-        )
-            .expect("parse public trigger_event");
-        let err = analyze(&program).expect_err("public trigger_event should fail");
-        assert!(
-            err.message
-                .contains("cannot use `context::trigger_event` here"),
-            "unexpected error message: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn trigger_callbacks_accept_trigger_event_payload_helpers() {
-        let program = parse(
-            r#"
-            seiyaku Demo {
-                kotoage fn run() authorize("RunTrigger") {
-                    let ev = context::trigger_event();
-                    let _escrow_id = ev.get_name(Name::parse("escrow_id"));
-                    let _condition_code = ev.get_int(Name::parse("condition_code"));
-                }
-
-                trigger wake -> run {
-                    on execute trigger wake;
-                }
-            }
-            "#,
-        )
-        .expect("parse trigger callback trigger_event");
-        analyze(&program).expect("trigger callback trigger_event should type-check");
-    }
-
-    #[test]
-    fn namespaced_trigger_callback_does_not_require_local_entrypoint() {
-        let program = parse(
-            r#"
-            seiyaku Demo {
-                kotoage fn arm() authorize("ArmTrigger") {}
-
-                trigger wake -> callee::run {
-                    on time pre_commit;
-                }
-            }
-            "#,
-        )
-        .expect("parse namespaced trigger callback");
-
-        analyze(&program).expect("namespaced trigger callback target is resolved at activation");
-    }
-
-    #[test]
-    fn namespaced_trigger_callback_does_not_mark_local_function_as_trigger_callback() {
-        let program = parse(
-            r#"
-            seiyaku Demo {
-                kotoage fn arm() authorize("ArmTrigger") {}
-                kotoage fn run() authorize("RunTrigger") {
-                    let _ev = context::trigger_event();
-                }
-
-                trigger wake -> callee::run {
-                    on time pre_commit;
-                }
-            }
-            "#,
-        )
-        .expect("parse namespaced trigger callback");
-        let err = analyze(&program)
-            .expect_err("remote trigger callback must not permit local trigger_event access");
-
-        assert!(
-            err.message
-                .contains("cannot use `context::trigger_event` here"),
-            "unexpected error message: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn invoke_entrypoint_accepts_test_functions() {
-        let program = parse(
-            r#"
-            seiyaku Demo {
-                kotoage fn run(int count) -> int authorize("Run") { return count + 1; }
-
-                #[test]
-                fn drive_run() {
-                    let next = test::invoke_kotoage("run", Json::parse("{\"count\": 7}"));
-                    test::assert_eq(actual: next, expected: 8);
-                }
-            }
-            "#,
-        )
-        .expect("parse invoke_entrypoint");
-        analyze_test(&program).expect("invoke_entrypoint in tests should type-check");
-    }
-
-    #[test]
-    fn invoke_entrypoint_rejects_non_test_functions() {
-        let program = parse(
-            r#"
-            seiyaku Demo {
-                kotoage fn run(int count) -> int authorize("Run") { return count; }
-
-                fn helper() {
-                    let _next = test::invoke_kotoage("run", Json::parse("{\"count\": 7}"));
-                }
-            }
-            "#,
-        )
-        .expect("parse non-test invoke_entrypoint");
-        let err = analyze_test(&program).expect_err("non-test invoke_entrypoint should fail");
-        assert!(err.message.contains("only available inside #[test]"));
-    }
-
-    #[test]
-    fn invoke_entrypoint_accepts_name_literal_target() {
-        let program = parse(
-            r#"
-            seiyaku Demo {
-                kotoage fn run(int count) -> int authorize("Run") { return count + 1; }
-
-                #[test]
-                fn drive_run() {
-                    let next = test::invoke_kotoage(Name::parse("run"), Json::parse("{\"count\": 7}"));
-                    test::assert_eq(actual: next, expected: 8);
-                }
-            }
-            "#,
-        )
-        .expect("parse name literal invoke_entrypoint");
-        analyze_test(&program).expect("name literal invoke_entrypoint should type-check");
-    }
-
-    #[test]
-    fn invoke_entrypoint_rejects_non_literal_target() {
-        let program = parse(
-            r#"
-            seiyaku Demo {
-                kotoage fn run(int count) -> int authorize("Run") { return count; }
-
-                #[test]
-                fn drive_run() {
-                    let target = "run";
-                    let _next = test::invoke_kotoage(target, Json::parse("{\"count\": 7}"));
-                }
-            }
-            "#,
-        )
-        .expect("parse dynamic target invoke_entrypoint");
-        let err = analyze_test(&program).expect_err("dynamic target should fail");
-        assert!(
-            err.message
-                .contains("requires a literal public or lifecycle target")
-        );
-    }
-
-    #[test]
-    fn invoke_entrypoint_rejects_non_json_payload() {
-        let program = parse(
-            r#"
-            seiyaku Demo {
-                kotoage fn run(int count) -> int authorize("Run") { return count; }
-
-                #[test]
-                fn drive_run() {
-                    let _next = test::invoke_kotoage("run", 7);
-                }
-            }
-            "#,
-        )
-        .expect("parse non-json payload invoke_entrypoint");
-        let err = analyze_test(&program).expect_err("non-json payload should fail");
-        assert!(err.message.contains("expects a Json payload"));
-    }
-
-    #[test]
-    fn invoke_entrypoint_rejects_internal_target() {
-        let program = parse(
-            r#"
-            seiyaku Demo {
-                fn helper() -> int { return 7; }
-
-                #[test]
-                fn drive_run() {
-                    let _next = test::invoke_kotoage("helper", Json::parse("{}"));
-                }
-            }
-            "#,
-        )
-        .expect("parse internal target invoke_entrypoint");
-        let err = analyze_test(&program).expect_err("internal target should fail");
-        assert!(
-            err.message
-                .contains("may only target kotoage/view/hajimari/kaizen")
-        );
-    }
-
-    #[test]
-    fn invoke_entrypoint_as_and_actor_helpers_type_check_in_tests() {
-        let program = parse(
-            r#"
-            seiyaku Demo {
-                kotoage fn run(int count) -> int authorize("Run") { return count + 1; }
-
-                #[test]
-                fn drive_run() {
-                    let next = test::invoke_kotoage_as(
-                        actor: "issuer",
-                        kotoage: "run",
-                        arguments: Json::parse("{\"count\": 7}"),
-                    );
-                    let acct = test::actor_account("issuer");
-                    let pk = test::actor_public_key("issuer");
-                    let sig = test::actor_sign("issuer", b"demo");
-                    test::expect_reject_as(
-                        actor: "issuer",
-                        kotoage: "run",
-                        arguments: Json::parse("{\"count\": -1}"),
-                    );
-                    let _ = (next, acct, pk, sig);
-                }
-            }
-            "#,
-        )
-        .expect("parse invoke_entrypoint_as");
-        analyze_test(&program).expect("test helpers should type-check");
-    }
-
-    #[test]
-    fn invoke_entrypoint_as_accepts_tuple_returning_targets() {
-        let program = parse(
-            r#"
-            seiyaku Demo {
-                kotoage fn run(int count) -> (int, int) authorize("Run") { return (count, count + 1); }
-
-                #[test]
-                fn drive_run() {
-                    let _pair = test::invoke_kotoage_as(
-                        actor: "issuer",
-                        kotoage: "run",
-                        arguments: Json::parse("{\"count\": 7}"),
-                    );
-                }
-            }
-            "#,
-        )
-        .expect("parse tuple invoke_entrypoint_as");
-        analyze_test(&program).expect("tuple-returning target should type-check");
-    }
-
-    #[test]
-    fn standalone_test_helpers_preserve_external_entrypoint_kind() {
-        let target = parse(
-            r#"
-            seiyaku Demo {
-                hajimari() {}
-                kotoage fn run() authorize("Run") {}
-                fn helper() {}
-            }
-            "#,
-        )
-        .expect("parse target contract");
-        let signatures = SemanticContext::with_capabilities(false, true)
-            .resolve_function_signatures(&target)
-            .expect("resolve target signatures");
-
-        let accepted = parse(
-            r#"
-            module Tests {
-                #[test]
-                fn invokes_lifecycle() {
-                    test::invoke_kotoage_as(
-                        actor: "issuer",
-                        kotoage: "hajimari",
-                        arguments: Json::parse("{}"),
-                    );
-                }
-            }
-            "#,
-        )
-        .expect("parse standalone test module");
-        SemanticContext::with_capabilities(false, true)
-            .analyze_with_external_functions(&accepted, &signatures)
-            .expect("external lifecycle entrypoint should retain its kind");
-
-        let rejected = parse(
-            r#"
-            module Tests {
-                #[test]
-                fn invokes_private_helper() {
-                    test::invoke_kotoage_as(
-                        actor: "issuer",
-                        kotoage: "helper",
-                        arguments: Json::parse("{}"),
-                    );
-                }
-            }
-            "#,
-        )
-        .expect("parse private-helper test module");
-        let error = SemanticContext::with_capabilities(false, true)
-            .analyze_with_external_functions(&rejected, &signatures)
-            .expect_err("private target helper must not become an entrypoint");
-        assert_eq!(error.code(), "E_TEST_ENTRYPOINT_KIND");
-
-        let direct_call = parse(
-            r#"
-            module Tests {
-                #[test]
-                fn bypasses_contract_boundary() {
-                    run();
-                }
-            }
-            "#,
-        )
-        .expect("parse direct external-entrypoint call");
-        let error = SemanticContext::with_capabilities(false, true)
-            .analyze_with_external_functions(&direct_call, &signatures)
-            .expect_err("external entrypoints must retain the contract-call boundary");
-        assert_eq!(error.code(), "K2004");
-    }
-
-    #[test]
-    fn actor_helpers_reject_non_test_functions() {
-        let program = parse(
-            r#"
-            seiyaku Demo {
-                fn helper() {
-                    let _acct = test::actor_account("issuer");
-                }
-            }
-            "#,
-        )
-        .expect("parse non-test actor helper");
-        let err = analyze_test(&program).expect_err("actor helper outside test should fail");
-        assert!(err.message.contains("only available inside #[test]"));
-    }
-
-    #[test]
-    fn view_entrypoints_accept_explicit_json_getter_on_typed_json_parameter() {
-        let program = parse(
-            "seiyaku Demo { view fn f(Json ev) -> Option<int> { return ev.get_int(Name::parse(\"n\")); } }",
-        )
-        .expect("parse view get_int");
-        analyze(&program).expect("typed Json parameters may use explicit JSON getters");
-    }
-
-    #[test]
-    fn view_entrypoints_reject_ensure() {
-        let program = parse(
-            "seiyaku Demo { state StateMap<int, int> balances; view fn f() -> int { return balances.ensure(key: 7, default: 9); } }",
-        )
-        .expect("parse ensure");
-        let err = analyze(&program).expect_err("view ensure should fail");
-        assert!(
-            err.message
-                .contains("`view fn` functions cannot use mutating map helper `ensure`"),
-            "unexpected error message: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn view_entrypoints_accept_get_or() {
-        let program = parse(
-            "seiyaku Demo { state StateMap<int, int> balances; view fn f() -> int { return balances.get_or(key: 7, default: 9); } }",
-        )
-        .expect("parse get_or");
-        analyze(&program).expect("view get_or should type-check");
-    }
-
-    #[test]
-    fn state_map_get_returns_option_without_intercepting_user_get_function() {
-        let program = parse(
-            "seiyaku Demo { \
-                state StateMap<int, int> balances; \
-                fn get(int value) -> int { return value; } \
-                view fn lookup(int key) -> Option<int> { return balances.get(key); } \
-                view fn echo(int value) -> int { return get(value); } \
-            }",
-        )
-        .expect("parse canonical and user-defined get calls");
-        let typed = analyze(&program).expect("both get call forms should resolve unambiguously");
-        let returns = typed
-            .items
-            .iter()
-            .map(|item| match item {
-                TypedItem::Function(function) => (function.name.as_str(), function.ret_ty.clone()),
-            })
-            .collect::<HashMap<_, _>>();
-        assert_eq!(
-            returns.get("lookup"),
-            Some(&Some(Type::Option(Box::new(Type::Int))))
-        );
-        assert_eq!(returns.get("echo"), Some(&Some(Type::Int)));
-    }
-
-    #[test]
-    fn state_map_reads_require_explicit_option_handling() {
-        for (source, expected) in [
-            (
-                "seiyaku Demo { state StateMap<int, int> balances; view fn read() -> int { return balances[1]; } }",
-                "E_STATE_MAP_OPTIONAL_READ",
-            ),
-            (
-                "seiyaku Demo { state StateMap<int, int> balances; kotoage fn add() authorize(\"Write\") { balances[1] += 1; } }",
-                "E_STATE_MAP_OPTIONAL_READ",
-            ),
-            (
-                "seiyaku Demo { state StateMap<int, int> balances; view fn read() -> Option<int> { return get(balances, 1); } }",
-                "unknown function or builtin `get`",
-            ),
-        ] {
-            let program =
-                parse(source).expect("invalid StateMap read should parse before resolution");
-            let error = analyze(&program).expect_err("invalid StateMap read must fail closed");
-            if expected.starts_with("E_") {
-                assert_eq!(
-                    error.code, expected,
-                    "unexpected diagnostic code for `{source}`: {error:?}"
-                );
-            } else {
-                assert!(
-                    error.message.contains(expected),
-                    "unexpected error for `{source}`: {error:?}"
-                );
-            }
-        }
-
-        let write = parse(
-            "seiyaku Demo { state StateMap<int, int> balances; kotoage fn set(int key, int value) authorize(\"Write\") { balances[key] = value; } }",
-        )
-        .expect("parse indexed StateMap write");
-        analyze(&write).expect("simple indexed StateMap assignment must remain valid");
-    }
-
-    #[test]
-    fn state_map_remove_returns_option_for_scalar_values() {
-        let program = parse(
-            "seiyaku Demo { state StateMap<Name, int> balances; kotoage fn f(Name key) -> Option<int> authorize(\"WriteState\") { return balances.remove(key); } }",
-        )
-        .expect("parse StateMap.remove");
-        let typed = analyze(&program).expect("scalar StateMap.remove should type-check");
-        let function = typed
-            .items
-            .iter()
-            .map(|item| match item {
-                TypedItem::Function(function) => function,
-            })
-            .find(|function| function.name == "f")
-            .expect("kotoage function");
-        let (reads, writes) = function_state_accesses(function, &typed.states);
-        assert!(reads.contains("state:balances"));
-        assert!(writes.contains("state:balances"));
-    }
-
-    #[test]
-    fn view_entrypoints_reject_state_map_remove() {
-        let program = parse(
-            "seiyaku Demo { state StateMap<int, int> balances; view fn f() -> Option<int> { return balances.remove(7); } }",
-        )
-        .expect("parse StateMap.remove in view");
-        let err = analyze(&program).expect_err("view remove must fail");
-        assert!(
-            err.message
-                .contains("view function `f` cannot perform durable state mutation"),
-            "unexpected error message: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn view_entrypoints_reject_direct_durable_state_assignment() {
-        let program = parse(
-            "seiyaku Demo { state int counter; hajimari() { counter = 0; } view fn f() -> int { counter = 1; return counter; } }",
-        )
-        .expect("parse direct durable state assignment");
-        let err = analyze(&program).expect_err("view durable state assignment should fail");
-        assert!(
-            err.message
-                .contains("view function `f` cannot perform durable state mutation"),
-            "unexpected error message: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn view_entrypoints_reject_state_map_mutation() {
-        let program = parse(
-            "seiyaku Demo { state StateMap<int, int> balances; view fn f() -> int { balances[7] = 9; return 1; } }",
-        )
-        .expect("parse state map mutation");
-        let err = analyze(&program).expect_err("view state map mutation should fail");
-        assert!(
-            err.message
-                .contains("view function `f` cannot perform durable state mutation"),
-            "unexpected error message: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn view_entrypoints_reject_transitive_durable_state_mutation() {
-        let program = parse(
-            "seiyaku Demo { state int counter; hajimari() { counter = 0; } fn helper() { counter = counter + 1; } view fn f() -> int { helper(); return counter; } }",
-        )
-        .expect("parse transitive durable state mutation");
-        let err = analyze(&program).expect_err("view transitive durable mutation should fail");
-        assert!(
-            err.message.contains(
-                "view function `f` cannot call `helper` because `helper` performs durable state mutation"
-            ),
-            "unexpected error message: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn compiler_internal_builtins_are_rejected_from_source() {
-        for name in [
-            "alloc",
-            "domain",
-            "blob",
-            "norito_bytes",
-            "soracloud_request",
-            "soracloud_response",
-            "grow_heap",
-            "debug_print",
-            "debug_log",
-            "setvl",
-            "keys_take2",
-            "values_take2",
-            "keys_values_take2",
-            "get_merkle_path",
-            "get_merkle_compact",
-            "get_register_merkle_compact",
-            "pointer_to_norito",
-            "json_set_int_direct",
-            "json_set_account_id_direct",
-            "json_get_int_direct",
-            "json_get_numeric_direct",
-            "json_get_json_direct",
-            "json_get_name_direct",
-            "json_get_account_id_direct",
-            "json_get_asset_definition_id_direct",
-            "json_get_nft_id_direct",
-            "json_get_blob_hex_direct",
-            "build_path_key_norito_direct",
-            "schema_encode_direct",
-            "schema_decode_direct",
-            "schema_info_direct",
-            "numeric_to_int_direct",
-            "numeric_add_direct",
-            "numeric_sub_direct",
-            "numeric_mul_direct",
-            "numeric_div_direct",
-            "numeric_rem_direct",
-            "numeric_neg_direct",
-            "numeric_eq_direct",
-            "numeric_ne_direct",
-            "numeric_lt_direct",
-            "numeric_le_direct",
-            "numeric_gt_direct",
-            "numeric_ge_direct",
-        ] {
-            let program = parse(&format!("fn f() {{ {name}(); }}"))
-                .expect("compiler-internal builtin name should parse as a call");
-            let err = analyze(&program).expect_err("internal builtin must be source-inaccessible");
-            assert!(
-                err.message.contains("compiler-internal")
-                    || err.message.contains("unknown function or builtin"),
-                "unexpected error for {name}: {}",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn generic_execute_instruction_is_not_a_builtin() {
-        let program = parse("fn f(bytes payload) { execute_instruction(payload); }")
-            .expect("unknown call should parse before semantic resolution");
-        let err = analyze(&program).expect_err("generic instruction execution must be unknown");
-        assert_eq!(
-            err.message,
-            "unknown function or builtin `execute_instruction`"
-        );
-    }
-
-    #[test]
-    fn raw_namespaced_host_bridges_are_not_builtins() {
-        for source_name in [
-            "contract::call",
-            "seiyaku::call",
-            "runtime::set_vector_length",
-            "debug::print_i64",
-            "debug::log",
-            "axt::begin",
-            "axt::touch",
-            "soracloud::read_committed_state",
-            "soracloud::read_secret",
-        ] {
-            let Ok(program) = parse(&format!("fn f() {{ {source_name}(); }}")) else {
-                assert!(matches!(source_name, "contract::call" | "seiyaku::call"));
-                continue;
-            };
-            let error = analyze(&program).expect_err("raw host bridge must fail closed");
-            assert!(
-                error.message.contains("unknown function or builtin"),
-                "unexpected error for {source_name}: {error:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn noncanonical_crypto_aliases_are_rejected() {
-        for alias in ["sm::hash", "sm::verify", "sm::seal_gcm", "sm::open_ccm"] {
-            let args = match alias {
-                "sm::hash" => "b\"x\"",
-                "sm::verify" => "b\"m\", b\"s\", b\"k\"",
-                _ => "b\"k\", b\"n\", b\"a\", b\"m\"",
-            };
-            let program = parse(&format!("fn f() {{ let _x = {alias}({args}); }}"))
-                .expect("noncanonical alias parses before semantic resolution");
-            let error = analyze(&program).expect_err("alias must not bypass canonical resolution");
-            assert_eq!(
-                error.message,
-                format!("unknown function or builtin `{alias}`")
-            );
-        }
-    }
-
-    #[test]
-    fn truncated_scalar_crypto_and_ephemeral_nullifier_calls_are_rejected_from_source() {
-        for (name, args) in [
-            ("crypto::poseidon2", "left: 1, right: 2"),
-            ("crypto::poseidon6", "a: 1, b: 2, c: 3, d: 4, e: 5, f: 6"),
-            ("crypto::pubkgen", "1"),
-            ("crypto::use_nullifier", "1"),
-        ] {
-            let program = parse(&format!("fn f() {{ let _value = {name}({args}); }}"))
-                .expect("retired scalar crypto spelling parses before resolution");
-            let error = analyze(&program).expect_err("retired source capability must fail closed");
-            assert_eq!(error.code, "K2002", "{name}: {error:?}");
-            assert_eq!(
-                error.message,
-                format!("unknown function or builtin `{name}`")
-            );
-        }
-    }
-
-    #[test]
-    fn branded_feature_diagnostics_never_leak_compiler_internal_english_names() {
-        for (source, branded, internal) in [
-            (
-                "fn f() { ledger::query::seiyaku_manifest(true); }",
-                "ledger::query::seiyaku_manifest",
-                "query_get_contract_manifest",
-            ),
-            (
-                "fn f() { ledger::query::seiyaku_instance(true); }",
-                "ledger::query::seiyaku_instance",
-                "query_get_contract_instance",
-            ),
-            (
-                "fn f() { ledger::seiyaku::grant_kotoage(1); }",
-                "ledger::seiyaku::grant_kotoage",
-                "grant_contract_entrypoint",
-            ),
-            (
-                "fn f() { ledger::seiyaku::revoke_kotoage(1); }",
-                "ledger::seiyaku::revoke_kotoage",
-                "revoke_contract_entrypoint",
-            ),
-            (
-                "fn f() { context::seiyaku_subject(1); }",
-                "context::seiyaku_subject",
-                "contract_subject",
-            ),
-            (
-                "fn f() { context::seiyaku_address(1); }",
-                "context::seiyaku_address",
-                "contract_address",
-            ),
-            (
-                "fn f() { context::kotoage(1); }",
-                "context::kotoage",
-                "entrypoint",
-            ),
-        ] {
-            let program = parse(source).expect("parse branded diagnostic fixture");
-            let error = analyze(&program).expect_err("wrong branded call must fail");
-            assert!(
-                error.message.contains(branded),
-                "missing branded spelling `{branded}`: {error:?}"
-            );
-            assert!(
-                !error.message.contains(internal),
-                "diagnostic leaked internal spelling `{internal}`: {error:?}"
-            );
-        }
-
-        for (source, branded, internal) in [
-            (
-                "seiyaku T { #[test] fn f() { test::invoke_kotoage(1); } }",
-                "test::invoke_kotoage",
-                "invoke_entrypoint",
-            ),
-            (
-                "seiyaku T { #[test] fn f() { test::invoke_kotoage_as(1); } }",
-                "test::invoke_kotoage_as",
-                "invoke_entrypoint_as",
-            ),
-        ] {
-            let program = parse(source).expect("parse branded test-helper fixture");
-            let error = analyze_test(&program).expect_err("wrong branded test call must fail");
-            assert!(error.message.contains(branded), "{error:?}");
-            assert!(!error.message.contains(internal), "{error:?}");
-        }
-    }
-
-    #[test]
-    fn language_feature_diagnostics_use_only_branded_terms() {
-        fn assert_branded(message: &str) {
-            let forbidden = ["contract", "entrypoint", "initialization", "upgrade"];
-            for word in message
-                .split(|character: char| !character.is_alphanumeric() && character != '_')
-                .filter(|word| !word.is_empty())
-            {
-                assert!(
-                    !forbidden.contains(&word.to_ascii_lowercase().as_str()),
-                    "diagnostic leaked English language-feature alias `{word}`: {message}"
-                );
-            }
-        }
-
-        for source in [
-            "module M { kotoage fn run() authorize(\"Run\") {} }",
-            "module M { view fn read() {} }",
-            "seiyaku S { fn helper() authorize(\"Run\") {} }",
-        ] {
-            let message = crate::parser::parse(source)
-                .expect_err("invalid declaration must produce a parser diagnostic");
-            assert_branded(&message);
-        }
-
-        for source in [
-            "seiyaku S { trigger wake -> missing { on time pre_commit; } }",
-            "seiyaku S { view fn read() {} trigger wake -> read { on time pre_commit; } }",
-            "seiyaku S { fn helper() {} trigger wake -> helper { on time pre_commit; } }",
-            "seiyaku S { state StateMap<int, int> values; view fn read() -> int { return values.ensure(1, 2); } }",
-            "seiyaku S { kotoage fn admin() authorize(\"Admin\") {} kotoage fn run() authorize(\"Run\") { admin(); } }",
-            "seiyaku S { state int first; state int second; hajimari() { first = 0; } }",
-        ] {
-            let program = parse(source).expect("semantic diagnostic fixture must parse");
-            let error =
-                analyze(&program).expect_err("invalid program must produce a semantic diagnostic");
-            assert_branded(&error.message);
-        }
-    }
-
-    #[test]
-    fn public_valcom_operands_are_rejected_in_favour_of_typed_secrets() {
-        let program = parse("fn f() -> int { return crypto::valcom(left: 7, right: 11); }")
-            .expect("parse public valcom call");
-        let error = SemanticContext::with_zk_enabled(true)
-            .analyze(&program)
-            .expect_err("public scalar commitment must fail closed");
-        assert_eq!(error.code, "K2003");
-        assert_eq!(
-            error.message,
-            "crypto::valcom expects two typed Secret<int|decimal|quantity> arguments"
-        );
-    }
-
-    #[test]
-    fn unshield_public_amount_is_a_quantity_with_a_narrow_v1_literal_domain() {
-        let source = |declaration: &str, amount: &str| {
-            format!(
-                r#"
-seiyaku UnshieldAmount {{
-  {declaration}
-  fn build() {{
-    let _bytes = crypto::zk::build_unshield(
-      asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"),
-      destination: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
-      amount: {amount},
-      inputs: b"0123456789abcdef0123456789abcdef",
-      backend: "halo2/ipa",
-      proof: b"proof",
-      verification_key: b"vk",
-    );
-  }}
-}}
-"#
-            )
-        };
-        let analyze_zk = |source: &str| {
-            let program = parse(source).expect("parse unshield quantity fixture");
-            SemanticContext::with_zk_enabled(true).analyze(&program)
-        };
-
-        analyze_zk(&source("", "9223372036854775808"))
-            .expect("a contextual whole quantity inside u128 must type check");
-        analyze_zk(&source("const quantity AMOUNT = 7;", "AMOUNT"))
-            .expect("an explicit quantity constant must type check");
-
-        for (amount, code, message) in [
-            (
-                "1.5",
-                "E_UNSHIELD_AMOUNT_RANGE",
-                "requires a whole quantity with scale 0",
-            ),
-            (
-                "340282366920938463463374607431768211456",
-                "E_UNSHIELD_AMOUNT_RANGE",
-                "quantity exceeds the u128 V1 proof-scalar range",
-            ),
-            (
-                "-1",
-                "E_NEGATIVE_QUANTITY",
-                "contextual quantity literal cannot be negative",
-            ),
-        ] {
-            let error = analyze_zk(&source("", amount))
-                .expect_err("invalid unshield quantity must fail semantic validation");
-            assert_eq!(error.code(), code, "amount={amount}: {}", error.message);
-            assert!(
-                error.message.contains(message),
-                "amount={amount}: expected `{message}` in `{}`",
-                error.message
-            );
-        }
-    }
-
-    #[test]
-    fn valcom_registry_rejects_non_zk_analysis_with_the_source_name() {
-        let result = analyze_surface_builtin_call(
-            &SemanticContext::new(),
-            Builtin::Valcom,
-            Vec::new(),
-            Some(&Type::Int),
-        );
-        let error = canonicalize_builtin_result(Builtin::Valcom, result)
-            .expect_err("the Secret-only commitment requires ZK mode");
-        assert_eq!(error.code, "E_ZK_MODE_REQUIRED");
-        assert_eq!(
-            error.message,
-            "builtin `crypto::valcom` requires ZK mode in compiler build configuration"
-        );
-    }
-
-    #[test]
-    fn public_entrypoints_reject_zk_verify_without_permission() {
-        let mut program = parse(
-            "seiyaku Demo { kotoage fn verify(bytes payload) authorize(\"Verify\") { crypto::zk::verify_unshield(payload); } }",
-        )
-        .expect("parse public zk verify");
-        let function = program
-            .items
-            .iter_mut()
-            .find_map(|item| match item {
-                Item::Function(function) if function.name == "verify" => Some(function),
-                _ => None,
-            })
-            .expect("verify function");
-        function.modifiers.permission = None;
-        let err = SemanticContext::with_zk_enabled(true)
-            .analyze(&program)
-            .expect_err("a fabricated public zk verifier AST should require permission");
-        assert!(
-            err.message
-                .contains("kotoage function `verify` requires `authorize(\"Permission\")`"),
-            "unexpected error message: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn runtime_entrypoints_cannot_be_direct_call_targets() {
-        for (target_declaration, target_name) in [
-            ("kotoage fn admin() authorize(\"Admin\") {}", "admin"),
-            ("view fn inspect() {}", "inspect"),
-        ] {
-            let source = format!(
-                "seiyaku Demo {{ {target_declaration} kotoage fn run() authorize(\"Run\") {{ {target_name}(); }} }}"
-            );
-            let error = analyze_error(&source);
-            assert!(
-                error.message.contains(&format!(
-                    "seiyaku runtime function `{target_name}` cannot be called directly"
-                )),
-                "unexpected direct-entrypoint diagnostic: {error:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn privileged_effect_table_covers_release_mutators() {
-        for name in [
-            "transfer_asset",
-            "create_new_asset",
-            "create_nfts_for_all_users",
-            "transfer_batch",
-            "axt_begin",
-            "axt_touch",
-            "use_asset_handle",
-            "axt_commit",
-        ] {
-            let builtin = Builtin::from_name(name).expect("registered builtin");
-            assert!(
-                builtin.spec().effects.host_side_effects,
-                "privileged builtin `{name}` must be classified as effectful"
-            );
-        }
-    }
-
-    #[test]
-    fn canonical_context_and_ledger_namespaces_type_check() {
-        let program = parse(
-            r#"
-            seiyaku Payments {
-                kotoage fn transfer(
-                    AccountId recipient,
-                    AssetDefinitionId asset,
-                    quantity amount,
-                    DataSpaceId dataspace
-                ) authorize("TransferAsset") {
-                    let sender = context::authority();
-                    ledger::asset::transfer(
-                        source: sender,
-                        destination: recipient,
-                        asset_definition: asset,
-                        amount: amount,
-                        dataspace: dataspace,
-                    );
-                }
-            }
-            "#,
-        )
-        .expect("parse canonical namespaced calls");
-        analyze(&program).expect("canonical context and ledger namespaces should type-check");
-    }
-
-    #[test]
-    fn escrow_open_offer_signature_matches_the_host_abi() {
-        let program = parse(
-            r#"
-            seiyaku Escrow {
-                fn open(
-                    Name escrow,
-                    AssetDefinitionId asset,
-                    quantity amount,
-                    bytes evidence
-                ) {
-                    ledger::escrow::open_offer(
-                        offer: escrow,
-                        asset_definition: asset,
-                        amount: amount,
-                    );
-                    ledger::escrow::open_offer(
-                        offer: escrow,
-                        asset_definition: asset,
-                        amount: amount,
-                        evidence: evidence,
-                    );
-                }
-            }
-            "#,
-        )
-        .expect("parse canonical escrow calls");
-        analyze(&program).expect("three required arguments plus optional evidence must type-check");
-
-        let invalid = parse(
-            r#"
-            seiyaku Escrow {
-                fn open(
-                    Name escrow,
-                    AccountId account,
-                    AssetDefinitionId asset,
-                    quantity amount
-                ) {
-                    ledger::escrow::open_offer(
-                        offer: escrow,
-                        asset_definition: account,
-                        amount: account,
-                        evidence: asset,
-                        unexpected: amount,
-                    );
-                }
-            }
-            "#,
-        )
-        .expect("parse invalid escrow call");
-        let error = analyze(&invalid).expect_err("the retired five-argument shape must fail");
-        assert_eq!(error.code, "E_UNKNOWN_NAMED_ARGUMENT");
-        assert!(
-            error.message.contains("unexpected"),
-            "unexpected diagnostic: {}",
-            error.message
-        );
-    }
-
-    #[test]
-    fn public_entrypoints_reject_state_mutation_without_permission() {
-        let mut program = parse(
-            "seiyaku Demo { state int counter; hajimari() { counter = 0; } kotoage fn set() authorize(\"Set\") { counter = 1; } }",
-        )
-        .expect("parse public state mutation");
-        let function = program
-            .items
-            .iter_mut()
-            .find_map(|item| match item {
-                Item::Function(function) if function.name == "set" => Some(function),
-                _ => None,
-            })
-            .expect("set function");
-        function.modifiers.permission = None;
-        let err = analyze(&program)
-            .expect_err("a fabricated public state-mutation AST should require permission");
-        assert!(
-            err.message
-                .contains("kotoage function `set` requires `authorize(\"Permission\")`"),
-            "unexpected error message: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn recursive_functions_are_rejected() {
-        for source in [
-            "fn recurse() { recurse(); }",
-            "fn first() { second(); } fn second() { first(); }",
-        ] {
-            let program = parse(source).expect("parse recursive functions");
-            let err = analyze(&program).expect_err("function recursion must be rejected");
-            assert!(
-                err.message
-                    .contains("recursive function calls are not supported in Kotodama V1"),
-                "unexpected error: {}",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn view_entrypoints_reject_transitive_zk_verify() {
-        let program = parse(
-            "seiyaku Demo { fn helper(bytes payload) { crypto::zk::verify_transfer(payload); } view fn f(bytes payload) -> int { helper(payload); return 1; } }",
-        )
-        .expect("parse transitive zk verify");
-        let err = SemanticContext::with_zk_enabled(true)
-            .analyze(&program)
-            .expect_err("view zk verify should fail");
-        assert!(
-            err.message.contains(
-                "view function `f` cannot call `helper` because `helper` performs host side effects"
-            ),
-            "unexpected error message: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn resolve_account_alias_accepts_canonical_string() {
-        let program = parse(
-            "fn f() { let _acct = ledger::account::resolve_alias(\"banking@centralbank\"); }",
-        )
-        .expect("parse resolve_account_alias");
-        analyze(&program).expect("resolve_account_alias should type-check");
-    }
-
-    #[test]
-    fn resolve_account_alias_accepts_alias_bytes() {
-        let program = parse(
-            r#"fn f() { let alias = b"banking@centralbank"; let _acct = ledger::account::resolve_alias(alias); }"#,
-        )
-        .expect("parse resolve_account_alias blob");
-        analyze(&program).expect("resolve_account_alias blob should type-check");
-    }
-
-    #[test]
-    fn durable_state_maps_accept_forward_declared_struct_values() {
-        let program = parse(
-            r#"seiyaku Demo {
-                struct Request {
-                    int status,
-                    bytes alias_blob,
-                    bytes requested_by_actor_id,
-                    Json requested_by_actor
-                }
-                state StateMap<Name, Request> Requests;
-                kotoage fn create_request(Name proposal_id,
-                                          bytes alias_literal,
-                                          bytes requested_by_actor_id,
-                                          Json requested_by_actor) authorize("CreateRequest") {
-                    Requests[proposal_id] = Request {
-                        status: 1,
-                        alias_blob: alias_literal,
-                        requested_by_actor_id,
-                        requested_by_actor,
-                    };
-                }
-            }"#,
-        )
-        .expect("parse durable struct map");
-        analyze(&program).expect("durable struct-valued state map should type-check");
-    }
-
-    #[test]
-    fn equality_between_event_account_and_resolved_alias_type_checks() {
-        let program = parse(
-            "fn f() { \
-                let ev = context::trigger_event(); \
-                if let Option::some(dst) = ev.get_account_id(Name::parse(\"account_id\")) { \
-                    let sink = ledger::account::resolve_alias(\"banking@centralbank\"); \
-                    let _same = dst == sink; \
-                } \
-            }",
-        )
-        .expect("parse account equality");
-        analyze(&program).expect("account-id equality should type-check");
-    }
-
-    #[test]
-    fn get_asset_definition_id_accepts_trigger_payloads() {
-        let program = parse(
-            "fn f() { let ev = context::trigger_event(); let _asset = ev.get_asset_definition_id(Name::parse(\"asset_definition_id\")); }",
-        )
-        .expect("parse get_asset_definition_id");
-        analyze(&program).expect("get_asset_definition_id should type-check");
-    }
-
-    #[test]
-    fn get_quantity_returns_an_optional_trigger_quantity() {
-        let program = parse(
-            "fn f() { let ev = context::trigger_event(); let Option<quantity> value = ev.get_quantity(Name::parse(\"amount\")); }",
-        )
-        .expect("parse get_quantity");
-        analyze(&program).expect("get_quantity should type-check as Option<quantity>");
-    }
-
-    #[test]
-    fn durable_string_state_is_supported() {
-        let program = parse(
-            r#"seiyaku C {
-                state string label;
-                hajimari() { label = "ready"; }
-            }"#,
-        )
-        .expect("parse string state");
-        analyze(&program).expect("string state should be supported");
-    }
-
-    #[test]
-    fn durable_struct_string_field_is_supported() {
-        let program = parse(
-            r#"seiyaku C {
-                struct S { string label }
-                state S s;
-                hajimari() { s = S { label: "ready" }; }
-            }"#,
-        )
-        .expect("parse state struct");
-        analyze(&program).expect("string state field should be supported");
-    }
-
-    #[test]
-    fn nested_state_map_is_rejected() {
-        let ty = Type::Struct {
-            name: "S".into(),
-            fields: Arc::from(vec![(
-                "children".into(),
-                Type::StateMap(Box::new(Type::Int), Box::new(Type::Int)),
-            )]),
-        };
-        let err = validate_state_type(&ty).expect_err("nested StateMap must be rejected");
-        assert!(
-            err.message.contains("nested StateMap is not supported"),
-            "unexpected error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn durable_option_and_result_accept_aggregate_payloads() {
-        let program = parse(
-            r#"seiyaku C {
-                struct Pair { int count, bool ready }
-                state Option<Pair> maybe;
-                state Result<Pair, Pair> outcome;
-                hajimari() {
-                    maybe = Option::none;
-                    outcome = Result::ok(Pair { count: 1, ready: true });
-                }
-            }"#,
-        )
-        .expect("parse aggregate sum state");
-        analyze(&program).expect("aggregate Option/Result state should type-check");
-    }
-
-    #[test]
-    fn local_sum_annotations_resolve_aggregate_payloads_contextually() {
-        let program = parse(
-            r#"seiyaku C {
-                struct Pair { int count, bool ready }
-                fn values() {
-                    let Option<Pair> some = Option::some(Pair { count: 1, ready: true });
-                    let Option<Pair> none = Option::none;
-                    let Result<Pair, Pair> ok = Result::ok(Pair { count: 2, ready: true });
-                    let Result<Pair, Pair> err = Result::err(Pair { count: 3, ready: false });
-                    var Option<Pair> changing_option = Option::some(Pair { count: 4, ready: true });
-                    changing_option = Option::none;
-                    var Result<Pair, Pair> changing_result = Result::ok(Pair { count: 5, ready: true });
-                    changing_result = Result::err(Pair { count: 6, ready: false });
-                }
-            }"#,
-        )
-        .expect("parse aggregate local sums");
-        analyze(&program).expect("aggregate local sum annotations should resolve nominal payloads");
-    }
-
-    #[test]
-    fn explicit_numeric_conversions_preserve_nominal_types() {
-        let program = parse(
-            "seiyaku C { fn f(int value) -> decimal { \
-                return decimal::from_int(value); \
-            } }",
-        )
-        .expect("parse explicit conversions");
-        let typed = analyze(&program).expect("analyze explicit conversions");
-        let TypedItem::Function(f) = &typed.items[0];
-        assert_eq!(f.ret_ty, Some(Type::Decimal));
-    }
-
-    #[test]
-    fn quantity_remains_nominal_in_mixed_numeric_operations() {
-        let program = parse(
-            "seiyaku C { fn f(quantity a, int b) { \
-                let _x = a + b; \
-            } }",
-        )
-        .expect("parse nominal numeric types");
-        let err = analyze(&program).expect_err("mixed numeric types should error");
-        assert!(err.message.contains("not defined for quantity and int"));
-    }
-
-    #[test]
-    fn exact_literals_infer_decimal_without_runtime_conversion() {
-        let constant = returned_expr("fn value() -> decimal { return 2 + 0.5; }");
-        assert_eq!(constant.ty, Type::Decimal);
-        assert!(matches!(
-            constant.kind(),
-            ExprKind::DecimalLiteral { value, .. } if value.to_string() == "2.5"
-        ));
-
-        let arithmetic =
-            returned_expr("fn value(decimal fraction) -> decimal { return 2 + fraction; }");
-        assert!(matches!(
-            arithmetic.kind(),
-            ExprKind::Binary { left, right, .. }
-                if matches!(left.kind(), ExprKind::DecimalLiteral { .. })
-                    && matches!(right.kind(), ExprKind::Ident(_))
-        ));
-        analyze(
-            &parse("fn value(decimal fraction) { let inferred = 2 + fraction; }")
-                .expect("parse sibling-inferred decimal literal"),
-        )
-        .expect("a decimal sibling must infer an exact literal without a return context");
-
-        let comparison =
-            returned_expr("fn less(decimal fraction) -> bool { return 2 < fraction; }");
-        assert!(matches!(
-            comparison.kind(),
-            ExprKind::Binary { left, right, .. }
-                if matches!(left.kind(), ExprKind::DecimalLiteral { .. })
-                    && matches!(right.kind(), ExprKind::Ident(_))
-        ));
-    }
-
-    #[test]
-    fn mixed_runtime_int_decimal_operations_require_explicit_conversion() {
-        for source in [
-            "fn value(int whole, decimal fraction) -> decimal { return whole + fraction; }",
-            "fn less(int whole, decimal fraction) -> bool { return whole < fraction; }",
-            "fn equal(int whole, decimal fraction) -> bool { return whole == fraction; }",
-            "fn literal(int whole) -> decimal { return whole + 0.5; }",
-        ] {
-            let error = analyze_error(source);
-            assert_eq!(error.code, "E_IMPLICIT_NUMERIC_CONVERSION");
-            assert_eq!(
-                error.message,
-                "`int` and `decimal` operands cannot be mixed implicitly; convert the `int` with `decimal::from_int(value)` before arithmetic or comparison"
-            );
-        }
-
-        analyze(
-            &parse(
-                "fn value(int whole, decimal fraction) -> decimal { \
-                    return decimal::from_int(whole) + fraction; \
-                }",
-            )
-            .expect("parse explicit conversion"),
-        )
-        .expect("an explicit int-to-decimal conversion must remain valid");
-    }
-
-    #[test]
-    fn decimal_compound_assignment_requires_explicit_runtime_conversion() {
-        let implicit = analyze_error(
-            "fn accumulate(int delta) -> decimal { \
-                var decimal value = 1.5; \
-                value += delta; \
-                return value; \
-            }",
-        );
-        assert_eq!(implicit.code, "E_IMPLICIT_NUMERIC_CONVERSION");
-        assert!(implicit.message.contains("decimal::from_int(value)"));
-
-        let source = parse(
-            "fn accumulate(int delta) -> decimal { \
-                var decimal value = 1.5; \
-                value += decimal::from_int(delta); \
-                value += 2; \
-                return value; \
-            }",
-        )
-        .expect("parse explicit compound assignment conversion");
-        let typed = analyze(&source).expect("explicit and contextual literal conversion must pass");
-        let TypedItem::Function(function) = &typed.items[0];
-        let assignments = function
-            .body
-            .statements
-            .iter()
-            .filter_map(|statement| match statement {
-                TypedStatement::Let { name, value } if name == "value" => {
-                    matches!(value.kind(), ExprKind::Binary { .. }).then_some(value)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(assignments.len(), 2);
-        assert!(matches!(
-            assignments[0].kind(),
-            ExprKind::Binary { right, .. }
-                if matches!(right.kind(), ExprKind::NumericCast { .. })
-        ));
-        assert!(matches!(
-            assignments[1].kind(),
-            ExprKind::Binary { right, .. }
-                if matches!(right.kind(), ExprKind::DecimalLiteral { .. })
-        ));
-    }
-
-    #[test]
-    fn quantity_rejects_remainder_and_negation_surfaces() {
-        let remainder = parse("seiyaku C { fn f(quantity a, quantity b) { let _x = a % b; } }")
-            .expect("parse quantity remainder");
-        let error = analyze(&remainder).expect_err("quantity remainder must fail");
-        assert_eq!(error.code, "E_QUANTITY_REMAINDER");
-
-        let negation = parse("seiyaku C { fn f(quantity a) { let _x = -a; } }")
-            .expect("parse numeric negation");
-        let error = analyze(&negation).expect_err("quantity negation must fail");
-        assert_eq!(error.code, "E_QUANTITY_NEGATION");
-    }
-
-    #[test]
-    fn unsuffixed_whole_literal_is_contextual_in_a_quantity_position() {
-        let program = parse("seiyaku C { fn f() -> quantity { return 1; } }")
-            .expect("parse unsuffixed literal");
-        analyze(&program).expect("whole literal must coerce exactly in a quantity context");
-    }
-
-    #[test]
-    fn values_wider_than_u128_are_accepted_as_int() {
-        let program = parse(
-            "seiyaku C { fn wide_value() -> int { \
-                return 340282366920938463463374607431768211456; \
-            } }",
-        )
-        .expect("parse adaptive-width int");
-        let typed = analyze(&program).expect("analyze adaptive-width int");
-        let TypedItem::Function(function) = &typed.items[0];
-        assert_eq!(function.ret_ty, Some(Type::Int));
-    }
-
-    #[test]
-    fn adaptive_int_values_use_width_independent_operators() {
-        let program =
-            parse("seiyaku C { fn f(int value) -> int { return value < 0 ? -value : value; } }")
-                .expect("parse width-independent int expression");
-        analyze(&program).expect("ordinary int operators must accept the complete V1 domain");
-    }
-
-    #[test]
-    fn ledger_quantity_parameters_contextually_accept_whole_literals() {
-        let program = parse(
-            "seiyaku C { fn f(AccountId account, AssetDefinitionId asset) { \
-                ledger::asset::mint(account: account, asset_definition: asset, amount: 1); \
-            } }",
-        )
-        .expect("parse ledger amount call");
-        analyze(&program).expect("whole literal must coerce exactly at a quantity boundary");
-    }
-
-    #[test]
-    fn canonical_trigger_operations_type_check() {
-        let program = parse(
-            "fn f() { \
-                ledger::trigger::register(Json::parse(\"{}\")); \
-                ledger::trigger::unregister(Name::parse(\"wake\")); \
-            }",
-        )
-        .expect("parse trigger aliases");
-        analyze(&program).expect("analyze trigger aliases");
-    }
-
-    #[test]
-    fn trigger_decl_builds_typed_metadata() {
-        use iroha_data_model::account::AccountId;
-
-        let authority_literal = sample_account_literal();
-        let program = parse(&format!(
-            r#"
-            seiyaku C {{
-                kotoage fn run() authorize("RunTrigger") {{}}
-                trigger wake -> run {{
-                    on time pre_commit;
-                    repeats 2;
-                    authority "{authority_literal}";
-                    metadata {{ tag: "alpha"; count: 1; enabled: true; }}
-                }}
-            }}
-            "#,
-        ))
-        .expect("parse trigger decl");
-        let typed = analyze(&program).expect("analyze trigger decl");
-        assert_eq!(typed.triggers.len(), 1);
-        let trigger = &typed.triggers[0];
-        assert_eq!(trigger.id.to_string(), "wake");
-        assert!(matches!(trigger.filter, EventFilterBox::Time(_)));
-        assert_eq!(trigger.repeats, Repeats::Exactly(2));
-        assert_eq!(
-            trigger.authority,
-            Some(
-                AccountId::parse_encoded(authority_literal.as_str())
-                    .map(iroha_data_model::account::ParsedAccountId::into_account_id)
-                    .expect("authority literal"),
-            )
-        );
-        assert!(!trigger.metadata.is_empty());
-    }
-
-    #[test]
-    fn trigger_metadata_json_parse_uses_json_literal_diagnostics() {
-        let duplicate = analyze_error(
-            r#"
-            seiyaku C {
-                kotoage fn run() authorize("RunTrigger") {}
-                trigger wake -> run {
-                    on time pre_commit;
-                    metadata {
-                        payload: Json::parse("{\"owner\":1,\"owner\":2}");
-                    }
-                }
-            }
-            "#,
-        );
-        assert_eq!(duplicate.code, "E_JSON_DUPLICATE_KEY");
-
-        let malformed = analyze_error(
-            r#"
-            seiyaku C {
-                kotoage fn run() authorize("RunTrigger") {}
-                trigger wake -> run {
-                    on time pre_commit;
-                    metadata {
-                        payload: Json::parse("{\"owner\":");
-                    }
-                }
-            }
-            "#,
-        );
-        assert_eq!(malformed.code, "E_JSON_LITERAL_INVALID");
-    }
-
-    #[test]
-    fn trigger_metadata_json_parse_obeys_the_canonical_call_contract() {
-        let trigger_source = |value: &str| {
-            format!(
-                r#"
-                seiyaku C {{
-                    kotoage fn run() authorize("RunTrigger") {{}}
-                    trigger wake -> run {{
-                        on time pre_commit;
-                        metadata {{ payload: {value}; }}
-                    }}
-                }}
-                "#,
-            )
-        };
-
-        for value in [r#"Json::parse("{}")"#, r#"Json::parse(value: "{}")"#] {
-            let source = trigger_source(value);
-            let program = parse(&source).expect("canonical Json::parse metadata should parse");
-            analyze(&program).unwrap_or_else(|error| {
-                panic!("canonical trigger metadata `{value}` failed: {error:?}")
-            });
-        }
-
-        for (value, code, message) in [
-            (
-                r#"Json::parse(raw: "{}")"#,
-                "E_UNKNOWN_NAMED_ARGUMENT",
-                "call `Json::parse` has no parameter named `raw`",
-            ),
-            ("Json::parse()", "K2003", "Json::parse expects one argument"),
-            (
-                r#"Json::parse("{}", "{}")"#,
-                "K2003",
-                "Json::parse expects one argument",
-            ),
-            (
-                "Json::parse(value: dynamic)",
-                "E_JSON_LITERAL_REQUIRED",
-                JSON_LITERAL_REQUIRED_MESSAGE,
-            ),
-            (
-                r#"json("{}")"#,
-                "E_NON_CANONICAL_BUILTIN",
-                "legacy or non-canonical builtin spelling `json` is not supported; use `Json::parse`",
-            ),
-        ] {
-            let error = analyze_error(&trigger_source(value));
-            assert_eq!(error.code, code, "{value}: {error:?}");
-            assert_eq!(error.message, message, "{value}: {error:?}");
-        }
-    }
-
-    #[test]
-    fn trigger_decl_supports_data_filter() {
-        let program = parse(
-            r#"
-            seiyaku C {
-                kotoage fn run() authorize("RunTrigger") {}
-                trigger wake -> run {
-                    on data any;
-                }
-            }
-            "#,
-        )
-        .expect("parse trigger decl");
-        let typed = analyze(&program).expect("analyze trigger decl");
-        let trigger = &typed.triggers[0];
-        assert!(matches!(
-            trigger.filter,
-            EventFilterBox::Data(DataEventFilter::Any)
-        ));
-    }
-
-    #[test]
-    fn trigger_decl_supports_structured_asset_data_filter() {
-        let asset_definition = AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").expect("domain"),
-            "rose".parse().expect("name"),
-        );
-        let asset_definition_literal = asset_definition.to_string();
-        let program = parse(&format!(
-            r#"
-            seiyaku C {{
-                kotoage fn run() authorize("RunTrigger") {{}}
-                trigger wake -> run {{
-                    on data asset added {{
-                        asset_definition "{asset_definition_literal}";
-                    }}
-                }}
-            }}
-            "#,
-        ))
-        .expect("parse trigger decl");
-        let typed = analyze(&program).expect("analyze trigger decl");
-        let trigger = &typed.triggers[0];
-        assert_eq!(
-            trigger.filter,
-            EventFilterBox::Data(DataEventFilter::Asset(
-                AssetEventFilter::new()
-                    .for_events(AssetEventSet::Added)
-                    .for_asset_definition(asset_definition),
-            ))
-        );
-    }
-
-    #[test]
-    fn trigger_decl_supports_transfer_specific_asset_filter() {
-        use iroha_data_model::account::ParsedAccountId;
-
-        let source_literal = sample_account_literal();
-        let source = AccountId::parse_encoded(source_literal.as_str())
-            .map(ParsedAccountId::into_account_id)
-            .expect("source account");
-        let destination_literal = {
-            let key_pair = iroha_crypto::KeyPair::try_random().expect("destination key");
-            AccountId::new(key_pair.public_key().clone()).to_string()
-        };
-        let destination = AccountId::parse_encoded(destination_literal.as_str())
-            .map(ParsedAccountId::into_account_id)
-            .expect("destination account");
-        let asset_definition = AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").expect("domain"),
-            "rose".parse().expect("name"),
-        );
-        let program = parse(&format!(
-            r#"
-            seiyaku C {{
-                kotoage fn run() authorize("RunTrigger") {{}}
-                trigger wake -> run {{
-                    on data asset transferred {{
-                        asset_definition "{asset_definition}";
-                        source_account "{source_literal}";
-                        destination_account "{destination_literal}";
-                    }}
-                }}
-            }}
-            "#
-        ))
-        .expect("parse transfer trigger");
-        let typed = analyze(&program).expect("analyze transfer trigger");
-        assert_eq!(
-            typed.triggers[0].filter,
-            EventFilterBox::Data(DataEventFilter::Asset(
-                AssetEventFilter::new()
-                    .for_events(AssetEventSet::Transferred)
-                    .for_asset_definition(asset_definition)
-                    .for_transfer_source_account(source)
-                    .for_transfer_destination_account(destination),
-            ))
-        );
-    }
-
-    #[test]
-    fn trigger_decl_supports_structured_data_filters_for_core_families() {
-        use iroha_data_model::{
-            account::{AccountId, ParsedAccountId},
-            events::{
-                EventFilterBox,
-                data::{
-                    DataEventFilter,
-                    prelude::{
-                        AccountEventFilter, AccountEventSet, AssetDefinitionEventFilter,
-                        AssetDefinitionEventSet, AssetEventFilter, AssetEventSet,
-                        ConfigurationEventFilter, ConfigurationEventSet, DomainEventFilter,
-                        DomainEventSet, ExecutorEventFilter, ExecutorEventSet, NftEventFilter,
-                        NftEventSet, PeerEventFilter, PeerEventSet, RoleEventFilter, RoleEventSet,
-                        TriggerEventFilter, TriggerEventSet,
-                    },
-                },
-            },
-            nft::NftId,
-            peer::PeerId,
-            role::RoleId,
-            rwa::RwaId,
-            trigger::TriggerId,
-        };
-
-        let account_literal = sample_account_literal();
-        let account = AccountId::parse_encoded(account_literal.as_str())
-            .map(ParsedAccountId::into_account_id)
-            .expect("account");
-        let peer_literal = "ed0120A98BAFB0663CE08D75EBD506FEC38A84E576A7C9B0897693ED4B04FD9EF2D18D";
-        let peer: PeerId = peer_literal.parse().expect("peer");
-        let domain: DomainId = DomainId::try_new("wonderland", "universal").expect("domain");
-        let asset_definition = AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").expect("domain"),
-            "rose".parse().expect("name"),
-        );
-        let asset = AssetId::new(asset_definition.clone(), account.clone());
-        let asset_literal = asset.canonical_literal();
-        let nft: NftId = "n0$wonderland.universal".parse().expect("nft");
-        let rwa: RwaId = format!(
-            "{}$wonderland.universal",
-            iroha_crypto::Hash::prehashed([7; iroha_crypto::Hash::LENGTH])
-        )
-        .parse()
-        .expect("rwa");
-        let trigger_id: TriggerId = "wake".parse().expect("trigger");
-        let role_id: RoleId = "auditor".parse().expect("role");
-
-        let cases = vec![
-            (
-                format!(
-                    r#"
-                    seiyaku C {{
-                kotoage fn run() authorize("RunTrigger") {{}}
-                        trigger wake -> run {{
-                            on data peer added {{
-                                peer "{peer_literal}";
-                            }}
-                        }}
-                    }}
-                    "#
-                ),
-                EventFilterBox::Data(DataEventFilter::Peer(
-                    PeerEventFilter::new()
-                        .for_events(PeerEventSet::Added)
-                        .for_peer(peer),
-                )),
-            ),
-            (
-                format!(
-                    r#"
-                    seiyaku C {{
-                        kotoage fn run() authorize("RunTrigger") {{}}
-                        trigger wake -> run {{
-                            on data domain created {{
-                                domain "{domain}";
-                            }}
-                        }}
-                    }}
-                    "#
-                ),
-                EventFilterBox::Data(DataEventFilter::Domain(
-                    DomainEventFilter::new()
-                        .for_events(DomainEventSet::Created)
-                        .for_domain(domain.clone()),
-                )),
-            ),
-            (
-                format!(
-                    r#"
-                    seiyaku C {{
-                        kotoage fn run() authorize("RunTrigger") {{}}
-                        trigger wake -> run {{
-                            on data account created {{
-                                account "{account_literal}";
-                            }}
-                        }}
-                    }}
-                    "#
-                ),
-                EventFilterBox::Data(DataEventFilter::Account(
-                    AccountEventFilter::new()
-                        .for_events(AccountEventSet::Created)
-                        .for_account(account.clone()),
-                )),
-            ),
-            (
-                format!(
-                    r#"
-                    seiyaku C {{
-                        kotoage fn run() authorize("RunTrigger") {{}}
-                        trigger wake -> run {{
-                            on data asset added {{
-                                asset "{asset_literal}";
-                                asset_definition "{asset_definition}";
-                            }}
-                        }}
-                    }}
-                    "#
-                ),
-                EventFilterBox::Data(DataEventFilter::Asset(
-                    AssetEventFilter::new()
-                        .for_events(AssetEventSet::Added)
-                        .for_asset(asset.clone())
-                        .for_asset_definition(asset_definition.clone()),
-                )),
-            ),
-            (
-                format!(
-                    r#"
-                    seiyaku C {{
-                        kotoage fn run() authorize("RunTrigger") {{}}
-                        trigger wake -> run {{
-                            on data asset_definition created {{
-                                asset_definition "{asset_definition}";
-                            }}
-                        }}
-                    }}
-                    "#
-                ),
-                EventFilterBox::Data(DataEventFilter::AssetDefinition(
-                    AssetDefinitionEventFilter::new()
-                        .for_events(AssetDefinitionEventSet::Created)
-                        .for_asset_definition(asset_definition.clone()),
-                )),
-            ),
-            (
-                format!(
-                    r#"
-                    seiyaku C {{
-                        kotoage fn run() authorize("RunTrigger") {{}}
-                        trigger wake -> run {{
-                            on data nft created {{
-                                nft "{nft}";
-                            }}
-                        }}
-                    }}
-                    "#
-                ),
-                EventFilterBox::Data(DataEventFilter::Nft(
-                    NftEventFilter::new()
-                        .for_events(NftEventSet::Created)
-                        .for_nft(nft),
-                )),
-            ),
-            (
-                format!(
-                    r#"
-                    seiyaku C {{
-                        kotoage fn run() authorize("RunTrigger") {{}}
-                        trigger wake -> run {{
-                            on data rwa created {{
-                                rwa "{rwa}";
-                            }}
-                        }}
-                    }}
-                    "#
-                ),
-                EventFilterBox::Data(DataEventFilter::Rwa(
-                    RwaEventFilter::new()
-                        .for_events(RwaEventSet::Created)
-                        .for_rwa(rwa),
-                )),
-            ),
-            (
-                format!(
-                    r#"
-                    seiyaku C {{
-                        kotoage fn run() authorize("RunTrigger") {{}}
-                        trigger wake -> run {{
-                            on data trigger created {{
-                                trigger "{trigger_id}";
-                            }}
-                        }}
-                    }}
-                    "#
-                ),
-                EventFilterBox::Data(DataEventFilter::Trigger(
-                    TriggerEventFilter::new()
-                        .for_events(TriggerEventSet::Created)
-                        .for_trigger(trigger_id),
-                )),
-            ),
-            (
-                format!(
-                    r#"
-                    seiyaku C {{
-                        kotoage fn run() authorize("RunTrigger") {{}}
-                        trigger wake -> run {{
-                            on data role created {{
-                                role "{role_id}";
-                            }}
-                        }}
-                    }}
-                    "#
-                ),
-                EventFilterBox::Data(DataEventFilter::Role(
-                    RoleEventFilter::new()
-                        .for_events(RoleEventSet::Created)
-                        .for_role(role_id),
-                )),
-            ),
-            (
-                r#"
-                seiyaku C {
-                    kotoage fn run() authorize("RunTrigger") {}
-                    trigger wake -> run {
-                        on data configuration changed {}
-                    }
-                }
-                "#
-                .to_string(),
-                EventFilterBox::Data(DataEventFilter::Configuration(
-                    ConfigurationEventFilter::new().for_events(ConfigurationEventSet::Changed),
-                )),
-            ),
-            (
-                r#"
-                seiyaku C {
-                    kotoage fn run() authorize("RunTrigger") {}
-                    trigger wake -> run {
-                        on data executor upgraded {}
-                    }
-                }
-                "#
-                .to_string(),
-                EventFilterBox::Data(DataEventFilter::Executor(
-                    ExecutorEventFilter::new().for_events(ExecutorEventSet::Upgraded),
-                )),
-            ),
-        ];
-
-        for (src, expected_filter) in cases {
-            let program = parse(&src).expect("parse trigger decl");
-            let typed = analyze(&program).expect("analyze trigger decl");
-            let trigger = &typed.triggers[0];
-            assert_eq!(trigger.filter, expected_filter);
-        }
-    }
-
-    #[test]
-    fn trigger_decl_supports_pipeline_filter() {
-        use iroha_data_model::events::pipeline::{BlockEventFilter, BlockStatus};
-
-        let program = parse(
-            r#"
-            seiyaku C {
-                kotoage fn run() authorize("RunTrigger") {}
-                trigger wake -> run {
-                    on pipeline block approved;
-                }
-            }
-            "#,
-        )
-        .expect("parse trigger decl");
-        let typed = analyze(&program).expect("analyze trigger decl");
-        let trigger = &typed.triggers[0];
-        assert_eq!(
-            trigger.filter,
-            EventFilterBox::Pipeline(PipelineEventFilterBox::Block(
-                BlockEventFilter::new().for_status(BlockStatus::Approved),
-            ))
-        );
-    }
-
-    #[test]
-    fn trigger_decl_supports_pipeline_transaction_approved_filter() {
-        use iroha_data_model::events::pipeline::{TransactionEventFilter, TransactionStatus};
-
-        let program = parse(
-            r#"
-            seiyaku C {
-                kotoage fn run() authorize("RunTrigger") {}
-                trigger wake -> run {
-                    on pipeline transaction approved;
-                }
-            }
-            "#,
-        )
-        .expect("parse trigger decl");
-        let typed = analyze(&program).expect("analyze trigger decl");
-        let trigger = &typed.triggers[0];
-        assert_eq!(
-            trigger.filter,
-            EventFilterBox::Pipeline(PipelineEventFilterBox::Transaction(
-                TransactionEventFilter::new().for_status(TransactionStatus::Approved),
-            ))
-        );
-    }
-
-    #[test]
-    fn trigger_decl_rejects_invalid_data_matcher_literal() {
-        let program = parse(
-            r#"
-            seiyaku C {
-                kotoage fn run() authorize("RunTrigger") {}
-                trigger wake -> run {
-                    on data asset added {
-                        asset_definition "not-an-address";
-                    }
-                }
-            }
-            "#,
-        )
-        .expect("parse trigger decl");
-        let err = analyze(&program).expect_err("invalid matcher should error");
-        assert!(
-            err.message
-                .contains("invalid `asset_definition` matcher literal")
-        );
-    }
-
-    #[test]
-    fn trigger_decl_rejects_duplicate_data_matchers() {
-        let asset_definition_literal = AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").expect("domain"),
-            "rose".parse().expect("name"),
-        )
-        .to_string();
-        let program = parse(&format!(
-            r#"
-            seiyaku C {{
-                kotoage fn run() authorize("RunTrigger") {{}}
-                trigger wake -> run {{
-                    on data asset added {{
-                        asset_definition "{asset_definition_literal}";
-                        asset_definition "{asset_definition_literal}";
-                    }}
-                }}
-            }}
-            "#,
-        ))
-        .expect("parse trigger decl");
-        let err = analyze(&program).expect_err("duplicate matcher should error");
-        assert!(err.message.contains("duplicate `asset_definition` matcher"));
-    }
-
-    #[test]
-    fn trigger_decl_rejects_invalid_authority() {
-        let program = parse(
-            r#"
-            seiyaku C {
-                kotoage fn run() authorize("RunTrigger") {}
-                trigger wake -> run {
-                    on time pre_commit;
-                    authority "not-an-account";
-                }
-            }
-            "#,
-        )
-        .expect("parse trigger decl");
-        let err = analyze(&program).expect_err("invalid authority should error");
-        assert!(err.message.contains("invalid trigger authority"));
-    }
-
-    #[test]
-    fn trigger_decl_accepts_canonical_domainless_authority() {
-        let authority = sample_account_literal();
-        let program = parse(&format!(
-            r#"
-            seiyaku C {{
-                kotoage fn run() authorize("RunTrigger") {{}}
-                trigger wake -> run {{
-                    on time pre_commit;
-                    authority "{authority}";
-                }}
-            }}
-            "#,
-        ))
-        .expect("parse trigger declaration");
-
-        let typed = analyze(&program).expect("canonical domainless authority must type-check");
-        assert_eq!(
-            typed.triggers[0]
-                .authority
-                .as_ref()
-                .expect("typed trigger authority")
-                .to_string(),
-            authority,
-        );
-    }
-
-    #[test]
-    fn trigger_decl_requires_kotoage_entrypoint() {
-        let program = parse(
-            r#"
-            seiyaku C {
-                fn run() {}
-                trigger wake -> run {
-                    on time pre_commit;
-                }
-            }
-            "#,
-        )
-        .expect("parse trigger decl");
-        let err = analyze(&program).expect_err("non-kotoage target should error");
-        assert!(err.message.contains("`kotoage`/`言挙げ` function"));
-    }
-
-    #[test]
-    fn trigger_decl_cannot_target_lifecycle_entrypoints_through_constructed_ast() {
-        for lifecycle in ["hajimari", "kaizen"] {
-            let mut program = parse(
-                r#"
-                seiyaku C {
-                    hajimari() {}
-                    kaizen() {}
-                    kotoage fn run() authorize("Run") {}
-                    trigger wake -> run {
-                        on time pre_commit;
-                    }
-                }
-                "#,
-            )
-            .expect("parse valid trigger declaration");
-            let trigger = program
-                .items
-                .iter_mut()
-                .find_map(|item| match item {
-                    Item::Trigger(trigger) => Some(trigger),
-                    _ => None,
-                })
-                .expect("trigger declaration");
-            trigger.call.entrypoint = lifecycle.to_owned();
-
-            let error = analyze(&program)
-                .expect_err("lifecycle entrypoints must never be trigger callbacks");
-            assert!(
-                error
-                    .message
-                    .contains("must call a `kotoage`/`言挙げ` function"),
-                "unexpected {lifecycle} callback error: {error:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn semantic_analysis_defends_against_lifecycle_permission_hints() {
-        let mut program = parse("seiyaku Demo { hajimari() {} }").expect("parse hajimari");
-        let Item::Function(hajimari) = &mut program.items[0] else {
-            panic!("expected hajimari")
-        };
-        hajimari.modifiers.permission = Some("SourceOwnedPermission".to_owned());
-
-        let error = analyze(&program).expect_err("lifecycle permission must be rejected");
-        assert!(
-            error
-                .message
-                .contains("lifecycle authorization is runtime-defined")
-        );
-    }
-
-    #[test]
-    fn typed_core_queries_expose_declared_projection_and_page_types() {
-        let program = parse(
-            r#"
-            seiyaku Queries {
-                fn account(AccountId id) -> Option<AccountView> {
-                    ledger::query::account(id)
-                }
-
-                fn accounts(int offset, int limit) -> QueryPage<AccountView> {
-                    ledger::query::accounts(offset: offset, limit: limit)
-                }
-            }
-            "#,
-        )
-        .expect("parse typed core queries");
-        let typed = analyze(&program).expect("typed core query surface should type-check");
-        let functions = typed
-            .items
-            .iter()
-            .map(|item| match item {
-                TypedItem::Function(function) => function,
-            })
-            .collect::<Vec<_>>();
-
-        let account = functions
-            .iter()
-            .find(|function| function.name == "account")
-            .expect("singular query helper");
-        assert!(matches!(
-            account.ret_ty,
-            Some(Type::Option(ref view))
-                if matches!(view.as_ref(), Type::Struct { name, .. } if name == "AccountView")
-        ));
-
-        let accounts = functions
-            .iter()
-            .find(|function| function.name == "accounts")
-            .expect("plural query helper");
-        let Some(Type::Struct { name, fields }) = &accounts.ret_ty else {
-            panic!("plural query must return QueryPage<AccountView>")
-        };
-        assert_eq!(name, QUERY_PAGE_TYPE_NAME);
-        assert_eq!(
-            render_type_name(accounts.ret_ty.as_ref().unwrap()),
-            "QueryPage<AccountView>"
-        );
-        assert!(matches!(
-            fields.as_ref(),
-            [(items, Type::List(view, 64)), (next, Type::Option(offset))]
-                if items == "items"
-                    && next == "next_offset"
-                    && matches!(view.as_ref(), Type::Struct { name, .. } if name == "AccountView")
-                    && offset.as_ref() == &Type::Int
-        ));
-    }
-
-    #[test]
-    fn typed_core_query_pages_require_names_and_bounded_constants() {
-        let positional = analyze(
-            &parse("fn f() { let _page = ledger::query::accounts(0, 64); }")
-                .expect("parse positional page call"),
-        )
-        .expect_err("pagination calls are named-only");
-        assert_eq!(positional.code, "E_NAMED_ARGUMENTS_REQUIRED");
-
-        for (source, code) in [
-            (
-                "fn f() { let _page = ledger::query::accounts(offset: -1, limit: 64); }",
-                "E_QUERY_OFFSET",
-            ),
-            (
-                "fn f() { let _page = ledger::query::accounts(offset: 0, limit: 0); }",
-                "E_QUERY_LIMIT",
-            ),
-            (
-                "fn f() { let _page = ledger::query::accounts(offset: 0, limit: 65); }",
-                "E_QUERY_LIMIT",
-            ),
-            (
-                "fn f() { let _page = ledger::query::accounts(offset: 18446744073709551616, limit: 64); }",
-                "E_QUERY_OFFSET",
-            ),
-            (
-                "fn f() { let _page = ledger::query::accounts(offset: 0, limit: 18446744073709551616); }",
-                "E_QUERY_LIMIT",
-            ),
-        ] {
-            let error = analyze(&parse(source).expect("parse invalid page bound"))
-                .expect_err("invalid literal page bounds must fail during compilation");
-            assert_eq!(error.code, code, "{source}: {}", error.message);
-        }
-    }
-
-    #[test]
-    fn typed_core_singular_queries_reject_raw_bytes() {
-        let program = parse("fn account(bytes raw) { let _view = ledger::query::account(raw); }")
-            .expect("parse raw-byte core query");
-        let error = analyze(&program).expect_err("core queries require their declared typed ID");
-        assert_eq!(error.code, "E_QUERY_KEY_TYPE");
-    }
-
-    #[test]
-    fn tail_sums_matches_if_let_and_propagation_type_check_together() {
-        let program = parse(
-            r#"
-            seiyaku Sums {
-                fn option(Option<int> input) -> Option<int> {
-                    let value = input?;
-                    Option::some(value)
-                }
-
-                fn result(Result<int, string> input) -> Result<int, string> {
-                    Result::ok(input?)
-                }
-
-                fn inspect(Option<int> input) -> int {
-                    match input {
-                        Option::some(value) => value,
-                        Option::none => 0,
-                    }
-                }
-
-                fn guarded(Option<int> input) -> int {
-                    if let Option::some(value) = input { value } else { 0 }
-                }
-
-                fn absent() -> Option<int> { Option::none }
-            }
-            "#,
-        )
-        .expect("parse active-only sum program");
-        analyze(&program).expect("active-only sums and expression control flow must type-check");
-    }
-
-    #[test]
-    fn divergent_expression_arms_inhabit_the_sibling_value_type() {
-        let program = parse(
-            r#"
-            seiyaku DivergentArms {
-                fn result(Result<int, bool> input) -> Result<(int, int), bool> {
-                    let payload = match input {
-                        Result::ok(payload) => payload,
-                        Result::err(failure) => { return Result::err(failure); },
-                    };
-                    Result::ok((payload, payload))
-                }
-
-                fn option(Option<int> input) -> Option<(int, int)> {
-                    let payload = match input {
-                        Option::some(payload) => payload,
-                        Option::none => { return Option::none; },
-                    };
-                    Option::some((payload, payload))
-                }
-
-                fn choose(bool flag) -> int {
-                    if flag { 7 } else { return 9; }
-                }
-
-                fn choose_if_let(Option<int> input) -> int {
-                    if let Option::some(value) = input { value } else { return 0; }
-                }
-
-                fn choose_match(Option<int> input) -> int {
-                    match input {
-                        Option::some(value) => value,
-                        Option::none => { return 0; },
-                    }
-                }
-            }
-            "#,
-        )
-        .expect("parse divergent expression arms");
-        analyze(&program).expect("a returning arm must not synthesize a unit placeholder value");
-    }
-
-    #[test]
-    fn discarded_branch_tail_does_not_count_as_function_return_coverage() {
-        let program = parse(
-            r#"
-            fn incomplete(bool flag) -> int {
-                if flag { 7 } else { return 9; }
-                let still_falls_through = 1;
-            }
-            "#,
-        )
-        .expect("parse non-final mixed control flow");
-        let error = analyze(&program)
-            .expect_err("a discarded branch value cannot satisfy a declared return type");
-        assert_eq!(error.code, "E_MISSING_RETURN");
-    }
-
-    #[test]
-    fn wholly_divergent_expression_without_a_type_context_fails_closed() {
-        let program = parse(
-            r#"
-            fn ambiguous(bool flag) {
-                let unreachable = if flag { return; } else { return; };
-            }
-            "#,
-        )
-        .expect("parse context-free divergent expression");
-        let error =
-            analyze(&program).expect_err("bottom-like expressions require a concrete context");
-        assert_eq!(error.code, "E_DIVERGING_EXPRESSION_CONTEXT");
-    }
-
-    #[test]
-    fn sum_and_expression_control_flow_fail_closed() {
-        for (source, code) in [
-            (
-                "fn f() { let _value = Option::none; }",
-                "E_SUM_MISSING_CONTEXT",
-            ),
-            (
-                "fn f(int value) -> Option<int> { value?; Option::none }",
-                "E_PROPAGATE_TYPE",
-            ),
-            (
-                "fn f(Result<int, string> value) -> Result<int, bytes> { Result::ok(value?) }",
-                "E_PROPAGATE_ERROR_TYPE",
-            ),
-            (
-                "fn f(Option<int> value) -> int { match value { Option::some(item) => item, } }",
-                "E_MATCH_NON_EXHAUSTIVE",
-            ),
-            (
-                "fn f(Option<int> value) -> int { match value { Option::some(item) => item, Option::some(other) => other, Option::none => 0, } }",
-                "E_MATCH_DUPLICATE_PATTERN",
-            ),
-            (
-                "fn f(Option<int> value) -> int { match value { Result::ok(item) => item, Result::err(_) => 0, } }",
-                "E_PATTERN_FAMILY",
-            ),
-            (
-                "fn f(bool flag) -> int { if flag { 1 } else { false } }",
-                "E_BRANCH_TYPE_MISMATCH",
-            ),
-        ] {
-            let program = parse(source).expect("compile-fail sum fixture must parse");
-            let error = analyze(&program).expect_err("invalid sum/control-flow source must fail");
-            assert_eq!(error.code, code, "{source}: {}", error.message);
-        }
-    }
-}
+mod tests;

@@ -1,10 +1,7 @@
 #[cfg(all(test, feature = "telemetry"))]
 mod tests {
-    use std::{
-        io::Cursor,
-        sync::{Arc, Mutex},
-    };
-
+    use super::{sorafs_capacity_tests::build_por_challenge, *};
+    use crate::mk_app_state_for_tests;
     use http::StatusCode;
     use http_body_util::BodyExt;
     use iroha_core::{
@@ -31,37 +28,93 @@ mod tests {
     use iroha_telemetry::metrics::{
         Metrics, MicropaymentCreditSnapshot, MicropaymentSampleStatus, MicropaymentTicketCounters,
     };
+    use std::{
+        io::Cursor,
+        sync::{Arc, Mutex},
+    };
     use tokio::runtime::Runtime;
-
-    use super::{sorafs_capacity_tests::build_por_challenge, *};
-    use crate::mk_app_state_for_tests;
-
     static SUMERAGI_V2_STATUS_TEST_LOCK: Mutex<()> = Mutex::new(());
-
+    fn blank_core_state() -> Arc<CoreState> {
+        Arc::new(CoreState::new_for_testing(
+            World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        ))
+    }
+    async fn json_response(response: Response) -> norito::json::Value {
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        norito::json::from_slice(&body).unwrap()
+    }
+    fn sumeragi_status_fixture() -> SumeragiV2Status {
+        SumeragiV2Status {
+            protocol_version: PROTOCOL_VERSION,
+            node_fingerprint: Hash::new(b"node"),
+            build_fingerprint: Hash::new(b"build"),
+            config_fingerprint: Hash::new(b"config"),
+            restart_required: false,
+            height_context_id: HeightContextId(HashOf::<HeightContext>::from_untyped_unchecked(
+                Hash::new(b"height-context"),
+            )),
+            height: 42,
+            view: 3,
+            phase: SumeragiV2StatusPhase::Prepare,
+            leader: 2,
+            locked_prepare_qc: None,
+            highest_prepare_qc: None,
+            last_timeout_certificate: None,
+            body_state: SumeragiV2BodyState::Validated,
+            pending_persistence_id: None,
+            last_committed_height: 41,
+            last_committed_subject: None,
+            height_context: SumeragiV2HeightContextStatus {
+                epoch: 1,
+                epoch_end_height: 100,
+                mode: ConsensusMode::Permissioned,
+                epoch_seed: [0xA5; 32],
+                validator_count: 4,
+                quorum: DualQuorum {
+                    min_signers: 3,
+                    total_power: 4,
+                },
+            },
+            last_commit_qc: None,
+            liveness: Default::default(),
+        }
+    }
+    fn block_header(height: u64) -> BlockHeader {
+        BlockHeader {
+            height: std::num::NonZeroU64::new(height).unwrap(),
+            prev_block_hash: None,
+            merkle_root: None,
+            result_merkle_root: None,
+            da_proof_policies_hash: None,
+            da_commitments_hash: None,
+            da_pin_intents_hash: None,
+            prev_roster_evidence_hash: None,
+            npos_effects_hash: None,
+            sccp_commitment_root: None,
+            execution_context_hash: None,
+            creation_time_ms: 0,
+            view_change_index: 0,
+            confidential_features: None,
+        }
+    }
     #[test]
     fn openapi_handler_emits_alias_spec() {
-        Runtime::new().expect("runtime").block_on(async {
+        Runtime::new().unwrap().block_on(async {
             let app = crate::mk_app_state_for_tests();
             let response = super::handler_openapi_spec(State(app)).await;
             assert_eq!(response.status(), StatusCode::OK);
-            let body = response
-                .into_body()
-                .collect()
-                .await
-                .expect("collect body")
-                .to_bytes();
-            let doc: norito::json::Value =
-                norito::json::from_slice(body.as_ref()).expect("decode openapi spec");
+            let doc = json_response(response).await;
             let paths = doc
                 .get("paths")
                 .and_then(norito::json::Value::as_object)
-                .expect("paths section");
+                .unwrap();
             assert!(!paths.contains_key("/v1/aliases/voprf/evaluate"));
             assert!(paths.contains_key("/v1/aliases/resolve"));
             assert!(paths.contains_key("/v1/aliases/resolve-index"));
         });
     }
-
     #[test]
     fn status_tail_accesses_field() {
         let policy = ActualLaneRoutingPolicy {
@@ -104,61 +157,40 @@ mod tests {
                 duplicate: 0,
             },
         }];
-
-        let peers = status_value_by_path(&status, "peers").unwrap();
-        assert_eq!(peers, json_value(&0u64));
-
-        let observed = status_value_by_path(&status, "observed_at_ms").unwrap();
-        assert_eq!(observed, json_value(&1_000u64));
-
-        let queued = status_value_by_path(&status, "queue_queued").unwrap();
-        assert_eq!(queued, json_value(&3u64));
-
-        let inflight = status_value_by_path(&status, "queue_inflight").unwrap();
-        assert_eq!(inflight, json_value(&2u64));
-
-        let last_block = status_value_by_path(&status, "last_block_committed_at_ms").unwrap();
-        assert_eq!(last_block, json_value(&900u64));
-
-        let last_non_empty =
-            status_value_by_path(&status, "last_non_empty_block_committed_at_ms").unwrap();
-        assert_eq!(last_non_empty, json_value(&800u64));
-
-        let since_block = status_value_by_path(&status, "time_since_last_block_ms").unwrap();
-        assert_eq!(since_block, json_value(&100u64));
-
-        let since_non_empty =
-            status_value_by_path(&status, "time_since_last_non_empty_block_ms").unwrap();
-        assert_eq!(since_non_empty, json_value(&200u64));
-
+        for (path, expected) in [
+            ("peers", 0_u64),
+            ("observed_at_ms", 1_000),
+            ("queue_queued", 3),
+            ("queue_inflight", 2),
+            ("last_block_committed_at_ms", 900),
+            ("last_non_empty_block_committed_at_ms", 800),
+            ("time_since_last_block_ms", 100),
+            ("time_since_last_non_empty_block_ms", 200),
+            ("txs_rejected_recent_5m", 7),
+            ("uptime/secs", 0),
+        ] {
+            assert_eq!(
+                status_value_by_path(&status, path),
+                Some(json_value(&expected))
+            );
+        }
         let last_rejection = status_value_by_path(&status, "last_rejection_at_ms").unwrap();
         assert_eq!(last_rejection, json_value(&Some(1_234u64)));
-
-        let rejected_recent = status_value_by_path(&status, "txs_rejected_recent_5m").unwrap();
-        assert_eq!(rejected_recent, json_value(&7u64));
-
-        let secs = status_value_by_path(&status, "uptime/secs").unwrap();
-        assert_eq!(secs, json_value(&0u64));
-
         let crypto = status_value_by_path(&status, "crypto").unwrap();
         assert!(crypto.is_object());
-
         let sm_helpers = status_value_by_path(&status, "crypto/sm_helpers_available").unwrap();
         assert_eq!(sm_helpers, json_value(&cfg!(feature = "sm")));
-
         let sm_preview =
             status_value_by_path(&status, "crypto/sm_openssl_preview_enabled").unwrap();
         assert_eq!(sm_preview, json_value(&false));
-
         let governance = status_value_by_path(&status, "governance").unwrap();
         assert!(governance.is_object());
-
         let nexus = status_value_by_path(&status, "nexus").unwrap();
         assert!(nexus.is_object());
         let policy = status_value_by_path(&status, "nexus/routing_policy").unwrap();
         assert!(policy.is_object());
         let rules = status_value_by_path(&status, "nexus/routing_policy/rules").unwrap();
-        let rules = rules.as_array().expect("routing rules array");
+        let rules = rules.as_array().unwrap();
         assert_eq!(rules.len(), 1);
         assert_eq!(
             rules[0]
@@ -167,7 +199,6 @@ mod tests {
                 .and_then(norito::json::Value::as_str),
             Some("smartcontract::deploy")
         );
-
         let micropayments = status_value_by_path(&status, "sorafs_micropayments").unwrap();
         assert!(micropayments.is_array());
         let sample = status_value_by_path(&status, "sorafs_micropayments/feed").unwrap();
@@ -177,56 +208,40 @@ mod tests {
         assert_eq!(outstanding, json_value(&Quantity::from(7_u64)));
         assert!(status_value_by_path(&status, "sorafs_micropayments/unknown").is_none());
     }
-
     #[test]
     fn status_block_visibility_falls_back_to_sumeragi_commit_height() {
         let metrics = Metrics::default();
         let mut status = Status::from(&metrics);
         status.blocks = 0;
         status.blocks_non_empty = 0;
-        let sumeragi = status.sumeragi.as_mut().expect("sumeragi status");
+        let sumeragi = status.sumeragi.as_mut().unwrap();
         sumeragi.commit_qc_height = 4_274;
         sumeragi.highest_qc_height = 4_275;
         sumeragi.locked_qc_height = 4_273;
-
         super::normalize_status_block_visibility(&mut status, None);
-
         assert_eq!(status.blocks, 4_274);
         assert_eq!(status.blocks_non_empty, 0);
-
         status.blocks = 4_273;
         super::normalize_status_block_visibility(&mut status, None);
         assert_eq!(status.blocks, 4_274);
     }
-
     #[test]
     fn status_block_visibility_uses_authoritative_applied_height() {
         let metrics = Metrics::default();
         metrics.block_height.inc_by(4_193);
         let mut status = Status::from(&metrics);
-        let sumeragi = status.sumeragi.as_mut().expect("sumeragi status");
+        let sumeragi = status.sumeragi.as_mut().unwrap();
         sumeragi.commit_qc_height = 4_275;
-
         super::normalize_status_block_visibility(&mut status, Some(4_274));
-
-        assert_eq!(
-            status.blocks, 4_274,
-            "a CommitQC pending apply must not lead query-visible state"
-        );
-
+        assert_eq!(status.blocks, 4_274);
         let metrics = Metrics::default();
         metrics.block_height.inc_by(4_275);
         let mut status = Status::from(&metrics);
-        let sumeragi = status.sumeragi.as_mut().expect("sumeragi status");
+        let sumeragi = status.sumeragi.as_mut().unwrap();
         sumeragi.commit_qc_height = 4_276;
-
         super::normalize_status_block_visibility(&mut status, Some(4_274));
-        assert_eq!(
-            status.blocks, 4_274,
-            "a Kura-backed telemetry scan pending WSV apply must not lead state"
-        );
+        assert_eq!(status.blocks, 4_274);
     }
-
     #[tokio::test]
     async fn status_response_does_not_wait_for_lazy_block_counter_sync() {
         let metrics = Arc::new(Metrics::default());
@@ -235,7 +250,6 @@ mod tests {
             Some(Telemetry::new(metrics, true)),
             TelemetryProfile::Full,
         );
-
         let response = super::handle_status(
             &telemetry,
             Some(axum::http::HeaderValue::from_static("application/json")),
@@ -246,27 +260,17 @@ mod tests {
             None,
         )
         .await
-        .expect("status succeeds");
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("collect status body")
-            .to_bytes();
-        let payload: norito::json::Value =
-            norito::json::from_slice(&body).expect("decode status payload");
-
+        .unwrap();
+        let payload = json_response(response).await;
         assert_eq!(
             payload.get("blocks").and_then(norito::json::Value::as_u64),
             Some(4_274)
         );
     }
-
     #[cfg(feature = "app_api")]
     #[tokio::test]
     async fn status_tail_returns_micropayment_sample() {
         use http_body_util::BodyExt;
-
         let telemetry = MaybeTelemetry::for_tests();
         let provider_hex = "feedcafe";
         telemetry.with_metrics(|tel| {
@@ -286,20 +290,12 @@ mod tests {
                 },
             );
         });
-
         let path = format!("sorafs_micropayments/{provider_hex}");
         let response = super::handle_status(&telemetry, None, Some(&path), true, None, None, None)
             .await
-            .expect("status tail succeeds");
+            .unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("collect body")
-            .to_bytes();
-        let payload: norito::json::Value =
-            norito::json::from_slice(&body).expect("decode status payload");
+        let payload = json_response(response).await;
         assert_eq!(
             payload
                 .get("provider_id_hex")
@@ -321,12 +317,10 @@ mod tests {
             Some(2)
         );
     }
-
     #[cfg(feature = "telemetry")]
     #[tokio::test]
     async fn status_root_includes_effective_nexus_routing_policy() {
         use http_body_util::BodyExt;
-
         let telemetry = MaybeTelemetry::for_tests();
         let policy = ActualLaneRoutingPolicy {
             default_lane: LaneId::new(0),
@@ -341,7 +335,6 @@ mod tests {
                 },
             }],
         };
-
         let response = super::handle_status(
             &telemetry,
             Some(axum::http::HeaderValue::from_static("application/json")),
@@ -352,23 +345,15 @@ mod tests {
             None,
         )
         .await
-        .expect("status succeeds");
+        .unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("collect body")
-            .to_bytes();
-        let payload: norito::json::Value =
-            norito::json::from_slice(&body).expect("decode status payload");
-
+        let payload = json_response(response).await;
         let rules = payload
             .get("nexus")
             .and_then(|nexus| nexus.get("routing_policy"))
             .and_then(|routing| routing.get("rules"))
             .and_then(norito::json::Value::as_array)
-            .expect("routing rules");
+            .unwrap();
         assert_eq!(rules.len(), 1);
         assert_eq!(
             rules[0].get("lane").and_then(norito::json::Value::as_u64),
@@ -388,14 +373,12 @@ mod tests {
             Some("smartcontract::deploy")
         );
     }
-
     #[tokio::test]
     async fn status_root_and_tail_include_typed_offline_readiness() {
         use http_body_util::BodyExt;
         use iroha_torii_shared::offline_api::{
             OfflineReadiness, OfflineReadinessBlocker, OfflineStatus,
         };
-
         let telemetry = MaybeTelemetry::for_tests();
         let asset = OfflineReadiness {
             cash_handoff_capability: "cash_handoff_v1".to_owned(),
@@ -428,7 +411,6 @@ mod tests {
             assets: vec![asset],
             blockers: Vec::new(),
         };
-
         let response = super::handle_status(
             &telemetry,
             Some(axum::http::HeaderValue::from_static("application/json")),
@@ -439,16 +421,9 @@ mod tests {
             Some(offline.clone()),
         )
         .await
-        .expect("status succeeds");
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("collect status body")
-            .to_bytes();
-        let payload: norito::json::Value =
-            norito::json::from_slice(&body).expect("decode status payload");
-        let projected = payload.get("offline").expect("offline projection");
+        .unwrap();
+        let payload = json_response(response).await;
+        let projected = payload.get("offline").unwrap();
         assert_eq!(
             projected
                 .get("cash_handoff_capability")
@@ -461,7 +436,6 @@ mod tests {
                 .and_then(norito::json::Value::as_u64),
             Some(21)
         );
-
         let response = super::handle_status(
             &telemetry,
             None,
@@ -472,18 +446,10 @@ mod tests {
             Some(offline),
         )
         .await
-        .expect("offline status tail succeeds");
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("collect status tail")
-            .to_bytes();
-        let payload: norito::json::Value =
-            norito::json::from_slice(&body).expect("decode status tail");
+        .unwrap();
+        let payload = json_response(response).await;
         assert_eq!(payload.as_str(), Some("ds#boi.is"));
     }
-
     #[cfg(feature = "telemetry")]
     #[tokio::test]
     async fn status_tail_rejects_nexus_fields_when_disabled() {
@@ -498,10 +464,9 @@ mod tests {
             None,
         )
         .await
-        .expect_err("lane-specific tails must be rejected when nexus is disabled");
+        .unwrap_err();
         assert!(matches!(err, Error::StatusSegmentNotFound(_)));
     }
-
     #[cfg(feature = "telemetry")]
     #[tokio::test]
     async fn metrics_handler_strips_lane_labels_when_nexus_disabled() {
@@ -510,93 +475,34 @@ mod tests {
             .metrics()
             .await
             .set_lane_block_height("lane-0", "global", 3);
-
-        let enabled = super::handle_metrics(&telemetry, true)
-            .await
-            .expect("metrics should render when Nexus is enabled");
-        assert!(
-            enabled.contains("nexus_lane_block_height"),
-            "lane metrics should be present when Nexus is enabled"
-        );
-
-        let filtered = super::handle_metrics(&telemetry, false)
-            .await
-            .expect("metrics should render when Nexus is disabled");
-        assert!(
-            !filtered.contains("nexus_lane_block_height"),
-            "lane metrics must be stripped when Nexus is disabled: {filtered}"
-        );
-        assert!(
-            filtered.contains("block_height"),
-            "non-lane metrics must remain after filtering: {filtered}"
-        );
+        let enabled = super::handle_metrics(&telemetry, true).await.unwrap();
+        assert!(enabled.contains("nexus_lane_block_height"));
+        let filtered = super::handle_metrics(&telemetry, false).await.unwrap();
+        assert!(!filtered.contains("nexus_lane_block_height"));
+        assert!(filtered.contains("block_height"));
     }
-
     #[tokio::test]
     async fn sumeragi_status_fails_closed_before_v2_replay() {
         let _guard = SUMERAGI_V2_STATUS_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         status::clear_v2_status();
-        let state = std::sync::Arc::new(CoreState::new_for_testing(
-            iroha_core::state::World::default(),
-            iroha_core::kura::Kura::blank_kura_for_testing(),
-            iroha_core::query::store::LiveQueryStore::start_test(),
-        ));
+        let state = blank_core_state();
         let response =
             super::handle_v1_sumeragi_status(axum::extract::State(state), None, false, false)
                 .await
-                .expect("status handler");
-
+                .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
-
     #[tokio::test]
     async fn sumeragi_status_json_is_exact_authoritative_v2_schema() {
         let _guard = SUMERAGI_V2_STATUS_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let expected = SumeragiV2Status {
-            protocol_version: PROTOCOL_VERSION,
-            node_fingerprint: Hash::new(b"node"),
-            build_fingerprint: Hash::new(b"build"),
-            config_fingerprint: Hash::new(b"config"),
-            restart_required: false,
-            height_context_id: HeightContextId(HashOf::<HeightContext>::from_untyped_unchecked(
-                Hash::new(b"height-context"),
-            )),
-            height: 42,
-            view: 3,
-            phase: SumeragiV2StatusPhase::Prepare,
-            leader: 2,
-            locked_prepare_qc: None,
-            highest_prepare_qc: None,
-            last_timeout_certificate: None,
-            body_state: SumeragiV2BodyState::Validated,
-            pending_persistence_id: Some(17),
-            last_committed_height: 41,
-            last_committed_subject: None,
-            height_context: SumeragiV2HeightContextStatus {
-                epoch: 1,
-                epoch_end_height: 100,
-                mode: ConsensusMode::Permissioned,
-                epoch_seed: [0xA5; 32],
-                validator_count: 4,
-                quorum: DualQuorum {
-                    min_signers: 3,
-                    total_power: 4,
-                },
-            },
-            last_commit_qc: None,
-            liveness: Default::default(),
-        };
+        let mut expected = sumeragi_status_fixture();
+        expected.pending_persistence_id = Some(17);
         status::set_v2_status(expected.clone());
-        let state = std::sync::Arc::new(CoreState::new_for_testing(
-            iroha_core::state::World::default(),
-            iroha_core::kura::Kura::blank_kura_for_testing(),
-            iroha_core::query::store::LiveQueryStore::start_test(),
-        ));
-
+        let state = blank_core_state();
         let response = super::handle_v1_sumeragi_status(
             axum::extract::State(std::sync::Arc::clone(&state)),
             Some(axum::http::HeaderValue::from_static("application/json")),
@@ -604,10 +510,7 @@ mod tests {
             false,
         )
         .await
-        .expect("status handler");
-        // Simulate Kura/snapshot activating the shared process output guard
-        // after the reducer's last publication. Serving must monotonically
-        // overlay that state without waiting for another reducer event.
+        .unwrap();
         let restart_response = super::handle_v1_sumeragi_status(
             axum::extract::State(state),
             Some(axum::http::HeaderValue::from_static("application/json")),
@@ -615,18 +518,11 @@ mod tests {
             true,
         )
         .await
-        .expect("restart-required status handler");
+        .unwrap();
         status::clear_v2_status();
-
         assert_eq!(response.status(), StatusCode::OK);
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("collect status body")
-            .to_bytes();
-        let decoded: SumeragiV2Status =
-            norito::json::from_slice(&body).expect("decode authoritative v2 status");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let decoded: SumeragiV2Status = norito::json::from_slice(&body).unwrap();
         let mut expected_at_first_read = expected.clone();
         expected_at_first_read.liveness.no_progress_age_ms = decoded.liveness.no_progress_age_ms;
         assert_eq!(decoded, expected_at_first_read);
@@ -634,27 +530,17 @@ mod tests {
             .into_body()
             .collect()
             .await
-            .expect("collect restart-required status body")
+            .unwrap()
             .to_bytes();
-        let restart_decoded: SumeragiV2Status = norito::json::from_slice(&restart_body)
-            .expect("decode restart-required authoritative status");
-        assert!(
-            restart_decoded.liveness.no_progress_age_ms
-                >= decoded.liveness.no_progress_age_ms,
-            "read-time liveness age must be monotonic"
-        );
+        let restart_decoded: SumeragiV2Status = norito::json::from_slice(&restart_body).unwrap();
+        assert!(restart_decoded.liveness.no_progress_age_ms >= decoded.liveness.no_progress_age_ms);
         let mut expected_at_restart_read = expected;
         expected_at_restart_read.restart_required = true;
         expected_at_restart_read.liveness.no_progress_age_ms =
             restart_decoded.liveness.no_progress_age_ms;
         assert_eq!(restart_decoded, expected_at_restart_read);
-        assert_eq!(
-            status::v2_status(),
-            None,
-            "test cleanup must clear the slot"
-        );
-        let json: norito::json::Value =
-            norito::json::from_slice(&body).expect("decode status JSON object");
+        assert_eq!(status::v2_status(), None);
+        let json: norito::json::Value = norito::json::from_slice(&body).unwrap();
         for retired in [
             "canonical",
             "rbc_status",
@@ -663,114 +549,58 @@ mod tests {
             "lane_settlement_commitments",
             "lane_relay_envelopes",
         ] {
-            assert!(
-                json.get(retired).is_none(),
-                "retired field {retired} leaked"
-            );
+            assert!(json.get(retired).is_none());
         }
     }
-
     #[tokio::test]
     async fn permissioned_sumeragi_diagnostics_omit_npos_and_canonical_state() {
-        let state = std::sync::Arc::new(CoreState::new_for_testing(
-            World::default(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
+        let state = blank_core_state();
         let response =
             super::handle_v1_sumeragi_diagnostics(axum::extract::State(state), None, None, false)
                 .await
-                .expect("diagnostics handler");
+                .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("collect diagnostics body")
-            .to_bytes();
-        let decoded: SumeragiDiagnosticsStatus =
-            norito::json::from_slice(&body).expect("decode diagnostics");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let decoded: SumeragiDiagnosticsStatus = norito::json::from_slice(&body).unwrap();
         assert!(decoded.npos.is_none());
         assert!(decoded.lane_commitments.is_empty());
         assert!(decoded.lane_relay_envelopes.is_empty());
         assert!(decoded.native_amx_participant_applications.is_empty());
         assert!(decoded.autonomous_lane_executions.is_empty());
-        let json: norito::json::Value =
-            norito::json::from_slice(&body).expect("decode diagnostics JSON object");
+        let json: norito::json::Value = norito::json::from_slice(&body).unwrap();
         assert!(json.get("npos").is_none());
         assert_eq!(
             json.get("native_amx_participant_applications")
                 .and_then(|value| value.as_array())
                 .map(|rows| rows.len()),
-            Some(0),
-            "diagnostics expose the durable Native AMX evidence vector independently of status"
+            Some(0)
         );
         assert_eq!(
             json.get("autonomous_lane_executions")
                 .and_then(|value| value.as_array())
                 .map(Vec::len),
-            Some(0),
-            "autonomous stage evidence belongs only to the diagnostics endpoint"
+            Some(0)
         );
         for canonical in ["height", "view", "phase", "leader", "locked_prepare_qc"] {
-            assert!(
-                json.get(canonical).is_none(),
-                "leaked canonical field {canonical}"
-            );
+            assert!(json.get(canonical).is_none());
         }
     }
-
     #[test]
     fn malformed_npos_diagnostics_are_rejected() {
-        let reducer = SumeragiV2Status {
-            protocol_version: PROTOCOL_VERSION,
-            node_fingerprint: Hash::new(b"node"),
-            build_fingerprint: Hash::new(b"build"),
-            config_fingerprint: Hash::new(b"config"),
-            restart_required: false,
-            height_context_id: HeightContextId(HashOf::<HeightContext>::from_untyped_unchecked(
-                Hash::new(b"height-context"),
-            )),
-            height: 42,
-            view: 3,
-            phase: SumeragiV2StatusPhase::Prepare,
-            leader: 2,
-            locked_prepare_qc: None,
-            highest_prepare_qc: None,
-            last_timeout_certificate: None,
-            body_state: SumeragiV2BodyState::Validated,
-            pending_persistence_id: None,
-            last_committed_height: 41,
-            last_committed_subject: None,
-            height_context: SumeragiV2HeightContextStatus {
-                epoch: 1,
-                epoch_end_height: 100,
-                mode: ConsensusMode::Permissioned,
-                epoch_seed: [0xA5; 32],
-                validator_count: 4,
-                quorum: DualQuorum {
-                    min_signers: 3,
-                    total_power: 4,
-                },
-            },
-            last_commit_qc: None,
-            liveness: Default::default(),
-        };
+        let reducer = sumeragi_status_fixture();
         let zero_seed = iroha_data_model::parameter::system::SumeragiNposParameters {
             epoch_seed: [0; 32],
             ..Default::default()
         };
         assert!(super::sumeragi_npos_diagnostics(&zero_seed, &reducer).is_err());
-
         let invalid_windows = iroha_data_model::parameter::system::SumeragiNposParameters {
-            epoch_length_blocks: NonZeroU64::new(10).expect("non-zero epoch length"),
+            epoch_length_blocks: NonZeroU64::new(10).unwrap(),
             vrf_commit_window_blocks: 8,
             vrf_reveal_window_blocks: 4,
             ..Default::default()
         };
         assert!(super::sumeragi_npos_diagnostics(&invalid_windows, &reducer).is_err());
     }
-
     #[tokio::test]
     async fn status_accept_header_returns_codec_norito() {
         let telemetry = MaybeTelemetry::for_tests();
@@ -787,135 +617,59 @@ mod tests {
             None,
         )
         .await
-        .expect("status handler");
-
+        .unwrap();
         assert_eq!(
             response.headers().get(axum::http::header::CONTENT_TYPE),
             Some(&axum::http::HeaderValue::from_static(
                 crate::utils::NORITO_MIME_TYPE
             ))
         );
-
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("collect body")
-            .to_bytes();
-        let decoded: Status = norito::decode_from_bytes(&body).expect("decode Norito status");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let decoded: Status = norito::decode_from_bytes(&body).unwrap();
         assert_eq!(decoded.blocks, expected.blocks);
         assert_eq!(decoded.blocks_non_empty, expected.blocks_non_empty);
     }
-
     #[cfg(feature = "app_api")]
     #[test]
     fn committed_block_height_detects_commits() {
-        use std::num::NonZeroU64;
-
-        let header = BlockHeader {
-            height: NonZeroU64::new(7).unwrap(),
-            prev_block_hash: None,
-            merkle_root: None,
-            result_merkle_root: None,
-            da_proof_policies_hash: None,
-            da_commitments_hash: None,
-            da_pin_intents_hash: None,
-            prev_roster_evidence_hash: None,
-            npos_effects_hash: None,
-            sccp_commitment_root: None,
-            execution_context_hash: None,
-            creation_time_ms: 0,
-            view_change_index: 0,
-            confidential_features: None,
-        };
         let committed: EventBox = BlockEvent {
-            header,
+            header: block_header(7),
             status: BlockStatus::Committed,
         }
         .into();
         assert_eq!(super::committed_block_height(&committed), Some(7));
         let committed_batch = EventBox::PipelineBatch(vec![PipelineEventBox::from(BlockEvent {
-            header: BlockHeader {
-                height: NonZeroU64::new(7).unwrap(),
-                prev_block_hash: None,
-                merkle_root: None,
-                result_merkle_root: None,
-                da_proof_policies_hash: None,
-                da_commitments_hash: None,
-                da_pin_intents_hash: None,
-                prev_roster_evidence_hash: None,
-                npos_effects_hash: None,
-                sccp_commitment_root: None,
-                execution_context_hash: None,
-                creation_time_ms: 0,
-                view_change_index: 0,
-                confidential_features: None,
-            },
+            header: block_header(7),
             status: BlockStatus::Committed,
         })]);
         assert_eq!(super::committed_block_height(&committed_batch), Some(7));
-
-        let created_header = BlockHeader {
-            height: NonZeroU64::new(3).unwrap(),
-            prev_block_hash: None,
-            merkle_root: None,
-            result_merkle_root: None,
-            da_proof_policies_hash: None,
-            da_commitments_hash: None,
-            da_pin_intents_hash: None,
-            prev_roster_evidence_hash: None,
-            npos_effects_hash: None,
-            sccp_commitment_root: None,
-            execution_context_hash: None,
-            creation_time_ms: 0,
-            view_change_index: 0,
-            confidential_features: None,
-        };
         let created: EventBox = BlockEvent {
-            header: created_header,
+            header: block_header(3),
             status: BlockStatus::Created,
         }
         .into();
         assert!(super::committed_block_height(&created).is_none());
         let created_batch = EventBox::PipelineBatch(vec![PipelineEventBox::from(BlockEvent {
-            header: BlockHeader {
-                height: NonZeroU64::new(3).unwrap(),
-                prev_block_hash: None,
-                merkle_root: None,
-                result_merkle_root: None,
-                da_proof_policies_hash: None,
-                da_commitments_hash: None,
-                da_pin_intents_hash: None,
-                prev_roster_evidence_hash: None,
-                npos_effects_hash: None,
-                sccp_commitment_root: None,
-                execution_context_hash: None,
-                creation_time_ms: 0,
-                view_change_index: 0,
-                confidential_features: None,
-            },
+            header: block_header(3),
             status: BlockStatus::Created,
         })]);
         assert!(super::committed_block_height(&created_batch).is_none());
     }
-
     #[cfg(feature = "app_api")]
     #[test]
     fn average_block_time_handles_empty_chain() {
         let kura = iroha_core::kura::Kura::blank_kura_for_testing();
         assert!(super::average_block_time_ms(&kura, 0, 10).is_none());
     }
-
     #[cfg(feature = "app_api")]
     #[test]
     fn latest_block_created_at_missing_when_height_zero() {
         let kura = iroha_core::kura::Kura::blank_kura_for_testing();
         assert!(super::latest_block_created_at(&kura, 0).is_none());
     }
-
     #[test]
     fn sumeragi_telemetry_endpoint_returns_snapshot() {
-        Runtime::new().expect("runtime").block_on(async {
+        Runtime::new().unwrap().block_on(async {
             let peer = iroha_data_model::peer::PeerId::new(
                 checked_routing_fixture_keypair(
                     0xF3,
@@ -929,7 +683,6 @@ mod tests {
             status::record_availability_vote(4, &peer);
             status::record_qc_latency("availability", 123);
             status::set_rbc_backlog_snapshot(7, 5, 2);
-
             let world = iroha_core::state::World::new();
             {
                 let mut block = world.block();
@@ -955,39 +708,30 @@ mod tests {
                 );
                 block.commit();
             }
-
             let state = Arc::new(iroha_core::state::State::new_for_testing(
                 world,
                 iroha_core::kura::Kura::blank_kura_for_testing(),
                 iroha_core::query::store::LiveQueryStore::start_test(),
             ));
-
             let resp = super::handle_v1_sumeragi_telemetry(state.clone())
                 .await
-                .expect("telemetry handler")
+                .unwrap()
                 .into_response();
-            let body = resp
-                .into_body()
-                .collect()
-                .await
-                .expect("collect body")
-                .to_bytes();
-            let json: norito::json::Value =
-                norito::json::from_slice(body.as_ref()).expect("decode telemetry response");
-
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: norito::json::Value = norito::json::from_slice(body.as_ref()).unwrap();
             let availability = json
                 .get("availability")
                 .and_then(|v| v.as_object())
-                .expect("availability section present");
+                .unwrap();
             let total = availability
                 .get("total_votes_ingested")
                 .and_then(norito::json::Value::as_u64)
-                .expect("total votes ingested present");
+                .unwrap();
             assert!(total > availability_before.total);
             let collectors = availability
                 .get("collectors")
                 .and_then(|v| v.as_array())
-                .expect("collectors array present");
+                .unwrap();
             assert!(collectors.iter().any(|entry| {
                 entry
                     .get("votes_ingested")
@@ -995,23 +739,17 @@ mod tests {
                     .unwrap_or_default()
                     >= 1
             }));
-
-            let vrf = json
-                .get("vrf")
-                .and_then(|v| v.as_object())
-                .expect("vrf section present");
+            let vrf = json.get("vrf").and_then(|v| v.as_object()).unwrap();
             assert_eq!(
                 vrf.get("found").and_then(norito::json::Value::as_bool),
-                Some(true),
-                "vrf summary should mark record as found"
+                Some(true)
             );
             assert!(vrf.contains_key("participants_total"));
             assert!(vrf.contains_key("reveals_total"));
-
             let qc = json
                 .get("qc_latency_ms")
                 .and_then(|v| v.as_array())
-                .expect("qc_latency array present");
+                .unwrap();
             assert!(qc.iter().any(|entry| {
                 entry
                     .get("kind")
@@ -1019,11 +757,7 @@ mod tests {
                     .map(|s| s == "availability")
                     .unwrap_or(false)
             }));
-
-            let backlog = json
-                .get("rbc_backlog")
-                .and_then(|v| v.as_object())
-                .expect("rbc_backlog present");
+            let backlog = json.get("rbc_backlog").and_then(|v| v.as_object()).unwrap();
             assert_eq!(
                 backlog
                     .get("pending_sessions")
@@ -1032,7 +766,6 @@ mod tests {
             );
         });
     }
-
     #[cfg(feature = "app_api")]
     #[test]
     fn por_status_export_and_report_handlers() {
@@ -1041,13 +774,8 @@ mod tests {
         let provider_b = [0xBC; 32];
         let challenge_a = build_por_challenge(0x10, provider_a, 540, 1_672_620_000);
         let challenge_b = build_por_challenge(0x20, provider_b, 880, 1_700_000_000);
-        coordinator
-            .record_challenge(&challenge_a)
-            .expect("first challenge recorded");
-        coordinator
-            .record_challenge(&challenge_b)
-            .expect("second challenge recorded");
-
+        coordinator.record_challenge(&challenge_a).unwrap();
+        coordinator.record_challenge(&challenge_b).unwrap();
         let status_query = PorStatusQueryDto {
             manifest: Some(hex::encode(challenge_a.manifest_digest)),
             provider: Some(hex::encode(challenge_a.provider_id)),
@@ -1056,11 +784,10 @@ mod tests {
             limit: Some(5),
             page_token: None,
         };
-        let statuses = super::handle_get_sorafs_por_status(coordinator.clone(), status_query)
-            .expect("status handler responds");
+        let statuses =
+            super::handle_get_sorafs_por_status(coordinator.clone(), status_query).unwrap();
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].challenge_id, challenge_a.challenge_id);
-
         let oversized_status_query = PorStatusQueryDto {
             manifest: None,
             provider: None,
@@ -1073,7 +800,6 @@ mod tests {
             super::handle_get_sorafs_por_status(coordinator.clone(), oversized_status_query)
                 .is_err()
         );
-
         let export = super::handle_get_sorafs_por_export(
             coordinator.clone(),
             PorExportQueryDto {
@@ -1081,10 +807,9 @@ mod tests {
                 end_epoch: Some(challenge_a.epoch_id),
             },
         )
-        .expect("export handler responds");
+        .unwrap();
         assert_eq!(export.statuses.len(), 1);
         assert_eq!(export.statuses[0].challenge_id, challenge_a.challenge_id);
-
         let invalid_report_response = super::handle_get_sorafs_por_report(
             coordinator.clone(),
             PorReportIsoWeek {
@@ -1092,13 +817,12 @@ mod tests {
                 week: 52,
             },
         )
-        .expect_err("an ISO week whose end is not representable must be rejected")
+        .unwrap_err()
         .into_response();
         assert_eq!(
             invalid_report_response.status(),
             axum::http::StatusCode::BAD_REQUEST
         );
-
         let report = super::handle_get_sorafs_por_report(
             coordinator.clone(),
             PorReportIsoWeek {
@@ -1106,23 +830,16 @@ mod tests {
                 week: 1,
             },
         )
-        .expect("report handler responds");
-        assert!(
-            report.challenges_total >= 1,
-            "weekly report must include the recorded challenge"
-        );
+        .unwrap();
+        assert!(report.challenges_total >= 1);
     }
 }
-
 #[cfg(feature = "profiling")]
 pub mod profiling {
-    use std::num::{NonZeroU16, NonZeroU64};
-
+    use super::*;
     use nonzero_ext::nonzero;
     use pprof::protos::Message;
-
-    use super::*;
-
+    use std::num::{NonZeroU16, NonZeroU64};
     /// Query params used to configure profile gathering
     #[allow(clippy::unsafe_derive_deserialize)]
     #[derive(
@@ -1141,17 +858,14 @@ pub mod profiling {
         #[norito(default = "ProfileParams::default_seconds")]
         seconds: NonZeroU64,
     }
-
     impl ProfileParams {
         fn default_frequency() -> NonZeroU16 {
             nonzero!(99_u16)
         }
-
         fn default_seconds() -> NonZeroU64 {
             nonzero!(10_u64)
         }
     }
-
     /// Serve pprof profile data
     pub async fn handle_profile(
         ProfileParams { frequency, seconds }: ProfileParams,
@@ -1161,7 +875,6 @@ pub mod profiling {
             Ok(_guard) => {
                 let mut body = Vec::new();
                 {
-                    // Create profiler guard
                     let guard = pprof::ProfilerGuardBuilder::default()
                         .frequency(i32::from(frequency.get()))
                         .blocklist(&["libc", "libgcc", "pthread", "vdso"])
@@ -1172,37 +885,26 @@ pub mod profiling {
                                 e
                             ))
                         })?;
-
-                    // Collect profiles for seconds
                     tokio::time::sleep(tokio::time::Duration::from_secs(seconds.get())).await;
-
                     let report = guard
                         .report()
                         .build()
                         .map_err(|e| Error::Pprof(eyre::eyre!("generate report fail: {}", e)))?;
-
                     let profile = report.pprof().map_err(|e| {
                         Error::Pprof(eyre::eyre!("generate pprof from report fail: {}", e))
                     })?;
-
                     profile.encode(&mut body).map_err(|e| {
                         Error::Pprof(eyre::eyre!("encode pprof into bytes fail: {}", e))
                     })?;
                 }
-
                 Ok(body)
             }
-            Err(_) => {
-                // profile already running return error
-                Err(Error::Pprof(eyre::eyre!("profiling already running")))
-            }
+            Err(_) => Err(Error::Pprof(eyre::eyre!("profiling already running"))),
         }
     }
-
     #[cfg(test)]
     mod tests {
         use super::*;
-
         #[tokio::test]
         async fn profiling_encodes_pprof_payload() {
             let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
@@ -1210,17 +912,14 @@ pub mod profiling {
                 frequency: nonzero!(99_u16),
                 seconds: nonzero!(1_u64),
             };
-
-            let payload = handle_profile(params, lock).await.expect("profile payload");
-            assert!(!payload.is_empty(), "pprof payload should not be empty");
+            let payload = handle_profile(params, lock).await.unwrap();
+            assert!(!payload.is_empty());
         }
     }
 }
-
 #[cfg(all(test, feature = "ws_integration_tests"))]
 mod event_stream_tests {
-    use std::{io::ErrorKind, sync::Arc};
-
+    use super::event::handle_events_stream_with_receiver;
     use axum::{Router, extract::ws::WebSocketUpgrade, routing::get};
     use futures_util::{SinkExt as _, StreamExt as _};
     use iroha_core::EventsSender;
@@ -1237,10 +936,8 @@ mod event_stream_tests {
         transaction::SignedTransaction,
     };
     use norito::{decode_from_bytes, to_bytes};
+    use std::{io::ErrorKind, sync::Arc};
     use tokio::{net::TcpListener, sync::Mutex};
-
-    use super::event::handle_events_stream_with_receiver;
-
     async fn spawn_event_stream_server(
         receiver: tokio::sync::broadcast::Receiver<EventBox>,
     ) -> Option<std::net::SocketAddr> {
@@ -1254,7 +951,7 @@ mod event_stream_tests {
                     async move {
                         ws.on_upgrade(move |ws| async move {
                             let mut guard = rx_holder.lock().await;
-                            let rx = guard.take().expect("event receiver already used");
+                            let rx = guard.take().unwrap();
                             let _ = handle_events_stream_with_receiver(
                                 rx,
                                 ws,
@@ -1273,13 +970,12 @@ mod event_stream_tests {
             Err(err) if err.kind() == ErrorKind::PermissionDenied => return None,
             Err(err) => panic!("tcp bind failed: {err}"),
         };
-        let addr = listener.local_addr().expect("listener addr");
+        let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("axum server");
+            axum::serve(listener, app).await.unwrap();
         });
         Some(addr)
     }
-
     async fn connect_event_stream(
         addr: std::net::SocketAddr,
     ) -> Option<
@@ -1297,7 +993,6 @@ mod event_stream_tests {
             Err(err) => panic!("ws connect failed: {err}"),
         }
     }
-
     async fn next_close_frame(
         stream: &mut tokio_tungstenite::WebSocketStream<
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -1316,9 +1011,8 @@ mod event_stream_tests {
             }
         })
         .await
-        .expect("timed out waiting for close frame")
+        .unwrap()
     }
-
     #[tokio::test]
     async fn ws_stream_receives_buffered_events() {
         let events: EventsSender = tokio::sync::broadcast::channel(16).0;
@@ -1344,74 +1038,29 @@ mod event_stream_tests {
                 status: TransactionStatus::Queued,
             }),
         ]);
-
-        let rx_holder = Arc::new(Mutex::new(Some(events.subscribe())));
-        events
-            .send(queued_event)
-            .expect("receiver should be subscribed");
-
-        let app = Router::new().route(
-            "/ws",
-            get({
-                let rx_holder = Arc::clone(&rx_holder);
-                move |ws: WebSocketUpgrade| {
-                    let rx_holder = Arc::clone(&rx_holder);
-                    async move {
-                        ws.on_upgrade(move |ws| async move {
-                            let mut guard = rx_holder.lock().await;
-                            let rx = guard.take().expect("event receiver already used");
-                            let _ = handle_events_stream_with_receiver(
-                                rx,
-                                ws,
-                                std::time::Duration::from_millis(
-                                    iroha_config::parameters::defaults::torii::WS_MESSAGE_TIMEOUT_MS,
-                                ),
-                            )
-                            .await;
-                        })
-                    }
-                }
-            }),
-        );
-
-        let listener = match TcpListener::bind("127.0.0.1:0").await {
-            Ok(listener) => listener,
-            Err(err) if err.kind() == ErrorKind::PermissionDenied => return,
-            Err(err) => panic!("tcp bind failed: {err}"),
+        let receiver = events.subscribe();
+        events.send(queued_event).unwrap();
+        let Some(addr) = spawn_event_stream_server(receiver).await else {
+            return;
         };
-        let addr = listener.local_addr().expect("listener addr");
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("axum server");
-        });
-
-        let (mut ws_stream, _resp) =
-            match tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await {
-                Ok(pair) => pair,
-                Err(tokio_tungstenite::tungstenite::Error::Io(io_err))
-                    if io_err.kind() == ErrorKind::PermissionDenied =>
-                {
-                    return;
-                }
-                Err(err) => panic!("ws connect failed: {err}"),
-            };
-
+        let Some(mut ws_stream) = connect_event_stream(addr).await else {
+            return;
+        };
         let sub = EventSubscriptionRequest::new(vec![EventFilterBox::Pipeline(
             TransactionEventFilter::default().for_hash(hash).into(),
         )]);
-        let sub_bytes = to_bytes(&sub).expect("encode subscription");
+        let sub_bytes = to_bytes(&sub).unwrap();
         ws_stream
             .send(tokio_tungstenite::tungstenite::Message::Binary(
                 sub_bytes.into(),
             ))
             .await
-            .expect("send subscription");
-
+            .unwrap();
         let mut got_event = None;
         while let Some(msg) = ws_stream.next().await {
-            let msg = msg.expect("ws message");
+            let msg = msg.unwrap();
             if let tokio_tungstenite::tungstenite::Message::Binary(bytes) = msg {
-                let event_msg: EventMessage =
-                    decode_from_bytes(bytes.as_ref()).expect("decode event message");
+                let event_msg: EventMessage = decode_from_bytes(bytes.as_ref()).unwrap();
                 let event_box: EventBox = event_msg.into();
                 if let EventBox::Pipeline(PipelineEventBox::Transaction(event)) = event_box {
                     got_event = Some(event);
@@ -1419,12 +1068,10 @@ mod event_stream_tests {
                 }
             }
         }
-
-        let event = got_event.expect("transaction event");
+        let event = got_event.unwrap();
         assert_eq!(event.hash(), &hash);
         assert_eq!(event.status(), &TransactionStatus::Queued);
     }
-
     #[tokio::test]
     async fn ws_stream_reports_lag_and_closes() {
         let events: EventsSender = tokio::sync::broadcast::channel(1).0;
@@ -1448,92 +1095,31 @@ mod event_stream_tests {
             dataspace_id: DataSpaceId::new(0),
             status: TransactionStatus::Queued,
         }));
-
-        let rx_holder = Arc::new(Mutex::new(Some(events.subscribe())));
-        events
-            .send(lagged_event)
-            .expect("receiver should be subscribed");
-        events
-            .send(wanted_event)
-            .expect("receiver should be subscribed");
-
-        let app = Router::new().route(
-            "/ws",
-            get({
-                let rx_holder = Arc::clone(&rx_holder);
-                move |ws: WebSocketUpgrade| {
-                    let rx_holder = Arc::clone(&rx_holder);
-                    async move {
-                        ws.on_upgrade(move |ws| async move {
-                            let mut guard = rx_holder.lock().await;
-                            let rx = guard.take().expect("event receiver already used");
-                            let _ = handle_events_stream_with_receiver(
-                                rx,
-                                ws,
-                                std::time::Duration::from_millis(
-                                    iroha_config::parameters::defaults::torii::WS_MESSAGE_TIMEOUT_MS,
-                                ),
-                            )
-                            .await;
-                        })
-                    }
-                }
-            }),
-        );
-
-        let listener = match TcpListener::bind("127.0.0.1:0").await {
-            Ok(listener) => listener,
-            Err(err) if err.kind() == ErrorKind::PermissionDenied => return,
-            Err(err) => panic!("tcp bind failed: {err}"),
+        let receiver = events.subscribe();
+        events.send(lagged_event).unwrap();
+        events.send(wanted_event).unwrap();
+        let Some(addr) = spawn_event_stream_server(receiver).await else {
+            return;
         };
-        let addr = listener.local_addr().expect("listener addr");
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("axum server");
-        });
-
-        let (mut ws_stream, _resp) =
-            match tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await {
-                Ok(pair) => pair,
-                Err(tokio_tungstenite::tungstenite::Error::Io(io_err))
-                    if io_err.kind() == ErrorKind::PermissionDenied =>
-                {
-                    return;
-                }
-                Err(err) => panic!("ws connect failed: {err}"),
-            };
-
+        let Some(mut ws_stream) = connect_event_stream(addr).await else {
+            return;
+        };
         let sub = EventSubscriptionRequest::new(vec![EventFilterBox::Pipeline(
             TransactionEventFilter::default()
                 .for_hash(wanted_hash.clone())
                 .into(),
         )]);
-        let sub_bytes = to_bytes(&sub).expect("encode subscription");
+        let sub_bytes = to_bytes(&sub).unwrap();
         ws_stream
             .send(tokio_tungstenite::tungstenite::Message::Binary(
                 sub_bytes.into(),
             ))
             .await
-            .expect("send subscription");
-
-        let close = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                match ws_stream.next().await {
-                    Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(frame)))) => {
-                        break frame;
-                    }
-                    Some(Ok(_)) => {}
-                    Some(Err(err)) => panic!("ws message error: {err}"),
-                    None => panic!("ws stream closed without a close frame"),
-                }
-            }
-        })
-        .await
-        .expect("timed out waiting for close frame");
-
+            .unwrap();
+        let close = next_close_frame(&mut ws_stream).await;
         assert_eq!(u16::from(close.code), crate::stream::CLOSE_TRY_AGAIN_LATER);
         assert_eq!(close.reason, "event_stream_lagged:1");
     }
-
     #[tokio::test]
     async fn ws_stream_rejects_text_subscription_payload() {
         let events: EventsSender = tokio::sync::broadcast::channel(4).0;
@@ -1543,18 +1129,16 @@ mod event_stream_tests {
         let Some(mut ws_stream) = connect_event_stream(addr).await else {
             return;
         };
-
         ws_stream
             .send(tokio_tungstenite::tungstenite::Message::Text(
                 "not-norito".into(),
             ))
             .await
-            .expect("send text subscription");
+            .unwrap();
         let close = next_close_frame(&mut ws_stream).await;
         assert_eq!(u16::from(close.code), crate::stream::CLOSE_INVALID_PAYLOAD);
         assert_eq!(close.reason, "invalid_subscription_payload");
     }
-
     #[tokio::test]
     async fn ws_stream_rejects_empty_event_filter_set() {
         let events: EventsSender = tokio::sync::broadcast::channel(4).0;
@@ -1564,21 +1148,17 @@ mod event_stream_tests {
         let Some(mut ws_stream) = connect_event_stream(addr).await else {
             return;
         };
-
         let subscription = EventSubscriptionRequest::new(Vec::new());
         ws_stream
             .send(tokio_tungstenite::tungstenite::Message::Binary(
-                to_bytes(&subscription)
-                    .expect("encode empty subscription")
-                    .into(),
+                to_bytes(&subscription).unwrap().into(),
             ))
             .await
-            .expect("send empty subscription");
+            .unwrap();
         let close = next_close_frame(&mut ws_stream).await;
         assert_eq!(u16::from(close.code), crate::stream::CLOSE_POLICY_VIOLATION);
         assert_eq!(close.reason, "invalid_event_subscription");
     }
-
     #[tokio::test]
     async fn ws_stream_rejects_data_after_subscription() {
         let events: EventsSender = tokio::sync::broadcast::channel(4).0;
@@ -1588,29 +1168,26 @@ mod event_stream_tests {
         let Some(mut ws_stream) = connect_event_stream(addr).await else {
             return;
         };
-
         let subscription = EventSubscriptionRequest::new(vec![EventFilterBox::Pipeline(
             TransactionEventFilter::default().into(),
         )]);
-        let bytes = to_bytes(&subscription).expect("encode subscription");
+        let bytes = to_bytes(&subscription).unwrap();
         ws_stream
             .send(tokio_tungstenite::tungstenite::Message::Binary(
                 bytes.clone().into(),
             ))
             .await
-            .expect("send subscription");
+            .unwrap();
         ws_stream
             .send(tokio_tungstenite::tungstenite::Message::Binary(
                 bytes.into(),
             ))
             .await
-            .expect("send unexpected second request");
-
+            .unwrap();
         let close = next_close_frame(&mut ws_stream).await;
         assert_eq!(u16::from(close.code), crate::stream::CLOSE_INVALID_PAYLOAD);
         assert_eq!(close.reason, "invalid_subscription_payload");
     }
-
     #[tokio::test]
     async fn ws_stream_emits_transport_heartbeat() {
         let events: EventsSender = tokio::sync::broadcast::channel(4).0;
@@ -1620,17 +1197,15 @@ mod event_stream_tests {
         let Some(mut ws_stream) = connect_event_stream(addr).await else {
             return;
         };
-
         let subscription = EventSubscriptionRequest::new(vec![EventFilterBox::Pipeline(
             TransactionEventFilter::default().into(),
         )]);
         ws_stream
             .send(tokio_tungstenite::tungstenite::Message::Binary(
-                to_bytes(&subscription).expect("encode subscription").into(),
+                to_bytes(&subscription).unwrap().into(),
             ))
             .await
-            .expect("send subscription");
-
+            .unwrap();
         let heartbeat = tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {
                 match ws_stream.next().await {
@@ -1644,7 +1219,7 @@ mod event_stream_tests {
             }
         })
         .await
-        .expect("timed out waiting for heartbeat");
+        .unwrap();
         assert!(heartbeat.is_empty());
     }
 }

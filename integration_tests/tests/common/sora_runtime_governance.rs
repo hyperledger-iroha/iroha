@@ -32,39 +32,39 @@ use iroha_executor_data_model::permission::governance::{
     CanEnactGovernance, CanManageParliament, CanProposeContractDeployment,
     CanSubmitGovernanceBallot,
 };
-use iroha_test_network::{NetworkBuilder, ensure_domain_setup_for_network};
+use iroha_test_network::{NetworkBuilder, NetworkPeer, ensure_domain_setup_for_network};
 use iroha_test_samples::{ALICE_ID, gen_account_in};
 
-const CITIZEN_COUNT: usize = 20;
-const CITIZEN_FUND: u128 = 15_000;
-const CITIZEN_BOND: u128 = 10_000;
-const BALLOT_LOCK: u128 = CITIZEN_FUND - CITIZEN_BOND;
-const BALLOT_DURATION_BLOCKS: u64 = 20;
-const THIRD_REFERENDUM_VOTERS: usize = 8;
-const THIRD_REFERENDUM_APPROVE_VOTERS: usize = 5;
-const GOV_MAX_CONVICTION: u64 = 6;
-const GOV_DOMAIN_ID: &str = "govsmoke.universal";
-const FIRST_CONTRACT_ID: &str = "parliament.lifecycle.smoke.contract";
-const SECOND_CONTRACT_ID: &str = "parliament.lifecycle.smoke.reject.contract";
+pub(super) const CITIZEN_COUNT: usize = 20;
+pub(super) const CITIZEN_FUND: u128 = 15_000;
+pub(super) const CITIZEN_BOND: u128 = 10_000;
+pub(super) const BALLOT_LOCK: u128 = CITIZEN_FUND - CITIZEN_BOND;
+pub(super) const BALLOT_DURATION_BLOCKS: u64 = 20;
+pub(super) const THIRD_REFERENDUM_VOTERS: usize = 8;
+pub(super) const THIRD_REFERENDUM_APPROVE_VOTERS: usize = 5;
+pub(super) const GOV_MAX_CONVICTION: u64 = 6;
+pub(super) const GOV_DOMAIN_ID: &str = "govsmoke.universal";
+pub(super) const FIRST_CONTRACT_ID: &str = "parliament.lifecycle.smoke.contract";
+pub(super) const SECOND_CONTRACT_ID: &str = "parliament.lifecycle.smoke.reject.contract";
 const RUNTIME_UPGRADE_NAME: &str = "parliament.runtime.upgrade.smoke";
 const RUNTIME_UPGRADE_DESCRIPTION: &str = "runtime upgrade governance e2e smoke";
 const RUNTIME_WINDOW_DURATION_BLOCKS: u64 = 40;
-const TX_STATUS_TIMEOUT: Duration = Duration::from_secs(900);
-const TORII_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-const TX_TTL: Duration = Duration::from_secs(1_200);
-const BALANCE_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+pub(super) const TX_STATUS_TIMEOUT: Duration = Duration::from_secs(900);
+pub(super) const TORII_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const TX_TTL: Duration = Duration::from_secs(1_200);
+pub(super) const BALANCE_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub fn canonical_abi_hex() -> String {
     hex::encode(ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1))
 }
 
-fn governance_escrow_account_literal() -> String {
+pub(super) fn governance_escrow_account_literal() -> String {
     ALICE_ID
         .canonical_i105()
         .expect("alice account id should encode to canonical I105")
 }
 
-fn governance_asset_definition_id() -> AssetDefinitionId {
+pub(super) fn governance_asset_definition_id() -> AssetDefinitionId {
     AssetDefinitionId::new(
         DomainId::parse_fully_qualified(GOV_DOMAIN_ID).expect("governance domain id must parse"),
         "xor".parse().expect("governance asset name must parse"),
@@ -92,7 +92,7 @@ pub fn tune_client_timeouts(client: &mut Client) {
     client.transaction_ttl = Some(TX_TTL);
 }
 
-async fn wait_for_ready_torii_peer(
+pub(super) async fn wait_for_ready_torii_peer(
     network: &sandbox::SerializedNetwork,
     http: &reqwest::Client,
     timeout: Duration,
@@ -162,7 +162,7 @@ pub fn compute_runtime_upgrade_proposal_id(manifest: &RuntimeUpgradeManifest) ->
     out
 }
 
-fn json_u128(value: &norito::json::Value) -> Option<u128> {
+pub(super) fn json_u128(value: &norito::json::Value) -> Option<u128> {
     value
         .as_u64()
         .map(u128::from)
@@ -207,11 +207,93 @@ fn integer_sqrt_u128(value: u128) -> u128 {
     x0
 }
 
-fn expected_plain_total_weight(voter_count: usize) -> u128 {
+pub(super) fn expected_plain_total_weight(voter_count: usize) -> u128 {
     let conviction_factor = (1_u64 + BALLOT_DURATION_BLOCKS).min(GOV_MAX_CONVICTION);
     integer_sqrt_u128(BALLOT_LOCK)
         .saturating_mul(u128::from(conviction_factor))
         .saturating_mul(u128::try_from(voter_count).expect("voter count should fit u128"))
+}
+
+#[derive(Clone, Copy)]
+enum GovernanceRecordKind {
+    Proposal,
+    Referendum,
+}
+
+impl GovernanceRecordKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Proposal => "proposal",
+            Self::Referendum => "referendum",
+        }
+    }
+
+    fn query(self, client: &Client, id: &str) -> Result<norito::json::Value> {
+        Ok(match self {
+            Self::Proposal => client.get_gov_proposal_json(id),
+            Self::Referendum => client.get_gov_referendum_json(id),
+        }?)
+    }
+}
+
+async fn wait_for_governance_record(
+    client: &Client,
+    kind: GovernanceRecordKind,
+    id: &str,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    let label = kind.label();
+    loop {
+        let last = match kind.query(client, id) {
+            Ok(payload)
+                if payload.get("found").and_then(norito::json::Value::as_bool) == Some(true) =>
+            {
+                return Ok(());
+            }
+            Ok(payload) => format!("{label} payload did not report found=true: {payload:?}"),
+            Err(err) => format!("{label} query failed: {err}"),
+        };
+        if Instant::now() >= deadline {
+            return Err(eyre!(
+                "timed out waiting for {label} `{id}` to exist; last={last}"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+async fn wait_for_governance_status(
+    client: &Client,
+    kind: GovernanceRecordKind,
+    id: &str,
+    expected_status: &str,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    let label = kind.label();
+    loop {
+        let last = match kind.query(client, id) {
+            Ok(payload) => {
+                let status = payload
+                    .get(label)
+                    .and_then(|value| value.get("status"))
+                    .and_then(norito::json::Value::as_str)
+                    .unwrap_or_default();
+                if status == expected_status {
+                    return Ok(());
+                }
+                status.to_string()
+            }
+            Err(err) => format!("query failed: {err}"),
+        };
+        if Instant::now() >= deadline {
+            return Err(eyre!(
+                "timed out waiting for {label} `{id}` status `{expected_status}`; last={last}"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 pub async fn wait_for_proposal_found(
@@ -219,126 +301,62 @@ pub async fn wait_for_proposal_found(
     proposal_id_hex: &str,
     timeout: Duration,
 ) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-    let mut last: String;
-    loop {
-        match client.get_gov_proposal_json(proposal_id_hex) {
-            Ok(payload) => {
-                if payload.get("found").and_then(norito::json::Value::as_bool) == Some(true) {
-                    return Ok(());
-                }
-                last = format!("proposal payload did not report found=true: {payload:?}");
-            }
-            Err(err) => {
-                last = format!("proposal query failed: {err}");
-            }
-        }
-        if Instant::now() >= deadline {
-            return Err(eyre!(
-                "timed out waiting for proposal `{proposal_id_hex}` to exist; last={last}"
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    wait_for_governance_record(
+        client,
+        GovernanceRecordKind::Proposal,
+        proposal_id_hex,
+        timeout,
+    )
+    .await
 }
 
-async fn wait_for_referendum_found(
+pub(super) async fn wait_for_referendum_found(
     client: &Client,
     referendum_id: &str,
     timeout: Duration,
 ) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-    let mut last: String;
-    loop {
-        match client.get_gov_referendum_json(referendum_id) {
-            Ok(payload) => {
-                if payload.get("found").and_then(norito::json::Value::as_bool) == Some(true) {
-                    return Ok(());
-                }
-                last = format!("referendum payload did not report found=true: {payload:?}");
-            }
-            Err(err) => {
-                last = format!("referendum query failed: {err}");
-            }
-        }
-        if Instant::now() >= deadline {
-            return Err(eyre!(
-                "timed out waiting for referendum `{referendum_id}` to exist; last={last}"
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    wait_for_governance_record(
+        client,
+        GovernanceRecordKind::Referendum,
+        referendum_id,
+        timeout,
+    )
+    .await
 }
 
-async fn wait_for_proposal_status(
+pub(super) async fn wait_for_proposal_status(
     client: &Client,
     proposal_id_hex: &str,
     expected_status: &str,
     timeout: Duration,
 ) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-    let mut last: String;
-    loop {
-        match client.get_gov_proposal_json(proposal_id_hex) {
-            Ok(payload) => {
-                let status = payload
-                    .get("proposal")
-                    .and_then(|value| value.get("status"))
-                    .and_then(norito::json::Value::as_str)
-                    .unwrap_or_default();
-                last = status.to_string();
-                if status == expected_status {
-                    return Ok(());
-                }
-            }
-            Err(err) => {
-                last = format!("query failed: {err}");
-            }
-        }
-        if Instant::now() >= deadline {
-            return Err(eyre!(
-                "timed out waiting for proposal `{proposal_id_hex}` status `{expected_status}`; last={last}"
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    wait_for_governance_status(
+        client,
+        GovernanceRecordKind::Proposal,
+        proposal_id_hex,
+        expected_status,
+        timeout,
+    )
+    .await
 }
 
-async fn wait_for_referendum_status(
+pub(super) async fn wait_for_referendum_status(
     client: &Client,
     referendum_id: &str,
     expected_status: &str,
     timeout: Duration,
 ) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-    let mut last: String;
-    loop {
-        match client.get_gov_referendum_json(referendum_id) {
-            Ok(payload) => {
-                let status = payload
-                    .get("referendum")
-                    .and_then(|value| value.get("status"))
-                    .and_then(norito::json::Value::as_str)
-                    .unwrap_or_default();
-                last = status.to_string();
-                if status == expected_status {
-                    return Ok(());
-                }
-            }
-            Err(err) => {
-                last = format!("query failed: {err}");
-            }
-        }
-        if Instant::now() >= deadline {
-            return Err(eyre!(
-                "timed out waiting for referendum `{referendum_id}` status `{expected_status}`; last={last}"
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    wait_for_governance_status(
+        client,
+        GovernanceRecordKind::Referendum,
+        referendum_id,
+        expected_status,
+        timeout,
+    )
+    .await
 }
 
-async fn wait_for_tally_total(
+pub(super) async fn wait_for_tally_total(
     client: &Client,
     referendum_id: &str,
     expected_total: u128,
@@ -431,7 +449,7 @@ pub async fn wait_for_runtime_upgrade_status(
     }
 }
 
-async fn wait_for_account_registration(
+pub(super) async fn wait_for_account_registration(
     client: &Client,
     account_id: &iroha::data_model::account::AccountId,
     timeout: Duration,
@@ -465,7 +483,7 @@ async fn wait_for_account_registration(
     }
 }
 
-async fn wait_for_council_member_present(
+pub(super) async fn wait_for_council_member_present(
     client: &Client,
     expected_member: &iroha::data_model::account::AccountId,
     expected_epoch: u64,
@@ -512,7 +530,7 @@ async fn wait_for_council_member_present(
     }
 }
 
-async fn wait_for_domain_registration(
+pub(super) async fn wait_for_domain_registration(
     client: &Client,
     domain_id: &DomainId,
     timeout: Duration,
@@ -546,7 +564,7 @@ async fn wait_for_domain_registration(
     }
 }
 
-async fn wait_for_asset_definition_registration(
+pub(super) async fn wait_for_asset_definition_registration(
     client: &Client,
     asset_definition_id: &AssetDefinitionId,
     timeout: Duration,
@@ -580,7 +598,7 @@ async fn wait_for_asset_definition_registration(
     }
 }
 
-async fn wait_for_all_citizen_balances(
+pub(super) async fn wait_for_all_citizen_balances(
     client: &Client,
     asset_def_id: &AssetDefinitionId,
     citizens: &[(iroha::data_model::account::AccountId, KeyPair)],
@@ -625,7 +643,10 @@ async fn wait_for_all_citizen_balances(
     }
 }
 
-fn numeric_asset_balance_u128(client: &Client, asset_id: &AssetId) -> Result<Option<u128>> {
+pub(super) fn numeric_asset_balance_u128(
+    client: &Client,
+    asset_id: &AssetId,
+) -> Result<Option<u128>> {
     let asset = match client.query_single(FindAssetById::new(asset_id.clone())) {
         Ok(asset) => asset,
         Err(err) => {
@@ -651,7 +672,7 @@ fn numeric_asset_balance_u128(client: &Client, asset_id: &AssetId) -> Result<Opt
     Ok(asset.value().as_numeric().try_mantissa_u128())
 }
 
-async fn wait_for_asset_balance(
+pub(super) async fn wait_for_asset_balance(
     client: &Client,
     asset_id: AssetId,
     expected: u128,
@@ -685,13 +706,29 @@ fn pipeline_status_kind(payload: &norito::json::Value) -> Option<&str> {
     }
 }
 
-pub async fn wait_for_tx_applied(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpectedPipelineStatus {
+    Applied,
+    Rejected,
+}
+
+impl ExpectedPipelineStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Applied => "Applied",
+            Self::Rejected => "Rejected",
+        }
+    }
+}
+
+async fn wait_for_tx_status(
     http: &reqwest::Client,
     torii_url: &reqwest::Url,
     tx_hash_hex: &str,
     timeout: Duration,
     stage: &str,
-) -> Result<()> {
+    expected: ExpectedPipelineStatus,
+) -> Result<norito::json::Value> {
     let mut status_url = torii_url.join("v1/pipeline/transactions/status")?;
     status_url
         .query_pairs_mut()
@@ -722,8 +759,15 @@ pub async fn wait_for_tx_applied(
                     if let Some(kind) = pipeline_status_kind(&payload) {
                         last_kind = kind.to_string();
                         last_payload = format!("{payload:?}");
+                        if kind == expected.label() {
+                            return Ok(payload);
+                        }
                         match kind {
-                            "Applied" => return Ok(()),
+                            "Applied" => {
+                                return Err(eyre!(
+                                    "{stage}: tx `{tx_hash_hex}` unexpectedly applied; payload={payload:?}"
+                                ));
+                            }
                             "Rejected" => {
                                 return Err(eyre!(
                                     "{stage}: tx `{tx_hash_hex}` rejected; payload={payload:?}"
@@ -759,12 +803,32 @@ pub async fn wait_for_tx_applied(
         }
 
         if Instant::now() >= deadline {
+            let expected = expected.label();
             return Err(eyre!(
-                "{stage}: timed out waiting for tx `{tx_hash_hex}` to reach Applied; last_kind={last_kind}, last_payload={last_payload}, last_error={last_error}"
+                "{stage}: timed out waiting for tx `{tx_hash_hex}` to reach {expected}; last_kind={last_kind}, last_payload={last_payload}, last_error={last_error}"
             ));
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+pub async fn wait_for_tx_applied(
+    http: &reqwest::Client,
+    torii_url: &reqwest::Url,
+    tx_hash_hex: &str,
+    timeout: Duration,
+    stage: &str,
+) -> Result<()> {
+    wait_for_tx_status(
+        http,
+        torii_url,
+        tx_hash_hex,
+        timeout,
+        stage,
+        ExpectedPipelineStatus::Applied,
+    )
+    .await
+    .map(|_| ())
 }
 
 pub async fn wait_for_tx_rejected(
@@ -774,79 +838,15 @@ pub async fn wait_for_tx_rejected(
     timeout: Duration,
     stage: &str,
 ) -> Result<norito::json::Value> {
-    let mut status_url = torii_url.join("v1/pipeline/transactions/status")?;
-    status_url
-        .query_pairs_mut()
-        .append_pair("hash", tx_hash_hex)
-        .append_pair("scope", "local");
-    let deadline = Instant::now() + timeout;
-    let mut last_kind = String::from("unavailable");
-    let mut last_payload = String::new();
-    let mut last_error = String::new();
-
-    loop {
-        match http
-            .get(status_url.clone())
-            .header("Accept", "application/json")
-            .send()
-            .await
-        {
-            Ok(response)
-                if response.status() == reqwest::StatusCode::OK
-                    || response.status() == reqwest::StatusCode::ACCEPTED =>
-            {
-                let status = response.status();
-                let bytes = response.bytes().await?;
-                if bytes.is_empty() {
-                    last_kind = format!("http {status} with empty body");
-                } else {
-                    let payload: norito::json::Value = norito::json::from_slice(&bytes)?;
-                    if let Some(kind) = pipeline_status_kind(&payload) {
-                        last_kind = kind.to_string();
-                        last_payload = format!("{payload:?}");
-                        match kind {
-                            "Rejected" => return Ok(payload),
-                            "Applied" => {
-                                return Err(eyre!(
-                                    "{stage}: tx `{tx_hash_hex}` unexpectedly applied; payload={payload:?}"
-                                ));
-                            }
-                            "Expired" => {
-                                return Err(eyre!("{stage}: tx `{tx_hash_hex}` expired"));
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        last_kind = "missing status kind".to_string();
-                        last_payload = format!("{payload:?}");
-                    }
-                }
-            }
-            Ok(response)
-                if response.status() == reqwest::StatusCode::NO_CONTENT
-                    || response.status() == reqwest::StatusCode::NOT_FOUND =>
-            {
-                last_kind = format!("http {}", response.status());
-            }
-            Ok(response) => {
-                last_error = format!(
-                    "http {} {}",
-                    response.status(),
-                    std::str::from_utf8(response.bytes().await?.as_ref()).unwrap_or("")
-                );
-            }
-            Err(err) => {
-                last_error = format!("{err}");
-            }
-        }
-
-        if Instant::now() >= deadline {
-            return Err(eyre!(
-                "{stage}: timed out waiting for tx `{tx_hash_hex}` to reach Rejected; last_kind={last_kind}, last_payload={last_payload}, last_error={last_error}"
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    wait_for_tx_status(
+        http,
+        torii_url,
+        tx_hash_hex,
+        timeout,
+        stage,
+        ExpectedPipelineStatus::Rejected,
+    )
+    .await
 }
 
 pub type AccountId = iroha::data_model::account::AccountId;
@@ -1210,7 +1210,7 @@ fn parliament_body_json_key(body: ParliamentBody) -> &'static str {
     }
 }
 
-fn proposal_snapshot_body_members(
+pub(super) fn proposal_snapshot_body_members(
     proposal_payload: &norito::json::Value,
     body: ParliamentBody,
 ) -> Result<Option<Vec<AccountId>>> {
@@ -1253,7 +1253,7 @@ fn proposal_snapshot_body_members(
     Ok(Some(parsed))
 }
 
-fn find_account_keypair<'a>(
+pub(super) fn find_account_keypair<'a>(
     accounts: &'a [(AccountId, KeyPair)],
     account_id: &AccountId,
 ) -> Result<&'a KeyPair> {
@@ -1264,8 +1264,10 @@ fn find_account_keypair<'a>(
         .ok_or_else(|| eyre!("missing key pair for parliament member `{account_id}`"))
 }
 
-async fn cast_stage_approvals_from_snapshot(
-    fixture: &RuntimeGovernanceFixture,
+pub(super) async fn cast_stage_approvals_from_snapshot(
+    http: &reqwest::Client,
+    ready_peer: &NetworkPeer,
+    citizens: &[(AccountId, KeyPair)],
     proposal_payload: &norito::json::Value,
     proposal_id: [u8; 32],
     bodies: &[ParliamentBody],
@@ -1276,11 +1278,12 @@ async fn cast_stage_approvals_from_snapshot(
             .wrap_err_with(|| format!("{context}: extract {body:?} roster"))?
             .ok_or_else(|| eyre!("{context}: proposal is missing parliament snapshot"))?;
         for (approval_idx, account_id) in approvers.iter().enumerate() {
-            let key_pair =
-                find_account_keypair(&fixture.citizens, account_id).wrap_err_with(|| {
-                    format!("{context}: find key pair for {body:?} approver #{approval_idx}")
-                })?;
-            let member_client = tuned_client_for_account(fixture, account_id, key_pair);
+            let key_pair = find_account_keypair(citizens, account_id).wrap_err_with(|| {
+                format!("{context}: find key pair for {body:?} approver #{approval_idx}")
+            })?;
+            let mut member_client =
+                ready_peer.client_for(account_id, key_pair.private_key().clone());
+            tune_client_timeouts(&mut member_client);
             let tx_hash = member_client
                 .submit(CastParliamentBallot {
                     body: *body,
@@ -1293,11 +1296,11 @@ async fn cast_stage_approvals_from_snapshot(
                     )
                 })?;
             wait_for_tx_applied(
-                &fixture.http,
+                http,
                 &member_client.torii_url,
                 &hex::encode(tx_hash.as_ref()),
                 Duration::from_secs(180),
-                "wait for runtime parliament approval ballot transaction to be applied",
+                "wait for parliament approval ballot transaction to be applied",
             )
             .await
             .wrap_err_with(|| {
@@ -1482,7 +1485,9 @@ pub async fn enact_runtime_upgrade_round(
         .get_gov_proposal_json(&runtime_proposal_id_hex)
         .wrap_err_with(|| format!("query runtime proposal payload ({round_label})"))?;
     cast_stage_approvals_from_snapshot(
-        fixture,
+        &fixture.http,
+        &fixture.network.peers()[fixture.ready_peer_idx],
+        &fixture.citizens,
         &runtime_proposal_payload,
         runtime_proposal_id,
         &[
@@ -1521,7 +1526,9 @@ pub async fn enact_runtime_upgrade_round(
     }
 
     cast_stage_approvals_from_snapshot(
-        fixture,
+        &fixture.http,
+        &fixture.network.peers()[fixture.ready_peer_idx],
+        &fixture.citizens,
         &runtime_proposal_payload,
         runtime_proposal_id,
         &[

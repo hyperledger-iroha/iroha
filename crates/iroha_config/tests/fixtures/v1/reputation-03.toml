@@ -1,0 +1,10 @@
+
+[sorafs.storage.reserve_transparency_runtime]
+enabled = true
+state_dir = "{}"
+finalized_query_handle = "{query_handle}"
+poll_interval_ms = 250
+retry_max_interval_ms = 4000
+page_items = 32
+max_pages_per_tick = 12
+checkpoint_max_bytes = 32768

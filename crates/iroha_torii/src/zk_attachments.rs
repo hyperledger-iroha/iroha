@@ -2340,20 +2340,24 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use axum::{http::StatusCode, response::IntoResponse};
+    use axum::{body::Bytes, http::StatusCode, response::IntoResponse};
 
     use super::{
-        AttachmentHashes, AttachmentMeta, AttachmentProvenance, AttachmentSanitizerMode,
-        AttachmentSanitizerVerdict, SanitizeRejectReason, SanitizerConfig, ZK1_MAX_TLV_COUNT, json,
-        parse_zk1_tags, sanitize_attachment_id, sanitize_attachment_sync,
+        ATTACHMENT_SANITIZER_ENV as SANITIZER_ENV,
+        ATTACHMENT_SANITIZER_MAX_INPUT_ENV as SANITIZER_MAX_INPUT_ENV,
+        ATTACHMENT_SANITIZER_SANDBOXED_ENV as SANITIZER_SANDBOXED_ENV, AttachmentHashes,
+        AttachmentMeta, AttachmentProvenance, AttachmentSanitizerMode, AttachmentSanitizerVerdict,
+        AttachmentTenant, JSON_MIME_TYPE, NORITO_MIME_TYPE, SanitizeRejectReason, SanitizerConfig,
+        ZK1_MAX_TLV_COUNT, ZK1_MIME_TYPE, json, parse_zk1_tags, sanitize_attachment_id,
+        sanitize_attachment_sync,
     };
 
     fn test_sanitizer_config(max_expanded_bytes: u64, max_archive_depth: u32) -> SanitizerConfig {
         SanitizerConfig {
             allowed_mime_types: vec![
-                super::NORITO_MIME_TYPE.to_string(),
-                super::JSON_MIME_TYPE.to_string(),
-                super::ZK1_MIME_TYPE.to_string(),
+                NORITO_MIME_TYPE.to_string(),
+                JSON_MIME_TYPE.to_string(),
+                ZK1_MIME_TYPE.to_string(),
             ],
             max_expanded_bytes,
             max_archive_depth,
@@ -2368,17 +2372,28 @@ mod tests {
         encoder.finish().expect("finish gzip")
     }
 
+    fn assert_expansion_rejection(body: &[u8], cfg: &SanitizerConfig, expectation: &str) {
+        let error = sanitize_attachment_sync(None, body, cfg).expect_err(expectation);
+        assert_eq!(error.reason, SanitizeRejectReason::Expansion);
+    }
+
+    fn command_has_env(cmd: &Command, key: &str, value: &str) -> bool {
+        cmd.get_envs().any(|(candidate, candidate_value)| {
+            candidate == OsStr::new(key) && candidate_value == Some(OsStr::new(value))
+        })
+    }
+
     fn canonical_test_meta(tenant: &super::AttachmentTenant, body: &[u8]) -> AttachmentMeta {
         let id = hex::encode::<[u8; 32]>(Hash::new(body).into());
         AttachmentMeta {
             id: id.clone(),
-            content_type: super::JSON_MIME_TYPE.to_owned(),
+            content_type: JSON_MIME_TYPE.to_owned(),
             size: body.len() as u64,
             created_ms: 1_700_000_000_000,
             tenant: Some(tenant.as_str().to_owned()),
             provenance: Some(AttachmentProvenance {
-                declared_type: Some(super::JSON_MIME_TYPE.to_owned()),
-                sniffed_type: super::JSON_MIME_TYPE.to_owned(),
+                declared_type: Some(JSON_MIME_TYPE.to_owned()),
+                sniffed_type: JSON_MIME_TYPE.to_owned(),
                 hashes: AttachmentHashes {
                     blake2b_256: id,
                     sha256: hex::encode(Sha256::digest(body)),
@@ -2420,9 +2435,9 @@ mod tests {
                 10,
                 4096,
                 vec![
-                    super::NORITO_MIME_TYPE.to_string(),
-                    super::JSON_MIME_TYPE.to_string(),
-                    super::ZK1_MIME_TYPE.to_string(),
+                    NORITO_MIME_TYPE.to_string(),
+                    JSON_MIME_TYPE.to_string(),
+                    ZK1_MIME_TYPE.to_string(),
                 ],
                 4096,
                 1,
@@ -2432,6 +2447,37 @@ mod tests {
                 crate::routing::MaybeTelemetry::disabled(),
             );
         });
+    }
+
+    fn attachment_store() -> (tempfile::TempDir, crate::data_dir::OverrideGuard) {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let guard = crate::data_dir::OverrideGuard::new(temp.path());
+        (temp, guard)
+    }
+
+    fn content_type_headers(content_type: &'static str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static(content_type),
+        );
+        headers
+    }
+
+    async fn post_meta(headers: HeaderMap, body: Bytes, contexts: (&str, &str)) -> AttachmentMeta {
+        let (body_context, text_context) = contexts;
+        let response = super::handle_post_attachment(AttachmentTenant::anonymous(), headers, body)
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let meta_bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect(body_context)
+            .to_bytes();
+        let meta_text = std::str::from_utf8(&meta_bytes).expect(text_context);
+        json::from_json(meta_text).expect("meta")
     }
 
     fn checked_attachment_ed25519_keypair(seed: u8) -> KeyPair {
@@ -2483,9 +2529,8 @@ mod tests {
 
     #[test]
     fn load_meta_rejects_oversized_persisted_metadata() {
-        let tmp = tempfile::tempdir().expect("temp dir");
-        let _guard = crate::data_dir::OverrideGuard::new(tmp.path());
-        let tenant = super::AttachmentTenant::anonymous();
+        let (_tmp, _guard) = attachment_store();
+        let tenant = AttachmentTenant::anonymous();
         super::ensure_dirs(&tenant);
         let id = "a".repeat(super::ATTACHMENT_ID_HEX_LEN);
         fs::write(
@@ -2502,9 +2547,8 @@ mod tests {
 
     #[test]
     fn save_meta_rejects_records_beyond_the_persistence_contract() {
-        let tmp = tempfile::tempdir().expect("temp dir");
-        let _guard = crate::data_dir::OverrideGuard::new(tmp.path());
-        let tenant = super::AttachmentTenant::anonymous();
+        let (_tmp, _guard) = attachment_store();
+        let tenant = AttachmentTenant::anonymous();
         let id = "c".repeat(super::ATTACHMENT_ID_HEX_LEN);
         let meta = AttachmentMeta {
             id: id.clone(),
@@ -2524,9 +2568,8 @@ mod tests {
 
     #[test]
     fn save_and_load_meta_require_canonical_provenance() {
-        let tmp = tempfile::tempdir().expect("temp dir");
-        let _guard = crate::data_dir::OverrideGuard::new(tmp.path());
-        let tenant = super::AttachmentTenant::anonymous();
+        let (_tmp, _guard) = attachment_store();
+        let tenant = AttachmentTenant::anonymous();
         let body = br#"{"valid":true}"#;
         let meta = canonical_test_meta(&tenant, body);
 
@@ -2580,9 +2623,8 @@ mod tests {
     fn load_meta_rejects_a_symlink_entry() {
         use std::os::unix::fs::symlink;
 
-        let tmp = tempfile::tempdir().expect("temp dir");
-        let _guard = crate::data_dir::OverrideGuard::new(tmp.path());
-        let tenant = super::AttachmentTenant::anonymous();
+        let (tmp, _guard) = attachment_store();
+        let tenant = AttachmentTenant::anonymous();
         super::ensure_dirs(&tenant);
         let id = "b".repeat(super::ATTACHMENT_ID_HEX_LEN);
         let target = tmp.path().join("outside-metadata.json");
@@ -2601,12 +2643,12 @@ mod tests {
         let bob = checked_attachment_account(0x44);
 
         assert_eq!(
-            super::AttachmentTenant::from_account(&alice),
-            super::AttachmentTenant::from_account(&alice)
+            AttachmentTenant::from_account(&alice),
+            AttachmentTenant::from_account(&alice)
         );
         assert_ne!(
-            super::AttachmentTenant::from_account(&alice),
-            super::AttachmentTenant::from_account(&bob)
+            AttachmentTenant::from_account(&alice),
+            AttachmentTenant::from_account(&bob)
         );
     }
 
@@ -2625,7 +2667,7 @@ mod tests {
     #[tokio::test]
     async fn get_attachment_rejects_invalid_id() {
         let response = super::handle_get_attachment(
-            super::AttachmentTenant::anonymous(),
+            AttachmentTenant::anonymous(),
             axum::extract::Path("../bad".to_string()),
         )
         .await
@@ -2635,10 +2677,9 @@ mod tests {
 
     #[tokio::test]
     async fn get_attachment_rejects_same_size_body_substitution() {
-        let tmp = tempfile::tempdir().expect("temp dir");
-        let _guard = crate::data_dir::OverrideGuard::new(tmp.path());
+        let (_tmp, _guard) = attachment_store();
         ensure_test_config();
-        let tenant = super::AttachmentTenant::anonymous();
+        let tenant = AttachmentTenant::anonymous();
         let body = br#"{"valid":true}"#;
         let substituted = br#"{"valid":null}"#;
         assert_eq!(body.len(), substituted.len());
@@ -2659,7 +2700,7 @@ mod tests {
         let cfg = test_sanitizer_config(1024, 1);
         let body = b"NRT0test";
         let outcome = sanitize_attachment_sync(None, body, &cfg).expect("sanitized");
-        assert_eq!(outcome.summary.sniffed_type, super::NORITO_MIME_TYPE);
+        assert_eq!(outcome.summary.sniffed_type, NORITO_MIME_TYPE);
         assert_eq!(outcome.summary.expanded_bytes, body.len() as u64);
     }
 
@@ -2667,7 +2708,7 @@ mod tests {
     fn sanitizer_rejects_declared_mismatch() {
         let cfg = test_sanitizer_config(1024, 1);
         let body = b"NRT0test";
-        let err = sanitize_attachment_sync(Some(super::JSON_MIME_TYPE), body, &cfg)
+        let err = sanitize_attachment_sync(Some(JSON_MIME_TYPE), body, &cfg)
             .expect_err("mismatch rejected");
         assert_eq!(err.reason, SanitizeRejectReason::Type);
     }
@@ -2678,7 +2719,7 @@ mod tests {
         let body = br#"{"hello":"world"}"#;
         let outcome = sanitize_attachment_sync(Some("application/ld+json"), body, &cfg)
             .expect("plus-json should be accepted");
-        assert_eq!(outcome.summary.sniffed_type, super::JSON_MIME_TYPE);
+        assert_eq!(outcome.summary.sniffed_type, JSON_MIME_TYPE);
     }
 
     #[test]
@@ -2686,8 +2727,7 @@ mod tests {
         let cfg = test_sanitizer_config(8, 2);
         let body = b"{\"hello\":\"world\"}";
         let gz = gzip_compress(body);
-        let err = sanitize_attachment_sync(None, &gz, &cfg).expect_err("expansion rejected");
-        assert_eq!(err.reason, SanitizeRejectReason::Expansion);
+        assert_expansion_rejection(&gz, &cfg, "expansion rejected");
     }
 
     #[test]
@@ -2696,8 +2736,7 @@ mod tests {
         let body = b"{\"hello\":\"world\"}";
         let once = gzip_compress(body);
         let twice = gzip_compress(&once);
-        let err = sanitize_attachment_sync(None, &twice, &cfg).expect_err("depth rejected");
-        assert_eq!(err.reason, SanitizeRejectReason::Expansion);
+        assert_expansion_rejection(&twice, &cfg, "depth rejected");
     }
 
     #[test]
@@ -2772,17 +2811,9 @@ mod tests {
             envs.iter()
                 .all(|(key, _)| *key != OsStr::new("PRIVATE_KEY"))
         );
-        assert!(envs.iter().any(|(key, value)| {
-            *key == OsStr::new(super::ATTACHMENT_SANITIZER_ENV) && *value == Some(OsStr::new("1"))
-        }));
-        assert!(envs.iter().any(|(key, value)| {
-            *key == OsStr::new(super::ATTACHMENT_SANITIZER_MAX_INPUT_ENV)
-                && *value == Some(OsStr::new("4096"))
-        }));
-        assert!(envs.iter().any(|(key, value)| {
-            *key == OsStr::new(super::ATTACHMENT_SANITIZER_SANDBOXED_ENV)
-                && *value == Some(OsStr::new("1"))
-        }));
+        assert!(command_has_env(&cmd, SANITIZER_ENV, "1"));
+        assert!(command_has_env(&cmd, SANITIZER_MAX_INPUT_ENV, "4096"));
+        assert!(command_has_env(&cmd, SANITIZER_SANDBOXED_ENV, "1"));
     }
 
     #[test]
@@ -2833,14 +2864,8 @@ mod tests {
         );
         assert_eq!(args.last().copied(), Some(exe.as_os_str()));
 
-        let envs: Vec<_> = cmd.get_envs().collect();
-        assert!(envs.iter().any(|(key, value)| {
-            *key == OsStr::new(super::ATTACHMENT_SANITIZER_ENV) && *value == Some(OsStr::new("1"))
-        }));
-        assert!(envs.iter().any(|(key, value)| {
-            *key == OsStr::new(super::ATTACHMENT_SANITIZER_SANDBOXED_ENV)
-                && *value == Some(OsStr::new("1"))
-        }));
+        assert!(command_has_env(&cmd, SANITIZER_ENV, "1"));
+        assert!(command_has_env(&cmd, SANITIZER_SANDBOXED_ENV, "1"));
     }
 
     #[cfg(target_os = "linux")]
@@ -2954,11 +2979,44 @@ mod tests {
         norito::encode_canonical(response).expect("encode canonical sanitizer response")
     }
 
+    fn rejected_response_frame() -> Vec<u8> {
+        encode_sanitizer_response(&super::SanitizerResponse::Rejected {
+            error: super::SanitizeErrorWire {
+                reason: "sandbox".to_owned(),
+                message: "rejected".to_owned(),
+            },
+        })
+    }
+
+    fn assert_rejected_response(
+        (reason, message): (&str, &str),
+        (expected_reason, expected_message): (SanitizeRejectReason, &str),
+        expectation: &str,
+    ) {
+        let error = super::decode_sanitizer_response_bytes(&encode_sanitizer_response(
+            &super::SanitizerResponse::Rejected {
+                error: super::SanitizeErrorWire {
+                    reason: reason.to_string(),
+                    message: message.to_string(),
+                },
+            },
+        ))
+        .expect_err(expectation);
+        assert_eq!(error.reason, expected_reason);
+        assert_eq!(error.message, expected_message);
+    }
+
+    fn assert_response_decode_failure(bytes: &[u8], expectation: &str) {
+        let error = super::decode_sanitizer_response_bytes(bytes).expect_err(expectation);
+        assert_eq!(error.reason, SanitizeRejectReason::Sandbox);
+        assert!(error.message.contains("response decode failed"));
+    }
+
     fn canonical_sanitizer_request() -> super::SanitizerRequest {
         super::SanitizerRequest {
-            declared_type: Some(super::JSON_MIME_TYPE.to_owned()),
+            declared_type: Some(JSON_MIME_TYPE.to_owned()),
             body: br#"{"hello":"world"}"#.to_vec(),
-            allowed_mime_types: vec![super::JSON_MIME_TYPE.to_owned()],
+            allowed_mime_types: vec![JSON_MIME_TYPE.to_owned()],
             max_expanded_bytes: 1024,
             max_archive_depth: 1,
             timeout_ms: 500,
@@ -2993,18 +3051,11 @@ mod tests {
 
     #[test]
     fn decode_sanitizer_response_bytes_propagates_type_error() {
-        let err = super::decode_sanitizer_response_bytes(&encode_sanitizer_response(
-            &super::SanitizerResponse::Rejected {
-                error: super::SanitizeErrorWire {
-                    reason: "type".to_string(),
-                    message: "unsupported attachment format".to_string(),
-                },
-            },
-        ))
-        .expect_err("type reject");
-
-        assert_eq!(err.reason, SanitizeRejectReason::Type);
-        assert_eq!(err.message, "unsupported attachment format");
+        assert_rejected_response(
+            ("type", "unsupported attachment format"),
+            (SanitizeRejectReason::Type, "unsupported attachment format"),
+            "type reject",
+        );
     }
 
     #[test]
@@ -3012,7 +3063,7 @@ mod tests {
         let outcome = super::decode_sanitizer_response_bytes(&encode_sanitizer_response(
             &super::SanitizerResponse::Accepted {
                 summary: super::SanitizerSummary {
-                    sniffed_type: super::JSON_MIME_TYPE.to_string(),
+                    sniffed_type: JSON_MIME_TYPE.to_string(),
                     expanded_bytes: 17,
                     archive_depth: 1,
                     sandboxed: true,
@@ -3022,7 +3073,7 @@ mod tests {
         ))
         .expect("successful decode");
 
-        assert_eq!(outcome.summary.sniffed_type, super::JSON_MIME_TYPE);
+        assert_eq!(outcome.summary.sniffed_type, JSON_MIME_TYPE);
         assert_eq!(outcome.summary.expanded_bytes, 17);
         assert_eq!(outcome.summary.archive_depth, 1);
         assert!(outcome.summary.sandboxed);
@@ -3031,44 +3082,24 @@ mod tests {
 
     #[test]
     fn decode_sanitizer_response_bytes_maps_unknown_reason_to_sandbox() {
-        let err = super::decode_sanitizer_response_bytes(&encode_sanitizer_response(
-            &super::SanitizerResponse::Rejected {
-                error: super::SanitizeErrorWire {
-                    reason: "mystery".to_string(),
-                    message: "unexpected failure".to_string(),
-                },
-            },
-        ))
-        .expect_err("unknown reject");
-
-        assert_eq!(err.reason, SanitizeRejectReason::Sandbox);
-        assert_eq!(err.message, "unexpected failure");
+        assert_rejected_response(
+            ("mystery", "unexpected failure"),
+            (SanitizeRejectReason::Sandbox, "unexpected failure"),
+            "unknown reject",
+        );
     }
 
     #[test]
     fn decode_sanitizer_response_bytes_rejects_truncated_frame() {
-        let mut bytes = encode_sanitizer_response(&super::SanitizerResponse::Rejected {
-            error: super::SanitizeErrorWire {
-                reason: "sandbox".to_owned(),
-                message: "rejected".to_owned(),
-            },
-        });
+        let mut bytes = rejected_response_frame();
         bytes.pop().expect("response frame is non-empty");
 
-        let err = super::decode_sanitizer_response_bytes(&bytes)
-            .expect_err("truncated response must fail closed");
-        assert_eq!(err.reason, SanitizeRejectReason::Sandbox);
-        assert!(err.message.contains("response decode failed"));
+        assert_response_decode_failure(&bytes, "truncated response must fail closed");
     }
 
     #[test]
     fn decode_sanitizer_response_bytes_rejects_well_framed_unknown_variant() {
-        let frame = encode_sanitizer_response(&super::SanitizerResponse::Rejected {
-            error: super::SanitizeErrorWire {
-                reason: "sandbox".to_owned(),
-                message: "rejected".to_owned(),
-            },
-        });
+        let frame = rejected_response_frame();
         let view = norito::core::from_bytes_view(&frame).expect("inspect canonical response");
         let flags = view.flags();
         let mut payload = view.as_bytes().to_vec();
@@ -3077,26 +3108,21 @@ mod tests {
             norito::core::frame_bare_with_header_flags::<super::SanitizerResponse>(&payload, flags)
                 .expect("frame response with an unknown variant");
 
-        let err = super::decode_sanitizer_response_bytes(&forged)
-            .expect_err("unknown response variants must fail closed");
-        assert_eq!(err.reason, SanitizeRejectReason::Sandbox);
-        assert!(err.message.contains("response decode failed"));
+        assert_response_decode_failure(&forged, "unknown response variants must fail closed");
     }
 
     #[test]
     fn sanitizer_rejects_fixture_gzip_bomb() {
         let cfg = test_sanitizer_config(64 * 1024, 2);
         let gz = load_fixture_base64("gzip_bomb_1m.b64");
-        let err = sanitize_attachment_sync(None, &gz, &cfg).expect_err("expansion rejected");
-        assert_eq!(err.reason, SanitizeRejectReason::Expansion);
+        assert_expansion_rejection(&gz, &cfg, "expansion rejected");
     }
 
     #[test]
     fn sanitizer_rejects_fixture_zstd_nested_depth() {
         let cfg = test_sanitizer_config(4 * 1024 * 1024, 1);
         let payload = load_fixture_base64("zstd_nested_depth2.b64");
-        let err = sanitize_attachment_sync(None, &payload, &cfg).expect_err("depth rejected");
-        assert_eq!(err.reason, SanitizeRejectReason::Expansion);
+        assert_expansion_rejection(&payload, &cfg, "depth rejected");
     }
 
     #[test]
@@ -3127,10 +3153,10 @@ mod tests {
 
     #[test]
     fn attachment_meta_tag_filter_requires_the_ingest_index() {
-        let tenant = super::AttachmentTenant::anonymous();
+        let tenant = AttachmentTenant::anonymous();
         let mut meta = AttachmentMeta {
             id: "deadbeef".repeat(8),
-            content_type: super::ZK1_MIME_TYPE.to_string(),
+            content_type: ZK1_MIME_TYPE.to_string(),
             size: 8,
             created_ms: 1_700_000_000_000,
             tenant: Some(tenant.as_str().to_string()),
@@ -3147,7 +3173,7 @@ mod tests {
     fn needs_export_sanitization_flags_missing_or_nested() {
         let base = AttachmentMeta {
             id: "deadbeef".repeat(4),
-            content_type: super::JSON_MIME_TYPE.to_string(),
+            content_type: JSON_MIME_TYPE.to_string(),
             size: 8,
             created_ms: 1_700_000_000_000,
             tenant: None,
@@ -3157,8 +3183,8 @@ mod tests {
         assert!(super::needs_export_sanitization(&base));
         let mut meta = base;
         meta.provenance = Some(AttachmentProvenance {
-            declared_type: Some(super::JSON_MIME_TYPE.to_string()),
-            sniffed_type: super::JSON_MIME_TYPE.to_string(),
+            declared_type: Some(JSON_MIME_TYPE.to_string()),
+            sniffed_type: JSON_MIME_TYPE.to_string(),
             hashes: AttachmentHashes {
                 blake2b_256: "a".repeat(64),
                 sha256: "b".repeat(64),
@@ -3179,43 +3205,22 @@ mod tests {
 
     #[tokio::test]
     async fn post_attachment_records_provenance() {
-        let tmp = tempfile::tempdir().expect("temp dir");
-        let _guard = crate::data_dir::OverrideGuard::new(tmp.path());
+        let (_tmp, _guard) = attachment_store();
         ensure_test_config();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/problem+json"),
-        );
-        let body = axum::body::Bytes::from_static(br#"{"hello":"world"}"#);
-        let response =
-            super::handle_post_attachment(super::AttachmentTenant::anonymous(), headers, body)
-                .await
-                .into_response();
-        assert_eq!(response.status(), StatusCode::CREATED);
-        let meta_bytes = response
-            .into_body()
-            .collect()
-            .await
-            .expect("response body")
-            .to_bytes();
-        let meta_text = std::str::from_utf8(&meta_bytes).expect("utf8");
-        let meta: AttachmentMeta = json::from_json(meta_text).expect("meta");
-        assert_eq!(meta.content_type, super::JSON_MIME_TYPE);
+        let headers = content_type_headers("application/problem+json");
+        let body = Bytes::from_static(br#"{"hello":"world"}"#);
+        let meta = post_meta(headers, body, ("response body", "utf8")).await;
+        assert_eq!(meta.content_type, JSON_MIME_TYPE);
         let provenance = meta.provenance.expect("provenance");
-        assert_eq!(provenance.sniffed_type, super::JSON_MIME_TYPE);
-        assert_eq!(
-            provenance.declared_type.as_deref(),
-            Some(super::JSON_MIME_TYPE)
-        );
+        assert_eq!(provenance.sniffed_type, JSON_MIME_TYPE);
+        assert_eq!(provenance.declared_type.as_deref(), Some(JSON_MIME_TYPE));
         assert_eq!(provenance.sanitizer.verdict, "accepted");
         assert_eq!(provenance.sanitizer.archive_depth, 0);
     }
 
     #[tokio::test]
     async fn post_attachment_rejects_over_cardinality_zk1_before_persistence() {
-        let tmp = tempfile::tempdir().expect("temp dir");
-        let _guard = crate::data_dir::OverrideGuard::new(tmp.path());
+        let (_tmp, _guard) = attachment_store();
         ensure_test_config();
 
         let mut envelope = b"ZK1\0".to_vec();
@@ -3223,14 +3228,10 @@ mod tests {
             envelope.extend_from_slice(b"PROF");
             envelope.extend_from_slice(&0u32.to_le_bytes());
         }
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/x-zk1"),
-        );
+        let headers = content_type_headers("application/x-zk1");
 
         let response = super::handle_post_attachment(
-            super::AttachmentTenant::anonymous(),
+            AttachmentTenant::anonymous(),
             headers,
             axum::body::Bytes::from(envelope),
         )
@@ -3239,41 +3240,21 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(
-            super::list_all_ids(&super::AttachmentTenant::anonymous()).is_empty(),
+            super::list_all_ids(&AttachmentTenant::anonymous()).is_empty(),
             "a rejected envelope must not create attachment state"
         );
     }
 
     #[tokio::test]
     async fn get_attachment_resanitizes_compressed_exports() {
-        let tmp = tempfile::tempdir().expect("temp dir");
-        let _guard = crate::data_dir::OverrideGuard::new(tmp.path());
+        let (_tmp, _guard) = attachment_store();
         ensure_test_config();
         super::init_persistence();
 
         let payload = br#"{"hello":"world"}"#;
         let compressed = gzip_compress(payload);
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/json"),
-        );
-        let response = super::handle_post_attachment(
-            super::AttachmentTenant::anonymous(),
-            headers,
-            axum::body::Bytes::from(compressed),
-        )
-        .await
-        .into_response();
-        assert_eq!(response.status(), StatusCode::CREATED);
-        let meta_bytes = response
-            .into_body()
-            .collect()
-            .await
-            .expect("meta body")
-            .to_bytes();
-        let meta_text = std::str::from_utf8(&meta_bytes).expect("utf8 meta");
-        let meta: AttachmentMeta = json::from_json(meta_text).expect("meta");
+        let headers = content_type_headers("application/json");
+        let meta = post_meta(headers, Bytes::from(compressed), ("meta body", "utf8 meta")).await;
         let expected_id = hex::encode::<[u8; 32]>(Hash::new(payload).into());
         assert_eq!(meta.id, expected_id);
         assert_eq!(meta.size, payload.len() as u64);
@@ -3281,7 +3262,7 @@ mod tests {
         assert!(provenance.sanitizer.archive_depth > 0);
 
         let response = super::handle_get_attachment(
-            super::AttachmentTenant::anonymous(),
+            AttachmentTenant::anonymous(),
             axum::extract::Path(meta.id.clone()),
         )
         .await

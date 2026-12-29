@@ -215,24 +215,7 @@ fn dotenv_quote(value: &str) -> String {
 
 fn render_typescript_sample(inputs: &BootstrapInputs) -> String {
     format!(
-        r#"export type IrohaLocalConfig = {{
-  apiBase: string;
-  toriiUrl: string;
-  mcpUrl?: string;
-  chainId: string;
-  accountId?: string;
-  privateKey?: string;
-}};
-
-export const irohaLocalDefaults: IrohaLocalConfig = {{
-  apiBase: process.env.IROHA_API_BASE ?? "{api_base}",
-  toriiUrl: process.env.IROHA_TORII_URL ?? "{torii_url}",
-  mcpUrl: process.env.IROHA_MCP_URL ?? {mcp_url},
-  chainId: process.env.IROHA_CHAIN_ID ?? "{chain_id}",
-  accountId: process.env.IROHA_ACCOUNT_ID ?? {account_id},
-  privateKey: process.env.IROHA_PRIVATE_KEY ?? {private_key},
-}};
-"#,
+        include_str!("templates/v1/typescript-config.ts.in"),
         api_base = ensure_http_base(&inputs.api_base),
         torii_url = ensure_http_base(&inputs.torii_url),
         mcp_url = render_ts_optional(inputs.mcp_url.as_deref().map(ensure_http_base).as_deref(),),
@@ -244,32 +227,7 @@ export const irohaLocalDefaults: IrohaLocalConfig = {{
 
 fn render_rust_sample(inputs: &BootstrapInputs) -> String {
     format!(
-        r#"#[derive(Debug, Clone)]
-pub struct IrohaLocalConfig {{
-    pub api_base: String,
-    pub torii_url: String,
-    pub mcp_url: Option<String>,
-    pub chain_id: String,
-    pub account_id: Option<String>,
-    pub private_key: Option<String>,
-}}
-
-impl IrohaLocalConfig {{
-    pub fn from_env() -> Self {{
-        Self {{
-            api_base: std::env::var("IROHA_API_BASE")
-                .unwrap_or_else(|_| "{api_base}".to_owned()),
-            torii_url: std::env::var("IROHA_TORII_URL")
-                .unwrap_or_else(|_| "{torii_url}".to_owned()),
-            mcp_url: std::env::var("IROHA_MCP_URL").ok().or_else(|| {mcp_url}),
-            chain_id: std::env::var("IROHA_CHAIN_ID")
-                .unwrap_or_else(|_| "{chain_id}".to_owned()),
-            account_id: std::env::var("IROHA_ACCOUNT_ID").ok(),
-            private_key: std::env::var("IROHA_PRIVATE_KEY").ok(),
-        }}
-    }}
-}}
-"#,
+        include_str!("templates/v1/rust-config.rs.in"),
         api_base = ensure_http_base(&inputs.api_base),
         torii_url = ensure_http_base(&inputs.torii_url),
         mcp_url = render_rust_optional(inputs.mcp_url.as_deref().map(ensure_http_base).as_deref(),),
@@ -279,25 +237,7 @@ impl IrohaLocalConfig {{
 
 fn render_kotlin_sample(inputs: &BootstrapInputs) -> String {
     format!(
-        r#"data class IrohaLocalConfig(
-    val apiBase: String,
-    val toriiUrl: String,
-    val mcpUrl: String?,
-    val chainId: String,
-    val accountId: String?,
-    val privateKey: String?
-)
-
-fun irohaLocalConfig(env: Map<String, String> = System.getenv()): IrohaLocalConfig =
-    IrohaLocalConfig(
-        apiBase = env["IROHA_API_BASE"] ?: "{api_base}",
-        toriiUrl = env["IROHA_TORII_URL"] ?: "{torii_url}",
-        mcpUrl = env["IROHA_MCP_URL"] ?: {mcp_url},
-        chainId = env["IROHA_CHAIN_ID"] ?: "{chain_id}",
-        accountId = env["IROHA_ACCOUNT_ID"],
-        privateKey = env["IROHA_PRIVATE_KEY"],
-    )
-"#,
+        include_str!("templates/v1/kotlin-config.kt.in"),
         api_base = ensure_http_base(&inputs.api_base),
         torii_url = ensure_http_base(&inputs.torii_url),
         mcp_url =

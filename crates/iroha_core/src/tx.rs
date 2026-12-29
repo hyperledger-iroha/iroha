@@ -2310,19 +2310,22 @@ impl<'tx> AcceptedTransaction<'tx> {
         validate_proof_attachment_shapes(tx)?;
 
         let decompressed_len = tx.attachments().map_or(0usize, |attachments| {
-            attachments.as_slice().iter().fold(0usize, |acc, attachment| {
-                let mut subtotal = attachment.proof.bytes.len();
-                if attachment.vk_commitment.is_some() {
-                    subtotal = subtotal.saturating_add(32);
-                }
-                if attachment.envelope_hash.is_some() {
-                    subtotal = subtotal.saturating_add(32);
-                }
-                if let Some(privacy) = &attachment.lane_privacy {
-                    subtotal = subtotal.saturating_add(privacy.encoded_len());
-                }
-                acc.saturating_add(subtotal)
-            })
+            attachments
+                .as_slice()
+                .iter()
+                .fold(0usize, |acc, attachment| {
+                    let mut subtotal = attachment.proof.bytes.len();
+                    if attachment.vk_commitment.is_some() {
+                        subtotal = subtotal.saturating_add(32);
+                    }
+                    if attachment.envelope_hash.is_some() {
+                        subtotal = subtotal.saturating_add(32);
+                    }
+                    if let Some(privacy) = &attachment.lane_privacy {
+                        subtotal = subtotal.saturating_add(privacy.encoded_len());
+                    }
+                    acc.saturating_add(subtotal)
+                })
         });
         let decompressed_len = u64::try_from(decompressed_len).unwrap_or(u64::MAX);
         let max_decompressed_bytes = limits.max_decompressed_bytes().get();
@@ -2468,65 +2471,7 @@ impl<'tx> AcceptedTransaction<'tx> {
                     ));
                 }
 
-                let ivm_bytecode_size_limit = limits.ivm_bytecode_size().get();
-                let bytecode_size = u64::try_from(proved.bytecode.size_bytes()).unwrap_or(u64::MAX);
-                if bytecode_size > ivm_bytecode_size_limit {
-                    return Err(AcceptTransactionFail::TransactionLimit(
-                        TransactionLimitError {
-                            reason: format!(
-                                "IVM bytecode size is too large: max {}, got {} \
-                                (configured by \"Parameter::SmartContractLimits\")",
-                                limits.ivm_bytecode_size(),
-                                proved.bytecode.size_bytes()
-                            ),
-                        },
-                    ));
-                }
-
-                // Decode the program header to obtain the code section and enforce the global
-                // instruction count limit published via `TransactionParameters`.
-                let parsed =
-                    ivm::ProgramMetadata::parse(proved.bytecode.as_ref()).map_err(|err| {
-                        AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-                            reason: format!("Failed to parse IVM metadata: {err}"),
-                        })
-                    })?;
-                let code = &proved.bytecode.as_ref()[parsed.code_offset..];
-                let decoded = ivm::ivm_cache::global_get_with_meta(code, &parsed.metadata)
-                    .map_err(|err| {
-                        AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-                            reason: format!("Failed to decode IVM instructions: {err}"),
-                        })
-                    })?;
-
-                let decoded_bytes = decoded
-                    .iter()
-                    .try_fold(0u64, |acc, op| acc.checked_add(u64::from(op.len)))
-                    .unwrap_or(u64::MAX);
-                if decoded_bytes > ivm_bytecode_size_limit {
-                    return Err(AcceptTransactionFail::TransactionLimit(
-                        TransactionLimitError {
-                            reason: format!(
-                                "Decoded IVM instruction stream exceeds byte limit {} with {} bytes",
-                                limits.ivm_bytecode_size(),
-                                decoded_bytes
-                            ),
-                        },
-                    ));
-                }
-
-                let decoded_len = u64::try_from(decoded.len()).unwrap_or(u64::MAX);
-                if decoded_len > instruction_limit {
-                    return Err(AcceptTransactionFail::TransactionLimit(
-                        TransactionLimitError {
-                            reason: format!(
-                                "Too many IVM instructions in payload, max number is {}, but decoded {}",
-                                limits.max_instructions(),
-                                decoded.len()
-                            ),
-                        },
-                    ));
-                }
+                Self::validate_ivm_bytecode_limits(&proved.bytecode, &limits)?;
             }
             Executable::Ivm(smart_contract) => {
                 iroha_data_model::transaction::require_transaction_gas_limit(
@@ -2538,69 +2483,75 @@ impl<'tx> AcceptedTransaction<'tx> {
                     })
                 })?;
 
-                let ivm_bytecode_size_limit = limits.ivm_bytecode_size().get();
-                let bytecode_size = u64::try_from(smart_contract.size_bytes()).unwrap_or(u64::MAX);
-                if bytecode_size > ivm_bytecode_size_limit {
-                    return Err(AcceptTransactionFail::TransactionLimit(
-                        TransactionLimitError {
-                            reason: format!(
-                                "IVM bytecode size is too large: max {}, got {} \
-                                (configured by \"Parameter::SmartContractLimits\")",
-                                limits.ivm_bytecode_size(),
-                                smart_contract.size_bytes()
-                            ),
-                        },
-                    ));
-                }
-
-                // Decode the program header to obtain the code section and enforce the global
-                // instruction count limit published via `TransactionParameters`.
-                let parsed =
-                    ivm::ProgramMetadata::parse(smart_contract.as_ref()).map_err(|err| {
-                        AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-                            reason: format!("Failed to parse IVM metadata: {err}"),
-                        })
-                    })?;
-                let code = &smart_contract.as_ref()[parsed.code_offset..];
-                let decoded = ivm::ivm_cache::global_get_with_meta(code, &parsed.metadata)
-                    .map_err(|err| {
-                        AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-                            reason: format!("Failed to decode IVM instructions: {err}"),
-                        })
-                    })?;
-
-                let decoded_bytes = decoded
-                    .iter()
-                    .try_fold(0u64, |acc, op| acc.checked_add(u64::from(op.len)))
-                    .unwrap_or(u64::MAX);
-                if decoded_bytes > ivm_bytecode_size_limit {
-                    return Err(AcceptTransactionFail::TransactionLimit(
-                        TransactionLimitError {
-                            reason: format!(
-                                "Decoded IVM instruction stream exceeds byte limit {} with {} bytes",
-                                limits.ivm_bytecode_size(),
-                                decoded_bytes
-                            ),
-                        },
-                    ));
-                }
-
-                let instruction_limit = limits.max_instructions().get();
-                let decoded_len = u64::try_from(decoded.len()).unwrap_or(u64::MAX);
-                if decoded_len > instruction_limit {
-                    return Err(AcceptTransactionFail::TransactionLimit(
-                        TransactionLimitError {
-                            reason: format!(
-                                "Too many IVM instructions in payload, max number is {}, but decoded {}",
-                                limits.max_instructions(),
-                                decoded.len()
-                            ),
-                        },
-                    ));
-                }
+                Self::validate_ivm_bytecode_limits(smart_contract, &limits)?;
             }
         }
 
+        Ok(())
+    }
+
+    fn validate_ivm_bytecode_limits(
+        bytecode: &IvmBytecode,
+        limits: &TransactionParameters,
+    ) -> Result<(), AcceptTransactionFail> {
+        let byte_limit = limits.ivm_bytecode_size().get();
+        let bytecode_size = u64::try_from(bytecode.size_bytes()).unwrap_or(u64::MAX);
+        if bytecode_size > byte_limit {
+            return Err(AcceptTransactionFail::TransactionLimit(
+                TransactionLimitError {
+                    reason: format!(
+                        "IVM bytecode size is too large: max {}, got {} \
+                         (configured by \"Parameter::SmartContractLimits\")",
+                        limits.ivm_bytecode_size(),
+                        bytecode.size_bytes()
+                    ),
+                },
+            ));
+        }
+
+        // Decode the program header to obtain the code section and enforce the global
+        // instruction count limit published via `TransactionParameters`.
+        let parsed = ivm::ProgramMetadata::parse(bytecode.as_ref()).map_err(|err| {
+            AcceptTransactionFail::TransactionLimit(TransactionLimitError {
+                reason: format!("Failed to parse IVM metadata: {err}"),
+            })
+        })?;
+        let code = &bytecode.as_ref()[parsed.code_offset..];
+        let decoded =
+            ivm::ivm_cache::global_get_with_meta(code, &parsed.metadata).map_err(|err| {
+                AcceptTransactionFail::TransactionLimit(TransactionLimitError {
+                    reason: format!("Failed to decode IVM instructions: {err}"),
+                })
+            })?;
+
+        let decoded_bytes = decoded
+            .iter()
+            .try_fold(0u64, |acc, op| acc.checked_add(u64::from(op.len)))
+            .unwrap_or(u64::MAX);
+        if decoded_bytes > byte_limit {
+            return Err(AcceptTransactionFail::TransactionLimit(
+                TransactionLimitError {
+                    reason: format!(
+                        "Decoded IVM instruction stream exceeds byte limit {} with {} bytes",
+                        limits.ivm_bytecode_size(),
+                        decoded_bytes
+                    ),
+                },
+            ));
+        }
+
+        let decoded_len = u64::try_from(decoded.len()).unwrap_or(u64::MAX);
+        if decoded_len > limits.max_instructions().get() {
+            return Err(AcceptTransactionFail::TransactionLimit(
+                TransactionLimitError {
+                    reason: format!(
+                        "Too many IVM instructions in payload, max number is {}, but decoded {}",
+                        limits.max_instructions(),
+                        decoded.len()
+                    ),
+                },
+            ));
+        }
         Ok(())
     }
 
@@ -4306,69 +4257,80 @@ fn tx_contains_runtime_upgrade_instruction(tx: &SignedTransaction) -> bool {
     }
 }
 
+#[derive(Default)]
+struct ContractOperationSummary {
+    targets: BTreeSet<iroha_data_model::smart_contract::ContractAddress>,
+    code_registration: bool,
+    deployment_commits: usize,
+    activation: bool,
+    deactivation: bool,
+    directly_addressed_call: bool,
+}
+
+impl ContractOperationSummary {
+    fn from_executable(executable: &Executable) -> Self {
+        let mut summary = Self::default();
+        match executable {
+            Executable::Instructions(instructions) => {
+                for instruction in instructions {
+                    summary.observe_instruction(instruction);
+                }
+            }
+            Executable::ContractCall(call) => {
+                summary.targets.insert(call.contract_address.clone());
+                summary.directly_addressed_call = true;
+            }
+            Executable::Batch(items) => {
+                for item in items {
+                    match item {
+                        ExecutableBatchItem::Instruction(instruction) => {
+                            summary.observe_instruction(instruction);
+                        }
+                        ExecutableBatchItem::ContractCall(call) => {
+                            summary.targets.insert(call.contract_address.clone());
+                            summary.directly_addressed_call = true;
+                        }
+                    }
+                }
+            }
+            Executable::Ivm(_) | Executable::IvmProved(_) => {}
+        }
+        summary
+    }
+
+    fn observe_instruction(&mut self, instruction: &InstructionBox) {
+        let any = instruction.as_any();
+        if let Some(commit) = any.downcast_ref::<CommitContractDeployment>() {
+            self.deployment_commits += 1;
+            self.targets.insert(commit.contract_address().clone());
+        } else if let Some(activate) = any.downcast_ref::<ActivateContractInstance>() {
+            self.activation = true;
+            self.targets.insert(activate.contract_address().clone());
+        } else if let Some(deactivate) = any.downcast_ref::<DeactivateContractInstance>() {
+            self.deactivation = true;
+            self.targets.insert(deactivate.contract_address().clone());
+        } else {
+            self.code_registration |= any.is::<RegisterSmartContractCode>()
+                || any.is::<RegisterSmartContractBytes>()
+                || any.is::<UploadSmartContractCodeChunk>()
+                || any.is::<FinalizeSmartContractCodeUpload>()
+                || any.is::<RemoveSmartContractBytes>();
+        }
+    }
+}
+
 fn tx_touches_manifest_protected_namespace_surface(tx: &SignedTransaction) -> bool {
     let metadata = tx.metadata();
     let has_governance_contract_address =
         metadata.get(&*GOV_CONTRACT_ADDRESS_METADATA_KEY).is_some();
     let has_contract_address_hint = metadata.get(&*CONTRACT_ADDRESS_METADATA_KEY).is_some();
 
-    let mut contract_targets_seen = false;
-    let mut register_code_seen = false;
-    let inspect_instruction = |instruction: &InstructionBox| {
-        let is_contract_target = instruction
-            .as_any()
-            .downcast_ref::<ActivateContractInstance>()
-            .is_some()
-            || instruction
-                .as_any()
-                .downcast_ref::<CommitContractDeployment>()
-                .is_some()
-            || instruction
-                .as_any()
-                .downcast_ref::<DeactivateContractInstance>()
-                .is_some();
-        let is_code_registration = if is_contract_target {
-            false
-        } else {
-            let any = instruction.as_any();
-            any.is::<RegisterSmartContractCode>()
-                || any.is::<RegisterSmartContractBytes>()
-                || any.is::<UploadSmartContractCodeChunk>()
-                || any.is::<FinalizeSmartContractCodeUpload>()
-                || any.is::<RemoveSmartContractBytes>()
-        };
-        (is_contract_target, is_code_registration)
-    };
-    match tx.instructions() {
-        Executable::Instructions(instructions) => {
-            for instruction in instructions {
-                let (target, registration) = inspect_instruction(instruction);
-                contract_targets_seen |= target;
-                register_code_seen |= registration;
-            }
-        }
-        Executable::ContractCall(_) => {
-            contract_targets_seen = true;
-        }
-        Executable::Batch(items) => {
-            for item in items {
-                match item {
-                    ExecutableBatchItem::Instruction(instruction) => {
-                        let (target, registration) = inspect_instruction(instruction);
-                        contract_targets_seen |= target;
-                        register_code_seen |= registration;
-                    }
-                    ExecutableBatchItem::ContractCall(_) => contract_targets_seen = true,
-                }
-            }
-        }
-        Executable::Ivm(_) | Executable::IvmProved(_) => {}
-    }
+    let operations = ContractOperationSummary::from_executable(tx.instructions());
 
     let ivm_with_contract_metadata = matches!(tx.instructions(), Executable::Ivm(_))
         && (has_governance_contract_address || has_contract_address_hint);
 
-    register_code_seen || contract_targets_seen || ivm_with_contract_metadata
+    operations.code_registration || !operations.targets.is_empty() || ivm_with_contract_metadata
 }
 
 fn tx_requires_manifest_validator_gating(rules: &GovernanceRules, tx: &SignedTransaction) -> bool {
@@ -4440,96 +4402,12 @@ fn enforce_manifest_protected_namespaces(
         })
         .transpose()?;
 
-    let mut contract_targets = BTreeSet::new();
-    let mut register_code_seen = false;
-    let mut commit_deployment_count = 0_usize;
-    let mut activate_seen = false;
-    let mut deactivate_seen = false;
-    match tx.instructions() {
-        Executable::Instructions(instructions) => {
-            for instruction in instructions {
-                if let Some(commit) = instruction
-                    .as_any()
-                    .downcast_ref::<CommitContractDeployment>()
-                {
-                    commit_deployment_count += 1;
-                    contract_targets.insert(commit.contract_address().clone());
-                } else if let Some(activate) = instruction
-                    .as_any()
-                    .downcast_ref::<ActivateContractInstance>()
-                {
-                    activate_seen = true;
-                    contract_targets.insert(activate.contract_address().clone());
-                } else if let Some(deactivate) = instruction
-                    .as_any()
-                    .downcast_ref::<DeactivateContractInstance>()
-                {
-                    deactivate_seen = true;
-                    contract_targets.insert(deactivate.contract_address().clone());
-                } else {
-                    let modifies_contract_code = {
-                        let any = instruction.as_any();
-                        any.is::<RegisterSmartContractCode>()
-                            || any.is::<RegisterSmartContractBytes>()
-                            || any.is::<UploadSmartContractCodeChunk>()
-                            || any.is::<FinalizeSmartContractCodeUpload>()
-                            || any.is::<RemoveSmartContractBytes>()
-                    };
-                    if modifies_contract_code {
-                        register_code_seen = true;
-                    }
-                }
-            }
-        }
-        Executable::ContractCall(call) => {
-            contract_targets.insert(call.contract_address.clone());
-        }
-        Executable::Batch(items) => {
-            for item in items {
-                match item {
-                    ExecutableBatchItem::Instruction(instruction) => {
-                        if let Some(commit) = instruction
-                            .as_any()
-                            .downcast_ref::<CommitContractDeployment>()
-                        {
-                            commit_deployment_count += 1;
-                            contract_targets.insert(commit.contract_address().clone());
-                        } else if let Some(activate) = instruction
-                            .as_any()
-                            .downcast_ref::<ActivateContractInstance>()
-                        {
-                            activate_seen = true;
-                            contract_targets.insert(activate.contract_address().clone());
-                        } else if let Some(deactivate) = instruction
-                            .as_any()
-                            .downcast_ref::<DeactivateContractInstance>(
-                        ) {
-                            deactivate_seen = true;
-                            contract_targets.insert(deactivate.contract_address().clone());
-                        } else {
-                            let any = instruction.as_any();
-                            if any.is::<RegisterSmartContractCode>()
-                                || any.is::<RegisterSmartContractBytes>()
-                                || any.is::<UploadSmartContractCodeChunk>()
-                                || any.is::<FinalizeSmartContractCodeUpload>()
-                                || any.is::<RemoveSmartContractBytes>()
-                            {
-                                register_code_seen = true;
-                            }
-                        }
-                    }
-                    ExecutableBatchItem::ContractCall(call) => {
-                        contract_targets.insert(call.contract_address.clone());
-                    }
-                }
-            }
-        }
-        Executable::Ivm(_) | Executable::IvmProved(_) => {}
-    }
+    let mut operations = ContractOperationSummary::from_executable(tx.instructions());
 
-    if commit_deployment_count > 1
-        || (commit_deployment_count == 1 && (activate_seen || deactivate_seen))
-        || (activate_seen && deactivate_seen)
+    if operations.deployment_commits > 1
+        || (operations.deployment_commits == 1
+            && (operations.activation || operations.deactivation))
+        || (operations.activation && operations.deactivation)
     {
         return Err(reject_lane_policy(
             alias,
@@ -4538,28 +4416,24 @@ fn enforce_manifest_protected_namespaces(
     }
 
     if let Some(contract_address) = metadata_governance_contract_address.clone() {
-        contract_targets.insert(contract_address);
+        operations.targets.insert(contract_address);
     }
 
     let ivm_with_contract_metadata = matches!(tx.instructions(), Executable::Ivm(_))
         && (metadata_governance_contract_address.is_some()
             || metadata_contract_address_hint.is_some());
 
-    let contract_instr_seen =
-        register_code_seen || !contract_targets.is_empty() || ivm_with_contract_metadata;
-    let explicit_contract_instruction_seen =
-        register_code_seen || commit_deployment_count > 0 || activate_seen || deactivate_seen;
-    let has_directly_addressed_call = match tx.instructions() {
-        Executable::ContractCall(_) => true,
-        Executable::Batch(items) => items
-            .iter()
-            .any(|item| matches!(item, ExecutableBatchItem::ContractCall(_))),
-        Executable::Instructions(_) | Executable::Ivm(_) | Executable::IvmProved(_) => false,
-    };
+    let contract_instr_seen = operations.code_registration
+        || !operations.targets.is_empty()
+        || ivm_with_contract_metadata;
+    let explicit_contract_instruction_seen = operations.code_registration
+        || operations.deployment_commits > 0
+        || operations.activation
+        || operations.deactivation;
 
     if contract_instr_seen
         && metadata_governance_contract_address.is_none()
-        && (!has_directly_addressed_call || explicit_contract_instruction_seen)
+        && (!operations.directly_addressed_call || explicit_contract_instruction_seen)
     {
         return Err(reject_lane_policy(
             alias,
@@ -4580,8 +4454,9 @@ fn enforce_manifest_protected_namespaces(
     }
 
     if let Some(meta_contract_address) = metadata_governance_contract_address.as_ref()
-        && !contract_targets.is_empty()
-        && contract_targets
+        && !operations.targets.is_empty()
+        && operations
+            .targets
             .iter()
             .any(|contract_address| contract_address != meta_contract_address)
     {
@@ -5799,6 +5674,7 @@ pub mod tests {
         proof::{ProofAttachment, ProofAttachmentList, ProofBox, VerifyingKeyId},
         role::{Role, RoleId},
         runtime::RuntimeUpgradeManifest,
+        smart_contract::manifest::ContractManifest,
         transaction::{
             TransactionBuilder,
             executable::ContractInvocation,
@@ -5893,6 +5769,312 @@ pub mod tests {
         let domain = Domain::new(domain_id.clone()).build(&authority_id);
         let account = new_account_in_domain(&authority_id, &domain_id).build(&authority_id);
         (World::with([domain], [account], []), authority_id, key_pair)
+    }
+
+    fn tx_fixture(chain: &str) -> (ChainId, AccountId, KeyPair) {
+        let chain = chain.parse().unwrap();
+        let (authority, key_pair) = gen_account_in("wonderland");
+        (chain, authority, key_pair)
+    }
+
+    fn test_contract_address(
+        authority: &AccountId,
+        deploy_nonce: u64,
+        context: &'static str,
+    ) -> ContractAddress {
+        ContractAddress::derive(
+            iroha_data_model::account::address::chain_discriminant(),
+            authority,
+            deploy_nonce,
+            TestDataSpaceId::UNIVERSAL,
+        )
+        .expect(context)
+    }
+
+    fn install_deny_lane_policy(
+        state: &State,
+        policy_id: [u8; 32],
+        dataspace: TestDataSpaceId,
+        authority: &AccountId,
+        reason: &str,
+    ) {
+        let policy = LaneCompliancePolicy {
+            id: LaneCompliancePolicyId::new(Hash::prehashed(policy_id)),
+            version: 1,
+            lane_id: TestLaneId::SINGLE,
+            dataspace_id: dataspace,
+            jurisdiction: JurisdictionSet::default(),
+            deny: vec![LaneComplianceRule {
+                selector: ParticipantSelector {
+                    account: Some(authority.clone()),
+                    ..ParticipantSelector::default()
+                },
+                reason_code: Some(reason.to_owned()),
+                jurisdiction_override: JurisdictionSet::default(),
+            }],
+            allow: Vec::new(),
+            transfer_limits: Vec::new(),
+            audit_controls: AuditControls::default(),
+            metadata: Metadata::default(),
+        };
+        let engine = LaneComplianceEngine::from_policies(vec![policy], false).expect("engine");
+        state.install_lane_compliance_engine(Some(Arc::new(engine)));
+    }
+
+    fn test_state(world: World, chain: &ChainId) -> State {
+        State::new_with_chain(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+            chain.clone(),
+        )
+    }
+
+    fn tx_builder(chain: ChainId, authority: AccountId) -> TransactionBuilder {
+        TransactionBuilder::new(
+            chain,
+            authority,
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+    }
+
+    fn gas_tx_builder(chain: ChainId, authority: AccountId) -> TransactionBuilder {
+        TransactionBuilder::new(chain, authority, fee_payment_with_gas_limit(TEST_GAS_LIMIT))
+    }
+
+    fn instruction_transaction_builder(
+        chain: ChainId,
+        authority: AccountId,
+        instruction: InstructionBox,
+    ) -> TransactionBuilder {
+        tx_builder(chain, authority).with_instructions([instruction])
+    }
+
+    fn log_transaction_builder(
+        chain: ChainId,
+        authority: AccountId,
+        message: String,
+    ) -> TransactionBuilder {
+        instruction_transaction_builder(chain, authority, Log::new(Level::INFO, message).into())
+    }
+
+    fn signed_log_transaction(
+        chain: ChainId,
+        authority: AccountId,
+        private_key: &PrivateKey,
+        message: String,
+    ) -> SignedTransaction {
+        log_transaction_builder(chain, authority, message).sign(private_key)
+    }
+
+    fn limits_with_default_payload_caps(
+        max_signatures: NonZeroU64,
+        max_instructions: NonZeroU64,
+        ivm_bytecode_size: NonZeroU64,
+    ) -> TransactionParameters {
+        let defaults = TransactionParameters::default();
+        TransactionParameters::with_max_signatures(
+            max_signatures,
+            max_instructions,
+            ivm_bytecode_size,
+            defaults.max_tx_bytes(),
+            defaults.max_decompressed_bytes(),
+            defaults.max_metadata_depth(),
+        )
+    }
+
+    fn validate_admission(
+        tx: &SignedTransaction,
+        chain: &ChainId,
+        limits: TransactionParameters,
+    ) -> core::result::Result<(), AcceptTransactionFail> {
+        AcceptedTransaction::validate(
+            tx,
+            chain,
+            Duration::ZERO,
+            limits,
+            &iroha_config::parameters::actual::Crypto::default(),
+        )
+    }
+
+    fn accept_admission(
+        tx: SignedTransaction,
+        chain: &ChainId,
+        limits: TransactionParameters,
+    ) -> core::result::Result<AcceptedTransaction<'static>, AcceptTransactionFail> {
+        AcceptedTransaction::accept(
+            tx,
+            chain,
+            Duration::ZERO,
+            limits,
+            &iroha_config::parameters::actual::Crypto::default(),
+        )
+    }
+
+    fn accepted_log_fixture(chain: &str, message: &str) -> (AcceptedTransaction<'static>, State) {
+        let (chain, authority, key_pair) = tx_fixture(chain);
+        let signed =
+            signed_log_transaction(chain, authority, key_pair.private_key(), message.to_owned());
+        let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(signed));
+        let state = State::new_for_testing(
+            World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        (accepted, state)
+    }
+
+    fn install_test_manifest(
+        state: &State,
+        alias: &str,
+        governance: Option<&str>,
+        governance_rules: Option<GovernanceRules>,
+    ) {
+        let status = LaneManifestStatus {
+            lane: TestLaneId::SINGLE,
+            alias: alias.to_owned(),
+            dataspace: TestDataSpaceId::UNIVERSAL,
+            visibility: LaneVisibility::Public,
+            storage: LaneStorageProfile::FullReplica,
+            governance: governance.map(str::to_owned),
+            manifest_path: Some(PathBuf::from(format!("/tmp/{alias}.manifest.json"))),
+            governance_rules,
+            privacy_commitments: Vec::new(),
+        };
+        state.install_lane_manifests(&Arc::new(LaneManifestRegistry::from_statuses(
+            [(TestLaneId::SINGLE, status)].into_iter().collect(),
+        )));
+    }
+
+    fn accept_and_validate_fixture(
+        state: &State,
+        chain: &ChainId,
+        tx: SignedTransaction,
+        height: NonZeroU64,
+    ) -> TransactionResultInner {
+        let accepted = accept_admission(tx, chain, TransactionParameters::default())
+            .expect("admission must accept the transaction shape");
+        let header = BlockHeader::new(height, None, None, None, 0, 0);
+        let mut block = state.block(header);
+        let mut ivm_cache = IvmCache::new();
+        block.validate_transaction(accepted, &mut ivm_cache).1
+    }
+
+    fn signature_failure(
+        tx: SignedTransaction,
+        chain: &ChainId,
+        crypto: &iroha_config::parameters::actual::Crypto,
+    ) -> SignatureVerificationFail {
+        match AcceptedTransaction::accept(
+            tx,
+            chain,
+            Duration::ZERO,
+            TransactionParameters::default(),
+            crypto,
+        ) {
+            Err(AcceptTransactionFail::SignatureVerification(failure)) => failure,
+            other => panic!("expected signature verification failure, got {other:?}"),
+        }
+    }
+
+    fn assert_algorithm_not_permitted(tx: SignedTransaction, chain: &ChainId) {
+        let mut crypto = iroha_config::parameters::actual::Crypto::default();
+        crypto
+            .allowed_signing
+            .retain(|algorithm| *algorithm == Algorithm::Ed25519);
+        assert_eq!(
+            signature_failure(tx, chain, &crypto).code(),
+            SignatureRejectionCode::AlgorithmNotPermitted
+        );
+    }
+
+    struct MultisigProposeFixture {
+        state: State,
+        signer: KeyPair,
+        signer_id: AccountId,
+        multisig_id: AccountId,
+        target_domain: DomainId,
+        retail_id: AccountId,
+    }
+
+    impl MultisigProposeFixture {
+        fn proposal_transaction(&self, chain: &ChainId) -> SignedTransaction {
+            use iroha_executor_data_model::isi::multisig::MultisigPropose;
+
+            let registration =
+                Register::account(new_account_in_domain(&self.retail_id, &self.target_domain));
+            instruction_transaction_builder(
+                chain.clone(),
+                self.signer_id.clone(),
+                MultisigPropose::new(self.multisig_id.clone(), vec![registration.into()], None)
+                    .into(),
+            )
+            .sign(self.signer.private_key())
+        }
+    }
+
+    fn multisig_propose_fixture(
+        chain: &ChainId,
+        additional_account: Option<&AccountId>,
+    ) -> MultisigProposeFixture {
+        let home_domain = DomainId::try_new("banka", "universal").expect("home domain");
+        let target_domain = DomainId::try_new("centralbank", "universal").expect("target domain");
+        let signer = checked_random_tx_keypair();
+        let signer_two = checked_random_tx_keypair();
+        let signer_id = AccountId::new(signer.public_key().clone());
+        let signer_two_id = AccountId::new(signer_two.public_key().clone());
+        let retail_id = AccountId::new(checked_random_tx_keypair().public_key().clone());
+        let spec = MultisigSpec {
+            signatories: BTreeMap::from([(signer_id.clone(), 1), (signer_two_id.clone(), 1)]),
+            quorum: NonZeroU16::new(2).expect("nonzero quorum"),
+            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS)
+                .expect("nonzero multisig ttl"),
+        };
+        let multisig_id = AccountId::new_multisig(
+            MultisigPolicy::new(
+                2,
+                vec![
+                    MultisigMember::new(signer.public_key().clone(), 1).expect("signer member"),
+                    MultisigMember::new(signer_two.public_key().clone(), 1)
+                        .expect("second signer member"),
+                ],
+            )
+            .expect("multisig policy"),
+        );
+        let home = Domain::new(home_domain.clone()).build(&signer_id);
+        let target = Domain::new(target_domain.clone()).build(&signer_id);
+        let mut accounts = vec![
+            new_account_in_domain(&signer_id, &home_domain).build(&signer_id),
+            new_account_in_domain(&signer_two_id, &home_domain).build(&signer_two_id),
+        ];
+        if let Some(account_id) = additional_account {
+            accounts.push(new_account_in_domain(account_id, &home_domain).build(account_id));
+        }
+        let state = test_state(World::with([home, target], accounts, []), chain);
+        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
+        let mut block = state.block(header);
+        let mut state_tx = block.transaction();
+        crate::executor::Executor::Initial
+            .execute_instruction(
+                &mut state_tx,
+                &signer_id,
+                InstructionBox::from(MultisigRegister::with_account(
+                    AccountId::new(checked_random_tx_keypair().public_key().clone()),
+                    home_domain,
+                    spec,
+                )),
+            )
+            .expect("register canonical multisig account");
+        state_tx.apply();
+        block.commit().expect("commit multisig setup");
+        MultisigProposeFixture {
+            state,
+            signer,
+            signer_id,
+            multisig_id,
+            target_domain,
+            retail_id,
+        }
     }
 
     fn world_with_convertible_zk_asset(
@@ -6036,33 +6218,8 @@ pub mod tests {
             .with_uaid(Some(uaid))
             .build(&authority);
         let world = World::with([domain], [account], []);
-        let state = State::new_with_chain(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-            chain.clone(),
-        );
-        let policy = LaneCompliancePolicy {
-            id: LaneCompliancePolicyId::new(Hash::prehashed([0xBC; 32])),
-            version: 1,
-            lane_id: TestLaneId::SINGLE,
-            dataspace_id: dataspace,
-            jurisdiction: JurisdictionSet::default(),
-            deny: vec![LaneComplianceRule {
-                selector: ParticipantSelector {
-                    account: Some(authority.clone()),
-                    ..ParticipantSelector::default()
-                },
-                reason_code: Some("unbound uaid".to_string()),
-                jurisdiction_override: JurisdictionSet::default(),
-            }],
-            allow: Vec::new(),
-            transfer_limits: Vec::new(),
-            audit_controls: AuditControls::default(),
-            metadata: Metadata::default(),
-        };
-        let engine = LaneComplianceEngine::from_policies(vec![policy], false).expect("engine");
-        state.install_lane_compliance_engine(Some(Arc::new(engine)));
+        let state = test_state(world, &chain);
+        install_deny_lane_policy(&state, [0xBC; 32], dataspace, &authority, "unbound uaid");
 
         let manifest = AssetPermissionManifest {
             version: ManifestVersion::default(),
@@ -6073,12 +6230,11 @@ pub mod tests {
             expiry_epoch: None,
             entries: Vec::new(),
         };
-        let tx = TransactionBuilder::new(
+        let tx = instruction_transaction_builder(
             chain,
             authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            PublishSpaceDirectoryManifest { manifest }.into(),
         )
-        .with_instructions([PublishSpaceDirectoryManifest { manifest }])
         .sign(keypair.private_key());
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut block = state.block(header);
@@ -6181,45 +6337,45 @@ pub mod tests {
     }
 
     #[test]
-    fn signature_limit_allows_count_at_cap() {
-        let default_limits = TransactionParameters::default();
-        let limits = TransactionParameters::with_max_signatures(
-            nonzero!(3_u64),
-            nonzero!(16_u64),
-            nonzero!(2048_u64),
-            default_limits.max_tx_bytes(),
-            default_limits.max_decompressed_bytes(),
-            default_limits.max_metadata_depth(),
-        );
-
-        super::AcceptedTransaction::ensure_signature_limit(3, &limits)
-            .expect("signature count at cap should be accepted");
-    }
-
-    #[test]
-    fn signature_limit_rejects_counts_above_cap() {
-        let default_limits = TransactionParameters::default();
-        let limits = TransactionParameters::with_max_signatures(
-            nonzero!(3_u64),
-            nonzero!(16_u64),
-            nonzero!(2048_u64),
-            default_limits.max_tx_bytes(),
-            default_limits.max_decompressed_bytes(),
-            default_limits.max_metadata_depth(),
-        );
-
-        let err = super::AcceptedTransaction::ensure_signature_limit(4, &limits)
-            .expect_err("signature count above cap must be rejected");
-
-        match err {
-            super::AcceptTransactionFail::TransactionLimit(fail) => {
-                assert!(
-                    fail.reason.contains("Too many signatures"),
-                    "error message should explain the signature cap: {:?}",
-                    fail.reason
-                );
+    fn signature_limit_boundary_matrix() {
+        for (label, maximum, count, instruction_limit, bytecode_limit, accepted) in [
+            ("signature_limit_allows_count_at_cap", 3, 3, 16, 2048, true),
+            (
+                "signature_limit_rejects_counts_above_cap",
+                3,
+                4,
+                16,
+                2048,
+                false,
+            ),
+            (
+                "signature_limit_rejects_above_bound",
+                1,
+                2,
+                4096,
+                4096,
+                false,
+            ),
+            ("signature_limit_allows_at_bound", 2, 2, 4096, 4096, true),
+        ] {
+            let limits = limits_with_default_payload_caps(
+                NonZeroU64::new(maximum).unwrap(),
+                NonZeroU64::new(instruction_limit).unwrap(),
+                NonZeroU64::new(bytecode_limit).unwrap(),
+            );
+            let result = AcceptedTransaction::ensure_signature_limit(count, &limits);
+            if accepted {
+                result.unwrap_or_else(|error| panic!("{label}: unexpected rejection: {error}"));
+            } else {
+                match result.expect_err("over-limit signature count must be rejected") {
+                    AcceptTransactionFail::TransactionLimit(failure) => assert!(
+                        failure.reason.contains("Too many signatures"),
+                        "{label}: unexpected rejection reason: {}",
+                        failure.reason,
+                    ),
+                    other => panic!("{label}: expected TransactionLimit, got {other:?}"),
+                }
             }
-            other => panic!("expected TransactionLimit failure, got {other:?}"),
         }
     }
 
@@ -6238,37 +6394,30 @@ pub mod tests {
 
     #[test]
     fn multisig_authority_rejected_with_stable_code() {
-        let chain: ChainId = "multisig-accept".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
-        let mut builder = TransactionBuilder::new(
+        let (chain, authority, keypair) = tx_fixture("multisig-accept");
+        let tx = signed_log_transaction(
             chain.clone(),
             authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            keypair.private_key(),
+            "multisig".into(),
         );
-        builder = builder.with_instructions([Log::new(Level::INFO, "multisig".into())]);
-        let tx = builder.sign(keypair.private_key());
 
         let member = MultisigMember::new(keypair.public_key().clone(), 1).expect("member is valid");
         let policy = MultisigPolicy::new(1, vec![member]).expect("policy is valid");
         let multisig_authority = AccountId::new_multisig(policy);
         let tx = tx.with_authority(multisig_authority);
 
-        let limits = TransactionParameters::default();
         let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        match AcceptedTransaction::accept(tx, &chain, Duration::ZERO, limits, &crypto_cfg) {
-            Err(AcceptTransactionFail::SignatureVerification(fail)) => {
-                assert_eq!(
-                    fail.code(),
-                    SignatureRejectionCode::MissingSignatures,
-                    "expected multisig missing-signatures code"
-                );
-                assert_eq!(
-                    fail.detail,
-                    "missing multisig signatures for multisig authority"
-                );
-            }
-            other => panic!("expected SignatureVerification failure, got {other:?}"),
-        }
+        let failure = signature_failure(tx, &chain, &crypto_cfg);
+        assert_eq!(
+            failure.code(),
+            SignatureRejectionCode::MissingSignatures,
+            "expected multisig missing-signatures code"
+        );
+        assert_eq!(
+            failure.detail,
+            "missing multisig signatures for multisig authority"
+        );
     }
 
     #[test]
@@ -6284,12 +6433,8 @@ pub mod tests {
         let policy = MultisigPolicy::new(2, members).expect("policy");
         let authority = AccountId::new_multisig(policy.clone());
 
-        let mut builder = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        );
-        builder = builder.with_instructions([Log::new(Level::INFO, "multisig ok".into())]);
+        let builder =
+            log_transaction_builder(chain.clone(), authority.clone(), "multisig ok".into());
         let tx = builder.sign_multisig([member_ed.private_key(), member_secp.private_key()]);
 
         let limits = TransactionParameters::default();
@@ -6306,15 +6451,13 @@ pub mod tests {
 
     #[test]
     fn multisig_authority_rejects_unknown_signer() {
-        let chain: ChainId = "multisig-unknown".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
-        let mut builder = TransactionBuilder::new(
+        let (chain, authority, keypair) = tx_fixture("multisig-unknown");
+        let tx = signed_log_transaction(
             chain.clone(),
             authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            keypair.private_key(),
+            "multisig".into(),
         );
-        builder = builder.with_instructions([Log::new(Level::INFO, "multisig".into())]);
-        let tx = builder.sign(keypair.private_key());
 
         let member = MultisigMember::new(keypair.public_key().clone(), 2).expect("member is valid");
         let policy = MultisigPolicy::new(2, vec![member]).expect("policy is valid");
@@ -6334,14 +6477,11 @@ pub mod tests {
             ]),
         );
 
-        let limits = TransactionParameters::default();
         let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        match AcceptedTransaction::accept(tx, &chain, Duration::ZERO, limits, &crypto_cfg) {
-            Err(AcceptTransactionFail::SignatureVerification(fail)) => {
-                assert_eq!(fail.code(), SignatureRejectionCode::UnknownSigner);
-            }
-            other => panic!("expected UnknownSigner rejection, got {other:?}"),
-        }
+        assert_eq!(
+            signature_failure(tx, &chain, &crypto_cfg).code(),
+            SignatureRejectionCode::UnknownSigner
+        );
     }
 
     #[test]
@@ -6357,16 +6497,13 @@ pub mod tests {
         let policy = MultisigPolicy::new(2, members).expect("policy");
         let authority = AccountId::new_multisig(policy);
 
-        let mut builder = TransactionBuilder::new(
+        let builder = log_transaction_builder(
             chain.clone(),
             authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            "insufficient multisig weight".into(),
         );
-        builder = builder
-            .with_instructions([Log::new(Level::INFO, "insufficient multisig weight".into())]);
         let tx = builder.sign_multisig([signer.private_key()]);
 
-        let limits = TransactionParameters::default();
         let mut crypto_cfg = iroha_config::parameters::actual::Crypto::default();
         if !crypto_cfg.allowed_signing.contains(&Algorithm::Ed25519) {
             crypto_cfg.allowed_signing.push(Algorithm::Ed25519);
@@ -6374,12 +6511,10 @@ pub mod tests {
         crypto_cfg.allowed_signing.sort();
         crypto_cfg.allowed_signing.dedup();
 
-        match AcceptedTransaction::accept(tx, &chain, Duration::ZERO, limits, &crypto_cfg) {
-            Err(AcceptTransactionFail::SignatureVerification(fail)) => {
-                assert_eq!(fail.code(), SignatureRejectionCode::InsufficientWeight);
-            }
-            other => panic!("expected InsufficientWeight rejection, got {other:?}"),
-        }
+        assert_eq!(
+            signature_failure(tx, &chain, &crypto_cfg).code(),
+            SignatureRejectionCode::InsufficientWeight
+        );
     }
 
     #[test]
@@ -6418,30 +6553,16 @@ pub mod tests {
                 .build(&multisig_id),
         ];
         let world = World::with([domain], accounts, []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
+        let state = test_state(world, &chain);
 
-        let tx = TransactionBuilder::new(
+        let tx = signed_log_transaction(
             chain.clone(),
             multisig_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(
-            Level::INFO,
+            multisig_key.private_key(),
             "direct multisig signer bypass".into(),
-        )])
-        .sign(multisig_key.private_key());
+        );
 
-        let limits = TransactionParameters::default();
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        let accepted = AcceptedTransaction::accept(tx, &chain, Duration::ZERO, limits, &crypto_cfg)
-            .expect("admission must accept the signature shape");
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut ivm_cache = IvmCache::new();
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
+        let result = accept_and_validate_fixture(&state, &chain, tx, nonzero!(1_u64));
 
         match result {
             Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason))) => {
@@ -6488,9 +6609,7 @@ pub mod tests {
         world
             .account_permissions
             .insert(deployer.clone(), Permissions::from([lifecycle_permission]));
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
+        let state = test_state(world, &chain);
 
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut block = state.block(header);
@@ -6546,30 +6665,16 @@ pub mod tests {
             (),
         );
 
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
+        let state = test_state(world, &chain);
 
-        let tx = TransactionBuilder::new(
+        let tx = signed_log_transaction(
             chain.clone(),
             authority_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(
-            Level::INFO,
+            keypair.private_key(),
             "multisig direct sign role fallback".into(),
-        )])
-        .sign(keypair.private_key());
+        );
 
-        let limits = TransactionParameters::default();
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        let accepted = AcceptedTransaction::accept(tx, &chain, Duration::ZERO, limits, &crypto_cfg)
-            .expect("admission must accept the signature shape");
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut ivm_cache = IvmCache::new();
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
+        let result = accept_and_validate_fixture(&state, &chain, tx, nonzero!(1_u64));
 
         assert!(
             result.is_ok(),
@@ -6579,85 +6684,11 @@ pub mod tests {
 
     #[test]
     fn multisig_signatory_role_can_submit_multisig_propose_envelope() {
-        use iroha_data_model::domain::DomainId;
-        use iroha_executor_data_model::isi::multisig::MultisigPropose;
-
         let chain: ChainId = "multisig-propose-role-allowed".parse().unwrap();
-        let home_domain: DomainId = DomainId::try_new("banka", "universal").unwrap();
-        let target_domain: DomainId = DomainId::try_new("centralbank", "universal").unwrap();
+        let fixture = multisig_propose_fixture(&chain, None);
+        let tx = fixture.proposal_transaction(&chain);
 
-        let signer1 = checked_random_tx_keypair();
-        let signer2 = checked_random_tx_keypair();
-        let signer1_id = AccountId::new(signer1.public_key().clone());
-        let signer2_id = AccountId::new(signer2.public_key().clone());
-        let retail_key = checked_random_tx_keypair();
-        let retail_id = AccountId::new(retail_key.public_key().clone());
-
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).expect("nonzero quorum"),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS)
-                .expect("nonzero multisig ttl"),
-        };
-        let multisig_id = AccountId::new_multisig(
-            MultisigPolicy::new(
-                2,
-                vec![
-                    MultisigMember::new(signer1.public_key().clone(), 1).expect("signer1 member"),
-                    MultisigMember::new(signer2.public_key().clone(), 1).expect("signer2 member"),
-                ],
-            )
-            .expect("multisig policy"),
-        );
-
-        let home = Domain::new(home_domain.clone()).build(&signer1_id);
-        let target = Domain::new(target_domain.clone()).build(&signer1_id);
-        let signer1_account = new_account_in_domain(&signer1_id, &home_domain).build(&signer1_id);
-        let signer2_account = new_account_in_domain(&signer2_id, &home_domain).build(&signer2_id);
-        let world = World::with([home, target], [signer1_account, signer2_account], []);
-
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-        let setup_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut setup_block = state.block(setup_header);
-        let mut setup_tx = setup_block.transaction();
-        crate::executor::Executor::Initial
-            .execute_instruction(
-                &mut setup_tx,
-                &signer1_id,
-                InstructionBox::from(MultisigRegister::with_account(
-                    AccountId::new(checked_random_tx_keypair().public_key().clone()),
-                    home_domain.clone(),
-                    spec,
-                )),
-            )
-            .expect("register canonical multisig account");
-        setup_tx.apply();
-        setup_block.commit().expect("commit multisig setup");
-
-        let registration = Register::account(new_account_in_domain(&retail_id, &target_domain));
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            signer1_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([InstructionBox::from(MultisigPropose::new(
-            multisig_id,
-            vec![registration.into()],
-            None,
-        ))])
-        .sign(signer1.private_key());
-
-        let limits = TransactionParameters::default();
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        let accepted = AcceptedTransaction::accept(tx, &chain, Duration::ZERO, limits, &crypto_cfg)
-            .expect("admission must accept the signature shape");
-
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut ivm_cache = IvmCache::new();
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
+        let result = accept_and_validate_fixture(&fixture.state, &chain, tx, nonzero!(2_u64));
 
         assert!(
             result.is_ok(),
@@ -6667,114 +6698,24 @@ pub mod tests {
 
     #[test]
     fn lane_validator_gating_allows_multisig_propose_envelope_from_live_signer() {
-        use iroha_data_model::domain::DomainId;
-        use iroha_executor_data_model::isi::multisig::MultisigPropose;
-
         let chain: ChainId = "multisig-propose-lane-validator-bypass".parse().unwrap();
-        let home_domain: DomainId = DomainId::try_new("banka", "universal").unwrap();
-        let target_domain: DomainId = DomainId::try_new("centralbank", "universal").unwrap();
-
-        let signer1 = checked_random_tx_keypair();
-        let signer2 = checked_random_tx_keypair();
         let validator = checked_random_tx_keypair();
-        let signer1_id = AccountId::new(signer1.public_key().clone());
-        let signer2_id = AccountId::new(signer2.public_key().clone());
         let validator_id = AccountId::new(validator.public_key().clone());
-        let retail_key = checked_random_tx_keypair();
-        let retail_id = AccountId::new(retail_key.public_key().clone());
+        let fixture = multisig_propose_fixture(&chain, Some(&validator_id));
 
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).expect("nonzero quorum"),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS)
-                .expect("nonzero multisig ttl"),
-        };
-        let multisig_id = AccountId::new_multisig(
-            MultisigPolicy::new(
-                2,
-                vec![
-                    MultisigMember::new(signer1.public_key().clone(), 1).expect("signer1 member"),
-                    MultisigMember::new(signer2.public_key().clone(), 1).expect("signer2 member"),
-                ],
-            )
-            .expect("multisig policy"),
+        install_test_manifest(
+            &fixture.state,
+            "centralbank",
+            Some("parliament"),
+            Some(GovernanceRules {
+                validators: vec![validator_id.clone()],
+                ..GovernanceRules::default()
+            }),
         );
 
-        let home = Domain::new(home_domain.clone()).build(&signer1_id);
-        let target = Domain::new(target_domain.clone()).build(&signer1_id);
-        let signer1_account = new_account_in_domain(&signer1_id, &home_domain).build(&signer1_id);
-        let signer2_account = new_account_in_domain(&signer2_id, &home_domain).build(&signer2_id);
-        let validator_account =
-            new_account_in_domain(&validator_id, &home_domain).build(&validator_id);
-        let world = World::with(
-            [home, target],
-            [signer1_account, signer2_account, validator_account],
-            [],
-        );
+        let tx = fixture.proposal_transaction(&chain);
 
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-        let setup_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut setup_block = state.block(setup_header);
-        let mut setup_tx = setup_block.transaction();
-        crate::executor::Executor::Initial
-            .execute_instruction(
-                &mut setup_tx,
-                &signer1_id,
-                InstructionBox::from(MultisigRegister::with_account(
-                    AccountId::new(checked_random_tx_keypair().public_key().clone()),
-                    home_domain.clone(),
-                    spec,
-                )),
-            )
-            .expect("register canonical multisig account");
-        setup_tx.apply();
-        setup_block.commit().expect("commit multisig setup");
-
-        let mut statuses = BTreeMap::new();
-        statuses.insert(
-            TestLaneId::SINGLE,
-            LaneManifestStatus {
-                lane: TestLaneId::SINGLE,
-                alias: "centralbank".to_string(),
-                dataspace: TestDataSpaceId::UNIVERSAL,
-                visibility: LaneVisibility::Public,
-                storage: LaneStorageProfile::FullReplica,
-                governance: Some("parliament".to_string()),
-                manifest_path: Some(std::path::PathBuf::from("/tmp/centralbank.manifest.json")),
-                governance_rules: Some(GovernanceRules {
-                    validators: vec![validator_id.clone()],
-                    ..GovernanceRules::default()
-                }),
-                privacy_commitments: Vec::new(),
-            },
-        );
-        let registry = std::sync::Arc::new(LaneManifestRegistry::from_statuses(statuses));
-        state.install_lane_manifests(&registry);
-
-        let registration = Register::account(new_account_in_domain(&retail_id, &target_domain));
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            signer1_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([InstructionBox::from(MultisigPropose::new(
-            multisig_id,
-            vec![registration.into()],
-            None,
-        ))])
-        .sign(signer1.private_key());
-
-        let limits = TransactionParameters::default();
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        let accepted = AcceptedTransaction::accept(tx, &chain, Duration::ZERO, limits, &crypto_cfg)
-            .expect("admission must accept the signature shape");
-
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut ivm_cache = IvmCache::new();
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
+        let result = accept_and_validate_fixture(&fixture.state, &chain, tx, nonzero!(2_u64));
 
         assert!(
             result.is_ok(),
@@ -6801,48 +6742,26 @@ pub mod tests {
             [],
         );
 
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-        let mut statuses = BTreeMap::new();
-        statuses.insert(
-            TestLaneId::SINGLE,
-            LaneManifestStatus {
-                lane: TestLaneId::SINGLE,
-                alias: "paynet".to_string(),
-                dataspace: TestDataSpaceId::UNIVERSAL,
-                visibility: LaneVisibility::Public,
-                storage: LaneStorageProfile::FullReplica,
-                governance: Some("parliament".to_string()),
-                manifest_path: Some(std::path::PathBuf::from("/tmp/paynet.manifest.json")),
-                governance_rules: Some(GovernanceRules {
-                    validators: vec![validator_a.clone(), validator_b.clone()],
-                    quorum: Some(2),
-                    ..GovernanceRules::default()
-                }),
-                privacy_commitments: Vec::new(),
-            },
+        let state = test_state(world, &chain);
+        install_test_manifest(
+            &state,
+            "paynet",
+            Some("parliament"),
+            Some(GovernanceRules {
+                validators: vec![validator_a.clone(), validator_b.clone()],
+                quorum: Some(2),
+                ..GovernanceRules::default()
+            }),
         );
-        let registry = std::sync::Arc::new(LaneManifestRegistry::from_statuses(statuses));
-        state.install_lane_manifests(&registry);
 
-        let tx = TransactionBuilder::new(
+        let tx = signed_log_transaction(
             chain.clone(),
             authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "retail transfer".into())])
-        .sign(authority_keypair.private_key());
+            authority_keypair.private_key(),
+            "retail transfer".into(),
+        );
 
-        let limits = TransactionParameters::default();
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        let accepted = AcceptedTransaction::accept(tx, &chain, Duration::ZERO, limits, &crypto_cfg)
-            .expect("admission should accept transaction shape");
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut ivm_cache = IvmCache::new();
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
+        let result = accept_and_validate_fixture(&state, &chain, tx, nonzero!(1_u64));
 
         assert!(
             result.is_ok(),
@@ -6852,30 +6771,18 @@ pub mod tests {
 
     #[test]
     fn missing_authority_rejected_for_non_multisig_transaction() {
-        let chain: ChainId = "missing-authority-regular".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (chain, authority, keypair) = tx_fixture("missing-authority-regular");
         let world = World::new();
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
+        let state = test_state(world, &chain);
 
-        let tx = TransactionBuilder::new(
+        let tx = signed_log_transaction(
             chain.clone(),
             authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "regular".into())])
-        .sign(keypair.private_key());
+            keypair.private_key(),
+            "regular".into(),
+        );
 
-        let limits = TransactionParameters::default();
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        let accepted = AcceptedTransaction::accept(tx, &chain, Duration::ZERO, limits, &crypto_cfg)
-            .expect("admission should accept transaction shape");
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut ivm_cache = IvmCache::new();
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
+        let result = accept_and_validate_fixture(&state, &chain, tx, nonzero!(1_u64));
 
         match result {
             Err(TransactionRejectionReason::AccountDoesNotExist(FindError::Account(id))) => {
@@ -6927,29 +6834,19 @@ pub mod tests {
 
     #[test]
     fn missing_authority_self_register_allows_transaction() {
-        let chain: ChainId = "missing-authority-self-register".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (chain, authority, keypair) = tx_fixture("missing-authority-self-register");
         let world = World::new();
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
+        let state = test_state(world, &chain);
 
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([
-            InstructionBox::from(Register::account(Account::new(authority.clone()))),
-            InstructionBox::from(Log::new(Level::INFO, "self-register".into())),
-        ])
-        .sign(keypair.private_key());
+        let tx = tx_builder(chain.clone(), authority.clone())
+            .with_instructions([
+                InstructionBox::from(Register::account(Account::new(authority.clone()))),
+                InstructionBox::from(Log::new(Level::INFO, "self-register".into())),
+            ])
+            .sign(keypair.private_key());
 
-        let limits = TransactionParameters::default();
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        let accepted = AcceptedTransaction::accept(tx, &chain, Duration::ZERO, limits, &crypto_cfg)
+        let accepted = accept_admission(tx, &chain, TransactionParameters::default())
             .expect("admission should accept transaction shape");
-
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut block = state.block(header);
         let mut ivm_cache = IvmCache::new();
@@ -6964,34 +6861,19 @@ pub mod tests {
 
     #[test]
     fn existing_authority_self_register_is_idempotent() {
-        let chain: ChainId = "existing-authority-self-register".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (chain, authority, keypair) = tx_fixture("existing-authority-self-register");
         let existing = Account::new(authority.clone()).build(&authority);
         let world = World::with([], [existing], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
+        let state = test_state(world, &chain);
 
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([
-            InstructionBox::from(Register::account(Account::new(authority.clone()))),
-            InstructionBox::from(Log::new(Level::INFO, "self-register-again".into())),
-        ])
-        .sign(keypair.private_key());
+        let tx = tx_builder(chain.clone(), authority.clone())
+            .with_instructions([
+                InstructionBox::from(Register::account(Account::new(authority.clone()))),
+                InstructionBox::from(Log::new(Level::INFO, "self-register-again".into())),
+            ])
+            .sign(keypair.private_key());
 
-        let limits = TransactionParameters::default();
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        let accepted = AcceptedTransaction::accept(tx, &chain, Duration::ZERO, limits, &crypto_cfg)
-            .expect("admission should accept transaction shape");
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut ivm_cache = IvmCache::new();
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
+        let result = accept_and_validate_fixture(&state, &chain, tx, nonzero!(1_u64));
 
         assert!(
             result.is_ok(),
@@ -7007,30 +6889,16 @@ pub mod tests {
         let instructions_hash = HashOf::new(&Vec::<InstructionBox>::new());
 
         let world = World::new();
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
+        let state = test_state(world, &chain);
 
-        let tx = TransactionBuilder::new(
+        let tx = instruction_transaction_builder(
             chain.clone(),
             missing_authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            MultisigApprove::new(multisig_account.clone(), instructions_hash).into(),
         )
-        .with_instructions([MultisigApprove::new(
-            multisig_account.clone(),
-            instructions_hash,
-        )])
         .sign(keypair.private_key());
 
-        let limits = TransactionParameters::default();
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        let accepted = AcceptedTransaction::accept(tx, &chain, Duration::ZERO, limits, &crypto_cfg)
-            .expect("admission should accept transaction shape");
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut ivm_cache = IvmCache::new();
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
+        let result = accept_and_validate_fixture(&state, &chain, tx, nonzero!(1_u64));
 
         match result {
             Err(TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(
@@ -7048,26 +6916,14 @@ pub mod tests {
         let keypair = checked_random_tx_keypair_with_algorithm(Algorithm::Secp256k1);
         let authority = AccountId::new(keypair.public_key().clone());
 
-        let tx = TransactionBuilder::new(
+        let tx = signed_log_transaction(
             chain.clone(),
             authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "single disallowed algorithm".into())])
-        .sign(keypair.private_key());
+            keypair.private_key(),
+            "single disallowed algorithm".into(),
+        );
 
-        let limits = TransactionParameters::default();
-        let mut crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        crypto_cfg
-            .allowed_signing
-            .retain(|algo| *algo == Algorithm::Ed25519);
-
-        match AcceptedTransaction::accept(tx, &chain, Duration::ZERO, limits, &crypto_cfg) {
-            Err(AcceptTransactionFail::SignatureVerification(fail)) => {
-                assert_eq!(fail.code(), SignatureRejectionCode::AlgorithmNotPermitted);
-            }
-            other => panic!("expected AlgorithmNotPermitted rejection, got {other:?}"),
-        }
+        assert_algorithm_not_permitted(tx, &chain);
     }
 
     #[test]
@@ -7079,29 +6935,14 @@ pub mod tests {
         let policy = MultisigPolicy::new(1, members).expect("policy");
         let authority = AccountId::new_multisig(policy);
 
-        let mut builder = TransactionBuilder::new(
+        let builder = log_transaction_builder(
             chain.clone(),
             authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        );
-        builder = builder.with_instructions([Log::new(
-            Level::INFO,
             "multisig disallowed algorithm".into(),
-        )]);
+        );
         let tx = builder.sign_multisig(vec![member.private_key()]);
 
-        let limits = TransactionParameters::default();
-        let mut crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        crypto_cfg
-            .allowed_signing
-            .retain(|algo| *algo == Algorithm::Ed25519);
-
-        match AcceptedTransaction::accept(tx, &chain, Duration::ZERO, limits, &crypto_cfg) {
-            Err(AcceptTransactionFail::SignatureVerification(fail)) => {
-                assert_eq!(fail.code(), SignatureRejectionCode::AlgorithmNotPermitted);
-            }
-            other => panic!("expected AlgorithmNotPermitted rejection, got {other:?}"),
-        }
+        assert_algorithm_not_permitted(tx, &chain);
     }
 
     #[test]
@@ -7117,23 +6958,18 @@ pub mod tests {
         let policy = MultisigPolicy::new(2, members).expect("policy");
         let authority = AccountId::new_multisig(policy);
 
-        let mut builder = TransactionBuilder::new(
+        let builder = log_transaction_builder(
             chain.clone(),
             authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            "multisig insufficient weight".into(),
         );
-        builder = builder
-            .with_instructions([Log::new(Level::INFO, "multisig insufficient weight".into())]);
         let tx = builder.sign_multisig(vec![member_a.private_key()]);
 
-        let limits = TransactionParameters::default();
         let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        match AcceptedTransaction::accept(tx, &chain, Duration::ZERO, limits, &crypto_cfg) {
-            Err(AcceptTransactionFail::SignatureVerification(fail)) => {
-                assert_eq!(fail.code(), SignatureRejectionCode::InsufficientWeight);
-            }
-            other => panic!("expected InsufficientWeight rejection, got {other:?}"),
-        }
+        assert_eq!(
+            signature_failure(tx, &chain, &crypto_cfg).code(),
+            SignatureRejectionCode::InsufficientWeight
+        );
     }
 
     #[test]
@@ -7145,12 +6981,11 @@ pub mod tests {
         let policy = MultisigPolicy::new(1, members).expect("policy");
         let authority = AccountId::new_multisig(policy);
 
-        let mut tx = TransactionBuilder::new(
+        let mut tx = log_transaction_builder(
             chain.clone(),
             authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            "multisig too many signatures".into(),
         )
-        .with_instructions([Log::new(Level::INFO, "multisig too many signatures".into())])
         .sign_multisig(vec![signer.private_key()]);
 
         let payload = tx.payload().clone();
@@ -7162,13 +6997,10 @@ pub mod tests {
         ]));
 
         let defaults = TransactionParameters::default();
-        let limits = TransactionParameters::with_max_signatures(
+        let limits = limits_with_default_payload_caps(
             nonzero!(2_u64),
             defaults.max_instructions(),
             defaults.ivm_bytecode_size(),
-            defaults.max_tx_bytes(),
-            defaults.max_decompressed_bytes(),
-            defaults.max_metadata_depth(),
         );
         let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
 
@@ -7186,21 +7018,7 @@ pub mod tests {
 
     #[test]
     fn accepted_transaction_into_checked_allows_pending() {
-        let chain: ChainId = "checked-chain".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
-        let instruction = Log::new(Level::INFO, "noop".into());
-        let signed = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([instruction])
-        .sign(keypair.private_key());
-        let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(signed));
-
-        let kura = Kura::blank_kura_for_testing();
-        let query = LiveQueryStore::start_test();
-        let state = State::new_for_testing(World::default(), kura, query);
+        let (accepted, state) = accepted_log_fixture("checked-chain", "noop");
 
         let view = state.view();
         let checked = accepted
@@ -7212,15 +7030,13 @@ pub mod tests {
 
     #[test]
     fn accepted_transaction_into_entrypoint_consumes_wrapped_entrypoint() {
-        let chain: ChainId = "accepted-into-entrypoint-chain".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
-        let signed = TransactionBuilder::new(
+        let (chain, authority, keypair) = tx_fixture("accepted-into-entrypoint-chain");
+        let signed = signed_log_transaction(
             chain,
             authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "into-entrypoint".into())])
-        .sign(keypair.private_key());
+            keypair.private_key(),
+            "into-entrypoint".into(),
+        );
         let expected = TransactionEntrypoint::External(signed.clone());
         let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(signed));
 
@@ -7229,21 +7045,7 @@ pub mod tests {
 
     #[test]
     fn accepted_transaction_into_checked_detects_committed() {
-        let chain: ChainId = "checked-chain".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
-        let instruction = Log::new(Level::INFO, "commit".into());
-        let signed = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([instruction])
-        .sign(keypair.private_key());
-        let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(signed.clone()));
-
-        let kura = Kura::blank_kura_for_testing();
-        let query = LiveQueryStore::start_test();
-        let state = State::new_for_testing(World::default(), kura, query);
+        let (accepted, state) = accepted_log_fixture("checked-chain", "commit");
 
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut state_block = state.block(header);
@@ -7291,16 +7093,9 @@ pub mod tests {
 
     #[test]
     fn accepted_transaction_caches_hashes_and_encoded_length() {
-        let chain: ChainId = "accepted-cache-chain".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
-        let instruction = Log::new(Level::INFO, "cache".into());
-        let signed = TransactionBuilder::new(
-            chain,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([instruction])
-        .sign(keypair.private_key());
+        let (chain, authority, keypair) = tx_fixture("accepted-cache-chain");
+        let signed =
+            signed_log_transaction(chain, authority, keypair.private_key(), "cache".into());
         let expected_len = norito::to_bytes(&signed)
             .expect("signed transaction encodes")
             .len();
@@ -7338,28 +7133,25 @@ pub mod tests {
 
     #[test]
     fn single_ed25519_fast_path_requires_ed25519_key_and_signature_shape() {
-        let chain: ChainId = "single-ed25519-fast-path-chain".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
-        let signed = TransactionBuilder::new(
+        let (chain, authority, keypair) = tx_fixture("single-ed25519-fast-path-chain");
+        let signed = signed_log_transaction(
             chain.clone(),
             authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "ed25519-fast-path".into())])
-        .sign(keypair.private_key());
+            keypair.private_key(),
+            "ed25519-fast-path".into(),
+        );
 
         assert!(AcceptedTransaction::has_single_ed25519_signature(&signed));
         assert!(AcceptedTransaction::parsed_single_ed25519_key(&signed).is_some());
 
         let secp_keypair = checked_random_tx_keypair_with_algorithm(Algorithm::Secp256k1);
         let secp_authority = AccountId::new(secp_keypair.public_key().clone());
-        let secp_signed = TransactionBuilder::new(
+        let secp_signed = signed_log_transaction(
             chain.clone(),
             secp_authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "secp256k1-fast-path".into())])
-        .sign(secp_keypair.private_key());
+            secp_keypair.private_key(),
+            "secp256k1-fast-path".into(),
+        );
 
         assert!(!AcceptedTransaction::has_single_ed25519_signature(
             &secp_signed
@@ -7380,15 +7172,13 @@ pub mod tests {
 
     #[test]
     fn borrowed_external_entrypoint_hash_matches_canonical_hash() {
-        let chain: ChainId = "accepted-borrowed-entrypoint-hash-chain".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
-        let signed = TransactionBuilder::new(
+        let (chain, authority, keypair) = tx_fixture("accepted-borrowed-entrypoint-hash-chain");
+        let signed = signed_log_transaction(
             chain,
             authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "borrowed-hash".into())])
-        .sign(keypair.private_key());
+            keypair.private_key(),
+            "borrowed-hash".into(),
+        );
 
         assert_eq!(
             AcceptedTransaction::external_entrypoint_hash_from_signed(&signed),
@@ -7402,13 +7192,12 @@ pub mod tests {
             .parse()
             .unwrap();
         let (authority, keypair) = gen_account_in("wonderland");
-        let signed = TransactionBuilder::new(
+        let signed = signed_log_transaction(
             chain,
             authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "signed-frame-hash".into())])
-        .sign(keypair.private_key());
+            keypair.private_key(),
+            "signed-frame-hash".into(),
+        );
         let signed_bytes =
             norito::encode_canonical(&signed).expect("signed transaction encodes canonically");
 
@@ -7444,8 +7233,7 @@ pub mod tests {
 
     #[test]
     fn prepared_governance_transaction_hash_matches_canonical_entrypoint_hash() {
-        let chain: ChainId = "accepted-governance-entrypoint-hash-chain".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (chain, authority, keypair) = tx_fixture("accepted-governance-entrypoint-hash-chain");
         let manifest = RuntimeUpgradeManifest {
             name: "runtime.upgrade.hash.test".into(),
             description: "runtime upgrade hash fixture".into(),
@@ -7459,16 +7247,16 @@ pub mod tests {
             slsa_attestation: Vec::new(),
             provenance: Vec::new(),
         };
-        let signed = TransactionBuilder::new(
+        let signed = instruction_transaction_builder(
             chain,
             authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            ProposeRuntimeUpgradeProposal {
+                manifest,
+                window: None,
+                mode: Some(VotingMode::Plain),
+            }
+            .into(),
         )
-        .with_instructions([ProposeRuntimeUpgradeProposal {
-            manifest,
-            window: None,
-            mode: Some(VotingMode::Plain),
-        }])
         .sign(keypair.private_key());
         let prepared = AcceptedTransaction::prepare_signed_metadata(&signed);
 
@@ -7478,15 +7266,13 @@ pub mod tests {
 
     #[test]
     fn accept_with_canonical_signed_bytes_reuses_payload_cache() {
-        let chain: ChainId = "accepted-canonical-cache-chain".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
-        let signed = TransactionBuilder::new(
+        let (chain, authority, keypair) = tx_fixture("accepted-canonical-cache-chain");
+        let signed = signed_log_transaction(
             chain.clone(),
             authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "canonical-cache".into())])
-        .sign(keypair.private_key());
+            keypair.private_key(),
+            "canonical-cache".into(),
+        );
         let (signed_payload, signed_payload_flags) =
             AcceptedTransaction::canonical_signed_payload_with_flags(&signed);
         let signed_bytes = Arc::new(
@@ -7523,15 +7309,13 @@ pub mod tests {
 
     #[test]
     fn decoded_versioned_signed_transaction_prepares_exact_length_from_payload() {
-        let chain: ChainId = "decoded-versioned-cache-chain".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
-        let signed = TransactionBuilder::new(
+        let (chain, authority, keypair) = tx_fixture("decoded-versioned-cache-chain");
+        let signed = signed_log_transaction(
             chain.clone(),
             authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "versioned-cache".into())])
-        .sign(keypair.private_key());
+            keypair.private_key(),
+            "versioned-cache".into(),
+        );
         let expected_len = norito::to_bytes(&signed)
             .expect("signed transaction encodes")
             .len();
@@ -7588,26 +7372,23 @@ pub mod tests {
 
     #[test]
     fn decoded_versioned_signed_transaction_normalizes_adaptive_payload_metadata() {
-        let chain: ChainId = "decoded-versioned-adaptive-chain".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (chain, authority, keypair) = tx_fixture("decoded-versioned-adaptive-chain");
         let asset_def_id = AssetDefinitionId::new(
             DomainId::try_new("wonderland", "universal").expect("domain id"),
             "adaptivezk".parse().expect("asset name"),
         );
-        let signed = TransactionBuilder::new(
+        let signed = instruction_transaction_builder(
             chain.clone(),
             authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([InstructionBox::from(
             iroha_data_model::isi::zk::Shield::new(
                 asset_def_id,
                 authority,
                 200_u128,
                 [7; 32],
                 iroha_data_model::confidential::ConfidentialEncryptedPayload::default(),
-            ),
-        )])
+            )
+            .into(),
+        )
         .sign(keypair.private_key());
         let actual_payload_len = norito::codec::Encode::encode(&signed).len();
         assert!(
@@ -7650,15 +7431,13 @@ pub mod tests {
 
     #[test]
     fn decoded_versioned_signed_transaction_owned_supports_ed25519_prechecked_accept() {
-        let chain: ChainId = "decoded-versioned-owned-precheck-chain".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
-        let signed = TransactionBuilder::new(
+        let (chain, authority, keypair) = tx_fixture("decoded-versioned-owned-precheck-chain");
+        let signed = signed_log_transaction(
             chain.clone(),
             authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "versioned-owned-precheck".into())])
-        .sign(keypair.private_key());
+            keypair.private_key(),
+            "versioned-owned-precheck".into(),
+        );
         let expected_len = norito::to_bytes(&signed)
             .expect("signed transaction encodes")
             .len();
@@ -7692,20 +7471,15 @@ pub mod tests {
 
     #[test]
     fn every_prechecked_signature_path_rejects_invalid_fee_intent() {
-        let chain: ChainId = "prechecked-fee-intent-chain".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (chain, authority, keypair) = tx_fixture("prechecked-fee-intent-chain");
         let mut metadata = Metadata::default();
         metadata.insert(
             "fee_sponsor".parse().expect("valid metadata key"),
             Json::new("retired".to_owned()),
         );
-        let builder = TransactionBuilder::new(
-            chain.clone(),
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "invalid fee intent".into())])
-        .with_metadata(metadata);
+        let builder =
+            log_transaction_builder(chain.clone(), authority, "invalid fee intent".into())
+                .with_metadata(metadata);
         let signature = Signature::try_new(keypair.private_key(), &builder.payload_hash_bytes())
             .expect("fixture signature");
         let signed = builder.build_with_signature(signature);
@@ -7768,15 +7542,13 @@ pub mod tests {
 
     #[test]
     fn decoded_versioned_signed_transaction_rejects_malformed_payloads() {
-        let chain: ChainId = "decoded-versioned-reject-chain".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
-        let signed = TransactionBuilder::new(
+        let (chain, authority, keypair) = tx_fixture("decoded-versioned-reject-chain");
+        let signed = signed_log_transaction(
             chain,
             authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "versioned-reject".into())])
-        .sign(keypair.private_key());
+            keypair.private_key(),
+            "versioned-reject".into(),
+        );
         let mut versioned =
             <SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(&signed);
 
@@ -7792,15 +7564,13 @@ pub mod tests {
 
     #[test]
     fn accepted_transaction_entrypoint_encoded_lengths_match_norito_frames() {
-        let chain: ChainId = "accepted-entrypoint-len-chain".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
-        let signed = TransactionBuilder::new(
+        let (chain, authority, keypair) = tx_fixture("accepted-entrypoint-len-chain");
+        let signed = signed_log_transaction(
             chain.clone(),
             authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "entrypoint-len".into())])
-        .sign(keypair.private_key());
+            keypair.private_key(),
+            "entrypoint-len".into(),
+        );
         let signed_expected_len = norito::to_bytes(&signed)
             .expect("signed transaction encodes")
             .len();
@@ -7862,21 +7632,15 @@ pub mod tests {
 
     #[test]
     fn signed_encoded_len_matches_norito_for_optional_metadata_shapes() {
-        let chain: ChainId = "signed-len-chain".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (chain, authority, keypair) = tx_fixture("signed-len-chain");
         let mut metadata = Metadata::default();
         metadata.insert(
             Name::from_str("signed-len-tag").expect("name"),
             Json::from("cached"),
         );
 
-        let mut builder = TransactionBuilder::new(
-            chain,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "signed-len".into())])
-        .with_metadata(metadata);
+        let mut builder =
+            log_transaction_builder(chain, authority, "signed-len".into()).with_metadata(metadata);
         builder.set_nonce(NonZeroU32::new(7).expect("nonce"));
         builder.set_ttl(Duration::from_millis(5_000));
         let signed = builder.sign(keypair.private_key());
@@ -7899,21 +7663,15 @@ pub mod tests {
 
     #[test]
     fn prepared_metadata_depth_matches_direct_depth_check() {
-        let chain: ChainId = "prepared-depth-chain".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (chain, authority, keypair) = tx_fixture("prepared-depth-chain");
         let mut metadata = Metadata::default();
         metadata.insert(
             Name::from_str("depth").expect("name"),
             Json::from_str_norito("[[[1]]]").expect("valid nested json"),
         );
-        let signed = TransactionBuilder::new(
-            chain,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "prepared-depth".into())])
-        .with_metadata(metadata)
-        .sign(keypair.private_key());
+        let signed = log_transaction_builder(chain, authority, "prepared-depth".into())
+            .with_metadata(metadata)
+            .sign(keypair.private_key());
         let prepared = AcceptedTransaction::prepare_signed_metadata(&signed);
 
         ensure_metadata_depth_with_prepared(signed.metadata(), 4, Some(&prepared))
@@ -7928,15 +7686,13 @@ pub mod tests {
 
     #[test]
     fn gossip_signed_metadata_matches_canonical_preparation() {
-        let chain: ChainId = "gossip-signed-metadata-chain".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
-        let signed = TransactionBuilder::new(
+        let (chain, authority, keypair) = tx_fixture("gossip-signed-metadata-chain");
+        let signed = signed_log_transaction(
             chain,
             authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "gossip-metadata".into())])
-        .sign(keypair.private_key());
+            keypair.private_key(),
+            "gossip-metadata".into(),
+        );
         let entrypoint = TransactionEntrypoint::External(signed.clone());
         let entrypoint_bytes =
             norito::encode_canonical(&entrypoint).expect("entrypoint transaction encodes");
@@ -7969,15 +7725,13 @@ pub mod tests {
 
     #[test]
     fn signed_encoded_len_for_limit_uses_cached_canonical_bytes() {
-        let chain: ChainId = "signed-len-cache-chain".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
-        let signed = TransactionBuilder::new(
+        let (chain, authority, keypair) = tx_fixture("signed-len-cache-chain");
+        let signed = signed_log_transaction(
             chain,
             authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "signed-len-cache".into())])
-        .sign(keypair.private_key());
+            keypair.private_key(),
+            "signed-len-cache".into(),
+        );
         let signed_bytes = Arc::new(norito::to_bytes(&signed).expect("signed transaction encodes"));
         let mut prepared = AcceptedTransaction::prepare_signed_metadata(&signed);
         prepared.encoded_len = usize::MAX;
@@ -8041,10 +7795,8 @@ pub mod tests {
         }
     }
 
-    #[test]
-    fn private_kaigi_fee_transfer_proof_canonicalization_strips_only_aux() {
-        let aux = br#"{"schema":"iroha.private_kaigi.fee.v1","action_hash_hex":"abcd","chain_id":"private-kaigi-chain","asset_definition_id":"xor#wonderland","fee_amount":"5"}"#;
-        let envelope = OpenVerifyEnvelope {
+    fn private_kaigi_fee_envelope(aux: Vec<u8>) -> OpenVerifyEnvelope {
+        OpenVerifyEnvelope {
             backend: iroha_data_model::zk::BackendTag::Halo2IpaPasta,
             circuit_id: crate::zk::confidential_v2::CONFIDENTIAL_TRANSFER_V2_CIRCUIT_ID.to_owned(),
             vk_hash: [0x42; 32],
@@ -8052,8 +7804,14 @@ pub mod tests {
                 crate::zk::confidential_v2::CONFIDENTIAL_TRANSFER_V2_PUBLIC_INPUTS_SCHEMA_V1
                     .to_vec(),
             proof_bytes: vec![0xCA, 0xFE, 0xBA, 0xBE],
-            aux: aux.to_vec(),
-        };
+            aux,
+        }
+    }
+
+    #[test]
+    fn private_kaigi_fee_transfer_proof_canonicalization_strips_only_aux() {
+        let aux = br#"{"schema":"iroha.private_kaigi.fee.v1","action_hash_hex":"abcd","chain_id":"private-kaigi-chain","asset_definition_id":"xor#wonderland","fee_amount":"5"}"#;
+        let envelope = private_kaigi_fee_envelope(aux.to_vec());
         let proof_bytes = norito::encode_canonical(&envelope).expect("encode fee envelope");
 
         let binding =
@@ -8091,16 +7849,7 @@ pub mod tests {
     #[test]
     fn private_kaigi_fee_binding_rejects_alternate_layout_outer() {
         let aux = br#"{"schema":"iroha.private_kaigi.fee.v1","action_hash_hex":"abcd","chain_id":"private-kaigi-chain","asset_definition_id":"xor#wonderland","fee_amount":"5"}"#;
-        let envelope = OpenVerifyEnvelope {
-            backend: iroha_data_model::zk::BackendTag::Halo2IpaPasta,
-            circuit_id: crate::zk::confidential_v2::CONFIDENTIAL_TRANSFER_V2_CIRCUIT_ID.to_owned(),
-            vk_hash: [0x42; 32],
-            public_inputs:
-                crate::zk::confidential_v2::CONFIDENTIAL_TRANSFER_V2_PUBLIC_INPUTS_SCHEMA_V1
-                    .to_vec(),
-            proof_bytes: vec![0xCA, 0xFE, 0xBA, 0xBE],
-            aux: aux.to_vec(),
-        };
+        let envelope = private_kaigi_fee_envelope(aux.to_vec());
         let canonical = norito::encode_canonical(&envelope).expect("encode canonical fee envelope");
         let alternate_flags =
             norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
@@ -8133,16 +7882,7 @@ pub mod tests {
     #[test]
     fn private_kaigi_fee_binding_rejects_negative_amount() {
         let aux = br#"{"schema":"iroha.private_kaigi.fee.v1","action_hash_hex":"abcd","chain_id":"private-kaigi-chain","asset_definition_id":"xor#wonderland","fee_amount":"-1"}"#;
-        let envelope = OpenVerifyEnvelope {
-            backend: iroha_data_model::zk::BackendTag::Halo2IpaPasta,
-            circuit_id: crate::zk::confidential_v2::CONFIDENTIAL_TRANSFER_V2_CIRCUIT_ID.to_owned(),
-            vk_hash: [0x42; 32],
-            public_inputs:
-                crate::zk::confidential_v2::CONFIDENTIAL_TRANSFER_V2_PUBLIC_INPUTS_SCHEMA_V1
-                    .to_vec(),
-            proof_bytes: vec![0xCA, 0xFE, 0xBA, 0xBE],
-            aux: aux.to_vec(),
-        };
+        let envelope = private_kaigi_fee_envelope(aux.to_vec());
         let proof_bytes =
             norito::encode_canonical(&envelope).expect("encode negative fee envelope");
 
@@ -8163,17 +7903,7 @@ pub mod tests {
             let aux = format!(
                 r#"{{"schema":"iroha.private_kaigi.fee.v1","action_hash_hex":"abcd","chain_id":"private-kaigi-chain","asset_definition_id":"xor#wonderland","fee_amount":"{amount}"}}"#
             );
-            let envelope = OpenVerifyEnvelope {
-                backend: iroha_data_model::zk::BackendTag::Halo2IpaPasta,
-                circuit_id: crate::zk::confidential_v2::CONFIDENTIAL_TRANSFER_V2_CIRCUIT_ID
-                    .to_owned(),
-                vk_hash: [0x42; 32],
-                public_inputs:
-                    crate::zk::confidential_v2::CONFIDENTIAL_TRANSFER_V2_PUBLIC_INPUTS_SCHEMA_V1
-                        .to_vec(),
-                proof_bytes: vec![0xCA, 0xFE, 0xBA, 0xBE],
-                aux: aux.into_bytes(),
-            };
+            let envelope = private_kaigi_fee_envelope(aux.into_bytes());
             let proof_bytes =
                 norito::encode_canonical(&envelope).expect("encode noncanonical fee envelope");
 
@@ -8249,15 +7979,8 @@ pub mod tests {
         .with_metadata(Metadata::default());
         builder.set_ttl(Duration::from_secs(10));
         let signed = builder.sign(keypair.private_key());
-        let default_limits = TransactionParameters::default();
-        let tx_limits = TransactionParameters::with_max_signatures(
-            nonzero!(1_u64),
-            nonzero!(16_u64),
-            nonzero!(2048_u64),
-            default_limits.max_tx_bytes(),
-            default_limits.max_decompressed_bytes(),
-            default_limits.max_metadata_depth(),
-        );
+        let tx_limits =
+            limits_with_default_payload_caps(nonzero!(1_u64), nonzero!(16_u64), nonzero!(2048_u64));
         let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
         handle.advance(Duration::from_secs(1));
         AcceptedTransaction::accept_with_time_source(
@@ -8287,13 +8010,12 @@ pub mod tests {
     fn stateless_admission_rejects_missing_signature_bound_ttl() {
         let (authority, keypair) = gen_account_in("wonderland");
         let chain: ChainId = "required-ttl-chain".parse().expect("chain id");
-        let signed = TransactionBuilder::new(
+        let signed = signed_log_transaction(
             chain.clone(),
             authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "required ttl".to_owned())])
-        .sign(keypair.private_key());
+            keypair.private_key(),
+            "required ttl".to_owned(),
+        );
         let encoded = norito::json::to_json(&signed).expect("serialize transaction");
         let ttl_field = format!(
             "\"time_to_live_ms\":{}",
@@ -8329,12 +8051,8 @@ pub mod tests {
     fn stateless_admission_enforces_governed_maximum_ttl() {
         let (authority, keypair) = gen_account_in("wonderland");
         let chain: ChainId = "bounded-ttl-chain".parse().expect("chain id");
-        let mut builder = TransactionBuilder::new(
-            chain.clone(),
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "bounded ttl".to_owned())]);
+        let mut builder =
+            log_transaction_builder(chain.clone(), authority, "bounded ttl".to_owned());
         builder.set_ttl(Duration::from_millis(5_001));
         let signed = builder.sign(keypair.private_key());
         let limits = TransactionParameters::default().with_max_time_to_live_ms(nonzero!(5_000_u64));
@@ -8444,26 +8162,21 @@ pub mod tests {
 
         let settlement_id: iroha_data_model::isi::settlement::SettlementId =
             "settlement-1".parse().expect("settlement id");
+        let settlement_leg = |asset_name: &str, source: &AccountId, destination: &AccountId| {
+            iroha_data_model::isi::settlement::SettlementLeg::new(
+                iroha_data_model::asset::AssetDefinitionId::new(
+                    DomainId::try_new("wonderland", "universal").unwrap(),
+                    asset_name.parse().unwrap(),
+                ),
+                1u32,
+                source.clone(),
+                destination.clone(),
+            )
+        };
         let dvp = iroha_data_model::isi::settlement::DvpIsi::new(
             settlement_id.clone(),
-            iroha_data_model::isi::settlement::SettlementLeg::new(
-                iroha_data_model::asset::AssetDefinitionId::new(
-                    DomainId::try_new("wonderland", "universal").unwrap(),
-                    "bond".parse().unwrap(),
-                ),
-                1u32,
-                counterparty.clone(),
-                authority.clone(),
-            ),
-            iroha_data_model::isi::settlement::SettlementLeg::new(
-                iroha_data_model::asset::AssetDefinitionId::new(
-                    DomainId::try_new("wonderland", "universal").unwrap(),
-                    "usd".parse().unwrap(),
-                ),
-                1u32,
-                authority.clone(),
-                counterparty.clone(),
-            ),
+            settlement_leg("bond", &counterparty, &authority),
+            settlement_leg("usd", &authority, &counterparty),
             iroha_data_model::isi::settlement::SettlementPlan::default(),
         );
         assert!(super::is_time_sensitive_instruction(&InstructionBox::from(
@@ -8471,24 +8184,8 @@ pub mod tests {
         )));
         let pvp = iroha_data_model::isi::settlement::PvpIsi::new(
             settlement_id,
-            iroha_data_model::isi::settlement::SettlementLeg::new(
-                iroha_data_model::asset::AssetDefinitionId::new(
-                    DomainId::try_new("wonderland", "universal").unwrap(),
-                    "eur".parse().unwrap(),
-                ),
-                1u32,
-                counterparty.clone(),
-                authority.clone(),
-            ),
-            iroha_data_model::isi::settlement::SettlementLeg::new(
-                iroha_data_model::asset::AssetDefinitionId::new(
-                    DomainId::try_new("wonderland", "universal").unwrap(),
-                    "usd".parse().unwrap(),
-                ),
-                1u32,
-                authority.clone(),
-                counterparty.clone(),
-            ),
+            settlement_leg("eur", &counterparty, &authority),
+            settlement_leg("usd", &authority, &counterparty),
             iroha_data_model::isi::settlement::SettlementPlan::default(),
         );
         assert!(super::is_time_sensitive_instruction(&InstructionBox::from(
@@ -8572,13 +8269,8 @@ pub mod tests {
             duration_blocks: 1,
             direction: 0,
         };
-        let tx = TransactionBuilder::new(
-            chain,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([ballot])
-        .sign(keypair.private_key());
+        let tx = instruction_transaction_builder(chain, authority, ballot.into())
+            .sign(keypair.private_key());
         let status = crate::time::NetworkTimeStatus {
             now: std::time::SystemTime::UNIX_EPOCH,
             offset_ms: 0,
@@ -8620,103 +8312,77 @@ pub mod tests {
     fn nts_enforcement_skips_non_sensitive_transactions() {
         let (authority, keypair) = gen_account_in("wonderland");
         let chain: ChainId = "nts-skip".parse().expect("chain id");
-        let tx = TransactionBuilder::new(
-            chain,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "ok".into())])
-        .sign(keypair.private_key());
+        let tx = signed_log_transaction(chain, authority, keypair.private_key(), "ok".into());
         assert!(super::enforce_nts_health_for_time_sensitive(&tx).is_ok());
     }
 
-    #[test]
-    fn fraud_policy_rejects_insufficient_band() {
-        use iroha_primitives::json::Json;
-        let cfg = iroha_config::parameters::actual::FraudMonitoring {
-            enabled: true,
-            required_minimum_band: Some(iroha_config::parameters::actual::FraudRiskBand::High),
-            ..Default::default()
-        };
+    fn basic_fraud_metadata(band: &str, score_bps: u64, latency_ms: u64) -> Metadata {
         let mut metadata = Metadata::default();
-        let band_key = Name::from_str("fraud_assessment_band").expect("static name");
-        metadata.insert(band_key, Json::new("medium"));
-        let score_key = Name::from_str("fraud_assessment_score_bps").expect("static name");
-        metadata.insert(score_key, Json::new(450_u64));
-        let tenant_key = Name::from_str("fraud_assessment_tenant").expect("static name");
-        metadata.insert(tenant_key, Json::new("tenant-eu"));
-        let latency_key = Name::from_str("fraud_assessment_latency_ms").expect("static name");
-        metadata.insert(latency_key, Json::new(120_u64));
-        let catalog = DataSpaceCatalog::default();
-        let assignment = single_lane_assignment(&catalog);
-        let result = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment);
-        assert!(matches!(
-            result,
-            Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted(_)
-            ))
-        ));
+        for (key, value) in [
+            ("fraud_assessment_band", Json::new(band)),
+            ("fraud_assessment_score_bps", Json::new(score_bps)),
+            ("fraud_assessment_tenant", Json::new("tenant-eu")),
+            ("fraud_assessment_latency_ms", Json::new(latency_ms)),
+        ] {
+            metadata.insert(Name::from_str(key).expect("static name"), value);
+        }
+        metadata
     }
 
     #[test]
-    fn fraud_policy_accepts_sufficient_band() {
-        use iroha_primitives::json::Json;
-        let cfg = iroha_config::parameters::actual::FraudMonitoring {
-            enabled: true,
-            required_minimum_band: Some(iroha_config::parameters::actual::FraudRiskBand::Medium),
-            ..Default::default()
-        };
-        let mut metadata = Metadata::default();
-        let band_key = Name::from_str("fraud_assessment_band").expect("static name");
-        metadata.insert(band_key, Json::new("high"));
-        let score_key = Name::from_str("fraud_assessment_score_bps").expect("static name");
-        metadata.insert(score_key, Json::new(650_u64));
-        let tenant_key = Name::from_str("fraud_assessment_tenant").expect("static name");
-        metadata.insert(tenant_key, Json::new("tenant-eu"));
-        let latency_key = Name::from_str("fraud_assessment_latency_ms").expect("static name");
-        metadata.insert(latency_key, Json::new(95_u64));
-        let catalog = DataSpaceCatalog::default();
-        let assignment = single_lane_assignment(&catalog);
-        assert!(super::enforce_fraud_policy(&cfg, &metadata, None, &assignment).is_ok());
-    }
+    fn fraud_policy_band_matrix() {
+        use iroha_config::parameters::actual::FraudRiskBand;
 
-    #[test]
-    fn fraud_policy_rejects_inconsistent_band() {
-        use iroha_primitives::json::Json;
-        let cfg = iroha_config::parameters::actual::FraudMonitoring {
-            enabled: true,
-            required_minimum_band: Some(iroha_config::parameters::actual::FraudRiskBand::Low),
-            ..Default::default()
-        };
-        let mut metadata = Metadata::default();
-        metadata.insert(
-            Name::from_str("fraud_assessment_band").expect("static name"),
-            Json::new("low"),
-        );
-        metadata.insert(
-            Name::from_str("fraud_assessment_score_bps").expect("static name"),
-            Json::new(8_000_u64),
-        );
-        metadata.insert(
-            Name::from_str("fraud_assessment_tenant").expect("static name"),
-            Json::new("tenant-eu"),
-        );
-        metadata.insert(
-            Name::from_str("fraud_assessment_latency_ms").expect("static name"),
-            Json::new(110_u64),
-        );
         let catalog = DataSpaceCatalog::default();
         let assignment = single_lane_assignment(&catalog);
-        let result = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment)
-            .expect_err("inconsistent band must be rejected");
-        match result {
-            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)) => {
-                assert!(
-                    reason.contains("inconsistent"),
-                    "unexpected error message: {reason}"
-                );
+        for (label, required, band, score, latency, expected_reason) in [
+            (
+                "fraud_policy_rejects_insufficient_band",
+                FraudRiskBand::High,
+                "medium",
+                450,
+                120,
+                Some(""),
+            ),
+            (
+                "fraud_policy_accepts_sufficient_band",
+                FraudRiskBand::Medium,
+                "high",
+                650,
+                95,
+                None,
+            ),
+            (
+                "fraud_policy_rejects_inconsistent_band",
+                FraudRiskBand::Low,
+                "low",
+                8_000,
+                110,
+                Some("inconsistent"),
+            ),
+        ] {
+            let policy = iroha_config::parameters::actual::FraudMonitoring {
+                enabled: true,
+                required_minimum_band: Some(required),
+                ..Default::default()
+            };
+            let metadata = basic_fraud_metadata(band, score, latency);
+            match (
+                super::enforce_fraud_policy(&policy, &metadata, None, &assignment),
+                expected_reason,
+            ) {
+                (Ok(()), None) => {}
+                (
+                    Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
+                        reason,
+                    ))),
+                    Some(expected),
+                ) => assert!(
+                    reason.contains(expected),
+                    "{label}: unexpected rejection reason: {reason}"
+                ),
+                (result, expected) => panic!("{label}: expected {expected:?}, got {result:?}"),
             }
-            other => panic!("expected Validation::NotPermitted, got {other:?}"),
         }
     }
 
@@ -8757,24 +8423,29 @@ pub mod tests {
         metadata
     }
 
-    #[test]
-    fn fraud_policy_attester_signature_precheck_uses_checked_public_key_algorithm() {
-        let attester =
-            checked_fixture_keypair(b"fraud-attester-ed25519".to_vec(), Algorithm::Ed25519);
+    fn fraud_attestation_fixture(
+        seed: &[u8],
+        algorithm: Algorithm,
+        query_id: [u8; 32],
+    ) -> (
+        KeyPair,
+        FraudAssessment,
+        iroha_config::parameters::actual::FraudMonitoring,
+    ) {
+        let attester = checked_fixture_keypair(seed.to_vec(), algorithm);
         let assessment = FraudAssessment::new(
             Vec::new(),
             iroha_data_model::fraud::types::FraudAssessmentParts {
-                query_id: [0xFA; 32],
+                query_id,
                 engine_id: "risk-engine-eu".to_owned(),
                 risk_score_bps: 650,
                 confidence_bps: 9_000,
                 decision: iroha_data_model::fraud::types::AssessmentDecision::Allow,
                 generated_at_ms: 1,
-                signature: Some(vec![0xAA, 0xBB, 0xCC]),
+                signature: None,
             },
         );
-        let metadata = fraud_metadata_with_assessment(&assessment);
-        let cfg = iroha_config::parameters::actual::FraudMonitoring {
+        let policy = iroha_config::parameters::actual::FraudMonitoring {
             enabled: true,
             required_minimum_band: Some(iroha_config::parameters::actual::FraudRiskBand::Medium),
             attesters: vec![iroha_config::parameters::actual::FraudAttester {
@@ -8783,63 +8454,50 @@ pub mod tests {
             }],
             ..Default::default()
         };
+        (attester, assessment, policy)
+    }
+
+    fn assert_fraud_attestation_rejected(
+        policy: &iroha_config::parameters::actual::FraudMonitoring,
+        assessment: &FraudAssessment,
+        expected_reason: &str,
+        label: &str,
+    ) {
+        let metadata = fraud_metadata_with_assessment(assessment);
         let catalog = DataSpaceCatalog::default();
         let assignment = single_lane_assignment(&catalog);
-
-        let err = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment)
-            .expect_err("short Ed25519 attestation signature must be rejected");
-
-        match err {
+        match super::enforce_fraud_policy(policy, &metadata, None, &assignment)
+            .expect_err("malformed fraud attestation must be rejected")
+        {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)) => {
                 assert!(
-                    reason.contains("64 bytes"),
-                    "unexpected rejection reason: {reason}"
+                    reason.contains(expected_reason),
+                    "{label}: unexpected rejection reason: {reason}"
                 );
             }
-            other => panic!("expected Validation::NotPermitted, got {other:?}"),
+            other => panic!("{label}: expected Validation::NotPermitted, got {other:?}"),
         }
     }
 
     #[test]
-    fn fraud_policy_rejects_all_zero_attestation_signature_before_backend() {
-        let attester =
-            checked_fixture_keypair(b"fraud-attester-ed25519".to_vec(), Algorithm::Ed25519);
-        let assessment = FraudAssessment::new(
-            Vec::new(),
-            iroha_data_model::fraud::types::FraudAssessmentParts {
-                query_id: [0xFA; 32],
-                engine_id: "risk-engine-eu".to_owned(),
-                risk_score_bps: 650,
-                confidence_bps: 9_000,
-                decision: iroha_data_model::fraud::types::AssessmentDecision::Allow,
-                generated_at_ms: 1,
-                signature: Some(vec![0_u8; ED25519_SIGNATURE_LENGTH]),
-            },
-        );
-        let metadata = fraud_metadata_with_assessment(&assessment);
-        let cfg = iroha_config::parameters::actual::FraudMonitoring {
-            enabled: true,
-            required_minimum_band: Some(iroha_config::parameters::actual::FraudRiskBand::Medium),
-            attesters: vec![iroha_config::parameters::actual::FraudAttester {
-                engine_id: "risk-engine-eu".to_owned(),
-                public_key: attester.public_key().clone(),
-            }],
-            ..Default::default()
-        };
-        let catalog = DataSpaceCatalog::default();
-        let assignment = single_lane_assignment(&catalog);
-
-        let err = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment)
-            .expect_err("all-zero Ed25519 attestation signature must be rejected");
-
-        match err {
-            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)) => {
-                assert!(
-                    reason.contains("signature payload must not be all zero"),
-                    "unexpected rejection reason: {reason}"
-                );
-            }
-            other => panic!("expected Validation::NotPermitted, got {other:?}"),
+    fn fraud_policy_rejects_invalid_ed25519_signature_shapes_before_backend() {
+        let (_, assessment, policy) =
+            fraud_attestation_fixture(b"fraud-attester-ed25519", Algorithm::Ed25519, [0xFA; 32]);
+        for (label, signature, expected_reason) in [
+            (
+                "fraud_policy_attester_signature_precheck_uses_checked_public_key_algorithm",
+                vec![0xAA, 0xBB, 0xCC],
+                "64 bytes",
+            ),
+            (
+                "fraud_policy_rejects_all_zero_attestation_signature_before_backend",
+                vec![0_u8; ED25519_SIGNATURE_LENGTH],
+                "signature payload must not be all zero",
+            ),
+        ] {
+            let mut assessment = assessment.clone();
+            assessment.signature = Some(signature);
+            assert_fraud_attestation_rejected(&policy, &assessment, expected_reason, label);
         }
     }
 
@@ -8856,32 +8514,9 @@ pub mod tests {
             0xff, 0xff, 0xff, 0x7f,
         ];
 
-        let attester =
-            checked_fixture_keypair(b"fraud-attester-ed25519".to_vec(), Algorithm::Ed25519);
-        let unsigned = FraudAssessment::new(
-            Vec::new(),
-            iroha_data_model::fraud::types::FraudAssessmentParts {
-                query_id: [0xFA; 32],
-                engine_id: "risk-engine-eu".to_owned(),
-                risk_score_bps: 650,
-                confidence_bps: 9_000,
-                decision: iroha_data_model::fraud::types::AssessmentDecision::Allow,
-                generated_at_ms: 1,
-                signature: None,
-            },
-        );
+        let (attester, unsigned, policy) =
+            fraud_attestation_fixture(b"fraud-attester-ed25519", Algorithm::Ed25519, [0xFA; 32]);
         let valid_signature = checked_signature_of(attester.private_key(), &unsigned);
-        let cfg = iroha_config::parameters::actual::FraudMonitoring {
-            enabled: true,
-            required_minimum_band: Some(iroha_config::parameters::actual::FraudRiskBand::Medium),
-            attesters: vec![iroha_config::parameters::actual::FraudAttester {
-                engine_id: "risk-engine-eu".to_owned(),
-                public_key: attester.public_key().clone(),
-            }],
-            ..Default::default()
-        };
-        let catalog = DataSpaceCatalog::default();
-        let assignment = single_lane_assignment(&catalog);
 
         for (label, replacement_r) in [
             ("small-order", SMALL_ORDER_R),
@@ -8891,50 +8526,20 @@ pub mod tests {
             signature_bytes[..replacement_r.len()].copy_from_slice(&replacement_r);
             let mut assessment = unsigned.clone();
             assessment.signature = Some(signature_bytes);
-            let metadata = fraud_metadata_with_assessment(&assessment);
-
-            let err = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment)
-                .expect_err("malformed Ed25519 attestation signature R must be rejected");
-
-            match err {
-                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)) => {
-                    assert!(
-                        reason.contains("signature is malformed"),
-                        "{label} R produced unexpected rejection reason: {reason}"
-                    );
-                }
-                other => panic!("expected Validation::NotPermitted for {label} R, got {other:?}"),
-            }
+            assert_fraud_attestation_rejected(
+                &policy,
+                &assessment,
+                "signature is malformed",
+                label,
+            );
         }
     }
 
     #[test]
     fn fraud_policy_rejects_malformed_mldsa_attestation_signature_lengths_before_backend() {
-        let attester = checked_fixture_keypair(b"fraud-attester-mldsa".to_vec(), Algorithm::MlDsa);
-        let unsigned = FraudAssessment::new(
-            Vec::new(),
-            iroha_data_model::fraud::types::FraudAssessmentParts {
-                query_id: [0xFB; 32],
-                engine_id: "risk-engine-eu".to_owned(),
-                risk_score_bps: 650,
-                confidence_bps: 9_000,
-                decision: iroha_data_model::fraud::types::AssessmentDecision::Allow,
-                generated_at_ms: 1,
-                signature: None,
-            },
-        );
+        let (attester, unsigned, policy) =
+            fraud_attestation_fixture(b"fraud-attester-mldsa", Algorithm::MlDsa, [0xFB; 32]);
         let valid_signature = checked_signature_of(attester.private_key(), &unsigned);
-        let cfg = iroha_config::parameters::actual::FraudMonitoring {
-            enabled: true,
-            required_minimum_band: Some(iroha_config::parameters::actual::FraudRiskBand::Medium),
-            attesters: vec![iroha_config::parameters::actual::FraudAttester {
-                engine_id: "risk-engine-eu".to_owned(),
-                public_key: attester.public_key().clone(),
-            }],
-            ..Default::default()
-        };
-        let catalog = DataSpaceCatalog::default();
-        let assignment = single_lane_assignment(&catalog);
 
         for label in ["short", "overlong"] {
             let mut signature_bytes = valid_signature.payload().to_vec();
@@ -8949,38 +8554,23 @@ pub mod tests {
             }
             let mut assessment = unsigned.clone();
             assessment.signature = Some(signature_bytes);
-            let metadata = fraud_metadata_with_assessment(&assessment);
-
-            let err = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment)
-                .expect_err("malformed ML-DSA attestation signature length must be rejected");
-
-            match err {
-                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)) => {
-                    assert!(
-                        reason.contains("signature is malformed"),
-                        "{label} ML-DSA signature length produced unexpected rejection reason: {reason}"
-                    );
-                }
-                other => {
-                    panic!(
-                        "expected Validation::NotPermitted for {label} ML-DSA length, got {other:?}"
-                    )
-                }
-            }
+            assert_fraud_attestation_rejected(
+                &policy,
+                &assessment,
+                "signature is malformed",
+                label,
+            );
         }
     }
 
     #[test]
     fn tx_rejected_when_pipeline_gas_charge_limit_is_required_but_missing() {
-        use iroha_data_model::transaction::{Executable, TransactionBuilder};
         use nonzero_ext::nonzero;
 
         // Minimal state with one domain/account as authority
         let (world, authority_id, kp) = world_with_authority("domain");
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
         let chain: ChainId = "chain".parse().unwrap();
-        let mut state = State::new_with_chain(world, kura, query_handle, chain.clone());
+        let mut state = test_state(world, &chain);
 
         // Configure pipeline gas allowlist
         let mut pipeline = state.pipeline.clone();
@@ -8990,13 +8580,7 @@ pub mod tests {
         // Bind an executable gas limit but omit the required PipelineGas charge limit.
         let program = minimal_ivm_program_with_max_cycles(1, 1_000);
         let chain: ChainId = "chain".parse().unwrap();
-        let tx = TransactionBuilder::new(
-            chain,
-            authority_id.clone(),
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(program)))
-        .sign(kp.private_key());
+        let tx = sign_test_ivm(&chain, &authority_id, &kp, program);
 
         // Height one is the fee-exempt genesis bootstrap boundary. Exercise
         // ordinary admission so the signed PipelineGas limit is mandatory.
@@ -9014,54 +8598,34 @@ pub mod tests {
         ));
     }
 
-    #[test]
-    fn signature_limit_rejects_above_bound() {
-        let default_limits = TransactionParameters::default();
-        let limits = TransactionParameters::with_max_signatures(
-            nonzero!(1_u64),
-            nonzero!(4096_u64),
-            nonzero!(4096_u64),
-            default_limits.max_tx_bytes(),
-            default_limits.max_decompressed_bytes(),
-            default_limits.max_metadata_depth(),
-        );
-        let err = AcceptedTransaction::ensure_signature_limit(2, &limits)
-            .expect_err("limit should reject excessive signatures");
-        assert!(matches!(err, AcceptTransactionFail::TransactionLimit(_)));
-    }
-
-    #[test]
-    fn signature_limit_allows_at_bound() {
-        let default_limits = TransactionParameters::default();
-        let limits = TransactionParameters::with_max_signatures(
-            nonzero!(2_u64),
-            nonzero!(4096_u64),
-            nonzero!(4096_u64),
-            default_limits.max_tx_bytes(),
-            default_limits.max_decompressed_bytes(),
-            default_limits.max_metadata_depth(),
-        );
-        assert!(AcceptedTransaction::ensure_signature_limit(2, &limits).is_ok());
-    }
-
     const IVM_METADATA_HEADER_LEN: usize = ivm::HEADER_SIZE;
     const LITERAL_SECTION_MAGIC: [u8; 4] = *b"LTLB";
 
-    /// Build a minimal valid IVM program: header (1.0, vector=4, `max_cycles=0`, abi=1) + HALT.
-    fn minimal_ivm_program(abi_version: u8) -> Vec<u8> {
-        let mut code = Vec::new();
-        code.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+    fn assemble_minimal_ivm_program(
+        abi_version: u8,
+        max_cycles: u64,
+        mut code: Vec<u8>,
+    ) -> Vec<u8> {
         let mut program = ivm::ProgramMetadata {
             version_major: 1,
             version_minor: 0,
             mode: 0,
             vector_length: 4,
-            max_cycles: 1_000,
+            max_cycles,
             abi_version,
         }
         .encode();
-        program.extend_from_slice(&code);
+        program.append(&mut code);
         program
+    }
+
+    /// Build a minimal valid IVM program: header (1.0, vector=4, `max_cycles=1000`) + HALT.
+    fn minimal_ivm_program(abi_version: u8) -> Vec<u8> {
+        assemble_minimal_ivm_program(
+            abi_version,
+            1_000,
+            ivm::encoding::wide::encode_halt().to_le_bytes().to_vec(),
+        )
     }
 
     /// Build a minimal self-describing contract containing only a view entrypoint and HALT.
@@ -9103,10 +8667,11 @@ pub mod tests {
 
     /// Build a minimal program and override `max_cycles` in the header.
     fn minimal_ivm_program_with_max_cycles(abi_version: u8, max_cycles: u64) -> Vec<u8> {
-        let mut prog = minimal_ivm_program(abi_version);
-        // Overwrite bytes [8..16] with the desired max_cycles value
-        prog[8..16].copy_from_slice(&max_cycles.to_le_bytes());
-        prog
+        assemble_minimal_ivm_program(
+            abi_version,
+            max_cycles,
+            ivm::encoding::wide::encode_halt().to_le_bytes().to_vec(),
+        )
     }
 
     #[track_caller]
@@ -9121,17 +8686,7 @@ pub mod tests {
         for _ in 0..instruction_count {
             code.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
         }
-        let mut program = ivm::ProgramMetadata {
-            version_major: 1,
-            version_minor: 0,
-            mode: 0,
-            vector_length: 4,
-            max_cycles,
-            abi_version,
-        }
-        .encode();
-        program.extend_from_slice(&code);
-        program
+        assemble_minimal_ivm_program(abi_version, max_cycles, code)
     }
 
     /// Build a minimal program and insert a literal-section padding block so the artifact
@@ -9194,17 +8749,7 @@ pub mod tests {
         );
         code.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
 
-        let mut program = ivm::ProgramMetadata {
-            version_major: 1,
-            version_minor: 0,
-            mode: 0,
-            vector_length: 4,
-            max_cycles: 1_000,
-            abi_version,
-        }
-        .encode();
-        program.extend_from_slice(&code);
-        program
+        assemble_minimal_ivm_program(abi_version, 1_000, code)
     }
 
     /// Build a minimal program that issues a single extended syscall followed by HALT.
@@ -9213,17 +8758,7 @@ pub mod tests {
         code.extend_from_slice(&ivm::encoding::wide::encode_syscallx(syscall).to_le_bytes());
         code.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
 
-        let mut program = ivm::ProgramMetadata {
-            version_major: 1,
-            version_minor: 0,
-            mode: 0,
-            vector_length: 4,
-            max_cycles: 1_000,
-            abi_version,
-        }
-        .encode();
-        program.extend_from_slice(&code);
-        program
+        assemble_minimal_ivm_program(abi_version, 1_000, code)
     }
 
     const TEST_GAS_LIMIT: u64 = 1_000_000;
@@ -9232,144 +8767,148 @@ pub mod tests {
         FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(limit))
     }
 
-    #[test]
-    fn validate_ivm_header_accepts_supported_versions() {
-        use iroha_data_model::transaction::{Executable, TransactionBuilder};
-        use nonzero_ext::nonzero;
-
-        // World with a single domain and account as authority
-        let (world, authority_id, kp) = world_with_authority("wonderland");
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
-        let chain: ChainId = "chain".parse().unwrap();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let chain: ChainId = "chain".parse().unwrap();
-        let prog = minimal_ivm_program(1);
-        let tx = TransactionBuilder::new(
-            chain,
-            authority_id.clone(),
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-        .sign(kp.private_key());
-
-        let mut ivm_cache = IvmCache::new();
-        let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
-        assert!(result.is_ok(), "valid header should pass: {result:?}");
+    fn sign_test_ivm(
+        chain: &ChainId,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+        program: Vec<u8>,
+    ) -> SignedTransaction {
+        gas_tx_builder(chain.clone(), authority.clone())
+            .with_executable(Executable::Ivm(IvmBytecode::from_compiled(program)))
+            .sign(key_pair.private_key())
     }
 
-    #[test]
-    fn validate_ivm_header_rejects_unknown_abi() {
-        use iroha_data_model::transaction::{Executable, TransactionBuilder};
-        use nonzero_ext::nonzero;
+    fn validate_test_ivm_program(
+        program: Vec<u8>,
+        metadata: Option<Metadata>,
+    ) -> TransactionResultInner {
+        let chain = ChainId::from("chain");
+        let (state, authority, key_pair) = manifest_validation_state(&chain);
+        validate_ivm_transaction(&state, &chain, &authority, &key_pair, 1, program, metadata)
+    }
 
-        let (world, authority_id, kp) = world_with_authority("wonderland");
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
-        let chain: ChainId = "chain".parse().unwrap();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let chain: ChainId = "chain".parse().unwrap();
-        let prog = minimal_ivm_program(3); // unsupported abi_version
-        let tx = TransactionBuilder::new(
-            chain,
-            authority_id.clone(),
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-        .sign(kp.private_key());
-
-        let mut ivm_cache = IvmCache::new();
-        let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
-        match result {
-            Err(TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
-                iroha_data_model::executor::IvmAdmissionError::UnsupportedAbiVersion(3),
-            ))) => {}
-            other => panic!("Expected UnsupportedAbiVersion(3) error, got {other:?}"),
+    fn signed_test_contract_manifest(
+        code_hash: Hash,
+        abi_hash: [u8; 32],
+        key_pair: &KeyPair,
+    ) -> ContractManifest {
+        ContractManifest {
+            code_hash: Some(code_hash),
+            abi_hash: Some(Hash::prehashed(abi_hash)),
+            seiyaku_name: None,
+            compiler_fingerprint: None,
+            features_bitmap: None,
+            access_set_hints: None,
+            entrypoints: None,
+            states: None,
+            kotoba: None,
+            error_codes: None,
+            provenance: None,
         }
+        .signed(key_pair)
+    }
+
+    fn contract_manifest_metadata(manifest: ContractManifest) -> Metadata {
+        let mut metadata = Metadata::default();
+        metadata.insert(
+            Name::from_str("contract_manifest").expect("static metadata key"),
+            Json::new(manifest),
+        );
+        metadata
+    }
+
+    fn manifest_validation_state(chain: &ChainId) -> (State, AccountId, KeyPair) {
+        let (world, authority, key_pair) = world_with_authority("wonderland");
+        (test_state(world, chain), authority, key_pair)
+    }
+
+    fn seed_contract_manifest(
+        state: &State,
+        code_hash: Hash,
+        abi_hash: [u8; 32],
+        key_pair: &KeyPair,
+    ) {
+        let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0));
+        let mut transaction = block.transaction();
+        transaction.world.contract_manifests.insert(
+            code_hash,
+            signed_test_contract_manifest(code_hash, abi_hash, key_pair),
+        );
+        transaction.apply();
+        block.commit().expect("seed contract manifest");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_ivm_transaction(
+        state: &State,
+        chain: &ChainId,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+        block_height: u64,
+        program: Vec<u8>,
+        metadata: Option<Metadata>,
+    ) -> TransactionResultInner {
+        let mut block = state.block(BlockHeader::new(
+            NonZeroU64::new(block_height).expect("non-zero test block height"),
+            None,
+            None,
+            None,
+            0,
+            0,
+        ));
+        let builder = gas_tx_builder(chain.clone(), authority.clone());
+        let builder = match metadata {
+            Some(metadata) => builder.with_metadata(metadata),
+            None => builder,
+        };
+        let transaction = builder
+            .with_executable(Executable::Ivm(IvmBytecode::from_compiled(program)))
+            .sign(key_pair.private_key());
+        let (_, result) = block.validate_transaction(
+            AcceptedTransaction::new_unchecked(Cow::Owned(transaction)),
+            &mut IvmCache::new(),
+        );
+        result
     }
 
     #[test]
-    fn validate_ivm_header_rejects_abi_zero() {
-        use iroha_data_model::transaction::{Executable, TransactionBuilder};
-        use nonzero_ext::nonzero;
-
-        let (world, authority_id, kp) = world_with_authority("wonderland");
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
-        let chain: ChainId = "chain".parse().unwrap();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let chain: ChainId = "chain".parse().unwrap();
-        // abi_version=0 must be rejected in v1-only release
-        let prog = minimal_ivm_program(0);
-        let tx = TransactionBuilder::new(
-            chain,
-            authority_id.clone(),
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-        .sign(kp.private_key());
-
-        let mut ivm_cache = IvmCache::new();
-        let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
-        match result {
-            Err(TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
-                iroha_data_model::executor::IvmAdmissionError::UnsupportedAbiVersion(0),
-            ))) => {}
-            other => panic!("Expected UnsupportedAbiVersion(0) error, got {other:?}"),
+    fn validate_ivm_header_abi_policy_matrix() {
+        for (label, abi_version, expected_error) in [
+            ("validate_ivm_header_accepts_supported_versions", 1, None),
+            ("validate_ivm_header_rejects_unknown_abi", 3, Some(3)),
+            ("validate_ivm_header_rejects_abi_zero", 0, Some(0)),
+        ] {
+            let result = validate_test_ivm_program(minimal_ivm_program(abi_version), None);
+            match expected_error {
+                None => assert!(
+                    result.is_ok(),
+                    "{label}: valid header should pass: {result:?}"
+                ),
+                Some(expected) => assert!(
+                    matches!(
+                        &result,
+                        Err(TransactionRejectionReason::Validation(
+                            ValidationFail::IvmAdmission(
+                                iroha_data_model::executor::IvmAdmissionError::UnsupportedAbiVersion(
+                                    actual
+                                )
+                            )
+                        )) if *actual == expected
+                    ),
+                    "{label}: expected UnsupportedAbiVersion({expected}), got {result:?}",
+                ),
+            }
         }
     }
 
     #[test]
     fn validate_generic_ivm_rejects_reserved_manifest_metadata_before_decode() {
-        use iroha_data_model::transaction::{Executable, TransactionBuilder};
-        use nonzero_ext::nonzero;
-
-        let (world, authority_id, kp) = world_with_authority("wonderland");
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
-        let chain: ChainId = "chain".parse().unwrap();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
         let mut metadata = Metadata::default();
         metadata.insert(
             (*CONTRACT_MANIFEST_METADATA_NAME).clone(),
             Json::from("not-a-contract-manifest"),
         );
-        let tx = TransactionBuilder::new(
-            chain,
-            authority_id,
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_metadata(metadata)
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(
-            minimal_ivm_program(1),
-        )))
-        .sign(kp.private_key());
-
-        let mut ivm_cache = IvmCache::new();
-        let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
+        let result = validate_test_ivm_program(minimal_ivm_program(1), Some(metadata));
         assert!(matches!(
             result,
             Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
@@ -9380,18 +8919,6 @@ pub mod tests {
 
     #[test]
     fn validate_ivm_rejects_stale_authenticated_cntr_abi_hash() {
-        use iroha_data_model::transaction::{Executable, TransactionBuilder};
-        use nonzero_ext::nonzero;
-
-        let (world, authority_id, kp) = world_with_authority("wonderland");
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
-        let chain: ChainId = "chain".parse().unwrap();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
         let (artifact, _) = ivm::KotodamaCompiler::new()
             .compile_source_with_manifest(
                 "seiyaku StaleAbi { view fn inspect() -> int { return 1; } }",
@@ -9412,17 +8939,7 @@ pub mod tests {
                 .get(parsed.header_len + original_section_len..)
                 .expect("post-CNTR artifact suffix is in bounds"),
         );
-
-        let tx = TransactionBuilder::new(
-            chain,
-            authority_id,
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(stale)))
-        .sign(kp.private_key());
-        let mut ivm_cache = IvmCache::new();
-        let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
+        let result = validate_test_ivm_program(stale, None);
         assert!(matches!(
             result,
             Err(TransactionRejectionReason::Validation(
@@ -9435,459 +8952,187 @@ pub mod tests {
     }
 
     #[test]
-    fn validate_ivm_manifest_metadata_conflict_rejected_even_if_state_matches() {
-        use iroha_data_model::{
-            smart_contract::manifest::ContractManifest,
-            transaction::{Executable, TransactionBuilder},
-        };
-        use nonzero_ext::nonzero;
-
-        let (world, authority_id, kp) = world_with_authority("wonderland");
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
-        let chain: ChainId = "chain".parse().unwrap();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-
-        // Seed block 1 with a correct manifest for the program.
-        let header1 =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block1 = state.block(header1);
-        let mut tx1 = block1.transaction();
-        let prog = minimal_ivm_contract_program();
-        let code_hash = ivm::contract_code_hash(&prog);
-        let abi_hash = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
-        tx1.world.contract_manifests.insert(
-            code_hash,
-            ContractManifest {
-                seiyaku_name: None,
-                code_hash: Some(code_hash),
-                abi_hash: Some(iroha_crypto::Hash::prehashed(abi_hash)),
-                compiler_fingerprint: None,
-                features_bitmap: None,
-                access_set_hints: None,
-                entrypoints: None,
-                states: None,
-                kotoba: None,
-                error_codes: None,
-                provenance: None,
-            }
-            .signed(&kp),
-        );
-        tx1.apply();
-        let _ = block1.commit();
-
-        // Block 2: metadata manifest advertises the wrong abi_hash; admission must reject even
-        // though the stored manifest matches.
-        let header2 =
-            iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block2 = state.block(header2);
-        let mut wrong_abi = abi_hash;
-        wrong_abi[0] ^= 0x55;
-        let manifest = ContractManifest {
-            seiyaku_name: None,
-            code_hash: Some(code_hash),
-            abi_hash: Some(iroha_crypto::Hash::prehashed(wrong_abi)),
-            compiler_fingerprint: None,
-            features_bitmap: None,
-            access_set_hints: None,
-            entrypoints: None,
-            states: None,
-            kotoba: None,
-            error_codes: None,
-            provenance: None,
-        }
-        .signed(&kp);
-        let mut md = Metadata::default();
-        md.insert(
-            "contract_manifest".parse::<Name>().unwrap(),
-            Json::new(manifest),
-        );
-        let tx = TransactionBuilder::new(
-            chain,
-            authority_id.clone(),
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_metadata(md)
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-        .sign(kp.private_key());
-
-        let mut ivm_cache = IvmCache::new();
-        let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-        let (_hash, result) = block2.validate_transaction(accepted, &mut ivm_cache);
-        match result {
-            Err(TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
-                iroha_data_model::executor::IvmAdmissionError::ManifestAbiHashMismatch(info),
-            ))) => {
-                assert_eq!(info.expected, iroha_crypto::Hash::prehashed(wrong_abi));
-                assert_eq!(info.actual, iroha_crypto::Hash::prehashed(abi_hash));
-            }
-            other => panic!(
-                "Expected ManifestAbiHashMismatch from metadata manifest conflict, got {other:?}"
+    fn validate_ivm_manifest_state_and_metadata_conflict_matrix() {
+        for (label, stored_xor, metadata_xor) in [
+            (
+                "validate_ivm_manifest_metadata_conflict_rejected_even_if_state_matches",
+                0,
+                0x55,
             ),
+            (
+                "validate_ivm_manifest_state_conflict_rejected_even_if_metadata_matches",
+                0x5A,
+                0,
+            ),
+        ] {
+            let chain = ChainId::from("chain");
+            let (state, authority, key_pair) = manifest_validation_state(&chain);
+            let program = minimal_ivm_contract_program();
+            let code_hash = ivm::contract_code_hash(&program);
+            let abi_hash = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
+            let mut stored_abi = abi_hash;
+            stored_abi[0] ^= stored_xor;
+            seed_contract_manifest(&state, code_hash, stored_abi, &key_pair);
+
+            let mut metadata_abi = abi_hash;
+            metadata_abi[0] ^= metadata_xor;
+            let result = validate_ivm_transaction(
+                &state,
+                &chain,
+                &authority,
+                &key_pair,
+                2,
+                program,
+                Some(contract_manifest_metadata(signed_test_contract_manifest(
+                    code_hash,
+                    metadata_abi,
+                    &key_pair,
+                ))),
+            );
+            match result {
+                Err(TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
+                    iroha_data_model::executor::IvmAdmissionError::ManifestAbiHashMismatch(info),
+                ))) => {
+                    let expected = if stored_xor == 0 {
+                        metadata_abi
+                    } else {
+                        stored_abi
+                    };
+                    assert_eq!(info.expected, Hash::prehashed(expected), "{label}");
+                    assert_eq!(info.actual, Hash::prehashed(abi_hash), "{label}");
+                }
+                other => panic!("{label}: expected ManifestAbiHashMismatch, got {other:?}"),
+            }
         }
     }
 
     #[test]
     fn validate_ivm_manifest_abi_and_code_hash_match() {
-        use iroha_data_model::smart_contract::manifest::ContractManifest;
-        use nonzero_ext::nonzero;
-
-        let (world, authority_id, kp) = world_with_authority("wonderland");
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
-        let chain: ChainId = "chain".parse().unwrap();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let chain = ChainId::from("chain");
+        let (state, authority, key_pair) = manifest_validation_state(&chain);
+        let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0));
         let mut state_tx = block.transaction();
-
-        // Build minimal program with abi_version=1 (current baseline)
-        let prog = minimal_ivm_contract_program();
-        // Compute the canonical full-artifact contract hash.
-        let code_hash = ivm::contract_code_hash(&prog);
-        // Compute abi hash for the policy
+        let program = minimal_ivm_contract_program();
+        let code_hash = ivm::contract_code_hash(&program);
         let abi_hash = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
-        // Attach manifest in metadata
-        let manifest = ContractManifest {
-            seiyaku_name: None,
-            code_hash: Some(code_hash),
-            abi_hash: Some(iroha_crypto::Hash::prehashed(abi_hash)),
-            compiler_fingerprint: None,
-            features_bitmap: None,
-            access_set_hints: None,
-            entrypoints: None,
-            states: None,
-            kotoba: None,
-            error_codes: None,
-            provenance: None,
-        }
-        .signed(&kp);
-        let mut md = Metadata::default();
-        md.insert(
-            "contract_manifest".parse::<Name>().unwrap(),
-            Json::new(manifest),
-        );
-        let mut ivm_cache = IvmCache::new();
+        let metadata = contract_manifest_metadata(signed_test_contract_manifest(
+            code_hash, abi_hash, &key_pair,
+        ));
         let result = StateBlock::validate_ivm(
-            authority_id,
+            authority,
             &mut state_tx,
-            IvmBytecode::from_compiled(prog),
-            Some(&md),
+            IvmBytecode::from_compiled(program),
+            Some(&metadata),
             None,
-            &mut ivm_cache,
+            &mut IvmCache::new(),
         );
         assert!(result.is_ok(), "valid manifest should pass: {result:?}");
     }
 
     #[test]
-    fn validate_ivm_manifest_rejects_mismatched_hashes() {
-        use iroha_data_model::{
-            smart_contract::manifest::ContractManifest,
-            transaction::{Executable, TransactionBuilder},
-        };
-        use nonzero_ext::nonzero;
-
-        let (world, authority_id, kp) = world_with_authority("wonderland");
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
-        let chain: ChainId = "chain".parse().unwrap();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let chain: ChainId = "chain".parse().unwrap();
-        let prog = minimal_ivm_contract_program();
-        // Compute real code hash; then corrupt expected
-        let code_hash = ivm::contract_code_hash(&prog);
-        // Compute abi hash then flip
-        let mut wrong_abi = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
-        wrong_abi[0] ^= 0xAA;
-        let manifest = ContractManifest {
-            seiyaku_name: None,
-            code_hash: Some(code_hash),
-            abi_hash: Some(iroha_crypto::Hash::prehashed(wrong_abi)),
-            compiler_fingerprint: None,
-            features_bitmap: None,
-            access_set_hints: None,
-            entrypoints: None,
-            states: None,
-            kotoba: None,
-            error_codes: None,
-            provenance: None,
-        }
-        .signed(&kp);
-        let mut md = Metadata::default();
-        md.insert(
-            "contract_manifest".parse::<Name>().unwrap(),
-            Json::new(manifest),
-        );
-        let tx = TransactionBuilder::new(
-            chain,
-            authority_id.clone(),
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_metadata(md)
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-        .sign(kp.private_key());
-
-        let mut ivm_cache = IvmCache::new();
-        let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
-        match result {
-            Err(TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
-                iroha_data_model::executor::IvmAdmissionError::ManifestAbiHashMismatch(..),
-            ))) => {}
-            other => panic!(
-                "Expected ManifestAbiHashMismatch structured error for mismatched manifest, got {other:?}"
-            ),
+    fn validate_ivm_manifest_hash_mismatch_matrix() {
+        for (label, code_mismatch) in [
+            ("validate_ivm_manifest_rejects_mismatched_hashes", false),
+            ("validate_ivm_manifest_rejects_mismatched_code_hash", true),
+        ] {
+            let chain = ChainId::from("chain");
+            let (state, authority, key_pair) = manifest_validation_state(&chain);
+            let program = minimal_ivm_contract_program();
+            let code_hash = ivm::contract_code_hash(&program);
+            let abi_hash = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
+            let (manifest_code_hash, manifest_abi_hash) = if code_mismatch {
+                let mut bytes = [0; 32];
+                bytes[0] = 0xFF;
+                bytes[31] = 1;
+                (Hash::prehashed(bytes), abi_hash)
+            } else {
+                let mut wrong_abi = abi_hash;
+                wrong_abi[0] ^= 0xAA;
+                (code_hash, wrong_abi)
+            };
+            let result = validate_ivm_transaction(
+                &state,
+                &chain,
+                &authority,
+                &key_pair,
+                1,
+                program,
+                Some(contract_manifest_metadata(signed_test_contract_manifest(
+                    manifest_code_hash,
+                    manifest_abi_hash,
+                    &key_pair,
+                ))),
+            );
+            let matches_expected = if code_mismatch {
+                matches!(
+                    &result,
+                    Err(TransactionRejectionReason::Validation(
+                        ValidationFail::IvmAdmission(
+                            iroha_data_model::executor::IvmAdmissionError::ManifestCodeHashMismatch(
+                                ..
+                            )
+                        )
+                    ))
+                )
+            } else {
+                matches!(
+                    &result,
+                    Err(TransactionRejectionReason::Validation(
+                        ValidationFail::IvmAdmission(
+                            iroha_data_model::executor::IvmAdmissionError::ManifestAbiHashMismatch(
+                                ..
+                            )
+                        )
+                    ))
+                )
+            };
+            assert!(
+                matches_expected,
+                "{label}: unexpected validation result: {result:?}"
+            );
         }
     }
 
     #[test]
-    fn validate_ivm_manifest_rejects_mismatched_code_hash() {
-        use iroha_data_model::{
-            smart_contract::manifest::ContractManifest,
-            transaction::{Executable, TransactionBuilder},
-        };
-        use nonzero_ext::nonzero;
-
-        let (world, authority_id, kp) = world_with_authority("wonderland");
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
-        let chain: ChainId = "chain".parse().unwrap();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let chain: ChainId = "chain".parse().unwrap();
-        let prog = minimal_ivm_contract_program();
-        let mut wrong_bytes = [0u8; 32];
-        wrong_bytes[0] = 0xFF;
-        wrong_bytes[31] = 1; // set LSB as per Hash invariant
-        let wrong_code_hash = iroha_crypto::Hash::prehashed(wrong_bytes);
-        let abi_hash = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
-        let manifest = ContractManifest {
-            seiyaku_name: None,
-            code_hash: Some(wrong_code_hash),
-            abi_hash: Some(iroha_crypto::Hash::prehashed(abi_hash)),
-            compiler_fingerprint: None,
-            features_bitmap: None,
-            access_set_hints: None,
-            entrypoints: None,
-            states: None,
-            kotoba: None,
-            error_codes: None,
-            provenance: None,
-        }
-        .signed(&kp);
-        let mut md = Metadata::default();
-        md.insert(
-            "contract_manifest".parse::<Name>().unwrap(),
-            Json::new(manifest),
-        );
-        let tx = TransactionBuilder::new(
-            chain,
-            authority_id.clone(),
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_metadata(md)
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-        .sign(kp.private_key());
-
-        let mut ivm_cache = IvmCache::new();
-        let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
-        match result {
-            Err(TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
-                iroha_data_model::executor::IvmAdmissionError::ManifestCodeHashMismatch(..),
-            ))) => {}
-            other => panic!(
-                "Expected ManifestCodeHashMismatch structured error for mismatched manifest, got {other:?}"
-            ),
-        }
-    }
-
-    #[test]
-    fn validate_ivm_manifest_state_conflict_rejected_even_if_metadata_matches() {
-        use iroha_data_model::{
-            smart_contract::manifest::ContractManifest,
-            transaction::{Executable, TransactionBuilder},
-        };
-        use nonzero_ext::nonzero;
-
-        let (world, authority_id, kp) = world_with_authority("wonderland");
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
-        let chain: ChainId = "chain".parse().unwrap();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-
-        // Seed block 1 with a manifest that has the right code_hash but wrong abi_hash.
-        let header1 =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block1 = state.block(header1);
-        let mut tx1 = block1.transaction();
-        let prog = minimal_ivm_contract_program();
-        let code_hash = ivm::contract_code_hash(&prog);
-        let abi_hash = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
-        let mut wrong_abi = abi_hash;
-        wrong_abi[0] ^= 0x5A;
-        tx1.world.contract_manifests.insert(
-            code_hash,
-            ContractManifest {
-                seiyaku_name: None,
-                code_hash: Some(code_hash),
-                abi_hash: Some(iroha_crypto::Hash::prehashed(wrong_abi)),
-                compiler_fingerprint: None,
-                features_bitmap: None,
-                access_set_hints: None,
-                entrypoints: None,
-                states: None,
-                kotoba: None,
-                error_codes: None,
-                provenance: None,
-            }
-            .signed(&kp),
-        );
-        tx1.apply();
-        let _ = block1.commit();
-
-        // Block 2: attach a correct manifest in metadata; validation should still reject
-        // because the stored manifest ABI hash mismatches the computed one.
-        let header2 =
-            iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block2 = state.block(header2);
-        let manifest = ContractManifest {
-            seiyaku_name: None,
-            code_hash: Some(code_hash),
-            abi_hash: Some(iroha_crypto::Hash::prehashed(abi_hash)),
-            compiler_fingerprint: None,
-            features_bitmap: None,
-            access_set_hints: None,
-            entrypoints: None,
-            states: None,
-            kotoba: None,
-            error_codes: None,
-            provenance: None,
-        }
-        .signed(&kp);
-        let mut md = Metadata::default();
-        md.insert(
-            "contract_manifest".parse::<Name>().unwrap(),
-            Json::new(manifest),
-        );
-        let tx = TransactionBuilder::new(
-            chain,
-            authority_id.clone(),
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_metadata(md)
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-        .sign(kp.private_key());
-
-        let mut ivm_cache = IvmCache::new();
-        let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-        let (_hash, result) = block2.validate_transaction(accepted, &mut ivm_cache);
-        match result {
-            Err(TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
-                iroha_data_model::executor::IvmAdmissionError::ManifestAbiHashMismatch(info),
-            ))) => {
-                assert_eq!(info.expected, iroha_crypto::Hash::prehashed(wrong_abi));
-                assert_eq!(info.actual, iroha_crypto::Hash::prehashed(abi_hash));
-            }
-            other => panic!(
-                "Expected ManifestAbiHashMismatch structured error despite metadata manifest, got {other:?}"
-            ),
-        }
-    }
-
-    #[test]
-    fn validate_ivm_max_cycles_structured_error() {
-        use iroha_data_model::transaction::{Executable, TransactionBuilder};
-        use nonzero_ext::nonzero;
-
-        let (world, authority_id, kp) = world_with_authority("wonderland");
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
-        let chain: ChainId = "chain".parse().unwrap();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        // Program with max_cycles above default config bound; expect structured error
-        let chain: ChainId = "chain".parse().unwrap();
-        let prog = minimal_ivm_program_with_max_cycles(1, 9_999_999);
-        let tx = TransactionBuilder::new(
-            chain,
-            authority_id.clone(),
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-        .sign(kp.private_key());
-
-        let mut ivm_cache = IvmCache::new();
-        let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
-        match result {
-            Err(TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
-                iroha_data_model::executor::IvmAdmissionError::MaxCyclesExceedsUpperBound(..),
-            ))) => {}
-            other => panic!("Expected MaxCyclesExceedsUpperBound structured error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn validate_ivm_missing_max_cycles_rejected() {
-        use iroha_data_model::transaction::{Executable, TransactionBuilder};
-        use nonzero_ext::nonzero;
-
-        let (world, authority_id, kp) = world_with_authority("wonderland");
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
-        let chain: ChainId = "chain".parse().unwrap();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let prog = minimal_ivm_program_with_max_cycles(1, 0);
-        let tx = TransactionBuilder::new(
-            chain,
-            authority_id.clone(),
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-        .sign(kp.private_key());
-
-        let mut ivm_cache = IvmCache::new();
-        let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
-        match result {
-            Err(TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
-                iroha_data_model::executor::IvmAdmissionError::MissingMaxCycles,
-            ))) => {}
-            other => panic!("Expected MissingMaxCycles error, got {other:?}"),
+    fn validate_ivm_max_cycles_rejection_matrix() {
+        for (label, max_cycles, missing) in [
+            ("validate_ivm_max_cycles_structured_error", 9_999_999, false),
+            ("validate_ivm_missing_max_cycles_rejected", 0, true),
+        ] {
+            let result =
+                validate_test_ivm_program(minimal_ivm_program_with_max_cycles(1, max_cycles), None);
+            let matches_expected = if missing {
+                matches!(
+                    &result,
+                    Err(TransactionRejectionReason::Validation(
+                        ValidationFail::IvmAdmission(
+                            iroha_data_model::executor::IvmAdmissionError::MissingMaxCycles
+                        )
+                    ))
+                )
+            } else {
+                matches!(
+                    &result,
+                    Err(TransactionRejectionReason::Validation(
+                        ValidationFail::IvmAdmission(
+                            iroha_data_model::executor::IvmAdmissionError::MaxCyclesExceedsUpperBound(
+                                ..
+                            )
+                        )
+                    ))
+                )
+            };
+            assert!(matches_expected, "{label}: unexpected result {result:?}");
         }
     }
 
     #[test]
     fn validate_ivm_max_cycles_exceeds_fuel_rejected() {
-        use iroha_data_model::transaction::{Executable, TransactionBuilder};
         use nonzero_ext::nonzero;
 
         let (world, authority_id, kp) = world_with_authority("wonderland");
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
         let chain: ChainId = "chain".parse().unwrap();
-        let mut state = State::new_with_chain(world, kura, query_handle, chain.clone());
+        let mut state = test_state(world, &chain);
 
         // Raise pipeline upper bound above fuel limit so the fuel check triggers first.
         let mut pipeline = state.pipeline.clone();
@@ -9901,13 +9146,7 @@ pub mod tests {
         let mut block = state.block(header);
 
         let prog = minimal_ivm_program_with_max_cycles(1, fuel_limit + 1);
-        let tx = TransactionBuilder::new(
-            chain,
-            authority_id.clone(),
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-        .sign(kp.private_key());
+        let tx = sign_test_ivm(&chain, &authority_id, &kp, prog);
 
         let mut ivm_cache = IvmCache::new();
         let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
@@ -9924,257 +9163,138 @@ pub mod tests {
     }
 
     #[test]
-    fn validate_ivm_instruction_limit_enforced() {
-        use iroha_data_model::transaction::{Executable, TransactionBuilder};
-        use nonzero_ext::nonzero;
-
-        let (world, authority_id, kp) = world_with_authority("wonderland");
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
-        let chain: ChainId = "chain".parse().unwrap();
-        let mut state = State::new_with_chain(world, kura, query_handle, chain.clone());
-
-        let mut pipeline = state.pipeline.clone();
-        pipeline.ivm_max_decoded_instructions = 2;
-        pipeline.ivm_max_decoded_bytes =
+    fn validate_ivm_decoded_limits_enforced() {
+        let default_byte_limit =
             iroha_config::parameters::defaults::pipeline::IVM_MAX_DECODED_BYTES;
-        state.set_pipeline(pipeline);
+        for (label, instruction_limit, byte_limit, check_instruction_limit) in [
+            (
+                "validate_ivm_instruction_limit_enforced",
+                2,
+                default_byte_limit,
+                true,
+            ),
+            ("validate_ivm_decoded_byte_limit_enforced", 0, 8, false),
+        ] {
+            let chain = ChainId::from("chain");
+            let (mut state, authority, key_pair) = manifest_validation_state(&chain);
+            let mut pipeline = state.pipeline.clone();
+            pipeline.ivm_max_decoded_instructions = instruction_limit;
+            pipeline.ivm_max_decoded_bytes = byte_limit;
+            state.set_pipeline(pipeline);
 
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let prog = minimal_ivm_program_with_instruction_count(1, 1_000, 4);
-        let tx = TransactionBuilder::new(
-            chain,
-            authority_id.clone(),
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-        .sign(kp.private_key());
-
-        let mut ivm_cache = IvmCache::new();
-        let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
-        match result {
-            Err(TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
-                iroha_data_model::executor::IvmAdmissionError::DecodedInstructionCountExceeded(
-                    info,
-                ),
-            ))) => {
-                assert_eq!(info.limit, 2);
-                assert_eq!(info.decoded_instructions, 4);
+            let result = validate_ivm_transaction(
+                &state,
+                &chain,
+                &authority,
+                &key_pair,
+                1,
+                minimal_ivm_program_with_instruction_count(1, 1_000, 4),
+                None,
+            );
+            if check_instruction_limit {
+                match result {
+                    Err(TransactionRejectionReason::Validation(
+                        ValidationFail::IvmAdmission(
+                            iroha_data_model::executor::IvmAdmissionError::DecodedInstructionCountExceeded(info),
+                        ),
+                    )) => {
+                        assert_eq!(info.limit, 2, "{label}");
+                        assert_eq!(info.decoded_instructions, 4, "{label}");
+                    }
+                    other => panic!(
+                        "{label}: expected DecodedInstructionCountExceeded error, got {other:?}"
+                    ),
+                }
+            } else {
+                match result {
+                    Err(TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
+                        iroha_data_model::executor::IvmAdmissionError::DecodedCodeSizeExceeded(
+                            info,
+                        ),
+                    ))) => {
+                        assert_eq!(info.limit, 8, "{label}");
+                        assert_eq!(info.decoded_bytes, 16, "{label}");
+                    }
+                    other => {
+                        panic!("{label}: expected DecodedCodeSizeExceeded error, got {other:?}")
+                    }
+                }
             }
-            other => panic!("Expected DecodedInstructionCountExceeded error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn validate_ivm_decoded_byte_limit_enforced() {
-        use iroha_data_model::transaction::{Executable, TransactionBuilder};
-        use nonzero_ext::nonzero;
-
-        let (world, authority_id, kp) = world_with_authority("wonderland");
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
-        let chain: ChainId = "chain".parse().unwrap();
-        let mut state = State::new_with_chain(world, kura, query_handle, chain.clone());
-
-        let mut pipeline = state.pipeline.clone();
-        pipeline.ivm_max_decoded_instructions = 0;
-        pipeline.ivm_max_decoded_bytes = 8; // allow only two 4-byte instructions
-        state.set_pipeline(pipeline);
-
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let prog = minimal_ivm_program_with_instruction_count(1, 1_000, 4);
-        let tx = TransactionBuilder::new(
-            chain,
-            authority_id.clone(),
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-        .sign(kp.private_key());
-
-        let mut ivm_cache = IvmCache::new();
-        let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
-        match result {
-            Err(TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
-                iroha_data_model::executor::IvmAdmissionError::DecodedCodeSizeExceeded(info),
-            ))) => {
-                assert_eq!(info.limit, 8);
-                assert_eq!(info.decoded_bytes, 16);
-            }
-            other => panic!("Expected DecodedCodeSizeExceeded error, got {other:?}"),
         }
     }
 
     #[test]
     fn validate_ivm_manifest_lookup_in_state() {
-        use iroha_data_model::smart_contract::manifest::ContractManifest;
-        use nonzero_ext::nonzero;
-
-        let (world, authority_id, kp) = world_with_authority("wonderland");
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
-        let chain: ChainId = "chain".parse().unwrap();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-
-        // Seed block 1: insert a manifest into WSV directly via state tx
-        let header1 =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block1 = state.block(header1);
-        let mut tx1 = block1.transaction();
-        // Build a minimal program to compute its code_hash/abi_hash
-        let prog = minimal_ivm_contract_program();
-        let code_hash = ivm::contract_code_hash(&prog);
+        let chain = ChainId::from("chain");
+        let (state, authority, key_pair) = manifest_validation_state(&chain);
+        let program = minimal_ivm_contract_program();
+        let code_hash = ivm::contract_code_hash(&program);
         let abi_hash = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
-        let manifest = ContractManifest {
-            seiyaku_name: None,
-            code_hash: Some(code_hash),
-            abi_hash: Some(iroha_crypto::Hash::prehashed(abi_hash)),
-            compiler_fingerprint: None,
-            features_bitmap: None,
-            access_set_hints: None,
-            entrypoints: None,
-            states: None,
-            kotoba: None,
-            error_codes: None,
-            provenance: None,
-        }
-        .signed(&kp);
-        tx1.world
-            .contract_manifests
-            .insert(code_hash, manifest.clone());
-        tx1.apply();
-        let _ = block1.commit();
+        seed_contract_manifest(&state, code_hash, abi_hash, &key_pair);
 
-        // Block 2: submit the IVM program; validation should find the manifest in WSV and accept
-        let header2 =
-            iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block2 = state.block(header2);
+        let mut block2 = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
         let mut state_tx = block2.transaction();
-        let mut ivm_cache = IvmCache::new();
         let result = StateBlock::validate_ivm(
-            authority_id,
+            authority,
             &mut state_tx,
-            IvmBytecode::from_compiled(prog),
+            IvmBytecode::from_compiled(program),
             None,
             None,
-            &mut ivm_cache,
+            &mut IvmCache::new(),
         );
         assert!(result.is_ok(), "lookup manifest should allow validation");
     }
 
     #[test]
-    fn validate_ivm_unknown_syscall_rejected_at_admission() {
-        use iroha_data_model::transaction::{Executable, TransactionBuilder};
-        use nonzero_ext::nonzero;
-
-        let (world, authority_id, kp) = world_with_authority("wonderland");
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
-        let chain: ChainId = "chain".parse().unwrap();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let syscall = (0u8..=u8::MAX)
+    fn validate_ivm_unknown_syscall_rejection_matrix() {
+        let short_syscall = (0u8..=u8::MAX)
             .find(|number| {
                 !ivm::syscalls::is_syscall_allowed(ivm::SyscallPolicy::AbiV1, u32::from(*number))
             })
             .expect("ABI v1 should leave at least one u8 syscall number unmapped");
-
-        // Program issues an unmapped SCALL then HALT; admission should reject before the VM runs.
-        let prog = minimal_ivm_program_with_syscall(1, syscall);
-        let tx = TransactionBuilder::new(
-            chain,
-            authority_id.clone(),
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-        .sign(kp.private_key());
-
-        let mut ivm_cache = IvmCache::new();
-        let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
-        match result {
-            Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg))) => {
-                let expected = format!("unknown syscall number 0x{syscall:02x}");
-                assert!(
-                    msg.contains(&expected) && msg.contains("abi_version 1"),
-                    "expected UnknownSyscall rejection to surface via NotPermitted, got {msg}"
-                );
+        let extended_syscall = 0x02_0000;
+        for (label, syscall, program) in [
+            (
+                "validate_ivm_unknown_syscall_rejected_at_admission",
+                u32::from(short_syscall),
+                minimal_ivm_program_with_syscall(1, short_syscall),
+            ),
+            (
+                "validate_ivm_unknown_scallx_rejected_at_admission",
+                extended_syscall,
+                minimal_ivm_program_with_syscallx(1, extended_syscall),
+            ),
+        ] {
+            assert!(!ivm::syscalls::is_syscall_allowed(
+                ivm::SyscallPolicy::AbiV1,
+                syscall
+            ));
+            let result = validate_test_ivm_program(program, None);
+            match result {
+                Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg))) => {
+                    let expected = format!("unknown syscall number 0x{syscall:02x}");
+                    assert!(
+                        msg.contains(&expected) && msg.contains("abi_version 1"),
+                        "{label}: expected UnknownSyscall rejection, got {msg}"
+                    );
+                }
+                other => panic!("{label}: expected UnknownSyscall rejection, got {other:?}"),
             }
-            other => panic!("Expected UnknownSyscall rejection, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn validate_ivm_unknown_scallx_rejected_at_admission() {
-        use iroha_data_model::transaction::{Executable, TransactionBuilder};
-        use nonzero_ext::nonzero;
-
-        let (world, authority_id, kp) = world_with_authority("wonderland");
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
-        let chain: ChainId = "chain".parse().unwrap();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let syscall = 0x02_0000;
-        assert!(!ivm::syscalls::is_syscall_allowed(
-            ivm::SyscallPolicy::AbiV1,
-            syscall
-        ));
-
-        let prog = minimal_ivm_program_with_syscallx(1, syscall);
-        let tx = TransactionBuilder::new(
-            chain,
-            authority_id.clone(),
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-        .sign(kp.private_key());
-
-        let mut ivm_cache = IvmCache::new();
-        let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
-        match result {
-            Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg))) => {
-                let expected = format!("unknown syscall number 0x{syscall:02x}");
-                assert!(
-                    msg.contains(&expected) && msg.contains("abi_version 1"),
-                    "expected UnknownSyscall rejection to surface via NotPermitted, got {msg}"
-                );
-            }
-            other => panic!("Expected UnknownSyscall rejection, got {other:?}"),
         }
     }
 
     #[test]
     fn invalid_signature_is_rejected() {
-        use std::time::Duration;
-
         use iroha_data_model::prelude::*;
 
         let chain_id = ChainId::from("chain");
         let (authority_id, keypair) = gen_account_in("wonderland");
         let instruction = SetKeyValue::account(authority_id.clone(), "k".parse().unwrap(), "v");
-        let tx = TransactionBuilder::new(
+        let tx = instruction_transaction_builder(
             chain_id.clone(),
             authority_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            instruction.into(),
         )
-        .with_instructions([instruction])
         .sign(keypair.private_key());
         let mut invalid_tx = tx.clone();
         let mut signature_payload = invalid_tx.signature().payload().payload().to_vec();
@@ -10190,23 +9310,12 @@ pub mod tests {
             iroha_crypto::SignatureOf::from_signature(forged_signature),
         ));
         assert_ne!(invalid_tx.signature(), tx.signature());
-        let default_limits = TransactionParameters::default();
-        let limits = TransactionParameters::with_max_signatures(
+        let limits = limits_with_default_payload_caps(
             NonZeroU64::new(1).unwrap(),
             NonZeroU64::new(10).unwrap(),
             NonZeroU64::new(1024).unwrap(),
-            default_limits.max_tx_bytes(),
-            default_limits.max_decompressed_bytes(),
-            default_limits.max_metadata_depth(),
         );
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        match AcceptedTransaction::validate(
-            &invalid_tx,
-            &chain_id,
-            Duration::from_secs(0),
-            limits,
-            &crypto_cfg,
-        ) {
+        match validate_admission(&invalid_tx, &chain_id, limits) {
             Err(AcceptTransactionFail::SignatureVerification(fail)) => {
                 assert_eq!(fail.signature, invalid_tx.signature().clone());
             }
@@ -10216,44 +9325,22 @@ pub mod tests {
 
     #[test]
     fn ivm_bytecode_oversize_is_rejected_at_admission() {
-        use std::time::Duration;
-
-        use iroha_data_model::transaction::{Executable, TransactionBuilder};
-
         // Build a valid signed transaction with an oversized IVM bytecode blob
-        let chain: ChainId = "chain".parse().unwrap();
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (chain, authority_id, kp) = tx_fixture("chain");
 
         // Limit bytecode size to 1024 bytes for this test
-        let default_limits = TransactionParameters::default();
-        let limits = TransactionParameters::with_max_signatures(
+        let limits = limits_with_default_payload_caps(
             NonZeroU64::new(1).unwrap(),
             NonZeroU64::new(10).unwrap(),
             NonZeroU64::new(1024).unwrap(),
-            default_limits.max_tx_bytes(),
-            default_limits.max_decompressed_bytes(),
-            default_limits.max_metadata_depth(),
         );
 
         // Create a blob twice the allowed size (2 KiB) — content need not be a valid IVM header
         let oversize_blob = vec![0u8; 2048];
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority_id.clone(),
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(oversize_blob)))
-        .sign(kp.private_key());
+        let tx = sign_test_ivm(&chain, &authority_id, &kp, oversize_blob);
 
         // Admission must reject with a TransactionLimit error
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        match AcceptedTransaction::validate(
-            &tx,
-            &chain,
-            Duration::from_secs(0),
-            limits,
-            &crypto_cfg,
-        ) {
+        match validate_admission(&tx, &chain, limits) {
             Err(AcceptTransactionFail::TransactionLimit(_)) => {}
             other => {
                 panic!("Expected TransactionLimit error for oversize IVM bytecode, got {other:?}")
@@ -10263,106 +9350,58 @@ pub mod tests {
 
     #[test]
     fn ivm_bytecode_at_limit_is_accepted_at_admission() {
-        use std::time::Duration;
-
-        use iroha_data_model::transaction::{Executable, TransactionBuilder};
-
-        let chain: ChainId = "chain".parse().unwrap();
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (chain, authority_id, kp) = tx_fixture("chain");
 
         // Use an exact bytecode-size limit that can be represented by the 17-byte
         // IVM metadata header plus a valid literal-prefix alignment.
         const BYTECODE_LIMIT: u64 = 1021;
-        let default_limits = TransactionParameters::default();
-        let limits = TransactionParameters::with_max_signatures(
+        let limits = limits_with_default_payload_caps(
             NonZeroU64::new(1).unwrap(),
             NonZeroU64::new(10).unwrap(),
             NonZeroU64::new(BYTECODE_LIMIT).unwrap(),
-            default_limits.max_tx_bytes(),
-            default_limits.max_decompressed_bytes(),
-            default_limits.max_metadata_depth(),
         );
 
         // Create a blob exactly at the allowed bytecode size.
         let at_limit_blob = minimal_ivm_program_with_literal_padding(1, BYTECODE_LIMIT as usize);
         assert_eq!(at_limit_blob.len(), BYTECODE_LIMIT as usize);
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority_id.clone(),
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(at_limit_blob)))
-        .sign(kp.private_key());
+        let tx = sign_test_ivm(&chain, &authority_id, &kp, at_limit_blob);
 
         // Admission should accept this transaction
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        match AcceptedTransaction::validate(
-            &tx,
-            &chain,
-            Duration::from_secs(0),
-            limits,
-            &crypto_cfg,
-        ) {
+        match validate_admission(&tx, &chain, limits) {
             Ok(()) => {}
             other => panic!("Expected Ok for at-limit IVM bytecode, got {other:?}"),
         }
     }
 
-    #[test]
-    fn ivm_missing_gas_bound_rejected_at_admission() {
-        use std::time::Duration;
-
-        use iroha_data_model::transaction::{Executable, TransactionBuilder};
-
-        let chain: ChainId = "chain".parse().unwrap();
-        let (authority_id, kp) = gen_account_in("wonderland");
-        let prog = minimal_ivm_program_with_max_cycles(1, 1_000);
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-        .sign(kp.private_key());
-
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        let limits = TransactionParameters::default();
-        let err =
-            AcceptedTransaction::validate(&tx, &chain, Duration::from_secs(0), limits, &crypto_cfg)
-                .expect_err("missing gas limit in fee payment intent should be rejected");
-
-        match err {
-            AcceptTransactionFail::TransactionLimit(limit) => {
-                assert!(
-                    limit
-                        .reason
-                        .contains("missing gas limit in fee payment intent"),
-                    "unexpected reason: {}",
-                    limit.reason
-                );
-            }
-            other => panic!("Expected TransactionLimit failure, got {other:?}"),
-        }
+    fn assert_missing_gas_bound_rejected(label: &str, executable: Executable) {
+        let chain = ChainId::from("chain");
+        let (authority_id, key_pair) = gen_account_in("wonderland");
+        let tx = tx_builder(chain.clone(), authority_id)
+            .with_executable(executable)
+            .sign(key_pair.private_key());
+        let error = validate_admission(&tx, &chain, TransactionParameters::default())
+            .expect_err("missing gas limit in fee payment intent should be rejected");
+        assert!(
+            matches!(
+                error,
+                AcceptTransactionFail::TransactionLimit(ref limit)
+                    if limit.reason.contains("missing gas limit in fee payment intent")
+            ),
+            "{label}: expected missing gas-limit rejection, got {error:?}",
+        );
     }
 
     #[test]
     fn legacy_gas_limit_metadata_is_rejected_before_admission() {
-        use iroha_data_model::transaction::{Executable, TransactionBuilder};
-
-        let chain: ChainId = "chain".parse().unwrap();
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (chain, authority_id, kp) = tx_fixture("chain");
         let prog = minimal_ivm_program_with_max_cycles(1, 1_000);
         let mut metadata = Metadata::default();
         metadata.insert("gas_limit".parse().unwrap(), Json::new(0_u64));
-        let error = TransactionBuilder::new(
-            chain,
-            authority_id,
-            FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_metadata(metadata)
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-        .try_sign(kp.private_key())
-        .expect_err("retired gas-limit metadata must fail before admission");
+        let error = tx_builder(chain, authority_id)
+            .with_metadata(metadata)
+            .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
+            .try_sign(kp.private_key())
+            .expect_err("retired gas-limit metadata must fail before admission");
 
         assert!(
             error
@@ -10373,157 +9412,68 @@ pub mod tests {
     }
 
     #[test]
-    fn ivm_proved_missing_gas_bound_rejected_at_admission() {
-        use std::time::Duration;
-
-        use iroha_data_model::transaction::{Executable, IvmProved, TransactionBuilder};
-
-        let chain: ChainId = "chain".parse().unwrap();
-        let (authority_id, kp) = gen_account_in("wonderland");
-        let prog = minimal_ivm_program_with_max_cycles(1, 1_000);
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_executable(Executable::IvmProved(IvmProved {
-            bytecode: IvmBytecode::from_compiled(prog),
-            overlay: Vec::<InstructionBox>::new().into(),
-            events_commitment: Hash::new(b"events"),
-            gas_policy_commitment: Hash::new(b"gas"),
-        }))
-        .sign(kp.private_key());
-
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        let limits = TransactionParameters::default();
-        let err =
-            AcceptedTransaction::validate(&tx, &chain, Duration::from_secs(0), limits, &crypto_cfg)
-                .expect_err("missing gas limit in fee payment intent should be rejected");
-
-        match err {
-            AcceptTransactionFail::TransactionLimit(limit) => {
-                assert!(
-                    limit
-                        .reason
-                        .contains("missing gas limit in fee payment intent"),
-                    "unexpected reason: {}",
-                    limit.reason
-                );
-            }
-            other => panic!("Expected TransactionLimit failure, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn contract_call_missing_gas_bound_rejected_at_admission() {
-        use std::time::Duration;
-
-        use iroha_data_model::transaction::{
-            Executable, TransactionBuilder, executable::ContractInvocation,
-        };
-
-        let chain: ChainId = "chain".parse().unwrap();
-        let (authority_id, kp) = gen_account_in("wonderland");
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_executable(Executable::ContractCall(ContractInvocation {
-            contract_address: "tairac1qyqqqqqqqqqqqqputuv64zhf0a0a4hhlqdj2lhnwuzq4xjqddcyq8"
+    fn executable_kinds_require_a_gas_bound_at_admission() {
+        let contract_address: ContractAddress =
+            "tairac1qyqqqqqqqqqqqqputuv64zhf0a0a4hhlqdj2lhnwuzq4xjqddcyq8"
                 .parse()
-                .expect("contract address"),
-            expected_code_hash: Hash::new(b"admission-contract-code"),
-            entrypoint: "call".to_owned(),
-            arguments: None,
-        }))
-        .sign(kp.private_key());
-
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        let limits = TransactionParameters::default();
-        let err =
-            AcceptedTransaction::validate(&tx, &chain, Duration::from_secs(0), limits, &crypto_cfg)
-                .expect_err("missing gas limit in fee payment intent should be rejected");
-
-        match err {
-            AcceptTransactionFail::TransactionLimit(limit) => {
-                assert!(
-                    limit
-                        .reason
-                        .contains("missing gas limit in fee payment intent"),
-                    "unexpected reason: {}",
-                    limit.reason
-                );
-            }
-            other => panic!("Expected TransactionLimit failure, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn mixed_batch_missing_gas_bound_rejected_at_admission() {
-        let chain: ChainId = "chain".parse().unwrap();
-        let (authority_id, kp) = gen_account_in("wonderland");
-        let call = ContractInvocation {
-            contract_address: "tairac1qyqqqqqqqqqqqqputuv64zhf0a0a4hhlqdj2lhnwuzq4xjqddcyq8"
-                .parse()
-                .expect("contract address"),
-            expected_code_hash: Hash::new(b"batch-admission-contract-code"),
+                .expect("contract address");
+        let contract_call = |code_hash: &[u8]| ContractInvocation {
+            contract_address: contract_address.clone(),
+            expected_code_hash: Hash::new(code_hash),
             entrypoint: "call".to_owned(),
             arguments: None,
         };
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority_id,
-            FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_executable(Executable::Batch(
-            vec![
-                ExecutableBatchItem::Instruction(InstructionBox::from(Log::new(
-                    Level::INFO,
-                    "before call".to_owned(),
-                ))),
-                ExecutableBatchItem::ContractCall(call),
-            ]
-            .into(),
-        ))
-        .sign(kp.private_key());
-
-        let err = AcceptedTransaction::validate(
-            &tx,
-            &chain,
-            Duration::ZERO,
-            TransactionParameters::default(),
-            &iroha_config::parameters::actual::Crypto::default(),
-        )
-        .expect_err("mixed batch without a signed gas limit must be rejected");
-
-        assert!(matches!(
-            err,
-            AcceptTransactionFail::TransactionLimit(ref limit)
-                if limit.reason.contains("missing gas limit in fee payment intent")
-        ));
+        for (label, executable) in [
+            (
+                "ivm_missing_gas_bound_rejected_at_admission",
+                Executable::Ivm(IvmBytecode::from_compiled(
+                    minimal_ivm_program_with_max_cycles(1, 1_000),
+                )),
+            ),
+            (
+                "ivm_proved_missing_gas_bound_rejected_at_admission",
+                Executable::IvmProved(iroha_data_model::transaction::IvmProved {
+                    bytecode: IvmBytecode::from_compiled(minimal_ivm_program_with_max_cycles(
+                        1, 1_000,
+                    )),
+                    overlay: Vec::<InstructionBox>::new().into(),
+                    events_commitment: Hash::new(b"events"),
+                    gas_policy_commitment: Hash::new(b"gas"),
+                }),
+            ),
+            (
+                "contract_call_missing_gas_bound_rejected_at_admission",
+                Executable::ContractCall(contract_call(b"admission-contract-code")),
+            ),
+            (
+                "mixed_batch_missing_gas_bound_rejected_at_admission",
+                Executable::Batch(
+                    vec![
+                        ExecutableBatchItem::Instruction(InstructionBox::from(Log::new(
+                            Level::INFO,
+                            "before call".to_owned(),
+                        ))),
+                        ExecutableBatchItem::ContractCall(contract_call(
+                            b"batch-admission-contract-code",
+                        )),
+                    ]
+                    .into(),
+                ),
+            ),
+        ] {
+            assert_missing_gas_bound_rejected(label, executable);
+        }
     }
 
     #[test]
     fn empty_executable_batch_rejected_at_admission() {
-        let chain: ChainId = "chain".parse().unwrap();
-        let (authority_id, kp) = gen_account_in("wonderland");
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority_id,
-            FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_executable(Executable::Batch(ConstVec::new_empty()))
-        .sign(kp.private_key());
+        let (chain, authority_id, kp) = tx_fixture("chain");
+        let tx = tx_builder(chain.clone(), authority_id)
+            .with_executable(Executable::Batch(ConstVec::new_empty()))
+            .sign(kp.private_key());
 
-        let err = AcceptedTransaction::validate(
-            &tx,
-            &chain,
-            Duration::ZERO,
-            TransactionParameters::default(),
-            &iroha_config::parameters::actual::Crypto::default(),
-        )
-        .expect_err("empty executable batch must be rejected");
+        let err = validate_admission(&tx, &chain, TransactionParameters::default())
+            .expect_err("empty executable batch must be rejected");
 
         assert!(matches!(
             err,
@@ -10534,10 +9484,7 @@ pub mod tests {
 
     #[test]
     fn transaction_size_limit_enforced() {
-        use std::time::Duration;
-
-        let chain: ChainId = "chain".parse().unwrap();
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (chain, authority_id, kp) = tx_fixture("chain");
 
         let mut metadata = Metadata::default();
         metadata.insert(
@@ -10545,14 +9492,9 @@ pub mod tests {
             Json::new("x".repeat(1024)),
         );
 
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "sized".to_string())])
-        .with_metadata(metadata)
-        .sign(kp.private_key());
+        let tx = log_transaction_builder(chain.clone(), authority_id.clone(), "sized".to_string())
+            .with_metadata(metadata)
+            .sign(kp.private_key());
 
         let limits = TransactionParameters::with_max_signatures(
             NonZeroU64::new(1).unwrap(),
@@ -10562,11 +9504,8 @@ pub mod tests {
             NonZeroU64::new(4096).unwrap(),
             NonZeroU16::new(8).unwrap(),
         );
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-
-        let err =
-            AcceptedTransaction::validate(&tx, &chain, Duration::from_secs(0), limits, &crypto_cfg)
-                .expect_err("transaction exceeding max_tx_bytes must be rejected");
+        let err = validate_admission(&tx, &chain, limits)
+            .expect_err("transaction exceeding max_tx_bytes must be rejected");
 
         match err {
             AcceptTransactionFail::TransactionLimit(limit) => {
@@ -10581,10 +9520,7 @@ pub mod tests {
 
     #[test]
     fn attachments_decompressed_limit_enforced() {
-        use std::time::Duration;
-
-        let chain: ChainId = "chain".parse().unwrap();
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (chain, authority_id, kp) = tx_fixture("chain");
 
         let proof = ProofBox::new("halo2/ipa".into(), vec![0u8; 192]);
         let vk_id = VerifyingKeyId::new("halo2/ipa", "vk_limit");
@@ -10592,14 +9528,9 @@ pub mod tests {
         let attachments = ProofAttachmentList::try_from(vec![attachment])
             .expect("one attachment is a valid bounded proof list");
 
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "proof".to_string())])
-        .with_attachments(attachments)
-        .sign(kp.private_key());
+        let tx = log_transaction_builder(chain.clone(), authority_id.clone(), "proof".to_string())
+            .with_attachments(attachments)
+            .sign(kp.private_key());
 
         let limits = TransactionParameters::with_max_signatures(
             NonZeroU64::new(1).unwrap(),
@@ -10609,11 +9540,8 @@ pub mod tests {
             NonZeroU64::new(128).unwrap(),
             NonZeroU16::new(8).unwrap(),
         );
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-
-        let err =
-            AcceptedTransaction::validate(&tx, &chain, Duration::from_secs(0), limits, &crypto_cfg)
-                .expect_err("attachments exceeding max_decompressed_bytes must be rejected");
+        let err = validate_admission(&tx, &chain, limits)
+            .expect_err("attachments exceeding max_decompressed_bytes must be rejected");
 
         match err {
             AcceptTransactionFail::TransactionLimit(limit) => {
@@ -10628,11 +9556,7 @@ pub mod tests {
 
     #[test]
     fn malformed_proof_attachments_rejected_at_transaction_admission() {
-        use std::time::Duration;
-
-        let chain: ChainId = "chain".parse().unwrap();
-        let (authority_id, kp) = gen_account_in("wonderland");
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
+        let (chain, authority_id, kp) = tx_fixture("chain");
         let limits = TransactionParameters::default();
 
         let mut zero_vk_commitment = ProofAttachment::new_ref(
@@ -10716,23 +9640,16 @@ pub mod tests {
         ];
 
         for (label, attachments, expected_reason) in cases {
-            let tx = TransactionBuilder::new(
+            let tx = log_transaction_builder(
                 chain.clone(),
                 authority_id.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+                format!("proof-{label}"),
             )
-            .with_instructions([Log::new(Level::INFO, format!("proof-{label}"))])
             .with_attachments(attachments)
             .sign(kp.private_key());
 
-            let err = AcceptedTransaction::validate(
-                &tx,
-                &chain,
-                Duration::from_secs(0),
-                limits,
-                &crypto_cfg,
-            )
-            .expect_err("malformed proof attachment must be rejected at admission");
+            let err = validate_admission(&tx, &chain, limits)
+                .expect_err("malformed proof attachment must be rejected at admission");
 
             match err {
                 AcceptTransactionFail::TransactionLimit(limit) => {
@@ -10748,92 +9665,43 @@ pub mod tests {
     }
 
     #[test]
-    fn accept_transaction_requires_expires_at_height_when_configured() {
-        use std::time::Duration;
-
-        use iroha_data_model::isi::Log;
-        use iroha_logger::Level;
-
-        let chain: ChainId = "ttl-config-chain".parse().unwrap();
-        let (authority_id, kp) = gen_account_in("wonderland");
-
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "ttl".into())])
-        .sign(kp.private_key());
-
-        let default_limits = TransactionParameters::default();
-        let limits = TransactionParameters::with_max_signatures(
-            default_limits.max_signatures(),
-            default_limits.max_instructions(),
-            default_limits.ivm_bytecode_size(),
-            default_limits.max_tx_bytes(),
-            default_limits.max_decompressed_bytes(),
-            default_limits.max_metadata_depth(),
-        )
-        .with_ingress_enforcement(true, false);
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-
-        let err =
-            AcceptedTransaction::accept(tx, &chain, Duration::from_secs(0), limits, &crypto_cfg)
-                .expect_err("transactions must provide expires_at_height when required");
-
-        match err {
-            AcceptTransactionFail::TransactionLimit(limit) => {
-                assert!(
-                    limit.reason.contains("expires_at_height"),
-                    "expected expires_at_height failure, got {limit:?}"
-                );
-            }
-            other => panic!("expected TransactionLimit failure, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn accept_transaction_requires_tx_sequence_when_configured() {
-        use std::time::Duration;
-
-        use iroha_data_model::isi::Log;
-        use iroha_logger::Level;
-
-        let chain: ChainId = "sequence-config-chain".parse().unwrap();
-        let (authority_id, kp) = gen_account_in("wonderland");
-
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "seq".into())])
-        .sign(kp.private_key());
-
-        let default_limits = TransactionParameters::default();
-        let limits = TransactionParameters::with_max_signatures(
-            default_limits.max_signatures(),
-            default_limits.max_instructions(),
-            default_limits.ivm_bytecode_size(),
-            default_limits.max_tx_bytes(),
-            default_limits.max_decompressed_bytes(),
-            default_limits.max_metadata_depth(),
-        )
-        .with_ingress_enforcement(false, true);
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-
-        let err =
-            AcceptedTransaction::accept(tx, &chain, Duration::from_secs(0), limits, &crypto_cfg)
-                .expect_err("transactions must provide tx_sequence when required");
-
-        match err {
-            AcceptTransactionFail::TransactionLimit(limit) => {
-                assert!(
-                    limit.reason.contains("tx_sequence"),
-                    "expected tx_sequence failure, got {limit:?}"
-                );
-            }
-            other => panic!("expected TransactionLimit failure, got {other:?}"),
+    fn ingress_required_field_rejection_matrix() {
+        for (label, chain, require_expiry, require_sequence, expected_reason) in [
+            (
+                "accept_transaction_requires_expires_at_height_when_configured",
+                "ttl-config-chain",
+                true,
+                false,
+                "expires_at_height",
+            ),
+            (
+                "accept_transaction_requires_tx_sequence_when_configured",
+                "sequence-config-chain",
+                false,
+                true,
+                "tx_sequence",
+            ),
+        ] {
+            let chain = ChainId::from(chain);
+            let (authority_id, key_pair) = gen_account_in("wonderland");
+            let tx = signed_log_transaction(
+                chain.clone(),
+                authority_id,
+                key_pair.private_key(),
+                label.into(),
+            );
+            let limits = TransactionParameters::default()
+                .with_ingress_enforcement(require_expiry, require_sequence);
+            let error =
+                accept_admission(tx, &chain, limits).expect_err("required ingress field is absent");
+            assert!(
+                matches!(
+                    error,
+                    AcceptTransactionFail::TransactionLimit(ref limit)
+                        if limit.reason.contains(expected_reason)
+                ),
+                "{label}: expected {expected_reason} rejection, got {error:?}",
+            );
         }
     }
 
@@ -10841,17 +9709,10 @@ pub mod tests {
     fn signature_verification_result_reports_invalid_signature() {
         use std::time::Duration;
 
-        let chain: ChainId = "sig-check".parse().unwrap();
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (chain, authority_id, kp) = tx_fixture("sig-check");
         let (other_id, _other_kp) = gen_account_in("underland");
 
-        let tx = TransactionBuilder::new(
-            chain,
-            authority_id,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "sig".into())])
-        .sign(kp.private_key());
+        let tx = signed_log_transaction(chain, authority_id, kp.private_key(), "sig".into());
         let tampered = tx.with_authority(other_id);
 
         let err =
@@ -10878,157 +9739,71 @@ pub mod tests {
     }
 
     #[test]
-    fn retired_heartbeat_string_marker_is_rejected() {
-        use std::time::Duration;
-
-        let chain: ChainId = "heartbeat-marker-true".parse().unwrap();
-        let signer = checked_random_tx_keypair_with_algorithm(Algorithm::Ed25519);
-        let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
-        let authority = AccountId::new(signer.public_key().clone());
-        let mut metadata = Metadata::default();
-        metadata.insert(HEARTBEAT_METADATA_NAME.clone(), Json::new("true"));
-
-        let tx = TransactionBuilder::new_with_time_source(
-            chain.clone(),
-            authority,
-            &time_source,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_metadata(metadata)
-        .sign(signer.private_key());
-        let tx_params = TransactionParameters::default();
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-
-        let error = AcceptedTransaction::accept_with_time_source(
-            tx,
-            &chain,
-            Duration::ZERO,
-            tx_params,
-            &crypto_cfg,
-            &time_source,
-        )
-        .expect_err("retired string heartbeat marker must be rejected");
-        assert!(matches!(
-            error,
-            AcceptTransactionFail::TransactionLimit(limit)
-                if limit.reason.contains("sumeragi_heartbeat")
-                    && limit.reason.contains("retired")
-        ));
-    }
-
-    #[test]
-    fn retired_heartbeat_false_marker_is_rejected() {
-        use std::time::Duration;
-
-        let chain: ChainId = "heartbeat-marker-false".parse().unwrap();
-        let signer = checked_random_tx_keypair_with_algorithm(Algorithm::Ed25519);
-        let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
-        let authority = AccountId::new(signer.public_key().clone());
-        let mut metadata = Metadata::default();
-        metadata.insert(HEARTBEAT_METADATA_NAME.clone(), Json::new(false));
-
-        let tx = TransactionBuilder::new_with_time_source(
-            chain.clone(),
-            authority,
-            &time_source,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_metadata(metadata)
-        .sign(signer.private_key());
-        let tx_params = TransactionParameters::default();
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-
-        let err = AcceptedTransaction::accept_with_time_source(
-            tx,
-            &chain,
-            Duration::ZERO,
-            tx_params,
-            &crypto_cfg,
-            &time_source,
-        )
-        .expect_err("false heartbeat marker should be rejected");
-
-        match err {
-            AcceptTransactionFail::TransactionLimit(limit) => {
-                assert!(
-                    limit.reason.contains("sumeragi_heartbeat"),
-                    "expected heartbeat marker rejection, got {limit:?}"
-                );
-            }
-            other => panic!("expected TransactionLimit failure, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn retired_heartbeat_arbitrary_marker_is_rejected() {
-        use std::time::Duration;
-
-        let chain: ChainId = "heartbeat-marker-invalid".parse().unwrap();
-        let signer = checked_random_tx_keypair_with_algorithm(Algorithm::Ed25519);
-        let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
-        let authority = AccountId::new(signer.public_key().clone());
-        let mut metadata = Metadata::default();
-        metadata.insert(HEARTBEAT_METADATA_NAME.clone(), Json::new("nope"));
-
-        let tx = TransactionBuilder::new_with_time_source(
-            chain.clone(),
-            authority,
-            &time_source,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_metadata(metadata)
-        .sign(signer.private_key());
-        let tx_params = TransactionParameters::default();
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-
-        let err = AcceptedTransaction::accept_with_time_source(
-            tx,
-            &chain,
-            Duration::ZERO,
-            tx_params,
-            &crypto_cfg,
-            &time_source,
-        )
-        .expect_err("invalid heartbeat marker should be rejected");
-
-        match err {
-            AcceptTransactionFail::TransactionLimit(limit) => {
-                assert!(
-                    limit.reason.contains("sumeragi_heartbeat"),
-                    "expected heartbeat marker rejection, got {limit:?}"
-                );
-            }
-            other => panic!("expected TransactionLimit failure, got {other:?}"),
+    fn retired_heartbeat_metadata_rejection_matrix() {
+        for (label, chain, marker) in [
+            (
+                "retired_heartbeat_string_marker_is_rejected",
+                "heartbeat-marker-true",
+                Json::new("true"),
+            ),
+            (
+                "retired_heartbeat_false_marker_is_rejected",
+                "heartbeat-marker-false",
+                Json::new(false),
+            ),
+            (
+                "retired_heartbeat_arbitrary_marker_is_rejected",
+                "heartbeat-marker-invalid",
+                Json::new("nope"),
+            ),
+        ] {
+            let chain = ChainId::from(chain);
+            let signer = checked_random_tx_keypair_with_algorithm(Algorithm::Ed25519);
+            let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
+            let mut metadata = Metadata::default();
+            metadata.insert(HEARTBEAT_METADATA_NAME.clone(), marker);
+            let tx = TransactionBuilder::new_with_time_source(
+                chain.clone(),
+                AccountId::new(signer.public_key().clone()),
+                &time_source,
+                FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_metadata(metadata)
+            .sign(signer.private_key());
+            let error = AcceptedTransaction::accept_with_time_source(
+                tx,
+                &chain,
+                Duration::ZERO,
+                TransactionParameters::default(),
+                &iroha_config::parameters::actual::Crypto::default(),
+                &time_source,
+            )
+            .expect_err("retired heartbeat marker must be rejected");
+            assert!(
+                matches!(
+                    error,
+                    AcceptTransactionFail::TransactionLimit(ref limit)
+                        if limit.reason.contains("sumeragi_heartbeat")
+                            && limit.reason.contains("retired")
+                ),
+                "{label}: expected retired heartbeat rejection, got {error:?}",
+            );
         }
     }
 
     #[test]
     fn retired_heartbeat_marker_rejects_non_empty_transactions() {
-        use std::time::Duration;
-
-        use iroha_data_model::isi::Log;
-        use iroha_logger::Level;
-
-        let chain: ChainId = "heartbeat-metadata-chain".parse().unwrap();
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (chain, authority_id, kp) = tx_fixture("heartbeat-metadata-chain");
         let mut metadata = Metadata::default();
         metadata.insert(HEARTBEAT_METADATA_NAME.clone(), Json::new(true));
 
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "noop".into())])
-        .with_metadata(metadata)
-        .sign(kp.private_key());
+        let tx = log_transaction_builder(chain.clone(), authority_id.clone(), "noop".into())
+            .with_metadata(metadata)
+            .sign(kp.private_key());
 
         let limits = TransactionParameters::default();
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-
-        let err =
-            AcceptedTransaction::accept(tx, &chain, Duration::from_secs(0), limits, &crypto_cfg)
-                .expect_err("retired heartbeat marker must reject a non-empty transaction");
+        let err = accept_admission(tx, &chain, limits)
+            .expect_err("retired heartbeat marker must reject a non-empty transaction");
 
         match err {
             AcceptTransactionFail::TransactionLimit(limit) => {
@@ -11043,10 +9818,7 @@ pub mod tests {
 
     #[test]
     fn transaction_expired_at_height_is_rejected_by_state() {
-        use std::time::Duration;
-
-        use iroha_data_model::{isi::Log, metadata::Metadata, transaction::TransactionBuilder};
-        use iroha_logger::Level;
+        use iroha_data_model::metadata::Metadata;
         use iroha_primitives::json::Json;
         use nonzero_ext::nonzero;
 
@@ -11054,10 +9826,8 @@ pub mod tests {
         let mut params = iroha_data_model::parameter::system::Parameters::default();
         params.transaction = params.transaction.with_ingress_enforcement(true, false);
         world.parameters = mv::cell::Cell::new(params);
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
         let chain: ChainId = "ttl-check-chain".parse().unwrap();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
+        let state = test_state(world, &chain);
 
         let header =
             iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
@@ -11069,29 +9839,13 @@ pub mod tests {
             Json::from(0_u64),
         );
 
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "ttl".into())])
-        .with_metadata(metadata)
-        .sign(kp.private_key());
+        let tx = log_transaction_builder(chain.clone(), authority_id.clone(), "ttl".into())
+            .with_metadata(metadata)
+            .sign(kp.private_key());
 
-        let default_limits = TransactionParameters::default();
-        let limits = TransactionParameters::with_max_signatures(
-            default_limits.max_signatures(),
-            default_limits.max_instructions(),
-            default_limits.ivm_bytecode_size(),
-            default_limits.max_tx_bytes(),
-            default_limits.max_decompressed_bytes(),
-            default_limits.max_metadata_depth(),
-        )
-        .with_ingress_enforcement(true, false);
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        let accepted =
-            AcceptedTransaction::accept(tx, &chain, Duration::from_secs(0), limits, &crypto_cfg)
-                .expect("stateless TTL checks should pass when metadata present");
+        let limits = TransactionParameters::default().with_ingress_enforcement(true, false);
+        let accepted = accept_admission(tx, &chain, limits)
+            .expect("stateless TTL checks should pass when metadata present");
 
         let mut ivm_cache = IvmCache::new();
         let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
@@ -11109,191 +9863,97 @@ pub mod tests {
     }
 
     #[test]
-    fn sequence_not_increasing_is_rejected_by_state() {
-        use std::time::Duration;
-
-        use iroha_data_model::{isi::Log, metadata::Metadata, transaction::TransactionBuilder};
-        use iroha_logger::Level;
-        use iroha_primitives::json::Json;
-        use nonzero_ext::nonzero;
-
-        let (mut world, authority_id, kp) = world_with_authority("wonderland");
-        world.tx_sequences.insert(authority_id.clone(), 5);
-        let mut params = iroha_data_model::parameter::system::Parameters::default();
-        params.transaction = params.transaction.with_ingress_enforcement(false, true);
-        world.parameters = mv::cell::Cell::new(params);
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
-        let chain: ChainId = "seq-check-chain".parse().unwrap();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let mut metadata = Metadata::default();
-        metadata.insert(
-            iroha_data_model::name::Name::from_str("tx_sequence").unwrap(),
-            Json::from(5_u64),
-        );
-
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "seq".into())])
-        .with_metadata(metadata)
-        .sign(kp.private_key());
-
-        let default_limits = TransactionParameters::default();
-        let limits = TransactionParameters::with_max_signatures(
-            default_limits.max_signatures(),
-            default_limits.max_instructions(),
-            default_limits.ivm_bytecode_size(),
-            default_limits.max_tx_bytes(),
-            default_limits.max_decompressed_bytes(),
-            default_limits.max_metadata_depth(),
-        )
-        .with_ingress_enforcement(false, true);
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        let accepted =
-            AcceptedTransaction::accept(tx, &chain, Duration::from_secs(0), limits, &crypto_cfg)
-                .expect("stateless sequence checks should pass when metadata present");
-
-        let mut ivm_cache = IvmCache::new();
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
-        match result {
-            Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg))) => {
+    fn state_sequence_enforcement_matrix() {
+        for (label, chain, sequence, should_accept) in [
+            (
+                "sequence_not_increasing_is_rejected_by_state",
+                "seq-check-chain",
+                5,
+                false,
+            ),
+            (
+                "sequence_increasing_is_accepted_by_state",
+                "seq-accept-chain",
+                6,
+                true,
+            ),
+        ] {
+            let (mut world, authority_id, key_pair) = world_with_authority("wonderland");
+            world.tx_sequences.insert(authority_id.clone(), 5);
+            let mut parameters = iroha_data_model::parameter::system::Parameters::default();
+            parameters.transaction = parameters.transaction.with_ingress_enforcement(false, true);
+            world.parameters = mv::cell::Cell::new(parameters);
+            let chain = ChainId::from(chain);
+            let state = test_state(world, &chain);
+            let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0));
+            let mut metadata = Metadata::default();
+            metadata.insert(Name::from_str("tx_sequence").unwrap(), Json::from(sequence));
+            let tx = log_transaction_builder(chain.clone(), authority_id.clone(), label.into())
+                .with_metadata(metadata)
+                .sign(key_pair.private_key());
+            let limits = TransactionParameters::default().with_ingress_enforcement(false, true);
+            let accepted = accept_admission(tx, &chain, limits)
+                .expect("stateless sequence checks should pass with metadata");
+            let (_, result) = block.validate_transaction(accepted, &mut IvmCache::new());
+            if should_accept {
+                result.unwrap_or_else(|error| panic!("{label}: unexpected rejection {error:?}"));
+                assert_eq!(block.world.tx_sequences.get(&authority_id), Some(&sequence));
+            } else {
                 assert!(
-                    msg.contains("sequence"),
-                    "expected sequence rejection, got {msg}"
+                    matches!(
+                        &result,
+                        Err(TransactionRejectionReason::Validation(
+                            ValidationFail::NotPermitted(message)
+                        )) if message.contains("sequence")
+                    ),
+                    "{label}: expected sequence rejection, got {result:?}",
                 );
             }
-            other => panic!(
-                "expected Validation::NotPermitted for non-increasing sequence, got {other:?}"
-            ),
         }
     }
 
-    #[test]
-    fn sequence_increasing_is_accepted_by_state() {
-        use std::time::Duration;
-
-        use iroha_data_model::{isi::Log, metadata::Metadata, transaction::TransactionBuilder};
-        use iroha_logger::Level;
-        use iroha_primitives::json::Json;
-        use nonzero_ext::nonzero;
-
-        let (mut world, authority_id, kp) = world_with_authority("wonderland");
-        world.tx_sequences.insert(authority_id.clone(), 5);
-        let mut params = iroha_data_model::parameter::system::Parameters::default();
-        params.transaction = params.transaction.with_ingress_enforcement(false, true);
-        world.parameters = mv::cell::Cell::new(params);
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
-        let chain: ChainId = "seq-accept-chain".parse().unwrap();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        let mut metadata = Metadata::default();
-        metadata.insert(
-            iroha_data_model::name::Name::from_str("tx_sequence").unwrap(),
-            Json::from(6_u64),
-        );
-
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "seq".into())])
-        .with_metadata(metadata)
-        .sign(kp.private_key());
-
-        let default_limits = TransactionParameters::default();
-        let limits = TransactionParameters::with_max_signatures(
-            default_limits.max_signatures(),
-            default_limits.max_instructions(),
-            default_limits.ivm_bytecode_size(),
-            default_limits.max_tx_bytes(),
-            default_limits.max_decompressed_bytes(),
-            default_limits.max_metadata_depth(),
-        )
-        .with_ingress_enforcement(false, true);
-        let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        let accepted =
-            AcceptedTransaction::accept(tx, &chain, Duration::from_secs(0), limits, &crypto_cfg)
-                .expect("stateless sequence checks should pass when metadata present");
-
-        let mut ivm_cache = IvmCache::new();
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
-        result.expect("sequence should be accepted");
-
-        let updated = block
-            .world
-            .tx_sequences
-            .get(&authority_id)
-            .copied()
-            .expect("sequence entry must exist");
-        assert_eq!(updated, 6);
-    }
-
-    #[test]
-    fn custom_parameter_cannot_disable_configured_ivm_cycle_ceiling() {
-        use iroha_data_model::{
-            parameter::{
-                Parameter,
-                custom::{CustomParameter, CustomParameterId},
-            },
-            prelude::Name,
-            transaction::{Executable, TransactionBuilder},
-        };
-        use iroha_primitives::json::Json;
-        use nonzero_ext::nonzero;
-
+    fn configured_cycle_ceiling_result(
+        upper_bound: u64,
+        custom_value: u64,
+    ) -> TransactionResultInner {
         let (world, authority_id, kp) = world_with_authority("wonderland");
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
         let chain: ChainId = "chain".parse().unwrap();
-        let mut state = State::new_with_chain(world, kura, query_handle, chain.clone());
+        let mut state = test_state(world, &chain);
         let mut pipeline = state.pipeline.clone();
         pipeline.ivm_max_cycles_upper_bound =
-            std::num::NonZeroU64::new(1_000).expect("test ceiling is non-zero");
+            NonZeroU64::new(upper_bound).expect("test ceiling is non-zero");
         state.set_pipeline(pipeline);
-
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        // A consensus custom parameter with the retired name must not disable
-        // or override the node's configured production admission policy.
-        let id = CustomParameterId::new(Name::from_str("max_ivm_cycles_upper_bound").unwrap());
-        let custom = CustomParameter::new(id, Json::new(0_u64));
+        let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0));
+        let id = iroha_data_model::parameter::custom::CustomParameterId::new(
+            Name::from_str("max_ivm_cycles_upper_bound").unwrap(),
+        );
         block
             .world
             .parameters
             .get_mut()
-            .set_parameter(Parameter::Custom(custom));
+            .set_parameter(Parameter::Custom(
+                iroha_data_model::parameter::custom::CustomParameter::new(
+                    id,
+                    Json::new(custom_value),
+                ),
+            ));
+        let tx = sign_test_ivm(
+            &chain,
+            &authority_id,
+            &kp,
+            minimal_ivm_program_with_max_cycles(1, 2_000),
+        );
+        block
+            .validate_transaction(
+                AcceptedTransaction::new_unchecked(Cow::Owned(tx)),
+                &mut IvmCache::new(),
+            )
+            .1
+    }
 
-        // Build program with max_cycles = 2000
-        let chain: ChainId = "chain".parse().unwrap();
-        let prog = minimal_ivm_program_with_max_cycles(1, 2_000);
-        let tx = TransactionBuilder::new(
-            chain,
-            authority_id.clone(),
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-        .sign(kp.private_key());
-
-        let mut ivm_cache = IvmCache::new();
-        let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
-        match result {
+    #[test]
+    fn custom_parameter_cannot_disable_configured_ivm_cycle_ceiling() {
+        match configured_cycle_ceiling_result(1_000, 0) {
             Err(TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
                 iroha_data_model::executor::IvmAdmissionError::MaxCyclesExceedsUpperBound(info),
             ))) => {
@@ -11306,53 +9966,7 @@ pub mod tests {
 
     #[test]
     fn configured_ivm_cycle_ceiling_accepts_within_bound_despite_custom_parameter() {
-        use iroha_data_model::{
-            parameter::{
-                Parameter,
-                custom::{CustomParameter, CustomParameterId},
-            },
-            prelude::Name,
-            transaction::{Executable, TransactionBuilder},
-        };
-        use iroha_primitives::json::Json;
-        use nonzero_ext::nonzero;
-
-        let (world, authority_id, kp) = world_with_authority("wonderland");
-        let kura = crate::kura::Kura::blank_kura_for_testing();
-        let query_handle = crate::query::store::LiveQueryStore::start_test();
-        let mut state = State::new(world, kura, query_handle);
-        let mut pipeline = state.pipeline.clone();
-        pipeline.ivm_max_cycles_upper_bound =
-            std::num::NonZeroU64::new(4_000).expect("test ceiling is non-zero");
-        state.set_pipeline(pipeline);
-
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-
-        // The retired custom parameter cannot lower the configured ceiling.
-        let id = CustomParameterId::new(Name::from_str("max_ivm_cycles_upper_bound").unwrap());
-        let custom = CustomParameter::new(id, Json::new(1_u64));
-        block
-            .world
-            .parameters
-            .get_mut()
-            .set_parameter(Parameter::Custom(custom));
-
-        // Build program with max_cycles = 2000, below the bound
-        let chain: ChainId = "chain".parse().unwrap();
-        let prog = minimal_ivm_program_with_max_cycles(1, 2_000);
-        let tx = TransactionBuilder::new(
-            chain,
-            authority_id.clone(),
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-        .sign(kp.private_key());
-
-        let mut ivm_cache = IvmCache::new();
-        let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-        let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
+        let result = configured_cycle_ceiling_result(4_000, 1);
         assert!(result.is_ok(), "max_cycles within bound should pass");
     }
 
@@ -11373,22 +9987,10 @@ pub mod tests {
                 .with_data_trigger_transfer("dave", 50, "eve");
             sandbox.request_transfer("alice", 50, "bob");
             let mut block = sandbox.block();
-            block.assert_balances([
-                ("alice", 60),
-                ("bob", 10),
-                ("carol", 10),
-                ("dave", 10),
-                ("eve", 10),
-            ]);
+            block.assert_balances((*INIT_BALANCE).clone());
             let (events, _) = block.apply();
             assert_events(&events, "time_trigger/fires_after_external_transactions");
-            block.assert_balances([
-                ("alice", 10),
-                ("bob", 10),
-                ("carol", 10),
-                ("dave", 10),
-                ("eve", 60),
-            ]);
+            block.assert_balances(account_balances([10, 10, 10, 10, 60]));
         }
     }
 
@@ -11444,22 +10046,10 @@ pub mod tests {
                 .with_data_trigger_transfer("dave", 50, "bob");
             sandbox.request_transfer("alice", 50, "bob");
             let mut block = sandbox.block();
-            block.assert_balances([
-                ("alice", 60),
-                ("bob", 10),
-                ("carol", 10),
-                ("dave", 10),
-                ("eve", 10),
-            ]);
+            block.assert_balances((*INIT_BALANCE).clone());
             let (events, _committed_block) = block.apply();
             assert_events(&events, "data_trigger/chains_in_depth_first_order");
-            block.assert_balances([
-                ("alice", 10),
-                ("bob", 10),
-                ("carol", 10),
-                ("dave", 10),
-                ("eve", 60),
-            ]);
+            block.assert_balances(account_balances([10, 10, 10, 10, 60]));
         }
 
         /// # Scenario
@@ -11483,22 +10073,10 @@ pub mod tests {
                 .with_data_trigger_transfer("dave", 1, "eve");
             sandbox.request_transfer("alice", 50, "bob");
             let mut block = sandbox.block();
-            block.assert_balances([
-                ("alice", 60),
-                ("bob", 10),
-                ("carol", 10),
-                ("dave", 10),
-                ("eve", 10),
-            ]);
+            block.assert_balances((*INIT_BALANCE).clone());
             let (events, _committed_block) = block.apply();
             assert_events(&events, "data_trigger/each_branch_is_assigned_depth");
-            block.assert_balances([
-                ("alice", 10),
-                ("bob", 53),
-                ("carol", 10),
-                ("dave", 10),
-                ("eve", 17),
-            ]);
+            block.assert_balances(account_balances([10, 53, 10, 10, 17]));
         }
 
         /// All or none of the initial transaction and subsequent data triggers should take effect.
@@ -11554,106 +10132,57 @@ pub mod tests {
             aborts_on_zero_amount(sandbox(), "time");
         }
 
+        fn assert_rolled_back(
+            mut sandbox: Sandbox,
+            scenario: &str,
+            snapshot_suffix: &str,
+            expect_no_data_events: bool,
+        ) {
+            let mut block = sandbox.block();
+            block.assert_balances((*INIT_BALANCE).clone());
+            let (events, _committed_block) = block.apply();
+            if expect_no_data_events {
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| matches!(event, EventBox::Data(_)))
+                        .count(),
+                    0,
+                    "failing data trigger must not emit persisted data events"
+                );
+            }
+            assert_events(
+                &events,
+                format!("data_trigger/{scenario}-{snapshot_suffix}"),
+            );
+            block.assert_balances((*INIT_BALANCE).clone());
+        }
+
         fn aborts_on_execution_error(sandbox: Sandbox, snapshot_suffix: &str) {
-            let mut sandbox = sandbox
+            let sandbox = sandbox
                 .with_data_trigger_transfer("bob", 10, "carol")
                 .with_data_trigger_transfer("bob", 10, "dave")
                 // This trigger execution fails.
                 .with_data_trigger_transfer("dave", 500, "eve");
-            let mut block = sandbox.block();
-            block.assert_balances([
-                ("alice", 60),
-                ("bob", 10),
-                ("carol", 10),
-                ("dave", 10),
-                ("eve", 10),
-            ]);
-            let (events, _committed_block) = block.apply();
-            let data_events = events
-                .iter()
-                .filter(|event| matches!(event, EventBox::Data(_)))
-                .count();
-            assert_eq!(
-                data_events, 0,
-                "failing data trigger must not emit persisted data events"
-            );
-            assert_events(
-                &events,
-                format!("data_trigger/aborts_on_execution_error-{snapshot_suffix}"),
-            );
-            // Everything should be rolled back.
-            block.assert_balances([
-                ("alice", 60),
-                ("bob", 10),
-                ("carol", 10),
-                ("dave", 10),
-                ("eve", 10),
-            ]);
+            assert_rolled_back(sandbox, "aborts_on_execution_error", snapshot_suffix, true);
         }
 
         fn aborts_on_zero_amount(sandbox: Sandbox, snapshot_suffix: &str) {
-            let mut sandbox = sandbox
+            let sandbox = sandbox
                 .with_data_trigger_transfer("bob", 10, "carol")
                 .with_data_trigger_transfer("bob", 10, "dave")
                 .with_data_trigger_transfer_quantity("dave", Quantity::zero(), "eve");
-            let mut block = sandbox.block();
-            block.assert_balances([
-                ("alice", 60),
-                ("bob", 10),
-                ("carol", 10),
-                ("dave", 10),
-                ("eve", 10),
-            ]);
-            let (events, _committed_block) = block.apply();
-            let data_events = events
-                .iter()
-                .filter(|event| matches!(event, EventBox::Data(_)))
-                .count();
-            assert_eq!(
-                data_events, 0,
-                "failing data trigger must not emit persisted data events"
-            );
-            assert_events(
-                &events,
-                format!("data_trigger/aborts_on_zero_amount-{snapshot_suffix}"),
-            );
-            block.assert_balances([
-                ("alice", 60),
-                ("bob", 10),
-                ("carol", 10),
-                ("dave", 10),
-                ("eve", 10),
-            ]);
+            assert_rolled_back(sandbox, "aborts_on_zero_amount", snapshot_suffix, true);
         }
 
         fn aborts_on_exceeding_depth(sandbox: Sandbox, snapshot_suffix: &str) {
-            let mut sandbox = sandbox
+            let sandbox = sandbox
                 .with_max_execution_depth(2)
                 .with_data_trigger_transfer("bob", 50, "carol")
                 .with_data_trigger_transfer("carol", 50, "dave")
                 // The execution sequence exceeds the depth limit.
                 .with_data_trigger_transfer("dave", 50, "eve");
-            let mut block = sandbox.block();
-            block.assert_balances([
-                ("alice", 60),
-                ("bob", 10),
-                ("carol", 10),
-                ("dave", 10),
-                ("eve", 10),
-            ]);
-            let (events, _committed_block) = block.apply();
-            assert_events(
-                &events,
-                format!("data_trigger/aborts_on_exceeding_depth-{snapshot_suffix}"),
-            );
-            // Everything should be rolled back.
-            block.assert_balances([
-                ("alice", 60),
-                ("bob", 10),
-                ("carol", 10),
-                ("dave", 10),
-                ("eve", 10),
-            ]);
+            assert_rolled_back(sandbox, "aborts_on_exceeding_depth", snapshot_suffix, false);
         }
 
         fn commits_on_depleting_lives(sandbox: Sandbox, snapshot_suffix: &str) {
@@ -11679,26 +10208,14 @@ pub mod tests {
                 .with_data_trigger_transfer("carol", 50, "dave")
                 .with_data_trigger_transfer("dave", 50, "eve");
             let mut block = sandbox.block();
-            block.assert_balances([
-                ("alice", 60),
-                ("bob", 10),
-                ("carol", 10),
-                ("dave", 10),
-                ("eve", 10),
-            ]);
+            block.assert_balances((*INIT_BALANCE).clone());
             let (events, _committed_block) = block.apply();
             assert_events(
                 &events,
                 format!("data_trigger/commits_on_regular_success-{snapshot_suffix}"),
             );
             // The execution sequence should take effect.
-            block.assert_balances([
-                ("alice", 10),
-                ("bob", 10),
-                ("carol", 10),
-                ("dave", 10),
-                ("eve", 60),
-            ]);
+            block.assert_balances(account_balances([10, 10, 10, 10, 60]));
         }
     }
 
@@ -11706,8 +10223,7 @@ pub mod tests {
 
     #[test]
     fn lane_privacy_proofs_collected_from_attachments() {
-        let chain: ChainId = "lane-privacy-collect".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (chain, authority, keypair) = tx_fixture("lane-privacy-collect");
         let backend = Ident::from_str("halo2/ipa").expect("ident");
 
         let proof1 = LanePrivacyProof {
@@ -11738,17 +10254,12 @@ pub mod tests {
         );
         attachment2.lane_privacy = Some(proof2.clone());
 
-        let tx = TransactionBuilder::new(
-            chain,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "noop".into())])
-        .with_attachments(
-            ProofAttachmentList::try_from(vec![attachment1, attachment2])
-                .expect("two attachments are a valid bounded proof list"),
-        )
-        .sign(keypair.private_key());
+        let tx = log_transaction_builder(chain, authority, "noop".into())
+            .with_attachments(
+                ProofAttachmentList::try_from(vec![attachment1, attachment2])
+                    .expect("two attachments are a valid bounded proof list"),
+            )
+            .sign(keypair.private_key());
 
         let collected_proofs = super::collect_lane_privacy_proofs(&tx);
         let ids: BTreeSet<_> = collected_proofs
@@ -11775,13 +10286,12 @@ pub mod tests {
         };
         let lane_alias = "gov";
 
-        let tx = TransactionBuilder::new(
+        let tx = signed_log_transaction(
             chain.clone(),
             primary_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "noop".into())])
-        .sign(primary_keypair.private_key());
+            primary_keypair.private_key(),
+            "noop".into(),
+        );
         match enforce_manifest_quorum(lane_alias, &rules, &tx) {
             Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg))) => {
                 assert!(
@@ -11797,14 +10307,9 @@ pub mod tests {
             (*super::GOV_APPROVERS_METADATA_KEY).clone(),
             Json::new(vec![secondary_id.to_string()]),
         );
-        let tx = TransactionBuilder::new(
-            chain,
-            primary_id,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "noop".into())])
-        .with_metadata(metadata)
-        .sign(primary_keypair.private_key());
+        let tx = log_transaction_builder(chain, primary_id, "noop".into())
+            .with_metadata(metadata)
+            .sign(primary_keypair.private_key());
         let result = enforce_manifest_quorum(lane_alias, &rules, &tx);
         assert!(result.is_ok(), "quorum satisfied should pass: {result:?}");
     }
@@ -11847,14 +10352,9 @@ pub mod tests {
             (*super::GOV_APPROVERS_METADATA_KEY).clone(),
             Json::new(vec![secondary_id.to_string(), secondary_id.to_string()]),
         );
-        let tx = TransactionBuilder::new(
-            chain,
-            primary_id,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "noop".into())])
-        .with_metadata(metadata)
-        .sign(primary_keypair.private_key());
+        let tx = log_transaction_builder(chain, primary_id, "noop".into())
+            .with_metadata(metadata)
+            .sign(primary_keypair.private_key());
 
         match enforce_manifest_quorum("gov", &rules, &tx) {
             Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg))) => {
@@ -11869,31 +10369,19 @@ pub mod tests {
 
     #[test]
     fn manifest_protected_namespaces_require_metadata() {
-        let chain: ChainId = "lane-protected-ns".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (chain, authority, keypair) = tx_fixture("lane-protected-ns");
         let mut rules = GovernanceRules::default();
         rules
             .protected_namespaces
             .insert(Name::from_str("apps").expect("namespace"));
 
-        let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
-            iroha_data_model::account::address::chain_discriminant(),
-            &authority,
-            0,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("contract address");
+        let contract_address = test_contract_address(&authority, 0, "contract address");
         let instruction = iroha_data_model::isi::smart_contract_code::ActivateContractInstance {
             contract_address,
             code_hash: Hash::prehashed([0_u8; 32]),
         };
-        let tx = TransactionBuilder::new(
-            chain,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([instruction])
-        .sign(keypair.private_key());
+        let tx = instruction_transaction_builder(chain, authority, instruction.into())
+            .sign(keypair.private_key());
 
         let world = World::default();
         let world_view = world.view();
@@ -11912,27 +10400,14 @@ pub mod tests {
 
     #[test]
     fn manifest_protected_rotation_requires_atomic_commit_instruction() {
-        let chain: ChainId = "lane-protected-atomic-rotation".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (chain, authority, keypair) = tx_fixture("lane-protected-atomic-rotation");
         let mut rules = GovernanceRules::default();
         rules
             .protected_namespaces
             .insert(Name::from_str("apps").expect("namespace"));
 
-        let old_address = iroha_data_model::smart_contract::ContractAddress::derive(
-            iroha_data_model::account::address::chain_discriminant(),
-            &authority,
-            0,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("old contract address");
-        let new_address = iroha_data_model::smart_contract::ContractAddress::derive(
-            iroha_data_model::account::address::chain_discriminant(),
-            &authority,
-            1,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("new contract address");
+        let old_address = test_contract_address(&authority, 0, "old contract address");
+        let new_address = test_contract_address(&authority, 1, "new contract address");
         let code_hash = Hash::new(b"atomic protected rotation");
         let mut metadata = Metadata::default();
         metadata.insert(
@@ -11947,14 +10422,9 @@ pub mod tests {
             lease_expiry_ms: None,
             expected_previous_contract_address: Some(old_address.clone()),
         };
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([commit])
-        .with_metadata(metadata.clone())
-        .sign(keypair.private_key());
+        let tx = instruction_transaction_builder(chain.clone(), authority.clone(), commit.into())
+            .with_metadata(metadata.clone())
+            .sign(keypair.private_key());
         let world = World::default();
         let world_view = world.view();
         super::enforce_manifest_protected_namespaces("lane-0", &rules, &tx, &world_view)
@@ -11970,14 +10440,10 @@ pub mod tests {
                 code_hash,
             }),
         ];
-        let tx = TransactionBuilder::new(
-            chain,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions(legacy)
-        .with_metadata(metadata)
-        .sign(keypair.private_key());
+        let tx = tx_builder(chain, authority)
+            .with_instructions(legacy)
+            .with_metadata(metadata)
+            .sign(keypair.private_key());
         let error =
             super::enforce_manifest_protected_namespaces("lane-0", &rules, &tx, &world_view)
                 .expect_err("legacy multi-instruction rotation must be rejected");
@@ -12003,9 +10469,7 @@ pub mod tests {
             .account_permissions
             .insert(authority.clone(), Permissions::from([lifecycle_permission]));
 
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
+        let state = test_state(world, &chain);
         let mut protected_namespaces = BTreeSet::new();
         protected_namespaces.insert(Name::from_str("apps").expect("protected namespace"));
         let rules = GovernanceRules {
@@ -12013,30 +10477,9 @@ pub mod tests {
             protected_namespaces,
             ..GovernanceRules::default()
         };
-        let mut statuses = BTreeMap::new();
-        statuses.insert(
-            TestLaneId::SINGLE,
-            LaneManifestStatus {
-                lane: TestLaneId::SINGLE,
-                alias: "apps".to_owned(),
-                dataspace: TestDataSpaceId::UNIVERSAL,
-                visibility: LaneVisibility::Public,
-                storage: LaneStorageProfile::FullReplica,
-                governance: Some("parliament".to_owned()),
-                manifest_path: Some(PathBuf::from("/tmp/apps.manifest.json")),
-                governance_rules: Some(rules),
-                privacy_commitments: Vec::new(),
-            },
-        );
-        state.install_lane_manifests(&Arc::new(LaneManifestRegistry::from_statuses(statuses)));
+        install_test_manifest(&state, "apps", Some("parliament"), Some(rules));
 
-        let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
-            iroha_data_model::account::address::chain_discriminant(),
-            &authority,
-            0,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("contract address");
+        let contract_address = test_contract_address(&authority, 0, "contract address");
         let mut governance_metadata = Metadata::default();
         governance_metadata.insert(
             (*super::GOV_CONTRACT_ADDRESS_METADATA_KEY).clone(),
@@ -12047,12 +10490,11 @@ pub mod tests {
         let mut block = state.block(header);
         macro_rules! validate_instruction {
             ($instruction:expr, $metadata:expr) => {{
-                let tx = TransactionBuilder::new(
+                let tx = instruction_transaction_builder(
                     chain.clone(),
                     authority.clone(),
-                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+                    InstructionBox::from($instruction),
                 )
-                .with_instructions([$instruction])
                 .with_metadata($metadata)
                 .sign(keypair.private_key());
                 let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
@@ -12215,8 +10657,6 @@ pub mod tests {
 
     #[test]
     fn generic_ivm_cannot_hide_contract_admin_syscalls_from_governance() {
-        use iroha_data_model::transaction::{Executable, executable::IvmBytecode};
-
         let chain: ChainId = "generic-ivm-contract-admin-governance".parse().unwrap();
         let (mut world, authority, keypair) = world_with_authority("wonderland");
         let (second_validator, _) = gen_account_in("wonderland");
@@ -12227,9 +10667,7 @@ pub mod tests {
             .account_permissions
             .insert(authority.clone(), Permissions::from([lifecycle_permission]));
 
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
+        let state = test_state(world, &chain);
         let mut protected_namespaces = BTreeSet::new();
         protected_namespaces.insert(Name::from_str("apps").expect("protected namespace"));
         let rules = GovernanceRules {
@@ -12238,22 +10676,7 @@ pub mod tests {
             protected_namespaces,
             ..GovernanceRules::default()
         };
-        let mut statuses = BTreeMap::new();
-        statuses.insert(
-            TestLaneId::SINGLE,
-            LaneManifestStatus {
-                lane: TestLaneId::SINGLE,
-                alias: "apps".to_owned(),
-                dataspace: TestDataSpaceId::UNIVERSAL,
-                visibility: LaneVisibility::Public,
-                storage: LaneStorageProfile::FullReplica,
-                governance: Some("parliament".to_owned()),
-                manifest_path: Some(PathBuf::from("/tmp/apps.manifest.json")),
-                governance_rules: Some(rules),
-                privacy_commitments: Vec::new(),
-            },
-        );
-        state.install_lane_manifests(&Arc::new(LaneManifestRegistry::from_statuses(statuses)));
+        install_test_manifest(&state, "apps", Some("parliament"), Some(rules));
 
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut block = state.block(header);
@@ -12263,13 +10686,7 @@ pub mod tests {
         ] {
             let syscall_u8 = u8::try_from(syscall).expect("contract-admin syscall fits SCALL");
             let program = minimal_ivm_program_with_syscall(1, syscall_u8);
-            let tx = TransactionBuilder::new(
-                chain.clone(),
-                authority.clone(),
-                fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-            )
-            .with_executable(Executable::Ivm(IvmBytecode::from_compiled(program)))
-            .sign(keypair.private_key());
+            let tx = sign_test_ivm(&chain, &authority, &keypair, program);
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
             let mut ivm_cache = IvmCache::new();
             let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
@@ -12297,8 +10714,7 @@ pub mod tests {
 
     #[test]
     fn runtime_upgrade_hook_requires_metadata() {
-        let chain: ChainId = "lane-runtime-hook".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (chain, authority, keypair) = tx_fixture("lane-runtime-hook");
 
         let mut rules = GovernanceRules::default();
         rules.hooks.runtime_upgrade = Some(RuntimeUpgradeHook {
@@ -12311,12 +10727,11 @@ pub mod tests {
         let instruction = iroha_data_model::isi::runtime_upgrade::ProposeRuntimeUpgrade {
             manifest_bytes: vec![0x01, 0x02],
         };
-        let tx = TransactionBuilder::new(
+        let tx = instruction_transaction_builder(
             chain.clone(),
             authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            instruction.clone().into(),
         )
-        .with_instructions([instruction.clone()])
         .sign(keypair.private_key());
 
         let err = super::enforce_runtime_upgrade_hook("lane-0", &rules, &tx)
@@ -12333,14 +10748,9 @@ pub mod tests {
 
         let mut metadata = Metadata::default();
         metadata.insert(Name::from_str("upgrade_id").expect("key"), Json::new("v1"));
-        let tx = TransactionBuilder::new(
-            chain,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([instruction])
-        .with_metadata(metadata)
-        .sign(keypair.private_key());
+        let tx = instruction_transaction_builder(chain, authority, instruction.into())
+            .with_metadata(metadata)
+            .sign(keypair.private_key());
         let ok = super::enforce_runtime_upgrade_hook("lane-0", &rules, &tx)
             .expect("runtime upgrade hook should allow");
         assert!(ok, "runtime upgrade hook should be applied");
@@ -12350,43 +10760,26 @@ pub mod tests {
     fn state_enforces_lane_compliance_engine() {
         let chain: ChainId = "lane-compliance".parse().unwrap();
         let (world, authority, keypair) = world_with_authority("wonderland");
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
+        let state = test_state(world, &chain);
 
-        let policy = LaneCompliancePolicy {
-            id: LaneCompliancePolicyId::new(Hash::prehashed([0xAA; 32])),
-            version: 1,
-            lane_id: TestLaneId::SINGLE,
-            dataspace_id: TestDataSpaceId::UNIVERSAL,
-            jurisdiction: JurisdictionSet::default(),
-            deny: vec![LaneComplianceRule {
-                selector: ParticipantSelector {
-                    account: Some(authority.clone()),
-                    ..ParticipantSelector::default()
-                },
-                reason_code: Some("denied account".to_string()),
-                jurisdiction_override: JurisdictionSet::default(),
-            }],
-            allow: Vec::new(),
-            transfer_limits: Vec::new(),
-            audit_controls: AuditControls::default(),
-            metadata: Metadata::default(),
-        };
-        let engine = LaneComplianceEngine::from_policies(vec![policy], false).expect("engine");
-        state.install_lane_compliance_engine(Some(Arc::new(engine)));
+        install_deny_lane_policy(
+            &state,
+            [0xAA; 32],
+            TestDataSpaceId::UNIVERSAL,
+            &authority,
+            "denied account",
+        );
         assert!(
             state.lane_compliance_engine().is_some(),
             "lane compliance engine should be installed"
         );
 
-        let tx = TransactionBuilder::new(
+        let tx = signed_log_transaction(
             chain,
             authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "noop".into())])
-        .sign(keypair.private_key());
+            keypair.private_key(),
+            "noop".into(),
+        );
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut block = state.block(header);
         let stx = block.transaction();
@@ -12411,14 +10804,10 @@ pub mod tests {
 
     #[test]
     fn non_governed_manifest_validators_do_not_gate_state_policy_for_ivm_contract_metadata() {
-        use iroha_data_model::transaction::{Executable, executable::IvmBytecode};
-
         let chain: ChainId = "non-governed-manifest-ivm-contract".parse().unwrap();
         let (world, authority, keypair) = world_with_authority("wonderland");
         let (validator, _) = gen_account_in("wonderland");
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
+        let state = test_state(world, &chain);
 
         let mut rules = GovernanceRules {
             validators: vec![validator],
@@ -12429,44 +10818,18 @@ pub mod tests {
             .protected_namespaces
             .insert(Name::from_str("is").expect("namespace"));
 
-        let mut statuses = BTreeMap::new();
-        statuses.insert(
-            TestLaneId::SINGLE,
-            LaneManifestStatus {
-                lane: TestLaneId::SINGLE,
-                alias: "is".to_string(),
-                dataspace: TestDataSpaceId::UNIVERSAL,
-                visibility: LaneVisibility::Public,
-                storage: LaneStorageProfile::FullReplica,
-                governance: None,
-                manifest_path: Some(PathBuf::from("/tmp/is.manifest.json")),
-                governance_rules: Some(rules),
-                privacy_commitments: Vec::new(),
-            },
-        );
-        let manifests = Arc::new(LaneManifestRegistry::from_statuses(statuses));
-        state.install_lane_manifests(&manifests);
+        install_test_manifest(&state, "is", None, Some(rules));
 
-        let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
-            iroha_data_model::account::address::chain_discriminant(),
-            &authority,
-            0,
-            TestDataSpaceId::UNIVERSAL,
-        )
-        .expect("contract address");
+        let contract_address = test_contract_address(&authority, 0, "contract address");
         let mut metadata = Metadata::default();
         metadata.insert(
             (*super::CONTRACT_ADDRESS_METADATA_KEY).clone(),
             Json::new(contract_address.to_string()),
         );
-        let tx = TransactionBuilder::new(
-            chain,
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_metadata(metadata)
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(vec![0xCA])))
-        .sign(keypair.private_key());
+        let tx = tx_builder(chain, authority.clone())
+            .with_metadata(metadata)
+            .with_executable(Executable::Ivm(IvmBytecode::from_compiled(vec![0xCA])))
+            .sign(keypair.private_key());
 
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut block = state.block(header);
@@ -12480,93 +10843,39 @@ pub mod tests {
         );
     }
 
-    #[test]
-    fn validate_transaction_without_context_uses_live_autoscale_route() {
-        use iroha_data_model::transaction::{Executable, executable::IvmBytecode};
-
-        let chain: ChainId = "tx-live-autoscale-route".parse().unwrap();
+    fn autoscale_routing_fixture(chain: &ChainId) -> (State, AccountId, KeyPair) {
         let (world, authority, keypair) = world_with_authority("wonderland");
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
+        let state = state_with_guarded_base_and_open_elastic_lane(chain, world);
+        (state, authority, keypair)
+    }
 
-        {
-            let mut elastic_lane = LaneConfig {
-                id: TestLaneId::new(1),
-                alias: "elastic-lane-1".to_string(),
-                dataspace_id: TestDataSpaceId::UNIVERSAL,
-                visibility: LaneVisibility::Public,
-                ..LaneConfig::default()
-            };
-            elastic_lane
-                .metadata
-                .insert(AUTOSCALE_META_MANAGED.to_string(), "true".to_string());
-            elastic_lane
-                .metadata
-                .insert(AUTOSCALE_META_CREATED_HEIGHT.to_string(), "1".to_string());
-            crate::state::attach_synthetic_autoscale_committee_for_test(&mut elastic_lane);
-
-            let mut nexus = state.nexus.write();
-            nexus.enabled = true;
-            nexus.autoscale.enabled = true;
-            nexus.autoscale.min_lanes = nonzero!(1_u32);
-            nexus.autoscale.max_lanes = nonzero!(8_u32);
-            nexus.lane_catalog =
-                LaneCatalog::new(nonzero!(2_u32), vec![LaneConfig::default(), elastic_lane])
-                    .expect("autoscale lane catalog");
-            nexus.lane_config =
-                iroha_config::parameters::actual::LaneConfig::from_catalog(&nexus.lane_catalog);
-        }
-
-        let mut statuses = BTreeMap::new();
-        statuses.insert(
-            TestLaneId::SINGLE,
-            LaneManifestStatus {
-                lane: TestLaneId::SINGLE,
-                alias: "base-lane".to_string(),
-                dataspace: TestDataSpaceId::UNIVERSAL,
-                visibility: LaneVisibility::Public,
-                storage: LaneStorageProfile::FullReplica,
-                governance: Some("base-governance".to_string()),
-                manifest_path: None,
-                governance_rules: None,
-                privacy_commitments: Vec::new(),
-            },
+    fn autoscale_route_candidate(
+        chain: &ChainId,
+        authority: &AccountId,
+        keypair: &KeyPair,
+        attempt: u64,
+    ) -> SignedTransaction {
+        let mut metadata = Metadata::default();
+        metadata.insert(
+            Name::from_str("route_attempt").expect("static metadata key"),
+            Json::new(attempt),
         );
-        statuses.insert(
-            TestLaneId::new(1),
-            LaneManifestStatus {
-                lane: TestLaneId::new(1),
-                alias: "elastic-lane-1".to_string(),
-                dataspace: TestDataSpaceId::UNIVERSAL,
-                visibility: LaneVisibility::Public,
-                storage: LaneStorageProfile::FullReplica,
-                governance: None,
-                manifest_path: None,
-                governance_rules: None,
-                privacy_commitments: Vec::new(),
-            },
-        );
-        let manifests = Arc::new(LaneManifestRegistry::from_statuses(statuses));
-        state.install_lane_manifests(&manifests);
-
-        let mut selected = None;
-        for attempt in 0_u64..256 {
-            let mut metadata = Metadata::default();
-            metadata.insert(
-                Name::from_str("route_attempt").expect("static metadata key"),
-                Json::new(attempt),
-            );
-            let tx = TransactionBuilder::new(
-                chain.clone(),
-                authority.clone(),
-                fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-            )
+        gas_tx_builder(chain.clone(), authority.clone())
             .with_metadata(metadata)
             .with_executable(Executable::Ivm(IvmBytecode::from_compiled(
                 minimal_ivm_program(1),
             )))
-            .sign(keypair.private_key());
+            .sign(keypair.private_key())
+    }
+
+    #[test]
+    fn validate_transaction_without_context_uses_live_autoscale_route() {
+        let chain = ChainId::from("tx-live-autoscale-route");
+        let (state, authority, keypair) = autoscale_routing_fixture(&chain);
+
+        let mut selected = None;
+        for attempt in 0_u64..256 {
+            let tx = autoscale_route_candidate(&chain, &authority, &keypair, attempt);
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx.clone()));
             let (catalog_only, live_plan) = {
                 let view = state.view();
@@ -12610,91 +10919,12 @@ pub mod tests {
 
     #[test]
     fn validate_transaction_without_context_ignores_autoscale_when_nexus_disabled() {
-        use iroha_data_model::transaction::{Executable, executable::IvmBytecode};
-
-        let chain: ChainId = "tx-disabled-nexus-autoscale-route".parse().unwrap();
-        let (world, authority, keypair) = world_with_authority("wonderland");
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
-
-        {
-            let mut elastic_lane = LaneConfig {
-                id: TestLaneId::new(1),
-                alias: "elastic-lane-1".to_string(),
-                dataspace_id: TestDataSpaceId::UNIVERSAL,
-                visibility: LaneVisibility::Public,
-                ..LaneConfig::default()
-            };
-            elastic_lane
-                .metadata
-                .insert(AUTOSCALE_META_MANAGED.to_string(), "true".to_string());
-            elastic_lane
-                .metadata
-                .insert(AUTOSCALE_META_CREATED_HEIGHT.to_string(), "1".to_string());
-            crate::state::attach_synthetic_autoscale_committee_for_test(&mut elastic_lane);
-
-            let mut nexus = state.nexus.write();
-            nexus.enabled = true;
-            nexus.autoscale.enabled = true;
-            nexus.autoscale.min_lanes = nonzero!(1_u32);
-            nexus.autoscale.max_lanes = nonzero!(8_u32);
-            nexus.lane_catalog =
-                LaneCatalog::new(nonzero!(2_u32), vec![LaneConfig::default(), elastic_lane])
-                    .expect("autoscale lane catalog");
-            nexus.lane_config =
-                iroha_config::parameters::actual::LaneConfig::from_catalog(&nexus.lane_catalog);
-        }
-
-        let mut statuses = BTreeMap::new();
-        statuses.insert(
-            TestLaneId::SINGLE,
-            LaneManifestStatus {
-                lane: TestLaneId::SINGLE,
-                alias: "base-lane".to_string(),
-                dataspace: TestDataSpaceId::UNIVERSAL,
-                visibility: LaneVisibility::Public,
-                storage: LaneStorageProfile::FullReplica,
-                governance: Some("base-governance".to_string()),
-                manifest_path: None,
-                governance_rules: None,
-                privacy_commitments: Vec::new(),
-            },
-        );
-        statuses.insert(
-            TestLaneId::new(1),
-            LaneManifestStatus {
-                lane: TestLaneId::new(1),
-                alias: "elastic-lane-1".to_string(),
-                dataspace: TestDataSpaceId::UNIVERSAL,
-                visibility: LaneVisibility::Public,
-                storage: LaneStorageProfile::FullReplica,
-                governance: None,
-                manifest_path: None,
-                governance_rules: None,
-                privacy_commitments: Vec::new(),
-            },
-        );
-        let manifests = Arc::new(LaneManifestRegistry::from_statuses(statuses));
-        state.install_lane_manifests(&manifests);
+        let chain = ChainId::from("tx-disabled-nexus-autoscale-route");
+        let (state, authority, keypair) = autoscale_routing_fixture(&chain);
 
         let mut selected = None;
         for attempt in 0_u64..256 {
-            let mut metadata = Metadata::default();
-            metadata.insert(
-                Name::from_str("route_attempt").expect("static metadata key"),
-                Json::new(attempt),
-            );
-            let tx = TransactionBuilder::new(
-                chain.clone(),
-                authority.clone(),
-                fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-            )
-            .with_metadata(metadata)
-            .with_executable(Executable::Ivm(IvmBytecode::from_compiled(
-                minimal_ivm_program(1),
-            )))
-            .sign(keypair.private_key());
+            let tx = autoscale_route_candidate(&chain, &authority, &keypair, attempt);
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx.clone()));
             let (enabled_plan, disabled_plan) = {
                 let mut nexus = state.nexus.write();
@@ -12873,10 +11103,23 @@ pub mod tests {
         })
     }
 
+    fn validate_lane_execution_artifact(
+        state: &State,
+        artifact: &crate::kura::LaneBlockExecutionInputArtifact,
+    ) -> core::result::Result<
+        Vec<(u64, HashOf<TransactionEntrypoint>, TransactionResultInner)>,
+        &'static str,
+    > {
+        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
+        let mut block = state.block(header);
+        block.validate_lane_block_execution_input_with_routing_context(
+            artifact,
+            &mut IvmCache::new(),
+        )
+    }
+
     fn state_with_guarded_base_and_open_elastic_lane(chain: &ChainId, world: World) -> State {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, chain.clone());
+        let state = test_state(world, &chain);
 
         let elastic_lane_id = TestLaneId::new(1);
         let mut elastic_lane = LaneConfig {
@@ -12940,35 +11183,36 @@ pub mod tests {
         state
     }
 
-    #[test]
-    fn lane_block_execution_input_uses_descriptor_indices_and_routing_context() {
-        use iroha_data_model::transaction::{
-            Executable, TransactionBuilder, executable::IvmBytecode,
-        };
-
-        let chain: ChainId = "lane-execution-input-route".parse().unwrap();
-        let (world, authority, keypair) = world_with_authority("wonderland");
+    fn elastic_lane_fixture(label: &'static str) -> (ChainId, State, AccountId, KeyPair, PeerId) {
+        let chain = ChainId::from(label);
+        let (world, authority, key_pair) = world_with_authority("wonderland");
         let validator = PeerId {
-            public_key: keypair.public_key().clone(),
+            public_key: key_pair.public_key().clone(),
         };
         let state = state_with_guarded_base_and_open_elastic_lane(&chain, world);
-        let entrypoints = (0_u64..256)
+        (chain, state, authority, key_pair, validator)
+    }
+
+    fn elastic_lane_transactions(
+        state: &State,
+        chain: &ChainId,
+        authority: &AccountId,
+        keypair: &KeyPair,
+        count: usize,
+    ) -> Vec<SignedTransaction> {
+        (0_u64..256)
             .filter_map(|attempt| {
                 let mut metadata = Metadata::default();
                 metadata.insert(
                     Name::from_str("lane_execution_attempt").expect("static metadata key"),
                     Json::new(attempt),
                 );
-                let tx = TransactionBuilder::new(
-                    chain.clone(),
-                    authority.clone(),
-                    fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-                )
-                .with_metadata(metadata)
-                .with_executable(Executable::Ivm(IvmBytecode::from_compiled(
-                    minimal_ivm_program(1),
-                )))
-                .sign(keypair.private_key());
+                let tx = gas_tx_builder(chain.clone(), authority.clone())
+                    .with_metadata(metadata)
+                    .with_executable(Executable::Ivm(IvmBytecode::from_compiled(
+                        minimal_ivm_program(1),
+                    )))
+                    .sign(keypair.private_key());
                 let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx.clone()));
                 let plan = {
                     let view = state.view();
@@ -12981,10 +11225,19 @@ pub mod tests {
                     )
                     .expect("elastic route resolves")
                 };
-                (plan.coordinator_route().lane_id == TestLaneId::new(1))
-                    .then_some(TransactionEntrypoint::External(tx))
+                (plan.coordinator_route().lane_id == TestLaneId::new(1)).then_some(tx)
             })
-            .take(2)
+            .take(count)
+            .collect()
+    }
+
+    #[test]
+    fn lane_block_execution_input_uses_descriptor_indices_and_routing_context() {
+        let (chain, state, authority, keypair, validator) =
+            elastic_lane_fixture("lane-execution-input-route");
+        let entrypoints = elastic_lane_transactions(&state, &chain, &authority, &keypair, 2)
+            .into_iter()
+            .map(TransactionEntrypoint::External)
             .collect::<Vec<_>>();
         assert_eq!(
             entrypoints.len(),
@@ -13003,11 +11256,7 @@ pub mod tests {
             validator,
         );
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut ivm_cache = IvmCache::new();
-        let results = block
-            .validate_lane_block_execution_input_with_routing_context(&artifact, &mut ivm_cache)
+        let results = validate_lane_execution_artifact(&state, &artifact)
             .expect("valid lane execution input should execute");
 
         assert_eq!(results.len(), 2);
@@ -13029,25 +11278,9 @@ pub mod tests {
 
     #[test]
     fn lane_block_execution_input_rejects_forged_hashes_before_state_execution() {
-        use iroha_data_model::transaction::{
-            Executable, TransactionBuilder, executable::IvmBytecode,
-        };
-
-        let chain: ChainId = "lane-execution-input-forged".parse().unwrap();
-        let (world, authority, keypair) = world_with_authority("wonderland");
-        let validator = PeerId {
-            public_key: keypair.public_key().clone(),
-        };
-        let state = state_with_guarded_base_and_open_elastic_lane(&chain, world);
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(
-            minimal_ivm_program(1),
-        )))
-        .sign(keypair.private_key());
+        let (chain, state, authority, keypair, validator) =
+            elastic_lane_fixture("lane-execution-input-forged");
+        let tx = sign_test_ivm(&chain, &authority, &keypair, minimal_ivm_program(1));
         let mut artifact = lane_execution_input_artifact(
             TestLaneId::new(1),
             TestDataSpaceId::UNIVERSAL,
@@ -13057,11 +11290,7 @@ pub mod tests {
         );
         artifact.entrypoint_hashes[0] = Hash::new(b"forged lane execution entrypoint hash");
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut ivm_cache = IvmCache::new();
-        let err = block
-            .validate_lane_block_execution_input_with_routing_context(&artifact, &mut ivm_cache)
+        let err = validate_lane_execution_artifact(&state, &artifact)
             .expect_err("forged execution input hashes must be rejected");
 
         assert_eq!(
@@ -13072,25 +11301,9 @@ pub mod tests {
 
     #[test]
     fn lane_block_execution_input_rejects_duplicate_signed_entrypoints_before_state_execution() {
-        use iroha_data_model::transaction::{
-            Executable, TransactionBuilder, executable::IvmBytecode,
-        };
-
-        let chain: ChainId = "lane-execution-input-duplicate".parse().unwrap();
-        let (world, authority, keypair) = world_with_authority("wonderland");
-        let validator = PeerId {
-            public_key: keypair.public_key().clone(),
-        };
-        let state = state_with_guarded_base_and_open_elastic_lane(&chain, world);
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-        )
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(
-            minimal_ivm_program(1),
-        )))
-        .sign(keypair.private_key());
+        let (chain, state, authority, keypair, validator) =
+            elastic_lane_fixture("lane-execution-input-duplicate");
+        let tx = sign_test_ivm(&chain, &authority, &keypair, minimal_ivm_program(1));
         let artifact = lane_execution_input_artifact(
             TestLaneId::new(1),
             TestDataSpaceId::UNIVERSAL,
@@ -13102,11 +11315,7 @@ pub mod tests {
             validator,
         );
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut ivm_cache = IvmCache::new();
-        let err = block
-            .validate_lane_block_execution_input_with_routing_context(&artifact, &mut ivm_cache)
+        let err = validate_lane_execution_artifact(&state, &artifact)
             .expect_err("duplicate lane execution entrypoints must be rejected");
 
         assert_eq!(err, "execution input contains duplicate entrypoints");
@@ -13114,47 +11323,11 @@ pub mod tests {
 
     #[test]
     fn lane_block_execution_input_preserves_full_width_entrypoint_indices() {
-        use iroha_data_model::transaction::{
-            Executable, TransactionBuilder, executable::IvmBytecode,
-        };
-
-        let chain: ChainId = "lane-execution-input-full-width-index".parse().unwrap();
-        let (world, authority, keypair) = world_with_authority("wonderland");
-        let validator = PeerId {
-            public_key: keypair.public_key().clone(),
-        };
-        let state = state_with_guarded_base_and_open_elastic_lane(&chain, world);
-        let tx = (0_u64..256)
-            .find_map(|attempt| {
-                let mut metadata = Metadata::default();
-                metadata.insert(
-                    Name::from_str("lane_execution_attempt").expect("static metadata key"),
-                    Json::new(attempt),
-                );
-                let tx = TransactionBuilder::new(
-                    chain.clone(),
-                    authority.clone(),
-                    fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-                )
-                .with_metadata(metadata)
-                .with_executable(Executable::Ivm(IvmBytecode::from_compiled(
-                    minimal_ivm_program(1),
-                )))
-                .sign(keypair.private_key());
-                let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx.clone()));
-                let plan = {
-                    let view = state.view();
-                    evaluate_policy_plan_with_nexus_and_world_at_block_height(
-                        &view.nexus,
-                        &accepted,
-                        view.world(),
-                        0,
-                        1,
-                    )
-                    .expect("elastic route resolves")
-                };
-                (plan.coordinator_route().lane_id == TestLaneId::new(1)).then_some(tx)
-            })
+        let (chain, state, authority, keypair, validator) =
+            elastic_lane_fixture("lane-execution-input-full-width-index");
+        let tx = elastic_lane_transactions(&state, &chain, &authority, &keypair, 1)
+            .into_iter()
+            .next()
             .expect("fixture should find a transaction routed to the elastic lane");
         let artifact = lane_execution_input_artifact(
             TestLaneId::new(1),
@@ -13164,11 +11337,7 @@ pub mod tests {
             validator,
         );
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut ivm_cache = IvmCache::new();
-        let results = block
-            .validate_lane_block_execution_input_with_routing_context(&artifact, &mut ivm_cache)
+        let results = validate_lane_execution_artifact(&state, &artifact)
             .expect("full-width entrypoint index should be preserved");
 
         assert_eq!(results.len(), 1);
@@ -13182,10 +11351,7 @@ pub mod tests {
     #[test]
     fn install_lane_manifests_updates_privacy_registry() {
         let chain: ChainId = "lane-privacy-registry".parse().unwrap();
-        let world = World::default();
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, chain);
+        let state = test_state(World::default(), &chain);
 
         let commitment = LanePrivacyCommitment::merkle(
             LaneCommitmentId::new(9),
@@ -13235,12 +11401,16 @@ pub mod tests {
     pub const ACCOUNTS_STR: [&str; 5] = ["alice", "bob", "carol", "dave", "eve"];
     /// Initial balances for the sandbox asset, keyed by account short name.
     pub static INIT_BALANCE: LazyLock<AccountBalance> =
-        LazyLock::new(|| ACCOUNTS_STR.into_iter().zip([60, 10, 10, 10, 10]).collect());
+        LazyLock::new(|| account_balances([60, 10, 10, 10, 10]));
     /// Default maximum smart contract execution depth used by the sandbox.
     pub const INIT_EXECUTION_DEPTH: u8 = u8::MAX;
 
     /// Mapping from account short name to its numeric asset balance.
     pub type AccountBalance = std::collections::BTreeMap<&'static str, u64>;
+
+    fn account_balances(values: [u64; 5]) -> AccountBalance {
+        ACCOUNTS_STR.into_iter().zip(values).collect()
+    }
     /// Mapping from account short name to its credentials (ID and key).
     pub type AccountMap = std::collections::BTreeMap<&'static str, Credential>;
     /// Mapping from account identifier to its short alias.
@@ -13878,13 +12048,9 @@ pub mod tests {
             let transaction = {
                 let instructions =
                     transfers_batched::<N_INSTRUCTIONS>(src, quantity_per_instruction, dest);
-                TransactionBuilder::new(
-                    CHAIN_ID.clone(),
-                    GENESIS_ACCOUNT.id.clone(),
-                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                )
-                .with_instructions(instructions)
-                .sign(&GENESIS_ACCOUNT.key)
+                tx_builder(CHAIN_ID.clone(), GENESIS_ACCOUNT.id.clone())
+                    .with_instructions(instructions)
+                    .sign(&GENESIS_ACCOUNT.key)
             };
             self.transactions.push(transaction);
         }

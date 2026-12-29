@@ -161,6 +161,44 @@ pub mod isi {
         policy.contains_guardian(authority)
     }
 
+    fn recovery_policy(
+        state_transaction: &StateTransaction<'_, '_>,
+        alias: &AccountAlias,
+    ) -> Result<AccountRecoveryPolicy, Error> {
+        state_transaction
+            .world
+            .account_recovery_policies
+            .get(alias)
+            .cloned()
+            .ok_or_else(|| {
+                invalid_account_recovery(format!(
+                    "account recovery policy for `{alias:?}` does not exist"
+                ))
+            })
+    }
+
+    fn pending_recovery_request(
+        state_transaction: &StateTransaction<'_, '_>,
+        alias: &AccountAlias,
+    ) -> Result<AccountRecoveryRequest, Error> {
+        let request = state_transaction
+            .world
+            .account_recovery_requests
+            .get(alias)
+            .cloned()
+            .ok_or_else(|| {
+                invalid_account_recovery(format!(
+                    "account recovery request for `{alias:?}` does not exist"
+                ))
+            })?;
+        if !request.is_pending() {
+            return Err(invalid_account_recovery(format!(
+                "account recovery request for `{alias:?}` is not pending"
+            )));
+        }
+        Ok(request)
+    }
+
     pub(super) fn ensure_recovery_request_targets_current_lineage(
         state_transaction: &StateTransaction<'_, '_>,
         request: &AccountRecoveryRequest,
@@ -485,16 +523,7 @@ pub mod isi {
                 new_controller,
             } = self;
             let current_account = active_account_for_alias(state_transaction, &alias)?;
-            let policy = state_transaction
-                .world
-                .account_recovery_policies
-                .get(&alias)
-                .cloned()
-                .ok_or_else(|| {
-                    invalid_account_recovery(format!(
-                        "account recovery policy for `{alias:?}` does not exist"
-                    ))
-                })?;
+            let policy = recovery_policy(state_transaction, &alias)?;
 
             if authority != &current_account
                 && !current_account_is_recovery_guardian(&policy, authority)
@@ -564,36 +593,13 @@ pub mod isi {
         ) -> Result<(), Error> {
             let ApproveAccountRecovery { alias } = self;
             let current_account = active_account_for_alias(state_transaction, &alias)?;
-            let policy = state_transaction
-                .world
-                .account_recovery_policies
-                .get(&alias)
-                .cloned()
-                .ok_or_else(|| {
-                    invalid_account_recovery(format!(
-                        "account recovery policy for `{alias:?}` does not exist"
-                    ))
-                })?;
+            let policy = recovery_policy(state_transaction, &alias)?;
             if !current_account_is_recovery_guardian(&policy, authority) {
                 return Err(invalid_account_recovery(format!(
                     "account `{authority}` is not a guardian for `{alias:?}`"
                 )));
             }
-            let request = state_transaction
-                .world
-                .account_recovery_requests
-                .get(&alias)
-                .cloned()
-                .ok_or_else(|| {
-                    invalid_account_recovery(format!(
-                        "account recovery request for `{alias:?}` does not exist"
-                    ))
-                })?;
-            if !request.is_pending() {
-                return Err(invalid_account_recovery(format!(
-                    "account recovery request for `{alias:?}` is not pending"
-                )));
-            }
+            let request = pending_recovery_request(state_transaction, &alias)?;
             ensure_recovery_request_targets_current_lineage(
                 state_transaction,
                 &request,
@@ -630,31 +636,8 @@ pub mod isi {
         ) -> Result<(), Error> {
             let CancelAccountRecovery { alias } = self;
             let current_account = active_account_for_alias(state_transaction, &alias)?;
-            let policy = state_transaction
-                .world
-                .account_recovery_policies
-                .get(&alias)
-                .cloned()
-                .ok_or_else(|| {
-                    invalid_account_recovery(format!(
-                        "account recovery policy for `{alias:?}` does not exist"
-                    ))
-                })?;
-            let request = state_transaction
-                .world
-                .account_recovery_requests
-                .get(&alias)
-                .cloned()
-                .ok_or_else(|| {
-                    invalid_account_recovery(format!(
-                        "account recovery request for `{alias:?}` does not exist"
-                    ))
-                })?;
-            if !request.is_pending() {
-                return Err(invalid_account_recovery(format!(
-                    "account recovery request for `{alias:?}` is not pending"
-                )));
-            }
+            let policy = recovery_policy(state_transaction, &alias)?;
+            let request = pending_recovery_request(state_transaction, &alias)?;
             ensure_recovery_request_targets_current_lineage(
                 state_transaction,
                 &request,
@@ -702,32 +685,8 @@ pub mod isi {
         ) -> Result<(), Error> {
             let FinalizeAccountRecovery { alias } = self;
             let current_account = active_account_for_alias(state_transaction, &alias)?;
-            let policy = state_transaction
-                .world
-                .account_recovery_policies
-                .get(&alias)
-                .cloned()
-                .ok_or_else(|| {
-                    invalid_account_recovery(format!(
-                        "account recovery policy for `{alias:?}` does not exist"
-                    ))
-                })?;
-
-            let mut request = state_transaction
-                .world
-                .account_recovery_requests
-                .get(&alias)
-                .cloned()
-                .ok_or_else(|| {
-                    invalid_account_recovery(format!(
-                        "account recovery request for `{alias:?}` does not exist"
-                    ))
-                })?;
-            if !request.is_pending() {
-                return Err(invalid_account_recovery(format!(
-                    "account recovery request for `{alias:?}` is not pending"
-                )));
-            }
+            let policy = recovery_policy(state_transaction, &alias)?;
+            let mut request = pending_recovery_request(state_transaction, &alias)?;
             if !policy.quorum_reached(&request.approvals) {
                 return Err(invalid_account_recovery(format!(
                     "account recovery request for `{alias:?}` has not reached guardian quorum"
@@ -2361,7 +2320,7 @@ pub mod query {
                 .execute(&ALICE_ID, &mut stx)
                 .unwrap();
 
-            // Register asset definition and mint zero to acc1, one to acc2
+            // Register an explicit zero-balance placeholder for acc1 and mint one to acc2.
             let ad: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
                 DomainId::try_new("wonderland", "universal").unwrap(),
                 "test_coin".parse().unwrap(),
@@ -2375,10 +2334,9 @@ pub mod query {
             .unwrap();
             let a1 = AssetId::new(ad.clone(), acc1.clone());
             let a2 = AssetId::new(ad.clone(), acc2.clone());
-            // minting zero yields an asset entry with zero quantity
-            Mint::asset_quantity(Quantity::zero(), a1)
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
+            stx.world
+                .deposit_numeric_asset(&a1, &Quantity::zero())
+                .expect("zero-balance placeholder inserted");
             Mint::asset_quantity(1u32, a2)
                 .execute(&ALICE_ID, &mut stx)
                 .unwrap();
@@ -2769,508 +2727,438 @@ pub mod query {
             assert_eq!(request.status, AccountRecoveryStatus::Cancelled);
         }
 
-        #[test]
-        fn find_accounts_returns_registered_accounts_for_pass_predicate() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let state = State::new(World::default(), kura, query_handle);
+        #[derive(Clone, Copy)]
+        enum AccountQueryScenario {
+            Pass,
+            Metadata,
+            Id,
+            IdIn,
+            Domain,
+            MixedDomainAndMetadata,
+            MixedIdAndMetadata,
+        }
 
+        fn assert_account_query(scenario: AccountQueryScenario) {
+            let state = State::new(
+                World::default(),
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+            );
             let block = new_dummy_block();
             let mut state_block = state.block(block.as_ref().header());
             let mut stx = state_block.transaction();
-
-            let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-            Register::domain(Domain::new(domain_id.clone()))
+            let wonderland_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
+            let needs_oasis = matches!(
+                scenario,
+                AccountQueryScenario::Domain | AccountQueryScenario::MixedDomainAndMetadata
+            );
+            let oasis_id = needs_oasis.then(|| DomainId::try_new("oasis", "universal").unwrap());
+            Register::domain(Domain::new(wonderland_id.clone()))
                 .execute(&ALICE_ID, &mut stx)
                 .unwrap();
+            if let Some(domain_id) = &oasis_id {
+                Register::domain(Domain::new(domain_id.clone()))
+                    .execute(&ALICE_ID, &mut stx)
+                    .unwrap();
+            }
 
             let (acc1, _) = gen_account_in("wonderland");
-            let (acc2, _) = gen_account_in("wonderland");
-            Register::account(Account::new(acc1.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::account(Account::new(acc2.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
+            let acc2_domain = if matches!(scenario, AccountQueryScenario::Domain) {
+                "oasis"
+            } else {
+                "wonderland"
+            };
+            let (acc2, _) = gen_account_in(acc2_domain);
+            let acc3 = match scenario {
+                AccountQueryScenario::IdIn => Some(gen_account_in("wonderland").0),
+                AccountQueryScenario::MixedDomainAndMetadata => Some(gen_account_in("oasis").0),
+                _ => None,
+            };
+            if needs_oasis {
+                register_labeled_account(
+                    &mut stx,
+                    &ALICE_ID,
+                    &acc1,
+                    &alias_in_domain("hatter", &wonderland_id),
+                );
+                let acc2_domain = oasis_id
+                    .as_ref()
+                    .filter(|_| matches!(scenario, AccountQueryScenario::Domain))
+                    .unwrap_or(&wonderland_id);
+                register_labeled_account(
+                    &mut stx,
+                    &ALICE_ID,
+                    &acc2,
+                    &alias_in_domain("merchant", acc2_domain),
+                );
+                if let Some(acc3) = &acc3 {
+                    register_labeled_account(
+                        &mut stx,
+                        &ALICE_ID,
+                        acc3,
+                        &alias_in_domain("caravan", oasis_id.as_ref().unwrap()),
+                    );
+                }
+            } else {
+                for account_id in [&acc1, &acc2].into_iter().chain(acc3.as_ref()) {
+                    Register::account(Account::new(account_id.clone()))
+                        .execute(&ALICE_ID, &mut stx)
+                        .unwrap();
+                }
+            }
+
+            if matches!(
+                scenario,
+                AccountQueryScenario::Metadata
+                    | AccountQueryScenario::MixedDomainAndMetadata
+                    | AccountQueryScenario::MixedIdAndMetadata
+            ) {
+                let tier_key: Name = "tier".parse().unwrap();
+                for (account_id, tier) in [(&acc1, "gold"), (&acc2, "silver")] {
+                    SetKeyValue::account(account_id.clone(), tier_key.clone(), Json::from(tier))
+                        .execute(&ALICE_ID, &mut stx)
+                        .unwrap();
+                }
+                if matches!(scenario, AccountQueryScenario::MixedDomainAndMetadata) {
+                    SetKeyValue::account(
+                        acc3.as_ref().unwrap().clone(),
+                        tier_key,
+                        Json::from("gold"),
+                    )
+                    .execute(&ALICE_ID, &mut stx)
+                    .unwrap();
+                }
+            }
 
             stx.apply();
             state_block.commit().unwrap();
-
             let view = state.view();
-            let mut results: Vec<_> = FindAccounts
-                .execute(CompoundPredicate::PASS, &view)
-                .unwrap()
-                .map(|account| account.id)
-                .collect();
-            results.sort();
+            let execute = |predicate| {
+                FindAccounts
+                    .execute(predicate, &view)
+                    .unwrap()
+                    .map(|account| account.id)
+                    .collect::<Vec<_>>()
+            };
+            if matches!(scenario, AccountQueryScenario::Domain) {
+                let assert_ids = |predicate, expected| assert_eq!(execute(predicate), expected);
+                assert_ids(
+                    CompoundPredicate::<Account>::build(|p| {
+                        p.equals("domain", wonderland_id.to_string())
+                    }),
+                    vec![acc1.clone()],
+                );
+                assert_ids(
+                    CompoundPredicate::<Account>::build(|p| {
+                        p.in_values("domain", [wonderland_id.to_string()])
+                    }),
+                    vec![acc1.clone()],
+                );
+                let results = execute(CompoundPredicate::<Account>::build(|p| p.exists("domain")));
+                assert_eq!(
+                    results.into_iter().collect::<BTreeSet<_>>(),
+                    BTreeSet::from([acc1, acc2])
+                );
+                return;
+            }
 
-            let mut expected = vec![acc1, acc2];
-            expected.sort();
+            let predicate = match scenario {
+                AccountQueryScenario::Pass => CompoundPredicate::PASS,
+                AccountQueryScenario::Metadata => {
+                    CompoundPredicate::<Account>::build(|p| p.equals("metadata.tier", "gold"))
+                }
+                AccountQueryScenario::Id => {
+                    CompoundPredicate::<Account>::build(|p| p.equals("id", acc2.to_string()))
+                }
+                AccountQueryScenario::IdIn => CompoundPredicate::<Account>::build(|p| {
+                    p.in_values("id", [acc2.to_string(), acc3.as_ref().unwrap().to_string()])
+                }),
+                AccountQueryScenario::MixedDomainAndMetadata => {
+                    CompoundPredicate::<Account>::build(|p| {
+                        p.equals("id.domain", wonderland_id.to_string())
+                            .equals("metadata.tier", "gold")
+                    })
+                }
+                AccountQueryScenario::MixedIdAndMetadata => {
+                    CompoundPredicate::<Account>::build(|p| {
+                        p.equals("id", acc1.to_string())
+                            .equals("metadata.tier", "gold")
+                    })
+                }
+                AccountQueryScenario::Domain => unreachable!(),
+            };
+            let mut results = execute(predicate);
+            let mut expected = match scenario {
+                AccountQueryScenario::Pass => vec![acc1, acc2],
+                AccountQueryScenario::Metadata
+                | AccountQueryScenario::MixedDomainAndMetadata
+                | AccountQueryScenario::MixedIdAndMetadata => vec![acc1],
+                AccountQueryScenario::Id => vec![acc2],
+                AccountQueryScenario::IdIn => vec![acc2, acc3.unwrap()],
+                AccountQueryScenario::Domain => unreachable!(),
+            };
+            if matches!(
+                scenario,
+                AccountQueryScenario::Pass | AccountQueryScenario::IdIn
+            ) {
+                results.sort();
+                expected.sort();
+            }
             assert_eq!(results, expected);
+        }
+
+        #[test]
+        fn find_accounts_returns_registered_accounts_for_pass_predicate() {
+            assert_account_query(AccountQueryScenario::Pass);
         }
 
         #[test]
         fn find_accounts_applies_predicate() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let state = State::new(World::default(), kura, query_handle);
-
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
-            let mut stx = state_block.transaction();
-
-            let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-            Register::domain(Domain::new(domain_id.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            let (acc1, _kp1) = gen_account_in("wonderland");
-            let (acc2, _kp2) = gen_account_in("wonderland");
-            Register::account(Account::new(acc1.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::account(Account::new(acc2.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            let tier_key: Name = "tier".parse().unwrap();
-            SetKeyValue::account(acc1.clone(), tier_key.clone(), Json::from("gold"))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            SetKeyValue::account(acc2.clone(), tier_key, Json::from("silver"))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            stx.apply();
-            state_block.commit().unwrap();
-
-            let view = state.view();
-            let predicate =
-                CompoundPredicate::<Account>::build(|p| p.equals("metadata.tier", "gold"));
-            let results: Vec<_> = FindAccounts
-                .execute(predicate, &view)
-                .unwrap()
-                .map(|account| account.id)
-                .collect();
-            assert_eq!(results, vec![acc1]);
+            assert_account_query(AccountQueryScenario::Metadata);
         }
 
         #[test]
         fn find_accounts_applies_id_literal_predicate() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let state = State::new(World::default(), kura, query_handle);
-
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
-            let mut stx = state_block.transaction();
-
-            let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-            Register::domain(Domain::new(domain_id.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            let (acc1, _kp1) = gen_account_in("wonderland");
-            let (acc2, _kp2) = gen_account_in("wonderland");
-            Register::account(Account::new(acc1.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::account(Account::new(acc2.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            stx.apply();
-            state_block.commit().unwrap();
-
-            let view = state.view();
-            let predicate =
-                CompoundPredicate::<Account>::build(|p| p.equals("id", acc2.to_string()));
-            let results: Vec<_> = FindAccounts
-                .execute(predicate, &view)
-                .unwrap()
-                .map(|account| account.id)
-                .collect();
-            assert_eq!(results, vec![acc2]);
+            assert_account_query(AccountQueryScenario::Id);
         }
 
         #[test]
         fn find_accounts_applies_id_in_literal_predicate() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let state = State::new(World::default(), kura, query_handle);
-
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
-            let mut stx = state_block.transaction();
-
-            let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-            Register::domain(Domain::new(domain_id.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            let (acc1, _kp1) = gen_account_in("wonderland");
-            let (acc2, _kp2) = gen_account_in("wonderland");
-            let (acc3, _kp3) = gen_account_in("wonderland");
-            Register::account(Account::new(acc1.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::account(Account::new(acc2.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::account(Account::new(acc3.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            stx.apply();
-            state_block.commit().unwrap();
-
-            let view = state.view();
-            let predicate = CompoundPredicate::<Account>::build(|p| {
-                p.in_values("id", [acc2.to_string(), acc3.to_string()])
-            });
-            let mut results: Vec<_> = FindAccounts
-                .execute(predicate, &view)
-                .unwrap()
-                .map(|account| account.id)
-                .collect();
-            results.sort();
-            let mut expected = vec![acc2, acc3];
-            expected.sort();
-            assert_eq!(results, expected);
+            assert_account_query(AccountQueryScenario::IdIn);
         }
 
         #[test]
         fn find_accounts_filters_by_domain_with_scope_index() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let state = State::new(World::default(), kura, query_handle);
-
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
-            let mut stx = state_block.transaction();
-
-            let wonderland_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-            let oasis_id: DomainId = DomainId::try_new("oasis", "universal").unwrap();
-            Register::domain(Domain::new(wonderland_id.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::domain(Domain::new(oasis_id.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            let (acc1, _kp1) = gen_account_in("wonderland");
-            let (acc2, _kp2) = gen_account_in("oasis");
-            register_labeled_account(
-                &mut stx,
-                &ALICE_ID,
-                &acc1,
-                &alias_in_domain("hatter", &wonderland_id),
-            );
-            register_labeled_account(
-                &mut stx,
-                &ALICE_ID,
-                &acc2,
-                &alias_in_domain("merchant", &oasis_id),
-            );
-
-            stx.apply();
-            state_block.commit().unwrap();
-
-            let view = state.view();
-            let predicate = CompoundPredicate::<Account>::build(|p| {
-                p.equals("domain", wonderland_id.to_string())
-            });
-            let results: Vec<_> = FindAccounts
-                .execute(predicate, &view)
-                .unwrap()
-                .map(|account| account.id)
-                .collect();
-
-            assert_eq!(results, vec![acc1.clone()]);
-
-            let predicate = CompoundPredicate::<Account>::build(|p| {
-                p.in_values("domain", [wonderland_id.to_string()])
-            });
-            let results: Vec<_> = FindAccounts
-                .execute(predicate, &view)
-                .unwrap()
-                .map(|account| account.id)
-                .collect();
-            assert_eq!(results, vec![acc1.clone()]);
-
-            let predicate = CompoundPredicate::<Account>::build(|p| p.exists("domain"));
-            let results: BTreeSet<_> = FindAccounts
-                .execute(predicate, &view)
-                .unwrap()
-                .map(|account| account.id)
-                .collect();
-            assert_eq!(results, BTreeSet::from([acc1, acc2]));
+            assert_account_query(AccountQueryScenario::Domain);
         }
 
         #[test]
         fn find_accounts_applies_mixed_domain_and_metadata_predicate() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let state = State::new(World::default(), kura, query_handle);
-
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
-            let mut stx = state_block.transaction();
-
-            let wonderland_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-            let oasis_id: DomainId = DomainId::try_new("oasis", "universal").unwrap();
-            Register::domain(Domain::new(wonderland_id.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::domain(Domain::new(oasis_id.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            let (acc1, _kp1) = gen_account_in("wonderland");
-            let (acc2, _kp2) = gen_account_in("wonderland");
-            let (acc3, _kp3) = gen_account_in("oasis");
-            register_labeled_account(
-                &mut stx,
-                &ALICE_ID,
-                &acc1,
-                &alias_in_domain("hatter", &wonderland_id),
-            );
-            register_labeled_account(
-                &mut stx,
-                &ALICE_ID,
-                &acc2,
-                &alias_in_domain("merchant", &wonderland_id),
-            );
-            register_labeled_account(
-                &mut stx,
-                &ALICE_ID,
-                &acc3,
-                &alias_in_domain("caravan", &oasis_id),
-            );
-
-            let tier_key: Name = "tier".parse().unwrap();
-            SetKeyValue::account(acc1.clone(), tier_key.clone(), Json::from("gold"))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            SetKeyValue::account(acc2.clone(), tier_key.clone(), Json::from("silver"))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            SetKeyValue::account(acc3, tier_key, Json::from("gold"))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            stx.apply();
-            state_block.commit().unwrap();
-
-            let view = state.view();
-            let predicate = CompoundPredicate::<Account>::build(|p| {
-                p.equals("id.domain", wonderland_id.to_string())
-                    .equals("metadata.tier", "gold")
-            });
-            let results: Vec<_> = FindAccounts
-                .execute(predicate, &view)
-                .unwrap()
-                .map(|account| account.id)
-                .collect();
-
-            assert_eq!(results, vec![acc1]);
+            assert_account_query(AccountQueryScenario::MixedDomainAndMetadata);
         }
 
         #[test]
         fn find_accounts_applies_mixed_id_and_metadata_predicate() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let state = State::new(World::default(), kura, query_handle);
-
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
-            let mut stx = state_block.transaction();
-
-            let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-            Register::domain(Domain::new(domain_id.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            let (acc1, _kp1) = gen_account_in("wonderland");
-            let (acc2, _kp2) = gen_account_in("wonderland");
-            Register::account(Account::new(acc1.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::account(Account::new(acc2.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            let tier_key: Name = "tier".parse().unwrap();
-            SetKeyValue::account(acc1.clone(), tier_key.clone(), Json::from("gold"))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            SetKeyValue::account(acc2.clone(), tier_key, Json::from("silver"))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            stx.apply();
-            state_block.commit().unwrap();
-
-            let view = state.view();
-            let predicate = CompoundPredicate::<Account>::build(|p| {
-                p.equals("id", acc1.to_string())
-                    .equals("metadata.tier", "gold")
-            });
-            let results: Vec<_> = FindAccounts
-                .execute(predicate, &view)
-                .unwrap()
-                .map(|account| account.id)
-                .collect();
-            assert_eq!(results, vec![acc1]);
+            assert_account_query(AccountQueryScenario::MixedIdAndMetadata);
         }
 
-        #[test]
-        fn find_account_ids_uses_direct_id_lookup_for_id_predicates() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let state = State::new(World::default(), kura, query_handle);
-
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
-            let mut stx = state_block.transaction();
-
-            let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-            Register::domain(Domain::new(domain_id.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            let (acc1, _kp1) = gen_account_in("wonderland");
-            let (acc2, _kp2) = gen_account_in("wonderland");
-            let (acc3, _kp3) = gen_account_in("wonderland");
-            for account_id in [&acc1, &acc2, &acc3] {
-                Register::account(Account::new(account_id.clone()))
-                    .execute(&ALICE_ID, &mut stx)
-                    .unwrap();
-            }
-
-            stx.apply();
-            state_block.commit().unwrap();
-
-            let view = state.view();
-            let predicate = CompoundPredicate::<AccountId>::build(|p| {
-                p.in_values("id", [acc1.to_string(), acc3.to_string()])
-            });
-            let mut results: Vec<_> = FindAccountIds.execute(predicate, &view).unwrap().collect();
-            results.sort();
-
-            let mut expected = vec![acc1, acc3];
-            expected.sort();
-            assert_eq!(results, expected);
+        #[derive(Clone, Copy)]
+        enum AccountIdQueryScenario {
+            Direct,
+            CandidateWithExists,
         }
 
-        #[test]
-        fn find_account_ids_uses_candidate_lookup_for_id_predicates_with_exists() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let state = State::new(World::default(), kura, query_handle);
-
+        fn assert_account_id_query(scenario: AccountIdQueryScenario) {
+            let state = State::new(
+                World::default(),
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+            );
             let block = new_dummy_block();
             let mut state_block = state.block(block.as_ref().header());
             let mut stx = state_block.transaction();
-
-            let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
+            let domain_id = DomainId::try_new("wonderland", "universal").unwrap();
             Register::domain(Domain::new(domain_id))
                 .execute(&ALICE_ID, &mut stx)
                 .unwrap();
 
-            let (acc1, _kp1) = gen_account_in("wonderland");
-            let (acc2, _kp2) = gen_account_in("wonderland");
-            for account_id in [&acc1, &acc2] {
+            let acc1 = gen_account_in("wonderland").0;
+            let acc2 = gen_account_in("wonderland").0;
+            let acc3 = matches!(scenario, AccountIdQueryScenario::Direct)
+                .then(|| gen_account_in("wonderland").0);
+            for account_id in [&acc1, &acc2].into_iter().chain(acc3.as_ref()) {
                 Register::account(Account::new(account_id.clone()))
                     .execute(&ALICE_ID, &mut stx)
                     .unwrap();
             }
-
             stx.apply();
             state_block.commit().unwrap();
 
-            let view = state.view();
-            let predicate = CompoundPredicate::<AccountId>::build(|p| {
-                p.in_values(
-                    "id",
-                    [
-                        acc1.to_string(),
-                        "not-an-account-id".to_owned(),
-                        acc2.to_string(),
-                    ],
-                )
-                .exists("id")
-            });
-            let mut results: Vec<_> = FindAccountIds.execute(predicate, &view).unwrap().collect();
+            let predicate = match scenario {
+                AccountIdQueryScenario::Direct => CompoundPredicate::<AccountId>::build(|p| {
+                    p.in_values("id", [acc1.to_string(), acc3.as_ref().unwrap().to_string()])
+                }),
+                AccountIdQueryScenario::CandidateWithExists => {
+                    CompoundPredicate::<AccountId>::build(|p| {
+                        p.in_values(
+                            "id",
+                            [
+                                acc1.to_string(),
+                                "not-an-account-id".to_owned(),
+                                acc2.to_string(),
+                            ],
+                        )
+                        .exists("id")
+                    })
+                }
+            };
+            let mut results: Vec<_> = FindAccountIds
+                .execute(predicate, &state.view())
+                .unwrap()
+                .collect();
             results.sort();
-
-            let mut expected = vec![acc1, acc2];
+            let selected = acc3.unwrap_or(acc2);
+            let mut expected = vec![acc1, selected];
             expected.sort();
             assert_eq!(results, expected);
         }
 
         #[test]
-        fn find_accounts_with_asset_applies_predicate() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let state = State::new(World::default(), kura, query_handle);
+        fn find_account_ids_uses_direct_id_lookup_for_id_predicates() {
+            assert_account_id_query(AccountIdQueryScenario::Direct);
+        }
 
+        #[test]
+        fn find_account_ids_uses_candidate_lookup_for_id_predicates_with_exists() {
+            assert_account_id_query(AccountIdQueryScenario::CandidateWithExists);
+        }
+
+        #[derive(Clone, Copy)]
+        enum AccountAssetQueryScenario {
+            Metadata,
+            Domain,
+            Id,
+            IdIn,
+            MixedIdAndMetadata,
+        }
+
+        fn assert_accounts_with_asset_query(scenario: AccountAssetQueryScenario) {
+            let state = State::new(
+                World::default(),
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+            );
             let block = new_dummy_block();
             let mut state_block = state.block(block.as_ref().header());
             let mut stx = state_block.transaction();
 
-            let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-            Register::domain(Domain::new(domain_id.clone()))
+            let wonderland_id =
+                DomainId::try_new("wonderland", "universal").expect("wonderland domain");
+            Register::domain(Domain::new(wonderland_id.clone()))
                 .execute(&ALICE_ID, &mut stx)
-                .unwrap();
+                .expect("register wonderland domain");
+            let oasis_id = matches!(scenario, AccountAssetQueryScenario::Domain)
+                .then(|| DomainId::try_new("oasis", "universal").expect("oasis domain"));
+            if let Some(domain_id) = &oasis_id {
+                Register::domain(Domain::new(domain_id.clone()))
+                    .execute(&ALICE_ID, &mut stx)
+                    .expect("register oasis domain");
+            }
 
-            let (acc1, _kp1) = gen_account_in("wonderland");
-            let (acc2, _kp2) = gen_account_in("wonderland");
-            Register::account(Account::new(acc1.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::account(Account::new(acc2.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
+            let (first_account, _) = gen_account_in("wonderland");
+            let (second_account, _) = gen_account_in(if oasis_id.is_some() {
+                "oasis"
+            } else {
+                "wonderland"
+            });
+            if let Some(domain_id) = &oasis_id {
+                register_labeled_account(
+                    &mut stx,
+                    &ALICE_ID,
+                    &first_account,
+                    &alias_in_domain("hatter", &wonderland_id),
+                );
+                register_labeled_account(
+                    &mut stx,
+                    &ALICE_ID,
+                    &second_account,
+                    &alias_in_domain("merchant", domain_id),
+                );
+            } else {
+                for account_id in [&first_account, &second_account] {
+                    Register::account(Account::new(account_id.clone()))
+                        .execute(&ALICE_ID, &mut stx)
+                        .expect("register query account");
+                }
+            }
+            let third_account = matches!(scenario, AccountAssetQueryScenario::IdIn).then(|| {
+                let account_id = gen_account_in("wonderland").0;
+                Register::account(Account::new(account_id.clone()))
+                    .execute(&ALICE_ID, &mut stx)
+                    .expect("register unmatched query account");
+                account_id
+            });
 
-            let ad: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-                DomainId::try_new("wonderland", "universal").unwrap(),
-                "test_coin".parse().unwrap(),
-            );
+            let definition_id =
+                AssetDefinitionId::new(wonderland_id.clone(), "test_coin".parse().unwrap());
             Register::asset_definition({
-                let __asset_definition_id = ad.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
+                let definition_id = definition_id.clone();
+                AssetDefinition::numeric(definition_id.clone())
+                    .with_name(definition_id.name().to_string())
             })
             .execute(&ALICE_ID, &mut stx)
-            .unwrap();
-            Mint::asset_quantity(1u32, AssetId::new(ad.clone(), acc1.clone()))
+            .expect("register query asset definition");
+            for account_id in [&first_account, &second_account] {
+                Mint::asset_quantity(
+                    1_u32,
+                    AssetId::new(definition_id.clone(), account_id.clone()),
+                )
                 .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Mint::asset_quantity(1u32, AssetId::new(ad.clone(), acc2.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
+                .expect("mint query asset");
+            }
 
-            let tier_key: Name = "tier".parse().unwrap();
-            SetKeyValue::account(acc1.clone(), tier_key.clone(), Json::from("gold"))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            SetKeyValue::account(acc2.clone(), tier_key, Json::from("silver"))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
+            if matches!(
+                scenario,
+                AccountAssetQueryScenario::Metadata | AccountAssetQueryScenario::MixedIdAndMetadata
+            ) {
+                let tier_key: Name = "tier".parse().unwrap();
+                for (account_id, tier) in [
+                    (first_account.clone(), "gold"),
+                    (second_account.clone(), "silver"),
+                ] {
+                    SetKeyValue::account(account_id, tier_key.clone(), Json::from(tier))
+                        .execute(&ALICE_ID, &mut stx)
+                        .expect("set account tier");
+                }
+            }
 
             stx.apply();
             state_block.commit().unwrap();
 
-            let view = state.view();
-            let predicate =
-                CompoundPredicate::<Account>::build(|p| p.equals("metadata.tier", "gold"));
-            let results: Vec<_> = FindAccountsWithAsset::new(ad)
-                .execute(predicate, &view)
+            let predicate = match scenario {
+                AccountAssetQueryScenario::Metadata => {
+                    CompoundPredicate::<Account>::build(|p| p.equals("metadata.tier", "gold"))
+                }
+                AccountAssetQueryScenario::Domain => CompoundPredicate::<Account>::build(|p| {
+                    p.equals("domain", wonderland_id.to_string())
+                }),
+                AccountAssetQueryScenario::Id => CompoundPredicate::<Account>::build(|p| {
+                    p.equals("id", second_account.to_string())
+                }),
+                AccountAssetQueryScenario::IdIn => {
+                    let third_account =
+                        third_account.expect("ID-in scenario creates a third account");
+                    CompoundPredicate::<Account>::build(|p| {
+                        p.in_values(
+                            "id",
+                            [second_account.to_string(), third_account.to_string()],
+                        )
+                    })
+                }
+                AccountAssetQueryScenario::MixedIdAndMetadata => {
+                    CompoundPredicate::<Account>::build(|p| {
+                        p.equals("id", first_account.to_string())
+                            .equals("metadata.tier", "gold")
+                    })
+                }
+            };
+            let results: Vec<_> = FindAccountsWithAsset::new(definition_id)
+                .execute(predicate, &state.view())
                 .unwrap()
                 .map(|account| account.id)
                 .collect();
-            assert_eq!(results, vec![acc1]);
+            let expected = match scenario {
+                AccountAssetQueryScenario::Id | AccountAssetQueryScenario::IdIn => second_account,
+                AccountAssetQueryScenario::Metadata
+                | AccountAssetQueryScenario::Domain
+                | AccountAssetQueryScenario::MixedIdAndMetadata => first_account,
+            };
+            assert_eq!(results, vec![expected]);
+        }
+
+        #[test]
+        fn find_accounts_with_asset_applies_predicate() {
+            assert_accounts_with_asset_query(AccountAssetQueryScenario::Metadata);
         }
 
         #[test]
@@ -3333,690 +3221,314 @@ pub mod query {
 
         #[test]
         fn find_accounts_with_asset_filters_by_domain_with_scope_index() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let state = State::new(World::default(), kura, query_handle);
-
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
-            let mut stx = state_block.transaction();
-
-            let wonderland_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-            let oasis_id: DomainId = DomainId::try_new("oasis", "universal").unwrap();
-            Register::domain(Domain::new(wonderland_id.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::domain(Domain::new(oasis_id.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            let (acc1, _kp1) = gen_account_in("wonderland");
-            let (acc2, _kp2) = gen_account_in("oasis");
-            register_labeled_account(
-                &mut stx,
-                &ALICE_ID,
-                &acc1,
-                &alias_in_domain("hatter", &wonderland_id),
-            );
-            register_labeled_account(
-                &mut stx,
-                &ALICE_ID,
-                &acc2,
-                &alias_in_domain("merchant", &oasis_id),
-            );
-
-            let ad: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-                wonderland_id.clone(),
-                "test_coin".parse().unwrap(),
-            );
-            Register::asset_definition({
-                let __asset_definition_id = ad.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .execute(&ALICE_ID, &mut stx)
-            .unwrap();
-            Mint::asset_quantity(1u32, AssetId::new(ad.clone(), acc1.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Mint::asset_quantity(1u32, AssetId::new(ad.clone(), acc2.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            stx.apply();
-            state_block.commit().unwrap();
-
-            let view = state.view();
-            let predicate = CompoundPredicate::<Account>::build(|p| {
-                p.equals("domain", wonderland_id.to_string())
-            });
-            let results: Vec<_> = FindAccountsWithAsset::new(ad)
-                .execute(predicate, &view)
-                .unwrap()
-                .map(|account| account.id)
-                .collect();
-
-            assert_eq!(results, vec![acc1]);
+            assert_accounts_with_asset_query(AccountAssetQueryScenario::Domain);
         }
 
         #[test]
         fn find_accounts_with_asset_applies_id_literal_predicate() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let state = State::new(World::default(), kura, query_handle);
-
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
-            let mut stx = state_block.transaction();
-
-            let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-            Register::domain(Domain::new(domain_id.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            let (acc1, _kp1) = gen_account_in("wonderland");
-            let (acc2, _kp2) = gen_account_in("wonderland");
-            Register::account(Account::new(acc1.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::account(Account::new(acc2.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            let ad: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-                DomainId::try_new("wonderland", "universal").unwrap(),
-                "test_coin".parse().unwrap(),
-            );
-            Register::asset_definition({
-                let __asset_definition_id = ad.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .execute(&ALICE_ID, &mut stx)
-            .unwrap();
-            Mint::asset_quantity(1u32, AssetId::new(ad.clone(), acc1.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Mint::asset_quantity(1u32, AssetId::new(ad.clone(), acc2.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            stx.apply();
-            state_block.commit().unwrap();
-
-            let view = state.view();
-            let predicate =
-                CompoundPredicate::<Account>::build(|p| p.equals("id", acc2.to_string()));
-            let results: Vec<_> = FindAccountsWithAsset::new(ad)
-                .execute(predicate, &view)
-                .unwrap()
-                .map(|account| account.id)
-                .collect();
-            assert_eq!(results, vec![acc2]);
+            assert_accounts_with_asset_query(AccountAssetQueryScenario::Id);
         }
 
         #[test]
         fn find_accounts_with_asset_applies_id_in_literal_predicate() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let state = State::new(World::default(), kura, query_handle);
-
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
-            let mut stx = state_block.transaction();
-
-            let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-            Register::domain(Domain::new(domain_id.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            let (acc1, _kp1) = gen_account_in("wonderland");
-            let (acc2, _kp2) = gen_account_in("wonderland");
-            let (acc3, _kp3) = gen_account_in("wonderland");
-            Register::account(Account::new(acc1.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::account(Account::new(acc2.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::account(Account::new(acc3.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            let ad: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-                DomainId::try_new("wonderland", "universal").unwrap(),
-                "test_coin".parse().unwrap(),
-            );
-            Register::asset_definition({
-                let __asset_definition_id = ad.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .execute(&ALICE_ID, &mut stx)
-            .unwrap();
-            Mint::asset_quantity(1u32, AssetId::new(ad.clone(), acc1.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Mint::asset_quantity(1u32, AssetId::new(ad.clone(), acc2.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            stx.apply();
-            state_block.commit().unwrap();
-
-            let view = state.view();
-            let predicate = CompoundPredicate::<Account>::build(|p| {
-                p.in_values("id", [acc2.to_string(), acc3.to_string()])
-            });
-            let results: Vec<_> = FindAccountsWithAsset::new(ad)
-                .execute(predicate, &view)
-                .unwrap()
-                .map(|account| account.id)
-                .collect();
-            assert_eq!(results, vec![acc2]);
+            assert_accounts_with_asset_query(AccountAssetQueryScenario::IdIn);
         }
 
         #[test]
         fn find_accounts_with_asset_applies_mixed_id_and_metadata_predicate() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let state = State::new(World::default(), kura, query_handle);
+            assert_accounts_with_asset_query(AccountAssetQueryScenario::MixedIdAndMetadata);
+        }
+
+        #[derive(Clone, Copy)]
+        enum AliasQueryScenario {
+            PrimaryBindings,
+            DynamicDataspace,
+            MismatchedFilter,
+            FindPrimary,
+            RootDataspace,
+        }
+
+        fn assert_alias_query(scenario: AliasQueryScenario) {
+            let linked_domain = DomainId::try_new("banka", "universal").unwrap();
+            let is_primary = matches!(
+                scenario,
+                AliasQueryScenario::PrimaryBindings
+                    | AliasQueryScenario::MismatchedFilter
+                    | AliasQueryScenario::FindPrimary
+            );
+            let mut world = World::default();
+            seed_authority_account(&mut world, &ALICE_ID);
+            if is_primary {
+                seed_domain_name_lease(&mut world, &ALICE_ID, &linked_domain);
+            }
+            let state = State::new(
+                world,
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+            );
+            if !matches!(scenario, AliasQueryScenario::DynamicDataspace) {
+                state.nexus.write().dataspace_catalog =
+                    iroha_data_model::nexus::DataSpaceCatalog::new(vec![
+                        iroha_data_model::nexus::DataSpaceMetadata::default(),
+                        iroha_data_model::nexus::DataSpaceMetadata {
+                            id: iroha_data_model::nexus::DataSpaceId::new(9),
+                            alias: "centralbank".to_owned(),
+                            description: None,
+                            fault_tolerance: 1,
+                        },
+                    ])
+                    .expect("catalog");
+            }
 
             let block = new_dummy_block();
             let mut state_block = state.block(block.as_ref().header());
             let mut stx = state_block.transaction();
-
-            let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-            Register::domain(Domain::new(domain_id.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            let (acc1, _kp1) = gen_account_in("wonderland");
-            let (acc2, _kp2) = gen_account_in("wonderland");
-            Register::account(Account::new(acc1.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::account(Account::new(acc2.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            let ad: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-                DomainId::try_new("wonderland", "universal").unwrap(),
-                "test_coin".parse().unwrap(),
-            );
-            Register::asset_definition({
-                let __asset_definition_id = ad.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .execute(&ALICE_ID, &mut stx)
-            .unwrap();
-            Mint::asset_quantity(1u32, AssetId::new(ad.clone(), acc1.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Mint::asset_quantity(1u32, AssetId::new(ad.clone(), acc2.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            let tier_key: Name = "tier".parse().unwrap();
-            SetKeyValue::account(acc1.clone(), tier_key.clone(), Json::from("gold"))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            SetKeyValue::account(acc2.clone(), tier_key, Json::from("silver"))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
+            let (account_id, alias) = if is_primary {
+                if matches!(scenario, AliasQueryScenario::FindPrimary) {
+                    Register::domain(Domain::new(linked_domain.clone()))
+                        .execute(&ALICE_ID, &mut stx)
+                        .unwrap();
+                } else {
+                    stx.world.domains.insert(
+                        linked_domain.clone(),
+                        Domain::new(linked_domain.clone()).build(&ALICE_ID),
+                    );
+                }
+                let dataspace = iroha_data_model::nexus::DataSpaceId::new(9);
+                seed_manage_account_alias_permissions(
+                    &mut stx,
+                    &ALICE_ID,
+                    &linked_domain,
+                    dataspace,
+                );
+                let account_id = gen_account_in("banka").0;
+                let alias = AccountAlias::new_in_dataspace(
+                    "merchant".parse().expect("label"),
+                    Some(alias_domain(&linked_domain)),
+                    dataspace,
+                );
+                seed_account_alias_lease(&mut stx, &account_id, &alias);
+                let account = Account::new(account_id.clone())
+                    .with_label(Some(alias.clone()))
+                    .build(&account_id);
+                let (stored_account_id, stored_value) =
+                    iroha_data_model::IntoKeyValue::into_key_value(account);
+                stx.world.accounts.insert(stored_account_id, stored_value);
+                stx.world
+                    .insert_account_alias_binding(alias.clone(), account_id.clone());
+                stx.world.account_rekey_records.insert(
+                    alias.clone(),
+                    AccountRekeyRecord::new(alias.clone(), account_id.clone()),
+                );
+                (account_id, alias)
+            } else if matches!(scenario, AliasQueryScenario::DynamicDataspace) {
+                let dataspace = iroha_data_model::nexus::DataSpaceId::new(42);
+                seed_dynamic_dataspace_name_lease(&mut stx, &ALICE_ID, "paynet", dataspace);
+                let alias = AccountAlias::domainless("merchant".parse().expect("label"), dataspace);
+                seed_account_alias_lease(&mut stx, &ALICE_ID, &alias);
+                stx.world
+                    .insert_account_alias_binding(alias.clone(), ALICE_ID.clone());
+                stx.world.account_rekey_records.insert(
+                    alias.clone(),
+                    AccountRekeyRecord::new(alias.clone(), ALICE_ID.clone()),
+                );
+                (ALICE_ID.clone(), alias)
+            } else {
+                let dataspace = iroha_data_model::nexus::DataSpaceId::new(9);
+                seed_manage_account_alias_dataspace_permission(&mut stx, &ALICE_ID, dataspace);
+                let account_id = gen_account_in("wonderland").0;
+                let alias = AccountAlias::new_in_dataspace(
+                    "merchant".parse().expect("label"),
+                    None,
+                    dataspace,
+                );
+                seed_account_alias_lease(&mut stx, &account_id, &alias);
+                Register::account(Account::new(account_id.clone()).with_label(Some(alias.clone())))
+                    .execute(&ALICE_ID, &mut stx)
+                    .unwrap();
+                (account_id, alias)
+            };
 
             stx.apply();
             state_block.commit().unwrap();
-
             let view = state.view();
-            let predicate = CompoundPredicate::<Account>::build(|p| {
-                p.equals("id", acc1.to_string())
-                    .equals("metadata.tier", "gold")
-            });
-            let results: Vec<_> = FindAccountsWithAsset::new(ad)
-                .execute(predicate, &view)
-                .unwrap()
-                .map(|account| account.id)
-                .collect();
-            assert_eq!(results, vec![acc1]);
+            match scenario {
+                AliasQueryScenario::FindPrimary => {
+                    let account = FindAccountByAlias::new(alias).execute(&view).unwrap();
+                    assert_eq!(account.id(), &account_id);
+                }
+                AliasQueryScenario::MismatchedFilter => {
+                    let aliases = FindAliasesByAccountId::new(
+                        account_id,
+                        Some("centralbank".to_owned()),
+                        Some("bankb".to_owned()),
+                    )
+                    .execute(&view)
+                    .unwrap();
+                    assert!(aliases.is_empty());
+                }
+                scenario => {
+                    let (dataspace, domain, expected_alias, expected_primary) = match scenario {
+                        AliasQueryScenario::PrimaryBindings => (
+                            "centralbank",
+                            Some("banka"),
+                            "merchant@banka.centralbank",
+                            true,
+                        ),
+                        AliasQueryScenario::DynamicDataspace => {
+                            ("paynet", None, "merchant@paynet", false)
+                        }
+                        AliasQueryScenario::RootDataspace => {
+                            ("centralbank", None, "merchant@centralbank", true)
+                        }
+                        _ => unreachable!(),
+                    };
+                    let aliases = FindAliasesByAccountId::new(
+                        account_id,
+                        Some(dataspace.to_owned()),
+                        domain.map(str::to_owned),
+                    )
+                    .execute(&view)
+                    .unwrap();
+                    assert_eq!(aliases.len(), 1);
+                    assert_eq!(aliases[0].alias, expected_alias);
+                    assert_eq!(aliases[0].dataspace, dataspace);
+                    assert_eq!(aliases[0].domain.as_deref(), domain);
+                    assert_eq!(aliases[0].is_primary, expected_primary);
+                }
+            }
         }
 
         #[test]
         fn find_aliases_by_account_id_returns_primary_alias_bindings() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let linked_domain: DomainId = DomainId::try_new("banka", "universal").unwrap();
-            let mut world = World::default();
-            seed_domain_name_lease(&mut world, &ALICE_ID, &linked_domain);
-            seed_authority_account(&mut world, &ALICE_ID);
-            let state = State::new(world, kura, query_handle);
-            state.nexus.write().dataspace_catalog =
-                iroha_data_model::nexus::DataSpaceCatalog::new(vec![
-                    iroha_data_model::nexus::DataSpaceMetadata::default(),
-                    iroha_data_model::nexus::DataSpaceMetadata {
-                        id: iroha_data_model::nexus::DataSpaceId::new(9),
-                        alias: "centralbank".to_owned(),
-                        description: None,
-                        fault_tolerance: 1,
-                    },
-                ])
-                .expect("catalog");
-
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
-            let mut stx = state_block.transaction();
-
-            stx.world.domains.insert(
-                linked_domain.clone(),
-                Domain::new(linked_domain.clone()).build(&ALICE_ID),
-            );
-            seed_manage_account_alias_permissions(
-                &mut stx,
-                &ALICE_ID,
-                &linked_domain,
-                iroha_data_model::nexus::DataSpaceId::new(9),
-            );
-
-            let (account_id, _) = gen_account_in("banka");
-            let primary_label = AccountAlias::new_in_dataspace(
-                "merchant".parse().expect("label"),
-                Some(alias_domain(&linked_domain)),
-                iroha_data_model::nexus::DataSpaceId::new(9),
-            );
-            seed_account_alias_lease(&mut stx, &account_id, &primary_label);
-            let account = Account::new(account_id.clone())
-                .with_label(Some(primary_label.clone()))
-                .build(&account_id);
-            let (stored_account_id, stored_value) =
-                iroha_data_model::IntoKeyValue::into_key_value(account);
-            stx.world.accounts.insert(stored_account_id, stored_value);
-            stx.world
-                .insert_account_alias_binding(primary_label.clone(), account_id.clone());
-            stx.world.account_rekey_records.insert(
-                primary_label.clone(),
-                AccountRekeyRecord::new(primary_label.clone(), account_id.clone()),
-            );
-
-            stx.apply();
-            state_block.commit().unwrap();
-
-            let view = state.view();
-            let aliases = FindAliasesByAccountId::new(
-                account_id.clone(),
-                Some("centralbank".to_owned()),
-                Some("banka".to_owned()),
-            )
-            .execute(&view)
-            .unwrap();
-            assert_eq!(aliases.len(), 1);
-            assert_eq!(aliases[0].alias, "merchant@banka.centralbank");
-            assert_eq!(aliases[0].dataspace, "centralbank");
-            assert_eq!(aliases[0].domain.as_deref(), Some("banka"));
-            assert!(aliases[0].is_primary);
+            assert_alias_query(AliasQueryScenario::PrimaryBindings);
         }
 
         #[test]
         fn find_aliases_by_account_id_resolves_dynamic_only_dataspace() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let mut world = World::default();
-            seed_authority_account(&mut world, &ALICE_ID);
-            let state = State::new(world, kura, query_handle);
-
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
-            let mut stx = state_block.transaction();
-            let dataspace = iroha_data_model::nexus::DataSpaceId::new(42);
-            seed_dynamic_dataspace_name_lease(&mut stx, &ALICE_ID, "paynet", dataspace);
-            let alias = AccountAlias::domainless("merchant".parse().expect("label"), dataspace);
-            seed_account_alias_lease(&mut stx, &ALICE_ID, &alias);
-            stx.world
-                .insert_account_alias_binding(alias.clone(), ALICE_ID.clone());
-            stx.world.account_rekey_records.insert(
-                alias.clone(),
-                AccountRekeyRecord::new(alias, ALICE_ID.clone()),
-            );
-
-            stx.apply();
-            state_block.commit().unwrap();
-
-            let aliases =
-                FindAliasesByAccountId::new(ALICE_ID.clone(), Some("paynet".to_owned()), None)
-                    .execute(&state.view())
-                    .expect("dynamic-only dataspace filter should resolve");
-            assert_eq!(aliases.len(), 1);
-            assert_eq!(aliases[0].alias, "merchant@paynet");
-            assert_eq!(aliases[0].dataspace, "paynet");
-            assert_eq!(aliases[0].domain, None);
-            assert!(!aliases[0].is_primary);
+            assert_alias_query(AliasQueryScenario::DynamicDataspace);
         }
 
         #[test]
         fn find_aliases_by_account_id_returns_empty_when_filters_do_not_match() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let linked_domain: DomainId = DomainId::try_new("banka", "universal").unwrap();
-            let mut world = World::default();
-            seed_domain_name_lease(&mut world, &ALICE_ID, &linked_domain);
-            seed_authority_account(&mut world, &ALICE_ID);
-            let state = State::new(world, kura, query_handle);
-            state.nexus.write().dataspace_catalog =
-                iroha_data_model::nexus::DataSpaceCatalog::new(vec![
-                    iroha_data_model::nexus::DataSpaceMetadata::default(),
-                    iroha_data_model::nexus::DataSpaceMetadata {
-                        id: iroha_data_model::nexus::DataSpaceId::new(9),
-                        alias: "centralbank".to_owned(),
-                        description: None,
-                        fault_tolerance: 1,
-                    },
-                ])
-                .expect("catalog");
-
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
-            let mut stx = state_block.transaction();
-
-            stx.world.domains.insert(
-                linked_domain.clone(),
-                Domain::new(linked_domain.clone()).build(&ALICE_ID),
-            );
-            seed_manage_account_alias_permissions(
-                &mut stx,
-                &ALICE_ID,
-                &linked_domain,
-                iroha_data_model::nexus::DataSpaceId::new(9),
-            );
-
-            let (account_id, _) = gen_account_in("banka");
-            let primary_label = AccountAlias::new_in_dataspace(
-                "merchant".parse().expect("label"),
-                Some(alias_domain(&linked_domain)),
-                iroha_data_model::nexus::DataSpaceId::new(9),
-            );
-            seed_account_alias_lease(&mut stx, &account_id, &primary_label);
-            let account = Account::new(account_id.clone())
-                .with_label(Some(primary_label.clone()))
-                .build(&account_id);
-            let (stored_account_id, stored_value) =
-                iroha_data_model::IntoKeyValue::into_key_value(account);
-            stx.world.accounts.insert(stored_account_id, stored_value);
-            stx.world
-                .insert_account_alias_binding(primary_label.clone(), account_id.clone());
-            stx.world.account_rekey_records.insert(
-                primary_label.clone(),
-                AccountRekeyRecord::new(primary_label.clone(), account_id.clone()),
-            );
-
-            stx.apply();
-            state_block.commit().unwrap();
-
-            let view = state.view();
-            let aliases = FindAliasesByAccountId::new(
-                account_id,
-                Some("centralbank".to_owned()),
-                Some("bankb".to_owned()),
-            )
-            .execute(&view)
-            .unwrap();
-            assert!(aliases.is_empty());
+            assert_alias_query(AliasQueryScenario::MismatchedFilter);
         }
 
         #[test]
         fn find_account_by_alias_resolves_primary_alias() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let linked_domain: DomainId = DomainId::try_new("banka", "universal").unwrap();
-            let mut world = World::default();
-            seed_domain_name_lease(&mut world, &ALICE_ID, &linked_domain);
-            seed_authority_account(&mut world, &ALICE_ID);
-            let state = State::new(world, kura, query_handle);
-            state.nexus.write().dataspace_catalog =
-                iroha_data_model::nexus::DataSpaceCatalog::new(vec![
-                    iroha_data_model::nexus::DataSpaceMetadata::default(),
-                    iroha_data_model::nexus::DataSpaceMetadata {
-                        id: iroha_data_model::nexus::DataSpaceId::new(9),
-                        alias: "centralbank".to_owned(),
-                        description: None,
-                        fault_tolerance: 1,
-                    },
-                ])
-                .expect("catalog");
-
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
-            let mut stx = state_block.transaction();
-
-            Register::domain(Domain::new(linked_domain.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            seed_manage_account_alias_permissions(
-                &mut stx,
-                &ALICE_ID,
-                &linked_domain,
-                iroha_data_model::nexus::DataSpaceId::new(9),
-            );
-
-            let (account_id, _) = gen_account_in("banka");
-            let primary_label = AccountAlias::new_in_dataspace(
-                "merchant".parse().expect("label"),
-                Some(alias_domain(&linked_domain)),
-                iroha_data_model::nexus::DataSpaceId::new(9),
-            );
-            seed_account_alias_lease(&mut stx, &account_id, &primary_label);
-            let account = Account::new(account_id.clone())
-                .with_label(Some(primary_label.clone()))
-                .build(&account_id);
-            let (stored_account_id, stored_value) =
-                iroha_data_model::IntoKeyValue::into_key_value(account);
-            stx.world.accounts.insert(stored_account_id, stored_value);
-            stx.world
-                .insert_account_alias_binding(primary_label.clone(), account_id.clone());
-            stx.world.account_rekey_records.insert(
-                primary_label.clone(),
-                AccountRekeyRecord::new(primary_label.clone(), account_id.clone()),
-            );
-
-            stx.apply();
-            state_block.commit().unwrap();
-
-            let view = state.view();
-            let account = FindAccountByAlias::new(primary_label)
-                .execute(&view)
-                .unwrap();
-            assert_eq!(account.id(), &account_id);
+            assert_alias_query(AliasQueryScenario::FindPrimary);
         }
 
         #[test]
         fn find_aliases_by_account_id_returns_root_dataspace_alias_without_domain() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let mut world = World::default();
-            seed_authority_account(&mut world, &ALICE_ID);
-            let state = State::new(world, kura, query_handle);
-            state.nexus.write().dataspace_catalog =
-                iroha_data_model::nexus::DataSpaceCatalog::new(vec![
-                    iroha_data_model::nexus::DataSpaceMetadata::default(),
-                    iroha_data_model::nexus::DataSpaceMetadata {
-                        id: iroha_data_model::nexus::DataSpaceId::new(9),
-                        alias: "centralbank".to_owned(),
-                        description: None,
-                        fault_tolerance: 1,
-                    },
-                ])
-                .expect("catalog");
+            assert_alias_query(AliasQueryScenario::RootDataspace);
+        }
 
+        #[derive(Clone, Copy)]
+        enum TransferAssetDefinitionScenario {
+            Unauthorized,
+            SourceOwner,
+        }
+
+        fn assert_transfer_asset_definition(scenario: TransferAssetDefinitionScenario) {
+            let state = State::new(
+                World::default(),
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+            );
             let block = new_dummy_block();
             let mut state_block = state.block(block.as_ref().header());
             let mut stx = state_block.transaction();
-
-            seed_manage_account_alias_dataspace_permission(
-                &mut stx,
-                &ALICE_ID,
-                iroha_data_model::nexus::DataSpaceId::new(9),
-            );
-
-            let (account_id, _) = gen_account_in("wonderland");
-            let root_label = AccountAlias::new_in_dataspace(
-                "merchant".parse().expect("label"),
-                None,
-                iroha_data_model::nexus::DataSpaceId::new(9),
-            );
-            seed_account_alias_lease(&mut stx, &account_id, &root_label);
-            Register::account(Account::new(account_id.clone()).with_label(Some(root_label)))
+            let domain_id = DomainId::try_new("wonderland", "universal").unwrap();
+            Register::domain(Domain::new(domain_id.clone()))
                 .execute(&ALICE_ID, &mut stx)
                 .unwrap();
-
-            stx.apply();
-            state_block.commit().unwrap();
-
-            let view = state.view();
-            let aliases =
-                FindAliasesByAccountId::new(account_id, Some("centralbank".to_owned()), None)
-                    .execute(&view)
+            if matches!(scenario, TransferAssetDefinitionScenario::SourceOwner) {
+                Register::account(Account::new(ALICE_ID.clone()))
+                    .execute(&ALICE_ID, &mut stx)
                     .unwrap();
-            assert_eq!(aliases.len(), 1);
-            assert_eq!(aliases[0].alias, "merchant@centralbank");
-            assert_eq!(aliases[0].dataspace, "centralbank");
-            assert_eq!(aliases[0].domain, None);
-            assert!(aliases[0].is_primary);
+            }
+
+            let source = gen_account_in("wonderland").0;
+            let destination = gen_account_in("wonderland").0;
+            let intruder = matches!(scenario, TransferAssetDefinitionScenario::Unauthorized)
+                .then(|| gen_account_in("wonderland").0);
+            for account_id in [&source, &destination].into_iter().chain(intruder.as_ref()) {
+                Register::account(Account::new(account_id.clone()))
+                    .execute(&ALICE_ID, &mut stx)
+                    .unwrap();
+            }
+
+            let asset_definition = AssetDefinitionId::new(domain_id, "bond".parse().unwrap());
+            Register::asset_definition({
+                let asset_definition = asset_definition.clone();
+                AssetDefinition::numeric(asset_definition.clone())
+                    .with_name(asset_definition.name().to_string())
+            })
+            .execute(&ALICE_ID, &mut stx)
+            .unwrap();
+            stx.world
+                .asset_definition_mut(&asset_definition)
+                .unwrap()
+                .set_owned_by(source.clone());
+            stx.world
+                .replace_asset_definition_owner_index(&asset_definition, &ALICE_ID, &source);
+
+            let transfer = Transfer::asset_definition(
+                source.clone(),
+                asset_definition.clone(),
+                destination.clone(),
+            );
+            match scenario {
+                TransferAssetDefinitionScenario::Unauthorized => {
+                    let err = transfer
+                        .execute(intruder.as_ref().unwrap(), &mut stx)
+                        .expect_err(
+                            "unauthorized authority must not transfer asset definition ownership",
+                        );
+                    assert!(
+                        err.to_string().contains("Can't transfer asset definition"),
+                        "unexpected error: {err}"
+                    );
+                    assert_eq!(
+                        stx.world
+                            .asset_definition(&asset_definition)
+                            .unwrap()
+                            .owned_by(),
+                        &source,
+                        "owner must remain unchanged on failed transfer"
+                    );
+                }
+                TransferAssetDefinitionScenario::SourceOwner => {
+                    transfer
+                        .execute(&source, &mut stx)
+                        .expect("source owner must be allowed to transfer ownership");
+                    assert_eq!(
+                        stx.world
+                            .asset_definition(&asset_definition)
+                            .unwrap()
+                            .owned_by(),
+                        &destination
+                    );
+                    assert!(
+                        stx.world
+                            .asset_definitions_by_owner
+                            .get(&destination)
+                            .is_some_and(|definitions| definitions.contains(&asset_definition)),
+                        "successful transfer should update the owner index",
+                    );
+                }
+            }
         }
 
         #[test]
         fn transfer_asset_definition_rejects_unauthorized_authority() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let state = State::new(World::default(), kura, query_handle);
-
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
-            let mut stx = state_block.transaction();
-
-            let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-            Register::domain(Domain::new(domain_id.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            let (source, _) = gen_account_in("wonderland");
-            let (destination, _) = gen_account_in("wonderland");
-            let (intruder, _) = gen_account_in("wonderland");
-            Register::account(Account::new(source.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::account(Account::new(destination.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::account(Account::new(intruder.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            let asset_definition: AssetDefinitionId =
-                iroha_data_model::asset::AssetDefinitionId::new(
-                    DomainId::try_new("wonderland", "universal").unwrap(),
-                    "bond".parse().unwrap(),
-                );
-            Register::asset_definition({
-                let __asset_definition_id = asset_definition.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .execute(&ALICE_ID, &mut stx)
-            .unwrap();
-            stx.world
-                .asset_definition_mut(&asset_definition)
-                .unwrap()
-                .set_owned_by(source.clone());
-            stx.world
-                .replace_asset_definition_owner_index(&asset_definition, &ALICE_ID, &source);
-
-            let err = Transfer::asset_definition(
-                source.clone(),
-                asset_definition.clone(),
-                destination.clone(),
-            )
-            .execute(&intruder, &mut stx)
-            .expect_err("unauthorized authority must not transfer asset definition ownership");
-            assert!(
-                err.to_string().contains("Can't transfer asset definition"),
-                "unexpected error: {err}"
-            );
-            assert_eq!(
-                stx.world
-                    .asset_definition(&asset_definition)
-                    .unwrap()
-                    .owned_by(),
-                &source,
-                "owner must remain unchanged on failed transfer"
-            );
+            assert_transfer_asset_definition(TransferAssetDefinitionScenario::Unauthorized);
         }
 
         #[test]
         fn transfer_asset_definition_allows_source_owner() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let state = State::new(World::default(), kura, query_handle);
-
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
-            let mut stx = state_block.transaction();
-
-            let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-            Register::domain(Domain::new(domain_id.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::account(Account::new(ALICE_ID.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            let (source, _) = gen_account_in("wonderland");
-            let (destination, _) = gen_account_in("wonderland");
-            Register::account(Account::new(source.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::account(Account::new(destination.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-
-            let asset_definition: AssetDefinitionId =
-                iroha_data_model::asset::AssetDefinitionId::new(
-                    DomainId::try_new("wonderland", "universal").unwrap(),
-                    "bond".parse().unwrap(),
-                );
-            Register::asset_definition({
-                let __asset_definition_id = asset_definition.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .execute(&ALICE_ID, &mut stx)
-            .unwrap();
-            stx.world
-                .asset_definition_mut(&asset_definition)
-                .unwrap()
-                .set_owned_by(source.clone());
-            stx.world
-                .replace_asset_definition_owner_index(&asset_definition, &ALICE_ID, &source);
-
-            Transfer::asset_definition(
-                source.clone(),
-                asset_definition.clone(),
-                destination.clone(),
-            )
-            .execute(&source, &mut stx)
-            .expect("source owner must be allowed to transfer ownership");
-            assert_eq!(
-                stx.world
-                    .asset_definition(&asset_definition)
-                    .unwrap()
-                    .owned_by(),
-                &destination
-            );
-            assert!(
-                stx.world
-                    .asset_definitions_by_owner
-                    .get(&destination)
-                    .is_some_and(|definitions| definitions.contains(&asset_definition)),
-                "successful transfer should update the owner index",
-            );
+            assert_transfer_asset_definition(TransferAssetDefinitionScenario::SourceOwner);
         }
     }
 }

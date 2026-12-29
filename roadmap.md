@@ -1,6 +1,6 @@
 # Roadmap
 
-Last updated: 2026-08-01
+Last updated: 2026-08-11
 
 This roadmap is the public, high-level view of current Hyperledger Iroha work.
 Completed history lives in [`status.md`](./status.md).
@@ -42,10 +42,15 @@ the in-tree test provider or the outbound replay result.
 
 ## Repository structure follow-ups
 
-- Continue extracting cohesive production modules from the exact source-budget
-  exceptions, prioritizing Kura, Torii routing/API, core state, and other files
-  still above 20,000 lines. Preserve public facades and wire behavior; every
-  split must ratchet the checked-in line count downward.
+- Continue reducing the aggregate first-party Rust source budget without metric
+  evasions. The current candidate tree is 4,174,682 lines, 144 below the
+  4,174,826 hard 10% ceiling and 45,986 above the 4,128,696 working target.
+  Keep indexed and unignored untracked `.rs` files in the count, so extracted
+  parts do not count as reduction, and continue ratcheting every per-file and
+  aggregate reduction downward.
+- Continue splitting remaining oversized Kura, Torii routing/API, and core-state
+  surfaces where that improves compile structure, but do not credit file moves
+  alone toward the aggregate goal. Preserve public facades and wire behavior.
 - Validate the reduced Norito/data-model frontend on representative lower-memory
   macOS hosts and under a Linux cgroup hard limit. Keep future reductions inside
   bounded modules and derive-family isolation rather than adding crates or

@@ -1547,18 +1547,36 @@ mod tests {
         vm.alloc_host_tlv(&envelope).expect("install quantity")
     }
 
+    fn leaf_schema(kind: StateValueKindV1) -> StateValueSchemaV1 {
+        StateValueSchemaV1 {
+            nodes: vec![StateValueNodeV1::Leaf(kind)],
+        }
+    }
+
+    fn option_int_schema() -> StateValueSchemaV1 {
+        StateValueSchemaV1 {
+            nodes: vec![
+                StateValueNodeV1::Option,
+                StateValueNodeV1::Leaf(StateValueKindV1::Int),
+            ],
+        }
+    }
+
+    fn set_encode_registers(vm: &mut IVM, schema: u64, table: u64, roots: u64) {
+        vm.set_register(10, schema);
+        vm.set_register(11, table);
+        vm.set_register(12, roots);
+    }
+
     fn nested_singleton_list_schema(depth: usize) -> StateValueSchemaV1 {
-        (0..depth).fold(
+        (0..depth).fold(leaf_schema(StateValueKindV1::Bool), |element, _| {
             StateValueSchemaV1 {
-                nodes: vec![StateValueNodeV1::Leaf(StateValueKindV1::Bool)],
-            },
-            |element, _| StateValueSchemaV1 {
                 nodes: vec![StateValueNodeV1::List {
                     element: Box::new(element),
                     capacity: 1,
                 }],
-            },
-        )
+            }
+        })
     }
 
     fn nested_active_option_schema(depth: usize) -> StateValueSchemaV1 {
@@ -1617,9 +1635,7 @@ mod tests {
                 let value = nested_singleton_list_value(&mut vm, DEPTH, 1);
                 let table = vm.alloc_heap(8).expect("root word table");
                 vm.store_u64(table, value).expect("store root List");
-                vm.set_register(10, schema_pointer);
-                vm.set_register(11, table);
-                vm.set_register(12, 1);
+                set_encode_registers(&mut vm, schema_pointer, table, 1);
                 encode_state_value(&mut vm, identity_address).expect("encode nested Lists");
                 let record_pointer = vm.register(10);
                 let record_payload = vm
@@ -1701,9 +1717,7 @@ mod tests {
                 let table = vm.alloc_heap(8).expect("root word table");
                 vm.store_u64(table, outer).expect("store outer List");
                 let heap_before = vm.memory.heap_allocated_len();
-                vm.set_register(10, schema_pointer);
-                vm.set_register(11, table);
-                vm.set_register(12, 1);
+                set_encode_registers(&mut vm, schema_pointer, table, 1);
 
                 assert_eq!(
                     encode_state_value(&mut vm, identity_address),
@@ -1743,9 +1757,7 @@ mod tests {
                 }
                 let table = vm.alloc_heap(8).expect("root word table");
                 vm.store_u64(table, value).expect("store root Option");
-                vm.set_register(10, schema_pointer);
-                vm.set_register(11, table);
-                vm.set_register(12, 1);
+                set_encode_registers(&mut vm, schema_pointer, table, 1);
                 encode_state_value(&mut vm, identity_address).expect("encode active Options");
                 let record_pointer = vm.register(10);
                 let record_payload = vm
@@ -1913,10 +1925,7 @@ mod tests {
         }
     }
 
-    fn assert_mixed_name_pointer_rejected<F>(install_pointer: F, expected: VMError)
-    where
-        F: FnOnce(&mut IVM) -> u64,
-    {
+    fn assert_mixed_name_pointer_rejected(install_pointer: fn(&mut IVM) -> u64, expected: VMError) {
         let schema = mixed_pointer_scalar_schema();
         let mut vm = IVM::new(u64::MAX);
         let schema_pointer = install_schema(&mut vm, &schema);
@@ -1929,9 +1938,7 @@ mod tests {
         vm.store_u64(table + 16, count_pointer)
             .expect("store valid int pointer");
         let heap_before = vm.memory.heap_allocated_len();
-        vm.set_register(10, schema_pointer);
-        vm.set_register(11, table);
-        vm.set_register(12, 3);
+        set_encode_registers(&mut vm, schema_pointer, table, 3);
 
         assert_eq!(encode_state_value(&mut vm, identity_address), Err(expected));
         assert_eq!(
@@ -1953,9 +1960,7 @@ mod tests {
 
     #[test]
     fn schema_hash_is_domain_separated_and_stable() {
-        let schema = StateValueSchemaV1 {
-            nodes: vec![StateValueNodeV1::Leaf(StateValueKindV1::Int)],
-        };
+        let schema = leaf_schema(StateValueKindV1::Int);
         let bytes = to_bytes(&schema).expect("schema bytes");
         assert_eq!(
             state_value_schema_hash_v1(&bytes),
@@ -1988,9 +1993,7 @@ mod tests {
 
         let mut outputs = Vec::new();
         for _ in 0..2 {
-            vm.set_register(10, schema_pointer);
-            vm.set_register(11, table);
-            vm.set_register(12, 2);
+            set_encode_registers(&mut vm, schema_pointer, table, 2);
             encode_state_value(&mut vm, identity_address).expect("encode aggregate");
             let tlv = vm.validate_tlv(vm.register(10)).expect("encoded record");
             outputs.push(tlv.payload.to_vec());
@@ -2028,9 +2031,7 @@ mod tests {
         for pointer_type in [PointerType::Blob, PointerType::NoritoBytes] {
             let source = install_pointer(&mut vm, pointer_type, payload);
             vm.store_u64(table, source).expect("store bytes pointer");
-            vm.set_register(10, schema_pointer);
-            vm.set_register(11, table);
-            vm.set_register(12, 1);
+            set_encode_registers(&mut vm, schema_pointer, table, 1);
             encode_state_value(&mut vm, identity_address).expect("encode nested bytes");
             let record_pointer = vm.register(10);
             let record_tlv = vm.validate_tlv(record_pointer).expect("encoded record");
@@ -2063,9 +2064,7 @@ mod tests {
 
     #[test]
     fn persisted_norito_bytes_atom_is_rejected_for_bytes_schema() {
-        let schema = StateValueSchemaV1 {
-            nodes: vec![StateValueNodeV1::Leaf(StateValueKindV1::Bytes)],
-        };
+        let schema = leaf_schema(StateValueKindV1::Bytes);
         let schema_bytes = to_bytes(&schema).expect("schema bytes");
         let record = StateValueRecordV1 {
             schema_hash: state_value_schema_hash_v1(&schema_bytes),
@@ -2085,12 +2084,8 @@ mod tests {
 
     #[test]
     fn bytes_normalization_does_not_widen_other_pointer_types() {
-        let bytes_schema = StateValueSchemaV1 {
-            nodes: vec![StateValueNodeV1::Leaf(StateValueKindV1::Bytes)],
-        };
-        let string_schema = StateValueSchemaV1 {
-            nodes: vec![StateValueNodeV1::Leaf(StateValueKindV1::String)],
-        };
+        let bytes_schema = leaf_schema(StateValueKindV1::Bytes);
+        let string_schema = leaf_schema(StateValueKindV1::String);
         let mut vm = IVM::new(u64::MAX);
         let table = vm.alloc_heap(8).expect("word table");
 
@@ -2098,9 +2093,7 @@ mod tests {
         let unrelated = install_pointer(&mut vm, PointerType::Name, b"unrelated");
         vm.store_u64(table, unrelated)
             .expect("store unrelated pointer");
-        vm.set_register(10, bytes_schema_pointer);
-        vm.set_register(11, table);
-        vm.set_register(12, 1);
+        set_encode_registers(&mut vm, bytes_schema_pointer, table, 1);
         assert_eq!(
             encode_state_value(&mut vm, identity_address),
             Err(VMError::NoritoInvalid)
@@ -2110,9 +2103,7 @@ mod tests {
         let norito_bytes = install_pointer(&mut vm, PointerType::NoritoBytes, b"text");
         vm.store_u64(table, norito_bytes)
             .expect("store NoritoBytes pointer");
-        vm.set_register(10, string_schema_pointer);
-        vm.set_register(11, table);
-        vm.set_register(12, 1);
+        set_encode_registers(&mut vm, string_schema_pointer, table, 1);
         assert_eq!(
             encode_state_value(&mut vm, identity_address),
             Err(VMError::NoritoInvalid)
@@ -2144,9 +2135,7 @@ mod tests {
         let table = vm.alloc_heap(8).expect("word table");
         let integer = install_int(&mut vm, 7);
         vm.store_u64(table, integer).expect("store integer pointer");
-        vm.set_register(10, first_pointer);
-        vm.set_register(11, table);
-        vm.set_register(12, 1);
+        set_encode_registers(&mut vm, first_pointer, table, 1);
         encode_state_value(&mut vm, identity_address).expect("encode aggregate");
         let record_pointer = vm.register(10);
 
@@ -2161,12 +2150,7 @@ mod tests {
 
     #[test]
     fn decode_rejects_noncanonical_inactive_sum_payload() {
-        let schema = StateValueSchemaV1 {
-            nodes: vec![
-                StateValueNodeV1::Option,
-                StateValueNodeV1::Leaf(StateValueKindV1::Int),
-            ],
-        };
+        let schema = option_int_schema();
         let schema_bytes = to_bytes(&schema).expect("schema bytes");
         let record = StateValueRecordV1 {
             schema_hash: state_value_schema_hash_v1(&schema_bytes),
@@ -2193,12 +2177,7 @@ mod tests {
 
     #[test]
     fn missing_record_is_rejected_before_any_output_allocation() {
-        let schema = StateValueSchemaV1 {
-            nodes: vec![
-                StateValueNodeV1::Option,
-                StateValueNodeV1::Leaf(StateValueKindV1::Int),
-            ],
-        };
+        let schema = option_int_schema();
         let mut vm = IVM::new(u64::MAX);
         let schema_pointer = install_schema(&mut vm, &schema);
         vm.set_register(10, schema_pointer);
@@ -2212,12 +2191,7 @@ mod tests {
 
     #[test]
     fn encode_rejects_inactive_payload_words_and_null_active_pointers() {
-        let option = StateValueSchemaV1 {
-            nodes: vec![
-                StateValueNodeV1::Option,
-                StateValueNodeV1::Leaf(StateValueKindV1::Int),
-            ],
-        };
+        let option = option_int_schema();
         let mut vm = IVM::new(u64::MAX);
         let schema_pointer = install_schema(&mut vm, &option);
         let option_layout = SumLayoutV1::option(1).expect("Option layout");
@@ -2227,9 +2201,7 @@ mod tests {
             .expect("store hidden inactive payload");
         let table = vm.alloc_heap(8).expect("word table");
         vm.store_u64(table, forged).expect("store Option handle");
-        vm.set_register(10, schema_pointer);
-        vm.set_register(11, table);
-        vm.set_register(12, 1);
+        set_encode_registers(&mut vm, schema_pointer, table, 1);
         assert_eq!(
             encode_state_value(&mut vm, identity_address),
             Err(VMError::DecodeError),
@@ -2239,23 +2211,17 @@ mod tests {
         let none = crate::sum::allocate_words(&mut vm, option_layout, 0, &[])
             .expect("canonical Option::none");
         vm.store_u64(table, none).expect("store canonical Option");
-        vm.set_register(10, schema_pointer);
-        vm.set_register(11, table);
-        vm.set_register(12, 1);
+        set_encode_registers(&mut vm, schema_pointer, table, 1);
         encode_state_value(&mut vm, identity_address).expect("encode active-only None");
         let encoded = vm.validate_tlv(vm.register(10)).expect("encoded record");
         let record: StateValueRecordV1 =
             decode_from_bytes(encoded.payload).expect("decode active-only record");
         assert_eq!(record.atoms, vec![StateValueAtomV1::Tag(false)]);
 
-        let text = StateValueSchemaV1 {
-            nodes: vec![StateValueNodeV1::Leaf(StateValueKindV1::String)],
-        };
+        let text = leaf_schema(StateValueKindV1::String);
         let schema_pointer = install_schema(&mut vm, &text);
         vm.store_u64(table, 0).expect("store null pointer");
-        vm.set_register(10, schema_pointer);
-        vm.set_register(11, table);
-        vm.set_register(12, 1);
+        set_encode_registers(&mut vm, schema_pointer, table, 1);
         assert_eq!(
             encode_state_value(&mut vm, identity_address),
             Err(VMError::DecodeError)
@@ -2264,9 +2230,7 @@ mod tests {
 
     #[test]
     fn typed_pointer_leaf_rejects_a_hash_valid_but_malformed_payload() {
-        let schema = StateValueSchemaV1 {
-            nodes: vec![StateValueNodeV1::Leaf(StateValueKindV1::Name)],
-        };
+        let schema = leaf_schema(StateValueKindV1::Name);
         let mut vm = IVM::new(u64::MAX);
         let schema_pointer = install_schema(&mut vm, &schema);
         let forged = encode_tlv(PointerType::Name, b"not canonical Norito")
@@ -2275,9 +2239,7 @@ mod tests {
         let table = vm.alloc_heap(8).expect("word table");
         vm.store_u64(table, forged_pointer)
             .expect("store forged pointer");
-        vm.set_register(10, schema_pointer);
-        vm.set_register(11, table);
-        vm.set_register(12, 1);
+        set_encode_registers(&mut vm, schema_pointer, table, 1);
         assert_eq!(
             encode_state_value(&mut vm, identity_address),
             Err(VMError::DecodeError)
@@ -2317,9 +2279,7 @@ mod tests {
 
     #[test]
     fn quantity_list_roundtrips_as_one_canonical_sequence_handle() {
-        let element = StateValueSchemaV1 {
-            nodes: vec![StateValueNodeV1::Leaf(StateValueKindV1::Quantity)],
-        };
+        let element = leaf_schema(StateValueKindV1::Quantity);
         let schema = StateValueSchemaV1 {
             nodes: vec![StateValueNodeV1::List {
                 element: Box::new(element),
@@ -2340,9 +2300,7 @@ mod tests {
         let table = vm.alloc_heap(8).expect("word table");
         vm.store_u64(table, list_pointer)
             .expect("store list pointer");
-        vm.set_register(10, schema_pointer);
-        vm.set_register(11, table);
-        vm.set_register(12, 1);
+        set_encode_registers(&mut vm, schema_pointer, table, 1);
         encode_state_value(&mut vm, identity_address).expect("encode list state");
         let record_pointer = vm.register(10);
 
@@ -2378,9 +2336,7 @@ mod tests {
         let overflow_table = vm.alloc_heap(8).expect("overflow word table");
         vm.store_u64(overflow_table, overflow)
             .expect("store overflow list pointer");
-        vm.set_register(10, schema_pointer);
-        vm.set_register(11, overflow_table);
-        vm.set_register(12, 1);
+        set_encode_registers(&mut vm, schema_pointer, overflow_table, 1);
         assert_eq!(
             encode_state_value(&mut vm, identity_address),
             Err(VMError::DecodeError)
@@ -2426,9 +2382,7 @@ mod tests {
         .expect("allocate list");
         let table = vm.alloc_heap(8).expect("word table");
         vm.store_u64(table, list).expect("store list handle");
-        vm.set_register(10, schema_pointer);
-        vm.set_register(11, table);
-        vm.set_register(12, 1);
+        set_encode_registers(&mut vm, schema_pointer, table, 1);
         encode_state_value(&mut vm, identity_address).expect("encode nested sums");
         let record_pointer = vm.register(10);
 

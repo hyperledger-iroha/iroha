@@ -3,6 +3,7 @@
 #![allow(clippy::disallowed_types)]
 
 pub mod cursor;
+mod finalized_archive_fs;
 pub mod index_status;
 pub mod pagination;
 pub mod projection_checkpoint;

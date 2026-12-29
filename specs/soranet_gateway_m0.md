@@ -1,48 +1,38 @@
 # SoraGlobal Gateway M0 Baseline
 
-SNNet-15M0 requires a repeatable edge baseline before PoPs go live. The
-`soranet-gateway-m0` helper produces the three artefacts needed for drills and
-change packets:
+The source-controlled files under `configs/soranet/gateway_m0/` retain the
+gateway edge baseline used by deployment drills and change packets:
 
 - `gateway_edge_h3.yaml` – H3 listener with TLS/ECH placeholders, two cache
   tiers, SoraFS origin wiring, and observability defaults.
 - `gateway_trustless_verifier.toml` – streaming Merkle/KZG skeleton with SDR
   replay bounds and cache binding checks for SN15-M0-6.
 - `gateway_waf_policy.yaml` – draft OWASP + rate pack for H3 ingress (SN15-M0-7).
-- `gateway_m0_summary.json` – paths to all generated files for governance
-  attachments.
 
-## Usage
+## Canonical baseline
 
-```
-cargo xtask soranet-gateway-m0 \
-  --edge-name lab-h3-sjc \
-  --output-dir artifacts/soranet/gateway_m0_lab
-```
-
-Defaults:
-- Output directory when omitted: `configs/soranet/gateway_m0/`
-- Edge name when omitted: `soranet-edge-m0`
+Copy the committed edge, verifier, and WAF files into deployment-specific
+configuration, then replace the edge label and vault references for the target
+PoP. Validate the verifier configuration with `soranet_trustless_verifier` and
+the WAF pack with `ci/check_sorafs_gateway_conformance.sh` before promotion.
 
 ## Notes
 - The edge config references the trustless verifier + WAF pack via relative
-  paths so operators can drop the bundle into CI/k8s pipelines unchanged.
+  paths so operators can stage the three files together in CI/k8s pipelines.
 - Tweak TLS/ECH vault references and cache sizing per PoP; keep the rest of the
   shape stable so the SN15-M0 dashboards and alerts stay comparable.
 - The trustless verifier skeleton’s KZG/SDR paths are placeholders; point them
   at the signed KZG setup and SDR receipt spool used in your environment before
   promotion drills.
-- Billing preview packs live in `configs/soranet/gateway_m0/billing/` and can be
-  regenerated with `cargo xtask soranet-gateway-billing-m0` to attach meter
-  catalogs, rating rules, and ledger guardrails to rollout evidence.
+- Run `cargo xtask soranet-gateway-billing` with the canonical inputs in
+  `configs/soranet/gateway_m0/`; see `specs/soranet_gateway_billing.md` for the
+  rating, ledger-projection, and reconciliation workflow.
 
 ## Operations pack (SN15-M0-10/11/12)
 
-```
-cargo xtask soranet-gateway-ops-m0 \
-  --pop qa-pop_01 \
-  --output-dir artifacts/soranet/gateway_ops_m0
-```
+The retained default operations and chaos pack lives under
+`configs/soranet/gateway_m0/observability/`. Current dashboards and alert rules
+are maintained under `dashboards/grafana/` and `dashboards/alerts/`.
 
 Outputs:
 - `otel_collector.yaml` – OTEL collector profile with Prometheus/OTLP receivers,
@@ -64,17 +54,10 @@ Outputs:
 - `security_baseline.md` – TLS/ECH rotation, sandboxing, SBOM/log-retention,
   PQ guardrails, and incident notes.
 - `pq_readiness_checklist.json` – PQ rollout checklist with canary host hints.
-- `ops_summary.json` – relative paths to all generated files and the provided
-  `--pop` identifier.
+- `ops_summary.json` – relative paths to the retained default files and PoP
+  identifier.
 
-To seed the alpha triad at once, run:
-
-```
-cargo xtask soranet-gateway-ops-m1 \
-  --pops sjc-01,iad-01,fra-01 \
-  --output-dir artifacts/soranet/gateway_ops_m1
-```
-
-This emits per-PoP packs under `<output>/<pop>/`, a federated OTEL collector profile
-(`otel_federated.yaml`), a rotation schedule (`gameday_rotation.json` and
-`gameday_rotation.md`), and `ops_federated_summary.json` for governance bundles.
+For multi-PoP rollouts, deploy the canonical dashboards and alert rules per
+site, use the relay deployment manifests under `tools/soranet-relay/deploy/`,
+and capture rollout evidence with `soranet-rollout-plan` and
+`soranet-rollout-capture`.

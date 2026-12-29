@@ -5710,6 +5710,27 @@ mod tests {
         }
     }
 
+    fn fixture_settlement(seed: u8) -> SccpSoraSettlementV1 {
+        let custody = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .expect("SCCP fixture custody key")
+            .public_key()
+            .clone();
+        SccpSoraSettlementV1 {
+            asset_definition_id: sccp_v1_taira_xor_asset_definition_id(),
+            custody_account_id: AccountId::new(custody),
+            payload_amount_scale: SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
+        }
+    }
+
+    fn validated_route(route: SccpGovernedRouteV1, route_config_hash: H256) -> SccpGovernedRouteV1 {
+        route.validate().expect("valid governed fixture route");
+        assert_eq!(
+            route.route_configuration_hash().expect("route config"),
+            route_config_hash
+        );
+        route
+    }
+
     #[test]
     fn canonical_text_accepts_exact_i105_and_rejects_unicode_substitutions() {
         let account = AccountId::new(
@@ -5977,39 +5998,29 @@ mod tests {
                 SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
             )
             .expect("valid exact EVM route configuration");
-        let custody = KeyPair::try_from_seed(vec![0x71; 32], Algorithm::Ed25519)
-            .expect("custody key")
-            .public_key()
-            .clone();
-        let route = SccpGovernedRouteV1 {
-            lane_id,
-            route_id: route_id.to_owned(),
-            asset_key: SCCP_TAIRA_XOR_ASSET_KEY_V1.to_owned(),
-            revision,
-            activation,
-            inbound_finality_cutoff: None,
-            source_identity: SccpSourceIdentityV1 {
-                lane: lane_id,
-                emitter: SccpSourceEmitterV1::Evm(SccpEvmSourceEmitterV1 {
-                    address: deployment.route_address,
-                    runtime_code_hash: deployment.route_code_hash,
-                    route_config_hash,
-                }),
+        validated_route(
+            SccpGovernedRouteV1 {
+                lane_id,
+                route_id: route_id.to_owned(),
+                asset_key: SCCP_TAIRA_XOR_ASSET_KEY_V1.to_owned(),
+                revision,
+                activation,
+                inbound_finality_cutoff: None,
+                source_identity: SccpSourceIdentityV1 {
+                    lane: lane_id,
+                    emitter: SccpSourceEmitterV1::Evm(SccpEvmSourceEmitterV1 {
+                        address: deployment.route_address,
+                        runtime_code_hash: deployment.route_code_hash,
+                        route_config_hash,
+                    }),
+                },
+                destination,
+                sora_outbound_execution_policy: sccp_sora_outbound_execution_policy_test_fixture_v1(
+                ),
+                settlement: fixture_settlement(0x71),
             },
-            destination,
-            sora_outbound_execution_policy: sccp_sora_outbound_execution_policy_test_fixture_v1(),
-            settlement: SccpSoraSettlementV1 {
-                asset_definition_id: sccp_v1_taira_xor_asset_definition_id(),
-                custody_account_id: AccountId::new(custody),
-                payload_amount_scale: SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
-            },
-        };
-        route.validate().expect("valid governed EVM fixture route");
-        assert_eq!(
-            route.route_configuration_hash().expect("route config"),
-            route_config_hash
-        );
-        route
+            route_config_hash,
+        )
     }
 
     fn solana_governed_route(revision: u32) -> SccpGovernedRouteV1 {
@@ -6028,84 +6039,79 @@ mod tests {
                 SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
             )
             .expect("valid exact Solana route configuration");
-        let custody = KeyPair::try_from_seed(vec![0x81; 32], Algorithm::Ed25519)
-            .expect("Solana fixture custody key")
-            .public_key()
-            .clone();
-        let route = SccpGovernedRouteV1 {
-            lane_id,
-            route_id: SCCP_TAIRA_SOL_XOR_ROUTE_ID_V1.to_owned(),
-            asset_key: SCCP_TAIRA_XOR_ASSET_KEY_V1.to_owned(),
-            revision,
-            activation: SccpRouteActivationV1::Bidirectional,
-            inbound_finality_cutoff: None,
-            source_identity: SccpSourceIdentityV1 {
-                lane: lane_id,
-                emitter: SccpSourceEmitterV1::Solana(SccpSolanaSourceEmitterV1 {
-                    program_id: [0x31; 32],
-                    program_data_address: [0x32; 32],
-                    program_data_slot: 31,
-                    state_account: [0x33; 32],
-                    program_code_hash: [0x34; 32],
-                    route_config_hash,
-                }),
+        validated_route(
+            SccpGovernedRouteV1 {
+                lane_id,
+                route_id: SCCP_TAIRA_SOL_XOR_ROUTE_ID_V1.to_owned(),
+                asset_key: SCCP_TAIRA_XOR_ASSET_KEY_V1.to_owned(),
+                revision,
+                activation: SccpRouteActivationV1::Bidirectional,
+                inbound_finality_cutoff: None,
+                source_identity: SccpSourceIdentityV1 {
+                    lane: lane_id,
+                    emitter: SccpSourceEmitterV1::Solana(SccpSolanaSourceEmitterV1 {
+                        program_id: [0x31; 32],
+                        program_data_address: [0x32; 32],
+                        program_data_slot: 31,
+                        state_account: [0x33; 32],
+                        program_code_hash: [0x34; 32],
+                        route_config_hash,
+                    }),
+                },
+                destination,
+                sora_outbound_execution_policy: sccp_sora_outbound_execution_policy_test_fixture_v1(
+                ),
+                settlement: fixture_settlement(0x81),
             },
-            destination,
-            sora_outbound_execution_policy: sccp_sora_outbound_execution_policy_test_fixture_v1(),
-            settlement: SccpSoraSettlementV1 {
-                asset_definition_id: sccp_v1_taira_xor_asset_definition_id(),
-                custody_account_id: AccountId::new(custody),
-                payload_amount_scale: SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
-            },
+            route_config_hash,
+        )
+    }
+
+    enum TransferFixtureTarget {
+        Evm,
+        Solana(H256),
+    }
+
+    fn transfer_payload_for(revision: u32, target: TransferFixtureTarget) -> SccpPayloadV1 {
+        let (dest_domain, nonce, amount, recipient_codec, recipient, route_id) = match target {
+            TransferFixtureTarget::Evm => (
+                SCCP_DOMAIN_ETH,
+                7,
+                123,
+                SCCP_CODEC_EVM_ADDRESS20,
+                vec![0x91; 20],
+                SCCP_TAIRA_ETH_XOR_ROUTE_ID_V1,
+            ),
+            TransferFixtureTarget::Solana(payer) => (
+                SCCP_DOMAIN_SOLANA,
+                17,
+                3,
+                SCCP_CODEC_SOLANA_PUBKEY32,
+                payer.to_vec(),
+                SCCP_TAIRA_SOL_XOR_ROUTE_ID_V1,
+            ),
         };
-        route
-            .validate()
-            .expect("valid governed Solana fixture route");
-        assert_eq!(
-            route.route_configuration_hash().expect("route config"),
-            route_config_hash
-        );
-        route
+        SccpPayloadV1::Transfer(TransferPayloadV1 {
+            version: 1,
+            source_domain: SCCP_DOMAIN_SORA,
+            dest_domain,
+            nonce,
+            route_revision: revision,
+            asset_home_domain: SCCP_DOMAIN_SORA,
+            asset_id_codec: SCCP_CODEC_CANONICAL_TEXT,
+            asset_id: SCCP_TAIRA_XOR_ASSET_KEY_V1.as_bytes().to_vec(),
+            amount,
+            sender_codec: SCCP_CODEC_CANONICAL_TEXT,
+            sender: b"alice".to_vec(),
+            recipient_codec,
+            recipient,
+            route_id_codec: SCCP_CODEC_CANONICAL_TEXT,
+            route_id: route_id.as_bytes().to_vec(),
+        })
     }
 
     fn transfer_payload(revision: u32) -> SccpPayloadV1 {
-        SccpPayloadV1::Transfer(TransferPayloadV1 {
-            version: 1,
-            source_domain: SCCP_DOMAIN_SORA,
-            dest_domain: SCCP_DOMAIN_ETH,
-            nonce: 7,
-            route_revision: revision,
-            asset_home_domain: SCCP_DOMAIN_SORA,
-            asset_id_codec: SCCP_CODEC_CANONICAL_TEXT,
-            asset_id: SCCP_TAIRA_XOR_ASSET_KEY_V1.as_bytes().to_vec(),
-            amount: 123,
-            sender_codec: SCCP_CODEC_CANONICAL_TEXT,
-            sender: b"alice".to_vec(),
-            recipient_codec: SCCP_CODEC_EVM_ADDRESS20,
-            recipient: vec![0x91; 20],
-            route_id_codec: SCCP_CODEC_CANONICAL_TEXT,
-            route_id: SCCP_TAIRA_ETH_XOR_ROUTE_ID_V1.as_bytes().to_vec(),
-        })
-    }
-
-    fn solana_transfer_payload(revision: u32, payer: H256) -> SccpPayloadV1 {
-        SccpPayloadV1::Transfer(TransferPayloadV1 {
-            version: 1,
-            source_domain: SCCP_DOMAIN_SORA,
-            dest_domain: SCCP_DOMAIN_SOLANA,
-            nonce: 17,
-            route_revision: revision,
-            asset_home_domain: SCCP_DOMAIN_SORA,
-            asset_id_codec: SCCP_CODEC_CANONICAL_TEXT,
-            asset_id: SCCP_TAIRA_XOR_ASSET_KEY_V1.as_bytes().to_vec(),
-            amount: 3,
-            sender_codec: SCCP_CODEC_CANONICAL_TEXT,
-            sender: b"alice".to_vec(),
-            recipient_codec: SCCP_CODEC_SOLANA_PUBKEY32,
-            recipient: payer.to_vec(),
-            route_id_codec: SCCP_CODEC_CANONICAL_TEXT,
-            route_id: SCCP_TAIRA_SOL_XOR_ROUTE_ID_V1.as_bytes().to_vec(),
-        })
+        transfer_payload_for(revision, TransferFixtureTarget::Evm)
     }
 
     fn message_bundle(route: &SccpGovernedRouteV1) -> TairaSccpMessageProofV1 {
@@ -6248,7 +6254,7 @@ mod tests {
             let runtime = solana_runtime_accounts();
             let bundle = message_bundle_with_payload(
                 &route,
-                solana_transfer_payload(route.revision, runtime.payer),
+                transfer_payload_for(route.revision, TransferFixtureTarget::Solana(runtime.payer)),
             );
             let request =
                 build_sccp_groth16_bn254_proof_request_from_governed_route_v1(&bundle, &route)
@@ -7173,110 +7179,101 @@ mod tests {
         );
     }
 
-    fn assert_request_mutation_rejected(mutate: impl FnOnce(&mut SccpGroth16Bn254ProofRequestV1)) {
+    fn assert_request_mutations_rejected(mutations: &[fn(&mut SccpGroth16Bn254ProofRequestV1)]) {
         let base = &fixture().request;
-        let mut candidate = base.clone();
-        mutate(&mut candidate);
-        assert_ne!(
-            &candidate, base,
-            "negative mutation must change the fixture"
-        );
-        assert_request_rejected(&candidate);
+        for mutate in mutations {
+            let mut candidate = base.clone();
+            mutate(&mut candidate);
+            assert_ne!(
+                &candidate, base,
+                "negative mutation must change the fixture"
+            );
+            assert_request_rejected(&candidate);
+        }
     }
 
     #[test]
     fn request_network_and_public_input_roles_are_fail_closed() {
-        assert_request_mutation_rejected(|candidate| candidate.version = 2);
-        assert_request_mutation_rejected(|candidate| {
-            candidate.backend = BridgeSccpDestinationProofBackendV1::TronGroth16Bn254;
-        });
-        assert_request_mutation_rejected(|candidate| {
-            candidate.source_network = SccpNetworkV1::EthereumSepolia;
-        });
-        assert_request_mutation_rejected(|candidate| {
-            candidate.target_network = SccpNetworkV1::EthereumSepolia;
-        });
-        assert_request_mutation_rejected(|candidate| candidate.public_inputs.message_id[0] ^= 1);
-        assert_request_mutation_rejected(|candidate| candidate.public_inputs.payload_hash[0] ^= 1);
-        assert_request_mutation_rejected(|candidate| {
-            candidate.public_inputs.target_domain = SCCP_DOMAIN_BSC;
-        });
-        assert_request_mutation_rejected(|candidate| {
-            candidate.public_inputs.commitment_root[0] ^= 1;
-        });
-        assert_request_mutation_rejected(|candidate| candidate.public_inputs.finality_height += 1);
-        assert_request_mutation_rejected(|candidate| {
-            candidate.public_inputs.finality_block_hash[0] ^= 1;
-        });
+        assert_request_mutations_rejected(&[
+            |candidate| candidate.version = 2,
+            |candidate| {
+                candidate.backend = BridgeSccpDestinationProofBackendV1::TronGroth16Bn254;
+            },
+            |candidate| candidate.source_network = SccpNetworkV1::EthereumSepolia,
+            |candidate| candidate.target_network = SccpNetworkV1::EthereumSepolia,
+            |candidate| candidate.public_inputs.message_id[0] ^= 1,
+            |candidate| candidate.public_inputs.payload_hash[0] ^= 1,
+            |candidate| candidate.public_inputs.target_domain = SCCP_DOMAIN_BSC,
+            |candidate| candidate.public_inputs.commitment_root[0] ^= 1,
+            |candidate| candidate.public_inputs.finality_height += 1,
+            |candidate| candidate.public_inputs.finality_block_hash[0] ^= 1,
+        ]);
     }
 
     #[test]
     fn request_verifier_and_finality_policy_roles_are_fail_closed() {
-        assert_request_mutation_rejected(|candidate| {
-            candidate.verifying_key.alpha1.y = word_u64(3)
-        });
-        assert_request_mutation_rejected(|candidate| candidate.verifier_key_hash[0] ^= 1);
-        assert_request_mutation_rejected(|candidate| {
-            let SccpSemanticProofProfileV1::SoraTairaFinalityInclusionGroth16Bn254(ref mut circuit) =
-                candidate.semantic_proof_profile;
-            circuit.circuit_commitment[0] ^= 1;
-        });
-        assert_request_mutation_rejected(|candidate| {
-            candidate.semantic_proof_profile_hash[0] ^= 1;
-        });
-        assert_request_mutation_rejected(|candidate| candidate.sora_finality_anchor.version = 2);
-        assert_request_mutation_rejected(|candidate| {
-            candidate.sora_finality_anchor.source_network = SccpNetworkV1::EthereumMainnet;
-        });
-        assert_request_mutation_rejected(|candidate| {
-            candidate.sora_finality_anchor.protocol_version = candidate
-                .sora_finality_anchor
-                .protocol_version
-                .saturating_add(1);
-        });
-        assert_request_mutation_rejected(|candidate| {
-            candidate.sora_finality_anchor.chain_id_hash[0] ^= 1;
-        });
-        assert_request_mutation_rejected(|candidate| {
-            candidate.sora_finality_anchor.checkpoint_height += 1;
-        });
-        assert_request_mutation_rejected(|candidate| {
-            candidate.sora_finality_anchor.checkpoint_block_hash[0] ^= 1;
-        });
-        assert_request_mutation_rejected(|candidate| {
-            candidate.sora_finality_anchor.checkpoint_context_id[0] ^= 1;
-        });
-        assert_request_mutation_rejected(|candidate| {
-            candidate
-                .sora_finality_anchor
-                .checkpoint_finality_artifact_hash[0] ^= 1;
-        });
-        assert_request_mutation_rejected(|candidate| candidate.sora_finality_anchor_hash[0] ^= 1);
+        assert_request_mutations_rejected(&[
+            |candidate| candidate.verifying_key.alpha1.y = word_u64(3),
+            |candidate| candidate.verifier_key_hash[0] ^= 1,
+            |candidate| {
+                let SccpSemanticProofProfileV1::SoraTairaFinalityInclusionGroth16Bn254(
+                    ref mut circuit,
+                ) = candidate.semantic_proof_profile;
+                circuit.circuit_commitment[0] ^= 1;
+            },
+            |candidate| candidate.semantic_proof_profile_hash[0] ^= 1,
+            |candidate| candidate.sora_finality_anchor.version = 2,
+            |candidate| {
+                candidate.sora_finality_anchor.source_network = SccpNetworkV1::EthereumMainnet;
+            },
+            |candidate| {
+                candidate.sora_finality_anchor.protocol_version = candidate
+                    .sora_finality_anchor
+                    .protocol_version
+                    .saturating_add(1);
+            },
+            |candidate| candidate.sora_finality_anchor.chain_id_hash[0] ^= 1,
+            |candidate| candidate.sora_finality_anchor.checkpoint_height += 1,
+            |candidate| candidate.sora_finality_anchor.checkpoint_block_hash[0] ^= 1,
+            |candidate| candidate.sora_finality_anchor.checkpoint_context_id[0] ^= 1,
+            |candidate| {
+                candidate
+                    .sora_finality_anchor
+                    .checkpoint_finality_artifact_hash[0] ^= 1;
+            },
+            |candidate| candidate.sora_finality_anchor_hash[0] ^= 1,
+        ]);
     }
 
-    fn assert_artifact_mutation_rejected(
-        mutate: impl FnOnce(&mut SccpGroth16Bn254ProofArtifactV1),
-    ) {
-        let mut artifact = fixture().artifact.clone();
-        mutate(&mut artifact);
-        assert!(
-            decode_canonical_sccp_groth16_bn254_proof_artifact_v1(&to_bytes(&artifact).unwrap())
+    fn assert_artifact_mutations_rejected(mutations: &[fn(&mut SccpGroth16Bn254ProofArtifactV1)]) {
+        for mutate in mutations {
+            let mut artifact = fixture().artifact.clone();
+            mutate(&mut artifact);
+            assert!(
+                decode_canonical_sccp_groth16_bn254_proof_artifact_v1(
+                    &to_bytes(&artifact).unwrap()
+                )
                 .is_none()
-        );
+            );
+        }
     }
 
     #[test]
     fn request_nested_and_artifact_commitments_are_fail_closed() {
-        assert_request_mutation_rejected(|candidate| candidate.bundle_bytes.push(0));
-        assert_request_mutation_rejected(|candidate| candidate.statement_hash[0] ^= 1);
-        assert_request_mutation_rejected(|candidate| candidate.destination_binding_hash[0] ^= 1);
-        assert_request_mutation_rejected(|candidate| candidate.route_configuration_hash[0] ^= 1);
-        assert_request_mutation_rejected(|candidate| candidate.request_hash[0] ^= 1);
+        assert_request_mutations_rejected(&[
+            |candidate| candidate.bundle_bytes.push(0),
+            |candidate| candidate.statement_hash[0] ^= 1,
+            |candidate| candidate.destination_binding_hash[0] ^= 1,
+            |candidate| candidate.route_configuration_hash[0] ^= 1,
+            |candidate| candidate.request_hash[0] ^= 1,
+        ]);
 
-        assert_artifact_mutation_rejected(|artifact| artifact.result.version = 2);
-        assert_artifact_mutation_rejected(|artifact| artifact.result.request_hash[0] ^= 1);
-        assert_artifact_mutation_rejected(|artifact| artifact.result.proof_bytes[0] ^= 1);
-        assert_artifact_mutation_rejected(|artifact| artifact.result.result_hash[0] ^= 1);
+        assert_artifact_mutations_rejected(&[
+            |artifact| artifact.result.version = 2,
+            |artifact| artifact.result.request_hash[0] ^= 1,
+            |artifact| artifact.result.proof_bytes[0] ^= 1,
+            |artifact| artifact.result.result_hash[0] ^= 1,
+        ]);
     }
 
     #[test]
@@ -7586,13 +7583,21 @@ mod tests {
             .expect("canonical v2 finality fixture")
     }
 
-    fn assert_finality_structure_rejected(
+    fn rebind_finality_context(proof: &mut TairaBridgeFinalityProofV1) {
+        let context_id = proof.finality_artifact.height_context.id();
+        proof.finality_artifact.commit_qc.round.context_id = context_id;
+        proof.finality_artifact.commit_qc.proposal_round.context_id = context_id;
+    }
+
+    fn assert_finality_structure_rejections(
         proof: &TairaBridgeFinalityProofV1,
-        mutate: impl FnOnce(&mut TairaBridgeFinalityProofV1),
+        mutations: &[fn(&mut TairaBridgeFinalityProofV1)],
     ) {
-        let mut attack = proof.clone();
-        mutate(&mut attack);
-        assert!(!verify_taira_bridge_finality_proof_structure(&attack));
+        for mutate in mutations {
+            let mut attack = proof.clone();
+            mutate(&mut attack);
+            assert!(!verify_taira_bridge_finality_proof_structure(&attack));
+        }
     }
 
     #[test]
@@ -7603,38 +7608,35 @@ mod tests {
         assert!(verify_taira_bridge_finality_proof_structure(&proof));
         assert!(verify_taira_bridge_finality_proof_cryptographic(&proof));
 
-        assert_finality_structure_rejected(&proof, |attack| {
-            attack.version = BRIDGE_FINALITY_PROOF_VERSION_V2.saturating_add(1);
-        });
-        assert_finality_structure_rejected(&proof, |attack| {
-            attack.finality_artifact.protocol_version = PROTOCOL_VERSION.saturating_add(1);
-            attack.finality_artifact.height_context.protocol_version =
-                PROTOCOL_VERSION.saturating_add(1);
-            attack.finality_artifact.commit_qc.round.context_id =
-                attack.finality_artifact.height_context.id();
-            attack.finality_artifact.commit_qc.proposal_round.context_id =
-                attack.finality_artifact.height_context.id();
-        });
-        assert_finality_structure_rejected(&proof, |attack| {
-            attack.finality_artifact.height_context.chain_id = "attacker-chain".into();
-            attack.finality_artifact.commit_qc.round.context_id =
-                attack.finality_artifact.height_context.id();
-            attack.finality_artifact.commit_qc.proposal_round.context_id =
-                attack.finality_artifact.height_context.id();
-        });
-        assert_finality_structure_rejected(&proof, |attack| {
-            attack.finality_artifact.commit_qc.round.context_id.0 =
-                iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
-                    b"attacker context",
-                ));
-        });
-        assert_finality_structure_rejected(&proof, |attack| {
-            attack.finality_artifact.commit_qc.phase = GlobalPhase::Prepare;
-        });
-        assert_finality_structure_rejected(&proof, |attack| {
-            attack.finality_artifact.commit_qc.subject.payload_hash =
-                iroha_crypto::Hash::new(b"attacker payload");
-        });
+        assert_finality_structure_rejections(
+            &proof,
+            &[
+                |attack| {
+                    attack.version = BRIDGE_FINALITY_PROOF_VERSION_V2.saturating_add(1);
+                },
+                |attack| {
+                    attack.finality_artifact.protocol_version = PROTOCOL_VERSION.saturating_add(1);
+                    attack.finality_artifact.height_context.protocol_version =
+                        PROTOCOL_VERSION.saturating_add(1);
+                    rebind_finality_context(attack);
+                },
+                |attack| {
+                    attack.finality_artifact.height_context.chain_id = "attacker-chain".into();
+                    rebind_finality_context(attack);
+                },
+                |attack| {
+                    attack.finality_artifact.commit_qc.round.context_id.0 =
+                        iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
+                            b"attacker context",
+                        ));
+                },
+                |attack| attack.finality_artifact.commit_qc.phase = GlobalPhase::Prepare,
+                |attack| {
+                    attack.finality_artifact.commit_qc.subject.payload_hash =
+                        iroha_crypto::Hash::new(b"attacker payload");
+                },
+            ],
+        );
     }
 
     #[test]
@@ -7662,10 +7664,7 @@ mod tests {
             .quorum
             .min_signers
             .saturating_sub(1);
-        attack.finality_artifact.commit_qc.round.context_id =
-            attack.finality_artifact.height_context.id();
-        attack.finality_artifact.commit_qc.proposal_round.context_id =
-            attack.finality_artifact.height_context.id();
+        rebind_finality_context(&mut attack);
         assert!(
             !verify_taira_bridge_finality_proof_structure(&attack),
             "a proof-controlled count threshold must not replace the canonical roster quorum"
@@ -7678,10 +7677,7 @@ mod tests {
             .quorum
             .total_power
             .saturating_add(1);
-        attack.finality_artifact.commit_qc.round.context_id =
-            attack.finality_artifact.height_context.id();
-        attack.finality_artifact.commit_qc.proposal_round.context_id =
-            attack.finality_artifact.height_context.id();
+        rebind_finality_context(&mut attack);
         assert!(
             !verify_taira_bridge_finality_proof_structure(&attack),
             "a proof-controlled total power must not replace the exact roster sum"
@@ -7698,20 +7694,23 @@ mod tests {
     fn exact_v2_finality_rejects_proof_material_and_crypto_attacks() {
         let proof = exact_v2_finality_fixture();
 
-        assert_finality_structure_rejected(&proof, |attack| {
-            attack.finality_artifact.validator_set_pops.pop();
-        });
-        assert_finality_structure_rejected(&proof, |attack| {
-            attack.finality_artifact.validator_set_pops[0].clear();
-        });
-        assert_finality_structure_rejected(&proof, |attack| {
-            attack.finality_artifact.validator_set_pops[0] =
-                vec![0x55; SCCP_TAIRA_MAX_BLS_PROOF_BYTES_V1 + 1];
-        });
-        assert_finality_structure_rejected(&proof, |attack| {
-            attack.finality_artifact.commit_qc.aggregate_signature =
-                vec![0x55; SCCP_TAIRA_MAX_BLS_PROOF_BYTES_V1 + 1];
-        });
+        assert_finality_structure_rejections(
+            &proof,
+            &[
+                |attack| {
+                    attack.finality_artifact.validator_set_pops.pop();
+                },
+                |attack| attack.finality_artifact.validator_set_pops[0].clear(),
+                |attack| {
+                    attack.finality_artifact.validator_set_pops[0] =
+                        vec![0x55; SCCP_TAIRA_MAX_BLS_PROOF_BYTES_V1 + 1];
+                },
+                |attack| {
+                    attack.finality_artifact.commit_qc.aggregate_signature =
+                        vec![0x55; SCCP_TAIRA_MAX_BLS_PROOF_BYTES_V1 + 1];
+                },
+            ],
+        );
 
         let mut attack = proof.clone();
         attack.finality_artifact.commit_qc.aggregate_signature[0] ^= 1;

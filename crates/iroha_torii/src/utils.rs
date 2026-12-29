@@ -1536,6 +1536,35 @@ pub mod extractors {
         )
     }
 
+    fn legacy_norito_content_type(headers: &axum::http::HeaderMap) -> Result<(), Response> {
+        let declared = headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|content_type| !content_type.is_empty());
+        let Some(raw) = declared else {
+            return Err((
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                format!(
+                    "Norito requests must set `Content-Type: {}`",
+                    super::NORITO_MIME_TYPE
+                ),
+            )
+                .into_response());
+        };
+        if !super::is_norito_media_type(raw) {
+            return Err((
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                format!(
+                    "Norito requests must set `Content-Type: {}` (got `{raw}`)",
+                    super::NORITO_MIME_TYPE
+                ),
+            )
+                .into_response());
+        }
+        Ok(())
+    }
+
     /// Extractor of Norito-encoded, versioned data from the request body.
     ///
     /// Missing or unsupported `Content-Type` yields `415 Unsupported Media Type`;
@@ -1552,36 +1581,7 @@ pub mod extractors {
         type Rejection = Response;
 
         async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-            let declared = req
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|hv| hv.to_str().ok())
-                .map(str::trim)
-                .filter(|ct| !ct.is_empty())
-                .map(str::to_owned);
-
-            let Some(raw) = declared.as_deref() else {
-                return Err((
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    format!(
-                        "Norito requests must set `Content-Type: {}`",
-                        super::NORITO_MIME_TYPE
-                    ),
-                )
-                    .into_response());
-            };
-
-            if !super::is_norito_media_type(raw) {
-                return Err((
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    format!(
-                        "Norito requests must set `Content-Type: {}` (got `{raw}`)",
-                        super::NORITO_MIME_TYPE
-                    ),
-                )
-                    .into_response());
-            }
-
+            legacy_norito_content_type(req.headers())?;
             let body = Bytes::from_request(req, state)
                 .await
                 .map_err(typed_body_rejection)?;
@@ -1613,36 +1613,7 @@ pub mod extractors {
         type Rejection = Response;
 
         async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-            let declared = req
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|hv| hv.to_str().ok())
-                .map(str::trim)
-                .filter(|ct| !ct.is_empty())
-                .map(str::to_owned);
-
-            let Some(raw) = declared.as_deref() else {
-                return Err((
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    format!(
-                        "Norito requests must set `Content-Type: {}`",
-                        super::NORITO_MIME_TYPE
-                    ),
-                )
-                    .into_response());
-            };
-
-            if !super::is_norito_media_type(raw) {
-                return Err((
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    format!(
-                        "Norito requests must set `Content-Type: {}` (got `{raw}`)",
-                        super::NORITO_MIME_TYPE
-                    ),
-                )
-                    .into_response());
-            }
-
+            legacy_norito_content_type(req.headers())?;
             Bytes::from_request(req, state)
                 .await
                 .map(NoritoBytes)
@@ -1661,36 +1632,7 @@ pub mod extractors {
         type Rejection = Response;
 
         async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-            let declared = req
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|hv| hv.to_str().ok())
-                .map(str::trim)
-                .filter(|ct| !ct.is_empty())
-                .map(str::to_owned);
-
-            let Some(raw) = declared.as_deref() else {
-                return Err((
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    format!(
-                        "Norito requests must set `Content-Type: {}`",
-                        super::NORITO_MIME_TYPE
-                    ),
-                )
-                    .into_response());
-            };
-
-            if !super::is_norito_media_type(raw) {
-                return Err((
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    format!(
-                        "Norito requests must set `Content-Type: {}` (got `{raw}`)",
-                        super::NORITO_MIME_TYPE
-                    ),
-                )
-                    .into_response());
-            }
-
+            legacy_norito_content_type(req.headers())?;
             let body = Bytes::from_request(req, state)
                 .await
                 .map_err(typed_body_rejection)?;
@@ -2519,6 +2461,29 @@ pub mod extractors {
         #[derive(Clone, Debug, PartialEq, NoritoSerialize, NoritoDeserialize)]
         struct Dummy(u32);
 
+        #[derive(
+            Clone,
+            Debug,
+            PartialEq,
+            NoritoSerialize,
+            NoritoDeserialize,
+            crate::json_macros::JsonSerialize,
+            crate::json_macros::JsonDeserialize,
+        )]
+        struct ValuePayload {
+            value: u32,
+        }
+
+        #[derive(
+            Clone,
+            Debug,
+            NoritoSerialize,
+            NoritoDeserialize,
+            crate::json_macros::JsonSerialize,
+            crate::json_macros::JsonDeserialize,
+        )]
+        struct EmptyPayload;
+
         #[cfg(feature = "app_api")]
         impl OfflineCanonicalNoritoSchema for Vec<u64> {
             const MAX_BODY_BYTES: usize = 4 * 1024;
@@ -2802,10 +2767,9 @@ pub mod extractors {
             asset_definition_id: String,
         }
 
-        #[tokio::test]
-        async fn malformed_query_uses_typed_error_envelope() {
+        async fn required_query_rejection(query: &str) -> iroha_torii_shared::ErrorEnvelope {
             let (mut parts, _) = Request::builder()
-                .uri("/?unexpected=value")
+                .uri(format!("/?{query}"))
                 .body(())
                 .expect("request")
                 .into_parts();
@@ -2814,8 +2778,8 @@ pub mod extractors {
                 NoritoQuery::<RequiredQueryForTest>::from_request_parts(&mut parts, &()),
             )
             .await
-            .expect_err("missing required query field must fail");
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            .expect_err("invalid required query must fail");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "query={query}");
             assert_eq!(
                 response.headers().get(CONTENT_TYPE),
                 Some(&HeaderValue::from_static("application/json"))
@@ -2826,8 +2790,69 @@ pub mod extractors {
                 .await
                 .expect("collect typed query error")
                 .to_bytes();
+            norito::json::from_slice(&bytes).expect("decode typed query error")
+        }
+
+        async fn assert_invalid_transaction_response(
+            response: Response,
+            expected_content_type: Option<&'static str>,
+        ) {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            if let Some(content_type) = expected_content_type {
+                assert_eq!(
+                    response.headers().get(CONTENT_TYPE),
+                    Some(&HeaderValue::from_static(content_type))
+                );
+            }
+            assert_eq!(
+                response
+                    .headers()
+                    .get("x-iroha-reject-code")
+                    .and_then(|value| value.to_str().ok()),
+                Some("invalid_transaction_payload")
+            );
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .expect("collect error body")
+                .to_bytes();
             let envelope: iroha_torii_shared::ErrorEnvelope =
-                norito::json::from_slice(&bytes).expect("decode typed query error");
+                norito::decode_from_bytes(&body).expect("decode error envelope");
+            assert_eq!(envelope.code(), "invalid_transaction_payload");
+            assert!(
+                envelope
+                    .message()
+                    .contains("transaction payload could not be decoded"),
+                "unexpected error envelope: {envelope:?}"
+            );
+        }
+
+        fn negotiated_response_format(raw: Option<&str>) -> super::super::ResponseFormat {
+            let header = raw.map(|value| value.parse::<HeaderValue>().expect("Accept header"));
+            super::super::negotiate_response_format(header.as_ref()).expect("format")
+        }
+
+        fn post_request(content_type: Option<&str>, body: Body) -> Request<Body> {
+            let mut builder = Request::builder().method("POST");
+            if let Some(content_type) = content_type {
+                builder = builder.header(CONTENT_TYPE, content_type);
+            }
+            builder.body(body).expect("build request")
+        }
+
+        fn content_type_headers(raw: &str) -> axum::http::HeaderMap {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_str(raw).expect("Content-Type"),
+            );
+            headers
+        }
+
+        #[tokio::test]
+        async fn malformed_query_uses_typed_error_envelope() {
+            let envelope = required_query_rejection("unexpected=value").await;
             assert_eq!(envelope.code(), "request_query_invalid");
         }
 
@@ -2839,28 +2864,7 @@ pub mod extractors {
                 "asset_definition_id=first&%61sset_definition_id=second",
                 "asset_definition_id=first&asset%5Fdefinition%5Fid=second",
             ] {
-                let request = Request::builder()
-                    .uri(format!("/?{query}"))
-                    .body(())
-                    .expect("request");
-                let (mut parts, _) = request.into_parts();
-
-                let response = super::super::with_current_response_format(
-                    super::super::ResponseFormat::Json,
-                    NoritoQuery::<RequiredQueryForTest>::from_request_parts(&mut parts, &()),
-                )
-                .await
-                .expect_err("duplicate query field must fail");
-
-                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "query={query}");
-                let bytes = response
-                    .into_body()
-                    .collect()
-                    .await
-                    .expect("collect duplicate-query error")
-                    .to_bytes();
-                let envelope: iroha_torii_shared::ErrorEnvelope =
-                    norito::json::from_slice(&bytes).expect("decode duplicate-query error");
+                let envelope = required_query_rejection(query).await;
                 assert_eq!(envelope.code(), "request_query_invalid", "query={query}");
                 assert!(
                     envelope.message().contains("duplicate field"),
@@ -2876,27 +2880,7 @@ pub mod extractors {
                     format!("asset_definition_id={malformed}"),
                     format!("{malformed}=value"),
                 ] {
-                    let request = Request::builder()
-                        .uri(format!("/?{query}"))
-                        .body(())
-                        .expect("request URI");
-                    let (mut parts, _) = request.into_parts();
-                    let response = super::super::with_current_response_format(
-                        super::super::ResponseFormat::Json,
-                        NoritoQuery::<RequiredQueryForTest>::from_request_parts(&mut parts, &()),
-                    )
-                    .await
-                    .expect_err("malformed percent escape must fail closed");
-
-                    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "query={query}");
-                    let bytes = response
-                        .into_body()
-                        .collect()
-                        .await
-                        .expect("collect malformed-query response")
-                        .to_bytes();
-                    let envelope: iroha_torii_shared::ErrorEnvelope =
-                        norito::json::from_slice(&bytes).expect("decode typed query error");
+                    let envelope = required_query_rejection(&query).await;
                     assert_eq!(envelope.code(), "request_query_invalid");
                     assert!(
                         envelope.message().contains("percent-encoding"),
@@ -3055,31 +3039,7 @@ pub mod extractors {
             let err = JsonOrNoritoVersioned::<SignedTransaction>::from_request(req, &())
                 .await
                 .expect_err("should fail");
-            assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-            assert_eq!(
-                err.headers().get(CONTENT_TYPE),
-                Some(&HeaderValue::from_static(super::super::NORITO_MIME_TYPE))
-            );
-            assert_eq!(
-                err.headers()
-                    .get("x-iroha-reject-code")
-                    .and_then(|value| value.to_str().ok()),
-                Some("invalid_transaction_payload")
-            );
-
-            let body = http_body_util::BodyExt::collect(err.into_body())
-                .await
-                .expect("collect error body")
-                .to_bytes();
-            let envelope: iroha_torii_shared::ErrorEnvelope =
-                norito::decode_from_bytes(&body).expect("decode error envelope");
-            assert_eq!(envelope.code(), "invalid_transaction_payload");
-            assert!(
-                envelope
-                    .message()
-                    .contains("transaction payload could not be decoded"),
-                "unexpected error envelope: {envelope:?}"
-            );
+            assert_invalid_transaction_response(err, Some(super::super::NORITO_MIME_TYPE)).await;
         }
 
         #[tokio::test]
@@ -3091,27 +3051,7 @@ pub mod extractors {
             let err = JsonOrNoritoVersioned::<SignedTransaction>::from_request(req, &())
                 .await
                 .expect_err("malformed canonical JSON transaction should fail");
-            assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-            assert_eq!(
-                err.headers()
-                    .get("x-iroha-reject-code")
-                    .and_then(|value| value.to_str().ok()),
-                Some("invalid_transaction_payload")
-            );
-
-            let body = http_body_util::BodyExt::collect(err.into_body())
-                .await
-                .expect("collect error body")
-                .to_bytes();
-            let envelope: iroha_torii_shared::ErrorEnvelope =
-                norito::decode_from_bytes(&body).expect("decode error envelope");
-            assert_eq!(envelope.code(), "invalid_transaction_payload");
-            assert!(
-                envelope
-                    .message()
-                    .contains("transaction payload could not be decoded"),
-                "unexpected error envelope: {envelope:?}"
-            );
+            assert_invalid_transaction_response(err, None).await;
         }
 
         #[tokio::test]
@@ -3205,60 +3145,70 @@ pub mod extractors {
 
         #[test]
         fn negotiate_accept_header_prefers_norito() {
-            let header =
-                HeaderValue::from_static("application/json;q=0.5, application/x-norito;q=0.9");
-            let format = super::super::negotiate_response_format(Some(&header)).expect("format");
-            assert_eq!(format, super::super::ResponseFormat::Norito);
+            assert_eq!(
+                negotiated_response_format(Some(
+                    "application/json;q=0.5, application/x-norito;q=0.9"
+                )),
+                super::super::ResponseFormat::Norito
+            );
         }
 
         #[test]
         fn negotiate_accept_header_honors_json() {
-            let header = HeaderValue::from_static("application/json");
-            let format = super::super::negotiate_response_format(Some(&header)).expect("format");
-            assert_eq!(format, super::super::ResponseFormat::Json);
+            assert_eq!(
+                negotiated_response_format(Some("application/json")),
+                super::super::ResponseFormat::Json
+            );
         }
 
         #[test]
         fn negotiate_accept_header_defaults_norito() {
-            let format = super::super::negotiate_response_format(None).expect("format");
-            assert_eq!(format, super::super::ResponseFormat::Norito);
+            assert_eq!(
+                negotiated_response_format(None),
+                super::super::ResponseFormat::Norito
+            );
         }
 
         #[test]
         fn negotiate_accept_header_wildcard_defaults_norito() {
-            let header = HeaderValue::from_static("*/*");
-            let format = super::super::negotiate_response_format(Some(&header)).expect("format");
-            assert_eq!(format, super::super::ResponseFormat::Norito);
+            assert_eq!(
+                negotiated_response_format(Some("*/*")),
+                super::super::ResponseFormat::Norito
+            );
         }
 
         #[test]
         fn negotiate_accept_header_explicit_zero_overrides_wildcard() {
-            let header = HeaderValue::from_static("application/x-norito;q=0, */*;q=1");
-            let format = super::super::negotiate_response_format(Some(&header)).expect("format");
-            assert_eq!(format, super::super::ResponseFormat::Json);
+            assert_eq!(
+                negotiated_response_format(Some("application/x-norito;q=0, */*;q=1")),
+                super::super::ResponseFormat::Json
+            );
         }
 
         #[test]
         fn negotiate_accept_header_uses_wildcard_quality_per_representation() {
-            let header = HeaderValue::from_static("application/json;q=0.8, */*;q=0.9");
-            let format = super::super::negotiate_response_format(Some(&header)).expect("format");
-            assert_eq!(format, super::super::ResponseFormat::Norito);
+            assert_eq!(
+                negotiated_response_format(Some("application/json;q=0.8, */*;q=0.9")),
+                super::super::ResponseFormat::Norito
+            );
         }
 
         #[test]
         fn negotiate_accept_header_prefers_more_specific_equal_quality() {
-            let header = HeaderValue::from_static("application/json, application/*");
-            let format = super::super::negotiate_response_format(Some(&header)).expect("format");
-            assert_eq!(format, super::super::ResponseFormat::Json);
+            assert_eq!(
+                negotiated_response_format(Some("application/json, application/*")),
+                super::super::ResponseFormat::Json
+            );
         }
 
         #[test]
         fn negotiate_uses_first_equally_specific_range() {
-            let header = HeaderValue::from_static(
-                "application/json;q=0.2, application/json;q=0.9, application/x-norito;q=0.5",
+            assert_eq!(
+                negotiated_response_format(Some(
+                    "application/json;q=0.2, application/json;q=0.9, application/x-norito;q=0.5",
+                )),
+                super::super::ResponseFormat::Norito
             );
-            let format = super::super::negotiate_response_format(Some(&header)).expect("format");
-            assert_eq!(format, super::super::ResponseFormat::Norito);
         }
 
         #[test]
@@ -3760,11 +3710,7 @@ pub mod extractors {
                     super::super::TypedRequestContentFormat::Norito,
                 ),
             ] {
-                let mut headers = axum::http::HeaderMap::new();
-                headers.insert(
-                    CONTENT_TYPE,
-                    HeaderValue::from_str(raw).expect("Content-Type"),
-                );
+                let headers = content_type_headers(raw);
                 assert_eq!(
                     super::super::typed_request_content_format(&headers).expect("supported type"),
                     expected,
@@ -3780,11 +3726,7 @@ pub mod extractors {
                 "application/x-norito;charset=utf-8",
                 "application/x-norito;profile=torii-v1",
             ] {
-                let mut headers = axum::http::HeaderMap::new();
-                headers.insert(
-                    CONTENT_TYPE,
-                    HeaderValue::from_str(raw).expect("Content-Type"),
-                );
+                let headers = content_type_headers(raw);
                 assert_eq!(
                     super::super::typed_request_content_format(&headers)
                         .expect_err("unsupported request media parameters")
@@ -3797,11 +3739,7 @@ pub mod extractors {
 
         #[test]
         fn kagemusha_command_content_type_is_canonical_norito_only() {
-            let mut headers = axum::http::HeaderMap::new();
-            headers.insert(
-                CONTENT_TYPE,
-                HeaderValue::from_static(super::super::NORITO_MIME_TYPE),
-            );
+            let mut headers = content_type_headers(super::super::NORITO_MIME_TYPE);
             super::super::norito_request_content_type(&headers)
                 .expect("canonical Norito command media type");
 
@@ -4095,11 +4033,7 @@ pub mod extractors {
                     "request_content_type_unsupported",
                 ),
             ] {
-                let mut headers = axum::http::HeaderMap::new();
-                headers.insert(
-                    CONTENT_TYPE,
-                    HeaderValue::from_str(raw).expect("Content-Type field bytes"),
-                );
+                let headers = content_type_headers(raw);
                 let response = super::super::with_current_response_format(
                     super::super::ResponseFormat::Json,
                     async {
@@ -4168,26 +4102,9 @@ pub mod extractors {
 
         #[tokio::test]
         async fn norito_json_accepts_binary_body() {
-            #[derive(
-                Clone,
-                Debug,
-                PartialEq,
-                NoritoSerialize,
-                NoritoDeserialize,
-                crate::json_macros::JsonSerialize,
-                crate::json_macros::JsonDeserialize,
-            )]
-            struct Payload {
-                value: u32,
-            }
-
-            let body_bytes = norito::to_bytes(&Payload { value: 42 }).expect("norito encode");
-            let req = Request::builder()
-                .method("POST")
-                .header(CONTENT_TYPE, super::super::NORITO_MIME_TYPE)
-                .body(Body::from(body_bytes))
-                .expect("build request");
-            let extracted = NoritoJson::<Payload>::from_request(req, &())
+            let body_bytes = norito::to_bytes(&ValuePayload { value: 42 }).expect("norito encode");
+            let req = post_request(Some(super::super::NORITO_MIME_TYPE), Body::from(body_bytes));
+            let extracted = NoritoJson::<ValuePayload>::from_request(req, &())
                 .await
                 .expect("extract norito");
             assert_eq!(extracted.0.value, 42);
@@ -4195,26 +4112,9 @@ pub mod extractors {
 
         #[tokio::test]
         async fn norito_json_accepts_json_body() {
-            #[derive(
-                Clone,
-                Debug,
-                PartialEq,
-                NoritoSerialize,
-                NoritoDeserialize,
-                crate::json_macros::JsonSerialize,
-                crate::json_macros::JsonDeserialize,
-            )]
-            struct Payload {
-                value: u32,
-            }
-
-            let body_bytes = norito::json::to_vec(&Payload { value: 7 }).expect("json encode");
-            let req = Request::builder()
-                .method("POST")
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(body_bytes))
-                .expect("build request");
-            let extracted = NoritoJson::<Payload>::from_request(req, &())
+            let body_bytes = norito::json::to_vec(&ValuePayload { value: 7 }).expect("json encode");
+            let req = post_request(Some("application/json"), Body::from(body_bytes));
+            let extracted = NoritoJson::<ValuePayload>::from_request(req, &())
                 .await
                 .expect("extract json");
             assert_eq!(extracted.0.value, 7);
@@ -4222,19 +4122,7 @@ pub mod extractors {
 
         #[tokio::test]
         async fn norito_json_body_limit_uses_typed_error_envelope() {
-            #[derive(
-                Clone,
-                Debug,
-                NoritoSerialize,
-                NoritoDeserialize,
-                crate::json_macros::JsonSerialize,
-                crate::json_macros::JsonDeserialize,
-            )]
-            struct Payload {
-                value: u32,
-            }
-
-            let body_bytes = norito::json::to_vec(&Payload { value: 7 }).expect("json encode");
+            let body_bytes = norito::json::to_vec(&ValuePayload { value: 7 }).expect("json encode");
             for (format, expected_content_type) in [
                 (
                     super::super::ResponseFormat::Json,
@@ -4245,15 +4133,12 @@ pub mod extractors {
                     super::super::NORITO_MIME_TYPE,
                 ),
             ] {
-                let mut req = Request::builder()
-                    .method("POST")
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(body_bytes.clone()))
-                    .expect("build request");
+                let mut req =
+                    post_request(Some("application/json"), Body::from(body_bytes.clone()));
                 DefaultBodyLimit::max(4).apply(&mut req);
                 let response = super::super::with_current_response_format(
                     format,
-                    NoritoJson::<Payload>::from_request(req, &()),
+                    NoritoJson::<ValuePayload>::from_request(req, &()),
                 )
                 .await
                 .expect_err("oversized typed request must fail");
@@ -4280,36 +4165,18 @@ pub mod extractors {
 
         #[tokio::test]
         async fn json_only_accepts_charset_and_suffix_json() {
-            #[derive(
-                Clone,
-                Debug,
-                PartialEq,
-                NoritoSerialize,
-                NoritoDeserialize,
-                crate::json_macros::JsonSerialize,
-                crate::json_macros::JsonDeserialize,
-            )]
-            struct Payload {
-                value: u32,
-            }
-
-            let body_bytes = norito::json::to_vec(&Payload { value: 9 }).expect("json encode");
-            let req = Request::builder()
-                .method("POST")
-                .header(CONTENT_TYPE, "application/json; charset=utf-8")
-                .body(Body::from(body_bytes.clone()))
-                .expect("build request");
-            let extracted = JsonOnly::<Payload>::from_request(req, &())
+            let body_bytes = norito::json::to_vec(&ValuePayload { value: 9 }).expect("json encode");
+            let req = post_request(
+                Some("application/json; charset=utf-8"),
+                Body::from(body_bytes.clone()),
+            );
+            let extracted = JsonOnly::<ValuePayload>::from_request(req, &())
                 .await
                 .expect("extract json");
             assert_eq!(extracted.0.value, 9);
 
-            let req = Request::builder()
-                .method("POST")
-                .header(CONTENT_TYPE, "application/ld+json")
-                .body(Body::from(body_bytes))
-                .expect("build request");
-            let extracted = JsonOnly::<Payload>::from_request(req, &())
+            let req = post_request(Some("application/ld+json"), Body::from(body_bytes));
+            let extracted = JsonOnly::<ValuePayload>::from_request(req, &())
                 .await
                 .expect("extract json suffix");
             assert_eq!(extracted.0.value, 9);
@@ -4317,22 +4184,13 @@ pub mod extractors {
 
         #[tokio::test]
         async fn canonical_json_only_accepts_exact_json_representations() {
-            #[derive(Clone, Debug, PartialEq, crate::json_macros::JsonDeserialize)]
-            struct Payload {
-                value: u32,
-            }
-
             for content_type in [
                 "application/json",
                 "application/json;charset=utf-8",
                 "application/json; charset=\"UTF-8\"",
             ] {
-                let req = Request::builder()
-                    .method("POST")
-                    .header(CONTENT_TYPE, content_type)
-                    .body(Body::from(r#"{"value":9}"#))
-                    .expect("build canonical JSON request");
-                let extracted = CanonicalJsonOnly::<Payload>::from_request(req, &())
+                let req = post_request(Some(content_type), Body::from(r#"{"value":9}"#));
+                let extracted = CanonicalJsonOnly::<ValuePayload>::from_request(req, &())
                     .await
                     .expect("extract canonical JSON");
                 assert_eq!(extracted.0.value, 9, "content_type={content_type}");
@@ -4341,11 +4199,6 @@ pub mod extractors {
 
         #[tokio::test]
         async fn canonical_json_only_rejects_noncanonical_media_before_body_decode() {
-            #[derive(Clone, Debug, PartialEq, crate::json_macros::JsonDeserialize)]
-            struct Payload {
-                value: u32,
-            }
-
             for (content_type, expected_status, expected_code) in [
                 (
                     Some("application/x-norito"),
@@ -4373,16 +4226,10 @@ pub mod extractors {
                     "request_content_type_missing",
                 ),
             ] {
-                let mut builder = Request::builder().method("POST");
-                if let Some(content_type) = content_type {
-                    builder = builder.header(CONTENT_TYPE, content_type);
-                }
-                let request = builder
-                    .body(Body::from("not a JSON body"))
-                    .expect("build rejected request");
+                let request = post_request(content_type, Body::from("not a JSON body"));
                 let response = super::super::with_current_response_format(
                     super::super::ResponseFormat::Json,
-                    CanonicalJsonOnly::<Payload>::from_request(request, &()),
+                    CanonicalJsonOnly::<ValuePayload>::from_request(request, &()),
                 )
                 .await
                 .expect_err("noncanonical media must be rejected");
@@ -4406,17 +4253,14 @@ pub mod extractors {
                 );
             }
 
-            let mut duplicate = Request::builder()
-                .method("POST")
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from("not a JSON body"))
-                .expect("build duplicate Content-Type request");
+            let mut duplicate =
+                post_request(Some("application/json"), Body::from("not a JSON body"));
             duplicate
                 .headers_mut()
                 .append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
             let response = super::super::with_current_response_format(
                 super::super::ResponseFormat::Json,
-                CanonicalJsonOnly::<Payload>::from_request(duplicate, &()),
+                CanonicalJsonOnly::<ValuePayload>::from_request(duplicate, &()),
             )
             .await
             .expect_err("duplicate Content-Type must be rejected");
@@ -4434,22 +4278,8 @@ pub mod extractors {
 
         #[tokio::test]
         async fn norito_json_rejects_unsupported_content_type() {
-            #[derive(
-                Clone,
-                Debug,
-                NoritoSerialize,
-                NoritoDeserialize,
-                crate::json_macros::JsonSerialize,
-                crate::json_macros::JsonDeserialize,
-            )]
-            struct Payload;
-
-            let req = Request::builder()
-                .method("POST")
-                .header(CONTENT_TYPE, "text/plain")
-                .body(Body::from("hello"))
-                .expect("build request");
-            let err = NoritoJson::<Payload>::from_request(req, &())
+            let req = post_request(Some("text/plain"), Body::from("hello"));
+            let err = NoritoJson::<EmptyPayload>::from_request(req, &())
                 .await
                 .expect_err("unsupported content-type");
             assert_eq!(err.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
@@ -4457,21 +4287,8 @@ pub mod extractors {
 
         #[tokio::test]
         async fn norito_json_rejects_missing_content_type() {
-            #[derive(
-                Clone,
-                Debug,
-                NoritoSerialize,
-                NoritoDeserialize,
-                crate::json_macros::JsonSerialize,
-                crate::json_macros::JsonDeserialize,
-            )]
-            struct Payload;
-
-            let req = Request::builder()
-                .method("POST")
-                .body(Body::from("{}"))
-                .expect("build request");
-            let err = NoritoJson::<Payload>::from_request(req, &())
+            let req = post_request(None, Body::from("{}"));
+            let err = NoritoJson::<EmptyPayload>::from_request(req, &())
                 .await
                 .expect_err("missing content-type");
             assert_eq!(err.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
@@ -4479,16 +4296,6 @@ pub mod extractors {
 
         #[tokio::test]
         async fn norito_json_rejects_invalid_content_type_before_body_collection() {
-            #[derive(
-                Clone,
-                Debug,
-                NoritoSerialize,
-                NoritoDeserialize,
-                crate::json_macros::JsonSerialize,
-                crate::json_macros::JsonDeserialize,
-            )]
-            struct Payload;
-
             let mut duplicate = Request::builder()
                 .method("POST")
                 .body(Body::from("oversized"))
@@ -4501,7 +4308,7 @@ pub mod extractors {
                 HeaderValue::from_static(super::super::NORITO_MIME_TYPE),
             );
             DefaultBodyLimit::max(1).apply(&mut duplicate);
-            let duplicate_error = NoritoJson::<Payload>::from_request(duplicate, &())
+            let duplicate_error = NoritoJson::<EmptyPayload>::from_request(duplicate, &())
                 .await
                 .expect_err("duplicate Content-Type must fail");
             assert_eq!(duplicate_error.status(), StatusCode::BAD_REQUEST);
@@ -4515,7 +4322,7 @@ pub mod extractors {
                 .body(Body::from("oversized"))
                 .expect("build non-ASCII-header request");
             DefaultBodyLimit::max(1).apply(&mut non_ascii);
-            let non_ascii_error = NoritoJson::<Payload>::from_request(non_ascii, &())
+            let non_ascii_error = NoritoJson::<EmptyPayload>::from_request(non_ascii, &())
                 .await
                 .expect_err("non-ASCII Content-Type must fail");
             assert_eq!(non_ascii_error.status(), StatusCode::BAD_REQUEST);
@@ -4523,16 +4330,6 @@ pub mod extractors {
 
         #[tokio::test]
         async fn norito_json_rejects_malformed_or_non_utf8_media_before_body_collection() {
-            #[derive(
-                Clone,
-                Debug,
-                NoritoSerialize,
-                NoritoDeserialize,
-                crate::json_macros::JsonSerialize,
-                crate::json_macros::JsonDeserialize,
-            )]
-            struct Payload;
-
             for (content_type, expected_status) in [
                 (
                     "application/json; charset=latin1",
@@ -4549,13 +4346,9 @@ pub mod extractors {
                 ),
                 ("application/json;q=1", StatusCode::UNSUPPORTED_MEDIA_TYPE),
             ] {
-                let mut request = Request::builder()
-                    .method("POST")
-                    .header(CONTENT_TYPE, content_type)
-                    .body(Body::from("oversized"))
-                    .expect("request");
+                let mut request = post_request(Some(content_type), Body::from("oversized"));
                 DefaultBodyLimit::max(1).apply(&mut request);
-                let error = NoritoJson::<Payload>::from_request(request, &())
+                let error = NoritoJson::<EmptyPayload>::from_request(request, &())
                     .await
                     .expect_err("invalid media type must fail before body collection");
                 assert_eq!(
@@ -4568,23 +4361,9 @@ pub mod extractors {
 
         #[tokio::test]
         async fn norito_json_with_bytes_rejects_media_type_before_body_collection() {
-            #[derive(
-                Clone,
-                Debug,
-                NoritoSerialize,
-                NoritoDeserialize,
-                crate::json_macros::JsonSerialize,
-                crate::json_macros::JsonDeserialize,
-            )]
-            struct Payload;
-
-            let mut request = Request::builder()
-                .method("POST")
-                .header(CONTENT_TYPE, "text/plain")
-                .body(Body::from("oversized"))
-                .expect("build unsupported-media request");
+            let mut request = post_request(Some("text/plain"), Body::from("oversized"));
             DefaultBodyLimit::max(1).apply(&mut request);
-            let error = NoritoJsonWithBytes::<Payload>::from_request(request, &())
+            let error = NoritoJsonWithBytes::<EmptyPayload>::from_request(request, &())
                 .await
                 .expect_err("unsupported Content-Type must fail");
             assert_eq!(error.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
@@ -4592,23 +4371,9 @@ pub mod extractors {
 
         #[tokio::test]
         async fn norito_json_rejects_octet_stream_fallback() {
-            #[derive(
-                Clone,
-                Debug,
-                NoritoSerialize,
-                NoritoDeserialize,
-                crate::json_macros::JsonSerialize,
-                crate::json_macros::JsonDeserialize,
-            )]
-            struct Payload;
-
-            let body = norito::to_bytes(&Payload).expect("encode norito payload");
-            let req = Request::builder()
-                .method("POST")
-                .header(CONTENT_TYPE, "application/octet-stream")
-                .body(Body::from(body))
-                .expect("build request");
-            let err = NoritoJson::<Payload>::from_request(req, &())
+            let body = norito::to_bytes(&EmptyPayload).expect("encode norito payload");
+            let req = post_request(Some("application/octet-stream"), Body::from(body));
+            let err = NoritoJson::<EmptyPayload>::from_request(req, &())
                 .await
                 .expect_err("octet-stream content-type");
             assert_eq!(err.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
@@ -4619,36 +4384,19 @@ pub mod extractors {
         async fn norito_json_decode_failure_increments_metric() {
             use iroha_telemetry::metrics::global_or_default;
 
-            #[derive(
-                Clone,
-                Debug,
-                PartialEq,
-                NoritoSerialize,
-                NoritoDeserialize,
-                crate::json_macros::JsonSerialize,
-                crate::json_macros::JsonDeserialize,
-            )]
-            struct Payload {
-                value: u32,
-            }
-
             let body = vec![0_u8; 4];
             let reason = super::classify_norito_error(
-                &norito::decode_from_bytes::<Payload>(&body).expect_err("body must fail"),
+                &norito::decode_from_bytes::<ValuePayload>(&body).expect_err("body must fail"),
             );
-            let payload_kind = super::payload_kind_label::<Payload>();
+            let payload_kind = super::payload_kind_label::<ValuePayload>();
             let metrics = global_or_default();
             let before = metrics
                 .torii_norito_decode_failures_total
                 .with_label_values(&[payload_kind, reason])
                 .get();
 
-            let req = Request::builder()
-                .method("POST")
-                .header(CONTENT_TYPE, super::super::NORITO_MIME_TYPE)
-                .body(Body::from(body))
-                .expect("build request");
-            let err = NoritoJson::<Payload>::from_request(req, &())
+            let req = post_request(Some(super::super::NORITO_MIME_TYPE), Body::from(body));
+            let err = NoritoJson::<ValuePayload>::from_request(req, &())
                 .await
                 .expect_err("decode must fail");
             assert_eq!(err.status(), StatusCode::BAD_REQUEST);

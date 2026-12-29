@@ -3,7 +3,17 @@
 //! Cross-dataspace STARK verification tests that validate proof outcomes while
 //! ensuring proof payload details are not exposed to other dataspaces.
 
-use super::localnet_npos::npos_override_transactions;
+use super::{
+    localnet_npos::npos_override_transactions,
+    multilane_fixture::{
+        DS1_ID_U64, DS1_LANE_INDEX, DS1_MANIFEST_HASH, DS2_ID_U64, DS2_LANE_INDEX,
+        DS2_MANIFEST_HASH, ExpectedLaneValidatorBinding, MultilaneConfigProfile, NEXUS_ALIAS,
+        NEXUS_ID_U64, NEXUS_LANE_INDEX, assert_fixture_manifest_hashes, lane_validator_snapshot,
+        multilane_config_table, multilane_da_proof_policy_bundle, nexus_fee_asset_definition_id,
+        stake_asset_definition_id, stake_asset_id_literal, validator_authority_account,
+        validator_authority_seed as indexed_seed,
+    },
+};
 
 use std::{collections::BTreeSet, num::NonZeroU64, time::Duration};
 
@@ -17,8 +27,7 @@ use iroha::{
     data_model::{
         Level, ValidationFail,
         account::{Account, AccountId},
-        asset::{AssetDefinition, AssetDefinitionId, AssetId},
-        da::commitment::DaProofPolicyBundle,
+        asset::{AssetDefinition, AssetId},
         domain::{Domain, DomainId},
         events::{
             EventBox,
@@ -29,7 +38,7 @@ use iroha::{
             RegisterPublicLaneValidator, zk::VerifyProof,
         },
         metadata::Metadata,
-        nexus::{DataSpaceId, LaneCatalog, LaneConfig as ModelLaneConfig, LaneId, LaneVisibility},
+        nexus::{DataSpaceId, LaneId},
         peer::PeerId,
         permission::Permission,
         prelude::Quantity,
@@ -43,8 +52,6 @@ use iroha::{
     },
     query::QueryError,
 };
-use iroha_config::parameters::actual::LaneConfig as ActualLaneConfig;
-use iroha_core::da::proof_policy_bundle;
 use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::{
     prelude::QueryBuilderExt,
@@ -64,19 +71,7 @@ use tokio::{
     task::spawn_blocking,
     time::{sleep, timeout},
 };
-use toml::{Table, Value as TomlValue};
 
-const NEXUS_ALIAS: &str = "universal";
-const DS1_ALIAS: &str = "ds1";
-const DS2_ALIAS: &str = "ds2";
-const NEXUS_ID_U64: u64 = 0;
-const DS1_ID_U64: u64 = 1;
-const DS2_ID_U64: u64 = 2;
-const DS1_MANIFEST_HASH: &str = "0100000000000000000000000000000000000000000000000000000000000000";
-const DS2_MANIFEST_HASH: &str = "0200000000000000000000000000000000000000000000000000000000000000";
-const NEXUS_LANE_INDEX: u32 = 0;
-const DS1_LANE_INDEX: u32 = 1;
-const DS2_LANE_INDEX: u32 = 2;
 const TOTAL_PEERS: usize = 4;
 const VALIDATOR_STAKE_PER_LANE: u64 = 2_000;
 const NEXUS_FEE_SEED_AMOUNT: u32 = 1_000_000;
@@ -91,23 +86,16 @@ const CIRCUIT_ID_MISMATCH: &str = "stark/fri/sha256-goldilocks-v1:cross-dataspac
 const SCHEMA_VALID: &[u8] = b"nexus:cross-dataspace:verifyproof:schema:v1";
 const SCHEMA_MISMATCH: &[u8] = b"nexus:cross-dataspace:verifyproof:schema:v2";
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct ExpectedLaneValidatorBinding {
-    validator: String,
-    peer_id: String,
-}
-
 fn validator_authority_account_for_peer(index: usize) -> AccountId {
-    let keypair = KeyPair::try_from_seed(validator_authority_seed(index), Algorithm::Ed25519)
-        .expect("fixture cross-dataspace STARK validator authority key");
-    AccountId::new(keypair.public_key().clone())
+    validator_authority_account(
+        0xD3,
+        index,
+        "fixture cross-dataspace STARK validator authority key",
+    )
 }
 
 fn validator_authority_seed(index: usize) -> Vec<u8> {
-    let mut seed = vec![0_u8; 32];
-    seed[0] = 0xD3;
-    seed[1..9].copy_from_slice(&u64::try_from(index).unwrap_or(u64::MAX).to_le_bytes());
-    seed
+    indexed_seed(0xD3, index)
 }
 
 #[test]
@@ -126,24 +114,6 @@ fn expected_lane_binding_for_peer(index: usize, peer_id: &PeerId) -> ExpectedLan
         validator: validator_authority_account_for_peer(index).to_string(),
         peer_id: peer_id.to_string(),
     }
-}
-
-fn stake_asset_definition_id() -> AssetDefinitionId {
-    AssetDefinitionId::new(
-        DomainId::try_new("nexus", "universal").expect("nexus domain"),
-        "xor".parse().expect("stake asset name"),
-    )
-}
-
-fn stake_asset_id_literal() -> String {
-    stake_asset_definition_id().to_string()
-}
-
-fn nexus_fee_asset_definition_id() -> AssetDefinitionId {
-    AssetDefinitionId::new(
-        DomainId::try_new("universal", "universal").expect("fee asset domain"),
-        "xor".parse().expect("fee asset name"),
-    )
 }
 
 enum RouteProbeOutcome {
@@ -248,7 +218,7 @@ fn require_test_network_feature(feature: &str, test_name: &str) -> Result<()> {
 }
 
 fn localnet_builder() -> NetworkBuilder {
-    let gas_account_str = ALICE_ID.to_string();
+    let gas_account = ALICE_ID.to_string();
     NetworkBuilder::new()
         .with_peers(TOTAL_PEERS)
         .without_npos_genesis_bootstrap()
@@ -266,146 +236,15 @@ fn localnet_builder() -> NetworkBuilder {
                 .set_da_proof_policies(Some(multilane_da_proof_policy_bundle()));
             genesis
         })
-        .with_config_layer(move |layer| {
-            let mut lane_nexus = Table::new();
-            lane_nexus.insert("index".into(), TomlValue::Integer(0));
-            lane_nexus.insert("alias".into(), TomlValue::String("lane-nexus".to_owned()));
-            lane_nexus.insert(
-                "dataspace".into(),
-                TomlValue::String(NEXUS_ALIAS.to_owned()),
-            );
-            lane_nexus.insert("visibility".into(), TomlValue::String("public".to_owned()));
-            lane_nexus.insert("metadata".into(), TomlValue::Table(Table::new()));
-
-            let mut lane_ds1 = Table::new();
-            lane_ds1.insert("index".into(), TomlValue::Integer(1));
-            lane_ds1.insert("alias".into(), TomlValue::String("lane-ds1".to_owned()));
-            lane_ds1.insert("dataspace".into(), TomlValue::String(DS1_ALIAS.to_owned()));
-            lane_ds1.insert(
-                "visibility".into(),
-                TomlValue::String("restricted".to_owned()),
-            );
-            lane_ds1.insert("metadata".into(), TomlValue::Table(Table::new()));
-
-            let mut lane_ds2 = Table::new();
-            lane_ds2.insert("index".into(), TomlValue::Integer(2));
-            lane_ds2.insert("alias".into(), TomlValue::String("lane-ds2".to_owned()));
-            lane_ds2.insert("dataspace".into(), TomlValue::String(DS2_ALIAS.to_owned()));
-            lane_ds2.insert(
-                "visibility".into(),
-                TomlValue::String("restricted".to_owned()),
-            );
-            lane_ds2.insert("metadata".into(), TomlValue::Table(Table::new()));
-
-            let mut ds_nexus = Table::new();
-            ds_nexus.insert("alias".into(), TomlValue::String(NEXUS_ALIAS.to_owned()));
-            ds_nexus.insert("id".into(), TomlValue::Integer(NEXUS_ID_U64 as i64));
-            ds_nexus.insert(
-                "description".into(),
-                TomlValue::String("main nexus dataspace".to_owned()),
-            );
-            ds_nexus.insert("fault_tolerance".into(), TomlValue::Integer(1));
-
-            let mut ds1 = Table::new();
-            ds1.insert("alias".into(), TomlValue::String(DS1_ALIAS.to_owned()));
-            ds1.insert("id".into(), TomlValue::Integer(DS1_ID_U64 as i64));
-            ds1.insert(
-                "manifest_hash".into(),
-                TomlValue::String(DS1_MANIFEST_HASH.to_owned()),
-            );
-            ds1.insert(
-                "description".into(),
-                TomlValue::String("private dataspace one".to_owned()),
-            );
-            ds1.insert("fault_tolerance".into(), TomlValue::Integer(1));
-
-            let mut ds2 = Table::new();
-            ds2.insert("alias".into(), TomlValue::String(DS2_ALIAS.to_owned()));
-            ds2.insert("id".into(), TomlValue::Integer(DS2_ID_U64 as i64));
-            ds2.insert(
-                "manifest_hash".into(),
-                TomlValue::String(DS2_MANIFEST_HASH.to_owned()),
-            );
-            ds2.insert(
-                "description".into(),
-                TomlValue::String("private dataspace two".to_owned()),
-            );
-            ds2.insert("fault_tolerance".into(), TomlValue::Integer(1));
-
-            let mut matcher_alice = Table::new();
-            matcher_alice.insert("account".into(), TomlValue::String(ALICE_ID.to_string()));
-            let mut rule_alice = Table::new();
-            rule_alice.insert("lane".into(), TomlValue::Integer(1));
-            rule_alice.insert("dataspace".into(), TomlValue::String(DS1_ALIAS.to_owned()));
-            rule_alice.insert("matcher".into(), TomlValue::Table(matcher_alice));
-
-            let mut matcher_bob = Table::new();
-            matcher_bob.insert("account".into(), TomlValue::String(BOB_ID.to_string()));
-            let mut rule_bob = Table::new();
-            rule_bob.insert("lane".into(), TomlValue::Integer(2));
-            rule_bob.insert("dataspace".into(), TomlValue::String(DS2_ALIAS.to_owned()));
-            rule_bob.insert("matcher".into(), TomlValue::Table(matcher_bob));
-
-            let mut policy = Table::new();
-            policy.insert("default_lane".into(), TomlValue::Integer(0));
-            policy.insert(
-                "default_dataspace".into(),
-                TomlValue::String(NEXUS_ALIAS.to_owned()),
-            );
-            policy.insert(
-                "rules".into(),
-                TomlValue::Array(vec![
-                    TomlValue::Table(rule_alice),
-                    TomlValue::Table(rule_bob),
-                ]),
-            );
-
-            layer
-                .write(["nexus", "enabled"], true)
-                .write(["nexus", "lane_count"], 3_i64)
-                .write(["norito", "allow_gpu_compression"], false)
-                .write(
-                    ["nexus", "lane_catalog"],
-                    TomlValue::Array(vec![
-                        TomlValue::Table(lane_nexus),
-                        TomlValue::Table(lane_ds1),
-                        TomlValue::Table(lane_ds2),
-                    ]),
-                )
-                .write(
-                    ["nexus", "dataspace_catalog"],
-                    TomlValue::Array(vec![
-                        TomlValue::Table(ds_nexus),
-                        TomlValue::Table(ds1),
-                        TomlValue::Table(ds2),
-                    ]),
-                )
-                .write(["nexus", "routing_policy"], TomlValue::Table(policy))
-                .write(
-                    ["nexus", "staking", "restricted_validator_mode"],
-                    "stake_elected",
-                )
-                .write(
-                    ["nexus", "staking", "public_validator_mode"],
-                    "stake_elected",
-                )
-                .write(
-                    ["nexus", "staking", "stake_asset_id"],
-                    stake_asset_id_literal(),
-                )
-                .write(
-                    ["nexus", "staking", "stake_escrow_account_id"],
-                    gas_account_str.clone(),
-                )
-                .write(
-                    ["nexus", "staking", "slash_sink_account_id"],
-                    gas_account_str.clone(),
-                )
-                .write(["nexus", "staking", "max_validators"], TOTAL_PEERS as i64)
-                .write(["zk", "stark", "enabled"], true);
-        })
+        .with_config_table(multilane_config_table(
+            MultilaneConfigProfile::Stark,
+            ALICE_ID.to_string(),
+            BOB_ID.to_string(),
+            gas_account,
+            stake_asset_id_literal(),
+            TOTAL_PEERS as i64,
+        ))
 }
-
 fn npos_multilane_genesis_post_topology_transactions(
     topology: &[PeerId],
 ) -> Vec<Vec<InstructionBox>> {
@@ -497,36 +336,6 @@ fn npos_multilane_genesis_post_topology_transactions(
     vec![bootstrap_tx, validator_tx]
 }
 
-fn multilane_da_proof_policy_bundle() -> DaProofPolicyBundle {
-    let lane_count = std::num::NonZeroU32::new(3).expect("lane count");
-    let lanes = vec![
-        ModelLaneConfig {
-            id: LaneId::new(NEXUS_LANE_INDEX),
-            dataspace_id: DataSpaceId::new(NEXUS_ID_U64),
-            alias: "lane-nexus".to_owned(),
-            visibility: LaneVisibility::Public,
-            ..ModelLaneConfig::default()
-        },
-        ModelLaneConfig {
-            id: LaneId::new(DS1_LANE_INDEX),
-            dataspace_id: DataSpaceId::new(DS1_ID_U64),
-            alias: "lane-ds1".to_owned(),
-            visibility: LaneVisibility::Restricted,
-            ..ModelLaneConfig::default()
-        },
-        ModelLaneConfig {
-            id: LaneId::new(DS2_LANE_INDEX),
-            dataspace_id: DataSpaceId::new(DS2_ID_U64),
-            alias: "lane-ds2".to_owned(),
-            visibility: LaneVisibility::Restricted,
-            ..ModelLaneConfig::default()
-        },
-    ];
-    let catalog = LaneCatalog::new(lane_count, lanes).expect("lane catalog");
-    let lane_config = ActualLaneConfig::from_catalog(&catalog);
-    proof_policy_bundle(&lane_config)
-}
-
 #[test]
 fn cross_dataspace_zk_stark_localnet_genesis_preexecution_smoke() {
     let _guard = sandbox::serial_guard();
@@ -542,52 +351,6 @@ fn expected_lane_validators(
         .enumerate()
         .map(|(index, peer)| expected_lane_binding_for_peer(index, &peer.id()))
         .collect()
-}
-
-fn lane_validator_snapshot(
-    snapshot: &norito::json::Value,
-    context: &str,
-) -> Result<(usize, BTreeSet<ExpectedLaneValidatorBinding>)> {
-    let root = snapshot
-        .as_object()
-        .ok_or_else(|| eyre!("{context}: lane validator response is not an object"))?;
-    let total = root
-        .get("total")
-        .and_then(norito::json::Value::as_u64)
-        .ok_or_else(|| eyre!("{context}: lane validator response is missing total"))?;
-    let items = root
-        .get("items")
-        .and_then(norito::json::Value::as_array)
-        .ok_or_else(|| eyre!("{context}: lane validator response is missing items"))?;
-
-    let mut active = BTreeSet::new();
-    for item in items {
-        let entry = item
-            .as_object()
-            .ok_or_else(|| eyre!("{context}: validator entry is not an object"))?;
-        let validator = entry
-            .get("validator")
-            .and_then(norito::json::Value::as_str)
-            .ok_or_else(|| eyre!("{context}: validator entry missing validator literal"))?;
-        let peer_id = entry
-            .get("peer_id")
-            .and_then(norito::json::Value::as_str)
-            .ok_or_else(|| eyre!("{context}: validator entry missing peer_id literal"))?;
-        let status_type = entry
-            .get("status")
-            .and_then(norito::json::Value::as_object)
-            .and_then(|status| status.get("type"))
-            .and_then(norito::json::Value::as_str)
-            .ok_or_else(|| eyre!("{context}: validator entry missing status.type"))?;
-        if status_type == "Active" {
-            active.insert(ExpectedLaneValidatorBinding {
-                validator: validator.to_owned(),
-                peer_id: peer_id.to_owned(),
-            });
-        }
-    }
-
-    Ok((usize::try_from(total).unwrap_or(usize::MAX), active))
 }
 
 async fn wait_for_active_lane_validators(
@@ -622,13 +385,67 @@ async fn wait_for_active_lane_validators(
     ))
 }
 
-async fn wait_for_route_probe_approval(
+struct StarkLocalnet {
+    network: sandbox::SerializedNetwork,
+    alice: Client,
+    bob: Client,
+    nexus_observer: Client,
+}
+
+async fn start_stark_localnet(context: &str) -> Result<Option<StarkLocalnet>> {
+    let Some(network) = sandbox::start_network_async_or_skip(localnet_builder(), context).await?
+    else {
+        return Ok(None);
+    };
+    network.ensure_blocks(1).await?;
+
+    let alice = network.client();
+    let bob = network
+        .peer()
+        .client_for(&BOB_ID, BOB_KEYPAIR.private_key().clone());
+    let nexus_observer_id = AccountId::new(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone());
+    let nexus_observer = network.peer().client_for(
+        &nexus_observer_id,
+        SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key().clone(),
+    );
+    let expected_validators = expected_lane_validators(&network);
+    for (lane, label) in [
+        (NEXUS_LANE_INDEX, "nexus lane validator activation"),
+        (DS1_LANE_INDEX, "ds1 lane validator activation"),
+        (DS2_LANE_INDEX, "ds2 lane validator activation"),
+    ] {
+        wait_for_active_lane_validators(&alice, LaneId::new(lane), &expected_validators, label)
+            .await?;
+    }
+    for (client, lane, dataspace, label) in [
+        (&alice, DS1_LANE_INDEX, DS1_ID_U64, "route probe ds1"),
+        (&bob, DS2_LANE_INDEX, DS2_ID_U64, "route probe ds2"),
+    ] {
+        wait_for_route_probe_approval(
+            client,
+            InstructionBox::from(Log::new(Level::INFO, label.to_owned())),
+            LaneId::new(lane),
+            DataSpaceId::new(dataspace),
+            label,
+        )
+        .await?;
+    }
+    grant_manage_verifying_keys_permission(&alice).await?;
+    Ok(Some(StarkLocalnet {
+        network,
+        alice,
+        bob,
+        nexus_observer,
+    }))
+}
+
+async fn wait_for_route_probe_outcome(
     submitter: &Client,
     instruction: InstructionBox,
     expected_lane_id: LaneId,
     expected_dataspace_id: DataSpaceId,
     context: &str,
-) -> Result<HashOf<TransactionEntrypoint>> {
+) -> Result<(RouteProbeOutcome, HashOf<TransactionEntrypoint>)> {
     let transaction = submitter.build_transaction(
         [instruction],
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
@@ -723,9 +540,27 @@ async fn wait_for_route_probe_approval(
     .map_err(|_| eyre!("{context}: timed out waiting for route probe status"))??;
 
     events.close().await;
-    match outcome {
-        RouteProbeOutcome::Approved => Ok(entry_hash),
-        RouteProbeOutcome::Rejected(reason) => Err(eyre!(
+    Ok((outcome, entry_hash))
+}
+
+async fn wait_for_route_probe_approval(
+    submitter: &Client,
+    instruction: InstructionBox,
+    expected_lane_id: LaneId,
+    expected_dataspace_id: DataSpaceId,
+    context: &str,
+) -> Result<HashOf<TransactionEntrypoint>> {
+    match wait_for_route_probe_outcome(
+        submitter,
+        instruction,
+        expected_lane_id,
+        expected_dataspace_id,
+        context,
+    )
+    .await?
+    {
+        (RouteProbeOutcome::Approved, entry_hash) => Ok(entry_hash),
+        (RouteProbeOutcome::Rejected(reason), _) => Err(eyre!(
             "{context}: route probe transaction rejected: {reason}"
         )),
     }
@@ -738,104 +573,19 @@ async fn wait_for_route_probe_rejection(
     expected_dataspace_id: DataSpaceId,
     context: &str,
 ) -> Result<String> {
-    let transaction = submitter.build_transaction(
-        [instruction],
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        Metadata::default(),
-    );
-    let hash = transaction.hash();
-
-    let mut events = timeout(
-        STATUS_WAIT_TIMEOUT,
-        submitter.listen_for_events_async([TransactionEventFilter::default().for_hash(hash)]),
+    match wait_for_route_probe_outcome(
+        submitter,
+        instruction,
+        expected_lane_id,
+        expected_dataspace_id,
+        context,
     )
-    .await
-    .map_err(|_| eyre!("{context}: timed out opening transaction event stream"))??;
-
-    sleep(ROUTE_PROBE_SSE_HANDSHAKE_DELAY).await;
-
-    let submitter_for_submit = submitter.clone();
-    spawn_blocking(move || submitter_for_submit.submit_transaction(&transaction))
-        .await
-        .map_err(|err| eyre!("{context}: route probe submit task join error: {err}"))?
-        .map_err(|err| eyre!("{context}: failed to submit route probe transaction: {err}"))?;
-
-    let outcome = timeout(STATUS_WAIT_TIMEOUT, async {
-        let mut saw_queued = false;
-        loop {
-            let Some(next) = events.next().await else {
-                return Err(eyre!("{context}: transaction event stream closed"));
-            };
-            let EventBox::Pipeline(PipelineEventBox::Transaction(event)) = next? else {
-                continue;
-            };
-            match event.status() {
-                TransactionStatus::Queued => {
-                    ensure!(
-                        event.lane_id() == expected_lane_id,
-                        "{context}: expected queued lane {}, observed {}",
-                        expected_lane_id.as_u32(),
-                        event.lane_id().as_u32()
-                    );
-                    ensure!(
-                        event.dataspace_id() == expected_dataspace_id,
-                        "{context}: expected queued dataspace {}, observed {}",
-                        expected_dataspace_id.as_u64(),
-                        event.dataspace_id().as_u64()
-                    );
-                    saw_queued = true;
-                }
-                TransactionStatus::Approved => {
-                    if !saw_queued {
-                        ensure!(
-                            event.lane_id() == expected_lane_id,
-                            "{context}: expected approved lane {}, observed {}",
-                            expected_lane_id.as_u32(),
-                            event.lane_id().as_u32()
-                        );
-                        ensure!(
-                            event.dataspace_id() == expected_dataspace_id,
-                            "{context}: expected approved dataspace {}, observed {}",
-                            expected_dataspace_id.as_u64(),
-                            event.dataspace_id().as_u64()
-                        );
-                    }
-                    return Ok(RouteProbeOutcome::Approved);
-                }
-                TransactionStatus::Rejected(reason) => {
-                    if !saw_queued {
-                        ensure!(
-                            event.lane_id() == expected_lane_id,
-                            "{context}: expected rejected lane {}, observed {}",
-                            expected_lane_id.as_u32(),
-                            event.lane_id().as_u32()
-                        );
-                        ensure!(
-                            event.dataspace_id() == expected_dataspace_id,
-                            "{context}: expected rejected dataspace {}, observed {}",
-                            expected_dataspace_id.as_u64(),
-                            event.dataspace_id().as_u64()
-                        );
-                    }
-                    return Ok(RouteProbeOutcome::Rejected(format!(
-                        "{reason}; debug={reason:?}"
-                    )));
-                }
-                TransactionStatus::Expired => {
-                    return Err(eyre!("{context}: route probe transaction expired"));
-                }
-            }
-        }
-    })
-    .await
-    .map_err(|_| eyre!("{context}: timed out waiting for route probe status"))??;
-
-    events.close().await;
-    match outcome {
-        RouteProbeOutcome::Approved => Err(eyre!(
+    .await?
+    {
+        (RouteProbeOutcome::Approved, _) => Err(eyre!(
             "{context}: route probe transaction was approved unexpectedly"
         )),
-        RouteProbeOutcome::Rejected(reason) => Ok(reason),
+        (RouteProbeOutcome::Rejected(reason), _) => Ok(reason),
     }
 }
 
@@ -844,9 +594,9 @@ fn sample_stark_vk_box(circuit_id: &str, n_log2: u8) -> VerifyingKeyBox {
         version: 1,
         circuit_id: circuit_id.to_owned(),
         n_log2,
-        blowup_log2: iroha_core::zk_stark::ZK_ACE_STARK_FRI_PRODUCTION_MIN_BLOWUP_LOG2,
+        blowup_log2: iroha_core::zk_stark::STARK_FRI_CONSENSUS_MIN_BLOWUP_LOG2,
         fold_arity: 2,
-        queries: iroha_core::zk_stark::ZK_ACE_STARK_FRI_PRODUCTION_MIN_QUERIES,
+        queries: iroha_core::zk_stark::STARK_FRI_CONSENSUS_MIN_QUERIES,
         merkle_arity: 2,
         hash_fn: iroha_core::zk_stark::STARK_HASH_SHA256_V1,
     };
@@ -1193,6 +943,20 @@ async fn wait_for_proof_record_status(
     }
 }
 
+async fn assert_redacted_status_across_clients(
+    clients: &[(&Client, &str)],
+    proof_id: &ProofId,
+    expected_status: ProofStatus,
+    marker: &[u8],
+) -> Result<()> {
+    for (client, context) in clients {
+        let payload =
+            wait_for_proof_record_status(client, proof_id, expected_status, context).await?;
+        assert_payload_redacted(&payload, marker, context)?;
+    }
+    Ok(())
+}
+
 async fn wait_for_absent_proof_record(
     observer: &Client,
     proof_id: &ProofId,
@@ -1233,277 +997,128 @@ async fn wait_for_absent_proof_record(
     }
 }
 
-#[tokio::test]
-#[ignore = "native STARK/FRI V1 proving fails closed until AIR openings are implemented"]
-async fn stark_cross_dataspace_verifyproof_validity_without_payload_leak() -> Result<()> {
-    require_test_network_feature(
-        "zk-stark",
-        stringify!(stark_cross_dataspace_verifyproof_validity_without_payload_leak),
-    )?;
-
-    let Some(network) = sandbox::start_network_async_or_skip(
-        localnet_builder(),
-        stringify!(stark_cross_dataspace_verifyproof_validity_without_payload_leak),
-    )
-    .await?
-    else {
-        return Ok(());
-    };
-
-    network.ensure_blocks(1).await?;
-
-    let alice = network.client();
-    let bob = network
-        .peer()
-        .client_for(&BOB_ID, BOB_KEYPAIR.private_key().clone());
-    let nexus_observer_id = AccountId::new(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone());
-    let nexus_observer = network.peer().client_for(
-        &nexus_observer_id,
-        SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key().clone(),
-    );
-
-    let expected_validators = expected_lane_validators(&network);
-    wait_for_active_lane_validators(
-        &alice,
-        LaneId::new(NEXUS_LANE_INDEX),
-        &expected_validators,
-        "nexus lane validator activation",
-    )
-    .await?;
-    wait_for_active_lane_validators(
-        &alice,
-        LaneId::new(DS1_LANE_INDEX),
-        &expected_validators,
-        "ds1 lane validator activation",
-    )
-    .await?;
-    wait_for_active_lane_validators(
-        &alice,
-        LaneId::new(DS2_LANE_INDEX),
-        &expected_validators,
-        "ds2 lane validator activation",
-    )
-    .await?;
-
-    wait_for_route_probe_approval(
-        &alice,
-        InstructionBox::from(Log::new(Level::INFO, "route probe ds1".to_owned())),
-        LaneId::new(DS1_LANE_INDEX),
-        DataSpaceId::new(DS1_ID_U64),
-        "route probe ds1",
-    )
-    .await?;
-    wait_for_route_probe_approval(
-        &bob,
-        InstructionBox::from(Log::new(Level::INFO, "route probe ds2".to_owned())),
-        LaneId::new(DS2_LANE_INDEX),
-        DataSpaceId::new(DS2_ID_U64),
-        "route probe ds2",
-    )
-    .await?;
-
-    grant_manage_verifying_keys_permission(&alice).await?;
-
-    let valid_vk_id = VerifyingKeyId::new(STARK_BACKEND, "cross_ds_stark_verifyproof_ok");
-    let valid_vk_box = sample_stark_vk_box(
+async fn register_valid_stark_attachment(alice: &Client) -> Result<ProofAttachment> {
+    let vk_id = VerifyingKeyId::new(STARK_BACKEND, "cross_ds_stark_verifyproof_ok");
+    let vk = sample_stark_vk_box(
         CIRCUIT_ID_VALID,
-        iroha_core::zk_stark::ZK_ACE_STARK_FRI_PRODUCTION_MIN_N_LOG2,
+        iroha_core::zk_stark::STARK_FRI_CONSENSUS_MIN_N_LOG2,
     );
     register_stark_vk(
-        &alice,
-        valid_vk_id.clone(),
-        valid_vk_box.clone(),
+        alice,
+        vk_id.clone(),
+        vk.clone(),
         CIRCUIT_ID_VALID,
         SCHEMA_VALID,
     )
     .await?;
+    build_stark_attachment(vk_id, &vk, CIRCUIT_ID_VALID, SCHEMA_VALID)
+}
 
-    let attachment =
-        build_stark_attachment(valid_vk_id, &valid_vk_box, CIRCUIT_ID_VALID, SCHEMA_VALID)?;
+#[derive(Clone, Copy)]
+enum StarkSubmission {
+    Ds1,
+    Ds2,
+    TamperedDs1,
+}
+
+async fn run_stark_submission(context: &str, scenario: StarkSubmission) -> Result<()> {
+    require_test_network_feature("zk-stark", context)?;
+    let Some(StarkLocalnet {
+        network,
+        alice,
+        bob,
+        nexus_observer,
+    }) = start_stark_localnet(context).await?
+    else {
+        return Ok(());
+    };
+    let valid_attachment = register_valid_stark_attachment(&alice).await?;
+    let attachment = if matches!(scenario, StarkSubmission::TamperedDs1) {
+        tamper_stark_attachment_inner_envelope(&valid_attachment)?
+    } else {
+        valid_attachment
+    };
     let marker = proof_marker(&attachment.proof.bytes);
-
-    let verifyproof_entry_hash = wait_for_route_probe_approval(
-        &alice,
+    let (submitter, lane, dataspace, submit_context, commit_context, observers, expected_status) =
+        match scenario {
+            StarkSubmission::Ds1 => (
+                &alice,
+                LaneId::new(DS1_LANE_INDEX),
+                DataSpaceId::new(DS1_ID_U64),
+                "verifyproof submit ds1",
+                "commit verifyproof submit ds1",
+                [
+                    (&alice, "ds1 submitter payload"),
+                    (&bob, "ds2 observer payload"),
+                    (&nexus_observer, "nexus observer payload"),
+                ],
+                ProofStatus::Verified,
+            ),
+            StarkSubmission::Ds2 => (
+                &bob,
+                LaneId::new(DS2_LANE_INDEX),
+                DataSpaceId::new(DS2_ID_U64),
+                "verifyproof submit ds2",
+                "commit verifyproof submit ds2",
+                [
+                    (&bob, "ds2 submitter payload"),
+                    (&alice, "ds1 observer payload"),
+                    (&nexus_observer, "nexus observer payload"),
+                ],
+                ProofStatus::Verified,
+            ),
+            StarkSubmission::TamperedDs1 => (
+                &alice,
+                LaneId::new(DS1_LANE_INDEX),
+                DataSpaceId::new(DS1_ID_U64),
+                "verifyproof submit ds1 tampered payload",
+                "commit verifyproof submit ds1 tampered payload",
+                [
+                    (&alice, "ds1 submitter payload"),
+                    (&bob, "ds2 observer payload"),
+                    (&nexus_observer, "nexus observer payload"),
+                ],
+                ProofStatus::Rejected,
+            ),
+        };
+    let entry_hash = wait_for_route_probe_approval(
+        submitter,
         InstructionBox::from(VerifyProof::new(attachment.clone())),
-        LaneId::new(DS1_LANE_INDEX),
-        DataSpaceId::new(DS1_ID_U64),
-        "verifyproof submit ds1",
+        lane,
+        dataspace,
+        submit_context,
     )
     .await?;
-    wait_for_committed_success(
-        &alice,
-        verifyproof_entry_hash,
-        "commit verifyproof submit ds1",
-    )
-    .await?;
+    wait_for_committed_success(submitter, entry_hash, commit_context).await?;
     network.ensure_blocks(2).await?;
-
-    let proof_id = proof_id_for_attachment(&attachment);
-    let ds1_submitter_payload = wait_for_proof_record_status(
-        &alice,
-        &proof_id,
-        ProofStatus::Verified,
-        "observe verified proof status from ds1 submitter",
+    assert_redacted_status_across_clients(
+        &observers,
+        &proof_id_for_attachment(&attachment),
+        expected_status,
+        &marker,
     )
-    .await?;
-    assert_payload_redacted(&ds1_submitter_payload, &marker, "ds1 submitter payload")?;
+    .await
+}
 
-    let ds2_observer_payload = wait_for_proof_record_status(
-        &bob,
-        &proof_id,
-        ProofStatus::Verified,
-        "observe verified proof status from ds2 observer",
+#[tokio::test]
+#[ignore = "native STARK/FRI V1 proving fails closed until AIR openings are implemented"]
+async fn stark_cross_dataspace_verifyproof_validity_without_payload_leak() -> Result<()> {
+    run_stark_submission(
+        stringify!(stark_cross_dataspace_verifyproof_validity_without_payload_leak),
+        StarkSubmission::Ds1,
     )
-    .await?;
-    assert_payload_redacted(&ds2_observer_payload, &marker, "ds2 observer payload")?;
-
-    let nexus_observer_payload = wait_for_proof_record_status(
-        &nexus_observer,
-        &proof_id,
-        ProofStatus::Verified,
-        "observe verified proof status from nexus observer",
-    )
-    .await?;
-    assert_payload_redacted(&nexus_observer_payload, &marker, "nexus observer payload")?;
-
-    Ok(())
+    .await
 }
 
 #[tokio::test]
 #[ignore = "native STARK/FRI V1 proving fails closed until AIR openings are implemented"]
 async fn stark_cross_dataspace_verifyproof_validity_ds2_submission_without_payload_leak()
 -> Result<()> {
-    require_test_network_feature(
-        "zk-stark",
+    run_stark_submission(
         stringify!(stark_cross_dataspace_verifyproof_validity_ds2_submission_without_payload_leak),
-    )?;
-
-    let Some(network) = sandbox::start_network_async_or_skip(
-        localnet_builder(),
-        stringify!(stark_cross_dataspace_verifyproof_validity_ds2_submission_without_payload_leak),
+        StarkSubmission::Ds2,
     )
-    .await?
-    else {
-        return Ok(());
-    };
-
-    network.ensure_blocks(1).await?;
-
-    let alice = network.client();
-    let bob = network
-        .peer()
-        .client_for(&BOB_ID, BOB_KEYPAIR.private_key().clone());
-    let nexus_observer_id = AccountId::new(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone());
-    let nexus_observer = network.peer().client_for(
-        &nexus_observer_id,
-        SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key().clone(),
-    );
-
-    let expected_validators = expected_lane_validators(&network);
-    wait_for_active_lane_validators(
-        &alice,
-        LaneId::new(NEXUS_LANE_INDEX),
-        &expected_validators,
-        "nexus lane validator activation",
-    )
-    .await?;
-    wait_for_active_lane_validators(
-        &alice,
-        LaneId::new(DS1_LANE_INDEX),
-        &expected_validators,
-        "ds1 lane validator activation",
-    )
-    .await?;
-    wait_for_active_lane_validators(
-        &alice,
-        LaneId::new(DS2_LANE_INDEX),
-        &expected_validators,
-        "ds2 lane validator activation",
-    )
-    .await?;
-
-    wait_for_route_probe_approval(
-        &alice,
-        InstructionBox::from(Log::new(Level::INFO, "route probe ds1".to_owned())),
-        LaneId::new(DS1_LANE_INDEX),
-        DataSpaceId::new(DS1_ID_U64),
-        "route probe ds1",
-    )
-    .await?;
-    wait_for_route_probe_approval(
-        &bob,
-        InstructionBox::from(Log::new(Level::INFO, "route probe ds2".to_owned())),
-        LaneId::new(DS2_LANE_INDEX),
-        DataSpaceId::new(DS2_ID_U64),
-        "route probe ds2",
-    )
-    .await?;
-
-    grant_manage_verifying_keys_permission(&alice).await?;
-
-    let valid_vk_id = VerifyingKeyId::new(STARK_BACKEND, "cross_ds_stark_verifyproof_ok");
-    let valid_vk_box = sample_stark_vk_box(
-        CIRCUIT_ID_VALID,
-        iroha_core::zk_stark::ZK_ACE_STARK_FRI_PRODUCTION_MIN_N_LOG2,
-    );
-    register_stark_vk(
-        &alice,
-        valid_vk_id.clone(),
-        valid_vk_box.clone(),
-        CIRCUIT_ID_VALID,
-        SCHEMA_VALID,
-    )
-    .await?;
-
-    let attachment =
-        build_stark_attachment(valid_vk_id, &valid_vk_box, CIRCUIT_ID_VALID, SCHEMA_VALID)?;
-    let marker = proof_marker(&attachment.proof.bytes);
-
-    let verifyproof_entry_hash = wait_for_route_probe_approval(
-        &bob,
-        InstructionBox::from(VerifyProof::new(attachment.clone())),
-        LaneId::new(DS2_LANE_INDEX),
-        DataSpaceId::new(DS2_ID_U64),
-        "verifyproof submit ds2",
-    )
-    .await?;
-    wait_for_committed_success(
-        &bob,
-        verifyproof_entry_hash,
-        "commit verifyproof submit ds2",
-    )
-    .await?;
-    network.ensure_blocks(2).await?;
-
-    let proof_id = proof_id_for_attachment(&attachment);
-    let ds2_submitter_payload = wait_for_proof_record_status(
-        &bob,
-        &proof_id,
-        ProofStatus::Verified,
-        "observe verified proof status from ds2 submitter",
-    )
-    .await?;
-    assert_payload_redacted(&ds2_submitter_payload, &marker, "ds2 submitter payload")?;
-
-    let ds1_observer_payload = wait_for_proof_record_status(
-        &alice,
-        &proof_id,
-        ProofStatus::Verified,
-        "observe verified proof status from ds1 observer",
-    )
-    .await?;
-    assert_payload_redacted(&ds1_observer_payload, &marker, "ds1 observer payload")?;
-
-    let nexus_observer_payload = wait_for_proof_record_status(
-        &nexus_observer,
-        &proof_id,
-        ProofStatus::Verified,
-        "observe verified proof status from nexus observer",
-    )
-    .await?;
-    assert_payload_redacted(&nexus_observer_payload, &marker, "nexus observer payload")?;
-
-    Ok(())
+    .await
 }
 
 #[tokio::test]
@@ -1514,87 +1129,24 @@ async fn stark_cross_dataspace_verifyproof_rejection_without_payload_leak() -> R
         stringify!(stark_cross_dataspace_verifyproof_rejection_without_payload_leak),
     )?;
 
-    let Some(network) = sandbox::start_network_async_or_skip(
-        localnet_builder(),
-        stringify!(stark_cross_dataspace_verifyproof_rejection_without_payload_leak),
-    )
+    let Some(StarkLocalnet {
+        network: _network,
+        alice,
+        bob,
+        nexus_observer,
+    }) = start_stark_localnet(stringify!(
+        stark_cross_dataspace_verifyproof_rejection_without_payload_leak
+    ))
     .await?
     else {
         return Ok(());
     };
-
-    network.ensure_blocks(1).await?;
-
-    let alice = network.client();
-    let bob = network
-        .peer()
-        .client_for(&BOB_ID, BOB_KEYPAIR.private_key().clone());
-    let nexus_observer_id = AccountId::new(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone());
-    let nexus_observer = network.peer().client_for(
-        &nexus_observer_id,
-        SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key().clone(),
-    );
-
-    let expected_validators = expected_lane_validators(&network);
-    wait_for_active_lane_validators(
-        &alice,
-        LaneId::new(NEXUS_LANE_INDEX),
-        &expected_validators,
-        "nexus lane validator activation",
-    )
-    .await?;
-    wait_for_active_lane_validators(
-        &alice,
-        LaneId::new(DS1_LANE_INDEX),
-        &expected_validators,
-        "ds1 lane validator activation",
-    )
-    .await?;
-    wait_for_active_lane_validators(
-        &alice,
-        LaneId::new(DS2_LANE_INDEX),
-        &expected_validators,
-        "ds2 lane validator activation",
-    )
-    .await?;
-
-    wait_for_route_probe_approval(
-        &alice,
-        InstructionBox::from(Log::new(Level::INFO, "route probe ds1".to_owned())),
-        LaneId::new(DS1_LANE_INDEX),
-        DataSpaceId::new(DS1_ID_U64),
-        "route probe ds1",
-    )
-    .await?;
-    wait_for_route_probe_approval(
-        &bob,
-        InstructionBox::from(Log::new(Level::INFO, "route probe ds2".to_owned())),
-        LaneId::new(DS2_LANE_INDEX),
-        DataSpaceId::new(DS2_ID_U64),
-        "route probe ds2",
-    )
-    .await?;
-
-    grant_manage_verifying_keys_permission(&alice).await?;
-
-    let valid_vk_id = VerifyingKeyId::new(STARK_BACKEND, "cross_ds_stark_verifyproof_ok");
-    let valid_vk_box = sample_stark_vk_box(
-        CIRCUIT_ID_VALID,
-        iroha_core::zk_stark::ZK_ACE_STARK_FRI_PRODUCTION_MIN_N_LOG2,
-    );
-    register_stark_vk(
-        &alice,
-        valid_vk_id.clone(),
-        valid_vk_box.clone(),
-        CIRCUIT_ID_VALID,
-        SCHEMA_VALID,
-    )
-    .await?;
+    let valid_attachment = register_valid_stark_attachment(&alice).await?;
 
     let mismatch_vk_id = VerifyingKeyId::new(STARK_BACKEND, "cross_ds_stark_verifyproof_bad");
     let mismatch_vk_box = sample_stark_vk_box(
         CIRCUIT_ID_MISMATCH,
-        iroha_core::zk_stark::ZK_ACE_STARK_FRI_PRODUCTION_MIN_N_LOG2 + 1,
+        iroha_core::zk_stark::STARK_FRI_CONSENSUS_MIN_N_LOG2 + 1,
     );
     register_stark_vk(
         &alice,
@@ -1604,9 +1156,6 @@ async fn stark_cross_dataspace_verifyproof_rejection_without_payload_leak() -> R
         SCHEMA_MISMATCH,
     )
     .await?;
-
-    let valid_attachment =
-        build_stark_attachment(valid_vk_id, &valid_vk_box, CIRCUIT_ID_VALID, SCHEMA_VALID)?;
 
     let mismatched_attachment = ProofAttachment::new_ref(
         STARK_BACKEND.to_owned(),
@@ -1670,149 +1219,21 @@ async fn stark_cross_dataspace_verifyproof_rejection_without_payload_leak() -> R
 #[ignore = "native STARK/FRI V1 proving fails closed until AIR openings are implemented"]
 async fn stark_cross_dataspace_verifyproof_tampered_payload_rejected_without_payload_leak()
 -> Result<()> {
-    require_test_network_feature(
-        "zk-stark",
+    run_stark_submission(
         stringify!(
             stark_cross_dataspace_verifyproof_tampered_payload_rejected_without_payload_leak
         ),
-    )?;
-
-    let Some(network) = sandbox::start_network_async_or_skip(
-        localnet_builder(),
-        stringify!(
-            stark_cross_dataspace_verifyproof_tampered_payload_rejected_without_payload_leak
-        ),
+        StarkSubmission::TamperedDs1,
     )
-    .await?
-    else {
-        return Ok(());
-    };
-
-    network.ensure_blocks(1).await?;
-
-    let alice = network.client();
-    let bob = network
-        .peer()
-        .client_for(&BOB_ID, BOB_KEYPAIR.private_key().clone());
-    let nexus_observer_id = AccountId::new(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone());
-    let nexus_observer = network.peer().client_for(
-        &nexus_observer_id,
-        SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key().clone(),
-    );
-
-    let expected_validators = expected_lane_validators(&network);
-    wait_for_active_lane_validators(
-        &alice,
-        LaneId::new(NEXUS_LANE_INDEX),
-        &expected_validators,
-        "nexus lane validator activation",
-    )
-    .await?;
-    wait_for_active_lane_validators(
-        &alice,
-        LaneId::new(DS1_LANE_INDEX),
-        &expected_validators,
-        "ds1 lane validator activation",
-    )
-    .await?;
-    wait_for_active_lane_validators(
-        &alice,
-        LaneId::new(DS2_LANE_INDEX),
-        &expected_validators,
-        "ds2 lane validator activation",
-    )
-    .await?;
-
-    wait_for_route_probe_approval(
-        &alice,
-        InstructionBox::from(Log::new(Level::INFO, "route probe ds1".to_owned())),
-        LaneId::new(DS1_LANE_INDEX),
-        DataSpaceId::new(DS1_ID_U64),
-        "route probe ds1",
-    )
-    .await?;
-    wait_for_route_probe_approval(
-        &bob,
-        InstructionBox::from(Log::new(Level::INFO, "route probe ds2".to_owned())),
-        LaneId::new(DS2_LANE_INDEX),
-        DataSpaceId::new(DS2_ID_U64),
-        "route probe ds2",
-    )
-    .await?;
-
-    grant_manage_verifying_keys_permission(&alice).await?;
-
-    let valid_vk_id = VerifyingKeyId::new(STARK_BACKEND, "cross_ds_stark_verifyproof_ok");
-    let valid_vk_box = sample_stark_vk_box(
-        CIRCUIT_ID_VALID,
-        iroha_core::zk_stark::ZK_ACE_STARK_FRI_PRODUCTION_MIN_N_LOG2,
-    );
-    register_stark_vk(
-        &alice,
-        valid_vk_id.clone(),
-        valid_vk_box.clone(),
-        CIRCUIT_ID_VALID,
-        SCHEMA_VALID,
-    )
-    .await?;
-
-    let valid_attachment =
-        build_stark_attachment(valid_vk_id, &valid_vk_box, CIRCUIT_ID_VALID, SCHEMA_VALID)?;
-    let tampered_attachment = tamper_stark_attachment_inner_envelope(&valid_attachment)?;
-    let marker = proof_marker(&tampered_attachment.proof.bytes);
-
-    let verifyproof_entry_hash = wait_for_route_probe_approval(
-        &alice,
-        InstructionBox::from(VerifyProof::new(tampered_attachment.clone())),
-        LaneId::new(DS1_LANE_INDEX),
-        DataSpaceId::new(DS1_ID_U64),
-        "verifyproof submit ds1 tampered payload",
-    )
-    .await?;
-    wait_for_committed_success(
-        &alice,
-        verifyproof_entry_hash,
-        "commit verifyproof submit ds1 tampered payload",
-    )
-    .await?;
-    network.ensure_blocks(2).await?;
-
-    let proof_id = proof_id_for_attachment(&tampered_attachment);
-    let ds1_submitter_payload = wait_for_proof_record_status(
-        &alice,
-        &proof_id,
-        ProofStatus::Rejected,
-        "observe rejected proof status from ds1 submitter",
-    )
-    .await?;
-    assert_payload_redacted(&ds1_submitter_payload, &marker, "ds1 submitter payload")?;
-
-    let ds2_observer_payload = wait_for_proof_record_status(
-        &bob,
-        &proof_id,
-        ProofStatus::Rejected,
-        "observe rejected proof status from ds2 observer",
-    )
-    .await?;
-    assert_payload_redacted(&ds2_observer_payload, &marker, "ds2 observer payload")?;
-
-    let nexus_observer_payload = wait_for_proof_record_status(
-        &nexus_observer,
-        &proof_id,
-        ProofStatus::Rejected,
-        "observe rejected proof status from nexus observer",
-    )
-    .await?;
-    assert_payload_redacted(&nexus_observer_payload, &marker, "nexus observer payload")?;
-
-    Ok(())
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         DS1_ID_U64, DS1_MANIFEST_HASH, DS2_ID_U64, DS2_MANIFEST_HASH, NEXUS_ALIAS, NEXUS_ID_U64,
-        ProofId, STARK_BACKEND, decode_proof_record_payload, parse_proof_status_from_json,
+        ProofId, STARK_BACKEND, assert_fixture_manifest_hashes, decode_proof_record_payload,
+        parse_proof_status_from_json,
     };
     use iroha::data_model::{
         nexus::DataSpaceId,
@@ -1826,27 +1247,9 @@ mod tests {
         }
     }
 
-    fn decode_manifest_hash_fixture(raw: &str) -> [u8; 32] {
-        assert_eq!(raw.len(), 64);
-        let mut hash = [0_u8; 32];
-        for (idx, chunk) in raw.as_bytes().chunks_exact(2).enumerate() {
-            let pair = std::str::from_utf8(chunk).expect("hex pair");
-            hash[idx] = u8::from_str_radix(pair, 16).expect("manifest hash hex");
-        }
-        hash
-    }
-
     #[test]
     fn dataspace_fixture_manifest_hashes_derive_config_ids() {
-        let ds1_hash = decode_manifest_hash_fixture(DS1_MANIFEST_HASH);
-        let ds2_hash = decode_manifest_hash_fixture(DS2_MANIFEST_HASH);
-
-        assert_eq!(NEXUS_ALIAS, "universal");
-        assert_eq!(NEXUS_ID_U64, DataSpaceId::UNIVERSAL.as_u64());
-        assert_eq!(DataSpaceId::from_hash(&ds1_hash).as_u64(), DS1_ID_U64);
-        assert_eq!(DataSpaceId::from_hash(&ds2_hash).as_u64(), DS2_ID_U64);
-        assert_ne!(DataSpaceId::from_hash(&ds1_hash), DataSpaceId::UNIVERSAL);
-        assert_ne!(DataSpaceId::from_hash(&ds2_hash), DataSpaceId::UNIVERSAL);
+        assert_fixture_manifest_hashes();
     }
 
     #[test]

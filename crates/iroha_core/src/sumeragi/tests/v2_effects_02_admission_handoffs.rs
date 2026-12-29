@@ -47,10 +47,7 @@
         );
         assert_eq!(executor.body_ownership_projection(), before);
         assert!(services.store_tasks.is_empty());
-        assert!(
-            services.fail_on.is_none(),
-            "failure injection was not consumed"
-        );
+        assert_failure_injection_consumed(&services);
     }
 
     #[test]
@@ -63,25 +60,12 @@
 
         assert!(
             executor
-                .consume_effects(
-                    vec![AdapterEffect::FetchBody {
-                        tag: tag(0),
-                        round: fixture.manifest.round,
-                        subject: fixture.manifest.subject,
-                        manifest: Some(fixture.manifest.clone()),
-                        certified_sources: Vec::new(),
-                        certificate: None,
-                    }],
-                    &mut services,
-                )
+                .consume_effects(vec![fixture.ordinary_fetch_effect()], &mut services,)
                 .is_err()
         );
         assert_eq!(executor.body_ownership_projection(), before);
         assert!(services.fetch_tasks.is_empty());
-        assert!(
-            services.fail_on.is_none(),
-            "failure injection was not consumed"
-        );
+        assert_failure_injection_consumed(&services);
     }
 
     #[test]
@@ -111,10 +95,7 @@
         );
         assert_eq!(executor.body_ownership_projection(), before);
         assert!(services.fetch_tasks.is_empty());
-        assert!(
-            services.fail_on.is_none(),
-            "failure injection was not consumed"
-        );
+        assert_failure_injection_consumed(&services);
     }
 
     #[test]
@@ -135,6 +116,7 @@
         executor
             .consume_effects(vec![effect.clone()], &mut services)
             .expect("admit initial certified fetch");
+        executor.runtime.effect_owners.clear();
         let before = executor.body_ownership_projection();
         services.fail_on = Some("fetch");
 
@@ -157,17 +139,7 @@
         let mut executor = fixture.executor(EffectQueueConfig::default());
         let mut services = fixture.services();
         executor
-            .consume_effects(
-                vec![AdapterEffect::FetchBody {
-                    tag: tag(0),
-                    round: fixture.manifest.round,
-                    subject: fixture.manifest.subject,
-                    manifest: Some(fixture.manifest.clone()),
-                    certified_sources: Vec::new(),
-                    certificate: None,
-                }],
-                &mut services,
-            )
+            .consume_effects(vec![fixture.ordinary_fetch_effect()], &mut services)
             .expect("admit ordinary fetch");
         let prepare = fixture.qc(wire::GlobalPhase::Prepare);
         let sources = certified_sources(&fixture, &prepare);
@@ -191,10 +163,7 @@
         );
         assert_eq!(executor.body_ownership_projection(), before);
         assert_eq!(services.fetch_tasks.len(), 1);
-        assert!(
-            services.fail_on.is_none(),
-            "failure injection was not consumed"
-        );
+        assert_failure_injection_consumed(&services);
     }
 
     #[test]
@@ -264,10 +233,7 @@
         );
         assert_eq!(executor.body_ownership_projection(), before);
         assert!(services.fetch_tasks.is_empty());
-        assert!(
-            services.fail_on.is_none(),
-            "failure injection was not consumed"
-        );
+        assert_failure_injection_consumed(&services);
     }
 
     #[test]
@@ -285,17 +251,7 @@
 
         assert!(
             executor
-                .consume_effects(
-                    vec![AdapterEffect::FetchBody {
-                        tag: tag(0),
-                        round: fixture.manifest.round,
-                        subject: fixture.manifest.subject,
-                        manifest: Some(fixture.manifest.clone()),
-                        certified_sources: Vec::new(),
-                        certificate: None,
-                    }],
-                    &mut services,
-                )
+                .consume_effects(vec![fixture.ordinary_fetch_effect()], &mut services,)
                 .is_err()
         );
         assert_eq!(executor.body_ownership_projection(), before);
@@ -466,17 +422,7 @@
         let mut executor = fixture.executor(EffectQueueConfig::default());
         let mut services = fixture.services();
         executor
-            .consume_effects(
-                vec![AdapterEffect::FetchBody {
-                    tag: tag(0),
-                    round: fixture.manifest.round,
-                    subject: fixture.manifest.subject,
-                    manifest: Some(fixture.manifest.clone()),
-                    certified_sources: Vec::new(),
-                    certificate: None,
-                }],
-                &mut services,
-            )
+            .consume_effects(vec![fixture.ordinary_fetch_effect()], &mut services)
             .expect("admit ordinary fetch");
         let id = services.fetch_tasks[0].id();
         let prepare = fixture.qc(wire::GlobalPhase::Prepare);
@@ -648,10 +594,7 @@
         );
         assert_eq!(executor.body_ownership_projection(), before);
         assert!(services.store_tasks.is_empty());
-        assert!(
-            services.fail_on.is_none(),
-            "failure injection was not consumed"
-        );
+        assert_failure_injection_consumed(&services);
     }
 
     #[test]
@@ -662,17 +605,7 @@
         executor
             .admit_ready_body_for_test(&fixture, &mut services)
             .expect("ready body");
-        executor
-            .consume_effects(
-                vec![AdapterEffect::StoreBody {
-                    tag: tag(0),
-                    round: fixture.manifest.round,
-                    subject: fixture.manifest.subject,
-                }],
-                &mut services,
-            )
-            .expect("admit store");
-        let store_id = services.store_tasks.last().expect("store task").id();
+        let store_id = executor.admit_store_for_test(&fixture, &mut services);
         let completion = services.execute_store(store_id);
         let before = executor.body_ownership_projection();
         executor.runtime.fail_enqueue = true;
@@ -711,10 +644,7 @@
         );
         assert_eq!(executor.body_ownership_projection(), before);
         assert!(services.validation_tasks.is_empty());
-        assert!(
-            services.fail_on.is_none(),
-            "failure injection was not consumed"
-        );
+        assert_failure_injection_consumed(&services);
     }
 
     #[test]
@@ -722,45 +652,18 @@
         let fixture = Fixture::new();
         let mut executor = fixture.executor(EffectQueueConfig::default());
         let mut services = fixture.services();
-        executor
-            .admit_ready_body_for_test(&fixture, &mut services)
-            .expect("ready body");
-        executor
-            .consume_effects(
-                vec![AdapterEffect::StoreBody {
-                    tag: tag(0),
-                    round: fixture.manifest.round,
-                    subject: fixture.manifest.subject,
-                }],
-                &mut services,
-            )
-            .expect("admit store");
-        let store_id = services.store_tasks.last().expect("store task").id();
-        let completion = services.execute_store(store_id);
-        executor
-            .complete_body_store(completion, &mut services)
-            .expect("record durable body");
+        executor.admit_durable_body_for_test(&fixture, &mut services);
         let before = executor.body_ownership_projection();
         services.fail_on = Some("validation");
 
         assert!(
             executor
-                .consume_effects(
-                    vec![AdapterEffect::ValidateBody {
-                        tag: tag(0),
-                        round: fixture.manifest.round,
-                        subject: fixture.manifest.subject,
-                    }],
-                    &mut services,
-                )
+                .consume_effects(vec![fixture.validate_body_effect()], &mut services,)
                 .is_err()
         );
         assert_eq!(executor.body_ownership_projection(), before);
         assert!(services.validation_tasks.is_empty());
-        assert!(
-            services.fail_on.is_none(),
-            "failure injection was not consumed"
-        );
+        assert_failure_injection_consumed(&services);
     }
 
     #[test]
@@ -768,33 +671,9 @@
         let fixture = Fixture::new();
         let mut executor = fixture.executor(EffectQueueConfig::default());
         let mut services = fixture.services();
+        executor.admit_durable_body_for_test(&fixture, &mut services);
         executor
-            .admit_ready_body_for_test(&fixture, &mut services)
-            .expect("ready body");
-        executor
-            .consume_effects(
-                vec![AdapterEffect::StoreBody {
-                    tag: tag(0),
-                    round: fixture.manifest.round,
-                    subject: fixture.manifest.subject,
-                }],
-                &mut services,
-            )
-            .expect("admit store");
-        let store_id = services.store_tasks.last().expect("store task").id();
-        let stored = services.execute_store(store_id);
-        executor
-            .complete_body_store(stored, &mut services)
-            .expect("record durable body");
-        executor
-            .consume_effects(
-                vec![AdapterEffect::ValidateBody {
-                    tag: tag(0),
-                    round: fixture.manifest.round,
-                    subject: fixture.manifest.subject,
-                }],
-                &mut services,
-            )
+            .consume_effects(vec![fixture.validate_body_effect()], &mut services)
             .expect("admit validation");
         let validation_id = services
             .validation_tasks
@@ -985,4 +864,59 @@
                 .map(|_| ())
                 .map_err(|error| EffectExecutorError::Contract(error.to_string()))
         }
+
+        fn admit_store_for_test(
+            &mut self,
+            fixture: &Fixture,
+            services: &mut FakeServices,
+        ) -> EffectWorkId {
+            self.consume_effects(vec![fixture.store_body_effect()], services)
+                .expect("admit store");
+            services.store_tasks.last().expect("store task").id()
+        }
+
+        fn admit_durable_body_for_test(&mut self, fixture: &Fixture, services: &mut FakeServices) {
+            self.admit_ready_body_for_test(fixture, services)
+                .expect("ready body");
+            let store_id = self.admit_store_for_test(fixture, services);
+            let stored = services.execute_store(store_id);
+            self.complete_body_store(stored, services)
+                .expect("record durable body");
+        }
+    }
+
+    impl Fixture {
+        fn ordinary_fetch_effect(&self) -> AdapterEffect {
+            AdapterEffect::FetchBody {
+                tag: tag(0),
+                round: self.manifest.round,
+                subject: self.manifest.subject,
+                manifest: Some(self.manifest.clone()),
+                certified_sources: Vec::new(),
+                certificate: None,
+            }
+        }
+
+        fn store_body_effect(&self) -> AdapterEffect {
+            AdapterEffect::StoreBody {
+                tag: tag(0),
+                round: self.manifest.round,
+                subject: self.manifest.subject,
+            }
+        }
+
+        fn validate_body_effect(&self) -> AdapterEffect {
+            AdapterEffect::ValidateBody {
+                tag: tag(0),
+                round: self.manifest.round,
+                subject: self.manifest.subject,
+            }
+        }
+    }
+
+    fn assert_failure_injection_consumed(services: &FakeServices) {
+        assert!(
+            services.fail_on.is_none(),
+            "failure injection was not consumed"
+        );
     }

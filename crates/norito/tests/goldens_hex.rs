@@ -1,6 +1,6 @@
-//! Hex goldens for select AoS/NCB bodies to lock on-wire stability.
-//! These tests assert exact bytes for small, deterministic datasets under
-//! the default sequential configuration (fixed 64-bit length headers, no packed variants).
+//! Canonical binary goldens for select AoS/NCB bodies to lock on-wire stability.
+//! These tests assert exact bytes for small, deterministic datasets under the
+//! configured sequential or packed layout.
 
 fn to_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -10,20 +10,30 @@ fn to_hex(bytes: &[u8]) -> String {
     s
 }
 
+fn expected_layout(sequential: &'static str, packed: &'static str) -> &'static str {
+    if norito::core::default_encode_flags() == 0 {
+        sequential
+    } else {
+        packed
+    }
+}
+
+fn binary_fixture(name: &str) -> Vec<u8> {
+    std::fs::read(std::path::Path::new("tests/data/goldens_hex/v1").join(name))
+        .expect("read canonical binary golden")
+}
+
 #[test]
 fn golden_aos_u64_str_bool_single() {
     // Rows: [(1, "a", true)]
     let rows = vec![(1u64, "a", true)];
     let body = norito::aos::encode_rows_u64_str_bool(&rows);
     // With compact-len: [len=1][ver=0x01][id:8][str_len=1]["a"][flag]
-    let expected_seq = "010000000000000001010000000000000001000000000000006101";
-    let expected_packed = "01010100000000000000016101";
-    let expected = if norito::core::default_encode_flags() == 0 {
-        expected_seq
-    } else {
-        expected_packed
-    };
-    assert_eq!(to_hex(&body), expected);
+    let expected = binary_fixture(expected_layout(
+        "aos_u64_str_bool_single.sequential.bin",
+        "aos_u64_str_bool_single.packed.bin",
+    ));
+    assert_eq!(body, expected);
 }
 
 #[test]
@@ -34,15 +44,11 @@ fn golden_aos_u64_optstr_bool_two_rows() {
     // With compact-len: [len=2][ver=0x01]
     // Row1: [id:8][tag=1][str_len=1]["a"][flag=1]
     // Row2: [id:8][tag=0][flag=0]
-    let expected_seq =
-        "0200000000000000010100000000000000010100000000000000610102000000000000000000";
-    let expected_packed = "020101000000000000000101610102000000000000000000";
-    let expected = if norito::core::default_encode_flags() == 0 {
-        expected_seq
-    } else {
-        expected_packed
-    };
-    assert_eq!(to_hex(&body), expected);
+    let expected = binary_fixture(expected_layout(
+        "aos_u64_optstr_bool_two_rows.sequential.bin",
+        "aos_u64_optstr_bool_two_rows.packed.bin",
+    ));
+    assert_eq!(body, expected);
 }
 
 #[test]
@@ -56,14 +62,11 @@ fn golden_aos_u64_bytes_bool_two_rows() {
     // With compact-len: [len=2][ver=0x01]
     // Row1: [id:8][bytes_len=3]["abc"][flag=1]
     // Row2: [id:8][bytes_len=2][00 ff][flag=0]
-    let expected_seq = "02000000000000000101000000000000000300000000000000616263010200000000000000020000000000000000ff00";
-    let expected_packed = "02010100000000000000036162630102000000000000000200ff00";
-    let expected = if norito::core::default_encode_flags() == 0 {
-        expected_seq
-    } else {
-        expected_packed
-    };
-    assert_eq!(to_hex(&body), expected);
+    let expected = binary_fixture(expected_layout(
+        "aos_u64_bytes_bool_two_rows.sequential.bin",
+        "aos_u64_bytes_bool_two_rows.packed.bin",
+    ));
+    assert_eq!(body, expected);
 }
 
 #[test]
@@ -74,14 +77,11 @@ fn golden_aos_u64_optu32_bool_two_rows() {
     // With compact-len: [len=2][ver=0x01]
     // Row1: [id:8][tag=1][val: u32 LE 07][flag=1]
     // Row2: [id:8][tag=0][flag=0]
-    let expected_seq = "020000000000000001010000000000000001070000000102000000000000000000";
-    let expected_packed = "0201010000000000000001070000000102000000000000000000";
-    let expected = if norito::core::default_encode_flags() == 0 {
-        expected_seq
-    } else {
-        expected_packed
-    };
-    assert_eq!(to_hex(&body), expected);
+    let expected = binary_fixture(expected_layout(
+        "aos_u64_optu32_bool_two_rows.sequential.bin",
+        "aos_u64_optu32_bool_two_rows.packed.bin",
+    ));
+    assert_eq!(body, expected);
 }
 
 #[test]
@@ -92,14 +92,11 @@ fn golden_aos_u64_str_u32_bool_two_rows() {
     // With compact-len: [len=2][ver=0x01]
     // Row1: [id:8][str_len=1]["a"][u32=03 00 00 00][flag=1]
     // Row2: [id:8][str_len=0][u32=00 00 00 00][flag=0]
-    let expected_seq = "02000000000000000101000000000000000100000000000000610300000001020000000000000000000000000000000000000000";
-    let expected_packed = "02010100000000000000016103000000010200000000000000000000000000";
-    let expected = if norito::core::default_encode_flags() == 0 {
-        expected_seq
-    } else {
-        expected_packed
-    };
-    assert_eq!(to_hex(&body), expected);
+    let expected = binary_fixture(expected_layout(
+        "aos_u64_str_u32_bool_two_rows.sequential.bin",
+        "aos_u64_str_u32_bool_two_rows.packed.bin",
+    ));
+    assert_eq!(body, expected);
 }
 
 #[test]
@@ -113,14 +110,11 @@ fn golden_aos_u64_bytes_u32_bool_two_rows() {
     // With compact-len: [len=2][ver=0x01]
     // Row1: [id:8][bytes_len=1][ff][u32=07 00 00 00][flag=1]
     // Row2: [id:8][bytes_len=0][u32=00 00 00 00][flag=0]
-    let expected_seq = "02000000000000000101000000000000000100000000000000ff0700000001020000000000000000000000000000000000000000";
-    let expected_packed = "0201010000000000000001ff07000000010200000000000000000000000000";
-    let expected = if norito::core::default_encode_flags() == 0 {
-        expected_seq
-    } else {
-        expected_packed
-    };
-    assert_eq!(to_hex(&body), expected);
+    let expected = binary_fixture(expected_layout(
+        "aos_u64_bytes_u32_bool_two_rows.sequential.bin",
+        "aos_u64_bytes_u32_bool_two_rows.packed.bin",
+    ));
+    assert_eq!(body, expected);
 }
 
 #[test]
@@ -136,15 +130,11 @@ fn golden_aos_u64_enum_bool_simple() {
     // Header: [len=2]
     // Row1: [id:8][tag=0][str_len=1]["n"][flag=1]
     // Row2: [id:8][tag=1][code: u32 LE 07][flag=0]
-    let expected_seq =
-        "020000000000000001000000000000000001000000000000006e010200000000000000010700000000";
-    let expected_packed = "02010000000000000000016e010200000000000000010700000000";
-    let expected = if norito::core::default_encode_flags() == 0 {
-        expected_seq
-    } else {
-        expected_packed
-    };
-    assert_eq!(to_hex(&body), expected);
+    let expected = binary_fixture(expected_layout(
+        "aos_u64_enum_bool_simple.sequential.bin",
+        "aos_u64_enum_bool_simple.packed.bin",
+    ));
+    assert_eq!(body, expected);
 }
 
 #[test]
@@ -154,16 +144,7 @@ fn golden_ncb_u64_str_bool_offsets_single() {
     let body = norito::columnar::encode_ncb_u64_str_bool(&rows);
     // Layout: [n=1 u32][desc=13][pad3][id:8]\
     //         [offs: 0,1][blob:61][flags:01]
-    let expected_hex = "01000000\
-                         13\
-                         000000\
-                         0100000000000000\
-                         00000000\
-                         01000000\
-                         61\
-                         01"
-    .replace(['\n', ' '], "");
-    assert_eq!(to_hex(&body), expected_hex);
+    assert_eq!(body, binary_fixture("ncb_u64_str_bool_offsets_single.bin"));
 }
 
 #[test]
@@ -174,18 +155,7 @@ fn golden_ncb_u64_bytes_u32_bool_single() {
     // Layout: [n=1][desc=0x34][pad3][id:8]\
     //         [offs:0,1][blob:ff][align4? yes (pad 3)][val:07 00 00 00][flags:01]
     // After offs (8 bytes) + blob (1), total since start 5+3+8+8+1=25, align to 4 → +3 padding (00 00 00)
-    let expected_hex = "01000000\
-                         34\
-                         000000\
-                         0100000000000000\
-                         00000000\
-                         01000000\
-                         ff\
-                         000000\
-                         07000000\
-                         01"
-    .replace(['\n', ' '], "");
-    assert_eq!(to_hex(&body), expected_hex);
+    assert_eq!(body, binary_fixture("ncb_u64_bytes_u32_bool_single.bin"));
 }
 
 #[test]
@@ -193,21 +163,10 @@ fn golden_ncb_u64_str_u32_bool_offsets_two_rows() {
     // Rows: [(1, "a", 3, true), (2, "", 0, false)] → descriptor 0x33 (no dict, no deltas)
     let rows = vec![(1u64, "a", 3u32, true), (2u64, "", 0u32, false)];
     let body = norito::columnar::encode_ncb_u64_str_u32_bool(&rows);
-    let expected_hex = "02000000\
-                         33\
-                         000000\
-                         0100000000000000\
-                         0200000000000000\
-                         00000000\
-                         01000000\
-                         01000000\
-                         61\
-                         000000\
-                         03000000\
-                         00000000\
-                         01"
-    .replace(['\n', ' '], "");
-    assert_eq!(to_hex(&body), expected_hex);
+    assert_eq!(
+        body,
+        binary_fixture("ncb_u64_str_u32_bool_offsets_two_rows.bin")
+    );
 }
 
 #[test]
@@ -218,21 +177,10 @@ fn golden_ncb_u64_bytes_u32_bool_offsets_two_rows() {
         (2u64, [].as_slice(), 0u32, false),
     ];
     let body = norito::columnar::encode_ncb_u64_bytes_u32_bool(&rows);
-    let expected_hex = "02000000\
-                         34\
-                         000000\
-                         0100000000000000\
-                         0200000000000000\
-                         00000000\
-                         01000000\
-                         01000000\
-                         ff\
-                         000000\
-                         07000000\
-                         00000000\
-                         01"
-    .replace(['\n', ' '], "");
-    assert_eq!(to_hex(&body), expected_hex);
+    assert_eq!(
+        body,
+        binary_fixture("ncb_u64_bytes_u32_bool_offsets_two_rows.bin")
+    );
 }
 
 #[test]
@@ -264,10 +212,17 @@ fn golden_ncb_u64_enum_bool_simple() {
     // Instead of asserting full hex for enum (cross-check is complex due to align interplay),
     // assert critical prefixes and descriptor/tags correctness.
     let hex = to_hex(&body);
-    assert!(hex.starts_with("0200000061"), "header+desc mismatch: {hex}");
+    assert!(
+        hex.starts_with(&to_hex(&binary_fixture(
+            "ncb_u64_enum_bool_simple.header_descriptor.bin",
+        ))),
+        "header+desc mismatch: {hex}"
+    );
     // tags appear after ids: ensure substring contains 0001 for [NAME, CODE]
     assert!(
-        hex.contains("0001"),
+        hex.contains(&to_hex(&binary_fixture(
+            "ncb_u64_enum_bool_simple.ordered_tags.bin",
+        ))),
         "tags not found in expected order: {hex}"
     );
 }
@@ -278,21 +233,10 @@ fn golden_ncb_u64_enum_bool_dict_name_only_single() {
     // Single row: Name("n"), true; force dict names, no deltas
     let rows = vec![(1u64, EnumBorrow::Name("n"), true)];
     let body = encode_ncb_u64_enum_bool(&rows, false, true, false);
-    let expected_hex = "01000000\
-                         e1\
-                         000000\
-                         0100000000000000\
-                         00\
-                         000000\
-                         01000000\
-                         00000000\
-                         01000000\
-                         6e\
-                         000000\
-                         00000000\
-                         01"
-    .replace(['\n', ' '], "");
-    assert_eq!(to_hex(&body), expected_hex);
+    assert_eq!(
+        body,
+        binary_fixture("ncb_u64_enum_bool_dict_name_only_single.bin")
+    );
 }
 
 #[test]
@@ -304,18 +248,10 @@ fn golden_ncb_u64_enum_bool_code_delta_only() {
         (2u64, EnumBorrow::Code(7), false),
     ];
     let body = encode_ncb_u64_enum_bool(&rows, false, false, true);
-    let expected_hex = "02000000\
-                         65\
-                         000000\
-                         0100000000000000\
-                         0200000000000000\
-                         0101\
-                         000000000000\
-                         05000000\
-                         04\
-                         01"
-    .replace(['\n', ' '], "");
-    assert_eq!(to_hex(&body), expected_hex);
+    assert_eq!(
+        body,
+        binary_fixture("ncb_u64_enum_bool_code_delta_only.bin")
+    );
 }
 
 #[test]
@@ -332,24 +268,10 @@ fn golden_ncb_u64_enum_bool_iddelta_dict_codedelta_three_rows() {
     // n=3, desc=E7, pad3, ids base=64 00.., varints 0x02 (+1), 0x04 (+2)
     // tags 00 01 01, align3, dict_len=1, offs [0,2], blob 'aa', align2, per-Name code 00 00 00 00
     // codes base 05 00 00 00, delta 0x04, flags 0x05 (bits 0 and 2)
-    let expected_hex = "03000000\
-                         e7\
-                         000000\
-                         6400000000000000\
-                         0204\
-                         000101\
-                         000000\
-                         01000000\
-                         00000000\
-                         02000000\
-                         6161\
-                         0000\
-                         00000000\
-                         05000000\
-                         04\
-                         05"
-    .replace(['\n', ' '], "");
-    assert_eq!(to_hex(&body), expected_hex);
+    assert_eq!(
+        body,
+        binary_fixture("ncb_u64_enum_bool_iddelta_dict_codedelta_three_rows.bin")
+    );
 }
 
 #[test]
@@ -361,23 +283,10 @@ fn golden_ncb_u64_enum_bool_dict_two_names_full() {
         (2u64, EnumBorrow::Name("bb"), false),
     ];
     let body = encode_ncb_u64_enum_bool(&rows, false, true, false);
-    let expected_hex = "02000000\
-                         e1\
-                         000000\
-                         0100000000000000\
-                         0200000000000000\
-                         0000\
-                         0000\
-                         02000000\
-                         00000000\
-                         02000000\
-                         04000000\
-                         61616262\
-                         00000000\
-                         01000000\
-                         01"
-    .replace(['\n', ' '], "");
-    assert_eq!(to_hex(&body), expected_hex);
+    assert_eq!(
+        body,
+        binary_fixture("ncb_u64_enum_bool_dict_two_names_full.bin")
+    );
 }
 
 #[test]
@@ -386,18 +295,10 @@ fn golden_ncb_u64_str_u32_bool_offsets_single() {
     let rows = vec![(1u64, "a", 3u32, true)];
     let body = norito::columnar::encode_ncb_u64_str_u32_bool(&rows);
     // Layout: [n=1][desc=33][pad3][id:8][offs 0,1][blob 61][align3][val 03 00 00 00][flags 01]
-    let expected_hex = "01000000\
-                         33\
-                         000000\
-                         0100000000000000\
-                         00000000\
-                         01000000\
-                         61\
-                         000000\
-                         03000000\
-                         01"
-    .replace(['\n', ' '], "");
-    assert_eq!(to_hex(&body), expected_hex);
+    assert_eq!(
+        body,
+        binary_fixture("ncb_u64_str_u32_bool_offsets_single.bin")
+    );
 }
 
 #[test]
@@ -412,22 +313,10 @@ fn golden_ncb_u64_str_u32_bool_u32delta_two_rows() {
     ];
     let body = norito::columnar::encode_ncb_u64_str_u32_bool(&rows);
     // Expect descriptor 0x37 (u32-delta only)
-    let expected_hex = "02000000\
-                         37\
-                         000000\
-                         0100000000000000\
-                         0100000000000001\
-                         00000000\
-                         01000000\
-                         02000000\
-                         61\
-                         62\
-                         0000\
-                         05000000\
-                         02\
-                         01"
-    .replace(['\n', ' '], "");
-    assert_eq!(to_hex(&body), expected_hex);
+    assert_eq!(
+        body,
+        binary_fixture("ncb_u64_str_u32_bool_u32delta_two_rows.bin")
+    );
 }
 
 #[test]
@@ -439,22 +328,10 @@ fn golden_ncb_u64_bytes_u32_bool_u32delta_two_rows() {
     ];
     let body = norito::columnar::encode_ncb_u64_bytes_u32_bool(&rows);
     // Expect descriptor 0x38 (u32-delta only)
-    let expected_hex = "02000000\
-                         38\
-                         000000\
-                         0100000000000000\
-                         0100000000000001\
-                         00000000\
-                         01000000\
-                         02000000\
-                         78\
-                         79\
-                         0000\
-                         05000000\
-                         02\
-                         01"
-    .replace(['\n', ' '], "");
-    assert_eq!(to_hex(&body), expected_hex);
+    assert_eq!(
+        body,
+        binary_fixture("ncb_u64_bytes_u32_bool_u32delta_two_rows.bin")
+    );
 }
 
 #[test]
@@ -466,22 +343,10 @@ fn golden_ncb_u64_bytes_u32_bool_iddelta_u32delta_two_rows() {
     ];
     let body = norito::columnar::encode_ncb_u64_bytes_u32_bool(&rows);
     // Expect descriptor 0x78 (id-delta + u32-delta)
-    let expected_hex = "02000000\
-                         78\
-                         000000\
-                         6400000000000000\
-                         02\
-                         000000\
-                         00000000\
-                         01000000\
-                         03000000\
-                         78797a\
-                         00\
-                         05000000\
-                         04\
-                         01"
-    .replace(['\n', ' '], "");
-    assert_eq!(to_hex(&body), expected_hex);
+    assert_eq!(
+        body,
+        binary_fixture("ncb_u64_bytes_u32_bool_iddelta_u32delta_two_rows.bin")
+    );
 }
 
 #[test]
@@ -493,22 +358,10 @@ fn golden_ncb_u64_str_u32_bool_iddelta_only_two_rows() {
     ];
     let body = norito::columnar::encode_ncb_u64_str_u32_bool(&rows);
     // Expect descriptor 0x73 (id-delta only)
-    let expected_hex = "02000000\
-                         73\
-                         000000\
-                         6400000000000000\
-                         02\
-                         000000\
-                         00000000\
-                         01000000\
-                         02000000\
-                         6162\
-                         0000\
-                         00000000\
-                         000000f0\
-                         01"
-    .replace(['\n', ' '], "");
-    assert_eq!(to_hex(&body), expected_hex);
+    assert_eq!(
+        body,
+        binary_fixture("ncb_u64_str_u32_bool_iddelta_only_two_rows.bin")
+    );
 }
 
 #[test]
@@ -527,33 +380,10 @@ fn golden_ncb_u64_str_u32_bool_iddelta_only_eight_rows() {
     let body = norito::columnar::encode_ncb_u64_str_u32_bool(&rows);
     // Expect descriptor 0x73 with:
     // ids: base=0, seven varint deltas 0x02; names offsets [0..8]; blob "abcdefgh"; values raw u32; flags 0x55
-    let expected_hex = "08000000\
-                         73\
-                         000000\
-                         0000000000000000\
-                         02020202020202\
-                         00\
-                         00000000\
-                         01000000\
-                         02000000\
-                         03000000\
-                         04000000\
-                         05000000\
-                         06000000\
-                         07000000\
-                         08000000\
-                         6162636465666768\
-                         00000000\
-                         000000f0\
-                         00000000\
-                         000000f0\
-                         00000000\
-                         000000f0\
-                         00000000\
-                         000000f0\
-                         55"
-    .replace(['\n', ' '], "");
-    assert_eq!(to_hex(&body), expected_hex);
+    assert_eq!(
+        body,
+        binary_fixture("ncb_u64_str_u32_bool_iddelta_only_eight_rows.bin")
+    );
 }
 
 #[test]
@@ -634,22 +464,10 @@ fn golden_ncb_u64_bytes_u32_bool_iddelta_only_two_rows() {
     ];
     let body = norito::columnar::encode_ncb_u64_bytes_u32_bool(&rows);
     // Expect descriptor 0x74 (id-delta only)
-    let expected_hex = "02000000\
-                         74\
-                         000000\
-                         6400000000000000\
-                         02\
-                         000000\
-                         00000000\
-                         01000000\
-                         03000000\
-                         78797a\
-                         00\
-                         00000000\
-                         000000f0\
-                         01"
-    .replace(['\n', ' '], "");
-    assert_eq!(to_hex(&body), expected_hex);
+    assert_eq!(
+        body,
+        binary_fixture("ncb_u64_bytes_u32_bool_iddelta_only_two_rows.bin")
+    );
 }
 
 #[test]
@@ -667,7 +485,12 @@ fn golden_ncb_u64_str_u32_bool_delta_many_rows() {
         "expected u32-delta set in desc={desc:02x}"
     );
     // Blob should contain 'repeat' in ASCII: 72 65 70 65 61 74 (at least once)
-    assert!(hex.contains("726570656174"), "blob missing 'repeat': {hex}");
+    assert!(
+        hex.contains(&to_hex(&binary_fixture(
+            "ncb_u64_str_u32_bool_delta_many_rows.repeat_name.bin",
+        ))),
+        "blob missing 'repeat': {hex}"
+    );
 }
 
 #[test]
@@ -683,14 +506,36 @@ fn golden_ncb_u64_enum_bool_dict_code_delta() {
     let body = encode_ncb_u64_enum_bool(&rows, false, true, true);
     let hex = to_hex(&body);
     // Header: n=3, desc=E5
-    assert!(hex.starts_with("03000000e5"), "header/desc mismatch: {hex}");
+    assert!(
+        hex.starts_with(&to_hex(&binary_fixture(
+            "ncb_u64_enum_bool_dict_code_delta.header_descriptor.bin",
+        ))),
+        "header/desc mismatch: {hex}"
+    );
     // Tags must be NAME(0), CODE(1), CODE(1)
-    assert!(hex.contains("0001")); // at least NAME then CODE sequence
+    assert!(hex.contains(&to_hex(&binary_fixture(
+        "ncb_u64_enum_bool_dict_code_delta.ordered_tags.bin",
+    )))); // at least NAME then CODE sequence
     // Dict must include 'aa' (6161)
-    assert!(hex.contains("6161"), "dict blob missing 'aa': {hex}");
+    assert!(
+        hex.contains(&to_hex(&binary_fixture(
+            "ncb_u64_enum_bool_dict_code_delta.dictionary_name.bin",
+        ))),
+        "dict blob missing 'aa': {hex}"
+    );
     // Codes delta section should contain base 05 00 00 00 and a varint-encoded delta of +2 (zigzag 4 => 0x04)
-    assert!(hex.contains("05000000"), "missing base code: {hex}");
-    assert!(hex.contains("04"), "missing varint delta 0x04: {hex}");
+    assert!(
+        hex.contains(&to_hex(&binary_fixture(
+            "ncb_u64_enum_bool_dict_code_delta.code_base.bin",
+        ))),
+        "missing base code: {hex}"
+    );
+    assert!(
+        hex.contains(&to_hex(&binary_fixture(
+            "ncb_u64_enum_bool_dict_code_delta.zigzag_delta.bin",
+        ))),
+        "missing varint delta 0x04: {hex}"
+    );
 }
 
 #[test]
@@ -705,29 +550,10 @@ fn golden_ncb_u64_str_u32_bool_dict_u32delta() {
     ];
     let body = norito::columnar::encode_ncb_u64_str_u32_bool(&rows);
     // Expect descriptor 0xB7 (dict + u32-delta)
-    let expected_hex = "05000000\
-                         b7\
-                         000000\
-                         0100000000000000\
-                         0100000000000001\
-                         0100000000000002\
-                         0100000000000003\
-                         0100000000000004\
-                         02000000\
-                         00000000\
-                         08000000\
-                         10000000\
-                         6162636465666768696a6b6c6d6e6f70\
-                         00000000\
-                         01000000\
-                         00000000\
-                         01000000\
-                         00000000\
-                         0a000000\
-                         02020202\
-                         15"
-    .replace(['\n', ' '], "");
-    assert_eq!(to_hex(&body), expected_hex);
+    assert_eq!(
+        body,
+        binary_fixture("ncb_u64_str_u32_bool_dict_u32delta.bin")
+    );
 }
 
 #[test]
@@ -742,24 +568,8 @@ fn golden_ncb_u64_str_u32_bool_iddelta_dict_u32delta() {
     ];
     let body = norito::columnar::encode_ncb_u64_str_u32_bool(&rows);
     // Expect descriptor 0xF7 (id-delta + dict + u32-delta)
-    let expected_hex = "05000000\
-                         f7\
-                         000000\
-                         6400000000000000\
-                         02020202\
-                         02000000\
-                         00000000\
-                         08000000\
-                         10000000\
-                         6162636465666768696a6b6c6d6e6f70\
-                         00000000\
-                         01000000\
-                         00000000\
-                         01000000\
-                         00000000\
-                         0a000000\
-                         02020202\
-                         15"
-    .replace(['\n', ' '], "");
-    assert_eq!(to_hex(&body), expected_hex);
+    assert_eq!(
+        body,
+        binary_fixture("ncb_u64_str_u32_bool_iddelta_dict_u32delta.bin")
+    );
 }

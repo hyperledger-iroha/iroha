@@ -36,7 +36,7 @@ use super::transparent_stark::{
     append_u32_v1, append_u64_v1, derive_unique_query_indices_v1,
     ensure_fri_terminal_degree_fp4_v1, fri_fold_pair_fp4_v1, fri_fold_pair_with_inverse_x_fp4_v1,
     goldilocks_fp4_evaluate_coset_v1, goldilocks_fp4_ifft_v1, goldilocks_primitive_root_v1,
-    random_goldilocks_fp4_v1, sha256_frame_v1, sha256_merkle_node_v1,
+    random_goldilocks_fp4_v1, sha256_frame_v1, sha256_merkle_node_v1, verify_grinding_nonce_v1,
 };
 #[cfg(test)]
 use super::transparent_stark::{
@@ -1113,6 +1113,26 @@ pub(crate) fn absorb_deep_openings_v1(
         .map_err(map_transparent_error_v1)
 }
 
+/// Bind the common composition, mask, and DEEP verifier corridor.
+///
+/// Relation-specific auxiliary challenges and composition coefficients must
+/// already be derived. The caller derives relation-specific DEEP mixes
+/// immediately after this function returns.
+pub(crate) fn absorb_composition_mask_and_deep_v1(
+    transcript: &mut TransparentTranscriptV1,
+    proof: &AggregateStarkProofV1,
+    deep: &AggregateDeepProofV1,
+    parameters: AggregateStarkParametersV1,
+    domains: AggregateStarkDomainsV1,
+    layout: &AggregateProofLayoutV1,
+) -> Result<E, AggregateStarkErrorV1> {
+    absorb_composition_roots_v1(transcript, parameters, domains, &proof.composition_roots)?;
+    absorb_fri_mask_roots_v1(transcript, parameters, &proof.fri_mask_roots)?;
+    let deep_point = derive_deep_point_v1(transcript, parameters, layout)?;
+    absorb_deep_openings_v1(transcript, deep, parameters, layout)?;
+    Ok(deep_point)
+}
+
 fn ensure_canonical_base_fields_v1(values: &[u64]) -> Result<(), AggregateStarkErrorV1> {
     if values
         .iter()
@@ -1283,6 +1303,20 @@ pub(crate) fn build_fri_mask_oracles_v1<R: TryRngCore>(
         oracles.push(AggregateFriMaskOracleMaterialV1 { evaluations, tree });
     }
     Ok(oracles)
+}
+
+/// Extract and transcript-bind every materialized FRI-mask root in lane order.
+pub(crate) fn absorb_fri_mask_oracles_v1(
+    transcript: &mut TransparentTranscriptV1,
+    parameters: AggregateStarkParametersV1,
+    oracles: &[AggregateFriMaskOracleMaterialV1],
+) -> Result<Vec<[u8; 32]>, AggregateStarkErrorV1> {
+    let roots = oracles
+        .iter()
+        .map(|oracle| oracle.tree.root())
+        .collect::<Vec<_>>();
+    absorb_fri_mask_roots_v1(transcript, parameters, &roots)?;
+    Ok(roots)
 }
 
 /// Add the independently committed mask oracle to one batched FRI lane.
@@ -2982,6 +3016,33 @@ pub(crate) fn composition_tree_v1(
         .map_err(map_transparent_error_v1)
 }
 
+/// Commit and transcript-bind all materialized composition lanes in order.
+pub(crate) fn commit_composition_lanes_v1(
+    transcript: &mut TransparentTranscriptV1,
+    parameters: AggregateStarkParametersV1,
+    domains: AggregateStarkDomainsV1,
+    compositions: &[Vec<Vec<E>>],
+) -> Result<(Vec<Sha256MerkleTreeV1>, Vec<[u8; 32]>), AggregateStarkErrorV1> {
+    if compositions.len() != parameters.security_lanes {
+        return Err(AggregateStarkErrorV1::InvalidProofShape);
+    }
+    let mut trees = Vec::new();
+    trees
+        .try_reserve_exact(parameters.security_lanes)
+        .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
+    let mut roots = Vec::new();
+    roots
+        .try_reserve_exact(parameters.security_lanes)
+        .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
+    for (lane, chunks) in compositions.iter().enumerate() {
+        let tree = composition_tree_v1(domains, lane, chunks)?;
+        roots.push(tree.root());
+        trees.push(tree);
+    }
+    absorb_composition_roots_v1(transcript, parameters, domains, &roots)?;
+    Ok((trees, roots))
+}
+
 /// Commit one aggregate composition lane without retaining a Merkle tree.
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 pub(crate) fn streaming_composition_commitment_v1(
@@ -3605,6 +3666,127 @@ pub(crate) fn batch_invert_fp4_nonzero_v1(values: &mut [E]) -> Result<(), Aggreg
         inverse = inverse.mul(value);
     }
     Ok(())
+}
+
+/// Build one trace group's complete mixed DEEP-ALI codeword.
+///
+/// This is the allocation-bounded prover counterpart of
+/// [`deep_ali_mixed_opening_v1`]. Keeping it monomorphic prevents each proof
+/// family from compiling its own copy of the row-chunk inversion and ordered
+/// quotient accumulation loop.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn single_trace_group_deep_ali_codeword_v1(
+    base_lde: &[Vec<F>],
+    aux_lde: &[Vec<F>],
+    composition: &[Vec<E>],
+    deep_point: E,
+    deep_next_point: E,
+    lde_root: F,
+    deep_trace: &AggregateOpenedDeepTraceGroupV1,
+    deep_composition: &[E],
+    base_current_mix: &[E],
+    base_next_mix: &[E],
+    aux_current_mix: &[E],
+    aux_next_mix: &[E],
+    composition_mix: &[E],
+    rows: usize,
+) -> Result<Vec<E>, AggregateStarkErrorV1> {
+    if rows == 0
+        || base_lde.len() != base_current_mix.len()
+        || base_lde.len() != base_next_mix.len()
+        || aux_lde.len() != aux_current_mix.len()
+        || aux_lde.len() != aux_next_mix.len()
+        || composition.len() != composition_mix.len()
+        || deep_trace.base_current.len() != base_lde.len()
+        || deep_trace.base_next.len() != base_lde.len()
+        || deep_trace.aux_current.len() != aux_lde.len()
+        || deep_trace.aux_next.len() != aux_lde.len()
+        || deep_composition.len() != composition.len()
+        || composition.iter().any(|chunk| chunk.len() != rows)
+        || base_lde
+            .iter()
+            .chain(aux_lde)
+            .any(|column| column.len() != rows)
+    {
+        return Err(AggregateStarkErrorV1::InternalInvariant);
+    }
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(rows)
+        .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
+    for start in (0..rows).step_by(DEFAULT_ENCRYPTED_TRACE_SCRATCH_CHUNK_ROWS_V1) {
+        let end = start
+            .checked_add(DEFAULT_ENCRYPTED_TRACE_SCRATCH_CHUNK_ROWS_V1)
+            .ok_or(AggregateStarkErrorV1::AllocationFailure)?
+            .min(rows);
+        let mut inverse_denominators = Vec::new();
+        inverse_denominators
+            .try_reserve_exact(
+                end.checked_sub(start)
+                    .and_then(|length| length.checked_mul(2))
+                    .ok_or(AggregateStarkErrorV1::AllocationFailure)?,
+            )
+            .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
+        let mut x = F(GOLDILOCKS_GENERATOR_V1).mul(
+            lde_root
+                .pow(u128::try_from(start).map_err(|_| AggregateStarkErrorV1::AllocationFailure)?),
+        );
+        for _ in start..end {
+            let query_point = E::from_base(x);
+            inverse_denominators.push(query_point.sub(deep_point));
+            inverse_denominators.push(query_point.sub(deep_next_point));
+            x = x.mul(lde_root);
+        }
+        batch_invert_fp4_nonzero_v1(&mut inverse_denominators)?;
+        for index in start..end {
+            let local_index = index - start;
+            let current_inverse = inverse_denominators[2 * local_index];
+            let next_inverse = inverse_denominators[2 * local_index + 1];
+            let mut quotient = E::ZERO;
+            for (column_index, column) in base_lde.iter().enumerate() {
+                let value = E::from_base(column[index]);
+                quotient = quotient.add(
+                    value
+                        .sub(deep_trace.base_current[column_index])
+                        .mul(current_inverse)
+                        .mul(base_current_mix[column_index]),
+                );
+                quotient = quotient.add(
+                    value
+                        .sub(deep_trace.base_next[column_index])
+                        .mul(next_inverse)
+                        .mul(base_next_mix[column_index]),
+                );
+            }
+            for (column_index, column) in aux_lde.iter().enumerate() {
+                let value = E::from_base(column[index]);
+                quotient = quotient.add(
+                    value
+                        .sub(deep_trace.aux_current[column_index])
+                        .mul(current_inverse)
+                        .mul(aux_current_mix[column_index]),
+                );
+                quotient = quotient.add(
+                    value
+                        .sub(deep_trace.aux_next[column_index])
+                        .mul(next_inverse)
+                        .mul(aux_next_mix[column_index]),
+                );
+            }
+            for (chunk_index, (chunk, coefficient)) in
+                composition.iter().zip(composition_mix).enumerate()
+            {
+                quotient = quotient.add(
+                    chunk[index]
+                        .sub(deep_composition[chunk_index])
+                        .mul(current_inverse)
+                        .mul(*coefficient),
+                );
+            }
+            result.push(quotient);
+        }
+    }
+    Ok(result)
 }
 
 /// Validate verifier-derived DEEP batching dimensions.
@@ -5532,6 +5714,91 @@ pub(crate) fn build_all_frontiers_v1(
     ))
 }
 
+/// Assemble one materialized aggregate proof after transcript queries are
+/// fixed.
+///
+/// Proof families retain ownership of transcript order and query sampling;
+/// this monomorphic tail owns the identical query opening, minimal frontier,
+/// and fixed-field conversion machinery.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_materialized_proof_v1(
+    version: u16,
+    parameters: AggregateStarkParametersV1,
+    layout: &AggregateProofLayoutV1,
+    query_indices: &[usize],
+    mut trace_group_proofs: Vec<AggregateTraceGroupProofV1>,
+    trace_materials: &[AggregateTraceGroupMaterialV1],
+    compositions: &[Vec<Vec<E>>],
+    composition_trees: &[Sha256MerkleTreeV1],
+    composition_roots: Vec<[u8; 32]>,
+    fri_masks: &[AggregateFriMaskOracleMaterialV1],
+    fri_mask_roots: Vec<[u8; 32]>,
+    fri_lanes: Vec<AggregateFriLaneMaterialV1>,
+    grinding_nonce: u64,
+) -> Result<AggregateStarkProofV1, AggregateStarkErrorV1> {
+    if query_indices.len() != parameters.query_count {
+        return Err(AggregateStarkErrorV1::InvalidProofShape);
+    }
+    let queries = query_indices
+        .iter()
+        .copied()
+        .map(|index| {
+            build_query_v1(
+                parameters,
+                layout,
+                index,
+                trace_materials,
+                compositions,
+                fri_masks,
+                &fri_lanes,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let (trace_frontiers, composition_frontiers, fri_mask_frontiers, fri_round_frontiers) =
+        build_all_frontiers_v1(
+            parameters,
+            layout,
+            &queries,
+            trace_materials,
+            composition_trees,
+            fri_masks,
+            &fri_lanes,
+        )?;
+    if trace_group_proofs.len() != trace_frontiers.len() {
+        return Err(AggregateStarkErrorV1::InvalidProofShape);
+    }
+    for (group, (base_frontier, aux_frontier)) in trace_group_proofs.iter_mut().zip(trace_frontiers)
+    {
+        group.base_frontier = base_frontier;
+        group.aux_frontier = aux_frontier;
+    }
+    let proof = AggregateStarkProofV1 {
+        version,
+        trace_groups: trace_group_proofs,
+        composition_roots,
+        composition_frontiers,
+        fri_mask_roots,
+        fri_mask_frontiers,
+        fri_lanes: fri_lanes
+            .into_iter()
+            .zip(fri_round_frontiers)
+            .map(|(lane, round_frontiers)| AggregateFriLaneProofV1 {
+                roots: lane.roots,
+                terminal_values: lane
+                    .terminal_values
+                    .into_iter()
+                    .map(|value| value.coefficients().map(F::value))
+                    .collect(),
+                round_frontiers,
+            })
+            .collect(),
+        queries,
+        grinding_nonce,
+    };
+    validate_proof_shape_v1(&proof, parameters, layout)?;
+    Ok(proof)
+}
+
 /// Verify all base, auxiliary, composition, and non-terminal FRI multiproofs.
 pub(crate) fn verify_all_merkle_openings_v1(
     proof: &AggregateStarkProofV1,
@@ -5741,6 +6008,42 @@ pub(crate) fn verify_fri_commitments_v1(
         all_terminals.push(terminal);
     }
     Ok((all_betas, all_terminals))
+}
+
+/// Absorb one proof family's fixed grinding-nonce transcript frame.
+pub(crate) fn absorb_grinding_nonce_v1(
+    transcript: &mut TransparentTranscriptV1,
+    label: &[u8],
+    nonce: u64,
+) -> Result<(), AggregateStarkErrorV1> {
+    transcript
+        .absorb(label, &[&nonce.to_be_bytes()])
+        .map_err(map_transparent_error_v1)
+}
+
+/// Verify the common post-DEEP transcript tail and every authenticated query.
+///
+/// Relation modules derive their family-specific DEEP mixes immediately
+/// before this call. The remaining FRI-root, grinding, query-sampling, and
+/// Merkle-opening order is identical for every aggregate proof family.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_fri_and_openings_v1(
+    proof: &AggregateStarkProofV1,
+    parameters: AggregateStarkParametersV1,
+    domains: AggregateStarkDomainsV1,
+    layout: &AggregateProofLayoutV1,
+    transcript: &mut TransparentTranscriptV1,
+    grinding_bits: u8,
+    grinding_label: &[u8],
+) -> Result<(Vec<Vec<E>>, Vec<Vec<E>>, Vec<usize>), AggregateStarkErrorV1> {
+    let (fri_betas, terminals) =
+        verify_fri_commitments_v1(proof, parameters, domains, layout, transcript)?;
+    verify_grinding_nonce_v1(&transcript.state(), grinding_bits, proof.grinding_nonce)
+        .map_err(map_transparent_error_v1)?;
+    absorb_grinding_nonce_v1(transcript, grinding_label, proof.grinding_nonce)?;
+    let query_indices = query_indices_v1(transcript, parameters, domains, layout)?;
+    verify_all_merkle_openings_v1(proof, parameters, domains, layout, &query_indices)?;
+    Ok((fri_betas, terminals, query_indices))
 }
 
 fn verify_fri_query_v1(

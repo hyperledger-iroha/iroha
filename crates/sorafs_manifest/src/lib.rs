@@ -23,6 +23,7 @@ pub mod chunker_registry;
 pub mod deal;
 pub mod gar;
 pub mod gateway;
+#[cfg(feature = "gateway-fixtures")]
 pub mod gateway_fixture;
 pub mod governance;
 pub mod hedging;
@@ -41,7 +42,9 @@ pub mod proof_stream;
 pub mod provider_admission;
 pub mod provider_advert;
 pub mod reconciliation;
+#[cfg(feature = "reference-api")]
 pub mod reference;
+#[cfg(feature = "reference-ffi")]
 pub mod reference_ffi;
 pub mod repair;
 pub mod reputation;
@@ -328,6 +331,8 @@ pub use pin_registry::{
     AliasBindingV1, AliasBindingValidationError, ManifestPolicyV1, ManifestPolicyValidationError,
     ReplicationReceiptStatus, ReplicationReceiptV1, ReplicationReceiptValidationError,
 };
+#[cfg(feature = "pop-halo2")]
+pub use pop_credentials::verify_pop_membership_proof_v1;
 pub use pop_credentials::{
     POP_COMMITMENT_ROOT_VERSION_V1, POP_CREDENTIAL_VERSION_V1, POP_ENROLLMENT_REQUEST_VERSION_V1,
     POP_ISSUED_CREDENTIAL_BUNDLE_VERSION_V1, POP_MEMBERSHIP_PROOF_VERSION_V1,
@@ -340,8 +345,7 @@ pub use pop_credentials::{
     pop_credential_signature_digest_v1, pop_revocation_list_signature_digest_v1,
     sign_pop_commitment_root_ed25519_v1, sign_pop_credential_ed25519_v1,
     sign_pop_revocation_list_ed25519_v1, verify_pop_commitment_root_signature_v1,
-    verify_pop_credential_signature_v1, verify_pop_membership_proof_v1,
-    verify_pop_revocation_list_signature_v1,
+    verify_pop_credential_signature_v1, verify_pop_revocation_list_signature_v1,
 };
 pub use por::{
     AUDIT_VERDICT_VERSION_V1, AuditOutcomeV1, AuditVerdictV1, AuditVerdictValidationError,
@@ -411,6 +415,7 @@ pub use reconciliation::{
     AppealFinanceReconciliationSummaryV1, ReconciliationValidationError,
     SORAFS_RECONCILIATION_REPORT_VERSION_V1, SorafsReconciliationReportV1,
 };
+#[cfg(feature = "reference-api")]
 pub use reference::{
     FixtureBundlePayloadKindV1, FixtureBundlePayloadV1, HedgingValidationPayloadKindV1,
     OrderbookOrderCancelFieldsV1, OrderbookOrderRequestFieldsV1, OrderbookPayloadSigningError,
@@ -500,6 +505,7 @@ pub use validation::{
     validate_manifest_root_cid, validate_pin_policy, validate_registered_chunker_profile,
 };
 
+#[cfg(feature = "gateway-fixtures")]
 pub use self::gateway_fixture::{
     GatewayFixtureMetadata, SORAFS_GATEWAY_CAR_DIGEST_HEX,
     SORAFS_GATEWAY_CHUNK_DIGEST_SHA3_256_HEX, SORAFS_GATEWAY_COUNCIL_ENVELOPE_DIGEST_HEX,

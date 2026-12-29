@@ -1,0 +1,8 @@
+
+[sorafs.storage.native_transaction_signers.{role}]
+handle = "hsm://sorafs/{handle_role}/reputation-primary"
+authority = "{authority}"
+algorithm = "ed25519"
+public_key_hex = "{public_key_hex}"
+revision = 1
+policy_digest_hex = "{policy_digest_hex}"

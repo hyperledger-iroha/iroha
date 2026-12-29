@@ -959,7 +959,13 @@ fn workspace_root() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn try_build_irohad(workspace: &Path) -> Result<PathBuf> {
+fn try_build_binary(
+    workspace: &Path,
+    binary: &'static str,
+    package: &str,
+    executable_names: &[&str],
+    missing_executable: &str,
+) -> Result<PathBuf> {
     let cargo = env::var_os("CARGO")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -970,21 +976,21 @@ fn try_build_irohad(workspace: &Path) -> Result<PathBuf> {
         .current_dir(workspace)
         .arg("build")
         .arg("-p")
-        .arg("irohad")
+        .arg(package)
         .stdout(Stdio::null());
 
     // Preserve stderr so build failures surface in the parent console.
     let status = command
         .status()
         .map_err(|err| SupervisorError::BinaryUnavailable {
-            binary: "irohad",
+            binary,
             message: format!("failed to invoke `{}`: {err}", cargo.display()),
         })?;
 
     if !status.success() {
         return Err(SupervisorError::BinaryUnavailable {
-            binary: "irohad",
-            message: format!("`cargo build -p irohad` exited with status {status}"),
+            binary,
+            message: format!("`cargo build -p {package}` exited with status {status}"),
         });
     }
 
@@ -993,116 +999,8 @@ fn try_build_irohad(workspace: &Path) -> Result<PathBuf> {
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace.join("target"));
 
-    let exe_name = format!("irohad{}", env::consts::EXE_SUFFIX);
-    let candidates = [
-        target_root.join("debug").join(&exe_name),
-        target_root.join("release").join(&exe_name),
-    ];
-
-    for candidate in candidates {
-        if is_executable_file(&candidate) {
-            return Ok(candidate);
-        }
-    }
-
-    Err(SupervisorError::BinaryUnavailable {
-        binary: "irohad",
-        message: format!(
-            "built `irohad` but could not find an executable under `{}`",
-            target_root.display()
-        ),
-    })
-}
-
-fn try_build_kagami(workspace: &Path) -> Result<PathBuf> {
-    let cargo = env::var_os("CARGO")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("cargo"));
-
-    let mut command = Command::new(&cargo);
-    command
-        .current_dir(workspace)
-        .arg("build")
-        .arg("-p")
-        .arg("iroha_kagami")
-        .stdout(Stdio::null());
-
-    let status = command
-        .status()
-        .map_err(|err| SupervisorError::BinaryUnavailable {
-            binary: "kagami",
-            message: format!("failed to invoke `{}`: {err}", cargo.display()),
-        })?;
-
-    if !status.success() {
-        return Err(SupervisorError::BinaryUnavailable {
-            binary: "kagami",
-            message: format!("`cargo build -p iroha_kagami` exited with status {status}"),
-        });
-    }
-
-    let target_root = env::var_os("CARGO_TARGET_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace.join("target"));
-
-    let exe_name = format!("kagami{}", env::consts::EXE_SUFFIX);
-    let candidates = [
-        target_root.join("debug").join(&exe_name),
-        target_root.join("release").join(&exe_name),
-    ];
-
-    for candidate in candidates {
-        if is_executable_file(&candidate) {
-            return Ok(candidate);
-        }
-    }
-
-    Err(SupervisorError::BinaryUnavailable {
-        binary: "kagami",
-        message: format!(
-            "built `kagami` but could not find an executable under `{}`",
-            target_root.display()
-        ),
-    })
-}
-
-fn try_build_iroha_cli(workspace: &Path) -> Result<PathBuf> {
-    let cargo = env::var_os("CARGO")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("cargo"));
-
-    let mut command = Command::new(&cargo);
-    command
-        .current_dir(workspace)
-        .arg("build")
-        .arg("-p")
-        .arg("iroha_cli")
-        .stdout(Stdio::null());
-
-    let status = command
-        .status()
-        .map_err(|err| SupervisorError::BinaryUnavailable {
-            binary: "iroha_cli",
-            message: format!("failed to invoke `{}`: {err}", cargo.display()),
-        })?;
-
-    if !status.success() {
-        return Err(SupervisorError::BinaryUnavailable {
-            binary: "iroha_cli",
-            message: format!("`cargo build -p iroha_cli` exited with status {status}"),
-        });
-    }
-
-    let target_root = env::var_os("CARGO_TARGET_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace.join("target"));
-
-    for bin in ["iroha3", "iroha", "iroha2"] {
-        let exe_name = format!("{bin}{}", env::consts::EXE_SUFFIX);
+    for executable in executable_names {
+        let exe_name = format!("{executable}{}", env::consts::EXE_SUFFIX);
         for candidate in [
             target_root.join("debug").join(&exe_name),
             target_root.join("release").join(&exe_name),
@@ -1114,12 +1012,36 @@ fn try_build_iroha_cli(workspace: &Path) -> Result<PathBuf> {
     }
 
     Err(SupervisorError::BinaryUnavailable {
-        binary: "iroha_cli",
+        binary,
         message: format!(
-            "built `iroha_cli` but could not find an `iroha3`/`iroha` executable under `{}`",
+            "built `{binary}` but could not find {missing_executable} under `{}`",
             target_root.display()
         ),
     })
+}
+
+fn try_build_irohad(workspace: &Path) -> Result<PathBuf> {
+    try_build_binary(workspace, "irohad", "irohad", &["irohad"], "an executable")
+}
+
+fn try_build_kagami(workspace: &Path) -> Result<PathBuf> {
+    try_build_binary(
+        workspace,
+        "kagami",
+        "iroha_kagami",
+        &["kagami"],
+        "an executable",
+    )
+}
+
+fn try_build_iroha_cli(workspace: &Path) -> Result<PathBuf> {
+    try_build_binary(
+        workspace,
+        "iroha_cli",
+        "iroha_cli",
+        &["iroha3", "iroha", "iroha2"],
+        "an `iroha3`/`iroha` executable",
+    )
 }
 
 /// Builds a [`Supervisor`] with user-selected presets.
@@ -1143,23 +1065,7 @@ pub struct SupervisorBuilder {
 impl SupervisorBuilder {
     /// Create a builder using one of the predefined presets.
     pub fn new(preset: ProfilePreset) -> Self {
-        let profile = NetworkProfile::from_preset(preset);
-        let data_root = default_data_root();
-        Self {
-            profile,
-            data_root,
-            chain_id: DEFAULT_CHAIN_ID.to_owned(),
-            torii_base_port: DEFAULT_TORII_BASE_PORT,
-            p2p_base_port: DEFAULT_P2P_BASE_PORT,
-            genesis_profile: None,
-            vrf_seed_hex: None,
-            binaries: BinaryPaths::default(),
-            restart_policy: RestartPolicy::default(),
-            auto_build_binaries: false,
-            nexus_config: None,
-            sumeragi_config: None,
-            torii_config: None,
-        }
+        Self::with_profile(NetworkProfile::from_preset(preset))
     }
 
     /// Override the default profile with a custom topology.
@@ -4479,19 +4385,7 @@ mod tests {
 
     fn write_version_stub(root: &Path, name: &str, build_line: &str) -> PathBuf {
         let script_path = root.join(format!("{name}.sh"));
-        let script = format!(
-            r#"#!/bin/sh
-case "$1" in
-  --version)
-    echo "{name} {build_line}"
-    exit 0
-    ;;
-  *)
-    exit 0
-    ;;
-esac
-"#
-        );
+        let script = format!(include_str!("fixtures/v1/supervisor-01.sh.in"));
         fs::write(&script_path, script).expect("write version stub");
         #[cfg(unix)]
         {
@@ -4508,41 +4402,7 @@ esac
     fn write_cargo_build_stub(root: &Path) -> (PathBuf, PathBuf) {
         let stub_path = root.join("cargo_stub.sh");
         let log_path = root.join("cargo_stub.log");
-        let script = r#"#!/bin/sh
-set -eu
-LOG_FILE="${MOCHI_TEST_CARGO_LOG:-}"
-if [ -n "$LOG_FILE" ]; then
-  printf '%s\n' "$*" >> "$LOG_FILE"
-fi
-TARGET="${CARGO_TARGET_DIR:-target}"
-/bin/mkdir -p "$TARGET/debug"
-case "$*" in
-  *"-p irohad"*)
-    BIN="$TARGET/debug/irohad"
-    ;;
-  *"-p iroha_kagami"*)
-    BIN="$TARGET/debug/kagami"
-    ;;
-  *"-p iroha_cli"*)
-    BIN="$TARGET/debug/iroha3"
-    ;;
-  *)
-    BIN="$TARGET/debug/unknown"
-    ;;
-esac
-/bin/cat > "$BIN" <<'EOF'
-#!/bin/sh
-if [ "$1" = "--version" ]; then
-  bin="${0##*/}"
-  echo "$bin iroha3"
-  exit 0
-fi
-exit 0
-EOF
-/bin/chmod 755 "$BIN"
-exit 0
-"#
-        .to_string();
+        let script = include_str!("fixtures/v1/supervisor-02.sh.in").to_string();
         fs::write(&stub_path, script).expect("write cargo stub");
         let mut perms = fs::metadata(&stub_path)
             .expect("cargo stub metadata")
@@ -4556,9 +4416,7 @@ exit 0
     #[cfg(unix)]
     fn write_cargo_failure_stub(root: &Path) -> PathBuf {
         let stub_path = root.join("cargo_fail_stub.sh");
-        let script = r#"#!/bin/sh
-exit 1
-"#;
+        let script = include_str!("fixtures/v1/supervisor-03.sh.in");
         fs::write(&stub_path, script).expect("write cargo failure stub");
         let mut perms = fs::metadata(&stub_path)
             .expect("cargo failure stub metadata")
@@ -4616,10 +4474,7 @@ exit 1
     fn probe_version_output_parses_and_infers_build_line() {
         let temp = tempfile::tempdir().expect("tempdir");
         let script_path = temp.path().join("custom-bin.sh");
-        let script = r#"#!/bin/sh
-echo "custom-bin iroha3 3.2.1"
-exit 0
-"#;
+        let script = include_str!("fixtures/v1/supervisor-04.sh.in");
         fs::write(&script_path, script).expect("write version script");
         #[cfg(unix)]
         {
@@ -4641,10 +4496,7 @@ exit 0
     fn probe_version_output_honors_iroha2_output() {
         let temp = tempfile::tempdir().expect("tempdir");
         let script_path = temp.path().join("weird-name.sh");
-        let script = r#"#!/bin/sh
-echo "my-custom iroha2 build"
-exit 0
-"#;
+        let script = include_str!("fixtures/v1/supervisor-05.sh.in");
         fs::write(&script_path, script).expect("write version script");
         #[cfg(unix)]
         {
@@ -4707,78 +4559,7 @@ exit 0
             let manifest = format!(
                 "{{\"chain\":\"00000000-0000-0000-0000-000000000000\",\"chain_discriminant\":{chain_discriminant},\"ivm_dir\":\".\",\"consensus_mode\":\"Permissioned\",\"wire_protocol_version\":4,\"sumeragi_v2\":{{\"da_layout\":{{\"encoding\":{{\"encoding\":\"reed_solomon16\",\"details\":null}},\"chunk_size_bytes\":262144,\"data_shards\":4,\"parity_shards\":2,\"max_payload_size_bytes\":16777216,\"max_chunk_count\":1024}},\"nexus_amx_context_hash\":\"6611CDC66348BEBFBD583F888864A747DCC828C5FE84F58DFB0346CCA27ABAF3\",\"execution_policy_hash\":\"3F947453758F8EE90B2C66437A128FC22D93C4D2E0CA60C261D828B7E0B897C3\"}},\"transactions\":[{{\"instructions\":[]}}]}}"
             );
-            let script = format!(
-                r#"#!/bin/sh
-if [ -n "$MOCHI_KAGAMI_LOG" ]; then
-  printf 'args:%s\n' "$*" >> "$MOCHI_KAGAMI_LOG"
-fi
-case "$1" in
-  --version)
-    echo "kagami-stub iroha3"
-    exit 0
-    ;;
-  verify)
-    exit 0
-    ;;
-  genesis)
-    case "$2" in
-      generate)
-        cat <<'JSON'
-{manifest}
-JSON
-        exit 0
-        ;;
-      sign)
-        if [ "$MOCHI_KAGAMI_FAIL_SIGN" = "1" ]; then
-          echo "requested kagami sign failure" >&2
-          exit 23
-        fi
-        manifest_path="$3"
-        shift 3
-        while [ "$#" -gt 0 ]; do
-          case "$1" in
-            --out-file)
-              out_file="$2"
-              shift 2
-              ;;
-            --bound-manifest-out)
-              bound_manifest_out="$2"
-              shift 2
-              ;;
-            --private-key-file)
-              private_key_file="$2"
-              shift 2
-              ;;
-            --config)
-              config_file="$2"
-              shift 2
-              ;;
-            *)
-              shift
-              ;;
-          esac
-        done
-        test -s "$private_key_file"
-        test -s "$config_file"
-        printf 'stub-signed-genesis' > "$out_file"
-        if [ "$bound_manifest_out" != "$manifest_path" ]; then
-          cp "$manifest_path" "$bound_manifest_out"
-        fi
-        exit 0
-        ;;
-      *)
-        echo "unsupported kagami genesis command: $2" >&2
-        exit 1
-        ;;
-    esac
-    ;;
-  *)
-    echo "unsupported kagami stub command: $1" >&2
-    exit 1
-    ;;
-esac
-"#
-            );
+            let script = format!(include_str!("fixtures/v1/supervisor-06.sh.in"));
             fs::write(&script_path, script).expect("write kagami stub");
             #[cfg(unix)]
             {
@@ -4821,74 +4602,7 @@ esac
             let script_path = root.join("kagami_override.sh");
             let log_path = root.join("kagami_override.log");
             let chain_discriminant = iroha_data_model::account::address::chain_discriminant();
-            let script = format!(
-                r#"#!/bin/sh
-set -e
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
-printf '%s\n' "$@" >> "$SCRIPT_DIR/kagami_override.log"
-case "$1" in
-  --version)
-    echo "kagami-override iroha3"
-    exit 0
-    ;;
-  verify)
-    exit 0
-    ;;
-  genesis)
-    case "$2" in
-      generate)
-        cat <<'JSON'
-{{"chain":"00000000-0000-0000-0000-000000000000","chain_discriminant":{chain_discriminant},"ivm_dir":".","consensus_mode":"Permissioned","wire_protocol_version":4,"sumeragi_v2":{{"da_layout":{{"encoding":{{"encoding":"reed_solomon16","details":null}},"chunk_size_bytes":262144,"data_shards":4,"parity_shards":2,"max_payload_size_bytes":16777216,"max_chunk_count":1024}},"nexus_amx_context_hash":"6611CDC66348BEBFBD583F888864A747DCC828C5FE84F58DFB0346CCA27ABAF3","execution_policy_hash":"3F947453758F8EE90B2C66437A128FC22D93C4D2E0CA60C261D828B7E0B897C3"}},"transactions":[{{"instructions":[]}}]}}
-JSON
-        exit 0
-        ;;
-      sign)
-        manifest_path="$3"
-        shift 3
-        while [ "$#" -gt 0 ]; do
-          case "$1" in
-            --out-file)
-              out_file="$2"
-              shift 2
-              ;;
-            --bound-manifest-out)
-              bound_manifest_out="$2"
-              shift 2
-              ;;
-            --private-key-file)
-              private_key_file="$2"
-              shift 2
-              ;;
-            --config)
-              config_file="$2"
-              shift 2
-              ;;
-            *)
-              shift
-              ;;
-          esac
-        done
-        test -s "$private_key_file"
-        test -s "$config_file"
-        printf 'stub-signed-genesis' > "$out_file"
-        if [ "$bound_manifest_out" != "$manifest_path" ]; then
-          cp "$manifest_path" "$bound_manifest_out"
-        fi
-        exit 0
-        ;;
-      *)
-        echo "unsupported kagami genesis command: $2" >&2
-        exit 1
-        ;;
-    esac
-    ;;
-  *)
-    echo "unsupported kagami stub command: $1" >&2
-    exit 1
-    ;;
-esac
-"#
-            );
+            let script = format!(include_str!("fixtures/v1/supervisor-07.sh.in"));
             fs::write(&script_path, script).expect("write standalone kagami stub");
             #[cfg(unix)]
             {
@@ -4943,6 +4657,34 @@ esac
         }
     }
 
+    struct SingleSupervisorFixture {
+        supervisor: Supervisor,
+        _stub: KagamiStub,
+        _temp: tempfile::TempDir,
+        _env: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl SingleSupervisorFixture {
+        fn new(context: &str) -> Option<Self> {
+            if !ports_available(context) {
+                return None;
+            }
+            let env = env_lock().lock().expect("env lock");
+            let temp = tempfile::tempdir().expect("tempdir");
+            let stub = KagamiStub::install(temp.path());
+            let supervisor = SupervisorBuilder::new(ProfilePreset::SinglePeer)
+                .data_root(temp.path())
+                .build()
+                .expect("build supervisor");
+            Some(Self {
+                supervisor,
+                _stub: stub,
+                _temp: temp,
+                _env: env,
+            })
+        }
+    }
+
     fn test_genesis_material(paths: &NetworkPaths) -> GenesisMaterial {
         let manifest_path = paths.genesis_dir().join(GENESIS_FILE_NAME);
         let block_path = paths.genesis_dir().join(GENESIS_SIGNED_FILE_NAME);
@@ -4958,6 +4700,56 @@ esac
             vrf_seed_hex: None,
             verify_report: None,
             consensus_fingerprint: None,
+        }
+    }
+
+    struct PeerConfigFixture {
+        _temp: tempfile::TempDir,
+        specs: Vec<PeerSpec>,
+        genesis: GenesisMaterial,
+    }
+
+    impl PeerConfigFixture {
+        fn new(profile: NetworkProfile, peer_count: u16) -> Self {
+            let temp = tempfile::tempdir().expect("temp dir");
+            let paths = NetworkPaths::from_root(temp.path(), &profile);
+            paths.ensure().expect("paths");
+            let specs = (0..peer_count)
+                .map(|index| {
+                    PeerSpec::new(&paths, format!("peer{index}"), 8_080 + index, 1_337 + index)
+                        .expect("peer spec")
+                })
+                .collect();
+            let genesis = test_genesis_material(&paths);
+            Self {
+                _temp: temp,
+                specs,
+                genesis,
+            }
+        }
+
+        fn single() -> Self {
+            Self::new(NetworkProfile::default(), 1)
+        }
+
+        fn four() -> Self {
+            Self::new(NetworkProfile::from_preset(ProfilePreset::FourPeerBft), 4)
+        }
+
+        fn spec(&self) -> &PeerSpec {
+            &self.specs[0]
+        }
+
+        fn write(&self, overrides: &PeerConfigOverrides, layers: &[toml::Table]) -> Result<()> {
+            for spec in &self.specs {
+                spec.write_config("demo-chain", &self.genesis, &self.specs, overrides, layers)?;
+            }
+            Ok(())
+        }
+
+        fn config(&self, index: usize) -> toml::Table {
+            let contents = fs::read_to_string(&self.specs[index].config_path).expect("read config");
+            toml::from_str(&contents).expect("parse config")
         }
     }
 
@@ -5956,16 +5748,12 @@ esac
 
     #[test]
     fn readiness_smoke_plan_uses_primary_signer_and_unique_nonces() {
-        if !ports_available("readiness_smoke_plan_uses_primary_signer_and_unique_nonces") {
+        let Some(fixture) = SingleSupervisorFixture::new(
+            "readiness_smoke_plan_uses_primary_signer_and_unique_nonces",
+        ) else {
             return;
-        }
-        let _env = env_lock().lock().expect("env lock");
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _stub = KagamiStub::install(temp.path());
-        let supervisor = SupervisorBuilder::new(ProfilePreset::SinglePeer)
-            .data_root(temp.path())
-            .build()
-            .expect("build supervisor");
+        };
+        let supervisor = &fixture.supervisor;
 
         let plan = supervisor
             .readiness_smoke_plan_with_offset(3, 2)
@@ -6316,16 +6104,12 @@ esac
 
     #[test]
     fn restore_snapshot_replaces_storage_and_configs() {
-        if !ports_available("restore_snapshot_replaces_storage_and_configs") {
+        let Some(mut fixture) =
+            SingleSupervisorFixture::new("restore_snapshot_replaces_storage_and_configs")
+        else {
             return;
-        }
-        let _env = env_lock().lock().expect("env lock");
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _stub = KagamiStub::install(temp.path());
-        let mut supervisor = SupervisorBuilder::new(ProfilePreset::SinglePeer)
-            .data_root(temp.path())
-            .build()
-            .expect("build supervisor");
+        };
+        let supervisor = &mut fixture.supervisor;
 
         let peer = &supervisor.peers()[0];
         let storage_dir = peer.storage_dir().to_path_buf();
@@ -6399,217 +6183,132 @@ esac
         );
     }
 
-    #[test]
-    fn restore_snapshot_rejects_genesis_hash_mismatch() {
-        if !ports_available("restore_snapshot_rejects_genesis_hash_mismatch") {
-            return;
-        }
-        let _env = env_lock().lock().expect("env lock");
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _stub = KagamiStub::install(temp.path());
-        let mut supervisor = SupervisorBuilder::new(ProfilePreset::SinglePeer)
-            .data_root(temp.path())
-            .build()
-            .expect("build supervisor");
+    #[derive(Clone, Copy, Debug)]
+    enum SnapshotRejection {
+        GenesisHash,
+        KuraHash,
+        Chain,
+        MissingLayout,
+        UnknownLayout,
+    }
 
-        let snapshot_root = supervisor
-            .export_snapshot(Some("Genesis Hash Mismatch"))
-            .expect("export snapshot");
-
-        fs::write(supervisor.genesis_manifest(), b"mutated-genesis").expect("mutate genesis");
-
-        let err = supervisor
-            .restore_snapshot(&snapshot_root)
-            .expect_err("restore should fail when genesis hash mismatches");
-        match err {
-            SupervisorError::Config(message) => assert!(
-                message.contains("genesis hash"),
-                "expected genesis hash mismatch message, got `{message}`"
-            ),
-            other => panic!("expected SupervisorError::Config, got {other:?}"),
+    impl SnapshotRejection {
+        fn label(self) -> &'static str {
+            match self {
+                Self::GenesisHash => "Genesis Hash Mismatch",
+                Self::KuraHash => "Kura Tamper",
+                Self::Chain => "Chain Mismatch",
+                Self::MissingLayout => "Legacy Storage Layout",
+                Self::UnknownLayout => "Unknown Storage Layout",
+            }
         }
     }
 
     #[test]
-    fn restore_snapshot_rejects_kura_hash_tampering() {
-        if !ports_available("restore_snapshot_rejects_kura_hash_tampering") {
-            return;
+    fn restore_snapshot_rejects_invalid_identity_integrity_and_layout() {
+        for rejection in [
+            SnapshotRejection::GenesisHash,
+            SnapshotRejection::KuraHash,
+            SnapshotRejection::Chain,
+            SnapshotRejection::MissingLayout,
+            SnapshotRejection::UnknownLayout,
+        ] {
+            let context = format!("restore_snapshot_rejects_{rejection:?}");
+            let Some(mut fixture) = SingleSupervisorFixture::new(&context) else {
+                return;
+            };
+            let supervisor = &mut fixture.supervisor;
+            let snapshot_root = supervisor
+                .export_snapshot(Some(rejection.label()))
+                .expect("export snapshot");
+            let alias = supervisor.peers()[0].alias().to_owned();
+            let mut live_sentinel = None;
+
+            match rejection {
+                SnapshotRejection::GenesisHash => {
+                    fs::write(supervisor.genesis_manifest(), b"mutated-genesis")
+                        .expect("mutate genesis");
+                }
+                SnapshotRejection::KuraHash => {
+                    let storage = snapshot_root.join("peers").join(&alias).join("storage");
+                    fs::write(storage.join("tamper.bin"), b"tampered")
+                        .expect("mutate snapshot storage");
+                }
+                SnapshotRejection::Chain
+                | SnapshotRejection::MissingLayout
+                | SnapshotRejection::UnknownLayout => {
+                    let metadata_path = snapshot_root.join("metadata.json");
+                    let mut metadata: Value =
+                        json::from_slice(&fs::read(&metadata_path).expect("read metadata"))
+                            .expect("parse metadata");
+                    let metadata_object = metadata.as_object_mut().expect("metadata object");
+                    match rejection {
+                        SnapshotRejection::Chain => {
+                            metadata_object
+                                .insert("chain_id".into(), Value::String("other-chain".into()));
+                        }
+                        SnapshotRejection::MissingLayout => {
+                            metadata_object.remove("storage_layout");
+                        }
+                        SnapshotRejection::UnknownLayout => {
+                            metadata_object.insert(
+                                "storage_layout".into(),
+                                Value::String("future-layout-v99".into()),
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                    fs::write(
+                        metadata_path,
+                        json::to_vec_pretty(&metadata).expect("serialize metadata"),
+                    )
+                    .expect("write metadata");
+
+                    let sentinel = supervisor.peers()[0]
+                        .storage_dir()
+                        .join("live-layout-sentinel.bin");
+                    let contents = if matches!(rejection, SnapshotRejection::Chain) {
+                        b"mutated".as_slice()
+                    } else {
+                        b"live-state".as_slice()
+                    };
+                    fs::write(&sentinel, contents).expect("write live sentinel");
+                    live_sentinel = Some(sentinel);
+                }
+            }
+
+            let err = supervisor
+                .restore_snapshot(&snapshot_root)
+                .expect_err("invalid snapshot must fail closed");
+            let SupervisorError::Config(message) = err else {
+                panic!("expected SupervisorError::Config, got {err:?}");
+            };
+            match rejection {
+                SnapshotRejection::GenesisHash => assert!(message.contains("genesis hash")),
+                SnapshotRejection::KuraHash => {
+                    assert!(message.contains("integrity check") && message.contains(&alias));
+                }
+                SnapshotRejection::Chain => assert!(message.contains("other-chain")),
+                SnapshotRejection::MissingLayout => assert!(
+                    message.contains("missing `storage_layout`")
+                        && message.contains("cannot be restored safely")
+                ),
+                SnapshotRejection::UnknownLayout => assert!(
+                    message.contains("unsupported storage layout `future-layout-v99`")
+                        && message.contains(SNAPSHOT_STORAGE_LAYOUT)
+                ),
+            }
+            if matches!(
+                rejection,
+                SnapshotRejection::MissingLayout | SnapshotRejection::UnknownLayout
+            ) {
+                assert_eq!(
+                    fs::read(live_sentinel.expect("layout sentinel")).expect("read live sentinel"),
+                    b"live-state",
+                    "layout rejection must happen before live storage is mutated"
+                );
+            }
         }
-        let _env = env_lock().lock().expect("env lock");
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _stub = KagamiStub::install(temp.path());
-        let mut supervisor = SupervisorBuilder::new(ProfilePreset::SinglePeer)
-            .data_root(temp.path())
-            .build()
-            .expect("build supervisor");
-
-        let snapshot_root = supervisor
-            .export_snapshot(Some("Kura Tamper"))
-            .expect("export snapshot");
-        let alias = supervisor.peers()[0].alias().to_owned();
-        let storage_copy = snapshot_root.join("peers").join(&alias).join("storage");
-        fs::write(storage_copy.join("tamper.bin"), b"tampered").expect("mutate snapshot storage");
-
-        let err = supervisor
-            .restore_snapshot(&snapshot_root)
-            .expect_err("restore should fail when kura hash mismatches metadata");
-        match err {
-            SupervisorError::Config(message) => assert!(
-                message.contains("integrity check") && message.contains(&alias),
-                "expected kura integrity error mentioning alias; got `{message}`"
-            ),
-            other => panic!("expected SupervisorError::Config, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn restore_snapshot_rejects_chain_mismatch() {
-        if !ports_available("restore_snapshot_rejects_chain_mismatch") {
-            return;
-        }
-        let _env = env_lock().lock().expect("env lock");
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _stub = KagamiStub::install(temp.path());
-        let mut supervisor = SupervisorBuilder::new(ProfilePreset::SinglePeer)
-            .data_root(temp.path())
-            .build()
-            .expect("build supervisor");
-
-        let snapshot_root = supervisor
-            .export_snapshot(Some("Chain Mismatch"))
-            .expect("export snapshot");
-        let metadata_path = snapshot_root.join("metadata.json");
-        let mut metadata: Value =
-            norito::json::from_slice(&fs::read(&metadata_path).expect("read metadata"))
-                .expect("parse metadata");
-        metadata
-            .as_object_mut()
-            .expect("metadata should be an object")
-            .insert("chain_id".into(), Value::String("other-chain".into()));
-        fs::write(
-            &metadata_path,
-            json::to_vec_pretty(&metadata).expect("serialize metadata"),
-        )
-        .expect("write mutated metadata");
-
-        fs::write(
-            supervisor.peers()[0].storage_dir().join("marker.txt"),
-            b"mutated",
-        )
-        .expect("mutate storage");
-
-        let err = supervisor
-            .restore_snapshot(&snapshot_root)
-            .expect_err("restore should fail when chains mismatch");
-        match err {
-            SupervisorError::Config(message) => assert!(
-                message.contains("other-chain"),
-                "expected chain mismatch message, got `{message}`"
-            ),
-            other => panic!("expected SupervisorError::Config, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn restore_snapshot_rejects_missing_storage_layout() {
-        if !ports_available("restore_snapshot_rejects_missing_storage_layout") {
-            return;
-        }
-        let _env = env_lock().lock().expect("env lock");
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _stub = KagamiStub::install(temp.path());
-        let mut supervisor = SupervisorBuilder::new(ProfilePreset::SinglePeer)
-            .data_root(temp.path())
-            .build()
-            .expect("build supervisor");
-        let snapshot_root = supervisor
-            .export_snapshot(Some("Legacy Storage Layout"))
-            .expect("export snapshot");
-        let metadata_path = snapshot_root.join("metadata.json");
-        let mut metadata: Value =
-            json::from_slice(&fs::read(&metadata_path).expect("read metadata"))
-                .expect("parse metadata");
-        metadata
-            .as_object_mut()
-            .expect("metadata object")
-            .remove("storage_layout");
-        fs::write(
-            &metadata_path,
-            json::to_vec_pretty(&metadata).expect("serialize metadata"),
-        )
-        .expect("write metadata");
-        let live_sentinel = supervisor.peers()[0]
-            .storage_dir()
-            .join("live-layout-sentinel.bin");
-        fs::write(&live_sentinel, b"live-state").expect("write live sentinel");
-
-        let err = supervisor
-            .restore_snapshot(&snapshot_root)
-            .expect_err("unversioned storage layout must fail closed");
-        match err {
-            SupervisorError::Config(message) => assert!(
-                message.contains("missing `storage_layout`")
-                    && message.contains("cannot be restored safely"),
-                "unexpected error: {message}"
-            ),
-            other => panic!("expected SupervisorError::Config, got {other:?}"),
-        }
-        assert_eq!(
-            fs::read(live_sentinel).expect("read live sentinel"),
-            b"live-state",
-            "layout rejection must happen before live storage is mutated"
-        );
-    }
-
-    #[test]
-    fn restore_snapshot_rejects_unknown_storage_layout() {
-        if !ports_available("restore_snapshot_rejects_unknown_storage_layout") {
-            return;
-        }
-        let _env = env_lock().lock().expect("env lock");
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _stub = KagamiStub::install(temp.path());
-        let mut supervisor = SupervisorBuilder::new(ProfilePreset::SinglePeer)
-            .data_root(temp.path())
-            .build()
-            .expect("build supervisor");
-        let snapshot_root = supervisor
-            .export_snapshot(Some("Unknown Storage Layout"))
-            .expect("export snapshot");
-        let metadata_path = snapshot_root.join("metadata.json");
-        let mut metadata: Value =
-            json::from_slice(&fs::read(&metadata_path).expect("read metadata"))
-                .expect("parse metadata");
-        metadata.as_object_mut().expect("metadata object").insert(
-            "storage_layout".into(),
-            Value::String("future-layout-v99".into()),
-        );
-        fs::write(
-            &metadata_path,
-            json::to_vec_pretty(&metadata).expect("serialize metadata"),
-        )
-        .expect("write metadata");
-        let live_sentinel = supervisor.peers()[0]
-            .storage_dir()
-            .join("live-layout-sentinel.bin");
-        fs::write(&live_sentinel, b"live-state").expect("write live sentinel");
-
-        let err = supervisor
-            .restore_snapshot(&snapshot_root)
-            .expect_err("unknown storage layout must fail closed");
-        match err {
-            SupervisorError::Config(message) => assert!(
-                message.contains("unsupported storage layout `future-layout-v99`")
-                    && message.contains(SNAPSHOT_STORAGE_LAYOUT),
-                "unexpected error: {message}"
-            ),
-            other => panic!("expected SupervisorError::Config, got {other:?}"),
-        }
-        assert_eq!(
-            fs::read(live_sentinel).expect("read live sentinel"),
-            b"live-state",
-            "layout rejection must happen before live storage is mutated"
-        );
     }
 
     #[test]
@@ -6915,19 +6614,14 @@ esac
 
     #[test]
     fn supervisor_defaults_nexus_disabled_for_local_permissioned_profiles() {
-        if !ports_available("supervisor_defaults_nexus_disabled_for_local_permissioned_profiles") {
+        let Some(fixture) = SingleSupervisorFixture::new(
+            "supervisor_defaults_nexus_disabled_for_local_permissioned_profiles",
+        ) else {
             return;
-        }
-        let _env = env_lock().lock().expect("env lock");
-        let temp = tempfile::tempdir().expect("temp dir");
-        let _stub = KagamiStub::install(temp.path());
+        };
 
-        let supervisor = SupervisorBuilder::new(ProfilePreset::SinglePeer)
-            .data_root(temp.path())
-            .build()
-            .expect("build supervisor");
-
-        let nexus = supervisor
+        let nexus = fixture
+            .supervisor
             .nexus_config_overrides()
             .expect("default nexus overrides");
         assert!(matches!(
@@ -7044,12 +6738,8 @@ esac
 
     #[test]
     fn peer_spec_writes_nexus_and_always_on_da_storage() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let profile = NetworkProfile::default();
-        let paths = NetworkPaths::from_root(temp.path(), &profile);
-        paths.ensure().expect("paths");
-        let spec = PeerSpec::new(&paths, "peer0".into(), 8080, 1337).expect("peer spec");
-        let genesis = test_genesis_material(&paths);
+        let fixture = PeerConfigFixture::single();
+        let spec = fixture.spec();
 
         let mut nexus = toml::Table::new();
         nexus.insert("enabled".into(), toml::Value::Boolean(true));
@@ -7059,12 +6749,9 @@ esac
             sumeragi: None,
             torii: None,
         };
-        let specs = vec![spec.clone()];
-        spec.write_config("demo-chain", &genesis, &specs, &overrides, &[])
-            .expect("write config");
+        fixture.write(&overrides, &[]).expect("write config");
 
-        let contents = fs::read_to_string(&spec.config_path).expect("read config");
-        let value: toml::Table = toml::from_str(&contents).expect("parse config");
+        let value = fixture.config(0);
         let nexus = value
             .get("nexus")
             .and_then(toml::Value::as_table)
@@ -7126,33 +6813,14 @@ esac
 
     #[test]
     fn peer_specs_write_distinct_managed_sorafs_state_roots() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let profile = NetworkProfile::from_preset(ProfilePreset::FourPeerBft);
-        let paths = NetworkPaths::from_root(temp.path(), &profile);
-        paths.ensure().expect("paths");
-        let specs = (0_u16..4)
-            .map(|index| {
-                PeerSpec::new(&paths, format!("peer{index}"), 8_080 + index, 1_337 + index)
-                    .expect("peer spec")
-            })
-            .collect::<Vec<_>>();
-        let genesis = test_genesis_material(&paths);
-
-        for spec in &specs {
-            spec.write_config(
-                "demo-chain",
-                &genesis,
-                &specs,
-                &PeerConfigOverrides::default(),
-                &[],
-            )
+        let fixture = PeerConfigFixture::four();
+        fixture
+            .write(&PeerConfigOverrides::default(), &[])
             .expect("write config");
-        }
 
         let mut configured_roots = HashSet::new();
-        for spec in &specs {
-            let contents = fs::read_to_string(&spec.config_path).expect("read config");
-            let value: toml::Table = toml::from_str(&contents).expect("parse config");
+        for (index, spec) in fixture.specs.iter().enumerate() {
+            let value = fixture.config(index);
             let configured = value
                 .get("sorafs")
                 .and_then(toml::Value::as_table)
@@ -7168,17 +6836,13 @@ esac
                 "each peer must own a distinct SoraFS checkpoint root"
             );
         }
-        assert_eq!(configured_roots.len(), specs.len());
+        assert_eq!(configured_roots.len(), fixture.specs.len());
     }
 
     #[test]
     fn peer_spec_preserves_managed_sorafs_root_when_overlay_enables_storage() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let profile = NetworkProfile::default();
-        let paths = NetworkPaths::from_root(temp.path(), &profile);
-        paths.ensure().expect("paths");
-        let spec = PeerSpec::new(&paths, "peer0".into(), 8080, 1337).expect("peer spec");
-        let genesis = test_genesis_material(&paths);
+        let fixture = PeerConfigFixture::single();
+        let spec = fixture.spec();
         let mut storage = toml::Table::new();
         storage.insert("enabled".into(), toml::Value::Boolean(true));
         let mut sorafs = toml::Table::new();
@@ -7186,17 +6850,11 @@ esac
         let mut overlay = toml::Table::new();
         overlay.insert("sorafs".into(), toml::Value::Table(sorafs));
 
-        spec.write_config(
-            "demo-chain",
-            &genesis,
-            std::slice::from_ref(&spec),
-            &PeerConfigOverrides::default(),
-            &[overlay],
-        )
-        .expect("write config");
+        fixture
+            .write(&PeerConfigOverrides::default(), &[overlay])
+            .expect("write config");
 
-        let contents = fs::read_to_string(&spec.config_path).expect("read config");
-        let value: toml::Table = toml::from_str(&contents).expect("parse config");
+        let value = fixture.config(0);
         let storage = value
             .get("sorafs")
             .and_then(toml::Value::as_table)
@@ -7216,12 +6874,8 @@ esac
 
     #[test]
     fn peer_spec_rejects_sorafs_state_root_override() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let profile = NetworkProfile::default();
-        let paths = NetworkPaths::from_root(temp.path(), &profile);
-        paths.ensure().expect("paths");
-        let spec = PeerSpec::new(&paths, "peer0".into(), 8080, 1337).expect("peer spec");
-        let genesis = test_genesis_material(&paths);
+        let fixture = PeerConfigFixture::single();
+        let spec = fixture.spec();
         let mut storage = toml::Table::new();
         storage.insert(
             "data_dir".into(),
@@ -7232,14 +6886,8 @@ esac
         let mut overlay = toml::Table::new();
         overlay.insert("sorafs".into(), toml::Value::Table(sorafs));
 
-        let err = spec
-            .write_config(
-                "demo-chain",
-                &genesis,
-                std::slice::from_ref(&spec),
-                &PeerConfigOverrides::default(),
-                &[overlay],
-            )
+        let err = fixture
+            .write(&PeerConfigOverrides::default(), &[overlay])
             .expect_err("SoraFS root override must fail closed");
         match err {
             SupervisorError::Config(message) => assert!(
@@ -7253,35 +6901,16 @@ esac
 
     #[test]
     fn peer_specs_write_distinct_managed_streaming_state_roots() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let profile = NetworkProfile::from_preset(ProfilePreset::FourPeerBft);
-        let paths = NetworkPaths::from_root(temp.path(), &profile);
-        paths.ensure().expect("paths");
-        let specs = (0_u16..4)
-            .map(|index| {
-                PeerSpec::new(&paths, format!("peer{index}"), 8_080 + index, 1_337 + index)
-                    .expect("peer spec")
-            })
-            .collect::<Vec<_>>();
-        let genesis = test_genesis_material(&paths);
-
-        for spec in &specs {
-            spec.write_config(
-                "demo-chain",
-                &genesis,
-                &specs,
-                &PeerConfigOverrides::default(),
-                &[],
-            )
+        let fixture = PeerConfigFixture::four();
+        fixture
+            .write(&PeerConfigOverrides::default(), &[])
             .expect("write config");
-        }
 
         let mut session_roots = HashSet::new();
         let mut soranet_roots = HashSet::new();
         let mut soravpn_roots = HashSet::new();
-        for spec in &specs {
-            let contents = fs::read_to_string(&spec.config_path).expect("read config");
-            let value: toml::Table = toml::from_str(&contents).expect("parse config");
+        for (index, spec) in fixture.specs.iter().enumerate() {
+            let value = fixture.config(index);
             let streaming = value
                 .get("streaming")
                 .and_then(toml::Value::as_table)
@@ -7342,40 +6971,21 @@ esac
             assert!(soranet_roots.insert(soranet_spool.to_owned()));
             assert!(soravpn_roots.insert(soravpn_spool.to_owned()));
         }
-        assert_eq!(session_roots.len(), specs.len());
-        assert_eq!(soranet_roots.len(), specs.len());
-        assert_eq!(soravpn_roots.len(), specs.len());
+        assert_eq!(session_roots.len(), fixture.specs.len());
+        assert_eq!(soranet_roots.len(), fixture.specs.len());
+        assert_eq!(soravpn_roots.len(), fixture.specs.len());
     }
 
     #[test]
     fn peer_specs_stage_distinct_rans_tables_and_write_absolute_paths() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let profile = NetworkProfile::from_preset(ProfilePreset::FourPeerBft);
-        let paths = NetworkPaths::from_root(temp.path(), &profile);
-        paths.ensure().expect("paths");
-        let specs = (0_u16..4)
-            .map(|index| {
-                PeerSpec::new(&paths, format!("peer{index}"), 8_080 + index, 1_337 + index)
-                    .expect("peer spec")
-            })
-            .collect::<Vec<_>>();
-        let genesis = test_genesis_material(&paths);
-
-        for spec in &specs {
-            spec.write_config(
-                "demo-chain",
-                &genesis,
-                &specs,
-                &PeerConfigOverrides::default(),
-                &[],
-            )
+        let fixture = PeerConfigFixture::four();
+        fixture
+            .write(&PeerConfigOverrides::default(), &[])
             .expect("write config");
-        }
 
         let mut configured_paths = HashSet::new();
-        for spec in &specs {
-            let contents = fs::read_to_string(&spec.config_path).expect("read config");
-            let value: toml::Table = toml::from_str(&contents).expect("parse config");
+        for (index, spec) in fixture.specs.iter().enumerate() {
+            let value = fixture.config(index);
             let codec = value
                 .get("streaming")
                 .and_then(toml::Value::as_table)
@@ -7425,17 +7035,13 @@ esac
                 "each peer must reference a distinct staged rANS table"
             );
         }
-        assert_eq!(configured_paths.len(), specs.len());
+        assert_eq!(configured_paths.len(), fixture.specs.len());
     }
 
     #[test]
     fn peer_spec_preserves_managed_streaming_roots_with_shallow_opt_in_overlay() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let profile = NetworkProfile::default();
-        let paths = NetworkPaths::from_root(temp.path(), &profile);
-        paths.ensure().expect("paths");
-        let spec = PeerSpec::new(&paths, "peer0".into(), 8080, 1337).expect("peer spec");
-        let genesis = test_genesis_material(&paths);
+        let fixture = PeerConfigFixture::single();
+        let spec = fixture.spec();
 
         let mut soranet = toml::Table::new();
         soranet.insert("enabled".into(), toml::Value::Boolean(true));
@@ -7474,17 +7080,11 @@ esac
         let mut overlay = toml::Table::new();
         overlay.insert("streaming".into(), toml::Value::Table(streaming));
 
-        spec.write_config(
-            "demo-chain",
-            &genesis,
-            std::slice::from_ref(&spec),
-            &PeerConfigOverrides::default(),
-            &[overlay],
-        )
-        .expect("write config");
+        fixture
+            .write(&PeerConfigOverrides::default(), &[overlay])
+            .expect("write config");
 
-        let contents = fs::read_to_string(&spec.config_path).expect("read config");
-        let value: toml::Table = toml::from_str(&contents).expect("parse config");
+        let value = fixture.config(0);
         let streaming = value
             .get("streaming")
             .and_then(toml::Value::as_table)
@@ -7573,12 +7173,8 @@ esac
 
     #[test]
     fn peer_spec_rejects_managed_streaming_state_redirects() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let profile = NetworkProfile::default();
-        let paths = NetworkPaths::from_root(temp.path(), &profile);
-        paths.ensure().expect("paths");
-        let spec = PeerSpec::new(&paths, "peer0".into(), 8080, 1337).expect("peer spec");
-        let genesis = test_genesis_material(&paths);
+        let fixture = PeerConfigFixture::single();
+        let spec = fixture.spec();
 
         for (key, nested, expected_error) in [
             ("session_store_dir", None, "managed streaming session root"),
@@ -7604,14 +7200,8 @@ esac
             }
             let mut overlay = toml::Table::new();
             overlay.insert("streaming".into(), toml::Value::Table(streaming));
-            let err = spec
-                .write_config(
-                    "demo-chain",
-                    &genesis,
-                    std::slice::from_ref(&spec),
-                    &PeerConfigOverrides::default(),
-                    &[overlay],
-                )
+            let err = fixture
+                .write(&PeerConfigOverrides::default(), &[overlay])
                 .expect_err("managed streaming redirect must be rejected");
             match err {
                 SupervisorError::Config(message) => assert!(
@@ -7626,12 +7216,7 @@ esac
 
     #[test]
     fn peer_spec_config_honors_torii_da_ingest_overrides() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let profile = NetworkProfile::default();
-        let paths = NetworkPaths::from_root(temp.path(), &profile);
-        paths.ensure().expect("paths");
-        let spec = PeerSpec::new(&paths, "peer0".into(), 8080, 1337).expect("peer spec");
-        let genesis = test_genesis_material(&paths);
+        let fixture = PeerConfigFixture::single();
 
         let mut da_ingest = toml::Table::new();
         da_ingest.insert(
@@ -7649,12 +7234,9 @@ esac
             sumeragi: None,
             torii: Some(torii),
         };
-        let specs = vec![spec.clone()];
-        spec.write_config("demo-chain", &genesis, &specs, &overrides, &[])
-            .expect("write config");
+        fixture.write(&overrides, &[]).expect("write config");
 
-        let contents = fs::read_to_string(&spec.config_path).expect("read config");
-        let value: toml::Table = toml::from_str(&contents).expect("parse config");
+        let value = fixture.config(0);
         let torii = value
             .get("torii")
             .and_then(toml::Value::as_table)
@@ -7679,12 +7261,8 @@ esac
 
     #[test]
     fn peer_spec_rejects_kura_store_override() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let profile = NetworkProfile::default();
-        let paths = NetworkPaths::from_root(temp.path(), &profile);
-        paths.ensure().expect("paths");
-        let spec = PeerSpec::new(&paths, "peer0".into(), 8080, 1337).expect("peer spec");
-        let genesis = test_genesis_material(&paths);
+        let fixture = PeerConfigFixture::single();
+        let spec = fixture.spec();
         let mut kura = toml::Table::new();
         kura.insert(
             "store_dir".into(),
@@ -7693,14 +7271,8 @@ esac
         let mut overlay = toml::Table::new();
         overlay.insert("kura".into(), toml::Value::Table(kura));
 
-        let err = spec
-            .write_config(
-                "demo-chain",
-                &genesis,
-                std::slice::from_ref(&spec),
-                &PeerConfigOverrides::default(),
-                &[overlay],
-            )
+        let err = fixture
+            .write(&PeerConfigOverrides::default(), &[overlay])
             .expect_err("Kura root override must fail closed");
         match err {
             SupervisorError::Config(message) => assert!(
@@ -7714,25 +7286,14 @@ esac
 
     #[test]
     fn peer_spec_rejects_non_string_kura_store_overlay() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let profile = NetworkProfile::default();
-        let paths = NetworkPaths::from_root(temp.path(), &profile);
-        paths.ensure().expect("paths");
-        let spec = PeerSpec::new(&paths, "peer0".into(), 8080, 1337).expect("peer spec");
-        let genesis = test_genesis_material(&paths);
+        let fixture = PeerConfigFixture::single();
         let mut kura = toml::Table::new();
         kura.insert("store_dir".into(), toml::Value::Integer(7));
         let mut overlay = toml::Table::new();
         overlay.insert("kura".into(), toml::Value::Table(kura));
 
-        let err = spec
-            .write_config(
-                "demo-chain",
-                &genesis,
-                std::slice::from_ref(&spec),
-                &PeerConfigOverrides::default(),
-                &[overlay],
-            )
+        let err = fixture
+            .write(&PeerConfigOverrides::default(), &[overlay])
             .expect_err("malformed Kura root override must fail closed");
         match err {
             SupervisorError::Config(message) => assert!(
@@ -7745,12 +7306,8 @@ esac
 
     #[test]
     fn peer_spec_config_header_includes_lane_paths() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let profile = NetworkProfile::default();
-        let paths = NetworkPaths::from_root(temp.path(), &profile);
-        paths.ensure().expect("paths");
-        let spec = PeerSpec::new(&paths, "peer0".into(), 8080, 1337).expect("peer spec");
-        let genesis = test_genesis_material(&paths);
+        let fixture = PeerConfigFixture::single();
+        let spec = fixture.spec();
 
         let mut lane0 = toml::Table::new();
         lane0.insert("alias".into(), toml::Value::String("Core Lane".into()));
@@ -7770,9 +7327,7 @@ esac
             sumeragi: None,
             torii: None,
         };
-        let specs = vec![spec.clone()];
-        spec.write_config("demo-chain", &genesis, &specs, &overrides, &[])
-            .expect("write config");
+        fixture.write(&overrides, &[]).expect("write config");
 
         let contents = fs::read_to_string(&spec.config_path).expect("read config");
         let lane0_slug = lane_slug("Core Lane", 0);
@@ -7839,40 +7394,22 @@ esac
     }
 
     #[test]
-    fn managed_block_stream_unknown_peer_errors() {
-        if !ports_available("managed_block_stream_unknown_peer_errors") {
+    fn managed_block_stream_validates_alias_and_returns_handle() {
+        let Some(fixture) =
+            SingleSupervisorFixture::new("managed_block_stream_validates_alias_and_returns_handle")
+        else {
             return;
-        }
+        };
         let runtime = Runtime::new().expect("runtime");
-        let _env = env_lock().lock().expect("env lock");
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _stub = KagamiStub::install(temp.path());
-        let supervisor = SupervisorBuilder::new(ProfilePreset::SinglePeer)
-            .data_root(temp.path())
-            .build()
-            .expect("build supervisor");
 
-        let err = supervisor
+        let err = fixture
+            .supervisor
             .managed_block_stream("missing", runtime.handle())
             .expect_err("unknown peer should fail");
-        matches!(err, SupervisorError::PeerUnknown { .. });
-    }
+        assert!(matches!(err, SupervisorError::PeerUnknown { .. }));
 
-    #[test]
-    fn managed_block_stream_returns_handle_for_peer() {
-        if !ports_available("managed_block_stream_returns_handle_for_peer") {
-            return;
-        }
-        let runtime = Runtime::new().expect("runtime");
-        let _env = env_lock().lock().expect("env lock");
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _stub = KagamiStub::install(temp.path());
-        let supervisor = SupervisorBuilder::new(ProfilePreset::SinglePeer)
-            .data_root(temp.path())
-            .build()
-            .expect("build supervisor");
-
-        let stream = supervisor
+        let stream = fixture
+            .supervisor
             .managed_block_stream("peer0", runtime.handle())
             .expect("managed stream handle");
 
@@ -7955,13 +7492,7 @@ esac
         let _kagami = KagamiStub::install(temp.path());
 
         let irohad_stub = temp.path().join("irohad_stub.sh");
-        let stub_script = r#"#!/bin/sh
-if [ "$1" = "--version" ]; then
-  echo "iroha-stub iroha3"
-  exit 0
-fi
-exit 1
-"#;
+        let stub_script = include_str!("fixtures/v1/supervisor-08.sh.in");
         fs::write(&irohad_stub, stub_script).expect("write irohad stub");
         #[cfg(unix)]
         {
@@ -8034,18 +7565,12 @@ exit 1
 
     #[test]
     fn supervisor_exposes_log_stream() {
-        if !ports_available("supervisor_exposes_log_stream") {
+        let Some(fixture) = SingleSupervisorFixture::new("supervisor_exposes_log_stream") else {
             return;
-        }
-        let _env = env_lock().lock().expect("env lock");
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _stub = KagamiStub::install(temp.path());
-        let supervisor = SupervisorBuilder::new(ProfilePreset::SinglePeer)
-            .data_root(temp.path())
-            .build()
-            .expect("build supervisor");
+        };
 
-        let stream = supervisor
+        let stream = fixture
+            .supervisor
             .log_stream("peer0")
             .expect("log stream should be available");
         assert_eq!(stream.alias(), "peer0");

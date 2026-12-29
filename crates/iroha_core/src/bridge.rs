@@ -2436,11 +2436,43 @@ mod tests {
         .sign(keypair.private_key())
     }
 
+    fn transaction_with_sccp_payload(payload: Vec<u8>) -> SignedTransaction {
+        signed_transaction_with_executable(ivm_proved_with_overlay(vec![InstructionBox::from(
+            crate::bridge::test_record_sccp_message(payload),
+        )]))
+    }
+
+    fn block_with_sccp_payload(payload: Vec<u8>, height: u64) -> SignedBlock {
+        signed_block_with_transactions(vec![transaction_with_sccp_payload(payload)], height)
+    }
+
+    fn assert_single_collected_message(
+        block: &SignedBlock,
+        payload: &[u8],
+        tx_index: usize,
+        instruction_index: usize,
+    ) {
+        let messages = collect_sccp_messages_from_signed_block(block);
+        assert_single_sccp_message(&messages, payload, tx_index, instruction_index);
+    }
+
+    fn assert_single_sccp_message(
+        messages: &[RecordedSccpMessage],
+        payload: &[u8],
+        tx_index: usize,
+        instruction_index: usize,
+    ) {
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].tx_index, tx_index);
+        assert_eq!(messages[0].instruction_index, instruction_index);
+        assert_eq!(
+            messages[0].payload,
+            iroha_sccp::decode_canonical_sccp_payload_bytes(payload).expect("payload decodes")
+        );
+    }
+
     fn accepted_transaction_with_sccp_payload(payload: Vec<u8>) -> AcceptedTransaction<'static> {
-        let tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(payload)),
-        ]));
-        AcceptedTransaction::new_unchecked(Cow::Owned(tx))
+        AcceptedTransaction::new_unchecked(Cow::Owned(transaction_with_sccp_payload(payload)))
     }
 
     fn sealed_commitment_entrypoint() -> TransactionEntrypoint {
@@ -2546,15 +2578,11 @@ mod tests {
             .expect("finalized test block signature verifies");
     }
 
-    fn signed_block_with_transactions(
+    fn presigned_test_block(
         transactions: Vec<SignedTransaction>,
         height: u64,
+        signer: &KeyPair,
     ) -> SignedBlock {
-        let keypair = checked_keypair();
-        let entry_hashes: Vec<_> = transactions
-            .iter()
-            .map(SignedTransaction::hash_as_entrypoint)
-            .collect();
         let header = BlockHeader::new(
             NonZeroU64::new(height).expect("non-zero height"),
             None,
@@ -2565,10 +2593,22 @@ mod tests {
         );
         let signature = BlockSignature::new(
             0,
-            SignatureOf::try_from_hash(keypair.private_key(), header.hash())
+            SignatureOf::try_from_hash(signer.private_key(), header.hash())
                 .expect("test block signing should succeed"),
         );
-        let mut block = SignedBlock::presigned(signature, header, transactions);
+        SignedBlock::presigned(signature, header, transactions)
+    }
+
+    fn signed_block_with_transactions(
+        transactions: Vec<SignedTransaction>,
+        height: u64,
+    ) -> SignedBlock {
+        let keypair = checked_keypair();
+        let entry_hashes: Vec<_> = transactions
+            .iter()
+            .map(SignedTransaction::hash_as_entrypoint)
+            .collect();
+        let mut block = presigned_test_block(transactions, height, &keypair);
         let results =
             std::iter::repeat_with(|| TransactionResultInner::Ok(DataTriggerSequence::default()))
                 .take(entry_hashes.len())
@@ -2585,20 +2625,7 @@ mod tests {
         height: u64,
     ) -> SignedBlock {
         let keypair = checked_keypair();
-        let header = BlockHeader::new(
-            NonZeroU64::new(height).expect("non-zero height"),
-            None,
-            None,
-            None,
-            0,
-            0,
-        );
-        let signature = BlockSignature::new(
-            0,
-            SignatureOf::try_from_hash(keypair.private_key(), header.hash())
-                .expect("test block signing should succeed"),
-        );
-        SignedBlock::presigned(signature, header, transactions)
+        presigned_test_block(transactions, height, &keypair)
     }
 
     fn signed_block_with_sccp_payloads(
@@ -2626,20 +2653,7 @@ mod tests {
         .with_executable(ivm_proved_with_overlay(instructions))
         .sign(keypair.private_key());
         let entry_hash = tx.hash_as_entrypoint();
-        let header = BlockHeader::new(
-            NonZeroU64::new(height).expect("non-zero height"),
-            None,
-            None,
-            None,
-            0,
-            0,
-        );
-        let signature = BlockSignature::new(
-            0,
-            SignatureOf::try_from_hash(keypair.private_key(), header.hash())
-                .expect("test block signing should succeed"),
-        );
-        let mut block = SignedBlock::presigned(signature, header, vec![tx]);
+        let mut block = presigned_test_block(vec![tx], height, &keypair);
         let entry_hashes = [entry_hash];
         block
             .set_transaction_results(
@@ -2913,20 +2927,11 @@ mod tests {
     #[test]
     fn collect_sccp_messages_from_block_without_results_keeps_preexecution_records() {
         let payload = canonical_test_sccp_payload_bytes(&sample_transfer_payload(15, [0x22; 20]));
-        let tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(payload.clone())),
-        ]));
+        let tx = transaction_with_sccp_payload(payload.clone());
         let block = signed_block_without_results(vec![tx], 13);
 
         assert!(!block.has_results());
-        let messages = collect_sccp_messages_from_signed_block(&block);
-
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].tx_index, 0);
-        assert_eq!(
-            messages[0].payload,
-            iroha_sccp::decode_canonical_sccp_payload_bytes(&payload).expect("payload decodes")
-        );
+        assert_single_collected_message(&block, &payload, 0, 0);
     }
 
     #[test]
@@ -2945,13 +2950,7 @@ mod tests {
         ));
         let block = signed_block_with_transactions(vec![tx], 1);
 
-        let messages = collect_sccp_messages_from_signed_block(&block);
-        assert_eq!(messages.len(), 1);
-        assert_eq!(
-            messages[0].payload,
-            iroha_sccp::decode_canonical_sccp_payload_bytes(&payload)
-                .expect("direct record payload decodes")
-        );
+        assert_single_collected_message(&block, &payload, 0, 0);
     }
 
     #[test]
@@ -3242,12 +3241,8 @@ mod tests {
             signed_transaction_with_executable(Executable::Ivm(IvmBytecode::from_compiled(vec![
                 0xAA,
             ])));
-        let first_tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(first_payload)),
-        ]));
-        let second_tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(second_payload)),
-        ]));
+        let first_tx = transaction_with_sccp_payload(first_payload);
+        let second_tx = transaction_with_sccp_payload(second_payload);
         let block = signed_block_with_transactions(vec![ignored_tx, first_tx, second_tx], 5);
 
         let messages = collect_sccp_messages_from_signed_block(&block);
@@ -3274,22 +3269,14 @@ mod tests {
         ));
 
         let payload = canonical_test_sccp_payload_bytes(&sample_transfer_payload(6, [0x22; 20]));
-        let external_tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(payload.clone())),
-        ]));
+        let external_tx = transaction_with_sccp_payload(payload.clone());
         let external_tx = AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(
             TransactionEntrypoint::External(external_tx),
         ));
 
         let messages =
             collect_sccp_messages_from_accepted_transactions(&[internal_tx, external_tx]);
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].tx_index, 1);
-        assert_eq!(messages[0].instruction_index, 0);
-        assert_eq!(
-            messages[0].payload,
-            iroha_sccp::decode_canonical_sccp_payload_bytes(&payload).expect("payload decodes")
-        );
+        assert_single_sccp_message(&messages, &payload, 1, 0);
     }
 
     #[test]
@@ -3325,13 +3312,7 @@ mod tests {
 
         let messages = collect_sccp_messages_from_accepted_transactions(&[first, second]);
 
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].tx_index, 0);
-        assert_eq!(messages[0].instruction_index, 0);
-        assert_eq!(
-            messages[0].payload,
-            iroha_sccp::decode_canonical_sccp_payload_bytes(&payload).expect("payload decodes")
-        );
+        assert_single_sccp_message(&messages, &payload, 0, 0);
     }
 
     #[test]
@@ -3348,13 +3329,7 @@ mod tests {
 
             let messages = collect_sccp_messages_from_accepted_transactions(&[first, second]);
 
-            assert_eq!(messages.len(), 1);
-            assert_eq!(messages[0].tx_index, expected_tx_index);
-            assert_eq!(messages[0].instruction_index, 0);
-            assert_eq!(
-                messages[0].payload,
-                iroha_sccp::decode_canonical_sccp_payload_bytes(&payload).expect("payload decodes")
-            );
+            assert_single_sccp_message(&messages, &payload, expected_tx_index, 0);
         }
     }
 
@@ -3451,13 +3426,7 @@ mod tests {
 
         let messages = collect_sccp_messages_from_accepted_transactions(&[accepted]);
 
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].tx_index, 0);
-        assert_eq!(messages[0].instruction_index, 0);
-        assert_eq!(
-            messages[0].payload,
-            iroha_sccp::decode_canonical_sccp_payload_bytes(&payload).expect("payload decodes")
-        );
+        assert_single_sccp_message(&messages, &payload, 0, 0);
     }
 
     #[test]
@@ -3478,12 +3447,8 @@ mod tests {
     #[test]
     fn collect_sccp_messages_from_block_deduplicates_successful_duplicate_outbound_keys() {
         let payload = canonical_test_sccp_payload_bytes(&sample_transfer_payload(10, [0x22; 20]));
-        let first_tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(payload.clone())),
-        ]));
-        let second_tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(payload.clone())),
-        ]));
+        let first_tx = transaction_with_sccp_payload(payload.clone());
+        let second_tx = transaction_with_sccp_payload(payload.clone());
         let block = signed_block_with_transactions(vec![first_tx, second_tx], 9);
 
         let messages = collect_sccp_messages_from_signed_block(&block);
@@ -3526,14 +3491,8 @@ mod tests {
     fn local_sccp_finality_records_reject_duplicate_successful_outbound_keys() {
         let payload = sample_transfer_payload(12, [0x22; 20]);
         let payload_bytes = canonical_test_sccp_payload_bytes(&payload);
-        let first_tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(
-                payload_bytes.clone(),
-            )),
-        ]));
-        let second_tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(payload_bytes)),
-        ]));
+        let first_tx = transaction_with_sccp_payload(payload_bytes.clone());
+        let second_tx = transaction_with_sccp_payload(payload_bytes);
         let block = signed_block_with_transactions(vec![first_tx, second_tx], 9);
         let messages = collect_sccp_messages_from_signed_block(&block);
         let deduped_root =
@@ -3576,9 +3535,7 @@ mod tests {
     #[test]
     fn validate_sccp_commitment_root_for_signed_block_rejects_resultless_sccp_root() {
         let payload = canonical_test_sccp_payload_bytes(&sample_transfer_payload(14, [0x22; 20]));
-        let tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(payload)),
-        ]));
+        let tx = transaction_with_sccp_payload(payload);
         let mut block = signed_block_without_results(vec![tx], 9);
         let messages = collect_sccp_messages_from_signed_block(&block);
         let root = sccp_commitment_root_from_messages(&messages).expect("pre-execution SCCP root");
@@ -3599,9 +3556,7 @@ mod tests {
             Vec::<InstructionBox>::new().into(),
         ));
         let payload = canonical_test_sccp_payload_bytes(&sample_transfer_payload(16, [0x22; 20]));
-        let sccp_tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(payload)),
-        ]));
+        let sccp_tx = transaction_with_sccp_payload(payload);
         let mut block = signed_block_with_transactions(vec![plain_tx.clone()], 9);
         block.set_external_entrypoints(vec![
             TransactionEntrypoint::External(plain_tx),
@@ -3623,11 +3578,7 @@ mod tests {
 
     #[test]
     fn validate_sccp_commitment_root_for_signed_block_rejects_invalid_record_payload() {
-        let tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(
-                b"not a canonical SCCP payload".to_vec(),
-            )),
-        ]));
+        let tx = transaction_with_sccp_payload(b"not a canonical SCCP payload".to_vec());
         let block = signed_block_with_transactions(vec![tx], 9);
 
         let err = validate_sccp_commitment_root_for_signed_block(&block)
@@ -3647,11 +3598,7 @@ mod tests {
     #[test]
     fn validate_sccp_commitment_root_for_signed_block_rejects_hex_alias_payload() {
         let payload = canonical_test_sccp_payload_bytes(&sample_transfer_payload(15, [0x22; 20]));
-        let tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(
-                format!("0x{}", hex::encode(&payload)).into_bytes(),
-            )),
-        ]));
+        let tx = transaction_with_sccp_payload(format!("0x{}", hex::encode(&payload)).into_bytes());
         let block = signed_block_with_transactions(vec![tx], 9);
 
         let err = validate_sccp_commitment_root_for_signed_block(&block)
@@ -3672,11 +3619,7 @@ mod tests {
     fn validate_sccp_commitment_root_for_signed_block_rejects_bare_transfer_payload() {
         let payload = sample_transfer_payload(20, [0x22; 20]);
         let SccpPayloadV1::Transfer(transfer) = payload;
-        let tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(
-                canonical_test_transfer_payload_bytes(&transfer),
-            )),
-        ]));
+        let tx = transaction_with_sccp_payload(canonical_test_transfer_payload_bytes(&transfer));
         let block = signed_block_with_transactions(vec![tx], 9);
 
         let err = validate_sccp_commitment_root_for_signed_block(&block)
@@ -3696,10 +3639,7 @@ mod tests {
     #[test]
     fn validate_sccp_commitment_root_for_signed_block_rejects_non_sora_record_payload() {
         let payload = canonical_test_sccp_payload_bytes(&non_sora_source_transfer_payload(18));
-        let tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(payload)),
-        ]));
-        let block = signed_block_with_transactions(vec![tx], 9);
+        let block = block_with_sccp_payload(payload, 9);
 
         let err = validate_sccp_commitment_root_for_signed_block(&block)
             .expect_err("successful non-SORA SCCP record payload must reject");
@@ -3722,10 +3662,7 @@ mod tests {
         let SccpPayloadV1::Transfer(transfer) = &mut payload;
         transfer.route_id.clear();
         let payload = canonical_test_sccp_payload_bytes(&payload);
-        let tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(payload)),
-        ]));
-        let block = signed_block_with_transactions(vec![tx], 9);
+        let block = block_with_sccp_payload(payload, 9);
 
         let err = validate_sccp_commitment_root_for_signed_block(&block)
             .expect_err("successful empty outbound SCCP route must reject");
@@ -3852,10 +3789,7 @@ mod tests {
         let SccpPayloadV1::Transfer(transfer) = &mut payload;
         transfer.asset_id = b"xor#universal#shadow".to_vec();
         let payload = canonical_test_sccp_payload_bytes(&payload);
-        let tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(payload)),
-        ]));
-        let block = signed_block_with_transactions(vec![tx], 9);
+        let block = block_with_sccp_payload(payload, 9);
 
         let err = validate_sccp_commitment_root_for_signed_block(&block)
             .expect_err("successful ambiguous outbound SCCP asset scope must reject");
@@ -3878,10 +3812,7 @@ mod tests {
         let SccpPayloadV1::Transfer(transfer) = &mut payload;
         transfer.asset_id = b"xor#universal".to_vec();
         let payload = canonical_test_sccp_payload_bytes(&payload);
-        let tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(payload)),
-        ]));
-        let block = signed_block_with_transactions(vec![tx], 9);
+        let block = block_with_sccp_payload(payload, 9);
 
         let err = validate_sccp_commitment_root_for_signed_block(&block)
             .expect_err("successful scoped outbound SCCP asset alias must reject");
@@ -3922,11 +3853,7 @@ mod tests {
 
     #[test]
     fn local_sccp_finality_records_reject_invalid_record_payload() {
-        let tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(
-                b"not a canonical SCCP payload".to_vec(),
-            )),
-        ]));
+        let tx = transaction_with_sccp_payload(b"not a canonical SCCP payload".to_vec());
         let block = signed_block_with_transactions(vec![tx], 9);
 
         let err = validate_local_sccp_records_against_commitment_root(&block, [0xAA; 32])
@@ -3944,9 +3871,7 @@ mod tests {
             Vec::<InstructionBox>::new().into(),
         ));
         let payload = canonical_test_sccp_payload_bytes(&sample_transfer_payload(17, [0x22; 20]));
-        let sccp_tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(payload)),
-        ]));
+        let sccp_tx = transaction_with_sccp_payload(payload);
         let mut block = signed_block_with_transactions(vec![plain_tx.clone()], 9);
         block.set_external_entrypoints(vec![
             TransactionEntrypoint::External(plain_tx),
@@ -3964,9 +3889,7 @@ mod tests {
     #[test]
     fn local_sccp_finality_records_reject_resultless_matching_root() {
         let payload = canonical_test_sccp_payload_bytes(&sample_transfer_payload(15, [0x22; 20]));
-        let tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(payload)),
-        ]));
+        let tx = transaction_with_sccp_payload(payload);
         let block = signed_block_without_results(vec![tx], 9);
         let messages = collect_sccp_messages_from_signed_block(&block);
         let root = sccp_commitment_root_from_messages(&messages).expect("pre-execution SCCP root");
@@ -3983,14 +3906,8 @@ mod tests {
             canonical_test_sccp_payload_bytes(&sample_transfer_payload(10, [0x22; 20]));
         let second_payload =
             canonical_test_sccp_payload_bytes(&sample_transfer_payload(11, [0x22; 20]));
-        let first_tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(
-                first_payload.clone(),
-            )),
-        ]));
-        let second_tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(second_payload)),
-        ]));
+        let first_tx = transaction_with_sccp_payload(first_payload.clone());
+        let second_tx = transaction_with_sccp_payload(second_payload);
         let entry_hashes = vec![
             first_tx.hash_as_entrypoint(),
             second_tx.hash_as_entrypoint(),
@@ -4027,9 +3944,7 @@ mod tests {
     #[test]
     fn collect_sccp_messages_from_block_skips_failed_external_with_time_trigger_result() {
         let payload = canonical_test_sccp_payload_bytes(&sample_transfer_payload(12, [0x22; 20]));
-        let tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(payload)),
-        ]));
+        let tx = transaction_with_sccp_payload(payload);
         let entry_hash = tx.hash_as_entrypoint();
         let keypair = checked_keypair();
         let authority = AccountId::new(keypair.public_key().clone());
@@ -4065,9 +3980,7 @@ mod tests {
     #[test]
     fn collect_sccp_messages_from_block_uses_entrypoint_index_after_sealed_commitment() {
         let payload = canonical_test_sccp_payload_bytes(&sample_transfer_payload(13, [0x22; 20]));
-        let tx = signed_transaction_with_executable(ivm_proved_with_overlay(vec![
-            InstructionBox::from(crate::bridge::test_record_sccp_message(payload)),
-        ]));
+        let tx = transaction_with_sccp_payload(payload);
         let entry_hash = tx.hash_as_entrypoint();
         let sealed_entrypoint = sealed_commitment_entrypoint();
         let sealed_hash = sealed_entrypoint.hash();
@@ -4115,18 +4028,7 @@ mod tests {
             )
             .expect("test block entrypoint hashes should match payload");
 
-        let messages = collect_sccp_messages_from_signed_block(&block);
-
-        assert_eq!(messages.len(), 1);
-        assert_eq!(
-            messages[0].tx_index, 1,
-            "SCCP reveal record must keep the reveal entrypoint index"
-        );
-        assert_eq!(messages[0].instruction_index, 0);
-        assert_eq!(
-            messages[0].payload,
-            iroha_sccp::decode_canonical_sccp_payload_bytes(&payload).expect("payload decodes")
-        );
+        assert_single_collected_message(&block, &payload, 1, 0);
     }
 
     #[test]
@@ -4144,13 +4046,6 @@ mod tests {
         let tx = signed_transaction_with_executable(executable);
         let block = signed_block_with_transactions(vec![tx], 4);
 
-        let messages = collect_sccp_messages_from_signed_block(&block);
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].tx_index, 0);
-        assert_eq!(messages[0].instruction_index, 0);
-        assert_eq!(
-            messages[0].payload,
-            iroha_sccp::decode_canonical_sccp_payload_bytes(&payload).expect("payload decodes")
-        );
+        assert_single_collected_message(&block, &payload, 0, 0);
     }
 }

@@ -1,0 +1,11 @@
+version: "3.9"
+services:
+  iroha-{slug}:
+    image: hyperledger/iroha:latest
+    command: ["irohad", "--sora", "--config", "/config/config.toml", "--genesis", "/config/genesis.json"]
+    volumes:
+      - ./config.toml:/config/config.toml:ro
+      - ./genesis.json:/config/genesis.json:ro{site_bindings_volume}
+    ports:
+      - "8080:8080"
+      - "{p2p}:{p2p}"

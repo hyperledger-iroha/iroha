@@ -1288,26 +1288,13 @@ mod tests {
         initiator: &AccountId,
         instruction: &DvpIsi,
     ) {
-        stx.tx_call_hash.get_or_insert_with(|| {
-            iroha_crypto::Hash::prehashed([0xD7; iroha_crypto::Hash::LENGTH])
-        });
-        let leg = instruction.payment_leg();
-        let debited_asset = stx
-            .world
-            .assets
-            .iter()
-            .find_map(|(asset_id, _)| {
-                (asset_id.account() == leg.from()
-                    && asset_id.definition() == leg.asset_definition_id())
-                .then(|| asset_id.clone())
-            })
-            .unwrap_or_else(|| AssetId::new(leg.asset_definition_id().clone(), leg.from().clone()));
-        grant_exact_settlement_consent(
+        grant_leg_consent(
             stx,
             initiator,
-            debited_asset,
+            instruction.payment_leg(),
             instruction.settlement_id(),
             instruction.intent_hash(),
+            0xD7,
         );
     }
 
@@ -1316,10 +1303,27 @@ mod tests {
         initiator: &AccountId,
         instruction: &PvpIsi,
     ) {
+        grant_leg_consent(
+            stx,
+            initiator,
+            instruction.counter_leg(),
+            instruction.settlement_id(),
+            instruction.intent_hash(),
+            0xD8,
+        );
+    }
+
+    fn grant_leg_consent(
+        stx: &mut StateTransaction<'_, '_>,
+        initiator: &AccountId,
+        leg: &SettlementLeg,
+        settlement_id: &SettlementId,
+        intent_hash: Hash,
+        call_hash_byte: u8,
+    ) {
         stx.tx_call_hash.get_or_insert_with(|| {
-            iroha_crypto::Hash::prehashed([0xD8; iroha_crypto::Hash::LENGTH])
+            iroha_crypto::Hash::prehashed([call_hash_byte; iroha_crypto::Hash::LENGTH])
         });
-        let leg = instruction.counter_leg();
         let debited_asset = stx
             .world
             .assets
@@ -1330,12 +1334,308 @@ mod tests {
                 .then(|| asset_id.clone())
             })
             .unwrap_or_else(|| AssetId::new(leg.asset_definition_id().clone(), leg.from().clone()));
-        grant_exact_settlement_consent(
-            stx,
-            initiator,
-            debited_asset,
-            instruction.settlement_id(),
-            instruction.intent_hash(),
+        grant_exact_settlement_consent(stx, initiator, debited_asset, settlement_id, intent_hash);
+    }
+
+    #[derive(Clone, Copy)]
+    enum BilateralKind {
+        Dvp,
+        Pvp,
+    }
+
+    fn bilateral_instruction(
+        kind: BilateralKind,
+        settlement_id: &str,
+        first_definition: AssetDefinitionId,
+        first_quantity: Quantity,
+        second_definition: AssetDefinitionId,
+        second_quantity: Quantity,
+        plan: SettlementPlan,
+    ) -> SettlementInstructionBox {
+        let first_leg = SettlementLeg::new(
+            first_definition,
+            first_quantity,
+            ALICE_ID.clone(),
+            BOB_ID.clone(),
+        );
+        let second_leg = SettlementLeg::new(
+            second_definition,
+            second_quantity,
+            BOB_ID.clone(),
+            ALICE_ID.clone(),
+        );
+        let settlement_id = settlement_id.parse().expect("settlement id");
+        match kind {
+            BilateralKind::Dvp => SettlementInstructionBox::Dvp(DvpIsi {
+                settlement_id,
+                delivery_leg: first_leg,
+                payment_leg: second_leg,
+                plan,
+                metadata: Metadata::default(),
+            }),
+            BilateralKind::Pvp => SettlementInstructionBox::Pvp(PvpIsi {
+                settlement_id,
+                primary_leg: first_leg,
+                counter_leg: second_leg,
+                plan,
+                metadata: Metadata::default(),
+            }),
+        }
+    }
+
+    fn grant_bilateral_consent(
+        stx: &mut StateTransaction<'_, '_>,
+        instruction: &SettlementInstructionBox,
+    ) {
+        match instruction {
+            SettlementInstructionBox::Dvp(instruction) => {
+                grant_dvp_consent(stx, &ALICE_ID, instruction);
+            }
+            SettlementInstructionBox::Pvp(instruction) => {
+                grant_pvp_consent(stx, &ALICE_ID, instruction);
+            }
+            _ => unreachable!("test helper only constructs bilateral settlements"),
+        }
+    }
+
+    fn validate_bilateral_admission(
+        stx: &mut StateTransaction<'_, '_>,
+        instruction: &SettlementInstructionBox,
+    ) -> Result<(), InstructionExecutionError> {
+        match instruction {
+            SettlementInstructionBox::Dvp(instruction) => {
+                super::admission_validate_dvp(&ALICE_ID, stx, instruction)
+            }
+            SettlementInstructionBox::Pvp(instruction) => {
+                super::admission_validate_pvp(&ALICE_ID, stx, instruction)
+            }
+            _ => unreachable!("test helper only constructs bilateral settlements"),
+        }
+    }
+
+    fn assert_unilateral_counterparty_debit_rejected(
+        kind: BilateralKind,
+        settlement_id: &str,
+        first_quantity: Quantity,
+        second_quantity: Quantity,
+    ) {
+        let (state, first_definition, second_definition) = settlement_state();
+        let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0));
+        let mut stx = block.transaction();
+        let instruction = bilateral_instruction(
+            kind,
+            settlement_id,
+            first_definition.clone(),
+            first_quantity,
+            second_definition.clone(),
+            second_quantity,
+            SettlementPlan::default(),
+        );
+        let error = instruction
+            .execute(&ALICE_ID, &mut stx)
+            .expect_err("initiator must not debit an unconsenting counterparty");
+        assert!(
+            error.to_string().contains("exact consent"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            asset_balance_or_zero(&stx, &AssetId::new(first_definition, ALICE_ID.clone())),
+            Quantity::from(10_u32)
+        );
+        assert_eq!(
+            asset_balance_or_zero(&stx, &AssetId::new(second_definition, BOB_ID.clone())),
+            Quantity::from(1_000_u32)
+        );
+    }
+
+    fn assert_bilateral_admission(
+        kind: BilateralKind,
+        settlement_id: &str,
+        first_quantity: Quantity,
+        second_quantity: Quantity,
+        accepted: bool,
+    ) {
+        let (state, first_definition, second_definition) = settlement_state();
+        let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0));
+        let mut stx = block.transaction();
+        let instruction = bilateral_instruction(
+            kind,
+            settlement_id,
+            first_definition,
+            first_quantity,
+            second_definition,
+            second_quantity,
+            SettlementPlan::default(),
+        );
+        grant_bilateral_consent(&mut stx, &instruction);
+        let result = validate_bilateral_admission(&mut stx, &instruction);
+        if accepted {
+            result.expect("admission guard should allow funded bilateral settlement");
+        } else {
+            let error = result.expect_err("admission guard should reject insufficient funds");
+            assert!(
+                matches!(
+                    error,
+                    InstructionExecutionError::InvariantViolation(ref message)
+                        if message.contains("available")
+                ),
+                "unexpected error: {error:?}"
+            );
+        }
+    }
+
+    fn assert_first_leg_holding_limit_rejection(kind: BilateralKind, settlement_id: &str) {
+        let (state, first_definition, second_definition) = settlement_state();
+        let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0));
+        let mut stx = block.transaction();
+        set_test_holding_limit(&mut stx, &BOB_ID, &first_definition, Quantity::zero());
+        let first_source = AssetId::new(first_definition.clone(), ALICE_ID.clone());
+        let first_destination = AssetId::new(first_definition.clone(), BOB_ID.clone());
+        let second_source = AssetId::new(second_definition.clone(), BOB_ID.clone());
+        let second_destination = AssetId::new(second_definition.clone(), ALICE_ID.clone());
+        let external_events_before = stx.world.external_event_buf.len();
+        let internal_events_before = stx.world.internal_event_buf.len();
+        let instruction = bilateral_instruction(
+            kind,
+            settlement_id,
+            first_definition,
+            Quantity::from(5_u32),
+            second_definition,
+            Quantity::from(100_u32),
+            SettlementPlan::new(
+                SettlementExecutionOrder::DeliveryThenPayment,
+                SettlementAtomicity::AllOrNothing,
+            ),
+        );
+        grant_bilateral_consent(&mut stx, &instruction);
+        let error = instruction
+            .execute(&ALICE_ID, &mut stx)
+            .expect_err("first destination holding limit must reject bilateral settlement");
+        assert_holding_limit_error(&error);
+        for (asset_id, expected) in [
+            (first_source, Quantity::from(10_u32)),
+            (first_destination, Quantity::zero()),
+            (second_source, Quantity::from(1_000_u32)),
+            (second_destination, Quantity::zero()),
+        ] {
+            assert_eq!(asset_balance_or_zero(&stx, &asset_id), expected);
+        }
+        assert_eq!(stx.world.external_event_buf.len(), external_events_before);
+        assert_eq!(stx.world.internal_event_buf.len(), internal_events_before);
+        let settlement_id: SettlementId = settlement_id.parse().expect("settlement id");
+        assert!(
+            stx.world.settlement_receipts.get(&settlement_id).is_none(),
+            "a rejected bilateral settlement must not create consensus receipt state"
+        );
+    }
+
+    fn assert_commit_first_rejected_without_moving_assets(
+        kind: BilateralKind,
+        settlement_id: &str,
+    ) {
+        let (state, first_definition, second_definition, first_quantity, second_quantity) =
+            match kind {
+                BilateralKind::Dvp => {
+                    let (state, first, second) =
+                        settlement_state_with_payment_spec(NumericSpec::fractional(2));
+                    (
+                        state,
+                        first,
+                        second,
+                        Quantity::from(5_u32),
+                        quantity("1.001"),
+                    )
+                }
+                BilateralKind::Pvp => {
+                    let (state, first, second) = settlement_state();
+                    (
+                        state,
+                        first,
+                        second,
+                        Quantity::from(5_u32),
+                        Quantity::from(100_u32),
+                    )
+                }
+            };
+        let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0));
+        let mut stx = block.transaction();
+        if matches!(kind, BilateralKind::Pvp) {
+            set_test_holding_limit(&mut stx, &ALICE_ID, &second_definition, Quantity::zero());
+        }
+        let first_source = AssetId::new(first_definition.clone(), ALICE_ID.clone());
+        let first_destination = AssetId::new(first_definition.clone(), BOB_ID.clone());
+        let second_source = AssetId::new(second_definition.clone(), BOB_ID.clone());
+        let second_destination = AssetId::new(second_definition.clone(), ALICE_ID.clone());
+        let initial_first = asset_balance_or_zero(&stx, &first_source);
+        let initial_second = asset_balance_or_zero(&stx, &second_source);
+        let instruction = bilateral_instruction(
+            kind,
+            settlement_id,
+            first_definition,
+            first_quantity,
+            second_definition,
+            second_quantity,
+            SettlementPlan::new(
+                SettlementExecutionOrder::DeliveryThenPayment,
+                SettlementAtomicity::CommitFirstLeg,
+            ),
+        );
+        grant_bilateral_consent(&mut stx, &instruction);
+        let error = instruction
+            .execute(&ALICE_ID, &mut stx)
+            .expect_err("partial-commit bilateral settlement must be rejected");
+        assert!(
+            error.to_string().contains("AllOrNothing"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(asset_balance_or_zero(&stx, &first_source), initial_first);
+        assert!(stx.world.assets.get(&first_destination).is_none());
+        assert_eq!(asset_balance_or_zero(&stx, &second_source), initial_second);
+        assert!(stx.world.assets.get(&second_destination).is_none());
+        let settlement_id: SettlementId = settlement_id.parse().expect("settlement id");
+        assert!(stx.world.settlement_receipts.get(&settlement_id).is_none());
+    }
+
+    fn assert_insufficient_bilateral_preserves_balances(
+        kind: BilateralKind,
+        settlement_id: &str,
+        first_quantity: Quantity,
+        second_quantity: Quantity,
+    ) {
+        let (state, first_definition, second_definition) = settlement_state();
+        let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0));
+        let mut stx = block.transaction();
+        let first_source = AssetId::new(first_definition.clone(), ALICE_ID.clone());
+        let second_source = AssetId::new(second_definition.clone(), BOB_ID.clone());
+        let first_before = asset_balance_or_zero(&stx, &first_source);
+        let second_before = asset_balance_or_zero(&stx, &second_source);
+        let instruction = bilateral_instruction(
+            kind,
+            settlement_id,
+            first_definition,
+            first_quantity,
+            second_definition,
+            second_quantity,
+            SettlementPlan::default(),
+        );
+        grant_bilateral_consent(&mut stx, &instruction);
+        let error = instruction
+            .execute(&ALICE_ID, &mut stx)
+            .expect_err("insufficient bilateral leg must fail");
+        assert!(
+            matches!(
+                error,
+                InstructionExecutionError::InvariantViolation(ref message)
+                    if message.contains("available")
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(asset_balance_or_zero(&stx, &first_source), first_before);
+        assert_eq!(asset_balance_or_zero(&stx, &second_source), second_before);
+        let settlement_id: SettlementId = settlement_id.parse().expect("settlement id");
+        assert!(
+            stx.world.settlement_receipts.get(&settlement_id).is_none(),
+            "an insufficient-funds settlement must not create consensus receipt state"
         );
     }
 
@@ -1391,6 +1691,63 @@ mod tests {
 
     fn settlement_state() -> (State, AssetDefinitionId, AssetDefinitionId) {
         settlement_state_with_balances(Quantity::from(10u32), Quantity::from(1_000u32))
+    }
+
+    fn configured_settlement_state(
+        delivery_balance: Quantity,
+        payment_balance: Quantity,
+        specs: Option<(NumericSpec, NumericSpec)>,
+    ) -> (State, AssetDefinitionId, AssetDefinitionId) {
+        let domain_id = DomainId::try_new("wonderland", "universal").expect("domain id");
+        let delivery_asset_id =
+            AssetDefinitionId::new(domain_id.clone(), "bond".parse().expect("asset name"));
+        let payment_asset_id =
+            AssetDefinitionId::new(domain_id.clone(), "usd".parse().expect("asset name"));
+        let (delivery_definition, payment_definition) = specs.map_or_else(
+            || {
+                (
+                    AssetDefinition::numeric(delivery_asset_id.clone()),
+                    AssetDefinition::numeric(payment_asset_id.clone()),
+                )
+            },
+            |(delivery, payment)| {
+                (
+                    AssetDefinition::new(delivery_asset_id.clone(), delivery),
+                    AssetDefinition::new(payment_asset_id.clone(), payment),
+                )
+            },
+        );
+        let world = World::with_assets(
+            [Domain::new(domain_id).build(&ALICE_ID)],
+            [
+                Account::new(ALICE_ID.clone()).build(&ALICE_ID),
+                Account::new(BOB_ID.clone()).build(&ALICE_ID),
+            ],
+            [
+                delivery_definition.build(&ALICE_ID),
+                payment_definition.build(&ALICE_ID),
+            ],
+            [
+                Asset::new(
+                    AssetId::new(delivery_asset_id.clone(), ALICE_ID.clone()),
+                    delivery_balance,
+                ),
+                Asset::new(
+                    AssetId::new(payment_asset_id.clone(), BOB_ID.clone()),
+                    payment_balance,
+                ),
+            ],
+            [],
+        );
+        (
+            State::new(
+                world,
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+            ),
+            delivery_asset_id,
+            payment_asset_id,
+        )
     }
 
     fn set_test_holding_limit(
@@ -2121,172 +2478,36 @@ mod tests {
         delivery_balance: Quantity,
         payment_balance: Quantity,
     ) -> (State, AssetDefinitionId, AssetDefinitionId) {
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
-
-        let alice = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
-        let bob = Account::new(BOB_ID.clone()).build(&ALICE_ID);
-
-        let delivery_asset_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "bond".parse().unwrap(),
-        );
-        let payment_asset_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "usd".parse().unwrap(),
-        );
-
-        let delivery_def = AssetDefinition::numeric(delivery_asset_id.clone()).build(&ALICE_ID);
-        let payment_def = AssetDefinition::numeric(payment_asset_id.clone()).build(&ALICE_ID);
-
-        let alice_delivery = Asset::new(
-            AssetId::new(delivery_asset_id.clone(), ALICE_ID.clone()),
-            delivery_balance,
-        );
-        let bob_payment = Asset::new(
-            AssetId::new(payment_asset_id.clone(), BOB_ID.clone()),
-            payment_balance,
-        );
-
-        let world = World::with_assets(
-            [domain],
-            [alice, bob],
-            [delivery_def, payment_def],
-            [alice_delivery, bob_payment],
-            [],
-        );
-
-        let kura = Kura::blank_kura_for_testing();
-        let query = LiveQueryStore::start_test();
-        let state = State::new(world, kura, query);
-
-        (state, delivery_asset_id, payment_asset_id)
+        configured_settlement_state(delivery_balance, payment_balance, None)
     }
 
     fn settlement_state_with_payment_spec(
         payment_spec: NumericSpec,
     ) -> (State, AssetDefinitionId, AssetDefinitionId) {
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
-
-        let alice = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
-        let bob = Account::new(BOB_ID.clone()).build(&ALICE_ID);
-
-        let delivery_asset_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "bond".parse().unwrap(),
-        );
-        let payment_asset_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "usd".parse().unwrap(),
-        );
-
-        let delivery_def = AssetDefinition::new(delivery_asset_id.clone(), NumericSpec::integer())
-            .build(&ALICE_ID);
-        let payment_def =
-            AssetDefinition::new(payment_asset_id.clone(), payment_spec).build(&ALICE_ID);
-
-        let alice_delivery = Asset::new(
-            AssetId::new(delivery_asset_id.clone(), ALICE_ID.clone()),
+        configured_settlement_state(
             Quantity::from(5_u32),
-        );
-        let bob_payment = Asset::new(
-            AssetId::new(payment_asset_id.clone(), BOB_ID.clone()),
             Quantity::from(2_u32),
-        );
-
-        let world = World::with_assets(
-            [domain],
-            [alice, bob],
-            [delivery_def, payment_def],
-            [alice_delivery, bob_payment],
-            [],
-        );
-
-        let kura = Kura::blank_kura_for_testing();
-        let query = LiveQueryStore::start_test();
-        let state = State::new(world, kura, query);
-
-        (state, delivery_asset_id, payment_asset_id)
+            Some((NumericSpec::integer(), payment_spec)),
+        )
     }
 
     #[test]
     fn dvp_rejects_unilateral_counterparty_debit() {
-        let (state, delivery_def_id, payment_def_id) = settlement_state();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut stx = block.transaction();
-        let instruction = DvpIsi::new(
-            "dvp_without_consent".parse().expect("settlement id"),
-            SettlementLeg::new(
-                delivery_def_id.clone(),
-                Quantity::one(),
-                ALICE_ID.clone(),
-                BOB_ID.clone(),
-            ),
-            SettlementLeg::new(
-                payment_def_id.clone(),
-                Quantity::from(1_000_u32),
-                BOB_ID.clone(),
-                ALICE_ID.clone(),
-            ),
-            SettlementPlan::default(),
-        );
-
-        let error = instruction
-            .execute(&ALICE_ID, &mut stx)
-            .expect_err("initiator must not debit an unconsenting counterparty");
-        assert!(
-            error.to_string().contains("exact consent"),
-            "unexpected error: {error}"
-        );
-        assert_eq!(
-            asset_balance_or_zero(&stx, &AssetId::new(delivery_def_id, ALICE_ID.clone())),
-            Quantity::from(10_u32)
-        );
-        assert_eq!(
-            asset_balance_or_zero(&stx, &AssetId::new(payment_def_id, BOB_ID.clone())),
-            Quantity::from(1_000_u32)
+        assert_unilateral_counterparty_debit_rejected(
+            BilateralKind::Dvp,
+            "dvp_without_consent",
+            Quantity::one(),
+            Quantity::from(1_000_u32),
         );
     }
 
     #[test]
     fn pvp_rejects_unilateral_counterparty_debit() {
-        let (state, primary_def_id, counter_def_id) = settlement_state();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut stx = block.transaction();
-        let instruction = PvpIsi::new(
-            "pvp_without_consent".parse().expect("settlement id"),
-            SettlementLeg::new(
-                primary_def_id.clone(),
-                Quantity::from(5_u32),
-                ALICE_ID.clone(),
-                BOB_ID.clone(),
-            ),
-            SettlementLeg::new(
-                counter_def_id.clone(),
-                Quantity::from(500_u32),
-                BOB_ID.clone(),
-                ALICE_ID.clone(),
-            ),
-            SettlementPlan::default(),
-        );
-
-        let error = instruction
-            .execute(&ALICE_ID, &mut stx)
-            .expect_err("initiator must not debit an unconsenting FX counterparty");
-        assert!(
-            error.to_string().contains("exact consent"),
-            "unexpected error: {error}"
-        );
-        assert_eq!(
-            asset_balance_or_zero(&stx, &AssetId::new(primary_def_id, ALICE_ID.clone())),
-            Quantity::from(10_u32)
-        );
-        assert_eq!(
-            asset_balance_or_zero(&stx, &AssetId::new(counter_def_id, BOB_ID.clone())),
-            Quantity::from(1_000_u32)
+        assert_unilateral_counterparty_debit_rejected(
+            BilateralKind::Pvp,
+            "pvp_without_consent",
+            Quantity::from(5_u32),
+            Quantity::from(500_u32),
         );
     }
 
@@ -2949,65 +3170,7 @@ mod tests {
 
     #[test]
     fn dvp_commit_first_is_rejected_without_moving_assets() {
-        let (state, delivery_def_id, payment_def_id) =
-            settlement_state_with_payment_spec(NumericSpec::fractional(2));
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut stx = block.transaction();
-
-        let settlement_id: SettlementId = "dvp_commit_first".parse().unwrap();
-
-        let instruction = DvpIsi {
-            settlement_id: settlement_id.clone(),
-            delivery_leg: SettlementLeg::new(
-                delivery_def_id.clone(),
-                Quantity::from(5_u32),
-                ALICE_ID.clone(),
-                BOB_ID.clone(),
-            ),
-            payment_leg: SettlementLeg::new(
-                payment_def_id.clone(),
-                quantity("1.001"),
-                BOB_ID.clone(),
-                ALICE_ID.clone(),
-            ),
-            plan: SettlementPlan::new(
-                SettlementExecutionOrder::DeliveryThenPayment,
-                SettlementAtomicity::CommitFirstLeg,
-            ),
-            metadata: Metadata::default(),
-        };
-        grant_dvp_consent(&mut stx, &ALICE_ID, &instruction);
-
-        let err = instruction
-            .execute(&ALICE_ID, &mut stx)
-            .expect_err("partial-commit DvP must be rejected");
-        assert!(
-            err.to_string().contains("AllOrNothing"),
-            "unexpected error: {err:?}"
-        );
-
-        let alice_delivery = AssetId::new(delivery_def_id.clone(), ALICE_ID.clone());
-        let bob_delivery = AssetId::new(delivery_def_id.clone(), BOB_ID.clone());
-        assert_eq!(
-            **stx
-                .world
-                .assets
-                .get(&alice_delivery)
-                .expect("seller delivery balance"),
-            Quantity::from(5_u32),
-            "seller balance must remain unchanged"
-        );
-        assert!(stx.world.assets.get(&bob_delivery).is_none());
-
-        let bob_cash = AssetId::new(payment_def_id.clone(), BOB_ID.clone());
-        let alice_cash = AssetId::new(payment_def_id.clone(), ALICE_ID.clone());
-        assert_eq!(
-            **stx.world.assets.get(&bob_cash).expect("payer cash balance"),
-            Quantity::from(2_u32),
-            "payer cash must remain unchanged"
-        );
-        assert!(stx.world.assets.get(&alice_cash).is_none());
+        assert_commit_first_rejected_without_moving_assets(BilateralKind::Dvp, "dvp_commit_first");
     }
 
     #[test]
@@ -3117,66 +3280,7 @@ mod tests {
 
     #[test]
     fn dvp_holding_limit_rejects_first_leg_without_mutation() {
-        let (state, delivery_def_id, payment_def_id) = settlement_state();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut stx = block.transaction();
-        set_test_holding_limit(&mut stx, &BOB_ID, &delivery_def_id, Quantity::zero());
-
-        let alice_delivery = AssetId::new(delivery_def_id.clone(), ALICE_ID.clone());
-        let bob_delivery = AssetId::new(delivery_def_id.clone(), BOB_ID.clone());
-        let bob_payment = AssetId::new(payment_def_id.clone(), BOB_ID.clone());
-        let alice_payment = AssetId::new(payment_def_id.clone(), ALICE_ID.clone());
-        let external_events_before = stx.world.external_event_buf.len();
-        let internal_events_before = stx.world.internal_event_buf.len();
-        let settlement_id: SettlementId = "dvp_holding_first".parse().unwrap();
-
-        let instruction = DvpIsi {
-            settlement_id: settlement_id.clone(),
-            delivery_leg: SettlementLeg::new(
-                delivery_def_id,
-                Quantity::from(5_u32),
-                ALICE_ID.clone(),
-                BOB_ID.clone(),
-            ),
-            payment_leg: SettlementLeg::new(
-                payment_def_id,
-                Quantity::from(100_u32),
-                BOB_ID.clone(),
-                ALICE_ID.clone(),
-            ),
-            plan: SettlementPlan::new(
-                SettlementExecutionOrder::DeliveryThenPayment,
-                SettlementAtomicity::AllOrNothing,
-            ),
-            metadata: Metadata::default(),
-        };
-        grant_dvp_consent(&mut stx, &ALICE_ID, &instruction);
-        let error = instruction
-            .execute(&ALICE_ID, &mut stx)
-            .expect_err("first destination holding limit must reject DvP");
-        assert_holding_limit_error(&error);
-
-        assert_eq!(
-            asset_balance_or_zero(&stx, &alice_delivery),
-            Quantity::from(10_u32)
-        );
-        assert_eq!(asset_balance_or_zero(&stx, &bob_delivery), Quantity::zero());
-        assert_eq!(
-            asset_balance_or_zero(&stx, &bob_payment),
-            Quantity::from(1_000_u32)
-        );
-        assert_eq!(
-            asset_balance_or_zero(&stx, &alice_payment),
-            Quantity::zero()
-        );
-        assert_eq!(stx.world.external_event_buf.len(), external_events_before);
-        assert_eq!(stx.world.internal_event_buf.len(), internal_events_before);
-
-        assert!(
-            stx.world.settlement_receipts.get(&settlement_id).is_none(),
-            "a rejected DvP must not create consensus receipt state"
-        );
+        assert_first_leg_holding_limit_rejection(BilateralKind::Dvp, "dvp_holding_first");
     }
 
     #[test]
@@ -3266,86 +3370,11 @@ mod tests {
 
     #[test]
     fn dvp_failure_preserves_balances() {
-        let (state, delivery_def_id, payment_def_id) = settlement_state();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut stx = block.transaction();
-
-        let alice_bond_id = AssetId::new(delivery_def_id.clone(), ALICE_ID.clone());
-        let bob_cash_id = AssetId::new(payment_def_id.clone(), BOB_ID.clone());
-        let initial_alice_bond = stx
-            .world
-            .assets
-            .get(&alice_bond_id)
-            .cloned()
-            .map(Owned::into_inner)
-            .expect("alice delivery balance");
-        let initial_bob_cash = stx
-            .world
-            .assets
-            .get(&bob_cash_id)
-            .cloned()
-            .map(Owned::into_inner)
-            .expect("bob payment balance");
-
-        let settlement_id: SettlementId = "dvp_fail".parse().unwrap();
-
-        let instruction = DvpIsi {
-            settlement_id: settlement_id.clone(),
-            delivery_leg: SettlementLeg::new(
-                delivery_def_id.clone(),
-                Quantity::from(5_u32),
-                ALICE_ID.clone(),
-                BOB_ID.clone(),
-            ),
-            payment_leg: SettlementLeg::new(
-                payment_def_id.clone(),
-                Quantity::from(2_000_u32),
-                BOB_ID.clone(),
-                ALICE_ID.clone(),
-            ),
-            plan: SettlementPlan::default(),
-            metadata: Metadata::default(),
-        };
-        grant_dvp_consent(&mut stx, &ALICE_ID, &instruction);
-
-        let err = instruction
-            .execute(&ALICE_ID, &mut stx)
-            .expect_err("insufficient payment leg must fail");
-        assert!(
-            matches!(
-                err,
-                InstructionExecutionError::InvariantViolation(ref message)
-                if message.contains("available")
-            ),
-            "unexpected error: {err:?}"
-        );
-
-        let alice_after = stx
-            .world
-            .assets
-            .get(&alice_bond_id)
-            .cloned()
-            .map_or_else(Quantity::zero, Owned::into_inner);
-        let bob_cash_after = stx
-            .world
-            .assets
-            .get(&bob_cash_id)
-            .cloned()
-            .map_or_else(Quantity::zero, Owned::into_inner);
-
-        assert_eq!(
-            alice_after, initial_alice_bond,
-            "seller bond balance changed"
-        );
-        assert_eq!(
-            bob_cash_after, initial_bob_cash,
-            "payer cash balance changed"
-        );
-
-        assert!(
-            stx.world.settlement_receipts.get(&settlement_id).is_none(),
-            "an insufficient-funds DvP must not create consensus receipt state"
+        assert_insufficient_bilateral_preserves_balances(
+            BilateralKind::Dvp,
+            "dvp_fail",
+            Quantity::from(5_u32),
+            Quantity::from(2_000_u32),
         );
     }
 
@@ -3446,336 +3475,69 @@ mod tests {
 
     #[test]
     fn pvp_failure_preserves_balances() {
-        let (state, primary_def_id, counter_def_id) = settlement_state();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut stx = block.transaction();
-
-        let alice_primary_id = AssetId::new(primary_def_id.clone(), ALICE_ID.clone());
-        let bob_counter_id = AssetId::new(counter_def_id.clone(), BOB_ID.clone());
-        let alice_primary_before = stx
-            .world
-            .assets
-            .get(&alice_primary_id)
-            .cloned()
-            .map(Owned::into_inner)
-            .expect("initiator primary balance");
-        let bob_counter_before = stx
-            .world
-            .assets
-            .get(&bob_counter_id)
-            .cloned()
-            .map(Owned::into_inner)
-            .expect("counterparty counter balance");
-
-        let settlement_id: SettlementId = "pvp_fail".parse().unwrap();
-
-        let instruction = PvpIsi {
-            settlement_id: settlement_id.clone(),
-            primary_leg: SettlementLeg::new(
-                primary_def_id.clone(),
-                Quantity::from(500_u32),
-                ALICE_ID.clone(),
-                BOB_ID.clone(),
-            ),
-            counter_leg: SettlementLeg::new(
-                counter_def_id.clone(),
-                Quantity::from(5_000_u32),
-                BOB_ID.clone(),
-                ALICE_ID.clone(),
-            ),
-            plan: SettlementPlan::default(),
-            metadata: Metadata::default(),
-        };
-        grant_pvp_consent(&mut stx, &ALICE_ID, &instruction);
-
-        let err = instruction
-            .execute(&ALICE_ID, &mut stx)
-            .expect_err("insufficient counter leg must fail");
-        assert!(
-            matches!(
-                err,
-                InstructionExecutionError::InvariantViolation(ref message)
-                if message.contains("available")
-            ),
-            "unexpected error: {err:?}"
-        );
-
-        let alice_primary_after = stx
-            .world
-            .assets
-            .get(&alice_primary_id)
-            .cloned()
-            .map_or_else(Quantity::zero, Owned::into_inner);
-        let bob_counter_after = stx
-            .world
-            .assets
-            .get(&bob_counter_id)
-            .cloned()
-            .map_or_else(Quantity::zero, Owned::into_inner);
-
-        assert_eq!(alice_primary_after, alice_primary_before);
-        assert_eq!(bob_counter_after, bob_counter_before);
-
-        assert!(
-            stx.world.settlement_receipts.get(&settlement_id).is_none(),
-            "an insufficient-funds PvP must not create consensus receipt state"
+        assert_insufficient_bilateral_preserves_balances(
+            BilateralKind::Pvp,
+            "pvp_fail",
+            Quantity::from(500_u32),
+            Quantity::from(5_000_u32),
         );
     }
 
     #[test]
     fn pvp_holding_limit_rejects_first_leg_without_mutation() {
-        let (state, primary_def_id, counter_def_id) = settlement_state();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut stx = block.transaction();
-        set_test_holding_limit(&mut stx, &BOB_ID, &primary_def_id, Quantity::zero());
-
-        let alice_primary = AssetId::new(primary_def_id.clone(), ALICE_ID.clone());
-        let bob_primary = AssetId::new(primary_def_id.clone(), BOB_ID.clone());
-        let bob_counter = AssetId::new(counter_def_id.clone(), BOB_ID.clone());
-        let alice_counter = AssetId::new(counter_def_id.clone(), ALICE_ID.clone());
-        let settlement_id: SettlementId = "pvp_holding_first".parse().unwrap();
-
-        let instruction = PvpIsi {
-            settlement_id: settlement_id.clone(),
-            primary_leg: SettlementLeg::new(
-                primary_def_id,
-                Quantity::from(5_u32),
-                ALICE_ID.clone(),
-                BOB_ID.clone(),
-            ),
-            counter_leg: SettlementLeg::new(
-                counter_def_id,
-                Quantity::from(100_u32),
-                BOB_ID.clone(),
-                ALICE_ID.clone(),
-            ),
-            plan: SettlementPlan::default(),
-            metadata: Metadata::default(),
-        };
-        grant_pvp_consent(&mut stx, &ALICE_ID, &instruction);
-        let error = instruction
-            .execute(&ALICE_ID, &mut stx)
-            .expect_err("first destination holding limit must reject PvP");
-        assert_holding_limit_error(&error);
-
-        assert_eq!(
-            asset_balance_or_zero(&stx, &alice_primary),
-            Quantity::from(10_u32)
-        );
-        assert_eq!(asset_balance_or_zero(&stx, &bob_primary), Quantity::zero());
-        assert_eq!(
-            asset_balance_or_zero(&stx, &bob_counter),
-            Quantity::from(1_000_u32)
-        );
-        assert_eq!(
-            asset_balance_or_zero(&stx, &alice_counter),
-            Quantity::zero()
-        );
-        assert!(
-            stx.world.settlement_receipts.get(&settlement_id).is_none(),
-            "a rejected PvP must not create consensus receipt state"
-        );
+        assert_first_leg_holding_limit_rejection(BilateralKind::Pvp, "pvp_holding_first");
     }
 
     #[test]
     fn pvp_commit_first_is_rejected_without_moving_assets() {
-        let (state, primary_def_id, counter_def_id) = settlement_state();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut stx = block.transaction();
-        set_test_holding_limit(&mut stx, &ALICE_ID, &counter_def_id, Quantity::zero());
-
-        let alice_primary = AssetId::new(primary_def_id.clone(), ALICE_ID.clone());
-        let bob_primary = AssetId::new(primary_def_id.clone(), BOB_ID.clone());
-        let bob_counter = AssetId::new(counter_def_id.clone(), BOB_ID.clone());
-        let alice_counter = AssetId::new(counter_def_id.clone(), ALICE_ID.clone());
-        let settlement_id: SettlementId = "pvp_holding_commit_first".parse().unwrap();
-
-        let instruction = PvpIsi {
-            settlement_id: settlement_id.clone(),
-            primary_leg: SettlementLeg::new(
-                primary_def_id,
-                Quantity::from(5_u32),
-                ALICE_ID.clone(),
-                BOB_ID.clone(),
-            ),
-            counter_leg: SettlementLeg::new(
-                counter_def_id,
-                Quantity::from(100_u32),
-                BOB_ID.clone(),
-                ALICE_ID.clone(),
-            ),
-            plan: SettlementPlan::new(
-                SettlementExecutionOrder::DeliveryThenPayment,
-                SettlementAtomicity::CommitFirstLeg,
-            ),
-            metadata: Metadata::default(),
-        };
-        grant_pvp_consent(&mut stx, &ALICE_ID, &instruction);
-        let error = instruction
-            .execute(&ALICE_ID, &mut stx)
-            .expect_err("partial-commit PvP must be rejected");
-        assert!(
-            error.to_string().contains("AllOrNothing"),
-            "unexpected error: {error}"
-        );
-
-        assert_eq!(
-            asset_balance_or_zero(&stx, &alice_primary),
-            Quantity::from(10_u32)
-        );
-        assert_eq!(asset_balance_or_zero(&stx, &bob_primary), Quantity::zero());
-        assert_eq!(
-            asset_balance_or_zero(&stx, &bob_counter),
-            Quantity::from(1_000_u32)
-        );
-        assert_eq!(
-            asset_balance_or_zero(&stx, &alice_counter),
-            Quantity::zero()
-        );
-
-        assert!(
-            stx.world.settlement_receipts.get(&settlement_id).is_none(),
-            "a rejected PvP must not create consensus receipt state"
+        assert_commit_first_rejected_without_moving_assets(
+            BilateralKind::Pvp,
+            "pvp_holding_commit_first",
         );
     }
 
     #[test]
     fn admission_validate_dvp_rejects_insufficient_funds() {
-        let (state, delivery_def_id, payment_def_id) = settlement_state();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut stx = block.transaction();
-
-        let instruction = DvpIsi {
-            settlement_id: "dvp_insufficient".parse().unwrap(),
-            delivery_leg: SettlementLeg::new(
-                delivery_def_id,
-                Quantity::from(5_u32),
-                ALICE_ID.clone(),
-                BOB_ID.clone(),
-            ),
-            payment_leg: SettlementLeg::new(
-                payment_def_id,
-                Quantity::from(2_000_u32),
-                BOB_ID.clone(),
-                ALICE_ID.clone(),
-            ),
-            plan: SettlementPlan::default(),
-            metadata: Metadata::default(),
-        };
-        grant_dvp_consent(&mut stx, &ALICE_ID, &instruction);
-
-        let err = super::admission_validate_dvp(&ALICE_ID, &mut stx, &instruction)
-            .expect_err("admission guard should reject insufficient payment leg");
-        assert!(
-            matches!(
-                err,
-                InstructionExecutionError::InvariantViolation(ref message)
-                    if message.contains("available")
-            ),
-            "unexpected error: {err:?}"
+        assert_bilateral_admission(
+            BilateralKind::Dvp,
+            "dvp_insufficient",
+            Quantity::from(5_u32),
+            Quantity::from(2_000_u32),
+            false,
         );
     }
 
     #[test]
     fn admission_validate_dvp_allows_funded_trade() {
-        let (state, delivery_def_id, payment_def_id) = settlement_state();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut stx = block.transaction();
-
-        let instruction = DvpIsi {
-            settlement_id: "dvp_ok".parse().unwrap(),
-            delivery_leg: SettlementLeg::new(
-                delivery_def_id,
-                Quantity::from(5_u32),
-                ALICE_ID.clone(),
-                BOB_ID.clone(),
-            ),
-            payment_leg: SettlementLeg::new(
-                payment_def_id,
-                Quantity::from(500_u32),
-                BOB_ID.clone(),
-                ALICE_ID.clone(),
-            ),
-            plan: SettlementPlan::default(),
-            metadata: Metadata::default(),
-        };
-        grant_dvp_consent(&mut stx, &ALICE_ID, &instruction);
-
-        super::admission_validate_dvp(&ALICE_ID, &mut stx, &instruction)
-            .expect("admission guard should allow funded trades");
+        assert_bilateral_admission(
+            BilateralKind::Dvp,
+            "dvp_ok",
+            Quantity::from(5_u32),
+            Quantity::from(500_u32),
+            true,
+        );
     }
 
     #[test]
     fn admission_validate_pvp_rejects_insufficient_funds() {
-        let (state, primary_def_id, counter_def_id) = settlement_state();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut stx = block.transaction();
-
-        let instruction = PvpIsi {
-            settlement_id: "pvp_insufficient".parse().unwrap(),
-            primary_leg: SettlementLeg::new(
-                primary_def_id,
-                Quantity::from(500_u32),
-                ALICE_ID.clone(),
-                BOB_ID.clone(),
-            ),
-            counter_leg: SettlementLeg::new(
-                counter_def_id,
-                Quantity::from(5_000_u32),
-                BOB_ID.clone(),
-                ALICE_ID.clone(),
-            ),
-            plan: SettlementPlan::default(),
-            metadata: Metadata::default(),
-        };
-        grant_pvp_consent(&mut stx, &ALICE_ID, &instruction);
-
-        let err = super::admission_validate_pvp(&ALICE_ID, &mut stx, &instruction)
-            .expect_err("admission guard should reject insufficient counter leg");
-        assert!(
-            matches!(
-                err,
-                InstructionExecutionError::InvariantViolation(ref message)
-                    if message.contains("available")
-            ),
-            "unexpected error: {err:?}"
+        assert_bilateral_admission(
+            BilateralKind::Pvp,
+            "pvp_insufficient",
+            Quantity::from(500_u32),
+            Quantity::from(5_000_u32),
+            false,
         );
     }
 
     #[test]
     fn admission_validate_pvp_allows_funded_fx() {
-        let (state, primary_def_id, counter_def_id) = settlement_state();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut stx = block.transaction();
-
-        let instruction = PvpIsi {
-            settlement_id: "pvp_ok".parse().unwrap(),
-            primary_leg: SettlementLeg::new(
-                primary_def_id,
-                Quantity::from(5_u32),
-                ALICE_ID.clone(),
-                BOB_ID.clone(),
-            ),
-            counter_leg: SettlementLeg::new(
-                counter_def_id,
-                Quantity::from(500_u32),
-                BOB_ID.clone(),
-                ALICE_ID.clone(),
-            ),
-            plan: SettlementPlan::default(),
-            metadata: Metadata::default(),
-        };
-        grant_pvp_consent(&mut stx, &ALICE_ID, &instruction);
-
-        super::admission_validate_pvp(&ALICE_ID, &mut stx, &instruction)
-            .expect("admission guard should allow funded FX settlements");
+        assert_bilateral_admission(
+            BilateralKind::Pvp,
+            "pvp_ok",
+            Quantity::from(5_u32),
+            Quantity::from(500_u32),
+            true,
+        );
     }
 
     #[test]

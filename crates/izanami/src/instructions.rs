@@ -1263,6 +1263,22 @@ impl ChaosState {
         ))
     }
 
+    fn treasury_plan(
+        &self,
+        state_updates: Vec<PlanUpdate>,
+        label: &'static str,
+        instructions: Vec<InstructionBox>,
+        expect_success: bool,
+    ) -> TransactionPlan {
+        TransactionPlan {
+            state_updates,
+            label,
+            instructions,
+            signer: self.treasury.clone(),
+            expect_success,
+        }
+    }
+
     fn plan_duplicate_domain(&mut self) -> TransactionPlan {
         let target = self
             .created_domains
@@ -1270,13 +1286,12 @@ impl ChaosState {
             .next()
             .cloned()
             .unwrap_or_else(|| self.base_domain.clone());
-        TransactionPlan {
-            state_updates: Vec::new(),
-            label: "duplicate_domain",
-            instructions: vec![InstructionBox::from(Register::domain(Domain::new(target)))],
-            signer: self.treasury.clone(),
-            expect_success: false,
-        }
+        self.treasury_plan(
+            Vec::new(),
+            "duplicate_domain",
+            vec![InstructionBox::from(Register::domain(Domain::new(target)))],
+            false,
+        )
     }
 
     fn plan_register_account(&mut self) -> Result<TransactionPlan> {
@@ -1293,26 +1308,24 @@ impl ChaosState {
             account_id.clone(),
         )))];
         instructions.extend(self.maybe_prefund_nexus_fee_asset(&record.id));
-        Ok(TransactionPlan {
-            state_updates: vec![PlanUpdate::TrackAccount(record)],
-            label: "register_account",
+        Ok(self.treasury_plan(
+            vec![PlanUpdate::TrackAccount(record)],
+            "register_account",
             instructions,
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+            true,
+        ))
     }
 
     fn plan_duplicate_account(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
         let candidate = self.random_user(rng)?.clone();
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "duplicate_account",
-            instructions: vec![InstructionBox::from(Register::account(Account::new(
+        Ok(self.treasury_plan(
+            Vec::new(),
+            "duplicate_account",
+            vec![InstructionBox::from(Register::account(Account::new(
                 candidate.id.clone(),
             )))],
-            signer: self.treasury.clone(),
-            expect_success: false,
-        })
+            false,
+        ))
     }
 
     fn plan_register_uaid_account(&mut self) -> Result<TransactionPlan> {
@@ -1320,26 +1333,24 @@ impl ChaosState {
         let account = account_from_record(&record, &self.base_domain);
         let mut instructions = vec![InstructionBox::from(Register::account(account))];
         instructions.extend(self.maybe_prefund_nexus_fee_asset(&record.id));
-        Ok(TransactionPlan {
-            state_updates: vec![PlanUpdate::TrackAccount(record)],
-            label: "register_uaid_account",
+        Ok(self.treasury_plan(
+            vec![PlanUpdate::TrackAccount(record)],
+            "register_uaid_account",
             instructions,
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+            true,
+        ))
     }
 
     fn plan_mint_asset(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
         let beneficiary = self.random_user(rng)?.clone();
         let amount: Quantity = rng.random_range(1_u32..=100_u32).into();
         let asset_id = AssetId::new(self.asset_quantity.clone(), beneficiary.id.clone());
-        Ok(TransactionPlan {
-            state_updates: vec![PlanUpdate::TrackAssetInstance(asset_id.clone())],
-            label: "mint_asset",
-            instructions: vec![InstructionBox::from(Mint::asset_quantity(amount, asset_id))],
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+        Ok(self.treasury_plan(
+            vec![PlanUpdate::TrackAssetInstance(asset_id.clone())],
+            "mint_asset",
+            vec![InstructionBox::from(Mint::asset_quantity(amount, asset_id))],
+            true,
+        ))
     }
 
     fn plan_transfer_asset(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -1386,13 +1397,7 @@ impl ChaosState {
             InstructionBox::from(Mint::asset_quantity(amount.clone(), treasury_asset.clone())),
             InstructionBox::from(Burn::asset_quantity(amount, treasury_asset)),
         ];
-        TransactionPlan {
-            state_updates: Vec::new(),
-            label: "burn_asset",
-            instructions,
-            signer: self.treasury.clone(),
-            expect_success: true,
-        }
+        self.treasury_plan(Vec::new(), "burn_asset", instructions, true)
     }
 
     fn plan_set_key(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -1460,15 +1465,14 @@ impl ChaosState {
         self.asset_definitions.insert(definition_id.clone());
         self.asset_definitions_unclaimed
             .insert(definition_id.clone());
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "register_asset_definition",
-            instructions: vec![InstructionBox::from(Register::asset_definition(
+        Ok(self.treasury_plan(
+            Vec::new(),
+            "register_asset_definition",
+            vec![InstructionBox::from(Register::asset_definition(
                 asset_definition,
             ))],
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+            true,
+        ))
     }
 
     fn plan_unregister_asset_definition(&mut self, _rng: &mut StdRng) -> TransactionPlan {
@@ -1476,28 +1480,26 @@ impl ChaosState {
             self.asset_definitions_unclaimed.remove(&candidate);
             self.asset_definitions.remove(&candidate);
             self.asset_definition_metadata.remove(&candidate);
-            return TransactionPlan {
-                state_updates: Vec::new(),
-                label: "unregister_asset_definition",
-                instructions: vec![InstructionBox::from(Unregister::asset_definition(
+            return self.treasury_plan(
+                Vec::new(),
+                "unregister_asset_definition",
+                vec![InstructionBox::from(Unregister::asset_definition(
                     candidate,
                 ))],
-                signer: self.treasury.clone(),
-                expect_success: true,
-            };
+                true,
+            );
         }
         let fallback_name: Name = format!("ghost_asset_{}", self.bump_invalid())
             .parse()
             .expect("ghost asset definition name should parse");
         let fallback: AssetDefinitionId =
             AssetDefinitionId::new(self.base_domain.clone(), fallback_name);
-        TransactionPlan {
-            state_updates: Vec::new(),
-            label: "unregister_asset_definition",
-            instructions: vec![InstructionBox::from(Unregister::asset_definition(fallback))],
-            signer: self.treasury.clone(),
-            expect_success: false,
-        }
+        self.treasury_plan(
+            Vec::new(),
+            "unregister_asset_definition",
+            vec![InstructionBox::from(Unregister::asset_definition(fallback))],
+            false,
+        )
     }
 
     fn plan_set_domain_key(&mut self) -> Result<TransactionPlan> {
@@ -1509,17 +1511,16 @@ impl ChaosState {
             .entry(domain.clone())
             .or_default()
             .insert(key.clone());
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "set_domain_kv",
-            instructions: vec![InstructionBox::from(SetKeyValue::domain(
+        Ok(self.treasury_plan(
+            Vec::new(),
+            "set_domain_kv",
+            vec![InstructionBox::from(SetKeyValue::domain(
                 domain,
                 key,
                 json_pair("domain", "chaos"),
             ))],
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+            true,
+        ))
     }
 
     fn plan_remove_domain_key(&mut self) -> Result<TransactionPlan> {
@@ -1543,13 +1544,7 @@ impl ChaosState {
             )),
             InstructionBox::from(RemoveKeyValue::domain(domain, key)),
         ];
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "remove_domain_kv",
-            instructions,
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+        Ok(self.treasury_plan(Vec::new(), "remove_domain_kv", instructions, true))
     }
 
     fn plan_set_asset_definition_key(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -1561,17 +1556,16 @@ impl ChaosState {
             .entry(definition.clone())
             .or_default()
             .insert(key.clone());
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "set_asset_definition_kv",
-            instructions: vec![InstructionBox::from(SetKeyValue::asset_definition(
+        Ok(self.treasury_plan(
+            Vec::new(),
+            "set_asset_definition_kv",
+            vec![InstructionBox::from(SetKeyValue::asset_definition(
                 definition,
                 key,
                 json_pair("definition", "chaos"),
             ))],
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+            true,
+        ))
     }
 
     fn plan_remove_asset_definition_key(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -1595,13 +1589,7 @@ impl ChaosState {
             )),
             InstructionBox::from(RemoveKeyValue::asset_definition(definition, key)),
         ];
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "remove_asset_definition_kv",
-            instructions,
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+        Ok(self.treasury_plan(Vec::new(), "remove_asset_definition_kv", instructions, true))
     }
 
     fn plan_set_asset_metadata(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -1616,10 +1604,10 @@ impl ChaosState {
             .or_default()
             .insert(key.clone());
         let amount: Quantity = 1_u32.into();
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "set_asset_kv",
-            instructions: vec![
+        Ok(self.treasury_plan(
+            Vec::new(),
+            "set_asset_kv",
+            vec![
                 InstructionBox::from(Mint::asset_quantity(amount, asset.clone())),
                 InstructionBox::from(SetAssetKeyValue::new(
                     asset,
@@ -1627,9 +1615,8 @@ impl ChaosState {
                     json_pair("asset", "chaos"),
                 )),
             ],
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+            true,
+        ))
     }
 
     fn plan_remove_asset_metadata(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -1657,13 +1644,7 @@ impl ChaosState {
             )),
             InstructionBox::from(RemoveAssetKeyValue::new(asset, key)),
         ];
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "remove_asset_kv",
-            instructions,
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+        Ok(self.treasury_plan(Vec::new(), "remove_asset_kv", instructions, true))
     }
 
     fn plan_register_nft(&mut self, _rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -1675,13 +1656,12 @@ impl ChaosState {
         let nft = Nft::new(nft_id.clone(), Metadata::default());
         self.nft_holdings
             .insert(nft_id.clone(), self.treasury.id.clone());
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "register_nft",
-            instructions: vec![InstructionBox::from(Register::nft(nft))],
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+        Ok(self.treasury_plan(
+            Vec::new(),
+            "register_nft",
+            vec![InstructionBox::from(Register::nft(nft))],
+            true,
+        ))
     }
 
     fn plan_transfer_nft(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -1701,33 +1681,31 @@ impl ChaosState {
             )),
         ];
         self.nft_holdings.insert(nft_id, receiver.id.clone());
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "transfer_nft",
-            instructions,
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+        Ok(self.treasury_plan(Vec::new(), "transfer_nft", instructions, true))
     }
 
-    fn plan_set_trigger_key(&mut self, _rng: &mut StdRng) -> Result<TransactionPlan> {
-        let mut instructions = Vec::new();
+    fn metadata_trigger_registration(&mut self) -> Result<(TriggerId, Vec<InstructionBox>)> {
         let trigger_id: TriggerId = format!("metadata_trigger_{}", self.bump_trigger())
             .parse()
             .map_err(|_| eyre!("failed to parse metadata trigger id"))?;
-        let log_instruction = Log::new(Level::INFO, "trigger metadata bootstrap".to_string());
         let action = Action::new(
-            vec![InstructionBox::from(log_instruction)],
+            vec![InstructionBox::from(Log::new(
+                Level::INFO,
+                "trigger metadata bootstrap".to_string(),
+            ))],
             Repeats::Indefinitely,
             self.treasury.id.clone(),
             EventFilterBox::ExecuteTrigger(
                 ExecuteTriggerEventFilter::new().for_trigger(trigger_id.clone()),
             ),
         );
-        instructions.push(InstructionBox::from(Register::trigger(Trigger::new(
-            trigger_id.clone(),
-            action,
-        ))));
+        let registration =
+            InstructionBox::from(Register::trigger(Trigger::new(trigger_id.clone(), action)));
+        Ok((trigger_id, vec![registration]))
+    }
+
+    fn plan_set_trigger_key(&mut self, _rng: &mut StdRng) -> Result<TransactionPlan> {
+        let (trigger_id, mut instructions) = self.metadata_trigger_registration()?;
 
         let key: Name = format!("trigger_flag_{}", self.bump_metadata())
             .parse()
@@ -1744,33 +1722,11 @@ impl ChaosState {
                 key,
             },
         ];
-        Ok(TransactionPlan {
-            state_updates,
-            label: "set_trigger_kv",
-            instructions,
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+        Ok(self.treasury_plan(state_updates, "set_trigger_kv", instructions, true))
     }
 
     fn plan_remove_trigger_key(&mut self, _rng: &mut StdRng) -> Result<TransactionPlan> {
-        let mut instructions = Vec::new();
-        let trigger_id: TriggerId = format!("metadata_trigger_{}", self.bump_trigger())
-            .parse()
-            .map_err(|_| eyre!("failed to parse metadata trigger id"))?;
-        let log_instruction = Log::new(Level::INFO, "trigger metadata bootstrap".to_string());
-        let action = Action::new(
-            vec![InstructionBox::from(log_instruction)],
-            Repeats::Indefinitely,
-            self.treasury.id.clone(),
-            EventFilterBox::ExecuteTrigger(
-                ExecuteTriggerEventFilter::new().for_trigger(trigger_id.clone()),
-            ),
-        );
-        instructions.push(InstructionBox::from(Register::trigger(Trigger::new(
-            trigger_id.clone(),
-            action,
-        ))));
+        let (trigger_id, mut instructions) = self.metadata_trigger_registration()?;
 
         let key: Name = format!("trigger_flag_{}", self.bump_metadata())
             .parse()
@@ -1788,13 +1744,7 @@ impl ChaosState {
             PlanUpdate::RegisterTrigger(trigger_id.clone()),
             PlanUpdate::ClearTriggerMetadata(trigger_id.clone()),
         ];
-        Ok(TransactionPlan {
-            state_updates,
-            label: "remove_trigger_kv",
-            instructions,
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+        Ok(self.treasury_plan(state_updates, "remove_trigger_kv", instructions, true))
     }
 
     fn plan_mint_trigger_repetitions(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -1821,13 +1771,7 @@ impl ChaosState {
                 action,
             ))));
             let updates = vec![PlanUpdate::TrackRepeatableTrigger(trigger_id.clone())];
-            return Ok(TransactionPlan {
-                state_updates: updates,
-                label: "mint_trigger_repetitions",
-                instructions,
-                signer: self.treasury.clone(),
-                expect_success: true,
-            });
+            return Ok(self.treasury_plan(updates, "mint_trigger_repetitions", instructions, true));
         };
         let amount = rng.random_range(1_u32..=3_u32);
         instructions.push(InstructionBox::from(Mint::trigger_repetitions(
@@ -1835,13 +1779,12 @@ impl ChaosState {
             trigger_id.clone(),
         )));
         let state_updates = vec![PlanUpdate::MintTriggerRepetitions { trigger_id, amount }];
-        Ok(TransactionPlan {
+        Ok(self.treasury_plan(
             state_updates,
-            label: "mint_trigger_repetitions",
+            "mint_trigger_repetitions",
             instructions,
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+            true,
+        ))
     }
 
     fn plan_burn_trigger_repetitions(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -1875,13 +1818,12 @@ impl ChaosState {
                 amount: burn_amount,
             },
         ];
-        Ok(TransactionPlan {
+        Ok(self.treasury_plan(
             state_updates,
-            label: "burn_trigger_repetitions",
+            "burn_trigger_repetitions",
             instructions,
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+            true,
+        ))
     }
 
     fn plan_register_role(&mut self) -> Result<TransactionPlan> {
@@ -1897,13 +1839,12 @@ impl ChaosState {
             .entry(role_id.clone())
             .or_default()
             .insert(self.treasury.id.clone());
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "register_role",
-            instructions: vec![InstructionBox::from(Register::role(role))],
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+        Ok(self.treasury_plan(
+            Vec::new(),
+            "register_role",
+            vec![InstructionBox::from(Register::role(role))],
+            true,
+        ))
     }
 
     fn plan_grant_role(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -1932,13 +1873,12 @@ impl ChaosState {
                 .entry(role.clone())
                 .or_default()
                 .insert(account_id.clone());
-            return Ok(TransactionPlan {
-                state_updates: Vec::new(),
-                label: "grant_role",
-                instructions: vec![InstructionBox::from(Grant::account_role(role, account_id))],
-                signer: self.treasury.clone(),
-                expect_success: true,
-            });
+            return Ok(self.treasury_plan(
+                Vec::new(),
+                "grant_role",
+                vec![InstructionBox::from(Grant::account_role(role, account_id))],
+                true,
+            ));
         }
 
         let assigned_vec: Vec<AccountId> = assigned_accounts.into_iter().collect();
@@ -1947,16 +1887,15 @@ impl ChaosState {
         } else {
             self.random_user(rng)?.id.clone()
         };
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "grant_role",
-            instructions: vec![InstructionBox::from(Grant::account_role(
+        Ok(self.treasury_plan(
+            Vec::new(),
+            "grant_role",
+            vec![InstructionBox::from(Grant::account_role(
                 role,
                 fallback_account,
             ))],
-            signer: self.treasury.clone(),
-            expect_success: false,
-        })
+            false,
+        ))
     }
 
     fn plan_revoke_role(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -1989,13 +1928,12 @@ impl ChaosState {
             if remove_role_entry {
                 self.role_memberships.remove(&role);
             }
-            return Ok(TransactionPlan {
-                state_updates: Vec::new(),
-                label: "revoke_role",
-                instructions: vec![InstructionBox::from(Revoke::account_role(role, account_id))],
-                signer: self.treasury.clone(),
-                expect_success: true,
-            });
+            return Ok(self.treasury_plan(
+                Vec::new(),
+                "revoke_role",
+                vec![InstructionBox::from(Revoke::account_role(role, account_id))],
+                true,
+            ));
         }
 
         let account = self.random_user_except(rng, &self.treasury.id)?;
@@ -2010,13 +1948,7 @@ impl ChaosState {
         if remove_role_entry {
             self.role_memberships.remove(&role);
         }
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "revoke_role",
-            instructions,
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+        Ok(self.treasury_plan(Vec::new(), "revoke_role", instructions, true))
     }
 
     fn plan_time_trigger(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -2037,15 +1969,14 @@ impl ChaosState {
             self.treasury.id.clone(),
             TimeEventFilter::new(ExecutionTime::Schedule(schedule)),
         );
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "register_time_trigger",
-            instructions: vec![InstructionBox::from(Register::trigger(Trigger::new(
+        Ok(self.treasury_plan(
+            Vec::new(),
+            "register_time_trigger",
+            vec![InstructionBox::from(Register::trigger(Trigger::new(
                 trigger_id, action,
             )))],
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+            true,
+        ))
     }
 
     fn plan_data_trigger(&mut self, _rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -2065,15 +1996,14 @@ impl ChaosState {
             DataEventFilter::Account(filter),
         );
         let state_updates = vec![PlanUpdate::RegisterTrigger(trigger_id.clone())];
-        Ok(TransactionPlan {
+        Ok(self.treasury_plan(
             state_updates,
-            label: "register_data_trigger",
-            instructions: vec![InstructionBox::from(Register::trigger(Trigger::new(
+            "register_data_trigger",
+            vec![InstructionBox::from(Register::trigger(Trigger::new(
                 trigger_id, action,
             )))],
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+            true,
+        ))
     }
 
     fn plan_pipeline_trigger(&mut self, _rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -2090,15 +2020,14 @@ impl ChaosState {
             )),
         );
         let state_updates = vec![PlanUpdate::RegisterTrigger(trigger_id.clone())];
-        Ok(TransactionPlan {
+        Ok(self.treasury_plan(
             state_updates,
-            label: "register_pipeline_trigger",
-            instructions: vec![InstructionBox::from(Register::trigger(Trigger::new(
+            "register_pipeline_trigger",
+            vec![InstructionBox::from(Register::trigger(Trigger::new(
                 trigger_id, action,
             )))],
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+            true,
+        ))
     }
 
     fn plan_execute_trigger(&mut self, _rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -2119,29 +2048,27 @@ impl ChaosState {
             PlanUpdate::RegisterTrigger(trigger_id.clone()),
             PlanUpdate::RegisterCallTrigger(trigger_id.clone()),
         ];
-        Ok(TransactionPlan {
+        Ok(self.treasury_plan(
             state_updates,
-            label: "execute_trigger",
-            instructions: vec![
+            "execute_trigger",
+            vec![
                 InstructionBox::from(Register::trigger(trigger)),
                 InstructionBox::from(ExecuteTrigger::new(trigger_id)),
             ],
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+            true,
+        ))
     }
 
     fn plan_execute_missing_trigger(&mut self) -> Result<TransactionPlan> {
         let trigger_id: TriggerId = format!("ghost_trigger_{}", self.bump_invalid())
             .parse()
             .map_err(|_| eyre!("failed to parse ghost trigger id"))?;
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "execute_missing_trigger",
-            instructions: vec![InstructionBox::from(ExecuteTrigger::new(trigger_id))],
-            signer: self.treasury.clone(),
-            expect_success: false,
-        })
+        Ok(self.treasury_plan(
+            Vec::new(),
+            "execute_missing_trigger",
+            vec![InstructionBox::from(ExecuteTrigger::new(trigger_id))],
+            false,
+        ))
     }
 
     fn plan_deploy_ivm(&mut self, _rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -2155,15 +2082,14 @@ impl ChaosState {
             self.treasury.id.clone(),
             TimeEventFilter::new(ExecutionTime::PreCommit),
         );
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "deploy_ivm_contract",
-            instructions: vec![InstructionBox::from(Register::trigger(Trigger::new(
+        Ok(self.treasury_plan(
+            Vec::new(),
+            "deploy_ivm_contract",
+            vec![InstructionBox::from(Register::trigger(Trigger::new(
                 trigger_id, action,
             )))],
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+            true,
+        ))
     }
 
     fn plan_deploy_kotodama(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -2187,15 +2113,14 @@ impl ChaosState {
             DataEventFilter::Any,
         );
         let state_updates = vec![PlanUpdate::RegisterTrigger(trigger_id.clone())];
-        Ok(TransactionPlan {
+        Ok(self.treasury_plan(
             state_updates,
-            label: "deploy_kotodama_contract",
-            instructions: vec![InstructionBox::from(Register::trigger(Trigger::new(
+            "deploy_kotodama_contract",
+            vec![InstructionBox::from(Register::trigger(Trigger::new(
                 trigger_id, action,
             )))],
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+            true,
+        ))
     }
 
     fn plan_publish_space_manifest(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -2249,13 +2174,12 @@ impl ChaosState {
             .or_default()
             .insert(dataspace);
 
-        Ok(TransactionPlan {
+        Ok(self.treasury_plan(
             state_updates,
-            label: "publish_space_directory_manifest",
+            "publish_space_directory_manifest",
             instructions,
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+            true,
+        ))
     }
 
     fn plan_revoke_space_manifest(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -2380,13 +2304,12 @@ impl ChaosState {
             );
         }
 
-        Ok(TransactionPlan {
+        Ok(self.treasury_plan(
             state_updates,
-            label: "register_public_lane_validator",
+            "register_public_lane_validator",
             instructions,
-            signer: self.treasury.clone(),
             expect_success,
-        })
+        ))
     }
 
     fn plan_bond_public_stake(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -2438,13 +2361,12 @@ impl ChaosState {
             self.add_public_lane_stake_share(lane, &validator.id, &staker.id, amount_value);
         }
 
-        Ok(TransactionPlan {
+        Ok(self.treasury_plan(
             state_updates,
-            label: "bond_public_lane_stake",
+            "bond_public_lane_stake",
             instructions,
-            signer: self.treasury.clone(),
             expect_success,
-        })
+        ))
     }
 
     fn plan_schedule_public_unbond(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -2524,18 +2446,17 @@ impl ChaosState {
             self.pending_unbonds
                 .retain(|entry| entry.request_id != pending.request_id);
         }
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "finalize_public_lane_unbond",
-            instructions: vec![InstructionBox::from(FinalizePublicLaneUnbond {
+        Ok(self.treasury_plan(
+            Vec::new(),
+            "finalize_public_lane_unbond",
+            vec![InstructionBox::from(FinalizePublicLaneUnbond {
                 lane_id: pending.lane,
                 validator: pending.validator.clone(),
                 staker: pending.staker.clone(),
                 request_id: pending.request_id,
             })],
-            signer: self.treasury.clone(),
             expect_success,
-        })
+        ))
     }
 
     fn plan_slash_public_validator(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -2560,10 +2481,10 @@ impl ChaosState {
 
         let amount: Quantity = rng.random_range(1_u32..=20_u32).into();
         let slash_id = Hash::new(format!("izanami-slash-{}", self.bump_staking()).as_bytes());
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "slash_public_lane_validator",
-            instructions: vec![InstructionBox::from(SlashPublicLaneValidator {
+        Ok(self.treasury_plan(
+            Vec::new(),
+            "slash_public_lane_validator",
+            vec![InstructionBox::from(SlashPublicLaneValidator {
                 lane_id: lane,
                 validator: validator.id.clone(),
                 slash_id,
@@ -2571,9 +2492,8 @@ impl ChaosState {
                 reason_code: "chaos_injected".to_string(),
                 metadata: Metadata::default(),
             })],
-            signer: self.treasury.clone(),
-            expect_success: self.nexus_staking_expect_success(),
-        })
+            self.nexus_staking_expect_success(),
+        ))
     }
 
     fn plan_record_public_rewards(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -2581,10 +2501,10 @@ impl ChaosState {
             let epoch = self.bump_staking();
             let (reward_asset_def, reward_sink) = self.fee_asset_and_sink();
             let reward_asset = AssetId::new(reward_asset_def, reward_sink);
-            return Ok(TransactionPlan {
-                state_updates: Vec::new(),
-                label: "record_public_lane_rewards",
-                instructions: vec![InstructionBox::from(RecordPublicLaneRewards {
+            return Ok(self.treasury_plan(
+                Vec::new(),
+                "record_public_lane_rewards",
+                vec![InstructionBox::from(RecordPublicLaneRewards {
                     lane_id: LaneId::SINGLE,
                     epoch,
                     reward_asset,
@@ -2592,9 +2512,8 @@ impl ChaosState {
                     shares: Vec::new(),
                     metadata: Metadata::default(),
                 })],
-                signer: self.treasury.clone(),
-                expect_success: false,
-            });
+                false,
+            ));
         };
         let (reward_asset_def, reward_sink) = self.fee_asset_and_sink();
         let reward_asset = AssetId::new(reward_asset_def, reward_sink);
@@ -2610,10 +2529,10 @@ impl ChaosState {
         };
         let epoch = self.bump_staking();
         let mint = InstructionBox::from(Mint::asset_quantity(reward.clone(), reward_asset.clone()));
-        Ok(TransactionPlan {
+        Ok(self.treasury_plan(
             state_updates,
-            label: "record_public_lane_rewards",
-            instructions: vec![
+            "record_public_lane_rewards",
+            vec![
                 mint,
                 InstructionBox::from(RecordPublicLaneRewards {
                     lane_id: lane,
@@ -2624,9 +2543,8 @@ impl ChaosState {
                     metadata: Metadata::default(),
                 }),
             ],
-            signer: self.treasury.clone(),
             expect_success,
-        })
+        ))
     }
 
     fn plan_dvp_settlement(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -2669,16 +2587,15 @@ impl ChaosState {
             SettlementPlan::default(),
         ));
 
-        Ok(TransactionPlan {
-            state_updates: vec![
+        Ok(self.treasury_plan(
+            vec![
                 PlanUpdate::TrackAssetInstance(delivery_asset.clone()),
                 PlanUpdate::TrackAssetInstance(payment_asset.clone()),
             ],
-            label: "dvp_settlement",
-            instructions: vec![delivery_mint, payment_mint, InstructionBox::from(dvp)],
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+            "dvp_settlement",
+            vec![delivery_mint, payment_mint, InstructionBox::from(dvp)],
+            true,
+        ))
     }
 
     fn plan_seed_replication(&mut self) -> Result<TransactionPlan> {
@@ -2728,13 +2645,7 @@ impl ChaosState {
             )),
         ];
         self.sorafs_replication_ready = true;
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "seed_replication_manifest",
-            instructions,
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+        Ok(self.treasury_plan(Vec::new(), "seed_replication_manifest", instructions, true))
     }
 
     fn plan_issue_replication_order(&mut self, rng: &mut StdRng) -> Result<TransactionPlan> {
@@ -2785,18 +2696,17 @@ impl ChaosState {
         let payload = order.encode();
         let order_id = ReplicationOrderId::new(order_id_bytes);
         self.pending_replication_orders.push(order_id);
-        Ok(TransactionPlan {
-            state_updates: Vec::new(),
-            label: "issue_replication_order",
-            instructions: vec![InstructionBox::from(IssueReplicationOrder {
+        Ok(self.treasury_plan(
+            Vec::new(),
+            "issue_replication_order",
+            vec![InstructionBox::from(IssueReplicationOrder {
                 order_id,
                 order_payload: payload,
                 issued_epoch,
                 deadline_epoch,
             })],
-            signer: self.treasury.clone(),
-            expect_success: true,
-        })
+            true,
+        ))
     }
 
     fn random_user(&self, rng: &mut StdRng) -> Result<&AccountRecord> {
@@ -3106,6 +3016,32 @@ mod tests {
                     })
             })
             .collect()
+    }
+
+    fn asset_transfer_accounts(plan: &TransactionPlan) -> (&AccountId, &AccountId) {
+        let transfer = plan.instructions[0]
+            .as_any()
+            .downcast_ref::<TransferBox>()
+            .expect("transfer instruction");
+        let TransferBox::Asset(transfer) = transfer else {
+            panic!("stable transfer should move a numeric asset");
+        };
+        (transfer.source.account(), &transfer.destination)
+    }
+
+    fn registered_trigger(plan: &TransactionPlan) -> &Trigger {
+        plan.instructions
+            .iter()
+            .find_map(|instruction| {
+                instruction
+                    .as_any()
+                    .downcast_ref::<RegisterBox>()
+                    .and_then(|register| match register {
+                        RegisterBox::Trigger(registration) => Some(&registration.object),
+                        _ => None,
+                    })
+            })
+            .expect("trigger registration")
     }
 
     #[test]
@@ -3452,39 +3388,31 @@ mod tests {
     }
 
     #[test]
-    fn stable_recipes_skip_contract_deploys_by_default() {
-        let PreparedChaos { recipes, .. } =
-            prepare_state(2, None, None, WorkloadProfile::Stable, false).expect("state prepared");
-        assert!(
-            !recipes
-                .iter()
-                .any(|kind| matches!(kind, RecipeKind::DeployIvmContract)),
-            "stable recipes should skip IVM contract deployment by default"
-        );
-        assert!(
-            !recipes
-                .iter()
-                .any(|kind| matches!(kind, RecipeKind::DeployKotodamaContract)),
-            "stable recipes should skip Kotodama contract deployment by default"
-        );
-    }
-
-    #[test]
-    fn stable_recipes_allow_contract_deploys_when_enabled() {
-        let PreparedChaos { recipes, .. } =
-            prepare_state(2, None, None, WorkloadProfile::Stable, true).expect("state prepared");
-        assert!(
-            recipes
-                .iter()
-                .any(|kind| matches!(kind, RecipeKind::DeployIvmContract)),
-            "stable recipes should include IVM contract deployment when enabled"
-        );
-        assert!(
-            recipes
-                .iter()
-                .any(|kind| matches!(kind, RecipeKind::DeployKotodamaContract)),
-            "stable recipes should include Kotodama contract deployment when enabled"
-        );
+    fn stable_recipe_contract_deploys_follow_the_explicit_setting() {
+        for (allow_contracts, expected) in [(false, false), (true, true)] {
+            let PreparedChaos { recipes, .. } =
+                prepare_state(2, None, None, WorkloadProfile::Stable, allow_contracts)
+                    .expect("state prepared");
+            for (recipe, present) in [
+                (
+                    "IVM",
+                    recipes
+                        .iter()
+                        .any(|kind| matches!(kind, RecipeKind::DeployIvmContract)),
+                ),
+                (
+                    "Kotodama",
+                    recipes
+                        .iter()
+                        .any(|kind| matches!(kind, RecipeKind::DeployKotodamaContract)),
+                ),
+            ] {
+                assert_eq!(
+                    present, expected,
+                    "stable {recipe} contract recipes must follow allow_contract_deploy_in_stable={allow_contracts}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3674,19 +3602,7 @@ mod tests {
             .expect("staking setup")
             .stake_asset
             .clone();
-        let mint_asset = plan
-            .instructions
-            .iter()
-            .find_map(|instruction| {
-                instruction
-                    .as_any()
-                    .downcast_ref::<MintBox>()
-                    .and_then(|mint| match mint {
-                        MintBox::Asset(asset) => Some(asset.destination.definition().clone()),
-                        _ => None,
-                    })
-            })
-            .expect("mint instruction");
+        let mint_asset = minted_asset_destination(&plan).definition().clone();
         assert_eq!(mint_asset, stake_asset);
         assert!(
             !state.public_lane_stakes.is_empty(),
@@ -3722,19 +3638,7 @@ mod tests {
             .expect("staking setup")
             .stake_asset
             .clone();
-        let mint_asset = plan
-            .instructions
-            .iter()
-            .find_map(|instruction| {
-                instruction
-                    .as_any()
-                    .downcast_ref::<MintBox>()
-                    .and_then(|mint| match mint {
-                        MintBox::Asset(asset) => Some(asset.destination.definition().clone()),
-                        _ => None,
-                    })
-            })
-            .expect("mint instruction");
+        let mint_asset = minted_asset_destination(&plan).definition().clone();
         assert_eq!(mint_asset, stake_asset);
     }
 
@@ -4068,19 +3972,7 @@ mod tests {
         let plan = state
             .plan_mint_trigger_repetitions(&mut rng)
             .expect("mint plan");
-        let trigger = plan
-            .instructions
-            .iter()
-            .find_map(|instruction| {
-                instruction
-                    .as_any()
-                    .downcast_ref::<RegisterBox>()
-                    .and_then(|register| match register {
-                        RegisterBox::Trigger(registration) => Some(&registration.object),
-                        _ => None,
-                    })
-            })
-            .expect("repeatable trigger registration");
+        let trigger = registered_trigger(&plan);
         assert!(matches!(trigger.action().repeats(), Repeats::Exactly(_)));
         assert!(matches!(
             trigger.action().filter(),
@@ -4169,16 +4061,9 @@ mod tests {
                 .is_some(),
             "stable transfer path should submit only the transfer instruction"
         );
-        let transfer = plan.instructions[0]
-            .as_any()
-            .downcast_ref::<TransferBox>()
-            .expect("transfer instruction");
-        let TransferBox::Asset(transfer) = transfer else {
-            panic!("stable transfer should move a numeric asset");
-        };
+        let (source_account, _) = asset_transfer_accounts(&plan);
         assert_eq!(
-            transfer.source.account(),
-            &plan.signer.id,
+            source_account, &plan.signer.id,
             "stable transfer signer should own the source asset"
         );
         assert_ne!(
@@ -4205,27 +4090,15 @@ mod tests {
             .plan_transfer_asset(&mut rng)
             .expect("second transfer");
 
-        let first_transfer = first.instructions[0]
-            .as_any()
-            .downcast_ref::<TransferBox>()
-            .expect("transfer instruction");
-        let second_transfer = second.instructions[0]
-            .as_any()
-            .downcast_ref::<TransferBox>()
-            .expect("transfer instruction");
-        let TransferBox::Asset(first_transfer) = first_transfer else {
-            panic!("stable transfer should move a numeric asset");
-        };
-        let TransferBox::Asset(second_transfer) = second_transfer else {
-            panic!("stable transfer should move a numeric asset");
-        };
+        let (_, first_destination) = asset_transfer_accounts(&first);
+        let (_, second_destination) = asset_transfer_accounts(&second);
 
         assert_eq!(first.signer.id, state.users[0].id);
-        assert_eq!(first_transfer.destination, state.users[pair_count].id);
+        assert_eq!(first_destination, &state.users[pair_count].id);
         assert_eq!(second.signer.id, state.users[1].id);
-        assert_eq!(second_transfer.destination, state.users[pair_count + 1].id);
-        assert_ne!(first.signer.id, first_transfer.destination);
-        assert_ne!(second.signer.id, second_transfer.destination);
+        assert_eq!(second_destination, &state.users[pair_count + 1].id);
+        assert_ne!(&first.signer.id, first_destination);
+        assert_ne!(&second.signer.id, second_destination);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4250,26 +4123,14 @@ mod tests {
             .await
             .expect("second ordered transfer");
 
-        let first_transfer = first.instructions[0]
-            .as_any()
-            .downcast_ref::<TransferBox>()
-            .expect("transfer instruction");
-        let second_transfer = second.instructions[0]
-            .as_any()
-            .downcast_ref::<TransferBox>()
-            .expect("transfer instruction");
-        let TransferBox::Asset(first_transfer) = first_transfer else {
-            panic!("stable transfer should move a numeric asset");
-        };
-        let TransferBox::Asset(second_transfer) = second_transfer else {
-            panic!("stable transfer should move a numeric asset");
-        };
+        let (_, first_destination) = asset_transfer_accounts(&first);
+        let (_, second_destination) = asset_transfer_accounts(&second);
 
         assert_eq!((first_order, second_order), (0, 1));
         assert_eq!(first.signer.id, first_sender);
-        assert_eq!(first_transfer.destination, first_receiver);
+        assert_eq!(first_destination, &first_receiver);
         assert_eq!(second.signer.id, second_sender);
-        assert_eq!(second_transfer.destination, second_receiver);
+        assert_eq!(second_destination, &second_receiver);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4595,19 +4456,7 @@ mod tests {
             .expect("set trigger metadata");
         assert_eq!(set_plan.label, "set_trigger_kv");
         set_plan.apply_updates(&mut state, true);
-        let trigger = set_plan
-            .instructions
-            .iter()
-            .find_map(|instruction| {
-                instruction
-                    .as_any()
-                    .downcast_ref::<RegisterBox>()
-                    .and_then(|register| match register {
-                        RegisterBox::Trigger(registration) => Some(&registration.object),
-                        _ => None,
-                    })
-            })
-            .expect("metadata trigger registration");
+        let trigger = registered_trigger(&set_plan);
         assert!(matches!(
             trigger.action().filter(),
             EventFilterBox::ExecuteTrigger(_)

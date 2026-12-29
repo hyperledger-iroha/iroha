@@ -22,24 +22,8 @@ mod json_envelope {
 
     #[test]
     fn iterable_envelope_parses_params() {
-        let json = r#"{
-            "iterable": {
-                "type": "FindDomains",
-                "params": {
-                    "limit": 5,
-                    "offset": 1,
-                    "fetch_size": 10,
-                    "sort_by_metadata_key": "ui.order",
-                    "order": "Desc"
-                },
-                "predicate": {
-                    "equals": [
-                        {"field": "authority", "value": "__AUTHORITY__"}
-                    ]
-                }
-            }
-        }"#
-        .replace("__AUTHORITY__", AUTHORITY);
+        let json = concat!(include_str!("fixtures/v1/query-01.json"), r#"        }"#)
+            .replace("__AUTHORITY__", AUTHORITY);
 
         let envelope: QueryEnvelopeJson = norito::json::from_str(&json).expect("parse envelope");
         let authority = parse_authority(AUTHORITY);

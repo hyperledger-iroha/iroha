@@ -2859,6 +2859,10 @@ pub mod json {
         use super::*;
         use crate::json;
 
+        fn nested_null(wrappers: usize) -> String {
+            format!("{}null{}", "[".repeat(wrappers), "]".repeat(wrappers))
+        }
+
         #[test]
         fn owned_value_decode_depth_guard_is_bounded_and_restores() {
             let guards = (0..crate::core::MAX_OWNED_VALUE_DECODE_DEPTH)
@@ -2879,19 +2883,11 @@ pub mod json {
 
         #[test]
         fn value_parser_enforces_structural_nesting_limit() {
-            let at_limit = format!(
-                "{}null{}",
-                "[".repeat(MAX_JSON_VALUE_NESTING_DEPTH - 1),
-                "]".repeat(MAX_JSON_VALUE_NESTING_DEPTH - 1)
-            );
+            let at_limit = nested_null(MAX_JSON_VALUE_NESTING_DEPTH - 1);
             let value = parse_value(&at_limit).expect("JSON nesting at the limit must decode");
             drop_json_values_iteratively(vec![value]);
 
-            let over_limit = format!(
-                "{}null{}",
-                "[".repeat(MAX_JSON_VALUE_NESTING_DEPTH),
-                "]".repeat(MAX_JSON_VALUE_NESTING_DEPTH)
-            );
+            let over_limit = nested_null(MAX_JSON_VALUE_NESTING_DEPTH);
             match parse_value(&over_limit) {
                 Err(Error::NestingDepthExceeded {
                     depth,
@@ -2918,7 +2914,7 @@ pub mod json {
         fn strict_validator_accounts_for_an_enclosing_document_depth() {
             let root_depth = 4;
             let wrappers = MAX_JSON_VALUE_NESTING_DEPTH - root_depth;
-            let at_limit = format!("{}null{}", "[".repeat(wrappers), "]".repeat(wrappers));
+            let at_limit = nested_null(wrappers);
             validate_json_at_depth(&at_limit, root_depth)
                 .expect("fragment at the enclosing-document depth boundary must pass");
 
@@ -3002,7 +2998,7 @@ pub mod json {
                 .stack_size(128 * 1024)
                 .spawn(|| -> Result<(), String> {
                     let wrappers = crate::core::MAX_OWNED_VALUE_DECODE_DEPTH - 1;
-                    let at_255 = format!("{}null{}", "[".repeat(wrappers), "]".repeat(wrappers));
+                    let at_255 = nested_null(wrappers);
                     validate_json(&at_255).map_err(|error| error.to_string())?;
                     let value = parse_value(&at_255).map_err(|error| error.to_string())?;
                     let mut cursor = &value;
@@ -3055,11 +3051,7 @@ pub mod json {
                         return Err("owned parser accepted a trailing comma".to_owned());
                     }
 
-                    let over_limit = format!(
-                        "{}null{}",
-                        "[".repeat(MAX_JSON_VALUE_NESTING_DEPTH),
-                        "]".repeat(MAX_JSON_VALUE_NESTING_DEPTH)
-                    );
+                    let over_limit = nested_null(MAX_JSON_VALUE_NESTING_DEPTH);
                     match parse_value(&over_limit) {
                         Err(Error::NestingDepthExceeded { .. }) => {}
                         Ok(value) => {
@@ -3372,6 +3364,67 @@ pub mod json {
         out.push('"');
     }
 
+    #[inline]
+    fn write_json_ascii_escape(byte: u8, out: &mut String, short_controls: bool) {
+        match byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x08 if short_controls => out.push_str("\\b"),
+            0x0C if short_controls => out.push_str("\\f"),
+            byte if byte < 0x20 => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.push_str("\\u00");
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0F) as usize] as char);
+            }
+            _ => out.push(byte as char),
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_feature = "avx2", feature = "simd-accel")
+    ))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn write_json_string_avx2(s: &str, out: &mut String) {
+        use core::arch::x86_64::*;
+        unsafe {
+            out.reserve(s.len() + 2);
+            out.push('"');
+            let bytes = s.as_bytes();
+            let mut i = 0usize;
+            let v_quote = _mm256_set1_epi8(b'"' as i8);
+            let v_bslash = _mm256_set1_epi8(b'\\' as i8);
+            while i < bytes.len() {
+                let remaining = bytes.len() - i;
+                if remaining >= 32 {
+                    let value = _mm256_loadu_si256(bytes.as_ptr().add(i) as *const __m256i);
+                    let quote = _mm256_cmpeq_epi8(value, v_quote);
+                    let backslash = _mm256_cmpeq_epi8(value, v_bslash);
+                    let control = _mm256_cmpgt_epi8(_mm256_set1_epi8(0x20i8), value);
+                    let specials = _mm256_or_si256(_mm256_or_si256(quote, backslash), control);
+                    let mask = _mm256_movemask_epi8(specials) as u32;
+                    if mask == 0 {
+                        out.push_str(std::str::from_utf8_unchecked(&bytes[i..i + 32]));
+                        i += 32;
+                        continue;
+                    }
+                    let plain = mask.trailing_zeros() as usize;
+                    if plain > 0 {
+                        out.push_str(std::str::from_utf8_unchecked(&bytes[i..i + plain]));
+                        i += plain;
+                    }
+                }
+                write_json_ascii_escape(bytes[i], out, false);
+                i += 1;
+            }
+            out.push('"');
+        }
+    }
+
     pub fn write_json_string(s: &str, out: &mut String) {
         if !s.is_ascii() {
             write_json_string_charwise(s, out);
@@ -3424,24 +3477,7 @@ pub mod json {
                             }
                         }
                         // Scalar escape for the special
-                        let b = bytes[i];
-                        match b {
-                            b'"' => out.push_str("\\\""),
-                            b'\\' => out.push_str("\\\\"),
-                            b'\n' => out.push_str("\\n"),
-                            b'\r' => out.push_str("\\r"),
-                            b'\t' => out.push_str("\\t"),
-                            c if c < 0x20 => {
-                                out.push_str("\\u00");
-                                const HEX: &[u8; 16] = b"0123456789abcdef";
-                                out.push(HEX[(c >> 4) as usize] as char);
-                                out.push(HEX[(c & 0x0F) as usize] as char);
-                            }
-                            _ => {
-                                // Should not happen; caught by NEON mask as non-special
-                                out.push(b as char);
-                            }
-                        }
+                        write_json_ascii_escape(bytes[i], out, false);
                         i += 1;
                     }
                     out.push('"');
@@ -3454,59 +3490,8 @@ pub mod json {
         // x86_64 AVX2 fast path using vector compares + movemask
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         {
-            unsafe fn write_avx2(s: &str, out: &mut String) {
-                use core::arch::x86_64::*;
-                unsafe {
-                    out.reserve(s.len() + 2);
-                    out.push('"');
-                    let bytes = s.as_bytes();
-                    let mut i = 0usize;
-                    let v_quote = _mm256_set1_epi8(b'"' as i8);
-                    let v_bslash = _mm256_set1_epi8(b'\\' as i8);
-                    while i < bytes.len() {
-                        let rem = bytes.len() - i;
-                        if rem >= 32 {
-                            let v = _mm256_loadu_si256(bytes.as_ptr().add(i) as *const __m256i);
-                            let is_q = _mm256_cmpeq_epi8(v, v_quote);
-                            let is_b = _mm256_cmpeq_epi8(v, v_bslash);
-                            // ctrl < 0x20: compare signed; emulate by subtracting 0x20 and test negative
-                            let ctrl = _mm256_cmpgt_epi8(_mm256_set1_epi8(0x20i8), v);
-                            let specials = _mm256_or_si256(_mm256_or_si256(is_q, is_b), ctrl);
-                            let mask = _mm256_movemask_epi8(specials) as u32;
-                            if mask == 0 {
-                                out.push_str(std::str::from_utf8_unchecked(&bytes[i..i + 32]));
-                                i += 32;
-                                continue;
-                            } else {
-                                let tz = mask.trailing_zeros() as usize;
-                                if tz > 0 {
-                                    out.push_str(std::str::from_utf8_unchecked(&bytes[i..i + tz]));
-                                    i += tz;
-                                }
-                            }
-                        }
-                        let b = bytes[i];
-                        match b {
-                            b'"' => out.push_str("\\\""),
-                            b'\\' => out.push_str("\\\\"),
-                            b'\n' => out.push_str("\\n"),
-                            b'\r' => out.push_str("\\r"),
-                            b'\t' => out.push_str("\\t"),
-                            c if c < 0x20 => {
-                                out.push_str("\\u00");
-                                const HEX: &[u8; 16] = b"0123456789abcdef";
-                                out.push(HEX[(c >> 4) as usize] as char);
-                                out.push(HEX[(c & 0x0F) as usize] as char);
-                            }
-                            _ => out.push(b as char),
-                        }
-                        i += 1;
-                    }
-                    out.push('"');
-                }
-            }
             unsafe {
-                write_avx2(s, out);
+                write_json_string_avx2(s, out);
             }
             return;
         }
@@ -3518,62 +3503,8 @@ pub mod json {
         ))]
         {
             if std::is_x86_feature_detected!("avx2") {
-                #[target_feature(enable = "avx2")]
-                unsafe fn write_avx2_rt(s: &str, out: &mut String) {
-                    use core::arch::x86_64::*;
-                    unsafe {
-                        out.reserve(s.len() + 2);
-                        out.push('"');
-                        let bytes = s.as_bytes();
-                        let mut i = 0usize;
-                        let v_quote = _mm256_set1_epi8(b'"' as i8);
-                        let v_bslash = _mm256_set1_epi8(b'\\' as i8);
-                        while i < bytes.len() {
-                            let rem = bytes.len() - i;
-                            if rem >= 32 {
-                                let v = _mm256_loadu_si256(bytes.as_ptr().add(i) as *const __m256i);
-                                let is_q = _mm256_cmpeq_epi8(v, v_quote);
-                                let is_b = _mm256_cmpeq_epi8(v, v_bslash);
-                                // ctrl < 0x20: compare signed; emulate by subtracting 0x20 and test negative
-                                let ctrl = _mm256_cmpgt_epi8(_mm256_set1_epi8(0x20i8), v);
-                                let specials = _mm256_or_si256(_mm256_or_si256(is_q, is_b), ctrl);
-                                let mask = _mm256_movemask_epi8(specials) as u32;
-                                if mask == 0 {
-                                    out.push_str(std::str::from_utf8_unchecked(&bytes[i..i + 32]));
-                                    i += 32;
-                                    continue;
-                                } else {
-                                    let tz = mask.trailing_zeros() as usize;
-                                    if tz > 0 {
-                                        out.push_str(std::str::from_utf8_unchecked(
-                                            &bytes[i..i + tz],
-                                        ));
-                                        i += tz;
-                                    }
-                                }
-                            }
-                            let b = bytes[i];
-                            match b {
-                                b'"' => out.push_str("\\\""),
-                                b'\\' => out.push_str("\\\\"),
-                                b'\n' => out.push_str("\\n"),
-                                b'\r' => out.push_str("\\r"),
-                                b'\t' => out.push_str("\\t"),
-                                c if c < 0x20 => {
-                                    out.push_str("\\u00");
-                                    const HEX: &[u8; 16] = b"0123456789abcdef";
-                                    out.push(HEX[(c >> 4) as usize] as char);
-                                    out.push(HEX[(c & 0x0F) as usize] as char);
-                                }
-                                _ => out.push(b as char),
-                            }
-                            i += 1;
-                        }
-                        out.push('"');
-                    }
-                }
                 unsafe {
-                    write_avx2_rt(s, out);
+                    write_json_string_avx2(s, out);
                 }
                 return;
             }
@@ -3611,22 +3542,7 @@ pub mod json {
                 if j == bytes.len() {
                     break;
                 }
-                match bytes[j] {
-                    b'"' => out.push_str("\\\""),
-                    b'\\' => out.push_str("\\\\"),
-                    b'\n' => out.push_str("\\n"),
-                    b'\r' => out.push_str("\\r"),
-                    b'\t' => out.push_str("\\t"),
-                    0x08 => out.push_str("\\b"),
-                    0x0C => out.push_str("\\f"),
-                    c if c < 0x20 => {
-                        out.push_str("\\u00");
-                        const HEX: &[u8; 16] = b"0123456789abcdef";
-                        out.push(HEX[(c >> 4) as usize] as char);
-                        out.push(HEX[(c & 0x0F) as usize] as char);
-                    }
-                    _ => unreachable!(),
-                }
+                write_json_ascii_escape(bytes[j], out, true);
                 i = j + 1;
             }
             out.push('"');
@@ -4122,6 +4038,138 @@ pub mod json {
             }
         }
         String::from_utf8(out).map_err(|_| Error::InvalidUtf8)
+    }
+
+    fn read_json_hex_quad(
+        input: &str,
+        index: &mut usize,
+        end: usize,
+        require_within_end: bool,
+    ) -> Result<u32, Error> {
+        if require_within_end && *index + 4 > end {
+            let (byte, line, col) = pos_from_offset(input, *index);
+            return Err(Error::EofHex { byte, line, col });
+        }
+        let bytes = input.as_bytes();
+        let mut value = 0u32;
+        for _ in 0..4 {
+            let offset = *index;
+            let hex = bytes.get(offset).copied().ok_or_else(|| {
+                let (byte, line, col) = pos_from_offset(input, offset);
+                Error::EofHex { byte, line, col }
+            })?;
+            let digit = match hex {
+                b'0'..=b'9' => (hex - b'0') as u32,
+                b'a'..=b'f' => (hex - b'a' + 10) as u32,
+                b'A'..=b'F' => (hex - b'A' + 10) as u32,
+                _ => {
+                    let (byte, line, col) = pos_from_offset(input, offset);
+                    return Err(Error::InvalidHex { byte, line, col });
+                }
+            };
+            value = (value << 4) | digit;
+            *index += 1;
+        }
+        Ok(value)
+    }
+
+    fn unescape_json_segment(
+        input: &str,
+        start: usize,
+        end: usize,
+        require_hex_within_end: bool,
+    ) -> Result<Vec<u8>, Error> {
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(end - start);
+        let mut index = start;
+        while index < end {
+            let byte = bytes[index];
+            if byte != b'\\' {
+                if byte < 0x20 {
+                    let (byte, line, col) = pos_from_offset(input, index);
+                    return Err(Error::ControlInString { byte, line, col });
+                }
+                out.push(byte);
+                index += 1;
+                continue;
+            }
+
+            index += 1;
+            let escape = bytes.get(index).copied().ok_or_else(|| {
+                let (byte, line, col) = pos_from_offset(input, index);
+                Error::EofEscape { byte, line, col }
+            })?;
+            index += 1;
+            match escape {
+                b'"' => out.push(b'"'),
+                b'\\' => out.push(b'\\'),
+                b'/' => out.push(b'/'),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0c),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'u' => {
+                    let hi = read_json_hex_quad(input, &mut index, end, require_hex_within_end)?;
+                    let codepoint = if (0xd800..=0xdbff).contains(&hi) {
+                        if index + 6 > end || bytes[index] != b'\\' || bytes[index + 1] != b'u' {
+                            let (byte, line, col) = pos_from_offset(input, index.min(end));
+                            return Err(Error::WithPos {
+                                msg: "expected low surrogate",
+                                byte,
+                                line,
+                                col,
+                            });
+                        }
+                        index += 2;
+                        let lo =
+                            read_json_hex_quad(input, &mut index, end, require_hex_within_end)?;
+                        if !(0xdc00..=0xdfff).contains(&lo) {
+                            let (byte, line, col) = pos_from_offset(input, index.saturating_sub(1));
+                            return Err(Error::WithPos {
+                                msg: "invalid low surrogate",
+                                byte,
+                                line,
+                                col,
+                            });
+                        }
+                        0x10000 + (((hi - 0xd800) << 10) | (lo - 0xdc00))
+                    } else if (0xdc00..=0xdfff).contains(&hi) {
+                        let (byte, line, col) = pos_from_offset(input, index.saturating_sub(1));
+                        return Err(Error::WithPos {
+                            msg: "unexpected low surrogate",
+                            byte,
+                            line,
+                            col,
+                        });
+                    } else {
+                        hi
+                    };
+                    let character = char::from_u32(codepoint).ok_or_else(|| {
+                        let (byte, line, col) = pos_from_offset(input, index.saturating_sub(1));
+                        Error::WithPos {
+                            msg: "invalid codepoint",
+                            byte,
+                            line,
+                            col,
+                        }
+                    })?;
+                    let mut encoded = [0u8; 4];
+                    let len = character.encode_utf8(&mut encoded).len();
+                    out.extend_from_slice(&encoded[..len]);
+                }
+                _ => {
+                    let (byte, line, col) = pos_from_offset(input, index.saturating_sub(1));
+                    return Err(Error::WithPos {
+                        msg: "bad escape",
+                        byte,
+                        line,
+                        col,
+                    });
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// A minimal JSON parser over `&str`.
@@ -5932,9 +5980,13 @@ pub mod json {
         #[cfg(feature = "parallel-stage1")]
         use super::build_struct_index_parallel;
         use super::{
-            StructIndex, build_struct_index_scalar, extend_struct_index_scalar,
+            Stage1HelperFn, StructIndex, build_struct_index_scalar, extend_struct_index_scalar,
             stage1_helper_self_test, try_build_struct_index_with_helper, validate_accel,
         };
+
+        fn helper_passes_self_test(helper: Stage1HelperFn) -> bool {
+            stage1_helper_self_test(|input| try_build_struct_index_with_helper(input, helper))
+        }
 
         #[test]
         fn validate_accel_rejects_out_of_bounds_offsets() {
@@ -5979,22 +6031,14 @@ pub mod json {
             out_capacity: usize,
             out_len: *mut usize,
         ) -> i32 {
-            let input =
-                unsafe { std::str::from_utf8_unchecked(slice::from_raw_parts(in_ptr, len)) };
-            let mut tape = build_struct_index_scalar(input);
-            if let Some(first) = tape.offsets.first_mut() {
-                *first = first.saturating_add(1);
+            let status =
+                unsafe { stage1_helper_match(in_ptr, len, out_offsets, out_capacity, out_len) };
+            if status == 0 && unsafe { *out_len } != 0 {
+                unsafe {
+                    *out_offsets = (*out_offsets).saturating_add(1);
+                }
             }
-            unsafe {
-                *out_len = tape.offsets.len();
-            }
-            if tape.offsets.len() > out_capacity {
-                return 2;
-            }
-            unsafe {
-                ptr::copy_nonoverlapping(tape.offsets.as_ptr(), out_offsets, tape.offsets.len());
-            }
-            0
+            status
         }
 
         unsafe extern "C" fn stage1_helper_error(
@@ -6022,23 +6066,17 @@ pub mod json {
 
         #[test]
         fn stage1_helper_self_test_accepts_matching_offsets() {
-            assert!(stage1_helper_self_test(|input| {
-                try_build_struct_index_with_helper(input, stage1_helper_match)
-            }));
+            assert!(helper_passes_self_test(stage1_helper_match));
         }
 
         #[test]
         fn stage1_helper_self_test_rejects_mismatched_offsets() {
-            assert!(!stage1_helper_self_test(|input| {
-                try_build_struct_index_with_helper(input, stage1_helper_mismatch)
-            }));
+            assert!(!helper_passes_self_test(stage1_helper_mismatch));
         }
 
         #[test]
         fn stage1_helper_self_test_rejects_helper_errors() {
-            assert!(!stage1_helper_self_test(|input| {
-                try_build_struct_index_with_helper(input, stage1_helper_error)
-            }));
+            assert!(!helper_passes_self_test(stage1_helper_error));
         }
 
         #[test]
@@ -6128,31 +6166,31 @@ pub mod json {
             assert_eq!(parallel.offsets, scalar.offsets);
         }
 
+        #[cfg(any(
+            target_arch = "x86_64",
+            all(feature = "simd-accel", target_arch = "aarch64")
+        ))]
+        fn pad_substring_to_lane(doc: &str, target: &str, lane: usize, width: usize) -> String {
+            let pos = doc
+                .as_bytes()
+                .windows(target.len())
+                .position(|window| window == target.as_bytes())
+                .expect("substring present");
+            let pad = (width + lane % width - pos % width) % width;
+            let mut padded = String::with_capacity(pad + doc.len());
+            padded.extend(std::iter::repeat_n(' ', pad));
+            padded.push_str(doc);
+            padded
+        }
+
         #[cfg(target_arch = "x86_64")]
         #[test]
         fn avx2_tail_resume_matches_scalar_at_string_boundary() {
             if !std::arch::is_x86_feature_detected!("avx2") {
                 return;
             }
-            let doc = {
-                let doc = r#"{"s":"abcdefghijklmnopqrstuvwxyz"}"#;
-                let target_sub = r#""}"#;
-                let width = 32;
-                let bytes = doc.as_bytes();
-                let sub = target_sub.as_bytes();
-                let pos = bytes
-                    .windows(sub.len())
-                    .position(|w| w == sub)
-                    .expect("substring present");
-                let cur = pos % width;
-                let pad = (width - cur) % width;
-                let mut padded = String::with_capacity(pad + doc.len());
-                for _ in 0..pad {
-                    padded.push(' ');
-                }
-                padded.push_str(doc);
-                padded
-            };
+            let doc =
+                pad_substring_to_lane(r#"{"s":"abcdefghijklmnopqrstuvwxyz"}"#, r#""}"#, 0, 32);
             let scalar = build_struct_index_scalar(&doc);
             let avx2 = unsafe { super::build_struct_index_avx2(&doc) }.expect("avx2 stage1");
             assert_eq!(scalar.offsets, avx2.offsets, "doc: {doc}");
@@ -6164,27 +6202,12 @@ pub mod json {
             if !std::arch::is_x86_feature_detected!("avx2") {
                 return;
             }
-            let doc = {
-                let doc = r#"{"s":"abcdefghijklmnopqrstuvwx\\\\"}"#;
-                let target_sub = r#"\\\\"}"#;
-                let lane = 29;
-                let width = 32;
-                let bytes = doc.as_bytes();
-                let sub = target_sub.as_bytes();
-                let pos = bytes
-                    .windows(sub.len())
-                    .position(|w| w == sub)
-                    .expect("substring present");
-                let cur = pos % width;
-                let want = lane % width;
-                let pad = (width + want - cur) % width;
-                let mut padded = String::with_capacity(pad + doc.len());
-                for _ in 0..pad {
-                    padded.push(' ');
-                }
-                padded.push_str(doc);
-                padded
-            };
+            let doc = pad_substring_to_lane(
+                r#"{"s":"abcdefghijklmnopqrstuvwx\\\\"}"#,
+                r#"\\\\"}"#,
+                29,
+                32,
+            );
             let scalar = build_struct_index_scalar(&doc);
             let avx2 = unsafe { super::build_struct_index_avx2(&doc) }.expect("avx2 stage1");
             assert_eq!(scalar.offsets, avx2.offsets, "doc: {doc}");
@@ -6193,25 +6216,7 @@ pub mod json {
         #[cfg(all(feature = "simd-accel", target_arch = "aarch64"))]
         #[test]
         fn neon_tail_resume_matches_scalar_at_string_boundary() {
-            let doc = {
-                let doc = r#"{"s":"abcdefghijklmnop"}"#;
-                let target_sub = r#""}"#;
-                let width = 16;
-                let bytes = doc.as_bytes();
-                let sub = target_sub.as_bytes();
-                let pos = bytes
-                    .windows(sub.len())
-                    .position(|w| w == sub)
-                    .expect("substring present");
-                let cur = pos % width;
-                let pad = (width - cur) % width;
-                let mut padded = String::with_capacity(pad + doc.len());
-                for _ in 0..pad {
-                    padded.push(' ');
-                }
-                padded.push_str(doc);
-                padded
-            };
+            let doc = pad_substring_to_lane(r#"{"s":"abcdefghijklmnop"}"#, r#""}"#, 0, 16);
             let scalar = build_struct_index_scalar(&doc);
             let neon = unsafe { super::build_struct_index_neon(&doc) }.expect("neon stage1");
             assert_eq!(scalar.offsets, neon.offsets, "doc: {doc}");
@@ -6220,27 +6225,7 @@ pub mod json {
         #[cfg(all(feature = "simd-accel", target_arch = "aarch64"))]
         #[test]
         fn neon_tail_resume_matches_scalar_with_backslash_carry() {
-            let doc = {
-                let doc = r#"{"s":"abcdefghijklm\\\\"}"#;
-                let target_sub = r#"\\\\"}"#;
-                let lane = 13;
-                let width = 16;
-                let bytes = doc.as_bytes();
-                let sub = target_sub.as_bytes();
-                let pos = bytes
-                    .windows(sub.len())
-                    .position(|w| w == sub)
-                    .expect("substring present");
-                let cur = pos % width;
-                let want = lane % width;
-                let pad = (width + want - cur) % width;
-                let mut padded = String::with_capacity(pad + doc.len());
-                for _ in 0..pad {
-                    padded.push(' ');
-                }
-                padded.push_str(doc);
-                padded
-            };
+            let doc = pad_substring_to_lane(r#"{"s":"abcdefghijklm\\\\"}"#, r#"\\\\"}"#, 13, 16);
             let scalar = build_struct_index_scalar(&doc);
             let neon = unsafe { super::build_struct_index_neon(&doc) }.expect("neon stage1");
             assert_eq!(scalar.offsets, neon.offsets, "doc: {doc}");
@@ -6655,6 +6640,77 @@ pub mod json {
         StructIndex { offsets }
     }
 
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(feature = "simd-accel", target_arch = "aarch64")
+    ))]
+    const STAGE1_STRUCT_LO: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 12, 1, 12, 0, 0];
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(feature = "simd-accel", target_arch = "aarch64")
+    ))]
+    const STAGE1_HI_GROUP: [u8; 16] = [0, 0, 1, 2, 0, 4, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(feature = "simd-accel", target_arch = "aarch64")
+    ))]
+    fn append_stage1_mask_offsets(
+        base: usize,
+        mut quote_mask: u32,
+        structural_mask: u32,
+        backslash_mask: u32,
+        carry_bs_run_len: usize,
+        in_string: &mut bool,
+        offsets: &mut Vec<u32>,
+    ) {
+        let mut unescaped = 0u32;
+        while quote_mask != 0 {
+            let lane = quote_mask.trailing_zeros() as usize;
+            let mut run = 0usize;
+            let mut preceding = lane as isize - 1;
+            while preceding >= 0 && ((backslash_mask >> preceding as usize) & 1) == 1 {
+                run += 1;
+                preceding -= 1;
+            }
+            if preceding < 0 {
+                run += carry_bs_run_len;
+            }
+            if (run & 1) == 0 {
+                unescaped |= 1u32 << lane;
+            }
+            quote_mask &= quote_mask - 1;
+        }
+
+        let mut union = unescaped | structural_mask;
+        while union != 0 {
+            let lane = union.trailing_zeros() as usize;
+            let bit = 1u32 << lane;
+            if (unescaped & bit) != 0 {
+                *in_string = !*in_string;
+                offsets.push((base + lane) as u32);
+            } else if !*in_string {
+                offsets.push((base + lane) as u32);
+            }
+            union &= union - 1;
+        }
+    }
+
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(feature = "simd-accel", target_arch = "aarch64")
+    ))]
+    fn trailing_backslash_run(block: &[u8]) -> usize {
+        let mut run = 0;
+        for &byte in block.iter().rev() {
+            if byte != b'\\' {
+                break;
+            }
+            run += 1;
+        }
+        run
+    }
+
     #[cfg(all(feature = "simd-accel", target_arch = "aarch64"))]
     /// NEON-accelerated structural indexer with bitboard iteration.
     ///
@@ -6697,20 +6753,10 @@ pub mod json {
 
                 // Nibble-LUT classification for structurals { } [ ] : ,
                 // Map low-nibble -> allowed high-nibble groups (bits: 1=>0x2, 2=>0x3, 4=>0x5, 8=>0x7)
-                const STRUCT_LO: [u8; 16] = [
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,  /*0xA ':' -> hi=0x3*/
-                    12, /*0xB '{' or '[' -> hi=0x7 or 0x5*/
-                    1,  /*0xC ',' -> hi=0x2*/
-                    12, /*0xD '}' or ']' -> hi=0x7 or 0x5*/
-                    0,  /*0xE */
-                    0,  /*0xF */
-                ];
-                // Map high-nibble -> group bitmask as above
-                const HI_GROUP: [u8; 16] = [0, 0, 1, 2, 0, 4, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0];
                 let lo = vandq_u8(v, vdupq_n_u8(0x0f));
                 let hi = vshrq_n_u8(v, 4);
-                let struct_lo_tbl = vld1q_u8(STRUCT_LO.as_ptr());
-                let hi_group_tbl = vld1q_u8(HI_GROUP.as_ptr());
+                let struct_lo_tbl = vld1q_u8(STAGE1_STRUCT_LO.as_ptr());
+                let hi_group_tbl = vld1q_u8(STAGE1_HI_GROUP.as_ptr());
                 let lo_map = vqtbl1q_u8(struct_lo_tbl, lo);
                 let hi_map = vqtbl1q_u8(hi_group_tbl, hi);
                 // Test for nonzero intersection per lane -> 0xFF where true
@@ -6720,56 +6766,21 @@ pub mod json {
                 // Compute mask of unescaped quotes using quote and backslash bitboards.
                 let bslash = vceqq_u8(v, vdupq_n_u8(b'\\'));
                 let bmask = to_mask(bslash);
-                let mut unescaped: u16 = 0;
-                let mut qm: u16 = qmask;
-                while qm != 0 {
-                    let tz = qm.trailing_zeros() as usize;
-                    // Count immediate preceding backslashes via bitboard
-                    let mut run = 0usize;
-                    let mut p = tz as isize - 1;
-                    while p >= 0 {
-                        if ((bmask >> (p as usize)) & 1) == 1 {
-                            run += 1;
-                            p -= 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if p < 0 {
-                        run += carry_bs_run_len;
-                    }
-                    if (run & 1) == 0 {
-                        unescaped |= 1u16 << tz;
-                    }
-                    qm &= qm - 1; // clear lowest set bit
-                }
-
-                // Iterate union of unescaped quotes and structurals; toggle in_string on quotes
-                let mut union = unescaped | smask;
-                while union != 0 {
-                    let tz = union.trailing_zeros() as usize;
-                    let bit = 1u16 << tz;
-                    if (unescaped & bit) != 0 {
-                        in_string = !in_string;
-                        offsets.push((i + tz) as u32);
-                    } else if !in_string {
-                        // structural outside string
-                        offsets.push((i + tz) as u32);
-                    }
-                    union &= union - 1;
-                }
+                append_stage1_mask_offsets(
+                    i,
+                    qmask.into(),
+                    smask.into(),
+                    bmask.into(),
+                    carry_bs_run_len,
+                    &mut in_string,
+                    &mut offsets,
+                );
 
                 // Trailing backslash run length becomes carry for next block
                 // We still examine the block tail directly (cheaper than reconstructing a rank prefix)
                 let mut arr = [0u8; 16];
                 vst1q_u8(arr.as_mut_ptr(), v);
-                let mut t = 0usize;
-                let mut p = 15isize;
-                while p >= 0 && arr[p as usize] == b'\\' {
-                    t += 1;
-                    p -= 1;
-                }
-                carry_bs_run_len = t;
+                carry_bs_run_len = trailing_backslash_run(&arr);
                 i += 16;
             }
 
@@ -6813,15 +6824,13 @@ pub mod json {
             let mut carry_bs_run_len: usize = 0;
 
             // Prepare 32-byte lookup tables (lo/hi replicated)
-            let lo_tbl_16: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 12, 1, 12, 0, 0];
-            let hi_tbl_16: [u8; 16] = [0, 0, 1, 2, 0, 4, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0];
             let lo_tbl = _mm256_set_m128i(
-                _mm_loadu_si128(lo_tbl_16.as_ptr() as *const __m128i),
-                _mm_loadu_si128(lo_tbl_16.as_ptr() as *const __m128i),
+                _mm_loadu_si128(STAGE1_STRUCT_LO.as_ptr() as *const __m128i),
+                _mm_loadu_si128(STAGE1_STRUCT_LO.as_ptr() as *const __m128i),
             );
             let hi_tbl = _mm256_set_m128i(
-                _mm_loadu_si128(hi_tbl_16.as_ptr() as *const __m128i),
-                _mm_loadu_si128(hi_tbl_16.as_ptr() as *const __m128i),
+                _mm_loadu_si128(STAGE1_HI_GROUP.as_ptr() as *const __m128i),
+                _mm_loadu_si128(STAGE1_HI_GROUP.as_ptr() as *const __m128i),
             );
             let mask_0f = _mm256_set1_epi8(0x0f_i8);
             let zero = _mm256_setzero_si256();
@@ -6831,7 +6840,7 @@ pub mod json {
                 let v = _mm256_loadu_si256(ptr);
                 // Quotes
                 let quote = _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b'"' as i8));
-                let mut qmask = _mm256_movemask_epi8(quote) as u32;
+                let qmask = _mm256_movemask_epi8(quote) as u32;
                 // Structurals via LUT
                 let lo = _mm256_and_si256(v, mask_0f);
                 let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_0f);
@@ -6846,54 +6855,20 @@ pub mod json {
                 let bslash = _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b'\\' as i8));
                 let bmask = _mm256_movemask_epi8(bslash) as u32;
 
-                // Unescaped quotes: iterate only quote bits
-                let mut unescaped: u32 = 0;
-                while qmask != 0 {
-                    let tz = qmask.trailing_zeros() as usize;
-                    // Count immediate preceding backslashes using the bitboard
-                    let mut run = 0usize;
-                    let mut p = tz as isize - 1;
-                    while p >= 0 {
-                        if ((bmask >> (p as usize)) & 1) == 1 {
-                            run += 1;
-                            p -= 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if p < 0 {
-                        run += carry_bs_run_len;
-                    }
-                    if (run & 1) == 0 {
-                        unescaped |= 1u32 << tz;
-                    }
-                    qmask &= qmask - 1;
-                }
-
-                // Iterate union and push offsets
-                let mut union = unescaped | smask;
-                while union != 0 {
-                    let tz = union.trailing_zeros() as usize;
-                    let bit = 1u32 << tz;
-                    if (unescaped & bit) != 0 {
-                        in_string = !in_string;
-                        offsets.push((i + tz) as u32);
-                    } else if !in_string {
-                        offsets.push((i + tz) as u32);
-                    }
-                    union &= union - 1;
-                }
+                append_stage1_mask_offsets(
+                    i,
+                    qmask,
+                    smask,
+                    bmask,
+                    carry_bs_run_len,
+                    &mut in_string,
+                    &mut offsets,
+                );
 
                 // Trailing backslash run carry: examine bytes directly for the tail
                 let mut arr = [0u8; 32];
                 _mm256_storeu_si256(arr.as_mut_ptr() as *mut __m256i, v);
-                let mut t = 0usize;
-                let mut p = 31isize;
-                while p >= 0 && arr[p as usize] == b'\\' {
-                    t += 1;
-                    p -= 1;
-                }
-                carry_bs_run_len = t;
+                carry_bs_run_len = trailing_backslash_run(&arr);
                 i += 32;
             }
 
@@ -7069,7 +7044,7 @@ pub mod json {
             }
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         unsafe fn load_cuda_library() -> Option<CudaLib> {
             use std::{env, ffi::CString, os::unix::ffi::OsStrExt, path::PathBuf};
 
@@ -7078,51 +7053,10 @@ pub mod json {
             if let Ok(exe) = env::current_exe()
                 && let Some(dir) = exe.parent()
             {
-                candidates.push(dir.join("libjsonstage1_cuda.dylib"));
-                candidates.push(dir.join("../lib/libjsonstage1_cuda.dylib"));
-                candidates.push(dir.join("libjsonstage1_cuda.so"));
-                candidates.push(dir.join("../lib/libjsonstage1_cuda.so"));
-            }
-            for path in candidates {
-                let bytes = path.as_os_str().as_bytes();
-                if bytes.contains(&0) {
-                    continue;
+                if cfg!(target_os = "macos") {
+                    candidates.push(dir.join("libjsonstage1_cuda.dylib"));
+                    candidates.push(dir.join("../lib/libjsonstage1_cuda.dylib"));
                 }
-                if let Ok(cpath) = CString::new(bytes) {
-                    let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_LAZY) };
-                    if !handle.is_null() {
-                        h = handle;
-                        break;
-                    }
-                }
-            }
-            if h.is_null() {
-                return None;
-            }
-            let sym = unsafe { dlsym(h, c"json_stage1_build_tape".as_ptr()) };
-            if sym.is_null() {
-                let _ = unsafe { dlclose(h) };
-                return None;
-            }
-            let func: super::Stage1HelperFn = unsafe { std::mem::transmute(sym) };
-            if !super::stage1_helper_self_test(|input| {
-                super::try_build_struct_index_with_helper(input, func)
-            }) {
-                let _ = unsafe { dlclose(h) };
-                return None;
-            }
-            Some(CudaLib { _handle: h, func })
-        }
-
-        #[cfg(all(unix, not(target_os = "macos")))]
-        unsafe fn load_cuda_library() -> Option<CudaLib> {
-            use std::{env, ffi::CString, os::unix::ffi::OsStrExt, path::PathBuf};
-
-            let mut h = std::ptr::null_mut();
-            let mut candidates: Vec<PathBuf> = Vec::new();
-            if let Ok(exe) = env::current_exe()
-                && let Some(dir) = exe.parent()
-            {
                 candidates.push(dir.join("libjsonstage1_cuda.so"));
                 candidates.push(dir.join("../lib/libjsonstage1_cuda.so"));
             }
@@ -7216,7 +7150,7 @@ pub mod json {
             None
         }
 
-        #[cfg(not(any(target_os = "macos", all(unix, not(target_os = "macos")), windows)))]
+        #[cfg(not(any(unix, windows)))]
         unsafe fn load_cuda_library() -> Option<CudaLib> {
             None
         }
@@ -7497,11 +7431,6 @@ pub mod json {
             let mut h_crc: u32 = 0xFFFF_FFFF;
             #[cfg(not(feature = "crc-key-hash"))]
             let _ = &mut h_crc;
-            #[inline]
-            fn fnv_add(h: &mut u64, b: u8) {
-                *h ^= b as u64;
-                *h = h.wrapping_mul(0x100000001b3);
-            }
             #[cfg(feature = "crc-key-hash")]
             #[inline]
             fn crc32c_sw(crc: u32, b: u8) -> u32 {
@@ -7538,6 +7467,36 @@ pub mod json {
                     crc
                 }
             }
+            #[inline]
+            fn hash_add(fnv: &mut u64, crc: &mut u32, b: u8) {
+                *fnv ^= b as u64;
+                *fnv = fnv.wrapping_mul(0x100000001b3);
+                #[cfg(feature = "crc-key-hash")]
+                {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        *crc = if std::is_x86_feature_detected!("sse4.2") {
+                            unsafe { crc32c_u8_sse(*crc, b) }
+                        } else {
+                            crc32c_sw(*crc, b)
+                        };
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        *crc = if std::arch::is_aarch64_feature_detected!("crc") {
+                            unsafe { crc32c_u8_arm(*crc, b) }
+                        } else {
+                            crc32c_sw(*crc, b)
+                        };
+                    }
+                    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                    {
+                        *crc = crc32c_sw(*crc, b);
+                    }
+                }
+                #[cfg(not(feature = "crc-key-hash"))]
+                let _ = crc;
+            }
             let mut i = open_off + 1;
             while i < close_off {
                 let b = bytes[i];
@@ -7551,165 +7510,22 @@ pub mod json {
                     i += 1;
                     match esc {
                         b'"' | b'\\' | b'/' => {
-                            fnv_add(&mut h_fnv, esc);
-                            #[cfg(feature = "crc-key-hash")]
-                            {
-                                #[cfg(target_arch = "x86_64")]
-                                {
-                                    h_crc = if std::is_x86_feature_detected!("sse4.2") {
-                                        unsafe { crc32c_u8_sse(h_crc, esc) }
-                                    } else {
-                                        crc32c_sw(h_crc, esc)
-                                    };
-                                }
-                                #[cfg(target_arch = "aarch64")]
-                                {
-                                    h_crc = if std::arch::is_aarch64_feature_detected!("crc") {
-                                        unsafe { crc32c_u8_arm(h_crc, esc) }
-                                    } else {
-                                        crc32c_sw(h_crc, esc)
-                                    };
-                                }
-                                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                                {
-                                    h_crc = crc32c_sw(h_crc, esc);
-                                }
-                            }
+                            hash_add(&mut h_fnv, &mut h_crc, esc);
                         }
                         b'b' => {
-                            fnv_add(&mut h_fnv, 0x08);
-                            #[cfg(feature = "crc-key-hash")]
-                            {
-                                let bb = 0x08u8;
-                                #[cfg(target_arch = "x86_64")]
-                                {
-                                    h_crc = if std::is_x86_feature_detected!("sse4.2") {
-                                        unsafe { crc32c_u8_sse(h_crc, bb) }
-                                    } else {
-                                        crc32c_sw(h_crc, bb)
-                                    };
-                                }
-                                #[cfg(target_arch = "aarch64")]
-                                {
-                                    h_crc = if std::arch::is_aarch64_feature_detected!("crc") {
-                                        unsafe { crc32c_u8_arm(h_crc, bb) }
-                                    } else {
-                                        crc32c_sw(h_crc, bb)
-                                    };
-                                }
-                                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                                {
-                                    h_crc = crc32c_sw(h_crc, bb);
-                                }
-                            }
+                            hash_add(&mut h_fnv, &mut h_crc, 0x08);
                         }
                         b'f' => {
-                            fnv_add(&mut h_fnv, 0x0C);
-                            #[cfg(feature = "crc-key-hash")]
-                            {
-                                let bb = 0x0Cu8;
-                                #[cfg(target_arch = "x86_64")]
-                                {
-                                    h_crc = if std::is_x86_feature_detected!("sse4.2") {
-                                        unsafe { crc32c_u8_sse(h_crc, bb) }
-                                    } else {
-                                        crc32c_sw(h_crc, bb)
-                                    };
-                                }
-                                #[cfg(target_arch = "aarch64")]
-                                {
-                                    h_crc = if std::arch::is_aarch64_feature_detected!("crc") {
-                                        unsafe { crc32c_u8_arm(h_crc, bb) }
-                                    } else {
-                                        crc32c_sw(h_crc, bb)
-                                    };
-                                }
-                                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                                {
-                                    h_crc = crc32c_sw(h_crc, bb);
-                                }
-                            }
+                            hash_add(&mut h_fnv, &mut h_crc, 0x0C);
                         }
                         b'n' => {
-                            fnv_add(&mut h_fnv, b'\n');
-                            #[cfg(feature = "crc-key-hash")]
-                            {
-                                let bb = b'\n';
-                                #[cfg(target_arch = "x86_64")]
-                                {
-                                    h_crc = if std::is_x86_feature_detected!("sse4.2") {
-                                        unsafe { crc32c_u8_sse(h_crc, bb) }
-                                    } else {
-                                        crc32c_sw(h_crc, bb)
-                                    };
-                                }
-                                #[cfg(target_arch = "aarch64")]
-                                {
-                                    h_crc = if std::arch::is_aarch64_feature_detected!("crc") {
-                                        unsafe { crc32c_u8_arm(h_crc, bb) }
-                                    } else {
-                                        crc32c_sw(h_crc, bb)
-                                    };
-                                }
-                                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                                {
-                                    h_crc = crc32c_sw(h_crc, bb);
-                                }
-                            }
+                            hash_add(&mut h_fnv, &mut h_crc, b'\n');
                         }
                         b'r' => {
-                            fnv_add(&mut h_fnv, b'\r');
-                            #[cfg(feature = "crc-key-hash")]
-                            {
-                                let bb = b'\r';
-                                #[cfg(target_arch = "x86_64")]
-                                {
-                                    h_crc = if std::is_x86_feature_detected!("sse4.2") {
-                                        unsafe { crc32c_u8_sse(h_crc, bb) }
-                                    } else {
-                                        crc32c_sw(h_crc, bb)
-                                    };
-                                }
-                                #[cfg(target_arch = "aarch64")]
-                                {
-                                    h_crc = if std::arch::is_aarch64_feature_detected!("crc") {
-                                        unsafe { crc32c_u8_arm(h_crc, bb) }
-                                    } else {
-                                        crc32c_sw(h_crc, bb)
-                                    };
-                                }
-                                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                                {
-                                    h_crc = crc32c_sw(h_crc, bb);
-                                }
-                            }
+                            hash_add(&mut h_fnv, &mut h_crc, b'\r');
                         }
                         b't' => {
-                            fnv_add(&mut h_fnv, b'\t');
-                            #[cfg(feature = "crc-key-hash")]
-                            {
-                                let bb = b'\t';
-                                #[cfg(target_arch = "x86_64")]
-                                {
-                                    h_crc = if std::is_x86_feature_detected!("sse4.2") {
-                                        unsafe { crc32c_u8_sse(h_crc, bb) }
-                                    } else {
-                                        crc32c_sw(h_crc, bb)
-                                    };
-                                }
-                                #[cfg(target_arch = "aarch64")]
-                                {
-                                    h_crc = if std::arch::is_aarch64_feature_detected!("crc") {
-                                        unsafe { crc32c_u8_arm(h_crc, bb) }
-                                    } else {
-                                        crc32c_sw(h_crc, bb)
-                                    };
-                                }
-                                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                                {
-                                    h_crc = crc32c_sw(h_crc, bb);
-                                }
-                            }
+                            hash_add(&mut h_fnv, &mut h_crc, b'\t');
                         }
                         b'u' => {
                             // Parse 4 hex digits, handle surrogate pair, hash UTF‑8
@@ -7784,34 +7600,7 @@ pub mod json {
                                 let mut buf = [0u8; 4];
                                 let s = ch.encode_utf8(&mut buf);
                                 for &bb in s.as_bytes() {
-                                    fnv_add(&mut h_fnv, bb);
-                                    #[cfg(feature = "crc-key-hash")]
-                                    {
-                                        #[cfg(target_arch = "x86_64")]
-                                        {
-                                            h_crc = if std::is_x86_feature_detected!("sse4.2") {
-                                                unsafe { crc32c_u8_sse(h_crc, bb) }
-                                            } else {
-                                                crc32c_sw(h_crc, bb)
-                                            };
-                                        }
-                                        #[cfg(target_arch = "aarch64")]
-                                        {
-                                            h_crc =
-                                                if std::arch::is_aarch64_feature_detected!("crc") {
-                                                    unsafe { crc32c_u8_arm(h_crc, bb) }
-                                                } else {
-                                                    crc32c_sw(h_crc, bb)
-                                                };
-                                        }
-                                        #[cfg(not(any(
-                                            target_arch = "x86_64",
-                                            target_arch = "aarch64"
-                                        )))]
-                                        {
-                                            h_crc = crc32c_sw(h_crc, bb);
-                                        }
-                                    }
+                                    hash_add(&mut h_fnv, &mut h_crc, bb);
                                 }
                             } else {
                                 let (byte, line, col) =
@@ -7836,30 +7625,7 @@ pub mod json {
                         }
                     }
                 } else {
-                    fnv_add(&mut h_fnv, b);
-                    #[cfg(feature = "crc-key-hash")]
-                    {
-                        #[cfg(target_arch = "x86_64")]
-                        {
-                            h_crc = if std::is_x86_feature_detected!("sse4.2") {
-                                unsafe { crc32c_u8_sse(h_crc, b) }
-                            } else {
-                                crc32c_sw(h_crc, b)
-                            };
-                        }
-                        #[cfg(target_arch = "aarch64")]
-                        {
-                            h_crc = if std::arch::is_aarch64_feature_detected!("crc") {
-                                unsafe { crc32c_u8_arm(h_crc, b) }
-                            } else {
-                                crc32c_sw(h_crc, b)
-                            };
-                        }
-                        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                        {
-                            h_crc = crc32c_sw(h_crc, b);
-                        }
-                    }
+                    hash_add(&mut h_fnv, &mut h_crc, b);
                     i += 1;
                 }
             }
@@ -7925,8 +7691,9 @@ pub mod json {
                 return Err(Error::UnexpectedEof { byte, line, col });
             }
             match bytes[self.raw] {
-                b'{' => {
-                    if let Some((off, b'{')) = self.peek_struct()
+                opening @ (b'{' | b'[') => {
+                    if let Some((off, structural)) = self.peek_struct()
+                        && structural == opening
                         && off != self.raw
                     {
                         self.sync_to_raw(off);
@@ -7950,40 +7717,11 @@ pub mod json {
                         let (byte, line, col) =
                             pos_from_offset(self.input, self.raw.min(bytes.len()));
                         return Err(Error::WithPos {
-                            msg: "unclosed object",
-                            byte,
-                            line,
-                            col,
-                        });
-                    }
-                    Ok(())
-                }
-                b'[' => {
-                    if let Some((off, b'[')) = self.peek_struct()
-                        && off != self.raw
-                    {
-                        self.sync_to_raw(off);
-                    }
-                    let _ = self.next_struct();
-                    let mut depth: i32 = 1;
-                    while let Some((off, ch)) = self.next_struct() {
-                        match ch {
-                            b'{' | b'[' => depth += 1,
-                            b'}' | b']' => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    self.raw = off + 1;
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if depth != 0 {
-                        let (byte, line, col) =
-                            pos_from_offset(self.input, self.raw.min(bytes.len()));
-                        return Err(Error::WithPos {
-                            msg: "unclosed array",
+                            msg: if opening == b'{' {
+                                "unclosed object"
+                            } else {
+                                "unclosed array"
+                            },
                             byte,
                             line,
                             col,
@@ -8353,147 +8091,7 @@ pub mod json {
                         return Ok(StrRef::Borrowed(s));
                     }
                     // slow path: unescape into arena (supports surrogate pairs)
-                    let mut out = Vec::with_capacity(i - start);
-                    let mut j = start;
-                    while j < i {
-                        match b[j] {
-                            b'\\' => {
-                                j += 1;
-                                if j >= i {
-                                    let (byte, line, col) = pos_from_offset(self.input, j);
-                                    return Err(Error::EofEscape { byte, line, col });
-                                }
-                                let esc = b[j];
-                                j += 1;
-                                match esc {
-                                    b'"' => out.push(b'"'),
-                                    b'\\' => out.push(b'\\'),
-                                    b'/' => out.push(b'/'),
-                                    b'b' => out.push(0x08),
-                                    b'f' => out.push(0x0C),
-                                    b'n' => out.push(b'\n'),
-                                    b'r' => out.push(b'\r'),
-                                    b't' => out.push(b'\t'),
-                                    b'u' => {
-                                        if j + 4 > i {
-                                            let (byte, line, col) = pos_from_offset(self.input, j);
-                                            return Err(Error::EofHex { byte, line, col });
-                                        }
-                                        // Read high 16-bit code unit
-                                        let mut hi: u32 = 0;
-                                        for _ in 0..4 {
-                                            let h = b[j];
-                                            hi = (hi << 4)
-                                                | match h {
-                                                    b'0'..=b'9' => (h - b'0') as u32,
-                                                    b'a'..=b'f' => (h - b'a' + 10) as u32,
-                                                    b'A'..=b'F' => (h - b'A' + 10) as u32,
-                                                    _ => {
-                                                        let (byte, line, col) =
-                                                            pos_from_offset(self.input, j);
-                                                        return Err(Error::InvalidHex {
-                                                            byte,
-                                                            line,
-                                                            col,
-                                                        });
-                                                    }
-                                                };
-                                            j += 1;
-                                        }
-                                        let cp = if (0xD800..=0xDBFF).contains(&hi) {
-                                            // High surrogate: require a following \uDC00..\uDFFF
-                                            if j + 6 > i || b[j] != b'\\' || b[j + 1] != b'u' {
-                                                let (byte, line, col) =
-                                                    pos_from_offset(self.input, j.min(i));
-                                                return Err(Error::WithPos {
-                                                    msg: "expected low surrogate",
-                                                    byte,
-                                                    line,
-                                                    col,
-                                                });
-                                            }
-                                            j += 2; // skip \\u
-                                            let mut lo: u32 = 0;
-                                            for _ in 0..4 {
-                                                let h = b[j];
-                                                lo = (lo << 4)
-                                                    | match h {
-                                                        b'0'..=b'9' => (h - b'0') as u32,
-                                                        b'a'..=b'f' => (h - b'a' + 10) as u32,
-                                                        b'A'..=b'F' => (h - b'A' + 10) as u32,
-                                                        _ => {
-                                                            let (byte, line, col) =
-                                                                pos_from_offset(self.input, j);
-                                                            return Err(Error::InvalidHex {
-                                                                byte,
-                                                                line,
-                                                                col,
-                                                            });
-                                                        }
-                                                    };
-                                                j += 1;
-                                            }
-                                            if !(0xDC00..=0xDFFF).contains(&lo) {
-                                                let (byte, line, col) = pos_from_offset(
-                                                    self.input,
-                                                    j.saturating_sub(1),
-                                                );
-                                                return Err(Error::WithPos {
-                                                    msg: "invalid low surrogate",
-                                                    byte,
-                                                    line,
-                                                    col,
-                                                });
-                                            }
-                                            0x10000 + (((hi - 0xD800) << 10) | (lo - 0xDC00))
-                                        } else if (0xDC00..=0xDFFF).contains(&hi) {
-                                            let (byte, line, col) =
-                                                pos_from_offset(self.input, j.saturating_sub(1));
-                                            return Err(Error::WithPos {
-                                                msg: "unexpected low surrogate",
-                                                byte,
-                                                line,
-                                                col,
-                                            });
-                                        } else {
-                                            hi
-                                        };
-                                        let ch = char::from_u32(cp).ok_or_else(|| {
-                                            let (byte, line, col) =
-                                                pos_from_offset(self.input, j.saturating_sub(1));
-                                            Error::WithPos {
-                                                msg: "invalid codepoint",
-                                                byte,
-                                                line,
-                                                col,
-                                            }
-                                        })?;
-                                        let mut buf = [0u8; 4];
-                                        let n = ch.encode_utf8(&mut buf).len();
-                                        out.extend_from_slice(&buf[..n]);
-                                    }
-                                    _ => {
-                                        let (byte, line, col) =
-                                            pos_from_offset(self.input, j.saturating_sub(1));
-                                        return Err(Error::WithPos {
-                                            msg: "bad escape",
-                                            byte,
-                                            line,
-                                            col,
-                                        });
-                                    }
-                                }
-                            }
-                            x if x < 0x20 => {
-                                let (byte, line, col) = pos_from_offset(self.input, j);
-                                return Err(Error::ControlInString { byte, line, col });
-                            }
-                            x => {
-                                out.push(x);
-                                j += 1;
-                            }
-                        }
-                    }
+                    let out = unescape_json_segment(self.input, start, i, true)?;
                     let st = std::str::from_utf8(&out).map_err(|_| Error::InvalidUtf8)?;
                     let intern = arena.alloc_str(st.as_bytes());
                     self.raw = i + 1;
@@ -10325,6 +9923,47 @@ where
 ///
 /// Validates header and CRC64 incrementally and feeds each element `T` to the folder `f`,
 /// returning the final accumulator. Works for both compressed and uncompressed payloads.
+#[cfg(feature = "strict-safe")]
+struct DecodePanicDepthGuard;
+
+#[cfg(feature = "strict-safe")]
+impl DecodePanicDepthGuard {
+    fn enter() -> Self {
+        install_decode_panic_hook();
+        DECODE_PANIC_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+#[cfg(feature = "strict-safe")]
+impl Drop for DecodePanicDepthGuard {
+    fn drop(&mut self) {
+        DECODE_PANIC_DEPTH.with(|depth| {
+            let current = depth.get();
+            if current > 0 {
+                depth.set(current - 1);
+            }
+        });
+    }
+}
+
+#[cfg(feature = "strict-safe")]
+#[cold]
+fn decode_panic_error(type_name: &'static str, payload: &(dyn std::any::Any + Send)) -> Error {
+    if crate::debug_trace_enabled() {
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<non-string panic>");
+        eprintln!(
+            "norito.decode suppressed panic while decoding {}: {}",
+            type_name, msg
+        );
+    }
+    Error::decode_panic(type_name)
+}
+
 #[inline]
 pub(crate) fn guarded_try_deserialize<T, F>(f: F) -> Result<T, Error>
 where
@@ -10337,37 +9976,13 @@ where
 
     #[cfg(feature = "strict-safe")]
     {
-        install_decode_panic_hook();
-        struct PanicDepthGuard;
-        impl Drop for PanicDepthGuard {
-            fn drop(&mut self) {
-                DECODE_PANIC_DEPTH.with(|depth| {
-                    let current = depth.get();
-                    if current > 0 {
-                        depth.set(current - 1);
-                    }
-                });
-            }
-        }
-        DECODE_PANIC_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
-        let _guard = PanicDepthGuard;
+        let _guard = DecodePanicDepthGuard::enter();
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
             Ok(res) => res,
-            Err(payload) => {
-                if crate::debug_trace_enabled() {
-                    let msg = payload
-                        .downcast_ref::<&str>()
-                        .copied()
-                        .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
-                        .unwrap_or("<non-string panic>");
-                    eprintln!(
-                        "norito.decode suppressed panic while decoding {}: {}",
-                        std::any::type_name::<T>(),
-                        msg
-                    );
-                }
-                Err(Error::decode_panic(std::any::type_name::<T>()))
-            }
+            Err(payload) => Err(decode_panic_error(
+                std::any::type_name::<T>(),
+                payload.as_ref(),
+            )),
         }
     }
 }
@@ -10390,36 +10005,10 @@ pub(crate) fn guarded_try_deserialize_erased(
 
     #[cfg(feature = "strict-safe")]
     {
-        install_decode_panic_hook();
-        struct PanicDepthGuard;
-        impl Drop for PanicDepthGuard {
-            fn drop(&mut self) {
-                DECODE_PANIC_DEPTH.with(|depth| {
-                    let current = depth.get();
-                    if current > 0 {
-                        depth.set(current - 1);
-                    }
-                });
-            }
-        }
-        DECODE_PANIC_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
-        let _guard = PanicDepthGuard;
+        let _guard = DecodePanicDepthGuard::enter();
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)) {
             Ok(result) => result,
-            Err(payload) => {
-                if crate::debug_trace_enabled() {
-                    let msg = payload
-                        .downcast_ref::<&str>()
-                        .copied()
-                        .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
-                        .unwrap_or("<non-string panic>");
-                    eprintln!(
-                        "norito.decode suppressed panic while decoding {}: {}",
-                        type_name, msg
-                    );
-                }
-                Err(Error::decode_panic(type_name))
-            }
+            Err(payload) => Err(decode_panic_error(type_name, payload.as_ref())),
         }
     }
 }

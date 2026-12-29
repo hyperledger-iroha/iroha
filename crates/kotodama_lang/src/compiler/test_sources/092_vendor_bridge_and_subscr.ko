@@ -1,0 +1,12 @@
+
+seiyaku CompilerFixture {
+
+kotoage fn run(bytes payload) authorize("Admin") {
+  ledger::sccp::record(payload);
+  ledger::governance::submit_ballot(payload);
+  crypto::zk::submit_unshield(payload);
+  ledger::subscription::bill();
+  ledger::subscription::record_usage();
+}
+
+}

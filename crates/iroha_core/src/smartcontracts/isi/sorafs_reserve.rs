@@ -2609,6 +2609,15 @@ mod tests {
         AccountId::new(keypair.public_key().clone())
     }
 
+    fn reserve_accounts(seeds: [u8; 4]) -> [AccountId; 4] {
+        [
+            account(&keypair(seeds[0])),
+            account(&keypair(seeds[1])),
+            account(&keypair(seeds[2])),
+            account(&keypair(seeds[3])),
+        ]
+    }
+
     fn asset_definition() -> AssetDefinitionId {
         AssetDefinitionId::new(
             DomainId::try_new("reserve", "universal").expect("reserve domain"),
@@ -2729,6 +2738,32 @@ mod tests {
         }
     }
 
+    fn provider_account_fixture(
+        transaction: &StateTransaction<'_, '_>,
+        provider_id: ProviderId,
+        provider_account: &AccountId,
+    ) -> ReserveProviderAccountV1 {
+        ReserveProviderAccountV1 {
+            terms: terms_for(provider_id, provider_account.clone()),
+            policy_digest: read_policy(transaction.world())
+                .expect("read active policy")
+                .expect("active policy")
+                .policy_digest,
+            revision: 1,
+            reserve_balance: XorQuantity::zero(),
+            debt_principal: XorQuantity::zero(),
+            accrued_interest: XorQuantity::zero(),
+            credit_cap: xor_micro(1_000_000_000),
+            lifecycle_stage: ReserveLifecycleStage::Warning,
+            days_past_due: 0,
+            pending_movements: 0,
+            open_appeals: 0,
+            rent_charged_through_unix: NOW + 1,
+            interest_accrued_at_unix: NOW + 1,
+            updated_at_unix: NOW + 1,
+        }
+    }
+
     fn block_header_at(height: u64, now_unix: u64) -> BlockHeader {
         BlockHeader::new(
             height.try_into().expect("nonzero fixture block height"),
@@ -2756,6 +2791,66 @@ mod tests {
         Ok(())
     }
 
+    fn commit_policy_fixture(
+        state: &mut State,
+        governance: &AccountId,
+        configured: ReserveAuthorityPolicyV1,
+        height: u64,
+        now_unix: u64,
+    ) -> Result<(), InstructionExecutionError> {
+        transact(state, height, now_unix, |transaction| {
+            SetSorafsReservePolicy::new(configured).execute(governance, transaction)
+        })
+    }
+
+    fn register_provider_fixture(
+        state: &mut State,
+        governance: &AccountId,
+        provider: &AccountId,
+        configured: ReserveAuthorityPolicyV1,
+    ) -> Result<[u8; 32], InstructionExecutionError> {
+        let policy_digest = configured.digest().expect("reserve policy digest");
+        transact(state, 1, NOW, |transaction| {
+            SetSorafsReservePolicy::new(configured).execute(governance, transaction)?;
+            RegisterSorafsReserveAccount::new(terms(provider.clone()), policy_digest)
+                .execute(governance, transaction)
+        })?;
+        Ok(policy_digest)
+    }
+
+    fn committed_policy_state_fixture(
+        [governance, provider, custody, treasury]: [&AccountId; 4],
+    ) -> State {
+        let mut state = state_fixture(governance, provider, custody, treasury);
+        let configured = policy(1, None, custody.clone(), treasury.clone(), governance);
+        commit_policy_fixture(&mut state, governance, configured, 1, NOW)
+            .expect("commit reserve policy fixture");
+        state
+    }
+
+    fn reserve_budget_overflows(key_limit_context: &str) -> [Result<(), QueryExecutionFail>; 3] {
+        let mut read_budget = ReserveEventQueryBudgetV1::default();
+        read_budget
+            .inspect_storage_probe(1, None, RESERVE_QUERY_MAX_EVENT_READ_BYTES_V1)
+            .expect("exact reserve query read-byte ceiling is accepted");
+        let read_bytes = read_budget.inspect_storage_probe(1, None, 1);
+        let mut probe_budget = ReserveEventQueryBudgetV1::default();
+        for _ in 0..RESERVE_QUERY_MAX_EVENT_STORAGE_PROBES_V1 {
+            probe_budget
+                .inspect_storage_probe(1, None, 0)
+                .expect("exact reserve query storage-probe ceiling is accepted");
+        }
+        let storage_probes = probe_budget.inspect_storage_probe(1, None, 0);
+        let mut key_budget = ReserveEventQueryBudgetV1::default();
+        for _ in 0..128 {
+            key_budget
+                .inspect_storage_probe(RESERVE_QUERY_MAX_EVENT_PROBE_KEY_BYTES_V1, None, 0)
+                .expect(key_limit_context);
+        }
+        let key_bytes = key_budget.inspect_storage_probe(1, None, 0);
+        [read_bytes, storage_probes, key_bytes]
+    }
+
     fn reserve_asset_balance(state: &State, owner: &AccountId) -> XorQuantity {
         let view = state.view();
         let asset_id = AssetId::of(asset_definition(), owner.clone());
@@ -2771,10 +2866,7 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn pending_operations_survive_concurrency_and_policy_rotation() {
-        let governance = account(&keypair(0x71));
-        let provider = account(&keypair(0x72));
-        let custody = account(&keypair(0x73));
-        let treasury = account(&keypair(0x74));
+        let [governance, provider, custody, treasury] = reserve_accounts([0x71, 0x72, 0x73, 0x74]);
         let state = state_fixture(&governance, &provider, &custody, &treasury);
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, NOW * 1_000, 0);
         let mut block = state.block(header);
@@ -2995,18 +3087,13 @@ mod tests {
 
     #[test]
     fn committed_record_queries_are_finalized_exclusive_and_deterministic() {
-        let governance = account(&keypair(0x81));
-        let provider = account(&keypair(0x82));
-        let custody = account(&keypair(0x83));
-        let treasury = account(&keypair(0x84));
+        let [governance, provider, custody, treasury] = reserve_accounts([0x81, 0x82, 0x83, 0x84]);
         let mut state = state_fixture(&governance, &provider, &custody, &treasury);
         let mut first = policy(1, None, custody, treasury, &governance);
         first.max_open_appeals_per_provider = 4;
         let first_digest = first.digest().expect("reserve policy digest");
-        transact(&mut state, 1, NOW, |transaction| {
-            SetSorafsReservePolicy::new(first).execute(&governance, transaction)
-        })
-        .expect("commit reserve policy");
+        commit_policy_fixture(&mut state, &governance, first, 1, NOW)
+            .expect("commit reserve policy");
 
         let provider_ids = [
             ProviderId::new([0x61; 32]),
@@ -3167,22 +3254,10 @@ mod tests {
 
     #[test]
     fn committed_record_queries_enforce_limits_budgets_and_corruption_checks() {
-        let governance = account(&keypair(0x85));
-        let provider = account(&keypair(0x86));
-        let custody = account(&keypair(0x87));
-        let treasury = account(&keypair(0x88));
+        let [governance, provider, custody, treasury] = reserve_accounts([0x85, 0x86, 0x87, 0x88]);
+        let accounts = [&governance, &provider, &custody, &treasury];
 
-        let build_policy_state = || {
-            let mut state = state_fixture(&governance, &provider, &custody, &treasury);
-            let first = policy(1, None, custody.clone(), treasury.clone(), &governance);
-            transact(&mut state, 1, NOW, |transaction| {
-                SetSorafsReservePolicy::new(first).execute(&governance, transaction)
-            })
-            .expect("commit reserve policy fixture");
-            state
-        };
-
-        let state = build_policy_state();
+        let state = committed_policy_state_fixture(accounts);
         let view = state.view();
         for invalid_limit in [0, RESERVE_QUERY_MAX_ITEMS_V1 + 1] {
             assert!(matches!(
@@ -3199,32 +3274,14 @@ mod tests {
             ));
         }
 
-        let mut maximum_page = build_policy_state();
+        let mut maximum_page = committed_policy_state_fixture(accounts);
         {
             let header = block_header_at(2, NOW + 1);
             let mut block = maximum_page.block(header.clone());
             let mut transaction = block.transaction();
             for marker in 1_u8..=129 {
                 let provider_id = ProviderId::new([marker; 32]);
-                let account = ReserveProviderAccountV1 {
-                    terms: terms_for(provider_id, provider.clone()),
-                    policy_digest: read_policy(transaction.world())
-                        .expect("read active policy")
-                        .expect("active policy")
-                        .policy_digest,
-                    revision: 1,
-                    reserve_balance: XorQuantity::zero(),
-                    debt_principal: XorQuantity::zero(),
-                    accrued_interest: XorQuantity::zero(),
-                    credit_cap: xor_micro(1_000_000_000),
-                    lifecycle_stage: ReserveLifecycleStage::Warning,
-                    days_past_due: 0,
-                    pending_movements: 0,
-                    open_appeals: 0,
-                    rent_charged_through_unix: NOW + 1,
-                    interest_accrued_at_unix: NOW + 1,
-                    updated_at_unix: NOW + 1,
-                };
+                let account = provider_account_fixture(&transaction, provider_id, &provider);
                 transaction.world.smart_contract_state.insert(
                     provider_key(provider_id),
                     encode_state(&account, "maximum reserve provider page")
@@ -3258,31 +3315,15 @@ mod tests {
         assert!(maximum.has_more);
         assert_eq!(maximum.next_after, Some(ProviderId::new([128; 32])));
 
-        let mut mismatched_key = build_policy_state();
+        let mut mismatched_key = committed_policy_state_fixture(accounts);
         {
             let header = block_header_at(2, NOW + 1);
             let mut block = mismatched_key.block(header.clone());
             let mut transaction = block.transaction();
-            let mut account = ReserveProviderAccountV1 {
-                terms: terms_for(ProviderId::new([0x21; 32]), provider.clone()),
-                policy_digest: read_policy(transaction.world())
-                    .expect("read active policy")
-                    .expect("active policy")
-                    .policy_digest,
-                revision: 1,
-                reserve_balance: XorQuantity::zero(),
-                debt_principal: XorQuantity::zero(),
-                accrued_interest: XorQuantity::zero(),
-                credit_cap: xor_micro(1_000_000),
-                lifecycle_stage: ReserveLifecycleStage::Warning,
-                days_past_due: 0,
-                pending_movements: 0,
-                open_appeals: 0,
-                rent_charged_through_unix: NOW + 1,
-                interest_accrued_at_unix: NOW + 1,
-                updated_at_unix: NOW + 1,
-            };
+            let mut account =
+                provider_account_fixture(&transaction, ProviderId::new([0x21; 32]), &provider);
             account.terms.provider_id = ProviderId::new([0x22; 32]);
+            account.credit_cap = xor_micro(1_000_000);
             transaction.world.smart_contract_state.insert(
                 provider_key(ProviderId::new([0x21; 32])),
                 encode_state(&account, "mismatched reserve provider")
@@ -3297,7 +3338,7 @@ mod tests {
             Err(QueryExecutionFail::Conversion(message)) if message.contains("key does not match")
         ));
 
-        let mut oversized_record = build_policy_state();
+        let mut oversized_record = committed_policy_state_fixture(accounts);
         {
             let header = block_header_at(2, NOW + 1);
             let mut block = oversized_record.block(header.clone());
@@ -3325,32 +3366,18 @@ mod tests {
             Err(QueryExecutionFail::Conversion(message)) if message.contains("record page encodes")
         ));
 
-        let mut read_budget = ReserveEventQueryBudgetV1::default();
-        read_budget
-            .inspect_storage_probe(1, None, RESERVE_QUERY_MAX_EVENT_READ_BYTES_V1)
-            .expect("exact reserve query read-byte ceiling is accepted");
+        let [read_bytes, storage_probes, key_bytes] =
+            reserve_budget_overflows("exact reserve query key-byte ceiling is accepted");
         assert!(matches!(
-            read_budget.inspect_storage_probe(1, None, 1),
+            read_bytes,
             Err(QueryExecutionFail::Conversion(message)) if message.contains("read bytes")
         ));
-        let mut probe_budget = ReserveEventQueryBudgetV1::default();
-        for _ in 0..RESERVE_QUERY_MAX_EVENT_STORAGE_PROBES_V1 {
-            probe_budget
-                .inspect_storage_probe(1, None, 0)
-                .expect("exact reserve query storage-probe ceiling is accepted");
-        }
         assert!(matches!(
-            probe_budget.inspect_storage_probe(1, None, 0),
+            storage_probes,
             Err(QueryExecutionFail::Conversion(message)) if message.contains("storage probes")
         ));
-        let mut key_budget = ReserveEventQueryBudgetV1::default();
-        for _ in 0..128 {
-            key_budget
-                .inspect_storage_probe(RESERVE_QUERY_MAX_EVENT_PROBE_KEY_BYTES_V1, None, 0)
-                .expect("exact reserve query key-byte ceiling is accepted");
-        }
         assert!(matches!(
-            key_budget.inspect_storage_probe(1, None, 0),
+            key_bytes,
             Err(QueryExecutionFail::Conversion(message)) if message.contains("probed key bytes")
         ));
     }
@@ -3452,19 +3479,11 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn provider_event_projection_uses_exact_authoritative_after_state() {
-        let governance = account(&keypair(0x8B));
-        let provider = account(&keypair(0x8C));
-        let custody = account(&keypair(0x8D));
-        let treasury = account(&keypair(0x8E));
+        let [governance, provider, custody, treasury] = reserve_accounts([0x8B, 0x8C, 0x8D, 0x8E]);
         let mut state = state_fixture(&governance, &provider, &custody, &treasury);
         let first = policy(1, None, custody, treasury, &governance);
-        let first_digest = first.digest().expect("reserve policy digest");
-        transact(&mut state, 1, NOW, |transaction| {
-            SetSorafsReservePolicy::new(first).execute(&governance, transaction)?;
-            RegisterSorafsReserveAccount::new(terms(provider.clone()), first_digest)
-                .execute(&governance, transaction)
-        })
-        .expect("activate policy and register reserve provider");
+        let first_digest = register_provider_fixture(&mut state, &governance, &provider, first)
+            .expect("activate policy and register reserve provider");
 
         let lifecycle_at = NOW + RESERVE_RENT_BILLING_PERIOD_SECONDS_V1 + 31 * 86_400;
         let header = block_header_at(2, lifecycle_at);
@@ -3628,17 +3647,12 @@ mod tests {
 
     #[test]
     fn committed_event_query_is_finalized_cursor_bounded_and_deterministic() {
-        let governance = account(&keypair(0x75));
-        let provider = account(&keypair(0x76));
-        let custody = account(&keypair(0x77));
-        let treasury = account(&keypair(0x78));
+        let [governance, provider, custody, treasury] = reserve_accounts([0x75, 0x76, 0x77, 0x78]);
         let mut state = state_fixture(&governance, &provider, &custody, &treasury);
         let first = policy(1, None, custody, treasury, &governance);
         let first_digest = first.digest().expect("reserve policy digest");
-        transact(&mut state, 1, NOW, |transaction| {
-            SetSorafsReservePolicy::new(first).execute(&governance, transaction)
-        })
-        .expect("commit reserve policy");
+        commit_policy_fixture(&mut state, &governance, first, 1, NOW)
+            .expect("commit reserve policy");
         transact(&mut state, 2, NOW + 1, |transaction| {
             RegisterSorafsReserveAccount::new(terms(provider.clone()), first_digest)
                 .execute(&governance, transaction)?;
@@ -3751,16 +3765,11 @@ mod tests {
 
     #[test]
     fn committed_event_query_accepts_maximum_page_with_full_metering() {
-        let governance = account(&keypair(0x7D));
-        let provider = account(&keypair(0x7E));
-        let custody = account(&keypair(0x7F));
-        let treasury = account(&keypair(0x80));
+        let [governance, provider, custody, treasury] = reserve_accounts([0x7D, 0x7E, 0x7F, 0x80]);
         let mut state = state_fixture(&governance, &provider, &custody, &treasury);
         let first = policy(1, None, custody, treasury, &governance);
-        transact(&mut state, 1, NOW, |transaction| {
-            SetSorafsReservePolicy::new(first).execute(&governance, transaction)
-        })
-        .expect("commit reserve policy");
+        commit_policy_fixture(&mut state, &governance, first, 1, NOW)
+            .expect("commit reserve policy");
 
         let header = block_header_at(2, NOW + 1);
         let mut block = state.block(header.clone());
@@ -3822,22 +3831,10 @@ mod tests {
 
     #[test]
     fn committed_event_queries_fail_closed_on_corruption_and_resource_exhaustion() {
-        let governance = account(&keypair(0x79));
-        let provider = account(&keypair(0x7A));
-        let custody = account(&keypair(0x7B));
-        let treasury = account(&keypair(0x7C));
+        let [governance, provider, custody, treasury] = reserve_accounts([0x79, 0x7A, 0x7B, 0x7C]);
+        let accounts = [&governance, &provider, &custody, &treasury];
 
-        let build_policy_state = || {
-            let mut state = state_fixture(&governance, &provider, &custody, &treasury);
-            let first = policy(1, None, custody.clone(), treasury.clone(), &governance);
-            transact(&mut state, 1, NOW, |transaction| {
-                SetSorafsReservePolicy::new(first).execute(&governance, transaction)
-            })
-            .expect("commit reserve policy fixture");
-            state
-        };
-
-        let mut missing_head = build_policy_state();
+        let mut missing_head = committed_policy_state_fixture(accounts);
         {
             let header = block_header_at(2, NOW + 1);
             let mut block = missing_head.block(header.clone());
@@ -3860,7 +3857,7 @@ mod tests {
             Err(QueryExecutionFail::Conversion(_))
         ));
 
-        let mut oversized = build_policy_state();
+        let mut oversized = committed_policy_state_fixture(accounts);
         {
             let header = block_header_at(2, NOW + 1);
             let mut block = oversized.block(header.clone());
@@ -3878,7 +3875,7 @@ mod tests {
             Err(QueryExecutionFail::Conversion(_))
         ));
 
-        let mut orphan = build_policy_state();
+        let mut orphan = committed_policy_state_fixture(accounts);
         {
             let header = block_header_at(2, NOW + 1);
             let mut block = orphan.block(header.clone());
@@ -3902,34 +3899,15 @@ mod tests {
             Err(QueryExecutionFail::Conversion(_))
         ));
 
-        let mut read_budget = ReserveEventQueryBudgetV1::default();
-        read_budget
-            .inspect_storage_probe(1, None, RESERVE_QUERY_MAX_EVENT_READ_BYTES_V1)
-            .expect("exact reserve query read-byte ceiling is accepted");
+        let [read_bytes, storage_probes, key_bytes] =
+            reserve_budget_overflows("exact reserve query total key-byte ceiling is accepted");
+        assert!(matches!(read_bytes, Err(QueryExecutionFail::Conversion(_))));
         assert!(matches!(
-            read_budget.inspect_storage_probe(1, None, 1),
-            Err(QueryExecutionFail::Conversion(_))
-        ));
-
-        let mut probe_budget = ReserveEventQueryBudgetV1::default();
-        for _ in 0..RESERVE_QUERY_MAX_EVENT_STORAGE_PROBES_V1 {
-            probe_budget
-                .inspect_storage_probe(1, None, 0)
-                .expect("exact reserve query storage-probe ceiling is accepted");
-        }
-        assert!(matches!(
-            probe_budget.inspect_storage_probe(1, None, 0),
+            storage_probes,
             Err(QueryExecutionFail::Conversion(message)) if message.contains("storage probes")
         ));
-
-        let mut key_budget = ReserveEventQueryBudgetV1::default();
-        for _ in 0..128 {
-            key_budget
-                .inspect_storage_probe(RESERVE_QUERY_MAX_EVENT_PROBE_KEY_BYTES_V1, None, 0)
-                .expect("exact reserve query total key-byte ceiling is accepted");
-        }
         assert!(matches!(
-            key_budget.inspect_storage_probe(1, None, 0),
+            key_bytes,
             Err(QueryExecutionFail::Conversion(message)) if message.contains("probed key bytes")
         ));
         assert!(matches!(
@@ -3944,10 +3922,7 @@ mod tests {
 
     #[test]
     fn initial_policy_activation_rejects_a_nonempty_reserve_namespace_atomically() {
-        let governance = account(&keypair(0x91));
-        let provider = account(&keypair(0x92));
-        let custody = account(&keypair(0x93));
-        let treasury = account(&keypair(0x94));
+        let [governance, provider, custody, treasury] = reserve_accounts([0x91, 0x92, 0x93, 0x94]);
         let mut state = state_fixture(&governance, &provider, &custody, &treasury);
         let legacy_key =
             StatePath::from_str("sorafs_reserve_policy_v1").expect("legacy fixture key is valid");
@@ -3986,10 +3961,7 @@ mod tests {
 
     #[test]
     fn rent_charge_advances_only_due_periods_in_bounded_catchup_batches() {
-        let governance = account(&keypair(0xC1));
-        let provider = account(&keypair(0xC2));
-        let custody = account(&keypair(0xC3));
-        let treasury = account(&keypair(0xC4));
+        let [governance, provider, custody, treasury] = reserve_accounts([0xC1, 0xC2, 0xC3, 0xC4]);
         let mut state = state_fixture_with_provider_balance(
             &governance,
             &provider,
@@ -3998,13 +3970,9 @@ mod tests {
             quantity_micro(2_000_000_000),
         );
         let configured = policy(1, None, custody.clone(), treasury.clone(), &governance);
-        let policy_digest = configured.digest().expect("reserve policy digest");
-        transact(&mut state, 1, NOW, |transaction| {
-            SetSorafsReservePolicy::new(configured).execute(&governance, transaction)?;
-            RegisterSorafsReserveAccount::new(terms(provider), policy_digest)
-                .execute(&governance, transaction)
-        })
-        .expect("activate policy and register provider");
+        let policy_digest =
+            register_provider_fixture(&mut state, &governance, &provider, configured)
+                .expect("activate policy and register provider");
 
         let catchup_at = NOW + 13 * RESERVE_RENT_BILLING_PERIOD_SECONDS_V1;
         transact(&mut state, 2, catchup_at, |transaction| {
@@ -4067,10 +4035,7 @@ mod tests {
 
     #[test]
     fn exact_balance_charge_succeeds_and_stale_revision_cannot_double_settle() {
-        let governance = account(&keypair(0xC5));
-        let provider = account(&keypair(0xC6));
-        let custody = account(&keypair(0xC7));
-        let treasury = account(&keypair(0xC8));
+        let [governance, provider, custody, treasury] = reserve_accounts([0xC5, 0xC6, 0xC7, 0xC8]);
         let configured = policy(1, None, custody, treasury, &governance);
         let rent = configured
             .economics
@@ -4090,13 +4055,9 @@ mod tests {
             &configured.treasury_account,
             rent.clone().into_quantity(),
         );
-        let policy_digest = configured.digest().expect("reserve policy digest");
-        transact(&mut state, 1, NOW, |transaction| {
-            SetSorafsReservePolicy::new(configured).execute(&governance, transaction)?;
-            RegisterSorafsReserveAccount::new(terms(provider.clone()), policy_digest)
-                .execute(&governance, transaction)
-        })
-        .expect("activate policy and register exact-balance provider");
+        let policy_digest =
+            register_provider_fixture(&mut state, &governance, &provider, configured)
+                .expect("activate policy and register exact-balance provider");
 
         let due_at = NOW + RESERVE_RENT_BILLING_PERIOD_SECONDS_V1;
         transact(&mut state, 2, due_at, |transaction| {
@@ -4129,19 +4090,12 @@ mod tests {
 
     #[test]
     fn lifecycle_uses_exact_anchor_age_and_rejects_noop_or_timestamp_regression() {
-        let governance = account(&keypair(0xD1));
-        let provider = account(&keypair(0xD2));
-        let custody = account(&keypair(0xD3));
-        let treasury = account(&keypair(0xD4));
+        let [governance, provider, custody, treasury] = reserve_accounts([0xD1, 0xD2, 0xD3, 0xD4]);
         let mut state = state_fixture(&governance, &provider, &custody, &treasury);
         let configured = policy(1, None, custody, treasury, &governance);
-        let policy_digest = configured.digest().expect("reserve policy digest");
-        transact(&mut state, 1, NOW, |transaction| {
-            SetSorafsReservePolicy::new(configured).execute(&governance, transaction)?;
-            RegisterSorafsReserveAccount::new(terms(provider), policy_digest)
-                .execute(&governance, transaction)
-        })
-        .expect("activate policy and register provider");
+        let policy_digest =
+            register_provider_fixture(&mut state, &governance, &provider, configured)
+                .expect("activate policy and register provider");
         let baseline = read_provider(state.view().world(), PROVIDER_ID)
             .expect("read provider baseline")
             .expect("provider exists");
@@ -4200,10 +4154,7 @@ mod tests {
 
     #[test]
     fn lifecycle_requires_anchor_advancement_for_zero_or_funded_rent_periods() {
-        let governance = account(&keypair(0xD5));
-        let provider = account(&keypair(0xD6));
-        let custody = account(&keypair(0xD7));
-        let treasury = account(&keypair(0xD8));
+        let [governance, provider, custody, treasury] = reserve_accounts([0xD5, 0xD6, 0xD7, 0xD8]);
         let mut state = state_fixture_with_provider_balance(
             &governance,
             &provider,
@@ -4323,17 +4274,12 @@ mod tests {
 
     #[test]
     fn failed_transfer_and_finalized_timestamp_rollback_preserve_rent_anchor() {
-        let governance = account(&keypair(0xC9));
-        let provider = account(&keypair(0xCA));
-        let custody = account(&keypair(0xCB));
-        let treasury = account(&keypair(0xCC));
+        let [governance, provider, custody, treasury] = reserve_accounts([0xC9, 0xCA, 0xCB, 0xCC]);
         let mut state = state_fixture(&governance, &provider, &custody, &treasury);
         let configured = policy(1, None, custody.clone(), treasury.clone(), &governance);
         let policy_digest = configured.digest().expect("reserve policy digest");
-        transact(&mut state, 1, NOW - 100, |transaction| {
-            SetSorafsReservePolicy::new(configured).execute(&governance, transaction)
-        })
-        .expect("activate reserve policy");
+        commit_policy_fixture(&mut state, &governance, configured, 1, NOW - 100)
+            .expect("activate reserve policy");
         transact(&mut state, 2, NOW, |transaction| {
             RegisterSorafsReserveAccount::new(terms(provider.clone()), policy_digest)
                 .execute(&governance, transaction)
@@ -4383,19 +4329,12 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn every_provider_mutation_rejects_regressed_block_time() {
-        let governance = account(&keypair(0xE1));
-        let provider = account(&keypair(0xE2));
-        let custody = account(&keypair(0xE3));
-        let treasury = account(&keypair(0xE4));
+        let [governance, provider, custody, treasury] = reserve_accounts([0xE1, 0xE2, 0xE3, 0xE4]);
         let mut state = state_fixture(&governance, &provider, &custody, &treasury);
         let configured = policy(1, None, custody, treasury, &governance);
-        let policy_digest = configured.digest().expect("reserve policy digest");
-        transact(&mut state, 1, NOW, |transaction| {
-            SetSorafsReservePolicy::new(configured).execute(&governance, transaction)?;
-            RegisterSorafsReserveAccount::new(terms(provider.clone()), policy_digest)
-                .execute(&governance, transaction)
-        })
-        .expect("activate policy and register provider");
+        let policy_digest =
+            register_provider_fixture(&mut state, &governance, &provider, configured)
+                .expect("activate policy and register provider");
 
         let updated_at = NOW + 100;
         transact(&mut state, 2, updated_at, |transaction| {
@@ -4592,18 +4531,13 @@ mod tests {
 
     #[test]
     fn policy_rotation_rejects_regressed_activation_time() {
-        let governance = account(&keypair(0xED));
-        let provider = account(&keypair(0xEE));
-        let custody = account(&keypair(0xEF));
-        let treasury = account(&keypair(0xF0));
+        let [governance, provider, custody, treasury] = reserve_accounts([0xED, 0xEE, 0xEF, 0xF0]);
         let mut state = state_fixture(&governance, &provider, &custody, &treasury);
         let activated_at = NOW + 100;
         let first = policy(1, None, custody.clone(), treasury.clone(), &governance);
         let first_digest = first.digest().expect("first reserve policy digest");
-        transact(&mut state, 1, activated_at, |transaction| {
-            SetSorafsReservePolicy::new(first).execute(&governance, transaction)
-        })
-        .expect("activate first reserve policy");
+        commit_policy_fixture(&mut state, &governance, first, 1, activated_at)
+            .expect("activate first reserve policy");
         let baseline = read_reserve_state(state.view().world())
             .expect("read baseline reserve state")
             .expect("reserve state exists");
@@ -4637,10 +4571,8 @@ mod tests {
 
     #[test]
     fn exact_service_authorities_and_decision_cas_fail_without_mutation() {
-        let governance = account(&keypair(0xA1));
-        let provider = account(&keypair(0xA2));
-        let decision = account(&keypair(0xA3));
-        let operations = account(&keypair(0xA4));
+        let [governance, provider, decision, operations] =
+            reserve_accounts([0xA1, 0xA2, 0xA3, 0xA4]);
         let state = state_fixture(&governance, &provider, &decision, &operations);
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, NOW * 1_000, 0);
         let mut block = state.block(header);

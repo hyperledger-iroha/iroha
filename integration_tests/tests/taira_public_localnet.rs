@@ -1956,7 +1956,12 @@ fn apply_packet_impairment(root: &mut Table, percent: u8) -> Result<()> {
     Ok(())
 }
 
-fn override_localnet_transaction_ttl(out_dir: &Path, peers: u16, ttl_ms: i64) -> Result<()> {
+fn override_localnet_config(
+    out_dir: &Path,
+    peers: u16,
+    ttl_ms: i64,
+    packet_loss_percent: u8,
+) -> Result<()> {
     for idx in 0..peers {
         let config_path = out_dir.join(format!("peer{idx}.toml"));
         let config_text = fs::read_to_string(&config_path)
@@ -1967,6 +1972,7 @@ fn override_localnet_transaction_ttl(out_dir: &Path, peers: u16, ttl_ms: i64) ->
             .as_table_mut()
             .ok_or_else(|| eyre!("peer config root must be a TOML table"))?;
         apply_queue_transaction_ttl(root, ttl_ms)?;
+        apply_packet_impairment(root, packet_loss_percent)?;
         fs::write(
             &config_path,
             toml::to_string(&parsed).expect("serialize peer config TOML"),
@@ -1989,26 +1995,6 @@ fn override_localnet_transaction_ttl(out_dir: &Path, peers: u16, ttl_ms: i64) ->
     )
     .wrap_err_with(|| format!("write client config {}", client_path.display()))?;
 
-    Ok(())
-}
-
-fn override_localnet_packet_impairment(out_dir: &Path, peers: u16, percent: u8) -> Result<()> {
-    for idx in 0..peers {
-        let config_path = out_dir.join(format!("peer{idx}.toml"));
-        let config_text = fs::read_to_string(&config_path)
-            .wrap_err_with(|| format!("read peer config {}", config_path.display()))?;
-        let mut parsed: TomlValue = toml::from_str(&config_text)
-            .wrap_err_with(|| format!("parse peer config {}", config_path.display()))?;
-        let root = parsed
-            .as_table_mut()
-            .ok_or_else(|| eyre!("peer config root must be a TOML table"))?;
-        apply_packet_impairment(root, percent)?;
-        fs::write(
-            &config_path,
-            toml::to_string(&parsed).expect("serialize peer config TOML"),
-        )
-        .wrap_err_with(|| format!("write peer config {}", config_path.display()))?;
-    }
     Ok(())
 }
 
@@ -2435,31 +2421,14 @@ fn validator_restart_catchup_target_saturates_at_zero() {
 #[test]
 fn warning_state_logs_first_and_every_interval_for_stalls() {
     let mut warning_state = JoinerCatchupWarningState::default();
-    let first = warning_state.on_stalled();
-    let second = warning_state.on_stalled();
-    let third = warning_state.on_stalled();
-    let fourth = warning_state.on_stalled();
-    let fifth = warning_state.on_stalled();
-    assert!(should_log_on_first_and_every_nth(
-        first,
-        JOINER_STALL_LOG_EVERY
-    ));
-    assert!(!should_log_on_first_and_every_nth(
-        second,
-        JOINER_STALL_LOG_EVERY
-    ));
-    assert!(!should_log_on_first_and_every_nth(
-        third,
-        JOINER_STALL_LOG_EVERY
-    ));
-    assert!(!should_log_on_first_and_every_nth(
-        fourth,
-        JOINER_STALL_LOG_EVERY
-    ));
-    assert!(should_log_on_first_and_every_nth(
-        fifth,
-        JOINER_STALL_LOG_EVERY
-    ));
+    for expected in [true, false, false, false, true] {
+        let count = warning_state.on_stalled();
+        assert_eq!(
+            should_log_on_first_and_every_nth(count, JOINER_STALL_LOG_EVERY),
+            expected,
+            "stall count {count}"
+        );
+    }
 }
 
 #[test]
@@ -3118,8 +3087,8 @@ fn write_summary(
 }
 
 fn finalize_result(temp_dir: TempDir, context: &str, result: Result<()>) -> Result<()> {
-    if let Err(err) = result {
-        if let Some(reason) = sandbox::sandbox_reason(&err) {
+    if let Err(err) = &result {
+        if let Some(reason) = sandbox::sandbox_reason(err) {
             // Developer runs may still skip a sandbox-denied localnet, but CI
             // and release corridors set `IROHA_TEST_REQUIRE_NETWORK=1`. Reuse
             // the shared parser so malformed values and required-network
@@ -3128,14 +3097,6 @@ fn finalize_result(temp_dir: TempDir, context: &str, result: Result<()>) -> Resu
             eprintln!("sandbox restriction detected while running {context}; skipping ({reason})");
             return Ok(());
         }
-        if std::env::var_os("IROHA_TAIRA_KEEP_LOCALNET").is_some() {
-            eprintln!(
-                "keeping localnet artifacts at {}",
-                temp_dir.path().display()
-            );
-            let _ = temp_dir.keep();
-        }
-        return Err(err);
     }
     if std::env::var_os("IROHA_TAIRA_KEEP_LOCALNET").is_some() {
         eprintln!(
@@ -3144,7 +3105,7 @@ fn finalize_result(temp_dir: TempDir, context: &str, result: Result<()>) -> Resu
         );
         let _ = temp_dir.keep();
     }
-    Ok(())
+    result
 }
 
 fn env_u64(key: &str, default: u64, min: u64) -> u64 {
@@ -3243,8 +3204,12 @@ fn generate_localnet(
         "kagami localnet failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    override_localnet_transaction_ttl(out_dir, peers, LOCALNET_TRANSACTION_TTL_MS)?;
-    override_localnet_packet_impairment(out_dir, peers, packet_loss_percent)?;
+    override_localnet_config(
+        out_dir,
+        peers,
+        LOCALNET_TRANSACTION_TTL_MS,
+        packet_loss_percent,
+    )?;
     Ok(GeneratedLocalnetEvidence {
         kagami_binary_path: kagami_bin,
         kagami_binary_blake2b_256,
@@ -3569,10 +3534,8 @@ fn status_with_view_changes(view_changes: u32) -> iroha::client::Status {
 
 #[test]
 fn view_change_tracker_accumulates_each_validator_across_restart_resets() {
-    let mut first = iroha::client::Status::default();
-    first.view_changes = 10;
-    let mut second = iroha::client::Status::default();
-    second.view_changes = 5;
+    let mut first = status_with_view_changes(10);
+    let mut second = status_with_view_changes(5);
     let baseline = vec![(0, first.clone()), (1, second.clone())];
     let mut tracker = ViewChangeTracker::new(3);
     tracker.establish_baseline(&baseline);
@@ -3580,8 +3543,7 @@ fn view_change_tracker_accumulates_each_validator_across_restart_resets() {
 
     first.view_changes = 13;
     second.view_changes = 7;
-    let mut newly_observed = iroha::client::Status::default();
-    newly_observed.view_changes = 4;
+    let newly_observed = status_with_view_changes(4);
     tracker.observe(&[(0, first.clone()), (1, second.clone()), (2, newly_observed)]);
     assert_eq!(tracker.total_since_baseline(), 9);
 
@@ -3797,28 +3759,33 @@ fn simulation_summary_json_records_release_profile_and_status_evidence() {
     let object = value
         .as_object()
         .expect("summary must render to JSON object");
-    assert_eq!(
-        object.get("seed").and_then(norito::json::Value::as_str),
-        Some("taira-public-sim")
-    );
-    assert_eq!(
-        object
-            .get("workspace_source_manifest_sha256")
-            .and_then(norito::json::Value::as_str),
-        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-    );
-    assert_eq!(
-        object
-            .get("build_profile")
-            .and_then(norito::json::Value::as_str),
-        Some("release")
-    );
-    assert_eq!(
-        object
-            .get("cargo_net_offline")
-            .and_then(norito::json::Value::as_bool),
-        Some(true)
-    );
+    for (name, expected) in [
+        ("seed", norito::json!("taira-public-sim")),
+        (
+            "workspace_source_manifest_sha256",
+            norito::json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        ),
+        ("build_profile", norito::json!("release")),
+        ("cargo_net_offline", norito::json!(true)),
+        ("membership_churn_warning_cycles", norito::json!(2_u64)),
+        ("duration_secs", norito::json!(60_u64)),
+        ("target_tps", norito::json!(5_u64)),
+        ("packet_loss_percent", norito::json!(10_u64)),
+        ("churn_interval_secs", norito::json!(300_u64)),
+        ("max_height_skew", norito::json!(2_u64)),
+        ("max_height_skew_grace_secs", norito::json!(30_u64)),
+        ("max_transient_height_skew", norito::json!(32_u64)),
+        ("stall_timeout_secs", norito::json!(300_u64)),
+        ("process_downtime_secs", norito::json!(5_u64)),
+        ("expected_process_churn_cycles", norito::json!(4_u64)),
+        ("expected_membership_churn_cycles", norito::json!(6_u64)),
+        ("max_view_change_rate", norito::json!(0.2_f64)),
+        ("max_lagged_cycle_ratio", norito::json!(0.35_f64)),
+        ("min_committed_tps_ratio", norito::json!(0.6_f64)),
+        ("unclassified_no_progress_intervals", norito::json!(0_u64)),
+    ] {
+        assert_eq!(object.get(name), Some(&expected), "summary field {name}");
+    }
     for name in [
         "daemon_binary_blake2b_256",
         "kagami_binary_blake2b_256",
@@ -3834,48 +3801,6 @@ fn simulation_summary_json_records_release_profile_and_status_evidence() {
             "evidence digest {name}"
         );
     }
-    assert_eq!(
-        object
-            .get("membership_churn_warning_cycles")
-            .and_then(norito::json::Value::as_u64),
-        Some(2)
-    );
-    for (name, expected) in [
-        ("duration_secs", 60),
-        ("target_tps", 5),
-        ("packet_loss_percent", 10),
-        ("churn_interval_secs", 300),
-        ("max_height_skew", 2),
-        ("max_height_skew_grace_secs", 30),
-        ("max_transient_height_skew", 32),
-        ("stall_timeout_secs", 300),
-        ("process_downtime_secs", 5),
-        ("expected_process_churn_cycles", 4),
-        ("expected_membership_churn_cycles", 6),
-    ] {
-        assert_eq!(
-            object.get(name).and_then(norito::json::Value::as_u64),
-            Some(expected),
-            "profile field {name}"
-        );
-    }
-    for (name, expected) in [
-        ("max_view_change_rate", 0.2),
-        ("max_lagged_cycle_ratio", 0.35),
-        ("min_committed_tps_ratio", 0.6),
-    ] {
-        assert_eq!(
-            object.get(name).and_then(norito::json::Value::as_f64),
-            Some(expected),
-            "profile field {name}"
-        );
-    }
-    assert_eq!(
-        object
-            .get("unclassified_no_progress_intervals")
-            .and_then(norito::json::Value::as_u64),
-        Some(0)
-    );
     assert_eq!(
         object
             .get("initial_status_snapshots")

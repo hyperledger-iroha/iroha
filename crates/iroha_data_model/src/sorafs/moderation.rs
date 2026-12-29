@@ -86,6 +86,13 @@ const MODERATION_SCREENING_POLICY_DIGEST_DOMAIN_V1: &[u8] =
     b"sorafs.moderation.local-runner.policy-digest.v1";
 const MODERATION_BALLOT_COMMITMENT_DOMAIN_V1: &[u8] =
     b"iroha.sorafs.moderation.ballot.commitment.v1";
+
+fn blake3_domain_digest(domain: &[u8], encoded: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(domain);
+    hasher.update(encoded);
+    *hasher.finalize().as_bytes()
+}
 /// Schema version for [`SoraFsModerationBallotContextV1`].
 pub const SORAFS_MODERATION_BALLOT_CONTEXT_VERSION_V1: u16 = 1;
 /// Schema version for [`SoraFsModerationBallotCommitV1`].
@@ -1087,10 +1094,10 @@ impl ModerationReproBodyV1 {
         let mut body = self.clone();
         body.manifest_digest = [0; 32];
         let encoded = norito::encode_canonical(&body)?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(MODERATION_REPRO_BODY_DIGEST_DOMAIN_V1);
-        hasher.update(&encoded);
-        Ok(*hasher.finalize().as_bytes())
+        Ok(blake3_domain_digest(
+            MODERATION_REPRO_BODY_DIGEST_DOMAIN_V1,
+            &encoded,
+        ))
     }
 
     /// Replace `manifest_digest` with the canonical domain-separated body digest.
@@ -1435,15 +1442,7 @@ fn verify_repro_signature(
     public_key: &PublicKey,
     body: &ModerationReproBodyV1,
 ) -> Result<(), iroha_crypto::Error> {
-    match public_key.try_algorithm() {
-        Ok(Algorithm::Ed25519) => {
-            iroha_crypto::ed25519_parse_signature(signature.payload())?;
-        }
-        Ok(Algorithm::MlDsa) => {
-            iroha_crypto::mldsa65_parse_signature(signature.payload())?;
-        }
-        _ => {}
-    }
+    validate_typed_signature_payload(signature.payload(), public_key)?;
     signature.verify(public_key, body)
 }
 
@@ -1795,10 +1794,10 @@ impl ModerationTrustPolicyBodyV1 {
         let mut body = self.clone();
         body.policy_digest = [0; 32];
         let encoded = norito::encode_canonical(&body)?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(MODERATION_TRUST_POLICY_DIGEST_DOMAIN_V1);
-        hasher.update(&encoded);
-        Ok(*hasher.finalize().as_bytes())
+        Ok(blake3_domain_digest(
+            MODERATION_TRUST_POLICY_DIGEST_DOMAIN_V1,
+            &encoded,
+        ))
     }
 
     /// Refresh the canonical policy digest in place.
@@ -2063,10 +2062,10 @@ impl ModerationSignedScreeningBodyV1 {
         let mut body = self.clone();
         body.evidence_digest = [0; 32];
         let encoded = norito::encode_canonical(&body)?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(MODERATION_SIGNED_RESULT_DIGEST_DOMAIN_V1);
-        hasher.update(&encoded);
-        Ok(*hasher.finalize().as_bytes())
+        Ok(blake3_domain_digest(
+            MODERATION_SIGNED_RESULT_DIGEST_DOMAIN_V1,
+            &encoded,
+        ))
     }
 
     /// Refresh the canonical evidence digest in place.
@@ -2094,10 +2093,10 @@ impl ModerationReproBodyV1 {
     /// be encoded.
     pub fn computed_screening_policy_digest(&self) -> Result<[u8; 32], norito::Error> {
         let encoded = norito::encode_canonical(self)?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(MODERATION_SCREENING_POLICY_DIGEST_DOMAIN_V1);
-        hasher.update(&encoded);
-        Ok(*hasher.finalize().as_bytes())
+        Ok(blake3_domain_digest(
+            MODERATION_SCREENING_POLICY_DIGEST_DOMAIN_V1,
+            &encoded,
+        ))
     }
 }
 
@@ -2490,10 +2489,10 @@ impl ModerationCommitteeAggregateV1 {
         let mut aggregate = self.clone();
         aggregate.aggregate_digest = [0; 32];
         let encoded = norito::encode_canonical(&aggregate)?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(MODERATION_COMMITTEE_AGGREGATE_DIGEST_DOMAIN_V1);
-        hasher.update(&encoded);
-        Ok(*hasher.finalize().as_bytes())
+        Ok(blake3_domain_digest(
+            MODERATION_COMMITTEE_AGGREGATE_DIGEST_DOMAIN_V1,
+            &encoded,
+        ))
     }
 
     /// Refresh the canonical aggregate digest in place.
@@ -2517,10 +2516,10 @@ impl ModerationProvenanceEntryV1 {
         let mut entry = self.clone();
         entry.entry_digest = [0; 32];
         let encoded = norito::encode_canonical(&entry)?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(MODERATION_PROVENANCE_ENTRY_DIGEST_DOMAIN_V1);
-        hasher.update(&encoded);
-        Ok(*hasher.finalize().as_bytes())
+        Ok(blake3_domain_digest(
+            MODERATION_PROVENANCE_ENTRY_DIGEST_DOMAIN_V1,
+            &encoded,
+        ))
     }
 
     /// Refresh the canonical entry digest in place.
@@ -2842,6 +2841,21 @@ impl SoraFsModerationBallotContextV1 {
     }
 }
 
+fn validate_ballot_scope(
+    context: &SoraFsModerationBallotContextV1,
+    round_id: &str,
+    juror_id: &str,
+) -> Result<(), SoraFsModerationBallotError> {
+    context.validate()?;
+    if round_id.trim().is_empty() {
+        return Err(SoraFsModerationBallotError::MissingRoundId);
+    }
+    if juror_id.trim().is_empty() {
+        return Err(SoraFsModerationBallotError::MissingJurorId);
+    }
+    Ok(())
+}
+
 /// Juror commitment for a `SoraFS` moderation case.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
 #[cfg_attr(
@@ -2911,14 +2925,7 @@ impl SoraFsModerationBallotCommitV1 {
                 found: self.version,
             });
         }
-        self.context.validate()?;
-        if self.round_id.trim().is_empty() {
-            return Err(SoraFsModerationBallotError::MissingRoundId);
-        }
-        if self.juror_id.trim().is_empty() {
-            return Err(SoraFsModerationBallotError::MissingJurorId);
-        }
-        Ok(())
+        validate_ballot_scope(&self.context, &self.round_id, &self.juror_id)
     }
 }
 
@@ -2974,13 +2981,7 @@ impl SoraFsModerationBallotRevealV1 {
                 found: self.version,
             });
         }
-        self.context.validate()?;
-        if self.round_id.trim().is_empty() {
-            return Err(SoraFsModerationBallotError::MissingRoundId);
-        }
-        if self.juror_id.trim().is_empty() {
-            return Err(SoraFsModerationBallotError::MissingJurorId);
-        }
+        validate_ballot_scope(&self.context, &self.round_id, &self.juror_id)?;
         if self.nonce.len() < 16 {
             return Err(SoraFsModerationBallotError::NonceTooShort {
                 length: self.nonce.len(),
@@ -3300,6 +3301,7 @@ mod tests {
 
     /// Named mutation applied to a reproducibility body by validation tests.
     type ReproBodyTextMutation = (&'static str, fn(&mut ModerationReproBodyV1));
+    type ModelArtifactMutation = fn(&mut ModerationModelArtifactV1);
 
     fn sample_body() -> ModerationReproBodyV1 {
         let mut body = ModerationReproBodyV1 {
@@ -3399,7 +3401,34 @@ mod tests {
         }
     }
 
+    fn repro_body_error(
+        body: ModerationReproBodyV1,
+        message: &'static str,
+    ) -> ModerationReproValidationError {
+        sign_manifest(body, &["council"])
+            .validate()
+            .expect_err(message)
+    }
+
     const TRUST_FIXTURE_NOW: u64 = 1_800_000_000;
+
+    fn trust_policy_signatures(
+        body: &ModerationTrustPolicyBodyV1,
+        governance_keys: &[&KeyPair],
+        message: &'static str,
+    ) -> Vec<ModerationTrustPolicySignatureV1> {
+        let mut signatures = governance_keys
+            .iter()
+            .enumerate()
+            .map(|(index, keypair)| ModerationTrustPolicySignatureV1 {
+                role: format!("governance-{index}"),
+                public_key: keypair.public_key().clone(),
+                signature: SignatureOf::try_new(keypair.private_key(), body).expect(message),
+            })
+            .collect::<Vec<_>>();
+        signatures.sort_by(|left, right| left.public_key.cmp(&right.public_key));
+        signatures
+    }
 
     fn sample_trust_policy(
         manifest: &ModerationReproManifestV1,
@@ -3439,17 +3468,8 @@ mod tests {
             notes: Some("external anchors required".to_string()),
         };
         body.refresh_policy_digest().expect("policy digest");
-        let mut signatures = governance_keys
-            .iter()
-            .enumerate()
-            .map(|(index, keypair)| ModerationTrustPolicySignatureV1 {
-                role: format!("governance-{index}"),
-                public_key: keypair.public_key().clone(),
-                signature: SignatureOf::try_new(keypair.private_key(), &body)
-                    .expect("sign trust-policy fixture"),
-            })
-            .collect::<Vec<_>>();
-        signatures.sort_by(|left, right| left.public_key.cmp(&right.public_key));
+        let signatures =
+            trust_policy_signatures(&body, governance_keys, "sign trust-policy fixture");
         ModerationTrustPolicyV1 { body, signatures }
     }
 
@@ -3507,24 +3527,124 @@ mod tests {
             .collect()
     }
 
+    struct TrustFixture {
+        manifest: ModerationReproManifestV1,
+        governance_keys: Vec<KeyPair>,
+        runner_keys: Vec<KeyPair>,
+        policy: ModerationTrustPolicyV1,
+        anchors: BTreeSet<PublicKey>,
+    }
+
+    impl TrustFixture {
+        fn validate_policy(
+            &self,
+            minimum_governance_quorum: u16,
+            now_unix: u64,
+        ) -> Result<ModerationTrustPolicySummaryV1, ModerationTrustPolicyError> {
+            self.policy.validate_with_trust_anchors(
+                &self.manifest,
+                &self.anchors,
+                minimum_governance_quorum,
+                now_unix,
+            )
+        }
+
+        fn signed_result(
+            &self,
+            runner_index: usize,
+            score_bps: u16,
+            subject: &str,
+            screened_at_unix: u64,
+        ) -> ModerationSignedScreeningResultV1 {
+            sample_signed_result(
+                &self.manifest,
+                &self.policy,
+                &self.runner_keys[runner_index],
+                score_bps,
+                subject,
+                screened_at_unix,
+            )
+        }
+
+        fn aggregate(
+            &self,
+            results: &[ModerationSignedScreeningResultV1],
+            now_unix: u64,
+        ) -> Result<ModerationCommitteeAggregateV1, ModerationCommitteeAggregateError> {
+            ModerationCommitteeAggregateV1::aggregate_authenticated(
+                &self.manifest,
+                &self.policy,
+                &self.anchors,
+                1,
+                results,
+                now_unix,
+            )
+        }
+    }
+
+    type ModerationIdentityDigests = ([u8; 32], [u8; 32], [u8; 32], [u8; 32], [u8; 32], [u8; 32]);
+
+    fn moderation_identity_digests(
+        body: &ModerationReproBodyV1,
+        policy: &ModerationTrustPolicyBodyV1,
+        result: &ModerationSignedScreeningBodyV1,
+        aggregate: &ModerationCommitteeAggregateV1,
+        entry: &ModerationProvenanceEntryV1,
+    ) -> ModerationIdentityDigests {
+        (
+            body.computed_manifest_digest().expect("manifest digest"),
+            body.computed_screening_policy_digest()
+                .expect("screening-policy digest"),
+            policy.computed_policy_digest().expect("policy digest"),
+            result.computed_evidence_digest().expect("evidence digest"),
+            aggregate
+                .computed_aggregate_digest()
+                .expect("aggregate digest"),
+            entry.computed_entry_digest().expect("entry digest"),
+        )
+    }
+
+    fn trust_fixture(
+        governance_count: usize,
+        runner_count: usize,
+        result_quorum: u16,
+    ) -> TrustFixture {
+        let manifest = sign_manifest(sample_body(), &["manifest-governance"]);
+        trust_fixture_for_manifest(manifest, governance_count, runner_count, result_quorum)
+    }
+
+    fn trust_fixture_for_manifest(
+        manifest: ModerationReproManifestV1,
+        governance_count: usize,
+        runner_count: usize,
+        result_quorum: u16,
+    ) -> TrustFixture {
+        let governance_keys = (0..governance_count)
+            .map(|_| checked_random_keypair())
+            .collect::<Vec<_>>();
+        let runner_keys = (0..runner_count)
+            .map(|_| checked_random_keypair())
+            .collect::<Vec<_>>();
+        let governance_refs = governance_keys.iter().collect::<Vec<_>>();
+        let runner_refs = runner_keys.iter().collect::<Vec<_>>();
+        let policy = sample_trust_policy(&manifest, &governance_refs, &runner_refs, result_quorum);
+        let anchors = fixture_trust_anchors(&governance_refs);
+        TrustFixture {
+            manifest,
+            governance_keys,
+            runner_keys,
+            policy,
+            anchors,
+        }
+    }
+
     fn resign_policy(policy: &mut ModerationTrustPolicyV1, governance_keys: &[&KeyPair]) {
         policy
             .body
             .refresh_policy_digest()
             .expect("refresh trust policy digest");
-        policy.signatures = governance_keys
-            .iter()
-            .enumerate()
-            .map(|(index, keypair)| ModerationTrustPolicySignatureV1 {
-                role: format!("governance-{index}"),
-                public_key: keypair.public_key().clone(),
-                signature: SignatureOf::try_new(keypair.private_key(), &policy.body)
-                    .expect("resign trust policy"),
-            })
-            .collect();
-        policy
-            .signatures
-            .sort_by(|left, right| left.public_key.cmp(&right.public_key));
+        policy.signatures =
+            trust_policy_signatures(&policy.body, governance_keys, "resign trust policy");
     }
 
     fn resign_result(result: &mut ModerationSignedScreeningResultV1, runner_key: &KeyPair) {
@@ -3561,36 +3681,28 @@ mod tests {
             calibration,
         }
     }
+
     #[test]
     fn model_artifact_validates_and_digest_binds_behaviour() {
         let artifact = sample_model_artifact();
         artifact.validate().expect("valid model artefact");
         let digest = artifact.behaviour_digest();
 
-        let mut changed = artifact.clone();
-        changed.schema_version += 1;
-        assert_ne!(changed.behaviour_digest(), digest);
-        changed = artifact.clone();
-        changed.model_id[0] ^= 1;
-        assert_ne!(changed.behaviour_digest(), digest);
-        changed = artifact.clone();
-        changed.max_input_bytes += 1;
-        assert_ne!(changed.behaviour_digest(), digest);
-        changed = artifact.clone();
-        changed.max_operations += 1;
-        assert_ne!(changed.behaviour_digest(), digest);
-        changed = artifact.clone();
-        changed.working_memory_bytes += 1;
-        assert_ne!(changed.behaviour_digest(), digest);
-        let mut changed = artifact.clone();
-        changed.weights[511] = 2;
-        assert_ne!(changed.behaviour_digest(), digest);
-        changed = artifact.clone();
-        changed.bias += 1;
-        assert_ne!(changed.behaviour_digest(), digest);
-        changed = artifact;
-        changed.calibration[1].score_bps -= 1;
-        assert_ne!(changed.behaviour_digest(), digest);
+        let mutations: [ModelArtifactMutation; 8] = [
+            |value| value.schema_version += 1,
+            |value| value.model_id[0] ^= 1,
+            |value| value.max_input_bytes += 1,
+            |value| value.max_operations += 1,
+            |value| value.working_memory_bytes += 1,
+            |value| value.weights[511] = 2,
+            |value| value.bias += 1,
+            |value| value.calibration[1].score_bps -= 1,
+        ];
+        for mutate in mutations {
+            let mut changed = artifact.clone();
+            mutate(&mut changed);
+            assert_ne!(changed.behaviour_digest(), digest);
+        }
     }
     #[test]
     fn model_artifact_rejects_shape_and_budget_attacks() {
@@ -3845,8 +3957,7 @@ mod tests {
     fn validate_rejects_missing_models() {
         let mut body = sample_body();
         body.models.clear();
-        let manifest = sign_manifest(body, &["council"]);
-        let err = manifest.validate().expect_err("missing models should fail");
+        let err = repro_body_error(body, "missing models should fail");
         assert!(matches!(err, ModerationReproValidationError::MissingModels));
     }
     #[test]
@@ -3865,10 +3976,7 @@ mod tests {
 
         let mut body = sample_body();
         body.runner_hash = [0; 32];
-        let manifest = sign_manifest(body, &["council"]);
-        let err = manifest
-            .validate()
-            .expect_err("zero runner hash should fail");
+        let err = repro_body_error(body, "zero runner hash should fail");
         assert!(matches!(
             err,
             ModerationReproValidationError::MissingDigest {
@@ -3878,8 +3986,7 @@ mod tests {
 
         let mut body = sample_body();
         body.seed_material.run_nonce = [0; 32];
-        let manifest = sign_manifest(body, &["council"]);
-        let err = manifest.validate().expect_err("zero run nonce should fail");
+        let err = repro_body_error(body, "zero run nonce should fail");
         assert!(matches!(
             err,
             ModerationReproValidationError::MissingDigest { field: "run_nonce" }
@@ -3968,10 +4075,7 @@ mod tests {
     fn validate_rejects_bad_thresholds() {
         let mut body = sample_body();
         body.thresholds.quarantine = MODERATION_REPRO_MAX_BPS + 1;
-        let manifest = sign_manifest(body, &["council"]);
-        let err = manifest
-            .validate()
-            .expect_err("oversized quarantine threshold should fail");
+        let err = repro_body_error(body, "oversized quarantine threshold should fail");
         assert!(matches!(
             err,
             ModerationReproValidationError::InvalidThresholdBps {
@@ -3982,10 +4086,7 @@ mod tests {
 
         let mut body = sample_body();
         body.thresholds.escalate = MODERATION_REPRO_MAX_BPS + 1;
-        let manifest = sign_manifest(body, &["council"]);
-        let err = manifest
-            .validate()
-            .expect_err("oversized escalate threshold should fail");
+        let err = repro_body_error(body, "oversized escalate threshold should fail");
         assert!(matches!(
             err,
             ModerationReproValidationError::InvalidThresholdBps {
@@ -3999,10 +4100,7 @@ mod tests {
             quarantine: 8_000,
             escalate: 7_000,
         };
-        let manifest = sign_manifest(body, &["council"]);
-        let err = manifest
-            .validate()
-            .expect_err("inverted thresholds should fail");
+        let err = repro_body_error(body, "inverted thresholds should fail");
         assert!(matches!(
             err,
             ModerationReproValidationError::InvalidThresholdOrder {
@@ -4018,10 +4116,7 @@ mod tests {
         duplicate.artifact_digest = [0x77; 32];
         duplicate.weights_digest = [0x88; 32];
         body.models.push(duplicate);
-        let manifest = sign_manifest(body, &["council"]);
-        let err = manifest
-            .validate()
-            .expect_err("duplicate model id should fail");
+        let err = repro_body_error(body, "duplicate model id should fail");
         assert!(matches!(
             err,
             ModerationReproValidationError::DuplicateModelId { .. }
@@ -4033,10 +4128,7 @@ mod tests {
         duplicate.artifact_path = "models/model-45.norito".to_owned();
         duplicate.weights_digest = [0x88; 32];
         body.models.push(duplicate);
-        let manifest = sign_manifest(body, &["council"]);
-        let err = manifest
-            .validate()
-            .expect_err("duplicate artifact digest should fail");
+        let err = repro_body_error(body, "duplicate artifact digest should fail");
         assert!(matches!(
             err,
             ModerationReproValidationError::DuplicateArtifactDigest { .. }
@@ -4048,10 +4140,7 @@ mod tests {
         duplicate.artifact_path = "models/model-45.norito".to_owned();
         duplicate.artifact_digest = [0x77; 32];
         body.models.push(duplicate);
-        let manifest = sign_manifest(body, &["council"]);
-        let err = manifest
-            .validate()
-            .expect_err("duplicate weights digest should fail");
+        let err = repro_body_error(body, "duplicate weights digest should fail");
         assert!(matches!(
             err,
             ModerationReproValidationError::DuplicateWeightsDigest { .. }
@@ -4154,8 +4243,7 @@ mod tests {
     fn validate_rejects_missing_model_identity_and_digests() {
         let mut body = sample_body();
         body.models[0].model_id = [0; 16];
-        let manifest = sign_manifest(body, &["council"]);
-        let err = manifest.validate().expect_err("zero model id should fail");
+        let err = repro_body_error(body, "zero model id should fail");
         assert!(matches!(
             err,
             ModerationReproValidationError::MissingModelId
@@ -4163,10 +4251,7 @@ mod tests {
 
         let mut body = sample_body();
         body.models[0].artifact_digest = [0; 32];
-        let manifest = sign_manifest(body, &["council"]);
-        let err = manifest
-            .validate()
-            .expect_err("zero artifact digest should fail");
+        let err = repro_body_error(body, "zero artifact digest should fail");
         assert!(matches!(
             err,
             ModerationReproValidationError::MissingModelDigest {
@@ -4177,10 +4262,7 @@ mod tests {
 
         let mut body = sample_body();
         body.models[0].weights_digest = [0; 32];
-        let manifest = sign_manifest(body, &["council"]);
-        let err = manifest
-            .validate()
-            .expect_err("zero weights digest should fail");
+        let err = repro_body_error(body, "zero weights digest should fail");
         assert!(matches!(
             err,
             ModerationReproValidationError::MissingModelDigest {
@@ -4193,10 +4275,7 @@ mod tests {
     fn validate_rejects_bad_model_resources_and_weights() {
         let mut body = sample_body();
         body.models[0].max_operations += 1;
-        let manifest = sign_manifest(body, &["council"]);
-        let err = manifest
-            .validate()
-            .expect_err("invalid operation budget should fail");
+        let err = repro_body_error(body, "invalid operation budget should fail");
         assert!(matches!(
             err,
             ModerationReproValidationError::InvalidModelResourceBudget { .. }
@@ -4204,10 +4283,7 @@ mod tests {
 
         let mut body = sample_body();
         body.models[0].weight = Some(MODERATION_REPRO_MAX_BPS + 1);
-        let manifest = sign_manifest(body, &["council"]);
-        let err = manifest
-            .validate()
-            .expect_err("oversized model weight should fail");
+        let err = repro_body_error(body, "oversized model weight should fail");
         assert!(matches!(
             err,
             ModerationReproValidationError::InvalidModelWeight { weight: 10_001, .. }
@@ -4215,10 +4291,7 @@ mod tests {
 
         let mut body = sample_body();
         body.models[0].weight = Some(0);
-        let manifest = sign_manifest(body, &["council"]);
-        let err = manifest
-            .validate()
-            .expect_err("all-zero model weights should fail");
+        let err = repro_body_error(body, "all-zero model weights should fail");
         assert!(matches!(
             err,
             ModerationReproValidationError::MissingPositiveModelWeight
@@ -4251,6 +4324,12 @@ mod tests {
 
     fn sample_ballot_commit(choice: SoraFsModerationVoteChoice) -> SoraFsModerationBallotCommitV1 {
         let reveal = sample_ballot_reveal(choice);
+        ballot_commit_from_reveal(&reveal)
+    }
+
+    fn ballot_commit_from_reveal(
+        reveal: &SoraFsModerationBallotRevealV1,
+    ) -> SoraFsModerationBallotCommitV1 {
         SoraFsModerationBallotCommitV1 {
             version: SORAFS_MODERATION_BALLOT_COMMIT_VERSION_V1,
             context: reveal.context.clone(),
@@ -4259,6 +4338,14 @@ mod tests {
             commitment_blake2b_256: reveal.compute_commitment(),
             committed_at_unix_ms: 1_738_000_000_000,
         }
+    }
+
+    fn ballot_error(
+        commit: &SoraFsModerationBallotCommitV1,
+        reveal: &SoraFsModerationBallotRevealV1,
+        message: &'static str,
+    ) -> SoraFsModerationBallotError {
+        commit.verify_reveal(reveal).expect_err(message)
     }
     #[test]
     fn sorafs_moderation_ballot_commit_reveal_roundtrip() {
@@ -4290,23 +4377,21 @@ mod tests {
         let commit = sample_ballot_commit(SoraFsModerationVoteChoice::Modify);
         let mut reveal = sample_ballot_reveal(SoraFsModerationVoteChoice::Modify);
         reveal.context.evidence_bundle_digest = [0xC7; 32];
-        let err = commit
-            .verify_reveal(&reveal)
-            .expect_err("evidence digest mismatch must fail");
+        let err = ballot_error(&commit, &reveal, "evidence digest mismatch must fail");
         assert!(matches!(err, SoraFsModerationBallotError::ContextMismatch));
 
         let mut reveal = sample_ballot_reveal(SoraFsModerationVoteChoice::Modify);
         reveal.context.appeal_finance_config_version = "baseline-v2".to_string();
-        let err = commit
-            .verify_reveal(&reveal)
-            .expect_err("finance config version mismatch must fail");
+        let err = ballot_error(
+            &commit,
+            &reveal,
+            "finance config version mismatch must fail",
+        );
         assert!(matches!(err, SoraFsModerationBallotError::ContextMismatch));
 
         let mut reveal = sample_ballot_reveal(SoraFsModerationVoteChoice::Modify);
         reveal.context.panel_roster_hash = [0xD7; 32];
-        let err = commit
-            .verify_reveal(&reveal)
-            .expect_err("panel roster hash mismatch must fail");
+        let err = ballot_error(&commit, &reveal, "panel roster hash mismatch must fail");
         assert!(matches!(err, SoraFsModerationBallotError::ContextMismatch));
     }
 
@@ -4314,9 +4399,7 @@ mod tests {
     fn sorafs_moderation_ballot_rejects_mismatched_choice_and_short_nonce() {
         let commit = sample_ballot_commit(SoraFsModerationVoteChoice::Uphold);
         let reveal = sample_ballot_reveal(SoraFsModerationVoteChoice::Escalate);
-        let err = commit
-            .verify_reveal(&reveal)
-            .expect_err("choice mismatch must fail");
+        let err = ballot_error(&commit, &reveal, "choice mismatch must fail");
         assert!(matches!(
             err,
             SoraFsModerationBallotError::CommitmentMismatch
@@ -4324,9 +4407,7 @@ mod tests {
 
         let mut reveal = sample_ballot_reveal(SoraFsModerationVoteChoice::Uphold);
         reveal.nonce = vec![0x01; 8];
-        let err = commit
-            .verify_reveal(&reveal)
-            .expect_err("short nonce must fail");
+        let err = ballot_error(&commit, &reveal, "short nonce must fail");
         assert!(matches!(
             err,
             SoraFsModerationBallotError::NonceTooShort { length: 8 }
@@ -4337,32 +4418,14 @@ mod tests {
     fn sorafs_moderation_ballot_requires_case_policy_and_roster_scope() {
         let mut reveal = sample_ballot_reveal(SoraFsModerationVoteChoice::Uphold);
         reveal.context.case_id = "  ".to_string();
-        let commit = SoraFsModerationBallotCommitV1 {
-            version: SORAFS_MODERATION_BALLOT_COMMIT_VERSION_V1,
-            context: reveal.context.clone(),
-            round_id: reveal.round_id.clone(),
-            juror_id: reveal.juror_id.clone(),
-            commitment_blake2b_256: reveal.compute_commitment(),
-            committed_at_unix_ms: 1_738_000_000_000,
-        };
-        let err = commit
-            .verify_reveal(&reveal)
-            .expect_err("blank case id must fail");
+        let commit = ballot_commit_from_reveal(&reveal);
+        let err = ballot_error(&commit, &reveal, "blank case id must fail");
         assert!(matches!(err, SoraFsModerationBallotError::MissingCaseId));
 
         let mut reveal = sample_ballot_reveal(SoraFsModerationVoteChoice::Uphold);
         reveal.context.policy_reference.clear();
-        let commit = SoraFsModerationBallotCommitV1 {
-            version: SORAFS_MODERATION_BALLOT_COMMIT_VERSION_V1,
-            context: reveal.context.clone(),
-            round_id: reveal.round_id.clone(),
-            juror_id: reveal.juror_id.clone(),
-            commitment_blake2b_256: reveal.compute_commitment(),
-            committed_at_unix_ms: 1_738_000_000_000,
-        };
-        let err = commit
-            .verify_reveal(&reveal)
-            .expect_err("blank policy reference must fail");
+        let commit = ballot_commit_from_reveal(&reveal);
+        let err = ballot_error(&commit, &reveal, "blank policy reference must fail");
         assert!(matches!(
             err,
             SoraFsModerationBallotError::MissingPolicyReference
@@ -4370,17 +4433,8 @@ mod tests {
 
         let mut reveal = sample_ballot_reveal(SoraFsModerationVoteChoice::Uphold);
         reveal.context.panel_roster_hash = [0; 32];
-        let commit = SoraFsModerationBallotCommitV1 {
-            version: SORAFS_MODERATION_BALLOT_COMMIT_VERSION_V1,
-            context: reveal.context.clone(),
-            round_id: reveal.round_id.clone(),
-            juror_id: reveal.juror_id.clone(),
-            commitment_blake2b_256: reveal.compute_commitment(),
-            committed_at_unix_ms: 1_738_000_000_000,
-        };
-        let err = commit
-            .verify_reveal(&reveal)
-            .expect_err("zero roster hash must fail");
+        let commit = ballot_commit_from_reveal(&reveal);
+        let err = ballot_error(&commit, &reveal, "zero roster hash must fail");
         assert!(matches!(
             err,
             SoraFsModerationBallotError::MissingPanelRosterHash
@@ -4408,6 +4462,13 @@ mod tests {
         }
     }
 
+    fn adversarial_error(
+        manifest: AdversarialCorpusManifestV1,
+        message: &'static str,
+    ) -> AdversarialCorpusValidationError {
+        manifest.validate().expect_err(message)
+    }
+
     #[test]
     fn adversarial_manifest_validates() {
         let manifest = sample_family_manifest();
@@ -4418,9 +4479,8 @@ mod tests {
     fn adversarial_manifest_rejects_missing_variants() {
         let mut manifest = sample_family_manifest();
         manifest.families[0].variants.clear();
-        let err = manifest.validate().expect_err("missing variants");
         assert!(matches!(
-            err,
+            adversarial_error(manifest, "missing variants"),
             AdversarialCorpusValidationError::MissingVariants { .. }
         ));
     }
@@ -4433,9 +4493,8 @@ mod tests {
         duplicate.variants[0].variant_id = [0x03; 16];
         manifest.families.push(duplicate);
 
-        let err = manifest.validate().expect_err("duplicate family id");
         assert!(matches!(
-            err,
+            adversarial_error(manifest, "duplicate family id"),
             AdversarialCorpusValidationError::DuplicateFamilyId { .. }
         ));
     }
@@ -4448,9 +4507,8 @@ mod tests {
         second_family.description = "same variant id in another family".to_string();
         manifest.families.push(second_family);
 
-        let err = manifest.validate().expect_err("duplicate variant id");
         assert!(matches!(
-            err,
+            adversarial_error(manifest, "duplicate variant id"),
             AdversarialCorpusValidationError::DuplicateVariantId { .. }
         ));
     }
@@ -4463,9 +4521,8 @@ mod tests {
         duplicate.perceptual_hash = Some([0xBB; 32]);
         manifest.families[0].variants.push(duplicate);
 
-        let err = manifest.validate().expect_err("duplicate variant id");
         assert!(matches!(
-            err,
+            adversarial_error(manifest, "duplicate variant id"),
             AdversarialCorpusValidationError::DuplicateVariantId { .. }
         ));
     }
@@ -4478,9 +4535,8 @@ mod tests {
         duplicate.attack_vector = "crop_jitter".to_string();
         manifest.families[0].variants.push(duplicate);
 
-        let err = manifest.validate().expect_err("duplicate perceptual hash");
         assert!(matches!(
-            err,
+            adversarial_error(manifest, "duplicate perceptual hash"),
             AdversarialCorpusValidationError::DuplicatePerceptualHash { .. }
         ));
     }
@@ -4495,9 +4551,8 @@ mod tests {
         duplicate.attack_vector = "embedding_collision".to_string();
         manifest.families[0].variants.push(duplicate);
 
-        let err = manifest.validate().expect_err("duplicate embedding digest");
         assert!(matches!(
-            err,
+            adversarial_error(manifest, "duplicate embedding digest"),
             AdversarialCorpusValidationError::DuplicateEmbeddingDigest { .. }
         ));
     }
@@ -4507,25 +4562,26 @@ mod tests {
         let mut manifest = sample_family_manifest();
         manifest.families[0].variants[0].perceptual_hash = None;
         manifest.families[0].variants[0].embedding_digest = None;
-        let err = manifest.validate().expect_err("missing fingerprints");
         assert!(matches!(
-            err,
+            adversarial_error(manifest, "missing fingerprints"),
             AdversarialCorpusValidationError::MissingMatchBasis { .. }
         ));
     }
 
     #[test]
     fn trust_policy_requires_external_governance_anchors() {
-        let manifest = sign_manifest(sample_body(), &["manifest-governance"]);
-        let governance_a = checked_random_keypair();
-        let governance_b = checked_random_keypair();
-        let runner = checked_random_keypair();
-        let policy = sample_trust_policy(&manifest, &[&governance_a, &governance_b], &[&runner], 1);
-        let only_one_anchor = fixture_trust_anchors(&[&governance_a]);
+        let fixture = trust_fixture(2, 1, 1);
+        let only_one_anchor = fixture_trust_anchors(&[&fixture.governance_keys[0]]);
 
         assert_eq!(
-            policy
-                .validate_with_trust_anchors(&manifest, &only_one_anchor, 2, TRUST_FIXTURE_NOW)
+            fixture
+                .policy
+                .validate_with_trust_anchors(
+                    &fixture.manifest,
+                    &only_one_anchor,
+                    2,
+                    TRUST_FIXTURE_NOW,
+                )
                 .expect_err("one external anchor cannot satisfy a two-anchor policy"),
             ModerationTrustPolicyError::InsufficientTrustedGovernance {
                 found: 1,
@@ -4533,9 +4589,8 @@ mod tests {
             }
         );
 
-        let anchors = fixture_trust_anchors(&[&governance_a, &governance_b]);
-        let summary = policy
-            .validate_with_trust_anchors(&manifest, &anchors, 2, TRUST_FIXTURE_NOW)
+        let summary = fixture
+            .validate_policy(2, TRUST_FIXTURE_NOW)
             .expect("two external anchors validate");
         assert_eq!(summary.trusted_governance_signature_count, 2);
         assert_eq!(summary.trusted_signer_count, 1);
@@ -4543,15 +4598,11 @@ mod tests {
 
     #[test]
     fn trust_policy_rejects_external_quorum_downgrade() {
-        let manifest = sign_manifest(sample_body(), &["manifest-governance"]);
-        let governance = checked_random_keypair();
-        let runner = checked_random_keypair();
-        let policy = sample_trust_policy(&manifest, &[&governance], &[&runner], 1);
-        let anchors = fixture_trust_anchors(&[&governance]);
+        let fixture = trust_fixture(1, 1, 1);
 
         assert_eq!(
-            policy
-                .validate_with_trust_anchors(&manifest, &anchors, 2, TRUST_FIXTURE_NOW)
+            fixture
+                .validate_policy(2, TRUST_FIXTURE_NOW)
                 .expect_err("signed one-of-one policy cannot weaken external quorum two"),
             ModerationTrustPolicyError::GovernanceQuorumDowngrade {
                 policy: 1,
@@ -4562,27 +4613,33 @@ mod tests {
 
     #[test]
     fn trust_policy_rejects_manifest_and_digest_tampering() {
-        let manifest = sign_manifest(sample_body(), &["manifest-governance"]);
-        let governance = checked_random_keypair();
-        let runner = checked_random_keypair();
-        let policy = sample_trust_policy(&manifest, &[&governance], &[&runner], 1);
-        let anchors = fixture_trust_anchors(&[&governance]);
+        let fixture = trust_fixture(1, 1, 1);
 
-        let mut digest_tampered = policy.clone();
+        let mut digest_tampered = fixture.policy.clone();
         digest_tampered.body.notes = Some("tampered after signing".to_string());
         assert_eq!(
             digest_tampered
-                .validate_with_trust_anchors(&manifest, &anchors, 1, TRUST_FIXTURE_NOW)
+                .validate_with_trust_anchors(
+                    &fixture.manifest,
+                    &fixture.anchors,
+                    1,
+                    TRUST_FIXTURE_NOW,
+                )
                 .expect_err("body tamper must invalidate canonical digest"),
             ModerationTrustPolicyError::DigestMismatch
         );
 
-        let mut rebound = policy;
+        let mut rebound = fixture.policy;
         rebound.body.manifest_digest = [0xD0; 32];
-        resign_policy(&mut rebound, &[&governance]);
+        resign_policy(&mut rebound, &[&fixture.governance_keys[0]]);
         assert_eq!(
             rebound
-                .validate_with_trust_anchors(&manifest, &anchors, 1, TRUST_FIXTURE_NOW)
+                .validate_with_trust_anchors(
+                    &fixture.manifest,
+                    &fixture.anchors,
+                    1,
+                    TRUST_FIXTURE_NOW,
+                )
                 .expect_err("validly signed policy for a different manifest is rejected"),
             ModerationTrustPolicyError::ManifestBindingMismatch
         );
@@ -4590,19 +4647,13 @@ mod tests {
 
     #[test]
     fn trust_policy_rejects_inactive_windows_and_invalid_revocation() {
-        let manifest = sign_manifest(sample_body(), &["manifest-governance"]);
-        let governance = checked_random_keypair();
-        let runner = checked_random_keypair();
-        let anchors = fixture_trust_anchors(&[&governance]);
-        let mut policy = sample_trust_policy(&manifest, &[&governance], &[&runner], 1);
+        let mut fixture = trust_fixture(1, 1, 1);
 
         assert!(matches!(
-            policy
-                .validate_with_trust_anchors(
-                    &manifest,
-                    &anchors,
+            fixture
+                .validate_policy(
                     1,
-                    policy.body.valid_until_unix + policy.body.max_clock_skew_secs,
+                    fixture.policy.body.valid_until_unix + fixture.policy.body.max_clock_skew_secs,
                 )
                 .expect_err("expired policy must fail"),
             ModerationTrustPolicyError::InvalidTimeWindow {
@@ -4610,12 +4661,12 @@ mod tests {
             }
         ));
 
-        policy.body.trusted_signers[0].revoked_at_unix =
-            Some(policy.body.trusted_signers[0].valid_from_unix);
-        resign_policy(&mut policy, &[&governance]);
+        fixture.policy.body.trusted_signers[0].revoked_at_unix =
+            Some(fixture.policy.body.trusted_signers[0].valid_from_unix);
+        resign_policy(&mut fixture.policy, &[&fixture.governance_keys[0]]);
         assert!(matches!(
-            policy
-                .validate_with_trust_anchors(&manifest, &anchors, 1, TRUST_FIXTURE_NOW)
+            fixture
+                .validate_policy(1, TRUST_FIXTURE_NOW)
                 .expect_err("revocation must be strictly inside the signer window"),
             ModerationTrustPolicyError::InvalidTimeWindow {
                 field: "trusted_signer"
@@ -4625,38 +4676,28 @@ mod tests {
 
     #[test]
     fn signed_result_validates_all_bindings_and_signature() {
-        let manifest = sign_manifest(sample_body(), &["manifest-governance"]);
-        let governance = checked_random_keypair();
-        let runner = checked_random_keypair();
-        let policy = sample_trust_policy(&manifest, &[&governance], &[&runner], 1);
-        let result = sample_signed_result(
-            &manifest,
-            &policy,
-            &runner,
-            5_000,
-            "cid:production-subject",
-            TRUST_FIXTURE_NOW,
-        );
+        let fixture = trust_fixture(1, 1, 1);
+        let result = fixture.signed_result(0, 5_000, "cid:production-subject", TRUST_FIXTURE_NOW);
 
         result
-            .validate(&manifest, &policy, TRUST_FIXTURE_NOW + 1)
+            .validate(&fixture.manifest, &fixture.policy, TRUST_FIXTURE_NOW + 1)
             .expect("fully bound signed result validates");
 
         let mut tampered = result.clone();
         tampered.body.combined_score_bps = 5_001;
         assert_eq!(
             tampered
-                .validate(&manifest, &policy, TRUST_FIXTURE_NOW + 1)
+                .validate(&fixture.manifest, &fixture.policy, TRUST_FIXTURE_NOW + 1)
                 .expect_err("post-signature score tamper fails closed"),
             ModerationSignedResultError::CombinedScoreMismatch
         );
 
         let mut wrong_policy = result;
         wrong_policy.body.policy_digest = [0xEE; 32];
-        resign_result(&mut wrong_policy, &runner);
+        resign_result(&mut wrong_policy, &fixture.runner_keys[0]);
         assert_eq!(
             wrong_policy
-                .validate(&manifest, &policy, TRUST_FIXTURE_NOW + 1)
+                .validate(&fixture.manifest, &fixture.policy, TRUST_FIXTURE_NOW + 1)
                 .expect_err("alternate screening policy digest is rejected"),
             ModerationSignedResultError::BindingMismatch {
                 field: "policy_digest"
@@ -4666,59 +4707,39 @@ mod tests {
 
     #[test]
     fn signed_result_freshness_ttl_and_expiry_fail_closed() {
-        let manifest = sign_manifest(sample_body(), &["manifest-governance"]);
-        let governance = checked_random_keypair();
-        let runner = checked_random_keypair();
-        let policy = sample_trust_policy(&manifest, &[&governance], &[&runner], 1);
-
-        let mut too_long = sample_signed_result(
-            &manifest,
-            &policy,
-            &runner,
-            5_000,
-            "cid:subject",
-            TRUST_FIXTURE_NOW,
-        );
+        let fixture = trust_fixture(1, 1, 1);
+        let mut too_long = fixture.signed_result(0, 5_000, "cid:subject", TRUST_FIXTURE_NOW);
         too_long.body.expires_at_unix =
-            too_long.body.screened_at_unix + policy.body.max_result_ttl_secs + 1;
-        resign_result(&mut too_long, &runner);
+            too_long.body.screened_at_unix + fixture.policy.body.max_result_ttl_secs + 1;
+        resign_result(&mut too_long, &fixture.runner_keys[0]);
         assert!(matches!(
             too_long
-                .validate(&manifest, &policy, TRUST_FIXTURE_NOW)
+                .validate(&fixture.manifest, &fixture.policy, TRUST_FIXTURE_NOW)
                 .expect_err("overlong result TTL is rejected"),
             ModerationSignedResultError::InvalidTime {
                 field: "expires_at_unix"
             }
         ));
 
-        let expired = sample_signed_result(
-            &manifest,
-            &policy,
-            &runner,
-            5_000,
-            "cid:subject",
-            TRUST_FIXTURE_NOW - 400,
-        );
+        let expired = fixture.signed_result(0, 5_000, "cid:subject", TRUST_FIXTURE_NOW - 400);
         assert!(matches!(
             expired
-                .validate(&manifest, &policy, TRUST_FIXTURE_NOW)
+                .validate(&fixture.manifest, &fixture.policy, TRUST_FIXTURE_NOW)
                 .expect_err("expired result is rejected"),
             ModerationSignedResultError::Freshness {
                 reason: "result expired"
             }
         ));
 
-        let future = sample_signed_result(
-            &manifest,
-            &policy,
-            &runner,
+        let future = fixture.signed_result(
+            0,
             5_000,
             "cid:subject",
-            TRUST_FIXTURE_NOW + policy.body.max_clock_skew_secs + 1,
+            TRUST_FIXTURE_NOW + fixture.policy.body.max_clock_skew_secs + 1,
         );
         assert!(matches!(
             future
-                .validate(&manifest, &policy, TRUST_FIXTURE_NOW)
+                .validate(&fixture.manifest, &fixture.policy, TRUST_FIXTURE_NOW)
                 .expect_err("future-dated result beyond skew is rejected"),
             ModerationSignedResultError::Freshness { .. }
         ));
@@ -4726,25 +4747,15 @@ mod tests {
 
     #[test]
     fn revoked_signer_cannot_backdate_or_outlive_revocation() {
-        let manifest = sign_manifest(sample_body(), &["manifest-governance"]);
-        let governance = checked_random_keypair();
-        let runner = checked_random_keypair();
-        let mut policy = sample_trust_policy(&manifest, &[&governance], &[&runner], 1);
+        let mut fixture = trust_fixture(1, 1, 1);
         let revocation = TRUST_FIXTURE_NOW + 100;
-        policy.body.trusted_signers[0].revoked_at_unix = Some(revocation);
-        resign_policy(&mut policy, &[&governance]);
+        fixture.policy.body.trusted_signers[0].revoked_at_unix = Some(revocation);
+        resign_policy(&mut fixture.policy, &[&fixture.governance_keys[0]]);
 
-        let backdated = sample_signed_result(
-            &manifest,
-            &policy,
-            &runner,
-            5_000,
-            "cid:subject",
-            TRUST_FIXTURE_NOW,
-        );
+        let backdated = fixture.signed_result(0, 5_000, "cid:subject", TRUST_FIXTURE_NOW);
         assert!(matches!(
             backdated
-                .validate(&manifest, &policy, revocation)
+                .validate(&fixture.manifest, &fixture.policy, revocation)
                 .expect_err("revoked key cannot forge a backdated result"),
             ModerationSignedResultError::UnauthorizedSigner {
                 reason: "signer was revoked"
@@ -4753,7 +4764,7 @@ mod tests {
 
         assert!(matches!(
             backdated
-                .validate(&manifest, &policy, TRUST_FIXTURE_NOW + 1)
+                .validate(&fixture.manifest, &fixture.policy, TRUST_FIXTURE_NOW + 1)
                 .expect_err("pre-revocation result cannot outlive revocation"),
             ModerationSignedResultError::UnauthorizedSigner {
                 reason: "result outlives signer revocation"
@@ -4763,51 +4774,16 @@ mod tests {
 
     #[test]
     fn authenticated_committee_is_distinct_deterministic_and_quorum_bound() {
-        let manifest = sign_manifest(sample_body(), &["manifest-governance"]);
-        let governance = checked_random_keypair();
-        let runner_a = checked_random_keypair();
-        let runner_b = checked_random_keypair();
-        let runner_c = checked_random_keypair();
-        let policy = sample_trust_policy(
-            &manifest,
-            &[&governance],
-            &[&runner_a, &runner_b, &runner_c],
-            2,
-        );
-        let anchors = fixture_trust_anchors(&[&governance]);
-        let result_a = sample_signed_result(
-            &manifest,
-            &policy,
-            &runner_a,
-            1_000,
-            "cid:subject",
-            TRUST_FIXTURE_NOW,
-        );
-        let result_b = sample_signed_result(
-            &manifest,
-            &policy,
-            &runner_b,
-            6_000,
-            "cid:subject",
-            TRUST_FIXTURE_NOW,
-        );
-        let result_c = sample_signed_result(
-            &manifest,
-            &policy,
-            &runner_c,
-            9_000,
-            "cid:subject",
-            TRUST_FIXTURE_NOW,
-        );
-        let aggregate = ModerationCommitteeAggregateV1::aggregate_authenticated(
-            &manifest,
-            &policy,
-            &anchors,
-            1,
-            &[result_c.clone(), result_a.clone(), result_b.clone()],
-            TRUST_FIXTURE_NOW + 1,
-        )
-        .expect("authenticated three-runner committee aggregates");
+        let fixture = trust_fixture(1, 3, 2);
+        let result_a = fixture.signed_result(0, 1_000, "cid:subject", TRUST_FIXTURE_NOW);
+        let result_b = fixture.signed_result(1, 6_000, "cid:subject", TRUST_FIXTURE_NOW);
+        let result_c = fixture.signed_result(2, 9_000, "cid:subject", TRUST_FIXTURE_NOW);
+        let aggregate = fixture
+            .aggregate(
+                &[result_c.clone(), result_a.clone(), result_b.clone()],
+                TRUST_FIXTURE_NOW + 1,
+            )
+            .expect("authenticated three-runner committee aggregates");
         assert_eq!(aggregate.aggregated_score_bps, 6_000);
         assert_eq!(aggregate.verdict, "quarantine");
         assert!(
@@ -4821,27 +4797,18 @@ mod tests {
             aggregate.aggregate_digest
         );
 
-        let reordered = ModerationCommitteeAggregateV1::aggregate_authenticated(
-            &manifest,
-            &policy,
-            &anchors,
-            1,
-            &[result_b.clone(), result_c, result_a.clone()],
-            TRUST_FIXTURE_NOW + 1,
-        )
-        .expect("input order cannot affect aggregate");
+        let reordered = fixture
+            .aggregate(
+                &[result_b.clone(), result_c, result_a.clone()],
+                TRUST_FIXTURE_NOW + 1,
+            )
+            .expect("input order cannot affect aggregate");
         assert_eq!(aggregate, reordered);
 
         assert!(matches!(
-            ModerationCommitteeAggregateV1::aggregate_authenticated(
-                &manifest,
-                &policy,
-                &anchors,
-                1,
-                &[result_a.clone(), result_a],
-                TRUST_FIXTURE_NOW + 1,
-            )
-            .expect_err("one signer cannot be counted twice"),
+            fixture
+                .aggregate(&[result_a.clone(), result_a], TRUST_FIXTURE_NOW + 1,)
+                .expect_err("one signer cannot be counted twice"),
             ModerationCommitteeAggregateError::DuplicateSigner { .. }
         ));
     }
@@ -4849,28 +4816,16 @@ mod tests {
     #[test]
     fn moderation_identity_digests_ignore_ambient_norito_layout() {
         let body = sample_body();
-        let manifest = sign_manifest(body.clone(), &["manifest-governance"]);
-        let governance = checked_random_keypair();
-        let runner = checked_random_keypair();
-        let policy = sample_trust_policy(&manifest, &[&governance], &[&runner], 1);
-        let anchors = fixture_trust_anchors(&[&governance]);
-        let result = sample_signed_result(
-            &manifest,
-            &policy,
-            &runner,
-            4_000,
-            "cid:canonical-subject",
-            TRUST_FIXTURE_NOW,
-        );
-        let aggregate = ModerationCommitteeAggregateV1::aggregate_authenticated(
-            &manifest,
-            &policy,
-            &anchors,
+        let fixture = trust_fixture_for_manifest(
+            sign_manifest(body.clone(), &["manifest-governance"]),
             1,
-            std::slice::from_ref(&result),
-            TRUST_FIXTURE_NOW + 1,
-        )
-        .expect("aggregate fixture");
+            1,
+            1,
+        );
+        let result = fixture.signed_result(0, 4_000, "cid:canonical-subject", TRUST_FIXTURE_NOW);
+        let aggregate = fixture
+            .aggregate(std::slice::from_ref(&result), TRUST_FIXTURE_NOW + 1)
+            .expect("aggregate fixture");
         let mut log = ModerationProvenanceLogV1::new([0xA8; 16]).expect("new log");
         log.append(
             ModerationProvenancePayloadV1::SignedScreeningResult(result.clone()),
@@ -4878,19 +4833,12 @@ mod tests {
         )
         .expect("append result");
         let entry = log.entries.first().expect("one provenance entry");
-        let expected = (
-            body.computed_manifest_digest().expect("manifest digest"),
-            body.computed_screening_policy_digest()
-                .expect("screening-policy digest"),
-            policy.body.computed_policy_digest().expect("policy digest"),
-            result
-                .body
-                .computed_evidence_digest()
-                .expect("evidence digest"),
-            aggregate
-                .computed_aggregate_digest()
-                .expect("aggregate digest"),
-            entry.computed_entry_digest().expect("entry digest"),
+        let expected = moderation_identity_digests(
+            &body,
+            &fixture.policy.body,
+            &result.body,
+            &aggregate,
+            entry,
         );
         let canonical = norito::encode_canonical(&body).expect("canonical body");
         let alternate_flags =
@@ -4901,19 +4849,12 @@ mod tests {
             canonical
         );
         assert_eq!(
-            (
-                body.computed_manifest_digest().expect("manifest digest"),
-                body.computed_screening_policy_digest()
-                    .expect("screening-policy digest"),
-                policy.body.computed_policy_digest().expect("policy digest"),
-                result
-                    .body
-                    .computed_evidence_digest()
-                    .expect("evidence digest"),
-                aggregate
-                    .computed_aggregate_digest()
-                    .expect("aggregate digest"),
-                entry.computed_entry_digest().expect("entry digest"),
+            moderation_identity_digests(
+                &body,
+                &fixture.policy.body,
+                &result.body,
+                &aggregate,
+                entry,
             ),
             expected
         );
@@ -4921,54 +4862,23 @@ mod tests {
 
     #[test]
     fn authenticated_committee_rejects_subject_split_and_insufficient_quorum() {
-        let manifest = sign_manifest(sample_body(), &["manifest-governance"]);
-        let governance = checked_random_keypair();
-        let runner_a = checked_random_keypair();
-        let runner_b = checked_random_keypair();
-        let policy = sample_trust_policy(&manifest, &[&governance], &[&runner_a, &runner_b], 2);
-        let anchors = fixture_trust_anchors(&[&governance]);
-        let result_a = sample_signed_result(
-            &manifest,
-            &policy,
-            &runner_a,
-            2_000,
-            "cid:first",
-            TRUST_FIXTURE_NOW,
-        );
-        let result_b = sample_signed_result(
-            &manifest,
-            &policy,
-            &runner_b,
-            8_000,
-            "cid:second",
-            TRUST_FIXTURE_NOW,
-        );
+        let fixture = trust_fixture(1, 2, 2);
+        let result_a = fixture.signed_result(0, 2_000, "cid:first", TRUST_FIXTURE_NOW);
+        let result_b = fixture.signed_result(1, 8_000, "cid:second", TRUST_FIXTURE_NOW);
 
         assert_eq!(
-            ModerationCommitteeAggregateV1::aggregate_authenticated(
-                &manifest,
-                &policy,
-                &anchors,
-                1,
-                std::slice::from_ref(&result_a),
-                TRUST_FIXTURE_NOW + 1,
-            )
-            .expect_err("one result cannot satisfy two-runner quorum"),
+            fixture
+                .aggregate(std::slice::from_ref(&result_a), TRUST_FIXTURE_NOW + 1,)
+                .expect_err("one result cannot satisfy two-runner quorum"),
             ModerationCommitteeAggregateError::QuorumNotSatisfied {
                 found: 1,
                 required: 2,
             }
         );
         assert!(matches!(
-            ModerationCommitteeAggregateV1::aggregate_authenticated(
-                &manifest,
-                &policy,
-                &anchors,
-                1,
-                &[result_a, result_b],
-                TRUST_FIXTURE_NOW + 1,
-            )
-            .expect_err("committee cannot mix subjects"),
+            fixture
+                .aggregate(&[result_a, result_b], TRUST_FIXTURE_NOW + 1,)
+                .expect_err("committee cannot mix subjects"),
             ModerationCommitteeAggregateError::SubjectMismatch {
                 field: "subject",
                 ..
@@ -4978,37 +4888,12 @@ mod tests {
 
     #[test]
     fn provenance_log_roundtrips_and_detects_chain_tampering() {
-        let manifest = sign_manifest(sample_body(), &["manifest-governance"]);
-        let governance = checked_random_keypair();
-        let runner_a = checked_random_keypair();
-        let runner_b = checked_random_keypair();
-        let policy = sample_trust_policy(&manifest, &[&governance], &[&runner_a, &runner_b], 2);
-        let anchors = fixture_trust_anchors(&[&governance]);
-        let result_a = sample_signed_result(
-            &manifest,
-            &policy,
-            &runner_a,
-            2_000,
-            "cid:subject",
-            TRUST_FIXTURE_NOW,
-        );
-        let result_b = sample_signed_result(
-            &manifest,
-            &policy,
-            &runner_b,
-            8_000,
-            "cid:subject",
-            TRUST_FIXTURE_NOW,
-        );
-        let aggregate = ModerationCommitteeAggregateV1::aggregate_authenticated(
-            &manifest,
-            &policy,
-            &anchors,
-            1,
-            &[result_a.clone(), result_b],
-            TRUST_FIXTURE_NOW + 1,
-        )
-        .expect("aggregate fixture");
+        let fixture = trust_fixture(1, 2, 2);
+        let result_a = fixture.signed_result(0, 2_000, "cid:subject", TRUST_FIXTURE_NOW);
+        let result_b = fixture.signed_result(1, 8_000, "cid:subject", TRUST_FIXTURE_NOW);
+        let aggregate = fixture
+            .aggregate(&[result_a.clone(), result_b], TRUST_FIXTURE_NOW + 1)
+            .expect("aggregate fixture");
         let mut log = ModerationProvenanceLogV1::new([0xA7; 16]).expect("new log");
         log.append(
             ModerationProvenancePayloadV1::SignedScreeningResult(result_a),
@@ -5072,18 +4957,8 @@ mod tests {
             ModerationProvenanceError::MissingLogId
         );
 
-        let manifest = sign_manifest(sample_body(), &["manifest-governance"]);
-        let governance = checked_random_keypair();
-        let runner = checked_random_keypair();
-        let policy = sample_trust_policy(&manifest, &[&governance], &[&runner], 1);
-        let result = sample_signed_result(
-            &manifest,
-            &policy,
-            &runner,
-            5_000,
-            "cid:subject",
-            TRUST_FIXTURE_NOW,
-        );
+        let fixture = trust_fixture(1, 1, 1);
+        let result = fixture.signed_result(0, 5_000, "cid:subject", TRUST_FIXTURE_NOW);
         let mut log = ModerationProvenanceLogV1::new([1; 16]).expect("new log");
         assert!(matches!(
             log.append(

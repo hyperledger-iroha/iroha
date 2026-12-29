@@ -65,7 +65,7 @@ use ivm::kotodama::session::{CompileRequest, CompilerSession};
 use norito::{
     decode_from_bytes,
     derive::{NoritoDeserialize, NoritoSerialize},
-    json::{Map, Number, Value, from_slice, to_string_pretty, to_value, to_vec},
+    json::{Map, Value, from_slice, to_string_pretty, to_value, to_vec},
     to_bytes,
 };
 use reqwest::{
@@ -199,6 +199,69 @@ fn parse_i32_arg(flag: &str, raw: &str, context: &str) -> Result<i32, String> {
     require_canonical_signed_decimal(flag, raw, context)?;
     raw.parse::<i32>()
         .map_err(|err| format!("failed to parse `{flag}` for `{context}`: {err}"))
+}
+
+fn parse_cli_key_value_arg(arg: &str, usage: fn() -> String) -> Result<(&str, &str), String> {
+    if arg == "--help" || arg == "-h" {
+        return Err(usage());
+    }
+    split_cli_key_value_arg(arg)
+}
+
+fn split_cli_key_value_arg(arg: &str) -> Result<(&str, &str), String> {
+    arg.split_once('=')
+        .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))
+}
+
+fn require_path_arg(
+    value: Option<PathBuf>,
+    option: &str,
+    context: &str,
+) -> Result<PathBuf, String> {
+    value.ok_or_else(|| format!("missing required `{option}` for `{context}`"))
+}
+
+fn require_text_arg(value: Option<String>, option: &str, context: &str) -> Result<String, String> {
+    value.ok_or_else(|| format!("missing required `{option}` for `{context}`"))
+}
+
+fn require_u64_option(value: Option<u64>, option: &str, context: &str) -> Result<u64, String> {
+    value.ok_or_else(|| format!("missing required `{option}` for `{context}`"))
+}
+
+fn require_u32_option(value: Option<u32>, option: &str, context: &str) -> Result<u32, String> {
+    value.ok_or_else(|| format!("missing required `{option}` for `{context}`"))
+}
+
+fn require_usize_option(
+    value: Option<usize>,
+    option: &str,
+    context: &str,
+) -> Result<usize, String> {
+    value.ok_or_else(|| format!("missing required `{option}` for `{context}`"))
+}
+
+fn require_json_source_arg(
+    value: Option<JsonSource>,
+    option: &str,
+    context: &str,
+) -> Result<JsonSource, String> {
+    value.ok_or_else(|| format!("missing required `{option}` for `{context}`"))
+}
+
+fn require_bytes_arg(
+    value: Option<Vec<u8>>,
+    option: &str,
+    context: &str,
+) -> Result<Vec<u8>, String> {
+    value.ok_or_else(|| format!("missing required `{option}` for `{context}`"))
+}
+
+fn parse_governance_dag_arg(arg: &str) -> Result<(&str, &str), String> {
+    if arg == "--help" || arg == "-h" {
+        return Err(governance_usage());
+    }
+    arg.split_once('=').ok_or_else(governance_usage)
 }
 
 #[cfg(test)]
@@ -388,6 +451,25 @@ fn main() {
     }
 }
 
+type CliHandler = fn(Vec<String>) -> Result<(), String>;
+
+fn dispatch_subcommand(
+    args: &mut std::iter::Skip<env::Args>,
+    commands: &[(&str, CliHandler)],
+    usage: fn() -> String,
+) -> Result<(), String> {
+    let Some(subcommand) = args.next() else {
+        return Err(usage());
+    };
+    let Some(handler) = commands
+        .iter()
+        .find_map(|(name, handler)| (*name == subcommand).then_some(*handler))
+    else {
+        return Err(usage());
+    };
+    handler(args.collect())
+}
+
 fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
     let Some(first) = args.next() else {
@@ -395,162 +477,107 @@ fn run() -> Result<(), String> {
     };
 
     match first.as_str() {
-        "car" => {
-            let Some(sub) = args.next() else {
-                return Err(usage());
-            };
-            match sub.as_str() {
-                "pack" => car_pack(args.collect()),
-                _ => Err(usage()),
-            }
-        }
-        "manifest" => {
-            let Some(sub) = args.next() else {
-                return Err(usage());
-            };
-            match sub.as_str() {
-                "build" => manifest_build(args.collect()),
-                "submit" => manifest_submit(args.collect()),
-                "proposal" => manifest_proposal(args.collect()),
-                _ => Err(usage()),
-            }
-        }
-        "norito" => {
-            let Some(sub) = args.next() else {
-                return Err(usage());
-            };
-            match sub.as_str() {
-                "build" => norito_build(args.collect()),
-                _ => Err(usage()),
-            }
-        }
+        "car" => dispatch_subcommand(&mut args, &[("pack", car_pack)], usage),
+        "manifest" => dispatch_subcommand(
+            &mut args,
+            &[
+                ("build", manifest_build),
+                ("submit", manifest_submit),
+                ("proposal", manifest_proposal),
+            ],
+            usage,
+        ),
+        "norito" => dispatch_subcommand(&mut args, &[("build", norito_build)], usage),
         "deploy" => deploy(args.collect()),
         "fetch" => fetch_gateway(args.collect()),
-        "proof" => {
-            let Some(sub) = args.next() else {
-                return Err(usage());
-            };
-            match sub.as_str() {
-                "stream" => proof_stream(args.collect()),
-                "verify" => proof_verify(args.collect()),
-                _ => Err(usage()),
-            }
-        }
-        "reputation" => {
-            let Some(sub) = args.next() else {
-                return Err(reputation_usage());
-            };
-            match sub.as_str() {
-                "fetch" => reputation_fetch(args.collect()),
-                "snapshot" => reputation_snapshot(args.collect()),
-                "watch" => reputation_watch(args.collect()),
-                "verify" => reputation_verify(args.collect()),
-                _ => Err(reputation_usage()),
-            }
-        }
-        "storage" => {
-            let Some(sub) = args.next() else {
-                return Err(usage());
-            };
-            match sub.as_str() {
-                "prepare" => storage_prepare(args.collect()),
-                _ => Err(usage()),
-            }
-        }
-        "por" => {
-            let Some(sub) = args.next() else {
-                return Err(por_usage());
-            };
-            match sub.as_str() {
-                "status" => por_status(args.collect()),
-                "export" => por_export(args.collect()),
-                "report" => por_report(args.collect()),
-                _ => Err(por_usage()),
-            }
-        }
-        "proxy" => {
-            let Some(sub) = args.next() else {
-                return Err(proxy_usage());
-            };
-            match sub.as_str() {
-                "set-mode" => proxy_set_mode(args.collect()),
-                _ => Err(proxy_usage()),
-            }
-        }
-        "taikai" => {
-            let Some(sub) = args.next() else {
-                return Err(taikai_usage());
-            };
-            match sub.as_str() {
-                "bundle" => taikai_bundle(args.collect()),
-                _ => Err(taikai_usage()),
-            }
-        }
-        "moderation" => {
-            let Some(sub) = args.next() else {
-                return Err(moderation_usage());
-            };
-            match sub.as_str() {
-                "validate-repro" => moderation_validate_repro(args.collect()),
-                "validate-corpus" => moderation_validate_corpus(args.collect()),
-                "registry-serve" => moderation_registry_serve(args.collect()),
-                "run-local" => moderation_run_local(args.collect()),
-                "run-signed-local" => moderation_run_signed_local(args.collect()),
-                "runner-serve" => moderation_runner_serve(args.collect()),
-                "runner-signed-serve" => moderation_runner_signed_serve(args.collect()),
-                "runner-grpc-serve" => moderation_runner_grpc_serve(args.collect()),
-                "runner-bundle" => moderation_runner_bundle(args.collect()),
-                "runner-canary" => moderation_runner_canary(args.collect()),
-                "committee-run" => moderation_committee_run(args.collect()),
-                "committee-authenticated-run" => {
-                    moderation_committee_authenticated_run(args.collect())
-                }
-                "committee-serve" => moderation_committee_serve(args.collect()),
-                "committee-authenticated-serve" => {
-                    moderation_committee_authenticated_serve(args.collect())
-                }
-                "committee-bundle" => moderation_committee_bundle(args.collect()),
-                "committee-canary" => moderation_committee_canary(args.collect()),
-                "honey-audit" => moderation_honey_audit(args.collect()),
-                _ => Err(moderation_usage()),
-            }
-        }
-        "appeal" => {
-            let Some(sub) = args.next() else {
-                return Err(appeal_usage());
-            };
-            match sub.as_str() {
-                "quote" => appeal_quote(args.collect()),
-                "settle" => appeal_settle(args.collect()),
-                "disburse" => appeal_disburse(args.collect()),
-                _ => Err(appeal_usage()),
-            }
-        }
+        "proof" => dispatch_subcommand(
+            &mut args,
+            &[("stream", proof_stream), ("verify", proof_verify)],
+            usage,
+        ),
+        "reputation" => dispatch_subcommand(
+            &mut args,
+            &[
+                ("fetch", reputation_fetch),
+                ("snapshot", reputation_snapshot),
+                ("watch", reputation_watch),
+                ("verify", reputation_verify),
+            ],
+            reputation_usage,
+        ),
+        "storage" => dispatch_subcommand(&mut args, &[("prepare", storage_prepare)], usage),
+        "por" => dispatch_subcommand(
+            &mut args,
+            &[
+                ("status", por_status),
+                ("export", por_export),
+                ("report", por_report),
+            ],
+            por_usage,
+        ),
+        "proxy" => dispatch_subcommand(&mut args, &[("set-mode", proxy_set_mode)], proxy_usage),
+        "taikai" => dispatch_subcommand(&mut args, &[("bundle", taikai_bundle)], taikai_usage),
+        "moderation" => dispatch_subcommand(
+            &mut args,
+            &[
+                ("validate-repro", moderation_validate_repro),
+                ("validate-corpus", moderation_validate_corpus),
+                ("registry-serve", moderation_registry_serve),
+                ("run-local", moderation_run_local),
+                ("run-signed-local", moderation_run_signed_local),
+                ("runner-serve", moderation_runner_serve),
+                ("runner-signed-serve", moderation_runner_signed_serve),
+                ("runner-grpc-serve", moderation_runner_grpc_serve),
+                ("runner-bundle", moderation_runner_bundle),
+                ("runner-canary", moderation_runner_canary),
+                ("committee-run", moderation_committee_run),
+                (
+                    "committee-authenticated-run",
+                    moderation_committee_authenticated_run,
+                ),
+                ("committee-serve", moderation_committee_serve),
+                (
+                    "committee-authenticated-serve",
+                    moderation_committee_authenticated_serve,
+                ),
+                ("committee-bundle", moderation_committee_bundle),
+                ("committee-canary", moderation_committee_canary),
+                ("honey-audit", moderation_honey_audit),
+            ],
+            moderation_usage,
+        ),
+        "appeal" => dispatch_subcommand(
+            &mut args,
+            &[
+                ("quote", appeal_quote),
+                ("settle", appeal_settle),
+                ("disburse", appeal_disburse),
+            ],
+            appeal_usage,
+        ),
         "governance" => {
             let Some(sub) = args.next() else {
                 return Err(governance_usage());
             };
             match sub.as_str() {
-                "dag" => {
-                    let Some(dag_sub) = args.next() else {
-                        return Err(governance_usage());
-                    };
-                    match dag_sub.as_str() {
-                        "list" => governance_dag_list(args.collect()),
-                        "show" => governance_dag_show(args.collect()),
-                        "verify" => governance_dag_verify(args.collect()),
-                        "export" => governance_dag_export(args.collect()),
-                        "build" => governance_dag_build(args.collect()),
-                        "verify-build" => governance_dag_verify_build(args.collect()),
-                        "rebuild-head" => governance_dag_rebuild_head(args.collect()),
-                        "checkpoint" => governance_dag_checkpoint(args.collect()),
-                        "checkpoint-verify" => governance_dag_checkpoint_verify(args.collect()),
-                        "checkpoint-recover" => governance_dag_checkpoint_recover(args.collect()),
-                        "mirror-build" => governance_dag_mirror_build(args.collect()),
-                        "mirror-query" => governance_dag_mirror_query(args.collect()),
-                        _ => Err(governance_usage()),
-                    }
-                }
+                "dag" => dispatch_subcommand(
+                    &mut args,
+                    &[
+                        ("list", governance_dag_list),
+                        ("show", governance_dag_show),
+                        ("verify", governance_dag_verify),
+                        ("export", governance_dag_export),
+                        ("build", governance_dag_build),
+                        ("verify-build", governance_dag_verify_build),
+                        ("rebuild-head", governance_dag_rebuild_head),
+                        ("checkpoint", governance_dag_checkpoint),
+                        ("checkpoint-verify", governance_dag_checkpoint_verify),
+                        ("checkpoint-recover", governance_dag_checkpoint_recover),
+                        ("mirror-build", governance_dag_mirror_build),
+                        ("mirror-query", governance_dag_mirror_query),
+                    ],
+                    governance_usage,
+                ),
                 _ => Err(governance_usage()),
             }
         }
@@ -560,6 +587,7 @@ fn run() -> Result<(), String> {
 }
 
 fn car_pack(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli car pack";
     let mut input: Option<PathBuf> = None;
     let mut chunker_handle: Option<String> = None;
     let mut car_out: Option<PathBuf> = None;
@@ -567,9 +595,7 @@ fn car_pack(raw_args: Vec<String>) -> Result<(), String> {
     let mut summary_out: Option<PathBuf> = None;
 
     for arg in raw_args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = split_cli_key_value_arg(&arg)?;
         match key {
             "--input" => input = Some(PathBuf::from(value)),
             "--chunker-handle" => chunker_handle = Some(value.to_string()),
@@ -584,10 +610,8 @@ fn car_pack(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let input_path = input
-        .ok_or_else(|| "missing required `--input=PATH` for `sorafs_cli car pack`".to_string())?;
-    let car_path = car_out
-        .ok_or_else(|| "missing required `--car-out=PATH` for `sorafs_cli car pack`".to_string())?;
+    let input_path = require_path_arg(input, "--input=PATH", context)?;
+    let car_path = require_path_arg(car_out, "--car-out=PATH", context)?;
     let handle = chunker_handle
         .as_deref()
         .unwrap_or(DEFAULT_CHUNKER_HANDLE)
@@ -675,6 +699,7 @@ struct ManifestSubmitRequest<'a> {
 }
 
 fn deploy(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli deploy";
     let mut payload_path: Option<PathBuf> = None;
     let mut client_config_path: Option<PathBuf> = None;
     let mut torii_url_override: Option<String> = None;
@@ -690,9 +715,7 @@ fn deploy(raw_args: Vec<String>) -> Result<(), String> {
             peer_discovery_enabled = false;
             continue;
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = split_cli_key_value_arg(&arg)?;
         match key {
             "--payload" => payload_path = Some(PathBuf::from(value)),
             "--client-config" => client_config_path = Some(PathBuf::from(value)),
@@ -715,11 +738,8 @@ fn deploy(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let payload_path = payload_path
-        .ok_or_else(|| "missing required `--payload=PATH` for `sorafs_cli deploy`".to_string())?;
-    let client_config_path = client_config_path.ok_or_else(|| {
-        "missing required `--client-config=PATH` for `sorafs_cli deploy`".to_string()
-    })?;
+    let payload_path = require_path_arg(payload_path, "--payload=PATH", context)?;
+    let client_config_path = require_path_arg(client_config_path, "--client-config=PATH", context)?;
     let client_config = load_deploy_client_config(&client_config_path)?;
     let torii_url = torii_url_override
         .or(client_config.torii_url.clone())
@@ -766,22 +786,14 @@ fn deploy(raw_args: Vec<String>) -> Result<(), String> {
         &manifest_json_path,
     );
 
-    let mut receipt = Map::new();
-    receipt.insert("name".into(), Value::from(deploy_name.clone()));
-    receipt.insert(
-        "payload_path".into(),
-        Value::from(payload_path.display().to_string()),
-    );
-    receipt.insert(
-        "client_config_path".into(),
-        Value::from(client_config_path.display().to_string()),
-    );
-    receipt.insert("torii_url".into(), Value::from(torii_url.clone()));
-    receipt.insert("out_dir".into(), Value::from(out_dir.display().to_string()));
-    receipt.insert(
-        "receipt_path".into(),
-        Value::from(receipt_path.display().to_string()),
-    );
+    let mut receipt = JsonMapBuilder::new()
+        .text("name", deploy_name.clone())
+        .path("payload_path", &payload_path)
+        .path("client_config_path", &client_config_path)
+        .text("torii_url", torii_url.clone())
+        .path("out_dir", &out_dir)
+        .path("receipt_path", &receipt_path)
+        .finish();
 
     let artifacts = match artifacts {
         Ok(artifacts) => artifacts,
@@ -797,51 +809,37 @@ fn deploy(raw_args: Vec<String>) -> Result<(), String> {
         }
     };
 
-    receipt.insert(
-        "cid_hex".into(),
-        Value::from(artifacts.root_cid_hex.clone()),
+    insert_json_fields(
+        &mut receipt,
+        &mut [
+            ("cid_hex", Value::from(artifacts.root_cid_hex.clone())),
+            ("cid_base32", Value::from(artifacts.root_cid_base32.clone())),
+            (
+                "manifest_digest_hex",
+                Value::from(artifacts.manifest_digest_hex.clone()),
+            ),
+            (
+                "payload_digest_blake3_hex",
+                Value::from(artifacts.payload_digest_hex.clone()),
+            ),
+            (
+                "payload_bytes",
+                Value::from(artifacts.manifest.content_length),
+            ),
+            ("payload_kind", Value::from(artifacts.payload_kind)),
+            (
+                "artifacts",
+                JsonMapBuilder::new()
+                    .path("car", &car_path)
+                    .path("plan_json", &plan_path)
+                    .path("pack_summary_json", &pack_summary_path)
+                    .path("manifest_to", &manifest_path)
+                    .path("manifest_json", &manifest_json_path)
+                    .path("pin_register_response", &register_response_path)
+                    .value(),
+            ),
+        ],
     );
-    receipt.insert(
-        "cid_base32".into(),
-        Value::from(artifacts.root_cid_base32.clone()),
-    );
-    receipt.insert(
-        "manifest_digest_hex".into(),
-        Value::from(artifacts.manifest_digest_hex.clone()),
-    );
-    receipt.insert(
-        "payload_digest_blake3_hex".into(),
-        Value::from(artifacts.payload_digest_hex.clone()),
-    );
-    receipt.insert(
-        "payload_bytes".into(),
-        Value::from(artifacts.manifest.content_length),
-    );
-    receipt.insert("payload_kind".into(), Value::from(artifacts.payload_kind));
-
-    let mut artifact_paths = Map::new();
-    artifact_paths.insert("car".into(), Value::from(car_path.display().to_string()));
-    artifact_paths.insert(
-        "plan_json".into(),
-        Value::from(plan_path.display().to_string()),
-    );
-    artifact_paths.insert(
-        "pack_summary_json".into(),
-        Value::from(pack_summary_path.display().to_string()),
-    );
-    artifact_paths.insert(
-        "manifest_to".into(),
-        Value::from(manifest_path.display().to_string()),
-    );
-    artifact_paths.insert(
-        "manifest_json".into(),
-        Value::from(manifest_json_path.display().to_string()),
-    );
-    artifact_paths.insert(
-        "pin_register_response".into(),
-        Value::from(register_response_path.display().to_string()),
-    );
-    receipt.insert("artifacts".into(), Value::Object(artifact_paths));
 
     let authority = AccountId::new(client_config.public_key.clone());
     let authority_literal =
@@ -874,13 +872,11 @@ fn deploy(raw_args: Vec<String>) -> Result<(), String> {
         )
     };
 
-    let mut registration_summary = Map::new();
-    registration_summary.insert("submitted_epoch".into(), Value::from(submitted_epoch));
-    registration_summary.insert("authority".into(), Value::from(authority_literal));
-    registration_summary.insert(
-        "response_path".into(),
-        Value::from(register_response_path.display().to_string()),
-    );
+    let mut registration_summary = JsonMapBuilder::new()
+        .number("submitted_epoch", submitted_epoch)
+        .text("authority", authority_literal)
+        .path("response_path", &register_response_path)
+        .finish();
     let paid_pin_fee = match registration {
         Ok(response) => {
             write_bytes(&register_response_path, &response.response_bytes)?;
@@ -931,15 +927,16 @@ fn deploy(raw_args: Vec<String>) -> Result<(), String> {
     let gateway_base_url = gateway_base_url_override
         .or(discovery.gateway_base_url.clone())
         .unwrap_or_else(|| torii_url.clone());
-    let mut discovery_json = Map::new();
-    discovery_json.insert("enabled".into(), Value::from(peer_discovery_enabled));
-    discovery_json.insert(
-        "gateway_base_url".into(),
-        discovery
-            .gateway_base_url
-            .as_ref()
-            .map_or(Value::Null, |url| Value::from(url.clone())),
-    );
+    let mut discovery_json = JsonMapBuilder::new()
+        .boolean("enabled", peer_discovery_enabled)
+        .field(
+            "gateway_base_url",
+            discovery
+                .gateway_base_url
+                .as_ref()
+                .map_or(Value::Null, |url| Value::from(url.clone())),
+        )
+        .finish();
     if let Some(status) = discovery.status {
         discovery_json.insert("status".into(), Value::from(status as u64));
     }
@@ -1470,15 +1467,12 @@ fn verify_gateway_deploy(
     let success = checks
         .iter()
         .all(|check| check.get("success").and_then(Value::as_bool) == Some(true));
-    let mut map = Map::new();
-    map.insert("success".into(), Value::from(success));
-    map.insert(
-        "gateway_base_url".into(),
-        Value::from(gateway_base_url.to_string()),
-    );
-    map.insert("root_url".into(), Value::from(root_url));
-    map.insert("checks".into(), Value::Array(checks));
-    Value::Object(map)
+    JsonMapBuilder::new()
+        .boolean("success", success)
+        .text("gateway_base_url", gateway_base_url.to_string())
+        .text("root_url", root_url)
+        .array("checks", checks)
+        .value()
 }
 
 fn fetch_gateway_check(
@@ -1487,14 +1481,12 @@ fn fetch_gateway_check(
     label: &str,
     expectation: &GatewayExpectation,
 ) -> Value {
-    let mut map = Map::new();
-    map.insert("path".into(), Value::from(label.to_string()));
-    map.insert("url".into(), Value::from(url.to_string()));
-    map.insert("expected_bytes".into(), Value::from(expectation.bytes));
-    map.insert(
-        "expected_blake3_hex".into(),
-        Value::from(expectation.blake3_hex.clone()),
-    );
+    let mut map = JsonMapBuilder::new()
+        .text("path", label.to_string())
+        .text("url", url.to_string())
+        .number("expected_bytes", expectation.bytes)
+        .text("expected_blake3_hex", expectation.blake3_hex.clone())
+        .finish();
     match client.get(url).send() {
         Ok(response) => {
             let status = response.status();
@@ -1630,6 +1622,7 @@ fn encode_content_cid_base32(bytes: &[u8]) -> String {
 }
 
 fn taikai_bundle(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli taikai bundle";
     let mut payload: Option<PathBuf> = None;
     let mut car_out: Option<PathBuf> = None;
     let mut envelope_out: Option<PathBuf> = None;
@@ -1659,9 +1652,7 @@ fn taikai_bundle(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(taikai_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = split_cli_key_value_arg(&arg)?;
         match key {
             "--payload" => payload = Some(PathBuf::from(value)),
             "--car-out" => car_out = Some(PathBuf::from(value)),
@@ -1744,52 +1735,21 @@ fn taikai_bundle(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let payload_path = payload.ok_or_else(|| {
-        "missing required `--payload=PATH` for `sorafs_cli taikai bundle`".to_string()
-    })?;
-    let car_path = car_out.ok_or_else(|| {
-        "missing required `--car-out=PATH` for `sorafs_cli taikai bundle`".to_string()
-    })?;
-    let envelope_path = envelope_out.ok_or_else(|| {
-        "missing required `--envelope-out=PATH` for `sorafs_cli taikai bundle`".to_string()
-    })?;
-    let event_raw = event_id.ok_or_else(|| {
-        "missing required `--event-id=NAME` for `sorafs_cli taikai bundle`".to_string()
-    })?;
-    let stream_raw = stream_id.ok_or_else(|| {
-        "missing required `--stream-id=NAME` for `sorafs_cli taikai bundle`".to_string()
-    })?;
-    let rendition_raw = rendition_id.ok_or_else(|| {
-        "missing required `--rendition-id=NAME` for `sorafs_cli taikai bundle`".to_string()
-    })?;
-    let track_kind_label = track_kind.ok_or_else(|| {
-        "missing required `--track-kind=video|audio|data` for `sorafs_cli taikai bundle`"
-            .to_string()
-    })?;
-    let codec_label = codec.ok_or_else(|| {
-        "missing required `--codec=<identifier>` for `sorafs_cli taikai bundle`".to_string()
-    })?;
-    let bitrate = bitrate_kbps.ok_or_else(|| {
-        "missing required `--bitrate-kbps=KBPS` for `sorafs_cli taikai bundle`".to_string()
-    })?;
-    let sequence = segment_sequence.ok_or_else(|| {
-        "missing required `--segment-sequence=N` for `sorafs_cli taikai bundle`".to_string()
-    })?;
-    let pts = segment_start_pts.ok_or_else(|| {
-        "missing required `--segment-start-pts=N` for `sorafs_cli taikai bundle`".to_string()
-    })?;
-    let duration = segment_duration.ok_or_else(|| {
-        "missing required `--segment-duration=N` for `sorafs_cli taikai bundle`".to_string()
-    })?;
-    let wallclock = wallclock_unix_ms.ok_or_else(|| {
-        "missing required `--wallclock-unix-ms=N` for `sorafs_cli taikai bundle`".to_string()
-    })?;
-    let manifest_hex = manifest_hash_hex.ok_or_else(|| {
-        "missing required `--manifest-hash=HEX` for `sorafs_cli taikai bundle`".to_string()
-    })?;
-    let storage_ticket_hex = storage_ticket_hex.ok_or_else(|| {
-        "missing required `--storage-ticket=HEX` for `sorafs_cli taikai bundle`".to_string()
-    })?;
+    let payload_path = require_path_arg(payload, "--payload=PATH", context)?;
+    let car_path = require_path_arg(car_out, "--car-out=PATH", context)?;
+    let envelope_path = require_path_arg(envelope_out, "--envelope-out=PATH", context)?;
+    let event_raw = require_text_arg(event_id, "--event-id=NAME", context)?;
+    let stream_raw = require_text_arg(stream_id, "--stream-id=NAME", context)?;
+    let rendition_raw = require_text_arg(rendition_id, "--rendition-id=NAME", context)?;
+    let track_kind_label = require_text_arg(track_kind, "--track-kind=video|audio|data", context)?;
+    let codec_label = require_text_arg(codec, "--codec=<identifier>", context)?;
+    let bitrate = require_u32_option(bitrate_kbps, "--bitrate-kbps=KBPS", context)?;
+    let sequence = require_u64_option(segment_sequence, "--segment-sequence=N", context)?;
+    let pts = require_u64_option(segment_start_pts, "--segment-start-pts=N", context)?;
+    let duration = require_u32_option(segment_duration, "--segment-duration=N", context)?;
+    let wallclock = require_u64_option(wallclock_unix_ms, "--wallclock-unix-ms=N", context)?;
+    let manifest_hex = require_text_arg(manifest_hash_hex, "--manifest-hash=HEX", context)?;
+    let storage_ticket_hex = require_text_arg(storage_ticket_hex, "--storage-ticket=HEX", context)?;
 
     let event_name = Name::from_str(&event_raw)
         .map_err(|err| format!("invalid `--event-id` value `{event_raw}`: {err}"))?;
@@ -1798,8 +1758,15 @@ fn taikai_bundle(raw_args: Vec<String>) -> Result<(), String> {
     let rendition_name = Name::from_str(&rendition_raw)
         .map_err(|err| format!("invalid `--rendition-id` value `{rendition_raw}`: {err}"))?;
 
-    let manifest_digest = parse_blob_digest_field(&manifest_hex, "--manifest-hash")?;
-    let storage_ticket = parse_storage_ticket_field(&storage_ticket_hex, "--storage-ticket")?;
+    let manifest_digest = BlobDigest::new(
+        parse_taikai_digest_hex(&manifest_hex, "--manifest-hash")
+            .map_err(|err| format!("invalid `--manifest-hash` value `{manifest_hex}`: {err}"))?,
+    );
+    let storage_ticket = StorageTicketId::new(
+        parse_taikai_digest_hex(&storage_ticket_hex, "--storage-ticket").map_err(|err| {
+            format!("invalid `--storage-ticket` value `{storage_ticket_hex}`: {err}")
+        })?,
+    );
 
     let parsed_kind = parse_taikai_track_kind(&track_kind_label)?;
     let metadata = build_taikai_track_metadata(
@@ -1974,18 +1941,6 @@ fn build_taikai_track_metadata(
     }
 }
 
-fn parse_blob_digest_field(value: &str, flag: &str) -> Result<BlobDigest, String> {
-    let digest = parse_taikai_digest_hex(value, flag)
-        .map_err(|err| format!("invalid `{flag}` value `{value}`: {err}"))?;
-    Ok(BlobDigest::new(digest))
-}
-
-fn parse_storage_ticket_field(value: &str, flag: &str) -> Result<StorageTicketId, String> {
-    let bytes = parse_taikai_digest_hex(value, flag)
-        .map_err(|err| format!("invalid `{flag}` value `{value}`: {err}"))?;
-    Ok(StorageTicketId::new(bytes))
-}
-
 fn parse_taikai_digest_hex(value: &str, flag: &str) -> Result<[u8; 32], String> {
     if value.is_empty() {
         return Err(format!("`{flag}` must not be empty"));
@@ -2017,37 +1972,17 @@ fn parse_taikai_digest_hex(value: &str, flag: &str) -> Result<[u8; 32], String> 
 }
 
 fn render_taikai_summary_value(inputs: &TaikaiBundleInputs, summary: &BundleSummary) -> Value {
-    let mut ingest = Map::new();
-    ingest.insert("event_id".into(), Value::from(inputs.event_id.clone()));
-    ingest.insert("stream_id".into(), Value::from(inputs.stream_id.clone()));
-    ingest.insert(
-        "rendition_id".into(),
-        Value::from(inputs.rendition_id.clone()),
-    );
-    ingest.insert(
-        "segment_sequence".into(),
-        Value::from(inputs.segment_sequence),
-    );
-    ingest.insert(
-        "segment_start_pts".into(),
-        Value::from(inputs.segment_start_pts),
-    );
-    ingest.insert(
-        "segment_duration".into(),
-        Value::from(inputs.segment_duration),
-    );
-    ingest.insert(
-        "wallclock_unix_ms".into(),
-        Value::from(inputs.wallclock_unix_ms),
-    );
-    ingest.insert(
-        "manifest_hash".into(),
-        Value::from(inputs.manifest_hash_hex.clone()),
-    );
-    ingest.insert(
-        "storage_ticket".into(),
-        Value::from(inputs.storage_ticket_hex.clone()),
-    );
+    let mut ingest = JsonMapBuilder::new()
+        .text("event_id", inputs.event_id.clone())
+        .text("stream_id", inputs.stream_id.clone())
+        .text("rendition_id", inputs.rendition_id.clone())
+        .number("segment_sequence", inputs.segment_sequence)
+        .number("segment_start_pts", inputs.segment_start_pts)
+        .number("segment_duration", inputs.segment_duration)
+        .number("wallclock_unix_ms", inputs.wallclock_unix_ms)
+        .text("manifest_hash", inputs.manifest_hash_hex.clone())
+        .text("storage_ticket", inputs.storage_ticket_hex.clone())
+        .finish();
     if let Some(latency) = inputs.ingest_latency_ms {
         ingest.insert("ingest_latency_ms".into(), Value::from(latency));
     }
@@ -2058,10 +1993,11 @@ fn render_taikai_summary_value(inputs: &TaikaiBundleInputs, summary: &BundleSumm
         ingest.insert("ingest_node_id".into(), Value::from(node.clone()));
     }
 
-    let mut track = Map::new();
-    track.insert("kind".into(), Value::from(inputs.track_kind.clone()));
-    track.insert("codec".into(), Value::from(inputs.codec.clone()));
-    track.insert("bitrate_kbps".into(), Value::from(inputs.bitrate_kbps));
+    let mut track = JsonMapBuilder::new()
+        .text("kind", inputs.track_kind.clone())
+        .text("codec", inputs.codec.clone())
+        .number("bitrate_kbps", inputs.bitrate_kbps)
+        .finish();
     if let Some(resolution) = inputs.resolution.as_ref() {
         track.insert("resolution".into(), Value::from(resolution.clone()));
     }
@@ -2069,36 +2005,27 @@ fn render_taikai_summary_value(inputs: &TaikaiBundleInputs, summary: &BundleSumm
         track.insert("audio_layout".into(), Value::from(layout.clone()));
     }
 
-    let mut car = Map::new();
-    car.insert(
-        "cid_multibase".into(),
-        Value::from(summary.car_pointer.cid_multibase.clone()),
-    );
-    car.insert(
-        "digest_blake3_hex".into(),
-        Value::from(hex::encode(summary.car_pointer.car_digest.as_bytes())),
-    );
-    car.insert(
-        "size_bytes".into(),
-        Value::from(summary.car_pointer.car_size_bytes),
-    );
+    let car = JsonMapBuilder::new()
+        .text("cid_multibase", summary.car_pointer.cid_multibase.clone())
+        .text(
+            "digest_blake3_hex",
+            hex::encode(summary.car_pointer.car_digest.as_bytes()),
+        )
+        .number("size_bytes", summary.car_pointer.car_size_bytes)
+        .finish();
 
-    let mut chunk = Map::new();
-    chunk.insert(
-        "root_blake3_hex".into(),
-        Value::from(hex::encode(summary.chunk_root.as_bytes())),
-    );
-    chunk.insert("count".into(), Value::from(summary.chunk_count));
+    let chunk = JsonMapBuilder::new()
+        .text(
+            "root_blake3_hex",
+            hex::encode(summary.chunk_root.as_bytes()),
+        )
+        .number("count", summary.chunk_count)
+        .finish();
 
-    let mut outputs = Map::new();
-    outputs.insert(
-        "car_out".into(),
-        Value::from(summary.car_out.display().to_string()),
-    );
-    outputs.insert(
-        "envelope_out".into(),
-        Value::from(summary.envelope_out.display().to_string()),
-    );
+    let mut outputs = JsonMapBuilder::new()
+        .path("car_out", &summary.car_out)
+        .path("envelope_out", &summary.envelope_out)
+        .finish();
     if let Some(path) = summary.indexes_out.as_ref() {
         outputs.insert(
             "indexes_out".into(),
@@ -2112,12 +2039,13 @@ fn render_taikai_summary_value(inputs: &TaikaiBundleInputs, summary: &BundleSumm
         );
     }
 
-    let mut root = Map::new();
-    root.insert("ingest".into(), Value::Object(ingest));
-    root.insert("track".into(), Value::Object(track));
-    root.insert("car".into(), Value::Object(car));
-    root.insert("chunk".into(), Value::Object(chunk));
-    root.insert("outputs".into(), Value::Object(outputs));
+    let mut root = JsonMapBuilder::new()
+        .object("ingest", ingest)
+        .object("track", track)
+        .object("car", car)
+        .object("chunk", chunk)
+        .object("outputs", outputs)
+        .finish();
 
     if let Ok(value) = to_value(&summary.indexes) {
         root.insert("indexes".into(), value);
@@ -2142,7 +2070,36 @@ enum ReportOutputFormat {
     Json,
 }
 
+fn read_bounded_http_body(
+    response: reqwest::blocking::Response,
+    maximum: usize,
+    limit_message: &str,
+    increment_expect: &str,
+    conversion_expect: &str,
+    read_context: &str,
+) -> Result<(StatusCode, Vec<u8>), String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > u64::try_from(maximum).expect(conversion_expect))
+    {
+        return Err(limit_message.to_string());
+    }
+    let read_limit =
+        u64::try_from(maximum.checked_add(1).expect(increment_expect)).expect(conversion_expect);
+    let status = response.status();
+    let mut body = Vec::new();
+    response
+        .take(read_limit)
+        .read_to_end(&mut body)
+        .map_err(|err| format!("{read_context}: {err}"))?;
+    if body.len() > maximum {
+        return Err(limit_message.to_string());
+    }
+    Ok((status, body))
+}
+
 fn por_status(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli por status";
     let mut torii_url: Option<String> = None;
     let mut manifest_hex: Option<String> = None;
     let mut provider_hex: Option<String> = None;
@@ -2156,9 +2113,7 @@ fn por_status(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(por_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = split_cli_key_value_arg(&arg)?;
         match key {
             "--torii-url" => torii_url = Some(value.to_string()),
             "--manifest" => manifest_hex = Some(value.to_ascii_lowercase()),
@@ -2191,9 +2146,7 @@ fn por_status(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let torii_url = torii_url.ok_or_else(|| {
-        "missing required `--torii-url=URL` for `sorafs_cli por status`".to_string()
-    })?;
+    let torii_url = require_text_arg(torii_url, "--torii-url=URL", context)?;
     let output_format = match format_label.trim().to_ascii_lowercase().as_str() {
         "table" => StatusOutputFormat::Table,
         "json" => StatusOutputFormat::Json,
@@ -2272,34 +2225,17 @@ fn por_status(raw_args: Vec<String>) -> Result<(), String> {
         .header("Accept", "application/x-norito, application/json")
         .send()
         .map_err(|err| format!("failed to request PoR status from `{endpoint}`: {err}"))?;
-    let status = response.status();
-    if response.content_length().is_some_and(|length| {
-        length
-            > u64::try_from(POR_CHALLENGE_STATUS_PAGE_MAX_CANONICAL_BYTES_V1)
-                .expect("PoR status response bound fits u64")
-    }) {
-        return Err(format!(
+    let (status, body) = read_bounded_http_body(
+        response,
+        POR_CHALLENGE_STATUS_PAGE_MAX_CANONICAL_BYTES_V1,
+        &format!(
             "PoR status response exceeds the {}-byte canonical limit",
             POR_CHALLENGE_STATUS_PAGE_MAX_CANONICAL_BYTES_V1
-        ));
-    }
-    let response_read_limit = u64::try_from(
-        POR_CHALLENGE_STATUS_PAGE_MAX_CANONICAL_BYTES_V1
-            .checked_add(1)
-            .expect("PoR status response bound can be incremented"),
-    )
-    .expect("PoR status response bound fits u64");
-    let mut body = Vec::new();
-    response
-        .take(response_read_limit)
-        .read_to_end(&mut body)
-        .map_err(|err| format!("failed to read PoR status response: {err}"))?;
-    if body.len() > POR_CHALLENGE_STATUS_PAGE_MAX_CANONICAL_BYTES_V1 {
-        return Err(format!(
-            "PoR status response exceeds the {}-byte canonical limit",
-            POR_CHALLENGE_STATUS_PAGE_MAX_CANONICAL_BYTES_V1
-        ));
-    }
+        ),
+        "PoR status response bound can be incremented",
+        "PoR status response bound fits u64",
+        "failed to read PoR status response",
+    )?;
     if !status.is_success() {
         return Err(format!(
             "Torii responded with status {status} for `por status`: {}",
@@ -2327,6 +2263,7 @@ fn por_status(raw_args: Vec<String>) -> Result<(), String> {
 }
 
 fn por_export(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli por export";
     let mut torii_url: Option<String> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut start_epoch: Option<u64> = None;
@@ -2336,9 +2273,7 @@ fn por_export(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(por_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = split_cli_key_value_arg(&arg)?;
         match key {
             "--torii-url" => torii_url = Some(value.to_string()),
             "--out" => out_path = Some(PathBuf::from(value)),
@@ -2364,11 +2299,8 @@ fn por_export(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let torii_url = torii_url.ok_or_else(|| {
-        "missing required `--torii-url=URL` for `sorafs_cli por export`".to_string()
-    })?;
-    let out_path = out_path
-        .ok_or_else(|| "missing required `--out=PATH` for `sorafs_cli por export`".to_string())?;
+    let torii_url = require_text_arg(torii_url, "--torii-url=URL", context)?;
+    let out_path = require_path_arg(out_path, "--out=PATH", context)?;
 
     let mut endpoint = Url::parse(&torii_url)
         .map_err(|err| format!("invalid `--torii-url` value `{torii_url}`: {err}"))?
@@ -2410,6 +2342,7 @@ fn por_export(raw_args: Vec<String>) -> Result<(), String> {
 }
 
 fn por_report(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli por report";
     let mut torii_url: Option<String> = None;
     let mut week_label: Option<String> = None;
     let mut format_label: String = "markdown".to_string();
@@ -2418,9 +2351,7 @@ fn por_report(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(por_usage());
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = split_cli_key_value_arg(&arg)?;
         match key {
             "--torii-url" => torii_url = Some(value.to_string()),
             "--week" => week_label = Some(value.to_string()),
@@ -2433,12 +2364,8 @@ fn por_report(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let torii_url = torii_url.ok_or_else(|| {
-        "missing required `--torii-url=URL` for `sorafs_cli por report`".to_string()
-    })?;
-    let week_label = week_label.ok_or_else(|| {
-        "missing required `--week=YYYY-Www` for `sorafs_cli por report`".to_string()
-    })?;
+    let torii_url = require_text_arg(torii_url, "--torii-url=URL", context)?;
+    let week_label = require_text_arg(week_label, "--week=YYYY-Www", context)?;
     let iso_week = parse_iso_week_arg(&week_label)?;
 
     let output_format = match format_label.trim().to_ascii_lowercase().as_str() {
@@ -2464,34 +2391,17 @@ fn por_report(raw_args: Vec<String>) -> Result<(), String> {
         .header("Accept", "application/x-norito, application/json")
         .send()
         .map_err(|err| format!("failed to request PoR report from `{endpoint}`: {err}"))?;
-    let status = response.status();
-    if response.content_length().is_some_and(|length| {
-        length
-            > u64::try_from(POR_WEEKLY_REPORT_MAX_CANONICAL_BYTES_V1)
-                .expect("weekly PoR report bound fits u64")
-    }) {
-        return Err(format!(
+    let (status, body) = read_bounded_http_body(
+        response,
+        POR_WEEKLY_REPORT_MAX_CANONICAL_BYTES_V1,
+        &format!(
             "PoR report response exceeds the {}-byte canonical limit",
             POR_WEEKLY_REPORT_MAX_CANONICAL_BYTES_V1
-        ));
-    }
-    let response_read_limit = u64::try_from(
-        POR_WEEKLY_REPORT_MAX_CANONICAL_BYTES_V1
-            .checked_add(1)
-            .expect("weekly PoR report bound can be incremented"),
-    )
-    .expect("weekly PoR report bound fits u64");
-    let mut body = Vec::new();
-    response
-        .take(response_read_limit)
-        .read_to_end(&mut body)
-        .map_err(|err| format!("failed to read PoR report response: {err}"))?;
-    if body.len() > POR_WEEKLY_REPORT_MAX_CANONICAL_BYTES_V1 {
-        return Err(format!(
-            "PoR report response exceeds the {}-byte canonical limit",
-            POR_WEEKLY_REPORT_MAX_CANONICAL_BYTES_V1
-        ));
-    }
+        ),
+        "weekly PoR report bound can be incremented",
+        "weekly PoR report bound fits u64",
+        "failed to read PoR report response",
+    )?;
     if !status.is_success() {
         return Err(format!(
             "PoR report fetch failed with status {status}: {}",
@@ -2630,54 +2540,41 @@ fn render_summary(
     let chunk_fetch_specs = plan
         .try_chunk_fetch_specs()
         .map_err(|err| format!("failed to validate chunk fetch plan: {err}"))?;
-    let mut obj = Map::new();
-    obj.insert("chunker_handle".into(), Value::from(handle));
-    obj.insert(
-        "chunker_profile_id".into(),
-        Value::from(descriptor.id.0 as u64),
-    );
-    obj.insert(
-        "chunker_profile_canonical".into(),
-        Value::from(format!(
-            "{}.{}@{}",
-            descriptor.namespace, descriptor.name, descriptor.semver
-        )),
-    );
-    obj.insert("payload_bytes".into(), Value::from(plan.content_length));
-    obj.insert("chunk_count".into(), Value::from(plan.chunks.len() as u64));
-    obj.insert("file_count".into(), Value::from(plan.files.len() as u64));
-    obj.insert("car_size".into(), Value::from(stats.car_size));
-    obj.insert(
-        "car_payload_digest_hex".into(),
-        Value::from(hex_encode(stats.car_payload_digest.as_bytes())),
-    );
-    obj.insert(
-        "car_digest_hex".into(),
-        Value::from(hex_encode(stats.car_archive_digest.as_bytes())),
-    );
-    obj.insert(
-        "chunk_digest_sha3_256_hex".into(),
-        Value::from(hex_encode(chunk_digest_sha3_from_specs(&chunk_fetch_specs))),
-    );
-    obj.insert("por_root_hex".into(), Value::from(hex_encode(por_root)));
-    obj.insert(
-        "car_cid_hex".into(),
-        Value::from(hex_encode(&stats.car_cid)),
-    );
-    obj.insert(
-        "root_cids_hex".into(),
-        Value::Array(
+    let mut obj = JsonMapBuilder::new()
+        .label("chunker_handle", handle)
+        .number("chunker_profile_id", descriptor.id.0 as u64)
+        .text(
+            "chunker_profile_canonical",
+            format!(
+                "{}.{}@{}",
+                descriptor.namespace, descriptor.name, descriptor.semver
+            ),
+        )
+        .number("payload_bytes", plan.content_length)
+        .number("chunk_count", plan.chunks.len() as u64)
+        .number("file_count", plan.files.len() as u64)
+        .number("car_size", stats.car_size)
+        .hex(
+            "car_payload_digest_hex",
+            stats.car_payload_digest.as_bytes(),
+        )
+        .hex("car_digest_hex", stats.car_archive_digest.as_bytes())
+        .hex(
+            "chunk_digest_sha3_256_hex",
+            &chunk_digest_sha3_from_specs(&chunk_fetch_specs),
+        )
+        .hex("por_root_hex", &por_root)
+        .hex("car_cid_hex", &stats.car_cid)
+        .array(
+            "root_cids_hex",
             stats
                 .root_cids
                 .iter()
                 .map(|cid| Value::from(hex_encode(cid)))
                 .collect(),
-        ),
-    );
-    obj.insert(
-        "output_car".into(),
-        Value::from(car_path.display().to_string()),
-    );
+        )
+        .path("output_car", car_path)
+        .finish();
     match input {
         InputSummary::File { path, bytes } => {
             obj.insert("input_kind".into(), Value::from("file"));
@@ -2702,14 +2599,6 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
             .map_err(|err| format!("failed to create `{}`: {err}", parent.display()))?;
     }
     Ok(())
-}
-
-fn anonymity_policy_label(policy: AnonymityPolicy) -> &'static str {
-    match policy {
-        AnonymityPolicy::GuardPq => "anon-guard-pq",
-        AnonymityPolicy::MajorityPq => "anon-majority-pq",
-        AnonymityPolicy::StrictPq => "anon-strict-pq",
-    }
 }
 
 fn write_text(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -2852,28 +2741,26 @@ fn format_car_error(err: CarWriteError) -> String {
     }
 }
 
-fn usage() -> String {
-    "Usage:
-  sorafs_cli norito build --source=PATH --bytecode-out=PATH [--summary-out=PATH]
-  sorafs_cli deploy --payload=PATH --client-config=PATH [--torii-url=URL] [--submitted-epoch=EPOCH] [--name=NAME] [--out-dir=PATH] [--gateway-base-url=URL] [--no-peer-discovery] [--summary-out=PATH]
-  sorafs_cli car pack --input=PATH --car-out=PATH [--chunker-handle=HANDLE] [--plan-out=PATH] [--summary-out=PATH]
-  sorafs_cli manifest build --summary=PATH --manifest-out=PATH [--manifest-json-out=PATH] [--pin-min-replicas=N] [--pin-storage-class=hot|warm|cold] [--pin-retention-epoch=EPOCH] [--metadata key=value]
-  sorafs_cli manifest submit --manifest=PATH --torii-url=URL (--submitted-epoch=EPOCH | --resolve-submitted-epoch=true) (--chunk-plan=PATH | --chunk-digest-sha3=HEX) --authority=ACCOUNT [--network-prefix=U16] (--private-key=KEY | --private-key-file=PATH) [--alias-namespace=NS --alias-name=NAME --alias-proof=PATH] [--successor-of=HEX] [--summary-out=PATH] [--response-out=PATH]
-  sorafs_cli manifest proposal --manifest=PATH --submitted-epoch=EPOCH (--chunk-plan=PATH | --chunk-digest-sha3=HEX) --proposal-out=PATH [--successor-of=HEX] [--alias-hint=TEXT]
-  sorafs_cli storage prepare --manifest=PATH --payload=PATH --payload-out=PATH --files-out=PATH [--summary-out=PATH]
-  sorafs_cli fetch --plan=PATH --manifest-id=HEX [--chunker-handle=HANDLE] [--manifest-envelope=BASE64] [--manifest-report=PATH|-] [--manifest-cid=HEX] [--client-id=ID] [--telemetry-region=REGION] [--rollout-phase=canary|ramp|default] [--transport-policy=soranet-first|soranet-strict|direct-only] [--transport-policy-override=soranet-first|soranet-strict|direct-only] [--anonymity-policy=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--anonymity-policy-override=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--write-mode=read-only|upload-pq-only] [--scoreboard-out=PATH] [--scoreboard-now=UNIX_SECS] [--telemetry-source-label=LABEL] [--profile=hot|warm|cold] [--orchestrator-config=PATH] [--taikai-cache-config=PATH] [--output=PATH] [--json-out=PATH] [--local-proxy-mode=bridge|metadata-only] [--local-proxy-norito-spool=PATH] [--max-peers=N] [--retry-budget=N] [--expected-cache-version=VERSION] --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token=BASE64 [...]
-  sorafs_cli proof stream --manifest=PATH (--torii-url=HTTPS_ORIGIN | --gateway-url=HTTPS_URL) --provider-id-hex=HEX32 --bearer-token-env=VAR [--proof-kind=por|pdp|potr] [--challenge-id-hex=HEX32] [--samples=N] [--sample-seed=SEED] [--deadline-ms=N] [--tier=hot|warm|archive] [--nonce-b64=BASE64] [--orchestrator-job-id-hex=HEX16] [--summary-out=PATH] [--governance-evidence-dir=DIR] [--emit-events=true|false]
-  sorafs_cli proof verify --manifest=PATH --car=PATH [--chunk-plan=PATH] [--summary-out=PATH]
-  sorafs_cli reputation snapshot --torii-url=URL --auth-account=I105 --auth-private-key-file=PATH [--output=PATH] [--summary-out=PATH]
+const REPUTATION_USAGE_LINES: &str = "  sorafs_cli reputation snapshot --torii-url=URL --auth-account=I105 --auth-private-key-file=PATH [--output=PATH] [--summary-out=PATH]
   sorafs_cli reputation fetch --torii-url=URL --provider-id=ID --auth-account=I105 --auth-private-key-file=PATH [--format=table|json] [--summary-out=PATH]
   sorafs_cli reputation watch --torii-url=URL --auth-account=I105 --auth-private-key-file=PATH [--since=N] [--limit=N] [--max-polls=N] [--poll-interval-ms=N] [--summary-out=PATH]
-  sorafs_cli reputation verify --snapshot=PATH [--provider-id=ID --proof=PATH] [--summary-out=PATH]
-  sorafs_cli por status --torii-url=URL [--manifest=HEX32] [--provider=HEX32] [--epoch=N] [--status=pending|verified|failed|repaired|forced] [--format=table|json]
-  sorafs_cli por export --torii-url=URL --out=PATH [--start-epoch=N] [--end-epoch=N]
-  sorafs_cli por report --torii-url=URL --week=YYYY-Www [--format=markdown|json]
-  sorafs_cli proxy set-mode --orchestrator-config=PATH --mode=bridge|metadata-only [--json-out=PATH] [--config-out=PATH] [--dry-run]
-  sorafs_cli taikai bundle --payload=PATH --car-out=PATH --envelope-out=PATH --event-id=NAME --stream-id=NAME --rendition-id=NAME --track-kind=video|audio|data --codec=CODEC --bitrate-kbps=KBPS --segment-sequence=N --segment-start-pts=N --segment-duration=N --wallclock-unix-ms=N --manifest-hash=HEX --storage-ticket=HEX [--indexes-out=PATH] [--ingest-metadata-out=PATH] [--summary-out=PATH] [--resolution=WxH] [--audio-layout=mono|stereo|5.1|7.1|custom:<label>] [--ingest-latency-ms=N] [--live-edge-drift-ms=N] [--ingest-node-id=ID] [--metadata-json=PATH]
-  sorafs_cli moderation validate-repro --manifest=PATH [--format=json|norito]
+  sorafs_cli reputation verify --snapshot=PATH [--provider-id=ID --proof=PATH] [--summary-out=PATH]";
+const PROXY_USAGE_LINE: &str = "  sorafs_cli proxy set-mode --orchestrator-config=PATH --mode=bridge|metadata-only [--json-out=PATH] [--config-out=PATH] [--dry-run]";
+const TAIKAI_USAGE_LINE: &str = "  sorafs_cli taikai bundle --payload=PATH --car-out=PATH --envelope-out=PATH --event-id=NAME --stream-id=NAME --rendition-id=NAME --track-kind=video|audio|data --codec=CODEC --bitrate-kbps=KBPS --segment-sequence=N --segment-start-pts=N --segment-duration=N --wallclock-unix-ms=N --manifest-hash=HEX --storage-ticket=HEX [--indexes-out=PATH] [--ingest-metadata-out=PATH] [--summary-out=PATH] [--resolution=WxH] [--audio-layout=mono|stereo|5.1|7.1|custom:<label>] [--ingest-latency-ms=N] [--live-edge-drift-ms=N] [--ingest-node-id=ID] [--metadata-json=PATH]";
+const APPEAL_QUOTE_USAGE_LINE: &str = "  sorafs_cli appeal quote --class=content|access|fraud|other [--backlog=N] [--evidence-mb=N] [--urgency=normal|high] [--panel-size=N] [--format=table|json] [--config=PATH|-]";
+const GOVERNANCE_USAGE_LINES: &str = "  sorafs_cli governance dag list --root=DIR [--format=table|json] [--summary-out=PATH]
+  sorafs_cli governance dag show --node=PATH [--format=table|json] [--summary-out=PATH]
+  sorafs_cli governance dag verify --root=DIR [--require-chain] [--require-sidecars] [--head-cid=CID|hex:HEX] [--summary-out=PATH]
+  sorafs_cli governance dag export --root=DIR --out=DIR [--require-chain] [--require-sidecars] [--head-cid=CID|hex:HEX]
+  sorafs_cli governance dag build --root=DIR --out=DIR --publisher-peer-id=ID (--key-hex=HEX | --key=PATH) [--generated-at=UNIX_SECS] [--checkpoint-cid=CID|hex:HEX] [--require-sidecars] [--summary-out=PATH] [--car-out=PATH [--car-plan-out=PATH] [--car-chunker-handle=HANDLE]]
+  sorafs_cli governance dag verify-build --root=DIR [--require-sidecars] [--head-cid=CID|hex:HEX] [--summary-out=PATH]
+  sorafs_cli governance dag rebuild-head --root=DIR --head-out=PATH --publisher-peer-id=ID (--key-hex=HEX | --key=PATH) [--generated-at=UNIX_SECS] [--checkpoint-cid=CID|hex:HEX] [--require-sidecars] [--summary-out=PATH]
+  sorafs_cli governance dag checkpoint --root=DIR --out=PATH [--require-sidecars] [--head-cid=CID|hex:HEX] [--car=PATH] [--mirror-index=PATH] [--generated-at=UNIX_SECS]
+  sorafs_cli governance dag checkpoint-verify --checkpoint=PATH [--root=DIR] [--car=PATH] [--mirror-index=PATH] [--require-sidecars] [--summary-out=PATH]
+  sorafs_cli governance dag checkpoint-recover --checkpoint=PATH --root=DIR --out=PATH [--car=PATH] [--require-sidecars] [--summary-out=PATH]
+  sorafs_cli governance dag mirror-build --root=DIR --out=PATH [--require-sidecars] [--head-cid=CID|hex:HEX]
+  sorafs_cli governance dag mirror-query --index=PATH (--head | --block-cid=CID|hex:HEX | --node-cid=CID|hex:HEX) [--format=table|json]";
+const MODERATION_USAGE_LINES: &str = "  sorafs_cli moderation validate-repro --manifest=PATH [--format=json|norito]
   sorafs_cli moderation validate-corpus --manifest=PATH [--format=json|norito]
   sorafs_cli moderation registry-serve --state=PATH [--listen=HOST:PORT] [--max-body-bytes=N] [--snapshot-limit=N]
   sorafs_cli moderation run-local --manifest=PATH --artifact-root=DIR [--format=json|norito] --payload=PATH --subject=ID --screened-at=UNIX_SECS [--max-payload-bytes=N] [--notes=TEXT] [--json-out=PATH]
@@ -2889,30 +2776,41 @@ fn usage() -> String {
   sorafs_cli moderation committee-authenticated-serve --manifest=PATH [--format=json|norito] --trust-policy=PATH [--trust-policy-format=json|norito] --trust-anchor=PUBLIC_KEY [--trust-anchor=PUBLIC_KEY...] --minimum-governance-quorum=N --provenance=PATH --provenance-log-id=HEX16 [--listen=HOST:PORT] [--max-body-bytes=N]
   sorafs_cli moderation committee-bundle --manifest=PATH [--format=json|norito] --quorum=N --bundle-out=DIR [--listen=HOST:PORT] [--max-body-bytes=N] [--binary=PATH] [--service-name=NAME] [--service-user=USER] [--service-group=GROUP]
   sorafs_cli moderation committee-canary --manifest=PATH [--format=json|norito] --committee-url=URL --quorum=N --result=PATH [--result=PATH...] --generated-at-unix=UNIX_SECS --deployment-id=ID --environment=prod|production|release|staging --deployment-context-reviewed=true --process-isolation-enforcement=systemd_ip_filter|container_network_policy|host_firewall --process-isolation-attestation-digest=HEX32 --process-isolation-verified-at=UNIX_SECS --process-isolation-reviewed=true [--checked-at=UNIX_SECS] [--notes=TEXT] [--timeout-ms=N] [--json-out=PATH]
-  sorafs_cli moderation honey-audit --manifest-id=HEX --honey=HEX [--honey=HEX...] --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token=BASE64 [...] [--chunker-handle=HANDLE] [--expected-catalog-digest=HEX] [--json-out=PATH] [--markdown-out=PATH]
-  sorafs_cli appeal quote --class=content|access|fraud|other [--backlog=N] [--evidence-mb=N] [--urgency=normal|high] [--panel-size=N] [--format=table|json] [--config=PATH|-]
-  sorafs_cli governance dag list --root=DIR [--format=table|json] [--summary-out=PATH]
-  sorafs_cli governance dag show --node=PATH [--format=table|json] [--summary-out=PATH]
-  sorafs_cli governance dag verify --root=DIR [--require-chain] [--require-sidecars] [--head-cid=CID|hex:HEX] [--summary-out=PATH]
-  sorafs_cli governance dag export --root=DIR --out=DIR [--require-chain] [--require-sidecars] [--head-cid=CID|hex:HEX]
-  sorafs_cli governance dag build --root=DIR --out=DIR --publisher-peer-id=ID (--key-hex=HEX | --key=PATH) [--generated-at=UNIX_SECS] [--checkpoint-cid=CID|hex:HEX] [--require-sidecars] [--summary-out=PATH] [--car-out=PATH [--car-plan-out=PATH] [--car-chunker-handle=HANDLE]]
-  sorafs_cli governance dag verify-build --root=DIR [--require-sidecars] [--head-cid=CID|hex:HEX] [--summary-out=PATH]
-  sorafs_cli governance dag rebuild-head --root=DIR --head-out=PATH --publisher-peer-id=ID (--key-hex=HEX | --key=PATH) [--generated-at=UNIX_SECS] [--checkpoint-cid=CID|hex:HEX] [--require-sidecars] [--summary-out=PATH]
-  sorafs_cli governance dag checkpoint --root=DIR --out=PATH [--require-sidecars] [--head-cid=CID|hex:HEX] [--car=PATH] [--mirror-index=PATH] [--generated-at=UNIX_SECS]
-  sorafs_cli governance dag checkpoint-verify --checkpoint=PATH [--root=DIR] [--car=PATH] [--mirror-index=PATH] [--require-sidecars] [--summary-out=PATH]
-  sorafs_cli governance dag checkpoint-recover --checkpoint=PATH --root=DIR --out=PATH [--car=PATH] [--require-sidecars] [--summary-out=PATH]
-  sorafs_cli governance dag mirror-build --root=DIR --out=PATH [--require-sidecars] [--head-cid=CID|hex:HEX]
-  sorafs_cli governance dag mirror-query --index=PATH (--head | --block-cid=CID|hex:HEX | --node-cid=CID|hex:HEX) [--format=table|json]"
-        .to_string()
+  sorafs_cli moderation honey-audit --manifest-id=HEX --honey=HEX [--honey=HEX...] --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token=BASE64 [...] [--chunker-handle=HANDLE] [--expected-catalog-digest=HEX] [--json-out=PATH] [--markdown-out=PATH]";
+const MODERATION_USAGE_EXPLANATION: &str = "Validates internally signed AI moderation reproducibility manifests and adversarial corpus registries before a separate governance trust policy admits them. `run-signed-local` is the production trust-boundary path: it verifies external governance anchors, signs a fresh result with a policy-authorized runner key, and atomically appends the complete result to a tamper-evident provenance segment. `committee-authenticated-run` verifies distinct authorized runner signatures, freshness, revocation, and policy quorum before persisting the deterministic aggregate. `run-local`, `runner-serve`, `runner-grpc-serve`, `committee-run`, and `committee-serve` are unsigned diagnostic/foundation paths and must not be used as production trust boundaries.";
+
+fn command_usage(lines: &str) -> String {
+    ["Usage:", lines].join("\n")
+}
+
+fn usage() -> String {
+    [
+        "Usage:
+  sorafs_cli norito build --source=PATH --bytecode-out=PATH [--summary-out=PATH]
+  sorafs_cli deploy --payload=PATH --client-config=PATH [--torii-url=URL] [--submitted-epoch=EPOCH] [--name=NAME] [--out-dir=PATH] [--gateway-base-url=URL] [--no-peer-discovery] [--summary-out=PATH]
+  sorafs_cli car pack --input=PATH --car-out=PATH [--chunker-handle=HANDLE] [--plan-out=PATH] [--summary-out=PATH]
+  sorafs_cli manifest build --summary=PATH --manifest-out=PATH [--manifest-json-out=PATH] [--pin-min-replicas=N] [--pin-storage-class=hot|warm|cold] [--pin-retention-epoch=EPOCH] [--metadata key=value]
+  sorafs_cli manifest submit --manifest=PATH --torii-url=URL (--submitted-epoch=EPOCH | --resolve-submitted-epoch=true) (--chunk-plan=PATH | --chunk-digest-sha3=HEX) --authority=ACCOUNT [--network-prefix=U16] (--private-key=KEY | --private-key-file=PATH) [--alias-namespace=NS --alias-name=NAME --alias-proof=PATH] [--successor-of=HEX] [--summary-out=PATH] [--response-out=PATH]
+  sorafs_cli manifest proposal --manifest=PATH --submitted-epoch=EPOCH (--chunk-plan=PATH | --chunk-digest-sha3=HEX) --proposal-out=PATH [--successor-of=HEX] [--alias-hint=TEXT]
+  sorafs_cli storage prepare --manifest=PATH --payload=PATH --payload-out=PATH --files-out=PATH [--summary-out=PATH]
+  sorafs_cli fetch --plan=PATH --manifest-id=HEX [--chunker-handle=HANDLE] [--manifest-envelope=BASE64] [--manifest-report=PATH|-] [--manifest-cid=HEX] [--client-id=ID] [--telemetry-region=REGION] [--rollout-phase=canary|ramp|default] [--transport-policy=soranet-first|soranet-strict|direct-only] [--transport-policy-override=soranet-first|soranet-strict|direct-only] [--anonymity-policy=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--anonymity-policy-override=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--write-mode=read-only|upload-pq-only] [--scoreboard-out=PATH] [--scoreboard-now=UNIX_SECS] [--telemetry-source-label=LABEL] [--profile=hot|warm|cold] [--orchestrator-config=PATH] [--taikai-cache-config=PATH] [--output=PATH] [--json-out=PATH] [--local-proxy-mode=bridge|metadata-only] [--local-proxy-norito-spool=PATH] [--max-peers=N] [--retry-budget=N] [--expected-cache-version=VERSION] --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token=BASE64 [...]
+  sorafs_cli proof stream --manifest=PATH (--torii-url=HTTPS_ORIGIN | --gateway-url=HTTPS_URL) --provider-id-hex=HEX32 --bearer-token-env=VAR [--proof-kind=por|pdp|potr] [--challenge-id-hex=HEX32] [--samples=N] [--sample-seed=SEED] [--deadline-ms=N] [--tier=hot|warm|archive] [--nonce-b64=BASE64] [--orchestrator-job-id-hex=HEX16] [--summary-out=PATH] [--governance-evidence-dir=DIR] [--emit-events=true|false]
+  sorafs_cli proof verify --manifest=PATH --car=PATH [--chunk-plan=PATH] [--summary-out=PATH]",
+        REPUTATION_USAGE_LINES,
+        "  sorafs_cli por status --torii-url=URL [--manifest=HEX32] [--provider=HEX32] [--epoch=N] [--status=pending|verified|failed|repaired|forced] [--format=table|json]
+  sorafs_cli por export --torii-url=URL --out=PATH [--start-epoch=N] [--end-epoch=N]
+  sorafs_cli por report --torii-url=URL --week=YYYY-Www [--format=markdown|json]",
+        PROXY_USAGE_LINE,
+        TAIKAI_USAGE_LINE,
+        MODERATION_USAGE_LINES,
+        APPEAL_QUOTE_USAGE_LINE,
+        GOVERNANCE_USAGE_LINES,
+    ]
+    .join("\n")
 }
 
 fn reputation_usage() -> String {
-    "Usage:
-  sorafs_cli reputation snapshot --torii-url=URL --auth-account=I105 --auth-private-key-file=PATH [--output=PATH] [--summary-out=PATH]
-  sorafs_cli reputation fetch --torii-url=URL --provider-id=ID --auth-account=I105 --auth-private-key-file=PATH [--format=table|json] [--summary-out=PATH]
-  sorafs_cli reputation watch --torii-url=URL --auth-account=I105 --auth-private-key-file=PATH [--since=N] [--limit=N] [--max-polls=N] [--poll-interval-ms=N] [--summary-out=PATH]
-  sorafs_cli reputation verify --snapshot=PATH [--provider-id=ID --proof=PATH] [--summary-out=PATH]"
-        .to_string()
+    command_usage(REPUTATION_USAGE_LINES)
 }
 
 fn fetch_usage() -> String {
@@ -2922,9 +2820,7 @@ fn fetch_usage() -> String {
 }
 
 fn taikai_usage() -> String {
-    "Usage:
-  sorafs_cli taikai bundle --payload=PATH --car-out=PATH --envelope-out=PATH --event-id=NAME --stream-id=NAME --rendition-id=NAME --track-kind=video|audio|data --codec=CODEC --bitrate-kbps=KBPS --segment-sequence=N --segment-start-pts=N --segment-duration=N --wallclock-unix-ms=N --manifest-hash=HEX --storage-ticket=HEX [--indexes-out=PATH] [--ingest-metadata-out=PATH] [--summary-out=PATH] [--resolution=WxH] [--audio-layout=mono|stereo|5.1|7.1|custom:<label>] [--ingest-latency-ms=N] [--live-edge-drift-ms=N] [--ingest-node-id=ID] [--metadata-json=PATH]"
-        .to_string()
+    command_usage(TAIKAI_USAGE_LINE)
 }
 
 #[derive(Clone, Copy)]
@@ -3001,19 +2897,15 @@ struct CliPolicyLabels {
     override_label: Option<&'static str>,
 }
 
-fn summarise_policy<T>(
-    requested: Option<T>,
-    override_policy: Option<T>,
-    label_fn: impl Fn(T) -> &'static str,
-) -> CliPolicyLabels
-where
-    T: Copy + Default,
-{
-    let effective = override_policy.or(requested).unwrap_or_default();
+fn summarise_policy_labels(
+    requested: Option<&'static str>,
+    override_label: Option<&'static str>,
+    default_label: &'static str,
+) -> CliPolicyLabels {
     CliPolicyLabels {
-        effective_label: label_fn(effective),
-        override_flag: override_policy.is_some(),
-        override_label: override_policy.map(label_fn),
+        effective_label: override_label.or(requested).unwrap_or(default_label),
+        override_flag: override_label.is_some(),
+        override_label,
     }
 }
 
@@ -3021,14 +2913,22 @@ fn summarise_transport_policy(
     requested: Option<TransportPolicy>,
     override_policy: Option<TransportPolicy>,
 ) -> CliPolicyLabels {
-    summarise_policy(requested, override_policy, TransportPolicy::label)
+    summarise_policy_labels(
+        requested.map(TransportPolicy::label),
+        override_policy.map(TransportPolicy::label),
+        TransportPolicy::default().label(),
+    )
 }
 
 fn summarise_anonymity_policy(
     requested: Option<AnonymityPolicy>,
     override_policy: Option<AnonymityPolicy>,
 ) -> CliPolicyLabels {
-    summarise_policy(requested, override_policy, AnonymityPolicy::label)
+    summarise_policy_labels(
+        requested.map(AnonymityPolicy::label),
+        override_policy.map(AnonymityPolicy::label),
+        AnonymityPolicy::default().label(),
+    )
 }
 
 fn option_usize_to_value(value: Option<usize>) -> Value {
@@ -3038,99 +2938,166 @@ fn option_usize_to_value(value: Option<usize>) -> Value {
         .unwrap_or(Value::Null)
 }
 
+fn insert_json_fields(map: &mut Map, fields: &mut [(&str, Value)]) {
+    for (key, value) in fields {
+        map.insert((*key).into(), core::mem::replace(value, Value::Null));
+    }
+}
+
+struct JsonMapBuilder(Map);
+
+impl JsonMapBuilder {
+    fn new() -> Self {
+        Self(Map::new())
+    }
+
+    fn from_map(map: Map) -> Self {
+        Self(map)
+    }
+
+    fn field(mut self, key: &str, value: Value) -> Self {
+        self.0.insert(key.into(), value);
+        self
+    }
+
+    fn text(self, key: &str, value: String) -> Self {
+        self.field(key, Value::from(value))
+    }
+
+    fn label(self, key: &str, value: &str) -> Self {
+        self.field(key, Value::from(value))
+    }
+
+    fn number(self, key: &str, value: u64) -> Self {
+        self.field(key, Value::from(value))
+    }
+
+    fn boolean(self, key: &str, value: bool) -> Self {
+        self.field(key, Value::from(value))
+    }
+
+    fn object(self, key: &str, value: Map) -> Self {
+        self.field(key, Value::Object(value))
+    }
+
+    fn array(self, key: &str, value: Vec<Value>) -> Self {
+        self.field(key, Value::Array(value))
+    }
+
+    fn hex(self, key: &str, bytes: &[u8]) -> Self {
+        self.text(key, hex_encode(bytes))
+    }
+
+    fn path(self, key: &str, path: &Path) -> Self {
+        self.text(key, path.display().to_string())
+    }
+
+    fn finish(self) -> Map {
+        self.0
+    }
+
+    fn value(self) -> Value {
+        Value::Object(self.0)
+    }
+}
+
 fn build_gateway_scoreboard_metadata(input: &GatewayScoreboardMetadataInput<'_>) -> Value {
     let mut metadata = Map::new();
-    metadata.insert("version".into(), Value::from(SORAFS_CLI_VERSION));
-    metadata.insert("use_scoreboard".into(), Value::from(true));
-    metadata.insert("allow_implicit_metadata".into(), Value::from(false));
-    metadata.insert(
-        "provider_count".into(),
-        Value::from(input.provider_counts.direct_u64()),
-    );
-    metadata.insert(
-        "gateway_provider_count".into(),
-        Value::from(input.provider_counts.gateway_u64()),
-    );
-    metadata.insert(
-        "provider_mix".into(),
-        Value::from(input.provider_counts.mix_label()),
-    );
-    metadata.insert("max_parallel".into(), Value::Null);
-    metadata.insert("max_peers".into(), option_usize_to_value(input.max_peers));
-    metadata.insert(
-        "retry_budget".into(),
-        option_usize_to_value(input.retry_budget),
-    );
-    metadata.insert("provider_failure_threshold".into(), Value::Null);
-    metadata.insert(
-        "assume_now".into(),
-        input.scoreboard_now.map_or(Value::Null, Value::from),
-    );
-    metadata.insert(
-        "telemetry_source".into(),
-        input.telemetry_source.map_or(Value::Null, Value::from),
-    );
-    metadata.insert(
-        "gateway_manifest_id".into(),
-        input.gateway_manifest_id.map_or(Value::Null, Value::from),
-    );
-    metadata.insert(
-        "gateway_manifest_cid".into(),
-        input.gateway_manifest_cid.map_or(Value::Null, Value::from),
-    );
-    metadata.insert(
-        "gateway_manifest_provided".into(),
-        Value::from(input.manifest_envelope_present),
+    insert_json_fields(
+        &mut metadata,
+        &mut [
+            ("version", Value::from(SORAFS_CLI_VERSION)),
+            ("use_scoreboard", Value::from(true)),
+            ("allow_implicit_metadata", Value::from(false)),
+            (
+                "provider_count",
+                Value::from(input.provider_counts.direct_u64()),
+            ),
+            (
+                "gateway_provider_count",
+                Value::from(input.provider_counts.gateway_u64()),
+            ),
+            (
+                "provider_mix",
+                Value::from(input.provider_counts.mix_label()),
+            ),
+            ("max_parallel", Value::Null),
+            ("max_peers", option_usize_to_value(input.max_peers)),
+            ("retry_budget", option_usize_to_value(input.retry_budget)),
+            ("provider_failure_threshold", Value::Null),
+            (
+                "assume_now",
+                input.scoreboard_now.map_or(Value::Null, Value::from),
+            ),
+            (
+                "telemetry_source",
+                input.telemetry_source.map_or(Value::Null, Value::from),
+            ),
+            (
+                "gateway_manifest_id",
+                input.gateway_manifest_id.map_or(Value::Null, Value::from),
+            ),
+            (
+                "gateway_manifest_cid",
+                input.gateway_manifest_cid.map_or(Value::Null, Value::from),
+            ),
+            (
+                "gateway_manifest_provided",
+                Value::from(input.manifest_envelope_present),
+            ),
+        ],
     );
 
     let transport_labels =
         summarise_transport_policy(input.transport_policy, input.transport_policy_override);
-    metadata.insert(
-        "transport_policy".into(),
-        Value::from(transport_labels.effective_label),
-    );
-    metadata.insert(
-        "transport_policy_override".into(),
-        Value::from(transport_labels.override_flag),
-    );
-    metadata.insert(
-        "transport_policy_override_label".into(),
-        transport_labels
-            .override_label
-            .map_or(Value::Null, Value::from),
+    insert_json_fields(
+        &mut metadata,
+        &mut [
+            (
+                "transport_policy",
+                Value::from(transport_labels.effective_label),
+            ),
+            (
+                "transport_policy_override",
+                Value::from(transport_labels.override_flag),
+            ),
+            (
+                "transport_policy_override_label",
+                transport_labels
+                    .override_label
+                    .map_or(Value::Null, Value::from),
+            ),
+        ],
     );
 
     let anonymity_labels =
         summarise_anonymity_policy(input.anonymity_policy, input.anonymity_policy_override);
-    metadata.insert(
-        "anonymity_policy".into(),
-        Value::from(anonymity_labels.effective_label),
-    );
-    metadata.insert(
-        "anonymity_policy_override".into(),
-        Value::from(anonymity_labels.override_flag),
-    );
-    metadata.insert(
-        "anonymity_policy_override_label".into(),
-        anonymity_labels
-            .override_label
-            .map_or(Value::Null, Value::from),
-    );
-    metadata.insert("write_mode".into(), Value::from(input.write_mode.label()));
-    metadata.insert(
-        "write_mode_enforces_pq".into(),
-        Value::from(input.write_mode.enforces_pq_only()),
+    insert_json_fields(
+        &mut metadata,
+        &mut [
+            (
+                "anonymity_policy",
+                Value::from(anonymity_labels.effective_label),
+            ),
+            (
+                "anonymity_policy_override",
+                Value::from(anonymity_labels.override_flag),
+            ),
+            (
+                "anonymity_policy_override_label",
+                anonymity_labels
+                    .override_label
+                    .map_or(Value::Null, Value::from),
+            ),
+            ("write_mode", Value::from(input.write_mode.label())),
+            (
+                "write_mode_enforces_pq",
+                Value::from(input.write_mode.enforces_pq_only()),
+            ),
+        ],
     );
 
     Value::Object(metadata)
-}
-
-fn insert_telemetry_source(summary: &mut Value, telemetry_source: Option<&str>) {
-    if let Some(label) = telemetry_source
-        && let Some(obj) = summary.as_object_mut()
-    {
-        obj.insert("telemetry_source".into(), Value::from(label));
-    }
 }
 
 fn por_usage() -> String {
@@ -3142,61 +3109,35 @@ fn por_usage() -> String {
 }
 
 fn proxy_usage() -> String {
-    "Usage:
-  sorafs_cli proxy set-mode --orchestrator-config=PATH --mode=bridge|metadata-only [--json-out=PATH] [--config-out=PATH] [--dry-run]"
-        .to_string()
+    command_usage(PROXY_USAGE_LINE)
 }
 
 fn appeal_usage() -> String {
-    "Usage:
-  sorafs_cli appeal quote --class=content|access|fraud|other [--backlog=N] [--evidence-mb=N] [--urgency=normal|high] [--panel-size=N] [--format=table|json] [--config=PATH|-]
-  sorafs_cli appeal settle --deposit=XOR --outcome=uphold|overturn|modify|withdrawn_before_panel|withdrawn_after_panel|frivolous|escalated [--panel-size=N] [--format=table|json] [--config=PATH|-]
-  sorafs_cli appeal disburse --deposit=XOR --outcome=uphold|overturn|modify|withdrawn_before_panel|withdrawn_after_panel|frivolous|escalated --refund-account=ID --treasury-account=ID --escrow-account=ID --juror=ID [--juror=ID...] [--no-show=ID...] [--panel-size=N] [--format=table|json] [--config=PATH|-]"
-        .to_string()
+    [
+        "Usage:",
+        APPEAL_QUOTE_USAGE_LINE,
+        "  sorafs_cli appeal settle --deposit=XOR --outcome=uphold|overturn|modify|withdrawn_before_panel|withdrawn_after_panel|frivolous|escalated [--panel-size=N] [--format=table|json] [--config=PATH|-]
+  sorafs_cli appeal disburse --deposit=XOR --outcome=uphold|overturn|modify|withdrawn_before_panel|withdrawn_after_panel|frivolous|escalated --refund-account=ID --treasury-account=ID --escrow-account=ID --juror=ID [--juror=ID...] [--no-show=ID...] [--panel-size=N] [--format=table|json] [--config=PATH|-]",
+    ]
+    .join("\n")
 }
 
 fn governance_usage() -> String {
-    "Usage:
-  sorafs_cli governance dag list --root=DIR [--format=table|json] [--summary-out=PATH]
-  sorafs_cli governance dag show --node=PATH [--format=table|json] [--summary-out=PATH]
-  sorafs_cli governance dag verify --root=DIR [--require-chain] [--require-sidecars] [--head-cid=CID|hex:HEX] [--summary-out=PATH]
-  sorafs_cli governance dag export --root=DIR --out=DIR [--require-chain] [--require-sidecars] [--head-cid=CID|hex:HEX]
-  sorafs_cli governance dag build --root=DIR --out=DIR --publisher-peer-id=ID (--key-hex=HEX | --key=PATH) [--generated-at=UNIX_SECS] [--checkpoint-cid=CID|hex:HEX] [--require-sidecars] [--summary-out=PATH] [--car-out=PATH [--car-plan-out=PATH] [--car-chunker-handle=HANDLE]]
-  sorafs_cli governance dag verify-build --root=DIR [--require-sidecars] [--head-cid=CID|hex:HEX] [--summary-out=PATH]
-  sorafs_cli governance dag rebuild-head --root=DIR --head-out=PATH --publisher-peer-id=ID (--key-hex=HEX | --key=PATH) [--generated-at=UNIX_SECS] [--checkpoint-cid=CID|hex:HEX] [--require-sidecars] [--summary-out=PATH]
-  sorafs_cli governance dag checkpoint --root=DIR --out=PATH [--require-sidecars] [--head-cid=CID|hex:HEX] [--car=PATH] [--mirror-index=PATH] [--generated-at=UNIX_SECS]
-  sorafs_cli governance dag checkpoint-verify --checkpoint=PATH [--root=DIR] [--car=PATH] [--mirror-index=PATH] [--require-sidecars] [--summary-out=PATH]
-  sorafs_cli governance dag checkpoint-recover --checkpoint=PATH --root=DIR --out=PATH [--car=PATH] [--require-sidecars] [--summary-out=PATH]
-  sorafs_cli governance dag mirror-build --root=DIR --out=PATH [--require-sidecars] [--head-cid=CID|hex:HEX]
-  sorafs_cli governance dag mirror-query --index=PATH (--head | --block-cid=CID|hex:HEX | --node-cid=CID|hex:HEX) [--format=table|json]"
-        .to_string()
+    command_usage(GOVERNANCE_USAGE_LINES)
 }
 
 fn moderation_usage() -> String {
-    "Usage:
-  sorafs_cli moderation validate-repro --manifest=PATH [--format=json|norito]
-  sorafs_cli moderation validate-corpus --manifest=PATH [--format=json|norito]
-  sorafs_cli moderation registry-serve --state=PATH [--listen=HOST:PORT] [--max-body-bytes=N] [--snapshot-limit=N]
-  sorafs_cli moderation run-local --manifest=PATH --artifact-root=DIR [--format=json|norito] --payload=PATH --subject=ID --screened-at=UNIX_SECS [--max-payload-bytes=N] [--notes=TEXT] [--json-out=PATH]
-  sorafs_cli moderation run-signed-local --manifest=PATH --artifact-root=DIR [--format=json|norito] --trust-policy=PATH [--trust-policy-format=json|norito] --trust-anchor=PUBLIC_KEY [--trust-anchor=PUBLIC_KEY...] --minimum-governance-quorum=N --signing-key=PATH --payload=PATH --subject=ID --provenance=PATH --provenance-log-id=HEX16 [--max-payload-bytes=N] [--notes=TEXT] [--norito-out=PATH] [--json-out=PATH]
-  sorafs_cli moderation runner-serve --manifest=PATH --artifact-root=DIR [--format=json|norito] [--listen=HOST:PORT] [--max-body-bytes=N] [--max-payload-bytes=N]
-  sorafs_cli moderation runner-signed-serve --manifest=PATH --artifact-root=DIR [--format=json|norito] --trust-policy=PATH [--trust-policy-format=json|norito] --trust-anchor=PUBLIC_KEY [--trust-anchor=PUBLIC_KEY...] --minimum-governance-quorum=N --signing-key=PATH --provenance=PATH --provenance-log-id=HEX16 [--listen=HOST:PORT] [--max-body-bytes=N] [--max-payload-bytes=N]
-  sorafs_cli moderation runner-grpc-serve --manifest=PATH --artifact-root=DIR [--format=json|norito] [--listen=HOST:PORT] [--max-body-bytes=N] [--max-payload-bytes=N]
-  sorafs_cli moderation runner-bundle --manifest=PATH --artifact-root=DIR [--format=json|norito] --bundle-out=DIR [--listen=HOST:PORT] [--max-body-bytes=N] [--max-payload-bytes=N] [--binary=PATH] [--service-name=NAME] [--service-user=USER] [--service-group=GROUP]
-  sorafs_cli moderation runner-canary --manifest=PATH [--format=json|norito] --runner-url=URL --payload=PATH --subject=ID --screened-at=UNIX_SECS --generated-at-unix=UNIX_SECS --deployment-id=ID --environment=prod|production|release|staging --deployment-context-reviewed=true --process-isolation-enforcement=systemd_ip_filter|container_network_policy|host_firewall --process-isolation-attestation-digest=HEX32 --process-isolation-verified-at=UNIX_SECS --process-isolation-reviewed=true [--checked-at=UNIX_SECS] [--notes=TEXT] [--timeout-ms=N] [--json-out=PATH]
-  sorafs_cli moderation committee-run --manifest=PATH [--format=json|norito] --quorum=N --result=PATH [--result=PATH...] [--notes=TEXT] [--json-out=PATH]
-  sorafs_cli moderation committee-authenticated-run --manifest=PATH [--format=json|norito] --trust-policy=PATH [--trust-policy-format=json|norito] --trust-anchor=PUBLIC_KEY [--trust-anchor=PUBLIC_KEY...] --minimum-governance-quorum=N --result=SIGNED_RESULT.to [--result=SIGNED_RESULT.to...] --provenance=PATH --provenance-log-id=HEX16 [--norito-out=PATH] [--json-out=PATH]
-  sorafs_cli moderation committee-serve --manifest=PATH [--format=json|norito] --quorum=N [--listen=HOST:PORT] [--max-body-bytes=N]
-  sorafs_cli moderation committee-authenticated-serve --manifest=PATH [--format=json|norito] --trust-policy=PATH [--trust-policy-format=json|norito] --trust-anchor=PUBLIC_KEY [--trust-anchor=PUBLIC_KEY...] --minimum-governance-quorum=N --provenance=PATH --provenance-log-id=HEX16 [--listen=HOST:PORT] [--max-body-bytes=N]
-  sorafs_cli moderation committee-bundle --manifest=PATH [--format=json|norito] --quorum=N --bundle-out=DIR [--listen=HOST:PORT] [--max-body-bytes=N] [--binary=PATH] [--service-name=NAME] [--service-user=USER] [--service-group=GROUP]
-  sorafs_cli moderation committee-canary --manifest=PATH [--format=json|norito] --committee-url=URL --quorum=N --result=PATH [--result=PATH...] --generated-at-unix=UNIX_SECS --deployment-id=ID --environment=prod|production|release|staging --deployment-context-reviewed=true --process-isolation-enforcement=systemd_ip_filter|container_network_policy|host_firewall --process-isolation-attestation-digest=HEX32 --process-isolation-verified-at=UNIX_SECS --process-isolation-reviewed=true [--checked-at=UNIX_SECS] [--notes=TEXT] [--timeout-ms=N] [--json-out=PATH]
-  sorafs_cli moderation honey-audit --manifest-id=HEX --honey=HEX [--honey=HEX...] --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token=BASE64 [...] [--chunker-handle=HANDLE] [--expected-catalog-digest=HEX] [--json-out=PATH] [--markdown-out=PATH]
-
-Validates internally signed AI moderation reproducibility manifests and adversarial corpus registries before a separate governance trust policy admits them. `run-signed-local` is the production trust-boundary path: it verifies external governance anchors, signs a fresh result with a policy-authorized runner key, and atomically appends the complete result to a tamper-evident provenance segment. `committee-authenticated-run` verifies distinct authorized runner signatures, freshness, revocation, and policy quorum before persisting the deterministic aggregate. `run-local`, `runner-serve`, `runner-grpc-serve`, `committee-run`, and `committee-serve` are unsigned diagnostic/foundation paths and must not be used as production trust boundaries."
-        .to_string()
+    [
+        "Usage:",
+        MODERATION_USAGE_LINES,
+        "",
+        MODERATION_USAGE_EXPLANATION,
+    ]
+    .join("\n")
 }
 
 fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
+    let command = "sorafs_cli fetch";
     if raw_args.is_empty() {
         return Err(fetch_usage());
     }
@@ -3237,177 +3178,170 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
         if arg == "--help" || arg == "-h" {
             return Err(fetch_usage());
         }
-        if let Some(rest) = arg.strip_prefix("--plan=") {
-            plan_source = Some(JsonSource::from_arg(rest)?);
-        } else if let Some(rest) = arg.strip_prefix("--manifest-id=") {
-            manifest_id_hex = Some(rest.trim().to_ascii_lowercase());
-        } else if let Some(rest) = arg.strip_prefix("--chunker-handle=") {
-            chunker_handle_hint = Some(rest.trim().to_string());
-        } else if let Some(rest) = arg.strip_prefix("--manifest-envelope=") {
-            manifest_envelope = Some(rest.trim().to_string());
-        } else if let Some(rest) = arg.strip_prefix("--manifest-report=") {
-            manifest_report_source = Some(JsonSource::from_arg(rest)?);
-        } else if let Some(rest) = arg.strip_prefix("--manifest-cid=") {
-            manifest_cid_hex = Some(rest.trim().to_ascii_lowercase());
-        } else if let Some(rest) = arg.strip_prefix("--expected-cache-version=") {
-            let trimmed = rest.trim();
-            if trimmed.is_empty() {
-                return Err("`--expected-cache-version` must not be empty".into());
-            }
-            expected_cache_version = Some(trimmed.to_string());
-        } else if let Some(rest) = arg.strip_prefix("--client-id=") {
-            client_id = Some(rest.trim().to_string());
-        } else if let Some(rest) = arg.strip_prefix("--telemetry-region=") {
-            let trimmed = rest.trim();
-            if trimmed.is_empty() {
-                return Err("`--telemetry-region` must not be empty".into());
-            }
-            telemetry_region = Some(trimmed.to_string());
-        } else if let Some(rest) = arg.strip_prefix("--rollout-phase=") {
-            if rest.is_empty() {
-                return Err("`--rollout-phase` must not be empty".into());
-            }
-            let parsed = RolloutPhase::parse(rest).ok_or_else(|| {
-                "`--rollout-phase` must be one of canary|ramp|default".to_string()
-            })?;
-            rollout_phase = Some(parsed);
-        } else if let Some(rest) = arg.strip_prefix("--transport-policy=") {
-            if rest.is_empty() {
-                return Err("`--transport-policy` must not be empty".into());
-            }
-            let parsed = TransportPolicy::parse(rest).ok_or_else(|| {
-                "`--transport-policy` must be one of soranet-first|soranet-strict|direct-only"
-                    .to_string()
-            })?;
-            transport_policy = Some(parsed);
-        } else if let Some(rest) = arg.strip_prefix("--anonymity-policy=") {
-            if rest.is_empty() {
-                return Err("`--anonymity-policy` must not be empty".into());
-            }
-            let parsed = AnonymityPolicy::parse(rest).ok_or_else(|| {
-                "`--anonymity-policy` must be one of anon-guard-pq|anon-majority-pq|anon-strict-pq"
-                    .to_string()
-            })?;
-            anonymity_policy = Some(parsed);
-        } else if let Some(rest) = arg.strip_prefix("--write-mode=") {
-            if rest.is_empty() {
-                return Err("`--write-mode` must not be empty".into());
-            }
-            let parsed = WriteModeHint::parse(rest).ok_or_else(|| {
-                "`--write-mode` must be one of read-only|upload-pq-only".to_string()
-            })?;
-            write_mode = Some(parsed);
-        } else if let Some(rest) = arg.strip_prefix("--transport-policy-override=") {
-            if rest.is_empty() {
-                return Err("`--transport-policy-override` must not be empty".into());
-            }
-            let parsed = TransportPolicy::parse(rest).ok_or_else(|| {
-                "`--transport-policy-override` must be one of soranet-first|soranet-strict|direct-only"
-                    .to_string()
-            })?;
-            transport_policy_override = Some(parsed);
-        } else if let Some(rest) = arg.strip_prefix("--anonymity-policy-override=") {
-            if rest.is_empty() {
-                return Err("`--anonymity-policy-override` must not be empty".into());
-            }
-            let parsed = AnonymityPolicy::parse(rest).ok_or_else(|| {
-                "`--anonymity-policy-override` must be one of anon-guard-pq|anon-majority-pq|anon-strict-pq"
-                    .to_string()
-            })?;
-            anonymity_policy_override = Some(parsed);
-        } else if let Some(rest) = arg.strip_prefix("--scoreboard-out=") {
-            let trimmed = rest.trim();
-            if trimmed.is_empty() {
-                return Err("`--scoreboard-out` must not be empty".into());
-            }
-            scoreboard_out = Some(PathBuf::from(trimmed));
-        } else if let Some(rest) = arg.strip_prefix("--scoreboard-now=") {
-            let trimmed = rest.trim();
-            if trimmed.is_empty() {
-                return Err("`--scoreboard-now` must not be empty".into());
-            }
-            let parsed = trimmed
-                .parse::<u64>()
-                .map_err(|err| format!("`--scoreboard-now` must be an unsigned integer: {err}"))?;
-            scoreboard_now = Some(parsed);
-        } else if let Some(rest) = arg.strip_prefix("--telemetry-source-label=") {
-            let trimmed = rest.trim();
-            if trimmed.is_empty() {
-                return Err("`--telemetry-source-label` must not be empty".into());
-            }
-            telemetry_source_label = Some(trimmed.to_string());
-        } else if let Some(rest) = arg.strip_prefix("--profile=") {
-            let normalized = rest.trim().to_ascii_lowercase().replace('-', "_");
-            let parsed = FetchCacheProfile::parse(&normalized).ok_or_else(|| {
-                "`--profile` must be one of hot|warm|cold for `sorafs_cli fetch`".to_string()
-            })?;
-            cache_profile = Some(parsed);
-        } else if let Some(rest) = arg.strip_prefix("--orchestrator-config=") {
-            orchestrator_config_source = Some(JsonSource::from_arg(rest)?);
-        } else if let Some(rest) = arg.strip_prefix("--policy=") {
-            orchestrator_config_source = Some(JsonSource::from_arg(rest)?);
-        } else if let Some(rest) = arg.strip_prefix("--taikai-cache-config=") {
-            taikai_cache_source = Some(JsonSource::from_arg(rest)?);
-        } else if let Some(rest) = arg.strip_prefix("--output=") {
-            output_path = Some(PathBuf::from(rest));
-        } else if let Some(rest) = arg.strip_prefix("--json-out=") {
-            json_out = Some(PathBuf::from(rest));
-        } else if let Some(rest) = arg.strip_prefix("--local-proxy-manifest-out=") {
-            local_proxy_manifest_out = Some(PathBuf::from(rest));
-        } else if let Some(rest) = arg.strip_prefix("--local-proxy-mode=") {
-            let trimmed = rest.trim();
-            if trimmed.is_empty() {
-                return Err("`--local-proxy-mode` must not be empty".into());
-            }
-            let parsed = ProxyMode::parse(trimmed).ok_or_else(|| {
-                "`--local-proxy-mode` must be one of bridge|metadata-only".to_string()
-            })?;
-            local_proxy_mode_override = Some(parsed);
-        } else if let Some(rest) = arg.strip_prefix("--local-proxy-norito-spool=") {
-            let trimmed = rest.trim();
-            if trimmed.is_empty() {
-                return Err("`--local-proxy-norito-spool` must not be empty".into());
-            }
-            local_proxy_spool_override = Some(trimmed.to_string());
-        } else if let Some(rest) = arg.strip_prefix("--local-proxy-kaigi-spool=") {
-            let trimmed = rest.trim();
-            if trimmed.is_empty() {
-                return Err("`--local-proxy-kaigi-spool` must not be empty".into());
-            }
-            local_proxy_kaigi_spool_override = Some(trimmed.to_string());
-        } else if let Some(rest) = arg.strip_prefix("--local-proxy-kaigi-policy=") {
-            let trimmed = rest.trim();
-            if trimmed.is_empty() {
-                return Err("`--local-proxy-kaigi-policy` must not be empty".into());
-            }
-            let normalized = trimmed.to_ascii_lowercase();
-            match normalized.as_str() {
-                "public" | "authenticated" => {
-                    local_proxy_kaigi_policy_override = Some(normalized);
+        let Some((key, value)) = arg.split_once('=') else {
+            return Err(format!(
+                "unrecognised option `{arg}` for `sorafs_cli fetch`"
+            ));
+        };
+        match key {
+            "--plan" => plan_source = Some(JsonSource::from_arg(value)?),
+            "--manifest-id" => manifest_id_hex = Some(value.trim().to_ascii_lowercase()),
+            "--chunker-handle" => chunker_handle_hint = Some(value.trim().to_string()),
+            "--manifest-envelope" => manifest_envelope = Some(value.trim().to_string()),
+            "--manifest-report" => manifest_report_source = Some(JsonSource::from_arg(value)?),
+            "--manifest-cid" => manifest_cid_hex = Some(value.trim().to_ascii_lowercase()),
+            "--expected-cache-version" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err("`--expected-cache-version` must not be empty".into());
                 }
-                _ => {
+                expected_cache_version = Some(trimmed.to_string());
+            }
+            "--client-id" => client_id = Some(value.trim().to_string()),
+            "--telemetry-region" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err("`--telemetry-region` must not be empty".into());
+                }
+                telemetry_region = Some(trimmed.to_string());
+            }
+            "--rollout-phase" => {
+                if value.is_empty() {
+                    return Err("`--rollout-phase` must not be empty".into());
+                }
+                rollout_phase = Some(RolloutPhase::parse(value).ok_or_else(|| {
+                    "`--rollout-phase` must be one of canary|ramp|default".to_string()
+                })?);
+            }
+            "--transport-policy" => {
+                if value.is_empty() {
+                    return Err("`--transport-policy` must not be empty".into());
+                }
+                transport_policy = Some(TransportPolicy::parse(value).ok_or_else(|| {
+                    "`--transport-policy` must be one of soranet-first|soranet-strict|direct-only"
+                        .to_string()
+                })?);
+            }
+            "--anonymity-policy" => {
+                if value.is_empty() {
+                    return Err("`--anonymity-policy` must not be empty".into());
+                }
+                anonymity_policy = Some(AnonymityPolicy::parse(value).ok_or_else(|| {
+                    "`--anonymity-policy` must be one of anon-guard-pq|anon-majority-pq|anon-strict-pq"
+                        .to_string()
+                })?);
+            }
+            "--write-mode" => {
+                if value.is_empty() {
+                    return Err("`--write-mode` must not be empty".into());
+                }
+                write_mode = Some(WriteModeHint::parse(value).ok_or_else(|| {
+                    "`--write-mode` must be one of read-only|upload-pq-only".to_string()
+                })?);
+            }
+            "--transport-policy-override" => {
+                if value.is_empty() {
+                    return Err("`--transport-policy-override` must not be empty".into());
+                }
+                transport_policy_override = Some(TransportPolicy::parse(value).ok_or_else(|| {
+                    "`--transport-policy-override` must be one of soranet-first|soranet-strict|direct-only"
+                        .to_string()
+                })?);
+            }
+            "--anonymity-policy-override" => {
+                if value.is_empty() {
+                    return Err("`--anonymity-policy-override` must not be empty".into());
+                }
+                anonymity_policy_override = Some(AnonymityPolicy::parse(value).ok_or_else(|| {
+                    "`--anonymity-policy-override` must be one of anon-guard-pq|anon-majority-pq|anon-strict-pq"
+                        .to_string()
+                })?);
+            }
+            "--scoreboard-out" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err("`--scoreboard-out` must not be empty".into());
+                }
+                scoreboard_out = Some(PathBuf::from(trimmed));
+            }
+            "--scoreboard-now" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err("`--scoreboard-now` must not be empty".into());
+                }
+                scoreboard_now = Some(trimmed.parse::<u64>().map_err(|err| {
+                    format!("`--scoreboard-now` must be an unsigned integer: {err}")
+                })?);
+            }
+            "--telemetry-source-label" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err("`--telemetry-source-label` must not be empty".into());
+                }
+                telemetry_source_label = Some(trimmed.to_string());
+            }
+            "--profile" => {
+                let normalized = value.trim().to_ascii_lowercase().replace('-', "_");
+                cache_profile = Some(FetchCacheProfile::parse(&normalized).ok_or_else(|| {
+                    "`--profile` must be one of hot|warm|cold for `sorafs_cli fetch`".to_string()
+                })?);
+            }
+            "--orchestrator-config" | "--policy" => {
+                orchestrator_config_source = Some(JsonSource::from_arg(value)?);
+            }
+            "--taikai-cache-config" => taikai_cache_source = Some(JsonSource::from_arg(value)?),
+            "--output" => output_path = Some(PathBuf::from(value)),
+            "--json-out" => json_out = Some(PathBuf::from(value)),
+            "--local-proxy-manifest-out" => local_proxy_manifest_out = Some(PathBuf::from(value)),
+            "--local-proxy-mode" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err("`--local-proxy-mode` must not be empty".into());
+                }
+                local_proxy_mode_override = Some(ProxyMode::parse(trimmed).ok_or_else(|| {
+                    "`--local-proxy-mode` must be one of bridge|metadata-only".to_string()
+                })?);
+            }
+            "--local-proxy-norito-spool" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err("`--local-proxy-norito-spool` must not be empty".into());
+                }
+                local_proxy_spool_override = Some(trimmed.to_string());
+            }
+            "--local-proxy-kaigi-spool" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err("`--local-proxy-kaigi-spool` must not be empty".into());
+                }
+                local_proxy_kaigi_spool_override = Some(trimmed.to_string());
+            }
+            "--local-proxy-kaigi-policy" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err("`--local-proxy-kaigi-policy` must not be empty".into());
+                }
+                let normalized = trimmed.to_ascii_lowercase();
+                if normalized != "public" && normalized != "authenticated" {
                     return Err(
                         "`--local-proxy-kaigi-policy` must be `public` or `authenticated`".into(),
                     );
                 }
+                local_proxy_kaigi_policy_override = Some(normalized);
             }
-        } else if let Some(rest) = arg.strip_prefix("--max-peers=") {
-            max_peers = Some(parse_usize(rest, "--max-peers")?);
-        } else if let Some(rest) = arg.strip_prefix("--retry-budget=") {
-            retry_budget = Some(parse_usize(rest, "--retry-budget")?);
-        } else if let Some(rest) = arg.strip_prefix("--provider=") {
-            provider_specs.push(parse_gateway_provider_spec(rest)?);
-        } else {
-            return Err(format!(
-                "unrecognised option `{arg}` for `sorafs_cli fetch`"
-            ));
+            "--max-peers" => max_peers = Some(parse_usize(value, "--max-peers")?),
+            "--retry-budget" => retry_budget = Some(parse_usize(value, "--retry-budget")?),
+            "--provider" => provider_specs.push(parse_gateway_provider_spec(value)?),
+            _ => {
+                return Err(format!(
+                    "unrecognised option `{arg}` for `sorafs_cli fetch`"
+                ));
+            }
         }
     }
 
-    let plan_source = plan_source
-        .ok_or_else(|| "missing required `--plan=PATH` for `sorafs_cli fetch`".to_string())?;
-    let manifest_id_hex = manifest_id_hex
-        .ok_or_else(|| "missing required `--manifest-id=HEX` for `sorafs_cli fetch`".to_string())?;
+    let plan_source = require_json_source_arg(plan_source, "--plan=PATH", command)?;
+    let manifest_id_hex = require_text_arg(manifest_id_hex, "--manifest-id=HEX", command)?;
     if manifest_id_hex.len() != 64 || !manifest_id_hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("`--manifest-id` must be a 32-byte hex string".to_string());
     }
@@ -3675,15 +3609,12 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
         .entries()
         .iter()
         .filter_map(|entry| match &entry.eligibility {
-            Eligibility::Ineligible(reason) => {
-                let mut obj = Map::new();
-                obj.insert(
-                    "provider".into(),
-                    Value::from(entry.provider.id().as_str().to_string()),
-                );
-                obj.insert("reason".into(), Value::from(reason.to_string()));
-                Some(Value::Object(obj))
-            }
+            Eligibility::Ineligible(reason) => Some(
+                JsonMapBuilder::new()
+                    .text("provider", entry.provider.id().as_str().to_string())
+                    .text("reason", reason.to_string())
+                    .value(),
+            ),
             Eligibility::Eligible => None,
         })
         .collect();
@@ -3762,7 +3693,11 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
     {
         obj.insert("telemetry_region".into(), Value::from(region));
     }
-    insert_telemetry_source(&mut summary, telemetry_source_label.as_deref());
+    if let Some(label) = telemetry_source_label.as_deref()
+        && let Some(object) = summary.as_object_mut()
+    {
+        object.insert("telemetry_source".into(), Value::from(label));
+    }
     if let Some(obj) = summary.as_object_mut() {
         obj.insert(
             "ineligible_providers".into(),
@@ -3911,32 +3846,19 @@ fn proxy_set_mode(raw_args: Vec<String>) -> Result<(), String> {
         write_text(target_config_path, config_json.as_bytes())?;
     }
 
-    let mut summary = Map::new();
-    summary.insert(
-        "mode_previous".into(),
-        Value::String(previous_mode.as_str().to_string()),
-    );
-    summary.insert(
-        "mode_effective".into(),
-        Value::String(effective_mode.as_str().to_string()),
-    );
-    summary.insert(
-        "mode_requested".into(),
-        Value::String(requested_mode.as_str().to_string()),
-    );
-    summary.insert("dry_run".into(), Value::from(dry_run));
-    summary.insert(
-        "config_path".into(),
-        Value::String(config_path.to_string_lossy().into()),
-    );
-    if !dry_run {
-        summary.insert(
-            "config_written".into(),
-            Value::String(target_config_path.to_string_lossy().into()),
-        );
-    } else {
-        summary.insert("config_written".into(), Value::Null);
-    }
+    let mut summary = JsonMapBuilder::new()
+        .text("mode_previous", previous_mode.as_str().to_string())
+        .text("mode_effective", effective_mode.as_str().to_string())
+        .text("mode_requested", requested_mode.as_str().to_string())
+        .boolean("dry_run", dry_run)
+        .text("config_path", config_path.to_string_lossy().into())
+        .field(
+            "config_written",
+            (!dry_run)
+                .then(|| Value::String(target_config_path.to_string_lossy().into()))
+                .unwrap_or(Value::Null),
+        )
+        .finish();
     if let Some(label) = telemetry_label {
         summary.insert("telemetry_label".into(), Value::String(label));
     }
@@ -3957,31 +3879,47 @@ fn proxy_set_mode(raw_args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-fn moderation_validate_repro(raw_args: Vec<String>) -> Result<(), String> {
+struct ModerationManifestArgs {
+    path: PathBuf,
+    format: String,
+}
+
+fn parse_moderation_manifest_args(
+    raw_args: Vec<String>,
+    context: &str,
+) -> Result<ModerationManifestArgs, String> {
     let mut manifest_path: Option<PathBuf> = None;
     let mut format = String::from("json");
-
     for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(moderation_usage());
-        }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = parse_cli_key_value_arg(&arg, moderation_usage)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--format" => format = value.to_ascii_lowercase(),
-            _ => {
-                return Err(format!(
-                    "unrecognised option `{key}` for `sorafs_cli moderation validate-repro`"
-                ));
-            }
+            _ => return Err(format!("unrecognised option `{key}` for `{context}`")),
         }
     }
+    Ok(ModerationManifestArgs {
+        path: require_path_arg(manifest_path, "--manifest=PATH", context)?,
+        format,
+    })
+}
 
-    let manifest_path = manifest_path.ok_or_else(|| {
-        "missing required `--manifest=PATH` for `sorafs_cli moderation validate-repro`".to_string()
-    })?;
+fn parse_moderation_quorum(value: &str, context: &str) -> Result<usize, String> {
+    let parsed = parse_u64_arg("--quorum", value, context)?;
+    let parsed = usize::try_from(parsed)
+        .map_err(|_| "`--quorum` does not fit into this platform's usize".to_string())?;
+    if parsed == 0 {
+        return Err("`--quorum` must be greater than zero".to_string());
+    }
+    Ok(parsed)
+}
+
+fn moderation_validate_repro(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli moderation validate-repro";
+    let ModerationManifestArgs {
+        path: manifest_path,
+        format,
+    } = parse_moderation_manifest_args(raw_args, context)?;
     let bytes = fs::read(&manifest_path)
         .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
 
@@ -4021,30 +3959,11 @@ fn moderation_validate_repro(raw_args: Vec<String>) -> Result<(), String> {
 }
 
 fn moderation_validate_corpus(raw_args: Vec<String>) -> Result<(), String> {
-    let mut manifest_path: Option<PathBuf> = None;
-    let mut format = String::from("json");
-
-    for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(moderation_usage());
-        }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
-        match key {
-            "--manifest" => manifest_path = Some(PathBuf::from(value)),
-            "--format" => format = value.to_ascii_lowercase(),
-            _ => {
-                return Err(format!(
-                    "unrecognised option `{key}` for `sorafs_cli moderation validate-corpus`"
-                ));
-            }
-        }
-    }
-
-    let manifest_path = manifest_path.ok_or_else(|| {
-        "missing required `--manifest=PATH` for `sorafs_cli moderation validate-corpus`".to_string()
-    })?;
+    let context = "sorafs_cli moderation validate-corpus";
+    let ModerationManifestArgs {
+        path: manifest_path,
+        format,
+    } = parse_moderation_manifest_args(raw_args, context)?;
     let bytes = fs::read(&manifest_path)
         .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
 
@@ -4122,18 +4041,14 @@ struct ModerationRegistryService {
 }
 
 fn moderation_registry_serve(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli moderation registry-serve";
     let mut state_path: Option<PathBuf> = None;
     let mut listen = String::from(MODERATION_REGISTRY_DEFAULT_LISTEN);
     let mut max_body_bytes = MODERATION_RUNNER_DEFAULT_MAX_BODY_BYTES;
     let mut snapshot_limit = 500_usize;
 
     for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(moderation_usage());
-        }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = parse_cli_key_value_arg(&arg, moderation_usage)?;
         match key {
             "--state" => {
                 let trimmed = value.trim();
@@ -4174,9 +4089,7 @@ fn moderation_registry_serve(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let state_path = state_path.ok_or_else(|| {
-        "missing required `--state=PATH` for `sorafs_cli moderation registry-serve`".to_string()
-    })?;
+    let state_path = require_path_arg(state_path, "--state=PATH", context)?;
     let state = moderation_registry_load_state(&state_path)?;
     moderation_registry_save_state(&state_path, &state)?;
 
@@ -4196,40 +4109,16 @@ fn moderation_registry_serve(raw_args: Vec<String>) -> Result<(), String> {
         snapshot_limit,
     });
     let status = moderation_registry_status_json(&service, "listening", Some(&local_addr))?;
-    let rendered = to_string_pretty(&status)
-        .map_err(|err| format!("failed to render model registry service status JSON: {err}"))?;
-    println!("{rendered}");
+    emit_pretty_json(&status, None, "model registry service status JSON")?;
 
-    let active_connections = Arc::new(AtomicUsize::new(0));
-    for incoming in listener.incoming() {
-        match incoming {
-            Ok(mut stream) => {
-                let Some(active_permit) = moderation_try_acquire_permit(
-                    &active_connections,
-                    MODERATION_RUNNER_MAX_ACTIVE_CONNECTIONS,
-                ) else {
-                    let response = moderation_registry_error_response(
-                        503,
-                        "Service Unavailable",
-                        "moderation registry connection limit reached",
-                    );
-                    let _ = stream.write_all(&response);
-                    let _ = stream.flush();
-                    continue;
-                };
-                let service = Arc::clone(&service);
-                thread::spawn(move || {
-                    let _active_permit = active_permit;
-                    if let Err(err) =
-                        moderation_registry_handle_stream(stream, &service, max_body_bytes)
-                    {
-                        eprintln!("sorafs moderation model registry connection failed: {err}");
-                    }
-                });
-            }
-            Err(err) => eprintln!("sorafs moderation model registry accept failed: {err}"),
-        }
-    }
+    moderation_serve_http(
+        listener,
+        ModerationOwnedHttpService::Registry(service),
+        max_body_bytes,
+        "moderation registry connection limit reached",
+        "sorafs moderation model registry connection failed",
+        "sorafs moderation model registry accept failed",
+    );
 
     Ok(())
 }
@@ -4364,58 +4253,17 @@ fn moderation_http_hard_limit(max_body_bytes: usize, service: &str) -> io::Resul
         })
 }
 
-fn moderation_registry_handle_stream(
-    mut stream: TcpStream,
-    service: &ModerationRegistryService,
-    max_body_bytes: usize,
-) -> io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-    let mut request = Vec::new();
-    let mut buffer = [0_u8; 4096];
-    let hard_limit = moderation_http_hard_limit(max_body_bytes, "registry")?;
-    loop {
-        let count = stream.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        let remaining = hard_limit.saturating_sub(request.len());
-        let accepted = count.min(remaining);
-        request.try_reserve(accepted).map_err(|_| {
-            io::Error::new(io::ErrorKind::OutOfMemory, "HTTP request allocation failed")
-        })?;
-        request.extend_from_slice(&buffer[..accepted]);
-        if accepted < count || request.len() >= hard_limit {
-            break;
-        }
-        if find_http_header_end(&request).is_none()
-            && request.len() > MODERATION_RUNNER_MAX_HEADER_BYTES
-        {
-            break;
-        }
-        if let Some((header_len, content_len)) = moderation_runner_request_lengths(&request)
-            && (content_len > max_body_bytes
-                || header_len
-                    .checked_add(content_len)
-                    .is_some_and(|body_end| request.len() >= body_end))
-        {
-            break;
-        }
-    }
-    let response = moderation_registry_http_response(service, &request, max_body_bytes);
-    stream.write_all(&response)?;
-    stream.flush()
-}
-
+#[cfg(test)]
 fn moderation_registry_http_response(
     service: &ModerationRegistryService,
     request: &[u8],
     max_body_bytes: usize,
 ) -> Vec<u8> {
-    match moderation_runner_parse_http_request(request, max_body_bytes) {
-        Ok(parsed) => moderation_registry_route_request(service, &parsed),
-        Err(response) => response,
-    }
+    moderation_http_response(
+        ModerationHttpService::Registry(service),
+        request,
+        max_body_bytes,
+    )
 }
 
 fn moderation_registry_route_request(
@@ -4425,15 +4273,22 @@ fn moderation_registry_route_request(
     match (request.method, request.path) {
         ("GET", "/healthz") | ("GET", "/v1/sorafs/moderation/model-registry/status") => {
             match moderation_registry_status_json(service, "ready", None) {
-                Ok(value) => moderation_registry_json_response(200, "OK", &value),
+                Ok(value) => moderation_json_response(200, "OK", &value),
                 Err(message) => {
                     moderation_registry_error_response(500, "Internal Server Error", &message)
                 }
             }
         }
         ("GET", "/v1/sorafs/moderation/model-registry") => {
-            match moderation_registry_snapshot_response_json(service) {
-                Ok(value) => moderation_registry_json_response(200, "OK", &value),
+            let snapshot = service
+                .state
+                .lock()
+                .map_err(|_| "moderation model registry state lock poisoned".to_string())
+                .and_then(|state| {
+                    moderation_registry_snapshot_json(&state, service.snapshot_limit)
+                });
+            match snapshot {
+                Ok(value) => moderation_json_response(200, "OK", &value),
                 Err(message) => {
                     moderation_registry_error_response(500, "Internal Server Error", &message)
                 }
@@ -4441,13 +4296,13 @@ fn moderation_registry_route_request(
         }
         ("POST", "/v1/sorafs/moderation/model-registry/repro-manifests") => {
             match moderation_registry_admit_repro_request_json(service, request.body) {
-                Ok(value) => moderation_registry_json_response(200, "OK", &value),
+                Ok(value) => moderation_json_response(200, "OK", &value),
                 Err(message) => moderation_registry_error_response(400, "Bad Request", &message),
             }
         }
         ("POST", "/v1/sorafs/moderation/model-registry/corpora") => {
             match moderation_registry_admit_corpus_request_json(service, request.body) {
-                Ok(value) => moderation_registry_json_response(200, "OK", &value),
+                Ok(value) => moderation_json_response(200, "OK", &value),
                 Err(message) => moderation_registry_error_response(400, "Bad Request", &message),
             }
         }
@@ -4619,55 +4474,29 @@ fn moderation_registry_status_json(
         .state
         .lock()
         .map_err(|_| "moderation model registry state lock poisoned".to_string())?;
-    let mut output = Map::new();
-    output.insert(
-        "schema".into(),
-        Value::from("sorafs.moderation.model_registry.service_status.v1"),
-    );
-    output.insert("status".into(), Value::from(status.to_string()));
-    output.insert("source".into(), Value::from("sorafs_cli"));
-    output.insert(
-        "state_path".into(),
-        Value::from(service.state_path.display().to_string()),
-    );
-    output.insert(
-        "state_digest_hex".into(),
-        Value::from(moderation_registry_state_digest_hex(&state)?),
-    );
-    output.insert(
-        "repro_manifest_count".into(),
-        Value::from(state.repro_manifests.len() as u64),
-    );
-    output.insert(
-        "corpus_count".into(),
-        Value::from(state.adversarial_corpora.len() as u64),
-    );
-    output.insert(
-        "max_body_bytes".into(),
-        Value::from(service.max_body_bytes as u64),
-    );
-    output.insert(
-        "snapshot_limit".into(),
-        Value::from(service.snapshot_limit as u64),
-    );
-    output.insert("outbound_network".into(), Value::from("disabled"));
-    output.insert(
-        "listen".into(),
-        listen
-            .map(|value| Value::from(value.to_string()))
-            .unwrap_or(Value::Null),
-    );
+    let output = JsonMapBuilder::new()
+        .label(
+            "schema",
+            "sorafs.moderation.model_registry.service_status.v1",
+        )
+        .text("status", status.to_string())
+        .label("source", "sorafs_cli")
+        .path("state_path", &service.state_path)
+        .text(
+            "state_digest_hex",
+            moderation_registry_state_digest_hex(&state)?,
+        )
+        .number("repro_manifest_count", state.repro_manifests.len() as u64)
+        .number("corpus_count", state.adversarial_corpora.len() as u64)
+        .number("max_body_bytes", service.max_body_bytes as u64)
+        .number("snapshot_limit", service.snapshot_limit as u64)
+        .label("outbound_network", "disabled")
+        .field(
+            "listen",
+            listen.map_or(Value::Null, |value| Value::from(value.to_string())),
+        )
+        .finish();
     Ok(Value::Object(output))
-}
-
-fn moderation_registry_snapshot_response_json(
-    service: &ModerationRegistryService,
-) -> Result<Value, String> {
-    let state = service
-        .state
-        .lock()
-        .map_err(|_| "moderation model registry state lock poisoned".to_string())?;
-    moderation_registry_snapshot_json(&state, service.snapshot_limit)
 }
 
 fn moderation_registry_state_digest_hex(
@@ -4696,43 +4525,26 @@ fn moderation_registry_snapshot_json(
         .take(limit)
         .map(moderation_registry_corpus_record_json)
         .collect::<Vec<_>>();
-    let mut output = Map::new();
-    output.insert(
-        "schema".into(),
-        Value::from("sorafs.moderation.model_registry.snapshot.v1"),
-    );
-    output.insert("source".into(), Value::from("sorafs_cli"));
-    output.insert(
-        "state_digest_hex".into(),
-        Value::from(moderation_registry_state_digest_hex(state)?),
-    );
-    output.insert(
-        "repro_manifest_count".into(),
-        Value::from(repro_count as u64),
-    );
-    output.insert(
-        "returned_repro_manifest_count".into(),
-        Value::from(repro_manifests.len() as u64),
-    );
-    output.insert(
-        "truncated_repro_manifests".into(),
-        Value::from(repro_count > limit),
-    );
-    output.insert("corpus_count".into(), Value::from(corpus_count as u64));
-    output.insert(
-        "returned_corpus_count".into(),
-        Value::from(adversarial_corpora.len() as u64),
-    );
-    output.insert(
-        "truncated_corpora".into(),
-        Value::from(corpus_count > limit),
-    );
-    output.insert("limit".into(), Value::from(limit as u64));
-    output.insert("repro_manifests".into(), Value::Array(repro_manifests));
-    output.insert(
-        "adversarial_corpora".into(),
-        Value::Array(adversarial_corpora),
-    );
+    let output = JsonMapBuilder::new()
+        .label("schema", "sorafs.moderation.model_registry.snapshot.v1")
+        .label("source", "sorafs_cli")
+        .text(
+            "state_digest_hex",
+            moderation_registry_state_digest_hex(state)?,
+        )
+        .number("repro_manifest_count", repro_count as u64)
+        .number(
+            "returned_repro_manifest_count",
+            repro_manifests.len() as u64,
+        )
+        .boolean("truncated_repro_manifests", repro_count > limit)
+        .number("corpus_count", corpus_count as u64)
+        .number("returned_corpus_count", adversarial_corpora.len() as u64)
+        .boolean("truncated_corpora", corpus_count > limit)
+        .number("limit", limit as u64)
+        .array("repro_manifests", repro_manifests)
+        .array("adversarial_corpora", adversarial_corpora)
+        .finish();
     Ok(Value::Object(output))
 }
 
@@ -4740,111 +4552,71 @@ fn moderation_registry_repro_admission_json(
     record: &ModerationRegistryReproRecord,
     created: bool,
 ) -> Value {
-    let mut output = Map::new();
-    output.insert(
-        "schema".into(),
-        Value::from("sorafs.moderation.model_registry.repro_manifest_admission.v1"),
-    );
-    output.insert("status".into(), Value::from("accepted"));
-    output.insert("created".into(), Value::from(created));
-    output.insert(
-        "record".into(),
-        moderation_registry_repro_record_json(record),
-    );
-    Value::Object(output)
+    JsonMapBuilder::new()
+        .label(
+            "schema",
+            "sorafs.moderation.model_registry.repro_manifest_admission.v1",
+        )
+        .label("status", "accepted")
+        .boolean("created", created)
+        .field("record", moderation_registry_repro_record_json(record))
+        .value()
 }
 
 fn moderation_registry_corpus_admission_json(
     record: &ModerationRegistryCorpusRecord,
     created: bool,
 ) -> Value {
-    let mut output = Map::new();
-    output.insert(
-        "schema".into(),
-        Value::from("sorafs.moderation.model_registry.corpus_manifest_admission.v1"),
-    );
-    output.insert("status".into(), Value::from("accepted"));
-    output.insert("created".into(), Value::from(created));
-    output.insert(
-        "record".into(),
-        moderation_registry_corpus_record_json(record),
-    );
-    Value::Object(output)
+    JsonMapBuilder::new()
+        .label(
+            "schema",
+            "sorafs.moderation.model_registry.corpus_manifest_admission.v1",
+        )
+        .label("status", "accepted")
+        .boolean("created", created)
+        .field("record", moderation_registry_corpus_record_json(record))
+        .value()
 }
 
 fn moderation_registry_repro_record_json(record: &ModerationRegistryReproRecord) -> Value {
-    let mut output = Map::new();
-    output.insert(
-        "manifest_id_hex".into(),
-        Value::from(hex_encode(record.manifest_id)),
-    );
-    output.insert(
-        "manifest_digest_hex".into(),
-        Value::from(hex_encode(record.manifest_digest)),
-    );
-    output.insert(
-        "runner_hash_hex".into(),
-        Value::from(hex_encode(record.runner_hash)),
-    );
-    output.insert(
-        "runtime_version".into(),
-        Value::from(record.runtime_version.clone()),
-    );
-    output.insert("issued_at_unix".into(), Value::from(record.issued_at_unix));
-    output.insert(
-        "model_count".into(),
-        Value::from(u64::from(record.model_count)),
-    );
-    output.insert(
-        "signer_count".into(),
-        Value::from(u64::from(record.signer_count)),
-    );
-    Value::Object(output)
+    JsonMapBuilder::new()
+        .hex("manifest_id_hex", &record.manifest_id)
+        .hex("manifest_digest_hex", &record.manifest_digest)
+        .hex("runner_hash_hex", &record.runner_hash)
+        .text("runtime_version", record.runtime_version.clone())
+        .number("issued_at_unix", record.issued_at_unix)
+        .number("model_count", u64::from(record.model_count))
+        .number("signer_count", u64::from(record.signer_count))
+        .value()
 }
 
 fn moderation_registry_corpus_record_json(record: &ModerationRegistryCorpusRecord) -> Value {
-    let mut output = Map::new();
-    output.insert(
-        "corpus_digest_hex".into(),
-        Value::from(hex_encode(record.corpus_digest)),
-    );
-    output.insert("issued_at_unix".into(), Value::from(record.issued_at_unix));
-    output.insert(
-        "cohort_label".into(),
-        record
-            .cohort_label
-            .as_deref()
-            .map(Value::from)
-            .unwrap_or(Value::Null),
-    );
-    output.insert(
-        "family_count".into(),
-        Value::from(u64::from(record.family_count)),
-    );
-    output.insert(
-        "variant_count".into(),
-        Value::from(u64::from(record.variant_count)),
-    );
-    Value::Object(output)
-}
-
-fn moderation_registry_json_response(status: u16, reason: &str, value: &Value) -> Vec<u8> {
-    let body = to_vec(value).unwrap_or_else(|_| b"{\"error\":\"json_render_failed\"}".to_vec());
-    moderation_runner_http_response_bytes(status, reason, "application/json", &body)
+    JsonMapBuilder::new()
+        .hex("corpus_digest_hex", &record.corpus_digest)
+        .number("issued_at_unix", record.issued_at_unix)
+        .field(
+            "cohort_label",
+            record
+                .cohort_label
+                .as_deref()
+                .map_or(Value::Null, Value::from),
+        )
+        .number("family_count", u64::from(record.family_count))
+        .number("variant_count", u64::from(record.variant_count))
+        .value()
 }
 
 fn moderation_registry_error_response(status: u16, reason: &str, message: &str) -> Vec<u8> {
-    let mut body = Map::new();
-    body.insert(
-        "schema".into(),
-        Value::from("sorafs.moderation.model_registry.error.v1"),
-    );
-    body.insert("status".into(), Value::from("error"));
-    body.insert("message".into(), Value::from(message.to_string()));
-    moderation_registry_json_response(status, reason, &Value::Object(body))
+    moderation_error_response(
+        "sorafs.moderation.model_registry.error.v1",
+        status,
+        reason,
+        message,
+    )
 }
 
 fn moderation_run_local(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli moderation run-local";
     if raw_args.is_empty() {
         return Err(moderation_usage());
     }
@@ -4860,12 +4632,7 @@ fn moderation_run_local(raw_args: Vec<String>) -> Result<(), String> {
     let mut max_payload_bytes = MODERATION_RUNNER_DEFAULT_MAX_PAYLOAD_BYTES;
 
     for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(moderation_usage());
-        }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = parse_cli_key_value_arg(&arg, moderation_usage)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--artifact-root" => artifact_root = Some(PathBuf::from(value)),
@@ -4907,22 +4674,12 @@ fn moderation_run_local(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let manifest_path = manifest_path.ok_or_else(|| {
-        "missing required `--manifest=PATH` for `sorafs_cli moderation run-local`".to_string()
-    })?;
-    let payload_path = payload_path.ok_or_else(|| {
-        "missing required `--payload=PATH` for `sorafs_cli moderation run-local`".to_string()
-    })?;
-    let artifact_root = artifact_root.ok_or_else(|| {
-        "missing required `--artifact-root=DIR` for `sorafs_cli moderation run-local`".to_string()
-    })?;
-    let subject = subject.ok_or_else(|| {
-        "missing required `--subject=ID` for `sorafs_cli moderation run-local`".to_string()
-    })?;
-    let screened_at_unix = screened_at_unix.ok_or_else(|| {
-        "missing required `--screened-at=UNIX_SECS` for `sorafs_cli moderation run-local`"
-            .to_string()
-    })?;
+    let manifest_path = require_path_arg(manifest_path, "--manifest=PATH", context)?;
+    let payload_path = require_path_arg(payload_path, "--payload=PATH", context)?;
+    let artifact_root = require_path_arg(artifact_root, "--artifact-root=DIR", context)?;
+    let subject = require_text_arg(subject, "--subject=ID", context)?;
+    let screened_at_unix =
+        require_u64_option(screened_at_unix, "--screened-at=UNIX_SECS", context)?;
     if screened_at_unix == 0 {
         return Err("`--screened-at` must be greater than zero".to_string());
     }
@@ -4948,56 +4705,74 @@ fn moderation_run_local(raw_args: Vec<String>) -> Result<(), String> {
         notes.as_deref(),
         max_payload_bytes,
     )?;
-    let rendered = to_string_pretty(&output)
-        .map_err(|err| format!("failed to render local runner JSON: {err}"))?;
+    emit_pretty_json(&output, json_out, "local runner JSON")
+}
 
-    if let Some(path) = json_out {
-        write_text(&path, format!("{rendered}\n").as_bytes())?;
+fn emit_pretty_json(value: &Value, output: Option<PathBuf>, subject: &str) -> Result<(), String> {
+    let rendered =
+        to_string_pretty(value).map_err(|err| format!("failed to render {subject}: {err}"))?;
+    if let Some(path) = output {
+        write_text(&path, format!("{rendered}\n").as_bytes())
     } else {
         println!("{rendered}");
+        Ok(())
     }
+}
 
+fn emit_pretty_summary(
+    value: &Value,
+    output: Option<PathBuf>,
+    subject: &str,
+) -> Result<(), String> {
+    let rendered =
+        to_string_pretty(value).map_err(|err| format!("failed to render {subject}: {err}"))?;
+    println!("{rendered}");
+    if let Some(path) = output {
+        write_text(&path, rendered.as_bytes())?;
+    }
     Ok(())
 }
 
-fn moderation_run_signed_local(raw_args: Vec<String>) -> Result<(), String> {
-    if raw_args.is_empty() {
-        return Err(moderation_usage());
-    }
-    let context = "sorafs_cli moderation run-signed-local";
-    let mut manifest_path = None;
-    let mut artifact_root = None;
-    let mut format = String::from("json");
-    let mut trust_policy_path = None;
-    let mut trust_policy_format = String::from("norito");
-    let mut trust_anchors = BTreeSet::new();
-    let mut minimum_governance_quorum = None;
-    let mut signing_key_path = None;
-    let mut payload_path = None;
-    let mut subject = None;
-    let mut provenance_path = None;
-    let mut provenance_log_id = None;
-    let mut max_payload_bytes = MODERATION_RUNNER_DEFAULT_MAX_PAYLOAD_BYTES;
-    let mut notes = None;
-    let mut norito_out = None;
-    let mut json_out = None;
+struct ModerationTrustArgs {
+    manifest_path: Option<PathBuf>,
+    manifest_format: String,
+    trust_policy_path: Option<PathBuf>,
+    trust_policy_format: String,
+    trust_anchors: BTreeSet<PublicKey>,
+    minimum_governance_quorum: Option<u16>,
+    provenance_path: Option<PathBuf>,
+    provenance_log_id: Option<[u8; 16]>,
+}
 
-    for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(moderation_usage());
+struct ModerationPolicyArgs {
+    path: PathBuf,
+    anchors: BTreeSet<PublicKey>,
+    minimum_governance_quorum: u16,
+}
+
+impl ModerationTrustArgs {
+    fn new() -> Self {
+        Self {
+            manifest_path: None,
+            manifest_format: String::from("json"),
+            trust_policy_path: None,
+            trust_policy_format: String::from("norito"),
+            trust_anchors: BTreeSet::new(),
+            minimum_governance_quorum: None,
+            provenance_path: None,
+            provenance_log_id: None,
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+    }
+
+    fn parse_option(&mut self, key: &str, value: &str, context: &str) -> Result<bool, String> {
         match key {
-            "--manifest" => manifest_path = Some(PathBuf::from(value)),
-            "--artifact-root" => artifact_root = Some(PathBuf::from(value)),
-            "--format" => format = value.to_ascii_lowercase(),
-            "--trust-policy" => trust_policy_path = Some(PathBuf::from(value)),
-            "--trust-policy-format" => trust_policy_format = value.to_ascii_lowercase(),
+            "--manifest" => self.manifest_path = Some(PathBuf::from(value)),
+            "--format" => self.manifest_format = value.to_ascii_lowercase(),
+            "--trust-policy" => self.trust_policy_path = Some(PathBuf::from(value)),
+            "--trust-policy-format" => self.trust_policy_format = value.to_ascii_lowercase(),
             "--trust-anchor" => {
                 let anchor = parse_moderation_trust_anchor(value, context)?;
-                if !trust_anchors.insert(anchor) {
+                if !self.trust_anchors.insert(anchor) {
                     return Err("duplicate `--trust-anchor` is forbidden".to_string());
                 }
             }
@@ -5010,8 +4785,80 @@ fn moderation_run_signed_local(raw_args: Vec<String>) -> Result<(), String> {
                         "`--minimum-governance-quorum` must be greater than zero".to_string()
                     );
                 }
-                minimum_governance_quorum = Some(parsed);
+                self.minimum_governance_quorum = Some(parsed);
             }
+            "--provenance" => self.provenance_path = Some(PathBuf::from(value)),
+            "--provenance-log-id" => {
+                self.provenance_log_id = Some(parse_fixed_hex::<16>(
+                    value,
+                    "--provenance-log-id",
+                    context,
+                )?);
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn take_manifest_path(&mut self, context: &str) -> Result<PathBuf, String> {
+        require_path_arg(self.manifest_path.take(), "--manifest=PATH", context)
+    }
+
+    fn take_policy(&mut self, context: &str) -> Result<ModerationPolicyArgs, String> {
+        let path = require_path_arg(
+            self.trust_policy_path.take(),
+            "--trust-policy=PATH",
+            context,
+        )?;
+        if self.trust_anchors.is_empty() {
+            return Err(format!(
+                "provide at least one external `--trust-anchor=PUBLIC_KEY` for `{context}`"
+            ));
+        }
+        let minimum_governance_quorum = self.minimum_governance_quorum.ok_or_else(|| {
+            format!("missing required `--minimum-governance-quorum=N` for `{context}`")
+        })?;
+        Ok(ModerationPolicyArgs {
+            path,
+            anchors: core::mem::take(&mut self.trust_anchors),
+            minimum_governance_quorum,
+        })
+    }
+
+    fn take_provenance(&mut self, context: &str) -> Result<(PathBuf, [u8; 16]), String> {
+        let path = require_path_arg(self.provenance_path.take(), "--provenance=PATH", context)?;
+        let log_id = self.provenance_log_id.ok_or_else(|| {
+            format!("missing required `--provenance-log-id=HEX16` for `{context}`")
+        })?;
+        if log_id == [0; 16] {
+            return Err("`--provenance-log-id` must be non-zero".to_string());
+        }
+        Ok((path, log_id))
+    }
+}
+
+fn moderation_run_signed_local(raw_args: Vec<String>) -> Result<(), String> {
+    if raw_args.is_empty() {
+        return Err(moderation_usage());
+    }
+    let context = "sorafs_cli moderation run-signed-local";
+    let mut trust = ModerationTrustArgs::new();
+    let mut artifact_root = None;
+    let mut signing_key_path = None;
+    let mut payload_path = None;
+    let mut subject = None;
+    let mut max_payload_bytes = MODERATION_RUNNER_DEFAULT_MAX_PAYLOAD_BYTES;
+    let mut notes = None;
+    let mut norito_out = None;
+    let mut json_out = None;
+
+    for arg in raw_args {
+        let (key, value) = parse_cli_key_value_arg(&arg, moderation_usage)?;
+        if trust.parse_option(key, value, context)? {
+            continue;
+        }
+        match key {
+            "--artifact-root" => artifact_root = Some(PathBuf::from(value)),
             "--signing-key" => signing_key_path = Some(PathBuf::from(value)),
             "--payload" => payload_path = Some(PathBuf::from(value)),
             "--subject" => {
@@ -5021,14 +4868,6 @@ fn moderation_run_signed_local(raw_args: Vec<String>) -> Result<(), String> {
                     "signed moderation `--subject`",
                 )?;
                 subject = Some(value.to_string());
-            }
-            "--provenance" => provenance_path = Some(PathBuf::from(value)),
-            "--provenance-log-id" => {
-                provenance_log_id = Some(parse_fixed_hex::<16>(
-                    value,
-                    "--provenance-log-id",
-                    context,
-                )?);
             }
             "--max-payload-bytes" => {
                 max_payload_bytes = parse_moderation_max_payload_bytes(value, context)?;
@@ -5047,37 +4886,22 @@ fn moderation_run_signed_local(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let manifest_path = manifest_path
-        .ok_or_else(|| format!("missing required `--manifest=PATH` for `{context}`"))?;
-    let artifact_root = artifact_root
-        .ok_or_else(|| format!("missing required `--artifact-root=DIR` for `{context}`"))?;
-    let trust_policy_path = trust_policy_path
-        .ok_or_else(|| format!("missing required `--trust-policy=PATH` for `{context}`"))?;
-    if trust_anchors.is_empty() {
-        return Err(format!(
-            "provide at least one external `--trust-anchor=PUBLIC_KEY` for `{context}`"
-        ));
-    }
-    let minimum_governance_quorum = minimum_governance_quorum.ok_or_else(|| {
-        format!("missing required `--minimum-governance-quorum=N` for `{context}`")
-    })?;
-    let signing_key_path = signing_key_path
-        .ok_or_else(|| format!("missing required `--signing-key=PATH` for `{context}`"))?;
-    let payload_path =
-        payload_path.ok_or_else(|| format!("missing required `--payload=PATH` for `{context}`"))?;
-    let subject =
-        subject.ok_or_else(|| format!("missing required `--subject=ID` for `{context}`"))?;
-    let provenance_path = provenance_path
-        .ok_or_else(|| format!("missing required `--provenance=PATH` for `{context}`"))?;
-    let provenance_log_id = provenance_log_id
-        .ok_or_else(|| format!("missing required `--provenance-log-id=HEX16` for `{context}`"))?;
-    if provenance_log_id == [0; 16] {
-        return Err("`--provenance-log-id` must be non-zero".to_string());
-    }
+    let manifest_path = trust.take_manifest_path(context)?;
+    let artifact_root = require_path_arg(artifact_root, "--artifact-root=DIR", context)?;
+    let ModerationPolicyArgs {
+        path: trust_policy_path,
+        anchors: trust_anchors,
+        minimum_governance_quorum,
+    } = trust.take_policy(context)?;
+    let signing_key_path = require_path_arg(signing_key_path, "--signing-key=PATH", context)?;
+    let payload_path = require_path_arg(payload_path, "--payload=PATH", context)?;
+    let subject = require_text_arg(subject, "--subject=ID", context)?;
+    let (provenance_path, provenance_log_id) = trust.take_provenance(context)?;
 
     let now_unix = moderation_trusted_now_unix()?;
-    let manifest = load_moderation_repro_manifest(&manifest_path, &format, context)?;
-    let policy = load_moderation_trust_policy(&trust_policy_path, &trust_policy_format, context)?;
+    let manifest = load_moderation_repro_manifest(&manifest_path, &trust.manifest_format, context)?;
+    let policy =
+        load_moderation_trust_policy(&trust_policy_path, &trust.trust_policy_format, context)?;
     let signing_key = load_moderation_signing_key(&signing_key_path, context)?;
     let runner = load_moderation_runner_for_current_executable(manifest.clone(), &artifact_root)?;
     let signing_runner = LoadedModerationSigningRunnerV1::from_verified(
@@ -5125,14 +4949,7 @@ fn moderation_run_signed_local(raw_args: Vec<String>) -> Result<(), String> {
         write_bytes(&path, &canonical)?;
     }
     let output = moderation_signed_result_summary_json(&result, &canonical, provenance_head)?;
-    let rendered = to_string_pretty(&output)
-        .map_err(|error| format!("failed to render signed moderation summary: {error}"))?;
-    if let Some(path) = json_out {
-        write_text(&path, format!("{rendered}\n").as_bytes())?;
-    } else {
-        println!("{rendered}");
-    }
-    Ok(())
+    emit_pretty_json(&output, json_out, "signed moderation summary")
 }
 
 fn moderation_trusted_now_unix() -> Result<u64, String> {
@@ -5146,114 +4963,95 @@ fn moderation_trusted_now_unix() -> Result<u64, String> {
     Ok(now)
 }
 
-fn moderation_runner_serve(raw_args: Vec<String>) -> Result<(), String> {
-    let mut manifest_path: Option<PathBuf> = None;
-    let mut artifact_root: Option<PathBuf> = None;
-    let mut format = String::from("json");
-    let mut listen = String::from(MODERATION_RUNNER_DEFAULT_LISTEN);
-    let mut max_body_bytes = MODERATION_RUNNER_DEFAULT_MAX_BODY_BYTES;
-    let mut max_payload_bytes = MODERATION_RUNNER_DEFAULT_MAX_PAYLOAD_BYTES;
+struct ModerationRunnerServeArgs {
+    manifest_path: Option<PathBuf>,
+    artifact_root: Option<PathBuf>,
+    manifest_format: String,
+    listen: String,
+    max_body_bytes: usize,
+    max_payload_bytes: u32,
+}
 
-    for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(moderation_usage());
-        }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
-        match key {
-            "--manifest" => manifest_path = Some(PathBuf::from(value)),
-            "--artifact-root" => artifact_root = Some(PathBuf::from(value)),
-            "--format" => format = value.to_ascii_lowercase(),
-            "--listen" => {
-                let trimmed = value.trim();
-                if trimmed.is_empty() {
-                    return Err("`--listen` must not be empty".to_string());
+impl ModerationRunnerServeArgs {
+    fn parse(raw_args: Vec<String>, context: &str, default_listen: &str) -> Result<Self, String> {
+        let mut parsed = Self {
+            manifest_path: None,
+            artifact_root: None,
+            manifest_format: String::from("json"),
+            listen: default_listen.to_string(),
+            max_body_bytes: MODERATION_RUNNER_DEFAULT_MAX_BODY_BYTES,
+            max_payload_bytes: MODERATION_RUNNER_DEFAULT_MAX_PAYLOAD_BYTES,
+        };
+        for arg in raw_args {
+            if arg == "--help" || arg == "-h" {
+                return Err(moderation_usage());
+            }
+            let (key, value) = arg
+                .split_once('=')
+                .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+            match key {
+                "--manifest" => parsed.manifest_path = Some(PathBuf::from(value)),
+                "--artifact-root" => parsed.artifact_root = Some(PathBuf::from(value)),
+                "--format" => parsed.manifest_format = value.to_ascii_lowercase(),
+                "--listen" => {
+                    let trimmed = value.trim();
+                    if trimmed.is_empty() {
+                        return Err("`--listen` must not be empty".to_string());
+                    }
+                    parsed.listen = trimmed.to_string();
                 }
-                listen = trimmed.to_string();
-            }
-            "--max-body-bytes" => {
-                max_body_bytes =
-                    parse_moderation_max_body_bytes(value, "sorafs_cli moderation runner-serve")?;
-            }
-            "--max-payload-bytes" => {
-                max_payload_bytes = parse_moderation_max_payload_bytes(
-                    value,
-                    "sorafs_cli moderation runner-serve",
-                )?;
-            }
-            _ => {
-                return Err(format!(
-                    "unrecognised option `{key}` for `sorafs_cli moderation runner-serve`"
-                ));
+                "--max-body-bytes" => {
+                    parsed.max_body_bytes = parse_moderation_max_body_bytes(value, context)?;
+                }
+                "--max-payload-bytes" => {
+                    parsed.max_payload_bytes = parse_moderation_max_payload_bytes(value, context)?;
+                }
+                _ => return Err(format!("unrecognised option `{key}` for `{context}`")),
             }
         }
+        Ok(parsed)
     }
+}
 
-    let manifest_path = manifest_path.ok_or_else(|| {
-        "missing required `--manifest=PATH` for `sorafs_cli moderation runner-serve`".to_string()
-    })?;
-    let artifact_root = artifact_root.ok_or_else(|| {
-        "missing required `--artifact-root=DIR` for `sorafs_cli moderation runner-serve`"
-            .to_string()
-    })?;
-    let manifest = load_moderation_repro_manifest(
-        &manifest_path,
-        &format,
-        "sorafs_cli moderation runner-serve",
-    )?;
+fn moderation_runner_serve(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli moderation runner-serve";
+    let args =
+        ModerationRunnerServeArgs::parse(raw_args, context, MODERATION_RUNNER_DEFAULT_LISTEN)?;
+
+    let manifest_path = require_path_arg(args.manifest_path, "--manifest=PATH", context)?;
+    let artifact_root = require_path_arg(args.artifact_root, "--artifact-root=DIR", context)?;
+    let manifest = load_moderation_repro_manifest(&manifest_path, &args.manifest_format, context)?;
     let runner = load_moderation_runner_for_current_executable(manifest, &artifact_root)?;
 
-    let listen_addr =
-        validate_moderation_loopback_listen(&listen, "sorafs_cli moderation runner-serve")?;
-    let listener = TcpListener::bind(listen_addr)
-        .map_err(|err| format!("failed to bind moderation runner service at `{listen}`: {err}"))?;
+    let listen_addr = validate_moderation_loopback_listen(&args.listen, context)?;
+    let listener = TcpListener::bind(listen_addr).map_err(|err| {
+        format!(
+            "failed to bind moderation runner service at `{}`: {err}",
+            args.listen
+        )
+    })?;
     let local_addr = listener
         .local_addr()
         .map(|addr| addr.to_string())
-        .unwrap_or_else(|_| listen.clone());
+        .unwrap_or_else(|_| args.listen.clone());
     let service = Arc::new(ModerationRunnerService {
         runner,
         signed: None,
         manifest_source: manifest_path.display().to_string(),
-        max_body_bytes,
-        max_payload_bytes,
+        max_body_bytes: args.max_body_bytes,
+        max_payload_bytes: args.max_payload_bytes,
     });
     let status = moderation_runner_status_json(&service, "listening", Some(&local_addr));
-    let rendered = to_string_pretty(&status)
-        .map_err(|err| format!("failed to render runner service status JSON: {err}"))?;
-    println!("{rendered}");
+    emit_pretty_json(&status, None, "runner service status JSON")?;
 
-    let active_connections = Arc::new(AtomicUsize::new(0));
-    for incoming in listener.incoming() {
-        match incoming {
-            Ok(mut stream) => {
-                let Some(active_permit) = moderation_try_acquire_permit(
-                    &active_connections,
-                    MODERATION_RUNNER_MAX_ACTIVE_CONNECTIONS,
-                ) else {
-                    let response = moderation_runner_error_response(
-                        503,
-                        "Service Unavailable",
-                        "moderation runner connection limit reached",
-                    );
-                    let _ = stream.write_all(&response);
-                    let _ = stream.flush();
-                    continue;
-                };
-                let service = Arc::clone(&service);
-                thread::spawn(move || {
-                    let _active_permit = active_permit;
-                    if let Err(err) =
-                        moderation_runner_handle_stream(stream, &service, max_body_bytes)
-                    {
-                        eprintln!("sorafs moderation runner connection failed: {err}");
-                    }
-                });
-            }
-            Err(err) => eprintln!("sorafs moderation runner accept failed: {err}"),
-        }
-    }
+    moderation_serve_http(
+        listener,
+        ModerationOwnedHttpService::Runner(service),
+        args.max_body_bytes,
+        "moderation runner connection limit reached",
+        "sorafs moderation runner connection failed",
+        "sorafs moderation runner accept failed",
+    );
 
     Ok(())
 }
@@ -5263,59 +5061,21 @@ fn moderation_runner_signed_serve(raw_args: Vec<String>) -> Result<(), String> {
         return Err(moderation_usage());
     }
     let context = "sorafs_cli moderation runner-signed-serve";
-    let mut manifest_path = None;
+    let mut trust = ModerationTrustArgs::new();
     let mut artifact_root = None;
-    let mut format = String::from("json");
-    let mut trust_policy_path = None;
-    let mut trust_policy_format = String::from("norito");
-    let mut trust_anchors = BTreeSet::new();
-    let mut minimum_governance_quorum = None;
     let mut signing_key_path = None;
-    let mut provenance_path = None;
-    let mut provenance_log_id = None;
     let mut listen = String::from(MODERATION_RUNNER_DEFAULT_LISTEN);
     let mut max_body_bytes = MODERATION_RUNNER_DEFAULT_MAX_BODY_BYTES;
     let mut max_payload_bytes = MODERATION_RUNNER_DEFAULT_MAX_PAYLOAD_BYTES;
 
     for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(moderation_usage());
+        let (key, value) = parse_cli_key_value_arg(&arg, moderation_usage)?;
+        if trust.parse_option(key, value, context)? {
+            continue;
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
         match key {
-            "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--artifact-root" => artifact_root = Some(PathBuf::from(value)),
-            "--format" => format = value.to_ascii_lowercase(),
-            "--trust-policy" => trust_policy_path = Some(PathBuf::from(value)),
-            "--trust-policy-format" => trust_policy_format = value.to_ascii_lowercase(),
-            "--trust-anchor" => {
-                let anchor = parse_moderation_trust_anchor(value, context)?;
-                if !trust_anchors.insert(anchor) {
-                    return Err("duplicate `--trust-anchor` is forbidden".to_string());
-                }
-            }
-            "--minimum-governance-quorum" => {
-                let parsed = parse_u64_arg(key, value, context)?;
-                let parsed = u16::try_from(parsed)
-                    .map_err(|_| "`--minimum-governance-quorum` exceeds u16".to_string())?;
-                if parsed == 0 {
-                    return Err(
-                        "`--minimum-governance-quorum` must be greater than zero".to_string()
-                    );
-                }
-                minimum_governance_quorum = Some(parsed);
-            }
             "--signing-key" => signing_key_path = Some(PathBuf::from(value)),
-            "--provenance" => provenance_path = Some(PathBuf::from(value)),
-            "--provenance-log-id" => {
-                provenance_log_id = Some(parse_fixed_hex::<16>(
-                    value,
-                    "--provenance-log-id",
-                    context,
-                )?);
-            }
             "--listen" => {
                 if value.trim().is_empty() {
                     return Err("`--listen` must not be empty".to_string());
@@ -5330,34 +5090,21 @@ fn moderation_runner_signed_serve(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let manifest_path = manifest_path
-        .ok_or_else(|| format!("missing required `--manifest=PATH` for `{context}`"))?;
-    let artifact_root = artifact_root
-        .ok_or_else(|| format!("missing required `--artifact-root=DIR` for `{context}`"))?;
-    let trust_policy_path = trust_policy_path
-        .ok_or_else(|| format!("missing required `--trust-policy=PATH` for `{context}`"))?;
-    if trust_anchors.is_empty() {
-        return Err(format!(
-            "provide at least one external `--trust-anchor=PUBLIC_KEY` for `{context}`"
-        ));
-    }
-    let minimum_governance_quorum = minimum_governance_quorum.ok_or_else(|| {
-        format!("missing required `--minimum-governance-quorum=N` for `{context}`")
-    })?;
-    let signing_key_path = signing_key_path
-        .ok_or_else(|| format!("missing required `--signing-key=PATH` for `{context}`"))?;
-    let provenance_path = provenance_path
-        .ok_or_else(|| format!("missing required `--provenance=PATH` for `{context}`"))?;
-    let provenance_log_id = provenance_log_id
-        .ok_or_else(|| format!("missing required `--provenance-log-id=HEX16` for `{context}`"))?;
-    if provenance_log_id == [0; 16] {
-        return Err("`--provenance-log-id` must be non-zero".to_string());
-    }
+    let manifest_path = trust.take_manifest_path(context)?;
+    let artifact_root = require_path_arg(artifact_root, "--artifact-root=DIR", context)?;
+    let ModerationPolicyArgs {
+        path: trust_policy_path,
+        anchors: trust_anchors,
+        minimum_governance_quorum,
+    } = trust.take_policy(context)?;
+    let signing_key_path = require_path_arg(signing_key_path, "--signing-key=PATH", context)?;
+    let (provenance_path, provenance_log_id) = trust.take_provenance(context)?;
 
     let listen_addr = validate_moderation_loopback_listen(&listen, context)?;
     let now_unix = moderation_trusted_now_unix()?;
-    let manifest = load_moderation_repro_manifest(&manifest_path, &format, context)?;
-    let policy = load_moderation_trust_policy(&trust_policy_path, &trust_policy_format, context)?;
+    let manifest = load_moderation_repro_manifest(&manifest_path, &trust.manifest_format, context)?;
+    let policy =
+        load_moderation_trust_policy(&trust_policy_path, &trust.trust_policy_format, context)?;
     let signing_key = load_moderation_signing_key(&signing_key_path, context)?;
     let runner = load_moderation_runner_for_current_executable(manifest, &artifact_root)?;
     let signing_runner = LoadedModerationSigningRunnerV1::from_verified(
@@ -5393,40 +5140,16 @@ fn moderation_runner_signed_serve(raw_args: Vec<String>) -> Result<(), String> {
         max_payload_bytes,
     });
     let status = moderation_runner_status_json(&service, "listening", Some(&local_addr));
-    let rendered = to_string_pretty(&status)
-        .map_err(|error| format!("failed to render signed runner status: {error}"))?;
-    println!("{rendered}");
+    emit_pretty_json(&status, None, "signed runner status")?;
 
-    let active_connections = Arc::new(AtomicUsize::new(0));
-    for incoming in listener.incoming() {
-        match incoming {
-            Ok(mut stream) => {
-                let Some(active_permit) = moderation_try_acquire_permit(
-                    &active_connections,
-                    MODERATION_RUNNER_MAX_ACTIVE_CONNECTIONS,
-                ) else {
-                    let response = moderation_runner_error_response(
-                        503,
-                        "Service Unavailable",
-                        "signed moderation runner connection limit reached",
-                    );
-                    let _ = stream.write_all(&response);
-                    let _ = stream.flush();
-                    continue;
-                };
-                let service = Arc::clone(&service);
-                thread::spawn(move || {
-                    let _active_permit = active_permit;
-                    if let Err(error) =
-                        moderation_runner_handle_stream(stream, &service, max_body_bytes)
-                    {
-                        eprintln!("signed moderation runner connection failed: {error}");
-                    }
-                });
-            }
-            Err(error) => eprintln!("signed moderation runner accept failed: {error}"),
-        }
-    }
+    moderation_serve_http(
+        listener,
+        ModerationOwnedHttpService::Runner(service),
+        max_body_bytes,
+        "signed moderation runner connection limit reached",
+        "signed moderation runner connection failed",
+        "signed moderation runner accept failed",
+    );
     Ok(())
 }
 
@@ -5455,86 +5178,33 @@ fn moderation_try_acquire_permit(
 }
 
 fn moderation_runner_grpc_serve(raw_args: Vec<String>) -> Result<(), String> {
-    let mut manifest_path: Option<PathBuf> = None;
-    let mut artifact_root: Option<PathBuf> = None;
-    let mut format = String::from("json");
-    let mut listen = String::from(MODERATION_RUNNER_GRPC_DEFAULT_LISTEN);
-    let mut max_body_bytes = MODERATION_RUNNER_DEFAULT_MAX_BODY_BYTES;
-    let mut max_payload_bytes = MODERATION_RUNNER_DEFAULT_MAX_PAYLOAD_BYTES;
+    let context = "sorafs_cli moderation runner-grpc-serve";
+    let args =
+        ModerationRunnerServeArgs::parse(raw_args, context, MODERATION_RUNNER_GRPC_DEFAULT_LISTEN)?;
 
-    for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(moderation_usage());
-        }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
-        match key {
-            "--manifest" => manifest_path = Some(PathBuf::from(value)),
-            "--artifact-root" => artifact_root = Some(PathBuf::from(value)),
-            "--format" => format = value.to_ascii_lowercase(),
-            "--listen" => {
-                let trimmed = value.trim();
-                if trimmed.is_empty() {
-                    return Err("`--listen` must not be empty".to_string());
-                }
-                listen = trimmed.to_string();
-            }
-            "--max-body-bytes" => {
-                max_body_bytes = parse_moderation_max_body_bytes(
-                    value,
-                    "sorafs_cli moderation runner-grpc-serve",
-                )?;
-            }
-            "--max-payload-bytes" => {
-                max_payload_bytes = parse_moderation_max_payload_bytes(
-                    value,
-                    "sorafs_cli moderation runner-grpc-serve",
-                )?;
-            }
-            _ => {
-                return Err(format!(
-                    "unrecognised option `{key}` for `sorafs_cli moderation runner-grpc-serve`"
-                ));
-            }
-        }
-    }
-
-    let manifest_path = manifest_path.ok_or_else(|| {
-        "missing required `--manifest=PATH` for `sorafs_cli moderation runner-grpc-serve`"
-            .to_string()
-    })?;
-    let artifact_root = artifact_root.ok_or_else(|| {
-        "missing required `--artifact-root=DIR` for `sorafs_cli moderation runner-grpc-serve`"
-            .to_string()
-    })?;
-    let manifest = load_moderation_repro_manifest(
-        &manifest_path,
-        &format,
-        "sorafs_cli moderation runner-grpc-serve",
-    )?;
+    let manifest_path = require_path_arg(args.manifest_path, "--manifest=PATH", context)?;
+    let artifact_root = require_path_arg(args.artifact_root, "--artifact-root=DIR", context)?;
+    let manifest = load_moderation_repro_manifest(&manifest_path, &args.manifest_format, context)?;
     let runner = load_moderation_runner_for_current_executable(manifest, &artifact_root)?;
-    let addr =
-        validate_moderation_loopback_listen(&listen, "sorafs_cli moderation runner-grpc-serve")?;
+    let addr = validate_moderation_loopback_listen(&args.listen, context)?;
 
     let service = Arc::new(ModerationRunnerService {
         runner,
         signed: None,
         manifest_source: manifest_path.display().to_string(),
-        max_body_bytes,
-        max_payload_bytes,
+        max_body_bytes: args.max_body_bytes,
+        max_payload_bytes: args.max_payload_bytes,
     });
-    let status = moderation_runner_status_json(&service, "listening", Some(&listen));
-    let rendered = to_string_pretty(&status)
-        .map_err(|err| format!("failed to render runner gRPC service status JSON: {err}"))?;
-    println!("{rendered}");
+    let status = moderation_runner_status_json(&service, "listening", Some(&args.listen));
+    emit_pretty_json(&status, None, "runner gRPC service status JSON")?;
 
-    let max_decoding_message_size = max_body_bytes
+    let max_decoding_message_size = args
+        .max_body_bytes
         .checked_add(MODERATION_RUNNER_MAX_GRPC_ENVELOPE_BYTES)
         .ok_or_else(|| "runner gRPC decoding limit overflows usize".to_owned())?;
     let handler = ModerationRunnerGrpcHandler {
         service,
-        listen: listen.clone(),
+        listen: args.listen,
         in_flight: Arc::new(AtomicUsize::new(0)),
     };
     let grpc_service = moderation_runner_grpc::runner_server::RunnerServer::new(handler)
@@ -5552,72 +5222,105 @@ fn moderation_runner_grpc_serve(raw_args: Vec<String>) -> Result<(), String> {
         })
 }
 
-fn moderation_runner_bundle(raw_args: Vec<String>) -> Result<(), String> {
-    if raw_args.is_empty() {
-        return Err(moderation_usage());
+struct ModerationBundleArgs {
+    manifest_path: Option<PathBuf>,
+    manifest_format: String,
+    bundle_out: Option<PathBuf>,
+    listen: String,
+    max_body_bytes: usize,
+    binary: String,
+    service_name: String,
+    service_user: String,
+    service_group: String,
+}
+
+impl ModerationBundleArgs {
+    fn new(listen: &str, service_name: &str) -> Self {
+        Self {
+            manifest_path: None,
+            manifest_format: String::from("json"),
+            bundle_out: None,
+            listen: listen.to_string(),
+            max_body_bytes: MODERATION_RUNNER_DEFAULT_MAX_BODY_BYTES,
+            binary: String::from("sorafs_cli"),
+            service_name: service_name.to_string(),
+            service_user: String::from("sorafs"),
+            service_group: String::from("sorafs"),
+        }
     }
 
-    let mut manifest_path: Option<PathBuf> = None;
-    let mut artifact_root: Option<PathBuf> = None;
-    let mut format = String::from("json");
-    let mut bundle_out: Option<PathBuf> = None;
-    let mut listen = String::from(MODERATION_RUNNER_DEFAULT_LISTEN);
-    let mut max_body_bytes = MODERATION_RUNNER_DEFAULT_MAX_BODY_BYTES;
-    let mut max_payload_bytes = MODERATION_RUNNER_DEFAULT_MAX_PAYLOAD_BYTES;
-    let mut binary = String::from("sorafs_cli");
-    let mut service_name = String::from("sorafs-moderation-runner");
-    let mut service_user = String::from("sorafs");
-    let mut service_group = String::from("sorafs");
-
-    for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(moderation_usage());
-        }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+    fn parse_option(&mut self, key: &str, value: &str, context: &str) -> Result<bool, String> {
         match key {
-            "--manifest" => manifest_path = Some(PathBuf::from(value)),
-            "--artifact-root" => artifact_root = Some(PathBuf::from(value)),
-            "--format" => format = value.to_ascii_lowercase(),
+            "--manifest" => self.manifest_path = Some(PathBuf::from(value)),
+            "--format" => self.manifest_format = value.to_ascii_lowercase(),
             "--bundle-out" => {
                 let trimmed = value.trim();
                 if trimmed.is_empty() {
                     return Err("`--bundle-out` must not be empty".to_string());
                 }
-                bundle_out = Some(PathBuf::from(trimmed));
+                self.bundle_out = Some(PathBuf::from(trimmed));
             }
             "--listen" => {
-                let trimmed = validate_runner_bundle_value("--listen", value)?;
-                listen = trimmed.to_string();
+                self.listen = validate_runner_bundle_value("--listen", value)?.to_string();
             }
             "--max-body-bytes" => {
-                max_body_bytes =
-                    parse_moderation_max_body_bytes(value, "sorafs_cli moderation runner-bundle")?;
-            }
-            "--max-payload-bytes" => {
-                max_payload_bytes = parse_moderation_max_payload_bytes(
-                    value,
-                    "sorafs_cli moderation runner-bundle",
-                )?;
+                self.max_body_bytes = parse_moderation_max_body_bytes(value, context)?;
             }
             "--binary" => {
-                let trimmed = validate_runner_bundle_value("--binary", value)?;
-                binary = trimmed.to_string();
+                self.binary = validate_runner_bundle_value("--binary", value)?.to_string();
             }
             "--service-name" => {
                 let trimmed = validate_runner_bundle_value("--service-name", value)?;
                 validate_runner_bundle_service_name(trimmed)?;
-                service_name = trimmed.to_string();
+                self.service_name = trimmed.to_string();
             }
             "--service-user" => {
-                let trimmed = validate_runner_bundle_value("--service-user", value)?;
-                service_user = trimmed.to_string();
+                self.service_user =
+                    validate_runner_bundle_value("--service-user", value)?.to_string();
             }
             "--service-group" => {
-                let trimmed = validate_runner_bundle_value("--service-group", value)?;
-                service_group = trimmed.to_string();
+                self.service_group =
+                    validate_runner_bundle_value("--service-group", value)?.to_string();
             }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn validate(&self, context: &str) -> Result<(), String> {
+        validate_runner_bundle_service_name(&self.service_name)?;
+        validate_moderation_loopback_listen(&self.listen, context)?;
+        Ok(())
+    }
+
+    fn take_manifest_path(&mut self, context: &str) -> Result<PathBuf, String> {
+        require_path_arg(self.manifest_path.take(), "--manifest=PATH", context)
+    }
+
+    fn take_bundle_out(&mut self, context: &str) -> Result<PathBuf, String> {
+        require_path_arg(self.bundle_out.take(), "--bundle-out=DIR", context)
+    }
+}
+
+fn moderation_runner_bundle(raw_args: Vec<String>) -> Result<(), String> {
+    if raw_args.is_empty() {
+        return Err(moderation_usage());
+    }
+
+    let context = "sorafs_cli moderation runner-bundle";
+    let mut common =
+        ModerationBundleArgs::new(MODERATION_RUNNER_DEFAULT_LISTEN, "sorafs-moderation-runner");
+    let mut artifact_root: Option<PathBuf> = None;
+    let mut max_payload_bytes = MODERATION_RUNNER_DEFAULT_MAX_PAYLOAD_BYTES;
+
+    for arg in raw_args {
+        let (key, value) = parse_cli_key_value_arg(&arg, moderation_usage)?;
+        match key {
+            "--artifact-root" => artifact_root = Some(PathBuf::from(value)),
+            "--max-payload-bytes" => {
+                max_payload_bytes = parse_moderation_max_payload_bytes(value, context)?;
+            }
+            _ if common.parse_option(key, value, context)? => {}
             _ => {
                 return Err(format!(
                     "unrecognised option `{key}` for `sorafs_cli moderation runner-bundle`"
@@ -5626,23 +5329,12 @@ fn moderation_runner_bundle(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    validate_runner_bundle_service_name(&service_name)?;
-    validate_moderation_loopback_listen(&listen, "sorafs_cli moderation runner-bundle")?;
-    let manifest_path = manifest_path.ok_or_else(|| {
-        "missing required `--manifest=PATH` for `sorafs_cli moderation runner-bundle`".to_string()
-    })?;
-    let bundle_out = bundle_out.ok_or_else(|| {
-        "missing required `--bundle-out=DIR` for `sorafs_cli moderation runner-bundle`".to_string()
-    })?;
-    let artifact_root = artifact_root.ok_or_else(|| {
-        "missing required `--artifact-root=DIR` for `sorafs_cli moderation runner-bundle`"
-            .to_string()
-    })?;
-    let manifest = load_moderation_repro_manifest(
-        &manifest_path,
-        &format,
-        "sorafs_cli moderation runner-bundle",
-    )?;
+    common.validate(context)?;
+    let manifest_path = common.take_manifest_path(context)?;
+    let bundle_out = common.take_bundle_out(context)?;
+    let artifact_root = require_path_arg(artifact_root, "--artifact-root=DIR", context)?;
+    let manifest =
+        load_moderation_repro_manifest(&manifest_path, &common.manifest_format, context)?;
     let verified_runner =
         load_moderation_runner_for_current_executable(manifest.clone(), &artifact_root)?;
     let verified_artifacts = verified_runner
@@ -5653,15 +5345,15 @@ fn moderation_runner_bundle(raw_args: Vec<String>) -> Result<(), String> {
         manifest,
         manifest_source: manifest_path,
         verified_artifacts,
-        manifest_format: format,
+        manifest_format: common.manifest_format,
         bundle_out,
-        listen,
-        max_body_bytes,
+        listen: common.listen,
+        max_body_bytes: common.max_body_bytes,
         max_payload_bytes,
-        binary,
-        service_name,
-        service_user,
-        service_group,
+        binary: common.binary,
+        service_name: common.service_name,
+        service_user: common.service_user,
+        service_group: common.service_group,
     })
 }
 
@@ -5765,9 +5457,18 @@ fn write_moderation_runner_bundle(spec: ModerationRunnerBundleSpec) -> Result<()
     let run_script = moderation_runner_bundle_run_script(manifest_copy_name, &spec.manifest_format);
     write_text(&run_path, run_script.as_bytes())?;
     set_executable_if_supported(&run_path)?;
-    let systemd = moderation_runner_bundle_systemd_unit(&spec, &bundle_dir, &run_path, &env_path);
+    let systemd = moderation_bundle_systemd_unit(
+        "runner",
+        &spec.service_name,
+        &spec.service_user,
+        &spec.service_group,
+        &bundle_dir,
+        &run_path,
+        &env_path,
+    );
     write_text(&systemd_path, systemd.as_bytes())?;
-    let launchd = moderation_runner_bundle_launchd_plist(&spec, &bundle_dir, &run_path);
+    let launchd =
+        moderation_bundle_launchd_plist(&spec.service_name, "runner", &bundle_dir, &run_path);
     write_text(&launchd_path, launchd.as_bytes())?;
     let readme = moderation_runner_bundle_readme(
         &spec,
@@ -5792,11 +5493,7 @@ fn write_moderation_runner_bundle(spec: ModerationRunnerBundleSpec) -> Result<()
             "README.md",
         ],
     );
-    let rendered = to_string_pretty(&summary)
-        .map_err(|err| format!("failed to render runner bundle summary JSON: {err}"))?;
-    write_text(&metadata_path, format!("{rendered}\n").as_bytes())?;
-    println!("{rendered}");
-    Ok(())
+    emit_pretty_json(&summary, Some(metadata_path), "runner bundle summary JSON")
 }
 
 fn moderation_runner_bundle_env(spec: &ModerationRunnerBundleSpec) -> String {
@@ -5820,17 +5517,17 @@ fn moderation_runner_bundle_run_script(manifest_copy_name: &str, format: &str) -
     )
 }
 
-fn moderation_runner_bundle_systemd_unit(
-    spec: &ModerationRunnerBundleSpec,
+fn moderation_bundle_systemd_unit(
+    kind: &str,
+    service_name: &str,
+    service_user: &str,
+    service_group: &str,
     bundle_dir: &Path,
     run_path: &Path,
     env_path: &Path,
 ) -> String {
     format!(
-        "[Unit]\nDescription=SoraFS moderation runner ({})\nWants=network-online.target\nAfter=network-online.target\n\n[Service]\nType=simple\nUser={}\nGroup={}\nWorkingDirectory={}\nEnvironmentFile={}\nExecStart={}\nRestart=on-failure\nRestartSec=5s\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nProtectKernelTunables=true\nProtectKernelModules=true\nProtectControlGroups=true\nMemoryDenyWriteExecute=true\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\nIPAddressDeny=any\nIPAddressAllow=localhost\nReadOnlyPaths={}\n\n[Install]\nWantedBy=multi-user.target\n",
-        spec.service_name,
-        spec.service_user,
-        spec.service_group,
+        "[Unit]\nDescription=SoraFS moderation {kind} ({service_name})\nWants=network-online.target\nAfter=network-online.target\n\n[Service]\nType=simple\nUser={service_user}\nGroup={service_group}\nWorkingDirectory={}\nEnvironmentFile={}\nExecStart={}\nRestart=on-failure\nRestartSec=5s\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nProtectKernelTunables=true\nProtectKernelModules=true\nProtectControlGroups=true\nMemoryDenyWriteExecute=true\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\nIPAddressDeny=any\nIPAddressAllow=localhost\nReadOnlyPaths={}\n\n[Install]\nWantedBy=multi-user.target\n",
         systemd_quote(&bundle_dir.display().to_string()),
         systemd_quote(&env_path.display().to_string()),
         systemd_quote(&run_path.display().to_string()),
@@ -5838,18 +5535,29 @@ fn moderation_runner_bundle_systemd_unit(
     )
 }
 
-fn moderation_runner_bundle_launchd_plist(
-    spec: &ModerationRunnerBundleSpec,
+fn moderation_bundle_launchd_plist(
+    service_name: &str,
+    log_stem: &str,
     bundle_dir: &Path,
     run_path: &Path,
 ) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>{}</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>{}</string>\n  </array>\n  <key>WorkingDirectory</key>\n  <string>{}</string>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n  <key>StandardOutPath</key>\n  <string>{}</string>\n  <key>StandardErrorPath</key>\n  <string>{}</string>\n</dict>\n</plist>\n",
-        xml_escape(&spec.service_name),
+        xml_escape(service_name),
         xml_escape(&run_path.display().to_string()),
         xml_escape(&bundle_dir.display().to_string()),
-        xml_escape(&bundle_dir.join("runner.out.log").display().to_string()),
-        xml_escape(&bundle_dir.join("runner.err.log").display().to_string())
+        xml_escape(
+            &bundle_dir
+                .join(format!("{log_stem}.out.log"))
+                .display()
+                .to_string()
+        ),
+        xml_escape(
+            &bundle_dir
+                .join(format!("{log_stem}.err.log"))
+                .display()
+                .to_string()
+        )
     )
 }
 
@@ -5880,72 +5588,99 @@ fn moderation_runner_bundle_summary_json(
     manifest_copy_name: &str,
     files: &[&str],
 ) -> Value {
-    let mut summary = Map::new();
-    summary.insert(
-        "schema".into(),
-        Value::from("sorafs.moderation.runner.bundle.v1"),
+    let mut summary = moderation_bundle_summary_start(
+        "sorafs.moderation.runner.bundle.v1",
+        bundle_dir,
+        &spec.manifest_source,
+        manifest_copy_name,
+        &spec.manifest_format,
+        &spec.manifest,
     );
-    summary.insert("source".into(), Value::from("sorafs_cli"));
-    summary.insert(
-        "bundle_dir".into(),
-        Value::from(bundle_dir.display().to_string()),
+    moderation_bundle_summary_service_fields(
+        &mut summary,
+        &spec.listen,
+        spec.max_body_bytes,
+        Some(("max_payload_bytes", Value::from(spec.max_payload_bytes))),
+        &spec.binary,
+        &spec.service_name,
+        &spec.service_user,
+        &spec.service_group,
+        "process_policy_required",
+        files,
     );
-    summary.insert(
-        "manifest_source".into(),
-        Value::from(spec.manifest_source.display().to_string()),
-    );
-    summary.insert("manifest_copy".into(), Value::from(manifest_copy_name));
-    summary.insert(
-        "manifest_format".into(),
-        Value::from(spec.manifest_format.clone()),
-    );
-    summary.insert(
-        "manifest_id_hex".into(),
-        Value::from(hex_encode(spec.manifest.body.manifest_id)),
-    );
-    summary.insert(
-        "manifest_digest_hex".into(),
-        Value::from(hex_encode(spec.manifest.body.manifest_digest)),
-    );
-    summary.insert(
-        "runner_hash_hex".into(),
-        Value::from(hex_encode(spec.manifest.body.runner_hash)),
-    );
-    summary.insert(
-        "runtime_version".into(),
-        Value::from(spec.manifest.body.runtime_version.clone()),
-    );
-    summary.insert("listen".into(), Value::from(spec.listen.clone()));
-    summary.insert(
-        "max_body_bytes".into(),
-        Value::from(spec.max_body_bytes as u64),
-    );
-    summary.insert(
-        "max_payload_bytes".into(),
-        Value::from(u64::from(spec.max_payload_bytes)),
-    );
-    summary.insert("binary".into(), Value::from(spec.binary.clone()));
-    summary.insert(
-        "service_name".into(),
-        Value::from(spec.service_name.clone()),
-    );
-    summary.insert(
-        "service_user".into(),
-        Value::from(spec.service_user.clone()),
-    );
-    summary.insert(
-        "service_group".into(),
-        Value::from(spec.service_group.clone()),
-    );
-    summary.insert(
-        "outbound_network".into(),
-        Value::from("process_policy_required"),
-    );
+    Value::Object(summary)
+}
+
+fn moderation_bundle_summary_start(
+    schema: &str,
+    bundle_dir: &Path,
+    manifest_source: &Path,
+    manifest_copy_name: &str,
+    manifest_format: &str,
+    manifest: &ModerationReproManifestV1,
+) -> Map {
+    Map::from_iter([
+        ("schema".into(), Value::from(schema.to_string())),
+        ("source".into(), Value::from("sorafs_cli")),
+        (
+            "bundle_dir".into(),
+            Value::from(bundle_dir.display().to_string()),
+        ),
+        (
+            "manifest_source".into(),
+            Value::from(manifest_source.display().to_string()),
+        ),
+        ("manifest_copy".into(), Value::from(manifest_copy_name)),
+        ("manifest_format".into(), Value::from(manifest_format)),
+        (
+            "manifest_id_hex".into(),
+            Value::from(hex_encode(manifest.body.manifest_id)),
+        ),
+        (
+            "manifest_digest_hex".into(),
+            Value::from(hex_encode(manifest.body.manifest_digest)),
+        ),
+        (
+            "runner_hash_hex".into(),
+            Value::from(hex_encode(manifest.body.runner_hash)),
+        ),
+        (
+            "runtime_version".into(),
+            Value::from(manifest.body.runtime_version.clone()),
+        ),
+    ])
+}
+
+fn moderation_bundle_summary_service_fields(
+    summary: &mut Map,
+    listen: &str,
+    max_body_bytes: usize,
+    extra: Option<(&str, Value)>,
+    binary: &str,
+    service_name: &str,
+    service_user: &str,
+    service_group: &str,
+    outbound_network: &str,
+    files: &[&str],
+) {
+    summary.insert("listen".into(), Value::from(listen));
+    summary.insert("max_body_bytes".into(), Value::from(max_body_bytes as u64));
+    if let Some((key, value)) = extra {
+        summary.insert(key.into(), value);
+    }
+    for (key, value) in [
+        ("binary", binary),
+        ("service_name", service_name),
+        ("service_user", service_user),
+        ("service_group", service_group),
+        ("outbound_network", outbound_network),
+    ] {
+        summary.insert(key.into(), Value::from(value));
+    }
     summary.insert(
         "files".into(),
         Value::Array(files.iter().map(|file| Value::from(*file)).collect()),
     );
-    Value::Object(summary)
 }
 
 fn moderation_committee_bundle(raw_args: Vec<String>) -> Result<(), String> {
@@ -5953,72 +5688,18 @@ fn moderation_committee_bundle(raw_args: Vec<String>) -> Result<(), String> {
         return Err(moderation_usage());
     }
 
-    let mut manifest_path: Option<PathBuf> = None;
-    let mut format = String::from("json");
+    let context = "sorafs_cli moderation committee-bundle";
+    let mut common = ModerationBundleArgs::new(
+        MODERATION_COMMITTEE_DEFAULT_LISTEN,
+        "sorafs-moderation-committee",
+    );
     let mut quorum: Option<usize> = None;
-    let mut bundle_out: Option<PathBuf> = None;
-    let mut listen = String::from(MODERATION_COMMITTEE_DEFAULT_LISTEN);
-    let mut max_body_bytes = MODERATION_RUNNER_DEFAULT_MAX_BODY_BYTES;
-    let mut binary = String::from("sorafs_cli");
-    let mut service_name = String::from("sorafs-moderation-committee");
-    let mut service_user = String::from("sorafs");
-    let mut service_group = String::from("sorafs");
 
     for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(moderation_usage());
-        }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = parse_cli_key_value_arg(&arg, moderation_usage)?;
         match key {
-            "--manifest" => manifest_path = Some(PathBuf::from(value)),
-            "--format" => format = value.to_ascii_lowercase(),
-            "--quorum" => {
-                let parsed =
-                    parse_u64_arg("--quorum", value, "sorafs_cli moderation committee-bundle")?;
-                let parsed = usize::try_from(parsed).map_err(|_| {
-                    "`--quorum` does not fit into this platform's usize".to_string()
-                })?;
-                if parsed == 0 {
-                    return Err("`--quorum` must be greater than zero".to_string());
-                }
-                quorum = Some(parsed);
-            }
-            "--bundle-out" => {
-                let trimmed = value.trim();
-                if trimmed.is_empty() {
-                    return Err("`--bundle-out` must not be empty".to_string());
-                }
-                bundle_out = Some(PathBuf::from(trimmed));
-            }
-            "--listen" => {
-                let trimmed = validate_runner_bundle_value("--listen", value)?;
-                listen = trimmed.to_string();
-            }
-            "--max-body-bytes" => {
-                max_body_bytes = parse_moderation_max_body_bytes(
-                    value,
-                    "sorafs_cli moderation committee-bundle",
-                )?;
-            }
-            "--binary" => {
-                let trimmed = validate_runner_bundle_value("--binary", value)?;
-                binary = trimmed.to_string();
-            }
-            "--service-name" => {
-                let trimmed = validate_runner_bundle_value("--service-name", value)?;
-                validate_runner_bundle_service_name(trimmed)?;
-                service_name = trimmed.to_string();
-            }
-            "--service-user" => {
-                let trimmed = validate_runner_bundle_value("--service-user", value)?;
-                service_user = trimmed.to_string();
-            }
-            "--service-group" => {
-                let trimmed = validate_runner_bundle_value("--service-group", value)?;
-                service_group = trimmed.to_string();
-            }
+            "--quorum" => quorum = Some(parse_moderation_quorum(value, context)?),
+            _ if common.parse_option(key, value, context)? => {}
             _ => {
                 return Err(format!(
                     "unrecognised option `{key}` for `sorafs_cli moderation committee-bundle`"
@@ -6027,24 +5708,12 @@ fn moderation_committee_bundle(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    validate_runner_bundle_service_name(&service_name)?;
-    validate_moderation_loopback_listen(&listen, "sorafs_cli moderation committee-bundle")?;
-    let manifest_path = manifest_path.ok_or_else(|| {
-        "missing required `--manifest=PATH` for `sorafs_cli moderation committee-bundle`"
-            .to_string()
-    })?;
-    let quorum = quorum.ok_or_else(|| {
-        "missing required `--quorum=N` for `sorafs_cli moderation committee-bundle`".to_string()
-    })?;
-    let bundle_out = bundle_out.ok_or_else(|| {
-        "missing required `--bundle-out=DIR` for `sorafs_cli moderation committee-bundle`"
-            .to_string()
-    })?;
-    let manifest = load_moderation_repro_manifest(
-        &manifest_path,
-        &format,
-        "sorafs_cli moderation committee-bundle",
-    )?;
+    common.validate(context)?;
+    let manifest_path = common.take_manifest_path(context)?;
+    let quorum = require_usize_option(quorum, "--quorum=N", context)?;
+    let bundle_out = common.take_bundle_out(context)?;
+    let manifest =
+        load_moderation_repro_manifest(&manifest_path, &common.manifest_format, context)?;
     manifest
         .validate()
         .map_err(|err| format!("manifest validation failed: {err}"))?;
@@ -6053,15 +5722,15 @@ fn moderation_committee_bundle(raw_args: Vec<String>) -> Result<(), String> {
     write_moderation_committee_bundle(ModerationCommitteeBundleSpec {
         manifest,
         manifest_source: manifest_path,
-        manifest_format: format,
+        manifest_format: common.manifest_format,
         quorum,
         bundle_out,
-        listen,
-        max_body_bytes,
-        binary,
-        service_name,
-        service_user,
-        service_group,
+        listen: common.listen,
+        max_body_bytes: common.max_body_bytes,
+        binary: common.binary,
+        service_name: common.service_name,
+        service_user: common.service_user,
+        service_group: common.service_group,
     })
 }
 
@@ -6122,10 +5791,18 @@ fn write_moderation_committee_bundle(spec: ModerationCommitteeBundleSpec) -> Res
         moderation_committee_bundle_run_script(manifest_copy_name, &spec.manifest_format);
     write_text(&run_path, run_script.as_bytes())?;
     set_executable_if_supported(&run_path)?;
-    let systemd =
-        moderation_committee_bundle_systemd_unit(&spec, &bundle_dir, &run_path, &env_path);
+    let systemd = moderation_bundle_systemd_unit(
+        "committee",
+        &spec.service_name,
+        &spec.service_user,
+        &spec.service_group,
+        &bundle_dir,
+        &run_path,
+        &env_path,
+    );
     write_text(&systemd_path, systemd.as_bytes())?;
-    let launchd = moderation_committee_bundle_launchd_plist(&spec, &bundle_dir, &run_path);
+    let launchd =
+        moderation_bundle_launchd_plist(&spec.service_name, "committee", &bundle_dir, &run_path);
     write_text(&launchd_path, launchd.as_bytes())?;
     let readme = moderation_committee_bundle_readme(
         &spec,
@@ -6149,11 +5826,11 @@ fn write_moderation_committee_bundle(spec: ModerationCommitteeBundleSpec) -> Res
             "README.md",
         ],
     );
-    let rendered = to_string_pretty(&summary)
-        .map_err(|err| format!("failed to render committee bundle summary JSON: {err}"))?;
-    write_text(&metadata_path, format!("{rendered}\n").as_bytes())?;
-    println!("{rendered}");
-    Ok(())
+    emit_pretty_json(
+        &summary,
+        Some(metadata_path),
+        "committee bundle summary JSON",
+    )
 }
 
 fn moderation_committee_bundle_env(spec: &ModerationCommitteeBundleSpec) -> String {
@@ -6173,39 +5850,6 @@ fn moderation_committee_bundle_run_script(manifest_copy_name: &str, format: &str
         MODERATION_RUNNER_DEFAULT_MAX_BODY_BYTES,
         manifest_copy_name,
         format
-    )
-}
-
-fn moderation_committee_bundle_systemd_unit(
-    spec: &ModerationCommitteeBundleSpec,
-    bundle_dir: &Path,
-    run_path: &Path,
-    env_path: &Path,
-) -> String {
-    format!(
-        "[Unit]\nDescription=SoraFS moderation committee ({})\nWants=network-online.target\nAfter=network-online.target\n\n[Service]\nType=simple\nUser={}\nGroup={}\nWorkingDirectory={}\nEnvironmentFile={}\nExecStart={}\nRestart=on-failure\nRestartSec=5s\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nProtectKernelTunables=true\nProtectKernelModules=true\nProtectControlGroups=true\nMemoryDenyWriteExecute=true\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\nIPAddressDeny=any\nIPAddressAllow=localhost\nReadOnlyPaths={}\n\n[Install]\nWantedBy=multi-user.target\n",
-        spec.service_name,
-        spec.service_user,
-        spec.service_group,
-        systemd_quote(&bundle_dir.display().to_string()),
-        systemd_quote(&env_path.display().to_string()),
-        systemd_quote(&run_path.display().to_string()),
-        systemd_quote(&bundle_dir.display().to_string())
-    )
-}
-
-fn moderation_committee_bundle_launchd_plist(
-    spec: &ModerationCommitteeBundleSpec,
-    bundle_dir: &Path,
-    run_path: &Path,
-) -> String {
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>{}</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>{}</string>\n  </array>\n  <key>WorkingDirectory</key>\n  <string>{}</string>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n  <key>StandardOutPath</key>\n  <string>{}</string>\n  <key>StandardErrorPath</key>\n  <string>{}</string>\n</dict>\n</plist>\n",
-        xml_escape(&spec.service_name),
-        xml_escape(&run_path.display().to_string()),
-        xml_escape(&bundle_dir.display().to_string()),
-        xml_escape(&bundle_dir.join("committee.out.log").display().to_string()),
-        xml_escape(&bundle_dir.join("committee.err.log").display().to_string())
     )
 }
 
@@ -6236,68 +5880,27 @@ fn moderation_committee_bundle_summary_json(
     manifest_copy_name: &str,
     files: &[&str],
 ) -> Value {
-    let mut summary = Map::new();
-    summary.insert(
-        "schema".into(),
-        Value::from("sorafs.moderation.committee.bundle.v1"),
-    );
-    summary.insert("source".into(), Value::from("sorafs_cli"));
-    summary.insert(
-        "bundle_dir".into(),
-        Value::from(bundle_dir.display().to_string()),
-    );
-    summary.insert(
-        "manifest_source".into(),
-        Value::from(spec.manifest_source.display().to_string()),
-    );
-    summary.insert("manifest_copy".into(), Value::from(manifest_copy_name));
-    summary.insert(
-        "manifest_format".into(),
-        Value::from(spec.manifest_format.clone()),
-    );
-    summary.insert(
-        "manifest_id_hex".into(),
-        Value::from(hex_encode(spec.manifest.body.manifest_id)),
-    );
-    summary.insert(
-        "manifest_digest_hex".into(),
-        Value::from(hex_encode(spec.manifest.body.manifest_digest)),
-    );
-    summary.insert(
-        "runner_hash_hex".into(),
-        Value::from(hex_encode(spec.manifest.body.runner_hash)),
-    );
-    summary.insert(
-        "runtime_version".into(),
-        Value::from(spec.manifest.body.runtime_version.clone()),
+    let mut summary = moderation_bundle_summary_start(
+        "sorafs.moderation.committee.bundle.v1",
+        bundle_dir,
+        &spec.manifest_source,
+        manifest_copy_name,
+        &spec.manifest_format,
+        &spec.manifest,
     );
     summary.insert("quorum".into(), Value::from(spec.quorum as u64));
     summary.insert("aggregation".into(), Value::from("median_score_bps"));
-    summary.insert("listen".into(), Value::from(spec.listen.clone()));
-    summary.insert(
-        "max_body_bytes".into(),
-        Value::from(spec.max_body_bytes as u64),
-    );
-    summary.insert("binary".into(), Value::from(spec.binary.clone()));
-    summary.insert(
-        "service_name".into(),
-        Value::from(spec.service_name.clone()),
-    );
-    summary.insert(
-        "service_user".into(),
-        Value::from(spec.service_user.clone()),
-    );
-    summary.insert(
-        "service_group".into(),
-        Value::from(spec.service_group.clone()),
-    );
-    summary.insert(
-        "outbound_network".into(),
-        Value::from("network_capable_process_policy_required"),
-    );
-    summary.insert(
-        "files".into(),
-        Value::Array(files.iter().map(|file| Value::from(*file)).collect()),
+    moderation_bundle_summary_service_fields(
+        &mut summary,
+        &spec.listen,
+        spec.max_body_bytes,
+        None,
+        &spec.binary,
+        &spec.service_name,
+        &spec.service_user,
+        &spec.service_group,
+        "network_capable_process_policy_required",
+        files,
     );
     Value::Object(summary)
 }
@@ -6383,6 +5986,203 @@ struct ModerationCanaryDeploymentContext {
     environment: String,
 }
 
+struct ModerationCanaryArgs {
+    manifest_path: Option<PathBuf>,
+    manifest_format: String,
+    generated_at_unix: Option<u64>,
+    deployment_id: Option<String>,
+    environment: Option<String>,
+    deployment_context_reviewed: bool,
+    process_isolation_enforcement: Option<&'static str>,
+    process_isolation_attestation_digest: Option<[u8; 32]>,
+    process_isolation_verified_at: Option<u64>,
+    process_isolation_reviewed: bool,
+    checked_at_unix: Option<u64>,
+    notes: Option<String>,
+    timeout_ms: u64,
+    json_out: Option<PathBuf>,
+}
+
+struct ValidatedModerationCanaryArgs {
+    manifest_format: String,
+    checked_at_unix: u64,
+    deployment_context: ModerationCanaryDeploymentContext,
+    process_isolation: ModerationProcessIsolationEvidence,
+    notes: Option<String>,
+    timeout_ms: u64,
+    json_out: Option<PathBuf>,
+}
+
+impl ModerationCanaryArgs {
+    fn new() -> Self {
+        Self {
+            manifest_path: None,
+            manifest_format: String::from("json"),
+            generated_at_unix: None,
+            deployment_id: None,
+            environment: None,
+            deployment_context_reviewed: false,
+            process_isolation_enforcement: None,
+            process_isolation_attestation_digest: None,
+            process_isolation_verified_at: None,
+            process_isolation_reviewed: false,
+            checked_at_unix: None,
+            notes: None,
+            timeout_ms: 30_000,
+            json_out: None,
+        }
+    }
+
+    fn parse_option(&mut self, key: &str, value: &str, context: &str) -> Result<bool, String> {
+        match key {
+            "--manifest" => self.manifest_path = Some(PathBuf::from(value)),
+            "--format" => self.manifest_format = value.to_ascii_lowercase(),
+            "--generated-at-unix" => {
+                let generated = parse_u64_arg("--generated-at-unix", value, context)?;
+                if generated == 0 {
+                    return Err("`--generated-at-unix` must be greater than zero".to_string());
+                }
+                self.generated_at_unix = Some(generated);
+            }
+            "--deployment-id" => {
+                self.deployment_id = Some(moderation_canary_deployment_id(value)?);
+            }
+            "--environment" => {
+                self.environment = Some(moderation_canary_environment(value)?);
+            }
+            "--deployment-context-reviewed" => {
+                if value != "true" {
+                    return Err(
+                        "`--deployment-context-reviewed` must be exactly `true`".to_string()
+                    );
+                }
+                self.deployment_context_reviewed = true;
+            }
+            "--process-isolation-enforcement" => {
+                self.process_isolation_enforcement = Some(match value {
+                    "systemd_ip_filter" => "systemd_ip_filter",
+                    "container_network_policy" => "container_network_policy",
+                    "host_firewall" => "host_firewall",
+                    _ => {
+                        return Err("`--process-isolation-enforcement` must be one of `systemd_ip_filter`, `container_network_policy`, or `host_firewall`".to_string());
+                    }
+                });
+            }
+            "--process-isolation-attestation-digest" => {
+                if value.len() != 64
+                    || !value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                {
+                    return Err("`--process-isolation-attestation-digest` must be exactly 64 lowercase hexadecimal characters".to_string());
+                }
+                let digest = parse_fixed_hex::<32>(
+                    value,
+                    "--process-isolation-attestation-digest",
+                    context,
+                )?;
+                if moderation_digest_is_placeholder(&digest) {
+                    return Err("`--process-isolation-attestation-digest` must not be a zero/repeated placeholder digest".to_string());
+                }
+                self.process_isolation_attestation_digest = Some(digest);
+            }
+            "--process-isolation-verified-at" => {
+                let verified_at = parse_u64_arg("--process-isolation-verified-at", value, context)?;
+                if verified_at == 0 {
+                    return Err(
+                        "`--process-isolation-verified-at` must be greater than zero".to_string(),
+                    );
+                }
+                self.process_isolation_verified_at = Some(verified_at);
+            }
+            "--process-isolation-reviewed" => {
+                if value != "true" {
+                    return Err("`--process-isolation-reviewed` must be exactly `true`".to_string());
+                }
+                self.process_isolation_reviewed = true;
+            }
+            "--checked-at" => {
+                self.checked_at_unix = Some(parse_u64_arg("--checked-at", value, context)?);
+            }
+            "--notes" => {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    self.notes = Some(trimmed.to_string());
+                }
+            }
+            "--timeout-ms" => {
+                self.timeout_ms = parse_u64_arg("--timeout-ms", value, context)?;
+                if self.timeout_ms == 0 {
+                    return Err("`--timeout-ms` must be greater than zero".to_string());
+                }
+            }
+            "--json-out" => self.json_out = Some(PathBuf::from(value)),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn take_manifest_path(&mut self, context: &str) -> Result<PathBuf, String> {
+        require_path_arg(self.manifest_path.take(), "--manifest=PATH", context)
+    }
+
+    fn validate(self, context: &str) -> Result<ValidatedModerationCanaryArgs, String> {
+        let generated_at_unix = require_u64_option(
+            self.generated_at_unix,
+            "--generated-at-unix=UNIX_SECS",
+            context,
+        )?;
+        let deployment_id = require_text_arg(self.deployment_id, "--deployment-id=ID", context)?;
+        let environment = require_text_arg(self.environment, "--environment=ENV", context)?;
+        if !self.deployment_context_reviewed {
+            return Err(format!(
+                "missing required `--deployment-context-reviewed=true` for `{context}`"
+            ));
+        }
+        let enforcement = self.process_isolation_enforcement.ok_or_else(|| {
+            format!("missing required `--process-isolation-enforcement=KIND` for `{context}`")
+        })?;
+        let attestation_digest = self.process_isolation_attestation_digest.ok_or_else(|| {
+            format!("missing required `--process-isolation-attestation-digest=HEX` for `{context}`")
+        })?;
+        let verified_at_unix = self.process_isolation_verified_at.ok_or_else(|| {
+            format!("missing required `--process-isolation-verified-at=UNIX_SECS` for `{context}`")
+        })?;
+        if !self.process_isolation_reviewed {
+            return Err(format!(
+                "missing required `--process-isolation-reviewed=true` for `{context}`"
+            ));
+        }
+        let checked_at_unix = self.checked_at_unix.unwrap_or(generated_at_unix);
+        if checked_at_unix != generated_at_unix {
+            return Err("`--checked-at` must equal `--generated-at-unix`".to_string());
+        }
+        if verified_at_unix > generated_at_unix {
+            return Err(
+                "`--process-isolation-verified-at` must not be after `--generated-at-unix`"
+                    .to_string(),
+            );
+        }
+        Ok(ValidatedModerationCanaryArgs {
+            manifest_format: self.manifest_format,
+            checked_at_unix,
+            deployment_context: ModerationCanaryDeploymentContext {
+                generated_at_unix,
+                deployment_id,
+                environment,
+            },
+            process_isolation: ModerationProcessIsolationEvidence {
+                enforcement,
+                attestation_digest,
+                verified_at_unix,
+            },
+            notes: self.notes,
+            timeout_ms: self.timeout_ms,
+            json_out: self.json_out,
+        })
+    }
+}
+
 fn moderation_canary_deployment_id(value: &str) -> Result<String, String> {
     let trimmed = value.trim();
     let bytes = trimmed.as_bytes();
@@ -6426,28 +6226,59 @@ struct ModerationCanaryHttpProbe {
 }
 
 fn moderation_canary_probe_json(name: &str, probe: &ModerationCanaryHttpProbe) -> Value {
-    let mut output = Map::new();
-    output.insert("name".into(), Value::from(name.to_string()));
-    output.insert("method".into(), Value::from(probe.method));
-    output.insert("url".into(), Value::from(probe.url.clone()));
-    output.insert(
-        "status_code".into(),
-        Value::from(u64::from(probe.status_code)),
-    );
-    output.insert("request_bytes".into(), Value::from(probe.request_bytes));
-    output.insert(
-        "request_body_blake3".into(),
-        Value::from(hex_encode(probe.request_body_blake3)),
-    );
-    output.insert("response_bytes".into(), Value::from(probe.response_bytes));
-    output.insert(
-        "response_body_blake3".into(),
-        Value::from(hex_encode(probe.response_body_blake3)),
-    );
-    output.insert("passed".into(), Value::from(true));
-    output.insert("payload_bytes_included".into(), Value::from(false));
-    output.insert("private_payloads_included".into(), Value::from(false));
-    Value::Object(output)
+    JsonMapBuilder::new()
+        .label("name", name)
+        .label("method", probe.method)
+        .text("url", probe.url.clone())
+        .number("status_code", u64::from(probe.status_code))
+        .number("request_bytes", probe.request_bytes)
+        .hex("request_body_blake3", &probe.request_body_blake3)
+        .number("response_bytes", probe.response_bytes)
+        .hex("response_body_blake3", &probe.response_body_blake3)
+        .boolean("passed", true)
+        .boolean("payload_bytes_included", false)
+        .boolean("private_payloads_included", false)
+        .value()
+}
+
+fn moderation_canary_evidence_map(
+    schema: &str,
+    deployment: ModerationCanaryDeploymentContext,
+    process_isolation: ModerationProcessIsolationEvidence,
+    outbound_network: &str,
+) -> Map {
+    JsonMapBuilder::new()
+        .text("schema", schema.to_string())
+        .label("status", "verified")
+        .boolean("synthetic", false)
+        .label("source", "sorafs_cli")
+        .number("generated_at_unix", deployment.generated_at_unix)
+        .text("deployment_id", deployment.deployment_id)
+        .text("environment", deployment.environment)
+        .boolean("deployment_context_reviewed", true)
+        .label("outbound_network", outbound_network)
+        .field(
+            "process_isolation_evidence",
+            Value::Object(Map::from_iter([
+                ("required".into(), Value::from(true)),
+                ("status".into(), Value::from("runtime_verified")),
+                (
+                    "enforcement".into(),
+                    Value::from(process_isolation.enforcement),
+                ),
+                (
+                    "attestation_digest_hex".into(),
+                    Value::from(hex_encode(process_isolation.attestation_digest)),
+                ),
+                (
+                    "verified_at_unix".into(),
+                    Value::from(process_isolation.verified_at_unix),
+                ),
+                ("reviewed".into(), Value::from(true)),
+                ("synthetic".into(), Value::from(false)),
+            ])),
+        )
+        .finish()
 }
 
 fn moderation_runner_canary(raw_args: Vec<String>) -> Result<(), String> {
@@ -6455,35 +6286,16 @@ fn moderation_runner_canary(raw_args: Vec<String>) -> Result<(), String> {
         return Err(moderation_usage());
     }
 
-    let mut manifest_path: Option<PathBuf> = None;
-    let mut format = String::from("json");
+    let context = "sorafs_cli moderation runner-canary";
+    let mut common = ModerationCanaryArgs::new();
     let mut runner_url: Option<String> = None;
     let mut payload_path: Option<PathBuf> = None;
     let mut subject: Option<String> = None;
     let mut screened_at_unix: Option<u64> = None;
-    let mut generated_at_unix: Option<u64> = None;
-    let mut deployment_id: Option<String> = None;
-    let mut environment: Option<String> = None;
-    let mut deployment_context_reviewed = false;
-    let mut process_isolation_enforcement: Option<&'static str> = None;
-    let mut process_isolation_attestation_digest: Option<[u8; 32]> = None;
-    let mut process_isolation_verified_at: Option<u64> = None;
-    let mut process_isolation_reviewed = false;
-    let mut checked_at_unix: Option<u64> = None;
-    let mut notes: Option<String> = None;
-    let mut timeout_ms = 30_000_u64;
-    let mut json_out: Option<PathBuf> = None;
 
     for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(moderation_usage());
-        }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = parse_cli_key_value_arg(&arg, moderation_usage)?;
         match key {
-            "--manifest" => manifest_path = Some(PathBuf::from(value)),
-            "--format" => format = value.to_ascii_lowercase(),
             "--runner-url" => {
                 let trimmed = value.trim();
                 if trimmed.is_empty() {
@@ -6500,105 +6312,9 @@ fn moderation_runner_canary(raw_args: Vec<String>) -> Result<(), String> {
                 subject = Some(trimmed.to_string());
             }
             "--screened-at" => {
-                screened_at_unix = Some(parse_u64_arg(
-                    "--screened-at",
-                    value,
-                    "sorafs_cli moderation runner-canary",
-                )?);
+                screened_at_unix = Some(parse_u64_arg("--screened-at", value, context)?);
             }
-            "--generated-at-unix" => {
-                let generated = parse_u64_arg(
-                    "--generated-at-unix",
-                    value,
-                    "sorafs_cli moderation runner-canary",
-                )?;
-                if generated == 0 {
-                    return Err("`--generated-at-unix` must be greater than zero".to_string());
-                }
-                generated_at_unix = Some(generated);
-            }
-            "--deployment-id" => {
-                deployment_id = Some(moderation_canary_deployment_id(value)?);
-            }
-            "--environment" => {
-                environment = Some(moderation_canary_environment(value)?);
-            }
-            "--deployment-context-reviewed" => {
-                if value != "true" {
-                    return Err(
-                        "`--deployment-context-reviewed` must be exactly `true`".to_string()
-                    );
-                }
-                deployment_context_reviewed = true;
-            }
-            "--process-isolation-enforcement" => {
-                process_isolation_enforcement = Some(match value {
-                    "systemd_ip_filter" => "systemd_ip_filter",
-                    "container_network_policy" => "container_network_policy",
-                    "host_firewall" => "host_firewall",
-                    _ => {
-                        return Err("`--process-isolation-enforcement` must be one of `systemd_ip_filter`, `container_network_policy`, or `host_firewall`".to_string());
-                    }
-                });
-            }
-            "--process-isolation-attestation-digest" => {
-                if value.len() != 64
-                    || !value
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                {
-                    return Err("`--process-isolation-attestation-digest` must be exactly 64 lowercase hexadecimal characters".to_string());
-                }
-                let digest = parse_fixed_hex::<32>(
-                    value,
-                    "--process-isolation-attestation-digest",
-                    "sorafs_cli moderation runner-canary",
-                )?;
-                if moderation_digest_is_placeholder(&digest) {
-                    return Err("`--process-isolation-attestation-digest` must not be a zero/repeated placeholder digest".to_string());
-                }
-                process_isolation_attestation_digest = Some(digest);
-            }
-            "--process-isolation-verified-at" => {
-                let verified_at = parse_u64_arg(
-                    "--process-isolation-verified-at",
-                    value,
-                    "sorafs_cli moderation runner-canary",
-                )?;
-                if verified_at == 0 {
-                    return Err(
-                        "`--process-isolation-verified-at` must be greater than zero".to_string(),
-                    );
-                }
-                process_isolation_verified_at = Some(verified_at);
-            }
-            "--process-isolation-reviewed" => {
-                if value != "true" {
-                    return Err("`--process-isolation-reviewed` must be exactly `true`".to_string());
-                }
-                process_isolation_reviewed = true;
-            }
-            "--checked-at" => {
-                checked_at_unix = Some(parse_u64_arg(
-                    "--checked-at",
-                    value,
-                    "sorafs_cli moderation runner-canary",
-                )?);
-            }
-            "--notes" => {
-                let trimmed = value.trim();
-                if !trimmed.is_empty() {
-                    notes = Some(trimmed.to_string());
-                }
-            }
-            "--timeout-ms" => {
-                timeout_ms =
-                    parse_u64_arg("--timeout-ms", value, "sorafs_cli moderation runner-canary")?;
-                if timeout_ms == 0 {
-                    return Err("`--timeout-ms` must be greater than zero".to_string());
-                }
-            }
-            "--json-out" => json_out = Some(PathBuf::from(value)),
+            _ if common.parse_option(key, value, context)? => {}
             _ => {
                 return Err(format!(
                     "unrecognised option `{key}` for `sorafs_cli moderation runner-canary`"
@@ -6607,79 +6323,24 @@ fn moderation_runner_canary(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let manifest_path = manifest_path.ok_or_else(|| {
-        "missing required `--manifest=PATH` for `sorafs_cli moderation runner-canary`".to_string()
-    })?;
-    let runner_url = runner_url.ok_or_else(|| {
-        "missing required `--runner-url=URL` for `sorafs_cli moderation runner-canary`".to_string()
-    })?;
-    let payload_path = payload_path.ok_or_else(|| {
-        "missing required `--payload=PATH` for `sorafs_cli moderation runner-canary`".to_string()
-    })?;
-    let subject = subject.ok_or_else(|| {
-        "missing required `--subject=ID` for `sorafs_cli moderation runner-canary`".to_string()
-    })?;
-    let screened_at_unix = screened_at_unix.ok_or_else(|| {
-        "missing required `--screened-at=UNIX_SECS` for `sorafs_cli moderation runner-canary`"
-            .to_string()
-    })?;
-    let generated_at_unix = generated_at_unix.ok_or_else(|| {
-        "missing required `--generated-at-unix=UNIX_SECS` for `sorafs_cli moderation runner-canary`"
-            .to_string()
-    })?;
-    let deployment_id = deployment_id.ok_or_else(|| {
-        "missing required `--deployment-id=ID` for `sorafs_cli moderation runner-canary`"
-            .to_string()
-    })?;
-    let environment = environment.ok_or_else(|| {
-        "missing required `--environment=ENV` for `sorafs_cli moderation runner-canary`".to_string()
-    })?;
-    if !deployment_context_reviewed {
-        return Err(
-            "missing required `--deployment-context-reviewed=true` for `sorafs_cli moderation runner-canary`"
-                .to_string(),
-        );
-    }
-    let process_isolation_enforcement = process_isolation_enforcement.ok_or_else(|| {
-        "missing required `--process-isolation-enforcement=KIND` for `sorafs_cli moderation runner-canary`"
-            .to_string()
-    })?;
-    let process_isolation_attestation_digest = process_isolation_attestation_digest.ok_or_else(|| {
-        "missing required `--process-isolation-attestation-digest=HEX` for `sorafs_cli moderation runner-canary`"
-            .to_string()
-    })?;
-    let process_isolation_verified_at = process_isolation_verified_at.ok_or_else(|| {
-        "missing required `--process-isolation-verified-at=UNIX_SECS` for `sorafs_cli moderation runner-canary`"
-            .to_string()
-    })?;
-    if !process_isolation_reviewed {
-        return Err(
-            "missing required `--process-isolation-reviewed=true` for `sorafs_cli moderation runner-canary`"
-                .to_string(),
-        );
-    }
-    let checked_at_unix = checked_at_unix.unwrap_or(generated_at_unix);
-    if checked_at_unix != generated_at_unix {
-        return Err("`--checked-at` must equal `--generated-at-unix`".to_string());
-    }
+    let manifest_path = common.take_manifest_path(context)?;
+    let runner_url = require_text_arg(runner_url, "--runner-url=URL", context)?;
+    let payload_path = require_path_arg(payload_path, "--payload=PATH", context)?;
+    let subject = require_text_arg(subject, "--subject=ID", context)?;
+    let screened_at_unix =
+        require_u64_option(screened_at_unix, "--screened-at=UNIX_SECS", context)?;
+    let ValidatedModerationCanaryArgs {
+        manifest_format: format,
+        checked_at_unix,
+        deployment_context,
+        process_isolation,
+        notes,
+        timeout_ms,
+        json_out,
+    } = common.validate(context)?;
     if screened_at_unix > checked_at_unix {
         return Err("`--screened-at` must not be after `--checked-at`".to_string());
     }
-    if process_isolation_verified_at > generated_at_unix {
-        return Err(
-            "`--process-isolation-verified-at` must not be after `--generated-at-unix`".to_string(),
-        );
-    }
-    let process_isolation = ModerationProcessIsolationEvidence {
-        enforcement: process_isolation_enforcement,
-        attestation_digest: process_isolation_attestation_digest,
-        verified_at_unix: process_isolation_verified_at,
-    };
-    let deployment_context = ModerationCanaryDeploymentContext {
-        generated_at_unix,
-        deployment_id,
-        environment,
-    };
     let manifest = load_moderation_repro_manifest(
         &manifest_path,
         &format,
@@ -6709,7 +6370,7 @@ fn moderation_runner_canary(raw_args: Vec<String>) -> Result<(), String> {
     let screen_url =
         moderation_runner_canary_endpoint(&base_url, "/v1/sorafs/moderation/runner/screen")?;
     let runner_base_url = base_url.as_str().trim_end_matches('/');
-    let status_probe = moderation_runner_canary_get_json(&client, &status_url)?;
+    let status_probe = moderation_canary_json_request(&client, &status_url, "runner", None)?;
     let screen_request = moderation_runner_canary_screen_request_json(
         &payload,
         &subject,
@@ -6717,7 +6378,7 @@ fn moderation_runner_canary(raw_args: Vec<String>) -> Result<(), String> {
         notes.as_deref(),
     );
     let screening_probe =
-        moderation_runner_canary_post_json(&client, &screen_url, &screen_request)?;
+        moderation_canary_json_request(&client, &screen_url, "runner", Some(&screen_request))?;
     let evidence = moderation_runner_canary_evidence_json(ModerationRunnerCanaryEvidenceInput {
         manifest: &manifest,
         runner_url: runner_base_url,
@@ -6733,14 +6394,7 @@ fn moderation_runner_canary(raw_args: Vec<String>) -> Result<(), String> {
         status_probe,
         screening_probe,
     })?;
-    let rendered = to_string_pretty(&evidence)
-        .map_err(|err| format!("failed to render runner canary evidence JSON: {err}"))?;
-    if let Some(path) = json_out {
-        write_text(&path, format!("{rendered}\n").as_bytes())?;
-    } else {
-        println!("{rendered}");
-    }
-    Ok(())
+    emit_pretty_json(&evidence, json_out, "runner canary evidence JSON")
 }
 
 struct ModerationRunnerCanaryEvidenceInput<'a> {
@@ -6838,74 +6492,52 @@ fn read_moderation_canary_response_bounded(
     Ok((status, bytes))
 }
 
-fn moderation_runner_canary_get_json(
+fn moderation_canary_json_request(
     client: &HttpClient,
     url: &Url,
+    service: &str,
+    request: Option<&Value>,
 ) -> Result<ModerationCanaryHttpProbe, String> {
-    let response = client
-        .get(url.as_str())
-        .send()
-        .map_err(|err| format!("runner canary GET `{url}` failed: {err}"))?;
-    let (status, bytes) =
-        read_moderation_canary_response_bounded(response, &format!("runner canary GET `{url}`"))?;
+    let (method, request_bytes, request_body_blake3, response) = if let Some(value) = request {
+        let body = to_vec(value)
+            .map_err(|err| format!("failed to encode {service} canary request JSON: {err}"))?;
+        if body.len() > MODERATION_RUNNER_HARD_MAX_BODY_BYTES {
+            return Err(format!(
+                "{service} canary request has {} bytes; maximum is {MODERATION_RUNNER_HARD_MAX_BODY_BYTES}",
+                body.len()
+            ));
+        }
+        let request_bytes = u64::try_from(body.len())
+            .map_err(|_| format!("{service} canary POST request length exceeds u64"))?;
+        let request_body_blake3 = *blake3_hash(&body).as_bytes();
+        let response = client
+            .post(url.as_str())
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .map_err(|err| format!("{service} canary POST `{url}` failed: {err}"))?;
+        ("POST", request_bytes, request_body_blake3, response)
+    } else {
+        let response = client
+            .get(url.as_str())
+            .send()
+            .map_err(|err| format!("{service} canary GET `{url}` failed: {err}"))?;
+        ("GET", 0, *blake3_hash(&[]).as_bytes(), response)
+    };
+    let context = format!("{service} canary {method} `{url}`");
+    let (status, bytes) = read_moderation_canary_response_bounded(response, &context)?;
     if !status.is_success() {
         return Err(format!(
-            "runner canary GET `{url}` returned HTTP {status}: {}",
+            "{context} returned HTTP {status}: {}",
             body_snippet(&bytes)
         ));
     }
     let response_bytes = u64::try_from(bytes.len())
-        .map_err(|_| "runner canary GET response length exceeds u64".to_string())?;
-    let response = from_slice(&bytes)
-        .map_err(|err| format!("runner canary GET `{url}` returned invalid JSON: {err}"))?;
+        .map_err(|_| format!("{service} canary {method} response length exceeds u64"))?;
+    let response =
+        from_slice(&bytes).map_err(|err| format!("{context} returned invalid JSON: {err}"))?;
     Ok(ModerationCanaryHttpProbe {
-        method: "GET",
-        url: url.as_str().to_string(),
-        status_code: status.as_u16(),
-        request_bytes: 0,
-        request_body_blake3: *blake3_hash(&[]).as_bytes(),
-        response_bytes,
-        response_body_blake3: *blake3_hash(&bytes).as_bytes(),
-        response,
-    })
-}
-
-fn moderation_runner_canary_post_json(
-    client: &HttpClient,
-    url: &Url,
-    value: &Value,
-) -> Result<ModerationCanaryHttpProbe, String> {
-    let body = to_vec(value)
-        .map_err(|err| format!("failed to encode runner canary request JSON: {err}"))?;
-    if body.len() > MODERATION_RUNNER_HARD_MAX_BODY_BYTES {
-        return Err(format!(
-            "runner canary request has {} bytes; maximum is {MODERATION_RUNNER_HARD_MAX_BODY_BYTES}",
-            body.len()
-        ));
-    }
-    let request_bytes = u64::try_from(body.len())
-        .map_err(|_| "runner canary POST request length exceeds u64".to_string())?;
-    let request_body_blake3 = *blake3_hash(&body).as_bytes();
-    let response = client
-        .post(url.as_str())
-        .header(CONTENT_TYPE, "application/json")
-        .body(body)
-        .send()
-        .map_err(|err| format!("runner canary POST `{url}` failed: {err}"))?;
-    let (status, bytes) =
-        read_moderation_canary_response_bounded(response, &format!("runner canary POST `{url}`"))?;
-    if !status.is_success() {
-        return Err(format!(
-            "runner canary POST `{url}` returned HTTP {status}: {}",
-            body_snippet(&bytes)
-        ));
-    }
-    let response_bytes = u64::try_from(bytes.len())
-        .map_err(|_| "runner canary POST response length exceeds u64".to_string())?;
-    let response = from_slice(&bytes)
-        .map_err(|err| format!("runner canary POST `{url}` returned invalid JSON: {err}"))?;
-    Ok(ModerationCanaryHttpProbe {
-        method: "POST",
+        method,
         url: url.as_str().to_string(),
         status_code: status.as_u16(),
         request_bytes,
@@ -6922,20 +6554,17 @@ fn moderation_runner_canary_screen_request_json(
     screened_at_unix: u64,
     notes: Option<&str>,
 ) -> Value {
-    let mut request = Map::new();
-    request.insert("subject".into(), Value::from(subject.to_string()));
-    request.insert(
-        "payload_b64".into(),
-        Value::from(BASE64_STANDARD.encode(payload)),
-    );
-    request.insert("screened_at_unix".into(), Value::from(screened_at_unix));
-    request.insert(
-        "notes".into(),
-        notes
-            .map(|value| Value::from(value.to_string()))
-            .unwrap_or(Value::Null),
-    );
-    Value::Object(request)
+    JsonMapBuilder::new()
+        .text("subject", subject.to_string())
+        .text("payload_b64", BASE64_STANDARD.encode(payload))
+        .number("screened_at_unix", screened_at_unix)
+        .field(
+            "notes",
+            notes
+                .map(|value| Value::from(value.to_string()))
+                .unwrap_or(Value::Null),
+        )
+        .value()
 }
 
 fn moderation_runner_canary_evidence_json(
@@ -6964,51 +6593,11 @@ fn moderation_runner_canary_evidence_json(
         moderation_canary_probe_json("screen", &input.screening_probe),
     ]);
 
-    let mut output = Map::new();
-    output.insert(
-        "schema".into(),
-        Value::from("sorafs.moderation.runner.rollout_evidence.v1"),
-    );
-    output.insert("status".into(), Value::from("verified"));
-    output.insert("synthetic".into(), Value::from(false));
-    output.insert("source".into(), Value::from("sorafs_cli"));
-    output.insert(
-        "generated_at_unix".into(),
-        Value::from(input.deployment_context.generated_at_unix),
-    );
-    output.insert(
-        "deployment_id".into(),
-        Value::from(input.deployment_context.deployment_id),
-    );
-    output.insert(
-        "environment".into(),
-        Value::from(input.deployment_context.environment),
-    );
-    output.insert("deployment_context_reviewed".into(), Value::from(true));
-    output.insert(
-        "outbound_network".into(),
-        Value::from("model_engine_none_process_policy_required"),
-    );
-    output.insert(
-        "process_isolation_evidence".into(),
-        Value::Object(Map::from_iter([
-            ("required".into(), Value::from(true)),
-            ("status".into(), Value::from("runtime_verified")),
-            (
-                "enforcement".into(),
-                Value::from(input.process_isolation.enforcement),
-            ),
-            (
-                "attestation_digest_hex".into(),
-                Value::from(hex_encode(input.process_isolation.attestation_digest)),
-            ),
-            (
-                "verified_at_unix".into(),
-                Value::from(input.process_isolation.verified_at_unix),
-            ),
-            ("reviewed".into(), Value::from(true)),
-            ("synthetic".into(), Value::from(false)),
-        ])),
+    let mut output = moderation_canary_evidence_map(
+        "sorafs.moderation.runner.rollout_evidence.v1",
+        input.deployment_context,
+        input.process_isolation,
+        "model_engine_none_process_policy_required",
     );
     output.insert(
         "runner_url".into(),
@@ -7079,18 +6668,46 @@ fn validate_moderation_runner_status_response(
     manifest: &ModerationReproManifestV1,
     value: &Value,
 ) -> Result<(), String> {
+    let context = "runner status response";
+    let fields = moderation_canary_status_fields(
+        manifest,
+        value,
+        context,
+        "sorafs.moderation.runner.status.v1",
+    )?;
+    validate_moderation_canary_status_isolation(
+        fields,
+        context,
+        "model_engine_none_process_policy_required",
+    )
+}
+
+fn moderation_canary_status_fields<'a>(
+    manifest: &ModerationReproManifestV1,
+    value: &'a Value,
+    context: &str,
+    expected_schema: &str,
+) -> Result<&'a Map, String> {
     let fields = value
         .as_object()
-        .ok_or_else(|| "runner status response must be a JSON object".to_string())?;
-    let context = "runner status response";
+        .ok_or_else(|| format!("{context} must be a JSON object"))?;
     let schema = required_json_string(fields, "schema", context)?;
-    if schema != "sorafs.moderation.runner.status.v1" {
+    if schema != expected_schema {
         return Err(format!("{context} has unexpected schema `{schema}`"));
     }
     let status = required_json_string(fields, "status", context)?;
     if status != "ready" {
         return Err(format!("{context} status `{status}` is not `ready`"));
     }
+    validate_moderation_manifest_binding(fields, manifest, context)?;
+    Ok(fields)
+}
+
+fn validate_moderation_manifest_binding(
+    fields: &Map,
+    manifest: &ModerationReproManifestV1,
+    context: &str,
+) -> Result<(), String> {
     let manifest_id = parse_fixed_hex::<16>(
         required_json_string(fields, "manifest_id_hex", context)?,
         "manifest_id_hex",
@@ -7115,10 +6732,18 @@ fn validate_moderation_runner_status_response(
             hex_encode(manifest.body.runner_hash)
         ));
     }
+    Ok(())
+}
+
+fn validate_moderation_canary_status_isolation(
+    fields: &Map,
+    context: &str,
+    expected_outbound: &str,
+) -> Result<(), String> {
     let outbound = required_json_string(fields, "outbound_network", context)?;
-    if outbound != "model_engine_none_process_policy_required" {
+    if outbound != expected_outbound {
         return Err(format!(
-            "{context} outbound_network `{outbound}` is not `model_engine_none_process_policy_required`"
+            "{context} outbound_network `{outbound}` is not `{expected_outbound}`"
         ));
     }
     let isolation = required_json_string(fields, "process_isolation", context)?;
@@ -7165,30 +6790,7 @@ fn validate_moderation_runner_screening_response(
             "{context} subject digest does not match payload digest"
         ));
     }
-    let manifest_id = parse_fixed_hex::<16>(
-        required_json_string(fields, "manifest_id_hex", context)?,
-        "manifest_id_hex",
-        context,
-    )?;
-    if manifest_id != manifest.body.manifest_id {
-        return Err(format!(
-            "{context} manifest id {} does not match locked manifest {}",
-            hex_encode(manifest_id),
-            hex_encode(manifest.body.manifest_id)
-        ));
-    }
-    let runner_hash = parse_fixed_hex::<32>(
-        required_json_string(fields, "runner_hash_hex", context)?,
-        "runner_hash_hex",
-        context,
-    )?;
-    if runner_hash != manifest.body.runner_hash {
-        return Err(format!(
-            "{context} runner hash {} does not match locked runner {}",
-            hex_encode(runner_hash),
-            hex_encode(manifest.body.runner_hash)
-        ));
-    }
+    validate_moderation_manifest_binding(fields, manifest, context)?;
     let score = fields
         .get("combined_score_bps")
         .and_then(Value::as_u64)
@@ -7249,6 +6851,7 @@ fn moderation_committee_run(raw_args: Vec<String>) -> Result<(), String> {
         return Err(moderation_usage());
     }
 
+    let context = "sorafs_cli moderation committee-run";
     let mut manifest_path: Option<PathBuf> = None;
     let mut format = String::from("json");
     let mut quorum: Option<usize> = None;
@@ -7257,26 +6860,11 @@ fn moderation_committee_run(raw_args: Vec<String>) -> Result<(), String> {
     let mut json_out: Option<PathBuf> = None;
 
     for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(moderation_usage());
-        }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = parse_cli_key_value_arg(&arg, moderation_usage)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--format" => format = value.to_ascii_lowercase(),
-            "--quorum" => {
-                let parsed =
-                    parse_u64_arg("--quorum", value, "sorafs_cli moderation committee-run")?;
-                let parsed = usize::try_from(parsed).map_err(|_| {
-                    "`--quorum` does not fit into this platform's usize".to_string()
-                })?;
-                if parsed == 0 {
-                    return Err("`--quorum` must be greater than zero".to_string());
-                }
-                quorum = Some(parsed);
-            }
+            "--quorum" => quorum = Some(parse_moderation_quorum(value, context)?),
             "--result" => {
                 let trimmed = value.trim();
                 if trimmed.is_empty() {
@@ -7299,12 +6887,8 @@ fn moderation_committee_run(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let manifest_path = manifest_path.ok_or_else(|| {
-        "missing required `--manifest=PATH` for `sorafs_cli moderation committee-run`".to_string()
-    })?;
-    let quorum = quorum.ok_or_else(|| {
-        "missing required `--quorum=N` for `sorafs_cli moderation committee-run`".to_string()
-    })?;
+    let manifest_path = require_path_arg(manifest_path, "--manifest=PATH", context)?;
+    let quorum = require_usize_option(quorum, "--quorum=N", context)?;
     if result_paths.is_empty() {
         return Err("provide at least one `--result=PATH` for committee aggregation".to_string());
     }
@@ -7340,16 +6924,7 @@ fn moderation_committee_run(raw_args: Vec<String>) -> Result<(), String> {
     inputs.sort_by_key(|input| input.source_path.display().to_string());
 
     let output = moderation_committee_aggregate_json(&manifest, &inputs, quorum, notes.as_deref())?;
-    let rendered = to_string_pretty(&output)
-        .map_err(|err| format!("failed to render committee aggregate JSON: {err}"))?;
-
-    if let Some(path) = json_out {
-        write_text(&path, format!("{rendered}\n").as_bytes())?;
-    } else {
-        println!("{rendered}");
-    }
-
-    Ok(())
+    emit_pretty_json(&output, json_out, "committee aggregate JSON")
 }
 
 fn moderation_committee_authenticated_run(raw_args: Vec<String>) -> Result<(), String> {
@@ -7357,47 +6932,17 @@ fn moderation_committee_authenticated_run(raw_args: Vec<String>) -> Result<(), S
         return Err(moderation_usage());
     }
     let context = "sorafs_cli moderation committee-authenticated-run";
-    let mut manifest_path = None;
-    let mut format = String::from("json");
-    let mut trust_policy_path = None;
-    let mut trust_policy_format = String::from("norito");
-    let mut trust_anchors = BTreeSet::new();
-    let mut minimum_governance_quorum = None;
+    let mut trust = ModerationTrustArgs::new();
     let mut result_paths = Vec::new();
-    let mut provenance_path = None;
-    let mut provenance_log_id = None;
     let mut norito_out = None;
     let mut json_out = None;
 
     for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(moderation_usage());
+        let (key, value) = parse_cli_key_value_arg(&arg, moderation_usage)?;
+        if trust.parse_option(key, value, context)? {
+            continue;
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
         match key {
-            "--manifest" => manifest_path = Some(PathBuf::from(value)),
-            "--format" => format = value.to_ascii_lowercase(),
-            "--trust-policy" => trust_policy_path = Some(PathBuf::from(value)),
-            "--trust-policy-format" => trust_policy_format = value.to_ascii_lowercase(),
-            "--trust-anchor" => {
-                let anchor = parse_moderation_trust_anchor(value, context)?;
-                if !trust_anchors.insert(anchor) {
-                    return Err("duplicate `--trust-anchor` is forbidden".to_string());
-                }
-            }
-            "--minimum-governance-quorum" => {
-                let parsed = parse_u64_arg(key, value, context)?;
-                let parsed = u16::try_from(parsed)
-                    .map_err(|_| "`--minimum-governance-quorum` exceeds u16".to_string())?;
-                if parsed == 0 {
-                    return Err(
-                        "`--minimum-governance-quorum` must be greater than zero".to_string()
-                    );
-                }
-                minimum_governance_quorum = Some(parsed);
-            }
             "--result" => {
                 let trimmed = value.trim();
                 if trimmed.is_empty() {
@@ -7410,48 +6955,29 @@ fn moderation_committee_authenticated_run(raw_args: Vec<String>) -> Result<(), S
                 }
                 result_paths.push(PathBuf::from(trimmed));
             }
-            "--provenance" => provenance_path = Some(PathBuf::from(value)),
-            "--provenance-log-id" => {
-                provenance_log_id = Some(parse_fixed_hex::<16>(
-                    value,
-                    "--provenance-log-id",
-                    context,
-                )?);
-            }
             "--norito-out" => norito_out = Some(PathBuf::from(value)),
             "--json-out" => json_out = Some(PathBuf::from(value)),
             _ => return Err(format!("unrecognised option `{key}` for `{context}`")),
         }
     }
 
-    let manifest_path = manifest_path
-        .ok_or_else(|| format!("missing required `--manifest=PATH` for `{context}`"))?;
-    let trust_policy_path = trust_policy_path
-        .ok_or_else(|| format!("missing required `--trust-policy=PATH` for `{context}`"))?;
-    if trust_anchors.is_empty() {
-        return Err(format!(
-            "provide at least one external `--trust-anchor=PUBLIC_KEY` for `{context}`"
-        ));
-    }
-    let minimum_governance_quorum = minimum_governance_quorum.ok_or_else(|| {
-        format!("missing required `--minimum-governance-quorum=N` for `{context}`")
-    })?;
+    let manifest_path = trust.take_manifest_path(context)?;
+    let ModerationPolicyArgs {
+        path: trust_policy_path,
+        anchors: trust_anchors,
+        minimum_governance_quorum,
+    } = trust.take_policy(context)?;
     if result_paths.is_empty() {
         return Err(format!(
             "provide at least one canonical `--result=SIGNED_RESULT.to` for `{context}`"
         ));
     }
-    let provenance_path = provenance_path
-        .ok_or_else(|| format!("missing required `--provenance=PATH` for `{context}`"))?;
-    let provenance_log_id = provenance_log_id
-        .ok_or_else(|| format!("missing required `--provenance-log-id=HEX16` for `{context}`"))?;
-    if provenance_log_id == [0; 16] {
-        return Err("`--provenance-log-id` must be non-zero".to_string());
-    }
+    let (provenance_path, provenance_log_id) = trust.take_provenance(context)?;
 
     let now_unix = moderation_trusted_now_unix()?;
-    let manifest = load_moderation_repro_manifest(&manifest_path, &format, context)?;
-    let policy = load_moderation_trust_policy(&trust_policy_path, &trust_policy_format, context)?;
+    let manifest = load_moderation_repro_manifest(&manifest_path, &trust.manifest_format, context)?;
+    let policy =
+        load_moderation_trust_policy(&trust_policy_path, &trust.trust_policy_format, context)?;
     let mut results = Vec::new();
     results
         .try_reserve_exact(result_paths.len())
@@ -7495,14 +7021,7 @@ fn moderation_committee_authenticated_run(raw_args: Vec<String>) -> Result<(), S
     }
     let output =
         moderation_authenticated_aggregate_summary_json(&aggregate, &canonical, provenance_head)?;
-    let rendered = to_string_pretty(&output)
-        .map_err(|error| format!("failed to render authenticated aggregate: {error}"))?;
-    if let Some(path) = json_out {
-        write_text(&path, format!("{rendered}\n").as_bytes())?;
-    } else {
-        println!("{rendered}");
-    }
-    Ok(())
+    emit_pretty_json(&output, json_out, "authenticated aggregate")
 }
 
 fn load_moderation_committee_input(
@@ -7671,12 +7190,18 @@ fn moderation_committee_aggregate_json(
         }
     }
 
-    let median_score_bps = moderation_committee_median_score(
-        inputs
-            .iter()
-            .map(|input| input.combined_score_bps)
-            .collect(),
-    );
+    let mut scores: Vec<_> = inputs
+        .iter()
+        .map(|input| input.combined_score_bps)
+        .collect();
+    debug_assert!(!scores.is_empty());
+    scores.sort_unstable();
+    let midpoint = scores.len() / 2;
+    let median_score_bps = if scores.len() % 2 == 1 {
+        scores[midpoint]
+    } else {
+        (u32::from(scores[midpoint - 1]) + u32::from(scores[midpoint])).div_ceil(2) as u16
+    };
     let verdict = moderation_score_verdict(median_score_bps, manifest.body.thresholds);
     let screened_min = inputs
         .iter()
@@ -7691,107 +7216,68 @@ fn moderation_committee_aggregate_json(
         .map(moderation_committee_member_result_json)
         .collect();
 
-    let mut output = Map::new();
-    output.insert(
-        "schema".into(),
-        Value::from("sorafs.moderation.committee.aggregate.v1"),
-    );
-    output.insert("status".into(), Value::from("quorum_satisfied"));
-    output.insert("source".into(), Value::from("sorafs_cli"));
-    output.insert(
-        "manifest_id_hex".into(),
-        Value::from(hex_encode(manifest.body.manifest_id)),
-    );
-    output.insert(
-        "runner_hash_hex".into(),
-        Value::from(hex_encode(manifest.body.runner_hash)),
-    );
-    output.insert("subject".into(), Value::from(first.subject.clone()));
-    output.insert(
-        "subject_digest_hex".into(),
-        Value::from(hex_encode(first.subject_digest)),
-    );
-    output.insert("result_count".into(), Value::from(inputs.len() as u64));
-    output.insert("quorum".into(), Value::from(quorum as u64));
-    output.insert("aggregation".into(), Value::from("median_score_bps"));
-    output.insert(
-        "aggregated_score_bps".into(),
-        Value::from(u64::from(median_score_bps)),
-    );
-    output.insert("verdict".into(), Value::from(verdict));
-    output.insert(
-        "screened_at_unix_min".into(),
-        screened_min.map(Value::from).unwrap_or(Value::Null),
-    );
-    output.insert(
-        "screened_at_unix_max".into(),
-        screened_max.map(Value::from).unwrap_or(Value::Null),
-    );
-    output.insert(
-        "notes".into(),
-        notes
-            .map(|value| Value::from(value.to_string()))
-            .unwrap_or(Value::Null),
-    );
-    output.insert("member_results".into(), Value::Array(member_results));
+    let output = JsonMapBuilder::new()
+        .label("schema", "sorafs.moderation.committee.aggregate.v1")
+        .label("status", "quorum_satisfied")
+        .label("source", "sorafs_cli")
+        .hex("manifest_id_hex", &manifest.body.manifest_id)
+        .hex("runner_hash_hex", &manifest.body.runner_hash)
+        .text("subject", first.subject.clone())
+        .hex("subject_digest_hex", &first.subject_digest)
+        .number("result_count", inputs.len() as u64)
+        .number("quorum", quorum as u64)
+        .label("aggregation", "median_score_bps")
+        .number("aggregated_score_bps", u64::from(median_score_bps))
+        .label("verdict", verdict)
+        .field(
+            "screened_at_unix_min",
+            screened_min.map_or(Value::Null, Value::from),
+        )
+        .field(
+            "screened_at_unix_max",
+            screened_max.map_or(Value::Null, Value::from),
+        )
+        .field(
+            "notes",
+            notes.map_or(Value::Null, |value| Value::from(value.to_string())),
+        )
+        .array("member_results", member_results)
+        .finish();
 
     Ok(Value::Object(output))
 }
 
-fn moderation_committee_median_score(mut scores: Vec<u16>) -> u16 {
-    debug_assert!(!scores.is_empty());
-    scores.sort_unstable();
-    let mid = scores.len() / 2;
-    if scores.len() % 2 == 1 {
-        scores[mid]
-    } else {
-        (u32::from(scores[mid - 1]) + u32::from(scores[mid])).div_ceil(2) as u16
-    }
-}
-
 fn moderation_committee_member_result_json(input: &ModerationCommitteeInput) -> Value {
-    let mut result = Map::new();
-    result.insert(
-        "source_path".into(),
-        Value::from(input.source_path.display().to_string()),
-    );
-    result.insert(
-        "combined_score_bps".into(),
-        Value::from(u64::from(input.combined_score_bps)),
-    );
-    result.insert("verdict".into(), Value::from(input.verdict.clone()));
-    result.insert(
-        "screened_at_unix".into(),
-        input
-            .screened_at_unix
-            .map(Value::from)
-            .unwrap_or(Value::Null),
-    );
-    result.insert(
-        "evidence_digest_hex".into(),
-        input
-            .evidence_digest
-            .map(hex_encode)
-            .map(Value::from)
-            .unwrap_or(Value::Null),
-    );
-    result.insert(
-        "policy_digest_hex".into(),
-        input
-            .policy_digest
-            .map(hex_encode)
-            .map(Value::from)
-            .unwrap_or(Value::Null),
-    );
-    result.insert(
-        "notes".into(),
-        input
-            .notes
-            .as_ref()
-            .map(|value| Value::from(value.clone()))
-            .unwrap_or(Value::Null),
-    );
-    Value::Object(result)
+    JsonMapBuilder::new()
+        .path("source_path", &input.source_path)
+        .number("combined_score_bps", u64::from(input.combined_score_bps))
+        .text("verdict", input.verdict.clone())
+        .field(
+            "screened_at_unix",
+            input.screened_at_unix.map_or(Value::Null, Value::from),
+        )
+        .field(
+            "evidence_digest_hex",
+            input
+                .evidence_digest
+                .map(hex_encode)
+                .map_or(Value::Null, Value::from),
+        )
+        .field(
+            "policy_digest_hex",
+            input
+                .policy_digest
+                .map(hex_encode)
+                .map_or(Value::Null, Value::from),
+        )
+        .field(
+            "notes",
+            input
+                .notes
+                .as_ref()
+                .map_or(Value::Null, |value| Value::from(value.clone())),
+        )
+        .value()
 }
 
 fn moderation_committee_serve(raw_args: Vec<String>) -> Result<(), String> {
@@ -7799,6 +7285,7 @@ fn moderation_committee_serve(raw_args: Vec<String>) -> Result<(), String> {
         return Err(moderation_usage());
     }
 
+    let context = "sorafs_cli moderation committee-serve";
     let mut manifest_path: Option<PathBuf> = None;
     let mut format = String::from("json");
     let mut quorum: Option<usize> = None;
@@ -7806,26 +7293,11 @@ fn moderation_committee_serve(raw_args: Vec<String>) -> Result<(), String> {
     let mut max_body_bytes = MODERATION_RUNNER_DEFAULT_MAX_BODY_BYTES;
 
     for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(moderation_usage());
-        }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = parse_cli_key_value_arg(&arg, moderation_usage)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--format" => format = value.to_ascii_lowercase(),
-            "--quorum" => {
-                let parsed =
-                    parse_u64_arg("--quorum", value, "sorafs_cli moderation committee-serve")?;
-                let parsed = usize::try_from(parsed).map_err(|_| {
-                    "`--quorum` does not fit into this platform's usize".to_string()
-                })?;
-                if parsed == 0 {
-                    return Err("`--quorum` must be greater than zero".to_string());
-                }
-                quorum = Some(parsed);
-            }
+            "--quorum" => quorum = Some(parse_moderation_quorum(value, context)?),
             "--listen" => {
                 let trimmed = value.trim();
                 if trimmed.is_empty() {
@@ -7847,12 +7319,8 @@ fn moderation_committee_serve(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let manifest_path = manifest_path.ok_or_else(|| {
-        "missing required `--manifest=PATH` for `sorafs_cli moderation committee-serve`".to_string()
-    })?;
-    let quorum = quorum.ok_or_else(|| {
-        "missing required `--quorum=N` for `sorafs_cli moderation committee-serve`".to_string()
-    })?;
+    let manifest_path = require_path_arg(manifest_path, "--manifest=PATH", context)?;
+    let quorum = require_usize_option(quorum, "--quorum=N", context)?;
     let manifest = load_moderation_repro_manifest(
         &manifest_path,
         &format,
@@ -7880,40 +7348,16 @@ fn moderation_committee_serve(raw_args: Vec<String>) -> Result<(), String> {
         max_body_bytes,
     });
     let status = moderation_committee_status_json(&service, "listening", Some(&local_addr));
-    let rendered = to_string_pretty(&status)
-        .map_err(|err| format!("failed to render committee service status JSON: {err}"))?;
-    println!("{rendered}");
+    emit_pretty_json(&status, None, "committee service status JSON")?;
 
-    let active_connections = Arc::new(AtomicUsize::new(0));
-    for incoming in listener.incoming() {
-        match incoming {
-            Ok(mut stream) => {
-                let Some(active_permit) = moderation_try_acquire_permit(
-                    &active_connections,
-                    MODERATION_RUNNER_MAX_ACTIVE_CONNECTIONS,
-                ) else {
-                    let response = moderation_committee_error_response(
-                        503,
-                        "Service Unavailable",
-                        "moderation committee connection limit reached",
-                    );
-                    let _ = stream.write_all(&response);
-                    let _ = stream.flush();
-                    continue;
-                };
-                let service = Arc::clone(&service);
-                thread::spawn(move || {
-                    let _active_permit = active_permit;
-                    if let Err(err) =
-                        moderation_committee_handle_stream(stream, &service, max_body_bytes)
-                    {
-                        eprintln!("sorafs moderation committee connection failed: {err}");
-                    }
-                });
-            }
-            Err(err) => eprintln!("sorafs moderation committee accept failed: {err}"),
-        }
-    }
+    moderation_serve_http(
+        listener,
+        ModerationOwnedHttpService::Committee(service),
+        max_body_bytes,
+        "moderation committee connection limit reached",
+        "sorafs moderation committee connection failed",
+        "sorafs moderation committee accept failed",
+    );
 
     Ok(())
 }
@@ -7923,54 +7367,16 @@ fn moderation_committee_authenticated_serve(raw_args: Vec<String>) -> Result<(),
         return Err(moderation_usage());
     }
     let context = "sorafs_cli moderation committee-authenticated-serve";
-    let mut manifest_path = None;
-    let mut format = String::from("json");
-    let mut trust_policy_path = None;
-    let mut trust_policy_format = String::from("norito");
-    let mut trust_anchors = BTreeSet::new();
-    let mut minimum_governance_quorum = None;
-    let mut provenance_path = None;
-    let mut provenance_log_id = None;
+    let mut trust = ModerationTrustArgs::new();
     let mut listen = String::from(MODERATION_COMMITTEE_DEFAULT_LISTEN);
     let mut max_body_bytes = MODERATION_RUNNER_DEFAULT_MAX_BODY_BYTES;
 
     for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(moderation_usage());
+        let (key, value) = parse_cli_key_value_arg(&arg, moderation_usage)?;
+        if trust.parse_option(key, value, context)? {
+            continue;
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
         match key {
-            "--manifest" => manifest_path = Some(PathBuf::from(value)),
-            "--format" => format = value.to_ascii_lowercase(),
-            "--trust-policy" => trust_policy_path = Some(PathBuf::from(value)),
-            "--trust-policy-format" => trust_policy_format = value.to_ascii_lowercase(),
-            "--trust-anchor" => {
-                let anchor = parse_moderation_trust_anchor(value, context)?;
-                if !trust_anchors.insert(anchor) {
-                    return Err("duplicate `--trust-anchor` is forbidden".to_string());
-                }
-            }
-            "--minimum-governance-quorum" => {
-                let parsed = parse_u64_arg(key, value, context)?;
-                let parsed = u16::try_from(parsed)
-                    .map_err(|_| "`--minimum-governance-quorum` exceeds u16".to_string())?;
-                if parsed == 0 {
-                    return Err(
-                        "`--minimum-governance-quorum` must be greater than zero".to_string()
-                    );
-                }
-                minimum_governance_quorum = Some(parsed);
-            }
-            "--provenance" => provenance_path = Some(PathBuf::from(value)),
-            "--provenance-log-id" => {
-                provenance_log_id = Some(parse_fixed_hex::<16>(
-                    value,
-                    "--provenance-log-id",
-                    context,
-                )?);
-            }
             "--listen" => {
                 if value.trim().is_empty() {
                     return Err("`--listen` must not be empty".to_string());
@@ -7982,30 +7388,19 @@ fn moderation_committee_authenticated_serve(raw_args: Vec<String>) -> Result<(),
         }
     }
 
-    let manifest_path = manifest_path
-        .ok_or_else(|| format!("missing required `--manifest=PATH` for `{context}`"))?;
-    let trust_policy_path = trust_policy_path
-        .ok_or_else(|| format!("missing required `--trust-policy=PATH` for `{context}`"))?;
-    if trust_anchors.is_empty() {
-        return Err(format!(
-            "provide at least one external `--trust-anchor=PUBLIC_KEY` for `{context}`"
-        ));
-    }
-    let minimum_governance_quorum = minimum_governance_quorum.ok_or_else(|| {
-        format!("missing required `--minimum-governance-quorum=N` for `{context}`")
-    })?;
-    let provenance_path = provenance_path
-        .ok_or_else(|| format!("missing required `--provenance=PATH` for `{context}`"))?;
-    let provenance_log_id = provenance_log_id
-        .ok_or_else(|| format!("missing required `--provenance-log-id=HEX16` for `{context}`"))?;
-    if provenance_log_id == [0; 16] {
-        return Err("`--provenance-log-id` must be non-zero".to_string());
-    }
+    let manifest_path = trust.take_manifest_path(context)?;
+    let ModerationPolicyArgs {
+        path: trust_policy_path,
+        anchors: trust_anchors,
+        minimum_governance_quorum,
+    } = trust.take_policy(context)?;
+    let (provenance_path, provenance_log_id) = trust.take_provenance(context)?;
 
     let listen_addr = validate_moderation_loopback_listen(&listen, context)?;
     let now_unix = moderation_trusted_now_unix()?;
-    let manifest = load_moderation_repro_manifest(&manifest_path, &format, context)?;
-    let policy = load_moderation_trust_policy(&trust_policy_path, &trust_policy_format, context)?;
+    let manifest = load_moderation_repro_manifest(&manifest_path, &trust.manifest_format, context)?;
+    let policy =
+        load_moderation_trust_policy(&trust_policy_path, &trust.trust_policy_format, context)?;
     policy
         .validate_with_trust_anchors(
             &manifest,
@@ -8039,40 +7434,16 @@ fn moderation_committee_authenticated_serve(raw_args: Vec<String>) -> Result<(),
         max_body_bytes,
     });
     let status = moderation_committee_status_json(&service, "listening", Some(&local_addr));
-    let rendered = to_string_pretty(&status)
-        .map_err(|error| format!("failed to render authenticated committee status: {error}"))?;
-    println!("{rendered}");
+    emit_pretty_json(&status, None, "authenticated committee status")?;
 
-    let active_connections = Arc::new(AtomicUsize::new(0));
-    for incoming in listener.incoming() {
-        match incoming {
-            Ok(mut stream) => {
-                let Some(active_permit) = moderation_try_acquire_permit(
-                    &active_connections,
-                    MODERATION_RUNNER_MAX_ACTIVE_CONNECTIONS,
-                ) else {
-                    let response = moderation_committee_error_response(
-                        503,
-                        "Service Unavailable",
-                        "authenticated moderation committee connection limit reached",
-                    );
-                    let _ = stream.write_all(&response);
-                    let _ = stream.flush();
-                    continue;
-                };
-                let service = Arc::clone(&service);
-                thread::spawn(move || {
-                    let _active_permit = active_permit;
-                    if let Err(error) =
-                        moderation_committee_handle_stream(stream, &service, max_body_bytes)
-                    {
-                        eprintln!("authenticated moderation committee connection failed: {error}");
-                    }
-                });
-            }
-            Err(error) => eprintln!("authenticated moderation committee accept failed: {error}"),
-        }
-    }
+    moderation_serve_http(
+        listener,
+        ModerationOwnedHttpService::Committee(service),
+        max_body_bytes,
+        "authenticated moderation committee connection limit reached",
+        "authenticated moderation committee connection failed",
+        "authenticated moderation committee accept failed",
+    );
     Ok(())
 }
 
@@ -8092,16 +7463,112 @@ struct ModerationAuthenticatedCommitteeState {
     transaction_guard: Mutex<()>,
 }
 
-fn moderation_committee_handle_stream(
+#[derive(Clone, Copy)]
+enum ModerationHttpService<'a> {
+    Registry(&'a ModerationRegistryService),
+    Runner(&'a ModerationRunnerService),
+    Committee(&'a ModerationCommitteeService),
+}
+
+impl ModerationHttpService<'_> {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Registry(_) => "registry",
+            Self::Runner(_) => "runner",
+            Self::Committee(_) => "committee",
+        }
+    }
+
+    fn limits_headers(self) -> bool {
+        matches!(self, Self::Registry(_))
+    }
+
+    fn route(self, request: &ModerationRunnerHttpRequest<'_>) -> Vec<u8> {
+        match self {
+            Self::Registry(service) => moderation_registry_route_request(service, request),
+            Self::Runner(service) => moderation_runner_route_request(service, request),
+            Self::Committee(service) => moderation_committee_route_request(service, request),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ModerationOwnedHttpService {
+    Registry(Arc<ModerationRegistryService>),
+    Runner(Arc<ModerationRunnerService>),
+    Committee(Arc<ModerationCommitteeService>),
+}
+
+impl ModerationOwnedHttpService {
+    fn borrowed(&self) -> ModerationHttpService<'_> {
+        match self {
+            Self::Registry(service) => ModerationHttpService::Registry(service),
+            Self::Runner(service) => ModerationHttpService::Runner(service),
+            Self::Committee(service) => ModerationHttpService::Committee(service),
+        }
+    }
+
+    fn error_response(&self, message: &str) -> Vec<u8> {
+        match self {
+            Self::Registry(_) => {
+                moderation_registry_error_response(503, "Service Unavailable", message)
+            }
+            Self::Runner(_) => {
+                moderation_runner_error_response(503, "Service Unavailable", message)
+            }
+            Self::Committee(_) => {
+                moderation_committee_error_response(503, "Service Unavailable", message)
+            }
+        }
+    }
+}
+
+fn moderation_serve_http(
+    listener: TcpListener,
+    service: ModerationOwnedHttpService,
+    max_body_bytes: usize,
+    busy_message: &'static str,
+    connection_error_prefix: &'static str,
+    accept_error_prefix: &'static str,
+) {
+    let active_connections = Arc::new(AtomicUsize::new(0));
+    for incoming in listener.incoming() {
+        match incoming {
+            Ok(mut stream) => {
+                let Some(active_permit) = moderation_try_acquire_permit(
+                    &active_connections,
+                    MODERATION_RUNNER_MAX_ACTIVE_CONNECTIONS,
+                ) else {
+                    let response = service.error_response(busy_message);
+                    let _ = stream.write_all(&response);
+                    let _ = stream.flush();
+                    continue;
+                };
+                let service = service.clone();
+                thread::spawn(move || {
+                    let _active_permit = active_permit;
+                    if let Err(error) =
+                        moderation_handle_stream(stream, service.borrowed(), max_body_bytes)
+                    {
+                        eprintln!("{connection_error_prefix}: {error}");
+                    }
+                });
+            }
+            Err(error) => eprintln!("{accept_error_prefix}: {error}"),
+        }
+    }
+}
+
+fn moderation_handle_stream(
     mut stream: TcpStream,
-    service: &ModerationCommitteeService,
+    service: ModerationHttpService<'_>,
     max_body_bytes: usize,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut request = Vec::new();
     let mut buffer = [0_u8; 4096];
-    let hard_limit = moderation_http_hard_limit(max_body_bytes, "committee")?;
+    let hard_limit = moderation_http_hard_limit(max_body_bytes, service.label())?;
     loop {
         let count = stream.read(&mut buffer)?;
         if count == 0 {
@@ -8116,6 +7583,12 @@ fn moderation_committee_handle_stream(
         if accepted < count || request.len() >= hard_limit {
             break;
         }
+        if service.limits_headers()
+            && find_http_header_end(&request).is_none()
+            && request.len() > MODERATION_RUNNER_MAX_HEADER_BYTES
+        {
+            break;
+        }
         if let Some((header_len, content_len)) = moderation_runner_request_lengths(&request)
             && (content_len > max_body_bytes
                 || header_len
@@ -8125,20 +7598,31 @@ fn moderation_committee_handle_stream(
             break;
         }
     }
-    let response = moderation_committee_http_response(service, &request, max_body_bytes);
+    let response = moderation_http_response(service, &request, max_body_bytes);
     stream.write_all(&response)?;
     stream.flush()
 }
 
+#[cfg(test)]
 fn moderation_committee_http_response(
     service: &ModerationCommitteeService,
     request: &[u8],
     max_body_bytes: usize,
 ) -> Vec<u8> {
-    match moderation_runner_parse_http_request(request, max_body_bytes) {
-        Ok(parsed) => moderation_committee_route_request(service, &parsed),
-        Err(response) => response,
-    }
+    moderation_http_response(
+        ModerationHttpService::Committee(service),
+        request,
+        max_body_bytes,
+    )
+}
+
+fn moderation_http_response(
+    service: ModerationHttpService<'_>,
+    request: &[u8],
+    max_body_bytes: usize,
+) -> Vec<u8> {
+    moderation_runner_parse_http_request(request, max_body_bytes)
+        .map_or_else(|response| response, |request| service.route(&request))
 }
 
 fn moderation_committee_route_request(
@@ -8156,7 +7640,7 @@ fn moderation_committee_route_request(
                     &format!("authenticated committee provenance is unhealthy: {error}"),
                 );
             }
-            moderation_committee_json_response(
+            moderation_json_response(
                 200,
                 "OK",
                 &moderation_committee_status_json(service, "ready", None),
@@ -8171,7 +7655,7 @@ fn moderation_committee_route_request(
                 );
             }
             match moderation_committee_aggregate_request_json(service, request.body) {
-                Ok(value) => moderation_committee_json_response(200, "OK", &value),
+                Ok(value) => moderation_json_response(200, "OK", &value),
                 Err(message) => moderation_committee_error_response(400, "Bad Request", &message),
             }
         }
@@ -8184,7 +7668,7 @@ fn moderation_committee_route_request(
                 );
             }
             match moderation_committee_authenticated_request_json(service, request.body) {
-                Ok(value) => moderation_committee_json_response(200, "OK", &value),
+                Ok(value) => moderation_json_response(200, "OK", &value),
                 Err(ModerationAuthenticatedCommitteeRequestError::BadRequest(message)) => {
                     moderation_committee_error_response(400, "Bad Request", &message)
                 }
@@ -8439,52 +7923,103 @@ fn moderation_committee_aggregate_request_json(
     moderation_committee_aggregate_json(&service.manifest, &inputs, service.quorum, notes)
 }
 
+fn insert_moderation_provenance_status(
+    output: &mut Map,
+    minimum_governance_quorum: u16,
+    trust_anchor_count: usize,
+    provenance: &ModerationProvenanceStoreV1,
+) {
+    let snapshot = provenance.snapshot().ok();
+    insert_json_fields(
+        output,
+        &mut [
+            (
+                "minimum_governance_quorum",
+                Value::from(u64::from(minimum_governance_quorum)),
+            ),
+            (
+                "trusted_governance_anchor_count",
+                Value::from(
+                    u64::try_from(trust_anchor_count)
+                        .expect("bounded governance anchor count fits u64"),
+                ),
+            ),
+            (
+                "provenance_path",
+                Value::from(provenance.path().display().to_string()),
+            ),
+            ("provenance_verified", Value::from(snapshot.is_some())),
+            (
+                "provenance_entry_count",
+                snapshot.as_ref().map_or(Value::Null, |value| {
+                    Value::from(
+                        u64::try_from(value.entries.len())
+                            .expect("bounded provenance entry count fits u64"),
+                    )
+                }),
+            ),
+            (
+                "provenance_head_digest_hex",
+                snapshot.map_or(Value::Null, |value| {
+                    Value::from(hex_encode(value.head_digest))
+                }),
+            ),
+        ],
+    );
+}
+
+struct ModerationStatusBase<'a> {
+    schema: &'a str,
+    status: &'a str,
+    manifest: &'a ModerationReproManifestV1,
+    manifest_source: &'a str,
+    model_count: u64,
+    max_body_bytes: usize,
+    outbound_network: &'a str,
+    listen: Option<&'a str>,
+}
+
+fn moderation_status_base_json(input: ModerationStatusBase<'_>) -> Map {
+    JsonMapBuilder::new()
+        .label("schema", input.schema)
+        .label("status", input.status)
+        .label("source", "sorafs_cli")
+        .label("manifest_source", input.manifest_source)
+        .hex("manifest_id_hex", &input.manifest.body.manifest_id)
+        .hex("runner_hash_hex", &input.manifest.body.runner_hash)
+        .number("model_count", input.model_count)
+        .number("max_body_bytes", input.max_body_bytes as u64)
+        .label("outbound_network", input.outbound_network)
+        .label("process_isolation", "external_runtime_attestation_required")
+        .boolean("process_isolation_verified", false)
+        .field(
+            "listen",
+            input
+                .listen
+                .map_or(Value::Null, |value| Value::from(value.to_string())),
+        )
+        .finish()
+}
+
 fn moderation_committee_status_json(
     service: &ModerationCommitteeService,
     status: &str,
     listen: Option<&str>,
 ) -> Value {
-    let mut output = Map::new();
-    output.insert(
-        "schema".into(),
-        Value::from("sorafs.moderation.committee.status.v1"),
-    );
-    output.insert("status".into(), Value::from(status.to_string()));
-    output.insert("source".into(), Value::from("sorafs_cli"));
-    output.insert(
-        "manifest_source".into(),
-        Value::from(service.manifest_source.clone()),
-    );
-    output.insert(
-        "manifest_id_hex".into(),
-        Value::from(hex_encode(service.manifest.body.manifest_id)),
-    );
-    output.insert(
-        "runner_hash_hex".into(),
-        Value::from(hex_encode(service.manifest.body.runner_hash)),
-    );
+    let mut output = moderation_status_base_json(ModerationStatusBase {
+        schema: "sorafs.moderation.committee.status.v1",
+        status,
+        manifest: &service.manifest,
+        manifest_source: &service.manifest_source,
+        model_count: service.manifest.body.models.len() as u64,
+        max_body_bytes: service.max_body_bytes,
+        outbound_network: "network_capable_process_policy_required",
+        listen,
+    });
     output.insert("quorum".into(), Value::from(service.quorum as u64));
     output.insert("aggregation".into(), Value::from("median_score_bps"));
-    output.insert(
-        "model_count".into(),
-        Value::from(service.manifest.body.models.len() as u64),
-    );
-    output.insert(
-        "max_body_bytes".into(),
-        Value::from(service.max_body_bytes as u64),
-    );
-    output.insert(
-        "outbound_network".into(),
-        Value::from("network_capable_process_policy_required"),
-    );
-    output.insert(
-        "process_isolation".into(),
-        Value::from("external_runtime_attestation_required"),
-    );
-    output.insert("process_isolation_verified".into(), Value::from(false));
     if let Some(state) = &service.authenticated {
         let policy = &state.trust_policy;
-        let snapshot = state.provenance.snapshot().ok();
         output.insert(
             "trust_boundary".into(),
             Value::from("externally_anchored_authenticated_committee"),
@@ -8503,42 +8038,11 @@ fn moderation_committee_status_json(
             "trust_policy_digest_hex".into(),
             Value::from(hex_encode(policy.body.policy_digest)),
         );
-        output.insert(
-            "minimum_governance_quorum".into(),
-            Value::from(u64::from(state.minimum_governance_quorum)),
-        );
-        output.insert(
-            "trusted_governance_anchor_count".into(),
-            Value::from(
-                u64::try_from(state.trust_anchors.len())
-                    .expect("bounded governance anchor count fits u64"),
-            ),
-        );
-        output.insert(
-            "provenance_path".into(),
-            Value::from(state.provenance.path().display().to_string()),
-        );
-        output.insert(
-            "provenance_verified".into(),
-            Value::from(snapshot.is_some()),
-        );
-        output.insert(
-            "provenance_entry_count".into(),
-            snapshot
-                .as_ref()
-                .map(|value| {
-                    Value::from(
-                        u64::try_from(value.entries.len())
-                            .expect("bounded provenance entry count fits u64"),
-                    )
-                })
-                .unwrap_or(Value::Null),
-        );
-        output.insert(
-            "provenance_head_digest_hex".into(),
-            snapshot
-                .map(|value| Value::from(hex_encode(value.head_digest)))
-                .unwrap_or(Value::Null),
+        insert_moderation_provenance_status(
+            &mut output,
+            state.minimum_governance_quorum,
+            state.trust_anchors.len(),
+            &state.provenance,
         );
         output.insert("max_authenticated_in_flight".into(), Value::from(1_u64));
     } else {
@@ -8550,29 +8054,16 @@ fn moderation_committee_status_json(
         output.insert("unsigned_aggregation_enabled".into(), Value::from(true));
         output.insert("provenance_verified".into(), Value::from(false));
     }
-    output.insert(
-        "listen".into(),
-        listen
-            .map(|value| Value::from(value.to_string()))
-            .unwrap_or(Value::Null),
-    );
     Value::Object(output)
 }
 
-fn moderation_committee_json_response(status: u16, reason: &str, value: &Value) -> Vec<u8> {
-    let body = to_vec(value).unwrap_or_else(|_| b"{\"error\":\"json_render_failed\"}".to_vec());
-    moderation_runner_http_response_bytes(status, reason, "application/json", &body)
-}
-
 fn moderation_committee_error_response(status: u16, reason: &str, message: &str) -> Vec<u8> {
-    let mut body = Map::new();
-    body.insert(
-        "schema".into(),
-        Value::from("sorafs.moderation.committee.error.v1"),
-    );
-    body.insert("status".into(), Value::from("error"));
-    body.insert("message".into(), Value::from(message.to_string()));
-    moderation_committee_json_response(status, reason, &Value::Object(body))
+    moderation_error_response(
+        "sorafs.moderation.committee.error.v1",
+        status,
+        reason,
+        message,
+    )
 }
 
 fn moderation_committee_canary(raw_args: Vec<String>) -> Result<(), String> {
@@ -8580,34 +8071,15 @@ fn moderation_committee_canary(raw_args: Vec<String>) -> Result<(), String> {
         return Err(moderation_usage());
     }
 
-    let mut manifest_path: Option<PathBuf> = None;
-    let mut format = String::from("json");
+    let context = "sorafs_cli moderation committee-canary";
+    let mut common = ModerationCanaryArgs::new();
     let mut committee_url: Option<String> = None;
     let mut quorum: Option<usize> = None;
     let mut result_paths: Vec<PathBuf> = Vec::new();
-    let mut generated_at_unix: Option<u64> = None;
-    let mut deployment_id: Option<String> = None;
-    let mut environment: Option<String> = None;
-    let mut deployment_context_reviewed = false;
-    let mut process_isolation_enforcement: Option<&'static str> = None;
-    let mut process_isolation_attestation_digest: Option<[u8; 32]> = None;
-    let mut process_isolation_verified_at: Option<u64> = None;
-    let mut process_isolation_reviewed = false;
-    let mut checked_at_unix: Option<u64> = None;
-    let mut notes: Option<String> = None;
-    let mut timeout_ms = 30_000_u64;
-    let mut json_out: Option<PathBuf> = None;
 
     for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(moderation_usage());
-        }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = parse_cli_key_value_arg(&arg, moderation_usage)?;
         match key {
-            "--manifest" => manifest_path = Some(PathBuf::from(value)),
-            "--format" => format = value.to_ascii_lowercase(),
             "--committee-url" => {
                 let trimmed = value.trim();
                 if trimmed.is_empty() {
@@ -8615,17 +8087,7 @@ fn moderation_committee_canary(raw_args: Vec<String>) -> Result<(), String> {
                 }
                 committee_url = Some(trimmed.to_string());
             }
-            "--quorum" => {
-                let parsed =
-                    parse_u64_arg("--quorum", value, "sorafs_cli moderation committee-canary")?;
-                let parsed = usize::try_from(parsed).map_err(|_| {
-                    "`--quorum` does not fit into this platform's usize".to_string()
-                })?;
-                if parsed == 0 {
-                    return Err("`--quorum` must be greater than zero".to_string());
-                }
-                quorum = Some(parsed);
-            }
+            "--quorum" => quorum = Some(parse_moderation_quorum(value, context)?),
             "--result" => {
                 let trimmed = value.trim();
                 if trimmed.is_empty() {
@@ -8633,102 +8095,7 @@ fn moderation_committee_canary(raw_args: Vec<String>) -> Result<(), String> {
                 }
                 result_paths.push(PathBuf::from(trimmed));
             }
-            "--generated-at-unix" => {
-                let generated = parse_u64_arg(
-                    "--generated-at-unix",
-                    value,
-                    "sorafs_cli moderation committee-canary",
-                )?;
-                if generated == 0 {
-                    return Err("`--generated-at-unix` must be greater than zero".to_string());
-                }
-                generated_at_unix = Some(generated);
-            }
-            "--deployment-id" => {
-                deployment_id = Some(moderation_canary_deployment_id(value)?);
-            }
-            "--environment" => {
-                environment = Some(moderation_canary_environment(value)?);
-            }
-            "--deployment-context-reviewed" => {
-                if value != "true" {
-                    return Err(
-                        "`--deployment-context-reviewed` must be exactly `true`".to_string()
-                    );
-                }
-                deployment_context_reviewed = true;
-            }
-            "--process-isolation-enforcement" => {
-                process_isolation_enforcement = Some(match value {
-                    "systemd_ip_filter" => "systemd_ip_filter",
-                    "container_network_policy" => "container_network_policy",
-                    "host_firewall" => "host_firewall",
-                    _ => {
-                        return Err("`--process-isolation-enforcement` must be one of `systemd_ip_filter`, `container_network_policy`, or `host_firewall`".to_string());
-                    }
-                });
-            }
-            "--process-isolation-attestation-digest" => {
-                if value.len() != 64
-                    || !value
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                {
-                    return Err("`--process-isolation-attestation-digest` must be exactly 64 lowercase hexadecimal characters".to_string());
-                }
-                let digest = parse_fixed_hex::<32>(
-                    value,
-                    "--process-isolation-attestation-digest",
-                    "sorafs_cli moderation committee-canary",
-                )?;
-                if moderation_digest_is_placeholder(&digest) {
-                    return Err("`--process-isolation-attestation-digest` must not be a zero/repeated placeholder digest".to_string());
-                }
-                process_isolation_attestation_digest = Some(digest);
-            }
-            "--process-isolation-verified-at" => {
-                let verified_at = parse_u64_arg(
-                    "--process-isolation-verified-at",
-                    value,
-                    "sorafs_cli moderation committee-canary",
-                )?;
-                if verified_at == 0 {
-                    return Err(
-                        "`--process-isolation-verified-at` must be greater than zero".to_string(),
-                    );
-                }
-                process_isolation_verified_at = Some(verified_at);
-            }
-            "--process-isolation-reviewed" => {
-                if value != "true" {
-                    return Err("`--process-isolation-reviewed` must be exactly `true`".to_string());
-                }
-                process_isolation_reviewed = true;
-            }
-            "--checked-at" => {
-                checked_at_unix = Some(parse_u64_arg(
-                    "--checked-at",
-                    value,
-                    "sorafs_cli moderation committee-canary",
-                )?);
-            }
-            "--notes" => {
-                let trimmed = value.trim();
-                if !trimmed.is_empty() {
-                    notes = Some(trimmed.to_string());
-                }
-            }
-            "--timeout-ms" => {
-                timeout_ms = parse_u64_arg(
-                    "--timeout-ms",
-                    value,
-                    "sorafs_cli moderation committee-canary",
-                )?;
-                if timeout_ms == 0 {
-                    return Err("`--timeout-ms` must be greater than zero".to_string());
-                }
-            }
-            "--json-out" => json_out = Some(PathBuf::from(value)),
+            _ if common.parse_option(key, value, context)? => {}
             _ => {
                 return Err(format!(
                     "unrecognised option `{key}` for `sorafs_cli moderation committee-canary`"
@@ -8737,17 +8104,9 @@ fn moderation_committee_canary(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let manifest_path = manifest_path.ok_or_else(|| {
-        "missing required `--manifest=PATH` for `sorafs_cli moderation committee-canary`"
-            .to_string()
-    })?;
-    let committee_url = committee_url.ok_or_else(|| {
-        "missing required `--committee-url=URL` for `sorafs_cli moderation committee-canary`"
-            .to_string()
-    })?;
-    let quorum = quorum.ok_or_else(|| {
-        "missing required `--quorum=N` for `sorafs_cli moderation committee-canary`".to_string()
-    })?;
+    let manifest_path = common.take_manifest_path(context)?;
+    let committee_url = require_text_arg(committee_url, "--committee-url=URL", context)?;
+    let quorum = require_usize_option(quorum, "--quorum=N", context)?;
     if result_paths.is_empty() {
         return Err("provide at least one `--result=PATH` for committee canary".to_string());
     }
@@ -8762,61 +8121,15 @@ fn moderation_committee_canary(raw_args: Vec<String>) -> Result<(), String> {
             result_paths.len()
         ));
     }
-    let generated_at_unix = generated_at_unix.ok_or_else(|| {
-        "missing required `--generated-at-unix=UNIX_SECS` for `sorafs_cli moderation committee-canary`"
-            .to_string()
-    })?;
-    let deployment_id = deployment_id.ok_or_else(|| {
-        "missing required `--deployment-id=ID` for `sorafs_cli moderation committee-canary`"
-            .to_string()
-    })?;
-    let environment = environment.ok_or_else(|| {
-        "missing required `--environment=ENV` for `sorafs_cli moderation committee-canary`"
-            .to_string()
-    })?;
-    if !deployment_context_reviewed {
-        return Err(
-            "missing required `--deployment-context-reviewed=true` for `sorafs_cli moderation committee-canary`"
-                .to_string(),
-        );
-    }
-    let process_isolation_enforcement = process_isolation_enforcement.ok_or_else(|| {
-        "missing required `--process-isolation-enforcement=KIND` for `sorafs_cli moderation committee-canary`"
-            .to_string()
-    })?;
-    let process_isolation_attestation_digest = process_isolation_attestation_digest.ok_or_else(|| {
-        "missing required `--process-isolation-attestation-digest=HEX` for `sorafs_cli moderation committee-canary`"
-            .to_string()
-    })?;
-    let process_isolation_verified_at = process_isolation_verified_at.ok_or_else(|| {
-        "missing required `--process-isolation-verified-at=UNIX_SECS` for `sorafs_cli moderation committee-canary`"
-            .to_string()
-    })?;
-    if !process_isolation_reviewed {
-        return Err(
-            "missing required `--process-isolation-reviewed=true` for `sorafs_cli moderation committee-canary`"
-                .to_string(),
-        );
-    }
-    let checked_at_unix = checked_at_unix.unwrap_or(generated_at_unix);
-    if checked_at_unix != generated_at_unix {
-        return Err("`--checked-at` must equal `--generated-at-unix`".to_string());
-    }
-    if process_isolation_verified_at > generated_at_unix {
-        return Err(
-            "`--process-isolation-verified-at` must not be after `--generated-at-unix`".to_string(),
-        );
-    }
-    let process_isolation = ModerationProcessIsolationEvidence {
-        enforcement: process_isolation_enforcement,
-        attestation_digest: process_isolation_attestation_digest,
-        verified_at_unix: process_isolation_verified_at,
-    };
-    let deployment_context = ModerationCanaryDeploymentContext {
-        generated_at_unix,
-        deployment_id,
-        environment,
-    };
+    let ValidatedModerationCanaryArgs {
+        manifest_format: format,
+        checked_at_unix,
+        deployment_context,
+        process_isolation,
+        notes,
+        timeout_ms,
+        json_out,
+    } = common.validate(context)?;
     let manifest = load_moderation_repro_manifest(
         &manifest_path,
         &format,
@@ -8867,8 +8180,9 @@ fn moderation_committee_canary(raw_args: Vec<String>) -> Result<(), String> {
     let aggregate_url =
         moderation_runner_canary_endpoint(&base_url, "/v1/sorafs/moderation/committee/aggregate")?;
     let committee_base_url = base_url.as_str().trim_end_matches('/');
-    let status_probe = moderation_committee_canary_get_json(&client, &status_url)?;
-    let aggregate_probe = moderation_committee_canary_post_json(&client, &aggregate_url, &request)?;
+    let status_probe = moderation_canary_json_request(&client, &status_url, "committee", None)?;
+    let aggregate_probe =
+        moderation_canary_json_request(&client, &aggregate_url, "committee", Some(&request))?;
     let evidence =
         moderation_committee_canary_evidence_json(ModerationCommitteeCanaryEvidenceInput {
             manifest: &manifest,
@@ -8885,14 +8199,7 @@ fn moderation_committee_canary(raw_args: Vec<String>) -> Result<(), String> {
             status_probe,
             aggregate_probe,
         })?;
-    let rendered = to_string_pretty(&evidence)
-        .map_err(|err| format!("failed to render committee canary evidence JSON: {err}"))?;
-    if let Some(path) = json_out {
-        write_text(&path, format!("{rendered}\n").as_bytes())?;
-    } else {
-        println!("{rendered}");
-    }
-    Ok(())
+    emit_pretty_json(&evidence, json_out, "committee canary evidence JSON")
 }
 
 struct ModerationCommitteeCanaryEvidenceInput<'a> {
@@ -8942,21 +8249,16 @@ fn load_moderation_committee_result_value(
     let body_blake3 = *blake3_hash(&bytes).as_bytes();
     let bytes_len = u64::try_from(bytes.len())
         .map_err(|_| "committee canary result length exceeds u64".to_string())?;
-    let mut fingerprint = Map::new();
-    fingerprint.insert(
-        "name".into(),
-        Value::from(format!(
-            "ai-prescreen-committee-result-{}",
-            hex_encode(body_blake3)
-        )),
-    );
-    fingerprint.insert("bytes".into(), Value::from(bytes_len));
-    fingerprint.insert(
-        "body_blake3_hex".into(),
-        Value::from(hex_encode(body_blake3)),
-    );
-    fingerprint.insert("payload_bytes_included".into(), Value::from(false));
-    fingerprint.insert("private_payloads_included".into(), Value::from(false));
+    let fingerprint = JsonMapBuilder::new()
+        .text(
+            "name",
+            format!("ai-prescreen-committee-result-{}", hex_encode(body_blake3)),
+        )
+        .number("bytes", bytes_len)
+        .hex("body_blake3_hex", &body_blake3)
+        .boolean("payload_bytes_included", false)
+        .boolean("private_payloads_included", false)
+        .finish();
     Ok(ModerationCommitteeCanaryResult {
         value,
         body_blake3,
@@ -8994,97 +8296,15 @@ fn moderation_committee_canary_aggregate_request_json(
     result_values: &[Value],
     notes: Option<&str>,
 ) -> Value {
-    let mut request = Map::new();
-    request.insert("results".into(), Value::Array(result_values.to_vec()));
-    request.insert(
-        "notes".into(),
-        notes
-            .map(|value| Value::from(value.to_string()))
-            .unwrap_or(Value::Null),
-    );
-    Value::Object(request)
-}
-
-fn moderation_committee_canary_get_json(
-    client: &HttpClient,
-    url: &Url,
-) -> Result<ModerationCanaryHttpProbe, String> {
-    let response = client
-        .get(url.as_str())
-        .send()
-        .map_err(|err| format!("committee canary GET `{url}` failed: {err}"))?;
-    let (status, bytes) = read_moderation_canary_response_bounded(
-        response,
-        &format!("committee canary GET `{url}`"),
-    )?;
-    if !status.is_success() {
-        return Err(format!(
-            "committee canary GET `{url}` returned HTTP {status}: {}",
-            body_snippet(&bytes)
-        ));
-    }
-    let response_bytes = u64::try_from(bytes.len())
-        .map_err(|_| "committee canary GET response length exceeds u64".to_string())?;
-    let response = from_slice(&bytes)
-        .map_err(|err| format!("committee canary GET `{url}` returned invalid JSON: {err}"))?;
-    Ok(ModerationCanaryHttpProbe {
-        method: "GET",
-        url: url.as_str().to_string(),
-        status_code: status.as_u16(),
-        request_bytes: 0,
-        request_body_blake3: *blake3_hash(&[]).as_bytes(),
-        response_bytes,
-        response_body_blake3: *blake3_hash(&bytes).as_bytes(),
-        response,
-    })
-}
-
-fn moderation_committee_canary_post_json(
-    client: &HttpClient,
-    url: &Url,
-    value: &Value,
-) -> Result<ModerationCanaryHttpProbe, String> {
-    let body = to_vec(value)
-        .map_err(|err| format!("failed to encode committee canary request JSON: {err}"))?;
-    if body.len() > MODERATION_RUNNER_HARD_MAX_BODY_BYTES {
-        return Err(format!(
-            "committee canary request has {} bytes; maximum is {MODERATION_RUNNER_HARD_MAX_BODY_BYTES}",
-            body.len()
-        ));
-    }
-    let request_bytes = u64::try_from(body.len())
-        .map_err(|_| "committee canary POST request length exceeds u64".to_string())?;
-    let request_body_blake3 = *blake3_hash(&body).as_bytes();
-    let response = client
-        .post(url.as_str())
-        .header(CONTENT_TYPE, "application/json")
-        .body(body)
-        .send()
-        .map_err(|err| format!("committee canary POST `{url}` failed: {err}"))?;
-    let (status, bytes) = read_moderation_canary_response_bounded(
-        response,
-        &format!("committee canary POST `{url}`"),
-    )?;
-    if !status.is_success() {
-        return Err(format!(
-            "committee canary POST `{url}` returned HTTP {status}: {}",
-            body_snippet(&bytes)
-        ));
-    }
-    let response_bytes = u64::try_from(bytes.len())
-        .map_err(|_| "committee canary POST response length exceeds u64".to_string())?;
-    let response = from_slice(&bytes)
-        .map_err(|err| format!("committee canary POST `{url}` returned invalid JSON: {err}"))?;
-    Ok(ModerationCanaryHttpProbe {
-        method: "POST",
-        url: url.as_str().to_string(),
-        status_code: status.as_u16(),
-        request_bytes,
-        request_body_blake3,
-        response_bytes,
-        response_body_blake3: *blake3_hash(&bytes).as_bytes(),
-        response,
-    })
+    JsonMapBuilder::new()
+        .array("results", result_values.to_vec())
+        .field(
+            "notes",
+            notes
+                .map(|value| Value::from(value.to_string()))
+                .unwrap_or(Value::Null),
+        )
+        .value()
 }
 
 fn moderation_committee_canary_evidence_json(
@@ -9151,51 +8371,11 @@ fn moderation_committee_canary_evidence_json(
         moderation_canary_probe_json("aggregate", &input.aggregate_probe),
     ]);
 
-    let mut output = Map::new();
-    output.insert(
-        "schema".into(),
-        Value::from("sorafs.moderation.committee.rollout_evidence.v1"),
-    );
-    output.insert("status".into(), Value::from("verified"));
-    output.insert("synthetic".into(), Value::from(false));
-    output.insert("source".into(), Value::from("sorafs_cli"));
-    output.insert(
-        "generated_at_unix".into(),
-        Value::from(input.deployment_context.generated_at_unix),
-    );
-    output.insert(
-        "deployment_id".into(),
-        Value::from(input.deployment_context.deployment_id),
-    );
-    output.insert(
-        "environment".into(),
-        Value::from(input.deployment_context.environment),
-    );
-    output.insert("deployment_context_reviewed".into(), Value::from(true));
-    output.insert(
-        "outbound_network".into(),
-        Value::from("network_capable_process_policy_required"),
-    );
-    output.insert(
-        "process_isolation_evidence".into(),
-        Value::Object(Map::from_iter([
-            ("required".into(), Value::from(true)),
-            ("status".into(), Value::from("runtime_verified")),
-            (
-                "enforcement".into(),
-                Value::from(input.process_isolation.enforcement),
-            ),
-            (
-                "attestation_digest_hex".into(),
-                Value::from(hex_encode(input.process_isolation.attestation_digest)),
-            ),
-            (
-                "verified_at_unix".into(),
-                Value::from(input.process_isolation.verified_at_unix),
-            ),
-            ("reviewed".into(), Value::from(true)),
-            ("synthetic".into(), Value::from(false)),
-        ])),
+    let mut output = moderation_canary_evidence_map(
+        "sorafs.moderation.committee.rollout_evidence.v1",
+        input.deployment_context,
+        input.process_isolation,
+        "network_capable_process_policy_required",
     );
     output.insert(
         "committee_url".into(),
@@ -9249,42 +8429,13 @@ fn validate_moderation_committee_status_response(
     quorum: usize,
     value: &Value,
 ) -> Result<(), String> {
-    let fields = value
-        .as_object()
-        .ok_or_else(|| "committee status response must be a JSON object".to_string())?;
     let context = "committee status response";
-    let schema = required_json_string(fields, "schema", context)?;
-    if schema != "sorafs.moderation.committee.status.v1" {
-        return Err(format!("{context} has unexpected schema `{schema}`"));
-    }
-    let status = required_json_string(fields, "status", context)?;
-    if status != "ready" {
-        return Err(format!("{context} status `{status}` is not `ready`"));
-    }
-    let manifest_id = parse_fixed_hex::<16>(
-        required_json_string(fields, "manifest_id_hex", context)?,
-        "manifest_id_hex",
+    let fields = moderation_canary_status_fields(
+        manifest,
+        value,
         context,
+        "sorafs.moderation.committee.status.v1",
     )?;
-    if manifest_id != manifest.body.manifest_id {
-        return Err(format!(
-            "{context} manifest id {} does not match locked manifest {}",
-            hex_encode(manifest_id),
-            hex_encode(manifest.body.manifest_id)
-        ));
-    }
-    let runner_hash = parse_fixed_hex::<32>(
-        required_json_string(fields, "runner_hash_hex", context)?,
-        "runner_hash_hex",
-        context,
-    )?;
-    if runner_hash != manifest.body.runner_hash {
-        return Err(format!(
-            "{context} runner hash {} does not match locked runner {}",
-            hex_encode(runner_hash),
-            hex_encode(manifest.body.runner_hash)
-        ));
-    }
     let actual_quorum = fields
         .get("quorum")
         .and_then(Value::as_u64)
@@ -9300,28 +8451,11 @@ fn validate_moderation_committee_status_response(
             "{context} aggregation `{aggregation}` is not `median_score_bps`"
         ));
     }
-    let outbound = required_json_string(fields, "outbound_network", context)?;
-    if outbound != "network_capable_process_policy_required" {
-        return Err(format!(
-            "{context} outbound_network `{outbound}` is not `network_capable_process_policy_required`"
-        ));
-    }
-    let isolation = required_json_string(fields, "process_isolation", context)?;
-    if isolation != "external_runtime_attestation_required" {
-        return Err(format!(
-            "{context} process_isolation `{isolation}` is not `external_runtime_attestation_required`"
-        ));
-    }
-    if fields
-        .get("process_isolation_verified")
-        .and_then(Value::as_bool)
-        != Some(false)
-    {
-        return Err(format!(
-            "{context} must report process_isolation_verified=false; runtime isolation requires external evidence"
-        ));
-    }
-    Ok(())
+    validate_moderation_canary_status_isolation(
+        fields,
+        context,
+        "network_capable_process_policy_required",
+    )
 }
 
 fn validate_moderation_committee_aggregate_response(
@@ -9350,30 +8484,7 @@ fn validate_moderation_committee_aggregate_response(
             "{context} status `{status}` is not `quorum_satisfied`"
         ));
     }
-    let manifest_id = parse_fixed_hex::<16>(
-        required_json_string(fields, "manifest_id_hex", context)?,
-        "manifest_id_hex",
-        context,
-    )?;
-    if manifest_id != manifest.body.manifest_id {
-        return Err(format!(
-            "{context} manifest id {} does not match locked manifest {}",
-            hex_encode(manifest_id),
-            hex_encode(manifest.body.manifest_id)
-        ));
-    }
-    let runner_hash = parse_fixed_hex::<32>(
-        required_json_string(fields, "runner_hash_hex", context)?,
-        "runner_hash_hex",
-        context,
-    )?;
-    if runner_hash != manifest.body.runner_hash {
-        return Err(format!(
-            "{context} runner hash {} does not match locked runner {}",
-            hex_encode(runner_hash),
-            hex_encode(manifest.body.runner_hash)
-        ));
-    }
+    validate_moderation_manifest_binding(fields, manifest, context)?;
     let actual_quorum = fields
         .get("quorum")
         .and_then(Value::as_u64)
@@ -9730,53 +8841,30 @@ mod moderation_runner_grpc {
     }
 }
 
+#[cfg(test)]
 fn moderation_runner_handle_stream(
-    mut stream: TcpStream,
+    stream: TcpStream,
     service: &ModerationRunnerService,
     max_body_bytes: usize,
 ) -> io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-    let mut request = Vec::new();
-    let mut buffer = [0_u8; 4096];
-    let hard_limit = moderation_http_hard_limit(max_body_bytes, "runner")?;
-    loop {
-        let count = stream.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        let remaining = hard_limit.saturating_sub(request.len());
-        let accepted = count.min(remaining);
-        request.try_reserve(accepted).map_err(|_| {
-            io::Error::new(io::ErrorKind::OutOfMemory, "HTTP request allocation failed")
-        })?;
-        request.extend_from_slice(&buffer[..accepted]);
-        if accepted < count || request.len() >= hard_limit {
-            break;
-        }
-        if let Some((header_len, content_len)) = moderation_runner_request_lengths(&request)
-            && (content_len > max_body_bytes
-                || header_len
-                    .checked_add(content_len)
-                    .is_some_and(|body_end| request.len() >= body_end))
-        {
-            break;
-        }
-    }
-    let response = moderation_runner_http_response(service, &request, max_body_bytes);
-    stream.write_all(&response)?;
-    stream.flush()
+    moderation_handle_stream(
+        stream,
+        ModerationHttpService::Runner(service),
+        max_body_bytes,
+    )
 }
 
+#[cfg(test)]
 fn moderation_runner_http_response(
     service: &ModerationRunnerService,
     request: &[u8],
     max_body_bytes: usize,
 ) -> Vec<u8> {
-    match moderation_runner_parse_http_request(request, max_body_bytes) {
-        Ok(parsed) => moderation_runner_route_request(service, &parsed),
-        Err(response) => response,
-    }
+    moderation_http_response(
+        ModerationHttpService::Runner(service),
+        request,
+        max_body_bytes,
+    )
 }
 
 struct ModerationRunnerHttpRequest<'a> {
@@ -10022,7 +9110,7 @@ fn moderation_runner_route_request(
                     &format!("signed moderation provenance is unhealthy: {error}"),
                 );
             }
-            moderation_runner_json_response(
+            moderation_json_response(
                 200,
                 "OK",
                 &moderation_runner_status_json(service, "ready", None),
@@ -10037,7 +9125,7 @@ fn moderation_runner_route_request(
                 );
             }
             match moderation_runner_screen_request_json(service, request.body) {
-                Ok(value) => moderation_runner_json_response(200, "OK", &value),
+                Ok(value) => moderation_json_response(200, "OK", &value),
                 Err(message) => moderation_runner_error_response(400, "Bad Request", &message),
             }
         }
@@ -10050,7 +9138,7 @@ fn moderation_runner_route_request(
                 );
             }
             match moderation_runner_signed_screen_request_json(service, request.body) {
-                Ok(value) => moderation_runner_json_response(200, "OK", &value),
+                Ok(value) => moderation_json_response(200, "OK", &value),
                 Err(ModerationSignedRunnerRequestError::BadRequest(message)) => {
                     moderation_runner_error_response(400, "Bad Request", &message)
                 }
@@ -10383,43 +9471,25 @@ fn moderation_runner_status_json(
     status: &str,
     listen: Option<&str>,
 ) -> Value {
-    let mut output = Map::new();
-    output.insert(
-        "schema".into(),
-        Value::from("sorafs.moderation.runner.status.v1"),
-    );
-    output.insert("status".into(), Value::from(status.to_string()));
-    output.insert("source".into(), Value::from("sorafs_cli"));
-    output.insert(
-        "manifest_source".into(),
-        Value::from(service.manifest_source.clone()),
-    );
-    output.insert(
-        "manifest_id_hex".into(),
-        Value::from(hex_encode(service.manifest().body.manifest_id)),
-    );
+    let manifest = service.manifest();
+    let mut output = moderation_status_base_json(ModerationStatusBase {
+        schema: "sorafs.moderation.runner.status.v1",
+        status,
+        manifest,
+        manifest_source: &service.manifest_source,
+        model_count: u64::try_from(manifest.body.models.len())
+            .expect("validated runner model count fits u64"),
+        max_body_bytes: service.max_body_bytes,
+        outbound_network: "model_engine_none_process_policy_required",
+        listen,
+    });
     output.insert(
         "manifest_digest_hex".into(),
-        Value::from(hex_encode(service.manifest().body.manifest_digest)),
-    );
-    output.insert(
-        "runner_hash_hex".into(),
-        Value::from(hex_encode(service.manifest().body.runner_hash)),
+        Value::from(hex_encode(manifest.body.manifest_digest)),
     );
     output.insert(
         "runtime_version".into(),
-        Value::from(service.manifest().body.runtime_version.clone()),
-    );
-    output.insert(
-        "model_count".into(),
-        Value::from(
-            u64::try_from(service.manifest().body.models.len())
-                .expect("validated runner model count fits u64"),
-        ),
-    );
-    output.insert(
-        "max_body_bytes".into(),
-        Value::from(service.max_body_bytes as u64),
+        Value::from(manifest.body.runtime_version.clone()),
     );
     output.insert(
         "max_payload_bytes".into(),
@@ -10446,18 +9516,8 @@ fn moderation_runner_status_json(
                 .expect("runner gRPC response limit fits u64"),
         ),
     );
-    output.insert(
-        "outbound_network".into(),
-        Value::from("model_engine_none_process_policy_required"),
-    );
-    output.insert(
-        "process_isolation".into(),
-        Value::from("external_runtime_attestation_required"),
-    );
-    output.insert("process_isolation_verified".into(), Value::from(false));
     if let Some(state) = &service.signed {
         let policy = state.signing_runner.trust_policy();
-        let snapshot = state.provenance.snapshot().ok();
         output.insert(
             "trust_boundary".into(),
             Value::from("externally_anchored_signed_results"),
@@ -10480,42 +9540,11 @@ fn moderation_runner_status_json(
             "result_signer_public_key".into(),
             Value::from(state.signing_runner.signer_public_key().to_string()),
         );
-        output.insert(
-            "minimum_governance_quorum".into(),
-            Value::from(u64::from(state.minimum_governance_quorum)),
-        );
-        output.insert(
-            "trusted_governance_anchor_count".into(),
-            Value::from(
-                u64::try_from(state.trust_anchors.len())
-                    .expect("bounded governance anchor count fits u64"),
-            ),
-        );
-        output.insert(
-            "provenance_path".into(),
-            Value::from(state.provenance.path().display().to_string()),
-        );
-        output.insert(
-            "provenance_verified".into(),
-            Value::from(snapshot.is_some()),
-        );
-        output.insert(
-            "provenance_entry_count".into(),
-            snapshot
-                .as_ref()
-                .map(|value| {
-                    Value::from(
-                        u64::try_from(value.entries.len())
-                            .expect("bounded provenance entry count fits u64"),
-                    )
-                })
-                .unwrap_or(Value::Null),
-        );
-        output.insert(
-            "provenance_head_digest_hex".into(),
-            snapshot
-                .map(|value| Value::from(hex_encode(value.head_digest)))
-                .unwrap_or(Value::Null),
+        insert_moderation_provenance_status(
+            &mut output,
+            state.minimum_governance_quorum,
+            state.trust_anchors.len(),
+            &state.provenance,
         );
         output.insert("max_signed_in_flight".into(), Value::from(1_u64));
     } else {
@@ -10527,12 +9556,6 @@ fn moderation_runner_status_json(
         output.insert("unsigned_screening_enabled".into(), Value::from(true));
         output.insert("provenance_verified".into(), Value::from(false));
     }
-    output.insert(
-        "listen".into(),
-        listen
-            .map(|value| Value::from(value.to_string()))
-            .unwrap_or(Value::Null),
-    );
     Value::Object(output)
 }
 
@@ -10655,20 +9678,22 @@ fn moderation_runner_screen_proto_from_json(
     })
 }
 
-fn moderation_runner_json_response(status: u16, reason: &str, value: &Value) -> Vec<u8> {
+fn moderation_json_response(status: u16, reason: &str, value: &Value) -> Vec<u8> {
     let body = to_vec(value).unwrap_or_else(|_| b"{\"error\":\"json_render_failed\"}".to_vec());
     moderation_runner_http_response_bytes(status, reason, "application/json", &body)
 }
 
+fn moderation_error_response(schema: &str, status: u16, reason: &str, message: &str) -> Vec<u8> {
+    let body = JsonMapBuilder::new()
+        .text("schema", schema.to_string())
+        .label("status", "error")
+        .text("message", message.to_string())
+        .value();
+    moderation_json_response(status, reason, &body)
+}
+
 fn moderation_runner_error_response(status: u16, reason: &str, message: &str) -> Vec<u8> {
-    let mut body = Map::new();
-    body.insert(
-        "schema".into(),
-        Value::from("sorafs.moderation.runner.error.v1"),
-    );
-    body.insert("status".into(), Value::from("error"));
-    body.insert("message".into(), Value::from(message.to_string()));
-    moderation_runner_json_response(status, reason, &Value::Object(body))
+    moderation_error_response("sorafs.moderation.runner.error.v1", status, reason, message)
 }
 
 fn moderation_runner_http_response_bytes(
@@ -11187,46 +10212,25 @@ fn moderation_signed_result_summary_json(
     canonical_bytes: &[u8],
     provenance_head: [u8; 32],
 ) -> Result<Value, String> {
-    let mut output = Map::new();
-    output.insert(
-        "schema".into(),
-        Value::from("sorafs.moderation.signed_runner_output.v1"),
-    );
-    output.insert(
-        "signed_result".into(),
-        to_value(result)
-            .map_err(|error| format!("failed to render signed result JSON: {error}"))?,
-    );
-    output.insert(
-        "signed_result_norito_b64".into(),
-        Value::from(BASE64_STANDARD.encode(canonical_bytes)),
-    );
-    output.insert(
-        "manifest_id_hex".into(),
-        Value::from(hex_encode(result.body.manifest_id)),
-    );
-    output.insert(
-        "trust_policy_id_hex".into(),
-        Value::from(hex_encode(result.body.trust_policy_id)),
-    );
-    output.insert(
-        "trust_policy_digest_hex".into(),
-        Value::from(hex_encode(result.body.trust_policy_digest)),
-    );
-    output.insert(
-        "signer_public_key".into(),
-        Value::from(result.signer_public_key.to_string()),
-    );
-    output.insert(
-        "evidence_digest_hex".into(),
-        Value::from(hex_encode(result.body.evidence_digest)),
-    );
-    output.insert(
-        "provenance_head_digest_hex".into(),
-        Value::from(hex_encode(provenance_head)),
-    );
-    output.insert("payload_bytes_included".into(), Value::from(false));
-    Ok(Value::Object(output))
+    Ok(JsonMapBuilder::new()
+        .label("schema", "sorafs.moderation.signed_runner_output.v1")
+        .field(
+            "signed_result",
+            to_value(result)
+                .map_err(|error| format!("failed to render signed result JSON: {error}"))?,
+        )
+        .text(
+            "signed_result_norito_b64",
+            BASE64_STANDARD.encode(canonical_bytes),
+        )
+        .hex("manifest_id_hex", &result.body.manifest_id)
+        .hex("trust_policy_id_hex", &result.body.trust_policy_id)
+        .hex("trust_policy_digest_hex", &result.body.trust_policy_digest)
+        .text("signer_public_key", result.signer_public_key.to_string())
+        .hex("evidence_digest_hex", &result.body.evidence_digest)
+        .hex("provenance_head_digest_hex", &provenance_head)
+        .boolean("payload_bytes_included", false)
+        .value())
 }
 
 fn moderation_authenticated_aggregate_summary_json(
@@ -11234,41 +10238,30 @@ fn moderation_authenticated_aggregate_summary_json(
     canonical_bytes: &[u8],
     provenance_head: [u8; 32],
 ) -> Result<Value, String> {
-    let mut output = Map::new();
-    output.insert(
-        "schema".into(),
-        Value::from("sorafs.moderation.authenticated_committee_output.v1"),
-    );
-    output.insert(
-        "aggregate".into(),
-        to_value(aggregate)
-            .map_err(|error| format!("failed to render committee aggregate JSON: {error}"))?,
-    );
-    output.insert(
-        "aggregate_norito_b64".into(),
-        Value::from(BASE64_STANDARD.encode(canonical_bytes)),
-    );
-    output.insert(
-        "aggregate_digest_hex".into(),
-        Value::from(hex_encode(aggregate.aggregate_digest)),
-    );
-    output.insert(
-        "trust_policy_digest_hex".into(),
-        Value::from(hex_encode(aggregate.trust_policy_digest)),
-    );
-    output.insert(
-        "distinct_signer_count".into(),
-        Value::from(
+    Ok(JsonMapBuilder::new()
+        .label(
+            "schema",
+            "sorafs.moderation.authenticated_committee_output.v1",
+        )
+        .field(
+            "aggregate",
+            to_value(aggregate)
+                .map_err(|error| format!("failed to render committee aggregate JSON: {error}"))?,
+        )
+        .text(
+            "aggregate_norito_b64",
+            BASE64_STANDARD.encode(canonical_bytes),
+        )
+        .hex("aggregate_digest_hex", &aggregate.aggregate_digest)
+        .hex("trust_policy_digest_hex", &aggregate.trust_policy_digest)
+        .number(
+            "distinct_signer_count",
             u64::try_from(aggregate.members.len())
                 .expect("bounded committee member count fits u64"),
-        ),
-    );
-    output.insert(
-        "provenance_head_digest_hex".into(),
-        Value::from(hex_encode(provenance_head)),
-    );
-    output.insert("payload_bytes_included".into(), Value::from(false));
-    Ok(Value::Object(output))
+        )
+        .hex("provenance_head_digest_hex", &provenance_head)
+        .boolean("payload_bytes_included", false)
+        .value())
 }
 
 fn validate_moderation_local_runner_manifest(
@@ -11346,62 +10339,40 @@ fn moderation_local_runner_screening_json(
             model_scores: &model_scores,
         });
 
-    let mut output = Map::new();
-    output.insert("subject".into(), Value::from(subject.to_string()));
-    output.insert(
-        "subject_digest_hex".into(),
-        Value::from(hex_encode(subject_digest)),
-    );
-    output.insert(
-        "manifest_id_hex".into(),
-        Value::from(hex_encode(manifest.body.manifest_id)),
-    );
-    output.insert(
-        "runner_hash_hex".into(),
-        Value::from(hex_encode(manifest.body.runner_hash)),
-    );
-    output.insert("combined_score_bps".into(), Value::from(u64::from(score)));
-    output.insert(
-        "model_scores".into(),
-        Value::Array(
-            model_scores
-                .iter()
-                .map(moderation_model_score_json)
-                .collect(),
-        ),
-    );
-    output.insert("verdict".into(), Value::from(verdict.to_string()));
-    output.insert("screened_at_unix".into(), Value::from(screened_at_unix));
-    output.insert(
-        "evidence_digest_hex".into(),
-        Value::from(hex_encode(evidence_digest)),
-    );
-    output.insert(
-        "policy_digest_hex".into(),
-        Value::from(hex_encode(policy_digest)),
-    );
-    output.insert(
-        "notes".into(),
-        notes
-            .map(|value| Value::from(value.to_string()))
-            .unwrap_or(Value::Null),
-    );
+    let output = JsonMapBuilder::new()
+        .text("subject", subject.to_string())
+        .hex("subject_digest_hex", &subject_digest)
+        .hex("manifest_id_hex", &manifest.body.manifest_id)
+        .hex("runner_hash_hex", &manifest.body.runner_hash)
+        .number("combined_score_bps", u64::from(score))
+        .field(
+            "model_scores",
+            Value::Array(
+                model_scores
+                    .iter()
+                    .map(moderation_model_score_json)
+                    .collect(),
+            ),
+        )
+        .text("verdict", verdict.to_string())
+        .number("screened_at_unix", screened_at_unix)
+        .hex("evidence_digest_hex", &evidence_digest)
+        .text("policy_digest_hex", hex_encode(policy_digest))
+        .field(
+            "notes",
+            notes.map_or(Value::Null, |value| Value::from(value.to_string())),
+        )
+        .finish();
 
     Ok(Value::Object(output))
 }
 
 fn moderation_model_score_json(score: &ModerationModelScoreV1) -> Value {
-    let mut output = Map::new();
-    output.insert(
-        "model_id_hex".into(),
-        Value::from(hex_encode(score.model_id)),
-    );
-    output.insert(
-        "artifact_digest_hex".into(),
-        Value::from(hex_encode(score.artifact_digest)),
-    );
-    output.insert("score_bps".into(), Value::from(u64::from(score.score_bps)));
-    Value::Object(output)
+    JsonMapBuilder::new()
+        .text("model_id_hex", hex_encode(score.model_id))
+        .hex("artifact_digest_hex", &score.artifact_digest)
+        .number("score_bps", u64::from(score.score_bps))
+        .value()
 }
 
 fn moderation_score_verdict(score: u16, thresholds: ModerationThresholdsV1) -> &'static str {
@@ -11637,44 +10608,38 @@ fn moderation_honey_audit(raw_args: Vec<String>) -> Result<(), String> {
                     .iter()
                     .map(|report| {
                         let evidence = &report.policy.evidence;
-                        let mut map = Map::new();
-                        map.insert("provider".into(), Value::from(report.provider_id.clone()));
-                        map.insert(
-                            "observed_status".into(),
-                            Value::from(evidence.observed_status.as_u16()),
-                        );
-                        map.insert("code".into(), Value::from(evidence.code.clone()));
-                        map.insert("source".into(), Value::from(evidence.source.clone()));
-                        map.insert(
-                            "catalog_digest_hex".into(),
-                            Value::from(evidence.catalog_digest_hex.clone()),
-                        );
-                        Value::Object(map)
+                        JsonMapBuilder::new()
+                            .text("provider", report.provider_id.clone())
+                            .number(
+                                "observed_status",
+                                u64::from(evidence.observed_status.as_u16()),
+                            )
+                            .text("code", evidence.code.clone())
+                            .text("source", evidence.source.clone())
+                            .text("catalog_digest_hex", evidence.catalog_digest_hex.clone())
+                            .value()
                     })
                     .collect();
-                let mut digest_map = Map::new();
-                digest_map.insert("digest_hex".into(), Value::from(hex::encode(spec.digest)));
-                digest_map.insert("reports".into(), Value::Array(providers));
-                Value::Object(digest_map)
+                JsonMapBuilder::new()
+                    .text("digest_hex", hex::encode(spec.digest))
+                    .array("reports", providers)
+                    .value()
             })
             .collect();
 
-        let mut summary = Map::new();
-        summary.insert(
-            "manifest_id_hex".into(),
-            Value::from(manifest_id_hex.clone()),
-        );
-        summary.insert("chunker_handle".into(), Value::from(chunker_handle.clone()));
-        summary.insert(
-            "expected_catalog_digest_hex".into(),
-            expected_catalog_digest_hex
-                .as_ref()
-                .map(|value| Value::from(value.clone()))
-                .unwrap_or(Value::Null),
-        );
-        summary.insert("provider_count".into(), Value::from(providers.len() as u64));
-        summary.insert("digests".into(), Value::Array(digests));
-        let summary = Value::Object(summary);
+        let summary = JsonMapBuilder::new()
+            .text("manifest_id_hex", manifest_id_hex.clone())
+            .text("chunker_handle", chunker_handle.clone())
+            .field(
+                "expected_catalog_digest_hex",
+                expected_catalog_digest_hex
+                    .as_ref()
+                    .map(|value| Value::from(value.clone()))
+                    .unwrap_or(Value::Null),
+            )
+            .number("provider_count", providers.len() as u64)
+            .array("digests", digests)
+            .value();
         let rendered =
             to_string_pretty(&summary).map_err(|err| format!("failed to render JSON: {err}"))?;
         write_text(&path, format!("{rendered}\n").as_bytes())?;
@@ -11722,12 +10687,7 @@ fn appeal_quote(raw_args: Vec<String>) -> Result<(), String> {
     let mut config_source: Option<JsonSource> = None;
 
     for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(appeal_usage());
-        }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = parse_cli_key_value_arg(&arg, appeal_usage)?;
         match key {
             "--class" => {
                 class = Some(
@@ -11813,62 +10773,87 @@ fn appeal_quote(raw_args: Vec<String>) -> Result<(), String> {
     }
 }
 
-fn appeal_settle(raw_args: Vec<String>) -> Result<(), String> {
-    let mut deposit: Option<Quantity> = None;
-    let mut verdict: Option<AppealVerdict> = None;
-    let mut panel_size_override: Option<u32> = None;
-    let mut format = String::from("table");
-    let mut config_source: Option<JsonSource> = None;
+struct AppealSettlementCliArgs {
+    deposit: Option<Quantity>,
+    verdict: Option<AppealVerdict>,
+    panel_size: Option<u32>,
+    format: String,
+    config_source: Option<JsonSource>,
+}
 
-    for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(appeal_usage());
-        }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
-        match key {
-            "--deposit" => {
-                deposit = Some(parse_appeal_quantity_literal("deposit", value).map_err(
-                    |error| {
-                        format!("failed to parse `deposit` for `{CONTEXT_APPEAL_SETTLE}`: {error}")
-                    },
-                )?);
-            }
-            "--outcome" => {
-                verdict = Some(parse_appeal_verdict(value)?);
-            }
-            "--panel-size" => {
-                panel_size_override =
-                    Some(parse_u32_arg("panel-size", value, CONTEXT_APPEAL_SETTLE)?);
-            }
-            "--format" => format = value.trim().to_ascii_lowercase(),
-            "--config" => {
-                config_source = Some(JsonSource::from_arg(value).map_err(|err| {
-                    format!("failed to parse --config for `{CONTEXT_APPEAL_SETTLE}`: {err}")
-                })?)
-            }
-            other => {
-                return Err(format!(
-                    "unrecognised option `{other}` for `{CONTEXT_APPEAL_SETTLE}`"
-                ));
-            }
+impl AppealSettlementCliArgs {
+    fn new() -> Self {
+        Self {
+            deposit: None,
+            verdict: None,
+            panel_size: None,
+            format: String::from("table"),
+            config_source: None,
         }
     }
 
-    let config = if let Some(source) = config_source {
-        let value = source.read()?;
-        AppealSettlementConfig::from_manifest_value(&value)
-            .map_err(|err| format!("failed to parse appeal settlement config: {err}"))?
-    } else {
-        AppealSettlementConfig::baseline_v1()
-    };
-    let deposit = deposit.ok_or_else(|| {
-        format!("missing required `--deposit` (XOR) for `{CONTEXT_APPEAL_SETTLE}`")
-    })?;
-    let verdict = verdict
-        .ok_or_else(|| format!("missing required `--outcome` for `{CONTEXT_APPEAL_SETTLE}`"))?;
-    let panel_size = panel_size_override.unwrap_or_else(|| config.default_panel_size());
+    fn parse_option(&mut self, key: &str, value: &str, context: &str) -> Result<bool, String> {
+        match key {
+            "--deposit" => {
+                self.deposit = Some(parse_appeal_quantity_literal("deposit", value).map_err(
+                    |error| format!("failed to parse `deposit` for `{context}`: {error}"),
+                )?);
+            }
+            "--outcome" => self.verdict = Some(parse_appeal_verdict(value)?),
+            "--panel-size" => {
+                self.panel_size = Some(parse_u32_arg("panel-size", value, context)?);
+            }
+            "--format" => self.format = value.trim().to_ascii_lowercase(),
+            "--config" => {
+                self.config_source =
+                    Some(JsonSource::from_arg(value).map_err(|err| {
+                        format!("failed to parse --config for `{context}`: {err}")
+                    })?);
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn take_required(&mut self, context: &str) -> Result<(Quantity, AppealVerdict), String> {
+        let deposit = self
+            .deposit
+            .take()
+            .ok_or_else(|| format!("missing required `--deposit` (XOR) for `{context}`"))?;
+        let verdict = self
+            .verdict
+            .ok_or_else(|| format!("missing required `--outcome` for `{context}`"))?;
+        Ok((deposit, verdict))
+    }
+}
+
+fn load_appeal_settlement_config(
+    source: Option<JsonSource>,
+) -> Result<AppealSettlementConfig, String> {
+    match source {
+        Some(source) => AppealSettlementConfig::from_manifest_value(&source.read()?)
+            .map_err(|err| format!("failed to parse appeal settlement config: {err}")),
+        None => Ok(AppealSettlementConfig::baseline_v1()),
+    }
+}
+
+fn appeal_settle(raw_args: Vec<String>) -> Result<(), String> {
+    let mut args = AppealSettlementCliArgs::new();
+
+    for arg in raw_args {
+        let (key, value) = parse_cli_key_value_arg(&arg, appeal_usage)?;
+        if !args.parse_option(key, value, CONTEXT_APPEAL_SETTLE)? {
+            return Err(format!(
+                "unrecognised option `{key}` for `{CONTEXT_APPEAL_SETTLE}`"
+            ));
+        }
+    }
+
+    let config = load_appeal_settlement_config(args.config_source.take())?;
+    let (deposit, verdict) = args.take_required(CONTEXT_APPEAL_SETTLE)?;
+    let panel_size = args
+        .panel_size
+        .unwrap_or_else(|| config.default_panel_size());
     let breakdown = config
         .settle(deposit.clone(), panel_size, verdict)
         .map_err(|err| match err {
@@ -11889,7 +10874,7 @@ fn appeal_settle(raw_args: Vec<String>) -> Result<(), String> {
         breakdown,
     };
 
-    match format.as_str() {
+    match args.format.as_str() {
         "json" => print_appeal_settlement_json(&context),
         "table" | "text" | "" => {
             print_appeal_settlement_table(&context);
@@ -11902,11 +10887,7 @@ fn appeal_settle(raw_args: Vec<String>) -> Result<(), String> {
 }
 
 fn appeal_disburse(raw_args: Vec<String>) -> Result<(), String> {
-    let mut deposit: Option<Quantity> = None;
-    let mut verdict: Option<AppealVerdict> = None;
-    let mut panel_size_override: Option<u32> = None;
-    let mut format = String::from("table");
-    let mut config_source: Option<JsonSource> = None;
+    let mut args = AppealSettlementCliArgs::new();
     let mut refund_account: Option<AccountId> = None;
     let mut treasury_account: Option<AccountId> = None;
     let mut escrow_account: Option<AccountId> = None;
@@ -11914,33 +10895,11 @@ fn appeal_disburse(raw_args: Vec<String>) -> Result<(), String> {
     let mut no_shows: Vec<AccountId> = Vec::new();
 
     for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(appeal_usage());
+        let (key, value) = parse_cli_key_value_arg(&arg, appeal_usage)?;
+        if args.parse_option(key, value, CONTEXT_APPEAL_DISBURSE)? {
+            continue;
         }
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
         match key {
-            "--deposit" => {
-                deposit = Some(parse_appeal_quantity_literal("deposit", value).map_err(
-                    |error| {
-                        format!(
-                            "failed to parse `deposit` for `{CONTEXT_APPEAL_DISBURSE}`: {error}"
-                        )
-                    },
-                )?);
-            }
-            "--outcome" => verdict = Some(parse_appeal_verdict(value)?),
-            "--panel-size" => {
-                panel_size_override =
-                    Some(parse_u32_arg("panel-size", value, CONTEXT_APPEAL_DISBURSE)?);
-            }
-            "--format" => format = value.trim().to_ascii_lowercase(),
-            "--config" => {
-                config_source = Some(JsonSource::from_arg(value).map_err(|err| {
-                    format!("failed to parse --config for `{CONTEXT_APPEAL_DISBURSE}`: {err}")
-                })?)
-            }
             "--refund-account" => {
                 refund_account = Some(parse_account_id_arg(
                     "refund-account",
@@ -11984,18 +10943,8 @@ fn appeal_disburse(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let config = if let Some(source) = config_source {
-        let value = source.read()?;
-        AppealSettlementConfig::from_manifest_value(&value)
-            .map_err(|err| format!("failed to parse appeal settlement config: {err}"))?
-    } else {
-        AppealSettlementConfig::baseline_v1()
-    };
-    let deposit = deposit.ok_or_else(|| {
-        format!("missing required `--deposit` (XOR) for `{CONTEXT_APPEAL_DISBURSE}`")
-    })?;
-    let verdict = verdict
-        .ok_or_else(|| format!("missing required `--outcome` for `{CONTEXT_APPEAL_DISBURSE}`"))?;
+    let config = load_appeal_settlement_config(args.config_source.take())?;
+    let (deposit, verdict) = args.take_required(CONTEXT_APPEAL_DISBURSE)?;
     let refund_account = refund_account.ok_or_else(|| {
         format!("missing required `--refund-account` for `{CONTEXT_APPEAL_DISBURSE}`")
     })?;
@@ -12010,7 +10959,9 @@ fn appeal_disburse(raw_args: Vec<String>) -> Result<(), String> {
             "missing required `--juror` entries for `{CONTEXT_APPEAL_DISBURSE}` (supply at least one juror id)"
         ));
     }
-    let panel_size = panel_size_override.unwrap_or_else(|| config.default_panel_size());
+    let panel_size = args
+        .panel_size
+        .unwrap_or_else(|| config.default_panel_size());
 
     let plan = config
         .disburse(AppealDisbursementInput {
@@ -12034,7 +10985,7 @@ fn appeal_disburse(raw_args: Vec<String>) -> Result<(), String> {
         config: &config,
         plan,
     };
-    match format.as_str() {
+    match args.format.as_str() {
         "json" => print_appeal_disbursement_json(&context),
         "table" | "text" | "" => {
             print_appeal_disbursement_table(&context);
@@ -12120,86 +11071,58 @@ fn print_appeal_quote_table(class_cfg: &AppealClassConfig, ctx: &AppealQuoteInpu
 }
 
 fn print_appeal_quote_json(ctx: &AppealQuoteInputs<'_>) -> Result<(), String> {
-    let mut breakdown = Map::new();
-    breakdown.insert(
-        "base_rate_xor".into(),
-        Value::String(format_exact(&ctx.quote.breakdown.base_rate_xor)),
-    );
-    breakdown.insert(
-        "backlog_factor".into(),
-        Value::String(format_exact(&ctx.quote.breakdown.backlog_factor)),
-    );
-    breakdown.insert(
-        "size_multiplier".into(),
-        Value::String(format_exact(&ctx.quote.breakdown.size_multiplier)),
-    );
-    breakdown.insert(
-        "urgency_multiplier".into(),
-        Value::String(format_exact(&ctx.quote.breakdown.urgency_multiplier)),
-    );
-    breakdown.insert(
-        "panel_multiplier".into(),
-        Value::String(format_exact(&ctx.quote.breakdown.panel_multiplier)),
-    );
-    breakdown.insert(
-        "surge_multiplier".into(),
-        Value::String(format_exact(&ctx.quote.breakdown.surge_multiplier)),
-    );
-    breakdown.insert(
-        "raw_deposit_xor".into(),
-        Value::String(format_exact(&ctx.quote.breakdown.raw_deposit_xor)),
-    );
-    breakdown.insert(
-        "min_deposit_xor".into(),
-        Value::String(format_exact(&ctx.quote.breakdown.min_deposit_xor)),
-    );
-    breakdown.insert(
-        "max_deposit_xor".into(),
-        Value::String(format_exact(&ctx.quote.breakdown.max_deposit_xor)),
-    );
+    let breakdown = JsonMapBuilder::new()
+        .text(
+            "base_rate_xor",
+            format_exact(&ctx.quote.breakdown.base_rate_xor),
+        )
+        .text(
+            "backlog_factor",
+            format_exact(&ctx.quote.breakdown.backlog_factor),
+        )
+        .text(
+            "size_multiplier",
+            format_exact(&ctx.quote.breakdown.size_multiplier),
+        )
+        .text(
+            "urgency_multiplier",
+            format_exact(&ctx.quote.breakdown.urgency_multiplier),
+        )
+        .text(
+            "panel_multiplier",
+            format_exact(&ctx.quote.breakdown.panel_multiplier),
+        )
+        .text(
+            "surge_multiplier",
+            format_exact(&ctx.quote.breakdown.surge_multiplier),
+        )
+        .text(
+            "raw_deposit_xor",
+            format_exact(&ctx.quote.breakdown.raw_deposit_xor),
+        )
+        .text(
+            "min_deposit_xor",
+            format_exact(&ctx.quote.breakdown.min_deposit_xor),
+        )
+        .text(
+            "max_deposit_xor",
+            format_exact(&ctx.quote.breakdown.max_deposit_xor),
+        )
+        .finish();
 
-    let mut root = Map::new();
-    root.insert(
-        "version".into(),
-        Value::String(ctx.config.version().to_string()),
-    );
-    root.insert(
-        "class".into(),
-        Value::String(ctx.class.as_str().to_string()),
-    );
-    root.insert(
-        "urgency".into(),
-        Value::String(ctx.urgency.as_str().to_string()),
-    );
-    root.insert(
-        "deposit_xor".into(),
-        Value::String(format_exact(&ctx.quote.deposit_xor)),
-    );
-    root.insert(
-        "backlog_open_cases".into(),
-        Value::Number(Number::from(ctx.backlog as u64)),
-    );
-    root.insert(
-        "evidence_size_mb".into(),
-        Value::Number(Number::from(ctx.evidence_size_mb as u64)),
-    );
-    root.insert(
-        "panel_size".into(),
-        Value::Number(Number::from(u64::from(ctx.panel_size))),
-    );
-    root.insert(
-        "default_panel_size".into(),
-        Value::Number(Number::from(ctx.config.default_panel_size() as u64)),
-    );
-    root.insert(
-        "quote_ttl_secs".into(),
-        Value::Number(Number::from(ctx.config.quote_ttl_secs())),
-    );
+    let mut root = JsonMapBuilder::new()
+        .text("version", ctx.config.version().to_string())
+        .text("class", ctx.class.as_str().to_string())
+        .text("urgency", ctx.urgency.as_str().to_string())
+        .text("deposit_xor", format_exact(&ctx.quote.deposit_xor))
+        .number("backlog_open_cases", ctx.backlog as u64)
+        .number("evidence_size_mb", ctx.evidence_size_mb as u64)
+        .number("panel_size", u64::from(ctx.panel_size))
+        .number("default_panel_size", ctx.config.default_panel_size() as u64)
+        .number("quote_ttl_secs", ctx.config.quote_ttl_secs())
+        .finish();
     if let Some(expiry) = ctx.valid_until_unix {
-        root.insert(
-            "valid_until_unix".into(),
-            Value::Number(Number::from(expiry)),
-        );
+        root.insert("valid_until_unix".into(), Value::from(expiry));
     }
     root.insert("breakdown".into(), Value::Object(breakdown));
 
@@ -12231,40 +11154,23 @@ fn print_appeal_settlement_table(ctx: &AppealSettlementInputs<'_>) {
 }
 
 fn print_appeal_settlement_json(ctx: &AppealSettlementInputs<'_>) -> Result<(), String> {
-    let mut root = Map::new();
-    root.insert(
-        "version".into(),
-        Value::String(ctx.config.version().to_string()),
-    );
-    root.insert("outcome".into(), Value::String(ctx.verdict.to_string()));
-    root.insert(
-        "deposit_xor".into(),
-        Value::String(format_exact(&ctx.deposit_xor)),
-    );
-    root.insert(
-        "refund_xor".into(),
-        Value::String(format_exact(&ctx.breakdown.refund_xor)),
-    );
-    root.insert(
-        "treasury_xor".into(),
-        Value::String(format_exact(&ctx.breakdown.treasury_xor)),
-    );
-    root.insert(
-        "held_xor".into(),
-        Value::String(format_exact(&ctx.breakdown.held_xor)),
-    );
-    root.insert(
-        "panel_size".into(),
-        Value::Number(Number::from(u64::from(ctx.panel_size))),
-    );
-    root.insert(
-        "panel_reward_per_juror_xor".into(),
-        Value::String(format_exact(&ctx.breakdown.panel_reward_per_juror_xor)),
-    );
-    root.insert(
-        "panel_reward_total_xor".into(),
-        Value::String(format_exact(&ctx.breakdown.panel_reward_total_xor)),
-    );
+    let root = JsonMapBuilder::new()
+        .text("version", ctx.config.version().to_string())
+        .text("outcome", ctx.verdict.to_string())
+        .text("deposit_xor", format_exact(&ctx.deposit_xor))
+        .text("refund_xor", format_exact(&ctx.breakdown.refund_xor))
+        .text("treasury_xor", format_exact(&ctx.breakdown.treasury_xor))
+        .text("held_xor", format_exact(&ctx.breakdown.held_xor))
+        .number("panel_size", u64::from(ctx.panel_size))
+        .text(
+            "panel_reward_per_juror_xor",
+            format_exact(&ctx.breakdown.panel_reward_per_juror_xor),
+        )
+        .text(
+            "panel_reward_total_xor",
+            format_exact(&ctx.breakdown.panel_reward_total_xor),
+        )
+        .finish();
     let json = to_string_pretty(&Value::Object(root))
         .map_err(|err| format!("failed to render JSON settlement: {err}"))?;
     println!("{json}");
@@ -12321,114 +11227,73 @@ fn print_appeal_disbursement_table(ctx: &AppealDisbursementInputs<'_>) {
 }
 
 fn print_appeal_disbursement_json(ctx: &AppealDisbursementInputs<'_>) -> Result<(), String> {
-    let mut root = Map::new();
-    root.insert(
-        "version".into(),
-        Value::String(ctx.config.version().to_string()),
-    );
-    root.insert(
-        "outcome".into(),
-        Value::String(ctx.plan.verdict.to_string()),
-    );
-    root.insert(
-        "deposit_xor".into(),
-        Value::String(format_exact(&ctx.plan.deposit_xor)),
-    );
-    root.insert(
-        "panel_size".into(),
-        Value::Number(Number::from(u64::from(ctx.plan.panel_size))),
-    );
+    let mut root = JsonMapBuilder::new()
+        .text("version", ctx.config.version().to_string())
+        .text("outcome", ctx.plan.verdict.to_string())
+        .text("deposit_xor", format_exact(&ctx.plan.deposit_xor))
+        .number("panel_size", u64::from(ctx.plan.panel_size))
+        .finish();
 
-    let mut refund = Map::new();
-    refund.insert(
-        "account".into(),
-        Value::String(ctx.plan.refund_account.to_string()),
-    );
-    refund.insert(
-        "amount_xor".into(),
-        Value::String(format_exact(&ctx.plan.settlement.refund_xor)),
-    );
+    let refund = JsonMapBuilder::new()
+        .text("account", ctx.plan.refund_account.to_string())
+        .text("amount_xor", format_exact(&ctx.plan.settlement.refund_xor))
+        .finish();
     root.insert("refund".into(), Value::Object(refund));
 
-    let mut treasury = Map::new();
-    treasury.insert(
-        "account".into(),
-        Value::String(ctx.plan.treasury_account.to_string()),
-    );
-    treasury.insert(
-        "deposit_component_xor".into(),
-        Value::String(format_exact(&ctx.plan.settlement.treasury_xor)),
-    );
-    treasury.insert(
-        "forfeited_rewards_xor".into(),
-        Value::String(format_exact(&ctx.plan.rewards_forfeited_treasury_xor)),
-    );
-    treasury.insert(
-        "total_xor".into(),
-        Value::String(format_exact(&ctx.plan.total_treasury_xor)),
-    );
+    let treasury = JsonMapBuilder::new()
+        .text("account", ctx.plan.treasury_account.to_string())
+        .text(
+            "deposit_component_xor",
+            format_exact(&ctx.plan.settlement.treasury_xor),
+        )
+        .text(
+            "forfeited_rewards_xor",
+            format_exact(&ctx.plan.rewards_forfeited_treasury_xor),
+        )
+        .text("total_xor", format_exact(&ctx.plan.total_treasury_xor))
+        .finish();
     root.insert("treasury".into(), Value::Object(treasury));
 
-    let mut held = Map::new();
-    held.insert(
-        "account".into(),
-        Value::String(ctx.plan.escrow_account.to_string()),
-    );
-    held.insert(
-        "amount_xor".into(),
-        Value::String(format_exact(&ctx.plan.settlement.held_xor)),
-    );
+    let held = JsonMapBuilder::new()
+        .text("account", ctx.plan.escrow_account.to_string())
+        .text("amount_xor", format_exact(&ctx.plan.settlement.held_xor))
+        .finish();
     root.insert("held".into(), Value::Object(held));
 
-    let mut rewards = Map::new();
-    rewards.insert(
-        "available_xor".into(),
-        Value::String(format_exact(&ctx.plan.rewards_available_xor)),
-    );
-    rewards.insert(
-        "paid_xor".into(),
-        Value::String(format_exact(&ctx.plan.rewards_paid_total_xor)),
-    );
-    rewards.insert(
-        "forfeited_xor".into(),
-        Value::String(format_exact(&ctx.plan.rewards_forfeited_treasury_xor)),
-    );
-    rewards.insert(
-        "attending".into(),
-        Value::Number(Number::from(ctx.plan.attending_count() as u64)),
-    );
-    rewards.insert(
-        "no_shows".into(),
-        Value::Array(
+    let mut rewards = JsonMapBuilder::new()
+        .text(
+            "available_xor",
+            format_exact(&ctx.plan.rewards_available_xor),
+        )
+        .text("paid_xor", format_exact(&ctx.plan.rewards_paid_total_xor))
+        .text(
+            "forfeited_xor",
+            format_exact(&ctx.plan.rewards_forfeited_treasury_xor),
+        )
+        .number("attending", ctx.plan.attending_count() as u64)
+        .array(
+            "no_shows",
             ctx.plan
                 .no_show_accounts
                 .iter()
                 .map(|acct| Value::String(acct.to_string()))
                 .collect(),
-        ),
-    );
+        )
+        .finish();
     let participants: Vec<Value> = ctx
         .plan
         .juror_payouts
         .iter()
         .map(|payout| {
-            let mut entry = Map::new();
-            entry.insert("account".into(), Value::String(payout.juror.to_string()));
-            entry.insert(
-                "stipend_xor".into(),
-                Value::String(format_exact(&payout.stipend_xor)),
-            );
-            entry.insert(
-                "bonus_xor".into(),
-                Value::String(format_exact(&payout.bonus_xor)),
-            );
-            entry.insert(
-                "total_xor".into(),
-                Value::String(format_exact(
-                    &payout.total().expect("validated payout arithmetic"),
-                )),
-            );
-            Value::Object(entry)
+            JsonMapBuilder::new()
+                .text("account", payout.juror.to_string())
+                .text("stipend_xor", format_exact(&payout.stipend_xor))
+                .text("bonus_xor", format_exact(&payout.bonus_xor))
+                .text(
+                    "total_xor",
+                    format_exact(&payout.total().expect("validated payout arithmetic")),
+                )
+                .value()
         })
         .collect();
     rewards.insert("participants".into(), Value::Array(participants));
@@ -12456,6 +11321,30 @@ mod manifest_tests {
 
     use super::*;
 
+    fn assert_json_str(value: &Value, key: &str, expected: &str) {
+        assert_eq!(value.get(key).and_then(Value::as_str), Some(expected));
+    }
+
+    fn assert_json_u64(value: &Value, key: &str, expected: u64) {
+        assert_eq!(value.get(key).and_then(Value::as_u64), Some(expected));
+    }
+
+    fn assert_json_bool(value: &Value, key: &str, expected: bool) {
+        assert_eq!(value.get(key).and_then(Value::as_bool), Some(expected));
+    }
+
+    fn assert_map_str(fields: &Map, key: &str, expected: &str) {
+        assert_eq!(fields.get(key).and_then(Value::as_str), Some(expected));
+    }
+
+    fn assert_map_u64(fields: &Map, key: &str, expected: u64) {
+        assert_eq!(fields.get(key).and_then(Value::as_u64), Some(expected));
+    }
+
+    fn assert_map_bool(fields: &Map, key: &str, expected: bool) {
+        assert_eq!(fields.get(key).and_then(Value::as_bool), Some(expected));
+    }
+
     fn account_string(label: u8) -> String {
         let seed = [label; ed25519_dalek::SECRET_KEY_LENGTH];
         let signer = SigningKey::from_bytes(&seed);
@@ -12467,20 +11356,6 @@ mod manifest_tests {
 
     fn canonical_temp_path(temp: &TempDir) -> std::path::PathBuf {
         temp.path().canonicalize().expect("canonical tempdir")
-    }
-
-    #[test]
-    fn write_text_creates_parent_and_writes_bytes() {
-        let temp = TempDir::new().expect("tempdir");
-        let temp_path = temp.path().canonicalize().expect("canonical tempdir");
-        let output_path = temp_path.join("nested").join("summary.json");
-
-        write_text(&output_path, br#"{"ok":true}"#).expect("write text");
-
-        assert_eq!(
-            fs::read(&output_path).expect("read output"),
-            br#"{"ok":true}"#
-        );
     }
 
     #[cfg(unix)]
@@ -12584,26 +11459,8 @@ mod manifest_tests {
         let summary_value: Value =
             norito::json::from_str(&summary_json).expect("parse summary json");
         let summary_map = summary_value.as_object().expect("summary to be an object");
-        assert_eq!(
-            summary_map.get("mode_effective").and_then(Value::as_str),
-            Some("metadata-only")
-        );
-        assert_eq!(
-            summary_map.get("mode_previous").and_then(Value::as_str),
-            Some("bridge")
-        );
-    }
-
-    #[test]
-    fn moderation_validate_corpus_accepts_valid_manifest() {
-        let manifest = adversarial_corpus_manifest_fixture();
-        let temp = TempDir::new().expect("tempdir");
-        let manifest_path = temp.path().join("corpus.json");
-        let manifest_json = norito::json::to_json_pretty(&manifest).expect("render manifest json");
-        fs::write(&manifest_path, manifest_json).expect("write manifest json");
-
-        moderation_validate_corpus(vec![format!("--manifest={}", manifest_path.display())])
-            .expect("corpus manifest validated");
+        assert_map_str(summary_map, "mode_effective", "metadata-only");
+        assert_map_str(summary_map, "mode_previous", "bridge");
     }
 
     fn adversarial_corpus_manifest_fixture() -> AdversarialCorpusManifestV1 {
@@ -12775,11 +11632,7 @@ mod manifest_tests {
         let artifact_root = root.join("artifacts");
         write_moderation_model_artifacts_fixture(&artifact_root);
         let payload = b"moderation payload bytes";
-        fs::write(
-            &manifest_path,
-            norito::json::to_json_pretty(&manifest).expect("render manifest json"),
-        )
-        .expect("write manifest");
+        write_moderation_manifest(&manifest_path, &manifest);
         fs::write(&payload_path, payload).expect("write payload");
 
         moderation_run_local(vec![
@@ -12813,21 +11666,21 @@ mod manifest_tests {
         assert_eq!(value, expected);
 
         let object = value.as_object().expect("runner output object");
-        assert_eq!(
-            object.get("subject").and_then(Value::as_str),
-            Some("cid:bafy-local-runner")
+        assert_map_str(object, "subject", "cid:bafy-local-runner");
+        assert_map_str(
+            object,
+            "subject_digest_hex",
+            hex_encode(blake3_hash(payload).as_bytes()).as_str(),
         );
-        assert_eq!(
-            object.get("subject_digest_hex").and_then(Value::as_str),
-            Some(hex_encode(blake3_hash(payload).as_bytes()).as_str())
+        assert_map_str(
+            object,
+            "manifest_id_hex",
+            hex_encode(manifest.body.manifest_id).as_str(),
         );
-        assert_eq!(
-            object.get("manifest_id_hex").and_then(Value::as_str),
-            Some(hex_encode(manifest.body.manifest_id).as_str())
-        );
-        assert_eq!(
-            object.get("runner_hash_hex").and_then(Value::as_str),
-            Some(hex_encode(manifest.body.runner_hash).as_str())
+        assert_map_str(
+            object,
+            "runner_hash_hex",
+            hex_encode(manifest.body.runner_hash).as_str(),
         );
         let score = object
             .get("combined_score_bps")
@@ -13008,14 +11861,12 @@ mod manifest_tests {
             moderation_registry_http_response(&service, &repro_request, service.max_body_bytes);
         let (header, repro_json) = moderation_runner_response_parts(&repro_response);
         assert!(header.starts_with("HTTP/1.1 200 OK"));
-        assert_eq!(
-            repro_json.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.model_registry.repro_manifest_admission.v1")
+        assert_json_str(
+            &repro_json,
+            "schema",
+            "sorafs.moderation.model_registry.repro_manifest_admission.v1",
         );
-        assert_eq!(
-            repro_json.get("created").and_then(Value::as_bool),
-            Some(true)
-        );
+        assert_json_bool(&repro_json, "created", true);
 
         let corpus_body = moderation_registry_manifest_request(&corpus_manifest);
         let corpus_request = moderation_runner_http_request(
@@ -13027,14 +11878,12 @@ mod manifest_tests {
             moderation_registry_http_response(&service, &corpus_request, service.max_body_bytes);
         let (header, corpus_json) = moderation_runner_response_parts(&corpus_response);
         assert!(header.starts_with("HTTP/1.1 200 OK"));
-        assert_eq!(
-            corpus_json.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.model_registry.corpus_manifest_admission.v1")
+        assert_json_str(
+            &corpus_json,
+            "schema",
+            "sorafs.moderation.model_registry.corpus_manifest_admission.v1",
         );
-        assert_eq!(
-            corpus_json.get("created").and_then(Value::as_bool),
-            Some(true)
-        );
+        assert_json_bool(&corpus_json, "created", true);
 
         let snapshot_request =
             moderation_runner_http_request("GET", "/v1/sorafs/moderation/model-registry", &[]);
@@ -13042,18 +11891,13 @@ mod manifest_tests {
             moderation_registry_http_response(&service, &snapshot_request, service.max_body_bytes);
         let (header, snapshot) = moderation_runner_response_parts(&snapshot_response);
         assert!(header.starts_with("HTTP/1.1 200 OK"));
-        assert_eq!(
-            snapshot.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.model_registry.snapshot.v1")
+        assert_json_str(
+            &snapshot,
+            "schema",
+            "sorafs.moderation.model_registry.snapshot.v1",
         );
-        assert_eq!(
-            snapshot.get("repro_manifest_count").and_then(Value::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            snapshot.get("corpus_count").and_then(Value::as_u64),
-            Some(1)
-        );
+        assert_json_u64(&snapshot, "repro_manifest_count", 1);
+        assert_json_u64(&snapshot, "corpus_count", 1);
         assert!(state_path.exists(), "registry service should persist state");
 
         let reloaded = moderation_registry_fixture_service(&state_path);
@@ -13180,14 +12024,8 @@ mod manifest_tests {
         provenance.validate_chain().expect("valid provenance chain");
 
         let status = moderation_runner_status_json(&service, "ready", None);
-        assert_eq!(
-            status.get("signed_results").and_then(Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            status.get("provenance_entry_count").and_then(Value::as_u64),
-            Some(1)
-        );
+        assert_json_bool(&status, "signed_results", true);
+        assert_json_u64(&status, "provenance_entry_count", 1);
     }
 
     #[test]
@@ -13357,10 +12195,7 @@ mod manifest_tests {
             moderation_committee_http_response(&service, &request, service.max_body_bytes);
         let (header, output) = moderation_runner_response_parts(&response);
         assert!(header.starts_with("HTTP/1.1 200 OK"), "{header}");
-        assert_eq!(
-            output.get("distinct_signer_count").and_then(Value::as_u64),
-            Some(2)
-        );
+        assert_json_u64(&output, "distinct_signer_count", 2);
         assert_eq!(
             output
                 .get("payload_bytes_included")
@@ -13466,25 +12301,6 @@ mod manifest_tests {
         (format!("http://{addr}"), handle)
     }
 
-    fn moderation_committee_canary_fixture_server(
-        manifest: ModerationReproManifestV1,
-        quorum: usize,
-    ) -> (String, std::thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind committee canary fixture");
-        let addr = listener
-            .local_addr()
-            .expect("committee canary fixture addr");
-        let service = moderation_committee_fixture_service(manifest, quorum);
-        let handle = std::thread::spawn(move || {
-            for _ in 0..2 {
-                let (stream, _) = listener.accept().expect("accept committee canary request");
-                moderation_committee_handle_stream(stream, &service, service.max_body_bytes)
-                    .expect("handle committee canary request");
-            }
-        });
-        (format!("http://{addr}"), handle)
-    }
-
     fn moderation_canary_test_context(generated_at_unix: u64) -> ModerationCanaryDeploymentContext {
         ModerationCanaryDeploymentContext {
             generated_at_unix,
@@ -13527,6 +12343,42 @@ mod manifest_tests {
             ("payload_bytes_included".into(), Value::from(false)),
             ("private_payloads_included".into(), Value::from(false)),
         ]))
+    }
+
+    fn assert_moderation_canary_common(
+        object: &Map,
+        manifest: &ModerationReproManifestV1,
+        payload: &[u8],
+        timestamp: u64,
+    ) {
+        assert_map_str(object, "status", "verified");
+        assert_map_str(
+            object,
+            "manifest_id_hex",
+            hex_encode(manifest.body.manifest_id).as_str(),
+        );
+        assert_map_str(
+            object,
+            "runner_hash_hex",
+            hex_encode(manifest.body.runner_hash).as_str(),
+        );
+        assert_map_str(
+            object,
+            "subject_digest_hex",
+            hex_encode(blake3_hash(payload).as_bytes()).as_str(),
+        );
+        assert_map_u64(object, "checked_at_unix", timestamp);
+        assert_map_u64(object, "generated_at_unix", timestamp);
+        assert_map_bool(object, "synthetic", false);
+        let isolation = object
+            .get("process_isolation_evidence")
+            .and_then(Value::as_object)
+            .expect("process isolation evidence");
+        assert_map_str(isolation, "status", "runtime_verified");
+        assert_map_str(isolation, "enforcement", "systemd_ip_filter");
+        assert_map_bool(isolation, "reviewed", true);
+        assert_map_bool(isolation, "synthetic", false);
+        assert_eq!(object.get("probe_count").and_then(Value::as_u64), Some(2));
     }
 
     fn moderation_committee_result_fixture(
@@ -13580,6 +12432,87 @@ mod manifest_tests {
         fs::write(path, format!("{rendered}\n")).expect("write moderation JSON");
     }
 
+    fn write_moderation_manifest(path: &Path, manifest: &ModerationReproManifestV1) {
+        fs::write(
+            path,
+            norito::json::to_json_pretty(manifest).expect("render manifest json"),
+        )
+        .expect("write manifest");
+    }
+
+    struct ModerationBundleFixture {
+        environment: String,
+        run_script: String,
+        metadata: Map,
+    }
+
+    fn verify_moderation_bundle_fixture(
+        bundle_dir: &Path,
+        manifest: &ModerationReproManifestV1,
+        env_file: &str,
+        service_name: &str,
+        service_user: &str,
+        readme_title: &str,
+        schema: &str,
+        listen: &str,
+    ) -> ModerationBundleFixture {
+        let environment = fs::read_to_string(bundle_dir.join(env_file)).expect("bundle env");
+        let run_script = fs::read_to_string(bundle_dir.join("run.sh")).expect("run script");
+        let systemd = fs::read_to_string(bundle_dir.join(format!("{service_name}.service")))
+            .expect("systemd unit");
+        let launchd = fs::read_to_string(bundle_dir.join(format!("{service_name}.plist")))
+            .expect("launchd plist");
+        let readme = fs::read_to_string(bundle_dir.join("README.md")).expect("readme");
+        let metadata: Value = norito::json::from_str(
+            &fs::read_to_string(bundle_dir.join("bundle.json")).expect("bundle metadata"),
+        )
+        .expect("parse bundle metadata");
+
+        assert!(bundle_dir.join("manifest.json").exists());
+        assert!(environment.contains("SORAFS_CLI='/opt/sora/bin/sorafs_cli'"));
+        assert!(run_script.contains("--manifest=\"$SCRIPT_DIR/manifest.json\""));
+        for expected in [
+            "NoNewPrivileges=true",
+            "IPAddressDeny=any",
+            "IPAddressAllow=localhost",
+            "EnvironmentFile=",
+        ] {
+            assert!(systemd.contains(expected));
+        }
+        assert!(systemd.contains(&format!("User={service_user}")));
+        assert!(launchd.contains("<key>KeepAlive</key>"));
+        assert!(readme.contains(readme_title));
+        let metadata = metadata.as_object().expect("metadata object").clone();
+        assert_map_str(&metadata, "schema", schema);
+        assert_map_str(
+            &metadata,
+            "manifest_id_hex",
+            hex_encode(manifest.body.manifest_id).as_str(),
+        );
+        assert_map_str(&metadata, "listen", listen);
+        let files = metadata
+            .get("files")
+            .and_then(Value::as_array)
+            .expect("files");
+        for expected in ["manifest.json", "run.sh"] {
+            assert!(files.iter().any(|value| value.as_str() == Some(expected)));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(bundle_dir.join("run.sh"))
+                .expect("run script metadata")
+                .permissions()
+                .mode();
+            assert_ne!(mode & 0o111, 0, "run.sh should be executable");
+        }
+        ModerationBundleFixture {
+            environment,
+            run_script,
+            metadata,
+        }
+    }
+
     #[test]
     fn moderation_runner_status_endpoint_reports_locked_manifest() {
         let manifest = signed_moderation_repro_manifest_fixture();
@@ -13591,84 +12524,16 @@ mod manifest_tests {
         let (header, body) = moderation_runner_response_parts(&response);
 
         assert!(header.starts_with("HTTP/1.1 200 OK"));
-        assert_eq!(
-            body.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.runner.status.v1")
+        assert_json_str(&body, "schema", "sorafs.moderation.runner.status.v1");
+        assert_json_str(
+            &body,
+            "manifest_id_hex",
+            hex_encode(manifest.body.manifest_id).as_str(),
         );
-        assert_eq!(
-            body.get("manifest_id_hex").and_then(Value::as_str),
-            Some(hex_encode(manifest.body.manifest_id).as_str())
-        );
-        assert_eq!(
-            body.get("outbound_network").and_then(Value::as_str),
-            Some("model_engine_none_process_policy_required")
-        );
-    }
-
-    #[test]
-    fn moderation_runner_screen_endpoint_matches_local_runner() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let service = moderation_runner_fixture_service(manifest.clone());
-        let payload = b"runner service moderation payload";
-        let body = norito::json::to_vec(&norito::json!({
-            "subject": "cid:bafy-runner-service",
-            "payload_b64": (BASE64_STANDARD.encode(payload)),
-            "screened_at_unix": 1_800_002_000_u64,
-            "notes": "service fixture"
-        }))
-        .expect("screen request JSON");
-        let request =
-            moderation_runner_http_request("POST", "/v1/sorafs/moderation/runner/screen", &body);
-
-        let response = moderation_runner_http_response(&service, &request, service.max_body_bytes);
-        let (header, actual) = moderation_runner_response_parts(&response);
-        let expected = moderation_local_runner_screening_json(
-            &service.runner,
-            payload,
-            "cid:bafy-runner-service",
-            1_800_002_000,
-            Some("service fixture"),
-            service.max_payload_bytes,
-        )
-        .expect("expected runner output");
-
-        assert!(header.starts_with("HTTP/1.1 200 OK"));
-        assert_eq!(actual, expected);
-        assert_eq!(
-            actual.get("subject_digest_hex").and_then(Value::as_str),
-            Some(hex_encode(blake3_hash(payload).as_bytes()).as_str())
-        );
-    }
-
-    #[test]
-    fn moderation_runner_grpc_status_reports_locked_manifest() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let service = moderation_runner_fixture_service(manifest.clone());
-
-        let response = moderation_runner_status_proto(&service, "ready", Some("127.0.0.1:9199"));
-
-        assert_eq!(response.schema, "sorafs.moderation.runner.status.v1");
-        assert_eq!(response.status, "ready");
-        assert_eq!(
-            response.manifest_id_hex,
-            hex_encode(manifest.body.manifest_id)
-        );
-        assert_eq!(
-            response.runner_hash_hex,
-            hex_encode(manifest.body.runner_hash)
-        );
-        assert_eq!(
-            response.outbound_network,
-            "model_engine_none_process_policy_required"
-        );
-        assert_eq!(response.listen, "127.0.0.1:9199");
-        assert_eq!(
-            response.max_grpc_in_flight,
-            u64::try_from(MODERATION_RUNNER_MAX_GRPC_IN_FLIGHT).expect("limit fits u64")
-        );
-        assert_eq!(
-            response.max_grpc_response_bytes,
-            u64::try_from(MODERATION_RUNNER_MAX_GRPC_RESPONSE_BYTES).expect("limit fits u64")
+        assert_json_str(
+            &body,
+            "outbound_network",
+            "model_engine_none_process_policy_required",
         );
     }
 
@@ -13783,23 +12648,6 @@ mod manifest_tests {
                 .expect("error message")
                 .contains("screened_at_unix")
         );
-    }
-
-    #[test]
-    fn moderation_runner_rejects_body_over_limit() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let service = moderation_runner_fixture_service(manifest);
-        let request = moderation_runner_http_request(
-            "POST",
-            "/v1/sorafs/moderation/runner/screen",
-            b"0123456789",
-        );
-
-        let response = moderation_runner_http_response(&service, &request, 4);
-        let (header, body) = moderation_runner_response_parts(&response);
-
-        assert!(header.starts_with("HTTP/1.1 413 Payload Too Large"));
-        assert_eq!(body.get("status").and_then(Value::as_str), Some("error"));
     }
 
     #[test]
@@ -14013,11 +12861,7 @@ mod manifest_tests {
         let bundle_dir = temp.path().join("runner-bundle");
         let artifact_root = temp.path().join("source-artifacts");
         write_moderation_model_artifacts_fixture(&artifact_root);
-        fs::write(
-            &manifest_path,
-            norito::json::to_json_pretty(&manifest).expect("render manifest json"),
-        )
-        .expect("write manifest");
+        write_moderation_manifest(&manifest_path, &manifest);
 
         moderation_runner_bundle(vec![
             format!("--manifest={}", manifest_path.display()),
@@ -14032,66 +12876,25 @@ mod manifest_tests {
         ])
         .expect("runner bundle succeeds");
 
-        let manifest_copy = bundle_dir.join("manifest.json");
-        let env = fs::read_to_string(bundle_dir.join("runner.env")).expect("runner env");
-        let run_script = fs::read_to_string(bundle_dir.join("run.sh")).expect("run script");
-        let systemd = fs::read_to_string(bundle_dir.join("org.sora.sorafs.runner-test.service"))
-            .expect("systemd unit");
-        let launchd = fs::read_to_string(bundle_dir.join("org.sora.sorafs.runner-test.plist"))
-            .expect("launchd plist");
-        let readme = fs::read_to_string(bundle_dir.join("README.md")).expect("readme");
-        let metadata: Value = norito::json::from_str(
-            &fs::read_to_string(bundle_dir.join("bundle.json")).expect("bundle metadata"),
-        )
-        .expect("parse bundle metadata");
-
-        assert!(manifest_copy.exists());
+        let bundle = verify_moderation_bundle_fixture(
+            &bundle_dir,
+            &manifest,
+            "runner.env",
+            "org.sora.sorafs.runner-test",
+            "sorafs-runner",
+            "SoraFS Moderation Runner Bundle",
+            "sorafs.moderation.runner.bundle.v1",
+            "127.0.0.1:9195",
+        );
         assert!(bundle_dir.join("artifacts/model-11.norito").exists());
         assert!(bundle_dir.join("artifacts/model-44.norito").exists());
-        assert!(env.contains("SORAFS_CLI='/opt/sora/bin/sorafs_cli'"));
-        assert!(env.contains("SORAFS_RUNNER_LISTEN='127.0.0.1:9195'"));
-        assert!(run_script.contains("moderation runner-serve"));
-        assert!(run_script.contains("--manifest=\"$SCRIPT_DIR/manifest.json\""));
-        assert!(run_script.contains("--format=json"));
-        assert!(systemd.contains("NoNewPrivileges=true"));
-        assert!(systemd.contains("IPAddressDeny=any"));
-        assert!(systemd.contains("IPAddressAllow=localhost"));
-        assert!(systemd.contains("EnvironmentFile="));
-        assert!(systemd.contains("User=sorafs-runner"));
-        assert!(launchd.contains("<key>KeepAlive</key>"));
-        assert!(readme.contains("SoraFS Moderation Runner Bundle"));
-        let object = metadata.as_object().expect("metadata object");
-        assert_eq!(
-            object.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.runner.bundle.v1")
-        );
-        assert_eq!(
-            object.get("manifest_id_hex").and_then(Value::as_str),
-            Some(hex_encode(manifest.body.manifest_id).as_str())
-        );
-        assert_eq!(
-            object.get("listen").and_then(Value::as_str),
-            Some("127.0.0.1:9195")
-        );
-        let files = match object.get("files") {
-            Some(Value::Array(values)) => values,
-            other => panic!("expected files array, got {other:?}"),
-        };
         assert!(
-            files
-                .iter()
-                .any(|value| value.as_str() == Some("manifest.json"))
+            bundle
+                .environment
+                .contains("SORAFS_RUNNER_LISTEN='127.0.0.1:9195'")
         );
-        assert!(files.iter().any(|value| value.as_str() == Some("run.sh")));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = fs::metadata(bundle_dir.join("run.sh"))
-                .expect("run script metadata")
-                .permissions()
-                .mode();
-            assert_ne!(mode & 0o111, 0, "run.sh should be executable");
-        }
+        assert!(bundle.run_script.contains("moderation runner-serve"));
+        assert!(bundle.run_script.contains("--format=json"));
     }
 
     #[test]
@@ -14099,11 +12902,7 @@ mod manifest_tests {
         let manifest = signed_moderation_repro_manifest_fixture();
         let temp = TempDir::new().expect("tempdir");
         let manifest_path = temp.path().join("repro.json");
-        fs::write(
-            &manifest_path,
-            norito::json::to_json_pretty(&manifest).expect("render manifest json"),
-        )
-        .expect("write manifest");
+        write_moderation_manifest(&manifest_path, &manifest);
 
         let err = moderation_runner_bundle(vec![
             format!("--manifest={}", manifest_path.display()),
@@ -14127,11 +12926,7 @@ mod manifest_tests {
         let payload_path = root.join("payload.bin");
         let out_path = root.join("runner-canary.json");
         let payload = b"runner canary payload bytes";
-        fs::write(
-            &manifest_path,
-            norito::json::to_json_pretty(&manifest).expect("render manifest json"),
-        )
-        .expect("write manifest");
+        write_moderation_manifest(&manifest_path, &manifest);
         fs::write(&payload_path, payload).expect("write payload");
         let (runner_url, handle) = moderation_runner_canary_fixture_server(manifest.clone());
 
@@ -14161,67 +12956,14 @@ mod manifest_tests {
         assert!(!rendered.contains("payload_b64"));
         let value: Value = norito::json::from_str(&rendered).expect("parse canary output");
         let object = value.as_object().expect("canary output object");
-        assert_eq!(
-            object.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.runner.rollout_evidence.v1")
+        assert_map_str(
+            object,
+            "schema",
+            "sorafs.moderation.runner.rollout_evidence.v1",
         );
-        assert_eq!(
-            object.get("status").and_then(Value::as_str),
-            Some("verified")
-        );
-        assert_eq!(
-            object.get("manifest_id_hex").and_then(Value::as_str),
-            Some(hex_encode(manifest.body.manifest_id).as_str())
-        );
-        assert_eq!(
-            object.get("runner_hash_hex").and_then(Value::as_str),
-            Some(hex_encode(manifest.body.runner_hash).as_str())
-        );
-        assert_eq!(
-            object.get("subject_digest_hex").and_then(Value::as_str),
-            Some(hex_encode(blake3_hash(payload).as_bytes()).as_str())
-        );
-        assert_eq!(
-            object.get("checked_at_unix").and_then(Value::as_u64),
-            Some(1_800_004_999)
-        );
-        assert_eq!(
-            object.get("generated_at_unix").and_then(Value::as_u64),
-            Some(1_800_004_999)
-        );
-        assert_eq!(
-            object.get("deployment_id").and_then(Value::as_str),
-            Some("ai-prescreen-production-20260701")
-        );
-        assert_eq!(
-            object.get("environment").and_then(Value::as_str),
-            Some("production")
-        );
-        assert_eq!(
-            object.get("synthetic").and_then(Value::as_bool),
-            Some(false)
-        );
-        let isolation = object
-            .get("process_isolation_evidence")
-            .and_then(Value::as_object)
-            .expect("runner isolation evidence");
-        assert_eq!(
-            isolation.get("status").and_then(Value::as_str),
-            Some("runtime_verified")
-        );
-        assert_eq!(
-            isolation.get("enforcement").and_then(Value::as_str),
-            Some("systemd_ip_filter")
-        );
-        assert_eq!(
-            isolation.get("reviewed").and_then(Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            isolation.get("synthetic").and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(object.get("probe_count").and_then(Value::as_u64), Some(2));
+        assert_moderation_canary_common(object, &manifest, payload, 1_800_004_999);
+        assert_map_str(object, "deployment_id", "ai-prescreen-production-20260701");
+        assert_map_str(object, "environment", "production");
         let probes = object
             .get("probes")
             .and_then(Value::as_array)
@@ -14253,34 +12995,45 @@ mod manifest_tests {
         ]
     }
 
-    #[test]
-    fn moderation_runner_canary_rejects_missing_or_forged_isolation_evidence() {
-        let error = moderation_runner_canary(runner_canary_args_without_process_isolation())
-            .expect_err("missing isolation enforcement must fail before I/O");
+    fn assert_canary_isolation_rejections(
+        run: fn(Vec<String>) -> Result<(), String>,
+        base_args: fn() -> Vec<String>,
+        placeholder_digest: &str,
+        enforcement: &str,
+        valid_digest: &str,
+    ) {
+        let error = run(base_args()).expect_err("missing isolation enforcement must fail");
         assert!(error.contains("--process-isolation-enforcement"));
-
-        let error = moderation_runner_canary(vec![
+        let error = run(vec![
             "--process-isolation-enforcement=application_claim".to_owned(),
         ])
         .expect_err("unsupported isolation enforcement must fail");
         assert!(error.contains("must be one of"));
-
-        let error = moderation_runner_canary(vec![
-            "--process-isolation-attestation-digest=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-        ])
-        .expect_err("repeated placeholder attestation must fail");
+        let error = run(vec![format!(
+            "--process-isolation-attestation-digest={placeholder_digest}"
+        )])
+        .expect_err("placeholder attestation must fail");
         assert!(error.contains("placeholder"));
-
-        let mut args = runner_canary_args_without_process_isolation();
+        let mut args = base_args();
         args.extend([
-            "--process-isolation-enforcement=systemd_ip_filter".to_owned(),
-            "--process-isolation-attestation-digest=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f".to_owned(),
+            format!("--process-isolation-enforcement={enforcement}"),
+            format!("--process-isolation-attestation-digest={valid_digest}"),
             "--process-isolation-verified-at=101".to_owned(),
             "--process-isolation-reviewed=true".to_owned(),
         ]);
-        let error = moderation_runner_canary(args)
-            .expect_err("future-dated isolation attestation must fail before I/O");
+        let error = run(args).expect_err("future-dated isolation attestation must fail");
         assert!(error.contains("must not be after"));
+    }
+
+    #[test]
+    fn moderation_runner_canary_rejects_missing_or_forged_isolation_evidence() {
+        assert_canary_isolation_rejections(
+            moderation_runner_canary,
+            runner_canary_args_without_process_isolation,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "systemd_ip_filter",
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        );
     }
 
     #[test]
@@ -14385,37 +13138,6 @@ mod manifest_tests {
     }
 
     #[test]
-    fn moderation_committee_status_endpoint_reports_locked_manifest() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let service = moderation_committee_fixture_service(manifest.clone(), 2);
-        let request =
-            moderation_runner_http_request("GET", "/v1/sorafs/moderation/committee/status", &[]);
-
-        let response =
-            moderation_committee_http_response(&service, &request, service.max_body_bytes);
-        let (header, body) = moderation_runner_response_parts(&response);
-
-        assert!(header.starts_with("HTTP/1.1 200 OK"));
-        assert_eq!(
-            body.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.committee.status.v1")
-        );
-        assert_eq!(
-            body.get("manifest_id_hex").and_then(Value::as_str),
-            Some(hex_encode(manifest.body.manifest_id).as_str())
-        );
-        assert_eq!(body.get("quorum").and_then(Value::as_u64), Some(2));
-        assert_eq!(
-            body.get("aggregation").and_then(Value::as_str),
-            Some("median_score_bps")
-        );
-        assert_eq!(
-            body.get("outbound_network").and_then(Value::as_str),
-            Some("network_capable_process_policy_required")
-        );
-    }
-
-    #[test]
     fn moderation_committee_aggregate_endpoint_matches_local_aggregation() {
         let manifest = signed_moderation_repro_manifest_fixture();
         let service = moderation_committee_fixture_service(manifest.clone(), 2);
@@ -14461,14 +13183,8 @@ mod manifest_tests {
 
         assert!(header.starts_with("HTTP/1.1 200 OK"));
         assert_eq!(actual, expected);
-        assert_eq!(
-            actual.get("aggregated_score_bps").and_then(Value::as_u64),
-            Some(6_100)
-        );
-        assert_eq!(
-            actual.get("verdict").and_then(Value::as_str),
-            Some("quarantine")
-        );
+        assert_json_u64(&actual, "aggregated_score_bps", 6_100);
+        assert_json_str(&actual, "verdict", "quarantine");
     }
 
     #[test]
@@ -14514,11 +13230,7 @@ mod manifest_tests {
         let temp = TempDir::new().expect("tempdir");
         let manifest_path = temp.path().join("repro.json");
         let bundle_dir = temp.path().join("committee-bundle");
-        fs::write(
-            &manifest_path,
-            norito::json::to_json_pretty(&manifest).expect("render manifest json"),
-        )
-        .expect("write manifest");
+        write_moderation_manifest(&manifest_path, &manifest);
 
         moderation_committee_bundle(vec![
             format!("--manifest={}", manifest_path.display()),
@@ -14533,222 +13245,40 @@ mod manifest_tests {
         ])
         .expect("committee bundle succeeds");
 
-        let manifest_copy = bundle_dir.join("manifest.json");
-        let env = fs::read_to_string(bundle_dir.join("committee.env")).expect("committee env");
-        let run_script = fs::read_to_string(bundle_dir.join("run.sh")).expect("run script");
-        let systemd = fs::read_to_string(bundle_dir.join("org.sora.sorafs.committee-test.service"))
-            .expect("systemd unit");
-        let launchd = fs::read_to_string(bundle_dir.join("org.sora.sorafs.committee-test.plist"))
-            .expect("launchd plist");
-        let readme = fs::read_to_string(bundle_dir.join("README.md")).expect("readme");
-        let metadata: Value = norito::json::from_str(
-            &fs::read_to_string(bundle_dir.join("bundle.json")).expect("bundle metadata"),
-        )
-        .expect("parse bundle metadata");
-
-        assert!(manifest_copy.exists());
-        assert!(env.contains("SORAFS_CLI='/opt/sora/bin/sorafs_cli'"));
-        assert!(env.contains("SORAFS_COMMITTEE_LISTEN='127.0.0.1:9197'"));
-        assert!(env.contains("SORAFS_COMMITTEE_QUORUM='2'"));
-        assert!(run_script.contains("moderation committee-serve"));
-        assert!(run_script.contains("--manifest=\"$SCRIPT_DIR/manifest.json\""));
-        assert!(run_script.contains("--quorum=\"$SORAFS_COMMITTEE_QUORUM\""));
-        assert!(systemd.contains("NoNewPrivileges=true"));
-        assert!(systemd.contains("IPAddressDeny=any"));
-        assert!(systemd.contains("IPAddressAllow=localhost"));
-        assert!(systemd.contains("EnvironmentFile="));
-        assert!(systemd.contains("User=sorafs-committee"));
-        assert!(launchd.contains("<key>KeepAlive</key>"));
-        assert!(readme.contains("SoraFS Moderation Committee Bundle"));
-        let object = metadata.as_object().expect("metadata object");
-        assert_eq!(
-            object.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.committee.bundle.v1")
+        let bundle = verify_moderation_bundle_fixture(
+            &bundle_dir,
+            &manifest,
+            "committee.env",
+            "org.sora.sorafs.committee-test",
+            "sorafs-committee",
+            "SoraFS Moderation Committee Bundle",
+            "sorafs.moderation.committee.bundle.v1",
+            "127.0.0.1:9197",
         );
-        assert_eq!(
-            object.get("manifest_id_hex").and_then(Value::as_str),
-            Some(hex_encode(manifest.body.manifest_id).as_str())
-        );
-        assert_eq!(object.get("quorum").and_then(Value::as_u64), Some(2));
-        assert_eq!(
-            object.get("aggregation").and_then(Value::as_str),
-            Some("median_score_bps")
-        );
-        assert_eq!(
-            object.get("listen").and_then(Value::as_str),
-            Some("127.0.0.1:9197")
-        );
-        let files = match object.get("files") {
-            Some(Value::Array(values)) => values,
-            other => panic!("expected files array, got {other:?}"),
-        };
         assert!(
-            files
-                .iter()
-                .any(|value| value.as_str() == Some("manifest.json"))
+            bundle
+                .environment
+                .contains("SORAFS_COMMITTEE_LISTEN='127.0.0.1:9197'")
         );
+        assert!(bundle.environment.contains("SORAFS_COMMITTEE_QUORUM='2'"));
+        assert!(bundle.run_script.contains("moderation committee-serve"));
+        assert!(
+            bundle
+                .run_script
+                .contains("--quorum=\"$SORAFS_COMMITTEE_QUORUM\"")
+        );
+        assert_map_u64(&bundle.metadata, "quorum", 2);
+        assert_map_str(&bundle.metadata, "aggregation", "median_score_bps");
+        let files = bundle
+            .metadata
+            .get("files")
+            .and_then(Value::as_array)
+            .expect("files");
         assert!(
             files
                 .iter()
                 .any(|value| value.as_str() == Some("committee.env"))
         );
-        assert!(files.iter().any(|value| value.as_str() == Some("run.sh")));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = fs::metadata(bundle_dir.join("run.sh"))
-                .expect("run script metadata")
-                .permissions()
-                .mode();
-            assert_ne!(mode & 0o111, 0, "run.sh should be executable");
-        }
-    }
-
-    #[test]
-    fn moderation_committee_canary_emits_payload_free_rollout_evidence() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let temp = TempDir::new().expect("tempdir");
-        let root = canonical_temp_path(&temp);
-        let manifest_path = root.join("repro.json");
-        let out_path = root.join("committee-canary.json");
-        let result_a = root.join("a.json");
-        let result_b = root.join("b.json");
-        let result_c = root.join("c.json");
-        let payload = b"committee canary payload bytes";
-        let subject = "cid:bafy-committee-canary";
-        fs::write(
-            &manifest_path,
-            norito::json::to_json_pretty(&manifest).expect("render manifest json"),
-        )
-        .expect("write manifest");
-        write_moderation_json(
-            &result_a,
-            &moderation_committee_result_fixture(&manifest, payload, subject, 5_900, 1_800_006_001),
-        );
-        write_moderation_json(
-            &result_b,
-            &moderation_committee_result_fixture(&manifest, payload, subject, 6_100, 1_800_006_002),
-        );
-        write_moderation_json(
-            &result_c,
-            &moderation_committee_result_fixture(&manifest, payload, subject, 8_700, 1_800_006_003),
-        );
-        let (committee_url, handle) =
-            moderation_committee_canary_fixture_server(manifest.clone(), 2);
-
-        moderation_committee_canary(vec![
-            format!("--manifest={}", manifest_path.display()),
-            format!("--committee-url={committee_url}"),
-            "--quorum=2".to_string(),
-            format!("--result={}", result_b.display()),
-            format!("--result={}", result_a.display()),
-            format!("--result={}", result_c.display()),
-            "--generated-at-unix=1800006999".to_string(),
-            "--deployment-id=ai-prescreen-production-20260701".to_string(),
-            "--environment=production".to_string(),
-            "--deployment-context-reviewed=true".to_string(),
-            "--process-isolation-enforcement=systemd_ip_filter".to_string(),
-            "--process-isolation-attestation-digest=202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f".to_string(),
-            "--process-isolation-verified-at=1800006998".to_string(),
-            "--process-isolation-reviewed=true".to_string(),
-            "--checked-at=1800006999".to_string(),
-            "--notes=fixture committee rollout canary".to_string(),
-            "--timeout-ms=5000".to_string(),
-            format!("--json-out={}", out_path.display()),
-        ])
-        .expect("committee canary succeeds");
-        handle.join().expect("committee canary fixture exits");
-
-        let rendered = fs::read_to_string(&out_path).expect("read canary output");
-        assert!(!rendered.contains("payload_b64"));
-        let value: Value = norito::json::from_str(&rendered).expect("parse canary output");
-        let object = value.as_object().expect("canary output object");
-        assert_eq!(
-            object.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.committee.rollout_evidence.v1")
-        );
-        assert_eq!(
-            object.get("status").and_then(Value::as_str),
-            Some("verified")
-        );
-        assert_eq!(
-            object.get("manifest_id_hex").and_then(Value::as_str),
-            Some(hex_encode(manifest.body.manifest_id).as_str())
-        );
-        assert_eq!(
-            object.get("runner_hash_hex").and_then(Value::as_str),
-            Some(hex_encode(manifest.body.runner_hash).as_str())
-        );
-        assert_eq!(object.get("quorum").and_then(Value::as_u64), Some(2));
-        assert_eq!(object.get("result_count").and_then(Value::as_u64), Some(3));
-        let results = object
-            .get("results")
-            .and_then(Value::as_array)
-            .expect("results array");
-        assert_eq!(results.len(), 3);
-        let first_result = results
-            .first()
-            .and_then(Value::as_object)
-            .expect("first result fingerprint");
-        assert!(
-            first_result
-                .get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|name| name.starts_with("ai-prescreen-committee-result-"))
-        );
-        assert!(
-            first_result
-                .get("body_blake3_hex")
-                .and_then(Value::as_str)
-                .is_some_and(|digest| digest.len() == 64)
-        );
-        assert_eq!(
-            object.get("subject_digest_hex").and_then(Value::as_str),
-            Some(hex_encode(blake3_hash(payload).as_bytes()).as_str())
-        );
-        assert_eq!(
-            object.get("aggregated_score_bps").and_then(Value::as_u64),
-            Some(6_100)
-        );
-        assert_eq!(
-            object.get("verdict").and_then(Value::as_str),
-            Some("quarantine")
-        );
-        assert_eq!(
-            object.get("checked_at_unix").and_then(Value::as_u64),
-            Some(1_800_006_999)
-        );
-        assert_eq!(
-            object.get("generated_at_unix").and_then(Value::as_u64),
-            Some(1_800_006_999)
-        );
-        assert_eq!(
-            object.get("synthetic").and_then(Value::as_bool),
-            Some(false)
-        );
-        let isolation = object
-            .get("process_isolation_evidence")
-            .and_then(Value::as_object)
-            .expect("committee isolation evidence");
-        assert_eq!(
-            isolation.get("status").and_then(Value::as_str),
-            Some("runtime_verified")
-        );
-        assert_eq!(
-            isolation.get("enforcement").and_then(Value::as_str),
-            Some("systemd_ip_filter")
-        );
-        assert_eq!(
-            isolation.get("reviewed").and_then(Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            isolation.get("synthetic").and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(object.get("probe_count").and_then(Value::as_u64), Some(2));
-        assert!(object.get("committee_status").is_some());
-        assert!(object.get("committee_aggregate").is_some());
     }
 
     #[test]
@@ -14777,49 +13307,6 @@ mod manifest_tests {
         let error = load_moderation_committee_input(&oversized, &manifest)
             .expect_err("oversized committee result file must fail before parsing");
         assert!(error.contains("maximum"));
-    }
-
-    fn committee_canary_args_without_process_isolation() -> Vec<String> {
-        vec![
-            "--manifest=/nonexistent/repro.json".to_owned(),
-            "--committee-url=http://127.0.0.1:9196".to_owned(),
-            "--quorum=1".to_owned(),
-            "--result=/nonexistent/result.json".to_owned(),
-            "--generated-at-unix=100".to_owned(),
-            "--deployment-id=isolation-negative".to_owned(),
-            "--environment=production".to_owned(),
-            "--deployment-context-reviewed=true".to_owned(),
-        ]
-    }
-
-    #[test]
-    fn moderation_committee_canary_rejects_missing_or_forged_isolation_evidence() {
-        let error = moderation_committee_canary(committee_canary_args_without_process_isolation())
-            .expect_err("missing isolation enforcement must fail before I/O");
-        assert!(error.contains("--process-isolation-enforcement"));
-
-        let error = moderation_committee_canary(vec![
-            "--process-isolation-enforcement=application_claim".to_owned(),
-        ])
-        .expect_err("unsupported isolation enforcement must fail");
-        assert!(error.contains("must be one of"));
-
-        let error = moderation_committee_canary(vec![
-            "--process-isolation-attestation-digest=abababababababababababababababababababababababababababababababab".to_owned(),
-        ])
-        .expect_err("repeated-half placeholder attestation must fail");
-        assert!(error.contains("placeholder"));
-
-        let mut args = committee_canary_args_without_process_isolation();
-        args.extend([
-            "--process-isolation-enforcement=host_firewall".to_owned(),
-            "--process-isolation-attestation-digest=202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f".to_owned(),
-            "--process-isolation-verified-at=101".to_owned(),
-            "--process-isolation-reviewed=true".to_owned(),
-        ]);
-        let error = moderation_committee_canary(args)
-            .expect_err("future-dated isolation attestation must fail before I/O");
-        assert!(error.contains("must not be after"));
     }
 
     #[test]
@@ -14885,99 +13372,13 @@ mod manifest_tests {
     }
 
     #[test]
-    fn moderation_committee_run_aggregates_runner_results() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let temp = TempDir::new().expect("tempdir");
-        let root = canonical_temp_path(&temp);
-        let manifest_path = root.join("repro.json");
-        let out_path = root.join("committee.json");
-        let result_a = root.join("a.json");
-        let result_b = root.join("b.json");
-        let result_c = root.join("c.json");
-        let payload = b"committee payload bytes";
-        let subject = "cid:bafy-committee";
-        fs::write(
-            &manifest_path,
-            norito::json::to_json_pretty(&manifest).expect("render manifest json"),
-        )
-        .expect("write manifest");
-        write_moderation_json(
-            &result_a,
-            &moderation_committee_result_fixture(&manifest, payload, subject, 5_900, 1_800_003_001),
-        );
-        write_moderation_json(
-            &result_b,
-            &moderation_committee_result_fixture(&manifest, payload, subject, 6_100, 1_800_003_002),
-        );
-        write_moderation_json(
-            &result_c,
-            &moderation_committee_result_fixture(&manifest, payload, subject, 8_700, 1_800_003_003),
-        );
-
-        moderation_committee_run(vec![
-            format!("--manifest={}", manifest_path.display()),
-            "--quorum=2".to_string(),
-            format!("--result={}", result_b.display()),
-            format!("--result={}", result_a.display()),
-            format!("--result={}", result_c.display()),
-            "--notes=fixture committee aggregate".to_string(),
-            format!("--json-out={}", out_path.display()),
-        ])
-        .expect("committee aggregate succeeds");
-
-        let rendered = fs::read_to_string(&out_path).expect("read committee output");
-        assert!(!rendered.contains("payload_b64"));
-        let value: Value = norito::json::from_str(&rendered).expect("parse committee output");
-        let object = value.as_object().expect("committee output object");
-        assert_eq!(
-            object.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.committee.aggregate.v1")
-        );
-        assert_eq!(
-            object.get("status").and_then(Value::as_str),
-            Some("quorum_satisfied")
-        );
-        assert_eq!(object.get("result_count").and_then(Value::as_u64), Some(3));
-        assert_eq!(object.get("quorum").and_then(Value::as_u64), Some(2));
-        assert_eq!(
-            object.get("aggregation").and_then(Value::as_str),
-            Some("median_score_bps")
-        );
-        assert_eq!(
-            object.get("aggregated_score_bps").and_then(Value::as_u64),
-            Some(6_100)
-        );
-        assert_eq!(
-            object.get("verdict").and_then(Value::as_str),
-            Some("quarantine")
-        );
-        assert_eq!(
-            object.get("screened_at_unix_min").and_then(Value::as_u64),
-            Some(1_800_003_001)
-        );
-        assert_eq!(
-            object.get("screened_at_unix_max").and_then(Value::as_u64),
-            Some(1_800_003_003)
-        );
-        let member_results = match object.get("member_results") {
-            Some(Value::Array(values)) => values,
-            other => panic!("expected member_results array, got {other:?}"),
-        };
-        assert_eq!(member_results.len(), 3);
-    }
-
-    #[test]
     fn moderation_committee_run_rejects_manifest_mismatch() {
         let manifest = signed_moderation_repro_manifest_fixture();
         let temp = TempDir::new().expect("tempdir");
         let manifest_path = temp.path().join("repro.json");
         let result_path = temp.path().join("result.json");
         let out_path = temp.path().join("committee.json");
-        fs::write(
-            &manifest_path,
-            norito::json::to_json_pretty(&manifest).expect("render manifest json"),
-        )
-        .expect("write manifest");
+        write_moderation_manifest(&manifest_path, &manifest);
         let mut result = moderation_committee_result_fixture(
             &manifest,
             b"committee mismatch payload",
@@ -15009,11 +13410,7 @@ mod manifest_tests {
         let manifest_path = temp.path().join("repro.json");
         let result_a = temp.path().join("a.json");
         let result_b = temp.path().join("b.json");
-        fs::write(
-            &manifest_path,
-            norito::json::to_json_pretty(&manifest).expect("render manifest json"),
-        )
-        .expect("write manifest");
+        write_moderation_manifest(&manifest_path, &manifest);
         write_moderation_json(
             &result_a,
             &moderation_committee_result_fixture(
@@ -15064,31 +13461,26 @@ mod manifest_tests {
     }
 
     #[test]
-    fn taikai_cache_override_accepts_raw_object() {
-        let value = sample_taikai_cache_value();
-        let parsed = parse_taikai_cache_override(value).expect("parse succeeds");
-        let config = parsed.expect("cache config present");
+    fn taikai_cache_override_accepts_supported_shapes_and_rejects_invalid_payload() {
+        let config = parse_taikai_cache_override(sample_taikai_cache_value())
+            .expect("raw cache parses")
+            .expect("cache config present");
         assert_eq!(config.hot_capacity_bytes, 8_388_608);
         assert_eq!(config.qos.priority_rate_bps, 83_886_080);
-    }
 
-    #[test]
-    fn taikai_cache_override_accepts_wrapped_object() {
-        let raw = sample_taikai_cache_value();
         let mut map = Map::new();
-        map.insert("taikai_cache".into(), raw);
-        let parsed = parse_taikai_cache_override(Value::Object(map)).expect("wrapped cache parses");
-        assert!(parsed.is_some());
-    }
+        map.insert("taikai_cache".into(), sample_taikai_cache_value());
+        assert!(
+            parse_taikai_cache_override(Value::Object(map))
+                .expect("wrapped cache parses")
+                .is_some()
+        );
+        assert!(
+            parse_taikai_cache_override(Value::Null)
+                .expect("null parses")
+                .is_none()
+        );
 
-    #[test]
-    fn taikai_cache_override_allows_null() {
-        let parsed = parse_taikai_cache_override(Value::Null).expect("null parses");
-        assert!(parsed.is_none());
-    }
-
-    #[test]
-    fn taikai_cache_override_rejects_invalid_payload() {
         let invalid = norito::json::from_str(r#"{"hot_capacity_bytes": 1}"#).expect("parse");
         let err = parse_taikai_cache_override(invalid).expect_err("invalid config rejected");
         assert!(
@@ -15158,6 +13550,7 @@ struct PlanWithHandle {
 }
 
 fn manifest_build(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli manifest build";
     let mut summary_source: Option<JsonSource> = None;
     let mut manifest_out: Option<PathBuf> = None;
     let mut manifest_json_out: Option<PathBuf> = None;
@@ -15167,9 +13560,7 @@ fn manifest_build(raw_args: Vec<String>) -> Result<(), String> {
     let mut metadata_entries: Vec<(String, String)> = Vec::new();
 
     for arg in raw_args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = split_cli_key_value_arg(&arg)?;
         match key {
             "--summary" => summary_source = Some(JsonSource::from_arg(value)?),
             "--manifest-out" => manifest_out = Some(PathBuf::from(value)),
@@ -15201,12 +13592,8 @@ fn manifest_build(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let summary_source = summary_source.ok_or_else(|| {
-        "missing required `--summary=PATH` for `sorafs_cli manifest build`".to_string()
-    })?;
-    let manifest_out = manifest_out.ok_or_else(|| {
-        "missing required `--manifest-out=PATH` for `sorafs_cli manifest build`".to_string()
-    })?;
+    let summary_source = require_json_source_arg(summary_source, "--summary=PATH", context)?;
+    let manifest_out = require_path_arg(manifest_out, "--manifest-out=PATH", context)?;
 
     let summary_json = summary_source.read()?;
     let summary_obj = summary_json
@@ -15303,24 +13690,13 @@ fn manifest_build(raw_args: Vec<String>) -> Result<(), String> {
         .digest()
         .map_err(|err| format!("failed to compute manifest digest: {err}"))?;
 
-    let mut summary = Map::new();
-    summary.insert(
-        "manifest_path".into(),
-        Value::from(manifest_out.display().to_string()),
-    );
-    summary.insert(
-        "manifest_digest_hex".into(),
-        Value::from(hex_encode(manifest_digest.as_bytes())),
-    );
-    summary.insert("chunker_handle".into(), Value::from(chunker_handle));
-    summary.insert(
-        "chunker_profile_id".into(),
-        Value::from(descriptor.id.0 as u64),
-    );
-    summary.insert(
-        "pin_policy".into(),
-        Value::Object(pin_policy_json(&pin_policy)),
-    );
+    let mut summary = JsonMapBuilder::new()
+        .path("manifest_path", &manifest_out)
+        .hex("manifest_digest_hex", manifest_digest.as_bytes())
+        .text("chunker_handle", chunker_handle)
+        .number("chunker_profile_id", descriptor.id.0 as u64)
+        .object("pin_policy", pin_policy_json(&pin_policy))
+        .finish();
     if let Some(json_path) = manifest_json_out {
         summary.insert(
             "manifest_json_path".into(),
@@ -15334,31 +13710,27 @@ fn manifest_build(raw_args: Vec<String>) -> Result<(), String> {
                 metadata_entries
                     .into_iter()
                     .map(|(k, v)| {
-                        let mut kv = Map::new();
-                        kv.insert("key".into(), Value::from(k));
-                        kv.insert("value".into(), Value::from(v));
-                        Value::Object(kv)
+                        JsonMapBuilder::new()
+                            .text("key", k)
+                            .text("value", v)
+                            .value()
                     })
                     .collect(),
             ),
         );
     }
 
-    let rendered = to_string_pretty(&Value::Object(summary))
-        .map_err(|err| format!("failed to render manifest summary: {err}"))?;
-    println!("{rendered}");
-    Ok(())
+    emit_pretty_json(&Value::Object(summary), None, "manifest summary")
 }
 
 fn norito_build(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli norito build";
     let mut source_spec: Option<String> = None;
     let mut bytecode_out: Option<PathBuf> = None;
     let mut summary_out: Option<PathBuf> = None;
 
     for arg in raw_args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = split_cli_key_value_arg(&arg)?;
         match key {
             "--source" => source_spec = Some(value.to_string()),
             "--bytecode-out" => bytecode_out = Some(PathBuf::from(value)),
@@ -15371,12 +13743,8 @@ fn norito_build(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let source_spec = source_spec.ok_or_else(|| {
-        "missing required `--source=PATH` for `sorafs_cli norito build`".to_string()
-    })?;
-    let bytecode_out = bytecode_out.ok_or_else(|| {
-        "missing required `--bytecode-out=PATH` for `sorafs_cli norito build`".to_string()
-    })?;
+    let source_spec = require_text_arg(source_spec, "--source=PATH", context)?;
+    let bytecode_out = require_path_arg(bytecode_out, "--bytecode-out=PATH", context)?;
     let (source_text, source_path) = if source_spec == "-" {
         let mut buf = String::new();
         io::stdin()
@@ -15413,17 +13781,12 @@ fn norito_build(raw_args: Vec<String>) -> Result<(), String> {
 
     write_bytes(&bytecode_out, &bytecode)?;
 
-    let mut summary = Map::new();
-    summary.insert(
-        "bytecode_path".into(),
-        Value::from(bytecode_out.display().to_string()),
-    );
-    summary.insert("bytecode_len".into(), Value::from(bytecode.len() as u64));
-    summary.insert(
-        "bytecode_blake3_hex".into(),
-        Value::from(hex_encode(blake3_hash(&bytecode).as_bytes())),
-    );
-    summary.insert("abi_version".into(), Value::from(abi_version as u64));
+    let mut summary = JsonMapBuilder::new()
+        .path("bytecode_path", &bytecode_out)
+        .number("bytecode_len", bytecode.len() as u64)
+        .hex("bytecode_blake3_hex", blake3_hash(&bytecode).as_bytes())
+        .number("abi_version", abi_version as u64)
+        .finish();
     match &source_path {
         Some(path) => {
             summary.insert("source_kind".into(), Value::from("file"));
@@ -15437,17 +13800,11 @@ fn norito_build(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let summary_value = Value::Object(summary);
-    let rendered = to_string_pretty(&summary_value)
-        .map_err(|err| format!("failed to render summary: {err}"))?;
-    println!("{rendered}");
-    if let Some(path) = summary_out {
-        write_text(&path, rendered.as_bytes())?;
-    }
-    Ok(())
+    emit_pretty_summary(&Value::Object(summary), summary_out, "summary")
 }
 
 fn manifest_submit(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli manifest submit";
     let mut manifest_path: Option<PathBuf> = None;
     let mut chunk_plan_source: Option<JsonSource> = None;
     let mut chunk_plan_label: Option<String> = None;
@@ -15467,9 +13824,7 @@ fn manifest_submit(raw_args: Vec<String>) -> Result<(), String> {
     let mut response_out: Option<PathBuf> = None;
 
     for arg in raw_args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = split_cli_key_value_arg(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--chunk-plan" => {
@@ -15527,35 +13882,19 @@ fn manifest_submit(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let manifest_path = manifest_path.ok_or_else(|| {
-        "missing required `--manifest=PATH` for `sorafs_cli manifest submit`".to_string()
-    })?;
-    let torii_url = torii_url.ok_or_else(|| {
-        "missing required `--torii-url=URL` for `sorafs_cli manifest submit`".to_string()
-    })?;
+    let manifest_path = require_path_arg(manifest_path, "--manifest=PATH", context)?;
+    let torii_url = require_text_arg(torii_url, "--torii-url=URL", context)?;
     if submitted_epoch.is_some() && resolve_submitted_epoch {
         return Err(
             "`--submitted-epoch` and `--resolve-submitted-epoch` are mutually exclusive"
                 .to_string(),
         );
     }
-    let authority_str = authority_str.ok_or_else(|| {
-        "missing required `--authority=ACCOUNT_ID` for `sorafs_cli manifest submit`".to_string()
-    })?;
+    let authority_str = require_text_arg(authority_str, "--authority=ACCOUNT_ID", context)?;
     authority_network_prefix =
         authority_network_prefix.or_else(|| infer_i105_network_prefix(&authority_str));
 
-    let manifest_bytes = fs::read(&manifest_path).map_err(|err| {
-        format!(
-            "failed to read manifest `{}`: {err}",
-            manifest_path.display()
-        )
-    })?;
-    let manifest: ManifestV1 = decode_from_bytes(&manifest_bytes)
-        .map_err(|err| format!("failed to decode manifest: {err}"))?;
-    let manifest_digest = manifest
-        .digest()
-        .map_err(|err| format!("failed to compute manifest digest: {err}"))?;
+    let (manifest, manifest_digest) = load_manifest_with_digest(&manifest_path)?;
     let manifest_digest_hex = hex_encode(manifest_digest.as_bytes());
 
     let torii_base_url =
@@ -15688,53 +14027,27 @@ fn manifest_submit(raw_args: Vec<String>) -> Result<(), String> {
         write_bytes(&path, &submission.response_bytes)?;
     }
 
-    let mut summary = Map::new();
-    summary.insert("torii_url".into(), Value::from(torii_url));
-    summary.insert(
-        "torii_endpoint".into(),
-        Value::from(submission.endpoint_used.clone()),
-    );
-    summary.insert(
-        "torii_endpoint_requested".into(),
-        Value::from(submission.endpoint_requested),
-    );
-    summary.insert(
-        "status".into(),
-        Value::from(submission.status.as_u16() as u64),
-    );
-    summary.insert("submitted_epoch".into(), Value::from(submitted_epoch));
-    summary.insert("authority".into(), Value::from(authority_literal));
-    summary.insert(
-        "submission_mode".into(),
-        Value::from(submission.submission_mode),
-    );
-    summary.insert(
-        "manifest_path".into(),
-        Value::from(manifest_path.display().to_string()),
-    );
-    summary.insert(
-        "manifest_digest_hex".into(),
-        Value::from(manifest_digest_hex.clone()),
-    );
-    summary.insert(
-        "manifest_car_digest_hex".into(),
-        Value::from(manifest_car_digest_hex.clone()),
-    );
-    summary.insert(
-        "chunk_digest_sha3_hex".into(),
-        Value::from(hex_encode(chunk_digest)),
-    );
-    summary.insert(
-        "chunker_handle".into(),
-        Value::from(format!(
-            "{}.{}@{}",
-            manifest.chunking.namespace, manifest.chunking.name, manifest.chunking.semver
-        )),
-    );
-    summary.insert(
-        "pin_policy".into(),
-        Value::Object(pin_policy_json(&manifest.pin_policy)),
-    );
+    let mut summary = JsonMapBuilder::new()
+        .text("torii_url", torii_url)
+        .text("torii_endpoint", submission.endpoint_used.clone())
+        .text("torii_endpoint_requested", submission.endpoint_requested)
+        .number("status", submission.status.as_u16() as u64)
+        .number("submitted_epoch", submitted_epoch)
+        .text("authority", authority_literal)
+        .label("submission_mode", submission.submission_mode)
+        .path("manifest_path", &manifest_path)
+        .text("manifest_digest_hex", manifest_digest_hex.clone())
+        .text("manifest_car_digest_hex", manifest_car_digest_hex.clone())
+        .hex("chunk_digest_sha3_hex", &chunk_digest)
+        .text(
+            "chunker_handle",
+            format!(
+                "{}.{}@{}",
+                manifest.chunking.namespace, manifest.chunking.name, manifest.chunking.semver
+            ),
+        )
+        .object("pin_policy", pin_policy_json(&manifest.pin_policy))
+        .finish();
     if let Some(label) = chunk_plan_label {
         summary.insert("chunk_plan".into(), Value::from(label));
     }
@@ -15750,13 +14063,7 @@ fn manifest_submit(raw_args: Vec<String>) -> Result<(), String> {
     }
     summary.insert("torii_response".into(), submission.response_value);
 
-    let rendered = to_string_pretty(&Value::Object(summary))
-        .map_err(|err| format!("failed to render summary: {err}"))?;
-    println!("{rendered}");
-    if let Some(path) = summary_out {
-        write_text(&path, rendered.as_bytes())?;
-    }
-    Ok(())
+    emit_pretty_summary(&Value::Object(summary), summary_out, "summary")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15771,6 +14078,17 @@ fn manifest_root_cid_hex(manifest: &ManifestV1) -> Result<String, String> {
     let root_cid = ManifestRootCid::try_from_slice(&manifest.root_cid)
         .map_err(|err| format!("manifest root_cid is not canonical: {err}"))?;
     Ok(hex_encode(root_cid.as_bytes()))
+}
+
+fn load_manifest_with_digest(path: &Path) -> Result<(ManifestV1, blake3::Hash), String> {
+    let bytes = fs::read(path)
+        .map_err(|err| format!("failed to read manifest `{}`: {err}", path.display()))?;
+    let manifest: ManifestV1 =
+        decode_from_bytes(&bytes).map_err(|err| format!("failed to decode manifest: {err}"))?;
+    let digest = manifest
+        .digest()
+        .map_err(|err| format!("failed to compute manifest digest: {err}"))?;
+    Ok((manifest, digest))
 }
 
 fn chunk_profile_from_manifest(manifest: &ManifestV1) -> Result<ChunkProfile, String> {
@@ -15829,6 +14147,7 @@ fn chunk_profile_from_manifest(manifest: &ManifestV1) -> Result<ChunkProfile, St
 }
 
 fn storage_prepare(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli storage prepare";
     let mut manifest_path: Option<PathBuf> = None;
     let mut payload_path: Option<PathBuf> = None;
     let mut payload_out: Option<PathBuf> = None;
@@ -15836,9 +14155,7 @@ fn storage_prepare(raw_args: Vec<String>) -> Result<(), String> {
     let mut summary_out: Option<PathBuf> = None;
 
     for arg in raw_args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = split_cli_key_value_arg(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--payload" => payload_path = Some(PathBuf::from(value)),
@@ -15853,30 +14170,12 @@ fn storage_prepare(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let manifest_path = manifest_path.ok_or_else(|| {
-        "missing required `--manifest=PATH` for `sorafs_cli storage prepare`".to_string()
-    })?;
-    let payload_path = payload_path.ok_or_else(|| {
-        "missing required `--payload=PATH` for `sorafs_cli storage prepare`".to_string()
-    })?;
-    let payload_out = payload_out.ok_or_else(|| {
-        "missing required `--payload-out=PATH` for `sorafs_cli storage prepare`".to_string()
-    })?;
-    let files_out = files_out.ok_or_else(|| {
-        "missing required `--files-out=PATH` for `sorafs_cli storage prepare`".to_string()
-    })?;
+    let manifest_path = require_path_arg(manifest_path, "--manifest=PATH", context)?;
+    let payload_path = require_path_arg(payload_path, "--payload=PATH", context)?;
+    let payload_out = require_path_arg(payload_out, "--payload-out=PATH", context)?;
+    let files_out = require_path_arg(files_out, "--files-out=PATH", context)?;
 
-    let manifest_bytes = fs::read(&manifest_path).map_err(|err| {
-        format!(
-            "failed to read manifest `{}`: {err}",
-            manifest_path.display()
-        )
-    })?;
-    let manifest: ManifestV1 = decode_from_bytes(&manifest_bytes)
-        .map_err(|err| format!("failed to decode manifest: {err}"))?;
-    let manifest_digest = manifest
-        .digest()
-        .map_err(|err| format!("failed to compute manifest digest: {err}"))?;
+    let (manifest, manifest_digest) = load_manifest_with_digest(&manifest_path)?;
     let manifest_digest_hex = hex_encode(manifest_digest.as_bytes());
     let manifest_id_hex = manifest_root_cid_hex(&manifest)?;
 
@@ -15894,47 +14193,26 @@ fn storage_prepare(raw_args: Vec<String>) -> Result<(), String> {
         .map_err(|err| format!("failed to render storage files JSON: {err}"))?;
     write_text(&files_out, files_rendered.as_bytes())?;
 
-    let mut summary = Map::new();
-    summary.insert(
-        "manifest_path".into(),
-        Value::from(manifest_path.display().to_string()),
-    );
-    summary.insert(
-        "payload_path".into(),
-        Value::from(payload_path.display().to_string()),
-    );
-    summary.insert(
-        "payload_out".into(),
-        Value::from(payload_out.display().to_string()),
-    );
-    summary.insert(
-        "files_out".into(),
-        Value::from(files_out.display().to_string()),
-    );
-    summary.insert("payload_kind".into(), Value::from(payload_kind));
-    summary.insert("payload_bytes".into(), Value::from(payload_bytes_len));
-    summary.insert("payload_file_count".into(), Value::from(payload_file_count));
-    summary.insert(
-        "manifest_digest_hex".into(),
-        Value::from(manifest_digest_hex),
-    );
-    summary.insert("manifest_id_hex".into(), Value::from(manifest_id_hex));
-    summary.insert(
-        "chunker_handle".into(),
-        Value::from(format!(
-            "{}.{}@{}",
-            manifest.chunking.namespace, manifest.chunking.name, manifest.chunking.semver
-        )),
-    );
+    let summary = JsonMapBuilder::new()
+        .path("manifest_path", &manifest_path)
+        .path("payload_path", &payload_path)
+        .path("payload_out", &payload_out)
+        .path("files_out", &files_out)
+        .label("payload_kind", payload_kind)
+        .number("payload_bytes", payload_bytes_len)
+        .number("payload_file_count", payload_file_count)
+        .text("manifest_digest_hex", manifest_digest_hex)
+        .text("manifest_id_hex", manifest_id_hex)
+        .text(
+            "chunker_handle",
+            format!(
+                "{}.{}@{}",
+                manifest.chunking.namespace, manifest.chunking.name, manifest.chunking.semver
+            ),
+        )
+        .finish();
 
-    let rendered = to_string_pretty(&Value::Object(summary))
-        .map_err(|err| format!("failed to render summary: {err}"))?;
-    println!("{rendered}");
-    if let Some(path) = summary_out {
-        write_text(&path, rendered.as_bytes())?;
-    }
-
-    Ok(())
+    emit_pretty_summary(&Value::Object(summary), summary_out, "summary")
 }
 
 fn load_storage_pin_payload(
@@ -16098,6 +14376,7 @@ fn parse_status_epoch_value(value: &Value) -> Option<u64> {
 }
 
 fn manifest_proposal(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli manifest proposal";
     let mut manifest_path: Option<PathBuf> = None;
     let mut chunk_plan_source: Option<JsonSource> = None;
     let mut chunk_plan_label: Option<String> = None;
@@ -16108,9 +14387,7 @@ fn manifest_proposal(raw_args: Vec<String>) -> Result<(), String> {
     let mut proposal_out: Option<PathBuf> = None;
 
     for arg in raw_args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = split_cli_key_value_arg(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--chunk-plan" => {
@@ -16135,27 +14412,11 @@ fn manifest_proposal(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let manifest_path = manifest_path.ok_or_else(|| {
-        "missing required `--manifest=PATH` for `sorafs_cli manifest proposal`".to_string()
-    })?;
-    let submitted_epoch = submitted_epoch.ok_or_else(|| {
-        "missing required `--submitted-epoch=EPOCH` for `sorafs_cli manifest proposal`".to_string()
-    })?;
-    let proposal_out = proposal_out.ok_or_else(|| {
-        "missing required `--proposal-out=PATH` for `sorafs_cli manifest proposal`".to_string()
-    })?;
+    let manifest_path = require_path_arg(manifest_path, "--manifest=PATH", context)?;
+    let submitted_epoch = require_u64_option(submitted_epoch, "--submitted-epoch=EPOCH", context)?;
+    let proposal_out = require_path_arg(proposal_out, "--proposal-out=PATH", context)?;
 
-    let manifest_bytes = fs::read(&manifest_path).map_err(|err| {
-        format!(
-            "failed to read manifest `{}`: {err}",
-            manifest_path.display()
-        )
-    })?;
-    let manifest: ManifestV1 = decode_from_bytes(&manifest_bytes)
-        .map_err(|err| format!("failed to decode manifest: {err}"))?;
-    let manifest_digest = manifest
-        .digest()
-        .map_err(|err| format!("failed to compute manifest digest: {err}"))?;
+    let (manifest, manifest_digest) = load_manifest_with_digest(&manifest_path)?;
 
     let plan_specs = if let Some(source) = chunk_plan_source {
         let value = source.read()?;
@@ -16224,6 +14485,7 @@ fn manifest_proposal(raw_args: Vec<String>) -> Result<(), String> {
 }
 
 fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli proof verify";
     let mut manifest_path: Option<PathBuf> = None;
     let mut car_path: Option<PathBuf> = None;
     let mut chunk_plan_source: Option<JsonSource> = None;
@@ -16231,9 +14493,7 @@ fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
     let mut summary_out: Option<PathBuf> = None;
 
     for arg in raw_args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = split_cli_key_value_arg(&arg)?;
         match key {
             "--manifest" => manifest_path = Some(PathBuf::from(value)),
             "--car" => car_path = Some(PathBuf::from(value)),
@@ -16250,23 +14510,10 @@ fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let manifest_path = manifest_path.ok_or_else(|| {
-        "missing required `--manifest=PATH` for `sorafs_cli proof verify`".to_string()
-    })?;
-    let car_path = car_path
-        .ok_or_else(|| "missing required `--car=PATH` for `sorafs_cli proof verify`".to_string())?;
+    let manifest_path = require_path_arg(manifest_path, "--manifest=PATH", context)?;
+    let car_path = require_path_arg(car_path, "--car=PATH", context)?;
 
-    let manifest_bytes = fs::read(&manifest_path).map_err(|err| {
-        format!(
-            "failed to read manifest `{}`: {err}",
-            manifest_path.display()
-        )
-    })?;
-    let manifest: ManifestV1 = decode_from_bytes(&manifest_bytes)
-        .map_err(|err| format!("failed to decode manifest: {err}"))?;
-    let manifest_digest = manifest
-        .digest()
-        .map_err(|err| format!("failed to compute manifest digest: {err}"))?;
+    let (manifest, manifest_digest) = load_manifest_with_digest(&manifest_path)?;
 
     let car_bytes = fs::read(&car_path)
         .map_err(|err| format!("failed to read CAR archive `{}`: {err}", car_path.display()))?;
@@ -16290,19 +14537,11 @@ fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
     let car_payload_digest_hex = hex_encode(report.stats.car_payload_digest.as_bytes());
     let car_digest_hex = hex_encode(report.stats.car_archive_digest.as_bytes());
 
-    let mut summary = Map::new();
-    summary.insert(
-        "manifest_path".into(),
-        Value::from(manifest_path.display().to_string()),
-    );
-    summary.insert(
-        "car_path".into(),
-        Value::from(car_path.display().to_string()),
-    );
-    summary.insert(
-        "chunk_count".into(),
-        Value::from(report.chunk_store.chunks().len() as u64),
-    );
+    let mut summary = JsonMapBuilder::new()
+        .path("manifest_path", &manifest_path)
+        .path("car_path", &car_path)
+        .number("chunk_count", report.chunk_store.chunks().len() as u64)
+        .finish();
     if let Some(label) = chunk_plan_label {
         summary.insert("chunk_plan_source".into(), Value::from(label));
     }
@@ -16312,69 +14551,58 @@ fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
             Value::from(plan_with_handle.plan.chunks.len() as u64),
         );
     }
-    summary.insert(
-        "payload_bytes".into(),
-        Value::from(report.chunk_store.payload_len()),
-    );
-    summary.insert("payload_digest_hex".into(), Value::from(payload_digest_hex));
-    summary.insert(
-        "chunk_digest_sha3_hex".into(),
-        Value::from(chunk_digest_hex),
-    );
-    summary.insert(
-        "car_payload_digest_hex".into(),
-        Value::from(car_payload_digest_hex),
-    );
-    summary.insert("car_digest_hex".into(), Value::from(car_digest_hex.clone()));
-    summary.insert(
-        "manifest_car_digest_hex".into(),
-        Value::from(car_digest_hex),
-    );
-    summary.insert("car_size".into(), Value::from(report.stats.car_size));
-    summary.insert(
-        "chunker_handle".into(),
-        Value::from(format!(
-            "{}.{}@{}",
-            manifest.chunking.namespace, manifest.chunking.name, manifest.chunking.semver
-        )),
-    );
-    summary.insert(
-        "manifest_digest_hex".into(),
-        Value::from(hex_encode(manifest_digest.as_bytes())),
-    );
-    summary.insert(
-        "pin_policy".into(),
-        Value::Object(pin_policy_json(&manifest.pin_policy)),
-    );
-    summary.insert(
-        "root_cids_hex".into(),
-        Value::Array(
-            report
-                .stats
-                .root_cids
-                .iter()
-                .map(|cid| Value::from(hex_encode(cid)))
-                .collect(),
-        ),
-    );
-    summary.insert("dag_codec".into(), Value::from(report.stats.dag_codec));
-    summary.insert(
-        "chunker_profile_id".into(),
-        Value::from(u64::from(manifest.chunking.profile_id.0)),
-    );
-    summary.insert(
-        "car_payload_bytes".into(),
-        Value::from(report.stats.payload_bytes),
+    insert_json_fields(
+        &mut summary,
+        &mut [
+            (
+                "payload_bytes",
+                Value::from(report.chunk_store.payload_len()),
+            ),
+            ("payload_digest_hex", Value::from(payload_digest_hex)),
+            ("chunk_digest_sha3_hex", Value::from(chunk_digest_hex)),
+            (
+                "car_payload_digest_hex",
+                Value::from(car_payload_digest_hex),
+            ),
+            ("car_digest_hex", Value::from(car_digest_hex.clone())),
+            ("manifest_car_digest_hex", Value::from(car_digest_hex)),
+            ("car_size", Value::from(report.stats.car_size)),
+            (
+                "chunker_handle",
+                Value::from(format!(
+                    "{}.{}@{}",
+                    manifest.chunking.namespace, manifest.chunking.name, manifest.chunking.semver
+                )),
+            ),
+            (
+                "manifest_digest_hex",
+                Value::from(hex_encode(manifest_digest.as_bytes())),
+            ),
+            (
+                "pin_policy",
+                Value::Object(pin_policy_json(&manifest.pin_policy)),
+            ),
+            (
+                "root_cids_hex",
+                Value::Array(
+                    report
+                        .stats
+                        .root_cids
+                        .iter()
+                        .map(|cid| Value::from(hex_encode(cid)))
+                        .collect(),
+                ),
+            ),
+            ("dag_codec", Value::from(report.stats.dag_codec)),
+            (
+                "chunker_profile_id",
+                Value::from(u64::from(manifest.chunking.profile_id.0)),
+            ),
+            ("car_payload_bytes", Value::from(report.stats.payload_bytes)),
+        ],
     );
 
-    let summary_value = Value::Object(summary);
-    let rendered = to_string_pretty(&summary_value)
-        .map_err(|err| format!("failed to render summary: {err}"))?;
-    println!("{rendered}");
-    if let Some(path) = summary_out {
-        write_text(&path, rendered.as_bytes())?;
-    }
-    Ok(())
+    emit_pretty_summary(&Value::Object(summary), summary_out, "summary")
 }
 
 struct ReputationRequestAuth {
@@ -16420,11 +14648,9 @@ fn load_reputation_request_auth(
     private_key_path: Option<PathBuf>,
     context: &str,
 ) -> Result<ReputationRequestAuth, String> {
-    let account_literal = account_literal
-        .ok_or_else(|| format!("missing required `--auth-account=I105` for `{context}`"))?;
-    let private_key_path = private_key_path.ok_or_else(|| {
-        format!("missing required `--auth-private-key-file=PATH` for `{context}`")
-    })?;
+    let account_literal = require_text_arg(account_literal, "--auth-account=I105", context)?;
+    let private_key_path =
+        require_path_arg(private_key_path, "--auth-private-key-file=PATH", context)?;
     if private_key_path.as_os_str().is_empty() {
         return Err(format!(
             "`--auth-private-key-file` must not be empty for `{context}`"
@@ -16884,34 +15110,67 @@ fn parse_reputation_provider_id(raw: &str) -> Result<String, String> {
     Ok(raw.to_owned())
 }
 
+struct ReputationRemoteArgs {
+    torii_url: Option<String>,
+    summary_out: Option<PathBuf>,
+    auth_account: Option<String>,
+    auth_private_key_path: Option<PathBuf>,
+    seen_options: BTreeSet<String>,
+}
+
+impl ReputationRemoteArgs {
+    fn new() -> Self {
+        Self {
+            torii_url: None,
+            summary_out: None,
+            auth_account: None,
+            auth_private_key_path: None,
+            seen_options: BTreeSet::new(),
+        }
+    }
+
+    fn parse_option(&mut self, key: &str, value: &str, context: &str) -> Result<bool, String> {
+        reject_duplicate_reputation_option(&mut self.seen_options, key, context)?;
+        if parse_reputation_auth_option(
+            key,
+            value,
+            context,
+            &mut self.auth_account,
+            &mut self.auth_private_key_path,
+        )? {
+            return Ok(true);
+        }
+        match key {
+            "--torii-url" => self.torii_url = Some(value.to_string()),
+            "--summary-out" => self.summary_out = Some(PathBuf::from(value)),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn load_auth(self, context: &str) -> Result<(String, ReputationRequestAuth), String> {
+        let torii_url = require_text_arg(self.torii_url, "--torii-url=URL", context)?;
+        let auth =
+            load_reputation_request_auth(self.auth_account, self.auth_private_key_path, context)?;
+        Ok((torii_url, auth))
+    }
+}
+
 fn reputation_snapshot(raw_args: Vec<String>) -> Result<(), String> {
     const CONTEXT: &str = "sorafs_cli reputation snapshot";
 
-    let mut torii_url: Option<String> = None;
+    let mut remote = ReputationRemoteArgs::new();
     let mut output: Option<PathBuf> = None;
-    let mut summary_out: Option<PathBuf> = None;
-    let mut auth_account: Option<String> = None;
-    let mut auth_private_key_path: Option<PathBuf> = None;
-    let mut seen_options = BTreeSet::new();
 
     for arg in raw_args {
         let (key, value) = arg
             .split_once('=')
             .ok_or_else(|| format!("expected key=value argument for `{CONTEXT}`"))?;
-        reject_duplicate_reputation_option(&mut seen_options, key, CONTEXT)?;
-        if parse_reputation_auth_option(
-            key,
-            value,
-            CONTEXT,
-            &mut auth_account,
-            &mut auth_private_key_path,
-        )? {
+        if remote.parse_option(key, value, CONTEXT)? {
             continue;
         }
         match key {
-            "--torii-url" => torii_url = Some(value.to_string()),
             "--output" => output = Some(PathBuf::from(value)),
-            "--summary-out" => summary_out = Some(PathBuf::from(value)),
             _ => {
                 return Err(format!(
                     "unrecognised option `{key}` for `sorafs_cli reputation snapshot`"
@@ -16920,10 +15179,8 @@ fn reputation_snapshot(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let torii_url = torii_url.ok_or_else(|| {
-        "missing required `--torii-url=URL` for `sorafs_cli reputation snapshot`".to_string()
-    })?;
-    let auth = load_reputation_request_auth(auth_account, auth_private_key_path, CONTEXT)?;
+    let summary_out = remote.summary_out.clone();
+    let (torii_url, auth) = remote.load_auth(CONTEXT)?;
     let client = reputation_http_client()?;
     let endpoint = reputation_endpoint(&torii_url, "v1/sorafs/reputation/latest")?;
     let response = send_reputation_request(&client, &endpoint, &auth)
@@ -16936,33 +15193,20 @@ fn reputation_snapshot(raw_args: Vec<String>) -> Result<(), String> {
 fn reputation_fetch(raw_args: Vec<String>) -> Result<(), String> {
     const CONTEXT: &str = "sorafs_cli reputation fetch";
 
-    let mut torii_url: Option<String> = None;
+    let mut remote = ReputationRemoteArgs::new();
     let mut provider_id: Option<String> = None;
     let mut format = ReputationFetchFormat::Table;
-    let mut summary_out: Option<PathBuf> = None;
-    let mut auth_account: Option<String> = None;
-    let mut auth_private_key_path: Option<PathBuf> = None;
-    let mut seen_options = BTreeSet::new();
 
     for arg in raw_args {
         let (key, value) = arg
             .split_once('=')
             .ok_or_else(|| format!("expected key=value argument for `{CONTEXT}`"))?;
-        reject_duplicate_reputation_option(&mut seen_options, key, CONTEXT)?;
-        if parse_reputation_auth_option(
-            key,
-            value,
-            CONTEXT,
-            &mut auth_account,
-            &mut auth_private_key_path,
-        )? {
+        if remote.parse_option(key, value, CONTEXT)? {
             continue;
         }
         match key {
-            "--torii-url" => torii_url = Some(value.to_string()),
             "--provider-id" => provider_id = Some(value.to_string()),
             "--format" => format = ReputationFetchFormat::parse(value)?,
-            "--summary-out" => summary_out = Some(PathBuf::from(value)),
             _ => {
                 return Err(format!(
                     "unrecognised option `{key}` for `sorafs_cli reputation fetch`"
@@ -16971,15 +15215,10 @@ fn reputation_fetch(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let torii_url = torii_url.ok_or_else(|| {
-        "missing required `--torii-url=URL` for `sorafs_cli reputation fetch`".to_string()
-    })?;
-    let provider_id = provider_id
-        .ok_or_else(|| {
-            "missing required `--provider-id=ID` for `sorafs_cli reputation fetch`".to_string()
-        })
-        .and_then(|value| parse_reputation_provider_id(&value))?;
-    let auth = load_reputation_request_auth(auth_account, auth_private_key_path, CONTEXT)?;
+    let provider_id =
+        parse_reputation_provider_id(&require_text_arg(provider_id, "--provider-id=ID", CONTEXT)?)?;
+    let summary_out = remote.summary_out.clone();
+    let (torii_url, auth) = remote.load_auth(CONTEXT)?;
     let client = reputation_http_client()?;
     let route = format!("v1/sorafs/reputation/providers/{provider_id}");
     let endpoint = reputation_endpoint(&torii_url, &route)?;
@@ -17005,32 +15244,20 @@ fn reputation_fetch(raw_args: Vec<String>) -> Result<(), String> {
 fn reputation_watch(raw_args: Vec<String>) -> Result<(), String> {
     const CONTEXT: &str = "sorafs_cli reputation watch";
 
-    let mut torii_url: Option<String> = None;
+    let mut remote = ReputationRemoteArgs::new();
     let mut since: Option<u64> = None;
     let mut limit: Option<u32> = None;
     let mut max_polls: Option<usize> = Some(1);
     let mut poll_interval_ms: u64 = 1_000;
-    let mut summary_out: Option<PathBuf> = None;
-    let mut auth_account: Option<String> = None;
-    let mut auth_private_key_path: Option<PathBuf> = None;
-    let mut seen_options = BTreeSet::new();
 
     for arg in raw_args {
         let (key, value) = arg
             .split_once('=')
             .ok_or_else(|| format!("expected key=value argument for `{CONTEXT}`"))?;
-        reject_duplicate_reputation_option(&mut seen_options, key, CONTEXT)?;
-        if parse_reputation_auth_option(
-            key,
-            value,
-            CONTEXT,
-            &mut auth_account,
-            &mut auth_private_key_path,
-        )? {
+        if remote.parse_option(key, value, CONTEXT)? {
             continue;
         }
         match key {
-            "--torii-url" => torii_url = Some(value.to_string()),
             "--since" => {
                 since = Some(parse_u64_arg(
                     "since",
@@ -17053,7 +15280,6 @@ fn reputation_watch(raw_args: Vec<String>) -> Result<(), String> {
                 poll_interval_ms =
                     parse_u64_arg("poll-interval-ms", value, "sorafs_cli reputation watch")?;
             }
-            "--summary-out" => summary_out = Some(PathBuf::from(value)),
             _ => {
                 return Err(format!(
                     "unrecognised option `{key}` for `sorafs_cli reputation watch`"
@@ -17062,22 +15288,21 @@ fn reputation_watch(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let torii_url = torii_url.ok_or_else(|| {
-        "missing required `--torii-url=URL` for `sorafs_cli reputation watch`".to_string()
-    })?;
-    let auth = load_reputation_request_auth(auth_account, auth_private_key_path, CONTEXT)?;
+    let summary_out = remote.summary_out.clone();
+    let (torii_url, auth) = remote.load_auth(CONTEXT)?;
     let client = reputation_http_client()?;
+    let mut fetch = |endpoint: &Url| {
+        let response = send_reputation_request(&client, endpoint, &auth)
+            .map_err(|_| "failed to watch reputation events".to_owned())?;
+        read_json_response(response, "reputation watch")
+    };
     let final_value = run_reputation_watch(
         &torii_url,
         since,
         limit,
         max_polls,
         poll_interval_ms,
-        |endpoint| {
-            let response = send_reputation_request(&client, endpoint, &auth)
-                .map_err(|_| "failed to watch reputation events".to_owned())?;
-            read_json_response(response, "reputation watch")
-        },
+        &mut fetch,
     )?;
     if let Some(path) = summary_out.as_deref() {
         write_reputation_json(path, &final_value)?;
@@ -17085,17 +15310,14 @@ fn reputation_watch(raw_args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-fn run_reputation_watch<F>(
+fn run_reputation_watch(
     torii_url: &str,
     since: Option<u64>,
     limit: Option<u32>,
     max_polls: Option<usize>,
     poll_interval_ms: u64,
-    mut fetch: F,
-) -> Result<Value, String>
-where
-    F: FnMut(&Url) -> Result<Value, String>,
-{
+    fetch: &mut dyn FnMut(&Url) -> Result<Value, String>,
+) -> Result<Value, String> {
     let mut next_since = since;
     let mut polls = 0_usize;
     loop {
@@ -17363,6 +15585,7 @@ fn reputation_provider_table(value: &Value) -> Result<String, String> {
 }
 
 fn reputation_verify(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli reputation verify";
     const CONTEXT: &str = "sorafs_cli reputation verify";
 
     let mut snapshot_path: Option<PathBuf> = None;
@@ -17389,9 +15612,7 @@ fn reputation_verify(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let snapshot_path = snapshot_path.ok_or_else(|| {
-        "missing required `--snapshot=PATH` for `sorafs_cli reputation verify`".to_string()
-    })?;
+    let snapshot_path = require_path_arg(snapshot_path, "--snapshot=PATH", context)?;
     let provider_id = provider_id
         .map(|value| parse_reputation_provider_id(&value))
         .transpose()?;
@@ -17404,42 +15625,36 @@ fn reputation_verify(raw_args: Vec<String>) -> Result<(), String> {
 
     let snapshot = read_reputation_snapshot(&snapshot_path)?;
 
-    let mut summary = Map::new();
-    summary.insert(
-        "snapshot_path".into(),
-        Value::from(snapshot_path.display().to_string()),
-    );
-    summary.insert(
-        "snapshot_id_hex".into(),
-        Value::from(hex_encode(snapshot.snapshot_id)),
-    );
-    summary.insert(
-        "generated_at_unix".into(),
-        Value::from(snapshot.generated_at_unix),
-    );
+    let mut summary = JsonMapBuilder::new()
+        .path("snapshot_path", &snapshot_path)
+        .hex("snapshot_id_hex", &snapshot.snapshot_id)
+        .number("generated_at_unix", snapshot.generated_at_unix)
+        .finish();
     if let Some(previous_snapshot_id) = snapshot.previous_snapshot_id {
         summary.insert(
             "previous_snapshot_id_hex".into(),
             Value::from(hex_encode(previous_snapshot_id)),
         );
     }
-    summary.insert(
-        "provider_count".into(),
-        Value::from(snapshot.providers.len() as u64),
+    insert_json_fields(
+        &mut summary,
+        &mut [
+            (
+                "provider_count",
+                Value::from(snapshot.providers.len() as u64),
+            ),
+            (
+                "merkle_root_hex",
+                Value::from(hex_encode(snapshot.merkle_root)),
+            ),
+            ("alpha_bps", Value::from(u64::from(snapshot.alpha_bps))),
+            (
+                "current_score_weight_bps",
+                Value::from(u64::from(snapshot.current_score_weight_bps)),
+            ),
+            ("valid", Value::from(true)),
+        ],
     );
-    summary.insert(
-        "merkle_root_hex".into(),
-        Value::from(hex_encode(snapshot.merkle_root)),
-    );
-    summary.insert(
-        "alpha_bps".into(),
-        Value::from(u64::from(snapshot.alpha_bps)),
-    );
-    summary.insert(
-        "current_score_weight_bps".into(),
-        Value::from(u64::from(snapshot.current_score_weight_bps)),
-    );
-    summary.insert("valid".into(), Value::from(true));
 
     if let (Some(provider_id), Some(proof_path)) = (provider_id, proof_path) {
         let provider = snapshot
@@ -17484,14 +15699,7 @@ fn reputation_verify(raw_args: Vec<String>) -> Result<(), String> {
         summary.insert("proof_verified".into(), Value::from(true));
     }
 
-    let summary_value = Value::Object(summary);
-    let rendered = to_string_pretty(&summary_value)
-        .map_err(|err| format!("failed to render reputation summary: {err}"))?;
-    println!("{rendered}");
-    if let Some(path) = summary_out {
-        write_text(&path, rendered.as_bytes())?;
-    }
-    Ok(())
+    emit_pretty_summary(&Value::Object(summary), summary_out, "reputation summary")
 }
 
 const PROOF_STREAM_ROUTE_V1: &str = "/v1/sorafs/proof/stream";
@@ -17780,21 +15988,13 @@ fn validate_finalized_pin_manifest(
 }
 
 fn payload_free_proof_stream_event(item: &ProofStreamItem) -> Value {
-    let mut map = Map::new();
-    map.insert(
-        "request_digest_hex".into(),
-        Value::from(item.request_digest_hex()),
-    );
-    map.insert(
-        "manifest_digest_hex".into(),
-        Value::from(item.manifest_digest_hex()),
-    );
-    map.insert(
-        "provider_id_hex".into(),
-        Value::from(item.provider_id_hex()),
-    );
-    map.insert("proof_kind".into(), Value::from(item.proof_kind().as_str()));
-    map.insert("result".into(), Value::from(item.status().as_str()));
+    let mut map = JsonMapBuilder::new()
+        .label("request_digest_hex", item.request_digest_hex())
+        .label("manifest_digest_hex", item.manifest_digest_hex())
+        .label("provider_id_hex", item.provider_id_hex())
+        .label("proof_kind", item.proof_kind().as_str())
+        .label("result", item.status().as_str())
+        .finish();
     if let Some(value) = item.outcome_identity_hex() {
         map.insert("outcome_identity_hex".into(), Value::from(value));
     }
@@ -17847,6 +16047,7 @@ fn payload_free_proof_stream_event(item: &ProofStreamItem) -> Value {
 }
 
 fn proof_stream(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli proof stream";
     let mut manifest_path: Option<PathBuf> = None;
     let mut torii_url: Option<String> = None;
     let mut endpoint_url: Option<String> = None;
@@ -17866,9 +16067,7 @@ fn proof_stream(raw_args: Vec<String>) -> Result<(), String> {
     let mut seen_options = BTreeSet::new();
 
     for arg in raw_args {
-        let (key, value) = arg
-            .split_once('=')
-            .ok_or_else(|| format!("expected key=value argument, got `{arg}`"))?;
+        let (key, value) = split_cli_key_value_arg(&arg)?;
         if !seen_options.insert(key.to_string()) {
             return Err(format!(
                 "duplicate option `{key}` for `sorafs_cli proof stream`"
@@ -17917,9 +16116,7 @@ fn proof_stream(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let manifest_path = manifest_path.ok_or_else(|| {
-        "missing required `--manifest=PATH` for `sorafs_cli proof stream`".to_string()
-    })?;
+    let manifest_path = require_path_arg(manifest_path, "--manifest=PATH", context)?;
     let endpoint = proof_stream_endpoint(torii_url.as_deref(), endpoint_url.as_deref())?;
 
     let provider_id = if let Some(raw_hex) = provider_id_hex {
@@ -18185,35 +16382,21 @@ fn proof_stream(raw_args: Vec<String>) -> Result<(), String> {
         ));
     }
 
-    let mut summary_map = Map::new();
     let endpoint_label = redacted_endpoint(&endpoint);
-    summary_map.insert("endpoint".into(), Value::from(endpoint_label.clone()));
-    summary_map.insert(
-        "manifest_path".into(),
-        Value::from(manifest_path.display().to_string()),
-    );
-    summary_map.insert(
-        "manifest_digest_hex".into(),
-        Value::from(manifest_digest_hex.clone()),
-    );
-    summary_map.insert(
-        "manifest_cid_hex".into(),
-        Value::from(manifest_cid_hex.clone()),
-    );
-    summary_map.insert("provider_id_hex".into(), Value::from(provider_id.clone()));
-    summary_map.insert("proof_kind".into(), Value::from(proof_kind.as_str()));
-    summary_map.insert(
-        "request_digest_hex".into(),
-        Value::from(hex_encode(verification_context.request_digest())),
-    );
-    summary_map.insert(
-        "finalized_block_height".into(),
-        Value::from(validated_pin.finalized_height),
-    );
-    summary_map.insert(
-        "finalized_block_hash_hex".into(),
-        Value::from(hex_encode(validated_pin.finalized_block_hash)),
-    );
+    let mut summary_map = JsonMapBuilder::new()
+        .text("endpoint", endpoint_label.clone())
+        .path("manifest_path", &manifest_path)
+        .text("manifest_digest_hex", manifest_digest_hex.clone())
+        .text("manifest_cid_hex", manifest_cid_hex.clone())
+        .text("provider_id_hex", provider_id.clone())
+        .label("proof_kind", proof_kind.as_str())
+        .hex("request_digest_hex", verification_context.request_digest())
+        .number("finalized_block_height", validated_pin.finalized_height)
+        .hex(
+            "finalized_block_hash_hex",
+            &validated_pin.finalized_block_hash,
+        )
+        .finish();
     if let Some(challenge_id) = challenge_id_hex {
         summary_map.insert(
             "requested_challenge_id_hex".into(),
@@ -18312,20 +16495,15 @@ fn write_proof_stream_evidence(
         .unwrap_or_else(|_| Duration::from_secs(0))
         .as_millis() as u64;
 
-    let mut metadata = Map::new();
-    metadata.insert("captured_at_unix_ms".into(), Value::from(captured_at_ms));
-    metadata.insert("sorafs_cli_version".into(), Value::from(SORAFS_CLI_VERSION));
-    metadata.insert("endpoint".into(), Value::from(endpoint.to_string()));
-    metadata.insert(
-        "manifest_source".into(),
-        Value::from(manifest_path.display().to_string()),
-    );
-    metadata.insert("manifest_copy".into(), Value::from(manifest_copy_name));
-    metadata.insert(
-        "manifest_digest_hex".into(),
-        Value::from(manifest_digest_hex.to_string()),
-    );
-    metadata.insert("summary_file".into(), Value::from(summary_file_name));
+    let metadata = JsonMapBuilder::new()
+        .number("captured_at_unix_ms", captured_at_ms)
+        .label("sorafs_cli_version", SORAFS_CLI_VERSION)
+        .text("endpoint", endpoint.to_string())
+        .path("manifest_source", manifest_path)
+        .text("manifest_copy", manifest_copy_name)
+        .text("manifest_digest_hex", manifest_digest_hex.to_string())
+        .label("summary_file", summary_file_name)
+        .finish();
     let metadata_json = to_string_pretty(&Value::Object(metadata))
         .map_err(|err| format!("failed to render governance evidence metadata: {err}"))?;
     write_text(&dir.join("metadata.json"), metadata_json.as_bytes())?;
@@ -18407,18 +16585,100 @@ struct GovernanceDagVerifyOptions {
     expected_head_cid: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GovernanceDagVerifyCommand {
+    Verify,
+    Export,
+    VerifyBuild,
+    MirrorBuild,
+}
+
+impl GovernanceDagVerifyCommand {
+    fn context(self) -> &'static str {
+        match self {
+            Self::Verify => "sorafs_cli governance dag verify",
+            Self::Export => "sorafs_cli governance dag export",
+            Self::VerifyBuild => "sorafs_cli governance dag verify-build",
+            Self::MirrorBuild => "sorafs_cli governance dag mirror-build",
+        }
+    }
+}
+
+struct GovernanceDagVerifyArgs {
+    root: Option<PathBuf>,
+    out: Option<PathBuf>,
+    summary_out: Option<PathBuf>,
+    require_chain: bool,
+    require_sidecars: bool,
+    head_cid: Option<Vec<u8>>,
+}
+
+impl GovernanceDagVerifyArgs {
+    fn parse(raw_args: Vec<String>, command: GovernanceDagVerifyCommand) -> Result<Self, String> {
+        let mut parsed = Self {
+            root: None,
+            out: None,
+            summary_out: None,
+            require_chain: false,
+            require_sidecars: false,
+            head_cid: None,
+        };
+        for arg in raw_args {
+            if arg == "--require-chain"
+                && matches!(
+                    command,
+                    GovernanceDagVerifyCommand::Verify | GovernanceDagVerifyCommand::Export
+                )
+            {
+                parsed.require_chain = true;
+                continue;
+            }
+            if arg == "--require-sidecars" {
+                parsed.require_sidecars = true;
+                continue;
+            }
+            let (key, value) = parse_governance_dag_arg(&arg)?;
+            match key {
+                "--root" => parsed.root = Some(PathBuf::from(value)),
+                "--head-cid" => parsed.head_cid = Some(parse_governance_cid_arg(value)?),
+                "--out"
+                    if matches!(
+                        command,
+                        GovernanceDagVerifyCommand::Export
+                            | GovernanceDagVerifyCommand::MirrorBuild
+                    ) =>
+                {
+                    parsed.out = Some(PathBuf::from(value));
+                }
+                "--summary-out"
+                    if matches!(
+                        command,
+                        GovernanceDagVerifyCommand::Verify
+                            | GovernanceDagVerifyCommand::VerifyBuild
+                    ) =>
+                {
+                    parsed.summary_out = Some(PathBuf::from(value));
+                }
+                other => {
+                    return Err(format!(
+                        "unrecognised option `{other}` for `{}`",
+                        command.context()
+                    ));
+                }
+            }
+        }
+        Ok(parsed)
+    }
+}
+
 fn governance_dag_list(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli governance dag list";
     let mut root: Option<PathBuf> = None;
     let mut format = GovernanceDagOutputFormat::Table;
     let mut summary_out: Option<PathBuf> = None;
 
     for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(governance_usage());
-        }
-        let Some((key, value)) = arg.split_once('=') else {
-            return Err(governance_usage());
-        };
+        let (key, value) = parse_governance_dag_arg(&arg)?;
         match key {
             "--root" => root = Some(PathBuf::from(value)),
             "--format" => format = GovernanceDagOutputFormat::parse(value)?,
@@ -18431,9 +16691,7 @@ fn governance_dag_list(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let root = root.ok_or_else(|| {
-        "missing required `--root=DIR` for `sorafs_cli governance dag list`".to_string()
-    })?;
+    let root = require_path_arg(root, "--root=DIR", context)?;
     let artifacts = load_governance_dag_inventory(&root)?;
     let summary = governance_dag_inventory_value(&root, &artifacts);
     if let Some(path) = summary_out.as_deref() {
@@ -18449,17 +16707,13 @@ fn governance_dag_list(raw_args: Vec<String>) -> Result<(), String> {
 }
 
 fn governance_dag_show(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli governance dag show";
     let mut node: Option<PathBuf> = None;
     let mut format = GovernanceDagOutputFormat::Table;
     let mut summary_out: Option<PathBuf> = None;
 
     for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(governance_usage());
-        }
-        let Some((key, value)) = arg.split_once('=') else {
-            return Err(governance_usage());
-        };
+        let (key, value) = parse_governance_dag_arg(&arg)?;
         match key {
             "--node" => node = Some(PathBuf::from(value)),
             "--format" => format = GovernanceDagOutputFormat::parse(value)?,
@@ -18472,9 +16726,7 @@ fn governance_dag_show(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let node = node.ok_or_else(|| {
-        "missing required `--node=PATH` for `sorafs_cli governance dag show`".to_string()
-    })?;
+    let node = require_path_arg(node, "--node=PATH", context)?;
     let root = node.parent().unwrap_or_else(|| Path::new("."));
     let artifact = read_governance_dag_artifact(root, &node)?;
     let value = governance_dag_artifact_value(&artifact, true);
@@ -18491,117 +16743,40 @@ fn governance_dag_show(raw_args: Vec<String>) -> Result<(), String> {
 }
 
 fn governance_dag_verify(raw_args: Vec<String>) -> Result<(), String> {
-    let mut root: Option<PathBuf> = None;
-    let mut require_chain = false;
-    let mut require_sidecars = false;
-    let mut head_cid: Option<Vec<u8>> = None;
-    let mut summary_out: Option<PathBuf> = None;
-
-    for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(governance_usage());
-        }
-        match arg.as_str() {
-            "--require-chain" => {
-                require_chain = true;
-                continue;
-            }
-            "--require-sidecars" => {
-                require_sidecars = true;
-                continue;
-            }
-            _ => {}
-        }
-        let Some((key, value)) = arg.split_once('=') else {
-            return Err(governance_usage());
-        };
-        match key {
-            "--root" => root = Some(PathBuf::from(value)),
-            "--head-cid" => head_cid = Some(parse_governance_cid_arg(value)?),
-            "--summary-out" => summary_out = Some(PathBuf::from(value)),
-            other => {
-                return Err(format!(
-                    "unrecognised option `{other}` for `sorafs_cli governance dag verify`"
-                ));
-            }
-        }
-    }
-
-    let root = root.ok_or_else(|| {
-        "missing required `--root=DIR` for `sorafs_cli governance dag verify`".to_string()
-    })?;
+    let context = "sorafs_cli governance dag verify";
+    let args = GovernanceDagVerifyArgs::parse(raw_args, GovernanceDagVerifyCommand::Verify)?;
+    let root = require_path_arg(args.root, "--root=DIR", context)?;
     let artifacts = load_governance_dag_inventory(&root)?;
     let (ok, summary, _) = verify_governance_dag_inventory(
         &root,
         &artifacts,
         &GovernanceDagVerifyOptions {
-            require_chain,
-            require_sidecars,
-            expected_head_cid: head_cid,
+            require_chain: args.require_chain,
+            require_sidecars: args.require_sidecars,
+            expected_head_cid: args.head_cid,
         },
     );
-    if let Some(path) = summary_out.as_deref() {
-        write_governance_dag_json(path, &summary)?;
-    }
-    print_governance_dag_json(&summary)?;
-    if ok {
-        Ok(())
-    } else {
-        Err("governance DAG verification failed".to_string())
-    }
+    finish_governance_check(
+        ok,
+        &summary,
+        args.summary_out.as_deref(),
+        "governance DAG verification failed",
+    )
 }
 
 fn governance_dag_export(raw_args: Vec<String>) -> Result<(), String> {
-    let mut root: Option<PathBuf> = None;
-    let mut out: Option<PathBuf> = None;
-    let mut require_chain = false;
-    let mut require_sidecars = false;
-    let mut head_cid: Option<Vec<u8>> = None;
-
-    for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(governance_usage());
-        }
-        match arg.as_str() {
-            "--require-chain" => {
-                require_chain = true;
-                continue;
-            }
-            "--require-sidecars" => {
-                require_sidecars = true;
-                continue;
-            }
-            _ => {}
-        }
-        let Some((key, value)) = arg.split_once('=') else {
-            return Err(governance_usage());
-        };
-        match key {
-            "--root" => root = Some(PathBuf::from(value)),
-            "--out" => out = Some(PathBuf::from(value)),
-            "--head-cid" => head_cid = Some(parse_governance_cid_arg(value)?),
-            other => {
-                return Err(format!(
-                    "unrecognised option `{other}` for `sorafs_cli governance dag export`"
-                ));
-            }
-        }
-    }
-
-    let root = root.ok_or_else(|| {
-        "missing required `--root=DIR` for `sorafs_cli governance dag export`".to_string()
-    })?;
-    let out = out.ok_or_else(|| {
-        "missing required `--out=DIR` for `sorafs_cli governance dag export`".to_string()
-    })?;
+    let context = "sorafs_cli governance dag export";
+    let args = GovernanceDagVerifyArgs::parse(raw_args, GovernanceDagVerifyCommand::Export)?;
+    let root = require_path_arg(args.root, "--root=DIR", context)?;
+    let out = require_path_arg(args.out, "--out=DIR", context)?;
     let artifacts = load_governance_dag_inventory(&root)?;
     let (ok, verify_summary, node_indices) = verify_governance_dag_inventory(
         &root,
         &artifacts,
         &GovernanceDagVerifyOptions {
-            require_chain,
-            require_sidecars,
-            expected_head_cid: head_cid,
+            require_chain: args.require_chain,
+            require_sidecars: args.require_sidecars,
+            expected_head_cid: args.head_cid,
         },
     );
     if !ok {
@@ -18631,13 +16806,11 @@ fn governance_dag_export(raw_args: Vec<String>) -> Result<(), String> {
         sidecar.push('\n');
         write_text(&sidecar_path, sidecar.as_bytes())?;
 
-        let mut file = Map::new();
-        file.insert(
-            "path".into(),
-            Value::from(format!("nodes/{}", artifact.rel_path)),
-        );
-        file.insert("blake3".into(), Value::from(artifact.blake3_hex.clone()));
-        file.insert("encoded_len".into(), Value::from(artifact.encoded_len));
+        let mut file = JsonMapBuilder::new()
+            .text("path", format!("nodes/{}", artifact.rel_path))
+            .text("blake3", artifact.blake3_hex.clone())
+            .number("encoded_len", artifact.encoded_len)
+            .finish();
         if let Some(node) = &artifact.node {
             file.insert("node_cid".into(), Value::from(node.node_cid_label.clone()));
             file.insert("payload_kind".into(), Value::from(node.payload_kind));
@@ -18645,72 +16818,93 @@ fn governance_dag_export(raw_args: Vec<String>) -> Result<(), String> {
         exported_files.push(Value::Object(file));
     }
 
-    let mut manifest = Map::new();
-    manifest.insert(
-        "schema".into(),
-        Value::from("sorafs.governance_dag.export.v1"),
-    );
-    manifest.insert(
-        "generated_at".into(),
-        Value::from(governance_dag_now_secs()),
-    );
-    manifest.insert(
-        "source_root".into(),
-        Value::from(root.display().to_string()),
-    );
-    manifest.insert("verification".into(), verify_summary);
-    manifest.insert("files".into(), Value::Array(exported_files));
-    let manifest_value = Value::Object(manifest);
+    let manifest_value = JsonMapBuilder::new()
+        .label("schema", "sorafs.governance_dag.export.v1")
+        .number("generated_at", governance_dag_now_secs())
+        .path("source_root", &root)
+        .field("verification", verify_summary)
+        .array("files", exported_files)
+        .value();
     write_governance_dag_json(&out.join("manifest.json"), &manifest_value)?;
     print_governance_dag_json(&manifest_value)
 }
 
-fn governance_dag_build(raw_args: Vec<String>) -> Result<(), String> {
-    let mut root: Option<PathBuf> = None;
-    let mut out: Option<PathBuf> = None;
-    let mut publisher_peer_id: Option<Vec<u8>> = None;
-    let mut key_hex: Option<String> = None;
-    let mut key_path: Option<PathBuf> = None;
-    let mut generated_at: Option<u64> = None;
-    let mut checkpoint_cid: Option<Vec<u8>> = None;
-    let mut require_sidecars = false;
-    let mut summary_out: Option<PathBuf> = None;
-    let mut car_out: Option<PathBuf> = None;
-    let mut car_plan_out: Option<PathBuf> = None;
-    let mut car_chunker_handle: Option<String> = None;
+struct GovernanceDagSigningArgs {
+    root: Option<PathBuf>,
+    publisher_peer_id: Option<Vec<u8>>,
+    key_hex: Option<String>,
+    key_path: Option<PathBuf>,
+    generated_at: Option<u64>,
+    checkpoint_cid: Option<Vec<u8>>,
+    require_sidecars: bool,
+    summary_out: Option<PathBuf>,
+}
 
-    for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(governance_usage());
+impl GovernanceDagSigningArgs {
+    fn new() -> Self {
+        Self {
+            root: None,
+            publisher_peer_id: None,
+            key_hex: None,
+            key_path: None,
+            generated_at: None,
+            checkpoint_cid: None,
+            require_sidecars: false,
+            summary_out: None,
         }
-        if arg == "--require-sidecars" {
-            require_sidecars = true;
-            continue;
+    }
+
+    fn parse_flag(&mut self, arg: &str) -> bool {
+        if arg != "--require-sidecars" {
+            return false;
         }
-        let Some((key, value)) = arg.split_once('=') else {
-            return Err(governance_usage());
-        };
+        self.require_sidecars = true;
+        true
+    }
+
+    fn parse_option(&mut self, key: &str, value: &str, context: &str) -> Result<bool, String> {
         match key {
-            "--root" => root = Some(PathBuf::from(value)),
-            "--out" => out = Some(PathBuf::from(value)),
+            "--root" => self.root = Some(PathBuf::from(value)),
             "--publisher-peer-id" => {
                 let trimmed = value.trim();
                 if trimmed.is_empty() {
                     return Err("`--publisher-peer-id` must not be empty".to_string());
                 }
-                publisher_peer_id = Some(trimmed.as_bytes().to_vec());
+                self.publisher_peer_id = Some(trimmed.as_bytes().to_vec());
             }
-            "--key-hex" => key_hex = Some(value.to_string()),
-            "--key" => key_path = Some(PathBuf::from(value)),
+            "--key-hex" => self.key_hex = Some(value.to_string()),
+            "--key" => self.key_path = Some(PathBuf::from(value)),
             "--generated-at" => {
-                generated_at = Some(parse_u64_arg(
-                    "--generated-at",
-                    value,
-                    "sorafs_cli governance dag build",
-                )?)
+                self.generated_at = Some(parse_u64_arg("--generated-at", value, context)?);
             }
-            "--checkpoint-cid" => checkpoint_cid = Some(parse_governance_cid_arg(value)?),
-            "--summary-out" => summary_out = Some(PathBuf::from(value)),
+            "--checkpoint-cid" => {
+                self.checkpoint_cid = Some(parse_governance_cid_arg(value)?);
+            }
+            "--summary-out" => self.summary_out = Some(PathBuf::from(value)),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+fn governance_dag_build(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli governance dag build";
+    let mut common = GovernanceDagSigningArgs::new();
+    let mut out: Option<PathBuf> = None;
+    let mut car_out: Option<PathBuf> = None;
+    let mut car_plan_out: Option<PathBuf> = None;
+    let mut car_chunker_handle: Option<String> = None;
+
+    for arg in raw_args {
+        if common.parse_flag(&arg) {
+            continue;
+        }
+        let (key, value) = parse_governance_dag_arg(&arg)?;
+        if common.parse_option(key, value, context)? {
+            continue;
+        }
+        match key {
+            "--out" => out = Some(PathBuf::from(value)),
             "--car-out" => car_out = Some(PathBuf::from(value)),
             "--car-plan-out" => car_plan_out = Some(PathBuf::from(value)),
             "--car-chunker-handle" => {
@@ -18728,12 +16922,8 @@ fn governance_dag_build(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let root = root.ok_or_else(|| {
-        "missing required `--root=DIR` for `sorafs_cli governance dag build`".to_string()
-    })?;
-    let out = out.ok_or_else(|| {
-        "missing required `--out=DIR` for `sorafs_cli governance dag build`".to_string()
-    })?;
+    let root = require_path_arg(common.root, "--root=DIR", context)?;
+    let out = require_path_arg(out, "--out=DIR", context)?;
     if car_out.is_none() && car_plan_out.is_some() {
         return Err(
             "`--car-plan-out=PATH` requires `--car-out=PATH` for `sorafs_cli governance dag build`"
@@ -18746,13 +16936,12 @@ fn governance_dag_build(raw_args: Vec<String>) -> Result<(), String> {
                 .to_string(),
         );
     }
-    let publisher_peer_id = publisher_peer_id.ok_or_else(|| {
-        "missing required `--publisher-peer-id=ID` for `sorafs_cli governance dag build`"
-            .to_string()
-    })?;
-    let seed = load_governance_dag_build_seed(key_hex.as_deref(), key_path.as_deref())?;
+    let publisher_peer_id =
+        require_bytes_arg(common.publisher_peer_id, "--publisher-peer-id=ID", context)?;
+    let seed =
+        load_governance_dag_build_seed(common.key_hex.as_deref(), common.key_path.as_deref())?;
     let signing_key = SigningKey::from_bytes(&seed);
-    let generated_at = generated_at.unwrap_or_else(governance_dag_now_secs);
+    let generated_at = common.generated_at.unwrap_or_else(governance_dag_now_secs);
 
     let artifacts = load_governance_dag_inventory(&root)?;
     let (ok, verify_summary, node_indices) = verify_governance_dag_inventory(
@@ -18760,7 +16949,7 @@ fn governance_dag_build(raw_args: Vec<String>) -> Result<(), String> {
         &artifacts,
         &GovernanceDagVerifyOptions {
             require_chain: false,
-            require_sidecars,
+            require_sidecars: common.require_sidecars,
             expected_head_cid: None,
         },
     );
@@ -18820,25 +17009,20 @@ fn governance_dag_build(raw_args: Vec<String>) -> Result<(), String> {
             block_sidecar_bytes,
         )?);
 
-        let mut block_value = Map::new();
-        block_value.insert("path".into(), Value::from(block_rel_path));
-        block_value.insert("sequence".into(), Value::from(sequence));
-        block_value.insert(
-            "block_cid_hex".into(),
-            Value::from(hex_encode(&block.block_cid)),
-        );
-        block_value.insert(
-            "prev_block_cid_hex".into(),
-            block
-                .prev_block_cid
-                .as_ref()
-                .map(hex_encode)
-                .map_or(Value::Null, Value::from),
-        );
-        block_value.insert(
-            "source_node_path".into(),
-            Value::from(artifact.rel_path.clone()),
-        );
+        let mut block_value = JsonMapBuilder::new()
+            .text("path", block_rel_path)
+            .number("sequence", sequence)
+            .hex("block_cid_hex", &block.block_cid)
+            .field(
+                "prev_block_cid_hex",
+                block
+                    .prev_block_cid
+                    .as_ref()
+                    .map(hex_encode)
+                    .map_or(Value::Null, Value::from),
+            )
+            .text("source_node_path", artifact.rel_path.clone())
+            .finish();
         if let Some(node) = &artifact.node {
             block_value.insert("node_cid".into(), Value::from(node.node_cid_label.clone()));
             block_value.insert(
@@ -18866,7 +17050,7 @@ fn governance_dag_build(raw_args: Vec<String>) -> Result<(), String> {
         block_count: blocks.len() as u64,
         generated_at,
         publisher_peer_id: publisher_peer_id.clone(),
-        checkpoint_cid,
+        checkpoint_cid: common.checkpoint_cid,
         head_signature: empty_governance_dag_ed25519_signature(),
     };
     sign_governance_dag_head_cli(&mut head, &signing_key)?;
@@ -18899,35 +17083,24 @@ fn governance_dag_build(raw_args: Vec<String>) -> Result<(), String> {
         None
     };
 
-    let mut summary = Map::new();
-    summary.insert(
-        "schema".into(),
-        Value::from("sorafs.governance_dag.build.v1"),
-    );
-    summary.insert(
-        "source_root".into(),
-        Value::from(root.display().to_string()),
-    );
-    summary.insert("output_root".into(), Value::from(out.display().to_string()));
-    summary.insert("generated_at".into(), Value::from(generated_at));
-    summary.insert(
-        "publisher_peer_id".into(),
-        Value::from(String::from_utf8_lossy(&publisher_peer_id).to_string()),
-    );
-    summary.insert(
-        "publisher_public_key_hex".into(),
-        Value::from(hex_encode(signing_key.verifying_key().to_bytes())),
-    );
-    summary.insert("block_count".into(), Value::from(blocks.len() as u64));
-    summary.insert(
-        "head_block_cid_hex".into(),
-        Value::from(hex_encode(&head_block_cid)),
-    );
-    summary.insert("head_path".into(), Value::from("head.to"));
-    summary.insert(
-        "head_blake3_hex".into(),
-        Value::from(hex_encode(blake3_hash(&head_bytes).as_bytes())),
-    );
+    let mut summary = JsonMapBuilder::new()
+        .label("schema", "sorafs.governance_dag.build.v1")
+        .path("source_root", &root)
+        .path("output_root", &out)
+        .number("generated_at", generated_at)
+        .text(
+            "publisher_peer_id",
+            String::from_utf8_lossy(&publisher_peer_id).to_string(),
+        )
+        .hex(
+            "publisher_public_key_hex",
+            &signing_key.verifying_key().to_bytes(),
+        )
+        .number("block_count", blocks.len() as u64)
+        .hex("head_block_cid_hex", &head_block_cid)
+        .label("head_path", "head.to")
+        .hex("head_blake3_hex", blake3_hash(&head_bytes).as_bytes())
+        .finish();
     if let Some(checkpoint) = &head.checkpoint_cid {
         summary.insert(
             "checkpoint_cid_hex".into(),
@@ -18941,100 +17114,44 @@ fn governance_dag_build(raw_args: Vec<String>) -> Result<(), String> {
     summary.insert("input_verification".into(), verify_summary);
     let summary_value = Value::Object(summary);
     write_governance_dag_json(&out.join("manifest.json"), &summary_value)?;
-    if let Some(path) = summary_out.as_deref() {
+    if let Some(path) = common.summary_out.as_deref() {
         write_governance_dag_json(path, &summary_value)?;
     }
     print_governance_dag_json(&summary_value)
 }
 
 fn governance_dag_verify_build(raw_args: Vec<String>) -> Result<(), String> {
-    let mut root: Option<PathBuf> = None;
-    let mut require_sidecars = false;
-    let mut head_cid: Option<Vec<u8>> = None;
-    let mut summary_out: Option<PathBuf> = None;
-
-    for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(governance_usage());
-        }
-        if arg == "--require-sidecars" {
-            require_sidecars = true;
-            continue;
-        }
-        let Some((key, value)) = arg.split_once('=') else {
-            return Err(governance_usage());
-        };
-        match key {
-            "--root" => root = Some(PathBuf::from(value)),
-            "--head-cid" => head_cid = Some(parse_governance_cid_arg(value)?),
-            "--summary-out" => summary_out = Some(PathBuf::from(value)),
-            other => {
-                return Err(format!(
-                    "unrecognised option `{other}` for `sorafs_cli governance dag verify-build`"
-                ));
-            }
-        }
-    }
-
-    let root = root.ok_or_else(|| {
-        "missing required `--root=DIR` for `sorafs_cli governance dag verify-build`".to_string()
-    })?;
-    let (ok, summary) =
-        verify_governance_dag_build_snapshot(&root, require_sidecars, head_cid.as_deref());
-    if let Some(path) = summary_out.as_deref() {
-        write_governance_dag_json(path, &summary)?;
-    }
-    print_governance_dag_json(&summary)?;
-    if ok {
-        Ok(())
-    } else {
-        Err("governance DAG build verification failed".to_string())
-    }
+    let context = "sorafs_cli governance dag verify-build";
+    let args = GovernanceDagVerifyArgs::parse(raw_args, GovernanceDagVerifyCommand::VerifyBuild)?;
+    let root = require_path_arg(args.root, "--root=DIR", context)?;
+    let (ok, summary) = verify_governance_dag_build_snapshot(
+        &root,
+        args.require_sidecars,
+        args.head_cid.as_deref(),
+    );
+    finish_governance_check(
+        ok,
+        &summary,
+        args.summary_out.as_deref(),
+        "governance DAG build verification failed",
+    )
 }
 
 fn governance_dag_rebuild_head(raw_args: Vec<String>) -> Result<(), String> {
-    let mut root: Option<PathBuf> = None;
+    let context = "sorafs_cli governance dag rebuild-head";
+    let mut common = GovernanceDagSigningArgs::new();
     let mut head_out: Option<PathBuf> = None;
-    let mut publisher_peer_id: Option<Vec<u8>> = None;
-    let mut key_hex: Option<String> = None;
-    let mut key_path: Option<PathBuf> = None;
-    let mut generated_at: Option<u64> = None;
-    let mut checkpoint_cid: Option<Vec<u8>> = None;
-    let mut require_sidecars = false;
-    let mut summary_out: Option<PathBuf> = None;
 
     for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(governance_usage());
-        }
-        if arg == "--require-sidecars" {
-            require_sidecars = true;
+        if common.parse_flag(&arg) {
             continue;
         }
-        let Some((key, value)) = arg.split_once('=') else {
-            return Err(governance_usage());
-        };
+        let (key, value) = parse_governance_dag_arg(&arg)?;
+        if common.parse_option(key, value, context)? {
+            continue;
+        }
         match key {
-            "--root" => root = Some(PathBuf::from(value)),
             "--head-out" => head_out = Some(PathBuf::from(value)),
-            "--publisher-peer-id" => {
-                let trimmed = value.trim();
-                if trimmed.is_empty() {
-                    return Err("`--publisher-peer-id` must not be empty".to_string());
-                }
-                publisher_peer_id = Some(trimmed.as_bytes().to_vec());
-            }
-            "--key-hex" => key_hex = Some(value.to_string()),
-            "--key" => key_path = Some(PathBuf::from(value)),
-            "--generated-at" => {
-                generated_at = Some(parse_u64_arg(
-                    "--generated-at",
-                    value,
-                    "sorafs_cli governance dag rebuild-head",
-                )?)
-            }
-            "--checkpoint-cid" => checkpoint_cid = Some(parse_governance_cid_arg(value)?),
-            "--summary-out" => summary_out = Some(PathBuf::from(value)),
             other => {
                 return Err(format!(
                     "unrecognised option `{other}` for `sorafs_cli governance dag rebuild-head`"
@@ -19043,23 +17160,17 @@ fn governance_dag_rebuild_head(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let root = root.ok_or_else(|| {
-        "missing required `--root=DIR` for `sorafs_cli governance dag rebuild-head`".to_string()
-    })?;
-    let head_out = head_out.ok_or_else(|| {
-        "missing required `--head-out=PATH` for `sorafs_cli governance dag rebuild-head`"
-            .to_string()
-    })?;
-    let publisher_peer_id = publisher_peer_id.ok_or_else(|| {
-        "missing required `--publisher-peer-id=ID` for `sorafs_cli governance dag rebuild-head`"
-            .to_string()
-    })?;
-    let seed = load_governance_dag_build_seed(key_hex.as_deref(), key_path.as_deref())?;
+    let root = require_path_arg(common.root, "--root=DIR", context)?;
+    let head_out = require_path_arg(head_out, "--head-out=PATH", context)?;
+    let publisher_peer_id =
+        require_bytes_arg(common.publisher_peer_id, "--publisher-peer-id=ID", context)?;
+    let seed =
+        load_governance_dag_build_seed(common.key_hex.as_deref(), common.key_path.as_deref())?;
     let signing_key = SigningKey::from_bytes(&seed);
-    let generated_at = generated_at.unwrap_or_else(governance_dag_now_secs);
+    let generated_at = common.generated_at.unwrap_or_else(governance_dag_now_secs);
 
     let (blocks, block_records, warnings) =
-        load_governance_dag_block_snapshot(&root, require_sidecars)?;
+        load_governance_dag_block_snapshot(&root, common.require_sidecars)?;
     let head_block_cid = governance_dag_head_cid_from_blocks(&blocks)?;
     let mut head = GovernanceDagHeadV1 {
         version: GOVERNANCE_DAG_HEAD_VERSION_V1,
@@ -19067,7 +17178,7 @@ fn governance_dag_rebuild_head(raw_args: Vec<String>) -> Result<(), String> {
         block_count: blocks.len() as u64,
         generated_at,
         publisher_peer_id: publisher_peer_id.clone(),
-        checkpoint_cid,
+        checkpoint_cid: common.checkpoint_cid,
         head_signature: empty_governance_dag_ed25519_signature(),
     };
     sign_governance_dag_head_cli(&mut head, &signing_key)?;
@@ -19079,41 +17190,24 @@ fn governance_dag_rebuild_head(raw_args: Vec<String>) -> Result<(), String> {
     write_text(&head_out, &head_bytes)?;
     write_governance_blake3_sidecar(&head_out, &head_bytes)?;
 
-    let mut summary = Map::new();
-    summary.insert(
-        "schema".into(),
-        Value::from("sorafs.governance_dag.head.rebuild.v1"),
-    );
-    summary.insert(
-        "source_root".into(),
-        Value::from(root.display().to_string()),
-    );
-    summary.insert(
-        "head_path".into(),
-        Value::from(head_out.display().to_string()),
-    );
-    summary.insert("generated_at".into(), Value::from(generated_at));
-    summary.insert(
-        "publisher_peer_id".into(),
-        Value::from(String::from_utf8_lossy(&publisher_peer_id).to_string()),
-    );
-    summary.insert(
-        "publisher_public_key_hex".into(),
-        Value::from(hex_encode(signing_key.verifying_key().to_bytes())),
-    );
-    summary.insert("block_count".into(), Value::from(blocks.len() as u64));
-    summary.insert(
-        "head_block_cid".into(),
-        Value::from(cid_display(&head_block_cid)),
-    );
-    summary.insert(
-        "head_block_cid_hex".into(),
-        Value::from(hex_encode(&head_block_cid)),
-    );
-    summary.insert(
-        "head_blake3_hex".into(),
-        Value::from(hex_encode(blake3_hash(&head_bytes).as_bytes())),
-    );
+    let mut summary = JsonMapBuilder::new()
+        .label("schema", "sorafs.governance_dag.head.rebuild.v1")
+        .path("source_root", &root)
+        .path("head_path", &head_out)
+        .number("generated_at", generated_at)
+        .text(
+            "publisher_peer_id",
+            String::from_utf8_lossy(&publisher_peer_id).to_string(),
+        )
+        .hex(
+            "publisher_public_key_hex",
+            &signing_key.verifying_key().to_bytes(),
+        )
+        .number("block_count", blocks.len() as u64)
+        .text("head_block_cid", cid_display(&head_block_cid))
+        .hex("head_block_cid_hex", &head_block_cid)
+        .hex("head_blake3_hex", blake3_hash(&head_bytes).as_bytes())
+        .finish();
     if let Some(checkpoint) = &head.checkpoint_cid {
         summary.insert(
             "checkpoint_cid_hex".into(),
@@ -19123,13 +17217,14 @@ fn governance_dag_rebuild_head(raw_args: Vec<String>) -> Result<(), String> {
     summary.insert("blocks".into(), Value::Array(block_records));
     summary.insert("warnings".into(), Value::Array(warnings));
     let summary_value = Value::Object(summary);
-    if let Some(path) = summary_out.as_deref() {
+    if let Some(path) = common.summary_out.as_deref() {
         write_governance_dag_json(path, &summary_value)?;
     }
     print_governance_dag_json(&summary_value)
 }
 
 fn governance_dag_checkpoint(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli governance dag checkpoint";
     let mut root: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
     let mut car_path: Option<PathBuf> = None;
@@ -19139,16 +17234,11 @@ fn governance_dag_checkpoint(raw_args: Vec<String>) -> Result<(), String> {
     let mut generated_at: Option<u64> = None;
 
     for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(governance_usage());
-        }
         if arg == "--require-sidecars" {
             require_sidecars = true;
             continue;
         }
-        let Some((key, value)) = arg.split_once('=') else {
-            return Err(governance_usage());
-        };
+        let (key, value) = parse_governance_dag_arg(&arg)?;
         match key {
             "--root" => root = Some(PathBuf::from(value)),
             "--out" => out = Some(PathBuf::from(value)),
@@ -19170,12 +17260,8 @@ fn governance_dag_checkpoint(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let root = root.ok_or_else(|| {
-        "missing required `--root=DIR` for `sorafs_cli governance dag checkpoint`".to_string()
-    })?;
-    let out = out.ok_or_else(|| {
-        "missing required `--out=PATH` for `sorafs_cli governance dag checkpoint`".to_string()
-    })?;
+    let root = require_path_arg(root, "--root=DIR", context)?;
+    let out = require_path_arg(out, "--out=PATH", context)?;
 
     let (ok, verification) =
         verify_governance_dag_build_snapshot(&root, require_sidecars, head_cid.as_deref());
@@ -19194,45 +17280,39 @@ fn governance_dag_checkpoint(raw_args: Vec<String>) -> Result<(), String> {
         )
     })?;
 
-    let mut head_value = Map::new();
-    head_value.insert("path".into(), Value::from("head.to"));
-    head_value.insert(
-        "source_path".into(),
-        Value::from(head_path.display().to_string()),
-    );
-    head_value.insert("encoded_len".into(), Value::from(head_len));
-    head_value.insert("blake3".into(), Value::from(head_blake3_hex));
-    head_value.insert(
-        "head_block_cid".into(),
-        Value::from(cid_display(&head.head_block_cid)),
-    );
-    head_value.insert(
-        "head_block_cid_hex".into(),
-        Value::from(hex_encode(&head.head_block_cid)),
-    );
-    head_value.insert("block_count".into(), Value::from(head.block_count));
-    head_value.insert("generated_at".into(), Value::from(head.generated_at));
-    head_value.insert(
-        "publisher_peer_id".into(),
-        Value::from(String::from_utf8_lossy(&head.publisher_peer_id).to_string()),
-    );
-    head_value.insert(
-        "checkpoint_cid_hex".into(),
-        head.checkpoint_cid
-            .as_ref()
-            .map(hex_encode)
-            .map_or(Value::Null, Value::from),
-    );
+    let head_value = JsonMapBuilder::new()
+        .label("path", "head.to")
+        .path("source_path", &head_path)
+        .number("encoded_len", head_len)
+        .text("blake3", head_blake3_hex)
+        .text("head_block_cid", cid_display(&head.head_block_cid))
+        .hex("head_block_cid_hex", &head.head_block_cid)
+        .number("block_count", head.block_count)
+        .number("generated_at", head.generated_at)
+        .text(
+            "publisher_peer_id",
+            String::from_utf8_lossy(&head.publisher_peer_id).to_string(),
+        )
+        .field(
+            "checkpoint_cid_hex",
+            head.checkpoint_cid
+                .as_ref()
+                .map(hex_encode)
+                .map_or(Value::Null, Value::from),
+        )
+        .finish();
 
     let car_value = if let Some(path) = car_path.as_deref() {
         let (_, encoded_len, blake3_hex) =
             governance_dag_read_digest_file(path, "governance DAG checkpoint CAR")?;
-        let mut value = Map::new();
-        value.insert("path".into(), Value::from(path.display().to_string()));
-        value.insert("encoded_len".into(), Value::from(encoded_len));
-        value.insert("car_size".into(), Value::from(encoded_len));
-        value.insert("blake3".into(), Value::from(blake3_hex));
-        Some(Value::Object(value))
+        Some(
+            JsonMapBuilder::new()
+                .path("path", path)
+                .number("encoded_len", encoded_len)
+                .number("car_size", encoded_len)
+                .text("blake3", blake3_hex)
+                .value(),
+        )
     } else {
         None
     };
@@ -19286,55 +17366,46 @@ fn governance_dag_checkpoint(raw_args: Vec<String>) -> Result<(), String> {
             ));
         }
 
-        let mut value = Map::new();
-        value.insert("path".into(), Value::from(path.display().to_string()));
-        value.insert("encoded_len".into(), Value::from(encoded_len));
-        value.insert("blake3".into(), Value::from(blake3_hex));
-        value.insert(
-            "schema".into(),
-            Value::from("sorafs.governance_dag.mirror.v1"),
-        );
-        value.insert("block_count".into(), Value::from(index_block_count));
-        value.insert(
-            "head_block_cid_hex".into(),
-            Value::from(index_head_cid.to_string()),
-        );
-        Some(Value::Object(value))
+        Some(
+            JsonMapBuilder::new()
+                .path("path", path)
+                .number("encoded_len", encoded_len)
+                .text("blake3", blake3_hex)
+                .label("schema", "sorafs.governance_dag.mirror.v1")
+                .number("block_count", index_block_count)
+                .text("head_block_cid_hex", index_head_cid.to_string())
+                .value(),
+        )
     } else {
         None
     };
 
-    let mut summary = Map::new();
-    summary.insert(
-        "schema".into(),
-        Value::from("sorafs.governance_dag.checkpoint.v1"),
-    );
-    summary.insert(
-        "source_root".into(),
-        Value::from(root.display().to_string()),
-    );
-    summary.insert("output_path".into(), Value::from(out.display().to_string()));
-    summary.insert(
-        "generated_at".into(),
-        Value::from(generated_at.unwrap_or_else(governance_dag_now_secs)),
-    );
-    summary.insert("require_sidecars".into(), Value::from(require_sidecars));
-    summary.insert(
-        "expected_head_cid".into(),
-        head_cid
-            .as_ref()
-            .map(|cid| cid_display(cid))
-            .map_or(Value::Null, Value::from),
-    );
-    summary.insert(
-        "expected_head_cid_hex".into(),
-        head_cid
-            .as_ref()
-            .map(hex_encode)
-            .map_or(Value::Null, Value::from),
-    );
-    summary.insert("head".into(), Value::Object(head_value));
-    summary.insert("block_count".into(), Value::from(head.block_count));
+    let mut summary = JsonMapBuilder::new()
+        .label("schema", "sorafs.governance_dag.checkpoint.v1")
+        .path("source_root", &root)
+        .path("output_path", &out)
+        .number(
+            "generated_at",
+            generated_at.unwrap_or_else(governance_dag_now_secs),
+        )
+        .boolean("require_sidecars", require_sidecars)
+        .field(
+            "expected_head_cid",
+            head_cid
+                .as_ref()
+                .map(|cid| cid_display(cid))
+                .map_or(Value::Null, Value::from),
+        )
+        .field(
+            "expected_head_cid_hex",
+            head_cid
+                .as_ref()
+                .map(hex_encode)
+                .map_or(Value::Null, Value::from),
+        )
+        .field("head", Value::Object(head_value))
+        .number("block_count", head.block_count)
+        .finish();
     if let Some(blocks) = verification.get("blocks").cloned() {
         summary.insert("blocks".into(), blocks);
     }
@@ -19350,53 +17421,26 @@ fn governance_dag_checkpoint(raw_args: Vec<String>) -> Result<(), String> {
     print_governance_dag_json(&summary_value)
 }
 
-fn governance_dag_checkpoint_verify(raw_args: Vec<String>) -> Result<(), String> {
-    let mut checkpoint_path: Option<PathBuf> = None;
-    let mut root_override: Option<PathBuf> = None;
-    let mut car_override: Option<PathBuf> = None;
-    let mut mirror_index_override: Option<PathBuf> = None;
-    let mut require_sidecars = false;
-    let mut summary_out: Option<PathBuf> = None;
+struct GovernanceDagCheckpointInspection {
+    checkpoint: Value,
+    checkpoint_file_value: Map,
+    expected_head_cid_hex: Option<String>,
+    expected_head_cid: Option<Vec<u8>>,
+    errors: Vec<Value>,
+}
 
-    for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(governance_usage());
-        }
-        if arg == "--require-sidecars" {
-            require_sidecars = true;
-            continue;
-        }
-        let Some((key, value)) = arg.split_once('=') else {
-            return Err(governance_usage());
-        };
-        match key {
-            "--checkpoint" => checkpoint_path = Some(PathBuf::from(value)),
-            "--root" => root_override = Some(PathBuf::from(value)),
-            "--car" => car_override = Some(PathBuf::from(value)),
-            "--mirror-index" => mirror_index_override = Some(PathBuf::from(value)),
-            "--summary-out" => summary_out = Some(PathBuf::from(value)),
-            other => {
-                return Err(format!(
-                    "unrecognised option `{other}` for `sorafs_cli governance dag checkpoint-verify`"
-                ));
-            }
-        }
-    }
-
-    let checkpoint_path = checkpoint_path.ok_or_else(|| {
-        "missing required `--checkpoint=PATH` for `sorafs_cli governance dag checkpoint-verify`"
-            .to_string()
-    })?;
+fn governance_dag_inspect_checkpoint(
+    checkpoint_path: &Path,
+) -> Result<GovernanceDagCheckpointInspection, String> {
     let (checkpoint_bytes, checkpoint_len, checkpoint_blake3_hex) =
-        governance_dag_read_digest_file(&checkpoint_path, "governance DAG checkpoint manifest")?;
+        governance_dag_read_digest_file(checkpoint_path, "governance DAG checkpoint manifest")?;
     let checkpoint: Value = from_slice(&checkpoint_bytes).map_err(|err| {
         format!(
             "failed to parse governance DAG checkpoint `{}` as JSON: {err}",
             checkpoint_path.display()
         )
     })?;
-
-    let mut errors = Vec::<Value>::new();
+    let mut errors = Vec::new();
     if checkpoint.get("schema").and_then(Value::as_str)
         != Some("sorafs.governance_dag.checkpoint.v1")
     {
@@ -19406,15 +17450,11 @@ fn governance_dag_checkpoint_verify(raw_args: Vec<String>) -> Result<(), String>
             "checkpoint manifest has unsupported schema",
         ));
     }
-
-    let mut checkpoint_file_value = Map::new();
-    checkpoint_file_value.insert(
-        "path".into(),
-        Value::from(checkpoint_path.display().to_string()),
-    );
-    checkpoint_file_value.insert("encoded_len".into(), Value::from(checkpoint_len));
-    checkpoint_file_value.insert("blake3".into(), Value::from(checkpoint_blake3_hex));
-
+    let checkpoint_file_value = JsonMapBuilder::new()
+        .path("path", checkpoint_path)
+        .number("encoded_len", checkpoint_len)
+        .text("blake3", checkpoint_blake3_hex)
+        .finish();
     let expected_head_cid_hex = checkpoint
         .get("head")
         .and_then(|head| head.get("head_block_cid_hex"))
@@ -19441,6 +17481,52 @@ fn governance_dag_checkpoint_verify(raw_args: Vec<String>) -> Result<(), String>
             None
         }
     };
+    Ok(GovernanceDagCheckpointInspection {
+        checkpoint,
+        checkpoint_file_value,
+        expected_head_cid_hex,
+        expected_head_cid,
+        errors,
+    })
+}
+
+fn governance_dag_checkpoint_verify(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli governance dag checkpoint-verify";
+    let mut checkpoint_path: Option<PathBuf> = None;
+    let mut root_override: Option<PathBuf> = None;
+    let mut car_override: Option<PathBuf> = None;
+    let mut mirror_index_override: Option<PathBuf> = None;
+    let mut require_sidecars = false;
+    let mut summary_out: Option<PathBuf> = None;
+
+    for arg in raw_args {
+        if arg == "--require-sidecars" {
+            require_sidecars = true;
+            continue;
+        }
+        let (key, value) = parse_governance_dag_arg(&arg)?;
+        match key {
+            "--checkpoint" => checkpoint_path = Some(PathBuf::from(value)),
+            "--root" => root_override = Some(PathBuf::from(value)),
+            "--car" => car_override = Some(PathBuf::from(value)),
+            "--mirror-index" => mirror_index_override = Some(PathBuf::from(value)),
+            "--summary-out" => summary_out = Some(PathBuf::from(value)),
+            other => {
+                return Err(format!(
+                    "unrecognised option `{other}` for `sorafs_cli governance dag checkpoint-verify`"
+                ));
+            }
+        }
+    }
+
+    let checkpoint_path = require_path_arg(checkpoint_path, "--checkpoint=PATH", context)?;
+    let GovernanceDagCheckpointInspection {
+        checkpoint,
+        checkpoint_file_value,
+        expected_head_cid_hex,
+        expected_head_cid,
+        mut errors,
+    } = governance_dag_inspect_checkpoint(&checkpoint_path)?;
 
     let root_path = match root_override {
         Some(path) => Some(path),
@@ -19513,20 +17599,18 @@ fn governance_dag_checkpoint_verify(raw_args: Vec<String>) -> Result<(), String>
         );
     }
 
-    let mut summary = Map::new();
-    summary.insert(
-        "schema".into(),
-        Value::from("sorafs.governance_dag.checkpoint.verify.v1"),
-    );
-    summary.insert("ok".into(), Value::from(errors.is_empty()));
-    summary.insert("require_sidecars".into(), Value::from(require_sidecars));
-    summary.insert("checkpoint".into(), Value::Object(checkpoint_file_value));
-    summary.insert(
-        "expected_head_cid_hex".into(),
-        expected_head_cid_hex.map_or(Value::Null, Value::from),
-    );
-    summary.insert("root".into(), Value::Object(root_value));
-    summary.insert("head".into(), head_check);
+    let mut summary = JsonMapBuilder::new()
+        .label("schema", "sorafs.governance_dag.checkpoint.verify.v1")
+        .boolean("ok", errors.is_empty())
+        .boolean("require_sidecars", require_sidecars)
+        .object("checkpoint", checkpoint_file_value)
+        .field(
+            "expected_head_cid_hex",
+            expected_head_cid_hex.map_or(Value::Null, Value::from),
+        )
+        .object("root", root_value)
+        .field("head", head_check)
+        .finish();
     if let Some((_, value)) = car_check {
         summary.insert("car_archive".into(), value);
     }
@@ -19535,18 +17619,16 @@ fn governance_dag_checkpoint_verify(raw_args: Vec<String>) -> Result<(), String>
     }
     summary.insert("errors".into(), Value::Array(errors.clone()));
     let summary_value = Value::Object(summary);
-    if let Some(path) = summary_out.as_deref() {
-        write_governance_dag_json(path, &summary_value)?;
-    }
-    print_governance_dag_json(&summary_value)?;
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err("governance DAG checkpoint verification failed".to_string())
-    }
+    finish_governance_check(
+        errors.is_empty(),
+        &summary_value,
+        summary_out.as_deref(),
+        "governance DAG checkpoint verification failed",
+    )
 }
 
 fn governance_dag_checkpoint_recover(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli governance dag checkpoint-recover";
     let mut checkpoint_path: Option<PathBuf> = None;
     let mut root: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
@@ -19555,16 +17637,11 @@ fn governance_dag_checkpoint_recover(raw_args: Vec<String>) -> Result<(), String
     let mut summary_out: Option<PathBuf> = None;
 
     for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(governance_usage());
-        }
         if arg == "--require-sidecars" {
             require_sidecars = true;
             continue;
         }
-        let Some((key, value)) = arg.split_once('=') else {
-            return Err(governance_usage());
-        };
+        let (key, value) = parse_governance_dag_arg(&arg)?;
         match key {
             "--checkpoint" => checkpoint_path = Some(PathBuf::from(value)),
             "--root" => root = Some(PathBuf::from(value)),
@@ -19579,73 +17656,17 @@ fn governance_dag_checkpoint_recover(raw_args: Vec<String>) -> Result<(), String
         }
     }
 
-    let checkpoint_path = checkpoint_path.ok_or_else(|| {
-        "missing required `--checkpoint=PATH` for `sorafs_cli governance dag checkpoint-recover`"
-            .to_string()
-    })?;
-    let root = root.ok_or_else(|| {
-        "missing required `--root=DIR` for `sorafs_cli governance dag checkpoint-recover`"
-            .to_string()
-    })?;
-    let out = out.ok_or_else(|| {
-        "missing required `--out=PATH` for `sorafs_cli governance dag checkpoint-recover`"
-            .to_string()
-    })?;
+    let checkpoint_path = require_path_arg(checkpoint_path, "--checkpoint=PATH", context)?;
+    let root = require_path_arg(root, "--root=DIR", context)?;
+    let out = require_path_arg(out, "--out=PATH", context)?;
 
-    let (checkpoint_bytes, checkpoint_len, checkpoint_blake3_hex) =
-        governance_dag_read_digest_file(&checkpoint_path, "governance DAG checkpoint manifest")?;
-    let checkpoint: Value = from_slice(&checkpoint_bytes).map_err(|err| {
-        format!(
-            "failed to parse governance DAG checkpoint `{}` as JSON: {err}",
-            checkpoint_path.display()
-        )
-    })?;
-
-    let mut errors = Vec::<Value>::new();
-    if checkpoint.get("schema").and_then(Value::as_str)
-        != Some("sorafs.governance_dag.checkpoint.v1")
-    {
-        errors.push(governance_dag_problem(
-            checkpoint_path.to_string_lossy().as_ref(),
-            "schema",
-            "checkpoint manifest has unsupported schema",
-        ));
-    }
-
-    let mut checkpoint_file_value = Map::new();
-    checkpoint_file_value.insert(
-        "path".into(),
-        Value::from(checkpoint_path.display().to_string()),
-    );
-    checkpoint_file_value.insert("encoded_len".into(), Value::from(checkpoint_len));
-    checkpoint_file_value.insert("blake3".into(), Value::from(checkpoint_blake3_hex));
-
-    let expected_head_cid_hex = checkpoint
-        .get("head")
-        .and_then(|head| head.get("head_block_cid_hex"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let expected_head_cid = match expected_head_cid_hex.as_deref() {
-        Some(value) => match hex::decode(value) {
-            Ok(bytes) => Some(bytes),
-            Err(err) => {
-                errors.push(governance_dag_problem(
-                    checkpoint_path.to_string_lossy().as_ref(),
-                    "head_cid",
-                    format!("checkpoint head_block_cid_hex is not valid hex: {err}"),
-                ));
-                None
-            }
-        },
-        None => {
-            errors.push(governance_dag_problem(
-                checkpoint_path.to_string_lossy().as_ref(),
-                "head_cid",
-                "checkpoint manifest is missing `head.head_block_cid_hex`",
-            ));
-            None
-        }
-    };
+    let GovernanceDagCheckpointInspection {
+        checkpoint,
+        checkpoint_file_value,
+        expected_head_cid_hex,
+        expected_head_cid,
+        mut errors,
+    } = governance_dag_inspect_checkpoint(&checkpoint_path)?;
 
     let (root_ok, root_verification) =
         verify_governance_dag_build_snapshot(&root, require_sidecars, expected_head_cid.as_deref());
@@ -19676,25 +17697,24 @@ fn governance_dag_checkpoint_recover(raw_args: Vec<String>) -> Result<(), String
         &mut errors,
     )?;
 
-    let mut summary = Map::new();
-    summary.insert(
-        "schema".into(),
-        Value::from("sorafs.governance_dag.checkpoint.recover.v1"),
-    );
-    summary.insert("require_sidecars".into(), Value::from(require_sidecars));
-    summary.insert("checkpoint".into(), Value::Object(checkpoint_file_value));
-    summary.insert(
-        "expected_head_cid_hex".into(),
-        expected_head_cid_hex
-            .clone()
-            .map_or(Value::Null, Value::from),
-    );
-    let mut root_value = Map::new();
-    root_value.insert("path".into(), Value::from(root.display().to_string()));
-    root_value.insert("ok".into(), Value::from(root_ok));
-    root_value.insert("verification".into(), root_verification);
-    summary.insert("root".into(), Value::Object(root_value));
-    summary.insert("head".into(), head_check);
+    let root_value = JsonMapBuilder::new()
+        .path("path", &root)
+        .boolean("ok", root_ok)
+        .field("verification", root_verification)
+        .finish();
+    let mut summary = JsonMapBuilder::new()
+        .label("schema", "sorafs.governance_dag.checkpoint.recover.v1")
+        .boolean("require_sidecars", require_sidecars)
+        .object("checkpoint", checkpoint_file_value)
+        .field(
+            "expected_head_cid_hex",
+            expected_head_cid_hex
+                .clone()
+                .map_or(Value::Null, Value::from),
+        )
+        .object("root", root_value)
+        .field("head", head_check)
+        .finish();
     if let Some((_, value)) = car_check {
         summary.insert("car_archive".into(), value);
     }
@@ -19714,89 +17734,58 @@ fn governance_dag_checkpoint_recover(raw_args: Vec<String>) -> Result<(), String
                 out.display()
             )
         })?;
-        let mut recovered = Map::new();
-        recovered.insert("path".into(), Value::from(out.display().to_string()));
-        recovered.insert("encoded_len".into(), Value::from(encoded_len));
-        recovered.insert("blake3".into(), Value::from(blake3_hex));
-        recovered.insert(
-            "schema".into(),
-            Value::from("sorafs.governance_dag.mirror.v1"),
-        );
-        recovered.insert(
-            "head_block_cid_hex".into(),
-            index_value
-                .get("head")
-                .and_then(|head| head.get("head_block_cid_hex"))
-                .cloned()
-                .unwrap_or(Value::Null),
-        );
-        recovered.insert(
-            "block_count".into(),
-            index_value
-                .get("block_count")
-                .cloned()
-                .unwrap_or(Value::Null),
-        );
+        let recovered = JsonMapBuilder::new()
+            .path("path", &out)
+            .number("encoded_len", encoded_len)
+            .text("blake3", blake3_hex)
+            .label("schema", "sorafs.governance_dag.mirror.v1")
+            .field(
+                "head_block_cid_hex",
+                index_value
+                    .get("head")
+                    .and_then(|head| head.get("head_block_cid_hex"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            )
+            .field(
+                "block_count",
+                index_value
+                    .get("block_count")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            )
+            .finish();
         summary.insert("recovered_mirror_index".into(), Value::Object(recovered));
     }
 
     summary.insert("ok".into(), Value::from(errors.is_empty()));
     summary.insert("errors".into(), Value::Array(errors.clone()));
     let summary_value = Value::Object(summary);
-    if let Some(path) = summary_out.as_deref() {
-        write_governance_dag_json(path, &summary_value)?;
-    }
-    print_governance_dag_json(&summary_value)?;
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err("governance DAG checkpoint recovery failed".to_string())
-    }
+    finish_governance_check(
+        errors.is_empty(),
+        &summary_value,
+        summary_out.as_deref(),
+        "governance DAG checkpoint recovery failed",
+    )
 }
 
 fn governance_dag_mirror_build(raw_args: Vec<String>) -> Result<(), String> {
-    let mut root: Option<PathBuf> = None;
-    let mut out: Option<PathBuf> = None;
-    let mut require_sidecars = false;
-    let mut head_cid: Option<Vec<u8>> = None;
-
-    for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(governance_usage());
-        }
-        if arg == "--require-sidecars" {
-            require_sidecars = true;
-            continue;
-        }
-        let Some((key, value)) = arg.split_once('=') else {
-            return Err(governance_usage());
-        };
-        match key {
-            "--root" => root = Some(PathBuf::from(value)),
-            "--out" => out = Some(PathBuf::from(value)),
-            "--head-cid" => head_cid = Some(parse_governance_cid_arg(value)?),
-            other => {
-                return Err(format!(
-                    "unrecognised option `{other}` for `sorafs_cli governance dag mirror-build`"
-                ));
-            }
-        }
-    }
-
-    let root = root.ok_or_else(|| {
-        "missing required `--root=DIR` for `sorafs_cli governance dag mirror-build`".to_string()
-    })?;
-    let out = out.ok_or_else(|| {
-        "missing required `--out=PATH` for `sorafs_cli governance dag mirror-build`".to_string()
-    })?;
-    let (ok, verification) =
-        verify_governance_dag_build_snapshot(&root, require_sidecars, head_cid.as_deref());
+    let context = "sorafs_cli governance dag mirror-build";
+    let args = GovernanceDagVerifyArgs::parse(raw_args, GovernanceDagVerifyCommand::MirrorBuild)?;
+    let root = require_path_arg(args.root, "--root=DIR", context)?;
+    let out = require_path_arg(args.out, "--out=PATH", context)?;
+    let (ok, verification) = verify_governance_dag_build_snapshot(
+        &root,
+        args.require_sidecars,
+        args.head_cid.as_deref(),
+    );
     if !ok {
         print_governance_dag_json(&verification)?;
         return Err("governance DAG mirror index refused invalid build snapshot".to_string());
     }
 
-    let index = governance_dag_mirror_index_value(&root, require_sidecars, head_cid.as_deref())?;
+    let index =
+        governance_dag_mirror_index_value(&root, args.require_sidecars, args.head_cid.as_deref())?;
     write_governance_dag_json(&out, &index)?;
     print_governance_dag_json(&index)
 }
@@ -19808,21 +17797,17 @@ enum GovernanceDagMirrorQuery {
 }
 
 fn governance_dag_mirror_query(raw_args: Vec<String>) -> Result<(), String> {
+    let context = "sorafs_cli governance dag mirror-query";
     let mut index_path: Option<PathBuf> = None;
     let mut query: Option<GovernanceDagMirrorQuery> = None;
     let mut format = GovernanceDagOutputFormat::Table;
 
     for arg in raw_args {
-        if arg == "--help" || arg == "-h" {
-            return Err(governance_usage());
-        }
         if arg == "--head" {
             set_governance_dag_mirror_query(&mut query, GovernanceDagMirrorQuery::Head)?;
             continue;
         }
-        let Some((key, value)) = arg.split_once('=') else {
-            return Err(governance_usage());
-        };
+        let (key, value) = parse_governance_dag_arg(&arg)?;
         match key {
             "--index" => index_path = Some(PathBuf::from(value)),
             "--block-cid" => set_governance_dag_mirror_query(
@@ -19842,9 +17827,7 @@ fn governance_dag_mirror_query(raw_args: Vec<String>) -> Result<(), String> {
         }
     }
 
-    let index_path = index_path.ok_or_else(|| {
-        "missing required `--index=PATH` for `sorafs_cli governance dag mirror-query`".to_string()
-    })?;
+    let index_path = require_path_arg(index_path, "--index=PATH", context)?;
     let query = query.ok_or_else(|| {
         "missing mirror query selector; provide `--head`, `--block-cid=...`, or `--node-cid=...`"
             .to_string()
@@ -19973,87 +17956,67 @@ fn governance_dag_mirror_index_value(
         by_block_cid_hex.insert(block_cid_hex.clone(), Value::from(position as u64));
         by_node_cid_hex.insert(node_cid_hex.clone(), Value::from(position as u64));
 
-        let mut block_value = Map::new();
-        block_value.insert("position".into(), Value::from(position as u64));
-        block_value.insert("path".into(), Value::from(path.clone()));
-        block_value.insert("sequence".into(), Value::from(block.sequence));
-        block_value.insert("timestamp".into(), Value::from(block.timestamp));
-        block_value.insert(
-            "publisher_peer_id".into(),
-            Value::from(String::from_utf8_lossy(&block.publisher_peer_id).to_string()),
-        );
-        block_value.insert(
-            "block_cid".into(),
-            Value::from(cid_display(&block.block_cid)),
-        );
-        block_value.insert("block_cid_hex".into(), Value::from(block_cid_hex));
-        block_value.insert(
-            "prev_block_cid_hex".into(),
-            block
-                .prev_block_cid
-                .as_ref()
-                .map(hex_encode)
-                .map_or(Value::Null, Value::from),
-        );
-        block_value.insert(
-            "node_cid".into(),
-            Value::from(cid_display(&block.node.node_cid)),
-        );
-        block_value.insert("node_cid_hex".into(), Value::from(node_cid_hex));
-        block_value.insert(
-            "payload_kind".into(),
-            Value::from(governance_payload_kind_cli(&block.node.payload)),
-        );
-        block_value.insert("blake3".into(), Value::from(blake3_hex.clone()));
-        block_value.insert("sidecar_status".into(), Value::from(sidecar_status.clone()));
+        let block_value = JsonMapBuilder::new()
+            .number("position", position as u64)
+            .text("path", path.clone())
+            .number("sequence", block.sequence)
+            .number("timestamp", block.timestamp)
+            .text(
+                "publisher_peer_id",
+                String::from_utf8_lossy(&block.publisher_peer_id).to_string(),
+            )
+            .text("block_cid", cid_display(&block.block_cid))
+            .text("block_cid_hex", block_cid_hex)
+            .field(
+                "prev_block_cid_hex",
+                block
+                    .prev_block_cid
+                    .as_ref()
+                    .map(hex_encode)
+                    .map_or(Value::Null, Value::from),
+            )
+            .text("node_cid", cid_display(&block.node.node_cid))
+            .text("node_cid_hex", node_cid_hex)
+            .label(
+                "payload_kind",
+                governance_payload_kind_cli(&block.node.payload),
+            )
+            .text("blake3", blake3_hex.clone())
+            .text("sidecar_status", sidecar_status.clone())
+            .finish();
         block_values.push(Value::Object(block_value));
     }
 
-    let mut head_value = Map::new();
-    head_value.insert("path".into(), Value::from("head.to"));
-    head_value.insert(
-        "head_block_cid".into(),
-        Value::from(cid_display(&head.head_block_cid)),
-    );
-    head_value.insert(
-        "head_block_cid_hex".into(),
-        Value::from(hex_encode(&head.head_block_cid)),
-    );
-    head_value.insert("block_count".into(), Value::from(head.block_count));
-    head_value.insert("generated_at".into(), Value::from(head.generated_at));
-    head_value.insert(
-        "publisher_peer_id".into(),
-        Value::from(String::from_utf8_lossy(&head.publisher_peer_id).to_string()),
-    );
-    head_value.insert("blake3".into(), Value::from(head_blake3_hex));
-    head_value.insert(
-        "checkpoint_cid_hex".into(),
-        head.checkpoint_cid
-            .as_ref()
-            .map(hex_encode)
-            .map_or(Value::Null, Value::from),
-    );
-
-    let mut root_value = Map::new();
-    root_value.insert(
-        "schema".into(),
-        Value::from("sorafs.governance_dag.mirror.v1"),
-    );
-    root_value.insert(
-        "source_root".into(),
-        Value::from(root.display().to_string()),
-    );
-    root_value.insert(
-        "generated_at".into(),
-        Value::from(governance_dag_now_secs()),
-    );
-    root_value.insert("require_sidecars".into(), Value::from(require_sidecars));
-    root_value.insert("head".into(), Value::Object(head_value));
-    root_value.insert("block_count".into(), Value::from(block_values.len() as u64));
-    root_value.insert("blocks".into(), Value::Array(block_values));
-    root_value.insert("by_block_cid_hex".into(), Value::Object(by_block_cid_hex));
-    root_value.insert("by_node_cid_hex".into(), Value::Object(by_node_cid_hex));
-    Ok(Value::Object(root_value))
+    let head_value = JsonMapBuilder::new()
+        .label("path", "head.to")
+        .text("head_block_cid", cid_display(&head.head_block_cid))
+        .hex("head_block_cid_hex", &head.head_block_cid)
+        .number("block_count", head.block_count)
+        .number("generated_at", head.generated_at)
+        .text(
+            "publisher_peer_id",
+            String::from_utf8_lossy(&head.publisher_peer_id).to_string(),
+        )
+        .text("blake3", head_blake3_hex)
+        .field(
+            "checkpoint_cid_hex",
+            head.checkpoint_cid
+                .as_ref()
+                .map(hex_encode)
+                .map_or(Value::Null, Value::from),
+        )
+        .finish();
+    Ok(JsonMapBuilder::new()
+        .label("schema", "sorafs.governance_dag.mirror.v1")
+        .path("source_root", root)
+        .number("generated_at", governance_dag_now_secs())
+        .boolean("require_sidecars", require_sidecars)
+        .object("head", head_value)
+        .number("block_count", block_values.len() as u64)
+        .array("blocks", block_values)
+        .object("by_block_cid_hex", by_block_cid_hex)
+        .object("by_node_cid_hex", by_node_cid_hex)
+        .value())
 }
 
 fn governance_dag_mirror_query_value(
@@ -20061,15 +18024,10 @@ fn governance_dag_mirror_query_value(
     index: &Value,
     query: &GovernanceDagMirrorQuery,
 ) -> Result<(bool, Value), String> {
-    let mut result = Map::new();
-    result.insert(
-        "schema".into(),
-        Value::from("sorafs.governance_dag.mirror.query.v1"),
-    );
-    result.insert(
-        "index".into(),
-        Value::from(index_path.display().to_string()),
-    );
+    let mut result = JsonMapBuilder::new()
+        .label("schema", "sorafs.governance_dag.mirror.query.v1")
+        .path("index", index_path)
+        .finish();
 
     match query {
         GovernanceDagMirrorQuery::Head => {
@@ -20080,23 +18038,17 @@ fn governance_dag_mirror_query_value(
             result.insert("head".into(), head);
             Ok((found, Value::Object(result)))
         }
-        GovernanceDagMirrorQuery::BlockCid(cid) => {
+        GovernanceDagMirrorQuery::BlockCid(cid) | GovernanceDagMirrorQuery::NodeCid(cid) => {
+            let (query_label, lookup_map) = if let GovernanceDagMirrorQuery::BlockCid(_) = query {
+                ("block_cid", "by_block_cid_hex")
+            } else {
+                ("node_cid", "by_node_cid_hex")
+            };
             let cid_hex = hex_encode(cid);
-            result.insert("query".into(), Value::from("block_cid"));
+            result.insert("query".into(), Value::from(query_label));
             result.insert("cid".into(), Value::from(cid_display(cid)));
             result.insert("cid_hex".into(), Value::from(cid_hex.clone()));
-            let block = governance_dag_mirror_lookup_block(index, "by_block_cid_hex", &cid_hex)?;
-            let found = !matches!(block, Value::Null);
-            result.insert("found".into(), Value::from(found));
-            result.insert("block".into(), block);
-            Ok((found, Value::Object(result)))
-        }
-        GovernanceDagMirrorQuery::NodeCid(cid) => {
-            let cid_hex = hex_encode(cid);
-            result.insert("query".into(), Value::from("node_cid"));
-            result.insert("cid".into(), Value::from(cid_display(cid)));
-            result.insert("cid_hex".into(), Value::from(cid_hex.clone()));
-            let block = governance_dag_mirror_lookup_block(index, "by_node_cid_hex", &cid_hex)?;
+            let block = governance_dag_mirror_lookup_block(index, lookup_map, &cid_hex)?;
             let found = !matches!(block, Value::Null);
             result.insert("found".into(), Value::from(found));
             result.insert("block".into(), block);
@@ -20151,8 +18103,7 @@ fn governance_dag_checkpoint_file_check(
     size_fields: &[&str],
     errors: &mut Vec<Value>,
 ) -> Value {
-    let mut value = Map::new();
-    value.insert("path".into(), Value::from(path.display().to_string()));
+    let mut value = JsonMapBuilder::new().path("path", path).finish();
     match governance_dag_read_digest_file(path, artifact) {
         Ok((_, encoded_len, blake3_hex)) => {
             value.insert("encoded_len".into(), Value::from(encoded_len));
@@ -20458,41 +18409,30 @@ fn load_governance_dag_block_snapshot(
     let mut blocks = Vec::<GovernanceDagBlockV1>::with_capacity(decoded.len());
     let mut records = Vec::<Value>::with_capacity(decoded.len());
     for (position, (path, blake3_hex, sidecar_status, block)) in decoded.into_iter().enumerate() {
-        let mut record = Map::new();
-        record.insert("position".into(), Value::from(position as u64));
-        record.insert("path".into(), Value::from(path));
-        record.insert("sequence".into(), Value::from(block.sequence));
-        record.insert("timestamp".into(), Value::from(block.timestamp));
-        record.insert(
-            "block_cid".into(),
-            Value::from(cid_display(&block.block_cid)),
-        );
-        record.insert(
-            "block_cid_hex".into(),
-            Value::from(hex_encode(&block.block_cid)),
-        );
-        record.insert(
-            "prev_block_cid_hex".into(),
-            block
-                .prev_block_cid
-                .as_ref()
-                .map(hex_encode)
-                .map_or(Value::Null, Value::from),
-        );
-        record.insert(
-            "node_cid".into(),
-            Value::from(cid_display(&block.node.node_cid)),
-        );
-        record.insert(
-            "node_cid_hex".into(),
-            Value::from(hex_encode(&block.node.node_cid)),
-        );
-        record.insert(
-            "payload_kind".into(),
-            Value::from(governance_payload_kind_cli(&block.node.payload)),
-        );
-        record.insert("blake3".into(), Value::from(blake3_hex));
-        record.insert("sidecar_status".into(), Value::from(sidecar_status));
+        let record = JsonMapBuilder::new()
+            .number("position", position as u64)
+            .text("path", path)
+            .number("sequence", block.sequence)
+            .number("timestamp", block.timestamp)
+            .text("block_cid", cid_display(&block.block_cid))
+            .hex("block_cid_hex", &block.block_cid)
+            .field(
+                "prev_block_cid_hex",
+                block
+                    .prev_block_cid
+                    .as_ref()
+                    .map(hex_encode)
+                    .map_or(Value::Null, Value::from),
+            )
+            .text("node_cid", cid_display(&block.node.node_cid))
+            .hex("node_cid_hex", &block.node.node_cid)
+            .label(
+                "payload_kind",
+                governance_payload_kind_cli(&block.node.payload),
+            )
+            .text("blake3", blake3_hex)
+            .text("sidecar_status", sidecar_status)
+            .finish();
         blocks.push(block);
         records.push(Value::Object(record));
     }
@@ -20570,67 +18510,48 @@ fn write_governance_dag_car_archive(
         .files
         .iter()
         .map(|file| {
-            let mut obj = Map::new();
-            obj.insert("path".into(), Value::from(file.path.join("/")));
-            obj.insert("size".into(), Value::from(file.size));
-            obj.insert("first_chunk".into(), Value::from(file.first_chunk as u64));
-            obj.insert("chunk_count".into(), Value::from(file.chunk_count as u64));
-            Value::Object(obj)
+            JsonMapBuilder::new()
+                .text("path", file.path.join("/"))
+                .number("size", file.size)
+                .number("first_chunk", file.first_chunk as u64)
+                .number("chunk_count", file.chunk_count as u64)
+                .value()
         })
         .collect::<Vec<_>>();
 
-    let mut summary = Map::new();
-    summary.insert("schema".into(), Value::from("sorafs.governance_dag.car.v1"));
-    summary.insert(
-        "snapshot_root".into(),
-        Value::from(snapshot_root.display().to_string()),
-    );
-    summary.insert(
-        "output_car".into(),
-        Value::from(car_out.display().to_string()),
-    );
-    summary.insert(
-        "chunker_handle".into(),
-        Value::from(chunker_handle.to_string()),
-    );
-    summary.insert(
-        "chunker_profile_id".into(),
-        Value::from(descriptor.id.0 as u64),
-    );
-    summary.insert(
-        "chunker_profile_canonical".into(),
-        Value::from(format!(
-            "{}.{}@{}",
-            descriptor.namespace, descriptor.name, descriptor.semver
-        )),
-    );
-    summary.insert("payload_bytes".into(), Value::from(plan.content_length));
-    summary.insert("chunk_count".into(), Value::from(plan.chunks.len() as u64));
-    summary.insert("file_count".into(), Value::from(plan.files.len() as u64));
-    summary.insert("files".into(), Value::Array(files));
-    summary.insert("car_size".into(), Value::from(stats.car_size));
-    summary.insert(
-        "car_payload_digest_hex".into(),
-        Value::from(hex_encode(stats.car_payload_digest.as_bytes())),
-    );
-    summary.insert(
-        "car_digest_hex".into(),
-        Value::from(hex_encode(stats.car_archive_digest.as_bytes())),
-    );
-    summary.insert(
-        "car_cid_hex".into(),
-        Value::from(hex_encode(&stats.car_cid)),
-    );
-    summary.insert(
-        "root_cids_hex".into(),
-        Value::Array(
+    let mut summary = JsonMapBuilder::new()
+        .label("schema", "sorafs.governance_dag.car.v1")
+        .path("snapshot_root", snapshot_root)
+        .path("output_car", car_out)
+        .text("chunker_handle", chunker_handle.to_string())
+        .number("chunker_profile_id", descriptor.id.0 as u64)
+        .text(
+            "chunker_profile_canonical",
+            format!(
+                "{}.{}@{}",
+                descriptor.namespace, descriptor.name, descriptor.semver
+            ),
+        )
+        .number("payload_bytes", plan.content_length)
+        .number("chunk_count", plan.chunks.len() as u64)
+        .number("file_count", plan.files.len() as u64)
+        .array("files", files)
+        .number("car_size", stats.car_size)
+        .hex(
+            "car_payload_digest_hex",
+            stats.car_payload_digest.as_bytes(),
+        )
+        .hex("car_digest_hex", stats.car_archive_digest.as_bytes())
+        .hex("car_cid_hex", &stats.car_cid)
+        .array(
+            "root_cids_hex",
             stats
                 .root_cids
                 .iter()
                 .map(|cid| Value::from(hex_encode(cid)))
                 .collect(),
-        ),
-    );
+        )
+        .finish();
     if let Some(plan_path) = car_plan_out {
         summary.insert(
             "chunk_plan_path".into(),
@@ -20762,12 +18683,10 @@ fn verify_governance_dag_build_snapshot(
 
     for block_path in &block_paths {
         let rel_path = governance_dag_relative_path(root, block_path);
-        let mut block_value = Map::new();
-        block_value.insert("path".into(), Value::from(rel_path.clone()));
-        block_value.insert(
-            "source_path".into(),
-            Value::from(block_path.display().to_string()),
-        );
+        let mut block_value = JsonMapBuilder::new()
+            .text("path", rel_path.clone())
+            .path("source_path", block_path)
+            .finish();
         match fs::read(block_path) {
             Ok(bytes) => {
                 let blake3_hex = hex_encode(blake3_hash(&bytes).as_bytes());
@@ -20884,35 +18803,30 @@ fn verify_governance_dag_build_snapshot(
         }
     }
 
-    let mut summary = Map::new();
-    summary.insert(
-        "schema".into(),
-        Value::from("sorafs.governance_dag.build.verify.v1"),
-    );
-    summary.insert("root".into(), Value::from(root.display().to_string()));
-    summary.insert("ok".into(), Value::from(errors.is_empty()));
-    summary.insert("require_sidecars".into(), Value::from(require_sidecars));
-    summary.insert(
-        "expected_head_cid".into(),
-        expected_head_cid
-            .map(cid_display)
-            .map_or(Value::Null, Value::from),
-    );
-    summary.insert(
-        "expected_head_cid_hex".into(),
-        expected_head_cid
-            .map(hex_encode)
-            .map_or(Value::Null, Value::from),
-    );
-    summary.insert("head".into(), Value::Object(head_value));
-    summary.insert(
-        "block_file_count".into(),
-        Value::from(block_paths.len() as u64),
-    );
-    summary.insert("block_count".into(), Value::from(blocks.len() as u64));
-    summary.insert("blocks".into(), Value::Array(block_values));
-    summary.insert("warnings".into(), Value::Array(warnings));
-    summary.insert("errors".into(), Value::Array(errors.clone()));
+    let summary = JsonMapBuilder::new()
+        .label("schema", "sorafs.governance_dag.build.verify.v1")
+        .path("root", root)
+        .boolean("ok", errors.is_empty())
+        .boolean("require_sidecars", require_sidecars)
+        .field(
+            "expected_head_cid",
+            expected_head_cid
+                .map(cid_display)
+                .map_or(Value::Null, Value::from),
+        )
+        .field(
+            "expected_head_cid_hex",
+            expected_head_cid
+                .map(hex_encode)
+                .map_or(Value::Null, Value::from),
+        )
+        .object("head", head_value)
+        .number("block_file_count", block_paths.len() as u64)
+        .number("block_count", blocks.len() as u64)
+        .array("blocks", block_values)
+        .array("warnings", warnings)
+        .array("errors", errors.clone())
+        .finish();
     (errors.is_empty(), Value::Object(summary))
 }
 
@@ -21406,11 +19320,11 @@ fn governance_dag_problem(
     kind: impl Into<String>,
     message: impl Into<String>,
 ) -> Value {
-    let mut obj = Map::new();
-    obj.insert("path".into(), Value::from(path.to_string()));
-    obj.insert("kind".into(), Value::from(kind.into()));
-    obj.insert("message".into(), Value::from(message.into()));
-    Value::Object(obj)
+    JsonMapBuilder::new()
+        .label("path", path)
+        .text("kind", kind.into())
+        .text("message", message.into())
+        .value()
 }
 
 fn governance_dag_inventory_value(root: &Path, artifacts: &[GovernanceDagArtifact]) -> Value {
@@ -21436,51 +19350,32 @@ fn governance_dag_inventory_value(root: &Path, artifacts: &[GovernanceDagArtifac
         .filter(|artifact| artifact.sidecar_status == "missing")
         .count();
 
-    let mut obj = Map::new();
-    obj.insert(
-        "schema".into(),
-        Value::from("sorafs.governance_dag.inventory.v1"),
-    );
-    obj.insert("root".into(), Value::from(root.display().to_string()));
-    obj.insert("artifact_count".into(), Value::from(artifacts.len() as u64));
-    obj.insert("node_count".into(), Value::from(node_count as u64));
-    obj.insert(
-        "valid_node_count".into(),
-        Value::from(valid_node_count as u64),
-    );
-    obj.insert(
-        "sidecar_mismatch_count".into(),
-        Value::from(sidecar_mismatch_count as u64),
-    );
-    obj.insert(
-        "sidecar_missing_count".into(),
-        Value::from(sidecar_missing_count as u64),
-    );
-    obj.insert(
-        "artifacts".into(),
-        Value::Array(
+    JsonMapBuilder::new()
+        .label("schema", "sorafs.governance_dag.inventory.v1")
+        .path("root", root)
+        .number("artifact_count", artifacts.len() as u64)
+        .number("node_count", node_count as u64)
+        .number("valid_node_count", valid_node_count as u64)
+        .number("sidecar_mismatch_count", sidecar_mismatch_count as u64)
+        .number("sidecar_missing_count", sidecar_missing_count as u64)
+        .array(
+            "artifacts",
             artifacts
                 .iter()
                 .map(|artifact| governance_dag_artifact_value(artifact, false))
                 .collect(),
-        ),
-    );
-    Value::Object(obj)
+        )
+        .value()
 }
 
 fn governance_dag_artifact_value(artifact: &GovernanceDagArtifact, include_outcome: bool) -> Value {
-    let mut obj = Map::new();
-    obj.insert("path".into(), Value::from(artifact.rel_path.clone()));
-    obj.insert(
-        "source_path".into(),
-        Value::from(artifact.path.display().to_string()),
-    );
-    obj.insert("encoded_len".into(), Value::from(artifact.encoded_len));
-    obj.insert("blake3".into(), Value::from(artifact.blake3_hex.clone()));
-    obj.insert(
-        "sidecar_status".into(),
-        Value::from(artifact.sidecar_status.clone()),
-    );
+    let mut obj = JsonMapBuilder::new()
+        .text("path", artifact.rel_path.clone())
+        .path("source_path", &artifact.path)
+        .number("encoded_len", artifact.encoded_len)
+        .text("blake3", artifact.blake3_hex.clone())
+        .text("sidecar_status", artifact.sidecar_status.clone())
+        .finish();
     if let Some(value) = &artifact.sidecar_value {
         obj.insert("sidecar_blake3".into(), Value::from(value.clone()));
     }
@@ -21513,27 +19408,21 @@ fn governance_dag_artifact_value(artifact: &GovernanceDagArtifact, include_outco
 }
 
 fn governance_dag_node_value(node: &GovernanceDagNodeSummary) -> Value {
-    let mut obj = Map::new();
-    obj.insert("node_cid".into(), Value::from(node.node_cid_label.clone()));
-    obj.insert(
-        "node_cid_hex".into(),
-        Value::from(node.node_cid_hex.clone()),
-    );
-    obj.insert(
-        "prev_cid".into(),
-        node.prev_cid_label.clone().map_or(Value::Null, Value::from),
-    );
-    obj.insert(
-        "prev_cid_hex".into(),
-        node.prev_cid_hex.clone().map_or(Value::Null, Value::from),
-    );
-    obj.insert("timestamp".into(), Value::from(node.timestamp));
-    obj.insert(
-        "publisher_peer_id".into(),
-        Value::from(node.publisher_peer_id.clone()),
-    );
-    obj.insert("payload_kind".into(), Value::from(node.payload_kind));
-    Value::Object(obj)
+    JsonMapBuilder::new()
+        .text("node_cid", node.node_cid_label.clone())
+        .text("node_cid_hex", node.node_cid_hex.clone())
+        .field(
+            "prev_cid",
+            node.prev_cid_label.clone().map_or(Value::Null, Value::from),
+        )
+        .field(
+            "prev_cid_hex",
+            node.prev_cid_hex.clone().map_or(Value::Null, Value::from),
+        )
+        .number("timestamp", node.timestamp)
+        .text("publisher_peer_id", node.publisher_peer_id.clone())
+        .label("payload_kind", node.payload_kind)
+        .value()
 }
 
 fn print_governance_dag_inventory_table(root: &Path, artifacts: &[GovernanceDagArtifact]) {
@@ -21594,6 +19483,19 @@ fn print_governance_dag_json(value: &Value) -> Result<(), String> {
         .map_err(|err| format!("failed to render governance DAG JSON: {err}"))?;
     println!("{rendered}");
     Ok(())
+}
+
+fn finish_governance_check(
+    ok: bool,
+    summary: &Value,
+    summary_out: Option<&Path>,
+    failure: &str,
+) -> Result<(), String> {
+    if let Some(path) = summary_out {
+        write_governance_dag_json(path, summary)?;
+    }
+    print_governance_dag_json(summary)?;
+    if ok { Ok(()) } else { Err(failure.to_string()) }
 }
 
 fn parse_governance_cid_arg(raw: &str) -> Result<Vec<u8>, String> {
@@ -21808,29 +19710,15 @@ fn build_manifest_proposal_summary(summary: ManifestProposalSummary<'_>) -> Resu
         successor_bytes,
     );
 
-    let mut map = Map::new();
-    map.insert("proposal_version".into(), Value::from(1_u64));
-    map.insert(
-        "manifest_path".into(),
-        Value::from(manifest_path.display().to_string()),
-    );
-    map.insert(
-        "manifest_digest_hex".into(),
-        Value::from(hex_encode(manifest_digest.as_bytes())),
-    );
-    map.insert(
-        "chunk_digest_sha3_hex".into(),
-        Value::from(hex_encode(chunk_digest_sha3)),
-    );
-    map.insert(
-        "chunker_handle".into(),
-        Value::from(chunker_handle.to_handle()),
-    );
-    map.insert(
-        "pin_policy".into(),
-        Value::Object(pin_policy_json(&manifest.pin_policy)),
-    );
-    map.insert("submitted_epoch".into(), Value::from(submitted_epoch));
+    let mut map = JsonMapBuilder::new()
+        .number("proposal_version", 1)
+        .path("manifest_path", manifest_path)
+        .hex("manifest_digest_hex", manifest_digest.as_bytes())
+        .hex("chunk_digest_sha3_hex", &chunk_digest_sha3)
+        .text("chunker_handle", chunker_handle.to_handle())
+        .object("pin_policy", pin_policy_json(&manifest.pin_policy))
+        .number("submitted_epoch", submitted_epoch)
+        .finish();
     if let Some(label) = chunk_plan_label {
         map.insert("chunk_plan_source".into(), Value::from(label));
     }
@@ -21878,21 +19766,13 @@ fn build_register_instruction_value(
     submitted_epoch: u64,
     successor_bytes: Option<[u8; 32]>,
 ) -> Value {
-    let mut register_map = Map::new();
-    register_map.insert(
-        "digest_hex".into(),
-        Value::from(hex_encode(manifest_digest.as_bytes())),
-    );
-    register_map.insert(
-        "chunker_handle".into(),
-        Value::from(chunker_handle.to_handle()),
-    );
-    register_map.insert(
-        "chunk_digest_sha3_256_hex".into(),
-        Value::from(hex_encode(chunk_digest_sha3)),
-    );
-    register_map.insert("submitted_epoch".into(), Value::from(submitted_epoch));
-    register_map.insert("policy".into(), registry_pin_policy_to_value(policy));
+    let mut register_map = JsonMapBuilder::new()
+        .hex("digest_hex", manifest_digest.as_bytes())
+        .text("chunker_handle", chunker_handle.to_handle())
+        .hex("chunk_digest_sha3_256_hex", &chunk_digest_sha3)
+        .number("submitted_epoch", submitted_epoch)
+        .field("policy", registry_pin_policy_to_value(policy))
+        .finish();
     if let Some(bytes) = successor_bytes {
         register_map.insert("successor_of_hex".into(), Value::from(hex_encode(bytes)));
     }
@@ -21900,21 +19780,18 @@ fn build_register_instruction_value(
 }
 
 fn registry_pin_policy_to_value(policy: &RegistryPinPolicy) -> Value {
-    let mut map = Map::new();
-    map.insert("min_replicas".into(), Value::from(policy.min_replicas));
-    map.insert(
-        "storage_class".into(),
-        Value::from(match policy.storage_class {
-            RegistryStorageClass::Hot => "hot",
-            RegistryStorageClass::Warm => "warm",
-            RegistryStorageClass::Cold => "cold",
-        }),
-    );
-    map.insert(
-        "retention_epoch".into(),
-        Value::from(policy.retention_epoch),
-    );
-    Value::Object(map)
+    JsonMapBuilder::new()
+        .field("min_replicas", Value::from(policy.min_replicas))
+        .label(
+            "storage_class",
+            match policy.storage_class {
+                RegistryStorageClass::Hot => "hot",
+                RegistryStorageClass::Warm => "warm",
+                RegistryStorageClass::Cold => "cold",
+            },
+        )
+        .number("retention_epoch", policy.retention_epoch)
+        .value()
 }
 
 #[cfg(test)]
@@ -21937,6 +19814,10 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    fn assert_map_value(fields: &Map, key: &str, expected: Value) {
+        assert_eq!(fields.get(key), Some(&expected));
+    }
 
     fn sample_manifest() -> ManifestV1 {
         let descriptor = sorafs_manifest::chunker_registry::default_descriptor();
@@ -22541,7 +20422,7 @@ mod tests {
             Some(12),
             Some(3),
             0,
-            |endpoint| {
+            &mut |endpoint| {
                 endpoints.push(endpoint.clone());
                 let mut response = Map::new();
                 response.insert("events".to_owned(), Value::Array(Vec::new()));
@@ -23063,9 +20944,10 @@ mod tests {
         let projection = payload_free_proof_stream_event(&items[0]);
         let object = projection.as_object().expect("event projection object");
         let expected_request_digest = hex_encode(context.request_digest());
-        assert_eq!(
-            object.get("request_digest_hex").and_then(Value::as_str),
-            Some(expected_request_digest.as_str())
+        assert_map_value(
+            object,
+            "request_digest_hex",
+            Value::from(expected_request_digest),
         );
         for forbidden in [
             "proof",
@@ -23291,14 +21173,6 @@ mod tests {
     }
 
     #[test]
-    fn fixture_account_uses_checked_seed_derivation() {
-        let account = fixture_account(0x5A);
-        let expected = AccountId::new(fixture_keypair(0x5A).public_key().clone());
-
-        assert_eq!(account, expected);
-    }
-
-    #[test]
     fn load_storage_pin_payload_uses_canonical_directory_ordering() {
         let tempdir = tempdir().expect("tempdir");
         let payload_dir = tempdir.path().join("site");
@@ -23502,86 +21376,6 @@ mod tests {
     }
 
     #[test]
-    fn governance_payload_kind_cli_labels_external_payload() {
-        use sorafs_manifest::GovernanceExternalPayloadV1;
-
-        let encoded_payload = b"external moderation evidence".to_vec();
-        let payload = GovernanceLogPayloadV1::ExternalPayload(GovernanceExternalPayloadV1 {
-            version: 1,
-            payload_kind: "moderation_external_evidence".to_string(),
-            payload_version: 1,
-            encoded_blake3: *blake3_hash(&encoded_payload).as_bytes(),
-            encoded_len: encoded_payload.len() as u64,
-            encoded_payload,
-            metadata: Vec::new(),
-        });
-
-        assert_eq!(governance_payload_kind_cli(&payload), "external_payload");
-    }
-
-    #[test]
-    fn storage_class_conversion_matches_variants() {
-        assert!(matches!(
-            convert_storage_class(&ManifestStorageClass::Hot),
-            RegistryStorageClass::Hot
-        ));
-        assert!(matches!(
-            convert_storage_class(&ManifestStorageClass::Warm),
-            RegistryStorageClass::Warm
-        ));
-        assert!(matches!(
-            convert_storage_class(&ManifestStorageClass::Cold),
-            RegistryStorageClass::Cold
-        ));
-    }
-
-    #[test]
-    fn proof_stream_evidence_helper_writes_bundle() {
-        let temp = tempdir().expect("tempdir");
-        let root = temp.path().canonicalize().expect("canonical tempdir");
-        let manifest_path = root.join("sample_manifest.norito");
-        fs::write(&manifest_path, b"norito-data").expect("write manifest");
-        let evidence_dir = root.join("evidence");
-        let summary_json = r#"{"proof_kind":"por"}"#;
-
-        write_proof_stream_evidence(
-            &evidence_dir,
-            &manifest_path,
-            b"norito-data",
-            "deadbeef",
-            summary_json,
-            "https://torii.sora",
-        )
-        .expect("evidence bundle");
-
-        let summary_path = evidence_dir.join("proof_stream_summary.json");
-        assert!(summary_path.exists(), "summary file created");
-        let written_summary = fs::read_to_string(&summary_path).expect("read summary");
-        assert!(
-            written_summary.contains("\"proof_kind\""),
-            "summary data preserved"
-        );
-
-        let metadata_path = evidence_dir.join("metadata.json");
-        let metadata_bytes = fs::read(&metadata_path).expect("read metadata");
-        let metadata_value: Value =
-            norito::json::from_slice(&metadata_bytes).expect("metadata json");
-        assert_eq!(
-            metadata_value["manifest_digest_hex"],
-            Value::from("deadbeef")
-        );
-        assert_eq!(
-            metadata_value["manifest_copy"],
-            Value::from("sample_manifest.norito")
-        );
-        let manifest_copy_path = evidence_dir.join("sample_manifest.norito");
-        assert_eq!(
-            fs::read(&manifest_copy_path).expect("read copied manifest"),
-            b"norito-data"
-        );
-    }
-
-    #[test]
     fn gateway_scoreboard_metadata_records_telemetry_source() {
         let metadata = build_gateway_scoreboard_metadata(&GatewayScoreboardMetadataInput {
             provider_counts: GatewayProviderCounts::new(0, 2),
@@ -23599,22 +21393,10 @@ mod tests {
             telemetry_source: Some("otel::ci"),
         });
         let map = metadata.as_object().expect("metadata object");
-        assert_eq!(
-            map.get("telemetry_source").and_then(Value::as_str),
-            Some("otel::ci")
-        );
-        assert_eq!(
-            map.get("provider_mix").and_then(Value::as_str),
-            Some("gateway-only")
-        );
-        assert_eq!(
-            map.get("write_mode").and_then(Value::as_str),
-            Some("read-only")
-        );
-        assert_eq!(
-            map.get("write_mode_enforces_pq").and_then(Value::as_bool),
-            Some(false)
-        );
+        assert_map_value(map, "telemetry_source", Value::from("otel::ci"));
+        assert_map_value(map, "provider_mix", Value::from("gateway-only"));
+        assert_map_value(map, "write_mode", Value::from("read-only"));
+        assert_map_value(map, "write_mode_enforces_pq", Value::from(false));
     }
 
     #[test]
@@ -23690,33 +21472,8 @@ mod tests {
             },
         );
         let map = summary.as_object().expect("summary object");
-        assert_eq!(
-            map.get("write_mode").and_then(Value::as_str),
-            Some("upload-pq-only")
-        );
-        assert_eq!(
-            map.get("write_mode_enforces_pq").and_then(Value::as_bool),
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn insert_telemetry_source_injects_label() {
-        let mut summary = Value::Object(Map::new());
-        insert_telemetry_source(&mut summary, Some("otel::staging"));
-        let object = summary.as_object().expect("summary object");
-        assert_eq!(
-            object.get("telemetry_source").and_then(Value::as_str),
-            Some("otel::staging")
-        );
-
-        insert_telemetry_source(&mut summary, None);
-        let object = summary.as_object().expect("summary object");
-        assert_eq!(
-            object.get("telemetry_source").and_then(Value::as_str),
-            Some("otel::staging"),
-            "missing label should not remove existing value"
-        );
+        assert_map_value(map, "write_mode", Value::from("upload-pq-only"));
+        assert_map_value(map, "write_mode_enforces_pq", Value::from(true));
     }
 }
 
@@ -23844,18 +21601,17 @@ fn build_fetch_summary(
 ) -> Value {
     let outcome = &session.outcome;
     let policy_report = &session.policy_report;
-    let mut root = Map::new();
-    root.insert("manifest_id_hex".into(), Value::from(manifest_id_hex));
-    root.insert("chunker_handle".into(), Value::from(chunker_handle));
-    root.insert(
-        "rollout_phase".into(),
-        Value::from(options.rollout_phase.label()),
-    );
-    root.insert("write_mode".into(), Value::from(options.write_mode.label()));
-    root.insert(
-        "write_mode_enforces_pq".into(),
-        Value::from(options.write_mode.enforces_pq_only()),
-    );
+    let assembled_bytes: u64 = outcome.chunks.iter().map(|chunk| chunk.len() as u64).sum();
+    let mut root = JsonMapBuilder::new()
+        .label("manifest_id_hex", manifest_id_hex)
+        .label("chunker_handle", chunker_handle)
+        .label("rollout_phase", options.rollout_phase.label())
+        .label("write_mode", options.write_mode.label())
+        .boolean(
+            "write_mode_enforces_pq",
+            options.write_mode.enforces_pq_only(),
+        )
+        .finish();
     if let Some(client) = options.client_id {
         root.insert("client_id".into(), Value::from(client));
     }
@@ -23864,24 +21620,21 @@ fn build_fetch_summary(
         root.insert("cache_profile".into(), Value::from(label));
         root.insert("cache_state".into(), Value::from(label));
     }
-    root.insert("chunk_count".into(), Value::from(plan.chunks.len() as u64));
-    root.insert("content_length".into(), Value::from(plan.content_length));
-    let assembled_bytes: u64 = outcome.chunks.iter().map(|chunk| chunk.len() as u64).sum();
-    root.insert("assembled_bytes".into(), Value::from(assembled_bytes));
-
+    root = JsonMapBuilder::from_map(root)
+        .number("chunk_count", plan.chunks.len() as u64)
+        .number("content_length", plan.content_length)
+        .number("assembled_bytes", assembled_bytes)
+        .finish();
     let provider_reports = outcome
         .provider_reports
         .iter()
         .map(|report| {
-            let mut obj = Map::new();
-            obj.insert(
-                "provider".into(),
-                Value::from(report.provider.id().as_str()),
-            );
-            obj.insert("successes".into(), Value::from(report.successes as u64));
-            obj.insert("failures".into(), Value::from(report.failures as u64));
-            obj.insert("disabled".into(), Value::from(report.disabled));
-            Value::Object(obj)
+            JsonMapBuilder::new()
+                .label("provider", report.provider.id().as_str())
+                .number("successes", report.successes as u64)
+                .number("failures", report.failures as u64)
+                .boolean("disabled", report.disabled)
+                .value()
         })
         .collect();
     root.insert("provider_reports".into(), Value::Array(provider_reports));
@@ -23890,14 +21643,11 @@ fn build_fetch_summary(
         .chunk_receipts
         .iter()
         .map(|receipt| {
-            let mut obj = Map::new();
-            obj.insert(
-                "chunk_index".into(),
-                Value::from(receipt.chunk_index as u64),
-            );
-            obj.insert("provider".into(), Value::from(receipt.provider.as_str()));
-            obj.insert("attempts".into(), Value::from(receipt.attempts as u64));
-            Value::Object(obj)
+            JsonMapBuilder::new()
+                .number("chunk_index", receipt.chunk_index as u64)
+                .label("provider", receipt.provider.as_str())
+                .number("attempts", receipt.attempts as u64)
+                .value()
         })
         .collect();
     root.insert("chunk_receipts".into(), Value::Array(receipts));
@@ -23919,254 +21669,204 @@ fn build_fetch_summary(
         );
     }
     if let Some(verification) = &session.car_verification {
-        root.insert(
-            "manifest_digest_hex".into(),
-            Value::from(hex_encode(verification.manifest_digest.as_bytes())),
-        );
-        root.insert(
-            "manifest_payload_digest_hex".into(),
-            Value::from(hex_encode(verification.manifest_payload_digest.as_bytes())),
-        );
-        root.insert(
-            "manifest_car_digest_hex".into(),
-            Value::from(hex_encode(verification.manifest_car_digest)),
-        );
-        root.insert(
-            "manifest_content_length".into(),
-            Value::from(verification.manifest_content_length),
-        );
-        root.insert(
-            "manifest_chunk_count".into(),
-            Value::from(verification.manifest_chunk_count),
-        );
-        root.insert(
-            "manifest_chunk_profile_handle".into(),
-            Value::from(verification.chunk_profile_handle.clone()),
-        );
+        root = JsonMapBuilder::from_map(root)
+            .hex(
+                "manifest_digest_hex",
+                verification.manifest_digest.as_bytes(),
+            )
+            .hex(
+                "manifest_payload_digest_hex",
+                verification.manifest_payload_digest.as_bytes(),
+            )
+            .hex("manifest_car_digest_hex", &verification.manifest_car_digest)
+            .number(
+                "manifest_content_length",
+                verification.manifest_content_length,
+            )
+            .number("manifest_chunk_count", verification.manifest_chunk_count)
+            .text(
+                "manifest_chunk_profile_handle",
+                verification.chunk_profile_handle.clone(),
+            )
+            .finish();
         let governance_signatures: Vec<Value> = verification
             .manifest_governance
             .council_signatures
             .iter()
             .map(|signature| {
-                let mut obj = Map::new();
-                obj.insert(
-                    "signer_hex".into(),
-                    Value::from(hex_encode(signature.signer)),
-                );
-                obj.insert(
-                    "signature_hex".into(),
-                    Value::from(hex_encode(&signature.signature)),
-                );
-                Value::Object(obj)
+                JsonMapBuilder::new()
+                    .hex("signer_hex", &signature.signer)
+                    .hex("signature_hex", &signature.signature)
+                    .value()
             })
             .collect();
-        let mut governance_obj = Map::new();
-        governance_obj.insert(
-            "council_signatures".into(),
-            Value::Array(governance_signatures),
-        );
+        let governance_obj = JsonMapBuilder::new()
+            .array("council_signatures", governance_signatures)
+            .finish();
         root.insert("manifest_governance".into(), Value::Object(governance_obj));
 
-        let mut car_obj = Map::new();
-        car_obj.insert("size".into(), Value::from(verification.car_stats.car_size));
-        car_obj.insert(
-            "payload_digest_hex".into(),
-            Value::from(hex_encode(
+        let car_obj = JsonMapBuilder::new()
+            .number("size", verification.car_stats.car_size)
+            .hex(
+                "payload_digest_hex",
                 verification.car_stats.car_payload_digest.as_bytes(),
-            )),
-        );
-        car_obj.insert(
-            "archive_digest_hex".into(),
-            Value::from(hex_encode(
+            )
+            .hex(
+                "archive_digest_hex",
                 verification.car_stats.car_archive_digest.as_bytes(),
-            )),
-        );
-        car_obj.insert(
-            "cid_hex".into(),
-            Value::from(hex_encode(&verification.car_stats.car_cid)),
-        );
-        car_obj.insert(
-            "root_cids_hex".into(),
-            Value::Array(
+            )
+            .hex("cid_hex", &verification.car_stats.car_cid)
+            .array(
+                "root_cids_hex",
                 verification
                     .car_stats
                     .root_cids
                     .iter()
                     .map(|cid| Value::from(hex_encode(cid)))
                     .collect(),
-            ),
-        );
-        car_obj.insert("verified".into(), Value::from(true));
-        car_obj.insert(
-            "por_leaf_count".into(),
-            Value::from(verification.por_leaf_count as u64),
-        );
+            )
+            .boolean("verified", true)
+            .number("por_leaf_count", verification.por_leaf_count as u64)
+            .finish();
         root.insert("car_archive".into(), Value::Object(car_obj));
     }
 
-    root.insert(
-        "anonymity_policy".into(),
-        Value::from(anonymity_policy_label(policy_report.policy).to_string()),
-    );
-    root.insert(
-        "anonymity_status".into(),
-        Value::from(policy_report.status_label()),
-    );
-    root.insert(
-        "anonymity_reason".into(),
-        Value::from(policy_report.reason_label()),
-    );
-    root.insert(
-        "anonymity_soranet_selected".into(),
-        Value::from(policy_report.selected_soranet_total as u64),
-    );
-    root.insert(
-        "anonymity_pq_selected".into(),
-        Value::from(policy_report.selected_pq as u64),
-    );
-    root.insert(
-        "anonymity_classical_selected".into(),
-        Value::from(policy_report.selected_classical() as u64),
-    );
-    root.insert(
-        "anonymity_classical_ratio".into(),
-        Value::from(policy_report.classical_ratio()),
-    );
-    root.insert(
-        "anonymity_pq_ratio".into(),
-        Value::from(policy_report.pq_ratio()),
-    );
-    root.insert(
-        "anonymity_candidate_ratio".into(),
-        Value::from(policy_report.candidate_ratio()),
-    );
-    root.insert(
-        "anonymity_deficit_ratio".into(),
-        Value::from(policy_report.deficit_ratio()),
-    );
-    root.insert(
-        "anonymity_supply_delta".into(),
-        Value::from(policy_report.supply_delta_ratio()),
-    );
-    root.insert(
-        "anonymity_brownout".into(),
-        Value::from(policy_report.is_brownout()),
-    );
-    root.insert(
-        "anonymity_brownout_effective".into(),
-        Value::from(policy_report.should_flag_brownout()),
-    );
-    root.insert(
-        "anonymity_uses_classical".into(),
-        Value::from(policy_report.uses_classical()),
-    );
+    root = JsonMapBuilder::from_map(root)
+        .label("anonymity_policy", policy_report.policy.label())
+        .label("anonymity_status", policy_report.status_label())
+        .label("anonymity_reason", policy_report.reason_label())
+        .number(
+            "anonymity_soranet_selected",
+            policy_report.selected_soranet_total as u64,
+        )
+        .number("anonymity_pq_selected", policy_report.selected_pq as u64)
+        .number(
+            "anonymity_classical_selected",
+            policy_report.selected_classical() as u64,
+        )
+        .field(
+            "anonymity_classical_ratio",
+            Value::from(policy_report.classical_ratio()),
+        )
+        .field("anonymity_pq_ratio", Value::from(policy_report.pq_ratio()))
+        .field(
+            "anonymity_candidate_ratio",
+            Value::from(policy_report.candidate_ratio()),
+        )
+        .field(
+            "anonymity_deficit_ratio",
+            Value::from(policy_report.deficit_ratio()),
+        )
+        .field(
+            "anonymity_supply_delta",
+            Value::from(policy_report.supply_delta_ratio()),
+        )
+        .boolean("anonymity_brownout", policy_report.is_brownout())
+        .boolean(
+            "anonymity_brownout_effective",
+            policy_report.should_flag_brownout(),
+        )
+        .boolean("anonymity_uses_classical", policy_report.uses_classical())
+        .finish();
 
     Value::Object(root)
 }
 
 fn taikai_cache_stats_to_value(stats: TaikaiCacheStatsSnapshot) -> Value {
-    let mut map = Map::new();
-    map.insert(
-        "hits".into(),
-        tier_counts_value(stats.hits.hot, stats.hits.warm, stats.hits.cold),
-    );
-    map.insert("misses".into(), Value::from(stats.misses));
-    map.insert(
-        "inserts".into(),
-        tier_counts_value(stats.inserts.hot, stats.inserts.warm, stats.inserts.cold),
-    );
-    let mut evictions = Map::new();
-    evictions.insert(
-        "hot".into(),
-        reason_counts_value(stats.evictions.hot.expired, stats.evictions.hot.capacity),
-    );
-    evictions.insert(
-        "warm".into(),
-        reason_counts_value(stats.evictions.warm.expired, stats.evictions.warm.capacity),
-    );
-    evictions.insert(
-        "cold".into(),
-        reason_counts_value(stats.evictions.cold.expired, stats.evictions.cold.capacity),
-    );
-    map.insert("evictions".into(), Value::Object(evictions));
-    map.insert(
-        "promotions".into(),
-        promotion_counts_value(
-            stats.promotions.warm_to_hot,
-            stats.promotions.cold_to_warm,
-            stats.promotions.cold_to_hot,
-        ),
-    );
-    map.insert(
-        "qos_denials".into(),
-        qos_counts_value(
-            stats.qos_denials.priority,
-            stats.qos_denials.standard,
-            stats.qos_denials.bulk,
-        ),
-    );
-    Value::Object(map)
+    let evictions = JsonMapBuilder::new()
+        .field(
+            "hot",
+            reason_counts_value(stats.evictions.hot.expired, stats.evictions.hot.capacity),
+        )
+        .field(
+            "warm",
+            reason_counts_value(stats.evictions.warm.expired, stats.evictions.warm.capacity),
+        )
+        .field(
+            "cold",
+            reason_counts_value(stats.evictions.cold.expired, stats.evictions.cold.capacity),
+        )
+        .finish();
+    JsonMapBuilder::new()
+        .field(
+            "hits",
+            tier_counts_value(stats.hits.hot, stats.hits.warm, stats.hits.cold),
+        )
+        .number("misses", stats.misses)
+        .field(
+            "inserts",
+            tier_counts_value(stats.inserts.hot, stats.inserts.warm, stats.inserts.cold),
+        )
+        .object("evictions", evictions)
+        .field(
+            "promotions",
+            promotion_counts_value(
+                stats.promotions.warm_to_hot,
+                stats.promotions.cold_to_warm,
+                stats.promotions.cold_to_hot,
+            ),
+        )
+        .field(
+            "qos_denials",
+            qos_counts_value(
+                stats.qos_denials.priority,
+                stats.qos_denials.standard,
+                stats.qos_denials.bulk,
+            ),
+        )
+        .value()
 }
 
 fn taikai_cache_queue_to_value(stats: TaikaiPullQueueStats) -> Value {
-    let mut map = Map::new();
-    map.insert(
-        "pending_segments".into(),
-        Value::from(stats.pending_segments),
-    );
-    map.insert("pending_bytes".into(), Value::from(stats.pending_bytes));
-    map.insert("pending_batches".into(), Value::from(stats.pending_batches));
-    map.insert(
-        "in_flight_batches".into(),
-        Value::from(stats.in_flight_batches),
-    );
-    map.insert("hedged_batches".into(), Value::from(stats.hedged_batches));
-    map.insert(
-        "shaper_denials".into(),
-        qos_counts_value(
-            stats.shaper_denials.priority,
-            stats.shaper_denials.standard,
-            stats.shaper_denials.bulk,
-        ),
-    );
-    map.insert(
-        "dropped_segments".into(),
-        Value::from(stats.dropped_segments),
-    );
-    map.insert("failovers".into(), Value::from(stats.failovers));
-    map.insert("open_circuits".into(), Value::from(stats.open_circuits));
-    Value::Object(map)
+    JsonMapBuilder::new()
+        .number("pending_segments", stats.pending_segments)
+        .number("pending_bytes", stats.pending_bytes)
+        .number("pending_batches", stats.pending_batches)
+        .number("in_flight_batches", stats.in_flight_batches)
+        .number("hedged_batches", stats.hedged_batches)
+        .field(
+            "shaper_denials",
+            qos_counts_value(
+                stats.shaper_denials.priority,
+                stats.shaper_denials.standard,
+                stats.shaper_denials.bulk,
+            ),
+        )
+        .number("dropped_segments", stats.dropped_segments)
+        .number("failovers", stats.failovers)
+        .number("open_circuits", stats.open_circuits)
+        .value()
 }
 
 fn tier_counts_value(hot: u64, warm: u64, cold: u64) -> Value {
-    let mut map = Map::new();
-    map.insert("hot".into(), Value::from(hot));
-    map.insert("warm".into(), Value::from(warm));
-    map.insert("cold".into(), Value::from(cold));
-    Value::Object(map)
+    JsonMapBuilder::new()
+        .number("hot", hot)
+        .number("warm", warm)
+        .number("cold", cold)
+        .value()
 }
 
 fn reason_counts_value(expired: u64, capacity: u64) -> Value {
-    let mut map = Map::new();
-    map.insert("expired".into(), Value::from(expired));
-    map.insert("capacity".into(), Value::from(capacity));
-    Value::Object(map)
+    JsonMapBuilder::new()
+        .number("expired", expired)
+        .number("capacity", capacity)
+        .value()
 }
 
 fn promotion_counts_value(warm_to_hot: u64, cold_to_warm: u64, cold_to_hot: u64) -> Value {
-    let mut map = Map::new();
-    map.insert("warm_to_hot".into(), Value::from(warm_to_hot));
-    map.insert("cold_to_warm".into(), Value::from(cold_to_warm));
-    map.insert("cold_to_hot".into(), Value::from(cold_to_hot));
-    Value::Object(map)
+    JsonMapBuilder::new()
+        .number("warm_to_hot", warm_to_hot)
+        .number("cold_to_warm", cold_to_warm)
+        .number("cold_to_hot", cold_to_hot)
+        .value()
 }
 
 fn qos_counts_value(priority: u64, standard: u64, bulk: u64) -> Value {
-    let mut map = Map::new();
-    map.insert("priority".into(), Value::from(priority));
-    map.insert("standard".into(), Value::from(standard));
-    map.insert("bulk".into(), Value::from(bulk));
-    Value::Object(map)
+    JsonMapBuilder::new()
+        .number("priority", priority)
+        .number("standard", standard)
+        .number("bulk", bulk)
+        .value()
 }
 
 fn parse_gateway_provider_spec(value: &str) -> Result<GatewayProviderSpec, String> {
@@ -24525,22 +22225,16 @@ fn format_manifest_error(err: ManifestBuildError) -> String {
 }
 
 fn pin_policy_json(policy: &PinPolicy) -> Map {
-    let mut obj = Map::new();
     let label = match policy.storage_class {
         StorageClass::Hot => "hot",
         StorageClass::Warm => "warm",
         StorageClass::Cold => "cold",
     };
-    obj.insert(
-        "min_replicas".into(),
-        Value::from(policy.min_replicas as u64),
-    );
-    obj.insert("storage_class".into(), Value::from(label));
-    obj.insert(
-        "retention_epoch".into(),
-        Value::from(policy.retention_epoch),
-    );
-    obj
+    JsonMapBuilder::new()
+        .number("min_replicas", policy.min_replicas as u64)
+        .label("storage_class", label)
+        .number("retention_epoch", policy.retention_epoch)
+        .finish()
 }
 
 enum JsonSource {

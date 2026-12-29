@@ -1,0 +1,17 @@
+export type IrohaLocalConfig = {{
+  apiBase: string;
+  toriiUrl: string;
+  mcpUrl?: string;
+  chainId: string;
+  accountId?: string;
+  privateKey?: string;
+}};
+
+export const irohaLocalDefaults: IrohaLocalConfig = {{
+  apiBase: process.env.IROHA_API_BASE ?? "{api_base}",
+  toriiUrl: process.env.IROHA_TORII_URL ?? "{torii_url}",
+  mcpUrl: process.env.IROHA_MCP_URL ?? {mcp_url},
+  chainId: process.env.IROHA_CHAIN_ID ?? "{chain_id}",
+  accountId: process.env.IROHA_ACCOUNT_ID ?? {account_id},
+  privateKey: process.env.IROHA_PRIVATE_KEY ?? {private_key},
+}};

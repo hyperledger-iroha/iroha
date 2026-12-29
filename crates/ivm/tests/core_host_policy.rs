@@ -3,6 +3,8 @@
 mod axt_golden;
 use std::{collections::HashMap, sync::Arc};
 
+use crate::common;
+use common::make_pointer_tlv as make_tlv;
 use iroha_data_model::{
     nexus as model,
     nexus::{
@@ -19,10 +21,27 @@ use ivm::{
     },
     mock_wsv::{DataspaceAxtPolicy, MockWorldStateView, SpaceDirectoryAxtPolicy},
 };
-mod common;
 
 const AXT_VERIFY_EMPTY_GAS: u64 = 64;
 const AXT_GAS_BASE: u64 = 16;
+
+fn assert_denied(result: Result<u64, VMError>, context: &str) {
+    assert!(
+        matches!(&result, Err(VMError::PermissionDenied)),
+        "{context}: {result:?}"
+    );
+}
+
+fn assert_norito_invalid(result: Result<u64, VMError>, context: &str) {
+    assert!(
+        matches!(&result, Err(VMError::NoritoInvalid)),
+        "{context}: {result:?}"
+    );
+}
+
+fn assert_unknown_syscall(result: Result<u64, VMError>) {
+    assert!(matches!(&result, Err(VMError::UnknownSyscall(_))));
+}
 
 fn axt_gas(payload_len: usize) -> u64 {
     AXT_GAS_BASE.saturating_add(u64::try_from(payload_len).unwrap_or(u64::MAX))
@@ -71,24 +90,107 @@ fn core_host_rejects_unknown_syscalls() {
     let mut host = CoreHost::new();
     // Choose an unknown syscall number outside the canonical list
     let res = host.syscall(0xFFFF, &mut vm);
-    assert!(matches!(res, Err(VMError::UnknownSyscall(_))));
-}
-
-fn make_tlv(ty: PointerType, payload: &[u8]) -> Vec<u8> {
-    let payload = common::payload_for_type(ty, payload);
-    let mut tlv = Vec::with_capacity(7 + payload.len() + 32);
-    tlv.extend_from_slice(&(ty as u16).to_be_bytes());
-    tlv.push(1);
-    tlv.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    tlv.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = iroha_crypto::Hash::new(payload).into();
-    tlv.extend_from_slice(&h);
-    tlv
+    assert_unknown_syscall(res);
 }
 
 fn store_tlv(vm: &mut IVM, ty: PointerType, value: &[u8]) -> u64 {
     let tlv = make_tlv(ty, value);
     vm.alloc_input_tlv(&tlv).expect("alloc input")
+}
+
+fn try_begin_axt(
+    host: &mut CoreHost,
+    vm: &mut IVM,
+    descriptor: &axt::AxtDescriptor,
+) -> (Result<u64, VMError>, u64) {
+    let bytes = norito::to_bytes(descriptor).expect("encode descriptor");
+    let pointer = store_tlv(vm, PointerType::AxtDescriptor, &bytes);
+    vm.set_register(10, pointer);
+    (
+        host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, vm),
+        axt_gas(bytes.len()),
+    )
+}
+
+fn begin_axt(host: &mut CoreHost, vm: &mut IVM, descriptor: &axt::AxtDescriptor) {
+    let (result, expected_gas) = try_begin_axt(host, vm, descriptor);
+    assert_eq!(result, Ok(expected_gas));
+}
+
+fn begin_policy_axt(
+    snapshot: &AxtPolicySnapshot,
+    dsid: DataSpaceId,
+) -> (CoreHost, IVM, axt::AxtDescriptor) {
+    let mut host = CoreHost::new()
+        .with_axt_policy_snapshot(snapshot)
+        .expect("canonical policy snapshot");
+    let mut vm = IVM::new(1_000_000);
+    let descriptor = make_descriptor(dsid);
+    begin_axt(&mut host, &mut vm, &descriptor);
+    (host, vm, descriptor)
+}
+
+fn set_touch_operands(
+    vm: &mut IVM,
+    dsid: DataSpaceId,
+    manifest: Option<&TouchManifest>,
+) -> (u64, usize) {
+    let dsid_bytes = norito::to_bytes(&dsid).expect("encode dsid");
+    let dsid_pointer = store_tlv(vm, PointerType::DataSpaceId, &dsid_bytes);
+    let manifest_len = manifest.map_or(0, |manifest| {
+        let bytes = norito::to_bytes(manifest).expect("encode manifest");
+        let pointer = store_tlv(vm, PointerType::NoritoBytes, &bytes);
+        vm.set_register(11, pointer);
+        bytes.len()
+    });
+    if manifest.is_none() {
+        vm.set_register(11, 0);
+    }
+    vm.set_register(10, dsid_pointer);
+    (dsid_pointer, dsid_bytes.len().saturating_add(manifest_len))
+}
+
+fn set_handle_operands(
+    vm: &mut IVM,
+    handle: &AssetHandle,
+    intent: &RemoteSpendIntent,
+    proof: Option<&ProofBlob>,
+) {
+    let handle_pointer = store_tlv(
+        vm,
+        PointerType::AssetHandle,
+        &norito::to_bytes(handle).expect("encode handle"),
+    );
+    let intent_pointer = store_tlv(
+        vm,
+        PointerType::NoritoBytes,
+        &norito::to_bytes(intent).expect("encode intent"),
+    );
+    let proof_pointer = proof.map_or(0, |proof| {
+        store_tlv(
+            vm,
+            PointerType::ProofBlob,
+            &norito::to_bytes(proof).expect("encode proof"),
+        )
+    });
+    vm.set_register(10, handle_pointer);
+    vm.set_register(11, intent_pointer);
+    vm.set_register(12, proof_pointer);
+}
+
+fn set_proof_operands(vm: &mut IVM, dsid: DataSpaceId, proof: &ProofBlob) {
+    let dsid_pointer = store_tlv(
+        vm,
+        PointerType::DataSpaceId,
+        &norito::to_bytes(&dsid).expect("encode dsid"),
+    );
+    let proof_pointer = store_tlv(
+        vm,
+        PointerType::ProofBlob,
+        &norito::to_bytes(proof).expect("encode proof blob"),
+    );
+    vm.set_register(10, dsid_pointer);
+    vm.set_register(11, proof_pointer);
 }
 
 fn make_descriptor(dsid: DataSpaceId) -> axt::AxtDescriptor {
@@ -210,40 +312,21 @@ fn proof_blob_for(
 
 #[test]
 fn core_host_handles_axt_syscalls_with_valid_tlvs() {
-    let mut vm = IVM::new(1_000_000);
     let dsid = DataSpaceId::new(7);
     let manifest_root = [0x11; 32];
     let snapshot = make_policy_snapshot(dsid, manifest_root, LaneId::new(0), 1, 1, 1);
-    let mut host = CoreHost::new()
-        .with_axt_policy_snapshot(&snapshot)
-        .expect("canonical policy snapshot");
+    let (mut host, mut vm, descriptor) = begin_policy_axt(&snapshot, dsid);
 
-    let descriptor = make_descriptor(dsid);
-    let desc_bytes = norito::to_bytes(&descriptor).expect("encode descriptor");
-    let desc_ptr = store_tlv(&mut vm, PointerType::AxtDescriptor, &desc_bytes);
-    vm.set_register(10, desc_ptr);
-    assert_eq!(
-        host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm),
-        Ok(axt_gas(desc_bytes.len()))
-    );
-
-    let ds_bytes = norito::to_bytes(&dsid).expect("encode dsid");
-    let ds_ptr = store_tlv(&mut vm, PointerType::DataSpaceId, &ds_bytes);
     let binding = axt::compute_binding(&descriptor).expect("binding");
     let handle = make_handle(binding, LaneId::new(0), manifest_root, 1, 42, 10);
-    let handle_bytes = norito::to_bytes(&handle).expect("encode handle");
-    let handle_ptr = store_tlv(&mut vm, PointerType::AssetHandle, &handle_bytes);
     let manifest = TouchManifest {
         read: vec!["orders/0".into()],
         write: vec!["ledger/0".into()],
     };
-    let manifest_bytes = norito::to_bytes(&manifest).expect("encode manifest");
-    let manifest_ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &manifest_bytes);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
+    let (ds_ptr, touch_len) = set_touch_operands(&mut vm, dsid, Some(&manifest));
     assert_eq!(
         host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm),
-        Ok(axt_gas(ds_bytes.len().saturating_add(manifest_bytes.len())))
+        Ok(axt_gas(touch_len))
     );
 
     vm.set_register(10, ds_ptr);
@@ -253,20 +336,8 @@ fn core_host_handles_axt_syscalls_with_valid_tlvs() {
         Ok(AXT_VERIFY_EMPTY_GAS)
     );
 
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(100_u64)),
-        },
-    };
-    let intent_bytes = norito::to_bytes(&intent).expect("encode intent");
-    let intent_ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &intent_bytes);
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
+    let intent = fixture_intent_with_amount(dsid, 100);
+    set_handle_operands(&mut vm, &handle, &intent, None);
     assert_eq!(
         host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm),
         Ok(use_handle_gas(&handle, &intent, None))
@@ -280,108 +351,55 @@ fn core_host_handles_axt_syscalls_with_valid_tlvs() {
     // Follow-up calls without an active AXT sequence must be rejected.
     vm.set_register(10, ds_ptr);
     vm.set_register(11, 0);
-    assert!(matches!(
+    assert_denied(
         host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm),
-        Err(VMError::PermissionDenied)
-    ));
+        "touch after commit",
+    );
 }
 
 #[test]
 fn core_host_rejects_duplicate_touch() {
-    let mut vm = IVM::new(1_000_000);
     let dsid = DataSpaceId::new(8);
     let snapshot = make_policy_snapshot(dsid, [0x12; 32], LaneId::new(0), 1, 1, 1);
-    let mut host = CoreHost::new()
-        .with_axt_policy_snapshot(&snapshot)
-        .expect("canonical policy snapshot");
+    let (mut host, mut vm, _) = begin_policy_axt(&snapshot, dsid);
 
-    let descriptor = make_descriptor(dsid);
-    let desc_ptr = store_tlv(
-        &mut vm,
-        PointerType::AxtDescriptor,
-        &norito::to_bytes(&descriptor).expect("encode descriptor"),
-    );
-    vm.set_register(10, desc_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm)
-        .expect("begin");
-
-    let ds_ptr = store_tlv(
-        &mut vm,
-        PointerType::DataSpaceId,
-        &norito::to_bytes(&dsid).expect("encode dsid"),
-    );
     let manifest = TouchManifest {
         read: vec!["orders/dup".into()],
         write: vec!["ledger/dup".into()],
     };
-    let manifest_ptr = store_tlv(
-        &mut vm,
-        PointerType::NoritoBytes,
-        &norito::to_bytes(&manifest).expect("encode manifest"),
-    );
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
+    let (ds_ptr, _) = set_touch_operands(&mut vm, dsid, Some(&manifest));
+    let manifest_ptr = vm.register(11);
     host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm)
         .expect("first touch");
 
     vm.set_register(10, ds_ptr);
     vm.set_register(11, manifest_ptr);
-    assert!(matches!(
+    assert_denied(
         host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm),
-        Err(VMError::PermissionDenied)
-    ));
+        "duplicate touch",
+    );
 }
 
 #[test]
 fn core_host_rejects_zero_manifest_root_ds_proof() {
-    let mut vm = IVM::new(1_000_000);
     let dsid = DataSpaceId::new(9);
     let snapshot = make_policy_snapshot(dsid, [0; 32], LaneId::new(0), 1, 1, 2);
-    let mut host = CoreHost::new()
-        .with_axt_policy_snapshot(&snapshot)
-        .expect("canonical policy snapshot");
+    let (mut host, mut vm, _) = begin_policy_axt(&snapshot, dsid);
 
-    let descriptor = make_descriptor(dsid);
-    let desc_ptr = store_tlv(
-        &mut vm,
-        PointerType::AxtDescriptor,
-        &norito::to_bytes(&descriptor).expect("encode descriptor"),
-    );
-    vm.set_register(10, desc_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm)
-        .expect("begin");
-
-    let ds_ptr = store_tlv(
-        &mut vm,
-        PointerType::DataSpaceId,
-        &norito::to_bytes(&dsid).expect("encode dsid"),
-    );
     let manifest = TouchManifest {
         read: vec!["orders/proof".into()],
         write: vec!["ledger/proof".into()],
     };
-    let manifest_ptr = store_tlv(
-        &mut vm,
-        PointerType::NoritoBytes,
-        &norito::to_bytes(&manifest).expect("encode manifest"),
-    );
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
+    set_touch_operands(&mut vm, dsid, Some(&manifest));
     host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm)
         .expect("touch recorded");
 
     let proof = proof_blob_for(dsid, [0; 32], vec![0xA5], 10);
-    let proof_ptr = store_tlv(
-        &mut vm,
-        PointerType::ProofBlob,
-        &norito::to_bytes(&proof).expect("encode proof"),
-    );
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, proof_ptr);
-    assert!(matches!(
+    set_proof_operands(&mut vm, dsid, &proof);
+    assert_denied(
         host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm),
-        Err(VMError::PermissionDenied)
-    ));
+        "zero manifest-root proof",
+    );
 }
 
 struct DenyAllPolicy;
@@ -408,25 +426,13 @@ fn core_host_policy_rejects_touch_when_policy_denies() {
 
     let dsid = DataSpaceId::new(3);
     let descriptor = make_descriptor(dsid);
-    let desc_bytes = norito::to_bytes(&descriptor).expect("encode descriptor");
-    let desc_ptr = store_tlv(&mut vm, PointerType::AxtDescriptor, &desc_bytes);
-    vm.set_register(10, desc_ptr);
-    assert_eq!(
-        host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm),
-        Ok(axt_gas(desc_bytes.len()))
-    );
+    begin_axt(&mut host, &mut vm, &descriptor);
 
-    let ds_ptr = store_tlv(
-        &mut vm,
-        PointerType::DataSpaceId,
-        &norito::to_bytes(&dsid).expect("encode dsid"),
-    );
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, 0);
-    assert!(matches!(
+    set_touch_operands(&mut vm, dsid, None);
+    assert_denied(
         host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm),
-        Err(VMError::PermissionDenied)
-    ));
+        "policy-denied touch",
+    );
 }
 
 #[test]
@@ -450,42 +456,19 @@ fn core_host_enforces_space_directory_policy_on_handles() {
     let mut host = CoreHost::new().with_axt_policy(Arc::new(policy));
 
     // Begin AXT
-    let desc_bytes = norito::to_bytes(&descriptor).expect("encode descriptor");
-    let desc_ptr = store_tlv(&mut vm, PointerType::AxtDescriptor, &desc_bytes);
-    vm.set_register(10, desc_ptr);
-    assert_eq!(
-        host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm),
-        Ok(axt_gas(desc_bytes.len()))
-    );
+    begin_axt(&mut host, &mut vm, &descriptor);
 
     // Touch the dataspace so handles are permitted.
-    let ds_bytes = norito::to_bytes(&dsid).expect("encode dsid");
-    let ds_ptr = store_tlv(&mut vm, PointerType::DataSpaceId, &ds_bytes);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, 0);
+    let (_, touch_len) = set_touch_operands(&mut vm, dsid, None);
     assert_eq!(
         host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm),
-        Ok(axt_gas(ds_bytes.len()))
+        Ok(axt_gas(touch_len))
     );
 
     // Lane/manifest match → allowed.
     let handle = make_handle(binding, LaneId::new(2), [1; 32], 2, 2, 10);
-    let handle_bytes = norito::to_bytes(&handle).expect("encode handle");
-    let handle_ptr = store_tlv(&mut vm, PointerType::AssetHandle, &handle_bytes);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(50_u64)),
-        },
-    };
-    let intent_bytes = norito::to_bytes(&intent).expect("encode intent");
-    let intent_ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &intent_bytes);
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
+    let intent = fixture_intent(dsid);
+    set_handle_operands(&mut vm, &handle, &intent, None);
     assert_eq!(
         host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm),
         Ok(use_handle_gas(&handle, &intent, None))
@@ -493,30 +476,27 @@ fn core_host_enforces_space_directory_policy_on_handles() {
 
     // Lane mismatch → denied.
     let bad_handle = make_handle(binding, LaneId::new(3), [1; 32], 2, 3, 10);
-    let bad_handle_ptr = store_tlv(
-        &mut vm,
-        PointerType::AssetHandle,
-        &norito::to_bytes(&bad_handle).expect("encode handle"),
-    );
-    vm.set_register(10, bad_handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
-    assert!(matches!(
+    set_handle_operands(&mut vm, &bad_handle, &intent, None);
+    assert_denied(
         host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm),
-        Err(VMError::PermissionDenied)
-    ));
+        "handle lane mismatch",
+    );
 }
 
-fn fixture_intent(dsid: DataSpaceId) -> RemoteSpendIntent {
+fn fixture_intent_with_amount(dsid: DataSpaceId, amount: u64) -> RemoteSpendIntent {
     RemoteSpendIntent {
         asset_dsid: dsid,
         op: SpendOp {
             kind: "transfer".into(),
             from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
             to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(50_u64)),
+            amount: Some(Quantity::from(amount)),
         },
     }
+}
+
+fn fixture_intent(dsid: DataSpaceId) -> RemoteSpendIntent {
+    fixture_intent_with_amount(dsid, 50)
 }
 
 fn convert_descriptor(model: &model::AxtDescriptor) -> axt::AxtDescriptor {
@@ -559,10 +539,33 @@ fn convert_handle(model: &model::AssetHandle) -> AssetHandle {
     }
 }
 
+#[derive(Clone, Copy)]
+enum HandleMutation {
+    None,
+    ManifestRoot([u8; 32]),
+    ExpirySlot(u64),
+    HandleEra(u64),
+    SubNonce(u64),
+    TargetLane(LaneId),
+}
+
+impl HandleMutation {
+    fn apply(self, handle: &mut AssetHandle) {
+        match self {
+            Self::None => {}
+            Self::ManifestRoot(root) => handle.manifest_view_root = root.to_vec(),
+            Self::ExpirySlot(slot) => handle.expiry_slot = slot,
+            Self::HandleEra(era) => handle.handle_era = era,
+            Self::SubNonce(nonce) => handle.sub_nonce = nonce,
+            Self::TargetLane(lane) => handle.target_lane = lane,
+        }
+    }
+}
+
 fn run_policy_snapshot_case(
     snapshot: &AxtPolicySnapshot,
     dsid: DataSpaceId,
-    mut mutate_handle: impl FnMut(&mut AssetHandle),
+    mutation: HandleMutation,
 ) -> Result<u64, VMError> {
     let descriptor = make_descriptor(dsid);
     let binding = axt::compute_binding(&descriptor).expect("binding");
@@ -575,31 +578,13 @@ fn run_policy_snapshot_case(
         .with_axt_policy_snapshot(snapshot)
         .expect("canonical policy snapshot");
     let mut vm = IVM::new(1_000_000);
-
-    let desc_ptr = store_tlv(
-        &mut vm,
-        PointerType::AxtDescriptor,
-        &norito::to_bytes(&descriptor).expect("encode descriptor"),
-    );
-    vm.set_register(10, desc_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm)?;
-
-    let ds_ptr = store_tlv(
-        &mut vm,
-        PointerType::DataSpaceId,
-        &norito::to_bytes(&dsid).expect("encode dsid"),
-    );
+    let (begin_result, _) = try_begin_axt(&mut host, &mut vm, &descriptor);
+    begin_result?;
     let manifest = TouchManifest {
         read: vec!["orders/policy".into()],
         write: vec!["ledger/policy".into()],
     };
-    let manifest_ptr = store_tlv(
-        &mut vm,
-        PointerType::NoritoBytes,
-        &norito::to_bytes(&manifest).expect("encode manifest"),
-    );
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
+    set_touch_operands(&mut vm, dsid, Some(&manifest));
     host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm)?;
 
     let mut handle = make_handle(
@@ -612,30 +597,10 @@ fn run_policy_snapshot_case(
             core::cmp::max(entry.current_slot.saturating_add(5), 1)
         }),
     );
-    mutate_handle(&mut handle);
+    mutation.apply(&mut handle);
 
-    let handle_ptr = store_tlv(
-        &mut vm,
-        PointerType::AssetHandle,
-        &norito::to_bytes(&handle).expect("encode handle"),
-    );
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(50_u64)),
-        },
-    };
-    let intent_ptr = store_tlv(
-        &mut vm,
-        PointerType::NoritoBytes,
-        &norito::to_bytes(&intent).expect("encode intent"),
-    );
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
+    let intent = fixture_intent(dsid);
+    set_handle_operands(&mut vm, &handle, &intent, None);
     host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm)
 }
 
@@ -644,7 +609,7 @@ fn core_host_builds_space_directory_policy_from_snapshot() {
     let dsid = DataSpaceId::new(11);
     let snapshot = make_policy_snapshot(dsid, [0xAB; 32], LaneId::new(6), 4, 7, 30);
     assert!(matches!(
-        run_policy_snapshot_case(&snapshot, dsid, |_| {}),
+        run_policy_snapshot_case(&snapshot, dsid, HandleMutation::None),
         Ok(gas) if gas > 0
     ));
 }
@@ -654,41 +619,31 @@ fn core_host_policy_snapshot_rejects_policy_mismatches() {
     let dsid = DataSpaceId::new(12);
     let snapshot = make_policy_snapshot(dsid, [0xCD; 32], LaneId::new(3), 5, 9, 40);
 
-    let manifest_root_mismatch = run_policy_snapshot_case(&snapshot, dsid, |handle| {
-        handle.manifest_view_root = vec![0xEE; 32];
-    });
-    assert!(matches!(
-        manifest_root_mismatch,
-        Err(VMError::PermissionDenied)
-    ));
-
-    let expired_handle = run_policy_snapshot_case(&snapshot, dsid, |handle| {
-        handle.expiry_slot = 35;
-    });
-    assert!(matches!(expired_handle, Err(VMError::PermissionDenied)));
-
-    let low_handle_era = run_policy_snapshot_case(&snapshot, dsid, |handle| {
-        handle.handle_era = 4;
-    });
-    assert!(matches!(low_handle_era, Err(VMError::PermissionDenied)));
-
-    let low_sub_nonce = run_policy_snapshot_case(&snapshot, dsid, |handle| {
-        handle.sub_nonce = 8;
-    });
-    assert!(matches!(low_sub_nonce, Err(VMError::PermissionDenied)));
+    for (label, mutation) in [
+        (
+            "manifest root mismatch",
+            HandleMutation::ManifestRoot([0xEE; 32]),
+        ),
+        ("expired handle", HandleMutation::ExpirySlot(35)),
+        ("low handle era", HandleMutation::HandleEra(4)),
+        ("low sub-nonce", HandleMutation::SubNonce(8)),
+    ] {
+        let result = run_policy_snapshot_case(&snapshot, dsid, mutation);
+        assert_denied(result, label);
+    }
 }
 
 #[test]
 fn core_host_policy_snapshot_rejects_unknown_dataspace() {
     let snapshot = make_policy_snapshot(DataSpaceId::new(99), [0x11; 32], LaneId::new(1), 1, 1, 10);
-    let res = run_policy_snapshot_case(&snapshot, DataSpaceId::new(100), |_| {});
-    assert!(matches!(res, Err(VMError::PermissionDenied)));
+    let res = run_policy_snapshot_case(&snapshot, DataSpaceId::new(100), HandleMutation::None);
+    assert_denied(res, "unknown dataspace");
 }
 
 fn run_wsv_policy_case(
     wsv: MockWorldStateView,
     dsid: DataSpaceId,
-    mut mutate_handle: impl FnMut(&mut AssetHandle),
+    mutation: HandleMutation,
 ) -> Result<u64, VMError> {
     let descriptor = make_descriptor(dsid);
     let binding = axt::compute_binding(&descriptor).expect("binding");
@@ -697,30 +652,13 @@ fn run_wsv_policy_case(
     let mut host = CoreHost::new().with_wsv_policy(&wsv);
     let mut vm = IVM::new(1_000_000);
 
-    let desc_ptr = store_tlv(
-        &mut vm,
-        PointerType::AxtDescriptor,
-        &norito::to_bytes(&descriptor).expect("encode descriptor"),
-    );
-    vm.set_register(10, desc_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm)?;
-
-    let ds_ptr = store_tlv(
-        &mut vm,
-        PointerType::DataSpaceId,
-        &norito::to_bytes(&dsid).expect("encode dsid"),
-    );
+    let (begin_result, _) = try_begin_axt(&mut host, &mut vm, &descriptor);
+    begin_result?;
     let manifest = TouchManifest {
         read: vec!["orders/wsv".into()],
         write: vec!["ledger/wsv".into()],
     };
-    let manifest_ptr = store_tlv(
-        &mut vm,
-        PointerType::NoritoBytes,
-        &norito::to_bytes(&manifest).expect("encode manifest"),
-    );
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
+    set_touch_operands(&mut vm, dsid, Some(&manifest));
     host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm)?;
 
     let mut handle = make_handle(
@@ -731,30 +669,10 @@ fn run_wsv_policy_case(
         policy.min_sub_nonce.max(1),
         wsv.current_slot().saturating_add(5),
     );
-    mutate_handle(&mut handle);
+    mutation.apply(&mut handle);
 
-    let handle_ptr = store_tlv(
-        &mut vm,
-        PointerType::AssetHandle,
-        &norito::to_bytes(&handle).expect("encode handle"),
-    );
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(50_u64)),
-        },
-    };
-    let intent_ptr = store_tlv(
-        &mut vm,
-        PointerType::NoritoBytes,
-        &norito::to_bytes(&intent).expect("encode intent"),
-    );
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
+    let intent = fixture_intent(dsid);
+    set_handle_operands(&mut vm, &handle, &intent, None);
     host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm)
 }
 
@@ -775,7 +693,7 @@ fn core_host_builds_policy_from_wsv_snapshot() {
         },
     );
 
-    let res = run_wsv_policy_case(wsv, dsid, |_| {});
+    let res = run_wsv_policy_case(wsv, dsid, HandleMutation::None);
     assert!(matches!(res, Ok(gas) if gas > 0));
 }
 
@@ -796,15 +714,17 @@ fn core_host_wsv_policy_rejects_lane_and_expiry_mismatches() {
         },
     );
 
-    let wrong_lane = run_wsv_policy_case(wsv.clone(), dsid, |handle| {
-        handle.target_lane = LaneId::new(1);
-    });
-    assert!(matches!(wrong_lane, Err(VMError::PermissionDenied)));
-
-    let expired = run_wsv_policy_case(wsv, dsid, |handle| {
-        handle.expiry_slot = 2; // less than current slot -> expired
-    });
-    assert!(matches!(expired, Err(VMError::PermissionDenied)));
+    for (label, wsv, mutation) in [
+        (
+            "wrong lane",
+            wsv.clone(),
+            HandleMutation::TargetLane(LaneId::new(1)),
+        ),
+        ("expired handle", wsv, HandleMutation::ExpirySlot(2)),
+    ] {
+        let result = run_wsv_policy_case(wsv, dsid, mutation);
+        assert_denied(result, label);
+    }
 }
 
 #[test]
@@ -823,15 +743,12 @@ fn core_host_wsv_policy_respects_explicit_current_slot() {
         },
     );
 
-    let res = run_wsv_policy_case(wsv, dsid, |handle| {
-        handle.expiry_slot = 10;
-    });
+    let res = run_wsv_policy_case(wsv, dsid, HandleMutation::ExpirySlot(10));
     assert!(matches!(res, Ok(gas) if gas > 0));
 }
 
 #[test]
 fn core_host_enforces_policy_snapshot() {
-    let mut vm = IVM::new(1_000_000);
     let dsid = DataSpaceId::new(21);
     let manifest_root = [0xAA; 32];
     let entries = vec![AxtPolicyBinding {
@@ -848,83 +765,37 @@ fn core_host_enforces_policy_snapshot() {
         version: AxtPolicySnapshot::compute_version(&entries),
         entries,
     };
-    let mut host = CoreHost::new()
-        .with_axt_policy_snapshot(&snapshot)
-        .expect("canonical policy snapshot");
+    let (mut host, mut vm, descriptor) = begin_policy_axt(&snapshot, dsid);
 
-    let descriptor = make_descriptor(dsid);
-    let desc_bytes = norito::to_bytes(&descriptor).expect("encode descriptor");
-    let desc_ptr = store_tlv(&mut vm, PointerType::AxtDescriptor, &desc_bytes);
-    vm.set_register(10, desc_ptr);
-    assert_eq!(
-        host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm),
-        Ok(axt_gas(desc_bytes.len()))
-    );
-
-    let ds_bytes = norito::to_bytes(&dsid).expect("encode dsid");
-    let ds_ptr = store_tlv(&mut vm, PointerType::DataSpaceId, &ds_bytes);
     let manifest = TouchManifest {
         read: vec!["orders/policy".into()],
         write: vec!["ledger/policy".into()],
     };
-    let manifest_bytes = norito::to_bytes(&manifest).expect("encode manifest");
-    let manifest_ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &manifest_bytes);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
+    let (_, touch_len) = set_touch_operands(&mut vm, dsid, Some(&manifest));
     assert_eq!(
         host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm),
-        Ok(axt_gas(ds_bytes.len().saturating_add(manifest_bytes.len())))
+        Ok(axt_gas(touch_len))
     );
 
     let binding = axt::compute_binding(&descriptor).expect("binding");
     let mut handle = make_handle(binding, LaneId::new(1), manifest_root, 1, 10, 5);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
-    let intent_ptr = store_tlv(
-        &mut vm,
-        PointerType::NoritoBytes,
-        &norito::to_bytes(&intent).expect("encode intent"),
-    );
+    let intent = fixture_intent_with_amount(dsid, 1);
     let proof = proof_blob_for(dsid, manifest_root, vec![0xBB], 10);
-    let proof_ptr = store_tlv(
-        &mut vm,
-        PointerType::ProofBlob,
-        &norito::to_bytes(&proof).expect("encode proof"),
-    );
 
     // Wrong lane -> reject
-    let handle_ptr = store_tlv(
-        &mut vm,
-        PointerType::AssetHandle,
-        &norito::to_bytes(&handle).expect("encode handle"),
-    );
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, proof_ptr);
-    assert!(matches!(
+    set_handle_operands(&mut vm, &handle, &intent, Some(&proof));
+    assert_denied(
         host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm),
-        Err(VMError::PermissionDenied)
-    ));
+        "wrong policy lane",
+    );
 
     // Correct lane still fails closed when an inline proof requires a real verifier.
     handle.target_lane = LaneId::new(2);
-    let handle_ptr = store_tlv(
-        &mut vm,
-        PointerType::AssetHandle,
-        &norito::to_bytes(&handle).expect("encode handle"),
-    );
-    vm.set_register(10, handle_ptr);
-    assert!(matches!(
+    set_handle_operands(&mut vm, &handle, &intent, Some(&proof));
+    assert_denied(
         host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm),
-        Err(VMError::PermissionDenied)
-    ));
+        "inline proof without verifier",
+    );
     // No handle was accepted after the fail-closed inline proof, so commit only
     // closes the standalone sequence.
     assert_eq!(
@@ -935,73 +806,30 @@ fn core_host_enforces_policy_snapshot() {
 
 #[test]
 fn core_host_rejects_inline_proof_manifest_mismatch() {
-    let mut vm = IVM::new(1_000_000);
     let dsid = DataSpaceId::new(22);
     let manifest_root = [0xAB; 32];
     let snapshot = make_policy_snapshot(dsid, manifest_root, LaneId::new(0), 1, 1, 4);
-    let mut host = CoreHost::new()
-        .with_axt_policy_snapshot(&snapshot)
-        .expect("canonical policy snapshot");
+    let (mut host, mut vm, descriptor) = begin_policy_axt(&snapshot, dsid);
 
-    let descriptor = make_descriptor(dsid);
-    let desc_bytes = norito::to_bytes(&descriptor).expect("encode descriptor");
-    let desc_ptr = store_tlv(&mut vm, PointerType::AxtDescriptor, &desc_bytes);
-    vm.set_register(10, desc_ptr);
-    assert_eq!(
-        host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm),
-        Ok(axt_gas(desc_bytes.len()))
-    );
-
-    let ds_bytes = norito::to_bytes(&dsid).expect("encode dsid");
-    let ds_ptr = store_tlv(&mut vm, PointerType::DataSpaceId, &ds_bytes);
     let manifest = TouchManifest {
         read: vec!["orders/inline".into()],
         write: vec!["ledger/inline".into()],
     };
-    let manifest_bytes = norito::to_bytes(&manifest).expect("encode manifest");
-    let manifest_ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &manifest_bytes);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
+    let (_, touch_len) = set_touch_operands(&mut vm, dsid, Some(&manifest));
     assert_eq!(
         host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm),
-        Ok(axt_gas(ds_bytes.len().saturating_add(manifest_bytes.len())))
+        Ok(axt_gas(touch_len))
     );
 
     let binding = axt::compute_binding(&descriptor).expect("binding");
     let handle = make_handle(binding, LaneId::new(0), manifest_root, 1, 2, 8);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(2_u64)),
-        },
-    };
-    let intent_ptr = store_tlv(
-        &mut vm,
-        PointerType::NoritoBytes,
-        &norito::to_bytes(&intent).expect("encode intent"),
-    );
-    let handle_ptr = store_tlv(
-        &mut vm,
-        PointerType::AssetHandle,
-        &norito::to_bytes(&handle).expect("encode handle"),
-    );
+    let intent = fixture_intent_with_amount(dsid, 2);
     let wrong_proof = proof_blob_for(dsid, [0xCD; 32], vec![0xEE, 0xEE], 6);
-    let proof_ptr = store_tlv(
-        &mut vm,
-        PointerType::ProofBlob,
-        &norito::to_bytes(&wrong_proof).expect("encode proof"),
-    );
-
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, proof_ptr);
-    assert!(matches!(
+    set_handle_operands(&mut vm, &handle, &intent, Some(&wrong_proof));
+    assert_denied(
         host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm),
-        Err(VMError::PermissionDenied)
-    ));
+        "inline proof manifest mismatch",
+    );
 }
 
 #[test]
@@ -1018,31 +846,14 @@ fn core_host_rejects_proof_within_skew_without_verifier() {
         .expect("canonical policy snapshot");
 
     let descriptor = make_descriptor(dsid);
-    let desc_bytes = norito::to_bytes(&descriptor).expect("encode descriptor");
-    let desc_ptr = store_tlv(&mut vm, PointerType::AxtDescriptor, &desc_bytes);
-    vm.set_register(10, desc_ptr);
-    assert_eq!(
-        host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm),
-        Ok(axt_gas(desc_bytes.len()))
-    );
+    begin_axt(&mut host, &mut vm, &descriptor);
 
-    let ds_ptr = store_tlv(
-        &mut vm,
-        PointerType::DataSpaceId,
-        &norito::to_bytes(&dsid).expect("encode dsid"),
-    );
     let proof = proof_blob_for(dsid, manifest_root, vec![0xAA], 4);
-    let proof_ptr = store_tlv(
-        &mut vm,
-        PointerType::ProofBlob,
-        &norito::to_bytes(&proof).expect("encode proof"),
-    );
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, proof_ptr);
-    assert!(matches!(
+    set_proof_operands(&mut vm, dsid, &proof);
+    assert_denied(
         host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm),
-        Err(VMError::PermissionDenied)
-    ));
+        "proof within skew without verifier",
+    );
     assert!(host.axt_recorded_proof_payload(dsid).is_none());
     let cache_status = host
         .axt_cached_proof_status(dsid)
@@ -1053,72 +864,30 @@ fn core_host_rejects_proof_within_skew_without_verifier() {
 
 #[test]
 fn core_host_rejects_inline_proof_zero_expiry_slot() {
-    let mut vm = IVM::new(1_000_000);
     let dsid = DataSpaceId::new(24);
     let manifest_root = [0xAD; 32];
     let snapshot = make_policy_snapshot(dsid, manifest_root, LaneId::new(0), 1, 1, 0);
-    let mut host = CoreHost::new()
-        .with_axt_policy_snapshot(&snapshot)
-        .expect("canonical policy snapshot");
+    let (mut host, mut vm, descriptor) = begin_policy_axt(&snapshot, dsid);
 
-    let descriptor = make_descriptor(dsid);
-    let desc_bytes = norito::to_bytes(&descriptor).expect("encode descriptor");
-    let desc_ptr = store_tlv(&mut vm, PointerType::AxtDescriptor, &desc_bytes);
-    vm.set_register(10, desc_ptr);
-    assert_eq!(
-        host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm),
-        Ok(axt_gas(desc_bytes.len()))
-    );
-
-    let ds_bytes = norito::to_bytes(&dsid).expect("encode dsid");
-    let ds_ptr = store_tlv(&mut vm, PointerType::DataSpaceId, &ds_bytes);
     let manifest = TouchManifest {
         read: vec!["orders/inline".into()],
         write: vec!["ledger/inline".into()],
     };
-    let manifest_bytes = norito::to_bytes(&manifest).expect("encode manifest");
-    let manifest_ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &manifest_bytes);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
+    let (_, touch_len) = set_touch_operands(&mut vm, dsid, Some(&manifest));
     assert_eq!(
         host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm),
-        Ok(axt_gas(ds_bytes.len().saturating_add(manifest_bytes.len())))
+        Ok(axt_gas(touch_len))
     );
 
     let binding = axt::compute_binding(&descriptor).expect("binding");
     let handle = make_handle(binding, LaneId::new(0), manifest_root, 1, 1, 10);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
-    let intent_ptr = store_tlv(
-        &mut vm,
-        PointerType::NoritoBytes,
-        &norito::to_bytes(&intent).expect("encode intent"),
-    );
-    let handle_ptr = store_tlv(
-        &mut vm,
-        PointerType::AssetHandle,
-        &norito::to_bytes(&handle).expect("encode handle"),
-    );
+    let intent = fixture_intent_with_amount(dsid, 1);
     let proof = proof_blob_for(dsid, manifest_root, vec![0xBB], 0);
-    let proof_ptr = store_tlv(
-        &mut vm,
-        PointerType::ProofBlob,
-        &norito::to_bytes(&proof).expect("encode proof"),
-    );
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, proof_ptr);
-    assert!(matches!(
+    set_handle_operands(&mut vm, &handle, &intent, Some(&proof));
+    assert_norito_invalid(
         host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm),
-        Err(VMError::NoritoInvalid)
-    ));
+        "zero inline-proof expiry",
+    );
 }
 
 fn exercise_fixture_handle(
@@ -1135,50 +904,22 @@ fn exercise_fixture_handle(
         .expect("canonical policy snapshot");
     let mut vm = IVM::new(1_000_000);
 
-    let desc_ptr = store_tlv(
-        &mut vm,
-        PointerType::AxtDescriptor,
-        &norito::to_bytes(descriptor).expect("encode descriptor"),
-    );
-    vm.set_register(10, desc_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm)?;
+    let (begin_result, _) = try_begin_axt(&mut host, &mut vm, descriptor);
+    begin_result?;
 
     let dsid = descriptor
         .dsids
         .first()
         .copied()
         .expect("descriptor contains a dataspace");
-    let ds_ptr = store_tlv(
-        &mut vm,
-        PointerType::DataSpaceId,
-        &norito::to_bytes(&dsid).expect("encode dsid"),
-    );
     let manifest = TouchManifest {
         read: vec!["orders/ready".into()],
         write: vec!["ledger/ready".into()],
     };
-    let manifest_ptr = store_tlv(
-        &mut vm,
-        PointerType::NoritoBytes,
-        &norito::to_bytes(&manifest).expect("encode manifest"),
-    );
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
+    set_touch_operands(&mut vm, dsid, Some(&manifest));
     host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm)?;
 
-    let handle_ptr = store_tlv(
-        &mut vm,
-        PointerType::AssetHandle,
-        &norito::to_bytes(handle).expect("encode handle"),
-    );
-    let intent_ptr = store_tlv(
-        &mut vm,
-        PointerType::NoritoBytes,
-        &norito::to_bytes(intent).expect("encode intent"),
-    );
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
+    set_handle_operands(&mut vm, handle, intent, None);
     host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm)
 }
 
@@ -1257,106 +998,73 @@ fn core_host_enforces_fixture_snapshot_fields() {
         "fixture handle must be accepted, got {base_result:?}"
     );
 
-    let mut wrong_lane = base_handle.clone();
-    wrong_lane.target_lane = LaneId::new(policy_entry.policy.target_lane.as_u32() + 1);
-    assert!(matches!(
-        exercise_fixture_handle(&descriptor, &snapshot, &wrong_lane, &base_intent),
-        Err(VMError::PermissionDenied)
-    ));
-
-    let mut wrong_manifest_root = base_handle.clone();
-    wrong_manifest_root.manifest_view_root = vec![0xFF; 32];
-    assert!(matches!(
-        exercise_fixture_handle(&descriptor, &snapshot, &wrong_manifest_root, &base_intent),
-        Err(VMError::PermissionDenied)
-    ));
-
-    let mut expired_handle = base_handle.clone();
-    expired_handle.expiry_slot = policy_entry.policy.current_slot.saturating_sub(1);
-    expired_handle.max_clock_skew_ms = Some(0);
-    assert!(matches!(
-        exercise_fixture_handle(&descriptor, &snapshot, &expired_handle, &base_intent),
-        Err(VMError::PermissionDenied)
-    ));
-
-    let mut low_handle_era = base_handle.clone();
-    low_handle_era.handle_era = policy_entry.policy.min_handle_era - 1;
-    assert!(matches!(
-        exercise_fixture_handle(&descriptor, &snapshot, &low_handle_era, &base_intent),
-        Err(VMError::PermissionDenied)
-    ));
-
-    let mut low_sub_nonce = base_handle.clone();
-    low_sub_nonce.sub_nonce = policy_entry.policy.min_sub_nonce - 1;
-    assert!(matches!(
-        exercise_fixture_handle(&descriptor, &snapshot, &low_sub_nonce, &base_intent),
-        Err(VMError::PermissionDenied)
-    ));
+    for (label, mutation, zero_clock_skew) in [
+        (
+            "fixture lane mismatch",
+            HandleMutation::TargetLane(LaneId::new(policy_entry.policy.target_lane.as_u32() + 1)),
+            false,
+        ),
+        (
+            "fixture manifest-root mismatch",
+            HandleMutation::ManifestRoot([0xFF; 32]),
+            false,
+        ),
+        (
+            "fixture expiry",
+            HandleMutation::ExpirySlot(policy_entry.policy.current_slot.saturating_sub(1)),
+            true,
+        ),
+        (
+            "fixture handle era",
+            HandleMutation::HandleEra(policy_entry.policy.min_handle_era - 1),
+            false,
+        ),
+        (
+            "fixture sub-nonce",
+            HandleMutation::SubNonce(policy_entry.policy.min_sub_nonce - 1),
+            false,
+        ),
+    ] {
+        let mut handle = base_handle.clone();
+        mutation.apply(&mut handle);
+        if zero_clock_skew {
+            handle.max_clock_skew_ms = Some(0);
+        }
+        let result = exercise_fixture_handle(&descriptor, &snapshot, &handle, &base_intent);
+        assert_denied(result, label);
+    }
 
     let empty_snapshot = AxtPolicySnapshot::default();
-    assert!(matches!(
-        exercise_fixture_handle(&descriptor, &empty_snapshot, &base_handle, &base_intent),
-        Err(VMError::PermissionDenied)
-    ));
+    let result = exercise_fixture_handle(&descriptor, &empty_snapshot, &base_handle, &base_intent);
+    assert_denied(result, "missing fixture policy");
 }
 
 #[test]
 fn core_host_caches_fail_closed_ds_proof_per_slot() {
     let dsid = DataSpaceId::new(25);
-    let descriptor = make_descriptor(dsid);
     let manifest_root = [0xAB; 32];
     let snapshot = make_policy_snapshot(dsid, manifest_root, LaneId::new(4), 1, 1, 10);
-    let mut host = CoreHost::new()
-        .with_axt_policy_snapshot(&snapshot)
-        .expect("canonical policy snapshot");
-    let mut vm = IVM::new(1_000_000);
+    let (mut host, mut vm, _) = begin_policy_axt(&snapshot, dsid);
 
-    let desc_ptr = store_tlv(
-        &mut vm,
-        PointerType::AxtDescriptor,
-        &norito::to_bytes(&descriptor).expect("encode descriptor"),
-    );
-    vm.set_register(10, desc_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm)
-        .expect("begin");
-
-    let ds_ptr = store_tlv(
-        &mut vm,
-        PointerType::DataSpaceId,
-        &norito::to_bytes(&dsid).expect("encode dsid"),
-    );
     let manifest = TouchManifest {
         read: vec!["orders/ready".into()],
         write: vec!["ledger/ready".into()],
     };
-    let manifest_ptr = store_tlv(
-        &mut vm,
-        PointerType::NoritoBytes,
-        &norito::to_bytes(&manifest).expect("encode manifest"),
-    );
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
+    set_touch_operands(&mut vm, dsid, Some(&manifest));
     host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm)
         .expect("touch recorded");
 
     let proof = proof_blob_for(dsid, manifest_root, vec![0xAA], 50);
-    let proof_ptr = store_tlv(
-        &mut vm,
-        PointerType::ProofBlob,
-        &norito::to_bytes(&proof).expect("encode proof blob"),
+    set_proof_operands(&mut vm, dsid, &proof);
+    assert_denied(
+        host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm),
+        "initial fail-closed proof verification",
     );
-
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, proof_ptr);
-    assert!(matches!(
-        host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm),
-        Err(VMError::PermissionDenied)
-    ));
     // Second verification in the same slot should hit the cached rejection.
-    assert!(matches!(
+    assert_denied(
         host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm),
-        Err(VMError::PermissionDenied)
-    ));
+        "cached fail-closed proof verification",
+    );
 
     let cache_status = host
         .axt_cached_proof_status(dsid)
@@ -1384,61 +1092,30 @@ fn core_host_caches_fail_closed_ds_proof_per_slot() {
 #[test]
 fn core_host_caches_rejected_proof_per_slot() {
     let dsid = DataSpaceId::new(26);
-    let descriptor = make_descriptor(dsid);
     let manifest_root = [0xCD; 32];
     let snapshot = make_policy_snapshot(dsid, manifest_root, LaneId::new(4), 1, 1, 8);
-    let mut host = CoreHost::new()
-        .with_axt_policy_snapshot(&snapshot)
-        .expect("canonical policy snapshot");
-    let mut vm = IVM::new(1_000_000);
+    let (mut host, mut vm, _) = begin_policy_axt(&snapshot, dsid);
 
-    let desc_ptr = store_tlv(
-        &mut vm,
-        PointerType::AxtDescriptor,
-        &norito::to_bytes(&descriptor).expect("encode descriptor"),
-    );
-    vm.set_register(10, desc_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm)
-        .expect("begin");
-
-    let ds_ptr = store_tlv(
-        &mut vm,
-        PointerType::DataSpaceId,
-        &norito::to_bytes(&dsid).expect("encode dsid"),
-    );
-    let manifest_ptr = store_tlv(
-        &mut vm,
-        PointerType::NoritoBytes,
-        &norito::to_bytes(&TouchManifest {
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        })
-        .expect("encode manifest"),
-    );
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
+    let manifest = TouchManifest {
+        read: vec!["orders".into()],
+        write: vec!["ledger".into()],
+    };
+    set_touch_operands(&mut vm, dsid, Some(&manifest));
     host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm)
         .expect("touch recorded");
 
     let wrong_root = [0xEF; 32];
     let proof = proof_blob_for(dsid, wrong_root, vec![0x11, 0x22], 20);
-    let proof_ptr = store_tlv(
-        &mut vm,
-        PointerType::ProofBlob,
-        &norito::to_bytes(&proof).expect("encode proof blob"),
+    set_proof_operands(&mut vm, dsid, &proof);
+    assert_denied(
+        host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm),
+        "wrong-root proof verification",
     );
-
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, proof_ptr);
-    assert!(matches!(
-        host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm),
-        Err(VMError::PermissionDenied)
-    ));
     // Cached rejection should short-circuit the retry.
-    assert!(matches!(
+    assert_denied(
         host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm),
-        Err(VMError::PermissionDenied)
-    ));
+        "cached wrong-root proof verification",
+    );
     assert!(host.axt_recorded_proof_payload(dsid).is_none());
     let cache_status = host
         .axt_cached_proof_status(dsid)
@@ -1501,14 +1178,7 @@ fn core_host_fails_closed_multi_dataspace_axt_flow_without_verifier() {
         .expect("canonical policy snapshot");
     let mut vm = IVM::new(1_000_000);
 
-    let desc_ptr = store_tlv(
-        &mut vm,
-        PointerType::AxtDescriptor,
-        &norito::to_bytes(&descriptor).expect("encode descriptor"),
-    );
-    vm.set_register(10, desc_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm)
-        .expect("begin");
+    begin_axt(&mut host, &mut vm, &descriptor);
 
     for (dsid, manifest) in [
         (
@@ -1526,40 +1196,18 @@ fn core_host_fails_closed_multi_dataspace_axt_flow_without_verifier() {
             },
         ),
     ] {
-        let ds_ptr = store_tlv(
-            &mut vm,
-            PointerType::DataSpaceId,
-            &norito::to_bytes(&dsid).expect("encode dsid"),
-        );
-        let manifest_ptr = store_tlv(
-            &mut vm,
-            PointerType::NoritoBytes,
-            &norito::to_bytes(&manifest).expect("encode manifest"),
-        );
-        vm.set_register(10, ds_ptr);
-        vm.set_register(11, manifest_ptr);
+        set_touch_operands(&mut vm, dsid, Some(&manifest));
         host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm)
             .expect("touch recorded");
     }
 
     for (dsid, root) in [(dsid_a, [0xA1; 32]), (dsid_b, [0xB2; 32])] {
         let proof = proof_blob_for(dsid, root, vec![0x33, 0x44], 40);
-        let ds_ptr = store_tlv(
-            &mut vm,
-            PointerType::DataSpaceId,
-            &norito::to_bytes(&dsid).expect("encode dsid"),
-        );
-        let proof_ptr = store_tlv(
-            &mut vm,
-            PointerType::ProofBlob,
-            &norito::to_bytes(&proof).expect("encode proof blob"),
-        );
-        vm.set_register(10, ds_ptr);
-        vm.set_register(11, proof_ptr);
-        assert!(matches!(
+        set_proof_operands(&mut vm, dsid, &proof);
+        assert_denied(
             host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm),
-            Err(VMError::PermissionDenied)
-        ));
+            "multi-dataspace proof without verifier",
+        );
         let cache_status = host
             .axt_cached_proof_status(dsid)
             .expect("preflight rejection cached");
@@ -1582,8 +1230,8 @@ fn core_host_rejects_zero_manifest_root_policy() {
     let intent = fixture_intent(dsid);
     let snapshot = make_policy_snapshot(dsid, [0; 32], LaneId::new(4), 0, 0, 1);
 
-    assert!(matches!(
+    assert_denied(
         exercise_fixture_handle(&descriptor, &snapshot, &handle, &intent),
-        Err(VMError::PermissionDenied)
-    ));
+        "zero manifest-root policy",
+    );
 }

@@ -1052,10 +1052,6 @@ required_production_liveness_tests=(
   kura::lane_geometry::tests::first_release_retirement_rejects_directory_substitution_at_pair_refresh
   kura::lane_geometry::tests::first_release_retirement_requires_bound_progress_sidecar_durability
   kura::lane_geometry::tests::geometry_gc_requires_bound_merge_receipt_durability_before_deletion
-  nexus::lane_relay::tests::actor_backpressure_retains_exact_relay_and_fifo_ticket
-  nexus::lane_relay::tests::blocked_relay_does_not_starve_a_responsive_relay
-  nexus::lane_relay::tests::terminal_actor_failures_return_exact_relay_ownership
-  nexus::lane_relay::tests::saturated_relay_owner_returns_sixty_fifth_without_actor_ticket
   sumeragi::v2_core::tests::prior_view_commit_votes_rebuild_the_exact_locked_round_quorum
   sumeragi::v2_core::tests::vote_statement_identity_excludes_only_the_authenticated_signer
   sumeragi::v2_core::tests::certificate_height_subject_identity_ignores_round_and_phase_only
@@ -1845,7 +1841,7 @@ required_production_liveness_tests=(
   parameters::user::duration_clamp_tests::sumeragi_authenticated_non_validator_sources_must_fit_network_geometry
   parameters::user::duration_clamp_tests::sumeragi_authenticated_non_validator_sources_use_effective_lane_profile_geometry
 )
-readonly expected_production_liveness_test_count=813
+readonly expected_production_liveness_test_count=809
 if (( ${#required_production_liveness_tests[@]} != expected_production_liveness_test_count )); then
   echo "expected exactly ${expected_production_liveness_test_count} production Sumeragi v2 liveness tests, found ${#required_production_liveness_tests[@]}" >&2
   exit 1
@@ -1867,7 +1863,7 @@ production_data_model_ignored_unit_list="$(
 # This source-bound corridor intentionally exercises `iroha_p2p`'s production
 # default feature set (`default = []`). Feature-gated QUIC first-packet geometry
 # tests remain useful transport regressions, but are not claimed by this
-# thirty-nine-module pre-network inventory.
+# thirty-eight-module pre-network inventory.
 production_p2p_unit_list="$(run_cargo test --locked --offline -p iroha_p2p --lib -- --list)"
 production_p2p_ignored_unit_list="$(
   run_cargo test --locked --offline -p iroha_p2p --lib -- --list --ignored
@@ -1945,7 +1941,7 @@ for required_test in "${required_production_liveness_tests[@]}"; do
 done
 
 # Keep the multilane closure-critical focused tests explicit even when they do
-# not belong to the canonical 813-test liveness inventory above. The later
+# not belong to the canonical 809-test liveness inventory above. The later
 # source-sealed workspace leg executes these non-ignored tests; this preflight
 # prevents a rename, deletion, or accidental `#[ignore]` from hiding behind
 # Cargo's successful zero-test filtering.
@@ -2736,7 +2732,6 @@ fi
 production_liveness_modules=(
   kura::tests
   kura::lane_geometry::tests
-  nexus::lane_relay::tests
   sumeragi::authoritative_runtime_gate_tests
   merge_sidecar::tests
   sumeragi::v2_core::tests
@@ -2777,7 +2772,6 @@ production_liveness_modules=(
 production_liveness_leg_ids=(
   production-kura-progress-durability
   production-kura-lane-geometry
-  production-lane-relay-exact-ownership
   production-authoritative-ingress
   production-merge-sidecar
   production-v2-core
@@ -3452,11 +3446,11 @@ publish_corridor_completion() {
     echo "source-bound localnet binary bundle changed before corridor completion" >&2
     return 1
   fi
-  # 39 production modules + 9 G-UNIT groups + 2 data-model contracts
+  # 38 production modules + 9 G-UNIT groups + 2 data-model contracts
   # + 5 Taira contracts + 1 cross-SDK Rust leg + 1 Native AMX fixture check
   # + 6 grouped SDK parity legs + 2 status SDK legs + 11 contract preflights
   # + 6 final workspace-verification legs.
-  readonly expected_corridor_leg_count=82
+  readonly expected_corridor_leg_count=81
   if ((corridor_leg_index != expected_corridor_leg_count)); then
     echo "release corridor recorded ${corridor_leg_index} legs, expected ${expected_corridor_leg_count}" >&2
     exit 1

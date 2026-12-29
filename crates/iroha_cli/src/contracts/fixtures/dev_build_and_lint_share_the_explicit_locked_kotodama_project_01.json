@@ -1,0 +1,11 @@
+{
+                "version": 1,
+                "root": "contracts/app.ko",
+                "imports": [{"alias": "Math", "package": "example/math@1.0.0"}],
+                "packages": [{
+                    "identity": "example/math@1.0.0",
+                    "modules": ["modules/math.ko"],
+                    "exports": ["value"],
+                    "imports": []
+                }]
+            }

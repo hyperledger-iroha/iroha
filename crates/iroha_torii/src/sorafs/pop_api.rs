@@ -1879,30 +1879,237 @@ fn request_context(
     Ok((runtime, credential))
 }
 
+enum Payload {
+    Enrollment,
+    Approval,
+    Revocation,
+}
+
+enum IdAction {
+    EnrollmentStatus,
+    Issue,
+    WalletDelivery,
+    WalletImport,
+    WalletAcknowledge,
+}
+
+enum EmptyAction {
+    RegistrySubmit,
+    RegistryReconcile,
+    RegistryProjection,
+}
+
+enum Command {
+    Payload(PopCanonicalPayloadRequestV1, Payload),
+    Id(PopRequestIdRequestV1, IdAction),
+    Empty(EmptyAction),
+    WalletSynchronize(PopCredentialCommitmentRequestV1),
+    WalletProve(PopMembershipRequestV1),
+    Verify(PopVerifyMembershipRequestV1),
+}
+
+async fn dispatch(app: SharedAppState, headers: HeaderMap, request: Command) -> Response {
+    let (runtime, credential) = match request_context(&app, &headers) {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    let credential = credential.as_bytes();
+    match request {
+        Command::Payload(request, action) => match action {
+            Payload::Enrollment => {
+                let enrollment = match decode_base64url(
+                    &request.canonical_payload_base64url,
+                    POP_ENCRYPTED_ENROLLMENT_MAX_BYTES_V1,
+                ) {
+                    Ok(enrollment) => enrollment,
+                    Err(error) => return error_response(error),
+                };
+                match runtime.submit_enrollment(credential, &enrollment).await {
+                    Ok(status) => {
+                        no_store((StatusCode::ACCEPTED, JsonBody(status_response(status))))
+                    }
+                    Err(error) => error_response(error),
+                }
+            }
+            Payload::Approval => {
+                let approval = match decode_canonical::<PopApprovalV1>(
+                    &request.canonical_payload_base64url,
+                    POP_CONTROL_PAYLOAD_MAX_BYTES_V1,
+                ) {
+                    Ok(value) => value,
+                    Err(error) => return error_response(error),
+                };
+                match runtime.record_approval(credential, approval).await {
+                    Ok(status) => no_store(JsonBody(status_response(status))),
+                    Err(error) => error_response(error),
+                }
+            }
+            Payload::Revocation => {
+                let revocations = match decode_canonical::<PopRevocationListV1>(
+                    &request.canonical_payload_base64url,
+                    POP_ENCRYPTED_ENROLLMENT_MAX_BYTES_V1,
+                ) {
+                    Ok(value) => value,
+                    Err(error) => return error_response(error),
+                };
+                match runtime.enqueue_revocation(credential, revocations).await {
+                    Ok(digest) => no_store((
+                        StatusCode::ACCEPTED,
+                        JsonBody(PopOperationResponseV1 {
+                            operation_digest_hex: hex::encode(digest),
+                        }),
+                    )),
+                    Err(error) => error_response(error),
+                }
+            }
+        },
+        Command::Id(request, action) => {
+            let request_id = match decode_hex_32(&request.request_id_hex, "request_id_hex") {
+                Ok(value) => value,
+                Err(error) => return error_response(error),
+            };
+            match action {
+                IdAction::EnrollmentStatus => {
+                    match runtime.enrollment_status(credential, request_id).await {
+                        Ok(status) => no_store(JsonBody(status_response(status))),
+                        Err(error) => error_response(error),
+                    }
+                }
+                IdAction::Issue => match runtime.issue(credential, request_id).await {
+                    Ok(digest) => no_store((
+                        StatusCode::ACCEPTED,
+                        JsonBody(PopOperationResponseV1 {
+                            operation_digest_hex: hex::encode(digest),
+                        }),
+                    )),
+                    Err(error) => error_response(error),
+                },
+                IdAction::WalletDelivery => {
+                    match runtime.wallet_delivery(credential, request_id).await {
+                        Ok(delivery) => no_store(JsonBody(PopEncryptedDeliveryResponseV1 {
+                            canonical_delivery_base64url: URL_SAFE_NO_PAD.encode(delivery),
+                        })),
+                        Err(error) => error_response(error),
+                    }
+                }
+                IdAction::WalletImport => {
+                    match runtime.import_wallet_delivery(credential, request_id).await {
+                        Ok(commitment) => no_store(JsonBody(PopCredentialCommitmentResponseV1 {
+                            credential_commitment_hex: hex::encode(commitment),
+                        })),
+                        Err(error) => error_response(error),
+                    }
+                }
+                IdAction::WalletAcknowledge => {
+                    match runtime
+                        .acknowledge_wallet_delivery(credential, request_id)
+                        .await
+                    {
+                        Ok(()) => no_store(JsonBody(PopOkResponseV1 { ok: true })),
+                        Err(error) => error_response(error),
+                    }
+                }
+            }
+        }
+        Command::Empty(action) => match action {
+            EmptyAction::RegistrySubmit => match runtime.submit_next(credential).await {
+                Ok(outcome) => no_store(JsonBody(outbox_response(outcome))),
+                Err(error) => error_response(error),
+            },
+            EmptyAction::RegistryReconcile => match runtime.reconcile_next(credential).await {
+                Ok(advanced) => no_store(JsonBody(PopBooleanOutcomeResponseV1 { advanced })),
+                Err(error) => error_response(error),
+            },
+            EmptyAction::RegistryProjection => {
+                match runtime.finalized_projection(credential).await {
+                    Ok(projection) => no_store(JsonBody(projection_response(projection))),
+                    Err(error) => error_response(error),
+                }
+            }
+        },
+        Command::WalletSynchronize(request) => {
+            let commitment = match decode_hex_32(
+                &request.credential_commitment_hex,
+                "credential_commitment_hex",
+            ) {
+                Ok(value) => value,
+                Err(error) => return error_response(error),
+            };
+            match runtime
+                .synchronize_wallet_witness(credential, commitment)
+                .await
+            {
+                Ok(()) => no_store(JsonBody(PopOkResponseV1 { ok: true })),
+                Err(error) => error_response(error),
+            }
+        }
+        Command::WalletProve(request) => {
+            let commitment = match decode_hex_32(
+                &request.credential_commitment_hex,
+                "credential_commitment_hex",
+            ) {
+                Ok(value) => value,
+                Err(error) => return error_response(error),
+            };
+            let challenge =
+                match decode_hex_32(&request.challenge_digest_hex, "challenge_digest_hex") {
+                    Ok(value) => value,
+                    Err(error) => return error_response(error),
+                };
+            if !valid_context(&request.verifier_context) {
+                return error_response(PopCredentialServiceError::InvalidInput {
+                    field: "verifier_context",
+                });
+            }
+            match runtime
+                .prove_membership(credential, commitment, challenge, &request.verifier_context)
+                .await
+            {
+                Ok(proof) => match canonical_base64url(&proof) {
+                    Ok(encoded) => no_store(JsonBody(PopMembershipProofResponseV1 {
+                        canonical_proof_base64url: encoded,
+                    })),
+                    Err(error) => error_response(error),
+                },
+                Err(error) => error_response(error),
+            }
+        }
+        Command::Verify(request) => {
+            let challenge =
+                match decode_hex_32(&request.challenge_digest_hex, "challenge_digest_hex") {
+                    Ok(value) => value,
+                    Err(error) => return error_response(error),
+                };
+            if !valid_context(&request.verifier_context) {
+                return error_response(PopCredentialServiceError::InvalidInput {
+                    field: "verifier_context",
+                });
+            }
+            let proof = match decode_canonical::<PopMembershipProofV1>(
+                &request.canonical_proof_base64url,
+                POP_MEMBERSHIP_PROOF_MAX_BYTES_V1,
+            ) {
+                Ok(value) => value,
+                Err(error) => return error_response(error),
+            };
+            match runtime
+                .verify_membership(credential, &proof, challenge, &request.verifier_context)
+                .await
+            {
+                Ok(()) => no_store(JsonBody(PopOkResponseV1 { ok: true })),
+                Err(error) => error_response(error),
+            }
+        }
+    }
+}
+
 /// Submit a canonical encrypted enrollment.
 pub(crate) async fn handle_post_pop_enrollment(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     NoritoJson(request): NoritoJson<PopCanonicalPayloadRequestV1>,
 ) -> Response {
-    let (runtime, credential) = match request_context(&app, &headers) {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
-    let enrollment = match decode_base64url(
-        &request.canonical_payload_base64url,
-        POP_ENCRYPTED_ENROLLMENT_MAX_BYTES_V1,
-    ) {
-        Ok(enrollment) => enrollment,
-        Err(error) => return error_response(error),
-    };
-    match runtime
-        .submit_enrollment(credential.as_bytes(), &enrollment)
-        .await
-    {
-        Ok(status) => no_store((StatusCode::ACCEPTED, JsonBody(status_response(status)))),
-        Err(error) => error_response(error),
-    }
+    dispatch(app, headers, Command::Payload(request, Payload::Enrollment)).await
 }
 
 /// Return payload-free enrollment status.
@@ -1911,21 +2118,12 @@ pub(crate) async fn handle_post_pop_enrollment_status(
     headers: HeaderMap,
     NoritoJson(request): NoritoJson<PopRequestIdRequestV1>,
 ) -> Response {
-    let (runtime, credential) = match request_context(&app, &headers) {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
-    let request_id = match decode_hex_32(&request.request_id_hex, "request_id_hex") {
-        Ok(value) => value,
-        Err(error) => return error_response(error),
-    };
-    match runtime
-        .enrollment_status(credential.as_bytes(), request_id)
-        .await
-    {
-        Ok(status) => no_store(JsonBody(status_response(status))),
-        Err(error) => error_response(error),
-    }
+    dispatch(
+        app,
+        headers,
+        Command::Id(request, IdAction::EnrollmentStatus),
+    )
+    .await
 }
 
 /// Record one signed governed approval.
@@ -1934,24 +2132,7 @@ pub(crate) async fn handle_post_pop_approval(
     headers: HeaderMap,
     NoritoJson(request): NoritoJson<PopCanonicalPayloadRequestV1>,
 ) -> Response {
-    let (runtime, credential) = match request_context(&app, &headers) {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
-    let approval = match decode_canonical::<PopApprovalV1>(
-        &request.canonical_payload_base64url,
-        POP_CONTROL_PAYLOAD_MAX_BYTES_V1,
-    ) {
-        Ok(value) => value,
-        Err(error) => return error_response(error),
-    };
-    match runtime
-        .record_approval(credential.as_bytes(), approval)
-        .await
-    {
-        Ok(status) => no_store(JsonBody(status_response(status))),
-        Err(error) => error_response(error),
-    }
+    dispatch(app, headers, Command::Payload(request, Payload::Approval)).await
 }
 
 /// Trigger server-resolved, HSM-backed issuance.
@@ -1960,23 +2141,7 @@ pub(crate) async fn handle_post_pop_issue(
     headers: HeaderMap,
     NoritoJson(request): NoritoJson<PopRequestIdRequestV1>,
 ) -> Response {
-    let (runtime, credential) = match request_context(&app, &headers) {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
-    let request_id = match decode_hex_32(&request.request_id_hex, "request_id_hex") {
-        Ok(value) => value,
-        Err(error) => return error_response(error),
-    };
-    match runtime.issue(credential.as_bytes(), request_id).await {
-        Ok(digest) => no_store((
-            StatusCode::ACCEPTED,
-            JsonBody(PopOperationResponseV1 {
-                operation_digest_hex: hex::encode(digest),
-            }),
-        )),
-        Err(error) => error_response(error),
-    }
+    dispatch(app, headers, Command::Id(request, IdAction::Issue)).await
 }
 
 /// Enqueue a strict signed revocation successor.
@@ -1985,29 +2150,7 @@ pub(crate) async fn handle_post_pop_revocation(
     headers: HeaderMap,
     NoritoJson(request): NoritoJson<PopCanonicalPayloadRequestV1>,
 ) -> Response {
-    let (runtime, credential) = match request_context(&app, &headers) {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
-    let revocations = match decode_canonical::<PopRevocationListV1>(
-        &request.canonical_payload_base64url,
-        POP_ENCRYPTED_ENROLLMENT_MAX_BYTES_V1,
-    ) {
-        Ok(value) => value,
-        Err(error) => return error_response(error),
-    };
-    match runtime
-        .enqueue_revocation(credential.as_bytes(), revocations)
-        .await
-    {
-        Ok(digest) => no_store((
-            StatusCode::ACCEPTED,
-            JsonBody(PopOperationResponseV1 {
-                operation_digest_hex: hex::encode(digest),
-            }),
-        )),
-        Err(error) => error_response(error),
-    }
+    dispatch(app, headers, Command::Payload(request, Payload::Revocation)).await
 }
 
 /// Run one authenticated registry submission step.
@@ -2016,14 +2159,7 @@ pub(crate) async fn handle_post_pop_registry_submit(
     headers: HeaderMap,
     NoritoJson(_request): NoritoJson<PopEmptyRequestV1>,
 ) -> Response {
-    let (runtime, credential) = match request_context(&app, &headers) {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
-    match runtime.submit_next(credential.as_bytes()).await {
-        Ok(outcome) => no_store(JsonBody(outbox_response(outcome))),
-        Err(error) => error_response(error),
-    }
+    dispatch(app, headers, Command::Empty(EmptyAction::RegistrySubmit)).await
 }
 
 /// Reconcile at most one finalized ledger projection.
@@ -2032,14 +2168,7 @@ pub(crate) async fn handle_post_pop_registry_reconcile(
     headers: HeaderMap,
     NoritoJson(_request): NoritoJson<PopEmptyRequestV1>,
 ) -> Response {
-    let (runtime, credential) = match request_context(&app, &headers) {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
-    match runtime.reconcile_next(credential.as_bytes()).await {
-        Ok(advanced) => no_store(JsonBody(PopBooleanOutcomeResponseV1 { advanced })),
-        Err(error) => error_response(error),
-    }
+    dispatch(app, headers, Command::Empty(EmptyAction::RegistryReconcile)).await
 }
 
 /// Read the authenticated finalized public root projection.
@@ -2048,14 +2177,12 @@ pub(crate) async fn handle_post_pop_registry_projection(
     headers: HeaderMap,
     NoritoJson(_request): NoritoJson<PopEmptyRequestV1>,
 ) -> Response {
-    let (runtime, credential) = match request_context(&app, &headers) {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
-    match runtime.finalized_projection(credential.as_bytes()).await {
-        Ok(projection) => no_store(JsonBody(projection_response(projection))),
-        Err(error) => error_response(error),
-    }
+    dispatch(
+        app,
+        headers,
+        Command::Empty(EmptyAction::RegistryProjection),
+    )
+    .await
 }
 
 /// Fetch canonical encrypted wallet delivery.
@@ -2064,23 +2191,7 @@ pub(crate) async fn handle_post_pop_wallet_delivery(
     headers: HeaderMap,
     NoritoJson(request): NoritoJson<PopRequestIdRequestV1>,
 ) -> Response {
-    let (runtime, credential) = match request_context(&app, &headers) {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
-    let request_id = match decode_hex_32(&request.request_id_hex, "request_id_hex") {
-        Ok(value) => value,
-        Err(error) => return error_response(error),
-    };
-    match runtime
-        .wallet_delivery(credential.as_bytes(), request_id)
-        .await
-    {
-        Ok(delivery) => no_store(JsonBody(PopEncryptedDeliveryResponseV1 {
-            canonical_delivery_base64url: URL_SAFE_NO_PAD.encode(delivery),
-        })),
-        Err(error) => error_response(error),
-    }
+    dispatch(app, headers, Command::Id(request, IdAction::WalletDelivery)).await
 }
 
 /// Import a finalized encrypted delivery into runtime wallet custody.
@@ -2089,23 +2200,7 @@ pub(crate) async fn handle_post_pop_wallet_import(
     headers: HeaderMap,
     NoritoJson(request): NoritoJson<PopRequestIdRequestV1>,
 ) -> Response {
-    let (runtime, credential) = match request_context(&app, &headers) {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
-    let request_id = match decode_hex_32(&request.request_id_hex, "request_id_hex") {
-        Ok(value) => value,
-        Err(error) => return error_response(error),
-    };
-    match runtime
-        .import_wallet_delivery(credential.as_bytes(), request_id)
-        .await
-    {
-        Ok(commitment) => no_store(JsonBody(PopCredentialCommitmentResponseV1 {
-            credential_commitment_hex: hex::encode(commitment),
-        })),
-        Err(error) => error_response(error),
-    }
+    dispatch(app, headers, Command::Id(request, IdAction::WalletImport)).await
 }
 
 /// Acknowledge encrypted delivery without deleting recoverable ciphertext.
@@ -2114,21 +2209,12 @@ pub(crate) async fn handle_post_pop_wallet_acknowledge(
     headers: HeaderMap,
     NoritoJson(request): NoritoJson<PopRequestIdRequestV1>,
 ) -> Response {
-    let (runtime, credential) = match request_context(&app, &headers) {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
-    let request_id = match decode_hex_32(&request.request_id_hex, "request_id_hex") {
-        Ok(value) => value,
-        Err(error) => return error_response(error),
-    };
-    match runtime
-        .acknowledge_wallet_delivery(credential.as_bytes(), request_id)
-        .await
-    {
-        Ok(()) => no_store(JsonBody(PopOkResponseV1 { ok: true })),
-        Err(error) => error_response(error),
-    }
+    dispatch(
+        app,
+        headers,
+        Command::Id(request, IdAction::WalletAcknowledge),
+    )
+    .await
 }
 
 /// Synchronize a runtime-only witness to the current finalized roots.
@@ -2137,24 +2223,7 @@ pub(crate) async fn handle_post_pop_wallet_synchronize(
     headers: HeaderMap,
     NoritoJson(request): NoritoJson<PopCredentialCommitmentRequestV1>,
 ) -> Response {
-    let (runtime, credential) = match request_context(&app, &headers) {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
-    let commitment = match decode_hex_32(
-        &request.credential_commitment_hex,
-        "credential_commitment_hex",
-    ) {
-        Ok(value) => value,
-        Err(error) => return error_response(error),
-    };
-    match runtime
-        .synchronize_wallet_witness(credential.as_bytes(), commitment)
-        .await
-    {
-        Ok(()) => no_store(JsonBody(PopOkResponseV1 { ok: true })),
-        Err(error) => error_response(error),
-    }
+    dispatch(app, headers, Command::WalletSynchronize(request)).await
 }
 
 /// Generate a public zero-knowledge membership proof from local wallet custody.
@@ -2163,43 +2232,7 @@ pub(crate) async fn handle_post_pop_wallet_prove(
     headers: HeaderMap,
     NoritoJson(request): NoritoJson<PopMembershipRequestV1>,
 ) -> Response {
-    let (runtime, credential) = match request_context(&app, &headers) {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
-    let commitment = match decode_hex_32(
-        &request.credential_commitment_hex,
-        "credential_commitment_hex",
-    ) {
-        Ok(value) => value,
-        Err(error) => return error_response(error),
-    };
-    let challenge = match decode_hex_32(&request.challenge_digest_hex, "challenge_digest_hex") {
-        Ok(value) => value,
-        Err(error) => return error_response(error),
-    };
-    if !valid_context(&request.verifier_context) {
-        return error_response(PopCredentialServiceError::InvalidInput {
-            field: "verifier_context",
-        });
-    }
-    match runtime
-        .prove_membership(
-            credential.as_bytes(),
-            commitment,
-            challenge,
-            &request.verifier_context,
-        )
-        .await
-    {
-        Ok(proof) => match canonical_base64url(&proof) {
-            Ok(encoded) => no_store(JsonBody(PopMembershipProofResponseV1 {
-                canonical_proof_base64url: encoded,
-            })),
-            Err(error) => error_response(error),
-        },
-        Err(error) => error_response(error),
-    }
+    dispatch(app, headers, Command::WalletProve(request)).await
 }
 
 /// Verify a membership proof and durably consume its nullifier.
@@ -2208,38 +2241,7 @@ pub(crate) async fn handle_post_pop_verify(
     headers: HeaderMap,
     NoritoJson(request): NoritoJson<PopVerifyMembershipRequestV1>,
 ) -> Response {
-    let (runtime, credential) = match request_context(&app, &headers) {
-        Ok(context) => context,
-        Err(response) => return response,
-    };
-    let challenge = match decode_hex_32(&request.challenge_digest_hex, "challenge_digest_hex") {
-        Ok(value) => value,
-        Err(error) => return error_response(error),
-    };
-    if !valid_context(&request.verifier_context) {
-        return error_response(PopCredentialServiceError::InvalidInput {
-            field: "verifier_context",
-        });
-    }
-    let proof = match decode_canonical::<PopMembershipProofV1>(
-        &request.canonical_proof_base64url,
-        POP_MEMBERSHIP_PROOF_MAX_BYTES_V1,
-    ) {
-        Ok(value) => value,
-        Err(error) => return error_response(error),
-    };
-    match runtime
-        .verify_membership(
-            credential.as_bytes(),
-            &proof,
-            challenge,
-            &request.verifier_context,
-        )
-        .await
-    {
-        Ok(()) => no_store(JsonBody(PopOkResponseV1 { ok: true })),
-        Err(error) => error_response(error),
-    }
+    dispatch(app, headers, Command::Verify(request)).await
 }
 
 fn valid_context(value: &str) -> bool {
@@ -2775,6 +2777,21 @@ mod tests {
         (config, registry, finalized_time_provider)
     }
 
+    fn primary_runtime_fixture() -> (
+        tempfile::TempDir,
+        PopCredentialRuntimeConfigV1,
+        Arc<TestRuntimeProviderRegistry>,
+        Arc<FixedFinalizedTimeProvider>,
+    ) {
+        let temporary = tempfile::tempdir().expect("temporary runtime root");
+        let (config, registry, finalized_time) = runtime_fixture(
+            temporary.path(),
+            "runtime:pop:providers:primary",
+            "runtime:pop:providers:primary",
+        );
+        (temporary, config, registry, finalized_time)
+    }
+
     fn as_runtime_registry(
         registry: &Arc<TestRuntimeProviderRegistry>,
     ) -> Arc<dyn PopCredentialRuntimeProviderRegistryV1> {
@@ -2798,12 +2815,7 @@ mod tests {
 
     #[test]
     fn runtime_registry_pins_public_bindings_and_blocks_preexisting_drift() {
-        let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let (config, registry, finalized_time) = runtime_fixture(
-            temporary.path(),
-            "runtime:pop:providers:primary",
-            "runtime:pop:providers:primary",
-        );
+        let (_temporary, config, registry, finalized_time) = primary_runtime_fixture();
         let runtime =
             PopCredentialToriiRuntimeV1::open(config.clone(), Some(as_runtime_registry(&registry)))
                 .expect("exact provider registry must qualify");
@@ -2867,12 +2879,7 @@ mod tests {
 
     #[test]
     fn runtime_registry_discards_a_provider_result_when_policy_drifts_during_call() {
-        let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let (config, registry, finalized_time) = runtime_fixture(
-            temporary.path(),
-            "runtime:pop:providers:primary",
-            "runtime:pop:providers:primary",
-        );
+        let (_temporary, config, registry, finalized_time) = primary_runtime_fixture();
         let runtime =
             PopCredentialToriiRuntimeV1::open(config, Some(as_runtime_registry(&registry)))
                 .expect("exact provider registry must qualify");
@@ -2894,12 +2901,7 @@ mod tests {
 
     #[test]
     fn qualified_hsm_and_kms_discard_results_when_policy_drifts_during_call() {
-        let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let (config, registry, _) = runtime_fixture(
-            temporary.path(),
-            "runtime:pop:providers:primary",
-            "runtime:pop:providers:primary",
-        );
+        let (_temporary, config, registry, _) = primary_runtime_fixture();
         let qualified_registry = QualifiedPopCredentialRuntimeProviderRegistryV1::try_new(
             &config,
             Some(as_runtime_registry(&registry)),
@@ -2920,12 +2922,7 @@ mod tests {
             Err(POP_RUNTIME_PROVIDER_REDACTED_FAILURE_V1.to_owned())
         );
 
-        let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let (config, registry, _) = runtime_fixture(
-            temporary.path(),
-            "runtime:pop:providers:primary",
-            "runtime:pop:providers:primary",
-        );
+        let (_temporary, config, registry, _) = primary_runtime_fixture();
         let qualified_registry = QualifiedPopCredentialRuntimeProviderRegistryV1::try_new(
             &config,
             Some(as_runtime_registry(&registry)),
@@ -2972,12 +2969,7 @@ mod tests {
 
     #[test]
     fn runtime_startup_rejects_missing_substituted_and_test_registries_before_state() {
-        let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let (config, _, _) = runtime_fixture(
-            temporary.path(),
-            "runtime:pop:providers:primary",
-            "runtime:pop:providers:primary",
-        );
+        let (_temporary, config, _, _) = primary_runtime_fixture();
         assert_startup_failure_before_state(
             config,
             None,
@@ -3013,12 +3005,7 @@ mod tests {
 
     #[test]
     fn runtime_startup_rejects_stale_mismatched_and_drifting_qualification() {
-        let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let (config, registry, _) = runtime_fixture(
-            temporary.path(),
-            "runtime:pop:providers:primary",
-            "runtime:pop:providers:primary",
-        );
+        let (_temporary, config, registry, _) = primary_runtime_fixture();
         registry.qualification_refused.store(true, Ordering::SeqCst);
         assert_startup_failure_before_state(
             config,
@@ -3026,12 +3013,7 @@ mod tests {
             PopCredentialServiceError::RuntimeProviderRegistryUnavailable,
         );
 
-        let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let (config, registry, _) = runtime_fixture(
-            temporary.path(),
-            "runtime:pop:providers:primary",
-            "runtime:pop:providers:primary",
-        );
+        let (_temporary, config, registry, _) = primary_runtime_fixture();
         assert!(
             registry
                 .secrets
@@ -3046,12 +3028,7 @@ mod tests {
             PopCredentialServiceError::RuntimeProviderRegistryUnavailable,
         );
 
-        let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let (config, registry, _) = runtime_fixture(
-            temporary.path(),
-            "runtime:pop:providers:primary",
-            "runtime:pop:providers:primary",
-        );
+        let (_temporary, config, registry, _) = primary_runtime_fixture();
         registry.revision.store(8, Ordering::SeqCst);
         assert_startup_failure_before_state(
             config,
@@ -3059,12 +3036,7 @@ mod tests {
             PopCredentialServiceError::RuntimeProviderRegistryMismatch,
         );
 
-        let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let (mut config, registry, _) = runtime_fixture(
-            temporary.path(),
-            "runtime:pop:providers:primary",
-            "runtime:pop:providers:primary",
-        );
+        let (_temporary, mut config, registry, _) = primary_runtime_fixture();
         config.runtime_provider_registry_policy_digest = [0x62; 32];
         assert_startup_failure_before_state(
             config,
@@ -3072,12 +3044,7 @@ mod tests {
             PopCredentialServiceError::RuntimeProviderRegistryMismatch,
         );
 
-        let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let (config, registry, _) = runtime_fixture(
-            temporary.path(),
-            "runtime:pop:providers:primary",
-            "runtime:pop:providers:primary",
-        );
+        let (_temporary, config, registry, _) = primary_runtime_fixture();
         registry.drift_on_resolve.store(true, Ordering::SeqCst);
         assert_startup_failure_before_state(
             config,
@@ -3088,12 +3055,7 @@ mod tests {
 
     #[test]
     fn runtime_startup_rejects_substituted_hsm_enrollment_and_wallet_identities_before_state() {
-        let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let (mut config, registry, _) = runtime_fixture(
-            temporary.path(),
-            "runtime:pop:providers:primary",
-            "runtime:pop:providers:primary",
-        );
+        let (_temporary, mut config, registry, _) = primary_runtime_fixture();
         config.service_policy.issuer_public_key = public_key_bytes(&ed25519(0x77));
         assert_startup_failure_before_state(
             config,
@@ -3101,12 +3063,7 @@ mod tests {
             PopCredentialServiceError::HsmPolicyMismatch,
         );
 
-        let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let (config, registry, _) = runtime_fixture(
-            temporary.path(),
-            "runtime:pop:providers:primary",
-            "runtime:pop:providers:primary",
-        );
+        let (_temporary, config, registry, _) = primary_runtime_fixture();
         let mut rng = OsRng;
         let substituted_enrollment_recipient =
             HybridKeyPair::generate(&mut rng).expect("substituted enrollment recipient key");
@@ -3123,12 +3080,7 @@ mod tests {
             PopCredentialServiceError::RuntimeProviderRegistryMismatch,
         );
 
-        let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let (mut config, registry, _) = runtime_fixture(
-            temporary.path(),
-            "runtime:pop:providers:primary",
-            "runtime:pop:providers:primary",
-        );
+        let (_temporary, mut config, registry, _) = primary_runtime_fixture();
         config.wallet_wrapping_key_id = "kms:pop:wallet:secondary".to_owned();
         assert_startup_failure_before_state(
             config,
@@ -3136,12 +3088,7 @@ mod tests {
             PopCredentialServiceError::RuntimeProviderRegistryMismatch,
         );
 
-        let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let (config, registry, _) = runtime_fixture(
-            temporary.path(),
-            "runtime:pop:providers:primary",
-            "runtime:pop:providers:primary",
-        );
+        let (_temporary, config, registry, _) = primary_runtime_fixture();
         let test_marked_wrapper: Arc<dyn PopWalletKeyWrapper> = Arc::new(TestWalletKeyWrapper {
             key_id: "kms:pop:wallet:test".to_owned(),
             wrapping_key: [0x72; 32],

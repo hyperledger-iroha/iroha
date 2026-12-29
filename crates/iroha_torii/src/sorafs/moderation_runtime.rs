@@ -667,6 +667,21 @@ fn validate_moderation_transaction_request(
         .map_err(|_| ModerationSubmissionFailureV1::PermanentRejection)
 }
 
+fn validate_exact_moderation_action(
+    request: &ModerationTransactionRequestV1,
+    executable: &Executable,
+) -> Result<(), ModerationSubmissionFailureV1> {
+    let expected = request.action.instruction();
+    match executable {
+        Executable::Instructions(instructions)
+            if instructions.len() == 1 && instructions.first() == Some(&expected) =>
+        {
+            Ok(())
+        }
+        _ => Err(ModerationSubmissionFailureV1::PermanentRejection),
+    }
+}
+
 fn validate_unsigned_moderation_payload(
     chain_id: &ChainId,
     request: &ModerationTransactionRequestV1,
@@ -689,15 +704,7 @@ fn validate_unsigned_moderation_payload(
     {
         return Err(ModerationSubmissionFailureV1::PermanentRejection);
     }
-    let expected = request.action.instruction();
-    match &payload.instructions {
-        Executable::Instructions(instructions)
-            if instructions.len() == 1 && instructions.first() == Some(&expected) =>
-        {
-            Ok(())
-        }
-        _ => Err(ModerationSubmissionFailureV1::PermanentRejection),
-    }
+    validate_exact_moderation_action(request, &payload.instructions)
 }
 
 fn validate_signed_moderation_transaction(
@@ -712,15 +719,7 @@ fn validate_signed_moderation_transaction(
     {
         return Err(ModerationSubmissionFailureV1::PermanentRejection);
     }
-    let expected = request.action.instruction();
-    match transaction.instructions() {
-        Executable::Instructions(instructions)
-            if instructions.len() == 1 && instructions.first() == Some(&expected) =>
-        {
-            Ok(())
-        }
-        _ => Err(ModerationSubmissionFailureV1::PermanentRejection),
-    }
+    validate_exact_moderation_action(request, transaction.instructions())
 }
 
 /// Canonical Torii fee quoter for the exact moderation payload.
@@ -1704,6 +1703,58 @@ mod tests {
     const TEST_NOTIFICATION_QUALIFICATION: ModerationRuntimeProviderQualificationV1 =
         ModerationRuntimeProviderQualificationV1::new(1, [0xA4; 32]);
 
+    type TestProviderQualification =
+        Result<ModerationRuntimeProviderQualificationV1, ModerationRuntimeProviderReadinessErrorV1>;
+
+    #[derive(Debug)]
+    struct TestProvider {
+        handle: String,
+        qualification: Mutex<TestProviderQualification>,
+        qualification_lock_context: &'static str,
+    }
+
+    impl TestProvider {
+        fn new(
+            handle: &str,
+            qualification: ModerationRuntimeProviderQualificationV1,
+            qualification_lock_context: &'static str,
+        ) -> Self {
+            Self {
+                handle: handle.to_owned(),
+                qualification: Mutex::new(Ok(qualification)),
+                qualification_lock_context,
+            }
+        }
+
+        fn qualification(&self) -> TestProviderQualification {
+            *self
+                .qualification
+                .lock()
+                .expect(self.qualification_lock_context)
+        }
+
+        fn set_qualification(&self, qualification: ModerationRuntimeProviderQualificationV1) {
+            *self
+                .qualification
+                .lock()
+                .expect(self.qualification_lock_context) = Ok(qualification);
+        }
+    }
+
+    fn apply_qualification_drift(
+        provider: &TestProvider,
+        qualification_after_call: &Mutex<Option<ModerationRuntimeProviderQualificationV1>>,
+        drift_lock_context: &str,
+    ) {
+        if let Some(qualification) = qualification_after_call
+            .lock()
+            .expect(drift_lock_context)
+            .take()
+        {
+            provider.set_qualification(qualification);
+        }
+    }
+
     #[test]
     fn torii_strict_ingress_public_binding_preflight_is_exact() {
         let exact = torii_moderation_strict_ingress_qualification_v1();
@@ -1968,6 +2019,16 @@ mod tests {
         adapter.submit_signed(request, &signed)
     }
 
+    fn assert_permanent_rejection(
+        adapter: &ModerationTransactionSubmitterAdapterV1,
+        request: &ModerationTransactionRequestV1,
+    ) {
+        assert_eq!(
+            sign_and_submit(adapter, request),
+            Err(ModerationSubmissionFailureV1::PermanentRejection)
+        );
+    }
+
     #[derive(Debug)]
     enum FixedSignerBehavior {
         Exact,
@@ -1980,48 +2041,35 @@ mod tests {
         key_pair: KeyPair,
         behavior: FixedSignerBehavior,
         calls: AtomicUsize,
-        handle: String,
-        qualification: Mutex<
-            Result<
-                ModerationRuntimeProviderQualificationV1,
-                ModerationRuntimeProviderReadinessErrorV1,
-            >,
-        >,
+        provider: TestProvider,
         qualification_after_sign: Mutex<Option<ModerationRuntimeProviderQualificationV1>>,
     }
 
     impl FixedSigner {
-        fn exact(key_pair: KeyPair) -> Self {
+        fn new(key_pair: KeyPair, behavior: FixedSignerBehavior) -> Self {
             Self {
                 key_pair,
-                behavior: FixedSignerBehavior::Exact,
+                behavior,
                 calls: AtomicUsize::new(0),
-                handle: TEST_SIGNER_HANDLE.to_owned(),
-                qualification: Mutex::new(Ok(TEST_SIGNER_QUALIFICATION)),
+                provider: TestProvider::new(
+                    TEST_SIGNER_HANDLE,
+                    TEST_SIGNER_QUALIFICATION,
+                    "signer qualification lock",
+                ),
                 qualification_after_sign: Mutex::new(None),
             }
+        }
+
+        fn exact(key_pair: KeyPair) -> Self {
+            Self::new(key_pair, FixedSignerBehavior::Exact)
         }
 
         fn substitute_chain(key_pair: KeyPair) -> Self {
-            Self {
-                key_pair,
-                behavior: FixedSignerBehavior::SubstituteChain,
-                calls: AtomicUsize::new(0),
-                handle: TEST_SIGNER_HANDLE.to_owned(),
-                qualification: Mutex::new(Ok(TEST_SIGNER_QUALIFICATION)),
-                qualification_after_sign: Mutex::new(None),
-            }
+            Self::new(key_pair, FixedSignerBehavior::SubstituteChain)
         }
 
         fn forged(key_pair: KeyPair, forgery_key: KeyPair) -> Self {
-            Self {
-                key_pair,
-                behavior: FixedSignerBehavior::Forged(forgery_key),
-                calls: AtomicUsize::new(0),
-                handle: TEST_SIGNER_HANDLE.to_owned(),
-                qualification: Mutex::new(Ok(TEST_SIGNER_QUALIFICATION)),
-                qualification_after_sign: Mutex::new(None),
-            }
+            Self::new(key_pair, FixedSignerBehavior::Forged(forgery_key))
         }
 
         fn calls(&self) -> usize {
@@ -2038,19 +2086,11 @@ mod tests {
 
     impl ModerationRuntimeProviderV1 for FixedSigner {
         fn handle(&self) -> &str {
-            &self.handle
+            &self.provider.handle
         }
 
-        fn qualification(
-            &self,
-        ) -> Result<
-            ModerationRuntimeProviderQualificationV1,
-            ModerationRuntimeProviderReadinessErrorV1,
-        > {
-            *self
-                .qualification
-                .lock()
-                .expect("signer qualification lock")
+        fn qualification(&self) -> TestProviderQualification {
+            self.provider.qualification()
         }
     }
 
@@ -2079,17 +2119,11 @@ mod tests {
                         )))
                 }
             };
-            if let Some(qualification) = self
-                .qualification_after_sign
-                .lock()
-                .expect("signer qualification drift lock")
-                .take()
-            {
-                *self
-                    .qualification
-                    .lock()
-                    .expect("signer qualification lock") = Ok(qualification);
-            }
+            apply_qualification_drift(
+                &self.provider,
+                &self.qualification_after_sign,
+                "signer qualification drift lock",
+            );
             result
         }
     }
@@ -2132,13 +2166,7 @@ mod tests {
     #[derive(Debug)]
     struct TestIngress {
         state: Mutex<TestIngressState>,
-        handle: String,
-        qualification: Mutex<
-            Result<
-                ModerationRuntimeProviderQualificationV1,
-                ModerationRuntimeProviderReadinessErrorV1,
-            >,
-        >,
+        provider: TestProvider,
         qualification_after_submit: Mutex<Option<ModerationRuntimeProviderQualificationV1>>,
         qualification_after_lookup: Mutex<Option<ModerationRuntimeProviderQualificationV1>>,
     }
@@ -2147,8 +2175,11 @@ mod tests {
         fn default() -> Self {
             Self {
                 state: Mutex::new(TestIngressState::default()),
-                handle: TEST_INGRESS_HANDLE.to_owned(),
-                qualification: Mutex::new(Ok(TEST_INGRESS_QUALIFICATION)),
+                provider: TestProvider::new(
+                    TEST_INGRESS_HANDLE,
+                    TEST_INGRESS_QUALIFICATION,
+                    "ingress qualification lock",
+                ),
                 qualification_after_submit: Mutex::new(None),
                 qualification_after_lookup: Mutex::new(None),
             }
@@ -2179,28 +2210,17 @@ mod tests {
         }
 
         fn set_qualification(&self, qualification: ModerationRuntimeProviderQualificationV1) {
-            *self
-                .qualification
-                .lock()
-                .expect("ingress qualification lock") = Ok(qualification);
+            self.provider.set_qualification(qualification);
         }
     }
 
     impl ModerationRuntimeProviderV1 for TestIngress {
         fn handle(&self) -> &str {
-            &self.handle
+            &self.provider.handle
         }
 
-        fn qualification(
-            &self,
-        ) -> Result<
-            ModerationRuntimeProviderQualificationV1,
-            ModerationRuntimeProviderReadinessErrorV1,
-        > {
-            *self
-                .qualification
-                .lock()
-                .expect("ingress qualification lock")
+        fn qualification(&self) -> TestProviderQualification {
+            self.provider.qualification()
         }
     }
 
@@ -2228,17 +2248,11 @@ mod tests {
                 observed_finalized_height: 7,
                 replay,
             });
-            if let Some(qualification) = self
-                .qualification_after_submit
-                .lock()
-                .expect("ingress submit drift lock")
-                .take()
-            {
-                *self
-                    .qualification
-                    .lock()
-                    .expect("ingress qualification lock") = Ok(qualification);
-            }
+            apply_qualification_drift(
+                &self.provider,
+                &self.qualification_after_submit,
+                "ingress submit drift lock",
+            );
             result
         }
 
@@ -2260,17 +2274,11 @@ mod tests {
                     },
                     |transaction_id| ModerationSubmissionLookupV1::Pending { transaction_id },
                 );
-            if let Some(qualification) = self
-                .qualification_after_lookup
-                .lock()
-                .expect("ingress lookup drift lock")
-                .take()
-            {
-                *self
-                    .qualification
-                    .lock()
-                    .expect("ingress qualification lock") = Ok(qualification);
-            }
+            apply_qualification_drift(
+                &self.provider,
+                &self.qualification_after_lookup,
+                "ingress lookup drift lock",
+            );
             lookup
         }
     }
@@ -2279,7 +2287,7 @@ mod tests {
     fn submitter_rejects_a_test_marked_signer_before_use() {
         let signer_key = key(31);
         let mut signer = FixedSigner::exact(signer_key);
-        signer.handle = "moderation-test-signer".to_owned();
+        signer.provider.handle = "moderation-test-signer".to_owned();
         let ingress = Arc::new(TestIngress::default());
 
         let error = ModerationTransactionSubmitterAdapterV1::try_new(
@@ -2350,10 +2358,7 @@ mod tests {
         let ingress = Arc::new(TestIngress::default());
         let adapter = adapter(signer, ingress.clone());
 
-        assert_eq!(
-            sign_and_submit(&adapter, &request),
-            Err(ModerationSubmissionFailureV1::PermanentRejection)
-        );
+        assert_permanent_rejection(&adapter, &request);
         assert_eq!(ingress.calls(), 0);
         assert_eq!(ingress.unique_admissions(), 0);
     }
@@ -2367,10 +2372,7 @@ mod tests {
         let adapter = adapter(signer.clone(), ingress.clone());
         request.action_digest[0] ^= 0x80;
 
-        assert_eq!(
-            sign_and_submit(&adapter, &request),
-            Err(ModerationSubmissionFailureV1::PermanentRejection)
-        );
+        assert_permanent_rejection(&adapter, &request);
         assert_eq!(signer.calls(), 0);
         assert_eq!(ingress.calls(), 0);
     }
@@ -2384,10 +2386,7 @@ mod tests {
         let ingress = Arc::new(TestIngress::default());
         let adapter = adapter(signer, ingress.clone());
 
-        assert_eq!(
-            sign_and_submit(&adapter, &request),
-            Err(ModerationSubmissionFailureV1::PermanentRejection)
-        );
+        assert_permanent_rejection(&adapter, &request);
         assert_eq!(ingress.calls(), 0);
     }
 
@@ -2399,10 +2398,7 @@ mod tests {
         let ingress = Arc::new(TestIngress::default());
         let adapter = adapter(signer, ingress.clone());
 
-        assert_eq!(
-            sign_and_submit(&adapter, &request),
-            Err(ModerationSubmissionFailureV1::PermanentRejection)
-        );
+        assert_permanent_rejection(&adapter, &request);
         assert_eq!(ingress.calls(), 0);
     }
 
@@ -2505,6 +2501,10 @@ mod tests {
         }
     }
 
+    fn finalized_cursor(height: u64, block_hash: [u8; 32]) -> ModerationFinalizedCursorV1 {
+        ModerationFinalizedCursorV1 { height, block_hash }
+    }
+
     fn finalized_event(
         sequence: u64,
         finalized_height: u64,
@@ -2589,10 +2589,7 @@ mod tests {
     #[test]
     fn finalized_reader_rejects_stale_and_forked_page_cursors() {
         let authority = account(&key(4));
-        let snapshot_cursor = ModerationFinalizedCursorV1 {
-            height: 8,
-            block_hash: [8; 32],
-        };
+        let snapshot_cursor = finalized_cursor(8, [8; 32]);
         let events = vec![finalized_event(
             1,
             snapshot_cursor.height,
@@ -2605,14 +2602,8 @@ mod tests {
             events.clone(),
         );
         for conflicting_cursor in [
-            ModerationFinalizedCursorV1 {
-                height: 7,
-                block_hash: [7; 32],
-            },
-            ModerationFinalizedCursorV1 {
-                height: snapshot_cursor.height,
-                block_hash: [9; 32],
-            },
+            finalized_cursor(7, [7; 32]),
+            finalized_cursor(snapshot_cursor.height, [9; 32]),
         ] {
             let queries = TestQueries::new(
                 snapshot.clone(),
@@ -2628,10 +2619,7 @@ mod tests {
     #[test]
     fn finalized_reader_fails_closed_after_partial_query_failure() {
         let authority = account(&key(5));
-        let cursor = ModerationFinalizedCursorV1 {
-            height: 9,
-            block_hash: [9; 32],
-        };
+        let cursor = finalized_cursor(9, [9; 32]);
         let snapshot = snapshot_with_events(
             cursor.height,
             cursor.block_hash,
@@ -2655,10 +2643,7 @@ mod tests {
     #[test]
     fn finalized_reader_rejects_events_omitted_from_an_empty_snapshot() {
         let authority = account(&key(15));
-        let cursor = ModerationFinalizedCursorV1 {
-            height: 12,
-            block_hash: [12; 32],
-        };
+        let cursor = finalized_cursor(12, [12; 32]);
         let omitted = finalized_event(1, cursor.height, cursor.block_hash, authority);
         let queries = TestQueries::new(
             snapshot_with_events(cursor.height, cursor.block_hash, Vec::new()),
@@ -2675,10 +2660,7 @@ mod tests {
     #[test]
     fn finalized_reader_pages_within_the_requested_bound() {
         let authority = account(&key(6));
-        let cursor = ModerationFinalizedCursorV1 {
-            height: 10,
-            block_hash: [10; 32],
-        };
+        let cursor = finalized_cursor(10, [10; 32]);
         let events = (1..=5)
             .map(|sequence| {
                 finalized_event(
@@ -2715,13 +2697,7 @@ mod tests {
     #[derive(Debug)]
     struct TestHandoffBoundary {
         state: Mutex<TestHandoffBoundaryState>,
-        handle: String,
-        qualification: Mutex<
-            Result<
-                ModerationRuntimeProviderQualificationV1,
-                ModerationRuntimeProviderReadinessErrorV1,
-            >,
-        >,
+        provider: TestProvider,
         qualification_after_delivery: Mutex<Option<ModerationRuntimeProviderQualificationV1>>,
     }
 
@@ -2729,8 +2705,11 @@ mod tests {
         fn default() -> Self {
             Self {
                 state: Mutex::new(TestHandoffBoundaryState::default()),
-                handle: TEST_HANDOFF_HANDLE.to_owned(),
-                qualification: Mutex::new(Ok(TEST_HANDOFF_QUALIFICATION)),
+                provider: TestProvider::new(
+                    TEST_HANDOFF_HANDLE,
+                    TEST_HANDOFF_QUALIFICATION,
+                    "handoff qualification lock",
+                ),
                 qualification_after_delivery: Mutex::new(None),
             }
         }
@@ -2759,19 +2738,11 @@ mod tests {
 
     impl ModerationRuntimeProviderV1 for TestHandoffBoundary {
         fn handle(&self) -> &str {
-            &self.handle
+            &self.provider.handle
         }
 
-        fn qualification(
-            &self,
-        ) -> Result<
-            ModerationRuntimeProviderQualificationV1,
-            ModerationRuntimeProviderReadinessErrorV1,
-        > {
-            *self
-                .qualification
-                .lock()
-                .expect("handoff qualification lock")
+        fn qualification(&self) -> TestProviderQualification {
+            self.provider.qualification()
         }
     }
 
@@ -2799,17 +2770,11 @@ mod tests {
                 }
             };
             drop(state);
-            if let Some(qualification) = self
-                .qualification_after_delivery
-                .lock()
-                .expect("handoff qualification drift lock")
-                .take()
-            {
-                *self
-                    .qualification
-                    .lock()
-                    .expect("handoff qualification lock") = Ok(qualification);
-            }
+            apply_qualification_drift(
+                &self.provider,
+                &self.qualification_after_delivery,
+                "handoff qualification drift lock",
+            );
             outcome
         }
     }
@@ -2828,16 +2793,22 @@ mod tests {
         }
     }
 
+    fn settlement_sink(
+        boundary: Arc<TestHandoffBoundary>,
+    ) -> ModerationTerminalHandoffSinkAdapterV1 {
+        ModerationTerminalHandoffSinkAdapterV1::try_settlement(
+            TEST_HANDOFF_HANDLE,
+            TEST_HANDOFF_QUALIFICATION,
+            boundary,
+        )
+        .expect("qualified settlement boundary")
+    }
+
     #[test]
     fn terminal_handoff_failure_retries_the_same_idempotency_identity() {
         let boundary = Arc::new(TestHandoffBoundary::default());
         boundary.fail_next(ModerationDurableHandoffFailureV1::NotDelivered);
-        let sink = ModerationTerminalHandoffSinkAdapterV1::try_settlement(
-            TEST_HANDOFF_HANDLE,
-            TEST_HANDOFF_QUALIFICATION,
-            boundary.clone(),
-        )
-        .expect("qualified settlement boundary");
+        let sink = settlement_sink(boundary.clone());
         let handoff = terminal_handoff(ModerationTerminalHandoffKindV1::Settlement);
 
         assert_eq!(
@@ -2853,12 +2824,7 @@ mod tests {
     #[test]
     fn terminal_handoff_policy_drift_after_delivery_is_ambiguous() {
         let boundary = Arc::new(TestHandoffBoundary::default());
-        let sink = ModerationTerminalHandoffSinkAdapterV1::try_settlement(
-            TEST_HANDOFF_HANDLE,
-            TEST_HANDOFF_QUALIFICATION,
-            boundary.clone(),
-        )
-        .expect("qualified settlement boundary");
+        let sink = settlement_sink(boundary.clone());
         let handoff = terminal_handoff(ModerationTerminalHandoffKindV1::Settlement);
         boundary.drift_after_delivery(ModerationRuntimeProviderQualificationV1::new(2, [0xB3; 32]));
 
@@ -2898,13 +2864,7 @@ mod tests {
     #[derive(Debug)]
     struct TestNotificationBoundary {
         state: Mutex<TestNotificationBoundaryState>,
-        handle: String,
-        qualification: Mutex<
-            Result<
-                ModerationRuntimeProviderQualificationV1,
-                ModerationRuntimeProviderReadinessErrorV1,
-            >,
-        >,
+        provider: TestProvider,
         qualification_after_delivery: Mutex<Option<ModerationRuntimeProviderQualificationV1>>,
     }
 
@@ -2912,8 +2872,11 @@ mod tests {
         fn default() -> Self {
             Self {
                 state: Mutex::new(TestNotificationBoundaryState::default()),
-                handle: TEST_NOTIFICATION_HANDLE.to_owned(),
-                qualification: Mutex::new(Ok(TEST_NOTIFICATION_QUALIFICATION)),
+                provider: TestProvider::new(
+                    TEST_NOTIFICATION_HANDLE,
+                    TEST_NOTIFICATION_QUALIFICATION,
+                    "notification qualification lock",
+                ),
                 qualification_after_delivery: Mutex::new(None),
             }
         }
@@ -2946,19 +2909,11 @@ mod tests {
 
     impl ModerationRuntimeProviderV1 for TestNotificationBoundary {
         fn handle(&self) -> &str {
-            &self.handle
+            &self.provider.handle
         }
 
-        fn qualification(
-            &self,
-        ) -> Result<
-            ModerationRuntimeProviderQualificationV1,
-            ModerationRuntimeProviderReadinessErrorV1,
-        > {
-            *self
-                .qualification
-                .lock()
-                .expect("notification qualification lock")
+        fn qualification(&self) -> TestProviderQualification {
+            self.provider.qualification()
         }
     }
 
@@ -3002,17 +2957,11 @@ mod tests {
                 }
             };
             drop(state);
-            if let Some(qualification) = self
-                .qualification_after_delivery
-                .lock()
-                .expect("notification qualification drift lock")
-                .take()
-            {
-                *self
-                    .qualification
-                    .lock()
-                    .expect("notification qualification lock") = Ok(qualification);
-            }
+            apply_qualification_drift(
+                &self.provider,
+                &self.qualification_after_delivery,
+                "notification qualification drift lock",
+            );
             receipt
         }
     }
@@ -3041,16 +2990,22 @@ mod tests {
         }
     }
 
+    fn notification_sink(
+        boundary: Arc<TestNotificationBoundary>,
+    ) -> ModerationPanelNotificationSinkAdapterV1 {
+        ModerationPanelNotificationSinkAdapterV1::try_new(
+            TEST_NOTIFICATION_HANDLE,
+            TEST_NOTIFICATION_QUALIFICATION,
+            boundary,
+        )
+        .expect("qualified notification boundary")
+    }
+
     #[test]
     fn panel_notification_failure_retries_the_same_idempotency_identity() {
         let boundary = Arc::new(TestNotificationBoundary::default());
         boundary.fail_next(ModerationPanelNotificationFailureV1::NotDelivered);
-        let sink = ModerationPanelNotificationSinkAdapterV1::try_new(
-            TEST_NOTIFICATION_HANDLE,
-            TEST_NOTIFICATION_QUALIFICATION,
-            boundary.clone(),
-        )
-        .expect("qualified notification boundary");
+        let sink = notification_sink(boundary.clone());
         let claim = panel_notification_claim();
 
         assert_eq!(
@@ -3066,12 +3021,7 @@ mod tests {
     #[test]
     fn panel_notification_policy_drift_after_delivery_is_ambiguous() {
         let boundary = Arc::new(TestNotificationBoundary::default());
-        let sink = ModerationPanelNotificationSinkAdapterV1::try_new(
-            TEST_NOTIFICATION_HANDLE,
-            TEST_NOTIFICATION_QUALIFICATION,
-            boundary.clone(),
-        )
-        .expect("qualified notification boundary");
+        let sink = notification_sink(boundary.clone());
         boundary.drift_after_delivery(ModerationRuntimeProviderQualificationV1::new(2, [0xB4; 32]));
 
         assert_eq!(
@@ -3085,12 +3035,7 @@ mod tests {
     #[test]
     fn panel_notification_adapter_rejects_malformed_claim_before_delivery() {
         let boundary = Arc::new(TestNotificationBoundary::default());
-        let sink = ModerationPanelNotificationSinkAdapterV1::try_new(
-            TEST_NOTIFICATION_HANDLE,
-            TEST_NOTIFICATION_QUALIFICATION,
-            boundary.clone(),
-        )
-        .expect("qualified notification boundary");
+        let sink = notification_sink(boundary.clone());
         let mut claim = panel_notification_claim();
         claim.notification.notification_id = [0; 32];
 

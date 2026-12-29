@@ -24,8 +24,7 @@ use iroha_data_model::{
 use iroha_torii::{OnlinePeersProvider, Torii};
 use tower::ServiceExt as _; // for Router::oneshot
 
-#[path = "fixtures.rs"]
-mod fixtures;
+use crate::fixtures;
 
 fn world_with_account(account_id: &AccountId) -> World {
     let domain_id = DomainId::try_new("wonderland", "universal").expect("domain id");

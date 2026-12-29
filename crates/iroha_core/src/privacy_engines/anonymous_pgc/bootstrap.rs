@@ -1197,6 +1197,37 @@ mod tests {
             .expect("bootstrap statement")
         }
 
+        fn statement_with_public_values(
+            &self,
+            initial_root: [u8; 32],
+            total_supply: u32,
+        ) -> Result<AnonymousPgcBootstrapStatementV1<'_>, AnonymousPgcError> {
+            AnonymousPgcBootstrapStatementV1::new(
+                TEST_NAMESPACE,
+                initial_root,
+                self.initial_epoch,
+                total_supply,
+                &self.public_keys,
+                &self.encrypted_balances,
+                binding(),
+            )
+        }
+
+        fn statement_with_binding(
+            &self,
+            transcript_binding: TranscriptBindingV1<'static>,
+        ) -> Result<AnonymousPgcBootstrapStatementV1<'_>, AnonymousPgcError> {
+            AnonymousPgcBootstrapStatementV1::new(
+                TEST_NAMESPACE,
+                self.initial_root,
+                self.initial_epoch,
+                self.total_supply,
+                &self.public_keys,
+                &self.encrypted_balances,
+                transcript_binding,
+            )
+        }
+
         fn witness(&self) -> AnonymousPgcBootstrapWitnessV1<'_> {
             AnonymousPgcBootstrapWitnessV1 {
                 balances: &self.balances,
@@ -1358,16 +1389,9 @@ mod tests {
             Err(AnonymousPgcError::InvalidBootstrapWitness)
         ));
 
-        let wrong_supply = AnonymousPgcBootstrapStatementV1::new(
-            TEST_NAMESPACE,
-            fixture.initial_root,
-            fixture.initial_epoch,
-            fixture.total_supply + 1,
-            &fixture.public_keys,
-            &fixture.encrypted_balances,
-            binding(),
-        )
-        .expect("wrong-supply public statement is structurally valid");
+        let wrong_supply = fixture
+            .statement_with_public_values(fixture.initial_root, fixture.total_supply + 1)
+            .expect("wrong-supply public statement is structurally valid");
         assert!(matches!(
             prove_bootstrap(&wrong_supply, &fixture.witness(), &mut rng),
             Err(AnonymousPgcError::InvalidBootstrapWitness)
@@ -1406,29 +1430,15 @@ mod tests {
 
         let mut changed_root = fixture.initial_root;
         changed_root[0] ^= 1;
-        let changed_root_statement = AnonymousPgcBootstrapStatementV1::new(
-            TEST_NAMESPACE,
-            changed_root,
-            fixture.initial_epoch,
-            fixture.total_supply,
-            &fixture.public_keys,
-            &fixture.encrypted_balances,
-            binding(),
-        )
-        .expect("changed root");
+        let changed_root_statement = fixture
+            .statement_with_public_values(changed_root, fixture.total_supply)
+            .expect("changed root");
         assert_ne!(changed_root_statement.bootstrap_table_digest(), baseline);
         assert!(verify_bootstrap(&changed_root_statement, &proof).is_err());
 
-        let changed_supply = AnonymousPgcBootstrapStatementV1::new(
-            TEST_NAMESPACE,
-            fixture.initial_root,
-            fixture.initial_epoch,
-            fixture.total_supply + 1,
-            &fixture.public_keys,
-            &fixture.encrypted_balances,
-            binding(),
-        )
-        .expect("changed supply public field");
+        let changed_supply = fixture
+            .statement_with_public_values(fixture.initial_root, fixture.total_supply + 1)
+            .expect("changed supply public field");
         assert_ne!(changed_supply.bootstrap_table_digest(), baseline);
         assert!(verify_bootstrap(&changed_supply, &proof).is_err());
 
@@ -1508,45 +1518,22 @@ mod tests {
         changed_bindings.push(changed);
 
         for changed_binding in changed_bindings {
-            let changed = AnonymousPgcBootstrapStatementV1::new(
-                TEST_NAMESPACE,
-                fixture.initial_root,
-                fixture.initial_epoch,
-                fixture.total_supply,
-                &fixture.public_keys,
-                &fixture.encrypted_balances,
-                changed_binding,
-            )
-            .expect("changed valid binding");
+            let changed = fixture
+                .statement_with_binding(changed_binding)
+                .expect("changed valid binding");
             assert!(verify_bootstrap(&changed, &proof).is_err());
         }
 
         let mut changed_parameter = base;
         changed_parameter.parameter_digest[0] ^= 1;
         assert!(matches!(
-            AnonymousPgcBootstrapStatementV1::new(
-                TEST_NAMESPACE,
-                fixture.initial_root,
-                fixture.initial_epoch,
-                fixture.total_supply,
-                &fixture.public_keys,
-                &fixture.encrypted_balances,
-                changed_parameter,
-            ),
+            fixture.statement_with_binding(changed_parameter),
             Err(AnonymousPgcError::ParameterDigestMismatch)
         ));
         let mut changed_generator = base;
         changed_generator.generator_digest[0] ^= 1;
         assert!(matches!(
-            AnonymousPgcBootstrapStatementV1::new(
-                TEST_NAMESPACE,
-                fixture.initial_root,
-                fixture.initial_epoch,
-                fixture.total_supply,
-                &fixture.public_keys,
-                &fixture.encrypted_balances,
-                changed_generator,
-            ),
+            fixture.statement_with_binding(changed_generator),
             Err(AnonymousPgcError::GeneratorDigestMismatch)
         ));
     }
@@ -1815,27 +1802,11 @@ mod tests {
             ));
         }
         assert!(matches!(
-            AnonymousPgcBootstrapStatementV1::new(
-                TEST_NAMESPACE,
-                [0; 32],
-                fixture.initial_epoch,
-                fixture.total_supply,
-                &fixture.public_keys,
-                &fixture.encrypted_balances,
-                binding(),
-            ),
+            fixture.statement_with_public_values([0; 32], fixture.total_supply),
             Err(AnonymousPgcError::ZeroBootstrapRoot)
         ));
         assert!(matches!(
-            AnonymousPgcBootstrapStatementV1::new(
-                TEST_NAMESPACE,
-                fixture.initial_root,
-                fixture.initial_epoch,
-                0,
-                &fixture.public_keys,
-                &fixture.encrypted_balances,
-                binding(),
-            ),
+            fixture.statement_with_public_values(fixture.initial_root, 0),
             Err(AnonymousPgcError::ZeroPgcTotalSupply)
         ));
     }

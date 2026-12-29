@@ -2,12 +2,12 @@
 
 use std::collections::HashMap;
 
+use crate::common;
 use ivm::{
     IVM,
     kotodama::compiler::Compiler as KotodamaCompiler,
     mock_wsv::{MockWorldStateView, PermissionToken, WsvHost},
 };
-mod common;
 
 fn load(vm: &mut IVM, program: &[u8], context: &str) {
     vm.load_program(program)

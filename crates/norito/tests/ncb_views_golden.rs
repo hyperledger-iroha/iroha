@@ -175,8 +175,8 @@ fn ncb_view_str_bool_invalid_utf8_detected() {
         body[off] = 0xFF;
     }
     let res = norito::columnar::view_ncb_u64_str_bool(&body);
-    assert!(res.is_err());
-    if let Err(e) = res {
-        assert!(matches!(e, Error::InvalidUtf8 | Error::LengthMismatch));
-    }
+    assert!(matches!(
+        res,
+        Err(Error::InvalidUtf8 | Error::LengthMismatch)
+    ));
 }

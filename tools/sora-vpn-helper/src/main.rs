@@ -392,30 +392,22 @@ fn run(cli: Cli) -> Result<(), ControllerError> {
                 "ready".to_owned()
             };
             persist_state(&state)?;
-            print_state(&state)?;
-            Ok(())
+            print_state(&state)
         }
-        Command::Status => {
-            let state = current_state();
-            print_state(&state)?;
-            Ok(())
-        }
+        Command::Status => print_state(&current_state()),
         Command::Connect { payload } => connect_command(payload.as_deref()),
         Command::Disconnect => disconnect_command("idle"),
-        Command::Repair => repair_command(),
-        Command::RunTunnel => {
+        Command::Repair => disconnect_command("repaired"),
+        worker @ (Command::RunTunnel | Command::RunPacketEngine) => {
             let payload = read_connect_payload_from_stdin()?;
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            runtime.block_on(run_tunnel_command(payload))
-        }
-        Command::RunPacketEngine => {
-            let payload = read_connect_payload_from_stdin()?;
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            runtime.block_on(run_packet_engine_command(payload))
+            match worker {
+                Command::RunTunnel => runtime.block_on(run_tunnel_command(payload)),
+                Command::RunPacketEngine => runtime.block_on(run_packet_engine_command(payload)),
+                _ => unreachable!(),
+            }
         }
     }
 }
@@ -483,24 +475,7 @@ fn disconnect_command(message: &str) -> Result<(), ControllerError> {
     state.pid = None;
     state.message = message.to_owned();
     persist_state(&state)?;
-    print_state(&state)?;
-    Ok(())
-}
-
-fn repair_command() -> Result<(), ControllerError> {
-    let mut state = current_state();
-    if let Some(pid) = state.pid {
-        terminate_pid(pid)?;
-        let _ = wait_for_pid_exit(pid, Duration::from_secs(2));
-    }
-    cleanup_persisted_network(&mut state)?;
-    state.active = false;
-    state.repair_required = false;
-    state.pid = None;
-    state.message = "repaired".to_owned();
-    persist_state(&state)?;
-    print_state(&state)?;
-    Ok(())
+    print_state(&state)
 }
 
 async fn run_tunnel_command(payload: ConnectPayload) -> Result<(), ControllerError> {
@@ -664,8 +639,7 @@ async fn run_tunnel_command(payload: ConnectPayload) -> Result<(), ControllerErr
         payload.session_id.as_str(),
         payload.relay_endpoint.as_str(),
         message,
-    )?;
-    Ok(())
+    )
 }
 
 async fn run_packet_engine_command(payload: ConnectPayload) -> Result<(), ControllerError> {
@@ -746,8 +720,7 @@ async fn run_packet_engine_command(payload: ConnectPayload) -> Result<(), Contro
         ControllerError::State(format!(
             "failed to persist packet engine disconnected state: {error}"
         ))
-    })?;
-    Ok(())
+    })
 }
 
 async fn connect_and_handshake(
@@ -2127,8 +2100,7 @@ fn update_terminal_state(
         state.network_service = None;
     }
     state.message = message;
-    persist_state(&state)?;
-    Ok(())
+    persist_state(&state)
 }
 
 fn current_state() -> State {
@@ -2560,6 +2532,10 @@ fn json_field<'a>(object: &'a JsonMap, keys: &[&str]) -> Option<&'a JsonValue> {
     keys.iter().find_map(|key| object.get(*key))
 }
 
+fn non_null_json_field<'a>(object: &'a JsonMap, keys: &[&str]) -> Option<&'a JsonValue> {
+    json_field(object, keys).filter(|value| !value.is_null())
+}
+
 fn require_json_string(
     object: &JsonMap,
     keys: &[&str],
@@ -2574,12 +2550,9 @@ fn optional_json_string(
     object: &JsonMap,
     keys: &[&str],
 ) -> Result<Option<String>, ControllerError> {
-    let Some(value) = json_field(object, keys) else {
+    let Some(value) = non_null_json_field(object, keys) else {
         return Ok(None);
     };
-    if value.is_null() {
-        return Ok(None);
-    }
     value
         .as_str()
         .map(|value| Some(value.to_owned()))
@@ -2599,12 +2572,9 @@ fn require_json_u64(object: &JsonMap, keys: &[&str], label: &str) -> Result<u64,
 }
 
 fn optional_json_u64(object: &JsonMap, keys: &[&str]) -> Result<Option<u64>, ControllerError> {
-    let Some(value) = json_field(object, keys) else {
+    let Some(value) = non_null_json_field(object, keys) else {
         return Ok(None);
     };
-    if value.is_null() {
-        return Ok(None);
-    }
     if let Some(value) = value.as_u64() {
         return Ok(Some(value));
     }
@@ -2626,12 +2596,9 @@ fn optional_json_string_array(
     object: &JsonMap,
     keys: &[&str],
 ) -> Result<Vec<String>, ControllerError> {
-    let Some(value) = json_field(object, keys) else {
+    let Some(value) = non_null_json_field(object, keys) else {
         return Ok(Vec::new());
     };
-    if value.is_null() {
-        return Ok(Vec::new());
-    }
     let Some(values) = value.as_array() else {
         return Err(ControllerError::InvalidPayload(format!(
             "{} must be an array of strings",
@@ -2880,10 +2847,45 @@ mod tests {
         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0,
     ];
+    const CAMEL_CASE_CONNECT_PAYLOAD: &str = r#"{"sessionId":"session-1","relayEndpoint":"/ip4/127.0.0.1/udp/7777/quic","exitClass":"standard","helperTicketHex":"aa","relayTlsSpkiSha256Hex":"abababababababababababababababababababababababababababababababab","paddingBudgetMs":15,"routePushes":[],"excludedRoutes":[],"dnsServers":[],"tunnelAddresses":["10.208.0.2/32"],"mtuBytes":1280}"#;
 
     fn quantity_nanos(value: u64) -> Quantity {
         Quantity::from_canonical_numeric(Numeric::new(value, 9))
             .expect("u64 nano-XOR test value fits Quantity")
+    }
+
+    fn test_helper_ticket(session_id: [u8; 16], active_fee_per_minute: u64) -> VpnHelperTicketV1 {
+        let metering_keys = KeyPair::try_from_seed(vec![0x66; 32], Algorithm::Ed25519)
+            .expect("derive metering fixture key");
+        VpnHelperTicketV1 {
+            session_id,
+            quote_id: [0x22; 32],
+            account_hash: [0x33; 32],
+            relay_id: [0x44; 32],
+            payment_tx_hash: [0x55; 32],
+            metering_public_key: metering_keys.public_key().clone(),
+            tariff: VpnTariffV1 {
+                lease_fee: quantity_nanos(1_000),
+                active_fee_per_minute: quantity_nanos(active_fee_per_minute),
+                ingress_fee_per_mib: quantity_nanos(7),
+                egress_fee_per_mib: quantity_nanos(11),
+            },
+            expires_at_ms: 99_000,
+        }
+    }
+
+    fn metered_connect_payload(
+        session_id: &str,
+        ticket: &VpnHelperTicketV1,
+        private_seed_byte: &str,
+    ) -> ConnectPayload {
+        let raw_payload = format!(
+            r#"{{"sessionId":"{session_id}","relayEndpoint":"/ip4/127.0.0.1/udp/7777/quic","exitClass":"standard","helperTicketHex":"{}","relayTlsSpkiSha256Hex":"{}","paddingBudgetMs":15,"tunnelAddresses":["10.208.0.2/32"],"mtuBytes":1280,"meteringPrivateKeySeedHex":"{}","usageVoucherIntervalMs":1}}"#,
+            ticket.to_hex(&[0xAA; 32]),
+            "ab".repeat(32),
+            private_seed_byte.repeat(32)
+        );
+        parse_connect_payload(Some(&raw_payload)).expect("payload")
     }
 
     #[test]
@@ -2930,10 +2932,7 @@ mod tests {
 
     #[test]
     fn connect_payload_deserializes_camel_case() {
-        let payload = parse_connect_payload(Some(
-            r#"{"sessionId":"session-1","relayEndpoint":"/ip4/127.0.0.1/udp/7777/quic","exitClass":"standard","helperTicketHex":"aa","relayTlsSpkiSha256Hex":"abababababababababababababababababababababababababababababababab","paddingBudgetMs":15,"routePushes":[],"excludedRoutes":[],"dnsServers":[],"tunnelAddresses":["10.208.0.2/32"],"mtuBytes":1280}"#,
-        ))
-        .expect("payload");
+        let payload = parse_connect_payload(Some(CAMEL_CASE_CONNECT_PAYLOAD)).expect("payload");
         assert_eq!("session-1", payload.session_id);
         assert_eq!("/ip4/127.0.0.1/udp/7777/quic", payload.relay_endpoint);
         assert_eq!(1280, payload.mtu_bytes);
@@ -3000,24 +2999,7 @@ mod tests {
 
     #[test]
     fn helper_ticket_metadata_decodes_without_secret() {
-        let metering_keys = KeyPair::try_from_seed(vec![0x66; 32], Algorithm::Ed25519)
-            .expect("derive metering fixture key");
-        let tariff = VpnTariffV1 {
-            lease_fee: quantity_nanos(1_000),
-            active_fee_per_minute: quantity_nanos(100),
-            ingress_fee_per_mib: quantity_nanos(7),
-            egress_fee_per_mib: quantity_nanos(11),
-        };
-        let ticket = VpnHelperTicketV1 {
-            session_id: [0x11; 16],
-            quote_id: [0x22; 32],
-            account_hash: [0x33; 32],
-            relay_id: [0x44; 32],
-            payment_tx_hash: [0x55; 32],
-            metering_public_key: metering_keys.public_key().clone(),
-            tariff,
-            expires_at_ms: 99_000,
-        };
+        let ticket = test_helper_ticket([0x11; 16], 100);
         let encoded = ticket.to_hex(&[0xAA; 32]);
         let decoded = decode_helper_ticket_metadata(&encoded).expect("ticket metadata");
 
@@ -3026,23 +3008,7 @@ mod tests {
 
     #[test]
     fn helper_ticket_metadata_rejects_inert_metering_public_key_material() {
-        let metering_keys = KeyPair::try_from_seed(vec![0x66; 32], Algorithm::Ed25519)
-            .expect("derive metering fixture key");
-        let ticket = VpnHelperTicketV1 {
-            session_id: [0x11; 16],
-            quote_id: [0x22; 32],
-            account_hash: [0x33; 32],
-            relay_id: [0x44; 32],
-            payment_tx_hash: [0x55; 32],
-            metering_public_key: metering_keys.public_key().clone(),
-            tariff: VpnTariffV1 {
-                lease_fee: quantity_nanos(1_000),
-                active_fee_per_minute: quantity_nanos(100),
-                ingress_fee_per_mib: quantity_nanos(7),
-                egress_fee_per_mib: quantity_nanos(11),
-            },
-            expires_at_ms: 99_000,
-        };
+        let ticket = test_helper_ticket([0x11; 16], 100);
 
         for (label, public_key) in [
             ("all-zero", [0u8; 32]),
@@ -3069,31 +3035,10 @@ mod tests {
     #[test]
     fn usage_voucher_signer_builds_signed_cumulative_voucher() {
         let session_id = "f69c894aa32726fe586fab520f88ae42d1fbb4ebf3083df057f4e40ca0a11111";
-        let metering_keys = KeyPair::try_from_seed(vec![0x66; 32], Algorithm::Ed25519)
-            .expect("derive metering fixture key");
-        let tariff = VpnTariffV1 {
-            lease_fee: quantity_nanos(1_000),
-            active_fee_per_minute: quantity_nanos(6_000),
-            ingress_fee_per_mib: quantity_nanos(3),
-            egress_fee_per_mib: quantity_nanos(5),
-        };
-        let ticket = VpnHelperTicketV1 {
-            session_id: relay_session_id_from_session_id(session_id),
-            quote_id: [0x22; 32],
-            account_hash: [0x33; 32],
-            relay_id: [0x44; 32],
-            payment_tx_hash: [0x55; 32],
-            metering_public_key: metering_keys.public_key().clone(),
-            tariff,
-            expires_at_ms: 99_000,
-        };
-        let raw_payload = format!(
-            r#"{{"sessionId":"{session_id}","relayEndpoint":"/ip4/127.0.0.1/udp/7777/quic","exitClass":"standard","helperTicketHex":"{}","relayTlsSpkiSha256Hex":"{}","paddingBudgetMs":15,"tunnelAddresses":["10.208.0.2/32"],"mtuBytes":1280,"meteringPrivateKeySeedHex":"{}","usageVoucherIntervalMs":1}}"#,
-            ticket.to_hex(&[0xAA; 32]),
-            "ab".repeat(32),
-            "66".repeat(32)
-        );
-        let payload = parse_connect_payload(Some(&raw_payload)).expect("payload");
+        let mut ticket = test_helper_ticket(relay_session_id_from_session_id(session_id), 6_000);
+        ticket.tariff.ingress_fee_per_mib = quantity_nanos(3);
+        ticket.tariff.egress_fee_per_mib = quantity_nanos(5);
+        let payload = metered_connect_payload(session_id, &ticket, "66");
         let mut signer = UsageVoucherSigner::from_payload(&payload)
             .expect("signer")
             .expect("enabled signer");
@@ -3123,30 +3068,8 @@ mod tests {
     #[test]
     fn usage_voucher_signer_rejects_wrong_metering_seed() {
         let session_id = "f69c894aa32726fe586fab520f88ae42d1fbb4ebf3083df057f4e40ca0a11111";
-        let metering_keys = KeyPair::try_from_seed(vec![0x66; 32], Algorithm::Ed25519)
-            .expect("derive metering fixture key");
-        let ticket = VpnHelperTicketV1 {
-            session_id: relay_session_id_from_session_id(session_id),
-            quote_id: [0x22; 32],
-            account_hash: [0x33; 32],
-            relay_id: [0x44; 32],
-            payment_tx_hash: [0x55; 32],
-            metering_public_key: metering_keys.public_key().clone(),
-            tariff: VpnTariffV1 {
-                lease_fee: quantity_nanos(1_000),
-                active_fee_per_minute: quantity_nanos(100),
-                ingress_fee_per_mib: quantity_nanos(7),
-                egress_fee_per_mib: quantity_nanos(11),
-            },
-            expires_at_ms: 99_000,
-        };
-        let raw_payload = format!(
-            r#"{{"sessionId":"{session_id}","relayEndpoint":"/ip4/127.0.0.1/udp/7777/quic","exitClass":"standard","helperTicketHex":"{}","relayTlsSpkiSha256Hex":"{}","paddingBudgetMs":15,"tunnelAddresses":["10.208.0.2/32"],"mtuBytes":1280,"meteringPrivateKeySeedHex":"{}","usageVoucherIntervalMs":1}}"#,
-            ticket.to_hex(&[0xAA; 32]),
-            "ab".repeat(32),
-            "77".repeat(32)
-        );
-        let payload = parse_connect_payload(Some(&raw_payload)).expect("payload");
+        let ticket = test_helper_ticket(relay_session_id_from_session_id(session_id), 100);
+        let payload = metered_connect_payload(session_id, &ticket, "77");
 
         let error = match UsageVoucherSigner::from_payload(&payload) {
             Ok(_) => panic!("wrong seed must fail"),
@@ -3251,7 +3174,7 @@ mod tests {
 
     #[test]
     fn cli_accepts_connect_payload_after_subcommand() {
-        let payload = r#"{"sessionId":"session-1","relayEndpoint":"/ip4/127.0.0.1/udp/7777/quic","exitClass":"standard","helperTicketHex":"aa","relayTlsSpkiSha256Hex":"abababababababababababababababababababababababababababababababab","paddingBudgetMs":15,"routePushes":[],"excludedRoutes":[],"dnsServers":[],"tunnelAddresses":["10.208.0.2/32"],"mtuBytes":1280}"#;
+        let payload = CAMEL_CASE_CONNECT_PAYLOAD;
         let cli = Cli::try_parse_from(["sora-vpn-controller", "connect", payload]).expect("parse");
         match cli.command {
             Command::Connect { payload: parsed } => {

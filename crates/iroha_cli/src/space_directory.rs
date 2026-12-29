@@ -1308,13 +1308,11 @@ struct AuditHookSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RunContext;
-    use eyre::Result;
+    use crate::{CliOutputFormat, RunContext, test_context::TestContext};
     use iroha::{
         config::Config,
         crypto::{Algorithm, Hash as CryptoHash, KeyPair},
         data_model::{
-            metadata::Metadata,
             nexus::{
                 Allowance, AllowanceWindow, AmxRole, CapabilityScope, DataSpaceId, ManifestEffect,
                 ManifestEntry, ManifestVersion, UniversalAccountId,
@@ -1322,8 +1320,6 @@ mod tests {
             prelude::*,
         },
     };
-    use iroha_i18n::{Bundle, Language, Localizer};
-    use norito::json::JsonSerialize;
     use std::path::Path;
     use tempfile::tempdir;
     use url::Url;
@@ -1351,7 +1347,7 @@ mod tests {
         let json_path = dir.path().join("manifest.json");
         write_manifest_json(&json_path, &manifest);
 
-        let mut ctx = TestContext::new();
+        let mut ctx = test_context();
         ManifestEncodeArgs {
             json: json_path.clone(),
             out: None,
@@ -1384,16 +1380,16 @@ mod tests {
         );
 
         assert_eq!(
-            ctx.lines.len(),
+            ctx.printed.len(),
             2,
             "encode command should print two status lines"
         );
         assert!(
-            ctx.lines[0].contains("Wrote Norito payload"),
+            ctx.printed[0].contains("Wrote Norito payload"),
             "missing payload log line"
         );
         assert!(
-            ctx.lines[1].contains("Manifest hash"),
+            ctx.printed[1].contains("Manifest hash"),
             "missing hash log line"
         );
     }
@@ -1455,7 +1451,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut ctx = TestContext::new();
+        let mut ctx = test_context();
         ManifestScaffoldArgs {
             uaid: sample_manifest().uaid.to_string(),
             dataspace: 11,
@@ -1514,7 +1510,7 @@ mod tests {
             "profile scaffold must subscribe to ManifestRevoked"
         );
         assert!(
-            ctx.lines
+            ctx.printed
                 .iter()
                 .any(|line| line.contains("manifest scaffold")),
             "scaffold command should log manifest path"
@@ -1542,7 +1538,7 @@ mod tests {
             .join("uaid")
             .join("wholesale.hash");
 
-        let mut ctx = TestContext::new();
+        let mut ctx = test_context();
         ManifestEncodeArgs {
             json: json_path,
             out: Some(out_path.clone()),
@@ -1636,86 +1632,40 @@ mod tests {
         );
     }
 
-    struct TestContext {
-        cfg: Config,
-        lines: Vec<String>,
-        i18n: Localizer,
-    }
-
-    impl TestContext {
-        fn new() -> Self {
-            let key_pair = checked_space_directory_key_fixture();
-            let account_id = AccountId::new(key_pair.public_key().clone());
-            let cfg = Config {
-                chain: ChainId::from("00000000-0000-0000-0000-000000000000"),
-                account: account_id,
-                account_chain_discriminant:
-                    iroha_config::parameters::defaults::common::chain_discriminant(),
-                key_pair,
-                basic_auth: None,
-                torii_api_url: Url::parse("http://127.0.0.1/").unwrap(),
-                torii_request_timeout: iroha::config::DEFAULT_TORII_REQUEST_TIMEOUT,
-                transaction_ttl: iroha::config::DEFAULT_TRANSACTION_TIME_TO_LIVE,
-                transaction_status_timeout: iroha::config::DEFAULT_TRANSACTION_STATUS_TIMEOUT,
-                transaction_add_nonce: iroha::config::DEFAULT_TRANSACTION_NONCE,
-                connect_queue_root: iroha::config::default_connect_queue_root(),
-                soracloud_http_witness_file: None,
-                sorafs_alias_cache: crate::config_utils::default_alias_cache_policy(),
-                sorafs_anonymity_policy: crate::config_utils::default_anonymity_policy(),
-                sorafs_rollout_phase: crate::config_utils::default_rollout_phase(),
-            };
-            Self {
-                cfg,
-                lines: Vec::new(),
-                i18n: Localizer::new(Bundle::Cli, Language::English),
-            }
-        }
+    fn test_context() -> TestContext {
+        let key_pair = checked_space_directory_key_fixture();
+        let account_id = AccountId::new(key_pair.public_key().clone());
+        let config = Config {
+            chain: ChainId::from("00000000-0000-0000-0000-000000000000"),
+            account: account_id,
+            account_chain_discriminant:
+                iroha_config::parameters::defaults::common::chain_discriminant(),
+            key_pair,
+            basic_auth: None,
+            torii_api_url: Url::parse("http://127.0.0.1/").unwrap(),
+            torii_request_timeout: iroha::config::DEFAULT_TORII_REQUEST_TIMEOUT,
+            transaction_ttl: iroha::config::DEFAULT_TRANSACTION_TIME_TO_LIVE,
+            transaction_status_timeout: iroha::config::DEFAULT_TRANSACTION_STATUS_TIMEOUT,
+            transaction_add_nonce: iroha::config::DEFAULT_TRANSACTION_NONCE,
+            connect_queue_root: iroha::config::default_connect_queue_root(),
+            soracloud_http_witness_file: None,
+            sorafs_alias_cache: crate::config_utils::default_alias_cache_policy(),
+            sorafs_anonymity_policy: crate::config_utils::default_anonymity_policy(),
+            sorafs_rollout_phase: crate::config_utils::default_rollout_phase(),
+        };
+        TestContext::with_config(CliOutputFormat::Json, config)
     }
 
     #[test]
     fn test_context_uses_checked_ed25519_key_generation() {
-        let context = TestContext::new();
+        let context = test_context();
         let actual = context
-            .cfg
+            .config()
             .key_pair
             .public_key()
             .try_algorithm()
             .expect("space directory fixture key advertises a valid algorithm");
 
         assert_eq!(actual, Algorithm::Ed25519);
-    }
-
-    impl RunContext for TestContext {
-        fn config(&self) -> &Config {
-            &self.cfg
-        }
-
-        fn transaction_metadata(&self) -> Option<&Metadata> {
-            None
-        }
-
-        fn input_instructions(&self) -> bool {
-            false
-        }
-
-        fn output_instructions(&self) -> bool {
-            false
-        }
-
-        fn i18n(&self) -> &Localizer {
-            &self.i18n
-        }
-
-        fn print_data<T>(&mut self, _data: &T) -> Result<()>
-        where
-            T: JsonSerialize + ?Sized,
-        {
-            Ok(())
-        }
-
-        fn println(&mut self, data: impl std::fmt::Display) -> Result<()> {
-            self.lines.push(data.to_string());
-            Ok(())
-        }
     }
 }

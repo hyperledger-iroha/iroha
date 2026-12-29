@@ -3577,6 +3577,13 @@ mod tests {
         KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).expect("keypair")
     }
 
+    fn test_hsm(key_id: &str) -> TestHsm {
+        TestHsm {
+            key_id: key_id.to_owned(),
+            keypair: ed25519(1),
+        }
+    }
+
     #[test]
     fn enrollment_recipient_public_key_digest_binds_both_hybrid_components() {
         let mut first_rng = ChaCha20Rng::from_seed([0x31; 32]);
@@ -3676,35 +3683,49 @@ mod tests {
         Err(PopCredentialServiceError::Encryption)
     }
 
+    fn assert_siblings_zero(siblings: &[[u8; 32]]) {
+        assert!(siblings.iter().flatten().all(|byte| *byte == 0));
+    }
+
+    fn assert_directions_clear(directions: &[bool]) {
+        assert!(directions.iter().all(|direction| !direction));
+    }
+
+    fn assert_excludes(bytes: &[u8], needle: &[u8]) {
+        assert!(!bytes.windows(needle.len()).any(|window| window == needle));
+    }
+
+    fn assert_runtime_handle(handle: &str, valid: bool) {
+        let expected = if valid {
+            Ok(())
+        } else {
+            Err(PopCredentialServiceError::InvalidInput {
+                field: "runtime_handle",
+            })
+        };
+        assert_eq!(
+            bounded_production_runtime_handle("runtime_handle", handle),
+            expected
+        );
+    }
+
     #[test]
     fn production_runtime_handles_use_canonical_grammar() {
-        for handle in [
-            "hsm://sorafs/pop/issuer-primary",
-            "kms://sorafs/pop/wallet-primary",
+        for (handle, valid) in [
+            ("hsm://sorafs/pop/issuer-primary", true),
+            ("kms://sorafs/pop/wallet-primary", true),
+            ("hsm://sorafs/pop/issuer-test", false),
+            ("kms://pop/mock/wallet", false),
+            ("kms://pop/placeholder/enrollment", false),
+            ("kms://pop/private key", false),
+            ("kms://pop/ключ", false),
+            ("hsm://sorafs/pop/operator@issuer", false),
+            ("hsm://sorafs/pop/issuer?token", false),
+            ("hsm://sorafs/pop/issuer#fragment", false),
+            ("hsm://sorafs/pop/%69ssuer", false),
+            ("hsm://sorafs/pop/issuer\\primary", false),
         ] {
-            assert_eq!(
-                bounded_production_runtime_handle("runtime_handle", handle),
-                Ok(())
-            );
-        }
-        for handle in [
-            "hsm://sorafs/pop/issuer-test",
-            "kms://pop/mock/wallet",
-            "kms://pop/placeholder/enrollment",
-            "kms://pop/private key",
-            "kms://pop/ключ",
-            "hsm://sorafs/pop/operator@issuer",
-            "hsm://sorafs/pop/issuer?token",
-            "hsm://sorafs/pop/issuer#fragment",
-            "hsm://sorafs/pop/%69ssuer",
-            "hsm://sorafs/pop/issuer\\primary",
-        ] {
-            assert!(matches!(
-                bounded_production_runtime_handle("runtime_handle", handle),
-                Err(PopCredentialServiceError::InvalidInput {
-                    field: "runtime_handle"
-                })
-            ));
+            assert_runtime_handle(handle, valid);
         }
     }
 
@@ -3734,32 +3755,9 @@ mod tests {
         guard.zeroize();
 
         assert_eq!(guard.witness.holder_secret, [0; 32]);
-        assert!(
-            guard
-                .witness
-                .credential_path
-                .siblings
-                .iter()
-                .flatten()
-                .all(|byte| *byte == 0)
-        );
-        assert!(
-            guard
-                .witness
-                .credential_path
-                .directions
-                .iter()
-                .all(|direction| !direction)
-        );
-        assert!(
-            guard
-                .witness
-                .revocation_path
-                .siblings
-                .iter()
-                .flatten()
-                .all(|byte| *byte == 0)
-        );
+        assert_siblings_zero(&guard.witness.credential_path.siblings);
+        assert_directions_clear(&guard.witness.credential_path.directions);
+        assert_siblings_zero(&guard.witness.revocation_path.siblings);
     }
 
     fn approval(
@@ -3767,14 +3765,13 @@ mod tests {
         keypair: &KeyPair,
         envelope: &PopEncryptedEnrollmentV1,
         policy: &PopCredentialServicePolicyV1,
-        decision: PopApprovalDecisionV1,
     ) -> PopApprovalV1 {
         let mut approval = PopApprovalV1 {
             version: POP_APPROVAL_VERSION_V1,
             request_id: envelope.request_id,
             enrollment_envelope_digest: envelope.digest().expect("digest"),
             issuer_policy_digest: policy.issuer_policy_digest,
-            decision,
+            decision: PopApprovalDecisionV1::Approve,
             decided_at_epoch: 20,
             signer_id: signer_id.to_owned(),
             signature: Vec::new(),
@@ -3793,15 +3790,11 @@ mod tests {
         TempDir,
         PopCredentialService,
         PopCredentialServicePolicyV1,
-        HybridKeyPair,
         Vec<KeyPair>,
         PopEncryptedEnrollmentV1,
     ) {
         let temp = TempDir::new().expect("temp");
-        let hsm = Arc::new(TestHsm {
-            key_id: "hsm://sorafs/pop/issuer-primary".to_owned(),
-            keypair: ed25519(1),
-        });
+        let hsm = Arc::new(test_hsm("hsm://sorafs/pop/issuer-primary"));
         let approvers = vec![ed25519(2), ed25519(3), ed25519(4)];
         let policy = policy(&hsm, &approvers);
         let mut rng = ChaCha20Rng::from_seed([0x21; 32]);
@@ -3821,38 +3814,26 @@ mod tests {
             hsm,
         )
         .expect("service");
-        (temp, service, policy, wallet, approvers, enrollment)
+        (temp, service, policy, approvers, enrollment)
     }
 
     #[test]
     fn enrollment_is_encrypted_and_debug_is_payload_free() {
-        let (_temp, mut service, _policy, _wallet, _approvers, enrollment) = service_fixture();
+        let (_temp, mut service, _policy, _approvers, enrollment) = service_fixture();
         let bytes = encode_canonical(&enrollment).expect("encode");
         let rendered = format!("{enrollment:?}");
         assert!(!rendered.contains("private-applicant"));
-        assert!(
-            !bytes
-                .windows(b"private-applicant".len())
-                .any(|window| window == b"private-applicant")
-        );
+        assert_excludes(&bytes, b"private-applicant");
         let status = service.submit_enrollment(&bytes, 20).expect("submit");
         assert_eq!(status.state, PopEnrollmentStateV1::AwaitingApproval);
         let checkpoint = fs::read(service.checkpoint_path).expect("checkpoint");
-        assert!(
-            !checkpoint
-                .windows(b"biometric".len())
-                .any(|window| window == b"biometric")
-        );
-        assert!(
-            !checkpoint
-                .windows(b"private-applicant".len())
-                .any(|window| window == b"private-applicant")
-        );
+        assert_excludes(&checkpoint, b"biometric");
+        assert_excludes(&checkpoint, b"private-applicant");
     }
 
     #[test]
     fn enrollment_replay_is_idempotent_only_for_identical_ciphertext() {
-        let (_temp, mut service, _policy, _wallet, _approvers, mut enrollment) = service_fixture();
+        let (_temp, mut service, _policy, _approvers, mut enrollment) = service_fixture();
         let bytes = encode_canonical(&enrollment).expect("encode");
         service.submit_enrollment(&bytes, 20).expect("first");
         service.submit_enrollment(&bytes, 21).expect("idempotent");
@@ -3899,7 +3880,7 @@ mod tests {
 
     #[test]
     fn crash_before_and_after_rename_preserve_transaction_boundaries() {
-        let (_temp, mut service, policy, _wallet, approvers, enrollment) = service_fixture();
+        let (_temp, mut service, policy, approvers, enrollment) = service_fixture();
         let canonical = encode_canonical(&enrollment).unwrap();
         let original_checkpoint = fs::read(&service.checkpoint_path).unwrap();
 
@@ -3928,13 +3909,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(restored.enrollments.len(), 1);
-        let approval = approval(
-            "approver-0",
-            &approvers[0],
-            &enrollment,
-            &policy,
-            PopApprovalDecisionV1::Approve,
-        );
+        let approval = approval("approver-0", &approvers[0], &enrollment, &policy);
         assert_eq!(
             service.record_approval(approval, 21),
             Err(PopCredentialServiceError::CheckpointDurabilityUncertain)
@@ -3943,42 +3918,24 @@ mod tests {
 
     #[test]
     fn dual_control_rejects_duplicates_wrong_policy_and_revoked_signer() {
-        let (_temp, mut service, policy, _wallet, approvers, enrollment) = service_fixture();
+        let (_temp, mut service, policy, approvers, enrollment) = service_fixture();
         service
             .submit_enrollment(&encode_canonical(&enrollment).unwrap(), 20)
             .unwrap();
-        let first = approval(
-            "approver-0",
-            &approvers[0],
-            &enrollment,
-            &policy,
-            PopApprovalDecisionV1::Approve,
-        );
+        let first = approval("approver-0", &approvers[0], &enrollment, &policy);
         service.record_approval(first.clone(), 20).unwrap();
         assert_eq!(
             service.record_approval(first, 20),
             Err(PopCredentialServiceError::DuplicateApproval)
         );
-        let mut wrong_policy = approval(
-            "approver-1",
-            &approvers[1],
-            &enrollment,
-            &policy,
-            PopApprovalDecisionV1::Approve,
-        );
+        let mut wrong_policy = approval("approver-1", &approvers[1], &enrollment, &policy);
         wrong_policy.issuer_policy_digest = [9; 32];
         assert_eq!(
             service.record_approval(wrong_policy, 20),
             Err(PopCredentialServiceError::ApprovalBinding)
         );
         service.policy.approval_signers[1].revoked_at_epoch = Some(20);
-        let revoked = approval(
-            "approver-1",
-            &approvers[1],
-            &enrollment,
-            &policy,
-            PopApprovalDecisionV1::Approve,
-        );
+        let revoked = approval("approver-1", &approvers[1], &enrollment, &policy);
         assert_eq!(
             service.record_approval(revoked, 20),
             Err(PopCredentialServiceError::SignerRevoked)
@@ -3987,10 +3944,7 @@ mod tests {
 
     #[test]
     fn approval_policy_rejects_duplicate_keys_under_distinct_ids() {
-        let hsm = TestHsm {
-            key_id: "hsm://sorafs/pop/issuer-primary".to_owned(),
-            keypair: ed25519(1),
-        };
+        let hsm = test_hsm("hsm://sorafs/pop/issuer-primary");
         let approvers = vec![ed25519(2), ed25519(3)];
         let mut policy = policy(&hsm, &approvers);
         policy.approval_signers[1].public_key = policy.approval_signers[0].public_key;
@@ -4017,11 +3971,8 @@ mod tests {
 
     #[test]
     fn retry_exhaustion_is_durable_and_payload_free() {
-        let (_temp, mut service, policy, _wallet, _approvers, _enrollment) = service_fixture();
-        let hsm = TestHsm {
-            key_id: policy.issuer_hsm_key_id.clone(),
-            keypair: ed25519(1),
-        };
+        let (_temp, mut service, policy, _approvers, _enrollment) = service_fixture();
+        let hsm = test_hsm(&policy.issuer_hsm_key_id);
         let revocations =
             sign_revocation_with_hsm(unsigned_revocations(hsm.public_key(), scalar(101), 1), &hsm)
                 .expect("signed revocations");
@@ -4061,16 +4012,12 @@ mod tests {
         assert!(service.state.outbox.is_empty());
         assert_eq!(service.state.dead_letters.len(), 1);
         let checkpoint = fs::read(&service.checkpoint_path).unwrap();
-        assert!(
-            !checkpoint
-                .windows(b"private upstream details".len())
-                .any(|window| window == b"private upstream details")
-        );
+        assert_excludes(&checkpoint, b"private upstream details");
     }
 
     #[test]
     fn nullifier_replay_cache_is_atomic_and_survives_restart() {
-        let (temp, mut service, policy, _wallet, _approvers, _enrollment) = service_fixture();
+        let (temp, mut service, policy, _approvers, _enrollment) = service_fixture();
         let enrollment_secret = service.enrollment_secret.clone();
         let hsm = Arc::clone(&service.hsm);
         let nullifier = scalar(77);
@@ -4094,7 +4041,7 @@ mod tests {
 
     #[test]
     fn semantically_poisoned_checkpoint_policy_binding_fails_closed() {
-        let (temp, mut service, policy, _wallet, _approvers, enrollment) = service_fixture();
+        let (temp, mut service, policy, _approvers, enrollment) = service_fixture();
         service
             .submit_enrollment(&encode_canonical(&enrollment).unwrap(), 20)
             .unwrap();
@@ -4125,16 +4072,13 @@ mod tests {
 
     #[test]
     fn poisoned_checkpoint_and_symlink_target_fail_closed() {
-        let (temp, service, policy, _wallet, _approvers, _enrollment) = service_fixture();
+        let (temp, service, policy, _approvers, _enrollment) = service_fixture();
         let checkpoint = service.checkpoint_path.clone();
         drop(service);
         fs::write(&checkpoint, b"not norito").expect("poison");
         let mut rng = ChaCha20Rng::from_seed([0x22; 32]);
         let issuer_encryption = HybridKeyPair::generate(&mut rng).expect("key");
-        let hsm = Arc::new(TestHsm {
-            key_id: policy.issuer_hsm_key_id.clone(),
-            keypair: ed25519(1),
-        });
+        let hsm = Arc::new(test_hsm(&policy.issuer_hsm_key_id));
         assert_eq!(
             PopCredentialService::open(
                 canonical_temp_root(&temp),
@@ -4257,10 +4201,7 @@ mod tests {
 
     #[test]
     fn finalized_sync_rejects_cursor_root_rollback_and_wrong_policy() {
-        let hsm = TestHsm {
-            key_id: "hsm://sorafs/pop/issuer-primary".to_owned(),
-            keypair: ed25519(1),
-        };
+        let hsm = test_hsm("hsm://sorafs/pop/issuer-primary");
         let policy = policy(&hsm, &[ed25519(2), ed25519(3)]);
         let first = projection(&hsm, 1, None, 2, None, policy.issuer_policy_digest);
         validate_projection(None, &first, &policy).expect("first");

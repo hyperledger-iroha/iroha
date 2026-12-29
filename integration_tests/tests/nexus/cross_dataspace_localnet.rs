@@ -1,7 +1,22 @@
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Localnet cross-dataspace atomic swap regression test.
 
-use super::localnet_npos::npos_override_transactions;
+use super::{
+    localnet_npos::npos_override_transactions,
+    multilane_fixture::{
+        DS1_ID_U64, DS1_LANE_INDEX, DS1_MANIFEST_HASH, DS2_ID_U64, DS2_LANE_INDEX,
+        DS2_MANIFEST_HASH, ExpectedLaneValidatorBinding, MULTILANE_TOTAL_PEERS as TOTAL_PEERS,
+        MULTILANE_VALIDATORS_PER_LANE as VALIDATORS_PER_LANE, MultilaneConfigProfile, NEXUS_ALIAS,
+        NEXUS_ID_U64, NEXUS_LANE_INDEX, assert_fixture_manifest_hashes,
+        assert_multilane_policy_layout, cross_dataspace_asset_definitions,
+        deterministic_topology as fixture_topology, lane_validator_snapshot,
+        leader_or_highest_height_peer_index, multilane_config_table,
+        multilane_da_proof_policy_bundle, multilane_genesis_transactions,
+        nexus_fee_asset_definition_id, routed_url as build_routed_url, stake_asset_definition_id,
+        stake_asset_id_literal, validator_authority_account, validator_authority_key_pair,
+        validator_authority_seed as indexed_seed,
+    },
+};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -21,8 +36,8 @@ use iroha::{
     crypto::HashOf,
     data_model::{
         ChainId, Level, ValidationFail,
-        account::{Account, AccountId},
-        asset::{Asset, AssetDefinition, AssetDefinitionId, AssetId},
+        account::AccountId,
+        asset::{AssetDefinitionId, AssetId},
         block::consensus::{
             COMMITTED_LANE_STATUS_STATE_APPLIED_BY_CANONICAL_BLOCK,
             COMMITTED_LANE_STATUS_STATE_APPLIED_BY_DIRECT_EXECUTION, SumeragiCommittedLaneBlock,
@@ -34,25 +49,26 @@ use iroha::{
         bridge::{BridgeFinalityProof, verify_bridge_finality_proof},
         consensus::VALIDATOR_SET_HASH_VERSION_V1,
         da::commitment::DaProofPolicyBundle,
-        domain::{Domain, DomainId},
         events::{
             EventBox,
             pipeline::{PipelineEventBox, TransactionEventFilter, TransactionStatus},
         },
         isi::{
-            Grant, InstructionBox, Log, Mint, Register, Transfer,
+            Grant, InstructionBox, Log, Transfer,
             settlement::{
                 DvpIsi, SettlementAtomicity, SettlementExecutionOrder, SettlementLeg,
                 SettlementPlan,
             },
-            staking::{ActivatePublicLaneValidator, RegisterPublicLaneValidator},
         },
-        merge::{LaneDrainCertificateV1, MAX_MERGE_LEDGER_ENTRY_BYTES, MergeLedgerEntry},
+        merge::{
+            LaneDrainCertificateV1, MAX_MERGE_LEDGER_ENTRY_BYTES, MergeLedgerEntry,
+            MergeSignerProof,
+        },
         metadata::Metadata,
         nexus::{DataSpaceId, LaneCatalog, LaneConfig as ModelLaneConfig, LaneId, LaneVisibility},
         peer::PeerId,
         permission::Permission,
-        prelude::{FindAssetById, FindAssets, FindPermissionsByAccountId, Quantity},
+        prelude::{FindAssetById, FindPermissionsByAccountId, Quantity},
         query::block::prelude::FindBlocks,
         transaction::{SignedTransaction, TransactionEntrypoint},
     },
@@ -67,7 +83,6 @@ use iroha_config::{
 };
 use iroha_config_base::WithOrigin;
 use iroha_core::{
-    da::proof_policy_bundle,
     kura::Kura,
     merge::{MergeLedgerCandidate, merge_chain_id_digest, merge_qc_message_digest},
     sumeragi::network_topology::commit_quorum_from_len,
@@ -94,24 +109,21 @@ use tokio::{
     task::spawn_blocking,
     time::{sleep, timeout},
 };
-use toml::{Table, Value as TomlValue};
+use toml::Table;
 
-const NEXUS_ALIAS: &str = "universal";
-const DS1_ALIAS: &str = "ds1";
-const DS2_ALIAS: &str = "ds2";
-const NEXUS_ID_U64: u64 = 0;
-const DS1_ID_U64: u64 = 1;
-const DS2_ID_U64: u64 = 2;
-const DS1_MANIFEST_HASH: &str = "0100000000000000000000000000000000000000000000000000000000000000";
-const DS2_MANIFEST_HASH: &str = "0200000000000000000000000000000000000000000000000000000000000000";
-const NEXUS_LANE_INDEX: u32 = 0;
-const DS1_LANE_INDEX: u32 = 1;
-const DS2_LANE_INDEX: u32 = 2;
+const NEXUS_SCOPE: (LaneId, DataSpaceId) = (
+    LaneId::new(NEXUS_LANE_INDEX),
+    DataSpaceId::new(NEXUS_ID_U64),
+);
+const DS1_SCOPE: (LaneId, DataSpaceId) =
+    (LaneId::new(DS1_LANE_INDEX), DataSpaceId::new(DS1_ID_U64));
+const DS2_SCOPE: (LaneId, DataSpaceId) =
+    (LaneId::new(DS2_LANE_INDEX), DataSpaceId::new(DS2_ID_U64));
 const AUTOSCALE_LANE_INDEX: u32 = 3;
-const TOTAL_PEERS: usize = 12;
-const VALIDATORS_PER_LANE: usize = 4;
-const VALIDATOR_STAKE: u64 = 2_000;
-const NEXUS_FEE_SEED_AMOUNT: u32 = 1_000_000;
+const AUTOSCALE_SCOPE: (LaneId, DataSpaceId) = (
+    LaneId::new(AUTOSCALE_LANE_INDEX),
+    DataSpaceId::new(NEXUS_ID_U64),
+);
 const DS1_WORKLOAD_SEED_AMOUNT: u64 = 5_000;
 const DS2_WORKLOAD_SEED_AMOUNT: u64 = 5_000;
 const STATUS_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
@@ -200,21 +212,31 @@ enum CorridorRunMode {
     FaultSoak { duration: Duration },
 }
 
-fn stake_asset_definition_id() -> AssetDefinitionId {
-    AssetDefinitionId::new(
-        DomainId::try_new("nexus", "universal").expect("nexus domain"),
-        "xor".parse().expect("stake asset name"),
-    )
-}
-
-fn stake_asset_id_literal() -> String {
-    stake_asset_definition_id().to_string()
-}
-
-fn nexus_fee_asset_definition_id() -> AssetDefinitionId {
-    AssetDefinitionId::new(
-        DomainId::try_new("universal", "universal").expect("fee asset domain"),
-        "xor".parse().expect("fee asset name"),
+fn cross_dataspace_swap(
+    settlement_id: &str,
+    delivery_asset: &AssetDefinitionId,
+    delivery_quantity: u32,
+    payment_asset: &AssetDefinitionId,
+    payment_quantity: u32,
+) -> DvpIsi {
+    DvpIsi::new(
+        settlement_id.parse().expect("settlement id"),
+        SettlementLeg::new(
+            delivery_asset.clone(),
+            Quantity::from(delivery_quantity),
+            ALICE_ID.clone(),
+            BOB_ID.clone(),
+        ),
+        SettlementLeg::new(
+            payment_asset.clone(),
+            Quantity::from(payment_quantity),
+            BOB_ID.clone(),
+            ALICE_ID.clone(),
+        ),
+        SettlementPlan::new(
+            SettlementExecutionOrder::DeliveryThenPayment,
+            SettlementAtomicity::AllOrNothing,
+        ),
     )
 }
 
@@ -304,27 +326,24 @@ fn cross_dataspace_gas_account_id() -> AccountId {
     ALICE_ID.clone()
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct ExpectedLaneValidatorBinding {
-    validator: String,
-    peer_id: String,
-}
-
 fn validator_authority_account_for_peer(index: usize) -> AccountId {
-    let keypair = validator_authority_keypair(index);
-    AccountId::new(keypair.public_key().clone())
+    validator_authority_account(
+        0xC1,
+        index,
+        "fixture cross-dataspace validator authority key",
+    )
 }
 
 fn validator_authority_keypair(index: usize) -> KeyPair {
-    KeyPair::try_from_seed(validator_authority_seed(index), Algorithm::Ed25519)
-        .expect("fixture cross-dataspace validator authority key")
+    validator_authority_key_pair(
+        0xC1,
+        index,
+        "fixture cross-dataspace validator authority key",
+    )
 }
 
 fn validator_authority_seed(index: usize) -> Vec<u8> {
-    let mut seed = vec![0_u8; 32];
-    seed[0] = 0xC1;
-    seed[1..9].copy_from_slice(&u64::try_from(index).unwrap_or(u64::MAX).to_le_bytes());
-    seed
+    indexed_seed(0xC1, index)
 }
 
 fn expected_lane_binding_for_peer(index: usize, peer_id: &PeerId) -> ExpectedLaneValidatorBinding {
@@ -356,330 +375,44 @@ fn localnet_builder(seed: &str) -> NetworkBuilder {
                 .set_da_proof_policies(Some(multilane_da_proof_policy_bundle()));
             genesis
         })
-        .with_config_layer(move |layer| {
-            let mut lane_nexus = Table::new();
-            lane_nexus.insert("index".into(), TomlValue::Integer(0));
-            lane_nexus.insert("alias".into(), TomlValue::String("lane-nexus".to_owned()));
-            lane_nexus.insert(
-                "dataspace".into(),
-                TomlValue::String(NEXUS_ALIAS.to_owned()),
-            );
-            lane_nexus.insert("visibility".into(), TomlValue::String("public".to_owned()));
-            lane_nexus.insert("metadata".into(), TomlValue::Table(Table::new()));
-
-            let mut lane_ds1 = Table::new();
-            lane_ds1.insert("index".into(), TomlValue::Integer(1));
-            lane_ds1.insert("alias".into(), TomlValue::String("lane-ds1".to_owned()));
-            lane_ds1.insert("dataspace".into(), TomlValue::String(DS1_ALIAS.to_owned()));
-            lane_ds1.insert(
-                "visibility".into(),
-                TomlValue::String("restricted".to_owned()),
-            );
-            lane_ds1.insert("metadata".into(), TomlValue::Table(Table::new()));
-
-            let mut lane_ds2 = Table::new();
-            lane_ds2.insert("index".into(), TomlValue::Integer(2));
-            lane_ds2.insert("alias".into(), TomlValue::String("lane-ds2".to_owned()));
-            lane_ds2.insert("dataspace".into(), TomlValue::String(DS2_ALIAS.to_owned()));
-            lane_ds2.insert(
-                "visibility".into(),
-                TomlValue::String("restricted".to_owned()),
-            );
-            lane_ds2.insert("metadata".into(), TomlValue::Table(Table::new()));
-
-            let mut ds_nexus = Table::new();
-            ds_nexus.insert("alias".into(), TomlValue::String(NEXUS_ALIAS.to_owned()));
-            ds_nexus.insert("id".into(), TomlValue::Integer(NEXUS_ID_U64 as i64));
-            ds_nexus.insert(
-                "description".into(),
-                TomlValue::String("main nexus dataspace".to_owned()),
-            );
-            ds_nexus.insert("fault_tolerance".into(), TomlValue::Integer(1));
-
-            let mut ds1 = Table::new();
-            ds1.insert("alias".into(), TomlValue::String(DS1_ALIAS.to_owned()));
-            ds1.insert("id".into(), TomlValue::Integer(DS1_ID_U64 as i64));
-            ds1.insert(
-                "manifest_hash".into(),
-                TomlValue::String(DS1_MANIFEST_HASH.to_owned()),
-            );
-            ds1.insert(
-                "description".into(),
-                TomlValue::String("private dataspace one".to_owned()),
-            );
-            ds1.insert("fault_tolerance".into(), TomlValue::Integer(1));
-
-            let mut ds2 = Table::new();
-            ds2.insert("alias".into(), TomlValue::String(DS2_ALIAS.to_owned()));
-            ds2.insert("id".into(), TomlValue::Integer(DS2_ID_U64 as i64));
-            ds2.insert(
-                "manifest_hash".into(),
-                TomlValue::String(DS2_MANIFEST_HASH.to_owned()),
-            );
-            ds2.insert(
-                "description".into(),
-                TomlValue::String("private dataspace two".to_owned()),
-            );
-            ds2.insert("fault_tolerance".into(), TomlValue::Integer(1));
-
-            let mut matcher_alice = Table::new();
-            matcher_alice.insert("account".into(), TomlValue::String(ALICE_ID.to_string()));
-            let mut rule_alice = Table::new();
-            rule_alice.insert("lane".into(), TomlValue::Integer(1));
-            rule_alice.insert("dataspace".into(), TomlValue::String(DS1_ALIAS.to_owned()));
-            rule_alice.insert("matcher".into(), TomlValue::Table(matcher_alice));
-
-            let mut matcher_bob = Table::new();
-            matcher_bob.insert("account".into(), TomlValue::String(BOB_ID.to_string()));
-            let mut rule_bob = Table::new();
-            rule_bob.insert("lane".into(), TomlValue::Integer(2));
-            rule_bob.insert("dataspace".into(), TomlValue::String(DS2_ALIAS.to_owned()));
-            rule_bob.insert("matcher".into(), TomlValue::Table(matcher_bob));
-
-            let mut policy = Table::new();
-            policy.insert("default_lane".into(), TomlValue::Integer(0));
-            policy.insert(
-                "default_dataspace".into(),
-                TomlValue::String(NEXUS_ALIAS.to_owned()),
-            );
-            policy.insert(
-                "rules".into(),
-                TomlValue::Array(vec![
-                    TomlValue::Table(rule_alice),
-                    TomlValue::Table(rule_bob),
-                ]),
-            );
-
-            layer
-                .write(["nexus", "enabled"], true)
-                .write(["nexus", "lane_count"], 3_i64)
-                .write(["nexus", "autoscale", "enabled"], true)
-                .write(
-                    ["nexus", "autoscale", "min_lanes"],
-                    i64::from(AUTOSCALE_LANE_INDEX),
-                )
-                .write(
-                    ["nexus", "autoscale", "max_lanes"],
-                    i64::from(AUTOSCALE_LANE_INDEX + 1),
-                )
-                .write(["nexus", "autoscale", "target_block_ms"], 120_000_i64)
-                .write(["nexus", "autoscale", "scale_out_latency_ratio"], 1.20_f64)
-                .write(["nexus", "autoscale", "scale_in_latency_ratio"], 0.80_f64)
-                .write(
-                    ["nexus", "autoscale", "scale_out_utilization_ratio"],
-                    0.25_f64,
-                )
-                .write(
-                    ["nexus", "autoscale", "scale_in_utilization_ratio"],
-                    0.05_f64,
-                )
-                .write(["nexus", "autoscale", "scale_out_window_blocks"], 2_i64)
-                .write(["nexus", "autoscale", "scale_in_window_blocks"], 4_i64)
-                .write(["nexus", "autoscale", "cooldown_blocks"], 1_i64)
-                .write(["nexus", "autoscale", "per_lane_target_tps"], 100_i64)
-                .write(["norito", "allow_gpu_compression"], false)
-                .write(
-                    ["nexus", "lane_catalog"],
-                    TomlValue::Array(vec![
-                        TomlValue::Table(lane_nexus),
-                        TomlValue::Table(lane_ds1),
-                        TomlValue::Table(lane_ds2),
-                    ]),
-                )
-                .write(
-                    ["nexus", "dataspace_catalog"],
-                    TomlValue::Array(vec![
-                        TomlValue::Table(ds_nexus),
-                        TomlValue::Table(ds1),
-                        TomlValue::Table(ds2),
-                    ]),
-                )
-                .write(["nexus", "routing_policy"], TomlValue::Table(policy))
-                .write(
-                    ["nexus", "staking", "restricted_validator_mode"],
-                    "stake_elected",
-                )
-                .write(
-                    ["nexus", "staking", "public_validator_mode"],
-                    "stake_elected",
-                )
-                .write(
-                    ["nexus", "staking", "stake_asset_id"],
-                    stake_asset_id_literal(),
-                )
-                .write(
-                    ["nexus", "staking", "stake_escrow_account_id"],
-                    gas_account_str.clone(),
-                )
-                .write(
-                    ["nexus", "staking", "slash_sink_account_id"],
-                    gas_account_str.clone(),
-                )
-                .write(
-                    ["nexus", "staking", "max_validators"],
-                    VALIDATORS_PER_LANE as i64,
-                );
-        })
+        .with_config_table(multilane_config_table(
+            MultilaneConfigProfile::Autoscale,
+            ALICE_ID.to_string(),
+            BOB_ID.to_string(),
+            gas_account_str,
+            stake_asset_id_literal(),
+            VALIDATORS_PER_LANE as i64,
+        ))
 }
 
 fn multilane_lane_catalog() -> LaneCatalog {
     let lane_count = NonZeroU32::new(3).expect("lane count");
-    let lanes = vec![
-        ModelLaneConfig {
-            id: LaneId::new(NEXUS_LANE_INDEX),
-            dataspace_id: DataSpaceId::new(NEXUS_ID_U64),
-            alias: "lane-nexus".to_owned(),
-            visibility: LaneVisibility::Public,
-            ..ModelLaneConfig::default()
-        },
-        ModelLaneConfig {
-            id: LaneId::new(DS1_LANE_INDEX),
-            dataspace_id: DataSpaceId::new(DS1_ID_U64),
-            alias: "lane-ds1".to_owned(),
-            visibility: LaneVisibility::Restricted,
-            ..ModelLaneConfig::default()
-        },
-        ModelLaneConfig {
-            id: LaneId::new(DS2_LANE_INDEX),
-            dataspace_id: DataSpaceId::new(DS2_ID_U64),
-            alias: "lane-ds2".to_owned(),
-            visibility: LaneVisibility::Restricted,
-            ..ModelLaneConfig::default()
-        },
-    ];
+    let lanes = [
+        (NEXUS_SCOPE, "lane-nexus", LaneVisibility::Public),
+        (DS1_SCOPE, "lane-ds1", LaneVisibility::Restricted),
+        (DS2_SCOPE, "lane-ds2", LaneVisibility::Restricted),
+    ]
+    .map(|(scope, alias, visibility)| ModelLaneConfig {
+        id: scope.0,
+        dataspace_id: scope.1,
+        alias: alias.to_owned(),
+        visibility,
+        ..ModelLaneConfig::default()
+    })
+    .to_vec();
     LaneCatalog::new(lane_count, lanes).expect("lane catalog")
-}
-
-fn multilane_da_proof_policy_bundle() -> DaProofPolicyBundle {
-    let catalog = multilane_lane_catalog();
-    let lane_config = ActualLaneConfig::from_catalog(&catalog);
-    proof_policy_bundle(&lane_config)
 }
 
 fn npos_multilane_genesis_post_topology_transactions(
     topology: &[PeerId],
 ) -> Vec<Vec<InstructionBox>> {
-    assert_eq!(
-        topology.len(),
-        TOTAL_PEERS,
-        "expected {TOTAL_PEERS} peers in genesis topology, got {}",
-        topology.len()
-    );
-    let nexus_domain: DomainId = DomainId::try_new("nexus", "universal").expect("nexus domain");
-    let universal_domain: DomainId =
-        DomainId::try_new("universal", "universal").expect("universal domain");
-    let ds1_domain: DomainId = DomainId::try_new("ds1", "universal").expect("ds1 domain");
-    let ds2_domain: DomainId = DomainId::try_new("ds2", "universal").expect("ds2 domain");
-    let stake_asset_id = stake_asset_definition_id();
-    let fee_asset_id = nexus_fee_asset_definition_id();
-    let ds1_asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("nexus", "universal").expect("asset definition domain"),
-        "ds1coin".parse().expect("asset definition name"),
-    );
-    let ds2_asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("nexus", "universal").expect("asset definition domain"),
-        "ds2coin".parse().expect("asset definition name"),
-    );
-    let mut bootstrap_tx = vec![
-        Register::domain(Domain::new(nexus_domain.clone())).into(),
-        Register::domain(Domain::new(universal_domain)).into(),
-        Register::domain(Domain::new(ds1_domain)).into(),
-        Register::domain(Domain::new(ds2_domain)).into(),
-        Register::asset_definition({
-            let __asset_definition_id = stake_asset_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        })
-        .into(),
-        Register::asset_definition({
-            let __asset_definition_id = fee_asset_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        })
-        .into(),
-        Register::asset_definition({
-            let __asset_definition_id = ds1_asset_def.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        })
-        .into(),
-        Register::asset_definition({
-            let __asset_definition_id = ds2_asset_def.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        })
-        .into(),
-        Mint::asset_quantity(
-            DS1_WORKLOAD_SEED_AMOUNT,
-            AssetId::new(ds1_asset_def.clone(), ALICE_ID.clone()),
-        )
-        .into(),
-        Mint::asset_quantity(
-            NEXUS_FEE_SEED_AMOUNT,
-            AssetId::new(fee_asset_id.clone(), ALICE_ID.clone()),
-        )
-        .into(),
-        Mint::asset_quantity(
-            NEXUS_FEE_SEED_AMOUNT,
-            AssetId::new(fee_asset_id.clone(), BOB_ID.clone()),
-        )
-        .into(),
-        Mint::asset_quantity(
-            DS2_WORKLOAD_SEED_AMOUNT,
-            AssetId::new(ds2_asset_def, BOB_ID.clone()),
-        )
-        .into(),
-    ];
-
-    for (index, peer) in topology.iter().enumerate() {
-        let lane_index = if index < VALIDATORS_PER_LANE {
-            NEXUS_LANE_INDEX
-        } else if index < VALIDATORS_PER_LANE * 2 {
-            DS1_LANE_INDEX
-        } else {
-            DS2_LANE_INDEX
-        };
-        let lane_id = LaneId::new(lane_index);
-        let validator_id = validator_authority_account_for_peer(index);
-        bootstrap_tx.push(Register::account(Account::new(validator_id.clone())).into());
-        if lane_index == NEXUS_LANE_INDEX {
-            bootstrap_tx.push(
-                Mint::asset_quantity(
-                    NEXUS_FEE_SEED_AMOUNT,
-                    AssetId::new(fee_asset_id.clone(), validator_id.clone()),
-                )
-                .into(),
-            );
-        }
-        bootstrap_tx.push(
-            Mint::asset_quantity(
-                VALIDATOR_STAKE,
-                AssetId::new(stake_asset_id.clone(), validator_id.clone()),
-            )
-            .into(),
-        );
-        bootstrap_tx.push(
-            Mint::asset_quantity(
-                NEXUS_FEE_SEED_AMOUNT,
-                AssetId::new(fee_asset_id.clone(), validator_id.clone()),
-            )
-            .into(),
-        );
-        bootstrap_tx.push(
-            RegisterPublicLaneValidator::new(
-                lane_id,
-                validator_id.clone(),
-                peer.clone(),
-                validator_id.clone(),
-                Quantity::from(VALIDATOR_STAKE),
-                Metadata::default(),
-            )
-            .into(),
-        );
-        bootstrap_tx.push(ActivatePublicLaneValidator::new(lane_id, validator_id).into());
-    }
-
-    vec![bootstrap_tx]
+    multilane_genesis_transactions(
+        topology,
+        Quantity::from(DS1_WORKLOAD_SEED_AMOUNT),
+        Quantity::from(DS2_WORKLOAD_SEED_AMOUNT),
+        true,
+        "fixture cross-dataspace validator authority key",
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -717,10 +450,9 @@ fn wait_for_height_with_timeout(
     context: &str,
     timeout_duration: Duration,
 ) -> Result<SumeragiObservation> {
-    let started = Instant::now();
+    let mut wait = WaitState::new(timeout_duration);
     let mut last_height = 0;
-    let mut last_error: Option<String> = None;
-    while started.elapsed() <= timeout_duration {
+    while wait.active() {
         match sumeragi_observation(client) {
             Ok(status) => {
                 last_height = status.canonical.last_committed_height;
@@ -729,47 +461,35 @@ fn wait_for_height_with_timeout(
                 }
             }
             Err(err) => {
-                last_error = Some(err.to_string());
+                wait.last_error = Some(err.to_string());
             }
         }
-        thread::sleep(STATUS_POLL_INTERVAL);
+        wait.next_poll();
     }
-    let suffix = last_error
-        .map(|err| format!("; last status query error: {err}"))
-        .unwrap_or_default();
+    let suffix = wait.error_suffix("status query");
     Err(eyre!(
         "{context}: timed out waiting for block height >= {target_height}; last observed {last_height}{suffix}"
     ))
 }
 
 fn wait_for_height_with_tick_submitters_timeout_across_clients(
-    mut clients_factory: impl FnMut() -> Vec<Client>,
+    clients_source: ClientSource<'_>,
     tick_submitters: Option<&[Client]>,
     target_height: u64,
     context: &str,
     timeout_duration: Duration,
     tick_every_polls: u64,
 ) -> Result<SumeragiObservation> {
-    let started = Instant::now();
+    let mut wait = WaitState::new(timeout_duration);
     let mut last_height = 0;
-    let mut last_error: Option<String> = None;
-    let mut poll_count = 0;
-    while started.elapsed() <= timeout_duration {
+    while wait.active() {
         let mut best_status = None;
-        let clients = clients_factory();
-        if should_submit_tick(poll_count, tick_every_polls) {
-            let tick_clients = tick_submitters.unwrap_or(clients.as_slice());
-            if !tick_clients.is_empty() {
-                submit_wait_ticks(
-                    tick_clients,
-                    context,
-                    poll_count,
-                    started,
-                    timeout_duration,
-                    &mut last_error,
-                );
-            }
-        }
+        let clients = clients_source.clients();
+        wait.submit_ticks(
+            tick_submitters.unwrap_or(clients.as_slice()),
+            context,
+            tick_every_polls,
+        );
         for client in clients {
             match sumeragi_observation(&client) {
                 Ok(status) => {
@@ -785,7 +505,7 @@ fn wait_for_height_with_tick_submitters_timeout_across_clients(
                     }
                 }
                 Err(err) => {
-                    last_error = Some(err.to_string());
+                    wait.last_error = Some(err.to_string());
                 }
             }
         }
@@ -794,12 +514,9 @@ fn wait_for_height_with_tick_submitters_timeout_across_clients(
         {
             return Ok(status);
         }
-        poll_count = poll_count.saturating_add(1);
-        thread::sleep(STATUS_POLL_INTERVAL);
+        wait.next_poll();
     }
-    let suffix = last_error
-        .map(|err| format!("; last status query error: {err}"))
-        .unwrap_or_default();
+    let suffix = wait.error_suffix("status query");
     Err(eyre!(
         "{context}: timed out waiting for block height >= {target_height}; last observed {last_height}{suffix}"
     ))
@@ -825,21 +542,14 @@ fn wait_for_lane_peers_commit_qc_at_least(
         .last_committed_subject
         .map(|subject| subject.block_hash);
 
-    let started = Instant::now();
+    let mut wait = WaitState::new(timeout_duration);
     let mut last_observed = Vec::with_capacity(peers.len());
-    let mut last_error: Option<String> = None;
-    let mut poll_count = 0;
-    while started.elapsed() <= timeout_duration {
-        if should_submit_tick(poll_count, tick_every_polls) {
-            submit_wait_tick(
-                tick_submitter,
-                context,
-                poll_count,
-                started,
-                timeout_duration,
-                &mut last_error,
-            );
-        }
+    while wait.active() {
+        wait.submit_ticks(
+            std::slice::from_ref(tick_submitter),
+            context,
+            tick_every_polls,
+        );
         last_observed.clear();
         let mut all_match = true;
         for peer in peers {
@@ -863,7 +573,7 @@ fn wait_for_lane_peers_commit_qc_at_least(
                     ));
                 }
                 Err(err) => {
-                    last_error = Some(err.to_string());
+                    wait.last_error = Some(err.to_string());
                     all_match = false;
                     break;
                 }
@@ -872,13 +582,10 @@ fn wait_for_lane_peers_commit_qc_at_least(
         if all_match {
             return Ok(());
         }
-        poll_count = poll_count.saturating_add(1);
-        thread::sleep(STATUS_POLL_INTERVAL);
+        wait.next_poll();
     }
 
-    let suffix = last_error
-        .map(|err| format!("; last status query error: {err}"))
-        .unwrap_or_default();
+    let suffix = wait.error_suffix("status query");
     Err(eyre!(
         "{context}: timed out waiting for lane {lane_index} peers to converge on commit QC at least h{expected_height}:{expected_hash:?}; last observed {last_observed:?}{suffix}"
     ))
@@ -892,10 +599,6 @@ fn asset_balance(client: &Client, asset_id: &AssetId) -> Result<Quantity> {
         ))) => Ok(Quantity::zero()),
         Err(err) => Err(eyre!(err)),
     }
-}
-
-fn asset_balance_variants(client: &Client, asset_id: &AssetId) -> Result<Vec<Quantity>> {
-    Ok(vec![asset_balance(client, asset_id)?])
 }
 
 fn render_error_with_debug(err: &(impl core::fmt::Display + core::fmt::Debug)) -> String {
@@ -923,10 +626,85 @@ fn should_submit_tick(poll_count: u64, tick_every_polls: u64) -> bool {
     tick_every_polls > 0 && poll_count % tick_every_polls == 0
 }
 
+struct WaitState {
+    started: Instant,
+    timeout: Duration,
+    poll_count: u64,
+    last_error: Option<String>,
+}
+
+impl WaitState {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            timeout,
+            poll_count: 0,
+            last_error: None,
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.started.elapsed() <= self.timeout
+    }
+
+    fn request_timeout(&self, remaining_clients: usize) -> Duration {
+        bounded_observer_request_timeout(self.started, self.timeout, remaining_clients)
+    }
+
+    fn submit_ticks(&mut self, submitters: &[Client], context: &str, every: u64) {
+        if should_submit_tick(self.poll_count, every) {
+            submit_wait_ticks(
+                submitters,
+                context,
+                self.poll_count,
+                self.started,
+                self.timeout,
+                &mut self.last_error,
+            );
+        }
+    }
+
+    fn next_poll(&mut self) {
+        self.poll_count = self.poll_count.saturating_add(1);
+        thread::sleep(STATUS_POLL_INTERVAL);
+    }
+
+    fn error_suffix(self, label: &str) -> String {
+        self.last_error
+            .map(|error| format!("; last {label} error: {error}"))
+            .unwrap_or_default()
+    }
+}
+
 fn peer_indices_for_committed_lane_evidence(peer_count: usize) -> Vec<usize> {
     // Committed-lane rows are self-certified by the embedded lane QC. Do not
     // require a specific telemetry fanout peer to observe the same safety proof.
     (0..peer_count).collect()
+}
+
+fn bounded_peer_clients(
+    network: &sandbox::SerializedNetwork,
+    indices: Vec<usize>,
+    started: Instant,
+    timeout: Duration,
+) -> Vec<(usize, Client)> {
+    let request_count = indices.len();
+    indices
+        .into_iter()
+        .enumerate()
+        .map(|(position, index)| {
+            let mut client = network.peers()[index].client();
+            client.torii_request_timeout =
+                client
+                    .torii_request_timeout
+                    .min(bounded_observer_request_timeout(
+                        started,
+                        timeout,
+                        request_count.saturating_sub(position),
+                    ));
+            (index, client)
+        })
+        .collect()
 }
 
 fn submit_wait_tick(
@@ -1023,29 +801,19 @@ fn add_client_headers(
     request
 }
 
+fn torii_path(segments: &[&str]) -> Vec<String> {
+    segments
+        .iter()
+        .map(|segment| (*segment).to_owned())
+        .collect()
+}
+
 async fn torii_json_get(
     client: &Client,
     path_segments: &[String],
     query_pairs: &[(String, String)],
 ) -> Result<RoutedJsonGetResponse> {
-    let mut url = client.torii_url.clone();
-    let torii_url_literal = url.to_string();
-    {
-        let mut segments = url
-            .path_segments_mut()
-            .map_err(|_| eyre!("torii URL `{torii_url_literal}` cannot accept path segments"))?;
-        segments.pop_if_empty();
-        for segment in path_segments {
-            segments.push(segment);
-        }
-    }
-    if !query_pairs.is_empty() {
-        let mut query = url.query_pairs_mut();
-        for (key, value) in query_pairs {
-            query.append_pair(key, value);
-        }
-    }
-
+    let url = build_routed_url(client, path_segments, query_pairs)?;
     let request = integration_tests::http::client()
         .get(url)
         .header(reqwest::header::ACCEPT, "application/json");
@@ -1134,6 +902,19 @@ struct DataspaceCommitmentObservation {
     height: u64,
     elapsed: Duration,
     approval_observed: bool,
+}
+
+fn log_route_observation(label: &str, observation: DataspaceCommitmentObservation) {
+    let source = if observation.approval_observed {
+        "approved"
+    } else {
+        "fallback+1"
+    };
+    eprintln!(
+        "[route-probe] {label} first_seen={}s height={} source={source}",
+        observation.elapsed.as_secs_f64(),
+        observation.height,
+    );
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1226,15 +1007,14 @@ fn lane_payload_ownership_has_expected_quorum(
 
 fn dataspace_commitment_height_for(
     status: &SumeragiDiagnosticsStatus,
-    lane_id: LaneId,
-    dataspace_id: DataSpaceId,
+    scope: (LaneId, DataSpaceId),
 ) -> Option<u64> {
     status
         .dataspace_commitments
         .iter()
         .filter(|commitment| {
-            commitment.lane_id == lane_id
-                && commitment.dataspace_id == dataspace_id
+            commitment.lane_id == scope.0
+                && commitment.dataspace_id == scope.1
                 && (commitment.tx_count > 0 || commitment.teu_total > 0)
         })
         .map(|commitment| commitment.block_height)
@@ -1267,17 +1047,36 @@ fn lane_domain_progress_from_block(
 
 fn latest_lane_domain_progress(
     status: &SumeragiDiagnosticsStatus,
-    lane_id: LaneId,
-    dataspace_id: DataSpaceId,
+    scope: (LaneId, DataSpaceId),
 ) -> Option<LaneDomainProgress> {
-    let dataspace_commitment_height =
-        dataspace_commitment_height_for(status, lane_id, dataspace_id);
+    selected_lane_domain_progress(status, scope, LaneDomainObservationKind::Committed)
+}
+
+fn selected_lane_domain_progress(
+    status: &SumeragiDiagnosticsStatus,
+    scope: (LaneId, DataSpaceId),
+    kind: LaneDomainObservationKind,
+) -> Option<LaneDomainProgress> {
+    let dataspace_commitment_height = dataspace_commitment_height_for(status, scope);
     let mut latest = None::<&SumeragiCommittedLaneBlock>;
     let mut latest_is_ambiguous = false;
     for block in status
         .committed_lane_blocks
         .iter()
-        .filter(|block| block.lane_id == lane_id && block.dataspace_id == dataspace_id)
+        .filter(|block| block.lane_id == scope.0 && block.dataspace_id == scope.1)
+        .filter(|block| match kind {
+            LaneDomainObservationKind::Committed => true,
+            LaneDomainObservationKind::Applied => {
+                block.lane_block_height > 0
+                    && committed_lane_block_has_expected_quorum(block, VALIDATORS_PER_LANE)
+                    && block.executable_payload_available
+                    && matches!(
+                        block.execution_status.as_str(),
+                        COMMITTED_LANE_STATUS_STATE_APPLIED_BY_CANONICAL_BLOCK
+                            | COMMITTED_LANE_STATUS_STATE_APPLIED_BY_DIRECT_EXECUTION
+                    )
+            }
+        })
     {
         let block_key = (block.lane_block_height, block.lane_block_view);
         let Some(current) = latest else {
@@ -1315,68 +1114,28 @@ fn lane_domain_progress_is_applied(progress: &LaneDomainProgress) -> bool {
 
 fn latest_lane_domain_application_progress(
     status: &SumeragiDiagnosticsStatus,
-    lane_id: LaneId,
-    dataspace_id: DataSpaceId,
+    scope: (LaneId, DataSpaceId),
 ) -> Option<LaneDomainProgress> {
-    latest_lane_domain_progress(status, lane_id, dataspace_id)
-        .filter(lane_domain_progress_is_applied)
+    latest_lane_domain_progress(status, scope).filter(lane_domain_progress_is_applied)
 }
 
 fn applied_lane_domain_progress(
     status: &SumeragiDiagnosticsStatus,
-    lane_id: LaneId,
-    dataspace_id: DataSpaceId,
+    scope: (LaneId, DataSpaceId),
 ) -> Option<LaneDomainProgress> {
-    let dataspace_commitment_height =
-        dataspace_commitment_height_for(status, lane_id, dataspace_id);
-    let mut latest_applied = None::<&SumeragiCommittedLaneBlock>;
-    let mut latest_applied_is_ambiguous = false;
-    for block in status
-        .committed_lane_blocks
-        .iter()
-        .filter(|block| block.lane_id == lane_id && block.dataspace_id == dataspace_id)
-        .filter(|block| {
-            block.lane_block_height > 0
-                && committed_lane_block_has_expected_quorum(block, VALIDATORS_PER_LANE)
-                && block.executable_payload_available
-                && matches!(
-                    block.execution_status.as_str(),
-                    COMMITTED_LANE_STATUS_STATE_APPLIED_BY_CANONICAL_BLOCK
-                        | COMMITTED_LANE_STATUS_STATE_APPLIED_BY_DIRECT_EXECUTION
-                )
-        })
-    {
-        let block_key = (block.lane_block_height, block.lane_block_view);
-        let Some(current) = latest_applied else {
-            latest_applied = Some(block);
-            latest_applied_is_ambiguous = false;
-            continue;
-        };
-        let current_key = (current.lane_block_height, current.lane_block_view);
-        if block_key > current_key {
-            latest_applied = Some(block);
-            latest_applied_is_ambiguous = false;
-        } else if block_key == current_key && block != current {
-            latest_applied_is_ambiguous = true;
-        }
-    }
-    if latest_applied_is_ambiguous {
-        return None;
-    }
-    latest_applied.map(|block| lane_domain_progress_from_block(block, dataspace_commitment_height))
+    selected_lane_domain_progress(status, scope, LaneDomainObservationKind::Applied)
 }
 
 fn latest_lane_payload_ownership_progress(
     status: &SumeragiDiagnosticsStatus,
-    lane_id: LaneId,
-    dataspace_id: DataSpaceId,
+    scope: (LaneId, DataSpaceId),
 ) -> Option<LanePayloadOwnershipProgress> {
     let mut latest = None::<&SumeragiLanePayloadOwnership>;
     let mut latest_is_ambiguous = false;
     for ownership in status
         .lane_payload_ownerships
         .iter()
-        .filter(|ownership| ownership.lane_id == lane_id && ownership.dataspace_id == dataspace_id)
+        .filter(|ownership| ownership.lane_id == scope.0 && ownership.dataspace_id == scope.1)
     {
         let ownership_key = (
             ownership.lane_block_height,
@@ -1410,8 +1169,8 @@ fn latest_lane_payload_ownership_progress(
             lane_payload_ownership_has_expected_quorum(ownership, VALIDATORS_PER_LANE)
         })
         .map(|ownership| LanePayloadOwnershipProgress {
-            lane_id,
-            dataspace_id,
+            lane_id: scope.0,
+            dataspace_id: scope.1,
             lane_incarnation: ownership.lane_incarnation,
             lane_block_height: ownership.lane_block_height,
             lane_block_view: ownership.lane_block_view,
@@ -1433,36 +1192,29 @@ fn lane_domain_progress_matches_candidate(
     observed: &LaneDomainProgress,
     candidate: &LaneDomainProgress,
 ) -> bool {
+    let observed_tip = (observed.lane_block_height, observed.lane_block_view);
+    let candidate_tip = (candidate.lane_block_height, candidate.lane_block_view);
     observed.lane_id == candidate.lane_id
         && observed.dataspace_id == candidate.dataspace_id
         && observed.lane_incarnation == candidate.lane_incarnation
-        && (observed.lane_block_height > candidate.lane_block_height
-            || (observed.lane_block_height == candidate.lane_block_height
-                && (observed.lane_block_view > candidate.lane_block_view
-                    || (observed.lane_block_view == candidate.lane_block_view
-                        && observed.descriptor_hash == candidate.descriptor_hash
-                        && observed.proposal_hash == candidate.proposal_hash
-                        && observed.subject_hash == candidate.subject_hash
-                        && observed.payload_ownership_hash == candidate.payload_ownership_hash
-                        && observed.rbc_instance_hash == candidate.rbc_instance_hash
-                        && observed.qc_mode_tag == candidate.qc_mode_tag))))
+        && (observed_tip > candidate_tip
+            || (observed_tip == candidate_tip
+                && lane_domain_progress_same_tip_identity(observed, candidate)))
 }
 
 fn lane_domain_progress_same_tip_identity(
     left: &LaneDomainProgress,
     right: &LaneDomainProgress,
 ) -> bool {
-    left.lane_id == right.lane_id
-        && left.dataspace_id == right.dataspace_id
-        && left.lane_incarnation == right.lane_incarnation
-        && left.lane_block_height == right.lane_block_height
-        && left.lane_block_view == right.lane_block_view
-        && left.descriptor_hash == right.descriptor_hash
-        && left.proposal_hash == right.proposal_hash
-        && left.subject_hash == right.subject_hash
-        && left.payload_ownership_hash == right.payload_ownership_hash
-        && left.rbc_instance_hash == right.rbc_instance_hash
-        && left.qc_mode_tag == right.qc_mode_tag
+    let mut normalized = left.clone();
+    normalized.dataspace_commitment_height = right.dataspace_commitment_height;
+    normalized.prepare_qc_signer_count = right.prepare_qc_signer_count;
+    normalized.commit_qc_signer_count = right.commit_qc_signer_count;
+    normalized
+        .execution_status
+        .clone_from(&right.execution_status);
+    normalized.executable_payload_available = right.executable_payload_available;
+    normalized == *right
 }
 
 fn lane_domain_progress_is_after_baseline(
@@ -1480,37 +1232,25 @@ fn lane_payload_ownership_progress_matches_candidate(
     observed: &LanePayloadOwnershipProgress,
     candidate: &LanePayloadOwnershipProgress,
 ) -> bool {
+    let observed_tip = (observed.lane_block_height, observed.lane_block_view);
+    let candidate_tip = (candidate.lane_block_height, candidate.lane_block_view);
     observed.lane_id == candidate.lane_id
         && observed.dataspace_id == candidate.dataspace_id
         && observed.lane_incarnation == candidate.lane_incarnation
-        && (observed.lane_block_height > candidate.lane_block_height
-            || (observed.lane_block_height == candidate.lane_block_height
-                && (observed.lane_block_view > candidate.lane_block_view
-                    || (observed.lane_block_view == candidate.lane_block_view
-                        && observed.proposal_height == candidate.proposal_height
-                        && observed.proposal_view == candidate.proposal_view
-                        && observed.subject_hash == candidate.subject_hash
-                        && observed.lane_block_descriptor_hash
-                            == candidate.lane_block_descriptor_hash
-                        && observed.payload_ownership_hash == candidate.payload_ownership_hash
-                        && observed.rbc_instance_hash == candidate.rbc_instance_hash))))
+        && (observed_tip > candidate_tip
+            || (observed_tip == candidate_tip
+                && lane_payload_ownership_progress_same_tip_identity(observed, candidate)))
 }
 
 fn lane_payload_ownership_progress_same_tip_identity(
     left: &LanePayloadOwnershipProgress,
     right: &LanePayloadOwnershipProgress,
 ) -> bool {
-    left.lane_id == right.lane_id
-        && left.dataspace_id == right.dataspace_id
-        && left.lane_incarnation == right.lane_incarnation
-        && left.lane_block_height == right.lane_block_height
-        && left.lane_block_view == right.lane_block_view
-        && left.proposal_height == right.proposal_height
-        && left.proposal_view == right.proposal_view
-        && left.subject_hash == right.subject_hash
-        && left.lane_block_descriptor_hash == right.lane_block_descriptor_hash
-        && left.payload_ownership_hash == right.payload_ownership_hash
-        && left.rbc_instance_hash == right.rbc_instance_hash
+    let mut normalized = left.clone();
+    normalized.accepted_transaction_count = right.accepted_transaction_count;
+    normalized.validator_count = right.validator_count;
+    normalized.min_quorum = right.min_quorum;
+    normalized == *right
 }
 
 fn quorum_lane_domain_progress(
@@ -1577,67 +1317,29 @@ fn quorum_lane_payload_ownership_progress(
     selected
 }
 
-fn lane_domain_progress_observations(
-    network: &sandbox::SerializedNetwork,
-    lane_id: LaneId,
-    dataspace_id: DataSpaceId,
-    last_error: &mut Option<String>,
-) -> Vec<LaneDomainProgress> {
-    let started = Instant::now();
-    let indices = peer_indices_for_committed_lane_evidence(network.peers().len());
-    let request_count = indices.len();
-    indices
-        .into_iter()
-        .enumerate()
-        .filter_map(|(position, index)| {
-            let mut client = network.peers()[index].client();
-            client.torii_request_timeout =
-                client
-                    .torii_request_timeout
-                    .min(bounded_observer_request_timeout(
-                        started,
-                        OBSERVER_QUERY_TIMEOUT_CAP,
-                        request_count.saturating_sub(position),
-                    ));
-            match sumeragi_observation(&client) {
-                Ok(status) => latest_lane_domain_progress(&status, lane_id, dataspace_id),
-                Err(err) => {
-                    *last_error = Some(err.to_string());
-                    None
-                }
-            }
-        })
-        .collect()
+#[derive(Clone, Copy, Debug)]
+enum LaneDomainObservationKind {
+    Committed,
+    Applied,
 }
 
-fn lane_domain_application_observations(
+fn lane_domain_progress_observations(
     network: &sandbox::SerializedNetwork,
-    lane_id: LaneId,
-    dataspace_id: DataSpaceId,
+    scope: (LaneId, DataSpaceId),
+    kind: LaneDomainObservationKind,
     last_error: &mut Option<String>,
 ) -> Vec<LaneDomainProgress> {
-    let started = Instant::now();
     let indices = peer_indices_for_committed_lane_evidence(network.peers().len());
-    let request_count = indices.len();
-    indices
+    bounded_peer_clients(network, indices, Instant::now(), OBSERVER_QUERY_TIMEOUT_CAP)
         .into_iter()
-        .enumerate()
-        .filter_map(|(position, index)| {
-            let mut client = network.peers()[index].client();
-            client.torii_request_timeout =
-                client
-                    .torii_request_timeout
-                    .min(bounded_observer_request_timeout(
-                        started,
-                        OBSERVER_QUERY_TIMEOUT_CAP,
-                        request_count.saturating_sub(position),
-                    ));
-            match sumeragi_observation(&client) {
-                Ok(status) => applied_lane_domain_progress(&status, lane_id, dataspace_id),
-                Err(err) => {
-                    *last_error = Some(err.to_string());
-                    None
-                }
+        .filter_map(|(_, client)| match sumeragi_observation(&client) {
+            Ok(status) => match kind {
+                LaneDomainObservationKind::Committed => latest_lane_domain_progress(&status, scope),
+                LaneDomainObservationKind::Applied => applied_lane_domain_progress(&status, scope),
+            },
+            Err(err) => {
+                *last_error = Some(err.to_string());
+                None
             }
         })
         .collect()
@@ -1645,31 +1347,19 @@ fn lane_domain_application_observations(
 
 fn raw_lane_domain_observation_summaries(
     network: &sandbox::SerializedNetwork,
-    lane_id: LaneId,
-    dataspace_id: DataSpaceId,
+    scope: (LaneId, DataSpaceId),
 ) -> Vec<String> {
-    let started = Instant::now();
     let indices = peer_indices_for_committed_lane_evidence(network.peers().len());
-    let request_count = indices.len();
-    indices
+    bounded_peer_clients(network, indices, Instant::now(), OBSERVER_QUERY_TIMEOUT_CAP)
         .into_iter()
-        .enumerate()
-        .map(|(position, index)| {
-            let mut client = network.peers()[index].client();
-            client.torii_request_timeout = client.torii_request_timeout.min(
-                bounded_observer_request_timeout(
-                    started,
-                    OBSERVER_QUERY_TIMEOUT_CAP,
-                    request_count.saturating_sub(position),
-                ),
-            );
+        .map(|(index, client)| {
             match sumeragi_observation(&client) {
                 Ok(status) => {
                     let committed = status
                         .committed_lane_blocks
                         .iter()
                         .filter(|block| {
-                            block.lane_id == lane_id && block.dataspace_id == dataspace_id
+                            block.lane_id == scope.0 && block.dataspace_id == scope.1
                         })
                         .map(|block| {
                             format!(
@@ -1689,7 +1379,7 @@ fn raw_lane_domain_observation_summaries(
                         .lane_payload_ownerships
                         .iter()
                         .filter(|ownership| {
-                            ownership.lane_id == lane_id && ownership.dataspace_id == dataspace_id
+                            ownership.lane_id == scope.0 && ownership.dataspace_id == scope.1
                         })
                         .map(|ownership| {
                             format!(
@@ -1706,7 +1396,7 @@ fn raw_lane_domain_observation_summaries(
                         .lane_block_sessions
                         .iter()
                         .filter(|session| {
-                            session.lane_id == lane_id && session.dataspace_id == dataspace_id
+                            session.lane_id == scope.0 && session.dataspace_id == scope.1
                         })
                         .map(|session| {
                             format!(
@@ -1743,158 +1433,20 @@ fn raw_lane_domain_observation_summaries(
 fn lane_payload_ownership_progress_observations(
     network: &sandbox::SerializedNetwork,
     status_client: &Client,
-    lane_id: LaneId,
-    dataspace_id: DataSpaceId,
+    scope: (LaneId, DataSpaceId),
     last_error: &mut Option<String>,
 ) -> Vec<LanePayloadOwnershipProgress> {
-    let started = Instant::now();
-    let indices = lane_bounded_peer_indices(network, status_client, lane_id.as_u32());
-    let request_count = indices.len();
-    indices
+    let indices = lane_bounded_peer_indices(network, status_client, scope.0.as_u32());
+    bounded_peer_clients(network, indices, Instant::now(), OBSERVER_QUERY_TIMEOUT_CAP)
         .into_iter()
-        .enumerate()
-        .filter_map(|(position, index)| {
-            let mut client = network.peers()[index].client();
-            client.torii_request_timeout =
-                client
-                    .torii_request_timeout
-                    .min(bounded_observer_request_timeout(
-                        started,
-                        OBSERVER_QUERY_TIMEOUT_CAP,
-                        request_count.saturating_sub(position),
-                    ));
-            match client.get_sumeragi_diagnostics() {
-                Ok(status) => {
-                    latest_lane_payload_ownership_progress(&status, lane_id, dataspace_id)
-                }
-                Err(err) => {
-                    *last_error = Some(err.to_string());
-                    None
-                }
+        .filter_map(|(_, client)| match client.get_sumeragi_diagnostics() {
+            Ok(status) => latest_lane_payload_ownership_progress(&status, scope),
+            Err(err) => {
+                *last_error = Some(err.to_string());
+                None
             }
         })
         .collect()
-}
-
-fn wait_for_independent_lane_domain_progress(
-    network: &sandbox::SerializedNetwork,
-    leading_tick_submitters: &[Client],
-    trailing_tick_submitters: &[Client],
-    leading_lane: (LaneId, DataSpaceId),
-    trailing_lane: (LaneId, DataSpaceId),
-    context: &str,
-) -> Result<(LaneDomainProgress, LaneDomainProgress)> {
-    // The committed status row embeds prepare/commit QC signer counts, so one
-    // observed row with lane-quorum signer counts is sufficient to prove the
-    // lane committee certified that standalone lane block. Status-row fanout to
-    // every lane validator is best-effort operator telemetry and is not itself
-    // the safety proof.
-    let quorum_required = 1;
-    let started = Instant::now();
-    let mut last_leading = Vec::new();
-    let mut last_trailing = Vec::new();
-    let mut last_error: Option<String> = None;
-    let mut poll_count = 0;
-    while started.elapsed() <= LANE_PROGRESS_WAIT_TIMEOUT {
-        last_leading = lane_domain_progress_observations(
-            network,
-            leading_lane.0,
-            leading_lane.1,
-            &mut last_error,
-        );
-        last_trailing = lane_domain_progress_observations(
-            network,
-            trailing_lane.0,
-            trailing_lane.1,
-            &mut last_error,
-        );
-        let leading_progress = quorum_lane_domain_progress(&last_leading, quorum_required);
-        let trailing_progress = quorum_lane_domain_progress(&last_trailing, quorum_required);
-        if let (Some(leading), Some(trailing)) =
-            (leading_progress.clone(), trailing_progress.clone())
-        {
-            return Ok((leading, trailing));
-        }
-        if should_submit_tick(poll_count, LANE_PROGRESS_RECOVERY_TICK_EVERY_POLLS) {
-            if leading_progress.is_none() {
-                submit_wait_ticks(
-                    leading_tick_submitters,
-                    context,
-                    poll_count,
-                    started,
-                    LANE_PROGRESS_WAIT_TIMEOUT,
-                    &mut last_error,
-                );
-            }
-            if trailing_progress.is_none() {
-                submit_wait_ticks(
-                    trailing_tick_submitters,
-                    context,
-                    poll_count,
-                    started,
-                    LANE_PROGRESS_WAIT_TIMEOUT,
-                    &mut last_error,
-                );
-            }
-        }
-        poll_count = poll_count.saturating_add(1);
-        thread::sleep(STATUS_POLL_INTERVAL);
-    }
-
-    let suffix = last_error
-        .map(|err| format!("; last status query/tick error: {err}"))
-        .unwrap_or_default();
-    let raw_leading =
-        raw_lane_domain_observation_summaries(network, leading_lane.0, leading_lane.1);
-    let raw_trailing =
-        raw_lane_domain_observation_summaries(network, trailing_lane.0, trailing_lane.1);
-    Err(eyre!(
-        "{context}: timed out waiting for observable committed lane-block QCs; expected lane {} dataspace {} and lane {} dataspace {} to publish embedded lane quorum; last leading observations {last_leading:?}; last trailing observations {last_trailing:?}; raw leading {raw_leading:?}; raw trailing {raw_trailing:?}{suffix}",
-        leading_lane.0.as_u32(),
-        leading_lane.1.as_u64(),
-        trailing_lane.0.as_u32(),
-        trailing_lane.1.as_u64(),
-    ))
-}
-
-fn wait_for_independent_lane_application_progress(
-    network: &sandbox::SerializedNetwork,
-    leading_tick_submitters: &[Client],
-    trailing_tick_submitters: &[Client],
-    leading_lane: (LaneId, DataSpaceId),
-    trailing_lane: (LaneId, DataSpaceId),
-    context: &str,
-) -> Result<(LaneDomainProgress, LaneDomainProgress)> {
-    wait_for_independent_lane_application_progress_with_baseline(
-        network,
-        leading_tick_submitters,
-        trailing_tick_submitters,
-        leading_lane,
-        trailing_lane,
-        None,
-        None,
-        context,
-    )
-}
-
-fn wait_for_independent_lane_application_progress_after(
-    network: &sandbox::SerializedNetwork,
-    leading_tick_submitters: &[Client],
-    trailing_tick_submitters: &[Client],
-    leading_baseline: &LaneDomainProgress,
-    trailing_baseline: &LaneDomainProgress,
-    context: &str,
-) -> Result<(LaneDomainProgress, LaneDomainProgress)> {
-    wait_for_independent_lane_application_progress_with_baseline(
-        network,
-        leading_tick_submitters,
-        trailing_tick_submitters,
-        (leading_baseline.lane_id, leading_baseline.dataspace_id),
-        (trailing_baseline.lane_id, trailing_baseline.dataspace_id),
-        Some(leading_baseline),
-        Some(trailing_baseline),
-        context,
-    )
 }
 
 fn current_lane_application_progress(
@@ -1902,8 +1454,12 @@ fn current_lane_application_progress(
     lane: (LaneId, DataSpaceId),
 ) -> Option<LaneDomainProgress> {
     let mut last_error = None;
-    let observations =
-        lane_domain_application_observations(network, lane.0, lane.1, &mut last_error);
+    let observations = lane_domain_progress_observations(
+        network,
+        lane,
+        LaneDomainObservationKind::Applied,
+        &mut last_error,
+    );
     quorum_lane_domain_progress(&observations, 1)
 }
 
@@ -1914,41 +1470,35 @@ fn wait_for_lane_application_progress_after(
     baseline: Option<&LaneDomainProgress>,
     context: &str,
 ) -> Result<LaneDomainProgress> {
-    let started = Instant::now();
+    let mut wait = WaitState::new(LANE_PROGRESS_WAIT_TIMEOUT);
     let mut last_observations = Vec::new();
-    let mut last_error: Option<String> = None;
-    let mut poll_count = 0;
-    while started.elapsed() <= LANE_PROGRESS_WAIT_TIMEOUT {
-        last_observations =
-            lane_domain_application_observations(network, lane.0, lane.1, &mut last_error)
-                .into_iter()
-                .filter(|progress| {
-                    baseline
-                        .map(|baseline| lane_domain_progress_is_after_baseline(progress, baseline))
-                        .unwrap_or(true)
-                })
-                .collect();
+    while wait.active() {
+        last_observations = lane_domain_progress_observations(
+            network,
+            lane,
+            LaneDomainObservationKind::Applied,
+            &mut wait.last_error,
+        )
+        .into_iter()
+        .filter(|progress| {
+            baseline
+                .map(|baseline| lane_domain_progress_is_after_baseline(progress, baseline))
+                .unwrap_or(true)
+        })
+        .collect();
         if let Some(progress) = quorum_lane_domain_progress(&last_observations, 1) {
             return Ok(progress);
         }
-        if should_submit_tick(poll_count, LANE_PROGRESS_RECOVERY_TICK_EVERY_POLLS) {
-            submit_wait_ticks(
-                tick_submitters,
-                context,
-                poll_count,
-                started,
-                LANE_PROGRESS_WAIT_TIMEOUT,
-                &mut last_error,
-            );
-        }
-        poll_count = poll_count.saturating_add(1);
-        thread::sleep(STATUS_POLL_INTERVAL);
+        wait.submit_ticks(
+            tick_submitters,
+            context,
+            LANE_PROGRESS_RECOVERY_TICK_EVERY_POLLS,
+        );
+        wait.next_poll();
     }
 
-    let suffix = last_error
-        .map(|err| format!("; last status query/tick error: {err}"))
-        .unwrap_or_default();
-    let raw = raw_lane_domain_observation_summaries(network, lane.0, lane.1);
+    let suffix = wait.error_suffix("status query/tick");
+    let raw = raw_lane_domain_observation_summaries(network, lane);
     let baseline_context = baseline
         .map(|baseline| {
             format!(
@@ -1964,7 +1514,7 @@ fn wait_for_lane_application_progress_after(
     ))
 }
 
-fn wait_for_independent_lane_application_progress_with_baseline(
+fn wait_for_independent_lane_progress(
     network: &sandbox::SerializedNetwork,
     leading_tick_submitters: &[Client],
     trailing_tick_submitters: &[Client],
@@ -1972,6 +1522,7 @@ fn wait_for_independent_lane_application_progress_with_baseline(
     trailing_lane: (LaneId, DataSpaceId),
     leading_baseline: Option<&LaneDomainProgress>,
     trailing_baseline: Option<&LaneDomainProgress>,
+    kind: LaneDomainObservationKind,
     context: &str,
 ) -> Result<(LaneDomainProgress, LaneDomainProgress)> {
     // Application status is still tied to a committed lane-block row carrying
@@ -1979,38 +1530,28 @@ fn wait_for_independent_lane_application_progress_with_baseline(
     // counts and applied execution status proves that lane's executor boundary
     // reached a receipt-backed state.
     let quorum_required = 1;
-    let started = Instant::now();
+    let mut wait = WaitState::new(LANE_PROGRESS_WAIT_TIMEOUT);
     let mut last_leading = Vec::new();
     let mut last_trailing = Vec::new();
-    let mut last_error: Option<String> = None;
-    let mut poll_count = 0;
-    while started.elapsed() <= LANE_PROGRESS_WAIT_TIMEOUT {
-        last_leading = lane_domain_application_observations(
-            network,
-            leading_lane.0,
-            leading_lane.1,
-            &mut last_error,
-        )
-        .into_iter()
-        .filter(|progress| {
-            leading_baseline
-                .map(|baseline| lane_domain_progress_is_after_baseline(progress, baseline))
-                .unwrap_or(true)
-        })
-        .collect();
-        last_trailing = lane_domain_application_observations(
-            network,
-            trailing_lane.0,
-            trailing_lane.1,
-            &mut last_error,
-        )
-        .into_iter()
-        .filter(|progress| {
-            trailing_baseline
-                .map(|baseline| lane_domain_progress_is_after_baseline(progress, baseline))
-                .unwrap_or(true)
-        })
-        .collect();
+    while wait.active() {
+        last_leading =
+            lane_domain_progress_observations(network, leading_lane, kind, &mut wait.last_error)
+                .into_iter()
+                .filter(|progress| {
+                    leading_baseline
+                        .map(|baseline| lane_domain_progress_is_after_baseline(progress, baseline))
+                        .unwrap_or(true)
+                })
+                .collect();
+        last_trailing =
+            lane_domain_progress_observations(network, trailing_lane, kind, &mut wait.last_error)
+                .into_iter()
+                .filter(|progress| {
+                    trailing_baseline
+                        .map(|baseline| lane_domain_progress_is_after_baseline(progress, baseline))
+                        .unwrap_or(true)
+                })
+                .collect();
         let leading_progress = quorum_lane_domain_progress(&last_leading, quorum_required);
         let trailing_progress = quorum_lane_domain_progress(&last_trailing, quorum_required);
         if let (Some(leading), Some(trailing)) =
@@ -2018,39 +1559,26 @@ fn wait_for_independent_lane_application_progress_with_baseline(
         {
             return Ok((leading, trailing));
         }
-        if should_submit_tick(poll_count, LANE_PROGRESS_RECOVERY_TICK_EVERY_POLLS) {
-            if leading_progress.is_none() {
-                submit_wait_ticks(
-                    leading_tick_submitters,
-                    context,
-                    poll_count,
-                    started,
-                    LANE_PROGRESS_WAIT_TIMEOUT,
-                    &mut last_error,
-                );
-            }
-            if trailing_progress.is_none() {
-                submit_wait_ticks(
-                    trailing_tick_submitters,
-                    context,
-                    poll_count,
-                    started,
-                    LANE_PROGRESS_WAIT_TIMEOUT,
-                    &mut last_error,
-                );
-            }
+        if leading_progress.is_none() {
+            wait.submit_ticks(
+                leading_tick_submitters,
+                context,
+                LANE_PROGRESS_RECOVERY_TICK_EVERY_POLLS,
+            );
         }
-        poll_count = poll_count.saturating_add(1);
-        thread::sleep(STATUS_POLL_INTERVAL);
+        if trailing_progress.is_none() {
+            wait.submit_ticks(
+                trailing_tick_submitters,
+                context,
+                LANE_PROGRESS_RECOVERY_TICK_EVERY_POLLS,
+            );
+        }
+        wait.next_poll();
     }
 
-    let suffix = last_error
-        .map(|err| format!("; last status query/tick error: {err}"))
-        .unwrap_or_default();
-    let raw_leading =
-        raw_lane_domain_observation_summaries(network, leading_lane.0, leading_lane.1);
-    let raw_trailing =
-        raw_lane_domain_observation_summaries(network, trailing_lane.0, trailing_lane.1);
+    let suffix = wait.error_suffix("status query/tick");
+    let raw_leading = raw_lane_domain_observation_summaries(network, leading_lane);
+    let raw_trailing = raw_lane_domain_observation_summaries(network, trailing_lane);
     let baseline_context = match (leading_baseline, trailing_baseline) {
         (Some(leading), Some(trailing)) => format!(
             "; baselines leading {}/{} trailing {}/{}",
@@ -2061,8 +1589,12 @@ fn wait_for_independent_lane_application_progress_with_baseline(
         ),
         _ => String::new(),
     };
+    let expected = match kind {
+        LaneDomainObservationKind::Committed => "embedded lane quorum",
+        LaneDomainObservationKind::Applied => "applied lane status",
+    };
     Err(eyre!(
-        "{context}: timed out waiting for observable applied committed lane-block evidence; expected lane {} dataspace {} and lane {} dataspace {} to publish applied lane status{baseline_context}; last leading observations {last_leading:?}; last trailing observations {last_trailing:?}; raw leading {raw_leading:?}; raw trailing {raw_trailing:?}{suffix}",
+        "{context}: timed out waiting for observable {kind:?} committed lane-block evidence; expected lane {} dataspace {} and lane {} dataspace {} to publish {expected}{baseline_context}; last leading observations {last_leading:?}; last trailing observations {last_trailing:?}; raw leading {raw_leading:?}; raw trailing {raw_trailing:?}{suffix}",
         leading_lane.0.as_u32(),
         leading_lane.1.as_u64(),
         trailing_lane.0.as_u32(),
@@ -2084,25 +1616,21 @@ fn wait_for_independent_lane_payload_ownership_progress(
     // Require observability here and leave quorum enforcement to the committed
     // lane-block QC gate below.
     let quorum_required = 1;
-    let started = Instant::now();
+    let mut wait = WaitState::new(LANE_PROGRESS_WAIT_TIMEOUT);
     let mut last_leading = Vec::new();
     let mut last_trailing = Vec::new();
-    let mut last_error: Option<String> = None;
-    let mut poll_count = 0;
-    while started.elapsed() <= LANE_PROGRESS_WAIT_TIMEOUT {
+    while wait.active() {
         last_leading = lane_payload_ownership_progress_observations(
             network,
             status_client,
-            leading_lane.0,
-            leading_lane.1,
-            &mut last_error,
+            leading_lane,
+            &mut wait.last_error,
         );
         last_trailing = lane_payload_ownership_progress_observations(
             network,
             status_client,
-            trailing_lane.0,
-            trailing_lane.1,
-            &mut last_error,
+            trailing_lane,
+            &mut wait.last_error,
         );
         let leading_progress =
             quorum_lane_payload_ownership_progress(&last_leading, quorum_required);
@@ -2114,31 +1642,20 @@ fn wait_for_independent_lane_payload_ownership_progress(
         {
             return Ok((leading, trailing));
         }
-        if should_submit_tick(poll_count, SETUP_BARRIER_TICK_EVERY_POLLS) {
-            submit_wait_ticks(
-                leading_tick_submitters,
-                context,
-                poll_count,
-                started,
-                LANE_PROGRESS_WAIT_TIMEOUT,
-                &mut last_error,
-            );
-            submit_wait_ticks(
-                trailing_tick_submitters,
-                context,
-                poll_count,
-                started,
-                LANE_PROGRESS_WAIT_TIMEOUT,
-                &mut last_error,
-            );
-        }
-        poll_count = poll_count.saturating_add(1);
-        thread::sleep(STATUS_POLL_INTERVAL);
+        wait.submit_ticks(
+            leading_tick_submitters,
+            context,
+            SETUP_BARRIER_TICK_EVERY_POLLS,
+        );
+        wait.submit_ticks(
+            trailing_tick_submitters,
+            context,
+            SETUP_BARRIER_TICK_EVERY_POLLS,
+        );
+        wait.next_poll();
     }
 
-    let suffix = last_error
-        .map(|err| format!("; last status query/tick error: {err}"))
-        .unwrap_or_default();
+    let suffix = wait.error_suffix("status query/tick");
     Err(eyre!(
         "{context}: timed out waiting for observable independent lane-payload ownership progress; expected lane {} dataspace {} and lane {} dataspace {} to publish non-empty lane-local ownership; last leading observations {last_leading:?}; last trailing observations {last_trailing:?}{suffix}",
         leading_lane.0.as_u32(),
@@ -2320,112 +1837,61 @@ async fn submit_transaction_with_route_observation(
     observed.ok_or_else(|| eyre!("{context}: timed out observing queued transaction route"))
 }
 
-fn wait_for_expected_balances(
-    expectations: &[BalanceExpectation<'_>],
-    context: &str,
-) -> Result<()> {
-    wait_for_expected_balances_with_timeout(expectations, context, STATUS_WAIT_TIMEOUT)
-}
-
-struct BalanceExpectation<'a> {
-    client: &'a Client,
-    asset_id: &'a AssetId,
-    expected: Quantity,
-}
-
 struct BalanceExpectationAcrossClients<'a> {
     clients: &'a [Client],
     asset_id: &'a AssetId,
     expected: Quantity,
 }
 
-fn total_balance_observer_request_slots(client_counts: impl IntoIterator<Item = usize>) -> usize {
+fn wait_for_cross_dataspace_balances_across_sources(
+    sources: [ClientSource<'_>; 4],
+    assets: [&AssetId; 4],
+    expected: [Quantity; 4],
+    tick_submitters: &[Client],
+    context: &str,
+    timeout_duration: Duration,
+) -> Result<()> {
+    let clients = sources.map(ClientSource::clients);
+    let expectations = std::array::from_fn(|index| BalanceExpectationAcrossClients {
+        clients: &clients[index],
+        asset_id: assets[index],
+        expected: expected[index].clone(),
+    });
+    wait_for_expected_balances_across_clients_with_tick_submitters_timeout(
+        tick_submitters,
+        &expectations,
+        context,
+        timeout_duration,
+    )
+}
+
+fn total_balance_observer_request_slots(client_counts: [usize; 4]) -> usize {
     client_counts
         .into_iter()
         .map(|client_count| client_count.max(1))
         .sum()
 }
 
-fn wait_for_expected_balances_with_timeout(
-    expectations: &[BalanceExpectation<'_>],
-    context: &str,
-    timeout_duration: Duration,
-) -> Result<()> {
-    let started = Instant::now();
-    let mut last_observed = Vec::with_capacity(expectations.len());
-    let mut last_error: Option<String> = None;
-    while started.elapsed() <= timeout_duration {
-        last_observed.clear();
-        let mut all_match = true;
-        let expectation_count = expectations.len();
-        for (index, expectation) in expectations.iter().enumerate() {
-            let mut client = expectation.client.clone();
-            client.torii_request_timeout =
-                client
-                    .torii_request_timeout
-                    .min(bounded_observer_request_timeout(
-                        started,
-                        timeout_duration,
-                        expectation_count.saturating_sub(index),
-                    ));
-            let observed = match asset_balance_variants(&client, expectation.asset_id) {
-                Ok(observed) => observed,
-                Err(err) => {
-                    last_error = Some(render_error_with_debug(&err));
-                    all_match = false;
-                    break;
-                }
-            };
-            if !observed.iter().any(|value| value == &expectation.expected) {
-                all_match = false;
-            }
-            last_observed.push((expectation.asset_id.clone(), observed));
-        }
-        if all_match {
-            return Ok(());
-        }
-        thread::sleep(STATUS_POLL_INTERVAL);
-    }
-    let suffix = last_error
-        .map(|err| format!("; last balance query error: {err}"))
-        .unwrap_or_default();
-    Err(eyre!(
-        "{context}: timed out waiting for expected balances; last observed {last_observed:?}{suffix}"
-    ))
-}
-
 fn wait_for_expected_balances_across_clients_with_tick_submitters_timeout(
     tick_submitters: &[Client],
-    expectations: &[BalanceExpectationAcrossClients<'_>],
+    expectations: &[BalanceExpectationAcrossClients<'_>; 4],
     context: &str,
     timeout_duration: Duration,
 ) -> Result<()> {
-    let started = Instant::now();
+    let mut wait = WaitState::new(timeout_duration);
     let mut last_observed = Vec::with_capacity(expectations.len());
-    let mut last_error: Option<String> = None;
-    let mut poll_count = 0;
-    while started.elapsed() <= timeout_duration {
-        if should_submit_tick(poll_count, SETUP_BARRIER_TICK_EVERY_POLLS) {
-            submit_wait_ticks(
-                tick_submitters,
-                context,
-                poll_count,
-                started,
-                timeout_duration,
-                &mut last_error,
-            );
-        }
+    while wait.active() {
+        wait.submit_ticks(tick_submitters, context, SETUP_BARRIER_TICK_EVERY_POLLS);
         last_observed.clear();
         let mut all_match = true;
-        let total_request_slots = total_balance_observer_request_slots(
-            expectations
-                .iter()
-                .map(|expectation| expectation.clients.len()),
-        );
+        let total_request_slots =
+            total_balance_observer_request_slots(std::array::from_fn(|index| {
+                expectations[index].clients.len()
+            }));
         let mut remaining_request_slots = total_request_slots;
         for expectation in expectations {
             if expectation.clients.is_empty() {
-                last_error = Some(format!(
+                wait.last_error = Some(format!(
                     "no balance observer clients for {}",
                     expectation.asset_id.canonical_literal()
                 ));
@@ -2438,29 +1904,21 @@ fn wait_for_expected_balances_across_clients_with_tick_submitters_timeout(
             let mut observed_for_expectation = Vec::with_capacity(expectation.clients.len());
             for (client_index, client) in expectation.clients.iter().enumerate() {
                 let mut client = client.clone();
-                client.torii_request_timeout =
-                    client
-                        .torii_request_timeout
-                        .min(bounded_observer_request_timeout(
-                            started,
-                            timeout_duration,
-                            remaining_request_slots,
-                        ));
+                client.torii_request_timeout = client
+                    .torii_request_timeout
+                    .min(wait.request_timeout(remaining_request_slots));
                 remaining_request_slots = remaining_request_slots.saturating_sub(1);
-                match asset_balance_variants(&client, expectation.asset_id) {
+                match asset_balance(&client, expectation.asset_id) {
                     Ok(observed) => {
-                        let observed_matches =
-                            observed.iter().any(|value| value == &expectation.expected);
-                        observed_for_expectation
-                            .push(format!("client#{client_index}:{observed:?}"));
-                        if observed_matches {
+                        observed_for_expectation.push(format!("client#{client_index}:{observed}"));
+                        if observed == expectation.expected.clone() {
                             expectation_matches = true;
                             break;
                         }
                     }
                     Err(err) => {
                         let rendered_error = render_error_with_debug(&err);
-                        last_error = Some(rendered_error.clone());
+                        wait.last_error = Some(rendered_error.clone());
                         observed_for_expectation
                             .push(format!("client#{client_index}:error:{rendered_error}"));
                     }
@@ -2474,164 +1932,36 @@ fn wait_for_expected_balances_across_clients_with_tick_submitters_timeout(
         if all_match {
             return Ok(());
         }
-        poll_count = poll_count.saturating_add(1);
-        thread::sleep(STATUS_POLL_INTERVAL);
+        wait.next_poll();
     }
-    let suffix = last_error
-        .map(|err| format!("; last balance query error: {err}"))
-        .unwrap_or_default();
+    let suffix = wait.error_suffix("balance query");
     Err(eyre!(
         "{context}: timed out waiting for expected balances across clients with tick assist; last observed {last_observed:?}{suffix}"
     ))
 }
 
-fn wait_for_expected_balances_with_tick_timeout(
-    tick_submitter: &Client,
-    expectations: &[BalanceExpectation<'_>],
-    context: &str,
-    timeout_duration: Duration,
-) -> Result<()> {
-    wait_for_expected_balances_with_tick_submitters_timeout(
-        std::slice::from_ref(tick_submitter),
-        expectations,
-        context,
-        timeout_duration,
-    )
-}
-
-fn wait_for_expected_balances_with_tick_submitters_timeout(
-    tick_submitters: &[Client],
-    expectations: &[BalanceExpectation<'_>],
-    context: &str,
-    timeout_duration: Duration,
-) -> Result<()> {
-    let started = Instant::now();
-    let mut last_observed = Vec::with_capacity(expectations.len());
-    let mut last_error: Option<String> = None;
-    let mut poll_count = 0;
-    while started.elapsed() <= timeout_duration {
-        if should_submit_tick(poll_count, SETUP_BARRIER_TICK_EVERY_POLLS) {
-            submit_wait_ticks(
-                tick_submitters,
-                context,
-                poll_count,
-                started,
-                timeout_duration,
-                &mut last_error,
-            );
-        }
-        last_observed.clear();
-        let mut all_match = true;
-        let expectation_count = expectations.len();
-        for (index, expectation) in expectations.iter().enumerate() {
-            let mut client = expectation.client.clone();
-            client.torii_request_timeout =
-                client
-                    .torii_request_timeout
-                    .min(bounded_observer_request_timeout(
-                        started,
-                        timeout_duration,
-                        expectation_count.saturating_sub(index),
-                    ));
-            let observed = match asset_balance_variants(&client, expectation.asset_id) {
-                Ok(observed) => observed,
-                Err(err) => {
-                    last_error = Some(render_error_with_debug(&err));
-                    all_match = false;
-                    break;
-                }
-            };
-            if !observed.iter().any(|value| value == &expectation.expected) {
-                all_match = false;
-            }
-            last_observed.push((expectation.asset_id.clone(), observed));
-        }
-        if all_match {
-            return Ok(());
-        }
-        poll_count = poll_count.saturating_add(1);
-        thread::sleep(STATUS_POLL_INTERVAL);
-    }
-    let suffix = last_error
-        .map(|err| format!("; last balance query error: {err}"))
-        .unwrap_or_default();
-    let bucket_context = expectations
-        .iter()
-        .enumerate()
-        .map(|(index, expectation)| {
-            let mut client = expectation.client.clone();
-            client.torii_request_timeout =
-                client
-                    .torii_request_timeout
-                    .min(bounded_observer_request_timeout(
-                        started,
-                        timeout_duration,
-                        expectations.len().saturating_sub(index),
-                    ));
-            let matches = client
-                .query(FindAssets::new())
-                .execute_all()
-                .map(|assets: Vec<Asset>| {
-                    assets
-                        .into_iter()
-                        .filter(|asset| {
-                            asset.id.definition() == expectation.asset_id.definition()
-                                && asset.id.account() == expectation.asset_id.account()
-                        })
-                        .map(|asset| format!("{}={}", asset.id.canonical_literal(), asset.value()))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_else(|err| {
-                    vec![format!("query error: {}", render_error_with_debug(&err))]
-                });
-            format!(
-                "{} => [{}]",
-                expectation.asset_id.canonical_literal(),
-                matches.join(", ")
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    Err(eyre!(
-        "{context}: timed out waiting for expected balances with tick assist; last observed {last_observed:?}; buckets {bucket_context}{suffix}"
-    ))
-}
-
 fn wait_for_account_permissions_across_clients(
     tick_submitters: &[Client],
-    mut clients_factory: impl FnMut() -> Vec<Client>,
+    client_sources: [ClientSource<'_>; 3],
     account_id: &AccountId,
     required_permissions: &[Permission],
     context: &str,
 ) -> Result<()> {
-    let started = Instant::now();
+    let mut wait = WaitState::new(PERMISSION_VISIBILITY_WAIT_TIMEOUT);
     let mut last_observed = Vec::new();
-    let mut last_error: Option<String> = None;
-    let mut poll_count = 0;
-    while started.elapsed() <= PERMISSION_VISIBILITY_WAIT_TIMEOUT {
-        if should_submit_tick(poll_count, SETUP_BARRIER_TICK_EVERY_POLLS) {
-            submit_wait_ticks(
-                tick_submitters,
-                context,
-                poll_count,
-                started,
-                PERMISSION_VISIBILITY_WAIT_TIMEOUT,
-                &mut last_error,
-            );
-        }
+    while wait.active() {
+        wait.submit_ticks(tick_submitters, context, SETUP_BARRIER_TICK_EVERY_POLLS);
         let mut observed = Vec::new();
         let mut saw_success = false;
-        let clients = clients_factory();
+        let clients = client_sources
+            .into_iter()
+            .flat_map(ClientSource::clients)
+            .collect::<Vec<_>>();
         let client_count = clients.len();
         for (index, mut client) in clients.into_iter().enumerate() {
-            client.torii_request_timeout =
-                client
-                    .torii_request_timeout
-                    .min(bounded_observer_request_timeout(
-                        started,
-                        PERMISSION_VISIBILITY_WAIT_TIMEOUT,
-                        client_count.saturating_sub(index),
-                    ));
+            client.torii_request_timeout = client
+                .torii_request_timeout
+                .min(wait.request_timeout(client_count.saturating_sub(index)));
             match client
                 .query(FindPermissionsByAccountId::new(account_id.clone()))
                 .execute_all()
@@ -2645,7 +1975,7 @@ fn wait_for_account_permissions_across_clients(
                     }
                 }
                 Err(err) => {
-                    last_error = Some(render_error_with_debug(&err));
+                    wait.last_error = Some(render_error_with_debug(&err));
                 }
             }
         }
@@ -2658,62 +1988,13 @@ fn wait_for_account_permissions_across_clients(
                 return Ok(());
             }
         }
-        poll_count = poll_count.saturating_add(1);
-        thread::sleep(STATUS_POLL_INTERVAL);
+        wait.next_poll();
     }
-    let suffix = last_error
-        .map(|err| format!("; last permission query error: {err}"))
-        .unwrap_or_default();
+    let suffix = wait.error_suffix("permission query");
     Err(eyre!(
         "{context}: timed out after {:?} waiting for permissions on {account_id}; required {required_permissions:?}; last observed {last_observed:?}{suffix}",
         PERMISSION_VISIBILITY_WAIT_TIMEOUT
     ))
-}
-
-fn lane_validator_snapshot(
-    snapshot: &JsonValue,
-    context: &str,
-) -> Result<(usize, BTreeSet<ExpectedLaneValidatorBinding>)> {
-    let root = snapshot
-        .as_object()
-        .ok_or_else(|| eyre!("{context}: lane validator response is not an object"))?;
-    let total = root
-        .get("total")
-        .and_then(JsonValue::as_u64)
-        .ok_or_else(|| eyre!("{context}: lane validator response is missing total"))?;
-    let items = root
-        .get("items")
-        .and_then(JsonValue::as_array)
-        .ok_or_else(|| eyre!("{context}: lane validator response is missing items"))?;
-
-    let mut active = BTreeSet::new();
-    for item in items {
-        let entry = item
-            .as_object()
-            .ok_or_else(|| eyre!("{context}: validator entry is not an object"))?;
-        let validator = entry
-            .get("validator")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| eyre!("{context}: validator entry missing validator literal"))?;
-        let peer_id = entry
-            .get("peer_id")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| eyre!("{context}: validator entry missing peer_id literal"))?;
-        let status_type = entry
-            .get("status")
-            .and_then(JsonValue::as_object)
-            .and_then(|status| status.get("type"))
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| eyre!("{context}: validator entry missing status.type"))?;
-        if status_type == "Active" {
-            active.insert(ExpectedLaneValidatorBinding {
-                validator: validator.to_owned(),
-                peer_id: peer_id.to_owned(),
-            });
-        }
-    }
-
-    Ok((usize::try_from(total).unwrap_or(usize::MAX), active))
 }
 
 fn wait_for_active_lane_validators(
@@ -2722,11 +2003,10 @@ fn wait_for_active_lane_validators(
     expected_active: &BTreeSet<ExpectedLaneValidatorBinding>,
     context: &str,
 ) -> Result<()> {
-    let started = Instant::now();
+    let mut wait = WaitState::new(STATUS_WAIT_TIMEOUT);
     let mut last_total = 0usize;
     let mut last_active = BTreeSet::new();
-    let mut last_error = None::<String>;
-    while started.elapsed() <= STATUS_WAIT_TIMEOUT {
+    while wait.active() {
         match client.get_public_lane_validators(lane_id) {
             Ok(snapshot) => {
                 let (total, active) = lane_validator_snapshot(&snapshot, context)?;
@@ -2737,15 +2017,13 @@ fn wait_for_active_lane_validators(
                 }
             }
             Err(err) => {
-                last_error = Some(render_error_with_debug(&err));
+                wait.last_error = Some(render_error_with_debug(&err));
             }
         }
-        thread::sleep(STATUS_POLL_INTERVAL);
+        wait.next_poll();
     }
 
-    let suffix = last_error
-        .map(|err| format!("; last query error: {err}"))
-        .unwrap_or_default();
+    let suffix = wait.error_suffix("query");
     Err(eyre!(
         "{context}: timed out waiting for active validators on lane {lane_id}; expected total {} active {:?}, observed total {} active {:?}{suffix}",
         expected_active.len(),
@@ -2753,59 +2031,6 @@ fn wait_for_active_lane_validators(
         last_total,
         last_active
     ))
-}
-
-fn leader_or_highest_height_peer_index(
-    network: &sandbox::SerializedNetwork,
-    status_client: &Client,
-) -> usize {
-    let peers = network.peers();
-    if peers.is_empty() {
-        return 0;
-    }
-
-    if let Ok(status) = status_client.get_sumeragi_status() {
-        if let Ok(index) = usize::try_from(status.leader) {
-            if index < peers.len() {
-                let leader_height = peers[index]
-                    .client()
-                    .get_sumeragi_status()
-                    .map(|status| status.last_committed_height)
-                    .unwrap_or(0);
-                if leader_height.saturating_add(1) >= status.last_committed_height {
-                    return index;
-                }
-            }
-        }
-    }
-
-    peers
-        .iter()
-        .enumerate()
-        .fold((0usize, 0u64), |best, (index, peer)| {
-            let observed_height = peer
-                .client()
-                .get_sumeragi_status()
-                .map(|status| status.last_committed_height)
-                .unwrap_or(0);
-            if observed_height >= best.1 {
-                (index, observed_height)
-            } else {
-                best
-            }
-        })
-        .0
-}
-
-fn lane_bounded_peer_index(
-    network: &sandbox::SerializedNetwork,
-    status_client: &Client,
-    lane_index: u32,
-) -> usize {
-    lane_bounded_peer_indices(network, status_client, lane_index)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| leader_or_highest_height_peer_index(network, status_client))
 }
 
 fn lane_bounded_peer_indices(
@@ -2853,17 +2078,6 @@ fn lane_bounded_peer_indices(
     ranked.into_iter().map(|(index, _, _)| index).collect()
 }
 
-fn leader_targeted_client_for_lane(
-    network: &sandbox::SerializedNetwork,
-    status_client: &Client,
-    account_id: &AccountId,
-    private_key: &PrivateKey,
-    lane_index: u32,
-) -> Client {
-    let index = lane_bounded_peer_index(network, status_client, lane_index);
-    network.peers()[index].client_for(account_id, private_key.clone())
-}
-
 fn lane_targeted_clients_for_lane(
     network: &sandbox::SerializedNetwork,
     status_client: &Client,
@@ -2875,6 +2089,80 @@ fn lane_targeted_clients_for_lane(
         .into_iter()
         .map(|index| network.peers()[index].client_for(account_id, private_key.clone()))
         .collect()
+}
+
+#[derive(Clone, Copy)]
+enum ClientSource<'a> {
+    Lane(
+        &'a sandbox::SerializedNetwork,
+        &'a Client,
+        &'a AccountId,
+        &'a PrivateKey,
+        u32,
+    ),
+    Fixed(&'a [Client]),
+}
+
+impl<'a> ClientSource<'a> {
+    fn lane(
+        network: &'a sandbox::SerializedNetwork,
+        status_client: &'a Client,
+        account_id: &'a AccountId,
+        private_key: &'a PrivateKey,
+        lane_index: u32,
+    ) -> Self {
+        Self::Lane(network, status_client, account_id, private_key, lane_index)
+    }
+
+    fn alice(
+        network: &'a sandbox::SerializedNetwork,
+        status_client: &'a Client,
+        lane_index: u32,
+    ) -> Self {
+        Self::lane(
+            network,
+            status_client,
+            &ALICE_ID,
+            ALICE_KEYPAIR.private_key(),
+            lane_index,
+        )
+    }
+
+    fn bob(
+        network: &'a sandbox::SerializedNetwork,
+        status_client: &'a Client,
+        lane_index: u32,
+    ) -> Self {
+        Self::lane(
+            network,
+            status_client,
+            &BOB_ID,
+            BOB_KEYPAIR.private_key(),
+            lane_index,
+        )
+    }
+
+    fn clients(self) -> Vec<Client> {
+        match self {
+            Self::Lane(network, status_client, account_id, private_key, lane_index) => {
+                lane_targeted_clients_for_lane(
+                    network,
+                    status_client,
+                    account_id,
+                    private_key,
+                    lane_index,
+                )
+            }
+            Self::Fixed(clients) => clients.to_vec(),
+        }
+    }
+
+    fn leader(self) -> Client {
+        self.clients()
+            .into_iter()
+            .next()
+            .expect("client source must contain a leader")
+    }
 }
 
 fn duration_min_avg_max_secs(samples: &[Duration]) -> Option<(f64, f64, f64)> {
@@ -2983,29 +2271,23 @@ fn query_committed_tx_outcome(
 }
 
 fn wait_for_committed_tx_outcome_across_clients(
-    mut clients_factory: impl FnMut() -> Vec<Client>,
+    clients_source: ClientSource<'_>,
     entry_hash: HashOf<TransactionEntrypoint>,
     context: &str,
     timeout_duration: Duration,
 ) -> Result<CommittedTxOutcome> {
-    let started = Instant::now();
-    let mut last_error: Option<String> = None;
+    let mut wait = WaitState::new(timeout_duration);
     let mut last_observed = Vec::new();
-    while started.elapsed() <= timeout_duration {
-        let clients = clients_factory();
+    while wait.active() {
+        let clients = clients_source.clients();
         let client_count = clients.len();
         let quorum_required = commit_quorum_from_len(client_count).max(1);
         let mut observed_outcomes = Vec::new();
         last_observed.clear();
         for (index, mut client) in clients.into_iter().enumerate() {
-            client.torii_request_timeout =
-                client
-                    .torii_request_timeout
-                    .min(bounded_observer_request_timeout(
-                        started,
-                        timeout_duration,
-                        client_count.saturating_sub(index),
-                    ));
+            client.torii_request_timeout = client
+                .torii_request_timeout
+                .min(wait.request_timeout(client_count.saturating_sub(index)));
             match query_committed_tx_outcome(&client, &entry_hash) {
                 Ok(Some(outcome)) => {
                     last_observed.push(format!("{outcome:?}"));
@@ -3020,29 +2302,27 @@ fn wait_for_committed_tx_outcome_across_clients(
                     last_observed.push("none".to_owned());
                 }
                 Err(err) => {
-                    last_error = Some(err.to_string());
+                    wait.last_error = Some(err.to_string());
                     last_observed.push(format!("error:{err}"));
                 }
             }
         }
-        thread::sleep(STATUS_POLL_INTERVAL);
+        wait.next_poll();
     }
-    let suffix = last_error
-        .map(|err| format!("; last tx history query error: {err}"))
-        .unwrap_or_default();
+    let suffix = wait.error_suffix("tx history query");
     Err(eyre!(
         "{context}: timed out waiting for committed transaction outcome quorum for transaction {entry_hash}; last observed {last_observed:?}{suffix}"
     ))
 }
 
 fn wait_for_committed_success_across_clients(
-    clients_factory: impl FnMut() -> Vec<Client>,
+    clients_source: ClientSource<'_>,
     entry_hash: HashOf<TransactionEntrypoint>,
     context: &str,
     timeout_duration: Duration,
 ) -> Result<()> {
     match wait_for_committed_tx_outcome_across_clients(
-        clients_factory,
+        clients_source,
         entry_hash.clone(),
         context,
         timeout_duration,
@@ -3055,13 +2335,13 @@ fn wait_for_committed_success_across_clients(
 }
 
 fn wait_for_committed_rejection_reason_across_clients(
-    clients_factory: impl FnMut() -> Vec<Client>,
+    clients_source: ClientSource<'_>,
     entry_hash: HashOf<TransactionEntrypoint>,
     context: &str,
     timeout_duration: Duration,
 ) -> Result<String> {
     match wait_for_committed_tx_outcome_across_clients(
-        clients_factory,
+        clients_source,
         entry_hash.clone(),
         context,
         timeout_duration,
@@ -3074,13 +2354,13 @@ fn wait_for_committed_rejection_reason_across_clients(
 }
 
 fn submit_transaction_across_clients(
-    mut clients_factory: impl FnMut() -> Vec<Client>,
+    clients_source: ClientSource<'_>,
     transaction: &SignedTransaction,
     context: &str,
     request_timeout: Duration,
 ) -> Result<HashOf<SignedTransaction>> {
     let mut last_error: Option<String> = None;
-    let clients = clients_factory();
+    let clients = clients_source.clients();
     ensure!(
         !clients.is_empty(),
         "{context}: no clients available for transaction submission"
@@ -3103,7 +2383,7 @@ fn submit_transaction_across_clients(
 }
 
 fn grant_exact_dvp_consents_across_clients(
-    mut clients_factory: impl FnMut() -> Vec<Client>,
+    clients_source: ClientSource<'_>,
     settlements: &[(&DvpIsi, AssetId)],
     grantee: &AccountId,
     context: &str,
@@ -3112,7 +2392,8 @@ fn grant_exact_dvp_consents_across_clients(
         !settlements.is_empty(),
         "{context}: at least one exact settlement consent is required"
     );
-    let builder = clients_factory()
+    let builder = clients_source
+        .clients()
         .into_iter()
         .next()
         .ok_or_else(|| eyre!("{context}: no counterparty client available"))?;
@@ -3136,13 +2417,13 @@ fn grant_exact_dvp_consents_across_clients(
     );
     let entrypoint_hash = transaction.hash_as_entrypoint();
     submit_transaction_across_clients(
-        || clients_factory(),
+        clients_source,
         &transaction,
         &format!("{context}: submit exact consent"),
         SUBMIT_ENQUEUE_REQUEST_TIMEOUT,
     )?;
     wait_for_committed_success_across_clients(
-        || clients_factory(),
+        clients_source,
         entrypoint_hash,
         &format!("{context}: wait for exact consent"),
         BLOCKING_CONFIRMATION_TIMEOUT,
@@ -3195,21 +2476,15 @@ fn wait_for_entrypoints_committed_once_on_all_peers(
     entrypoint_hashes: &[HashOf<TransactionEntrypoint>],
     context: &str,
 ) -> Result<()> {
-    let started = Instant::now();
+    let mut wait = WaitState::new(LANE_PROGRESS_WAIT_TIMEOUT);
     let mut last_observed = Vec::new();
-    while started.elapsed() <= LANE_PROGRESS_WAIT_TIMEOUT {
+    while wait.active() {
         last_observed.clear();
         let mut converged_peers = 0usize;
-        for (peer_index, peer) in network.peers().iter().enumerate() {
-            let mut client = peer.client();
-            client.torii_request_timeout =
-                client
-                    .torii_request_timeout
-                    .min(bounded_observer_request_timeout(
-                        started,
-                        LANE_PROGRESS_WAIT_TIMEOUT,
-                        network.peers().len().saturating_sub(peer_index),
-                    ));
+        let indices = (0..network.peers().len()).collect();
+        for (peer_index, client) in
+            bounded_peer_clients(network, indices, wait.started, wait.timeout)
+        {
             match entrypoint_occurrences(
                 &client,
                 entrypoint_hashes,
@@ -3240,7 +2515,7 @@ fn wait_for_entrypoints_committed_once_on_all_peers(
             }
             return Ok(());
         }
-        thread::sleep(STATUS_POLL_INTERVAL);
+        wait.next_poll();
     }
     Err(eyre!(
         "{context}: timed out waiting for exact-once canonical history on all {} peers; last observed {last_observed:?}",
@@ -3250,8 +2525,7 @@ fn wait_for_entrypoints_committed_once_on_all_peers(
 
 fn durable_native_participant_row(
     diagnostics: &SumeragiDiagnosticsStatus,
-    lane_id: LaneId,
-    dataspace_id: DataSpaceId,
+    scope: (LaneId, DataSpaceId),
     context: &str,
 ) -> Result<Option<SumeragiNativeAmxParticipantApplication>> {
     ensure!(
@@ -3264,14 +2538,14 @@ fn durable_native_participant_row(
     let matching = diagnostics
         .native_amx_participant_applications
         .iter()
-        .filter(|row| row.lane_id == lane_id && row.dataspace_id == dataspace_id)
+        .filter(|row| row.lane_id == scope.0 && row.dataspace_id == scope.1)
         .copied()
         .collect::<Vec<_>>();
     ensure!(
         matching.len() <= 1,
         "{context}: expected at most one active Native AMX participant row for lane {} dataspace {}, got {}",
-        lane_id.as_u32(),
-        dataspace_id.as_u64(),
+        scope.0.as_u32(),
+        scope.1.as_u64(),
         matching.len()
     );
     let Some(row) = matching.first().copied() else {
@@ -3291,14 +2565,13 @@ fn durable_native_participant_row(
 
 fn durable_native_participant_evidence_is_after_baseline(
     row: &SumeragiNativeAmxParticipantApplication,
-    lane_id: LaneId,
-    dataspace_id: DataSpaceId,
+    scope: (LaneId, DataSpaceId),
     expected_incarnation: Hash,
     baseline: Option<&SumeragiNativeAmxParticipantApplication>,
     minimum_application_block_height_exclusive: Option<u64>,
 ) -> Result<bool> {
     ensure!(
-        row.lane_id == lane_id && row.dataspace_id == dataspace_id,
+        row.lane_id == scope.0 && row.dataspace_id == scope.1,
         "Native AMX participant evidence belongs to another route"
     );
     ensure!(
@@ -3324,8 +2597,8 @@ fn durable_native_participant_evidence_is_after_baseline(
         return Ok(true);
     };
     ensure!(
-        baseline.lane_id == lane_id
-            && baseline.dataspace_id == dataspace_id
+        baseline.lane_id == scope.0
+            && baseline.dataspace_id == scope.1
             && baseline.lane_incarnation == expected_incarnation,
         "Native AMX participant baseline belongs to another route or incarnation"
     );
@@ -3351,70 +2624,61 @@ fn durable_native_participant_evidence_is_after_baseline(
 
 fn wait_for_durable_native_participant_evidence_after(
     network: &sandbox::SerializedNetwork,
-    lane_id: LaneId,
-    dataspace_id: DataSpaceId,
+    scope: (LaneId, DataSpaceId),
     expected_incarnation: Hash,
     baseline: Option<&SumeragiNativeAmxParticipantApplication>,
     minimum_application_block_height_exclusive: Option<u64>,
     context: &str,
 ) -> Result<SumeragiNativeAmxParticipantApplication> {
-    let started = Instant::now();
+    let mut wait = WaitState::new(LANE_PROGRESS_WAIT_TIMEOUT);
     let mut last_observed = Vec::new();
-    while started.elapsed() <= LANE_PROGRESS_WAIT_TIMEOUT {
+    while wait.active() {
         let mut rows = Vec::with_capacity(network.peers().len());
         last_observed.clear();
-        for (peer_index, peer) in network.peers().iter().enumerate() {
-            let mut client = peer.client();
-            client.torii_request_timeout =
-                client
-                    .torii_request_timeout
-                    .min(bounded_observer_request_timeout(
-                        started,
-                        LANE_PROGRESS_WAIT_TIMEOUT,
-                        network.peers().len().saturating_sub(peer_index),
-                    ));
+        let indices = (0..network.peers().len()).collect();
+        for (peer_index, client) in
+            bounded_peer_clients(network, indices, wait.started, wait.timeout)
+        {
             match client.get_sumeragi_diagnostics() {
-                Ok(diagnostics) => match durable_native_participant_row(
-                    &diagnostics,
-                    lane_id,
-                    dataspace_id,
-                    context,
-                ) {
-                    Ok(Some(row)) => match durable_native_participant_evidence_is_after_baseline(
-                        &row,
-                        lane_id,
-                        dataspace_id,
-                        expected_incarnation,
-                        baseline,
-                        minimum_application_block_height_exclusive,
-                    ) {
-                        Ok(true) => {
-                            last_observed.push(format!(
+                Ok(diagnostics) => {
+                    match durable_native_participant_row(&diagnostics, scope, context) {
+                        Ok(Some(row)) => {
+                            match durable_native_participant_evidence_is_after_baseline(
+                                &row,
+                                scope,
+                                expected_incarnation,
+                                baseline,
+                                minimum_application_block_height_exclusive,
+                            ) {
+                                Ok(true) => {
+                                    last_observed.push(format!(
                                 "peer#{peer_index}: durable height={} view={} source_count={} block={:?}",
                                 row.participant_height,
                                 row.participant_view,
                                 row.source_count,
                                 row.application_block_height
                             ));
-                            rows.push(row);
-                        }
-                        Ok(false) => {
-                            last_observed.push(format!(
+                                    rows.push(row);
+                                }
+                                Ok(false) => {
+                                    last_observed.push(format!(
                                 "peer#{peer_index}: durable evidence has not advanced (height={} block={:?})",
                                 row.participant_height, row.application_block_height
                             ));
-                        }
-                        Err(err) => {
-                            return Err(err).wrap_err_with(|| {
+                                }
+                                Err(err) => {
+                                    return Err(err).wrap_err_with(|| {
                                 format!("{context}: peer {peer_index} Native participant evidence")
                             });
+                                }
+                            }
                         }
-                    },
-                    Ok(None) => {
-                        last_observed.push(format!("peer#{peer_index}: not durable"));
+                        Ok(None) => {
+                            last_observed.push(format!("peer#{peer_index}: not durable"));
+                        }
+                        Err(err) => return Err(err),
                     }
-                    Err(err) => return Err(err),
-                },
+                }
                 Err(err) => {
                     last_observed.push(format!("peer#{peer_index}: diagnostics error={err}"));
                 }
@@ -3428,7 +2692,7 @@ fn wait_for_durable_native_participant_evidence_after(
             );
             return Ok(expected);
         }
-        thread::sleep(STATUS_POLL_INTERVAL);
+        wait.next_poll();
     }
     Err(eyre!(
         "{context}: timed out waiting for strictly newer durable Native AMX participant evidence on all {} peers; last observed {last_observed:?}",
@@ -3586,6 +2850,80 @@ fn all_peers_have_lane_storage_profile(
         .all(|ids| ids == &expected))
 }
 
+#[derive(Clone, Copy)]
+enum AutoscaleEndpointExpectation<'a> {
+    Baseline,
+    Expanded,
+    Recreated(&'a LaneIncarnationMarkerV3),
+}
+
+fn autoscale_endpoints_ready(
+    network: &sandbox::SerializedNetwork,
+    expectation: AutoscaleEndpointExpectation<'_>,
+) -> (bool, Vec<String>) {
+    let mut all_ready = true;
+    let mut observations = Vec::with_capacity(network.peers().len());
+    for (index, peer) in network.peers().iter().enumerate() {
+        match (
+            peer.client().get_sumeragi_status(),
+            peer.client().get_sumeragi_diagnostics(),
+        ) {
+            (Ok(status), Ok(diagnostics)) => {
+                let governance = diagnostics
+                    .lane_governance
+                    .iter()
+                    .filter(|row| row.lane_id == AUTOSCALE_SCOPE.0)
+                    .collect::<Vec<_>>();
+                let committed = diagnostics
+                    .committed_lane_blocks
+                    .iter()
+                    .filter(|row| row.lane_id == AUTOSCALE_SCOPE.0)
+                    .count();
+                let ready = status.validate().is_ok()
+                    && !status.restart_required
+                    && match expectation {
+                        AutoscaleEndpointExpectation::Baseline => {
+                            governance.is_empty() && committed == 0
+                        }
+                        AutoscaleEndpointExpectation::Expanded => {
+                            governance.len() == 1
+                                && governance[0].alias
+                                    == format!("elastic-lane-{AUTOSCALE_LANE_INDEX}")
+                        }
+                        AutoscaleEndpointExpectation::Recreated(marker) => {
+                            status.last_committed_height >= marker.activation_height
+                                && governance.len() == 1
+                                && governance[0].alias
+                                    == format!("elastic-lane-{AUTOSCALE_LANE_INDEX}")
+                                && recreated_autoscale_lane_diagnostics_ready(
+                                    &diagnostics,
+                                    (marker.lane_id, AUTOSCALE_SCOPE.1),
+                                    marker.incarnation,
+                                )
+                        }
+                    };
+                all_ready &= ready;
+                observations.push(format!(
+                    "peer#{index}:height={} restart={} governance={} committed={} ready={ready}",
+                    status.last_committed_height,
+                    status.restart_required,
+                    governance.len(),
+                    committed,
+                ));
+            }
+            (status, diagnostics) => {
+                all_ready = false;
+                observations.push(format!(
+                    "peer#{index}:status={:?} diagnostics={:?}",
+                    status.as_ref().err().map(ToString::to_string),
+                    diagnostics.as_ref().err().map(ToString::to_string),
+                ));
+            }
+        }
+    }
+    (all_ready, observations)
+}
+
 fn wait_for_autoscale_baseline(network: &sandbox::SerializedNetwork, context: &str) -> Result<()> {
     let started = Instant::now();
     let mut last_storage = Vec::new();
@@ -3596,51 +2934,9 @@ fn wait_for_autoscale_baseline(network: &sandbox::SerializedNetwork, context: &s
             .iter()
             .map(active_lane_storage_ids)
             .collect::<Result<Vec<_>>>()?;
-        last_diagnostics.clear();
-        let mut endpoints_ready = true;
-        for (index, peer) in network.peers().iter().enumerate() {
-            let client = peer.client();
-            match (
-                client.get_sumeragi_status(),
-                client.get_sumeragi_diagnostics(),
-            ) {
-                (Ok(status), Ok(diagnostics)) => {
-                    if let Err(err) = status.validate() {
-                        endpoints_ready = false;
-                        last_diagnostics.push(format!("peer#{index}:invalid-status={err:?}"));
-                        continue;
-                    }
-                    let elastic_governance = diagnostics
-                        .lane_governance
-                        .iter()
-                        .filter(|row| row.lane_id == LaneId::new(AUTOSCALE_LANE_INDEX))
-                        .count();
-                    let elastic_blocks = diagnostics
-                        .committed_lane_blocks
-                        .iter()
-                        .filter(|row| row.lane_id == LaneId::new(AUTOSCALE_LANE_INDEX))
-                        .count();
-                    if status.restart_required || elastic_governance != 0 || elastic_blocks != 0 {
-                        endpoints_ready = false;
-                    }
-                    last_diagnostics.push(format!(
-                        "peer#{index}:height={} restart={} elastic_governance={} elastic_blocks={}",
-                        status.last_committed_height,
-                        status.restart_required,
-                        elastic_governance,
-                        elastic_blocks
-                    ));
-                }
-                (status, diagnostics) => {
-                    endpoints_ready = false;
-                    last_diagnostics.push(format!(
-                        "peer#{index}:status={:?} diagnostics={:?}",
-                        status.as_ref().err().map(ToString::to_string),
-                        diagnostics.as_ref().err().map(ToString::to_string)
-                    ));
-                }
-            }
-        }
+        let (endpoints_ready, observations) =
+            autoscale_endpoints_ready(network, AutoscaleEndpointExpectation::Baseline);
+        last_diagnostics = observations;
         if endpoints_ready
             && last_storage
                 .iter()
@@ -3822,7 +3118,7 @@ fn read_lane_incarnation_marker(path: &Path) -> Result<LaneIncarnationMarkerV3> 
         LANE_INCARNATION_MARKER_VERSION
     );
     ensure!(
-        marker.lane_id == LaneId::new(AUTOSCALE_LANE_INDEX)
+        marker.lane_id == AUTOSCALE_SCOPE.0
             && marker.incarnation.as_ref().iter().any(|byte| *byte != 0),
         "{} does not bind the live non-zero lane-3 incarnation",
         path.display()
@@ -4018,7 +3314,7 @@ fn autonomous_merge_entry(
 }
 
 fn drain_merge_entry(peer: &NetworkPeer, incarnation: Hash) -> Result<Option<MergeLedgerEntry>> {
-    let target_lane = LaneId::new(AUTOSCALE_LANE_INDEX);
+    let target_lane = AUTOSCALE_SCOPE.0;
     let matches = read_peer_merge_ledger_entries(peer)?
         .into_iter()
         .filter(|entry| {
@@ -4090,47 +3386,9 @@ fn wait_for_autoscale_expansion(
         let marker = storage_ready
             .then(|| converged_active_autoscale_marker(network))
             .transpose();
-        last_endpoints.clear();
-        let mut endpoints_ready = true;
-        for (index, peer) in network.peers().iter().enumerate() {
-            let client = peer.client();
-            match (
-                client.get_sumeragi_status(),
-                client.get_sumeragi_diagnostics(),
-            ) {
-                (Ok(status), Ok(diagnostics)) => {
-                    let governance_rows = diagnostics
-                        .lane_governance
-                        .iter()
-                        .filter(|row| row.lane_id == LaneId::new(AUTOSCALE_LANE_INDEX))
-                        .collect::<Vec<_>>();
-                    if status.validate().is_err()
-                        || status.restart_required
-                        || governance_rows.len() != 1
-                        || governance_rows[0].alias
-                            != format!("elastic-lane-{AUTOSCALE_LANE_INDEX}")
-                    {
-                        endpoints_ready = false;
-                    }
-                    last_endpoints.push(format!(
-                        "peer#{index}:height={} governance={:?}",
-                        status.last_committed_height,
-                        governance_rows
-                            .iter()
-                            .map(|row| (&row.alias, row.manifest_required, row.manifest_ready))
-                            .collect::<Vec<_>>()
-                    ));
-                }
-                (status, diagnostics) => {
-                    endpoints_ready = false;
-                    last_endpoints.push(format!(
-                        "peer#{index}:status={:?} diagnostics={:?}",
-                        status.as_ref().err().map(ToString::to_string),
-                        diagnostics.as_ref().err().map(ToString::to_string)
-                    ));
-                }
-            }
-        }
+        let (endpoints_ready, observations) =
+            autoscale_endpoints_ready(network, AutoscaleEndpointExpectation::Expanded);
+        last_endpoints = observations;
         last_logs = network
             .peers()
             .iter()
@@ -4167,14 +3425,13 @@ fn wait_for_autoscale_expansion(
 
 fn recreated_autoscale_lane_diagnostics_ready(
     diagnostics: &SumeragiDiagnosticsStatus,
-    lane_id: LaneId,
-    dataspace_id: DataSpaceId,
+    scope: (LaneId, DataSpaceId),
     expected_incarnation: Hash,
 ) -> bool {
     let committed = diagnostics
         .committed_lane_blocks
         .iter()
-        .filter(|row| row.lane_id == lane_id)
+        .filter(|row| row.lane_id == scope.0)
         .collect::<Vec<_>>();
     if committed.is_empty()
         || committed.iter().any(|row| {
@@ -4185,7 +3442,7 @@ fn recreated_autoscale_lane_diagnostics_ready(
         return false;
     }
 
-    latest_lane_domain_progress(diagnostics, lane_id, dataspace_id).is_some_and(|latest| {
+    latest_lane_domain_progress(diagnostics, scope).is_some_and(|latest| {
         latest.lane_incarnation == expected_incarnation
             && latest.executable_payload_available
             && committed_lane_block_status_counts_as_progress(
@@ -4241,54 +3498,11 @@ fn wait_for_recreated_autoscale_lane_ready(
         } else {
             false
         };
-        last_endpoints.clear();
-        let mut endpoints_ready = true;
-        for (index, peer) in network.peers().iter().enumerate() {
-            match (
-                peer.client().get_sumeragi_status(),
-                peer.client().get_sumeragi_diagnostics(),
-            ) {
-                (Ok(status), Ok(diagnostics)) => {
-                    let governance = diagnostics
-                        .lane_governance
-                        .iter()
-                        .filter(|row| row.lane_id == expected_marker.lane_id)
-                        .collect::<Vec<_>>();
-                    let committed = diagnostics
-                        .committed_lane_blocks
-                        .iter()
-                        .filter(|row| row.lane_id == expected_marker.lane_id)
-                        .collect::<Vec<_>>();
-                    let peer_ready = status.validate().is_ok()
-                        && !status.restart_required
-                        && status.last_committed_height >= expected_marker.activation_height
-                        && governance.len() == 1
-                        && governance[0].alias == format!("elastic-lane-{AUTOSCALE_LANE_INDEX}")
-                        && recreated_autoscale_lane_diagnostics_ready(
-                            &diagnostics,
-                            expected_marker.lane_id,
-                            DataSpaceId::new(NEXUS_ID_U64),
-                            expected_marker.incarnation,
-                        );
-                    endpoints_ready &= peer_ready;
-                    last_endpoints.push(format!(
-                        "peer#{index}:height={} restart={} governance={} committed={} ready={peer_ready}",
-                        status.last_committed_height,
-                        status.restart_required,
-                        governance.len(),
-                        committed.len(),
-                    ));
-                }
-                (status, diagnostics) => {
-                    endpoints_ready = false;
-                    last_endpoints.push(format!(
-                        "peer#{index}:status={:?} diagnostics={:?}",
-                        status.as_ref().err().map(ToString::to_string),
-                        diagnostics.as_ref().err().map(ToString::to_string),
-                    ));
-                }
-            }
-        }
+        let (endpoints_ready, observations) = autoscale_endpoints_ready(
+            network,
+            AutoscaleEndpointExpectation::Recreated(expected_marker),
+        );
+        last_endpoints = observations;
         if storage_ready && marker_ready && endpoints_ready {
             return Ok(());
         }
@@ -4367,8 +3581,7 @@ fn wait_for_autoscale_autonomous_merge(
                     let execution = matching[0];
                     let descriptor = &execution.proposal.descriptor;
                     ensure!(
-                        descriptor.lane_id == LaneId::new(AUTOSCALE_LANE_INDEX)
-                            && descriptor.dataspace_id == DataSpaceId::new(NEXUS_ID_U64)
+                        (descriptor.lane_id, descriptor.dataspace_id) == AUTOSCALE_SCOPE
                             && descriptor.lane_incarnation == marker.incarnation,
                         "autonomous transaction was carried by another route or incarnation"
                     );
@@ -4437,7 +3650,7 @@ fn wait_for_active_autoscale_diagnostics_convergence(
                     let rows = diagnostics
                         .committed_lane_blocks
                         .iter()
-                        .filter(|row| row.lane_id == LaneId::new(AUTOSCALE_LANE_INDEX))
+                        .filter(|row| row.lane_id == AUTOSCALE_SCOPE.0)
                         .collect::<Vec<_>>();
                     if rows
                         .iter()
@@ -4513,7 +3726,7 @@ fn execute_autoscale_autonomous_work(
         "Torii returned another hash for autoscale autonomous work"
     );
     wait_for_committed_success_across_clients(
-        || clients.to_vec(),
+        ClientSource::Fixed(clients),
         entrypoint_hash.clone(),
         &format!("autoscale cycle {cycle}: autonomous transaction committed"),
         LANE_PROGRESS_WAIT_TIMEOUT,
@@ -4608,62 +3821,90 @@ fn validate_autoscale_drain_certificate(
         "lane-3 drain certificate carries non-empty, Native, or conflicting frontier evidence"
     );
 
-    let expected_bitmap_len = certificate.validator_set.len().div_ceil(8);
+    let signer_indices = merge_certificate_signer_indices(
+        "lane-3 drain",
+        &certificate.validator_set,
+        &certificate.signers_bitmap,
+        &certificate.signer_proofs,
+    )?;
+    verify_merge_certificate_signature(
+        "lane-3 drain",
+        &body.signature_preimage(),
+        &certificate.aggregate_signature,
+        &certificate.validator_set,
+        &signer_indices,
+        &certificate.signer_proofs,
+    )
+}
+
+fn merge_certificate_signer_indices(
+    label: &str,
+    validator_set: &[PeerId],
+    bitmap: &[u8],
+    proofs: &[MergeSignerProof],
+) -> Result<Vec<usize>> {
+    let expected_len = validator_set.len().div_ceil(8);
     ensure!(
-        certificate.signers_bitmap.len() == expected_bitmap_len,
-        "lane-3 drain signer bitmap length does not match its committee"
+        bitmap.len() == expected_len,
+        "{label} signer bitmap length mismatch"
     );
-    if certificate.validator_set.len() % 8 != 0 {
-        let used_bits = certificate.validator_set.len() % 8;
-        let padding_mask = !((1_u8 << used_bits) - 1);
+    if validator_set.len() % 8 != 0 {
+        let padding_mask = !((1_u8 << (validator_set.len() % 8)) - 1);
         ensure!(
-            certificate.signers_bitmap[expected_bitmap_len - 1] & padding_mask == 0,
-            "lane-3 drain signer bitmap has non-zero padding"
+            bitmap[expected_len - 1] & padding_mask == 0,
+            "{label} signer bitmap has non-zero padding"
         );
     }
-    let mut signer_indices = Vec::new();
-    for (byte_index, byte) in certificate.signers_bitmap.iter().copied().enumerate() {
+    let mut indices = Vec::new();
+    for (byte_index, byte) in bitmap.iter().copied().enumerate() {
         for bit in 0_u8..8 {
-            if byte & (1_u8 << bit) == 0 {
-                continue;
+            if byte & (1_u8 << bit) != 0 {
+                let index = byte_index * 8 + usize::from(bit);
+                ensure!(
+                    index < validator_set.len(),
+                    "{label} signer index is out of range"
+                );
+                indices.push(index);
             }
-            let signer_index = byte_index * 8 + usize::from(bit);
-            ensure!(
-                signer_index < certificate.validator_set.len(),
-                "lane-3 drain signer bitmap selects an out-of-range validator"
-            );
-            signer_indices.push(signer_index);
         }
     }
     ensure!(
-        signer_indices.len() >= commit_quorum_from_len(certificate.validator_set.len())
-            && certificate.signer_proofs.len() == signer_indices.len(),
-        "lane-3 drain certificate is below quorum or has unaligned signer proofs"
+        indices.len() >= commit_quorum_from_len(validator_set.len())
+            && proofs.len() == indices.len(),
+        "{label} is below quorum or has unaligned signer proofs"
     );
+    Ok(indices)
+}
+
+fn verify_merge_certificate_signature(
+    label: &str,
+    message: &[u8],
+    signature: &[u8],
+    validator_set: &[PeerId],
+    signer_indices: &[usize],
+    proofs: &[MergeSignerProof],
+) -> Result<()> {
     let mut public_keys = Vec::with_capacity(signer_indices.len());
     let mut proof_refs = Vec::with_capacity(signer_indices.len());
-    for (signer_index, proof) in signer_indices.iter().zip(&certificate.signer_proofs) {
+    for (signer_index, proof) in signer_indices.iter().zip(proofs) {
         ensure!(
             proof.signer == u32::try_from(*signer_index)?,
-            "lane-3 drain signer proof names another committee index"
+            "{label} signer proof names another validator index"
         );
-        let public_key = certificate.validator_set[*signer_index].public_key();
+        let public_key = validator_set[*signer_index].public_key();
         iroha_crypto::bls_normal_pop_verify(public_key, &proof.proof_of_possession).map_err(
-            |err| {
-                eyre!("lane-3 drain signer {signer_index} has invalid proof-of-possession: {err:?}")
-            },
+            |err| eyre!("{label} signer {signer_index} has invalid proof-of-possession: {err:?}"),
         )?;
         public_keys.push(public_key);
         proof_refs.push(proof.proof_of_possession.as_slice());
     }
     iroha_crypto::bls_normal_verify_preaggregated_same_message(
-        &body.signature_preimage(),
-        &certificate.aggregate_signature,
+        message,
+        signature,
         &public_keys,
         &proof_refs,
     )
-    .map_err(|err| eyre!("lane-3 drain aggregate signature is invalid: {err:?}"))?;
-    Ok(())
+    .map_err(|err| eyre!("{label} aggregate signature is invalid: {err:?}"))
 }
 
 async fn fetch_autoscale_bridge_finality_proof(
@@ -4818,38 +4059,12 @@ fn validate_autoscale_merge_qc(
             ),
         "merge QC message digest does not bind the exact drain carrier"
     );
-    let expected_bitmap_len = qc.validator_set.len().div_ceil(8);
-    ensure!(
-        qc.signers_bitmap.len() == expected_bitmap_len,
-        "merge QC signer bitmap length does not match its roster"
-    );
-    if qc.validator_set.len() % 8 != 0 {
-        let used_bits = qc.validator_set.len() % 8;
-        let padding_mask = !((1_u8 << used_bits) - 1);
-        ensure!(
-            qc.signers_bitmap[expected_bitmap_len - 1] & padding_mask == 0,
-            "merge QC signer bitmap has non-zero padding"
-        );
-    }
-    let mut signer_indices = Vec::new();
-    for (byte_index, byte) in qc.signers_bitmap.iter().copied().enumerate() {
-        for bit in 0_u8..8 {
-            if byte & (1_u8 << bit) == 0 {
-                continue;
-            }
-            let signer_index = byte_index * 8 + usize::from(bit);
-            ensure!(
-                signer_index < qc.validator_set.len(),
-                "merge QC signer bitmap selects an out-of-range validator"
-            );
-            signer_indices.push(signer_index);
-        }
-    }
-    ensure!(
-        signer_indices.len() >= commit_quorum_from_len(qc.validator_set.len())
-            && qc.signer_proofs.len() == signer_indices.len(),
-        "merge QC is below quorum or has unaligned signer proofs"
-    );
+    let signer_indices = merge_certificate_signer_indices(
+        "merge QC",
+        &qc.validator_set,
+        &qc.signers_bitmap,
+        &qc.signer_proofs,
+    )?;
     validate_autoscale_merge_qc_height_context_binding(
         chain_id,
         context,
@@ -4858,28 +4073,14 @@ fn validate_autoscale_merge_qc(
         &qc.validator_set,
         &signer_indices,
     )?;
-    let mut public_keys = Vec::with_capacity(signer_indices.len());
-    let mut proof_refs = Vec::with_capacity(signer_indices.len());
-    for (signer_index, proof) in signer_indices.iter().zip(&qc.signer_proofs) {
-        ensure!(
-            proof.signer == u32::try_from(*signer_index)?,
-            "merge QC signer proof names another roster index"
-        );
-        let public_key = qc.validator_set[*signer_index].public_key();
-        iroha_crypto::bls_normal_pop_verify(public_key, &proof.proof_of_possession).map_err(
-            |err| eyre!("merge QC signer {signer_index} has invalid proof-of-possession: {err:?}"),
-        )?;
-        public_keys.push(public_key);
-        proof_refs.push(proof.proof_of_possession.as_slice());
-    }
-    iroha_crypto::bls_normal_verify_preaggregated_same_message(
+    verify_merge_certificate_signature(
+        "merge QC",
         qc.message_digest.as_ref(),
         &qc.aggregate_signature,
-        &public_keys,
-        &proof_refs,
+        &qc.validator_set,
+        &signer_indices,
+        &qc.signer_proofs,
     )
-    .map_err(|err| eyre!("merge QC aggregate signature is invalid: {err:?}"))?;
-    Ok(())
 }
 
 fn validate_autoscale_retirement_evidence(
@@ -4906,8 +4107,7 @@ fn validate_autoscale_retirement_evidence(
         "drain carrier mixed the certificate with autonomous execution or lane snapshots"
     );
     ensure!(
-        intent.lane_id == LaneId::new(AUTOSCALE_LANE_INDEX)
-            && intent.dataspace_id == DataSpaceId::new(NEXUS_ID_U64)
+        (intent.lane_id, intent.dataspace_id) == AUTOSCALE_SCOPE
             && intent.lane_incarnation == marker.incarnation
             && intent.initial_frontier.matches_route(
                 intent.lane_id,
@@ -5021,46 +4221,9 @@ fn wait_for_autoscale_retirement(
             .iter()
             .map(peer_autoscale_lifecycle_log)
             .collect::<Result<Vec<_>>>();
-        last_status.clear();
-        let mut diagnostics_retired = true;
-        for (index, peer) in network.peers().iter().enumerate() {
-            match (
-                peer.client().get_sumeragi_status(),
-                peer.client().get_sumeragi_diagnostics(),
-            ) {
-                (Ok(status), Ok(diagnostics)) => {
-                    let lane_blocks = diagnostics
-                        .committed_lane_blocks
-                        .iter()
-                        .filter(|row| row.lane_id == LaneId::new(AUTOSCALE_LANE_INDEX))
-                        .count();
-                    let lane_governance = diagnostics
-                        .lane_governance
-                        .iter()
-                        .filter(|row| row.lane_id == LaneId::new(AUTOSCALE_LANE_INDEX))
-                        .count();
-                    if status.validate().is_err()
-                        || status.restart_required
-                        || lane_blocks != 0
-                        || lane_governance != 0
-                    {
-                        diagnostics_retired = false;
-                    }
-                    last_status.push(format!(
-                        "peer#{index}:height={} blocks={lane_blocks} governance={lane_governance}",
-                        status.last_committed_height
-                    ));
-                }
-                (status, diagnostics) => {
-                    diagnostics_retired = false;
-                    last_status.push(format!(
-                        "peer#{index}:status={:?} diagnostics={:?}",
-                        status.as_ref().err().map(ToString::to_string),
-                        diagnostics.as_ref().err().map(ToString::to_string)
-                    ));
-                }
-            }
-        }
+        let (diagnostics_retired, observations) =
+            autoscale_endpoints_ready(network, AutoscaleEndpointExpectation::Baseline);
+        last_status = observations;
         match (entries, archives, logs) {
             (Ok(entries), Ok(archives), Ok(logs)) => {
                 if storage_retired
@@ -5508,8 +4671,20 @@ struct CommittedSuccessOrHeightFallback {
     committed_outcome_confirmed: bool,
 }
 
+fn latest_status_from_source(
+    observers: ClientSource<'_>,
+    context: &str,
+) -> Result<SumeragiObservation> {
+    observers
+        .clients()
+        .into_iter()
+        .filter_map(|client| sumeragi_observation(&client).ok())
+        .max_by_key(|status| status.canonical.last_committed_height)
+        .ok_or_else(|| eyre!("{context}: no observer returned a status snapshot"))
+}
+
 fn wait_for_committed_success_or_height_fallback_across_clients(
-    mut observer_factory: impl FnMut() -> Vec<Client>,
+    observers: ClientSource<'_>,
     tick_submitters: &[Client],
     entry_hash: HashOf<TransactionEntrypoint>,
     committed_context: &str,
@@ -5519,19 +4694,13 @@ fn wait_for_committed_success_or_height_fallback_across_clients(
     post_barrier_outcome_timeout: Duration,
 ) -> Result<CommittedSuccessOrHeightFallback> {
     match wait_for_committed_success_across_clients(
-        &mut observer_factory,
+        observers,
         entry_hash.clone(),
         committed_context,
         committed_timeout,
     ) {
         Ok(()) => {
-            let status = observer_factory()
-                .into_iter()
-                .filter_map(|client| sumeragi_observation(&client).ok())
-                .max_by_key(|status| status.canonical.last_committed_height)
-                .ok_or_else(|| {
-                    eyre!("{committed_context}: no observer returned a status snapshot")
-                })?;
+            let status = latest_status_from_source(observers, committed_context)?;
             Ok(CommittedSuccessOrHeightFallback {
                 status,
                 committed_outcome_confirmed: true,
@@ -5544,7 +4713,7 @@ fn wait_for_committed_success_or_height_fallback_across_clients(
             }
             eprintln!("[swap] committed outcome inconclusive; falling back to height barrier");
             let barrier_status = wait_for_height_with_tick_submitters_timeout_across_clients(
-                &mut observer_factory,
+                observers,
                 Some(tick_submitters),
                 pre_barrier_height.saturating_add(1),
                 fallback_context,
@@ -5553,19 +4722,13 @@ fn wait_for_committed_success_or_height_fallback_across_clients(
             )?;
             let post_context = format!("{committed_context} (post-barrier)");
             match wait_for_committed_success_across_clients(
-                &mut observer_factory,
+                observers,
                 entry_hash,
                 post_context.as_str(),
                 post_barrier_outcome_timeout,
             ) {
                 Ok(()) => {
-                    let status = observer_factory()
-                        .into_iter()
-                        .filter_map(|client| sumeragi_observation(&client).ok())
-                        .max_by_key(|status| status.canonical.last_committed_height)
-                        .ok_or_else(|| {
-                            eyre!("{post_context}: no observer returned a status snapshot")
-                        })?;
+                    let status = latest_status_from_source(observers, &post_context)?;
                     Ok(CommittedSuccessOrHeightFallback {
                         status,
                         committed_outcome_confirmed: true,
@@ -5604,10 +4767,10 @@ impl PhaseTimings {
         }
     }
 
-    fn phase<'a>(&'a mut self, label: impl Into<String>) -> PhaseGuard<'a> {
+    fn phase<'a>(&'a mut self, label: &str) -> PhaseGuard<'a> {
         PhaseGuard {
             timings: self,
-            label: label.into(),
+            label: label.to_owned(),
             started: Instant::now(),
         }
     }
@@ -5667,9 +4830,7 @@ impl Drop for PhaseGuard<'_> {
 fn cross_dataspace_atomic_swap_is_all_or_nothing() -> Result<()> {
     let seed = corridor_seed_from_env()?;
     let context = stringify!(cross_dataspace_atomic_swap_is_all_or_nothing);
-    run_cross_dataspace_localnet_test_on_large_stack(context, move || {
-        cross_dataspace_atomic_swap_is_all_or_nothing_impl(context, seed, CorridorRunMode::SeedCase)
-    })
+    run_cross_dataspace_localnet_test_on_large_stack(context, seed, CorridorRunMode::SeedCase)
 }
 
 #[test]
@@ -5678,24 +4839,23 @@ fn cross_dataspace_two_hour_fault_soak_preserves_multilane_application() -> Resu
     let seed = corridor_seed_from_env()?;
     let duration = fault_soak_duration_from_env()?;
     let context = stringify!(cross_dataspace_two_hour_fault_soak_preserves_multilane_application);
-    run_cross_dataspace_localnet_test_on_large_stack(context, move || {
-        cross_dataspace_atomic_swap_is_all_or_nothing_impl(
-            context,
-            seed,
-            CorridorRunMode::FaultSoak { duration },
-        )
-    })
+    run_cross_dataspace_localnet_test_on_large_stack(
+        context,
+        seed,
+        CorridorRunMode::FaultSoak { duration },
+    )
 }
 
-fn run_cross_dataspace_localnet_test_on_large_stack<F>(name: &'static str, test: F) -> Result<()>
-where
-    F: FnOnce() -> Result<()> + Send + 'static,
-{
+fn run_cross_dataspace_localnet_test_on_large_stack(
+    name: &'static str,
+    seed: CorridorSeed,
+    run_mode: CorridorRunMode,
+) -> Result<()> {
     // The 12-peer localnet startup exceeds default libtest stack budgets on some hosts.
     let handle = thread::Builder::new()
         .name(name.to_owned())
         .stack_size(CROSS_DATASPACE_LOCALNET_STACK_BYTES)
-        .spawn(test)
+        .spawn(move || cross_dataspace_atomic_swap_is_all_or_nothing_impl(name, seed, run_mode))
         .expect("spawn cross-dataspace localnet test thread");
     match handle.join() {
         Ok(result) => result,
@@ -5737,67 +4897,60 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
             "expected {TOTAL_PEERS} peers for cross-dataspace topology, got {}",
             peers.len()
         );
-        let nexus_lane_validators: Vec<ExpectedLaneValidatorBinding> = peers
-            .iter()
+        let validator_groups = peers
+            .chunks_exact(VALIDATORS_PER_LANE)
             .enumerate()
-            .take(VALIDATORS_PER_LANE)
-            .map(|(index, peer)| expected_lane_binding_for_peer(index, &peer.id()))
-            .collect();
-        let ds1_lane_validators: Vec<ExpectedLaneValidatorBinding> = peers
+            .map(|(lane, peers)| {
+                peers
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, peer)| {
+                        expected_lane_binding_for_peer(
+                            lane * VALIDATORS_PER_LANE + offset,
+                            &peer.id(),
+                        )
+                    })
+                    .collect::<BTreeSet<_>>()
+            })
+            .collect::<Vec<_>>();
+        let unique_validators = validator_groups
             .iter()
-            .enumerate()
-            .skip(VALIDATORS_PER_LANE)
-            .take(VALIDATORS_PER_LANE)
-            .map(|(index, peer)| expected_lane_binding_for_peer(index, &peer.id()))
-            .collect();
-        let ds2_lane_validators: Vec<ExpectedLaneValidatorBinding> = peers
-            .iter()
-            .enumerate()
-            .skip(VALIDATORS_PER_LANE * 2)
-            .take(VALIDATORS_PER_LANE)
-            .map(|(index, peer)| expected_lane_binding_for_peer(index, &peer.id()))
-            .collect();
-        let mut all_validators = Vec::with_capacity(TOTAL_PEERS);
-        all_validators.extend(nexus_lane_validators.iter().cloned());
-        all_validators.extend(ds1_lane_validators.iter().cloned());
-        all_validators.extend(ds2_lane_validators.iter().cloned());
-        let unique_validators: BTreeSet<_> = all_validators.into_iter().collect();
+            .flatten()
+            .cloned()
+            .collect::<BTreeSet<_>>();
         ensure!(
-            unique_validators.len() == TOTAL_PEERS,
+            validator_groups.len() == 3 && unique_validators.len() == TOTAL_PEERS,
             "validator groups must be disjoint and total {}",
             TOTAL_PEERS
         );
-        let expected_nexus_validators: BTreeSet<_> =
-            nexus_lane_validators.iter().cloned().collect();
-        let expected_ds1_validators: BTreeSet<_> = ds1_lane_validators.iter().cloned().collect();
-        let expected_ds2_validators: BTreeSet<_> = ds2_lane_validators.iter().cloned().collect();
         (
-            expected_nexus_validators,
-            expected_ds1_validators,
-            expected_ds2_validators,
+            validator_groups[0].clone(),
+            validator_groups[1].clone(),
+            validator_groups[2].clone(),
         )
     };
 
     {
         let _phase = phase_timings.phase("wait for lane validators + cross-peer sync");
-        wait_for_active_lane_validators(
-            &alice,
-            LaneId::new(NEXUS_LANE_INDEX),
-            &expected_nexus_validators,
-            "nexus lane validator activation",
-        )?;
-        wait_for_active_lane_validators(
-            &alice,
-            LaneId::new(DS1_LANE_INDEX),
-            &expected_ds1_validators,
-            "ds1 lane validator activation",
-        )?;
-        wait_for_active_lane_validators(
-            &alice,
-            LaneId::new(DS2_LANE_INDEX),
-            &expected_ds2_validators,
-            "ds2 lane validator activation",
-        )?;
+        for (lane, expected, context) in [
+            (
+                NEXUS_SCOPE.0,
+                &expected_nexus_validators,
+                "nexus lane validator activation",
+            ),
+            (
+                DS1_SCOPE.0,
+                &expected_ds1_validators,
+                "ds1 lane validator activation",
+            ),
+            (
+                DS2_SCOPE.0,
+                &expected_ds2_validators,
+                "ds2 lane validator activation",
+            ),
+        ] {
+            wait_for_active_lane_validators(&alice, lane, expected, context)?;
+        }
         let lane_sync_height = alice
             .get_sumeragi_status()
             .map_err(|err| eyre!(err))?
@@ -5829,52 +4982,36 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
         }
     }
 
-    let nexus_alice_submitter = leader_targeted_client_for_lane(
-        &network,
-        &alice,
-        &ALICE_ID,
-        ALICE_KEYPAIR.private_key(),
-        NEXUS_LANE_INDEX,
-    );
-    let nexus_bob_submitter = leader_targeted_client_for_lane(
-        &network,
-        &bob,
-        &BOB_ID,
-        BOB_KEYPAIR.private_key(),
-        NEXUS_LANE_INDEX,
-    );
-    let ds1_tick_submitters = vec![leader_targeted_client_for_lane(
-        &network,
-        &alice,
-        &ALICE_ID,
-        ALICE_KEYPAIR.private_key(),
-        DS1_LANE_INDEX,
-    )];
-    let ds2_tick_submitters = vec![leader_targeted_client_for_lane(
-        &network,
-        &bob,
-        &BOB_ID,
-        BOB_KEYPAIR.private_key(),
-        DS2_LANE_INDEX,
-    )];
+    let nexus_alice_source = ClientSource::alice(&network, &alice, NEXUS_LANE_INDEX);
+    let nexus_bob_source = ClientSource::bob(&network, &bob, NEXUS_LANE_INDEX);
+    let ds1_alice_source = ClientSource::alice(&network, &alice, DS1_LANE_INDEX);
+    let ds1_bob_source = ClientSource::bob(&network, &alice, DS1_LANE_INDEX);
+    let ds2_alice_source = ClientSource::alice(&network, &alice, DS2_LANE_INDEX);
+    let ds2_bob_source = ClientSource::bob(&network, &alice, DS2_LANE_INDEX);
+    let nexus_alice_submitter = nexus_alice_source.leader();
+    let nexus_bob_submitter = nexus_bob_source.leader();
+    let ds1_tick_submitters = vec![ds1_alice_source.leader()];
+    let ds2_tick_submitters = vec![ClientSource::bob(&network, &bob, DS2_LANE_INDEX).leader()];
     let neutral_tick_submitter_a_keypair = validator_authority_keypair(0);
     let neutral_tick_submitter_a_account = validator_authority_account_for_peer(0);
-    let neutral_tick_submitter_a = leader_targeted_client_for_lane(
+    let neutral_source_a = ClientSource::lane(
         &network,
         &alice,
         &neutral_tick_submitter_a_account,
         neutral_tick_submitter_a_keypair.private_key(),
         NEXUS_LANE_INDEX,
     );
+    let neutral_tick_submitter_a = neutral_source_a.leader();
     let neutral_tick_submitter_b_keypair = validator_authority_keypair(1);
     let neutral_tick_submitter_b_account = validator_authority_account_for_peer(1);
-    let neutral_tick_submitter_b = leader_targeted_client_for_lane(
+    let neutral_source_b = ClientSource::lane(
         &network,
         &alice,
         &neutral_tick_submitter_b_account,
         neutral_tick_submitter_b_keypair.private_key(),
         NEXUS_LANE_INDEX,
     );
+    let neutral_tick_submitter_b = neutral_source_b.leader();
     let config_layers = network
         .config_layers()
         .map(|layer| ConfigLayer(layer.into_owned()))
@@ -5900,22 +5037,20 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
                 wait_for_route_probe_approval(
                     &nexus_alice_submitter,
                     InstructionBox::from(Log::new(Level::INFO, "route probe ds1".to_string())),
-                    LaneId::new(DS1_LANE_INDEX),
-                    DataSpaceId::new(DS1_ID_U64),
+                    DS1_SCOPE.0,
+                    DS1_SCOPE.1,
                     "route probe ds1",
                 ),
                 wait_for_route_probe_approval(
                     &nexus_bob_submitter,
                     InstructionBox::from(Log::new(Level::INFO, "route probe ds2".to_string())),
-                    LaneId::new(DS2_LANE_INDEX),
-                    DataSpaceId::new(DS2_ID_U64),
+                    DS2_SCOPE.0,
+                    DS2_SCOPE.1,
                     "route probe ds2",
                 )
             )
         })?
     };
-    let ds1_height = ds1_observation.height;
-    let ds2_height = ds2_observation.height;
     let ds1_followup_observation = {
         let _phase = phase_timings.phase("route probe ds1 follow-up: tx submit + route wait");
         rt.block_on(wait_for_route_probe_approval(
@@ -5924,38 +5059,18 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
                 Level::INFO,
                 "route probe ds1 follow-up".to_string(),
             )),
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
+            DS1_SCOPE.0,
+            DS1_SCOPE.1,
             "route probe ds1 follow-up",
         ))?
     };
     {
         let _phase = phase_timings.phase("route probe ds1: query/assert");
-        let ds1_source = if ds1_observation.approval_observed {
-            "approved"
-        } else {
-            "fallback+1"
-        };
-        eprintln!(
-            "[route-probe] ds1 first_seen={}s height={} source={}",
-            ds1_observation.elapsed.as_secs_f64(),
-            ds1_height,
-            ds1_source
-        );
+        log_route_observation("ds1", ds1_observation);
     }
     {
         let _phase = phase_timings.phase("route probe ds2: query/assert");
-        let ds2_source = if ds2_observation.approval_observed {
-            "approved"
-        } else {
-            "fallback+1"
-        };
-        eprintln!(
-            "[route-probe] ds2 first_seen={}s height={} source={}",
-            ds2_observation.elapsed.as_secs_f64(),
-            ds2_height,
-            ds2_source
-        );
+        log_route_observation("ds2", ds2_observation);
         if ds1_observation.elapsed >= ds2_observation.elapsed {
             eprintln!(
                 "[route-probe] ds1 lag vs ds2 = {:.3}s",
@@ -5981,8 +5096,8 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
             &alice,
             &ds1_tick_submitters,
             &ds2_tick_submitters,
-            (LaneId::new(DS1_LANE_INDEX), DataSpaceId::new(DS1_ID_U64)),
-            (LaneId::new(DS2_LANE_INDEX), DataSpaceId::new(DS2_ID_U64)),
+            DS1_SCOPE,
+            DS2_SCOPE,
             "route probes independent lane-payload ownership progress",
         )?;
         eprintln!(
@@ -6003,12 +5118,15 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
     }
     {
         let _phase = phase_timings.phase("route probes: committed lane-block QCs");
-        let (ds1_progress, ds2_progress) = wait_for_independent_lane_domain_progress(
+        let (ds1_progress, ds2_progress) = wait_for_independent_lane_progress(
             &network,
             &ds1_tick_submitters,
             &ds2_tick_submitters,
-            (LaneId::new(DS1_LANE_INDEX), DataSpaceId::new(DS1_ID_U64)),
-            (LaneId::new(DS2_LANE_INDEX), DataSpaceId::new(DS2_ID_U64)),
+            DS1_SCOPE,
+            DS2_SCOPE,
+            None,
+            None,
+            LaneDomainObservationKind::Committed,
             "route probes committed lane-block progress",
         )?;
         eprintln!(
@@ -6027,12 +5145,15 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
     }
     {
         let _phase = phase_timings.phase("route probes: applied committed lane-block evidence");
-        let (ds1_progress, ds2_progress) = wait_for_independent_lane_application_progress(
+        let (ds1_progress, ds2_progress) = wait_for_independent_lane_progress(
             &network,
             std::slice::from_ref(&neutral_tick_submitter_a),
             std::slice::from_ref(&neutral_tick_submitter_b),
-            (LaneId::new(DS1_LANE_INDEX), DataSpaceId::new(DS1_ID_U64)),
-            (LaneId::new(DS2_LANE_INDEX), DataSpaceId::new(DS2_ID_U64)),
+            DS1_SCOPE,
+            DS2_SCOPE,
+            None,
+            None,
+            LaneDomainObservationKind::Applied,
             "route probes applied committed lane-block progress",
         )?;
         eprintln!(
@@ -6049,14 +5170,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
             ds2_progress.commit_qc_signer_count,
         );
     }
-    let ds1_asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("nexus", "universal").expect("asset definition"),
-        "ds1coin".parse().expect("asset definition"),
-    );
-    let ds2_asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("nexus", "universal").expect("asset definition"),
-        "ds2coin".parse().expect("asset definition"),
-    );
+    let (ds1_asset_def, ds2_asset_def) = cross_dataspace_asset_definitions();
     let bob_transfer_ds1_permission: Permission = CanTransferAssetWithDefinition {
         asset_definition: ds1_asset_def.clone(),
     }
@@ -6065,34 +5179,22 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
     let bob_ds1_asset = AssetId::new(ds1_asset_def.clone(), BOB_ID.clone());
     let alice_ds2_asset = AssetId::new(ds2_asset_def.clone(), ALICE_ID.clone());
     let bob_ds2_asset = AssetId::new(ds2_asset_def.clone(), BOB_ID.clone());
-    let alice_on_ds1 = leader_targeted_client_for_lane(
-        &network,
-        &alice,
-        &ALICE_ID,
-        ALICE_KEYPAIR.private_key(),
-        DS1_LANE_INDEX,
-    );
-    let bob_on_ds1 = leader_targeted_client_for_lane(
-        &network,
-        &alice,
-        &BOB_ID,
-        BOB_KEYPAIR.private_key(),
-        DS1_LANE_INDEX,
-    );
-    let alice_on_ds2 = leader_targeted_client_for_lane(
-        &network,
-        &alice,
-        &ALICE_ID,
-        ALICE_KEYPAIR.private_key(),
-        DS2_LANE_INDEX,
-    );
-    let bob_on_ds2 = leader_targeted_client_for_lane(
-        &network,
-        &alice,
-        &BOB_ID,
-        BOB_KEYPAIR.private_key(),
-        DS2_LANE_INDEX,
-    );
+    let alice_on_ds1 = ds1_alice_source.leader();
+    let bob_on_ds1 = ds1_bob_source.leader();
+    let alice_on_ds2 = ds2_alice_source.leader();
+    let bob_on_ds2 = ds2_bob_source.leader();
+    let balance_assets = [
+        &alice_ds1_asset,
+        &bob_ds1_asset,
+        &alice_ds2_asset,
+        &bob_ds2_asset,
+    ];
+    let lane_balance_sources = [
+        ds1_alice_source,
+        ds1_bob_source,
+        ds2_alice_source,
+        ds2_bob_source,
+    ];
 
     {
         let _phase = phase_timings.phase("route probes: wrong-dataspace query/assert");
@@ -6113,33 +5215,20 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
         let alice_account_literal = ALICE_ID.to_string();
         let expected_ds1_lane_literal = DS1_LANE_INDEX.to_string();
         let expected_ds1_dataspace_literal = DS1_ID_U64.to_string();
-        let validators_path = vec![
-            "v1".to_owned(),
-            "nexus".to_owned(),
-            "public_lanes".to_owned(),
-            DS1_LANE_INDEX.to_string(),
-            "validators".to_owned(),
-        ];
-        let account_assets_path = vec![
-            "v1".to_owned(),
-            "accounts".to_owned(),
-            alice_account_literal.clone(),
-            "assets".to_owned(),
-        ];
-        let asset_definition_path = vec![
-            "v1".to_owned(),
-            "assets".to_owned(),
-            "definitions".to_owned(),
-            ds1_asset_literal.clone(),
-        ];
-        let account_summary_path = vec![
-            "v1".to_owned(),
-            "nexus".to_owned(),
-            "dataspaces".to_owned(),
-            "accounts".to_owned(),
-            alice_account_literal.clone(),
-            "summary".to_owned(),
-        ];
+        let lane_literal = DS1_LANE_INDEX.to_string();
+        let validators_path =
+            torii_path(&["v1", "nexus", "public_lanes", &lane_literal, "validators"]);
+        let account_assets_path = torii_path(&["v1", "accounts", &alice_account_literal, "assets"]);
+        let asset_definition_path =
+            torii_path(&["v1", "assets", "definitions", &ds1_asset_literal]);
+        let account_summary_path = torii_path(&[
+            "v1",
+            "nexus",
+            "dataspaces",
+            "accounts",
+            &alice_account_literal,
+            "summary",
+        ]);
         rt.block_on(async {
             let validators = torii_json_get_with_retry(
                 &nexus_alice_submitter,
@@ -6253,10 +5342,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
         })?;
     }
 
-    let setup_grants_lane = (
-        LaneId::new(NEXUS_LANE_INDEX),
-        DataSpaceId::new(NEXUS_ID_U64),
-    );
+    let setup_grants_lane = NEXUS_SCOPE;
     let build_setup_grants_tx = |client: &Client| {
         client.build_transaction(
             vec![InstructionBox::from(Grant::account_permission(
@@ -6319,16 +5405,11 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
             DS1_LANE_INDEX => ds1_pre_barrier_height,
             DS2_LANE_INDEX => ds2_pre_barrier_height,
             _ => {
-                leader_targeted_client_for_lane(
-                    &network,
-                    &alice,
-                    &ALICE_ID,
-                    ALICE_KEYPAIR.private_key(),
-                    authoritative_lane_index,
-                )
-                .get_sumeragi_status()
-                .map_err(|err| eyre!(err))?
-                .last_committed_height
+                ClientSource::alice(&network, &alice, authoritative_lane_index)
+                    .leader()
+                    .get_sumeragi_status()
+                    .map_err(|err| eyre!(err))?
+                    .last_committed_height
             }
         };
         if let Some(route_observation) = route_observation {
@@ -6352,21 +5433,15 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
             pre_application,
         )
     };
+    let setup_grants_source =
+        ClientSource::alice(&network, &alice, setup_grants_authoritative_lane_index);
     let mut setup_grants_application_baseline = setup_grants_pre_application;
     {
         let _phase = phase_timings.phase("setup grants: tx committed outcome");
         let setup_grants_entry_hash = setup_grants_tx.hash_as_entrypoint();
         let mut committed_outcome_confirmed = false;
         match wait_for_committed_success_or_height_fallback_across_clients(
-            || {
-                lane_targeted_clients_for_lane(
-                    &network,
-                    &alice,
-                    &ALICE_ID,
-                    ALICE_KEYPAIR.private_key(),
-                    setup_grants_authoritative_lane_index,
-                )
-            },
+            setup_grants_source,
             &[],
             setup_grants_entry_hash,
             "setup grants committed outcome on authoritative observer",
@@ -6388,13 +5463,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
             eprintln!(
                 "[setup-grants] committed outcome remained inconclusive after height barrier; resubmitting fresh grant transaction"
             );
-            let authoritative_submitter = leader_targeted_client_for_lane(
-                &network,
-                &alice,
-                &ALICE_ID,
-                ALICE_KEYPAIR.private_key(),
-                setup_grants_authoritative_lane_index,
-            );
+            let authoritative_submitter = setup_grants_source.leader();
             let retry_pre_barrier_height = authoritative_submitter
                 .get_sumeragi_status()
                 .map_err(|err| eyre!(err))?
@@ -6403,15 +5472,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
                 current_lane_application_progress(&network, setup_grants_lane);
             let setup_grants_retry_tx = build_setup_grants_tx(&authoritative_submitter);
             match submit_transaction_across_clients(
-                || {
-                    lane_targeted_clients_for_lane(
-                        &network,
-                        &alice,
-                        &ALICE_ID,
-                        ALICE_KEYPAIR.private_key(),
-                        setup_grants_authoritative_lane_index,
-                    )
-                },
+                setup_grants_source,
                 &setup_grants_retry_tx,
                 "setup grants authoritative resubmit",
                 SUBMIT_ENQUEUE_REQUEST_TIMEOUT,
@@ -6420,15 +5481,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
                     setup_grants_application_baseline = retry_pre_application;
                     let setup_grants_retry_entry_hash = setup_grants_retry_tx.hash_as_entrypoint();
                     match wait_for_committed_success_or_height_fallback_across_clients(
-                        || {
-                            lane_targeted_clients_for_lane(
-                                &network,
-                                &alice,
-                                &ALICE_ID,
-                                ALICE_KEYPAIR.private_key(),
-                                setup_grants_authoritative_lane_index,
-                            )
-                        },
+                        setup_grants_source,
                         &[],
                         setup_grants_retry_entry_hash,
                         "setup grants retry committed outcome on authoritative observer",
@@ -6487,117 +5540,61 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
     {
         let _phase = phase_timings.phase("setup grants: query/assert");
         // Confirm Bob-facing routed views before proceeding to the swap path that depends on them.
+        let bob_permission_sources = [
+            ClientSource::bob(&network, &bob, NEXUS_LANE_INDEX),
+            ClientSource::bob(&network, &bob, DS1_LANE_INDEX),
+            ClientSource::bob(&network, &bob, DS2_LANE_INDEX),
+        ];
         wait_for_account_permissions_across_clients(
             &[],
-            || {
-                let mut clients = Vec::new();
-                for lane_index in [NEXUS_LANE_INDEX, DS1_LANE_INDEX, DS2_LANE_INDEX] {
-                    clients.extend(lane_targeted_clients_for_lane(
-                        &network,
-                        &bob,
-                        &BOB_ID,
-                        BOB_KEYPAIR.private_key(),
-                        lane_index,
-                    ));
-                }
-                clients
-            },
+            bob_permission_sources,
             &BOB_ID,
             &[bob_transfer_ds1_permission.clone()],
             "grant setup permissions visible on routed bob observers",
         )?;
     }
 
-    let seeded_balances = [
-        BalanceExpectation {
-            client: &alice_on_ds1,
-            asset_id: &alice_ds1_asset,
-            expected: Quantity::from(DS1_WORKLOAD_SEED_AMOUNT),
-        },
-        BalanceExpectation {
-            client: &bob_on_ds1,
-            asset_id: &bob_ds1_asset,
-            expected: Quantity::from(0_u32),
-        },
-        BalanceExpectation {
-            client: &alice_on_ds2,
-            asset_id: &alice_ds2_asset,
-            expected: Quantity::from(0_u32),
-        },
-        BalanceExpectation {
-            client: &bob_on_ds2,
-            asset_id: &bob_ds2_asset,
-            expected: Quantity::from(DS2_WORKLOAD_SEED_AMOUNT),
-        },
-    ];
     let setup_register_mint_retries_used = 0usize;
     {
         let _phase = phase_timings.phase("setup register+mint: query/assert");
-        wait_for_expected_balances_with_tick_timeout(
-            &alice,
-            &seeded_balances,
+        wait_for_cross_dataspace_balances_across_sources(
+            [&alice_on_ds1, &bob_on_ds1, &alice_on_ds2, &bob_on_ds2]
+                .map(|client| ClientSource::Fixed(std::slice::from_ref(client))),
+            balance_assets,
+            [
+                Quantity::from(DS1_WORKLOAD_SEED_AMOUNT),
+                Quantity::zero(),
+                Quantity::zero(),
+                Quantity::from(DS2_WORKLOAD_SEED_AMOUNT),
+            ],
+            std::slice::from_ref(&alice),
             "seed balances from genesis setup",
             SETUP_REGISTER_MINT_QUERY_TIMEOUT,
         )?;
     }
     let swap_outcome_fallbacks = 0usize;
     let mut swap_nonconverged_fallbacks = 0usize;
-    let current_nexus_clients = || {
-        (
-            leader_targeted_client_for_lane(
-                &network,
-                &alice,
-                &ALICE_ID,
-                ALICE_KEYPAIR.private_key(),
-                NEXUS_LANE_INDEX,
-            ),
-            leader_targeted_client_for_lane(
-                &network,
-                &alice,
-                &BOB_ID,
-                BOB_KEYPAIR.private_key(),
-                NEXUS_LANE_INDEX,
-            ),
-        )
-    };
 
     let mut durable_native_evidence = {
-        let successful_swap = DvpIsi::new(
-            "ds1ds2swapok".parse().expect("settlement id"),
-            SettlementLeg::new(
-                ds1_asset_def.clone(),
-                Quantity::from(30_u32),
-                ALICE_ID.clone(),
-                BOB_ID.clone(),
-            ),
-            SettlementLeg::new(
-                ds2_asset_def.clone(),
-                Quantity::from(45_u32),
-                BOB_ID.clone(),
-                ALICE_ID.clone(),
-            ),
-            SettlementPlan::new(
-                SettlementExecutionOrder::DeliveryThenPayment,
-                SettlementAtomicity::AllOrNothing,
-            ),
-        );
+        let successful_swap =
+            cross_dataspace_swap("ds1ds2swapok", &ds1_asset_def, 30, &ds2_asset_def, 45);
         grant_exact_dvp_consents_across_clients(
-            || {
-                let (_, bob_submitter) = current_nexus_clients();
-                vec![bob_submitter]
-            },
+            nexus_bob_source,
             &[(&successful_swap, bob_ds2_asset.clone())],
             &ALICE_ID,
             "successful swap counterparty consent",
         )?;
-        let (submitter, _) = current_nexus_clients();
+        let submitter = nexus_alice_source.leader();
         let mut successful_swap_synced_status = None;
-        let successful_swap_pre_application = wait_for_independent_lane_application_progress(
+        let successful_swap_pre_application = wait_for_independent_lane_progress(
             &network,
             std::slice::from_ref(&neutral_tick_submitter_a),
             std::slice::from_ref(&neutral_tick_submitter_b),
-            (LaneId::new(DS1_LANE_INDEX), DataSpaceId::new(DS1_ID_U64)),
-            (LaneId::new(DS2_LANE_INDEX), DataSpaceId::new(DS2_ID_U64)),
+            DS1_SCOPE,
+            DS2_SCOPE,
+            None,
+            None,
+            LaneDomainObservationKind::Applied,
             "successful swap pre-application baseline",
         )?;
         let (successful_swap_entry_hash, successful_swap_pre_barrier_height) = {
@@ -6628,15 +5625,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
         {
             let _phase = phase_timings.phase("execute successful swap: barrier wait");
             match wait_for_committed_success_or_height_fallback_across_clients(
-                || {
-                    lane_targeted_clients_for_lane(
-                        &network,
-                        &alice,
-                        &ALICE_ID,
-                        ALICE_KEYPAIR.private_key(),
-                        NEXUS_LANE_INDEX,
-                    )
-                },
+                nexus_alice_source,
                 &[],
                 successful_swap_entry_hash,
                 "successful swap confirmation on Nexus authoritative observer",
@@ -6685,8 +5674,10 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
             )?;
             let ds2_progress = wait_for_durable_native_participant_evidence_after(
                 &network,
-                successful_swap_pre_application.1.lane_id,
-                successful_swap_pre_application.1.dataspace_id,
+                (
+                    successful_swap_pre_application.1.lane_id,
+                    successful_swap_pre_application.1.dataspace_id,
+                ),
                 successful_swap_pre_application.1.lane_incarnation,
                 None,
                 Some(successful_swap_pre_barrier_height),
@@ -6712,60 +5703,11 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
                 neutral_tick_submitter_a.clone(),
                 neutral_tick_submitter_b.clone(),
             ];
-            let alice_ds1_balance_clients = lane_targeted_clients_for_lane(
-                &network,
-                &alice,
-                &ALICE_ID,
-                ALICE_KEYPAIR.private_key(),
-                DS1_LANE_INDEX,
-            );
-            let bob_ds1_balance_clients = lane_targeted_clients_for_lane(
-                &network,
-                &alice,
-                &BOB_ID,
-                BOB_KEYPAIR.private_key(),
-                DS1_LANE_INDEX,
-            );
-            let alice_ds2_balance_clients = lane_targeted_clients_for_lane(
-                &network,
-                &alice,
-                &ALICE_ID,
-                ALICE_KEYPAIR.private_key(),
-                DS2_LANE_INDEX,
-            );
-            let bob_ds2_balance_clients = lane_targeted_clients_for_lane(
-                &network,
-                &alice,
-                &BOB_ID,
-                BOB_KEYPAIR.private_key(),
-                DS2_LANE_INDEX,
-            );
-            let successful_balances = expected_post_swap_balances(0)?;
-            let successful_swap_expectations = [
-                BalanceExpectationAcrossClients {
-                    clients: &alice_ds1_balance_clients,
-                    asset_id: &alice_ds1_asset,
-                    expected: successful_balances[0].clone(),
-                },
-                BalanceExpectationAcrossClients {
-                    clients: &bob_ds1_balance_clients,
-                    asset_id: &bob_ds1_asset,
-                    expected: successful_balances[1].clone(),
-                },
-                BalanceExpectationAcrossClients {
-                    clients: &alice_ds2_balance_clients,
-                    asset_id: &alice_ds2_asset,
-                    expected: successful_balances[2].clone(),
-                },
-                BalanceExpectationAcrossClients {
-                    clients: &bob_ds2_balance_clients,
-                    asset_id: &bob_ds2_asset,
-                    expected: successful_balances[3].clone(),
-                },
-            ];
-            wait_for_expected_balances_across_clients_with_tick_submitters_timeout(
+            wait_for_cross_dataspace_balances_across_sources(
+                lane_balance_sources,
+                balance_assets,
+                expected_post_swap_balances(0)?,
                 &successful_swap_tick_submitters,
-                &successful_swap_expectations,
                 "successful swap balances after DS application",
                 LANE_PROGRESS_WAIT_TIMEOUT,
             )?;
@@ -6787,7 +5729,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
                 duration.as_secs()
             ),
         };
-        let _phase = phase_timings.phase(phase_label);
+        let _phase = phase_timings.phase(&phase_label);
         loop {
             if completed_work_units > 0 {
                 match run_mode {
@@ -6803,12 +5745,15 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
 
             let iteration = completed_work_units;
             let iteration_started = Instant::now();
-            let autonomous_pre_application = wait_for_independent_lane_application_progress(
+            let autonomous_pre_application = wait_for_independent_lane_progress(
                 &network,
                 std::slice::from_ref(&neutral_tick_submitter_a),
                 std::slice::from_ref(&neutral_tick_submitter_b),
-                (LaneId::new(DS1_LANE_INDEX), DataSpaceId::new(DS1_ID_U64)),
-                (LaneId::new(DS2_LANE_INDEX), DataSpaceId::new(DS2_ID_U64)),
+                DS1_SCOPE,
+                DS2_SCOPE,
+                None,
+                None,
+                LaneDomainObservationKind::Applied,
                 &format!("work unit {iteration}: autonomous pre-application baseline"),
             )?;
             let offline_indices = rotating_validator_indices(seed.ordinal, iteration);
@@ -6825,65 +5770,33 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
             );
             shutdown_rotated_validators(&rt, &offline_peers, &outage_context)?;
 
+            let outage_nexus_alice =
+                ClientSource::alice(&network, &outage_status_client, NEXUS_LANE_INDEX);
+            let outage_nexus_bob =
+                ClientSource::bob(&network, &outage_status_client, NEXUS_LANE_INDEX);
+            let outage_ds1_alice =
+                ClientSource::alice(&network, &outage_status_client, DS1_LANE_INDEX);
+            let outage_ds2_bob = ClientSource::bob(&network, &outage_status_client, DS2_LANE_INDEX);
+
             let outage_result = (|| -> Result<[HashOf<TransactionEntrypoint>; 3]> {
-                let soak_submitter = leader_targeted_client_for_lane(
-                    &network,
-                    &outage_status_client,
-                    &ALICE_ID,
-                    ALICE_KEYPAIR.private_key(),
-                    NEXUS_LANE_INDEX,
+                let soak_submitter = outage_nexus_alice.leader();
+                let soak_bob_observer = outage_nexus_bob.leader();
+                let forward_swap = cross_dataspace_swap(
+                    &format!("corridorf{:02}{iteration}", seed.ordinal),
+                    &ds1_asset_def,
+                    5,
+                    &ds2_asset_def,
+                    5,
                 );
-                let soak_bob_observer = leader_targeted_client_for_lane(
-                    &network,
-                    &outage_status_client,
-                    &BOB_ID,
-                    BOB_KEYPAIR.private_key(),
-                    NEXUS_LANE_INDEX,
-                );
-                let forward_swap = DvpIsi::new(
-                    format!("corridorf{:02}{iteration}", seed.ordinal)
-                        .parse()
-                        .expect("settlement id"),
-                    SettlementLeg::new(
-                        ds1_asset_def.clone(),
-                        Quantity::from(5_u32),
-                        ALICE_ID.clone(),
-                        BOB_ID.clone(),
-                    ),
-                    SettlementLeg::new(
-                        ds2_asset_def.clone(),
-                        Quantity::from(5_u32),
-                        BOB_ID.clone(),
-                        ALICE_ID.clone(),
-                    ),
-                    SettlementPlan::new(
-                        SettlementExecutionOrder::DeliveryThenPayment,
-                        SettlementAtomicity::AllOrNothing,
-                    ),
-                );
-                let reverse_swap = DvpIsi::new(
-                    format!("corridorr{:02}{iteration}", seed.ordinal)
-                        .parse()
-                        .expect("settlement id"),
-                    SettlementLeg::new(
-                        ds2_asset_def.clone(),
-                        Quantity::from(5_u32),
-                        ALICE_ID.clone(),
-                        BOB_ID.clone(),
-                    ),
-                    SettlementLeg::new(
-                        ds1_asset_def.clone(),
-                        Quantity::from(5_u32),
-                        BOB_ID.clone(),
-                        ALICE_ID.clone(),
-                    ),
-                    SettlementPlan::new(
-                        SettlementExecutionOrder::DeliveryThenPayment,
-                        SettlementAtomicity::AllOrNothing,
-                    ),
+                let reverse_swap = cross_dataspace_swap(
+                    &format!("corridorr{:02}{iteration}", seed.ordinal),
+                    &ds2_asset_def,
+                    5,
+                    &ds1_asset_def,
+                    5,
                 );
                 grant_exact_dvp_consents_across_clients(
-                    || vec![soak_bob_observer.clone()],
+                    outage_nexus_bob,
                     &[
                         (&forward_swap, bob_ds2_asset.clone()),
                         (&reverse_swap, bob_ds1_asset.clone()),
@@ -6901,76 +5814,35 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
                 );
                 let paired_swap_entry_hash = paired_swap_tx.hash_as_entrypoint();
                 submit_transaction_across_clients(
-                    || {
-                        lane_targeted_clients_for_lane(
-                            &network,
-                            &outage_status_client,
-                            &ALICE_ID,
-                            ALICE_KEYPAIR.private_key(),
-                            NEXUS_LANE_INDEX,
-                        )
-                    },
+                    outage_nexus_alice,
                     &paired_swap_tx,
                     &format!("work unit {iteration}: paired Native swaps enqueue"),
                     SUBMIT_ENQUEUE_REQUEST_TIMEOUT,
                 )?;
                 wait_for_committed_success_across_clients(
-                    || {
-                        lane_targeted_clients_for_lane(
-                            &network,
-                            &outage_status_client,
-                            &ALICE_ID,
-                            ALICE_KEYPAIR.private_key(),
-                            NEXUS_LANE_INDEX,
-                        )
-                    },
+                    outage_nexus_alice,
                     paired_swap_entry_hash.clone(),
                     &format!("work unit {iteration}: paired Native swaps committed"),
                     SOAK_PHASE_WAIT_TIMEOUT,
                 )?;
                 let pre_autonomous_balances = expected_post_swap_balances(completed_work_units)?;
-                let native_net_zero_expectations = [
-                    BalanceExpectation {
-                        client: &soak_submitter,
-                        asset_id: &alice_ds1_asset,
-                        expected: pre_autonomous_balances[0].clone(),
-                    },
-                    BalanceExpectation {
-                        client: &soak_bob_observer,
-                        asset_id: &bob_ds1_asset,
-                        expected: pre_autonomous_balances[1].clone(),
-                    },
-                    BalanceExpectation {
-                        client: &soak_submitter,
-                        asset_id: &alice_ds2_asset,
-                        expected: pre_autonomous_balances[2].clone(),
-                    },
-                    BalanceExpectation {
-                        client: &soak_bob_observer,
-                        asset_id: &bob_ds2_asset,
-                        expected: pre_autonomous_balances[3].clone(),
-                    },
-                ];
-                wait_for_expected_balances_with_timeout(
-                    &native_net_zero_expectations,
+                wait_for_cross_dataspace_balances_across_sources(
+                    [
+                        &soak_submitter,
+                        &soak_bob_observer,
+                        &soak_submitter,
+                        &soak_bob_observer,
+                    ]
+                    .map(|client| ClientSource::Fixed(std::slice::from_ref(client))),
+                    balance_assets,
+                    pre_autonomous_balances,
+                    &[],
                     &format!("work unit {iteration}: paired Native swaps remain net zero"),
                     SOAK_PHASE_WAIT_TIMEOUT,
                 )?;
 
-                let ds1_submitter = leader_targeted_client_for_lane(
-                    &network,
-                    &outage_status_client,
-                    &ALICE_ID,
-                    ALICE_KEYPAIR.private_key(),
-                    DS1_LANE_INDEX,
-                );
-                let ds2_submitter = leader_targeted_client_for_lane(
-                    &network,
-                    &outage_status_client,
-                    &BOB_ID,
-                    BOB_KEYPAIR.private_key(),
-                    DS2_LANE_INDEX,
-                );
+                let ds1_submitter = outage_ds1_alice.leader();
+                let ds2_submitter = outage_ds2_bob.leader();
                 let ds1_autonomous_tx = ds1_submitter.build_transaction(
                     [Transfer::asset_quantity(
                         alice_ds1_asset.clone(),
@@ -6991,20 +5863,8 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
                 );
                 let ds1_entry_hash = ds1_autonomous_tx.hash_as_entrypoint();
                 let ds2_entry_hash = ds2_autonomous_tx.hash_as_entrypoint();
-                let ds1_clients = lane_targeted_clients_for_lane(
-                    &network,
-                    &outage_status_client,
-                    &ALICE_ID,
-                    ALICE_KEYPAIR.private_key(),
-                    DS1_LANE_INDEX,
-                );
-                let ds2_clients = lane_targeted_clients_for_lane(
-                    &network,
-                    &outage_status_client,
-                    &BOB_ID,
-                    BOB_KEYPAIR.private_key(),
-                    DS2_LANE_INDEX,
-                );
+                let ds1_clients = outage_ds1_alice.clients();
+                let ds2_clients = outage_ds2_bob.clients();
                 let ds1_submit_context =
                     format!("work unit {iteration}: DS1 autonomous transfer enqueue");
                 let ds2_submit_context =
@@ -7012,7 +5872,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
                 let (ds1_submit, ds2_submit) = rt.block_on(async move {
                     let ds1_task = spawn_blocking(move || {
                         submit_transaction_across_clients(
-                            || ds1_clients.clone(),
+                            ClientSource::Fixed(&ds1_clients),
                             &ds1_autonomous_tx,
                             &ds1_submit_context,
                             SUBMIT_ENQUEUE_REQUEST_TIMEOUT,
@@ -7020,7 +5880,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
                     });
                     let ds2_task = spawn_blocking(move || {
                         submit_transaction_across_clients(
-                            || ds2_clients.clone(),
+                            ClientSource::Fixed(&ds2_clients),
                             &ds2_autonomous_tx,
                             &ds2_submit_context,
                             SUBMIT_ENQUEUE_REQUEST_TIMEOUT,
@@ -7035,41 +5895,34 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
                     eyre!("work unit {iteration}: DS2 submit task failed: {err}")
                 })??;
                 wait_for_committed_success_across_clients(
-                    || {
-                        lane_targeted_clients_for_lane(
-                            &network,
-                            &outage_status_client,
-                            &ALICE_ID,
-                            ALICE_KEYPAIR.private_key(),
-                            DS1_LANE_INDEX,
-                        )
-                    },
+                    outage_ds1_alice,
                     ds1_entry_hash.clone(),
                     &format!("work unit {iteration}: DS1 autonomous transfer committed"),
                     SOAK_PHASE_WAIT_TIMEOUT,
                 )?;
                 wait_for_committed_success_across_clients(
-                    || {
-                        lane_targeted_clients_for_lane(
-                            &network,
-                            &outage_status_client,
-                            &BOB_ID,
-                            BOB_KEYPAIR.private_key(),
-                            DS2_LANE_INDEX,
-                        )
-                    },
+                    outage_ds2_bob,
                     ds2_entry_hash.clone(),
                     &format!("work unit {iteration}: DS2 autonomous transfer committed"),
                     SOAK_PHASE_WAIT_TIMEOUT,
                 )?;
                 let ds1_tick_submitters = [ds1_submitter];
                 let ds2_tick_submitters = [ds2_submitter];
-                let _autonomous_progress = wait_for_independent_lane_application_progress_after(
+                let _autonomous_progress = wait_for_independent_lane_progress(
                     &network,
                     &ds1_tick_submitters,
                     &ds2_tick_submitters,
-                    &autonomous_pre_application.0,
-                    &autonomous_pre_application.1,
+                    (
+                        autonomous_pre_application.0.lane_id,
+                        autonomous_pre_application.0.dataspace_id,
+                    ),
+                    (
+                        autonomous_pre_application.1.lane_id,
+                        autonomous_pre_application.1.dataspace_id,
+                    ),
+                    Some(&autonomous_pre_application.0),
+                    Some(&autonomous_pre_application.1),
+                    LaneDomainObservationKind::Applied,
                     &format!("work unit {iteration}: independent autonomous lane application"),
                 )?;
                 Ok([paired_swap_entry_hash, ds1_entry_hash, ds2_entry_hash])
@@ -7096,8 +5949,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
 
             let next_durable_native_evidence = wait_for_durable_native_participant_evidence_after(
                 &network,
-                LaneId::new(DS2_LANE_INDEX),
-                DataSpaceId::new(DS2_ID_U64),
+                DS2_SCOPE,
                 durable_native_evidence.lane_incarnation,
                 Some(&durable_native_evidence),
                 None,
@@ -7112,62 +5964,14 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
 
             completed_work_units = completed_work_units.saturating_add(1);
             let expected_balances = expected_post_swap_balances(completed_work_units)?;
-            let alice_ds1_balance_clients = lane_targeted_clients_for_lane(
-                &network,
-                &alice,
-                &ALICE_ID,
-                ALICE_KEYPAIR.private_key(),
-                DS1_LANE_INDEX,
-            );
-            let bob_ds1_balance_clients = lane_targeted_clients_for_lane(
-                &network,
-                &alice,
-                &BOB_ID,
-                BOB_KEYPAIR.private_key(),
-                DS1_LANE_INDEX,
-            );
-            let alice_ds2_balance_clients = lane_targeted_clients_for_lane(
-                &network,
-                &alice,
-                &ALICE_ID,
-                ALICE_KEYPAIR.private_key(),
-                DS2_LANE_INDEX,
-            );
-            let bob_ds2_balance_clients = lane_targeted_clients_for_lane(
-                &network,
-                &alice,
-                &BOB_ID,
-                BOB_KEYPAIR.private_key(),
-                DS2_LANE_INDEX,
-            );
-            let post_restart_expectations = [
-                BalanceExpectationAcrossClients {
-                    clients: &alice_ds1_balance_clients,
-                    asset_id: &alice_ds1_asset,
-                    expected: expected_balances[0].clone(),
-                },
-                BalanceExpectationAcrossClients {
-                    clients: &bob_ds1_balance_clients,
-                    asset_id: &bob_ds1_asset,
-                    expected: expected_balances[1].clone(),
-                },
-                BalanceExpectationAcrossClients {
-                    clients: &alice_ds2_balance_clients,
-                    asset_id: &alice_ds2_asset,
-                    expected: expected_balances[2].clone(),
-                },
-                BalanceExpectationAcrossClients {
-                    clients: &bob_ds2_balance_clients,
-                    asset_id: &bob_ds2_asset,
-                    expected: expected_balances[3].clone(),
-                },
-            ];
-            wait_for_expected_balances_across_clients_with_tick_submitters_timeout(
+            wait_for_cross_dataspace_balances_across_sources(
+                lane_balance_sources,
+                balance_assets,
+                expected_balances,
                 &[
                     neutral_tick_submitter_a.clone(),
                     neutral_tick_submitter_b.clone(),
                 ],
-                &post_restart_expectations,
                 &format!("work unit {iteration}: post-restart autonomous balances"),
                 LANE_PROGRESS_WAIT_TIMEOUT,
             )?;
@@ -7213,35 +6017,15 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
             } else {
                 format!("ds1ds2swapfail_retry{attempt}")
             };
-            let failing_swap = DvpIsi::new(
-                settlement_id.parse().expect("settlement id"),
-                SettlementLeg::new(
-                    ds1_asset_def.clone(),
-                    Quantity::from(10_u32),
-                    ALICE_ID.clone(),
-                    BOB_ID.clone(),
-                ),
-                SettlementLeg::new(
-                    ds2_asset_def.clone(),
-                    Quantity::from(10_000_u32),
-                    BOB_ID.clone(),
-                    ALICE_ID.clone(),
-                ),
-                SettlementPlan::new(
-                    SettlementExecutionOrder::DeliveryThenPayment,
-                    SettlementAtomicity::AllOrNothing,
-                ),
-            );
+            let failing_swap =
+                cross_dataspace_swap(&settlement_id, &ds1_asset_def, 10, &ds2_asset_def, 10_000);
             grant_exact_dvp_consents_across_clients(
-                || {
-                    let (_, bob_submitter) = current_nexus_clients();
-                    vec![bob_submitter]
-                },
+                nexus_bob_source,
                 &[(&failing_swap, bob_ds2_asset.clone())],
                 &ALICE_ID,
                 &format!("rollback attempt {attempt}: counterparty consent"),
             )?;
-            let (submitter, _) = current_nexus_clients();
+            let submitter = nexus_alice_source.leader();
             let failing_swap_tx = submitter.build_transaction(
                 [InstructionBox::from(failing_swap)],
                 iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
@@ -7250,15 +6034,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
             let entry_hash = failing_swap_tx.hash_as_entrypoint();
             last_attempt_entry_hash = Some(entry_hash.clone());
             if let Err(err) = submit_transaction_across_clients(
-                || {
-                    lane_targeted_clients_for_lane(
-                        &network,
-                        &alice,
-                        &ALICE_ID,
-                        ALICE_KEYPAIR.private_key(),
-                        NEXUS_LANE_INDEX,
-                    )
-                },
+                nexus_alice_source,
                 &failing_swap_tx,
                 "rollback failing swap enqueue on Nexus authoritative observers",
                 SUBMIT_ENQUEUE_REQUEST_TIMEOUT,
@@ -7278,15 +6054,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
             }
 
             match wait_for_committed_rejection_reason_across_clients(
-                || {
-                    lane_targeted_clients_for_lane(
-                        &network,
-                        &alice,
-                        &ALICE_ID,
-                        ALICE_KEYPAIR.private_key(),
-                        NEXUS_LANE_INDEX,
-                    )
-                },
+                nexus_alice_source,
                 entry_hash.clone(),
                 "rollback rejection reason from Nexus authoritative history",
                 ROLLBACK_HISTORY_RETRY_TIMEOUT,
@@ -7326,15 +6094,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
                 .ok_or_else(|| eyre!("missing transaction entry hash for rollback fallback"))?;
             eprintln!("[rollback] falling back to committed history lookup for rejection reason");
             match wait_for_committed_rejection_reason_across_clients(
-                || {
-                    lane_targeted_clients_for_lane(
-                        &network,
-                        &alice,
-                        &ALICE_ID,
-                        ALICE_KEYPAIR.private_key(),
-                        NEXUS_LANE_INDEX,
-                    )
-                },
+                nexus_alice_source,
                 entry_hash,
                 "rollback rejection reason from Nexus authoritative history fallback",
                 ROLLBACK_HISTORY_FALLBACK_TIMEOUT,
@@ -7365,31 +6125,22 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing_impl(
                 "[rollback] rejection reason remained inconclusive; balance rollback check remains the safety gate"
             );
         }
-        let (rollback_alice_on_nexus, rollback_bob_on_nexus) = current_nexus_clients();
-        let rollback_expected_balances = expected_post_swap_balances(completed_work_units)?;
-        let rollback_baseline = [
-            BalanceExpectation {
-                client: &rollback_alice_on_nexus,
-                asset_id: &alice_ds1_asset,
-                expected: rollback_expected_balances[0].clone(),
-            },
-            BalanceExpectation {
-                client: &rollback_bob_on_nexus,
-                asset_id: &bob_ds1_asset,
-                expected: rollback_expected_balances[1].clone(),
-            },
-            BalanceExpectation {
-                client: &rollback_alice_on_nexus,
-                asset_id: &alice_ds2_asset,
-                expected: rollback_expected_balances[2].clone(),
-            },
-            BalanceExpectation {
-                client: &rollback_bob_on_nexus,
-                asset_id: &bob_ds2_asset,
-                expected: rollback_expected_balances[3].clone(),
-            },
-        ];
-        wait_for_expected_balances(&rollback_baseline, "rollback balances after failing swap")?;
+        let rollback_alice_on_nexus = nexus_alice_source.leader();
+        let rollback_bob_on_nexus = nexus_bob_source.leader();
+        wait_for_cross_dataspace_balances_across_sources(
+            [
+                &rollback_alice_on_nexus,
+                &rollback_bob_on_nexus,
+                &rollback_alice_on_nexus,
+                &rollback_bob_on_nexus,
+            ]
+            .map(|client| ClientSource::Fixed(std::slice::from_ref(client))),
+            balance_assets,
+            expected_post_swap_balances(completed_work_units)?,
+            &[],
+            "rollback balances after failing swap",
+            STATUS_WAIT_TIMEOUT,
+        )?;
     }
 
     ensure!(
@@ -7424,14 +6175,16 @@ mod tests {
     use super::{
         ALICE_ID, AUTOSCALE_DRAIN_COMMITMENT_LOG_MARKER, AUTOSCALE_DRAIN_INTENT_LOG_MARKER,
         AUTOSCALE_LANE_INDEX, AUTOSCALE_SCALE_IN_LOG_MARKER, AUTOSCALE_SCALE_OUT_LOG_MARKER,
-        AccountId, Algorithm, AutoscaleDrainCommitmentLog, AutoscaleDrainIntentLog,
-        CORRIDOR_SEED_COUNT, CommittedTxOutcome, DS1_ID_U64, DS1_LANE_INDEX, DS1_MANIFEST_HASH,
-        DS2_ID_U64, DS2_LANE_INDEX, DS2_MANIFEST_HASH, ExpectedLaneValidatorBinding,
-        FAULT_SOAK_DURATION_SECS, KeyPair, LaneDomainProgress, LanePayloadOwnershipProgress,
-        NEXUS_ALIAS, NEXUS_ID_U64, NEXUS_LANE_INDEX, OBSERVER_QUERY_TIMEOUT_CAP, PeerId,
-        RoutedJsonGetResponse, TOTAL_PEERS, VALIDATORS_PER_LANE, applied_lane_domain_progress,
-        bounded_observer_request_timeout, committed_lane_block_has_expected_quorum,
-        committed_tx_outcome_quorum, copy_kura_tree_with_limits, cross_dataspace_gas_account_id,
+        AUTOSCALE_SCOPE, AccountId, Algorithm, AutoscaleDrainCommitmentLog,
+        AutoscaleDrainIntentLog, CORRIDOR_SEED_COUNT, CommittedTxOutcome, DS1_ID_U64,
+        DS1_LANE_INDEX, DS1_MANIFEST_HASH, DS1_SCOPE, DS2_ID_U64, DS2_LANE_INDEX,
+        DS2_MANIFEST_HASH, DS2_SCOPE, ExpectedLaneValidatorBinding, FAULT_SOAK_DURATION_SECS,
+        KeyPair, LaneDomainProgress, LanePayloadOwnershipProgress, NEXUS_ALIAS, NEXUS_ID_U64,
+        NEXUS_LANE_INDEX, OBSERVER_QUERY_TIMEOUT_CAP, PeerId, RoutedJsonGetResponse, TOTAL_PEERS,
+        VALIDATORS_PER_LANE, applied_lane_domain_progress, assert_fixture_manifest_hashes,
+        assert_multilane_policy_layout, bounded_observer_request_timeout,
+        committed_lane_block_has_expected_quorum, committed_tx_outcome_quorum,
+        copy_kura_tree_with_limits, cross_dataspace_gas_account_id,
         durable_native_participant_evidence_is_after_baseline, durable_native_participant_row,
         duration_min_avg_max_secs, expect_local_or_proxy_fanout_headers,
         expected_lane_binding_for_peer, expected_post_swap_balances,
@@ -7465,7 +6218,7 @@ mod tests {
             ConsensusMode, DataAvailabilityLayout, DualQuorum, HeightContext, PROTOCOL_VERSION,
             PayloadEncoding, ValidatorPower,
         },
-        da::commitment::{DaProofPolicyBundle, DaProofScheme},
+        da::commitment::DaProofPolicyBundle,
         nexus::{DataSpaceId, LaneId},
         transaction::error::{TransactionLimitError, TransactionRejectionReason},
     };
@@ -7550,17 +6303,61 @@ mod tests {
         }
     }
 
+    fn latest_test_lane(status: &SumeragiDiagnosticsStatus) -> Option<LaneDomainProgress> {
+        latest_lane_domain_progress(status, DS1_SCOPE)
+    }
+
+    fn latest_applied_test_lane(status: &SumeragiDiagnosticsStatus) -> Option<LaneDomainProgress> {
+        latest_lane_domain_application_progress(status, DS1_SCOPE)
+    }
+
+    fn applied_test_lane(status: &SumeragiDiagnosticsStatus) -> Option<LaneDomainProgress> {
+        applied_lane_domain_progress(status, DS1_SCOPE)
+    }
+
+    fn latest_test_lane_ownership(
+        status: &SumeragiDiagnosticsStatus,
+    ) -> Option<LanePayloadOwnershipProgress> {
+        latest_lane_payload_ownership_progress(status, DS1_SCOPE)
+    }
+
+    fn diagnostics_with_blocks(
+        committed_lane_blocks: Vec<SumeragiCommittedLaneBlock>,
+    ) -> SumeragiDiagnosticsStatus {
+        SumeragiDiagnosticsStatus {
+            committed_lane_blocks,
+            ..empty_sumeragi_diagnostics()
+        }
+    }
+
+    fn diagnostics_with_ownerships(
+        lane_payload_ownerships: Vec<SumeragiLanePayloadOwnership>,
+    ) -> SumeragiDiagnosticsStatus {
+        SumeragiDiagnosticsStatus {
+            lane_payload_ownerships,
+            ..empty_sumeragi_diagnostics()
+        }
+    }
+
+    fn routed_response(
+        routed_by: Option<&str>,
+        route_lane_id: Option<&str>,
+        route_dataspace_id: Option<&str>,
+    ) -> RoutedJsonGetResponse {
+        RoutedJsonGetResponse {
+            body: JsonValue::Null,
+            routed_by: routed_by.map(str::to_owned),
+            route_lane_id: route_lane_id.map(str::to_owned),
+            route_dataspace_id: route_dataspace_id.map(str::to_owned),
+        }
+    }
+
     fn deterministic_topology(peer_count: usize) -> Vec<PeerId> {
-        (0..peer_count)
-            .map(|index| {
-                let mut seed = vec![0_u8; 32];
-                seed[0] = 0xD1;
-                seed[1..9].copy_from_slice(&u64::try_from(index).unwrap_or(u64::MAX).to_le_bytes());
-                let key_pair = KeyPair::try_from_seed(seed, Algorithm::Ed25519)
-                    .expect("fixture cross-dataspace topology peer key");
-                PeerId::new(key_pair.public_key().clone())
-            })
-            .collect()
+        super::fixture_topology(
+            0xD1,
+            peer_count,
+            "fixture cross-dataspace topology peer key",
+        )
     }
 
     fn weighted_height_context(powers: &[u64]) -> HeightContext {
@@ -7597,27 +6394,9 @@ mod tests {
         }
     }
 
-    fn decode_manifest_hash_fixture(raw: &str) -> [u8; 32] {
-        assert_eq!(raw.len(), 64);
-        let mut hash = [0_u8; 32];
-        for (idx, chunk) in raw.as_bytes().chunks_exact(2).enumerate() {
-            let pair = std::str::from_utf8(chunk).expect("hex pair");
-            hash[idx] = u8::from_str_radix(pair, 16).expect("manifest hash hex");
-        }
-        hash
-    }
-
     #[test]
     fn dataspace_fixture_manifest_hashes_derive_config_ids() {
-        let ds1_hash = decode_manifest_hash_fixture(DS1_MANIFEST_HASH);
-        let ds2_hash = decode_manifest_hash_fixture(DS2_MANIFEST_HASH);
-
-        assert_eq!(NEXUS_ALIAS, "universal");
-        assert_eq!(NEXUS_ID_U64, DataSpaceId::UNIVERSAL.as_u64());
-        assert_eq!(DataSpaceId::from_hash(&ds1_hash).as_u64(), DS1_ID_U64);
-        assert_eq!(DataSpaceId::from_hash(&ds2_hash).as_u64(), DS2_ID_U64);
-        assert_ne!(DataSpaceId::from_hash(&ds1_hash), DataSpaceId::UNIVERSAL);
-        assert_ne!(DataSpaceId::from_hash(&ds2_hash), DataSpaceId::UNIVERSAL);
+        assert_fixture_manifest_hashes();
     }
 
     #[test]
@@ -7712,22 +6491,7 @@ mod tests {
 
     #[test]
     fn multilane_da_policy_bundle_preserves_lane_dataspace_order() {
-        let bundle = multilane_da_proof_policy_bundle();
-        let expected_hash = DaProofPolicyBundle::new(bundle.policies.clone()).policy_hash;
-
-        assert_eq!(bundle.version, DaProofPolicyBundle::VERSION_V1);
-        assert_eq!(bundle.policy_hash, expected_hash);
-        assert_eq!(bundle.policies.len(), 3);
-        assert_eq!(bundle.policies[0].lane_id.as_u32(), NEXUS_LANE_INDEX);
-        assert_eq!(bundle.policies[0].dataspace_id.as_u64(), NEXUS_ID_U64);
-        assert_eq!(bundle.policies[0].alias, "lane-nexus");
-        assert_eq!(bundle.policies[0].proof_scheme, DaProofScheme::MerkleSha256);
-        assert_eq!(bundle.policies[1].lane_id.as_u32(), DS1_LANE_INDEX);
-        assert_eq!(bundle.policies[1].dataspace_id.as_u64(), DS1_ID_U64);
-        assert_eq!(bundle.policies[1].alias, "lane-ds1");
-        assert_eq!(bundle.policies[2].lane_id.as_u32(), DS2_LANE_INDEX);
-        assert_eq!(bundle.policies[2].dataspace_id.as_u64(), DS2_ID_U64);
-        assert_eq!(bundle.policies[2].alias, "lane-ds2");
+        assert_multilane_policy_layout();
     }
 
     #[test]
@@ -7928,8 +6692,6 @@ mod tests {
     }
 
     fn test_durable_native_participant_application(
-        lane_id: LaneId,
-        dataspace_id: DataSpaceId,
         lane_incarnation: Hash,
         participant_height: u64,
         application_block_height: u64,
@@ -7937,8 +6699,8 @@ mod tests {
     ) -> SumeragiNativeAmxParticipantApplication {
         let predecessor_height = participant_height.saturating_sub(1);
         SumeragiNativeAmxParticipantApplication {
-            lane_id,
-            dataspace_id,
+            lane_id: DS2_SCOPE.0,
+            dataspace_id: DS2_SCOPE.1,
             lane_incarnation,
             participant_height,
             participant_view: 0,
@@ -7961,106 +6723,73 @@ mod tests {
 
     #[test]
     fn native_participant_progress_accepts_no_prior_row_after_carrier_floor() {
-        let lane_id = LaneId::new(DS2_LANE_INDEX);
-        let dataspace_id = DataSpaceId::new(DS2_ID_U64);
         let incarnation = test_hash(0x31);
-        let row = test_durable_native_participant_application(
-            lane_id,
-            dataspace_id,
-            incarnation,
-            1,
-            11,
-            0x40,
-        );
+        let row = test_durable_native_participant_application(incarnation, 1, 11, 0x40);
 
-        assert!(
-            durable_native_participant_evidence_is_after_baseline(
-                &row,
-                lane_id,
-                dataspace_id,
-                incarnation,
-                None,
-                Some(10),
-            )
-            .expect("first durable row after the pre-submit carrier floor")
-        );
-        assert!(
-            !durable_native_participant_evidence_is_after_baseline(
-                &row,
-                lane_id,
-                dataspace_id,
-                incarnation,
-                None,
-                Some(11),
-            )
-            .expect("a pre-existing carrier at the floor is not new evidence")
-        );
+        for (floor, expected, label) in [
+            (
+                10,
+                true,
+                "first durable row after the pre-submit carrier floor",
+            ),
+            (
+                11,
+                false,
+                "a pre-existing carrier at the floor is not new evidence",
+            ),
+        ] {
+            assert_eq!(
+                durable_native_participant_evidence_is_after_baseline(
+                    &row,
+                    DS2_SCOPE,
+                    incarnation,
+                    None,
+                    Some(floor),
+                )
+                .expect(label),
+                expected,
+                "{label}"
+            );
+        }
     }
 
     #[test]
     fn native_participant_progress_requires_strict_same_incarnation_advance() {
-        let lane_id = LaneId::new(DS2_LANE_INDEX);
-        let dataspace_id = DataSpaceId::new(DS2_ID_U64);
         let incarnation = test_hash(0x32);
-        let baseline = test_durable_native_participant_application(
-            lane_id,
-            dataspace_id,
-            incarnation,
-            4,
-            20,
-            0x50,
-        );
-        let advanced = test_durable_native_participant_application(
-            lane_id,
-            dataspace_id,
-            incarnation,
-            5,
-            21,
-            0x60,
-        );
+        let baseline = test_durable_native_participant_application(incarnation, 4, 20, 0x50);
+        let advanced = test_durable_native_participant_application(incarnation, 5, 21, 0x60);
 
-        assert!(
-            durable_native_participant_evidence_is_after_baseline(
+        for (candidate, expected, label) in [
+            (
                 &advanced,
-                lane_id,
-                dataspace_id,
-                incarnation,
-                Some(&baseline),
-                None,
-            )
-            .expect("strict same-incarnation participant advance")
-        );
-        assert!(
-            !durable_native_participant_evidence_is_after_baseline(
-                &baseline,
-                lane_id,
-                dataspace_id,
-                incarnation,
-                Some(&baseline),
-                None,
-            )
-            .expect("an identical replay is not progress")
-        );
+                true,
+                "strict same-incarnation participant advance",
+            ),
+            (&baseline, false, "an identical replay is not progress"),
+        ] {
+            assert_eq!(
+                durable_native_participant_evidence_is_after_baseline(
+                    candidate,
+                    DS2_SCOPE,
+                    incarnation,
+                    Some(&baseline),
+                    None,
+                )
+                .expect(label),
+                expected,
+                "{label}"
+            );
+        }
     }
 
     #[test]
     fn native_participant_progress_rejects_stale_incarnation() {
-        let lane_id = LaneId::new(DS2_LANE_INDEX);
-        let dataspace_id = DataSpaceId::new(DS2_ID_U64);
         let active_incarnation = test_hash(0x33);
-        let stale = test_durable_native_participant_application(
-            lane_id,
-            dataspace_id,
-            test_hash(0x34),
-            5,
-            21,
-            0x70,
-        );
+        let stale = test_durable_native_participant_application(test_hash(0x34), 5, 21, 0x70);
 
         let error = durable_native_participant_evidence_is_after_baseline(
             &stale,
-            lane_id,
-            dataspace_id,
+            DS2_SCOPE,
             active_incarnation,
             None,
             None,
@@ -8071,30 +6800,13 @@ mod tests {
 
     #[test]
     fn native_participant_progress_rejects_same_height_conflict() {
-        let lane_id = LaneId::new(DS2_LANE_INDEX);
-        let dataspace_id = DataSpaceId::new(DS2_ID_U64);
         let incarnation = test_hash(0x35);
-        let baseline = test_durable_native_participant_application(
-            lane_id,
-            dataspace_id,
-            incarnation,
-            5,
-            21,
-            0x80,
-        );
-        let conflicting = test_durable_native_participant_application(
-            lane_id,
-            dataspace_id,
-            incarnation,
-            5,
-            22,
-            0x90,
-        );
+        let baseline = test_durable_native_participant_application(incarnation, 5, 21, 0x80);
+        let conflicting = test_durable_native_participant_application(incarnation, 5, 22, 0x90);
 
         let error = durable_native_participant_evidence_is_after_baseline(
             &conflicting,
-            lane_id,
-            dataspace_id,
+            DS2_SCOPE,
             incarnation,
             Some(&baseline),
             None,
@@ -8113,7 +6825,7 @@ mod tests {
                 ..conflicting
             }];
         assert!(
-            durable_native_participant_row(&diagnostics, lane_id, dataspace_id, "conflict fixture")
+            durable_native_participant_row(&diagnostics, DS2_SCOPE, "conflict fixture",)
                 .expect_err("public conflict state must fail the corridor gate")
                 .to_string()
                 .contains("conflicting participant evidence")
@@ -8121,14 +6833,12 @@ mod tests {
     }
 
     fn test_lane_domain_progress(
-        lane_id: LaneId,
-        dataspace_id: DataSpaceId,
         lane_block_height: u64,
         lane_block_view: u64,
     ) -> LaneDomainProgress {
         LaneDomainProgress {
-            lane_id,
-            dataspace_id,
+            lane_id: DS1_SCOPE.0,
+            dataspace_id: DS1_SCOPE.1,
             lane_incarnation: test_hash(0x0E),
             lane_block_height,
             lane_block_view,
@@ -8147,15 +6857,13 @@ mod tests {
     }
 
     fn test_lane_payload_ownership_progress(
-        lane_id: LaneId,
-        dataspace_id: DataSpaceId,
         lane_block_height: u64,
         lane_block_view: u64,
         proposal_height: u64,
     ) -> LanePayloadOwnershipProgress {
         LanePayloadOwnershipProgress {
-            lane_id,
-            dataspace_id,
+            lane_id: DS1_SCOPE.0,
+            dataspace_id: DS1_SCOPE.1,
             lane_incarnation: test_hash(0x0F),
             lane_block_height,
             lane_block_view,
@@ -8172,17 +6880,15 @@ mod tests {
     }
 
     fn sample_committed_lane_block(
-        lane_id: LaneId,
-        dataspace_id: DataSpaceId,
+        scope: (LaneId, DataSpaceId),
         lane_block_height: u64,
-        min_quorum: u32,
-        prepare_qc_signer_count: u32,
-        commit_qc_signer_count: u32,
         execution_status: &str,
     ) -> SumeragiCommittedLaneBlock {
+        let quorum = u32::try_from(commit_quorum_from_len(VALIDATORS_PER_LANE))
+            .expect("fixture quorum fits u32");
         SumeragiCommittedLaneBlock {
-            lane_id,
-            dataspace_id,
+            lane_id: scope.0,
+            dataspace_id: scope.1,
             lane_incarnation: test_hash(0x0E),
             lane_block_height,
             lane_block_view: 0,
@@ -8195,127 +6901,87 @@ mod tests {
             rbc_instance_hash: test_hash(0x05),
             qc_mode_tag: "test-bls".to_owned(),
             validator_count: VALIDATORS_PER_LANE as u32,
-            min_quorum,
-            prepare_qc_signer_count,
-            commit_qc_signer_count,
+            min_quorum: quorum,
+            prepare_qc_signer_count: quorum,
+            commit_qc_signer_count: quorum,
         }
     }
 
     #[test]
     fn recreated_lane_readiness_tolerates_pruned_history_but_fails_closed_on_latest() {
-        let lane_id = LaneId::new(AUTOSCALE_LANE_INDEX);
-        let dataspace_id = DataSpaceId::new(NEXUS_ID_U64);
         let incarnation = test_hash(0xA8);
         let quorum = u32::try_from(commit_quorum_from_len(VALIDATORS_PER_LANE))
             .expect("fixture quorum fits u32");
         let mut pruned_older = sample_committed_lane_block(
-            lane_id,
-            dataspace_id,
+            AUTOSCALE_SCOPE,
             1,
-            quorum,
-            quorum,
-            quorum,
             COMMITTED_LANE_STATUS_AWAITING_EXECUTABLE_PAYLOAD,
         );
         pruned_older.lane_incarnation = incarnation;
         pruned_older.executable_payload_available = false;
         let mut ready_latest = sample_committed_lane_block(
-            lane_id,
-            dataspace_id,
+            AUTOSCALE_SCOPE,
             2,
-            quorum,
-            quorum,
-            quorum,
             COMMITTED_LANE_STATUS_STATE_APPLIED_BY_DIRECT_EXECUTION,
         );
         ready_latest.lane_incarnation = incarnation;
         ready_latest.proposal_hash = test_hash(0xA9);
-        let ready = SumeragiDiagnosticsStatus {
-            committed_lane_blocks: vec![pruned_older.clone(), ready_latest.clone()],
-            ..empty_sumeragi_diagnostics()
-        };
-        assert!(
-            recreated_autoscale_lane_diagnostics_ready(&ready, lane_id, dataspace_id, incarnation,),
-            "legitimately pruned older certified payloads must not block recreated-lane readiness"
-        );
-
         let mut unavailable_latest = ready_latest.clone();
         unavailable_latest.execution_status =
             COMMITTED_LANE_STATUS_AWAITING_EXECUTABLE_PAYLOAD.to_owned();
         unavailable_latest.executable_payload_available = false;
-        assert!(
-            !recreated_autoscale_lane_diagnostics_ready(
-                &SumeragiDiagnosticsStatus {
-                    committed_lane_blocks: vec![pruned_older.clone(), unavailable_latest],
-                    ..empty_sumeragi_diagnostics()
-                },
-                lane_id,
-                dataspace_id,
-                incarnation,
-            ),
-            "the latest certified row must remain executable"
-        );
-
         let mut rejected_latest = ready_latest.clone();
         rejected_latest.execution_status =
             COMMITTED_LANE_STATUS_PAYLOAD_PREFLIGHT_REJECTED_AWAITING_STATE_APPLICATION.to_owned();
-        assert!(
-            !recreated_autoscale_lane_diagnostics_ready(
-                &SumeragiDiagnosticsStatus {
-                    committed_lane_blocks: vec![pruned_older.clone(), rejected_latest],
-                    ..empty_sumeragi_diagnostics()
-                },
-                lane_id,
-                dataspace_id,
-                incarnation,
-            ),
-            "an executable but progress-blocking latest state must fail readiness"
-        );
-
         let mut stale_older = pruned_older.clone();
         stale_older.lane_incarnation = test_hash(0xAA);
-        assert!(
-            !recreated_autoscale_lane_diagnostics_ready(
-                &SumeragiDiagnosticsStatus {
-                    committed_lane_blocks: vec![stale_older, ready_latest.clone()],
-                    ..empty_sumeragi_diagnostics()
-                },
-                lane_id,
-                dataspace_id,
-                incarnation,
-            ),
-            "retained rows from a stale incarnation must fail readiness"
-        );
-
         let mut malformed_older = pruned_older.clone();
         malformed_older.commit_qc_signer_count = quorum - 1;
-        assert!(
-            !recreated_autoscale_lane_diagnostics_ready(
-                &SumeragiDiagnosticsStatus {
-                    committed_lane_blocks: vec![malformed_older, ready_latest.clone()],
-                    ..empty_sumeragi_diagnostics()
-                },
-                lane_id,
-                dataspace_id,
-                incarnation,
-            ),
-            "malformed retained QC rows must fail readiness"
-        );
-
         let mut conflicting_latest = ready_latest.clone();
         conflicting_latest.proposal_hash = test_hash(0xAB);
-        assert!(
-            !recreated_autoscale_lane_diagnostics_ready(
-                &SumeragiDiagnosticsStatus {
-                    committed_lane_blocks: vec![pruned_older, ready_latest, conflicting_latest,],
-                    ..empty_sumeragi_diagnostics()
-                },
-                lane_id,
-                dataspace_id,
-                incarnation,
+        let cases = [
+            (
+                "legitimately pruned older certified payloads must not block recreated-lane readiness",
+                true,
+                vec![pruned_older.clone(), ready_latest.clone()],
             ),
-            "conflicting identities at the latest certified slot must fail readiness"
-        );
+            (
+                "the latest certified row must remain executable",
+                false,
+                vec![pruned_older.clone(), unavailable_latest],
+            ),
+            (
+                "an executable but progress-blocking latest state must fail readiness",
+                false,
+                vec![pruned_older.clone(), rejected_latest],
+            ),
+            (
+                "retained rows from a stale incarnation must fail readiness",
+                false,
+                vec![stale_older, ready_latest.clone()],
+            ),
+            (
+                "malformed retained QC rows must fail readiness",
+                false,
+                vec![malformed_older, ready_latest.clone()],
+            ),
+            (
+                "conflicting identities at the latest certified slot must fail readiness",
+                false,
+                vec![pruned_older, ready_latest, conflicting_latest],
+            ),
+        ];
+        for (label, expected, blocks) in cases {
+            assert_eq!(
+                recreated_autoscale_lane_diagnostics_ready(
+                    &diagnostics_with_blocks(blocks),
+                    AUTOSCALE_SCOPE,
+                    incarnation,
+                ),
+                expected,
+                "{label}"
+            );
+        }
     }
 
     #[test]
@@ -8494,12 +7160,12 @@ mod tests {
     }
 
     fn sample_lane_payload_ownership(
-        lane_id: LaneId,
-        dataspace_id: DataSpaceId,
+        scope: (LaneId, DataSpaceId),
         lane_block_height: u64,
-        min_quorum: u32,
         accepted_count: usize,
     ) -> SumeragiLanePayloadOwnership {
+        let min_quorum = u32::try_from(commit_quorum_from_len(VALIDATORS_PER_LANE))
+            .expect("fixture quorum fits u32");
         let mut validator_set = deterministic_topology(VALIDATORS_PER_LANE);
         validator_set.sort();
         let accepted_candidate_indices = (0..accepted_count)
@@ -8511,8 +7177,8 @@ mod tests {
         let mut ownership = SumeragiLanePayloadOwnership {
             proposal_height: lane_block_height.saturating_add(10),
             proposal_view: 0,
-            lane_id,
-            dataspace_id,
+            lane_id: scope.0,
+            dataspace_id: scope.1,
             lane_incarnation: test_hash(0x0F),
             lane_block_height,
             lane_block_view: 0,
@@ -8546,12 +7212,8 @@ mod tests {
         let quorum = u32::try_from(commit_quorum_from_len(VALIDATORS_PER_LANE))
             .expect("fixture quorum fits u32");
         let valid = sample_committed_lane_block(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
+            DS1_SCOPE,
             1,
-            quorum,
-            quorum,
-            quorum,
             COMMITTED_LANE_STATUS_STATE_APPLIED_BY_CANONICAL_BLOCK,
         );
         assert!(committed_lane_block_has_expected_quorum(
@@ -8579,47 +7241,32 @@ mod tests {
         let quorum = u32::try_from(commit_quorum_from_len(VALIDATORS_PER_LANE))
             .expect("fixture quorum fits u32");
         let mut under_quorum = sample_committed_lane_block(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
+            DS1_SCOPE,
             4,
-            quorum,
-            quorum,
-            quorum - 1,
             COMMITTED_LANE_STATUS_STATE_APPLIED_BY_CANONICAL_BLOCK,
         );
+        under_quorum.commit_qc_signer_count = quorum - 1;
         under_quorum.proposal_hash = test_hash(0x20);
         let rejected = sample_committed_lane_block(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
+            DS1_SCOPE,
             5,
-            quorum,
-            quorum,
-            quorum,
             COMMITTED_LANE_STATUS_PAYLOAD_PREFLIGHT_REJECTED_AWAITING_STATE_APPLICATION,
         );
         let wrong_dataspace = sample_committed_lane_block(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS2_ID_U64),
+            (DS1_SCOPE.0, DS2_SCOPE.1),
             99,
-            quorum,
-            quorum,
-            quorum,
             COMMITTED_LANE_STATUS_STATE_APPLIED_BY_CANONICAL_BLOCK,
         );
         let valid = sample_committed_lane_block(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
+            DS1_SCOPE,
             3,
-            quorum,
-            quorum,
-            quorum,
             COMMITTED_LANE_STATUS_STATE_APPLIED_BY_CANONICAL_BLOCK,
         );
         let status = SumeragiDiagnosticsStatus {
             dataspace_commitments: vec![SumeragiDataspaceCommitment {
                 block_height: 11,
-                lane_id: LaneId::new(DS1_LANE_INDEX),
-                dataspace_id: DataSpaceId::new(DS1_ID_U64),
+                lane_id: DS1_SCOPE.0,
+                dataspace_id: DS1_SCOPE.1,
                 tx_count: 1,
                 total_chunks: 1,
                 rbc_bytes_total: 32,
@@ -8630,12 +7277,8 @@ mod tests {
             ..empty_sumeragi_diagnostics()
         };
 
-        let progress = latest_lane_domain_progress(
-            &status,
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
-        )
-        .expect("valid exact-dataspace lane-domain QC progress");
+        let progress =
+            latest_test_lane(&status).expect("valid exact-dataspace lane-domain QC progress");
 
         assert_eq!(
             progress.lane_block_height, 5,
@@ -8647,8 +7290,7 @@ mod tests {
         assert!(
             latest_lane_domain_progress(
                 &status,
-                LaneId::new(DS2_LANE_INDEX),
-                DataSpaceId::new(DS1_ID_U64),
+                (LaneId::new(DS2_LANE_INDEX), DataSpaceId::new(DS1_ID_U64)),
             )
             .is_none(),
             "wrong lane must not satisfy the progress probe"
@@ -8657,164 +7299,92 @@ mod tests {
 
     #[test]
     fn latest_lane_domain_application_progress_requires_applied_latest_row() {
-        let quorum = u32::try_from(commit_quorum_from_len(VALIDATORS_PER_LANE))
-            .expect("fixture quorum fits u32");
         let applied_lower = sample_committed_lane_block(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
+            DS1_SCOPE,
             3,
-            quorum,
-            quorum,
-            quorum,
             COMMITTED_LANE_STATUS_STATE_APPLIED_BY_CANONICAL_BLOCK,
         );
         let unapplied_latest = sample_committed_lane_block(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
+            DS1_SCOPE,
             4,
-            quorum,
-            quorum,
-            quorum,
             COMMITTED_LANE_STATUS_PAYLOAD_PREFLIGHT_REJECTED_AWAITING_STATE_APPLICATION,
         );
-        let status = SumeragiDiagnosticsStatus {
-            committed_lane_blocks: vec![applied_lower.clone(), unapplied_latest],
-            ..empty_sumeragi_diagnostics()
-        };
+        let status = diagnostics_with_blocks(vec![applied_lower.clone(), unapplied_latest]);
 
         assert_eq!(
-            latest_lane_domain_progress(
-                &status,
-                LaneId::new(DS1_LANE_INDEX),
-                DataSpaceId::new(DS1_ID_U64),
-            )
-            .map(|progress| progress.lane_block_height),
+            latest_test_lane(&status).map(|progress| progress.lane_block_height),
             Some(4),
             "the committed-QC gate should still expose the latest certified lane block"
         );
-        assert!(
-            latest_lane_domain_application_progress(
-                &status,
-                LaneId::new(DS1_LANE_INDEX),
-                DataSpaceId::new(DS1_ID_U64),
-            )
-            .is_none(),
-            "an unapplied latest row must block receipt-backed application progress"
-        );
-
         let direct_applied_latest = sample_committed_lane_block(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
+            DS1_SCOPE,
             4,
-            quorum,
-            quorum,
-            quorum,
             COMMITTED_LANE_STATUS_STATE_APPLIED_BY_DIRECT_EXECUTION,
         );
-        let direct_applied_status = SumeragiDiagnosticsStatus {
-            committed_lane_blocks: vec![applied_lower.clone(), direct_applied_latest],
-            ..empty_sumeragi_diagnostics()
-        };
-        assert_eq!(
-            latest_lane_domain_application_progress(
-                &direct_applied_status,
-                LaneId::new(DS1_LANE_INDEX),
-                DataSpaceId::new(DS1_ID_U64),
-            )
-            .map(|progress| progress.lane_block_height),
-            Some(4),
-            "direct execution receipt status should satisfy applied progress"
-        );
-
+        let direct_applied_status =
+            diagnostics_with_blocks(vec![applied_lower.clone(), direct_applied_latest]);
         let mut unavailable_applied = applied_lower;
         unavailable_applied.executable_payload_available = false;
-        let unavailable_status = SumeragiDiagnosticsStatus {
-            committed_lane_blocks: vec![unavailable_applied],
-            ..empty_sumeragi_diagnostics()
-        };
-        assert!(
-            latest_lane_domain_application_progress(
-                &unavailable_status,
-                LaneId::new(DS1_LANE_INDEX),
-                DataSpaceId::new(DS1_ID_U64),
-            )
-            .is_none(),
-            "applied status without executable payload material must not count"
-        );
+        let unavailable_status = diagnostics_with_blocks(vec![unavailable_applied]);
+        for (status, expected, label) in [
+            (status, None, "pending latest row"),
+            (direct_applied_status, Some(4), "direct applied latest row"),
+            (unavailable_status, None, "unavailable applied row"),
+        ] {
+            assert_eq!(
+                latest_applied_test_lane(&status).map(|progress| progress.lane_block_height),
+                expected,
+                "{label}"
+            );
+        }
     }
 
     #[test]
     fn applied_lane_domain_progress_accepts_lower_applied_certified_row() {
-        let quorum = u32::try_from(commit_quorum_from_len(VALIDATORS_PER_LANE))
-            .expect("fixture quorum fits u32");
         let applied_lower = sample_committed_lane_block(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
+            DS1_SCOPE,
             3,
-            quorum,
-            quorum,
-            quorum,
             COMMITTED_LANE_STATUS_STATE_APPLIED_BY_CANONICAL_BLOCK,
         );
         let pending_latest = sample_committed_lane_block(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
+            DS1_SCOPE,
             4,
-            quorum,
-            quorum,
-            quorum,
             COMMITTED_LANE_STATUS_PAYLOAD_PREFLIGHT_REJECTED_AWAITING_STATE_APPLICATION,
         );
         let mut applied_top = sample_committed_lane_block(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
+            DS1_SCOPE,
             5,
-            quorum,
-            quorum,
-            quorum,
             COMMITTED_LANE_STATUS_STATE_APPLIED_BY_DIRECT_EXECUTION,
         );
         applied_top.proposal_hash = test_hash(0x70);
-        let status = SumeragiDiagnosticsStatus {
-            committed_lane_blocks: vec![applied_lower.clone(), pending_latest, applied_top.clone()],
-            ..empty_sumeragi_diagnostics()
-        };
+        let status = diagnostics_with_blocks(vec![
+            applied_lower.clone(),
+            pending_latest,
+            applied_top.clone(),
+        ]);
 
-        let progress = applied_lane_domain_progress(
-            &status,
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
-        )
-        .expect("highest applied certified row should count");
+        let progress =
+            applied_test_lane(&status).expect("highest applied certified row should count");
         assert_eq!(progress.lane_block_height, 5);
         assert_eq!(progress.proposal_hash, applied_top.proposal_hash);
 
         let mut conflicting_top = applied_top.clone();
         conflicting_top.proposal_hash = test_hash(0x71);
-        let ambiguous_status = SumeragiDiagnosticsStatus {
-            committed_lane_blocks: vec![applied_lower, applied_top, conflicting_top],
-            ..empty_sumeragi_diagnostics()
-        };
+        let ambiguous_status =
+            diagnostics_with_blocks(vec![applied_lower, applied_top, conflicting_top]);
         assert!(
-            applied_lane_domain_progress(
-                &ambiguous_status,
-                LaneId::new(DS1_LANE_INDEX),
-                DataSpaceId::new(DS1_ID_U64),
-            )
-            .is_none(),
+            applied_test_lane(&ambiguous_status).is_none(),
             "conflicting applied identities at the same top height must fail closed"
         );
     }
 
     #[test]
     fn quorum_lane_domain_progress_requires_quorum_at_candidate_height() {
-        let lane_id = LaneId::new(DS1_LANE_INDEX);
-        let dataspace_id = DataSpaceId::new(DS1_ID_U64);
         let observations = [
-            test_lane_domain_progress(lane_id, dataspace_id, 1, 0),
-            test_lane_domain_progress(lane_id, dataspace_id, 2, 0),
-            test_lane_domain_progress(lane_id, dataspace_id, 2, 1),
-            test_lane_domain_progress(lane_id, dataspace_id, 3, 0),
+            test_lane_domain_progress(1, 0),
+            test_lane_domain_progress(2, 0),
+            test_lane_domain_progress(2, 1),
+            test_lane_domain_progress(3, 0),
         ];
 
         let progress =
@@ -8822,31 +7392,16 @@ mod tests {
 
         assert_eq!(progress.lane_block_height, 2);
         assert_eq!(progress.lane_block_view, 0);
-        assert!(
-            quorum_lane_domain_progress(&observations, 5).is_none(),
-            "larger than peer-count quorum must not be satisfied"
-        );
-
-        let mut conflicting_same_height = test_lane_domain_progress(lane_id, dataspace_id, 2, 0);
+        let mut conflicting_same_height = test_lane_domain_progress(2, 0);
         conflicting_same_height.proposal_hash = test_hash(0xD1);
-        let conflicting_observations = [
-            test_lane_domain_progress(lane_id, dataspace_id, 2, 0),
-            conflicting_same_height,
-        ];
-        assert!(
-            quorum_lane_domain_progress(&conflicting_observations, 2).is_none(),
-            "conflicting same-height committed-lane identities must not combine into quorum progress"
-        );
+        let conflicting_observations = [test_lane_domain_progress(2, 0), conflicting_same_height];
 
-        let incarnation_a = test_lane_domain_progress(lane_id, dataspace_id, 2, 0);
+        let incarnation_a = test_lane_domain_progress(2, 0);
         let mut incarnation_b = incarnation_a.clone();
         incarnation_b.lane_incarnation = test_hash(0xE1);
-        assert!(
-            quorum_lane_domain_progress(&[incarnation_a, incarnation_b], 2).is_none(),
-            "different lane incarnations must not combine into quorum progress"
-        );
+        let incarnation_observations = [incarnation_a, incarnation_b];
 
-        let quorum_identity_a = test_lane_domain_progress(lane_id, dataspace_id, 4, 0);
+        let quorum_identity_a = test_lane_domain_progress(4, 0);
         let mut quorum_identity_b = quorum_identity_a.clone();
         quorum_identity_b.proposal_hash = test_hash(0xD2);
         let split_top_quorum = vec![
@@ -8857,86 +7412,69 @@ mod tests {
             quorum_identity_b.clone(),
             quorum_identity_b,
         ];
-        assert!(
-            quorum_lane_domain_progress(&split_top_quorum, 3).is_none(),
-            "conflicting top committed-lane identities with independent quorum must fail closed"
-        );
+        let cases: [(&[LaneDomainProgress], usize, &str); 4] = [
+            (&observations, 5, "quorum larger than peer count"),
+            (
+                &conflicting_observations,
+                2,
+                "same-height identity conflict",
+            ),
+            (&incarnation_observations, 2, "mixed lane incarnations"),
+            (&split_top_quorum, 3, "independent conflicting top quorums"),
+        ];
+        for (observations, quorum, label) in cases {
+            assert!(
+                quorum_lane_domain_progress(observations, quorum).is_none(),
+                "{label}"
+            );
+        }
     }
 
     #[test]
     fn lane_domain_progress_after_baseline_requires_strict_same_lane_tip_advance() {
-        let lane_id = LaneId::new(DS1_LANE_INDEX);
-        let dataspace_id = DataSpaceId::new(DS1_ID_U64);
-        let baseline = test_lane_domain_progress(lane_id, dataspace_id, 4, 1);
-        let same_tip = test_lane_domain_progress(lane_id, dataspace_id, 4, 1);
-        let higher_view = test_lane_domain_progress(lane_id, dataspace_id, 4, 2);
-        let higher_height = test_lane_domain_progress(lane_id, dataspace_id, 5, 0);
-        let wrong_lane = test_lane_domain_progress(LaneId::new(DS2_LANE_INDEX), dataspace_id, 5, 0);
+        let baseline = test_lane_domain_progress(4, 1);
+        let same_tip = test_lane_domain_progress(4, 1);
+        let higher_view = test_lane_domain_progress(4, 2);
+        let higher_height = test_lane_domain_progress(5, 0);
+        let mut wrong_lane = test_lane_domain_progress(5, 0);
+        wrong_lane.lane_id = DS2_SCOPE.0;
         let mut wrong_incarnation = higher_height.clone();
         wrong_incarnation.lane_incarnation = test_hash(0xEE);
 
-        assert!(!lane_domain_progress_is_after_baseline(
-            &same_tip, &baseline
-        ));
-        assert!(lane_domain_progress_is_after_baseline(
-            &higher_view,
-            &baseline
-        ));
-        assert!(lane_domain_progress_is_after_baseline(
-            &higher_height,
-            &baseline
-        ));
-        assert!(!lane_domain_progress_is_after_baseline(
-            &wrong_lane,
-            &baseline
-        ));
-        assert!(!lane_domain_progress_is_after_baseline(
-            &wrong_incarnation,
-            &baseline
-        ));
+        for (label, candidate, expected) in [
+            ("same tip", same_tip, false),
+            ("higher view", higher_view, true),
+            ("higher height", higher_height, true),
+            ("wrong lane", wrong_lane, false),
+            ("wrong incarnation", wrong_incarnation, false),
+        ] {
+            assert_eq!(
+                lane_domain_progress_is_after_baseline(&candidate, &baseline),
+                expected,
+                "{label}"
+            );
+        }
     }
 
     #[test]
     fn latest_lane_domain_progress_rejects_ambiguous_latest_committed_rows() {
-        let quorum = u32::try_from(commit_quorum_from_len(VALIDATORS_PER_LANE))
-            .expect("fixture quorum fits u32");
         let valid = sample_committed_lane_block(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
+            DS1_SCOPE,
             3,
-            quorum,
-            quorum,
-            quorum,
             COMMITTED_LANE_STATUS_STATE_APPLIED_BY_CANONICAL_BLOCK,
         );
         let mut proposal_drift = valid.clone();
         proposal_drift.proposal_hash = test_hash(0x31);
         let exact_duplicate = valid.clone();
-        let status = SumeragiDiagnosticsStatus {
-            committed_lane_blocks: vec![valid.clone(), exact_duplicate],
-            ..empty_sumeragi_diagnostics()
-        };
+        let status = diagnostics_with_blocks(vec![valid.clone(), exact_duplicate]);
         assert!(
-            latest_lane_domain_progress(
-                &status,
-                LaneId::new(DS1_LANE_INDEX),
-                DataSpaceId::new(DS1_ID_U64),
-            )
-            .is_some(),
+            latest_test_lane(&status).is_some(),
             "exact duplicate committed-lane rows should remain idempotent"
         );
 
-        let ambiguous = SumeragiDiagnosticsStatus {
-            committed_lane_blocks: vec![valid, proposal_drift],
-            ..empty_sumeragi_diagnostics()
-        };
+        let ambiguous = diagnostics_with_blocks(vec![valid, proposal_drift]);
         assert!(
-            latest_lane_domain_progress(
-                &ambiguous,
-                LaneId::new(DS1_LANE_INDEX),
-                DataSpaceId::new(DS1_ID_U64),
-            )
-            .is_none(),
+            latest_test_lane(&ambiguous).is_none(),
             "same-slot committed-lane proposal drift must not publish cross-dataspace QC progress"
         );
     }
@@ -8946,34 +7484,19 @@ mod tests {
         let quorum = u32::try_from(commit_quorum_from_len(VALIDATORS_PER_LANE))
             .expect("fixture quorum fits u32");
         let valid = sample_committed_lane_block(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
+            DS1_SCOPE,
             3,
-            quorum,
-            quorum,
-            quorum,
             COMMITTED_LANE_STATUS_STATE_APPLIED_BY_CANONICAL_BLOCK,
         );
-        let malformed_latest = sample_committed_lane_block(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
+        let mut malformed_latest = sample_committed_lane_block(
+            DS1_SCOPE,
             4,
-            quorum,
-            quorum,
-            quorum - 1,
             COMMITTED_LANE_STATUS_STATE_APPLIED_BY_CANONICAL_BLOCK,
         );
-        let status = SumeragiDiagnosticsStatus {
-            committed_lane_blocks: vec![valid, malformed_latest],
-            ..empty_sumeragi_diagnostics()
-        };
+        malformed_latest.commit_qc_signer_count = quorum - 1;
+        let status = diagnostics_with_blocks(vec![valid, malformed_latest]);
         assert!(
-            latest_lane_domain_progress(
-                &status,
-                LaneId::new(DS1_LANE_INDEX),
-                DataSpaceId::new(DS1_ID_U64),
-            )
-            .is_none(),
+            latest_test_lane(&status).is_none(),
             "malformed latest committed-lane rows must block cross-dataspace QC progress"
         );
     }
@@ -8982,59 +7505,23 @@ mod tests {
     fn latest_lane_payload_ownership_progress_requires_exact_replayable_quorum() {
         let quorum = u32::try_from(commit_quorum_from_len(VALIDATORS_PER_LANE))
             .expect("fixture quorum fits u32");
-        let under_quorum = sample_lane_payload_ownership(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
-            2,
-            quorum - 1,
-            1,
-        );
-        let empty_work = sample_lane_payload_ownership(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
-            1,
-            quorum,
-            0,
-        );
-        let wrong_dataspace = sample_lane_payload_ownership(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS2_ID_U64),
-            99,
-            quorum,
-            1,
-        );
-        let mut forged_subject = sample_lane_payload_ownership(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
-            2,
-            quorum,
-            1,
-        );
+        let mut under_quorum = sample_lane_payload_ownership(DS1_SCOPE, 2, 1);
+        under_quorum.lane_block_descriptor_min_quorum = quorum - 1;
+        let empty_work = sample_lane_payload_ownership(DS1_SCOPE, 1, 0);
+        let wrong_dataspace = sample_lane_payload_ownership((DS1_SCOPE.0, DS2_SCOPE.1), 99, 1);
+        let mut forged_subject = sample_lane_payload_ownership(DS1_SCOPE, 2, 1);
         forged_subject.subject_hash = test_hash(0x52);
-        let valid = sample_lane_payload_ownership(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
-            3,
-            quorum,
-            2,
-        );
-        let status = SumeragiDiagnosticsStatus {
-            lane_payload_ownerships: vec![
-                wrong_dataspace,
-                under_quorum,
-                empty_work,
-                forged_subject,
-                valid,
-            ],
-            ..empty_sumeragi_diagnostics()
-        };
+        let valid = sample_lane_payload_ownership(DS1_SCOPE, 3, 2);
+        let status = diagnostics_with_ownerships(vec![
+            wrong_dataspace,
+            under_quorum,
+            empty_work,
+            forged_subject,
+            valid,
+        ]);
 
-        let progress = latest_lane_payload_ownership_progress(
-            &status,
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
-        )
-        .expect("valid exact-dataspace lane payload ownership progress");
+        let progress = latest_test_lane_ownership(&status)
+            .expect("valid exact-dataspace lane payload ownership progress");
 
         assert_eq!(progress.lane_block_height, 3);
         assert_eq!(progress.accepted_transaction_count, 2);
@@ -9043,8 +7530,7 @@ mod tests {
         assert!(
             latest_lane_payload_ownership_progress(
                 &status,
-                LaneId::new(DS2_LANE_INDEX),
-                DataSpaceId::new(DS1_ID_U64),
+                (LaneId::new(DS2_LANE_INDEX), DataSpaceId::new(DS1_ID_U64)),
             )
             .is_none(),
             "wrong lane must not satisfy the ownership progress probe"
@@ -9053,57 +7539,21 @@ mod tests {
 
     #[test]
     fn latest_lane_payload_ownership_progress_rejects_malformed_latest_replay_row() {
-        let quorum = u32::try_from(commit_quorum_from_len(VALIDATORS_PER_LANE))
-            .expect("fixture quorum fits u32");
-        let valid = sample_lane_payload_ownership(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
-            3,
-            quorum,
-            2,
-        );
-        let mut malformed_latest = sample_lane_payload_ownership(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
-            4,
-            quorum,
-            1,
-        );
+        let valid = sample_lane_payload_ownership(DS1_SCOPE, 3, 2);
+        let mut malformed_latest = sample_lane_payload_ownership(DS1_SCOPE, 4, 1);
         malformed_latest.subject_hash = test_hash(0x53);
-        let status = SumeragiDiagnosticsStatus {
-            lane_payload_ownerships: vec![valid, malformed_latest],
-            ..empty_sumeragi_diagnostics()
-        };
+        let status = diagnostics_with_ownerships(vec![valid, malformed_latest]);
         assert!(
-            latest_lane_payload_ownership_progress(
-                &status,
-                LaneId::new(DS1_LANE_INDEX),
-                DataSpaceId::new(DS1_ID_U64),
-            )
-            .is_none(),
+            latest_test_lane_ownership(&status).is_none(),
             "malformed latest ownership replay rows must block lane-payload progress"
         );
     }
 
     #[test]
     fn latest_lane_payload_ownership_progress_rejects_ambiguous_latest_replay_identity() {
-        let quorum = u32::try_from(commit_quorum_from_len(VALIDATORS_PER_LANE))
-            .expect("fixture quorum fits u32");
-        let valid = sample_lane_payload_ownership(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
-            4,
-            quorum,
-            1,
-        );
+        let valid = sample_lane_payload_ownership(DS1_SCOPE, 4, 1);
         let exact_duplicate = valid.clone();
-        let mut conflicting = sample_lane_payload_ownership(
-            LaneId::new(DS1_LANE_INDEX),
-            DataSpaceId::new(DS1_ID_U64),
-            4,
-            quorum,
-            2,
-        );
+        let mut conflicting = sample_lane_payload_ownership(DS1_SCOPE, 4, 2);
         conflicting.proposal_height = valid.proposal_height;
         conflicting.proposal_view = valid.proposal_view;
         let replay_hashes = conflicting
@@ -9114,44 +7564,26 @@ mod tests {
         conflicting.rbc_instance_hash = replay_hashes.rbc_instance_hash;
         conflicting.lane_block_descriptor_hash = Some(replay_hashes.lane_block_descriptor_hash);
 
-        let duplicate_status = SumeragiDiagnosticsStatus {
-            lane_payload_ownerships: vec![valid.clone(), exact_duplicate],
-            ..empty_sumeragi_diagnostics()
-        };
+        let duplicate_status = diagnostics_with_ownerships(vec![valid.clone(), exact_duplicate]);
         assert!(
-            latest_lane_payload_ownership_progress(
-                &duplicate_status,
-                LaneId::new(DS1_LANE_INDEX),
-                DataSpaceId::new(DS1_ID_U64),
-            )
-            .is_some(),
+            latest_test_lane_ownership(&duplicate_status).is_some(),
             "exact duplicate ownership rows should remain idempotent"
         );
 
-        let ambiguous_status = SumeragiDiagnosticsStatus {
-            lane_payload_ownerships: vec![valid, conflicting],
-            ..empty_sumeragi_diagnostics()
-        };
+        let ambiguous_status = diagnostics_with_ownerships(vec![valid, conflicting]);
         assert!(
-            latest_lane_payload_ownership_progress(
-                &ambiguous_status,
-                LaneId::new(DS1_LANE_INDEX),
-                DataSpaceId::new(DS1_ID_U64),
-            )
-            .is_none(),
+            latest_test_lane_ownership(&ambiguous_status).is_none(),
             "same-slot ownership replay identity drift must not publish lane-payload progress"
         );
     }
 
     #[test]
     fn quorum_lane_payload_ownership_progress_requires_quorum_at_candidate_height() {
-        let lane_id = LaneId::new(DS1_LANE_INDEX);
-        let dataspace_id = DataSpaceId::new(DS1_ID_U64);
         let observations = [
-            test_lane_payload_ownership_progress(lane_id, dataspace_id, 1, 0, 10),
-            test_lane_payload_ownership_progress(lane_id, dataspace_id, 2, 0, 11),
-            test_lane_payload_ownership_progress(lane_id, dataspace_id, 2, 1, 12),
-            test_lane_payload_ownership_progress(lane_id, dataspace_id, 3, 0, 13),
+            test_lane_payload_ownership_progress(1, 0, 10),
+            test_lane_payload_ownership_progress(2, 0, 11),
+            test_lane_payload_ownership_progress(2, 1, 12),
+            test_lane_payload_ownership_progress(3, 0, 13),
         ];
 
         let progress = quorum_lane_payload_ownership_progress(&observations, 3)
@@ -9159,33 +7591,18 @@ mod tests {
 
         assert_eq!(progress.lane_block_height, 2);
         assert_eq!(progress.lane_block_view, 0);
-        assert!(
-            quorum_lane_payload_ownership_progress(&observations, 5).is_none(),
-            "larger than peer-count quorum must not be satisfied"
-        );
-
-        let mut conflicting_same_height =
-            test_lane_payload_ownership_progress(lane_id, dataspace_id, 2, 0, 11);
+        let mut conflicting_same_height = test_lane_payload_ownership_progress(2, 0, 11);
         conflicting_same_height.payload_ownership_hash = test_hash(0xC1);
         let conflicting_observations = [
-            test_lane_payload_ownership_progress(lane_id, dataspace_id, 2, 0, 11),
+            test_lane_payload_ownership_progress(2, 0, 11),
             conflicting_same_height,
         ];
-        assert!(
-            quorum_lane_payload_ownership_progress(&conflicting_observations, 2).is_none(),
-            "conflicting same-height ownership identities must not combine into quorum progress"
-        );
-
-        let incarnation_a = test_lane_payload_ownership_progress(lane_id, dataspace_id, 2, 0, 11);
+        let incarnation_a = test_lane_payload_ownership_progress(2, 0, 11);
         let mut incarnation_b = incarnation_a.clone();
         incarnation_b.lane_incarnation = test_hash(0xE2);
-        assert!(
-            quorum_lane_payload_ownership_progress(&[incarnation_a, incarnation_b], 2).is_none(),
-            "different lane incarnations must not combine into ownership quorum progress"
-        );
+        let incarnation_observations = [incarnation_a, incarnation_b];
 
-        let quorum_identity_a =
-            test_lane_payload_ownership_progress(lane_id, dataspace_id, 4, 0, 20);
+        let quorum_identity_a = test_lane_payload_ownership_progress(4, 0, 20);
         let mut quorum_identity_b = quorum_identity_a.clone();
         quorum_identity_b.payload_ownership_hash = test_hash(0xC2);
         let split_top_quorum = vec![
@@ -9196,86 +7613,92 @@ mod tests {
             quorum_identity_b.clone(),
             quorum_identity_b,
         ];
-        assert!(
-            quorum_lane_payload_ownership_progress(&split_top_quorum, 3).is_none(),
-            "conflicting top ownership identities with independent quorum must fail closed"
-        );
+        let cases: [(&[LanePayloadOwnershipProgress], usize, &str); 4] = [
+            (&observations, 5, "quorum larger than peer count"),
+            (
+                &conflicting_observations,
+                2,
+                "same-height identity conflict",
+            ),
+            (&incarnation_observations, 2, "mixed lane incarnations"),
+            (&split_top_quorum, 3, "independent conflicting top quorums"),
+        ];
+        for (observations, quorum, label) in cases {
+            assert!(
+                quorum_lane_payload_ownership_progress(observations, quorum).is_none(),
+                "{label}"
+            );
+        }
     }
 
     #[test]
     fn duration_min_avg_max_secs_reports_expected_values() {
         assert!(duration_min_avg_max_secs(&[]).is_none());
-
-        let (min, avg, max) = duration_min_avg_max_secs(&[
-            Duration::from_millis(500),
-            Duration::from_millis(1500),
-            Duration::from_secs(1),
-        ])
-        .expect("duration summary");
-
-        assert_eq!(min, 0.5);
-        assert_eq!(avg, 1.0);
-        assert_eq!(max, 1.5);
+        assert_eq!(
+            duration_min_avg_max_secs(&[
+                Duration::from_millis(500),
+                Duration::from_millis(1500),
+                Duration::from_secs(1),
+            ]),
+            Some((0.5, 1.0, 1.5)),
+        );
     }
 
     #[test]
     fn duration_min_avg_max_secs_handles_single_sample() {
-        let (min, avg, max) =
-            duration_min_avg_max_secs(&[Duration::from_millis(250)]).expect("duration summary");
-
-        assert_eq!(min, 0.25);
-        assert_eq!(avg, 0.25);
-        assert_eq!(max, 0.25);
+        assert_eq!(
+            duration_min_avg_max_secs(&[Duration::from_millis(250)]),
+            Some((0.25, 0.25, 0.25)),
+        );
     }
 
     #[test]
     fn committed_tx_outcome_quorum_requires_matching_outcome_quorum() {
-        assert_eq!(
-            committed_tx_outcome_quorum(
-                &[CommittedTxOutcome::Applied, CommittedTxOutcome::Applied],
-                3
+        for (outcomes, quorum, expected, label) in [
+            (
+                vec![CommittedTxOutcome::Applied, CommittedTxOutcome::Applied],
+                3,
+                None,
+                "minority applied observations must not satisfy committed outcome",
             ),
-            None,
-            "minority applied observations must not satisfy committed outcome"
-        );
-
-        assert_eq!(
-            committed_tx_outcome_quorum(
-                &[
+            (
+                vec![
                     CommittedTxOutcome::Applied,
                     CommittedTxOutcome::Rejected("insufficient funds".to_owned()),
                     CommittedTxOutcome::Applied,
                 ],
                 2,
+                Some(CommittedTxOutcome::Applied),
+                "matching applied quorum",
             ),
-            Some(CommittedTxOutcome::Applied)
-        );
-
-        assert_eq!(
-            committed_tx_outcome_quorum(
-                &[
+            (
+                vec![
                     CommittedTxOutcome::Rejected("insufficient funds".to_owned()),
                     CommittedTxOutcome::Rejected("other rejection".to_owned()),
                     CommittedTxOutcome::Rejected("insufficient funds".to_owned()),
                 ],
                 2,
+                Some(CommittedTxOutcome::Rejected(
+                    "insufficient funds".to_owned(),
+                )),
+                "matching rejection quorum",
             ),
-            Some(CommittedTxOutcome::Rejected(
-                "insufficient funds".to_owned()
-            ))
-        );
-
-        assert_eq!(
-            committed_tx_outcome_quorum(
-                &[
+            (
+                vec![
                     CommittedTxOutcome::Rejected("left".to_owned()),
                     CommittedTxOutcome::Rejected("right".to_owned()),
                 ],
                 2,
+                None,
+                "split rejection reasons must fail closed",
             ),
-            None,
-            "split rejection reasons must fail closed"
-        );
+        ] {
+            assert_eq!(
+                committed_tx_outcome_quorum(&outcomes, quorum),
+                expected,
+                "{label}"
+            );
+        }
     }
 
     #[test]
@@ -9434,62 +7857,40 @@ mod tests {
     #[test]
     fn fanout_header_helper_accepts_local_and_proxy_without_singular_route() {
         for routed_by in ["local", "proxy"] {
-            let response = RoutedJsonGetResponse {
-                body: JsonValue::Null,
-                routed_by: Some(routed_by.to_owned()),
-                route_lane_id: None,
-                route_dataspace_id: None,
-            };
-
-            expect_local_or_proxy_fanout_headers(&response, "fanout")
-                .expect("local/proxy fanout response should pass");
+            expect_local_or_proxy_fanout_headers(
+                &routed_response(Some(routed_by), None, None),
+                "fanout",
+            )
+            .expect("local/proxy fanout response should pass");
         }
-
-        let missing_route_source = RoutedJsonGetResponse {
-            body: JsonValue::Null,
-            routed_by: None,
-            route_lane_id: None,
-            route_dataspace_id: None,
-        };
-        let err = expect_local_or_proxy_fanout_headers(&missing_route_source, "fanout")
-            .expect_err("missing route source should fail");
-        assert!(err.to_string().contains("expected local or proxy fanout"));
-
-        let unknown_route_source = RoutedJsonGetResponse {
-            body: JsonValue::Null,
-            routed_by: Some("remote".to_owned()),
-            route_lane_id: None,
-            route_dataspace_id: None,
-        };
-        let err = expect_local_or_proxy_fanout_headers(&unknown_route_source, "fanout")
-            .expect_err("unknown route source should fail");
-        assert!(err.to_string().contains("expected local or proxy fanout"));
-
-        let singular_route = RoutedJsonGetResponse {
-            body: JsonValue::Null,
-            routed_by: Some("proxy".to_owned()),
-            route_lane_id: Some("1".to_owned()),
-            route_dataspace_id: None,
-        };
-        let err = expect_local_or_proxy_fanout_headers(&singular_route, "fanout")
-            .expect_err("singular fanout route should fail");
-        assert!(
-            err.to_string()
-                .contains("fanout response should not expose a singular route lane")
-        );
-
-        let singular_dataspace = RoutedJsonGetResponse {
-            body: JsonValue::Null,
-            routed_by: Some("proxy".to_owned()),
-            route_lane_id: None,
-            route_dataspace_id: Some("2".to_owned()),
-        };
-        let err = expect_local_or_proxy_fanout_headers(&singular_dataspace, "fanout")
-            .expect_err("singular fanout dataspace should fail");
-        assert!(
-            err.to_string()
-                .contains("fanout response should not expose a singular route dataspace")
-        );
+        for (label, response, expected_error) in [
+            (
+                "missing route source",
+                routed_response(None, None, None),
+                "expected local or proxy fanout",
+            ),
+            (
+                "unknown route source",
+                routed_response(Some("remote"), None, None),
+                "expected local or proxy fanout",
+            ),
+            (
+                "singular fanout route",
+                routed_response(Some("proxy"), Some("1"), None),
+                "fanout response should not expose a singular route lane",
+            ),
+            (
+                "singular fanout dataspace",
+                routed_response(Some("proxy"), None, Some("2")),
+                "fanout response should not expose a singular route dataspace",
+            ),
+        ] {
+            let error = expect_local_or_proxy_fanout_headers(&response, "fanout").expect_err(label);
+            assert!(
+                error.to_string().contains(expected_error),
+                "{label}: expected `{expected_error}` in `{error}`"
+            );
+        }
     }
 
     #[test]

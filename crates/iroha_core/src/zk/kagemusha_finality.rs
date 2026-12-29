@@ -1077,12 +1077,50 @@ mod tests {
         verifier: &KagemushaTopUpFinalityVerifier,
         fixture: &Fixture,
     ) -> Result<VerifiedKagemushaTopUpFinalityV2, KagemushaTopUpFinalityVerifyError> {
+        verify_proof(verifier, fixture, &fixture.proof)
+    }
+
+    fn verify_proof(
+        verifier: &KagemushaTopUpFinalityVerifier,
+        fixture: &Fixture,
+        proof: &KagemushaTopUpFinalityProofV2,
+    ) -> Result<VerifiedKagemushaTopUpFinalityV2, KagemushaTopUpFinalityVerifyError> {
         verifier.verify_v4(
-            &fixture.proof,
+            proof,
             &fixture.roster,
             &fixture.anchor,
             &fixture.manifest,
             fixture.manifest_digest,
+        )
+    }
+
+    fn verify_anchor(
+        verifier: &KagemushaTopUpFinalityVerifier,
+        fixture: &Fixture,
+        proof: &KagemushaTopUpFinalityProofV2,
+        anchor: &KagemushaRecursiveSpendTopUpAnchorV4,
+    ) -> Result<VerifiedKagemushaTopUpFinalityV2, KagemushaTopUpFinalityVerifyError> {
+        verifier.verify_v4(
+            proof,
+            &fixture.roster,
+            anchor,
+            &fixture.manifest,
+            fixture.manifest_digest,
+        )
+    }
+
+    fn verify_manifest(
+        verifier: &KagemushaTopUpFinalityVerifier,
+        fixture: &Fixture,
+        manifest: &KagemushaRecursiveSpendArtifactManifestV4,
+        manifest_digest: [u8; 32],
+    ) -> Result<VerifiedKagemushaTopUpFinalityV2, KagemushaTopUpFinalityVerifyError> {
+        verifier.verify_v4(
+            &fixture.proof,
+            &fixture.roster,
+            &fixture.anchor,
+            manifest,
+            manifest_digest,
         )
     }
 
@@ -1247,15 +1285,12 @@ mod tests {
             .saturating_sub(1);
 
         assert_eq!(
-            KagemushaTopUpFinalityVerifier::new()
-                .verify_v4(
-                    &changed_origin,
-                    &fixture.roster,
-                    &fixture.anchor,
-                    &fixture.manifest,
-                    fixture.manifest_digest,
-                )
-                .expect_err("a non-same-round proposal origin must fail structural validation"),
+            verify_proof(
+                &KagemushaTopUpFinalityVerifier::new(),
+                &fixture,
+                &changed_origin,
+            )
+            .expect_err("a non-same-round proposal origin must fail structural validation"),
             KagemushaTopUpFinalityVerifyError::InvalidStructure
         );
     }
@@ -1269,15 +1304,7 @@ mod tests {
         other_anchor.topup_operation_id[0] ^= 1;
         other_anchor = other_anchor.finalize_digest().expect("alternate anchor");
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &fixture.proof,
-                    &fixture.roster,
-                    &other_anchor,
-                    &fixture.manifest,
-                    fixture.manifest_digest,
-                )
-                .unwrap_err(),
+            verify_anchor(&verifier, &fixture, &fixture.proof, &other_anchor).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::AnchorMismatch
         );
 
@@ -1285,15 +1312,7 @@ mod tests {
         manifest.chain_id = ChainId::from("other-chain");
         let digest = canonical_sha256(&manifest).expect("digest");
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &fixture.proof,
-                    &fixture.roster,
-                    &fixture.anchor,
-                    &manifest,
-                    digest
-                )
-                .unwrap_err(),
+            verify_manifest(&verifier, &fixture, &manifest, digest).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::ChainMismatch
         );
 
@@ -1304,15 +1323,7 @@ mod tests {
         );
         let digest = canonical_sha256(&manifest).expect("digest");
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &fixture.proof,
-                    &fixture.roster,
-                    &fixture.anchor,
-                    &manifest,
-                    digest
-                )
-                .unwrap_err(),
+            verify_manifest(&verifier, &fixture, &manifest, digest).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::AssetMismatch
         );
 
@@ -1320,15 +1331,7 @@ mod tests {
         manifest.asset_scale += 1;
         let digest = canonical_sha256(&manifest).expect("digest");
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &fixture.proof,
-                    &fixture.roster,
-                    &fixture.anchor,
-                    &manifest,
-                    digest
-                )
-                .unwrap_err(),
+            verify_manifest(&verifier, &fixture, &manifest, digest).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::ScaleMismatch
         );
 
@@ -1340,15 +1343,7 @@ mod tests {
         let mut proof = fixture.proof.clone();
         proof.anchor = anchor.compact_ref().unwrap();
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &proof,
-                    &fixture.roster,
-                    &anchor,
-                    &fixture.manifest,
-                    fixture.manifest_digest,
-                )
-                .unwrap_err(),
+            verify_anchor(&verifier, &fixture, &proof, &anchor).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::ArtifactGenerationMismatch
         );
 
@@ -1360,15 +1355,7 @@ mod tests {
         let mut proof = fixture.proof.clone();
         proof.anchor = anchor.compact_ref().unwrap();
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &proof,
-                    &fixture.roster,
-                    &anchor,
-                    &fixture.manifest,
-                    fixture.manifest_digest,
-                )
-                .unwrap_err(),
+            verify_anchor(&verifier, &fixture, &proof, &anchor).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::ManifestDigestMismatch
         );
 
@@ -1378,15 +1365,7 @@ mod tests {
         let mut proof = fixture.proof.clone();
         proof.anchor = anchor.compact_ref().unwrap();
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &proof,
-                    &fixture.roster,
-                    &anchor,
-                    &fixture.manifest,
-                    fixture.manifest_digest,
-                )
-                .unwrap_err(),
+            verify_anchor(&verifier, &fixture, &proof, &anchor).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::HeightMismatch
         );
     }
@@ -1399,15 +1378,7 @@ mod tests {
         let mut context = fixture.proof.clone();
         context.commit_qc.height_context.leader_seed[0] ^= 1;
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &context,
-                    &fixture.roster,
-                    &fixture.anchor,
-                    &fixture.manifest,
-                    fixture.manifest_digest,
-                )
-                .unwrap_err(),
+            verify_proof(&verifier, &fixture, &context).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::RosterContextMismatch
         );
 
@@ -1415,15 +1386,7 @@ mod tests {
             roster.windows[0].validator_set.swap(0, 1);
         });
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &swapped_roster.proof,
-                    &swapped_roster.roster,
-                    &swapped_roster.anchor,
-                    &swapped_roster.manifest,
-                    swapped_roster.manifest_digest,
-                )
-                .unwrap_err(),
+            verify(&verifier, &swapped_roster).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::InvalidStructure
         );
 
@@ -1432,15 +1395,7 @@ mod tests {
             roster.windows[0].validator_set[0].power = 2;
         });
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &changed_power.proof,
-                    &changed_power.roster,
-                    &changed_power.anchor,
-                    &changed_power.manifest,
-                    changed_power.manifest_digest,
-                )
-                .unwrap_err(),
+            verify(&verifier, &changed_power).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::RosterContextMismatch
         );
         assert_eq!(
@@ -1452,15 +1407,7 @@ mod tests {
         let mut signature = fixture.proof.clone();
         signature.commit_qc.certificate.aggregate_signature[0] ^= 1;
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &signature,
-                    &fixture.roster,
-                    &fixture.anchor,
-                    &fixture.manifest,
-                    fixture.manifest_digest,
-                )
-                .unwrap_err(),
+            verify_proof(&verifier, &fixture, &signature).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::InvalidAggregateSignature
         );
         assert_eq!(verifier.roster_crypto_verification_count(), 1);
@@ -1468,15 +1415,7 @@ mod tests {
         let mut path = fixture.proof.clone();
         path.anchor_path.siblings[0][0] ^= 1;
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &path,
-                    &fixture.roster,
-                    &fixture.anchor,
-                    &fixture.manifest,
-                    fixture.manifest_digest,
-                )
-                .unwrap_err(),
+            verify_proof(&verifier, &fixture, &path).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::InvalidAnchorInclusion
         );
     }
@@ -1486,15 +1425,7 @@ mod tests {
         let verifier = KagemushaTopUpFinalityVerifier::new();
         let fixture = fixture();
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &fixture.proof,
-                    &fixture.roster,
-                    &fixture.anchor,
-                    &fixture.manifest,
-                    [0xFF; 32],
-                )
-                .unwrap_err(),
+            verify_manifest(&verifier, &fixture, &fixture.manifest, [0xFF; 32]).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::ManifestDigestMismatch
         );
         assert_eq!(verifier.roster_crypto_verification_count(), 0);
@@ -1519,28 +1450,12 @@ mod tests {
             roster.windows[0].validator_set_pops[0][0] ^= 1;
         });
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &invalid_roster.proof,
-                    &invalid_roster.roster,
-                    &invalid_roster.anchor,
-                    &invalid_roster.manifest,
-                    invalid_roster.manifest_digest,
-                )
-                .unwrap_err(),
+            verify(&verifier, &invalid_roster).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::InvalidRosterCryptography
         );
         assert_eq!(verifier.roster_crypto_verification_count(), 1);
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &invalid_roster.proof,
-                    &invalid_roster.roster,
-                    &invalid_roster.anchor,
-                    &invalid_roster.manifest,
-                    invalid_roster.manifest_digest,
-                )
-                .unwrap_err(),
+            verify(&verifier, &invalid_roster).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::InvalidRosterCryptography
         );
         assert_eq!(
@@ -1600,15 +1515,7 @@ mod tests {
 
         for (field, proof) in mutations {
             assert_eq!(
-                verifier
-                    .verify_v4(
-                        &proof,
-                        &fixture.roster,
-                        &fixture.anchor,
-                        &fixture.manifest,
-                        fixture.manifest_digest,
-                    )
-                    .unwrap_err(),
+                verify_proof(&verifier, &fixture, &proof).unwrap_err(),
                 KagemushaTopUpFinalityVerifyError::RosterContextMismatch,
                 "{field} substitution must change the recomputed context id"
             );
@@ -1622,15 +1529,7 @@ mod tests {
         let mut protocol = fixture.proof.clone();
         protocol.commit_qc.height_context.protocol_version += 1;
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &protocol,
-                    &fixture.roster,
-                    &fixture.anchor,
-                    &fixture.manifest,
-                    fixture.manifest_digest,
-                )
-                .unwrap_err(),
+            verify_proof(&verifier, &fixture, &protocol).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::InvalidStructure
         );
     }
@@ -1643,30 +1542,14 @@ mod tests {
         let sibling = &mut noncanonical.anchor_path.siblings[0];
         sibling[Hash::LENGTH - 1] &= !1;
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &noncanonical,
-                    &fixture.roster,
-                    &fixture.anchor,
-                    &fixture.manifest,
-                    fixture.manifest_digest,
-                )
-                .unwrap_err(),
+            verify_proof(&verifier, &fixture, &noncanonical).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::NonCanonicalHash
         );
 
         let mut canonical_wrong = fixture.proof.clone();
         canonical_wrong.anchor_path.siblings[0][0] ^= 1;
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &canonical_wrong,
-                    &fixture.roster,
-                    &fixture.anchor,
-                    &fixture.manifest,
-                    fixture.manifest_digest,
-                )
-                .unwrap_err(),
+            verify_proof(&verifier, &fixture, &canonical_wrong).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::InvalidAnchorInclusion
         );
     }
@@ -1675,41 +1558,18 @@ mod tests {
     fn release_window_is_inclusive_at_activation_and_exclusive_at_withdrawal() {
         let verifier = KagemushaTopUpFinalityVerifier::new();
         let boundary = fixture_with_release_window(42, 43);
-        verifier
-            .verify_v4(
-                &boundary.proof,
-                &boundary.roster,
-                &boundary.anchor,
-                &boundary.manifest,
-                boundary.manifest_digest,
-            )
+        verify(&verifier, &boundary)
             .expect("activation height and withdrawal minus one are accepted");
 
         let before_activation = fixture_with_release_window(43, 100);
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &before_activation.proof,
-                    &before_activation.roster,
-                    &before_activation.anchor,
-                    &before_activation.manifest,
-                    before_activation.manifest_digest,
-                )
-                .unwrap_err(),
+            verify(&verifier, &before_activation).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::ReleaseWindowMismatch
         );
 
         let at_withdrawal = fixture_with_release_window(1, 42);
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &at_withdrawal.proof,
-                    &at_withdrawal.roster,
-                    &at_withdrawal.anchor,
-                    &at_withdrawal.manifest,
-                    at_withdrawal.manifest_digest,
-                )
-                .unwrap_err(),
+            verify(&verifier, &at_withdrawal).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::ReleaseWindowMismatch
         );
     }
@@ -1719,42 +1579,18 @@ mod tests {
         let fixture = fixture();
         let verifier = KagemushaTopUpFinalityVerifier::new();
         let valid = epoch_boundary_proof(&fixture, false);
-        verifier
-            .verify_v4(
-                &valid,
-                &fixture.roster,
-                &fixture.anchor,
-                &fixture.manifest,
-                fixture.manifest_digest,
-            )
-            .expect("valid epoch-boundary next-roster PoPs");
+        verify_proof(&verifier, &fixture, &valid).expect("valid epoch-boundary next-roster PoPs");
 
         let invalid = epoch_boundary_proof(&fixture, true);
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &invalid,
-                    &fixture.roster,
-                    &fixture.anchor,
-                    &fixture.manifest,
-                    fixture.manifest_digest,
-                )
-                .unwrap_err(),
+            verify_proof(&verifier, &fixture, &invalid).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::InvalidNextEpochCryptography
         );
 
         let mut invalid_qc_and_pop = epoch_boundary_proof(&fixture, true);
         invalid_qc_and_pop.commit_qc.certificate.aggregate_signature[0] ^= 1;
         assert_eq!(
-            verifier
-                .verify_v4(
-                    &invalid_qc_and_pop,
-                    &fixture.roster,
-                    &fixture.anchor,
-                    &fixture.manifest,
-                    fixture.manifest_digest,
-                )
-                .unwrap_err(),
+            verify_proof(&verifier, &fixture, &invalid_qc_and_pop).unwrap_err(),
             KagemushaTopUpFinalityVerifyError::InvalidAggregateSignature,
             "the current Commit QC must authenticate the next-epoch snapshot before its PoPs are trusted"
         );
@@ -1773,15 +1609,7 @@ mod tests {
             let mut bad = fixture.proof.clone();
             bad.commit_qc.certificate.aggregate_signature[0] ^= 1 << bit;
             assert_eq!(
-                verifier
-                    .verify_v4(
-                        &bad,
-                        &fixture.roster,
-                        &fixture.anchor,
-                        &fixture.manifest,
-                        fixture.manifest_digest,
-                    )
-                    .unwrap_err(),
+                verify_proof(&verifier, &fixture, &bad).unwrap_err(),
                 KagemushaTopUpFinalityVerifyError::InvalidAggregateSignature
             );
         }

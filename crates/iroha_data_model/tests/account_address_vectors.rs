@@ -178,6 +178,16 @@ fn validate_positive_case(case: &PositiveCase, default_prefix: u16) {
         "{} i105 uses unexpected prefix",
         case.case_id
     );
+    let parsed_i105 = AccountAddress::parse_encoded(
+        &case.encodings.i105.string,
+        Some(case.encodings.i105.prefix),
+    )
+    .expect("parse_encoded i105");
+    assert_eq!(parsed_i105, canonical_address, "{}", case.case_id);
+    let reencoded = i105_addr
+        .to_i105_for_discriminant(default_prefix)
+        .expect("i105 re-encode");
+    assert_eq!(reencoded, case.encodings.i105.string, "{}", case.case_id);
 
     // Strict parser must reject canonical hex literals.
     let err = AccountAddress::parse_encoded(&case.encodings.canonical_hex, None)
@@ -311,6 +321,8 @@ fn validate_multisig_case(case: &PositiveCase, address: &AccountAddress) {
             case.case_id
         );
     }
+    let domain = case.input.normalized_domain.as_deref().expect("domain");
+    iroha_data_model::domain::DomainId::try_new(domain, "universal").expect("valid domain");
 
     let account = AccountId::new_multisig(policy);
     let rebuilt =

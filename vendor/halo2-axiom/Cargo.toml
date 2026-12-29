@@ -61,28 +61,50 @@ rustdoc-args = [
 
 [features]
 asm = ["halo2curves/asm"]
-batch = ["rand/getrandom"]
-circuit-params = []
+batch = ["proof-system", "rand/getrandom"]
+circuit-params = ["proof-system"]
 default = [
+    "proof-system",
     "batch",
     "multicore",
     "circuit-params",
 ]
 dev-graph = [
+    "proof-system",
     "plotters",
     "tabbycat",
 ]
-gadget-traces = ["backtrace"]
-multicore = ["maybe-rayon/threads"]
-profile = ["dep:ark-std"]
-sanity-checks = []
+floor-planner-v1-legacy-pdqsort = ["proof-system", "dep:halo2_legacy_pdqsort"]
+gadget-traces = ["proof-system", "backtrace"]
+multicore = ["proof-system", "maybe-rayon/threads"]
+profile = ["proof-system", "dep:ark-std"]
+proof-system = [
+    "dep:blake2b_simd",
+    "dep:crossbeam",
+    "dep:ff",
+    "dep:group",
+    "dep:itertools",
+    "dep:maybe-rayon",
+    "dep:pairing",
+    "dep:rand",
+    "dep:rand_core",
+    "dep:rayon",
+    "dep:rustc-hash",
+    "dep:sha3",
+    "dep:tracing",
+    "halo2curves/bits",
+    "halo2curves/bn256-table",
+    "halo2curves/derive_serde",
+]
+sanity-checks = ["proof-system"]
 test-dev-graph = [
+    "proof-system",
     "dev-graph",
     "plotters/bitmap_backend",
     "plotters/bitmap_encoder",
     "plotters/ttf",
 ]
-thread-safe-region = []
+thread-safe-region = ["proof-system"]
 
 [lib]
 name = "halo2_axiom"
@@ -138,15 +160,19 @@ optional = true
 
 [dependencies.blake2b_simd]
 version = "1"
+optional = true
 
 [dependencies.crossbeam]
 version = "0.8"
+optional = true
 
 [dependencies.ff]
 version = "0.13"
+optional = true
 
 [dependencies.group]
 version = "0.13"
+optional = true
 
 [dependencies.halo2_legacy_pdqsort]
 version = "0.1.0"
@@ -154,23 +180,21 @@ optional = true
 
 [dependencies.halo2curves]
 version = "0.7.0"
-features = [
-    "bits",
-    "bn256-table",
-    "derive_serde",
-]
 default-features = false
 package = "halo2curves-axiom"
 
 [dependencies.itertools]
 version = "0.11"
+optional = true
 
 [dependencies.maybe-rayon]
 version = "0.1.0"
 default-features = false
+optional = true
 
 [dependencies.pairing]
 version = "0.23"
+optional = true
 
 [dependencies.plotters]
 version = "0.3.0"
@@ -179,19 +203,24 @@ default-features = false
 
 [dependencies.rand]
 version = "0.8"
+optional = true
 
 [dependencies.rand_core]
 version = "0.6"
 default-features = false
+optional = true
 
 [dependencies.rayon]
 version = "1.10"
+optional = true
 
 [dependencies.rustc-hash]
 version = "1.1"
+optional = true
 
 [dependencies.sha3]
 version = "0.10"
+optional = true
 
 [dependencies.tabbycat]
 version = "0.1"
@@ -200,6 +229,7 @@ optional = true
 
 [dependencies.tracing]
 version = "0.1"
+optional = true
 
 [dev-dependencies.ark-std]
 version = "0.3.0"

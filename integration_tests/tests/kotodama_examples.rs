@@ -49,45 +49,53 @@ fn is_executable(p: &Path) -> bool {
     p.extension().map(|e| e == "exe").unwrap_or(false)
 }
 
-#[test]
-fn compile_and_run_hello() {
-    let koto_bin = env::var("KOTO_BIN")
+#[derive(Clone, Copy)]
+enum Example {
+    Hello,
+    Nft,
+}
+
+impl Example {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Hello => "hello",
+            Self::Nft => "nft",
+        }
+    }
+}
+
+fn configured_tool(env_key: &str, binary: &str) -> Option<PathBuf> {
+    env::var(env_key)
         .ok()
         .map(PathBuf::from)
-        .or_else(|| on_path("koto"));
-    if koto_bin.is_none() {
+        .or_else(|| on_path(binary))
+}
+
+fn compile_and_run(example: Example) {
+    let Some(koto_bin) = configured_tool("KOTO_BIN", "koto") else {
         eprintln!("Skipping: KOTO_BIN not set and koto not found on PATH");
         return;
-    }
-    let koto_bin = koto_bin.unwrap();
-
-    let ivm_bin = env::var("IVM_BIN")
-        .ok()
-        .map(PathBuf::from)
-        .or_else(|| on_path("ivm_run"));
-    if ivm_bin.is_none() {
+    };
+    let Some(ivm_bin) = configured_tool("IVM_BIN", "ivm_run") else {
         eprintln!("Skipping: IVM_BIN not set and ivm_run not found on PATH");
         return;
-    }
-    let ivm_bin = ivm_bin.unwrap();
-
+    };
+    let name = example.name();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .to_path_buf();
-    let src = root.join("examples/hello/hello.ko");
-    let out = root.join("target/examples/hello.to");
+    let src = root.join(format!("examples/{name}/{name}.ko"));
+    let out = root.join(format!("target/examples/{name}.to"));
     std::fs::create_dir_all(out.parent().unwrap()).unwrap();
 
-    // Compile
-    let mut command = Command::new(&koto_bin);
+    let mut command = Command::new(koto_bin);
     command.arg("build").arg(&src).arg("--out").arg(&out);
     let status =
         status_with_timeout(&mut command, process_timeout()).expect("failed to spawn koto");
     assert!(status.success(), "koto build failed: {status:?}");
 
-    // Run
-    let mut command = Command::new(&ivm_bin);
+    let mut command = Command::new(ivm_bin);
     command.arg(&out).arg("--args").arg("{}");
     let output =
         output_with_timeout(&mut command, process_timeout()).expect("failed to spawn ivm_run");
@@ -98,12 +106,18 @@ fn compile_and_run_hello() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    if matches!(example, Example::Hello) {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("Hello from Kotodama") || stdout.contains("write_detail"),
+            "unexpected VM output: {stdout}"
+        );
+    }
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("Hello from Kotodama") || stdout.contains("write_detail"),
-        "unexpected VM output: {stdout}"
-    );
+#[test]
+fn compile_and_run_hello() {
+    compile_and_run(Example::Hello);
 }
 
 #[test]
@@ -148,48 +162,5 @@ fn inspect_hello() {
 
 #[test]
 fn compile_and_run_nft() {
-    let koto_bin = env::var("KOTO_BIN")
-        .ok()
-        .map(PathBuf::from)
-        .or_else(|| on_path("koto"));
-    if koto_bin.is_none() {
-        eprintln!("Skipping: KOTO_BIN not set and koto not found on PATH");
-        return;
-    }
-    let koto_bin = koto_bin.unwrap();
-    let ivm_bin = env::var("IVM_BIN")
-        .ok()
-        .map(PathBuf::from)
-        .or_else(|| on_path("ivm_run"));
-    if ivm_bin.is_none() {
-        eprintln!("Skipping: IVM_BIN not set and ivm_run not found on PATH");
-        return;
-    }
-    let ivm_bin = ivm_bin.unwrap();
-
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let src = root.join("examples/nft/nft.ko");
-    let out = root.join("target/examples/nft.to");
-    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
-
-    let mut command = Command::new(&koto_bin);
-    command.arg("build").arg(&src).arg("--out").arg(&out);
-    let status =
-        status_with_timeout(&mut command, process_timeout()).expect("failed to spawn koto");
-    assert!(status.success(), "koto build failed: {status:?}");
-
-    let mut command = Command::new(&ivm_bin);
-    command.arg(&out).arg("--args").arg("{}");
-    let output =
-        output_with_timeout(&mut command, process_timeout()).expect("failed to spawn ivm_run");
-    assert!(
-        output.status.success(),
-        "ivm_run failed: status={:?}\nstdout=\n{}\nstderr=\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    compile_and_run(Example::Nft);
 }

@@ -1354,6 +1354,7 @@ fn now_unix(now: SystemTime) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_context::TestContext;
     use clap::Parser;
     use iroha::data_model::account::AccountId;
     use iroha::data_model::oracle::{
@@ -1361,74 +1362,7 @@ mod tests {
         TwitterBindingStatus,
     };
     use iroha_crypto::HashOf;
-    use iroha_i18n::{Bundle as I18nBundle, Language, Localizer};
-    use std::fmt::Display;
     use tempfile::TempDir;
-
-    struct TestContext {
-        output_format: crate::CliOutputFormat,
-        printed: Vec<String>,
-        config: iroha::config::Config,
-        i18n: Localizer,
-        output_instructions: bool,
-    }
-
-    impl TestContext {
-        fn new(output_format: crate::CliOutputFormat) -> Self {
-            Self {
-                output_format,
-                printed: Vec::new(),
-                config: crate::fallback_config(),
-                i18n: Localizer::new(I18nBundle::Cli, Language::English),
-                output_instructions: false,
-            }
-        }
-
-        fn with_output_instructions(mut self) -> Self {
-            self.output_instructions = true;
-            self
-        }
-    }
-
-    impl RunContext for TestContext {
-        fn config(&self) -> &iroha::config::Config {
-            &self.config
-        }
-
-        fn transaction_metadata(&self) -> Option<&iroha::data_model::metadata::Metadata> {
-            None
-        }
-
-        fn input_instructions(&self) -> bool {
-            false
-        }
-
-        fn output_instructions(&self) -> bool {
-            self.output_instructions
-        }
-
-        fn i18n(&self) -> &Localizer {
-            &self.i18n
-        }
-
-        fn output_format(&self) -> crate::CliOutputFormat {
-            self.output_format
-        }
-
-        fn print_data<T>(&mut self, data: &T) -> eyre::Result<()>
-        where
-            T: norito::json::JsonSerialize + ?Sized,
-        {
-            let rendered = norito::json::to_json_pretty(data)?;
-            self.printed.push(rendered);
-            Ok(())
-        }
-
-        fn println(&mut self, data: impl Display) -> eyre::Result<()> {
-            self.printed.push(data.to_string());
-            Ok(())
-        }
-    }
 
     fn test_oracle_account_id() -> AccountId {
         let signatory = "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"

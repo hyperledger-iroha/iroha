@@ -191,7 +191,11 @@ fn fetch_cli_recovers_payload_from_multiple_providers() {
         .get("chunk_count")
         .and_then(Value::as_u64)
         .expect("chunk_count");
-    assert_eq!(chunk_count, plan.chunks.len() as u64);
+    let expected_chunk_count = CarBuildPlan::single_file(&payload)
+        .expect("default-profile plan")
+        .chunks
+        .len() as u64;
+    assert_eq!(chunk_count, expected_chunk_count);
     assert_eq!(
         report
             .get("chunk_retry_total")
@@ -934,7 +938,10 @@ fn fetch_cli_writes_report_to_stdout_when_json_out_dash() {
             .get("chunk_count")
             .and_then(Value::as_u64)
             .expect("chunk_count"),
-        fetch_specs.len() as u64
+        CarBuildPlan::single_file(&payload)
+            .expect("default-profile plan")
+            .chunks
+            .len() as u64
     );
 }
 

@@ -3,8 +3,7 @@
 
 use std::sync::Arc;
 
-#[path = "fixtures.rs"]
-mod fixtures;
+use crate::fixtures;
 
 #[test]
 fn shared_metrics_can_be_reset_for_clean_suites() {

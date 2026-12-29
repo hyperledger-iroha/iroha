@@ -6,17 +6,6 @@ use ivm::{
     syscalls,
 };
 
-fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(7 + payload.len() + 32);
-    out.extend_from_slice(&type_id.to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload);
-    let hash: [u8; 32] = iroha_crypto::Hash::new(payload).into();
-    out.extend_from_slice(&hash);
-    out
-}
-
 fn canonical_envelope(backend: BackendTag, circuit_id: &str) -> OpenVerifyEnvelope {
     OpenVerifyEnvelope::new(backend, circuit_id, [1; 32], vec![1, 2, 3], vec![4, 5, 6])
 }
@@ -229,3 +218,4 @@ fn verify_syscalls_reject_over_envelope_and_proof_limits() {
     assert_eq!(vm.register(10), 0);
     assert_eq!(vm.register(11), host::ERR_PROOF_LEN);
 }
+use crate::common::make_raw_tlv as make_tlv;

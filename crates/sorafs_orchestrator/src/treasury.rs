@@ -10,8 +10,8 @@ use std::{
     str::FromStr,
 };
 
+use crate::relay_incentives::RelayPayoutLedger;
 use hex::encode as hex_encode;
-use iroha_core::soranet_incentives::RelayPayoutLedger;
 use iroha_data_model::{
     account::AccountId,
     asset::{AssetDefinitionId, AssetId},

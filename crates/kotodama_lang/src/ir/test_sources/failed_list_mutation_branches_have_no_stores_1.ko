@@ -1,0 +1,11 @@
+
+            fn set(int index) -> bool {
+                var List<int, 1> values = [1];
+                values.try_set(index: index, value: 2)
+            }
+
+            fn push() -> bool {
+                var List<int, 1> values = [1];
+                values.try_push(2)
+            }
+        

@@ -1,0 +1,8 @@
+
+[sorafs.storage.por_replay_archive]
+enabled = true
+handle = "hsm://sorafs/por-replay-archive/primary"
+archive_id_hex = "{}"
+revision = 1
+policy_digest_hex = "{}"
+signing_public_key_hex = "{}"

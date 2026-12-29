@@ -2,6 +2,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
+use crate::common::make_raw_pointer_tlv as make_tlv;
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
     nexus::{
@@ -22,6 +23,10 @@ use ivm::{
 
 const AXT_VERIFY_EMPTY_GAS: u64 = 64;
 const AXT_GAS_BASE: u64 = 16;
+const SOURCE_ACCOUNT: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+const DESTINATION_ACCOUNT: &str = "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888";
+const ALTERNATE_ACCOUNT: &str = "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76";
+const SECOND_DESTINATION_ACCOUNT: &str = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D";
 
 fn axt_gas(payload_len: usize) -> u64 {
     AXT_GAS_BASE.saturating_add(u64::try_from(payload_len).unwrap_or(u64::MAX))
@@ -42,17 +47,6 @@ fn use_handle_gas(
             .saturating_add(intent_len)
             .saturating_add(proof_len),
     )
-}
-
-fn make_tlv(pty: PointerType, payload: &[u8]) -> Vec<u8> {
-    let mut tlv = Vec::with_capacity(7 + payload.len() + 32);
-    tlv.extend_from_slice(&(pty as u16).to_be_bytes());
-    tlv.push(1);
-    tlv.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    tlv.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = iroha_crypto::Hash::new(payload).into();
-    tlv.extend_from_slice(&h);
-    tlv
 }
 
 fn store_tlv(vm: &mut IVM, ty: PointerType, value: &[u8]) -> u64 {
@@ -124,6 +118,80 @@ fn begin_with_touch<T: IVMHost>(
     (dsid, ds_ptr)
 }
 
+fn single_descriptor(dsid: DataSpaceId) -> axt::AxtDescriptor {
+    axt::AxtDescriptor {
+        dsids: vec![dsid],
+        touches: vec![axt::AxtTouchSpec {
+            dsid,
+            read: vec!["orders".into()],
+            write: vec!["ledger".into()],
+        }],
+    }
+}
+
+fn path_manifest(suffix: &str) -> TouchManifest {
+    TouchManifest {
+        read: vec![format!("orders/{suffix}")],
+        write: vec![format!("ledger/{suffix}")],
+    }
+}
+
+fn default_host_flow(
+    dsid: DataSpaceId,
+    path_suffix: &str,
+) -> (IVM, DefaultHost, axt::AxtDescriptor, u64) {
+    default_host_flow_with_host(DefaultHost::new(), dsid, path_suffix)
+}
+
+fn default_host_flow_with_host(
+    mut host: DefaultHost,
+    dsid: DataSpaceId,
+    path_suffix: &str,
+) -> (IVM, DefaultHost, axt::AxtDescriptor, u64) {
+    let mut vm = IVM::new(1_000_000);
+    let descriptor = single_descriptor(dsid);
+    let (_, ds_ptr) =
+        begin_with_touch(&mut vm, &mut host, &descriptor, &path_manifest(path_suffix));
+    (vm, host, descriptor, ds_ptr)
+}
+
+fn two_dataspace_default_host_flow(
+    descriptor: &axt::AxtDescriptor,
+    first_manifest: &TouchManifest,
+    second_manifest: &TouchManifest,
+) -> (IVM, DefaultHost) {
+    let mut vm = IVM::new(1_000_000);
+    let mut host = DefaultHost::new();
+    begin_with_touch(&mut vm, &mut host, descriptor, first_manifest);
+
+    let dsid = descriptor.dsids[1];
+    let dsid_bytes = norito::to_bytes(&dsid).expect("encode ds");
+    let dsid_ptr = store_tlv(&mut vm, PointerType::DataSpaceId, &dsid_bytes);
+    let manifest_bytes = norito::to_bytes(second_manifest).expect("encode manifest");
+    let manifest_ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &manifest_bytes);
+    vm.set_register(10, dsid_ptr);
+    vm.set_register(11, manifest_ptr);
+    assert_eq!(
+        host.syscall(syscalls::SYSCALL_AXT_TOUCH, &mut vm),
+        Ok(axt_gas(
+            dsid_bytes.len().saturating_add(manifest_bytes.len())
+        ))
+    );
+    (vm, host)
+}
+
+fn wsv_host_flow(
+    mut host: WsvHost,
+    dsid: DataSpaceId,
+    path_suffix: &str,
+) -> (IVM, WsvHost, axt::AxtDescriptor, u64) {
+    let mut vm = IVM::new(1_000_000);
+    let descriptor = single_descriptor(dsid);
+    let (_, ds_ptr) =
+        begin_with_touch(&mut vm, &mut host, &descriptor, &path_manifest(path_suffix));
+    (vm, host, descriptor, ds_ptr)
+}
+
 fn build_handle(
     dsid: DataSpaceId,
     binding: [u8; 32],
@@ -154,6 +222,55 @@ fn build_handle(
         expiry_slot: 99,
         max_clock_skew_ms: Some(0),
     }
+}
+
+fn transfer_handle(
+    descriptor: &axt::AxtDescriptor,
+    dsid: DataSpaceId,
+    account: &str,
+    remaining: u128,
+    per_use: Option<u128>,
+) -> AssetHandle {
+    build_handle(
+        dsid,
+        axt::compute_binding(descriptor).expect("compute binding"),
+        &["transfer"],
+        account,
+        remaining,
+        per_use,
+    )
+}
+
+fn transfer_intent(dsid: DataSpaceId, from: &str, to: &str, amount: u128) -> RemoteSpendIntent {
+    RemoteSpendIntent {
+        asset_dsid: dsid,
+        op: SpendOp {
+            kind: "transfer".into(),
+            from: from.into(),
+            to: to.into(),
+            amount: Some(Quantity::from(amount)),
+        },
+    }
+}
+
+fn standard_transfer_intent(dsid: DataSpaceId, amount: u128) -> RemoteSpendIntent {
+    transfer_intent(dsid, SOURCE_ACCOUNT, DESTINATION_ACCOUNT, amount)
+}
+
+fn dataspace_policy(manifest_root: [u8; 32], current_slot: u64) -> DataspaceAxtPolicy {
+    DataspaceAxtPolicy {
+        manifest_root,
+        target_lane: LaneId::new(0),
+        min_handle_era: 1,
+        min_sub_nonce: 1,
+        current_slot,
+    }
+}
+
+fn host_for_wsv(wsv: MockWorldStateView) -> (AccountId, WsvHost) {
+    let caller = sample_wsv_caller();
+    let host = WsvHost::new_with_subject(wsv, caller.clone(), HashMap::new());
+    (caller, host)
 }
 
 fn test_digest(domain: &[u8], parts: &[&[u8]]) -> iroha_crypto::Hash {
@@ -430,7 +547,7 @@ fn assert_alternate_layouts_rejected_without_state_mutation<T: IVMHost>(
     );
 
     let binding = axt::compute_binding(&descriptor).expect("compute descriptor binding");
-    let account = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+    let account = SOURCE_ACCOUNT;
     let mut handle = build_handle(dsid, binding, &["transfer"], account, 1, Some(1));
     handle.group_binding.composability_group_id = vec![0xA5; 32];
     handle.manifest_view_root = manifest_root.to_vec();
@@ -439,7 +556,7 @@ fn assert_alternate_layouts_rejected_without_state_mutation<T: IVMHost>(
         op: SpendOp {
             kind: "transfer".into(),
             from: account.into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
+            to: DESTINATION_ACCOUNT.into(),
             amount: Some(Quantity::from(1_u64)),
         },
     };
@@ -585,7 +702,7 @@ fn assert_invalid_handle_values_rejected_without_state_mutation<T: IVMHost>(
     begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
 
     let binding = axt::compute_binding(&descriptor).expect("compute descriptor binding");
-    let account = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+    let account = SOURCE_ACCOUNT;
     let mut handle = build_handle(dsid, binding, &["transfer"], account, 1, Some(1));
     handle.group_binding.composability_group_id = vec![0x5A; 32];
     handle.manifest_view_root = manifest_root.to_vec();
@@ -594,7 +711,7 @@ fn assert_invalid_handle_values_rejected_without_state_mutation<T: IVMHost>(
         op: SpendOp {
             kind: "transfer".into(),
             from: account.into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
+            to: DESTINATION_ACCOUNT.into(),
             amount: Some(Quantity::from(1_u64)),
         },
     };
@@ -718,92 +835,22 @@ fn axt_hosts_reject_invalid_handle_and_intent_values_without_recording_usage() {
 
 #[test]
 fn default_host_fastpq_axt_proof_fails_closed_without_verifier() {
-    let mut vm = IVM::new(1_000_000);
-    let mut host = DefaultHost::new();
-
     let dsid = DataSpaceId::new(42);
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let desc_bytes = norito::to_bytes(&descriptor).expect("encode descriptor");
-    let desc_ptr = store_tlv(&mut vm, PointerType::AxtDescriptor, &desc_bytes);
-    vm.set_register(10, desc_ptr);
-    assert_eq!(
-        host.syscall(syscalls::SYSCALL_AXT_BEGIN, &mut vm),
-        Ok(axt_gas(desc_bytes.len()))
-    );
-
-    let ds_bytes = norito::to_bytes(&dsid).expect("encode dsid");
-    let ds_ptr = store_tlv(&mut vm, PointerType::DataSpaceId, &ds_bytes);
-    let manifest = TouchManifest {
-        read: vec!["orders/123".into()],
-        write: vec!["ledger/123".into()],
-    };
-    let manifest_bytes = norito::to_bytes(&manifest).expect("encode manifest");
-    let manifest_ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &manifest_bytes);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
-    assert_eq!(
-        host.syscall(syscalls::SYSCALL_AXT_TOUCH, &mut vm),
-        Ok(axt_gas(ds_bytes.len().saturating_add(manifest_bytes.len())))
-    );
-
-    let binding = axt::compute_binding(&descriptor).expect("compute binding");
-    let handle = AssetHandle {
-        scope: vec!["transfer".into()],
-        subject: HandleSubject {
-            account: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            origin_dsid: Some(dsid),
-        },
-        budget: HandleBudget {
-            remaining: Quantity::from(500_u64),
-            per_use: Some(Quantity::from(500_u64)),
-        },
-        handle_era: 1,
-        sub_nonce: 7,
-        group_binding: GroupBinding {
-            composability_group_id: vec![0; 32],
-            epoch_id: 10,
-        },
-        target_lane: LaneId::new(0),
-        axt_binding: binding.to_vec(),
-        manifest_view_root: vec![1; 32],
-        expiry_slot: 99,
-        max_clock_skew_ms: Some(0),
-    };
-    let handle_bytes = norito::to_bytes(&handle).expect("encode handle");
-    let handle_ptr = store_tlv(&mut vm, PointerType::AssetHandle, &handle_bytes);
-
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(200_u64)),
-        },
-    };
-    let intent_bytes = norito::to_bytes(&intent).expect("encode intent");
-    let intent_ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &intent_bytes);
-
+    let (mut vm, mut host, descriptor, ds_ptr) = default_host_flow(dsid, "123");
+    let handle = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 500, Some(500));
+    let intent = standard_transfer_intent(dsid, 200);
     let handle_proof = proof_blob_for(dsid, [1; 32], b"default-happy", None);
-    let proof_bytes = norito::to_bytes(&handle_proof).expect("encode proof");
-    let proof_ptr = store_tlv(&mut vm, PointerType::ProofBlob, &proof_bytes);
-
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, proof_ptr);
     assert!(matches!(
-        host.syscall(syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm),
+        use_handle(&mut vm, &mut host, &handle, &intent, Some(&handle_proof)),
         Err(VMError::PermissionDenied)
     ));
 
     // Standalone DefaultHost can preflight the envelope, but cannot verify it.
+    let proof_ptr = store_tlv(
+        &mut vm,
+        PointerType::ProofBlob,
+        &norito::to_bytes(&handle_proof).expect("encode proof"),
+    );
     vm.set_register(10, ds_ptr);
     vm.set_register(11, proof_ptr);
     assert!(matches!(
@@ -819,23 +866,8 @@ fn default_host_fastpq_axt_proof_fails_closed_without_verifier() {
 
 #[test]
 fn default_host_rejects_raw_axt_proof_bytes() {
-    let mut vm = IVM::new(1_000_000);
-    let mut host = DefaultHost::new();
-
     let dsid = DataSpaceId::new(43);
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/raw".into()],
-        write: vec!["ledger/raw".into()],
-    };
-    let (_dsid, ds_ptr) = begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
+    let (mut vm, mut host, _, ds_ptr) = default_host_flow(dsid, "raw");
     let raw_proof = axt::ProofBlob {
         payload: vec![1, 2, 3, 4],
         expiry_slot: None,
@@ -856,42 +888,10 @@ fn default_host_rejects_raw_axt_proof_bytes() {
 
 #[test]
 fn default_host_rejects_late_proof_manifest_root_mismatch_at_commit() {
-    let mut vm = IVM::new(1_000_000);
-    let mut host = DefaultHost::new();
-
     let dsid = DataSpaceId::new(44);
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/late".into()],
-        write: vec!["ledger/late".into()],
-    };
-    let (_dsid, ds_ptr) = begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
-
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let handle = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        50,
-        None,
-    );
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(10_u64)),
-        },
-    };
+    let (mut vm, mut host, descriptor, ds_ptr) = default_host_flow(dsid, "late");
+    let handle = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 50, None);
+    let intent = standard_transfer_intent(dsid, 10);
     assert_eq!(
         use_handle(&mut vm, &mut host, &handle, &intent, None),
         Ok(use_handle_gas(&handle, &intent, None))
@@ -927,14 +927,7 @@ fn asset_handle_roundtrip_preserves_origin_dsid() {
         }],
     };
     let binding = axt::compute_binding(&descriptor).expect("compute binding");
-    let handle = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        10,
-        Some(10),
-    );
+    let handle = build_handle(dsid, binding, &["transfer"], SOURCE_ACCOUNT, 10, Some(10));
 
     let bytes = norito::to_bytes(&handle).expect("encode handle");
     let decoded: AssetHandle =
@@ -947,7 +940,7 @@ fn asset_handle_roundtrip_preserves_origin_dsid() {
 fn handle_subject_roundtrip() {
     let dsid = DataSpaceId::new(11);
     let subject = HandleSubject {
-        account: "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76".to_string(),
+        account: ALTERNATE_ACCOUNT.to_string(),
         origin_dsid: Some(dsid),
     };
 
@@ -969,101 +962,31 @@ fn dataspace_id_roundtrip() {
 
 #[test]
 fn default_host_rejects_binding_mismatch() {
-    let mut vm = IVM::new(1_000_000);
-    let mut host = DefaultHost::new();
-
     let dsid = DataSpaceId::new(7);
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/0".into()],
-        write: vec!["ledger/0".into()],
-    };
-    begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let mut handle = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        10,
-        None,
-    );
+    let (mut vm, mut host, descriptor, _) = default_host_flow(dsid, "0");
+    let mut handle = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 10, None);
     handle.axt_binding = vec![9; 32];
     handle.axt_binding[0] ^= 0xFF;
 
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
+    let intent = standard_transfer_intent(dsid, 1);
     let result = use_handle(&mut vm, &mut host, &handle, &intent, None);
     assert!(matches!(result, Err(VMError::PermissionDenied)));
 }
 
 #[test]
 fn default_host_allows_multiple_handle_usages_within_budget() {
-    let mut vm = IVM::new(1_000_000);
-    let mut host = DefaultHost::new();
-
     let dsid = DataSpaceId::new(11);
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/alpha".into()],
-        write: vec!["ledger/alpha".into()],
-    };
-    let (_dsid, ds_ptr) = begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let mut handle = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        300,
-        Some(200),
-    );
+    let (mut vm, mut host, descriptor, ds_ptr) = default_host_flow(dsid, "alpha");
+    let mut handle = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 300, Some(200));
     let proof = proof_blob_for(dsid, [1; 32], b"default-multiple-uses", None);
 
-    let first_intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(150_u64)),
-        },
-    };
+    let first_intent = standard_transfer_intent(dsid, 150);
     assert_eq!(
         use_handle(&mut vm, &mut host, &handle, &first_intent, None),
         Ok(use_handle_gas(&handle, &first_intent, None))
     );
 
-    let second_intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D".into(),
-            amount: Some(Quantity::from(40_u64)),
-        },
-    };
+    let second_intent = transfer_intent(dsid, SOURCE_ACCOUNT, SECOND_DESTINATION_ACCOUNT, 40);
     handle.sub_nonce += 1;
     assert_eq!(
         use_handle(&mut vm, &mut host, &handle, &second_intent, None),
@@ -1090,43 +1013,12 @@ fn default_host_allows_multiple_handle_usages_within_budget() {
 
 #[test]
 fn default_host_rejects_handle_scope_mismatch() {
-    let mut vm = IVM::new(1_000_000);
-    let mut host = DefaultHost::new();
-
     let dsid = DataSpaceId::new(12);
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/999".into()],
-        write: vec!["ledger/999".into()],
-    };
-    begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
-
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let handle = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        50,
-        None,
-    );
+    let (mut vm, mut host, descriptor, _) = default_host_flow(dsid, "999");
+    let handle = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 50, None);
     let proof = proof_blob_for(dsid, [1; 32], b"default-scope-mismatch", None);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "burn".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(10_u64)),
-        },
-    };
+    let mut intent = standard_transfer_intent(dsid, 10);
+    intent.op.kind = "burn".into();
     let result = use_handle(&mut vm, &mut host, &handle, &intent, Some(&proof));
     assert!(
         matches!(result, Err(VMError::PermissionDenied)),
@@ -1136,43 +1028,11 @@ fn default_host_rejects_handle_scope_mismatch() {
 
 #[test]
 fn default_host_rejects_handle_subject_mismatch() {
-    let mut vm = IVM::new(1_000_000);
-    let mut host = DefaultHost::new();
-
     let dsid = DataSpaceId::new(13);
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/42".into()],
-        write: vec!["ledger/42".into()],
-    };
-    begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
-
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let handle = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        80,
-        None,
-    );
+    let (mut vm, mut host, descriptor, _) = default_host_flow(dsid, "42");
+    let handle = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 80, None);
     let proof = proof_blob_for(dsid, [1; 32], b"default-subject-mismatch", None);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(10_u64)),
-        },
-    };
+    let intent = transfer_intent(dsid, ALTERNATE_ACCOUNT, DESTINATION_ACCOUNT, 10);
     let result = use_handle(&mut vm, &mut host, &handle, &intent, Some(&proof));
     assert!(
         matches!(result, Err(VMError::PermissionDenied)),
@@ -1182,42 +1042,10 @@ fn default_host_rejects_handle_subject_mismatch() {
 
 #[test]
 fn default_host_rejects_commit_without_required_proof() {
-    let mut vm = IVM::new(1_000_000);
-    let mut host = DefaultHost::new();
-
     let dsid = DataSpaceId::new(14);
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/abc".into()],
-        write: vec!["ledger/abc".into()],
-    };
-    begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
-
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let handle = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        60,
-        None,
-    );
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(10_u64)),
-        },
-    };
+    let (mut vm, mut host, descriptor, _) = default_host_flow(dsid, "abc");
+    let handle = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 60, None);
+    let intent = standard_transfer_intent(dsid, 10);
     assert_eq!(
         use_handle(&mut vm, &mut host, &handle, &intent, None),
         Ok(use_handle_gas(&handle, &intent, None))
@@ -1230,43 +1058,11 @@ fn default_host_rejects_commit_without_required_proof() {
 
 #[test]
 fn handle_proof_fails_closed_without_verifier() {
-    let mut vm = IVM::new(1_000_000);
-    let mut host = DefaultHost::new();
-
     let dsid = DataSpaceId::new(21);
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/h1".into()],
-        write: vec!["ledger/h1".into()],
-    };
-    begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
-
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let handle = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        90,
-        None,
-    );
+    let (mut vm, mut host, descriptor, _) = default_host_flow(dsid, "h1");
+    let handle = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 90, None);
     let proof = proof_blob_for(dsid, [1; 32], b"default-handle-proof", None);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(15_u64)),
-        },
-    };
+    let intent = standard_transfer_intent(dsid, 15);
     assert!(matches!(
         use_handle(&mut vm, &mut host, &handle, &intent, Some(&proof)),
         Err(VMError::PermissionDenied)
@@ -1280,44 +1076,12 @@ fn handle_proof_fails_closed_without_verifier() {
 
 #[test]
 fn default_host_rejects_handle_with_invalid_manifest_root() {
-    let mut vm = IVM::new(1_000_000);
-    let mut host = DefaultHost::new();
-
     let dsid = DataSpaceId::new(22);
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/bad".into()],
-        write: vec!["ledger/bad".into()],
-    };
-    begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
-
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let mut handle = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        50,
-        None,
-    );
+    let (mut vm, mut host, descriptor, _) = default_host_flow(dsid, "bad");
+    let mut handle = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 50, None);
     handle.manifest_view_root = vec![1, 2, 3]; // invalid length
     let proof = proof_blob_for(dsid, [1; 32], b"default-invalid-root", None);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(10_u64)),
-        },
-    };
+    let intent = standard_transfer_intent(dsid, 10);
     let result = use_handle(&mut vm, &mut host, &handle, &intent, Some(&proof));
     assert!(
         matches!(result, Err(VMError::NoritoInvalid)),
@@ -1327,44 +1091,12 @@ fn default_host_rejects_handle_with_invalid_manifest_root() {
 
 #[test]
 fn default_host_rejects_handle_with_empty_scope() {
-    let mut vm = IVM::new(1_000_000);
-    let mut host = DefaultHost::new();
-
     let dsid = DataSpaceId::new(23);
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/scope".into()],
-        write: vec!["ledger/scope".into()],
-    };
-    begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
-
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let mut handle = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        10,
-        None,
-    );
+    let (mut vm, mut host, descriptor, _) = default_host_flow(dsid, "scope");
+    let mut handle = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 10, None);
     handle.scope.clear();
     let proof = proof_blob_for(dsid, [1; 32], b"default-empty-scope", None);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
+    let intent = standard_transfer_intent(dsid, 1);
     let result = use_handle(&mut vm, &mut host, &handle, &intent, Some(&proof));
     assert!(
         matches!(result, Err(VMError::PermissionDenied)),
@@ -1374,43 +1106,11 @@ fn default_host_rejects_handle_with_empty_scope() {
 
 #[test]
 fn default_host_rejects_handle_with_zero_era_or_nonce_or_expiry() {
-    let mut vm = IVM::new(1_000_000);
-    let mut host = DefaultHost::new();
-
     let dsid = DataSpaceId::new(24);
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/era".into()],
-        write: vec!["ledger/era".into()],
-    };
-    begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
-
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let base = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        10,
-        None,
-    );
+    let (mut vm, mut host, descriptor, _) = default_host_flow(dsid, "era");
+    let base = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 10, None);
     let proof = proof_blob_for(dsid, [1; 32], b"default-zero-handle-fields", None);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
+    let intent = standard_transfer_intent(dsid, 1);
 
     let mut zero_era = base.clone();
     zero_era.handle_era = 0;
@@ -1436,43 +1136,11 @@ fn default_host_rejects_handle_with_zero_era_or_nonce_or_expiry() {
 
 #[test]
 fn default_host_rejects_handle_with_zero_budget_or_empty_group() {
-    let mut vm = IVM::new(1_000_000);
-    let mut host = DefaultHost::new();
-
     let dsid = DataSpaceId::new(25);
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/budget".into()],
-        write: vec!["ledger/budget".into()],
-    };
-    begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
-
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let mut base = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        10,
-        None,
-    );
+    let (mut vm, mut host, descriptor, _) = default_host_flow(dsid, "budget");
+    let mut base = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 10, None);
     let proof = proof_blob_for(dsid, [1; 32], b"default-zero-budget", None);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
+    let intent = standard_transfer_intent(dsid, 1);
 
     base.budget.remaining = Quantity::from(0_u64);
     assert!(matches!(
@@ -1480,14 +1148,7 @@ fn default_host_rejects_handle_with_zero_budget_or_empty_group() {
         Err(VMError::PermissionDenied)
     ));
 
-    let mut empty_group = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        10,
-        None,
-    );
+    let mut empty_group = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 10, None);
     empty_group.group_binding.composability_group_id.clear();
     assert!(matches!(
         use_handle(&mut vm, &mut host, &empty_group, &intent, Some(&proof)),
@@ -1497,9 +1158,6 @@ fn default_host_rejects_handle_with_zero_budget_or_empty_group() {
 
 #[test]
 fn commit_requires_proof_for_every_dataspace() {
-    let mut vm = IVM::new(1_000_000);
-    let mut host = DefaultHost::new();
-
     let ds_a = DataSpaceId::new(30);
     let ds_b = DataSpaceId::new(31);
     let descriptor = axt::AxtDescriptor {
@@ -1525,84 +1183,19 @@ fn commit_requires_proof_for_every_dataspace() {
         read: vec!["orders/b/1".into()],
         write: vec!["ledger/b/1".into()],
     };
-
-    let desc_bytes = norito::to_bytes(&descriptor).expect("encode descriptor");
-    let desc_ptr = store_tlv(&mut vm, PointerType::AxtDescriptor, &desc_bytes);
-    vm.set_register(10, desc_ptr);
-    assert_eq!(
-        host.syscall(syscalls::SYSCALL_AXT_BEGIN, &mut vm),
-        Ok(axt_gas(desc_bytes.len()))
-    );
-
-    // Touch ds_a
-    let ds_a_bytes = norito::to_bytes(&ds_a).expect("encode ds");
-    let ds_a_ptr = store_tlv(&mut vm, PointerType::DataSpaceId, &ds_a_bytes);
-    let manifest_a_bytes = norito::to_bytes(&manifest_a).expect("encode manifest");
-    let manifest_a_ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &manifest_a_bytes);
-    vm.set_register(10, ds_a_ptr);
-    vm.set_register(11, manifest_a_ptr);
-    assert_eq!(
-        host.syscall(syscalls::SYSCALL_AXT_TOUCH, &mut vm),
-        Ok(axt_gas(
-            ds_a_bytes.len().saturating_add(manifest_a_bytes.len())
-        ))
-    );
-
-    // Touch ds_b
-    let ds_b_bytes = norito::to_bytes(&ds_b).expect("encode ds");
-    let ds_b_ptr = store_tlv(&mut vm, PointerType::DataSpaceId, &ds_b_bytes);
-    let manifest_b_bytes = norito::to_bytes(&manifest_b).expect("encode manifest");
-    let manifest_b_ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &manifest_b_bytes);
-    vm.set_register(10, ds_b_ptr);
-    vm.set_register(11, manifest_b_ptr);
-    assert_eq!(
-        host.syscall(syscalls::SYSCALL_AXT_TOUCH, &mut vm),
-        Ok(axt_gas(
-            ds_b_bytes.len().saturating_add(manifest_b_bytes.len())
-        ))
-    );
+    let (mut vm, mut host) = two_dataspace_default_host_flow(&descriptor, &manifest_a, &manifest_b);
 
     let binding = axt::compute_binding(&descriptor).expect("binding");
-    let handle_a = build_handle(
-        ds_a,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        10,
-        None,
-    );
-    let mut handle_b = build_handle(
-        ds_b,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        10,
-        None,
-    );
+    let handle_a = build_handle(ds_a, binding, &["transfer"], SOURCE_ACCOUNT, 10, None);
+    let mut handle_b = build_handle(ds_b, binding, &["transfer"], SOURCE_ACCOUNT, 10, None);
     handle_b.sub_nonce = handle_a.sub_nonce + 1;
     // Record handle usage without proofs; commit must fail closed.
-    let intent_a = RemoteSpendIntent {
-        asset_dsid: ds_a,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
+    let intent_a = standard_transfer_intent(ds_a, 1);
     assert_eq!(
         use_handle(&mut vm, &mut host, &handle_a, &intent_a, None),
         Ok(use_handle_gas(&handle_a, &intent_a, None))
     );
-    let intent_b = RemoteSpendIntent {
-        asset_dsid: ds_b,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
+    let intent_b = standard_transfer_intent(ds_b, 1);
     assert_eq!(
         use_handle(&mut vm, &mut host, &handle_b, &intent_b, None),
         Ok(use_handle_gas(&handle_b, &intent_b, None))
@@ -1614,34 +1207,8 @@ fn commit_requires_proof_for_every_dataspace() {
     ));
 
     // Now show failure if a dataspace proof is absent
-    let mut vm_fail = IVM::new(1_000_000);
-    let mut host_fail = DefaultHost::new();
-    let desc_ptr_fail = store_tlv(&mut vm_fail, PointerType::AxtDescriptor, &desc_bytes);
-    vm_fail.set_register(10, desc_ptr_fail);
-    assert_eq!(
-        host_fail.syscall(syscalls::SYSCALL_AXT_BEGIN, &mut vm_fail),
-        Ok(axt_gas(desc_bytes.len()))
-    );
-    let ds_a_ptr_fail = store_tlv(&mut vm_fail, PointerType::DataSpaceId, &ds_a_bytes);
-    let manifest_a_ptr_fail = store_tlv(&mut vm_fail, PointerType::NoritoBytes, &manifest_a_bytes);
-    vm_fail.set_register(10, ds_a_ptr_fail);
-    vm_fail.set_register(11, manifest_a_ptr_fail);
-    assert_eq!(
-        host_fail.syscall(syscalls::SYSCALL_AXT_TOUCH, &mut vm_fail),
-        Ok(axt_gas(
-            ds_a_bytes.len().saturating_add(manifest_a_bytes.len())
-        ))
-    );
-    let ds_b_ptr_fail = store_tlv(&mut vm_fail, PointerType::DataSpaceId, &ds_b_bytes);
-    let manifest_b_ptr_fail = store_tlv(&mut vm_fail, PointerType::NoritoBytes, &manifest_b_bytes);
-    vm_fail.set_register(10, ds_b_ptr_fail);
-    vm_fail.set_register(11, manifest_b_ptr_fail);
-    assert_eq!(
-        host_fail.syscall(syscalls::SYSCALL_AXT_TOUCH, &mut vm_fail),
-        Ok(axt_gas(
-            ds_b_bytes.len().saturating_add(manifest_b_bytes.len())
-        ))
-    );
+    let (mut vm_fail, mut host_fail) =
+        two_dataspace_default_host_flow(&descriptor, &manifest_a, &manifest_b);
 
     assert_eq!(
         use_handle(&mut vm_fail, &mut host_fail, &handle_a, &intent_a, None),
@@ -1799,62 +1366,23 @@ fn axt_policy_rejects_touch() {
 
 #[test]
 fn wsv_host_policy_checks_root_and_expiry() {
-    let mut vm = IVM::new(1_000_000);
-    let caller = sample_wsv_caller();
     let dsid = DataSpaceId::new(120);
     let manifest_root = [9u8; 32];
-    let mut host =
-        WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new())
-            .with_axt_manifest_root(dsid, manifest_root);
+    let (_, host) = host_for_wsv(MockWorldStateView::new());
+    let mut host = host.with_axt_manifest_root(dsid, manifest_root);
     host.set_current_time_ms(50);
+    let (mut vm, mut host, descriptor, _) = wsv_host_flow(host, dsid, "policy");
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/policy".into()],
-        write: vec!["ledger/policy".into()],
-    };
-    begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
-
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let mut expired_handle = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        10,
-        None,
-    );
+    let mut expired_handle = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 10, None);
     expired_handle.expiry_slot = 40; // before current slot
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
+    let intent = standard_transfer_intent(dsid, 1);
     let proof = proof_blob_for(dsid, manifest_root, b"policy-root-expiry", None);
     assert!(matches!(
         use_handle(&mut vm, &mut host, &expired_handle, &intent, Some(&proof)),
         Err(VMError::PermissionDenied)
     ));
 
-    let mut bad_root = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        10,
-        None,
-    );
+    let mut bad_root = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 10, None);
     bad_root.expiry_slot = 60;
     bad_root.manifest_view_root = vec![1; 32];
     assert!(matches!(
@@ -1862,14 +1390,7 @@ fn wsv_host_policy_checks_root_and_expiry() {
         Err(VMError::PermissionDenied)
     ));
 
-    let mut ok_handle = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        10,
-        None,
-    );
+    let mut ok_handle = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 10, None);
     ok_handle.expiry_slot = 60;
     ok_handle.manifest_view_root = manifest_root.to_vec();
     assert!(matches!(
@@ -1880,61 +1401,21 @@ fn wsv_host_policy_checks_root_and_expiry() {
 
 #[test]
 fn wsv_host_preflights_slot_length_and_skew_then_fails_closed() {
-    let mut vm = IVM::new(1_000_000);
-    let caller = sample_wsv_caller();
     let dsid = DataSpaceId::new(140);
     let manifest_root = [0x7A; 32];
     let mut wsv = MockWorldStateView::new();
     wsv.set_slot_length_ms(10);
     wsv.set_max_clock_skew_ms(15);
     wsv.set_current_time_ms(25); // current_slot = 2
-    wsv.set_axt_policy(
-        dsid,
-        DataspaceAxtPolicy {
-            manifest_root,
-            target_lane: LaneId::new(0),
-            min_handle_era: 1,
-            min_sub_nonce: 1,
-            current_slot: 0,
-        },
-    );
-    let mut host = WsvHost::new_with_subject(wsv, caller.clone(), HashMap::new());
+    wsv.set_axt_policy(dsid, dataspace_policy(manifest_root, 0));
+    let (_, host) = host_for_wsv(wsv);
+    let (mut vm, mut host, descriptor, _) = wsv_host_flow(host, dsid, "slot");
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/slot".into()],
-        write: vec!["ledger/slot".into()],
-    };
-    begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
-
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let mut handle = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        10,
-        None,
-    );
+    let mut handle = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 10, None);
     handle.expiry_slot = 1;
     handle.max_clock_skew_ms = Some(15);
     handle.manifest_view_root = manifest_root.to_vec();
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
+    let intent = standard_transfer_intent(dsid, 1);
     let proof = proof_blob_for(dsid, manifest_root, b"slot-skew", None);
     assert!(matches!(
         use_handle(&mut vm, &mut host, &handle, &intent, Some(&proof)),
@@ -1944,61 +1425,21 @@ fn wsv_host_preflights_slot_length_and_skew_then_fails_closed() {
 
 #[test]
 fn wsv_host_rejects_handle_skew_above_config() {
-    let mut vm = IVM::new(1_000_000);
-    let caller = sample_wsv_caller();
     let dsid = DataSpaceId::new(141);
     let manifest_root = [0x8B; 32];
     let mut wsv = MockWorldStateView::new();
     wsv.set_slot_length_ms(10);
     wsv.set_max_clock_skew_ms(5);
     wsv.set_current_time_ms(20); // current_slot = 2
-    wsv.set_axt_policy(
-        dsid,
-        DataspaceAxtPolicy {
-            manifest_root,
-            target_lane: LaneId::new(0),
-            min_handle_era: 1,
-            min_sub_nonce: 1,
-            current_slot: 0,
-        },
-    );
-    let mut host = WsvHost::new_with_subject(wsv, caller.clone(), HashMap::new());
+    wsv.set_axt_policy(dsid, dataspace_policy(manifest_root, 0));
+    let (_, host) = host_for_wsv(wsv);
+    let (mut vm, mut host, descriptor, _) = wsv_host_flow(host, dsid, "skew");
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/skew".into()],
-        write: vec!["ledger/skew".into()],
-    };
-    begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
-
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let mut handle = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        10,
-        None,
-    );
+    let mut handle = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 10, None);
     handle.expiry_slot = 10;
     handle.max_clock_skew_ms = Some(10);
     handle.manifest_view_root = manifest_root.to_vec();
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
+    let intent = standard_transfer_intent(dsid, 1);
     let proof = proof_blob_for(dsid, manifest_root, b"skew-above-config", None);
     assert!(matches!(
         use_handle(&mut vm, &mut host, &handle, &intent, Some(&proof)),
@@ -2008,39 +1449,15 @@ fn wsv_host_rejects_handle_skew_above_config() {
 
 #[test]
 fn wsv_host_rejects_preflighted_proof_without_verifier() {
-    let mut vm = IVM::new(1_000_000);
-    let caller = sample_wsv_caller();
     let dsid = DataSpaceId::new(142);
     let manifest_root = [0xAB; 32];
     let mut wsv = MockWorldStateView::new();
     wsv.set_slot_length_ms(10);
     wsv.set_max_clock_skew_ms(15);
     wsv.set_current_time_ms(25); // current_slot = 2
-    wsv.set_axt_policy(
-        dsid,
-        DataspaceAxtPolicy {
-            manifest_root,
-            target_lane: LaneId::new(0),
-            min_handle_era: 1,
-            min_sub_nonce: 1,
-            current_slot: 0,
-        },
-    );
-    let mut host = WsvHost::new_with_subject(wsv, caller.clone(), HashMap::new());
-
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/skew".into()],
-        write: vec!["ledger/skew".into()],
-    };
-    let (_dsid, ds_ptr) = begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
+    wsv.set_axt_policy(dsid, dataspace_policy(manifest_root, 0));
+    let (_, host) = host_for_wsv(wsv);
+    let (mut vm, mut host, _, ds_ptr) = wsv_host_flow(host, dsid, "skew");
 
     vm.set_register(10, ds_ptr);
     vm.set_register(11, 0);
@@ -2065,60 +1482,20 @@ fn wsv_host_rejects_preflighted_proof_without_verifier() {
 
 #[test]
 fn wsv_host_rejects_inline_proof_expired_with_skew() {
-    let mut vm = IVM::new(1_000_000);
-    let caller = sample_wsv_caller();
     let dsid = DataSpaceId::new(143);
     let manifest_root = [0xBC; 32];
     let mut wsv = MockWorldStateView::new();
     wsv.set_slot_length_ms(10);
     wsv.set_max_clock_skew_ms(5);
     wsv.set_current_time_ms(50); // current_slot = 5
-    wsv.set_axt_policy(
-        dsid,
-        DataspaceAxtPolicy {
-            manifest_root,
-            target_lane: LaneId::new(0),
-            min_handle_era: 1,
-            min_sub_nonce: 1,
-            current_slot: 0,
-        },
-    );
-    let mut host = WsvHost::new_with_subject(wsv, caller.clone(), HashMap::new());
+    wsv.set_axt_policy(dsid, dataspace_policy(manifest_root, 0));
+    let (_, host) = host_for_wsv(wsv);
+    let (mut vm, mut host, descriptor, _) = wsv_host_flow(host, dsid, "inline");
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/inline".into()],
-        write: vec!["ledger/inline".into()],
-    };
-    begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
-
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let mut handle = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        10,
-        None,
-    );
+    let mut handle = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 10, None);
     handle.expiry_slot = 20;
     handle.manifest_view_root = manifest_root.to_vec();
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
+    let intent = standard_transfer_intent(dsid, 1);
     let proof = proof_blob_for(dsid, manifest_root, b"inline-proof-expired", Some(3));
     assert!(matches!(
         use_handle(&mut vm, &mut host, &handle, &intent, Some(&proof)),
@@ -2128,42 +1505,17 @@ fn wsv_host_rejects_inline_proof_expired_with_skew() {
 
 #[test]
 fn wsv_host_rejects_zero_manifest_root_and_handle_root() {
-    let mut vm = IVM::new(1_000_000);
-    let caller = sample_wsv_caller();
     let dsid = DataSpaceId::new(125);
-    let mut host =
-        WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new())
-            .with_axt_manifest_root(dsid, [0; 32]);
+    let (caller, host) = host_for_wsv(MockWorldStateView::new());
+    let mut host = host.with_axt_manifest_root(dsid, [0; 32]);
     host.set_current_time_ms(10);
+    let (mut vm, mut host, descriptor, _) = wsv_host_flow(host, dsid, "zero");
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/zero".into()],
-        write: vec!["ledger/zero".into()],
-    };
-    begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
-
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let mut zero_root_handle =
-        build_handle(dsid, binding, &["transfer"], &caller.to_string(), 10, None);
+    let caller = caller.to_string();
+    let mut zero_root_handle = transfer_handle(&descriptor, dsid, &caller, 10, None);
     zero_root_handle.manifest_view_root = vec![0; 32];
     zero_root_handle.expiry_slot = 20;
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: caller.to_string(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
+    let intent = transfer_intent(dsid, &caller, DESTINATION_ACCOUNT, 1);
     let proof = axt::ProofBlob {
         payload: vec![0; 32],
         expiry_slot: Some(30),
@@ -2176,40 +1528,16 @@ fn wsv_host_rejects_zero_manifest_root_and_handle_root() {
 
 #[test]
 fn wsv_host_rejects_missing_policy_binding() {
-    let mut vm = IVM::new(1_000_000);
-    let caller = sample_wsv_caller();
     let dsid = DataSpaceId::new(126);
-    let mut host =
-        WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new());
+    let (caller, mut host) = host_for_wsv(MockWorldStateView::new());
     host.set_current_time_ms(5);
+    let (mut vm, mut host, descriptor, _) = wsv_host_flow(host, dsid, "missing");
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/missing".into()],
-        write: vec!["ledger/missing".into()],
-    };
-    begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
-
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let mut handle = build_handle(dsid, binding, &["transfer"], &caller.to_string(), 10, None);
+    let caller = caller.to_string();
+    let mut handle = transfer_handle(&descriptor, dsid, &caller, 10, None);
     handle.manifest_view_root = vec![5; 32];
     handle.expiry_slot = 10;
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: caller.to_string(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
+    let intent = transfer_intent(dsid, &caller, DESTINATION_ACCOUNT, 1);
     let proof = axt::ProofBlob {
         payload: vec![7],
         expiry_slot: Some(15),
@@ -2222,62 +1550,23 @@ fn wsv_host_rejects_missing_policy_binding() {
 
 #[test]
 fn wsv_host_policy_checks_target_lane() {
-    let mut vm = IVM::new(1_000_000);
-    let caller = sample_wsv_caller();
     let dsid = DataSpaceId::new(121);
     let manifest_root = [1u8; 32];
-    let mut host =
-        WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new())
-            .with_axt_target_lane(dsid, 7);
+    let (_, host) = host_for_wsv(MockWorldStateView::new());
+    let mut host = host.with_axt_target_lane(dsid, 7);
     host.set_axt_manifest_root(dsid, manifest_root);
+    let (mut vm, mut host, descriptor, _) = wsv_host_flow(host, dsid, "lane");
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/lane".into()],
-        write: vec!["ledger/lane".into()],
-    };
-    begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
-
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let mut wrong_lane = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        10,
-        None,
-    );
+    let mut wrong_lane = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 10, None);
     wrong_lane.target_lane = LaneId::new(1);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
+    let intent = standard_transfer_intent(dsid, 1);
     let proof = proof_blob_for(dsid, manifest_root, b"lane-policy", None);
     assert!(matches!(
         use_handle(&mut vm, &mut host, &wrong_lane, &intent, Some(&proof)),
         Err(VMError::PermissionDenied)
     ));
 
-    let mut ok_lane = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        10,
-        None,
-    );
+    let mut ok_lane = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 10, None);
     ok_lane.target_lane = LaneId::new(7);
     assert!(matches!(
         use_handle(&mut vm, &mut host, &ok_lane, &intent, Some(&proof)),
@@ -2287,8 +1576,6 @@ fn wsv_host_policy_checks_target_lane() {
 
 #[test]
 fn wsv_host_applies_policy_snapshot_lane_and_root() {
-    let mut vm = IVM::new(1_000_000);
-    let caller = sample_wsv_caller();
     let dsid = DataSpaceId::new(130);
     let manifest_root = [0x22; 32];
     let entries = vec![AxtPolicyBinding {
@@ -2305,38 +1592,17 @@ fn wsv_host_applies_policy_snapshot_lane_and_root() {
         version: AxtPolicySnapshot::compute_version(&entries),
         entries,
     };
-    let mut host =
-        WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new())
-            .with_axt_policy_snapshot(policy_snapshot)
-            .expect("canonical policy snapshot");
+    let (caller, host) = host_for_wsv(MockWorldStateView::new());
+    let host = host
+        .with_axt_policy_snapshot(policy_snapshot)
+        .expect("canonical policy snapshot");
+    let (mut vm, mut host, descriptor, _) = wsv_host_flow(host, dsid, "snap");
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/snap".into()],
-        write: vec!["ledger/snap".into()],
-    };
-    begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
-
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: caller.to_string(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
+    let caller = caller.to_string();
+    let intent = transfer_intent(dsid, &caller, DESTINATION_ACCOUNT, 1);
     let proof = proof_blob_for(dsid, manifest_root, b"lane-policy-snapshot", None);
 
-    let mut wrong_lane = build_handle(dsid, binding, &["transfer"], &caller.to_string(), 10, None);
+    let mut wrong_lane = transfer_handle(&descriptor, dsid, &caller, 10, None);
     wrong_lane.target_lane = LaneId::new(1);
     wrong_lane.manifest_view_root = manifest_root.to_vec();
     assert!(matches!(
@@ -2344,7 +1610,7 @@ fn wsv_host_applies_policy_snapshot_lane_and_root() {
         Err(VMError::PermissionDenied)
     ));
 
-    let mut ok_lane = build_handle(dsid, binding, &["transfer"], &caller.to_string(), 10, None);
+    let mut ok_lane = transfer_handle(&descriptor, dsid, &caller, 10, None);
     ok_lane.target_lane = LaneId::new(4);
     ok_lane.manifest_view_root = manifest_root.to_vec();
     assert!(matches!(
@@ -2371,71 +1637,24 @@ fn wsv_host_rejects_noncanonical_policy_snapshot_without_panicking() {
         entries,
     };
 
-    assert!(
-        WsvHost::new_with_subject(
-            MockWorldStateView::new(),
-            sample_wsv_caller(),
-            HashMap::new(),
-        )
-        .with_axt_policy_snapshot(policy_snapshot)
-        .is_err()
-    );
+    let (_, host) = host_for_wsv(MockWorldStateView::new());
+    assert!(host.with_axt_policy_snapshot(policy_snapshot).is_err());
 }
 
 #[test]
 fn wsv_host_respects_explicit_policy_slot_over_time() {
-    let mut vm = IVM::new(1_000_000);
-    let caller = sample_wsv_caller();
     let dsid = DataSpaceId::new(150);
     let manifest_root = [0xDD; 32];
     let mut wsv = MockWorldStateView::new();
     wsv.set_current_time_ms(100); // current_slot = 100 (slot_length default = 1)
-    wsv.set_axt_policy(
-        dsid,
-        DataspaceAxtPolicy {
-            manifest_root,
-            target_lane: LaneId::new(0),
-            min_handle_era: 1,
-            min_sub_nonce: 1,
-            current_slot: 5,
-        },
-    );
-    let mut host = WsvHost::new_with_subject(wsv, caller.clone(), HashMap::new());
+    wsv.set_axt_policy(dsid, dataspace_policy(manifest_root, 5));
+    let (_, host) = host_for_wsv(wsv);
+    let (mut vm, mut host, descriptor, _) = wsv_host_flow(host, dsid, "slot");
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/slot".into()],
-        write: vec!["ledger/slot".into()],
-    };
-    begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
-
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let mut handle = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        10,
-        None,
-    );
+    let mut handle = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 10, None);
     handle.expiry_slot = 10;
     handle.manifest_view_root = manifest_root.to_vec();
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
+    let intent = standard_transfer_intent(dsid, 1);
     let proof = proof_blob_for(dsid, manifest_root, b"policy-current-slot", None);
     assert!(matches!(
         use_handle(&mut vm, &mut host, &handle, &intent, Some(&proof)),
@@ -2445,78 +1664,33 @@ fn wsv_host_respects_explicit_policy_slot_over_time() {
 
 #[test]
 fn wsv_host_policy_checks_min_era_and_nonce() {
-    let mut vm = IVM::new(1_000_000);
-    let caller = sample_wsv_caller();
     let dsid = DataSpaceId::new(122);
     let manifest_root = [1u8; 32];
-    let mut host =
-        WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new())
-            .with_axt_min_handle_era(dsid, 3)
-            .with_axt_min_sub_nonce(dsid, 5);
-
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/era".into()],
-        write: vec!["ledger/era".into()],
-    };
-    begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
+    let (_, host) = host_for_wsv(MockWorldStateView::new());
+    let host = host
+        .with_axt_min_handle_era(dsid, 3)
+        .with_axt_min_sub_nonce(dsid, 5);
+    let (mut vm, mut host, descriptor, _) = wsv_host_flow(host, dsid, "era");
     host.set_axt_manifest_root(dsid, manifest_root);
 
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
+    let intent = standard_transfer_intent(dsid, 1);
     let proof = proof_blob_for(dsid, manifest_root, b"era-nonce-policy", None);
 
-    let mut low_era = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        10,
-        None,
-    );
+    let mut low_era = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 10, None);
     low_era.handle_era = 2;
     assert!(matches!(
         use_handle(&mut vm, &mut host, &low_era, &intent, Some(&proof)),
         Err(VMError::PermissionDenied)
     ));
 
-    let mut low_nonce = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        10,
-        None,
-    );
+    let mut low_nonce = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 10, None);
     low_nonce.sub_nonce = 4;
     assert!(matches!(
         use_handle(&mut vm, &mut host, &low_nonce, &intent, Some(&proof)),
         Err(VMError::PermissionDenied)
     ));
 
-    let mut ok = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        10,
-        None,
-    );
+    let mut ok = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 10, None);
     ok.handle_era = 3;
     ok.sub_nonce = 5;
     assert!(matches!(
@@ -2527,42 +1701,11 @@ fn wsv_host_policy_checks_min_era_and_nonce() {
 
 #[test]
 fn axt_policy_rejects_handle_usage() {
-    let mut vm = IVM::new(1_000_000);
-    let mut host = DefaultHost::new().with_axt_policy(Arc::new(DenyHandlePolicy));
-
     let dsid = DataSpaceId::new(88);
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["orders/policy".into()],
-        write: vec!["ledger/policy".into()],
-    };
-    begin_with_touch(&mut vm, &mut host, &descriptor, &manifest);
-
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let handle = build_handle(
-        dsid,
-        binding,
-        &["transfer"],
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        10,
-        None,
-    );
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
-            to: "sorauﾛ1Q2ｸBKzrｼStﾊYyXﾌ1ｹHｿｾkSveﾉyｻﾈHﾗｿug7zWﾑヰyRMH888".into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
+    let host = DefaultHost::new().with_axt_policy(Arc::new(DenyHandlePolicy));
+    let (mut vm, mut host, descriptor, _) = default_host_flow_with_host(host, dsid, "policy");
+    let handle = transfer_handle(&descriptor, dsid, SOURCE_ACCOUNT, 10, None);
+    let intent = standard_transfer_intent(dsid, 1);
     let result = use_handle(&mut vm, &mut host, &handle, &intent, None);
     assert!(matches!(result, Err(VMError::PermissionDenied)));
 }
@@ -2570,9 +1713,7 @@ fn axt_policy_rejects_handle_usage() {
 #[test]
 fn wsv_host_rejects_invalid_descriptor() {
     let mut vm = IVM::new(1_000_000);
-    let caller = sample_wsv_caller();
-    let mut host =
-        WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new());
+    let (_, mut host) = host_for_wsv(MockWorldStateView::new());
 
     let descriptor = axt::AxtDescriptor {
         dsids: Vec::new(),
@@ -2593,12 +1734,10 @@ fn wsv_host_rejects_invalid_descriptor() {
 #[test]
 fn wsv_host_applies_axt_policy() {
     let mut vm = IVM::new(1_000_000);
-    let caller = sample_wsv_caller();
     let dsid = DataSpaceId::new(99);
     let policy = Arc::new(DenyTouchPolicy { denied: dsid });
-    let mut host =
-        WsvHost::new_with_subject(MockWorldStateView::new(), caller.clone(), HashMap::new())
-            .with_axt_policy(policy);
+    let (_, host) = host_for_wsv(MockWorldStateView::new());
+    let mut host = host.with_axt_policy(policy);
 
     let descriptor = axt::AxtDescriptor {
         dsids: vec![dsid],

@@ -1,19 +1,37 @@
 [package]
 name = "sorafs_manifest"
 autobins = false
+autotests = false
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Norito-encoded manifest types for SoraFS artifacts."
 
 [features]
-default = ["pqc"]
-dev-tools = []
+default = [
+    "pqc",
+    "pop-halo2",
+    "reference-api",
+    "reference-ffi",
+    "gateway-fixtures",
+]
+dev-tools = ["reference-api"]
 pqc = ["iroha_crypto/pqc", "soranet_pq/pqc"]
+# Compile the Halo2 PoP prover, verifier, and deterministic key material.
+# Wire types, bounded validation, and Pasta-based commitment primitives remain
+# available without this feature.
+pop-halo2 = ["halo2_proofs/default", "dep:rand_core_06"]
+# Stable reference-validator result schemas and validation entry points.
+reference-api = []
+# C ABI adapters around the reference validator API.
+reference-ffi = ["reference-api"]
+# Checked-in gateway conformance fixture metadata.
+gateway-fixtures = []
 
 [[bin]]
 name = "sorafs-validate"
 path = "src/bin/sorafs-validate.rs"
+required-features = ["reference-api"]
 
 [[bin]]
 name = "generate_hedging_fixtures"
@@ -57,11 +75,19 @@ sha3 = "0.10.8"
 http = { workspace = true }
 chacha20poly1305 = { version = "0.11.0-rc.2", default-features = false, features = ["alloc", "getrandom", "rand_core"] }
 rand = { workspace = true }
-rand_core_06 = { workspace = true }
-halo2_proofs = { version = "0.5.1", package = "halo2-axiom", features = ["circuit-params", "multicore"] }
+rand_core_06 = { workspace = true, optional = true }
+halo2_proofs = { version = "0.5.1", package = "halo2-axiom", default-features = false }
 poseidon-primitives = "0.2.0"
 
 [dev-dependencies]
 tempfile = "3.23.0"
 assert_cmd = "2.1.1"
 rand_chacha = "0.9"
+
+[[test]]
+name = "manifest_suites"
+path = "tests/manifest_suites.rs"
+
+[[test]]
+name = "sorafs_validate_cli"
+path = "tests/sorafs_validate_cli.rs"

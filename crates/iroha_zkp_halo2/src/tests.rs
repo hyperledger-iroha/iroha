@@ -115,6 +115,122 @@ fn sample_pallas_opening(
     (params, z, commitment, t, proof)
 }
 
+struct PallasOpeningFixture {
+    params: pallas::Params,
+    z: pallas::Scalar,
+    commitment: pallas::Group,
+    t: pallas::Scalar,
+    proof: pallas::IpaProof,
+}
+
+impl PallasOpeningFixture {
+    fn new(label: &str) -> Self {
+        let (params, z, commitment, t, proof) = sample_pallas_opening(8, label);
+        Self {
+            params,
+            z,
+            commitment,
+            t,
+            proof,
+        }
+    }
+
+    fn statement_transcript(&self, label: &str) -> Transcript {
+        let mut transcript = Transcript::new(label);
+        absorb_pallas_poly_statement(
+            &mut transcript,
+            &self.params,
+            self.z,
+            self.commitment,
+            self.t,
+            PolyOpenTranscriptMetadata::default(),
+        );
+        transcript
+    }
+
+    fn transcript_projection(
+        &self,
+        label: &str,
+    ) -> IpaVerifierTranscriptProjection<pallas::Scalar> {
+        derive_ipa_verifier_transcript_projection::<PallasBackend>(
+            self.params.n(),
+            &mut self.statement_transcript(label),
+            &self.proof,
+        )
+        .expect("transcript projection derives")
+    }
+
+    fn validate_transcript_projection(
+        &self,
+        label: &str,
+        projection: &IpaVerifierTranscriptProjection<pallas::Scalar>,
+    ) -> Result<(), Error> {
+        validate_ipa_verifier_transcript_projection::<PallasBackend>(
+            self.params.n(),
+            &mut self.statement_transcript(label),
+            &self.proof,
+            projection,
+        )
+    }
+
+    fn transcript_binding(
+        &self,
+        label: &str,
+    ) -> (
+        IpaVerifierTranscriptProjection<pallas::Scalar>,
+        IpaVerifierTranscriptBinding<pallas::Scalar>,
+    ) {
+        let projection = self.transcript_projection(label);
+        let binding = derive_ipa_verifier_transcript_binding(&projection)
+            .expect("transcript binding derives");
+        (projection, binding)
+    }
+
+    fn round_challenges_and_b(
+        &self,
+        label: &str,
+    ) -> (Vec<IpaRoundChallenge<pallas::Scalar>>, Vec<pallas::Scalar>) {
+        let rounds = derive_ipa_verifier_round_challenges::<PallasBackend>(
+            self.params.n(),
+            &mut self.statement_transcript(label),
+            &self.proof,
+        )
+        .expect("round challenges derive");
+        (rounds, pallas_evaluation_vector(self.params.n(), self.z))
+    }
+
+    fn witness(&self, label: &str) -> (Vec<pallas::Scalar>, IpaVerifierWitness<PallasBackend>) {
+        let b = pallas_evaluation_vector(self.params.n(), self.z);
+        let witness = derive_ipa_verifier_witness::<PallasBackend>(
+            &self.params,
+            &mut self.statement_transcript(label),
+            &b,
+            self.commitment,
+            self.t,
+            &self.proof,
+        )
+        .expect("recursive verifier witness derives");
+        (b, witness)
+    }
+
+    fn validate_witness(
+        &self,
+        label: &str,
+        b: &[pallas::Scalar],
+        witness: &IpaVerifierWitness<PallasBackend>,
+    ) -> Result<(), Error> {
+        validate_ipa_verifier_witness::<PallasBackend>(
+            &self.params,
+            &mut self.statement_transcript(label),
+            b,
+            self.commitment,
+            self.t,
+            &self.proof,
+            witness,
+        )
+    }
+}
+
 fn pallas_evaluation_vector(n: usize, z: pallas::Scalar) -> Vec<pallas::Scalar> {
     let mut b = Vec::with_capacity(n);
     let mut pow = pallas::Scalar::one();
@@ -1502,186 +1618,54 @@ fn ipa_transcript_projection_records_round_bytes_and_state_boundaries() {
 
 #[test]
 fn ipa_transcript_projection_validation_rejects_round_byte_substitution() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "transcript-l-bytes");
-    let mut transcript = Transcript::new("transcript-l-bytes");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let mut projection = derive_ipa_verifier_transcript_projection::<PallasBackend>(
-        params.n(),
-        &mut transcript,
-        &proof,
-    )
-    .expect("transcript projection derives");
+    let fixture = PallasOpeningFixture::new("transcript-l-bytes");
+    let mut projection = fixture.transcript_projection("transcript-l-bytes");
     projection.rounds[0].l_bytes[0] ^= 0x01;
-
-    let mut validation = Transcript::new("transcript-l-bytes");
-    absorb_pallas_poly_statement(
-        &mut validation,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
     assert!(matches!(
-        validate_ipa_verifier_transcript_projection::<PallasBackend>(
-            params.n(),
-            &mut validation,
-            &proof,
-            &projection,
-        ),
+        fixture.validate_transcript_projection("transcript-l-bytes", &projection),
         Err(Error::VerificationFailed)
     ));
 }
 
 #[test]
 fn ipa_transcript_projection_validation_rejects_round_digest_substitution() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "transcript-digest");
-    let mut transcript = Transcript::new("transcript-digest");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let mut projection = derive_ipa_verifier_transcript_projection::<PallasBackend>(
-        params.n(),
-        &mut transcript,
-        &proof,
-    )
-    .expect("transcript projection derives");
+    let fixture = PallasOpeningFixture::new("transcript-digest");
+    let mut projection = fixture.transcript_projection("transcript-digest");
     projection.rounds[0].round_bytes_digest[0] ^= 0x01;
-
-    let mut validation = Transcript::new("transcript-digest");
-    absorb_pallas_poly_statement(
-        &mut validation,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
     assert!(matches!(
-        validate_ipa_verifier_transcript_projection::<PallasBackend>(
-            params.n(),
-            &mut validation,
-            &proof,
-            &projection,
-        ),
+        fixture.validate_transcript_projection("transcript-digest", &projection),
         Err(Error::VerificationFailed)
     ));
 }
 
 #[test]
 fn ipa_transcript_projection_validation_rejects_state_boundary_substitution() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "transcript-state");
-    let mut transcript = Transcript::new("transcript-state");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let mut projection = derive_ipa_verifier_transcript_projection::<PallasBackend>(
-        params.n(),
-        &mut transcript,
-        &proof,
-    )
-    .expect("transcript projection derives");
+    let fixture = PallasOpeningFixture::new("transcript-state");
+    let mut projection = fixture.transcript_projection("transcript-state");
     projection.state_after_ipa_n[0] ^= 0x01;
-
-    let mut validation = Transcript::new("transcript-state");
-    absorb_pallas_poly_statement(
-        &mut validation,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
     assert!(matches!(
-        validate_ipa_verifier_transcript_projection::<PallasBackend>(
-            params.n(),
-            &mut validation,
-            &proof,
-            &projection,
-        ),
+        fixture.validate_transcript_projection("transcript-state", &projection),
         Err(Error::VerificationFailed)
     ));
 }
 
 #[test]
 fn ipa_transcript_projection_validation_rejects_round_order_substitution() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "transcript-order");
-    let mut transcript = Transcript::new("transcript-order");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let mut projection = derive_ipa_verifier_transcript_projection::<PallasBackend>(
-        params.n(),
-        &mut transcript,
-        &proof,
-    )
-    .expect("transcript projection derives");
+    let fixture = PallasOpeningFixture::new("transcript-order");
+    let mut projection = fixture.transcript_projection("transcript-order");
     projection.rounds.swap(0, 1);
-
-    let mut validation = Transcript::new("transcript-order");
-    absorb_pallas_poly_statement(
-        &mut validation,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
     assert!(matches!(
-        validate_ipa_verifier_transcript_projection::<PallasBackend>(
-            params.n(),
-            &mut validation,
-            &proof,
-            &projection,
-        ),
+        fixture.validate_transcript_projection("transcript-order", &projection),
         Err(Error::VerificationFailed)
     ));
 }
 
 #[test]
 fn ipa_transcript_binding_projection_binds_rounds_and_challenges() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "transcript-binding");
-    let mut transcript = Transcript::new("transcript-binding");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let projection = derive_ipa_verifier_transcript_projection::<PallasBackend>(
-        params.n(),
-        &mut transcript,
-        &proof,
-    )
-    .expect("transcript projection derives");
-    let binding =
-        derive_ipa_verifier_transcript_binding(&projection).expect("transcript binding derives");
+    let fixture = PallasOpeningFixture::new("transcript-binding");
+    let (projection, binding) = fixture.transcript_binding("transcript-binding");
 
-    assert_eq!(binding.n, params.n());
+    assert_eq!(binding.n, fixture.params.n());
     assert_eq!(binding.round_projections.len(), 3);
     assert_eq!(binding.challenges.len(), 3);
     assert_eq!(binding.challenge_inverses.len(), 3);
@@ -1705,24 +1689,8 @@ fn ipa_transcript_binding_projection_binds_rounds_and_challenges() {
 
 #[test]
 fn ipa_transcript_binding_validation_rejects_round_projection_substitution() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "binding-round");
-    let mut transcript = Transcript::new("binding-round");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let projection = derive_ipa_verifier_transcript_projection::<PallasBackend>(
-        params.n(),
-        &mut transcript,
-        &proof,
-    )
-    .expect("transcript projection derives");
-    let mut binding =
-        derive_ipa_verifier_transcript_binding(&projection).expect("transcript binding derives");
+    let fixture = PallasOpeningFixture::new("binding-round");
+    let (projection, mut binding) = fixture.transcript_binding("binding-round");
     binding.round_projections[0] = binding.round_projections[0].add(pallas::Scalar::one());
 
     assert!(matches!(
@@ -1733,24 +1701,8 @@ fn ipa_transcript_binding_validation_rejects_round_projection_substitution() {
 
 #[test]
 fn ipa_transcript_binding_validation_rejects_challenge_substitution() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "binding-challenge");
-    let mut transcript = Transcript::new("binding-challenge");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let projection = derive_ipa_verifier_transcript_projection::<PallasBackend>(
-        params.n(),
-        &mut transcript,
-        &proof,
-    )
-    .expect("transcript projection derives");
-    let mut binding =
-        derive_ipa_verifier_transcript_binding(&projection).expect("transcript binding derives");
+    let fixture = PallasOpeningFixture::new("binding-challenge");
+    let (projection, mut binding) = fixture.transcript_binding("binding-challenge");
     binding.challenges[0] = binding.challenges[1];
     binding.challenge_inverses[0] = binding.challenge_inverses[1];
 
@@ -1762,24 +1714,8 @@ fn ipa_transcript_binding_validation_rejects_challenge_substitution() {
 
 #[test]
 fn ipa_transcript_binding_validation_rejects_digest_substitution() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "binding-digest");
-    let mut transcript = Transcript::new("binding-digest");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let projection = derive_ipa_verifier_transcript_projection::<PallasBackend>(
-        params.n(),
-        &mut transcript,
-        &proof,
-    )
-    .expect("transcript projection derives");
-    let mut binding =
-        derive_ipa_verifier_transcript_binding(&projection).expect("transcript binding derives");
+    let fixture = PallasOpeningFixture::new("binding-digest");
+    let (projection, mut binding) = fixture.transcript_binding("binding-digest");
     binding.binding_digest = binding.binding_digest.add(pallas::Scalar::one());
 
     assert!(matches!(
@@ -1790,20 +1726,8 @@ fn ipa_transcript_binding_validation_rejects_digest_substitution() {
 
 #[test]
 fn ipa_b_vector_reduction_projection_matches_proof_final_b() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "b-reduction-projection");
-    let mut transcript = Transcript::new("b-reduction-projection");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let rounds =
-        derive_ipa_verifier_round_challenges::<PallasBackend>(params.n(), &mut transcript, &proof)
-            .expect("round challenges derive");
-    let b = pallas_evaluation_vector(params.n(), z);
+    let fixture = PallasOpeningFixture::new("b-reduction-projection");
+    let (rounds, b) = fixture.round_challenges_and_b("b-reduction-projection");
     let reduction = derive_ipa_verifier_b_vector_reduction(&b, &rounds)
         .expect("b-vector reduction projection derives");
 
@@ -1821,25 +1745,16 @@ fn ipa_b_vector_reduction_projection_matches_proof_final_b() {
             assert_eq!(reduction.rounds[index - 1].b_after, round.b_before);
         }
     }
-    assert_eq!(reduction.final_b.to_bytes(), proof.b_final.to_bytes());
+    assert_eq!(
+        reduction.final_b.to_bytes(),
+        fixture.proof.b_final.to_bytes()
+    );
 }
 
 #[test]
 fn ipa_b_vector_reduction_projection_rejects_bad_shape() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "b-reduction-shape");
-    let mut transcript = Transcript::new("b-reduction-shape");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let mut rounds =
-        derive_ipa_verifier_round_challenges::<PallasBackend>(params.n(), &mut transcript, &proof)
-            .expect("round challenges derive");
-    let b = pallas_evaluation_vector(params.n(), z);
+    let fixture = PallasOpeningFixture::new("b-reduction-shape");
+    let (mut rounds, b) = fixture.round_challenges_and_b("b-reduction-shape");
 
     assert!(matches!(
         derive_ipa_verifier_b_vector_reduction(&b[..7], &rounds),
@@ -1859,21 +1774,9 @@ fn ipa_b_vector_reduction_projection_rejects_bad_shape() {
 
 #[test]
 fn ipa_b_vector_reduction_projection_rejects_round_index_substitution() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "b-reduction-index");
-    let mut transcript = Transcript::new("b-reduction-index");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let mut rounds =
-        derive_ipa_verifier_round_challenges::<PallasBackend>(params.n(), &mut transcript, &proof)
-            .expect("round challenges derive");
+    let fixture = PallasOpeningFixture::new("b-reduction-index");
+    let (mut rounds, b) = fixture.round_challenges_and_b("b-reduction-index");
     rounds[2].round_index = 9;
-    let b = pallas_evaluation_vector(params.n(), z);
     assert!(matches!(
         derive_ipa_verifier_b_vector_reduction(&b, &rounds),
         Err(Error::InvalidProofShape {
@@ -1886,22 +1789,10 @@ fn ipa_b_vector_reduction_projection_rejects_round_index_substitution() {
 
 #[test]
 fn ipa_b_vector_reduction_projection_rejects_inverse_substitution() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "b-reduction-inverse");
-    let mut transcript = Transcript::new("b-reduction-inverse");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let mut rounds =
-        derive_ipa_verifier_round_challenges::<PallasBackend>(params.n(), &mut transcript, &proof)
-            .expect("round challenges derive");
+    let fixture = PallasOpeningFixture::new("b-reduction-inverse");
+    let (mut rounds, b) = fixture.round_challenges_and_b("b-reduction-inverse");
     rounds[0].challenge = pallas::Scalar::from(2u64);
     rounds[0].challenge_inverse = pallas::Scalar::from(2u64);
-    let b = pallas_evaluation_vector(params.n(), z);
     assert!(matches!(
         derive_ipa_verifier_b_vector_reduction(&b, &rounds),
         Err(Error::VerificationFailed)
@@ -1910,25 +1801,16 @@ fn ipa_b_vector_reduction_projection_rejects_inverse_substitution() {
 
 #[test]
 fn ipa_b_vector_reduction_projection_binds_challenge_values() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "b-reduction-binding");
-    let mut transcript = Transcript::new("b-reduction-binding");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let mut rounds =
-        derive_ipa_verifier_round_challenges::<PallasBackend>(params.n(), &mut transcript, &proof)
-            .expect("round challenges derive");
+    let fixture = PallasOpeningFixture::new("b-reduction-binding");
+    let (mut rounds, b) = fixture.round_challenges_and_b("b-reduction-binding");
     rounds[0].challenge = rounds[1].challenge;
     rounds[0].challenge_inverse = rounds[1].challenge_inverse;
-    let b = pallas_evaluation_vector(params.n(), z);
     let reduction = derive_ipa_verifier_b_vector_reduction(&b, &rounds)
         .expect("tampered b reduction still has a well-shaped witness");
-    assert_ne!(reduction.final_b.to_bytes(), proof.b_final.to_bytes());
+    assert_ne!(
+        reduction.final_b.to_bytes(),
+        fixture.proof.b_final.to_bytes()
+    );
 }
 
 #[test]
@@ -2016,312 +1898,86 @@ fn ipa_verifier_witness_projection_matches_verifier() {
 
 #[test]
 fn ipa_verifier_witness_validation_rejects_transcript_projection_substitution() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "witness-transcript");
-    let mut transcript = Transcript::new("witness-transcript");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let b = pallas_evaluation_vector(params.n(), z);
-    let mut witness = derive_ipa_verifier_witness::<PallasBackend>(
-        &params,
-        &mut transcript,
-        &b,
-        commitment,
-        t,
-        &proof,
-    )
-    .expect("recursive verifier witness derives");
+    let fixture = PallasOpeningFixture::new("witness-transcript");
+    let (b, mut witness) = fixture.witness("witness-transcript");
     witness.transcript_projection.rounds[0].round_bytes_digest[0] ^= 0x01;
-
-    let mut validation = Transcript::new("witness-transcript");
-    absorb_pallas_poly_statement(
-        &mut validation,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
     assert!(matches!(
-        validate_ipa_verifier_witness::<PallasBackend>(
-            &params,
-            &mut validation,
-            &b,
-            commitment,
-            t,
-            &proof,
-            &witness,
-        ),
+        fixture.validate_witness("witness-transcript", &b, &witness),
         Err(Error::VerificationFailed)
     ));
 }
 
 #[test]
 fn ipa_verifier_witness_validation_rejects_transcript_binding_substitution() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "witness-binding");
-    let mut transcript = Transcript::new("witness-binding");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let b = pallas_evaluation_vector(params.n(), z);
-    let mut witness = derive_ipa_verifier_witness::<PallasBackend>(
-        &params,
-        &mut transcript,
-        &b,
-        commitment,
-        t,
-        &proof,
-    )
-    .expect("recursive verifier witness derives");
+    let fixture = PallasOpeningFixture::new("witness-binding");
+    let (b, mut witness) = fixture.witness("witness-binding");
     witness.transcript_binding.binding_digest = witness
         .transcript_binding
         .binding_digest
         .add(pallas::Scalar::one());
-
-    let mut validation = Transcript::new("witness-binding");
-    absorb_pallas_poly_statement(
-        &mut validation,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
     assert!(matches!(
-        validate_ipa_verifier_witness::<PallasBackend>(
-            &params,
-            &mut validation,
-            &b,
-            commitment,
-            t,
-            &proof,
-            &witness,
-        ),
+        fixture.validate_witness("witness-binding", &b, &witness),
         Err(Error::VerificationFailed)
     ));
 }
 
 #[test]
 fn ipa_verifier_witness_validation_rejects_transcript_challenge_substitution() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "witness-challenge");
-    let mut transcript = Transcript::new("witness-challenge");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let b = pallas_evaluation_vector(params.n(), z);
-    let mut witness = derive_ipa_verifier_witness::<PallasBackend>(
-        &params,
-        &mut transcript,
-        &b,
-        commitment,
-        t,
-        &proof,
-    )
-    .expect("recursive verifier witness derives");
+    let fixture = PallasOpeningFixture::new("witness-challenge");
+    let (b, mut witness) = fixture.witness("witness-challenge");
     witness.round_challenges[0].challenge = witness.round_challenges[1].challenge;
     witness.round_challenges[0].challenge_inverse = witness.round_challenges[1].challenge_inverse;
-
-    let mut validation = Transcript::new("witness-challenge");
-    absorb_pallas_poly_statement(
-        &mut validation,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
     assert!(matches!(
-        validate_ipa_verifier_witness::<PallasBackend>(
-            &params,
-            &mut validation,
-            &b,
-            commitment,
-            t,
-            &proof,
-            &witness,
-        ),
+        fixture.validate_witness("witness-challenge", &b, &witness),
         Err(Error::VerificationFailed)
     ));
 }
 
 #[test]
 fn ipa_verifier_witness_validation_rejects_b_reduction_substitution() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "witness-b-reduction");
-    let mut transcript = Transcript::new("witness-b-reduction");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let b = pallas_evaluation_vector(params.n(), z);
-    let mut witness = derive_ipa_verifier_witness::<PallasBackend>(
-        &params,
-        &mut transcript,
-        &b,
-        commitment,
-        t,
-        &proof,
-    )
-    .expect("recursive verifier witness derives");
+    let fixture = PallasOpeningFixture::new("witness-b-reduction");
+    let (b, mut witness) = fixture.witness("witness-b-reduction");
     witness.b_reduction.rounds[0].b_after[0] =
         witness.b_reduction.rounds[0].b_after[0].add(pallas::Scalar::one());
-
-    let mut validation = Transcript::new("witness-b-reduction");
-    absorb_pallas_poly_statement(
-        &mut validation,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
     assert!(matches!(
-        validate_ipa_verifier_witness::<PallasBackend>(
-            &params,
-            &mut validation,
-            &b,
-            commitment,
-            t,
-            &proof,
-            &witness,
-        ),
+        fixture.validate_witness("witness-b-reduction", &b, &witness),
         Err(Error::VerificationFailed)
     ));
 }
 
 #[test]
 fn ipa_verifier_witness_validation_rejects_accumulator_substitution() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "witness-accumulation");
-    let mut transcript = Transcript::new("witness-accumulation");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let b = pallas_evaluation_vector(params.n(), z);
-    let mut witness = derive_ipa_verifier_witness::<PallasBackend>(
-        &params,
-        &mut transcript,
-        &b,
-        commitment,
-        t,
-        &proof,
-    )
-    .expect("recursive verifier witness derives");
+    let fixture = PallasOpeningFixture::new("witness-accumulation");
+    let (b, mut witness) = fixture.witness("witness-accumulation");
     witness.accumulation.rounds[0].q_after = witness.accumulation.rounds[0].q_before;
-
-    let mut validation = Transcript::new("witness-accumulation");
-    absorb_pallas_poly_statement(
-        &mut validation,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
     assert!(matches!(
-        validate_ipa_verifier_witness::<PallasBackend>(
-            &params,
-            &mut validation,
-            &b,
-            commitment,
-            t,
-            &proof,
-            &witness,
-        ),
+        fixture.validate_witness("witness-accumulation", &b, &witness),
         Err(Error::VerificationFailed)
     ));
 }
 
 #[test]
 fn ipa_verifier_witness_validation_rejects_final_scalar_substitution() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "witness-final-scalar");
-    let mut transcript = Transcript::new("witness-final-scalar");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let b = pallas_evaluation_vector(params.n(), z);
-    let mut witness = derive_ipa_verifier_witness::<PallasBackend>(
-        &params,
-        &mut transcript,
-        &b,
-        commitment,
-        t,
-        &proof,
-    )
-    .expect("recursive verifier witness derives");
+    let fixture = PallasOpeningFixture::new("witness-final-scalar");
+    let (b, mut witness) = fixture.witness("witness-final-scalar");
     witness.proof_b_final = witness.proof_b_final.add(pallas::Scalar::one());
-
-    let mut validation = Transcript::new("witness-final-scalar");
-    absorb_pallas_poly_statement(
-        &mut validation,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
     assert!(matches!(
-        validate_ipa_verifier_witness::<PallasBackend>(
-            &params,
-            &mut validation,
-            &b,
-            commitment,
-            t,
-            &proof,
-            &witness,
-        ),
+        fixture.validate_witness("witness-final-scalar", &b, &witness),
         Err(Error::VerificationFailed)
     ));
 }
 
 #[test]
 fn ipa_verifier_accumulation_projection_matches_verifier() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "accumulation-projection");
-    let mut projected_transcript = Transcript::new("accumulation-projection");
-    absorb_pallas_poly_statement(
-        &mut projected_transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let rounds = derive_ipa_verifier_round_challenges::<PallasBackend>(
-        params.n(),
-        &mut projected_transcript,
-        &proof,
-    )
-    .expect("round challenges derive");
-    let b = pallas_evaluation_vector(params.n(), z);
+    let fixture = PallasOpeningFixture::new("accumulation-projection");
+    let (rounds, b) = fixture.round_challenges_and_b("accumulation-projection");
     let accumulation = derive_ipa_verifier_accumulation::<PallasBackend>(
-        &params, &b, commitment, t, &proof, &rounds,
+        &fixture.params,
+        &b,
+        fixture.commitment,
+        fixture.t,
+        &fixture.proof,
+        &rounds,
     )
     .expect("accumulation projection derives");
 
@@ -2353,31 +2009,31 @@ fn ipa_verifier_accumulation_projection_matches_verifier() {
     assert_eq!(accumulation.final_h, accumulation.rounds[2].h_after[0]);
 
     let mut verified = Transcript::new("accumulation-projection");
-    pallas::Polynomial::verify_open(&params, &mut verified, z, commitment, t, &proof)
-        .expect("native verifier accepts proof");
+    pallas::Polynomial::verify_open(
+        &fixture.params,
+        &mut verified,
+        fixture.z,
+        fixture.commitment,
+        fixture.t,
+        &fixture.proof,
+    )
+    .expect("native verifier accepts proof");
 }
 
 #[test]
 fn ipa_verifier_accumulation_projection_rejects_bad_challenge_shape() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "accumulation-shape");
-    let mut transcript = Transcript::new("accumulation-shape");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let mut rounds =
-        derive_ipa_verifier_round_challenges::<PallasBackend>(params.n(), &mut transcript, &proof)
-            .expect("round challenges derive");
-    let b = pallas_evaluation_vector(params.n(), z);
+    let fixture = PallasOpeningFixture::new("accumulation-shape");
+    let (mut rounds, b) = fixture.round_challenges_and_b("accumulation-shape");
 
     rounds.pop();
     assert!(matches!(
         derive_ipa_verifier_accumulation::<PallasBackend>(
-            &params, &b, commitment, t, &proof, &rounds,
+            &fixture.params,
+            &b,
+            fixture.commitment,
+            fixture.t,
+            &fixture.proof,
+            &rounds,
         ),
         Err(Error::InvalidProofShape {
             reason: "round challenge count",
@@ -2389,24 +2045,17 @@ fn ipa_verifier_accumulation_projection_rejects_bad_challenge_shape() {
 
 #[test]
 fn ipa_verifier_accumulation_projection_rejects_round_index_substitution() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "accumulation-index");
-    let mut transcript = Transcript::new("accumulation-index");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let mut rounds =
-        derive_ipa_verifier_round_challenges::<PallasBackend>(params.n(), &mut transcript, &proof)
-            .expect("round challenges derive");
+    let fixture = PallasOpeningFixture::new("accumulation-index");
+    let (mut rounds, b) = fixture.round_challenges_and_b("accumulation-index");
     rounds[1].round_index = 7;
-    let b = pallas_evaluation_vector(params.n(), z);
     assert!(matches!(
         derive_ipa_verifier_accumulation::<PallasBackend>(
-            &params, &b, commitment, t, &proof, &rounds,
+            &fixture.params,
+            &b,
+            fixture.commitment,
+            fixture.t,
+            &fixture.proof,
+            &rounds,
         ),
         Err(Error::InvalidProofShape {
             reason: "round challenge index",
@@ -2418,25 +2067,18 @@ fn ipa_verifier_accumulation_projection_rejects_round_index_substitution() {
 
 #[test]
 fn ipa_verifier_accumulation_projection_rejects_inverse_substitution() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "accumulation-inverse");
-    let mut transcript = Transcript::new("accumulation-inverse");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let mut rounds =
-        derive_ipa_verifier_round_challenges::<PallasBackend>(params.n(), &mut transcript, &proof)
-            .expect("round challenges derive");
+    let fixture = PallasOpeningFixture::new("accumulation-inverse");
+    let (mut rounds, b) = fixture.round_challenges_and_b("accumulation-inverse");
     rounds[0].challenge = pallas::Scalar::from(2u64);
     rounds[0].challenge_inverse = pallas::Scalar::from(2u64);
-    let b = pallas_evaluation_vector(params.n(), z);
     assert!(matches!(
         derive_ipa_verifier_accumulation::<PallasBackend>(
-            &params, &b, commitment, t, &proof, &rounds,
+            &fixture.params,
+            &b,
+            fixture.commitment,
+            fixture.t,
+            &fixture.proof,
+            &rounds,
         ),
         Err(Error::VerificationFailed)
     ));
@@ -2444,24 +2086,17 @@ fn ipa_verifier_accumulation_projection_rejects_inverse_substitution() {
 
 #[test]
 fn ipa_verifier_accumulation_projection_binds_challenge_values() {
-    let (params, z, commitment, t, proof) = sample_pallas_opening(8, "accumulation-binding");
-    let mut transcript = Transcript::new("accumulation-binding");
-    absorb_pallas_poly_statement(
-        &mut transcript,
-        &params,
-        z,
-        commitment,
-        t,
-        PolyOpenTranscriptMetadata::default(),
-    );
-    let mut rounds =
-        derive_ipa_verifier_round_challenges::<PallasBackend>(params.n(), &mut transcript, &proof)
-            .expect("round challenges derive");
+    let fixture = PallasOpeningFixture::new("accumulation-binding");
+    let (mut rounds, b) = fixture.round_challenges_and_b("accumulation-binding");
     rounds[0].challenge = rounds[1].challenge;
     rounds[0].challenge_inverse = rounds[1].challenge_inverse;
-    let b = pallas_evaluation_vector(params.n(), z);
     let accumulation = derive_ipa_verifier_accumulation::<PallasBackend>(
-        &params, &b, commitment, t, &proof, &rounds,
+        &fixture.params,
+        &b,
+        fixture.commitment,
+        fixture.t,
+        &fixture.proof,
+        &rounds,
     )
     .expect("tampered accumulation still has a well-shaped witness");
     assert_ne!(accumulation.final_q, accumulation.expected_term);

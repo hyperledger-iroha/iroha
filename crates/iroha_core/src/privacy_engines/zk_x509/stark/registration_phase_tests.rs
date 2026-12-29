@@ -1,28 +1,25 @@
 // Lexically included by `zk_x509::stark::tests` to preserve the existing libtest paths.
 
 
-    #[test]
-    fn deterministic_projection_proof_roundtrips_and_has_a_protocol_kat() {
-        let (statement, _, proof) = projection_fixture();
-        verify_zk_x509_projection_segmented_stark_v1(statement, proof)
-            .expect("valid projection proof");
-        assert!(proof.len() <= ZK_X509_MAX_PROOF_BYTES_V1 as usize);
-        assert_eq!(&proof[..4], &PROOF_MAGIC_V1);
-        let decoded = decode_projection_fixture();
+    fn assert_canonical_aggregate_proof_v1(
+        decoded: &ZkX509SegmentedStarkProofV1,
+        layout: fn() -> AggregateProofLayoutV1,
+        proof: &[u8],
+        expected_digest: &str,
+        projection_protocol: bool,
+    ) {
         assert_eq!(
-            exact_encoded_aggregate_proof_bytes_v1(&decoded, &projection_aggregate_layout())
-                .expect("exact wire size"),
+            exact_encoded_aggregate_proof_bytes_v1(decoded, &layout()).expect("exact wire size"),
             proof.len()
         );
         assert!(
             proof.len()
-                <= maximum_encoded_aggregate_proof_bytes_v1(&projection_aggregate_layout())
-                    .expect("maximum wire size")
+                <= maximum_encoded_aggregate_proof_bytes_v1(&layout()).expect("maximum wire size")
         );
         assert_eq!(
-            encode_zk_x509_segmented_stark_proof_v1(&decoded, &projection_aggregate_layout())
+            encode_zk_x509_segmented_stark_proof_v1(decoded, &layout())
                 .expect("canonical re-encode"),
-            *proof
+            proof
         );
         let indices = decoded
             .queries
@@ -31,10 +28,128 @@
             .collect::<BTreeSet<_>>();
         assert_eq!(indices.len(), QUERY_COUNT);
         let digest: [u8; 32] = Sha256::digest(proof).into();
-        assert_eq!(
-            hex::encode(digest),
+        if projection_protocol {
+            assert_eq!(
+                hex::encode(digest),
+                expected_digest,
+                "update only when the canonical projection proof protocol intentionally changes"
+            );
+        } else {
+            assert_eq!(
+                hex::encode(digest),
+                expected_digest,
+                "update only when the canonical proof protocol intentionally changes"
+            );
+        }
+    }
+
+    fn assert_projection_witness_rejected_v1(
+        statement: &IrohaZkX509StarkP256StatementV1,
+        witness: &ZkX509ProjectionWitnessV1,
+        rng: &mut StdRng,
+    ) {
+        assert!(matches!(
+            prove_zk_x509_projection_segmented_stark_v1_with_rng(statement, witness, rng),
+            Err(ZkX509StarkErrorV1::ProjectionWitness)
+        ));
+    }
+
+    fn main_projection_registration_v1() -> (AggregateProofLayoutV1, RegisteredSegmentLayoutV1) {
+        let layout = AggregateProofLayoutV1::for_full_profile_v1().expect("canonical MAIN layout");
+        let registration = layout
+            .registered_segment(SegmentAdapterIdV1::Projection, 0)
+            .expect("projection registration");
+        (layout, registration)
+    }
+
+    fn projection_statement_mutations_v1(
+        baseline: &IrohaZkX509StarkP256StatementV1,
+        specifications: &[(&'static str, fn(&mut IrohaZkX509StarkP256StatementV1))],
+    ) -> Vec<(&'static str, IrohaZkX509StarkP256StatementV1)> {
+        let mut mutations = Vec::with_capacity(specifications.len());
+        for &(field, mutate) in specifications {
+            let mut changed = baseline.clone();
+            mutate(&mut changed);
+            mutations.push((field, changed));
+        }
+        mutations
+    }
+
+    fn aggregate_layout_mutations_v1(
+        baseline: &AggregateProofLayoutV1,
+        specifications: &[fn(&mut AggregateProofLayoutV1)],
+    ) -> Vec<AggregateProofLayoutV1> {
+        let mut mutations = Vec::with_capacity(specifications.len());
+        for &mutate in specifications {
+            let mut changed = baseline.clone();
+            mutate(&mut changed);
+            mutations.push(changed);
+        }
+        mutations
+    }
+
+    fn mock_sources5() -> [MockMainTraceGroupSourceV1; 5] {
+        core::array::from_fn(|_| MockMainTraceGroupSourceV1::default())
+    }
+
+    fn mock_sources6() -> [MockMainTraceGroupSourceV1; FULL_PROFILE_TRACE_GROUPS_V1] {
+        core::array::from_fn(|_| MockMainTraceGroupSourceV1::default())
+    }
+
+    fn mock_sources7() -> [MockMainTraceGroupSourceV1; 7] {
+        core::array::from_fn(|_| MockMainTraceGroupSourceV1::default())
+    }
+
+    fn streamed_root_v1(root: [u8; 32]) -> aggregate::StreamingRowCommitmentResultV1 {
+        aggregate::StreamingRowCommitmentResultV1 {
+            commitment: aggregate::StreamingMerkleCommitmentV1 {
+                root,
+                frontier: Vec::new(),
+            },
+            opened_rows: BTreeMap::new(),
+        }
+    }
+
+    fn assert_main_session_profile_mismatch_v1(
+        layout: &AggregateProofLayoutV1,
+        consensus_context_digest: [u8; 32],
+        main_profile_digest: [u8; 32],
+    ) {
+        assert!(matches!(
+            ZkX509MainBaseCommitmentSessionV1::new_after_profile_validation_v1(
+                layout,
+                consensus_context_digest,
+                main_profile_digest,
+            ),
+            Err(ZkX509StarkErrorV1::ProfileMismatch)
+        ));
+    }
+
+    fn assert_stark_transcript_mismatch_v1(result: StarkUnit) {
+        assert!(matches!(
+            result,
+            Err(ZkX509StarkErrorV1::TranscriptMismatch)
+        ));
+    }
+
+    fn assert_stark_profile_mismatch_v1(result: StarkUnit) {
+        assert!(matches!(result, Err(ZkX509StarkErrorV1::ProfileMismatch)));
+    }
+
+    #[test]
+    fn deterministic_projection_proof_roundtrips_and_has_a_protocol_kat() {
+        let (statement, _, proof) = projection_fixture();
+        verify_zk_x509_projection_segmented_stark_v1(statement, proof)
+            .expect("valid projection proof");
+        assert!(proof.len() <= ZK_X509_MAX_PROOF_BYTES_V1 as usize);
+        assert_eq!(&proof[..4], &PROOF_MAGIC_V1);
+        let decoded = decode_projection_fixture();
+        assert_canonical_aggregate_proof_v1(
+            &decoded,
+            projection_aggregate_layout,
+            proof,
             "bd7e1827553dcaed27a5b18a4e29a9d5db948aa3a8ad7ace3427e98ee87d279b",
-            "update only when the canonical projection proof protocol intentionally changes"
+            true,
         );
     }
 
@@ -71,32 +186,12 @@
         assert!(proof.len() <= ZK_X509_MAX_PROOF_BYTES_V1 as usize);
         assert_eq!(&proof[..4], &PROOF_MAGIC_V1);
         let decoded = decode_fixture();
-        assert_eq!(
-            exact_encoded_aggregate_proof_bytes_v1(&decoded, &fixture_aggregate_layout())
-                .expect("exact wire size"),
-            proof.len()
-        );
-        assert!(
-            proof.len()
-                <= maximum_encoded_aggregate_proof_bytes_v1(&fixture_aggregate_layout())
-                    .expect("maximum wire size")
-        );
-        assert_eq!(
-            encode_zk_x509_segmented_stark_proof_v1(&decoded, &fixture_aggregate_layout())
-                .expect("canonical re-encode"),
-            *proof
-        );
-        let indices = decoded
-            .queries
-            .iter()
-            .map(|query| query.index)
-            .collect::<BTreeSet<_>>();
-        assert_eq!(indices.len(), QUERY_COUNT);
-        let digest: [u8; 32] = Sha256::digest(proof).into();
-        assert_eq!(
-            hex::encode(digest),
+        assert_canonical_aggregate_proof_v1(
+            &decoded,
+            fixture_aggregate_layout,
+            proof,
             "edb5e8a1e839059f449a818f53eaac0598f6c634ca2e0767a211ad70c4f08bce",
-            "update only when the canonical proof protocol intentionally changes"
+            false,
         );
     }
 
@@ -358,38 +453,23 @@
 
         let mut changed = witness.clone();
         changed.chain_spki_der[0][0] ^= 1;
-        assert!(matches!(
-            prove_zk_x509_projection_segmented_stark_v1_with_rng(&statement, &changed, &mut rng),
-            Err(ZkX509StarkErrorV1::ProjectionWitness)
-        ));
+        assert_projection_witness_rejected_v1(&statement, &changed, &mut rng);
 
         let mut changed = witness.clone();
         changed.leaf_serial[0] ^= 1;
-        assert!(matches!(
-            prove_zk_x509_projection_segmented_stark_v1_with_rng(&statement, &changed, &mut rng),
-            Err(ZkX509StarkErrorV1::ProjectionWitness)
-        ));
+        assert_projection_witness_rejected_v1(&statement, &changed, &mut rng);
 
         let mut changed = witness.clone();
         changed.disclosed_attribute_values[0][0] ^= 1;
-        assert!(matches!(
-            prove_zk_x509_projection_segmented_stark_v1_with_rng(&statement, &changed, &mut rng),
-            Err(ZkX509StarkErrorV1::ProjectionWitness)
-        ));
+        assert_projection_witness_rejected_v1(&statement, &changed, &mut rng);
 
         let mut changed = witness.clone();
         changed.attribute_salts[0][0] ^= 1;
-        assert!(matches!(
-            prove_zk_x509_projection_segmented_stark_v1_with_rng(&statement, &changed, &mut rng),
-            Err(ZkX509StarkErrorV1::ProjectionWitness)
-        ));
+        assert_projection_witness_rejected_v1(&statement, &changed, &mut rng);
 
         let mut changed = witness.clone();
         changed.chain_spki_der.pop();
-        assert!(matches!(
-            prove_zk_x509_projection_segmented_stark_v1_with_rng(&statement, &changed, &mut rng),
-            Err(ZkX509StarkErrorV1::ProjectionWitness)
-        ));
+        assert_projection_witness_rejected_v1(&statement, &changed, &mut rng);
 
         assert!(matches!(
             prove_zk_x509_projection_segmented_stark_v1_with_rng(
@@ -513,90 +593,95 @@
     #[test]
     fn every_projection_public_field_and_output_rejects_proof_replay() {
         let (baseline, _, proof) = projection_fixture();
-        let mut mutations = Vec::<(&str, IrohaZkX509StarkP256StatementV1)>::new();
-
-        let mut changed = baseline.clone();
-        changed.context.chain_id = ChainId::from("projection-air-replay");
-        mutations.push(("context.chain_id", changed));
-        let mut changed = baseline.clone();
-        changed.context.action_index += 1;
-        mutations.push(("context.action_index", changed));
-        let mut changed = baseline.clone();
-        changed.context.transaction_intent_digest =
-            PrivacyTransactionIntentDigestV1::new([0x81; 32]);
-        mutations.push(("context.transaction_intent_digest", changed));
-        let mut changed = baseline.clone();
-        changed.context.parameter_id = PrivacyParameterIdV1::new([0x82; 32]);
-        mutations.push(("context.parameter_id", changed));
-        let mut changed = baseline.clone();
-        changed.context.parameter_digest = PrivacyParameterDigestV1::new([0x83; 32]);
-        mutations.push(("context.parameter_digest", changed));
-        let mut changed = baseline.clone();
-        changed.context.verifier_digest = PrivacyVerifierDigestV1::new([0x84; 32]);
-        mutations.push(("context.verifier_digest", changed));
-        let mut changed = baseline.clone();
-        changed.context.statement_schema_digest = PrivacyStatementSchemaDigestV1::new([0x85; 32]);
-        mutations.push(("context.statement_schema_digest", changed));
-        let mut changed = baseline.clone();
-        changed.context.engine_manifest_digest = PrivacyEngineManifestDigestV1::new([0x86; 32]);
-        mutations.push(("context.engine_manifest_digest", changed));
-
-        let mut changed = baseline.clone();
-        changed.trust_anchor_id = PrivacyIssuerIdV1::new([0x87; 32]);
-        mutations.push(("trust_anchor_id", changed));
-        let mut changed = baseline.clone();
-        changed.certificate_policy_id = PrivacyPolicyIdV1::new([0x88; 32]);
-        mutations.push(("certificate_policy_id", changed));
-        let mut changed = baseline.clone();
-        changed.trust_anchor_record_digest =
-            PrivacyZkX509TrustAnchorRecordDigestV1::new([0x89; 32]);
-        mutations.push(("trust_anchor_record_digest", changed));
-        let mut changed = baseline.clone();
-        changed.trust_anchor_record_epoch += 1;
-        mutations.push(("trust_anchor_record_epoch", changed));
-        let mut changed = baseline.clone();
-        changed.certificate_policy_record_digest =
-            PrivacyZkX509CertificatePolicyRecordDigestV1::new([0x8A; 32]);
-        mutations.push(("certificate_policy_record_digest", changed));
-        let mut changed = baseline.clone();
-        changed.certificate_policy_record_epoch += 1;
-        mutations.push(("certificate_policy_record_epoch", changed));
-        let mut changed = baseline.clone();
-        changed.crl_record_digest = PrivacyZkX509CrlRecordDigestV1::new([0x8B; 32]);
-        mutations.push(("crl_record_digest", changed));
-        let mut changed = baseline.clone();
-        changed.crl_record_epoch += 1;
-        mutations.push(("crl_record_epoch", changed));
-
-        let mut changed = baseline.clone();
-        changed.subject_public_key_digest = PrivacyCertificateKeyDigestV1::new([0x8C; 32]);
-        mutations.push(("subject_public_key_digest", changed));
-        let mut changed = baseline.clone();
-        changed.ca_membership_root = PrivacyRootV1::new([0x8D; 32]);
-        mutations.push(("ca_membership_root", changed));
-        let mut changed = baseline.clone();
-        changed.ca_membership_root_epoch += 1;
-        mutations.push(("ca_membership_root_epoch", changed));
-        let mut changed = baseline.clone();
-        changed.key_usage.digital_signature =
-            (!changed.key_usage.digital_signature.is_required()).into();
-        mutations.push(("key_usage.digital_signature", changed));
-        let mut changed = baseline.clone();
-        changed.key_usage.content_commitment =
-            (!changed.key_usage.content_commitment.is_required()).into();
-        mutations.push(("key_usage.content_commitment", changed));
-        let mut changed = baseline.clone();
-        changed.key_usage.key_encipherment =
-            (!changed.key_usage.key_encipherment.is_required()).into();
-        mutations.push(("key_usage.key_encipherment", changed));
-        let mut changed = baseline.clone();
-        changed.key_usage.key_agreement = (!changed.key_usage.key_agreement.is_required()).into();
-        mutations.push(("key_usage.key_agreement", changed));
-        let mut changed = baseline.clone();
-        changed
-            .extended_key_usages
-            .insert(1, PrivacyX509ExtendedKeyUsageV1::DocumentSigning);
-        mutations.push(("extended_key_usages", changed));
+        let mut mutations = projection_statement_mutations_v1(
+            baseline,
+            &[
+                ("context.chain_id", |changed| {
+                    changed.context.chain_id = ChainId::from("projection-air-replay");
+                }),
+                ("context.action_index", |changed| {
+                    changed.context.action_index += 1;
+                }),
+                ("context.transaction_intent_digest", |changed| {
+                    changed.context.transaction_intent_digest =
+                        PrivacyTransactionIntentDigestV1::new([0x81; 32]);
+                }),
+                ("context.parameter_id", |changed| {
+                    changed.context.parameter_id = PrivacyParameterIdV1::new([0x82; 32]);
+                }),
+                ("context.parameter_digest", |changed| {
+                    changed.context.parameter_digest = PrivacyParameterDigestV1::new([0x83; 32]);
+                }),
+                ("context.verifier_digest", |changed| {
+                    changed.context.verifier_digest = PrivacyVerifierDigestV1::new([0x84; 32]);
+                }),
+                ("context.statement_schema_digest", |changed| {
+                    changed.context.statement_schema_digest =
+                        PrivacyStatementSchemaDigestV1::new([0x85; 32]);
+                }),
+                ("context.engine_manifest_digest", |changed| {
+                    changed.context.engine_manifest_digest =
+                        PrivacyEngineManifestDigestV1::new([0x86; 32]);
+                }),
+                ("trust_anchor_id", |changed| {
+                    changed.trust_anchor_id = PrivacyIssuerIdV1::new([0x87; 32]);
+                }),
+                ("certificate_policy_id", |changed| {
+                    changed.certificate_policy_id = PrivacyPolicyIdV1::new([0x88; 32]);
+                }),
+                ("trust_anchor_record_digest", |changed| {
+                    changed.trust_anchor_record_digest =
+                        PrivacyZkX509TrustAnchorRecordDigestV1::new([0x89; 32]);
+                }),
+                ("trust_anchor_record_epoch", |changed| {
+                    changed.trust_anchor_record_epoch += 1;
+                }),
+                ("certificate_policy_record_digest", |changed| {
+                    changed.certificate_policy_record_digest =
+                        PrivacyZkX509CertificatePolicyRecordDigestV1::new([0x8A; 32]);
+                }),
+                ("certificate_policy_record_epoch", |changed| {
+                    changed.certificate_policy_record_epoch += 1;
+                }),
+                ("crl_record_digest", |changed| {
+                    changed.crl_record_digest = PrivacyZkX509CrlRecordDigestV1::new([0x8B; 32]);
+                }),
+                ("crl_record_epoch", |changed| {
+                    changed.crl_record_epoch += 1;
+                }),
+                ("subject_public_key_digest", |changed| {
+                    changed.subject_public_key_digest =
+                        PrivacyCertificateKeyDigestV1::new([0x8C; 32]);
+                }),
+                ("ca_membership_root", |changed| {
+                    changed.ca_membership_root = PrivacyRootV1::new([0x8D; 32]);
+                }),
+                ("ca_membership_root_epoch", |changed| {
+                    changed.ca_membership_root_epoch += 1;
+                }),
+                ("key_usage.digital_signature", |changed| {
+                    changed.key_usage.digital_signature =
+                        (!changed.key_usage.digital_signature.is_required()).into();
+                }),
+                ("key_usage.content_commitment", |changed| {
+                    changed.key_usage.content_commitment =
+                        (!changed.key_usage.content_commitment.is_required()).into();
+                }),
+                ("key_usage.key_encipherment", |changed| {
+                    changed.key_usage.key_encipherment =
+                        (!changed.key_usage.key_encipherment.is_required()).into();
+                }),
+                ("key_usage.key_agreement", |changed| {
+                    changed.key_usage.key_agreement =
+                        (!changed.key_usage.key_agreement.is_required()).into();
+                }),
+                ("extended_key_usages", |changed| {
+                    changed
+                        .extended_key_usages
+                        .insert(1, PrivacyX509ExtendedKeyUsageV1::DocumentSigning);
+                }),
+            ],
+        );
 
         for disclosure in 0..baseline.disclosed_attributes.len() {
             let mut changed = baseline.clone();
@@ -614,22 +699,27 @@
         changed.disclosed_attributes.clear();
         mutations.push(("disclosed_attributes.length", changed));
 
-        let mut changed = baseline.clone();
-        changed.presentation_not_before_unix_seconds += 1;
-        mutations.push(("presentation_not_before_unix_seconds", changed));
-        let mut changed = baseline.clone();
-        changed.presentation_not_after_unix_seconds -= 1;
-        mutations.push(("presentation_not_after_unix_seconds", changed));
-        let mut changed = baseline.clone();
-        changed.wallet_account =
-            crate::privacy_engines::zk_x509::projection_air::tests::account(0xA1);
-        mutations.push(("wallet_account", changed));
-        let mut changed = baseline.clone();
-        changed.wallet_challenge = PrivacyChallengeV1::new([0x96; 32]);
-        mutations.push(("wallet_challenge", changed));
-        let mut changed = baseline.clone();
-        changed.certificate_nullifier = PrivacyNullifierV1::new([0x97; 32]);
-        mutations.push(("certificate_nullifier", changed));
+        mutations.extend(projection_statement_mutations_v1(
+            baseline,
+            &[
+                ("presentation_not_before_unix_seconds", |changed| {
+                    changed.presentation_not_before_unix_seconds += 1;
+                }),
+                ("presentation_not_after_unix_seconds", |changed| {
+                    changed.presentation_not_after_unix_seconds -= 1;
+                }),
+                ("wallet_account", |changed| {
+                    changed.wallet_account =
+                        crate::privacy_engines::zk_x509::projection_air::tests::account(0xA1);
+                }),
+                ("wallet_challenge", |changed| {
+                    changed.wallet_challenge = PrivacyChallengeV1::new([0x96; 32]);
+                }),
+                ("certificate_nullifier", |changed| {
+                    changed.certificate_nullifier = PrivacyNullifierV1::new([0x97; 32]);
+                }),
+            ],
+        ));
 
         for (field, statement) in mutations {
             assert!(
@@ -734,46 +824,31 @@
             ZK_X509_CA_ACCUMULATOR_CHUNKS_V1
         );
 
-        let mut mutations = Vec::new();
-        let mut changed = layout.clone();
-        changed.registered_segments[0].segment.instance = 1;
-        mutations.push(changed);
-        let mut changed = layout.clone();
-        changed.registered_segments[0].segment.active_rows = 12;
-        mutations.push(changed);
-        let mut changed = layout.clone();
-        changed.registered_segments[0].segment.physical_chunks += 1;
-        mutations.push(changed);
-        let mut changed = layout.clone();
-        changed.common_lde_log2 -= 1;
-        mutations.push(changed);
-        let mut changed = layout.clone();
-        changed.common_lde_log2 += 1;
-        mutations.push(changed);
-        let mut changed = layout.clone();
-        changed.registered_segments[0].segment.lde_log2 -= 1;
-        mutations.push(changed);
-        let mut changed = layout.clone();
-        changed.registered_segments[0].segment.lde_log2 += 1;
-        mutations.push(changed);
-        let mut changed = layout.clone();
-        changed.registered_segments[0].segment.constraint_degree = 4;
-        mutations.push(changed);
-        let mut changed = layout.clone();
-        changed.registered_segments[0].segment.trace_log2 += 1;
-        mutations.push(changed);
-        let mut changed = layout.clone();
-        changed.registered_segments[0].column_chunks += 1;
-        changed.trace_groups[0].column_chunks += 1;
-        mutations.push(changed);
-        let mut changed = layout.clone();
-        changed.registered_segments[0].segment.adapter = SegmentAdapterIdV1::Projection;
-        mutations.push(changed);
-        let mut changed = layout.clone();
-        changed
-            .registered_segments
-            .push(changed.registered_segments[0]);
-        mutations.push(changed);
+        let mutations = aggregate_layout_mutations_v1(
+            &layout,
+            &[
+                |changed| changed.registered_segments[0].segment.instance = 1,
+                |changed| changed.registered_segments[0].segment.active_rows = 12,
+                |changed| changed.registered_segments[0].segment.physical_chunks += 1,
+                |changed| changed.common_lde_log2 -= 1,
+                |changed| changed.common_lde_log2 += 1,
+                |changed| changed.registered_segments[0].segment.lde_log2 -= 1,
+                |changed| changed.registered_segments[0].segment.lde_log2 += 1,
+                |changed| changed.registered_segments[0].segment.constraint_degree = 4,
+                |changed| changed.registered_segments[0].segment.trace_log2 += 1,
+                |changed| {
+                    changed.registered_segments[0].column_chunks += 1;
+                    changed.trace_groups[0].column_chunks += 1;
+                },
+                |changed| {
+                    changed.registered_segments[0].segment.adapter = SegmentAdapterIdV1::Projection;
+                },
+                |changed| {
+                    let duplicate = changed.registered_segments[0];
+                    changed.registered_segments.push(duplicate);
+                },
+            ],
+        );
         for (index, mutation) in mutations.iter().enumerate() {
             assert!(
                 mutation.validate_accumulator_registration_v1().is_err(),
@@ -787,11 +862,7 @@
         let layout = AggregateProofLayoutV1::for_full_profile_v1().expect("canonical MAIN layout");
 
         {
-            let mut a = MockMainTraceGroupSourceV1::default();
-            let mut b = MockMainTraceGroupSourceV1::default();
-            let mut c = MockMainTraceGroupSourceV1::default();
-            let mut d = MockMainTraceGroupSourceV1::default();
-            let mut e = MockMainTraceGroupSourceV1::default();
+            let [mut a, mut b, mut c, mut d, mut e] = mock_sources5();
             assert!(matches!(
                 MainTraceProviderSetV1::new_v1(
                     &layout,
@@ -807,68 +878,52 @@
             ));
         }
         {
-            let mut a = MockMainTraceGroupSourceV1::default();
-            let mut b = MockMainTraceGroupSourceV1::default();
-            let mut c = MockMainTraceGroupSourceV1::default();
-            let mut d = MockMainTraceGroupSourceV1::default();
-            let mut e = MockMainTraceGroupSourceV1::default();
-            let mut f = MockMainTraceGroupSourceV1::default();
+            let [a, b, c, d, e, f] = &mut mock_sources6();
             assert!(matches!(
                 MainTraceProviderSetV1::new_v1(
                     &layout,
                     vec![
-                        MainTraceGroupProviderV1::TestLog8(&mut a),
-                        MainTraceGroupProviderV1::TestLog5(&mut b),
-                        MainTraceGroupProviderV1::Log15(&mut c),
-                        MainTraceGroupProviderV1::TestLog16(&mut d),
-                        MainTraceGroupProviderV1::Log18(&mut e),
-                        MainTraceGroupProviderV1::Log19(&mut f),
+                        MainTraceGroupProviderV1::TestLog8(a),
+                        MainTraceGroupProviderV1::TestLog5(b),
+                        MainTraceGroupProviderV1::Log15(c),
+                        MainTraceGroupProviderV1::TestLog16(d),
+                        MainTraceGroupProviderV1::Log18(e),
+                        MainTraceGroupProviderV1::Log19(f),
                     ],
                 ),
                 Err(ZkX509StarkErrorV1::ProfileMismatch)
             ));
         }
         {
-            let mut a = MockMainTraceGroupSourceV1::default();
-            let mut b = MockMainTraceGroupSourceV1::default();
-            let mut c = MockMainTraceGroupSourceV1::default();
-            let mut d = MockMainTraceGroupSourceV1::default();
-            let mut e = MockMainTraceGroupSourceV1::default();
-            let mut f = MockMainTraceGroupSourceV1::default();
+            let [a, b, c, d, e, f] = &mut mock_sources6();
             assert!(matches!(
                 MainTraceProviderSetV1::new_v1(
                     &layout,
                     vec![
-                        MainTraceGroupProviderV1::TestLog5(&mut a),
-                        MainTraceGroupProviderV1::TestLog5(&mut b),
-                        MainTraceGroupProviderV1::Log15(&mut c),
-                        MainTraceGroupProviderV1::TestLog16(&mut d),
-                        MainTraceGroupProviderV1::Log18(&mut e),
-                        MainTraceGroupProviderV1::Log19(&mut f),
+                        MainTraceGroupProviderV1::TestLog5(a),
+                        MainTraceGroupProviderV1::TestLog5(b),
+                        MainTraceGroupProviderV1::Log15(c),
+                        MainTraceGroupProviderV1::TestLog16(d),
+                        MainTraceGroupProviderV1::Log18(e),
+                        MainTraceGroupProviderV1::Log19(f),
                     ],
                 ),
                 Err(ZkX509StarkErrorV1::ProfileMismatch)
             ));
         }
         {
-            let mut a = MockMainTraceGroupSourceV1::default();
-            let mut b = MockMainTraceGroupSourceV1::default();
-            let mut c = MockMainTraceGroupSourceV1::default();
-            let mut d = MockMainTraceGroupSourceV1::default();
-            let mut e = MockMainTraceGroupSourceV1::default();
-            let mut f = MockMainTraceGroupSourceV1::default();
-            let mut g = MockMainTraceGroupSourceV1::default();
+            let [a, b, c, d, e, f, g] = &mut mock_sources7();
             assert!(matches!(
                 MainTraceProviderSetV1::new_v1(
                     &layout,
                     vec![
-                        MainTraceGroupProviderV1::TestLog5(&mut a),
-                        MainTraceGroupProviderV1::TestLog8(&mut b),
-                        MainTraceGroupProviderV1::Log15(&mut c),
-                        MainTraceGroupProviderV1::TestLog16(&mut d),
-                        MainTraceGroupProviderV1::Log18(&mut e),
-                        MainTraceGroupProviderV1::Log19(&mut f),
-                        MainTraceGroupProviderV1::Log19(&mut g),
+                        MainTraceGroupProviderV1::TestLog5(a),
+                        MainTraceGroupProviderV1::TestLog8(b),
+                        MainTraceGroupProviderV1::Log15(c),
+                        MainTraceGroupProviderV1::TestLog16(d),
+                        MainTraceGroupProviderV1::Log18(e),
+                        MainTraceGroupProviderV1::Log19(f),
+                        MainTraceGroupProviderV1::Log19(g),
                     ],
                 ),
                 Err(ZkX509StarkErrorV1::ProfileMismatch)
@@ -877,37 +932,27 @@
         {
             let mut changed = layout.clone();
             changed.common_lde_log2 -= 1;
-            let mut a = MockMainTraceGroupSourceV1::default();
-            let mut b = MockMainTraceGroupSourceV1::default();
-            let mut c = MockMainTraceGroupSourceV1::default();
-            let mut d = MockMainTraceGroupSourceV1::default();
-            let mut e = MockMainTraceGroupSourceV1::default();
-            let mut f = MockMainTraceGroupSourceV1::default();
+            let [a, b, c, d, e, f] = &mut mock_sources6();
             assert!(matches!(
                 MainTraceProviderSetV1::new_v1(
                     &changed,
-                    mock_main_group_providers_v1([&mut a, &mut b, &mut c, &mut d, &mut e, &mut f,]),
+                    mock_main_group_providers_v1([a, b, c, d, e, f]),
                 ),
                 Err(ZkX509StarkErrorV1::ProfileMismatch)
             ));
         }
         {
-            let mut a = MockMainTraceGroupSourceV1::default();
-            let mut b = MockMainTraceGroupSourceV1::default();
-            let mut c = MockMainTraceGroupSourceV1::default();
-            let mut d = MockMainTraceGroupSourceV1::default();
-            let mut e = MockMainTraceGroupSourceV1::default();
-            let mut f = MockMainTraceGroupSourceV1::default();
+            let [a, b, c, d, e, f] = &mut mock_sources6();
             assert!(matches!(
                 MainOpenedProviderSetV1::new_v1(
                     &layout,
                     vec![
-                        MainOpenedGroupProviderV1::TestLog5(&mut a),
-                        MainOpenedGroupProviderV1::TestLog8(&mut b),
-                        MainOpenedGroupProviderV1::TestLog16(&mut c),
-                        MainOpenedGroupProviderV1::TestLog15(&mut d),
-                        MainOpenedGroupProviderV1::TestLog18(&mut e),
-                        MainOpenedGroupProviderV1::TestLog19(&mut f),
+                        MainOpenedGroupProviderV1::TestLog5(a),
+                        MainOpenedGroupProviderV1::TestLog8(b),
+                        MainOpenedGroupProviderV1::TestLog16(c),
+                        MainOpenedGroupProviderV1::TestLog15(d),
+                        MainOpenedGroupProviderV1::TestLog18(e),
+                        MainOpenedGroupProviderV1::TestLog19(f),
                     ],
                 ),
                 Err(ZkX509StarkErrorV1::ProfileMismatch)
@@ -1028,10 +1073,7 @@
 
     #[test]
     fn main_projection_source_matches_every_direct_native_column() {
-        let layout = AggregateProofLayoutV1::for_full_profile_v1().expect("canonical MAIN layout");
-        let registration = layout
-            .registered_segment(SegmentAdapterIdV1::Projection, 0)
-            .expect("projection registration");
+        let (layout, registration) = main_projection_registration_v1();
         let (statement, witness) =
             crate::privacy_engines::zk_x509::projection_air::tests::fixture();
         let trace =
@@ -1101,11 +1143,7 @@
                 .is_err()
         );
 
-        let mut log5 = MockMainTraceGroupSourceV1::default();
-        let mut log8 = MockMainTraceGroupSourceV1::default();
-        let mut log16 = MockMainTraceGroupSourceV1::default();
-        let mut log18 = MockMainTraceGroupSourceV1::default();
-        let mut log19 = MockMainTraceGroupSourceV1::default();
+        let [mut log5, mut log8, mut log16, mut log18, mut log19] = mock_sources5();
         let mut providers = MainTraceProviderSetV1::new_v1(
             &layout,
             vec![
@@ -1176,10 +1214,7 @@
 
     #[test]
     fn main_projection_fixed_rows_and_residues_match_direct_common_domain_adapter() {
-        let layout = AggregateProofLayoutV1::for_full_profile_v1().expect("canonical MAIN layout");
-        let registration = layout
-            .registered_segment(SegmentAdapterIdV1::Projection, 0)
-            .expect("projection registration");
+        let (layout, registration) = main_projection_registration_v1();
         let (statement, _) = crate::privacy_engines::zk_x509::projection_air::tests::fixture();
         let post_base = projection_provider_post_base_v1(&statement);
         let challenges = post_base.projection();
@@ -1431,10 +1466,7 @@
 
     #[test]
     fn main_projection_verifier_cache_reuses_caps_and_rejects_the_117th_opening() {
-        let layout = AggregateProofLayoutV1::for_full_profile_v1().expect("canonical MAIN layout");
-        let registration = layout
-            .registered_segment(SegmentAdapterIdV1::Projection, 0)
-            .expect("projection registration");
+        let (layout, registration) = main_projection_registration_v1();
         let (statement, _) = crate::privacy_engines::zk_x509::projection_air::tests::fixture();
         let post_base = projection_provider_post_base_v1(&statement);
         let mut source =
@@ -1497,20 +1529,13 @@
 
     #[test]
     fn main_projection_concrete_verifier_routes_through_the_closed_provider_set() {
-        let layout = AggregateProofLayoutV1::for_full_profile_v1().expect("canonical MAIN layout");
-        let registration = layout
-            .registered_segment(SegmentAdapterIdV1::Projection, 0)
-            .expect("projection registration");
+        let (layout, registration) = main_projection_registration_v1();
         let (statement, _) = crate::privacy_engines::zk_x509::projection_air::tests::fixture();
         let post_base = projection_provider_post_base_v1(&statement);
         let mut projection =
             MainProjectionVerifierConstraintSourceV1::for_main_v1(&layout, &statement, post_base)
                 .expect("concrete projection verifier");
-        let mut log5 = MockMainTraceGroupSourceV1::default();
-        let mut log8 = MockMainTraceGroupSourceV1::default();
-        let mut log16 = MockMainTraceGroupSourceV1::default();
-        let mut log18 = MockMainTraceGroupSourceV1::default();
-        let mut log19 = MockMainTraceGroupSourceV1::default();
+        let [mut log5, mut log8, mut log16, mut log18, mut log19] = mock_sources5();
         let next_stride = layout.trace_groups[registration.trace_group]
             .next_stride(layout.common_lde_log2)
             .expect("projection next stride");
@@ -1586,10 +1611,7 @@
 
     #[test]
     fn main_projection_prover_streams_fixed_polynomials_without_verifier_cache() {
-        let layout = AggregateProofLayoutV1::for_full_profile_v1().expect("canonical MAIN layout");
-        let registration = layout
-            .registered_segment(SegmentAdapterIdV1::Projection, 0)
-            .expect("projection registration");
+        let (layout, registration) = main_projection_registration_v1();
         let (statement, _) = crate::privacy_engines::zk_x509::projection_air::tests::fixture();
         let post_base = projection_provider_post_base_v1(&statement);
         let source =
@@ -2012,13 +2034,7 @@
         }
 
         let mut session = main_base_commitment_session_fixture_v1();
-        let streamed = aggregate::StreamingRowCommitmentResultV1 {
-            commitment: aggregate::StreamingMerkleCommitmentV1 {
-                root: root(0),
-                frontier: Vec::new(),
-            },
-            opened_rows: std::collections::BTreeMap::new(),
-        };
+        let streamed = streamed_root_v1(root(0));
         session
             .accept_streaming_base_commitment_v1(0, &streamed)
             .expect("derive log5 root from streamed commitment");
@@ -2072,10 +2088,7 @@
         }
 
         let mut zero = main_base_commitment_session_fixture_v1();
-        assert!(matches!(
-            zero.accept_base_root_v1(0, 5, [0_u8; 32]),
-            Err(ZkX509StarkErrorV1::TranscriptMismatch)
-        ));
+        assert_stark_transcript_mismatch_v1(zero.accept_base_root_v1(0, 5, [0_u8; 32]));
         assert_eq!(zero.next_group, 0);
         assert_eq!(
             zero.roots,
@@ -2085,13 +2098,7 @@
             zero.recorded,
             [false; ZK_X509_CREDENTIAL_MAIN_BASE_ROOT_COUNT_V1]
         );
-        let zero_streamed = aggregate::StreamingRowCommitmentResultV1 {
-            commitment: aggregate::StreamingMerkleCommitmentV1 {
-                root: [0_u8; 32],
-                frontier: Vec::new(),
-            },
-            opened_rows: std::collections::BTreeMap::new(),
-        };
+        let zero_streamed = streamed_root_v1([0_u8; 32]);
         assert!(matches!(
             zero.accept_streaming_base_commitment_v1(0, &zero_streamed),
             Err(ZkX509StarkErrorV1::TranscriptMismatch)
@@ -2099,27 +2106,15 @@
         assert_eq!(zero.next_group, 0);
 
         let mut session = main_base_commitment_session_fixture_v1();
-        assert!(matches!(
-            session.accept_base_root_v1(1, 8, root(1)),
-            Err(ZkX509StarkErrorV1::TranscriptMismatch)
-        ));
+        assert_stark_transcript_mismatch_v1(session.accept_base_root_v1(1, 8, root(1)));
         assert_eq!(session.next_group, 0);
-        assert!(matches!(
-            session.accept_base_root_v1(0, 8, root(0)),
-            Err(ZkX509StarkErrorV1::TranscriptMismatch)
-        ));
+        assert_stark_transcript_mismatch_v1(session.accept_base_root_v1(0, 8, root(0)));
         assert_eq!(session.next_group, 0);
         session
             .accept_base_root_v1(0, 5, root(0))
             .expect("canonical log5 root");
-        assert!(matches!(
-            session.accept_base_root_v1(0, 5, root(0)),
-            Err(ZkX509StarkErrorV1::TranscriptMismatch)
-        ));
-        assert!(matches!(
-            session.accept_base_root_v1(2, 15, root(2)),
-            Err(ZkX509StarkErrorV1::TranscriptMismatch)
-        ));
+        assert_stark_transcript_mismatch_v1(session.accept_base_root_v1(0, 5, root(0)));
+        assert_stark_transcript_mismatch_v1(session.accept_base_root_v1(2, 15, root(2)));
         assert_eq!(session.next_group, 1);
         for (group, native_log) in MAIN_BASE_COMMITMENT_NATIVE_LOGS_V1
             .into_iter()
@@ -2130,9 +2125,10 @@
                 .accept_base_root_v1(group, native_log, root(group))
                 .expect("remaining canonical roots");
         }
-        assert!(matches!(
-            session.accept_base_root_v1(FULL_PROFILE_TRACE_GROUPS_V1, 20, [0xFF; 32],),
-            Err(ZkX509StarkErrorV1::TranscriptMismatch)
+        assert_stark_transcript_mismatch_v1(session.accept_base_root_v1(
+            FULL_PROFILE_TRACE_GROUPS_V1,
+            20,
+            [0xFF; 32],
         ));
         session
             .complete_v1()
@@ -2167,40 +2163,26 @@
             SegmentLayoutV1::for_full_io().expect("full I/O")
         ])
         .expect("isolated I/O layout");
-        assert!(matches!(
-            ZkX509MainBaseCommitmentSessionV1::new_after_profile_validation_v1(
-                &isolated,
-                [0xB1; 32],
-                TEST_COMPILED_PROFILE_DIGEST_V1,
-            ),
-            Err(ZkX509StarkErrorV1::ProfileMismatch)
-        ));
+        assert_main_session_profile_mismatch_v1(
+            &isolated,
+            [0xB1; 32],
+            TEST_COMPILED_PROFILE_DIGEST_V1,
+        );
 
         let layout = AggregateProofLayoutV1::for_full_profile_v1().expect("canonical MAIN layout");
         let mut wrong_layout = layout.clone();
         wrong_layout.trace_groups.swap(0, 1);
-        assert!(matches!(
-            ZkX509MainBaseCommitmentSessionV1::new_after_profile_validation_v1(
-                &wrong_layout,
-                [0xB1; 32],
-                TEST_COMPILED_PROFILE_DIGEST_V1,
-            ),
-            Err(ZkX509StarkErrorV1::ProfileMismatch)
-        ));
-        assert!(matches!(
-            ZkX509MainBaseCommitmentSessionV1::new_after_profile_validation_v1(
-                &layout,
-                [0_u8; 32],
-                TEST_COMPILED_PROFILE_DIGEST_V1,
-            ),
-            Err(ZkX509StarkErrorV1::ProfileMismatch)
-        ));
-        assert!(matches!(
-            ZkX509MainBaseCommitmentSessionV1::new_after_profile_validation_v1(
-                &layout, [0xB1; 32], [0_u8; 32],
-            ),
-            Err(ZkX509StarkErrorV1::ProfileMismatch)
-        ));
+        assert_main_session_profile_mismatch_v1(
+            &wrong_layout,
+            [0xB1; 32],
+            TEST_COMPILED_PROFILE_DIGEST_V1,
+        );
+        assert_main_session_profile_mismatch_v1(
+            &layout,
+            [0_u8; 32],
+            TEST_COMPILED_PROFILE_DIGEST_V1,
+        );
+        assert_main_session_profile_mismatch_v1(&layout, [0xB1; 32], [0_u8; 32]);
 
         let canonical_groups = (0..FULL_PROFILE_TRACE_GROUPS_V1)
             .map(|index| group([u8::try_from(index + 1).expect("six groups"); 32]))
@@ -2212,20 +2194,14 @@
             let mut groups = canonical_groups.clone();
             groups.resize(wrong_count, group([0xFF; 32]));
             let mut session = main_base_commitment_session_fixture_v1();
-            assert!(matches!(
-                session.accept_decoded_base_groups_v1(&groups),
-                Err(ZkX509StarkErrorV1::TranscriptMismatch)
-            ));
+            assert_stark_transcript_mismatch_v1(session.accept_decoded_base_groups_v1(&groups));
             assert_eq!(session.next_group, 0);
         }
         for zero_at in 0..FULL_PROFILE_TRACE_GROUPS_V1 {
             let mut groups = canonical_groups.clone();
             groups[zero_at].base_root = [0_u8; 32];
             let mut session = main_base_commitment_session_fixture_v1();
-            assert!(matches!(
-                session.accept_decoded_base_groups_v1(&groups),
-                Err(ZkX509StarkErrorV1::TranscriptMismatch)
-            ));
+            assert_stark_transcript_mismatch_v1(session.accept_decoded_base_groups_v1(&groups));
             assert_eq!(session.next_group, 0);
             assert_eq!(
                 session.roots, [[0_u8; 32]; ZK_X509_CREDENTIAL_MAIN_BASE_ROOT_COUNT_V1],
@@ -2244,23 +2220,16 @@
         partial
             .accept_base_root_v1(0, 5, [0x11; 32])
             .expect("first root");
-        assert!(matches!(
+        assert_stark_transcript_mismatch_v1(
             partial.accept_decoded_base_groups_v1(&canonical_groups),
-            Err(ZkX509StarkErrorV1::TranscriptMismatch)
-        ));
+        );
 
         let mut corrupted = main_base_commitment_session_fixture_v1();
         corrupted.recorded[0] = true;
-        assert!(matches!(
-            corrupted.accept_base_root_v1(0, 5, [0x11; 32]),
-            Err(ZkX509StarkErrorV1::ProfileMismatch)
-        ));
+        assert_stark_profile_mismatch_v1(corrupted.accept_base_root_v1(0, 5, [0x11; 32]));
         let mut corrupted = main_base_commitment_session_fixture_v1();
         corrupted.roots[0] = [0x11; 32];
-        assert!(matches!(
-            corrupted.accept_base_root_v1(0, 5, [0x22; 32]),
-            Err(ZkX509StarkErrorV1::ProfileMismatch)
-        ));
+        assert_stark_profile_mismatch_v1(corrupted.accept_base_root_v1(0, 5, [0x22; 32]));
         let mut corrupted = main_base_commitment_session_fixture_v1();
         corrupted.next_group = 1;
         assert!(matches!(
@@ -2276,58 +2245,37 @@
         ));
         let mut corrupted = main_base_commitment_session_fixture_v1();
         corrupted.consensus_context_digest = [0_u8; 32];
-        assert!(matches!(
-            corrupted.accept_base_root_v1(0, 5, [0x11; 32]),
-            Err(ZkX509StarkErrorV1::ProfileMismatch)
-        ));
+        assert_stark_profile_mismatch_v1(corrupted.accept_base_root_v1(0, 5, [0x11; 32]));
         let mut corrupted = main_base_commitment_session_fixture_v1();
         corrupted.main_profile_digest = [0_u8; 32];
-        assert!(matches!(
-            corrupted.accept_base_root_v1(0, 5, [0x11; 32]),
-            Err(ZkX509StarkErrorV1::ProfileMismatch)
-        ));
+        assert_stark_profile_mismatch_v1(corrupted.accept_base_root_v1(0, 5, [0x11; 32]));
         let mut corrupted = main_base_commitment_session_fixture_v1();
         corrupted.layout.trace_groups.swap(0, 1);
-        assert!(matches!(
-            corrupted.accept_base_root_v1(0, 5, [0x11; 32]),
-            Err(ZkX509StarkErrorV1::ProfileMismatch)
-        ));
+        assert_stark_profile_mismatch_v1(corrupted.accept_base_root_v1(0, 5, [0x11; 32]));
     }
 
     #[test]
     fn main_trace_phase_root_recorder_rejects_every_reorder_duplicate_omission_zero_and_excess() {
         fn commitment(seed: u8) -> aggregate::StreamingRowCommitmentResultV1 {
-            aggregate::StreamingRowCommitmentResultV1 {
-                commitment: aggregate::StreamingMerkleCommitmentV1 {
-                    root: [seed; 32],
-                    frontier: Vec::new(),
-                },
-                opened_rows: BTreeMap::new(),
-            }
+            streamed_root_v1([seed; 32])
         }
 
         let mut groups = Vec::new();
-        assert!(matches!(
-            record_main_group_commitment_v1(
-                1,
-                MainTraceColumnKindV1::Base,
-                &commitment(2),
-                &mut groups,
-            ),
-            Err(ZkX509StarkErrorV1::TranscriptMismatch)
+        assert_stark_transcript_mismatch_v1(record_main_group_commitment_v1(
+            1,
+            MainTraceColumnKindV1::Base,
+            &commitment(2),
+            &mut groups,
         ));
         assert!(
             groups.is_empty(),
             "a rejected base reorder is transactional"
         );
-        assert!(matches!(
-            record_main_group_commitment_v1(
-                0,
-                MainTraceColumnKindV1::Base,
-                &commitment(0),
-                &mut groups,
-            ),
-            Err(ZkX509StarkErrorV1::TranscriptMismatch)
+        assert_stark_transcript_mismatch_v1(record_main_group_commitment_v1(
+            0,
+            MainTraceColumnKindV1::Base,
+            &commitment(0),
+            &mut groups,
         ));
         assert!(
             groups.is_empty(),
@@ -2341,23 +2289,17 @@
             &mut groups,
         )
         .expect("first canonical base root");
-        assert!(matches!(
-            record_main_group_commitment_v1(
-                0,
-                MainTraceColumnKindV1::Base,
-                &commitment(7),
-                &mut groups,
-            ),
-            Err(ZkX509StarkErrorV1::TranscriptMismatch)
+        assert_stark_transcript_mismatch_v1(record_main_group_commitment_v1(
+            0,
+            MainTraceColumnKindV1::Base,
+            &commitment(7),
+            &mut groups,
         ));
-        assert!(matches!(
-            record_main_group_commitment_v1(
-                0,
-                MainTraceColumnKindV1::Aux,
-                &commitment(0x41),
-                &mut groups,
-            ),
-            Err(ZkX509StarkErrorV1::TranscriptMismatch)
+        assert_stark_transcript_mismatch_v1(record_main_group_commitment_v1(
+            0,
+            MainTraceColumnKindV1::Aux,
+            &commitment(0x41),
+            &mut groups,
         ));
         assert_eq!(groups.len(), 1, "aux cannot start before all six bases");
         assert_eq!(groups[0].aux_root, [0_u8; 32]);
@@ -2372,27 +2314,21 @@
             .expect("remaining canonical base roots");
         }
         let base_snapshot = groups.clone();
-        assert!(matches!(
-            record_main_group_commitment_v1(
-                1,
-                MainTraceColumnKindV1::Aux,
-                &commitment(0x42),
-                &mut groups,
-            ),
-            Err(ZkX509StarkErrorV1::TranscriptMismatch)
+        assert_stark_transcript_mismatch_v1(record_main_group_commitment_v1(
+            1,
+            MainTraceColumnKindV1::Aux,
+            &commitment(0x42),
+            &mut groups,
         ));
         assert_eq!(
             groups, base_snapshot,
             "a rejected aux reorder is transactional"
         );
-        assert!(matches!(
-            record_main_group_commitment_v1(
-                0,
-                MainTraceColumnKindV1::Aux,
-                &commitment(0),
-                &mut groups,
-            ),
-            Err(ZkX509StarkErrorV1::TranscriptMismatch)
+        assert_stark_transcript_mismatch_v1(record_main_group_commitment_v1(
+            0,
+            MainTraceColumnKindV1::Aux,
+            &commitment(0),
+            &mut groups,
         ));
         assert_eq!(groups, base_snapshot, "a zero aux root is transactional");
 
@@ -2417,14 +2353,11 @@
         }
         let complete = groups.clone();
         for hostile_group in [0, FULL_PROFILE_TRACE_GROUPS_V1] {
-            assert!(matches!(
-                record_main_group_commitment_v1(
-                    hostile_group,
-                    MainTraceColumnKindV1::Aux,
-                    &commitment(0xF1),
-                    &mut groups,
-                ),
-                Err(ZkX509StarkErrorV1::TranscriptMismatch)
+            assert_stark_transcript_mismatch_v1(record_main_group_commitment_v1(
+                hostile_group,
+                MainTraceColumnKindV1::Aux,
+                &commitment(0xF1),
+                &mut groups,
             ));
             assert_eq!(groups, complete);
         }
@@ -2602,42 +2535,34 @@
         let canonical = first_then_second.clone();
         let mut wrong_lanes = second.clone();
         wrong_lanes.pop();
-        assert!(matches!(
-            add_main_composition_coefficient_chunks_v1(
-                &mut first_then_second,
-                &wrong_lanes,
-                coefficient_cap,
-            ),
-            Err(ZkX509StarkErrorV1::ProfileMismatch)
+        assert_stark_profile_mismatch_v1(add_main_composition_coefficient_chunks_v1(
+            &mut first_then_second,
+            &wrong_lanes,
+            coefficient_cap,
         ));
         assert_eq!(first_then_second, canonical);
 
         let mut wrong_chunks = second.clone();
         wrong_chunks[0].pop();
-        assert!(matches!(
-            add_main_composition_coefficient_chunks_v1(
-                &mut first_then_second,
-                &wrong_chunks,
-                coefficient_cap,
-            ),
-            Err(ZkX509StarkErrorV1::ProfileMismatch)
+        assert_stark_profile_mismatch_v1(add_main_composition_coefficient_chunks_v1(
+            &mut first_then_second,
+            &wrong_chunks,
+            coefficient_cap,
         ));
         assert_eq!(first_then_second, canonical);
 
         let mut oversized = second.clone();
         oversized[0][0].resize(coefficient_cap + 1, E::ONE);
-        assert!(matches!(
-            add_main_composition_coefficient_chunks_v1(
-                &mut first_then_second,
-                &oversized,
-                coefficient_cap,
-            ),
-            Err(ZkX509StarkErrorV1::ProfileMismatch)
+        assert_stark_profile_mismatch_v1(add_main_composition_coefficient_chunks_v1(
+            &mut first_then_second,
+            &oversized,
+            coefficient_cap,
         ));
         assert_eq!(first_then_second, canonical);
-        assert!(matches!(
-            add_main_composition_coefficient_chunks_v1(&mut first_then_second, &second, 0,),
-            Err(ZkX509StarkErrorV1::ProfileMismatch)
+        assert_stark_profile_mismatch_v1(add_main_composition_coefficient_chunks_v1(
+            &mut first_then_second,
+            &second,
+            0,
         ));
         assert_eq!(first_then_second, canonical);
     }
@@ -2893,42 +2818,41 @@
             );
         }
 
-        let mut mutations = Vec::new();
-        let mut changed = layout.clone();
-        changed.registered_segments.remove(0);
-        mutations.push(changed);
-        let mut changed = layout.clone();
-        changed
-            .registered_segments
-            .push(changed.registered_segments[0]);
-        mutations.push(changed);
-        let mut changed = layout.clone();
-        changed.registered_segments.swap(0, 1);
-        mutations.push(changed);
-        let mut changed = layout.clone();
-        let sha = changed
-            .registered_segments
-            .iter()
-            .position(|registration| {
-                registration.segment.adapter == SegmentAdapterIdV1::Sha256CallBus
-            })
-            .expect("SHA registration");
-        changed.registered_segments[sha].segment.instance = 4;
-        mutations.push(changed);
-        let mut changed = layout.clone();
-        let der = changed
-            .registered_segments
-            .iter()
-            .position(|registration| registration.segment.adapter == SegmentAdapterIdV1::StrictDer)
-            .expect("DER registration");
-        changed.registered_segments[der].segment.active_rows -= 1;
-        mutations.push(changed);
-        let mut changed = layout.clone();
-        changed.trace_groups[5].column_chunks -= 1;
-        mutations.push(changed);
-        let mut changed = layout.clone();
-        changed.common_lde_log2 = 22;
-        mutations.push(changed);
+        let mutations = aggregate_layout_mutations_v1(
+            &layout,
+            &[
+                |changed| {
+                    changed.registered_segments.remove(0);
+                },
+                |changed| {
+                    let duplicate = changed.registered_segments[0];
+                    changed.registered_segments.push(duplicate);
+                },
+                |changed| changed.registered_segments.swap(0, 1),
+                |changed| {
+                    let sha = changed
+                        .registered_segments
+                        .iter()
+                        .position(|registration| {
+                            registration.segment.adapter == SegmentAdapterIdV1::Sha256CallBus
+                        })
+                        .expect("SHA registration");
+                    changed.registered_segments[sha].segment.instance = 4;
+                },
+                |changed| {
+                    let der = changed
+                        .registered_segments
+                        .iter()
+                        .position(|registration| {
+                            registration.segment.adapter == SegmentAdapterIdV1::StrictDer
+                        })
+                        .expect("DER registration");
+                    changed.registered_segments[der].segment.active_rows -= 1;
+                },
+                |changed| changed.trace_groups[5].column_chunks -= 1,
+                |changed| changed.common_lde_log2 = 22,
+            ],
+        );
         for (index, mutation) in mutations.iter().enumerate() {
             assert!(
                 mutation

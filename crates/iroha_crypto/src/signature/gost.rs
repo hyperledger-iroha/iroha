@@ -1864,10 +1864,48 @@ mod tests {
     use super::*;
 
     const LEGACY_HMAC_BLOCK_LEN: usize = 64;
+    const SUPPORTED_GOST_ALGORITHMS: [Algorithm; 5] = [
+        Algorithm::Gost3410_2012_256ParamSetA,
+        Algorithm::Gost3410_2012_256ParamSetB,
+        Algorithm::Gost3410_2012_256ParamSetC,
+        Algorithm::Gost3410_2012_512ParamSetA,
+        Algorithm::Gost3410_2012_512ParamSetB,
+    ];
 
     fn seed_pair() -> (PublicKey, PrivateKey) {
         let seed = b"iroha-gost-test-seed";
         generate_seeded_keypair(Algorithm::Gost3410_2012_256ParamSetA, seed).unwrap()
+    }
+
+    fn params_256_a() -> &'static CurveParams {
+        match params_for_algorithm(Algorithm::Gost3410_2012_256ParamSetA).unwrap() {
+            Params::Bits256(params) => params,
+            _ => unreachable!(),
+        }
+    }
+
+    fn params_512_a() -> &'static CurveParams {
+        match params_for_algorithm(Algorithm::Gost3410_2012_512ParamSetA).unwrap() {
+            Params::Bits512(params) => params,
+            _ => unreachable!(),
+        }
+    }
+
+    fn sign_with_test_nonce(
+        params: &CurveParams,
+        message: &[u8],
+        private: &PrivateKey,
+        extra_entropy: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut generator = StreebogNonceGenerator::new();
+        sign_impl(params, message, private, &mut generator, extra_entropy).unwrap()
+    }
+
+    fn assert_keygen_contains(error: Error, expected: &str) {
+        assert!(matches!(
+            error,
+            Error::KeyGen(message) if message.contains(expected)
+        ));
     }
 
     struct FixedTryRng {
@@ -2013,10 +2051,7 @@ mod tests {
     #[test]
     fn sign_verify_roundtrip() {
         let (public, private) = seed_pair();
-        let params = match params_for_algorithm(Algorithm::Gost3410_2012_256ParamSetA).unwrap() {
-            Params::Bits256(params) => params,
-            _ => unreachable!(),
-        };
+        let params = params_256_a();
         let public_point = point_from_public(params, &public).unwrap();
         assert!(is_on_curve(params, &public_point));
         let message = b"test message for gost";
@@ -2034,14 +2069,9 @@ mod tests {
     fn signature_deterministic_without_extra_entropy() {
         let (_, private) = seed_pair();
         let message = b"deterministic nonce check";
-        let params = match params_for_algorithm(Algorithm::Gost3410_2012_256ParamSetA).unwrap() {
-            Params::Bits256(params) => params,
-            _ => unreachable!(),
-        };
-        let mut gen1 = StreebogNonceGenerator::new();
-        let sig1 = sign_impl(params, message, &private, &mut gen1, None).unwrap();
-        let mut gen2 = StreebogNonceGenerator::new();
-        let sig2 = sign_impl(params, message, &private, &mut gen2, None).unwrap();
+        let params = params_256_a();
+        let sig1 = sign_with_test_nonce(params, message, &private, None);
+        let sig2 = sign_with_test_nonce(params, message, &private, None);
         assert_eq!(sig1, sig2);
     }
 
@@ -2049,46 +2079,19 @@ mod tests {
     fn signature_changes_with_extra_entropy() {
         let (_, private) = seed_pair();
         let message = b"hedged entropy nonce check";
-        let params = match params_for_algorithm(Algorithm::Gost3410_2012_256ParamSetA).unwrap() {
-            Params::Bits256(params) => params,
-            _ => unreachable!(),
-        };
-        let mut gen1 = StreebogNonceGenerator::new();
+        let params = params_256_a();
         let extra1 = vec![0xAA; params.scalar_len];
-        let sig1 = sign_impl(
-            params,
-            message,
-            &private,
-            &mut gen1,
-            Some(extra1.as_slice()),
-        )
-        .unwrap();
+        let sig1 = sign_with_test_nonce(params, message, &private, Some(extra1.as_slice()));
 
-        let mut gen2 = StreebogNonceGenerator::new();
         let extra2 = vec![0xBB; params.scalar_len];
-        let sig2 = sign_impl(
-            params,
-            message,
-            &private,
-            &mut gen2,
-            Some(extra2.as_slice()),
-        )
-        .unwrap();
+        let sig2 = sign_with_test_nonce(params, message, &private, Some(extra2.as_slice()));
 
         assert_ne!(sig1, sig2);
     }
 
     #[test]
     fn gost_sign_constant_time_under_dudect() {
-        let algorithms = [
-            Algorithm::Gost3410_2012_256ParamSetA,
-            Algorithm::Gost3410_2012_256ParamSetB,
-            Algorithm::Gost3410_2012_256ParamSetC,
-            Algorithm::Gost3410_2012_512ParamSetA,
-            Algorithm::Gost3410_2012_512ParamSetB,
-        ];
-
-        for algorithm in algorithms {
+        for algorithm in SUPPORTED_GOST_ALGORITHMS {
             run_dudect_timing_check(algorithm);
         }
     }
@@ -2171,44 +2174,29 @@ mod tests {
     fn seeded_keypair_rejects_all_zero_seed_material() {
         let err = generate_seeded_keypair(Algorithm::Gost3410_2012_256ParamSetB, &[0u8; 32])
             .expect_err("all-zero GOST seed material must fail");
-        assert!(matches!(
-            err,
-            Error::KeyGen(message) if message.contains("all zero")
-        ));
+        assert_keygen_contains(err, "all zero");
     }
 
     #[test]
     fn random_scalar_rejects_all_zero_rng_material() {
-        let params = match params_for_algorithm(Algorithm::Gost3410_2012_256ParamSetA).unwrap() {
-            Params::Bits256(params) => params,
-            _ => unreachable!(),
-        };
+        let params = params_256_a();
         let mut rng = FixedTryRng { byte: 0 };
 
         let err = random_scalar_from_rng(params, &mut rng)
             .expect_err("all-zero GOST scalar material must fail");
 
-        assert!(matches!(
-            err,
-            Error::KeyGen(message) if message.contains("all-zero scalar material")
-        ));
+        assert_keygen_contains(err, "all-zero scalar material");
     }
 
     #[test]
     fn signing_entropy_rejects_all_zero_rng_material() {
-        let params = match params_for_algorithm(Algorithm::Gost3410_2012_256ParamSetA).unwrap() {
-            Params::Bits256(params) => params,
-            _ => unreachable!(),
-        };
+        let params = params_256_a();
         let mut rng = FixedTryRng { byte: 0 };
 
         let err = signing_entropy_from_rng(params, &mut rng)
             .expect_err("all-zero GOST signing entropy must fail");
 
-        assert!(matches!(
-            err,
-            Error::KeyGen(message) if message.contains("all-zero signing entropy")
-        ));
+        assert_keygen_contains(err, "all-zero signing entropy");
     }
 
     #[test]
@@ -2263,10 +2251,7 @@ mod tests {
 
     #[test]
     fn reject_invalid_key_sizes() {
-        let params = match params_for_algorithm(Algorithm::Gost3410_2012_256ParamSetA).unwrap() {
-            Params::Bits256(params) => params,
-            _ => unreachable!(),
-        };
+        let params = params_256_a();
         // Private key must be exactly scalar_len bytes.
         assert!(parse_private_generic(params, &[0x01]).is_err());
         // Public key must be 2 * scalar_len bytes.
@@ -2275,13 +2260,7 @@ mod tests {
 
     #[test]
     fn parse_public_key_rejects_all_zero_payloads() {
-        for algorithm in [
-            Algorithm::Gost3410_2012_256ParamSetA,
-            Algorithm::Gost3410_2012_256ParamSetB,
-            Algorithm::Gost3410_2012_256ParamSetC,
-            Algorithm::Gost3410_2012_512ParamSetA,
-            Algorithm::Gost3410_2012_512ParamSetB,
-        ] {
+        for algorithm in SUPPORTED_GOST_ALGORITHMS {
             let params = params_for_algorithm(algorithm).unwrap().curve();
             let payload = vec![0u8; params.scalar_len * 2];
 
@@ -2298,10 +2277,7 @@ mod tests {
     #[test]
     fn verify_rejects_internal_all_zero_public_key() {
         let (public, private) = seed_pair();
-        let params = match params_for_algorithm(Algorithm::Gost3410_2012_256ParamSetA).unwrap() {
-            Params::Bits256(params) => params,
-            _ => unreachable!(),
-        };
+        let params = params_256_a();
         let message = b"reject zero GOST verifier key";
         let signature = sign(Algorithm::Gost3410_2012_256ParamSetA, message, &private)
             .expect("valid GOST signature");
@@ -2323,19 +2299,13 @@ mod tests {
 
     #[test]
     fn generator_is_on_curve() {
-        let params = match params_for_algorithm(Algorithm::Gost3410_2012_256ParamSetA).unwrap() {
-            Params::Bits256(params) => params,
-            _ => unreachable!(),
-        };
+        let params = params_256_a();
         assert!(is_on_curve(params, &params.generator()));
     }
 
     #[test]
     fn generator_is_on_curve_512() {
-        let params = match params_for_algorithm(Algorithm::Gost3410_2012_512ParamSetA).unwrap() {
-            Params::Bits512(params) => params,
-            _ => unreachable!(),
-        };
+        let params = params_512_a();
         let generator = params.generator();
         let lhs = mod_square(&generator.y, &params.p);
         let x2 = mod_square(&generator.x, &params.p);
@@ -2348,10 +2318,7 @@ mod tests {
 
     #[test]
     fn scalar_mul_matches_repeated_addition() {
-        let params = match params_for_algorithm(Algorithm::Gost3410_2012_256ParamSetA).unwrap() {
-            Params::Bits256(params) => params,
-            _ => unreachable!(),
-        };
+        let params = params_256_a();
         let generator = params.generator();
         let two = scalar_mul(params, &BigUint::from(2u8), &generator).unwrap();
         let expected_two = point_add(params, &generator, &generator).unwrap();
@@ -2367,13 +2334,7 @@ mod tests {
     #[test]
     fn mul_add_matches_compat() {
         let mut rng = crate::rng::rng_from_seed(b"gost-mul-add".to_vec());
-        for algorithm in [
-            Algorithm::Gost3410_2012_256ParamSetA,
-            Algorithm::Gost3410_2012_256ParamSetB,
-            Algorithm::Gost3410_2012_256ParamSetC,
-            Algorithm::Gost3410_2012_512ParamSetA,
-            Algorithm::Gost3410_2012_512ParamSetB,
-        ] {
+        for algorithm in SUPPORTED_GOST_ALGORITHMS {
             let params_variant = params_for_algorithm(algorithm).unwrap();
             let params = params_variant.curve();
 
@@ -2419,10 +2380,7 @@ mod tests {
 
     #[test]
     fn deterministic_nonce_uses_domain_separation() {
-        let params = match params_for_algorithm(Algorithm::Gost3410_2012_256ParamSetA).unwrap() {
-            Params::Bits256(params) => params,
-            _ => unreachable!(),
-        };
+        let params = params_256_a();
         let secret = BigUint::from(42u32);
         let message = b"domain separation check";
 
@@ -2441,10 +2399,7 @@ mod tests {
 
     #[test]
     fn deterministic_nonce_rejects_unsupported_streebog_digest_len_without_panic() {
-        let params = match params_for_algorithm(Algorithm::Gost3410_2012_256ParamSetA).unwrap() {
-            Params::Bits256(params) => params,
-            _ => unreachable!(),
-        };
+        let params = params_256_a();
         let invalid_params = CurveParams {
             name: "invalid-streebog-digest-test",
             p: params.p.clone(),
@@ -2633,10 +2588,7 @@ mod tests {
 
     #[test]
     fn random_scalar_rejects_zero_and_out_of_range_samples() {
-        let params = match params_for_algorithm(Algorithm::Gost3410_2012_256ParamSetA).unwrap() {
-            Params::Bits256(params) => params,
-            _ => unreachable!(),
-        };
+        let params = params_256_a();
 
         let zero = vec![0u8; params.scalar_len];
         let mut q_bytes = params.q.to_bytes_le();
@@ -2660,19 +2612,13 @@ mod tests {
 
     #[test]
     fn random_scalar_rejects_repeated_invalid_deterministic_samples() {
-        let params = match params_for_algorithm(Algorithm::Gost3410_2012_256ParamSetA).unwrap() {
-            Params::Bits256(params) => params,
-            _ => unreachable!(),
-        };
+        let params = params_256_a();
         let mut rng = FixedRng { byte: 0 };
 
         let err = random_scalar(params, &mut rng)
             .expect_err("repeated all-zero deterministic scalar samples must fail");
 
-        assert!(matches!(
-            err,
-            Error::KeyGen(message) if message.contains("did not produce a valid scalar")
-        ));
+        assert_keygen_contains(err, "did not produce a valid scalar");
     }
 
     #[test]
@@ -2688,10 +2634,7 @@ mod tests {
             16,
         )
         .unwrap();
-        let params = match params_for_algorithm(Algorithm::Gost3410_2012_512ParamSetA).unwrap() {
-            Params::Bits512(params) => params,
-            _ => unreachable!(),
-        };
+        let params = params_512_a();
         assert_eq!(params.gy, gy);
         assert_eq!(params.p, p);
         let lhs = (&gy * &gy) % &p;

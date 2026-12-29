@@ -203,9 +203,9 @@ impl crate::seal::Instruction for CompareAndSetPrimaryAccountAlias {}
 mod tests {
     use iroha_crypto::{Algorithm, KeyPair};
     use iroha_primitives::numeric::{Numeric, Quantity};
-    use norito::core::DecodeFromSlice;
 
     use super::*;
+    use crate::isi::test_utils::assert_slice_roundtrip;
     use crate::{
         alias_setup::{
             AccountAliasName, AccountAliasRoleV1, AccountProvisionV1, AliasAccountIntentV1,
@@ -250,17 +250,6 @@ mod tests {
             max_amount: amount(10),
             valid_until_ms: 50_000,
         }
-    }
-
-    fn assert_slice_roundtrip<T>(value: T)
-    where
-        T: Clone + PartialEq + core::fmt::Debug + norito::codec::Encode,
-        for<'a> T: DecodeFromSlice<'a>,
-    {
-        let bytes = value.encode();
-        let (decoded, used) = T::decode_from_slice(&bytes).expect("decode from slice");
-        assert_eq!(used, bytes.len());
-        assert_eq!(decoded, value);
     }
 
     #[test]

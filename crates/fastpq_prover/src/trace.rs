@@ -2179,9 +2179,8 @@ mod tests {
     #[cfg(feature = "fastpq-gpu")]
     use crate::{backend, gpu};
 
-    fn sample_batch() -> TransitionBatch {
-        let transcript = sample_transfer_transcript();
-        let (old_root, new_root) = transcript_roots(&transcript);
+    fn transfer_batch(transcript: &TransferTranscript) -> TransitionBatch {
+        let (old_root, new_root) = transcript_roots(transcript);
         let mut batch = TransitionBatch::new(
             "fastpq-lane-balanced",
             PublicInputs {
@@ -2190,9 +2189,15 @@ mod tests {
                 ..PublicInputs::default()
             },
         );
-        for transition in sample_transitions(&transcript) {
+        for transition in sample_transitions(transcript) {
             batch.push(transition);
         }
+        batch
+    }
+
+    fn sample_batch() -> TransitionBatch {
+        let transcript = sample_transfer_transcript();
+        let mut batch = transfer_batch(&transcript);
         let mint_key = format!(
             "asset/{}/{}",
             transcript.deltas[0].asset_definition, transcript.deltas[0].to_account
@@ -2208,6 +2213,50 @@ mod tests {
             to_bytes(&vec![transcript]).expect("encode transcripts"),
         );
         batch
+    }
+
+    #[cfg(feature = "fastpq-gpu")]
+    fn sample_merkle_pairs() -> [[u64; 2]; 4] {
+        [
+            [0u64, 0u64],
+            [1u64, 2u64],
+            [GOLDILOCKS_MODULUS - 1, 42u64],
+            [0xd1b5_4a32_d192_ed03, 0x9e37_79b9_7f4a_7c15],
+        ]
+    }
+
+    #[cfg(feature = "fastpq-gpu")]
+    fn column_hash_fixture_from_coefficients(
+        trace: &Trace,
+        planner: &Planner,
+        coefficients: &[Vec<u64>],
+        batch_context: &'static str,
+    ) -> (ColumnDigests, PoseidonColumnBatch) {
+        let cpu_hashes = hash_columns_from_coefficients(
+            trace,
+            coefficients,
+            planner,
+            ExecutionMode::Cpu,
+            PoseidonPipelinePolicy::for_mode(ExecutionMode::Cpu),
+        );
+        let domain_names: Vec<String> = trace
+            .columns
+            .iter()
+            .map(|column| format!("{TRACE_COLUMN_DOMAIN_PREFIX}{}", column.name))
+            .collect();
+        let domains: Vec<&str> = domain_names.iter().map(String::as_str).collect();
+        let batch = PoseidonColumnBatch::from_domains_and_columns(&domains, coefficients)
+            .expect(batch_context);
+        (cpu_hashes, batch)
+    }
+
+    #[cfg(feature = "fastpq-gpu")]
+    fn gpu_column_hash_fixture() -> (ColumnDigests, PoseidonColumnBatch) {
+        let trace = build_trace(&sample_batch()).expect("build trace");
+        let params = CANONICAL_PARAMETER_SETS[0];
+        let planner = Planner::new(&params);
+        let data = derive_polynomial_data(&trace, &planner, ExecutionMode::Cpu);
+        column_hash_fixture_from_coefficients(&trace, &planner, &data.coefficients, "gpu batch")
     }
 
     #[test]
@@ -2547,12 +2596,7 @@ mod tests {
             eprintln!("skipping Metal Poseidon Merkle pair parity test; backend unavailable");
             return;
         }
-        let pairs = [
-            [0u64, 0u64],
-            [1u64, 2u64],
-            [GOLDILOCKS_MODULUS - 1, 42u64],
-            [0xd1b5_4a32_d192_ed03, 0x9e37_79b9_7f4a_7c15],
-        ];
+        let pairs = sample_merkle_pairs();
         let batch = PoseidonColumnBatch::from_domain_and_pairs(TRACE_NODE_DOMAIN, &pairs)
             .expect("pair batch");
         let actual = gpu::poseidon_hash_columns(&batch, backend::GpuBackend::Metal)
@@ -2568,12 +2612,7 @@ mod tests {
             eprintln!("skipping GPU Poseidon Merkle pair parity test; backend unavailable");
             return;
         };
-        let pairs = [
-            [0u64, 0u64],
-            [1u64, 2u64],
-            [GOLDILOCKS_MODULUS - 1, 42u64],
-            [0xd1b5_4a32_d192_ed03, 0x9e37_79b9_7f4a_7c15],
-        ];
+        let pairs = sample_merkle_pairs();
         let batch = PoseidonColumnBatch::from_domain_and_pairs(TRACE_NODE_DOMAIN, &pairs)
             .expect("pair batch");
         let actual = gpu::poseidon_hash_columns(&batch, backend)
@@ -2618,25 +2657,7 @@ mod tests {
             eprintln!("skipping poseidon gpu parity test; backend unavailable");
             return;
         }
-        let trace = build_trace(&sample_batch()).expect("build trace");
-        let params = CANONICAL_PARAMETER_SETS[0];
-        let planner = Planner::new(&params);
-        let data = derive_polynomial_data(&trace, &planner, ExecutionMode::Cpu);
-        let cpu_hashes = hash_columns_from_coefficients(
-            &trace,
-            &data.coefficients,
-            &planner,
-            ExecutionMode::Cpu,
-            PoseidonPipelinePolicy::for_mode(ExecutionMode::Cpu),
-        );
-        let domain_names: Vec<String> = trace
-            .columns
-            .iter()
-            .map(|column| format!("{TRACE_COLUMN_DOMAIN_PREFIX}{}", column.name))
-            .collect();
-        let domains: Vec<&str> = domain_names.iter().map(String::as_str).collect();
-        let batch = PoseidonColumnBatch::from_domains_and_columns(&domains, &data.coefficients)
-            .expect("gpu batch");
+        let (cpu_hashes, batch) = gpu_column_hash_fixture();
         let Some(gpu_hashes) = hash_columns_gpu_batch(&batch) else {
             eprintln!("skipping poseidon gpu parity test; dispatch declined");
             return;
@@ -2670,25 +2691,7 @@ mod tests {
             eprintln!("skipping repeated poseidon gpu parity test; backend unavailable");
             return;
         }
-        let trace = build_trace(&sample_batch()).expect("build trace");
-        let params = CANONICAL_PARAMETER_SETS[0];
-        let planner = Planner::new(&params);
-        let data = derive_polynomial_data(&trace, &planner, ExecutionMode::Cpu);
-        let cpu_hashes = hash_columns_from_coefficients(
-            &trace,
-            &data.coefficients,
-            &planner,
-            ExecutionMode::Cpu,
-            PoseidonPipelinePolicy::for_mode(ExecutionMode::Cpu),
-        );
-        let domain_names: Vec<String> = trace
-            .columns
-            .iter()
-            .map(|column| format!("{TRACE_COLUMN_DOMAIN_PREFIX}{}", column.name))
-            .collect();
-        let domains: Vec<&str> = domain_names.iter().map(String::as_str).collect();
-        let batch = PoseidonColumnBatch::from_domains_and_columns(&domains, &data.coefficients)
-            .expect("gpu batch");
+        let (cpu_hashes, batch) = gpu_column_hash_fixture();
         let Some(first) = hash_columns_gpu_batch(&batch) else {
             eprintln!("skipping repeated poseidon gpu parity test; dispatch declined");
             return;
@@ -2743,12 +2746,7 @@ mod tests {
     #[cfg(feature = "fastpq-gpu")]
     #[test]
     fn trace_merkle_pair_parity_sample_rejects_truncated_or_tampered_gpu_output() {
-        let pairs = [
-            [0u64, 0u64],
-            [1u64, 2u64],
-            [GOLDILOCKS_MODULUS - 1, 42u64],
-            [0xd1b5_4a32_d192_ed03, 0x9e37_79b9_7f4a_7c15],
-        ];
+        let pairs = sample_merkle_pairs();
         let expected = hash_trace_merkle_pairs_cpu(&pairs);
         assert!(
             !trace_merkle_pair_gpu_matches_cpu_sample(&pairs, &expected[..expected.len() - 1]),
@@ -2857,21 +2855,8 @@ mod tests {
         let params = CANONICAL_PARAMETER_SETS[0];
         let planner = Planner::new(&params);
         let coefficients = trace_coefficients(&trace, &planner, ExecutionMode::Cpu);
-        let cpu_hashes = hash_columns_from_coefficients(
-            &trace,
-            &coefficients,
-            &planner,
-            ExecutionMode::Cpu,
-            PoseidonPipelinePolicy::for_mode(ExecutionMode::Cpu),
-        );
-        let domain_names: Vec<String> = trace
-            .columns
-            .iter()
-            .map(|column| format!("{TRACE_COLUMN_DOMAIN_PREFIX}{}", column.name))
-            .collect();
-        let domains: Vec<&str> = domain_names.iter().map(String::as_str).collect();
-        let batch =
-            PoseidonColumnBatch::from_domains_and_columns(&domains, &coefficients).expect("batch");
+        let (cpu_hashes, batch) =
+            column_hash_fixture_from_coefficients(&trace, &planner, &coefficients, "batch");
         let Some(fused) = hash_columns_gpu_fused(&batch, ExecutionMode::Gpu) else {
             eprintln!("skipping poseidon fused parity test; fused dispatch declined");
             return;
@@ -2969,18 +2954,7 @@ mod tests {
     #[test]
     fn build_trace_rejects_missing_transfer_transcripts() {
         let transcript = sample_transfer_transcript();
-        let (old_root, new_root) = transcript_roots(&transcript);
-        let mut batch = TransitionBatch::new(
-            "fastpq-lane-balanced",
-            PublicInputs {
-                old_root,
-                new_root,
-                ..PublicInputs::default()
-            },
-        );
-        for transition in sample_transitions(&transcript) {
-            batch.push(transition);
-        }
+        let batch = transfer_batch(&transcript);
         let err = build_trace(&batch).expect_err("missing transcripts must fail");
         assert!(matches!(err, Error::MissingMetadata { .. }));
     }
@@ -3028,18 +3002,7 @@ mod tests {
 
     fn batch_with_transfer_metadata() -> (TransitionBatch, TransferTranscript) {
         let transcript = sample_transfer_transcript();
-        let (old_root, new_root) = transcript_roots(&transcript);
-        let mut batch = TransitionBatch::new(
-            "fastpq-lane-balanced",
-            PublicInputs {
-                old_root,
-                new_root,
-                ..PublicInputs::default()
-            },
-        );
-        for transition in sample_transitions(&transcript) {
-            batch.push(transition);
-        }
+        let mut batch = transfer_batch(&transcript);
         batch.metadata.insert(
             TRANSFER_TRANSCRIPTS_METADATA_KEY.into(),
             to_bytes(&vec![transcript.clone()]).expect("encode transcripts"),

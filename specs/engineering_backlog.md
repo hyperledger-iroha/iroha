@@ -7901,7 +7901,8 @@ redistributable schemas, and official trust/revocation bundles.
   SPDX license, source SHA-256, profile source-file SHA-256, and embedded
   catalog JSON SHA-256 values for release evidence provenance, cap source
   repository URLs and source paths at 2048 characters, require exactly one active Rust
-  `DEFAULT_PROFILES_JSON` raw-string declaration while ignoring
+  `DEFAULT_PROFILES_JSON` raw-string or contained `include_str!` declaration
+  while ignoring
   spoofed declarations in comments or unrelated strings, and fail closed
   on duplicated, malformed, or unknown-key profile/message/direction/version
 	  catalog entries. Manifest schema paths, fixture paths, and fixture

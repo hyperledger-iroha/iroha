@@ -1114,6 +1114,163 @@ fn build_torii(cfg: &iroha_config::parameters::actual::Root) -> iroha_torii::Tor
     )
 }
 
+#[derive(Debug)]
+struct ConnectStatusSnapshot {
+    relay_strategy: String,
+    relay_effective_strategy: String,
+    relay_p2p_attached: bool,
+    p2p_rebroadcasts_total: u64,
+    p2p_rebroadcast_skipped_total: u64,
+}
+
+async fn connect_status_payload(app: &axum::Router) -> norito::json::Value {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(Uri::from_static("/v1/connect/status"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .expect("collect body")
+        .to_bytes();
+    norito::json::from_slice(&body).expect("status should be valid JSON")
+}
+
+async fn connect_status(app: &axum::Router) -> ConnectStatusSnapshot {
+    let payload = connect_status_payload(app).await;
+    let policy = payload.get("policy").expect("connect status policy");
+    ConnectStatusSnapshot {
+        relay_strategy: policy
+            .get("relay_strategy")
+            .and_then(norito::json::Value::as_str)
+            .expect("connect status should include policy.relay_strategy")
+            .to_owned(),
+        relay_effective_strategy: policy
+            .get("relay_effective_strategy")
+            .and_then(norito::json::Value::as_str)
+            .expect("connect status should include policy.relay_effective_strategy")
+            .to_owned(),
+        relay_p2p_attached: policy
+            .get("relay_p2p_attached")
+            .and_then(norito::json::Value::as_bool)
+            .expect("connect status should include policy.relay_p2p_attached"),
+        p2p_rebroadcasts_total: payload
+            .get("p2p_rebroadcasts_total")
+            .and_then(norito::json::Value::as_u64)
+            .expect("connect status should include p2p_rebroadcasts_total"),
+        p2p_rebroadcast_skipped_total: payload
+            .get("p2p_rebroadcast_skipped_total")
+            .and_then(norito::json::Value::as_u64)
+            .expect("connect status should include p2p_rebroadcast_skipped_total"),
+    }
+}
+
+async fn wait_for_connect_p2p_attachment(app: &axum::Router) -> ConnectStatusSnapshot {
+    for _ in 0..50 {
+        let status = connect_status(app).await;
+        if status.relay_p2p_attached {
+            return status;
+        }
+        tokio::time::sleep(core::time::Duration::from_millis(20)).await;
+    }
+    panic!("p2p should attach to connect bus");
+}
+
+#[derive(Clone, Copy)]
+enum AttachedStatusCase {
+    Broadcast,
+    RelayDisabled,
+    UnknownStrategy,
+}
+
+async fn assert_attached_connect_status(case: AttachedStatusCase) {
+    let mut cfg = minimal_actual_config(true);
+    let (expected_strategy, expected_effective) = match case {
+        AttachedStatusCase::Broadcast => {
+            cfg.torii.connect.relay_strategy = "broadcast";
+            ("broadcast", "broadcast")
+        }
+        AttachedStatusCase::RelayDisabled => {
+            cfg.torii.connect.relay_enabled = false;
+            cfg.torii.connect.relay_strategy = "broadcast";
+            ("broadcast", "local_only")
+        }
+        AttachedStatusCase::UnknownStrategy => {
+            cfg.torii.connect.relay_strategy = "bogus_strategy";
+            ("local_only", "local_only")
+        }
+    };
+    let torii = build_torii(&cfg).with_p2p(iroha_core::IrohaNetwork::closed_for_tests());
+    let status = wait_for_connect_p2p_attachment(&torii.api_router_for_tests()).await;
+    assert_eq!(status.relay_strategy, expected_strategy);
+    assert_eq!(status.relay_effective_strategy, expected_effective);
+    assert!(status.relay_p2p_attached);
+    assert_eq!(status.p2p_rebroadcasts_total, 0);
+    assert_eq!(status.p2p_rebroadcast_skipped_total, 0);
+}
+
+#[allow(dead_code)]
+struct ConnectSessionFixture {
+    sid: String,
+    sid_bytes: [u8; 32],
+    token_app: String,
+    token_wallet: String,
+    token_management: String,
+}
+
+async fn create_connect_session(app: &axum::Router, sid_fill: u8) -> ConnectSessionFixture {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+
+    let expected_sid = B64.encode([sid_fill; 32]);
+    let body = norito::json::to_json(&iroha_torii::json_object(vec![
+        ("sid", Some(expected_sid.clone())),
+        ("node", Option::<String>::None),
+    ]))
+    .expect("json serialization");
+    let response = app
+        .clone()
+        .oneshot(request_with_loopback_connect_info(
+            Request::builder()
+                .method("POST")
+                .uri(Uri::from_static("/v1/connect/session"))
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let payload: norito::json::Value = norito::json::from_slice(&body).unwrap();
+    let field = |name: &str| {
+        payload
+            .get(name)
+            .and_then(norito::json::Value::as_str)
+            .unwrap_or_else(|| panic!("{name} present"))
+            .to_owned()
+    };
+    let sid = field("sid");
+    assert_eq!(sid, expected_sid);
+    let mut sid_bytes = [0; 32];
+    sid_bytes.copy_from_slice(&B64.decode(&sid).expect("decode sid"));
+    ConnectSessionFixture {
+        sid,
+        sid_bytes,
+        token_app: field("token_app"),
+        token_wallet: field("token_wallet"),
+        token_management: field("token_management"),
+    }
+}
+
 #[tokio::test]
 async fn connect_endpoints_report_typed_unavailability_when_disabled() {
     let cfg = minimal_actual_config(false);
@@ -1162,49 +1319,14 @@ async fn connect_status_present_when_enabled() {
     let cfg = minimal_actual_config(true);
     let torii = build_torii(&cfg);
     let app = torii.api_router_for_tests();
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(Uri::from_static("/v1/connect/status"))
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    let body = http_body_util::BodyExt::collect(resp.into_body())
-        .await
-        .expect("collect body")
-        .to_bytes();
-    let payload: norito::json::Value =
-        norito::json::from_slice(&body).expect("status should be valid JSON");
-    let p2p_rebroadcasts_total = payload
-        .get("p2p_rebroadcasts_total")
-        .and_then(norito::json::Value::as_u64)
-        .expect("connect status should include p2p_rebroadcasts_total");
-    let p2p_rebroadcast_skipped_total = payload
-        .get("p2p_rebroadcast_skipped_total")
-        .and_then(norito::json::Value::as_u64)
-        .expect("connect status should include p2p_rebroadcast_skipped_total");
-    let relay_effective_strategy = payload
-        .get("policy")
-        .and_then(|policy| policy.get("relay_effective_strategy"))
-        .and_then(norito::json::Value::as_str)
-        .expect("connect status should include policy.relay_effective_strategy");
-    let relay_p2p_attached = payload
-        .get("policy")
-        .and_then(|policy| policy.get("relay_p2p_attached"))
-        .and_then(norito::json::Value::as_bool)
-        .expect("connect status should include policy.relay_p2p_attached");
+    let status = connect_status(&app).await;
     assert_eq!(
-        p2p_rebroadcasts_total, 0,
+        status.p2p_rebroadcasts_total, 0,
         "fresh status snapshot should start with zero rebroadcasts"
     );
-    assert_eq!(p2p_rebroadcast_skipped_total, 0);
-    assert_eq!(relay_effective_strategy, "local_only");
-    assert!(!relay_p2p_attached);
+    assert_eq!(status.p2p_rebroadcast_skipped_total, 0);
+    assert_eq!(status.relay_effective_strategy, "local_only");
+    assert!(!status.relay_p2p_attached);
 }
 
 #[tokio::test]
@@ -1213,52 +1335,12 @@ async fn connect_status_forces_unknown_relay_strategy_to_local_only() {
     cfg.torii.connect.relay_strategy = "bogus_strategy";
     let torii = build_torii(&cfg);
     let app = torii.api_router_for_tests();
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(Uri::from_static("/v1/connect/status"))
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    let body = http_body_util::BodyExt::collect(resp.into_body())
-        .await
-        .expect("collect body")
-        .to_bytes();
-    let payload: norito::json::Value =
-        norito::json::from_slice(&body).expect("status should be valid JSON");
-    let relay_strategy = payload
-        .get("policy")
-        .and_then(|policy| policy.get("relay_strategy"))
-        .and_then(norito::json::Value::as_str)
-        .expect("connect status should include policy.relay_strategy");
-    assert_eq!(relay_strategy, "local_only");
-    let p2p_rebroadcasts_total = payload
-        .get("p2p_rebroadcasts_total")
-        .and_then(norito::json::Value::as_u64)
-        .expect("connect status should include p2p_rebroadcasts_total");
-    let p2p_rebroadcast_skipped_total = payload
-        .get("p2p_rebroadcast_skipped_total")
-        .and_then(norito::json::Value::as_u64)
-        .expect("connect status should include p2p_rebroadcast_skipped_total");
-    let relay_effective_strategy = payload
-        .get("policy")
-        .and_then(|policy| policy.get("relay_effective_strategy"))
-        .and_then(norito::json::Value::as_str)
-        .expect("connect status should include policy.relay_effective_strategy");
-    let relay_p2p_attached = payload
-        .get("policy")
-        .and_then(|policy| policy.get("relay_p2p_attached"))
-        .and_then(norito::json::Value::as_bool)
-        .expect("connect status should include policy.relay_p2p_attached");
-    assert_eq!(p2p_rebroadcasts_total, 0);
-    assert_eq!(p2p_rebroadcast_skipped_total, 0);
-    assert_eq!(relay_effective_strategy, "local_only");
-    assert!(!relay_p2p_attached);
+    let status = connect_status(&app).await;
+    assert_eq!(status.relay_strategy, "local_only");
+    assert_eq!(status.p2p_rebroadcasts_total, 0);
+    assert_eq!(status.p2p_rebroadcast_skipped_total, 0);
+    assert_eq!(status.relay_effective_strategy, "local_only");
+    assert!(!status.relay_p2p_attached);
 }
 
 #[tokio::test]
@@ -1273,320 +1355,46 @@ async fn connect_status_normalizes_relay_strategy_aliases() {
         cfg.torii.connect.relay_strategy = raw_strategy;
         let torii = build_torii(&cfg);
         let app = torii.api_router_for_tests();
-
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .uri(Uri::from_static("/v1/connect/status"))
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-
-        let body = http_body_util::BodyExt::collect(resp.into_body())
-            .await
-            .expect("collect body")
-            .to_bytes();
-        let payload: norito::json::Value =
-            norito::json::from_slice(&body).expect("status should be valid JSON");
-        let relay_strategy = payload
-            .get("policy")
-            .and_then(|policy| policy.get("relay_strategy"))
-            .and_then(norito::json::Value::as_str)
-            .expect("connect status should include policy.relay_strategy");
-        let p2p_rebroadcasts_total = payload
-            .get("p2p_rebroadcasts_total")
-            .and_then(norito::json::Value::as_u64)
-            .expect("connect status should include p2p_rebroadcasts_total");
-        let p2p_rebroadcast_skipped_total = payload
-            .get("p2p_rebroadcast_skipped_total")
-            .and_then(norito::json::Value::as_u64)
-            .expect("connect status should include p2p_rebroadcast_skipped_total");
-        let relay_effective_strategy = payload
-            .get("policy")
-            .and_then(|policy| policy.get("relay_effective_strategy"))
-            .and_then(norito::json::Value::as_str)
-            .expect("connect status should include policy.relay_effective_strategy");
-        let relay_p2p_attached = payload
-            .get("policy")
-            .and_then(|policy| policy.get("relay_p2p_attached"))
-            .and_then(norito::json::Value::as_bool)
-            .expect("connect status should include policy.relay_p2p_attached");
+        let status = connect_status(&app).await;
         assert_eq!(
-            relay_strategy, expected,
+            status.relay_strategy, expected,
             "raw relay strategy {raw_strategy:?} should normalize"
         );
         assert_eq!(
-            p2p_rebroadcasts_total, 0,
+            status.p2p_rebroadcasts_total, 0,
             "status-only probe should not rebroadcast p2p frames"
         );
-        assert_eq!(p2p_rebroadcast_skipped_total, 0);
+        assert_eq!(status.p2p_rebroadcast_skipped_total, 0);
         assert_eq!(
-            relay_effective_strategy, "local_only",
+            status.relay_effective_strategy, "local_only",
             "without a connected P2P network, status should report effective local-only relay"
         );
-        assert!(!relay_p2p_attached);
+        assert!(!status.relay_p2p_attached);
     }
 }
 
 #[tokio::test]
 async fn connect_status_reports_broadcast_effective_when_p2p_attached() {
-    let mut cfg = minimal_actual_config(true);
-    cfg.torii.connect.relay_strategy = "broadcast";
-    let torii = build_torii(&cfg).with_p2p(iroha_core::IrohaNetwork::closed_for_tests());
-    let app = torii.api_router_for_tests();
-
-    let mut payload_opt = None;
-    for _ in 0..50 {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(Uri::from_static("/v1/connect/status"))
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-
-        let body = http_body_util::BodyExt::collect(resp.into_body())
-            .await
-            .expect("collect body")
-            .to_bytes();
-        let payload: norito::json::Value =
-            norito::json::from_slice(&body).expect("status should be valid JSON");
-        let relay_p2p_attached = payload
-            .get("policy")
-            .and_then(|policy| policy.get("relay_p2p_attached"))
-            .and_then(norito::json::Value::as_bool)
-            .expect("connect status should include policy.relay_p2p_attached");
-        if relay_p2p_attached {
-            payload_opt = Some(payload);
-            break;
-        }
-        tokio::time::sleep(core::time::Duration::from_millis(20)).await;
-    }
-    let payload = payload_opt.expect("p2p should attach to connect bus");
-
-    let relay_strategy = payload
-        .get("policy")
-        .and_then(|policy| policy.get("relay_strategy"))
-        .and_then(norito::json::Value::as_str)
-        .expect("connect status should include policy.relay_strategy");
-    let relay_effective_strategy = payload
-        .get("policy")
-        .and_then(|policy| policy.get("relay_effective_strategy"))
-        .and_then(norito::json::Value::as_str)
-        .expect("connect status should include policy.relay_effective_strategy");
-    let relay_p2p_attached = payload
-        .get("policy")
-        .and_then(|policy| policy.get("relay_p2p_attached"))
-        .and_then(norito::json::Value::as_bool)
-        .expect("connect status should include policy.relay_p2p_attached");
-    let p2p_rebroadcasts_total = payload
-        .get("p2p_rebroadcasts_total")
-        .and_then(norito::json::Value::as_u64)
-        .expect("connect status should include p2p_rebroadcasts_total");
-    let p2p_rebroadcast_skipped_total = payload
-        .get("p2p_rebroadcast_skipped_total")
-        .and_then(norito::json::Value::as_u64)
-        .expect("connect status should include p2p_rebroadcast_skipped_total");
-
-    assert_eq!(relay_strategy, "broadcast");
-    assert_eq!(relay_effective_strategy, "broadcast");
-    assert!(relay_p2p_attached);
-    assert_eq!(p2p_rebroadcasts_total, 0);
-    assert_eq!(p2p_rebroadcast_skipped_total, 0);
+    assert_attached_connect_status(AttachedStatusCase::Broadcast).await;
 }
 
 #[tokio::test]
 async fn connect_status_reports_local_only_when_relay_disabled_with_p2p_attached() {
-    let mut cfg = minimal_actual_config(true);
-    cfg.torii.connect.relay_enabled = false;
-    cfg.torii.connect.relay_strategy = "broadcast";
-    let torii = build_torii(&cfg).with_p2p(iroha_core::IrohaNetwork::closed_for_tests());
-    let app = torii.api_router_for_tests();
-
-    let mut payload_opt = None;
-    for _ in 0..50 {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(Uri::from_static("/v1/connect/status"))
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-
-        let body = http_body_util::BodyExt::collect(resp.into_body())
-            .await
-            .expect("collect body")
-            .to_bytes();
-        let payload: norito::json::Value =
-            norito::json::from_slice(&body).expect("status should be valid JSON");
-        let relay_p2p_attached = payload
-            .get("policy")
-            .and_then(|policy| policy.get("relay_p2p_attached"))
-            .and_then(norito::json::Value::as_bool)
-            .expect("connect status should include policy.relay_p2p_attached");
-        if relay_p2p_attached {
-            payload_opt = Some(payload);
-            break;
-        }
-        tokio::time::sleep(core::time::Duration::from_millis(20)).await;
-    }
-    let payload = payload_opt.expect("p2p should attach to connect bus");
-
-    let relay_strategy = payload
-        .get("policy")
-        .and_then(|policy| policy.get("relay_strategy"))
-        .and_then(norito::json::Value::as_str)
-        .expect("connect status should include policy.relay_strategy");
-    let relay_effective_strategy = payload
-        .get("policy")
-        .and_then(|policy| policy.get("relay_effective_strategy"))
-        .and_then(norito::json::Value::as_str)
-        .expect("connect status should include policy.relay_effective_strategy");
-    let relay_p2p_attached = payload
-        .get("policy")
-        .and_then(|policy| policy.get("relay_p2p_attached"))
-        .and_then(norito::json::Value::as_bool)
-        .expect("connect status should include policy.relay_p2p_attached");
-    let p2p_rebroadcasts_total = payload
-        .get("p2p_rebroadcasts_total")
-        .and_then(norito::json::Value::as_u64)
-        .expect("connect status should include p2p_rebroadcasts_total");
-    let p2p_rebroadcast_skipped_total = payload
-        .get("p2p_rebroadcast_skipped_total")
-        .and_then(norito::json::Value::as_u64)
-        .expect("connect status should include p2p_rebroadcast_skipped_total");
-
-    assert_eq!(relay_strategy, "broadcast");
-    assert_eq!(relay_effective_strategy, "local_only");
-    assert!(relay_p2p_attached);
-    assert_eq!(p2p_rebroadcasts_total, 0);
-    assert_eq!(p2p_rebroadcast_skipped_total, 0);
+    assert_attached_connect_status(AttachedStatusCase::RelayDisabled).await;
 }
 
 #[tokio::test]
 async fn connect_status_reports_unknown_strategy_as_local_only_with_p2p_attached() {
-    let mut cfg = minimal_actual_config(true);
-    cfg.torii.connect.relay_strategy = "bogus_strategy";
-    let torii = build_torii(&cfg).with_p2p(iroha_core::IrohaNetwork::closed_for_tests());
-    let app = torii.api_router_for_tests();
-
-    let mut payload_opt = None;
-    for _ in 0..50 {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(Uri::from_static("/v1/connect/status"))
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-
-        let body = http_body_util::BodyExt::collect(resp.into_body())
-            .await
-            .expect("collect body")
-            .to_bytes();
-        let payload: norito::json::Value =
-            norito::json::from_slice(&body).expect("status should be valid JSON");
-        let relay_p2p_attached = payload
-            .get("policy")
-            .and_then(|policy| policy.get("relay_p2p_attached"))
-            .and_then(norito::json::Value::as_bool)
-            .expect("connect status should include policy.relay_p2p_attached");
-        if relay_p2p_attached {
-            payload_opt = Some(payload);
-            break;
-        }
-        tokio::time::sleep(core::time::Duration::from_millis(20)).await;
-    }
-    let payload = payload_opt.expect("p2p should attach to connect bus");
-
-    let relay_strategy = payload
-        .get("policy")
-        .and_then(|policy| policy.get("relay_strategy"))
-        .and_then(norito::json::Value::as_str)
-        .expect("connect status should include policy.relay_strategy");
-    let relay_effective_strategy = payload
-        .get("policy")
-        .and_then(|policy| policy.get("relay_effective_strategy"))
-        .and_then(norito::json::Value::as_str)
-        .expect("connect status should include policy.relay_effective_strategy");
-    let relay_p2p_attached = payload
-        .get("policy")
-        .and_then(|policy| policy.get("relay_p2p_attached"))
-        .and_then(norito::json::Value::as_bool)
-        .expect("connect status should include policy.relay_p2p_attached");
-    let p2p_rebroadcasts_total = payload
-        .get("p2p_rebroadcasts_total")
-        .and_then(norito::json::Value::as_u64)
-        .expect("connect status should include p2p_rebroadcasts_total");
-    let p2p_rebroadcast_skipped_total = payload
-        .get("p2p_rebroadcast_skipped_total")
-        .and_then(norito::json::Value::as_u64)
-        .expect("connect status should include p2p_rebroadcast_skipped_total");
-
-    assert_eq!(relay_strategy, "local_only");
-    assert_eq!(relay_effective_strategy, "local_only");
-    assert!(relay_p2p_attached);
-    assert_eq!(p2p_rebroadcasts_total, 0);
-    assert_eq!(p2p_rebroadcast_skipped_total, 0);
+    assert_attached_connect_status(AttachedStatusCase::UnknownStrategy).await;
 }
 
 #[tokio::test]
 async fn connect_session_delete_endpoint_removes_tokens() {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-
     let cfg = minimal_actual_config(true);
     let torii = build_torii(&cfg);
     let app = torii.api_router_for_tests();
-
-    let sid_fixed = B64.encode([0x24u8; 32]);
-    let req_body = norito::json::to_json(&iroha_torii::json_object(vec![
-        ("sid", Some(sid_fixed.clone())),
-        ("node", Option::<String>::None),
-    ]))
-    .expect("json serialization");
-    let create_resp = app
-        .clone()
-        .oneshot(request_with_loopback_connect_info(
-            Request::builder()
-                .method("POST")
-                .uri(Uri::from_static("/v1/connect/session"))
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(axum::body::Body::from(req_body.clone()))
-                .unwrap(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(create_resp.status(), StatusCode::OK);
-    let bytes = http_body_util::BodyExt::collect(create_resp.into_body())
-        .await
-        .unwrap()
-        .to_bytes();
-    let payload: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    let sid = payload
-        .get("sid")
-        .and_then(|x| x.as_str())
-        .expect("sid present")
-        .to_owned();
-    let token_management = payload
-        .get("token_management")
-        .and_then(|x| x.as_str())
-        .expect("token_management present")
-        .to_owned();
+    let session = create_connect_session(&app, 0x24).await;
+    let (sid, token_management) = (session.sid, session.token_management);
 
     let delete_uri = format!("/v1/connect/session/{sid}");
     let missing_token_resp = app
@@ -1638,44 +1446,11 @@ async fn connect_session_delete_endpoint_removes_tokens() {
 
 #[tokio::test]
 async fn connect_session_status_requires_management_token() {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-
     let cfg = minimal_actual_config(true);
     let torii = build_torii(&cfg);
     let app = torii.api_router_for_tests();
-
-    let sid_fixed = B64.encode([0x34u8; 32]);
-    let req_body = norito::json::to_json(&iroha_torii::json_object(vec![
-        ("sid", Some(sid_fixed.clone())),
-        ("node", Option::<String>::None),
-    ]))
-    .expect("json serialization");
-    let create_resp = app
-        .clone()
-        .oneshot(request_with_loopback_connect_info(
-            Request::builder()
-                .method("POST")
-                .uri(Uri::from_static("/v1/connect/session"))
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(axum::body::Body::from(req_body))
-                .unwrap(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(create_resp.status(), StatusCode::OK);
-    let bytes = http_body_util::BodyExt::collect(create_resp.into_body())
-        .await
-        .unwrap()
-        .to_bytes();
-    let payload: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    let sid = payload
-        .get("sid")
-        .and_then(|x| x.as_str())
-        .expect("sid present");
-    let token_management = payload
-        .get("token_management")
-        .and_then(|x| x.as_str())
-        .expect("token_management present");
+    let session = create_connect_session(&app, 0x34).await;
+    let (sid, token_management) = (&session.sid, &session.token_management);
 
     let status_uri = format!("/v1/connect/status?sid={sid}");
     let missing_token_resp = app
@@ -1720,7 +1495,6 @@ async fn connect_session_status_requires_management_token() {
 #[cfg(feature = "ws_integration_tests")]
 #[tokio::test]
 async fn connect_session_delete_rejects_ws_attach() {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -1742,43 +1516,9 @@ async fn connect_session_delete_rejects_ws_attach() {
     // Use a second router handle for in-process REST calls.
     let app2 = torii.api_router_for_tests();
 
-    let sid_fixed = B64.encode([0x44u8; 32]);
-    let req_body = norito::json::to_json(&iroha_torii::json_object(vec![
-        ("sid", Some(sid_fixed.clone())),
-        ("node", Option::<String>::None),
-    ]))
-    .expect("json serialization");
-    let create_resp = app2
-        .clone()
-        .oneshot(request_with_loopback_connect_info(
-            Request::builder()
-                .method("POST")
-                .uri(Uri::from_static("/v1/connect/session"))
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(axum::body::Body::from(req_body))
-                .unwrap(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(create_resp.status(), StatusCode::OK);
-    let bytes = http_body_util::BodyExt::collect(create_resp.into_body())
-        .await
-        .unwrap()
-        .to_bytes();
-    let payload: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    let sid = payload
-        .get("sid")
-        .and_then(|x| x.as_str())
-        .expect("sid present");
-    assert_eq!(sid, sid_fixed);
-    let token_app = payload
-        .get("token_app")
-        .and_then(|x| x.as_str())
-        .expect("token_app");
-    let token_management = payload
-        .get("token_management")
-        .and_then(|x| x.as_str())
-        .expect("token_management");
+    let session = create_connect_session(&app2, 0x44).await;
+    let (sid, token_app, token_management) =
+        (&session.sid, &session.token_app, &session.token_management);
 
     // Delete the session through REST and ensure it reports success.
     let delete_uri = format!("/v1/connect/session/{sid}");
@@ -1820,7 +1560,6 @@ async fn connect_session_delete_rejects_ws_attach() {
 #[cfg(feature = "ws_integration_tests")]
 #[tokio::test]
 async fn connect_ws_handshake_succeeds_when_enabled() {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     // Build enabled config and Torii router
@@ -1842,36 +1581,8 @@ async fn connect_ws_handshake_succeeds_when_enabled() {
     // Create a session via in-process router call to obtain tokens and sid
     let app2 = torii.api_router_for_tests();
 
-    let sid_fixed = B64.encode([0x52u8; 32]);
-    let req_body = norito::json::to_json(&iroha_torii::json_object(vec![
-        ("sid", Some(sid_fixed.clone())),
-        ("node", Option::<String>::None),
-    ]))
-    .expect("json serialization");
-    let res = app2
-        .clone()
-        .oneshot(request_with_loopback_connect_info(
-            Request::builder()
-                .method("POST")
-                .uri(Uri::from_static("/v1/connect/session"))
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(axum::body::Body::from(req_body))
-                .unwrap(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let bytes = http_body_util::BodyExt::collect(res.into_body())
-        .await
-        .unwrap()
-        .to_bytes();
-    let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    let sid = v.get("sid").and_then(|x| x.as_str()).expect("sid");
-    assert_eq!(sid, sid_fixed);
-    let token_app = v
-        .get("token_app")
-        .and_then(|x| x.as_str())
-        .expect("token_app");
+    let session = create_connect_session(&app2, 0x52).await;
+    let (sid, token_app) = (&session.sid, &session.token_app);
 
     // Attempt WS connect using the provided sid/token
     let url = format!("ws://{addr}/v1/connect/ws?sid={sid}&role=app");
@@ -1912,36 +1623,8 @@ async fn connect_ws_accepts_protocol_token() {
 
     let app2 = torii.api_router_for_tests();
 
-    let sid_fixed = B64.encode([0x62u8; 32]);
-    let req_body = norito::json::to_json(&iroha_torii::json_object(vec![
-        ("sid", Some(sid_fixed.clone())),
-        ("node", Option::<String>::None),
-    ]))
-    .expect("json serialization");
-    let res = app2
-        .clone()
-        .oneshot(request_with_loopback_connect_info(
-            Request::builder()
-                .method("POST")
-                .uri(Uri::from_static("/v1/connect/session"))
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(axum::body::Body::from(req_body))
-                .unwrap(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let bytes = http_body_util::BodyExt::collect(res.into_body())
-        .await
-        .unwrap()
-        .to_bytes();
-    let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    let sid = v.get("sid").and_then(|x| x.as_str()).expect("sid");
-    assert_eq!(sid, sid_fixed);
-    let token_app = v
-        .get("token_app")
-        .and_then(|x| x.as_str())
-        .expect("token_app");
+    let session = create_connect_session(&app2, 0x62).await;
+    let (sid, token_app) = (&session.sid, &session.token_app);
 
     let url = format!("ws://{addr}/v1/connect/ws?sid={sid}&role=app");
     let mut request = url.into_client_request().expect("ws request");
@@ -1961,7 +1644,6 @@ async fn connect_ws_accepts_protocol_token() {
 #[cfg(feature = "ws_integration_tests")]
 #[tokio::test]
 async fn connect_ws_closes_on_role_direction_mismatch() {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
     use futures::{SinkExt, StreamExt};
     use iroha_torii_shared::connect as proto;
     use tokio::net::TcpListener;
@@ -1985,40 +1667,8 @@ async fn connect_ws_closes_on_role_direction_mismatch() {
 
     let app2 = torii.api_router_for_tests();
 
-    let sid_fixed = B64.encode([0x92u8; 32]);
-    let req_body = norito::json::to_json(&iroha_torii::json_object(vec![
-        ("sid", Some(sid_fixed.clone())),
-        ("node", Option::<String>::None),
-    ]))
-    .expect("json serialization");
-    let res = app2
-        .clone()
-        .oneshot(request_with_loopback_connect_info(
-            Request::builder()
-                .method("POST")
-                .uri(Uri::from_static("/v1/connect/session"))
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(axum::body::Body::from(req_body))
-                .unwrap(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let bytes = http_body_util::BodyExt::collect(res.into_body())
-        .await
-        .unwrap()
-        .to_bytes();
-    let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    let sid = v.get("sid").and_then(|x| x.as_str()).expect("sid");
-    assert_eq!(sid, sid_fixed);
-    let token_app = v
-        .get("token_app")
-        .and_then(|x| x.as_str())
-        .expect("token_app");
-
-    let mut sid_bytes = [0u8; 32];
-    let sid_vec = B64.decode(sid).expect("decode sid");
-    sid_bytes.copy_from_slice(&sid_vec);
+    let session = create_connect_session(&app2, 0x92).await;
+    let (sid, sid_bytes, token_app) = (&session.sid, session.sid_bytes, &session.token_app);
 
     // Attach as app, then send a mismatched direction (WalletToApp).
     let url = format!("ws://{addr}/v1/connect/ws?sid={sid}&role=app");
@@ -2123,7 +1773,6 @@ async fn connect_ws_closes_on_role_direction_mismatch() {
 #[cfg(feature = "ws_integration_tests")]
 #[tokio::test]
 async fn connect_ws_duplicate_frame_does_not_close_session() {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
     use futures::{SinkExt, StreamExt};
     use iroha_torii_shared::connect as proto;
     use tokio::net::TcpListener;
@@ -2147,44 +1796,13 @@ async fn connect_ws_duplicate_frame_does_not_close_session() {
 
     let app2 = torii.api_router_for_tests();
 
-    let sid_fixed = B64.encode([0xA3u8; 32]);
-    let req_body = norito::json::to_json(&iroha_torii::json_object(vec![
-        ("sid", Some(sid_fixed.clone())),
-        ("node", Option::<String>::None),
-    ]))
-    .expect("json serialization");
-    let res = app2
-        .clone()
-        .oneshot(request_with_loopback_connect_info(
-            Request::builder()
-                .method("POST")
-                .uri(Uri::from_static("/v1/connect/session"))
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(axum::body::Body::from(req_body))
-                .unwrap(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let bytes = http_body_util::BodyExt::collect(res.into_body())
-        .await
-        .unwrap()
-        .to_bytes();
-    let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    let sid = v.get("sid").and_then(|x| x.as_str()).expect("sid");
-    assert_eq!(sid, sid_fixed);
-    let token_app = v
-        .get("token_app")
-        .and_then(|x| x.as_str())
-        .expect("token_app");
-    let token_wallet = v
-        .get("token_wallet")
-        .and_then(|x| x.as_str())
-        .expect("token_wallet");
-
-    let mut sid_bytes = [0u8; 32];
-    let sid_vec = B64.decode(sid).expect("decode sid");
-    sid_bytes.copy_from_slice(&sid_vec);
+    let session = create_connect_session(&app2, 0xA3).await;
+    let (sid, sid_bytes, token_app, token_wallet) = (
+        &session.sid,
+        session.sid_bytes,
+        &session.token_app,
+        &session.token_wallet,
+    );
 
     // Connect app role.
     let app_url = format!("ws://{addr}/v1/connect/ws?sid={sid}&role=app");
@@ -2319,72 +1937,106 @@ async fn connect_ws_duplicate_frame_does_not_close_session() {
 }
 
 #[cfg(feature = "ws_integration_tests")]
-#[tokio::test]
-async fn connect_ws_broadcast_relay_updates_p2p_rebroadcast_counter() {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+mod relay_policy_matrix {
+    use super::{
+        StatusCode, build_torii, create_connect_session, minimal_actual_config, spawn_test_server,
+    };
     use futures::SinkExt;
     use iroha_torii_shared::connect as proto;
-    use tokio::net::TcpListener;
-    use tokio::time::{Duration, sleep};
+    use tokio::{
+        net::TcpListener,
+        time::{Duration, sleep},
+    };
     use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
-    let mut cfg = minimal_actual_config(true);
-    cfg.torii.connect.relay_strategy = "broadcast";
-    cfg.torii.connect.p2p_ttl_hops = 1;
-    let torii = build_torii(&cfg).with_p2p(iroha_core::IrohaNetwork::closed_for_tests());
-    let app = torii.api_router_for_tests();
+    #[derive(Clone, Copy)]
+    enum RelayCase {
+        BroadcastAttached,
+        BroadcastDetached,
+        LocalAttached,
+        DisabledAttached,
+    }
 
-    let listener = match TcpListener::bind("127.0.0.1:0").await {
-        Ok(listener) => listener,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-            eprintln!("skipping connect_ws_broadcast_relay_updates_p2p_rebroadcast_counter: {err}");
-            return;
+    impl RelayCase {
+        fn name(self) -> &'static str {
+            match self {
+                Self::BroadcastAttached => {
+                    "connect_ws_broadcast_relay_updates_p2p_rebroadcast_counter"
+                }
+                Self::BroadcastDetached => {
+                    "connect_ws_broadcast_without_p2p_increments_skipped_rebroadcast_counter"
+                }
+                Self::LocalAttached => "connect_ws_local_only_with_p2p_does_not_rebroadcast",
+                Self::DisabledAttached => "connect_ws_relay_disabled_with_p2p_does_not_rebroadcast",
+            }
         }
-        Err(err) => panic!("failed to bind test listener: {err}"),
-    };
-    let addr = listener.local_addr().unwrap();
-    spawn_test_server(listener, app);
 
-    let app2 = torii.api_router_for_tests();
-    let sid_fixed = B64.encode([0xB4u8; 32]);
-    let req_body = norito::json::to_json(&iroha_torii::json_object(vec![
-        ("sid", Some(sid_fixed.clone())),
-        ("node", Option::<String>::None),
-    ]))
-    .expect("json serialization");
-    let res = app2
-        .clone()
-        .oneshot(request_with_loopback_connect_info(
-            Request::builder()
-                .method("POST")
-                .uri(Uri::from_static("/v1/connect/session"))
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(axum::body::Body::from(req_body))
-                .unwrap(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let bytes = http_body_util::BodyExt::collect(res.into_body())
-        .await
-        .unwrap()
-        .to_bytes();
-    let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    let sid = v.get("sid").and_then(|x| x.as_str()).expect("sid");
-    assert_eq!(sid, sid_fixed);
-    let token_app = v
-        .get("token_app")
-        .and_then(|x| x.as_str())
-        .expect("token_app");
+        fn settings(self) -> (&'static str, bool, bool, bool, u8, u64) {
+            match self {
+                Self::BroadcastAttached => ("broadcast", true, true, true, 0xB4, 7),
+                Self::BroadcastDetached => ("broadcast", true, true, false, 0xC5, 8),
+                Self::LocalAttached => ("local_only", true, false, true, 0xD6, 9),
+                Self::DisabledAttached => ("broadcast", false, false, true, 0xE7, 10),
+            }
+        }
 
-    let mut sid_bytes = [0u8; 32];
-    let sid_vec = B64.decode(sid).expect("decode sid");
-    sid_bytes.copy_from_slice(&sid_vec);
+        fn attached_default(self) -> bool {
+            matches!(self, Self::BroadcastDetached)
+        }
 
-    // Wait until async bus attachment reports active P2P relay wiring.
-    let mut relay_p2p_attached = false;
-    for _ in 0..50 {
-        let status = app2
+        fn poll_complete(self, status: &RelayStatus) -> bool {
+            match self {
+                Self::BroadcastAttached => status.rebroadcasts >= 1,
+                Self::BroadcastDetached => status.skipped >= 1,
+                Self::LocalAttached | Self::DisabledAttached => {
+                    status.rebroadcasts > 0 || status.skipped > 0
+                }
+            }
+        }
+
+        fn assert_status(self, status: &RelayStatus) {
+            match self {
+                Self::BroadcastAttached => {
+                    assert!(
+                        status.rebroadcasts >= 1,
+                        "expected at least one p2p rebroadcast"
+                    );
+                    assert_eq!(
+                        status.skipped, 0,
+                        "p2p attached relay should not count skipped sends"
+                    );
+                    assert_eq!(status.effective_strategy, "broadcast");
+                    assert!(status.p2p_attached);
+                }
+                Self::BroadcastDetached => {
+                    assert_eq!(status.rebroadcasts, 0);
+                    assert!(
+                        status.skipped >= 1,
+                        "expected missing-p2p rebroadcast skips to be counted"
+                    );
+                    assert_eq!(status.effective_strategy, "local_only");
+                    assert!(!status.p2p_attached);
+                }
+                Self::LocalAttached | Self::DisabledAttached => {
+                    assert_eq!(status.rebroadcasts, 0);
+                    assert_eq!(status.skipped, 0);
+                    assert_eq!(status.effective_strategy, "local_only");
+                    assert!(status.p2p_attached);
+                }
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct RelayStatus {
+        rebroadcasts: u64,
+        skipped: u64,
+        effective_strategy: String,
+        p2p_attached: bool,
+    }
+
+    async fn relay_status(app: &axum::Router, attached_default: bool) -> RelayStatus {
+        let response = app
             .clone()
             .oneshot(
                 Request::builder()
@@ -2394,600 +2046,142 @@ async fn connect_ws_broadcast_relay_updates_p2p_rebroadcast_counter() {
             )
             .await
             .unwrap();
-        assert_eq!(status.status(), StatusCode::OK);
-        let status_body = http_body_util::BodyExt::collect(status.into_body())
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(response.into_body())
             .await
             .unwrap()
             .to_bytes();
-        let status_json: norito::json::Value = norito::json::from_slice(&status_body).unwrap();
-        relay_p2p_attached = status_json
-            .get("policy")
-            .and_then(|policy| policy.get("relay_p2p_attached"))
-            .and_then(norito::json::Value::as_bool)
-            .unwrap_or(false);
-        if relay_p2p_attached {
-            break;
+        let value: norito::json::Value = norito::json::from_slice(&body).unwrap();
+        RelayStatus {
+            rebroadcasts: value
+                .get("p2p_rebroadcasts_total")
+                .and_then(norito::json::Value::as_u64)
+                .unwrap_or(0),
+            skipped: value
+                .get("p2p_rebroadcast_skipped_total")
+                .and_then(norito::json::Value::as_u64)
+                .unwrap_or(0),
+            effective_strategy: value
+                .get("policy")
+                .and_then(|policy| policy.get("relay_effective_strategy"))
+                .and_then(norito::json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            p2p_attached: value
+                .get("policy")
+                .and_then(|policy| policy.get("relay_p2p_attached"))
+                .and_then(norito::json::Value::as_bool)
+                .unwrap_or(attached_default),
         }
-        sleep(Duration::from_millis(20)).await;
-    }
-    assert!(relay_p2p_attached, "connect relay should attach P2P bus");
-
-    let app_url = format!("ws://{addr}/v1/connect/ws?sid={sid}&role=app");
-    let mut app_req = app_url.into_client_request().expect("app ws request");
-    app_req.headers_mut().insert(
-        tokio_tungstenite::tungstenite::http::header::AUTHORIZATION,
-        format!("Bearer {token_app}")
-            .parse()
-            .expect("app authorization header"),
-    );
-    let (mut app_ws, app_resp) = tokio_tungstenite::connect_async(app_req)
-        .await
-        .expect("app ws handshake ok");
-    assert_eq!(app_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
-
-    let seq1 = proto::ConnectFrameV1 {
-        sid: sid_bytes,
-        dir: proto::Dir::AppToWallet,
-        seq: 1,
-        kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 7 }),
-    };
-    app_ws
-        .send(Message::Binary(
-            proto::encode_connect_frame_bare(&seq1)
-                .expect("encode seq1")
-                .into(),
-        ))
-        .await
-        .expect("send seq1");
-
-    let mut rebroadcasts = 0u64;
-    let mut skipped = 0u64;
-    let mut relay_effective_strategy = String::new();
-    relay_p2p_attached = false;
-    for _ in 0..50 {
-        let status = app2
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(Uri::from_static("/v1/connect/status"))
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(status.status(), StatusCode::OK);
-        let status_body = http_body_util::BodyExt::collect(status.into_body())
-            .await
-            .unwrap()
-            .to_bytes();
-        let status_json: norito::json::Value = norito::json::from_slice(&status_body).unwrap();
-        rebroadcasts = status_json
-            .get("p2p_rebroadcasts_total")
-            .and_then(norito::json::Value::as_u64)
-            .unwrap_or(0);
-        skipped = status_json
-            .get("p2p_rebroadcast_skipped_total")
-            .and_then(norito::json::Value::as_u64)
-            .unwrap_or(0);
-        relay_effective_strategy = status_json
-            .get("policy")
-            .and_then(|policy| policy.get("relay_effective_strategy"))
-            .and_then(norito::json::Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        relay_p2p_attached = status_json
-            .get("policy")
-            .and_then(|policy| policy.get("relay_p2p_attached"))
-            .and_then(norito::json::Value::as_bool)
-            .unwrap_or(false);
-        if rebroadcasts >= 1 {
-            break;
-        }
-        sleep(Duration::from_millis(20)).await;
     }
 
-    assert!(rebroadcasts >= 1, "expected at least one p2p rebroadcast");
-    assert_eq!(
-        skipped, 0,
-        "p2p attached relay should not count skipped sends"
-    );
-    assert_eq!(relay_effective_strategy, "broadcast");
-    assert!(relay_p2p_attached);
-}
-
-#[cfg(feature = "ws_integration_tests")]
-#[tokio::test]
-async fn connect_ws_broadcast_without_p2p_increments_skipped_rebroadcast_counter() {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-    use futures::SinkExt;
-    use iroha_torii_shared::connect as proto;
-    use tokio::net::TcpListener;
-    use tokio::time::{Duration, sleep};
-    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
-
-    let mut cfg = minimal_actual_config(true);
-    cfg.torii.connect.relay_strategy = "broadcast";
-    cfg.torii.connect.p2p_ttl_hops = 1;
-    let torii = build_torii(&cfg);
-    let app = torii.api_router_for_tests();
-
-    let listener = match TcpListener::bind("127.0.0.1:0").await {
-        Ok(listener) => listener,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-            eprintln!(
-                "skipping connect_ws_broadcast_without_p2p_increments_skipped_rebroadcast_counter: {err}"
-            );
-            return;
+    async fn wait_for_p2p_attachment(app: &axum::Router) {
+        let mut attached = false;
+        for _ in 0..50 {
+            attached = relay_status(app, false).await.p2p_attached;
+            if attached {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
         }
-        Err(err) => panic!("failed to bind test listener: {err}"),
-    };
-    let addr = listener.local_addr().unwrap();
-    spawn_test_server(listener, app);
-
-    let app2 = torii.api_router_for_tests();
-    let sid_fixed = B64.encode([0xC5u8; 32]);
-    let req_body = norito::json::to_json(&iroha_torii::json_object(vec![
-        ("sid", Some(sid_fixed.clone())),
-        ("node", Option::<String>::None),
-    ]))
-    .expect("json serialization");
-    let res = app2
-        .clone()
-        .oneshot(request_with_loopback_connect_info(
-            Request::builder()
-                .method("POST")
-                .uri(Uri::from_static("/v1/connect/session"))
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(axum::body::Body::from(req_body))
-                .unwrap(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let bytes = http_body_util::BodyExt::collect(res.into_body())
-        .await
-        .unwrap()
-        .to_bytes();
-    let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    let sid = v.get("sid").and_then(|x| x.as_str()).expect("sid");
-    assert_eq!(sid, sid_fixed);
-    let token_app = v
-        .get("token_app")
-        .and_then(|x| x.as_str())
-        .expect("token_app");
-
-    let mut sid_bytes = [0u8; 32];
-    let sid_vec = B64.decode(sid).expect("decode sid");
-    sid_bytes.copy_from_slice(&sid_vec);
-
-    let app_url = format!("ws://{addr}/v1/connect/ws?sid={sid}&role=app");
-    let mut app_req = app_url.into_client_request().expect("app ws request");
-    app_req.headers_mut().insert(
-        tokio_tungstenite::tungstenite::http::header::AUTHORIZATION,
-        format!("Bearer {token_app}")
-            .parse()
-            .expect("app authorization header"),
-    );
-    let (mut app_ws, app_resp) = tokio_tungstenite::connect_async(app_req)
-        .await
-        .expect("app ws handshake ok");
-    assert_eq!(app_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
-
-    let seq1 = proto::ConnectFrameV1 {
-        sid: sid_bytes,
-        dir: proto::Dir::AppToWallet,
-        seq: 1,
-        kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 8 }),
-    };
-    app_ws
-        .send(Message::Binary(
-            proto::encode_connect_frame_bare(&seq1)
-                .expect("encode seq1")
-                .into(),
-        ))
-        .await
-        .expect("send seq1");
-
-    let mut rebroadcasts = 0u64;
-    let mut skipped = 0u64;
-    let mut relay_effective_strategy = String::new();
-    let mut relay_p2p_attached = true;
-    for _ in 0..50 {
-        let status = app2
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(Uri::from_static("/v1/connect/status"))
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(status.status(), StatusCode::OK);
-        let status_body = http_body_util::BodyExt::collect(status.into_body())
-            .await
-            .unwrap()
-            .to_bytes();
-        let status_json: norito::json::Value = norito::json::from_slice(&status_body).unwrap();
-        rebroadcasts = status_json
-            .get("p2p_rebroadcasts_total")
-            .and_then(norito::json::Value::as_u64)
-            .unwrap_or(0);
-        skipped = status_json
-            .get("p2p_rebroadcast_skipped_total")
-            .and_then(norito::json::Value::as_u64)
-            .unwrap_or(0);
-        relay_effective_strategy = status_json
-            .get("policy")
-            .and_then(|policy| policy.get("relay_effective_strategy"))
-            .and_then(norito::json::Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        relay_p2p_attached = status_json
-            .get("policy")
-            .and_then(|policy| policy.get("relay_p2p_attached"))
-            .and_then(norito::json::Value::as_bool)
-            .unwrap_or(true);
-        if skipped >= 1 {
-            break;
-        }
-        sleep(Duration::from_millis(20)).await;
+        assert!(attached, "connect relay should attach P2P bus");
     }
 
-    assert_eq!(rebroadcasts, 0);
-    assert!(
-        skipped >= 1,
-        "expected missing-p2p rebroadcast skips to be counted"
-    );
-    assert_eq!(relay_effective_strategy, "local_only");
-    assert!(!relay_p2p_attached);
-}
-
-#[cfg(feature = "ws_integration_tests")]
-#[tokio::test]
-async fn connect_ws_local_only_with_p2p_does_not_rebroadcast() {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-    use futures::SinkExt;
-    use iroha_torii_shared::connect as proto;
-    use tokio::net::TcpListener;
-    use tokio::time::{Duration, sleep};
-    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
-
-    let mut cfg = minimal_actual_config(true);
-    cfg.torii.connect.relay_strategy = "local_only";
-    let torii = build_torii(&cfg).with_p2p(iroha_core::IrohaNetwork::closed_for_tests());
-    let app = torii.api_router_for_tests();
-
-    let listener = match TcpListener::bind("127.0.0.1:0").await {
-        Ok(listener) => listener,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-            eprintln!("skipping connect_ws_local_only_with_p2p_does_not_rebroadcast: {err}");
-            return;
+    async fn run_case(case: RelayCase) {
+        let (strategy, relay_enabled, ttl_one, attach_p2p, sid_fill, nonce) = case.settings();
+        let mut cfg = minimal_actual_config(true);
+        cfg.torii.connect.relay_enabled = relay_enabled;
+        cfg.torii.connect.relay_strategy = strategy;
+        if ttl_one {
+            cfg.torii.connect.p2p_ttl_hops = 1;
         }
-        Err(err) => panic!("failed to bind test listener: {err}"),
-    };
-    let addr = listener.local_addr().unwrap();
-    spawn_test_server(listener, app);
+        let torii = build_torii(&cfg);
+        let torii = if attach_p2p {
+            torii.with_p2p(iroha_core::IrohaNetwork::closed_for_tests())
+        } else {
+            torii
+        };
+        let app = torii.api_router_for_tests();
 
-    let app2 = torii.api_router_for_tests();
-    let sid_fixed = B64.encode([0xD6u8; 32]);
-    let req_body = norito::json::to_json(&iroha_torii::json_object(vec![
-        ("sid", Some(sid_fixed.clone())),
-        ("node", Option::<String>::None),
-    ]))
-    .expect("json serialization");
-    let res = app2
-        .clone()
-        .oneshot(request_with_loopback_connect_info(
-            Request::builder()
-                .method("POST")
-                .uri(Uri::from_static("/v1/connect/session"))
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(axum::body::Body::from(req_body))
-                .unwrap(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let bytes = http_body_util::BodyExt::collect(res.into_body())
-        .await
-        .unwrap()
-        .to_bytes();
-    let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    let sid = v.get("sid").and_then(|x| x.as_str()).expect("sid");
-    assert_eq!(sid, sid_fixed);
-    let token_app = v
-        .get("token_app")
-        .and_then(|x| x.as_str())
-        .expect("token_app");
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                eprintln!("skipping {}: {err}", case.name());
+                return;
+            }
+            Err(err) => panic!("failed to bind test listener: {err}"),
+        };
+        let addr = listener.local_addr().unwrap();
+        spawn_test_server(listener, app);
 
-    let mut sid_bytes = [0u8; 32];
-    let sid_vec = B64.decode(sid).expect("decode sid");
-    sid_bytes.copy_from_slice(&sid_vec);
-
-    // Wait for async P2P bus attachment before sending frames.
-    let mut relay_p2p_attached = false;
-    for _ in 0..50 {
-        let status = app2
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(Uri::from_static("/v1/connect/status"))
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(status.status(), StatusCode::OK);
-        let status_body = http_body_util::BodyExt::collect(status.into_body())
-            .await
-            .unwrap()
-            .to_bytes();
-        let status_json: norito::json::Value = norito::json::from_slice(&status_body).unwrap();
-        relay_p2p_attached = status_json
-            .get("policy")
-            .and_then(|policy| policy.get("relay_p2p_attached"))
-            .and_then(norito::json::Value::as_bool)
-            .unwrap_or(false);
-        if relay_p2p_attached {
-            break;
+        let app2 = torii.api_router_for_tests();
+        let session = create_connect_session(&app2, sid_fill).await;
+        let (sid, sid_bytes, token_app) = (session.sid, session.sid_bytes, session.token_app);
+        if attach_p2p {
+            wait_for_p2p_attachment(&app2).await;
         }
-        sleep(Duration::from_millis(20)).await;
-    }
-    assert!(relay_p2p_attached, "connect relay should attach P2P bus");
 
-    let app_url = format!("ws://{addr}/v1/connect/ws?sid={sid}&role=app");
-    let mut app_req = app_url.into_client_request().expect("app ws request");
-    app_req.headers_mut().insert(
-        tokio_tungstenite::tungstenite::http::header::AUTHORIZATION,
-        format!("Bearer {token_app}")
-            .parse()
-            .expect("app authorization header"),
-    );
-    let (mut app_ws, app_resp) = tokio_tungstenite::connect_async(app_req)
-        .await
-        .expect("app ws handshake ok");
-    assert_eq!(app_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
-
-    let seq1 = proto::ConnectFrameV1 {
-        sid: sid_bytes,
-        dir: proto::Dir::AppToWallet,
-        seq: 1,
-        kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 9 }),
-    };
-    app_ws
-        .send(Message::Binary(
-            proto::encode_connect_frame_bare(&seq1)
-                .expect("encode seq1")
-                .into(),
-        ))
-        .await
-        .expect("send seq1");
-
-    let mut rebroadcasts = 0u64;
-    let mut skipped = 0u64;
-    let mut relay_effective_strategy = String::new();
-    relay_p2p_attached = false;
-    for _ in 0..50 {
-        let status = app2
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(Uri::from_static("/v1/connect/status"))
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
+        let app_url = format!("ws://{addr}/v1/connect/ws?sid={sid}&role=app");
+        let mut app_req = app_url.into_client_request().expect("app ws request");
+        app_req.headers_mut().insert(
+            tokio_tungstenite::tungstenite::http::header::AUTHORIZATION,
+            format!("Bearer {token_app}")
+                .parse()
+                .expect("app authorization header"),
+        );
+        let (mut app_ws, app_response) = tokio_tungstenite::connect_async(app_req)
             .await
-            .unwrap();
-        assert_eq!(status.status(), StatusCode::OK);
-        let status_body = http_body_util::BodyExt::collect(status.into_body())
+            .expect("app ws handshake ok");
+        assert_eq!(app_response.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+        let frame = proto::ConnectFrameV1 {
+            sid: sid_bytes,
+            dir: proto::Dir::AppToWallet,
+            seq: 1,
+            kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce }),
+        };
+        app_ws
+            .send(Message::Binary(
+                proto::encode_connect_frame_bare(&frame)
+                    .expect("encode seq1")
+                    .into(),
+            ))
             .await
-            .unwrap()
-            .to_bytes();
-        let status_json: norito::json::Value = norito::json::from_slice(&status_body).unwrap();
-        rebroadcasts = status_json
-            .get("p2p_rebroadcasts_total")
-            .and_then(norito::json::Value::as_u64)
-            .unwrap_or(0);
-        skipped = status_json
-            .get("p2p_rebroadcast_skipped_total")
-            .and_then(norito::json::Value::as_u64)
-            .unwrap_or(0);
-        relay_effective_strategy = status_json
-            .get("policy")
-            .and_then(|policy| policy.get("relay_effective_strategy"))
-            .and_then(norito::json::Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        relay_p2p_attached = status_json
-            .get("policy")
-            .and_then(|policy| policy.get("relay_p2p_attached"))
-            .and_then(norito::json::Value::as_bool)
-            .unwrap_or(false);
-        if rebroadcasts > 0 || skipped > 0 {
-            break;
+            .expect("send seq1");
+
+        let mut status = RelayStatus {
+            p2p_attached: case.attached_default(),
+            ..RelayStatus::default()
+        };
+        for _ in 0..50 {
+            status = relay_status(&app2, case.attached_default()).await;
+            if case.poll_complete(&status) {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
         }
-        sleep(Duration::from_millis(20)).await;
+        case.assert_status(&status);
     }
 
-    assert_eq!(rebroadcasts, 0);
-    assert_eq!(skipped, 0);
-    assert_eq!(relay_effective_strategy, "local_only");
-    assert!(relay_p2p_attached);
-}
-
-#[cfg(feature = "ws_integration_tests")]
-#[tokio::test]
-async fn connect_ws_relay_disabled_with_p2p_does_not_rebroadcast() {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-    use futures::SinkExt;
-    use iroha_torii_shared::connect as proto;
-    use tokio::net::TcpListener;
-    use tokio::time::{Duration, sleep};
-    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
-
-    let mut cfg = minimal_actual_config(true);
-    cfg.torii.connect.relay_enabled = false;
-    cfg.torii.connect.relay_strategy = "broadcast";
-    let torii = build_torii(&cfg).with_p2p(iroha_core::IrohaNetwork::closed_for_tests());
-    let app = torii.api_router_for_tests();
-
-    let listener = match TcpListener::bind("127.0.0.1:0").await {
-        Ok(listener) => listener,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-            eprintln!("skipping connect_ws_relay_disabled_with_p2p_does_not_rebroadcast: {err}");
-            return;
-        }
-        Err(err) => panic!("failed to bind test listener: {err}"),
-    };
-    let addr = listener.local_addr().unwrap();
-    spawn_test_server(listener, app);
-
-    let app2 = torii.api_router_for_tests();
-    let sid_fixed = B64.encode([0xE7u8; 32]);
-    let req_body = norito::json::to_json(&iroha_torii::json_object(vec![
-        ("sid", Some(sid_fixed.clone())),
-        ("node", Option::<String>::None),
-    ]))
-    .expect("json serialization");
-    let res = app2
-        .clone()
-        .oneshot(request_with_loopback_connect_info(
-            Request::builder()
-                .method("POST")
-                .uri(Uri::from_static("/v1/connect/session"))
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(axum::body::Body::from(req_body))
-                .unwrap(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let bytes = http_body_util::BodyExt::collect(res.into_body())
-        .await
-        .unwrap()
-        .to_bytes();
-    let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    let sid = v.get("sid").and_then(|x| x.as_str()).expect("sid");
-    assert_eq!(sid, sid_fixed);
-    let token_app = v
-        .get("token_app")
-        .and_then(|x| x.as_str())
-        .expect("token_app");
-
-    let mut sid_bytes = [0u8; 32];
-    let sid_vec = B64.decode(sid).expect("decode sid");
-    sid_bytes.copy_from_slice(&sid_vec);
-
-    // Wait for async P2P bus attachment before sending frames.
-    let mut relay_p2p_attached = false;
-    for _ in 0..50 {
-        let status = app2
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(Uri::from_static("/v1/connect/status"))
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(status.status(), StatusCode::OK);
-        let status_body = http_body_util::BodyExt::collect(status.into_body())
-            .await
-            .unwrap()
-            .to_bytes();
-        let status_json: norito::json::Value = norito::json::from_slice(&status_body).unwrap();
-        relay_p2p_attached = status_json
-            .get("policy")
-            .and_then(|policy| policy.get("relay_p2p_attached"))
-            .and_then(norito::json::Value::as_bool)
-            .unwrap_or(false);
-        if relay_p2p_attached {
-            break;
-        }
-        sleep(Duration::from_millis(20)).await;
-    }
-    assert!(relay_p2p_attached, "connect relay should attach P2P bus");
-
-    let app_url = format!("ws://{addr}/v1/connect/ws?sid={sid}&role=app");
-    let mut app_req = app_url.into_client_request().expect("app ws request");
-    app_req.headers_mut().insert(
-        tokio_tungstenite::tungstenite::http::header::AUTHORIZATION,
-        format!("Bearer {token_app}")
-            .parse()
-            .expect("app authorization header"),
-    );
-    let (mut app_ws, app_resp) = tokio_tungstenite::connect_async(app_req)
-        .await
-        .expect("app ws handshake ok");
-    assert_eq!(app_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
-
-    let seq1 = proto::ConnectFrameV1 {
-        sid: sid_bytes,
-        dir: proto::Dir::AppToWallet,
-        seq: 1,
-        kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 10 }),
-    };
-    app_ws
-        .send(Message::Binary(
-            proto::encode_connect_frame_bare(&seq1)
-                .expect("encode seq1")
-                .into(),
-        ))
-        .await
-        .expect("send seq1");
-
-    let mut rebroadcasts = 0u64;
-    let mut skipped = 0u64;
-    let mut relay_effective_strategy = String::new();
-    relay_p2p_attached = false;
-    for _ in 0..50 {
-        let status = app2
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(Uri::from_static("/v1/connect/status"))
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(status.status(), StatusCode::OK);
-        let status_body = http_body_util::BodyExt::collect(status.into_body())
-            .await
-            .unwrap()
-            .to_bytes();
-        let status_json: norito::json::Value = norito::json::from_slice(&status_body).unwrap();
-        rebroadcasts = status_json
-            .get("p2p_rebroadcasts_total")
-            .and_then(norito::json::Value::as_u64)
-            .unwrap_or(0);
-        skipped = status_json
-            .get("p2p_rebroadcast_skipped_total")
-            .and_then(norito::json::Value::as_u64)
-            .unwrap_or(0);
-        relay_effective_strategy = status_json
-            .get("policy")
-            .and_then(|policy| policy.get("relay_effective_strategy"))
-            .and_then(norito::json::Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        relay_p2p_attached = status_json
-            .get("policy")
-            .and_then(|policy| policy.get("relay_p2p_attached"))
-            .and_then(norito::json::Value::as_bool)
-            .unwrap_or(false);
-        if rebroadcasts > 0 || skipped > 0 {
-            break;
-        }
-        sleep(Duration::from_millis(20)).await;
+    #[tokio::test]
+    async fn connect_ws_broadcast_relay_updates_p2p_rebroadcast_counter() {
+        run_case(RelayCase::BroadcastAttached).await;
     }
 
-    assert_eq!(rebroadcasts, 0);
-    assert_eq!(skipped, 0);
-    assert_eq!(relay_effective_strategy, "local_only");
-    assert!(relay_p2p_attached);
+    #[tokio::test]
+    async fn connect_ws_broadcast_without_p2p_increments_skipped_rebroadcast_counter() {
+        run_case(RelayCase::BroadcastDetached).await;
+    }
+
+    #[tokio::test]
+    async fn connect_ws_local_only_with_p2p_does_not_rebroadcast() {
+        run_case(RelayCase::LocalAttached).await;
+    }
+
+    #[tokio::test]
+    async fn connect_ws_relay_disabled_with_p2p_does_not_rebroadcast() {
+        run_case(RelayCase::DisabledAttached).await;
+    }
 }
 
 #[cfg(feature = "ws_integration_tests")]

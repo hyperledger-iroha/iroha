@@ -2,6 +2,9 @@
 
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 
+#[path = "../common.rs"]
+mod common;
+
 #[path = "../vm_aes_wide.rs"]
 mod vm_aes_wide;
 #[path = "../vm_circuit.rs"]

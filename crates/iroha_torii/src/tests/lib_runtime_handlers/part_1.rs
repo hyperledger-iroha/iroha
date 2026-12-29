@@ -93,6 +93,97 @@ use super::*;
 use crate::{RecordSoranetPrivacyEventDto, RecordSoranetPrivacyShareDto};
 use crate::{routing::handle_v1_sumeragi_commit_qcs, utils::extractors::NoritoJson};
 
+async fn response_bytes(
+    response: axum::response::Response,
+    context: &'static str,
+) -> axum::body::Bytes {
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect(context)
+}
+
+fn assert_response_rejection(response: &Response, status: StatusCode, code: &str) {
+    assert_eq!(response.status(), status);
+    let actual = header_text(response.headers(), "x-iroha-reject-code");
+    assert_eq!(actual, Some(code));
+}
+
+fn assert_header(response: &Response, name: &str, value: &str) {
+    assert_eq!(header_text(response.headers(), name), Some(value));
+}
+
+fn assert_response_content_type(response: &Response, status: StatusCode, content_type: &str) {
+    assert_eq!(response.status(), status);
+    assert_eq!(
+        header_text(response.headers(), axum::http::header::CONTENT_TYPE),
+        Some(content_type)
+    );
+}
+
+fn assert_fanout_route_headers(response: &Response, routed_by: Option<&str>, context: &str) {
+    if let Some(routed_by) = routed_by {
+        assert_eq!(
+            header_text(response.headers(), "x-iroha-routed-by"),
+            Some(routed_by),
+            "{context}"
+        );
+    }
+    for header in ["x-iroha-route-lane-id", "x-iroha-route-dataspace-id"] {
+        assert!(
+            response.headers().get(header).is_none(),
+            "{context}: {header}"
+        );
+    }
+}
+
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+async fn assert_outcome_unknown_response(response: Response, expected_hash: &str, context: &str) {
+    assert_response_rejection(
+        &response,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "PRTRY:QUEUE_PLAN_JOURNAL_OUTCOME_UNKNOWN",
+    );
+    let body = response_bytes(response, "read outcome-unknown response").await;
+    let envelope: ErrorEnvelope =
+        norito::decode_from_bytes(&body).expect("decode outcome-unknown envelope");
+    assert_eq!(
+        envelope.code(),
+        "queue_plan_journal_outcome_unknown",
+        "{context}"
+    );
+    assert_eq!(
+        envelope
+            .details
+            .expect("outcome-unknown details")
+            .tx_hash
+            .as_deref(),
+        Some(expected_hash),
+        "{context}"
+    );
+}
+
+fn route_dataspaces(routes: Vec<RoutingDecision>) -> std::collections::BTreeSet<DataSpaceId> {
+    routes.into_iter().map(|route| route.dataspace_id).collect()
+}
+
+fn private_bound_account_app(
+    seed: u8,
+    key_context: &'static str,
+    uaid_seed: &'static [u8],
+) -> (AccountId, SharedAppState, DataSpaceId) {
+    let authority = checked_torii_test_account_id(seed, key_context);
+    let restricted_dataspace = DataSpaceId::new(10);
+    let uaid = UniversalAccountId::from_hash(Hash::new(uaid_seed));
+    let mut app = mk_app_state_for_tests_with_world(world_with_account_bound_to_dataspace(
+        &authority,
+        uaid,
+        restricted_dataspace,
+    ));
+    let (_, configured_dataspace) = configure_private_ingress_routes_for_test(&mut app);
+    assert_eq!(configured_dataspace, restricted_dataspace);
+    (authority, app, restricted_dataspace)
+}
+
 fn query_conversion_message(err: &Error) -> Option<&str> {
     match err {
         Error::Query(ValidationFail::QueryFailed(
@@ -102,8 +193,138 @@ fn query_conversion_message(err: &Error) -> Option<&str> {
     }
 }
 
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+fn torii_proxy_request_for_test(
+    request_id: Hash,
+    max_hops: u8,
+    visited_peer_ids: Vec<PeerId>,
+    request: ToriiProxyRequestKindV4,
+) -> ToriiProxyRequestV5 {
+    ToriiProxyRequestV5 {
+        schema_version: TORII_PROXY_REQUEST_VERSION_V5,
+        request_id,
+        hop_count: 1,
+        max_hops,
+        visited_peer_ids,
+        request,
+    }
+}
+
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+fn signed_query_route_scan_proxy_request_for_test(
+    request_id: Hash,
+    route: RoutingDecision,
+    max_hops: u8,
+    visited_peer_ids: Vec<PeerId>,
+    query_bytes: Vec<u8>,
+) -> ToriiProxyRequestV5 {
+    torii_proxy_request_for_test(
+        request_id,
+        max_hops,
+        visited_peer_ids,
+        ToriiProxyRequestKindV4::SignedQueryRouteScan {
+            query_bytes,
+            expected_route: ToriiRouteHintV1::from(route),
+            response_format: ToriiProxyResponseFormatV1::Norito,
+        },
+    )
+}
+
+fn test_peer(address: &str, keypair: &KeyPair) -> Peer {
+    Peer::new(
+        address.parse().expect("valid test peer address"),
+        keypair.public_key().clone(),
+    )
+}
+
+#[cfg(any(feature = "p2p_ws", feature = "connect"))]
+async fn unavailable_proxy_response_with_completion_for_test(
+    candidates: Vec<ToriiProxyCandidate>,
+    route: RoutingDecision,
+    request: ToriiProxyRequestV5,
+    failure_message: &'static str,
+) -> (Response, Vec<Hash>) {
+    let completed = Arc::new(Mutex::new(Vec::new()));
+    let completed_ref = Arc::clone(&completed);
+    let response = super::execute_torii_proxy_request_across_candidates(
+        candidates,
+        route,
+        request,
+        Duration::from_millis(20),
+        move |_candidate, _request| async move {
+            Err::<ToriiProxyHttpResponseV1, ToriiProxyAttemptError>(
+                ToriiProxyAttemptError::before_dispatch(failure_message),
+            )
+        },
+        move |request_id| {
+            let completed = Arc::clone(&completed_ref);
+            async move {
+                completed
+                    .lock()
+                    .expect("completion tracker should lock")
+                    .push(request_id);
+            }
+        },
+    )
+    .await;
+    let completed = completed
+        .lock()
+        .expect("completion tracker should lock")
+        .clone();
+    (response, completed)
+}
+
 pub fn mk_app_state_for_tests() -> SharedAppState {
     mk_app_state_for_tests_with_world_and_options(World::default(), None, None, None, None)
+}
+
+fn torii_for_router_test(
+    chain_id: &str,
+    runtime_deps: ToriiRuntimeDeps,
+) -> (Torii, iroha_futures::supervisor::Child, Arc<IrohaState>) {
+    torii_from_config_for_test(
+        chain_id.parse().expect("valid router-test chain id"),
+        crate::test_utils::mk_minimal_root_cfg(),
+        runtime_deps,
+    )
+}
+
+fn torii_from_config_for_test(
+    chain_id: ChainId,
+    cfg: iroha_config::parameters::actual::Root,
+    runtime_deps: ToriiRuntimeDeps,
+) -> (Torii, iroha_futures::supervisor::Child, Arc<IrohaState>) {
+    let (kiso, child) = KisoHandle::start(cfg.clone());
+    let kura = Kura::blank_kura_for_testing();
+    let state = Arc::new(IrohaState::new_for_testing(
+        World::default(),
+        kura.clone(),
+        LiveQueryStore::start_test(),
+    ));
+    let queue_cfg = iroha_config::parameters::actual::Queue {
+        capacity: NonZeroUsize::new(100).expect("queue capacity non-zero"),
+        capacity_per_user: NonZeroUsize::new(100).expect("queue per-user capacity non-zero"),
+        transaction_time_to_live: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let queue_events: iroha_core::EventsSender = tokio::sync::broadcast::channel(1).0;
+    let queue = Arc::new(Queue::from_config(queue_cfg, queue_events));
+    let (_peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
+    let torii = Torii::new_with_handle(
+        chain_id,
+        kiso,
+        cfg.torii,
+        queue,
+        tokio::sync::broadcast::channel(1).0,
+        LiveQueryStore::start_test(),
+        kura,
+        Arc::clone(&state),
+        cfg.common.key_pair,
+        OnlinePeersProvider::new(peers_rx),
+        None,
+        runtime_deps,
+    );
+    (torii, child, state)
 }
 
 fn mk_app_state_for_tests_with_chain_id(chain_id: ChainId) -> SharedAppState {
@@ -247,24 +468,26 @@ pub(crate) fn world_with_target_and_caller_bound_to_dataspace(
     world
 }
 
-fn grant_account_permission_for_test(
-    app: &SharedAppState,
-    authority: &AccountId,
-    permission: Permission,
-) {
-    let next_height = app
-        .state
+fn next_test_block_header(state: &IrohaState) -> BlockHeader {
+    let next_height = state
         .latest_block_header_fast()
         .map_or(1, |header| header.height().get().saturating_add(1));
-    let header = BlockHeader::new(
+    BlockHeader::new(
         NonZeroU64::new(next_height).expect("non-zero height"),
         None,
         None,
         None,
         0,
         0,
-    );
-    let mut block = app.state.block(header);
+    )
+}
+
+fn grant_account_permission_for_test(
+    app: &SharedAppState,
+    authority: &AccountId,
+    permission: Permission,
+) {
+    let mut block = app.state.block(next_test_block_header(&app.state));
     let mut tx = block.transaction();
     tx.world_mut_for_testing()
         .add_account_permission(authority, permission);
@@ -289,19 +512,7 @@ fn seed_asset_definition_for_test(
         );
     }
 
-    let next_height = app
-        .state
-        .latest_block_header_fast()
-        .map_or(1, |header| header.height().get().saturating_add(1));
-    let header = BlockHeader::new(
-        NonZeroU64::new(next_height).expect("non-zero height"),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block = app.state.block(header);
+    let mut block = app.state.block(next_test_block_header(&app.state));
     let mut tx = block.transaction();
 
     if let Some(domain_id) = asset_definition_id.try_domain()
@@ -441,16 +652,12 @@ pub(crate) fn configure_private_ingress_routes_for_test(
     let restricted_dataspace = DataSpaceId::new(10);
     let restricted_lane = LaneId::new(2);
 
+    install_test_online_peers(
+        app,
+        &local_peer_id,
+        vec![test_peer("127.0.0.1:12001", &local_peer_keypair)],
+    );
     let app_mut = Arc::get_mut(app).expect("unique app state");
-    let (online_tx, online_rx) = tokio::sync::watch::channel(std::collections::HashSet::new());
-    online_tx
-        .send(std::collections::HashSet::from([Peer::new(
-            "127.0.0.1:12001".parse().expect("valid local address"),
-            local_peer_keypair.public_key().clone(),
-        )]))
-        .expect("online peers update should succeed");
-    app_mut.online_peers = OnlinePeersProvider::new(online_rx);
-    app_mut.local_peer_id = Some(local_peer_id.clone());
 
     let lane_catalog = iroha_data_model::nexus::LaneCatalog::new(
         NonZeroU32::new(3).expect("nonzero lane count"),
@@ -558,16 +765,12 @@ pub(crate) fn configure_private_ingress_with_offline_foreign_route_for_test(
     let foreign_dataspace = DataSpaceId::new(12);
     let foreign_lane = LaneId::new(2);
 
+    install_test_online_peers(
+        app,
+        &local_peer_id,
+        vec![test_peer("127.0.0.1:12001", &local_peer_keypair)],
+    );
     let app_mut = Arc::get_mut(app).expect("unique app state");
-    let (online_tx, online_rx) = tokio::sync::watch::channel(std::collections::HashSet::new());
-    online_tx
-        .send(std::collections::HashSet::from([Peer::new(
-            "127.0.0.1:12001".parse().expect("valid local address"),
-            local_peer_keypair.public_key().clone(),
-        )]))
-        .expect("online peers update should succeed");
-    app_mut.online_peers = OnlinePeersProvider::new(online_rx);
-    app_mut.local_peer_id = Some(local_peer_id.clone());
 
     let lane_catalog = iroha_data_model::nexus::LaneCatalog::new(
         NonZeroU32::new(3).expect("nonzero lane count"),
@@ -1220,19 +1423,7 @@ pub(crate) fn bind_account_alias_for_test(
     let label =
         iroha_data_model::account::rekey::AccountAlias::from_literal(alias, &dataspace_catalog)
             .expect("valid account alias");
-    let next_height = app
-        .state
-        .latest_block_header_fast()
-        .map_or(1, |header| header.height().get().saturating_add(1));
-    let header = BlockHeader::new(
-        NonZeroU64::new(next_height).expect("non-zero height"),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block = app.state.block(header);
+    let mut block = app.state.block(next_test_block_header(&app.state));
     let mut tx = block.transaction();
     let world = tx.world_mut_for_testing();
     let selector = iroha_core::sns::selector_for_account_alias(&label, &dataspace_catalog)
@@ -1334,19 +1525,7 @@ pub(crate) fn bind_dynamic_account_alias_for_test(
         iroha_data_model::metadata::Metadata::default(),
     );
 
-    let next_height = app
-        .state
-        .latest_block_header_fast()
-        .map_or(1, |header| header.height().get().saturating_add(1));
-    let header = BlockHeader::new(
-        NonZeroU64::new(next_height).expect("non-zero height"),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block = app.state.block(header);
+    let mut block = app.state.block(next_test_block_header(&app.state));
     let mut tx = block.transaction();
     let world = tx.world_mut_for_testing();
     world
@@ -1421,19 +1600,7 @@ pub(crate) fn bind_domain_name_for_test_with_status(
     status: iroha_data_model::sns::NameStatus,
 ) {
     let domain_id = DomainId::parse_fully_qualified(literal).expect("valid domain literal");
-    let next_height = app
-        .state
-        .latest_block_header_fast()
-        .map_or(1, |header| header.height().get().saturating_add(1));
-    let header = BlockHeader::new(
-        NonZeroU64::new(next_height).expect("non-zero height"),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block = app.state.block(header);
+    let mut block = app.state.block(next_test_block_header(&app.state));
     let mut tx = block.transaction();
     let selector = iroha_core::sns::selector_for_domain(&domain_id).expect("domain selector");
     let owner = ALICE_ID.clone();
@@ -2130,9 +2297,7 @@ async fn runtime_handlers_ok_without_token_and_rate_limit() {
     .await
     .expect("ok");
     assert_eq!(resp.status(), axum::http::StatusCode::OK);
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .expect("body");
+    let bytes = response_bytes(resp, "body").await;
     let active: crate::runtime::RuntimeAbiActiveResponse =
         norito::json::from_slice(&bytes).expect("decode json");
     assert_eq!(active.abi_version, 1);
@@ -2143,9 +2308,7 @@ async fn runtime_handlers_ok_without_token_and_rate_limit() {
             .await
             .expect("ok");
     assert_eq!(resp.status(), axum::http::StatusCode::OK);
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .expect("body");
+    let bytes = response_bytes(resp, "body").await;
     let hash: crate::runtime::RuntimeAbiHashResponse =
         norito::json::from_slice(&bytes).expect("decode json");
     assert_eq!(hash.policy, "V1");
@@ -2168,18 +2331,9 @@ async fn explorer_transaction_detail_not_found_returns_json_response() {
     .await
     .expect("explorer detail handler should map errors to HTTP responses");
 
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        response
-            .headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok()),
-        Some("application/json")
-    );
+    assert_response_content_type(&response, StatusCode::NOT_FOUND, "application/json");
 
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("response body");
+    let bytes = response_bytes(response, "response body").await;
     let _payload: norito::json::Value =
         norito::json::from_slice(&bytes).expect("json error payload");
 }
@@ -2200,18 +2354,9 @@ async fn explorer_instruction_detail_not_found_returns_json_response() {
     .await
     .expect("explorer instruction detail handler should map errors to HTTP responses");
 
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        response
-            .headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok()),
-        Some("application/json")
-    );
+    assert_response_content_type(&response, StatusCode::NOT_FOUND, "application/json");
 
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("response body");
+    let bytes = response_bytes(response, "response body").await;
     let _payload: norito::json::Value =
         norito::json::from_slice(&bytes).expect("json error payload");
 }
@@ -2237,9 +2382,7 @@ async fn debug_witness_returns_json_body() {
         .expect("content type header");
     assert_eq!(content_type, "application/json");
 
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .expect("response body");
+    let bytes = response_bytes(resp, "response body").await;
     let _parsed: norito::json::Value = norito::json::from_slice(&bytes).expect("valid json");
 }
 
@@ -2250,37 +2393,10 @@ async fn torii_tx_rate_uses_config_and_queue_default() {
     cfg.torii.tx_burst_per_authority = Some(NonZeroU32::new(456).expect("nonzero tx burst"));
     cfg.torii.api_high_load_tx_threshold = None;
 
-    let (kiso, _child) = KisoHandle::start(cfg.clone());
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = Arc::new(IrohaState::new_for_testing(
-        World::default(),
-        kura.clone(),
-        query,
-    ));
-    let queue_cfg = iroha_config::parameters::actual::Queue {
-        capacity: NonZeroUsize::new(100).expect("queue capacity non-zero"),
-        capacity_per_user: NonZeroUsize::new(100).expect("queue per-user capacity non-zero"),
-        transaction_time_to_live: Duration::from_secs(60),
-        ..Default::default()
-    };
-    let queue_events: iroha_core::EventsSender = tokio::sync::broadcast::channel(1).0;
-    let queue = Arc::new(Queue::from_config(queue_cfg, queue_events));
-    let (peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
-    let _ = peers_tx;
-    let torii = Torii::new_with_handle(
+    let (torii, _child, _state) = torii_from_config_for_test(
         ChainId::from("tx-rate-test"),
-        kiso,
-        cfg.torii.clone(),
-        queue,
-        tokio::sync::broadcast::channel(1).0,
-        LiveQueryStore::start_test(),
-        kura,
-        state,
-        cfg.common.key_pair.clone(),
-        OnlinePeersProvider::new(peers_rx),
-        None,
-        routing::MaybeTelemetry::disabled(),
+        cfg,
+        routing::MaybeTelemetry::disabled().into(),
     );
 
     assert_eq!(torii.tx_rate_per_authority_per_sec.unwrap().get(), 123);
@@ -2304,38 +2420,10 @@ async fn torii_ram_lfe_uses_config_runtime() {
         }],
     });
 
-    let (kiso, _child) = KisoHandle::start(cfg.clone());
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = Arc::new(IrohaState::new_for_testing(
-        World::default(),
-        kura.clone(),
-        query,
-    ));
-    let queue_cfg = iroha_config::parameters::actual::Queue {
-        capacity: NonZeroUsize::new(100).expect("queue capacity non-zero"),
-        capacity_per_user: NonZeroUsize::new(100).expect("queue per-user capacity non-zero"),
-        transaction_time_to_live: Duration::from_secs(60),
-        ..Default::default()
-    };
-    let queue_events: iroha_core::EventsSender = tokio::sync::broadcast::channel(1).0;
-    let queue = Arc::new(Queue::from_config(queue_cfg, queue_events));
-    let (peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
-    let _ = peers_tx;
-
-    let torii = Torii::new_with_handle(
+    let (torii, _child, _state) = torii_from_config_for_test(
         ChainId::from("identifier-resolver-config-test"),
-        kiso,
-        cfg.torii.clone(),
-        queue,
-        tokio::sync::broadcast::channel(1).0,
-        LiveQueryStore::start_test(),
-        kura,
-        state,
-        cfg.common.key_pair.clone(),
-        OnlinePeersProvider::new(peers_rx),
-        None,
-        routing::MaybeTelemetry::disabled(),
+        cfg,
+        routing::MaybeTelemetry::disabled().into(),
     );
 
     assert!(
@@ -2416,6 +2504,33 @@ fn install_single_slot_transaction_queue(app: &mut SharedAppState) {
     app_mut.high_load_tx_threshold = usize::MAX;
 }
 
+fn log_transaction_for_test(
+    chain_id: &ChainId,
+    keypair: &KeyPair,
+    message: &str,
+) -> SignedTransaction {
+    TransactionBuilder::new(
+        chain_id.clone(),
+        AccountId::new(keypair.public_key().clone()),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([Log::new(Level::INFO, message.to_owned())])
+    .sign(keypair.private_key())
+}
+
+async fn post_transaction_for_test(
+    app: &SharedAppState,
+    transaction: &SignedTransaction,
+) -> Result<Response, Error> {
+    super::handler_post_transaction(
+        State(app.clone()),
+        HeaderMap::new(),
+        None,
+        versioned_signed_for_test(transaction),
+    )
+    .await
+}
+
 fn transaction_with_invalid_signature_for_test(mut tx: SignedTransaction) -> SignedTransaction {
     let mut signature = tx.signature().payload().payload().to_vec();
     let last = signature
@@ -2443,22 +2558,9 @@ async fn handler_post_transaction_uses_tx_rate_limiter() {
         Algorithm::Ed25519,
         "derive post-transaction rate-limit fixture key",
     );
-    let authority = AccountId::new(keypair.public_key().clone());
     let chain = (*app.chain_id).clone();
-    let tx1 = TransactionBuilder::new(
-        chain.clone(),
-        authority.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Log::new(Level::INFO, "rate-limit-1".to_string())])
-    .sign(keypair.private_key());
-    let tx2 = TransactionBuilder::new(
-        chain,
-        authority,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Log::new(Level::INFO, "rate-limit-2".to_string())])
-    .sign(keypair.private_key());
+    let tx1 = log_transaction_for_test(&chain, &keypair, "rate-limit-1");
+    let tx2 = log_transaction_for_test(&chain, &keypair, "rate-limit-2");
     let headers = HeaderMap::new();
     let submitted_hash = tx1.hash().to_string();
 
@@ -2472,26 +2574,14 @@ async fn handler_post_transaction_uses_tx_rate_limiter() {
     .expect("accepted");
     let ok_response = ok.into_response();
     assert_eq!(ok_response.status(), StatusCode::ACCEPTED);
-    let hash_header = ok_response
-        .headers()
-        .get("x-iroha-transaction-hash")
-        .and_then(|value| value.to_str().ok())
+    let hash_header = header_text(ok_response.headers(), "x-iroha-transaction-hash")
         .expect("transaction hash header must be present");
     assert_eq!(hash_header, submitted_hash);
-    let lane_header = ok_response
-        .headers()
-        .get("x-iroha-route-lane-id")
-        .and_then(|value| value.to_str().ok())
+    let lane_header = header_text(ok_response.headers(), "x-iroha-route-lane-id")
         .expect("route lane header must be present");
-    let dataspace_header = ok_response
-        .headers()
-        .get("x-iroha-route-dataspace-id")
-        .and_then(|value| value.to_str().ok())
+    let dataspace_header = header_text(ok_response.headers(), "x-iroha-route-dataspace-id")
         .expect("route dataspace header must be present");
-    let routed_by = ok_response
-        .headers()
-        .get("x-iroha-routed-by")
-        .and_then(|value| value.to_str().ok())
+    let routed_by = header_text(ok_response.headers(), "x-iroha-routed-by")
         .expect("routed-by header must be present");
     assert!(!lane_header.trim().is_empty());
     assert!(!dataspace_header.trim().is_empty());
@@ -2526,22 +2616,9 @@ async fn handler_post_transaction_reports_full_queue_before_rate_limit() {
         Algorithm::Ed25519,
         "derive queue-before-rate-limit fixture key",
     );
-    let authority = AccountId::new(keypair.public_key().clone());
     let chain = (*app.chain_id).clone();
-    let tx1 = TransactionBuilder::new(
-        chain.clone(),
-        authority.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Log::new(Level::INFO, "queue-before-rate-1".to_string())])
-    .sign(keypair.private_key());
-    let tx2 = TransactionBuilder::new(
-        chain,
-        authority,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Log::new(Level::INFO, "queue-before-rate-2".to_string())])
-    .sign(keypair.private_key());
+    let tx1 = log_transaction_for_test(&chain, &keypair, "queue-before-rate-1");
+    let tx2 = log_transaction_for_test(&chain, &keypair, "queue-before-rate-2");
     let mut headers = HeaderMap::new();
     headers.insert("x-api-token", HeaderValue::from_static("queue-before-rate"));
 
@@ -2568,14 +2645,7 @@ async fn handler_post_transaction_reports_full_queue_before_rate_limit() {
         Err(err) => err,
     };
     let response = err.into_response();
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        response
-            .headers()
-            .get("x-iroha-reject-code")
-            .and_then(|value| value.to_str().ok()),
-        Some("PRTRY:QUEUE_FULL")
-    );
+    assert_response_rejection(&response, StatusCode::TOO_MANY_REQUESTS, "PRTRY:QUEUE_FULL");
 }
 
 #[tokio::test]
@@ -2601,20 +2671,8 @@ async fn handler_post_transaction_uses_authenticated_api_token_rate_limit_key() 
         "derive second post-transaction API-token fixture key",
     );
     let chain = (*app.chain_id).clone();
-    let tx1 = TransactionBuilder::new(
-        chain.clone(),
-        AccountId::new(first_keypair.public_key().clone()),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Log::new(Level::INFO, "token-rate-limit-1".to_string())])
-    .sign(first_keypair.private_key());
-    let tx2 = TransactionBuilder::new(
-        chain,
-        AccountId::new(second_keypair.public_key().clone()),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Log::new(Level::INFO, "token-rate-limit-2".to_string())])
-    .sign(second_keypair.private_key());
+    let tx1 = log_transaction_for_test(&chain, &first_keypair, "token-rate-limit-1");
+    let tx2 = log_transaction_for_test(&chain, &second_keypair, "token-rate-limit-2");
     let mut headers = HeaderMap::new();
     headers.insert("x-api-token", HeaderValue::from_static("shared-token"));
 
@@ -2653,24 +2711,12 @@ async fn handler_post_transaction_reuses_resolved_route_for_enqueue() {
         Algorithm::Ed25519,
         "derive post-transaction route-cache fixture key",
     );
-    let authority = AccountId::new(keypair.public_key().clone());
-    let transaction = TransactionBuilder::new(
-        (*app.chain_id).clone(),
-        authority,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Log::new(Level::INFO, "route-cache-submit".to_string())])
-    .sign(keypair.private_key());
+    let transaction = log_transaction_for_test(&app.chain_id, &keypair, "route-cache-submit");
 
-    let response = super::handler_post_transaction(
-        State(app.clone()),
-        HeaderMap::new(),
-        None,
-        versioned_signed_for_test(&transaction),
-    )
-    .await
-    .expect("accepted")
-    .into_response();
+    let response = post_transaction_for_test(&app, &transaction)
+        .await
+        .expect("accepted")
+        .into_response();
 
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert_eq!(app.queue.active_len(), 1);
@@ -2693,14 +2739,7 @@ async fn handler_post_transaction_entrypoint_accepts_external_entrypoint() {
         Algorithm::Ed25519,
         "derive entrypoint external fixture key",
     );
-    let authority = AccountId::new(keypair.public_key().clone());
-    let transaction = TransactionBuilder::new(
-        (*app.chain_id).clone(),
-        authority,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Log::new(Level::INFO, "entrypoint-submit".to_string())])
-    .sign(keypair.private_key());
+    let transaction = log_transaction_for_test(&app.chain_id, &keypair, "entrypoint-submit");
     let entrypoint = TransactionEntrypoint::External(transaction);
 
     let response = super::handler_post_transaction_entrypoint(
@@ -2714,15 +2753,9 @@ async fn handler_post_transaction_entrypoint_accepts_external_entrypoint() {
     .into_response();
 
     assert_eq!(response.status(), StatusCode::ACCEPTED);
-    let entrypoint_hash = response
-        .headers()
-        .get("x-iroha-entrypoint-hash")
-        .and_then(|value| value.to_str().ok())
+    let entrypoint_hash = header_text(response.headers(), "x-iroha-entrypoint-hash")
         .expect("entrypoint hash header must be present");
-    let tx_hash = response
-        .headers()
-        .get("x-iroha-transaction-hash")
-        .and_then(|value| value.to_str().ok())
+    let tx_hash = header_text(response.headers(), "x-iroha-transaction-hash")
         .expect("transaction hash header must be present");
     assert_eq!(tx_hash, entrypoint_hash);
     assert_eq!(app.queue.active_len(), 1);
@@ -2738,17 +2771,8 @@ async fn handler_post_transaction_entrypoint_reuses_resolved_route_for_enqueue()
         Algorithm::Ed25519,
         "derive entrypoint route-cache fixture key",
     );
-    let authority = AccountId::new(keypair.public_key().clone());
-    let transaction = TransactionBuilder::new(
-        (*app.chain_id).clone(),
-        authority,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Log::new(
-        Level::INFO,
-        "entrypoint-route-cache-submit".to_string(),
-    )])
-    .sign(keypair.private_key());
+    let transaction =
+        log_transaction_for_test(&app.chain_id, &keypair, "entrypoint-route-cache-submit");
     let entrypoint = TransactionEntrypoint::External(transaction);
 
     let response = super::handler_post_transaction_entrypoint(

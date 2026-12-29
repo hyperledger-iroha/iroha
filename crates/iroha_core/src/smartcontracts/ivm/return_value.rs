@@ -1946,6 +1946,37 @@ mod tests {
         }
     }
 
+    fn option_of(kind: EntrypointValueKindV1) -> EntrypointValueTypeV1 {
+        EntrypointValueTypeV1 {
+            nodes: vec![
+                EntrypointValueTypeNodeV1::Option,
+                EntrypointValueTypeNodeV1::Leaf(kind),
+            ],
+        }
+    }
+
+    fn option_none(vm: &mut IVM) -> u64 {
+        ivm::sum::allocate_words(vm, SumLayoutV1::option(1).expect("Option layout"), 0, &[])
+            .expect("Option::none")
+    }
+
+    fn nested_return_vm(label_payload: &[u8]) -> IVM {
+        let mut vm = IVM::new(10_000);
+        let label = input_tlv(&mut vm, PointerType::Blob, label_payload);
+        let maybe = option_none(&mut vm);
+        let outcome = ivm::sum::allocate_words(
+            &mut vm,
+            SumLayoutV1::try_new(2, 1).expect("Result layout"),
+            1,
+            &[1],
+        )
+        .expect("Result::ok");
+        for (offset, value) in [maybe, outcome, label].into_iter().enumerate() {
+            vm.set_register(FIRST_RETURN_REGISTER + offset, value);
+        }
+        vm
+    }
+
     #[test]
     fn return_record_codec_is_ambient_independent_and_rejects_alternate_layout() {
         let schema = leaf(EntrypointValueKindV1::Blob);
@@ -2194,25 +2225,7 @@ mod tests {
     #[test]
     fn nested_struct_option_and_result_render_exact_json() {
         let schema = nested_schema();
-        let mut vm = IVM::new(10_000);
-        let label = input_tlv(&mut vm, PointerType::Blob, "言挙げ".as_bytes());
-        let maybe = ivm::sum::allocate_words(
-            &mut vm,
-            SumLayoutV1::option(1).expect("Option layout"),
-            0,
-            &[],
-        )
-        .expect("Option::none");
-        let outcome = ivm::sum::allocate_words(
-            &mut vm,
-            SumLayoutV1::try_new(2, 1).expect("Result layout"),
-            1,
-            &[1],
-        )
-        .expect("Result::ok");
-        for (offset, value) in [maybe, outcome, label].into_iter().enumerate() {
-            vm.set_register(FIRST_RETURN_REGISTER + offset, value);
-        }
+        let vm = nested_return_vm("言挙げ".as_bytes());
         let value = decode_entrypoint_return(&vm, &schema).expect("decode exact nested return");
         assert_eq!(
             value,
@@ -2227,25 +2240,7 @@ mod tests {
     #[test]
     fn typed_return_record_roundtrips_and_binds_the_exact_schema() {
         let schema = nested_schema();
-        let mut vm = IVM::new(10_000);
-        let label = input_tlv(&mut vm, PointerType::Blob, b"label");
-        let maybe = ivm::sum::allocate_words(
-            &mut vm,
-            SumLayoutV1::option(1).expect("Option layout"),
-            0,
-            &[],
-        )
-        .expect("Option::none");
-        let outcome = ivm::sum::allocate_words(
-            &mut vm,
-            SumLayoutV1::try_new(2, 1).expect("Result layout"),
-            1,
-            &[1],
-        )
-        .expect("Result::ok");
-        for (offset, value) in [maybe, outcome, label].into_iter().enumerate() {
-            vm.set_register(FIRST_RETURN_REGISTER + offset, value);
-        }
+        let vm = nested_return_vm(b"label");
         let record = encode_entrypoint_return_record(&vm, &schema).expect("encode typed record");
         let encoded = norito::to_bytes(&record).expect("encode record Norito");
         let decoded: EntrypointReturnRecordV1 =
@@ -2469,12 +2464,7 @@ mod tests {
 
     #[test]
     fn inactive_return_record_branches_reject_hidden_atoms() {
-        let option_schema = EntrypointValueTypeV1 {
-            nodes: vec![
-                EntrypointValueTypeNodeV1::Option,
-                EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Blob),
-            ],
-        };
+        let option_schema = option_of(EntrypointValueKindV1::Blob);
         let option_record = EntrypointReturnRecordV1 {
             schema_hash: schema_hash(&option_schema).expect("Option schema hash"),
             atoms: vec![
@@ -2555,12 +2545,7 @@ mod tests {
             Err(EntrypointReturnDecodeError::NonCanonicalBit { role: "bool", .. })
         ));
 
-        let option_int = EntrypointValueTypeV1 {
-            nodes: vec![
-                EntrypointValueTypeNodeV1::Option,
-                EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
-            ],
-        };
+        let option_int = option_of(EntrypointValueKindV1::Int);
         let forged = ivm::sum::allocate_words(
             &mut vm,
             SumLayoutV1::option(1).expect("Option layout"),
@@ -2574,13 +2559,7 @@ mod tests {
             decode_entrypoint_return(&vm, &option_int),
             Err(EntrypointReturnDecodeError::InvalidValue { kind: "Option", .. })
         ));
-        let none = ivm::sum::allocate_words(
-            &mut vm,
-            SumLayoutV1::option(1).expect("Option layout"),
-            0,
-            &[],
-        )
-        .expect("Option::none");
+        let none = option_none(&mut vm);
         vm.set_register(FIRST_RETURN_REGISTER, none);
         vm.store_u64(none + 8, 99)
             .expect("forge inactive Option storage");
@@ -2599,21 +2578,10 @@ mod tests {
 
     #[test]
     fn private_inactive_words_are_ignored_but_active_words_are_rejected() {
-        let option_string = EntrypointValueTypeV1 {
-            nodes: vec![
-                EntrypointValueTypeNodeV1::Option,
-                EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::String),
-            ],
-        };
+        let option_string = option_of(EntrypointValueKindV1::String);
         let mut vm = IVM::new(10_000);
         vm.set_zk_mode(true);
-        let none = ivm::sum::allocate_words(
-            &mut vm,
-            SumLayoutV1::option(1).expect("Option layout"),
-            0,
-            &[],
-        )
-        .expect("Option::none");
+        let none = option_none(&mut vm);
         vm.set_register(FIRST_RETURN_REGISTER, none);
         vm.set_register(FIRST_RETURN_REGISTER + 1, 0);
         vm.registers.set_tag(FIRST_RETURN_REGISTER + 1, true);

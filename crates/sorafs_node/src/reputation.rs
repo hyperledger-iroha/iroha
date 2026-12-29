@@ -1240,6 +1240,16 @@ pub struct ReputationIngestService {
 }
 
 impl ReputationIngestService {
+    #[inline]
+    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, RuntimeState>, ReputationIngestError> {
+        if self.durability_poisoned.load(Ordering::Acquire) {
+            return Err(ReputationIngestError::CheckpointDurabilityUncertain);
+        }
+        self.state
+            .lock()
+            .map_err(|_| ReputationIngestError::RuntimePoisoned)
+    }
+
     /// Open the durable projector and reconcile a crash-staged batch.
     ///
     /// # Errors
@@ -1291,13 +1301,7 @@ impl ReputationIngestService {
         &self,
         batch: ReputationFinalizedBatchV1,
     ) -> Result<ReputationIngestOutcomeV1, ReputationIngestError> {
-        if self.durability_poisoned.load(Ordering::Acquire) {
-            return Err(ReputationIngestError::CheckpointDurabilityUncertain);
-        }
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| ReputationIngestError::RuntimePoisoned)?;
+        let mut state = self.lock_state()?;
         if state.checkpoint.pending.is_some() {
             self.reconcile_pending_locked(&mut state, false)?;
         }
@@ -1347,13 +1351,7 @@ impl ReputationIngestService {
     pub fn unsigned_signing_material(
         &self,
     ) -> Result<ReputationUnsignedSigningMaterialV1, ReputationIngestError> {
-        if self.durability_poisoned.load(Ordering::Acquire) {
-            return Err(ReputationIngestError::CheckpointDurabilityUncertain);
-        }
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| ReputationIngestError::RuntimePoisoned)?;
+        let state = self.lock_state()?;
         let checkpoint = &state.checkpoint;
         if checkpoint.pending.is_some() {
             saturating_increment(&self.metrics.incomplete_material_rejections);
@@ -1386,13 +1384,7 @@ impl ReputationIngestService {
     pub fn enqueue_unsigned_signing_material(
         &self,
     ) -> Result<ReputationMaterialEnqueueOutcomeV1, ReputationIngestError> {
-        if self.durability_poisoned.load(Ordering::Acquire) {
-            return Err(ReputationIngestError::CheckpointDurabilityUncertain);
-        }
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| ReputationIngestError::RuntimePoisoned)?;
+        let mut state = self.lock_state()?;
         if state.checkpoint.pending.is_some() {
             self.reconcile_pending_locked(&mut state, false)?;
         }
@@ -1443,13 +1435,7 @@ impl ReputationIngestService {
     pub fn unsigned_material_delivery(
         &self,
     ) -> Result<Option<ReputationUnsignedMaterialDeliveryV1>, ReputationIngestError> {
-        if self.durability_poisoned.load(Ordering::Acquire) {
-            return Err(ReputationIngestError::CheckpointDurabilityUncertain);
-        }
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| ReputationIngestError::RuntimePoisoned)?;
+        let state = self.lock_state()?;
         let Some(entry) = &state.checkpoint.material_outbox else {
             return Ok(None);
         };
@@ -1475,13 +1461,7 @@ impl ReputationIngestService {
     pub fn unsigned_material_acknowledgement(
         &self,
     ) -> Result<Option<ReputationUnsignedMaterialAcknowledgementV1>, ReputationIngestError> {
-        if self.durability_poisoned.load(Ordering::Acquire) {
-            return Err(ReputationIngestError::CheckpointDurabilityUncertain);
-        }
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| ReputationIngestError::RuntimePoisoned)?;
+        let state = self.lock_state()?;
         Ok(state.checkpoint.material_acknowledgement)
     }
 
@@ -1502,13 +1482,7 @@ impl ReputationIngestService {
         if sequence == 0 || material_digest == [0; 32] || failure_receipt == [0; 32] {
             return Err(ReputationIngestError::InvalidDeliveryReceipt);
         }
-        if self.durability_poisoned.load(Ordering::Acquire) {
-            return Err(ReputationIngestError::CheckpointDurabilityUncertain);
-        }
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| ReputationIngestError::RuntimePoisoned)?;
+        let mut state = self.lock_state()?;
         let entry = state
             .checkpoint
             .material_outbox
@@ -1588,13 +1562,7 @@ impl ReputationIngestService {
         if sequence == 0 || material_digest == [0; 32] {
             return Err(ReputationIngestError::InvalidDeliveryReceipt);
         }
-        if self.durability_poisoned.load(Ordering::Acquire) {
-            return Err(ReputationIngestError::CheckpointDurabilityUncertain);
-        }
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| ReputationIngestError::RuntimePoisoned)?;
+        let mut state = self.lock_state()?;
         let verified_at_unix =
             checked_unix_millis_to_seconds(state.checkpoint.latest_finalized_at_unix_ms)
                 .ok_or(ReputationIngestError::InvalidCheckpoint)?;
@@ -1670,13 +1638,7 @@ impl ReputationIngestService {
     pub fn committed_feed_cursors(
         &self,
     ) -> Result<Vec<ReputationCommittedFeedCursorV1>, ReputationIngestError> {
-        if self.durability_poisoned.load(Ordering::Acquire) {
-            return Err(ReputationIngestError::CheckpointDurabilityUncertain);
-        }
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| ReputationIngestError::RuntimePoisoned)?;
+        let state = self.lock_state()?;
         Ok(ALL_COMMITTED_FEEDS
             .into_iter()
             .map(|feed| {
@@ -1697,13 +1659,7 @@ impl ReputationIngestService {
     ///
     /// Returns a runtime-lock or resource-conversion error.
     pub fn status(&self) -> Result<ReputationIngestStatusV1, ReputationIngestError> {
-        if self.durability_poisoned.load(Ordering::Acquire) {
-            return Err(ReputationIngestError::CheckpointDurabilityUncertain);
-        }
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| ReputationIngestError::RuntimePoisoned)?;
+        let state = self.lock_state()?;
         let target = state.checkpoint.latest_finalized;
         let missing = target.map_or(self.policy.required_sources, |target| {
             missing_sources(&state.checkpoint, self.policy.required_sources, target)
@@ -1753,13 +1709,7 @@ impl ReputationIngestService {
     ///
     /// Returns a runtime-lock or canonical encoding error.
     pub fn canonical_checkpoint_bytes(&self) -> Result<Vec<u8>, ReputationIngestError> {
-        if self.durability_poisoned.load(Ordering::Acquire) {
-            return Err(ReputationIngestError::CheckpointDurabilityUncertain);
-        }
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| ReputationIngestError::RuntimePoisoned)?;
+        let state = self.lock_state()?;
         norito::to_bytes(&state.checkpoint).map_err(|_| ReputationIngestError::CanonicalEncoding)
     }
 

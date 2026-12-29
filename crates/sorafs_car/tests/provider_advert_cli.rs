@@ -68,6 +68,13 @@ fn reviewed_key_args(fixture: &SigningFixture) -> Vec<String> {
     ]
 }
 
+fn run_provider_advert(args: Vec<String>, context: &str) -> std::process::Output {
+    cargo_bin_cmd!("sorafs_provider_advert")
+        .args(args)
+        .output()
+        .expect(context)
+}
+
 fn prepare_args(
     temp: &TempDir,
     fixture: &SigningFixture,
@@ -85,10 +92,7 @@ fn prepare_args(
 
 fn prepare_and_sign(temp: &TempDir, fixture: &SigningFixture, prefix: &str) -> (PathBuf, PathBuf) {
     let (args, payload_path, _) = prepare_args(temp, fixture, &format!("{prefix}.signing-payload"));
-    let output = cargo_bin_cmd!("sorafs_provider_advert")
-        .args(args)
-        .output()
-        .expect("prepare provider advert signing payload");
+    let output = run_provider_advert(args, "prepare provider advert signing payload");
     assert!(
         output.status.success(),
         "prepare failed: {}",
@@ -124,6 +128,27 @@ fn emit_args(
     (args, advert_path, report_path)
 }
 
+fn assert_prepare_arg_rejected(bad_arg: String, expected: &str) {
+    let temp = tempdir().expect("tempdir");
+    let fixture = signing_fixture(&temp, 0x33, "provider");
+    let (mut args, payload_path, report_path) =
+        prepare_args(&temp, &fixture, "provider.signing-payload");
+    args.push(bad_arg.clone());
+
+    let output = run_provider_advert(args, "run provider advert builder");
+    assert!(
+        !output.status.success(),
+        "provider advert unexpectedly succeeded for {bad_arg}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(expected),
+        "expected {expected:?} for {bad_arg}, got: {stderr}"
+    );
+    assert!(!payload_path.exists());
+    assert!(!report_path.exists());
+}
+
 #[test]
 fn provider_advert_external_signing_round_trip_is_deterministic() {
     let first = tempdir().expect("first tempdir");
@@ -151,10 +176,7 @@ fn provider_advert_external_signing_round_trip_is_deterministic() {
         &first_signature,
         "provider",
     );
-    let first_output = cargo_bin_cmd!("sorafs_provider_advert")
-        .args(first_args)
-        .output()
-        .expect("emit first provider advert");
+    let first_output = run_provider_advert(first_args, "emit first provider advert");
     assert!(
         first_output.status.success(),
         "first emit failed: {}",
@@ -168,10 +190,7 @@ fn provider_advert_external_signing_round_trip_is_deterministic() {
         &second_signature,
         "provider",
     );
-    let second_output = cargo_bin_cmd!("sorafs_provider_advert")
-        .args(second_args)
-        .output()
-        .expect("emit second provider advert");
+    let second_output = run_provider_advert(second_args, "emit second provider advert");
     assert!(
         second_output.status.success(),
         "second emit failed: {}",
@@ -218,10 +237,7 @@ fn provider_advert_emit_rejects_unsigned_production_output() {
     args.extend(reviewed_key_args(&fixture));
     args.push(format!("--signing-payload-file={}", payload_path.display()));
     args.push(format!("--advert-out={}", advert_path.display()));
-    let output = cargo_bin_cmd!("sorafs_provider_advert")
-        .args(args)
-        .output()
-        .expect("run unsigned provider advert");
+    let output = run_provider_advert(args, "run unsigned provider advert");
 
     assert!(!output.status.success(), "unsigned emit must fail closed");
     assert!(
@@ -245,10 +261,7 @@ fn provider_advert_cli_rejects_direct_software_signing_options() {
         let (mut args, payload_path, report_path) =
             prepare_args(&temp, &fixture, "forbidden.signing-payload");
         args.push(forbidden.clone());
-        let output = cargo_bin_cmd!("sorafs_provider_advert")
-            .args(args)
-            .output()
-            .expect("run forbidden software signing option");
+        let output = run_provider_advert(args, "run forbidden software signing option");
         assert!(!output.status.success(), "{forbidden} must fail closed");
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("unknown option"),
@@ -273,10 +286,7 @@ fn provider_advert_cli_rejects_wrong_key_fingerprint_and_signature() {
         .find(|arg| arg.starts_with("--public-key-fingerprint-sha256="))
         .expect("fingerprint argument");
     *fingerprint_arg = format!("--public-key-fingerprint-sha256={}", repeated_hex("00", 32));
-    let output = cargo_bin_cmd!("sorafs_provider_advert")
-        .args(wrong_fingerprint_args)
-        .output()
-        .expect("run wrong fingerprint");
+    let output = run_provider_advert(wrong_fingerprint_args, "run wrong fingerprint");
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("reviewed fingerprint"),
@@ -293,10 +303,7 @@ fn provider_advert_cli_rejects_wrong_key_fingerprint_and_signature() {
         &signature_path,
         "wrong-key",
     );
-    let output = cargo_bin_cmd!("sorafs_provider_advert")
-        .args(wrong_key_args)
-        .output()
-        .expect("run wrong key");
+    let output = run_provider_advert(wrong_key_args, "run wrong key");
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("reviewed external signing payload"),
@@ -320,10 +327,7 @@ fn provider_advert_cli_rejects_wrong_key_fingerprint_and_signature() {
         &wrong_signature_path,
         "wrong-signature",
     );
-    let output = cargo_bin_cmd!("sorafs_provider_advert")
-        .args(wrong_signature_args)
-        .output()
-        .expect("run wrong signature");
+    let output = run_provider_advert(wrong_signature_args, "run wrong signature");
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("signature validation failed"),
@@ -343,10 +347,7 @@ fn provider_advert_cli_rejects_malformed_signature() {
     let (args, advert_path, _) =
         emit_args(&temp, &fixture, &payload_path, &signature_path, "malformed");
 
-    let output = cargo_bin_cmd!("sorafs_provider_advert")
-        .args(args)
-        .output()
-        .expect("run malformed signature");
+    let output = run_provider_advert(args, "run malformed signature");
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("exactly 64 raw bytes"),
@@ -371,10 +372,7 @@ fn provider_advert_cli_rejects_symlink_and_hardlink_inputs() {
         fingerprint: fixture.fingerprint.clone(),
     };
     let (args, payload_path, _) = prepare_args(&temp, &symlink_fixture, "symlink.payload");
-    let output = cargo_bin_cmd!("sorafs_provider_advert")
-        .args(args)
-        .output()
-        .expect("run symlink input");
+    let output = run_provider_advert(args, "run symlink input");
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("direct regular file"),
@@ -386,10 +384,7 @@ fn provider_advert_cli_rejects_symlink_and_hardlink_inputs() {
     let hardlink_path = temp.path().join("hardlinked.pub");
     fs::hard_link(&fixture.public_key_path, &hardlink_path).expect("create public-key hard link");
     let (args, payload_path, _) = prepare_args(&temp, &fixture, "hardlink.payload");
-    let output = cargo_bin_cmd!("sorafs_provider_advert")
-        .args(args)
-        .output()
-        .expect("run hardlink input");
+    let output = run_provider_advert(args, "run hardlink input");
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("exactly one hard link"),
@@ -427,28 +422,7 @@ fn provider_advert_cli_rejects_noncanonical_hex_before_outputs() {
             "lowercase even-length hex",
         ),
     ] {
-        let temp = tempdir().expect("tempdir");
-        let fixture = signing_fixture(&temp, 0x33, "provider");
-        let (mut args, payload_path, report_path) =
-            prepare_args(&temp, &fixture, "provider.signing-payload");
-        args.push(bad_arg.clone());
-
-        let output = cargo_bin_cmd!("sorafs_provider_advert")
-            .args(args)
-            .output()
-            .expect("run provider advert builder");
-
-        assert!(
-            !output.status.success(),
-            "provider advert unexpectedly succeeded for {bad_arg}"
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains(expected),
-            "expected {expected:?} for {bad_arg}, got: {stderr}"
-        );
-        assert!(!payload_path.exists());
-        assert!(!report_path.exists());
+        assert_prepare_arg_rejected(bad_arg, expected);
     }
 }
 
@@ -484,27 +458,6 @@ fn provider_advert_cli_rejects_v1_selector_aliases_before_outputs() {
             "expected boolean true|false",
         ),
     ] {
-        let temp = tempdir().expect("tempdir");
-        let fixture = signing_fixture(&temp, 0x33, "provider");
-        let (mut args, payload_path, report_path) =
-            prepare_args(&temp, &fixture, "provider.signing-payload");
-        args.push(bad_arg.to_string());
-
-        let output = cargo_bin_cmd!("sorafs_provider_advert")
-            .args(args)
-            .output()
-            .expect("run provider advert builder");
-
-        assert!(
-            !output.status.success(),
-            "provider advert unexpectedly succeeded for {bad_arg}"
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains(expected),
-            "expected {expected:?} for {bad_arg}, got: {stderr}"
-        );
-        assert!(!payload_path.exists());
-        assert!(!report_path.exists());
+        assert_prepare_arg_rejected(bad_arg.to_owned(), expected);
     }
 }

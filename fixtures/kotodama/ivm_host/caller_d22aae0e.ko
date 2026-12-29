@@ -1,0 +1,4 @@
+
+seiyaku Caller {
+  view fn main() -> int { return 0; }
+}

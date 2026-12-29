@@ -1,0 +1,11 @@
+
+seiyaku BurnWithMemo {
+  kotoage fn burn_with_memo(
+    AccountId sender,
+    AssetDefinitionId settlement_asset,
+    quantity amount,
+    bytes memo
+  ) authorize("AssetTransferRole") {
+    ledger::asset::burn(account: sender, asset_definition: settlement_asset, amount: amount);
+  }
+}

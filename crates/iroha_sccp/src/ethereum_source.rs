@@ -2665,6 +2665,14 @@ mod tests {
             )
         }
 
+        fn receipt_with_topics(&self, topics: &[H256], data: &[u8]) -> Vec<u8> {
+            receipt_with_topics(self.emitter, topics, true, data, false)
+        }
+
+        fn assert_error(&self, receipt: &[u8], expected: EthereumNativeSourceErrorV1) {
+            assert_eq!(self.validate(receipt), Err(expected));
+        }
+
         fn canonical_data(&self) -> Vec<u8> {
             canonical_event_data(self.payload_hash, self.config_hash, self.payload)
         }
@@ -2679,13 +2687,13 @@ mod tests {
     #[test]
     fn receipt_rejects_failed_and_duplicate_transfer_events() {
         let fixture = ReceiptEventFixture::new();
-        assert_eq!(
-            fixture.validate(&fixture.receipt(false, false)),
-            Err(EthereumNativeSourceErrorV1::FailedReceipt)
+        fixture.assert_error(
+            &fixture.receipt(false, false),
+            EthereumNativeSourceErrorV1::FailedReceipt,
         );
-        assert_eq!(
-            fixture.validate(&fixture.receipt(true, true)),
-            Err(EthereumNativeSourceErrorV1::SourceEventLogMismatch)
+        fixture.assert_error(
+            &fixture.receipt(true, true),
+            EthereumNativeSourceErrorV1::SourceEventLogMismatch,
         );
     }
 
@@ -2694,73 +2702,52 @@ mod tests {
         let fixture = ReceiptEventFixture::new();
         let valid_data = fixture.canonical_data();
         let signature = keccak256(ETHEREUM_SOURCE_EVENT_SIGNATURE_V1);
-        for receipt in [
-            event_receipt(
-                [0x12; 20],
-                fixture.lane,
-                fixture.message_id,
-                fixture.digest,
-                fixture.payload_hash,
-                fixture.config_hash,
-                fixture.payload,
-                true,
-                false,
-            ),
-            event_receipt(
+        for (emitter, lane, message_id, digest) in [
+            ([0x12; 20], fixture.lane, fixture.message_id, fixture.digest),
+            (
                 fixture.emitter,
                 [0x23; 32],
                 fixture.message_id,
                 fixture.digest,
-                fixture.payload_hash,
-                fixture.config_hash,
-                fixture.payload,
-                true,
-                false,
             ),
-            event_receipt(
-                fixture.emitter,
-                fixture.lane,
-                [0x34; 32],
-                fixture.digest,
-                fixture.payload_hash,
-                fixture.config_hash,
-                fixture.payload,
-                true,
-                false,
-            ),
-            event_receipt(
+            (fixture.emitter, fixture.lane, [0x34; 32], fixture.digest),
+            (
                 fixture.emitter,
                 fixture.lane,
                 fixture.message_id,
                 [0x45; 32],
+            ),
+        ] {
+            let receipt = event_receipt(
+                emitter,
+                lane,
+                message_id,
+                digest,
                 fixture.payload_hash,
                 fixture.config_hash,
                 fixture.payload,
                 true,
                 false,
-            ),
-            receipt_with_topics(
-                fixture.emitter,
-                &[[0x99; 32], fixture.lane, fixture.message_id, fixture.digest],
-                true,
-                &valid_data,
-                false,
-            ),
-            receipt_with_topics(
-                fixture.emitter,
-                &[signature, fixture.lane, fixture.message_id],
-                true,
-                &valid_data,
-                false,
-            ),
-        ] {
-            assert_eq!(
-                fixture.validate(&receipt),
-                Err(EthereumNativeSourceErrorV1::SourceEventLogMismatch)
+            );
+            fixture.assert_error(
+                &receipt,
+                EthereumNativeSourceErrorV1::SourceEventLogMismatch,
             );
         }
-        let excessive_topics = receipt_with_topics(
-            fixture.emitter,
+        for receipt in [
+            fixture.receipt_with_topics(
+                &[[0x99; 32], fixture.lane, fixture.message_id, fixture.digest],
+                &valid_data,
+            ),
+            fixture
+                .receipt_with_topics(&[signature, fixture.lane, fixture.message_id], &valid_data),
+        ] {
+            fixture.assert_error(
+                &receipt,
+                EthereumNativeSourceErrorV1::SourceEventLogMismatch,
+            );
+        }
+        let excessive_topics = fixture.receipt_with_topics(
             &[
                 signature,
                 fixture.lane,
@@ -2768,13 +2755,11 @@ mod tests {
                 fixture.digest,
                 [0x77; 32],
             ],
-            true,
             &valid_data,
-            false,
         );
-        assert_eq!(
-            fixture.validate(&excessive_topics),
-            Err(EthereumNativeSourceErrorV1::MalformedReceipt)
+        fixture.assert_error(
+            &excessive_topics,
+            EthereumNativeSourceErrorV1::MalformedReceipt,
         );
     }
 
@@ -2786,57 +2771,45 @@ mod tests {
         for mutation in [64usize, 95, 96, valid_data.len() - 1] {
             let mut malformed_data = valid_data.clone();
             malformed_data[mutation] ^= 1;
-            let receipt = receipt_with_topics(
-                fixture.emitter,
+            let receipt = fixture.receipt_with_topics(
                 &[signature, fixture.lane, fixture.message_id, fixture.digest],
-                true,
                 &malformed_data,
-                false,
             );
-            assert_eq!(
-                fixture.validate(&receipt),
-                Err(EthereumNativeSourceErrorV1::SourceEventLogMismatch)
+            fixture.assert_error(
+                &receipt,
+                EthereumNativeSourceErrorV1::SourceEventLogMismatch,
             );
         }
         let mut trailing_data = valid_data;
         trailing_data.extend_from_slice(&[0; 32]);
-        let trailing_receipt = receipt_with_topics(
-            fixture.emitter,
+        let trailing_receipt = fixture.receipt_with_topics(
             &[signature, fixture.lane, fixture.message_id, fixture.digest],
-            true,
             &trailing_data,
-            false,
         );
-        assert_eq!(
-            fixture.validate(&trailing_receipt),
-            Err(EthereumNativeSourceErrorV1::SourceEventLogMismatch)
+        fixture.assert_error(
+            &trailing_receipt,
+            EthereumNativeSourceErrorV1::SourceEventLogMismatch,
         );
     }
 
     #[test]
     fn receipt_rejects_legacy_event_and_unknown_envelope_type() {
         let fixture = ReceiptEventFixture::new();
-        let old_event = receipt_with_topics(
-            fixture.emitter,
+        let old_event = fixture.receipt_with_topics(
             &[
                 keccak256(b"SccpSourceEvent(bytes32,bytes32)"),
                 fixture.lane,
                 fixture.digest,
             ],
-            true,
             &[],
-            false,
         );
-        assert_eq!(
-            fixture.validate(&old_event),
-            Err(EthereumNativeSourceErrorV1::SourceEventLogMismatch)
+        fixture.assert_error(
+            &old_event,
+            EthereumNativeSourceErrorV1::SourceEventLogMismatch,
         );
         let mut unknown_type = fixture.receipt(true, false);
         unknown_type[0] = 5;
-        assert_eq!(
-            fixture.validate(&unknown_type),
-            Err(EthereumNativeSourceErrorV1::MalformedReceipt)
-        );
+        fixture.assert_error(&unknown_type, EthereumNativeSourceErrorV1::MalformedReceipt);
     }
 
     #[test]

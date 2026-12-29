@@ -1,7 +1,6 @@
 //! A crate containing various derive macros for `iroha_data_model`
 // darling-generated code triggers this lint
 #![allow(clippy::needless_continue)]
-mod emitter_ext;
 mod enum_ref;
 mod event_set;
 mod has_origin;
@@ -11,6 +10,8 @@ mod registrable_builder;
 mod utils;
 
 use darling::{FromMeta, ast::NestedMeta};
+#[path = "../../iroha_derive_primitives/src/emitter_ext.rs"]
+mod emitter_ext;
 use emitter_ext::EmitterExt;
 use manyhow::{Emitter, Result, emit, manyhow};
 use proc_macro2::TokenStream;

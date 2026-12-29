@@ -54,34 +54,12 @@
         runtime
             .arm_live_clocks(start)
             .expect("arm runtime after preowning peer ingress");
-        let deadline = start + runtime.round_timeout();
-        let timeout_step = runtime
-            .step(deadline)
-            .expect("absolute deadline opens TimeoutVote signing");
-        runtime
-            .take_last_scheduler_ownership()
-            .expect("timeout retains exact scheduler ownership");
-        let RuntimeStep::Advanced(timeout_effects) = timeout_step else {
-            panic!("absolute deadline unexpectedly idled")
-        };
-        let timeout_ownership = runtime
-            .take_effect_ownership(timeout_effects.len())
-            .expect("TimeoutVote Sign retains its timeout root");
-        let [timeout_ownership] = timeout_ownership.as_slice() else {
-            panic!("TimeoutVote Sign has one exact owner")
-        };
-        let (sign_tag, signature_preimage) = match timeout_effects.as_slice() {
-            [
-                AdapterEffect::Sign {
-                    tag,
-                    request: SignRequest::TimeoutVote(vote),
-                },
-            ] => (*tag, vote.signature_preimage()),
-            effects => panic!("unexpected timeout effects: {effects:?}"),
-        };
-        runtime
-            .set_external_lifecycle_owners(vec![timeout_ownership.owner().clone()])
-            .expect("publish pending TimeoutVote signer owner");
+        let PendingTimeoutVote {
+            deadline,
+            sign_tag,
+            signature_preimage,
+            ownership: timeout_ownership,
+        } = open_timeout_vote_signing(&mut runtime, start);
 
         let first_physical_ordinal = first_ownership
             .physical_admission_ordinal()
@@ -162,7 +140,7 @@
             .payload()
             .to_vec();
         runtime
-            .enqueue_signature_with_owner(sign_tag, signature, timeout_ownership)
+            .enqueue_signature_with_owner(sign_tag, signature, &timeout_ownership)
             .expect("enqueue exact owned TimeoutVote completion");
         runtime
             .set_external_lifecycle_owners(Vec::new())
@@ -507,34 +485,12 @@
         runtime
             .arm_live_clocks(start)
             .expect("arm runtime before opening the shared signing fence");
-        let deadline = start + runtime.round_timeout();
-        let timeout_step = runtime
-            .step(deadline)
-            .expect("absolute deadline opens TimeoutVote signing");
-        runtime
-            .take_last_scheduler_ownership()
-            .expect("timeout retains exact scheduler ownership");
-        let RuntimeStep::Advanced(timeout_effects) = timeout_step else {
-            panic!("absolute deadline unexpectedly idled")
-        };
-        let timeout_ownership = runtime
-            .take_effect_ownership(timeout_effects.len())
-            .expect("TimeoutVote Sign retains its timeout root");
-        let [timeout_ownership] = timeout_ownership.as_slice() else {
-            panic!("TimeoutVote Sign has one exact owner")
-        };
-        let (sign_tag, signature_preimage) = match timeout_effects.as_slice() {
-            [
-                AdapterEffect::Sign {
-                    tag,
-                    request: SignRequest::TimeoutVote(vote),
-                },
-            ] => (*tag, vote.signature_preimage()),
-            effects => panic!("unexpected timeout effects: {effects:?}"),
-        };
-        runtime
-            .set_external_lifecycle_owners(vec![timeout_ownership.owner().clone()])
-            .expect("publish pending TimeoutVote signer owner");
+        let PendingTimeoutVote {
+            deadline,
+            sign_tag,
+            signature_preimage,
+            ownership: timeout_ownership,
+        } = open_timeout_vote_signing(&mut runtime, start);
 
         runtime
             .enqueue_network_with_ingress_ownership(target.clone(), target_ownership)
@@ -591,7 +547,7 @@
             .payload()
             .to_vec();
         runtime
-            .enqueue_signature_with_owner(sign_tag, signature, timeout_ownership)
+            .enqueue_signature_with_owner(sign_tag, signature, &timeout_ownership)
             .expect("enqueue the exact owned TimeoutVote completion");
         runtime
             .set_external_lifecycle_owners(Vec::new())
@@ -681,92 +637,13 @@
             RuntimeStep::Advanced(_)
         ));
 
-        let proposal = signed_runtime_proposal(&context, &keys, 0xE1);
-        runtime
-            .enqueue_network(proposal.clone())
-            .expect("enqueue authenticated proposal");
-        let proposal_effects = match runtime
-            .step_and_take_scheduler_ownership_for_test(before_timeout)
-            .expect("dispatch authenticated proposal")
-        {
-            RuntimeStep::Advanced(effects) => effects,
-            RuntimeStep::Idle => panic!("proposal dispatch unexpectedly idle"),
-        };
-        let (tag, manifest) = match proposal_effects.as_slice() {
-            [
-                AdapterEffect::FetchBody {
-                    tag,
-                    manifest: Some(manifest),
-                    ..
-                },
-            ] => (*tag, manifest.clone()),
-            effects => panic!("unexpected proposal effects: {effects:?}"),
-        };
-
-        runtime
-            .enqueue_body_available(tag, manifest.clone())
-            .expect("enqueue reconstructed body");
-        assert!(matches!(
-            runtime
-                .step_and_take_scheduler_ownership_for_test(before_timeout)
-                .expect("dispatch reconstructed body"),
-            RuntimeStep::Advanced(ref effects)
-                if matches!(effects.as_slice(), [AdapterEffect::StoreBody { .. }])
-        ));
-        let durable = DurableBodyReceipt::for_test(
-            context.id(),
-            manifest.round,
-            manifest.subject,
-            HashOf::new(&manifest),
-        );
-        runtime
-            .enqueue_body_stored(tag, manifest.round, manifest.subject, durable.clone())
-            .expect("enqueue durable-body completion");
-        assert!(matches!(
-            runtime
-                .step_and_take_scheduler_ownership_for_test(before_timeout)
-                .expect("dispatch durable-body completion"),
-            RuntimeStep::Advanced(ref effects)
-                if matches!(effects.as_slice(), [AdapterEffect::ValidateBody { .. }])
-        ));
-        runtime
-            .enqueue_validation_succeeded(
-                tag,
-                manifest.round,
-                manifest.subject,
-                ValidatedBodyReceipt::for_test(durable),
-            )
-            .expect("enqueue validated-body completion");
-        let validation_step = runtime
-            .step(before_timeout)
-            .expect("dispatch validated-body completion");
-        runtime
-            .take_last_scheduler_ownership()
-            .expect("validation retains exact scheduler ownership");
-        let RuntimeStep::Advanced(validation_effects) = validation_step else {
-            panic!("validation dispatch unexpectedly idle")
-        };
-        let prepare_effect_ownership = runtime
-            .take_effect_ownership(validation_effects.len())
-            .expect("Prepare signature request retains its lifecycle owner");
-        let (prepare_sign_tag, prepare_signature_preimage) = match validation_effects.as_slice() {
-            [
-                AdapterEffect::Sign {
-                    tag,
-                    request: SignRequest::Vote(vote),
-                },
-            ] if vote.phase == wire::GlobalPhase::Prepare
-                && vote.round == manifest.round
-                && vote.subject == manifest.subject =>
-            {
-                (*tag, vote.signature_preimage())
-            }
-            effects => panic!("unexpected validation effects: {effects:?}"),
-        };
-        assert_eq!(prepare_effect_ownership.len(), 1);
-        runtime
-            .set_external_lifecycle_owners(vec![prepare_effect_ownership[0].owner().clone()])
-            .expect("publish pending Prepare signer owner");
+        let PendingPrepareVote {
+            proposal,
+            manifest,
+            sign_tag: prepare_sign_tag,
+            signature_preimage: prepare_signature_preimage,
+            ownership: prepare_effect_ownership,
+        } = drive_proposal_to_prepare_vote(&mut runtime, &context, &keys, 0xE1, before_timeout);
 
         // The body pipeline leaves the fair-ingress cursor at Progress. An
         // exact authenticated retransmission is consumed below the reducer
@@ -802,7 +679,7 @@
             .enqueue_signature_with_owner(
                 prepare_sign_tag,
                 prepare_signature,
-                &prepare_effect_ownership[0],
+                &prepare_effect_ownership,
             )
             .expect("enqueue exact Prepare signature completion");
         runtime
@@ -900,92 +777,13 @@
             RuntimeStep::Advanced(_)
         ));
 
-        let proposal = signed_runtime_proposal(&context, &keys, 0xE1);
-        runtime
-            .enqueue_network(proposal)
-            .expect("enqueue authenticated proposal");
-        let proposal_effects = match runtime
-            .step_and_take_scheduler_ownership_for_test(before_timeout)
-            .expect("dispatch authenticated proposal")
-        {
-            RuntimeStep::Advanced(effects) => effects,
-            RuntimeStep::Idle => panic!("proposal dispatch unexpectedly idle"),
-        };
-        let (tag, manifest) = match proposal_effects.as_slice() {
-            [
-                AdapterEffect::FetchBody {
-                    tag,
-                    manifest: Some(manifest),
-                    ..
-                },
-            ] => (*tag, manifest.clone()),
-            effects => panic!("unexpected proposal effects: {effects:?}"),
-        };
-
-        runtime
-            .enqueue_body_available(tag, manifest.clone())
-            .expect("enqueue reconstructed body");
-        assert!(matches!(
-            runtime
-                .step_and_take_scheduler_ownership_for_test(before_timeout)
-                .expect("dispatch reconstructed body"),
-            RuntimeStep::Advanced(ref effects)
-                if matches!(effects.as_slice(), [AdapterEffect::StoreBody { .. }])
-        ));
-        let durable = DurableBodyReceipt::for_test(
-            context.id(),
-            manifest.round,
-            manifest.subject,
-            HashOf::new(&manifest),
-        );
-        runtime
-            .enqueue_body_stored(tag, manifest.round, manifest.subject, durable.clone())
-            .expect("enqueue durable-body completion");
-        assert!(matches!(
-            runtime
-                .step_and_take_scheduler_ownership_for_test(before_timeout)
-                .expect("dispatch durable-body completion"),
-            RuntimeStep::Advanced(ref effects)
-                if matches!(effects.as_slice(), [AdapterEffect::ValidateBody { .. }])
-        ));
-        runtime
-            .enqueue_validation_succeeded(
-                tag,
-                manifest.round,
-                manifest.subject,
-                ValidatedBodyReceipt::for_test(durable),
-            )
-            .expect("enqueue validated-body completion");
-        let validation_step = runtime
-            .step(before_timeout)
-            .expect("dispatch validated-body completion");
-        runtime
-            .take_last_scheduler_ownership()
-            .expect("validation macro-step retains exact scheduler ownership");
-        let RuntimeStep::Advanced(validation_effects) = validation_step else {
-            panic!("validation dispatch unexpectedly idled")
-        };
-        let prepare_effect_ownership = runtime
-            .take_effect_ownership(validation_effects.len())
-            .expect("Prepare signature request retains its lifecycle owner");
-        let (prepare_sign_tag, prepare_signature_preimage) = match validation_effects.as_slice() {
-            [
-                AdapterEffect::Sign {
-                    tag,
-                    request: SignRequest::Vote(vote),
-                },
-            ] if vote.phase == wire::GlobalPhase::Prepare
-                && vote.round == manifest.round
-                && vote.subject == manifest.subject =>
-            {
-                (*tag, vote.signature_preimage())
-            }
-            effects => panic!("unexpected validation effects: {effects:?}"),
-        };
-        assert_eq!(prepare_effect_ownership.len(), 1);
-        runtime
-            .set_external_lifecycle_owners(vec![prepare_effect_ownership[0].owner().clone()])
-            .expect("publish the pending Prepare signer owner");
+        let PendingPrepareVote {
+            proposal: _,
+            manifest,
+            sign_tag: prepare_sign_tag,
+            signature_preimage: prepare_signature_preimage,
+            ownership: prepare_effect_ownership,
+        } = drive_proposal_to_prepare_vote(&mut runtime, &context, &keys, 0xE1, before_timeout);
 
         // The second periodic episode is still before the absolute deadline.
         // Its cached root predates the proposal lifecycle, reaches the reducer
@@ -1018,7 +816,7 @@
             .enqueue_signature_with_owner(
                 prepare_sign_tag,
                 prepare_signature,
-                &prepare_effect_ownership[0],
+                &prepare_effect_ownership,
             )
             .expect("enqueue exact Prepare signature completion");
         runtime
@@ -1464,6 +1262,15 @@
         );
     }
 
+    fn exact_scheduler_candidate_mut(
+        evidence: &mut RuntimeSchedulerOwnershipEvidence,
+    ) -> &mut RuntimeFifoCandidateOwnership {
+        let RuntimeSelectedCandidateOwnership::Exact(candidate) = &mut evidence.candidate else {
+            unreachable!()
+        };
+        candidate
+    }
+
     #[test]
     fn scheduler_owner_carrier_pins_exact_fifo_identity_and_rank_fields() {
         let start = Instant::now();
@@ -1539,16 +1346,12 @@
         };
 
         let mut mutated = evidence.clone();
-        let RuntimeSelectedCandidateOwnership::Exact(candidate) = &mut mutated.candidate else {
-            unreachable!();
-        };
+        let candidate = exact_scheduler_candidate_mut(&mut mutated);
         candidate.identity.canonical_hash = iroha_crypto::Hash::new([0xFF]);
         rejected(mutated);
 
         let mut mutated = evidence.clone();
-        let RuntimeSelectedCandidateOwnership::Exact(candidate) = &mut mutated.candidate else {
-            unreachable!();
-        };
+        let candidate = exact_scheduler_candidate_mut(&mut mutated);
         candidate.identity = FakeCommand::record(42)
             .exact_runtime_command_identity()
             .digest();
@@ -1557,55 +1360,41 @@
         rejected(mutated);
 
         let mut mutated = evidence.clone();
-        let RuntimeSelectedCandidateOwnership::Exact(candidate) = &mut mutated.candidate else {
-            unreachable!();
-        };
+        let candidate = exact_scheduler_candidate_mut(&mut mutated);
         candidate.kind = RuntimeCommandKind::Authenticated;
         rejected(mutated);
 
         let mut mutated = evidence.clone();
-        let RuntimeSelectedCandidateOwnership::Exact(candidate) = &mut mutated.candidate else {
-            unreachable!();
-        };
+        let candidate = exact_scheduler_candidate_mut(&mut mutated);
         candidate.class = SERVICE_CLASS_NORMAL;
         rejected(mutated);
 
         let mut mutated = evidence.clone();
-        let RuntimeSelectedCandidateOwnership::Exact(candidate) = &mut mutated.candidate else {
-            unreachable!();
-        };
+        let candidate = exact_scheduler_candidate_mut(&mut mutated);
         candidate.tag = tag(99);
         rejected(mutated);
 
         let mut mutated = evidence.clone();
-        let RuntimeSelectedCandidateOwnership::Exact(candidate) = &mut mutated.candidate else {
-            unreachable!();
-        };
+        let candidate = exact_scheduler_candidate_mut(&mut mutated);
         candidate.tag = tag(99);
         candidate.projection_hash = runtime_fifo_candidate_projection_hash(candidate);
         mutated.projection_hash = runtime_scheduler_projection_hash(&mutated);
         rejected(mutated);
 
         let mut mutated = evidence.clone();
-        let RuntimeSelectedCandidateOwnership::Exact(candidate) = &mut mutated.candidate else {
-            unreachable!();
-        };
+        let candidate = exact_scheduler_candidate_mut(&mut mutated);
         candidate.admission_ordinal = 0;
         rejected(mutated);
 
         let mut mutated = evidence.clone();
-        let RuntimeSelectedCandidateOwnership::Exact(candidate) = &mut mutated.candidate else {
-            unreachable!();
-        };
+        let candidate = exact_scheduler_candidate_mut(&mut mutated);
         candidate.admission_ordinal = 0;
         candidate.projection_hash = runtime_fifo_candidate_projection_hash(candidate);
         mutated.projection_hash = runtime_scheduler_projection_hash(&mutated);
         rejected(mutated);
 
         let mut mutated = evidence.clone();
-        let RuntimeSelectedCandidateOwnership::Exact(candidate) = &mut mutated.candidate else {
-            unreachable!();
-        };
+        let candidate = exact_scheduler_candidate_mut(&mut mutated);
         candidate.lifecycle_ordinal = candidate
             .lifecycle_ordinal
             .checked_add(1)
@@ -1615,9 +1404,7 @@
         rejected(mutated);
 
         let mut mutated = evidence.clone();
-        let RuntimeSelectedCandidateOwnership::Exact(candidate) = &mut mutated.candidate else {
-            unreachable!();
-        };
+        let candidate = exact_scheduler_candidate_mut(&mut mutated);
         let replacement_origin = RuntimeCandidateCausalOrigin::mint_fresh_root(
             candidate.tag,
             CommandClass::Progress,
@@ -1634,9 +1421,7 @@
         rejected(mutated);
 
         let mut mutated = evidence.clone();
-        let RuntimeSelectedCandidateOwnership::Exact(candidate) = &mut mutated.candidate else {
-            unreachable!();
-        };
+        let candidate = exact_scheduler_candidate_mut(&mut mutated);
         candidate.admission_ordinal = candidate
             .lifecycle_ordinal
             .checked_sub(1)
@@ -1646,9 +1431,7 @@
         rejected(mutated);
 
         let mut mutated = evidence.clone();
-        let RuntimeSelectedCandidateOwnership::Exact(candidate) = &mut mutated.candidate else {
-            unreachable!();
-        };
+        let candidate = exact_scheduler_candidate_mut(&mut mutated);
         candidate.fifo_position = 0;
         rejected(mutated);
 
@@ -1683,9 +1466,7 @@
         rejected(mutated);
 
         let mut mutated = evidence;
-        let RuntimeSelectedCandidateOwnership::Exact(candidate) = &mut mutated.candidate else {
-            unreachable!();
-        };
+        let candidate = exact_scheduler_candidate_mut(&mut mutated);
         candidate.eligible_skips_before = 1;
         candidate.projection_hash = runtime_fifo_candidate_projection_hash(candidate);
         mutated.projection_hash = runtime_scheduler_projection_hash(&mutated);
@@ -1754,9 +1535,7 @@
         );
 
         let mut substituted = evidence;
-        let RuntimeSelectedCandidateOwnership::Exact(candidate) = &mut substituted.candidate else {
-            unreachable!();
-        };
+        let candidate = exact_scheduler_candidate_mut(&mut substituted);
         candidate.ingress_ownership = Some(replacement_ingress);
         assert!(runtime_fifo_candidate_ingress_is_exact(candidate));
         candidate.projection_hash = runtime_fifo_candidate_projection_hash(candidate);

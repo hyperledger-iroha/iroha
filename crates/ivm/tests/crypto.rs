@@ -1,12 +1,12 @@
 //! Crypto opcode and helper regression tests.
 
+use crate::acceleration_test_common::AccelConfigGuard;
+use crate::common;
 use ivm::{
     AccelerationConfig, ByteMerkleTree, IVM, Memory, SimdChoice, acceleration_runtime_status,
     ec::{ec_add_truncated, ec_mul_truncated},
     encoding, field, instruction, pairing_check_truncated, poseidon2, poseidon6, vector_supported,
 };
-mod common;
-use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use common::assemble;
 
@@ -18,33 +18,6 @@ fn words(words: &[u32]) -> Vec<u8> {
         out.extend_from_slice(&word.to_le_bytes());
     }
     out
-}
-
-struct AccelConfigGuard {
-    _lock: MutexGuard<'static, ()>,
-    original: AccelerationConfig,
-}
-
-impl AccelConfigGuard {
-    fn new() -> Self {
-        fn accel_test_lock() -> &'static Mutex<()> {
-            static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-            LOCK.get_or_init(|| Mutex::new(()))
-        }
-        let lock = accel_test_lock()
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        Self {
-            _lock: lock,
-            original: ivm::acceleration_config(),
-        }
-    }
-}
-
-impl Drop for AccelConfigGuard {
-    fn drop(&mut self) {
-        ivm::set_acceleration_config(self.original);
-    }
 }
 
 fn run_poseidon2_program(a: u64, b: u64) -> u64 {

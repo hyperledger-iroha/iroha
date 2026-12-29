@@ -1,0 +1,5 @@
+
+seiyaku Callee {
+  view fn no_args() -> int { return 1; }
+  view fn echo(int value) -> int { return value; }
+}

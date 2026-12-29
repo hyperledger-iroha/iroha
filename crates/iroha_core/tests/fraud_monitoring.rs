@@ -161,23 +161,60 @@ fn build_attested_metadata(
     metadata
 }
 
+fn required_fraud_monitoring(required_band: FraudRiskBand) -> FraudMonitoring {
+    FraudMonitoring {
+        enabled: true,
+        required_minimum_band: Some(required_band),
+        missing_assessment_grace: Duration::from_secs(0),
+        ..Default::default()
+    }
+}
+
+fn attested_fraud_monitoring(attester: &KeyPair) -> FraudMonitoring {
+    let (public_key, _) = attester.clone().into_parts();
+    FraudMonitoring {
+        attesters: vec![FraudAttester {
+            engine_id: "risk-engine-eu1".to_string(),
+            public_key,
+        }],
+        ..required_fraud_monitoring(FraudRiskBand::Medium)
+    }
+}
+
+fn validate_fraud_transaction(
+    fixture: (State, ChainId, AccountId, KeyPair),
+    configuration: FraudMonitoring,
+    metadata: Metadata,
+) -> iroha_data_model::transaction::signed::TransactionResultInner {
+    let (mut state, chain_id, authority, key_pair) = fixture;
+    state.set_fraud_monitoring(configuration);
+    let transaction = make_transaction(&chain_id, &authority, &key_pair, metadata);
+    let mut block = state.block(build_header());
+    let mut cache = IvmCache::new();
+    block.validate_transaction(transaction, &mut cache).1
+}
+
+fn not_permitted_message(
+    result: iroha_data_model::transaction::signed::TransactionResultInner,
+    rejection_context: &str,
+) -> String {
+    match result.expect_err(rejection_context) {
+        TransactionRejectionReason::Validation(ValidationFail::NotPermitted(message)) => message,
+        other => panic!("unexpected rejection reason: {other:?}"),
+    }
+}
+
 #[test]
 fn admission_allows_when_fraud_disabled() {
-    let (mut state, chain_id, authority, key_pair) = build_state();
-
-    let cfg = FraudMonitoring {
-        enabled: false,
-        required_minimum_band: Some(FraudRiskBand::Medium),
-        ..Default::default()
-    };
-    state.set_fraud_monitoring(cfg);
-
-    let tx = make_transaction(&chain_id, &authority, &key_pair, Metadata::default());
-    let header = build_header();
-    let mut block = state.block(header);
-    let mut cache = IvmCache::new();
-
-    let (_, result) = block.validate_transaction(tx, &mut cache);
+    let result = validate_fraud_transaction(
+        build_state(),
+        FraudMonitoring {
+            enabled: false,
+            required_minimum_band: Some(FraudRiskBand::Medium),
+            ..Default::default()
+        },
+        Metadata::default(),
+    );
     assert!(
         result.is_ok(),
         "disabled fraud monitoring should permit tx: {result:?}"
@@ -186,45 +223,25 @@ fn admission_allows_when_fraud_disabled() {
 
 #[test]
 fn admission_rejects_missing_assessment_when_required() {
-    let (mut state, chain_id, authority, key_pair) = build_state();
-
-    let cfg = FraudMonitoring {
-        enabled: true,
-        required_minimum_band: Some(FraudRiskBand::High),
-        missing_assessment_grace: Duration::from_secs(0),
-        ..Default::default()
-    };
-    state.set_fraud_monitoring(cfg);
-
-    let tx = make_transaction(&chain_id, &authority, &key_pair, Metadata::default());
-    let header = build_header();
-    let mut block = state.block(header);
-    let mut cache = IvmCache::new();
-
-    let (_, result) = block.validate_transaction(tx, &mut cache);
-    let err = result.expect_err("missing assessment must reject");
-    match err {
-        TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg)) => {
-            assert!(
-                msg.contains("fraud monitoring requires an attached assessment"),
-                "unexpected rejection message: {msg}"
-            );
-        }
-        other => panic!("unexpected rejection reason: {other:?}"),
-    }
+    let message = not_permitted_message(
+        validate_fraud_transaction(
+            build_state(),
+            required_fraud_monitoring(FraudRiskBand::High),
+            Metadata::default(),
+        ),
+        "missing assessment must reject",
+    );
+    assert!(
+        message.contains("fraud monitoring requires an attached assessment"),
+        "unexpected rejection message: {message}"
+    );
 }
 
 #[test]
 fn block_pipeline_rejects_missing_assessment() {
     let (mut state, chain_id, authority, key_pair) = build_state();
 
-    let cfg = FraudMonitoring {
-        enabled: true,
-        required_minimum_band: Some(FraudRiskBand::High),
-        missing_assessment_grace: Duration::from_secs(0),
-        ..Default::default()
-    };
-    state.set_fraud_monitoring(cfg);
+    state.set_fraud_monitoring(required_fraud_monitoring(FraudRiskBand::High));
 
     let tx = make_transaction(&chain_id, &authority, &key_pair, Metadata::default());
     let genesis_block = SignedBlock::genesis(
@@ -259,58 +276,31 @@ fn block_pipeline_rejects_missing_assessment() {
 
 #[test]
 fn admission_rejects_when_band_insufficient() {
-    let (mut state, chain_id, authority, key_pair) = build_state();
-
-    let cfg = FraudMonitoring {
-        enabled: true,
-        required_minimum_band: Some(FraudRiskBand::High),
-        missing_assessment_grace: Duration::from_secs(0),
-        ..Default::default()
-    };
-    state.set_fraud_monitoring(cfg);
-
     let mut metadata = Metadata::default();
     insert_base_metadata(&mut metadata, "medium", 450, "tenant-eu", 85);
-
-    let tx = make_transaction(&chain_id, &authority, &key_pair, metadata);
-    let header = build_header();
-    let mut block = state.block(header);
-    let mut cache = IvmCache::new();
-
-    let (_, result) = block.validate_transaction(tx, &mut cache);
-    let err = result.expect_err("insufficient band must reject");
-    match err {
-        TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg)) => {
-            assert!(
-                msg.contains("below required minimum"),
-                "unexpected message: {msg}"
-            );
-        }
-        other => panic!("unexpected rejection reason: {other:?}"),
-    }
+    let message = not_permitted_message(
+        validate_fraud_transaction(
+            build_state(),
+            required_fraud_monitoring(FraudRiskBand::High),
+            metadata,
+        ),
+        "insufficient band must reject",
+    );
+    assert!(
+        message.contains("below required minimum"),
+        "unexpected message: {message}"
+    );
 }
 
 #[test]
 fn admission_allows_when_band_sufficient() {
-    let (mut state, chain_id, authority, key_pair) = build_state();
-
-    let cfg = FraudMonitoring {
-        enabled: true,
-        required_minimum_band: Some(FraudRiskBand::Medium),
-        missing_assessment_grace: Duration::from_secs(0),
-        ..Default::default()
-    };
-    state.set_fraud_monitoring(cfg);
-
     let mut metadata = Metadata::default();
     insert_base_metadata(&mut metadata, "high", 6_800, "tenant-eu", 92);
-
-    let tx = make_transaction(&chain_id, &authority, &key_pair, metadata);
-    let header = build_header();
-    let mut block = state.block(header);
-    let mut cache = IvmCache::new();
-
-    let (_, result) = block.validate_transaction(tx, &mut cache);
+    let result = validate_fraud_transaction(
+        build_state(),
+        required_fraud_monitoring(FraudRiskBand::Medium),
+        metadata,
+    );
     assert!(
         result.is_ok(),
         "sufficient band should permit tx: {result:?}"
@@ -319,61 +309,24 @@ fn admission_allows_when_band_sufficient() {
 
 #[test]
 fn admission_rejects_missing_attestation_when_required() {
-    let (mut state, chain_id, authority, key_pair) = build_state();
-
+    let fixture = build_state();
     let attester = checked_random_fraud_monitoring_keypair();
-    let (public_key, _) = attester.clone().into_parts();
-    let cfg = FraudMonitoring {
-        enabled: true,
-        required_minimum_band: Some(FraudRiskBand::Medium),
-        missing_assessment_grace: Duration::from_secs(0),
-        attesters: vec![FraudAttester {
-            engine_id: "risk-engine-eu1".to_string(),
-            public_key,
-        }],
-        ..Default::default()
-    };
-    state.set_fraud_monitoring(cfg);
-
     let mut metadata = Metadata::default();
     insert_base_metadata(&mut metadata, "high", 6_800, "tenant-eu", 64);
-
-    let tx = make_transaction(&chain_id, &authority, &key_pair, metadata);
-    let header = build_header();
-    let mut block = state.block(header);
-    let mut cache = IvmCache::new();
-
-    let (_, result) = block.validate_transaction(tx, &mut cache);
-    let err = result.expect_err("attestation metadata must be required");
-    match err {
-        TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg)) => {
-            assert!(
-                msg.contains("fraud_assessment_envelope"),
-                "unexpected message: {msg}"
-            );
-        }
-        other => panic!("unexpected rejection reason: {other:?}"),
-    }
+    let message = not_permitted_message(
+        validate_fraud_transaction(fixture, attested_fraud_monitoring(&attester), metadata),
+        "attestation metadata must be required",
+    );
+    assert!(
+        message.contains("fraud_assessment_envelope"),
+        "unexpected message: {message}"
+    );
 }
 
 #[test]
 fn admission_rejects_attestation_signature_mismatch() {
-    let (mut state, chain_id, authority, key_pair) = build_state();
-
+    let fixture = build_state();
     let attester = checked_random_fraud_monitoring_keypair();
-    let (public_key, _) = attester.clone().into_parts();
-    let cfg = FraudMonitoring {
-        enabled: true,
-        required_minimum_band: Some(FraudRiskBand::Medium),
-        missing_assessment_grace: Duration::from_secs(0),
-        attesters: vec![FraudAttester {
-            engine_id: "risk-engine-eu1".to_string(),
-            public_key,
-        }],
-        ..Default::default()
-    };
-    state.set_fraud_monitoring(cfg);
-
     let mut metadata = build_attested_metadata(
         "high",
         6_600,
@@ -403,39 +356,17 @@ fn admission_rejects_attestation_signature_mismatch() {
     let tampered_b64 = BASE64_STANDARD.encode(tampered_bytes);
     metadata.insert(envelope_key, Json::new(tampered_b64));
 
-    let tx = make_transaction(&chain_id, &authority, &key_pair, metadata);
-    let header = build_header();
-    let mut block = state.block(header);
-    let mut cache = IvmCache::new();
-
-    let (_, result) = block.validate_transaction(tx, &mut cache);
-    let err = result.expect_err("tampered signature must reject");
-    match err {
-        TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg)) => {
-            assert_eq!(msg, "fraud assessment signature failed verification");
-        }
-        other => panic!("unexpected rejection reason: {other:?}"),
-    }
+    let message = not_permitted_message(
+        validate_fraud_transaction(fixture, attested_fraud_monitoring(&attester), metadata),
+        "tampered signature must reject",
+    );
+    assert_eq!(message, "fraud assessment signature failed verification");
 }
 
 #[test]
 fn admission_allows_with_valid_attestation() {
-    let (mut state, chain_id, authority, key_pair) = build_state();
-
+    let fixture = build_state();
     let attester = checked_random_fraud_monitoring_keypair();
-    let (public_key, _) = attester.clone().into_parts();
-    let cfg = FraudMonitoring {
-        enabled: true,
-        required_minimum_band: Some(FraudRiskBand::Medium),
-        missing_assessment_grace: Duration::from_secs(0),
-        attesters: vec![FraudAttester {
-            engine_id: "risk-engine-eu1".to_string(),
-            public_key,
-        }],
-        ..Default::default()
-    };
-    state.set_fraud_monitoring(cfg);
-
     let metadata = build_attested_metadata(
         "critical",
         9_100,
@@ -445,11 +376,7 @@ fn admission_allows_with_valid_attestation() {
         &attester,
     );
 
-    let tx = make_transaction(&chain_id, &authority, &key_pair, metadata);
-    let header = build_header();
-    let mut block = state.block(header);
-    let mut cache = IvmCache::new();
-
-    let (_, result) = block.validate_transaction(tx, &mut cache);
+    let result =
+        validate_fraud_transaction(fixture, attested_fraud_monitoring(&attester), metadata);
     assert!(result.is_ok(), "valid attestation must be accepted");
 }

@@ -1,0 +1,7 @@
+
+seiyaku PreparedBoundaryArguments {
+  view fn invoke(bytes small, bytes payload) -> bytes {
+    let _small = small;
+    return payload;
+  }
+}

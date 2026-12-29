@@ -2207,7 +2207,7 @@ impl<'a> CborDecoder<'a> {
 mod tests {
     use ed25519_dalek::{SECRET_KEY_LENGTH, SigningKey};
     use rand::{RngCore, SeedableRng, rngs::StdRng};
-    use soranet_pq::{MlDsaSuite, MlKemSuite, generate_mldsa_keypair_from_os};
+    use soranet_pq::{MlDsaKeyPair, MlDsaSuite, MlKemSuite, generate_mldsa_keypair_from_os};
 
     use super::*;
 
@@ -2272,6 +2272,77 @@ mod tests {
     fn set_first_mlkem_12_bit_coefficient_noncanonical(bytes: &mut [u8]) {
         bytes[0] = 0xFF;
         bytes[1] = (bytes[1] & 0xF0) | 0x0F;
+    }
+
+    fn assert_invalid_field(error: CertificateError, expected: &'static str) {
+        match error {
+            CertificateError::InvalidFieldValue { field, .. } => assert_eq!(field, expected),
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    fn assert_invalid_field_reason(
+        error: CertificateError,
+        expected_field: &'static str,
+        expected_reason: &str,
+    ) {
+        match error {
+            CertificateError::InvalidFieldValue { field, reason } => {
+                assert_eq!(field, expected_field);
+                assert!(reason.contains(expected_reason));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    fn assert_duplicate_field(error: CertificateError, expected: &'static str) {
+        match error {
+            CertificateError::DuplicateField { field } => assert_eq!(field, expected),
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    fn assert_invalid_cbor(error: CertificateError, expected: &'static str) {
+        match error {
+            CertificateError::InvalidCbor(reason) => assert_eq!(reason, expected),
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    fn assert_signature_failure_contains(error: CertificateError, expected: &[&str]) {
+        match error {
+            CertificateError::SignatureFailure(message) => {
+                for fragment in expected {
+                    assert!(message.contains(fragment), "unexpected error: {message}");
+                }
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    struct IssuedBundleFixture {
+        verifying_key: VerifyingKey,
+        mldsa_keys: MlDsaKeyPair,
+        bundle: RelayCertificateBundleV2,
+    }
+
+    fn issued_bundle_fixture(seed: u64, issue_expectation: &str) -> IssuedBundleFixture {
+        let certificate = sample_certificate();
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut signing_seed = [0u8; SECRET_KEY_LENGTH];
+        rng.fill_bytes(&mut signing_seed);
+        let signing_key = SigningKey::from_bytes(&signing_seed);
+        let verifying_key = VerifyingKey::from(&signing_key);
+        let mldsa_keys = generate_mldsa_keypair_from_os(MlDsaSuite::MlDsa65)
+            .expect("ML-DSA keypair generation should succeed");
+        let bundle = certificate
+            .issue(&signing_key, mldsa_keys.secret_key())
+            .expect(issue_expectation);
+        IssuedBundleFixture {
+            verifying_key,
+            mldsa_keys,
+            bundle,
+        }
     }
 
     #[test]
@@ -2555,12 +2626,7 @@ mod tests {
         let bytes = encoder.finish();
 
         let err = parse_certificate_payload(&bytes).expect_err("version mismatch should fail");
-        match err {
-            CertificateError::InvalidFieldValue { field, .. } => {
-                assert_eq!(field, "certificate.version");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field(err, "certificate.version");
     }
 
     #[test]
@@ -2609,12 +2675,7 @@ mod tests {
         encoder.write_unsigned(0x80);
         let bytes = encoder.finish();
         let err = parse_certificate_payload(&bytes).expect_err("unknown role bits must fail");
-        match err {
-            CertificateError::InvalidFieldValue { field, .. } => {
-                assert_eq!(field, "certificate.roles");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field(err, "certificate.roles");
 
         let mut encoder = CborEncoder::new();
         encoder.write_map_header(2);
@@ -2624,12 +2685,7 @@ mod tests {
         encoder.write_unsigned(0x8000);
         let bytes = encoder.finish();
         let err = parse_certificate_payload(&bytes).expect_err("unknown capability bits must fail");
-        match err {
-            CertificateError::InvalidFieldValue { field, .. } => {
-                assert_eq!(field, "certificate.capability_flags");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field(err, "certificate.capability_flags");
     }
 
     #[test]
@@ -2644,12 +2700,7 @@ mod tests {
         let mut decoder = CborDecoder::new(&bytes);
         let err = KemRotationPolicyV1::decode(&mut decoder)
             .expect_err("duplicate KEM policy fields must fail");
-        match err {
-            CertificateError::DuplicateField { field } => {
-                assert_eq!(field, "kem_policy.mode");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_duplicate_field(err, "kem_policy.mode");
 
         let mut encoder = CborEncoder::new();
         encoder.write_map_header(2);
@@ -2665,12 +2716,7 @@ mod tests {
         let mut decoder = CborDecoder::new(&bytes);
         let err =
             RelayEndpointV2::decode(&mut decoder).expect_err("duplicate endpoint fields must fail");
-        match err {
-            CertificateError::DuplicateField { field } => {
-                assert_eq!(field, "endpoint.url");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_duplicate_field(err, "endpoint.url");
 
         let mut encoder = CborEncoder::new();
         encoder.write_map_header(2);
@@ -2686,12 +2732,7 @@ mod tests {
         let mut decoder = CborDecoder::new(&bytes);
         let err = RelayCertificateSignaturesV2::decode(&mut decoder)
             .expect_err("duplicate signature fields must fail");
-        match err {
-            CertificateError::DuplicateField { field } => {
-                assert_eq!(field, "signatures.ed25519");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_duplicate_field(err, "signatures.ed25519");
 
         let certificate = sample_certificate().to_cbor();
         let mut encoder = CborEncoder::new();
@@ -2707,12 +2748,7 @@ mod tests {
         let bytes = encoder.finish();
         let err = RelayCertificateBundleV2::from_cbor(&bytes)
             .expect_err("duplicate bundle fields must fail");
-        match err {
-            CertificateError::DuplicateField { field } => {
-                assert_eq!(field, "bundle.certificate");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_duplicate_field(err, "bundle.certificate");
     }
 
     #[test]
@@ -2721,12 +2757,7 @@ mod tests {
         bytes.push(0x00);
 
         let err = parse_certificate_payload(&bytes).expect_err("trailing payload bytes must fail");
-        match err {
-            CertificateError::InvalidCbor(reason) => {
-                assert_eq!(reason, "trailing CBOR data");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_cbor(err, "trailing CBOR data");
     }
 
     #[test]
@@ -2743,12 +2774,7 @@ mod tests {
 
         let err = RelayCertificateBundleV2::from_cbor(&bytes)
             .expect_err("trailing bundle bytes must fail");
-        match err {
-            CertificateError::InvalidCbor(reason) => {
-                assert_eq!(reason, "trailing CBOR data");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_cbor(err, "trailing CBOR data");
     }
 
     #[test]
@@ -2759,12 +2785,7 @@ mod tests {
         non_shortest_map_len.extend_from_slice(&canonical[1..]);
         let err = parse_certificate_payload(&non_shortest_map_len)
             .expect_err("non-shortest map length must fail");
-        match err {
-            CertificateError::InvalidCbor(reason) => {
-                assert_eq!(reason, "non-shortest CBOR integer or length encoding");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_cbor(err, "non-shortest CBOR integer or length encoding");
 
         assert_eq!(canonical[1], 0x00, "first field key is version");
         let mut non_shortest_field_key = Vec::with_capacity(canonical.len() + 1);
@@ -2773,12 +2794,7 @@ mod tests {
         non_shortest_field_key.extend_from_slice(&canonical[2..]);
         let err = parse_certificate_payload(&non_shortest_field_key)
             .expect_err("non-shortest field key must fail");
-        match err {
-            CertificateError::InvalidCbor(reason) => {
-                assert_eq!(reason, "non-shortest CBOR integer or length encoding");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_cbor(err, "non-shortest CBOR integer or length encoding");
     }
 
     #[test]
@@ -2796,12 +2812,7 @@ mod tests {
 
         let err =
             parse_certificate_payload(&bytes).expect_err("invalid handshake suite should fail");
-        match err {
-            CertificateError::InvalidFieldValue { field, .. } => {
-                assert_eq!(field, "certificate.handshake_suites");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field(err, "certificate.handshake_suites");
     }
 
     #[test]
@@ -2816,12 +2827,7 @@ mod tests {
             .expect("test suite list encodes");
         let bytes = encoder.finish();
         let err = parse_certificate_payload(&bytes).expect_err("empty suite list must fail");
-        match err {
-            CertificateError::InvalidFieldValue { field, .. } => {
-                assert_eq!(field, "certificate.handshake_suites");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field(err, "certificate.handshake_suites");
 
         let mut encoder = CborEncoder::new();
         encoder.write_map_header(2);
@@ -2835,12 +2841,7 @@ mod tests {
         encoder.write_unsigned(HandshakeSuite::Nk2Hybrid as u64);
         let bytes = encoder.finish();
         let err = parse_certificate_payload(&bytes).expect_err("duplicate suite list must fail");
-        match err {
-            CertificateError::InvalidFieldValue { field, .. } => {
-                assert_eq!(field, "certificate.handshake_suites");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field(err, "certificate.handshake_suites");
     }
 
     #[test]
@@ -2849,23 +2850,13 @@ mod tests {
         certificate.endpoints.clear();
         let err = parse_certificate_payload(&certificate.to_cbor())
             .expect_err("empty endpoint lists must fail");
-        match err {
-            CertificateError::InvalidFieldValue { field, .. } => {
-                assert_eq!(field, "certificate.endpoints");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field(err, "certificate.endpoints");
 
         let mut certificate = sample_certificate();
         certificate.endpoints.push(certificate.endpoints[0].clone());
         let err = parse_certificate_payload(&certificate.to_cbor())
             .expect_err("duplicate endpoint URLs must fail");
-        match err {
-            CertificateError::InvalidFieldValue { field, .. } => {
-                assert_eq!(field, "certificate.endpoints");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field(err, "certificate.endpoints");
     }
 
     #[test]
@@ -2880,12 +2871,7 @@ mod tests {
             certificate.endpoints[0].url = url.to_owned();
             let err = parse_certificate_payload(&certificate.to_cbor())
                 .expect_err("ambiguous endpoint URLs must fail");
-            match err {
-                CertificateError::InvalidFieldValue { field, .. } => {
-                    assert_eq!(field, "endpoint.url");
-                }
-                other => panic!("unexpected error: {other:?}"),
-            }
+            assert_invalid_field(err, "endpoint.url");
         }
     }
 
@@ -2901,12 +2887,7 @@ mod tests {
             certificate.endpoints[0].tags = tags;
             let err = parse_certificate_payload(&certificate.to_cbor())
                 .expect_err("ambiguous endpoint tags must fail");
-            match err {
-                CertificateError::InvalidFieldValue { field, .. } => {
-                    assert_eq!(field, "endpoint.tags");
-                }
-                other => panic!("unexpected error: {other:?}"),
-            }
+            assert_invalid_field(err, "endpoint.tags");
         }
     }
 
@@ -2915,23 +2896,13 @@ mod tests {
         let mut certificate = sample_certificate();
         certificate.kem_policy.preferred_suite = 0xFF;
         let err = parse_certificate_payload(&certificate.to_cbor()).expect_err("unknown KEM suite");
-        match err {
-            CertificateError::InvalidFieldValue { field, .. } => {
-                assert_eq!(field, "kem_policy.preferred_suite");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field(err, "kem_policy.preferred_suite");
 
         let mut certificate = sample_certificate();
         certificate.kem_policy.fallback_suite = Some(0xFE);
         let err =
             parse_certificate_payload(&certificate.to_cbor()).expect_err("unknown fallback suite");
-        match err {
-            CertificateError::InvalidFieldValue { field, .. } => {
-                assert_eq!(field, "kem_policy.fallback_suite");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field(err, "kem_policy.fallback_suite");
     }
 
     #[test]
@@ -2965,12 +2936,7 @@ mod tests {
     fn assert_kem_policy_error(certificate: &RelayCertificateV2, expected_field: &'static str) {
         let err = parse_certificate_payload(&certificate.to_cbor())
             .expect_err("inconsistent KEM policy must fail");
-        match err {
-            CertificateError::InvalidFieldValue { field, .. } => {
-                assert_eq!(field, expected_field);
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field(err, expected_field);
     }
 
     #[test]
@@ -2979,23 +2945,13 @@ mod tests {
         certificate.identity_mldsa65.pop();
         let err = parse_certificate_payload(&certificate.to_cbor())
             .expect_err("invalid ML-DSA key length");
-        match err {
-            CertificateError::InvalidFieldValue { field, .. } => {
-                assert_eq!(field, "certificate.identity_mldsa65");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field(err, "certificate.identity_mldsa65");
 
         let mut certificate = sample_certificate();
         certificate.pq_kem_public.push(0x88);
         let err = parse_certificate_payload(&certificate.to_cbor())
             .expect_err("invalid ML-KEM key length");
-        match err {
-            CertificateError::InvalidFieldValue { field, .. } => {
-                assert_eq!(field, "certificate.pq_kem_public");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field(err, "certificate.pq_kem_public");
     }
 
     #[test]
@@ -3004,25 +2960,13 @@ mod tests {
         certificate.identity_mldsa65 = vec![0u8; MlDsaSuite::MlDsa65.public_key_len()];
         let err = parse_certificate_payload(&certificate.to_cbor())
             .expect_err("all-zero ML-DSA identity key material should fail");
-        match err {
-            CertificateError::InvalidFieldValue { field, reason } => {
-                assert_eq!(field, "certificate.identity_mldsa65");
-                assert!(reason.contains("all zero"));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field_reason(err, "certificate.identity_mldsa65", "all zero");
 
         let mut certificate = sample_certificate();
         certificate.pq_kem_public = vec![0u8; MlKemSuite::MlKem768.public_key_len()];
         let err = parse_certificate_payload(&certificate.to_cbor())
             .expect_err("all-zero ML-KEM relay key material should fail");
-        match err {
-            CertificateError::InvalidFieldValue { field, reason } => {
-                assert_eq!(field, "certificate.pq_kem_public");
-                assert!(reason.contains("all zero"));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field_reason(err, "certificate.pq_kem_public", "all zero");
     }
 
     #[test]
@@ -3069,12 +3013,7 @@ mod tests {
 
         let err = RelayCertificateBundleV2::from_cbor(&encoder.finish())
             .expect_err("invalid ML-DSA signature length should fail");
-        match err {
-            CertificateError::InvalidFieldValue { field, .. } => {
-                assert_eq!(field, "signatures.mldsa65");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field(err, "signatures.mldsa65");
     }
 
     #[test]
@@ -3090,25 +3029,13 @@ mod tests {
         bundle.signatures.ed25519 = [0u8; 64];
         let err = RelayCertificateBundleV2::from_cbor(&bundle.to_cbor())
             .expect_err("all-zero Ed25519 signature should fail");
-        match err {
-            CertificateError::InvalidFieldValue { field, reason } => {
-                assert_eq!(field, "signatures.ed25519");
-                assert!(reason.contains("all zero"));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field_reason(err, "signatures.ed25519", "all zero");
 
         bundle.signatures.ed25519 = [0xAA; 64];
         bundle.signatures.mldsa65 = Some(vec![0u8; MlDsaSuite::MlDsa65.signature_len()]);
         let err = RelayCertificateBundleV2::from_cbor(&bundle.to_cbor())
             .expect_err("all-zero ML-DSA signature should fail");
-        match err {
-            CertificateError::InvalidFieldValue { field, reason } => {
-                assert_eq!(field, "signatures.mldsa65");
-                assert!(reason.contains("all zero"));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field_reason(err, "signatures.mldsa65", "all zero");
     }
 
     #[test]
@@ -3117,12 +3044,7 @@ mod tests {
         certificate.identity_ed25519 = ED25519_SMALL_ORDER_POINT;
         let err = parse_certificate_payload(&certificate.to_cbor())
             .expect_err("weak Ed25519 identity keys must fail");
-        match err {
-            CertificateError::InvalidFieldValue { field, .. } => {
-                assert_eq!(field, "certificate.identity_ed25519");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field(err, "certificate.identity_ed25519");
     }
 
     #[test]
@@ -3131,25 +3053,13 @@ mod tests {
         certificate.published_at = -1;
         let err = parse_certificate_payload(&certificate.to_cbor())
             .expect_err("negative publication timestamps must fail");
-        match err {
-            CertificateError::InvalidFieldValue { field, reason } => {
-                assert_eq!(field, "certificate.published_at");
-                assert!(reason.contains("non-negative"));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field_reason(err, "certificate.published_at", "non-negative");
 
         let mut certificate = sample_certificate();
         certificate.valid_after = -1;
         let err = parse_certificate_payload(&certificate.to_cbor())
             .expect_err("negative valid_after timestamps must fail");
-        match err {
-            CertificateError::InvalidFieldValue { field, reason } => {
-                assert_eq!(field, "certificate.valid_after");
-                assert!(reason.contains("non-negative"));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field_reason(err, "certificate.valid_after", "non-negative");
 
         let mut certificate = sample_certificate();
         certificate.published_at = 0;
@@ -3157,46 +3067,25 @@ mod tests {
         certificate.valid_until = -1;
         let err = parse_certificate_payload(&certificate.to_cbor())
             .expect_err("negative valid_until timestamps must fail");
-        match err {
-            CertificateError::InvalidFieldValue { field, reason } => {
-                assert_eq!(field, "certificate.valid_until");
-                assert!(reason.contains("non-negative"));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field_reason(err, "certificate.valid_until", "non-negative");
 
         let mut certificate = sample_certificate();
         certificate.valid_until = certificate.valid_after;
         let err = parse_certificate_payload(&certificate.to_cbor())
             .expect_err("zero-length validity windows must fail");
-        match err {
-            CertificateError::InvalidFieldValue { field, .. } => {
-                assert_eq!(field, "certificate.valid_until");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field(err, "certificate.valid_until");
 
         let mut certificate = sample_certificate();
         certificate.valid_until = certificate.valid_after.saturating_sub(1);
         let err = parse_certificate_payload(&certificate.to_cbor())
             .expect_err("inverted validity windows must fail");
-        match err {
-            CertificateError::InvalidFieldValue { field, .. } => {
-                assert_eq!(field, "certificate.valid_until");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field(err, "certificate.valid_until");
 
         let mut certificate = sample_certificate();
         certificate.published_at = certificate.valid_until.saturating_add(1);
         let err = parse_certificate_payload(&certificate.to_cbor())
             .expect_err("certificates published after expiry must fail");
-        match err {
-            CertificateError::InvalidFieldValue { field, .. } => {
-                assert_eq!(field, "certificate.published_at");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field(err, "certificate.published_at");
     }
 
     #[test]
@@ -3210,30 +3099,16 @@ mod tests {
         let bytes = encoder.finish();
 
         let err = parse_certificate_payload(&bytes).expect_err("duplicate field should fail");
-        match err {
-            CertificateError::DuplicateField { field } => {
-                assert_eq!(field, "certificate.version");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_duplicate_field(err, "certificate.version");
     }
 
     #[test]
     fn bundle_sign_verify() {
-        let certificate = sample_certificate();
-
-        let mut rng = StdRng::seed_from_u64(42);
-        let mut seed = [0u8; SECRET_KEY_LENGTH];
-        rng.fill_bytes(&mut seed);
-        let signing_key = SigningKey::from_bytes(&seed);
-        let verifying_key = VerifyingKey::from(&signing_key);
-
-        let mldsa_keys = generate_mldsa_keypair_from_os(MlDsaSuite::MlDsa65)
-            .expect("ML-DSA keypair generation should succeed");
-
-        let bundle = certificate
-            .issue(&signing_key, mldsa_keys.secret_key())
-            .expect("issue certificate");
+        let IssuedBundleFixture {
+            verifying_key,
+            mldsa_keys,
+            bundle,
+        } = issued_bundle_fixture(42, "issue certificate");
 
         bundle
             .verify_signatures(
@@ -3261,12 +3136,7 @@ mod tests {
         let err = certificate
             .issue(&signing_key, mldsa_keys.secret_key())
             .expect_err("invalid certificates must not be signed into bundles");
-        match err {
-            CertificateError::InvalidFieldValue { field, .. } => {
-                assert_eq!(field, "certificate.endpoints");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field(err, "certificate.endpoints");
     }
 
     #[test]
@@ -3290,12 +3160,7 @@ mod tests {
                 CertificateValidationPhase::Phase3RequireDual,
             )
             .expect_err("invalid certificate payload must fail before signature math");
-        match err {
-            CertificateError::InvalidFieldValue { field, .. } => {
-                assert_eq!(field, "certificate.endpoints");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_invalid_field(err, "certificate.endpoints");
     }
 
     #[test]
@@ -3310,33 +3175,16 @@ mod tests {
         let err = certificate
             .issue(&signing_key, &short_secret_key)
             .expect_err("invalid ML-DSA secret keys must fail before backend signing");
-        match err {
-            CertificateError::SignatureFailure(message) => {
-                assert!(
-                    message.contains("secret key"),
-                    "unexpected error: {message}"
-                );
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_signature_failure_contains(err, &["secret key"]);
     }
 
     #[test]
     fn verification_fails_without_mldsa_in_phase3() {
-        let certificate = sample_certificate();
-
-        let mut rng = StdRng::seed_from_u64(4242);
-        let mut seed = [0u8; SECRET_KEY_LENGTH];
-        rng.fill_bytes(&mut seed);
-        let signing_key = SigningKey::from_bytes(&seed);
-        let verifying_key = VerifyingKey::from(&signing_key);
-
-        let mldsa_keys = generate_mldsa_keypair_from_os(MlDsaSuite::MlDsa65)
-            .expect("ML-DSA keypair generation should succeed");
-
-        let mut bundle = certificate
-            .issue(&signing_key, mldsa_keys.secret_key())
-            .expect("issue");
+        let IssuedBundleFixture {
+            verifying_key,
+            mldsa_keys,
+            mut bundle,
+        } = issued_bundle_fixture(4242, "issue");
 
         bundle.signatures.mldsa65 = None;
 
@@ -3369,19 +3217,11 @@ mod tests {
 
     #[test]
     fn verification_rejects_weak_ed25519_public_key() {
-        let certificate = sample_certificate();
-
-        let mut rng = StdRng::seed_from_u64(99);
-        let mut seed = [0u8; SECRET_KEY_LENGTH];
-        rng.fill_bytes(&mut seed);
-        let signing_key = SigningKey::from_bytes(&seed);
-
-        let mldsa_keys = generate_mldsa_keypair_from_os(MlDsaSuite::MlDsa65)
-            .expect("ML-DSA keypair generation should succeed");
-
-        let bundle = certificate
-            .issue(&signing_key, mldsa_keys.secret_key())
-            .expect("issue");
+        let IssuedBundleFixture {
+            verifying_key: _,
+            mldsa_keys,
+            bundle,
+        } = issued_bundle_fixture(99, "issue");
         let weak_key = VerifyingKey::from_bytes(&ED25519_SMALL_ORDER_POINT)
             .expect("small-order point should parse as a dalek verifying key");
 
@@ -3392,33 +3232,16 @@ mod tests {
                 CertificateValidationPhase::Phase3RequireDual,
             )
             .expect_err("weak Ed25519 verifier key must fail before signature math");
-        match err {
-            CertificateError::SignatureFailure(message) => {
-                assert!(
-                    message.contains("small-order"),
-                    "unexpected error: {message}"
-                );
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_signature_failure_contains(err, &["small-order"]);
     }
 
     #[test]
     fn verification_rejects_invalid_mldsa_material_lengths() {
-        let certificate = sample_certificate();
-
-        let mut rng = StdRng::seed_from_u64(7);
-        let mut seed = [0u8; SECRET_KEY_LENGTH];
-        rng.fill_bytes(&mut seed);
-        let signing_key = SigningKey::from_bytes(&seed);
-        let verifying_key = VerifyingKey::from(&signing_key);
-
-        let mldsa_keys = generate_mldsa_keypair_from_os(MlDsaSuite::MlDsa65)
-            .expect("ML-DSA keypair generation should succeed");
-
-        let bundle = certificate
-            .issue(&signing_key, mldsa_keys.secret_key())
-            .expect("issue");
+        let IssuedBundleFixture {
+            verifying_key,
+            mldsa_keys,
+            bundle,
+        } = issued_bundle_fixture(7, "issue");
 
         let mut short_public_key = mldsa_keys.public_key().to_vec();
         short_public_key.pop();
@@ -3429,15 +3252,7 @@ mod tests {
                 CertificateValidationPhase::Phase3RequireDual,
             )
             .expect_err("invalid ML-DSA public key length must fail before backend verify");
-        match err {
-            CertificateError::SignatureFailure(message) => {
-                assert!(
-                    message.contains("public key"),
-                    "unexpected error: {message}"
-                );
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_signature_failure_contains(err, &["public key"]);
 
         let mut bundle = bundle;
         bundle.signatures.mldsa65 = Some(vec![0x99; MlDsaSuite::MlDsa65.signature_len() - 1]);
@@ -3448,30 +3263,16 @@ mod tests {
                 CertificateValidationPhase::Phase3RequireDual,
             )
             .expect_err("invalid ML-DSA signature length must fail before backend verify");
-        match err {
-            CertificateError::SignatureFailure(message) => {
-                assert!(message.contains("signature"), "unexpected error: {message}");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_signature_failure_contains(err, &["signature"]);
     }
 
     #[test]
     fn verification_rejects_all_zero_signature_material_before_backend() {
-        let certificate = sample_certificate();
-
-        let mut rng = StdRng::seed_from_u64(8);
-        let mut seed = [0u8; SECRET_KEY_LENGTH];
-        rng.fill_bytes(&mut seed);
-        let signing_key = SigningKey::from_bytes(&seed);
-        let verifying_key = VerifyingKey::from(&signing_key);
-
-        let mldsa_keys = generate_mldsa_keypair_from_os(MlDsaSuite::MlDsa65)
-            .expect("ML-DSA keypair generation should succeed");
-
-        let bundle = certificate
-            .issue(&signing_key, mldsa_keys.secret_key())
-            .expect("issue");
+        let IssuedBundleFixture {
+            verifying_key,
+            mldsa_keys,
+            bundle,
+        } = issued_bundle_fixture(8, "issue");
 
         let mut ed25519_zero = bundle.clone();
         ed25519_zero.signatures.ed25519 = [0u8; 64];
@@ -3482,13 +3283,7 @@ mod tests {
                 CertificateValidationPhase::Phase3RequireDual,
             )
             .expect_err("all-zero Ed25519 signature must fail before backend verify");
-        match err {
-            CertificateError::SignatureFailure(message) => {
-                assert!(message.contains("Ed25519 signature"));
-                assert!(message.contains("all zero"));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_signature_failure_contains(err, &["Ed25519 signature", "all zero"]);
 
         let mut mldsa_zero = bundle;
         mldsa_zero.signatures.mldsa65 = Some(vec![0u8; MlDsaSuite::MlDsa65.signature_len()]);
@@ -3499,31 +3294,16 @@ mod tests {
                 CertificateValidationPhase::Phase3RequireDual,
             )
             .expect_err("all-zero ML-DSA signature must fail before backend verify");
-        match err {
-            CertificateError::SignatureFailure(message) => {
-                assert!(message.contains("ML-DSA signature"));
-                assert!(message.contains("all zero"));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_signature_failure_contains(err, &["ML-DSA signature", "all zero"]);
     }
 
     #[test]
     fn verification_rejects_invalid_ed25519_signature_r_before_backend() {
-        let certificate = sample_certificate();
-
-        let mut rng = StdRng::seed_from_u64(10);
-        let mut seed = [0u8; SECRET_KEY_LENGTH];
-        rng.fill_bytes(&mut seed);
-        let signing_key = SigningKey::from_bytes(&seed);
-        let verifying_key = VerifyingKey::from(&signing_key);
-
-        let mldsa_keys = generate_mldsa_keypair_from_os(MlDsaSuite::MlDsa65)
-            .expect("ML-DSA keypair generation should succeed");
-
-        let bundle = certificate
-            .issue(&signing_key, mldsa_keys.secret_key())
-            .expect("issue");
+        let IssuedBundleFixture {
+            verifying_key,
+            mldsa_keys,
+            bundle,
+        } = issued_bundle_fixture(10, "issue");
 
         let mut small_order_r = bundle.clone();
         small_order_r.signatures.ed25519[..ed25519_dalek::PUBLIC_KEY_LENGTH]
@@ -3535,13 +3315,10 @@ mod tests {
                 CertificateValidationPhase::Phase3RequireDual,
             )
             .expect_err("small-order Ed25519 signature R must fail before backend verify");
-        match err {
-            CertificateError::SignatureFailure(message) => {
-                assert!(message.contains("Ed25519 signature"));
-                assert!(message.contains("invalid Ed25519 signature R"));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_signature_failure_contains(
+            err,
+            &["Ed25519 signature", "invalid Ed25519 signature R"],
+        );
 
         let mut noncanonical_r = bundle;
         noncanonical_r.signatures.ed25519[..ed25519_dalek::PUBLIC_KEY_LENGTH]
@@ -3553,12 +3330,9 @@ mod tests {
                 CertificateValidationPhase::Phase3RequireDual,
             )
             .expect_err("noncanonical Ed25519 signature R must fail before backend verify");
-        match err {
-            CertificateError::SignatureFailure(message) => {
-                assert!(message.contains("Ed25519 signature"));
-                assert!(message.contains("invalid Ed25519 signature R"));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_signature_failure_contains(
+            err,
+            &["Ed25519 signature", "invalid Ed25519 signature R"],
+        );
     }
 }

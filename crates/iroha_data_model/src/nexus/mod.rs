@@ -1755,6 +1755,23 @@ mod tests {
             .expect("valid lifecycle status")
     }
 
+    fn default_lane(id: u32, alias: &str) -> LaneConfig {
+        LaneConfig {
+            id: LaneId::new(id),
+            alias: alias.to_owned(),
+            ..LaneConfig::default()
+        }
+    }
+
+    fn dataspace(id: u64, alias: &str, fault_tolerance: u32) -> DataSpaceMetadata {
+        DataSpaceMetadata {
+            id: DataSpaceId::new(id),
+            alias: alias.to_owned(),
+            description: None,
+            fault_tolerance,
+        }
+    }
+
     #[test]
     fn lane_id_roundtrip() {
         let original = LaneId::new(42);
@@ -1825,49 +1842,20 @@ mod tests {
     #[test]
     fn lane_catalog_validates_alias_and_range() {
         let lane_count = NonZeroU32::new(2).expect("nonzero");
-        let catalog = LaneCatalog::new(
-            lane_count,
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "alpha".into(),
-                description: None,
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
+        let catalog =
+            LaneCatalog::new(lane_count, vec![default_lane(0, "alpha")]).expect("valid catalog");
         assert_eq!(catalog.lane_count(), lane_count);
         assert!(catalog.by_alias("alpha").is_some());
 
         let dup = LaneCatalog::new(
             lane_count,
-            vec![
-                LaneConfig {
-                    id: LaneId::new(0),
-                    alias: "dup".into(),
-                    description: None,
-                    ..LaneConfig::default()
-                },
-                LaneConfig {
-                    id: LaneId::new(0),
-                    alias: "dup".into(),
-                    description: None,
-                    ..LaneConfig::default()
-                },
-            ],
+            vec![default_lane(0, "dup"), default_lane(0, "dup")],
         )
         .expect_err("duplicate lanes");
         assert!(matches!(dup, LaneCatalogError::DuplicateLaneId(_)));
 
-        let out_of_range = LaneCatalog::new(
-            lane_count,
-            vec![LaneConfig {
-                id: LaneId::new(5),
-                alias: "gamma".into(),
-                description: None,
-                ..LaneConfig::default()
-            }],
-        )
-        .expect_err("out of range lane");
+        let out_of_range = LaneCatalog::new(lane_count, vec![default_lane(5, "gamma")])
+            .expect_err("out of range lane");
         assert!(matches!(
             out_of_range,
             LaneCatalogError::LaneOutOfBounds { lane, lane_count: 2 }
@@ -1892,11 +1880,7 @@ mod tests {
 
         let overflow_id =
             LaneId::new(u32::try_from(MAX_ACTIVE_EXECUTION_LANES).expect("bound fits u32"));
-        let overflow = LaneConfig {
-            id: overflow_id,
-            alias: "overflow".to_owned(),
-            ..LaneConfig::default()
-        };
+        let overflow = default_lane(overflow_id.as_u32(), "overflow");
         let overflow_count = NonZeroU32::new(
             u32::try_from(MAX_ACTIVE_EXECUTION_LANES + 1).expect("bound plus one fits u32"),
         )
@@ -1929,11 +1913,7 @@ mod tests {
     #[test]
     fn lane_catalog_canonicalizes_entry_order_and_lifecycle_commitment() {
         let lane_count = NonZeroU32::new(2).expect("nonzero lane count");
-        let secondary = LaneConfig {
-            id: LaneId::new(1),
-            alias: "secondary".to_owned(),
-            ..LaneConfig::default()
-        };
+        let secondary = default_lane(1, "secondary");
         let canonical =
             LaneCatalog::new(lane_count, vec![LaneConfig::default(), secondary.clone()])
                 .expect("canonical catalog");
@@ -1981,51 +1961,23 @@ mod tests {
 
     #[test]
     fn dataspace_catalog_validates_entries() {
-        let catalog = DataSpaceCatalog::new(vec![DataSpaceMetadata {
-            id: DataSpaceId::new(1),
-            alias: "telemetry".into(),
-            description: None,
-            fault_tolerance: 1,
-        }])
-        .expect("valid dataspace");
+        let catalog =
+            DataSpaceCatalog::new(vec![dataspace(1, "telemetry", 1)]).expect("valid dataspace");
         assert!(catalog.by_alias("telemetry").is_some());
 
-        let invalid_fault_tolerance = DataSpaceCatalog::new(vec![DataSpaceMetadata {
-            id: DataSpaceId::new(9),
-            alias: "invalid".into(),
-            description: None,
-            fault_tolerance: 0,
-        }])
-        .expect_err("fault tolerance below 1 should fail");
+        let invalid_fault_tolerance = DataSpaceCatalog::new(vec![dataspace(9, "invalid", 0)])
+            .expect_err("fault tolerance below 1 should fail");
         assert!(matches!(
             invalid_fault_tolerance,
             DataSpaceCatalogError::InvalidFaultTolerance { .. }
         ));
 
-        let dup = DataSpaceCatalog::new(vec![
-            DataSpaceMetadata {
-                id: DataSpaceId::new(2),
-                alias: "ops".into(),
-                description: None,
-                fault_tolerance: 1,
-            },
-            DataSpaceMetadata {
-                id: DataSpaceId::new(2),
-                alias: "ops".into(),
-                description: None,
-                fault_tolerance: 1,
-            },
-        ])
-        .expect_err("duplicate dataspace");
+        let dup = DataSpaceCatalog::new(vec![dataspace(2, "ops", 1), dataspace(2, "ops", 1)])
+            .expect_err("duplicate dataspace");
         assert!(matches!(dup, DataSpaceCatalogError::DuplicateId(_)));
 
-        let empty_alias = DataSpaceCatalog::new(vec![DataSpaceMetadata {
-            id: DataSpaceId::new(3),
-            alias: "   ".into(),
-            description: None,
-            fault_tolerance: 1,
-        }])
-        .expect_err("blank alias");
+        let empty_alias =
+            DataSpaceCatalog::new(vec![dataspace(3, "   ", 1)]).expect_err("blank alias");
         assert!(matches!(empty_alias, DataSpaceCatalogError::EmptyAlias(_)));
     }
 
@@ -2038,11 +1990,7 @@ mod tests {
 
     #[test]
     fn lane_config_identifies_only_valid_autoscale_managed_elastic_lanes() {
-        let mut lane = LaneConfig {
-            id: LaneId::new(3),
-            alias: "elastic-lane-3".into(),
-            ..LaneConfig::default()
-        };
+        let mut lane = default_lane(3, "elastic-lane-3");
         assert!(!lane.claims_autoscale_managed());
         assert!(!lane.is_autoscale_managed_elastic());
 
@@ -2198,22 +2146,11 @@ mod tests {
     #[test]
     fn lane_lifecycle_plan_adds_and_retires() {
         let lane_count = NonZeroU32::new(2).expect("nonzero");
-        let base = LaneCatalog::new(
-            lane_count,
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "alpha".into(),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("base catalog");
+        let base =
+            LaneCatalog::new(lane_count, vec![default_lane(0, "alpha")]).expect("base catalog");
 
         let plan = LaneLifecyclePlan {
-            additions: vec![LaneConfig {
-                id: LaneId::new(1),
-                alias: "beta".into(),
-                ..LaneConfig::default()
-            }],
+            additions: vec![default_lane(1, "beta")],
             retire: Vec::new(),
         };
 
@@ -2242,11 +2179,7 @@ mod tests {
             &catalog,
             &incarnation_entries,
             LaneLifecyclePlan {
-                additions: vec![LaneConfig {
-                    id: LaneId::new(1),
-                    alias: "manual-lane".to_owned(),
-                    ..LaneConfig::default()
-                }],
+                additions: vec![default_lane(1, "manual-lane")],
                 retire: Vec::new(),
             },
         )
@@ -2260,14 +2193,7 @@ mod tests {
 
         let changed = LaneCatalog::new(
             NonZeroU32::new(2).expect("nonzero lane count"),
-            vec![
-                LaneConfig::default(),
-                LaneConfig {
-                    id: LaneId::new(1),
-                    alias: "other".to_owned(),
-                    ..LaneConfig::default()
-                },
-            ],
+            vec![LaneConfig::default(), default_lane(1, "other")],
         )
         .expect("changed catalog");
         assert_ne!(
@@ -2310,14 +2236,7 @@ mod tests {
     fn lane_lifecycle_status_roundtrips_json_and_norito() {
         let catalog = LaneCatalog::new(
             NonZeroU32::new(2).expect("nonzero lane count"),
-            vec![
-                LaneConfig::default(),
-                LaneConfig {
-                    id: LaneId::new(1),
-                    alias: "secondary".to_owned(),
-                    ..LaneConfig::default()
-                },
-            ],
+            vec![LaneConfig::default(), default_lane(1, "secondary")],
         )
         .expect("valid lifecycle status catalog");
         let status = lifecycle_status(&catalog);
@@ -2352,14 +2271,7 @@ mod tests {
 
         let canonical = LaneCatalog::new(
             NonZeroU32::new(2).expect("nonzero lane count"),
-            vec![
-                LaneConfig::default(),
-                LaneConfig {
-                    id: LaneId::new(1),
-                    alias: "secondary".to_owned(),
-                    ..LaneConfig::default()
-                },
-            ],
+            vec![LaneConfig::default(), default_lane(1, "secondary")],
         )
         .expect("valid catalog");
         let mut status = lifecycle_status(&canonical);
@@ -2465,11 +2377,7 @@ mod tests {
         ));
 
         let forged_present = LaneLifecyclePlan {
-            additions: vec![LaneConfig {
-                id: LaneId::new(9),
-                alias: "forged-present".into(),
-                ..LaneConfig::default()
-            }],
+            additions: vec![default_lane(9, "forged-present")],
             retire: vec![LaneId::new(9)],
         };
         let err = base
@@ -2492,18 +2400,7 @@ mod tests {
         let base = LaneCatalog::default();
 
         let duplicate_id = LaneLifecyclePlan {
-            additions: vec![
-                LaneConfig {
-                    id: LaneId::new(1),
-                    alias: "beta".into(),
-                    ..LaneConfig::default()
-                },
-                LaneConfig {
-                    id: LaneId::new(1),
-                    alias: "gamma".into(),
-                    ..LaneConfig::default()
-                },
-            ],
+            additions: vec![default_lane(1, "beta"), default_lane(1, "gamma")],
             retire: Vec::new(),
         };
         let err = base
@@ -2515,18 +2412,7 @@ mod tests {
         ));
 
         let duplicate_alias = LaneLifecyclePlan {
-            additions: vec![
-                LaneConfig {
-                    id: LaneId::new(1),
-                    alias: "beta".into(),
-                    ..LaneConfig::default()
-                },
-                LaneConfig {
-                    id: LaneId::new(2),
-                    alias: "beta".into(),
-                    ..LaneConfig::default()
-                },
-            ],
+            additions: vec![default_lane(1, "beta"), default_lane(2, "beta")],
             retire: Vec::new(),
         };
         let err = base

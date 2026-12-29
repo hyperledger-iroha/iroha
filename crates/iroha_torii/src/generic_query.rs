@@ -728,7 +728,7 @@ fn row_field_value<'a>(row: &'a Map, field: &str) -> Option<&'a Value> {
     Some(current)
 }
 
-fn evaluate_filter(expr: &FilterExpr, row: &Map) -> bool {
+pub(crate) fn evaluate_filter(expr: &FilterExpr, row: &Map) -> bool {
     match expr {
         FilterExpr::And(list) => list.iter().all(|nested| evaluate_filter(nested, row)),
         FilterExpr::Or(list) => list.iter().any(|nested| evaluate_filter(nested, row)),

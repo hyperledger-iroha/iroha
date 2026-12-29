@@ -43,7 +43,7 @@ use iroha_executor_data_model::permission::account::{
     AccountAliasPermissionScope, CanManageAccountAlias,
 };
 use iroha_primitives::{json::Json, numeric::Quantity};
-use iroha_torii::{Torii, json_entry, json_object};
+use iroha_torii::{json_entry, json_object};
 use iroha_torii_shared::route_catalog::{
     AuthenticationPolicy, CATALOGED_ROUTES,
     application_api::{
@@ -52,8 +52,7 @@ use iroha_torii_shared::route_catalog::{
 };
 use tower::ServiceExt as _;
 
-#[path = "fixtures.rs"]
-mod fixtures;
+use crate::fixtures;
 
 const ONBOARDING_API_TOKEN: &str = "torii-onboarding-test-token-32-bytes";
 const ONBOARDING_SIGNER_PATH: &str = "/runtime-only/onboarding-test-signer.key";
@@ -229,64 +228,19 @@ fn build_onboarding_test_context() -> OnboardingTestContext {
         events_sender,
     ));
     queue.install_lane_manifests_with_state(&lane_manifests, &state);
-    let (peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
-    let _ = peers_tx;
-    #[cfg(feature = "telemetry")]
-    let telemetry = {
-        use iroha_core::telemetry as core_telemetry;
-        let metrics = fixtures::shared_metrics();
-        let (_mh, ts) =
-            iroha_primitives::time::TimeSource::new_mock(core::time::Duration::default());
-        core_telemetry::start(
-            metrics,
-            state.clone(),
-            kura.clone(),
-            queue.clone(),
-            peers_rx.clone(),
-            local_peer_id,
-            ts,
-            false,
-        )
-        .0
-    };
-    let da_receipt_signer = cfg.common.key_pair.clone();
-    let torii = {
-        #[cfg(feature = "telemetry")]
-        {
-            Torii::new(
-                chain_id.clone(),
-                kiso,
-                cfg.torii.clone(),
-                queue.clone(),
-                tokio::sync::broadcast::channel(1).0,
-                LiveQueryStore::start_test(),
-                kura,
-                state.clone(),
-                da_receipt_signer.clone(),
-                iroha_torii::OnlinePeersProvider::new(peers_rx),
-                telemetry,
-                true,
-            )
-        }
-        #[cfg(not(feature = "telemetry"))]
-        {
-            Torii::new(
-                chain_id.clone(),
-                kiso,
-                cfg.torii.clone(),
-                queue.clone(),
-                tokio::sync::broadcast::channel(1).0,
-                LiveQueryStore::start_test(),
-                kura,
-                state.clone(),
-                da_receipt_signer,
-                iroha_torii::OnlinePeersProvider::new(peers_rx),
-            )
-        }
-    };
+    let (app, _child) = fixtures::app_with_started_runtime(
+        &cfg,
+        chain_id.clone(),
+        kiso,
+        _child,
+        state.clone(),
+        kura,
+        queue.clone(),
+        fixtures::TestTelemetry::Enabled,
+    );
 
     OnboardingTestContext {
-        app: torii.api_router_for_tests(),
+        app,
         state,
         queue,
         chain_id,

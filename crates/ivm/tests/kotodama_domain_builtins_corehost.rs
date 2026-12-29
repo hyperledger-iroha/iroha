@@ -2,11 +2,11 @@
 
 use std::collections::HashMap;
 
+use crate::common;
 use ivm::{
     IVM, KotodamaCompiler,
     mock_wsv::{AccountId, DomainId, MockWorldStateView, PermissionToken, WsvHost},
 };
-mod common;
 
 #[test]
 fn kotodama_unregister_domain() {

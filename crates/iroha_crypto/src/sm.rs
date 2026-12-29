@@ -3297,6 +3297,26 @@ mod tests {
             .unwrap_or_else(|_| panic!("expected {N} bytes"))
     }
 
+    fn assert_sm3_abc_vector() {
+        let digest = Sm3Digest::hash(b"abc");
+        assert_eq!(hex::encode_upper(digest.as_bytes()), SM3_ABC_HEX);
+    }
+
+    fn assert_sm4_gmt_vector() {
+        let key = Sm4Key::new(hex_to_array::<16>(SM4_GMT_VECTOR_KEY));
+        let block = hex_to_array::<16>(SM4_GMT_VECTOR_BLOCK);
+        let ciphertext = key.encrypt_block(&block);
+        assert_eq!(hex::encode_upper(ciphertext), SM4_GMT_VECTOR_CIPHERTEXT);
+    }
+
+    fn assert_sm2_signature_roundtrip(private: &Sm2PrivateKey, message: &[u8]) {
+        let signature = private.sign(message);
+        let public = private.public_key();
+        public
+            .verify(message, &signature)
+            .expect("signature verifies");
+    }
+
     fn manual_compute_z(distid: &str, public: &Sm2PublicKey) -> [u8; 32] {
         let entla_bits = distid
             .len()
@@ -3344,34 +3364,26 @@ mod tests {
 
     #[test]
     fn sm3_digest_matches_gm_standard_vector() {
-        let digest = Sm3Digest::hash(b"abc");
-        assert_eq!(hex::encode_upper(digest.as_bytes()), SM3_ABC_HEX);
+        assert_sm3_abc_vector();
     }
 
     #[test]
     fn sm3_digest_fallback_produces_expected_bytes() {
         let _accel_lock = test_support::lock_accel_state();
         let _guard = sm_accel::tests::force_disable_all_for_tests();
-        let digest = Sm3Digest::hash(b"abc");
-        assert_eq!(hex::encode_upper(digest.as_bytes()), SM3_ABC_HEX);
+        assert_sm3_abc_vector();
     }
 
     #[test]
     fn sm4_block_encrypt_matches_gm_standard_vector() {
-        let key = Sm4Key::new(hex_to_array::<16>(SM4_GMT_VECTOR_KEY));
-        let block = hex_to_array::<16>(SM4_GMT_VECTOR_BLOCK);
-        let ciphertext = key.encrypt_block(&block);
-        assert_eq!(hex::encode_upper(ciphertext), SM4_GMT_VECTOR_CIPHERTEXT);
+        assert_sm4_gmt_vector();
     }
 
     #[test]
     fn sm4_block_encrypt_fallback_matches_reference_vector() {
         let _accel_lock = test_support::lock_accel_state();
         let _guard = sm_accel::tests::force_disable_all_for_tests();
-        let key = Sm4Key::new(hex_to_array::<16>(SM4_GMT_VECTOR_KEY));
-        let block = hex_to_array::<16>(SM4_GMT_VECTOR_BLOCK);
-        let ciphertext = key.encrypt_block(&block);
-        assert_eq!(hex::encode_upper(ciphertext), SM4_GMT_VECTOR_CIPHERTEXT);
+        assert_sm4_gmt_vector();
     }
 
     #[test]
@@ -3655,13 +3667,7 @@ mod tests {
     fn sm2_signature_roundtrip_and_verify() {
         let private =
             Sm2PrivateKey::new(Sm2PublicKey::DEFAULT_DISTID, [0x11; 32]).expect("secret key");
-        let message = b"hello world";
-        let signature = private.sign(message);
-
-        let public = private.public_key();
-        public
-            .verify(message, &signature)
-            .expect("signature verifies");
+        assert_sm2_signature_roundtrip(&private, b"hello world");
     }
 
     #[test]
@@ -3743,12 +3749,7 @@ mod tests {
         let mut rng = OsRng;
         let private =
             Sm2PrivateKey::random(Sm2PublicKey::DEFAULT_DISTID, &mut rng).expect("valid distid");
-        let message = b"random sm2";
-        let signature = private.sign(message);
-        let public = private.public_key();
-        public
-            .verify(message, &signature)
-            .expect("signature verifies");
+        assert_sm2_signature_roundtrip(&private, b"random sm2");
     }
 
     #[test]
@@ -3767,12 +3768,7 @@ mod tests {
     fn sm2_try_random_from_os_roundtrip() {
         let private =
             Sm2PrivateKey::try_random_from_os(Sm2PublicKey::DEFAULT_DISTID).expect("OS SM2 key");
-        let message = b"checked OS random sm2";
-        let signature = private.sign(message);
-        let public = private.public_key();
-        public
-            .verify(message, &signature)
-            .expect("signature verifies");
+        assert_sm2_signature_roundtrip(&private, b"checked OS random sm2");
     }
 
     #[test]

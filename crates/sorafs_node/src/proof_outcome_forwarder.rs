@@ -1331,20 +1331,15 @@ fn checkpoint_decode_limits(
     if encoded_bytes == 0 {
         return Err(ProofOutcomeOutboxError::InvalidCheckpoint);
     }
-    let total_elements = encoded_bytes
-        .checked_mul(CHECKPOINT_ELEMENT_AMPLIFICATION_LIMIT)
-        .ok_or(ProofOutcomeOutboxError::CheckpointTooLarge)?;
-    let total_allocated_bytes = encoded_bytes
-        .checked_mul(CHECKPOINT_ALLOCATION_AMPLIFICATION_LIMIT)
-        .and_then(|budget| budget.checked_add(CHECKPOINT_ALLOCATION_FIXED_OVERHEAD_BYTES))
-        .ok_or(ProofOutcomeOutboxError::CheckpointTooLarge)?;
-    Ok(norito::DecodeLimits::new(
+    durable::decode_limits(
         encoded_bytes,
         encoded_bytes,
-        total_elements,
-        total_allocated_bytes,
+        CHECKPOINT_ELEMENT_AMPLIFICATION_LIMIT,
+        CHECKPOINT_ALLOCATION_AMPLIFICATION_LIMIT,
+        CHECKPOINT_ALLOCATION_FIXED_OVERHEAD_BYTES,
         CHECKPOINT_MAX_NESTING_DEPTH,
-    ))
+    )
+    .ok_or(ProofOutcomeOutboxError::CheckpointTooLarge)
 }
 
 /// Durable proof-outcome delivery errors.

@@ -7,11 +7,7 @@ description = "Host-independent admission for deployable IVM contract artifacts"
 license = "Apache-2.0"
 repository.workspace = true
 
-[lib]
-crate-type = ["rlib", "cdylib"]
-
 [dependencies]
-hex = { workspace = true, features = ["alloc"] }
 iroha_crypto = { path = "../iroha_crypto", default-features = false, features = ["std", "json"] }
 iroha_data_model = { path = "../iroha_data_model", default-features = false, features = ["transparent_api", "json", "governance"] }
 ivm_abi = { path = "../ivm_abi" }
@@ -28,6 +24,7 @@ getrandom_04 = { package = "getrandom", version = "0.4.3", features = ["wasm_js"
 
 [dev-dependencies]
 base64 = { workspace = true, features = ["alloc"] }
+hex = { workspace = true, features = ["alloc"] }
 
 [lints]
 workspace = true

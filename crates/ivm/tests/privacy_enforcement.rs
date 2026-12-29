@@ -1,6 +1,6 @@
 //! Privacy-tag enforcement tests for ZK execution.
 
-mod common;
+use crate::common;
 
 use std::{any::Any, cell::Cell};
 

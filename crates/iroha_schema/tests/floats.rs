@@ -1,7 +1,5 @@
 //! Schema metadata tests for floating-point primitives.
 
-use std::any::TypeId;
-
 use iroha_schema::prelude::*;
 
 #[derive(IntoSchema)]
@@ -13,29 +11,5 @@ struct FloatFields {
 
 #[test]
 fn float_primitives_have_explicit_schema_metadata() {
-    let schema = FloatFields::schema();
-
-    assert_eq!(
-        schema.get::<f32>(),
-        Some(&Metadata::Float(FloatMode::Binary32))
-    );
-    assert_eq!(
-        schema.get::<f64>(),
-        Some(&Metadata::Float(FloatMode::Binary64))
-    );
-    assert_eq!(
-        schema.get::<FloatFields>(),
-        Some(&Metadata::Struct(NamedFieldsMeta {
-            declarations: vec![
-                Declaration {
-                    name: "sample32".to_owned(),
-                    ty: TypeId::of::<f32>(),
-                },
-                Declaration {
-                    name: "sample64".to_owned(),
-                    ty: TypeId::of::<f64>(),
-                },
-            ],
-        }))
-    );
+    crate::schema_json::assert_full_schema("float_primitives", FloatFields::schema());
 }

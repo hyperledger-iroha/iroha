@@ -26,8 +26,6 @@ mod peer;
 mod policy_jury_zk_roundtrip;
 #[path = "../precomputed.rs"]
 mod precomputed;
-#[path = "../print_asset_norito.rs"]
-mod print_asset_norito;
 #[path = "../query_accessors.rs"]
 mod query_accessors;
 #[path = "../query_batch_invariants.rs"]

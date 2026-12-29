@@ -3,20 +3,11 @@
 
 #![cfg(feature = "telemetry")]
 
-use std::sync::Arc;
-
 use axum::{extract::ConnectInfo, http::Request};
-use iroha_config::parameters::actual::TelemetryProfile;
-use iroha_core::{
-    kura::Kura,
-    query::store::LiveQueryStore,
-    state::{State, World},
-};
-use iroha_data_model::ChainId;
-use iroha_torii::MaybeTelemetry;
+use iroha_core::state::World;
 use tower::util::ServiceExt as _;
 
-mod fixtures;
+use crate::fixtures;
 
 fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
     iroha_torii::test_utils::mk_minimal_root_cfg()
@@ -37,45 +28,14 @@ fn signed_loopback_get(
     request
 }
 
-fn build_torii(cfg: &iroha_config::parameters::actual::Root) -> iroha_torii::Torii {
-    let (kiso, _child) = iroha_core::kiso::KisoHandle::start(cfg.clone());
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = Arc::new(State::new_for_testing(
-        World::default(),
-        kura.clone(),
-        query,
-    ));
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let events_sender: iroha_core::EventsSender = tokio::sync::broadcast::channel(1).0;
-    let queue = Arc::new(iroha_core::queue::Queue::from_config(
-        queue_cfg,
-        events_sender,
-    ));
-    let (peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
-    let _ = peers_tx;
-    let telemetry = MaybeTelemetry::for_tests().map_gate(TelemetryProfile::Full);
-    iroha_torii::Torii::new_with_handle(
-        ChainId::from("test-chain"),
-        kiso,
-        cfg.torii.clone(),
-        queue,
-        tokio::sync::broadcast::channel(1).0,
-        LiveQueryStore::start_test(),
-        kura,
-        state,
-        cfg.common.key_pair.clone(),
-        iroha_torii::OnlinePeersProvider::new(peers_rx),
-        None,
-        telemetry,
-    )
+fn build_app(cfg: &iroha_config::parameters::actual::Root) -> axum::Router {
+    fixtures::app_with_world(cfg, World::default(), fixtures::TestTelemetry::Full).0
 }
 
 #[tokio::test]
 async fn pacemaker_status_json_shape() {
     let cfg = mk_minimal_root_cfg();
-    let torii = build_torii(&cfg);
-    let app = torii.api_router_for_tests();
+    let app = build_app(&cfg);
     let resp = app
         .oneshot(signed_loopback_get(&cfg, "/v1/sumeragi/pacemaker"))
         .await

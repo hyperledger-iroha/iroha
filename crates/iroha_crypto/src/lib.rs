@@ -3198,6 +3198,45 @@ mod tests {
         Signature::try_new(private_key, message).expect("sign checked top-level fixture")
     }
 
+    fn assert_session_key_zeroized(session_key: SessionKey, expected: &[u8]) {
+        assert_eq!(session_key.payload(), expected);
+        drop(session_key);
+        let recorded = __debug_last_zeroized_session_key();
+        assert_eq!(recorded.len(), expected.len());
+        assert!(recorded.iter().all(|&byte| byte == 0));
+    }
+
+    fn assert_random_keypair_signs_and_rejects_wrong_key(
+        algorithm: Algorithm,
+        message: &[u8],
+        keypair_expectation: &str,
+        wrong_key_expectation: &str,
+        rejection_expectation: &str,
+    ) {
+        let key_pair = KeyPair::try_random_with_algorithm(algorithm).expect(keypair_expectation);
+        let wrong_key = KeyPair::try_random_with_algorithm(algorithm).expect(wrong_key_expectation);
+        let signature = checked_signature(key_pair.private_key(), message);
+        signature
+            .verify(key_pair.public_key(), message)
+            .expect("signature verifies");
+        signature
+            .verify(wrong_key.public_key(), message)
+            .expect_err(rejection_expectation);
+    }
+
+    fn malformed_public_key_fixtures() -> (PublicKey, PublicKey, PublicKey) {
+        let valid = checked_seed_keypair(&[0x42; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone();
+        let missing_tag = PublicKey(PublicKeyCompact {
+            algorithm_and_payload: ConstVec::new(Vec::new()),
+        });
+        let invalid_tag = PublicKey(PublicKeyCompact {
+            algorithm_and_payload: ConstVec::new(vec![0xff]),
+        });
+        (valid, missing_tag, invalid_tag)
+    }
+
     #[test]
     fn ed25519_parse_signature_rejects_inert_or_malformed_r() {
         const SMALL_ORDER_R: [u8; 32] = [
@@ -3272,14 +3311,8 @@ mod tests {
         __debug_clear_last_zeroized_session_key();
 
         let expected = vec![0x7B; 32];
-        {
-            let session_key = SessionKey::from_zeroizing_vec(Zeroizing::new(expected.clone()));
-            assert_eq!(session_key.payload(), expected.as_slice());
-        }
-
-        let recorded = __debug_last_zeroized_session_key();
-        assert_eq!(recorded.len(), expected.len());
-        assert!(recorded.iter().all(|&byte| byte == 0));
+        let session_key = SessionKey::from_zeroizing_vec(Zeroizing::new(expected.clone()));
+        assert_session_key_zeroized(session_key, &expected);
     }
 
     #[test]
@@ -3294,14 +3327,8 @@ mod tests {
         assert!(result.is_err());
 
         let expected = vec![0x3C; 24];
-        {
-            let session_key = SessionKey::new(expected.clone());
-            assert_eq!(session_key.payload(), expected.as_slice());
-        }
-
-        let recorded = __debug_last_zeroized_session_key();
-        assert_eq!(recorded.len(), expected.len());
-        assert!(recorded.iter().all(|&byte| byte == 0));
+        let session_key = SessionKey::new(expected.clone());
+        assert_session_key_zeroized(session_key, &expected);
     }
 
     #[test]
@@ -3381,71 +3408,47 @@ mod tests {
 
     #[test]
     fn try_random_with_algorithm_ed25519_signs_and_verifies() {
-        let key_pair = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
-            .expect("checked Ed25519 random keypair");
-        let wrong_key = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
-            .expect("checked wrong Ed25519 random keypair");
-        let message = b"top-level checked Ed25519 random keypair";
-        let signature = checked_signature(key_pair.private_key(), message);
-
-        signature
-            .verify(key_pair.public_key(), message)
-            .expect("signature verifies");
-        signature
-            .verify(wrong_key.public_key(), message)
-            .expect_err("signature must reject wrong Ed25519 key");
+        assert_random_keypair_signs_and_rejects_wrong_key(
+            Algorithm::Ed25519,
+            b"top-level checked Ed25519 random keypair",
+            "checked Ed25519 random keypair",
+            "checked wrong Ed25519 random keypair",
+            "signature must reject wrong Ed25519 key",
+        );
     }
 
     #[test]
     fn try_random_with_algorithm_secp256k1_signs_and_verifies() {
-        let key_pair = KeyPair::try_random_with_algorithm(Algorithm::Secp256k1)
-            .expect("checked secp256k1 random keypair");
-        let wrong_key = KeyPair::try_random_with_algorithm(Algorithm::Secp256k1)
-            .expect("checked wrong secp256k1 random keypair");
-        let message = b"top-level checked secp256k1 random keypair";
-        let signature = checked_signature(key_pair.private_key(), message);
-
-        signature
-            .verify(key_pair.public_key(), message)
-            .expect("signature verifies");
-        signature
-            .verify(wrong_key.public_key(), message)
-            .expect_err("signature must reject wrong secp256k1 key");
+        assert_random_keypair_signs_and_rejects_wrong_key(
+            Algorithm::Secp256k1,
+            b"top-level checked secp256k1 random keypair",
+            "checked secp256k1 random keypair",
+            "checked wrong secp256k1 random keypair",
+            "signature must reject wrong secp256k1 key",
+        );
     }
 
     #[test]
     fn try_random_with_algorithm_ml_dsa_signs_and_verifies() {
-        let key_pair = KeyPair::try_random_with_algorithm(Algorithm::MlDsa)
-            .expect("checked ML-DSA random keypair");
-        let wrong_key = KeyPair::try_random_with_algorithm(Algorithm::MlDsa)
-            .expect("checked wrong ML-DSA random keypair");
-        let message = b"top-level checked ML-DSA random keypair";
-        let signature = checked_signature(key_pair.private_key(), message);
-
-        signature
-            .verify(key_pair.public_key(), message)
-            .expect("signature verifies");
-        signature
-            .verify(wrong_key.public_key(), message)
-            .expect_err("signature must reject wrong ML-DSA key");
+        assert_random_keypair_signs_and_rejects_wrong_key(
+            Algorithm::MlDsa,
+            b"top-level checked ML-DSA random keypair",
+            "checked ML-DSA random keypair",
+            "checked wrong ML-DSA random keypair",
+            "signature must reject wrong ML-DSA key",
+        );
     }
 
     #[cfg(feature = "sm")]
     #[test]
     fn try_random_with_algorithm_sm2_signs_and_verifies() {
-        let key_pair =
-            KeyPair::try_random_with_algorithm(Algorithm::Sm2).expect("checked SM2 random keypair");
-        let wrong_key = KeyPair::try_random_with_algorithm(Algorithm::Sm2)
-            .expect("checked wrong SM2 random keypair");
-        let message = b"top-level checked SM2 random keypair";
-        let signature = checked_signature(key_pair.private_key(), message);
-
-        signature
-            .verify(key_pair.public_key(), message)
-            .expect("signature verifies");
-        signature
-            .verify(wrong_key.public_key(), message)
-            .expect_err("signature must reject wrong SM2 key");
+        assert_random_keypair_signs_and_rejects_wrong_key(
+            Algorithm::Sm2,
+            b"top-level checked SM2 random keypair",
+            "checked SM2 random keypair",
+            "checked wrong SM2 random keypair",
+            "signature must reject wrong SM2 key",
+        );
     }
 
     #[cfg(feature = "sm")]
@@ -4626,15 +4629,7 @@ mod tests {
 
     #[test]
     fn public_key_try_to_bytes_rejects_malformed_compact_state_without_panic() {
-        let valid = checked_seed_keypair(&[0x42; 32], Algorithm::Ed25519)
-            .public_key()
-            .clone();
-        let missing_tag = PublicKey(PublicKeyCompact {
-            algorithm_and_payload: ConstVec::new(Vec::new()),
-        });
-        let invalid_tag = PublicKey(PublicKeyCompact {
-            algorithm_and_payload: ConstVec::new(vec![0xff]),
-        });
+        let (valid, missing_tag, invalid_tag) = malformed_public_key_fixtures();
 
         assert_eq!(
             valid.try_algorithm().expect("valid algorithm"),
@@ -4654,15 +4649,7 @@ mod tests {
     #[test]
     #[cfg(not(feature = "ffi_import"))]
     fn public_key_hash_and_ord_handle_malformed_compact_state_without_panic() {
-        let valid = checked_seed_keypair(&[0x42; 32], Algorithm::Ed25519)
-            .public_key()
-            .clone();
-        let missing_tag = PublicKey(PublicKeyCompact {
-            algorithm_and_payload: ConstVec::new(Vec::new()),
-        });
-        let invalid_tag = PublicKey(PublicKeyCompact {
-            algorithm_and_payload: ConstVec::new(vec![0xff]),
-        });
+        let (valid, missing_tag, invalid_tag) = malformed_public_key_fixtures();
 
         let mut hashed = std::collections::HashSet::new();
         hashed.insert(valid.clone());

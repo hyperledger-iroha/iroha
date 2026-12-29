@@ -1,18 +1,12 @@
 //! `QueryResponse` Norito/JSON roundtrip coverage to guard client/server decode issues.
 
 use iroha_data_model::{
-    da::{
-        commitment::DaCommitmentLocation,
-        pin_intent::{DaPinIntent, DaPinIntentWithLocation},
-    },
+    da::{commitment::*, pin_intent::*},
     domain::DomainId,
     nexus::LaneId,
     parameter::Parameters,
-    query::{
-        QueryOutput, QueryOutputBatchBox, QueryOutputBatchBoxTuple, QueryResponse,
-        SingularQueryOutputBox, parameters::ForwardCursor,
-    },
-    rwa::{Rwa, RwaControlPolicy, RwaId},
+    query::{parameters::ForwardCursor, *},
+    rwa::*,
 };
 use nonzero_ext::nonzero;
 

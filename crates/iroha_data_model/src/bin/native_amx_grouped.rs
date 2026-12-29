@@ -1,4 +1,4 @@
-//! Rust-owned grouped Native AMX v2 JSON fixture generation.
+//! Generate grouped Native AMX v2 JSON fixtures from a versioned control catalog.
 
 use std::{collections::BTreeSet, error::Error, fs, path::Path};
 
@@ -31,6 +31,13 @@ use norito::json::{self, Value};
 
 pub const FIXTURE_BASENAME: &str = "native_amx_v2_grouped.json";
 
+const NEGATIVE_CONTROL_CATALOG_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/sumeragi_v2/native_amx_v2_negative_controls.json"
+);
+const NEGATIVE_CONTROL_CATALOG_FORMAT: &str = "iroha-native-amx-v2-negative-control-catalog";
+const NEGATIVE_CONTROL_CATALOG_VERSION: u64 = 1;
+const HASH_CONSISTENCY_CONTROL_COUNT: usize = 5;
 const GROUP_SOURCE_COUNT: usize = 2;
 const GROUP_SOURCE_LIMIT: usize = 4_096;
 const VALIDATOR_COUNT: usize = 4;
@@ -598,14 +605,6 @@ fn controls(id: &str, validator: &str, mutations: Vec<Value>) -> Value {
     })
 }
 
-fn control(id: &str, mutation: Value) -> Value {
-    controls(id, "receipt_group", vec![mutation])
-}
-
-fn evidence_control(id: &str, mutations: Vec<Value>) -> Value {
-    controls(id, "application_evidence", mutations)
-}
-
 #[expect(
     clippy::too_many_lines,
     reason = "the five coherent hash-consistency controls stay together so their linked descriptor, proposal, and quorum-certificate mutations remain auditable"
@@ -902,569 +901,59 @@ fn hash_consistency_controls(commitment: &LaneBlockCommitment) -> Vec<Value> {
     ]
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the compact negative-control corpus is easier to audit as one ordered list"
-)]
-fn negative_controls(commitment: &LaneBlockCommitment) -> Vec<Value> {
-    let receipt = "/golden/receipt_group/native_amx_receipts";
-    let first = format!("{receipt}/0");
-    let second = format!("{receipt}/1");
-    let first_leg = format!("{first}/legs/0");
-    let prepare = format!("{first_leg}/prepare_qc");
-    let commit = format!("{first_leg}/commit_qc");
-    let settlement = format!("{first_leg}/participant_settlement");
-    let same_route_descriptor = format!("{first_leg}/participant_proposal/descriptor");
-    let stale_incarnation = json::to_value(&Hash::new(
-        b"native-amx-v2-negative-stale-participant-incarnation",
-    ))
-    .expect("hash serializes to JSON");
-    let foreign_entrypoint = json::to_value(&Hash::new(
-        b"native-amx-v2-negative-unanchored-mixed-role-entrypoint",
-    ))
-    .expect("hash serializes to JSON");
-    let forged_hash = json::to_value(&Hash::new(b"native-amx-v2-negative-forged-manifest-value"))
-        .expect("hash serializes to JSON");
-    let coordinator_incarnation = json::to_value(&Hash::new(
-        b"native-amx-v2-grouped-fixture-coordinator-incarnation",
-    ))
-    .expect("hash serializes to JSON");
-    let mut controls = vec![
-        control(
-            "flattened_phase",
-            mutation(
-                "replace",
-                &format!("{prepare}/body/phase"),
-                Some(norito::json!("prepare")),
-            ),
-        ),
-        control(
-            "wrong_prepare_phase",
-            mutation(
-                "replace",
-                &format!("{prepare}/body/phase"),
-                Some(norito::json!({"phase": "commit", "detail": null})),
-            ),
-        ),
-        control(
-            "source_entrypoint_drift",
-            mutation(
-                "replace",
-                &format!("{commit}/body/tx_entrypoint_hash"),
-                Some(norito::json!(
-                    Hash::prehashed([0xE1; Hash::LENGTH]).to_string()
-                )),
-            ),
-        ),
-        control(
-            "round_context_drift",
-            mutation(
-                "replace",
-                &format!("{commit}/body/round/context_id"),
-                Some(norito::json!(vec![
-                    Hash::new(b"native-amx-v2-negative-context").to_string()
-                ])),
-            ),
-        ),
-        control(
-            "unordered_validator_set",
-            mutation(
-                "swap",
-                &format!("{prepare}/validator_set"),
-                Some(norito::json!({"left": 0, "right": 1})),
-            ),
-        ),
-        controls(
-            "coherent_unordered_validator_set",
-            "receipt_group",
-            vec![
-                mutation(
-                    "swap",
-                    &format!("{prepare}/validator_set"),
-                    Some(norito::json!({"left": 0, "right": 1})),
-                ),
-                mutation(
-                    "swap",
-                    &format!("{prepare}/validator_set_pops"),
-                    Some(norito::json!({"left": 0, "right": 1})),
-                ),
-                mutation(
-                    "swap",
-                    &format!("{commit}/validator_set"),
-                    Some(norito::json!({"left": 0, "right": 1})),
-                ),
-                mutation(
-                    "swap",
-                    &format!("{commit}/validator_set_pops"),
-                    Some(norito::json!({"left": 0, "right": 1})),
-                ),
-                mutation(
-                    "swap",
-                    &format!("{same_route_descriptor}/validator_set"),
-                    Some(norito::json!({"left": 0, "right": 1})),
-                ),
-            ],
-        ),
-        control(
-            "under_quorum_bitmap",
-            mutation(
-                "replace",
-                &format!("{prepare}/signers_bitmap"),
-                Some(norito::json!([3])),
-            ),
-        ),
-        control(
-            "out_of_range_bitmap",
-            mutation(
-                "replace",
-                &format!("{prepare}/signers_bitmap"),
-                Some(norito::json!([135])),
-            ),
-        ),
-        control(
-            "short_pop",
-            mutation(
-                "replace",
-                &format!("{prepare}/validator_set_pops/0"),
-                Some(norito::json!(vec![0x5A_u64; BLS_PROOF_BYTES - 1])),
-            ),
-        ),
-        controls(
-            "zero_pop",
-            "receipt_group",
-            vec![
-                mutation(
-                    "replace",
-                    &format!("{prepare}/validator_set_pops/0/0"),
-                    Some(norito::json!(0)),
-                ),
-                mutation(
-                    "repeat",
-                    &format!("{prepare}/validator_set_pops/0"),
-                    Some(norito::json!({
-                        "source_index": 0,
-                        "count": (BLS_PROOF_BYTES)
-                    })),
-                ),
-            ],
-        ),
-        control(
-            "long_pop",
-            mutation(
-                "repeat",
-                &format!("{prepare}/validator_set_pops/0"),
-                Some(norito::json!({
-                    "source_index": 0,
-                    "count": (BLS_PROOF_BYTES + 1)
-                })),
-            ),
-        ),
-        control(
-            "short_aggregate_signature",
-            mutation(
-                "replace",
-                &format!("{prepare}/bls_aggregate_signature"),
-                Some(norito::json!(vec![0x5A_u64; BLS_PROOF_BYTES - 1])),
-            ),
-        ),
-        control(
-            "zero_aggregate_signature",
-            mutation(
-                "replace",
-                &format!("{prepare}/bls_aggregate_signature"),
-                Some(norito::json!(vec![0_u64; BLS_PROOF_BYTES])),
-            ),
-        ),
-        control(
-            "long_aggregate_signature",
-            mutation(
-                "repeat",
-                &format!("{prepare}/bls_aggregate_signature"),
-                Some(norito::json!({
-                    "source_index": 0,
-                    "count": (BLS_PROOF_BYTES + 1)
-                })),
-            ),
-        ),
-        control(
-            "duplicate_participant_leg",
-            mutation(
-                "copy",
-                &format!("{first}/legs/1"),
-                Some(norito::json!({"from": (format!("{first}/legs/0"))})),
-            ),
-        ),
-        control(
-            "empty_participant_legs",
-            mutation("replace", &format!("{first}/legs"), Some(norito::json!([]))),
-        ),
-        control(
-            "participant_leg_overflow",
-            mutation(
-                "repeat",
-                &format!("{first}/legs"),
-                Some(norito::json!({"source_index": 0, "count": 256})),
-            ),
-        ),
-        control(
-            "duplicate_group_source",
-            mutation(
-                "copy",
-                &format!("{settlement}/receipts/1/source_id"),
-                Some(norito::json!({"from": (format!("{settlement}/receipts/0/source_id"))})),
-            ),
-        ),
-        control(
-            "missing_current_source",
-            mutation(
-                "replace",
-                &format!("{settlement}/receipts/0/source_id"),
-                Some(norito::json!(
-                    "EFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEF"
-                )),
-            ),
-        ),
-        control(
-            "group_tx_count_mismatch",
-            mutation(
-                "replace",
-                &format!("{settlement}/tx_count"),
-                Some(norito::json!(1)),
-            ),
-        ),
-        control(
-            "group_source_overflow",
-            mutation(
-                "repeat",
-                &format!("{settlement}/receipts"),
-                Some(norito::json!({"source_index": 0, "count": 4097})),
-            ),
-        ),
-        control(
-            "participant_timestamp_drift",
-            mutation(
-                "replace",
-                &format!("{settlement}/receipts/1/timestamp_ms"),
-                Some(norito::json!(41)),
-            ),
-        ),
-        control(
-            "nonzero_participant_effect",
-            mutation(
-                "replace",
-                &format!("{settlement}/total_local_amount"),
-                Some(norito::json!("1")),
-            ),
-        ),
-        control(
-            "nested_native_receipt",
-            mutation(
-                "replace",
-                &format!("{settlement}/native_amx_receipts"),
-                Some(norito::json!([{}])),
-            ),
-        ),
-        control(
-            "nested_fee_receipt",
-            mutation(
-                "replace",
-                &format!("{settlement}/nexus_fee_receipts"),
-                Some(norito::json!([{}])),
-            ),
-        ),
-        control(
-            "predecessor_hash_missing",
-            mutation(
-                "remove",
-                &format!(
-                    "{first_leg}/participant_proposal/descriptor/previous_lane_block_descriptor_hash"
-                ),
-                None,
-            ),
-        ),
-        control(
-            "receipt_source_duplicate",
-            mutation(
-                "copy",
-                &format!("{receipt}/1/source_id"),
-                Some(norito::json!({"from": (format!("{receipt}/0/source_id"))})),
-            ),
-        ),
-        control(
-            "outer_group_source_reorder",
-            mutation(
-                "swap",
-                receipt,
-                Some(norito::json!({"left": 0, "right": 1})),
-            ),
-        ),
-        controls(
-            "outer_group_source_substitution",
-            "receipt_group",
-            vec![
-                mutation(
-                    "replace",
-                    &format!("{second}/source_id"),
-                    Some(norito::json!(
-                        "EFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEF"
-                    )),
-                ),
-                mutation(
-                    "replace",
-                    &format!("{second}/legs/0/prepare_qc/body/source_id"),
-                    Some(norito::json!(
-                        "EFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEF"
-                    )),
-                ),
-                mutation(
-                    "replace",
-                    &format!("{second}/legs/0/commit_qc/body/source_id"),
-                    Some(norito::json!(
-                        "EFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEF"
-                    )),
-                ),
-                mutation(
-                    "replace",
-                    &format!("{second}/legs/1/prepare_qc/body/source_id"),
-                    Some(norito::json!(
-                        "EFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEF"
-                    )),
-                ),
-                mutation(
-                    "replace",
-                    &format!("{second}/legs/1/commit_qc/body/source_id"),
-                    Some(norito::json!(
-                        "EFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEF"
-                    )),
-                ),
-            ],
-        ),
-        control(
-            "unsupported_receipt_version",
-            mutation(
-                "replace",
-                &format!("{first}/version"),
-                Some(norito::json!(1)),
-            ),
-        ),
-        control(
-            "lowercase_source_id",
-            mutation(
-                "replace",
-                &format!("{first}/source_id"),
-                Some(norito::json!(
-                    "abababababababababababababababababababababababababababababababab"
-                )),
-            ),
-        ),
-        controls(
-            "source_id_substituted_for_entrypoint_hash",
-            "receipt_group",
-            vec![
-                mutation(
-                    "copy",
-                    &format!("{prepare}/body/tx_entrypoint_hash"),
-                    Some(norito::json!({"from": (format!("{first}/source_id"))})),
-                ),
-                mutation(
-                    "copy",
-                    &format!("{commit}/body/tx_entrypoint_hash"),
-                    Some(norito::json!({"from": (format!("{first}/source_id"))})),
-                ),
-            ],
-        ),
-        controls(
-            "entrypoint_hash_substituted_for_source_id",
-            "receipt_group",
-            vec![
-                mutation(
-                    "copy",
-                    &format!("{first}/source_id"),
-                    Some(norito::json!({"from": (format!("{prepare}/body/tx_entrypoint_hash"))})),
-                ),
-                mutation(
-                    "copy",
-                    &format!("{prepare}/body/source_id"),
-                    Some(norito::json!({"from": (format!("{prepare}/body/tx_entrypoint_hash"))})),
-                ),
-                mutation(
-                    "copy",
-                    &format!("{commit}/body/source_id"),
-                    Some(norito::json!({"from": (format!("{prepare}/body/tx_entrypoint_hash"))})),
-                ),
-            ],
-        ),
-        controls(
-            "wrong_entrypoint_hash_checksum",
-            "receipt_group",
-            vec![
-                mutation(
-                    "replace",
-                    &format!("{prepare}/body/tx_entrypoint_hash"),
-                    Some(norito::json!(
-                        "hash:1111111111111111111111111111111111111111111111111111111111111111#0000"
-                    )),
-                ),
-                mutation(
-                    "replace",
-                    &format!("{commit}/body/tx_entrypoint_hash"),
-                    Some(norito::json!(
-                        "hash:1111111111111111111111111111111111111111111111111111111111111111#0000"
-                    )),
-                ),
-            ],
-        ),
-        controls(
-            "wrong_entrypoint_hash_marker",
-            "receipt_group",
-            vec![
-                mutation(
-                    "replace",
-                    &format!("{prepare}/body/tx_entrypoint_hash"),
-                    Some(norito::json!(
-                        "hash:E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2#4F70"
-                    )),
-                ),
-                mutation(
-                    "replace",
-                    &format!("{commit}/body/tx_entrypoint_hash"),
-                    Some(norito::json!(
-                        "hash:E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2E2#4F70"
-                    )),
-                ),
-            ],
-        ),
-        controls(
-            "stale_same_route_incarnation",
-            "receipt_group",
-            vec![
-                mutation(
-                    "replace",
-                    &format!("{same_route_descriptor}/lane_incarnation"),
-                    Some(stale_incarnation.clone()),
-                ),
-                mutation(
-                    "replace",
-                    &format!("{settlement}/lane_incarnation"),
-                    Some(stale_incarnation.clone()),
-                ),
-                mutation(
-                    "replace",
-                    &format!("{prepare}/body/participant_lane_incarnation"),
-                    Some(stale_incarnation.clone()),
-                ),
-                mutation(
-                    "replace",
-                    &format!("{commit}/body/participant_lane_incarnation"),
-                    Some(stale_incarnation.clone()),
-                ),
-            ],
-        ),
-        control(
-            "same_route_coordinator_view_drift",
-            mutation(
-                "replace",
-                &format!("{same_route_descriptor}/lane_block_view"),
-                Some(norito::json!(10)),
-            ),
-        ),
-        control(
-            "same_route_mixed_role_deferral",
-            mutation(
-                "replace",
-                &format!("{same_route_descriptor}/accepted_transaction_hashes/0"),
-                Some(foreign_entrypoint.clone()),
-            ),
-        ),
-        evidence_control(
-            "execution_commitment_merge_carrier_wrong_version",
-            vec![mutation(
-                "replace",
-                "/golden/application_evidence/execution_commitment/merge_carrier/version",
-                Some(norito::json!(
-                    MERGE_CARRIER_COMMITMENT_VERSION_V1.saturating_add(1)
-                )),
-            )],
-        ),
-        evidence_control(
-            "execution_commitment_missing_merge_carrier_field",
-            vec![mutation(
-                "remove",
-                "/golden/application_evidence/execution_commitment/merge_carrier",
-                None,
-            )],
-        ),
-        evidence_control(
-            "stale_participant_application_incarnation",
-            vec![mutation(
-                "replace",
-                "/golden/application_evidence/manifest_artifacts/0/leaf/lane_incarnation",
-                Some(stale_incarnation),
-            )],
-        ),
-        evidence_control(
-            "same_route_participant_application_marker",
-            vec![
-                mutation(
-                    "replace",
-                    "/golden/application_evidence/manifest_artifacts/0/leaf/lane_id",
-                    Some(norito::json!(7)),
-                ),
-                mutation(
-                    "replace",
-                    "/golden/application_evidence/manifest_artifacts/0/leaf/dataspace_id",
-                    Some(norito::json!(11)),
-                ),
-                mutation(
-                    "replace",
-                    "/golden/application_evidence/manifest_artifacts/0/leaf/lane_incarnation",
-                    Some(coordinator_incarnation),
-                ),
-            ],
-        ),
-        evidence_control(
-            "unanchored_mixed_role_participant",
-            vec![mutation(
-                "replace",
-                "/golden/receipt_group/native_amx_receipts/0/legs/1/participant_proposal/descriptor/accepted_transaction_hashes/0",
-                Some(foreign_entrypoint),
-            )],
-        ),
-        evidence_control(
-            "manifest_root_tampering",
-            vec![mutation(
-                "replace",
-                "/golden/application_evidence/manifest_artifacts/0/manifest_root",
-                Some(forged_hash.clone()),
-            )],
-        ),
-        evidence_control(
-            "manifest_proof_path_tampering",
-            vec![mutation(
-                "replace",
-                "/golden/application_evidence/manifest_artifacts/0/proof/audit_path",
-                Some(Value::Array(vec![forged_hash.clone()])),
-            )],
-        ),
-        evidence_control(
-            "manifest_proof_position_tampering",
-            vec![mutation(
-                "replace",
-                "/golden/application_evidence/manifest_artifacts/0/proof/leaf_index",
-                Some(norito::json!(1)),
-            )],
-        ),
-        evidence_control(
-            "application_block_substitution",
-            vec![mutation(
-                "replace",
-                "/golden/application_evidence/manifest_artifacts/0/leaf/application_block_hash",
-                Some(forged_hash),
-            )],
-        ),
-    ];
-    controls.extend(hash_consistency_controls(commitment));
-    controls
+fn negative_controls(commitment: &LaneBlockCommitment) -> Result<Vec<Value>, Box<dyn Error>> {
+    let catalog_json = fs::read_to_string(NEGATIVE_CONTROL_CATALOG_PATH)
+        .map_err(|error| format!("failed to read `{NEGATIVE_CONTROL_CATALOG_PATH}`: {error}"))?;
+    let catalog: Value = json::from_str(&catalog_json)
+        .map_err(|error| format!("invalid JSON in `{NEGATIVE_CONTROL_CATALOG_PATH}`: {error}"))?;
+    let catalog = catalog
+        .as_object()
+        .ok_or("Native AMX negative-control catalog root must be an object")?;
+    if catalog.get("format").and_then(Value::as_str) != Some(NEGATIVE_CONTROL_CATALOG_FORMAT) {
+        return Err("unexpected Native AMX negative-control catalog format".into());
+    }
+    if catalog.get("fixture_version").and_then(Value::as_u64)
+        != Some(NEGATIVE_CONTROL_CATALOG_VERSION)
+    {
+        return Err("unsupported Native AMX negative-control catalog version".into());
+    }
+    let controls = catalog
+        .get("negative_controls")
+        .and_then(Value::as_array)
+        .ok_or("Native AMX negative-control catalog must contain an array")?;
+    for (index, control) in controls.iter().enumerate() {
+        let Some(control) = control.as_object() else {
+            return Err(format!("negative-control catalog entry {index} must be an object").into());
+        };
+        let validator = control.get("validator").and_then(Value::as_str);
+        if control.get("expectation").and_then(Value::as_str) != Some("reject")
+            || !matches!(
+                validator,
+                Some("receipt_group") | Some("application_evidence")
+            )
+            || !matches!(
+                control.get("mutations"),
+                Some(Value::Array(mutations)) if !mutations.is_empty()
+            )
+        {
+            return Err(format!(
+                "negative-control catalog entry {index} has invalid expectation, validator, or mutations"
+            )
+            .into());
+        }
+    }
+    let suffix_start = controls
+        .len()
+        .checked_sub(HASH_CONSISTENCY_CONTROL_COUNT)
+        .ok_or("Native AMX negative-control catalog is missing its derived suffix")?;
+    let derived_suffix = hash_consistency_controls(commitment);
+    if controls.get(suffix_start..) != Some(derived_suffix.as_slice()) {
+        return Err(format!(
+            "Native AMX negative-control catalog `{NEGATIVE_CONTROL_CATALOG_PATH}` has a stale hash-consistency suffix"
+        )
+        .into());
+    }
+    Ok(controls.clone())
 }
 
 fn validate_golden(diagnostics: &SumeragiDiagnosticsStatus) -> Result<(), Box<dyn Error>> {
@@ -1546,7 +1035,7 @@ fn document() -> Result<Value, Box<dyn Error>> {
     let diagnostics = diagnostics(commitment.clone(), &remote);
     validate_golden(&diagnostics)?;
     let application_evidence = application_evidence(&context, &remote)?;
-    let controls = negative_controls(&commitment);
+    let controls = negative_controls(&commitment)?;
     let mut ids = BTreeSet::new();
     for control in &controls {
         let Some(id) = control

@@ -10,13 +10,12 @@ use wrapper::wrap_method;
 use crate::{
     attr_parse::derive::Derive,
     convert::{FfiTypeData, FfiTypeInput, derive_ffi_type},
-    emitter_ext::EmitterExt,
     utils::darling_result,
 };
+use iroha_derive_primitives::EmitterExt;
 
 mod attr_parse;
 mod convert;
-mod emitter_ext;
 mod ffi_fn;
 mod getset_gen;
 mod impl_visitor;

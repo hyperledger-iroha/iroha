@@ -322,108 +322,137 @@ mod tests {
         HybridKeyPair::generate(&mut rng).expect("deterministic enrollment recipient key")
     }
 
-    fn service_config(root: &Path) -> SorafsPopCredentialService {
+    struct TestServiceFixture {
+        config: SorafsPopCredentialService,
+        enrollment_recipient: HybridKeyPair,
+    }
+
+    fn service_fixture(root: &Path) -> TestServiceFixture {
         let enrollment_recipient = enrollment_recipient_key();
-        SorafsPopCredentialService {
-            issuer_state_dir: root.join("issuer"),
-            wallet_state_dir: root.join("wallet"),
-            issuer_policy_digest: [0x51; 32],
-            issuer_id: "pop-issuer-runtime-primary".to_owned(),
-            issuer_hsm_key_id: "pkcs11:pop/issuer:primary".to_owned(),
-            issuer_public_key: ed25519_public_key(0x41),
-            enrollment_recipient_key_id: "kms:pop/enrollment:primary".to_owned(),
-            enrollment_recipient_public_key_digest: pop_enrollment_recipient_public_key_digest_v1(
-                enrollment_recipient.public(),
-            ),
-            wallet_wrapping_key_id: "kms:pop/wallet:primary".to_owned(),
-            runtime_provider_registry_handle: "runtime:pop:providers:primary".to_owned(),
-            runtime_provider_registry_revision: 7,
-            runtime_provider_registry_policy_digest: [0x61; 32],
-            approval_quorum: 2,
-            approval_signers: vec![
-                SorafsPopApprovalSigner {
-                    signer_id: "approver-a".to_owned(),
-                    public_key: ed25519_public_key(0x42),
-                    revoked_at_epoch: None,
-                },
-                SorafsPopApprovalSigner {
-                    signer_id: "approver-b".to_owned(),
-                    public_key: ed25519_public_key(0x43),
-                    revoked_at_epoch: None,
-                },
-            ],
-            max_pending_enrollments: 16,
-            max_outbox_entries: 16,
-            max_dead_letters: 16,
-            max_seen_nullifiers: 16,
-            max_submission_attempts: 3,
-            worker_interval: Duration::from_secs(1),
-            max_finalized_time_skew: Duration::from_secs(30),
+        TestServiceFixture {
+            config: SorafsPopCredentialService {
+                issuer_state_dir: root.join("issuer"),
+                wallet_state_dir: root.join("wallet"),
+                issuer_policy_digest: [0x51; 32],
+                issuer_id: "pop-issuer-runtime-primary".to_owned(),
+                issuer_hsm_key_id: "pkcs11:pop/issuer:primary".to_owned(),
+                issuer_public_key: ed25519_public_key(0x41),
+                enrollment_recipient_key_id: "kms:pop/enrollment:primary".to_owned(),
+                enrollment_recipient_public_key_digest:
+                    pop_enrollment_recipient_public_key_digest_v1(enrollment_recipient.public()),
+                wallet_wrapping_key_id: "kms:pop/wallet:primary".to_owned(),
+                runtime_provider_registry_handle: "runtime:pop:providers:primary".to_owned(),
+                runtime_provider_registry_revision: 7,
+                runtime_provider_registry_policy_digest: [0x61; 32],
+                approval_quorum: 2,
+                approval_signers: vec![
+                    SorafsPopApprovalSigner {
+                        signer_id: "approver-a".to_owned(),
+                        public_key: ed25519_public_key(0x42),
+                        revoked_at_epoch: None,
+                    },
+                    SorafsPopApprovalSigner {
+                        signer_id: "approver-b".to_owned(),
+                        public_key: ed25519_public_key(0x43),
+                        revoked_at_epoch: None,
+                    },
+                ],
+                max_pending_enrollments: 16,
+                max_outbox_entries: 16,
+                max_dead_letters: 16,
+                max_seen_nullifiers: 16,
+                max_submission_attempts: 3,
+                worker_interval: Duration::from_secs(1),
+                max_finalized_time_skew: Duration::from_secs(30),
+            },
+            enrollment_recipient,
         }
     }
 
-    fn temporary_service_config(temporary: &tempfile::TempDir) -> SorafsPopCredentialService {
+    fn temporary_service_fixture(temporary: &tempfile::TempDir) -> TestServiceFixture {
         let canonical_root = temporary
             .path()
             .canonicalize()
             .expect("canonical temporary runtime root");
-        service_config(&canonical_root)
+        service_fixture(&canonical_root)
     }
 
-    fn provider_registry(
-        config: &SorafsPopCredentialService,
-        handle: impl Into<String>,
-        revision: u64,
-        policy_digest: [u8; 32],
-        stale_or_revoked: bool,
-        drift_after_first_qualification: bool,
-    ) -> Arc<TestProviderRegistry> {
-        let enrollment_recipient = enrollment_recipient_key();
-        let mut rng = OsRng;
-        let wallet_recipient = HybridKeyPair::generate(&mut rng).expect("wallet recipient key");
-        Arc::new(TestProviderRegistry {
-            handle: handle.into(),
-            revision,
-            policy_digest,
-            stale_or_revoked,
-            drift_after_first_qualification,
-            qualification_calls: AtomicUsize::new(0),
-            secrets: Mutex::new(Some(PopCredentialRuntimeSecretsV1 {
-                enrollment_recipient_secret: enrollment_recipient.secret().clone(),
-                issuer_hsm: Arc::new(FixedIssuerHsm {
-                    key_id: config.issuer_hsm_key_id.clone(),
-                    public_key: config.issuer_public_key,
-                }),
-                authenticator: Arc::new(FixedAuthenticator),
-                registry_submitter: Arc::new(NoopRegistrySubmitter),
-                registry_reader: Arc::new(EmptyRegistryReader),
-                issuance_draft_provider: Arc::new(UnavailableIssuanceDraftProvider),
-                wallet_recipient_secret: wallet_recipient.secret().clone(),
-                wallet_key_wrapper: Arc::new(FixedWalletKeyWrapper {
-                    key_id: config.wallet_wrapping_key_id.clone(),
-                }),
-                wallet_witness_provider: Arc::new(UnavailableWalletWitnessProvider),
-                finalized_time_provider: Arc::new(FixedFinalizedTimeProvider),
-            })),
-            observed_bindings: Mutex::new(None),
-        })
+    impl TestServiceFixture {
+        fn provider_registry(
+            &self,
+            handle: impl Into<String>,
+            revision: u64,
+            policy_digest: [u8; 32],
+            stale_or_revoked: bool,
+            drift_after_first_qualification: bool,
+        ) -> Arc<TestProviderRegistry> {
+            let mut rng = OsRng;
+            let wallet_recipient = HybridKeyPair::generate(&mut rng).expect("wallet recipient key");
+            Arc::new(TestProviderRegistry {
+                handle: handle.into(),
+                revision,
+                policy_digest,
+                stale_or_revoked,
+                drift_after_first_qualification,
+                qualification_calls: AtomicUsize::new(0),
+                secrets: Mutex::new(Some(PopCredentialRuntimeSecretsV1 {
+                    enrollment_recipient_secret: self.enrollment_recipient.secret().clone(),
+                    issuer_hsm: Arc::new(FixedIssuerHsm {
+                        key_id: self.config.issuer_hsm_key_id.clone(),
+                        public_key: self.config.issuer_public_key,
+                    }),
+                    authenticator: Arc::new(FixedAuthenticator),
+                    registry_submitter: Arc::new(NoopRegistrySubmitter),
+                    registry_reader: Arc::new(EmptyRegistryReader),
+                    issuance_draft_provider: Arc::new(UnavailableIssuanceDraftProvider),
+                    wallet_recipient_secret: wallet_recipient.secret().clone(),
+                    wallet_key_wrapper: Arc::new(FixedWalletKeyWrapper {
+                        key_id: self.config.wallet_wrapping_key_id.clone(),
+                    }),
+                    wallet_witness_provider: Arc::new(UnavailableWalletWitnessProvider),
+                    finalized_time_provider: Arc::new(FixedFinalizedTimeProvider),
+                })),
+                observed_bindings: Mutex::new(None),
+            })
+        }
+
+        fn exact_registry(&self) -> Arc<TestProviderRegistry> {
+            self.provider_registry(
+                self.config.runtime_provider_registry_handle.clone(),
+                self.config.runtime_provider_registry_revision,
+                self.config.runtime_provider_registry_policy_digest,
+                false,
+                false,
+            )
+        }
+
+        fn assert_registry_failure(
+            &self,
+            handle: String,
+            revision: u64,
+            policy_digest: [u8; 32],
+            stale_or_revoked: bool,
+            drift_after_first_qualification: bool,
+            expected: PopCredentialServiceError,
+        ) {
+            assert_startup_failure_before_state(
+                &self.config,
+                &self.provider_registry(
+                    handle,
+                    revision,
+                    policy_digest,
+                    stale_or_revoked,
+                    drift_after_first_qualification,
+                ),
+                PopRuntimeStartupError::Runtime(expected),
+            );
+        }
     }
 
     fn erased_registry(
         registry: &Arc<TestProviderRegistry>,
     ) -> Arc<dyn PopCredentialRuntimeProviderRegistryV1> {
         registry.clone()
-    }
-
-    fn exact_registry(config: &SorafsPopCredentialService) -> Arc<TestProviderRegistry> {
-        provider_registry(
-            config,
-            config.runtime_provider_registry_handle.clone(),
-            config.runtime_provider_registry_revision,
-            config.runtime_provider_registry_policy_digest,
-            false,
-            false,
-        )
     }
 
     fn assert_startup_failure_before_state(
@@ -445,44 +474,44 @@ mod tests {
         assert!(build(None, None).expect("disabled PoP service").is_none());
 
         let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let config = temporary_service_config(&temporary);
-        let registry = exact_registry(&config);
+        let fixture = temporary_service_fixture(&temporary);
+        let registry = fixture.exact_registry();
         assert_eq!(
             build(None, Some(erased_registry(&registry))).err(),
             Some(PopRuntimeStartupError::UnexpectedProviderRegistry)
         );
-        assert!(!config.issuer_state_dir.exists());
-        assert!(!config.wallet_state_dir.exists());
+        assert!(!fixture.config.issuer_state_dir.exists());
+        assert!(!fixture.config.wallet_state_dir.exists());
 
         let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let config = temporary_service_config(&temporary);
+        let fixture = temporary_service_fixture(&temporary);
         assert_eq!(
-            build(Some(&config), None).err(),
+            build(Some(&fixture.config), None).err(),
             Some(PopRuntimeStartupError::MissingProviderRegistry)
         );
-        assert!(!config.issuer_state_dir.exists());
-        assert!(!config.wallet_state_dir.exists());
+        assert!(!fixture.config.issuer_state_dir.exists());
+        assert!(!fixture.config.wallet_state_dir.exists());
 
         let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let config = temporary_service_config(&temporary);
-        let registry = exact_registry(&config);
-        let runtime = build(Some(&config), Some(erased_registry(&registry)))
+        let fixture = temporary_service_fixture(&temporary);
+        let registry = fixture.exact_registry();
+        let runtime = build(Some(&fixture.config), Some(erased_registry(&registry)))
             .expect("exact provider registry must qualify")
             .expect("enabled service must build a runtime");
         assert_eq!(
             runtime.config().runtime_provider_registry_handle,
-            config.runtime_provider_registry_handle
+            fixture.config.runtime_provider_registry_handle
         );
         assert_eq!(
             runtime.config().runtime_provider_registry_revision,
-            config.runtime_provider_registry_revision
+            fixture.config.runtime_provider_registry_revision
         );
         assert_eq!(
             runtime.config().runtime_provider_registry_policy_digest,
-            config.runtime_provider_registry_policy_digest
+            fixture.config.runtime_provider_registry_policy_digest
         );
-        assert!(config.issuer_state_dir.exists());
-        assert!(config.wallet_state_dir.exists());
+        assert!(fixture.config.issuer_state_dir.exists());
+        assert!(fixture.config.wallet_state_dir.exists());
 
         let observed = registry
             .observed_bindings
@@ -490,126 +519,102 @@ mod tests {
             .expect("observed binding lock")
             .clone()
             .expect("registry must receive the exact public bindings");
-        assert_eq!(observed.issuer_policy_digest(), config.issuer_policy_digest);
-        assert_eq!(observed.issuer_id(), config.issuer_id);
-        assert_eq!(observed.issuer_hsm_key_id(), config.issuer_hsm_key_id);
-        assert_eq!(observed.issuer_public_key(), config.issuer_public_key);
+        assert_eq!(
+            observed.issuer_policy_digest(),
+            fixture.config.issuer_policy_digest
+        );
+        assert_eq!(observed.issuer_id(), fixture.config.issuer_id);
+        assert_eq!(
+            observed.issuer_hsm_key_id(),
+            fixture.config.issuer_hsm_key_id
+        );
+        assert_eq!(
+            observed.issuer_public_key(),
+            fixture.config.issuer_public_key
+        );
         assert_eq!(
             observed.enrollment_recipient_key_id(),
-            config.enrollment_recipient_key_id
+            fixture.config.enrollment_recipient_key_id
         );
         assert_eq!(
             observed.enrollment_recipient_public_key_digest(),
-            config.enrollment_recipient_public_key_digest
+            fixture.config.enrollment_recipient_public_key_digest
         );
         assert_eq!(
             observed.wallet_wrapping_key_id(),
-            config.wallet_wrapping_key_id
+            fixture.config.wallet_wrapping_key_id
         );
     }
 
     #[test]
     fn builder_rejects_substituted_stale_revoked_test_marked_and_drifting_registries() {
         let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let config = temporary_service_config(&temporary);
-        let registry = provider_registry(
-            &config,
-            "runtime:pop:providers:secondary",
-            config.runtime_provider_registry_revision,
-            config.runtime_provider_registry_policy_digest,
+        let fixture = temporary_service_fixture(&temporary);
+        fixture.assert_registry_failure(
+            "runtime:pop:providers:secondary".to_owned(),
+            fixture.config.runtime_provider_registry_revision,
+            fixture.config.runtime_provider_registry_policy_digest,
             false,
             false,
-        );
-        assert_startup_failure_before_state(
-            &config,
-            &registry,
-            PopRuntimeStartupError::Runtime(
-                PopCredentialServiceError::RuntimeProviderRegistryMismatch,
-            ),
+            PopCredentialServiceError::RuntimeProviderRegistryMismatch,
         );
 
         let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let config = temporary_service_config(&temporary);
-        let registry = provider_registry(
-            &config,
-            config.runtime_provider_registry_handle.clone(),
-            config.runtime_provider_registry_revision + 1,
-            config.runtime_provider_registry_policy_digest,
+        let fixture = temporary_service_fixture(&temporary);
+        fixture.assert_registry_failure(
+            fixture.config.runtime_provider_registry_handle.clone(),
+            fixture.config.runtime_provider_registry_revision + 1,
+            fixture.config.runtime_provider_registry_policy_digest,
             false,
             false,
-        );
-        assert_startup_failure_before_state(
-            &config,
-            &registry,
-            PopRuntimeStartupError::Runtime(
-                PopCredentialServiceError::RuntimeProviderRegistryMismatch,
-            ),
+            PopCredentialServiceError::RuntimeProviderRegistryMismatch,
         );
 
         let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let config = temporary_service_config(&temporary);
-        let registry = provider_registry(
-            &config,
-            config.runtime_provider_registry_handle.clone(),
-            config.runtime_provider_registry_revision,
+        let fixture = temporary_service_fixture(&temporary);
+        fixture.assert_registry_failure(
+            fixture.config.runtime_provider_registry_handle.clone(),
+            fixture.config.runtime_provider_registry_revision,
             [0x62; 32],
             false,
             false,
-        );
-        assert_startup_failure_before_state(
-            &config,
-            &registry,
-            PopRuntimeStartupError::Runtime(
-                PopCredentialServiceError::RuntimeProviderRegistryMismatch,
-            ),
+            PopCredentialServiceError::RuntimeProviderRegistryMismatch,
         );
 
         let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let config = temporary_service_config(&temporary);
-        let registry = provider_registry(
-            &config,
-            config.runtime_provider_registry_handle.clone(),
-            config.runtime_provider_registry_revision,
-            config.runtime_provider_registry_policy_digest,
+        let fixture = temporary_service_fixture(&temporary);
+        fixture.assert_registry_failure(
+            fixture.config.runtime_provider_registry_handle.clone(),
+            fixture.config.runtime_provider_registry_revision,
+            fixture.config.runtime_provider_registry_policy_digest,
             true,
             false,
-        );
-        assert_startup_failure_before_state(
-            &config,
-            &registry,
-            PopRuntimeStartupError::Runtime(
-                PopCredentialServiceError::RuntimeProviderRegistryUnavailable,
-            ),
+            PopCredentialServiceError::RuntimeProviderRegistryUnavailable,
         );
 
         let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let mut config = temporary_service_config(&temporary);
-        config.runtime_provider_registry_handle = "runtime:pop:providers:test".to_owned();
-        let registry = exact_registry(&config);
-        assert_startup_failure_before_state(
-            &config,
-            &registry,
-            PopRuntimeStartupError::Runtime(PopCredentialServiceError::InvalidInput {
+        let mut fixture = temporary_service_fixture(&temporary);
+        fixture.config.runtime_provider_registry_handle = "runtime:pop:providers:test".to_owned();
+        fixture.assert_registry_failure(
+            fixture.config.runtime_provider_registry_handle.clone(),
+            fixture.config.runtime_provider_registry_revision,
+            fixture.config.runtime_provider_registry_policy_digest,
+            false,
+            false,
+            PopCredentialServiceError::InvalidInput {
                 field: "runtime_provider_registry_handle",
-            }),
+            },
         );
 
         let temporary = tempfile::tempdir().expect("temporary runtime root");
-        let config = temporary_service_config(&temporary);
-        let registry = provider_registry(
-            &config,
-            config.runtime_provider_registry_handle.clone(),
-            config.runtime_provider_registry_revision,
-            config.runtime_provider_registry_policy_digest,
+        let fixture = temporary_service_fixture(&temporary);
+        fixture.assert_registry_failure(
+            fixture.config.runtime_provider_registry_handle.clone(),
+            fixture.config.runtime_provider_registry_revision,
+            fixture.config.runtime_provider_registry_policy_digest,
             false,
             true,
-        );
-        assert_startup_failure_before_state(
-            &config,
-            &registry,
-            PopRuntimeStartupError::Runtime(
-                PopCredentialServiceError::RuntimeProviderRegistryDrift,
-            ),
+            PopCredentialServiceError::RuntimeProviderRegistryDrift,
         );
     }
 

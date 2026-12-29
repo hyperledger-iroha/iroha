@@ -1,0 +1,4 @@
+
+seiyaku StaleRuntimeBinding {
+  kotoage fn update() authorize("CanUpdateContract") {}
+}

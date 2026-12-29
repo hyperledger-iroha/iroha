@@ -7,15 +7,7 @@
             let error = fixture
                 .execute(&mut store)
                 .expect_err("checkpoint failure follows the durable Kura boundary");
-            assert!(
-                matches!(
-                    &error,
-                    V2ApplyError::CommittedRecoveryRequired { stage, .. }
-                        if *stage == "pre-WSV recovery checkpoint"
-                ),
-                "unexpected committed recovery classification: {error:?}"
-            );
-            assert!(error.requires_restart_recovery());
+            assert_committed_recovery_stage(&error, "pre-WSV recovery checkpoint");
             assert_eq!(
                 fixture.state.committed_height(),
                 0,
@@ -59,49 +51,23 @@
         {
             let mut fixture = ApplyFixture::new();
             let archive_root = direct_archive_tempdir();
-            let archive = Arc::new(
-                ProviderIngestFinalizedArchiveV1::try_open(
-                    archive_root.path(),
-                    provider_ingest_archive_bounds(32, 32),
-                )
-                .expect("open deliberately tiny provider-ingest archive"),
+            let archive = install_provider_ingest_archive(
+                &mut fixture,
+                archive_root.path(),
+                provider_ingest_archive_bounds(32, 32),
+                "open deliberately tiny provider-ingest archive",
             );
-            fixture.service.provider_ingest_finalized_archive = Some(Arc::clone(&archive));
             let mut store = fixture.reopen_body_store();
 
             let error = fixture
                 .execute(&mut store)
                 .expect_err("provider-ingest capture must exceed the tiny record bound");
-            assert!(
-                matches!(
-                    &error,
-                    V2ApplyError::CommittedRecoveryRequired { stage, .. }
-                        if *stage == "provider-ingest finalized archive capture"
-                ),
-                "unexpected committed recovery classification: {error:?}"
-            );
-            assert!(error.requires_restart_recovery());
-            assert_eq!(fixture.kura.exact_durable_blocks_count().unwrap(), 1);
-            assert!(
-                fixture
-                    .kura
-                    .wsv_checkpoint(1)
-                    .expect("read staged checkpoint")
-                    .is_some(),
-                "WSV checkpoint must precede provider-ingest archive capture"
-            );
-            assert!(
-                fixture
-                    .kura
-                    .v2_finality_artifact(1)
-                    .expect("read durable finality")
-                    .is_some(),
-                "authenticated Kura finality must precede provider-ingest capture"
-            );
-            assert_eq!(
-                fixture.state.committed_height(),
-                0,
-                "provider-ingest archive failure must precede live State publication"
+            assert_committed_recovery_stage(&error, "provider-ingest finalized archive capture");
+            assert_archive_capture_precedes_state_publication(
+                &fixture,
+                "WSV checkpoint must precede provider-ingest archive capture",
+                "authenticated Kura finality must precede provider-ingest capture",
+                "provider-ingest archive failure must precede live State publication",
             );
             assert!(
                 archive
@@ -117,14 +83,12 @@
         {
             let mut fixture = ApplyFixture::new();
             let archive_root = direct_archive_tempdir();
-            let archive = Arc::new(
-                ProviderIngestFinalizedArchiveV1::try_open(
-                    archive_root.path(),
-                    provider_ingest_archive_bounds(4 * 1024 * 1024, 64 * 1024 * 1024),
-                )
-                .expect("open provider-ingest archive"),
+            let archive = install_provider_ingest_archive(
+                &mut fixture,
+                archive_root.path(),
+                provider_ingest_archive_bounds(4 * 1024 * 1024, 64 * 1024 * 1024),
+                "open provider-ingest archive",
             );
-            fixture.service.provider_ingest_finalized_archive = Some(Arc::clone(&archive));
             fixture
                 .service
                 .fail_after_provider_ingest_archive_capture_for_test();
@@ -192,46 +156,23 @@
             let archive_root = direct_archive_tempdir();
             let bounds = ReputationFinalizedArchiveBounds::try_new(32, 16, 32)
                 .expect("valid deliberately tiny archive bounds");
-            let archive = Arc::new(
-                ReputationFinalizedArchive::try_open(archive_root.path(), bounds)
-                    .expect("open tiny archive"),
+            let archive = install_reputation_archive(
+                &mut fixture,
+                archive_root.path(),
+                bounds,
+                "open tiny archive",
             );
-            fixture.service.reputation_finalized_archive = Some(Arc::clone(&archive));
             let mut store = fixture.reopen_body_store();
 
             let error = fixture
                 .execute(&mut store)
                 .expect_err("archive capture must exceed the deliberately tiny bound");
-            assert!(
-                matches!(
-                    &error,
-                    V2ApplyError::CommittedRecoveryRequired { stage, .. }
-                        if *stage == "reputation finalized archive capture"
-                ),
-                "unexpected committed recovery classification: {error:?}"
-            );
-            assert!(error.requires_restart_recovery());
-            assert_eq!(fixture.kura.exact_durable_blocks_count().unwrap(), 1);
-            assert!(
-                fixture
-                    .kura
-                    .wsv_checkpoint(1)
-                    .expect("read staged checkpoint")
-                    .is_some(),
-                "WSV checkpoint must precede archive capture"
-            );
-            assert!(
-                fixture
-                    .kura
-                    .v2_finality_artifact(1)
-                    .expect("read durable finality")
-                    .is_some(),
-                "authenticated Kura finality must precede archive capture"
-            );
-            assert_eq!(
-                fixture.state.committed_height(),
-                0,
-                "archive failure must precede live State publication"
+            assert_committed_recovery_stage(&error, "reputation finalized archive capture");
+            assert_archive_capture_precedes_state_publication(
+                &fixture,
+                "WSV checkpoint must precede archive capture",
+                "authenticated Kura finality must precede archive capture",
+                "archive failure must precede live State publication",
             );
             assert!(
                 archive
@@ -250,11 +191,12 @@
             let bounds =
                 ReputationFinalizedArchiveBounds::try_new(4 * 1024 * 1024, 16, 64 * 1024 * 1024)
                     .expect("valid archive bounds");
-            let archive = Arc::new(
-                ReputationFinalizedArchive::try_open(archive_root.path(), bounds)
-                    .expect("open archive"),
+            let archive = install_reputation_archive(
+                &mut fixture,
+                archive_root.path(),
+                bounds,
+                "open archive",
             );
-            fixture.service.reputation_finalized_archive = Some(Arc::clone(&archive));
             fixture
                 .service
                 .fail_after_reputation_archive_capture_for_test();
@@ -301,11 +243,12 @@
             let bounds =
                 ReputationFinalizedArchiveBounds::try_new(4 * 1024 * 1024, 16, 64 * 1024 * 1024)
                     .expect("valid archive bounds");
-            let archive = Arc::new(
-                ReputationFinalizedArchive::try_open(archive_root.path(), bounds)
-                    .expect("open archive"),
+            let archive = install_reputation_archive(
+                &mut fixture,
+                archive_root.path(),
+                bounds,
+                "open archive",
             );
-            fixture.service.reputation_finalized_archive = Some(Arc::clone(&archive));
             fixture
                 .service
                 .fail_after_reputation_archive_capture_for_test();
@@ -399,11 +342,12 @@
             let bounds =
                 ReputationFinalizedArchiveBounds::try_new(4 * 1024 * 1024, 16, 64 * 1024 * 1024)
                     .expect("valid retained-capture archive bounds");
-            let archive = Arc::new(
-                ReputationFinalizedArchive::try_open(archive_root.path(), bounds)
-                    .expect("open retained-capture archive"),
+            let archive = install_reputation_archive(
+                &mut fixture,
+                archive_root.path(),
+                bounds,
+                "open retained-capture archive",
             );
-            fixture.service.reputation_finalized_archive = Some(Arc::clone(&archive));
 
             let mut parent_store = fixture.reopen_body_store();
             fixture
@@ -555,11 +499,12 @@
                     64 * 1024 * 1024,
                 )
                 .expect("valid retention-recovery archive bounds");
-                let archive = Arc::new(
-                    ReputationFinalizedArchive::try_open(archive_root.path(), bounds)
-                        .expect("open retention-recovery archive"),
+                let archive = install_reputation_archive(
+                    &mut fixture,
+                    archive_root.path(),
+                    bounds,
+                    "open retention-recovery archive",
                 );
-                fixture.service.reputation_finalized_archive = Some(Arc::clone(&archive));
 
                 let mut parent_store = fixture.reopen_body_store();
                 fixture
@@ -766,15 +711,7 @@
         let error = fixture
             .execute(&mut store)
             .expect_err("manifest failure follows the irreversible commit boundary");
-        assert!(
-            matches!(
-                &error,
-                V2ApplyError::CommittedRecoveryRequired { stage, .. }
-                    if *stage == "post-apply metadata"
-            ),
-            "unexpected committed recovery classification: {error:?}"
-        );
-        assert!(error.requires_restart_recovery());
+        assert_committed_recovery_stage(&error, "post-apply metadata");
         assert_eq!(fixture.state.committed_height(), 1);
         assert!(
             fixture
@@ -811,15 +748,7 @@
         let error = fixture
             .execute(&mut store)
             .expect_err("finality failure follows the irreversible commit boundary");
-        assert!(
-            matches!(
-                &error,
-                V2ApplyError::CommittedRecoveryRequired { stage, .. }
-                    if *stage == "pre-WSV v2 finality artifact"
-            ),
-            "unexpected committed recovery classification: {error:?}"
-        );
-        assert!(error.requires_restart_recovery());
+        assert_committed_recovery_stage(&error, "pre-WSV v2 finality artifact");
         assert_eq!(fixture.state.committed_height(), 0);
         assert_eq!(fixture.kura.exact_durable_blocks_count().unwrap(), 1);
         assert!(

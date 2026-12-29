@@ -9,7 +9,7 @@ use iroha_core::{
     query::store::LiveQueryStore,
     smartcontracts::Execute,
     smartcontracts::ivm::cache::IvmCache,
-    state::{State, World, WorldReadOnly},
+    state::{State, StateBlock, World, WorldReadOnly},
     tx::AcceptedTransaction,
 };
 use iroha_crypto::{Algorithm, KeyPair};
@@ -72,8 +72,20 @@ fn block_header(height: u64, timestamp_ms: u64) -> BlockHeader {
     )
 }
 
-fn accept_transaction(state: &State, tx: SignedTransaction) -> AcceptedTransaction<'static> {
+fn accepted_transaction(
+    state: &State,
+    authority: &AccountId,
+    key_pair: &KeyPair,
+    instructions: Vec<InstructionBox>,
+) -> AcceptedTransaction<'static> {
     let chain_id = state.chain_id.clone();
+    let transaction = TransactionBuilder::new(
+        chain_id.clone(),
+        authority.clone(),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions(instructions)
+    .sign(key_pair.private_key());
     let max_clock_drift = state
         .view()
         .world()
@@ -83,8 +95,22 @@ fn accept_transaction(state: &State, tx: SignedTransaction) -> AcceptedTransacti
     let tx_params = state.view().world().parameters().transaction();
     let crypto = state.crypto.read().clone();
 
-    AcceptedTransaction::accept(tx, &chain_id, max_clock_drift, tx_params, crypto.as_ref())
-        .expect("transaction admission must succeed")
+    AcceptedTransaction::accept(
+        transaction,
+        &chain_id,
+        max_clock_drift,
+        tx_params,
+        crypto.as_ref(),
+    )
+    .expect("transaction admission must succeed")
+}
+
+fn validate_accepted_transaction(
+    state_block: &mut StateBlock<'_>,
+    accepted: AcceptedTransaction<'static>,
+) -> iroha_data_model::transaction::signed::TransactionResultInner {
+    let mut ivm_cache = IvmCache::new();
+    state_block.validate_transaction(accepted, &mut ivm_cache).1
 }
 
 fn prepare_state(
@@ -127,26 +153,17 @@ fn install_global_policy(state: &State, authority: &AccountId, policy: AccountAd
 fn transfer_to_missing_account_creates_account_by_default() {
     let (state, alice_id, alice_kp, asset_def_id, alice_asset_id) =
         prepare_state(None, Quantity::from(50_u32));
-    let chain_id = state.chain_id.clone();
     let (dest, _) = seeded_account(2);
 
-    let tx = TransactionBuilder::new(
-        chain_id,
-        alice_id.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Transfer::asset_quantity(
-        alice_asset_id.clone(),
-        10_u32,
-        dest.clone(),
-    )])
-    .sign(alice_kp.private_key());
-    let accepted = accept_transaction(&state, tx);
+    let accepted = accepted_transaction(
+        &state,
+        &alice_id,
+        &alice_kp,
+        vec![Transfer::asset_quantity(alice_asset_id.clone(), 10_u32, dest.clone()).into()],
+    );
 
     let mut state_block = state.block(block_header(1, 1_700_000_000_000));
-    let mut ivm_cache = IvmCache::new();
-
-    let (_, result) = state_block.validate_transaction(accepted, &mut ivm_cache);
+    let result = validate_accepted_transaction(&mut state_block, accepted);
     assert!(result.is_ok(), "transfer must succeed: {result:?}");
     state_block.commit().expect("commit state");
 
@@ -180,26 +197,17 @@ fn transfer_to_missing_account_rejected_in_explicit_domain() {
     };
     let (state, alice_id, alice_kp, _asset_def_id, alice_asset_id) =
         prepare_state(Some(policy), Quantity::from(50_u32));
-    let chain_id = state.chain_id.clone();
     let (dest, _) = seeded_account(2);
 
-    let tx = TransactionBuilder::new(
-        chain_id,
-        alice_id.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Transfer::asset_quantity(
-        alice_asset_id.clone(),
-        10_u32,
-        dest.clone(),
-    )])
-    .sign(alice_kp.private_key());
-    let accepted = accept_transaction(&state, tx);
+    let accepted = accepted_transaction(
+        &state,
+        &alice_id,
+        &alice_kp,
+        vec![Transfer::asset_quantity(alice_asset_id.clone(), 10_u32, dest.clone()).into()],
+    );
 
     let mut state_block = state.block(block_header(1, 1_700_000_000_000));
-    let mut ivm_cache = IvmCache::new();
-
-    let (_, result) = state_block.validate_transaction(accepted, &mut ivm_cache);
+    let result = validate_accepted_transaction(&mut state_block, accepted);
     let err = result.expect_err("transfer must be rejected in ExplicitOnly domain");
     assert!(
         matches!(
@@ -225,24 +233,20 @@ fn transfer_to_missing_account_rejected_in_explicit_domain() {
 fn multiple_receipts_in_one_tx_create_account_once() {
     let (state, alice_id, alice_kp, asset_def_id, alice_asset_id) =
         prepare_state(None, Quantity::from(50_u32));
-    let chain_id = state.chain_id.clone();
     let (dest, _) = seeded_account(2);
 
-    let tx = TransactionBuilder::new(
-        chain_id,
-        alice_id.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([
-        Transfer::asset_quantity(alice_asset_id.clone(), 5_u32, dest.clone()),
-        Transfer::asset_quantity(alice_asset_id.clone(), 7_u32, dest.clone()),
-    ])
-    .sign(alice_kp.private_key());
-    let accepted = accept_transaction(&state, tx);
+    let accepted = accepted_transaction(
+        &state,
+        &alice_id,
+        &alice_kp,
+        vec![
+            Transfer::asset_quantity(alice_asset_id.clone(), 5_u32, dest.clone()).into(),
+            Transfer::asset_quantity(alice_asset_id.clone(), 7_u32, dest.clone()).into(),
+        ],
+    );
 
     let mut state_block = state.block(block_header(1, 1_700_000_000_000));
-    let mut ivm_cache = IvmCache::new();
-    let (_, result) = state_block.validate_transaction(accepted, &mut ivm_cache);
+    let result = validate_accepted_transaction(&mut state_block, accepted);
     assert!(result.is_ok(), "transfer must succeed: {result:?}");
     state_block.commit().expect("commit state");
 
@@ -262,25 +266,21 @@ fn transaction_quota_limits_implicit_accounts() {
     };
     let (state, alice_id, alice_kp, _asset_def_id, alice_asset_id) =
         prepare_state(Some(policy), Quantity::from(40_u32));
-    let chain_id = state.chain_id.clone();
     let (dest1, _) = seeded_account(2);
     let (dest2, _) = seeded_account(3);
 
-    let tx = TransactionBuilder::new(
-        chain_id,
-        alice_id.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([
-        Transfer::asset_quantity(alice_asset_id.clone(), 5_u32, dest1.clone()),
-        Transfer::asset_quantity(alice_asset_id.clone(), 5_u32, dest2.clone()),
-    ])
-    .sign(alice_kp.private_key());
-    let accepted = accept_transaction(&state, tx);
+    let accepted = accepted_transaction(
+        &state,
+        &alice_id,
+        &alice_kp,
+        vec![
+            Transfer::asset_quantity(alice_asset_id.clone(), 5_u32, dest1.clone()).into(),
+            Transfer::asset_quantity(alice_asset_id.clone(), 5_u32, dest2.clone()).into(),
+        ],
+    );
 
     let mut state_block = state.block(block_header(1, 1_700_000_100_000));
-    let mut ivm_cache = IvmCache::new();
-    let (_, result) = state_block.validate_transaction(accepted, &mut ivm_cache);
+    let result = validate_accepted_transaction(&mut state_block, accepted);
     let err = result.expect_err("tx should be rejected by per-tx quota");
     assert!(
         matches!(
@@ -317,35 +317,21 @@ fn block_quota_limits_creations_across_transactions() {
     };
     let (state, alice_id, alice_kp, asset_def_id, alice_asset_id) =
         prepare_state(Some(policy), Quantity::from(60_u32));
-    let chain_id = state.chain_id.clone();
     let (dest1, _) = seeded_account(2);
     let (dest2, _) = seeded_account(3);
 
-    let tx1 = TransactionBuilder::new(
-        chain_id.clone(),
-        alice_id.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Transfer::asset_quantity(
-        alice_asset_id.clone(),
-        10_u32,
-        dest1.clone(),
-    )])
-    .sign(alice_kp.private_key());
-    let accepted1 = accept_transaction(&state, tx1);
-
-    let tx2 = TransactionBuilder::new(
-        chain_id,
-        alice_id.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Transfer::asset_quantity(
-        alice_asset_id.clone(),
-        3_u32,
-        dest2.clone(),
-    )])
-    .sign(alice_kp.private_key());
-    let accepted2 = accept_transaction(&state, tx2);
+    let accepted1 = accepted_transaction(
+        &state,
+        &alice_id,
+        &alice_kp,
+        vec![Transfer::asset_quantity(alice_asset_id.clone(), 10_u32, dest1.clone()).into()],
+    );
+    let accepted2 = accepted_transaction(
+        &state,
+        &alice_id,
+        &alice_kp,
+        vec![Transfer::asset_quantity(alice_asset_id.clone(), 3_u32, dest2.clone()).into()],
+    );
 
     let mut state_block = state.block(block_header(1, 1_700_000_200_000));
     let mut ivm_cache = IvmCache::new();
@@ -387,25 +373,17 @@ fn missing_default_role_rejects_in_pipeline() {
     };
     let (state, alice_id, alice_kp, _asset_def_id, alice_asset_id) =
         prepare_state(Some(policy), Quantity::from(25_u32));
-    let chain_id = state.chain_id.clone();
     let (dest, _) = seeded_account(11);
 
-    let tx = TransactionBuilder::new(
-        chain_id,
-        alice_id.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Transfer::asset_quantity(
-        alice_asset_id.clone(),
-        5_u32,
-        dest.clone(),
-    )])
-    .sign(alice_kp.private_key());
-    let accepted = accept_transaction(&state, tx);
+    let accepted = accepted_transaction(
+        &state,
+        &alice_id,
+        &alice_kp,
+        vec![Transfer::asset_quantity(alice_asset_id.clone(), 5_u32, dest.clone()).into()],
+    );
 
     let mut state_block = state.block(block_header(1, 1_700_000_400_000));
-    let mut ivm_cache = IvmCache::new();
-    let (_, result) = state_block.validate_transaction(accepted, &mut ivm_cache);
+    let result = validate_accepted_transaction(&mut state_block, accepted);
     let err = result.expect_err("tx should fail when default role is missing");
     assert!(
         matches!(
@@ -434,25 +412,17 @@ fn missing_default_role_rejects_in_pipeline() {
 fn implicit_account_can_spend_without_roles() {
     let (state, alice_id, alice_kp, asset_def_id, alice_asset_id) =
         prepare_state(None, Quantity::from(20_u32));
-    let chain_id = state.chain_id.clone();
     let (bob_id, bob_kp) = seeded_account(5);
 
-    let tx1 = TransactionBuilder::new(
-        chain_id.clone(),
-        alice_id.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Transfer::asset_quantity(
-        alice_asset_id.clone(),
-        7_u32,
-        bob_id.clone(),
-    )])
-    .sign(alice_kp.private_key());
-    let accepted1 = accept_transaction(&state, tx1);
+    let accepted1 = accepted_transaction(
+        &state,
+        &alice_id,
+        &alice_kp,
+        vec![Transfer::asset_quantity(alice_asset_id.clone(), 7_u32, bob_id.clone()).into()],
+    );
 
     let mut block1 = state.block(block_header(1, 1_700_000_500_000));
-    let mut ivm_cache = IvmCache::new();
-    let (_, res1) = block1.validate_transaction(accepted1, &mut ivm_cache);
+    let res1 = validate_accepted_transaction(&mut block1, accepted1);
     assert!(res1.is_ok(), "first transfer should succeed: {res1:?}");
     block1.commit().expect("commit first block");
 
@@ -460,22 +430,15 @@ fn implicit_account_can_spend_without_roles() {
     assert_eq!(balance(&state, &bob_asset_id), Quantity::from(7_u32));
     assert_eq!(balance(&state, &alice_asset_id), Quantity::from(13_u32));
 
-    let tx2 = TransactionBuilder::new(
-        chain_id,
-        bob_id.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Transfer::asset_quantity(
-        bob_asset_id.clone(),
-        5_u32,
-        alice_id.clone(),
-    )])
-    .sign(bob_kp.private_key());
-    let accepted2 = accept_transaction(&state, tx2);
+    let accepted2 = accepted_transaction(
+        &state,
+        &bob_id,
+        &bob_kp,
+        vec![Transfer::asset_quantity(bob_asset_id.clone(), 5_u32, alice_id.clone()).into()],
+    );
 
     let mut block2 = state.block(block_header(2, 1_700_000_600_000));
-    let mut ivm_cache2 = IvmCache::new();
-    let (_, res2) = block2.validate_transaction(accepted2, &mut ivm_cache2);
+    let res2 = validate_accepted_transaction(&mut block2, accepted2);
     assert!(
         res2.is_ok(),
         "implicit account should be able to spend: {res2:?}"
@@ -490,26 +453,21 @@ fn implicit_account_can_spend_without_roles() {
 fn multi_receipts_within_transaction_succeed_in_open_domain() {
     let (state, alice_id, alice_kp, asset_def_id, alice_asset_id) =
         prepare_state(None, Quantity::from(50_u32));
-    let chain_id = state.chain_id.clone();
     let (dest1, _) = seeded_account(2);
     let (dest2, _) = seeded_account(3);
 
-    let tx = TransactionBuilder::new(
-        chain_id,
-        alice_id.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([
-        Transfer::asset_quantity(alice_asset_id.clone(), 5_u32, dest1.clone()),
-        Transfer::asset_quantity(alice_asset_id.clone(), 7_u32, dest2.clone()),
-    ])
-    .sign(alice_kp.private_key());
-    let accepted = accept_transaction(&state, tx);
+    let accepted = accepted_transaction(
+        &state,
+        &alice_id,
+        &alice_kp,
+        vec![
+            Transfer::asset_quantity(alice_asset_id.clone(), 5_u32, dest1.clone()).into(),
+            Transfer::asset_quantity(alice_asset_id.clone(), 7_u32, dest2.clone()).into(),
+        ],
+    );
 
     let mut state_block = state.block(block_header(1, 1_700_000_000_000));
-    let mut ivm_cache = IvmCache::new();
-
-    let (_, result) = state_block.validate_transaction(accepted, &mut ivm_cache);
+    let result = validate_accepted_transaction(&mut state_block, accepted);
     assert!(result.is_ok(), "batched transfers must succeed: {result:?}");
     state_block.commit().expect("commit state");
 
@@ -544,26 +502,21 @@ fn tx_cap_rejects_multiple_implicit_creations() {
     };
     let (state, alice_id, alice_kp, _asset_def_id, alice_asset_id) =
         prepare_state(Some(policy), Quantity::from(50_u32));
-    let chain_id = state.chain_id.clone();
     let (dest1, _) = seeded_account(2);
     let (dest2, _) = seeded_account(3);
 
-    let tx = TransactionBuilder::new(
-        chain_id,
-        alice_id.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([
-        Transfer::asset_quantity(alice_asset_id.clone(), 1_u32, dest1.clone()),
-        Transfer::asset_quantity(alice_asset_id.clone(), 1_u32, dest2.clone()),
-    ])
-    .sign(alice_kp.private_key());
-    let accepted = accept_transaction(&state, tx);
+    let accepted = accepted_transaction(
+        &state,
+        &alice_id,
+        &alice_kp,
+        vec![
+            Transfer::asset_quantity(alice_asset_id.clone(), 1_u32, dest1.clone()).into(),
+            Transfer::asset_quantity(alice_asset_id.clone(), 1_u32, dest2.clone()).into(),
+        ],
+    );
 
     let mut state_block = state.block(block_header(1, 1_700_000_000_000));
-    let mut ivm_cache = IvmCache::new();
-
-    let (_, result) = state_block.validate_transaction(accepted, &mut ivm_cache);
+    let result = validate_accepted_transaction(&mut state_block, accepted);
     let err = result.expect_err("cap should reject second implicit creation");
     assert!(
         matches!(

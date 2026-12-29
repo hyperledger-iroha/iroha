@@ -1,0 +1,18 @@
+
+seiyaku Callee {
+  error enum CalleeError {
+    ForcedFailure = 1,
+  }
+
+  state int counter;
+
+  hajimari() {
+    counter = 0;
+  }
+
+  kotoage fn fail_after_write() -> int authorize("AssetOps") {
+    counter = 9;
+    require(false, CalleeError::ForcedFailure);
+    return 0;
+  }
+}

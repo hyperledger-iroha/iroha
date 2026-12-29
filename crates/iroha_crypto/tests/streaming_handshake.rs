@@ -15,8 +15,8 @@ use iroha_crypto::{
 };
 use norito::streaming::{
     CapabilityFlags, CapabilityRole, ChunkDescriptor, ContentKeyUpdate, EncryptionSuite, FecScheme,
-    FeedbackHintFrame, Hash, HpkeSuite, PrivacyBucketGranularity, ReceiverReport, Resolution,
-    StreamMetadata, TransportCapabilityResolution,
+    FeedbackHintFrame, Hash, HpkeSuite, KeyUpdate, PrivacyBucketGranularity, ReceiverReport,
+    Resolution, StreamMetadata, TransportCapabilityResolution,
     chunk::merkle_root,
     codec::{
         BaselineEncoder, BaselineEncoderConfig, BaselineManifestParams, FrameDimensions, RawFrame,
@@ -160,6 +160,206 @@ fn wrap_gck_without_length_check(
     wrapped.extend_from_slice(nonce);
     wrapped.extend_from_slice(&ciphertext);
     wrapped
+}
+
+fn resign_key_update(update: &mut KeyUpdate, signer: &KeyPair) {
+    let transcript = key_update_transcript_bytes(update).expect("serialize mutated key update");
+    let signature = Signature::try_new(signer.private_key(), &transcript)
+        .expect("fixture streaming key-update signature");
+    update.signature.copy_from_slice(signature.payload());
+}
+
+fn established_x25519_viewer(
+    suite_context: [u8; 32],
+    publisher_ephemeral: [u8; 32],
+    session_id: [u8; 32],
+    protocol_version: u16,
+    key_counter: u64,
+    viewer_ephemeral: [u8; 32],
+) -> StreamingSession {
+    let publisher_keys = checked_ed25519_streaming_keypair();
+    let suite = EncryptionSuite::X25519ChaCha20Poly1305(suite_context);
+    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
+    publisher_session
+        .set_local_ephemeral_x25519(publisher_ephemeral)
+        .expect("deterministic x25519 ephemeral");
+    let key_update = publisher_session
+        .build_key_update(
+            session_id,
+            &suite,
+            protocol_version,
+            key_counter,
+            publisher_keys.private_key(),
+        )
+        .expect("build key update");
+
+    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
+    viewer_session
+        .set_local_ephemeral_x25519(viewer_ephemeral)
+        .expect("deterministic x25519 ephemeral");
+    viewer_session
+        .process_remote_key_update(&key_update, publisher_keys.public_key())
+        .expect("process key update");
+    viewer_session
+}
+
+struct X25519ContentFixture {
+    suite: EncryptionSuite,
+    publisher_send_key: [u8; 32],
+    viewer: StreamingSession,
+}
+
+fn established_x25519_content_fixture(
+    publisher_keys: &KeyPair,
+    suite_context: [u8; 32],
+    publisher_secret_bytes: [u8; 32],
+    session_id: [u8; 32],
+    viewer_secret_bytes: [u8; 32],
+) -> X25519ContentFixture {
+    let suite = EncryptionSuite::X25519ChaCha20Poly1305(suite_context);
+    let mut publisher = StreamingSession::new(CapabilityRole::Publisher);
+    publisher
+        .set_local_ephemeral_x25519(publisher_secret_bytes)
+        .expect("deterministic x25519 ephemeral");
+    let update = publisher
+        .build_key_update(session_id, &suite, 1, 1, publisher_keys.private_key())
+        .expect("publisher key update");
+
+    let mut viewer = StreamingSession::new(CapabilityRole::Viewer);
+    let viewer_public_bytes = viewer
+        .set_local_ephemeral_x25519(viewer_secret_bytes)
+        .expect("deterministic x25519 ephemeral");
+    viewer
+        .process_remote_key_update(&update, publisher_keys.public_key())
+        .expect("viewer processes key update");
+
+    let viewer_public = X25519PublicKey::from(
+        <[u8; 32]>::try_from(viewer_public_bytes.as_slice()).expect("viewer public length"),
+    );
+    let shared = StaticSecret::from(publisher_secret_bytes).diffie_hellman(&viewer_public);
+    let mut shared_secret = [0u8; 32];
+    shared_secret.copy_from_slice(shared.as_bytes());
+    let publisher_send_key =
+        streaming_crypto::derive_transport_keys_for_role(&shared_secret, CapabilityRole::Publisher)
+            .expect("publisher transport keys")
+            .send;
+
+    X25519ContentFixture {
+        suite,
+        publisher_send_key,
+        viewer,
+    }
+}
+
+struct BidirectionalKyberSessions {
+    publisher: StreamingSession,
+    viewer: StreamingSession,
+    publisher_suite: EncryptionSuite,
+}
+
+fn bidirectional_kyber_sessions(session_id: [u8; 32]) -> BidirectionalKyberSessions {
+    let publisher_keys = checked_ed25519_streaming_keypair();
+    let viewer_keys = checked_ed25519_streaming_keypair();
+    let (publisher_hpke_public, publisher_hpke_secret) = mlkem_keypair_bytes();
+    let (viewer_hpke_public, viewer_hpke_secret) = mlkem_keypair_bytes();
+    let publisher_fp = fingerprint(publisher_hpke_public.as_slice());
+    let viewer_fp = fingerprint(viewer_hpke_public.as_slice());
+    let publisher_suite = EncryptionSuite::Kyber768XChaCha20Poly1305(publisher_fp);
+    let viewer_suite = EncryptionSuite::Kyber768XChaCha20Poly1305(viewer_fp);
+
+    let mut publisher = StreamingSession::new(CapabilityRole::Publisher);
+    publisher
+        .set_kyber_local_secret(publisher_hpke_secret.as_slice())
+        .expect("publisher kyber secret");
+    publisher
+        .set_kyber_remote_public(viewer_fp, viewer_hpke_public.as_slice())
+        .expect("viewer kyber public");
+    let publisher_update = publisher
+        .build_key_update(
+            session_id,
+            &publisher_suite,
+            1,
+            1,
+            publisher_keys.private_key(),
+        )
+        .expect("publisher key update");
+
+    let mut viewer = StreamingSession::new(CapabilityRole::Viewer);
+    viewer
+        .set_kyber_local_secret(viewer_hpke_secret.as_slice())
+        .expect("viewer kyber secret");
+    viewer
+        .set_kyber_remote_public(publisher_fp, publisher_hpke_public.as_slice())
+        .expect("publisher kyber public");
+    viewer
+        .process_remote_key_update(&publisher_update, publisher_keys.public_key())
+        .expect("viewer processes publisher update");
+
+    let viewer_update = viewer
+        .build_key_update(session_id, &viewer_suite, 1, 2, viewer_keys.private_key())
+        .expect("viewer key update");
+    publisher
+        .process_remote_key_update(&viewer_update, viewer_keys.public_key())
+        .expect("publisher processes viewer update");
+
+    BidirectionalKyberSessions {
+        publisher,
+        viewer,
+        publisher_suite,
+    }
+}
+
+struct AcceptedKyberKeyUpdate {
+    publisher_keys: KeyPair,
+    publisher_fingerprint: Hash,
+    publisher_suite: EncryptionSuite,
+    update: KeyUpdate,
+    viewer: StreamingSession,
+}
+
+fn accepted_kyber_key_update(session_id: [u8; 32]) -> AcceptedKyberKeyUpdate {
+    let publisher_keys = checked_ed25519_streaming_keypair();
+    let (publisher_hpke_public, publisher_hpke_secret) = mlkem_keypair_bytes();
+    let (viewer_hpke_public, viewer_hpke_secret) = mlkem_keypair_bytes();
+    let publisher_fingerprint = fingerprint(publisher_hpke_public.as_slice());
+    let viewer_fingerprint = fingerprint(viewer_hpke_public.as_slice());
+    let publisher_suite = EncryptionSuite::Kyber768XChaCha20Poly1305(publisher_fingerprint);
+
+    let mut publisher = StreamingSession::new(CapabilityRole::Publisher);
+    publisher
+        .set_kyber_local_secret(publisher_hpke_secret.as_slice())
+        .expect("publisher kyber secret");
+    publisher
+        .set_kyber_remote_public(viewer_fingerprint, viewer_hpke_public.as_slice())
+        .expect("viewer kyber public");
+    let update = publisher
+        .build_key_update(
+            session_id,
+            &publisher_suite,
+            1,
+            1,
+            publisher_keys.private_key(),
+        )
+        .expect("publisher key update");
+
+    let mut viewer = StreamingSession::new(CapabilityRole::Viewer);
+    viewer
+        .set_kyber_local_secret(viewer_hpke_secret.as_slice())
+        .expect("viewer kyber secret");
+    viewer
+        .set_kyber_remote_public(publisher_fingerprint, publisher_hpke_public.as_slice())
+        .expect("publisher kyber public");
+    viewer
+        .process_remote_key_update(&update, publisher_keys.public_key())
+        .expect("initial key update");
+
+    AcceptedKyberKeyUpdate {
+        publisher_keys,
+        publisher_fingerprint,
+        publisher_suite,
+        update,
+        viewer,
+    }
 }
 
 #[test]
@@ -806,10 +1006,7 @@ fn x25519_process_remote_key_update_rejects_low_order_ephemeral() {
         .build_key_update([0x03; 32], &suite, 1, 1, publisher_keys.private_key())
         .expect("key update");
     key_update.pub_ephemeral = vec![0u8; 32];
-    let transcript = key_update_transcript_bytes(&key_update).expect("serialize mutated frame");
-    let signature = Signature::try_new(publisher_keys.private_key(), &transcript)
-        .expect("fixture streaming key-update signature");
-    key_update.signature.copy_from_slice(signature.payload());
+    resign_key_update(&mut key_update, &publisher_keys);
 
     let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
     viewer_session
@@ -839,10 +1036,7 @@ fn x25519_process_remote_key_update_rejects_zero_counter_without_state_change() 
         .build_key_update([0x13; 32], &suite, 1, 1, publisher_keys.private_key())
         .expect("key update");
     key_update.key_counter = 0;
-    let transcript = key_update_transcript_bytes(&key_update).expect("serialize mutated frame");
-    let signature = Signature::try_new(publisher_keys.private_key(), &transcript)
-        .expect("fixture streaming key-update signature");
-    key_update.signature.copy_from_slice(signature.payload());
+    resign_key_update(&mut key_update, &publisher_keys);
 
     let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
     viewer_session
@@ -874,10 +1068,7 @@ fn x25519_process_remote_key_update_rejects_zero_protocol_version_without_state_
         .build_key_update([0x14; 32], &suite, 1, 1, publisher_keys.private_key())
         .expect("key update");
     key_update.protocol_version = 0;
-    let transcript = key_update_transcript_bytes(&key_update).expect("serialize mutated frame");
-    let signature = Signature::try_new(publisher_keys.private_key(), &transcript)
-        .expect("fixture streaming key-update signature");
-    key_update.signature.copy_from_slice(signature.payload());
+    resign_key_update(&mut key_update, &publisher_keys);
 
     let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
     viewer_session
@@ -899,35 +1090,17 @@ fn x25519_process_remote_key_update_rejects_zero_protocol_version_without_state_
 #[test]
 fn x25519_content_key_update_authenticates_before_recording_state() {
     let publisher_keys = checked_ed25519_streaming_keypair();
-    let suite = EncryptionSuite::X25519ChaCha20Poly1305([0xBC; 32]);
-
-    let publisher_secret_bytes = [0x31u8; 32];
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_local_ephemeral_x25519(publisher_secret_bytes)
-        .expect("deterministic x25519 ephemeral");
-    let key_update = publisher_session
-        .build_key_update([0x04; 32], &suite, 1, 1, publisher_keys.private_key())
-        .expect("publisher key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    let viewer_public_bytes = viewer_session
-        .set_local_ephemeral_x25519([0x42u8; 32])
-        .expect("deterministic x25519 ephemeral");
-    viewer_session
-        .process_remote_key_update(&key_update, publisher_keys.public_key())
-        .expect("viewer processes key update");
-
-    let viewer_public = X25519PublicKey::from(
-        <[u8; 32]>::try_from(viewer_public_bytes.as_slice()).expect("viewer public length"),
+    let X25519ContentFixture {
+        suite,
+        publisher_send_key,
+        viewer: mut viewer_session,
+    } = established_x25519_content_fixture(
+        &publisher_keys,
+        [0xBC; 32],
+        [0x31; 32],
+        [0x04; 32],
+        [0x42; 32],
     );
-    let publisher_secret = StaticSecret::from(publisher_secret_bytes);
-    let shared = publisher_secret.diffie_hellman(&viewer_public);
-    let mut shared_secret = [0u8; 32];
-    shared_secret.copy_from_slice(shared.as_bytes());
-    let publisher_transport =
-        streaming_crypto::derive_transport_keys_for_role(&shared_secret, CapabilityRole::Publisher)
-            .expect("publisher transport keys");
 
     let nonce = vec![0x54; nonce_len_for_suite(&suite)];
     let gck = [0x63u8; 32];
@@ -935,7 +1108,7 @@ fn x25519_content_key_update_authenticates_before_recording_state() {
     let valid_from_segment = 640;
     let wrapped = wrap_gck(
         &suite,
-        &publisher_transport.send,
+        &publisher_send_key,
         &nonce,
         &gck,
         content_key_id,
@@ -969,49 +1142,25 @@ fn x25519_content_key_update_authenticates_before_recording_state() {
 #[test]
 fn x25519_content_key_update_rejects_invalid_gck_length_before_recording_state() {
     let publisher_keys = checked_ed25519_streaming_keypair();
-    let suite = EncryptionSuite::X25519ChaCha20Poly1305([0xBD; 32]);
-
-    let publisher_secret_bytes = [0x32u8; 32];
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_local_ephemeral_x25519(publisher_secret_bytes)
-        .expect("deterministic x25519 ephemeral");
-    let key_update = publisher_session
-        .build_key_update([0x1C; 32], &suite, 1, 1, publisher_keys.private_key())
-        .expect("publisher key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    let viewer_public_bytes = viewer_session
-        .set_local_ephemeral_x25519([0x43u8; 32])
-        .expect("deterministic x25519 ephemeral");
-    viewer_session
-        .process_remote_key_update(&key_update, publisher_keys.public_key())
-        .expect("viewer processes key update");
+    let X25519ContentFixture {
+        suite,
+        publisher_send_key,
+        viewer: mut viewer_session,
+    } = established_x25519_content_fixture(
+        &publisher_keys,
+        [0xBD; 32],
+        [0x32; 32],
+        [0x1C; 32],
+        [0x43; 32],
+    );
     let snapshot_before = viewer_session
         .snapshot_state()
         .expect("snapshot before invalid gck");
 
-    let viewer_public = X25519PublicKey::from(
-        <[u8; 32]>::try_from(viewer_public_bytes.as_slice()).expect("viewer public length"),
-    );
-    let publisher_secret = StaticSecret::from(publisher_secret_bytes);
-    let shared = publisher_secret.diffie_hellman(&viewer_public);
-    let mut shared_secret = [0u8; 32];
-    shared_secret.copy_from_slice(shared.as_bytes());
-    let publisher_transport =
-        streaming_crypto::derive_transport_keys_for_role(&shared_secret, CapabilityRole::Publisher)
-            .expect("publisher transport keys");
-
     let nonce = vec![0x55; nonce_len_for_suite(&suite)];
     let short_gck = [0x64u8; 31];
-    let wrapped = wrap_gck_without_length_check(
-        &suite,
-        &publisher_transport.send,
-        &nonce,
-        &short_gck,
-        32,
-        700,
-    );
+    let wrapped =
+        wrap_gck_without_length_check(&suite, &publisher_send_key, &nonce, &short_gck, 32, 700);
     let err = viewer_session
         .process_content_key_update(&ContentKeyUpdate {
             content_key_id: 32,
@@ -1033,40 +1182,24 @@ fn x25519_content_key_update_rejects_invalid_gck_length_before_recording_state()
 #[test]
 fn x25519_key_update_rejects_malformed_restart_without_resetting_session() {
     let publisher_keys = checked_ed25519_streaming_keypair();
-    let suite = EncryptionSuite::X25519ChaCha20Poly1305([0xCD; 32]);
-
-    let publisher_secret_bytes = [0x51u8; 32];
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_local_ephemeral_x25519(publisher_secret_bytes)
-        .expect("deterministic x25519 ephemeral");
-    let first_update = publisher_session
-        .build_key_update([0x05; 32], &suite, 1, 1, publisher_keys.private_key())
-        .expect("first key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    let viewer_public_bytes = viewer_session
-        .set_local_ephemeral_x25519([0x62u8; 32])
-        .expect("deterministic x25519 ephemeral");
-    let initial_transport = *viewer_session
-        .process_remote_key_update(&first_update, publisher_keys.public_key())
-        .expect("initial key update");
-
-    let viewer_public = X25519PublicKey::from(
-        <[u8; 32]>::try_from(viewer_public_bytes.as_slice()).expect("viewer public length"),
+    let X25519ContentFixture {
+        suite,
+        publisher_send_key,
+        viewer: mut viewer_session,
+    } = established_x25519_content_fixture(
+        &publisher_keys,
+        [0xCD; 32],
+        [0x51; 32],
+        [0x05; 32],
+        [0x62; 32],
     );
-    let publisher_secret = StaticSecret::from(publisher_secret_bytes);
-    let shared = publisher_secret.diffie_hellman(&viewer_public);
-    let mut shared_secret = [0u8; 32];
-    shared_secret.copy_from_slice(shared.as_bytes());
-    let publisher_transport =
-        streaming_crypto::derive_transport_keys_for_role(&shared_secret, CapabilityRole::Publisher)
-            .expect("publisher transport keys");
+    let initial_transport = *viewer_session
+        .transport_keys()
+        .expect("initial transport keys");
 
     let gck = [0x73u8; 32];
     let nonce = vec![0x84; nonce_len_for_suite(&suite)];
-    let wrapped =
-        wrap_gck(&suite, &publisher_transport.send, &nonce, &gck, 41, 900).expect("wrap gck");
+    let wrapped = wrap_gck(&suite, &publisher_send_key, &nonce, &gck, 41, 900).expect("wrap gck");
     let content_update = ContentKeyUpdate {
         content_key_id: 41,
         gck_wrapped: wrapped,
@@ -1084,13 +1217,7 @@ fn x25519_key_update_rejects_malformed_restart_without_resetting_session() {
         .build_key_update([0x06; 32], &suite, 1, 1, publisher_keys.private_key())
         .expect("restart key update");
     malformed_restart.pub_ephemeral = vec![0u8; 32];
-    let transcript =
-        key_update_transcript_bytes(&malformed_restart).expect("serialize malformed restart");
-    let signature = Signature::try_new(publisher_keys.private_key(), &transcript)
-        .expect("fixture streaming key-update signature");
-    malformed_restart
-        .signature
-        .copy_from_slice(signature.payload());
+    resign_key_update(&mut malformed_restart, &publisher_keys);
 
     let err = viewer_session
         .process_remote_key_update(&malformed_restart, publisher_keys.public_key())
@@ -1108,40 +1235,24 @@ fn x25519_key_update_rejects_malformed_restart_without_resetting_session() {
 fn outbound_key_update_failure_preserves_existing_session() {
     let publisher_keys = checked_ed25519_streaming_keypair();
     let viewer_keys = checked_ed25519_streaming_keypair();
-    let suite = EncryptionSuite::X25519ChaCha20Poly1305([0xEF; 32]);
-
-    let publisher_secret_bytes = [0x71u8; 32];
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_local_ephemeral_x25519(publisher_secret_bytes)
-        .expect("deterministic x25519 ephemeral");
-    let key_update = publisher_session
-        .build_key_update([0x08; 32], &suite, 1, 1, publisher_keys.private_key())
-        .expect("publisher key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    let viewer_public_bytes = viewer_session
-        .set_local_ephemeral_x25519([0x82u8; 32])
-        .expect("deterministic x25519 ephemeral");
-    let initial_transport = *viewer_session
-        .process_remote_key_update(&key_update, publisher_keys.public_key())
-        .expect("viewer processes key update");
-
-    let viewer_public = X25519PublicKey::from(
-        <[u8; 32]>::try_from(viewer_public_bytes.as_slice()).expect("viewer public length"),
+    let X25519ContentFixture {
+        suite,
+        publisher_send_key,
+        viewer: mut viewer_session,
+    } = established_x25519_content_fixture(
+        &publisher_keys,
+        [0xEF; 32],
+        [0x71; 32],
+        [0x08; 32],
+        [0x82; 32],
     );
-    let publisher_secret = StaticSecret::from(publisher_secret_bytes);
-    let shared = publisher_secret.diffie_hellman(&viewer_public);
-    let mut shared_secret = [0u8; 32];
-    shared_secret.copy_from_slice(shared.as_bytes());
-    let publisher_transport =
-        streaming_crypto::derive_transport_keys_for_role(&shared_secret, CapabilityRole::Publisher)
-            .expect("publisher transport keys");
+    let initial_transport = *viewer_session
+        .transport_keys()
+        .expect("initial transport keys");
 
     let gck = [0x93u8; 32];
     let nonce = vec![0xA4; nonce_len_for_suite(&suite)];
-    let wrapped =
-        wrap_gck(&suite, &publisher_transport.send, &nonce, &gck, 61, 1_200).expect("wrap gck");
+    let wrapped = wrap_gck(&suite, &publisher_send_key, &nonce, &gck, 61, 1_200).expect("wrap gck");
     viewer_session
         .process_content_key_update(&ContentKeyUpdate {
             content_key_id: 61,
@@ -1650,24 +1761,8 @@ fn outbound_key_update_rejects_key_counter_regression() {
 
 #[test]
 fn outbound_content_key_update_rejects_regression_before_state_change() {
-    let publisher_keys = checked_ed25519_streaming_keypair();
-    let suite = EncryptionSuite::X25519ChaCha20Poly1305([0xAC; 32]);
-
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_local_ephemeral_x25519([0x19; 32])
-        .expect("deterministic x25519 ephemeral");
-    let key_update = publisher_session
-        .build_key_update([0x0A; 32], &suite, 1, 1, publisher_keys.private_key())
-        .expect("publisher key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    viewer_session
-        .set_local_ephemeral_x25519([0x29; 32])
-        .expect("deterministic x25519 ephemeral");
-    viewer_session
-        .process_remote_key_update(&key_update, publisher_keys.public_key())
-        .expect("viewer processes key update");
+    let mut viewer_session =
+        established_x25519_viewer([0xAC; 32], [0x19; 32], [0x0A; 32], 1, 1, [0x29; 32]);
 
     let first_gck = [0x39u8; 32];
     viewer_session
@@ -1697,24 +1792,8 @@ fn outbound_content_key_update_rejects_regression_before_state_change() {
 
 #[test]
 fn outbound_content_key_update_rejects_invalid_gck_length_before_state_change() {
-    let publisher_keys = checked_ed25519_streaming_keypair();
-    let suite = EncryptionSuite::X25519ChaCha20Poly1305([0xAD; 32]);
-
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_local_ephemeral_x25519([0x1A; 32])
-        .expect("deterministic x25519 ephemeral");
-    let key_update = publisher_session
-        .build_key_update([0x0B; 32], &suite, 1, 1, publisher_keys.private_key())
-        .expect("publisher key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    viewer_session
-        .set_local_ephemeral_x25519([0x2A; 32])
-        .expect("deterministic x25519 ephemeral");
-    viewer_session
-        .process_remote_key_update(&key_update, publisher_keys.public_key())
-        .expect("viewer processes key update");
+    let mut viewer_session =
+        established_x25519_viewer([0xAD; 32], [0x1A; 32], [0x0B; 32], 1, 1, [0x2A; 32]);
     let snapshot_before = viewer_session
         .snapshot_state()
         .expect("snapshot before invalid gck");
@@ -1896,10 +1975,7 @@ fn kyber_process_remote_key_update_rejects_truncated_ciphertext() {
 
     let mut truncated = key_update.clone();
     truncated.pub_ephemeral.truncate(32);
-    let transcript = key_update_transcript_bytes(&truncated).expect("serialize truncated frame");
-    let signature = Signature::try_new(publisher_keys.private_key(), &transcript)
-        .expect("fixture streaming key-update signature");
-    truncated.signature.copy_from_slice(signature.payload());
+    resign_key_update(&mut truncated, &publisher_keys);
     let err = viewer_session
         .process_remote_key_update(&truncated, publisher_keys.public_key())
         .expect_err("ciphertext length must be validated");
@@ -2018,24 +2094,8 @@ fn streaming_session_snapshot_roundtrip() {
 
 #[test]
 fn restore_from_snapshot_rejects_zero_key_counter_without_resetting_session() {
-    let key_pair = checked_ed25519_streaming_keypair();
-    let suite = EncryptionSuite::X25519ChaCha20Poly1305([0x2A; 32]);
-
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_local_ephemeral_x25519([0x1A; 32])
-        .expect("deterministic x25519 ephemeral");
-    let key_update = publisher_session
-        .build_key_update([0x2A; 32], &suite, 1, 3, key_pair.private_key())
-        .expect("build key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    viewer_session
-        .set_local_ephemeral_x25519([0x3A; 32])
-        .expect("deterministic x25519 ephemeral");
-    viewer_session
-        .process_remote_key_update(&key_update, key_pair.public_key())
-        .expect("process key update");
+    let mut viewer_session =
+        established_x25519_viewer([0x2A; 32], [0x1A; 32], [0x2A; 32], 1, 3, [0x3A; 32]);
     let snapshot_before = viewer_session
         .snapshot_state()
         .expect("snapshot before invalid restore");
@@ -2056,24 +2116,8 @@ fn restore_from_snapshot_rejects_zero_key_counter_without_resetting_session() {
 
 #[test]
 fn restore_from_snapshot_rejects_invalid_kem_suite_without_resetting_session() {
-    let key_pair = checked_ed25519_streaming_keypair();
-    let suite = EncryptionSuite::X25519ChaCha20Poly1305([0x24; 32]);
-
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_local_ephemeral_x25519([0x14; 32])
-        .expect("deterministic x25519 ephemeral");
-    let key_update = publisher_session
-        .build_key_update([0x44; 32], &suite, 1, 3, key_pair.private_key())
-        .expect("build key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    viewer_session
-        .set_local_ephemeral_x25519([0x34; 32])
-        .expect("deterministic x25519 ephemeral");
-    viewer_session
-        .process_remote_key_update(&key_update, key_pair.public_key())
-        .expect("process key update");
+    let mut viewer_session =
+        established_x25519_viewer([0x24; 32], [0x14; 32], [0x44; 32], 1, 3, [0x34; 32]);
     let snapshot_before = viewer_session
         .snapshot_state()
         .expect("snapshot before invalid restore");
@@ -2092,24 +2136,8 @@ fn restore_from_snapshot_rejects_invalid_kem_suite_without_resetting_session() {
 
 #[test]
 fn restore_from_snapshot_rejects_invalid_transport_capabilities_without_resetting_session() {
-    let key_pair = checked_ed25519_streaming_keypair();
-    let suite = EncryptionSuite::X25519ChaCha20Poly1305([0x2B; 32]);
-
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_local_ephemeral_x25519([0x1B; 32])
-        .expect("deterministic x25519 ephemeral");
-    let key_update = publisher_session
-        .build_key_update([0x4B; 32], &suite, 1, 10, key_pair.private_key())
-        .expect("build key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    viewer_session
-        .set_local_ephemeral_x25519([0x3B; 32])
-        .expect("deterministic x25519 ephemeral");
-    viewer_session
-        .process_remote_key_update(&key_update, key_pair.public_key())
-        .expect("process key update");
+    let mut viewer_session =
+        established_x25519_viewer([0x2B; 32], [0x1B; 32], [0x4B; 32], 1, 10, [0x3B; 32]);
     viewer_session
         .record_transport_capabilities(sample_resolution())
         .expect("valid transport capabilities");
@@ -2157,24 +2185,8 @@ fn restore_from_snapshot_rejects_invalid_transport_capabilities_without_resettin
 
 #[test]
 fn restore_from_snapshot_rejects_kyber_suite_kem_mismatch_without_resetting_session() {
-    let key_pair = checked_ed25519_streaming_keypair();
-    let suite = EncryptionSuite::X25519ChaCha20Poly1305([0x29; 32]);
-
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_local_ephemeral_x25519([0x19; 32])
-        .expect("deterministic x25519 ephemeral");
-    let key_update = publisher_session
-        .build_key_update([0x49; 32], &suite, 1, 8, key_pair.private_key())
-        .expect("build key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    viewer_session
-        .set_local_ephemeral_x25519([0x39; 32])
-        .expect("deterministic x25519 ephemeral");
-    viewer_session
-        .process_remote_key_update(&key_update, key_pair.public_key())
-        .expect("process key update");
+    let mut viewer_session =
+        established_x25519_viewer([0x29; 32], [0x19; 32], [0x49; 32], 1, 8, [0x39; 32]);
     let snapshot_before = viewer_session
         .snapshot_state()
         .expect("snapshot before invalid restore");
@@ -2206,24 +2218,8 @@ fn restore_from_snapshot_rejects_kyber_suite_kem_mismatch_without_resetting_sess
 
 #[test]
 fn restore_from_snapshot_rejects_kyber_suite_fingerprint_drift_without_resetting_session() {
-    let key_pair = checked_ed25519_streaming_keypair();
-    let suite = EncryptionSuite::X25519ChaCha20Poly1305([0x2A; 32]);
-
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_local_ephemeral_x25519([0x1A; 32])
-        .expect("deterministic x25519 ephemeral");
-    let key_update = publisher_session
-        .build_key_update([0x4A; 32], &suite, 1, 9, key_pair.private_key())
-        .expect("build key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    viewer_session
-        .set_local_ephemeral_x25519([0x3A; 32])
-        .expect("deterministic x25519 ephemeral");
-    viewer_session
-        .process_remote_key_update(&key_update, key_pair.public_key())
-        .expect("process key update");
+    let mut viewer_session =
+        established_x25519_viewer([0x2A; 32], [0x1A; 32], [0x4A; 32], 1, 9, [0x3A; 32]);
     let snapshot_before = viewer_session
         .snapshot_state()
         .expect("snapshot before invalid restore");
@@ -2253,24 +2249,8 @@ fn restore_from_snapshot_rejects_kyber_suite_fingerprint_drift_without_resetting
 
 #[test]
 fn restore_from_snapshot_rejects_partial_content_key_metadata() {
-    let key_pair = checked_ed25519_streaming_keypair();
-    let suite = EncryptionSuite::X25519ChaCha20Poly1305([0x25; 32]);
-
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_local_ephemeral_x25519([0x15; 32])
-        .expect("deterministic x25519 ephemeral");
-    let key_update = publisher_session
-        .build_key_update([0x45; 32], &suite, 1, 4, key_pair.private_key())
-        .expect("build key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    viewer_session
-        .set_local_ephemeral_x25519([0x35; 32])
-        .expect("deterministic x25519 ephemeral");
-    viewer_session
-        .process_remote_key_update(&key_update, key_pair.public_key())
-        .expect("process key update");
+    let mut viewer_session =
+        established_x25519_viewer([0x25; 32], [0x15; 32], [0x45; 32], 1, 4, [0x35; 32]);
     let snapshot_before = viewer_session
         .snapshot_state()
         .expect("snapshot before invalid restore");
@@ -2291,24 +2271,8 @@ fn restore_from_snapshot_rejects_partial_content_key_metadata() {
 
 #[test]
 fn restore_from_snapshot_rejects_invalid_gck_length_without_resetting_session() {
-    let key_pair = checked_ed25519_streaming_keypair();
-    let suite = EncryptionSuite::X25519ChaCha20Poly1305([0x28; 32]);
-
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_local_ephemeral_x25519([0x18; 32])
-        .expect("deterministic x25519 ephemeral");
-    let key_update = publisher_session
-        .build_key_update([0x48; 32], &suite, 1, 7, key_pair.private_key())
-        .expect("build key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    viewer_session
-        .set_local_ephemeral_x25519([0x38; 32])
-        .expect("deterministic x25519 ephemeral");
-    viewer_session
-        .process_remote_key_update(&key_update, key_pair.public_key())
-        .expect("process key update");
+    let mut viewer_session =
+        established_x25519_viewer([0x28; 32], [0x18; 32], [0x48; 32], 1, 7, [0x38; 32]);
     let gck = [0x58u8; 32];
     viewer_session
         .build_content_key_update(&gck, 12, 88)
@@ -2334,25 +2298,9 @@ fn restore_from_snapshot_rejects_invalid_gck_length_without_resetting_session() 
 
 #[test]
 fn restore_from_snapshot_rejects_partial_kyber_remote_metadata() {
-    let key_pair = checked_ed25519_streaming_keypair();
-    let suite = EncryptionSuite::X25519ChaCha20Poly1305([0x26; 32]);
     let (kyber_public, _kyber_secret) = mlkem_keypair_bytes();
-
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_local_ephemeral_x25519([0x16; 32])
-        .expect("deterministic x25519 ephemeral");
-    let key_update = publisher_session
-        .build_key_update([0x46; 32], &suite, 1, 5, key_pair.private_key())
-        .expect("build key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    viewer_session
-        .set_local_ephemeral_x25519([0x36; 32])
-        .expect("deterministic x25519 ephemeral");
-    viewer_session
-        .process_remote_key_update(&key_update, key_pair.public_key())
-        .expect("process key update");
+    let mut viewer_session =
+        established_x25519_viewer([0x26; 32], [0x16; 32], [0x46; 32], 1, 5, [0x36; 32]);
     let snapshot_before = viewer_session
         .snapshot_state()
         .expect("snapshot before invalid restore");
@@ -2373,27 +2321,11 @@ fn restore_from_snapshot_rejects_partial_kyber_remote_metadata() {
 
 #[test]
 fn restore_from_snapshot_rejects_kyber_remote_fingerprint_drift() {
-    let key_pair = checked_ed25519_streaming_keypair();
-    let suite = EncryptionSuite::X25519ChaCha20Poly1305([0x27; 32]);
     let (kyber_public, _kyber_secret) = mlkem_keypair_bytes();
     let mut wrong_fingerprint = fingerprint(kyber_public.as_slice());
     wrong_fingerprint[0] ^= 0x5A;
-
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_local_ephemeral_x25519([0x17; 32])
-        .expect("deterministic x25519 ephemeral");
-    let key_update = publisher_session
-        .build_key_update([0x47; 32], &suite, 1, 6, key_pair.private_key())
-        .expect("build key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    viewer_session
-        .set_local_ephemeral_x25519([0x37; 32])
-        .expect("deterministic x25519 ephemeral");
-    viewer_session
-        .process_remote_key_update(&key_update, key_pair.public_key())
-        .expect("process key update");
+    let mut viewer_session =
+        established_x25519_viewer([0x27; 32], [0x17; 32], [0x47; 32], 1, 6, [0x37; 32]);
     let snapshot_before = viewer_session
         .snapshot_state()
         .expect("snapshot before invalid restore");
@@ -2420,54 +2352,10 @@ fn kyber_content_key_update_roundtrip() {
         eprintln!("skipping kyber_content_key_update_roundtrip under sm feature");
         return;
     }
-    let publisher_keys = checked_ed25519_streaming_keypair();
-    let viewer_keys = checked_ed25519_streaming_keypair();
+    let mut sessions = bidirectional_kyber_sessions([0x55; 32]);
 
-    let (publisher_hpke_public, publisher_hpke_secret) = mlkem_keypair_bytes();
-    let (viewer_hpke_public, viewer_hpke_secret) = mlkem_keypair_bytes();
-
-    let publisher_fp = fingerprint(publisher_hpke_public.as_slice());
-    let viewer_fp = fingerprint(viewer_hpke_public.as_slice());
-    let session_id = [0x55; 32];
-    let publisher_suite = EncryptionSuite::Kyber768XChaCha20Poly1305(publisher_fp);
-    let viewer_suite = EncryptionSuite::Kyber768XChaCha20Poly1305(viewer_fp);
-
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_kyber_local_secret(publisher_hpke_secret.as_slice())
-        .expect("publisher kyber secret");
-    publisher_session
-        .set_kyber_remote_public(viewer_fp, viewer_hpke_public.as_slice())
-        .expect("viewer kyber public");
-    let publisher_update = publisher_session
-        .build_key_update(
-            session_id,
-            &publisher_suite,
-            1,
-            1,
-            publisher_keys.private_key(),
-        )
-        .expect("publisher key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    viewer_session
-        .set_kyber_local_secret(viewer_hpke_secret.as_slice())
-        .expect("viewer kyber secret");
-    viewer_session
-        .set_kyber_remote_public(publisher_fp, publisher_hpke_public.as_slice())
-        .expect("publisher kyber public");
-    viewer_session
-        .process_remote_key_update(&publisher_update, publisher_keys.public_key())
-        .expect("viewer processes publisher update");
-
-    let viewer_update = viewer_session
-        .build_key_update(session_id, &viewer_suite, 1, 2, viewer_keys.private_key())
-        .expect("viewer key update");
-    publisher_session
-        .process_remote_key_update(&viewer_update, viewer_keys.public_key())
-        .expect("publisher processes viewer update");
-
-    let publisher_transport = publisher_session
+    let publisher_transport = sessions
+        .publisher
         .transport_keys()
         .copied()
         .expect("publisher transport keys");
@@ -2475,7 +2363,8 @@ fn kyber_content_key_update_roundtrip() {
     let gck = [0x42u8; 32];
     let content_key_id = 17u64;
     let valid_from_segment = 2048u64;
-    let active_suite = viewer_session
+    let active_suite = sessions
+        .viewer
         .negotiated_suite()
         .copied()
         .expect("negotiated suite");
@@ -2496,61 +2385,30 @@ fn kyber_content_key_update_roundtrip() {
         gck_wrapped: wrapped.clone(),
         valid_from_segment,
     };
-    let decoded = viewer_session
+    let decoded = sessions
+        .viewer
         .process_content_key_update(&gck_update)
         .expect("unwrap gck");
     assert_eq!(decoded, gck);
-    assert_eq!(viewer_session.latest_gck(), Some(gck.as_ref()));
+    assert_eq!(sessions.viewer.latest_gck(), Some(gck.as_ref()));
 }
 
 #[test]
 fn kyber_process_remote_key_update_rejects_suite_change() {
-    let publisher_keys = checked_ed25519_streaming_keypair();
-    let (publisher_hpke_public, publisher_hpke_secret) = mlkem_keypair_bytes();
-    let (viewer_hpke_public, viewer_hpke_secret) = mlkem_keypair_bytes();
-
-    let publisher_fp = fingerprint(publisher_hpke_public.as_slice());
-    let viewer_fp = fingerprint(viewer_hpke_public.as_slice());
-    let session_id = [0x40; 32];
-    let publisher_suite = EncryptionSuite::Kyber768XChaCha20Poly1305(publisher_fp);
-
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_kyber_local_secret(publisher_hpke_secret.as_slice())
-        .expect("publisher kyber secret");
-    publisher_session
-        .set_kyber_remote_public(viewer_fp, viewer_hpke_public.as_slice())
-        .expect("viewer kyber public");
-    let publisher_update = publisher_session
-        .build_key_update(
-            session_id,
-            &publisher_suite,
-            1,
-            1,
-            publisher_keys.private_key(),
-        )
-        .expect("publisher key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    viewer_session
-        .set_kyber_local_secret(viewer_hpke_secret.as_slice())
-        .expect("viewer kyber secret");
-    viewer_session
-        .set_kyber_remote_public(publisher_fp, publisher_hpke_public.as_slice())
-        .expect("publisher kyber public");
-    viewer_session
-        .process_remote_key_update(&publisher_update, publisher_keys.public_key())
-        .expect("initial key update");
+    let AcceptedKyberKeyUpdate {
+        publisher_keys,
+        publisher_suite,
+        update: publisher_update,
+        viewer: mut viewer_session,
+        ..
+    } = accepted_kyber_key_update([0x40; 32]);
 
     let mut drifted = publisher_update.clone();
     drifted.suite = EncryptionSuite::X25519ChaCha20Poly1305([0xAA; 32]);
     drifted.pub_ephemeral = vec![0x11; 32];
     drifted.key_counter = 2;
     let mutated_suite = drifted.suite;
-    let transcript = key_update_transcript_bytes(&drifted).expect("serialize drifted frame");
-    let signature = Signature::try_new(publisher_keys.private_key(), &transcript)
-        .expect("fixture streaming key-update signature");
-    drifted.signature.copy_from_slice(signature.payload());
+    resign_key_update(&mut drifted, &publisher_keys);
 
     let err = viewer_session
         .process_remote_key_update(&drifted, publisher_keys.public_key())
@@ -2566,40 +2424,12 @@ fn kyber_process_remote_key_update_rejects_suite_change() {
 
 #[test]
 fn kyber_replay_after_restore_rejects_counter_before_decapsulation_secret() {
-    let publisher_keys = checked_ed25519_streaming_keypair();
-    let (publisher_hpke_public, publisher_hpke_secret) = mlkem_keypair_bytes();
-    let (viewer_hpke_public, viewer_hpke_secret) = mlkem_keypair_bytes();
-    let publisher_fp = fingerprint(publisher_hpke_public.as_slice());
-    let viewer_fp = fingerprint(viewer_hpke_public.as_slice());
-    let publisher_suite = EncryptionSuite::Kyber768XChaCha20Poly1305(publisher_fp);
-
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_kyber_local_secret(publisher_hpke_secret.as_slice())
-        .expect("publisher kyber secret");
-    publisher_session
-        .set_kyber_remote_public(viewer_fp, viewer_hpke_public.as_slice())
-        .expect("viewer kyber public");
-    let update = publisher_session
-        .build_key_update(
-            [0x41; 32],
-            &publisher_suite,
-            1,
-            1,
-            publisher_keys.private_key(),
-        )
-        .expect("publisher key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    viewer_session
-        .set_kyber_local_secret(viewer_hpke_secret.as_slice())
-        .expect("viewer kyber secret");
-    viewer_session
-        .set_kyber_remote_public(publisher_fp, publisher_hpke_public.as_slice())
-        .expect("publisher kyber public");
-    viewer_session
-        .process_remote_key_update(&update, publisher_keys.public_key())
-        .expect("first update succeeds");
+    let AcceptedKyberKeyUpdate {
+        publisher_keys,
+        update,
+        viewer: viewer_session,
+        ..
+    } = accepted_kyber_key_update([0x41; 32]);
     let snapshot = viewer_session
         .snapshot_state()
         .expect("viewer session snapshot");
@@ -2631,40 +2461,13 @@ fn kyber_replay_after_restore_rejects_counter_before_decapsulation_secret() {
 
 #[test]
 fn kyber_suite_change_after_restore_rejects_state_drift_before_decapsulation() {
-    let publisher_keys = checked_ed25519_streaming_keypair();
-    let (publisher_hpke_public, publisher_hpke_secret) = mlkem_keypair_bytes();
-    let (viewer_hpke_public, viewer_hpke_secret) = mlkem_keypair_bytes();
-    let publisher_fp = fingerprint(publisher_hpke_public.as_slice());
-    let viewer_fp = fingerprint(viewer_hpke_public.as_slice());
-    let publisher_suite = EncryptionSuite::Kyber768XChaCha20Poly1305(publisher_fp);
-
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_kyber_local_secret(publisher_hpke_secret.as_slice())
-        .expect("publisher kyber secret");
-    publisher_session
-        .set_kyber_remote_public(viewer_fp, viewer_hpke_public.as_slice())
-        .expect("viewer kyber public");
-    let update = publisher_session
-        .build_key_update(
-            [0x42; 32],
-            &publisher_suite,
-            1,
-            1,
-            publisher_keys.private_key(),
-        )
-        .expect("publisher key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    viewer_session
-        .set_kyber_local_secret(viewer_hpke_secret.as_slice())
-        .expect("viewer kyber secret");
-    viewer_session
-        .set_kyber_remote_public(publisher_fp, publisher_hpke_public.as_slice())
-        .expect("publisher kyber public");
-    viewer_session
-        .process_remote_key_update(&update, publisher_keys.public_key())
-        .expect("first update succeeds");
+    let AcceptedKyberKeyUpdate {
+        publisher_keys,
+        publisher_fingerprint: publisher_fp,
+        publisher_suite,
+        update,
+        viewer: viewer_session,
+    } = accepted_kyber_key_update([0x42; 32]);
     let snapshot = viewer_session
         .snapshot_state()
         .expect("viewer session snapshot");
@@ -2681,10 +2484,7 @@ fn kyber_suite_change_after_restore_rejects_state_drift_before_decapsulation() {
     drifted.key_counter = 2;
     drifted.pub_ephemeral = vec![0xA5; TEST_KEM_SUITE.ciphertext_len()];
     let mutated_suite = drifted.suite;
-    let transcript = key_update_transcript_bytes(&drifted).expect("serialize drifted frame");
-    let signature = Signature::try_new(publisher_keys.private_key(), &transcript)
-        .expect("fixture streaming key-update signature");
-    drifted.signature.copy_from_slice(signature.payload());
+    resign_key_update(&mut drifted, &publisher_keys);
 
     let err = restored_without_secret
         .process_remote_key_update(&drifted, publisher_keys.public_key())
@@ -2701,40 +2501,12 @@ fn kyber_suite_change_after_restore_rejects_state_drift_before_decapsulation() {
 
 #[test]
 fn kyber_process_remote_key_update_rejects_replay() {
-    let publisher_keys = checked_ed25519_streaming_keypair();
-    let (publisher_hpke_public, publisher_hpke_secret) = mlkem_keypair_bytes();
-    let (viewer_hpke_public, viewer_hpke_secret) = mlkem_keypair_bytes();
-    let publisher_fp = fingerprint(publisher_hpke_public.as_slice());
-    let viewer_fp = fingerprint(viewer_hpke_public.as_slice());
-    let publisher_suite = EncryptionSuite::Kyber768XChaCha20Poly1305(publisher_fp);
-
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_kyber_local_secret(publisher_hpke_secret.as_slice())
-        .expect("publisher kyber secret");
-    publisher_session
-        .set_kyber_remote_public(viewer_fp, viewer_hpke_public.as_slice())
-        .expect("viewer kyber public");
-    let update = publisher_session
-        .build_key_update(
-            [0x88; 32],
-            &publisher_suite,
-            1,
-            1,
-            publisher_keys.private_key(),
-        )
-        .expect("publisher key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    viewer_session
-        .set_kyber_local_secret(viewer_hpke_secret.as_slice())
-        .expect("viewer kyber secret");
-    viewer_session
-        .set_kyber_remote_public(publisher_fp, publisher_hpke_public.as_slice())
-        .expect("publisher kyber public");
-    viewer_session
-        .process_remote_key_update(&update, publisher_keys.public_key())
-        .expect("first update succeeds");
+    let AcceptedKyberKeyUpdate {
+        publisher_keys,
+        update,
+        viewer: mut viewer_session,
+        ..
+    } = accepted_kyber_key_update([0x88; 32]);
     let replay_err = viewer_session
         .process_remote_key_update(&update, publisher_keys.public_key())
         .expect_err("replay must fail");
@@ -2756,52 +2528,10 @@ fn kyber_content_key_update_rejects_truncated_payload() {
         eprintln!("skipping kyber_content_key_update_rejects_truncated_payload under sm feature");
         return;
     }
-    let publisher_keys = checked_ed25519_streaming_keypair();
-    let viewer_keys = checked_ed25519_streaming_keypair();
-    let (publisher_hpke_public, publisher_hpke_secret) = mlkem_keypair_bytes();
-    let (viewer_hpke_public, viewer_hpke_secret) = mlkem_keypair_bytes();
-    let publisher_fp = fingerprint(publisher_hpke_public.as_slice());
-    let viewer_fp = fingerprint(viewer_hpke_public.as_slice());
-    let session_id = [0x66; 32];
-    let publisher_suite = EncryptionSuite::Kyber768XChaCha20Poly1305(publisher_fp);
-    let viewer_suite = EncryptionSuite::Kyber768XChaCha20Poly1305(viewer_fp);
+    let mut sessions = bidirectional_kyber_sessions([0x66; 32]);
 
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_kyber_local_secret(publisher_hpke_secret.as_slice())
-        .expect("publisher kyber secret");
-    publisher_session
-        .set_kyber_remote_public(viewer_fp, viewer_hpke_public.as_slice())
-        .expect("viewer kyber public");
-    let publisher_update = publisher_session
-        .build_key_update(
-            session_id,
-            &publisher_suite,
-            1,
-            1,
-            publisher_keys.private_key(),
-        )
-        .expect("publisher key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    viewer_session
-        .set_kyber_local_secret(viewer_hpke_secret.as_slice())
-        .expect("viewer kyber secret");
-    viewer_session
-        .set_kyber_remote_public(publisher_fp, publisher_hpke_public.as_slice())
-        .expect("publisher kyber public");
-    viewer_session
-        .process_remote_key_update(&publisher_update, publisher_keys.public_key())
-        .expect("viewer processes publisher update");
-
-    let viewer_update = viewer_session
-        .build_key_update(session_id, &viewer_suite, 1, 2, viewer_keys.private_key())
-        .expect("viewer key update");
-    publisher_session
-        .process_remote_key_update(&viewer_update, viewer_keys.public_key())
-        .expect("publisher processes viewer update");
-
-    let negotiated_suite = viewer_session
+    let negotiated_suite = sessions
+        .viewer
         .negotiated_suite()
         .copied()
         .expect("suite negotiated");
@@ -2811,7 +2541,8 @@ fn kyber_content_key_update_rejects_truncated_payload() {
         gck_wrapped: Vec::new(),
         valid_from_segment: 33,
     };
-    let err = viewer_session
+    let err = sessions
+        .viewer
         .process_content_key_update(&truncated)
         .expect_err("empty payload rejected");
     match err {
@@ -2829,64 +2560,20 @@ fn kyber_content_key_update_rejects_id_regression() {
         eprintln!("skipping kyber_content_key_update_rejects_id_regression under sm feature");
         return;
     }
-    let publisher_keys = checked_ed25519_streaming_keypair();
-    let viewer_keys = checked_ed25519_streaming_keypair();
+    let mut sessions = bidirectional_kyber_sessions([0x77; 32]);
 
-    let (publisher_hpke_public, publisher_hpke_secret) = mlkem_keypair_bytes();
-    let (viewer_hpke_public, viewer_hpke_secret) = mlkem_keypair_bytes();
-
-    let publisher_fp = fingerprint(publisher_hpke_public.as_slice());
-    let viewer_fp = fingerprint(viewer_hpke_public.as_slice());
-    let session_id = [0x77; 32];
-    let publisher_suite = EncryptionSuite::Kyber768XChaCha20Poly1305(publisher_fp);
-    let viewer_suite = EncryptionSuite::Kyber768XChaCha20Poly1305(viewer_fp);
-
-    let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-    publisher_session
-        .set_kyber_local_secret(publisher_hpke_secret.as_slice())
-        .expect("publisher kyber secret");
-    publisher_session
-        .set_kyber_remote_public(viewer_fp, viewer_hpke_public.as_slice())
-        .expect("viewer kyber public");
-    let publisher_update = publisher_session
-        .build_key_update(
-            session_id,
-            &publisher_suite,
-            1,
-            1,
-            publisher_keys.private_key(),
-        )
-        .expect("publisher key update");
-
-    let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-    viewer_session
-        .set_kyber_local_secret(viewer_hpke_secret.as_slice())
-        .expect("viewer kyber secret");
-    viewer_session
-        .set_kyber_remote_public(publisher_fp, publisher_hpke_public.as_slice())
-        .expect("publisher kyber public");
-    viewer_session
-        .process_remote_key_update(&publisher_update, publisher_keys.public_key())
-        .expect("viewer processes publisher update");
-
-    let viewer_update = viewer_session
-        .build_key_update(session_id, &viewer_suite, 1, 2, viewer_keys.private_key())
-        .expect("viewer key update");
-    publisher_session
-        .process_remote_key_update(&viewer_update, viewer_keys.public_key())
-        .expect("publisher processes viewer update");
-
-    let publisher_transport = publisher_session
+    let publisher_transport = sessions
+        .publisher
         .transport_keys()
         .copied()
         .expect("publisher transport keys");
 
-    let nonce_len = nonce_len_for_suite(&publisher_suite);
+    let nonce_len = nonce_len_for_suite(&sessions.publisher_suite);
     let nonce = vec![0xCD; nonce_len];
 
     let first_gck = [0x55u8; 32];
     let first_wrapped = wrap_gck(
-        &publisher_suite,
+        &sessions.publisher_suite,
         &publisher_transport.send,
         &nonce,
         &first_gck,
@@ -2894,7 +2581,8 @@ fn kyber_content_key_update_rejects_id_regression() {
         10,
     )
     .expect("wrap first gck");
-    viewer_session
+    sessions
+        .viewer
         .process_content_key_update(&ContentKeyUpdate {
             content_key_id: 100,
             gck_wrapped: first_wrapped,
@@ -2903,7 +2591,7 @@ fn kyber_content_key_update_rejects_id_regression() {
         .expect("first gck accepted");
 
     let regression_wrapped = wrap_gck(
-        &publisher_suite,
+        &sessions.publisher_suite,
         &publisher_transport.send,
         &nonce,
         &first_gck,
@@ -2911,7 +2599,8 @@ fn kyber_content_key_update_rejects_id_regression() {
         20,
     )
     .expect("wrap regressed gck");
-    let regression_err = viewer_session
+    let regression_err = sessions
+        .viewer
         .process_content_key_update(&ContentKeyUpdate {
             content_key_id: 50,
             gck_wrapped: regression_wrapped,

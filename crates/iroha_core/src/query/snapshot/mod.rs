@@ -303,7 +303,11 @@ pub fn run_on_snapshot(
 
 #[cfg(test)]
 mod tests {
-    use iroha_data_model::query::parameters::{FetchSize, Pagination, QueryParams, Sorting};
+    use std::num::NonZeroU64;
+
+    use iroha_data_model::query::parameters::{
+        FetchSize, ForwardCursor, Pagination, QueryParams, Sorting,
+    };
     use iroha_test_samples::{ALICE_ID, BOB_ID};
     use mv::storage::StorageReadOnly;
 
@@ -311,7 +315,7 @@ mod tests {
     use crate::{
         kura::Kura,
         query::store::LiveQueryStore,
-        smartcontracts::Execute,
+        smartcontracts::{Execute, isi::query::QueryCountMode},
         state::{State, World},
     };
 
@@ -333,13 +337,224 @@ mod tests {
         ))
     }
 
+    fn domains_from_batch(batch: iroha_data_model::query::QueryOutputBatchBoxTuple) -> Vec<Domain> {
+        let mut tuple_iter = batch.into_iter();
+        match tuple_iter.next().expect("slice") {
+            iroha_data_model::query::QueryOutputBatchBox::Domain(domains) => domains,
+            other => panic!("unexpected batch variant: {other:?}"),
+        }
+    }
+
     fn domain_ids_from_batch(
         batch: iroha_data_model::query::QueryOutputBatchBoxTuple,
     ) -> Vec<DomainId> {
-        let mut tuple_iter = batch.into_iter();
-        match tuple_iter.next().expect("slice") {
-            iroha_data_model::query::QueryOutputBatchBox::Domain(v) => {
-                v.into_iter().map(|domain| domain.id().clone()).collect()
+        domains_from_batch(batch)
+            .into_iter()
+            .map(|domain| domain.id().clone())
+            .collect()
+    }
+
+    fn expect_iterable(
+        response: Result<QueryResponse, SnapshotQueryError>,
+        expectation: &str,
+    ) -> iroha_data_model::query::QueryOutput {
+        let response = response.expect(expectation);
+        let QueryResponse::Iterable(output) = response else {
+            panic!("expected iterable")
+        };
+        output
+    }
+
+    fn two_item_query_params() -> QueryParams {
+        QueryParams {
+            pagination: Pagination::default(),
+            sorting: Sorting::default(),
+            fetch_size: FetchSize::new(nonzero_ext::nonzero!(2_u64).into()),
+        }
+    }
+
+    fn assert_not_permitted_contains(error: SnapshotQueryError, expected: &str) {
+        match error {
+            SnapshotQueryError::Validation(ValidationFail::NotPermitted(message)) => {
+                assert!(message.contains(expected));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    fn assert_expired(error: SnapshotQueryError) {
+        match error {
+            SnapshotQueryError::Execution(
+                iroha_data_model::query::error::QueryExecutionFail::Expired,
+            ) => {}
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    struct ThreeDomainSnapshotFixture {
+        state: Arc<State>,
+        store: LiveQueryStoreHandle,
+        d1: Domain,
+        d2: Domain,
+        d3: Domain,
+    }
+
+    impl ThreeDomainSnapshotFixture {
+        fn new(stored_min_gas_units: Option<u64>) -> Self {
+            let d1 = Domain::new(DomainId::try_new("d1", "universal").unwrap()).build(&ALICE_ID);
+            let d2 = Domain::new(DomainId::try_new("d2", "universal").unwrap()).build(&ALICE_ID);
+            let d3 = Domain::new(DomainId::try_new("d3", "universal").unwrap()).build(&ALICE_ID);
+            let account = alice_account();
+            let world = World::with([d1.clone(), d2.clone(), d3.clone()], [account], []);
+            let kura = Kura::blank_kura_for_testing();
+            let store = LiveQueryStore::start_test();
+            let mut state =
+                State::new_with_chain(world, kura, store.clone(), ChainId::from("chain"));
+            if let Some(minimum) = stored_min_gas_units {
+                state.pipeline.query_stored_min_gas_units = minimum;
+            }
+            Self {
+                state: Arc::new(state),
+                store,
+                d1,
+                d2,
+                d3,
+            }
+        }
+
+        fn start(
+            &self,
+            params: QueryParams,
+            limits: QueryLimits,
+        ) -> iroha_data_model::query::QueryOutput {
+            expect_iterable(
+                run_on_snapshot_with_mode_arc(
+                    &self.state,
+                    &self.store,
+                    &ALICE_ID,
+                    find_domains_start(params),
+                    CursorMode::Stored,
+                    limits,
+                ),
+                "query ok",
+            )
+        }
+
+        fn continue_with(
+            &self,
+            cursor: ForwardCursor,
+            limits: QueryLimits,
+            expectation: &str,
+        ) -> iroha_data_model::query::QueryOutput {
+            expect_iterable(
+                run_on_snapshot_with_mode_arc(
+                    &self.state,
+                    &self.store,
+                    &ALICE_ID,
+                    QueryRequest::Continue(cursor),
+                    CursorMode::Stored,
+                    limits,
+                ),
+                expectation,
+            )
+        }
+    }
+
+    fn one_domain_arc_fixture(
+        stored_min_gas_units: Option<u64>,
+    ) -> (Arc<State>, LiveQueryStoreHandle) {
+        let domain = Domain::new(DomainId::try_new("lane", "universal").unwrap()).build(&ALICE_ID);
+        let account = alice_account();
+        let world = World::with([domain], [account], []);
+        let kura = Kura::blank_kura_for_testing();
+        let store = LiveQueryStore::start_test();
+        let mut state = State::new_with_chain(world, kura, store.clone(), ChainId::from("chain"));
+        if let Some(minimum) = stored_min_gas_units {
+            state.pipeline.query_stored_min_gas_units = minimum;
+        }
+        (Arc::new(state), store)
+    }
+
+    fn missing_cursor(gas_budget: Option<u64>) -> ForwardCursor {
+        ForwardCursor {
+            query: "missing".to_owned(),
+            cursor: nonzero_ext::nonzero!(1_u64),
+            gas_budget,
+        }
+    }
+
+    struct SortedAssetDefinitionsFixture {
+        state: State,
+        store: LiveQueryStoreHandle,
+        ad1: AssetDefinition,
+        ad2: AssetDefinition,
+    }
+
+    impl SortedAssetDefinitionsFixture {
+        fn new() -> Self {
+            use iroha_primitives::json::Json;
+
+            let domain = Domain::new(DomainId::try_new("w", "universal").unwrap()).build(&ALICE_ID);
+            let account = alice_account();
+            let mut ad1 = AssetDefinition::numeric(AssetDefinitionId::new(
+                DomainId::try_new("w", "universal").unwrap(),
+                "rose".parse().unwrap(),
+            ))
+            .build(&ALICE_ID);
+            let mut ad2 = AssetDefinition::numeric(AssetDefinitionId::new(
+                DomainId::try_new("w", "universal").unwrap(),
+                "tulip".parse().unwrap(),
+            ))
+            .build(&ALICE_ID);
+            let ad3 = AssetDefinition::numeric(AssetDefinitionId::new(
+                DomainId::try_new("w", "universal").unwrap(),
+                "peony".parse().unwrap(),
+            ))
+            .build(&ALICE_ID);
+            ad1.metadata_mut()
+                .insert("rank".parse().unwrap(), Json::from(norito::json!(2)));
+            ad2.metadata_mut()
+                .insert("rank".parse().unwrap(), Json::from(norito::json!(1)));
+
+            let world = World::with([domain], [account], [ad1.clone(), ad2.clone(), ad3]);
+            let kura = Kura::blank_kura_for_testing();
+            let store = LiveQueryStore::start_test();
+            let state = State::new_with_chain(world, kura, store.clone(), ChainId::from("chain"));
+            Self {
+                state,
+                store,
+                ad1,
+                ad2,
+            }
+        }
+
+        fn request() -> QueryRequest {
+            let params = QueryParams {
+                pagination: Pagination::default(),
+                sorting: Sorting::by_metadata_key("rank".parse().unwrap()),
+                fetch_size: FetchSize::new(nonzero_ext::nonzero!(1_u64).into()),
+            };
+            let payload = norito::codec::Encode::encode(
+                &iroha_data_model::query::asset::prelude::FindAssetsDefinitions,
+            );
+            let erased = iroha_data_model::query::ErasedIterQuery::<AssetDefinition>::new(
+                iroha_data_model::query::dsl::CompoundPredicate::PASS,
+                iroha_data_model::query::dsl::SelectorTuple::default(),
+                payload,
+            );
+            let query: iroha_data_model::query::QueryBox<_> = Box::new(erased);
+            QueryRequest::Start(iroha_data_model::query::QueryWithParams::new(
+                &query, params,
+            ))
+        }
+    }
+
+    fn asset_definitions_from_batch(
+        batch: iroha_data_model::query::QueryOutputBatchBoxTuple,
+    ) -> Vec<AssetDefinition> {
+        match batch.into_iter().next().expect("slice") {
+            iroha_data_model::query::QueryOutputBatchBox::AssetDefinition(definitions) => {
+                definitions
             }
             other => panic!("unexpected batch variant: {other:?}"),
         }
@@ -362,185 +577,76 @@ mod tests {
             sorting: Sorting::default(),
             fetch_size: FetchSize::default(),
         };
-        let payload =
-            norito::codec::Encode::encode(&iroha_data_model::query::domain::prelude::FindDomains);
-        let erased = iroha_data_model::query::ErasedIterQuery::<Domain>::new(
-            iroha_data_model::query::dsl::CompoundPredicate::PASS,
-            iroha_data_model::query::dsl::SelectorTuple::default(),
-            payload,
-        );
-        let qbox: iroha_data_model::query::QueryBox<_> = Box::new(erased);
-        let qreq = iroha_data_model::query::QueryRequest::Start(
-            iroha_data_model::query::QueryWithParams::new(&qbox, params),
-        );
+        let qreq = find_domains_start(params);
 
-        let resp = run_on_snapshot(&state, &store, &ALICE_ID, qreq, QueryLimits::default())
-            .expect("query ok");
-        let iroha_data_model::query::QueryResponse::Iterable(batch) = resp else {
-            panic!("expected iterable")
-        };
+        let batch = expect_iterable(
+            run_on_snapshot(&state, &store, &ALICE_ID, qreq, QueryLimits::default()),
+            "query ok",
+        );
         let (_out, _rem, cursor) = batch.into_parts();
         assert!(cursor.is_none());
     }
 
     #[tokio::test]
     async fn snapshot_sorted_asset_definitions_returns_first_batch_without_cursor() {
-        use iroha_primitives::json::Json;
-
-        let domain = Domain::new(DomainId::try_new("w", "universal").unwrap()).build(&ALICE_ID);
-        let account = alice_account();
-        let mut ad1 = AssetDefinition::numeric(AssetDefinitionId::new(
-            DomainId::try_new("w", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        ))
-        .build(&ALICE_ID);
-        let mut ad2 = AssetDefinition::numeric(AssetDefinitionId::new(
-            DomainId::try_new("w", "universal").unwrap(),
-            "tulip".parse().unwrap(),
-        ))
-        .build(&ALICE_ID);
-        let ad3 = AssetDefinition::numeric(AssetDefinitionId::new(
-            DomainId::try_new("w", "universal").unwrap(),
-            "peony".parse().unwrap(),
-        ))
-        .build(&ALICE_ID);
-        ad1.metadata_mut()
-            .insert("rank".parse().unwrap(), Json::from(norito::json!(2)));
-        ad2.metadata_mut()
-            .insert("rank".parse().unwrap(), Json::from(norito::json!(1)));
-
-        let world = World::with([domain], [account], [ad1.clone(), ad2.clone(), ad3.clone()]);
-        let kura = Kura::blank_kura_for_testing();
-        let store = LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, store.clone(), ChainId::from("chain"));
-
-        let params = QueryParams {
-            pagination: Pagination::default(),
-            sorting: Sorting::by_metadata_key("rank".parse().unwrap()),
-            fetch_size: FetchSize::new(nonzero_ext::nonzero!(1_u64).into()),
-        };
-        let payload = norito::codec::Encode::encode(
-            &iroha_data_model::query::asset::prelude::FindAssetsDefinitions,
+        let fixture = SortedAssetDefinitionsFixture::new();
+        let batch = expect_iterable(
+            run_on_snapshot(
+                &fixture.state,
+                &fixture.store,
+                &ALICE_ID,
+                SortedAssetDefinitionsFixture::request(),
+                QueryLimits::default(),
+            ),
+            "query ok",
         );
-        let erased = iroha_data_model::query::ErasedIterQuery::<AssetDefinition>::new(
-            iroha_data_model::query::dsl::CompoundPredicate::PASS,
-            iroha_data_model::query::dsl::SelectorTuple::default(),
-            payload,
-        );
-        let qbox: iroha_data_model::query::QueryBox<_> = Box::new(erased);
-        let qreq = iroha_data_model::query::QueryRequest::Start(
-            iroha_data_model::query::QueryWithParams::new(&qbox, params),
-        );
-
-        let resp = run_on_snapshot(&state, &store, &ALICE_ID, qreq, QueryLimits::default())
-            .expect("query ok");
-        let iroha_data_model::query::QueryResponse::Iterable(batch) = resp else {
-            panic!("expected iterable")
-        };
         let (output, remaining, cursor) = batch.into_parts();
-        let defs = match output.into_iter().next().expect("slice") {
-            iroha_data_model::query::QueryOutputBatchBox::AssetDefinition(defs) => defs,
-            other => panic!("unexpected batch variant: {other:?}"),
-        };
+        let defs = asset_definitions_from_batch(output);
 
         assert_eq!(defs.len(), 1);
-        assert_eq!(defs[0].id(), ad2.id());
+        assert_eq!(defs[0].id(), fixture.ad2.id());
         assert_eq!(remaining, 2);
         assert!(cursor.is_none());
     }
 
     #[tokio::test]
     async fn snapshot_sorted_asset_definitions_stored_cursor_continues_in_order() {
-        use iroha_primitives::json::Json;
-
-        let domain = Domain::new(DomainId::try_new("w", "universal").unwrap()).build(&ALICE_ID);
-        let account = alice_account();
-        let mut ad1 = AssetDefinition::numeric(AssetDefinitionId::new(
-            DomainId::try_new("w", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        ))
-        .build(&ALICE_ID);
-        let mut ad2 = AssetDefinition::numeric(AssetDefinitionId::new(
-            DomainId::try_new("w", "universal").unwrap(),
-            "tulip".parse().unwrap(),
-        ))
-        .build(&ALICE_ID);
-        let ad3 = AssetDefinition::numeric(AssetDefinitionId::new(
-            DomainId::try_new("w", "universal").unwrap(),
-            "peony".parse().unwrap(),
-        ))
-        .build(&ALICE_ID);
-        ad1.metadata_mut()
-            .insert("rank".parse().unwrap(), Json::from(norito::json!(2)));
-        ad2.metadata_mut()
-            .insert("rank".parse().unwrap(), Json::from(norito::json!(1)));
-
-        let world = World::with([domain], [account], [ad1.clone(), ad2.clone(), ad3.clone()]);
-        let kura = Kura::blank_kura_for_testing();
-        let store = LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, store.clone(), ChainId::from("chain"));
-
-        let params = QueryParams {
-            pagination: Pagination::default(),
-            sorting: Sorting::by_metadata_key("rank".parse().unwrap()),
-            fetch_size: FetchSize::new(nonzero_ext::nonzero!(1_u64).into()),
-        };
-        let payload = norito::codec::Encode::encode(
-            &iroha_data_model::query::asset::prelude::FindAssetsDefinitions,
+        let fixture = SortedAssetDefinitionsFixture::new();
+        let first = expect_iterable(
+            run_on_snapshot_with_mode(
+                &fixture.state,
+                &fixture.store,
+                &ALICE_ID,
+                SortedAssetDefinitionsFixture::request(),
+                CursorMode::Stored,
+                QueryLimits::default(),
+            ),
+            "query ok",
         );
-        let erased = iroha_data_model::query::ErasedIterQuery::<AssetDefinition>::new(
-            iroha_data_model::query::dsl::CompoundPredicate::PASS,
-            iroha_data_model::query::dsl::SelectorTuple::default(),
-            payload,
-        );
-        let qbox: iroha_data_model::query::QueryBox<_> = Box::new(erased);
-        let qreq = iroha_data_model::query::QueryRequest::Start(
-            iroha_data_model::query::QueryWithParams::new(&qbox, params),
-        );
-
-        let resp = run_on_snapshot_with_mode(
-            &state,
-            &store,
-            &ALICE_ID,
-            qreq,
-            CursorMode::Stored,
-            QueryLimits::default(),
-        )
-        .expect("query ok");
-        let iroha_data_model::query::QueryResponse::Iterable(first) = resp else {
-            panic!("expected iterable")
-        };
         let (output, remaining, cursor) = first.into_parts();
-        let defs = match output.into_iter().next().expect("slice") {
-            iroha_data_model::query::QueryOutputBatchBox::AssetDefinition(defs) => defs,
-            other => panic!("unexpected batch variant: {other:?}"),
-        };
+        let defs = asset_definitions_from_batch(output);
 
         assert_eq!(defs.len(), 1);
-        assert_eq!(defs[0].id(), ad2.id());
+        assert_eq!(defs[0].id(), fixture.ad2.id());
         assert_eq!(remaining, 2);
 
         let cursor = cursor.expect("stored lane must return cursor");
-        let next = run_on_snapshot_with_mode(
-            &state,
-            &store,
-            &ALICE_ID,
-            iroha_data_model::query::QueryRequest::Continue(cursor),
-            CursorMode::Stored,
-            QueryLimits::default(),
-        )
-        .expect("continuation ok");
-        let iroha_data_model::query::QueryResponse::Iterable(next) = next else {
-            panic!("expected iterable")
-        };
+        let next = expect_iterable(
+            run_on_snapshot_with_mode(
+                &fixture.state,
+                &fixture.store,
+                &ALICE_ID,
+                QueryRequest::Continue(cursor),
+                CursorMode::Stored,
+                QueryLimits::default(),
+            ),
+            "continuation ok",
+        );
         let (output, remaining, cursor) = next.into_parts();
-        let defs = match output.into_iter().next().expect("slice") {
-            iroha_data_model::query::QueryOutputBatchBox::AssetDefinition(defs) => defs,
-            other => panic!("unexpected batch variant: {other:?}"),
-        };
+        let defs = asset_definitions_from_batch(output);
 
         assert_eq!(defs.len(), 1);
-        assert_eq!(defs[0].id(), ad1.id());
+        assert_eq!(defs[0].id(), fixture.ad1.id());
         assert_eq!(remaining, 1);
         assert!(cursor.is_some());
     }
@@ -562,17 +668,7 @@ mod tests {
             sorting: Sorting::default(),
             fetch_size: FetchSize::new(nonzero_ext::nonzero!(1_u64).into()),
         };
-        let payload =
-            norito::codec::Encode::encode(&iroha_data_model::query::domain::prelude::FindDomains);
-        let erased = iroha_data_model::query::ErasedIterQuery::<Domain>::new(
-            iroha_data_model::query::dsl::CompoundPredicate::PASS,
-            iroha_data_model::query::dsl::SelectorTuple::default(),
-            payload,
-        );
-        let qbox: iroha_data_model::query::QueryBox<_> = Box::new(erased);
-        let req = iroha_data_model::query::QueryRequest::Start(
-            iroha_data_model::query::QueryWithParams::new(&qbox, params),
-        );
+        let req = find_domains_start(params);
 
         let snapshot_ids: std::collections::BTreeSet<_> = state
             .view()
@@ -583,24 +679,20 @@ mod tests {
             .collect();
         assert_eq!(snapshot_ids.len(), 2);
 
-        let iroha_data_model::query::QueryResponse::Iterable(first) = run_on_snapshot_with_mode(
-            &state,
-            &store,
-            &ALICE_ID,
-            req,
-            CursorMode::Stored,
-            QueryLimits::default(),
-        )
-        .expect("query ok") else {
-            panic!("expected iterable")
-        };
+        let first = expect_iterable(
+            run_on_snapshot_with_mode(
+                &state,
+                &store,
+                &ALICE_ID,
+                req,
+                CursorMode::Stored,
+                QueryLimits::default(),
+            ),
+            "query ok",
+        );
         let (batch, _rem, mut cursor) = first.into_parts();
         let mut seen: std::collections::BTreeSet<DomainId> = std::collections::BTreeSet::new();
-        let v = match batch.into_iter().next().expect("slice") {
-            iroha_data_model::query::QueryOutputBatchBox::Domain(v) => v,
-            other => panic!("unexpected batch variant: {other:?}"),
-        };
-        for dom in v {
+        for dom in domains_from_batch(batch) {
             seen.insert(dom.id().clone());
         }
         assert!(cursor.is_some(), "should have continuation");
@@ -639,128 +731,33 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_stored_arc_continuation_returns_next_snapshot_page() {
-        use crate::smartcontracts::isi::query::QueryCountMode;
-
-        let d1 = Domain::new(DomainId::try_new("d1", "universal").unwrap()).build(&ALICE_ID);
-        let d2 = Domain::new(DomainId::try_new("d2", "universal").unwrap()).build(&ALICE_ID);
-        let d3 = Domain::new(DomainId::try_new("d3", "universal").unwrap()).build(&ALICE_ID);
-        let account = alice_account();
-        let world = World::with([d1.clone(), d2.clone(), d3.clone()], [account], []);
-
-        let kura = Kura::blank_kura_for_testing();
-        let store = LiveQueryStore::start_test();
-        let state = Arc::new(State::new_with_chain(
-            world,
-            kura,
-            store.clone(),
-            ChainId::from("chain"),
-        ));
-
-        let params = QueryParams {
-            pagination: Pagination::default(),
-            sorting: Sorting::default(),
-            fetch_size: FetchSize::new(nonzero_ext::nonzero!(2_u64).into()),
-        };
-        let payload =
-            norito::codec::Encode::encode(&iroha_data_model::query::domain::prelude::FindDomains);
-        let erased = iroha_data_model::query::ErasedIterQuery::<Domain>::new(
-            iroha_data_model::query::dsl::CompoundPredicate::PASS,
-            iroha_data_model::query::dsl::SelectorTuple::default(),
-            payload,
-        );
-        let qbox: iroha_data_model::query::QueryBox<_> = Box::new(erased);
-        let req = iroha_data_model::query::QueryRequest::Start(
-            iroha_data_model::query::QueryWithParams::new(&qbox, params),
-        );
+        let fixture = ThreeDomainSnapshotFixture::new(None);
         let limits = QueryLimits::default().with_count_mode(QueryCountMode::Bounded);
-
-        let iroha_data_model::query::QueryResponse::Iterable(first) =
-            run_on_snapshot_with_mode_arc(
-                &state,
-                &store,
-                &ALICE_ID,
-                req,
-                CursorMode::Stored,
-                limits,
-            )
-            .expect("query ok")
-        else {
-            panic!("expected iterable")
-        };
+        let first = fixture.start(two_item_query_params(), limits);
         assert_eq!(first.remaining_items, None);
         assert!(first.has_more);
         let (batch, remaining_hint, cursor) = first.into_parts();
         assert_eq!(remaining_hint, 0);
-        let first_domains = match batch.into_iter().next().expect("slice") {
-            iroha_data_model::query::QueryOutputBatchBox::Domain(v) => v,
-            other => panic!("unexpected batch variant: {other:?}"),
-        };
-        assert_eq!(first_domains, vec![d1, d2]);
+        assert_eq!(
+            domains_from_batch(batch),
+            vec![fixture.d1.clone(), fixture.d2.clone()]
+        );
 
         let cursor = cursor.expect("bounded stored cursor");
-        let iroha_data_model::query::QueryResponse::Iterable(next) = run_on_snapshot_with_mode_arc(
-            &state,
-            &store,
-            &ALICE_ID,
-            iroha_data_model::query::QueryRequest::Continue(cursor),
-            CursorMode::Stored,
-            limits,
-        )
-        .expect("continuation ok") else {
-            panic!("expected iterable")
-        };
+        let next = fixture.continue_with(cursor, limits, "continuation ok");
         assert_eq!(next.remaining_items, None);
         assert!(!next.has_more);
         let (batch, remaining_hint, cursor) = next.into_parts();
         assert_eq!(remaining_hint, 0);
         assert!(cursor.is_none());
-        let next_domains = match batch.into_iter().next().expect("slice") {
-            iroha_data_model::query::QueryOutputBatchBox::Domain(v) => v,
-            other => panic!("unexpected batch variant: {other:?}"),
-        };
-        assert_eq!(next_domains, vec![d3]);
+        assert_eq!(domains_from_batch(batch), vec![fixture.d3.clone()]);
     }
 
     #[tokio::test]
     async fn bounded_stored_arc_wrong_cursor_does_not_consume_original_cursor() {
-        use std::num::NonZeroU64;
-
-        use crate::smartcontracts::isi::query::QueryCountMode;
-
-        let d1 = Domain::new(DomainId::try_new("d1", "universal").unwrap()).build(&ALICE_ID);
-        let d2 = Domain::new(DomainId::try_new("d2", "universal").unwrap()).build(&ALICE_ID);
-        let d3 = Domain::new(DomainId::try_new("d3", "universal").unwrap()).build(&ALICE_ID);
-        let account = alice_account();
-        let world = World::with([d1.clone(), d2.clone(), d3.clone()], [account], []);
-
-        let kura = Kura::blank_kura_for_testing();
-        let store = LiveQueryStore::start_test();
-        let state = Arc::new(State::new_with_chain(
-            world,
-            kura,
-            store.clone(),
-            ChainId::from("chain"),
-        ));
-
-        let params = QueryParams {
-            pagination: Pagination::default(),
-            sorting: Sorting::default(),
-            fetch_size: FetchSize::new(nonzero_ext::nonzero!(2_u64).into()),
-        };
+        let fixture = ThreeDomainSnapshotFixture::new(None);
         let limits = QueryLimits::default().with_count_mode(QueryCountMode::Bounded);
-        let iroha_data_model::query::QueryResponse::Iterable(first) =
-            run_on_snapshot_with_mode_arc(
-                &state,
-                &store,
-                &ALICE_ID,
-                find_domains_start(params),
-                CursorMode::Stored,
-                limits,
-            )
-            .expect("query ok")
-        else {
-            panic!("expected iterable")
-        };
+        let first = fixture.start(two_item_query_params(), limits);
         let (_batch, _remaining_hint, cursor) = first.into_parts();
         let cursor = cursor.expect("bounded stored cursor");
 
@@ -768,10 +765,10 @@ mod tests {
         bad_cursor.cursor =
             NonZeroU64::new(cursor.cursor.get().saturating_add(1)).expect("non-zero");
         let err = run_on_snapshot_with_mode_arc(
-            &state,
-            &store,
+            &fixture.state,
+            &fixture.store,
             &ALICE_ID,
-            iroha_data_model::query::QueryRequest::Continue(bad_cursor),
+            QueryRequest::Continue(bad_cursor),
             CursorMode::Stored,
             limits,
         )
@@ -783,285 +780,118 @@ mod tests {
             other => panic!("unexpected error: {other:?}"),
         }
 
-        let iroha_data_model::query::QueryResponse::Iterable(next) = run_on_snapshot_with_mode_arc(
-            &state,
-            &store,
-            &ALICE_ID,
-            iroha_data_model::query::QueryRequest::Continue(cursor),
-            CursorMode::Stored,
-            limits,
-        )
-        .expect("original cursor still valid") else {
-            panic!("expected iterable")
-        };
+        let next = fixture.continue_with(cursor, limits, "original cursor still valid");
         let (batch, remaining_hint, cursor) = next.into_parts();
         assert_eq!(remaining_hint, 0);
         assert!(cursor.is_none());
-        assert_eq!(domain_ids_from_batch(batch), vec![d3.id]);
+        assert_eq!(domain_ids_from_batch(batch), vec![fixture.d3.id.clone()]);
     }
 
     #[tokio::test]
     async fn bounded_stored_arc_forged_or_foreign_cursor_does_not_consume_original() {
-        use crate::smartcontracts::isi::query::QueryCountMode;
-
-        let d1 = Domain::new(DomainId::try_new("d1", "universal").unwrap()).build(&ALICE_ID);
-        let d2 = Domain::new(DomainId::try_new("d2", "universal").unwrap()).build(&ALICE_ID);
-        let d3 = Domain::new(DomainId::try_new("d3", "universal").unwrap()).build(&ALICE_ID);
-        let account = alice_account();
-        let world = World::with([d1, d2, d3.clone()], [account], []);
-
-        let kura = Kura::blank_kura_for_testing();
-        let store = LiveQueryStore::start_test();
-        let state = Arc::new(State::new_with_chain(
-            world,
-            kura,
-            store.clone(),
-            ChainId::from("chain"),
-        ));
-
-        let params = QueryParams {
-            pagination: Pagination::default(),
-            sorting: Sorting::default(),
-            fetch_size: FetchSize::new(nonzero_ext::nonzero!(2_u64).into()),
-        };
+        let fixture = ThreeDomainSnapshotFixture::new(None);
         let limits = QueryLimits::default().with_count_mode(QueryCountMode::Bounded);
-        let iroha_data_model::query::QueryResponse::Iterable(first) =
-            run_on_snapshot_with_mode_arc(
-                &state,
-                &store,
-                &ALICE_ID,
-                find_domains_start(params),
-                CursorMode::Stored,
-                limits,
-            )
-            .expect("query ok")
-        else {
-            panic!("expected iterable")
-        };
+        let first = fixture.start(two_item_query_params(), limits);
         let (_batch, _remaining_hint, cursor) = first.into_parts();
         let cursor = cursor.expect("bounded stored cursor");
 
         let mut forged = cursor.clone();
         forged.query = format!("{}-forged", forged.query);
         let err = run_on_snapshot_with_mode_arc(
-            &state,
-            &store,
+            &fixture.state,
+            &fixture.store,
             &ALICE_ID,
-            iroha_data_model::query::QueryRequest::Continue(forged),
+            QueryRequest::Continue(forged),
             CursorMode::Stored,
             limits,
         )
         .expect_err("unknown query id should expire");
-        match err {
-            SnapshotQueryError::Execution(
-                iroha_data_model::query::error::QueryExecutionFail::Expired,
-            ) => {}
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_expired(err);
 
         let err = run_on_snapshot_with_mode_arc(
-            &state,
-            &store,
+            &fixture.state,
+            &fixture.store,
             &BOB_ID,
-            iroha_data_model::query::QueryRequest::Continue(cursor.clone()),
+            QueryRequest::Continue(cursor.clone()),
             CursorMode::Stored,
             limits,
         )
         .expect_err("another authority must not continue Alice's cursor");
-        match err {
-            SnapshotQueryError::Execution(
-                iroha_data_model::query::error::QueryExecutionFail::Expired,
-            ) => {}
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_expired(err);
 
-        let iroha_data_model::query::QueryResponse::Iterable(next) = run_on_snapshot_with_mode_arc(
-            &state,
-            &store,
-            &ALICE_ID,
-            iroha_data_model::query::QueryRequest::Continue(cursor),
-            CursorMode::Stored,
-            limits,
-        )
-        .expect("original cursor still valid") else {
-            panic!("expected iterable")
-        };
+        let next = fixture.continue_with(cursor, limits, "original cursor still valid");
         let (batch, _remaining_hint, cursor) = next.into_parts();
         assert!(cursor.is_none());
-        assert_eq!(domain_ids_from_batch(batch), vec![d3.id]);
+        assert_eq!(domain_ids_from_batch(batch), vec![fixture.d3.id.clone()]);
     }
 
     #[tokio::test]
     async fn arc_ephemeral_continue_with_real_cursor_does_not_consume_it() {
-        use crate::smartcontracts::isi::query::QueryCountMode;
-
-        let d1 = Domain::new(DomainId::try_new("d1", "universal").unwrap()).build(&ALICE_ID);
-        let d2 = Domain::new(DomainId::try_new("d2", "universal").unwrap()).build(&ALICE_ID);
-        let d3 = Domain::new(DomainId::try_new("d3", "universal").unwrap()).build(&ALICE_ID);
-        let account = alice_account();
-        let world = World::with([d1, d2, d3.clone()], [account], []);
-
-        let kura = Kura::blank_kura_for_testing();
-        let store = LiveQueryStore::start_test();
-        let state = Arc::new(State::new_with_chain(
-            world,
-            kura,
-            store.clone(),
-            ChainId::from("chain"),
-        ));
-
-        let params = QueryParams {
-            pagination: Pagination::default(),
-            sorting: Sorting::default(),
-            fetch_size: FetchSize::new(nonzero_ext::nonzero!(2_u64).into()),
-        };
+        let fixture = ThreeDomainSnapshotFixture::new(None);
         let limits = QueryLimits::default().with_count_mode(QueryCountMode::Bounded);
-        let iroha_data_model::query::QueryResponse::Iterable(first) =
-            run_on_snapshot_with_mode_arc(
-                &state,
-                &store,
-                &ALICE_ID,
-                find_domains_start(params),
-                CursorMode::Stored,
-                limits,
-            )
-            .expect("query ok")
-        else {
-            panic!("expected iterable")
-        };
+        let first = fixture.start(two_item_query_params(), limits);
         let (_batch, _remaining_hint, cursor) = first.into_parts();
         let cursor = cursor.expect("bounded stored cursor");
 
         let err = run_on_snapshot_with_mode_arc(
-            &state,
-            &store,
+            &fixture.state,
+            &fixture.store,
             &ALICE_ID,
-            iroha_data_model::query::QueryRequest::Continue(cursor.clone()),
+            QueryRequest::Continue(cursor.clone()),
             CursorMode::Ephemeral,
             limits,
         )
         .expect_err("ephemeral continuation must fail validation");
-        match err {
-            SnapshotQueryError::Validation(ValidationFail::NotPermitted(msg)) => {
-                assert!(msg.contains("stored cursor mode"));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_not_permitted_contains(err, "stored cursor mode");
 
-        let iroha_data_model::query::QueryResponse::Iterable(next) = run_on_snapshot_with_mode_arc(
-            &state,
-            &store,
-            &ALICE_ID,
-            iroha_data_model::query::QueryRequest::Continue(cursor),
-            CursorMode::Stored,
-            limits,
-        )
-        .expect("validation failure must not consume cursor") else {
-            panic!("expected iterable")
-        };
+        let next =
+            fixture.continue_with(cursor, limits, "validation failure must not consume cursor");
         let (batch, _remaining_hint, cursor) = next.into_parts();
         assert!(cursor.is_none());
-        assert_eq!(domain_ids_from_batch(batch), vec![d3.id]);
+        assert_eq!(domain_ids_from_batch(batch), vec![fixture.d3.id.clone()]);
     }
 
     #[tokio::test]
     async fn arc_underfunded_continue_with_real_cursor_does_not_consume_it() {
-        use crate::smartcontracts::isi::query::QueryCountMode;
-
-        let d1 = Domain::new(DomainId::try_new("d1", "universal").unwrap()).build(&ALICE_ID);
-        let d2 = Domain::new(DomainId::try_new("d2", "universal").unwrap()).build(&ALICE_ID);
-        let d3 = Domain::new(DomainId::try_new("d3", "universal").unwrap()).build(&ALICE_ID);
-        let account = alice_account();
-        let world = World::with([d1, d2, d3.clone()], [account], []);
-
-        let kura = Kura::blank_kura_for_testing();
-        let store = LiveQueryStore::start_test();
-        let mut state = State::new_with_chain(world, kura, store.clone(), ChainId::from("chain"));
-        state.pipeline.query_stored_min_gas_units = 10;
-        let state = Arc::new(state);
-
-        let params = QueryParams {
-            pagination: Pagination::default(),
-            sorting: Sorting::default(),
-            fetch_size: FetchSize::new(nonzero_ext::nonzero!(2_u64).into()),
-        };
+        let fixture = ThreeDomainSnapshotFixture::new(Some(10));
         let limits = QueryLimits::default().with_count_mode(QueryCountMode::Bounded);
-        let iroha_data_model::query::QueryResponse::Iterable(first) =
-            run_on_snapshot_with_mode_arc(
-                &state,
-                &store,
-                &ALICE_ID,
-                find_domains_start(params),
-                CursorMode::Stored,
-                limits,
-            )
-            .expect("query ok")
-        else {
-            panic!("expected iterable")
-        };
+        let first = fixture.start(two_item_query_params(), limits);
         let (_batch, _remaining_hint, cursor) = first.into_parts();
         let mut cursor = cursor.expect("bounded stored cursor");
 
         let mut underfunded = cursor.clone();
         underfunded.gas_budget = Some(1);
         let err = run_on_snapshot_with_mode_arc(
-            &state,
-            &store,
+            &fixture.state,
+            &fixture.store,
             &ALICE_ID,
-            iroha_data_model::query::QueryRequest::Continue(underfunded),
+            QueryRequest::Continue(underfunded),
             CursorMode::Stored,
             limits,
         )
         .expect_err("underfunded continuation must fail validation");
-        match err {
-            SnapshotQueryError::Validation(ValidationFail::NotPermitted(msg)) => {
-                assert!(msg.contains("gas"));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_not_permitted_contains(err, "gas");
 
         cursor.gas_budget = Some(10);
-        let iroha_data_model::query::QueryResponse::Iterable(next) = run_on_snapshot_with_mode_arc(
-            &state,
-            &store,
-            &ALICE_ID,
-            iroha_data_model::query::QueryRequest::Continue(cursor),
-            CursorMode::Stored,
+        let next = fixture.continue_with(
+            cursor,
             limits,
-        )
-        .expect("underfunded validation failure must not consume cursor") else {
-            panic!("expected iterable")
-        };
+            "underfunded validation failure must not consume cursor",
+        );
         let (batch, _remaining_hint, cursor) = next.into_parts();
         assert!(cursor.is_none());
-        assert_eq!(domain_ids_from_batch(batch), vec![d3.id]);
+        assert_eq!(domain_ids_from_batch(batch), vec![fixture.d3.id.clone()]);
     }
 
     #[tokio::test]
     async fn arc_stored_start_carries_validated_client_budget_above_minimum() {
-        use crate::smartcontracts::isi::query::QueryCountMode;
-
-        let d1 = Domain::new(DomainId::try_new("d1", "universal").unwrap()).build(&ALICE_ID);
-        let d2 = Domain::new(DomainId::try_new("d2", "universal").unwrap()).build(&ALICE_ID);
-        let d3 = Domain::new(DomainId::try_new("d3", "universal").unwrap()).build(&ALICE_ID);
-        let account = alice_account();
-        let world = World::with([d1, d2, d3], [account], []);
-
-        let kura = Kura::blank_kura_for_testing();
-        let store = LiveQueryStore::start_test();
-        let mut state = State::new_with_chain(world, kura, store.clone(), ChainId::from("chain"));
-        state.pipeline.query_stored_min_gas_units = 10;
-        let state = Arc::new(state);
-        let params = QueryParams {
-            pagination: Pagination::default(),
-            sorting: Sorting::default(),
-            fetch_size: FetchSize::new(nonzero_ext::nonzero!(2_u64).into()),
-        };
+        let fixture = ThreeDomainSnapshotFixture::new(Some(10));
+        let params = two_item_query_params();
         let limits = QueryLimits::default().with_count_mode(QueryCountMode::Bounded);
 
         let err = run_on_snapshot_with_mode_arc_and_start_budget(
-            &state,
-            &store,
+            &fixture.state,
+            &fixture.store,
             &ALICE_ID,
             find_domains_start(params.clone()),
             CursorMode::Stored,
@@ -1077,8 +907,8 @@ mod tests {
 
         let iroha_data_model::query::QueryResponse::Iterable(first) =
             run_on_snapshot_with_mode_arc_and_start_budget(
-                &state,
-                &store,
+                &fixture.state,
+                &fixture.store,
                 &ALICE_ID,
                 find_domains_start(params),
                 CursorMode::Stored,
@@ -1098,8 +928,6 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_stored_arc_limit_boundary_returns_no_cursor_despite_extra_rows() {
-        use crate::smartcontracts::isi::query::QueryCountMode;
-
         let d1 = Domain::new(DomainId::try_new("d1", "universal").unwrap()).build(&ALICE_ID);
         let d2 = Domain::new(DomainId::try_new("d2", "universal").unwrap()).build(&ALICE_ID);
         let d3 = Domain::new(DomainId::try_new("d3", "universal").unwrap()).build(&ALICE_ID);
@@ -1124,7 +952,7 @@ mod tests {
             sorting: Sorting::default(),
             fetch_size: FetchSize::new(nonzero_ext::nonzero!(2_u64).into()),
         };
-        let iroha_data_model::query::QueryResponse::Iterable(first) =
+        let first = expect_iterable(
             run_on_snapshot_with_mode_arc(
                 &state,
                 &store,
@@ -1132,11 +960,9 @@ mod tests {
                 find_domains_start(params),
                 CursorMode::Stored,
                 QueryLimits::default().with_count_mode(QueryCountMode::Bounded),
-            )
-            .expect("query ok")
-        else {
-            panic!("expected iterable")
-        };
+            ),
+            "query ok",
+        );
         assert_eq!(first.remaining_items, None);
         assert!(!first.has_more);
         let (batch, remaining_hint, cursor) = first.into_parts();
@@ -1147,42 +973,9 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_stored_arc_cursor_excludes_later_state_on_continue() {
-        use crate::smartcontracts::isi::query::QueryCountMode;
-
-        let d1 = Domain::new(DomainId::try_new("d1", "universal").unwrap()).build(&ALICE_ID);
-        let d2 = Domain::new(DomainId::try_new("d2", "universal").unwrap()).build(&ALICE_ID);
-        let d3 = Domain::new(DomainId::try_new("d3", "universal").unwrap()).build(&ALICE_ID);
-        let account = alice_account();
-        let world = World::with([d1, d2, d3.clone()], [account], []);
-
-        let kura = Kura::blank_kura_for_testing();
-        let store = LiveQueryStore::start_test();
-        let state = Arc::new(State::new_with_chain(
-            world,
-            kura,
-            store.clone(),
-            ChainId::from("chain"),
-        ));
-
-        let params = QueryParams {
-            pagination: Pagination::default(),
-            sorting: Sorting::default(),
-            fetch_size: FetchSize::new(nonzero_ext::nonzero!(2_u64).into()),
-        };
+        let fixture = ThreeDomainSnapshotFixture::new(None);
         let limits = QueryLimits::default().with_count_mode(QueryCountMode::Bounded);
-        let iroha_data_model::query::QueryResponse::Iterable(first) =
-            run_on_snapshot_with_mode_arc(
-                &state,
-                &store,
-                &ALICE_ID,
-                find_domains_start(params),
-                CursorMode::Stored,
-                limits,
-            )
-            .expect("query ok")
-        else {
-            panic!("expected iterable")
-        };
+        let first = fixture.start(two_item_query_params(), limits);
         let (_batch, _remaining_hint, cursor) = first.into_parts();
         let cursor = cursor.expect("bounded stored cursor");
 
@@ -1191,7 +984,7 @@ mod tests {
             crate::block::ValidBlock::new_dummy(iroha_test_samples::ALICE_KEYPAIR.private_key())
                 .as_ref()
                 .header();
-        let mut sblock = state.block(header);
+        let mut sblock = fixture.state.block(header);
         let mut stx = sblock.transaction();
         Register::domain(Domain::new(d4_id.clone()))
             .execute(&ALICE_ID, &mut stx)
@@ -1199,167 +992,70 @@ mod tests {
         stx.apply();
         let _ = sblock.commit();
 
-        let iroha_data_model::query::QueryResponse::Iterable(next) = run_on_snapshot_with_mode_arc(
-            &state,
-            &store,
-            &ALICE_ID,
-            iroha_data_model::query::QueryRequest::Continue(cursor),
-            CursorMode::Stored,
-            limits,
-        )
-        .expect("continuation ok") else {
-            panic!("expected iterable")
-        };
+        let next = fixture.continue_with(cursor, limits, "continuation ok");
         let (batch, _remaining_hint, cursor) = next.into_parts();
         assert!(cursor.is_none());
-        assert_eq!(domain_ids_from_batch(batch), vec![d3.id]);
+        assert_eq!(domain_ids_from_batch(batch), vec![fixture.d3.id.clone()]);
     }
 
     #[tokio::test]
     async fn arc_ephemeral_continue_is_rejected_before_store_lookup() {
-        let d = Domain::new(DomainId::try_new("lane", "universal").unwrap()).build(&ALICE_ID);
-        let account = alice_account();
-        let world = World::with([d], [account], []);
-
-        let kura = Kura::blank_kura_for_testing();
-        let store = LiveQueryStore::start_test();
-        let state = Arc::new(State::new_with_chain(
-            world,
-            kura,
-            store.clone(),
-            ChainId::from("chain"),
-        ));
-
-        let cursor = iroha_data_model::query::parameters::ForwardCursor {
-            query: "missing".to_owned(),
-            cursor: nonzero_ext::nonzero!(1_u64),
-            gas_budget: None,
-        };
+        let (state, store) = one_domain_arc_fixture(None);
         let err = run_on_snapshot_with_mode_arc(
             &state,
             &store,
             &ALICE_ID,
-            iroha_data_model::query::QueryRequest::Continue(cursor),
+            QueryRequest::Continue(missing_cursor(None)),
             CursorMode::Ephemeral,
             QueryLimits::default(),
         )
         .expect_err("ephemeral continuation must fail validation");
-        match err {
-            SnapshotQueryError::Validation(ValidationFail::NotPermitted(msg)) => {
-                assert!(msg.contains("stored cursor mode"));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_not_permitted_contains(err, "stored cursor mode");
     }
 
     #[tokio::test]
     async fn arc_stored_cursor_requires_budget_before_store_lookup() {
-        let d = Domain::new(DomainId::try_new("lane", "universal").unwrap()).build(&ALICE_ID);
-        let account = alice_account();
-        let world = World::with([d], [account], []);
-
-        let kura = Kura::blank_kura_for_testing();
-        let store = LiveQueryStore::start_test();
-        let mut state = State::new_with_chain(world, kura, store.clone(), ChainId::from("chain"));
-        state.pipeline.query_stored_min_gas_units = 10;
-        let state = Arc::new(state);
-
-        let cursor = iroha_data_model::query::parameters::ForwardCursor {
-            query: "missing".to_owned(),
-            cursor: nonzero_ext::nonzero!(1_u64),
-            gas_budget: Some(1),
-        };
+        let (state, store) = one_domain_arc_fixture(Some(10));
         let err = run_on_snapshot_with_mode_arc(
             &state,
             &store,
             &ALICE_ID,
-            iroha_data_model::query::QueryRequest::Continue(cursor),
+            QueryRequest::Continue(missing_cursor(Some(1))),
             CursorMode::Stored,
             QueryLimits::default(),
         )
         .expect_err("underfunded stored continuation must fail validation");
-        match err {
-            SnapshotQueryError::Validation(ValidationFail::NotPermitted(msg)) => {
-                assert!(msg.contains("gas"));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_not_permitted_contains(err, "gas");
     }
 
     #[tokio::test]
     async fn arc_stored_missing_cursor_with_sufficient_budget_reaches_store_and_expires() {
-        let d = Domain::new(DomainId::try_new("lane", "universal").unwrap()).build(&ALICE_ID);
-        let account = alice_account();
-        let world = World::with([d], [account], []);
-
-        let kura = Kura::blank_kura_for_testing();
-        let store = LiveQueryStore::start_test();
-        let mut state = State::new_with_chain(world, kura, store.clone(), ChainId::from("chain"));
-        state.pipeline.query_stored_min_gas_units = 10;
-        let state = Arc::new(state);
-
-        let cursor = iroha_data_model::query::parameters::ForwardCursor {
-            query: "missing".to_owned(),
-            cursor: nonzero_ext::nonzero!(1_u64),
-            gas_budget: Some(10),
-        };
+        let (state, store) = one_domain_arc_fixture(Some(10));
         let err = run_on_snapshot_with_mode_arc(
             &state,
             &store,
             &ALICE_ID,
-            iroha_data_model::query::QueryRequest::Continue(cursor),
+            QueryRequest::Continue(missing_cursor(Some(10))),
             CursorMode::Stored,
             QueryLimits::default(),
         )
         .expect_err("missing stored cursor should reach the store and expire");
-        match err {
-            SnapshotQueryError::Execution(
-                iroha_data_model::query::error::QueryExecutionFail::Expired,
-            ) => {}
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_expired(err);
     }
 
     #[tokio::test]
     async fn bounded_stored_arc_cursor_owns_snapshot_after_state_is_dropped() {
-        use crate::smartcontracts::isi::query::QueryCountMode;
-
-        let d1 = Domain::new(DomainId::try_new("d1", "universal").unwrap()).build(&ALICE_ID);
-        let d2 = Domain::new(DomainId::try_new("d2", "universal").unwrap()).build(&ALICE_ID);
-        let d3 = Domain::new(DomainId::try_new("d3", "universal").unwrap()).build(&ALICE_ID);
-        let account = alice_account();
-        let world = World::with([d1, d2, d3], [account], []);
-
-        let kura = Kura::blank_kura_for_testing();
-        let store = LiveQueryStore::start_test();
-        let state = Arc::new(State::new_with_chain(
-            world,
-            kura,
-            store.clone(),
-            ChainId::from("chain"),
-        ));
-
-        let params = QueryParams {
-            pagination: Pagination::default(),
-            sorting: Sorting::default(),
-            fetch_size: FetchSize::new(nonzero_ext::nonzero!(2_u64).into()),
-        };
-        let iroha_data_model::query::QueryResponse::Iterable(first) =
-            run_on_snapshot_with_mode_arc(
-                &state,
-                &store,
-                &ALICE_ID,
-                find_domains_start(params),
-                CursorMode::Stored,
-                QueryLimits::default().with_count_mode(QueryCountMode::Bounded),
-            )
-            .expect("query ok")
-        else {
-            panic!("expected iterable")
-        };
+        let fixture = ThreeDomainSnapshotFixture::new(None);
+        let first = fixture.start(
+            two_item_query_params(),
+            QueryLimits::default().with_count_mode(QueryCountMode::Bounded),
+        );
         let (_batch, _remaining_hint, cursor) = first.into_parts();
         let cursor = cursor.expect("bounded stored cursor");
 
+        let ThreeDomainSnapshotFixture {
+            state, store, d3, ..
+        } = fixture;
         drop(state);
 
         let next = store
@@ -1368,10 +1064,7 @@ mod tests {
         let (batch, remaining, cursor) = next.into_parts();
         assert_eq!(remaining, 0);
         assert!(cursor.is_none());
-        assert_eq!(
-            domain_ids_from_batch(batch),
-            vec![DomainId::try_new("d3", "universal").unwrap()]
-        );
+        assert_eq!(domain_ids_from_batch(batch), vec![d3.id]);
     }
 
     #[tokio::test]
@@ -1424,11 +1117,6 @@ mod tests {
             QueryLimits::default(),
         )
         .expect_err("validation should fail");
-        match err {
-            SnapshotQueryError::Validation(ValidationFail::NotPermitted(msg)) => {
-                assert!(msg.contains("gas"))
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        assert_not_permitted_contains(err, "gas");
     }
 }

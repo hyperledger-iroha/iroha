@@ -17,8 +17,6 @@ pub(crate) const CREDENTIAL_RANDOMNESS_POLYNOMIALS_V1: usize = 16;
 pub(crate) const CREDENTIAL_RANDOMNESS_NORM_SQUARED_BOUND_V1: u64 = 11_881;
 pub(crate) const MAX_CREDENTIAL_RANDOMNESS_VECTOR_ATTEMPTS_V1: u32 = 64;
 pub(crate) const MAX_CREDENTIAL_RANDOMNESS_COEFFICIENT_PROPOSALS_V1: u32 = 256;
-pub(crate) const BOOTLE_CREDENTIAL_RANDOMNESS_PROFILE_DESCRIPTOR_V1: &[u8] = b"lazer-10eafeca4cd53ff4fc54193dce904dbd0026fefd-polyvec-grandom-v1|ring:R64-q12289|shape:16x64|sigma:1.55*2|seed:32|rng:AES-256-CTR-domain-le64-zero64-counter-be128|domains:(outer<<32)|(poly+1)|rounding:8-bytes-lsb-first-per-poly|cdf155:21-pairs-u64le|berexp:fdlibm-exp-small-u64le|sign-cache:issuance-local-persistent-across-polynomials-and-vector-retries|norm2<=11881|vector-attempts:64|coefficient-proposals:256|aes:cpu-only-fixed-control-flow-algebraic-sbox";
-
 const DEGREE_V1: usize = 64;
 const CDF_155_V1: [(u64, u64); 21] = [
     (0x9731_fa96_ce33_beaa, 0x95f2_8503_ccbd_a2bd),
@@ -50,12 +48,14 @@ pub(crate) struct CredentialRandomnessV1 {
 }
 
 impl CredentialRandomnessV1 {
+    #[cfg(test)]
     pub(crate) const fn polynomials(
         &self,
     ) -> &[ApplicationPolynomialV1; CREDENTIAL_RANDOMNESS_POLYNOMIALS_V1] {
         &self.polynomials
     }
 
+    #[cfg(test)]
     pub(crate) const fn norm_squared(&self) -> u64 {
         self.norm_squared
     }
@@ -95,7 +95,7 @@ pub(crate) fn sample_credential_randomness_v1<R: CryptoRng + RngCore>(
     let mut seed = Zeroizing::new([0_u8; 32]);
     rng.try_fill_bytes(seed.as_mut())
         .map_err(|_| CredentialRandomnessErrorV1::RandomnessUnavailable)?;
-    sample_credential_randomness_from_seed_v1(seed.as_ref()).map(|(sample, _)| sample)
+    sample_credential_randomness_from_seed_v1(&seed).map(|(sample, _)| sample)
 }
 
 pub(crate) fn sample_credential_randomness_from_seed_v1(
@@ -131,9 +131,10 @@ fn sample_credential_randomness_from_seed_with_limits_v1(
     let encryption_key = ConstantTimeAes256KeyV1::new(seed);
     let mut sign_cache = GaussianSignCacheV1::new();
     for outer_domain in 0..vector_attempts {
-        let mut centered = Zeroizing::new(Box::new(
-            [[0_i64; DEGREE_V1]; CREDENTIAL_RANDOMNESS_POLYNOMIALS_V1],
-        ));
+        let mut centered = Zeroizing::new(vec![
+            [0_i64; DEGREE_V1];
+            CREDENTIAL_RANDOMNESS_POLYNOMIALS_V1
+        ]);
         let mut norm_squared = 0_u64;
         let mut proposals = [0_u32; CREDENTIAL_RANDOMNESS_POLYNOMIALS_V1];
         for polynomial_index in 0..CREDENTIAL_RANDOMNESS_POLYNOMIALS_V1 {

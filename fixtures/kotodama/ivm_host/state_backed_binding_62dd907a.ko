@@ -1,0 +1,10 @@
+
+seiyaku StateBackedBinding {
+  kotoage fn execute() -> int authorize("CanExecuteContract") {
+    return 7;
+  }
+
+  view fn inspect() -> int authorize("CanInspectContract") {
+    return 8;
+  }
+}

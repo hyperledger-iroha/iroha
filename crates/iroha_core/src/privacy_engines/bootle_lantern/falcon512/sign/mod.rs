@@ -10,7 +10,7 @@ mod flr;
 mod poly;
 mod sampler;
 
-use super::{DEGREE, LOG_DEGREE, Preimage, Trapdoor, comm};
+use super::{DEGREE, LOG_DEGREE, Preimage, Trapdoor, ZeroizingArray, comm};
 use zeroize::Zeroizing;
 
 pub(super) const PREIMAGE_COEFFICIENT_SAMPLES: u32 = 2 * DEGREE as u32;
@@ -140,8 +140,8 @@ pub(super) fn sample_preimage_from_seed(
         poly::iFFT(LOG_DEGREE, target_one);
     }
 
-    let mut first = Zeroizing::new(Box::new([0_i16; DEGREE]));
-    let mut second = Zeroizing::new(Box::new([0_i16; DEGREE]));
+    let mut first = ZeroizingArray::zeroed();
+    let mut second = ZeroizingArray::zeroed();
     let target_zero = &work[4 * DEGREE..5 * DEGREE];
     let target_one = &work[5 * DEGREE..6 * DEGREE];
     let mut norm_squared = 0_u64;
@@ -178,7 +178,7 @@ fn preimage_equation_holds(
     second: &[i16; DEGREE],
 ) -> bool {
     let modulus = i64::from(super::MODULUS);
-    let mut product = Zeroizing::new(Box::new([0_i64; DEGREE]));
+    let mut product = ZeroizingArray::<i64, DEGREE>::zeroed();
     for (index, coefficient) in first.iter().copied().enumerate() {
         product[index] = i64::from(coefficient);
     }

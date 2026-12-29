@@ -2,13 +2,13 @@
 
 use std::collections::HashMap;
 
-use iroha_crypto::PublicKey;
+use crate::common;
+use common::account;
 use ivm::{
     CoreHost, IVM,
     kotodama::{compiler::Compiler as KotodamaCompiler, ir, parser, semantic},
-    mock_wsv::{AccountId, MockWorldStateView, WsvHost},
+    mock_wsv::{MockWorldStateView, WsvHost},
 };
-mod common;
 
 fn encoded_state_path(name: &str, key: i64) -> String {
     let key = ivm::numeric_tlv::encode_int(&iroha_primitives::bigint::BigInt::from_i128(
@@ -16,11 +16,6 @@ fn encoded_state_path(name: &str, key: i64) -> String {
     ))
     .expect("encode canonical pointer-backed StateMap key");
     format!("{name}/{}", hex::encode(key))
-}
-
-fn account(_domain: &str, public_key: &str) -> AccountId {
-    let public_key: PublicKey = public_key.parse().expect("public key");
-    AccountId::new(public_key)
 }
 
 #[test]

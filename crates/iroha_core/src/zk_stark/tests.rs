@@ -1185,6 +1185,27 @@
         );
         assert!(!verify_stark_fri_envelope(&bytes));
 
+        let reserved_circuit_id = "soracloud_fhe_full_bootstrap_material_v1";
+        let reserved_bytes =
+            prove_stark_fri_reserved_air_envelope_from_rows_and_composition_values_bytes(
+                params.clone(),
+                "IROHA-TEST-RESERVED-ZERO-COMPOSITION-AIR".to_owned(),
+                reserved_circuit_id.to_owned(),
+                public_digest,
+                rows.clone(),
+                composition_values.clone(),
+            )
+            .expect("reserved zero-composition AIR envelope");
+        assert!(
+            verify_stark_fri_air_envelope_from_rows_and_composition_values(
+                &reserved_bytes,
+                reserved_circuit_id,
+                &public_digest,
+                &rows,
+                &composition_values,
+            )
+        );
+
         let mut auxiliary_envelope: StarkVerifyEnvelopeV1 =
             norito::decode_from_bytes(&bytes).expect("decode zero-composition AIR envelope");
         attach_valid_auxiliary_composition_values(&mut auxiliary_envelope);

@@ -1,0 +1,24 @@
+
+note = "keep-root"
+
+[supervisor]
+data_root = "{data_root}"
+profile = "single-peer"
+chain_id = "existing-chain"
+custom = "preserve-me"
+
+[ports]
+torii_start = 11000
+custom_flag = true
+
+[binaries]
+irohad = "{irohad}"
+extra = "/opt/keep/binary"
+
+[nexus]
+enabled = true
+lane_count = 2
+extra_lane = "keep"
+
+[sumeragi]
+extra_setting = "keep"

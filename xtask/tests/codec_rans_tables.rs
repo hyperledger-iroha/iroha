@@ -1,8 +1,4 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{fs, path::Path, sync::Arc};
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use norito::streaming::{
@@ -14,12 +10,7 @@ use norito::streaming::{
 };
 use tempfile::TempDir;
 
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
+use super::workspace_root;
 
 fn generate_tables(path: &Path, seed: u64, bundle_width: u8) {
     let mut cmd = cargo_bin_cmd!("xtask");

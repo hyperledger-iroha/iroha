@@ -2045,6 +2045,24 @@ mod parliament_tests {
         .expect("policy hash")
     }
 
+    fn enacted_registry(
+        policy: ValidationFeePolicyV1,
+        plain_electorate_rules: ValidationFeePlainElectorateRulesV1,
+        parliament_authorization: ValidationFeeParliamentAuthorizationV1,
+        payout_lifecycle: Option<ValidationFeePayoutLifecycleReferenceV1>,
+    ) -> ValidationFeePolicyRegistryV1 {
+        let entry = ValidationFeePolicyRegistryEntryV1::from_enactment(
+            policy,
+            plain_electorate_rules,
+            parliament_authorization,
+            payout_lifecycle,
+        )
+        .expect("registry entry");
+        ValidationFeePolicyRegistryV1 {
+            registered_policies: vec![entry],
+        }
+    }
+
     struct PayoutLifecyclePolicyFixture {
         policy: ValidationFeePolicyV1,
         plain_electorate_rules: ValidationFeePlainElectorateRulesV1,
@@ -2199,59 +2217,27 @@ mod parliament_tests {
     #[test]
     fn plain_electorate_rules_reject_invalid_voting_parameters() {
         let rules = plain_electorate_rules();
-        for malformed in [
-            {
-                let mut value = rules.clone();
-                value.ballot_amount = Quantity::zero();
-                value
-            },
-            {
-                let mut value = rules.clone();
-                value.ballot_duration_blocks = 0;
-                value
-            },
-            {
-                let mut value = rules.clone();
-                value.citizenship_amount = Quantity::zero();
-                value
-            },
-            {
-                let mut value = rules.clone();
-                value.max_members = 0;
-                value
-            },
-            {
-                let mut value = rules.clone();
-                value.max_members = VALIDATION_FEE_PLAIN_MAX_MEMBERS_V1 + 1;
-                value
-            },
-            {
-                let mut value = rules.clone();
-                value.conviction_step_blocks = 0;
-                value
-            },
-            {
-                let mut value = rules.clone();
-                value.max_conviction = 0;
-                value
-            },
-            {
-                let mut value = rules.clone();
-                value.min_turnout = 0;
-                value
-            },
-            {
-                let mut value = rules.clone();
-                value.approval_threshold_numerator = 0;
-                value
-            },
-            {
-                let mut value = rules;
+        let mutations: [fn(&mut ValidationFeePlainElectorateRulesV1); 10] = [
+            |value| value.ballot_amount = Quantity::zero(),
+            |value| value.ballot_duration_blocks = 0,
+            |value| value.citizenship_amount = Quantity::zero(),
+            |value| value.max_members = 0,
+            |value| value.max_members = VALIDATION_FEE_PLAIN_MAX_MEMBERS_V1 + 1,
+            |value| value.conviction_step_blocks = 0,
+            |value| value.max_conviction = 0,
+            |value| value.min_turnout = 0,
+            |value| value.approval_threshold_numerator = 0,
+            |value| {
                 value.approval_threshold_numerator = 3;
                 value.approval_threshold_denominator = 2;
-                value
             },
-        ] {
+        ];
+        let malformed = mutations.map(|mutate| {
+            let mut value = rules.clone();
+            mutate(&mut value);
+            value
+        });
+        for malformed in malformed {
             assert!(
                 malformed.invariant_error().is_some(),
                 "malformed PLAIN electorate rules must be rejected"
@@ -2521,44 +2507,25 @@ mod parliament_tests {
     fn payout_binding_accepts_only_the_release_constants() {
         let binding = payout_binding();
         assert_eq!(binding.invariant_error(), None);
-
-        for malformed in [
-            {
-                let mut value = binding.clone();
-                value.batch_sbd = "9.99".parse().expect("quantity");
-                value
-            },
-            {
-                let mut value = binding.clone();
-                value.batch_sbd = "10.01".parse().expect("quantity");
-                value
-            },
-            {
-                let mut value = binding.clone();
-                value.min_xor_out = "3".parse().expect("quantity");
-                value
-            },
-            {
-                let mut value = binding.clone();
-                value.max_xor_out = "101".parse().expect("quantity");
-                value
-            },
-            {
-                let mut value = binding.clone();
-                value.recipients[0].share = "0.24".parse().expect("numeric");
-                value
-            },
-            {
-                let mut value = binding.clone();
+        let mutations: [fn(&mut ValidationFeeTreasuryPayoutBindingV1); 7] = [
+            |value| value.batch_sbd = "9.99".parse().expect("quantity"),
+            |value| value.batch_sbd = "10.01".parse().expect("quantity"),
+            |value| value.min_xor_out = "3".parse().expect("quantity"),
+            |value| value.max_xor_out = "101".parse().expect("quantity"),
+            |value| value.recipients[0].share = "0.24".parse().expect("numeric"),
+            |value| {
                 value.recipients[1].account_id = value.recipients[0].account_id.clone();
-                value
             },
-            {
-                let mut value = binding.clone();
+            |value| {
                 value.recipients.pop();
-                value
             },
-        ] {
+        ];
+        let malformed = mutations.map(|mutate| {
+            let mut value = binding.clone();
+            mutate(&mut value);
+            value
+        });
+        for malformed in malformed {
             assert!(
                 malformed.invariant_error().is_some(),
                 "malformed payout binding must be rejected"
@@ -2604,36 +2571,26 @@ mod parliament_tests {
             lifecycle_seal: seal,
         } = payout_lifecycle_policy_fixture();
 
-        let missing = ValidationFeePolicyRegistryV1 {
-            registered_policies: vec![
-                ValidationFeePolicyRegistryEntryV1::from_enactment(
-                    payout_policy.clone(),
-                    plain_electorate_rules.clone(),
-                    authorization([0x10; 32], 10),
-                    None,
-                )
-                .expect("registry entry"),
-            ],
-        };
+        let missing = enacted_registry(
+            payout_policy.clone(),
+            plain_electorate_rules.clone(),
+            authorization([0x10; 32], 10),
+            None,
+        );
         assert_invalid_payout_lifecycle_reference(&missing);
 
         let mut bad_seal = seal;
         bad_seal[0] ^= 1;
-        let mismatched = ValidationFeePolicyRegistryV1 {
-            registered_policies: vec![
-                ValidationFeePolicyRegistryEntryV1::from_enactment(
-                    payout_policy.clone(),
-                    plain_electorate_rules.clone(),
-                    authorization([0x10; 32], 10),
-                    Some(ValidationFeePayoutLifecycleReferenceV1 {
-                        lifecycle_seal: bad_seal,
-                        parliament_authorization: authorization([0x11; 32], 11),
-                        plain_electorate_rules: plain_electorate_rules.clone(),
-                    }),
-                )
-                .expect("registry entry"),
-            ],
-        };
+        let mismatched = enacted_registry(
+            payout_policy.clone(),
+            plain_electorate_rules.clone(),
+            authorization([0x10; 32], 10),
+            Some(ValidationFeePayoutLifecycleReferenceV1 {
+                lifecycle_seal: bad_seal,
+                parliament_authorization: authorization([0x11; 32], 11),
+                plain_electorate_rules: plain_electorate_rules.clone(),
+            }),
+        );
         assert_invalid_payout_lifecycle_reference(&mismatched);
 
         let binding = payout_policy
@@ -2647,21 +2604,16 @@ mod parliament_tests {
             Some(lifecycle_id),
             &plain_electorate_rules,
         );
-        let valid = ValidationFeePolicyRegistryV1 {
-            registered_policies: vec![
-                ValidationFeePolicyRegistryEntryV1::from_enactment(
-                    payout_policy,
-                    plain_electorate_rules.clone(),
-                    authorization(policy_id, 10),
-                    Some(ValidationFeePayoutLifecycleReferenceV1 {
-                        lifecycle_seal: seal,
-                        parliament_authorization: authorization(lifecycle_id, 9),
-                        plain_electorate_rules,
-                    }),
-                )
-                .expect("registry entry"),
-            ],
-        };
+        let valid = enacted_registry(
+            payout_policy,
+            plain_electorate_rules.clone(),
+            authorization(policy_id, 10),
+            Some(ValidationFeePayoutLifecycleReferenceV1 {
+                lifecycle_seal: seal,
+                parliament_authorization: authorization(lifecycle_id, 9),
+                plain_electorate_rules,
+            }),
+        );
         valid.validate().expect("exact typed proposal fingerprints");
 
         let mut rebound_lifecycle = valid.clone();

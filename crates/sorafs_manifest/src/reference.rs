@@ -408,6 +408,34 @@ impl FixtureBundleLinks {
         });
     }
 
+    fn observe_payload_manifest(
+        &mut self,
+        payload: &FixtureBundlePayloadV1<'_>,
+        digest: [u8; 32],
+        generated_at: u64,
+    ) -> Result<(), ValidationOutcomeV1> {
+        self.observe_manifest(
+            digest,
+            &payload.label,
+            vec![fixture_bundle_input(payload)],
+            generated_at,
+        )
+    }
+
+    fn observe_payload_provider(
+        &mut self,
+        payload: &FixtureBundlePayloadV1<'_>,
+        provider_id: [u8; 32],
+        requires_order_assignment: bool,
+    ) {
+        self.observe_provider(
+            payload.kind.input_kind(),
+            &payload.label,
+            provider_id,
+            requires_order_assignment,
+        );
+    }
+
     fn finish(
         self,
         inputs: Vec<ValidationInputV1>,
@@ -519,6 +547,10 @@ impl FixtureBundleLinks {
     }
 }
 
+fn fixture_bundle_input(payload: &FixtureBundlePayloadV1<'_>) -> ValidationInputV1 {
+    ValidationInputV1::new(payload.kind.input_kind(), payload.label.clone())
+}
+
 /// Validates a fixture-directory payload set and checks manifest/provider links.
 #[must_use]
 pub fn validate_fixture_bundle_payloads(
@@ -526,10 +558,7 @@ pub fn validate_fixture_bundle_payloads(
     now: u64,
     generated_at: u64,
 ) -> ValidationOutcomeV1 {
-    let inputs: Vec<_> = payloads
-        .iter()
-        .map(|payload| ValidationInputV1::new(payload.kind.input_kind(), payload.label.clone()))
-        .collect();
+    let inputs: Vec<_> = payloads.iter().map(fixture_bundle_input).collect();
     let mut links = FixtureBundleLinks::default();
 
     for payload in payloads {
@@ -679,10 +708,7 @@ fn validate_fixture_bundle_payload(
                     format!("provider advert validation failed: {error}"),
                     "Regenerate the advert from governed provider metadata and retry validation.",
                     context,
-                    vec![ValidationInputV1::new(
-                        payload.kind.input_kind(),
-                        payload.label.clone(),
-                    )],
+                    vec![fixture_bundle_input(payload)],
                     generated_at,
                 ));
             }
@@ -697,19 +723,11 @@ fn validate_fixture_bundle_payload(
                     format!("provider advert signature validation failed: {error}"),
                     "Resign the canonical advert envelope with the governed provider Ed25519 key.",
                     context,
-                    vec![ValidationInputV1::new(
-                        payload.kind.input_kind(),
-                        payload.label.clone(),
-                    )],
+                    vec![fixture_bundle_input(payload)],
                     generated_at,
                 ));
             }
-            links.observe_provider(
-                payload.kind.input_kind(),
-                &payload.label,
-                advert.body.provider_id,
-                false,
-            );
+            links.observe_payload_provider(payload, advert.body.provider_id, false);
         }
         FixtureBundlePayloadKindV1::ProviderAdmissionEnvelope => {
             let envelope =
@@ -728,19 +746,11 @@ fn validate_fixture_bundle_payload(
                     format!("provider admission envelope validation failed: {error}"),
                     "Regenerate the admission envelope from governed provider metadata and council signatures.",
                     context,
-                    vec![ValidationInputV1::new(
-                        payload.kind.input_kind(),
-                        payload.label.clone(),
-                    )],
+                    vec![fixture_bundle_input(payload)],
                     generated_at,
                 ));
             }
-            links.observe_provider(
-                payload.kind.input_kind(),
-                &payload.label,
-                envelope.proposal.provider_id,
-                false,
-            );
+            links.observe_payload_provider(payload, envelope.proposal.provider_id, false);
         }
         FixtureBundlePayloadKindV1::ReplicationOrder => {
             let order = decode_bundle_payload::<ReplicationOrderV1>(payload, generated_at)?;
@@ -758,22 +768,11 @@ fn validate_fixture_bundle_payload(
                     format!("replication order validation failed: {error}"),
                     "Regenerate the replication order from governed manifest and provider assignments.",
                     context,
-                    vec![ValidationInputV1::new(
-                        payload.kind.input_kind(),
-                        payload.label.clone(),
-                    )],
+                    vec![fixture_bundle_input(payload)],
                     generated_at,
                 ));
             }
-            links.observe_manifest(
-                order.manifest_digest,
-                &payload.label,
-                vec![ValidationInputV1::new(
-                    payload.kind.input_kind(),
-                    payload.label.clone(),
-                )],
-                generated_at,
-            )?;
+            links.observe_payload_manifest(payload, order.manifest_digest, generated_at)?;
             for assignment in &order.assignments {
                 links
                     .order_assignment_providers
@@ -798,22 +797,11 @@ fn validate_fixture_bundle_payload(
                     format!("PDP commitment validation failed: {error}"),
                     "Regenerate the PDP commitment from the canonical manifest chunk profile and commitment tree roots.",
                     context,
-                    vec![ValidationInputV1::new(
-                        payload.kind.input_kind(),
-                        payload.label.clone(),
-                    )],
+                    vec![fixture_bundle_input(payload)],
                     generated_at,
                 ));
             }
-            links.observe_manifest(
-                commitment.manifest_digest,
-                &payload.label,
-                vec![ValidationInputV1::new(
-                    payload.kind.input_kind(),
-                    payload.label.clone(),
-                )],
-                generated_at,
-            )?;
+            links.observe_payload_manifest(payload, commitment.manifest_digest, generated_at)?;
         }
         FixtureBundlePayloadKindV1::PdpChallenge => {
             let challenge = decode_pdp_challenge_reference(payload.bytes).map_err(|error| {
@@ -833,28 +821,12 @@ fn validate_fixture_bundle_payload(
                     format!("PDP challenge validation failed: {error}"),
                     "Regenerate the PDP challenge from the canonical commitment, provider, epoch, and randomness inputs.",
                     context,
-                    vec![ValidationInputV1::new(
-                        payload.kind.input_kind(),
-                        payload.label.clone(),
-                    )],
+                    vec![fixture_bundle_input(payload)],
                     generated_at,
                 ));
             }
-            links.observe_manifest(
-                challenge.manifest_digest,
-                &payload.label,
-                vec![ValidationInputV1::new(
-                    payload.kind.input_kind(),
-                    payload.label.clone(),
-                )],
-                generated_at,
-            )?;
-            links.observe_provider(
-                payload.kind.input_kind(),
-                &payload.label,
-                challenge.provider_id,
-                true,
-            );
+            links.observe_payload_manifest(payload, challenge.manifest_digest, generated_at)?;
+            links.observe_payload_provider(payload, challenge.provider_id, true);
         }
         FixtureBundlePayloadKindV1::PdpProof => {
             let proof = decode_pdp_proof_reference(payload.bytes).map_err(|error| {
@@ -874,28 +846,12 @@ fn validate_fixture_bundle_payload(
                     format!("PDP proof validation failed: {error}"),
                     "Regenerate the PDP proof from the challenged segments, hot-leaf witnesses, and provider signature.",
                     context,
-                    vec![ValidationInputV1::new(
-                        payload.kind.input_kind(),
-                        payload.label.clone(),
-                    )],
+                    vec![fixture_bundle_input(payload)],
                     generated_at,
                 ));
             }
-            links.observe_manifest(
-                proof.manifest_digest,
-                &payload.label,
-                vec![ValidationInputV1::new(
-                    payload.kind.input_kind(),
-                    payload.label.clone(),
-                )],
-                generated_at,
-            )?;
-            links.observe_provider(
-                payload.kind.input_kind(),
-                &payload.label,
-                proof.provider_id,
-                true,
-            );
+            links.observe_payload_manifest(payload, proof.manifest_digest, generated_at)?;
+            links.observe_payload_provider(payload, proof.provider_id, true);
         }
         FixtureBundlePayloadKindV1::PorChallenge => {
             let challenge =
@@ -934,28 +890,12 @@ fn validate_fixture_bundle_payload(
                     format!("PoR challenge validation failed: {error}"),
                     "Regenerate the PoR challenge from the canonical manifest, provider, epoch, and randomness inputs.",
                     context,
-                    vec![ValidationInputV1::new(
-                        payload.kind.input_kind(),
-                        payload.label.clone(),
-                    )],
+                    vec![fixture_bundle_input(payload)],
                     generated_at,
                 ));
             }
-            links.observe_manifest(
-                challenge.manifest_digest,
-                &payload.label,
-                vec![ValidationInputV1::new(
-                    payload.kind.input_kind(),
-                    payload.label.clone(),
-                )],
-                generated_at,
-            )?;
-            links.observe_provider(
-                payload.kind.input_kind(),
-                &payload.label,
-                challenge.provider_id,
-                true,
-            );
+            links.observe_payload_manifest(payload, challenge.manifest_digest, generated_at)?;
+            links.observe_payload_provider(payload, challenge.provider_id, true);
         }
         FixtureBundlePayloadKindV1::PorProof => {
             let proof = crate::por::decode_por_proof_v1(payload.bytes).map_err(|error| {
@@ -987,28 +927,12 @@ fn validate_fixture_bundle_payload(
                     format!("PoR proof validation failed: {error}"),
                     "Regenerate the PoR proof from the challenged chunks and canonical authentication path.",
                     context,
-                    vec![ValidationInputV1::new(
-                        payload.kind.input_kind(),
-                        payload.label.clone(),
-                    )],
+                    vec![fixture_bundle_input(payload)],
                     generated_at,
                 ));
             }
-            links.observe_manifest(
-                proof.manifest_digest,
-                &payload.label,
-                vec![ValidationInputV1::new(
-                    payload.kind.input_kind(),
-                    payload.label.clone(),
-                )],
-                generated_at,
-            )?;
-            links.observe_provider(
-                payload.kind.input_kind(),
-                &payload.label,
-                proof.provider_id,
-                true,
-            );
+            links.observe_payload_manifest(payload, proof.manifest_digest, generated_at)?;
+            links.observe_payload_provider(payload, proof.provider_id, true);
         }
         FixtureBundlePayloadKindV1::PotrReceipt => {
             let receipt = decode_bundle_payload::<PotrReceiptV1>(payload, generated_at)?;
@@ -1026,124 +950,47 @@ fn validate_fixture_bundle_payload(
                     format!("PoTR receipt validation failed: {error}"),
                     "Regenerate the PoTR receipt from the canonical timed retrieval observation and signer material.",
                     context,
-                    vec![ValidationInputV1::new(
-                        payload.kind.input_kind(),
-                        payload.label.clone(),
-                    )],
+                    vec![fixture_bundle_input(payload)],
                     generated_at,
                 ));
             }
-            links.observe_manifest(
-                receipt.manifest_digest,
-                &payload.label,
-                vec![ValidationInputV1::new(
-                    payload.kind.input_kind(),
-                    payload.label.clone(),
-                )],
-                generated_at,
-            )?;
-            links.observe_provider(
-                payload.kind.input_kind(),
-                &payload.label,
-                receipt.provider_id,
-                true,
-            );
+            links.observe_payload_manifest(payload, receipt.manifest_digest, generated_at)?;
+            links.observe_payload_provider(payload, receipt.provider_id, true);
         }
         FixtureBundlePayloadKindV1::RepairEvidence => {
             let evidence = decode_repair_bundle_payload::<RepairEvidenceV1>(payload, generated_at)?;
             validate_repair_bundle_value(evidence.validate(), &evidence, payload, generated_at)?;
-            links.observe_manifest(
-                evidence.manifest_digest,
-                &payload.label,
-                vec![ValidationInputV1::new(
-                    payload.kind.input_kind(),
-                    payload.label.clone(),
-                )],
-                generated_at,
-            )?;
-            links.observe_provider(
-                payload.kind.input_kind(),
-                &payload.label,
-                evidence.provider_id,
-                true,
-            );
+            links.observe_payload_manifest(payload, evidence.manifest_digest, generated_at)?;
+            links.observe_payload_provider(payload, evidence.provider_id, true);
         }
         FixtureBundlePayloadKindV1::RepairReport => {
             let report = decode_repair_bundle_payload::<RepairReportV1>(payload, generated_at)?;
             validate_repair_bundle_value(report.validate(), &report, payload, generated_at)?;
-            links.observe_manifest(
+            links.observe_payload_manifest(
+                payload,
                 report.evidence.manifest_digest,
-                &payload.label,
-                vec![ValidationInputV1::new(
-                    payload.kind.input_kind(),
-                    payload.label.clone(),
-                )],
                 generated_at,
             )?;
-            links.observe_provider(
-                payload.kind.input_kind(),
-                &payload.label,
-                report.evidence.provider_id,
-                true,
-            );
+            links.observe_payload_provider(payload, report.evidence.provider_id, true);
         }
         FixtureBundlePayloadKindV1::RepairTaskRecord => {
             let task = decode_repair_bundle_payload::<RepairTaskRecordV1>(payload, generated_at)?;
             validate_repair_bundle_value(task.validate(), &task, payload, generated_at)?;
-            links.observe_manifest(
-                task.manifest_digest,
-                &payload.label,
-                vec![ValidationInputV1::new(
-                    payload.kind.input_kind(),
-                    payload.label.clone(),
-                )],
-                generated_at,
-            )?;
-            links.observe_provider(
-                payload.kind.input_kind(),
-                &payload.label,
-                task.provider_id,
-                true,
-            );
+            links.observe_payload_manifest(payload, task.manifest_digest, generated_at)?;
+            links.observe_payload_provider(payload, task.provider_id, true);
         }
         FixtureBundlePayloadKindV1::RepairSlashProposal => {
             let proposal =
                 decode_repair_bundle_payload::<RepairSlashProposalV1>(payload, generated_at)?;
             validate_repair_bundle_value(proposal.validate(), &proposal, payload, generated_at)?;
-            links.observe_manifest(
-                proposal.manifest_digest,
-                &payload.label,
-                vec![ValidationInputV1::new(
-                    payload.kind.input_kind(),
-                    payload.label.clone(),
-                )],
-                generated_at,
-            )?;
-            links.observe_provider(
-                payload.kind.input_kind(),
-                &payload.label,
-                proposal.provider_id,
-                true,
-            );
+            links.observe_payload_manifest(payload, proposal.manifest_digest, generated_at)?;
+            links.observe_payload_provider(payload, proposal.provider_id, true);
         }
         FixtureBundlePayloadKindV1::RepairTaskEvent => {
             let event = decode_repair_bundle_payload::<RepairTaskEventV1>(payload, generated_at)?;
             validate_repair_bundle_value(event.validate(), &event, payload, generated_at)?;
-            links.observe_manifest(
-                event.manifest_digest,
-                &payload.label,
-                vec![ValidationInputV1::new(
-                    payload.kind.input_kind(),
-                    payload.label.clone(),
-                )],
-                generated_at,
-            )?;
-            links.observe_provider(
-                payload.kind.input_kind(),
-                &payload.label,
-                event.provider_id,
-                true,
-            );
+            links.observe_payload_manifest(payload, event.manifest_digest, generated_at)?;
+            links.observe_payload_provider(payload, event.provider_id, true);
         }
         FixtureBundlePayloadKindV1::OrderbookOrderRequest => validate_orderbook_bundle_payload(
             OrderbookValidationPayloadKindV1::OrderRequest,
@@ -1214,10 +1061,7 @@ where
                 ValidationContextFieldV1::new("validation_error", error.to_string()),
                 ValidationContextFieldV1::new("payload", format!("{value:?}")),
             ],
-            vec![ValidationInputV1::new(
-                payload.kind.input_kind(),
-                payload.label.clone(),
-            )],
+            vec![fixture_bundle_input(payload)],
             generated_at,
         ));
     }
@@ -4754,35 +4598,15 @@ pub fn validate_pdp_commitment_challenge_proof_bytes(
         ValidationInputV1::new("pdp_challenge", challenge_label),
         ValidationInputV1::new("pdp_proof", proof_label),
     ];
-    let commitment = match decode_pdp_commitment_reference(commitment_bytes) {
-        Ok(commitment) => commitment,
-        Err(error) => {
-            return pdp_decode_error(
-                "PdpCommitmentV1",
-                "pdp commitment",
-                error,
-                inputs,
-                generated_at,
-            );
-        }
-    };
-    let challenge = match decode_pdp_challenge_reference(challenge_bytes) {
-        Ok(challenge) => challenge,
-        Err(error) => {
-            return pdp_decode_error(
-                "PdpChallengeV1",
-                "pdp challenge",
-                error,
-                inputs,
-                generated_at,
-            );
-        }
-    };
-    let proof = match decode_pdp_proof_reference(proof_bytes) {
-        Ok(proof) => proof,
-        Err(error) => {
-            return pdp_decode_error("PdpProofV1", "pdp proof", error, inputs, generated_at);
-        }
+    let (commitment, challenge, proof) = match decode_pdp_bundle_for_outcome(
+        commitment_bytes,
+        challenge_bytes,
+        proof_bytes,
+        &inputs,
+        generated_at,
+    ) {
+        Ok(bundle) => bundle,
+        Err(outcome) => return outcome,
     };
 
     let mut context = pdp_commitment_challenge_context(&commitment, &challenge);
@@ -4846,35 +4670,15 @@ pub fn validate_pdp_commitment_challenge_proof_with_admission_bytes(
         ValidationInputV1::new("pdp_challenge", challenge_label),
         ValidationInputV1::new("pdp_proof", proof_label),
     ];
-    let commitment = match decode_pdp_commitment_reference(commitment_bytes) {
-        Ok(commitment) => commitment,
-        Err(error) => {
-            return pdp_decode_error(
-                "PdpCommitmentV1",
-                "pdp commitment",
-                error,
-                inputs,
-                generated_at,
-            );
-        }
-    };
-    let challenge = match decode_pdp_challenge_reference(challenge_bytes) {
-        Ok(challenge) => challenge,
-        Err(error) => {
-            return pdp_decode_error(
-                "PdpChallengeV1",
-                "pdp challenge",
-                error,
-                inputs,
-                generated_at,
-            );
-        }
-    };
-    let proof = match decode_pdp_proof_reference(proof_bytes) {
-        Ok(proof) => proof,
-        Err(error) => {
-            return pdp_decode_error("PdpProofV1", "pdp proof", error, inputs, generated_at);
-        }
+    let (commitment, challenge, proof) = match decode_pdp_bundle_for_outcome(
+        commitment_bytes,
+        challenge_bytes,
+        proof_bytes,
+        &inputs,
+        generated_at,
+    ) {
+        Ok(bundle) => bundle,
+        Err(outcome) => return outcome,
     };
 
     let mut context = pdp_commitment_challenge_context(&commitment, &challenge);
@@ -4962,29 +4766,14 @@ pub fn validate_pdp_challenge_proof_bytes(
         ValidationInputV1::new("pdp_challenge", challenge_label),
         ValidationInputV1::new("pdp_proof", proof_label),
     ];
-    let challenge = match decode_pdp_challenge_reference(challenge_bytes) {
-        Ok(challenge) => challenge,
-        Err(error) => {
-            return pdp_decode_error(
-                "PdpChallengeV1",
-                "pdp challenge",
-                error.to_string(),
-                inputs,
-                generated_at,
-            );
-        }
-    };
-    let proof = match decode_pdp_proof_reference(proof_bytes) {
-        Ok(proof) => proof,
-        Err(error) => {
-            return pdp_decode_error(
-                "PdpProofV1",
-                "pdp proof",
-                error.to_string(),
-                inputs,
-                generated_at,
-            );
-        }
+    let (challenge, proof) = match decode_pdp_challenge_proof_for_outcome(
+        challenge_bytes,
+        proof_bytes,
+        &inputs,
+        generated_at,
+    ) {
+        Ok(pair) => pair,
+        Err(outcome) => return outcome,
     };
 
     let mut context = pdp_challenge_proof_context(&challenge, &proof);
@@ -5492,6 +5281,54 @@ where
         ));
     }
     Ok(payload)
+}
+
+fn decode_pdp_challenge_proof_for_outcome(
+    challenge_bytes: &[u8],
+    proof_bytes: &[u8],
+    inputs: &[ValidationInputV1],
+    generated_at: u64,
+) -> Result<(PdpChallengeV1, PdpProofV1), ValidationOutcomeV1> {
+    let challenge = decode_pdp_challenge_reference(challenge_bytes).map_err(|error| {
+        pdp_decode_error(
+            "PdpChallengeV1",
+            "pdp challenge",
+            error.to_string(),
+            inputs.to_vec(),
+            generated_at,
+        )
+    })?;
+    let proof = decode_pdp_proof_reference(proof_bytes).map_err(|error| {
+        pdp_decode_error(
+            "PdpProofV1",
+            "pdp proof",
+            error.to_string(),
+            inputs.to_vec(),
+            generated_at,
+        )
+    })?;
+    Ok((challenge, proof))
+}
+
+fn decode_pdp_bundle_for_outcome(
+    commitment_bytes: &[u8],
+    challenge_bytes: &[u8],
+    proof_bytes: &[u8],
+    inputs: &[ValidationInputV1],
+    generated_at: u64,
+) -> Result<(PdpCommitmentV1, PdpChallengeV1, PdpProofV1), ValidationOutcomeV1> {
+    let commitment = decode_pdp_commitment_reference(commitment_bytes).map_err(|error| {
+        pdp_decode_error(
+            "PdpCommitmentV1",
+            "pdp commitment",
+            error,
+            inputs.to_vec(),
+            generated_at,
+        )
+    })?;
+    let (challenge, proof) =
+        decode_pdp_challenge_proof_for_outcome(challenge_bytes, proof_bytes, inputs, generated_at)?;
+    Ok((commitment, challenge, proof))
 }
 
 fn pdp_decode_error(
@@ -6859,6 +6696,12 @@ mod tests {
     use norito::{decode_from_bytes, to_bytes};
 
     use super::*;
+    use super::{
+        FixtureBundlePayloadKindV1 as BundleKind, FixtureBundlePayloadV1 as BundlePayload,
+        HedgingValidationPayloadKindV1 as HedgingKind,
+        OrderbookValidationPayloadKindV1 as OrderbookKind, PopValidationPayloadKindV1 as PopKind,
+        RepairValidationPayloadKindV1 as RepairKind,
+    };
     use crate::repair::QueuedRepairStateV1;
     use crate::{
         AdvertEndpoint, AdvertSignature, AvailabilityTier, CapabilityTlv, CapabilityType,
@@ -6871,6 +6714,11 @@ mod tests {
         RepairTaskRecordV1, RepairTaskStateV1, RepairTicketId, ReplicationAssignmentV1,
         ReplicationOrderSlaV1, SignatureAlgorithm, StakePointer,
     };
+
+    type GovBlock = GovernanceDagBlockV1;
+    type GovHead = GovernanceDagHeadV1;
+    type GovNode = GovernanceLogNodeV1;
+    type Outcome = ValidationOutcomeV1;
 
     fn workspace_fixture(path: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -6916,7 +6764,7 @@ mod tests {
         decode_from_bytes(&bytes).expect("decode PoR proof fixture")
     }
 
-    fn governance_node() -> GovernanceLogNodeV1 {
+    fn governance_node() -> GovNode {
         let bytes = fs::read(workspace_fixture(
             "fixtures/sorafs_manifest/governance/node_v1.to",
         ))
@@ -6924,7 +6772,7 @@ mod tests {
         decode_from_bytes(&bytes).expect("decode governance node fixture")
     }
 
-    fn ed25519_signed_governance_node() -> GovernanceLogNodeV1 {
+    fn ed25519_signed_governance_node() -> GovNode {
         let mut node = governance_node();
         let signing_key = SigningKey::from_bytes(&[0xA6; 32]);
         let payload_bytes = node
@@ -6939,7 +6787,7 @@ mod tests {
         node
     }
 
-    fn dilithium3_signed_governance_node() -> GovernanceLogNodeV1 {
+    fn dilithium3_signed_governance_node() -> GovNode {
         let mut node = governance_node();
         let key_pair = KeyPair::try_from_seed(vec![0xD6; 32], Algorithm::MlDsa)
             .expect("generate ML-DSA governance keypair");
@@ -6969,7 +6817,7 @@ mod tests {
         }
     }
 
-    fn sign_governance_dag_block(block: &mut GovernanceDagBlockV1, seed: &[u8; 32]) {
+    fn sign_governance_dag_block(block: &mut GovBlock, seed: &[u8; 32]) {
         let signing_key = SigningKey::from_bytes(seed);
         let payload_bytes = block
             .signature_payload_bytes()
@@ -6982,7 +6830,7 @@ mod tests {
         };
     }
 
-    fn sign_governance_dag_head(head: &mut GovernanceDagHeadV1, seed: &[u8; 32]) {
+    fn sign_governance_dag_head(head: &mut GovHead, seed: &[u8; 32]) {
         let signing_key = SigningKey::from_bytes(seed);
         let payload_bytes = head
             .signature_payload_bytes()
@@ -7000,7 +6848,7 @@ mod tests {
         prev_node_cid: Option<Vec<u8>>,
         sequence: u64,
         timestamp: u64,
-    ) -> GovernanceDagBlockV1 {
+    ) -> GovBlock {
         let mut node = ed25519_signed_governance_node();
         node.prev_cid = prev_node_cid;
         node.timestamp = timestamp;
@@ -7042,7 +6890,7 @@ mod tests {
         block
     }
 
-    fn signed_governance_dag_chain() -> (Vec<GovernanceDagBlockV1>, GovernanceDagHeadV1) {
+    fn signed_governance_dag_chain() -> (Vec<GovBlock>, GovHead) {
         let first = signed_governance_dag_block(None, None, 0, 1_700_000_300);
         let second = signed_governance_dag_block(
             Some(first.block_cid.clone()),
@@ -7068,7 +6916,37 @@ mod tests {
         (blocks, head)
     }
 
+    fn governance_chain_outcome(blocks: &[GovBlock], head: &GovHead, generated_at: u64) -> Outcome {
+        let head_bytes = to_bytes(head).expect("encode governance DAG head");
+        let block_bytes = blocks
+            .iter()
+            .map(|block| to_bytes(block).expect("encode governance DAG block"))
+            .collect::<Vec<_>>();
+        let block_refs = block_bytes
+            .iter()
+            .enumerate()
+            .map(|(index, bytes)| (bytes.as_slice(), format!("governance-block-{index}.to")))
+            .collect::<Vec<_>>();
+        validate_governance_dag_head_chain_bytes(
+            &head_bytes,
+            "governance-head.to",
+            &block_refs,
+            generated_at,
+        )
+    }
+
+    fn node_outcome(node: &GovNode, expected_cid: Option<&[u8]>, at: u64) -> Outcome {
+        let bytes = to_bytes(node).expect("encode governance node");
+        validate_governance_log_node_bytes(&bytes, "governance-node.to", expected_cid, at)
+    }
+
+    fn block_outcome(block: &GovBlock, expected_cid: Option<&[u8]>, at: u64) -> Outcome {
+        let bytes = to_bytes(block).expect("encode governance DAG block");
+        validate_governance_dag_block_bytes(&bytes, "governance-block.to", expected_cid, at)
+    }
+
     fn assert_bounded_governance_outcome(outcome: &ValidationOutcomeV1) {
+        assert!(!outcome.is_ok());
         let json = norito::json::to_string(outcome).expect("encode validation outcome JSON");
         assert!(
             json.len() < 16 * 1024,
@@ -7077,12 +6955,173 @@ mod tests {
         );
     }
 
+    fn assert_signed_governance_node_detects_tamper(mut node: GovNode, tamper: fn(&mut GovNode)) {
+        let bytes = to_bytes(&node).expect("encode governance node");
+        let outcome = validate_governance_log_node_bytes(&bytes, "governance-node.to", None, 47);
+        assert!(outcome.is_ok(), "{outcome:?}");
+
+        tamper(&mut node);
+        node.node_cid = node
+            .recompute_node_cid()
+            .expect("recompute tampered governance node CID");
+        let bytes = to_bytes(&node).expect("encode tampered governance node");
+        let outcome =
+            validate_governance_log_node_bytes(&bytes, "tampered-governance-node.to", None, 48);
+        assert_error_outcome(&outcome, "SFS-SIG-005", CATEGORY_SIGNATURE);
+    }
+
     fn empty_orderbook_signature(signing_key: &SigningKey) -> crate::OrderbookSignatureV1 {
         crate::OrderbookSignatureV1 {
             algorithm: SignatureAlgorithm::Ed25519,
             public_key: signing_key.verifying_key().to_bytes().to_vec(),
             signature: Vec::new(),
         }
+    }
+
+    fn minimal_orderbook_request_fields(owner_account: Vec<u8>) -> OrderbookOrderRequestFieldsV1 {
+        OrderbookOrderRequestFieldsV1 {
+            side: OrderSideV1::Bid,
+            tier: OrderTierV1::Hot,
+            price_per_gib: "0.000001"
+                .parse()
+                .expect("legacy micro-XOR price is representable"),
+            quantity_gib: 1,
+            remaining_gib: 1,
+            owner_account,
+            provider_id: None,
+            expiry_unix: 1,
+            nonce: 1,
+            maker_fee_bps: 0,
+            taker_fee_bps: 0,
+        }
+    }
+
+    fn settlement_receipt_fields(provider_credit: &str) -> OrderbookSettlementReceiptFieldsV1 {
+        OrderbookSettlementReceiptFieldsV1 {
+            receipt_id: [0x07; 32],
+            channel_id: [0x05; 32],
+            trade_id: [0x04; 32],
+            range_start: 10,
+            range_end: 42,
+            chunk_hash: [0x08; 32],
+            bytes_delivered: 32,
+            xor_debited: "0.0001".parse().expect("canonical XOR quantity"),
+            provider_credit: provider_credit.parse().expect("canonical XOR quantity"),
+            fee_amount: "0.00001".parse().expect("canonical XOR quantity"),
+            issued_at_unix: 1_800_000_200,
+        }
+    }
+
+    fn validate_por_fixture(
+        challenge: &PorChallengeV1,
+        proof: &PorProofV1,
+        challenge_label: &str,
+        proof_label: &str,
+        generated_at: u64,
+    ) -> Outcome {
+        let challenge_bytes = to_bytes(challenge).expect("encode challenge");
+        let proof_bytes = to_bytes(proof).expect("encode proof");
+        validate_por_challenge_proof_bytes(
+            &challenge_bytes,
+            &proof_bytes,
+            challenge_label,
+            proof_label,
+            generated_at,
+        )
+    }
+
+    fn validate_potr_fixture(
+        receipt: &PotrReceiptV1,
+        label: &str,
+        expected_tier: Option<ProofStreamTier>,
+        generated_at: u64,
+    ) -> Outcome {
+        let bytes = to_bytes(receipt).expect("encode receipt");
+        validate_potr_receipt_bytes(&bytes, label, expected_tier, generated_at)
+    }
+
+    fn validate_admission_fixture(
+        envelope: &ProviderAdmissionEnvelopeV1,
+        label: &str,
+        generated_at: u64,
+    ) -> Outcome {
+        let bytes = to_bytes(envelope).expect("encode envelope");
+        validate_provider_admission_envelope_bytes(&bytes, label, generated_at)
+    }
+
+    fn pop_outcome(kind: PopKind, bytes: &[u8], label: &str, at: u64) -> Outcome {
+        validate_pop_payload_bytes(kind, bytes, label, at)
+    }
+
+    fn orderbook_outcome(kind: OrderbookKind, bytes: &[u8], label: &str, at: u64) -> Outcome {
+        validate_orderbook_payload_bytes(kind, bytes, label, at)
+    }
+
+    fn repair_outcome(kind: RepairKind, bytes: &[u8], label: &str, at: u64) -> Outcome {
+        validate_repair_payload_bytes(kind, bytes, label, at)
+    }
+
+    fn hedging_outcome(kind: HedgingKind, bytes: &[u8], label: &str, at: u64) -> Outcome {
+        validate_hedging_payload_bytes(kind, bytes, label, at)
+    }
+
+    fn order_request_outcome(request: &OrderRequestV1, label: &str, at: u64) -> Outcome {
+        let bytes = to_bytes(request).expect("encode orderbook order request");
+        orderbook_outcome(OrderbookKind::OrderRequest, &bytes, label, at)
+    }
+
+    fn validate_order_receipt_bundle(
+        order: &ReplicationOrderV1,
+        receipt: &PotrReceiptV1,
+        generated_at: u64,
+    ) -> Outcome {
+        let order_bytes = to_bytes(order).expect("encode order");
+        let receipt_bytes = to_bytes(receipt).expect("encode receipt");
+        let payloads = [
+            BundlePayload::new(BundleKind::ReplicationOrder, "order.to", &order_bytes),
+            BundlePayload::new(BundleKind::PotrReceipt, "receipt.to", &receipt_bytes),
+        ];
+        validate_fixture_bundle_payloads(&payloads, 1_700_000_001, generated_at)
+    }
+
+    fn assert_outcome_roundtrips(outcome: &ValidationOutcomeV1) {
+        let roundtrip: ValidationOutcomeV1 =
+            decode_from_bytes(&to_bytes(outcome).expect("encode outcome")).expect("decode outcome");
+        assert_eq!(&roundtrip, outcome);
+    }
+
+    fn assert_error_outcome(outcome: &ValidationOutcomeV1, code: &str, category: &str) {
+        assert!(!outcome.is_ok(), "{outcome:?}");
+        assert_eq!(outcome.code, code, "{outcome:?}");
+        assert_eq!(outcome.category, category, "{outcome:?}");
+    }
+
+    fn assert_ok_outcome(outcome: &ValidationOutcomeV1) {
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(outcome.code, "SFS-OK-000", "{outcome:?}");
+    }
+
+    fn assert_ok_outcome_roundtrips(outcome: &ValidationOutcomeV1) {
+        assert_ok_outcome(outcome);
+        assert_outcome_roundtrips(outcome);
+    }
+
+    fn context_has(fields: &[ValidationContextFieldV1], key: &str, value: &str) -> bool {
+        fields.iter().any(|f| f.key == key && f.value == value)
+    }
+
+    fn assert_context_field(outcome: &ValidationOutcomeV1, key: &str, value: &str) {
+        assert!(context_has(&outcome.context, key, value), "{outcome:?}");
+    }
+
+    fn assert_context_field_len(outcome: &Outcome, key: &str, len: usize) {
+        let context = &outcome.context;
+        let found = context.iter().any(|f| f.key == key && f.value.len() == len);
+        assert!(found, "{outcome:?}");
+    }
+
+    fn fixture_xor(micro: u128, failure: &str) -> XorQuantity {
+        XorQuantity::try_from_micro(micro).expect(failure)
     }
 
     fn orderbook_order_request() -> OrderRequestV1 {
@@ -7095,8 +7134,7 @@ mod tests {
                 order_id: crate::derive_orderbook_order_id_v1(&owner_account, nonce),
                 side: OrderSideV1::Bid,
                 tier: OrderTierV1::Hot,
-                price_per_gib: crate::XorQuantity::try_from_micro(1_250_000)
-                    .expect("legacy micro-XOR value is representable"),
+                price_per_gib: fixture_xor(1_250_000, "legacy micro-XOR value is representable"),
                 quantity_gib: 64,
                 remaining_gib: 64,
                 owner_account,
@@ -7143,12 +7181,9 @@ mod tests {
                 },
                 chunk_hash: [0x84; 32],
                 bytes_delivered: 256,
-                xor_debited: crate::XorQuantity::try_from_micro(100)
-                    .expect("legacy micro-XOR value is representable"),
-                provider_credit: crate::XorQuantity::try_from_micro(90)
-                    .expect("legacy micro-XOR value is representable"),
-                fee_amount: crate::XorQuantity::try_from_micro(10)
-                    .expect("legacy micro-XOR value is representable"),
+                xor_debited: fixture_xor(100, "legacy micro-XOR value is representable"),
+                provider_credit: fixture_xor(90, "legacy micro-XOR value is representable"),
+                fee_amount: fixture_xor(10, "legacy micro-XOR value is representable"),
                 issued_at_unix: 1_800_000_010,
                 settlement_signature: empty_orderbook_signature(&signing_key),
             },
@@ -7164,13 +7199,10 @@ mod tests {
             maker_order_id: [0x71; 32],
             taker_order_id: [0x72; 32],
             tier: OrderTierV1::Hot,
-            price_per_gib: crate::XorQuantity::try_from_micro(1_250_000)
-                .expect("legacy micro-XOR value is representable"),
+            price_per_gib: fixture_xor(1_250_000, "legacy micro-XOR value is representable"),
             filled_gib: 2,
-            maker_fee: crate::XorQuantity::try_from_micro(2_500)
-                .expect("legacy micro-XOR value is representable"),
-            taker_fee: crate::XorQuantity::try_from_micro(3_750)
-                .expect("legacy micro-XOR value is representable"),
+            maker_fee: fixture_xor(2_500, "legacy micro-XOR value is representable"),
+            taker_fee: fixture_xor(3_750, "legacy micro-XOR value is representable"),
             timestamp_unix: 1_800_000_005,
         }
     }
@@ -7475,8 +7507,7 @@ mod tests {
             profile_aliases: Some(vec!["sorafs.sf1@1.0.0".to_owned(), "sorafs-sf1".to_owned()]),
             stake: StakePointer {
                 pool_id: [0x22; 32],
-                stake_amount: crate::deal::XorQuantity::try_from_micro(1_000_000)
-                    .expect("fixture stake is representable"),
+                stake_amount: fixture_xor(1_000_000, "fixture stake is representable"),
             },
             qos: QosHints {
                 availability: AvailabilityTier::Hot,
@@ -7700,29 +7731,14 @@ mod tests {
         let advert_bytes = to_bytes(&advert).expect("encode advert");
         let order_bytes = to_bytes(&order).expect("encode order");
         let payloads = [
-            FixtureBundlePayloadV1::new(
-                FixtureBundlePayloadKindV1::ProviderAdvert,
-                "advert.to",
-                &advert_bytes,
-            ),
-            FixtureBundlePayloadV1::new(
-                FixtureBundlePayloadKindV1::ReplicationOrder,
-                "order.to",
-                &order_bytes,
-            ),
+            BundlePayload::new(BundleKind::ProviderAdvert, "advert.to", &advert_bytes),
+            BundlePayload::new(BundleKind::ReplicationOrder, "order.to", &order_bytes),
         ];
 
         let outcome = validate_fixture_bundle_payloads(&payloads, 1_700_000_001, 42);
 
-        assert!(outcome.is_ok(), "{outcome:?}");
-        assert_eq!(outcome.code, "SFS-OK-000");
-        assert!(
-            outcome
-                .context
-                .iter()
-                .any(|field| field.key == "linkable_artifacts" && field.value == "2"),
-            "{outcome:?}"
-        );
+        assert_ok_outcome(&outcome);
+        assert_context_field(&outcome, "linkable_artifacts", "2");
     }
 
     #[test]
@@ -7737,23 +7753,15 @@ mod tests {
             to_bytes(&orderbook_order).expect("encode orderbook order request");
         let receipt_bytes = to_bytes(&receipt).expect("encode settlement receipt");
         let payloads = [
-            FixtureBundlePayloadV1::new(
-                FixtureBundlePayloadKindV1::ProviderAdvert,
-                "advert.to",
-                &advert_bytes,
-            ),
-            FixtureBundlePayloadV1::new(
-                FixtureBundlePayloadKindV1::ReplicationOrder,
-                "order.to",
-                &order_bytes,
-            ),
-            FixtureBundlePayloadV1::new(
-                FixtureBundlePayloadKindV1::OrderbookOrderRequest,
+            BundlePayload::new(BundleKind::ProviderAdvert, "advert.to", &advert_bytes),
+            BundlePayload::new(BundleKind::ReplicationOrder, "order.to", &order_bytes),
+            BundlePayload::new(
+                BundleKind::OrderbookOrderRequest,
                 "orderbook/order_request_v1.to",
                 &orderbook_order_bytes,
             ),
-            FixtureBundlePayloadV1::new(
-                FixtureBundlePayloadKindV1::OrderbookSettlementReceipt,
+            BundlePayload::new(
+                BundleKind::OrderbookSettlementReceipt,
                 "orderbook/settlement_receipt_v1.to",
                 &receipt_bytes,
             ),
@@ -7762,20 +7770,8 @@ mod tests {
         let outcome = validate_fixture_bundle_payloads(&payloads, 1_700_000_001, 46);
 
         assert!(outcome.is_ok(), "{outcome:?}");
-        assert!(
-            outcome
-                .context
-                .iter()
-                .any(|field| field.key == "artifact_count" && field.value == "4"),
-            "{outcome:?}"
-        );
-        assert!(
-            outcome
-                .context
-                .iter()
-                .any(|field| field.key == "linkable_artifacts" && field.value == "2"),
-            "{outcome:?}"
-        );
+        assert_context_field(&outcome, "artifact_count", "4");
+        assert_context_field(&outcome, "linkable_artifacts", "2");
         assert!(
             outcome.inputs.iter().any(|input| {
                 input.kind == "settlement_receipt"
@@ -7789,17 +7785,15 @@ mod tests {
     fn validate_fixture_bundle_payloads_rejects_single_linkable_artifact() {
         let order = replication_order();
         let order_bytes = to_bytes(&order).expect("encode order");
-        let payloads = [FixtureBundlePayloadV1::new(
-            FixtureBundlePayloadKindV1::ReplicationOrder,
+        let payloads = [BundlePayload::new(
+            BundleKind::ReplicationOrder,
             "order.to",
             &order_bytes,
         )];
 
         let outcome = validate_fixture_bundle_payloads(&payloads, 1_700_000_001, 43);
 
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-BND-001");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        assert_error_outcome(&outcome, "SFS-BND-001", CATEGORY_VALIDATION);
     }
 
     #[test]
@@ -7809,26 +7803,9 @@ mod tests {
         receipt.manifest_digest = [0x99; 32];
         receipt.provider_id = [0x10; 32];
         resign_potr_receipt(&mut receipt);
-        let order_bytes = to_bytes(&order).expect("encode order");
-        let receipt_bytes = to_bytes(&receipt).expect("encode receipt");
-        let payloads = [
-            FixtureBundlePayloadV1::new(
-                FixtureBundlePayloadKindV1::ReplicationOrder,
-                "order.to",
-                &order_bytes,
-            ),
-            FixtureBundlePayloadV1::new(
-                FixtureBundlePayloadKindV1::PotrReceipt,
-                "receipt.to",
-                &receipt_bytes,
-            ),
-        ];
+        let outcome = validate_order_receipt_bundle(&order, &receipt, 44);
 
-        let outcome = validate_fixture_bundle_payloads(&payloads, 1_700_000_001, 44);
-
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-BND-002");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        assert_error_outcome(&outcome, "SFS-BND-002", CATEGORY_VALIDATION);
     }
 
     #[test]
@@ -7838,115 +7815,47 @@ mod tests {
         receipt.manifest_digest = order.manifest_digest;
         receipt.provider_id = [0x99; 32];
         resign_potr_receipt(&mut receipt);
-        let order_bytes = to_bytes(&order).expect("encode order");
-        let receipt_bytes = to_bytes(&receipt).expect("encode receipt");
-        let payloads = [
-            FixtureBundlePayloadV1::new(
-                FixtureBundlePayloadKindV1::ReplicationOrder,
-                "order.to",
-                &order_bytes,
-            ),
-            FixtureBundlePayloadV1::new(
-                FixtureBundlePayloadKindV1::PotrReceipt,
-                "receipt.to",
-                &receipt_bytes,
-            ),
-        ];
+        let outcome = validate_order_receipt_bundle(&order, &receipt, 45);
 
-        let outcome = validate_fixture_bundle_payloads(&payloads, 1_700_000_001, 45);
-
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-BND-003");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        assert_error_outcome(&outcome, "SFS-BND-003", CATEGORY_VALIDATION);
     }
 
     #[test]
     fn validate_governance_log_node_bytes_accepts_fixture() {
         let node = governance_node();
-        let bytes = to_bytes(&node).expect("encode governance node");
-        let outcome = validate_governance_log_node_bytes(
-            &bytes,
-            "governance-node.to",
-            Some(node.node_cid.as_slice()),
-            46,
-        );
+        let outcome = node_outcome(&node, Some(node.node_cid.as_slice()), 46);
 
-        assert!(outcome.is_ok(), "{outcome:?}");
-        assert_eq!(outcome.code, "SFS-OK-000");
-        assert!(
-            outcome
-                .context
-                .iter()
-                .any(|field| field.key == "payload_kind" && field.value == "por_proof"),
-            "{outcome:?}"
-        );
+        assert_ok_outcome(&outcome);
+        assert_context_field(&outcome, "payload_kind", "por_proof");
     }
 
     #[test]
     fn validate_governance_log_node_bytes_verifies_ed25519_publisher_signature() {
-        let node = ed25519_signed_governance_node();
-        let bytes = to_bytes(&node).expect("encode governance node");
-        let outcome = validate_governance_log_node_bytes(&bytes, "governance-node.to", None, 47);
-        assert!(outcome.is_ok(), "{outcome:?}");
-
-        let mut tampered = node;
-        tampered.publisher_peer_id.extend_from_slice(b"-tampered");
-        tampered.node_cid = tampered
-            .recompute_node_cid()
-            .expect("recompute tampered governance node CID");
-        let bytes = to_bytes(&tampered).expect("encode tampered governance node");
-        let outcome =
-            validate_governance_log_node_bytes(&bytes, "tampered-governance-node.to", None, 48);
-
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-SIG-005");
-        assert_eq!(outcome.category, CATEGORY_SIGNATURE);
+        assert_signed_governance_node_detects_tamper(ed25519_signed_governance_node(), |node| {
+            node.publisher_peer_id.extend_from_slice(b"-tampered")
+        });
     }
 
     #[test]
     fn validate_governance_log_node_bytes_verifies_dilithium3_publisher_signature() {
-        let node = dilithium3_signed_governance_node();
-        let bytes = to_bytes(&node).expect("encode governance node");
-        let outcome = validate_governance_log_node_bytes(&bytes, "governance-node.to", None, 47);
-        assert!(outcome.is_ok(), "{outcome:?}");
-
-        let mut tampered = node;
-        tampered.timestamp += 1;
-        tampered.node_cid = tampered
-            .recompute_node_cid()
-            .expect("recompute tampered governance node CID");
-        let bytes = to_bytes(&tampered).expect("encode tampered governance node");
-        let outcome =
-            validate_governance_log_node_bytes(&bytes, "tampered-governance-node.to", None, 48);
-
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-SIG-005");
-        assert_eq!(outcome.category, CATEGORY_SIGNATURE);
+        assert_signed_governance_node_detects_tamper(dilithium3_signed_governance_node(), |node| {
+            node.timestamp += 1
+        });
     }
 
     #[test]
     fn validate_governance_log_node_bytes_rejects_malformed_norito() {
         let outcome = validate_governance_log_node_bytes(b"not norito", "bad-node.to", None, 47);
 
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-NORITO-001");
-        assert_eq!(outcome.category, CATEGORY_NORITO);
+        assert_error_outcome(&outcome, "SFS-NORITO-001", CATEGORY_NORITO);
     }
 
     #[test]
     fn validate_governance_log_node_bytes_rejects_cid_mismatch() {
         let node = governance_node();
-        let bytes = to_bytes(&node).expect("encode governance node");
-        let outcome = validate_governance_log_node_bytes(
-            &bytes,
-            "governance-node.to",
-            Some(b"bafywronggovernancenode"),
-            48,
-        );
+        let outcome = node_outcome(&node, Some(b"bafywronggovernancenode"), 48);
 
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-GOV-003");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        assert_error_outcome(&outcome, "SFS-GOV-003", CATEGORY_VALIDATION);
     }
 
     #[test]
@@ -7956,9 +7865,7 @@ mod tests {
         let bytes = to_bytes(&node).expect("encode governance node");
         let outcome = validate_governance_log_node_bytes(&bytes, "bad-node.to", None, 49);
 
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-GOV-001");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        assert_error_outcome(&outcome, "SFS-GOV-001", CATEGORY_VALIDATION);
     }
 
     #[test]
@@ -7970,7 +7877,6 @@ mod tests {
         let node_bytes = to_bytes(&node).expect("encode oversized governance node");
         let outcome =
             validate_governance_log_node_bytes(&node_bytes, "oversized-node.to", None, 49);
-        assert!(!outcome.is_ok());
         assert_bounded_governance_outcome(&outcome);
 
         let mut block = signed_governance_dag_block(None, None, 0, 1_700_000_300);
@@ -7978,7 +7884,6 @@ mod tests {
         let block_bytes = to_bytes(&block).expect("encode oversized governance block");
         let outcome =
             validate_governance_dag_block_bytes(&block_bytes, "oversized-block.to", None, 49);
-        assert!(!outcome.is_ok());
         assert_bounded_governance_outcome(&outcome);
 
         let (blocks, mut head) = signed_governance_dag_chain();
@@ -7999,7 +7904,6 @@ mod tests {
             &block_inputs,
             49,
         );
-        assert!(!outcome.is_ok());
         assert_bounded_governance_outcome(&outcome);
     }
 
@@ -8027,63 +7931,26 @@ mod tests {
     #[test]
     fn validate_governance_dag_block_bytes_accepts_signed_block() {
         let block = signed_governance_dag_block(None, None, 0, 1_700_000_300);
-        let bytes = to_bytes(&block).expect("encode governance DAG block");
-        let outcome = validate_governance_dag_block_bytes(
-            &bytes,
-            "governance-block.to",
-            Some(&block.block_cid),
-            50,
-        );
+        let outcome = block_outcome(&block, Some(&block.block_cid), 50);
 
-        assert!(outcome.is_ok(), "{outcome:?}");
-        assert_eq!(outcome.code, "SFS-OK-000");
-        assert!(
-            outcome
-                .context
-                .iter()
-                .any(|field| field.key == "schema" && field.value == "GovernanceDagBlockV1"),
-            "{outcome:?}"
-        );
+        assert_ok_outcome(&outcome);
+        assert_context_field(&outcome, "schema", "GovernanceDagBlockV1");
     }
 
     #[test]
     fn validate_governance_dag_block_bytes_rejects_cid_mismatch() {
         let block = signed_governance_dag_block(None, None, 0, 1_700_000_300);
-        let bytes = to_bytes(&block).expect("encode governance DAG block");
-        let outcome = validate_governance_dag_block_bytes(
-            &bytes,
-            "governance-block.to",
-            Some(&[0xFF; 32]),
-            51,
-        );
+        let outcome = block_outcome(&block, Some(&[0xFF; 32]), 51);
 
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-GOV-004");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        assert_error_outcome(&outcome, "SFS-GOV-004", CATEGORY_VALIDATION);
     }
 
     #[test]
     fn validate_governance_dag_head_chain_bytes_accepts_signed_head() {
         let (blocks, head) = signed_governance_dag_chain();
-        let head_bytes = to_bytes(&head).expect("encode governance DAG head");
-        let block_bytes: Vec<Vec<u8>> = blocks
-            .iter()
-            .map(|block| to_bytes(block).expect("encode governance DAG block"))
-            .collect();
-        let block_refs: Vec<(&[u8], String)> = block_bytes
-            .iter()
-            .enumerate()
-            .map(|(index, bytes)| (bytes.as_slice(), format!("governance-block-{index}.to")))
-            .collect();
-        let outcome = validate_governance_dag_head_chain_bytes(
-            &head_bytes,
-            "governance-head.to",
-            &block_refs,
-            52,
-        );
+        let outcome = governance_chain_outcome(&blocks, &head, 52);
 
-        assert!(outcome.is_ok(), "{outcome:?}");
-        assert_eq!(outcome.code, "SFS-OK-000");
+        assert_ok_outcome(&outcome);
     }
 
     #[test]
@@ -8091,26 +7958,9 @@ mod tests {
         let (blocks, mut head) = signed_governance_dag_chain();
         head.block_count += 1;
         sign_governance_dag_head(&mut head, &[0xC7; 32]);
-        let head_bytes = to_bytes(&head).expect("encode governance DAG head");
-        let block_bytes: Vec<Vec<u8>> = blocks
-            .iter()
-            .map(|block| to_bytes(block).expect("encode governance DAG block"))
-            .collect();
-        let block_refs: Vec<(&[u8], String)> = block_bytes
-            .iter()
-            .enumerate()
-            .map(|(index, bytes)| (bytes.as_slice(), format!("governance-block-{index}.to")))
-            .collect();
-        let outcome = validate_governance_dag_head_chain_bytes(
-            &head_bytes,
-            "governance-head.to",
-            &block_refs,
-            53,
-        );
+        let outcome = governance_chain_outcome(&blocks, &head, 53);
 
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-GOV-008");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        assert_error_outcome(&outcome, "SFS-GOV-008", CATEGORY_VALIDATION);
     }
 
     #[test]
@@ -8123,26 +7973,9 @@ mod tests {
             .checked_sub(1)
             .expect("fixture tip timestamp is positive");
         sign_governance_dag_head(&mut head, &[0xC7; 32]);
-        let head_bytes = to_bytes(&head).expect("encode governance DAG head");
-        let block_bytes = blocks
-            .iter()
-            .map(|block| to_bytes(block).expect("encode governance DAG block"))
-            .collect::<Vec<_>>();
-        let block_refs = block_bytes
-            .iter()
-            .enumerate()
-            .map(|(index, bytes)| (bytes.as_slice(), format!("governance-block-{index}.to")))
-            .collect::<Vec<_>>();
-        let outcome = validate_governance_dag_head_chain_bytes(
-            &head_bytes,
-            "governance-head.to",
-            &block_refs,
-            53,
-        );
+        let outcome = governance_chain_outcome(&blocks, &head, 53);
 
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-GOV-008");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        assert_error_outcome(&outcome, "SFS-GOV-008", CATEGORY_VALIDATION);
     }
 
     #[test]
@@ -8190,110 +8023,68 @@ mod tests {
             )))
             .unwrap_or_else(|error| panic!("read governance DAG fixture `{name}`: {error}"))
         };
-        let assert_outcome =
-            |outcome: &ValidationOutcomeV1, expected_name: &str, expected_code: &str| {
-                assert!(!outcome.is_ok(), "{outcome:?}");
-                assert_eq!(outcome.code, expected_code);
-                let actual = format!(
-                    "{}\n",
-                    norito::json::to_string_pretty(outcome).expect("encode outcome JSON")
-                );
-                let expected = String::from_utf8(read_fixture(expected_name))
-                    .expect("outcome fixture is UTF-8");
-                assert_eq!(actual, expected);
-            };
+        let assert_outcome = |outcome: &Outcome, expected_name: &str, expected_code: &str| {
+            assert!(!outcome.is_ok(), "{outcome:?}");
+            assert_eq!(outcome.code, expected_code);
+            let actual = format!(
+                "{}\n",
+                norito::json::to_string_pretty(outcome).expect("encode outcome JSON")
+            );
+            let expected =
+                String::from_utf8(read_fixture(expected_name)).expect("outcome fixture is UTF-8");
+            assert_eq!(actual, expected);
+        };
 
-        let bad_block_signature = read_fixture("dag_block_bad_signature_v1.to");
-        let outcome = validate_governance_dag_block_bytes(
-            &bad_block_signature,
-            "dag_block_bad_signature_v1.to",
-            None,
-            123,
-        );
-        assert_outcome(
-            &outcome,
-            "dag_block_bad_signature_validation_outcome_v1.json",
-            "SFS-SIG-006",
-        );
-
-        let trailing_bytes = read_fixture("dag_block_trailing_bytes_v1.to");
-        let outcome = validate_governance_dag_block_bytes(
-            &trailing_bytes,
-            "dag_block_trailing_bytes_v1.to",
-            None,
-            123,
-        );
-        assert_outcome(
-            &outcome,
-            "dag_block_trailing_bytes_validation_outcome_v1.json",
-            "SFS-NORITO-001",
-        );
+        for (input_name, expected_name, expected_code) in [
+            (
+                "dag_block_bad_signature_v1.to",
+                "dag_block_bad_signature_validation_outcome_v1.json",
+                "SFS-SIG-006",
+            ),
+            (
+                "dag_block_trailing_bytes_v1.to",
+                "dag_block_trailing_bytes_validation_outcome_v1.json",
+                "SFS-NORITO-001",
+            ),
+        ] {
+            let bytes = read_fixture(input_name);
+            let outcome = validate_governance_dag_block_bytes(&bytes, input_name, None, 123);
+            assert_outcome(&outcome, expected_name, expected_code);
+        }
 
         let root = read_fixture("dag_block_0_v1.to");
-        let child = read_fixture("dag_block_1_v1.to");
-        let canonical_blocks = [
-            (root.as_slice(), "dag_block_0_v1.to".to_owned()),
-            (child.as_slice(), "dag_block_1_v1.to".to_owned()),
-        ];
-        let bad_head_signature = read_fixture("dag_head_bad_signature_v1.to");
-        let outcome = validate_governance_dag_head_chain_bytes(
-            &bad_head_signature,
-            "dag_head_bad_signature_v1.to",
-            &canonical_blocks,
-            123,
-        );
-        assert_outcome(
-            &outcome,
-            "dag_head_bad_signature_validation_outcome_v1.json",
-            "SFS-SIG-007",
-        );
-
-        let bad_predecessor_child = read_fixture("dag_block_1_bad_predecessor_v1.to");
-        let bad_predecessor_blocks = [
-            (root.as_slice(), "dag_block_0_v1.to".to_owned()),
+        for (child_name, head_name, expected_name, expected_code) in [
             (
-                bad_predecessor_child.as_slice(),
-                "dag_block_1_bad_predecessor_v1.to".to_owned(),
+                "dag_block_1_v1.to",
+                "dag_head_bad_signature_v1.to",
+                "dag_head_bad_signature_validation_outcome_v1.json",
+                "SFS-SIG-007",
             ),
-        ];
-        let bad_predecessor_head = read_fixture("dag_head_bad_predecessor_v1.to");
-        let outcome = validate_governance_dag_head_chain_bytes(
-            &bad_predecessor_head,
-            "dag_head_bad_predecessor_v1.to",
-            &bad_predecessor_blocks,
-            123,
-        );
-        assert_outcome(
-            &outcome,
-            "dag_head_bad_predecessor_validation_outcome_v1.json",
-            "SFS-GOV-006",
-        );
+            (
+                "dag_block_1_bad_predecessor_v1.to",
+                "dag_head_bad_predecessor_v1.to",
+                "dag_head_bad_predecessor_validation_outcome_v1.json",
+                "SFS-GOV-006",
+            ),
+        ] {
+            let child = read_fixture(child_name);
+            let blocks = [
+                (root.as_slice(), "dag_block_0_v1.to".to_owned()),
+                (child.as_slice(), child_name.to_owned()),
+            ];
+            let head = read_fixture(head_name);
+            let outcome = validate_governance_dag_head_chain_bytes(&head, head_name, &blocks, 123);
+            assert_outcome(&outcome, expected_name, expected_code);
+        }
     }
 
     #[test]
     fn validate_governance_dag_head_chain_bytes_rejects_noncanonical_order() {
-        let (blocks, head) = signed_governance_dag_chain();
-        let head_bytes = to_bytes(&head).expect("encode governance DAG head");
-        let block_bytes: Vec<Vec<u8>> = blocks
-            .iter()
-            .rev()
-            .map(|block| to_bytes(block).expect("encode governance DAG block"))
-            .collect();
-        let block_refs: Vec<(&[u8], String)> = block_bytes
-            .iter()
-            .enumerate()
-            .map(|(index, bytes)| (bytes.as_slice(), format!("governance-block-{index}.to")))
-            .collect();
-        let outcome = validate_governance_dag_head_chain_bytes(
-            &head_bytes,
-            "governance-head.to",
-            &block_refs,
-            54,
-        );
+        let (mut blocks, head) = signed_governance_dag_chain();
+        blocks.reverse();
+        let outcome = governance_chain_outcome(&blocks, &head, 54);
 
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-GOV-006");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        assert_error_outcome(&outcome, "SFS-GOV-006", CATEGORY_VALIDATION);
         assert!(
             outcome
                 .context
@@ -8310,20 +8101,13 @@ mod tests {
         let bytes = to_bytes(&advert).expect("encode advert");
         let outcome =
             validate_provider_advert_bytes(&bytes, "advert.to", 1_700_000_001, 1_700_000_002);
-        assert!(outcome.is_ok(), "{outcome:?}");
-        assert_eq!(outcome.code, "SFS-OK-000");
-        let roundtrip: ValidationOutcomeV1 =
-            decode_from_bytes(&to_bytes(&outcome).expect("encode outcome"))
-                .expect("decode outcome");
-        assert_eq!(roundtrip, outcome);
+        assert_ok_outcome_roundtrips(&outcome);
     }
 
     #[test]
     fn validate_provider_advert_bytes_rejects_malformed_norito() {
         let outcome = validate_provider_advert_bytes(b"not norito", "bad.to", 1, 2);
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-NORITO-001");
-        assert_eq!(outcome.category, CATEGORY_NORITO);
+        assert_error_outcome(&outcome, "SFS-NORITO-001", CATEGORY_NORITO);
     }
 
     #[test]
@@ -8332,9 +8116,7 @@ mod tests {
         advert.expires_at = advert.issued_at + crate::MAX_ADVERT_TTL_SECS + 1;
         let bytes = to_bytes(&advert).expect("encode advert");
         let outcome = validate_provider_advert_bytes(&bytes, "expired.to", 1_700_000_001, 3);
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-POL-001");
-        assert_eq!(outcome.category, CATEGORY_POLICY);
+        assert_error_outcome(&outcome, "SFS-POL-001", CATEGORY_POLICY);
     }
 
     #[test]
@@ -8343,22 +8125,14 @@ mod tests {
         advert.signature.signature[0] ^= 0x01;
         let bytes = to_bytes(&advert).expect("encode advert");
         let outcome = validate_provider_advert_bytes(&bytes, "bad-signature.to", 1_700_000_001, 4);
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-SIG-001");
-        assert_eq!(outcome.category, CATEGORY_SIGNATURE);
+        assert_error_outcome(&outcome, "SFS-SIG-001", CATEGORY_SIGNATURE);
     }
 
     #[test]
     fn validate_provider_admission_envelope_bytes_accepts_fixture() {
         let envelope = admission_envelope();
-        let bytes = to_bytes(&envelope).expect("encode envelope");
-        let outcome = validate_provider_admission_envelope_bytes(&bytes, "envelope.to", 7);
-        assert!(outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-OK-000");
-        let roundtrip: ValidationOutcomeV1 =
-            decode_from_bytes(&to_bytes(&outcome).expect("encode outcome"))
-                .expect("decode outcome");
-        assert_eq!(roundtrip, outcome);
+        let outcome = validate_admission_fixture(&envelope, "envelope.to", 7);
+        assert_ok_outcome_roundtrips(&outcome);
     }
 
     #[test]
@@ -8373,14 +8147,8 @@ mod tests {
             "renewal.to",
             7,
         );
-        assert!(outcome.is_ok(), "{outcome:?}");
-        assert_eq!(outcome.code, "SFS-OK-000");
-        assert!(
-            outcome.context.iter().any(|field| {
-                field.key == "renewal_envelope_digest_hex" && field.value.len() == 64
-            }),
-            "{outcome:?}"
-        );
+        assert_ok_outcome(&outcome);
+        assert_context_field_len(&outcome, "renewal_envelope_digest_hex", 64);
     }
 
     #[test]
@@ -8394,9 +8162,7 @@ mod tests {
             "bad-renewal.to",
             8,
         );
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-NORITO-001");
-        assert_eq!(outcome.category, CATEGORY_NORITO);
+        assert_error_outcome(&outcome, "SFS-NORITO-001", CATEGORY_NORITO);
     }
 
     #[test]
@@ -8411,15 +8177,8 @@ mod tests {
             "revocation.to",
             9,
         );
-        assert!(outcome.is_ok(), "{outcome:?}");
-        assert_eq!(outcome.code, "SFS-OK-000");
-        assert!(
-            outcome
-                .context
-                .iter()
-                .any(|field| field.key == "envelope_digest_hex" && field.value.len() == 64),
-            "{outcome:?}"
-        );
+        assert_ok_outcome(&outcome);
+        assert_context_field_len(&outcome, "envelope_digest_hex", 64);
     }
 
     #[test]
@@ -8433,94 +8192,62 @@ mod tests {
             "bad-revocation.to",
             10,
         );
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-NORITO-001");
-        assert_eq!(outcome.category, CATEGORY_NORITO);
+        assert_error_outcome(&outcome, "SFS-NORITO-001", CATEGORY_NORITO);
     }
 
     #[test]
     fn validate_provider_admission_envelope_bytes_rejects_malformed_norito() {
         let outcome =
             validate_provider_admission_envelope_bytes(b"not norito", "bad-envelope.to", 8);
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-NORITO-001");
-        assert_eq!(outcome.category, CATEGORY_NORITO);
+        assert_error_outcome(&outcome, "SFS-NORITO-001", CATEGORY_NORITO);
     }
 
     #[test]
     fn validate_provider_admission_envelope_bytes_rejects_digest_mismatch() {
         let mut envelope = admission_envelope();
         envelope.proposal_digest[0] ^= 0x01;
-        let bytes = to_bytes(&envelope).expect("encode envelope");
-        let outcome = validate_provider_admission_envelope_bytes(&bytes, "bad-digest.to", 9);
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-VAL-007");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        let outcome = validate_admission_fixture(&envelope, "bad-digest.to", 9);
+        assert_error_outcome(&outcome, "SFS-VAL-007", CATEGORY_VALIDATION);
     }
 
     #[test]
     fn validate_provider_admission_envelope_bytes_rejects_signature_failure() {
         let mut envelope = admission_envelope();
         envelope.council_signatures[0].signature[0] ^= 0x01;
-        let bytes = to_bytes(&envelope).expect("encode envelope");
-        let outcome = validate_provider_admission_envelope_bytes(&bytes, "bad-signature.to", 10);
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-SIG-002");
-        assert_eq!(outcome.category, CATEGORY_SIGNATURE);
+        let outcome = validate_admission_fixture(&envelope, "bad-signature.to", 10);
+        assert_error_outcome(&outcome, "SFS-SIG-002", CATEGORY_SIGNATURE);
     }
 
     #[test]
     fn validate_provider_admission_envelope_bytes_rejects_retention_policy() {
         let mut envelope = admission_envelope();
         envelope.issued_at = envelope.retention_epoch + 1;
-        let bytes = to_bytes(&envelope).expect("encode envelope");
-        let outcome = validate_provider_admission_envelope_bytes(&bytes, "bad-retention.to", 11);
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-POL-004");
-        assert_eq!(outcome.category, CATEGORY_POLICY);
+        let outcome = validate_admission_fixture(&envelope, "bad-retention.to", 11);
+        assert_error_outcome(&outcome, "SFS-POL-004", CATEGORY_POLICY);
     }
 
     #[test]
     fn validate_provider_admission_envelope_bytes_rejects_structural_failure() {
         let mut envelope = admission_envelope();
         envelope.proposal.provider_id = [0; 32];
-        let bytes = to_bytes(&envelope).expect("encode envelope");
-        let outcome = validate_provider_admission_envelope_bytes(&bytes, "bad-structure.to", 12);
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-VAL-006");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        let outcome = validate_admission_fixture(&envelope, "bad-structure.to", 12);
+        assert_error_outcome(&outcome, "SFS-VAL-006", CATEGORY_VALIDATION);
     }
 
     #[test]
     fn validate_provider_admission_envelope_bytes_rejects_chunker_failure() {
         let mut envelope = admission_envelope();
         envelope.proposal.profile_id = "unknown.profile@1.0.0".to_owned();
-        let bytes = to_bytes(&envelope).expect("encode envelope");
-        let outcome = validate_provider_admission_envelope_bytes(&bytes, "bad-chunker.to", 13);
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-VAL-003");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        let outcome = validate_admission_fixture(&envelope, "bad-chunker.to", 13);
+        assert_error_outcome(&outcome, "SFS-VAL-003", CATEGORY_VALIDATION);
     }
 
     #[test]
     fn validate_por_challenge_proof_bytes_accepts_fixtures() {
         let challenge = por_challenge();
         let proof = por_proof();
-        let challenge_bytes = to_bytes(&challenge).expect("encode challenge");
-        let proof_bytes = to_bytes(&proof).expect("encode proof");
-        let outcome = validate_por_challenge_proof_bytes(
-            &challenge_bytes,
-            &proof_bytes,
-            "challenge.to",
-            "proof.to",
-            14,
-        );
-        assert!(outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-OK-000");
-        let roundtrip: ValidationOutcomeV1 =
-            decode_from_bytes(&to_bytes(&outcome).expect("encode outcome"))
-                .expect("decode outcome");
-        assert_eq!(roundtrip, outcome);
+        let outcome = validate_por_fixture(&challenge, &proof, "challenge.to", "proof.to", 14);
+        assert_ok_outcome_roundtrips(&outcome);
     }
 
     #[test]
@@ -8534,9 +8261,7 @@ mod tests {
             "proof.to",
             15,
         );
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-NORITO-001");
-        assert_eq!(outcome.category, CATEGORY_NORITO);
+        assert_error_outcome(&outcome, "SFS-NORITO-001", CATEGORY_NORITO);
     }
 
     #[test]
@@ -8544,18 +8269,8 @@ mod tests {
         let challenge = por_challenge();
         let mut proof = por_proof();
         proof.challenge_id[0] ^= 0x01;
-        let challenge_bytes = to_bytes(&challenge).expect("encode challenge");
-        let proof_bytes = to_bytes(&proof).expect("encode proof");
-        let outcome = validate_por_challenge_proof_bytes(
-            &challenge_bytes,
-            &proof_bytes,
-            "challenge.to",
-            "bad-proof.to",
-            16,
-        );
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-POR-003");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        let outcome = validate_por_fixture(&challenge, &proof, "challenge.to", "bad-proof.to", 16);
+        assert_error_outcome(&outcome, "SFS-POR-003", CATEGORY_VALIDATION);
     }
 
     #[test]
@@ -8563,18 +8278,8 @@ mod tests {
         let challenge = por_challenge();
         let mut proof = por_proof();
         proof.submitted_at = challenge.deadline_at + 1;
-        let challenge_bytes = to_bytes(&challenge).expect("encode challenge");
-        let proof_bytes = to_bytes(&proof).expect("encode proof");
-        let outcome = validate_por_challenge_proof_bytes(
-            &challenge_bytes,
-            &proof_bytes,
-            "challenge.to",
-            "late-proof.to",
-            17,
-        );
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-POL-002");
-        assert_eq!(outcome.category, CATEGORY_POLICY);
+        let outcome = validate_por_fixture(&challenge, &proof, "challenge.to", "late-proof.to", 17);
+        assert_error_outcome(&outcome, "SFS-POL-002", CATEGORY_POLICY);
     }
 
     #[test]
@@ -8582,18 +8287,9 @@ mod tests {
         let challenge = por_challenge();
         let mut proof = por_proof();
         proof.submitted_at = challenge.issued_at - 1;
-        let challenge_bytes = to_bytes(&challenge).expect("encode challenge");
-        let proof_bytes = to_bytes(&proof).expect("encode proof");
-        let outcome = validate_por_challenge_proof_bytes(
-            &challenge_bytes,
-            &proof_bytes,
-            "challenge.to",
-            "preissued-proof.to",
-            17,
-        );
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-POL-002");
-        assert_eq!(outcome.category, CATEGORY_POLICY);
+        let outcome =
+            validate_por_fixture(&challenge, &proof, "challenge.to", "preissued-proof.to", 17);
+        assert_error_outcome(&outcome, "SFS-POL-002", CATEGORY_POLICY);
     }
 
     #[test]
@@ -8601,18 +8297,9 @@ mod tests {
         let challenge = por_challenge();
         let mut proof = por_proof();
         proof.samples[0].sample_index = challenge.sample_indices[0] + 10_000;
-        let challenge_bytes = to_bytes(&challenge).expect("encode challenge");
-        let proof_bytes = to_bytes(&proof).expect("encode proof");
-        let outcome = validate_por_challenge_proof_bytes(
-            &challenge_bytes,
-            &proof_bytes,
-            "challenge.to",
-            "bad-coverage.to",
-            18,
-        );
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-POR-001");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        let outcome =
+            validate_por_fixture(&challenge, &proof, "challenge.to", "bad-coverage.to", 18);
+        assert_error_outcome(&outcome, "SFS-POR-001", CATEGORY_VALIDATION);
     }
 
     #[test]
@@ -8620,18 +8307,9 @@ mod tests {
         let challenge = por_challenge();
         let mut proof = por_proof();
         proof.samples.swap(0, 1);
-        let challenge_bytes = to_bytes(&challenge).expect("encode challenge");
-        let proof_bytes = to_bytes(&proof).expect("encode proof");
-        let outcome = validate_por_challenge_proof_bytes(
-            &challenge_bytes,
-            &proof_bytes,
-            "challenge.to",
-            "reordered-proof.to",
-            18,
-        );
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-POR-001");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        let outcome =
+            validate_por_fixture(&challenge, &proof, "challenge.to", "reordered-proof.to", 18);
+        assert_error_outcome(&outcome, "SFS-POR-001", CATEGORY_VALIDATION);
     }
 
     #[test]
@@ -8639,18 +8317,9 @@ mod tests {
         let challenge = por_challenge();
         let mut proof = por_proof();
         proof.signature.signature[0] ^= 0x80;
-        let challenge_bytes = to_bytes(&challenge).expect("encode challenge");
-        let proof_bytes = to_bytes(&proof).expect("encode proof");
-        let outcome = validate_por_challenge_proof_bytes(
-            &challenge_bytes,
-            &proof_bytes,
-            "challenge.to",
-            "forged-proof.to",
-            18,
-        );
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-SIG-008");
-        assert_eq!(outcome.category, CATEGORY_SIGNATURE);
+        let outcome =
+            validate_por_fixture(&challenge, &proof, "challenge.to", "forged-proof.to", 18);
+        assert_error_outcome(&outcome, "SFS-SIG-008", CATEGORY_SIGNATURE);
     }
 
     #[test]
@@ -8658,18 +8327,8 @@ mod tests {
         let mut challenge = por_challenge();
         let proof = por_proof();
         challenge.chunking_profile = "unknown.profile@1.0.0".to_owned();
-        let challenge_bytes = to_bytes(&challenge).expect("encode challenge");
-        let proof_bytes = to_bytes(&proof).expect("encode proof");
-        let outcome = validate_por_challenge_proof_bytes(
-            &challenge_bytes,
-            &proof_bytes,
-            "bad-challenge.to",
-            "proof.to",
-            19,
-        );
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-VAL-003");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        let outcome = validate_por_fixture(&challenge, &proof, "bad-challenge.to", "proof.to", 19);
+        assert_error_outcome(&outcome, "SFS-VAL-003", CATEGORY_VALIDATION);
     }
 
     #[test]
@@ -8677,40 +8336,21 @@ mod tests {
         let challenge = por_challenge();
         let mut proof = por_proof();
         proof.auth_path.clear();
-        let challenge_bytes = to_bytes(&challenge).expect("encode challenge");
-        let proof_bytes = to_bytes(&proof).expect("encode proof");
-        let outcome = validate_por_challenge_proof_bytes(
-            &challenge_bytes,
-            &proof_bytes,
-            "challenge.to",
-            "bad-proof.to",
-            20,
-        );
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-VAL-009");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        let outcome = validate_por_fixture(&challenge, &proof, "challenge.to", "bad-proof.to", 20);
+        assert_error_outcome(&outcome, "SFS-VAL-009", CATEGORY_VALIDATION);
     }
 
     #[test]
     fn validate_potr_receipt_bytes_accepts_valid_receipt() {
         let receipt = potr_receipt();
-        let bytes = to_bytes(&receipt).expect("encode receipt");
-        let outcome =
-            validate_potr_receipt_bytes(&bytes, "receipt.to", Some(ProofStreamTier::Hot), 21);
-        assert!(outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-OK-000");
-        let roundtrip: ValidationOutcomeV1 =
-            decode_from_bytes(&to_bytes(&outcome).expect("encode outcome"))
-                .expect("decode outcome");
-        assert_eq!(roundtrip, outcome);
+        let outcome = validate_potr_fixture(&receipt, "receipt.to", Some(ProofStreamTier::Hot), 21);
+        assert_ok_outcome_roundtrips(&outcome);
     }
 
     #[test]
     fn validate_potr_receipt_bytes_rejects_malformed_norito() {
         let outcome = validate_potr_receipt_bytes(b"not norito", "bad-receipt.to", None, 22);
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-NORITO-001");
-        assert_eq!(outcome.category, CATEGORY_NORITO);
+        assert_error_outcome(&outcome, "SFS-NORITO-001", CATEGORY_NORITO);
     }
 
     #[test]
@@ -8719,11 +8359,8 @@ mod tests {
         receipt.latency_ms = receipt.deadline_ms + 1;
         receipt.responded_at_ms = receipt.requested_at_ms + u64::from(receipt.latency_ms);
         receipt.recorded_at_ms = receipt.responded_at_ms + 100;
-        let bytes = to_bytes(&receipt).expect("encode receipt");
-        let outcome = validate_potr_receipt_bytes(&bytes, "late-receipt.to", None, 23);
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-POTR-001");
-        assert_eq!(outcome.category, CATEGORY_POLICY);
+        let outcome = validate_potr_fixture(&receipt, "late-receipt.to", None, 23);
+        assert_error_outcome(&outcome, "SFS-POTR-001", CATEGORY_POLICY);
     }
 
     #[test]
@@ -8734,51 +8371,32 @@ mod tests {
             public_key: vec![0u8; 16],
             signature: vec![0u8; 32],
         });
-        let bytes = to_bytes(&receipt).expect("encode receipt");
-        let outcome = validate_potr_receipt_bytes(&bytes, "bad-signature.to", None, 24);
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-SIG-003");
-        assert_eq!(outcome.category, CATEGORY_SIGNATURE);
+        let outcome = validate_potr_fixture(&receipt, "bad-signature.to", None, 24);
+        assert_error_outcome(&outcome, "SFS-SIG-003", CATEGORY_SIGNATURE);
     }
 
     #[test]
     fn validate_potr_receipt_bytes_rejects_tier_mismatch() {
         let receipt = potr_receipt();
-        let bytes = to_bytes(&receipt).expect("encode receipt");
         let outcome =
-            validate_potr_receipt_bytes(&bytes, "wrong-tier.to", Some(ProofStreamTier::Warm), 25);
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-POTR-002");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+            validate_potr_fixture(&receipt, "wrong-tier.to", Some(ProofStreamTier::Warm), 25);
+        assert_error_outcome(&outcome, "SFS-POTR-002", CATEGORY_VALIDATION);
     }
 
     #[test]
     fn validate_potr_receipt_bytes_rejects_structural_failure() {
         let mut receipt = potr_receipt();
         receipt.range_start = receipt.range_end + 1;
-        let bytes = to_bytes(&receipt).expect("encode receipt");
-        let outcome = validate_potr_receipt_bytes(&bytes, "bad-range.to", None, 26);
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-VAL-010");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        let outcome = validate_potr_fixture(&receipt, "bad-range.to", None, 26);
+        assert_error_outcome(&outcome, "SFS-VAL-010", CATEGORY_VALIDATION);
     }
 
     #[test]
     fn validate_repair_payload_bytes_accepts_task_record() {
         let task = repair_task_record();
         let bytes = to_bytes(&task).expect("encode task");
-        let outcome = validate_repair_payload_bytes(
-            RepairValidationPayloadKindV1::TaskRecord,
-            &bytes,
-            "repair-task.to",
-            27,
-        );
-        assert!(outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-OK-000");
-        let roundtrip: ValidationOutcomeV1 =
-            decode_from_bytes(&to_bytes(&outcome).expect("encode outcome"))
-                .expect("decode outcome");
-        assert_eq!(roundtrip, outcome);
+        let outcome = repair_outcome(RepairKind::TaskRecord, &bytes, "repair-task.to", 27);
+        assert_ok_outcome_roundtrips(&outcome);
     }
 
     #[test]
@@ -8797,15 +8415,13 @@ mod tests {
             Err(norito::Error::NonCanonicalEncoding)
         ));
 
-        let outcome = validate_repair_payload_bytes(
-            RepairValidationPayloadKindV1::TaskRecord,
+        let outcome = repair_outcome(
+            RepairKind::TaskRecord,
             &bytes,
             "alternate-layout-repair-task.to",
             28,
         );
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-NORITO-001");
-        assert_eq!(outcome.category, CATEGORY_NORITO);
+        assert_error_outcome(&outcome, "SFS-NORITO-001", CATEGORY_NORITO);
     }
 
     #[test]
@@ -8819,34 +8435,24 @@ mod tests {
             failure_kind: RepairPdpFailureKindV1::InvalidProof,
         });
         let bytes = to_bytes(&evidence).expect("encode PDP repair evidence");
-        let outcome = validate_repair_payload_bytes(
-            RepairValidationPayloadKindV1::Evidence,
-            &bytes,
-            "pdp-repair-evidence.to",
-            28,
-        );
+        let outcome = repair_outcome(RepairKind::Evidence, &bytes, "pdp-repair-evidence.to", 28);
 
         assert!(outcome.is_ok(), "{outcome:?}");
         assert!(
-            outcome
-                .context
-                .iter()
-                .any(|field| field.key == "cause" && field.value == "pdp_failure"),
+            context_has(&outcome.context, "cause", "pdp_failure"),
             "PDP repair evidence must retain its stable reference label"
         );
     }
 
     #[test]
     fn validate_repair_payload_bytes_rejects_malformed_norito() {
-        let outcome = validate_repair_payload_bytes(
-            RepairValidationPayloadKindV1::TaskRecord,
+        let outcome = repair_outcome(
+            RepairKind::TaskRecord,
             b"not norito",
             "bad-repair-task.to",
             29,
         );
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-NORITO-001");
-        assert_eq!(outcome.category, CATEGORY_NORITO);
+        assert_error_outcome(&outcome, "SFS-NORITO-001", CATEGORY_NORITO);
     }
 
     #[test]
@@ -8858,29 +8464,21 @@ mod tests {
             proof_digest: None,
         });
         let bytes = to_bytes(&evidence).expect("encode evidence");
-        let outcome = validate_repair_payload_bytes(
-            RepairValidationPayloadKindV1::Evidence,
-            &bytes,
-            "bad-evidence.to",
-            30,
-        );
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-REP-001", "{outcome:?}");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        let outcome = repair_outcome(RepairKind::Evidence, &bytes, "bad-evidence.to", 30);
+        assert_error_outcome(&outcome, "SFS-REP-001", CATEGORY_VALIDATION);
     }
 
     #[test]
     fn validate_hedging_payload_bytes_accepts_billing_statement() {
         let statement = billing_statement();
         let bytes = to_bytes(&statement).expect("encode billing statement");
-        let outcome = validate_hedging_payload_bytes(
-            HedgingValidationPayloadKindV1::BillingStatement,
+        let outcome = hedging_outcome(
+            HedgingKind::BillingStatement,
             &bytes,
             "billing-statement.to",
             31,
         );
-        assert!(outcome.is_ok(), "{outcome:?}");
-        assert_eq!(outcome.code, "SFS-OK-000");
+        assert_ok_outcome(&outcome);
         assert!(outcome.context.iter().any(|field| {
             field.key == "statement_id_hex" && field.value == hex::encode(statement.statement_id)
         }));
@@ -8895,64 +8493,45 @@ mod tests {
         let mut line = statement.lines[0].clone();
         line.xor_amount = exact.clone();
         let line_context = billing_line_item_context(&line);
-        assert!(
-            line_context
-                .iter()
-                .any(|field| { field.key == "xor_amount" && field.value == "0.0000001" })
-        );
+        assert!(context_has(&line_context, "xor_amount", "0.0000001"));
 
         statement.total_debit_xor = exact.clone();
         statement.total_credit_xor = exact.clone();
         statement.net_due_xor = exact;
         let statement_context = billing_statement_context(&statement);
         for key in ["total_debit_xor", "total_credit_xor", "net_due_xor"] {
-            assert!(
-                statement_context
-                    .iter()
-                    .any(|field| { field.key == key && field.value == "0.0000001" })
-            );
+            assert!(context_has(&statement_context, key, "0.0000001"));
         }
     }
 
     #[test]
     fn validate_hedging_payload_bytes_rejects_malformed_norito() {
-        let outcome = validate_hedging_payload_bytes(
-            HedgingValidationPayloadKindV1::BillingStatement,
+        let outcome = hedging_outcome(
+            HedgingKind::BillingStatement,
             b"not norito",
             "bad-billing-statement.to",
             32,
         );
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-NORITO-001");
-        assert_eq!(outcome.category, CATEGORY_NORITO);
+        assert_error_outcome(&outcome, "SFS-NORITO-001", CATEGORY_NORITO);
     }
 
     #[test]
     fn validate_hedging_payload_bytes_rejects_oversized_and_noncanonical_archives() {
         let oversized = vec![0_u8; crate::HEDGING_SMALL_PAYLOAD_MAX_CANONICAL_BYTES_V1 + 1];
-        let outcome = validate_hedging_payload_bytes(
-            HedgingValidationPayloadKindV1::PriceFeed,
-            &oversized,
-            "oversized-feed.to",
-            32,
-        );
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-NORITO-001");
-        assert_eq!(outcome.category, CATEGORY_NORITO);
+        let outcome = hedging_outcome(HedgingKind::PriceFeed, &oversized, "oversized-feed.to", 32);
+        assert_error_outcome(&outcome, "SFS-NORITO-001", CATEGORY_NORITO);
         assert!(outcome.message.contains("maximum canonical size"));
 
         let mut noncanonical =
             to_bytes(&hedging_feed("primary", "1", 1_790)).expect("encode canonical hedging feed");
         noncanonical.push(0);
-        let outcome = validate_hedging_payload_bytes(
-            HedgingValidationPayloadKindV1::PriceFeed,
+        let outcome = hedging_outcome(
+            HedgingKind::PriceFeed,
             &noncanonical,
             "noncanonical-feed.to",
             32,
         );
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-NORITO-001");
-        assert_eq!(outcome.category, CATEGORY_NORITO);
+        assert_error_outcome(&outcome, "SFS-NORITO-001", CATEGORY_NORITO);
     }
 
     #[test]
@@ -8962,15 +8541,13 @@ mod tests {
         decision.decision_id =
             crate::reference_price_decision_id_v1(&decision).expect("derive tampered decision id");
         let bytes = to_bytes(&decision).expect("encode stale decision");
-        let outcome = validate_hedging_payload_bytes(
-            HedgingValidationPayloadKindV1::ReferencePriceDecision,
+        let outcome = hedging_outcome(
+            HedgingKind::ReferencePriceDecision,
             &bytes,
             "stale-decision.to",
             33,
         );
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-POL-020", "{outcome:?}");
-        assert_eq!(outcome.category, CATEGORY_POLICY);
+        assert_error_outcome(&outcome, "SFS-POL-020", CATEGORY_POLICY);
     }
 
     #[test]
@@ -8978,48 +8555,39 @@ mod tests {
         let (credential, root, revocations) = signed_pop_material();
 
         let credential_bytes = to_bytes(&credential).expect("encode PoP credential");
-        let outcome = validate_pop_payload_bytes(
-            PopValidationPayloadKindV1::Credential,
+        let outcome = pop_outcome(
+            PopKind::Credential,
             &credential_bytes,
             "pop-credential.to",
             31,
         );
-        assert!(outcome.is_ok(), "{outcome:?}");
-        assert_eq!(outcome.code, "SFS-OK-000");
+        assert_ok_outcome(&outcome);
         assert!(outcome.context.iter().any(|field| {
             field.key == "credential_id_hex" && field.value == hex::encode(credential.credential_id)
         }));
 
         let root_bytes = to_bytes(&root).expect("encode PoP commitment root");
-        let outcome = validate_pop_payload_bytes(
-            PopValidationPayloadKindV1::CommitmentRoot,
-            &root_bytes,
-            "pop-root.to",
-            31,
-        );
-        assert!(outcome.is_ok(), "{outcome:?}");
-        assert_eq!(outcome.code, "SFS-OK-000");
+        let outcome = pop_outcome(PopKind::CommitmentRoot, &root_bytes, "pop-root.to", 31);
+        assert_ok_outcome(&outcome);
 
         let revocation_bytes = to_bytes(&revocations).expect("encode PoP revocations");
-        let outcome = validate_pop_payload_bytes(
-            PopValidationPayloadKindV1::RevocationList,
+        let outcome = pop_outcome(
+            PopKind::RevocationList,
             &revocation_bytes,
             "pop-revocations.to",
             31,
         );
-        assert!(outcome.is_ok(), "{outcome:?}");
-        assert_eq!(outcome.code, "SFS-OK-000");
+        assert_ok_outcome(&outcome);
 
         let bundle = issued_pop_bundle();
         let bundle_bytes = to_bytes(&bundle).expect("encode PoP issued bundle");
-        let outcome = validate_pop_payload_bytes(
-            PopValidationPayloadKindV1::IssuedCredentialBundle,
+        let outcome = pop_outcome(
+            PopKind::IssuedCredentialBundle,
             &bundle_bytes,
             "pop-issued-bundle.to",
             31,
         );
-        assert!(outcome.is_ok(), "{outcome:?}");
-        assert_eq!(outcome.code, "SFS-OK-000");
+        assert_ok_outcome(&outcome);
         assert!(outcome.context.iter().any(|field| {
             field.key == "revocation_list_version"
                 && field.value == bundle.revocation_list.list_version.to_string()
@@ -9029,8 +8597,8 @@ mod tests {
     #[test]
     fn validate_pop_payload_bytes_accepts_request_and_proof_shapes() {
         let enrollment_bytes = to_bytes(&pop_enrollment()).expect("encode PoP enrollment");
-        let outcome = validate_pop_payload_bytes(
-            PopValidationPayloadKindV1::EnrollmentRequest,
+        let outcome = pop_outcome(
+            PopKind::EnrollmentRequest,
             &enrollment_bytes,
             "pop-enrollment.to",
             32,
@@ -9038,8 +8606,8 @@ mod tests {
         assert!(outcome.is_ok(), "{outcome:?}");
 
         let renewal_bytes = to_bytes(&pop_renewal()).expect("encode PoP renewal");
-        let outcome = validate_pop_payload_bytes(
-            PopValidationPayloadKindV1::RenewalRequest,
+        let outcome = pop_outcome(
+            PopKind::RenewalRequest,
             &renewal_bytes,
             "pop-renewal.to",
             32,
@@ -9048,12 +8616,7 @@ mod tests {
 
         let proof = pop_membership_proof();
         let proof_bytes = to_bytes(&proof).expect("encode PoP proof");
-        let outcome = validate_pop_payload_bytes(
-            PopValidationPayloadKindV1::MembershipProof,
-            &proof_bytes,
-            "pop-proof.to",
-            32,
-        );
+        let outcome = pop_outcome(PopKind::MembershipProof, &proof_bytes, "pop-proof.to", 32);
         assert!(outcome.is_ok(), "{outcome:?}");
         assert!(
             outcome
@@ -9079,22 +8642,20 @@ mod tests {
 
     #[test]
     fn validate_pop_payload_bytes_rejects_malformed_norito() {
-        let outcome = validate_pop_payload_bytes(
-            PopValidationPayloadKindV1::Credential,
+        let outcome = pop_outcome(
+            PopKind::Credential,
             b"not norito",
             "bad-pop-credential.to",
             33,
         );
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-NORITO-001");
-        assert_eq!(outcome.category, CATEGORY_NORITO);
+        assert_error_outcome(&outcome, "SFS-NORITO-001", CATEGORY_NORITO);
     }
 
     #[test]
     fn validate_pop_payload_bytes_rejects_oversize_and_noncanonical_archives() {
         let oversized = vec![0u8; POP_REFERENCE_PAYLOAD_MAX_BYTES_V1 + 1];
-        let outcome = validate_pop_payload_bytes(
-            PopValidationPayloadKindV1::EnrollmentRequest,
+        let outcome = pop_outcome(
+            PopKind::EnrollmentRequest,
             &oversized,
             "oversized-pop-enrollment.to",
             33,
@@ -9107,8 +8668,8 @@ mod tests {
             Some(norito::CompressionConfig::default()),
         )
         .expect("encode noncanonical compressed PoP enrollment");
-        let outcome = validate_pop_payload_bytes(
-            PopValidationPayloadKindV1::EnrollmentRequest,
+        let outcome = pop_outcome(
+            PopKind::EnrollmentRequest,
             &compressed,
             "compressed-pop-enrollment.to",
             33,
@@ -9126,52 +8687,35 @@ mod tests {
         // a malformed Pasta scalar.
         credential.credential_id = pop_scalar(0x99);
         let bytes = to_bytes(&credential).expect("encode tampered credential");
-        let outcome = validate_pop_payload_bytes(
-            PopValidationPayloadKindV1::Credential,
-            &bytes,
-            "bad-pop-signature.to",
-            34,
-        );
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-SIG-009", "{outcome:?}");
-        assert_eq!(outcome.category, CATEGORY_SIGNATURE);
+        let outcome = pop_outcome(PopKind::Credential, &bytes, "bad-pop-signature.to", 34);
+        assert_error_outcome(&outcome, "SFS-SIG-009", CATEGORY_SIGNATURE);
     }
 
     #[test]
     fn validate_orderbook_payload_bytes_accepts_order_request() {
         let order = orderbook_order_request();
-        let bytes = to_bytes(&order).expect("encode orderbook order request");
-        let outcome = validate_orderbook_payload_bytes(
-            OrderbookValidationPayloadKindV1::OrderRequest,
-            &bytes,
-            "orderbook-order.to",
-            32,
-        );
+        let outcome = order_request_outcome(&order, "orderbook-order.to", 32);
 
-        assert!(outcome.is_ok(), "{outcome:?}");
-        assert_eq!(outcome.code, "SFS-OK-000");
+        assert_ok_outcome(&outcome);
         assert!(
             outcome.context.iter().any(|field| {
                 field.key == "order_id_hex" && field.value == hex::encode(order.order_id)
             }),
             "{outcome:?}"
         );
-        let roundtrip: ValidationOutcomeV1 =
-            decode_from_bytes(&to_bytes(&outcome).expect("encode outcome"))
-                .expect("decode outcome");
-        assert_eq!(roundtrip, outcome);
+        assert_outcome_roundtrips(&outcome);
     }
 
     #[test]
     fn validate_orderbook_payload_bytes_accepts_signed_cancel_and_receipt() {
         let cases = [
             (
-                OrderbookValidationPayloadKindV1::OrderCancel,
+                OrderbookKind::OrderCancel,
                 to_bytes(&orderbook_order_cancel()).expect("encode signed order cancellation"),
                 "orderbook-cancel.to",
             ),
             (
-                OrderbookValidationPayloadKindV1::SettlementReceipt,
+                OrderbookKind::SettlementReceipt,
                 to_bytes(&orderbook_settlement_receipt())
                     .expect("encode signed settlement receipt"),
                 "settlement-receipt.to",
@@ -9179,7 +8723,7 @@ mod tests {
         ];
 
         for (kind, bytes, label) in cases {
-            let outcome = validate_orderbook_payload_bytes(kind, &bytes, label, 32);
+            let outcome = orderbook_outcome(kind, &bytes, label, 32);
             assert!(outcome.is_ok(), "{kind:?}: {outcome:?}");
             assert_eq!(outcome.code, "SFS-OK-000", "{kind:?}: {outcome:?}");
         }
@@ -9196,7 +8740,7 @@ mod tests {
         let order_bytes =
             to_bytes(&orderbook_order_request()).expect("encode orderbook order request");
         let signed_order_bytes = sign_orderbook_payload_bytes_ed25519_v1(
-            OrderbookValidationPayloadKindV1::OrderRequest,
+            OrderbookKind::OrderRequest,
             &order_bytes,
             &seed,
         )
@@ -9208,7 +8752,7 @@ mod tests {
 
         let cancel_bytes = to_bytes(&orderbook_order_cancel()).expect("encode orderbook cancel");
         let signed_cancel_bytes = sign_orderbook_payload_bytes_ed25519_v1(
-            OrderbookValidationPayloadKindV1::OrderCancel,
+            OrderbookKind::OrderCancel,
             &cancel_bytes,
             &seed,
         )
@@ -9221,7 +8765,7 @@ mod tests {
         let receipt_bytes =
             to_bytes(&orderbook_settlement_receipt()).expect("encode settlement receipt");
         let signed_receipt_bytes = sign_orderbook_payload_bytes_ed25519_v1(
-            OrderbookValidationPayloadKindV1::SettlementReceipt,
+            OrderbookKind::SettlementReceipt,
             &receipt_bytes,
             &seed,
         )
@@ -9285,19 +8829,7 @@ mod tests {
         crate::verify_order_cancel_signature_v1(&cancel).expect("valid built order cancel");
 
         let receipt_bytes = build_signed_orderbook_settlement_receipt_bytes_ed25519_v1(
-            OrderbookSettlementReceiptFieldsV1 {
-                receipt_id: [0x07; 32],
-                channel_id: [0x05; 32],
-                trade_id: [0x04; 32],
-                range_start: 10,
-                range_end: 42,
-                chunk_hash: [0x08; 32],
-                bytes_delivered: 32,
-                xor_debited: "0.0001".parse().expect("canonical XOR quantity"),
-                provider_credit: "0.00009".parse().expect("canonical XOR quantity"),
-                fee_amount: "0.00001".parse().expect("canonical XOR quantity"),
-                issued_at_unix: 1_800_000_200,
-            },
+            settlement_receipt_fields("0.00009"),
             &seed,
         )
         .expect("build signed settlement receipt");
@@ -9314,21 +8846,7 @@ mod tests {
         let owner_account = vec![0x44; crate::ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1];
         let order_id = crate::derive_orderbook_order_id_v1(&owner_account, 1);
         let order_bytes = build_signed_orderbook_order_request_bytes_ed25519_v1(
-            OrderbookOrderRequestFieldsV1 {
-                side: OrderSideV1::Bid,
-                tier: OrderTierV1::Hot,
-                price_per_gib: "0.000001"
-                    .parse()
-                    .expect("legacy micro-XOR price is representable"),
-                quantity_gib: 1,
-                remaining_gib: 1,
-                owner_account: owner_account.clone(),
-                provider_id: None,
-                expiry_unix: 1,
-                nonce: 1,
-                maker_fee_bps: 0,
-                taker_fee_bps: 0,
-            },
+            minimal_orderbook_request_fields(owner_account.clone()),
             &seed,
         )
         .expect("maximum-length owner request must build");
@@ -9358,21 +8876,7 @@ mod tests {
     fn field_level_orderbook_builders_reject_oversized_owner_before_key_or_id_use() {
         let owner_account = vec![0x44; crate::ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1 + 1];
         let request_err = build_signed_orderbook_order_request_bytes_ed25519_v1(
-            OrderbookOrderRequestFieldsV1 {
-                side: OrderSideV1::Bid,
-                tier: OrderTierV1::Hot,
-                price_per_gib: "0.000001"
-                    .parse()
-                    .expect("legacy micro-XOR price is representable"),
-                quantity_gib: 1,
-                remaining_gib: 1,
-                owner_account: owner_account.clone(),
-                provider_id: None,
-                expiry_unix: 1,
-                nonce: 1,
-                maker_fee_bps: 0,
-                taker_fee_bps: 0,
-            },
+            minimal_orderbook_request_fields(owner_account.clone()),
             &[0xB7; 31],
         )
         .expect_err("oversized request owner must fail before signing-key parsing");
@@ -9400,19 +8904,7 @@ mod tests {
     #[test]
     fn build_signed_orderbook_payload_bytes_ed25519_v1_rejects_invalid_fields() {
         let err = build_signed_orderbook_settlement_receipt_bytes_ed25519_v1(
-            OrderbookSettlementReceiptFieldsV1 {
-                receipt_id: [0x07; 32],
-                channel_id: [0x05; 32],
-                trade_id: [0x04; 32],
-                range_start: 10,
-                range_end: 42,
-                chunk_hash: [0x08; 32],
-                bytes_delivered: 32,
-                xor_debited: "0.0001".parse().expect("canonical XOR quantity"),
-                provider_credit: "0.000091".parse().expect("canonical XOR quantity"),
-                fee_amount: "0.00001".parse().expect("canonical XOR quantity"),
-                issued_at_unix: 1_800_000_200,
-            },
+            settlement_receipt_fields("0.000091"),
             &[0xB7; 32],
         )
         .expect_err("imbalanced settlement receipt must fail");
@@ -9426,7 +8918,7 @@ mod tests {
 
         assert_eq!(
             sign_orderbook_payload_bytes_ed25519_v1(
-                OrderbookValidationPayloadKindV1::OrderRequest,
+                OrderbookKind::OrderRequest,
                 &order_bytes,
                 &[0xB7; 31],
             ),
@@ -9434,7 +8926,7 @@ mod tests {
         );
         assert_eq!(
             sign_orderbook_payload_bytes_ed25519_v1(
-                OrderbookValidationPayloadKindV1::OrderRequest,
+                OrderbookKind::OrderRequest,
                 &order_bytes,
                 &[0; 32],
             ),
@@ -9448,47 +8940,43 @@ mod tests {
 
         assert_eq!(
             sign_orderbook_payload_bytes_ed25519_v1(
-                OrderbookValidationPayloadKindV1::TradeEvent,
+                OrderbookKind::TradeEvent,
                 &trade_bytes,
                 &[0xB7; 32],
             ),
             Err(OrderbookPayloadSigningError::UnsupportedPayloadKind {
-                kind: OrderbookValidationPayloadKindV1::TradeEvent
+                kind: OrderbookKind::TradeEvent
             })
         );
     }
 
     #[test]
     fn validate_orderbook_payload_bytes_rejects_malformed_norito() {
-        let outcome = validate_orderbook_payload_bytes(
-            OrderbookValidationPayloadKindV1::SettlementReceipt,
+        let outcome = orderbook_outcome(
+            OrderbookKind::SettlementReceipt,
             b"not norito",
             "bad-receipt.to",
             33,
         );
 
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-NORITO-001");
-        assert_eq!(outcome.category, CATEGORY_NORITO);
+        assert_error_outcome(&outcome, "SFS-NORITO-001", CATEGORY_NORITO);
     }
 
     #[test]
     fn orderbook_reference_and_signing_paths_reject_oversized_archive() {
         let archive = vec![0_u8; crate::ORDERBOOK_PAYLOAD_MAX_CANONICAL_BYTES_V1 + 1];
-        let outcome = validate_orderbook_payload_bytes(
-            OrderbookValidationPayloadKindV1::OrderRequest,
+        let outcome = orderbook_outcome(
+            OrderbookKind::OrderRequest,
             &archive,
             "oversized-order.to",
             33,
         );
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-NORITO-001");
-        assert_eq!(outcome.category, CATEGORY_NORITO);
+        assert_error_outcome(&outcome, "SFS-NORITO-001", CATEGORY_NORITO);
         assert!(outcome.message.contains("maximum canonical size"));
 
         assert!(matches!(
             sign_orderbook_payload_bytes_ed25519_v1(
-                OrderbookValidationPayloadKindV1::OrderRequest,
+                OrderbookKind::OrderRequest,
                 &archive,
                 &[0xB7; 32],
             ),
@@ -9501,17 +8989,9 @@ mod tests {
     fn validate_orderbook_payload_bytes_rejects_policy_failure() {
         let mut order = orderbook_order_request();
         order.nonce = 0;
-        let bytes = to_bytes(&order).expect("encode orderbook order request");
-        let outcome = validate_orderbook_payload_bytes(
-            OrderbookValidationPayloadKindV1::OrderRequest,
-            &bytes,
-            "bad-orderbook-order.to",
-            34,
-        );
+        let outcome = order_request_outcome(&order, "bad-orderbook-order.to", 34);
 
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-POL-007", "{outcome:?}");
-        assert_eq!(outcome.category, CATEGORY_POLICY);
+        assert_error_outcome(&outcome, "SFS-POL-007", CATEGORY_POLICY);
     }
 
     #[test]
@@ -9521,8 +9001,8 @@ mod tests {
         order.owner_account.clone_from(&owner_account);
         order.order_id = crate::derive_orderbook_order_id_v1(&owner_account, order.nonce);
         let order_bytes = to_bytes(&order).expect("encode oversized-owner request");
-        let order_outcome = validate_orderbook_payload_bytes(
-            OrderbookValidationPayloadKindV1::OrderRequest,
+        let order_outcome = orderbook_outcome(
+            OrderbookKind::OrderRequest,
             &order_bytes,
             "oversized-owner-order.to",
             34,
@@ -9535,8 +9015,8 @@ mod tests {
         let mut cancel = orderbook_order_cancel();
         cancel.owner_account = owner_account;
         let cancel_bytes = to_bytes(&cancel).expect("encode oversized-owner cancel");
-        let cancel_outcome = validate_orderbook_payload_bytes(
-            OrderbookValidationPayloadKindV1::OrderCancel,
+        let cancel_outcome = orderbook_outcome(
+            OrderbookKind::OrderCancel,
             &cancel_bytes,
             "oversized-owner-cancel.to",
             34,
@@ -9551,17 +9031,9 @@ mod tests {
     fn validate_orderbook_payload_bytes_rejects_signature_failure() {
         let mut order = orderbook_order_request();
         order.signature.signature[0] ^= 1;
-        let bytes = to_bytes(&order).expect("encode orderbook order request");
-        let outcome = validate_orderbook_payload_bytes(
-            OrderbookValidationPayloadKindV1::OrderRequest,
-            &bytes,
-            "bad-orderbook-signature.to",
-            35,
-        );
+        let outcome = order_request_outcome(&order, "bad-orderbook-signature.to", 35);
 
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-SIG-007", "{outcome:?}");
-        assert_eq!(outcome.category, CATEGORY_SIGNATURE);
+        assert_error_outcome(&outcome, "SFS-SIG-007", CATEGORY_SIGNATURE);
     }
 
     #[test]
@@ -9599,8 +9071,8 @@ mod tests {
         let mut cancel = orderbook_order_cancel();
         cancel.signature.signature[0] ^= 1;
         let cancel_bytes = to_bytes(&cancel).expect("encode forged order cancellation");
-        let cancel_outcome = validate_orderbook_payload_bytes(
-            OrderbookValidationPayloadKindV1::OrderCancel,
+        let cancel_outcome = orderbook_outcome(
+            OrderbookKind::OrderCancel,
             &cancel_bytes,
             "bad-orderbook-cancel-signature.to",
             35,
@@ -9612,8 +9084,8 @@ mod tests {
         let mut receipt = orderbook_settlement_receipt();
         receipt.settlement_signature.signature[0] ^= 1;
         let receipt_bytes = to_bytes(&receipt).expect("encode forged settlement receipt");
-        let receipt_outcome = validate_orderbook_payload_bytes(
-            OrderbookValidationPayloadKindV1::SettlementReceipt,
+        let receipt_outcome = orderbook_outcome(
+            OrderbookKind::SettlementReceipt,
             &receipt_bytes,
             "bad-orderbook-receipt-signature.to",
             35,
@@ -9626,19 +9098,16 @@ mod tests {
     #[test]
     fn validate_orderbook_payload_bytes_rejects_settlement_imbalance() {
         let mut receipt = orderbook_settlement_receipt();
-        receipt.provider_credit = crate::XorQuantity::try_from_micro(91)
-            .expect("legacy micro-XOR value is representable");
+        receipt.provider_credit = fixture_xor(91, "legacy micro-XOR value is representable");
         let bytes = to_bytes(&receipt).expect("encode orderbook settlement receipt");
-        let outcome = validate_orderbook_payload_bytes(
-            OrderbookValidationPayloadKindV1::SettlementReceipt,
+        let outcome = orderbook_outcome(
+            OrderbookKind::SettlementReceipt,
             &bytes,
             "bad-orderbook-receipt.to",
             36,
         );
 
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-OBK-002", "{outcome:?}");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        assert_error_outcome(&outcome, "SFS-OBK-002", CATEGORY_VALIDATION);
     }
 
     #[test]
@@ -9646,12 +9115,7 @@ mod tests {
         let order = replication_order();
         let bytes = to_bytes(&order).expect("encode order");
         let outcome = validate_replication_order_bytes(&bytes, "order.to", 1_700_000_002);
-        assert!(outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-OK-000");
-        let roundtrip: ValidationOutcomeV1 =
-            decode_from_bytes(&to_bytes(&outcome).expect("encode outcome"))
-                .expect("decode outcome");
-        assert_eq!(roundtrip, outcome);
+        assert_ok_outcome_roundtrips(&outcome);
     }
 
     #[test]
@@ -9663,8 +9127,7 @@ mod tests {
         let outcome =
             validate_appeal_finance_cancel_asset_lock_bytes(&bytes, "cancel_asset_lock_v1.to", 41);
 
-        assert!(outcome.is_ok(), "{outcome:?}");
-        assert_eq!(outcome.code, "SFS-OK-000");
+        assert_ok_outcome(&outcome);
         assert_eq!(
             outcome
                 .context
@@ -9709,15 +9172,8 @@ mod tests {
         let bytes = to_bytes(&envelope).expect("encode signed order");
         let outcome = validate_signed_replication_order_bytes(&bytes, "signed-order.to", 7);
 
-        assert!(outcome.is_ok(), "{outcome:?}");
-        assert_eq!(outcome.code, "SFS-OK-000");
-        assert!(
-            outcome
-                .context
-                .iter()
-                .any(|field| field.key == "signature_algorithm" && field.value == "ed25519"),
-            "{outcome:?}"
-        );
+        assert_ok_outcome(&outcome);
+        assert_context_field(&outcome, "signature_algorithm", "ed25519");
     }
 
     #[test]
@@ -9727,17 +9183,13 @@ mod tests {
         let bytes = to_bytes(&envelope).expect("encode tampered signed order");
         let outcome = validate_signed_replication_order_bytes(&bytes, "bad-signed-order.to", 8);
 
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-SIG-006", "{outcome:?}");
-        assert_eq!(outcome.category, CATEGORY_SIGNATURE);
+        assert_error_outcome(&outcome, "SFS-SIG-006", CATEGORY_SIGNATURE);
     }
 
     #[test]
     fn validate_replication_order_bytes_rejects_malformed_norito() {
         let outcome = validate_replication_order_bytes(b"not norito", "bad.to", 2);
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-NORITO-001");
-        assert_eq!(outcome.category, CATEGORY_NORITO);
+        assert_error_outcome(&outcome, "SFS-NORITO-001", CATEGORY_NORITO);
     }
 
     #[test]
@@ -9746,9 +9198,7 @@ mod tests {
         order.manifest_digest = [0; 32];
         let bytes = to_bytes(&order).expect("encode order");
         let outcome = validate_replication_order_bytes(&bytes, "bad-digest.to", 3);
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-VAL-001");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        assert_error_outcome(&outcome, "SFS-VAL-001", CATEGORY_VALIDATION);
     }
 
     #[test]
@@ -9757,9 +9207,7 @@ mod tests {
         order.chunking_profile = "sorafs-sf1".to_owned();
         let bytes = to_bytes(&order).expect("encode order");
         let outcome = validate_replication_order_bytes(&bytes, "bad-chunker.to", 4);
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-VAL-003");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        assert_error_outcome(&outcome, "SFS-VAL-003", CATEGORY_VALIDATION);
     }
 
     #[test]
@@ -9768,9 +9216,7 @@ mod tests {
         order.deadline_at = order.issued_at;
         let bytes = to_bytes(&order).expect("encode order");
         let outcome = validate_replication_order_bytes(&bytes, "bad-deadline.to", 5);
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-POL-003");
-        assert_eq!(outcome.category, CATEGORY_POLICY);
+        assert_error_outcome(&outcome, "SFS-POL-003", CATEGORY_POLICY);
     }
 
     #[test]
@@ -9779,8 +9225,6 @@ mod tests {
         order.assignments.clear();
         let bytes = to_bytes(&order).expect("encode order");
         let outcome = validate_replication_order_bytes(&bytes, "bad-assignments.to", 6);
-        assert!(!outcome.is_ok());
-        assert_eq!(outcome.code, "SFS-VAL-005");
-        assert_eq!(outcome.category, CATEGORY_VALIDATION);
+        assert_error_outcome(&outcome, "SFS-VAL-005", CATEGORY_VALIDATION);
     }
 }

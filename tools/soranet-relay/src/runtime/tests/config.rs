@@ -2,6 +2,59 @@
 
 use super::*;
 
+fn certificate_config(fixture: &CertificateTestFixture) -> RelayConfig {
+    load_config(&format!(
+        r#"{{
+            "mode": "Entry",
+            "listen": "127.0.0.1:0",
+            "handshake": {{
+                "identity_private_key_hex": "{}",
+                "descriptor_manifest_path": "{}",
+                "certificate": {{
+                    "bundle_path": "{}",
+                    "issuer_ed25519_hex": "{}",
+                    "issuer_mldsa_hex": "{}"
+                }}
+            }}
+        }}"#,
+        fixture.identity_seed_hex,
+        fixture.manifest_file.path().display(),
+        fixture.bundle_file.path().display(),
+        fixture.issuer_ed25519_hex,
+        fixture.issuer_mldsa_hex,
+    ))
+}
+
+fn config_with_manifest(path: &Path) -> RelayConfig {
+    load_config(&format!(
+        r#"{{"mode":"Entry","listen":"127.0.0.1:0","handshake":{{"descriptor_manifest_path":"{}"}}}}"#,
+        path.display()
+    ))
+}
+
+fn pow_runtime_config(replay_path: &Path) -> RelayConfig {
+    load_config(&format!(
+        r#"{{
+            "mode":"Entry",
+            "listen":"127.0.0.1:0",
+            "pow":{{
+                "required":true,
+                "difficulty":6,
+                "max_future_skew_secs":120,
+                "min_ticket_ttl_secs":10,
+                "revocation_store_path":"{}"
+            }}
+        }}"#,
+        replay_path.display()
+    ))
+}
+
+fn key_pair_from_seed_hex(seed_hex: &str) -> KeyPair {
+    let bytes = hex::decode(seed_hex).expect("valid fixture seed hex");
+    let private = PrivateKey::from_bytes(Algorithm::Ed25519, &bytes).expect("fixture key parse");
+    KeyPair::from_private_key(private).expect("fixture keypair derive")
+}
+
 #[test]
 fn generates_self_signed_config() {
     let config = RelayRuntime::self_signed_server_config("relay.test");
@@ -47,28 +100,7 @@ fn runtime_uses_fallback_identity_when_missing() {
 #[test]
 fn runtime_loads_descriptor_commit_from_certificate() {
     let fixture = CertificateTestFixture::new();
-    let json = format!(
-        r#"{{
-            "mode": "Entry",
-            "listen": "127.0.0.1:0",
-            "handshake": {{
-                "identity_private_key_hex": "{identity_hex}",
-                "descriptor_manifest_path": "{manifest}",
-                "certificate": {{
-                    "bundle_path": "{bundle}",
-                    "issuer_ed25519_hex": "{issuer_ed}",
-                    "issuer_mldsa_hex": "{issuer_mldsa}"
-                }}
-            }}
-        }}"#,
-        identity_hex = fixture.identity_seed_hex,
-        manifest = fixture.manifest_file.path().display(),
-        bundle = fixture.bundle_file.path().display(),
-        issuer_ed = fixture.issuer_ed25519_hex,
-        issuer_mldsa = fixture.issuer_mldsa_hex,
-    );
-    let config = load_config(&json);
-    let runtime = RelayRuntime::new(config).expect("runtime");
+    let runtime = RelayRuntime::new(certificate_config(&fixture)).expect("runtime");
     assert_eq!(runtime.descriptor_commit(), fixture.descriptor_commit);
     let stored_bundle = runtime
         .certificate_bundle()
@@ -82,28 +114,7 @@ fn runtime_loads_descriptor_commit_from_certificate() {
 #[test]
 fn runtime_rejects_expired_certificate_at_startup() {
     let fixture = CertificateTestFixture::with_valid_until(2);
-    let json = format!(
-        r#"{{
-            "mode": "Entry",
-            "listen": "127.0.0.1:0",
-            "handshake": {{
-                "identity_private_key_hex": "{identity_hex}",
-                "descriptor_manifest_path": "{manifest}",
-                "certificate": {{
-                    "bundle_path": "{bundle}",
-                    "issuer_ed25519_hex": "{issuer_ed}",
-                    "issuer_mldsa_hex": "{issuer_mldsa}"
-                }}
-            }}
-        }}"#,
-        identity_hex = fixture.identity_seed_hex,
-        manifest = fixture.manifest_file.path().display(),
-        bundle = fixture.bundle_file.path().display(),
-        issuer_ed = fixture.issuer_ed25519_hex,
-        issuer_mldsa = fixture.issuer_mldsa_hex,
-    );
-    let config = load_config(&json);
-    let err = match RelayRuntime::new(config) {
+    let err = match RelayRuntime::new(certificate_config(&fixture)) {
         Ok(_) => panic!("expired certificate must fail at startup"),
         Err(err) => err,
     };
@@ -135,30 +146,12 @@ fn resolve_handshake_suites_uses_certificate_order() {
 #[test]
 fn runtime_rejects_descriptor_commit_mismatch() {
     let fixture = CertificateTestFixture::new();
-    let mismatch_hex = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
-    let json = format!(
-        r#"{{
-            "mode": "Entry",
-            "listen": "127.0.0.1:0",
-            "handshake": {{
-                "identity_private_key_hex": "{identity_hex}",
-                "descriptor_manifest_path": "{manifest}",
-                "descriptor_commit_hex": "{mismatch}",
-                "certificate": {{
-                    "bundle_path": "{bundle}",
-                    "issuer_ed25519_hex": "{issuer_ed}",
-                    "issuer_mldsa_hex": "{issuer_mldsa}"
-                }}
-            }}
-        }}"#,
-        identity_hex = fixture.identity_seed_hex,
-        manifest = fixture.manifest_file.path().display(),
-        bundle = fixture.bundle_file.path().display(),
-        issuer_ed = fixture.issuer_ed25519_hex,
-        issuer_mldsa = fixture.issuer_mldsa_hex,
-        mismatch = mismatch_hex,
-    );
-    let config = load_config(&json);
+    let mut config = certificate_config(&fixture);
+    config
+        .handshake
+        .as_mut()
+        .expect("handshake policy")
+        .descriptor_commit_hex = Some("ff".repeat(32));
     match RelayRuntime::new(config) {
         Err(RelayError::Config(ConfigError::Handshake(message))) => {
             assert!(
@@ -174,27 +167,15 @@ fn runtime_rejects_descriptor_commit_mismatch() {
 #[test]
 fn runtime_config_requires_mldsa65_issuer_key() {
     let fixture = CertificateTestFixture::new();
-    let json = format!(
-        r#"{{
-            "mode": "Entry",
-            "listen": "127.0.0.1:0",
-            "handshake": {{
-                "identity_private_key_hex": "{identity_hex}",
-                "descriptor_manifest_path": "{manifest}",
-                "certificate": {{
-                    "bundle_path": "{bundle}",
-                    "issuer_ed25519_hex": "{issuer_ed}"
-                }}
-            }}
-        }}"#,
-        identity_hex = fixture.identity_seed_hex,
-        manifest = fixture.manifest_file.path().display(),
-        bundle = fixture.bundle_file.path().display(),
-        issuer_ed = fixture.issuer_ed25519_hex,
-    );
-    let file = NamedTempFile::new().expect("create temp config");
-    std::fs::write(file.path(), json).expect("write temp config");
-    match RelayConfig::load(file.path()) {
+    let mut config = certificate_config(&fixture);
+    config
+        .handshake
+        .as_mut()
+        .and_then(|policy| policy.certificate.as_mut())
+        .expect("certificate policy")
+        .issuer_mldsa_hex
+        .clear();
+    match config.validate() {
         Err(ConfigError::Handshake(message)) => {
             assert!(
                 message.contains("issuer_mldsa_hex"),
@@ -224,48 +205,30 @@ fn negotiated_caps_fixture() -> NegotiatedCapabilities {
 }
 
 #[test]
-fn validate_client_selection_rejects_kem_mismatch() {
+fn validate_client_selection_enforces_negotiated_ids() {
     let negotiated = negotiated_caps_fixture();
-    let err = validate_client_selection(
-        &negotiated,
-        KemId::MlKem1024.code(),
-        SignatureId::Dilithium3.code(),
-    )
-    .expect_err("kem mismatch should fail");
-    match err {
-        HandshakeError::InvalidClient(field) => {
-            assert_eq!(field, "client kem_id does not match negotiated capability");
+    for (kem, signature, expected_error) in [
+        (
+            KemId::MlKem1024,
+            SignatureId::Dilithium3,
+            Some("client kem_id does not match negotiated capability"),
+        ),
+        (
+            KemId::MlKem768,
+            SignatureId::Falcon512,
+            Some("client sig_id does not match negotiated capability"),
+        ),
+        (KemId::MlKem768, SignatureId::Dilithium3, None),
+    ] {
+        let result = validate_client_selection(&negotiated, kem.code(), signature.code());
+        match (result, expected_error) {
+            (Ok(()), None) => {}
+            (Err(HandshakeError::InvalidClient(actual)), Some(expected)) => {
+                assert_eq!(actual, expected);
+            }
+            (actual, expected) => panic!("expected {expected:?}, got {actual:?}"),
         }
-        other => panic!("unexpected error: {other:?}"),
     }
-}
-
-#[test]
-fn validate_client_selection_rejects_signature_mismatch() {
-    let negotiated = negotiated_caps_fixture();
-    let err = validate_client_selection(
-        &negotiated,
-        KemId::MlKem768.code(),
-        SignatureId::Falcon512.code(),
-    )
-    .expect_err("signature mismatch should fail");
-    match err {
-        HandshakeError::InvalidClient(field) => {
-            assert_eq!(field, "client sig_id does not match negotiated capability");
-        }
-        other => panic!("unexpected error: {other:?}"),
-    }
-}
-
-#[test]
-fn validate_client_selection_accepts_matching_ids() {
-    let negotiated = negotiated_caps_fixture();
-    validate_client_selection(
-        &negotiated,
-        KemId::MlKem768.code(),
-        SignatureId::Dilithium3.code(),
-    )
-    .expect("matching ids accepted");
 }
 
 #[test]
@@ -324,13 +287,7 @@ fn runtime_honours_configured_identity_key() {
     let runtime = RelayRuntime::new(config).expect("runtime");
     let context = runtime.circuit_context();
 
-    let seed_bytes = hex::decode(seed_hex).expect("valid hex");
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&seed_bytes);
-    let expected_private =
-        PrivateKey::from_bytes(Algorithm::Ed25519, &seed).expect("configured key parse");
-    let expected_pair =
-        KeyPair::from_private_key(expected_private).expect("configured keypair derive");
+    let expected_pair = key_pair_from_seed_hex(seed_hex);
 
     assert_eq!(
         context.identity_key.public_key(),
@@ -342,22 +299,7 @@ fn runtime_honours_configured_identity_key() {
 fn runtime_enables_pow_when_required() {
     let dir = tempdir().expect("tempdir");
     let replay_path = dir.path().join("ticket-replays.norito");
-    let json = format!(
-        r#"{{
-            "mode": "Entry",
-            "listen": "127.0.0.1:0",
-            "pow": {{
-                "required": true,
-                "difficulty": 6,
-                "max_future_skew_secs": 120,
-                "min_ticket_ttl_secs": 10,
-                "revocation_store_path": "{}"
-            }}
-        }}"#,
-        replay_path.display()
-    );
-    let config = load_config(&json);
-    let runtime = RelayRuntime::new(config).expect("runtime");
+    let runtime = RelayRuntime::new(pow_runtime_config(&replay_path)).expect("runtime");
     let context = runtime.circuit_context();
 
     assert!(context.dos.is_pow_required());
@@ -371,22 +313,7 @@ fn runtime_fails_closed_on_corrupt_ticket_replay_snapshot() {
     let dir = tempdir().expect("tempdir");
     let replay_path = dir.path().join("ticket-replays.norito");
     std::fs::write(&replay_path, b"corrupt replay snapshot").expect("write corrupt snapshot");
-    let json = format!(
-        r#"{{
-            "mode": "Entry",
-            "listen": "127.0.0.1:0",
-            "pow": {{
-                "required": true,
-                "difficulty": 6,
-                "max_future_skew_secs": 120,
-                "min_ticket_ttl_secs": 10,
-                "revocation_store_path": "{}"
-            }}
-        }}"#,
-        replay_path.display()
-    );
-    let config = load_config(&json);
-    match RelayRuntime::new(config) {
+    match RelayRuntime::new(pow_runtime_config(&replay_path)) {
         Err(RelayError::Config(ConfigError::TicketReplayStore(message))) => {
             assert!(
                 message.contains("parse"),
@@ -415,27 +342,10 @@ fn runtime_loads_identity_from_manifest() {
     )
     .expect("write manifest");
 
-    let manifest_path = manifest.path().to_str().expect("path to utf-8");
-    let json = format!(
-        r#"{{
-            "mode": "Entry",
-            "listen": "127.0.0.1:0",
-            "handshake": {{
-                "descriptor_manifest_path": "{manifest_path}"
-            }}
-        }}"#
-    );
-    let config = load_config(&json);
-    let runtime = RelayRuntime::new(config).expect("runtime");
+    let runtime = RelayRuntime::new(config_with_manifest(manifest.path())).expect("runtime");
     let context = runtime.circuit_context();
 
-    let seed_bytes = hex::decode(seed_hex).expect("valid hex");
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&seed_bytes);
-    let expected_private =
-        PrivateKey::from_bytes(Algorithm::Ed25519, &seed).expect("manifest key parse");
-    let expected_pair =
-        KeyPair::from_private_key(expected_private).expect("manifest keypair derive");
+    let expected_pair = key_pair_from_seed_hex(seed_hex);
 
     assert_eq!(
         context.identity_key.public_key(),
@@ -452,18 +362,7 @@ fn runtime_fails_when_manifest_missing_key() {
     )
     .expect("write manifest");
 
-    let manifest_path = manifest.path().to_str().expect("path to utf-8");
-    let json = format!(
-        r#"{{
-            "mode": "Entry",
-            "listen": "127.0.0.1:0",
-            "handshake": {{
-                "descriptor_manifest_path": "{manifest_path}"
-            }}
-        }}"#
-    );
-    let config = load_config(&json);
-    match RelayRuntime::new(config) {
+    match RelayRuntime::new(config_with_manifest(manifest.path())) {
         Err(RelayError::Config(ConfigError::DescriptorManifest { message, .. })) => {
             assert!(
                 message.contains("missing"),

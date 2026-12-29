@@ -4,6 +4,104 @@ use iroha_telemetry::metrics;
 
 use super::prelude::*;
 
+#[cfg(test)]
+mod test_support {
+    use core::num::NonZeroU64;
+
+    use iroha_crypto::KeyPair;
+    use iroha_data_model::{isi::rwa::RegisterRwa, rwa::NewRwa};
+    use iroha_primitives::numeric::Quantity;
+
+    use super::*;
+    use crate::{
+        block::{CommittedBlock, ValidBlock},
+        kura::Kura,
+        query::store::LiveQueryStore,
+        state::{State, StateBlock, World},
+    };
+
+    pub(super) struct RwaTestFixture {
+        pub(super) state: State,
+        block: CommittedBlock,
+    }
+
+    impl RwaTestFixture {
+        pub(super) fn new(checked_keypair: fn() -> KeyPair) -> Self {
+            let state = test_state();
+            let block = new_dummy_block(checked_keypair);
+            Self { state, block }
+        }
+
+        pub(super) fn state_block(&self) -> StateBlock<'_> {
+            self.state.block(self.block.as_ref().header())
+        }
+    }
+
+    fn new_dummy_block(checked_keypair: fn() -> KeyPair) -> CommittedBlock {
+        let (leader_public_key, leader_private_key) = checked_keypair().into_parts();
+        let peer_id = crate::PeerId::new(leader_public_key);
+        let topology = crate::sumeragi::network_topology::Topology::new(vec![peer_id]);
+        ValidBlock::new_dummy_and_modify_header(&leader_private_key, |h| {
+            h.set_height(NonZeroU64::new(1).unwrap());
+        })
+        .commit(&topology)
+        .unpack(|_| {})
+        .unwrap()
+    }
+
+    fn test_state() -> State {
+        let kura = Kura::blank_kura_for_testing();
+        let query_handle = LiveQueryStore::start_test();
+        State::new(World::default(), kura, query_handle)
+    }
+
+    pub(super) fn seed_domain_name_lease(
+        world: &mut crate::state::WorldTransaction<'_, '_>,
+        owner: &AccountId,
+        domain_id: &DomainId,
+    ) {
+        let selector = crate::sns::selector_for_domain(domain_id).expect("selector");
+        let address =
+            iroha_data_model::account::AccountAddress::from_account_id(owner).expect("address");
+        let record = iroha_data_model::sns::NameRecordV1::new(
+            selector.clone(),
+            owner.clone(),
+            vec![iroha_data_model::sns::NameControllerV1::account(&address)],
+            0,
+            0,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            Metadata::default(),
+        );
+        world.smart_contract_state_mut_for_testing().insert(
+            crate::sns::record_storage_key(&selector),
+            norito::codec::Encode::encode(&record),
+        );
+    }
+
+    pub(super) fn test_rwa(domain_id: DomainId, quantity: &str, primary_reference: &str) -> NewRwa {
+        NewRwa::new(
+            domain_id,
+            quantity.parse::<Quantity>().unwrap(),
+            NumericSpec::integer(),
+            primary_reference.to_owned(),
+            None,
+            Metadata::default(),
+            Vec::new(),
+            RwaControlPolicy::default(),
+        )
+    }
+
+    pub(super) fn register_test_rwa(
+        rwa: NewRwa,
+        authority: &AccountId,
+        stx: &mut StateTransaction<'_, '_>,
+    ) {
+        RegisterRwa { rwa }.execute(authority, stx).unwrap();
+    }
+}
+
 /// ISI module contains all instructions related to RWA lots.
 pub mod isi {
     use std::collections::BTreeSet;
@@ -958,19 +1056,12 @@ pub mod isi {
 
     #[cfg(test)]
     mod tests {
-        use core::num::NonZeroU64;
-
         use iroha_crypto::{Algorithm, KeyPair};
         use iroha_primitives::json::Json;
         use iroha_test_samples::ALICE_ID;
 
         use super::*;
-        use crate::{
-            block::ValidBlock,
-            kura::Kura,
-            query::store::LiveQueryStore,
-            state::{State, World},
-        };
+        use crate::smartcontracts::isi::rwa::test_support::*;
 
         fn checked_keypair() -> KeyPair {
             KeyPair::try_random().expect("RWA ISI fixture key generation should succeed")
@@ -983,49 +1074,6 @@ pub mod isi {
         #[test]
         fn checked_keypair_preserves_default_algorithm() {
             assert_eq!(checked_keypair().algorithm(), Algorithm::default());
-        }
-
-        fn new_dummy_block() -> crate::block::CommittedBlock {
-            let (leader_public_key, leader_private_key) = checked_keypair().into_parts();
-            let peer_id = crate::PeerId::new(leader_public_key);
-            let topology = crate::sumeragi::network_topology::Topology::new(vec![peer_id]);
-            ValidBlock::new_dummy_and_modify_header(&leader_private_key, |h| {
-                h.set_height(NonZeroU64::new(1).unwrap());
-            })
-            .commit(&topology)
-            .unpack(|_| {})
-            .unwrap()
-        }
-
-        fn test_state() -> State {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            State::new(World::default(), kura, query_handle)
-        }
-
-        fn seed_domain_name_lease(
-            world: &mut crate::state::WorldTransaction<'_, '_>,
-            owner: &AccountId,
-            domain_id: &DomainId,
-        ) {
-            let selector = crate::sns::selector_for_domain(domain_id).expect("selector");
-            let address =
-                iroha_data_model::account::AccountAddress::from_account_id(owner).expect("address");
-            let record = iroha_data_model::sns::NameRecordV1::new(
-                selector.clone(),
-                owner.clone(),
-                vec![iroha_data_model::sns::NameControllerV1::account(&address)],
-                0,
-                0,
-                u64::MAX,
-                u64::MAX,
-                u64::MAX,
-                Metadata::default(),
-            );
-            world.smart_contract_state_mut_for_testing().insert(
-                crate::sns::record_storage_key(&selector),
-                norito::codec::Encode::encode(&record),
-            );
         }
 
         fn register_domain_and_accounts(
@@ -1051,23 +1099,13 @@ pub mod isi {
 
         #[test]
         fn register_rwa_rejects_missing_domain() {
-            let state = test_state();
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
+            let fixture = RwaTestFixture::new(checked_keypair);
+            let mut state_block = fixture.state_block();
             let mut stx = state_block.transaction();
             let missing_domain: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
 
             let err = RegisterRwa {
-                rwa: NewRwa::new(
-                    missing_domain.clone(),
-                    "5".parse::<Quantity>().unwrap(),
-                    NumericSpec::integer(),
-                    "https://example.test/rwa/1".to_owned(),
-                    None,
-                    Metadata::default(),
-                    Vec::new(),
-                    RwaControlPolicy::default(),
-                ),
+                rwa: test_rwa(missing_domain.clone(), "5", "https://example.test/rwa/1"),
             }
             .execute(&ALICE_ID, &mut stx)
             .expect_err("missing domain must fail");
@@ -1077,9 +1115,8 @@ pub mod isi {
 
         #[test]
         fn partial_transfer_splits_rwa_lot() {
-            let state = test_state();
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
+            let fixture = RwaTestFixture::new(checked_keypair);
+            let mut state_block = fixture.state_block();
             let mut stx = state_block.transaction();
 
             let domain_id: DomainId = DomainId::try_new("vault", "universal").unwrap();
@@ -1087,8 +1124,8 @@ pub mod isi {
             let recipient = checked_account_id();
             register_domain_and_accounts(&mut stx, &domain_id, &[owner.clone(), recipient.clone()]);
 
-            RegisterRwa {
-                rwa: NewRwa::new(
+            register_test_rwa(
+                NewRwa::new(
                     domain_id.clone(),
                     "10".parse::<Quantity>().unwrap(),
                     NumericSpec::integer(),
@@ -1098,9 +1135,9 @@ pub mod isi {
                     Vec::new(),
                     RwaControlPolicy::default(),
                 ),
-            }
-            .execute(&owner, &mut stx)
-            .unwrap();
+                &owner,
+                &mut stx,
+            );
 
             let source_id = stx
                 .world
@@ -1169,9 +1206,8 @@ pub mod isi {
 
         #[test]
         fn full_transfer_updates_owner_in_place() {
-            let state = test_state();
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
+            let fixture = RwaTestFixture::new(checked_keypair);
+            let mut state_block = fixture.state_block();
             let mut stx = state_block.transaction();
 
             let domain_id: DomainId = DomainId::try_new("vault", "universal").unwrap();
@@ -1179,20 +1215,11 @@ pub mod isi {
             let recipient = checked_account_id();
             register_domain_and_accounts(&mut stx, &domain_id, &[owner.clone(), recipient.clone()]);
 
-            RegisterRwa {
-                rwa: NewRwa::new(
-                    domain_id.clone(),
-                    "3".parse::<Quantity>().unwrap(),
-                    NumericSpec::integer(),
-                    "https://example.test/rwa/lot-2".to_owned(),
-                    None,
-                    Metadata::default(),
-                    Vec::new(),
-                    RwaControlPolicy::default(),
-                ),
-            }
-            .execute(&owner, &mut stx)
-            .unwrap();
+            register_test_rwa(
+                test_rwa(domain_id.clone(), "3", "https://example.test/rwa/lot-2"),
+                &owner,
+                &mut stx,
+            );
 
             let rwa_id = stx.world.rwas.iter().next().unwrap().0.clone();
             ForceTransferRwa {
@@ -1234,9 +1261,8 @@ pub mod isi {
 
         #[test]
         fn merge_and_redeem_rwas() {
-            let state = test_state();
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
+            let fixture = RwaTestFixture::new(checked_keypair);
+            let mut state_block = fixture.state_block();
             let mut stx = state_block.transaction();
 
             let domain_id: DomainId = DomainId::try_new("vault", "universal").unwrap();
@@ -1244,8 +1270,8 @@ pub mod isi {
             register_domain_and_accounts(&mut stx, &domain_id, std::slice::from_ref(&owner));
 
             for lot in ["5", "7"] {
-                RegisterRwa {
-                    rwa: NewRwa::new(
+                register_test_rwa(
+                    NewRwa::new(
                         domain_id.clone(),
                         lot.parse::<Quantity>().unwrap(),
                         NumericSpec::integer(),
@@ -1255,9 +1281,9 @@ pub mod isi {
                         Vec::new(),
                         RwaControlPolicy::default(),
                     ),
-                }
-                .execute(&owner, &mut stx)
-                .unwrap();
+                    &owner,
+                    &mut stx,
+                );
             }
 
             let parent_ids: Vec<_> = stx.world.rwas.iter().map(|(id, _)| id.clone()).collect();
@@ -1336,34 +1362,18 @@ pub mod isi {
 
         #[test]
         fn repeated_register_generates_distinct_lot_ids() {
-            let state = test_state();
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
+            let fixture = RwaTestFixture::new(checked_keypair);
+            let mut state_block = fixture.state_block();
             let mut stx = state_block.transaction();
 
             let domain_id: DomainId = DomainId::try_new("vault", "universal").unwrap();
             let owner = ALICE_ID.clone();
             register_domain_and_accounts(&mut stx, &domain_id, std::slice::from_ref(&owner));
 
-            let new_rwa = NewRwa::new(
-                domain_id,
-                "5".parse::<Quantity>().unwrap(),
-                NumericSpec::integer(),
-                "https://example.test/rwa/repeated".to_owned(),
-                None,
-                Metadata::default(),
-                Vec::new(),
-                RwaControlPolicy::default(),
-            );
+            let new_rwa = test_rwa(domain_id, "5", "https://example.test/rwa/repeated");
 
-            RegisterRwa {
-                rwa: new_rwa.clone(),
-            }
-            .execute(&owner, &mut stx)
-            .unwrap();
-            RegisterRwa { rwa: new_rwa }
-                .execute(&owner, &mut stx)
-                .unwrap();
+            register_test_rwa(new_rwa.clone(), &owner, &mut stx);
+            register_test_rwa(new_rwa, &owner, &mut stx);
 
             let ids: Vec<_> = stx.world.rwas.iter().map(|(id, _)| id.clone()).collect();
             assert_eq!(ids.len(), 2);
@@ -1372,9 +1382,8 @@ pub mod isi {
 
         #[test]
         fn repeated_partial_transfers_generate_distinct_child_ids() {
-            let state = test_state();
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
+            let fixture = RwaTestFixture::new(checked_keypair);
+            let mut state_block = fixture.state_block();
             let mut stx = state_block.transaction();
 
             let domain_id: DomainId = DomainId::try_new("vault", "universal").unwrap();
@@ -1382,20 +1391,11 @@ pub mod isi {
             let recipient = checked_account_id();
             register_domain_and_accounts(&mut stx, &domain_id, &[owner.clone(), recipient.clone()]);
 
-            RegisterRwa {
-                rwa: NewRwa::new(
-                    domain_id,
-                    "10".parse::<Quantity>().unwrap(),
-                    NumericSpec::integer(),
-                    "https://example.test/rwa/transfer-seq".to_owned(),
-                    None,
-                    Metadata::default(),
-                    Vec::new(),
-                    RwaControlPolicy::default(),
-                ),
-            }
-            .execute(&owner, &mut stx)
-            .unwrap();
+            register_test_rwa(
+                test_rwa(domain_id, "10", "https://example.test/rwa/transfer-seq"),
+                &owner,
+                &mut stx,
+            );
 
             let source_id = stx.world.rwas.iter().next().unwrap().0.clone();
             TransferRwa {
@@ -1428,9 +1428,8 @@ pub mod isi {
 
         #[test]
         fn controls_gate_freeze_hold_and_force_transfer() {
-            let state = test_state();
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
+            let fixture = RwaTestFixture::new(checked_keypair);
+            let mut state_block = fixture.state_block();
             let mut stx = state_block.transaction();
 
             let domain_id: DomainId = DomainId::try_new("vault", "universal").unwrap();
@@ -1443,8 +1442,8 @@ pub mod isi {
                 &[owner.clone(), controller.clone(), recipient.clone()],
             );
 
-            RegisterRwa {
-                rwa: NewRwa::new(
+            register_test_rwa(
+                NewRwa::new(
                     domain_id,
                     "8".parse::<Quantity>().unwrap(),
                     NumericSpec::integer(),
@@ -1460,9 +1459,9 @@ pub mod isi {
                         ..RwaControlPolicy::default()
                     },
                 ),
-            }
-            .execute(&owner, &mut stx)
-            .unwrap();
+                &owner,
+                &mut stx,
+            );
 
             let rwa_id = stx.world.rwas.iter().next().unwrap().0.clone();
             HoldRwa {
@@ -1953,19 +1952,12 @@ pub mod query {
 
     #[cfg(test)]
     mod tests {
-        use core::num::NonZeroU64;
-
         use iroha_crypto::{Algorithm, KeyPair};
         use iroha_primitives::json::Json;
         use iroha_test_samples::ALICE_ID;
 
         use super::*;
-        use crate::{
-            block::ValidBlock,
-            kura::Kura,
-            query::store::LiveQueryStore,
-            state::{State, World},
-        };
+        use crate::smartcontracts::isi::rwa::test_support::*;
 
         fn checked_keypair() -> KeyPair {
             KeyPair::try_random().expect("RWA query fixture key generation should succeed")
@@ -1975,84 +1967,51 @@ pub mod query {
             AccountId::new(checked_keypair().public_key().clone())
         }
 
+        fn set_test_call_hash(stx: &mut StateTransaction<'_, '_>, byte: u8) {
+            stx.tx_call_hash = Some(iroha_crypto::Hash::prehashed(
+                [byte; iroha_crypto::Hash::LENGTH],
+            ));
+        }
+
+        fn register_query_domain(
+            stx: &mut StateTransaction<'_, '_>,
+            domain_id: &DomainId,
+            additional_account: Option<&AccountId>,
+        ) {
+            seed_domain_name_lease(&mut stx.world, &ALICE_ID, domain_id);
+            Register::domain(Domain::new(domain_id.clone()))
+                .execute(&ALICE_ID, stx)
+                .unwrap();
+            Register::account(Account::new(ALICE_ID.clone()))
+                .execute(&ALICE_ID, stx)
+                .unwrap();
+            if let Some(account) = additional_account {
+                Register::account(Account::new(account.clone()))
+                    .execute(&ALICE_ID, stx)
+                    .unwrap();
+            }
+        }
+
         #[test]
         fn checked_keypair_preserves_default_algorithm() {
             assert_eq!(checked_keypair().algorithm(), Algorithm::default());
         }
 
-        fn new_dummy_block() -> crate::block::CommittedBlock {
-            let (leader_public_key, leader_private_key) = checked_keypair().into_parts();
-            let peer_id = crate::PeerId::new(leader_public_key);
-            let topology = crate::sumeragi::network_topology::Topology::new(vec![peer_id]);
-            ValidBlock::new_dummy_and_modify_header(&leader_private_key, |h| {
-                h.set_height(NonZeroU64::new(1).unwrap());
-            })
-            .commit(&topology)
-            .unpack(|_| {})
-            .unwrap()
-        }
-
-        fn seed_domain_name_lease(
-            world: &mut crate::state::WorldTransaction<'_, '_>,
-            owner: &AccountId,
-            domain_id: &DomainId,
-        ) {
-            let selector = crate::sns::selector_for_domain(domain_id).expect("selector");
-            let address =
-                iroha_data_model::account::AccountAddress::from_account_id(owner).expect("address");
-            let record = iroha_data_model::sns::NameRecordV1::new(
-                selector.clone(),
-                owner.clone(),
-                vec![iroha_data_model::sns::NameControllerV1::account(&address)],
-                0,
-                0,
-                u64::MAX,
-                u64::MAX,
-                u64::MAX,
-                Metadata::default(),
-            );
-            world.smart_contract_state_mut_for_testing().insert(
-                crate::sns::record_storage_key(&selector),
-                norito::codec::Encode::encode(&record),
-            );
-        }
-
         #[test]
         fn find_rwas_applies_predicate() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let state = State::new(World::default(), kura, query_handle);
-
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
+            let fixture = RwaTestFixture::new(checked_keypair);
+            let mut state_block = fixture.state_block();
             let mut stx = state_block.transaction();
-            stx.tx_call_hash = Some(iroha_crypto::Hash::prehashed(
-                [0xC7; iroha_crypto::Hash::LENGTH],
-            ));
+            set_test_call_hash(&mut stx, 0xC7);
 
             let domain_id: DomainId = DomainId::try_new("vault", "universal").unwrap();
-            seed_domain_name_lease(&mut stx.world, &ALICE_ID, &domain_id);
-            Register::domain(Domain::new(domain_id.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::account(Account::new(ALICE_ID.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
+            register_query_domain(&mut stx, &domain_id, None);
 
-            RegisterRwa {
-                rwa: NewRwa::new(
-                    domain_id,
-                    "2".parse::<Quantity>().unwrap(),
-                    NumericSpec::integer(),
-                    "https://example.test/rwa/filter".to_owned(),
-                    None,
-                    Metadata::default(),
-                    Vec::new(),
-                    RwaControlPolicy::default(),
-                ),
-            }
-            .execute(&ALICE_ID, &mut stx)
-            .unwrap();
+            register_test_rwa(
+                test_rwa(domain_id, "2", "https://example.test/rwa/filter"),
+                &ALICE_ID,
+                &mut stx,
+            );
 
             let rwa_id = stx.world.rwas.iter().next().unwrap().0.clone();
             SetKeyValue::rwa(rwa_id.clone(), "grade".parse().unwrap(), Json::from("A"))
@@ -2062,7 +2021,7 @@ pub mod query {
             stx.apply();
             state_block.commit().unwrap();
 
-            let view = state.view();
+            let view = fixture.state.view();
             let predicate = CompoundPredicate::<Rwa>::build(|p| p.equals("metadata.grade", "A"));
             let results: Vec<_> = FindRwas
                 .execute(predicate, &view)
@@ -2074,44 +2033,24 @@ pub mod query {
 
         #[test]
         fn find_rwas_filters_owner_with_owner_index() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let state = State::new(World::default(), kura, query_handle);
-
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
+            let fixture = RwaTestFixture::new(checked_keypair);
+            let mut state_block = fixture.state_block();
             let mut stx = state_block.transaction();
-            stx.tx_call_hash = Some(iroha_crypto::Hash::prehashed(
-                [0xD4; iroha_crypto::Hash::LENGTH],
-            ));
+            set_test_call_hash(&mut stx, 0xD4);
 
             let domain_id: DomainId = DomainId::try_new("vault", "universal").unwrap();
             let recipient = checked_account_id();
-            seed_domain_name_lease(&mut stx.world, &ALICE_ID, &domain_id);
-            Register::domain(Domain::new(domain_id.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::account(Account::new(ALICE_ID.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::account(Account::new(recipient.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
+            register_query_domain(&mut stx, &domain_id, Some(&recipient));
 
-            RegisterRwa {
-                rwa: NewRwa::new(
+            register_test_rwa(
+                test_rwa(
                     domain_id.clone(),
-                    "2".parse::<Quantity>().unwrap(),
-                    NumericSpec::integer(),
-                    "https://example.test/rwa/owner-filter-a".to_owned(),
-                    None,
-                    Metadata::default(),
-                    Vec::new(),
-                    RwaControlPolicy::default(),
+                    "2",
+                    "https://example.test/rwa/owner-filter-a",
                 ),
-            }
-            .execute(&ALICE_ID, &mut stx)
-            .unwrap();
+                &ALICE_ID,
+                &mut stx,
+            );
             let recipient_rwa_id = stx.world.rwas.iter().next().unwrap().0.clone();
 
             TransferRwa {
@@ -2123,20 +2062,11 @@ pub mod query {
             .execute(&ALICE_ID, &mut stx)
             .unwrap();
 
-            RegisterRwa {
-                rwa: NewRwa::new(
-                    domain_id,
-                    "3".parse::<Quantity>().unwrap(),
-                    NumericSpec::integer(),
-                    "https://example.test/rwa/owner-filter-b".to_owned(),
-                    None,
-                    Metadata::default(),
-                    Vec::new(),
-                    RwaControlPolicy::default(),
-                ),
-            }
-            .execute(&ALICE_ID, &mut stx)
-            .unwrap();
+            register_test_rwa(
+                test_rwa(domain_id, "3", "https://example.test/rwa/owner-filter-b"),
+                &ALICE_ID,
+                &mut stx,
+            );
             assert!(
                 stx.world
                     .rwas_by_owner
@@ -2148,7 +2078,7 @@ pub mod query {
             stx.apply();
             state_block.commit().unwrap();
 
-            let view = state.view();
+            let view = fixture.state.view();
             let predicate =
                 CompoundPredicate::<Rwa>::build(|p| p.equals("owner", recipient.to_string()));
             let results: Vec<_> = FindRwas
@@ -2161,25 +2091,13 @@ pub mod query {
 
         #[test]
         fn find_rwas_intersects_status_and_frozen_wsv_indexes() {
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = LiveQueryStore::start_test();
-            let state = State::new(World::default(), kura, query_handle);
-
-            let block = new_dummy_block();
-            let mut state_block = state.block(block.as_ref().header());
+            let fixture = RwaTestFixture::new(checked_keypair);
+            let mut state_block = fixture.state_block();
             let mut stx = state_block.transaction();
-            stx.tx_call_hash = Some(iroha_crypto::Hash::prehashed(
-                [0xE5; iroha_crypto::Hash::LENGTH],
-            ));
+            set_test_call_hash(&mut stx, 0xE5);
 
             let domain_id: DomainId = DomainId::try_new("vault", "universal").unwrap();
-            seed_domain_name_lease(&mut stx.world, &ALICE_ID, &domain_id);
-            Register::domain(Domain::new(domain_id.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
-            Register::account(Account::new(ALICE_ID.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
+            register_query_domain(&mut stx, &domain_id, None);
 
             let vaulted = "vaulted".parse::<Name>().unwrap();
             let pending = "pending".parse::<Name>().unwrap();
@@ -2205,8 +2123,8 @@ pub mod query {
                     freezing_controls,
                 ),
             ] {
-                RegisterRwa {
-                    rwa: NewRwa::new(
+                register_test_rwa(
+                    NewRwa::new(
                         domain_id.clone(),
                         "2".parse::<Quantity>().unwrap(),
                         NumericSpec::integer(),
@@ -2216,9 +2134,9 @@ pub mod query {
                         Vec::new(),
                         controls,
                     ),
-                }
-                .execute(&ALICE_ID, &mut stx)
-                .unwrap();
+                    &ALICE_ID,
+                    &mut stx,
+                );
             }
 
             let target_id = stx
@@ -2277,7 +2195,7 @@ pub mod query {
             stx.apply();
             state_block.commit().unwrap();
 
-            let view = state.view();
+            let view = fixture.state.view();
             let results: Vec<_> = FindRwas
                 .execute(predicate, &view)
                 .unwrap()

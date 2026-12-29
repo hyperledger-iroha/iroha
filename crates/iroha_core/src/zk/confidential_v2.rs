@@ -482,84 +482,120 @@ pub fn kagemusha_topup_shield_v2_vk_box() -> Result<VerifyingKeyBox, String> {
         .clone()
 }
 
-/// Require an exact canonical Kagemusha top-up verifying key.
-pub fn ensure_kagemusha_topup_shield_v2_canonical_vk_box(
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum ConfidentialCanonicalVkKindV2 {
+    KagemushaTopUpShield,
+    Transfer,
+    UnshieldV2,
+    UnshieldV3,
+}
+
+impl ConfidentialCanonicalVkKindV2 {
+    const LABELS: [&'static str; 4] = [
+        "Kagemusha top-up shield v2",
+        "Confidential transfer v2",
+        "Confidential unshield v2",
+        "Confidential unshield v3",
+    ];
+
+    fn label(self) -> &'static str {
+        Self::LABELS[self as usize]
+    }
+
+    #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
+    fn shape(self) -> (&'static str, u32) {
+        const SHAPES: [(&str, u32); 4] = [
+            (
+                KAGEMUSHA_TOPUP_SHIELD_V2_CIRCUIT_ID,
+                KAGEMUSHA_TOPUP_SHIELD_V2_IPA_K,
+            ),
+            (
+                CONFIDENTIAL_TRANSFER_V2_CIRCUIT_ID,
+                CONFIDENTIAL_TRANSFER_V2_IPA_K,
+            ),
+            (
+                CONFIDENTIAL_UNSHIELD_V2_CIRCUIT_ID,
+                CONFIDENTIAL_UNSHIELD_V2_IPA_K,
+            ),
+            (
+                CONFIDENTIAL_UNSHIELD_V3_CIRCUIT_ID,
+                CONFIDENTIAL_UNSHIELD_V3_IPA_K,
+            ),
+        ];
+        SHAPES[self as usize]
+    }
+
+    #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
+    fn canonical_vk_box(self) -> Result<VerifyingKeyBox, String> {
+        match self {
+            Self::KagemushaTopUpShield => kagemusha_topup_shield_v2_vk_box(),
+            Self::Transfer => confidential_transfer_v2_vk_box(),
+            Self::UnshieldV2 => confidential_unshield_v2_vk_box(),
+            Self::UnshieldV3 => confidential_unshield_v3_vk_box(),
+        }
+    }
+
+    #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
+    fn mismatch_error(self) -> &'static str {
+        const ERRORS: [&str; 4] = [
+            "Kagemusha top-up shield v2 verifier key must match the canonical issuance circuit key",
+            "Confidential transfer v2 verifier key must match the canonical semantic circuit key",
+            "Confidential unshield v2 verifier key must match the canonical semantic circuit key",
+            "Confidential unshield v3 verifier key must match the canonical semantic circuit key",
+        ];
+        ERRORS[self as usize]
+    }
+}
+
+fn ensure_confidential_canonical_vk_box_v2(
+    kind: ConfidentialCanonicalVkKindV2,
     vk_box: &VerifyingKeyBox,
 ) -> Result<(), String> {
+    let label = kind.label();
     if vk_box.backend.as_str() != super::ZK_BACKEND_HALO2_IPA {
         return Err(format!(
-            "Kagemusha top-up shield v2 verifier key backend `{}` is not `{}`",
+            "{label} verifier key backend `{}` is not `{}`",
             vk_box.backend,
             super::ZK_BACKEND_HALO2_IPA
         ));
     }
     if vk_box.bytes.is_empty() {
-        return Err("Kagemusha top-up shield v2 verifier key must be non-empty".to_owned());
+        return Err(format!("{label} verifier key must be non-empty"));
     }
     #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
     {
-        ensure_confidential_v2_vk_box_shape(
-            vk_box,
-            KAGEMUSHA_TOPUP_SHIELD_V2_CIRCUIT_ID,
-            KAGEMUSHA_TOPUP_SHIELD_V2_IPA_K,
-            "Kagemusha top-up shield v2",
-        )?;
-        let canonical = kagemusha_topup_shield_v2_vk_box()?;
+        let (circuit_id, ipa_k) = kind.shape();
+        ensure_confidential_v2_vk_box_shape(vk_box, circuit_id, ipa_k, label)?;
+        let canonical = kind.canonical_vk_box()?;
         if super::hash_vk(vk_box) != super::hash_vk(&canonical) || vk_box.bytes != canonical.bytes {
-            return Err(
-                "Kagemusha top-up shield v2 verifier key must match the canonical issuance circuit key"
-                    .to_owned(),
-            );
+            return Err(kind.mismatch_error().to_owned());
         }
         Ok(())
     }
     #[cfg(not(any(feature = "zk-halo2", feature = "zk-halo2-ipa")))]
     {
-        Err(
-            "Kagemusha top-up shield v2 verifier key validation requires the Halo2/IPA backend"
-                .to_owned(),
-        )
+        Err(format!(
+            "{label} verifier key validation requires the Halo2/IPA backend"
+        ))
     }
+}
+
+/// Require an exact canonical Kagemusha top-up verifying key.
+pub fn ensure_kagemusha_topup_shield_v2_canonical_vk_box(
+    vk_box: &VerifyingKeyBox,
+) -> Result<(), String> {
+    ensure_confidential_canonical_vk_box_v2(
+        ConfidentialCanonicalVkKindV2::KagemushaTopUpShield,
+        vk_box,
+    )
 }
 
 /// Require an exact canonical confidential-transfer verifying key.
 pub fn ensure_confidential_transfer_v2_canonical_vk_box(
     vk_box: &VerifyingKeyBox,
 ) -> Result<(), String> {
-    if vk_box.backend.as_str() != super::ZK_BACKEND_HALO2_IPA {
-        return Err(format!(
-            "Confidential transfer v2 verifier key backend `{}` is not `{}`",
-            vk_box.backend,
-            super::ZK_BACKEND_HALO2_IPA
-        ));
-    }
-    if vk_box.bytes.is_empty() {
-        return Err("Confidential transfer v2 verifier key must be non-empty".to_owned());
-    }
-    #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
-    {
-        ensure_confidential_v2_vk_box_shape(
-            vk_box,
-            CONFIDENTIAL_TRANSFER_V2_CIRCUIT_ID,
-            CONFIDENTIAL_TRANSFER_V2_IPA_K,
-            "Confidential transfer v2",
-        )?;
-        let canonical = confidential_transfer_v2_vk_box()?;
-        if super::hash_vk(vk_box) != super::hash_vk(&canonical) || vk_box.bytes != canonical.bytes {
-            return Err(
-                "Confidential transfer v2 verifier key must match the canonical semantic circuit key"
-                    .to_owned(),
-            );
-        }
-        Ok(())
-    }
-    #[cfg(not(any(feature = "zk-halo2", feature = "zk-halo2-ipa")))]
-    {
-        Err(
-            "Confidential transfer v2 verifier key validation requires the Halo2/IPA backend"
-                .to_owned(),
-        )
-    }
+    ensure_confidential_canonical_vk_box_v2(ConfidentialCanonicalVkKindV2::Transfer, vk_box)
 }
 
 #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
@@ -584,40 +620,7 @@ pub fn confidential_unshield_v2_vk_box() -> Result<VerifyingKeyBox, String> {
 pub fn ensure_confidential_unshield_v2_canonical_vk_box(
     vk_box: &VerifyingKeyBox,
 ) -> Result<(), String> {
-    if vk_box.backend.as_str() != super::ZK_BACKEND_HALO2_IPA {
-        return Err(format!(
-            "Confidential unshield v2 verifier key backend `{}` is not `{}`",
-            vk_box.backend,
-            super::ZK_BACKEND_HALO2_IPA
-        ));
-    }
-    if vk_box.bytes.is_empty() {
-        return Err("Confidential unshield v2 verifier key must be non-empty".to_owned());
-    }
-    #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
-    {
-        ensure_confidential_v2_vk_box_shape(
-            vk_box,
-            CONFIDENTIAL_UNSHIELD_V2_CIRCUIT_ID,
-            CONFIDENTIAL_UNSHIELD_V2_IPA_K,
-            "Confidential unshield v2",
-        )?;
-        let canonical = confidential_unshield_v2_vk_box()?;
-        if super::hash_vk(vk_box) != super::hash_vk(&canonical) || vk_box.bytes != canonical.bytes {
-            return Err(
-                "Confidential unshield v2 verifier key must match the canonical semantic circuit key"
-                    .to_owned(),
-            );
-        }
-        Ok(())
-    }
-    #[cfg(not(any(feature = "zk-halo2", feature = "zk-halo2-ipa")))]
-    {
-        Err(
-            "Confidential unshield v2 verifier key validation requires the Halo2/IPA backend"
-                .to_owned(),
-        )
-    }
+    ensure_confidential_canonical_vk_box_v2(ConfidentialCanonicalVkKindV2::UnshieldV2, vk_box)
 }
 
 #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
@@ -642,40 +645,7 @@ pub fn confidential_unshield_v3_vk_box() -> Result<VerifyingKeyBox, String> {
 pub fn ensure_confidential_unshield_v3_canonical_vk_box(
     vk_box: &VerifyingKeyBox,
 ) -> Result<(), String> {
-    if vk_box.backend.as_str() != super::ZK_BACKEND_HALO2_IPA {
-        return Err(format!(
-            "Confidential unshield v3 verifier key backend `{}` is not `{}`",
-            vk_box.backend,
-            super::ZK_BACKEND_HALO2_IPA
-        ));
-    }
-    if vk_box.bytes.is_empty() {
-        return Err("Confidential unshield v3 verifier key must be non-empty".to_owned());
-    }
-    #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
-    {
-        ensure_confidential_v2_vk_box_shape(
-            vk_box,
-            CONFIDENTIAL_UNSHIELD_V3_CIRCUIT_ID,
-            CONFIDENTIAL_UNSHIELD_V3_IPA_K,
-            "Confidential unshield v3",
-        )?;
-        let canonical = confidential_unshield_v3_vk_box()?;
-        if super::hash_vk(vk_box) != super::hash_vk(&canonical) || vk_box.bytes != canonical.bytes {
-            return Err(
-                "Confidential unshield v3 verifier key must match the canonical semantic circuit key"
-                    .to_owned(),
-            );
-        }
-        Ok(())
-    }
-    #[cfg(not(any(feature = "zk-halo2", feature = "zk-halo2-ipa")))]
-    {
-        Err(
-            "Confidential unshield v3 verifier key validation requires the Halo2/IPA backend"
-                .to_owned(),
-        )
-    }
+    ensure_confidential_canonical_vk_box_v2(ConfidentialCanonicalVkKindV2::UnshieldV3, vk_box)
 }
 
 #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
@@ -2562,6 +2532,47 @@ pub(in crate::zk) mod secure_relation_v3 {
             confidential_poseidon_hash_v3(domain, inputs)
         }
 
+        fn bump_scalar_repr(bytes: [u8; 32]) -> [u8; 32] {
+            scalar_to_repr_bytes(
+                scalar_from_repr(bytes).expect("canonical mutation source") + Scalar::ONE,
+            )
+        }
+
+        fn transfer_path_mut(
+            witness: &mut ConfidentialTransferWitnessV2,
+            path_index: usize,
+        ) -> &mut ConfidentialMerklePathV2 {
+            if path_index == 0 {
+                &mut witness.input_0_path
+            } else {
+                &mut witness.input_1_path
+            }
+        }
+
+        fn assert_public_columns_bound(
+            k: u32,
+            builder: &BaseCircuitBuilder<Scalar>,
+            public: &[Vec<Scalar>],
+            valid_context: &str,
+            mutation_context: &str,
+            failure_prefix: &str,
+            failure_suffix: &str,
+        ) {
+            assert_eq!(instances(builder).as_slice(), public);
+            MockProver::run(k, builder, public.to_vec())
+                .expect(valid_context)
+                .assert_satisfied();
+            for column in 0..public.len() {
+                let mut mutated = public.to_vec();
+                mutated[column][0] += Scalar::ONE;
+                let rejected = MockProver::run(k, builder, mutated)
+                    .expect(mutation_context)
+                    .verify()
+                    .is_err();
+                assert!(rejected, "{failure_prefix}{column}{failure_suffix}");
+            }
+        }
+
         fn sample_witness_shape(
             include_input_1: bool,
             include_output_1: bool,
@@ -2788,22 +2799,15 @@ pub(in crate::zk) mod secure_relation_v3 {
             let witness = sample_witness();
             let builder = transfer_builder::<2>(Some(&witness), K).expect("valid witness");
             let public = expected_instances(&witness);
-            assert_eq!(instances(&builder), public);
-            MockProver::run(K as u32, &builder, public.clone())
-                .expect("secure transfer relation")
-                .assert_satisfied();
-
-            for column in 0..public.len() {
-                let mut mutated = public.clone();
-                mutated[column][0] += Scalar::ONE;
-                assert!(
-                    MockProver::run(K as u32, &builder, mutated)
-                        .expect("mutated secure transfer relation")
-                        .verify()
-                        .is_err(),
-                    "substitution in public column {column} must not satisfy the relation"
-                );
-            }
+            assert_public_columns_bound(
+                K as u32,
+                &builder,
+                &public,
+                "secure transfer relation",
+                "mutated secure transfer relation",
+                "substitution in public column ",
+                " must not satisfy the relation",
+            );
         }
 
         #[test]
@@ -2882,11 +2886,6 @@ pub(in crate::zk) mod secure_relation_v3 {
             const K: usize = super::super::CONFIDENTIAL_TRANSFER_V2_IPA_K as usize;
             let original = sample_witness_shape(true, true);
             let public = expected_instances(&original);
-            let bump = |bytes: [u8; 32]| {
-                scalar_to_repr_bytes(
-                    scalar_from_repr(bytes).expect("canonical mutation source") + Scalar::ONE,
-                )
-            };
             let rejects =
                 |label: &str, witness: ConfidentialTransferWitnessV2| match transfer_builder::<2>(
                     Some(&witness),
@@ -2933,17 +2932,21 @@ pub(in crate::zk) mod secure_relation_v3 {
             ] {
                 let mut witness = original.clone();
                 match mutate {
-                    0 => witness.spend_scalar = bump(witness.spend_scalar),
+                    0 => witness.spend_scalar = bump_scalar_repr(witness.spend_scalar),
                     1 => {
-                        witness.input_0_diversifier = bump(witness.input_0_diversifier);
+                        witness.input_0_diversifier = bump_scalar_repr(witness.input_0_diversifier);
                     }
                     2 => {
-                        witness.input_1_diversifier = bump(witness.input_1_diversifier);
+                        witness.input_1_diversifier = bump_scalar_repr(witness.input_1_diversifier);
                     }
-                    3 => witness.output_0_owner_tag = bump(witness.output_0_owner_tag),
-                    4 => witness.output_1_owner_tag = bump(witness.output_1_owner_tag),
-                    5 => witness.asset_tag = bump(witness.asset_tag),
-                    6 => witness.chain_tag = bump(witness.chain_tag),
+                    3 => {
+                        witness.output_0_owner_tag = bump_scalar_repr(witness.output_0_owner_tag);
+                    }
+                    4 => {
+                        witness.output_1_owner_tag = bump_scalar_repr(witness.output_1_owner_tag);
+                    }
+                    5 => witness.asset_tag = bump_scalar_repr(witness.asset_tag),
+                    6 => witness.chain_tag = bump_scalar_repr(witness.chain_tag),
                     _ => unreachable!(),
                 }
                 rejects(label, witness);
@@ -2951,39 +2954,23 @@ pub(in crate::zk) mod secure_relation_v3 {
             for path_index in 0..2 {
                 for level in 0..2 {
                     let mut sibling = original.clone();
-                    let path = if path_index == 0 {
-                        &mut sibling.input_0_path
-                    } else {
-                        &mut sibling.input_1_path
-                    };
-                    path.siblings[level] = bump(path.siblings[level]);
+                    let path = transfer_path_mut(&mut sibling, path_index);
+                    path.siblings[level] = bump_scalar_repr(path.siblings[level]);
                     rejects("path_sibling", sibling);
 
                     let mut direction = original.clone();
-                    let path = if path_index == 0 {
-                        &mut direction.input_0_path
-                    } else {
-                        &mut direction.input_1_path
-                    };
+                    let path = transfer_path_mut(&mut direction, path_index);
                     path.directions[level] ^= 1;
                     rejects("path_direction", direction);
 
                     let mut node = original.clone();
-                    let path = if path_index == 0 {
-                        &mut node.input_0_path
-                    } else {
-                        &mut node.input_1_path
-                    };
-                    path.witness_nodes[level] = bump(path.witness_nodes[level]);
+                    let path = transfer_path_mut(&mut node, path_index);
+                    path.witness_nodes[level] = bump_scalar_repr(path.witness_nodes[level]);
                     rejects("path_witness_node", node);
                 }
                 let mut root = original.clone();
-                let path = if path_index == 0 {
-                    &mut root.input_0_path
-                } else {
-                    &mut root.input_1_path
-                };
-                path.root = bump(path.root);
+                let path = transfer_path_mut(&mut root, path_index);
+                path.root = bump_scalar_repr(path.root);
                 rejects("path_root", root);
             }
 
@@ -3093,21 +3080,15 @@ pub(in crate::zk) mod secure_relation_v3 {
             let witness = sample_topup_witness();
             let builder = topup_builder::<2>(Some(&witness), K).expect("canonical top-up");
             let public = expected_topup_instances(&witness);
-            assert_eq!(instances(&builder), public);
-            MockProver::run(K as u32, &builder, public.clone())
-                .expect("secure top-up relation")
-                .assert_satisfied();
-            for column in 0..public.len() {
-                let mut mutated = public.clone();
-                mutated[column][0] += Scalar::ONE;
-                assert!(
-                    MockProver::run(K as u32, &builder, mutated)
-                        .expect("mutated secure top-up relation")
-                        .verify()
-                        .is_err(),
-                    "substitution in top-up public column {column} must fail"
-                );
-            }
+            assert_public_columns_bound(
+                K as u32,
+                &builder,
+                &public,
+                "secure top-up relation",
+                "mutated secure top-up relation",
+                "substitution in top-up public column ",
+                " must fail",
+            );
         }
 
         #[test]
@@ -3137,11 +3118,6 @@ pub(in crate::zk) mod secure_relation_v3 {
             const K: usize = super::super::KAGEMUSHA_TOPUP_SHIELD_V2_IPA_K as usize;
             let original = sample_topup_witness();
             let public = expected_topup_instances(&original);
-            let bump = |bytes: [u8; 32]| {
-                scalar_to_repr_bytes(
-                    scalar_from_repr(bytes).expect("canonical mutation source") + Scalar::ONE,
-                )
-            };
             let rejects =
                 |label: &str, witness: KagemushaTopUpShieldWitnessV2| match topup_builder::<2>(
                     Some(&witness),
@@ -3179,33 +3155,34 @@ pub(in crate::zk) mod secure_relation_v3 {
             ] {
                 let mut witness = original.clone();
                 match mutate {
-                    0 => witness.spend_scalar = bump(witness.spend_scalar),
-                    1 => witness.diversifier = bump(witness.diversifier),
-                    2 => witness.asset_tag = bump(witness.asset_tag),
-                    3 => witness.chain_tag = bump(witness.chain_tag),
-                    4 => witness.payer_tag = bump(witness.payer_tag),
-                    5 => witness.operation_tag = bump(witness.operation_tag),
+                    0 => witness.spend_scalar = bump_scalar_repr(witness.spend_scalar),
+                    1 => witness.diversifier = bump_scalar_repr(witness.diversifier),
+                    2 => witness.asset_tag = bump_scalar_repr(witness.asset_tag),
+                    3 => witness.chain_tag = bump_scalar_repr(witness.chain_tag),
+                    4 => witness.payer_tag = bump_scalar_repr(witness.payer_tag),
+                    5 => witness.operation_tag = bump_scalar_repr(witness.operation_tag),
                     _ => unreachable!(),
                 }
                 rejects(label, witness);
             }
             for level in 0..2 {
                 let mut witness = original.clone();
-                witness.zero_path.siblings[level] = bump(witness.zero_path.siblings[level]);
+                witness.zero_path.siblings[level] =
+                    bump_scalar_repr(witness.zero_path.siblings[level]);
                 rejects("sibling", witness);
                 let mut witness = original.clone();
                 witness.zero_path.directions[level] ^= 1;
                 rejects("direction", witness);
                 let mut witness = original.clone();
                 witness.zero_path.witness_nodes[level] =
-                    bump(witness.zero_path.witness_nodes[level]);
+                    bump_scalar_repr(witness.zero_path.witness_nodes[level]);
                 rejects("empty_witness_node", witness);
                 let mut witness = original.clone();
-                witness.output_nodes[level] = bump(witness.output_nodes[level]);
+                witness.output_nodes[level] = bump_scalar_repr(witness.output_nodes[level]);
                 rejects("output_witness_node", witness);
             }
             let mut witness = original;
-            witness.zero_path.root = bump(witness.zero_path.root);
+            witness.zero_path.root = bump_scalar_repr(witness.zero_path.root);
             rejects("initial_root", witness);
         }
 
@@ -3444,21 +3421,15 @@ pub(in crate::zk) mod secure_relation_v3 {
             let builder = unshield_builder::<2>(UnshieldWitnessRef::Full(Some(&witness)), K)
                 .expect("canonical full unshield");
             let public = expected_full_unshield_instances(&witness);
-            assert_eq!(instances(&builder), public);
-            MockProver::run(K as u32, &builder, public.clone())
-                .expect("secure full-unshield relation")
-                .assert_satisfied();
-            for column in 0..public.len() {
-                let mut mutated = public.clone();
-                mutated[column][0] += Scalar::ONE;
-                assert!(
-                    MockProver::run(K as u32, &builder, mutated)
-                        .expect("mutated full-unshield relation")
-                        .verify()
-                        .is_err(),
-                    "substitution in full-unshield public column {column} must fail"
-                );
-            }
+            assert_public_columns_bound(
+                K as u32,
+                &builder,
+                &public,
+                "secure full-unshield relation",
+                "mutated full-unshield relation",
+                "substitution in full-unshield public column ",
+                " must fail",
+            );
         }
 
         #[test]
@@ -3468,21 +3439,15 @@ pub(in crate::zk) mod secure_relation_v3 {
             let builder = unshield_builder::<2>(UnshieldWitnessRef::Change(Some(&witness)), K)
                 .expect("canonical change unshield");
             let public = expected_change_unshield_instances(&witness);
-            assert_eq!(instances(&builder), public);
-            MockProver::run(K as u32, &builder, public.clone())
-                .expect("secure change-unshield relation")
-                .assert_satisfied();
-            for column in 0..public.len() {
-                let mut mutated = public.clone();
-                mutated[column][0] += Scalar::ONE;
-                assert!(
-                    MockProver::run(K as u32, &builder, mutated)
-                        .expect("mutated change-unshield relation")
-                        .verify()
-                        .is_err(),
-                    "substitution in change-unshield public column {column} must fail"
-                );
-            }
+            assert_public_columns_bound(
+                K as u32,
+                &builder,
+                &public,
+                "secure change-unshield relation",
+                "mutated change-unshield relation",
+                "substitution in change-unshield public column ",
+                " must fail",
+            );
 
             let mut terminal = sample_change_unshield_witness();
             terminal.include_output_0 = false;
@@ -4983,12 +4948,19 @@ where
 }
 
 #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
+fn cached_proving_key_result_v2(
+    cached: &'static Result<ConfidentialV2ProvingKey, String>,
+) -> Result<&'static ConfidentialV2ProvingKey, String> {
+    cached.as_ref().map_err(Clone::clone)
+}
+
+#[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
 fn cached_confidential_transfer_v2_proving_key() -> Result<&'static ConfidentialV2ProvingKey, String>
 {
     static CACHE: std::sync::OnceLock<Result<ConfidentialV2ProvingKey, String>> =
         std::sync::OnceLock::new();
 
-    match CACHE.get_or_init(|| {
+    cached_proving_key_result_v2(CACHE.get_or_init(|| {
         let vk_box = confidential_transfer_v2_vk_box()?;
         let (params, parsed_vk) =
             parse_vk_for_transfer(CONFIDENTIAL_TRANSFER_V2_CIRCUIT_ID, &vk_box)?;
@@ -5000,10 +4972,7 @@ fn cached_confidential_transfer_v2_proving_key() -> Result<&'static Confidential
             >::default(),
             "transfer",
         )
-    }) {
-        Ok(proving_key) => Ok(proving_key),
-        Err(err) => Err(err.clone()),
-    }
+    }))
 }
 
 #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
@@ -5012,7 +4981,7 @@ fn cached_kagemusha_topup_shield_v2_proving_key()
     static CACHE: std::sync::OnceLock<Result<ConfidentialV2ProvingKey, String>> =
         std::sync::OnceLock::new();
 
-    match CACHE.get_or_init(|| {
+    cached_proving_key_result_v2(CACHE.get_or_init(|| {
         let vk_box = kagemusha_topup_shield_v2_vk_box()?;
         let (params, parsed_vk) =
             parse_vk_for_kagemusha_topup_shield_v2(KAGEMUSHA_TOPUP_SHIELD_V2_CIRCUIT_ID, &vk_box)?;
@@ -5024,10 +4993,7 @@ fn cached_kagemusha_topup_shield_v2_proving_key()
             >::default(),
             "Kagemusha top-up shield v2",
         )
-    }) {
-        Ok(proving_key) => Ok(proving_key),
-        Err(err) => Err(err.clone()),
-    }
+    }))
 }
 
 #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
@@ -5036,7 +5002,7 @@ fn cached_confidential_unshield_v2_proving_key() -> Result<&'static Confidential
     static CACHE: std::sync::OnceLock<Result<ConfidentialV2ProvingKey, String>> =
         std::sync::OnceLock::new();
 
-    match CACHE.get_or_init(|| {
+    cached_proving_key_result_v2(CACHE.get_or_init(|| {
         let vk_box = confidential_unshield_v2_vk_box()?;
         let (params, parsed_vk) =
             parse_vk_for_unshield_v2(CONFIDENTIAL_UNSHIELD_V2_CIRCUIT_ID, &vk_box)?;
@@ -5048,10 +5014,7 @@ fn cached_confidential_unshield_v2_proving_key() -> Result<&'static Confidential
             >::default(),
             "unshield",
         )
-    }) {
-        Ok(proving_key) => Ok(proving_key),
-        Err(err) => Err(err.clone()),
-    }
+    }))
 }
 
 #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
@@ -5060,7 +5023,7 @@ fn cached_confidential_unshield_v3_proving_key() -> Result<&'static Confidential
     static CACHE: std::sync::OnceLock<Result<ConfidentialV2ProvingKey, String>> =
         std::sync::OnceLock::new();
 
-    match CACHE.get_or_init(|| {
+    cached_proving_key_result_v2(CACHE.get_or_init(|| {
         let vk_box = confidential_unshield_v3_vk_box()?;
         let (params, parsed_vk) =
             parse_vk_for_unshield_v3(CONFIDENTIAL_UNSHIELD_V3_CIRCUIT_ID, &vk_box)?;
@@ -5072,10 +5035,7 @@ fn cached_confidential_unshield_v3_proving_key() -> Result<&'static Confidential
             >::default(),
             "unshield",
         )
-    }) {
-        Ok(proving_key) => Ok(proving_key),
-        Err(err) => Err(err.clone()),
-    }
+    }))
 }
 
 #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
@@ -6012,6 +5972,43 @@ fn build_confidential_unshield_proof_v2_resolved_paths(
     })
 }
 
+#[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
+fn resolve_confidential_unshield_tree_paths_v3(
+    tree_commitments: &[[u8; 32]],
+    root_hint: [u8; 32],
+    input_0: &ConfidentialUnshieldInputV2,
+    input_1: Option<&ConfidentialUnshieldInputV2>,
+    input_0_commitment: [u8; 32],
+    input_1_commitment: [u8; 32],
+) -> Result<(ConfidentialMerklePathV2, ConfidentialMerklePathV2), String> {
+    if tree_commitments
+        .get(input_0.leaf_index)
+        .copied()
+        .unwrap_or_default()
+        != input_0_commitment
+    {
+        return Err("unshield input 0 does not match the current confidential tree".to_owned());
+    }
+    if let Some(note) = input_1
+        && tree_commitments
+            .get(note.leaf_index)
+            .copied()
+            .unwrap_or_default()
+            != input_1_commitment
+    {
+        return Err("unshield input 1 does not match the current confidential tree".to_owned());
+    }
+    let input_0_path = compute_confidential_merkle_path_v2(tree_commitments, input_0.leaf_index)?;
+    let input_1_path = compute_confidential_merkle_path_v2(
+        tree_commitments,
+        input_1.map_or(tree_commitments.len(), |note| note.leaf_index),
+    )?;
+    if input_0_path.root != root_hint || input_1_path.root != root_hint {
+        return Err("computed confidential Merkle path does not match root_hint".to_owned());
+    }
+    Ok((input_0_path, input_1_path))
+}
+
 /// Build a full confidential unshield proof from an in-memory tree.
 #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
 pub fn build_confidential_unshield_proof_v2(
@@ -6039,63 +6036,41 @@ pub fn build_confidential_unshield_proof_v2(
         circuit_id,
         vk_box,
         |input_0, input_1, input_0_commitment, input_1_commitment| {
-            if tree_commitments
-                .get(input_0.leaf_index)
-                .copied()
-                .unwrap_or_default()
-                != input_0_commitment
-            {
-                return Err(
-                    "unshield input 0 does not match the current confidential tree".to_owned(),
-                );
-            }
-            if let Some(note) = input_1
-                && tree_commitments
-                    .get(note.leaf_index)
-                    .copied()
-                    .unwrap_or_default()
-                    != input_1_commitment
-            {
-                return Err(
-                    "unshield input 1 does not match the current confidential tree".to_owned(),
-                );
-            }
-            let input_0_path =
-                compute_confidential_merkle_path_v2(tree_commitments, input_0.leaf_index)?;
-            let input_1_path = compute_confidential_merkle_path_v2(
+            resolve_confidential_unshield_tree_paths_v3(
                 tree_commitments,
-                input_1
-                    .as_ref()
-                    .map_or(tree_commitments.len(), |note| note.leaf_index),
-            )?;
-            if input_0_path.root != root_hint || input_1_path.root != root_hint {
-                return Err("computed confidential Merkle path does not match root_hint".to_owned());
-            }
-            Ok((input_0_path, input_1_path))
+                root_hint,
+                input_0,
+                input_1,
+                input_0_commitment,
+                input_1_commitment,
+            )
         },
     )
 }
 
 #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
-fn normalize_confidential_unshield_full_paths_v3(
+#[allow(clippy::too_many_arguments)]
+fn normalize_confidential_unshield_paths_v3(
     input_paths: &[ConfidentialMerklePathV2],
     root_hint: [u8; 32],
     input_0: &ConfidentialUnshieldInputV2,
     input_1: Option<&ConfidentialUnshieldInputV2>,
     input_0_commitment: [u8; 32],
     input_1_commitment: [u8; 32],
+    path_count_error: &str,
+    input_0_label: &str,
+    input_1_label: &str,
+    dummy_input_1_label: &str,
 ) -> Result<(ConfidentialMerklePathV2, ConfidentialMerklePathV2), String> {
     if input_paths.len() != 2 {
-        return Err(
-            "full confidential unshield path mode requires exactly two input paths".to_owned(),
-        );
+        return Err(path_count_error.to_owned());
     }
     let input_0_path = normalize_supplied_confidential_merkle_path_v2(
         input_0_commitment,
         Some(input_0.leaf_index),
         &input_paths[0],
         root_hint,
-        "full unshield input 0 path",
+        input_0_label,
     )?;
     let input_1_path = if let Some(note) = input_1 {
         normalize_supplied_confidential_merkle_path_v2(
@@ -6103,7 +6078,7 @@ fn normalize_confidential_unshield_full_paths_v3(
             Some(note.leaf_index),
             &input_paths[1],
             root_hint,
-            "full unshield input 1 path",
+            input_1_label,
         )?
     } else {
         normalize_supplied_confidential_merkle_path_v2(
@@ -6111,7 +6086,7 @@ fn normalize_confidential_unshield_full_paths_v3(
             None,
             &input_paths[1],
             root_hint,
-            "full unshield dummy input 1 path",
+            dummy_input_1_label,
         )?
     };
     Ok((input_0_path, input_1_path))
@@ -6143,13 +6118,17 @@ pub fn build_confidential_unshield_proof_v2_with_paths(
         circuit_id,
         vk_box,
         |input_0, input_1, input_0_commitment, input_1_commitment| {
-            normalize_confidential_unshield_full_paths_v3(
+            normalize_confidential_unshield_paths_v3(
                 input_paths,
                 root_hint,
                 input_0,
                 input_1,
                 input_0_commitment,
                 input_1_commitment,
+                "full confidential unshield path mode requires exactly two input paths",
+                "full unshield input 0 path",
+                "full unshield input 1 path",
+                "full unshield dummy input 1 path",
             )
         },
     )
@@ -6429,83 +6408,16 @@ pub fn build_confidential_unshield_proof_v3(
         circuit_id,
         vk_box,
         |input_0, input_1, input_0_commitment, input_1_commitment| {
-            if tree_commitments
-                .get(input_0.leaf_index)
-                .copied()
-                .unwrap_or_default()
-                != input_0_commitment
-            {
-                return Err(
-                    "unshield input 0 does not match the current confidential tree".to_owned(),
-                );
-            }
-            if let Some(note) = input_1
-                && tree_commitments
-                    .get(note.leaf_index)
-                    .copied()
-                    .unwrap_or_default()
-                    != input_1_commitment
-            {
-                return Err(
-                    "unshield input 1 does not match the current confidential tree".to_owned(),
-                );
-            }
-            let input_0_path =
-                compute_confidential_merkle_path_v2(tree_commitments, input_0.leaf_index)?;
-            let input_1_path = compute_confidential_merkle_path_v2(
+            resolve_confidential_unshield_tree_paths_v3(
                 tree_commitments,
-                input_1
-                    .as_ref()
-                    .map_or(tree_commitments.len(), |note| note.leaf_index),
-            )?;
-            if input_0_path.root != root_hint || input_1_path.root != root_hint {
-                return Err("computed confidential Merkle path does not match root_hint".to_owned());
-            }
-            Ok((input_0_path, input_1_path))
+                root_hint,
+                input_0,
+                input_1,
+                input_0_commitment,
+                input_1_commitment,
+            )
         },
     )
-}
-
-#[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
-fn normalize_confidential_unshield_change_paths_v4(
-    input_paths: &[ConfidentialMerklePathV2],
-    root_hint: [u8; 32],
-    input_0: &ConfidentialUnshieldInputV2,
-    input_1: Option<&ConfidentialUnshieldInputV2>,
-    input_0_commitment: [u8; 32],
-    input_1_commitment: [u8; 32],
-) -> Result<(ConfidentialMerklePathV2, ConfidentialMerklePathV2), String> {
-    let expected_paths = 2;
-    if input_paths.len() != expected_paths {
-        return Err(format!(
-            "confidential unshield v3 path mode requires exactly {expected_paths} input paths"
-        ));
-    }
-    let input_0_path = normalize_supplied_confidential_merkle_path_v2(
-        input_0_commitment,
-        Some(input_0.leaf_index),
-        &input_paths[0],
-        root_hint,
-        "unshield input 0 path",
-    )?;
-    let input_1_path = if let Some(note) = input_1 {
-        normalize_supplied_confidential_merkle_path_v2(
-            input_1_commitment,
-            Some(note.leaf_index),
-            &input_paths[1],
-            root_hint,
-            "unshield input 1 path",
-        )?
-    } else {
-        normalize_supplied_confidential_merkle_path_v2(
-            [0u8; 32],
-            None,
-            &input_paths[1],
-            root_hint,
-            "unshield dummy input 1 path",
-        )?
-    };
-    Ok((input_0_path, input_1_path))
 }
 
 /// Prepare the exact secure change-redemption witness embedded by StepEq.
@@ -6535,13 +6447,17 @@ pub(crate) fn prepare_kagemusha_step_unshield_change_witness_v4_with_paths(
         public_amount,
         root_hint,
         |input_0, input_1, input_0_commitment, input_1_commitment| {
-            normalize_confidential_unshield_change_paths_v4(
+            normalize_confidential_unshield_paths_v3(
                 input_paths,
                 root_hint,
                 input_0,
                 input_1,
                 input_0_commitment,
                 input_1_commitment,
+                "confidential unshield v3 path mode requires exactly 2 input paths",
+                "unshield input 0 path",
+                "unshield input 1 path",
+                "unshield dummy input 1 path",
             )
         },
     )?;
@@ -6573,13 +6489,17 @@ pub fn build_confidential_unshield_proof_v3_with_paths(
         circuit_id,
         vk_box,
         |input_0, input_1, input_0_commitment, input_1_commitment| {
-            normalize_confidential_unshield_change_paths_v4(
+            normalize_confidential_unshield_paths_v3(
                 input_paths,
                 root_hint,
                 input_0,
                 input_1,
                 input_0_commitment,
                 input_1_commitment,
+                "confidential unshield v3 path mode requires exactly 2 input paths",
+                "unshield input 0 path",
+                "unshield input 1 path",
+                "unshield dummy input 1 path",
             )
         },
     )
@@ -6734,6 +6654,22 @@ mod tests {
             .try_into()
             .expect("Pallas scalar representation")
     }
+
+    #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
+    const CONFIDENTIAL_POSEIDON_TEST_USES: [(u64, &[u64]); 9] = [
+        (super::CONFIDENTIAL_POSEIDON_OWNER_DOMAIN_V3, &[3, 5]),
+        (super::CONFIDENTIAL_POSEIDON_NOTE_DOMAIN_V3, &[3, 5, 8, 13]),
+        (
+            super::CONFIDENTIAL_POSEIDON_NULLIFIER_DOMAIN_V3,
+            &[3, 5, 8, 13],
+        ),
+        (super::CONFIDENTIAL_POSEIDON_MERKLE_LEAF_DOMAIN_V3, &[3]),
+        (super::CONFIDENTIAL_POSEIDON_MERKLE_NODE_DOMAIN_V3, &[3, 5]),
+        (super::CONFIDENTIAL_POSEIDON_ASSET_DOMAIN_V3, &[3]),
+        (super::CONFIDENTIAL_POSEIDON_CHAIN_DOMAIN_V3, &[3]),
+        (super::CONFIDENTIAL_POSEIDON_PAYER_DOMAIN_V3, &[3]),
+        (super::CONFIDENTIAL_POSEIDON_OPERATION_DOMAIN_V3, &[3]),
+    ];
 
     #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
     fn dense_confidential_tree_layers_v3_reference(
@@ -6938,21 +6874,7 @@ mod tests {
                 { super::CONFIDENTIAL_POSEIDON_PARTIAL_ROUNDS_V3 },
                 { super::CONFIDENTIAL_POSEIDON_SECURE_MDS_V3 },
             >(&*LOADER);
-            let uses = [
-                (super::CONFIDENTIAL_POSEIDON_OWNER_DOMAIN_V3, &[3, 5][..]),
-                (super::CONFIDENTIAL_POSEIDON_NOTE_DOMAIN_V3, &[3, 5, 8, 13]),
-                (
-                    super::CONFIDENTIAL_POSEIDON_NULLIFIER_DOMAIN_V3,
-                    &[3, 5, 8, 13],
-                ),
-                (super::CONFIDENTIAL_POSEIDON_MERKLE_LEAF_DOMAIN_V3, &[3]),
-                (super::CONFIDENTIAL_POSEIDON_MERKLE_NODE_DOMAIN_V3, &[3, 5]),
-                (super::CONFIDENTIAL_POSEIDON_ASSET_DOMAIN_V3, &[3]),
-                (super::CONFIDENTIAL_POSEIDON_CHAIN_DOMAIN_V3, &[3]),
-                (super::CONFIDENTIAL_POSEIDON_PAYER_DOMAIN_V3, &[3]),
-                (super::CONFIDENTIAL_POSEIDON_OPERATION_DOMAIN_V3, &[3]),
-            ];
-            for (domain, input_words) in uses {
+            for (domain, input_words) in CONFIDENTIAL_POSEIDON_TEST_USES {
                 let inputs = input_words.iter().copied().map(F::from).collect::<Vec<_>>();
                 let mut preimage = Vec::with_capacity(inputs.len() + 2);
                 preimage.push(F::from(domain));
@@ -6985,20 +6907,7 @@ mod tests {
             F: BigPrimeField + FieldExt + super::ConfidentialPoseidonFieldV3,
         {
             const K: usize = 11;
-            let uses = [
-                (super::CONFIDENTIAL_POSEIDON_OWNER_DOMAIN_V3, &[3, 5][..]),
-                (super::CONFIDENTIAL_POSEIDON_NOTE_DOMAIN_V3, &[3, 5, 8, 13]),
-                (
-                    super::CONFIDENTIAL_POSEIDON_NULLIFIER_DOMAIN_V3,
-                    &[3, 5, 8, 13],
-                ),
-                (super::CONFIDENTIAL_POSEIDON_MERKLE_LEAF_DOMAIN_V3, &[3]),
-                (super::CONFIDENTIAL_POSEIDON_MERKLE_NODE_DOMAIN_V3, &[3, 5]),
-                (super::CONFIDENTIAL_POSEIDON_ASSET_DOMAIN_V3, &[3]),
-                (super::CONFIDENTIAL_POSEIDON_CHAIN_DOMAIN_V3, &[3]),
-                (super::CONFIDENTIAL_POSEIDON_PAYER_DOMAIN_V3, &[3]),
-                (super::CONFIDENTIAL_POSEIDON_OPERATION_DOMAIN_V3, &[3]),
-            ];
+            let uses = CONFIDENTIAL_POSEIDON_TEST_USES;
             let expected = uses
                 .iter()
                 .map(|(domain, inputs)| {
@@ -7076,130 +6985,72 @@ mod tests {
         let vectors = [
             (
                 super::CONFIDENTIAL_POSEIDON_OWNER_DOMAIN_V3,
-                [
-                    0xce, 0x9c, 0x57, 0xdb, 0x56, 0x29, 0x51, 0xd1, 0xdd, 0x72, 0xe8, 0x34, 0xbf,
-                    0xac, 0xcc, 0x74, 0xa9, 0xe2, 0x5f, 0x5c, 0xa2, 0xc1, 0xcd, 0x7d, 0xa1, 0xec,
-                    0x5c, 0x3c, 0xaf, 0x45, 0x45, 0x3d,
-                ],
-                [
-                    0x83, 0x82, 0xed, 0x00, 0xbb, 0x4b, 0xcb, 0xf7, 0x7d, 0x0c, 0x9b, 0xcc, 0x8e,
-                    0xf1, 0x22, 0xac, 0x6f, 0x67, 0xa8, 0x8f, 0x68, 0xce, 0x46, 0x51, 0xce, 0x23,
-                    0x7b, 0x67, 0x33, 0x4a, 0x65, 0x30,
-                ],
+                "ce9c57db562951d1dd72e834bfaccc74a9e25f5ca2c1cd7da1ec5c3caf45453d",
+                "8382ed00bb4bcbf77d0c9bcc8ef122ac6f67a88f68ce4651ce237b67334a6530",
             ),
             (
                 super::CONFIDENTIAL_POSEIDON_NOTE_DOMAIN_V3,
-                [
-                    0xcd, 0xb8, 0x44, 0xf8, 0xa4, 0x78, 0xeb, 0xf3, 0x14, 0x54, 0x6c, 0xc9, 0xa8,
-                    0x14, 0x5b, 0xbc, 0xa0, 0x5b, 0x42, 0x21, 0xa3, 0x1a, 0x9c, 0xee, 0x2a, 0x34,
-                    0xa6, 0xb2, 0xd8, 0x98, 0x86, 0x2c,
-                ],
-                [
-                    0x22, 0x2f, 0xe8, 0xdf, 0xb1, 0x1b, 0x68, 0xb9, 0x38, 0x47, 0xd2, 0x86, 0x94,
-                    0xdb, 0x28, 0xc5, 0x63, 0x6c, 0x5b, 0xbf, 0x78, 0xa7, 0xb7, 0xdb, 0x73, 0xc6,
-                    0x2b, 0x3e, 0x38, 0x9a, 0xc0, 0x2d,
-                ],
-            ),
-            (
-                super::CONFIDENTIAL_POSEIDON_NULLIFIER_DOMAIN_V3,
-                [
-                    0x00, 0x76, 0x08, 0x32, 0xfe, 0x2d, 0x8d, 0x60, 0x37, 0x3d, 0x15, 0xeb, 0x76,
-                    0x43, 0x6a, 0x21, 0x6d, 0xec, 0x7d, 0xef, 0xaa, 0xf1, 0xda, 0x69, 0xd5, 0x23,
-                    0x3c, 0xce, 0x5c, 0x98, 0xab, 0x06,
-                ],
-                [
-                    0xb4, 0x6a, 0x51, 0x8a, 0x68, 0x0c, 0xdf, 0x75, 0x06, 0x9e, 0x35, 0x78, 0x4d,
-                    0x7f, 0xd5, 0x80, 0x3c, 0x8d, 0xbf, 0xc1, 0xa3, 0xb8, 0x66, 0xc1, 0xff, 0xd0,
-                    0x3a, 0x2b, 0x35, 0xdf, 0x0d, 0x00,
-                ],
-            ),
-            (
-                super::CONFIDENTIAL_POSEIDON_MERKLE_LEAF_DOMAIN_V3,
-                [
-                    0x66, 0x12, 0x9a, 0x24, 0xba, 0x49, 0x66, 0xae, 0xd5, 0xe6, 0xf5, 0x69, 0x56,
-                    0xe8, 0x09, 0x16, 0xd5, 0x07, 0xcf, 0x6a, 0x68, 0xa6, 0xe2, 0x61, 0xb9, 0x2d,
-                    0x0a, 0x9f, 0x9d, 0x13, 0x9c, 0x33,
-                ],
-                [
-                    0x34, 0x22, 0xab, 0xe3, 0x43, 0x31, 0x71, 0x93, 0x0e, 0xb6, 0x7c, 0xa9, 0xb4,
-                    0xe0, 0x5a, 0xdf, 0x27, 0xf8, 0x23, 0x62, 0xed, 0xe7, 0x8c, 0x8a, 0x65, 0x5e,
-                    0x2e, 0x79, 0x85, 0xc0, 0xc5, 0x38,
-                ],
-            ),
-            (
-                super::CONFIDENTIAL_POSEIDON_MERKLE_NODE_DOMAIN_V3,
-                [
-                    0xe6, 0x44, 0x99, 0x62, 0xdd, 0xc1, 0xd2, 0x3d, 0x9d, 0x62, 0x94, 0x57, 0x72,
-                    0xb9, 0x68, 0x8c, 0xea, 0x4e, 0x03, 0x82, 0x4f, 0x3c, 0xaf, 0x77, 0x3f, 0x3a,
-                    0x74, 0x10, 0x4d, 0x4b, 0xb2, 0x34,
-                ],
-                [
-                    0x1e, 0x00, 0xc2, 0xeb, 0xab, 0x3d, 0x5c, 0x05, 0x74, 0xcb, 0xc7, 0xf6, 0x47,
-                    0xb5, 0xfe, 0xb4, 0xc4, 0xff, 0x27, 0x1b, 0xd8, 0x4f, 0xb7, 0x7b, 0xbb, 0x0c,
-                    0xc0, 0xf3, 0xda, 0x60, 0x70, 0x39,
-                ],
-            ),
-        ];
-        for (domain, fp, fq) in vectors {
-            assert_eq!(repr::<Fp>(domain), fp);
-            assert_eq!(repr::<Fq>(domain), fq);
-        }
-        for (domain, inputs, fp, fq) in [
-            (
-                super::CONFIDENTIAL_POSEIDON_OWNER_DOMAIN_V3,
-                &[3, 5][..],
-                "612ad09a40970302036fef4c16385a98a7b337143c086d7ec4c0f9fc4792610d",
-                "da41767db79387f7bfb20625144da612661c38f7ea94dc3a62f330e9ddbbef10",
-            ),
-            (
-                super::CONFIDENTIAL_POSEIDON_NOTE_DOMAIN_V3,
-                &[3, 5, 8, 13],
                 "cdb844f8a478ebf314546cc9a8145bbca05b4221a31a9cee2a34a6b2d898862c",
                 "222fe8dfb11b68b93847d28694db28c5636c5bbf78a7b7db73c62b3e389ac02d",
             ),
             (
                 super::CONFIDENTIAL_POSEIDON_NULLIFIER_DOMAIN_V3,
-                &[3, 5, 8, 13],
                 "00760832fe2d8d60373d15eb76436a216dec7defaaf1da69d5233cce5c98ab06",
                 "b46a518a680cdf75069e35784d7fd5803c8dbfc1a3b866c1ffd03a2b35df0d00",
             ),
             (
                 super::CONFIDENTIAL_POSEIDON_MERKLE_LEAF_DOMAIN_V3,
-                &[3],
+                "66129a24ba4966aed5e6f56956e80916d507cf6a68a6e261b92d0a9f9d139c33",
+                "3422abe3433171930eb67ca9b4e05adf27f82362ede78c8a655e2e7985c0c538",
+            ),
+            (
+                super::CONFIDENTIAL_POSEIDON_MERKLE_NODE_DOMAIN_V3,
+                "e6449962ddc1d23d9d62945772b9688cea4e03824f3caf773f3a74104d4bb234",
+                "1e00c2ebab3d5c0574cbc7f647b5feb4c4ff271bd84fb77bbb0cc0f3da607039",
+            ),
+        ];
+        for (domain, fp, fq) in vectors {
+            assert_eq!(repr::<Fp>(domain), hex32(fp));
+            assert_eq!(repr::<Fq>(domain), hex32(fq));
+        }
+        for ((domain, inputs), (fp, fq)) in CONFIDENTIAL_POSEIDON_TEST_USES.into_iter().zip([
+            (
+                "612ad09a40970302036fef4c16385a98a7b337143c086d7ec4c0f9fc4792610d",
+                "da41767db79387f7bfb20625144da612661c38f7ea94dc3a62f330e9ddbbef10",
+            ),
+            (
+                "cdb844f8a478ebf314546cc9a8145bbca05b4221a31a9cee2a34a6b2d898862c",
+                "222fe8dfb11b68b93847d28694db28c5636c5bbf78a7b7db73c62b3e389ac02d",
+            ),
+            (
+                "00760832fe2d8d60373d15eb76436a216dec7defaaf1da69d5233cce5c98ab06",
+                "b46a518a680cdf75069e35784d7fd5803c8dbfc1a3b866c1ffd03a2b35df0d00",
+            ),
+            (
                 "75b309c05d81f516d4ceadaca9640d240c24f365453f476db07b4d8e3c943713",
                 "a447fb1114387ca98a59cdc3bbc721bdcf6a74b0cfe9ad7ae45125f07538a532",
             ),
             (
-                super::CONFIDENTIAL_POSEIDON_MERKLE_NODE_DOMAIN_V3,
-                &[3, 5],
                 "22a66785c01757e9f8b6c401f5e1f08f6649cc52a0083bb452af4378d15b2228",
                 "3f39495312f7cdfe4af7346fc00f674709cca1fce1686e2881c708ff5034842a",
             ),
             (
-                super::CONFIDENTIAL_POSEIDON_ASSET_DOMAIN_V3,
-                &[3],
                 "e12530abfe9e4f7c1f95d510191b65c89546e4d9b8e9ed79d3e3521772f02930",
                 "45591fdcac6208fef59f1955ef819d2296dab0aeba1023a3813ccf2d4e52eb03",
             ),
             (
-                super::CONFIDENTIAL_POSEIDON_CHAIN_DOMAIN_V3,
-                &[3],
                 "fca84dd79474290906d03758d1c9dd2ab58a8a97117c2265eb9dccca8652801f",
                 "870b2059b229ac2c6039448efe1fb1ee2b84eab4a3a471f71c87d4c221f4902b",
             ),
             (
-                super::CONFIDENTIAL_POSEIDON_PAYER_DOMAIN_V3,
-                &[3],
                 "9cbed996e9fa7df2defec498c6a0b03c230ac514bb36b02cdf6c0566dee6f120",
                 "d4b100e87bdadbe867edd65ad713c0021856edfd117637be7b520392bb654a3a",
             ),
             (
-                super::CONFIDENTIAL_POSEIDON_OPERATION_DOMAIN_V3,
-                &[3],
                 "de6686c1d1e59eecf8b522355c36624ea6d2ceeec8cd8607dadbbcc13ac08812",
                 "b1697fa1593829176a2b72416bebdec305cf036b621480bc2d5ba74d1d339a03",
             ),
-        ] {
+        ]) {
             assert_eq!(repr_inputs::<Fp>(domain, inputs), hex32(fp));
             assert_eq!(repr_inputs::<Fq>(domain, inputs), hex32(fq));
         }
@@ -7445,52 +7296,20 @@ mod tests {
         let frontier = super::compute_confidential_merkle_path_v3(&commitments, commitments.len())
             .expect("frontier");
         let output = scalar_bytes(1003);
+        let derive = |path: &super::ConfidentialMerklePathV2, outputs: &[[u8; 32]]| {
+            super::derive_confidential_sequential_append_paths_v3(commitments.len(), path, outputs)
+        };
 
         let mut wrong_root = frontier.clone();
         wrong_root.root[0] ^= 1;
-        assert!(
-            super::derive_confidential_sequential_append_paths_v3(
-                commitments.len(),
-                &wrong_root,
-                &[output],
-            )
-            .is_err()
-        );
+        assert!(derive(&wrong_root, &[output]).is_err());
 
         let mut wrong_direction = frontier.clone();
         wrong_direction.directions[0] ^= 1;
-        assert!(
-            super::derive_confidential_sequential_append_paths_v3(
-                commitments.len(),
-                &wrong_direction,
-                &[output],
-            )
-            .is_err()
-        );
-        assert!(
-            super::derive_confidential_sequential_append_paths_v3(
-                commitments.len(),
-                &frontier,
-                &[],
-            )
-            .is_err()
-        );
-        assert!(
-            super::derive_confidential_sequential_append_paths_v3(
-                commitments.len(),
-                &frontier,
-                &[output, scalar_bytes(1004), scalar_bytes(1005)],
-            )
-            .is_err()
-        );
-        assert!(
-            super::derive_confidential_sequential_append_paths_v3(
-                commitments.len(),
-                &frontier,
-                &[[0; 32]],
-            )
-            .is_err()
-        );
+        assert!(derive(&wrong_direction, &[output]).is_err());
+        assert!(derive(&frontier, &[]).is_err());
+        assert!(derive(&frontier, &[output, scalar_bytes(1004), scalar_bytes(1005)]).is_err());
+        assert!(derive(&frontier, &[[0; 32]]).is_err());
     }
 
     #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
@@ -7772,27 +7591,31 @@ mod tests {
         .expect("mock prover")
         .assert_satisfied();
 
-        let proof = super::build_confidential_transfer_proof_v2(
-            &chain_id,
-            asset_definition_id,
-            &spend_key,
-            &tree_commitments,
-            &[super::ConfidentialTransferInputV2 {
-                amount: 7,
-                rho: input_rho,
-                diversifier: input_diversifier,
-                leaf_index: 0,
-            }],
-            &[super::ConfidentialTransferOutputV2 {
-                amount: 7,
-                rho: output_rho,
-                owner_tag: output_owner_tag,
-            }],
-            root,
-            &transfer_vk.circuit_id,
-            transfer_key,
-        )
-        .expect("transfer proof");
+        let inputs = [super::ConfidentialTransferInputV2 {
+            amount: 7,
+            rho: input_rho,
+            diversifier: input_diversifier,
+            leaf_index: 0,
+        }];
+        let outputs = [super::ConfidentialTransferOutputV2 {
+            amount: 7,
+            rho: output_rho,
+            owner_tag: output_owner_tag,
+        }];
+        let build_proof = |vk: &iroha_data_model::proof::VerifyingKeyBox| {
+            super::build_confidential_transfer_proof_v2(
+                &chain_id,
+                asset_definition_id,
+                &spend_key,
+                &tree_commitments,
+                &inputs,
+                &outputs,
+                root,
+                &transfer_vk.circuit_id,
+                vk,
+            )
+        };
+        let proof = build_proof(transfer_key).expect("transfer proof");
 
         assert!(
             crate::zk::verify_backend(
@@ -7815,27 +7638,8 @@ mod tests {
             crate::zk::hash_vk(transfer_key),
             crate::zk::hash_vk(&wrong_cid_key)
         );
-        let wrong_cid_proof = super::build_confidential_transfer_proof_v2(
-            &chain_id,
-            asset_definition_id,
-            &spend_key,
-            &tree_commitments,
-            &[super::ConfidentialTransferInputV2 {
-                amount: 7,
-                rho: input_rho,
-                diversifier: input_diversifier,
-                leaf_index: 0,
-            }],
-            &[super::ConfidentialTransferOutputV2 {
-                amount: 7,
-                rho: output_rho,
-                owner_tag: output_owner_tag,
-            }],
-            root,
-            &transfer_vk.circuit_id,
-            &wrong_cid_key,
-        )
-        .expect("transfer proof with wrong-CID verifier key");
+        let wrong_cid_proof =
+            build_proof(&wrong_cid_key).expect("transfer proof with wrong-CID verifier key");
         assert!(
             !crate::zk::verify_backend(
                 crate::zk::ZK_BACKEND_HALO2_IPA,
@@ -8296,18 +8100,19 @@ mod tests {
         let vk_record =
             super::confidential_unshield_v2_vk_record("vk_unshield", 4).expect("unshield vk");
         let vk_box = vk_record.key.clone().expect("inline unshield vk");
+        let inputs = [super::ConfidentialUnshieldInputV2 {
+            amount: 9,
+            rho: input_rho,
+            diversifier: input_diversifier,
+            leaf_index: 0,
+        }];
 
         let proof = super::build_confidential_unshield_proof_v2(
             &chain_id,
             asset_definition_id,
             &spend_key,
             &tree_commitments,
-            &[super::ConfidentialUnshieldInputV2 {
-                amount: 9,
-                rho: input_rho,
-                diversifier: input_diversifier,
-                leaf_index: 0,
-            }],
+            &inputs,
             9,
             root_hint,
             &vk_record.circuit_id,
@@ -8327,23 +8132,21 @@ mod tests {
         let dummy_path =
             super::compute_confidential_merkle_path_v2(&tree_commitments, tree_commitments.len())
                 .expect("dummy membership path");
-        let explicit_path_proof = super::build_confidential_unshield_proof_v2_with_paths(
-            &chain_id,
-            asset_definition_id,
-            &spend_key,
-            &[input_path.clone(), dummy_path],
-            &[super::ConfidentialUnshieldInputV2 {
-                amount: 9,
-                rho: input_rho,
-                diversifier: input_diversifier,
-                leaf_index: 0,
-            }],
-            9,
-            root_hint,
-            &vk_record.circuit_id,
-            &vk_box,
-        )
-        .expect("build terminal full-redemption proof from explicit paths");
+        let build_with_paths = |paths: &[super::ConfidentialMerklePathV2]| {
+            super::build_confidential_unshield_proof_v2_with_paths(
+                &chain_id,
+                asset_definition_id,
+                &spend_key,
+                paths,
+                &inputs,
+                9,
+                root_hint,
+                &vk_record.circuit_id,
+                &vk_box,
+            )
+        };
+        let explicit_path_proof = build_with_paths(&[input_path.clone(), dummy_path.clone()])
+            .expect("build terminal full-redemption proof from explicit paths");
         assert_eq!(explicit_path_proof.nullifiers.len(), 1);
         assert_eq!(explicit_path_proof.root, root_hint);
         assert!(
@@ -8358,30 +8161,7 @@ mod tests {
         let mut wrong_leaf_path = input_path;
         wrong_leaf_path.directions[0] ^= 1;
         assert!(
-            super::build_confidential_unshield_proof_v2_with_paths(
-                &chain_id,
-                asset_definition_id,
-                &spend_key,
-                &[
-                    wrong_leaf_path,
-                    super::compute_confidential_merkle_path_v2(
-                        &tree_commitments,
-                        tree_commitments.len(),
-                    )
-                    .expect("dummy membership path")
-                ],
-                &[super::ConfidentialUnshieldInputV2 {
-                    amount: 9,
-                    rho: input_rho,
-                    diversifier: input_diversifier,
-                    leaf_index: 0,
-                }],
-                9,
-                root_hint,
-                &vk_record.circuit_id,
-                &vk_box,
-            )
-            .is_err(),
+            build_with_paths(&[wrong_leaf_path, dummy_path]).is_err(),
             "full redemption must reject a substituted input direction",
         );
 
@@ -8417,25 +8197,28 @@ mod tests {
         let vk_record =
             super::confidential_unshield_v3_vk_record("vk_unshield_v3", 5).expect("unshield v3 vk");
         let vk_box = vk_record.key.clone().expect("inline unshield v3 vk");
+        let inputs = [super::ConfidentialUnshieldInputV2 {
+            amount: 9,
+            rho: input_rho,
+            diversifier: input_diversifier,
+            leaf_index: 0,
+        }];
+        let build = |outputs: &[super::ConfidentialUnshieldOutputV3], public_amount: u128| {
+            super::build_confidential_unshield_proof_v3(
+                &chain_id,
+                asset_definition_id,
+                &spend_key,
+                &tree_commitments,
+                &inputs,
+                outputs,
+                public_amount,
+                root_hint,
+                &vk_record.circuit_id,
+                &vk_box,
+            )
+        };
 
-        let terminal = super::build_confidential_unshield_proof_v3(
-            &chain_id,
-            asset_definition_id,
-            &spend_key,
-            &tree_commitments,
-            &[super::ConfidentialUnshieldInputV2 {
-                amount: 9,
-                rho: input_rho,
-                diversifier: input_diversifier,
-                leaf_index: 0,
-            }],
-            &[],
-            9,
-            root_hint,
-            &vk_record.circuit_id,
-            &vk_box,
-        )
-        .expect("build terminal full unshield under the V3 verifier");
+        let terminal = build(&[], 9).expect("build terminal full unshield under the V3 verifier");
         assert_eq!(terminal.nullifiers.len(), 1);
         assert!(terminal.output_commitments.is_empty());
         assert_eq!(terminal.root, root_hint);
@@ -8457,12 +8240,7 @@ mod tests {
             asset_definition_id,
             &spend_key,
             &[input_path, dummy_path],
-            &[super::ConfidentialUnshieldInputV2 {
-                amount: 9,
-                rho: input_rho,
-                diversifier: input_diversifier,
-                leaf_index: 0,
-            }],
+            &inputs,
             &[],
             9,
             root_hint,
@@ -8477,48 +8255,19 @@ mod tests {
             Some(&vk_box),
         ));
 
-        let missing_change = super::build_confidential_unshield_proof_v3(
-            &chain_id,
-            asset_definition_id,
-            &spend_key,
-            &tree_commitments,
-            &[super::ConfidentialUnshieldInputV2 {
-                amount: 9,
-                rho: input_rho,
-                diversifier: input_diversifier,
-                leaf_index: 0,
-            }],
-            &[],
-            5,
-            root_hint,
-            &vk_record.circuit_id,
-            &vk_box,
-        )
-        .expect_err("nonzero change must require a private change note");
+        let missing_change =
+            build(&[], 5).expect_err("nonzero change must require a private change note");
         assert!(
             missing_change.contains("requires a private change output"),
             "unexpected missing-change error: {missing_change}"
         );
 
-        let bad_change = super::build_confidential_unshield_proof_v3(
-            &chain_id,
-            asset_definition_id,
-            &spend_key,
-            &tree_commitments,
-            &[super::ConfidentialUnshieldInputV2 {
-                amount: 9,
-                rho: input_rho,
-                diversifier: input_diversifier,
-                leaf_index: 0,
-            }],
+        let bad_change = build(
             &[super::ConfidentialUnshieldOutputV3 {
                 amount: 3,
                 rho: change_rho,
             }],
             5,
-            root_hint,
-            &vk_record.circuit_id,
-            &vk_box,
         )
         .expect_err("incorrect private change amount must reject");
         assert!(
@@ -8591,25 +8340,12 @@ mod tests {
             "unexpected overflow error: {overflow}"
         );
 
-        let proof = super::build_confidential_unshield_proof_v3(
-            &chain_id,
-            asset_definition_id,
-            &spend_key,
-            &tree_commitments,
-            &[super::ConfidentialUnshieldInputV2 {
-                amount: 9,
-                rho: input_rho,
-                diversifier: input_diversifier,
-                leaf_index: 0,
-            }],
+        let proof = build(
             &[super::ConfidentialUnshieldOutputV3 {
                 amount: 4,
                 rho: change_rho,
             }],
             5,
-            root_hint,
-            &vk_record.circuit_id,
-            &vk_box,
         )
         .expect("build unshield v3 proof");
 

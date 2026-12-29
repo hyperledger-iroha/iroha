@@ -2,18 +2,12 @@
 
 use std::collections::HashMap;
 
-use iroha_crypto::PublicKey;
+use crate::common;
+use common::account;
 use ivm::{
     IVM, KotodamaCompiler,
-    mock_wsv::{AccountId, MockWorldStateView, PermissionToken, WsvHost},
+    mock_wsv::{MockWorldStateView, PermissionToken, WsvHost},
 };
-mod common;
-
-fn account(domain: &str, public_key: &str) -> AccountId {
-    let _domain = iroha_data_model::DomainId::try_new(domain, "universal").unwrap();
-    let public_key: PublicKey = public_key.parse().unwrap();
-    AccountId::new(public_key)
-}
 
 #[test]
 fn kotodama_register_domain_e2e() {

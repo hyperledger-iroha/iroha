@@ -3523,6 +3523,24 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn opened_signing_guard(
+        seed: u8,
+        max_records: usize,
+    ) -> (
+        tempfile::TempDir,
+        PeerId,
+        NativeAmxAttestationBodyV2,
+        NativeAmxSigningGuard,
+    ) {
+        let root = tempfile::tempdir().expect("temp dir");
+        let (_keypair, signer) = signing_guard_signer(seed);
+        let body = body(NativeAmxPhase::Prepare);
+        let guard = open_signing_guard(root.path(), &body, signer.clone(), max_records)
+            .expect("open signing guard");
+        (root, signer, body, guard)
+    }
+
+    #[cfg(unix)]
     fn signing_record_paths(guard: &NativeAmxSigningGuard) -> Vec<PathBuf> {
         let mut paths = fs::read_dir(&guard.directory)
             .expect("read signer journal")
@@ -3532,6 +3550,39 @@ mod tests {
             .collect::<Vec<_>>();
         paths.sort();
         paths
+    }
+
+    #[cfg(unix)]
+    fn first_signing_record_path(guard: &NativeAmxSigningGuard, expectation: &str) -> PathBuf {
+        signing_record_paths(guard)
+            .into_iter()
+            .next()
+            .expect(expectation)
+    }
+
+    #[cfg(unix)]
+    fn assert_unsafe_journal(
+        root: &Path,
+        body: &NativeAmxAttestationBodyV2,
+        signer: PeerId,
+        max_records: usize,
+    ) {
+        assert!(matches!(
+            open_signing_guard(root, body, signer, max_records),
+            Err(NativeAmxSigningGuardError::UnsafeJournal(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    fn assert_record_poisoned(guard: &NativeAmxSigningGuard, body: &NativeAmxAttestationBodyV2) {
+        assert!(matches!(
+            guard.record(body),
+            Err(NativeAmxSigningGuardError::UnsafeJournal(_))
+        ));
+        assert!(matches!(
+            guard.record(body),
+            Err(NativeAmxSigningGuardError::Poisoned(_))
+        ));
     }
 
     #[cfg(unix)]
@@ -3555,6 +3606,13 @@ mod tests {
         HeightContextId(HashOf::<HeightContext>::from_untyped_unchecked(Hash::new(
             label,
         )))
+    }
+
+    fn replace_source(body: &mut NativeAmxAttestationBodyV2, byte: u8) {
+        body.source_id = [byte; Hash::LENGTH];
+        body.tx_entrypoint_hash = HashOf::<TransactionEntrypoint>::from_untyped_unchecked(
+            Hash::prehashed(body.source_id),
+        );
     }
 
     #[test]
@@ -3622,11 +3680,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signing_guard_is_restart_safe_idempotent_and_rejects_body_equivocation() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let (_keypair, signer) = signing_guard_signer(0x71);
-        let body = body(NativeAmxPhase::Prepare);
-        let guard =
-            open_signing_guard(root.path(), &body, signer.clone(), 8).expect("open signing guard");
+        let (root, signer, body, guard) = opened_signing_guard(0x71, 8);
         guard.record(&body).expect("record first body");
         guard.record(&body).expect("exact replay is idempotent");
 
@@ -3650,11 +3704,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signing_guard_durably_binds_full_source_session_and_participant_incarnation() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let (_keypair, signer) = signing_guard_signer(0x6E);
-        let base = body(NativeAmxPhase::Prepare);
-        let guard =
-            open_signing_guard(root.path(), &base, signer.clone(), 32).expect("open signing guard");
+        let (root, signer, base, guard) = opened_signing_guard(0x6E, 32);
         guard.record(&base).expect("record source-session claim");
         drop(guard);
 
@@ -3737,11 +3787,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signing_guard_durably_rejects_same_source_plan_equivocation_across_views() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let (_keypair, signer) = signing_guard_signer(0x72);
-        let body = body(NativeAmxPhase::Prepare);
-        let guard =
-            open_signing_guard(root.path(), &body, signer.clone(), 8).expect("open signing guard");
+        let (root, signer, body, guard) = opened_signing_guard(0x72, 8);
         guard.record(&body).expect("record source-plan claim");
 
         let mut conflicting_plan = body;
@@ -3767,11 +3813,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signing_guard_durably_rejects_participant_slot_aba_across_sources_and_views() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let (_keypair, signer) = signing_guard_signer(0x8D);
-        let first = body(NativeAmxPhase::Prepare);
-        let guard =
-            open_signing_guard(root.path(), &first, signer.clone(), 8).expect("open signing guard");
+        let (root, signer, first, guard) = opened_signing_guard(0x8D, 8);
         guard.record(&first).expect("record first slot claim");
 
         let mut conflicting_proposal = first;
@@ -3784,10 +3826,7 @@ mod tests {
 
         let mut conflicting = first;
         conflicting.round.view += 1;
-        conflicting.source_id = [0xEF; Hash::LENGTH];
-        conflicting.tx_entrypoint_hash = HashOf::<TransactionEntrypoint>::from_untyped_unchecked(
-            Hash::prehashed(conflicting.source_id),
-        );
+        replace_source(&mut conflicting, 0xEF);
         conflicting.participant_settlement_commitment = conflicting
             .computed_grouped_participant_settlement_commitment(&[conflicting.source_id])
             .expect("single-source test fixture settlement is valid");
@@ -3809,17 +3848,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signing_guard_binds_context_epoch_and_monotonic_view_then_resets_next_height() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let (_keypair, signer) = signing_guard_signer(0x73);
-        let base = body(NativeAmxPhase::Prepare);
-        let guard =
-            open_signing_guard(root.path(), &base, signer.clone(), 8).expect("open signing guard");
+        let (root, signer, base, guard) = opened_signing_guard(0x73, 8);
         guard.record(&base).expect("record base view");
         let mut high = base;
-        high.source_id = [0xA1; Hash::LENGTH];
-        high.tx_entrypoint_hash = HashOf::<TransactionEntrypoint>::from_untyped_unchecked(
-            Hash::prehashed([0xA1; Hash::LENGTH]),
-        );
+        replace_source(&mut high, 0xA1);
         high.round.view += 2;
         high.coordinator_lane_block_view += 2;
         guard.record(&high).expect("advance durable view");
@@ -3853,10 +3885,7 @@ mod tests {
         let restarted = open_signing_guard(root.path(), &base, signer.clone(), 8)
             .expect("restart exact context");
         let mut stale = base;
-        stale.source_id = [0xA2; Hash::LENGTH];
-        stale.tx_entrypoint_hash = HashOf::<TransactionEntrypoint>::from_untyped_unchecked(
-            Hash::prehashed([0xA2; Hash::LENGTH]),
-        );
+        replace_source(&mut stale, 0xA2);
         stale.round.view += 1;
         stale.coordinator_lane_block_view += 1;
         assert_eq!(
@@ -3905,58 +3934,32 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signing_guard_detects_plain_deletion_of_anchored_record() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let (_keypair, signer) = signing_guard_signer(0x74);
-        let body = body(NativeAmxPhase::Prepare);
-        let guard =
-            open_signing_guard(root.path(), &body, signer.clone(), 8).expect("open signing guard");
+        let (root, signer, body, guard) = opened_signing_guard(0x74, 8);
         guard.record(&body).expect("record anchored body");
-        let path = signing_record_paths(&guard)
-            .into_iter()
-            .next()
-            .expect("anchored record");
+        let path = first_signing_record_path(&guard, "anchored record");
         drop(guard);
         fs::remove_file(&path).expect("delete anchored record");
 
-        assert!(matches!(
-            open_signing_guard(root.path(), &body, signer, 8),
-            Err(NativeAmxSigningGuardError::UnsafeJournal(_))
-        ));
+        assert_unsafe_journal(root.path(), &body, signer, 8);
     }
 
     #[cfg(unix)]
     #[test]
     fn signing_guard_detects_live_anchor_and_record_deletion_before_another_append() {
         for delete_anchor in [false, true] {
-            let root = tempfile::tempdir().expect("temp dir");
-            let (_keypair, signer) = signing_guard_signer(if delete_anchor { 0x87 } else { 0x86 });
-            let first = body(NativeAmxPhase::Prepare);
-            let guard =
-                open_signing_guard(root.path(), &first, signer, 8).expect("open signing guard");
+            let (_root, _signer, first, guard) =
+                opened_signing_guard(if delete_anchor { 0x87 } else { 0x86 }, 8);
             guard.record(&first).expect("record anchored body");
             let deleted_path = if delete_anchor {
                 NativeAmxSigningGuard::anchor_path(&guard.directory)
             } else {
-                signing_record_paths(&guard)
-                    .into_iter()
-                    .next()
-                    .expect("anchored record")
+                first_signing_record_path(&guard, "anchored record")
             };
             fs::remove_file(&deleted_path).expect("delete live retained journal path");
 
             let mut second = first;
-            second.source_id = [0xD1; Hash::LENGTH];
-            second.tx_entrypoint_hash = HashOf::<TransactionEntrypoint>::from_untyped_unchecked(
-                Hash::prehashed([0xD1; Hash::LENGTH]),
-            );
-            assert!(matches!(
-                guard.record(&second),
-                Err(NativeAmxSigningGuardError::UnsafeJournal(_))
-            ));
-            assert!(matches!(
-                guard.record(&second),
-                Err(NativeAmxSigningGuardError::Poisoned(_))
-            ));
+            replace_source(&mut second, 0xD1);
+            assert_record_poisoned(&guard, &second);
         }
     }
 
@@ -3964,19 +3967,13 @@ mod tests {
     #[test]
     fn signing_guard_detects_live_anchor_and_record_replacement_before_another_append() {
         for replace_anchor in [false, true] {
-            let root = tempfile::tempdir().expect("temp dir");
-            let (_keypair, signer) = signing_guard_signer(if replace_anchor { 0x89 } else { 0x88 });
-            let first = body(NativeAmxPhase::Prepare);
-            let guard =
-                open_signing_guard(root.path(), &first, signer, 8).expect("open signing guard");
+            let (_root, _signer, first, guard) =
+                opened_signing_guard(if replace_anchor { 0x89 } else { 0x88 }, 8);
             guard.record(&first).expect("record anchored body");
             let replaced_path = if replace_anchor {
                 NativeAmxSigningGuard::anchor_path(&guard.directory)
             } else {
-                signing_record_paths(&guard)
-                    .into_iter()
-                    .next()
-                    .expect("anchored record")
+                first_signing_record_path(&guard, "anchored record")
             };
             let bytes = fs::read(&replaced_path).expect("read retained journal path");
             let replacement = guard.directory.join(if replace_anchor {
@@ -3988,10 +3985,7 @@ mod tests {
             fs::rename(&replacement, &replaced_path).expect("replace retained journal path");
 
             let mut second = first;
-            second.source_id = [0xD2; Hash::LENGTH];
-            second.tx_entrypoint_hash = HashOf::<TransactionEntrypoint>::from_untyped_unchecked(
-                Hash::prehashed([0xD2; Hash::LENGTH]),
-            );
+            replace_source(&mut second, 0xD2);
             assert!(matches!(
                 guard.record(&second),
                 Err(NativeAmxSigningGuardError::UnsafeJournal(_))
@@ -4002,93 +3996,56 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signing_guard_rejects_anchor_deletion_when_records_remain() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let (_keypair, signer) = signing_guard_signer(0x83);
-        let body = body(NativeAmxPhase::Prepare);
-        let guard =
-            open_signing_guard(root.path(), &body, signer.clone(), 8).expect("open signing guard");
+        let (root, signer, body, guard) = opened_signing_guard(0x83, 8);
         guard.record(&body).expect("record anchored body");
         let anchor_path = NativeAmxSigningGuard::anchor_path(&guard.directory);
         drop(guard);
         fs::remove_file(anchor_path).expect("delete chain anchor");
 
-        assert!(matches!(
-            open_signing_guard(root.path(), &body, signer, 8),
-            Err(NativeAmxSigningGuardError::UnsafeJournal(_))
-        ));
+        assert_unsafe_journal(root.path(), &body, signer, 8);
     }
 
     #[cfg(unix)]
     #[test]
     fn signing_guard_detects_hardlink_move_of_anchored_record() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let (_keypair, signer) = signing_guard_signer(0x75);
-        let body = body(NativeAmxPhase::Prepare);
-        let guard =
-            open_signing_guard(root.path(), &body, signer.clone(), 8).expect("open signing guard");
+        let (root, signer, body, guard) = opened_signing_guard(0x75, 8);
         guard.record(&body).expect("record anchored body");
-        let path = signing_record_paths(&guard)
-            .into_iter()
-            .next()
-            .expect("anchored record");
+        let path = first_signing_record_path(&guard, "anchored record");
         drop(guard);
         let escaped = root.path().join("escaped-record.norito");
         fs::hard_link(&path, &escaped).expect("hardlink record outside signer journal");
         fs::remove_file(&path).expect("unlink anchored journal path");
 
-        assert!(matches!(
-            open_signing_guard(root.path(), &body, signer, 8),
-            Err(NativeAmxSigningGuardError::UnsafeJournal(_))
-        ));
+        assert_unsafe_journal(root.path(), &body, signer, 8);
     }
 
     #[cfg(unix)]
     #[test]
     fn signing_guard_rejects_changed_noncanonical_and_hardlinked_records() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let (_keypair, signer) = signing_guard_signer(0x76);
-        let body = body(NativeAmxPhase::Prepare);
-        let guard =
-            open_signing_guard(root.path(), &body, signer.clone(), 8).expect("open signing guard");
+        let (root, signer, body, guard) = opened_signing_guard(0x76, 8);
         guard.record(&body).expect("record anchored body");
-        let path = signing_record_paths(&guard)
-            .into_iter()
-            .next()
-            .expect("anchored record");
+        let path = first_signing_record_path(&guard, "anchored record");
         drop(guard);
         let bytes = fs::read(&path).expect("read record");
         let record =
             norito::decode_from_bytes::<NativeAmxSigningRecordV2>(&bytes).expect("decode record");
         fs::write(&path, record.encode()).expect("replace with bare Norito");
-        assert!(matches!(
-            open_signing_guard(root.path(), &body, signer.clone(), 8),
-            Err(NativeAmxSigningGuardError::UnsafeJournal(_))
-        ));
+        assert_unsafe_journal(root.path(), &body, signer.clone(), 8);
 
         fs::write(&path, bytes).expect("restore framed record");
         let escaped = root.path().join("record-hardlink");
         fs::hard_link(&path, &escaped).expect("create hardlink");
-        assert!(matches!(
-            open_signing_guard(root.path(), &body, signer, 8),
-            Err(NativeAmxSigningGuardError::UnsafeJournal(_))
-        ));
+        assert_unsafe_journal(root.path(), &body, signer, 8);
     }
 
     #[cfg(unix)]
     #[test]
     fn signing_guard_reconciles_only_one_unpublished_tail() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let (_keypair, signer) = signing_guard_signer(0x77);
-        let base = body(NativeAmxPhase::Prepare);
-        let guard =
-            open_signing_guard(root.path(), &base, signer.clone(), 8).expect("open signing guard");
+        let (root, signer, base, guard) = opened_signing_guard(0x77, 8);
         guard.record(&base).expect("record anchored base");
         let anchor = guard.inner.lock().anchor.clone();
         let mut tail_body = base;
-        tail_body.source_id = [0xB1; Hash::LENGTH];
-        tail_body.tx_entrypoint_hash = HashOf::<TransactionEntrypoint>::from_untyped_unchecked(
-            Hash::prehashed([0xB1; Hash::LENGTH]),
-        );
+        replace_source(&mut tail_body, 0xB1);
         let tail = NativeAmxSigningRecordV2::from_body(
             anchor.record_count + 1,
             anchor.head_hash,
@@ -4112,11 +4069,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signing_guard_discards_crash_left_anchor_temp_without_losing_committed_head() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let (_keypair, signer) = signing_guard_signer(0x8B);
-        let base = body(NativeAmxPhase::Prepare);
-        let guard =
-            open_signing_guard(root.path(), &base, signer.clone(), 8).expect("open signing guard");
+        let (root, signer, base, guard) = opened_signing_guard(0x8B, 8);
         guard.record(&base).expect("record anchored body");
         let committed_anchor = guard.inner.lock().anchor.clone();
         let temp_path = NativeAmxSigningGuard::anchor_temp_path(&guard.directory);
@@ -4138,16 +4091,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signing_guard_finishes_height_transition_after_anchor_publish_crash() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let (_keypair, signer) = signing_guard_signer(0x8C);
-        let base = body(NativeAmxPhase::Prepare);
-        let guard =
-            open_signing_guard(root.path(), &base, signer.clone(), 8).expect("open signing guard");
+        let (root, signer, base, guard) = opened_signing_guard(0x8C, 8);
         guard.record(&base).expect("record old-height body");
-        let old_record = signing_record_paths(&guard)
-            .into_iter()
-            .next()
-            .expect("old-height record");
+        let old_record = first_signing_record_path(&guard, "old-height record");
 
         let next_context = another_context(b"crash-boundary-next-height-context");
         let next_binding = NativeAmxHeightBindingV2 {
@@ -4186,25 +4132,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signing_guard_rejects_multiple_unpublished_tails() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let (_keypair, signer) = signing_guard_signer(0x78);
-        let base = body(NativeAmxPhase::Prepare);
-        let guard =
-            open_signing_guard(root.path(), &base, signer.clone(), 8).expect("open signing guard");
+        let (root, signer, base, guard) = opened_signing_guard(0x78, 8);
         let anchor = guard.inner.lock().anchor.clone();
 
         let mut first_body = base;
-        first_body.source_id = [0xB2; Hash::LENGTH];
-        first_body.tx_entrypoint_hash = HashOf::<TransactionEntrypoint>::from_untyped_unchecked(
-            Hash::prehashed([0xB2; Hash::LENGTH]),
-        );
+        replace_source(&mut first_body, 0xB2);
         let first = NativeAmxSigningRecordV2::from_body(1, anchor.head_hash, &first_body, &signer)
             .expect("first tail");
         let mut second_body = base;
-        second_body.source_id = [0xB3; Hash::LENGTH];
-        second_body.tx_entrypoint_hash = HashOf::<TransactionEntrypoint>::from_untyped_unchecked(
-            Hash::prehashed([0xB3; Hash::LENGTH]),
-        );
+        replace_source(&mut second_body, 0xB3);
         let second =
             NativeAmxSigningRecordV2::from_body(2, first.record_hash, &second_body, &signer)
                 .expect("second tail");
@@ -4214,41 +4150,24 @@ mod tests {
         }
         drop(guard);
 
-        assert!(matches!(
-            open_signing_guard(root.path(), &base, signer, 8),
-            Err(NativeAmxSigningGuardError::UnsafeJournal(_))
-        ));
+        assert_unsafe_journal(root.path(), &base, signer, 8);
     }
 
     #[cfg(unix)]
     #[test]
     fn signing_guard_latches_poison_after_lock_path_deletion() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let (_keypair, signer) = signing_guard_signer(0x79);
-        let body = body(NativeAmxPhase::Prepare);
-        let guard = open_signing_guard(root.path(), &body, signer, 8).expect("open signing guard");
+        let (_root, _signer, body, guard) = opened_signing_guard(0x79, 8);
         fs::remove_file(&guard.lock_path).expect("delete retained lock path");
 
-        assert!(matches!(
-            guard.record(&body),
-            Err(NativeAmxSigningGuardError::UnsafeJournal(_))
-        ));
-        assert!(matches!(
-            guard.record(&body),
-            Err(NativeAmxSigningGuardError::Poisoned(_))
-        ));
+        assert_record_poisoned(&guard, &body);
     }
 
     #[cfg(unix)]
     #[test]
     fn signing_guard_latches_poison_after_directory_or_lock_replacement() {
         for replace_directory in [false, true] {
-            let root = tempfile::tempdir().expect("temp dir");
-            let (_keypair, signer) =
-                signing_guard_signer(if replace_directory { 0x8C } else { 0x8B });
-            let body = body(NativeAmxPhase::Prepare);
-            let guard =
-                open_signing_guard(root.path(), &body, signer, 8).expect("open signing guard");
+            let (root, _signer, body, guard) =
+                opened_signing_guard(if replace_directory { 0x8C } else { 0x8B }, 8);
 
             if replace_directory {
                 let moved = root.path().join("moved-signer-directory");
@@ -4264,24 +4183,14 @@ mod tests {
                 fs::rename(replacement, &guard.lock_path).expect("replace owner lock path");
             }
 
-            assert!(matches!(
-                guard.record(&body),
-                Err(NativeAmxSigningGuardError::UnsafeJournal(_))
-            ));
-            assert!(matches!(
-                guard.record(&body),
-                Err(NativeAmxSigningGuardError::Poisoned(_))
-            ));
+            assert_record_poisoned(&guard, &body);
         }
     }
 
     #[cfg(unix)]
     #[test]
     fn signing_guard_rejects_malformed_context_and_view_bodies() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let (_keypair, signer) = signing_guard_signer(0x80);
-        let body = body(NativeAmxPhase::Prepare);
-        let guard = open_signing_guard(root.path(), &body, signer, 8).expect("open signing guard");
+        let (_root, _signer, body, guard) = opened_signing_guard(0x80, 8);
 
         let mut foreign_context = body;
         foreign_context.round.context_id =
@@ -4333,43 +4242,26 @@ mod tests {
     fn signing_guard_rejects_unknown_and_symlink_temps() {
         use std::os::unix::fs::symlink;
 
-        let root = tempfile::tempdir().expect("temp dir");
-        let (_keypair, signer) = signing_guard_signer(0x81);
-        let body = body(NativeAmxPhase::Prepare);
-        let guard =
-            open_signing_guard(root.path(), &body, signer.clone(), 8).expect("open signing guard");
+        let (root, signer, body, guard) = opened_signing_guard(0x81, 8);
         guard.record(&body).expect("record body");
-        let record_path = signing_record_paths(&guard)
-            .into_iter()
-            .next()
-            .expect("record path");
+        let record_path = first_signing_record_path(&guard, "record path");
         let directory = guard.directory.clone();
         drop(guard);
 
         let unknown = directory.join("unknown.tmp");
         write_secure_new(&unknown, b"unknown");
-        assert!(matches!(
-            open_signing_guard(root.path(), &body, signer.clone(), 8),
-            Err(NativeAmxSigningGuardError::UnsafeJournal(_))
-        ));
+        assert_unsafe_journal(root.path(), &body, signer.clone(), 8);
         fs::remove_file(&unknown).expect("remove unknown temp");
 
         let temp_link = record_path.with_extension(NATIVE_AMX_SIGNING_GUARD_TEMP_EXTENSION);
         symlink(&record_path, &temp_link).expect("create known-name temp symlink");
-        assert!(matches!(
-            open_signing_guard(root.path(), &body, signer, 8),
-            Err(NativeAmxSigningGuardError::UnsafeJournal(_))
-        ));
+        assert_unsafe_journal(root.path(), &body, signer, 8);
     }
 
     #[cfg(unix)]
     #[test]
     fn signing_guard_fails_closed_on_injected_future_record() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let (_keypair, signer) = signing_guard_signer(0x82);
-        let current = body(NativeAmxPhase::Prepare);
-        let guard = open_signing_guard(root.path(), &current, signer.clone(), 8)
-            .expect("open signing guard");
+        let (root, signer, current, guard) = opened_signing_guard(0x82, 8);
         let anchor = guard.inner.lock().anchor.clone();
         let mut future = current;
         future.round.height += 1;
@@ -4404,10 +4296,7 @@ mod tests {
             .expect("open one-record guard");
         guard.record(&first).expect("record within capacity");
         let mut second = first;
-        second.source_id = [0xCE; Hash::LENGTH];
-        second.tx_entrypoint_hash = HashOf::<TransactionEntrypoint>::from_untyped_unchecked(
-            Hash::prehashed([0xCE; Hash::LENGTH]),
-        );
+        replace_source(&mut second, 0xCE);
         assert_eq!(
             guard.record(&second),
             Err(NativeAmxSigningGuardError::Capacity)
@@ -4464,10 +4353,7 @@ mod tests {
         let first = open_signing_guard(root.path(), &body, first_signer.clone(), 8)
             .expect("open first signer");
         first.record(&body).expect("record first signer body");
-        let first_record = signing_record_paths(&first)
-            .into_iter()
-            .next()
-            .expect("first signer record");
+        let first_record = first_signing_record_path(&first, "first signer record");
         drop(first);
         fs::remove_file(first_record).expect("corrupt retired signer journal");
 
@@ -4475,19 +4361,13 @@ mod tests {
             .expect("rotated signer remains isolated");
         second.record(&body).expect("record rotated signer body");
         drop(second);
-        assert!(matches!(
-            open_signing_guard(root.path(), &body, first_signer, 8),
-            Err(NativeAmxSigningGuardError::UnsafeJournal(_))
-        ));
+        assert_unsafe_journal(root.path(), &body, first_signer, 8);
     }
 
     #[cfg(unix)]
     #[test]
     fn signing_guard_sets_strict_directory_and_file_modes() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let (_keypair, signer) = signing_guard_signer(0x7D);
-        let body = body(NativeAmxPhase::Prepare);
-        let guard = open_signing_guard(root.path(), &body, signer, 8).expect("open signing guard");
+        let (_root, _signer, body, guard) = opened_signing_guard(0x7D, 8);
         guard.record(&body).expect("record body");
         assert_eq!(
             fs::symlink_metadata(&guard.directory)
@@ -4510,10 +4390,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signing_guard_rejects_foreign_uid_for_every_trusted_path_class() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let (_keypair, signer) = signing_guard_signer(0x8A);
-        let body = body(NativeAmxPhase::Prepare);
-        let guard = open_signing_guard(root.path(), &body, signer, 8).expect("open signing guard");
+        let (root, _signer, body, guard) = opened_signing_guard(0x8A, 8);
         guard.record(&body).expect("record body");
         assert_eq!(
             native_amx_effective_user_id(root.path()).expect("probe effective UID"),

@@ -1,0 +1,20 @@
+
+{
+  "profile_id": "bundle",
+  "rollout_stage": "canary",
+  "description": "fixture profile",
+  "taikai_cache": {
+    "hot_capacity_bytes": 1048576,
+    "hot_retention_secs": 30,
+    "warm_capacity_bytes": 2097152,
+    "warm_retention_secs": 120,
+    "cold_capacity_bytes": 4194304,
+    "cold_retention_secs": 600,
+    "qos": {
+      "priority_rate_bps": 10485760,
+      "standard_rate_bps": 5242880,
+      "bulk_rate_bps": 1048576,
+      "burst_multiplier": 2
+    }
+  }
+}

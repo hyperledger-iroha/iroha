@@ -4564,6 +4564,21 @@ mod tests {
         Ok(())
     }
 
+    fn run_fixture_transaction(
+        state: &mut State,
+        next_height: &mut u64,
+        now: u64,
+        operation: impl FnOnce(&mut StateTransaction<'_, '_>) -> Result<(), InstructionExecutionError>,
+    ) -> Result<(), InstructionExecutionError> {
+        let height = *next_height;
+        let result = transact(state, height, now, operation);
+        if result.is_ok() {
+            state.push_block_hash_for_testing(iroha_crypto::HashOf::new(&header(height, now)));
+            *next_height += 1;
+        }
+        result
+    }
+
     fn scalar(value: u64) -> [u8; 32] {
         let mut bytes = [0; 32];
         bytes[..8].copy_from_slice(&value.to_le_bytes());
@@ -4906,14 +4921,76 @@ mod tests {
                 &mut StateTransaction<'_, '_>,
             ) -> Result<(), InstructionExecutionError>,
         ) -> Result<(), InstructionExecutionError> {
-            let height = self.next_height;
-            let result = transact(&mut self.state, height, now, operation);
-            if result.is_ok() {
-                self.state
-                    .push_block_hash_for_testing(iroha_crypto::HashOf::new(&header(height, now)));
-                self.next_height += 1;
-            }
-            result
+            run_fixture_transaction(&mut self.state, &mut self.next_height, now, operation)
+        }
+
+        fn register_eligibility(
+            &mut self,
+            juror: &AccountId,
+            proof: &PopMembershipProofV1,
+            now: u64,
+        ) -> Result<(), InstructionExecutionError> {
+            self.run(now, |transaction| {
+                RegisterSorafsModerationJurorEligibility::new(
+                    "panel-case".to_owned(),
+                    "round-1".to_owned(),
+                    encode(proof),
+                )
+                .execute(juror, transaction)
+            })
+        }
+
+        fn finalize_sortition(
+            &mut self,
+            manager: &AccountId,
+            snapshot_digest: [u8; 32],
+            jurors: Vec<AccountId>,
+            waitlist: Vec<AccountId>,
+            now: u64,
+        ) -> Result<(), InstructionExecutionError> {
+            self.run(now, |transaction| {
+                FinalizeSorafsModerationSortition::new(
+                    "panel-case".to_owned(),
+                    "round-1".to_owned(),
+                    snapshot_digest,
+                    latest_parent_randomness_anchor(transaction)?,
+                    jurors,
+                    waitlist,
+                )
+                .execute(manager, transaction)
+            })
+        }
+
+        fn accept_assignment(
+            &mut self,
+            juror: &AccountId,
+            sortition_digest: [u8; 32],
+            now: u64,
+        ) -> Result<(), InstructionExecutionError> {
+            self.run(now, |transaction| {
+                AcceptSorafsModerationJurorAssignment::new(
+                    "panel-case".to_owned(),
+                    "round-1".to_owned(),
+                    sortition_digest,
+                )
+                .execute(juror, transaction)
+            })
+        }
+
+        fn activate_case(
+            &mut self,
+            manager: &AccountId,
+            sortition_digest: [u8; 32],
+            now: u64,
+        ) -> Result<(), InstructionExecutionError> {
+            self.run(now, |transaction| {
+                ActivateSorafsModerationCase::new(
+                    "panel-case".to_owned(),
+                    "round-1".to_owned(),
+                    sortition_digest,
+                )
+                .execute(manager, transaction)
+            })
         }
 
         fn submit(&mut self, panel_size: u16, waitlist_size: u16, quorum: u16) {
@@ -4941,33 +5018,21 @@ mod tests {
         fn register_juror(&mut self) {
             let proof = proof_for_appeal(&self.appeal());
             let juror = self.juror_id();
-            self.run(1_002_000, |transaction| {
-                RegisterSorafsModerationJurorEligibility::new(
-                    "panel-case".to_owned(),
-                    "round-1".to_owned(),
-                    encode(&proof),
-                )
-                .execute(&juror, transaction)
-            })
-            .expect("register panel juror eligibility");
+            self.register_eligibility(&juror, &proof, 1_002_000)
+                .expect("register panel juror eligibility");
         }
 
         fn finalize_single_juror_sortition(&mut self) -> [u8; 32] {
             let manager = self.manager_id();
             let juror = self.juror_id();
             let snapshot_digest = self.appeal().pop_snapshot_digest;
-            self.run(1_004_000, |transaction| {
-                let randomness_anchor = latest_parent_randomness_anchor(transaction)?;
-                FinalizeSorafsModerationSortition::new(
-                    "panel-case".to_owned(),
-                    "round-1".to_owned(),
-                    snapshot_digest,
-                    randomness_anchor,
-                    vec![juror],
-                    Vec::new(),
-                )
-                .execute(&manager, transaction)
-            })
+            self.finalize_sortition(
+                &manager,
+                snapshot_digest,
+                vec![juror],
+                Vec::new(),
+                1_004_000,
+            )
             .expect("finalize deterministic panel");
             self.appeal()
                 .selection
@@ -5233,14 +5298,7 @@ mod tests {
                 &mut StateTransaction<'_, '_>,
             ) -> Result<(), InstructionExecutionError>,
         ) -> Result<(), InstructionExecutionError> {
-            let height = self.next_height;
-            let result = transact(&mut self.state, height, now, operation);
-            if result.is_ok() {
-                self.state
-                    .push_block_hash_for_testing(iroha_crypto::HashOf::new(&header(height, now)));
-                self.next_height += 1;
-            }
-            result
+            run_fixture_transaction(&mut self.state, &mut self.next_height, now, operation)
         }
     }
 
@@ -6076,14 +6134,7 @@ mod tests {
         wrong_root.commitment_root[0] ^= 1;
         assert!(
             fixture
-                .run(1_002_000, |transaction| {
-                    RegisterSorafsModerationJurorEligibility::new(
-                        "panel-case".to_owned(),
-                        "round-1".to_owned(),
-                        encode(&wrong_root),
-                    )
-                    .execute(&juror, transaction)
-                })
+                .register_eligibility(&juror, &wrong_root, 1_002_000)
                 .is_err()
         );
         assert_eq!(fixture.appeal().eligible_jurors.len(), 0);
@@ -6092,14 +6143,7 @@ mod tests {
         let proof = proof_for_appeal(&fixture.appeal());
         assert!(
             fixture
-                .run(1_002_001, |transaction| {
-                    RegisterSorafsModerationJurorEligibility::new(
-                        "panel-case".to_owned(),
-                        "round-1".to_owned(),
-                        encode(&proof),
-                    )
-                    .execute(&outsider, transaction)
-                })
+                .register_eligibility(&outsider, &proof, 1_002_001)
                 .is_err()
         );
         assert!(
@@ -6116,32 +6160,24 @@ mod tests {
         let appellant = fixture.appellant_id();
         assert!(
             fixture
-                .run(1_003_000, |transaction| {
-                    FinalizeSorafsModerationSortition::new(
-                        "panel-case".to_owned(),
-                        "round-1".to_owned(),
-                        snapshot_digest,
-                        latest_parent_randomness_anchor(transaction)?,
-                        vec![juror.clone()],
-                        Vec::new(),
-                    )
-                    .execute(&manager, transaction)
-                })
+                .finalize_sortition(
+                    &manager,
+                    snapshot_digest,
+                    vec![juror.clone()],
+                    Vec::new(),
+                    1_003_000,
+                )
                 .is_err()
         );
         assert!(
             fixture
-                .run(1_004_000, |transaction| {
-                    FinalizeSorafsModerationSortition::new(
-                        "panel-case".to_owned(),
-                        "round-1".to_owned(),
-                        snapshot_digest,
-                        latest_parent_randomness_anchor(transaction)?,
-                        vec![juror.clone()],
-                        Vec::new(),
-                    )
-                    .execute(&appellant, transaction)
-                })
+                .finalize_sortition(
+                    &appellant,
+                    snapshot_digest,
+                    vec![juror.clone()],
+                    Vec::new(),
+                    1_004_000,
+                )
                 .is_err()
         );
         assert!(
@@ -6176,47 +6212,35 @@ mod tests {
         );
         assert!(
             fixture
-                .run(1_004_000, |transaction| {
-                    FinalizeSorafsModerationSortition::new(
-                        "panel-case".to_owned(),
-                        "round-1".to_owned(),
-                        snapshot_digest,
-                        latest_parent_randomness_anchor(transaction)?,
-                        vec![juror.clone()],
-                        Vec::new(),
-                    )
-                    .execute(&outsider, transaction)
-                })
+                .finalize_sortition(
+                    &outsider,
+                    snapshot_digest,
+                    vec![juror.clone()],
+                    Vec::new(),
+                    1_004_000,
+                )
                 .is_err()
         );
         assert!(
             fixture
-                .run(1_004_000, |transaction| {
-                    FinalizeSorafsModerationSortition::new(
-                        "panel-case".to_owned(),
-                        "round-1".to_owned(),
-                        snapshot_digest,
-                        latest_parent_randomness_anchor(transaction)?,
-                        vec![outsider.clone()],
-                        Vec::new(),
-                    )
-                    .execute(&manager, transaction)
-                })
+                .finalize_sortition(
+                    &manager,
+                    snapshot_digest,
+                    vec![outsider.clone()],
+                    Vec::new(),
+                    1_004_000,
+                )
                 .is_err()
         );
         assert!(
             fixture
-                .run(1_004_000, |transaction| {
-                    FinalizeSorafsModerationSortition::new(
-                        "panel-case".to_owned(),
-                        "round-1".to_owned(),
-                        snapshot_digest,
-                        latest_parent_randomness_anchor(transaction)?,
-                        vec![juror.clone(), juror.clone()],
-                        Vec::new(),
-                    )
-                    .execute(&manager, transaction)
-                })
+                .finalize_sortition(
+                    &manager,
+                    snapshot_digest,
+                    vec![juror.clone(), juror.clone()],
+                    Vec::new(),
+                    1_004_000,
+                )
                 .is_err()
         );
         assert_eq!(
@@ -6227,96 +6251,40 @@ mod tests {
         let sortition_digest = fixture.finalize_single_juror_sortition();
         assert!(
             fixture
-                .run(1_004_001, |transaction| {
-                    RegisterSorafsModerationJurorEligibility::new(
-                        "panel-case".to_owned(),
-                        "round-1".to_owned(),
-                        encode(&proof),
-                    )
-                    .execute(&outsider, transaction)
-                })
+                .register_eligibility(&outsider, &proof, 1_004_001)
                 .is_err()
         );
         assert!(
             fixture
-                .run(1_004_001, |transaction| {
-                    AcceptSorafsModerationJurorAssignment::new(
-                        "panel-case".to_owned(),
-                        "round-1".to_owned(),
-                        sortition_digest,
-                    )
-                    .execute(&outsider, transaction)
-                })
+                .accept_assignment(&outsider, sortition_digest, 1_004_001)
                 .is_err()
         );
         assert!(
             fixture
-                .run(1_004_001, |transaction| {
-                    AcceptSorafsModerationJurorAssignment::new(
-                        "panel-case".to_owned(),
-                        "round-1".to_owned(),
-                        [0xFF; 32],
-                    )
-                    .execute(&juror, transaction)
-                })
+                .accept_assignment(&juror, [0xFF; 32], 1_004_001)
                 .is_err()
         );
         fixture
-            .run(1_004_001, |transaction| {
-                AcceptSorafsModerationJurorAssignment::new(
-                    "panel-case".to_owned(),
-                    "round-1".to_owned(),
-                    sortition_digest,
-                )
-                .execute(&juror, transaction)
-            })
+            .accept_assignment(&juror, sortition_digest, 1_004_001)
             .unwrap();
         assert!(
             fixture
-                .run(1_004_002, |transaction| {
-                    AcceptSorafsModerationJurorAssignment::new(
-                        "panel-case".to_owned(),
-                        "round-1".to_owned(),
-                        sortition_digest,
-                    )
-                    .execute(&juror, transaction)
-                })
+                .accept_assignment(&juror, sortition_digest, 1_004_002)
                 .is_err()
         );
         assert!(
             fixture
-                .run(1_005_000, |transaction| {
-                    ActivateSorafsModerationCase::new(
-                        "panel-case".to_owned(),
-                        "round-1".to_owned(),
-                        sortition_digest,
-                    )
-                    .execute(&manager, transaction)
-                })
+                .activate_case(&manager, sortition_digest, 1_005_000)
                 .is_err()
         );
         assert!(
             fixture
-                .run(1_006_000, |transaction| {
-                    ActivateSorafsModerationCase::new(
-                        "panel-case".to_owned(),
-                        "round-1".to_owned(),
-                        [0xFE; 32],
-                    )
-                    .execute(&manager, transaction)
-                })
+                .activate_case(&manager, [0xFE; 32], 1_006_000)
                 .is_err()
         );
         assert!(
             fixture
-                .run(1_006_000, |transaction| {
-                    ActivateSorafsModerationCase::new(
-                        "panel-case".to_owned(),
-                        "round-1".to_owned(),
-                        sortition_digest,
-                    )
-                    .execute(&outsider, transaction)
-                })
+                .activate_case(&outsider, sortition_digest, 1_006_000)
                 .is_err()
         );
         assert!(
@@ -6347,14 +6315,7 @@ mod tests {
                 .is_err()
         );
         fixture
-            .run(1_006_000, |transaction| {
-                ActivateSorafsModerationCase::new(
-                    "panel-case".to_owned(),
-                    "round-1".to_owned(),
-                    sortition_digest,
-                )
-                .execute(&manager, transaction)
-            })
+            .activate_case(&manager, sortition_digest, 1_006_000)
             .unwrap();
         let appeal = fixture.appeal();
         assert_eq!(appeal.status, ModerationAppealStatusV1::BallotOpen);
@@ -6376,17 +6337,7 @@ mod tests {
         let snapshot_digest = insufficient.appeal().pop_snapshot_digest;
         let manager = insufficient.manager_id();
         insufficient
-            .run(1_004_000, |transaction| {
-                FinalizeSorafsModerationSortition::new(
-                    "panel-case".to_owned(),
-                    "round-1".to_owned(),
-                    snapshot_digest,
-                    latest_parent_randomness_anchor(transaction)?,
-                    Vec::new(),
-                    Vec::new(),
-                )
-                .execute(&manager, transaction)
-            })
+            .finalize_sortition(&manager, snapshot_digest, Vec::new(), Vec::new(), 1_004_000)
             .unwrap();
         assert_eq!(
             insufficient.appeal().status,
@@ -6399,17 +6350,7 @@ mod tests {
         );
         assert!(
             insufficient
-                .run(1_004_001, |transaction| {
-                    FinalizeSorafsModerationSortition::new(
-                        "panel-case".to_owned(),
-                        "round-1".to_owned(),
-                        snapshot_digest,
-                        latest_parent_randomness_anchor(transaction)?,
-                        Vec::new(),
-                        Vec::new(),
-                    )
-                    .execute(&manager, transaction)
-                })
+                .finalize_sortition(&manager, snapshot_digest, Vec::new(), Vec::new(), 1_004_001,)
                 .is_err()
         );
 
@@ -6419,14 +6360,7 @@ mod tests {
         let sortition_digest = no_show.finalize_single_juror_sortition();
         let manager = no_show.manager_id();
         no_show
-            .run(1_006_000, |transaction| {
-                ActivateSorafsModerationCase::new(
-                    "panel-case".to_owned(),
-                    "round-1".to_owned(),
-                    sortition_digest,
-                )
-                .execute(&manager, transaction)
-            })
+            .activate_case(&manager, sortition_digest, 1_006_000)
             .unwrap();
         assert_eq!(
             no_show.appeal().status,
@@ -6439,14 +6373,7 @@ mod tests {
         );
         assert!(
             no_show
-                .run(1_006_001, |transaction| {
-                    ActivateSorafsModerationCase::new(
-                        "panel-case".to_owned(),
-                        "round-1".to_owned(),
-                        sortition_digest,
-                    )
-                    .execute(&manager, transaction)
-                })
+                .activate_case(&manager, sortition_digest, 1_006_001)
                 .is_err()
         );
         let status = FindSorafsModerationStatus
@@ -6558,14 +6485,7 @@ mod tests {
             .expect("selection")
             .sortition_digest;
         fixture
-            .run(1_006_000, |transaction| {
-                ActivateSorafsModerationCase::new(
-                    "panel-case".to_owned(),
-                    "round-1".to_owned(),
-                    sortition_digest,
-                )
-                .execute(&manager, transaction)
-            })
+            .activate_case(&manager, sortition_digest, 1_006_000)
             .unwrap();
         let appeal = fixture.appeal();
         assert_eq!(appeal.status, ModerationAppealStatusV1::BallotOpen);
@@ -6626,14 +6546,7 @@ mod tests {
         let proof = proof_for_appeal(&fixture.appeal());
         let juror = fixture.juror_id();
         fixture
-            .run(1_002_000, |transaction| {
-                RegisterSorafsModerationJurorEligibility::new(
-                    "panel-case".to_owned(),
-                    "round-1".to_owned(),
-                    encode(&proof),
-                )
-                .execute(&juror, transaction)
-            })
+            .register_eligibility(&juror, &proof, 1_002_000)
             .unwrap();
         let admitted = fixture.appeal();
         assert_eq!(admitted.eligible_jurors, vec![juror.clone()]);
@@ -6641,24 +6554,10 @@ mod tests {
         assert_eq!(admitted.pop_snapshot.registry_audit_sequence, 2);
         let sortition_digest = fixture.finalize_single_juror_sortition();
         fixture
-            .run(1_004_001, |transaction| {
-                AcceptSorafsModerationJurorAssignment::new(
-                    "panel-case".to_owned(),
-                    "round-1".to_owned(),
-                    sortition_digest,
-                )
-                .execute(&juror, transaction)
-            })
+            .accept_assignment(&juror, sortition_digest, 1_004_001)
             .unwrap();
         fixture
-            .run(1_006_000, |transaction| {
-                ActivateSorafsModerationCase::new(
-                    "panel-case".to_owned(),
-                    "round-1".to_owned(),
-                    sortition_digest,
-                )
-                .execute(&manager, transaction)
-            })
+            .activate_case(&manager, sortition_digest, 1_006_000)
             .unwrap();
         assert_eq!(
             fixture.appeal().status,

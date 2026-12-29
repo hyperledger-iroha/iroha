@@ -1,3 +1,4 @@
+use crate::common::make_raw_pointer_tlv as make_tlv;
 use iroha_data_model::{
     nexus::{AxtFastpqBinding, DataSpaceId, LaneId},
     prelude::Quantity,
@@ -26,17 +27,6 @@ fn default_host_unknown_syscall_returns_unknown() {
         Err(VMError::UnknownSyscall(n)) => assert_eq!(n, 0xDF),
         other => panic!("expected UnknownSyscall, got {other:?}"),
     }
-}
-
-fn make_tlv(ty: PointerType, payload: &[u8]) -> Vec<u8> {
-    let mut tlv = Vec::with_capacity(7 + payload.len() + 32);
-    tlv.extend_from_slice(&(ty as u16).to_be_bytes());
-    tlv.push(1);
-    tlv.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    tlv.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = iroha_crypto::Hash::new(payload).into();
-    tlv.extend_from_slice(&h);
-    tlv
 }
 
 fn store_tlv(vm: &mut IVM, ty: PointerType, value: &[u8]) -> u64 {

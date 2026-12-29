@@ -1831,7 +1831,6 @@ mod tests {
     use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::{
         events::{execute_trigger::ExecuteTriggerEventFilter, time::Schedule},
-        metadata::Metadata,
         prelude::{
             AccountId, Executable, ExecutionTime, InstructionBox, Level, Log, TimeEvent,
             TimeEventFilter, TimeInterval, TriggerId,
@@ -1854,6 +1853,106 @@ mod tests {
 
     fn sample_authority() -> AccountId {
         AccountId::new(checked_keypair().public_key().clone())
+    }
+
+    #[derive(Clone, Copy)]
+    enum TimeTriggerFixture {
+        RecentlyRegistered,
+        Periodic,
+        Disabled,
+        MissingRegistrationMetadata,
+    }
+
+    fn time_trigger_set(fixture: TimeTriggerFixture) -> Set {
+        crate::test_alias::ensure();
+        let set = Set::default();
+        {
+            let mut block = set.block();
+            let mut tx = block.transaction();
+
+            let (id, repeats, execution_time, add_message) = match fixture {
+                TimeTriggerFixture::RecentlyRegistered => (
+                    "time_trigger",
+                    Repeats::Exactly(1),
+                    ExecutionTime::PreCommit,
+                    "time trigger should be added",
+                ),
+                TimeTriggerFixture::Periodic => (
+                    "bounded_periodic_trigger",
+                    Repeats::Indefinitely,
+                    ExecutionTime::Schedule(Schedule {
+                        start_ms: 0,
+                        period_ms: Some(1),
+                    }),
+                    "add periodic trigger",
+                ),
+                TimeTriggerFixture::Disabled => (
+                    "time_trigger_disabled",
+                    Repeats::Exactly(1),
+                    ExecutionTime::PreCommit,
+                    "time trigger should be added",
+                ),
+                TimeTriggerFixture::MissingRegistrationMetadata => (
+                    "time_trigger_missing_meta",
+                    Repeats::Exactly(1),
+                    ExecutionTime::PreCommit,
+                    "time trigger should be added",
+                ),
+            };
+            let trigger_id: TriggerId = id.parse().expect("valid id");
+            let authority = sample_authority();
+            let instruction = InstructionBox::from(Log::new(Level::INFO, "noop".to_owned()));
+            let executable = Executable::Instructions(ConstVec::from(vec![instruction]));
+            let mut action = SpecializedAction::new(
+                executable,
+                repeats,
+                authority,
+                TimeEventFilter(execution_time),
+            );
+            match fixture {
+                TimeTriggerFixture::RecentlyRegistered | TimeTriggerFixture::Disabled => {
+                    action.metadata.insert(
+                        "__registered_block_height".parse().expect("valid name"),
+                        Json::from(42_u64),
+                    );
+                    action.metadata.insert(
+                        "__registered_at_ms".parse().expect("valid name"),
+                        Json::from(1_234_u64),
+                    );
+                }
+                TimeTriggerFixture::Periodic => {
+                    action.metadata.insert(
+                        "__registered_block_height".parse().expect("valid name"),
+                        Json::from(1_u64),
+                    );
+                }
+                TimeTriggerFixture::MissingRegistrationMetadata => {}
+            }
+            if matches!(fixture, TimeTriggerFixture::Disabled) {
+                action.metadata.insert(
+                    TRIGGER_ENABLED_METADATA_KEY.parse().expect("valid name"),
+                    Json::from(false),
+                );
+            }
+            tx.add_time_trigger(SpecializedTrigger::new(trigger_id, action))
+                .expect(add_message);
+            tx.apply();
+            block.commit();
+        }
+        set
+    }
+
+    fn time_trigger_is_skipped(fixture: TimeTriggerFixture) -> bool {
+        let set = time_trigger_set(fixture);
+        let block_view = set.block();
+        let interval =
+            TimeInterval::new_since_to(Duration::from_millis(0), Duration::from_millis(1_234));
+        let time_event = TimeEvent { interval };
+
+        block_view
+            .match_time_event(time_event, 99, 1_234, 16)
+            .next()
+            .is_none()
     }
 
     #[test]
@@ -2092,39 +2191,7 @@ mod tests {
 
     #[test]
     fn match_time_event_skips_recently_registered_triggers() {
-        crate::test_alias::ensure();
-        let set = Set::default();
-        {
-            let mut block = set.block();
-            {
-                let mut tx = block.transaction();
-                let trigger_id: TriggerId = "time_trigger".parse().expect("valid id");
-                let authority = sample_authority();
-                let instruction = InstructionBox::from(Log::new(Level::INFO, "noop".to_owned()));
-                let executable = Executable::Instructions(ConstVec::from(vec![instruction]));
-                let mut action = SpecializedAction::new(
-                    executable,
-                    Repeats::Exactly(1),
-                    authority,
-                    TimeEventFilter(ExecutionTime::PreCommit),
-                );
-                let mut metadata = Metadata::default();
-                metadata.insert(
-                    "__registered_block_height".parse().expect("valid name"),
-                    Json::from(42_u64),
-                );
-                metadata.insert(
-                    "__registered_at_ms".parse().expect("valid name"),
-                    Json::from(1_234_u64),
-                );
-                action.metadata = metadata;
-                let trigger = SpecializedTrigger::new(trigger_id, action);
-                tx.add_time_trigger(trigger)
-                    .expect("time trigger should be added");
-                tx.apply();
-            }
-            block.commit();
-        }
+        let set = time_trigger_set(TimeTriggerFixture::RecentlyRegistered);
 
         let block_view = set.block();
         let interval_current =
@@ -2165,33 +2232,7 @@ mod tests {
 
     #[test]
     fn match_time_event_caps_periodic_materialisation() {
-        crate::test_alias::ensure();
-        let set = Set::default();
-        {
-            let mut block = set.block();
-            let mut tx = block.transaction();
-            let trigger_id: TriggerId = "bounded_periodic_trigger".parse().expect("valid id");
-            let authority = sample_authority();
-            let instruction = InstructionBox::from(Log::new(Level::INFO, "noop".to_owned()));
-            let executable = Executable::Instructions(ConstVec::from(vec![instruction]));
-            let mut action = SpecializedAction::new(
-                executable,
-                Repeats::Indefinitely,
-                authority,
-                TimeEventFilter(ExecutionTime::Schedule(Schedule {
-                    start_ms: 0,
-                    period_ms: Some(1),
-                })),
-            );
-            action.metadata.insert(
-                "__registered_block_height".parse().expect("valid name"),
-                Json::from(1_u64),
-            );
-            tx.add_time_trigger(SpecializedTrigger::new(trigger_id, action))
-                .expect("add periodic trigger");
-            tx.apply();
-            block.commit();
-        }
+        let set = time_trigger_set(TimeTriggerFixture::Periodic);
 
         let event = TimeEvent {
             interval: TimeInterval {
@@ -2209,94 +2250,16 @@ mod tests {
 
     #[test]
     fn match_time_event_skips_disabled_triggers() {
-        crate::test_alias::ensure();
-        let set = Set::default();
-        {
-            let mut block = set.block();
-            {
-                let mut tx = block.transaction();
-                let trigger_id: TriggerId = "time_trigger_disabled".parse().expect("valid id");
-                let authority = sample_authority();
-                let instruction = InstructionBox::from(Log::new(Level::INFO, "noop".to_owned()));
-                let executable = Executable::Instructions(ConstVec::from(vec![instruction]));
-                let mut action = SpecializedAction::new(
-                    executable,
-                    Repeats::Exactly(1),
-                    authority,
-                    TimeEventFilter(ExecutionTime::PreCommit),
-                );
-                let mut metadata = Metadata::default();
-                metadata.insert(
-                    "__registered_block_height".parse().expect("valid name"),
-                    Json::from(42_u64),
-                );
-                metadata.insert(
-                    "__registered_at_ms".parse().expect("valid name"),
-                    Json::from(1_234_u64),
-                );
-                metadata.insert(
-                    TRIGGER_ENABLED_METADATA_KEY.parse().expect("valid name"),
-                    Json::from(false),
-                );
-                action.metadata = metadata;
-                let trigger = SpecializedTrigger::new(trigger_id, action);
-                tx.add_time_trigger(trigger)
-                    .expect("time trigger should be added");
-                tx.apply();
-            }
-            block.commit();
-        }
-
-        let block_view = set.block();
-        let interval =
-            TimeInterval::new_since_to(Duration::from_millis(0), Duration::from_millis(1_234));
-        let time_event = TimeEvent { interval };
-
         assert!(
-            block_view
-                .match_time_event(time_event, 99, 1_234, 16)
-                .next()
-                .is_none(),
+            time_trigger_is_skipped(TimeTriggerFixture::Disabled),
             "disabled trigger must be skipped"
         );
     }
 
     #[test]
     fn match_time_event_requires_registration_metadata() {
-        crate::test_alias::ensure();
-        let set = Set::default();
-        {
-            let mut block = set.block();
-            {
-                let mut tx = block.transaction();
-                let trigger_id: TriggerId = "time_trigger_missing_meta".parse().expect("valid id");
-                let authority = sample_authority();
-                let instruction = InstructionBox::from(Log::new(Level::INFO, "noop".to_owned()));
-                let executable = Executable::Instructions(ConstVec::from(vec![instruction]));
-                let action = SpecializedAction::new(
-                    executable,
-                    Repeats::Exactly(1),
-                    authority,
-                    TimeEventFilter(ExecutionTime::PreCommit),
-                );
-                let trigger = SpecializedTrigger::new(trigger_id, action);
-                tx.add_time_trigger(trigger)
-                    .expect("time trigger should be added");
-                tx.apply();
-            }
-            block.commit();
-        }
-
-        let block_view = set.block();
-        let interval =
-            TimeInterval::new_since_to(Duration::from_millis(0), Duration::from_millis(1_234));
-        let time_event = TimeEvent { interval };
-
         assert!(
-            block_view
-                .match_time_event(time_event, 99, 1_234, 16)
-                .next()
-                .is_none(),
+            time_trigger_is_skipped(TimeTriggerFixture::MissingRegistrationMetadata),
             "trigger missing registration metadata must be skipped"
         );
     }
@@ -2806,6 +2769,18 @@ mod dto_tests {
         }
     }
 
+    fn assert_dto_entry_counts(dto: &SetDto, expected: (usize, usize, usize, usize, usize, usize)) {
+        let actual = (
+            dto.data.len(),
+            dto.pipeline.len(),
+            dto.time.len(),
+            dto.by_call.len(),
+            dto.ids.len(),
+            dto.contracts.len(),
+        );
+        assert_eq!(actual, expected);
+    }
+
     #[test]
     fn empty_set_roundtrip_dto() {
         let set = Set::default();
@@ -2814,24 +2789,14 @@ mod dto_tests {
         let dto2 = SetDto::decode(&bytes).expect("decode dto");
         let set2 = Set::try_from(dto2).expect("dto to set");
         let dto3 = SetDto::from(&set2);
-        assert_eq!(dto3.data.len(), 0);
-        assert_eq!(dto3.pipeline.len(), 0);
-        assert_eq!(dto3.time.len(), 0);
-        assert_eq!(dto3.by_call.len(), 0);
-        assert_eq!(dto3.ids.len(), 0);
-        assert_eq!(dto3.contracts.len(), 0);
+        assert_dto_entry_counts(&dto3, (0, 0, 0, 0, 0, 0));
     }
 
     #[test]
     fn non_empty_set_roundtrip_dto() {
         let set = sample_set();
         let dto = SetDto::from(&set);
-        assert_eq!(dto.data.len(), 1);
-        assert_eq!(dto.pipeline.len(), 1);
-        assert_eq!(dto.time.len(), 1);
-        assert_eq!(dto.by_call.len(), 1);
-        assert_eq!(dto.ids.len(), 4);
-        assert_eq!(dto.contracts.len(), 1);
+        assert_dto_entry_counts(&dto, (1, 1, 1, 1, 4, 1));
 
         let bytes = dto.encode().expect("encode dto");
         let dto2 = SetDto::decode(&bytes).expect("decode dto");
@@ -2839,12 +2804,7 @@ mod dto_tests {
         // Reconstruct Set (full reconstruction path)
         let set2 = Set::try_from(dto2).expect("dto to set");
         let dto3 = SetDto::from(&set2);
-        assert_eq!(dto3.data.len(), 1);
-        assert_eq!(dto3.pipeline.len(), 1);
-        assert_eq!(dto3.time.len(), 1);
-        assert_eq!(dto3.by_call.len(), 1);
-        assert_eq!(dto3.ids.len(), 4);
-        assert_eq!(dto3.contracts.len(), 1);
+        assert_dto_entry_counts(&dto3, (1, 1, 1, 1, 4, 1));
     }
 
     #[test]

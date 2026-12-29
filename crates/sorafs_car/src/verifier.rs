@@ -1332,6 +1332,18 @@ mod tests {
         payload
     }
 
+    fn full_car_fixture(write_error: &str) -> (Vec<u8>, CarBuildPlan, Vec<u8>, CarWriteStats) {
+        let payload = sample_payload();
+        let plan =
+            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
+        let mut car = Vec::new();
+        let stats = CarWriter::new(&plan, &payload)
+            .expect("writer")
+            .write_to(&mut car)
+            .expect(write_error);
+        (payload, plan, car, stats)
+    }
+
     fn build_manifest(plan: &CarBuildPlan, stats: &CarWriteStats) -> ManifestV1 {
         let mut car_digest = [0u8; 32];
         car_digest.copy_from_slice(stats.car_archive_digest.as_bytes());
@@ -1465,14 +1477,7 @@ mod tests {
 
     #[test]
     fn full_car_verification_with_plan_succeeds() {
-        let payload = sample_payload();
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let mut car_bytes = Vec::new();
-        let stats = crate::CarWriter::new(&plan, &payload)
-            .expect("writer")
-            .write_to(&mut car_bytes)
-            .expect("write car");
+        let (_payload, plan, car_bytes, stats) = full_car_fixture("write car");
         let manifest = build_manifest(&plan, &stats);
         let report =
             CarVerifier::verify_full_car_with_plan(&manifest, &plan, &car_bytes).expect("verify");
@@ -1482,14 +1487,7 @@ mod tests {
 
     #[test]
     fn full_car_verification_reconstructs_plan_without_payload_clone() {
-        let payload = sample_payload();
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let mut car = Vec::new();
-        let stats = CarWriter::new(&plan, &payload)
-            .expect("writer")
-            .write_to(&mut car)
-            .expect("write CAR");
+        let (_payload, plan, car, stats) = full_car_fixture("write CAR");
         let manifest = build_manifest(&plan, &stats);
 
         let report = CarVerifier::verify_full_car(&manifest, &car).expect("verify full CAR");
@@ -1499,14 +1497,7 @@ mod tests {
 
     #[test]
     fn full_car_rejects_tampered_registered_profile_geometry() {
-        let payload = sample_payload();
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let mut car = Vec::new();
-        let stats = CarWriter::new(&plan, &payload)
-            .expect("writer")
-            .write_to(&mut car)
-            .expect("write CAR");
+        let (_payload, plan, car, stats) = full_car_fixture("write CAR");
         let mut manifest = build_manifest(&plan, &stats);
         manifest.chunking.max_size = manifest.chunking.max_size.saturating_sub(1);
 
@@ -1517,14 +1508,7 @@ mod tests {
 
     #[test]
     fn full_car_rejects_unknown_non_inline_profile_id() {
-        let payload = sample_payload();
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let mut car = Vec::new();
-        let stats = CarWriter::new(&plan, &payload)
-            .expect("writer")
-            .write_to(&mut car)
-            .expect("write CAR");
+        let (_payload, plan, car, stats) = full_car_fixture("write CAR");
         let mut manifest = build_manifest(&plan, &stats);
         manifest.chunking.profile_id = sorafs_manifest::ProfileId(u32::MAX);
 
@@ -1535,14 +1519,7 @@ mod tests {
 
     #[test]
     fn full_car_rejects_noncanonical_inline_profile_identity() {
-        let payload = sample_payload();
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let mut car = Vec::new();
-        let stats = CarWriter::new(&plan, &payload)
-            .expect("writer")
-            .write_to(&mut car)
-            .expect("write CAR");
+        let (_payload, plan, car, stats) = full_car_fixture("write CAR");
         let mut manifest = build_manifest(&plan, &stats);
         manifest.chunking.profile_id = sorafs_manifest::ProfileId(0);
         manifest.chunking.namespace = "untrusted".to_owned();
@@ -1554,14 +1531,7 @@ mod tests {
 
     #[test]
     fn full_car_rejects_noncanonical_header_key_order_even_when_manifest_binds_it() {
-        let payload = sample_payload();
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let mut car = Vec::new();
-        let stats = CarWriter::new(&plan, &payload)
-            .expect("writer")
-            .write_to(&mut car)
-            .expect("write CAR");
+        let (_payload, plan, mut car, stats) = full_car_fixture("write CAR");
         let mut manifest = build_manifest(&plan, &stats);
         swap_carv1_header_entries(&mut car);
         rebind_manifest_archive(&mut manifest, &car);
@@ -1573,14 +1543,7 @@ mod tests {
 
     #[test]
     fn full_car_rejects_noncanonical_reserved_header_bytes_even_when_manifest_binds_it() {
-        let payload = sample_payload();
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let mut car = Vec::new();
-        let stats = CarWriter::new(&plan, &payload)
-            .expect("writer")
-            .write_to(&mut car)
-            .expect("write CAR");
+        let (_payload, plan, mut car, stats) = full_car_fixture("write CAR");
         let mut manifest = build_manifest(&plan, &stats);
         car[PRAGMA.len() + 1] ^= 1;
         rebind_manifest_archive(&mut manifest, &car);
@@ -1592,14 +1555,7 @@ mod tests {
 
     #[test]
     fn full_car_rejects_modified_index_even_when_manifest_binds_it() {
-        let payload = sample_payload();
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let mut car = Vec::new();
-        let stats = CarWriter::new(&plan, &payload)
-            .expect("writer")
-            .write_to(&mut car)
-            .expect("write CAR");
+        let (_payload, plan, mut car, stats) = full_car_fixture("write CAR");
         let mut manifest = build_manifest(&plan, &stats);
         let index_field = PRAGMA.len() + 32;
         let index_offset = usize::try_from(u64::from_le_bytes(
@@ -1618,14 +1574,7 @@ mod tests {
 
     #[test]
     fn full_car_rejects_trailing_junk_even_when_manifest_binds_it() {
-        let payload = sample_payload();
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let mut car = Vec::new();
-        let stats = CarWriter::new(&plan, &payload)
-            .expect("writer")
-            .write_to(&mut car)
-            .expect("write CAR");
+        let (_payload, plan, mut car, stats) = full_car_fixture("write CAR");
         let mut manifest = build_manifest(&plan, &stats);
         car.extend_from_slice(b"manifest-bound-trailing-junk");
         rebind_manifest_archive(&mut manifest, &car);
@@ -1637,14 +1586,7 @@ mod tests {
 
     #[test]
     fn parsed_payload_reader_reassembles_raw_sections() {
-        let payload = sample_payload();
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let mut car_bytes = Vec::new();
-        CarWriter::new(&plan, &payload)
-            .expect("writer")
-            .write_to(&mut car_bytes)
-            .expect("write CAR");
+        let (payload, _plan, car_bytes, _stats) = full_car_fixture("write CAR");
         let parsed = ParsedCar::parse(&car_bytes).expect("parse CAR");
         let mut reader = parsed.payload_reader();
         let mut reconstructed = Vec::new();
@@ -1658,14 +1600,7 @@ mod tests {
 
     #[test]
     fn full_car_verification_detects_length_mismatch() {
-        let payload = sample_payload();
-        let mut plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let mut car_bytes = Vec::new();
-        let stats = crate::CarWriter::new(&plan, &payload)
-            .expect("writer")
-            .write_to(&mut car_bytes)
-            .expect("write car");
+        let (_payload, mut plan, car_bytes, stats) = full_car_fixture("write car");
         let manifest = build_manifest(&plan, &stats);
         plan.chunks[0].length -= 1;
         let err =
@@ -1682,14 +1617,7 @@ mod tests {
 
     #[test]
     fn block_car_verification_succeeds() {
-        let payload = sample_payload();
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let mut full_car = Vec::new();
-        let stats = crate::CarWriter::new(&plan, &payload)
-            .expect("writer")
-            .write_to(&mut full_car)
-            .expect("write car");
+        let (payload, plan, _full_car, stats) = full_car_fixture("write car");
         let manifest = build_manifest(&plan, &stats);
 
         let first_chunk = chunk_payload(&plan, &payload, 0);
@@ -1735,14 +1663,7 @@ mod tests {
 
     #[test]
     fn block_car_rejects_unaligned_expected_range() {
-        let payload = sample_payload();
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let mut full_car = Vec::new();
-        let stats = CarWriter::new(&plan, &payload)
-            .expect("writer")
-            .write_to(&mut full_car)
-            .expect("write full CAR");
+        let (payload, plan, _full_car, stats) = full_car_fixture("write full CAR");
         let manifest = build_manifest(&plan, &stats);
         let block_car = block_car_for_indices(&plan, &payload, &[0], Vec::new());
         let aligned = block_range_for_indices(&plan, 0, 1).expect("aligned range");

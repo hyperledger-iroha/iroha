@@ -1,0 +1,9 @@
+/bin/sh -eu -c "
+    GENESIS_PUBLIC_KEY_FILE=/run/secrets/iroha_genesis_public_key && \\
+    test -s \"$$GENESIS_PUBLIC_KEY_FILE\" && \\
+    test \"$$(wc -l < \"$$GENESIS_PUBLIC_KEY_FILE\")\" -eq 1 && \\
+    test -z \"$$(tail -c 1 < \"$$GENESIS_PUBLIC_KEY_FILE\")\" && \\
+    IFS= read -r GENESIS_PUBLIC_KEY < \"$$GENESIS_PUBLIC_KEY_FILE\" && \\
+    test -n \"$$GENESIS_PUBLIC_KEY\" && \\
+    export GENESIS_PUBLIC_KEY && \\
+    exec irohad

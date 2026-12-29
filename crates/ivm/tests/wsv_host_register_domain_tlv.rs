@@ -1,33 +1,14 @@
 use std::collections::HashMap;
 
-use iroha_crypto::{Hash, PublicKey};
 use ivm::{
     IVM, Memory, PointerType,
     mock_wsv::{AccountId, MockWorldStateView, PermissionToken, WsvHost},
     syscalls,
 };
 
-mod common;
-use common::assemble_syscalls;
-
-fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
-    let payload = PointerType::from_u16(type_id)
-        .map(|pty| common::payload_for_type(pty, payload))
-        .unwrap_or_else(|| payload.to_vec());
-    let mut out = Vec::with_capacity(7 + payload.len() + 32);
-    out.extend_from_slice(&type_id.to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = Hash::new(payload).into();
-    out.extend_from_slice(&h);
-    out
-}
-
-fn account(_domain: &str, public_key: &str) -> AccountId {
-    let public_key: PublicKey = public_key.parse().unwrap();
-    AccountId::new(public_key)
-}
+use crate::common;
+use common::account;
+use common::{assemble_syscalls, make_tlv};
 
 #[test]
 fn bare_domain_tlv_payload_defaults_to_universal_dataspace() {

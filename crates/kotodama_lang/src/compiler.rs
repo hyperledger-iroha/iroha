@@ -50,6 +50,8 @@ use iroha_data_model::{
 };
 use norito::json;
 
+use crate::instruction::wide::arithmetic as arith;
+
 use super::{
     ast::{BinaryOp, FunctionKind, FunctionModifiers, SourceLocation, SourceUnitKind, UnaryOp},
     diagnostic::{Diagnostic, DiagnosticBundle, DiagnosticPhase, SourcePosition, SourceSpan},
@@ -140,6 +142,11 @@ impl AccessSets {
     fn union_with(&mut self, other: &Self) {
         self.reads.extend(other.reads.iter().cloned());
         self.writes.extend(other.writes.iter().cloned());
+    }
+
+    fn read_write(&mut self, key: String) {
+        self.reads.insert(key.clone());
+        self.writes.insert(key);
     }
 }
 
@@ -471,6 +478,13 @@ fn push_word(code: &mut Vec<u8>, word: u32) {
     code.extend_from_slice(&word.to_le_bytes());
 }
 
+fn push_move(code: &mut Vec<u8>, destination: u8, source: u8) {
+    push_word(
+        code,
+        encoding::wide::encode_ri(arith::ADDI, destination, source, 0),
+    );
+}
+
 fn emit_parallel_register_moves(
     code: &mut Vec<u8>,
     mut moves: Vec<(u8, u8)>,
@@ -494,12 +508,12 @@ fn emit_parallel_register_moves(
             .position(|(destination, _)| moves.iter().all(|(_, source)| source != destination))
         {
             let (destination, source) = moves.remove(index);
-            push_word(code, encode_addi(destination, source, 0)?);
+            push_move(code, destination, source);
             continue;
         }
 
         let destination = moves[0].0;
-        push_word(code, encode_addi(scratch, destination, 0)?);
+        push_move(code, scratch, destination);
         for (_, source) in &mut moves {
             if *source == destination {
                 *source = scratch;
@@ -553,6 +567,27 @@ fn push_syscall(code: &mut Vec<u8>, number: u32) {
     push_word(code, word);
 }
 
+fn push_narrow_syscall(code: &mut Vec<u8>, number: u32) {
+    push_word(
+        code,
+        encoding::wide::encode_sys(instruction::wide::system::SCALL, number as u8),
+    );
+}
+
+fn publish_tlv(code: &mut Vec<u8>) {
+    push_narrow_syscall(code, syscalls::SYSCALL_INPUT_PUBLISH_TLV);
+}
+
+fn publish_x10_to(code: &mut Vec<u8>, destination: u8) {
+    publish_tlv(code);
+    push_move(code, destination, 10);
+}
+
+fn publish_register(code: &mut Vec<u8>, register: u8) {
+    push_move(code, 10, register);
+    publish_x10_to(code, register);
+}
+
 fn chunk_immediate(value: i64) -> i8 {
     if value > WIDE_IMM_MAX as i64 {
         WIDE_IMM_MAX as i8
@@ -568,7 +603,7 @@ fn emit_addi_inplace(code: &mut Vec<u8>, reg: u8, mut value: i64) {
         let chunk = chunk_immediate(value);
         push_word(
             code,
-            encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, reg, reg, chunk),
+            encoding::wide::encode_ri(arith::ADDI, reg, reg, chunk),
         );
         value -= chunk as i64;
     }
@@ -577,10 +612,7 @@ fn emit_addi_inplace(code: &mut Vec<u8>, reg: u8, mut value: i64) {
 fn emit_addi(code: &mut Vec<u8>, rd: u8, rs1: u8, mut value: i64) {
     if rd != rs1 {
         let first = chunk_immediate(value);
-        push_word(
-            code,
-            encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, rd, rs1, first),
-        );
+        push_word(code, encoding::wide::encode_ri(arith::ADDI, rd, rs1, first));
         value -= i64::from(first);
     }
     if value != 0 {
@@ -599,7 +631,7 @@ fn emit_bounded_add(
     if ((WIDE_IMM_MIN as i64)..=(WIDE_IMM_MAX as i64)).contains(&value) {
         push_word(
             code,
-            encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, rd, rs1, value as i8),
+            encoding::wide::encode_ri(arith::ADDI, rd, rs1, value as i8),
         );
         return Ok(());
     }
@@ -609,7 +641,7 @@ fn emit_bounded_add(
     emit_i64_literal_load(code, fixups, literal_scratch, value);
     push_word(
         code,
-        encoding::wide::encode_rr(instruction::wide::arithmetic::ADD, rd, rs1, literal_scratch),
+        encoding::wide::encode_rr(arith::ADD, rd, rs1, literal_scratch),
     );
     Ok(())
 }
@@ -1418,6 +1450,105 @@ enum DataKind {
     Quantity,
 }
 
+const fn numeric_data_kind(kind: ir::WideNumericKind) -> DataKind {
+    match kind {
+        ir::WideNumericKind::Int => DataKind::Int,
+        ir::WideNumericKind::Decimal => DataKind::Decimal,
+        ir::WideNumericKind::Quantity => DataKind::Quantity,
+    }
+}
+
+const fn numeric_data_ref_kind(kind: ir::WideNumericKind) -> ir::DataRefKind {
+    match kind {
+        ir::WideNumericKind::Int => ir::DataRefKind::Int,
+        ir::WideNumericKind::Decimal => ir::DataRefKind::Decimal,
+        ir::WideNumericKind::Quantity => ir::DataRefKind::Quantity,
+    }
+}
+
+fn numeric_conversion_syscall(
+    source: ir::WideNumericKind,
+    destination: ir::WideNumericKind,
+) -> Option<(u32, bool)> {
+    use ir::WideNumericKind::{Decimal, Int, Quantity};
+    Some(match (source, destination) {
+        (Int, Decimal) => (syscalls::SYSCALL_DECIMAL_FROM_INT, false),
+        (Int, Quantity) => (syscalls::SYSCALL_QUANTITY_TRY_FROM_INT, true),
+        (Decimal, Int) => (syscalls::SYSCALL_DECIMAL_TRY_TO_INT_EXACT, true),
+        (Decimal, Quantity) => (syscalls::SYSCALL_QUANTITY_TRY_FROM_DECIMAL, true),
+        (Quantity, Decimal) => (syscalls::SYSCALL_QUANTITY_TO_DECIMAL, false),
+        _ => return None,
+    })
+}
+
+fn numeric_binary_syscall(
+    left: ir::WideNumericKind,
+    op: BinaryOp,
+    right: ir::WideNumericKind,
+    result: ir::WideNumericKind,
+) -> Option<u32> {
+    use ir::WideNumericKind::{Decimal, Int, Quantity};
+    Some(match (left, right, result, op) {
+        (Int, Int, Int, BinaryOp::Add) => syscalls::SYSCALL_INT_ADD,
+        (Int, Int, Int, BinaryOp::Sub) => syscalls::SYSCALL_INT_SUB,
+        (Int, Int, Int, BinaryOp::Mul) => syscalls::SYSCALL_INT_MUL,
+        (Int, Int, Int, BinaryOp::Div) => syscalls::SYSCALL_INT_DIV,
+        (Int, Int, Int, BinaryOp::Mod) => syscalls::SYSCALL_INT_REM,
+        (Decimal, Decimal, Decimal, BinaryOp::Add) => syscalls::SYSCALL_DECIMAL_ADD,
+        (Decimal, Decimal, Decimal, BinaryOp::Sub) => syscalls::SYSCALL_DECIMAL_SUB,
+        (Decimal, Decimal, Decimal, BinaryOp::Mul) => syscalls::SYSCALL_DECIMAL_MUL,
+        (Decimal, Decimal, Decimal, BinaryOp::Div) => syscalls::SYSCALL_DECIMAL_DIV_EXACT,
+        (Quantity, Quantity, Quantity, BinaryOp::Add) => syscalls::SYSCALL_QUANTITY_ADD,
+        (Quantity, Quantity, Quantity, BinaryOp::Sub) => syscalls::SYSCALL_QUANTITY_SUB,
+        (Quantity, Decimal, Quantity, BinaryOp::Mul) => syscalls::SYSCALL_QUANTITY_MUL_DECIMAL,
+        (Quantity, Decimal, Quantity, BinaryOp::Div) => {
+            syscalls::SYSCALL_QUANTITY_DIV_DECIMAL_EXACT
+        }
+        (Quantity, Quantity, Decimal, BinaryOp::Div) => syscalls::SYSCALL_QUANTITY_RATIO_EXACT,
+        _ => return None,
+    })
+}
+
+fn numeric_compare_syscall(kind: ir::WideNumericKind, op: BinaryOp) -> Option<u32> {
+    use ir::WideNumericKind::{Decimal, Int, Quantity};
+    let syscalls = match kind {
+        Int => [
+            syscalls::SYSCALL_INT_EQ,
+            syscalls::SYSCALL_INT_NE,
+            syscalls::SYSCALL_INT_LT,
+            syscalls::SYSCALL_INT_LE,
+            syscalls::SYSCALL_INT_GT,
+            syscalls::SYSCALL_INT_GE,
+        ],
+        Decimal => [
+            syscalls::SYSCALL_DECIMAL_EQ,
+            syscalls::SYSCALL_DECIMAL_NE,
+            syscalls::SYSCALL_DECIMAL_LT,
+            syscalls::SYSCALL_DECIMAL_LE,
+            syscalls::SYSCALL_DECIMAL_GT,
+            syscalls::SYSCALL_DECIMAL_GE,
+        ],
+        Quantity => [
+            syscalls::SYSCALL_QUANTITY_EQ,
+            syscalls::SYSCALL_QUANTITY_NE,
+            syscalls::SYSCALL_QUANTITY_LT,
+            syscalls::SYSCALL_QUANTITY_LE,
+            syscalls::SYSCALL_QUANTITY_GT,
+            syscalls::SYSCALL_QUANTITY_GE,
+        ],
+    };
+    let index = match op {
+        BinaryOp::Eq => 0,
+        BinaryOp::Ne => 1,
+        BinaryOp::Lt => 2,
+        BinaryOp::Le => 3,
+        BinaryOp::Gt => 4,
+        BinaryOp::Ge => 5,
+        _ => return None,
+    };
+    Some(syscalls[index])
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DataKey(DataKind, String);
 
@@ -1825,9815 +1956,16 @@ impl Default for CompilerOptions {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::{HashMap, HashSet};
-
-    use indexmap::IndexSet;
-    use iroha_data_model::{
-        DomainId,
-        asset::{AssetBalanceScope, id::AssetDefinitionId},
-    };
-
-    use super::{
-        ACCOUNT_WILDCARD_KEY, AUTHORITY_ACCOUNT_KEY, AccessHintDiagnostics, AccessSets,
-        COLLECTION_ITERATION_CAP, Compiler, CompilerMode, CompilerOptions, DEFAULT_MAX_CYCLES,
-        DataKind, DeferredTransfer, GLOBAL_WILDCARD_KEY, HINT_SKIP_CONTRACT_CALL_TARGET,
-        HINT_SKIP_DYNAMIC_STATE_PATH, HINT_SKIP_LITERAL_TRIGGER_SPEC_DECODE, HINT_SKIP_OPAQUE_ISI,
-        IrAccessClass, LiteralFixups, NFT_COARSE_KEY, STATE_WILDCARD_KEY, TRAMPOLINE_ISLAND_BYTES,
-        TransferKind, WIDE_IMM_MAX, checked_align_stack_frame_size, classify_ir_access,
-        collect_dynamic_access_hints, decoded_control_target, emit_addi,
-        emit_get_private_input_arguments, emit_load64, emit_parallel_register_moves,
-        emit_private_numeric_valcom_arguments, emit_store64, encode_addi, encode_jal, encode_nop,
-        patch_indexed_literal_load, patch_literal_load, pointer_type_for_kind, push_word,
-        record_isi_access, relax_control_transfers_with_trampolines, reserve_word,
-        stack_slot_offset_bytes,
-    };
-    use crate::{
-        ast::BinaryOp,
-        builtins::BuiltinAccess,
-        ir,
-        parser::parse_test_fragment as parse,
-        semantic::{self, analyze},
-    };
-    use crate::{
-        encoding, instruction,
-        metadata::{EmbeddedStateDescriptor, EmbeddedStateType, ProgramMetadata},
-        pointer_abi::PointerType,
-    };
-    use ivm_abi::syscalls;
-
-    fn test_mode_compiler() -> Compiler {
-        Compiler::new_with_options(CompilerOptions {
-            mode: CompilerMode::Test,
-            ..CompilerOptions::default()
-        })
-    }
-
-    fn canonical_norito_hex<T: norito::NoritoSerialize>(value: &T) -> String {
-        let bytes =
-            ivm_abi::codec::encode_canonical_norito(value).expect("encode canonical test frame");
-        format!("0x{}", hex::encode(bytes))
-    }
-
-    fn alternate_norito_hex<T: norito::NoritoSerialize>(value: &T) -> String {
-        let alternate_flags =
-            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
-        let _alternate = norito::core::DecodeFlagsGuard::enter(alternate_flags);
-        let bytes = norito::to_bytes(value).expect("encode alternate-layout test frame");
-        format!("0x{}", hex::encode(bytes))
-    }
-
-    fn sample_asset_handle() -> crate::axt::AssetHandle {
-        use iroha_data_model::nexus::{DataSpaceId, LaneId};
-
-        use crate::axt::{AssetHandle, GroupBinding, HandleBudget, HandleSubject};
-
-        AssetHandle {
-            scope: vec!["transfer".to_owned()],
-            subject: HandleSubject {
-                account: "subject".to_owned(),
-                origin_dsid: Some(DataSpaceId::new(7)),
-            },
-            budget: HandleBudget {
-                remaining: "1".parse().expect("canonical quantity"),
-                per_use: None,
-            },
-            handle_era: 1,
-            sub_nonce: 1,
-            group_binding: GroupBinding {
-                composability_group_id: vec![1],
-                epoch_id: 1,
-            },
-            target_lane: LaneId::new(0),
-            axt_binding: vec![1; 32],
-            manifest_view_root: vec![2; 32],
-            expiry_slot: 1,
-            max_clock_skew_ms: None,
-        }
-    }
-
-    fn compile_with_injected_ir(instructions: Vec<ir::Instr>) -> Result<Vec<u8>, String> {
-        let options = CompilerOptions::default();
-        let session = crate::session::CompilerSession::new(options.clone());
-        let source_name = "axt_literal_validation.ko";
-        let parsed = session
-            .parse_compilation_unit(crate::session::CompileRequest {
-                source: r#"
-seiyaku AxtLiteralValidation {
-    kotoage fn run() authorize("AxtLiteralValidation") {}
-}
-"#,
-                source_name: Some(source_name),
-            })
-            .map_err(|diagnostics| diagnostics.render_human())?;
-        let resolved = session
-            .resolve_compilation_unit(parsed)
-            .map_err(|diagnostics| diagnostics.render_human())?;
-        let typed = session
-            .type_effect_compilation_unit(resolved)
-            .map_err(|diagnostics| diagnostics.render_human())?;
-        let compiler = Compiler::new_with_options(options);
-        let lowered = compiler
-            .lower_typed_program(typed, Some(source_name))
-            .map_err(|diagnostics| diagnostics.render_human())?;
-        let ssa = compiler
-            .construct_ssa_program(lowered)
-            .map_err(|diagnostics| diagnostics.render_human())?;
-        let optimized = compiler
-            .optimize_ssa_program(ssa)
-            .map_err(|diagnostics| diagnostics.render_human())?;
-        let mut codegen = compiler
-            .destroy_ssa_program(optimized)
-            .map_err(|diagnostics| diagnostics.render_human())?;
-        let function = codegen
-            .ir_program
-            .functions
-            .iter_mut()
-            .find(|function| function.name == "run")
-            .expect("production entrypoint survives SSA retention");
-        function.entry = ir::Label(0);
-        function.blocks = vec![ir::BasicBlock {
-            label: ir::Label(0),
-            instrs: instructions,
-            terminator: ir::Terminator::Return(None),
-        }];
-        compiler
-            .compile_codegen(codegen)
-            .map(|artifact| artifact.bytes)
-    }
-
-    fn assert_internal_source_names_rejected(names: &[&str]) {
-        let mut calls = String::new();
-        for name in names {
-            calls.push_str("    ");
-            calls.push_str(name);
-            calls.push_str("();\n");
-        }
-        let source = format!(
-            "seiyaku CompilerFixture {{\n  view fn probe() -> int {{\n{calls}    return 0;\n  }}\n}}"
-        );
-        let error = test_mode_compiler()
-            .compile_source(&source)
-            .expect_err("compiler-internal operations must not resolve from source");
-        let internal_diagnostics = error.matches("E_INTERNAL_BUILTIN").count();
-        let unknown_diagnostics = error.matches("K2002").count();
-        assert!(
-            internal_diagnostics + unknown_diagnostics >= names.len(),
-            "compiler-internal calls were rejected for the wrong reason: {error}"
-        );
-        for name in names {
-            assert!(
-                error.contains(name),
-                "missing rejection diagnostic for `{name}`: {error}"
-            );
-        }
-    }
-
-    fn assert_no_global_access_key(keys: &[String]) {
-        assert!(
-            keys.iter().all(|key| key != GLOBAL_WILDCARD_KEY),
-            "access hints unexpectedly require the global wildcard in {keys:?}"
-        );
-    }
-
-    fn assert_test_mode_override_read(keys: &[String]) {
-        assert_eq!(
-            keys,
-            [format!("state:{}", ir::TEST_TRIGGER_EVENT_OVERRIDE_KEY)],
-            "test-mode entrypoints must disclose their compiler-owned argument-override read"
-        );
-    }
-
-    fn assert_conservative_ledger_read(read_keys: &[String], write_keys: &[String]) {
-        assert!(
-            read_keys.iter().any(|key| key == GLOBAL_WILDCARD_KEY),
-            "unresolved ledger reads must carry the global read wildcard: {read_keys:?}"
-        );
-        assert!(
-            write_keys.iter().all(|key| key != GLOBAL_WILDCARD_KEY),
-            "read-only host operations must not claim a global write: {write_keys:?}"
-        );
-    }
-
-    fn unresolved_world_access(instr: &ir::Instr) -> (AccessSets, IndexSet<String>) {
-        let IrAccessClass::Ledger(access) = classify_ir_access(instr) else {
-            panic!("expected ledger access for {instr:?}");
-        };
-        let string_map = HashMap::new();
-        let authority_account_temps = HashSet::new();
-        let dataref_kind_map = HashMap::new();
-        let instruction_literal_access_map = HashMap::new();
-        let mut access_set = AccessSets::default();
-        let mut diagnostics = AccessHintDiagnostics::default();
-        let mut skips = IndexSet::new();
-        record_isi_access(
-            instr,
-            access,
-            0,
-            &string_map,
-            &authority_account_temps,
-            &dataref_kind_map,
-            &instruction_literal_access_map,
-            &mut access_set,
-            &mut diagnostics,
-            &mut skips,
-        );
-        (access_set, skips)
-    }
-
-    #[test]
-    fn ir_access_classification_is_registry_backed_and_fail_closed() {
-        let temp = ir::Temp(0);
-        assert_eq!(
-            classify_ir_access(&ir::Instr::ResolveAccountAlias {
-                dest: temp,
-                alias: temp,
-            }),
-            IrAccessClass::Ledger(BuiltinAccess::LedgerRead)
-        );
-        for number in [
-            syscalls::SYSCALL_ZK_VERIFY_TRANSFER,
-            syscalls::SYSCALL_ZK_VERIFY_UNSHIELD,
-            syscalls::SYSCALL_ZK_VERIFY_BATCH,
-            syscalls::SYSCALL_ZK_VOTE_VERIFY_BALLOT,
-            syscalls::SYSCALL_ZK_VOTE_VERIFY_TALLY,
-        ] {
-            assert_eq!(
-                classify_ir_access(&ir::Instr::ZkVerify {
-                    number,
-                    payload: temp,
-                }),
-                IrAccessClass::Ledger(BuiltinAccess::LedgerRead)
-            );
-        }
-        assert_eq!(
-            classify_ir_access(&ir::Instr::ZkVerify {
-                number: u32::MAX,
-                payload: temp,
-            }),
-            IrAccessClass::Ledger(BuiltinAccess::Dynamic)
-        );
-        assert_eq!(
-            classify_ir_access(&ir::Instr::CreateNftsForAllUsers),
-            IrAccessClass::Ledger(BuiltinAccess::LedgerWrite)
-        );
-        assert_eq!(
-            classify_ir_access(&ir::Instr::StateGet {
-                dest: temp,
-                path: temp,
-            }),
-            IrAccessClass::State(BuiltinAccess::StateRead)
-        );
-        assert_eq!(
-            classify_ir_access(&ir::Instr::StateSet {
-                path: temp,
-                value: temp,
-            }),
-            IrAccessClass::State(BuiltinAccess::StateWrite)
-        );
-        assert_eq!(
-            classify_ir_access(&ir::Instr::CommitOutput),
-            IrAccessClass::None
-        );
-        assert_eq!(
-            classify_ir_access(&ir::Instr::GetPrivateInput {
-                dest: temp,
-                index: temp,
-                kind: ivm_abi::private_input::PrivateInputKindV1::Int,
-            }),
-            IrAccessClass::None
-        );
-        assert_eq!(
-            classify_ir_access(&ir::Instr::PrivateNumericValcom {
-                dest: temp,
-                value: temp,
-                blind: temp,
-            }),
-            IrAccessClass::None
-        );
-        assert_eq!(
-            classify_ir_access(&ir::Instr::SetExecutionDepth { value: temp }),
-            IrAccessClass::None
-        );
-    }
-
-    #[test]
-    fn unresolved_world_ir_uses_read_or_write_appropriate_wildcards() {
-        let temp = ir::Temp(0);
-        let (access, skips) = unresolved_world_access(&ir::Instr::ResolveAccountAlias {
-            dest: temp,
-            alias: temp,
-        });
-        assert_eq!(
-            access.reads,
-            IndexSet::from([ACCOUNT_WILDCARD_KEY.to_owned()])
-        );
-        assert!(access.writes.is_empty());
-        assert!(skips.is_empty());
-
-        let (access, skips) = unresolved_world_access(&ir::Instr::ZkVerify {
-            number: syscalls::SYSCALL_ZK_VERIFY_TRANSFER,
-            payload: temp,
-        });
-        assert_eq!(
-            access.reads,
-            IndexSet::from([GLOBAL_WILDCARD_KEY.to_owned()])
-        );
-        assert!(access.writes.is_empty());
-        assert_eq!(skips, IndexSet::from([HINT_SKIP_OPAQUE_ISI.to_owned()]));
-
-        let (access, skips) = unresolved_world_access(&ir::Instr::CreateNftsForAllUsers);
-        assert_eq!(
-            access.reads,
-            IndexSet::from([GLOBAL_WILDCARD_KEY.to_owned()])
-        );
-        assert_eq!(
-            access.writes,
-            IndexSet::from([GLOBAL_WILDCARD_KEY.to_owned()])
-        );
-        assert_eq!(skips, IndexSet::from([HINT_SKIP_OPAQUE_ISI.to_owned()]));
-    }
-
-    #[test]
-    fn dynamic_state_fallback_preserves_registry_read_write_class() {
-        let temp = ir::Temp(0);
-        let program = ir::Program {
-            functions: vec![
-                call_graph_function(
-                    "read",
-                    vec![ir::Instr::StateGet {
-                        dest: temp,
-                        path: temp,
-                    }],
-                ),
-                call_graph_function(
-                    "write",
-                    vec![ir::Instr::StateSet {
-                        path: temp,
-                        value: temp,
-                    }],
-                ),
-            ],
-        };
-        let mut access_sets = vec![AccessSets::default(); 2];
-        let mut diagnostics = AccessHintDiagnostics::default();
-        let mut skips = vec![IndexSet::new(); 2];
-
-        super::derive_state_access_hints(
-            &program,
-            &HashMap::new(),
-            &mut access_sets,
-            &mut diagnostics,
-            &mut skips,
-        );
-
-        assert_eq!(
-            access_sets[0].reads,
-            IndexSet::from([STATE_WILDCARD_KEY.to_owned()])
-        );
-        assert!(access_sets[0].writes.is_empty());
-        assert_eq!(
-            access_sets[1].reads,
-            IndexSet::from([STATE_WILDCARD_KEY.to_owned()])
-        );
-        assert_eq!(
-            access_sets[1].writes,
-            IndexSet::from([STATE_WILDCARD_KEY.to_owned()])
-        );
-        assert_eq!(diagnostics.state_wildcards, 2);
-        assert_eq!(
-            skips,
-            vec![
-                IndexSet::from([HINT_SKIP_DYNAMIC_STATE_PATH.to_owned()]),
-                IndexSet::from([HINT_SKIP_DYNAMIC_STATE_PATH.to_owned()]),
-            ]
-        );
-    }
-
-    fn canonical_numeric_state_key(base: &str, kind: ir::DataRefKind, value: &str) -> String {
-        let encoded = super::encode_pointer_tlv_bytes(kind, value)
-            .expect("encode canonical pointer-backed numeric state key");
-        format!("state:{base}/{}", hex::encode(encoded))
-    }
-
-    fn sample_account_id() -> iroha_data_model::account::AccountId {
-        iroha_data_model::account::AccountId::new(
-            "ed0120A98BAFB0663CE08D75EBD506FEC38A84E576A7C9B0897693ED4B04FD9EF2D18D"
-                .parse()
-                .expect("public key"),
-        )
-    }
-
-    fn sample_account_literal() -> String {
-        sample_account_id().to_string()
-    }
-
-    fn kotodama_escrow_hex(name: &str) -> String {
-        let name: iroha_data_model::name::Name = name.parse().expect("valid escrow name");
-        let id = iroha_data_model::escrow::EscrowId::from_kotodama_name(&name);
-        hex::encode(id.as_hash().as_ref())
-    }
-
-    fn kotodama_bytes_literal(bytes: &[u8]) -> String {
-        bytes.iter().map(|byte| format!("\\x{byte:02x}")).collect()
-    }
-
-    fn sample_account_id_alt() -> iroha_data_model::account::AccountId {
-        iroha_data_model::account::AccountId::new(
-            "ed012059C8A4DA1EBB5380F74ABA51F502714652FDCCE9611FAFB9904E4A3C4D382774"
-                .parse()
-                .expect("public key"),
-        )
-    }
-
-    #[test]
-    fn pointer_types_cover_all_data_ref_kinds() {
-        use super::ir::DataRefKind::*;
-        let cases = [
-            (Account, PointerType::AccountId),
-            (AssetDef, PointerType::AssetDefinitionId),
-            (AssetId, PointerType::AssetId),
-            (NftId, PointerType::NftId),
-            (Name, PointerType::Name),
-            (Json, PointerType::Json),
-            (Domain, PointerType::DomainId),
-            (Blob, PointerType::Blob),
-            (NoritoBytes, PointerType::NoritoBytes),
-            (DataSpaceId, PointerType::DataSpaceId),
-            (AxtDescriptor, PointerType::AxtDescriptor),
-            (AssetHandle, PointerType::AssetHandle),
-            (ProofBlob, PointerType::ProofBlob),
-            (SoracloudRequest, PointerType::SoracloudRequest),
-            (SoracloudResponse, PointerType::SoracloudResponse),
-            (Int, PointerType::Int),
-            (Decimal, PointerType::Decimal),
-            (Quantity, PointerType::Quantity),
-        ];
-        for (kind, expected) in cases {
-            let ty = pointer_type_for_kind(kind);
-            assert_eq!(
-                ty,
-                Some(expected),
-                "DataRefKind::{kind:?} should map to PointerType::{expected:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn axt_descriptor_literal_encoding_enforces_host_invariants() {
-        use iroha_data_model::nexus::DataSpaceId;
-
-        use crate::axt::{AxtDescriptor, AxtTouchSpec};
-
-        fn literal(descriptor: &AxtDescriptor) -> String {
-            let bytes = norito::to_bytes(descriptor).expect("encode AXT descriptor");
-            format!("0x{}", hex::encode(bytes))
-        }
-
-        let dsid = DataSpaceId::new(7);
-        let other = DataSpaceId::new(11);
-        let touch = AxtTouchSpec {
-            dsid,
-            read: vec!["orders".to_owned()],
-            write: vec!["ledger".to_owned()],
-        };
-        let valid = AxtDescriptor {
-            dsids: vec![dsid],
-            touches: vec![touch.clone()],
-        };
-        let valid_literal = literal(&valid);
-        assert!(
-            super::encode_pointer_tlv_bytes(ir::DataRefKind::AxtDescriptor, &valid_literal)
-                .is_some()
-        );
-        assert_eq!(
-            super::decode_axt_descriptor_literal(&valid_literal),
-            Some(valid.clone())
-        );
-        let alternate_literal = {
-            let alternate_flags =
-                norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
-            let _alternate = norito::core::DecodeFlagsGuard::enter(alternate_flags);
-            literal(&valid)
-        };
-        assert_ne!(alternate_literal, valid_literal);
-        assert!(
-            super::encode_pointer_tlv_bytes(ir::DataRefKind::AxtDescriptor, &alternate_literal)
-                .is_none(),
-            "the compiler must not normalize an alternate Norito layout"
-        );
-        assert_eq!(
-            super::decode_axt_descriptor_literal(&alternate_literal),
-            None
-        );
-
-        let invalid = [
-            AxtDescriptor {
-                dsids: Vec::new(),
-                touches: Vec::new(),
-            },
-            AxtDescriptor {
-                dsids: vec![dsid, dsid],
-                touches: Vec::new(),
-            },
-            AxtDescriptor {
-                dsids: vec![other],
-                touches: vec![touch.clone()],
-            },
-            AxtDescriptor {
-                dsids: vec![dsid],
-                touches: vec![touch.clone(), touch],
-            },
-            AxtDescriptor {
-                dsids: vec![other, dsid],
-                touches: Vec::new(),
-            },
-            AxtDescriptor {
-                dsids: vec![dsid, other],
-                touches: vec![AxtTouchSpec {
-                    dsid,
-                    read: vec![String::new()],
-                    write: Vec::new(),
-                }],
-            },
-        ];
-        for descriptor in invalid {
-            let raw = literal(&descriptor);
-            assert!(
-                super::encode_pointer_tlv_bytes(ir::DataRefKind::AxtDescriptor, &raw).is_none(),
-                "compiler must reject host-invalid descriptor: {descriptor:?}"
-            );
-            assert_eq!(
-                super::decode_axt_descriptor_literal(&raw),
-                None,
-                "access-hint decoding must reject host-invalid descriptor: {descriptor:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn capability_pointer_encoding_rejects_context_free_faults() {
-        use iroha_data_model::nexus::{DataSpaceId, LaneId};
-
-        use crate::axt::{AssetHandle, GroupBinding, HandleBudget, HandleSubject, ProofBlob};
-
-        fn literal<T: norito::NoritoSerialize>(value: &T) -> String {
-            let bytes = norito::to_bytes(value).expect("encode capability literal");
-            format!("0x{}", hex::encode(bytes))
-        }
-
-        let valid_handle = AssetHandle {
-            scope: vec!["transfer".to_owned()],
-            subject: HandleSubject {
-                account: "subject".to_owned(),
-                origin_dsid: Some(DataSpaceId::new(7)),
-            },
-            budget: HandleBudget {
-                remaining: "1".parse().expect("canonical quantity"),
-                per_use: None,
-            },
-            handle_era: 1,
-            sub_nonce: 1,
-            group_binding: GroupBinding {
-                composability_group_id: vec![1],
-                epoch_id: 1,
-            },
-            target_lane: LaneId::new(0),
-            axt_binding: vec![1; 32],
-            manifest_view_root: vec![2; 32],
-            expiry_slot: 1,
-            max_clock_skew_ms: None,
-        };
-        let valid_handle_literal = literal(&valid_handle);
-        assert!(
-            super::encode_pointer_tlv_bytes(ir::DataRefKind::AssetHandle, &valid_handle_literal)
-                .is_some()
-        );
-        assert_eq!(
-            super::decode_asset_handle_literal(&valid_handle_literal),
-            Some(valid_handle.clone())
-        );
-
-        let alternate_handle_literal = {
-            let alternate_flags =
-                norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
-            let _alternate = norito::core::DecodeFlagsGuard::enter(alternate_flags);
-            literal(&valid_handle)
-        };
-        assert_ne!(alternate_handle_literal, valid_handle_literal);
-        assert!(
-            super::encode_pointer_tlv_bytes(
-                ir::DataRefKind::AssetHandle,
-                &alternate_handle_literal
-            )
-            .is_none()
-        );
-        assert_eq!(
-            super::decode_asset_handle_literal(&alternate_handle_literal),
-            None
-        );
-
-        let mut malformed_handle = valid_handle.clone();
-        malformed_handle.manifest_view_root.pop();
-        let malformed_handle_literal = literal(&malformed_handle);
-        assert!(
-            super::encode_pointer_tlv_bytes(
-                ir::DataRefKind::AssetHandle,
-                &malformed_handle_literal
-            )
-            .is_none()
-        );
-        assert_eq!(
-            super::decode_asset_handle_literal(&malformed_handle_literal),
-            None
-        );
-
-        let mut unusable_handle = valid_handle.clone();
-        unusable_handle.budget.per_use = Some("0".parse().expect("zero quantity"));
-        let unusable_handle_literal = literal(&unusable_handle);
-        assert!(
-            super::encode_pointer_tlv_bytes(ir::DataRefKind::AssetHandle, &unusable_handle_literal)
-                .is_none()
-        );
-        assert_eq!(
-            super::decode_asset_handle_literal(&unusable_handle_literal),
-            None
-        );
-
-        let empty_proof_literal = literal(&ProofBlob {
-            payload: Vec::new(),
-            expiry_slot: None,
-        });
-        assert!(
-            super::encode_pointer_tlv_bytes(ir::DataRefKind::ProofBlob, &empty_proof_literal)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn instruction_access_hints_reject_alternate_layout_independent_of_ambient_flags() {
-        let instruction =
-            iroha_data_model::isi::InstructionBox::from(iroha_data_model::isi::Log::new(
-                iroha_data_model::Level::INFO,
-                "canonical access hint".to_owned(),
-            ));
-        let canonical_payload = ivm_abi::codec::encode_canonical_norito(&instruction)
-            .expect("encode canonical InstructionBox fixture");
-        let canonical_literal = format!("0x{}", hex::encode(&canonical_payload));
-
-        let alternate_flags =
-            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
-        let alternate_payload = {
-            let _alternate = norito::core::DecodeFlagsGuard::enter(alternate_flags);
-            norito::to_bytes(&instruction).expect("encode alternate-layout InstructionBox fixture")
-        };
-        assert_ne!(alternate_payload, canonical_payload);
-        assert!(
-            norito::decode_from_bytes::<iroha_data_model::isi::InstructionBox>(&alternate_payload)
-                .is_ok(),
-            "ordinary Norito must accept its advertised alternate layout"
-        );
-        let alternate_literal = format!("0x{}", hex::encode(alternate_payload));
-
-        let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
-        assert!(super::decode_instruction_box_literal(&canonical_literal).is_some());
-        assert!(super::access_for_instruction_literal(&canonical_literal).is_some());
-        assert!(super::decode_instruction_box_literal(&alternate_literal).is_none());
-        assert!(super::access_for_instruction_literal(&alternate_literal).is_none());
-    }
-
-    #[test]
-    fn instruction_access_hints_do_not_unwrap_prewrapped_norito_tlvs() {
-        let instruction =
-            iroha_data_model::isi::InstructionBox::from(iroha_data_model::isi::Log::new(
-                iroha_data_model::Level::INFO,
-                "prewrapped access hint".to_owned(),
-            ));
-        let instruction_literal = canonical_norito_hex(&instruction);
-        let prewrapped =
-            super::encode_pointer_tlv_bytes(ir::DataRefKind::NoritoBytes, &instruction_literal)
-                .expect("wrap the canonical instruction as a source-level NoritoBytes TLV");
-        let prewrapped_literal = format!("0x{}", hex::encode(&prewrapped));
-
-        let emitted =
-            super::encode_pointer_tlv_bytes(ir::DataRefKind::NoritoBytes, &prewrapped_literal)
-                .expect("emit the literal's exact bytes in the outer pointer TLV");
-        let emitted_tlv =
-            crate::pointer_abi::validate_tlv_bytes(&emitted).expect("validate emitted pointer TLV");
-        assert_eq!(emitted_tlv.payload, prewrapped.as_slice());
-        assert_eq!(
-            super::decode_norito_literal_payload(&prewrapped_literal),
-            Some(prewrapped)
-        );
-        assert!(super::decode_instruction_box_literal(&prewrapped_literal).is_none());
-        assert!(super::access_for_instruction_literal(&prewrapped_literal).is_none());
-    }
-
-    #[test]
-    fn instruction_access_hints_reject_direct_concrete_instruction_frames() {
-        use iroha_data_model::{
-            isi::{InstructionBox, zk::SubmitBallot},
-            proof::{ProofAttachment, ProofBox, VerifyingKeyId},
-        };
-
-        let backend = "halo2/ipa".to_owned();
-        let submit = SubmitBallot {
-            election_id: "election".to_owned(),
-            ciphertext: vec![1, 2, 3],
-            ballot_proof: ProofAttachment::new_ref(
-                backend.clone(),
-                ProofBox::new(backend.clone(), vec![4, 5, 6]),
-                VerifyingKeyId::new(backend, "ballot_vk"),
-            ),
-            nullifier: [7; 32],
-        };
-        let direct_literal = canonical_norito_hex(&submit);
-        assert!(super::decode_instruction_box_literal(&direct_literal).is_none());
-        assert!(super::access_for_instruction_literal(&direct_literal).is_none());
-
-        let boxed_literal = canonical_norito_hex(&InstructionBox::from(submit));
-        assert!(super::decode_instruction_box_literal(&boxed_literal).is_some());
-        assert!(super::access_for_instruction_literal(&boxed_literal).is_some());
-    }
-
-    #[test]
-    fn codegen_rejects_noncanonical_or_invalid_literal_axt_touch_manifests() {
-        use crate::axt::TouchManifest;
-
-        let invalid = TouchManifest {
-            read: vec!["z".to_owned(), "a".to_owned()],
-            write: Vec::new(),
-        };
-        let valid = TouchManifest {
-            read: vec!["orders".to_owned()],
-            write: vec!["ledger".to_owned()],
-        };
-        let alternate = alternate_norito_hex(&valid);
-        assert_ne!(alternate, canonical_norito_hex(&valid));
-
-        for manifest in [canonical_norito_hex(&invalid), alternate] {
-            let error = compile_with_injected_ir(vec![
-                ir::Instr::DataRef {
-                    dest: ir::Temp(0),
-                    kind: ir::DataRefKind::DataSpaceId,
-                    value: "7".to_owned(),
-                },
-                ir::Instr::DataRef {
-                    dest: ir::Temp(1),
-                    kind: ir::DataRefKind::NoritoBytes,
-                    value: manifest,
-                },
-                ir::Instr::AxtTouch {
-                    dsid: ir::Temp(0),
-                    manifest: Some(ir::Temp(1)),
-                },
-            ])
-            .expect_err("literal AXT touch manifests must fail closed during full codegen");
-            assert!(
-                error.contains("invalid AXT touch manifest literal")
-                    && error.contains("canonical, context-valid TouchManifest frame"),
-                "unexpected compiler error: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn codegen_rejects_noncanonical_or_invalid_literal_remote_spend_intents() {
-        use iroha_data_model::nexus::DataSpaceId;
-
-        use crate::axt::{RemoteSpendIntent, SpendOp};
-
-        let invalid = RemoteSpendIntent {
-            asset_dsid: DataSpaceId::new(7),
-            op: SpendOp {
-                kind: String::new(),
-                from: "from".to_owned(),
-                to: "to".to_owned(),
-                amount: Some("1".parse().expect("canonical quantity")),
-            },
-        };
-        let valid = RemoteSpendIntent {
-            asset_dsid: DataSpaceId::new(7),
-            op: SpendOp {
-                kind: "transfer".to_owned(),
-                from: "from".to_owned(),
-                to: "to".to_owned(),
-                amount: Some("1".parse().expect("canonical quantity")),
-            },
-        };
-        let alternate = alternate_norito_hex(&valid);
-        assert_ne!(alternate, canonical_norito_hex(&valid));
-        let handle = canonical_norito_hex(&sample_asset_handle());
-
-        for intent in [canonical_norito_hex(&invalid), alternate] {
-            let error = compile_with_injected_ir(vec![
-                ir::Instr::DataRef {
-                    dest: ir::Temp(0),
-                    kind: ir::DataRefKind::AssetHandle,
-                    value: handle.clone(),
-                },
-                ir::Instr::DataRef {
-                    dest: ir::Temp(1),
-                    kind: ir::DataRefKind::NoritoBytes,
-                    value: intent,
-                },
-                ir::Instr::UseAssetHandle {
-                    handle: ir::Temp(0),
-                    intent: ir::Temp(1),
-                    proof: None,
-                },
-            ])
-            .expect_err("literal remote spend intents must fail closed during full codegen");
-            assert!(
-                error.contains("invalid AXT remote spend intent literal")
-                    && error.contains("canonical, context-valid RemoteSpendIntent frame"),
-                "unexpected compiler error: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn shared_host_requests_drive_canonical_roots_tally_and_vrf_access_hints() {
-        use ivm_abi::host_payload::{RootsGetRequest, VoteGetTallyRequest, VrfEpochSeedRequest};
-
-        let asset: AssetDefinitionId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
-            .parse()
-            .expect("canonical asset definition");
-        let roots = RootsGetRequest {
-            asset_id: asset.to_string(),
-            max: 8,
-        };
-        let tally = VoteGetTallyRequest {
-            election_id: "election".to_owned(),
-        };
-        let vrf = VrfEpochSeedRequest {
-            epoch: 42,
-            fallback_to_latest: true,
-        };
-
-        let mut roots_access = AccessSets::default();
-        assert_eq!(
-            super::record_zk_roots_get_access(&canonical_norito_hex(&roots), &mut roots_access),
-            Some(())
-        );
-        assert_eq!(
-            roots_access.reads,
-            IndexSet::from([super::key_zk_asset(&asset)])
-        );
-        assert!(roots_access.writes.is_empty());
-
-        let mut tally_access = AccessSets::default();
-        assert_eq!(
-            super::record_zk_vote_get_tally_access(
-                &canonical_norito_hex(&tally),
-                &mut tally_access
-            ),
-            Some(())
-        );
-        assert_eq!(
-            tally_access.reads,
-            IndexSet::from(["zk:election:election:tally".to_owned()])
-        );
-        assert!(tally_access.writes.is_empty());
-
-        let mut vrf_access = AccessSets::default();
-        assert_eq!(
-            super::record_vrf_epoch_seed_access(&canonical_norito_hex(&vrf), &mut vrf_access),
-            Some(())
-        );
-        assert_eq!(
-            vrf_access.reads,
-            IndexSet::from([
-                "vrf:epoch_seed:42".to_owned(),
-                "vrf:epoch_seed:latest".to_owned(),
-            ])
-        );
-        assert!(vrf_access.writes.is_empty());
-
-        let alternate_roots = alternate_norito_hex(&roots);
-        let alternate_tally = alternate_norito_hex(&tally);
-        let alternate_vrf = alternate_norito_hex(&vrf);
-        assert_ne!(alternate_roots, canonical_norito_hex(&roots));
-        assert_ne!(alternate_tally, canonical_norito_hex(&tally));
-        assert_ne!(alternate_vrf, canonical_norito_hex(&vrf));
-
-        for (raw, decode) in [
-            (
-                alternate_roots,
-                super::record_zk_roots_get_access as fn(&str, &mut AccessSets) -> Option<()>,
-            ),
-            (
-                canonical_norito_hex(&tally),
-                super::record_zk_roots_get_access,
-            ),
-            (alternate_tally, super::record_zk_vote_get_tally_access),
-            (
-                canonical_norito_hex(&roots),
-                super::record_zk_vote_get_tally_access,
-            ),
-            (alternate_vrf, super::record_vrf_epoch_seed_access),
-            (
-                canonical_norito_hex(&tally),
-                super::record_vrf_epoch_seed_access,
-            ),
-        ] {
-            let mut access = AccessSets::default();
-            assert_eq!(decode(&raw, &mut access), None);
-            assert!(access.reads.is_empty() && access.writes.is_empty());
-        }
-
-        let mut malformed_bool =
-            ivm_abi::codec::encode_canonical_norito(&vrf).expect("encode canonical VRF request");
-        assert_eq!(
-            malformed_bool.last(),
-            Some(&1),
-            "the fixture's final bare field is the true boolean"
-        );
-        *malformed_bool
-            .last_mut()
-            .expect("canonical VRF request has a bool field") = 2;
-        let mut access = AccessSets::default();
-        assert_eq!(
-            super::record_vrf_epoch_seed_access(
-                &format!("0x{}", hex::encode(malformed_bool)),
-                &mut access,
-            ),
-            None
-        );
-        assert!(access.reads.is_empty() && access.writes.is_empty());
-    }
-
-    #[test]
-    fn default_max_cycles_matches_pipeline_bound() {
-        let opts = CompilerOptions::default();
-        assert_eq!(opts.max_cycles, DEFAULT_MAX_CYCLES);
-        assert!(opts.max_cycles > 0);
-    }
-
-    #[test]
-    fn expression_and_named_call_sugar_emit_identical_executable_bytecode() {
-        fn executable_code(source: &str) -> Vec<u8> {
-            let artifact = Compiler::new()
-                .compile_source(source)
-                .expect("compile V1 source");
-            let metadata = ProgramMetadata::parse(&artifact).expect("parse V1 artifact");
-            artifact[metadata.code_offset..].to_vec()
-        }
-
-        let tail =
-            executable_code("seiyaku Equivalence { view fn main(int value) -> int { value } }");
-        let explicit = executable_code(
-            "seiyaku Equivalence { view fn main(int value) -> int { return value; } }",
-        );
-        assert_eq!(
-            tail, explicit,
-            "function tail expressions must add no emitted instructions"
-        );
-
-        let positional = executable_code(
-            "seiyaku Equivalence { fn choose(int count, bool enabled) -> int { if enabled { count } else { 0 } } view fn main() -> int { choose(7, true) } }",
-        );
-        let named = executable_code(
-            "seiyaku Equivalence { fn choose(int count, bool enabled) -> int { if enabled { count } else { 0 } } view fn main() -> int { choose(count: 7, enabled: true) } }",
-        );
-        assert_eq!(
-            named, positional,
-            "named-call sugar must be erased before executable code generation"
-        );
-    }
-
-    #[test]
-    fn source_metadata_changes_sidecars_but_not_optimized_ir_or_artifact_bytes() {
-        let source_text = "seiyaku MetadataFree { view fn answer(int value) -> int { value + 1 } }";
-        let source = crate::source::SourceFile::new(
-            crate::source::SourceId(73),
-            "contracts/metadata_free.ko",
-            source_text,
-        );
-        let (parsed, _) =
-            crate::parser::parse_source_spanned(&source, crate::source::FrontendBudget::v1())
-                .expect("parse source-backed program");
-        let resolved = crate::resolved::resolve(parsed, &source).expect("resolve source program");
-        let sourced = semantic::SemanticContext::new()
-            .analyze_resolved(&resolved)
-            .expect("analyze source-backed program");
-        let mut stripped = sourced.clone();
-        stripped.source_files.clear();
-        for item in &mut stripped.items {
-            let semantic::TypedItem::Function(function) = item;
-            function.source = None;
-            function.name_source = None;
-        }
-        for state in &mut stripped.states {
-            state.source = None;
-        }
-
-        let mut sourced_ir = ir::lower(&sourced).expect("lower source-backed HIR");
-        let mut stripped_ir = ir::lower(&stripped).expect("lower metadata-free HIR");
-        crate::regalloc::optimize_program(&mut sourced_ir);
-        crate::regalloc::optimize_program(&mut stripped_ir);
-        assert_eq!(
-            sourced_ir, stripped_ir,
-            "source metadata must not enter optimized semantic IR"
-        );
-
-        let compiler = Compiler::new();
-        let sourced_output = compiler
-            .compile_typed_program_with_manifest_and_report_diagnostics(sourced, None)
-            .expect("compile source-backed HIR");
-        let stripped_output = compiler
-            .compile_typed_program_with_manifest_and_report_diagnostics(stripped, None)
-            .expect("compile metadata-free HIR");
-        assert_eq!(sourced_output.artifact, stripped_output.artifact);
-        assert_eq!(sourced_output.manifest, stripped_output.manifest);
-        assert_eq!(
-            sourced_output.contract_interface,
-            stripped_output.contract_interface
-        );
-        assert_eq!(
-            sourced_output.report.artifact_hash,
-            stripped_output.report.artifact_hash
-        );
-        assert!(sourced_output.report.source_map.iter().all(|entry| {
-            entry.source.source_id == 73
-                && entry.source.source_path.as_deref() == Some("contracts/metadata_free.ko")
-        }));
-        assert!(
-            stripped_output
-                .report
-                .source_map
-                .iter()
-                .all(|entry| { entry.source.source_id == 0 && entry.source.source_path.is_none() })
-        );
-    }
-
-    #[test]
-    fn compiler_api_rejects_bare_fragments_and_implicit_main() {
-        let error = Compiler::new()
-            .compile_source("fn main() {}")
-            .expect_err("deployable source requires a named source unit");
-        assert!(error.contains("exactly one"), "unexpected error: {error}");
-    }
-
-    #[test]
-    fn selected_max_cycles_is_embedded_in_artifact() {
-        let opts = CompilerOptions {
-            max_cycles: 42,
-            ..CompilerOptions::default()
-        };
-        let compiler = Compiler::new_with_options(opts);
-        let src = r#"
-seiyaku MyC {
-  hajimari() { let a = 1; }
-}
-"#;
-        let code = compiler.compile_source(src).expect("compile");
-        let parsed = ProgramMetadata::parse(&code).expect("parse meta");
-        assert_eq!(parsed.metadata.max_cycles, 42);
-    }
-
-    #[test]
-    fn zero_max_cycles_is_rejected_before_artifact_generation() {
-        let compiler = Compiler::new_with_options(CompilerOptions {
-            max_cycles: 0,
-            ..CompilerOptions::default()
-        });
-        let error = compiler
-            .compile_source("seiyaku InvalidBudget { hajimari() {} }")
-            .expect_err("zero cycle ceiling must fail closed");
-        assert!(error.contains("K4001"), "unexpected error: {error}");
-        assert!(
-            error.contains("max_cycles ceiling must be greater than zero"),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[test]
-    fn loop_phi_lowering_is_deterministic() {
-        let compiler = Compiler::new();
-        let src = r#"
-seiyaku StableLoop {
-  kotoage fn main() -> int authorize("Entry") {
-    var alpha = 1;
-    var beta = 2;
-    var gamma = 3;
-    var delta = 4;
-    var epsilon = 5;
-    var cursor = 0;
-    for step in range(4) {
-      if alpha < beta {
-        gamma = gamma + delta;
-      } else {
-        delta = delta + gamma;
-      }
-      alpha = alpha + 1;
-      beta = beta + 2;
-      epsilon = epsilon + alpha;
-      cursor = step + 1;
-    }
-    return alpha + beta + gamma + delta + epsilon + cursor;
-  }
-}
-"#;
-        let first = compiler.compile_source(src).expect("first compile");
-        for _ in 0..8 {
-            let next = compiler.compile_source(src).expect("repeat compile");
-            assert_eq!(next, first);
-        }
-    }
-
-    #[test]
-    fn emit_addi_zero_uses_addi_copy() {
-        let mut code = Vec::new();
-        emit_addi(&mut code, 5, 7, 0);
-        assert_eq!(code.len(), 4);
-        let word = u32::from_le_bytes(code[..4].try_into().unwrap());
-        assert_eq!(
-            word,
-            encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 5, 7, 0)
-        );
-    }
-
-    #[test]
-    fn emit_addi_combines_a_small_immediate_with_the_initial_copy() {
-        let mut code = Vec::new();
-        emit_addi(&mut code, 5, 7, 42);
-        assert_eq!(code.len(), 4);
-        let word = u32::from_le_bytes(code.try_into().expect("one addi word"));
-        assert_eq!(
-            word,
-            encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 5, 7, 42)
-        );
-    }
-
-    #[test]
-    fn emit_load64_uses_bounded_indexed_offset() {
-        let mut code = Vec::new();
-        let fixups = LiteralFixups::default();
-        let offset = WIDE_IMM_MAX as i64 + 1;
-        emit_load64(&mut code, &fixups, 5, 6, offset, None).expect("emit load64");
-        let recorded = fixups.into_inner();
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].0, 0);
-        assert_eq!(recorded[0].1, super::LITERAL_SHIFT_REG);
-        assert_eq!((recorded[0].2).0, DataKind::I64);
-        patch_indexed_literal_load(
-            &mut code,
-            recorded[0].0,
-            recorded[0].1,
-            0,
-            ivm_abi::metadata::LiteralKindV1::I64,
-        );
-        let words = code
-            .chunks_exact(4)
-            .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
-            .collect::<Vec<_>>();
-        assert_eq!(words.len(), 3);
-        assert_eq!(
-            instruction::wide::opcode(words[0]),
-            instruction::wide::memory::LDI64
-        );
-        assert_eq!(
-            instruction::wide::opcode(words[1]),
-            instruction::wide::arithmetic::ADD
-        );
-        assert_eq!(
-            instruction::wide::opcode(words[2]),
-            instruction::wide::memory::LOAD64
-        );
-    }
-
-    #[test]
-    fn emit_store64_uses_bounded_indexed_offset() {
-        let mut code = Vec::new();
-        let fixups = LiteralFixups::default();
-        let offset = WIDE_IMM_MAX as i64 + 1;
-        emit_store64(&mut code, &fixups, 6, 5, offset, 7).expect("emit store64");
-        let recorded = fixups.into_inner();
-        assert_eq!(recorded.len(), 1);
-        patch_indexed_literal_load(
-            &mut code,
-            recorded[0].0,
-            recorded[0].1,
-            0,
-            ivm_abi::metadata::LiteralKindV1::I64,
-        );
-        let words = code
-            .chunks_exact(4)
-            .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
-            .collect::<Vec<_>>();
-        assert_eq!(words.len(), 3);
-        assert_eq!(
-            instruction::wide::opcode(words[0]),
-            instruction::wide::memory::LDI64
-        );
-        assert_eq!(
-            instruction::wide::opcode(words[1]),
-            instruction::wide::arithmetic::ADD
-        );
-        assert_eq!(
-            instruction::wide::opcode(words[2]),
-            instruction::wide::memory::STORE64
-        );
-    }
-
-    #[test]
-    fn stack_slot_offsets_do_not_truncate_large_offsets() {
-        let offset = i16::MAX as usize + 2048;
-        let bytes = stack_slot_offset_bytes(8, offset);
-        assert_eq!(bytes, 8i64 + offset as i64);
-        assert!(bytes > i16::MAX as i64);
-    }
-
-    #[test]
-    fn stack_frame_alignment_is_checked_and_includes_odd_eight_byte_prefixes() {
-        for (unpadded, expected) in [(0, 0), (8, 16), (16, 16), (24, 32), (4097, 4112)] {
-            assert_eq!(
-                checked_align_stack_frame_size(unpadded),
-                Ok(expected),
-                "unexpected alignment for {unpadded} bytes"
-            );
-        }
-        assert!(checked_align_stack_frame_size(usize::MAX).is_err());
-    }
-
-    #[test]
-    fn indexed_literal_fixup_is_one_word() {
-        let mut code = Vec::new();
-        let start = reserve_word(&mut code);
-        patch_literal_load(&mut code, start, 5, u16::MAX);
-        assert_eq!(code.len(), 4);
-        let word = u32::from_le_bytes(code[start..start + 4].try_into().unwrap());
-        let (op, rd, index) = encoding::wide::decode_literal(word);
-        assert_eq!(op, instruction::wide::memory::LDLIT);
-        assert_eq!(rd, 5);
-        assert_eq!(index, u16::MAX);
-    }
-
-    #[test]
-    fn far_jump_fixup_uses_one_word_signed24_transfer() {
-        let mut code = Vec::new();
-        let start = super::reserve_word(&mut code);
-        super::patch_jump_transfer(&mut code, start, 200_000).expect("patch far jump");
-        assert_eq!(code.len(), 4);
-        let word = u32::from_le_bytes(code.try_into().unwrap());
-        assert_eq!(
-            instruction::wide::opcode(word),
-            instruction::wide::control::JMP
-        );
-        assert_eq!(instruction::wide::imm24(word), 50_000);
-    }
-
-    #[test]
-    fn trampoline_jump_is_always_non_linking_and_range_checked() {
-        let mut code = vec![0_u8; 4];
-        super::patch_trampoline_jump(&mut code, 0, 4).expect("patch near trampoline hop");
-        let word = u32::from_le_bytes(code.try_into().unwrap());
-        assert_eq!(
-            instruction::wide::opcode(word),
-            instruction::wide::control::JMP,
-            "even a near trampoline hop must not use a link-writing opcode"
-        );
-        assert_eq!(instruction::wide::imm24(word), 1);
-
-        let mut code = vec![0_u8; 4];
-        let first_out_of_range = 0x80_0000usize * 4;
-        let error = super::patch_trampoline_jump(&mut code, 0, first_out_of_range)
-            .expect_err("trampoline hops beyond signed24 must fail closed");
-        assert!(error.contains("signed 24-bit word range"), "{error}");
-    }
-
-    #[test]
-    fn near_call_fixup_is_one_word_jal() {
-        let mut code = Vec::new();
-        let start = super::reserve_word(&mut code);
-        super::patch_call_transfer(&mut code, start, start + 16).expect("patch near call");
-
-        assert_eq!(code.len(), 4);
-        let call_word = u32::from_le_bytes(code[start..start + 4].try_into().unwrap());
-        assert_eq!(
-            call_word,
-            super::encode_jal(1, 16).expect("encode short call")
-        );
-    }
-
-    #[test]
-    fn far_call_fixup_uses_one_word_signed24_transfer() {
-        let mut code = Vec::new();
-        let start = super::reserve_word(&mut code);
-        super::patch_call_transfer(&mut code, start, 200_000).expect("patch far call");
-        assert_eq!(code.len(), 4);
-        let word = u32::from_le_bytes(code.try_into().unwrap());
-        assert_eq!(
-            instruction::wide::opcode(word),
-            instruction::wide::control::JALS
-        );
-        assert_eq!(instruction::wide::imm24(word), 50_000);
-    }
-
-    #[test]
-    fn transfer_beyond_signed24_is_deferred_instead_of_rejected() {
-        let mut code = Vec::new();
-        let at = reserve_word(&mut code);
-        let target = (0x80_0000usize + 1) * 4;
-        let mut deferred = Vec::new();
-
-        super::patch_or_defer_transfer(&mut code, at, target, TransferKind::Call, &mut deferred)
-            .expect("far call must be deferred");
-
-        assert_eq!(deferred.len(), 1);
-        assert_eq!(deferred[0].at, at);
-        assert_eq!(deferred[0].target, target);
-        assert_eq!(deferred[0].kind, TransferKind::Call);
-        assert_eq!(
-            u32::from_le_bytes(code.try_into().unwrap()),
-            super::encode_nop()
-        );
-    }
-
-    #[test]
-    fn ordinary_control_relaxation_is_byte_identical() {
-        let mut code = Vec::new();
-        push_word(&mut code, encode_jal(0, 8).expect("short jump must encode"));
-        push_word(&mut code, encode_nop());
-        push_word(&mut code, encoding::wide::encode_halt());
-        let expected = code.clone();
-
-        let (relaxed, offsets) =
-            relax_control_transfers_with_trampolines(code, &[], 32).expect("relax near code");
-
-        assert_eq!(relaxed, expected);
-        assert!(offsets.islands.is_empty());
-        assert_eq!(offsets.entry(8), 8);
-        assert_eq!(offsets.instruction(8), 8);
-    }
-
-    #[test]
-    fn trampoline_relaxation_rejects_duplicate_or_out_of_image_fixups() {
-        let code = encoding::wide::encode_halt().to_le_bytes().to_vec();
-        let duplicate = DeferredTransfer {
-            at: 0,
-            target: 0,
-            kind: TransferKind::Jump,
-        };
-        assert!(
-            relax_control_transfers_with_trampolines(code.clone(), &[duplicate, duplicate], 32,)
-                .expect_err("duplicate fixup sources must fail")
-                .contains("duplicate")
-        );
-        assert!(
-            relax_control_transfers_with_trampolines(
-                code,
-                &[DeferredTransfer {
-                    at: 0,
-                    target: 4,
-                    kind: TransferKind::Jump,
-                }],
-                32,
-            )
-            .expect_err("out-of-image target must fail")
-            .contains("outside")
-        );
-    }
-
-    #[test]
-    fn deferred_far_jump_uses_sparse_direct_trampoline_chain() {
-        let mut code = Vec::new();
-        let source = reserve_word(&mut code);
-        for _ in 0..31 {
-            push_word(&mut code, encode_nop());
-        }
-        let target = code.len();
-        push_word(&mut code, encoding::wide::encode_halt());
-        let deferred = [DeferredTransfer {
-            at: source,
-            target,
-            kind: TransferKind::Jump,
-        }];
-
-        let (relaxed, offsets) = relax_control_transfers_with_trampolines(code, &deferred, 32)
-            .expect("relax deferred jump");
-        assert!(offsets.islands.len() >= 3);
-        assert_eq!(
-            relaxed.len(),
-            33 * 4 + offsets.islands.len() * TRAMPOLINE_ISLAND_BYTES
-        );
-
-        let mut pc = offsets.instruction(source);
-        let expected_target = offsets.entry(target);
-        for _ in 0..=offsets.islands.len() {
-            let word = u32::from_le_bytes(relaxed[pc..pc + 4].try_into().unwrap());
-            assert!(matches!(
-                instruction::wide::opcode(word),
-                instruction::wide::control::JAL | instruction::wide::control::JMP
-            ));
-            let offset_words = match instruction::wide::opcode(word) {
-                instruction::wide::control::JAL => i64::from(instruction::wide::imm16(word)),
-                instruction::wide::control::JMP => i64::from(instruction::wide::imm24(word)),
-                _ => unreachable!(),
-            };
-            pc = decoded_control_target(pc, offset_words).expect("valid trampoline target");
-        }
-        assert_eq!(pc, expected_target);
-        let halt = u32::from_le_bytes(relaxed[pc..pc + 4].try_into().unwrap());
-        assert_eq!(
-            instruction::wide::opcode(halt),
-            instruction::wide::control::HALT
-        );
-        assert!(relaxed.chunks_exact(4).all(|word| {
-            !matches!(
-                instruction::wide::opcode(u32::from_le_bytes(word.try_into().unwrap())),
-                instruction::wide::control::JR | instruction::wide::control::JALR
-            )
-        }));
-    }
-
-    #[test]
-    fn deferred_far_call_links_once_and_trampolines_without_relinking() {
-        let mut code = Vec::new();
-        let source = reserve_word(&mut code);
-        for _ in 0..23 {
-            push_word(&mut code, encode_nop());
-        }
-        let target = code.len();
-        push_word(&mut code, encoding::wide::encode_halt());
-        let deferred = [DeferredTransfer {
-            at: source,
-            target,
-            kind: TransferKind::Call,
-        }];
-
-        let (relaxed, offsets) = relax_control_transfers_with_trampolines(code, &deferred, 24)
-            .expect("relax deferred call");
-        let source = offsets.instruction(source);
-        let source_word =
-            u32::from_le_bytes(relaxed[source..source + 4].try_into().expect("source word"));
-        assert!(matches!(
-            instruction::wide::opcode(source_word),
-            instruction::wide::control::JAL | instruction::wide::control::JALS
-        ));
-        if instruction::wide::opcode(source_word) == instruction::wide::control::JAL {
-            assert_eq!(instruction::wide::rd(source_word), 1);
-        }
-        for island in &offsets.islands {
-            let at = offsets.island_instruction(*island);
-            let word = u32::from_le_bytes(relaxed[at..at + 4].try_into().unwrap());
-            assert_eq!(
-                instruction::wide::opcode(word),
-                instruction::wide::control::JMP,
-                "trampoline hops must preserve the original return address"
-            );
-        }
-    }
-
-    #[test]
-    fn indexed_literal_count_accepts_full_u16_domain() {
-        assert!(super::validate_literal_count(usize::from(u16::MAX) + 1).is_ok());
-        assert!(super::validate_literal_count(usize::from(u16::MAX) + 2).is_err());
-    }
-
-    #[test]
-    fn literal_and_call_heavy_minimal_program_has_no_stub_padding() {
-        let source = r#"
-seiyaku CompactBackend {
-  fn literal() -> Name { return Name::parse("counter"); }
-  kotoage fn main() -> Name  authorize("Entry") { return literal(); }
-}
-"#;
-        let (bytes, _manifest, report) = test_mode_compiler()
-            .compile_source_with_manifest_and_report(source)
-            .expect("compile compact literal/call program");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse compact program metadata");
-        assert!(
-            parsed.contract_debug.is_none(),
-            "deployable V1 artifacts must not embed DBG1"
-        );
-        assert!(
-            !report.source_map.is_empty(),
-            "source maps remain available in the compile-report sidecar"
-        );
-        assert_eq!(
-            report.artifact_hash,
-            crate::metadata::contract_code_hash(&bytes)
-        );
-        let code = &bytes[parsed.code_offset..];
-        let words = code
-            .chunks_exact(4)
-            .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("instruction word")))
-            .collect::<Vec<_>>();
-
-        assert!(
-            words
-                .iter()
-                .any(|word| instruction::wide::opcode(*word) == instruction::wide::memory::LDLIT),
-            "literal return must use indexed LDLIT"
-        );
-        assert!(
-            words.iter().all(|word| *word != super::encode_nop()),
-            "all one-word relocation placeholders must be patched"
-        );
-        assert!(
-            code.len() <= 128,
-            "minimal literal/call code unexpectedly retained relocation padding: {} bytes",
-            code.len()
-        );
-    }
-
-    #[test]
-    fn parameterized_entrypoint_emits_one_argument_record_decode() {
-        let source = r#"
-seiyaku ArgumentDecode {
-  kotoage fn run(int count, Name label, bytes payload) -> int authorize("Entry") {
-    let _label = label;
-    let _payload = payload;
-    return count;
-  }
-}
-"#;
-        let bytes = test_mode_compiler()
-            .compile_source(source)
-            .expect("compile parameterized entrypoint");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse argument program metadata");
-        let words = bytes[parsed.code_offset..]
-            .chunks_exact(4)
-            .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("instruction word")))
-            .collect::<Vec<_>>();
-
-        let record_decodes = words
-            .iter()
-            .filter(|word| {
-                instruction::wide::opcode(**word) == instruction::wide::system::SYSTEM
-                    && encoding::wide::decode_syscallx(**word)
-                        == syscalls::SYSCALL_DECODE_ARGUMENT_RECORD
-            })
-            .count();
-        assert_eq!(record_decodes, 1, "public payload must be decoded once");
-
-        let typed_getters = [
-            syscalls::SYSCALL_JSON_GET_INT,
-            syscalls::SYSCALL_JSON_GET_DECIMAL,
-            syscalls::SYSCALL_JSON_GET_QUANTITY,
-            syscalls::SYSCALL_JSON_GET_JSON,
-            syscalls::SYSCALL_JSON_GET_NAME,
-            syscalls::SYSCALL_JSON_GET_ACCOUNT_ID,
-            syscalls::SYSCALL_JSON_GET_NFT_ID,
-            syscalls::SYSCALL_JSON_GET_BLOB_HEX,
-            syscalls::SYSCALL_JSON_GET_ASSET_DEFINITION_ID,
-        ];
-        assert!(words.iter().all(|word| {
-            instruction::wide::opcode(*word) != instruction::wide::system::SYSTEM
-                || !typed_getters.contains(&encoding::wide::decode_syscallx(*word))
-        }));
-    }
-
-    #[test]
-    fn sum_type_join_fallbacks_do_not_become_false_constant_facts() {
-        let source = r#"
-seiyaku SumJoinFacts {
-  view fn run(Option<int> maybe, Result<int, bool> outcome) -> int {
-    return maybe.unwrap_or(0) + outcome.unwrap_or(0);
-  }
-}
-"#;
-        let bytes = test_mode_compiler()
-            .compile_source(source)
-            .expect("compile sum-type join fixture");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse sum-type join metadata");
-        let add_count = bytes[parsed.code_offset..]
-            .chunks_exact(4)
-            .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("instruction word")))
-            .filter(|word| {
-                instruction::wide::opcode(*word) == instruction::wide::system::SYSTEM
-                    && encoding::wide::decode_syscallx(*word) == syscalls::SYSCALL_INT_ADD
-            })
-            .count();
-        assert_eq!(
-            add_count, 1,
-            "dynamic Option/Result joins must retain the checked source addition"
-        );
-    }
-
-    #[test]
-    fn mint_trigger_takes_amount_from_one_typed_argument_record() {
-        let source = include_str!("samples/mint_rose_trigger.ko");
-        let output = test_mode_compiler()
-            .compile_source_output(source, None)
-            .expect("compile typed mint trigger callback");
-        let bytes = output.artifact;
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse trigger metadata");
-        assert!(
-            parsed.contract_interface.is_none(),
-            "local test harness must keep its interface in the sidecar"
-        );
-        let run = output
-            .contract_interface
-            .entrypoints
-            .iter()
-            .find(|entrypoint| entrypoint.name == "run")
-            .expect("run callback descriptor");
-        let schema = run
-            .argument_schema
-            .as_ref()
-            .expect("typed trigger argument schema");
-        assert_eq!(schema.fields.len(), 1);
-        assert_eq!(schema.fields[0].name, "val");
-        assert!(matches!(
-            schema.fields[0].ty.nodes.as_slice(),
-            [ivm_abi::entrypoint::EntrypointValueTypeNodeV1::Leaf(
-                ivm_abi::entrypoint::EntrypointValueKindV1::Quantity
-            )]
-        ));
-
-        let words = bytes[parsed.code_offset..]
-            .chunks_exact(4)
-            .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("instruction word")))
-            .collect::<Vec<_>>();
-        let record_decodes = words
-            .iter()
-            .filter(|word| {
-                instruction::wide::opcode(**word) == instruction::wide::system::SYSTEM
-                    && encoding::wide::decode_syscallx(**word)
-                        == syscalls::SYSCALL_DECODE_ARGUMENT_RECORD
-            })
-            .count();
-        assert_eq!(record_decodes, 1, "trigger arguments must be decoded once");
-        assert!(words.iter().all(|word| {
-            instruction::wide::opcode(*word) != instruction::wide::system::SYSTEM
-                || encoding::wide::decode_syscallx(*word) != syscalls::SYSCALL_JSON_GET_QUANTITY
-        }));
-    }
-
-    fn call_graph_function(name: &str, instructions: Vec<ir::Instr>) -> ir::Function {
-        ir::Function {
-            name: name.to_owned(),
-            params: Vec::new(),
-            blocks: vec![ir::BasicBlock {
-                label: ir::Label(0),
-                instrs: instructions,
-                terminator: ir::Terminator::Return(None),
-            }],
-            entry: ir::Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        }
-    }
-
-    fn direct_call(callee: &str) -> ir::Instr {
-        ir::Instr::Call {
-            callee: callee.to_owned(),
-            args: Vec::new(),
-            dest: None,
-        }
-    }
-
-    #[test]
-    fn access_hints_propagate_transitively_through_helper_calls() {
-        let program = ir::Program {
-            functions: vec![
-                call_graph_function("entry", vec![direct_call("middle")]),
-                call_graph_function("middle", vec![direct_call("leaf")]),
-                call_graph_function("leaf", Vec::new()),
-            ],
-        };
-        let mut access_sets = vec![super::AccessSets::default(); 3];
-        access_sets[2].reads.insert("state:secret".to_owned());
-        access_sets[2]
-            .writes
-            .insert(super::STATE_WILDCARD_KEY.to_owned());
-        let mut hint_skips = vec![IndexSet::new(); 3];
-        hint_skips[2].insert(super::HINT_SKIP_DYNAMIC_STATE_PATH.to_owned());
-
-        super::propagate_transitive_access_hints(&program, &mut access_sets, &mut hint_skips);
-
-        for index in [0, 1] {
-            assert!(access_sets[index].reads.contains("state:secret"));
-            assert!(
-                access_sets[index]
-                    .writes
-                    .contains(super::STATE_WILDCARD_KEY)
-            );
-            assert!(
-                hint_skips[index].contains(super::HINT_SKIP_DYNAMIC_STATE_PATH),
-                "callee incompleteness must propagate to caller {index}"
-            );
-        }
-    }
-
-    #[test]
-    fn access_hint_fixed_point_handles_recursive_ir_cycles() {
-        let program = ir::Program {
-            functions: vec![
-                call_graph_function("left", vec![direct_call("right")]),
-                call_graph_function("right", vec![direct_call("left")]),
-            ],
-        };
-        let mut access_sets = vec![super::AccessSets::default(); 2];
-        access_sets[0].reads.insert("state:left".to_owned());
-        access_sets[1].writes.insert("state:right".to_owned());
-        let mut hint_skips = vec![IndexSet::new(); 2];
-
-        super::propagate_transitive_access_hints(&program, &mut access_sets, &mut hint_skips);
-
-        for access in &access_sets {
-            assert!(access.reads.contains("state:left"));
-            assert!(access.writes.contains("state:right"));
-        }
-    }
-
-    #[test]
-    fn unresolved_and_indirect_calls_are_conservative() {
-        let program = ir::Program {
-            functions: vec![
-                call_graph_function("unresolved", vec![direct_call("missing")]),
-                call_graph_function(
-                    "indirect",
-                    vec![ir::Instr::InvokeEntrypointAs {
-                        dest: Some(ir::Temp(0)),
-                        actor: ir::Temp(1),
-                        entrypoint: ir::Temp(2),
-                        payload: ir::Temp(3),
-                        returns_pointer: false,
-                    }],
-                ),
-            ],
-        };
-        let mut access_sets = vec![super::AccessSets::default(); 2];
-        let mut hint_skips = vec![IndexSet::new(); 2];
-
-        super::propagate_transitive_access_hints(&program, &mut access_sets, &mut hint_skips);
-
-        for access_set in &access_sets {
-            assert!(access_set.reads.contains(super::GLOBAL_WILDCARD_KEY));
-            assert!(access_set.writes.contains(super::GLOBAL_WILDCARD_KEY));
-        }
-        assert!(hint_skips[0].contains(super::HINT_SKIP_INTERNAL_CALL_TARGET));
-        assert!(hint_skips[1].contains(super::HINT_SKIP_CONTRACT_CALL_TARGET));
-    }
-
-    #[test]
-    fn entrypoint_hints_include_access_hidden_behind_helper_chain() {
-        let source = r#"
-seiyaku HelperAccess {
-  state int counter;
-
-  hajimari() { counter = 0; }
-
-  fn leaf() { counter = 1; }
-  fn middle() { leaf(); }
-  kotoage fn run()  authorize("Entry") { middle(); }
-}
-"#;
-        let output = test_mode_compiler()
-            .compile_source_output(source, None)
-            .expect("compile helper-hidden state access");
-        assert!(
-            ProgramMetadata::parse(&output.artifact)
-                .expect("parse artifact")
-                .contract_interface
-                .is_none(),
-            "local test harness must keep its interface in the sidecar"
-        );
-        let run = output
-            .contract_interface
-            .entrypoints
-            .into_iter()
-            .find(|entry| entry.name == "run")
-            .expect("run entrypoint");
-
-        assert!(run.write_keys.contains(&"state:counter".to_owned()));
-        assert_eq!(run.access_hints_complete, Some(true));
-        assert!(run.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn entrypoint_hints_inherit_helper_incompleteness() {
-        let source = r#"
-seiyaku HelperAccess {
-  fn leaf(bytes path) { let value = state::get(path); }
-  kotoage fn run(bytes path)  authorize("Entry") { leaf(path); }
-}
-"#;
-        let output = test_mode_compiler()
-            .compile_source_output(source, None)
-            .expect("compile helper-hidden dynamic access");
-        assert!(
-            ProgramMetadata::parse(&output.artifact)
-                .expect("parse artifact")
-                .contract_interface
-                .is_none(),
-            "local test harness must keep its interface in the sidecar"
-        );
-        let run = output
-            .contract_interface
-            .entrypoints
-            .into_iter()
-            .find(|entry| entry.name == "run")
-            .expect("run entrypoint");
-
-        assert_eq!(run.access_hints_complete, Some(false));
-        assert!(
-            run.access_hints_skipped
-                .contains(&super::HINT_SKIP_DYNAMIC_STATE_PATH.to_owned())
-        );
-    }
-
-    #[test]
-    fn unknown_state_path_call_before_literal_keeps_helper_hints_conservative() {
-        let source = r#"
-seiyaku HelperAccess {
-  fn leaf(bytes path) { let value = state::get(path); }
-  kotoage fn dynamic(bytes path) authorize("Entry") { leaf(path); }
-  kotoage fn literal() authorize("Entry") {
-    leaf(Name::parse("Counters").path(1));
-  }
-}
-"#;
-        let output = test_mode_compiler()
-            .compile_source_output(source, None)
-            .expect("compile mixed dynamic/literal helper calls");
-
-        for name in ["dynamic", "literal"] {
-            let entrypoint = output
-                .contract_interface
-                .entrypoints
-                .iter()
-                .find(|entry| entry.name == name)
-                .unwrap_or_else(|| panic!("missing {name} entrypoint"));
-            assert_eq!(
-                entrypoint.read_keys,
-                vec![
-                    super::STATE_WILDCARD_KEY.to_owned(),
-                    format!("state:{}", ir::TEST_TRIGGER_EVENT_OVERRIDE_KEY),
-                ],
-                "the dynamic fallback must not hide the compiler-owned test-input read"
-            );
-            assert_eq!(entrypoint.access_hints_complete, Some(false));
-            assert!(
-                entrypoint
-                    .access_hints_skipped
-                    .contains(&super::HINT_SKIP_DYNAMIC_STATE_PATH.to_owned())
-            );
-        }
-    }
-
-    #[test]
-    fn encode_addi_rejects_out_of_range_immediate() {
-        let imm = (WIDE_IMM_MAX + 1) as i16;
-        assert!(super::encode_addi(1, 1, imm).is_err());
-    }
-
-    #[test]
-    fn parallel_abi_moves_preserve_cycles_and_are_deterministic() {
-        let moves = vec![(10, 11), (11, 12), (12, 10), (13, 14)];
-        let mut code = Vec::new();
-        emit_parallel_register_moves(&mut code, moves.clone(), 27)
-            .expect("emit parallel ABI move cycle");
-        let mut second = Vec::new();
-        emit_parallel_register_moves(&mut second, moves, 27)
-            .expect("repeat parallel ABI move cycle");
-        assert_eq!(code, second);
-
-        let mut registers = [0u64; 32];
-        registers[10] = 10;
-        registers[11] = 11;
-        registers[12] = 12;
-        registers[13] = 13;
-        registers[14] = 14;
-        for word in code.chunks_exact(4) {
-            let word = u32::from_le_bytes(word.try_into().expect("instruction word"));
-            let (opcode, destination, source, immediate) = encoding::wide::decode_ri(word);
-            assert_eq!(opcode, instruction::wide::arithmetic::ADDI);
-            assert_eq!(immediate, 0);
-            registers[usize::from(destination)] = registers[usize::from(source)];
-        }
-        assert_eq!(registers[10], 11);
-        assert_eq!(registers[11], 12);
-        assert_eq!(registers[12], 10);
-        assert_eq!(registers[13], 14);
-    }
-
-    #[test]
-    fn private_numeric_valcom_staging_preserves_cross_aliased_operands() {
-        let mut code = Vec::new();
-        emit_private_numeric_valcom_arguments(&mut code, 11, 10, 29)
-            .expect("stage cross-aliased private commitment operands");
-
-        let mut registers = [0u64; 32];
-        registers[10] = 101;
-        registers[11] = 202;
-        for word in code.chunks_exact(4) {
-            let (opcode, destination, source, immediate) = encoding::wide::decode_ri(
-                u32::from_le_bytes(word.try_into().expect("instruction word")),
-            );
-            assert_eq!(opcode, instruction::wide::arithmetic::ADDI);
-            assert_eq!(immediate, 0);
-            registers[usize::from(destination)] = registers[usize::from(source)];
-        }
-        assert_eq!(registers[10], 202);
-        assert_eq!(registers[11], 101);
-    }
-
-    #[test]
-    fn get_private_input_staging_preserves_index_aliased_with_kind_register() {
-        for kind in [
-            ivm_abi::private_input::PrivateInputKindV1::Int,
-            ivm_abi::private_input::PrivateInputKindV1::Decimal,
-            ivm_abi::private_input::PrivateInputKindV1::Quantity,
-        ] {
-            let mut code = Vec::new();
-            emit_get_private_input_arguments(&mut code, 11, kind, 29)
-                .expect("stage private-input index and kind");
-
-            let mut registers = [0u64; 32];
-            registers[11] = 37;
-            for word in code.chunks_exact(4) {
-                let (opcode, destination, source, immediate) = encoding::wide::decode_ri(
-                    u32::from_le_bytes(word.try_into().expect("instruction word")),
-                );
-                assert_eq!(opcode, instruction::wide::arithmetic::ADDI);
-                registers[usize::from(destination)] =
-                    registers[usize::from(source)].wrapping_add_signed(i64::from(immediate));
-            }
-            assert_eq!(registers[10], 37);
-            assert_eq!(registers[11], kind.tag());
-        }
-    }
-
-    #[test]
-    fn private_numeric_staging_rejects_reserved_scratch_aliases_without_emitting_code() {
-        let mut commitment_code = Vec::new();
-        let commitment_error =
-            emit_private_numeric_valcom_arguments(&mut commitment_code, 29, 10, 29)
-                .expect_err("commitment source must not alias staging scratch");
-        assert!(commitment_error.contains("reserved scratch register"));
-        assert!(commitment_code.is_empty());
-
-        let mut private_input_code = Vec::new();
-        let private_input_error = emit_get_private_input_arguments(
-            &mut private_input_code,
-            29,
-            ivm_abi::private_input::PrivateInputKindV1::Int,
-            29,
-        )
-        .expect_err("private-input index must not alias staging scratch");
-        assert!(private_input_error.contains("reserved scratch register"));
-        assert!(private_input_code.is_empty());
-    }
-
-    #[test]
-    fn encode_load64_rejects_out_of_range_offset() {
-        let imm = (WIDE_IMM_MAX + 1) as i16;
-        assert!(super::encode_load64_rv(1, 2, imm).is_err());
-    }
-
-    #[test]
-    fn encode_store64_rejects_out_of_range_offset() {
-        let imm = (WIDE_IMM_MAX + 1) as i16;
-        assert!(super::encode_store64_rv(1, 2, imm).is_err());
-    }
-
-    #[test]
-    fn encode_branch_rejects_unaligned_offsets() {
-        assert!(super::encode_branch_rv(0x0, 1, 2, 2).is_err());
-    }
-
-    #[test]
-    fn encode_jal_rejects_unaligned_offsets() {
-        assert!(super::encode_jal(0, 2).is_err());
-    }
-
-    #[test]
-    fn emit_load64_requires_scratch_when_rd_equals_base() {
-        let mut code = Vec::new();
-        let fixups = LiteralFixups::default();
-        let err = emit_load64(&mut code, &fixups, 5, 5, 0, None).unwrap_err();
-        assert!(err.contains("emit_load64 requires scratch"));
-    }
-
-    #[test]
-    fn emit_store64_requires_distinct_scratch() {
-        let mut code = Vec::new();
-        let fixups = LiteralFixups::default();
-        let err = emit_store64(&mut code, &fixups, 5, 6, 256, 5).unwrap_err();
-        assert!(err.contains("emit_store64 scratch"));
-    }
-
-    #[test]
-    fn decode_hex_or_raw_bytes_accepts_hex_prefix() {
-        let bytes = super::decode_hex_or_raw_bytes("0x0a0b").expect("hex literal");
-        assert_eq!(bytes, vec![0x0a, 0x0b]);
-    }
-
-    #[test]
-    fn decode_hex_or_raw_bytes_preserves_raw_text() {
-        let bytes = super::decode_hex_or_raw_bytes("raw").expect("raw literal");
-        assert_eq!(bytes, b"raw".to_vec());
-    }
-
-    #[test]
-    fn unary_neg_emits_exact_int_syscall() {
-        let src = r#"
-seiyaku NegTest {
-  kotoage fn neg(int x) -> int authorize("Entry") {
-    return -x;
-  }
-}
-"#;
-        let compiler = test_mode_compiler();
-        let bytes = compiler.compile_source(src).expect("compile neg");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let mut found = false;
-        for chunk in bytes[parsed.code_offset..].chunks_exact(4) {
-            let word = u32::from_le_bytes(<[u8; 4]>::try_from(chunk).unwrap());
-            if instruction::wide::opcode(word) == instruction::wide::system::SYSTEM
-                && encoding::wide::decode_syscallx(word) == syscalls::SYSCALL_INT_NEG
-            {
-                found = true;
-                break;
-            }
-        }
-        assert!(found, "expected INT_NEG syscall in compiled code");
-    }
-
-    #[test]
-    fn signed_comparison_plans_match_i64_ordering_boundaries() {
-        let values = [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX];
-        for op in [BinaryOp::Lt, BinaryOp::Le, BinaryOp::Gt, BinaryOp::Ge] {
-            for left in values {
-                for right in values {
-                    let expected = match op {
-                        BinaryOp::Lt => left < right,
-                        BinaryOp::Le => left <= right,
-                        BinaryOp::Gt => left > right,
-                        BinaryOp::Ge => left >= right,
-                        _ => unreachable!(),
-                    };
-                    let register = |index| match index {
-                        0 => left,
-                        1 => right,
-                        _ => panic!("unexpected comparison-plan register {index}"),
-                    };
-                    let (cmp_left, cmp_right, invert) =
-                        super::signed_compare_plan(op, 0, 1).expect("signed comparison plan");
-                    let comparison = register(cmp_left) < register(cmp_right);
-                    assert_eq!(
-                        comparison ^ invert,
-                        expected,
-                        "value plan mismatch for {left} {op:?} {right}"
-                    );
-
-                    let (funct3, branch_left, branch_right) =
-                        super::signed_branch_plan(op, 0, 1).expect("signed branch plan");
-                    let branch = match funct3 {
-                        0x4 => register(branch_left) < register(branch_right),
-                        0x5 => register(branch_left) >= register(branch_right),
-                        _ => panic!("unexpected signed branch selector {funct3}"),
-                    };
-                    assert_eq!(
-                        branch, expected,
-                        "branch plan mismatch for {left} {op:?} {right}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn adaptive_int_comparisons_use_exact_numeric_syscalls() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-view fn less(int a, int b) -> bool { return a < b; }
-view fn less_equal(int a, int b) -> bool { return a <= b; }
-view fn greater(int a, int b) -> bool { return a > b; }
-view fn greater_equal(int a, int b) -> bool { return a >= b; }
-view fn branch(int a, int b) -> int {
-  if a < b { return 1; }
-  if a >= b { return 2; }
-  return 3;
-}
-
-}
-"#;
-        let bytes = test_mode_compiler()
-            .compile_source(src)
-            .expect("compile signed comparisons");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let words = bytes[parsed.code_offset..]
-            .chunks_exact(4)
-            .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("instruction word")))
-            .collect::<Vec<_>>();
-
-        for syscall in [
-            syscalls::SYSCALL_INT_LT,
-            syscalls::SYSCALL_INT_LE,
-            syscalls::SYSCALL_INT_GT,
-            syscalls::SYSCALL_INT_GE,
-        ] {
-            assert!(
-                words.iter().any(|word| {
-                    instruction::wide::opcode(*word) == instruction::wide::system::SYSTEM
-                        && encoding::wide::decode_syscallx(*word) == syscall
-                }),
-                "missing exact adaptive-int comparison syscall {}",
-                syscalls::syscall_name(syscall).unwrap_or("UNKNOWN")
-            );
-        }
-        assert!(
-            words.iter().all(|word| {
-                !matches!(
-                    instruction::wide::opcode(*word),
-                    instruction::wide::arithmetic::SLT
-                        | instruction::wide::control::BLT
-                        | instruction::wide::control::BGE
-                        | instruction::wide::arithmetic::SUB
-                        | instruction::wide::arithmetic::SRA
-                )
-            }),
-            "adaptive int pointers must never enter scalar signed comparison opcodes"
-        );
-    }
-
-    #[test]
-    fn logical_operators_emit_control_flow_instead_of_eager_bitwise_ops() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-fn rhs() -> bool { return true; }
-view fn both(bool value) -> bool { return value && rhs(); }
-view fn either(bool value) -> bool { return value || rhs(); }
-
-}
-"#;
-        let bytes = test_mode_compiler()
-            .compile_source(src)
-            .expect("compile short-circuit expressions");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let opcodes = bytes[parsed.code_offset..]
-            .chunks_exact(4)
-            .map(|chunk| {
-                instruction::wide::opcode(u32::from_le_bytes(
-                    chunk.try_into().expect("instruction word"),
-                ))
-            })
-            .collect::<Vec<_>>();
-
-        assert!(
-            opcodes.contains(&instruction::wide::control::BNE),
-            "logical expressions must branch before the right-hand side"
-        );
-        assert!(
-            !opcodes.contains(&instruction::wide::arithmetic::AND),
-            "logical && must not compile to eager bitwise AND"
-        );
-        assert!(
-            !opcodes.contains(&instruction::wide::arithmetic::OR),
-            "logical || must not compile to eager bitwise OR"
-        );
-    }
-
-    #[test]
-    fn get_quantity_emits_typed_option_quantity_syscall() {
-        let src = r#"
-seiyaku JsonNumericTest {
-  view fn run(Json ev) {
-    let Option<quantity> value = ev.get_quantity(Name::parse("value"));
-  }
-}
-"#;
-        let compiler = test_mode_compiler();
-        let bytes = compiler.compile_source(src).expect("compile get_quantity");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let needle = encoding::wide::encode_syscallx(ivm_abi::syscalls::SYSCALL_JSON_GET_QUANTITY)
-            .to_le_bytes();
-        assert!(
-            bytes[parsed.code_offset..]
-                .windows(needle.len())
-                .any(|window| window == needle),
-            "expected JSON_GET_QUANTITY syscall in compiled code"
-        );
-    }
-
-    #[test]
-    fn get_asset_definition_id_emits_asset_definition_syscall() {
-        let src = r#"
-seiyaku JsonAssetDefinitionTest {
-  view fn run(Json ev) {
-    let _asset = ev.get_asset_definition_id(Name::parse("asset_definition_id"));
-  }
-}
-"#;
-        let compiler = test_mode_compiler();
-        let bytes = compiler
-            .compile_source(src)
-            .expect("compile get_asset_definition_id");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            ivm_abi::syscalls::SYSCALL_JSON_GET_ASSET_DEFINITION_ID as u8,
-        )
-        .to_le_bytes();
-        assert!(
-            bytes[parsed.code_offset..]
-                .windows(needle.len())
-                .any(|window| window == needle),
-            "expected JSON_GET_ASSET_DEFINITION_ID syscall in compiled code"
-        );
-    }
-
-    #[test]
-    fn native_escrow_builtins_emit_escrow_syscalls() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-kotoage fn main() authorize("CompilerFixture") {
-  let evidence = b"00";
-  ledger::escrow::open_offer(
-    offer: Name::parse("aitai_offer"),
-    asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"),
-    amount: 10,
-    evidence: evidence,
-  );
-  ledger::escrow::accept(Name::parse("aitai_offer"));
-  ledger::escrow::mark_payment_sent(Name::parse("aitai_offer"));
-  ledger::escrow::release(Name::parse("aitai_offer"));
-  ledger::escrow::cancel(Name::parse("aitai_offer"));
-  ledger::escrow::open_dispute(Name::parse("aitai_offer"), evidence);
-  ledger::escrow::resolve_dispute(
-    offer: Name::parse("aitai_offer"),
-    buyer_amount: 6,
-    seller_amount: 4,
-    evidence: evidence,
-  );
-  ledger::escrow::open_offer(
-    offer: Name::parse("aitai_offer_call"),
-    asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"),
-    amount: 11,
-    evidence: evidence,
-  );
-  ledger::escrow::accept(Name::parse("aitai_offer_call"));
-  ledger::escrow::mark_payment_sent(Name::parse("aitai_offer_call"));
-  ledger::escrow::release(Name::parse("aitai_offer_call"));
-  ledger::escrow::cancel(Name::parse("aitai_offer_call"));
-  ledger::escrow::open_dispute(Name::parse("aitai_offer_call"), evidence);
-  ledger::escrow::resolve_dispute(
-    offer: Name::parse("aitai_offer_call"),
-    buyer_amount: 7,
-    seller_amount: 4,
-    evidence: evidence,
-  );
-}
-
-}
-"#;
-        let compiler = test_mode_compiler();
-        let bytes = compiler
-            .compile_source(src)
-            .expect("compile native escrow builtins");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        for (syscall, label) in [
-            (
-                ivm_abi::syscalls::SYSCALL_ESCROW_OPEN_OFFER,
-                "ESCROW_OPEN_OFFER",
-            ),
-            (ivm_abi::syscalls::SYSCALL_ESCROW_ACCEPT, "ESCROW_ACCEPT"),
-            (
-                ivm_abi::syscalls::SYSCALL_ESCROW_MARK_PAYMENT_SENT,
-                "ESCROW_MARK_PAYMENT_SENT",
-            ),
-            (ivm_abi::syscalls::SYSCALL_ESCROW_RELEASE, "ESCROW_RELEASE"),
-            (ivm_abi::syscalls::SYSCALL_ESCROW_CANCEL, "ESCROW_CANCEL"),
-            (
-                ivm_abi::syscalls::SYSCALL_ESCROW_OPEN_DISPUTE,
-                "ESCROW_OPEN_DISPUTE",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_ESCROW_RESOLVE_DISPUTE,
-                "ESCROW_RESOLVE_DISPUTE",
-            ),
-        ] {
-            let needle = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                u8::try_from(syscall).expect("escrow syscall id fits in u8"),
-            )
-            .to_le_bytes();
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "expected {label} syscall in compiled code"
-            );
-        }
-    }
-
-    #[test]
-    fn native_anonymous_escrow_builtins_emit_escrow_syscalls() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-kotoage fn main() authorize("CompilerFixture") {
-  let request = b"00";
-  let evidence = b"01";
-  ledger::escrow::anonymous::open_offer(request);
-  ledger::escrow::anonymous::accept(Name::parse("shielded_offer"));
-  ledger::escrow::anonymous::mark_payment_sent(Name::parse("shielded_offer"));
-  ledger::escrow::anonymous::release(request);
-  ledger::escrow::anonymous::cancel(request);
-  ledger::escrow::anonymous::open_dispute(Name::parse("shielded_offer"), evidence);
-  ledger::escrow::anonymous::resolve_dispute(request);
-  ledger::escrow::anonymous::open_offer(request);
-  ledger::escrow::anonymous::accept(Name::parse("shielded_offer_call"));
-  ledger::escrow::anonymous::mark_payment_sent(Name::parse("shielded_offer_call"));
-  ledger::escrow::anonymous::release(request);
-  ledger::escrow::anonymous::cancel(request);
-  ledger::escrow::anonymous::open_dispute(Name::parse("shielded_offer_call"), evidence);
-  ledger::escrow::anonymous::resolve_dispute(request);
-}
-
-}
-"#;
-        let compiler = test_mode_compiler();
-        let bytes = compiler
-            .compile_source(src)
-            .expect("compile native anonymous escrow builtins");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        for (syscall, label) in [
-            (
-                ivm_abi::syscalls::SYSCALL_ANONYMOUS_ESCROW_OPEN_OFFER,
-                "ANONYMOUS_ESCROW_OPEN_OFFER",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_ANONYMOUS_ESCROW_ACCEPT,
-                "ANONYMOUS_ESCROW_ACCEPT",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_ANONYMOUS_ESCROW_MARK_PAYMENT_SENT,
-                "ANONYMOUS_ESCROW_MARK_PAYMENT_SENT",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_ANONYMOUS_ESCROW_RELEASE,
-                "ANONYMOUS_ESCROW_RELEASE",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_ANONYMOUS_ESCROW_CANCEL,
-                "ANONYMOUS_ESCROW_CANCEL",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_ANONYMOUS_ESCROW_OPEN_DISPUTE,
-                "ANONYMOUS_ESCROW_OPEN_DISPUTE",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_ANONYMOUS_ESCROW_RESOLVE_DISPUTE,
-                "ANONYMOUS_ESCROW_RESOLVE_DISPUTE",
-            ),
-        ] {
-            let needle = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                u8::try_from(syscall).expect("anonymous escrow syscall id fits in u8"),
-            )
-            .to_le_bytes();
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "expected {label} syscall in compiled code"
-            );
-        }
-    }
-
-    #[test]
-    fn native_escrow_builtins_report_literal_access_hints() {
-        let asset_def = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-
-kotoage fn main() authorize("EscrowAdmin") {{
-  let evidence = b"00";
-  ledger::escrow::open_offer(
-    offer: Name::parse("aitai_offer"),
-    asset_definition: AssetDefinitionId::parse("{asset_def}"),
-    amount: 10,
-    evidence: evidence,
-  );
-  ledger::escrow::accept(Name::parse("aitai_offer"));
-  ledger::escrow::mark_payment_sent(Name::parse("aitai_offer"));
-  ledger::escrow::release(Name::parse("aitai_offer"));
-  ledger::escrow::cancel(Name::parse("aitai_offer"));
-  ledger::escrow::open_dispute(Name::parse("aitai_offer"), evidence);
-  ledger::escrow::resolve_dispute(
-    offer: Name::parse("aitai_offer"),
-    buyer_amount: 6,
-    seller_amount: 4,
-    evidence: evidence,
-  );
-}}
-
-}}
-"#
-        );
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile native escrow access hints");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected native escrow access hints");
-        let escrow_hash = kotodama_escrow_hex("aitai_offer");
-        for key in [
-            format!("escrow_id:{escrow_hash}"),
-            format!("asset_escrow:{escrow_hash}"),
-            format!("asset_def:{asset_def}"),
-            format!("asset:{asset_def}:$authority"),
-        ] {
-            assert!(hints.read_keys.contains(&key), "missing read key {key}");
-            assert!(hints.write_keys.contains(&key), "missing write key {key}");
-        }
-        assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-        assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn named_anonymous_escrow_builtins_report_literal_access_hints() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-kotoage fn main() authorize("EscrowAdmin") {
-  let evidence = b"01";
-  ledger::escrow::anonymous::accept(Name::parse("shielded_offer"));
-  ledger::escrow::anonymous::mark_payment_sent(Name::parse("shielded_offer"));
-  ledger::escrow::anonymous::open_dispute(Name::parse("shielded_offer"), evidence);
-}
-
-}
-"#;
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile anonymous escrow access hints");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected anonymous escrow access hints");
-        let escrow_hash = kotodama_escrow_hex("shielded_offer");
-        for key in [
-            format!("escrow_id:{escrow_hash}"),
-            format!("anonymous_asset_escrow:{escrow_hash}"),
-        ] {
-            assert!(hints.read_keys.contains(&key), "missing read key {key}");
-            assert!(hints.write_keys.contains(&key), "missing write key {key}");
-        }
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn literal_anonymous_escrow_request_reports_access_hints() {
-        use iroha_data_model::{
-            asset::AssetDefinitionId,
-            isi::escrow::OpenAnonymousAssetEscrow,
-            proof::{ProofAttachment, ProofBox, VerifyingKeyId},
-        };
-
-        let asset_def: AssetDefinitionId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
-            .parse()
-            .expect("asset definition");
-        let escrow_name: iroha_data_model::name::Name =
-            "shielded_offer".parse().expect("escrow name");
-        let escrow_id = iroha_data_model::escrow::EscrowId::from_kotodama_name(&escrow_name);
-        let backend = "halo2/ipa/poly-open".to_string();
-        let proof = ProofAttachment::new_ref(
-            backend.clone(),
-            ProofBox::new(backend.clone(), vec![1, 2, 3]),
-            VerifyingKeyId::new(backend, "escrow_vk"),
-        );
-        let request = OpenAnonymousAssetEscrow::new(
-            escrow_id,
-            asset_def.clone(),
-            vec![[0x11; 32]],
-            [0x22; 32],
-            proof,
-            None,
-        );
-        let payload = norito::to_bytes(&request).expect("encode anonymous escrow request");
-        let payload_literal = kotodama_bytes_literal(&payload);
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-
-kotoage fn main() authorize("EscrowAdmin") {{
-  ledger::escrow::anonymous::open_offer(b"{payload_literal}");
-}}
-
-}}
-"#
-        );
-
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile literal anonymous escrow request");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected anonymous request access hints");
-        let escrow_hash = kotodama_escrow_hex("shielded_offer");
-        for key in [
-            format!("escrow_id:{escrow_hash}"),
-            format!("anonymous_asset_escrow:{escrow_hash}"),
-            format!("zk_asset:{asset_def}"),
-        ] {
-            assert!(hints.read_keys.contains(&key), "missing read key {key}");
-            assert!(hints.write_keys.contains(&key), "missing write key {key}");
-        }
-        let asset_def_key = format!("asset_def:{asset_def}");
-        assert!(
-            hints.read_keys.contains(&asset_def_key),
-            "missing read key {asset_def_key}"
-        );
-        assert!(
-            !hints.write_keys.contains(&asset_def_key),
-            "anonymous escrow open should not write asset definition key {asset_def_key}"
-        );
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn escrow_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::escrow::open_offer(
-    offer: Name::parse("deal"),
-    asset_definition: Name::parse("rose"),
-    amount: 10,
-  );
-}
-
-}
-"#,
-                "ledger::escrow::open_offer expects (Name, AssetDefinitionId, quantity[, bytes evidence_hashes])",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::escrow::accept(1);
-}
-
-}
-"#,
-                "ledger::escrow::accept expects (Name)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::escrow::open_dispute(Name::parse("deal"), 1);
-}
-
-}
-"#,
-                "ledger::escrow::open_dispute expects (Name[, bytes evidence_hashes])",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::escrow::resolve_dispute(
-    offer: Name::parse("deal"),
-    buyer_amount: Name::parse("buyer"),
-    seller_amount: 4,
-  );
-}
-
-}
-"#,
-                "ledger::escrow::resolve_dispute expects (Name, quantity, quantity[, bytes evidence_hashes])",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::escrow::anonymous::open_offer(Name::parse("deal"));
-}
-
-}
-"#,
-                "ledger::escrow::anonymous::open_offer expects (bytes) Norito request payload",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::escrow::anonymous::accept(1);
-}
-
-}
-"#,
-                "ledger::escrow::anonymous::accept expects (Name)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::escrow::anonymous::open_dispute(Name::parse("deal"), 1);
-}
-
-}
-"#,
-                "ledger::escrow::anonymous::open_dispute expects (Name[, bytes evidence_hashes])",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse invalid escrow source");
-            let err = analyze(&parsed).expect_err("semantic analysis should reject escrow args");
-            assert!(
-                err.message.contains(expected),
-                "expected error containing {expected:?}, got {}",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn soracloud_envelopes_and_host_calls_are_not_source_apis() {
-        for source in [
-            "fn main(SoracloudRequest request) {}",
-            "fn main(SoracloudResponse response) {}",
-        ] {
-            let error = test_mode_compiler()
-                .compile_source(&format!("seiyaku CompilerFixture {{ {source} }}"))
-                .expect_err("opaque Soracloud capabilities must remain compiler-internal");
-            assert!(
-                error.contains("unknown type") || error.contains("unknown function or builtin"),
-                "unexpected Soracloud surface error: {error}"
-            );
-        }
-
-        assert_internal_source_names_rejected(&[
-            "soracloud_request",
-            "soracloud_response",
-            "soracloud::read_committed_state",
-            "soracloud::emit_state_mutation",
-            "soracloud::emit_mailbox_message",
-            "soracloud::append_journal",
-            "soracloud::publish_checkpoint",
-            "soracloud::read_secret",
-            "soracloud::read_credential",
-            "soracloud::egress_fetch",
-            "soracloud::read_config",
-            "soracloud::read_secret_envelope",
-        ]);
-    }
-
-    #[test]
-    fn static_account_multisig_admin_builtins_emit_exact_account_hints() {
-        let account = sample_account_literal();
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-
-kotoage fn main() authorize("CompilerFixture") {{
-  let account = AccountId::parse("{account}");
-  let signatory = Json::parse("\"ed012059C8A4DA1EBB5380F74ABA51F502714652FDCCE9611FAFB9904E4A3C4D382774\"");
-  ledger::account::add_signatory(account, signatory);
-  ledger::account::remove_signatory(account, signatory);
-  ledger::account::set_quorum(account, 2);
-}}
-
-}}
-"#
-        );
-        let compiler = test_mode_compiler();
-        let (bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile account multisig admin builtins");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        for (syscall, label) in [
-            (ivm_abi::syscalls::SYSCALL_ADD_SIGNATORY, "ADD_SIGNATORY"),
-            (
-                ivm_abi::syscalls::SYSCALL_REMOVE_SIGNATORY,
-                "REMOVE_SIGNATORY",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_SET_ACCOUNT_QUORUM,
-                "SET_ACCOUNT_QUORUM",
-            ),
-        ] {
-            let needle = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                u8::try_from(syscall).expect("account admin syscall id fits in u8"),
-            )
-            .to_le_bytes();
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "expected {label} syscall in compiled code"
-            );
-        }
-
-        let hints = manifest
-            .access_set_hints
-            .expect("expected static account multisig access hints");
-        assert!(hints.read_keys.contains(&format!("account:{account}")));
-        assert!(hints.write_keys.contains(&format!("account:{account}")));
-        assert!(!hints.read_keys.contains(&ACCOUNT_WILDCARD_KEY.to_string()));
-        assert!(!hints.write_keys.contains(&ACCOUNT_WILDCARD_KEY.to_string()));
-        assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-        assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-    }
-
-    #[test]
-    fn dynamic_account_quorum_emits_checked_conversion_and_scoped_account_hints() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-kotoage fn dynamic(AccountId account, int quorum) authorize("CompilerFixture") {
-  ledger::account::set_quorum(account, quorum);
-}
-
-}
-"#;
-        let compiler = test_mode_compiler();
-        let (bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile dynamic account quorum builtin");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        let set_quorum = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(ivm_abi::syscalls::SYSCALL_SET_ACCOUNT_QUORUM)
-                .expect("account quorum syscall id fits in u8"),
-        )
-        .to_le_bytes();
-        assert!(
-            code.windows(set_quorum.len())
-                .any(|window| window == set_quorum),
-            "expected SET_ACCOUNT_QUORUM syscall in compiled code"
-        );
-        let int_to_u64 = encoding::wide::encode_syscallx(ivm_abi::syscalls::SYSCALL_INT_TRY_TO_U64)
-            .to_le_bytes();
-        assert!(
-            code.windows(int_to_u64.len())
-                .any(|window| window == int_to_u64),
-            "dynamic quorum must use checked int-to-u64 conversion"
-        );
-
-        let hints = manifest
-            .access_set_hints
-            .expect("expected dynamic account quorum access hints");
-        assert!(hints.read_keys.contains(&ACCOUNT_WILDCARD_KEY.to_string()));
-        assert!(hints.write_keys.contains(&ACCOUNT_WILDCARD_KEY.to_string()));
-        assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-        assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-    }
-
-    #[test]
-    fn account_multisig_admin_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main(AccountId account) {
-  ledger::account::add_signatory(account, Name::parse("not_json"));
-}
-
-}
-"#,
-                "ledger::account::add_signatory expects (AccountId, Json)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main(AccountId account) {
-  ledger::account::set_quorum(account, Json::parse("{}"));
-}
-
-}
-"#,
-                "ledger::account::set_quorum expects (AccountId, int)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-fn main(AccountId account) { ledger::account::set_quorum(account, -1); }
-}
-"#,
-                "account quorum must be in the protocol range 1..=65535",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-fn main(AccountId account) { ledger::account::set_quorum(account, 0); }
-}
-"#,
-                "account quorum must be in the protocol range 1..=65535",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-fn main(AccountId account) { ledger::account::set_quorum(account, 65536); }
-}
-"#,
-                "account quorum must be in the protocol range 1..=65535",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-fn main(AccountId account) { ledger::account::set_quorum(account, 18446744073709551616); }
-}
-"#,
-                "account quorum must be in the protocol range 1..=65535",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err =
-                analyze(&parsed).expect_err("semantic analysis should reject account admin args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn account_balance_query_builtin_emits_balance_syscall_and_exact_reads() {
-        let account = sample_account_literal();
-        let asset_definition = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-
-view fn read() -> quantity {{
-  let account = AccountId::parse("{account}");
-  let asset = AssetDefinitionId::parse("{asset_definition}");
-  return ledger::asset::balance(account, asset);
-}}
-
-}}
-"#
-        );
-        let compiler = test_mode_compiler();
-        let (bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile account balance query builtin");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(ivm_abi::syscalls::SYSCALL_GET_ACCOUNT_BALANCE)
-                .expect("account balance syscall id fits in u8"),
-        )
-        .to_le_bytes();
-
-        assert!(
-            code.windows(needle.len()).any(|window| window == needle),
-            "expected GET_ACCOUNT_BALANCE syscall in compiled code"
-        );
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
-        let read = entrypoints
-            .iter()
-            .find(|entry| entry.name == "read")
-            .expect("read entrypoint");
-        assert_eq!(read.access_hints_complete, Some(true));
-        assert!(read.access_hints_skipped.is_empty());
-        assert!(read.write_keys.is_empty());
-        assert!(read.read_keys.contains(&format!("account:{account}")));
-        assert!(
-            read.read_keys
-                .contains(&format!("asset:{asset_definition}#{account}"))
-        );
-        assert!(
-            read.read_keys
-                .contains(&format!("asset_def:{asset_definition}"))
-        );
-    }
-
-    #[test]
-    fn account_balance_query_builtin_rejects_invalid_arguments() {
-        let parsed = parse(
-            r#"
-seiyaku CompilerFixture {
-
-fn main(AccountId account) {
-  let _balance = ledger::asset::balance(account, Name::parse("not_asset"));
-}
-
-}
-"#,
-        )
-        .expect("parse source");
-        let err =
-            analyze(&parsed).expect_err("semantic analysis should reject account balance args");
-        assert!(
-            err.message
-                .contains("ledger::asset::balance expects (AccountId, AssetDefinitionId)"),
-            "unexpected semantic error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn set_account_detail_builtin_emits_syscall_and_exact_access() {
-        let account = sample_account_literal();
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-
-kotoage fn main() authorize("CompilerFixture") {{
-  ledger::account::set_detail(
-    account: AccountId::parse("{account}"),
-    key: Name::parse("status"),
-    value: Json::parse("{{}}"),
-  );
-  ledger::account::set_detail(
-    account: AccountId::parse("{account}"),
-    key: Name::parse("mirror"),
-    value: Json::parse("{{}}"),
-  );
-}}
-
-}}
-"#
-        );
-        let compiler = test_mode_compiler();
-        let (bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile set_account_detail builtin");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        for (syscall, label) in [
-            (
-                ivm_abi::syscalls::SYSCALL_INPUT_PUBLISH_TLV,
-                "INPUT_PUBLISH_TLV",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_SET_ACCOUNT_DETAIL,
-                "SET_ACCOUNT_DETAIL",
-            ),
-        ] {
-            let needle = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                u8::try_from(syscall).expect("account-detail syscall id fits in u8"),
-            )
-            .to_le_bytes();
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "expected {label} syscall in compiled code"
-            );
-        }
-
-        let hints = manifest
-            .access_set_hints
-            .expect("expected account detail access hints");
-        assert!(hints.read_keys.contains(&format!("account:{account}")));
-        for key in ["status", "mirror"] {
-            let detail = format!("account.detail:{account}:{key}");
-            assert!(hints.read_keys.contains(&detail));
-            assert!(hints.write_keys.contains(&detail));
-        }
-        assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-        assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-    }
-
-    #[test]
-    fn set_account_detail_builtin_rejects_invalid_arguments() {
-        for (src, expected) in [
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main(AccountId account) {
-  ledger::account::set_detail(account: account, key: 1, value: Json::parse("{}"));
-}
-
-}
-"#,
-                "ledger::account::set_detail expects (AccountId, Name, Json)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main(AccountId account) {
-  ledger::account::set_detail(
-    account: account,
-    key: Name::parse("status"),
-    value: Name::parse("not_json"),
-  );
-}
-
-}
-"#,
-                "ledger::account::set_detail expects (AccountId, Name, Json)",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err =
-                analyze(&parsed).expect_err("semantic analysis should reject account detail args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn native_asset_operation_builtins_emit_syscalls_and_exact_access() {
-        let from = sample_account_id();
-        let to = sample_account_id_alt();
-        let from_literal = from.to_string();
-        let to_literal = to.to_string();
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let asset_definition =
-            iroha_data_model::asset::id::AssetDefinitionId::parse_address_literal(asset_literal)
-                .expect("asset definition literal");
-        let from_asset = iroha_data_model::asset::id::AssetId::with_scope(
-            asset_definition.clone(),
-            from.clone(),
-            AssetBalanceScope::Dataspace(iroha_data_model::nexus::DataSpaceId::UNIVERSAL),
-        );
-        let to_asset = iroha_data_model::asset::id::AssetId::with_scope(
-            asset_definition.clone(),
-            to.clone(),
-            AssetBalanceScope::Dataspace(iroha_data_model::nexus::DataSpaceId::UNIVERSAL),
-        );
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-
-kotoage fn main() authorize("CompilerFixture") {{
-  ledger::asset::transfer(source: AccountId::parse("{from_literal}"), destination: AccountId::parse("{to_literal}"), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 1, dataspace: DataSpaceId::parse("0"));
-  ledger::asset::mint(account: AccountId::parse("{to_literal}"), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 2);
-  ledger::asset::burn(account: AccountId::parse("{from_literal}"), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 1);
-  ledger::asset::transfer(source: AccountId::parse("{to_literal}"), destination: AccountId::parse("{from_literal}"), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 1, dataspace: DataSpaceId::parse("0"));
-  ledger::asset::mint(account: AccountId::parse("{from_literal}"), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 2);
-  ledger::asset::burn(account: AccountId::parse("{to_literal}"), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 1);
-}}
-
-}}
-"#
-        );
-        let compiler = test_mode_compiler();
-        let (bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile native asset operation builtins");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        for (syscall, label) in [
-            (
-                ivm_abi::syscalls::SYSCALL_TRANSFER_ASSET_SCOPED,
-                "TRANSFER_ASSET_SCOPED",
-            ),
-            (ivm_abi::syscalls::SYSCALL_MINT_ASSET, "MINT_ASSET"),
-            (ivm_abi::syscalls::SYSCALL_BURN_ASSET, "BURN_ASSET"),
-        ] {
-            let needle = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                u8::try_from(syscall).expect("asset operation syscall id fits in u8"),
-            )
-            .to_le_bytes();
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "expected {label} syscall in compiled code"
-            );
-        }
-
-        let literal_section = parsed.literal_section.expect("literal section");
-        let quantity_literal_indices = (0..literal_section.count)
-            .filter(|&index| {
-                let descriptor_start = literal_section.entries_start + index * 8;
-                let raw = u64::from_le_bytes(
-                    bytes[descriptor_start..descriptor_start + 8]
-                        .try_into()
-                        .expect("literal descriptor"),
-                );
-                let (kind, relative_offset) = crate::metadata::decode_literal_descriptor(raw)
-                    .expect("literal descriptor metadata");
-                if kind != crate::metadata::LiteralKindV1::PointerTlv {
-                    return false;
-                }
-                let literal_start = literal_section.start
-                    + usize::try_from(relative_offset).expect("literal offset fits usize");
-                let pointer_type = u16::from_be_bytes(
-                    bytes[literal_start..literal_start + 2]
-                        .try_into()
-                        .expect("pointer type id"),
-                );
-                pointer_type == PointerType::Quantity as u16
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(quantity_literal_indices.len(), 2, "amounts 1 and 2");
-        let quantity_loads = code
-            .chunks_exact(4)
-            .filter(|word| {
-                let word = u32::from_le_bytes((*word).try_into().expect("instruction word"));
-                instruction::wide::opcode(word) == instruction::wide::memory::LDLIT
-                    && quantity_literal_indices.contains(&instruction::wide::literal_index(word))
-            })
-            .count();
-        assert_eq!(
-            quantity_loads, 6,
-            "every literal mint, burn, and transfer amount must load a canonical Quantity TLV"
-        );
-
-        let hints = manifest
-            .access_set_hints
-            .expect("expected asset operation access hints");
-        assert!(
-            hints
-                .read_keys
-                .contains(&format!("asset_def:{asset_definition}"))
-        );
-        for key in [format!("account:{from}"), format!("account:{to}")] {
-            assert!(hints.read_keys.contains(&key), "missing read key {key}");
-        }
-        for key in [format!("asset:{from_asset}"), format!("asset:{to_asset}")] {
-            assert!(hints.read_keys.contains(&key), "missing read key {key}");
-            assert!(hints.write_keys.contains(&key), "missing write key {key}");
-        }
-        assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-        assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-    }
-
-    #[test]
-    fn native_asset_operation_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main(AccountId account) {
-  ledger::asset::transfer(source: account, destination: account, asset_definition: Name::parse("not_asset"), amount: 1, dataspace: DataSpaceId::parse("0"));
-}
-
-}
-"#,
-                "ledger::asset::transfer expects (AccountId, AccountId, AssetDefinitionId, quantity, DataSpaceId)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main(AccountId account, AssetDefinitionId asset) {
-  ledger::asset::mint(account: account, asset_definition: asset, amount: Json::parse("{}"));
-}
-
-}
-"#,
-                "ledger::asset::mint expects (AccountId, AssetDefinitionId, quantity)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main(AccountId account, AssetDefinitionId asset) {
-  ledger::asset::burn(account: account, asset_definition: Name::parse("not_asset"), amount: 1);
-}
-
-}
-"#,
-                "ledger::asset::burn expects (AccountId, AssetDefinitionId, quantity)",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err =
-                analyze(&parsed).expect_err("semantic analysis should reject asset operation args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn nft_asset_operation_builtins_emit_syscalls_and_exact_access() {
-        let owner = sample_account_id();
-        let recipient = sample_account_id_alt();
-        let owner_literal = owner.to_string();
-        let recipient_literal = recipient.to_string();
-        let nft = "n0$wonderland.universal";
-        let nft_alt = "n1$wonderland.universal";
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-
-kotoage fn main() authorize("CompilerFixture") {{
-  ledger::nft::mint(nft: NftId::parse("{nft}"), owner: AccountId::parse("{owner_literal}"));
-  ledger::nft::set_metadata(nft: NftId::parse("{nft}"), key: Name::parse("issued"), value: Json::parse("{{\"meta\":1}}"));
-  ledger::nft::transfer(source: AccountId::parse("{owner_literal}"), nft: NftId::parse("{nft}"), destination: AccountId::parse("{recipient_literal}"));
-  ledger::nft::burn(NftId::parse("{nft}"));
-  ledger::nft::mint(nft: NftId::parse("{nft_alt}"), owner: AccountId::parse("{recipient_literal}"));
-  ledger::nft::set_metadata(nft: NftId::parse("{nft_alt}"), key: Name::parse("mirror"), value: Json::parse("{{\"meta\":2}}"));
-  ledger::nft::transfer(source: AccountId::parse("{recipient_literal}"), nft: NftId::parse("{nft_alt}"), destination: AccountId::parse("{owner_literal}"));
-  ledger::nft::burn(NftId::parse("{nft_alt}"));
-}}
-
-}}
-"#
-        );
-        let compiler = test_mode_compiler();
-        let (bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile NFT asset operation builtins");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        for (syscall, label) in [
-            (ivm_abi::syscalls::SYSCALL_NFT_MINT_ASSET, "NFT_MINT_ASSET"),
-            (
-                ivm_abi::syscalls::SYSCALL_NFT_SET_METADATA,
-                "NFT_SET_METADATA",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_NFT_TRANSFER_ASSET,
-                "NFT_TRANSFER_ASSET",
-            ),
-            (ivm_abi::syscalls::SYSCALL_NFT_BURN_ASSET, "NFT_BURN_ASSET"),
-        ] {
-            let needle = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                u8::try_from(syscall).expect("NFT operation syscall id fits in u8"),
-            )
-            .to_le_bytes();
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "expected {label} syscall in compiled code"
-            );
-        }
-
-        let hints = manifest
-            .access_set_hints
-            .expect("expected NFT operation access hints");
-        assert!(hints.read_keys.contains(&NFT_COARSE_KEY.to_string()));
-        assert!(hints.write_keys.contains(&NFT_COARSE_KEY.to_string()));
-        for key in [
-            format!("account:{owner}"),
-            format!("account:{recipient}"),
-            format!("nft:{nft}"),
-            format!("nft:{nft_alt}"),
-        ] {
-            assert!(hints.read_keys.contains(&key), "missing read key {key}");
-        }
-        for key in [format!("nft:{nft}"), format!("nft:{nft_alt}")] {
-            assert!(hints.write_keys.contains(&key), "missing write key {key}");
-        }
-        for detail in [
-            format!("nft.detail:{nft}:issued"),
-            format!("nft.detail:{nft_alt}:mirror"),
-        ] {
-            assert!(
-                hints.read_keys.contains(&detail),
-                "missing read detail {detail}"
-            );
-            assert!(
-                hints.write_keys.contains(&detail),
-                "missing write detail {detail}"
-            );
-        }
-        assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-        assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-    }
-
-    #[test]
-    fn nft_asset_operation_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main(AccountId account) {
-  ledger::nft::mint(Name::parse("bad"), account);
-}
-
-}
-"#,
-                "ledger::nft::mint expects (NftId, AccountId)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main(NftId nft) {
-  ledger::nft::set_metadata(nft: nft, key: 1, value: Json::parse("{}"));
-}
-
-}
-"#,
-                "ledger::nft::set_metadata expects (NftId, Name, Json)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::nft::burn(Name::parse("bad"));
-}
-
-}
-"#,
-                "ledger::nft::burn expects (NftId)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main(AccountId account, NftId nft) {
-  ledger::nft::transfer(source: account, nft: nft, destination: Name::parse("bad"));
-}
-
-}
-"#,
-                "ledger::nft::transfer expects (AccountId, NftId, AccountId)",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err =
-                analyze(&parsed).expect_err("semantic analysis should reject NFT operation args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn lifecycle_builtins_emit_syscalls_and_exact_access() {
-        let owner = sample_account_id();
-        let recipient = sample_account_id_alt();
-        let owner_literal = owner.to_string();
-        let recipient_literal = recipient.to_string();
-        let domain = "wonderland.universal";
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let asset_definition =
-            iroha_data_model::asset::id::AssetDefinitionId::parse_address_literal(asset_literal)
-                .expect("asset definition literal");
-        let owner_asset =
-            iroha_data_model::asset::id::AssetId::of(asset_definition.clone(), owner.clone());
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-
-kotoage fn main() authorize("CompilerFixture") {{
-  let domain_id = DomainId::parse("{domain}");
-  let owner = AccountId::parse("{owner_literal}");
-  let recipient = AccountId::parse("{recipient_literal}");
-  let asset = AssetDefinitionId::parse("{asset_literal}");
-  ledger::domain::register(domain_id);
-  ledger::domain::unregister(domain_id);
-  ledger::domain::transfer(source: owner, domain: domain_id, destination: recipient);
-  ledger::account::register(owner);
-  ledger::account::unregister(recipient);
-  ledger::asset::register(asset_definition: asset, name: "ROSE", scale: 0, mintable: 1);
-  ledger::asset::create(asset_definition: asset, name: "ROSE", scale: 7, owner: owner, mintable: 1);
-  ledger::asset::unregister(asset);
-  ledger::domain::register(domain_id);
-  ledger::domain::unregister(domain_id);
-  ledger::domain::transfer(source: owner, domain: domain_id, destination: recipient);
-  ledger::account::register(recipient);
-  ledger::account::unregister(owner);
-  ledger::asset::register(asset_definition: asset, name: "ROSE", scale: 0, mintable: 1);
-  ledger::asset::create(asset_definition: asset, name: "ROSE", scale: 3, owner: owner, mintable: 1);
-  ledger::asset::unregister(asset);
-}}
-
-}}
-"#
-        );
-        let compiler = test_mode_compiler();
-        let (bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile lifecycle builtins");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        for (syscall, label) in [
-            (
-                ivm_abi::syscalls::SYSCALL_REGISTER_DOMAIN,
-                "REGISTER_DOMAIN",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_UNREGISTER_DOMAIN,
-                "UNREGISTER_DOMAIN",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_TRANSFER_DOMAIN,
-                "TRANSFER_DOMAIN",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_REGISTER_ACCOUNT,
-                "REGISTER_ACCOUNT",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_UNREGISTER_ACCOUNT,
-                "UNREGISTER_ACCOUNT",
-            ),
-            (ivm_abi::syscalls::SYSCALL_REGISTER_ASSET, "REGISTER_ASSET"),
-            (
-                ivm_abi::syscalls::SYSCALL_UNREGISTER_ASSET,
-                "UNREGISTER_ASSET",
-            ),
-            (ivm_abi::syscalls::SYSCALL_MINT_ASSET, "MINT_ASSET"),
-        ] {
-            let needle = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                u8::try_from(syscall).expect("lifecycle syscall id fits in u8"),
-            )
-            .to_le_bytes();
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "expected {label} syscall in compiled code"
-            );
-        }
-
-        let hints = manifest
-            .access_set_hints
-            .expect("expected lifecycle access hints");
-        for key in [
-            format!("domain:{domain}"),
-            format!("account:{owner}"),
-            format!("account:{recipient}"),
-            format!("asset_def:{asset_definition}"),
-            format!("asset:{owner_asset}"),
-        ] {
-            assert!(hints.read_keys.contains(&key), "missing read key {key}");
-        }
-        for key in [
-            format!("domain:{domain}"),
-            format!("account:{owner}"),
-            format!("account:{recipient}"),
-            format!("asset_def:{asset_definition}"),
-            format!("asset:{owner_asset}"),
-        ] {
-            assert!(hints.write_keys.contains(&key), "missing write key {key}");
-        }
-        assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-        assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-    }
-
-    #[test]
-    fn lifecycle_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::domain::register(Name::parse("bad"));
-}
-
-}
-"#,
-                "ledger::domain::register expects (DomainId)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::account::register(Name::parse("bad"));
-}
-
-}
-"#,
-                "ledger::account::register expects (AccountId)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::asset::unregister(Name::parse("bad"));
-}
-
-}
-"#,
-                "ledger::asset::unregister expects (AssetDefinitionId)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main(AssetDefinitionId asset) {
-  ledger::asset::register(asset_definition: Name::parse("bad"), name: "ROSE", scale: 1, mintable: 0);
-}
-
-}
-"#,
-                "ledger::asset::register expects (AssetDefinitionId, string, int, int)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main(AssetDefinitionId asset, AccountId account) {
-  ledger::asset::create(asset_definition: asset, name: Json::parse("{}"), scale: 1, owner: account, mintable: 0);
-}
-
-}
-"#,
-                "ledger::asset::create expects (AssetDefinitionId, string, int, AccountId, int)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main(AccountId account) {
-  ledger::domain::transfer(source: account, domain: Json::parse("{}"), destination: account);
-}
-
-}
-"#,
-                "ledger::domain::transfer expects (AccountId, DomainId, AccountId)",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err = analyze(&parsed)
-                .expect_err("semantic analysis should reject lifecycle operation args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn peer_trigger_management_builtins_emit_syscalls() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-kotoage fn main() authorize("CompilerFixture") {
-  let trigger_id = Name::parse("wake");
-  ledger::peer::register(Json::parse("{}"));
-  ledger::peer::unregister(Json::parse("{}"));
-  ledger::trigger::create(Json::parse("{}"));
-  ledger::trigger::register(Json::parse("{}"));
-  ledger::trigger::remove(trigger_id);
-  ledger::trigger::unregister(trigger_id);
-  ledger::trigger::set_enabled(trigger_id, 1);
-  ledger::peer::register(Json::parse("{}"));
-  ledger::peer::unregister(Json::parse("{}"));
-  ledger::trigger::create(Json::parse("{}"));
-  ledger::trigger::register(Json::parse("{}"));
-  ledger::trigger::remove(trigger_id);
-  ledger::trigger::unregister(trigger_id);
-  ledger::trigger::set_enabled(trigger_id, 0);
-}
-
-}
-"#;
-        let compiler = test_mode_compiler();
-        let bytes = compiler
-            .compile_source(src)
-            .expect("compile peer/trigger management builtins");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        for (syscall, label) in [
-            (ivm_abi::syscalls::SYSCALL_REGISTER_PEER, "REGISTER_PEER"),
-            (
-                ivm_abi::syscalls::SYSCALL_UNREGISTER_PEER,
-                "UNREGISTER_PEER",
-            ),
-            (ivm_abi::syscalls::SYSCALL_CREATE_TRIGGER, "CREATE_TRIGGER"),
-            (ivm_abi::syscalls::SYSCALL_REMOVE_TRIGGER, "REMOVE_TRIGGER"),
-            (
-                ivm_abi::syscalls::SYSCALL_SET_TRIGGER_ENABLED,
-                "SET_TRIGGER_ENABLED",
-            ),
-        ] {
-            let needle = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                u8::try_from(syscall).expect("peer/trigger syscall id fits in u8"),
-            )
-            .to_le_bytes();
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "expected {label} syscall in compiled code"
-            );
-        }
-    }
-
-    #[test]
-    fn peer_trigger_management_builtins_report_exact_trigger_access() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-kotoage fn main() authorize("CompilerFixture") {
-  let trigger_id = Name::parse("wake");
-  ledger::trigger::remove(trigger_id);
-  ledger::trigger::unregister(trigger_id);
-  ledger::trigger::set_enabled(trigger_id, 1);
-  ledger::trigger::remove(trigger_id);
-  ledger::trigger::unregister(trigger_id);
-  ledger::trigger::set_enabled(trigger_id, 0);
-}
-
-}
-"#;
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile trigger access builtins");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected trigger access hints");
-        let trigger_key = "trigger:wake".to_string();
-        assert!(hints.read_keys.contains(&trigger_key));
-        assert!(hints.write_keys.contains(&trigger_key));
-        assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-        assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-    }
-
-    #[test]
-    fn role_permission_management_builtins_emit_syscalls_and_exact_access() {
-        let account = sample_account_id();
-        let account_literal = account.to_string();
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-
-kotoage fn main() authorize("CompilerFixture") {{
-  let account = AccountId::parse("{account_literal}");
-  let role = Name::parse("auditor");
-  let perm = Name::parse("read_blocks");
-  ledger::role::create(role, Json::parse("{{}}"));
-  ledger::role::grant(account, role);
-  ledger::role::revoke(account, role);
-  ledger::permission::grant(account, perm);
-  ledger::permission::revoke(account, perm);
-  ledger::role::delete(role);
-  ledger::role::create(role, Json::parse("{{}}"));
-  ledger::role::grant(account, role);
-  ledger::role::revoke(account, role);
-  ledger::permission::grant(account, perm);
-  ledger::permission::revoke(account, perm);
-  ledger::role::delete(role);
-}}
-
-}}
-"#
-        );
-        let compiler = test_mode_compiler();
-        let (bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile role/permission management builtins");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        for (syscall, label) in [
-            (ivm_abi::syscalls::SYSCALL_CREATE_ROLE, "CREATE_ROLE"),
-            (ivm_abi::syscalls::SYSCALL_DELETE_ROLE, "DELETE_ROLE"),
-            (ivm_abi::syscalls::SYSCALL_GRANT_ROLE, "GRANT_ROLE"),
-            (ivm_abi::syscalls::SYSCALL_REVOKE_ROLE, "REVOKE_ROLE"),
-            (
-                ivm_abi::syscalls::SYSCALL_GRANT_PERMISSION,
-                "GRANT_PERMISSION",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_REVOKE_PERMISSION,
-                "REVOKE_PERMISSION",
-            ),
-        ] {
-            let needle = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                u8::try_from(syscall).expect("role/permission syscall id fits in u8"),
-            )
-            .to_le_bytes();
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "expected {label} syscall in compiled code"
-            );
-        }
-
-        let hints = manifest
-            .access_set_hints
-            .expect("expected role/permission access hints");
-        for key in [format!("account:{account}"), "role:auditor".to_string()] {
-            assert!(hints.read_keys.contains(&key), "missing read key {key}");
-        }
-        for key in [
-            format!("account:{account}"),
-            "role:auditor".to_string(),
-            format!("role.binding:{account}:auditor"),
-            format!("perm.account:{account}:read_blocks"),
-        ] {
-            assert!(hints.write_keys.contains(&key), "missing write key {key}");
-        }
-        assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-        assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-    }
-
-    #[test]
-    fn role_permission_peer_trigger_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::peer::register(Name::parse("bad"));
-}
-
-}
-"#,
-                "ledger::peer::register expects (Json)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::trigger::create(Name::parse("bad"));
-}
-
-}
-"#,
-                "ledger::trigger::create expects (Json)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::trigger::unregister(Json::parse("{}"));
-}
-
-}
-"#,
-                "ledger::trigger::unregister expects (Name)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::trigger::set_enabled(Name::parse("wake"), Json::parse("{}"));
-}
-
-}
-"#,
-                "ledger::trigger::set_enabled expects (Name, int)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::role::create(Name::parse("auditor"), Name::parse("read_blocks"));
-}
-
-}
-"#,
-                "ledger::role::create expects (Name, Json)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::role::delete(Json::parse("{}"));
-}
-
-}
-"#,
-                "ledger::role::delete expects (Name)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main(AccountId account) {
-  ledger::role::grant(account, Json::parse("{}"));
-}
-
-}
-"#,
-                "ledger::role::grant expects (AccountId, Name)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main(AccountId account) {
-  ledger::permission::revoke(account, 1);
-}
-
-}
-"#,
-                "ledger::permission::revoke expects (AccountId, Name|Json)",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err = analyze(&parsed)
-                .expect_err("semantic analysis should reject management helper args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn public_input_builtin_emits_public_input_syscall_and_complete_access() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-view fn read_input() -> bytes {
-  return context::public_input(Name::parse("proof_payload"));
-}
-
-}
-"#;
-        let compiler = test_mode_compiler();
-        let (bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile get_public_input builtin");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        for (syscall, label) in [
-            (
-                ivm_abi::syscalls::SYSCALL_INPUT_PUBLISH_TLV,
-                "INPUT_PUBLISH_TLV",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_GET_PUBLIC_INPUT,
-                "GET_PUBLIC_INPUT",
-            ),
-        ] {
-            let needle = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                u8::try_from(syscall).expect("public-input syscall id fits in u8"),
-            )
-            .to_le_bytes();
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "expected {label} syscall in compiled code"
-            );
-        }
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
-        let read_input = entrypoints
-            .iter()
-            .find(|entry| entry.name == "read_input")
-            .expect("read_input entrypoint");
-        assert_ne!(read_input.access_hints_complete, Some(false));
-        assert!(read_input.access_hints_skipped.is_empty());
-        assert_test_mode_override_read(&read_input.read_keys);
-        assert!(read_input.write_keys.is_empty());
-    }
-
-    #[test]
-    fn public_input_builtin_rejects_invalid_arguments() {
-        let parsed = parse(
-            r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  let _payload = context::public_input(1);
-}
-
-}
-"#,
-        )
-        .expect("parse source");
-        let err =
-            analyze(&parsed).expect_err("semantic analysis should reject public input key type");
-        assert!(
-            err.message.contains("context::public_input expects (Name)"),
-            "unexpected semantic error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn debug_info_emits_the_single_v1_debug_syscall_and_complete_access() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-kotoage fn inspect() -> int authorize("DebugContract") {
-  debug::info("ready");
-  debug::info(42);
-  return 1;
-}
-
-}
-"#;
-        let compiler = test_mode_compiler();
-        let (bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile debug builtins");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(ivm_abi::syscalls::SYSCALL_DEBUG_LOG)
-                .expect("debug syscall id fits in u8"),
-        )
-        .to_le_bytes();
-        assert!(
-            code.windows(needle.len()).any(|window| window == needle),
-            "expected DEBUG_LOG syscall in compiled code"
-        );
-        let retired_print = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(ivm_abi::syscalls::SYSCALL_DEBUG_PRINT)
-                .expect("debug syscall id fits in u8"),
-        )
-        .to_le_bytes();
-        assert!(
-            !code
-                .windows(retired_print.len())
-                .any(|window| window == retired_print),
-            "V1 source must not expose the raw integer debug syscall"
-        );
-
-        let publish_needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            ivm_abi::syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-        )
-        .to_le_bytes();
-        assert!(
-            !code
-                .windows(publish_needle.len())
-                .any(|window| window == publish_needle),
-            "debug helpers must not publish host input TLVs"
-        );
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
-        let inspect = entrypoints
-            .iter()
-            .find(|entry| entry.name == "inspect")
-            .expect("inspect entrypoint");
-        assert_ne!(inspect.access_hints_complete, Some(false));
-        assert!(inspect.access_hints_skipped.is_empty());
-        assert_test_mode_override_read(&inspect.read_keys);
-        assert!(inspect.write_keys.is_empty());
-    }
-
-    #[test]
-    fn debug_surface_rejects_raw_variants_and_invalid_info_arguments() {
-        for call in [
-            "debug::print_i64(1)",
-            "debug::log(b\"raw\")",
-            "debug::info(Name::parse(\"not-a-message\"))",
-        ] {
-            let source = format!(
-                "seiyaku CompilerFixture {{ kotoage fn run() authorize(\"DebugContract\") {{ {call}; }} }}"
-            );
-            let err = Compiler::new()
-                .compile_source(&source)
-                .expect_err("non-canonical debug call must fail");
-            assert!(
-                err.contains("unknown function or builtin")
-                    || err.contains("compiler-internal")
-                    || err.contains("debug::info expects (string|int)"),
-                "unexpected diagnostic for `{call}`: {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn assertion_logging_builtins_emit_abort_and_log_syscalls() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-error enum ContractError {
-  InvariantViolation = 1001,
-}
-
-kotoage fn inspect() -> int authorize("InspectContract") {
-  debug::info("ready");
-  debug::info(7);
-  test::assert(true);
-  require(true, ContractError::InvariantViolation);
-  test::assert_eq(actual: 1, expected: 1);
-  return 1;
-}
-
-}
-"#;
-        let compiler = test_mode_compiler();
-        let (bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile assertion/logging builtins");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        for (syscall, label) in [
-            (ivm_abi::syscalls::SYSCALL_DEBUG_LOG, "DEBUG_LOG"),
-            (ivm_abi::syscalls::SYSCALL_ABORT, "ABORT"),
-        ] {
-            let needle = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                u8::try_from(syscall).expect("assertion/logging syscall id fits in u8"),
-            )
-            .to_le_bytes();
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "expected {label} syscall in compiled code"
-            );
-        }
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
-        let inspect = entrypoints
-            .iter()
-            .find(|entry| entry.name == "inspect")
-            .expect("inspect entrypoint");
-        assert_ne!(inspect.access_hints_complete, Some(false));
-        assert!(inspect.access_hints_skipped.is_empty());
-        assert_test_mode_override_read(&inspect.read_keys);
-        assert!(inspect.write_keys.is_empty());
-    }
-
-    #[test]
-    fn assertion_logging_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  test::assert(1);
-}
-
-}
-"#,
-                "test::assert expects (bool) or (bool, string|int)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  require(true, false);
-}
-
-}
-"#,
-                "require expects a declared error variant as its second argument",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  debug::info(Name::parse("not_scalar"));
-}
-
-}
-"#,
-                "debug::info expects (string|int)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  test::assert_eq(actual: true, expected: 1);
-}
-
-}
-"#,
-                "test::assert_eq expects two int args",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err = semantic::SemanticContext::with_capabilities(false, true)
-                .analyze(&parsed)
-                .expect_err("semantic analysis should reject invalid args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn privacy_output_builtins_emit_runtime_syscalls() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-kotoage fn main() authorize("CompilerFixture") {
-  let Secret<int> secret = crypto::private_input(0);
-  let Secret<int> blinding = crypto::private_input(1);
-  let commitment = crypto::valcom(left: secret, right: blinding);
-  crypto::commit_output();
-}
-
-}
-"#;
-        let compiler = Compiler::new_with_options(CompilerOptions {
-            force_zk: true,
-            mode: CompilerMode::Test,
-            ..CompilerOptions::default()
-        });
-        let bytes = compiler
-            .compile_source(src)
-            .expect("compile privacy/output builtins");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        for (syscall, label) in [
-            (
-                ivm_abi::syscalls::SYSCALL_GET_PRIVATE_INPUT,
-                "GET_PRIVATE_INPUT",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_PRIVATE_NUMERIC_VALCOM,
-                "PRIVATE_NUMERIC_VALCOM",
-            ),
-            (ivm_abi::syscalls::SYSCALL_COMMIT_OUTPUT, "COMMIT_OUTPUT"),
-        ] {
-            let needle = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                u8::try_from(syscall).expect("privacy/output syscall id fits in u8"),
-            )
-            .to_le_bytes();
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "expected {label} syscall in compiled code"
-            );
-        }
-    }
-
-    #[test]
-    fn privacy_output_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  let Secret<int> _secret = crypto::private_input(Name::parse("not_index"));
-}
-
-}
-"#,
-                "crypto::private_input expects (int index)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  crypto::commit_output(1);
-}
-
-}
-"#,
-                "crypto::commit_output expects no arguments",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err = semantic::SemanticContext::with_capabilities(true, false)
-                .analyze(&parsed)
-                .expect_err("ZK semantic analysis should reject invalid args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn compiler_internal_seiyaku_lifecycle_operations_are_not_source_apis() {
-        assert_internal_source_names_rejected(&[
-            "deactivate_contract_instance",
-            "remove_smart_contract_bytes",
-            "register_smart_contract_code",
-            "register_smart_contract_bytes",
-            "activate_contract_instance",
-        ]);
-
-        for name in [
-            "seiyaku::deactivate_instance",
-            "seiyaku::remove_code",
-            "seiyaku::register_code",
-            "seiyaku::register_bytes",
-            "seiyaku::activate_instance",
-            "contract::deactivate_instance",
-            "contract::remove_code",
-            "contract::register_code",
-            "contract::register_bytes",
-            "contract::activate_instance",
-        ] {
-            let source = format!(
-                "seiyaku CompilerFixture {{ view fn probe() -> int {{ {name}(); return 0; }} }}"
-            );
-            let error = test_mode_compiler()
-                .compile_source(&source)
-                .expect_err("retired lifecycle namespace must not resolve from source");
-            assert!(
-                error.contains("K1001")
-                    || error.contains("K2002")
-                    || error.contains("E_INTERNAL_BUILTIN"),
-                "lifecycle operation `{name}` was rejected for the wrong reason: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn fastpq_batch_apply_builtin_emits_batch_apply_syscall_and_exact_access() {
-        let from = sample_account_id();
-        let to = sample_account_id_alt();
-        let asset_definition: AssetDefinitionId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
-            .parse()
-            .expect("asset definition");
-        let batch = iroha_data_model::isi::transfer::TransferAssetBatch::new(vec![
-            iroha_data_model::isi::transfer::TransferAssetBatchEntry::new(
-                from.clone(),
-                to.clone(),
-                asset_definition.clone(),
-                7_u64,
-            ),
-            iroha_data_model::isi::transfer::TransferAssetBatchEntry::new(
-                to.clone(),
-                from.clone(),
-                asset_definition.clone(),
-                3_u64,
-            ),
-        ]);
-        let batch_payload = norito::to_bytes(&batch).expect("batch request");
-        let batch_literal = kotodama_bytes_literal(&batch_payload);
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-
-kotoage fn apply_batch() authorize("Admin") {{
-  let batch = b"{batch_literal}";
-  ledger::asset::batch::apply(batch);
-}}
-
-}}
-"#
-        );
-        let compiler = test_mode_compiler();
-        let (bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile transfer_v1_batch_apply builtin");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        for (syscall, label) in [
-            (
-                ivm_abi::syscalls::SYSCALL_INPUT_PUBLISH_TLV,
-                "INPUT_PUBLISH_TLV",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_TRANSFER_V1_BATCH_APPLY,
-                "TRANSFER_V1_BATCH_APPLY",
-            ),
-        ] {
-            let needle = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                u8::try_from(syscall).expect("FASTPQ batch apply syscall id fits in u8"),
-            )
-            .to_le_bytes();
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "expected {label} syscall in compiled code"
-            );
-        }
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
-        let apply_batch = entrypoints
-            .iter()
-            .find(|entry| entry.name == "apply_batch")
-            .expect("apply_batch entrypoint");
-        assert_eq!(apply_batch.access_hints_complete, Some(true));
-        assert!(apply_batch.access_hints_skipped.is_empty());
-        assert_no_global_access_key(&apply_batch.read_keys);
-        assert_no_global_access_key(&apply_batch.write_keys);
-        for account in [&from, &to] {
-            let key = super::key_asset(&iroha_data_model::asset::AssetId::of(
-                asset_definition.clone(),
-                account.clone(),
-            ));
-            assert!(
-                apply_batch.read_keys.iter().any(|actual| actual == &key),
-                "missing transfer batch read key {key}; got {:?}",
-                apply_batch.read_keys
-            );
-            assert!(
-                apply_batch.write_keys.iter().any(|actual| actual == &key),
-                "missing transfer batch write key {key}; got {:?}",
-                apply_batch.write_keys
-            );
-        }
-    }
-
-    #[test]
-    fn fastpq_batch_apply_builtin_rejects_invalid_arguments() {
-        let parsed = parse(
-            r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::asset::batch::apply(Name::parse("not_batch"));
-}
-
-}
-"#,
-        )
-        .expect("parse source");
-        let err = analyze(&parsed).expect_err("semantic analysis should reject batch payload type");
-        assert!(
-            err.message
-                .contains("ledger::asset::batch::apply expects (bytes) Norito TransferAssetBatch"),
-            "unexpected semantic error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn fastpq_batch_boundary_builtins_emit_boundary_syscalls_and_complete_access() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-kotoage fn batch() authorize("Admin") {
-  ledger::asset::batch::begin();
-  ledger::asset::batch::end();
-  ledger::asset::batch::begin();
-  ledger::asset::batch::end();
-}
-
-}
-"#;
-        let compiler = test_mode_compiler();
-        let (bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile transfer V1 batch boundary builtins");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        for (syscall, label) in [
-            (
-                ivm_abi::syscalls::SYSCALL_TRANSFER_V1_BATCH_BEGIN,
-                "TRANSFER_V1_BATCH_BEGIN",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_TRANSFER_V1_BATCH_END,
-                "TRANSFER_V1_BATCH_END",
-            ),
-        ] {
-            let needle = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                u8::try_from(syscall).expect("FASTPQ batch boundary syscall id fits in u8"),
-            )
-            .to_le_bytes();
-            let count = code
-                .windows(needle.len())
-                .filter(|window| *window == needle)
-                .count();
-            assert!(
-                count == 2,
-                "expected direct and call-sugar {label} syscalls in compiled code, got {count}"
-            );
-        }
-
-        let publish_tlv = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            ivm_abi::syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-        )
-        .to_le_bytes();
-        assert!(
-            !code
-                .windows(publish_tlv.len())
-                .any(|window| window == publish_tlv),
-            "batch boundary helpers must not publish input TLVs"
-        );
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
-        let batch = entrypoints
-            .iter()
-            .find(|entry| entry.name == "batch")
-            .expect("batch entrypoint");
-        assert_ne!(batch.access_hints_complete, Some(false));
-        assert!(batch.access_hints_skipped.is_empty());
-        assert_test_mode_override_read(&batch.read_keys);
-        assert!(batch.write_keys.is_empty());
-    }
-
-    #[test]
-    fn fastpq_batch_boundary_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::asset::batch::begin(1);
-}
-
-}
-"#,
-                "ledger::asset::batch::begin expects ()",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::asset::batch::end(1);
-}
-
-}
-"#,
-                "ledger::asset::batch::end expects ()",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::asset::batch::begin(1);
-}
-
-}
-"#,
-                "ledger::asset::batch::begin expects ()",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::asset::batch::end(1);
-}
-
-}
-"#,
-                "ledger::asset::batch::end expects ()",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err = analyze(&parsed).expect_err("semantic analysis should reject boundary args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn transfer_batch_builtin_lowers_entries_between_boundaries() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  let asset = AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM");
-  ledger::asset::transfer_batch((context::authority(), context::authority(), asset, 5));
-  ledger::asset::transfer_batch((context::authority(), context::authority(), asset, 7));
-}
-
-}
-"#;
-        let parsed = parse(src).expect("parse transfer_batch source");
-        let typed = analyze(&parsed).expect("analyze transfer_batch source");
-        let ir = ir::lower(&typed).expect("lower transfer_batch source");
-
-        let mut begins = 0;
-        let mut transfers = 0;
-        let mut ends = 0;
-        for instr in ir
-            .functions
-            .iter()
-            .flat_map(|function| function.blocks.iter())
-            .flat_map(|block| block.instrs.iter())
-        {
-            match instr {
-                ir::Instr::TransferBatchBegin => begins += 1,
-                ir::Instr::TransferBatchAsset { .. } => transfers += 1,
-                ir::Instr::TransferBatchEnd => ends += 1,
-                _ => {}
-            }
-        }
-
-        assert_eq!(begins, 2, "expected direct and call-sugar batch begin");
-        assert_eq!(transfers, 2, "expected one transfer per batch entry");
-        assert_eq!(ends, 2, "expected direct and call-sugar batch end");
-    }
-
-    #[test]
-    fn transfer_batch_builtin_rejects_invalid_arguments() {
-        for (src, expected) in [
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::asset::transfer_batch();
-}
-
-}
-"#,
-                "ledger::asset::transfer_batch expects at least one entry",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::asset::transfer_batch(context::authority());
-}
-
-}
-"#,
-                "ledger::asset::transfer_batch expects (AccountId, AccountId, AssetDefinitionId, quantity) tuple entries",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse invalid transfer_batch source");
-            let err =
-                analyze(&parsed).expect_err("semantic analysis should reject transfer_batch args");
-            assert!(
-                err.message.contains(expected),
-                "expected error containing {expected:?}, got {}",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn axt_capabilities_and_host_calls_are_not_source_apis() {
-        for source in [
-            "fn main(AxtDescriptor value) {}",
-            "fn main(AssetHandle value) {}",
-            "fn main(ProofBlob value) {}",
-        ] {
-            let error = test_mode_compiler()
-                .compile_source(&format!("seiyaku CompilerFixture {{ {source} }}"))
-                .expect_err("opaque AXT capabilities must remain compiler-internal");
-            assert!(
-                error.contains("unknown type") || error.contains("unknown function or builtin"),
-                "unexpected AXT surface error: {error}"
-            );
-        }
-
-        assert_internal_source_names_rejected(&[
-            "axt::begin",
-            "axt::touch",
-            "axt::verify_proof",
-            "axt::use_asset_handle",
-            "axt::commit",
-        ]);
-    }
-
-    #[test]
-    fn opaque_pointer_abi_types_are_not_source_types() {
-        for type_name in ["Domain", "Blob", "NoritoBytes", "Opaque"] {
-            let source = format!(
-                "seiyaku CompilerFixture {{ view fn inspect({type_name} value) -> int {{ return 0; }} }}"
-            );
-            let error = test_mode_compiler()
-                .compile_source(&source)
-                .expect_err("opaque pointer-ABI types must not resolve from source");
-            assert!(
-                error.contains("unknown type") && error.contains(type_name),
-                "unexpected type rejection for `{type_name}`: {error}"
-            );
-        }
-
-        assert_internal_source_names_rejected(&[
-            "domain",
-            "blob",
-            "norito_bytes",
-            "axt_descriptor",
-            "asset_handle",
-            "proof_blob",
-            "soracloud_request",
-            "soracloud_response",
-        ]);
-    }
-
-    #[test]
-    fn verify_proof_builtin_emits_verify_proof_syscall_and_complete_access() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-view fn check() -> int {
-  let envelope = b"00";
-  if crypto::verify_proof(envelope) {
-    return 1;
-  }
-  return 0;
-}
-
-}
-"#;
-        let compiler = test_mode_compiler();
-        let (bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile verify_proof builtin");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        for (syscall, label) in [
-            (
-                ivm_abi::syscalls::SYSCALL_INPUT_PUBLISH_TLV,
-                "INPUT_PUBLISH_TLV",
-            ),
-            (ivm_abi::syscalls::SYSCALL_VERIFY_PROOF, "VERIFY_PROOF"),
-        ] {
-            let needle = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                u8::try_from(syscall).expect("verify_proof syscall id fits in u8"),
-            )
-            .to_le_bytes();
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "expected {label} syscall in compiled code"
-            );
-        }
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
-        let check = entrypoints
-            .iter()
-            .find(|entry| entry.name == "check")
-            .expect("check entrypoint");
-        assert_ne!(check.access_hints_complete, Some(false));
-        assert!(check.access_hints_skipped.is_empty());
-        assert_test_mode_override_read(&check.read_keys);
-        assert!(check.write_keys.is_empty());
-    }
-
-    #[test]
-    fn verify_proof_builtin_rejects_invalid_arguments() {
-        let parsed = parse(
-            r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  let _ok = crypto::verify_proof(Name::parse("not_envelope"));
-}
-
-}
-"#,
-        )
-        .expect("parse source");
-        let err = analyze(&parsed).expect_err("semantic analysis should reject proof payload type");
-        assert!(
-            err.message.contains(
-                "crypto::verify_proof expects (bytes) pointer to NoritoBytes OpenVerifyEnvelope"
-            ),
-            "unexpected semantic error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn prove_execution_builtin_emits_prove_execution_syscall_and_complete_access() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-view fn proof() -> bytes {
-  return crypto::prove_execution();
-}
-
-}
-"#;
-        let compiler = test_mode_compiler();
-        let (bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile prove_execution builtin");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(ivm_abi::syscalls::SYSCALL_PROVE_EXECUTION)
-                .expect("prove_execution syscall id fits in u8"),
-        )
-        .to_le_bytes();
-
-        assert!(
-            code.windows(needle.len()).any(|window| window == needle),
-            "expected PROVE_EXECUTION syscall in compiled code"
-        );
-        let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
-        let proof = entrypoints
-            .iter()
-            .find(|entry| entry.name == "proof")
-            .expect("proof entrypoint");
-        assert_ne!(proof.access_hints_complete, Some(false));
-        assert!(proof.access_hints_skipped.is_empty());
-        assert_test_mode_override_read(&proof.read_keys);
-        assert!(proof.write_keys.is_empty());
-    }
-
-    #[test]
-    fn prove_execution_builtin_rejects_arguments() {
-        let parsed = parse(
-            r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  let _proof = crypto::prove_execution(1);
-}
-
-}
-"#,
-        )
-        .expect("parse source");
-        let err = analyze(&parsed).expect_err("semantic analysis should reject proof arguments");
-        assert!(
-            err.message
-                .contains("crypto::prove_execution expects no arguments"),
-            "unexpected semantic error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn allocation_and_heap_controls_are_not_source_apis() {
-        assert_internal_source_names_rejected(&[
-            "alloc",
-            "grow_heap",
-            "memory::alloc",
-            "memory::grow_heap",
-        ]);
-    }
-
-    #[test]
-    fn raw_memory_merkle_controls_are_not_source_apis() {
-        assert_internal_source_names_rejected(&[
-            "get_merkle_path",
-            "get_merkle_compact",
-            "get_register_merkle_compact",
-            "memory::get_merkle_path",
-            "memory::get_merkle_compact",
-            "memory::get_register_merkle_compact",
-        ]);
-    }
-
-    #[test]
-    fn direct_codec_numeric_builtins_are_not_source_apis() {
-        assert_internal_source_names_rejected(&[
-            "json_get_int_direct",
-            "json_get_numeric_direct",
-            "json_get_json_direct",
-            "json_get_name_direct",
-            "json_get_account_id_direct",
-            "json_get_asset_definition_id_direct",
-            "json_get_nft_id_direct",
-            "json_get_blob_hex_direct",
-            "json_set_int_direct",
-            "json_set_account_id_direct",
-            "build_path_key_norito_direct",
-            "schema_info_direct",
-            "encode_schema_direct",
-            "decode_schema_direct",
-            "schema_encode_direct",
-            "schema_decode_direct",
-            "numeric_to_int_direct",
-            "numeric_add_direct",
-            "numeric_sub_direct",
-            "numeric_mul_direct",
-            "numeric_div_direct",
-            "numeric_rem_direct",
-            "numeric_neg_direct",
-            "numeric_eq_direct",
-            "numeric_ne_direct",
-            "numeric_lt_direct",
-            "numeric_le_direct",
-            "numeric_gt_direct",
-            "numeric_ge_direct",
-        ]);
-    }
-
-    #[test]
-    fn schema_codec_builtins_are_not_source_apis() {
-        assert_internal_source_names_rejected(&[
-            "encode_schema",
-            "decode_schema",
-            "schema_info",
-            "codec::schema::encode",
-            "codec::schema::decode",
-            "codec::schema::info",
-        ]);
-    }
-
-    #[test]
-    fn vrf_builtins_emit_vrf_syscalls() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-fn verify(bytes payload) {
-  let _proof = crypto::vrf::verify(request: payload);
-  let _batch = crypto::vrf::verify_batch(payload);
-}
-
-view fn main() {
-  verify(b"\x01\x02\x03");
-}
-
-}
-"#;
-        let compiler = test_mode_compiler();
-        let bytes = compiler.compile_source(src).expect("compile VRF helpers");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        for (syscall, label) in [
-            (
-                ivm_abi::syscalls::SYSCALL_INPUT_PUBLISH_TLV,
-                "INPUT_PUBLISH_TLV",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_NORMALIZE_NORITO_BYTES,
-                "NORMALIZE_NORITO_BYTES",
-            ),
-            (ivm_abi::syscalls::SYSCALL_VRF_VERIFY, "VRF_VERIFY"),
-            (
-                ivm_abi::syscalls::SYSCALL_VRF_VERIFY_BATCH,
-                "VRF_VERIFY_BATCH",
-            ),
-        ] {
-            let needle = if let Ok(imm8) = u8::try_from(syscall) {
-                encoding::wide::encode_sys(instruction::wide::system::SCALL, imm8)
-            } else {
-                encoding::wide::encode_syscallx(syscall)
-            }
-            .to_le_bytes();
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "expected {label} syscall in compiled code"
-            );
-        }
-
-        let publish = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(ivm_abi::syscalls::SYSCALL_INPUT_PUBLISH_TLV)
-                .expect("INPUT_PUBLISH_TLV syscall id fits in u8"),
-        )
-        .to_le_bytes();
-        assert_eq!(
-            code.windows(publish.len())
-                .filter(|window| *window == publish)
-                .count(),
-            2,
-            "single and batch VRF verification each publish exactly one request envelope"
-        );
-
-        let syscall_words = code
-            .chunks_exact(4)
-            .filter_map(|chunk| {
-                let word = u32::from_le_bytes(chunk.try_into().expect("four-byte instruction"));
-                match instruction::wide::opcode(word) {
-                    instruction::wide::system::SCALL => {
-                        Some(u32::from(encoding::wide::decode_sys(word).1))
-                    }
-                    instruction::wide::system::SYSTEM => {
-                        Some(encoding::wide::decode_syscallx(word))
-                    }
-                    _ => None,
-                }
-            })
-            .collect::<Vec<_>>();
-        for operation in [
-            ivm_abi::syscalls::SYSCALL_VRF_VERIFY,
-            ivm_abi::syscalls::SYSCALL_VRF_VERIFY_BATCH,
-        ] {
-            assert!(
-                syscall_words.windows(2).any(|window| {
-                    window == [ivm_abi::syscalls::SYSCALL_NORMALIZE_NORITO_BYTES, operation]
-                }),
-                "NORMALIZE_NORITO_BYTES must immediately precede VRF syscall {operation:#x}"
-            );
-        }
-    }
-
-    #[test]
-    fn vrf_builtins_reject_invalid_arguments() {
-        for (src, expected_code, expected_message) in [
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  let payload = b"\x01\x02\x03";
-  let _bad = crypto::vrf::verify(
-    message: payload,
-    proof: payload,
-    public_key: payload,
-    variant: 1,
-  );
-}
-
-}
-"#,
-                Some("E_RETIRED_VRF_VERIFY_ARGS"),
-                "four-register VRF verify form is retired",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  let _bad = crypto::vrf::verify(request: 1);
-}
-
-}
-"#,
-                None,
-                "crypto::vrf::verify expects one bytes-encoded VrfVerifyRequest",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  let _bad = crypto::vrf::verify_batch(1);
-}
-
-}
-"#,
-                None,
-                "crypto::vrf::verify_batch expects (bytes)",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err = analyze(&parsed).expect_err("semantic analysis should reject VRF args");
-            if let Some(expected_code) = expected_code {
-                assert_eq!(err.code, expected_code);
-            }
-            assert!(
-                err.message.contains(expected_message),
-                "expected `{expected_message}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn zk_verify_builtins_emit_verify_syscalls() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-fn verify(bytes payload) {
-  crypto::zk::verify_transfer(payload);
-  crypto::zk::verify_unshield(payload);
-  crypto::zk::verify_batch(payload);
-  ledger::governance::verify_ballot(payload);
-  ledger::governance::verify_tally(payload);
-}
-
-fn verify_namespaced(bytes payload) {
-  crypto::zk::verify_transfer(payload);
-  crypto::zk::verify_unshield(payload);
-  crypto::zk::verify_batch(payload);
-  ledger::governance::verify_ballot(payload);
-  ledger::governance::verify_tally(payload);
-}
-
-kotoage fn main() authorize("CompilerFixture") {
-  let payload = b"\x01\x02\x03";
-  verify(payload);
-  verify_namespaced(payload);
-}
-
-}
-"#;
-        let compiler = test_mode_compiler();
-        let bytes = compiler
-            .compile_source(src)
-            .expect("compile ZK verify helpers");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        for (syscall, label) in [
-            (
-                ivm_abi::syscalls::SYSCALL_INPUT_PUBLISH_TLV,
-                "INPUT_PUBLISH_TLV",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_ZK_VERIFY_TRANSFER,
-                "ZK_VERIFY_TRANSFER",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_ZK_VERIFY_UNSHIELD,
-                "ZK_VERIFY_UNSHIELD",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_ZK_VERIFY_BATCH,
-                "ZK_VERIFY_BATCH",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_ZK_VOTE_VERIFY_BALLOT,
-                "ZK_VOTE_VERIFY_BALLOT",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_ZK_VOTE_VERIFY_TALLY,
-                "ZK_VOTE_VERIFY_TALLY",
-            ),
-        ] {
-            let needle = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                u8::try_from(syscall).expect("ZK syscall id fits in u8"),
-            )
-            .to_le_bytes();
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "expected {label} syscall in compiled code"
-            );
-        }
-    }
-
-    #[test]
-    fn zk_verify_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  crypto::zk::verify_transfer(1);
-}
-
-}
-"#,
-                "crypto::zk::verify_transfer expects (bytes) where the argument is a pointer to NoritoBytes TLV in INPUT",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::governance::verify_tally(1);
-}
-
-}
-"#,
-                "ledger::governance::verify_tally expects (bytes) where the argument is a pointer to NoritoBytes TLV in INPUT",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err = analyze(&parsed).expect_err("semantic analysis should reject ZK verify args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn inline_zk_builder_builtins_lower_to_ir() {
-        let account = sample_account_literal();
-        let input = "\\x00".repeat(32);
-        let nullifier = "\\x00".repeat(32);
-        let outputs = format!("{}{}", "\\x11".repeat(32), "\\x22".repeat(32));
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-
-fn main() {{
-  let _ballot = ledger::governance::build_submit_ballot(
-    election_id: "election",
-    ciphertext: b"00",
-    nullifier: b"{nullifier}",
-    backend: "halo2",
-    proof: b"proof",
-    verification_key: b"vk",
-  );
-  let _unshield = crypto::zk::build_unshield(
-    asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"),
-    destination: AccountId::parse("{account}"),
-    amount: 5,
-    inputs: b"{input}",
-    backend: "halo2",
-    proof: b"proof",
-    verification_key: b"vk",
-  );
-  let _unshield_with_outputs = crypto::zk::build_unshield(
-    asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"),
-    destination: AccountId::parse("{account}"),
-    amount: 6,
-    inputs: b"{input}",
-    outputs: b"{outputs}",
-    backend: "halo2",
-    proof: b"proof",
-    verification_key: b"vk",
-  );
-}}
-
-}}
-"#
-        );
-        let parsed = parse(&src).expect("parse inline builder source");
-        let typed = analyze(&parsed).expect("analyze inline builder source");
-        let ir = ir::lower(&typed).expect("lower inline builder source");
-
-        let mut saw_submit = false;
-        let mut saw_unshield_without_outputs = false;
-        let mut saw_unshield_with_outputs = false;
-        for instr in ir
-            .functions
-            .iter()
-            .flat_map(|function| function.blocks.iter())
-            .flat_map(|block| block.instrs.iter())
-        {
-            match instr {
-                ir::Instr::BuildSubmitBallotInline { .. } => saw_submit = true,
-                ir::Instr::BuildUnshieldInline { outputs, .. } => {
-                    if outputs.is_some() {
-                        saw_unshield_with_outputs = true;
-                    } else {
-                        saw_unshield_without_outputs = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        assert!(saw_submit, "expected BuildSubmitBallotInline IR");
-        assert!(
-            saw_unshield_without_outputs,
-            "expected legacy BuildUnshieldInline IR"
-        );
-        assert!(
-            saw_unshield_with_outputs,
-            "expected BuildUnshieldInline IR with private change outputs"
-        );
-    }
-
-    #[test]
-    fn unshield_inline_literal_encodes_input_and_output_chunks() {
-        let asset = ir::Temp(0);
-        let to = ir::Temp(1);
-        let amount = ir::Temp(2);
-        let inputs = ir::Temp(3);
-        let outputs = ir::Temp(4);
-        let backend = ir::Temp(5);
-        let proof = ir::Temp(6);
-        let vk = ir::Temp(7);
-        let func_idx = 0;
-        let mut string_map = HashMap::new();
-        string_map.insert(
-            (func_idx, asset),
-            "62Fk4FPcMuLvW5QjDGNF2a4jAmjM".to_string(),
-        );
-        string_map.insert((func_idx, to), sample_account_literal());
-        string_map.insert(
-            (func_idx, inputs),
-            format!("0x{}{}", "11".repeat(32), "12".repeat(32)),
-        );
-        string_map.insert(
-            (func_idx, outputs),
-            format!("0x{}{}", "21".repeat(32), "22".repeat(32)),
-        );
-        string_map.insert((func_idx, backend), "halo2/ipa".to_string());
-        string_map.insert((func_idx, proof), "0xab".to_string());
-        string_map.insert((func_idx, vk), "vk_unshield_outputs".to_string());
-        let public_amount = u128::try_from(i64::MAX).expect("i64::MAX is non-negative") + 1;
-        string_map.insert((func_idx, amount), public_amount.to_string());
-
-        let raw = super::unshield_inline_instruction_literal(
-            &string_map,
-            func_idx,
-            asset,
-            to,
-            amount,
-            inputs,
-            Some(outputs),
-            backend,
-            proof,
-            vk,
-        )
-        .expect("fold unshield inline literal");
-        let payload = super::decode_norito_literal_payload(&raw).expect("literal payload");
-        let boxed: iroha_data_model::isi::InstructionBox =
-            norito::decode_from_bytes(&payload).expect("decode InstructionBox");
-        let unshield = boxed
-            .as_any()
-            .downcast_ref::<iroha_data_model::isi::zk::Unshield>()
-            .expect("Unshield instruction");
-        assert_eq!(
-            unshield.public_amount().to_string(),
-            public_amount.to_string()
-        );
-        assert_eq!(unshield.inputs().as_slice(), &[[0x11u8; 32], [0x12u8; 32]]);
-        assert_eq!(unshield.outputs().as_slice(), &[[0x21u8; 32], [0x22u8; 32]]);
-    }
-
-    #[test]
-    fn unshield_literal_parser_preserves_quantity_and_checks_v1_scalar_boundary() {
-        let maximum = u128::MAX.to_string();
-        let quantity = super::parse_unshield_public_amount(&maximum)
-            .expect("u128::MAX is a valid whole quantity proof scalar");
-        assert_eq!(quantity.to_string(), maximum);
-        assert_eq!(quantity.scale(), 0);
-
-        for (raw, expected) in [
-            ("1.5", "whole quantity with canonical scale 0"),
-            (
-                "340282366920938463463374607431768211456",
-                "exceeds the u128 V1 proof-scalar range",
-            ),
-            ("-1", "canonical non-negative quantity literal"),
-        ] {
-            let error = super::parse_unshield_public_amount(raw)
-                .expect_err("invalid V1 unshield proof scalar must fail");
-            assert!(
-                error.contains(expected),
-                "raw={raw}: expected `{expected}` in `{error}`"
-            );
-        }
-    }
-
-    #[test]
-    fn unshield_inline_amount_uses_the_explicit_u128_protocol_domain() {
-        let account = sample_account_literal();
-        let inputs = "\\x00".repeat(32);
-        let source = |amount: &str| {
-            format!(
-                r#"
-seiyaku UnshieldAmount {{
-  view fn build() -> bytes {{
-    return crypto::zk::build_unshield(
-      asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"),
-      destination: AccountId::parse("{account}"),
-      amount: {amount},
-      inputs: b"{inputs}",
-      backend: "halo2",
-      proof: b"proof",
-      verification_key: b"vk",
-    );
-  }}
-}}
-"#
-            )
-        };
-
-        Compiler::new()
-            .compile_source(&source("9223372036854775808"))
-            .expect("a contextual whole quantity above i64 but inside u128 must compile");
-
-        let quantity_const = source("AMOUNT").replacen(
-            "seiyaku UnshieldAmount {",
-            "seiyaku UnshieldAmount { const quantity AMOUNT = 7;",
-            1,
-        );
-        Compiler::new()
-            .compile_source(&quantity_const)
-            .expect("an explicit quantity constant must compile");
-
-        for (amount, expected) in [
-            ("1.5", "requires a whole quantity with scale 0"),
-            (
-                "340282366920938463463374607431768211456",
-                "quantity exceeds the u128 V1 proof-scalar range",
-            ),
-        ] {
-            let error = Compiler::new()
-                .compile_source(&source(amount))
-                .expect_err("amount outside the protocol u128 domain must fail");
-            assert!(
-                error.contains(expected),
-                "amount={amount}: expected `{expected}` in {error}"
-            );
-        }
-
-        let error = Compiler::new()
-            .compile_source(&source("-1"))
-            .expect_err("negative contextual quantity must fail");
-        assert!(
-            error.contains("E_NEGATIVE_QUANTITY")
-                && error.contains("contextual quantity literal cannot be negative"),
-            "negative amount must use the stable quantity diagnostic: {error}"
-        );
-    }
-
-    #[test]
-    fn unshield_inline_rejects_runtime_non_quantity_and_non_literal_amounts() {
-        let account = sample_account_literal();
-        let inputs = "\\x00".repeat(32);
-        let source = |amount_type: &str| {
-            format!(
-                r#"
-seiyaku RuntimeUnshieldAmount {{
-  view fn build({amount_type} amount) {{
-    let _bytes = crypto::zk::build_unshield(
-      asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"),
-      destination: AccountId::parse("{account}"),
-      amount: amount,
-      inputs: b"{inputs}",
-      backend: "halo2",
-      proof: b"proof",
-      verification_key: b"vk",
-    );
-  }}
-}}
-"#
-            )
-        };
-
-        for amount_type in ["int", "decimal"] {
-            let error = Compiler::new()
-                .compile_source(&source(amount_type))
-                .expect_err("runtime non-quantity amount must fail semantic validation");
-            assert!(
-                error.contains("AssetDefinitionId, AccountId, quantity amount"),
-                "type={amount_type}: unexpected diagnostic: {error}"
-            );
-        }
-
-        let error = Compiler::new()
-            .compile_source(&source("quantity"))
-            .expect_err("the V1 inline builder still requires a literal quantity");
-        assert!(
-            error.contains("build_unshield_inline requires literal amount"),
-            "runtime quantity must retain the literal-builder diagnostic: {error}"
-        );
-    }
-
-    #[test]
-    fn inline_zk_builder_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  let _bytes = ledger::governance::build_submit_ballot(
-    election_id: "election",
-    ciphertext: 1,
-    nullifier: b"00",
-    backend: "halo2",
-    proof: b"proof",
-    verification_key: b"vk",
-  );
-}
-
-}
-"#,
-                "ledger::governance::build_submit_ballot expects (string election_id, bytes ciphertext, bytes nullifier32, string backend, bytes proof, bytes vk)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  let _bytes = crypto::zk::build_unshield(
-    asset_definition: Name::parse("asset"),
-    destination: context::authority(),
-    amount: 1,
-    inputs: b"00",
-    backend: "halo2",
-    proof: b"proof",
-    verification_key: b"vk",
-  );
-}
-
-}
-"#,
-                "crypto::zk::build_unshield expects (AssetDefinitionId, AccountId, quantity amount, bytes inputs32, [bytes outputs32,] string backend, bytes proof, bytes vk)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  let _bytes = crypto::zk::build_unshield(
-    asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"),
-    destination: context::authority(),
-    amount: 1,
-    inputs: b"00",
-    backend: "halo2",
-    proof: 1,
-    verification_key: b"vk",
-  );
-}
-
-}
-"#,
-                "crypto::zk::build_unshield expects (AssetDefinitionId, AccountId, quantity amount, bytes inputs32, [bytes outputs32,] string backend, bytes proof, bytes vk)",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse invalid inline builder source");
-            let err =
-                analyze(&parsed).expect_err("semantic analysis should reject inline builder args");
-            assert!(
-                err.message.contains(expected),
-                "expected error containing {expected:?}, got {}",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn vendor_bridge_and_subscription_builtins_emit_syscalls() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-kotoage fn run(bytes payload) authorize("Admin") {
-  ledger::sccp::record(payload);
-  ledger::governance::submit_ballot(payload);
-  crypto::zk::submit_unshield(payload);
-  ledger::subscription::bill();
-  ledger::subscription::record_usage();
-}
-
-}
-"#;
-        let compiler = test_mode_compiler();
-        let bytes = compiler
-            .compile_source(src)
-            .expect("compile vendor bridge and subscription helpers");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        let syscall_needle = |syscall: u32| {
-            encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                u8::try_from(syscall).expect("test syscall id fits in u8"),
-            )
-            .to_le_bytes()
-        };
-
-        let execute_instruction =
-            syscall_needle(ivm_abi::syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION);
-        let execute_instruction_count = code
-            .windows(execute_instruction.len())
-            .filter(|window| *window == execute_instruction)
-            .count();
-        assert_eq!(
-            execute_instruction_count, 3,
-            "typed SCCP/governance/ZK operations should lower to SMARTCONTRACT_EXECUTE_INSTRUCTION"
-        );
-        for (tag, label) in [
-            (
-                ivm_abi::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT,
-                "SubmitBallot",
-            ),
-            (
-                ivm_abi::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_UNSHIELD,
-                "Unshield",
-            ),
-            (
-                ivm_abi::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_RECORD_SCCP_MESSAGE,
-                "RecordSccpMessage",
-            ),
-        ] {
-            let tag_word =
-                encode_addi(11, 0, i16::try_from(tag).expect("instruction tag fits i16"))
-                    .expect("encode instruction tag")
-                    .to_le_bytes();
-            assert!(
-                code.windows(tag_word.len())
-                    .any(|window| window == tag_word),
-                "expected {label} operation tag in compiled code"
-            );
-        }
-
-        for (syscall, label) in [
-            (
-                ivm_abi::syscalls::SYSCALL_INPUT_PUBLISH_TLV,
-                "INPUT_PUBLISH_TLV",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_SUBSCRIPTION_BILL,
-                "SUBSCRIPTION_BILL",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE,
-                "SUBSCRIPTION_RECORD_USAGE",
-            ),
-        ] {
-            let needle = syscall_needle(syscall);
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "expected {label} syscall in compiled code"
-            );
-        }
-    }
-
-    #[test]
-    fn vendor_bridge_and_subscription_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::sccp::record(1);
-}
-
-}
-"#,
-                "ledger::sccp::record expects (bytes) where the argument is a pointer to NoritoBytes TLV in INPUT",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  ledger::subscription::record_usage(1);
-}
-
-}
-"#,
-                "ledger::subscription::record_usage expects no arguments",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err = analyze(&parsed)
-                .expect_err("semantic analysis should reject bridge/subscription args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-
-        assert_internal_source_names_rejected(&[
-            "query_execute_norito",
-            "execute_query",
-            "ledger::query::execute_raw",
-        ]);
-    }
-
-    #[test]
-    fn raw_contract_calls_are_not_a_source_api() {
-        for call in [
-            r#"contract::call(contract: target, entrypoint: "settle", arguments: payload)"#,
-            r#"seiyaku::call(contract: target, entrypoint: "settle", arguments: payload)"#,
-            r#"call_contract(target, "settle", payload)"#,
-        ] {
-            let src = format!(
-                r#"seiyaku Relay {{
-  kotoage fn run(bytes target, Json payload) -> bytes authorize("Admin") {{
-    return {call};
-  }}
-}}"#
-            );
-            let error = test_mode_compiler()
-                .compile_source(&src)
-                .expect_err("raw contract-call bridge must be compiler-internal");
-            assert!(
-                error.contains("K1001")
-                    || error.contains("unknown function or builtin")
-                    || error.contains("compiler-internal"),
-                "unexpected raw-call error: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn hash_builtins_emit_hash_syscalls_and_complete_access() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-view fn digest() -> bytes {
-  let payload = b"\x01\x02\x03";
-  let _sm3 = crypto::sm3(payload);
-  let _sha256 = crypto::sha256(payload);
-  let _sha3 = crypto::sha3(payload);
-  let _blake2b = crypto::blake2b256(payload);
-  let _keccak = crypto::keccak256(payload);
-  return crypto::iroha_hash(payload);
-}
-
-}
-"#;
-        let compiler = test_mode_compiler();
-        let (bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile hash helpers");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        for (syscall, label) in [
-            (
-                ivm_abi::syscalls::SYSCALL_INPUT_PUBLISH_TLV,
-                "INPUT_PUBLISH_TLV",
-            ),
-            (ivm_abi::syscalls::SYSCALL_SM3_HASH, "SM3_HASH"),
-            (ivm_abi::syscalls::SYSCALL_SHA256_HASH, "SHA256_HASH"),
-            (ivm_abi::syscalls::SYSCALL_SHA3_HASH, "SHA3_HASH"),
-            (
-                ivm_abi::syscalls::SYSCALL_BLAKE2B256_HASH,
-                "BLAKE2B256_HASH",
-            ),
-            (ivm_abi::syscalls::SYSCALL_KECCAK256_HASH, "KECCAK256_HASH"),
-            (ivm_abi::syscalls::SYSCALL_IROHA_HASH, "IROHA_HASH"),
-        ] {
-            let needle = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                u8::try_from(syscall).expect("hash syscall id fits in u8"),
-            )
-            .to_le_bytes();
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "expected {label} syscall in compiled code"
-            );
-        }
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
-        let digest = entrypoints
-            .iter()
-            .find(|entry| entry.name == "digest")
-            .expect("digest entrypoint");
-        assert_ne!(digest.access_hints_complete, Some(false));
-        assert!(digest.access_hints_skipped.is_empty());
-        assert_test_mode_override_read(&digest.read_keys);
-        assert!(digest.write_keys.is_empty());
-    }
-
-    #[test]
-    fn hash_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  let _bad = crypto::sha256(1);
-}
-
-}
-"#,
-                "crypto::sha256 expects (bytes) argument pointing to INPUT TLV",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  let _bad = crypto::sm3(1);
-}
-
-}
-"#,
-                "crypto::sm3 expects (bytes) argument pointing to INPUT TLV",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err = analyze(&parsed).expect_err("semantic analysis should reject hash args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn crypto_builtins_emit_signature_and_sm4_syscalls_and_complete_access() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-view fn crypt() -> int {
-  let payload = b"\x01\x02\x03";
-  let sm2 = crypto::sm2::verify(message: payload, signature: payload, public_key: payload);
-  let sm2_distid = crypto::sm2::verify(message: payload, signature: payload, public_key: payload, distid: payload);
-  let generic = crypto::verify_signature(message: payload, signature: payload, public_key: payload, scheme: 0);
-  let gcm = crypto::sm4_gcm::seal(key: payload, nonce: payload, aad: payload, payload: payload);
-  let _opened_gcm = crypto::sm4_gcm::open(key: payload, nonce: payload, aad: payload, payload: gcm);
-  let ccm = crypto::sm4_ccm::seal(key: payload, nonce: payload, aad: payload, payload: payload, tag_length: 12);
-  let _opened_ccm = crypto::sm4_ccm::open(key: payload, nonce: payload, aad: payload, payload: ccm);
-  if !sm2 {
-    return 0;
-  }
-  if !sm2_distid {
-    return 0;
-  }
-  if !generic {
-    return 0;
-  }
-  return 1;
-}
-
-}
-"#;
-        let compiler = test_mode_compiler();
-        let (bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile crypto helpers");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        for (syscall, label) in [
-            (
-                ivm_abi::syscalls::SYSCALL_INPUT_PUBLISH_TLV,
-                "INPUT_PUBLISH_TLV",
-            ),
-            (ivm_abi::syscalls::SYSCALL_SM2_VERIFY, "SM2_VERIFY"),
-            (
-                ivm_abi::syscalls::SYSCALL_VERIFY_SIGNATURE,
-                "VERIFY_SIGNATURE",
-            ),
-            (ivm_abi::syscalls::SYSCALL_SM4_GCM_SEAL, "SM4_GCM_SEAL"),
-            (ivm_abi::syscalls::SYSCALL_SM4_GCM_OPEN, "SM4_GCM_OPEN"),
-            (ivm_abi::syscalls::SYSCALL_SM4_CCM_SEAL, "SM4_CCM_SEAL"),
-            (ivm_abi::syscalls::SYSCALL_SM4_CCM_OPEN, "SM4_CCM_OPEN"),
-        ] {
-            let needle = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                u8::try_from(syscall).expect("crypto syscall id fits in u8"),
-            )
-            .to_le_bytes();
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "expected {label} syscall in compiled code"
-            );
-        }
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
-        let crypt = entrypoints
-            .iter()
-            .find(|entry| entry.name == "crypt")
-            .expect("crypt entrypoint");
-        assert_ne!(crypt.access_hints_complete, Some(false));
-        assert!(crypt.access_hints_skipped.is_empty());
-        assert_test_mode_override_read(&crypt.read_keys);
-        assert!(crypt.write_keys.is_empty());
-    }
-
-    #[test]
-    fn crypto_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  let payload = b"\x01\x02\x03";
-  let _bad = crypto::sm2::verify(message: payload, signature: payload);
-}
-
-}
-"#,
-                "E_MISSING_NAMED_ARGUMENT",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  let payload = b"\x01\x02\x03";
-  let _bad = crypto::sm2::verify(message: payload, signature: payload, public_key: payload, distid: 1);
-}
-
-}
-"#,
-                "crypto::sm2::verify optional distid must be provided as bytes pointer",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  let payload = b"\x01\x02\x03";
-  let _bad = crypto::verify_signature(message: payload, signature: payload, public_key: payload, scheme: Name::parse("scheme"));
-}
-
-}
-"#,
-                "crypto::verify_signature expects scheme code as int",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  let payload = b"\x01\x02\x03";
-  let _bad = crypto::sm4_gcm::seal(key: payload, nonce: payload, aad: payload, payload: 1);
-}
-
-}
-"#,
-                "crypto::sm4_gcm::seal expects (bytes, bytes, bytes, bytes)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-
-fn main() {
-  let payload = b"\x01\x02\x03";
-  let _bad = crypto::sm4_ccm::seal(key: payload, nonce: payload, aad: payload, payload: payload, tag_length: Name::parse("tag"));
-}
-
-}
-"#,
-                "crypto::sm4_ccm::seal optional tag length must be int",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err = analyze(&parsed).expect_err("semantic analysis should reject crypto args");
-            if expected.starts_with("E_") {
-                assert_eq!(err.code, expected, "unexpected diagnostic: {err:?}");
-            } else {
-                assert!(
-                    err.message.contains(expected),
-                    "expected `{expected}`, got `{}`",
-                    err.message
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn raw_codec_builtins_are_not_a_source_api() {
-        assert_internal_source_names_rejected(&[
-            "encode_int",
-            "decode_int",
-            "encode_json",
-            "decode_json",
-            "codec::encode_i64",
-            "codec::decode_i64",
-            "codec::encode_json",
-            "codec::decode_json",
-        ]);
-    }
-
-    #[test]
-    fn truncated_scalar_crypto_and_ephemeral_nullifiers_are_not_source_apis() {
-        assert_internal_source_names_rejected(&[
-            "crypto::poseidon2",
-            "crypto::poseidon6",
-            "crypto::pubkgen",
-            "crypto::use_nullifier",
-        ]);
-    }
-
-    #[test]
-    fn public_scalar_valcom_is_rejected() {
-        let src = r#"
-seiyaku CompilerFixture {
-  view fn rejected() -> int {
-    return crypto::valcom(left: 1, right: 2);
-  }
-}
-"#;
-        let parsed = parse(src).expect("parse public valcom source");
-        let error = semantic::SemanticContext::with_zk_enabled(true)
-            .analyze(&parsed)
-            .expect_err("public scalar valcom must fail closed");
-        assert_eq!(error.code, "K2003");
-        assert_eq!(
-            error.message,
-            "crypto::valcom expects two typed Secret<int|decimal|quantity> arguments"
-        );
-    }
-
-    #[test]
-    fn retired_numeric_helper_surface_is_rejected() {
-        for call in [
-            "numeric::neg(1)",
-            "numeric::to_i64(1)",
-            "numeric::add(left: 1, right: 2)",
-            "numeric::rem(left: 1, right: 2)",
-            "numeric::ge(left: 1, right: 2)",
-            "math::isqrt(9)",
-            "math::abs(-1)",
-            "math::min(left: 1, right: 2)",
-            "math::max(left: 1, right: 2)",
-            "math::div_ceil(left: 5, right: 2)",
-            "math::gcd(left: 6, right: 4)",
-            "math::mean(left: 1, right: 2)",
-        ] {
-            let source = format!(
-                "seiyaku CompilerFixture {{ view fn probe() -> int {{ let value = {call}; return 0; }} }}"
-            );
-            let error = test_mode_compiler()
-                .compile_source(&source)
-                .expect_err("retired numeric helper must be unknown");
-            assert!(
-                error.contains("E_RETIRED_NUMERIC_HELPER"),
-                "unexpected rejection for {call}: {error}"
-            );
-        }
-
-        let canonical = r#"
-            seiyaku CompilerFixture {
-                view fn wrapping(int left, int right) -> (int, int, int, int) {
-                    return (
-                        math::wrapping_neg(left),
-                        math::wrapping_add(left: left, right: right),
-                        math::wrapping_sub(left: left, right: right),
-                        math::wrapping_mul(left: left, right: right)
-                    );
-                }
-            }
-        "#;
-        test_mode_compiler()
-            .compile_source(canonical)
-            .expect("canonical V1 wrapping helpers must not match retired-helper diagnostics");
-    }
-
-    #[test]
-    fn numeric_operators_emit_the_nominal_v1_syscall_families() {
-        let source = r#"
-seiyaku CompilerFixture {
-    view fn compute(
-        int a,
-        int b,
-        decimal x,
-        decimal y,
-        quantity q,
-        quantity r,
-    ) -> (int, decimal, quantity, decimal) {
-        return (a + b, x * y, q - r, q / r);
-    }
-
-    view fn compare(quantity left, quantity right) -> bool {
-        return left >= right;
-    }
-}
-"#;
-        let artifact = test_mode_compiler()
-            .compile_source(source)
-            .expect("compile exact numeric operators");
-        let metadata = ProgramMetadata::parse(&artifact).expect("parse metadata");
-        let code = &artifact[metadata.code_offset..];
-        for syscall in [
-            ivm_abi::syscalls::SYSCALL_INT_ADD,
-            ivm_abi::syscalls::SYSCALL_DECIMAL_MUL,
-            ivm_abi::syscalls::SYSCALL_QUANTITY_SUB,
-            ivm_abi::syscalls::SYSCALL_QUANTITY_RATIO_EXACT,
-            ivm_abi::syscalls::SYSCALL_QUANTITY_GE,
-        ] {
-            let encoded = encoding::wide::encode_syscallx(syscall).to_le_bytes();
-            assert!(
-                code.windows(encoded.len()).any(|window| window == encoded),
-                "missing V1 numeric syscall {syscall:#x}"
-            );
-        }
-    }
-
-    #[test]
-    fn raw_name_decode_builtin_is_not_a_source_api() {
-        assert_internal_source_names_rejected(&["name_decode", "codec::decode_name"]);
-    }
-
-    #[test]
-    fn raw_pointer_codec_plumbing_is_not_a_source_api() {
-        assert_internal_source_names_rejected(&[
-            "tlv_eq",
-            "tlv_len",
-            "pointer_to_norito",
-            "codec::tlv_eq",
-            "codec::tlv_len",
-            "codec::to_norito",
-        ]);
-
-        for (name, code, message) in [
-            (
-                "path",
-                "K1001",
-                "`path(...)` was removed as a free helper; use `base.path(segment)`",
-            ),
-            (
-                "codec::path",
-                "K2002",
-                "unknown function or builtin `codec::path`",
-            ),
-        ] {
-            let source = format!(
-                "seiyaku CompilerFixture {{ view fn probe() -> int {{ {name}(); return 0; }} }}"
-            );
-            let error = test_mode_compiler()
-                .compile_source(&source)
-                .expect_err("retired raw path helpers must not resolve from source");
-            assert!(
-                error.contains(code) && error.contains(message),
-                "path helper `{name}` did not retain its canonical rejection: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn bytes_len_emits_only_the_typed_tlv_length_path_and_complete_access() {
-        let source = r#"
-seiyaku CompilerFixture {
-    view fn length(bytes value) -> int {
-        return bytes::len(value);
-    }
-}
-"#;
-        let (artifact, manifest) = test_mode_compiler()
-            .compile_source_with_manifest(source)
-            .expect("typed bytes length must compile");
-        let parsed = ProgramMetadata::parse(&artifact).expect("parse bytes length artifact");
-        let code = &artifact[parsed.code_offset..];
-        for syscall in [
-            ivm_abi::syscalls::SYSCALL_INPUT_PUBLISH_TLV,
-            ivm_abi::syscalls::SYSCALL_TLV_LEN,
-        ] {
-            let needle = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                u8::try_from(syscall).expect("bytes length syscall id fits in u8"),
-            )
-            .to_le_bytes();
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "missing bytes length syscall {syscall:#x}"
-            );
-        }
-
-        let entrypoint = manifest
-            .entrypoints
-            .expect("entrypoint manifest")
-            .into_iter()
-            .find(|entrypoint| entrypoint.name == "length")
-            .expect("length entrypoint");
-        assert_ne!(entrypoint.access_hints_complete, Some(false));
-        assert!(entrypoint.access_hints_skipped.is_empty());
-        assert_test_mode_override_read(&entrypoint.read_keys);
-        assert!(entrypoint.write_keys.is_empty());
-    }
-
-    #[test]
-    fn bytes_len_rejects_wrong_types_flat_aliases_and_raw_codec_names() {
-        for ty in ["Json", "Name", "AccountId", "string", "int"] {
-            let source = format!(
-                "seiyaku CompilerFixture {{ view fn probe({ty} value) -> int {{ return bytes::len(value); }} }}"
-            );
-            let error = test_mode_compiler()
-                .compile_source(&source)
-                .expect_err("bytes::len must accept only bytes");
-            assert!(
-                error.contains("bytes::len expects exactly one bytes argument"),
-                "wrong-type `{ty}` was rejected for the wrong reason: {error}"
-            );
-        }
-
-        for name in [
-            "len",
-            "bytes_len",
-            "codec::len",
-            "tlv_len",
-            "codec::tlv_len",
-        ] {
-            let source = format!(
-                "seiyaku CompilerFixture {{ view fn probe(bytes value) -> int {{ return {name}(value); }} }}"
-            );
-            let error = test_mode_compiler()
-                .compile_source(&source)
-                .expect_err("legacy or raw length helper must not resolve");
-            assert!(
-                error.contains("K1001")
-                    || error.contains("K2002")
-                    || error.contains("E_INTERNAL_BUILTIN")
-                    || error.contains("unknown function or builtin")
-                    || error.contains("compiler-internal"),
-                "helper `{name}` was rejected for the wrong reason: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn account_id_alias_literal_emits_resolve_account_alias_syscall() {
-        let compiler = test_mode_compiler();
-        let bytes = compiler
-            .compile_source(
-                r#"
-seiyaku CompilerFixture {
-view fn account() -> AccountId { return AccountId::parse("merchant@paynet"); }
-}
-"#,
-            )
-            .expect("compile alias shorthand");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS as u8,
-        )
-        .to_le_bytes();
-        assert!(
-            bytes[parsed.code_offset..]
-                .windows(needle.len())
-                .any(|window| window == needle),
-            "expected RESOLVE_ACCOUNT_ALIAS syscall for alias shorthand"
-        );
-    }
-
-    #[test]
-    fn account_id_domain_qualified_alias_literal_emits_resolve_account_alias_syscall() {
-        let compiler = test_mode_compiler();
-        let bytes = compiler
-            .compile_source(
-                r#"
-seiyaku CompilerFixture {
-view fn account() -> AccountId { return AccountId::parse("merchant@bank.paynet"); }
-}
-"#,
-            )
-            .expect("compile domain-qualified alias shorthand");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS as u8,
-        )
-        .to_le_bytes();
-        assert!(
-            bytes[parsed.code_offset..]
-                .windows(needle.len())
-                .any(|window| window == needle),
-            "expected RESOLVE_ACCOUNT_ALIAS syscall for domain-qualified alias shorthand"
-        );
-    }
-
-    #[test]
-    fn resolve_account_alias_builtin_emits_syscall() {
-        let compiler = test_mode_compiler();
-        let bytes = compiler
-            .compile_source(
-                r#"
-seiyaku CompilerFixture {
-view fn account() -> AccountId { return ledger::account::resolve_alias("merchant@paynet"); }
-}
-"#,
-            )
-            .expect("compile builtin alias resolution");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS as u8,
-        )
-        .to_le_bytes();
-        assert!(
-            bytes[parsed.code_offset..]
-                .windows(needle.len())
-                .any(|window| window == needle),
-            "expected RESOLVE_ACCOUNT_ALIAS syscall for builtin alias resolution"
-        );
-    }
-
-    #[test]
-    fn resolve_account_alias_builtin_rejects_invalid_arguments() {
-        let parsed = parse(
-            r#"
-seiyaku CompilerFixture {
-fn main() { let _acct = ledger::account::resolve_alias(json::object()); }
-}
-"#,
-        )
-        .expect("parse invalid alias resolution");
-        let err = analyze(&parsed).expect_err("semantic analysis should reject alias arg type");
-        assert!(
-            err.message
-                .contains("ledger::account::resolve_alias expects (string|bytes)"),
-            "unexpected semantic error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn public_context_builtins_emit_syscalls() {
-        let compiler = test_mode_compiler();
-        let bytes = compiler
-            .compile_source(
-                r#"
-seiyaku CompilerFixture {
-
-view fn main() {
-  let _authority = context::authority();
-  let _subject = context::seiyaku_subject();
-  let _now = context::current_time_ms();
-  let _height = context::block_height();
-  let _block_time = context::block_time_ms();
-  let _chain = context::chain_id();
-  let _seiyaku = context::seiyaku_address();
-  let _kotoage = context::kotoage();
-}
-
-}
-"#,
-            )
-            .expect("compile runtime sysvars");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        for (syscall, label) in [
-            (ivm_abi::syscalls::SYSCALL_GET_AUTHORITY, "GET_AUTHORITY"),
-            (
-                ivm_abi::syscalls::SYSCALL_SYSVAR_CONTRACT_SUBJECT,
-                "SYSVAR_CONTRACT_SUBJECT",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_CURRENT_TIME_MS,
-                "CURRENT_TIME_MS",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_SYSVAR_BLOCK_HEIGHT,
-                "SYSVAR_BLOCK_HEIGHT",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS,
-                "SYSVAR_BLOCK_TIME_MS",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_SYSVAR_CHAIN_ID,
-                "SYSVAR_CHAIN_ID",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_SYSVAR_CONTRACT_ADDRESS,
-                "SYSVAR_CONTRACT_ADDRESS",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_SYSVAR_ENTRYPOINT,
-                "SYSVAR_ENTRYPOINT",
-            ),
-        ] {
-            let word = if let Ok(imm8) = u8::try_from(syscall) {
-                encoding::wide::encode_sys(instruction::wide::system::SCALL, imm8)
-            } else {
-                encoding::wide::encode_syscallx(syscall)
-            };
-            let needle = word.to_le_bytes();
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "expected {label} syscall"
-            );
-        }
-    }
-
-    #[test]
-    fn public_context_builtins_reject_invalid_arguments() {
-        for (source, expected) in [
-            (
-                r#"
-seiyaku CompilerFixture {
-fn main() { let _authority = context::authority(1); }
-}
-"#,
-                "context::authority expects no arguments",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-fn main() { let _subject = context::seiyaku_subject(1); }
-}
-"#,
-                "context::seiyaku_subject expects no arguments",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-fn main() { let _height = context::block_height(1); }
-}
-"#,
-                "context::block_height expects no arguments",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-fn main() { let _chain = context::chain_id(1); }
-}
-"#,
-                "context::chain_id expects no arguments",
-            ),
-        ] {
-            let parsed = parse(source).expect("parse invalid runtime sysvar call");
-            let err = analyze(&parsed).expect_err("semantic analysis should reject sysvar arity");
-            assert!(
-                err.message.contains(expected),
-                "unexpected semantic error: {}",
-                err.message
-            );
-        }
-
-        assert_internal_source_names_rejected(&["sysvar_authority"]);
-    }
-
-    #[test]
-    fn native_control_and_recovery_builtins_emit_typed_syscalls() {
-        let compiler = test_mode_compiler();
-        let bytes = compiler
-            .compile_source(
-                r#"
-seiyaku CompilerFixture {
-kotoage fn apply(AccountId account, AssetDefinitionId asset, Option<quantity> cap, quantity replacement_cap, string alias, AccountId replacement, Option<string> reason) authorize("ControlAdmin") {
-  let Option<quantity> no_cap = Option::none;
-  ledger::asset::set_transfer_availability(account: account, asset_definition: asset, expected_revision: 0, incoming: false, outgoing: false, reason: reason);
-  ledger::asset::set_transfer_daily_limit(account: account, asset_definition: asset, cap: cap);
-  ledger::asset::set_transfer_daily_limit(account: account, asset_definition: asset, cap: Option::some(replacement_cap));
-  ledger::asset::set_transfer_daily_limit(account: account, asset_definition: asset, cap: no_cap);
-  ledger::asset::set_holding_limit(account: account, asset_definition: asset, limit: cap);
-  ledger::asset::set_holding_limit(account: account, asset_definition: asset, limit: Option::some(replacement_cap));
-  ledger::asset::set_holding_limit(account: account, asset_definition: asset, limit: no_cap);
-  ledger::account::recovery::propose(alias: alias, replacement: replacement);
-  ledger::account::recovery::approve(alias: alias);
-  ledger::account::recovery::cancel(alias: alias);
-  ledger::account::recovery::finalize(alias: alias);
-}
-}
-"#,
-            )
-            .expect("compile typed native control and recovery calls");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-        for (syscall, label) in [
-            (
-                ivm_abi::syscalls::SYSCALL_SET_ASSET_TRANSFER_AVAILABILITY,
-                "SET_ASSET_TRANSFER_AVAILABILITY",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_SET_ASSET_TRANSFER_DAILY_LIMIT,
-                "SET_ASSET_TRANSFER_DAILY_LIMIT",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_SET_ASSET_HOLDING_LIMIT,
-                "SET_ASSET_HOLDING_LIMIT",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_ACCOUNT_RECOVERY_PROPOSE,
-                "ACCOUNT_RECOVERY_PROPOSE",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_ACCOUNT_RECOVERY_APPROVE,
-                "ACCOUNT_RECOVERY_APPROVE",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_ACCOUNT_RECOVERY_CANCEL,
-                "ACCOUNT_RECOVERY_CANCEL",
-            ),
-            (
-                ivm_abi::syscalls::SYSCALL_ACCOUNT_RECOVERY_FINALIZE,
-                "ACCOUNT_RECOVERY_FINALIZE",
-            ),
-        ] {
-            let needle = encoding::wide::encode_syscallx(syscall).to_le_bytes();
-            assert!(
-                code.windows(needle.len()).any(|window| window == needle),
-                "expected {label} syscall"
-            );
-        }
-    }
-
-    #[test]
-    fn native_control_and_recovery_builtins_reject_wrong_types_and_arity() {
-        for (source, expected) in [
-            (
-                r#"
-seiyaku CompilerFixture {
-fn apply(AccountId account, AssetDefinitionId asset) {
-  ledger::asset::set_transfer_availability(account: account, asset_definition: asset, expected_revision: 0, incoming: true, outgoing: 1, reason: Option::some("operator review"));
-}
-}
-"#,
-                "ledger::asset::set_transfer_availability expects (AccountId, AssetDefinitionId, int, bool, bool, Option<string>)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-fn apply(AccountId account, AssetDefinitionId asset) {
-  ledger::asset::set_transfer_daily_limit(account: account, asset_definition: asset, cap: true);
-}
-}
-"#,
-                "ledger::asset::set_transfer_daily_limit expects (AccountId, AssetDefinitionId, Option<quantity>)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-fn apply(AccountId account, AssetDefinitionId asset) {
-  ledger::asset::set_holding_limit(account: account, asset_definition: asset, limit: true);
-}
-}
-"#,
-                "ledger::asset::set_holding_limit expects (AccountId, AssetDefinitionId, Option<quantity>)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-fn apply(AccountId replacement) {
-  ledger::account::recovery::propose(Name::parse("not_string"), replacement);
-}
-}
-"#,
-                "ledger::account::recovery::propose expects (string, AccountId)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-fn apply(AccountId alias) {
-  ledger::account::recovery::approve(alias);
-}
-}
-"#,
-                "ledger::account::recovery::approve expects (string)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-fn apply() {
-  ledger::account::recovery::cancel("alias@domain", "extra");
-}
-}
-"#,
-                "ledger::account::recovery::cancel expects (string)",
-            ),
-            (
-                r#"
-seiyaku CompilerFixture {
-fn apply() {
-  ledger::account::recovery::finalize();
-}
-}
-"#,
-                "ledger::account::recovery::finalize expects (string)",
-            ),
-        ] {
-            let parsed = parse(source).expect("parse invalid native control/recovery call");
-            let error = analyze(&parsed)
-                .expect_err("semantic analysis must reject invalid native control/recovery call");
-            assert!(
-                error.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                error.message
-            );
-        }
-    }
-
-    #[test]
-    fn create_nfts_for_all_users_builtin_emits_syscall() {
-        let compiler = test_mode_compiler();
-        let bytes = compiler
-            .compile_source(
-                r#"
-seiyaku CompilerFixture {
-
-kotoage fn main() authorize("NftAdmin") {
-  ledger::nft::create_for_all_users();
-}
-
-}
-"#,
-            )
-            .expect("compile create-for-all-users operation");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let code = &bytes[parsed.code_offset..];
-
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(ivm_abi::syscalls::SYSCALL_CREATE_NFTS_FOR_ALL_USERS)
-                .expect("create-for-all-users syscall fits imm8"),
-        )
-        .to_le_bytes();
-        assert!(
-            code.windows(needle.len()).any(|window| window == needle),
-            "expected CREATE_NFTS_FOR_ALL_USERS syscall"
-        );
-    }
-
-    #[test]
-    fn create_nfts_for_all_users_builtin_rejects_invalid_arguments() {
-        let source = r#"
-seiyaku CompilerFixture {
-fn main() { ledger::nft::create_for_all_users(1); }
-}
-"#;
-        let parsed = parse(source).expect("parse invalid create-for-all-users call");
-        let err = analyze(&parsed).expect_err("semantic analysis should reject unexpected args");
-        assert!(
-            err.message
-                .contains("ledger::nft::create_for_all_users expects no arguments"),
-            "unexpected semantic error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn runtime_execution_controls_are_not_source_apis() {
-        assert_internal_source_names_rejected(&[
-            "set_execution_depth",
-            "ledger::parameters::set_execution_depth",
-        ]);
-    }
-
-    #[test]
-    fn resolve_account_alias_invalid_literal_emits_syscall() {
-        let compiler = test_mode_compiler();
-        let bytes = compiler
-            .compile_source(
-                r#"
-seiyaku CompilerFixture {
-view fn account() -> AccountId { return ledger::account::resolve_alias("merchant@"); }
-}
-"#,
-            )
-            .expect("compile malformed builtin alias resolution");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS as u8,
-        )
-        .to_le_bytes();
-        assert!(
-            bytes[parsed.code_offset..]
-                .windows(needle.len())
-                .any(|window| window == needle),
-            "expected RESOLVE_ACCOUNT_ALIAS syscall for malformed builtin alias literals"
-        );
-    }
-
-    #[test]
-    fn resolve_account_alias_domain_qualified_builtin_emits_syscall() {
-        let compiler = test_mode_compiler();
-        let bytes = compiler
-            .compile_source(
-                r#"
-seiyaku CompilerFixture {
-view fn account() -> AccountId { return ledger::account::resolve_alias("merchant@bank.paynet"); }
-}
-"#,
-            )
-            .expect("compile domain-qualified builtin alias resolution");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS as u8,
-        )
-        .to_le_bytes();
-        assert!(
-            bytes[parsed.code_offset..]
-                .windows(needle.len())
-                .any(|window| window == needle),
-            "expected RESOLVE_ACCOUNT_ALIAS syscall for domain-qualified builtin"
-        );
-    }
-
-    #[test]
-    fn resolve_account_alias_invalid_domain_qualified_literal_emits_syscall() {
-        let compiler = test_mode_compiler();
-        let bytes = compiler
-            .compile_source(
-                r#"
-seiyaku CompilerFixture {
-view fn account() -> AccountId { return ledger::account::resolve_alias("merchant@bank."); }
-}
-"#,
-            )
-            .expect("compile malformed domain-qualified builtin alias resolution");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let needle = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS as u8,
-        )
-        .to_le_bytes();
-        assert!(
-            bytes[parsed.code_offset..]
-                .windows(needle.len())
-                .any(|window| window == needle),
-            "expected RESOLVE_ACCOUNT_ALIAS syscall for malformed domain-qualified builtin alias literals"
-        );
-    }
-
-    #[test]
-    fn account_id_canonical_literal_stays_static_without_alias_resolution() {
-        let canonical = iroha_data_model::account::AccountId::new(
-            "ed0120A98BAFB0663CE08D75EBD506FEC38A84E576A7C9B0897693ED4B04FD9EF2D18D"
-                .parse()
-                .expect("public key"),
-        )
-        .to_string();
-        let compiler = test_mode_compiler();
-        let bytes = compiler
-            .compile_source(&format!(
-                r#"
-seiyaku CompilerFixture {{
-view fn account() -> AccountId {{ return AccountId::parse("{canonical}"); }}
-}}
-"#
-            ))
-            .expect("compile canonical account literal");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let resolve = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS as u8,
-        )
-        .to_le_bytes();
-        assert!(
-            !bytes[parsed.code_offset..]
-                .windows(resolve.len())
-                .any(|window| window == resolve),
-            "canonical AccountId literals must not emit alias resolution syscalls"
-        );
-
-        let static_tlv =
-            super::encode_pointer_tlv_bytes(super::ir::DataRefKind::Account, &canonical)
-                .expect("encode static AccountId tlv");
-        assert!(
-            bytes
-                .windows(static_tlv.len())
-                .any(|window| window == static_tlv),
-            "canonical AccountId literals should be embedded as static TLVs"
-        );
-    }
-
-    #[test]
-    fn account_id_invalid_alias_shaped_literal_compiles_for_runtime_resolution() {
-        let compiler = test_mode_compiler();
-        let bytes = compiler
-            .compile_source(
-                r#"
-seiyaku CompilerFixture {
-view fn account() -> AccountId { return AccountId::parse("merchant@"); }
-}
-"#,
-            )
-            .expect("compile invalid alias-shaped literal");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let resolve = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS as u8,
-        )
-        .to_le_bytes();
-        assert!(
-            bytes[parsed.code_offset..]
-                .windows(resolve.len())
-                .any(|window| window == resolve),
-            "alias-shaped literals should defer validation to runtime resolution"
-        );
-    }
-
-    #[test]
-    fn account_id_invalid_domain_qualified_alias_shaped_literal_compiles_for_runtime_resolution() {
-        let compiler = test_mode_compiler();
-        let bytes = compiler
-            .compile_source(
-                r#"
-seiyaku CompilerFixture {
-view fn account() -> AccountId { return AccountId::parse("merchant@bank."); }
-}
-"#,
-            )
-            .expect("compile invalid domain-qualified alias-shaped literal");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let resolve = encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            ivm_abi::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS as u8,
-        )
-        .to_le_bytes();
-        assert!(
-            bytes[parsed.code_offset..]
-                .windows(resolve.len())
-                .any(|window| window == resolve),
-            "invalid domain-qualified alias-shaped literals should defer validation to runtime resolution"
-        );
-    }
-
-    #[test]
-    fn account_id_invalid_non_alias_literal_fails_compile_time_encoding() {
-        let compiler = test_mode_compiler();
-        let err = compiler
-            .compile_source(
-                r#"
-seiyaku CompilerFixture {
-view fn account() -> AccountId { return AccountId::parse("merchant"); }
-}
-"#,
-            )
-            .expect_err("invalid non-alias account literal should fail compile-time encoding");
-        assert!(
-            err.contains("invalid AccountId literal"),
-            "expected AccountId literal error, got: {err}"
-        );
-        assert!(
-            err.contains("merchant"),
-            "expected failing literal in error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn detect_vector_usage_includes_vector_gated_crypto_ops() {
-        let ops = [
-            instruction::wide::crypto::SHA256BLOCK,
-            instruction::wide::crypto::AESENC,
-            instruction::wide::crypto::AESDEC,
-        ];
-        for op in ops {
-            let word = encoding::wide::encode_rr(op, 0, 0, 0);
-            let code = word.to_le_bytes();
-            assert!(
-                super::detect_vector_usage(&code),
-                "expected vector usage for opcode {op:#04x}"
-            );
-        }
-    }
-
-    #[test]
-    fn detect_zk_usage_includes_zk_ops() {
-        let ops = [
-            instruction::wide::zk::ASSERT,
-            instruction::wide::zk::ASSERT_EQ,
-            instruction::wide::zk::FADD,
-        ];
-        for op in ops {
-            let word = encoding::wide::encode_rr(op, 0, 0, 0);
-            let code = word.to_le_bytes();
-            assert!(
-                super::detect_zk_usage(&code),
-                "expected zk usage for opcode {op:#04x}"
-            );
-        }
-    }
-
-    #[test]
-    fn require_exports_stable_error_code_and_uses_contract_abort_syscall() {
-        let src = r#"
-seiyaku Test {
-  error enum PaymentError {
-    Unauthorized = 1001,
-  }
-  kotoage fn main()  authorize("Entry") {
-    require(1 == 1, PaymentError::Unauthorized);
-  }
-}
-"#;
-        let compiler = test_mode_compiler();
-        let output = compiler
-            .compile_source_output(src, None)
-            .expect("compile require");
-        let bytes = output.artifact;
-        let manifest = output.manifest;
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        assert_eq!(
-            parsed.metadata.mode & crate::metadata::mode::ZK,
-            0,
-            "require should not enable ZK mode"
-        );
-        assert!(
-            parsed.contract_interface.is_none(),
-            "local test harness must keep its interface in the sidecar"
-        );
-        let sidecar_codes = output.contract_interface.error_codes.as_slice();
-        let manifest_codes = manifest
-            .error_codes
-            .as_deref()
-            .expect("manifest error codes");
-        for codes in [sidecar_codes, manifest_codes] {
-            assert_eq!(codes.len(), 1);
-            assert_eq!(codes[0].namespace, "PaymentError");
-            assert_eq!(codes[0].name, "Unauthorized");
-            assert_eq!(codes[0].code, 1001);
-        }
-
-        let mut found_abort = false;
-        let mut found_zk_assert = false;
-        for chunk in bytes[parsed.code_offset..].chunks_exact(4) {
-            let word = u32::from_le_bytes(<[u8; 4]>::try_from(chunk).unwrap());
-            let op = instruction::wide::opcode(word);
-            if op == instruction::wide::system::SCALL {
-                let (_op, imm8) = encoding::wide::decode_sys(word);
-                if imm8 == crate::syscalls::SYSCALL_CONTRACT_ABORT as u8 {
-                    found_abort = true;
-                }
-            }
-            if op == instruction::wide::zk::ASSERT || op == instruction::wide::zk::ASSERT_EQ {
-                found_zk_assert = true;
-            }
-        }
-        assert!(
-            found_abort,
-            "expected CONTRACT_ABORT syscall in compiled require"
-        );
-        assert!(
-            !found_zk_assert,
-            "require should not emit ZK ASSERT/ASSERT_EQ opcodes"
-        );
-    }
-
-    #[test]
-    fn assert_compiles_without_zk_mode_and_uses_abort_syscall() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn main()  authorize("Entry") {
-    test::assert(1 == 1);
-  }
-}
-"#;
-        let compiler = test_mode_compiler();
-        let bytes = compiler.compile_source(src).expect("compile assert");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        assert_eq!(
-            parsed.metadata.mode & crate::metadata::mode::ZK,
-            0,
-            "assert should not enable ZK mode"
-        );
-
-        let mut found_abort = false;
-        let mut found_zk_assert = false;
-        for chunk in bytes[parsed.code_offset..].chunks_exact(4) {
-            let word = u32::from_le_bytes(<[u8; 4]>::try_from(chunk).unwrap());
-            let op = instruction::wide::opcode(word);
-            if op == instruction::wide::system::SCALL {
-                let (_op, imm8) = encoding::wide::decode_sys(word);
-                if imm8 == crate::syscalls::SYSCALL_ABORT as u8 {
-                    found_abort = true;
-                }
-            }
-            if op == instruction::wide::zk::ASSERT || op == instruction::wide::zk::ASSERT_EQ {
-                found_zk_assert = true;
-            }
-        }
-        assert!(found_abort, "expected ABORT syscall in compiled assert");
-        assert!(
-            !found_zk_assert,
-            "assert should not emit ZK ASSERT/ASSERT_EQ opcodes"
-        );
-    }
-
-    #[test]
-    fn assert_eq_compiles_without_zk_mode_and_uses_abort_syscall() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn main()  authorize("Entry") {
-    test::assert_eq(actual: 1, expected: 1);
-  }
-}
-"#;
-        let compiler = test_mode_compiler();
-        let bytes = compiler.compile_source(src).expect("compile assert_eq");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        assert_eq!(
-            parsed.metadata.mode & crate::metadata::mode::ZK,
-            0,
-            "assert_eq should not enable ZK mode"
-        );
-
-        let mut found_abort = false;
-        let mut found_zk_assert = false;
-        for chunk in bytes[parsed.code_offset..].chunks_exact(4) {
-            let word = u32::from_le_bytes(<[u8; 4]>::try_from(chunk).unwrap());
-            let op = instruction::wide::opcode(word);
-            if op == instruction::wide::system::SCALL {
-                let (_op, imm8) = encoding::wide::decode_sys(word);
-                if imm8 == crate::syscalls::SYSCALL_ABORT as u8 {
-                    found_abort = true;
-                }
-            }
-            if op == instruction::wide::zk::ASSERT || op == instruction::wide::zk::ASSERT_EQ {
-                found_zk_assert = true;
-            }
-        }
-        assert!(found_abort, "expected ABORT syscall in compiled assert_eq");
-        assert!(
-            !found_zk_assert,
-            "assert_eq should not emit ZK ASSERT/ASSERT_EQ opcodes"
-        );
-    }
-
-    #[test]
-    fn source_meta_cannot_override_build_configuration() {
-        let src = r#"
-seiyaku Test {
-  meta { zk: true; }
-  kotoage fn main()  authorize("Entry") { let x = 1; }
-}
-"#;
-        let compiler = Compiler::new();
-        let err = compiler
-            .compile_source(src)
-            .expect_err("source policy must be rejected");
-        assert!(err.contains("source-level `meta { ... }` is not supported"));
-    }
-
-    #[test]
-    fn production_rejects_test_only_assertions() {
-        for assertion in [
-            "test::assert(true);",
-            "test::assert_eq(actual: 1, expected: 1);",
-        ] {
-            let source = format!(
-                "seiyaku Test {{ kotoage fn main() authorize(\"Entry\") {{ {assertion} }} }}"
-            );
-            let error = Compiler::new()
-                .compile_source(&source)
-                .expect_err("production assertion must be rejected");
-            assert!(
-                error.contains("E_TEST_ONLY_PRODUCTION")
-                    && error.contains("explicit compiler test mode"),
-                "unexpected error for `{assertion}`: {error}"
-            );
-            test_mode_compiler()
-                .compile_source(&source)
-                .expect("test mode should enable assertion builtins");
-        }
-    }
-
-    #[test]
-    fn vector_length_is_compiler_owned() {
-        for expression in ["runtime::set_vector_length(8)", "setvl(8)"] {
-            let src = format!(
-                r#"seiyaku Test {{
-  kotoage fn main() authorize("Entry") {{ {expression}; }}
-}}"#
-            );
-            let error = Compiler::new()
-                .compile_source(&src)
-                .expect_err("source must not select vector metadata");
-            assert!(
-                error.contains("unknown function or builtin")
-                    || error.contains("compiler-internal"),
-                "unexpected vector-control error: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn manifest_access_set_hints_from_state_only_contract() {
-        let src = r#"
-seiyaku Test {
-  state StateMap<Name, int> Foo;
-
-  kotoage fn set(Name pool, int value)  authorize("Entry") {
-    Foo[pool] = value;
-  }
-
-  kotoage fn get(Name pool) -> int  authorize("Entry") {
-    return Foo.get(pool).unwrap_or(0);
-  }
-}
-"#;
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert_eq!(hints.read_keys, vec![STATE_WILDCARD_KEY.to_string()]);
-        assert_eq!(hints.write_keys, vec![STATE_WILDCARD_KEY.to_string()]);
-    }
-
-    #[test]
-    fn zero_arg_public_entrypoint_retains_scalar_state_hints() {
-        let src = r#"
-seiyaku Test {
-  state int counter;
-
-  hajimari() { counter = 0; }
-
-  kotoage fn run()  authorize("Entry") {
-    let current = counter;
-    if current > 0 {
-      debug::info("tick");
-    }
-  }
-}
-"#;
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert_eq!(hints.read_keys, vec!["state:counter".to_string()]);
-        assert_eq!(
-            hints.write_keys,
-            vec!["state:counter".to_string()],
-            "the seiyaku-wide union must include the hajimari write"
-        );
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let run = entrypoints
-            .iter()
-            .find(|entry| entry.name == "run")
-            .expect("run entrypoint");
-        assert_eq!(run.read_keys, vec!["state:counter".to_string()]);
-        assert!(run.write_keys.is_empty());
-        assert_eq!(run.access_hints_complete, Some(true));
-        assert!(run.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn whole_program_dce_excludes_dead_private_dynamic_access_hints() {
-        let src = r#"
-seiyaku ReachableHints {
-  state int Counter;
-  state StateMap<int, int> DeadEntries;
-
-  hajimari() { Counter = 0; }
-
-  fn dead_lookup(int key) {
-    let _value = DeadEntries.get(key);
-    for (dead_key, dead_value) in DeadEntries.take(4) {
-      let _copy = dead_value;
-    }
-  }
-
-  view fn counter() -> int { return Counter; }
-}
-"#;
-        let (_bytes, manifest, report) = Compiler::new()
-            .compile_source_with_manifest_and_report(src)
-            .expect("compile reachable access hints");
-        assert!(
-            report
-                .budget_report
-                .iter()
-                .all(|function| function.function_name != "dead_lookup")
-        );
-        let hints = manifest
-            .access_set_hints
-            .expect("reachable scalar state emits access hints");
-        assert!(
-            hints.dynamic_reads.is_empty(),
-            "a dynamic read in removed private code must not constrain scheduler metadata: {hints:?}"
-        );
-    }
-
-    #[test]
-    fn unreachable_scans_in_retained_functions_emit_no_dynamic_hints() {
-        for body in [
-            r#"
-    return 0;
-    for (dead_key, dead_value) in Entries.take(4) {
-      let _copy = dead_value;
-    }
-"#,
-            r#"
-    if flag {
-      return 1;
-    } else {
-      return 2;
-    }
-    for (dead_key, dead_value) in Entries.range(1, 5) {
-      let _copy = dead_value;
-    }
-"#,
-            r#"
-    if false {
-      for (dead_key, dead_value) in Entries.take(4) {
-        let _copy = dead_value;
-      }
-    }
-    return 0;
-"#,
-            r#"
-    if true {
-      return 1;
-    } else {
-      for (dead_key, dead_value) in Entries.range(1, 5) {
-        let _copy = dead_value;
-      }
-      return 2;
-    }
-"#,
-        ] {
-            let source = format!(
-                r#"
-seiyaku ReachableHintControlFlow {{
-  state StateMap<int, int> Entries;
-
-  view fn scan(bool flag) -> int {{
-{body}
-  }}
-}}
-"#
-            );
-            let (_bytes, manifest) = Compiler::new()
-                .compile_source_with_manifest(&source)
-                .expect("compile retained function with unreachable scan");
-            assert!(
-                manifest
-                    .access_set_hints
-                    .as_ref()
-                    .is_none_or(|hints| hints.dynamic_reads.is_empty()),
-                "a scan with no reachable bytecode must not emit a dynamic hint"
-            );
-        }
-    }
-
-    #[test]
-    fn expression_nested_scans_retain_post_optimization_provenance() {
-        let cases = [
-            (
-                r#"
-seiyaku ExpressionHintIf {
-  state StateMap<Name, int> Entries;
-
-  view fn scan(bool flag) -> int {
-    if flag {
-      var int total = 0;
-      for (key, value) in Entries.take(3) {
-        total = total + value;
-      }
-      total
-    } else {
-      0
-    }
-  }
-}
-"#,
-                ("state:Entries", "Name", "take", 3),
-            ),
-            (
-                r#"
-seiyaku ExpressionHintMatch {
-  state StateMap<int, int> Entries;
-
-  fn identity(int value) -> int { value }
-
-  view fn scan(Option<int> maybe) -> int {
-    return identity(match maybe {
-      Option::some(seed) => {
-        var int total = seed;
-        for (key, value) in Entries.range(1, 3) {
-          total = total + key + value;
-        }
-        total
-      },
-      Option::none => 0,
-    });
-  }
-}
-"#,
-                ("state:Entries", "int", "range", 2),
-            ),
-        ];
-
-        for (source, expected) in cases {
-            let (_artifact, manifest) = Compiler::new()
-                .compile_source_with_manifest(source)
-                .expect("compile expression-nested StateMap scan");
-            let hints = manifest
-                .access_set_hints
-                .expect("reachable expression scan must emit access hints");
-            let actual = hints
-                .dynamic_reads
-                .iter()
-                .map(|hint| {
-                    (
-                        hint.base_key.as_str(),
-                        hint.key_type.as_str(),
-                        hint.bound_kind.as_str(),
-                        hint.max_keys,
-                    )
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(actual, vec![expected]);
-        }
-    }
-
-    #[test]
-    fn optimized_ir_dynamic_provenance_must_match_the_emitted_state_schema() {
-        use iroha_data_model::smart_contract::manifest::DynamicAccessHint;
-
-        fn state_keys(hint: Option<DynamicAccessHint>) -> ir::Instr {
-            ir::Instr::StateKeys {
-                dest: ir::Temp(0),
-                prefix: ir::Temp(1),
-                offset: ir::Temp(2),
-                limit: ir::Temp(3),
-                dynamic_access_hint: hint,
-            }
-        }
-
-        fn hint(key_type: &str) -> DynamicAccessHint {
-            DynamicAccessHint {
-                base_key: "state:Orders".to_owned(),
-                key_type: key_type.to_owned(),
-                bound_kind: "take".to_owned(),
-                max_keys: 1,
-            }
-        }
-
-        fn state(name: &str, ty: EmbeddedStateType) -> EmbeddedStateDescriptor {
-            EmbeddedStateDescriptor {
-                name: name.to_owned(),
-                ty,
-            }
-        }
-
-        let exact_hint = hint("int");
-        let exact_states = [state(
-            "Orders",
-            EmbeddedStateType::StateMap {
-                key: Box::new(EmbeddedStateType::Int),
-                value: Box::new(EmbeddedStateType::Bool),
-            },
-        )];
-        let (reads, writes) = collect_dynamic_access_hints(
-            &[call_graph_function(
-                "scan",
-                vec![state_keys(Some(exact_hint.clone()))],
-            )],
-            &exact_states,
-        )
-        .expect("exact optimized-IR provenance must validate");
-        assert_eq!(reads, vec![exact_hint]);
-        assert!(writes.is_empty());
-
-        let (reads, writes) = collect_dynamic_access_hints(
-            &[call_graph_function(
-                "direct_state_keys",
-                vec![state_keys(None)],
-            )],
-            &[],
-        )
-        .expect("direct state::keys has no compiler-proven StateMap hint");
-        assert!(reads.is_empty());
-        assert!(writes.is_empty());
-
-        for (states, expected) in [
-            (Vec::new(), "does not name a declared top-level StateMap"),
-            (
-                vec![state("Orders", EmbeddedStateType::Int)],
-                "does not name a declared top-level StateMap",
-            ),
-            (
-                vec![state(
-                    "Orders",
-                    EmbeddedStateType::StateMap {
-                        key: Box::new(EmbeddedStateType::Quantity),
-                        value: Box::new(EmbeddedStateType::Bool),
-                    },
-                )],
-                "declared StateMap key type is `quantity`",
-            ),
-        ] {
-            let error = collect_dynamic_access_hints(
-                &[call_graph_function(
-                    "scan",
-                    vec![state_keys(Some(hint("int")))],
-                )],
-                &states,
-            )
-            .expect_err("unknown, scalar, or key-mismatched provenance must fail closed");
-            assert!(error.starts_with("K3098:"), "{error}");
-            assert!(error.contains(expected), "{error}");
-        }
-    }
-
-    #[test]
-    fn bounded_state_map_scans_emit_exact_dynamic_read_hints() {
-        let src = r#"
-seiyaku BoundedHints {
-  state StateMap<Name, int> Names;
-  state StateMap<quantity, int> Quantities;
-  state StateMap<int, int> Empty;
-
-  view fn scan() -> int {
-    var int total = 0;
-    for (name1, value1) in Names.take(2) {
-      total = total + value1;
-    }
-    for (name2, value2) in Names.take(5) {
-      total = total + value2;
-    }
-    for (name3, value3) in Names.range(3, 7) {
-      total = total + value3;
-    }
-    for (quantity_key, quantity_value) in Quantities.range(0, 1) {
-      total = total + quantity_value;
-    }
-    for (empty_key, empty_value) in Empty.take(0) {
-      total = total + empty_value;
-    }
-    return total;
-  }
-}
-"#;
-        let (_bytes, manifest) = Compiler::new()
-            .compile_source_with_manifest(src)
-            .expect("compile bounded StateMap scans");
-        let hints = manifest
-            .access_set_hints
-            .expect("bounded scans must emit access hints");
-        let dynamic_reads = hints
-            .dynamic_reads
-            .iter()
-            .map(|hint| {
-                (
-                    hint.base_key.as_str(),
-                    hint.key_type.as_str(),
-                    hint.bound_kind.as_str(),
-                    hint.max_keys,
-                )
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            dynamic_reads,
-            vec![
-                ("state:Names", "Name", "range", 4),
-                ("state:Names", "Name", "take", 2),
-                ("state:Names", "Name", "take", 5),
-                ("state:Quantities", "quantity", "range", 1),
-            ]
-        );
-        assert!(
-            hints.dynamic_writes.is_empty(),
-            "first-release scan hints never infer dynamic writes"
-        );
-    }
-
-    #[test]
-    fn zero_length_state_map_scans_are_exact_bytecode_no_ops() {
-        let baseline = r#"
-seiyaku ZeroScanNoOp {
-  state StateMap<int, int> Entries;
-
-  view fn scan() -> int {
-    var int total = 0;
-    return total;
-  }
-}
-"#;
-        let (baseline_artifact, baseline_manifest) = Compiler::new()
-            .compile_source_with_manifest(baseline)
-            .expect("compile no-scan baseline");
-
-        for iterator in ["Entries.take(0)", "Entries.range(3, 3)"] {
-            let source = format!(
-                r#"
-seiyaku ZeroScanNoOp {{
-  state StateMap<int, int> Entries;
-
-  view fn scan() -> int {{
-    var int total = 0;
-    for (key, value) in {iterator} {{
-      total = total + key + value;
-    }}
-    return total;
-  }}
-}}
-"#
-            );
-            let (artifact, manifest) = Compiler::new()
-                .compile_source_with_manifest(&source)
-                .unwrap_or_else(|error| panic!("compile zero scan `{iterator}`: {error}"));
-            assert_eq!(
-                artifact, baseline_artifact,
-                "{iterator} must emit no STATE_KEYS query, loop bytecode, gas work, or host access"
-            );
-            assert_eq!(manifest.code_hash, baseline_manifest.code_hash);
-            assert!(
-                manifest
-                    .access_set_hints
-                    .as_ref()
-                    .is_none_or(|hints| hints.dynamic_reads.is_empty()),
-                "{iterator} must emit no dynamic-access hint"
-            );
-        }
-    }
-
-    #[test]
-    fn free_calls_cannot_forge_state_map_scan_provenance() {
-        for iterator in ["take(Names, 2)", "range(Names, 0, 2)"] {
-            let source = format!(
-                r#"
-seiyaku ExactScanProvenance {{
-  state StateMap<Name, int> Names;
-
-  view fn scan() -> int {{
-    var int total = 0;
-    for (name, value) in {iterator} {{
-      total = total + value;
-    }}
-    return total;
-  }}
-}}
-"#
-            );
-            let error = Compiler::new()
-                .compile_source_with_manifest(&source)
-                .expect_err("only postfix StateMap.take/range may provide scan provenance");
-            assert!(
-                error.contains(
-                    "StateMap iteration requires `.take(N)` or `.range(start, end)` with int literals"
-                ),
-                "{iterator}: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn entrypoint_hints_distinguish_dynamic_and_literal_state_map_paths() {
-        let src = r#"
-seiyaku Test {
-  state StateMap<int, int> Foo;
-
-  kotoage fn read_dyn(int k)  authorize("Entry") {
-    let _x = Foo.get(k);
-  }
-
-  kotoage fn read_lit()  authorize("Entry") {
-    let _x = Foo.get(1);
-  }
-}
-"#;
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        let literal_key = canonical_numeric_state_key("Foo", ir::DataRefKind::Int, "1");
-        assert!(hints.read_keys.contains(&STATE_WILDCARD_KEY.to_string()));
-        assert!(hints.read_keys.contains(&literal_key), "{hints:?}");
-        assert!(hints.write_keys.is_empty());
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let read_dyn = entrypoints
-            .iter()
-            .find(|entry| entry.name == "read_dyn")
-            .expect("read_dyn entrypoint");
-        let read_lit = entrypoints
-            .iter()
-            .find(|entry| entry.name == "read_lit")
-            .expect("read_lit entrypoint");
-        assert_eq!(read_dyn.read_keys, vec![STATE_WILDCARD_KEY.to_string()]);
-        assert!(read_dyn.write_keys.is_empty());
-        assert_eq!(read_dyn.access_hints_complete, Some(false));
-        assert_eq!(
-            read_dyn.access_hints_skipped,
-            vec![HINT_SKIP_DYNAMIC_STATE_PATH.to_owned()]
-        );
-        assert_eq!(read_lit.read_keys, vec![literal_key]);
-        assert!(read_lit.write_keys.is_empty());
-        assert_eq!(read_lit.access_hints_complete, Some(true));
-        assert!(read_lit.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_build_rejects_dynamic_state_iteration_bounds() {
-        let src = r#"
-seiyaku Test {
-  state StateMap<int, int> Foo;
-
-  kotoage fn sum(int n) -> int  authorize("Entry") {
-    var int acc = 0;
-    for (k, v) in Foo.take(n) {
-      acc = acc + v;
-    }
-    return acc;
-  }
-}
-"#;
-        let error = Compiler::new()
-            .compile_source_with_manifest(src)
-            .expect_err("V1 build must reject nonliteral iteration bounds");
-        assert!(error.contains("E_UNBOUNDED_ITERATION"), "{error}");
-        assert!(
-            error.contains("requires a non-negative int literal"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn manifest_access_set_hints_preserve_state_wildcard_for_dynamic_state_path() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn read(bytes path)  authorize("Entry") {
-    let _x = state::get(path);
-  }
-}
-"#;
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert_no_global_access_key(&hints.read_keys);
-        assert_no_global_access_key(&hints.write_keys);
-        assert!(hints.read_keys.iter().any(|key| key == STATE_WILDCARD_KEY));
-        assert!(hints.write_keys.is_empty());
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let read = entrypoints
-            .iter()
-            .find(|entry| entry.name == "read")
-            .expect("read entrypoint");
-        assert_no_global_access_key(&read.read_keys);
-        assert_no_global_access_key(&read.write_keys);
-        assert!(read.read_keys.iter().any(|key| key == STATE_WILDCARD_KEY));
-        assert!(read.write_keys.is_empty());
-        assert_eq!(read.access_hints_complete, Some(false));
-        assert!(!read.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_compilation_rejects_raw_call_contract() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn relay(bytes target, Json payload) -> bytes authorize("Admin") {
-    return contract::call(contract: target, entrypoint: "settle", arguments: payload);
-  }
-}
-"#;
-        let error = test_mode_compiler()
-            .compile_source_with_manifest(src)
-            .expect_err("raw contract-call bridge must be rejected before manifest generation");
-        assert!(
-            error.contains("K1001") || error.contains("unknown function or builtin"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn compile_native_json_object_with_exact_int_and_pointer_values() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn build(AccountId owner) -> Json  authorize("Entry") {
-    return json { bucket_id: 1, owner: owner };
-  }
-}
-"#;
-        let compiler = Compiler::new();
-        compiler
-            .compile_source_with_manifest(src)
-            .expect("compile json object builders");
-    }
-
-    #[test]
-    fn native_json_construction_emits_one_extended_build_syscall() {
-        let source = r#"
-seiyaku NativeJson {
-  view fn payload(string label) -> Json {
-    json {
-      z: true,
-      amount: 1.25,
-      labels: json ["primary", label],
-    }
-  }
-}
-"#;
-        let bytes = test_mode_compiler()
-            .compile_source(source)
-            .expect("compile native JSON construction");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse native JSON metadata");
-        let words = bytes[parsed.code_offset..]
-            .chunks_exact(4)
-            .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("instruction word")))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            words
-                .iter()
-                .filter(|word| {
-                    instruction::wide::opcode(**word) == instruction::wide::system::SYSTEM
-                        && encoding::wide::decode_syscallx(**word) == syscalls::SYSCALL_JSON_BUILD
-                })
-                .count(),
-            1,
-            "one native JSON expression must perform exactly one host build"
-        );
-        for retired in [
-            syscalls::SYSCALL_JSON_OBJECT,
-            syscalls::SYSCALL_JSON_SET_I64,
-            syscalls::SYSCALL_JSON_SET_ACCOUNT_ID,
-        ] {
-            assert!(words.iter().all(|word| {
-                instruction::wide::opcode(*word) != instruction::wide::system::SCALL
-                    || instruction::wide::imm8(*word) as u8 as u32 != retired
-            }));
-        }
-    }
-
-    #[test]
-    fn manifest_access_set_hints_include_create_trigger_from_json() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn make() authorize("Admin") {
-    ledger::trigger::create(Json::parse("{\"id\":\"t1\"}"));
-  }
-}
-"#;
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        let expected = vec![
-            "trigger.repetitions:t1".to_string(),
-            "trigger:t1".to_string(),
-        ];
-        assert_eq!(hints.read_keys, expected);
-        assert_eq!(hints.write_keys, expected);
-    }
-
-    #[test]
-    fn manifest_access_set_hints_include_nft_set_metadata_literal() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-kotoage fn main() authorize("NftAdmin") {
-  ledger::nft::set_metadata(
-    nft: NftId::parse("n0$wonderland.universal"),
-    key: Name::parse("dpn_metadata"),
-    value: Json::parse("{\"meta\":1}"),
-  );
-}
-
-}
-"#;
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        let nft_key = "nft:n0$wonderland.universal".to_string();
-        let nft_detail = "nft.detail:n0$wonderland.universal:dpn_metadata".to_string();
-        assert!(hints.read_keys.contains(&NFT_COARSE_KEY.to_string()));
-        assert!(hints.write_keys.contains(&NFT_COARSE_KEY.to_string()));
-        assert!(hints.read_keys.contains(&nft_key));
-        assert!(hints.write_keys.contains(&nft_key));
-        assert!(hints.read_keys.contains(&nft_detail));
-        assert!(hints.write_keys.contains(&nft_detail));
-        assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-        assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_access_set_hints_include_coarse_key_for_dynamic_nft_set_metadata() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn set_metadata(NftId nft, Json metadata) authorize("NftAuthority") {
-    ledger::nft::set_metadata(
-      nft: nft,
-      key: Name::parse("dpn_metadata"),
-      value: metadata,
-    );
-  }
-}
-"#;
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert!(hints.read_keys.contains(&NFT_COARSE_KEY.to_string()));
-        assert!(hints.write_keys.contains(&NFT_COARSE_KEY.to_string()));
-        assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-        assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let entry = entrypoints
-            .iter()
-            .find(|entry| entry.name == "set_metadata")
-            .expect("set_metadata entrypoint");
-        assert_eq!(entry.access_hints_complete, Some(true));
-        assert!(entry.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_access_set_hints_include_coarse_key_for_dynamic_nft_mint() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn mint(NftId nft, AccountId owner) authorize("NftAuthority") {
-    ledger::nft::mint(nft, owner);
-  }
-}
-"#;
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert!(hints.read_keys.contains(&NFT_COARSE_KEY.to_string()));
-        assert!(hints.write_keys.contains(&NFT_COARSE_KEY.to_string()));
-        assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-        assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let entry = entrypoints
-            .iter()
-            .find(|entry| entry.name == "mint")
-            .expect("mint entrypoint");
-        assert_eq!(entry.access_hints_complete, Some(true));
-        assert!(entry.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_access_set_hints_include_asset_registration_literals() {
-        use iroha_data_model::asset::id::{AssetDefinitionId, AssetId};
-
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let asset_def = AssetDefinitionId::parse_address_literal(asset_literal).unwrap();
-        let account = sample_account_id();
-        let account_literal = account.to_string();
-        let asset_id = AssetId::of(asset_def.clone(), account.clone());
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-
-kotoage fn main() authorize("AssetAdmin") {{
-  ledger::asset::register(
-    asset_definition: AssetDefinitionId::parse("{asset_literal}"),
-    name: "ROSE",
-    scale: 0,
-    mintable: 1,
-  );
-  ledger::asset::create(
-    asset_definition: AssetDefinitionId::parse("{asset_literal}"),
-    name: "ROSE",
-    scale: 1,
-    owner: AccountId::parse("{account_literal}"),
-    mintable: 1,
-  );
-}}
-
-}}
-"#
-        );
-
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert!(hints.read_keys.contains(&format!("asset_def:{asset_def}")));
-        assert!(hints.write_keys.contains(&format!("asset_def:{asset_def}")));
-        assert!(hints.read_keys.contains(&format!("asset:{asset_id}")));
-        assert!(hints.write_keys.contains(&format!("asset:{asset_id}")));
-        assert!(hints.read_keys.contains(&format!("account:{account}")));
-        assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-        assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_access_set_hints_include_authority_placeholders() {
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-
-kotoage fn main() authorize("AssetAdmin") {{
-  ledger::asset::register(
-    asset_definition: AssetDefinitionId::parse("{asset_literal}"),
-    name: "ROSE",
-    scale: 0,
-    mintable: 1,
-  );
-  ledger::role::create(Name::parse("minter"), Json::parse("{{\"perms\":[\"mint_asset:{asset_literal}\"]}}"));
-  ledger::role::grant(context::authority(), Name::parse("minter"));
-  ledger::asset::mint(
-    account: context::authority(),
-    asset_definition: AssetDefinitionId::parse("{asset_literal}"),
-    amount: 1,
-  );
-}}
-
-}}
-"#
-        );
-
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert!(hints.read_keys.contains(&AUTHORITY_ACCOUNT_KEY.to_owned()));
-        assert!(hints.write_keys.contains(&AUTHORITY_ACCOUNT_KEY.to_owned()));
-        assert!(
-            hints
-                .write_keys
-                .contains(&"role.binding:$authority:minter".to_owned())
-        );
-        assert!(
-            hints
-                .read_keys
-                .contains(&format!("asset:{asset_literal}:$authority"))
-        );
-        assert!(
-            hints
-                .write_keys
-                .contains(&format!("asset:{asset_literal}:$authority"))
-        );
-        assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-        assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_access_set_hints_propagate_context_authority_bindings() {
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let source = format!(
-            r#"
-seiyaku CompilerFixture {{
-
-kotoage fn main() authorize("AssetAdmin") {{
-  let caller = context::authority();
-  let asset = AssetDefinitionId::parse("{asset_literal}");
-  ledger::asset::transfer(
-    source: caller,
-    destination: caller,
-    asset_definition: asset,
-    amount: 1,
-    dataspace: DataSpaceId::parse("0"),
-  );
-  ledger::account::set_detail(
-    account: caller,
-    key: Name::parse("status"),
-    value: Json::parse("{{}}"),
-  );
-}}
-
-}}
-"#
-        );
-
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&source)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        let authority_asset = format!(
-            "asset:{asset_literal}:$authority:dataspace:{}",
-            iroha_data_model::nexus::DataSpaceId::UNIVERSAL
-        );
-        let authority_detail = "account.detail:$authority:status".to_owned();
-
-        assert!(hints.read_keys.contains(&AUTHORITY_ACCOUNT_KEY.to_owned()));
-        assert!(hints.read_keys.contains(&authority_asset));
-        assert!(hints.write_keys.contains(&authority_asset));
-        assert!(hints.read_keys.contains(&authority_detail));
-        assert!(hints.write_keys.contains(&authority_detail));
-        assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-        assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-        assert!(main.read_keys.contains(&AUTHORITY_ACCOUNT_KEY.to_owned()));
-        assert!(main.read_keys.contains(&authority_asset));
-        assert!(main.write_keys.contains(&authority_asset));
-        assert!(main.read_keys.contains(&authority_detail));
-        assert!(main.write_keys.contains(&authority_detail));
-    }
-
-    #[test]
-    fn manifest_access_set_hints_include_inline_zk_vendor_payloads() {
-        use iroha_data_model::{
-            account::{AccountId, ParsedAccountId},
-            asset::id::{AssetDefinitionId, AssetId},
-        };
-
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(include_str!("samples/zk_vote_and_unshield.ko"))
-            .expect("compile sample manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        let asset_def = AssetDefinitionId::parse_address_literal("6pEP9RjNoZ7beWkT3pLfKoM1dyfi")
-            .expect("sample asset definition");
-        let account =
-            AccountId::parse_encoded("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
-                .map(ParsedAccountId::into_account_id)
-                .expect("sample account");
-        let asset = AssetId::of(asset_def.clone(), account.clone());
-
-        assert!(
-            hints
-                .write_keys
-                .contains(&"zk:election:election-1:ciphertexts".to_string())
-        );
-        assert!(
-            hints
-                .write_keys
-                .contains(&"zk:election:election-1:nullifiers".to_string())
-        );
-        assert!(hints.write_keys.contains(&format!("zk_asset:{asset_def}")));
-        assert!(hints.write_keys.contains(&format!("asset:{asset}")));
-        assert!(
-            hints
-                .write_keys
-                .contains(&format!("asset_def.detail:{asset_def}:zk.unshield.last"))
-        );
-        assert_conservative_ledger_read(&hints.read_keys, &hints.write_keys);
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let demo = entrypoints
-            .iter()
-            .find(|entry| entry.name == "demo")
-            .expect("demo entrypoint");
-        assert_eq!(demo.access_hints_complete, Some(false));
-        assert_eq!(
-            demo.access_hints_skipped,
-            vec![HINT_SKIP_OPAQUE_ISI.to_owned()],
-            "opaque proof envelopes require a conservative read wildcard even when the built instruction payloads are exact"
-        );
-    }
-
-    #[test]
-    fn manifest_access_set_hints_include_transfer_domain_literal() {
-        use iroha_data_model::domain::DomainId;
-
-        let from_literal = sample_account_literal();
-        let to = sample_account_id_alt();
-        let to_literal = to.to_string();
-        let domain: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let src = format!(
-            "seiyaku CompilerFixture {{ kotoage fn main() authorize(\"Admin\") {{ ledger::domain::transfer(source: AccountId::parse(\"{from_literal}\"), domain: DomainId::parse(\"{domain}\"), destination: AccountId::parse(\"{to_literal}\")); }} }}"
-        );
-
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert!(hints.read_keys.contains(&format!("domain:{domain}")));
-        assert!(hints.write_keys.contains(&format!("domain:{domain}")));
-        assert!(hints.read_keys.contains(&format!("account:{to}")));
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_access_set_hints_conservatively_serialize_alias_shorthand_account_id() {
-        let from_literal = sample_account_literal();
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: AccountId::parse("{from_literal}"), destination: AccountId::parse("merchant@paynet"), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 1, dataspace: DataSpaceId::parse("0")); }}
-}}
-"#
-        );
-
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert_no_global_access_key(&hints.read_keys);
-        assert_no_global_access_key(&hints.write_keys);
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_no_global_access_key(&main.read_keys);
-        assert_no_global_access_key(&main.write_keys);
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_access_set_hints_omit_global_wildcard_for_invalid_alias_shorthand_account_id_transfer()
-     {
-        let from_literal = sample_account_literal();
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: AccountId::parse("{from_literal}"), destination: AccountId::parse("merchant@"), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 1, dataspace: DataSpaceId::parse("0")); }}
-}}
-"#
-        );
-
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert_no_global_access_key(&hints.read_keys);
-        assert_no_global_access_key(&hints.write_keys);
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_no_global_access_key(&main.read_keys);
-        assert_no_global_access_key(&main.write_keys);
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_access_set_hints_omit_global_wildcard_for_domain_qualified_alias_shorthand_account_id()
-     {
-        let from_literal = sample_account_literal();
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: AccountId::parse("{from_literal}"), destination: AccountId::parse("merchant@bank.paynet"), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 1, dataspace: DataSpaceId::parse("0")); }}
-}}
-"#
-        );
-
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert_no_global_access_key(&hints.read_keys);
-        assert_no_global_access_key(&hints.write_keys);
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_no_global_access_key(&main.read_keys);
-        assert_no_global_access_key(&main.write_keys);
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_access_set_hints_omit_global_wildcard_for_invalid_domain_qualified_alias_shorthand_account_id_transfer()
-     {
-        let from_literal = sample_account_literal();
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: AccountId::parse("{from_literal}"), destination: AccountId::parse("merchant@bank."), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 1, dataspace: DataSpaceId::parse("0")); }}
-}}
-"#
-        );
-
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert_no_global_access_key(&hints.read_keys);
-        assert_no_global_access_key(&hints.write_keys);
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_no_global_access_key(&main.read_keys);
-        assert_no_global_access_key(&main.write_keys);
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_access_set_hints_omit_global_wildcard_for_resolve_account_alias_builtin_transfer() {
-        let from_literal = sample_account_literal();
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: AccountId::parse("{from_literal}"), destination: ledger::account::resolve_alias("merchant@paynet"), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 1, dataspace: DataSpaceId::parse("0")); }}
-}}
-"#
-        );
-
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert_no_global_access_key(&hints.read_keys);
-        assert_no_global_access_key(&hints.write_keys);
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_no_global_access_key(&main.read_keys);
-        assert_no_global_access_key(&main.write_keys);
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_access_set_hints_omit_global_wildcard_for_invalid_resolve_account_alias_builtin_transfer()
-     {
-        let from_literal = sample_account_literal();
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: AccountId::parse("{from_literal}"), destination: ledger::account::resolve_alias("merchant@"), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 1, dataspace: DataSpaceId::parse("0")); }}
-}}
-"#
-        );
-
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert_no_global_access_key(&hints.read_keys);
-        assert_no_global_access_key(&hints.write_keys);
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_no_global_access_key(&main.read_keys);
-        assert_no_global_access_key(&main.write_keys);
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_access_set_hints_omit_global_wildcard_for_domain_qualified_resolve_account_alias_builtin_transfer()
-     {
-        let from_literal = sample_account_literal();
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: AccountId::parse("{from_literal}"), destination: ledger::account::resolve_alias("merchant@bank.paynet"), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 1, dataspace: DataSpaceId::parse("0")); }}
-}}
-"#
-        );
-
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert_no_global_access_key(&hints.read_keys);
-        assert_no_global_access_key(&hints.write_keys);
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_no_global_access_key(&main.read_keys);
-        assert_no_global_access_key(&main.write_keys);
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_access_set_hints_omit_global_wildcard_for_invalid_domain_qualified_resolve_account_alias_builtin_transfer()
-     {
-        let from_literal = sample_account_literal();
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: AccountId::parse("{from_literal}"), destination: ledger::account::resolve_alias("merchant@bank."), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 1, dataspace: DataSpaceId::parse("0")); }}
-}}
-"#
-        );
-
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert_no_global_access_key(&hints.read_keys);
-        assert_no_global_access_key(&hints.write_keys);
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_no_global_access_key(&main.read_keys);
-        assert_no_global_access_key(&main.write_keys);
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_access_set_hints_preserve_coarse_asset_keys_for_dynamic_asset_contract() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn move(AccountId from, AccountId to, AssetDefinitionId asset, quantity amount) authorize("Admin") {
-    ledger::asset::transfer(
-      source: from,
-      destination: to,
-      asset_definition: asset,
-      amount: amount,
-      dataspace: DataSpaceId::parse("0"),
-    );
-  }
-}
-"#;
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert_no_global_access_key(&hints.read_keys);
-        assert_no_global_access_key(&hints.write_keys);
-        for key in [super::ASSET_WILDCARD_KEY, super::ASSET_DEF_WILDCARD_KEY] {
-            assert!(hints.read_keys.iter().any(|actual| actual == key));
-            assert!(hints.write_keys.iter().any(|actual| actual == key));
-        }
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "move")
-            .expect("move entrypoint");
-        assert_no_global_access_key(&main.read_keys);
-        assert_no_global_access_key(&main.write_keys);
-        for key in [super::ASSET_WILDCARD_KEY, super::ASSET_DEF_WILDCARD_KEY] {
-            assert!(main.read_keys.iter().any(|actual| actual == key));
-            assert!(main.write_keys.iter().any(|actual| actual == key));
-        }
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_access_set_hints_preserve_global_wildcard_for_opaque_host_calls() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn register() authorize("Admin") {
-    ledger::peer::register(Json::parse("{}"));
-  }
-}
-"#;
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("opaque host calls must preserve their conservative wildcard hint");
-        assert!(hints.read_keys.iter().any(|key| key == GLOBAL_WILDCARD_KEY));
-        assert!(
-            hints
-                .write_keys
-                .iter()
-                .any(|key| key == GLOBAL_WILDCARD_KEY)
-        );
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let register = entrypoints
-            .iter()
-            .find(|entry| entry.name == "register")
-            .expect("register entrypoint");
-        assert!(
-            register
-                .read_keys
-                .iter()
-                .any(|key| key == GLOBAL_WILDCARD_KEY)
-        );
-        assert!(
-            register
-                .write_keys
-                .iter()
-                .any(|key| key == GLOBAL_WILDCARD_KEY)
-        );
-        assert_eq!(register.access_hints_complete, Some(false));
-        assert!(!register.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn internal_lifecycle_access_derivation_decodes_typed_requests() {
-        let code_hash = iroha_crypto::Hash::new(b"kotodama lifecycle access hints");
-        let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
-            7,
-            &sample_account_id(),
-            0,
-            iroha_data_model::nexus::DataSpaceId::UNIVERSAL,
-        )
-        .expect("contract address");
-        let manifest = iroha_data_model::smart_contract::manifest::ContractManifest {
-            seiyaku_name: None,
-            code_hash: Some(code_hash),
-            abi_hash: None,
-            compiler_fingerprint: Some("test".to_owned()),
-            features_bitmap: Some(0),
-            access_set_hints: None,
-            entrypoints: None,
-            states: None,
-            kotoba: None,
-            error_codes: None,
-            provenance: None,
-        };
-        let register_code = norito::to_bytes(
-            &iroha_data_model::isi::smart_contract_code::RegisterSmartContractCode { manifest },
-        )
-        .expect("register manifest request");
-        let register_bytes = norito::to_bytes(
-            &iroha_data_model::isi::smart_contract_code::RegisterSmartContractBytes {
-                code_hash,
-                code: vec![0, 1, 2, 3],
-            },
-        )
-        .expect("register bytes request");
-        let activate = norito::to_bytes(
-            &iroha_data_model::isi::smart_contract_code::ActivateContractInstance {
-                contract_address: contract_address.clone(),
-                code_hash,
-            },
-        )
-        .expect("activate request");
-        let remove = norito::to_bytes(
-            &iroha_data_model::isi::smart_contract_code::RemoveSmartContractBytes {
-                code_hash,
-                reason: Some("test cleanup".to_owned()),
-            },
-        )
-        .expect("remove request");
-        let mut access = super::AccessSets::default();
-        for (request, syscall) in [
-            (
-                register_code,
-                syscalls::SYSCALL_REGISTER_SMART_CONTRACT_CODE,
-            ),
-            (
-                register_bytes,
-                syscalls::SYSCALL_REGISTER_SMART_CONTRACT_BYTES,
-            ),
-            (activate, syscalls::SYSCALL_ACTIVATE_CONTRACT_INSTANCE),
-            (remove, syscalls::SYSCALL_REMOVE_SMART_CONTRACT_BYTES),
-        ] {
-            let literal = format!("0x{}", hex::encode(request));
-            assert!(
-                super::record_smart_contract_lifecycle_access(&literal, syscall, &mut access)
-                    .is_some(),
-                "typed lifecycle request must decode for syscall {syscall:#x}"
-            );
-        }
-
-        for key in [
-            super::key_contract_code(&code_hash),
-            super::key_contract_manifest(&code_hash),
-            super::key_contract_instance(&contract_address),
-            super::key_contract_instance_code_hash(&code_hash),
-        ] {
-            assert!(
-                access.reads.contains(&key),
-                "missing lifecycle read key {key}; got {:?}",
-                access.reads
-            );
-        }
-        for key in [
-            super::key_contract_code(&code_hash),
-            super::key_contract_manifest(&code_hash),
-            super::key_contract_instance(&contract_address),
-            super::key_contract_instance_code_hash(&code_hash),
-        ] {
-            assert!(
-                access.writes.contains(&key),
-                "missing lifecycle write key {key}; got {:?}",
-                access.writes
-            );
-        }
-    }
-
-    #[test]
-    fn ephemeral_u64_nullifier_helper_is_rejected_from_source() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn consume() authorize("Admin") {
-    crypto::use_nullifier(42);
-  }
-}
-"#;
-        let compiler = Compiler::new_with_options(CompilerOptions {
-            force_zk: true,
-            ..CompilerOptions::default()
-        });
-        let error = compiler
-            .compile_source_with_manifest(src)
-            .expect_err("invocation-local u64 nullifiers must not be deployable source APIs");
-        assert!(
-            error.contains("crypto::use_nullifier") && error.contains("K2002"),
-            "unexpected nullifier rejection: {error}"
-        );
-        assert!(
-            !error.contains("E_INTERNAL_BUILTIN"),
-            "removed nullifier compiler metadata still influenced resolution: {error}"
-        );
-    }
-
-    #[test]
-    fn manifest_access_set_hints_include_static_peer_helpers() {
-        let public_key = "ed012059C8A4DA1EBB5380F74ABA51F502714652FDCCE9611FAFB9904E4A3C4D382774";
-        let peer = iroha_data_model::peer::PeerId::from(
-            public_key
-                .parse::<iroha_crypto::PublicKey>()
-                .expect("public key"),
-        );
-        let src = format!(
-            r#"
-seiyaku Test {{
-  kotoage fn peers() authorize("Admin") {{
-    ledger::peer::register(Json::parse("{{\"public_key\":\"{public_key}\",\"pop\":[]}}"));
-    ledger::peer::unregister(Json::parse("{{\"public_key\":\"{public_key}\"}}"));
-  }}
-}}
-"#
-        );
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("static peer helpers should have complete access hints");
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let peers = entrypoints
-            .iter()
-            .find(|entry| entry.name == "peers")
-            .expect("peers entrypoint");
-        let peer_key = format!("peer:{peer}");
-        assert_eq!(peers.access_hints_complete, Some(true));
-        assert!(peers.access_hints_skipped.is_empty());
-        assert_no_global_access_key(&peers.read_keys);
-        assert_no_global_access_key(&peers.write_keys);
-        assert_eq!(peers.read_keys, std::slice::from_ref(&peer_key));
-        assert_eq!(peers.write_keys, [peer_key]);
-    }
-
-    #[test]
-    fn manifest_access_set_hints_include_subscription_helpers() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn subscription() authorize("Admin") {
-    ledger::subscription::bill();
-    ledger::subscription::record_usage();
-  }
-}
-"#;
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("subscription helpers should have complete access hints");
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let subscription = entrypoints
-            .iter()
-            .find(|entry| entry.name == "subscription")
-            .expect("subscription entrypoint");
-        let keys = [
-            "subscription:trigger_context:bill".to_owned(),
-            "subscription:trigger_context:usage".to_owned(),
-        ];
-        assert_eq!(subscription.access_hints_complete, Some(true));
-        assert!(subscription.access_hints_skipped.is_empty());
-        assert_no_global_access_key(&subscription.read_keys);
-        assert_no_global_access_key(&subscription.write_keys);
-        assert_eq!(subscription.read_keys, keys);
-        assert_eq!(subscription.write_keys, keys);
-    }
-
-    #[test]
-    fn manifest_access_set_hints_make_adversarial_static_host_payloads_conservative() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn bad_peer() authorize("Admin") {
-    ledger::peer::register(Json::parse("{}"));
-  }
-}
-"#;
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("test mode should report incomplete host access hints");
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let entry = entrypoints
-            .iter()
-            .find(|entry| entry.name == "bad_peer")
-            .expect("entrypoint");
-        assert_eq!(entry.access_hints_complete, Some(false));
-        assert_eq!(
-            entry.read_keys,
-            [
-                GLOBAL_WILDCARD_KEY.to_owned(),
-                format!("state:{}", ir::TEST_TRIGGER_EVENT_OVERRIDE_KEY),
-            ]
-        );
-        assert_eq!(entry.write_keys, [GLOBAL_WILDCARD_KEY.to_owned()]);
-        assert_eq!(
-            entry.access_hints_skipped,
-            [HINT_SKIP_OPAQUE_ISI.to_owned()]
-        );
-
-        let (_bytes, production_manifest) = Compiler::new()
-            .compile_source_with_manifest(src)
-            .expect("production must preserve conservative incomplete metadata");
-        let production_entry = production_manifest
-            .entrypoints
-            .expect("entrypoints")
-            .into_iter()
-            .find(|entry| entry.name == "bad_peer")
-            .expect("bad_peer entrypoint");
-        assert_eq!(production_entry.read_keys, [GLOBAL_WILDCARD_KEY.to_owned()]);
-        assert_eq!(production_entry.write_keys, entry.write_keys);
-        assert_eq!(
-            production_entry.access_hints_complete,
-            entry.access_hints_complete
-        );
-        assert_eq!(
-            production_entry.access_hints_skipped,
-            entry.access_hints_skipped
-        );
-    }
-
-    #[test]
-    fn manifest_trigger_decl_sets_authority() {
-        use iroha_data_model::account::{AccountId, ParsedAccountId};
-
-        let authority_literal = sample_account_literal();
-        let src = format!(
-            r#"
-seiyaku Test {{
-  kotoage fn run() authorize("Entry") {{}}
-  trigger wake -> run {{
-    on time pre_commit;
-    authority "{authority_literal}";
-  }}
-}}
-"#
-        );
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile manifest");
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let run = entrypoints
-            .iter()
-            .find(|entry| entry.name == "run")
-            .expect("run entrypoint");
-        assert_eq!(run.triggers.len(), 1);
-        let trigger = &run.triggers[0];
-        assert_eq!(trigger.id.to_string(), "wake");
-        assert_eq!(
-            trigger.authority,
-            Some(
-                AccountId::parse_encoded(authority_literal.as_str())
-                    .map(ParsedAccountId::into_account_id)
-                    .expect("authority literal"),
-            )
-        );
-    }
-
-    #[test]
-    fn manifest_trigger_decl_preserves_namespaced_callback() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn arm() authorize("Entry") {}
-  trigger wake -> callee::run {
-    on time pre_commit;
-  }
-}
-"#;
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile manifest");
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let arm = entrypoints
-            .iter()
-            .find(|entry| entry.name == "arm")
-            .expect("arm entrypoint");
-        assert_eq!(arm.triggers.len(), 1);
-        let callback = &arm.triggers[0].callback;
-        assert_eq!(callback.namespace.as_deref(), Some("callee"));
-        assert_eq!(callback.entrypoint, "run");
-    }
-
-    #[test]
-    fn trigger_callback_dispatches_only_through_cntr_entry_pc() {
-        let src = r#"
-seiyaku Test {
-  state Name LastRequestId;
-
-  hajimari() {
-    LastRequestId = Name::parse("unset");
-  }
-
-  fn update_record(Name request_id) {
-    LastRequestId = request_id;
-  }
-
-  kotoage fn run()  authorize("Entry") {
-    update_record(Name::parse("request-1"));
-  }
-
-  trigger wake -> run {
-    on time pre_commit;
-  }
-}
-"#;
-        let compiler = Compiler::new();
-        let (bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile manifest");
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let run = entrypoints
-            .iter()
-            .find(|entry| entry.name == "run")
-            .expect("run entrypoint");
-        let parsed = ivm_abi::metadata::ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let embedded = parsed
-            .contract_interface
-            .expect("embedded contract interface");
-        let run_embedded = embedded
-            .entrypoints
-            .iter()
-            .find(|entry| entry.name == "run")
-            .expect("embedded run entrypoint");
-        assert_ne!(run_embedded.entry_pc, 0);
-        let first_word = u32::from_le_bytes(
-            bytes[parsed.code_offset..parsed.code_offset + 4]
-                .try_into()
-                .expect("raw entry word"),
-        );
-        assert_eq!(
-            instruction::wide::opcode(first_word),
-            instruction::wide::control::HALT,
-            "raw PC 0 must not dispatch a trigger callback"
-        );
-        assert_eq!(run.name, "run");
-    }
-
-    #[test]
-    fn source_order_and_main_name_do_not_select_raw_dispatch() {
-        let src = r#"
-seiyaku Hello {
-  state int Counter;
-
-  hajimari() {
-    Counter = 1;
-  }
-
-  kotoage fn write_detail() authorize("Admin") {
-    Counter = Counter + 1;
-  }
-
-  kotoage fn main() authorize("Admin") {
-    Counter = Counter + 2;
-  }
-}
-"#;
-        let (bytes, manifest) = Compiler::new()
-            .compile_source_with_manifest(src)
-            .expect("compile manifest");
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        assert_eq!(entrypoints.len(), 3);
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_eq!(main.name, "main");
-
-        let parsed = ivm_abi::metadata::ProgramMetadata::parse(&bytes).expect("parse metadata");
-        let embedded = parsed
-            .contract_interface
-            .expect("embedded contract interface");
-        let main_embedded = embedded
-            .entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("embedded main entrypoint");
-        let write_embedded = embedded
-            .entrypoints
-            .iter()
-            .find(|entry| entry.name == "write_detail")
-            .expect("embedded write_detail entrypoint");
-        assert_ne!(main_embedded.entry_pc, 0);
-        assert_ne!(write_embedded.entry_pc, 0);
-        assert!(
-            main_embedded.entry_pc < write_embedded.entry_pc,
-            "entrypoint wrappers must be laid out by symbol, not declaration order"
-        );
-        for entrypoint in [main_embedded, write_embedded] {
-            let wrapper_start = parsed.code_offset
-                + usize::try_from(entrypoint.entry_pc).expect("entry PC fits usize");
-            let wrapper_call = u32::from_le_bytes(
-                bytes[wrapper_start..wrapper_start + 4]
-                    .try_into()
-                    .expect("wrapper call word"),
-            );
-            let wrapper_halt = u32::from_le_bytes(
-                bytes[wrapper_start + 4..wrapper_start + 8]
-                    .try_into()
-                    .expect("wrapper halt word"),
-            );
-            assert_eq!(
-                instruction::wide::opcode(wrapper_call),
-                instruction::wide::control::JAL,
-                "CNTR entry `{}` must dispatch through its compiler-owned wrapper",
-                entrypoint.name
-            );
-            assert_eq!(
-                instruction::wide::opcode(wrapper_halt),
-                instruction::wide::control::HALT,
-                "CNTR entry `{}` wrapper must terminate after its linked body returns",
-                entrypoint.name
-            );
-        }
-        let first_word = u32::from_le_bytes(
-            bytes[parsed.code_offset..parsed.code_offset + 4]
-                .try_into()
-                .expect("raw entry word"),
-        );
-        assert_eq!(
-            instruction::wide::opcode(first_word),
-            instruction::wide::control::HALT,
-            "raw PC 0 must not imply a `main` entrypoint"
-        );
-    }
-
-    include!("compiler/tests/staged_mint_access_hints.rs");
-
-    #[test]
-    fn manifest_trigger_decl_lowers_structured_data_filter() {
-        use iroha_data_model::events::{
-            EventFilterBox,
-            data::{
-                DataEventFilter,
-                prelude::{AssetEventFilter, AssetEventSet},
-            },
-        };
-
-        let asset_definition = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").expect("domain"),
-            "rose".parse().expect("name"),
-        );
-        let asset_definition_literal = asset_definition.to_string();
-        let src = format!(
-            r#"
-seiyaku Test {{
-  kotoage fn run() authorize("Entry") {{}}
-  trigger intercept -> run {{
-    on data asset added {{
-      asset_definition "{asset_definition_literal}";
-    }}
-  }}
-}}
-"#
-        );
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile manifest");
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let run = entrypoints
-            .iter()
-            .find(|entry| entry.name == "run")
-            .expect("run entrypoint");
-        assert_eq!(run.triggers.len(), 1);
-        assert_eq!(
-            run.triggers[0].filter,
-            EventFilterBox::Data(DataEventFilter::Asset(
-                AssetEventFilter::new()
-                    .for_events(AssetEventSet::Added)
-                    .for_asset_definition(asset_definition),
-            ))
-        );
-    }
-
-    #[test]
-    fn manifest_trigger_decl_lowers_structured_data_filters_for_core_families() {
-        use iroha_data_model::{
-            DomainId,
-            account::{AccountId, ParsedAccountId},
-            asset::AssetId,
-            events::{
-                EventFilterBox,
-                data::{
-                    DataEventFilter,
-                    prelude::{
-                        AccountEventFilter, AccountEventSet, AssetDefinitionEventFilter,
-                        AssetDefinitionEventSet, AssetEventFilter, AssetEventSet,
-                        ConfigurationEventFilter, ConfigurationEventSet, DomainEventFilter,
-                        DomainEventSet, ExecutorEventFilter, ExecutorEventSet, NftEventFilter,
-                        NftEventSet, PeerEventFilter, PeerEventSet, RoleEventFilter, RoleEventSet,
-                        RwaEventFilter, RwaEventSet, TriggerEventFilter, TriggerEventSet,
-                    },
-                },
-            },
-            nft::NftId,
-            peer::PeerId,
-            role::RoleId,
-            rwa::RwaId,
-            trigger::TriggerId,
-        };
-
-        let account_literal = sample_account_literal();
-        let account = AccountId::parse_encoded(account_literal.as_str())
-            .map(ParsedAccountId::into_account_id)
-            .expect("account");
-        let peer_literal = "ed0120A98BAFB0663CE08D75EBD506FEC38A84E576A7C9B0897693ED4B04FD9EF2D18D";
-        let peer: PeerId = peer_literal.parse().expect("peer");
-        let domain: DomainId = DomainId::try_new("wonderland", "universal").expect("domain");
-        let asset_definition = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").expect("domain"),
-            "rose".parse().expect("name"),
-        );
-        let asset = AssetId::new(asset_definition.clone(), account.clone());
-        let asset_literal = asset.canonical_literal();
-        let nft: NftId = "n0$wonderland.universal".parse().expect("nft");
-        let rwa: RwaId = format!(
-            "{}$wonderland.universal",
-            iroha_crypto::Hash::prehashed([7; iroha_crypto::Hash::LENGTH])
-        )
-        .parse()
-        .expect("rwa");
-        let trigger_id: TriggerId = "wake".parse().expect("trigger");
-        let role_id: RoleId = "auditor".parse().expect("role");
-
-        let cases = vec![
-            (
-                format!(
-                    r#"
-seiyaku Test {{
-  kotoage fn run() authorize("Entry") {{}}
-  trigger wake -> run {{
-    on data peer added {{
-      peer "{peer_literal}";
-    }}
-  }}
-}}
-"#
-                ),
-                EventFilterBox::Data(DataEventFilter::Peer(
-                    PeerEventFilter::new()
-                        .for_events(PeerEventSet::Added)
-                        .for_peer(peer),
-                )),
-            ),
-            (
-                format!(
-                    r#"
-seiyaku Test {{
-  kotoage fn run() authorize("Entry") {{}}
-  trigger wake -> run {{
-    on data domain created {{
-      domain "{domain}";
-    }}
-  }}
-}}
-"#
-                ),
-                EventFilterBox::Data(DataEventFilter::Domain(
-                    DomainEventFilter::new()
-                        .for_events(DomainEventSet::Created)
-                        .for_domain(domain.clone()),
-                )),
-            ),
-            (
-                format!(
-                    r#"
-seiyaku Test {{
-  kotoage fn run() authorize("Entry") {{}}
-  trigger wake -> run {{
-    on data account created {{
-      account "{account_literal}";
-    }}
-  }}
-}}
-"#
-                ),
-                EventFilterBox::Data(DataEventFilter::Account(
-                    AccountEventFilter::new()
-                        .for_events(AccountEventSet::Created)
-                        .for_account(account.clone()),
-                )),
-            ),
-            (
-                format!(
-                    r#"
-seiyaku Test {{
-  kotoage fn run() authorize("Entry") {{}}
-  trigger wake -> run {{
-    on data asset added {{
-      asset "{asset_literal}";
-      asset_definition "{asset_definition}";
-    }}
-  }}
-}}
-"#
-                ),
-                EventFilterBox::Data(DataEventFilter::Asset(
-                    AssetEventFilter::new()
-                        .for_events(AssetEventSet::Added)
-                        .for_asset(asset.clone())
-                        .for_asset_definition(asset_definition.clone()),
-                )),
-            ),
-            (
-                format!(
-                    r#"
-seiyaku Test {{
-  kotoage fn run() authorize("Entry") {{}}
-  trigger wake -> run {{
-    on data asset_definition created {{
-      asset_definition "{asset_definition}";
-    }}
-  }}
-}}
-"#
-                ),
-                EventFilterBox::Data(DataEventFilter::AssetDefinition(
-                    AssetDefinitionEventFilter::new()
-                        .for_events(AssetDefinitionEventSet::Created)
-                        .for_asset_definition(asset_definition.clone()),
-                )),
-            ),
-            (
-                format!(
-                    r#"
-seiyaku Test {{
-  kotoage fn run() authorize("Entry") {{}}
-  trigger wake -> run {{
-    on data nft created {{
-      nft "{nft}";
-    }}
-  }}
-}}
-"#
-                ),
-                EventFilterBox::Data(DataEventFilter::Nft(
-                    NftEventFilter::new()
-                        .for_events(NftEventSet::Created)
-                        .for_nft(nft),
-                )),
-            ),
-            (
-                format!(
-                    r#"
-seiyaku Test {{
-  kotoage fn run() authorize("Entry") {{}}
-  trigger wake -> run {{
-    on data rwa created {{
-      rwa "{rwa}";
-    }}
-  }}
-}}
-"#
-                ),
-                EventFilterBox::Data(DataEventFilter::Rwa(
-                    RwaEventFilter::new()
-                        .for_events(RwaEventSet::Created)
-                        .for_rwa(rwa),
-                )),
-            ),
-            (
-                format!(
-                    r#"
-seiyaku Test {{
-  kotoage fn run() authorize("Entry") {{}}
-  trigger wake -> run {{
-    on data trigger created {{
-      trigger "{trigger_id}";
-    }}
-  }}
-}}
-"#
-                ),
-                EventFilterBox::Data(DataEventFilter::Trigger(
-                    TriggerEventFilter::new()
-                        .for_events(TriggerEventSet::Created)
-                        .for_trigger(trigger_id),
-                )),
-            ),
-            (
-                format!(
-                    r#"
-seiyaku Test {{
-  kotoage fn run() authorize("Entry") {{}}
-  trigger wake -> run {{
-    on data role created {{
-      role "{role_id}";
-    }}
-  }}
-}}
-"#
-                ),
-                EventFilterBox::Data(DataEventFilter::Role(
-                    RoleEventFilter::new()
-                        .for_events(RoleEventSet::Created)
-                        .for_role(role_id),
-                )),
-            ),
-            (
-                r#"
-seiyaku Test {
-  kotoage fn run() authorize("Entry") {}
-  trigger wake -> run {
-    on data configuration changed {}
-  }
-}
-"#
-                .to_string(),
-                EventFilterBox::Data(DataEventFilter::Configuration(
-                    ConfigurationEventFilter::new().for_events(ConfigurationEventSet::Changed),
-                )),
-            ),
-            (
-                r#"
-seiyaku Test {
-  kotoage fn run() authorize("Entry") {}
-  trigger wake -> run {
-    on data executor upgraded {}
-  }
-}
-"#
-                .to_string(),
-                EventFilterBox::Data(DataEventFilter::Executor(
-                    ExecutorEventFilter::new().for_events(ExecutorEventSet::Upgraded),
-                )),
-            ),
-        ];
-
-        let compiler = Compiler::new();
-        for (src, expected_filter) in cases {
-            let (_bytes, manifest) = compiler
-                .compile_source_with_manifest(&src)
-                .expect("compile manifest");
-            let entrypoints = manifest.entrypoints.expect("entrypoints present");
-            let run = entrypoints
-                .iter()
-                .find(|entry| entry.name == "run")
-                .expect("run entrypoint");
-            assert_eq!(run.triggers.len(), 1);
-            assert_eq!(run.triggers[0].filter, expected_filter);
-        }
-    }
-
-    #[test]
-    fn manifest_trigger_decl_lowers_pipeline_filter() {
-        use iroha_data_model::events::{
-            EventFilterBox,
-            pipeline::{BlockEventFilter, BlockStatus, PipelineEventFilterBox},
-        };
-
-        let src = r#"
-seiyaku Test {
-  kotoage fn run() authorize("Entry") {}
-  trigger block_wake -> run {
-    on pipeline block approved;
-  }
-}
-"#;
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile manifest");
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let run = entrypoints
-            .iter()
-            .find(|entry| entry.name == "run")
-            .expect("run entrypoint");
-        assert_eq!(run.triggers.len(), 1);
-        assert_eq!(
-            run.triggers[0].filter,
-            EventFilterBox::Pipeline(PipelineEventFilterBox::Block(
-                BlockEventFilter::new().for_status(BlockStatus::Approved),
-            ))
-        );
-    }
-
-    #[test]
-    fn access_hint_diagnostics_report_isi_wildcards() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn register() authorize("Admin") {
-    ledger::peer::register(Json::parse("{}"));
-  }
-}
-"#;
-        let compiler = test_mode_compiler();
-        let (_bytes, _manifest, diag) = compiler
-            .compile_source_with_manifest_and_diagnostics(src)
-            .expect("compile manifest");
-        assert!(diag.isi_wildcards > 0);
-        assert_eq!(diag.state_wildcards, 0);
-    }
-
-    #[test]
-    fn access_hint_diagnostics_report_literal_trigger_spec_decode_failures() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn register() authorize("Admin") {
-    ledger::trigger::create(Json::parse("{\"name\":\"t1\"}"));
-  }
-}
-"#;
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest, diag) = compiler
-            .compile_source_with_manifest_and_diagnostics(src)
-            .expect("compile manifest");
-        assert_eq!(diag.literal_trigger_spec_decode_failures, 1);
-        assert_eq!(diag.isi_wildcards, 1);
-        assert_eq!(diag.state_wildcards, 0);
-        assert!(!diag.is_empty());
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let register = entrypoints
-            .iter()
-            .find(|entry| entry.name == "register")
-            .expect("register entrypoint");
-        assert_eq!(register.access_hints_complete, Some(false));
-        assert_eq!(
-            register.access_hints_skipped,
-            vec![HINT_SKIP_LITERAL_TRIGGER_SPEC_DECODE.to_string()]
-        );
-    }
-
-    #[test]
-    fn production_accepts_dynamic_state_path_access_fallback() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn read(bytes path)  authorize("Entry") {
-    let _x = state::get(path);
-  }
-}
-"#;
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("dynamic state fallback should be deployable in production");
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let read = entrypoints
-            .iter()
-            .find(|entry| entry.name == "read")
-            .expect("read entrypoint");
-        assert_no_global_access_key(&read.read_keys);
-        assert_no_global_access_key(&read.write_keys);
-        assert!(read.read_keys.iter().any(|key| key == STATE_WILDCARD_KEY));
-        assert!(read.write_keys.is_empty());
-        assert_eq!(read.access_hints_complete, Some(false));
-        assert_eq!(
-            read.access_hints_skipped,
-            vec![HINT_SKIP_DYNAMIC_STATE_PATH.to_string()]
-        );
-    }
-
-    #[test]
-    fn production_rejects_literal_trigger_spec_decode_failures_with_hint() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn register() authorize("Admin") {
-    ledger::trigger::create(Json::parse("{\"name\":\"t1\"}"));
-  }
-}
-"#;
-        let compiler = Compiler::new();
-        let err = compiler
-            .compile_source_with_manifest(src)
-            .expect_err("production should reject undecodable literal trigger specs");
-        assert!(err.contains("E_ACCESS_INCOMPLETE"));
-        assert!(err.contains(HINT_SKIP_LITERAL_TRIGGER_SPEC_DECODE));
-    }
-
-    #[test]
-    fn production_rejects_raw_call_contract_surface() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn relay(bytes target, Json payload) -> bytes authorize("Admin") {
-    return contract::call(contract: target, entrypoint: "settle", arguments: payload);
-  }
-}
-"#;
-        let error = Compiler::new()
-            .compile_source_with_manifest(src)
-            .expect_err("raw contract-call bridge must not reach production admission");
-        assert!(
-            error.contains("K1001") || error.contains("unknown function or builtin"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn production_contract_invoke_quantity2_is_typed_and_conservative() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn relay(bytes target, quantity amount, quantity minimum) -> quantity authorize("Entry") {
-    return contract::invoke(
-      contract: target,
-      entrypoint: "swap_exact_in_quote_public",
-      returns: "quantity",
-      amount_in: amount,
-      min_out: minimum
-    );
-  }
-}
-"#;
-        let (bytes, manifest) = Compiler::new()
-            .compile_source_with_manifest(src)
-            .expect("compile exact typed nested call");
-        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
-        assert!(
-            bytes[parsed.code_offset..].chunks_exact(4).any(|chunk| {
-                let word =
-                    u32::from_le_bytes(<[u8; 4]>::try_from(chunk).expect("instruction word"));
-                instruction::wide::opcode(word) == instruction::wide::system::SYSTEM
-                    && encoding::wide::decode_syscallx(word)
-                        == ivm_abi::syscalls::SYSCALL_CALL_CONTRACT_QUANTITY2
-            }),
-            "typed nested call must emit only its production schema-bound syscall"
-        );
-        let entry = manifest
-            .entrypoints
-            .expect("entrypoints")
-            .into_iter()
-            .find(|entry| entry.name == "relay")
-            .expect("relay entrypoint");
-        assert_eq!(entry.read_keys, [GLOBAL_WILDCARD_KEY.to_owned()]);
-        assert_eq!(entry.write_keys, [GLOBAL_WILDCARD_KEY.to_owned()]);
-        assert_eq!(entry.access_hints_complete, Some(false));
-        assert_eq!(
-            entry.access_hints_skipped,
-            [HINT_SKIP_CONTRACT_CALL_TARGET.to_owned()]
-        );
-    }
-
-    #[test]
-    fn production_contract_invoke_quantity2_rejects_dynamic_schema_selectors() {
-        for (source_fragment, expected) in [
-            (
-                "entrypoint: selector, returns: \"quantity\"",
-                "E_CONTRACT_ENTRYPOINT_LITERAL",
-            ),
-            (
-                "entrypoint: \"swap_exact_in_quote_public\", returns: selector",
-                "E_CONTRACT_RETURN_SCHEMA",
-            ),
-            (
-                "entrypoint: \"swap_exact_in_quote_public\", returns: \"int\"",
-                "E_CONTRACT_RETURN_SCHEMA",
-            ),
-        ] {
-            let source = format!(
-                r#"
-seiyaku Test {{
-  kotoage fn relay(bytes target, string selector, quantity amount, quantity minimum) -> quantity authorize("Entry") {{
-    return contract::invoke(
-      contract: target,
-      {source_fragment},
-      amount_in: amount,
-      min_out: minimum
-    );
-  }}
-}}
-"#
-            );
-            let error = Compiler::new()
-                .compile_source_with_manifest(&source)
-                .expect_err("dynamic or unsupported nested-call schema must fail closed");
-            assert!(error.contains(expected), "{error}");
-        }
-    }
-
-    #[test]
-    fn production_accepts_opaque_isi_access_fallback() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn register() authorize("Admin") {
-    ledger::peer::register(Json::parse("{}"));
-  }
-}
-"#;
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("opaque ISI fallback should be deployable in production");
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let register = entrypoints
-            .iter()
-            .find(|entry| entry.name == "register")
-            .expect("register entrypoint");
-        assert!(
-            register
-                .read_keys
-                .iter()
-                .any(|key| key == GLOBAL_WILDCARD_KEY)
-        );
-        assert!(
-            register
-                .write_keys
-                .iter()
-                .any(|key| key == GLOBAL_WILDCARD_KEY)
-        );
-        assert_eq!(register.access_hints_complete, Some(false));
-        assert_eq!(
-            register.access_hints_skipped,
-            vec![HINT_SKIP_OPAQUE_ISI.to_string()]
-        );
-    }
-
-    #[test]
-    fn production_preserves_dynamic_asset_definition_transfer_coarse_hints() {
-        let src = r#"
-seiyaku Test {
-  kotoage fn move(AccountId from, AccountId to, AssetDefinitionId asset, quantity amount) authorize("Admin") {
-    ledger::asset::transfer(
-      source: from,
-      destination: to,
-      asset_definition: asset,
-      amount: amount,
-      dataspace: DataSpaceId::parse("0"),
-    );
-  }
-}
-"#;
-
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("dynamic asset transfers should use coarse asset access hints");
-        let hints = manifest
-            .access_set_hints
-            .expect("production must preserve coarse wildcard access hints");
-        for key in [super::ASSET_WILDCARD_KEY, super::ASSET_DEF_WILDCARD_KEY] {
-            assert!(hints.read_keys.iter().any(|actual| actual == key));
-            assert!(hints.write_keys.iter().any(|actual| actual == key));
-        }
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let move_entry = entrypoints
-            .iter()
-            .find(|entry| entry.name == "move")
-            .expect("move entrypoint");
-        assert_no_global_access_key(&move_entry.read_keys);
-        assert_no_global_access_key(&move_entry.write_keys);
-        for key in [super::ASSET_WILDCARD_KEY, super::ASSET_DEF_WILDCARD_KEY] {
-            assert!(move_entry.read_keys.iter().any(|actual| actual == key));
-            assert!(move_entry.write_keys.iter().any(|actual| actual == key));
-        }
-        assert_eq!(move_entry.access_hints_complete, Some(true));
-        assert!(move_entry.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn production_accepts_fixed_asset_dynamic_account_transfer_hints() {
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let src = format!(
-            r#"
-seiyaku Test {{
-  kotoage fn move(AccountId from, AccountId to, quantity amount) authorize("Admin") {{
-    ledger::asset::transfer(
-      source: from,
-      destination: to,
-      asset_definition: AssetDefinitionId::parse("{asset_literal}"),
-      amount: amount,
-      dataspace: DataSpaceId::parse("0"),
-    );
-  }}
-}}
-"#
-        );
-
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("fixed asset dynamic accounts should have bounded access hints");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert!(
-            !hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()),
-            "fixed asset transfers should not require global read wildcards"
-        );
-        assert!(
-            !hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()),
-            "fixed asset transfers should not require global write wildcards"
-        );
-        assert_no_global_access_key(&hints.read_keys);
-        assert_no_global_access_key(&hints.write_keys);
-        assert!(
-            hints
-                .read_keys
-                .contains(&format!("asset_def:{asset_literal}"))
-        );
-        assert!(
-            hints
-                .write_keys
-                .contains(&format!("asset_def:{asset_literal}"))
-        );
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let move_entry = entrypoints
-            .iter()
-            .find(|entry| entry.name == "move")
-            .expect("move entrypoint");
-        assert_eq!(move_entry.access_hints_complete, Some(true));
-        assert!(move_entry.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn production_propagates_asset_definition_helper_return_into_access_hints() {
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let src = format!(
-            r#"
-seiyaku Test {{
-  fn settlement_asset() -> AssetDefinitionId {{
-    let asset = AssetDefinitionId::parse("{asset_literal}");
-    return asset;
-  }}
-
-  kotoage fn move(AccountId from, AccountId to, quantity amount) authorize("Admin") {{
-    let asset = settlement_asset();
-    ledger::asset::transfer(
-      source: from,
-      destination: to,
-      asset_definition: asset,
-      amount: amount,
-      dataspace: DataSpaceId::parse("0"),
-    );
-  }}
-}}
-"#
-        );
-
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("literal asset helper return should feed access hints");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-        assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-        assert_no_global_access_key(&hints.read_keys);
-        assert_no_global_access_key(&hints.write_keys);
-        assert!(
-            hints
-                .read_keys
-                .contains(&format!("asset_def:{asset_literal}"))
-        );
-        assert!(
-            hints
-                .write_keys
-                .contains(&format!("asset_def:{asset_literal}"))
-        );
-    }
-
-    #[test]
-    fn explicit_global_wildcards_are_rejected() {
-        let src = r#"
-seiyaku Test {
-  #[access(read="*", write="*")]
-  kotoage fn move(AccountId from, AccountId to, AssetDefinitionId asset, quantity amount) authorize("Admin") {
-    ledger::asset::transfer(
-      source: from,
-      destination: to,
-      asset_definition: asset,
-      amount: amount,
-      dataspace: DataSpaceId::parse("0"),
-    );
-  }
-}
-"#;
-        let compiler = Compiler::new();
-        let err = compiler
-            .compile_source_with_manifest(src)
-            .expect_err("manual access hints should be rejected");
-        assert!(err.contains("access metadata is generated by the compiler"));
-    }
-
-    #[test]
-    fn manifest_access_set_hints_rejects_explicit_access() {
-        let account_literal = sample_account_literal();
-        let account_key = format!("account:{account_literal}");
-        let src = format!(
-            r#"
-seiyaku Test {{
-  #[access(read="{account_key}", write="{account_key}")]
-  kotoage fn move(AccountId from, AccountId to, AssetDefinitionId asset, quantity amount) authorize("Admin") {{
-    ledger::asset::transfer(
-      source: from,
-      destination: to,
-      asset_definition: asset,
-      amount: amount,
-      dataspace: DataSpaceId::parse("0"),
-    );
-  }}
-}}
-"#
-        );
-        let compiler = Compiler::new();
-        let err = compiler
-            .compile_source_with_manifest(&src)
-            .expect_err("manual access hints should be rejected");
-        assert!(err.contains("access metadata is generated by the compiler"));
-    }
-
-    #[test]
-    fn manifest_access_set_hints_include_literal_map_keys() {
-        let src = r#"
-seiyaku Test {
-  state StateMap<int, int> Foo;
-
-  kotoage fn main()  authorize("Entry") {
-    Foo[1] = 2;
-    let _x = Foo.get(1);
-  }
-}
-"#;
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        let literal_key = canonical_numeric_state_key("Foo", ir::DataRefKind::Int, "1");
-        assert_eq!(hints.read_keys, vec![literal_key.clone()]);
-        assert_eq!(hints.write_keys, vec![literal_key]);
-    }
-
-    #[test]
-    fn manifest_access_set_hints_use_norito_i64_for_bool_map_keys() {
-        let src = r#"
-seiyaku Test {
-  state StateMap<bool, int> Foo;
-
-  kotoage fn main()  authorize("Entry") {
-    Foo[true] = 2;
-    let _x = Foo.get(true);
-  }
-}
-"#;
-        let (_bytes, manifest) = Compiler::new()
-            .compile_source_with_manifest(src)
-            .expect("compile bool map access hints");
-        let hints = manifest.access_set_hints.expect("access hints");
-        let encoded = norito::to_bytes(&1_i64).expect("encode canonical bool map key");
-        let literal_key = format!("state:Foo/{}", hex::encode(encoded));
-        assert!(hints.read_keys.contains(&literal_key), "{hints:?}");
-        assert!(hints.write_keys.contains(&literal_key), "{hints:?}");
-    }
-
-    #[test]
-    fn manifest_access_set_hints_support_canonical_quantity_map_keys() {
-        let src = r#"
-seiyaku Test {
-  state StateMap<quantity, int> Foo;
-
-  kotoage fn main()  authorize("Entry") {
-    Foo[7.00] = 2;
-    let _x = Foo.get(7);
-  }
-}
-"#;
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("quantity is a canonical-Norito durable map key");
-        let hints = manifest.access_set_hints.expect("access hints");
-        let literal_key = canonical_numeric_state_key("Foo", ir::DataRefKind::Quantity, "7");
-        assert!(hints.read_keys.contains(&literal_key), "{hints:?}");
-        assert!(hints.write_keys.contains(&literal_key), "{hints:?}");
-        assert_eq!(
-            hints
-                .read_keys
-                .iter()
-                .filter(|key| key.starts_with("state:Foo/"))
-                .count(),
-            1,
-            "7.00 and 7 must canonicalize to the same quantity key"
-        );
-    }
-
-    #[test]
-    fn manifest_access_set_hints_include_literal_pointer_map_keys() {
-        let src = r#"
-seiyaku Test {
-  state StateMap<Name, int> Foo;
-
-  kotoage fn main()  authorize("Entry") {
-    Foo[Name::parse("alice")] = 2;
-    let _x = Foo.get(Name::parse("alice"));
-  }
-}
-"#;
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        let tlv = super::encode_pointer_tlv_bytes(super::ir::DataRefKind::Name, "alice")
-            .expect("encode pointer tlv");
-        let raw = format!("0x{}", hex::encode(tlv));
-        let path = super::state_path_for_norito_key("Foo", &raw).expect("path");
-        let expected = format!("state:{path}");
-        assert!(hints.read_keys.contains(&expected));
-        assert!(hints.write_keys.contains(&expected));
-    }
-
-    #[test]
-    fn manifest_access_set_hints_include_create_trigger() {
-        use std::str::FromStr;
-
-        use iroha_data_model::{
-            account::AccountId,
-            events::{EventFilterBox, execute_trigger::ExecuteTriggerEventFilter},
-            name::Name,
-            transaction::{Executable, IvmBytecode},
-            trigger::{
-                Trigger, TriggerId,
-                action::{Action, Repeats},
-            },
-        };
-
-        let trigger_id = TriggerId::new(Name::from_str("wake").expect("trigger name"));
-        let authority = AccountId::new(
-            "ed0120A98BAFB0663CE08D75EBD506FEC38A84E576A7C9B0897693ED4B04FD9EF2D18D"
-                .parse()
-                .expect("public key"),
-        );
-        let filter = EventFilterBox::ExecuteTrigger(ExecuteTriggerEventFilter::new());
-        let action = Action::new(
-            Executable::Ivm(IvmBytecode::from_compiled(Vec::new())),
-            Repeats::Indefinitely,
-            authority,
-            filter,
-        );
-        let trigger = Trigger::new(trigger_id.clone(), action);
-        let json_value = norito::json::to_value(&trigger).expect("trigger json value");
-        let raw_json = norito::json::to_string(&json_value).expect("trigger json");
-        let escaped = raw_json.replace('\\', "\\\\").replace('"', "\\\"");
-        let src = format!(
-            r#"seiyaku Test {{ kotoage fn main() authorize("Admin") {{ ledger::trigger::create(Json::parse("{escaped}")); }} }}"#
-        );
-        let compiler = Compiler::new();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        let trigger_key = format!("trigger:{trigger_id}");
-        let repetitions_key = format!("trigger.repetitions:{trigger_id}");
-        assert!(hints.read_keys.contains(&trigger_key));
-        assert!(hints.write_keys.contains(&trigger_key));
-        assert!(hints.write_keys.contains(&repetitions_key));
-    }
-
-    #[test]
-    fn state_path_for_norito_key_uses_reversible_canonical_hex() {
-        let base = "Map";
-        let raw = "0x6162";
-        assert_eq!(
-            super::state_path_for_norito_key(base, raw).as_deref(),
-            Some("Map/6162")
-        );
-    }
-
-    #[test]
-    fn state_codegen_rejects_legacy_name_literal_carrier() {
-        let path = ir::Temp(0);
-        let strings = HashMap::from([((0, path), "legacy".to_owned())]);
-        let kinds = HashMap::from([((0, path), ir::DataRefKind::Name)]);
-        let error = super::state_path_literal_data_key(0, path, &strings, &kinds)
-            .expect_err("Name must not remain a state-path carrier");
-        assert!(error.contains("expected NoritoBytes(StatePath)"), "{error}");
-    }
-
-    #[test]
-    fn entry_spills_use_stack_frame() {
-        // The compiler pipeline may use a few MiB of stack in debug builds; run this test on a
-        // larger stack so it doesn't depend on the test harness' thread stack size.
-        std::thread::Builder::new()
-            .name("kotodama_entry_spills_use_stack_frame".to_owned())
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                let mut src = String::from("seiyaku SpillTest {\n  fn main() -> int {\n");
-                let count = 32;
-                for i in 0..count {
-                    let value = i + 1;
-                    src.push_str(&format!("    let a{i} = {value};\n"));
-                }
-                src.push_str("    let sum = ");
-                for i in 0..count {
-                    if i > 0 {
-                        src.push_str(" + ");
-                    }
-                    src.push_str(&format!("a{i}"));
-                }
-                src.push_str(";\n    return sum;\n  }\n}\n");
-
-                let parsed = crate::parser::parse(&src).expect("parse spill test");
-                let typed = crate::semantic::analyze(&parsed).expect("type spill test");
-                let ir_prog = crate::ir::lower(&typed).expect("lower spill test");
-                let func = ir_prog
-                    .functions
-                    .iter()
-                    .find(|func| func.name == "main")
-                    .expect("main function");
-                let alloc = crate::regalloc::allocate(func);
-                assert!(
-                    !alloc.stack.is_empty(),
-                    "expected spills to allocate stack slots"
-                );
-                assert!(alloc.frame_size > 0, "expected non-zero frame size");
-            })
-            .expect("spawn large-stack test thread")
-            .join()
-            .expect("test thread panicked");
-    }
-}
+mod tests;
 
 /// Convenience wrapper for encoding `rd = rs1 + rs2` using the canonical wide layout.
 pub fn encode_add(rd: u8, rs1: u8, rs2: u8) -> u32 {
-    encoding::wide::encode_rr(instruction::wide::arithmetic::ADD, rd, rs1, rs2)
+    encoding::wide::encode_rr(arith::ADD, rd, rs1, rs2)
 }
 
 /// Convenience wrapper for encoding `rd = rs1 - rs2` using the canonical wide layout.
 pub fn encode_sub(rd: u8, rs1: u8, rs2: u8) -> u32 {
-    encoding::wide::encode_rr(instruction::wide::arithmetic::SUB, rd, rs1, rs2)
+    encoding::wide::encode_rr(arith::SUB, rd, rs1, rs2)
 }
 
 /// Encode `rd = rs1 + imm` using the canonical wide register–immediate format.
@@ -11656,12 +1988,7 @@ pub fn encode_addi(rd: u8, rs1: u8, imm: i16) -> Result<u32, String> {
             "encode_addi immediate {imm} out of range; use emit_addi for chunked emission"
         ));
     }
-    Ok(encoding::wide::encode_ri(
-        instruction::wide::arithmetic::ADDI,
-        rd,
-        rs1,
-        imm as i8,
-    ))
+    Ok(encoding::wide::encode_ri(arith::ADDI, rd, rs1, imm as i8))
 }
 
 /// Encode a 64-bit load (`rd <- [rs1 + imm]`) using the canonical wide layout.
@@ -11748,1618 +2075,8 @@ pub fn encode_jal(rd: u8, imm: i32) -> Result<u32, String> {
 }
 
 #[cfg(test)]
-mod test_mode_tests {
-    use super::*;
-
-    #[test]
-    fn production_mode_rejects_test_functions_instead_of_stripping_them() {
-        let src = r#"
-seiyaku CompilerFixture {
-
-        fn helper() {}
-
-        #[test]
-        fn smoke() {}
-
-}
-"#;
-
-        let production = Compiler::new_with_options(CompilerOptions::default());
-        let error = production
-            .compile_source_with_manifest_and_report(src)
-            .expect_err("production mode must reject local test declarations");
-        assert!(
-            error.contains("E_TEST_ONLY_PRODUCTION"),
-            "unexpected error: {error}"
-        );
-
-        let test_mode = Compiler::new_with_options(CompilerOptions {
-            mode: CompilerMode::Test,
-            ..CompilerOptions::default()
-        });
-        let (code, _manifest, report) = test_mode
-            .compile_source_with_manifest_and_report(src)
-            .expect("compile in test mode");
-        let parsed = ProgramMetadata::parse(&code).expect("parse test harness metadata");
-        assert_eq!(parsed.metadata.version_minor, 0);
-        assert_eq!(parsed.metadata.abi_version, KOTODAMA_ABI_VERSION);
-        assert!(
-            parsed.contract_interface.is_none(),
-            "local test harnesses must use the authenticated generic profile"
-        );
-        let mut stale_abi = code.clone();
-        stale_abi[17] ^= 1;
-        assert!(matches!(
-            ProgramMetadata::parse(&stale_abi),
-            Err(ivm_abi::VMError::ArtifactAbiHashMismatch { .. })
-        ));
-        assert!(
-            report
-                .source_map
-                .iter()
-                .any(|entry| entry.function_name == "smoke")
-        );
-        assert!(
-            report
-                .budget_report
-                .iter()
-                .any(|entry| entry.function_name == "smoke"),
-            "a private #[test] function must be an executable root in test mode"
-        );
-        assert!(
-            report
-                .budget_report
-                .iter()
-                .all(|entry| entry.function_name != "helper"),
-            "an ordinary unreachable private function must not become a test root"
-        );
-
-        let production_code = Compiler::new()
-            .compile_source("seiyaku ProductionFixture { view fn inspect() {} }")
-            .expect("compile production contract");
-        let production_metadata =
-            ProgramMetadata::parse(&production_code).expect("parse production metadata");
-        assert_eq!(production_metadata.metadata.version_minor, 1);
-        assert!(
-            production_metadata.contract_interface.is_some(),
-            "production contracts must retain their CNTR interface"
-        );
-    }
-
-    #[test]
-    fn test_mode_public_entrypoints_report_the_injected_override_state_read() {
-        let test_mode = Compiler::new_with_options(CompilerOptions {
-            mode: CompilerMode::Test,
-            ..CompilerOptions::default()
-        });
-        let output = test_mode
-            .compile_source_output(
-                "seiyaku Demo { view fn run(int count) -> int { return count + 1; } }",
-                None,
-            )
-            .expect("compile test-mode public wrapper");
-        let run = output
-            .contract_interface
-            .entrypoints
-            .iter()
-            .find(|entrypoint| entrypoint.name == "run")
-            .expect("run descriptor");
-        assert_eq!(
-            run.read_keys,
-            vec![format!("state:{}", ir::TEST_TRIGGER_EVENT_OVERRIDE_KEY)]
-        );
-        assert!(run.write_keys.is_empty());
-        assert_eq!(run.access_hints_complete, Some(true));
-    }
-
-    #[test]
-    fn production_rejects_tests_before_resolving_test_only_helpers() {
-        let test_only_call_src = r#"
-        seiyaku Demo {
-            kotoage fn run() authorize("Admin") {
-                debug::info("run");
-            }
-
-            #[test]
-            fn smoke() {
-                let AccountId expected = context::authority();
-                require_authority(expected);
-            }
-        }
-        "#;
-
-        let production = Compiler::new_with_options(CompilerOptions::default());
-        let error = production
-            .compile_source_with_manifest_and_report(test_only_call_src)
-            .expect_err("production rejects tests before resolving their calls");
-        assert!(
-            error.contains("E_TEST_ONLY_PRODUCTION"),
-            "unexpected error: {error}"
-        );
-
-        let test_mode = Compiler::new_with_options(CompilerOptions {
-            mode: CompilerMode::Test,
-            ..CompilerOptions::default()
-        });
-        let error = test_mode
-            .compile_source(test_only_call_src)
-            .expect_err("test mode must resolve the unknown helper without injection");
-        assert!(
-            error.contains("unknown function or builtin `require_authority`"),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[test]
-    fn test_mode_helpers_emit_private_scallx_syscalls() {
-        let src = r#"
-        seiyaku Demo {
-            kotoage fn run() authorize("Entry") {}
-
-            #[test]
-            fn smoke() {
-                let _acct = test::actor_account("issuer");
-                let _pk = test::actor_public_key("issuer");
-                let _sig = test::actor_sign(actor: "issuer", payload: b"message");
-                test::invoke_kotoage_as(
-                    actor: "issuer",
-                    kotoage: "run",
-                    arguments: Json::parse("{}"),
-                );
-                test::expect_reject_as(
-                    actor: "issuer",
-                    kotoage: "run",
-                    arguments: Json::parse("{}"),
-                );
-            }
-        }
-        "#;
-
-        let compiler = Compiler::new_with_options(CompilerOptions {
-            mode: CompilerMode::Test,
-            ..CompilerOptions::default()
-        });
-        let code = compiler.compile_source(src).expect("compile test helpers");
-        let metadata = ProgramMetadata::parse(&code).expect("parse metadata");
-        let code_region = &code[metadata.code_offset..];
-
-        for (builtin, syscall) in [
-            (
-                crate::builtins::Builtin::TestActorAccount,
-                syscalls::SYSCALL_KOTO_TEST_ACTOR_ACCOUNT,
-            ),
-            (
-                crate::builtins::Builtin::TestActorPublicKey,
-                syscalls::SYSCALL_KOTO_TEST_ACTOR_PUBLIC_KEY,
-            ),
-            (
-                crate::builtins::Builtin::TestActorSign,
-                syscalls::SYSCALL_KOTO_TEST_ACTOR_SIGN,
-            ),
-            (
-                crate::builtins::Builtin::TestInvokeEntrypointAs,
-                syscalls::SYSCALL_KOTO_TEST_INVOKE_ENTRYPOINT_AS,
-            ),
-            (
-                crate::builtins::Builtin::TestExpectRejectAs,
-                syscalls::SYSCALL_KOTO_TEST_EXPECT_REJECT_AS,
-            ),
-        ] {
-            assert_eq!(builtin.syscall(), Some(syscall), "{builtin:?}");
-            let needle = encoding::wide::encode_syscallx(syscall).to_le_bytes();
-            assert!(
-                code_region
-                    .windows(needle.len())
-                    .any(|window| window == needle),
-                "expected private Kotodama test syscall {syscall:#x} to use SCALLX"
-            );
-        }
-    }
-
-    #[test]
-    fn implicit_first_release_prelude_helpers_fail_closed() {
-        for (name, call) in [
-            (
-                "require_authority",
-                "require_authority(context::authority())",
-            ),
-            ("require_owner", "require_owner(context::authority())"),
-            ("bps_fee", "bps_fee(10000, 25)"),
-            ("checked_add_amount", "checked_add_amount(10, 5)"),
-            ("checked_sub_amount", "checked_sub_amount(10, 5)"),
-            (
-                "require_json_int",
-                "require_json_int(Json::parse(\"{}\"), Name::parse(\"value\"))",
-            ),
-        ] {
-            let source = format!(
-                "seiyaku Demo {{ kotoage fn probe() authorize(\"Probe\") {{ let _value = {call}; }} }}"
-            );
-            let error = Compiler::new()
-                .compile_source(&source)
-                .expect_err("implicit prelude helper must be unknown");
-            assert!(
-                error.contains(&format!("unknown function or builtin `{name}`")),
-                "unexpected error for {name}: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn decimal_operators_use_extended_nominal_syscalls() {
-        let source = r#"
-seiyaku DecimalOps {
-    view fn calculate(decimal left, decimal right) -> decimal {
-        let sum = left + right;
-        let product = sum * right;
-        return product / left;
-    }
-}
-"#;
-        let code = Compiler::new()
-            .compile_source(source)
-            .expect("compile dynamic decimal operators");
-        for syscall in [
-            syscalls::SYSCALL_DECIMAL_ADD,
-            syscalls::SYSCALL_DECIMAL_MUL,
-            syscalls::SYSCALL_DECIMAL_DIV_EXACT,
-        ] {
-            let encoded = encoding::wide::encode_syscallx(syscall).to_le_bytes();
-            assert!(
-                code.windows(encoded.len()).any(|window| window == encoded),
-                "missing extended decimal syscall {syscall:#x}"
-            );
-        }
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn every_typed_query_page_compiles_with_a_structural_public_schema() {
-        use ivm_abi::entrypoint::{EntrypointValueTypeNodeV1 as Node, EntrypointValueTypeV1};
-
-        let source = r#"
-seiyaku TypedPages {
-  view fn accounts(int offset, int limit) -> QueryPage<AccountView> {
-    ledger::query::accounts(offset: offset, limit: limit)
-  }
-  view fn assets(int offset, int limit) -> QueryPage<AssetView> {
-    ledger::query::assets(offset: offset, limit: limit)
-  }
-  view fn asset_definitions(int offset, int limit) -> QueryPage<AssetDefinitionView> {
-    ledger::query::asset_definitions(offset: offset, limit: limit)
-  }
-  view fn domains(int offset, int limit) -> QueryPage<DomainView> {
-    ledger::query::domains(offset: offset, limit: limit)
-  }
-  view fn nfts(int offset, int limit) -> QueryPage<NftView> {
-    ledger::query::nfts(offset: offset, limit: limit)
-  }
-}
-"#;
-        let artifact = Compiler::new()
-            .compile_source(source)
-            .expect("compile every typed query-page projection");
-        let parsed = ProgramMetadata::parse(&artifact).expect("parse typed query-page metadata");
-        let interface = parsed
-            .contract_interface
-            .as_ref()
-            .expect("typed query-page interface");
-        assert_eq!(interface.entrypoints.len(), 5);
-
-        let mut encoded_schemas = HashSet::new();
-        for (entrypoint_name, view_name) in [
-            ("accounts", "AccountView"),
-            ("assets", "AssetView"),
-            ("asset_definitions", "AssetDefinitionView"),
-            ("domains", "DomainView"),
-            ("nfts", "NftView"),
-        ] {
-            let entrypoint = interface
-                .entrypoints
-                .iter()
-                .find(|entrypoint| entrypoint.name == entrypoint_name)
-                .unwrap_or_else(|| panic!("missing {entrypoint_name} descriptor"));
-            let expected_return_type = format!("QueryPage<{view_name}>");
-            assert_eq!(
-                entrypoint.return_type.as_deref(),
-                Some(expected_return_type.as_str())
-            );
-            let schema = entrypoint
-                .return_schema
-                .as_ref()
-                .unwrap_or_else(|| panic!("missing {entrypoint_name} return schema"));
-            let [
-                Node::Struct(page),
-                Node::List(items),
-                Node::Struct(view),
-                ..,
-            ] = schema.nodes.as_slice()
-            else {
-                panic!("unexpected {entrypoint_name} schema: {schema:?}");
-            };
-            assert_eq!(page.name, "QueryPage");
-            assert_eq!(page.fields, ["items", "next_offset"]);
-            assert_eq!(items.capacity, 64);
-            assert_eq!(view.name, view_name);
-            assert!(matches!(
-                schema
-                    .nodes
-                    .as_slice()
-                    .get(schema.nodes.len().saturating_sub(2)..),
-                Some([
-                    Node::Option,
-                    Node::Leaf(ivm_abi::entrypoint::EntrypointValueKindV1::Int)
-                ])
-            ));
-            assert!(schema.validate());
-            assert_eq!(schema.word_count(), Some(2));
-            assert_eq!(
-                schema.canonical_type_name().as_deref(),
-                Some(expected_return_type.as_str()),
-                "artifact verification must see the same structural type name"
-            );
-
-            let encoded = norito::to_bytes(schema).expect("encode embedded query-page schema");
-            let decoded: EntrypointValueTypeV1 =
-                norito::decode_from_bytes(&encoded).expect("decode embedded query-page schema");
-            assert_eq!(&decoded, schema);
-            assert!(
-                encoded_schemas.insert(encoded),
-                "{view_name} must retain a distinct structural specialization"
-            );
-        }
-        assert_eq!(encoded_schemas.len(), 5);
-
-        let syscall = encoding::wide::encode_syscallx(syscalls::SYSCALL_CORE_QUERY_PAGE);
-        assert_eq!(
-            artifact[parsed.code_offset..]
-                .chunks_exact(4)
-                .map(|word| u32::from_le_bytes(word.try_into().expect("instruction word")))
-                .filter(|word| *word == syscall)
-                .count(),
-            5,
-            "each page entrypoint must lower to exactly one core-query host call"
-        );
-    }
-
-    #[test]
-    fn ordinary_struct_entrypoint_names_come_from_the_exact_abi_schema() {
-        let source = r#"
-seiyaku UserStructAbi {
-    struct Pair { int left; bool right; }
-
-    view fn echo(Pair value) -> Pair {
-        value
-    }
-}
-"#;
-        let artifact = Compiler::new()
-            .compile_source(source)
-            .expect("compile ordinary user-struct entrypoint");
-        let parsed = ProgramMetadata::parse(&artifact)
-            .expect("admission metadata must parse the compiler-produced artifact");
-        let interface = parsed
-            .contract_interface
-            .as_ref()
-            .expect("embedded contract interface");
-        let entrypoint = interface
-            .entrypoints
-            .iter()
-            .find(|entrypoint| entrypoint.name == "echo")
-            .expect("echo entrypoint descriptor");
-        let argument_schema = entrypoint
-            .argument_schema
-            .as_ref()
-            .expect("ordinary struct argument schema");
-        let field_schema = &argument_schema
-            .fields
-            .first()
-            .expect("one argument-schema field")
-            .ty;
-        let parameter_type = field_schema
-            .canonical_type_name()
-            .expect("ordinary struct parameter canonical ABI name");
-        assert_eq!(parameter_type, "struct Pair");
-        assert_eq!(
-            entrypoint
-                .params
-                .first()
-                .expect("one entrypoint parameter")
-                .type_name,
-            parameter_type
-        );
-
-        let return_schema = entrypoint
-            .return_schema
-            .as_ref()
-            .expect("ordinary struct return schema");
-        let return_type = return_schema
-            .canonical_type_name()
-            .expect("ordinary struct return canonical ABI name");
-        assert_eq!(return_type, "struct Pair");
-        assert_eq!(
-            entrypoint.return_type.as_deref(),
-            Some(return_type.as_str())
-        );
-    }
-
-    #[test]
-    fn quantity_div_round_uses_one_extended_nominal_syscall() {
-        let source = r#"
-seiyaku RoundedQuantity {
-    view fn calculate(quantity value, decimal divisor, int scale) -> quantity {
-        return value.div_round(
-            divisor: divisor,
-            scale: scale,
-            mode: Rounding::nearest_even,
-        );
-    }
-}
-"#;
-        let code = Compiler::new()
-            .compile_source(source)
-            .expect("compile rounded quantity division");
-        let encoded = encoding::wide::encode_syscallx(syscalls::SYSCALL_QUANTITY_DIV_DECIMAL_ROUND)
-            .to_le_bytes();
-        assert_eq!(
-            code.windows(encoded.len())
-                .filter(|window| *window == encoded)
-                .count(),
-            1,
-            "dynamic rounded division must lower to one extended quantity syscall"
-        );
-    }
-
-    #[test]
-    fn manifest_state_descriptors_use_canonical_type_names() {
-        let src = r#"
-        seiyaku Demo {
-            state int Counter;
-            state StateMap<Name, int> Prices;
-            state Option<int> MaybeCounter;
-            state Result<bool, string> Outcome;
-
-            hajimari() {
-                Counter = 0;
-                MaybeCounter = Option::none;
-                Outcome = Result::err("not ready");
-            }
-
-            view fn get_counter() -> int {
-                return Counter;
-            }
-        }
-        "#;
-
-        let (_code, manifest) = Compiler::new()
-            .compile_source_with_manifest(src)
-            .expect("compile state schema");
-        let states = manifest.states.expect("state schema");
-        assert!(
-            states
-                .iter()
-                .any(|state| state.name == "Counter" && state.type_name == "int")
-        );
-        assert!(
-            states
-                .iter()
-                .any(|state| state.name == "Prices" && state.type_name == "StateMap<Name, int>")
-        );
-        assert!(
-            states
-                .iter()
-                .any(|state| { state.name == "MaybeCounter" && state.type_name == "Option<int>" })
-        );
-        assert!(
-            states.iter().any(|state| {
-                state.name == "Outcome" && state.type_name == "Result<bool, string>"
-            })
-        );
-    }
-
-    fn wide_durable_state_source(field_count: usize, use_state: bool) -> String {
-        let mut source = String::from("seiyaku RuntimeSchemaBoundary {\nstruct Wide {\n");
-        for index in 0..field_count {
-            source.push_str(&format!("int field_{index};\n"));
-        }
-        if use_state {
-            source.push_str("}\nstate Wide value;\n");
-            source.push_str("hajimari() {\nvalue = Wide {\n");
-            for index in 0..field_count {
-                source.push_str(&format!("field_{index}: 0,\n"));
-            }
-            source.push_str("};\n}\n");
-        } else {
-            // StateMap storage has no scalar initialization obligation, so it
-            // isolates descriptor validation even when the declared map is
-            // otherwise unused by executable code.
-            source.push_str("}\nstate StateMap<Name, Wide> value;\n");
-        }
-        source.push_str("view fn inspect() {}\n");
-        source.push_str("}\n");
-        source
-    }
-
-    #[test]
-    fn compiler_enforces_the_exact_runtime_state_schema_node_limit() {
-        Compiler::new()
-            .compile_source(&wide_durable_state_source(
-                ivm_abi::state_value::MAX_STATE_VALUE_NODES - 1,
-                false,
-            ))
-            .expect("one struct plus 255 leaves is exactly 256 runtime schema nodes");
-
-        let error = Compiler::new()
-            .compile_source(&wide_durable_state_source(
-                ivm_abi::state_value::MAX_STATE_VALUE_NODES,
-                false,
-            ))
-            .expect_err("compiler must not emit a 257-node CNTR durable-state schema");
-        assert!(
-            error.contains(
-                "state `value` exceeds the exact V1 runtime StateValueSchema limit of 256 nodes or levels and 65536 encoded bytes"
-            ),
-            "unexpected compiler error: {error}"
-        );
-    }
-
-    #[test]
-    fn used_state_reports_the_exact_runtime_schema_limit_before_lowering() {
-        let error = Compiler::new()
-            .compile_source(&wide_durable_state_source(
-                ivm_abi::state_value::MAX_STATE_VALUE_NODES,
-                true,
-            ))
-            .expect_err("a used 257-node state schema must fail before IR lowering");
-        assert!(
-            error.contains(
-                "state `value` exceeds the exact V1 runtime StateValueSchema limit of 256 nodes or levels and 65536 encoded bytes"
-            ),
-            "unexpected compiler error: {error}"
-        );
-        assert!(
-            !error.contains("durable state value is not encodable"),
-            "the generic lowering error must not hide the exact CNTR limit: {error}"
-        );
-    }
-
-    #[test]
-    fn lowering_time_abi_schemas_ignore_ambient_norito_flags() {
-        let source = r#"
-seiyaku CanonicalSchemas {
-    state int stored;
-
-    hajimari() {
-        stored = 0;
-    }
-
-    view fn inspect(int marker) -> Json {
-        return json { marker: marker, stored: stored };
-    }
-}
-"#;
-        let canonical = {
-            let _ambient =
-                norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
-            Compiler::new()
-                .compile_source(source)
-                .expect("compile with default canonical Norito flags")
-        };
-        let alternate = {
-            let alternate_flags =
-                norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
-            let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
-            Compiler::new()
-                .compile_source(source)
-                .expect("compile independently of ambient Norito flags")
-        };
-        assert_eq!(
-            alternate, canonical,
-            "ambient Norito flags must not change a deployable artifact"
-        );
-
-        let parsed = ProgramMetadata::parse(&canonical).expect("parse canonical artifact");
-        let literals = parsed.literal_section.expect("schema literal table");
-        let mut norito_payloads = Vec::new();
-        for index in 0..literals.count {
-            let descriptor_start = index
-                .checked_mul(8)
-                .and_then(|offset| literals.entries_start.checked_add(offset))
-                .expect("literal descriptor offset");
-            let descriptor_end = descriptor_start
-                .checked_add(8)
-                .expect("literal descriptor range");
-            let descriptor = u64::from_le_bytes(
-                canonical
-                    .get(descriptor_start..descriptor_end)
-                    .expect("literal descriptor inside artifact")
-                    .try_into()
-                    .expect("literal descriptor"),
-            );
-            let (kind, relative_offset) = crate::metadata::decode_literal_descriptor(descriptor)
-                .expect("decode literal descriptor");
-            if kind != crate::metadata::LiteralKindV1::PointerTlv {
-                continue;
-            }
-            let start = literals
-                .start
-                .checked_add(usize::try_from(relative_offset).expect("literal offset fits usize"))
-                .expect("literal start offset");
-            assert!(
-                (literals.data_start..literals.data_end).contains(&start),
-                "literal start must be inside the validated data range"
-            );
-            let header_end = start.checked_add(7).expect("pointer TLV header range");
-            let header = canonical
-                .get(start..header_end)
-                .expect("pointer TLV header inside artifact");
-            let pointer_type = u16::from_be_bytes(
-                header
-                    .get(..2)
-                    .expect("pointer type id bytes")
-                    .try_into()
-                    .expect("pointer type id"),
-            );
-            if pointer_type != PointerType::NoritoBytes as u16 {
-                continue;
-            }
-            let payload_len = usize::try_from(u32::from_be_bytes(
-                header
-                    .get(3..7)
-                    .expect("pointer payload length bytes")
-                    .try_into()
-                    .expect("pointer payload length"),
-            ))
-            .expect("pointer payload length fits usize");
-            let payload_end = header_end
-                .checked_add(payload_len)
-                .expect("pointer payload range");
-            let envelope_end = payload_end
-                .checked_add(iroha_crypto::Hash::LENGTH)
-                .expect("pointer hash range");
-            assert!(
-                envelope_end <= literals.data_end,
-                "pointer TLV must fit the validated literal-data range"
-            );
-            norito_payloads.push(
-                canonical
-                    .get(header_end..payload_end)
-                    .expect("pointer payload inside artifact"),
-            );
-        }
-
-        assert!(norito_payloads.iter().any(|payload| {
-            ivm_abi::codec::decode_canonical_norito::<ivm_abi::state_value::StateValueSchemaV1>(
-                payload,
-            )
-            .is_ok()
-        }));
-        assert!(norito_payloads.iter().any(|payload| {
-            ivm_abi::codec::decode_canonical_norito::<
-                ivm_abi::entrypoint::EntrypointArgumentSchemaV1,
-            >(payload)
-            .is_ok()
-        }));
-        assert!(norito_payloads.iter().any(|payload| {
-            ivm_abi::codec::decode_canonical_norito::<ivm_abi::json::JsonConstructionSchemaV1>(
-                payload,
-            )
-            .is_ok()
-        }));
-    }
-
-    #[test]
-    fn contract_identity_is_preserved_in_artifact_and_manifest() {
-        let source = r#"
-        seiyaku Treasury {
-            kotoage fn sweep() authorize("TreasuryOperator") {}
-        }
-        "#;
-
-        let (artifact, manifest) = Compiler::new()
-            .compile_source_with_manifest(source)
-            .expect("compile named seiyaku");
-        let interface = ProgramMetadata::parse(&artifact)
-            .expect("parse contract artifact")
-            .contract_interface
-            .expect("embedded contract interface");
-
-        assert_eq!(interface.seiyaku_name, "Treasury");
-        assert_eq!(manifest.seiyaku_name.as_deref(), Some("Treasury"));
-    }
-
-    #[test]
-    fn user_facing_type_first_counter_example_compiles_as_a_complete_contract() {
-        let source = r#"
-seiyaku Counter {
-    const int initial = 1;
-    const int step = 2;
-
-    state int value;
-
-    hajimari() {
-        value = initial;
-    }
-
-    kotoage fn increment() authorize("CanIncrement") {
-        value = value + step;
-    }
-
-    view fn current() -> int {
-        return value;
-    }
-}
-"#;
-
-        let (artifact, manifest) = Compiler::new()
-            .compile_source_with_manifest(source)
-            .expect("compile the normative type-first Counter example");
-        let interface = ProgramMetadata::parse(&artifact)
-            .expect("parse Counter artifact")
-            .contract_interface
-            .expect("Counter embeds its contract interface");
-
-        assert_eq!(interface.seiyaku_name, "Counter");
-        assert!(
-            interface
-                .states
-                .iter()
-                .any(|state| { state.name == "value" && state.ty == EmbeddedStateType::Int })
-        );
-        let increment = interface
-            .entrypoints
-            .iter()
-            .find(|entrypoint| entrypoint.name == "increment")
-            .expect("authorized increment entrypoint");
-        assert_eq!(increment.permission.as_deref(), Some("CanIncrement"));
-        assert!(
-            interface
-                .entrypoints
-                .iter()
-                .any(|entrypoint| entrypoint.name == "hajimari")
-        );
-        assert!(
-            interface
-                .entrypoints
-                .iter()
-                .any(|entrypoint| entrypoint.name == "current")
-        );
-        assert_eq!(manifest.seiyaku_name.as_deref(), Some("Counter"));
-        assert!(manifest.abi_hash.is_some());
-    }
-
-    #[test]
-    fn leaf_identity_emits_no_frame_or_stack_traffic() {
-        let source = r#"
-        seiyaku LeafOptimization {
-            fn identity(int value) -> int {
-                return value;
-            }
-
-            view fn exposed(int value) -> int {
-                return identity(value);
-            }
-        }
-        "#;
-
-        let (artifact, _manifest, report) = Compiler::new()
-            .compile_source_with_manifest_and_report(source)
-            .expect("compile leaf optimization fixture");
-        let identity = report
-            .budget_report
-            .iter()
-            .find(|entry| entry.function_name == "identity")
-            .expect("identity budget report");
-        assert_eq!(identity.frame_bytes, 0);
-        assert_eq!(
-            identity.bytecode_words, 1,
-            "precoloured identity should contain only its register return"
-        );
-
-        let metadata = ProgramMetadata::parse(&artifact).expect("parse leaf artifact");
-        let start = metadata.code_offset + identity.pc_start as usize;
-        let end = metadata.code_offset + identity.pc_end as usize;
-        let word = u32::from_le_bytes(
-            artifact[start..end]
-                .try_into()
-                .expect("identity is exactly one instruction"),
-        );
-        assert_eq!(
-            instruction::wide::opcode(word),
-            instruction::wide::control::JALR
-        );
-    }
-
-    #[test]
-    fn call_local_values_avoid_callee_save_and_spill_stack_traffic() {
-        let source = r#"
-        seiyaku CallAwareCodegen {
-            fn swap(bool left, bool right) -> (bool, bool) {
-                return (right, left);
-            }
-
-            fn relay(bool value) -> bool {
-                return value;
-            }
-
-            view fn run() -> bool {
-                let pair = swap(left: false, right: true);
-                let checked = pair.0 && !pair.1;
-                return relay(checked);
-            }
-        }
-        "#;
-
-        let (artifact, _manifest, report) = Compiler::new()
-            .compile_source_with_manifest_and_report(source)
-            .expect("compile call-aware allocation fixture");
-        assert_eq!(
-            artifact,
-            Compiler::new()
-                .compile_source(source)
-                .expect("repeat call-aware allocation fixture"),
-            "call-aware allocation and ABI shuffles must be deterministic"
-        );
-        let implementation = report
-            .budget_report
-            .iter()
-            .find(|entry| entry.function_name == "run")
-            .expect("run implementation budget report");
-        assert_eq!(
-            implementation.frame_bytes, 16,
-            "a nested-call leaf needs only its aligned return-address frame"
-        );
-
-        let metadata = ProgramMetadata::parse(&artifact).expect("parse call-aware artifact");
-        let words = artifact[metadata.code_offset + implementation.pc_start as usize
-            ..metadata.code_offset + implementation.pc_end as usize]
-            .chunks_exact(4)
-            .map(|word| u32::from_le_bytes(word.try_into().expect("instruction word")))
-            .collect::<Vec<_>>();
-        let loads = words
-            .iter()
-            .filter(|word| instruction::wide::opcode(**word) == instruction::wide::memory::LOAD64)
-            .count();
-        let stores = words
-            .iter()
-            .filter(|word| instruction::wide::opcode(**word) == instruction::wide::memory::STORE64)
-            .count();
-        assert_eq!((loads, stores), (1, 1), "{words:08x?}");
-    }
-
-    #[test]
-    fn whole_program_dce_removes_unused_private_code_and_extra_dispatch_wrappers() {
-        let source = r#"
-        seiyaku WholeProgramDce {
-            fn helper(int value) -> int {
-                return value;
-            }
-
-            fn unused() -> int {
-                return 777;
-            }
-
-            view fn exposed(int value) -> int {
-                return helper(value);
-            }
-        }
-        "#;
-
-        let (artifact, _manifest, report) = Compiler::new()
-            .compile_source_with_manifest_and_report(source)
-            .expect("compile whole-program DCE fixture");
-        assert!(
-            report
-                .budget_report
-                .iter()
-                .all(|function| function.function_name != "unused"),
-            "an unreachable private function must have no emitted bytecode"
-        );
-        assert!(
-            report
-                .budget_report
-                .iter()
-                .any(|function| { function.function_name == "helper" })
-        );
-        assert!(
-            report
-                .budget_report
-                .iter()
-                .any(|function| { function.function_name == "exposed" })
-        );
-        assert!(
-            report
-                .budget_report
-                .iter()
-                .any(|function| { function.function_name == "__entrypoint_impl__exposed" })
-        );
-
-        let metadata = ProgramMetadata::parse(&artifact).expect("parse DCE artifact");
-        let entrypoint_count = metadata
-            .contract_interface
-            .as_ref()
-            .expect("embedded interface")
-            .entrypoints
-            .len();
-        assert_eq!(entrypoint_count, 1);
-        let function_words = report
-            .budget_report
-            .iter()
-            .map(|function| {
-                usize::try_from(function.bytecode_words).expect("word count fits usize")
-            })
-            .sum::<usize>();
-        let emitted_words = artifact[metadata.code_offset..].len() / 4;
-        assert_eq!(
-            emitted_words,
-            1 + function_words + 2 * entrypoint_count,
-            "code must contain only PC-zero HALT, reachable function bodies, and one call/HALT dispatch wrapper per public entrypoint"
-        );
-    }
-
-    #[test]
-    fn whole_program_dce_preserves_lifecycle_trigger_helpers_and_cntr_targets() {
-        let source = r#"
-        seiyaku LifecycleReachability {
-            state int Counter;
-
-            fn initialize() {
-                Counter = 0;
-            }
-
-            fn improve() {
-                Counter = Counter + 1;
-            }
-
-            fn handle_trigger() {
-                Counter = Counter + 1;
-            }
-
-            fn orphan() {
-                Counter = 777;
-            }
-
-            hajimari() {
-                initialize();
-            }
-
-            kaizen() {
-                improve();
-            }
-
-            kotoage fn run() authorize("Entry") {
-                handle_trigger();
-            }
-
-            trigger wake -> run {
-                on time pre_commit;
-            }
-
-            view fn inspect() -> int {
-                return Counter;
-            }
-        }
-        "#;
-
-        let (artifact, _manifest, report) = Compiler::new()
-            .compile_source_with_manifest_and_report(source)
-            .expect("compile lifecycle reachability fixture");
-        let emitted = report
-            .budget_report
-            .iter()
-            .map(|function| function.function_name.as_str())
-            .collect::<BTreeSet<_>>();
-        assert!(
-            [
-                "initialize",
-                "improve",
-                "handle_trigger",
-                "hajimari",
-                "kaizen",
-                "run",
-                "inspect",
-            ]
-            .into_iter()
-            .all(|name| emitted.contains(name)),
-            "every helper reachable from a public or lifecycle root must remain: {emitted:?}"
-        );
-        assert!(
-            !emitted.contains("orphan"),
-            "a private function outside the executable graph must be removed"
-        );
-
-        let metadata = ProgramMetadata::parse(&artifact).expect("parse lifecycle artifact");
-        let interface = metadata
-            .contract_interface
-            .as_ref()
-            .expect("embedded lifecycle interface");
-        assert_eq!(interface.entrypoints.len(), 4);
-        let run = interface
-            .entrypoints
-            .iter()
-            .find(|entrypoint| entrypoint.name == "run")
-            .expect("trigger callback entrypoint");
-        assert_eq!(run.triggers.len(), 1);
-
-        for entrypoint in &interface.entrypoints {
-            let wrapper_pc = usize::try_from(entrypoint.entry_pc).expect("entry PC fits usize");
-            let wrapper_start = metadata.code_offset + wrapper_pc;
-            let call = u32::from_le_bytes(
-                artifact[wrapper_start..wrapper_start + 4]
-                    .try_into()
-                    .expect("CNTR wrapper call word"),
-            );
-            assert_eq!(
-                instruction::wide::opcode(call),
-                instruction::wide::control::JAL,
-                "small CNTR wrappers must call their retained body directly"
-            );
-            let (_, link_register, offset_words) = encoding::wide::decode_jump(call);
-            assert_eq!(
-                link_register, 1,
-                "CNTR dispatch must preserve a return link"
-            );
-            let target = decoded_control_target(wrapper_pc, i64::from(offset_words))
-                .expect("valid CNTR wrapper target");
-            let body = report
-                .budget_report
-                .iter()
-                .find(|function| function.function_name == entrypoint.name)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "CNTR descriptor `{}` points at a removed function",
-                        entrypoint.name
-                    )
-                });
-            assert_eq!(
-                target,
-                usize::try_from(body.pc_start).expect("function PC fits usize"),
-                "CNTR descriptor `{}` must call its retained function body",
-                entrypoint.name
-            );
-            let halt = u32::from_le_bytes(
-                artifact[wrapper_start + 4..wrapper_start + 8]
-                    .try_into()
-                    .expect("CNTR wrapper halt word"),
-            );
-            assert_eq!(
-                instruction::wide::opcode(halt),
-                instruction::wide::control::HALT
-            );
-        }
-    }
-
-    #[test]
-    fn split_spill_cluster_reloads_once_and_reuses_a_real_register() {
-        let source = r#"
-        seiyaku SplitSpillCodegen {
-            state int Counter;
-
-            hajimari() { Counter = 0; }
-
-            view fn reuse(
-                int a0, int a1, int a2, int a3, int a4,
-                int a5, int a6, int a7, int a8, int a9,
-                int a10, int a11, int a12
-            ) -> int {
-                let observed = Counter;
-                let drained = a1 + a2 + a3 + a4 + a5 + a6 + a7
-                    + a8 + a9 + a10 + a11 + a12 + observed;
-                let pair = a0 + a0;
-                let triple = pair + a0;
-                let quad = triple + a0;
-                return drained + quad;
-            }
-        }
-        "#;
-
-        let parsed = crate::parser::parse(source).expect("parse split-spill fixture");
-        let typed = crate::semantic::analyze(&parsed).expect("analyze split-spill fixture");
-        let implementation_name = typed
-            .items
-            .iter()
-            .find_map(|item| {
-                let semantic::TypedItem::Function(function) = item;
-                (function.name == "reuse").then(|| super::entrypoint_ir_symbol_name(function))
-            })
-            .expect("reuse typed function");
-        let mut lowered = crate::ir::lower(&typed).expect("lower split-spill fixture");
-        crate::regalloc::optimize_program(&mut lowered);
-        let function = lowered
-            .functions
-            .iter()
-            .find(|function| function.name == implementation_name)
-            .expect("reuse implementation IR function");
-        let a0 = function
-            .blocks
-            .iter()
-            .flat_map(|block| &block.instrs)
-            .find_map(|instruction| match instruction {
-                ir::Instr::LoadVar { dest, name } if name == "a0" => Some(*dest),
-                _ => None,
-            })
-            .expect("a0 parameter temporary");
-        let plan = crate::regalloc::allocate_with_splitting(function);
-        let split_stack_offset = *plan.stack.get(&a0).expect("a0 stack home");
-        assert!(
-            !crate::regalloc::has_internal_calls(function),
-            "fixture spill offsets assume no return-address prefix"
-        );
-        let split_register = plan.first_split_register(a0).expect("a0 split register");
-
-        let (artifact, _manifest, report) = Compiler::new()
-            .compile_source_with_manifest_and_report(source)
-            .expect("compile split-spill fixture");
-        let second = Compiler::new()
-            .compile_source(source)
-            .expect("repeat split-spill compile");
-        assert_eq!(
-            artifact, second,
-            "split code generation must be deterministic"
-        );
-
-        let metadata = ProgramMetadata::parse(&artifact).expect("parse split-spill artifact");
-        let budget = report
-            .budget_report
-            .iter()
-            .find(|entry| entry.function_name == implementation_name)
-            .expect("reuse implementation budget report");
-        let words = artifact[metadata.code_offset + budget.pc_start as usize
-            ..metadata.code_offset + budget.pc_end as usize]
-            .chunks_exact(4)
-            .map(|word| u32::from_le_bytes(word.try_into().expect("instruction word")))
-            .collect::<Vec<_>>();
-        let split_register = split_register as u8;
-        let split_reloads = words
-            .iter()
-            .enumerate()
-            .filter_map(|(index, word)| {
-                let (opcode, destination, base, offset) = encoding::wide::decode_mem(*word);
-                (opcode == instruction::wide::memory::LOAD64
-                    && destination == split_register
-                    && base == crate::regalloc::SP_REG as u8
-                    && i64::from(offset) == split_stack_offset as i64)
-                    .then_some(index)
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            split_reloads.len(),
-            1,
-            "the a0 stack home must be reloaded once for its split segment: {words:08x?}"
-        );
-        let reload = split_reloads[0];
-        let arithmetic_uses = words[reload + 1..]
-            .iter()
-            .filter(|word| {
-                if instruction::wide::opcode(**word) != instruction::wide::arithmetic::ADDI {
-                    return false;
-                }
-                let (_, _, source, immediate) = encoding::wide::decode_ri(**word);
-                source == split_register && immediate == 0
-            })
-            .count();
-        assert!(
-            arithmetic_uses >= 3,
-            "the split register must feed every clustered checked numeric syscall: {words:08x?}"
-        );
-    }
-
-    #[test]
-    fn structured_branches_use_two_words_and_fuse_signed_comparisons() {
-        let source = r#"
-        seiyaku BranchOptimization {
-            view fn choose(bool flag) -> int {
-                if flag { return 1; } else { return 2; }
-            }
-
-            view fn ordered(int left, int right) -> int {
-                if left < right { return 1; } else { return 0; }
-            }
-
-            view fn copied_length() -> int {
-                let List<int, 4> values = [1, 2, 3];
-                let List<int, 4> copied = [value for value in values];
-                return copied.len();
-            }
-        }
-        "#;
-
-        let (artifact, _manifest, report) = Compiler::new()
-            .compile_source_with_manifest_and_report(source)
-            .expect("compile branch optimization fixture");
-        let metadata = ProgramMetadata::parse(&artifact).expect("parse branch artifact");
-        let function_words = |name: &str| {
-            let implementation = if name == "copied_length" {
-                name.to_owned()
-            } else {
-                format!("__entrypoint_impl__{name}")
-            };
-            let budget = report
-                .budget_report
-                .iter()
-                .find(|entry| entry.function_name == implementation)
-                .unwrap_or_else(|| panic!("missing budget for {name}"));
-            artifact[metadata.code_offset + budget.pc_start as usize
-                ..metadata.code_offset + budget.pc_end as usize]
-                .chunks_exact(4)
-                .map(|word| u32::from_le_bytes(word.try_into().expect("instruction word")))
-                .collect::<Vec<_>>()
-        };
-
-        let choose = function_words("choose");
-        let branch_index = choose
-            .iter()
-            .position(|word| {
-                matches!(
-                    instruction::wide::opcode(*word),
-                    instruction::wide::control::BEQ | instruction::wide::control::BNE
-                )
-            })
-            .unwrap_or_else(|| panic!("boolean branch; words={choose:08x?}"));
-        assert_eq!(
-            instruction::wide::imm8(choose[branch_index]),
-            2,
-            "the conditional must skip exactly one relaxed transfer"
-        );
-        assert!(matches!(
-            instruction::wide::opcode(choose[branch_index + 1]),
-            instruction::wide::control::JAL | instruction::wide::control::JMP
-        ));
-
-        let ordered = function_words("ordered");
-        assert!(
-            ordered.iter().any(|word| {
-                instruction::wide::opcode(*word) == instruction::wide::system::SYSTEM
-                    && encoding::wide::decode_syscallx(*word) == syscalls::SYSCALL_INT_LT
-            }),
-            "adaptive int comparison must use the exact INT_LT syscall"
-        );
-        assert!(
-            ordered.iter().all(|word| {
-                !matches!(
-                    instruction::wide::opcode(*word),
-                    instruction::wide::control::BLT | instruction::wide::control::BGE
-                ) && instruction::wide::opcode(*word) != instruction::wide::arithmetic::SLT
-            }),
-            "adaptive int pointers must never be compared by scalar signed opcodes"
-        );
-
-        let copied_length = function_words("copied_length");
-        let fused_branches = copied_length
-            .iter()
-            .enumerate()
-            .filter(|(_, word)| {
-                matches!(
-                    instruction::wide::opcode(**word),
-                    instruction::wide::control::BLT | instruction::wide::control::BGE
-                )
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            !fused_branches.is_empty(),
-            "the compiler-owned bounded List loop must branch directly on its scalar transport comparison: {copied_length:08x?}"
-        );
-        for (index, word) in fused_branches {
-            assert_eq!(
-                instruction::wide::imm8(*word),
-                2,
-                "the fused conditional must skip exactly one relaxed transfer"
-            );
-            assert!(matches!(
-                copied_length
-                    .get(index + 1)
-                    .map(|word| instruction::wide::opcode(*word)),
-                Some(instruction::wide::control::JAL | instruction::wide::control::JMP)
-            ));
-        }
-        assert!(
-            copied_length.iter().all(|word| {
-                instruction::wide::opcode(*word) != instruction::wide::arithmetic::SLT
-            }),
-            "the fused scalar comparison must not also materialize an SLT boolean: {copied_length:08x?}"
-        );
-    }
-
-    #[test]
-    fn compact_branch_layout_splits_merge_heavy_and_backward_edges() {
-        let branch = |label, then_bb, else_bb| ir::BasicBlock {
-            label: ir::Label(label),
-            instrs: Vec::new(),
-            terminator: ir::Terminator::Branch {
-                cond: ir::Temp(label),
-                then_bb: ir::Label(then_bb),
-                else_bb: ir::Label(else_bb),
-            },
-        };
-        let terminal = |label| ir::BasicBlock {
-            label: ir::Label(label),
-            instrs: Vec::new(),
-            terminator: ir::Terminator::Return(None),
-        };
-        let mut function = ir::Function {
-            name: "compact".to_owned(),
-            params: Vec::new(),
-            blocks: vec![
-                branch(0, 1, 2),
-                branch(1, 3, 4),
-                terminal(3),
-                terminal(4),
-                branch(2, 3, 4),
-            ],
-            entry: ir::Label(0),
-            location: SourceLocation { line: 1, column: 1 },
-        };
-
-        super::layout_compact_branch_fallthrough(&mut function)
-            .expect("merge-heavy graph has a compact fallthrough layout");
-        assert_eq!(function.blocks[0].label, function.entry);
-        assert!(
-            function.blocks.iter().any(|block| {
-                block.label == ir::Label(5)
-                    && block.terminator == ir::Terminator::Jump(ir::Label(3))
-            }),
-            "the late merge branch must receive one unique edge-split block: {function:?}"
-        );
-        for (index, block) in function.blocks.iter().enumerate() {
-            let ir::Terminator::Branch {
-                then_bb, else_bb, ..
-            } = &block.terminator
-            else {
-                continue;
-            };
-            let next = function
-                .blocks
-                .get(index + 1)
-                .expect("a conditional cannot terminate a compact layout")
-                .label;
-            assert!(next == *then_bb || next == *else_bb, "{function:?}");
-        }
-
-        let mut backward_only = ir::Function {
-            name: "irreducible".to_owned(),
-            params: Vec::new(),
-            blocks: vec![
-                ir::BasicBlock {
-                    label: ir::Label(0),
-                    instrs: Vec::new(),
-                    terminator: ir::Terminator::Jump(ir::Label(1)),
-                },
-                branch(1, 0, 0),
-            ],
-            entry: ir::Label(0),
-            location: SourceLocation { line: 1, column: 1 },
-        };
-        super::layout_compact_branch_fallthrough(&mut backward_only)
-            .expect("a backward-only conditional receives an edge-split block");
-        assert_eq!(backward_only.blocks.len(), 3);
-        let ir::Terminator::Branch { then_bb, .. } = &backward_only.blocks[1].terminator else {
-            panic!("expected backward conditional: {backward_only:?}");
-        };
-        assert_eq!(*then_bb, backward_only.blocks[2].label);
-        assert_eq!(
-            backward_only.blocks[2].terminator,
-            ir::Terminator::Jump(ir::Label(0))
-        );
-    }
-
-    #[test]
-    fn valid_many_diamond_and_bounded_backedge_sources_keep_conditionals_two_words() {
-        let mut source = String::from(
-            r#"
-            seiyaku CompactBranchStress {
-                view fn many_diamonds(bool flag) -> int {
-                    var total = 0;
-            "#,
-        );
-        for value in 1..=64 {
-            source.push_str(&format!(
-                "if flag {{ total = total + {value}; }} else {{ total = total - {value}; }}\n"
-            ));
-        }
-        source.push_str(
-            r#"
-                    return total;
-                }
-
-                view fn bounded_backedges(bool flag) -> int {
-                    var total = 0;
-                    for step in range(64) {
-                        if flag && step == 32 { continue; }
-                        if step == 63 { break; }
-                        total = total + step;
-                    }
-                    return total;
-                }
-            }
-            "#,
-        );
-
-        let (artifact, _manifest, report) = Compiler::new()
-            .compile_source_with_manifest_and_report(&source)
-            .expect("compile merge-heavy diamonds and bounded backedges");
-        let metadata = ProgramMetadata::parse(&artifact).expect("parse branch stress artifact");
-        for name in ["many_diamonds", "bounded_backedges"] {
-            let implementation = format!("__entrypoint_impl__{name}");
-            let budget = report
-                .budget_report
-                .iter()
-                .find(|entry| entry.function_name == implementation)
-                .unwrap_or_else(|| panic!("missing budget report for {name}"));
-            let words = artifact[metadata.code_offset + budget.pc_start as usize
-                ..metadata.code_offset + budget.pc_end as usize]
-                .chunks_exact(4)
-                .map(|word| u32::from_le_bytes(word.try_into().expect("instruction word")))
-                .collect::<Vec<_>>();
-            let mut conditional_count = 0;
-            for (index, word) in words.iter().enumerate() {
-                if !matches!(
-                    instruction::wide::opcode(*word),
-                    instruction::wide::control::BEQ
-                        | instruction::wide::control::BNE
-                        | instruction::wide::control::BLT
-                        | instruction::wide::control::BGE
-                        | instruction::wide::control::BLTU
-                        | instruction::wide::control::BGEU
-                ) {
-                    continue;
-                }
-                conditional_count += 1;
-                assert_eq!(
-                    instruction::wide::imm8(*word),
-                    2,
-                    "{name} conditional must skip exactly one transfer: {words:08x?}"
-                );
-                assert!(matches!(
-                    words
-                        .get(index + 1)
-                        .map(|next| instruction::wide::opcode(*next)),
-                    Some(instruction::wide::control::JAL | instruction::wide::control::JMP)
-                ));
-            }
-            assert!(conditional_count > 0, "{name} must retain conditional CFGs");
-        }
-    }
-
-    #[test]
-    fn compile_report_excludes_dead_and_unreachable_instructions() {
-        let source = r#"
-        seiyaku DeadCodeOptimization {
-            view fn answer() -> int {
-                let int unused = 41;
-                return 42;
-                let int unreachable = 43;
-            }
-        }
-        "#;
-
-        let (artifact, _manifest, report) = Compiler::new()
-            .compile_source_with_manifest_and_report(source)
-            .expect("compile dead-code optimization fixture");
-        let answer = report
-            .budget_report
-            .iter()
-            .find(|entry| entry.function_name == "answer")
-            .expect("answer budget report");
-        assert_eq!(answer.frame_bytes, 0);
-        let metadata = ProgramMetadata::parse(&artifact).expect("parse dead-code artifact");
-        let words = artifact[metadata.code_offset + answer.pc_start as usize
-            ..metadata.code_offset + answer.pc_end as usize]
-            .chunks_exact(4)
-            .map(|word| u32::from_le_bytes(word.try_into().expect("instruction word")))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            answer.bytecode_words, 2,
-            "only the returned literal load and leaf return should remain; report={answer:?}; words={words:08x?}"
-        );
-    }
-
-    #[test]
-    fn compile_report_sidecars_are_hash_bound_and_preserve_locations() {
-        let source = r#"
-        seiyaku SidecarFixture {
-            view fn answer() -> int { return 42; }
-        }
-        "#;
-        let (_artifact, _manifest, mut report) = Compiler::new()
-            .compile_source_with_manifest_and_report(source)
-            .expect("compile sidecar fixture");
-        let source_file = crate::source::SourceFile::new(
-            crate::source::SourceId(0),
-            "contracts/sidecar.ko",
-            source,
-        );
-        let mut exact_segments = 0_usize;
-        for entry in &mut report.source_map {
-            entry.source.source_path = Some("contracts/sidecar.ko".to_owned());
-            if entry.source.byte_start < entry.source.byte_end {
-                exact_segments += 1;
-                let start = usize::try_from(entry.source.byte_start).expect("source offset");
-                let end = usize::try_from(entry.source.byte_end).expect("source offset");
-                assert!(start < end && end <= source.len());
-                assert!(source.is_char_boundary(start) && source.is_char_boundary(end));
-                let expected = source_file.line_column(entry.source.byte_start);
-                assert_eq!(entry.source.line, u32::try_from(expected.line).unwrap());
-                assert_eq!(entry.source.column, u32::try_from(expected.column).unwrap());
-            }
-        }
-        assert_eq!(
-            exact_segments, 1,
-            "source metadata is retained once per emitted function without MIR marker instructions"
-        );
-        for entry in &mut report.budget_report {
-            entry.source.as_mut().expect("budget source").source_path =
-                Some("contracts/sidecar.ko".to_owned());
-        }
-
-        let source_map = json::parse_value(
-            &report
-                .render_source_map_json()
-                .expect("render source-map sidecar"),
-        )
-        .expect("parse source-map sidecar");
-        let budget =
-            json::parse_value(&report.render_budget_json().expect("render budget sidecar"))
-                .expect("parse budget sidecar");
-
-        assert_eq!(source_map["sidecar_version"].as_u64(), Some(1));
-        assert_eq!(source_map["kind"].as_str(), Some("source-map"));
-        assert_eq!(
-            source_map["artifact_hash"].as_str(),
-            Some(report.artifact_hash.to_string().as_str())
-        );
-        assert_eq!(
-            source_map["entries"][0]["source_path"].as_str(),
-            Some("contracts/sidecar.ko")
-        );
-        assert_eq!(budget["kind"].as_str(), Some("budget"));
-        assert_eq!(
-            budget["artifact_hash"].as_str(),
-            Some(report.artifact_hash.to_string().as_str())
-        );
-        assert_eq!(
-            budget["entries"][0]["source_path"].as_str(),
-            Some("contracts/sidecar.ko")
-        );
-        assert!(budget["entries"][0]["line"].as_u64().is_some());
-    }
-
-    #[test]
-    fn legacy_source_facade_cannot_bypass_canonical_resolution_audits() {
-        let source = r#"
-                seiyaku NoBypass {
-                    const int limit = 4;
-                    view fn inspect(int limit) -> int { return limit; }
-                }
-                "#;
-        let compiler = Compiler::new();
-        let diagnostics = crate::session::CompilerSession::new(compiler.opts.clone())
-            .build(crate::session::CompileRequest {
-                source,
-                source_name: None,
-            })
-            .expect_err("a parameter must not shadow a seiyaku constant");
-        assert_eq!(diagnostics.diagnostics.len(), 1);
-        let diagnostic = &diagnostics.diagnostics[0];
-        assert_eq!(diagnostic.code, "E_LOCAL_SHADOWING");
-        assert_eq!(
-            diagnostic.phase,
-            crate::diagnostic::DiagnosticPhase::Resolve
-        );
-        assert_eq!(
-            diagnostic.message,
-            "local binding `limit` shadows a const declaration"
-        );
-
-        let error = compiler
-            .compile_source(source)
-            .expect_err("a parameter must not shadow a seiyaku constant");
-        assert_eq!(
-            error,
-            diagnostics.render_human(),
-            "the convenience facade must preserve the canonical structured diagnostic"
-        );
-    }
-}
+#[path = "compiler_test_mode_tests.rs"]
+mod test_mode_tests;
 
 impl Compiler {
     /// Create a new compiler instance.
@@ -13726,74 +2443,33 @@ impl Compiler {
                         destination,
                     } = instr
                     {
-                        let source_kind = match source {
-                            ir::WideNumericKind::Int => DRK::Int,
-                            ir::WideNumericKind::Decimal => DRK::Decimal,
-                            ir::WideNumericKind::Quantity => DRK::Quantity,
-                        };
-                        let destination_kind = match destination {
-                            ir::WideNumericKind::Int => DRK::Int,
-                            ir::WideNumericKind::Decimal => DRK::Decimal,
-                            ir::WideNumericKind::Quantity => DRK::Quantity,
-                        };
+                        let source_kind = numeric_data_ref_kind(*source);
                         if dataref_kind_map.get(&(func_idx, *value)) == Some(&source_kind)
                             && let Some(raw) = string_map.get(&(func_idx, *value)).cloned()
                         {
                             string_map.insert((func_idx, *dest), raw);
                         }
-                        dataref_kind_map.insert((func_idx, *dest), destination_kind);
-                    }
-                    if let ir::Instr::NumericTryConvert {
-                        dest, destination, ..
-                    } = instr
-                    {
-                        dataref_kind_map.insert(
-                            (func_idx, *dest),
-                            match destination {
-                                ir::WideNumericKind::Int => DRK::Int,
-                                ir::WideNumericKind::Decimal => DRK::Decimal,
-                                ir::WideNumericKind::Quantity => DRK::Quantity,
-                            },
-                        );
-                    }
-                    if let ir::Instr::NumericBinary {
-                        dest, result_kind, ..
-                    } = instr
-                    {
-                        dataref_kind_map.insert(
-                            (func_idx, *dest),
-                            match result_kind {
-                                ir::WideNumericKind::Int => DRK::Int,
-                                ir::WideNumericKind::Decimal => DRK::Decimal,
-                                ir::WideNumericKind::Quantity => DRK::Quantity,
-                            },
-                        );
-                    }
-                    if let ir::Instr::NumericRound {
-                        dest, result_kind, ..
-                    } = instr
-                    {
-                        dataref_kind_map.insert(
-                            (func_idx, *dest),
-                            match result_kind {
-                                ir::WideNumericKind::Int => DRK::Int,
-                                ir::WideNumericKind::Decimal => DRK::Decimal,
-                                ir::WideNumericKind::Quantity => DRK::Quantity,
-                            },
-                        );
+                        dataref_kind_map
+                            .insert((func_idx, *dest), numeric_data_ref_kind(*destination));
                     }
                     if let ir::Instr::DecimalToInt { dest, .. } = instr {
                         dataref_kind_map.insert((func_idx, *dest), DRK::Int);
                     }
-                    if let ir::Instr::NumericNeg { dest, kind, .. } = instr {
-                        dataref_kind_map.insert(
-                            (func_idx, *dest),
-                            match kind {
-                                ir::WideNumericKind::Int => DRK::Int,
-                                ir::WideNumericKind::Decimal => DRK::Decimal,
-                                ir::WideNumericKind::Quantity => DRK::Quantity,
-                            },
-                        );
+                    if let Some((dest, result_kind)) = match instr {
+                        ir::Instr::NumericTryConvert {
+                            dest, destination, ..
+                        } => Some((dest, destination)),
+                        ir::Instr::NumericBinary {
+                            dest, result_kind, ..
+                        }
+                        | ir::Instr::NumericRound {
+                            dest, result_kind, ..
+                        } => Some((dest, result_kind)),
+                        ir::Instr::NumericNeg { dest, kind, .. } => Some((dest, kind)),
+                        _ => None,
+                    } {
+                        dataref_kind_map
+                            .insert((func_idx, *dest), numeric_data_ref_kind(*result_kind));
                     }
                     if let ir::Instr::WrappingBinary { dest, .. }
                     | ir::Instr::WrappingNeg { dest, .. } = instr
@@ -13832,17 +2508,6 @@ impl Compiler {
                     if let ir::Instr::PointerFromNorito { dest, kind, .. } = instr {
                         dataref_kind_map.insert((func_idx, *dest), *kind);
                     }
-                    if let ir::Instr::PointerToNorito { dest, value } = instr {
-                        dataref_kind_map.insert((func_idx, *dest), DRK::NoritoBytes);
-                        let literal_kind = dataref_kind_map.get(&(func_idx, *value)).copied();
-                        let literal_raw = string_map.get(&(func_idx, *value)).cloned();
-                        if let (Some(kind), Some(raw)) = (literal_kind, literal_raw)
-                            && let Some(tlv_bytes) = encode_pointer_tlv_bytes(kind, &raw)
-                        {
-                            let hex = hex::encode(tlv_bytes);
-                            string_map.insert((func_idx, *dest), format!("0x{hex}"));
-                        }
-                    }
                     if let ir::Instr::BuildSubmitBallotInline {
                         dest,
                         election_id,
@@ -13852,7 +2517,7 @@ impl Compiler {
                         proof,
                         vk,
                     } = instr
-                        && let Some(raw) = submit_ballot_inline_instruction_literal(
+                        && let Ok(bytes) = submit_ballot_inline_bytes(
                             &string_map,
                             func_idx,
                             *election_id,
@@ -13863,6 +2528,7 @@ impl Compiler {
                             *vk,
                         )
                     {
+                        let raw = format!("0x{}", hex::encode(bytes));
                         if let Some(access) = access_for_instruction_literal(&raw) {
                             instruction_literal_access_map.insert((func_idx, *dest), access);
                         }
@@ -13880,7 +2546,7 @@ impl Compiler {
                         proof,
                         vk,
                     } = instr
-                        && let Some(raw) = unshield_inline_instruction_literal(
+                        && let Ok(bytes) = unshield_inline_bytes(
                             &string_map,
                             func_idx,
                             *asset,
@@ -13893,6 +2559,7 @@ impl Compiler {
                             *vk,
                         )
                     {
+                        let raw = format!("0x{}", hex::encode(bytes));
                         if let Some(access) = access_for_instruction_literal(&raw) {
                             instruction_literal_access_map.insert((func_idx, *dest), access);
                         }
@@ -13918,49 +2585,14 @@ impl Compiler {
                     {
                         param_temp_map.entry((func_idx, param_idx)).or_insert(*dest);
                     }
-                    if let ir::Instr::StatePathFromName { dest, name } = instr {
-                        dataref_kind_map.insert((func_idx, *dest), DRK::NoritoBytes);
-                        if let Some(StatePathHint::NameBase(base)) =
-                            state_path_hints.get(&(func_idx, *name))
-                        {
-                            state_path_hints
-                                .insert((func_idx, *dest), StatePathHint::Path(base.clone()));
-                        }
-                    }
-                    if let ir::Instr::PathMapKeyNorito {
-                        dest,
-                        base,
-                        key_blob,
-                    } = instr
-                    {
-                        dataref_kind_map.insert((func_idx, *dest), DRK::NoritoBytes);
-                        if let Some(map_base) = state_path_hints
-                            .get(&(func_idx, *base))
-                            .and_then(StatePathHint::name_base)
-                            .map(str::to_owned)
-                        {
-                            let literal_path = string_map
-                                .get(&(func_idx, *key_blob))
-                                .and_then(|raw| {
-                                    dataref_kind_map
-                                        .get(&(func_idx, *key_blob))
-                                        .filter(|kind| matches!(**kind, DRK::NoritoBytes))
-                                        .and_then(|_| state_path_for_norito_key(&map_base, raw))
-                                })
-                                .or_else(|| {
-                                    norito_literal_map
-                                        .get(&(func_idx, *key_blob))
-                                        .and_then(|raw| state_path_for_norito_key(&map_base, raw))
-                                });
-                            if let Some(path) = literal_path {
-                                state_path_hints
-                                    .insert((func_idx, *dest), StatePathHint::Path(path));
-                            } else {
-                                state_path_hints
-                                    .insert((func_idx, *dest), StatePathHint::DynamicMapChild);
-                            }
-                        }
-                    }
+                    record_derived_pointer_facts(
+                        func_idx,
+                        instr,
+                        &mut string_map,
+                        &mut dataref_kind_map,
+                        &mut state_path_hints,
+                        &norito_literal_map,
+                    );
                     regalloc::visit_instr_defs(instr, |dest| {
                         let key = (func_idx, dest);
                         if multiply_defined_dests.contains(&key) {
@@ -14128,60 +2760,14 @@ impl Compiler {
         for (func_idx, func) in ir_prog.functions.iter().enumerate() {
             for bb in &func.blocks {
                 for instr in &bb.instrs {
-                    if let ir::Instr::StatePathFromName { dest, name } = instr {
-                        dataref_kind_map.insert((func_idx, *dest), DRK::NoritoBytes);
-                        if let Some(StatePathHint::NameBase(base)) =
-                            state_path_hints.get(&(func_idx, *name))
-                        {
-                            state_path_hints
-                                .insert((func_idx, *dest), StatePathHint::Path(base.clone()));
-                        }
-                    }
-                    if let ir::Instr::PointerToNorito { dest, value } = instr {
-                        dataref_kind_map.insert((func_idx, *dest), DRK::NoritoBytes);
-                        let literal_kind = dataref_kind_map.get(&(func_idx, *value)).copied();
-                        let literal_raw = string_map.get(&(func_idx, *value)).cloned();
-                        if let (Some(kind), Some(raw)) = (literal_kind, literal_raw)
-                            && let Some(tlv_bytes) = encode_pointer_tlv_bytes(kind, &raw)
-                        {
-                            let hex = hex::encode(tlv_bytes);
-                            string_map.insert((func_idx, *dest), format!("0x{hex}"));
-                        }
-                    }
-                    if let ir::Instr::PathMapKeyNorito {
-                        dest,
-                        base,
-                        key_blob,
-                    } = instr
-                    {
-                        dataref_kind_map.insert((func_idx, *dest), DRK::NoritoBytes);
-                        if let Some(map_base) = state_path_hints
-                            .get(&(func_idx, *base))
-                            .and_then(StatePathHint::name_base)
-                            .map(str::to_owned)
-                        {
-                            let literal_path = string_map
-                                .get(&(func_idx, *key_blob))
-                                .and_then(|raw| {
-                                    dataref_kind_map
-                                        .get(&(func_idx, *key_blob))
-                                        .filter(|kind| matches!(**kind, DRK::NoritoBytes))
-                                        .and_then(|_| state_path_for_norito_key(&map_base, raw))
-                                })
-                                .or_else(|| {
-                                    norito_literal_map
-                                        .get(&(func_idx, *key_blob))
-                                        .and_then(|raw| state_path_for_norito_key(&map_base, raw))
-                                });
-                            if let Some(path) = literal_path {
-                                state_path_hints
-                                    .insert((func_idx, *dest), StatePathHint::Path(path));
-                            } else {
-                                state_path_hints
-                                    .insert((func_idx, *dest), StatePathHint::DynamicMapChild);
-                            }
-                        }
-                    }
+                    record_derived_pointer_facts(
+                        func_idx,
+                        instr,
+                        &mut string_map,
+                        &mut dataref_kind_map,
+                        &mut state_path_hints,
+                        &norito_literal_map,
+                    );
                 }
             }
         }
@@ -14378,21 +2964,6 @@ impl Compiler {
             let scratchd: u8 = 29;
             let sp = regalloc::SP_REG as u8;
             let allocation_position = std::cell::Cell::new(0usize);
-            let publish_tlv_word = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-            );
-            let publish_tlv = publish_tlv_word.to_le_bytes();
-            let pointer_to_word = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                syscalls::SYSCALL_POINTER_TO_NORITO as u8,
-            );
-            let pointer_to_bytes = pointer_to_word.to_le_bytes();
-            let pointer_from_word = encoding::wide::encode_sys(
-                instruction::wide::system::SCALL,
-                syscalls::SYSCALL_POINTER_FROM_NORITO as u8,
-            );
-            let pointer_from_bytes = pointer_from_word.to_le_bytes();
             let emit_split_reloads = |position: usize, code: &mut Vec<u8>| -> Result<(), String> {
                 for reload in alloc.reloads_at(position) {
                     let offset = alloc.stack.get(&reload.temp).ok_or_else(|| {
@@ -14424,6 +2995,120 @@ impl Compiler {
                     Ok(0)
                 }
             };
+            let load_arg = |temp: &ir::Temp,
+                            target: u8,
+                            kind: DataKind,
+                            scratch: u8,
+                            code: &mut Vec<u8>|
+             -> Result<(), String> {
+                if let Some(bytes) = string_map.get(&(func_idx, *temp)) {
+                    emit_literal_load(code, &fixups, target, DataKey(kind, bytes.clone()));
+                } else {
+                    let source = src_reg(temp, scratch, code)?;
+                    push_move(code, target, source);
+                }
+                Ok(())
+            };
+            let load_typed_arg = |temp: &ir::Temp,
+                                  target: u8,
+                                  code: &mut Vec<u8>|
+             -> Result<(), String> {
+                if let (Some(bytes), Some(kind)) = (
+                    string_map.get(&(func_idx, *temp)),
+                    dataref_kind_map.get(&(func_idx, *temp)),
+                ) {
+                    emit_literal_load(code, &fixups, target, data_key_for_pointer(*kind, bytes));
+                } else {
+                    let source = src_reg(temp, scratch1, code)?;
+                    push_move(code, target, source);
+                }
+                Ok(())
+            };
+            let load_quantity_arg =
+                |temp: &ir::Temp, target: u8, scratch: u8, code: &mut Vec<u8>| {
+                    if let Some(key) =
+                        quantity_literal_data_key(func_idx, *temp, &string_map, &dataref_kind_map)?
+                    {
+                        emit_literal_load(code, &fixups, target, key);
+                    } else {
+                        let source = src_reg(temp, scratch, code)?;
+                        push_move(code, target, source);
+                    }
+                    Ok::<(), String>(())
+                };
+            let load_numeric_arg = |temp: &ir::Temp,
+                                    target: u8,
+                                    scratch: u8,
+                                    require_abi_kind: bool,
+                                    code: &mut Vec<u8>|
+             -> Result<(), String> {
+                if let Some(kind) = dataref_kind_map.get(&(func_idx, *temp)).copied()
+                    && let Some(literal) = string_map.get(&(func_idx, *temp))
+                {
+                    emit_literal_load(code, &fixups, target, data_key_for_pointer(kind, literal));
+                } else {
+                    if require_abi_kind
+                        && string_map.contains_key(&(func_idx, *temp))
+                        && !dataref_kind_map.contains_key(&(func_idx, *temp))
+                    {
+                        return Err(i18n::translate(
+                            self.lang,
+                            Message::SemanticError(
+                                "numeric literal missing ABI metadata during numeric lowering",
+                            ),
+                        ));
+                    }
+                    let source = src_reg(temp, scratch, code)?;
+                    push_move(code, target, source);
+                }
+                Ok(())
+            };
+            let load_state_path_x10 = |temp: &ir::Temp, code: &mut Vec<u8>| {
+                if let Some(key) =
+                    state_path_literal_data_key(func_idx, *temp, &string_map, &dataref_kind_map)?
+                {
+                    emit_literal_load(code, &fixups, 10, key);
+                } else {
+                    let source = src_reg(temp, scratch1, code)?;
+                    push_move(code, 10, source);
+                }
+                Ok::<(), String>(())
+            };
+            let load_blob_to_x10 = |temp: &ir::Temp, code: &mut Vec<u8>| -> Result<(), String> {
+                load_arg(temp, 10, DataKind::Blob, scratch1, code)?;
+                publish_tlv(code);
+                Ok(())
+            };
+            let load_sm4_inputs = |input: &ir::Temp,
+                                   aad: &ir::Temp,
+                                   nonce: &ir::Temp,
+                                   key: &ir::Temp,
+                                   code: &mut Vec<u8>|
+             -> Result<(), String> {
+                for (temp, target) in [(input, 13), (aad, 12), (nonce, 11)] {
+                    load_blob_to_x10(temp, code)?;
+                    push_move(code, target, 10);
+                }
+                load_blob_to_x10(key, code)
+            };
+            let load_test_invocation_inputs = |actor: &ir::Temp,
+                                               entrypoint: &ir::Temp,
+                                               payload: &ir::Temp,
+                                               code: &mut Vec<u8>|
+             -> Result<(), String> {
+                load_arg(actor, 10, DataKind::Blob, scratch1, code)?;
+                load_arg(entrypoint, 11, DataKind::Blob, scratch1, code)?;
+                load_typed_arg(payload, 12, code)
+            };
+            let load_json_key_inputs =
+                |json: &ir::Temp, key: &ir::Temp, code: &mut Vec<u8>| -> Result<(), String> {
+                    load_arg(json, 10, DataKind::Json, scratch1, code)?;
+                    publish_x10_to(code, scratch2);
+                    load_arg(key, 10, DataKind::Name, scratch1, code)?;
+                    publish_x10_to(code, 11);
+                    push_move(code, 10, scratch2);
+                    Ok(())
+                };
             let emit_values_to_abi_registers =
                 |values: &[ir::Temp], code: &mut Vec<u8>| -> Result<(), String> {
                     let mut register_moves = Vec::new();
@@ -14462,10 +3147,39 @@ impl Compiler {
                         emit_load64(code, &fixups, target, sp, offset, Some(scratch1))?;
                     }
                     for target in zero_loads {
-                        push_word(code, encode_addi(target, 0, 0)?);
+                        push_move(code, target, 0);
                     }
                     Ok(())
                 };
+            let emit_function_epilogue = |code: &mut Vec<u8>| -> Result<(), String> {
+                if is_entry {
+                    push_word(code, encoding::wide::encode_halt());
+                    return Ok(());
+                }
+
+                let scratch_base = if sp != scratch1 { scratch1 } else { scratch2 };
+                for (index, register) in saved_regs.iter().copied().enumerate() {
+                    emit_load64(
+                        code,
+                        &fixups,
+                        register,
+                        sp,
+                        (save_base + index * 8) as i64,
+                        Some(scratch_base),
+                    )?;
+                }
+                if saves_return_address {
+                    push_word(code, encode_load64_rv(1, sp, 0)?);
+                }
+                if local_frame > 0 {
+                    emit_bounded_add(code, &fixups, sp, sp, local_frame as i64, LITERAL_SHIFT_REG)?;
+                }
+                push_word(
+                    code,
+                    encoding::wide::encode_rr(instruction::wide::control::JALR, 0, 1, 0),
+                );
+                Ok(())
+            };
             let dst_reg = |t: &ir::Temp| -> (u8, bool, i64) {
                 if let Some(r) = alloc.regs.get(t) {
                     (*r as u8, false, 0)
@@ -14486,6 +3200,63 @@ impl Compiler {
                 }
                 Ok(())
             };
+            let store_x10_in_dest = |dest: &ir::Temp, code: &mut Vec<u8>| -> Result<(), String> {
+                let (target, spilled, offset) = dst_reg(dest);
+                push_move(code, target, 10);
+                spill_back(dest, target, spilled, offset, code)
+            };
+            let ptr_call = |argument: &ir::Temp,
+                            kind: DataKind,
+                            syscall: u32,
+                            code: &mut Vec<u8>|
+             -> Result<(), String> {
+                load_arg(argument, 10, kind, scratch1, code)?;
+                publish_tlv(code);
+                push_syscall(code, syscall);
+                Ok(())
+            };
+            let ptr_result = |dest: &ir::Temp,
+                              argument: &ir::Temp,
+                              kind: DataKind,
+                              syscall: u32,
+                              code: &mut Vec<u8>|
+             -> Result<(), String> {
+                ptr_call(argument, kind, syscall, code)?;
+                store_x10_in_dest(dest, code)
+            };
+            let emit_rr = |dest: &ir::Temp,
+                           left: &ir::Temp,
+                           right: &ir::Temp,
+                           opcode: u8,
+                           code: &mut Vec<u8>|
+             -> Result<(), String> {
+                let (target, spilled, offset) = dst_reg(dest);
+                let left = src_reg(left, scratch1, code)?;
+                let right = src_reg(right, scratch2, code)?;
+                push_word(code, encoding::wide::encode_rr(opcode, target, left, right));
+                spill_back(dest, target, spilled, offset, code)
+            };
+            let emit_unary_rr = |dest: &ir::Temp,
+                                 source: &ir::Temp,
+                                 opcode: u8,
+                                 code: &mut Vec<u8>|
+             -> Result<(), String> {
+                let (target, spilled, offset) = dst_reg(dest);
+                let source = src_reg(source, scratch1, code)?;
+                push_word(code, encoding::wide::encode_rr(opcode, target, source, 0));
+                spill_back(dest, target, spilled, offset, code)
+            };
+            let emit_norito_literal =
+                |dest: &ir::Temp, bytes: Vec<u8>, code: &mut Vec<u8>| -> Result<(), String> {
+                    let (target, spilled, offset) = dst_reg(dest);
+                    emit_literal_load(
+                        code,
+                        &fixups,
+                        target,
+                        DataKey(DataKind::NoritoBytes, hex::encode(bytes)),
+                    );
+                    spill_back(dest, target, spilled, offset, code)
+                };
 
             let mut block_offsets: HashMap<usize, usize> = HashMap::new();
             let mut jump_fixups: Vec<JumpFixup> = Vec::new();
@@ -14639,7 +3410,7 @@ impl Compiler {
                                     let (rd, spilled, imm) = dst_reg(dest);
                                     let src = if left_zero { right } else { left };
                                     let rs = src_reg(src, scratch1, &mut code)?;
-                                    push_word(&mut code, encode_addi(rd, rs, 0)?);
+                                    push_move(&mut code, rd, rs);
                                     spill_back(dest, rd, spilled, imm, &mut code)?;
                                     continue;
                                 }
@@ -14653,9 +3424,9 @@ impl Compiler {
                                     // the Int/Decimal/Quantity syscalls. Scalar arithmetic here is
                                     // compiler-owned bounded control-flow and layout bookkeeping.
                                     let opcode = match op {
-                                        BinaryOp::Add => instruction::wide::arithmetic::ADD,
-                                        BinaryOp::Sub => instruction::wide::arithmetic::SUB,
-                                        BinaryOp::Mul => instruction::wide::arithmetic::MUL,
+                                        BinaryOp::Add => arith::ADD,
+                                        BinaryOp::Sub => arith::SUB,
+                                        BinaryOp::Mul => arith::MUL,
                                         _ => unreachable!(),
                                     };
                                     push_word(
@@ -14664,39 +3435,19 @@ impl Compiler {
                                     );
                                 }
                                 BinaryOp::And => {
-                                    let word = encoding::wide::encode_rr(
-                                        instruction::wide::arithmetic::AND,
-                                        rd,
-                                        rs1,
-                                        rs2,
-                                    );
+                                    let word = encoding::wide::encode_rr(arith::AND, rd, rs1, rs2);
                                     push_word(&mut code, word);
                                 }
                                 BinaryOp::Or => {
-                                    let word = encoding::wide::encode_rr(
-                                        instruction::wide::arithmetic::OR,
-                                        rd,
-                                        rs1,
-                                        rs2,
-                                    );
+                                    let word = encoding::wide::encode_rr(arith::OR, rd, rs1, rs2);
                                     push_word(&mut code, word);
                                 }
                                 BinaryOp::Eq => {
-                                    let word = encoding::wide::encode_rr(
-                                        instruction::wide::arithmetic::SEQ,
-                                        rd,
-                                        rs1,
-                                        rs2,
-                                    );
+                                    let word = encoding::wide::encode_rr(arith::SEQ, rd, rs1, rs2);
                                     push_word(&mut code, word);
                                 }
                                 BinaryOp::Ne => {
-                                    let word = encoding::wide::encode_rr(
-                                        instruction::wide::arithmetic::SNE,
-                                        rd,
-                                        rs1,
-                                        rs2,
-                                    );
+                                    let word = encoding::wide::encode_rr(arith::SNE, rd, rs1, rs2);
                                     push_word(&mut code, word);
                                 }
                                 BinaryOp::Lt | BinaryOp::Gt | BinaryOp::Le | BinaryOp::Ge => {
@@ -14704,42 +3455,22 @@ impl Compiler {
                                         .expect("relational operator has a signed comparison plan");
                                     push_word(
                                         &mut code,
-                                        encoding::wide::encode_rr(
-                                            instruction::wide::arithmetic::SLT,
-                                            rd,
-                                            a,
-                                            b,
-                                        ),
+                                        encoding::wide::encode_rr(arith::SLT, rd, a, b),
                                     );
                                     if invert {
                                         push_word(
                                             &mut code,
-                                            encoding::wide::encode_ri(
-                                                instruction::wide::arithmetic::XORI,
-                                                rd,
-                                                rd,
-                                                1,
-                                            ),
+                                            encoding::wide::encode_ri(arith::XORI, rd, rd, 1),
                                         );
                                     }
                                 }
                                 BinaryOp::Div => push_word(
                                     &mut code,
-                                    encoding::wide::encode_rr(
-                                        instruction::wide::arithmetic::DIV,
-                                        rd,
-                                        rs1,
-                                        rs2,
-                                    ),
+                                    encoding::wide::encode_rr(arith::DIV, rd, rs1, rs2),
                                 ),
                                 BinaryOp::Mod => push_word(
                                     &mut code,
-                                    encoding::wide::encode_rr(
-                                        instruction::wide::arithmetic::REM,
-                                        rd,
-                                        rs1,
-                                        rs2,
-                                    ),
+                                    encoding::wide::encode_rr(arith::REM, rd, rs1, rs2),
                                 ),
                             }
                             spill_back(dest, rd, spilled, imm, &mut code)?;
@@ -14764,17 +3495,15 @@ impl Compiler {
                                     );
                                 } else {
                                     let source = src_reg(temp, scratch, code)?;
-                                    push_word(code, encode_addi(target, source, 0)?);
+                                    push_move(code, target, source);
                                 }
                                 Ok(())
                             };
                             load_int(left, 10, scratch1, &mut code)?;
-                            code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
+                            publish_x10_to(&mut code, scratch2);
                             load_int(right, 10, scratch1, &mut code)?;
-                            code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
+                            publish_x10_to(&mut code, 11);
+                            push_move(&mut code, 10, scratch2);
                             let syscall = match op {
                                 BinaryOp::Add => syscalls::SYSCALL_INT_WRAP_ADD,
                                 BinaryOp::Sub => syscalls::SYSCALL_INT_WRAP_SUB,
@@ -14782,9 +3511,7 @@ impl Compiler {
                                 _ => unreachable!("wrapping binary IR accepts only +, -, and *"),
                             };
                             push_syscall(&mut code, syscall);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::Unary { dest, op, operand } => {
                             let (rd, spilled, imm) = dst_reg(dest);
@@ -14793,135 +3520,101 @@ impl Compiler {
                                 UnaryOp::Neg => {
                                     push_word(
                                         &mut code,
-                                        encoding::wide::encode_rr(
-                                            instruction::wide::arithmetic::NEG,
-                                            rd,
-                                            rs,
-                                            0,
-                                        ),
+                                        encoding::wide::encode_rr(arith::NEG, rd, rs, 0),
                                     );
                                 }
                                 UnaryOp::Not => {
                                     // boolean not (0/1) via XORI with 1
                                     push_word(
                                         &mut code,
-                                        encoding::wide::encode_ri(
-                                            instruction::wide::arithmetic::XORI,
-                                            rd,
-                                            rs,
-                                            1,
-                                        ),
+                                        encoding::wide::encode_ri(arith::XORI, rd, rs, 1),
                                     );
                                 }
                             }
                             spill_back(dest, rd, spilled, imm, &mut code)?;
                         }
-                        Instr::WrappingNeg { dest, operand } => {
-                            if let Some(literal) = string_map.get(&(func_idx, *operand)).cloned() {
-                                emit_literal_load(
-                                    &mut code,
-                                    &fixups,
-                                    10,
-                                    DataKey(DataKind::Int, literal),
-                                );
-                            } else {
-                                let source = src_reg(operand, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, source, 0)?);
-                            }
-                            code.extend_from_slice(&publish_tlv);
-                            push_syscall(&mut code, syscalls::SYSCALL_INT_WRAP_NEG);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                        Instr::WrappingNeg {
+                            dest,
+                            operand: input,
+                        }
+                        | Instr::VerifyProof {
+                            dest,
+                            payload: input,
+                        }
+                        | Instr::VendorExecuteQuery {
+                            dest,
+                            payload: input,
+                        }
+                        | Instr::QueryExecuteNorito {
+                            dest,
+                            payload: input,
+                        }
+                        | Instr::ZkRootsGet {
+                            dest,
+                            payload: input,
+                        }
+                        | Instr::ZkVoteGetTally {
+                            dest,
+                            payload: input,
+                        }
+                        | Instr::VrfEpochSeed {
+                            dest,
+                            payload: input,
+                        }
+                        | Instr::DecodeInt { dest, blob: input }
+                        | Instr::JsonDecode { dest, blob: input }
+                        | Instr::NameDecode { dest, blob: input }
+                        | Instr::JsonEncode { dest, json: input }
+                        | Instr::SchemaInfo {
+                            dest,
+                            schema: input,
+                        } => {
+                            let kind = match instr {
+                                Instr::WrappingNeg { .. } => DataKind::Int,
+                                Instr::JsonEncode { .. } => DataKind::Json,
+                                Instr::SchemaInfo { .. } => DataKind::Name,
+                                _ => DataKind::NoritoBytes,
+                            };
+                            let syscall = match instr {
+                                Instr::WrappingNeg { .. } => syscalls::SYSCALL_INT_WRAP_NEG,
+                                Instr::VerifyProof { .. } => syscalls::SYSCALL_VERIFY_PROOF,
+                                Instr::VendorExecuteQuery { .. } => {
+                                    syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY
+                                }
+                                Instr::QueryExecuteNorito { .. } => {
+                                    syscalls::SYSCALL_QUERY_EXECUTE_NORITO
+                                }
+                                Instr::ZkRootsGet { .. } => syscalls::SYSCALL_ZK_ROOTS_GET,
+                                Instr::ZkVoteGetTally { .. } => syscalls::SYSCALL_ZK_VOTE_GET_TALLY,
+                                Instr::VrfEpochSeed { .. } => syscalls::SYSCALL_VRF_EPOCH_SEED,
+                                Instr::DecodeInt { .. } => syscalls::SYSCALL_DECODE_INT,
+                                Instr::JsonDecode { .. } => syscalls::SYSCALL_JSON_DECODE,
+                                Instr::NameDecode { .. } => syscalls::SYSCALL_NAME_DECODE,
+                                Instr::JsonEncode { .. } => syscalls::SYSCALL_JSON_ENCODE,
+                                _ => syscalls::SYSCALL_SCHEMA_INFO,
+                            };
+                            ptr_result(dest, input, kind, syscall, &mut code)?;
                         }
                         Instr::Abs { dest, src } => {
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            let rs = src_reg(src, scratch1, &mut code)?;
-                            let word = encoding::wide::encode_rr(
-                                instruction::wide::arithmetic::ABS,
-                                rd,
-                                rs,
-                                0,
-                            );
-                            push_word(&mut code, word);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            emit_unary_rr(dest, src, arith::ABS, &mut code)?;
                         }
-                        Instr::Min { dest, a, b } => {
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            let rs1 = src_reg(a, scratch1, &mut code)?;
-                            let rs2 = src_reg(b, scratch2, &mut code)?;
-                            let word = encoding::wide::encode_rr(
-                                instruction::wide::arithmetic::MIN,
-                                rd,
-                                rs1,
-                                rs2,
-                            );
-                            push_word(&mut code, word);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::Max { dest, a, b } => {
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            let rs1 = src_reg(a, scratch1, &mut code)?;
-                            let rs2 = src_reg(b, scratch2, &mut code)?;
-                            let word = encoding::wide::encode_rr(
-                                instruction::wide::arithmetic::MAX,
-                                rd,
-                                rs1,
-                                rs2,
-                            );
-                            push_word(&mut code, word);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                        Instr::Min { dest, a, b }
+                        | Instr::Max { dest, a, b }
+                        | Instr::Gcd { dest, a, b }
+                        | Instr::Mean { dest, a, b } => {
+                            let opcode = match instr {
+                                Instr::Min { .. } => arith::MIN,
+                                Instr::Max { .. } => arith::MAX,
+                                Instr::Gcd { .. } => arith::GCD,
+                                _ => arith::MEAN,
+                            };
+                            emit_rr(dest, a, b, opcode, &mut code)?;
                         }
                         Instr::DivCeil { dest, num, denom } => {
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            let rs1 = src_reg(num, scratch1, &mut code)?;
-                            let rs2 = src_reg(denom, scratch2, &mut code)?;
-                            let word = encoding::wide::encode_rr(
-                                instruction::wide::arithmetic::DIV_CEIL,
-                                rd,
-                                rs1,
-                                rs2,
-                            );
-                            push_word(&mut code, word);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::Gcd { dest, a, b } => {
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            let rs1 = src_reg(a, scratch1, &mut code)?;
-                            let rs2 = src_reg(b, scratch2, &mut code)?;
-                            let word = encoding::wide::encode_rr(
-                                instruction::wide::arithmetic::GCD,
-                                rd,
-                                rs1,
-                                rs2,
-                            );
-                            push_word(&mut code, word);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::Mean { dest, a, b } => {
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            let rs1 = src_reg(a, scratch1, &mut code)?;
-                            let rs2 = src_reg(b, scratch2, &mut code)?;
-                            let word = encoding::wide::encode_rr(
-                                instruction::wide::arithmetic::MEAN,
-                                rd,
-                                rs1,
-                                rs2,
-                            );
-                            push_word(&mut code, word);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            emit_rr(dest, num, denom, arith::DIV_CEIL, &mut code)?;
                         }
                         Instr::Isqrt { dest, src } => {
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            let rs = src_reg(src, scratch1, &mut code)?;
-                            let word = encoding::wide::encode_rr(
-                                instruction::wide::arithmetic::ISQRT,
-                                rd,
-                                rs,
-                                0,
-                            );
-                            push_word(&mut code, word);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            emit_unary_rr(dest, src, arith::ISQRT, &mut code)?;
                         }
                         Instr::Copy { dest, src } => {
                             if let Some(items) = tuple_map.get(src).cloned() {
@@ -14938,7 +3631,7 @@ impl Compiler {
                             } else {
                                 let rs = src_reg(src, scratch1, &mut code)?;
                                 if rd != rs {
-                                    push_word(&mut code, encode_addi(rd, rs, 0)?);
+                                    push_move(&mut code, rd, rs);
                                 }
                             }
                             spill_back(dest, rd, spilled, imm, &mut code)?;
@@ -14963,7 +3656,7 @@ impl Compiler {
                             // this copy disappears entirely.
                             let incoming = regalloc::ARG_REGS[idx] as u8;
                             if rd != incoming {
-                                push_word(&mut code, encode_addi(rd, incoming, 0)?);
+                                push_move(&mut code, rd, incoming);
                             }
                             spill_back(dest, rd, spilled, imm, &mut code)?;
                         }
@@ -14978,30 +3671,22 @@ impl Compiler {
                         }
                         Instr::Pubkgen { dest, src } => {
                             uses_zk = true;
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            let rs = src_reg(src, scratch1, &mut code)?;
-                            let word = encoding::wide::encode_rr(
+                            emit_unary_rr(
+                                dest,
+                                src,
                                 instruction::wide::crypto::PUBKGEN,
-                                rd,
-                                rs,
-                                0,
-                            );
-                            push_word(&mut code, word);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                                &mut code,
+                            )?;
                         }
                         Instr::Valcom { dest, value, blind } => {
                             uses_zk = true;
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            let rs1 = src_reg(value, scratch1, &mut code)?;
-                            let rs2 = src_reg(blind, scratch2, &mut code)?;
-                            let word = encoding::wide::encode_rr(
+                            emit_rr(
+                                dest,
+                                value,
+                                blind,
                                 instruction::wide::crypto::VALCOM,
-                                rd,
-                                rs1,
-                                rs2,
-                            );
-                            push_word(&mut code, word);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                                &mut code,
+                            )?;
                         }
                         Instr::PrivateNumericValcom { dest, value, blind } => {
                             uses_zk = true;
@@ -15014,9 +3699,7 @@ impl Compiler {
                                 scratchd,
                             )?;
                             push_syscall(&mut code, syscalls::SYSCALL_PRIVATE_NUMERIC_VALCOM);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::MintAsset {
                             account,
@@ -15035,61 +3718,23 @@ impl Compiler {
                                 ));
                             }
                             // r10 = &AccountId
-                            if let Some(k_acc) = string_map
-                                .get(&(func_idx, *account))
-                                .map(|s| DataKey(DataKind::Account, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 10, k_acc);
-                            } else {
-                                let r_acc = src_reg(account, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_acc, 0)?);
-                            }
+                            load_arg(account, 10, DataKind::Account, scratch1, &mut code)?;
                             // r11 = &AssetDefinitionId
-                            if let Some(k_asset) = string_map
-                                .get(&(func_idx, *asset))
-                                .map(|s| DataKey(DataKind::AssetDef, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 11, k_asset);
-                            } else {
-                                let r_asset = src_reg(asset, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r_asset, 0)?);
-                            }
+                            load_arg(asset, 11, DataKind::AssetDef, scratch2, &mut code)?;
                             // r12 = canonical &Quantity
-                            if let Some(key) = quantity_literal_data_key(
-                                func_idx,
-                                *amount,
-                                &string_map,
-                                &dataref_kind_map,
-                            )? {
-                                emit_literal_load(&mut code, &fixups, 12, key);
-                            } else {
-                                let r_amt = src_reg(amount, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(12, r_amt, 0)?);
-                            }
+                            load_quantity_arg(amount, 12, scratch1, &mut code)?;
 
                             // Mirror TLVs for r10 and r11 into INPUT to satisfy pointer-ABI validation.
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
+
                             // Publish r10 and preserve it in x13.
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(13, 10, 0)?);
+                            publish_x10_to(&mut code, 13);
                             // Publish r11: x10 <- x11; publish; x11 <- x10.
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
+                            publish_register(&mut code, 11);
                             // Publish r12 (amount): x10 <- x12; publish; x12 <- x10.
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
+                            publish_register(&mut code, 12);
                             // Restore account pointer: x10 <- x13.
-                            push_word(&mut code, encode_addi(10, 13, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_MINT_ASSET as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            push_move(&mut code, 10, 13);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_MINT_ASSET);
                         }
                         Instr::BurnAsset {
                             account,
@@ -15097,164 +3742,44 @@ impl Compiler {
                             amount,
                         } => {
                             // r10 = &AccountId
-                            if let Some(k_acc) = string_map
-                                .get(&(func_idx, *account))
-                                .map(|s| DataKey(DataKind::Account, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 10, k_acc);
-                            } else {
-                                let r_acc = src_reg(account, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_acc, 0)?);
-                            }
+                            load_arg(account, 10, DataKind::Account, scratch2, &mut code)?;
                             // r11 = &AssetDefinitionId
-                            if let Some(k_asset) = string_map
-                                .get(&(func_idx, *asset))
-                                .map(|s| DataKey(DataKind::AssetDef, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 11, k_asset);
-                            } else {
-                                let r_asset = src_reg(asset, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r_asset, 0)?);
-                            }
-                            if let Some(key) = quantity_literal_data_key(
-                                func_idx,
-                                *amount,
-                                &string_map,
-                                &dataref_kind_map,
-                            )? {
-                                emit_literal_load(&mut code, &fixups, 12, key);
-                            } else {
-                                let r_amt = src_reg(amount, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(12, r_amt, 0)?);
-                            }
+                            load_arg(asset, 11, DataKind::AssetDef, scratch2, &mut code)?;
+                            load_quantity_arg(amount, 12, scratch1, &mut code)?;
                             // Mirror TLVs for r10 and r11 into INPUT to satisfy pointer‑ABI validation.
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
+
                             // Publish r10 and preserve it in x13.
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(13, 10, 0)?);
+                            publish_x10_to(&mut code, 13);
                             // Publish r11: x10 <- x11; publish; x11 <- x10.
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
+                            publish_register(&mut code, 11);
                             // Publish r12 (amount): x10 <- x12; publish; x12 <- x10.
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
+                            publish_register(&mut code, 12);
                             // Restore account pointer: x10 <- x13.
-                            push_word(&mut code, encode_addi(10, 13, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_BURN_ASSET as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            push_move(&mut code, 10, 13);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_BURN_ASSET);
                         }
-                        Instr::RegisterDomain { domain } => {
-                            // Pointer-ABI: load DomainId TLV pointer into x10; or move from runtime pointer.
-                            if let Some(dom_str) = string_map.get(&(func_idx, *domain)) {
-                                let key_dom = DataKey(DataKind::Domain, dom_str.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key_dom);
-                            } else {
-                                let r_dom = src_reg(domain, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_dom, 0)?);
-                            }
-                            // Mirror TLV into INPUT to satisfy pointer‑ABI validation in hosts.
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_REGISTER_DOMAIN as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                        Instr::RegisterDomain { domain } | Instr::UnregisterDomain { domain } => {
+                            let syscall = match instr {
+                                Instr::RegisterDomain { .. } => syscalls::SYSCALL_REGISTER_DOMAIN,
+                                _ => syscalls::SYSCALL_UNREGISTER_DOMAIN,
+                            };
+                            ptr_call(domain, DataKind::Domain, syscall, &mut code)?;
                         }
-                        Instr::UnregisterDomain { domain } => {
-                            if let Some(dom_str) = string_map.get(&(func_idx, *domain)) {
-                                let key_dom = DataKey(DataKind::Domain, dom_str.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key_dom);
-                            } else {
-                                let r_dom = src_reg(domain, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_dom, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_UNREGISTER_DOMAIN as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                        }
-                        Instr::UnregisterAccount { account } => {
-                            if let Some(acc_str) = string_map.get(&(func_idx, *account)) {
-                                let key_acc = DataKey(DataKind::Account, acc_str.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key_acc);
-                            } else {
-                                let r = src_reg(account, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_UNREGISTER_ACCOUNT as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                        }
-                        Instr::RegisterAccount { account } => {
-                            if let Some(acc_str) = string_map.get(&(func_idx, *account)) {
-                                let key_acc = DataKey(DataKind::Account, acc_str.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key_acc);
-                            } else {
-                                let r = src_reg(account, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_REGISTER_ACCOUNT as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                        Instr::RegisterAccount { account }
+                        | Instr::UnregisterAccount { account } => {
+                            let syscall = match instr {
+                                Instr::RegisterAccount { .. } => syscalls::SYSCALL_REGISTER_ACCOUNT,
+                                _ => syscalls::SYSCALL_UNREGISTER_ACCOUNT,
+                            };
+                            ptr_call(account, DataKind::Account, syscall, &mut code)?;
                         }
                         Instr::AddSignatory { account, signatory }
                         | Instr::RemoveSignatory { account, signatory } => {
-                            if let Some(acc_str) = string_map.get(&(func_idx, *account)) {
-                                let key_acc = DataKey(DataKind::Account, acc_str.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key_acc);
-                            } else {
-                                let r = src_reg(account, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            if let Some(json) = string_map.get(&(func_idx, *signatory)) {
-                                let key_json = DataKey(DataKind::Json, json.clone());
-                                emit_literal_load(&mut code, &fixups, 11, key_json);
-                            } else {
-                                let r = src_reg(signatory, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
+                            load_arg(account, 10, DataKind::Account, scratch1, &mut code)?;
+                            load_arg(signatory, 11, DataKind::Json, scratch2, &mut code)?;
+                            publish_x10_to(&mut code, 12);
+                            publish_register(&mut code, 11);
+                            push_move(&mut code, 10, 12);
                             let syscall = match instr {
                                 Instr::AddSignatory { .. } => syscalls::SYSCALL_ADD_SIGNATORY,
                                 _ => syscalls::SYSCALL_REMOVE_SIGNATORY,
@@ -15262,281 +3787,90 @@ impl Compiler {
                             push_syscall(&mut code, syscall);
                         }
                         Instr::SetAccountQuorum { account, quorum } => {
-                            if let Some(acc_str) = string_map.get(&(func_idx, *account)) {
-                                let key_acc = DataKey(DataKind::Account, acc_str.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key_acc);
-                            } else {
-                                let r = src_reg(account, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
+                            load_arg(account, 10, DataKind::Account, scratch1, &mut code)?;
                             let r_quorum = src_reg(quorum, scratch2, &mut code)?;
-                            push_word(&mut code, encode_addi(11, r_quorum, 0)?);
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SET_ACCOUNT_QUORUM as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            push_move(&mut code, 11, r_quorum);
+                            publish_tlv(&mut code);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_SET_ACCOUNT_QUORUM);
                         }
                         Instr::UnregisterAsset { asset } => {
-                            if let Some(ad_str) = string_map.get(&(func_idx, *asset)) {
-                                let key = DataKey(DataKind::AssetDef, ad_str.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(asset, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_UNREGISTER_ASSET as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            ptr_call(
+                                asset,
+                                DataKind::AssetDef,
+                                syscalls::SYSCALL_UNREGISTER_ASSET,
+                                &mut code,
+                            )?;
                         }
                         Instr::TransferDomain { domain, to } => {
                             // Load domain into x10 and publish; keep a copy in x12
-                            if let Some(dom_str) = string_map.get(&(func_idx, *domain)) {
-                                let key_dom = DataKey(DataKind::Domain, dom_str.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key_dom);
-                            } else {
-                                let r_dom = src_reg(domain, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_dom, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(12, 10, 0)?); // x12 = x10
+                            load_arg(domain, 10, DataKind::Domain, scratch1, &mut code)?;
+                            publish_x10_to(&mut code, 12); // x12 = x10
 
                             // Load 'to' AccountId into x11
-                            if let Some(to_str) = string_map.get(&(func_idx, *to)) {
-                                let key_to = DataKey(DataKind::Account, to_str.clone());
-                                emit_literal_load(&mut code, &fixups, 11, key_to);
-                            } else {
-                                let r_to = src_reg(to, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r_to, 0)?);
-                            }
+                            load_arg(to, 11, DataKind::Account, scratch2, &mut code)?;
                             // Publish 'to' TLV: x10 <- x11; publish; x11 <- x10
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
+                            publish_register(&mut code, 11);
                             // Restore domain pointer: x10 <- x12
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
+                            push_move(&mut code, 10, 12);
 
                             // SCALL transfer
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_TRANSFER_DOMAIN as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_TRANSFER_DOMAIN);
                         }
-                        Instr::RegisterPeer { json } => {
-                            // r10 = &Json
-                            if let Some(j) = string_map.get(&(func_idx, *json)) {
-                                let key = DataKey(DataKind::Json, j.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(json, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_REGISTER_PEER as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                        Instr::RegisterPeer { json }
+                        | Instr::UnregisterPeer { json }
+                        | Instr::CreateTrigger { json } => {
+                            let syscall = match instr {
+                                Instr::RegisterPeer { .. } => syscalls::SYSCALL_REGISTER_PEER,
+                                Instr::UnregisterPeer { .. } => syscalls::SYSCALL_UNREGISTER_PEER,
+                                _ => syscalls::SYSCALL_CREATE_TRIGGER,
+                            };
+                            ptr_call(json, DataKind::Json, syscall, &mut code)?;
                         }
-                        Instr::UnregisterPeer { json } => {
-                            if let Some(j) = string_map.get(&(func_idx, *json)) {
-                                let key = DataKey(DataKind::Json, j.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(json, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_UNREGISTER_PEER as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                        }
-                        Instr::CreateTrigger { json } => {
-                            if let Some(j) = string_map.get(&(func_idx, *json)) {
-                                let key = DataKey(DataKind::Json, j.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(json, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_CREATE_TRIGGER as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                        }
-                        Instr::RemoveTrigger { name } => {
-                            if let Some(nm) = string_map.get(&(func_idx, *name)) {
-                                let key = DataKey(DataKind::Name, nm.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(name, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_REMOVE_TRIGGER as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                        Instr::RemoveTrigger { name } | Instr::DeleteRole { name } => {
+                            let syscall = match instr {
+                                Instr::RemoveTrigger { .. } => syscalls::SYSCALL_REMOVE_TRIGGER,
+                                _ => syscalls::SYSCALL_DELETE_ROLE,
+                            };
+                            ptr_call(name, DataKind::Name, syscall, &mut code)?;
                         }
                         Instr::SetTriggerEnabled { name, enabled } => {
-                            if let Some(nm) = string_map.get(&(func_idx, *name)) {
-                                let key = DataKey(DataKind::Name, nm.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(name, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
+                            load_arg(name, 10, DataKind::Name, scratch1, &mut code)?;
                             // enabled value to r11
                             let r_en = src_reg(enabled, scratch2, &mut code)?;
-                            push_word(&mut code, encode_addi(11, r_en, 0)?);
+                            push_move(&mut code, 11, r_en);
                             // Mirror name TLV
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SET_TRIGGER_ENABLED as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            publish_tlv(&mut code);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_SET_TRIGGER_ENABLED);
                         }
                         Instr::CreateRole { name, json } => {
                             // r10 = &Name, r11 = &Json
-                            if let Some(nm) = string_map.get(&(func_idx, *name)) {
-                                let key = DataKey(DataKind::Name, nm.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(name, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            if let Some(js) = string_map.get(&(func_idx, *json)) {
-                                let key = DataKey(DataKind::Json, js.clone());
-                                emit_literal_load(&mut code, &fixups, 11, key);
-                            } else {
-                                let r = src_reg(json, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes()); // r10
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_CREATE_ROLE as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                        }
-                        Instr::DeleteRole { name } => {
-                            if let Some(nm) = string_map.get(&(func_idx, *name)) {
-                                let key = DataKey(DataKind::Name, nm.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(name, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_DELETE_ROLE as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            load_arg(name, 10, DataKind::Name, scratch1, &mut code)?;
+                            load_arg(json, 11, DataKind::Json, scratch2, &mut code)?;
+                            publish_tlv(&mut code); // r10
+                            push_move(&mut code, 12, 10);
+                            publish_register(&mut code, 11);
+                            push_move(&mut code, 10, 12);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_CREATE_ROLE);
                         }
                         Instr::GrantRole { account, name }
                         | Instr::RevokeRole { account, name } => {
                             // r10=&AccountId, r11=&Name
-                            if let Some(a) = string_map.get(&(func_idx, *account)) {
-                                let key = DataKey(DataKind::Account, a.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(account, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            if let Some(nm) = string_map.get(&(func_idx, *name)) {
-                                let key = DataKey(DataKind::Name, nm.clone());
-                                emit_literal_load(&mut code, &fixups, 11, key);
-                            } else {
-                                let r = src_reg(name, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes()); // r10
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
+                            load_arg(account, 10, DataKind::Account, scratch1, &mut code)?;
+                            load_arg(name, 11, DataKind::Name, scratch2, &mut code)?;
+                            publish_tlv(&mut code); // r10
+                            push_move(&mut code, 12, 10);
+                            publish_register(&mut code, 11);
+                            push_move(&mut code, 10, 12);
                             let num = match instr {
                                 Instr::GrantRole { .. } => syscalls::SYSCALL_GRANT_ROLE,
                                 _ => syscalls::SYSCALL_REVOKE_ROLE,
                             };
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                num as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            push_narrow_syscall(&mut code, num);
                         }
                         Instr::GrantPermission { account, token }
                         | Instr::RevokePermission { account, token } => {
                             // r10 = &AccountId; r11 = &Name or &Json
-                            if let Some(a) = string_map.get(&(func_idx, *account)) {
-                                let key = DataKey(DataKind::Account, a.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(account, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
+                            load_arg(account, 10, DataKind::Account, scratch1, &mut code)?;
                             // token pointer
                             if let Some(nm) = string_map.get(&(func_idx, *token)) {
                                 // Assume Name unless starts with '{' then Json
@@ -15548,28 +3882,18 @@ impl Compiler {
                                 emit_literal_load(&mut code, &fixups, 11, dk);
                             } else {
                                 let r = src_reg(token, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r, 0)?);
+                                push_move(&mut code, 11, r);
                             }
                             // Mirror both
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes()); // r10
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
+                            publish_tlv(&mut code); // r10
+                            push_move(&mut code, 12, 10);
+                            publish_register(&mut code, 11);
+                            push_move(&mut code, 10, 12);
                             let num = match instr {
                                 Instr::GrantPermission { .. } => syscalls::SYSCALL_GRANT_PERMISSION,
                                 _ => syscalls::SYSCALL_REVOKE_PERMISSION,
                             };
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                num as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            push_narrow_syscall(&mut code, num);
                         }
                         Instr::GrantContractEntrypoint {
                             account,
@@ -15580,85 +3904,63 @@ impl Compiler {
                             entrypoint,
                         } => {
                             // r10 = &AccountId; r11 = &Blob containing the UTF-8 selector.
-                            if let Some(a) = string_map.get(&(func_idx, *account)) {
-                                let key = DataKey(DataKind::Account, a.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(account, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            if let Some(selector) = string_map.get(&(func_idx, *entrypoint)) {
-                                let key = DataKey(DataKind::Blob, selector.clone());
-                                emit_literal_load(&mut code, &fixups, 11, key);
-                            } else {
-                                let r = src_reg(entrypoint, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r, 0)?);
-                            }
-                            let publish = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&publish.to_le_bytes());
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
-                            code.extend_from_slice(&publish.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
+                            load_arg(account, 10, DataKind::Account, scratch1, &mut code)?;
+                            load_arg(entrypoint, 11, DataKind::Blob, scratch2, &mut code)?;
+                            publish_x10_to(&mut code, 12);
+                            publish_register(&mut code, 11);
+                            push_move(&mut code, 10, 12);
                             let number = match instr {
                                 Instr::GrantContractEntrypoint { .. } => {
                                     syscalls::SYSCALL_GRANT_CONTRACT_ENTRYPOINT
                                 }
                                 _ => syscalls::SYSCALL_REVOKE_CONTRACT_ENTRYPOINT,
                             };
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                number as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            push_narrow_syscall(&mut code, number);
                         }
                         Instr::ZkVerify { number, payload } => {
                             // Load/move payload pointer into x10
-                            if let Some(pstr) = string_map.get(&(func_idx, *payload)) {
-                                let key = DataKey(DataKind::NoritoBytes, pstr.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(payload, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
+                            load_arg(payload, 10, DataKind::NoritoBytes, scratch1, &mut code)?;
                             // Mirror into INPUT to satisfy pointer‑ABI validation
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                *number as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            publish_tlv(&mut code);
+                            push_narrow_syscall(&mut code, *number);
                             uses_zk = true;
                         }
-                        Instr::ProveExecution { dest } => {
-                            push_syscall(&mut code, syscalls::SYSCALL_PROVE_EXECUTION);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                        Instr::ProveExecution { dest }
+                        | Instr::GetAuthority { dest }
+                        | Instr::SysvarAuthority { dest }
+                        | Instr::CurrentTimeMs { dest }
+                        | Instr::BlockHeight { dest }
+                        | Instr::BlockTimeMs { dest }
+                        | Instr::ChainId { dest }
+                        | Instr::ContractAddress { dest }
+                        | Instr::Entrypoint { dest }
+                        | Instr::JsonObject { dest } => {
+                            let syscall = match instr {
+                                Instr::ProveExecution { .. } => syscalls::SYSCALL_PROVE_EXECUTION,
+                                Instr::GetAuthority { .. } => syscalls::SYSCALL_GET_AUTHORITY,
+                                Instr::SysvarAuthority { .. } => syscalls::SYSCALL_SYSVAR_AUTHORITY,
+                                Instr::CurrentTimeMs { .. } => syscalls::SYSCALL_CURRENT_TIME_MS,
+                                Instr::BlockHeight { .. } => syscalls::SYSCALL_SYSVAR_BLOCK_HEIGHT,
+                                Instr::BlockTimeMs { .. } => syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS,
+                                Instr::ChainId { .. } => syscalls::SYSCALL_SYSVAR_CHAIN_ID,
+                                Instr::ContractAddress { .. } => {
+                                    syscalls::SYSCALL_SYSVAR_CONTRACT_ADDRESS
+                                }
+                                Instr::Entrypoint { .. } => syscalls::SYSCALL_SYSVAR_ENTRYPOINT,
+                                _ => syscalls::SYSCALL_JSON_OBJECT,
+                            };
+                            push_syscall(&mut code, syscall);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
-                        Instr::Alloc { dest, bytes } => {
+                        Instr::Alloc { dest, bytes } | Instr::GrowHeap { dest, bytes } => {
                             let r = src_reg(bytes, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, r, 0)?);
-                            push_syscall(&mut code, syscalls::SYSCALL_ALLOC);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::GrowHeap { dest, bytes } => {
-                            let r = src_reg(bytes, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, r, 0)?);
-                            push_syscall(&mut code, syscalls::SYSCALL_GROW_HEAP);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            push_move(&mut code, 10, r);
+                            let syscall = match instr {
+                                Instr::Alloc { .. } => syscalls::SYSCALL_ALLOC,
+                                _ => syscalls::SYSCALL_GROW_HEAP,
+                            };
+                            push_syscall(&mut code, syscall);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::GetMerklePath {
                             dest,
@@ -15667,108 +3969,61 @@ impl Compiler {
                             root_output,
                         } => {
                             let address_reg = src_reg(address, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, address_reg, 0)?);
+                            push_move(&mut code, 10, address_reg);
                             let output_reg = src_reg(output, scratch2, &mut code)?;
-                            push_word(&mut code, encode_addi(11, output_reg, 0)?);
+                            push_move(&mut code, 11, output_reg);
                             if let Some(root_output) = root_output {
                                 let root_reg = src_reg(root_output, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(12, root_reg, 0)?);
+                                push_move(&mut code, 12, root_reg);
                             } else {
-                                push_word(&mut code, encode_addi(12, 0, 0)?);
+                                push_move(&mut code, 12, 0);
                             }
                             push_syscall(&mut code, syscalls::SYSCALL_GET_MERKLE_PATH);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::GetMerkleCompact {
                             dest,
-                            address,
+                            address: source,
                             output,
                             max_depth,
                             root_output,
-                        } => {
-                            let address_reg = src_reg(address, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, address_reg, 0)?);
-                            let output_reg = src_reg(output, scratch2, &mut code)?;
-                            push_word(&mut code, encode_addi(11, output_reg, 0)?);
-                            if let Some(max_depth) = max_depth {
-                                let depth_reg = src_reg(max_depth, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(12, depth_reg, 0)?);
-                            } else {
-                                push_word(&mut code, encode_addi(12, 0, 0)?);
-                            }
-                            if let Some(root_output) = root_output {
-                                let root_reg = src_reg(root_output, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(13, root_reg, 0)?);
-                            } else {
-                                push_word(&mut code, encode_addi(13, 0, 0)?);
-                            }
-                            push_syscall(&mut code, syscalls::SYSCALL_GET_MERKLE_COMPACT);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
                         }
-                        Instr::GetRegisterMerkleCompact {
+                        | Instr::GetRegisterMerkleCompact {
                             dest,
-                            register_index,
+                            register_index: source,
                             output,
                             max_depth,
                             root_output,
                         } => {
-                            let index_reg = src_reg(register_index, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, index_reg, 0)?);
+                            let source_reg = src_reg(source, scratch1, &mut code)?;
+                            push_move(&mut code, 10, source_reg);
                             let output_reg = src_reg(output, scratch2, &mut code)?;
-                            push_word(&mut code, encode_addi(11, output_reg, 0)?);
+                            push_move(&mut code, 11, output_reg);
                             if let Some(max_depth) = max_depth {
                                 let depth_reg = src_reg(max_depth, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(12, depth_reg, 0)?);
+                                push_move(&mut code, 12, depth_reg);
                             } else {
-                                push_word(&mut code, encode_addi(12, 0, 0)?);
+                                push_move(&mut code, 12, 0);
                             }
                             if let Some(root_output) = root_output {
                                 let root_reg = src_reg(root_output, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(13, root_reg, 0)?);
+                                push_move(&mut code, 13, root_reg);
                             } else {
-                                push_word(&mut code, encode_addi(13, 0, 0)?);
+                                push_move(&mut code, 13, 0);
                             }
-                            push_syscall(&mut code, syscalls::SYSCALL_GET_REGISTER_MERKLE_COMPACT);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::VerifyProof { dest, payload } => {
-                            if let Some(pstr) = string_map.get(&(func_idx, *payload)) {
-                                let key = DataKey(DataKind::NoritoBytes, pstr.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(payload, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_syscall(&mut code, syscalls::SYSCALL_VERIFY_PROOF);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            let syscall = match instr {
+                                Instr::GetMerkleCompact { .. } => {
+                                    syscalls::SYSCALL_GET_MERKLE_COMPACT
+                                }
+                                _ => syscalls::SYSCALL_GET_REGISTER_MERKLE_COMPACT,
+                            };
+                            push_syscall(&mut code, syscall);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::VendorExecuteInstruction { payload, kind } => {
-                            if let Some(pstr) = string_map.get(&(func_idx, *payload)) {
-                                let key = DataKey(DataKind::NoritoBytes, pstr.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(payload, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
+                            load_arg(payload, 10, DataKind::NoritoBytes, scratch1, &mut code)?;
                             // Mirror into INPUT to satisfy pointer‑ABI validation
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
+                            publish_tlv(&mut code);
                             let operation_tag = match kind {
                                 ir::VendorInstructionKind::SubmitBallot => {
                                     syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT
@@ -15789,80 +4044,25 @@ impl Compiler {
                                         .expect("instruction operation tag fits i16"),
                                 )?,
                             );
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION as u8,
+                            push_narrow_syscall(
+                                &mut code,
+                                syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION,
                             );
-                            code.extend_from_slice(&word.to_le_bytes());
-                        }
-                        Instr::VendorExecuteQuery { dest, payload } => {
-                            if let Some(pstr) = string_map.get(&(func_idx, *payload)) {
-                                let key = DataKey(DataKind::NoritoBytes, pstr.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(payload, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            // Mirror into INPUT to satisfy pointer‑ABI validation
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::QueryExecuteNorito { dest, payload } => {
-                            if let Some(pstr) = string_map.get(&(func_idx, *payload)) {
-                                let key = DataKey(DataKind::NoritoBytes, pstr.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(payload, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_syscall(&mut code, syscalls::SYSCALL_QUERY_EXECUTE_NORITO);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
                         }
                         Instr::QueryGet { dest, key, syscall } => {
                             let r = src_reg(key, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, r, 0)?);
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
+                            push_move(&mut code, 10, r);
+                            publish_tlv(&mut code);
                             push_syscall(&mut code, *syscall);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::CoreQueryGet { dest, key, entity } => {
                             let rkey = src_reg(key, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, rkey, 0)?);
-                            let publish = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&publish.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
+                            push_move(&mut code, 10, rkey);
+                            publish_x10_to(&mut code, 11);
                             emit_addi(&mut code, 10, 0, entity.as_u64() as i64);
                             push_syscall(&mut code, syscalls::SYSCALL_CORE_QUERY_GET);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::CoreQueryPage {
                             items_dest,
@@ -15872,22 +4072,22 @@ impl Compiler {
                             limit,
                         } => {
                             let roffset = src_reg(offset, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(11, roffset, 0)?);
+                            push_move(&mut code, 11, roffset);
                             let rlimit = src_reg(limit, scratch2, &mut code)?;
-                            push_word(&mut code, encode_addi(12, rlimit, 0)?);
+                            push_move(&mut code, 12, rlimit);
                             emit_addi(&mut code, 10, 0, entity.as_u64() as i64);
                             push_syscall(&mut code, syscalls::SYSCALL_CORE_QUERY_PAGE);
                             // Preserve both syscall results before assigning
                             // allocator-selected destinations: either result
                             // may itself be allocated to r10 or r11.
-                            push_word(&mut code, encode_addi(scratch1, 10, 0)?);
-                            push_word(&mut code, encode_addi(scratch2, 11, 0)?);
+                            push_move(&mut code, scratch1, 10);
+                            push_move(&mut code, scratch2, 11);
                             let (items_reg, items_spilled, items_imm) = dst_reg(items_dest);
-                            push_word(&mut code, encode_addi(items_reg, scratch1, 0)?);
+                            push_move(&mut code, items_reg, scratch1);
                             spill_back(items_dest, items_reg, items_spilled, items_imm, &mut code)?;
                             let (offset_reg, offset_spilled, offset_imm) =
                                 dst_reg(next_offset_dest);
-                            push_word(&mut code, encode_addi(offset_reg, scratch2, 0)?);
+                            push_move(&mut code, offset_reg, scratch2);
                             spill_back(
                                 next_offset_dest,
                                 offset_reg,
@@ -15901,42 +4101,13 @@ impl Compiler {
                             account,
                             asset,
                         } => {
-                            if let Some(account_str) = string_map.get(&(func_idx, *account)) {
-                                emit_literal_load(
-                                    &mut code,
-                                    &fixups,
-                                    10,
-                                    DataKey(DataKind::Account, account_str.clone()),
-                                );
-                            } else {
-                                let r = src_reg(account, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            if let Some(asset_str) = string_map.get(&(func_idx, *asset)) {
-                                emit_literal_load(
-                                    &mut code,
-                                    &fixups,
-                                    11,
-                                    DataKey(DataKind::AssetDef, asset_str.clone()),
-                                );
-                            } else {
-                                let r = src_reg(asset, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
+                            load_arg(account, 10, DataKind::Account, scratch1, &mut code)?;
+                            load_arg(asset, 11, DataKind::AssetDef, scratch2, &mut code)?;
+                            publish_x10_to(&mut code, 12);
+                            publish_register(&mut code, 11);
+                            push_move(&mut code, 10, 12);
                             push_syscall(&mut code, syscalls::SYSCALL_GET_ACCOUNT_BALANCE);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::GetPublicInput { dest, key } => {
                             if dataref_kind_map.get(&(func_idx, *key))
@@ -15951,85 +4122,52 @@ impl Compiler {
                                 );
                             } else {
                                 let r = src_reg(key, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
+                                push_move(&mut code, 10, r);
                             }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
+                            publish_tlv(&mut code);
                             push_syscall(&mut code, syscalls::SYSCALL_GET_PUBLIC_INPUT);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::GetPrivateInput { dest, index, kind } => {
                             uses_zk = true;
                             let r = src_reg(index, scratch1, &mut code)?;
                             emit_get_private_input_arguments(&mut code, r, *kind, scratchd)?;
                             push_syscall(&mut code, syscalls::SYSCALL_GET_PRIVATE_INPUT);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
-                        Instr::CommitOutput => {
-                            push_syscall(&mut code, syscalls::SYSCALL_COMMIT_OUTPUT);
+                        Instr::CommitOutput
+                        | Instr::SubscriptionBill
+                        | Instr::SubscriptionRecordUsage
+                        | Instr::TransferBatchBegin
+                        | Instr::TransferBatchEnd
+                        | Instr::CreateNftsForAllUsers
+                        | Instr::AxtCommit => {
+                            let syscall = match instr {
+                                Instr::CommitOutput => syscalls::SYSCALL_COMMIT_OUTPUT,
+                                Instr::SubscriptionBill => syscalls::SYSCALL_SUBSCRIPTION_BILL,
+                                Instr::SubscriptionRecordUsage => {
+                                    syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE
+                                }
+                                Instr::TransferBatchBegin => {
+                                    syscalls::SYSCALL_TRANSFER_V1_BATCH_BEGIN
+                                }
+                                Instr::TransferBatchEnd => syscalls::SYSCALL_TRANSFER_V1_BATCH_END,
+                                Instr::CreateNftsForAllUsers => {
+                                    syscalls::SYSCALL_CREATE_NFTS_FOR_ALL_USERS
+                                }
+                                _ => syscalls::SYSCALL_AXT_COMMIT,
+                            };
+                            push_syscall(&mut code, syscall);
                         }
                         Instr::SmartContractLifecycle { payload, syscall } => {
-                            if let Some(pstr) = string_map.get(&(func_idx, *payload)) {
-                                let key = DataKey(DataKind::NoritoBytes, pstr.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(payload, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
+                            load_arg(payload, 10, DataKind::NoritoBytes, scratch1, &mut code)?;
+                            publish_tlv(&mut code);
                             push_syscall(&mut code, *syscall);
                         }
                         Instr::TransferBatchApply { payload } => {
-                            if let Some(pstr) = string_map.get(&(func_idx, *payload)) {
-                                let key = DataKey(DataKind::NoritoBytes, pstr.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(payload, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
+                            load_arg(payload, 10, DataKind::NoritoBytes, scratch1, &mut code)?;
+                            publish_tlv(&mut code);
                             push_syscall(&mut code, syscalls::SYSCALL_TRANSFER_V1_BATCH_APPLY);
-                        }
-                        Instr::ZkRootsGet { dest, payload }
-                        | Instr::ZkVoteGetTally { dest, payload }
-                        | Instr::VrfEpochSeed { dest, payload } => {
-                            if let Some(pstr) = string_map.get(&(func_idx, *payload)) {
-                                let key = DataKey(DataKind::NoritoBytes, pstr.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(payload, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let syscall = match instr {
-                                Instr::ZkRootsGet { .. } => syscalls::SYSCALL_ZK_ROOTS_GET,
-                                Instr::ZkVoteGetTally { .. } => syscalls::SYSCALL_ZK_VOTE_GET_TALLY,
-                                Instr::VrfEpochSeed { .. } => syscalls::SYSCALL_VRF_EPOCH_SEED,
-                                _ => unreachable!(),
-                            };
-                            push_syscall(&mut code, syscall);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
                         }
                         Instr::SoracloudHostCall {
                             dest,
@@ -16037,30 +4175,10 @@ impl Compiler {
                             syscall,
                         } => {
                             let r = src_reg(request, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, r, 0)?);
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
+                            push_move(&mut code, 10, r);
+                            publish_tlv(&mut code);
                             push_syscall(&mut code, *syscall);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::SubscriptionBill => {
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SUBSCRIPTION_BILL as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                        }
-                        Instr::SubscriptionRecordUsage => {
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::BuildSubmitBallotInline {
                             dest,
@@ -16071,77 +4189,20 @@ impl Compiler {
                             proof,
                             vk,
                         } => {
-                            use iroha_data_model::{
-                                isi::zk as DMZk,
-                                proof::{ProofAttachment, ProofBox, VerifyingKeyId},
-                            };
-                            let require_literal =
-                                |label: &str, temp: &ir::Temp| -> Result<String, String> {
-                                    if let Some(value) = string_map.get(&(func_idx, *temp)) {
-                                        return Ok(value.clone());
-                                    }
-                                    let err = format!(
-                                        "build_submit_ballot_inline requires literal {label}"
-                                    );
-                                    Err(i18n::translate(self.lang, Message::SemanticError(&err)))
-                                };
-                            let eid = require_literal("election_id", election_id)?;
-                            let backend_str = require_literal("backend", backend)?;
-                            let ct_literal = require_literal("ciphertext", ciphertext)?;
-                            let ct_bytes = decode_hex_or_raw_bytes(&ct_literal).map_err(|e| {
-                                let err =
-                                    format!("build_submit_ballot_inline ciphertext literal {e}");
+                            let bytes = submit_ballot_inline_bytes(
+                                &string_map,
+                                func_idx,
+                                *election_id,
+                                *ciphertext,
+                                *nullifier,
+                                *backend,
+                                *proof,
+                                *vk,
+                            )
+                            .map_err(|err| {
                                 i18n::translate(self.lang, Message::SemanticError(&err))
                             })?;
-                            let nf_literal = require_literal("nullifier", nullifier)?;
-                            let nf_bytes = decode_hex_or_raw_bytes(&nf_literal).map_err(|e| {
-                                let err =
-                                    format!("build_submit_ballot_inline nullifier literal {e}");
-                                i18n::translate(self.lang, Message::SemanticError(&err))
-                            })?;
-                            if nf_bytes.len() != 32 {
-                                let err = "build_submit_ballot_inline nullifier must be 32 bytes"
-                                    .to_string();
-                                return Err(i18n::translate(
-                                    self.lang,
-                                    Message::SemanticError(&err),
-                                ));
-                            }
-                            let mut null32 = [0u8; 32];
-                            null32.copy_from_slice(&nf_bytes);
-                            let proof_literal = require_literal("proof", proof)?;
-                            let proof_bytes =
-                                decode_hex_or_raw_bytes(&proof_literal).map_err(|e| {
-                                    let err =
-                                        format!("build_submit_ballot_inline proof literal {e}");
-                                    i18n::translate(self.lang, Message::SemanticError(&err))
-                                })?;
-                            let vk_ref = require_literal("vk_ref", vk)?;
-                            let pa = ProofAttachment::new_ref(
-                                backend_str.clone(),
-                                ProofBox::new(backend_str.clone(), proof_bytes),
-                                VerifyingKeyId::new(backend_str, vk_ref),
-                            );
-                            let sb = DMZk::SubmitBallot {
-                                election_id: eid,
-                                ciphertext: ct_bytes,
-                                ballot_proof: pa,
-                                nullifier: null32,
-                            };
-                            let bytes =
-                                ivm_abi::codec::encode_canonical_norito(&InstructionBox::from(sb))
-                                    .map_err(|e| {
-                                        let err = format!(
-                                            "build_submit_ballot_inline encode InstructionBox: {e}"
-                                        );
-                                        i18n::translate(self.lang, Message::SemanticError(&err))
-                                    })?;
-                            // Store as NoritoBytes in data and emit load into dest
-                            let hex_payload = hex::encode(bytes);
-                            let key = DataKey(DataKind::NoritoBytes, hex_payload);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            emit_literal_load(&mut code, &fixups, rd, key);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            emit_norito_literal(dest, bytes, &mut code)?;
                         }
                         Instr::BuildUnshieldInline {
                             dest,
@@ -16154,94 +4215,22 @@ impl Compiler {
                             proof,
                             vk,
                         } => {
-                            use iroha_data_model::{
-                                isi::zk as DMZk,
-                                prelude::*,
-                                proof::{ProofAttachment, ProofBox, VerifyingKeyId},
-                            };
-                            let require_literal =
-                                |label: &str, temp: &ir::Temp| -> Result<String, String> {
-                                    if let Some(value) = string_map.get(&(func_idx, *temp)) {
-                                        return Ok(value.clone());
-                                    }
-                                    let err =
-                                        format!("build_unshield_inline requires literal {label}");
-                                    Err(i18n::translate(self.lang, Message::SemanticError(&err)))
-                                };
-                            let asset_id_str = require_literal("asset", asset)?;
-                            let to_str = require_literal("to", to)?;
-                            let amount_literal = require_literal("amount", amount)?;
-                            let amt =
-                                parse_unshield_public_amount(&amount_literal).map_err(|err| {
-                                    i18n::translate(self.lang, Message::SemanticError(&err))
-                                })?;
-                            let ad = AssetDefinitionId::parse_address_literal(&asset_id_str)
-                                .map_err(|e| {
-                                let err = format!(
-                                    "build_unshield_inline invalid AssetDefinitionId literal `{asset_id_str}`: {e}"
-                                );
+                            let bytes = unshield_inline_bytes(
+                                &string_map,
+                                func_idx,
+                                *asset,
+                                *to,
+                                *amount,
+                                *inputs,
+                                *outputs,
+                                *backend,
+                                *proof,
+                                *vk,
+                            )
+                            .map_err(|err| {
                                 i18n::translate(self.lang, Message::SemanticError(&err))
                             })?;
-                            let acct = AccountId::parse_encoded(&to_str)
-                                .map(iroha_data_model::account::ParsedAccountId::into_account_id)
-                                .map_err(|e| {
-                                    let err = format!(
-                                        "build_unshield_inline invalid AccountId literal `{to_str}`: {e}"
-                                    );
-                                    i18n::translate(self.lang, Message::SemanticError(&err))
-                                })?;
-                            let inputs_literal = require_literal("inputs", inputs)?;
-                            let ins = decode_fixed32_chunks(&inputs_literal, "inputs", false)
-                                .map_err(|e| {
-                                    let err = format!("build_unshield_inline {e}");
-                                    i18n::translate(self.lang, Message::SemanticError(&err))
-                                })?;
-                            let outs = if let Some(outputs) = outputs {
-                                let outputs_literal = require_literal("outputs", outputs)?;
-                                decode_fixed32_chunks(&outputs_literal, "outputs", true).map_err(
-                                    |e| {
-                                        let err = format!("build_unshield_inline {e}");
-                                        i18n::translate(self.lang, Message::SemanticError(&err))
-                                    },
-                                )?
-                            } else {
-                                Vec::new()
-                            };
-                            let backend_str = require_literal("backend", backend)?;
-                            let proof_literal = require_literal("proof", proof)?;
-                            let proof_bytes =
-                                decode_hex_or_raw_bytes(&proof_literal).map_err(|e| {
-                                    let err = format!("build_unshield_inline proof literal {e}");
-                                    i18n::translate(self.lang, Message::SemanticError(&err))
-                                })?;
-                            let vk_ref = require_literal("vk_ref", vk)?;
-                            let pa = ProofAttachment::new_ref(
-                                backend_str.clone(),
-                                ProofBox::new(backend_str.clone(), proof_bytes),
-                                VerifyingKeyId::new(backend_str, vk_ref),
-                            );
-                            let uz = DMZk::Unshield {
-                                asset: ad,
-                                to: acct,
-                                public_amount: amt,
-                                inputs: ins,
-                                outputs: outs,
-                                proof: pa,
-                                root_hint: None,
-                            };
-                            let bytes =
-                                ivm_abi::codec::encode_canonical_norito(&InstructionBox::from(uz))
-                                    .map_err(|e| {
-                                        let err = format!(
-                                            "build_unshield_inline encode InstructionBox: {e}"
-                                        );
-                                        i18n::translate(self.lang, Message::SemanticError(&err))
-                                    })?;
-                            let hex_payload = hex::encode(bytes);
-                            let key = DataKey(DataKind::NoritoBytes, hex_payload);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            emit_literal_load(&mut code, &fixups, rd, key);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            emit_norito_literal(dest, bytes, &mut code)?;
                         }
                         Instr::RegisterAsset {
                             asset,
@@ -16249,29 +4238,15 @@ impl Compiler {
                             quantity,
                             mintable,
                         } => {
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            if let Some(asset_str) = string_map.get(&(func_idx, *asset)) {
-                                let key_asset = DataKey(DataKind::AssetDef, asset_str.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key_asset);
-                            } else {
-                                let r_asset = src_reg(asset, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_asset, 0)?);
-                            }
-                            code.extend_from_slice(&pub_word.to_le_bytes());
+                            load_arg(asset, 10, DataKind::AssetDef, scratch1, &mut code)?;
+                            publish_tlv(&mut code);
                             let r_symbol = src_reg(symbol, scratch1, &mut code)?;
                             let r_qty = src_reg(quantity, scratch2, &mut code)?;
                             let r_mint = src_reg(mintable, scratchd, &mut code)?;
-                            push_word(&mut code, encode_addi(11, r_symbol, 0)?);
-                            push_word(&mut code, encode_addi(12, r_qty, 0)?);
-                            push_word(&mut code, encode_addi(13, r_mint, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_REGISTER_ASSET as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            push_move(&mut code, 11, r_symbol);
+                            push_move(&mut code, 12, r_qty);
+                            push_move(&mut code, 13, r_mint);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_REGISTER_ASSET);
                         }
                         Instr::CreateNewAsset {
                             asset,
@@ -16283,53 +4258,25 @@ impl Compiler {
                             let r_symbol = src_reg(symbol, scratch2, &mut code)?;
                             let r_qty = src_reg(quantity, scratchd, &mut code)?;
                             let r_mint = src_reg(mintable, scratch1, &mut code)?;
-                            if let Some(asset_str) = string_map.get(&(func_idx, *asset)) {
-                                let key_asset = DataKey(DataKind::AssetDef, asset_str.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key_asset);
-                            } else {
-                                let r_asset = src_reg(asset, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_asset, 0)?);
-                            }
-                            push_word(&mut code, encode_addi(11, r_symbol, 0)?);
-                            push_word(&mut code, encode_addi(12, r_qty, 0)?);
-                            push_word(&mut code, encode_addi(13, r_mint, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_REGISTER_ASSET as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            load_arg(asset, 10, DataKind::AssetDef, scratch1, &mut code)?;
+                            push_move(&mut code, 11, r_symbol);
+                            push_move(&mut code, 12, r_qty);
+                            push_move(&mut code, 13, r_mint);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_REGISTER_ASSET);
                             let r_acc = src_reg(account, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, r_acc, 0)?);
-                            if let Some(asset_str) = string_map.get(&(func_idx, *asset)) {
-                                let key_asset = DataKey(DataKind::AssetDef, asset_str.clone());
-                                emit_literal_load(&mut code, &fixups, 11, key_asset);
-                            } else {
-                                let r_asset = src_reg(asset, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r_asset, 0)?);
-                            }
-                            push_word(&mut code, encode_addi(12, r_qty, 0)?);
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
+                            push_move(&mut code, 10, r_acc);
+                            load_arg(asset, 11, DataKind::AssetDef, scratch2, &mut code)?;
+                            push_move(&mut code, 12, r_qty);
+
                             // Publish r10 and preserve it in x13.
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(13, 10, 0)?);
+                            publish_x10_to(&mut code, 13);
                             // Publish r11: x10 <- x11; publish; x11 <- x10.
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
+                            publish_register(&mut code, 11);
                             // Publish r12: x10 <- x12; publish; x12 <- x10.
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
+                            publish_register(&mut code, 12);
                             // Restore account pointer: x10 <- x13.
-                            push_word(&mut code, encode_addi(10, 13, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_MINT_ASSET as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            push_move(&mut code, 10, 13);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_MINT_ASSET);
                         }
                         Instr::TransferAsset {
                             from,
@@ -16339,85 +4286,28 @@ impl Compiler {
                             dataspace,
                         } => {
                             // Pointer-ABI: accept literal pointers (from string_map) or runtime pointers.
-                            if let Some(from_str) = string_map
-                                .get(&(func_idx, *from))
-                                .map(|s| DataKey(DataKind::Account, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 10, from_str);
-                            } else {
-                                let r_from = src_reg(from, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_from, 0)?);
-                            }
-                            if let Some(to_str) = string_map
-                                .get(&(func_idx, *to))
-                                .map(|s| DataKey(DataKind::Account, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 11, to_str);
-                            } else {
-                                let r_to = src_reg(to, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r_to, 0)?);
-                            }
-                            if let Some(asset_str) = string_map
-                                .get(&(func_idx, *asset))
-                                .map(|s| DataKey(DataKind::AssetDef, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 12, asset_str);
-                            } else {
-                                let r_asset = src_reg(asset, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(12, r_asset, 0)?);
-                            }
-                            if let Some(key) = quantity_literal_data_key(
-                                func_idx,
-                                *amount,
-                                &string_map,
-                                &dataref_kind_map,
-                            )? {
-                                emit_literal_load(&mut code, &fixups, 13, key);
-                            } else {
-                                let r_amt = src_reg(amount, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(13, r_amt, 0)?);
-                            }
-                            if let Some(dataspace_str) = string_map
-                                .get(&(func_idx, *dataspace))
-                                .map(|s| DataKey(DataKind::DataSpaceId, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 14, dataspace_str);
-                            } else {
-                                let r_dataspace = src_reg(dataspace, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(14, r_dataspace, 0)?);
-                            }
+                            load_arg(from, 10, DataKind::Account, scratch2, &mut code)?;
+                            load_arg(to, 11, DataKind::Account, scratch2, &mut code)?;
+                            load_arg(asset, 12, DataKind::AssetDef, scratch2, &mut code)?;
+                            load_quantity_arg(amount, 13, scratch1, &mut code)?;
+                            load_arg(dataspace, 14, DataKind::DataSpaceId, scratch2, &mut code)?;
                             // Mirror TLVs for r10, r11, r12, r14 into INPUT.
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
+
                             // r10
-                            code.extend_from_slice(&pub_word.to_le_bytes());
+                            publish_tlv(&mut code);
                             // Preserve the `from` account TLV pointer (x15) before x10 gets reused.
-                            push_word(&mut code, encode_addi(15, 10, 0)?);
+                            push_move(&mut code, 15, 10);
                             // r11
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
+                            publish_register(&mut code, 11);
                             // r12
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
+                            publish_register(&mut code, 12);
                             // r13 (amount)
-                            push_word(&mut code, encode_addi(10, 13, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(13, 10, 0)?);
+                            publish_register(&mut code, 13);
                             // r14 (dataspace)
-                            push_word(&mut code, encode_addi(10, 14, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(14, 10, 0)?);
+                            publish_register(&mut code, 14);
                             // Restore `from` pointer into r10 before issuing the syscall
-                            push_word(&mut code, encode_addi(10, 15, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_TRANSFER_ASSET_SCOPED as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            push_move(&mut code, 10, 15);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_TRANSFER_ASSET_SCOPED);
                         }
                         Instr::TransferBatchAsset {
                             from,
@@ -16425,65 +4315,16 @@ impl Compiler {
                             asset,
                             amount,
                         } => {
-                            if let Some(from_str) = string_map
-                                .get(&(func_idx, *from))
-                                .map(|s| DataKey(DataKind::Account, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 10, from_str);
-                            } else {
-                                let r_from = src_reg(from, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_from, 0)?);
-                            }
-                            if let Some(to_str) = string_map
-                                .get(&(func_idx, *to))
-                                .map(|s| DataKey(DataKind::Account, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 11, to_str);
-                            } else {
-                                let r_to = src_reg(to, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r_to, 0)?);
-                            }
-                            if let Some(asset_str) = string_map
-                                .get(&(func_idx, *asset))
-                                .map(|s| DataKey(DataKind::AssetDef, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 12, asset_str);
-                            } else {
-                                let r_asset = src_reg(asset, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(12, r_asset, 0)?);
-                            }
-                            if let Some(key) = quantity_literal_data_key(
-                                func_idx,
-                                *amount,
-                                &string_map,
-                                &dataref_kind_map,
-                            )? {
-                                emit_literal_load(&mut code, &fixups, 13, key);
-                            } else {
-                                let r_amt = src_reg(amount, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(13, r_amt, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(14, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 13, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(13, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 14, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_TRANSFER_V1 as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            load_arg(from, 10, DataKind::Account, scratch2, &mut code)?;
+                            load_arg(to, 11, DataKind::Account, scratch2, &mut code)?;
+                            load_arg(asset, 12, DataKind::AssetDef, scratch2, &mut code)?;
+                            load_quantity_arg(amount, 13, scratch1, &mut code)?;
+                            publish_x10_to(&mut code, 14);
+                            publish_register(&mut code, 11);
+                            publish_register(&mut code, 12);
+                            publish_register(&mut code, 13);
+                            push_move(&mut code, 10, 14);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_TRANSFER_V1);
                         }
                         Instr::EscrowOpenOffer {
                             escrow,
@@ -16491,80 +4332,30 @@ impl Compiler {
                             amount,
                             evidence_hashes,
                         } => {
-                            if let Some(escrow_str) = string_map
-                                .get(&(func_idx, *escrow))
-                                .map(|s| DataKey(DataKind::Name, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 10, escrow_str);
-                            } else {
-                                let r_escrow = src_reg(escrow, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_escrow, 0)?);
-                            }
-                            if let Some(asset_str) = string_map
-                                .get(&(func_idx, *asset))
-                                .map(|s| DataKey(DataKind::AssetDef, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 11, asset_str);
-                            } else {
-                                let r_asset = src_reg(asset, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r_asset, 0)?);
-                            }
-                            if let Some(key) = quantity_literal_data_key(
-                                func_idx,
-                                *amount,
-                                &string_map,
-                                &dataref_kind_map,
-                            )? {
-                                emit_literal_load(&mut code, &fixups, 12, key);
-                            } else {
-                                let r_amount = src_reg(amount, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(12, r_amount, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(14, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
+                            load_arg(escrow, 10, DataKind::Name, scratch2, &mut code)?;
+                            load_arg(asset, 11, DataKind::AssetDef, scratch2, &mut code)?;
+                            load_quantity_arg(amount, 12, scratch1, &mut code)?;
+                            publish_x10_to(&mut code, 14);
+                            publish_register(&mut code, 11);
+                            publish_register(&mut code, 12);
                             if let Some(evidence_hashes) = evidence_hashes {
                                 let r_evidence = src_reg(evidence_hashes, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_evidence, 0)?);
-                                code.extend_from_slice(&pub_word.to_le_bytes());
-                                push_word(&mut code, encode_addi(13, 10, 0)?);
+                                push_move(&mut code, 10, r_evidence);
+                                publish_x10_to(&mut code, 13);
                             } else {
-                                push_word(&mut code, encode_addi(13, 0, 0)?);
+                                push_move(&mut code, 13, 0);
                             }
-                            push_word(&mut code, encode_addi(10, 14, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_ESCROW_OPEN_OFFER as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            push_move(&mut code, 10, 14);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_ESCROW_OPEN_OFFER);
                         }
                         Instr::EscrowAccept { escrow }
                         | Instr::EscrowMarkPaymentSent { escrow }
                         | Instr::EscrowRelease { escrow }
-                        | Instr::EscrowCancel { escrow } => {
-                            if let Some(escrow_str) = string_map
-                                .get(&(func_idx, *escrow))
-                                .map(|s| DataKey(DataKind::Name, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 10, escrow_str);
-                            } else {
-                                let r_escrow = src_reg(escrow, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_escrow, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
+                        | Instr::EscrowCancel { escrow }
+                        | Instr::AnonymousEscrowAccept { escrow }
+                        | Instr::AnonymousEscrowMarkPaymentSent { escrow } => {
+                            load_arg(escrow, 10, DataKind::Name, scratch1, &mut code)?;
+                            publish_tlv(&mut code);
                             let syscall = match instr {
                                 Instr::EscrowAccept { .. } => syscalls::SYSCALL_ESCROW_ACCEPT,
                                 Instr::EscrowMarkPaymentSent { .. } => {
@@ -16572,6 +4363,12 @@ impl Compiler {
                                 }
                                 Instr::EscrowRelease { .. } => syscalls::SYSCALL_ESCROW_RELEASE,
                                 Instr::EscrowCancel { .. } => syscalls::SYSCALL_ESCROW_CANCEL,
+                                Instr::AnonymousEscrowAccept { .. } => {
+                                    syscalls::SYSCALL_ANONYMOUS_ESCROW_ACCEPT
+                                }
+                                Instr::AnonymousEscrowMarkPaymentSent { .. } => {
+                                    syscalls::SYSCALL_ANONYMOUS_ESCROW_MARK_PAYMENT_SENT
+                                }
                                 _ => unreachable!(),
                             };
                             push_syscall(&mut code, syscall);
@@ -16579,36 +4376,29 @@ impl Compiler {
                         Instr::EscrowOpenDispute {
                             escrow,
                             evidence_hashes,
+                        }
+                        | Instr::AnonymousEscrowOpenDispute {
+                            escrow,
+                            evidence_hashes,
                         } => {
-                            if let Some(escrow_str) = string_map
-                                .get(&(func_idx, *escrow))
-                                .map(|s| DataKey(DataKind::Name, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 10, escrow_str);
-                            } else {
-                                let r_escrow = src_reg(escrow, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_escrow, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
+                            load_arg(escrow, 10, DataKind::Name, scratch1, &mut code)?;
+                            publish_tlv(&mut code);
                             if let Some(evidence_hashes) = evidence_hashes {
-                                push_word(&mut code, encode_addi(14, 10, 0)?);
+                                push_move(&mut code, 14, 10);
                                 let r_evidence = src_reg(evidence_hashes, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_evidence, 0)?);
-                                code.extend_from_slice(&pub_word.to_le_bytes());
-                                push_word(&mut code, encode_addi(11, 10, 0)?);
-                                push_word(&mut code, encode_addi(10, 14, 0)?);
+                                push_move(&mut code, 10, r_evidence);
+                                publish_x10_to(&mut code, 11);
+                                push_move(&mut code, 10, 14);
                             } else {
-                                push_word(&mut code, encode_addi(11, 0, 0)?);
+                                push_move(&mut code, 11, 0);
                             }
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_ESCROW_OPEN_DISPUTE as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            let syscall = match instr {
+                                Instr::EscrowOpenDispute { .. } => {
+                                    syscalls::SYSCALL_ESCROW_OPEN_DISPUTE
+                                }
+                                _ => syscalls::SYSCALL_ANONYMOUS_ESCROW_OPEN_DISPUTE,
+                            };
+                            push_syscall(&mut code, syscall);
                         }
                         Instr::EscrowResolveDispute {
                             escrow,
@@ -16616,80 +4406,31 @@ impl Compiler {
                             seller_amount,
                             evidence_hashes,
                         } => {
-                            if let Some(key) = quantity_literal_data_key(
-                                func_idx,
-                                *buyer_amount,
-                                &string_map,
-                                &dataref_kind_map,
-                            )? {
-                                emit_literal_load(&mut code, &fixups, 11, key);
-                            } else {
-                                let r_buyer = src_reg(buyer_amount, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r_buyer, 0)?);
-                            }
-                            if let Some(key) = quantity_literal_data_key(
-                                func_idx,
-                                *seller_amount,
-                                &string_map,
-                                &dataref_kind_map,
-                            )? {
-                                emit_literal_load(&mut code, &fixups, 12, key);
-                            } else {
-                                let r_seller = src_reg(seller_amount, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(12, r_seller, 0)?);
-                            }
-                            if let Some(escrow_str) = string_map
-                                .get(&(func_idx, *escrow))
-                                .map(|s| DataKey(DataKind::Name, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 10, escrow_str);
-                            } else {
-                                let r_escrow = src_reg(escrow, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_escrow, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(14, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
+                            load_quantity_arg(buyer_amount, 11, scratch1, &mut code)?;
+                            load_quantity_arg(seller_amount, 12, scratch2, &mut code)?;
+                            load_arg(escrow, 10, DataKind::Name, scratch1, &mut code)?;
+                            publish_x10_to(&mut code, 14);
+                            publish_register(&mut code, 11);
+                            publish_register(&mut code, 12);
                             if let Some(evidence_hashes) = evidence_hashes {
                                 let r_evidence = src_reg(evidence_hashes, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_evidence, 0)?);
-                                code.extend_from_slice(&pub_word.to_le_bytes());
-                                push_word(&mut code, encode_addi(13, 10, 0)?);
+                                push_move(&mut code, 10, r_evidence);
+                                publish_x10_to(&mut code, 13);
                             } else {
-                                push_word(&mut code, encode_addi(13, 0, 0)?);
+                                push_move(&mut code, 13, 0);
                             }
-                            push_word(&mut code, encode_addi(10, 14, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_ESCROW_RESOLVE_DISPUTE as u8,
+                            push_move(&mut code, 10, 14);
+                            push_narrow_syscall(
+                                &mut code,
+                                syscalls::SYSCALL_ESCROW_RESOLVE_DISPUTE,
                             );
-                            code.extend_from_slice(&word.to_le_bytes());
                         }
                         Instr::AnonymousEscrowOpenOffer { request }
                         | Instr::AnonymousEscrowRelease { request }
                         | Instr::AnonymousEscrowCancel { request }
                         | Instr::AnonymousEscrowResolveDispute { request } => {
-                            if let Some(pstr) = string_map.get(&(func_idx, *request)) {
-                                let key = DataKey(DataKind::NoritoBytes, pstr.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r_request = src_reg(request, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_request, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
+                            load_arg(request, 10, DataKind::NoritoBytes, scratch1, &mut code)?;
+                            publish_tlv(&mut code);
                             let syscall = match instr {
                                 Instr::AnonymousEscrowOpenOffer { .. } => {
                                     syscalls::SYSCALL_ANONYMOUS_ESCROW_OPEN_OFFER
@@ -16707,96 +4448,13 @@ impl Compiler {
                             };
                             push_syscall(&mut code, syscall);
                         }
-                        Instr::AnonymousEscrowAccept { escrow }
-                        | Instr::AnonymousEscrowMarkPaymentSent { escrow } => {
-                            if let Some(escrow_str) = string_map
-                                .get(&(func_idx, *escrow))
-                                .map(|s| DataKey(DataKind::Name, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 10, escrow_str);
-                            } else {
-                                let r_escrow = src_reg(escrow, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_escrow, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let syscall = match instr {
-                                Instr::AnonymousEscrowAccept { .. } => {
-                                    syscalls::SYSCALL_ANONYMOUS_ESCROW_ACCEPT
-                                }
-                                Instr::AnonymousEscrowMarkPaymentSent { .. } => {
-                                    syscalls::SYSCALL_ANONYMOUS_ESCROW_MARK_PAYMENT_SENT
-                                }
-                                _ => unreachable!(),
-                            };
-                            push_syscall(&mut code, syscall);
-                        }
-                        Instr::AnonymousEscrowOpenDispute {
-                            escrow,
-                            evidence_hashes,
-                        } => {
-                            if let Some(escrow_str) = string_map
-                                .get(&(func_idx, *escrow))
-                                .map(|s| DataKey(DataKind::Name, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 10, escrow_str);
-                            } else {
-                                let r_escrow = src_reg(escrow, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_escrow, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            if let Some(evidence_hashes) = evidence_hashes {
-                                push_word(&mut code, encode_addi(14, 10, 0)?);
-                                let r_evidence = src_reg(evidence_hashes, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_evidence, 0)?);
-                                code.extend_from_slice(&pub_word.to_le_bytes());
-                                push_word(&mut code, encode_addi(11, 10, 0)?);
-                                push_word(&mut code, encode_addi(10, 14, 0)?);
-                            } else {
-                                push_word(&mut code, encode_addi(11, 0, 0)?);
-                            }
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_ANONYMOUS_ESCROW_OPEN_DISPUTE as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                        }
-                        Instr::TransferBatchBegin => {
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_TRANSFER_V1_BATCH_BEGIN as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                        }
-                        Instr::TransferBatchEnd => {
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_TRANSFER_V1_BATCH_END as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                        }
-                        Instr::CreateNftsForAllUsers => {
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_CREATE_NFTS_FOR_ALL_USERS as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                        }
                         Instr::SetExecutionDepth { value } => {
                             let r_val = src_reg(value, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, r_val, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SET_SMARTCONTRACT_EXECUTION_DEPTH as u8,
+                            push_move(&mut code, 10, r_val);
+                            push_narrow_syscall(
+                                &mut code,
+                                syscalls::SYSCALL_SET_SMARTCONTRACT_EXECUTION_DEPTH,
                             );
-                            code.extend_from_slice(&word.to_le_bytes());
                         }
                         Instr::SetVl { value } => {
                             let raw = int_const_map.get(&(func_idx, *value)).copied().ok_or_else(
@@ -16834,96 +4492,34 @@ impl Compiler {
                             // key: Name::parse("k"), value: Json::parse("{}"))` where only key/value
                             // are literals and account is provided by the host.
                             // r10 = &AccountId
-                            if let Some(k_acc) = string_map
-                                .get(&(func_idx, *account))
-                                .map(|s| DataKey(DataKind::Account, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 10, k_acc);
-                            } else {
-                                let r_acc = src_reg(account, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_acc, 0)?);
-                            }
+                            load_arg(account, 10, DataKind::Account, scratch1, &mut code)?;
                             // r11 = &Name
-                            if let Some(k_name) = string_map
-                                .get(&(func_idx, *key))
-                                .map(|s| DataKey(DataKind::Name, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 11, k_name);
-                            } else {
-                                let r_key = src_reg(key, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r_key, 0)?);
-                            }
+                            load_arg(key, 11, DataKind::Name, scratch2, &mut code)?;
                             // r12 = &Json
-                            if let Some(k_json) = string_map
-                                .get(&(func_idx, *value))
-                                .map(|s| DataKey(DataKind::Json, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 12, k_json);
-                            } else {
-                                let r_val = src_reg(value, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(12, r_val, 0)?);
-                            }
+                            load_arg(value, 12, DataKind::Json, scratch1, &mut code)?;
                             // Mirror all three TLVs into INPUT to satisfy pointer‑ABI validation; preserve registers.
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            // Publish r10
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            // Preserve the account TLV pointer in x13 for the final syscall
-                            push_word(&mut code, encode_addi(13, 10, 0)?);
-                            // Publish r11: x10 <- x11; publish; x11 <- x10
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            // Publish r12: x10 <- x12; publish; x12 <- x10
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            // Restore account pointer into x10 before issuing the syscall
-                            push_word(&mut code, encode_addi(10, 13, 0)?);
 
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SET_ACCOUNT_DETAIL as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            // Publish r10
+                            publish_tlv(&mut code);
+                            // Preserve the account TLV pointer in x13 for the final syscall
+                            push_move(&mut code, 13, 10);
+                            // Publish r11: x10 <- x11; publish; x11 <- x10
+                            publish_register(&mut code, 11);
+                            // Publish r12: x10 <- x12; publish; x12 <- x10
+                            publish_register(&mut code, 12);
+                            // Restore account pointer into x10 before issuing the syscall
+                            push_move(&mut code, 10, 13);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_SET_ACCOUNT_DETAIL);
                         }
                         Instr::CreateNft { nft, owner } => {
-                            if let Some(k_nft) = string_map
-                                .get(&(func_idx, *nft))
-                                .map(|s| DataKey(DataKind::NftId, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 10, k_nft);
-                            } else {
-                                let r = src_reg(nft, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            if let Some(k_owner) = string_map
-                                .get(&(func_idx, *owner))
-                                .map(|s| DataKey(DataKind::Account, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 11, k_owner);
-                            } else {
-                                let r = src_reg(owner, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r, 0)?);
-                            }
+                            load_arg(nft, 10, DataKind::NftId, scratch1, &mut code)?;
+                            load_arg(owner, 11, DataKind::Account, scratch2, &mut code)?;
                             // Mirror TLVs into INPUT for r10 and r11
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes()); // r10
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_NFT_MINT_ASSET as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            publish_tlv(&mut code); // r10
+                            push_move(&mut code, 12, 10);
+                            publish_register(&mut code, 11);
+                            push_move(&mut code, 10, 12);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_NFT_MINT_ASSET);
                         }
                         Instr::SetNftData { nft, key, json } => {
                             // Load literals or move regs
@@ -16940,196 +4536,58 @@ impl Compiler {
                                 emit_literal_load(&mut code, &fixups, 10, kn);
                             } else {
                                 let r = src_reg(nft, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
+                                push_move(&mut code, 10, r);
                             }
                             if let Some(kk) = k_key {
                                 emit_literal_load(&mut code, &fixups, 11, kk);
                             } else {
                                 let r = src_reg(key, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r, 0)?);
+                                push_move(&mut code, 11, r);
                             }
                             if let Some(kj) = k_json {
                                 emit_literal_load(&mut code, &fixups, 12, kj);
                             } else {
                                 let r = src_reg(json, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(12, r, 0)?);
+                                push_move(&mut code, 12, r);
                             }
                             // Mirror all pointer arguments into INPUT.
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes()); // r10
-                            push_word(&mut code, encode_addi(scratch1, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch1, 0)?);
-                            push_word(&mut code, encode_addi(11, scratch2, 0)?);
+                            publish_tlv(&mut code); // r10
+                            push_move(&mut code, scratch1, 10);
+                            push_move(&mut code, 10, 11);
+                            publish_x10_to(&mut code, scratch2);
+                            publish_register(&mut code, 12);
+                            push_move(&mut code, 10, scratch1);
+                            push_move(&mut code, 11, scratch2);
                             // SCALL
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_NFT_SET_METADATA as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_NFT_SET_METADATA);
                         }
                         Instr::BurnNft { nft } => {
-                            if let Some(kn) = string_map
-                                .get(&(func_idx, *nft))
-                                .map(|s| DataKey(DataKind::NftId, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 10, kn);
-                            } else {
-                                let r = src_reg(nft, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
+                            load_arg(nft, 10, DataKind::NftId, scratch1, &mut code)?;
                             // Mirror into INPUT
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
+                            publish_tlv(&mut code);
                             // SCALL
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_NFT_BURN_ASSET as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_NFT_BURN_ASSET);
                         }
                         Instr::TransferNft { from, nft, to } => {
-                            if let Some(k_from) = string_map
-                                .get(&(func_idx, *from))
-                                .map(|s| DataKey(DataKind::Account, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 10, k_from);
-                            } else {
-                                let r = src_reg(from, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            if let Some(k_nft) = string_map
-                                .get(&(func_idx, *nft))
-                                .map(|s| DataKey(DataKind::NftId, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 11, k_nft);
-                            } else {
-                                let r = src_reg(nft, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r, 0)?);
-                            }
-                            if let Some(k_to) = string_map
-                                .get(&(func_idx, *to))
-                                .map(|s| DataKey(DataKind::Account, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 12, k_to);
-                            } else {
-                                let r = src_reg(to, scratchd, &mut code)?;
-                                push_word(&mut code, encode_addi(12, r, 0)?);
-                            }
+                            load_arg(from, 10, DataKind::Account, scratch1, &mut code)?;
+                            load_arg(nft, 11, DataKind::NftId, scratch2, &mut code)?;
+                            load_arg(to, 12, DataKind::Account, scratchd, &mut code)?;
                             // Mirror TLVs into INPUT for r10, r11, r12
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes()); // r10
-                            push_word(&mut code, encode_addi(13, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 12, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 13, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_NFT_TRANSFER_ASSET as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            publish_tlv(&mut code); // r10
+                            push_move(&mut code, 13, 10);
+                            publish_register(&mut code, 11);
+                            publish_register(&mut code, 12);
+                            push_move(&mut code, 10, 13);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_NFT_TRANSFER_ASSET);
                         }
                         Instr::DataRef { .. } => {
                             // No code emitted; data is accessed at use sites via fixups.
                         }
-                        Instr::GetAuthority { dest } => {
-                            // Request host to provide a pointer to the authority AccountId in x10
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_GET_AUTHORITY as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::SysvarAuthority { dest } => {
-                            push_syscall(&mut code, syscalls::SYSCALL_SYSVAR_AUTHORITY);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::CurrentTimeMs { dest } => {
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_CURRENT_TIME_MS as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::BlockHeight { dest } => {
-                            push_syscall(&mut code, syscalls::SYSCALL_SYSVAR_BLOCK_HEIGHT);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::BlockTimeMs { dest } => {
-                            push_syscall(&mut code, syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::ChainId { dest } => {
-                            push_syscall(&mut code, syscalls::SYSCALL_SYSVAR_CHAIN_ID);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::ContractAddress { dest } => {
-                            push_syscall(&mut code, syscalls::SYSCALL_SYSVAR_CONTRACT_ADDRESS);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::Entrypoint { dest } => {
-                            push_syscall(&mut code, syscalls::SYSCALL_SYSVAR_ENTRYPOINT);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
                         Instr::ResolveAccountAlias { dest, alias } => {
-                            if let Some(alias_str) = string_map
-                                .get(&(func_idx, *alias))
-                                .map(|s| DataKey(DataKind::Blob, s.clone()))
-                            {
-                                emit_literal_load(&mut code, &fixups, 10, alias_str);
-                            } else {
-                                let r = src_reg(alias, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            load_arg(alias, 10, DataKind::Blob, scratch1, &mut code)?;
+                            publish_tlv(&mut code);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::GetTriggerEvent { dest } => {
                             emit_literal_load(
@@ -17138,19 +4596,9 @@ impl Compiler {
                                 10,
                                 DataKey(DataKind::Name, TRIGGER_EVENT_PUBLIC_INPUT_KEY.to_string()),
                             );
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_GET_PUBLIC_INPUT as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            publish_tlv(&mut code);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_GET_PUBLIC_INPUT);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::InvokeEntrypointAs {
                             dest,
@@ -17159,44 +4607,7 @@ impl Compiler {
                             payload,
                             returns_pointer,
                         } => {
-                            if let Some(actor_raw) = string_map.get(&(func_idx, *actor)) {
-                                emit_literal_load(
-                                    &mut code,
-                                    &fixups,
-                                    10,
-                                    DataKey(DataKind::Blob, actor_raw.clone()),
-                                );
-                            } else {
-                                let rs = src_reg(actor, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, rs, 0)?);
-                            }
-                            if let Some(entrypoint_raw) = string_map.get(&(func_idx, *entrypoint)) {
-                                emit_literal_load(
-                                    &mut code,
-                                    &fixups,
-                                    11,
-                                    DataKey(DataKind::Blob, entrypoint_raw.clone()),
-                                );
-                            } else {
-                                let rs = src_reg(entrypoint, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(11, rs, 0)?);
-                            }
-                            if let Some(payload_raw) = string_map.get(&(func_idx, *payload)) {
-                                if let Some(kind) = dataref_kind_map.get(&(func_idx, *payload)) {
-                                    emit_literal_load(
-                                        &mut code,
-                                        &fixups,
-                                        12,
-                                        data_key_for_pointer(*kind, payload_raw),
-                                    );
-                                } else {
-                                    let rs_payload = src_reg(payload, scratch1, &mut code)?;
-                                    push_word(&mut code, encode_addi(12, rs_payload, 0)?);
-                                }
-                            } else {
-                                let rs_payload = src_reg(payload, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(12, rs_payload, 0)?);
-                            }
+                            load_test_invocation_inputs(actor, entrypoint, payload, &mut code)?;
                             push_word(
                                 &mut code,
                                 encode_addi(13, 0, if *returns_pointer { 1 } else { 0 })?,
@@ -17207,9 +4618,7 @@ impl Compiler {
                                 syscalls::SYSCALL_KOTO_TEST_INVOKE_ENTRYPOINT_AS,
                             );
                             if let Some(dest) = dest {
-                                let (rd, spilled, imm) = dst_reg(dest);
-                                push_word(&mut code, encode_addi(rd, 10, 0)?);
-                                spill_back(dest, rd, spilled, imm, &mut code)?;
+                                store_x10_in_dest(dest, &mut code)?;
                             }
                         }
                         Instr::InvokeEntrypointAsMulti {
@@ -17226,44 +4635,7 @@ impl Compiler {
                                     regalloc::MAX_RETURN_VALUES
                                 ));
                             }
-                            if let Some(actor_raw) = string_map.get(&(func_idx, *actor)) {
-                                emit_literal_load(
-                                    &mut code,
-                                    &fixups,
-                                    10,
-                                    DataKey(DataKind::Blob, actor_raw.clone()),
-                                );
-                            } else {
-                                let rs = src_reg(actor, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, rs, 0)?);
-                            }
-                            if let Some(entrypoint_raw) = string_map.get(&(func_idx, *entrypoint)) {
-                                emit_literal_load(
-                                    &mut code,
-                                    &fixups,
-                                    11,
-                                    DataKey(DataKind::Blob, entrypoint_raw.clone()),
-                                );
-                            } else {
-                                let rs = src_reg(entrypoint, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(11, rs, 0)?);
-                            }
-                            if let Some(payload_raw) = string_map.get(&(func_idx, *payload)) {
-                                if let Some(kind) = dataref_kind_map.get(&(func_idx, *payload)) {
-                                    emit_literal_load(
-                                        &mut code,
-                                        &fixups,
-                                        12,
-                                        data_key_for_pointer(*kind, payload_raw),
-                                    );
-                                } else {
-                                    let rs_payload = src_reg(payload, scratch1, &mut code)?;
-                                    push_word(&mut code, encode_addi(12, rs_payload, 0)?);
-                                }
-                            } else {
-                                let rs_payload = src_reg(payload, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(12, rs_payload, 0)?);
-                            }
+                            load_test_invocation_inputs(actor, entrypoint, payload, &mut code)?;
                             let return_pointer_mask = i16::try_from(*return_pointer_mask)
                                 .map_err(|_| "return pointer mask does not fit ADDI immediate")?;
                             let return_count = i16::try_from(dests.len())
@@ -17293,116 +4665,28 @@ impl Compiler {
                             entrypoint,
                             payload,
                         } => {
-                            if let Some(actor_raw) = string_map.get(&(func_idx, *actor)) {
-                                emit_literal_load(
-                                    &mut code,
-                                    &fixups,
-                                    10,
-                                    DataKey(DataKind::Blob, actor_raw.clone()),
-                                );
-                            } else {
-                                let rs = src_reg(actor, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, rs, 0)?);
-                            }
-                            if let Some(entrypoint_raw) = string_map.get(&(func_idx, *entrypoint)) {
-                                emit_literal_load(
-                                    &mut code,
-                                    &fixups,
-                                    11,
-                                    DataKey(DataKind::Blob, entrypoint_raw.clone()),
-                                );
-                            } else {
-                                let rs = src_reg(entrypoint, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(11, rs, 0)?);
-                            }
-                            if let Some(payload_raw) = string_map.get(&(func_idx, *payload)) {
-                                if let Some(kind) = dataref_kind_map.get(&(func_idx, *payload)) {
-                                    emit_literal_load(
-                                        &mut code,
-                                        &fixups,
-                                        12,
-                                        data_key_for_pointer(*kind, payload_raw),
-                                    );
-                                } else {
-                                    let rs_payload = src_reg(payload, scratch1, &mut code)?;
-                                    push_word(&mut code, encode_addi(12, rs_payload, 0)?);
-                                }
-                            } else {
-                                let rs_payload = src_reg(payload, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(12, rs_payload, 0)?);
-                            }
+                            load_test_invocation_inputs(actor, entrypoint, payload, &mut code)?;
                             push_syscall(&mut code, syscalls::SYSCALL_KOTO_TEST_EXPECT_REJECT_AS);
                         }
                         Instr::ActorAccount { dest, actor } => {
-                            if let Some(actor_raw) = string_map.get(&(func_idx, *actor)) {
-                                emit_literal_load(
-                                    &mut code,
-                                    &fixups,
-                                    10,
-                                    DataKey(DataKind::Blob, actor_raw.clone()),
-                                );
-                            } else {
-                                let rs = src_reg(actor, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, rs, 0)?);
-                            }
+                            load_arg(actor, 10, DataKind::Blob, scratch1, &mut code)?;
                             push_syscall(&mut code, syscalls::SYSCALL_KOTO_TEST_ACTOR_ACCOUNT);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::ActorPublicKey { dest, actor } => {
-                            if let Some(actor_raw) = string_map.get(&(func_idx, *actor)) {
-                                emit_literal_load(
-                                    &mut code,
-                                    &fixups,
-                                    10,
-                                    DataKey(DataKind::Blob, actor_raw.clone()),
-                                );
-                            } else {
-                                let rs = src_reg(actor, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, rs, 0)?);
-                            }
+                            load_arg(actor, 10, DataKind::Blob, scratch1, &mut code)?;
                             push_syscall(&mut code, syscalls::SYSCALL_KOTO_TEST_ACTOR_PUBLIC_KEY);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::ActorSign {
                             dest,
                             actor,
                             message,
                         } => {
-                            if let Some(actor_raw) = string_map.get(&(func_idx, *actor)) {
-                                emit_literal_load(
-                                    &mut code,
-                                    &fixups,
-                                    10,
-                                    DataKey(DataKind::Blob, actor_raw.clone()),
-                                );
-                            } else {
-                                let rs = src_reg(actor, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, rs, 0)?);
-                            }
-                            if let Some(message_raw) = string_map.get(&(func_idx, *message)) {
-                                if let Some(kind) = dataref_kind_map.get(&(func_idx, *message)) {
-                                    emit_literal_load(
-                                        &mut code,
-                                        &fixups,
-                                        11,
-                                        data_key_for_pointer(*kind, message_raw),
-                                    );
-                                } else {
-                                    let rs_message = src_reg(message, scratch1, &mut code)?;
-                                    push_word(&mut code, encode_addi(11, rs_message, 0)?);
-                                }
-                            } else {
-                                let rs_message = src_reg(message, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(11, rs_message, 0)?);
-                            }
+                            load_arg(actor, 10, DataKind::Blob, scratch1, &mut code)?;
+                            load_typed_arg(message, 11, &mut code)?;
                             push_syscall(&mut code, syscalls::SYSCALL_KOTO_TEST_ACTOR_SIGN);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::Call { callee, args, dest } => {
                             if args.len() > regalloc::MAX_ARGUMENT_VALUES {
@@ -17483,144 +4767,31 @@ impl Compiler {
                                         .expect("POSEIDON6 register offset fits in u8");
                                 let source = src_reg(arg, scratch1, &mut code)?;
                                 if source != target {
-                                    push_word(&mut code, encode_addi(target, source, 0)?);
+                                    push_move(&mut code, target, source);
                                 }
                             }
                             let (rd, spilled, imm) = dst_reg(dest);
                             push_word(&mut code, encoding::wide::encode_poseidon6(rd, rs_base));
                             spill_back(dest, rd, spilled, imm, &mut code)?;
                         }
-                        Instr::Sm3Hash { dest, message } => {
-                            if let Some(bytes) = string_map.get(&(func_idx, *message)) {
-                                let key = DataKey(DataKind::Blob, bytes.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let rs = src_reg(message, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, rs, 0)?);
-                            }
-                            let publish = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&publish.to_le_bytes());
-                            let call = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SM3_HASH as u8,
-                            );
-                            code.extend_from_slice(&call.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::Sha256Hash { dest, message } => {
-                            if let Some(bytes) = string_map.get(&(func_idx, *message)) {
-                                let key = DataKey(DataKind::Blob, bytes.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let rs = src_reg(message, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, rs, 0)?);
-                            }
-                            let publish = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&publish.to_le_bytes());
-                            let call = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SHA256_HASH as u8,
-                            );
-                            code.extend_from_slice(&call.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::Sha3Hash { dest, message } => {
-                            if let Some(bytes) = string_map.get(&(func_idx, *message)) {
-                                let key = DataKey(DataKind::Blob, bytes.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let rs = src_reg(message, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, rs, 0)?);
-                            }
-                            let publish = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&publish.to_le_bytes());
-                            let call = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SHA3_HASH as u8,
-                            );
-                            code.extend_from_slice(&call.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::Blake2b256Hash { dest, message } => {
-                            if let Some(bytes) = string_map.get(&(func_idx, *message)) {
-                                let key = DataKey(DataKind::Blob, bytes.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let rs = src_reg(message, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, rs, 0)?);
-                            }
-                            let publish = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&publish.to_le_bytes());
-                            let call = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_BLAKE2B256_HASH as u8,
-                            );
-                            code.extend_from_slice(&call.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::Keccak256Hash { dest, message } => {
-                            if let Some(bytes) = string_map.get(&(func_idx, *message)) {
-                                let key = DataKey(DataKind::Blob, bytes.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let rs = src_reg(message, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, rs, 0)?);
-                            }
-                            let publish = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&publish.to_le_bytes());
-                            let call = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_KECCAK256_HASH as u8,
-                            );
-                            code.extend_from_slice(&call.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::IrohaHash { dest, message } => {
-                            if let Some(bytes) = string_map.get(&(func_idx, *message)) {
-                                let key = DataKey(DataKind::Blob, bytes.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let rs = src_reg(message, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, rs, 0)?);
-                            }
-                            let publish = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&publish.to_le_bytes());
-                            let call = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_IROHA_HASH as u8,
-                            );
-                            code.extend_from_slice(&call.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                        Instr::Sm3Hash { dest, message }
+                        | Instr::Sha256Hash { dest, message }
+                        | Instr::Sha3Hash { dest, message }
+                        | Instr::Blake2b256Hash { dest, message }
+                        | Instr::Keccak256Hash { dest, message }
+                        | Instr::IrohaHash { dest, message } => {
+                            load_blob_to_x10(message, &mut code)?;
+                            let syscall = match instr {
+                                Instr::Sm3Hash { .. } => syscalls::SYSCALL_SM3_HASH,
+                                Instr::Sha256Hash { .. } => syscalls::SYSCALL_SHA256_HASH,
+                                Instr::Sha3Hash { .. } => syscalls::SYSCALL_SHA3_HASH,
+                                Instr::Blake2b256Hash { .. } => syscalls::SYSCALL_BLAKE2B256_HASH,
+                                Instr::Keccak256Hash { .. } => syscalls::SYSCALL_KECCAK256_HASH,
+                                Instr::IrohaHash { .. } => syscalls::SYSCALL_IROHA_HASH,
+                                _ => unreachable!(),
+                            };
+                            push_narrow_syscall(&mut code, syscall);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::Sm2Verify {
                             dest,
@@ -17629,44 +4800,19 @@ impl Compiler {
                             public_key,
                             distid,
                         } => {
-                            let publish = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            let load_blob_into_x10 =
-                                |code: &mut Vec<u8>,
-                                 fixups: &LiteralFixups,
-                                 temp: &ir::Temp|
-                                 -> Result<(), String> {
-                                    if let Some(bytes) = string_map.get(&(func_idx, *temp)) {
-                                        let key = DataKey(DataKind::Blob, bytes.clone());
-                                        emit_literal_load(code, fixups, 10, key);
-                                    } else {
-                                        let rs = src_reg(temp, scratch1, code)?;
-                                        push_word(code, encode_addi(10, rs, 0)?);
-                                    }
-                                    code.extend_from_slice(&publish.to_le_bytes());
-                                    Ok(())
-                                };
-                            load_blob_into_x10(&mut code, &fixups, signature)?;
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            load_blob_into_x10(&mut code, &fixups, public_key)?;
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
+                            load_blob_to_x10(signature, &mut code)?;
+                            push_move(&mut code, 11, 10);
+                            load_blob_to_x10(public_key, &mut code)?;
+                            push_move(&mut code, 12, 10);
                             if let Some(dist) = distid {
-                                load_blob_into_x10(&mut code, &fixups, dist)?;
-                                push_word(&mut code, encode_addi(13, 10, 0)?);
+                                load_blob_to_x10(dist, &mut code)?;
+                                push_move(&mut code, 13, 10);
                             } else {
-                                push_word(&mut code, encode_addi(13, 0, 0)?);
+                                push_move(&mut code, 13, 0);
                             }
-                            load_blob_into_x10(&mut code, &fixups, message)?;
-                            let call = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SM2_VERIFY as u8,
-                            );
-                            code.extend_from_slice(&call.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            load_blob_to_x10(message, &mut code)?;
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_SM2_VERIFY);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::VerifySignature {
                             dest,
@@ -17675,214 +4821,69 @@ impl Compiler {
                             public_key,
                             scheme,
                         } => {
-                            let publish = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            let load_blob_into_x10 =
-                                |code: &mut Vec<u8>,
-                                 fixups: &LiteralFixups,
-                                 temp: &ir::Temp|
-                                 -> Result<(), String> {
-                                    if let Some(bytes) = string_map.get(&(func_idx, *temp)) {
-                                        let key = DataKey(DataKind::Blob, bytes.clone());
-                                        emit_literal_load(code, fixups, 10, key);
-                                    } else {
-                                        let rs = src_reg(temp, scratch1, code)?;
-                                        push_word(code, encode_addi(10, rs, 0)?);
-                                    }
-                                    code.extend_from_slice(&publish.to_le_bytes());
-                                    Ok(())
-                                };
-                            load_blob_into_x10(&mut code, &fixups, signature)?;
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            load_blob_into_x10(&mut code, &fixups, public_key)?;
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
+                            load_blob_to_x10(signature, &mut code)?;
+                            push_move(&mut code, 11, 10);
+                            load_blob_to_x10(public_key, &mut code)?;
+                            push_move(&mut code, 12, 10);
                             let rs = src_reg(scheme, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(13, rs, 0)?);
-                            load_blob_into_x10(&mut code, &fixups, message)?;
-                            let call = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_VERIFY_SIGNATURE as u8,
-                            );
-                            code.extend_from_slice(&call.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            push_move(&mut code, 13, rs);
+                            load_blob_to_x10(message, &mut code)?;
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_VERIFY_SIGNATURE);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::Sm4GcmSeal {
                             dest,
                             key,
                             nonce,
                             aad,
-                            plaintext,
-                        } => {
-                            let publish = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            let publish_bytes = publish.to_le_bytes();
-                            let mut load_blob =
-                                |temp: &ir::Temp, target: Option<u8>| -> Result<(), String> {
-                                    if let Some(bytes) = string_map.get(&(func_idx, *temp)) {
-                                        let key = DataKey(DataKind::Blob, bytes.clone());
-                                        emit_literal_load(&mut code, &fixups, 10, key);
-                                    } else {
-                                        let rs = src_reg(temp, scratch1, &mut code)?;
-                                        push_word(&mut code, encode_addi(10, rs, 0)?);
-                                    }
-                                    code.extend_from_slice(&publish_bytes);
-                                    if let Some(rd) = target {
-                                        push_word(&mut code, encode_addi(rd, 10, 0)?);
-                                    }
-                                    Ok(())
-                                };
-                            load_blob(plaintext, Some(13))?;
-                            load_blob(aad, Some(12))?;
-                            load_blob(nonce, Some(11))?;
-                            load_blob(key, None)?;
-                            let call = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SM4_GCM_SEAL as u8,
-                            );
-                            code.extend_from_slice(&call.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            plaintext: input,
                         }
-                        Instr::Sm4GcmOpen {
+                        | Instr::Sm4GcmOpen {
                             dest,
                             key,
                             nonce,
                             aad,
-                            ciphertext_and_tag,
+                            ciphertext_and_tag: input,
                         } => {
-                            let publish = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            let publish_bytes = publish.to_le_bytes();
-                            let mut load_blob =
-                                |temp: &ir::Temp, target: Option<u8>| -> Result<(), String> {
-                                    if let Some(bytes) = string_map.get(&(func_idx, *temp)) {
-                                        let key = DataKey(DataKind::Blob, bytes.clone());
-                                        emit_literal_load(&mut code, &fixups, 10, key);
-                                    } else {
-                                        let rs = src_reg(temp, scratch1, &mut code)?;
-                                        push_word(&mut code, encode_addi(10, rs, 0)?);
-                                    }
-                                    code.extend_from_slice(&publish_bytes);
-                                    if let Some(rd) = target {
-                                        push_word(&mut code, encode_addi(rd, 10, 0)?);
-                                    }
-                                    Ok(())
-                                };
-                            load_blob(ciphertext_and_tag, Some(13))?;
-                            load_blob(aad, Some(12))?;
-                            load_blob(nonce, Some(11))?;
-                            load_blob(key, None)?;
-                            let call = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SM4_GCM_OPEN as u8,
-                            );
-                            code.extend_from_slice(&call.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            load_sm4_inputs(input, aad, nonce, key, &mut code)?;
+                            let syscall = match instr {
+                                Instr::Sm4GcmSeal { .. } => syscalls::SYSCALL_SM4_GCM_SEAL,
+                                Instr::Sm4GcmOpen { .. } => syscalls::SYSCALL_SM4_GCM_OPEN,
+                                _ => unreachable!(),
+                            };
+                            push_narrow_syscall(&mut code, syscall);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::Sm4CcmSeal {
                             dest,
                             key,
                             nonce,
                             aad,
-                            plaintext,
+                            plaintext: input,
                             tag_len,
-                        } => {
-                            let publish = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            let publish_bytes = publish.to_le_bytes();
-                            let mut load_blob =
-                                |temp: &ir::Temp, target: Option<u8>| -> Result<(), String> {
-                                    if let Some(bytes) = string_map.get(&(func_idx, *temp)) {
-                                        let key = DataKey(DataKind::Blob, bytes.clone());
-                                        emit_literal_load(&mut code, &fixups, 10, key);
-                                    } else {
-                                        let rs = src_reg(temp, scratch1, &mut code)?;
-                                        push_word(&mut code, encode_addi(10, rs, 0)?);
-                                    }
-                                    code.extend_from_slice(&publish_bytes);
-                                    if let Some(rd) = target {
-                                        push_word(&mut code, encode_addi(rd, 10, 0)?);
-                                    }
-                                    Ok(())
-                                };
-                            load_blob(plaintext, Some(13))?;
-                            load_blob(aad, Some(12))?;
-                            load_blob(nonce, Some(11))?;
-                            load_blob(key, None)?;
-                            if let Some(tlen) = tag_len {
-                                let rs = src_reg(tlen, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(14, rs, 0)?);
-                            } else {
-                                push_word(&mut code, encode_addi(14, 0, 0)?);
-                            }
-                            let call = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SM4_CCM_SEAL as u8,
-                            );
-                            code.extend_from_slice(&call.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
                         }
-                        Instr::Sm4CcmOpen {
+                        | Instr::Sm4CcmOpen {
                             dest,
                             key,
                             nonce,
                             aad,
-                            ciphertext_and_tag,
+                            ciphertext_and_tag: input,
                             tag_len,
                         } => {
-                            let publish = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            let publish_bytes = publish.to_le_bytes();
-                            let mut load_blob =
-                                |temp: &ir::Temp, target: Option<u8>| -> Result<(), String> {
-                                    if let Some(bytes) = string_map.get(&(func_idx, *temp)) {
-                                        let key = DataKey(DataKind::Blob, bytes.clone());
-                                        emit_literal_load(&mut code, &fixups, 10, key);
-                                    } else {
-                                        let rs = src_reg(temp, scratch1, &mut code)?;
-                                        push_word(&mut code, encode_addi(10, rs, 0)?);
-                                    }
-                                    code.extend_from_slice(&publish_bytes);
-                                    if let Some(rd) = target {
-                                        push_word(&mut code, encode_addi(rd, 10, 0)?);
-                                    }
-                                    Ok(())
-                                };
-                            load_blob(ciphertext_and_tag, Some(13))?;
-                            load_blob(aad, Some(12))?;
-                            load_blob(nonce, Some(11))?;
-                            load_blob(key, None)?;
+                            load_sm4_inputs(input, aad, nonce, key, &mut code)?;
                             if let Some(tlen) = tag_len {
                                 let rs = src_reg(tlen, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(14, rs, 0)?);
+                                push_move(&mut code, 14, rs);
                             } else {
-                                push_word(&mut code, encode_addi(14, 0, 0)?);
+                                push_move(&mut code, 14, 0);
                             }
-                            let call = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SM4_CCM_OPEN as u8,
-                            );
-                            code.extend_from_slice(&call.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            let syscall = match instr {
+                                Instr::Sm4CcmSeal { .. } => syscalls::SYSCALL_SM4_CCM_SEAL,
+                                Instr::Sm4CcmOpen { .. } => syscalls::SYSCALL_SM4_CCM_OPEN,
+                                _ => unreachable!(),
+                            };
+                            push_narrow_syscall(&mut code, syscall);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::AssertEq { left, right } => {
                             let rs1 = src_reg(left, scratch1, &mut code)?;
@@ -17890,22 +4891,14 @@ impl Compiler {
                             // Skip ABORT when the values are equal.
                             let skip_word = encode_branch_rv(0x0, rs1, rs2, 8)?;
                             push_word(&mut code, skip_word);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_ABORT as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_ABORT);
                         }
                         Instr::Assert { cond } => {
                             let rs = src_reg(cond, scratch1, &mut code)?;
                             // Skip ABORT when the condition is true (i.e., != 0).
                             let skip_word = encode_branch_rv(0x1, rs, 0, 8)?;
                             push_word(&mut code, skip_word);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_ABORT as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_ABORT);
                         }
                         Instr::AbortIf {
                             cond,
@@ -17918,26 +4911,18 @@ impl Compiler {
                             // over the error-code move and following syscall.
                             let skip_word = encode_branch_rv(0x0, rs, 0, 12)?;
                             push_word(&mut code, skip_word);
-                            push_word(&mut code, encode_addi(10, error_code, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_CONTRACT_ABORT as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            push_move(&mut code, 10, error_code);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_CONTRACT_ABORT);
                         }
                         Instr::Info { msg } => {
                             let r_msg = src_reg(msg, scratch1, &mut code)?;
                             // Move message to r10 and issue debug log syscall.
-                            push_word(&mut code, encode_addi(10, r_msg, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_DEBUG_LOG as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            push_move(&mut code, 10, r_msg);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_DEBUG_LOG);
                         }
                         Instr::DebugPrint { value } => {
                             let r_value = src_reg(value, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, r_value, 0)?);
+                            push_move(&mut code, 10, r_value);
                             push_syscall(&mut code, syscalls::SYSCALL_DEBUG_PRINT);
                         }
                         Instr::DebugLog { payload } => {
@@ -17952,7 +4937,7 @@ impl Compiler {
                                 );
                             } else {
                                 let r_payload = src_reg(payload, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r_payload, 0)?);
+                                push_move(&mut code, 10, r_payload);
                             }
                             push_syscall(&mut code, syscalls::SYSCALL_DEBUG_LOG);
                         }
@@ -17969,19 +4954,14 @@ impl Compiler {
                             code.extend_from_slice(&sys.to_le_bytes());
                             // Align x10 to the next 8-byte boundary: x10 = (x10 + 7) & !7
                             emit_addi(&mut code, 10, 10, 7);
-                            let andi = encoding::wide::encode_ri(
-                                instruction::wide::arithmetic::ANDI,
-                                10,
-                                10,
-                                -8,
-                            );
+                            let andi = encoding::wide::encode_ri(arith::ANDI, 10, 10, -8);
                             code.extend_from_slice(&andi.to_le_bytes());
                             // Zero-initialize the single key/value pair to keep Map::new deterministic.
                             emit_addi(&mut code, scratch1, 0, 0);
                             emit_store64(&mut code, &fixups, 10, scratch1, 0, scratch2)?;
                             emit_store64(&mut code, &fixups, 10, scratch1, 8, scratch2)?;
                             // dest = x10
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
+                            push_move(&mut code, rd, 10);
                             spill_back(dest, rd, spilled, imm, &mut code)?;
                         }
                         Instr::PointerFromString { .. } => {
@@ -18006,13 +4986,11 @@ impl Compiler {
                                     ));
                                 }
                                 let rs = src_reg(value, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, rs, 0)?);
+                                push_move(&mut code, 10, rs);
                             }
-                            code.extend_from_slice(&publish_tlv);
-                            code.extend_from_slice(&pointer_to_bytes);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            publish_tlv(&mut code);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_POINTER_TO_NORITO);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::PointerFromNorito { dest, blob, kind } => {
                             let type_id = pointer_type_for_kind(*kind).ok_or_else(|| {
@@ -18028,14 +5006,12 @@ impl Compiler {
                                 emit_literal_load(&mut code, &fixups, 10, key);
                             } else {
                                 let rs = src_reg(blob, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, rs, 0)?);
+                                push_move(&mut code, 10, rs);
                             }
-                            code.extend_from_slice(&publish_tlv);
+                            publish_tlv(&mut code);
                             emit_addi(&mut code, 11, 0, type_id as i64);
-                            code.extend_from_slice(&pointer_from_bytes);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_POINTER_FROM_NORITO);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::PointerEq { dest, left, right } => {
                             // Mirror both pointers into INPUT so TLV_EQ validates INPUT-resident TLVs.
@@ -18052,25 +5028,17 @@ impl Compiler {
                                     emit_literal_load(code, &fixups, target, key);
                                 } else {
                                     let rs = src_reg(temp, scratch, code)?;
-                                    push_word(code, encode_addi(target, rs, 0)?);
+                                    push_move(code, target, rs);
                                 }
                                 Ok(())
                             };
                             load_ptr(left, 10, scratch1, &mut code)?;
-                            code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
+                            publish_x10_to(&mut code, 11);
                             load_ptr(right, 10, scratch2, &mut code)?;
-                            code.extend_from_slice(&publish_tlv);
+                            publish_tlv(&mut code);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_TLV_EQ);
 
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_TLV_EQ as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::MapGet { dest, map, key } => {
                             // Minimal map layout: [0..8) key (u64), [8..16) value (u64)
@@ -18093,12 +5061,7 @@ impl Compiler {
 
                             if let Some(rflag) = flag_reg {
                                 emit_load64(&mut code, &fixups, rflag, rmap, 0, None)?;
-                                let eq = encoding::wide::encode_rr(
-                                    instruction::wide::arithmetic::SEQ,
-                                    rflag,
-                                    rflag,
-                                    rkey,
-                                );
+                                let eq = encoding::wide::encode_rr(arith::SEQ, rflag, rflag, rkey);
                                 push_word(&mut code, eq);
 
                                 let value_scratch = if rd == rmap {
@@ -18113,32 +5076,17 @@ impl Compiler {
                                 emit_load64(&mut code, &fixups, rd, rmap, 8, value_scratch)?;
                                 push_word(
                                     &mut code,
-                                    encoding::wide::encode_rr(
-                                        instruction::wide::arithmetic::MUL,
-                                        rd,
-                                        rd,
-                                        rflag,
-                                    ),
+                                    encoding::wide::encode_rr(arith::MUL, rd, rd, rflag),
                                 );
                             } else {
                                 // Fall back to using rd for the flag and reuse rkey (spilled) for value.
                                 emit_load64(&mut code, &fixups, rd, rmap, 0, None)?;
-                                let eq = encoding::wide::encode_rr(
-                                    instruction::wide::arithmetic::SEQ,
-                                    rd,
-                                    rd,
-                                    rkey,
-                                );
+                                let eq = encoding::wide::encode_rr(arith::SEQ, rd, rd, rkey);
                                 push_word(&mut code, eq);
                                 emit_load64(&mut code, &fixups, rkey, rmap, 8, None)?;
                                 push_word(
                                     &mut code,
-                                    encoding::wide::encode_rr(
-                                        instruction::wide::arithmetic::MUL,
-                                        rd,
-                                        rkey,
-                                        rd,
-                                    ),
+                                    encoding::wide::encode_rr(arith::MUL, rd, rkey, rd),
                                 );
                             }
                             spill_back(dest, rd, spilled, imm, &mut code)?;
@@ -18279,93 +5227,29 @@ impl Compiler {
                         Instr::StateGet { dest, path } => {
                             // Load framed StatePath bytes into x10; publish into INPUT;
                             // SCALL STATE_GET; move x10 to dest.
-                            if let Some(key) = state_path_literal_data_key(
-                                func_idx,
-                                *path,
-                                &string_map,
-                                &dataref_kind_map,
-                            )? {
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(path, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_STATE_GET as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            load_state_path_x10(path, &mut code)?;
+                            publish_tlv(&mut code);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_STATE_GET);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::StateSet { path, value } => {
                             // r10=&NoritoBytes(StatePath); r11=&NoritoBytes value;
                             // publish both to INPUT then SCALL.
-                            if let Some(key) = state_path_literal_data_key(
-                                func_idx,
-                                *path,
-                                &string_map,
-                                &dataref_kind_map,
-                            )? {
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(path, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
+                            load_state_path_x10(path, &mut code)?;
                             // Load value into r11
-                            if let Some(s) = string_map.get(&(func_idx, *value)) {
-                                let key = DataKey(DataKind::NoritoBytes, s.clone());
-                                emit_literal_load(&mut code, &fixups, 11, key);
-                            } else {
-                                let r = src_reg(value, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r, 0)?);
-                            }
+                            load_arg(value, 11, DataKind::NoritoBytes, scratch1, &mut code)?;
                             // Publish both; preserve published path for the final syscall.
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes()); // r10
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_STATE_SET as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            publish_tlv(&mut code); // r10
+                            push_move(&mut code, scratch2, 10);
+                            publish_register(&mut code, 11);
+                            push_move(&mut code, 10, scratch2);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_STATE_SET);
                         }
                         Instr::StateDel { path } => {
                             // r10=&NoritoBytes(StatePath); publish; SCALL.
-                            if let Some(key) = state_path_literal_data_key(
-                                func_idx,
-                                *path,
-                                &string_map,
-                                &dataref_kind_map,
-                            )? {
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(path, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_STATE_DEL as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            load_state_path_x10(path, &mut code)?;
+                            publish_tlv(&mut code);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_STATE_DEL);
                         }
                         Instr::StateKeys {
                             dest,
@@ -18374,30 +5258,14 @@ impl Compiler {
                             limit,
                             ..
                         } => {
-                            if let Some(key) = state_path_literal_data_key(
-                                func_idx,
-                                *prefix,
-                                &string_map,
-                                &dataref_kind_map,
-                            )? {
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(prefix, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
+                            load_state_path_x10(prefix, &mut code)?;
+                            publish_tlv(&mut code);
                             let offset_reg = src_reg(offset, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(11, offset_reg, 0)?);
+                            push_move(&mut code, 11, offset_reg);
                             let limit_reg = src_reg(limit, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(12, limit_reg, 0)?);
+                            push_move(&mut code, 12, limit_reg);
                             push_syscall(&mut code, syscalls::SYSCALL_STATE_KEYS);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::StateMapKeyAt {
                             dest,
@@ -18406,24 +5274,12 @@ impl Compiler {
                             index,
                         } => {
                             let page_reg = src_reg(page, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, page_reg, 0)?);
-                            if let Some(name) = string_map.get(&(func_idx, *base)) {
-                                emit_literal_load(
-                                    &mut code,
-                                    &fixups,
-                                    11,
-                                    DataKey(DataKind::Name, name.clone()),
-                                );
-                            } else {
-                                let base_reg = src_reg(base, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(11, base_reg, 0)?);
-                            }
+                            push_move(&mut code, 10, page_reg);
+                            load_arg(base, 11, DataKind::Name, scratch1, &mut code)?;
                             let index_reg = src_reg(index, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(12, index_reg, 0)?);
+                            push_move(&mut code, 12, index_reg);
                             push_syscall(&mut code, syscalls::SYSCALL_STATE_MAP_KEY_AT);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::StateValueEncode {
                             dest,
@@ -18478,7 +5334,7 @@ impl Compiler {
                                 );
                             } else {
                                 let schema_reg = src_reg(schema, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, schema_reg, 0)?);
+                                push_move(&mut code, 10, schema_reg);
                             }
                             emit_bounded_add(
                                 &mut code,
@@ -18490,137 +5346,41 @@ impl Compiler {
                             )?;
                             emit_addi(&mut code, 12, 0, words.len() as i64);
                             push_syscall(&mut code, syscalls::SYSCALL_STATE_VALUE_ENCODE);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
-                        Instr::StateHas { dest, path } => {
-                            if let Some(key) = state_path_literal_data_key(
-                                func_idx,
-                                *path,
-                                &string_map,
-                                &dataref_kind_map,
-                            )? {
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(path, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_syscall(&mut code, syscalls::SYSCALL_STATE_HAS);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::StateLen { dest, path } => {
-                            if let Some(key) = state_path_literal_data_key(
-                                func_idx,
-                                *path,
-                                &string_map,
-                                &dataref_kind_map,
-                            )? {
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(path, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_syscall(&mut code, syscalls::SYSCALL_STATE_LEN);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::StateCount { dest, prefix } => {
-                            if let Some(key) = state_path_literal_data_key(
-                                func_idx,
-                                *prefix,
-                                &string_map,
-                                &dataref_kind_map,
-                            )? {
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(prefix, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_syscall(&mut code, syscalls::SYSCALL_STATE_COUNT);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::DecodeInt { dest, blob } => {
-                            // r10=&NoritoBytes or &Blob; publish; SCALL; move to dest
-                            if let Some(s) = string_map.get(&(func_idx, *blob)) {
-                                let key = DataKey(DataKind::NoritoBytes, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(blob, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_DECODE_INT as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                        Instr::StateHas { dest, path }
+                        | Instr::StateLen { dest, path }
+                        | Instr::StateCount { dest, prefix: path } => {
+                            load_state_path_x10(path, &mut code)?;
+                            publish_tlv(&mut code);
+                            let syscall = match instr {
+                                Instr::StateHas { .. } => syscalls::SYSCALL_STATE_HAS,
+                                Instr::StateLen { .. } => syscalls::SYSCALL_STATE_LEN,
+                                _ => syscalls::SYSCALL_STATE_COUNT,
+                            };
+                            push_syscall(&mut code, syscall);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::EncodeInt { dest, value } => {
                             let rv = src_reg(value, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, rv, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_ENCODE_INT as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            push_move(&mut code, 10, rv);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_ENCODE_INT);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::IntFromI64 { dest, value } | Instr::IntFromU64 { dest, value } => {
                             let rv = src_reg(value, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, rv, 0)?);
+                            push_move(&mut code, 10, rv);
                             let syscall = match instr {
                                 Instr::IntFromI64 { .. } => syscalls::SYSCALL_INT_FROM_I64,
                                 Instr::IntFromU64 { .. } => syscalls::SYSCALL_INT_FROM_U64,
                                 _ => unreachable!("matched scalar-to-int conversions"),
                             };
                             push_syscall(&mut code, syscall);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::IntTryToI64 { dest, value } | Instr::IntTryToU64 { dest, value } => {
-                            if let Some(s) = string_map.get(&(func_idx, *value)) {
-                                let key = DataKey(DataKind::Int, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(value, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
+                            load_arg(value, 10, DataKind::Int, scratch1, &mut code)?;
+                            publish_tlv(&mut code);
                             let syscall = match instr {
                                 Instr::IntTryToI64 { .. } => syscalls::SYSCALL_INT_TRY_TO_I64,
                                 Instr::IntTryToU64 { .. } => syscalls::SYSCALL_INT_TRY_TO_U64,
@@ -18631,9 +5391,7 @@ impl Compiler {
                             // status. Fail closed before consuming the scalar result.
                             push_word(&mut code, encode_branch_rv(0x0, 11, 0, 8)?);
                             push_syscall(&mut code, syscalls::SYSCALL_ABORT);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::NumericConvert {
                             dest,
@@ -18641,49 +5399,19 @@ impl Compiler {
                             source,
                             destination,
                         } => {
-                            if let Some(s) = string_map.get(&(func_idx, *value)) {
-                                let data_kind = match source {
-                                    ir::WideNumericKind::Int => DataKind::Int,
-                                    ir::WideNumericKind::Decimal => DataKind::Decimal,
-                                    ir::WideNumericKind::Quantity => DataKind::Quantity,
-                                };
-                                let key = DataKey(data_kind, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(value, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            code.extend_from_slice(&publish_tlv);
-                            let (syscall, recoverable) = match (source, destination) {
-                                (ir::WideNumericKind::Int, ir::WideNumericKind::Decimal) => {
-                                    (syscalls::SYSCALL_DECIMAL_FROM_INT, false)
-                                }
-                                (ir::WideNumericKind::Int, ir::WideNumericKind::Quantity) => {
-                                    (syscalls::SYSCALL_QUANTITY_TRY_FROM_INT, true)
-                                }
-                                (ir::WideNumericKind::Decimal, ir::WideNumericKind::Int) => {
-                                    (syscalls::SYSCALL_DECIMAL_TRY_TO_INT_EXACT, true)
-                                }
-                                (ir::WideNumericKind::Decimal, ir::WideNumericKind::Quantity) => {
-                                    (syscalls::SYSCALL_QUANTITY_TRY_FROM_DECIMAL, true)
-                                }
-                                (ir::WideNumericKind::Quantity, ir::WideNumericKind::Decimal) => {
-                                    (syscalls::SYSCALL_QUANTITY_TO_DECIMAL, false)
-                                }
-                                _ => {
-                                    return Err(
-                                        "unsupported Kotodama numeric conversion".to_owned()
-                                    );
-                                }
+                            load_arg(value, 10, numeric_data_kind(*source), scratch1, &mut code)?;
+                            publish_tlv(&mut code);
+                            let Some((syscall, recoverable)) =
+                                numeric_conversion_syscall(*source, *destination)
+                            else {
+                                return Err("unsupported Kotodama numeric conversion".to_owned());
                             };
                             push_syscall(&mut code, syscall);
                             if recoverable {
                                 push_word(&mut code, encode_branch_rv(0x0, 11, 0, 8)?);
                                 push_syscall(&mut code, syscalls::SYSCALL_ABORT);
                             }
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::NumericTryConvert {
                             dest,
@@ -18691,70 +5419,29 @@ impl Compiler {
                             source,
                             destination,
                         } => {
-                            if let Some(s) = string_map.get(&(func_idx, *value)) {
-                                let data_kind = match source {
-                                    ir::WideNumericKind::Int => DataKind::Int,
-                                    ir::WideNumericKind::Decimal => DataKind::Decimal,
-                                    ir::WideNumericKind::Quantity => DataKind::Quantity,
-                                };
-                                emit_literal_load(
-                                    &mut code,
-                                    &fixups,
-                                    10,
-                                    DataKey(data_kind, s.clone()),
-                                );
-                            } else {
-                                let r = src_reg(value, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            code.extend_from_slice(&publish_tlv);
-                            let syscall = match (source, destination) {
-                                (ir::WideNumericKind::Int, ir::WideNumericKind::Quantity) => {
-                                    syscalls::SYSCALL_QUANTITY_TRY_FROM_INT
-                                }
-                                (ir::WideNumericKind::Decimal, ir::WideNumericKind::Quantity) => {
-                                    syscalls::SYSCALL_QUANTITY_TRY_FROM_DECIMAL
-                                }
-                                _ => {
-                                    return Err(
-                                        "unsupported recoverable Kotodama numeric conversion"
-                                            .to_owned(),
-                                    );
-                                }
+                            load_arg(value, 10, numeric_data_kind(*source), scratch1, &mut code)?;
+                            publish_tlv(&mut code);
+                            let Some((syscall, true)) =
+                                numeric_conversion_syscall(*source, *destination)
+                            else {
+                                return Err("unsupported recoverable Kotodama numeric conversion"
+                                    .to_owned());
                             };
                             push_syscall(&mut code, syscall);
                             let (result_reg, result_spilled, result_imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(result_reg, 10, 0)?);
+                            push_move(&mut code, result_reg, 10);
                             spill_back(dest, result_reg, result_spilled, result_imm, &mut code)?;
                         }
                         Instr::NumericStatus { dest } => {
                             let (status_reg, status_spilled, status_imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(status_reg, 11, 0)?);
+                            push_move(&mut code, status_reg, 11);
                             spill_back(dest, status_reg, status_spilled, status_imm, &mut code)?;
                         }
                         Instr::NumericNeg { dest, value, kind } => {
-                            if let Some(kind) = dataref_kind_map.get(&(func_idx, *value)).copied()
-                                && let Some(lit) = string_map.get(&(func_idx, *value)).cloned()
-                            {
-                                let key = data_key_for_pointer(kind, &lit);
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                if string_map.contains_key(&(func_idx, *value))
-                                    && !dataref_kind_map.contains_key(&(func_idx, *value))
-                                {
-                                    return Err(i18n::translate(
-                                        self.lang,
-                                        Message::SemanticError(
-                                            "numeric literal missing ABI metadata during numeric lowering",
-                                        ),
-                                    ));
-                                }
-                                let r = src_reg(value, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            code.extend_from_slice(&publish_tlv);
+                            load_numeric_arg(value, 10, scratch1, true, &mut code)?;
+                            publish_tlv(&mut code);
                             for register in 11..=14 {
-                                push_word(&mut code, encode_addi(register, 0, 0)?);
+                                push_move(&mut code, register, 0);
                             }
                             let syscall = match kind {
                                 ir::WideNumericKind::Int => syscalls::SYSCALL_INT_NEG,
@@ -18766,9 +5453,7 @@ impl Compiler {
                                 }
                             };
                             push_syscall(&mut code, syscall);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::NumericBinary {
                             dest,
@@ -18779,144 +5464,29 @@ impl Compiler {
                             right_kind,
                             result_kind,
                         } => {
-                            let load_ptr = |temp: &ir::Temp,
-                                            target: u8,
-                                            scratch: u8,
-                                            code: &mut Vec<u8>|
-                             -> Result<(), String> {
-                                if let Some(kind) =
-                                    dataref_kind_map.get(&(func_idx, *temp)).copied()
-                                    && let Some(lit) = string_map.get(&(func_idx, *temp)).cloned()
-                                {
-                                    let key = data_key_for_pointer(kind, &lit);
-                                    emit_literal_load(code, &fixups, target, key);
-                                } else {
-                                    if string_map.contains_key(&(func_idx, *temp))
-                                        && !dataref_kind_map.contains_key(&(func_idx, *temp))
-                                    {
-                                        return Err(i18n::translate(
-                                            self.lang,
-                                            Message::SemanticError(
-                                                "numeric literal missing ABI metadata during numeric lowering",
-                                            ),
-                                        ));
-                                    }
-                                    let rs = src_reg(temp, scratch, code)?;
-                                    push_word(code, encode_addi(target, rs, 0)?);
-                                }
-                                Ok(())
-                            };
                             // Load/publish lhs
-                            load_ptr(left, 10, scratch1, &mut code)?;
-                            code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
+                            load_numeric_arg(left, 10, scratch1, true, &mut code)?;
+                            publish_x10_to(&mut code, scratch2);
                             // Load/publish rhs
-                            load_ptr(right, 10, scratch1, &mut code)?;
-                            code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
+                            load_numeric_arg(right, 10, scratch1, true, &mut code)?;
+                            publish_x10_to(&mut code, 11);
                             // Restore lhs into r10
-                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
+                            push_move(&mut code, 10, scratch2);
                             for register in 12..=14 {
-                                push_word(&mut code, encode_addi(register, 0, 0)?);
+                                push_move(&mut code, register, 0);
                             }
-                            let num = match (left_kind, op, right_kind, result_kind) {
-                                (
-                                    ir::WideNumericKind::Int,
-                                    BinaryOp::Add,
-                                    ir::WideNumericKind::Int,
-                                    ir::WideNumericKind::Int,
-                                ) => syscalls::SYSCALL_INT_ADD,
-                                (
-                                    ir::WideNumericKind::Int,
-                                    BinaryOp::Sub,
-                                    ir::WideNumericKind::Int,
-                                    ir::WideNumericKind::Int,
-                                ) => syscalls::SYSCALL_INT_SUB,
-                                (
-                                    ir::WideNumericKind::Int,
-                                    BinaryOp::Mul,
-                                    ir::WideNumericKind::Int,
-                                    ir::WideNumericKind::Int,
-                                ) => syscalls::SYSCALL_INT_MUL,
-                                (
-                                    ir::WideNumericKind::Int,
-                                    BinaryOp::Div,
-                                    ir::WideNumericKind::Int,
-                                    ir::WideNumericKind::Int,
-                                ) => syscalls::SYSCALL_INT_DIV,
-                                (
-                                    ir::WideNumericKind::Int,
-                                    BinaryOp::Mod,
-                                    ir::WideNumericKind::Int,
-                                    ir::WideNumericKind::Int,
-                                ) => syscalls::SYSCALL_INT_REM,
-                                (
-                                    ir::WideNumericKind::Decimal,
-                                    BinaryOp::Add,
-                                    ir::WideNumericKind::Decimal,
-                                    ir::WideNumericKind::Decimal,
-                                ) => syscalls::SYSCALL_DECIMAL_ADD,
-                                (
-                                    ir::WideNumericKind::Decimal,
-                                    BinaryOp::Sub,
-                                    ir::WideNumericKind::Decimal,
-                                    ir::WideNumericKind::Decimal,
-                                ) => syscalls::SYSCALL_DECIMAL_SUB,
-                                (
-                                    ir::WideNumericKind::Decimal,
-                                    BinaryOp::Mul,
-                                    ir::WideNumericKind::Decimal,
-                                    ir::WideNumericKind::Decimal,
-                                ) => syscalls::SYSCALL_DECIMAL_MUL,
-                                (
-                                    ir::WideNumericKind::Decimal,
-                                    BinaryOp::Div,
-                                    ir::WideNumericKind::Decimal,
-                                    ir::WideNumericKind::Decimal,
-                                ) => syscalls::SYSCALL_DECIMAL_DIV_EXACT,
-                                (
-                                    ir::WideNumericKind::Quantity,
-                                    BinaryOp::Add,
-                                    ir::WideNumericKind::Quantity,
-                                    ir::WideNumericKind::Quantity,
-                                ) => syscalls::SYSCALL_QUANTITY_ADD,
-                                (
-                                    ir::WideNumericKind::Quantity,
-                                    BinaryOp::Sub,
-                                    ir::WideNumericKind::Quantity,
-                                    ir::WideNumericKind::Quantity,
-                                ) => syscalls::SYSCALL_QUANTITY_SUB,
-                                (
-                                    ir::WideNumericKind::Quantity,
-                                    BinaryOp::Mul,
-                                    ir::WideNumericKind::Decimal,
-                                    ir::WideNumericKind::Quantity,
-                                ) => syscalls::SYSCALL_QUANTITY_MUL_DECIMAL,
-                                (
-                                    ir::WideNumericKind::Quantity,
-                                    BinaryOp::Div,
-                                    ir::WideNumericKind::Decimal,
-                                    ir::WideNumericKind::Quantity,
-                                ) => syscalls::SYSCALL_QUANTITY_DIV_DECIMAL_EXACT,
-                                (
-                                    ir::WideNumericKind::Quantity,
-                                    BinaryOp::Div,
-                                    ir::WideNumericKind::Quantity,
-                                    ir::WideNumericKind::Decimal,
-                                ) => syscalls::SYSCALL_QUANTITY_RATIO_EXACT,
-                                _ => {
-                                    return Err(i18n::translate(
-                                        self.lang,
-                                        Message::SemanticError(
-                                            "numeric binary operands do not match the V1 operator matrix",
-                                        ),
-                                    ));
-                                }
+                            let Some(num) =
+                                numeric_binary_syscall(*left_kind, *op, *right_kind, *result_kind)
+                            else {
+                                return Err(i18n::translate(
+                                    self.lang,
+                                    Message::SemanticError(
+                                        "numeric binary operands do not match the V1 operator matrix",
+                                    ),
+                                ));
                             };
                             push_syscall(&mut code, num);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::NumericRound {
                             dest,
@@ -18927,40 +5497,16 @@ impl Compiler {
                             op,
                             ..
                         } => {
-                            let load_ptr = |temp: &ir::Temp,
-                                            target: u8,
-                                            scratch: u8,
-                                            code: &mut Vec<u8>|
-                             -> Result<(), String> {
-                                if let Some(kind) =
-                                    dataref_kind_map.get(&(func_idx, *temp)).copied()
-                                    && let Some(lit) = string_map.get(&(func_idx, *temp)).cloned()
-                                {
-                                    emit_literal_load(
-                                        code,
-                                        &fixups,
-                                        target,
-                                        data_key_for_pointer(kind, &lit),
-                                    );
-                                } else {
-                                    let rs = src_reg(temp, scratch, code)?;
-                                    push_word(code, encode_addi(target, rs, 0)?);
-                                }
-                                Ok(())
-                            };
-                            load_ptr(dividend, 10, scratch1, &mut code)?;
-                            code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
-                            load_ptr(divisor, 10, scratch1, &mut code)?;
-                            code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            load_ptr(scale, 10, scratch1, &mut code)?;
-                            code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(12, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
+                            load_numeric_arg(dividend, 10, scratch1, false, &mut code)?;
+                            publish_x10_to(&mut code, scratch2);
+                            load_numeric_arg(divisor, 10, scratch1, false, &mut code)?;
+                            publish_x10_to(&mut code, 11);
+                            load_numeric_arg(scale, 10, scratch1, false, &mut code)?;
+                            publish_x10_to(&mut code, 12);
+                            push_move(&mut code, 10, scratch2);
                             let rounding = src_reg(mode, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(13, rounding, 0)?);
-                            push_word(&mut code, encode_addi(14, 0, 0)?);
+                            push_move(&mut code, 13, rounding);
+                            push_move(&mut code, 14, 0);
                             let syscall = match op {
                                 ir::NumericRoundOp::DecimalDiv => {
                                     syscalls::SYSCALL_DECIMAL_DIV_ROUND
@@ -18973,9 +5519,7 @@ impl Compiler {
                                 }
                             };
                             push_syscall(&mut code, syscall);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::DecimalToInt {
                             dest,
@@ -18983,27 +5527,17 @@ impl Compiler {
                             mode,
                             op,
                         } => {
-                            if let Some(s) = string_map.get(&(func_idx, *value)) {
-                                emit_literal_load(
-                                    &mut code,
-                                    &fixups,
-                                    10,
-                                    DataKey(DataKind::Decimal, s.clone()),
-                                );
-                            } else {
-                                let source = src_reg(value, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, source, 0)?);
-                            }
-                            code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 0, 0)?);
-                            push_word(&mut code, encode_addi(12, 0, 0)?);
+                            load_arg(value, 10, DataKind::Decimal, scratch1, &mut code)?;
+                            publish_tlv(&mut code);
+                            push_move(&mut code, 11, 0);
+                            push_move(&mut code, 12, 0);
                             match (op, mode) {
                                 (ir::DecimalToIntOp::Truncate, None) => {
-                                    push_word(&mut code, encode_addi(13, 0, 0)?);
+                                    push_move(&mut code, 13, 0);
                                 }
                                 (ir::DecimalToIntOp::Round, Some(mode)) => {
                                     let rounding = src_reg(mode, scratch1, &mut code)?;
-                                    push_word(&mut code, encode_addi(13, rounding, 0)?);
+                                    push_move(&mut code, 13, rounding);
                                 }
                                 _ => {
                                     return Err(
@@ -19012,7 +5546,7 @@ impl Compiler {
                                     );
                                 }
                             }
-                            push_word(&mut code, encode_addi(14, 0, 0)?);
+                            push_move(&mut code, 14, 0);
                             push_syscall(
                                 &mut code,
                                 match op {
@@ -19026,9 +5560,7 @@ impl Compiler {
                             );
                             push_word(&mut code, encode_branch_rv(0x0, 11, 0, 8)?);
                             push_syscall(&mut code, syscalls::SYSCALL_ABORT);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::NumericCompare {
                             dest,
@@ -19037,108 +5569,21 @@ impl Compiler {
                             right,
                             kind,
                         } => {
-                            let load_ptr = |temp: &ir::Temp,
-                                            target: u8,
-                                            scratch: u8,
-                                            code: &mut Vec<u8>|
-                             -> Result<(), String> {
-                                if let Some(kind) =
-                                    dataref_kind_map.get(&(func_idx, *temp)).copied()
-                                    && let Some(lit) = string_map.get(&(func_idx, *temp)).cloned()
-                                {
-                                    let key = data_key_for_pointer(kind, &lit);
-                                    emit_literal_load(code, &fixups, target, key);
-                                } else {
-                                    if string_map.contains_key(&(func_idx, *temp))
-                                        && !dataref_kind_map.contains_key(&(func_idx, *temp))
-                                    {
-                                        return Err(i18n::translate(
-                                            self.lang,
-                                            Message::SemanticError(
-                                                "numeric literal missing ABI metadata during numeric lowering",
-                                            ),
-                                        ));
-                                    }
-                                    let rs = src_reg(temp, scratch, code)?;
-                                    push_word(code, encode_addi(target, rs, 0)?);
-                                }
-                                Ok(())
-                            };
-                            load_ptr(left, 10, scratch1, &mut code)?;
-                            code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
-                            load_ptr(right, 10, scratch1, &mut code)?;
-                            code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
-                            let num = match (kind, op) {
-                                (ir::WideNumericKind::Int, BinaryOp::Eq) => {
-                                    syscalls::SYSCALL_INT_EQ
-                                }
-                                (ir::WideNumericKind::Int, BinaryOp::Ne) => {
-                                    syscalls::SYSCALL_INT_NE
-                                }
-                                (ir::WideNumericKind::Int, BinaryOp::Lt) => {
-                                    syscalls::SYSCALL_INT_LT
-                                }
-                                (ir::WideNumericKind::Int, BinaryOp::Le) => {
-                                    syscalls::SYSCALL_INT_LE
-                                }
-                                (ir::WideNumericKind::Int, BinaryOp::Gt) => {
-                                    syscalls::SYSCALL_INT_GT
-                                }
-                                (ir::WideNumericKind::Int, BinaryOp::Ge) => {
-                                    syscalls::SYSCALL_INT_GE
-                                }
-                                (ir::WideNumericKind::Decimal, BinaryOp::Eq) => {
-                                    syscalls::SYSCALL_DECIMAL_EQ
-                                }
-                                (ir::WideNumericKind::Decimal, BinaryOp::Ne) => {
-                                    syscalls::SYSCALL_DECIMAL_NE
-                                }
-                                (ir::WideNumericKind::Decimal, BinaryOp::Lt) => {
-                                    syscalls::SYSCALL_DECIMAL_LT
-                                }
-                                (ir::WideNumericKind::Decimal, BinaryOp::Le) => {
-                                    syscalls::SYSCALL_DECIMAL_LE
-                                }
-                                (ir::WideNumericKind::Decimal, BinaryOp::Gt) => {
-                                    syscalls::SYSCALL_DECIMAL_GT
-                                }
-                                (ir::WideNumericKind::Decimal, BinaryOp::Ge) => {
-                                    syscalls::SYSCALL_DECIMAL_GE
-                                }
-                                (ir::WideNumericKind::Quantity, BinaryOp::Eq) => {
-                                    syscalls::SYSCALL_QUANTITY_EQ
-                                }
-                                (ir::WideNumericKind::Quantity, BinaryOp::Ne) => {
-                                    syscalls::SYSCALL_QUANTITY_NE
-                                }
-                                (ir::WideNumericKind::Quantity, BinaryOp::Lt) => {
-                                    syscalls::SYSCALL_QUANTITY_LT
-                                }
-                                (ir::WideNumericKind::Quantity, BinaryOp::Le) => {
-                                    syscalls::SYSCALL_QUANTITY_LE
-                                }
-                                (ir::WideNumericKind::Quantity, BinaryOp::Gt) => {
-                                    syscalls::SYSCALL_QUANTITY_GT
-                                }
-                                (ir::WideNumericKind::Quantity, BinaryOp::Ge) => {
-                                    syscalls::SYSCALL_QUANTITY_GE
-                                }
-                                _ => {
-                                    return Err(i18n::translate(
-                                        self.lang,
-                                        Message::SemanticError(
-                                            "numeric compare expects comparison operator",
-                                        ),
-                                    ));
-                                }
+                            load_numeric_arg(left, 10, scratch1, true, &mut code)?;
+                            publish_x10_to(&mut code, scratch2);
+                            load_numeric_arg(right, 10, scratch1, true, &mut code)?;
+                            publish_x10_to(&mut code, 11);
+                            push_move(&mut code, 10, scratch2);
+                            let Some(num) = numeric_compare_syscall(*kind, *op) else {
+                                return Err(i18n::translate(
+                                    self.lang,
+                                    Message::SemanticError(
+                                        "numeric compare expects comparison operator",
+                                    ),
+                                ));
                             };
                             push_syscall(&mut code, num);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::DirectHelperSyscall {
                             dest,
@@ -19166,13 +5611,11 @@ impl Compiler {
                                         scratch1
                                     };
                                     let r = src_reg(arg, scratch, &mut code)?;
-                                    push_word(&mut code, encode_addi(target, r, 0)?);
+                                    push_move(&mut code, target, r);
                                 }
                             }
                             push_syscall(&mut code, *syscall);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::StatePathFromName { dest, name } => {
                             // r10=&Name; publish; SCALL STATE_PATH_FROM_NAME;
@@ -19192,17 +5635,11 @@ impl Compiler {
                                 );
                             } else {
                                 let source = src_reg(name, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, source, 0)?);
+                                push_move(&mut code, 10, source);
                             }
-                            let publish = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&publish.to_le_bytes());
+                            publish_tlv(&mut code);
                             push_syscall(&mut code, syscalls::SYSCALL_STATE_PATH_FROM_NAME);
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::PathMapKeyNorito {
                             dest,
@@ -19211,96 +5648,16 @@ impl Compiler {
                         } => {
                             // r10=&Name base; publish; r11=&NoritoBytes blob; publish;
                             // SCALL BUILD_PATH_KEY_NORITO -> &NoritoBytes(StatePath).
-                            if let Some(s) = string_map.get(&(func_idx, *base)) {
-                                let kb = DataKey(DataKind::Name, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, kb);
-                            } else {
-                                let r = src_reg(base, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            if let Some(s) = string_map.get(&(func_idx, *key_blob)) {
-                                let kb = DataKey(DataKind::NoritoBytes, s.clone());
-                                emit_literal_load(&mut code, &fixups, 11, kb);
-                            } else {
-                                let r = src_reg(key_blob, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r, 0)?);
-                            }
+                            load_arg(base, 10, DataKind::Name, scratch1, &mut code)?;
+                            publish_tlv(&mut code);
+                            load_arg(key_blob, 11, DataKind::NoritoBytes, scratch1, &mut code)?;
                             // INPUT_PUBLISH_TLV always operates on r10, so preserve the published
                             // base pointer while mirroring the key blob through r10.
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, 11, 0)?);
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_BUILD_PATH_KEY_NORITO as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::JsonEncode { dest, json } => {
-                            // r10=&Json; publish; SCALL JSON_ENCODE; move r10
-                            if let Some(s) = string_map.get(&(func_idx, *json)) {
-                                let key = DataKey(DataKind::Json, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(json, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_JSON_ENCODE as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::JsonDecode { dest, blob } => {
-                            // r10=&NoritoBytes or &Blob; publish; SCALL JSON_DECODE; move
-                            if let Some(s) = string_map.get(&(func_idx, *blob)) {
-                                let key = DataKey(DataKind::NoritoBytes, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(blob, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_JSON_DECODE as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::JsonObject { dest } => {
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_JSON_OBJECT as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            push_move(&mut code, scratch2, 10);
+                            publish_register(&mut code, 11);
+                            push_move(&mut code, 10, scratch2);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_BUILD_PATH_KEY_NORITO);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::JsonSetInt {
                             dest,
@@ -19308,39 +5665,15 @@ impl Compiler {
                             key,
                             value,
                         } => {
-                            if let Some(s) = string_map.get(&(func_idx, *json)) {
-                                let key = DataKey(DataKind::Json, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(json, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
-                            if let Some(s) = string_map.get(&(func_idx, *key)) {
-                                let kb = DataKey(DataKind::Name, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, kb);
-                            } else {
-                                let r = src_reg(key, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
+                            load_arg(json, 10, DataKind::Json, scratch1, &mut code)?;
+                            publish_x10_to(&mut code, scratch2);
+                            load_arg(key, 10, DataKind::Name, scratch1, &mut code)?;
+                            publish_x10_to(&mut code, 11);
+                            push_move(&mut code, 10, scratch2);
                             let value_reg = src_reg(value, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(12, value_reg, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_JSON_SET_I64 as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            push_move(&mut code, 12, value_reg);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_JSON_SET_I64);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::JsonSetAccountId {
                             dest,
@@ -19371,48 +5704,26 @@ impl Compiler {
                                         ));
                                     }
                                     let rs = src_reg(temp, scratch, code)?;
-                                    push_word(code, encode_addi(target, rs, 0)?);
+                                    push_move(code, target, rs);
                                 }
                                 Ok(())
                             };
                             load_ptr(json, 10, scratch1, &mut code)?;
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
+                            publish_x10_to(&mut code, scratch2);
                             load_ptr(key, 10, scratch1, &mut code)?;
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
+                            publish_x10_to(&mut code, 11);
+                            push_move(&mut code, 10, scratch2);
                             load_ptr(value, 12, scratch1, &mut code)?;
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_JSON_SET_ACCOUNT_ID as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_JSON_SET_ACCOUNT_ID);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::TlvLen { dest, value } => {
                             // r10=&TLV; publish; SCALL TLV_LEN; move r10 (len) to dest
                             let r = src_reg(value, scratch1, &mut code)?;
-                            push_word(&mut code, encode_addi(10, r, 0)?);
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_TLV_LEN as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            push_move(&mut code, 10, r);
+                            publish_tlv(&mut code);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_TLV_LEN);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::JsonGetNumeric {
                             dest,
@@ -19420,33 +5731,7 @@ impl Compiler {
                             key,
                             kind,
                         } => {
-                            if let Some(s) = string_map.get(&(func_idx, *json)) {
-                                emit_literal_load(
-                                    &mut code,
-                                    &fixups,
-                                    10,
-                                    DataKey(DataKind::Json, s.clone()),
-                                );
-                            } else {
-                                let r = src_reg(json, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
-                            if let Some(s) = string_map.get(&(func_idx, *key)) {
-                                emit_literal_load(
-                                    &mut code,
-                                    &fixups,
-                                    10,
-                                    DataKey(DataKind::Name, s.clone()),
-                                );
-                            } else {
-                                let r = src_reg(key, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            code.extend_from_slice(&publish_tlv);
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
+                            load_json_key_inputs(json, key, &mut code)?;
                             push_syscall(
                                 &mut code,
                                 match kind {
@@ -19459,411 +5744,76 @@ impl Compiler {
                                     }
                                 },
                             );
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            store_x10_in_dest(dest, &mut code)?;
                         }
-                        Instr::JsonGetJson { dest, json, key } => {
-                            // JSON_GET_JSON returns one active-only Option<Json> handle in r10.
-                            if let Some(s) = string_map.get(&(func_idx, *json)) {
-                                let key = DataKey(DataKind::Json, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(json, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            // Both args must be in INPUT for pointer-ABI validation.
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
-                            if let Some(s) = string_map.get(&(func_idx, *key)) {
-                                let kb = DataKey(DataKind::Name, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, kb);
-                            } else {
-                                let r = src_reg(key, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_JSON_GET_JSON as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::JsonGetName { dest, json, key } => {
-                            // JSON_GET_NAME returns one active-only Option<Name> handle in r10.
-                            if let Some(s) = string_map.get(&(func_idx, *json)) {
-                                let key = DataKey(DataKind::Json, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(json, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            // Both args must be in INPUT for pointer-ABI validation.
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
-                            if let Some(s) = string_map.get(&(func_idx, *key)) {
-                                let kb = DataKey(DataKind::Name, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, kb);
-                            } else {
-                                let r = src_reg(key, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_JSON_GET_NAME as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::JsonGetAccountId { dest, json, key } => {
-                            // JSON_GET_ACCOUNT_ID returns one active-only Option<AccountId> handle in r10.
-                            if let Some(s) = string_map.get(&(func_idx, *json)) {
-                                let key = DataKey(DataKind::Json, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(json, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            // Both args must be in INPUT for pointer-ABI validation.
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
-                            if let Some(s) = string_map.get(&(func_idx, *key)) {
-                                let kb = DataKey(DataKind::Name, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, kb);
-                            } else {
-                                let r = src_reg(key, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_JSON_GET_ACCOUNT_ID as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::JsonGetAssetDefinitionId { dest, json, key } => {
-                            // JSON_GET_ASSET_DEFINITION_ID returns one active-only Option handle in r10.
-                            if let Some(s) = string_map.get(&(func_idx, *json)) {
-                                let key = DataKey(DataKind::Json, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(json, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
-                            if let Some(s) = string_map.get(&(func_idx, *key)) {
-                                let kb = DataKey(DataKind::Name, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, kb);
-                            } else {
-                                let r = src_reg(key, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_JSON_GET_ASSET_DEFINITION_ID as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::JsonGetNftId { dest, json, key } => {
-                            // JSON_GET_NFT_ID returns one active-only Option<NftId> handle in r10.
-                            if let Some(s) = string_map.get(&(func_idx, *json)) {
-                                let key = DataKey(DataKind::Json, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(json, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            // Both args must be in INPUT for pointer-ABI validation.
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
-                            if let Some(s) = string_map.get(&(func_idx, *key)) {
-                                let kb = DataKey(DataKind::Name, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, kb);
-                            } else {
-                                let r = src_reg(key, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_JSON_GET_NFT_ID as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::JsonGetBlobHex { dest, json, key } => {
-                            // JSON_GET_BLOB_HEX returns one active-only Option<bytes> handle in r10.
-                            if let Some(s) = string_map.get(&(func_idx, *json)) {
-                                let key = DataKey(DataKind::Json, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(json, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            // Both args must be in INPUT for pointer-ABI validation.
-                            push_word(&mut code, encode_addi(scratch2, 10, 0)?);
-                            if let Some(s) = string_map.get(&(func_idx, *key)) {
-                                let kb = DataKey(DataKind::Name, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, kb);
-                            } else {
-                                let r = src_reg(key, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch2, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_JSON_GET_BLOB_HEX as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-
-                        Instr::NameDecode { dest, blob } => {
-                            // r10=&NoritoBytes; publish; SCALL NAME_DECODE; move
-                            if let Some(s) = string_map.get(&(func_idx, *blob)) {
-                                let key = DataKey(DataKind::NoritoBytes, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(blob, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_NAME_DECODE as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                        Instr::JsonGetJson { dest, json, key }
+                        | Instr::JsonGetName { dest, json, key }
+                        | Instr::JsonGetAccountId { dest, json, key }
+                        | Instr::JsonGetAssetDefinitionId { dest, json, key }
+                        | Instr::JsonGetNftId { dest, json, key }
+                        | Instr::JsonGetBlobHex { dest, json, key } => {
+                            load_json_key_inputs(json, key, &mut code)?;
+                            let syscall = match instr {
+                                Instr::JsonGetJson { .. } => syscalls::SYSCALL_JSON_GET_JSON,
+                                Instr::JsonGetName { .. } => syscalls::SYSCALL_JSON_GET_NAME,
+                                Instr::JsonGetAccountId { .. } => {
+                                    syscalls::SYSCALL_JSON_GET_ACCOUNT_ID
+                                }
+                                Instr::JsonGetAssetDefinitionId { .. } => {
+                                    syscalls::SYSCALL_JSON_GET_ASSET_DEFINITION_ID
+                                }
+                                Instr::JsonGetNftId { .. } => syscalls::SYSCALL_JSON_GET_NFT_ID,
+                                Instr::JsonGetBlobHex { .. } => syscalls::SYSCALL_JSON_GET_BLOB_HEX,
+                                _ => unreachable!(),
+                            };
+                            push_narrow_syscall(&mut code, syscall);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::SchemaEncode { dest, schema, json } => {
                             // r10=&Name; publish; r11=&Json; publish; SCALL
-                            if let Some(s) = string_map.get(&(func_idx, *schema)) {
-                                let key = DataKey(DataKind::Name, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(schema, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(scratch1, 10, 0)?);
-                            if let Some(s) = string_map.get(&(func_idx, *json)) {
-                                let key = DataKey(DataKind::Json, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(json, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch1, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SCHEMA_ENCODE as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            load_arg(schema, 10, DataKind::Name, scratch1, &mut code)?;
+                            publish_x10_to(&mut code, scratch1);
+                            load_arg(json, 10, DataKind::Json, scratch2, &mut code)?;
+                            publish_x10_to(&mut code, 11);
+                            push_move(&mut code, 10, scratch1);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_SCHEMA_ENCODE);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::SchemaDecode { dest, schema, blob } => {
                             // r10=&Name; publish; r11=&NoritoBytes or &Blob; publish; SCALL
-                            if let Some(s) = string_map.get(&(func_idx, *schema)) {
-                                let key = DataKey(DataKind::Name, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(schema, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(scratch1, 10, 0)?);
-                            if let Some(s) = string_map.get(&(func_idx, *blob)) {
-                                let key = DataKey(DataKind::NoritoBytes, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(blob, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_word(&mut code, encode_addi(11, 10, 0)?);
-                            push_word(&mut code, encode_addi(10, scratch1, 0)?);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SCHEMA_DECODE as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            load_arg(schema, 10, DataKind::Name, scratch1, &mut code)?;
+                            publish_x10_to(&mut code, scratch1);
+                            load_arg(blob, 10, DataKind::NoritoBytes, scratch2, &mut code)?;
+                            publish_x10_to(&mut code, 11);
+                            push_move(&mut code, 10, scratch1);
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_SCHEMA_DECODE);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
-                        Instr::SchemaInfo { dest, schema } => {
-                            if let Some(s) = string_map.get(&(func_idx, *schema)) {
-                                let key = DataKey(DataKind::Name, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(schema, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_SCHEMA_INFO as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                        Instr::VrfVerify {
+                            dest,
+                            request: input,
                         }
-                        Instr::VrfVerify { dest, request } => {
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            if let Some(s) = string_map.get(&(func_idx, *request)) {
-                                let key = DataKey(DataKind::Blob, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(request, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            code.extend_from_slice(&pub_word.to_le_bytes());
+                        | Instr::VrfVerifyBatch { dest, batch: input } => {
+                            load_blob_to_x10(input, &mut code)?;
                             push_syscall(&mut code, syscalls::SYSCALL_NORMALIZE_NORITO_BYTES);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_VRF_VERIFY as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
-                        }
-                        Instr::VrfVerifyBatch { dest, batch } => {
-                            if let Some(s) = string_map.get(&(func_idx, *batch)) {
-                                let key = DataKey(DataKind::Blob, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(batch, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            push_syscall(&mut code, syscalls::SYSCALL_NORMALIZE_NORITO_BYTES);
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_VRF_VERIFY_BATCH as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                            let (rd, spilled, imm) = dst_reg(dest);
-                            push_word(&mut code, encode_addi(rd, 10, 0)?);
-                            spill_back(dest, rd, spilled, imm, &mut code)?;
+                            let syscall = match instr {
+                                Instr::VrfVerify { .. } => syscalls::SYSCALL_VRF_VERIFY,
+                                _ => syscalls::SYSCALL_VRF_VERIFY_BATCH,
+                            };
+                            push_syscall(&mut code, syscall);
+                            store_x10_in_dest(dest, &mut code)?;
                         }
                         Instr::AxtBegin { descriptor } => {
-                            if let Some(s) = string_map.get(&(func_idx, *descriptor)) {
-                                let key = DataKey(DataKind::AxtDescriptor, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(descriptor, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            code.extend_from_slice(&pub_word.to_le_bytes());
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_AXT_BEGIN as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            ptr_call(
+                                descriptor,
+                                DataKind::AxtDescriptor,
+                                syscalls::SYSCALL_AXT_BEGIN,
+                                &mut code,
+                            )?;
                         }
                         Instr::AxtTouch { dsid, manifest } => {
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            if let Some(s) = string_map.get(&(func_idx, *dsid)) {
-                                let key = DataKey(DataKind::DataSpaceId, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(dsid, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            code.extend_from_slice(&pub_word.to_le_bytes());
+                            load_arg(dsid, 10, DataKind::DataSpaceId, scratch1, &mut code)?;
+                            publish_tlv(&mut code);
                             if let Some(m) = manifest {
                                 if let Some(s) = string_map.get(&(func_idx, *m)) {
                                     if decode_axt_touch_manifest_literal(s).is_none() {
@@ -19879,66 +5829,32 @@ impl Compiler {
                                     emit_literal_load(&mut code, &fixups, 11, key);
                                 } else {
                                     let r = src_reg(m, scratch2, &mut code)?;
-                                    push_word(&mut code, encode_addi(11, r, 0)?);
+                                    push_move(&mut code, 11, r);
                                 }
-                                code.extend_from_slice(&pub_word.to_le_bytes());
+                                publish_tlv(&mut code);
                             } else {
-                                push_word(&mut code, encode_addi(11, 0, 0)?);
+                                push_move(&mut code, 11, 0);
                             }
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_AXT_TOUCH as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_AXT_TOUCH);
                         }
                         Instr::VerifyDsProof { dsid, proof } => {
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            if let Some(s) = string_map.get(&(func_idx, *dsid)) {
-                                let key = DataKey(DataKind::DataSpaceId, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(dsid, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            code.extend_from_slice(&pub_word.to_le_bytes());
+                            load_arg(dsid, 10, DataKind::DataSpaceId, scratch1, &mut code)?;
+                            publish_tlv(&mut code);
                             if let Some(p) = proof {
-                                if let Some(s) = string_map.get(&(func_idx, *p)) {
-                                    let key = DataKey(DataKind::ProofBlob, s.clone());
-                                    emit_literal_load(&mut code, &fixups, 11, key);
-                                } else {
-                                    let r = src_reg(p, scratch2, &mut code)?;
-                                    push_word(&mut code, encode_addi(11, r, 0)?);
-                                }
-                                code.extend_from_slice(&pub_word.to_le_bytes());
+                                load_arg(p, 11, DataKind::ProofBlob, scratch2, &mut code)?;
+                                publish_tlv(&mut code);
                             } else {
-                                push_word(&mut code, encode_addi(11, 0, 0)?);
+                                push_move(&mut code, 11, 0);
                             }
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_VERIFY_DS_PROOF as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_VERIFY_DS_PROOF);
                         }
                         Instr::UseAssetHandle {
                             handle,
                             intent,
                             proof,
                         } => {
-                            let pub_word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_INPUT_PUBLISH_TLV as u8,
-                            );
-                            if let Some(s) = string_map.get(&(func_idx, *handle)) {
-                                let key = DataKey(DataKind::AssetHandle, s.clone());
-                                emit_literal_load(&mut code, &fixups, 10, key);
-                            } else {
-                                let r = src_reg(handle, scratch1, &mut code)?;
-                                push_word(&mut code, encode_addi(10, r, 0)?);
-                            }
-                            code.extend_from_slice(&pub_word.to_le_bytes());
+                            load_arg(handle, 10, DataKind::AssetHandle, scratch1, &mut code)?;
+                            publish_tlv(&mut code);
                             if let Some(s) = string_map.get(&(func_idx, *intent)) {
                                 if decode_remote_spend_intent_literal(s).is_none() {
                                     let err = format!(
@@ -19953,33 +5869,16 @@ impl Compiler {
                                 emit_literal_load(&mut code, &fixups, 11, key);
                             } else {
                                 let r = src_reg(intent, scratch2, &mut code)?;
-                                push_word(&mut code, encode_addi(11, r, 0)?);
+                                push_move(&mut code, 11, r);
                             }
-                            code.extend_from_slice(&pub_word.to_le_bytes());
+                            publish_tlv(&mut code);
                             if let Some(p) = proof {
-                                if let Some(s) = string_map.get(&(func_idx, *p)) {
-                                    let key = DataKey(DataKind::ProofBlob, s.clone());
-                                    emit_literal_load(&mut code, &fixups, 12, key);
-                                } else {
-                                    let r = src_reg(p, scratchd, &mut code)?;
-                                    push_word(&mut code, encode_addi(12, r, 0)?);
-                                }
-                                code.extend_from_slice(&pub_word.to_le_bytes());
+                                load_arg(p, 12, DataKind::ProofBlob, scratchd, &mut code)?;
+                                publish_tlv(&mut code);
                             } else {
-                                push_word(&mut code, encode_addi(12, 0, 0)?);
+                                push_move(&mut code, 12, 0);
                             }
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_USE_ASSET_HANDLE as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
-                        }
-                        Instr::AxtCommit => {
-                            let word = encoding::wide::encode_sys(
-                                instruction::wide::system::SCALL,
-                                syscalls::SYSCALL_AXT_COMMIT as u8,
-                            );
-                            code.extend_from_slice(&word.to_le_bytes());
+                            push_narrow_syscall(&mut code, syscalls::SYSCALL_USE_ASSET_HANDLE);
                         }
                     }
                 }
@@ -19992,88 +5891,11 @@ impl Compiler {
                         if let Some(tmp) = ret {
                             emit_values_to_abi_registers(std::slice::from_ref(tmp), &mut code)?;
                         }
-                        if is_entry {
-                            push_word(&mut code, encoding::wide::encode_halt());
-                        } else {
-                            // Restore only state that this function actually saved.
-                            let sp = regalloc::SP_REG as u8;
-                            let scratch_base = if sp != scratch1 { scratch1 } else { scratch2 };
-                            for (idx, reg) in saved_regs.iter().copied().enumerate() {
-                                let offset = (save_base + idx * 8) as i64;
-                                emit_load64(
-                                    &mut code,
-                                    &fixups,
-                                    reg,
-                                    sp,
-                                    offset,
-                                    Some(scratch_base),
-                                )?;
-                            }
-                            if saves_return_address {
-                                let ld = encode_load64_rv(1, sp, 0)?;
-                                push_word(&mut code, ld);
-                            }
-                            if local_frame > 0 {
-                                emit_bounded_add(
-                                    &mut code,
-                                    &fixups,
-                                    sp,
-                                    sp,
-                                    local_frame as i64,
-                                    LITERAL_SHIFT_REG,
-                                )?;
-                            }
-                            // JALR x0, x1, 0
-                            let jalr = encoding::wide::encode_rr(
-                                instruction::wide::control::JALR,
-                                0,
-                                1,
-                                0,
-                            );
-                            push_word(&mut code, jalr);
-                        }
+                        emit_function_epilogue(&mut code)?;
                     }
                     Terminator::Return2(t0, t1) => {
                         emit_values_to_abi_registers(&[*t0, *t1], &mut code)?;
-                        if is_entry {
-                            push_word(&mut code, encoding::wide::encode_halt());
-                        } else {
-                            // Epilogue
-                            let sp = regalloc::SP_REG as u8;
-                            let scratch_base = if sp != scratch1 { scratch1 } else { scratch2 };
-                            for (idx, reg) in saved_regs.iter().copied().enumerate() {
-                                let offset = (save_base + idx * 8) as i64;
-                                emit_load64(
-                                    &mut code,
-                                    &fixups,
-                                    reg,
-                                    sp,
-                                    offset,
-                                    Some(scratch_base),
-                                )?;
-                            }
-                            if saves_return_address {
-                                let ld = encode_load64_rv(1, sp, 0)?;
-                                push_word(&mut code, ld);
-                            }
-                            if local_frame > 0 {
-                                emit_bounded_add(
-                                    &mut code,
-                                    &fixups,
-                                    sp,
-                                    sp,
-                                    local_frame as i64,
-                                    LITERAL_SHIFT_REG,
-                                )?;
-                            }
-                            let jalr = encoding::wide::encode_rr(
-                                instruction::wide::control::JALR,
-                                0,
-                                1,
-                                0,
-                            );
-                            push_word(&mut code, jalr);
-                        }
+                        emit_function_epilogue(&mut code)?;
                     }
                     Terminator::ReturnN(vals) => {
                         if vals.len() > regalloc::MAX_RETURN_VALUES {
@@ -20084,45 +5906,7 @@ impl Compiler {
                             ));
                         }
                         emit_values_to_abi_registers(vals, &mut code)?;
-                        if is_entry {
-                            push_word(&mut code, encoding::wide::encode_halt());
-                        } else {
-                            // Epilogue
-                            let sp = regalloc::SP_REG as u8;
-                            let scratch_base = if sp != scratch1 { scratch1 } else { scratch2 };
-                            for (idx, reg) in saved_regs.iter().copied().enumerate() {
-                                let offset = (save_base + idx * 8) as i64;
-                                emit_load64(
-                                    &mut code,
-                                    &fixups,
-                                    reg,
-                                    sp,
-                                    offset,
-                                    Some(scratch_base),
-                                )?;
-                            }
-                            if saves_return_address {
-                                let ld = encode_load64_rv(1, sp, 0)?;
-                                push_word(&mut code, ld);
-                            }
-                            if local_frame > 0 {
-                                emit_bounded_add(
-                                    &mut code,
-                                    &fixups,
-                                    sp,
-                                    sp,
-                                    local_frame as i64,
-                                    LITERAL_SHIFT_REG,
-                                )?;
-                            }
-                            let jalr = encoding::wide::encode_rr(
-                                instruction::wide::control::JALR,
-                                0,
-                                1,
-                                0,
-                            );
-                            push_word(&mut code, jalr);
-                        }
+                        emit_function_epilogue(&mut code)?;
                     }
                     Terminator::Jump(target) => {
                         if next_label != Some(*target) {
@@ -21188,10 +6972,6 @@ fn render_state_scan_hint(hint: Option<&StatePathHint>) -> Option<String> {
     }
 }
 
-fn insert_state_hint(keys: &mut IndexSet<String>, key: String) {
-    keys.insert(key);
-}
-
 fn state_path_for_norito_key(base: &str, raw: &str) -> Option<String> {
     let bytes = decode_hex_or_raw_bytes(raw).ok()?;
     if bytes.is_empty() || bytes.len() > syscalls::STATE_MAP_MAX_KEY_BYTES {
@@ -21209,6 +6989,61 @@ fn state_path_from_norito_literal(raw: &str) -> Option<String> {
     ivm_abi::codec::decode_canonical_norito::<StatePath>(&bytes)
         .ok()
         .map(|path| path.to_string())
+}
+
+fn record_derived_pointer_facts(
+    func_idx: usize,
+    instr: &ir::Instr,
+    string_map: &mut HashMap<(usize, ir::Temp), String>,
+    dataref_kind_map: &mut HashMap<(usize, ir::Temp), ir::DataRefKind>,
+    state_path_hints: &mut HashMap<(usize, ir::Temp), StatePathHint>,
+    norito_literal_map: &HashMap<(usize, ir::Temp), String>,
+) {
+    use ir::DataRefKind as DRK;
+
+    match instr {
+        ir::Instr::StatePathFromName { dest, name } => {
+            dataref_kind_map.insert((func_idx, *dest), DRK::NoritoBytes);
+            if let Some(StatePathHint::NameBase(base)) = state_path_hints.get(&(func_idx, *name)) {
+                state_path_hints.insert((func_idx, *dest), StatePathHint::Path(base.clone()));
+            }
+        }
+        ir::Instr::PointerToNorito { dest, value } => {
+            dataref_kind_map.insert((func_idx, *dest), DRK::NoritoBytes);
+            let encoded = dataref_kind_map
+                .get(&(func_idx, *value))
+                .zip(string_map.get(&(func_idx, *value)))
+                .and_then(|(&kind, raw)| encode_pointer_tlv_bytes(kind, raw));
+            if let Some(bytes) = encoded {
+                string_map.insert((func_idx, *dest), format!("0x{}", hex::encode(bytes)));
+            }
+        }
+        ir::Instr::PathMapKeyNorito {
+            dest,
+            base,
+            key_blob,
+        } => {
+            dataref_kind_map.insert((func_idx, *dest), DRK::NoritoBytes);
+            let Some(map_base) = state_path_hints
+                .get(&(func_idx, *base))
+                .and_then(StatePathHint::name_base)
+            else {
+                return;
+            };
+            let literal_path = string_map
+                .get(&(func_idx, *key_blob))
+                .filter(|_| dataref_kind_map.get(&(func_idx, *key_blob)) == Some(&DRK::NoritoBytes))
+                .and_then(|raw| state_path_for_norito_key(map_base, raw))
+                .or_else(|| {
+                    norito_literal_map
+                        .get(&(func_idx, *key_blob))
+                        .and_then(|raw| state_path_for_norito_key(map_base, raw))
+                });
+            let hint = literal_path.map_or(StatePathHint::DynamicMapChild, StatePathHint::Path);
+            state_path_hints.insert((func_idx, *dest), hint);
+        }
+        _ => {}
+    }
 }
 
 fn build_access_set_hints(
@@ -21692,6 +7527,30 @@ fn production_allows_incomplete_access_hints(skipped_reasons: &[String]) -> bool
         })
 }
 
+fn record_state_access_hint(
+    access_set: &mut AccessSets,
+    hint_diagnostics: &mut AccessHintDiagnostics,
+    hint_skips: &mut IndexSet<String>,
+    key: Option<String>,
+    write: bool,
+) {
+    if let Some(key) = key {
+        if write {
+            access_set.writes.insert(key);
+        } else {
+            access_set.reads.insert(key);
+        }
+        return;
+    }
+    hint_diagnostics.state_wildcards = hint_diagnostics.state_wildcards.saturating_add(1);
+    record_hint_skip(hint_skips, HINT_SKIP_DYNAMIC_STATE_PATH);
+    if write {
+        access_set.read_write(STATE_WILDCARD_KEY.to_owned());
+    } else {
+        access_set.reads.insert(STATE_WILDCARD_KEY.to_owned());
+    }
+}
+
 fn derive_state_access_hints(
     ir_prog: &ir::Program,
     state_path_hints: &HashMap<(usize, ir::Temp), StatePathHint>,
@@ -21710,75 +7569,46 @@ fn derive_state_access_hints(
                     | ir::Instr::StateHas { path, .. }
                     | ir::Instr::StateLen { path, .. } => {
                         debug_assert_eq!(coarse_access, BuiltinAccess::StateRead);
-                        if let Some(key) =
-                            render_state_value_hint(state_path_hints.get(&(func_idx, *path)))
-                        {
-                            insert_state_hint(&mut access_sets[func_idx].reads, key);
-                        } else {
-                            hint_diagnostics.state_wildcards =
-                                hint_diagnostics.state_wildcards.saturating_add(1);
-                            record_hint_skip(
-                                &mut hint_skips[func_idx],
-                                HINT_SKIP_DYNAMIC_STATE_PATH,
-                            );
-                            access_sets[func_idx]
-                                .reads
-                                .insert(STATE_WILDCARD_KEY.to_string());
-                        }
+                        record_state_access_hint(
+                            &mut access_sets[func_idx],
+                            hint_diagnostics,
+                            &mut hint_skips[func_idx],
+                            render_state_value_hint(state_path_hints.get(&(func_idx, *path))),
+                            false,
+                        );
                     }
                     ir::Instr::StateKeys { prefix, .. } | ir::Instr::StateCount { prefix, .. } => {
                         debug_assert_eq!(coarse_access, BuiltinAccess::StateRead);
-                        if let Some(key) =
-                            render_state_scan_hint(state_path_hints.get(&(func_idx, *prefix)))
-                        {
-                            insert_state_hint(&mut access_sets[func_idx].reads, key);
-                        } else {
-                            hint_diagnostics.state_wildcards =
-                                hint_diagnostics.state_wildcards.saturating_add(1);
-                            record_hint_skip(
-                                &mut hint_skips[func_idx],
-                                HINT_SKIP_DYNAMIC_STATE_PATH,
-                            );
-                            access_sets[func_idx]
-                                .reads
-                                .insert(STATE_WILDCARD_KEY.to_string());
-                        }
+                        record_state_access_hint(
+                            &mut access_sets[func_idx],
+                            hint_diagnostics,
+                            &mut hint_skips[func_idx],
+                            render_state_scan_hint(state_path_hints.get(&(func_idx, *prefix))),
+                            false,
+                        );
                     }
                     ir::Instr::StateSet { path, .. } | ir::Instr::StateDel { path } => {
                         debug_assert_eq!(coarse_access, BuiltinAccess::StateWrite);
-                        if let Some(key) =
-                            render_state_value_hint(state_path_hints.get(&(func_idx, *path)))
-                        {
-                            insert_state_hint(&mut access_sets[func_idx].writes, key);
-                        } else {
-                            hint_diagnostics.state_wildcards =
-                                hint_diagnostics.state_wildcards.saturating_add(1);
-                            record_hint_skip(
-                                &mut hint_skips[func_idx],
-                                HINT_SKIP_DYNAMIC_STATE_PATH,
-                            );
-                            access_sets[func_idx]
-                                .reads
-                                .insert(STATE_WILDCARD_KEY.to_string());
-                            access_sets[func_idx]
-                                .writes
-                                .insert(STATE_WILDCARD_KEY.to_string());
-                        }
+                        record_state_access_hint(
+                            &mut access_sets[func_idx],
+                            hint_diagnostics,
+                            &mut hint_skips[func_idx],
+                            render_state_value_hint(state_path_hints.get(&(func_idx, *path))),
+                            true,
+                        );
                     }
                     _ => {
                         debug_assert!(
                             false,
                             "state-classified IR instruction is missing state-hint derivation"
                         );
-                        hint_diagnostics.state_wildcards =
-                            hint_diagnostics.state_wildcards.saturating_add(1);
-                        record_hint_skip(&mut hint_skips[func_idx], HINT_SKIP_DYNAMIC_STATE_PATH);
-                        access_sets[func_idx]
-                            .reads
-                            .insert(STATE_WILDCARD_KEY.to_string());
-                        access_sets[func_idx]
-                            .writes
-                            .insert(STATE_WILDCARD_KEY.to_string());
+                        record_state_access_hint(
+                            &mut access_sets[func_idx],
+                            hint_diagnostics,
+                            &mut hint_skips[func_idx],
+                            None,
+                            true,
+                        );
                     }
                 }
             }
@@ -21814,16 +7644,14 @@ fn record_isi_access(
                 access_set.reads.insert(GLOBAL_WILDCARD_KEY.to_string());
             }
             BuiltinAccess::LedgerWrite | BuiltinAccess::Dynamic => {
-                access_set.reads.insert(GLOBAL_WILDCARD_KEY.to_string());
-                access_set.writes.insert(GLOBAL_WILDCARD_KEY.to_string());
+                access_set.read_write(GLOBAL_WILDCARD_KEY.to_string());
             }
             BuiltinAccess::None | BuiltinAccess::StateRead | BuiltinAccess::StateWrite => {
                 debug_assert!(
                     false,
                     "non-ledger IR access class reached world-access fallback"
                 );
-                access_set.reads.insert(GLOBAL_WILDCARD_KEY.to_string());
-                access_set.writes.insert(GLOBAL_WILDCARD_KEY.to_string());
+                access_set.read_write(GLOBAL_WILDCARD_KEY.to_string());
             }
         }
     };
@@ -22010,8 +7838,7 @@ fn record_isi_access(
                 func_idx,
                 *account,
             ) else {
-                access_set.reads.insert(ACCOUNT_WILDCARD_KEY.to_owned());
-                access_set.writes.insert(ACCOUNT_WILDCARD_KEY.to_owned());
+                access_set.read_write(ACCOUNT_WILDCARD_KEY.to_owned());
                 return;
             };
             add_account_hint_rw(access_set, &id);
@@ -22025,8 +7852,7 @@ fn record_isi_access(
                 func_idx,
                 *account,
             ) else {
-                access_set.reads.insert(ACCOUNT_WILDCARD_KEY.to_owned());
-                access_set.writes.insert(ACCOUNT_WILDCARD_KEY.to_owned());
+                access_set.read_write(ACCOUNT_WILDCARD_KEY.to_owned());
                 return;
             };
             add_account_hint_rw(access_set, &id);
@@ -22051,7 +7877,13 @@ fn record_isi_access(
             ) else {
                 return apply_fallback(access_set, hint_diagnostics, HINT_SKIP_OPAQUE_ISI);
             };
-            add_account_detail_hint_rw(access_set, &id, &key);
+            add_account_hint_r(access_set, &id);
+            access_set.read_write(match &id {
+                AccountAccessHint::Literal(id) => key_account_detail(id, &key),
+                AccountAccessHint::Authority => {
+                    format!("account.detail:{AUTHORITY_PLACEHOLDER}:{key}")
+                }
+            });
         }
         ir::Instr::CreateNft { nft, owner } => {
             if let Some(owner) =
@@ -22110,7 +7942,12 @@ fn record_isi_access(
             };
             add_account_hint_rw(access_set, &account);
             add_role_r(access_set, &role);
-            add_role_binding_hint_w(access_set, &account, &role);
+            access_set.writes.insert(match &account {
+                AccountAccessHint::Literal(account) => key_role_binding(account, &role),
+                AccountAccessHint::Authority => {
+                    format!("role.binding:{AUTHORITY_PLACEHOLDER}:{role}")
+                }
+            });
         }
         ir::Instr::GrantPermission { account, token }
         | ir::Instr::RevokePermission { account, token } => {
@@ -22238,7 +8075,12 @@ fn record_isi_access(
             let asset = parse_temp::<AssetDefinitionId>(string_map, func_idx, *asset);
             match (account, asset) {
                 (Some(account), Some(asset)) => {
-                    add_asset_r_for_account_hint(access_set, &asset, &account);
+                    access_set
+                        .reads
+                        .insert(key_asset_for_account_hint(&asset, &account));
+                    add_account_hint_r(access_set, &account);
+                    add_asset_def_domain_r_if_projected(access_set, &asset);
+                    add_asset_def_r(access_set, &asset);
                 }
                 _ => apply_fallback(access_set, hint_diagnostics, HINT_SKIP_OPAQUE_ISI),
             }
@@ -22321,7 +8163,7 @@ fn record_isi_access(
             let Some(peer) = peer_id_from_json_literal(raw) else {
                 return apply_fallback(access_set, hint_diagnostics, HINT_SKIP_OPAQUE_ISI);
             };
-            add_peer_rw(access_set, &peer);
+            access_set.read_write(format!("peer:{peer}"));
         }
         ir::Instr::SubscriptionBill => add_subscription_context_rw(access_set, "bill"),
         ir::Instr::SubscriptionRecordUsage => add_subscription_context_rw(access_set, "usage"),
@@ -22475,8 +8317,8 @@ fn record_zk_roots_get_access(raw: &str, access_set: &mut AccessSets) -> Option<
     let payload = decode_norito_literal_payload(raw)?;
     let request: ivm_abi::host_payload::RootsGetRequest =
         ivm_abi::codec::decode_canonical_norito(&payload).ok()?;
-    let asset = request.asset_id.parse().ok()?;
-    add_zk_asset_r(access_set, &asset);
+    let asset: AssetDefinitionId = request.asset_id.parse().ok()?;
+    access_set.reads.insert(key_zk_asset(&asset));
     Some(())
 }
 
@@ -22484,7 +8326,9 @@ fn record_zk_vote_get_tally_access(raw: &str, access_set: &mut AccessSets) -> Op
     let payload = decode_norito_literal_payload(raw)?;
     let request: ivm_abi::host_payload::VoteGetTallyRequest =
         ivm_abi::codec::decode_canonical_norito(&payload).ok()?;
-    add_zk_election_tally_r(access_set, &request.election_id);
+    access_set
+        .reads
+        .insert(format!("zk:election:{}:tally", request.election_id));
     Some(())
 }
 
@@ -22515,7 +8359,7 @@ fn record_smart_contract_lifecycle_access(
                 ivm_abi::codec::decode_canonical_norito(&payload).ok()?;
             let code_hash = request.manifest.code_hash.as_ref()?;
             add_contract_code_r(access_set, code_hash);
-            add_contract_manifest_rw(access_set, code_hash);
+            access_set.read_write(key_contract_manifest(code_hash));
         }
         syscalls::SYSCALL_REGISTER_SMART_CONTRACT_BYTES => {
             let request: DMScode::RegisterSmartContractBytes =
@@ -22527,15 +8371,17 @@ fn record_smart_contract_lifecycle_access(
                 ivm_abi::codec::decode_canonical_norito(&payload).ok()?;
             add_contract_code_r(access_set, &request.code_hash);
             add_contract_manifest_r(access_set, &request.code_hash);
-            add_contract_instance_rw(access_set, &request.contract_address);
-            add_contract_instance_code_hash_rw(access_set, &request.code_hash);
+            access_set.read_write(key_contract_instance(&request.contract_address));
+            access_set.read_write(key_contract_instance_code_hash(&request.code_hash));
         }
         syscalls::SYSCALL_REMOVE_SMART_CONTRACT_BYTES => {
             let request: DMScode::RemoveSmartContractBytes =
                 ivm_abi::codec::decode_canonical_norito(&payload).ok()?;
             add_contract_code_rw(access_set, &request.code_hash);
             add_contract_manifest_r(access_set, &request.code_hash);
-            add_contract_instance_code_hash_r(access_set, &request.code_hash);
+            access_set
+                .reads
+                .insert(key_contract_instance_code_hash(&request.code_hash));
         }
         _ => return None,
     }
@@ -22668,10 +8514,18 @@ fn record_soracloud_request_access(
     }
     match (&request.operation, &request.payload) {
         (Op::ReadCommittedState, Payload::ReadCommittedState(payload)) => {
-            add_soracloud_state_r(access_set, &payload.binding_name, &payload.state_key);
+            access_set.reads.insert(format!(
+                "soracloud:state:{}:{}",
+                payload.binding_name,
+                soracloud_host_path_key_segment(&payload.state_key)
+            ));
         }
         (Op::EmitStateMutation, Payload::EmitStateMutation(payload)) => {
-            add_soracloud_state_rw(access_set, &payload.binding_name, &payload.state_key);
+            access_set.read_write(format!(
+                "soracloud:state:{}:{}",
+                payload.binding_name,
+                soracloud_host_path_key_segment(&payload.state_key)
+            ));
         }
         (Op::EmitMailboxMessage, Payload::EmitMailboxMessage(payload)) => {
             access_set.writes.insert(format!(
@@ -22746,7 +8600,7 @@ fn soracloud_operation_for_syscall(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn submit_ballot_inline_instruction_literal(
+fn submit_ballot_inline_bytes(
     string_map: &HashMap<(usize, ir::Temp), String>,
     func_idx: usize,
     election_id: ir::Temp,
@@ -22755,20 +8609,30 @@ fn submit_ballot_inline_instruction_literal(
     backend: ir::Temp,
     proof: ir::Temp,
     vk: ir::Temp,
-) -> Option<String> {
+) -> Result<Vec<u8>, String> {
     use iroha_data_model::{
         isi::zk as DMZk,
         proof::{ProofAttachment, ProofBox, VerifyingKeyId},
     };
 
-    let literal = |temp| string_map.get(&(func_idx, temp)).cloned();
-    let eid = literal(election_id)?;
-    let backend_str = literal(backend)?;
-    let ct_bytes = decode_hex_or_raw_bytes(&literal(ciphertext)?).ok()?;
-    let nf_bytes = decode_hex_or_raw_bytes(&literal(nullifier)?).ok()?;
-    let null32: [u8; 32] = nf_bytes.try_into().ok()?;
-    let proof_bytes = decode_hex_or_raw_bytes(&literal(proof)?).ok()?;
-    let vk_ref = literal(vk)?;
+    let literal = |label, temp| {
+        string_map
+            .get(&(func_idx, temp))
+            .cloned()
+            .ok_or_else(|| format!("build_submit_ballot_inline requires literal {label}"))
+    };
+    let eid = literal("election_id", election_id)?;
+    let backend_str = literal("backend", backend)?;
+    let ct_bytes = decode_hex_or_raw_bytes(&literal("ciphertext", ciphertext)?)
+        .map_err(|error| format!("build_submit_ballot_inline ciphertext literal {error}"))?;
+    let nf_bytes = decode_hex_or_raw_bytes(&literal("nullifier", nullifier)?)
+        .map_err(|error| format!("build_submit_ballot_inline nullifier literal {error}"))?;
+    let null32: [u8; 32] = nf_bytes
+        .try_into()
+        .map_err(|_| "build_submit_ballot_inline nullifier must be 32 bytes".to_owned())?;
+    let proof_bytes = decode_hex_or_raw_bytes(&literal("proof", proof)?)
+        .map_err(|error| format!("build_submit_ballot_inline proof literal {error}"))?;
+    let vk_ref = literal("vk_ref", vk)?;
     let ballot_proof = ProofAttachment::new_ref(
         backend_str.clone(),
         ProofBox::new(backend_str.clone(), proof_bytes),
@@ -22780,9 +8644,8 @@ fn submit_ballot_inline_instruction_literal(
         ballot_proof,
         nullifier: null32,
     };
-    let boxed = InstructionBox::from(submit);
-    let bytes = ivm_abi::codec::encode_canonical_norito(&boxed).ok()?;
-    Some(format!("0x{}", hex::encode(bytes)))
+    ivm_abi::codec::encode_canonical_norito(&InstructionBox::from(submit))
+        .map_err(|error| format!("build_submit_ballot_inline encode InstructionBox: {error}"))
 }
 
 fn parse_unshield_public_amount(raw: &str) -> Result<iroha_primitives::numeric::Quantity, String> {
@@ -22806,7 +8669,7 @@ fn parse_unshield_public_amount(raw: &str) -> Result<iroha_primitives::numeric::
 }
 
 #[allow(clippy::too_many_arguments)]
-fn unshield_inline_instruction_literal(
+fn unshield_inline_bytes(
     string_map: &HashMap<(usize, ir::Temp), String>,
     func_idx: usize,
     asset: ir::Temp,
@@ -22817,27 +8680,43 @@ fn unshield_inline_instruction_literal(
     backend: ir::Temp,
     proof: ir::Temp,
     vk: ir::Temp,
-) -> Option<String> {
+) -> Result<Vec<u8>, String> {
     use iroha_data_model::{
         isi::zk as DMZk,
         proof::{ProofAttachment, ProofBox, VerifyingKeyId},
     };
 
-    let literal = |temp| string_map.get(&(func_idx, temp)).cloned();
-    let asset_id = AssetDefinitionId::parse_address_literal(&literal(asset)?).ok()?;
-    let account = AccountId::parse_encoded(&literal(to)?)
+    let literal = |label, temp| {
+        string_map
+            .get(&(func_idx, temp))
+            .cloned()
+            .ok_or_else(|| format!("build_unshield_inline requires literal {label}"))
+    };
+    let asset_literal = literal("asset", asset)?;
+    let asset_id = AssetDefinitionId::parse_address_literal(&asset_literal).map_err(|error| {
+        format!(
+            "build_unshield_inline invalid AssetDefinitionId literal `{asset_literal}`: {error}"
+        )
+    })?;
+    let account_literal = literal("to", to)?;
+    let account = AccountId::parse_encoded(&account_literal)
         .map(iroha_data_model::account::ParsedAccountId::into_account_id)
-        .ok()?;
-    let public_amount = parse_unshield_public_amount(&literal(amount)?).ok()?;
-    let inputs = decode_fixed32_chunks(&literal(inputs)?, "inputs", false).ok()?;
+        .map_err(|error| {
+            format!("build_unshield_inline invalid AccountId literal `{account_literal}`: {error}")
+        })?;
+    let public_amount = parse_unshield_public_amount(&literal("amount", amount)?)?;
+    let inputs = decode_fixed32_chunks(&literal("inputs", inputs)?, "inputs", false)
+        .map_err(|error| format!("build_unshield_inline {error}"))?;
     let outputs = if let Some(outputs) = outputs {
-        decode_fixed32_chunks(&literal(outputs)?, "outputs", true).ok()?
+        decode_fixed32_chunks(&literal("outputs", outputs)?, "outputs", true)
+            .map_err(|error| format!("build_unshield_inline {error}"))?
     } else {
         Vec::new()
     };
-    let backend_str = literal(backend)?;
-    let proof_bytes = decode_hex_or_raw_bytes(&literal(proof)?).ok()?;
-    let vk_ref = literal(vk)?;
+    let backend_str = literal("backend", backend)?;
+    let proof_bytes = decode_hex_or_raw_bytes(&literal("proof", proof)?)
+        .map_err(|error| format!("build_unshield_inline proof literal {error}"))?;
+    let vk_ref = literal("vk_ref", vk)?;
     let proof = ProofAttachment::new_ref(
         backend_str.clone(),
         ProofBox::new(backend_str.clone(), proof_bytes),
@@ -22852,9 +8731,8 @@ fn unshield_inline_instruction_literal(
         proof,
         root_hint: None,
     };
-    let boxed = InstructionBox::from(unshield);
-    let bytes = ivm_abi::codec::encode_canonical_norito(&boxed).ok()?;
-    Some(format!("0x{}", hex::encode(bytes)))
+    ivm_abi::codec::encode_canonical_norito(&InstructionBox::from(unshield))
+        .map_err(|error| format!("build_unshield_inline encode InstructionBox: {error}"))
 }
 
 fn record_instruction_box_access(
@@ -22868,15 +8746,24 @@ fn record_instruction_box_access(
     }
 
     if let Some(instr) = any.downcast_ref::<iroha_data_model::isi::zk::CreateElection>() {
-        add_zk_election_w(access_set, instr.election_id());
+        access_set
+            .writes
+            .insert(format!("zk:election:{}", instr.election_id()));
         return Some(());
     }
     if let Some(instr) = any.downcast_ref::<iroha_data_model::isi::zk::SubmitBallot>() {
-        add_zk_election_submit_w(access_set, instr.election_id());
+        access_set
+            .writes
+            .insert(format!("zk:election:{}:ciphertexts", instr.election_id()));
+        access_set
+            .writes
+            .insert(format!("zk:election:{}:nullifiers", instr.election_id()));
         return Some(());
     }
     if let Some(instr) = any.downcast_ref::<iroha_data_model::isi::zk::FinalizeElection>() {
-        add_zk_election_tally_w(access_set, instr.election_id());
+        access_set
+            .writes
+            .insert(format!("zk:election:{}:tally", instr.election_id()));
         return Some(());
     }
     if let Some(instr) = any.downcast_ref::<iroha_data_model::isi::zk::Unshield>() {
@@ -23030,7 +8917,7 @@ fn record_instruction_box_access(
                 add_nft_detail_rw(access_set, &s.object, &s.key);
             }
             SetKeyValueBox::Trigger(s) => {
-                access_set.reads.insert(key_trigger(&s.object));
+                access_set.reads.insert(entity_key("trigger", &s.object));
                 access_set
                     .writes
                     .insert(key_trigger_detail(&s.object, &s.key));
@@ -23054,7 +8941,7 @@ fn record_instruction_box_access(
                 add_nft_detail_rw(access_set, &r.object, &r.key);
             }
             RemoveKeyValueBox::Trigger(r) => {
-                access_set.reads.insert(key_trigger(&r.object));
+                access_set.reads.insert(entity_key("trigger", &r.object));
                 access_set
                     .writes
                     .insert(key_trigger_detail(&r.object, &r.key));
@@ -23133,10 +9020,10 @@ fn record_instruction_box_access(
     }
 
     if let Some(exe) = any.downcast_ref::<ExecuteTrigger>() {
-        access_set.reads.insert(key_trigger(&exe.trigger));
+        access_set.reads.insert(entity_key("trigger", &exe.trigger));
         access_set
             .writes
-            .insert(key_trigger_repetitions(&exe.trigger));
+            .insert(entity_key("trigger.repetitions", &exe.trigger));
         return Some(());
     }
 
@@ -23244,16 +9131,6 @@ fn parse_domain_temp(
 ) -> Option<iroha_data_model::domain::DomainId> {
     iroha_data_model::domain::DomainId::parse_fully_qualified(string_map.get(&(func_idx, temp))?)
         .ok()
-}
-
-fn parse_account_temp(
-    string_map: &HashMap<(usize, ir::Temp), String>,
-    func_idx: usize,
-    temp: ir::Temp,
-) -> Option<AccountId> {
-    AccountId::parse_encoded(string_map.get(&(func_idx, temp))?)
-        .ok()
-        .map(iroha_data_model::account::ParsedAccountId::into_account_id)
 }
 
 fn collect_function_return_literal_facts(
@@ -23461,7 +9338,10 @@ fn account_access_hint_for_temp(
     if authority_account_temps.contains(&(func_idx, temp)) {
         return Some(AccountAccessHint::Authority);
     }
-    parse_account_temp(string_map, func_idx, temp).map(AccountAccessHint::Literal)
+    AccountId::parse_encoded(string_map.get(&(func_idx, temp))?)
+        .ok()
+        .map(iroha_data_model::account::ParsedAccountId::into_account_id)
+        .map(AccountAccessHint::Literal)
 }
 
 fn permission_name_from_token(
@@ -23511,42 +9391,39 @@ fn trigger_id_from_json(raw: &str) -> Option<TriggerId> {
     }
 }
 
-fn key_account(id: &AccountId) -> String {
-    format!("account:{id}")
+fn entity_key(prefix: &str, id: &dyn std::fmt::Display) -> String {
+    format!("{prefix}:{id}")
+}
+
+fn key_asset(id: &AssetId) -> String {
+    entity_key("asset", id)
+}
+
+fn key_zk_asset(id: &AssetDefinitionId) -> String {
+    entity_key("zk_asset", id)
+}
+
+fn key_contract_manifest(code_hash: &iroha_crypto::Hash) -> String {
+    entity_key("contract.manifest", code_hash)
+}
+
+fn key_contract_code(code_hash: &iroha_crypto::Hash) -> String {
+    entity_key("contract.code", code_hash)
+}
+
+fn key_contract_instance(address: &iroha_data_model::smart_contract::ContractAddress) -> String {
+    entity_key("contract.instance", address)
+}
+
+fn key_contract_instance_code_hash(code_hash: &iroha_crypto::Hash) -> String {
+    entity_key("contract.instance.code_hash", code_hash)
 }
 
 fn key_account_hint(account: &AccountAccessHint) -> String {
     match account {
-        AccountAccessHint::Literal(id) => key_account(id),
+        AccountAccessHint::Literal(id) => entity_key("account", id),
         AccountAccessHint::Authority => AUTHORITY_ACCOUNT_KEY.to_owned(),
     }
-}
-
-fn key_domain(id: &DomainId) -> String {
-    format!("domain:{id}")
-}
-
-fn key_asset_def(id: &AssetDefinitionId) -> String {
-    format!("asset_def:{id}")
-}
-
-fn key_escrow_id(id: &EscrowId) -> String {
-    format!("escrow_id:{}", hex::encode(id.as_hash().as_ref()))
-}
-
-fn key_asset_escrow(id: &EscrowId) -> String {
-    format!("asset_escrow:{}", hex::encode(id.as_hash().as_ref()))
-}
-
-fn key_anonymous_asset_escrow(id: &EscrowId) -> String {
-    format!(
-        "anonymous_asset_escrow:{}",
-        hex::encode(id.as_hash().as_ref())
-    )
-}
-
-fn key_asset(id: &AssetId) -> String {
-    format!("asset:{id}")
 }
 
 fn key_asset_for_account_hint(
@@ -23567,34 +9444,22 @@ fn key_scoped_asset_for_account_hint(
     dataspace: iroha_data_model::nexus::DataSpaceId,
 ) -> String {
     match account {
-        AccountAccessHint::Literal(account) => key_asset(&AssetId::with_scope(
-            definition.clone(),
-            account.clone(),
-            AssetBalanceScope::Dataspace(dataspace),
-        )),
+        AccountAccessHint::Literal(account) => entity_key(
+            "asset",
+            &AssetId::with_scope(
+                definition.clone(),
+                account.clone(),
+                AssetBalanceScope::Dataspace(dataspace),
+            ),
+        ),
         AccountAccessHint::Authority => {
             format!("asset:{definition}:{AUTHORITY_PLACEHOLDER}:dataspace:{dataspace}")
         }
     }
 }
 
-fn key_nft(id: &NftId) -> String {
-    format!("nft:{id}")
-}
-
-fn key_role(id: &RoleId) -> String {
-    format!("role:{id}")
-}
-
 fn key_role_binding(account: &AccountId, role: &RoleId) -> String {
     format!("role.binding:{account}:{role}")
-}
-
-fn key_role_binding_hint(account: &AccountAccessHint, role: &RoleId) -> String {
-    match account {
-        AccountAccessHint::Literal(account) => key_role_binding(account, role),
-        AccountAccessHint::Authority => format!("role.binding:{AUTHORITY_PLACEHOLDER}:{role}"),
-    }
 }
 
 fn key_perm_account(account: &AccountId, perm: &str) -> String {
@@ -23608,18 +9473,6 @@ fn key_perm_account_hint(account: &AccountAccessHint, perm: &str) -> String {
     }
 }
 
-fn key_perm_role(role: &RoleId, perm: &str) -> String {
-    format!("perm.role:{role}:{perm}")
-}
-
-fn key_trigger(id: &TriggerId) -> String {
-    format!("trigger:{id}")
-}
-
-fn key_trigger_repetitions(id: &TriggerId) -> String {
-    format!("trigger.repetitions:{id}")
-}
-
 fn key_trigger_detail(id: &TriggerId, key: &Name) -> String {
     format!("trigger.detail:{id}:{key}")
 }
@@ -23628,45 +9481,9 @@ fn key_account_detail(id: &AccountId, key: &Name) -> String {
     format!("account.detail:{id}:{key}")
 }
 
-fn key_domain_detail(id: &DomainId, key: &Name) -> String {
-    format!("domain.detail:{id}:{key}")
-}
-
-fn key_asset_def_detail(id: &AssetDefinitionId, key: &Name) -> String {
-    format!("asset_def.detail:{id}:{key}")
-}
-
-fn key_zk_asset(id: &AssetDefinitionId) -> String {
-    format!("zk_asset:{id}")
-}
-
-fn key_peer(id: &iroha_data_model::peer::PeerId) -> String {
-    format!("peer:{id}")
-}
-
-fn key_contract_manifest(code_hash: &iroha_crypto::Hash) -> String {
-    format!("contract.manifest:{code_hash}")
-}
-
-fn key_contract_code(code_hash: &iroha_crypto::Hash) -> String {
-    format!("contract.code:{code_hash}")
-}
-
-fn key_contract_instance(address: &iroha_data_model::smart_contract::ContractAddress) -> String {
-    format!("contract.instance:{address}")
-}
-
-fn key_contract_instance_code_hash(code_hash: &iroha_crypto::Hash) -> String {
-    format!("contract.instance.code_hash:{code_hash}")
-}
-
-fn key_nft_detail(id: &NftId, key: &Name) -> String {
-    format!("nft.detail:{id}:{key}")
-}
-
 fn add_account_r(set: &mut AccessSets, id: &AccountId) {
     set.reads.insert(ACCOUNT_WILDCARD_KEY.to_string());
-    set.reads.insert(key_account(id));
+    set.reads.insert(entity_key("account", id));
 }
 
 fn add_account_hint_r(set: &mut AccessSets, account: &AccountAccessHint) {
@@ -23674,64 +9491,40 @@ fn add_account_hint_r(set: &mut AccessSets, account: &AccountAccessHint) {
 }
 
 fn add_domain_r(set: &mut AccessSets, id: &DomainId) {
-    set.reads.insert(key_domain(id));
+    set.reads.insert(entity_key("domain", id));
 }
 
 fn add_account_rw(set: &mut AccessSets, id: &AccountId) {
-    set.reads.insert(ACCOUNT_WILDCARD_KEY.to_string());
-    set.writes.insert(ACCOUNT_WILDCARD_KEY.to_string());
-    let key = key_account(id);
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
+    set.read_write(ACCOUNT_WILDCARD_KEY.to_string());
+    set.read_write(entity_key("account", id));
 }
 
 fn add_account_hint_rw(set: &mut AccessSets, account: &AccountAccessHint) {
-    let key = key_account_hint(account);
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
+    set.read_write(key_account_hint(account));
 }
 
 fn add_account_detail_rw(set: &mut AccessSets, id: &AccountId, key: &Name) {
     add_account_r(set, id);
-    let detail = key_account_detail(id, key);
-    set.reads.insert(detail.clone());
-    set.writes.insert(detail);
-}
-
-fn add_account_detail_hint_rw(set: &mut AccessSets, account: &AccountAccessHint, key: &Name) {
-    add_account_hint_r(set, account);
-    let detail = match account {
-        AccountAccessHint::Literal(id) => key_account_detail(id, key),
-        AccountAccessHint::Authority => format!("account.detail:{AUTHORITY_PLACEHOLDER}:{key}"),
-    };
-    set.reads.insert(detail.clone());
-    set.writes.insert(detail);
+    set.read_write(key_account_detail(id, key));
 }
 
 fn add_domain_rw(set: &mut AccessSets, id: &DomainId) {
-    let key = key_domain(id);
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
+    set.read_write(entity_key("domain", id));
 }
 
 fn add_domain_detail_rw(set: &mut AccessSets, id: &DomainId, key: &Name) {
     add_domain_r(set, id);
-    let detail = key_domain_detail(id, key);
-    set.reads.insert(detail.clone());
-    set.writes.insert(detail);
+    set.read_write(format!("domain.detail:{id}:{key}"));
 }
 
 fn add_asset_def_rw(set: &mut AccessSets, id: &AssetDefinitionId) {
-    set.reads.insert(ASSET_DEF_WILDCARD_KEY.to_string());
-    set.writes.insert(ASSET_DEF_WILDCARD_KEY.to_string());
-    let key = key_asset_def(id);
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
+    set.read_write(ASSET_DEF_WILDCARD_KEY.to_string());
+    set.read_write(entity_key("asset_def", id));
 }
 
 fn add_asset_def_r(set: &mut AccessSets, id: &AssetDefinitionId) {
     set.reads.insert(ASSET_DEF_WILDCARD_KEY.to_string());
-    set.reads.insert(key_asset_def(id));
+    set.reads.insert(entity_key("asset_def", id));
 }
 
 fn add_asset_def_domain_r_if_projected(set: &mut AccessSets, id: &AssetDefinitionId) {
@@ -23747,74 +9540,37 @@ fn add_asset_r(set: &mut AccessSets, id: &AssetId) {
     add_asset_def_r(set, id.definition());
 }
 
-fn add_asset_r_for_account_hint(
-    set: &mut AccessSets,
-    definition: &AssetDefinitionId,
-    account: &AccountAccessHint,
-) {
-    set.reads
-        .insert(key_asset_for_account_hint(definition, account));
-    add_account_hint_r(set, account);
-    add_asset_def_domain_r_if_projected(set, definition);
-    add_asset_def_r(set, definition);
-}
-
 fn add_asset_def_detail_rw(set: &mut AccessSets, id: &AssetDefinitionId, key: &Name) {
     add_asset_def_r(set, id);
-    let detail = key_asset_def_detail(id, key);
-    set.reads.insert(detail.clone());
-    set.writes.insert(detail);
+    set.read_write(format!("asset_def.detail:{id}:{key}"));
 }
 
 fn add_zk_asset_rw(set: &mut AccessSets, id: &AssetDefinitionId) {
-    let key = key_zk_asset(id);
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
-}
-
-fn add_zk_asset_r(set: &mut AccessSets, id: &AssetDefinitionId) {
-    set.reads.insert(key_zk_asset(id));
-}
-
-fn add_dynamic_zk_asset_rw(set: &mut AccessSets) {
-    set.reads.insert(ZK_ASSET_WILDCARD_KEY.to_string());
-    set.writes.insert(ZK_ASSET_WILDCARD_KEY.to_string());
+    set.read_write(key_zk_asset(id));
 }
 
 fn add_escrow_id_rw(set: &mut AccessSets, id: &EscrowId) {
-    let key = key_escrow_id(id);
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
+    set.read_write(format!("escrow_id:{}", hex::encode(id.as_hash().as_ref())));
 }
 
 fn add_asset_escrow_rw(set: &mut AccessSets, id: &EscrowId) {
     add_escrow_id_rw(set, id);
-    let key = key_asset_escrow(id);
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
+    set.read_write(format!(
+        "asset_escrow:{}",
+        hex::encode(id.as_hash().as_ref())
+    ));
 }
 
 fn add_anonymous_asset_escrow_rw(set: &mut AccessSets, id: &EscrowId) {
     add_escrow_id_rw(set, id);
-    let key = key_anonymous_asset_escrow(id);
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
-}
-
-fn add_peer_rw(set: &mut AccessSets, id: &iroha_data_model::peer::PeerId) {
-    let key = key_peer(id);
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
+    set.read_write(format!(
+        "anonymous_asset_escrow:{}",
+        hex::encode(id.as_hash().as_ref())
+    ));
 }
 
 fn add_contract_manifest_r(set: &mut AccessSets, code_hash: &iroha_crypto::Hash) {
     set.reads.insert(key_contract_manifest(code_hash));
-}
-
-fn add_contract_manifest_rw(set: &mut AccessSets, code_hash: &iroha_crypto::Hash) {
-    let key = key_contract_manifest(code_hash);
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
 }
 
 fn add_contract_code_r(set: &mut AccessSets, code_hash: &iroha_crypto::Hash) {
@@ -23822,56 +9578,12 @@ fn add_contract_code_r(set: &mut AccessSets, code_hash: &iroha_crypto::Hash) {
 }
 
 fn add_contract_code_rw(set: &mut AccessSets, code_hash: &iroha_crypto::Hash) {
-    let key = key_contract_code(code_hash);
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
-}
-
-fn add_contract_instance_rw(
-    set: &mut AccessSets,
-    address: &iroha_data_model::smart_contract::ContractAddress,
-) {
-    let key = key_contract_instance(address);
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
-}
-
-fn add_contract_instance_code_hash_r(set: &mut AccessSets, code_hash: &iroha_crypto::Hash) {
-    set.reads.insert(key_contract_instance_code_hash(code_hash));
-}
-
-fn add_contract_instance_code_hash_rw(set: &mut AccessSets, code_hash: &iroha_crypto::Hash) {
-    let key = key_contract_instance_code_hash(code_hash);
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
-}
-
-fn add_zk_election_w(set: &mut AccessSets, election_id: &str) {
-    set.writes.insert(format!("zk:election:{election_id}"));
-}
-
-fn add_zk_election_submit_w(set: &mut AccessSets, election_id: &str) {
-    set.writes
-        .insert(format!("zk:election:{election_id}:ciphertexts"));
-    set.writes
-        .insert(format!("zk:election:{election_id}:nullifiers"));
-}
-
-fn add_zk_election_tally_w(set: &mut AccessSets, election_id: &str) {
-    set.writes
-        .insert(format!("zk:election:{election_id}:tally"));
-}
-
-fn add_zk_election_tally_r(set: &mut AccessSets, election_id: &str) {
-    set.reads.insert(format!("zk:election:{election_id}:tally"));
+    set.read_write(key_contract_code(code_hash));
 }
 
 fn add_asset_rw(set: &mut AccessSets, id: &AssetId) {
-    set.reads.insert(ASSET_WILDCARD_KEY.to_string());
-    set.writes.insert(ASSET_WILDCARD_KEY.to_string());
-    let key = key_asset(id);
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
+    set.read_write(ASSET_WILDCARD_KEY.to_string());
+    set.read_write(key_asset(id));
     add_account_r(set, id.account());
     add_asset_def_domain_r_if_projected(set, id.definition());
     add_asset_def_r(set, id.definition());
@@ -23882,11 +9594,8 @@ fn add_asset_rw_for_account_hint(
     definition: &AssetDefinitionId,
     account: &AccountAccessHint,
 ) {
-    set.reads.insert(ASSET_WILDCARD_KEY.to_string());
-    set.writes.insert(ASSET_WILDCARD_KEY.to_string());
-    let key = key_asset_for_account_hint(definition, account);
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
+    set.read_write(ASSET_WILDCARD_KEY.to_string());
+    set.read_write(key_asset_for_account_hint(definition, account));
     add_account_hint_r(set, account);
     add_asset_def_domain_r_if_projected(set, definition);
     add_asset_def_r(set, definition);
@@ -23898,29 +9607,25 @@ fn add_scoped_asset_rw_for_account_hint(
     account: &AccountAccessHint,
     dataspace: iroha_data_model::nexus::DataSpaceId,
 ) {
-    set.reads.insert(ASSET_WILDCARD_KEY.to_string());
-    set.writes.insert(ASSET_WILDCARD_KEY.to_string());
-    let key = key_scoped_asset_for_account_hint(definition, account, dataspace);
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
+    set.read_write(ASSET_WILDCARD_KEY.to_string());
+    set.read_write(key_scoped_asset_for_account_hint(
+        definition, account, dataspace,
+    ));
     add_account_hint_r(set, account);
     add_asset_def_domain_r_if_projected(set, definition);
     add_asset_def_r(set, definition);
 }
 
 fn add_dynamic_asset_account_rw(set: &mut AccessSets, definition: &AssetDefinitionId) {
-    set.reads.insert(ASSET_WILDCARD_KEY.to_string());
-    set.writes.insert(ASSET_WILDCARD_KEY.to_string());
+    set.read_write(ASSET_WILDCARD_KEY.to_string());
     set.reads.insert(ACCOUNT_WILDCARD_KEY.to_string());
     add_asset_def_domain_r_if_projected(set, definition);
     add_asset_def_rw(set, definition);
 }
 
 fn add_dynamic_asset_definition_rw(set: &mut AccessSets) {
-    set.reads.insert(ASSET_WILDCARD_KEY.to_string());
-    set.writes.insert(ASSET_WILDCARD_KEY.to_string());
-    set.reads.insert(ASSET_DEF_WILDCARD_KEY.to_string());
-    set.writes.insert(ASSET_DEF_WILDCARD_KEY.to_string());
+    set.read_write(ASSET_WILDCARD_KEY.to_string());
+    set.read_write(ASSET_DEF_WILDCARD_KEY.to_string());
 }
 
 fn add_dynamic_asset_definition_rw_for_optional_account_hint(
@@ -23962,44 +9667,33 @@ fn add_scoped_asset_rw_for_optional_account_hint(
 
 fn add_nft_rw(set: &mut AccessSets, id: &NftId) {
     add_nft_coarse_rw(set);
-    let key = key_nft(id);
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
+    set.read_write(entity_key("nft", id));
 }
 
 fn add_nft_r(set: &mut AccessSets, id: &NftId) {
     set.reads.insert(NFT_COARSE_KEY.to_string());
-    set.reads.insert(key_nft(id));
+    set.reads.insert(entity_key("nft", id));
 }
 
 fn add_nft_coarse_rw(set: &mut AccessSets) {
-    set.reads.insert(NFT_COARSE_KEY.to_string());
-    set.writes.insert(NFT_COARSE_KEY.to_string());
+    set.read_write(NFT_COARSE_KEY.to_string());
 }
 
 fn add_nft_detail_rw(set: &mut AccessSets, id: &NftId, key: &Name) {
     add_nft_rw(set, id);
-    let detail = key_nft_detail(id, key);
-    set.reads.insert(detail.clone());
-    set.writes.insert(detail);
+    set.read_write(format!("nft.detail:{id}:{key}"));
 }
 
 fn add_role_rw(set: &mut AccessSets, id: &RoleId) {
-    let key = key_role(id);
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
+    set.read_write(entity_key("role", id));
 }
 
 fn add_role_r(set: &mut AccessSets, id: &RoleId) {
-    set.reads.insert(key_role(id));
+    set.reads.insert(entity_key("role", id));
 }
 
 fn add_role_binding_w(set: &mut AccessSets, account: &AccountId, role: &RoleId) {
     set.writes.insert(key_role_binding(account, role));
-}
-
-fn add_role_binding_hint_w(set: &mut AccessSets, account: &AccountAccessHint, role: &RoleId) {
-    set.writes.insert(key_role_binding_hint(account, role));
 }
 
 fn add_permission_account_w(set: &mut AccessSets, account: &AccountId, perm: &str) {
@@ -24011,29 +9705,11 @@ fn add_permission_account_hint_w(set: &mut AccessSets, account: &AccountAccessHi
 }
 
 fn add_permission_role_w(set: &mut AccessSets, role: &RoleId, perm: &str) {
-    set.writes.insert(key_perm_role(role, perm));
+    set.writes.insert(format!("perm.role:{role}:{perm}"));
 }
 
 fn add_subscription_context_rw(set: &mut AccessSets, kind: &str) {
-    let key = format!("subscription:trigger_context:{kind}");
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
-}
-
-fn add_soracloud_state_r(set: &mut AccessSets, binding: &Name, state_key: &str) {
-    set.reads.insert(format!(
-        "soracloud:state:{binding}:{}",
-        soracloud_host_path_key_segment(state_key)
-    ));
-}
-
-fn add_soracloud_state_rw(set: &mut AccessSets, binding: &Name, state_key: &str) {
-    let key = format!(
-        "soracloud:state:{binding}:{}",
-        soracloud_host_path_key_segment(state_key)
-    );
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
+    set.read_write(format!("subscription:trigger_context:{kind}"));
 }
 
 fn axt_dataspace_key(dsid: iroha_data_model::nexus::DataSpaceId) -> String {
@@ -24045,9 +9721,7 @@ fn add_axt_dataspace_r(set: &mut AccessSets, dsid: iroha_data_model::nexus::Data
 }
 
 fn add_axt_dataspace_rw(set: &mut AccessSets, dsid: iroha_data_model::nexus::DataSpaceId) {
-    let key = axt_dataspace_key(dsid);
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
+    set.read_write(axt_dataspace_key(dsid));
 }
 
 fn add_axt_touch_key_r(
@@ -24066,9 +9740,7 @@ fn add_axt_touch_key_rw(
     key: &str,
 ) {
     add_axt_dataspace_rw(set, dsid);
-    let key = format!("axt:dataspace:{}:{key}", dsid.as_u64());
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
+    set.read_write(format!("axt:dataspace:{}:{key}", dsid.as_u64()));
 }
 
 fn add_axt_touch_manifest_access(
@@ -24108,9 +9780,7 @@ fn add_asset_handle_access(
     let encoded = ivm_abi::codec::encode_canonical_norito(handle)
         .expect("AssetHandle encoding is infallible");
     let digest: [u8; 32] = iroha_crypto::Hash::new(&encoded).into();
-    let handle_key = format!("axt:asset_handle:{}", hex::encode(digest));
-    set.reads.insert(handle_key.clone());
-    set.writes.insert(handle_key);
+    set.read_write(format!("axt:asset_handle:{}", hex::encode(digest)));
     add_axt_dataspace_rw(set, intent.asset_dsid);
     if let Some(origin) = handle.subject.origin_dsid {
         add_axt_dataspace_rw(set, origin);
@@ -24118,10 +9788,8 @@ fn add_asset_handle_access(
 }
 
 fn add_trigger_rw(set: &mut AccessSets, id: &TriggerId) {
-    let key = key_trigger(id);
-    set.reads.insert(key.clone());
-    set.writes.insert(key);
-    set.writes.insert(key_trigger_repetitions(id));
+    set.read_write(entity_key("trigger", id));
+    set.writes.insert(entity_key("trigger.repetitions", id));
 }
 
 fn record_asset_escrow_open_access(
@@ -24130,8 +9798,7 @@ fn record_asset_escrow_open_access(
     asset_definition: Option<&AssetDefinitionId>,
 ) {
     add_asset_escrow_rw(set, escrow_id);
-    set.reads.insert(ACCOUNT_WILDCARD_KEY.to_string());
-    set.writes.insert(ACCOUNT_WILDCARD_KEY.to_string());
+    set.read_write(ACCOUNT_WILDCARD_KEY.to_string());
     if let Some(asset_definition) = asset_definition {
         add_asset_def_domain_r_if_projected(set, asset_definition);
         add_asset_rw_for_account_hint(set, asset_definition, &AccountAccessHint::Authority);
@@ -24170,7 +9837,7 @@ fn record_anonymous_asset_escrow_lifecycle_access(set: &mut AccessSets, escrow_i
 
 fn record_anonymous_asset_escrow_close_access(set: &mut AccessSets, escrow_id: &EscrowId) {
     add_anonymous_asset_escrow_rw(set, escrow_id);
-    add_dynamic_zk_asset_rw(set);
+    set.read_write(ZK_ASSET_WILDCARD_KEY.to_string());
 }
 
 fn classify_ir_access(instr: &ir::Instr) -> IrAccessClass {
@@ -24709,62 +10376,6 @@ fn entrypoint_kind_from_modifiers(modifiers: &FunctionModifiers) -> Option<Entry
         FunctionKind::Hajimari => Some(EntryPointKind::Hajimari),
         FunctionKind::Kaizen => Some(EntryPointKind::Kaizen),
         FunctionKind::Private => None,
-    }
-}
-
-pub mod test_helpers {
-    use super::*;
-
-    /// Trigger just the CallMulti guard in codegen with a fabricated IR function.
-    /// This avoids parsing/semantic stages and focuses on the emission error path.
-    pub fn try_emit_callmulti_guard_only(ret_arity: usize) -> Result<(), String> {
-        // Build a minimal IR function: one param, and a single CallMulti with `ret_arity` dests.
-        let arg = ir::Temp(0);
-        let mut dests = Vec::new();
-        for i in 0..ret_arity {
-            dests.push(ir::Temp(1 + i));
-        }
-        let bb = ir::BasicBlock {
-            label: ir::Label(0),
-            instrs: vec![
-                ir::Instr::LoadVar {
-                    dest: arg,
-                    name: "a".to_string(),
-                },
-                ir::Instr::CallMulti {
-                    callee: "g".to_string(),
-                    args: vec![arg],
-                    dests: dests.clone(),
-                },
-            ],
-            terminator: ir::Terminator::Return(None),
-        };
-        let func = ir::Function {
-            name: "f".to_string(),
-            params: vec!["a".to_string()],
-            blocks: vec![bb],
-            entry: ir::Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
-
-        // Allocate registers once to mimic real emission environment
-        let _alloc = regalloc::allocate(&func);
-        // Visit instructions and hit the CallMulti guard path identical to emission.
-        for bb in &func.blocks {
-            for instr in &bb.instrs {
-                if let ir::Instr::CallMulti { callee, dests, .. } = instr
-                    && dests.len() > regalloc::MAX_RETURN_VALUES
-                {
-                    return Err(format!(
-                        "too many return values in call to {}: {} > {}",
-                        callee,
-                        dests.len(),
-                        regalloc::MAX_RETURN_VALUES
-                    ));
-                }
-            }
-        }
-        Ok(())
     }
 }
 

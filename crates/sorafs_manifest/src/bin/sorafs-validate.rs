@@ -85,53 +85,158 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<ExitCode, CliError> {
     }
 }
 
+fn timestamp_or_now(timestamp: Option<u64>) -> Result<u64, CliError> {
+    timestamp
+        .or_else(unix_time_now)
+        .ok_or_else(|| CliError::Internal("system time is before the UNIX epoch".to_owned()))
+}
+
+fn finish_validation(
+    outcome: &ValidationOutcomeV1,
+    telemetry_out: Option<PathBuf>,
+    format: OutputFormat,
+) -> Result<ExitCode, CliError> {
+    if let Some(path) = telemetry_out {
+        write_json_outcome(&path, outcome)?;
+    }
+    print_outcome(outcome, format)?;
+    Ok(if outcome.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    })
+}
+
+fn finish_signed_validation(
+    output: &Path,
+    signed_bytes: &[u8],
+    outcome: &ValidationOutcomeV1,
+    telemetry_out: Option<PathBuf>,
+    format: OutputFormat,
+) -> Result<ExitCode, CliError> {
+    if outcome.is_ok() {
+        fs::write(output, signed_bytes)
+            .map_err(|err| CliError::Io(format!("failed to write {}: {err}", output.display())))?;
+    }
+    finish_validation(outcome, telemetry_out, format)
+}
+
+fn finish_invalid_validation(
+    outcome: &ValidationOutcomeV1,
+    telemetry_out: Option<PathBuf>,
+    format: OutputFormat,
+) -> Result<ExitCode, CliError> {
+    if let Some(path) = telemetry_out {
+        write_json_outcome(&path, outcome)?;
+    }
+    print_outcome(outcome, format)?;
+    Ok(ExitCode::from(2))
+}
+
+#[derive(Debug, Default)]
+struct ValidationOutputArgs {
+    generated_at: Option<u64>,
+    format: Option<OutputFormat>,
+    telemetry_out: Option<PathBuf>,
+}
+
+fn parse_validation_output_option(
+    args: &[String],
+    index: &mut usize,
+    output: &mut ValidationOutputArgs,
+) -> Result<bool, CliError> {
+    let arg = &args[*index];
+    if let Some(value) = arg.strip_prefix("--format=") {
+        output.format = Some(OutputFormat::parse(value)?);
+    } else if arg == "--format" {
+        *index += 1;
+        output.format = Some(OutputFormat::parse(require_value(
+            args, *index, "--format",
+        )?)?);
+    } else if let Some(value) = arg.strip_prefix("--telemetry-out=") {
+        output.telemetry_out = Some(PathBuf::from(value));
+    } else if arg == "--telemetry-out" {
+        *index += 1;
+        output.telemetry_out = Some(PathBuf::from(require_value(
+            args,
+            *index,
+            "--telemetry-out",
+        )?));
+    } else if let Some(value) = arg.strip_prefix("--generated-at=") {
+        output.generated_at = Some(parse_u64_flag(value, "--generated-at")?);
+    } else if arg == "--generated-at" {
+        *index += 1;
+        output.generated_at = Some(parse_u64_flag(
+            require_value(args, *index, "--generated-at")?,
+            "--generated-at",
+        )?);
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn parse_now_option(
+    args: &[String],
+    index: &mut usize,
+    now: &mut Option<u64>,
+) -> Result<bool, CliError> {
+    let arg = &args[*index];
+    if let Some(value) = arg.strip_prefix("--now=") {
+        *now = Some(parse_u64_flag(value, "--now")?);
+    } else if arg == "--now" {
+        *index += 1;
+        *now = Some(parse_u64_flag(
+            require_value(args, *index, "--now")?,
+            "--now",
+        )?);
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn parse_path_option(
+    args: &[String],
+    index: &mut usize,
+    flag: &str,
+) -> Result<Option<PathBuf>, CliError> {
+    let arg = &args[*index];
+    if arg == flag {
+        *index += 1;
+        Ok(Some(PathBuf::from(require_value(args, *index, flag)?)))
+    } else {
+        Ok(arg
+            .strip_prefix(flag)
+            .and_then(|suffix| suffix.strip_prefix('='))
+            .map(PathBuf::from))
+    }
+}
+
 fn run_advert(args: AdvertArgs) -> Result<ExitCode, CliError> {
     let input = args.input.ok_or(CliError::Config(
         "advert requires --input <path>".to_owned(),
     ))?;
-    let format = args.format.unwrap_or(OutputFormat::Table);
-    let now = match args.now {
-        Some(now) => now,
-        None => unix_time_now()
-            .ok_or_else(|| CliError::Internal("system time is before the UNIX epoch".to_owned()))?,
-    };
-    let generated_at = match args.generated_at {
-        Some(generated_at) => generated_at,
-        None => unix_time_now()
-            .ok_or_else(|| CliError::Internal("system time is before the UNIX epoch".to_owned()))?,
-    };
+    let format = args.output.format.unwrap_or(OutputFormat::Table);
+    let now = timestamp_or_now(args.now)?;
+    let generated_at = timestamp_or_now(args.output.generated_at)?;
 
     let bytes = read_cli_bytes_bounded(&input, PROVIDER_ADVERT_MAX_CANONICAL_BYTES_V1)?;
     let outcome =
         validate_provider_advert_bytes(&bytes, input.display().to_string(), now, generated_at);
-    if let Some(path) = args.telemetry_out {
-        write_json_outcome(&path, &outcome)?;
-    }
-    print_outcome(&outcome, format)?;
-
-    if outcome.is_ok() {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::from(2))
-    }
+    finish_validation(&outcome, args.output.telemetry_out, format)
 }
 
 fn run_admission(args: AdmissionArgs) -> Result<ExitCode, CliError> {
     let input = args.input.ok_or(CliError::Config(
         "admission requires --input <path> or --envelope <path>".to_owned(),
     ))?;
-    let format = args.format.unwrap_or(OutputFormat::Table);
-    let generated_at = match args.generated_at {
-        Some(generated_at) => generated_at,
-        None => unix_time_now()
-            .ok_or_else(|| CliError::Internal("system time is before the UNIX epoch".to_owned()))?,
-    };
+    let format = args.output.format.unwrap_or(OutputFormat::Table);
+    let generated_at = timestamp_or_now(args.output.generated_at)?;
 
-    let bytes = fs::read(&input)
-        .map_err(|err| CliError::Io(format!("failed to read {}: {err}", input.display())))?;
+    let bytes = read_cli_bytes(&input)?;
     let outcome = if let Some(renewal) = args.renewal {
-        let renewal_bytes = fs::read(&renewal)
-            .map_err(|err| CliError::Io(format!("failed to read {}: {err}", renewal.display())))?;
+        let renewal_bytes = read_cli_bytes(&renewal)?;
         validate_provider_admission_renewal_bytes(
             &bytes,
             &renewal_bytes,
@@ -140,9 +245,7 @@ fn run_admission(args: AdmissionArgs) -> Result<ExitCode, CliError> {
             generated_at,
         )
     } else if let Some(revocation) = args.revocation {
-        let revocation_bytes = fs::read(&revocation).map_err(|err| {
-            CliError::Io(format!("failed to read {}: {err}", revocation.display()))
-        })?;
+        let revocation_bytes = read_cli_bytes(&revocation)?;
         validate_provider_admission_revocation_bytes(
             &bytes,
             &revocation_bytes,
@@ -157,46 +260,23 @@ fn run_admission(args: AdmissionArgs) -> Result<ExitCode, CliError> {
             generated_at,
         )
     };
-    if let Some(path) = args.telemetry_out {
-        write_json_outcome(&path, &outcome)?;
-    }
-    print_outcome(&outcome, format)?;
-
-    if outcome.is_ok() {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::from(2))
-    }
+    finish_validation(&outcome, args.output.telemetry_out, format)
 }
 
 fn run_order(args: OrderArgs) -> Result<ExitCode, CliError> {
     let input = args.order.ok_or(CliError::Config(
         "order requires --order <path> or --signed-order <path>".to_owned(),
     ))?;
-    let format = args.format.unwrap_or(OutputFormat::Table);
-    let generated_at = match args.generated_at {
-        Some(generated_at) => generated_at,
-        None => unix_time_now()
-            .ok_or_else(|| CliError::Internal("system time is before the UNIX epoch".to_owned()))?,
-    };
+    let format = args.output.format.unwrap_or(OutputFormat::Table);
+    let generated_at = timestamp_or_now(args.output.generated_at)?;
 
-    let bytes = fs::read(&input)
-        .map_err(|err| CliError::Io(format!("failed to read {}: {err}", input.display())))?;
+    let bytes = read_cli_bytes(&input)?;
     let outcome = if args.signed {
         validate_signed_replication_order_bytes(&bytes, input.display().to_string(), generated_at)
     } else {
         validate_replication_order_bytes(&bytes, input.display().to_string(), generated_at)
     };
-    if let Some(path) = args.telemetry_out {
-        write_json_outcome(&path, &outcome)?;
-    }
-    print_outcome(&outcome, format)?;
-
-    if outcome.is_ok() {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::from(2))
-    }
+    finish_validation(&outcome, args.output.telemetry_out, format)
 }
 
 fn run_orderbook(args: OrderbookArgs) -> Result<ExitCode, CliError> {
@@ -207,26 +287,13 @@ fn run_orderbook(args: OrderbookArgs) -> Result<ExitCode, CliError> {
         "orderbook requires --kind <payload-kind> unless a payload alias such as --receipt is used"
             .to_owned(),
     ))?;
-    let format = args.format.unwrap_or(OutputFormat::Table);
-    let generated_at = match args.generated_at {
-        Some(generated_at) => generated_at,
-        None => unix_time_now()
-            .ok_or_else(|| CliError::Internal("system time is before the UNIX epoch".to_owned()))?,
-    };
+    let format = args.output.format.unwrap_or(OutputFormat::Table);
+    let generated_at = timestamp_or_now(args.output.generated_at)?;
 
     let bytes = read_cli_bytes_bounded(&input, ORDERBOOK_PAYLOAD_MAX_CANONICAL_BYTES_V1)?;
     let outcome =
         validate_orderbook_payload_bytes(kind, &bytes, input.display().to_string(), generated_at);
-    if let Some(path) = args.telemetry_out {
-        write_json_outcome(&path, &outcome)?;
-    }
-    print_outcome(&outcome, format)?;
-
-    if outcome.is_ok() {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::from(2))
-    }
+    finish_validation(&outcome, args.output.telemetry_out, format)
 }
 
 fn run_pop(args: PopArgs) -> Result<ExitCode, CliError> {
@@ -237,27 +304,13 @@ fn run_pop(args: PopArgs) -> Result<ExitCode, CliError> {
         "pop requires --kind <payload-kind> unless a payload alias such as --credential is used"
             .to_owned(),
     ))?;
-    let format = args.format.unwrap_or(OutputFormat::Table);
-    let generated_at = match args.generated_at {
-        Some(generated_at) => generated_at,
-        None => unix_time_now()
-            .ok_or_else(|| CliError::Internal("system time is before the UNIX epoch".to_owned()))?,
-    };
+    let format = args.output.format.unwrap_or(OutputFormat::Table);
+    let generated_at = timestamp_or_now(args.output.generated_at)?;
 
-    let bytes = fs::read(&input)
-        .map_err(|err| CliError::Io(format!("failed to read {}: {err}", input.display())))?;
+    let bytes = read_cli_bytes(&input)?;
     let outcome =
         validate_pop_payload_bytes(kind, &bytes, input.display().to_string(), generated_at);
-    if let Some(path) = args.telemetry_out {
-        write_json_outcome(&path, &outcome)?;
-    }
-    print_outcome(&outcome, format)?;
-
-    if outcome.is_ok() {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::from(2))
-    }
+    finish_validation(&outcome, args.output.telemetry_out, format)
 }
 
 fn run_hedging(args: HedgingArgs) -> Result<ExitCode, CliError> {
@@ -268,36 +321,18 @@ fn run_hedging(args: HedgingArgs) -> Result<ExitCode, CliError> {
         "hedging requires --kind <payload-kind> unless a payload alias such as --statement is used"
             .to_owned(),
     ))?;
-    let format = args.format.unwrap_or(OutputFormat::Table);
-    let generated_at = match args.generated_at {
-        Some(generated_at) => generated_at,
-        None => unix_time_now()
-            .ok_or_else(|| CliError::Internal("system time is before the UNIX epoch".to_owned()))?,
-    };
+    let format = args.output.format.unwrap_or(OutputFormat::Table);
+    let generated_at = timestamp_or_now(args.output.generated_at)?;
 
-    let bytes = fs::read(&input)
-        .map_err(|err| CliError::Io(format!("failed to read {}: {err}", input.display())))?;
+    let bytes = read_cli_bytes(&input)?;
     let outcome =
         validate_hedging_payload_bytes(kind, &bytes, input.display().to_string(), generated_at);
-    if let Some(path) = args.telemetry_out {
-        write_json_outcome(&path, &outcome)?;
-    }
-    print_outcome(&outcome, format)?;
-
-    if outcome.is_ok() {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::from(2))
-    }
+    finish_validation(&outcome, args.output.telemetry_out, format)
 }
 
 fn run_pdp(args: PdpArgs) -> Result<ExitCode, CliError> {
-    let format = args.format.unwrap_or(OutputFormat::Table);
-    let generated_at = match args.generated_at {
-        Some(generated_at) => generated_at,
-        None => unix_time_now()
-            .ok_or_else(|| CliError::Internal("system time is before the UNIX epoch".to_owned()))?,
-    };
+    let format = args.output.format.unwrap_or(OutputFormat::Table);
+    let generated_at = timestamp_or_now(args.output.generated_at)?;
 
     let outcome = match (&args.commitment, &args.challenge, &args.proof) {
         (None, None, None) => {
@@ -368,16 +403,7 @@ fn run_pdp(args: PdpArgs) -> Result<ExitCode, CliError> {
         }
     };
 
-    if let Some(path) = args.telemetry_out {
-        write_json_outcome(&path, &outcome)?;
-    }
-    print_outcome(&outcome, format)?;
-
-    if outcome.is_ok() {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::from(2))
-    }
+    finish_validation(&outcome, args.output.telemetry_out, format)
 }
 
 fn read_cli_bytes(path: &Path) -> Result<Vec<u8>, CliError> {
@@ -431,17 +457,11 @@ fn run_por(args: PorArgs) -> Result<ExitCode, CliError> {
     let proof = args
         .proof
         .ok_or(CliError::Config("por requires --proof <path>".to_owned()))?;
-    let format = args.format.unwrap_or(OutputFormat::Table);
-    let generated_at = match args.generated_at {
-        Some(generated_at) => generated_at,
-        None => unix_time_now()
-            .ok_or_else(|| CliError::Internal("system time is before the UNIX epoch".to_owned()))?,
-    };
+    let format = args.output.format.unwrap_or(OutputFormat::Table);
+    let generated_at = timestamp_or_now(args.output.generated_at)?;
 
-    let challenge_bytes = fs::read(&challenge)
-        .map_err(|err| CliError::Io(format!("failed to read {}: {err}", challenge.display())))?;
-    let proof_bytes = fs::read(&proof)
-        .map_err(|err| CliError::Io(format!("failed to read {}: {err}", proof.display())))?;
+    let challenge_bytes = read_cli_bytes(&challenge)?;
+    let proof_bytes = read_cli_bytes(&proof)?;
     let outcome = validate_por_challenge_proof_bytes(
         &challenge_bytes,
         &proof_bytes,
@@ -449,47 +469,24 @@ fn run_por(args: PorArgs) -> Result<ExitCode, CliError> {
         proof.display().to_string(),
         generated_at,
     );
-    if let Some(path) = args.telemetry_out {
-        write_json_outcome(&path, &outcome)?;
-    }
-    print_outcome(&outcome, format)?;
-
-    if outcome.is_ok() {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::from(2))
-    }
+    finish_validation(&outcome, args.output.telemetry_out, format)
 }
 
 fn run_potr(args: PotrArgs) -> Result<ExitCode, CliError> {
     let receipt = args.receipt.ok_or(CliError::Config(
         "potr requires --receipt <path>".to_owned(),
     ))?;
-    let format = args.format.unwrap_or(OutputFormat::Table);
-    let generated_at = match args.generated_at {
-        Some(generated_at) => generated_at,
-        None => unix_time_now()
-            .ok_or_else(|| CliError::Internal("system time is before the UNIX epoch".to_owned()))?,
-    };
+    let format = args.output.format.unwrap_or(OutputFormat::Table);
+    let generated_at = timestamp_or_now(args.output.generated_at)?;
 
-    let bytes = fs::read(&receipt)
-        .map_err(|err| CliError::Io(format!("failed to read {}: {err}", receipt.display())))?;
+    let bytes = read_cli_bytes(&receipt)?;
     let outcome = validate_potr_receipt_bytes(
         &bytes,
         receipt.display().to_string(),
         args.profile,
         generated_at,
     );
-    if let Some(path) = args.telemetry_out {
-        write_json_outcome(&path, &outcome)?;
-    }
-    print_outcome(&outcome, format)?;
-
-    if outcome.is_ok() {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::from(2))
-    }
+    finish_validation(&outcome, args.output.telemetry_out, format)
 }
 
 fn run_repair(args: RepairArgs) -> Result<ExitCode, CliError> {
@@ -500,44 +497,22 @@ fn run_repair(args: RepairArgs) -> Result<ExitCode, CliError> {
         "repair requires --kind <payload-kind> unless a payload alias such as --task is used"
             .to_owned(),
     ))?;
-    let format = args.format.unwrap_or(OutputFormat::Table);
-    let generated_at = match args.generated_at {
-        Some(generated_at) => generated_at,
-        None => unix_time_now()
-            .ok_or_else(|| CliError::Internal("system time is before the UNIX epoch".to_owned()))?,
-    };
+    let format = args.output.format.unwrap_or(OutputFormat::Table);
+    let generated_at = timestamp_or_now(args.output.generated_at)?;
 
-    let bytes = fs::read(&input)
-        .map_err(|err| CliError::Io(format!("failed to read {}: {err}", input.display())))?;
+    let bytes = read_cli_bytes(&input)?;
     let outcome =
         validate_repair_payload_bytes(kind, &bytes, input.display().to_string(), generated_at);
-    if let Some(path) = args.telemetry_out {
-        write_json_outcome(&path, &outcome)?;
-    }
-    print_outcome(&outcome, format)?;
-
-    if outcome.is_ok() {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::from(2))
-    }
+    finish_validation(&outcome, args.output.telemetry_out, format)
 }
 
 fn run_bundle(args: BundleArgs) -> Result<ExitCode, CliError> {
     let bundle = args.bundle.ok_or(CliError::Config(
         "bundle requires --bundle <directory>".to_owned(),
     ))?;
-    let format = args.format.unwrap_or(OutputFormat::Table);
-    let now = match args.now {
-        Some(now) => now,
-        None => unix_time_now()
-            .ok_or_else(|| CliError::Internal("system time is before the UNIX epoch".to_owned()))?,
-    };
-    let generated_at = match args.generated_at {
-        Some(generated_at) => generated_at,
-        None => unix_time_now()
-            .ok_or_else(|| CliError::Internal("system time is before the UNIX epoch".to_owned()))?,
-    };
+    let format = args.output.format.unwrap_or(OutputFormat::Table);
+    let now = timestamp_or_now(args.now)?;
+    let generated_at = timestamp_or_now(args.output.generated_at)?;
 
     let payloads = read_bundle_payloads(&bundle)?;
     let borrowed = payloads
@@ -551,25 +526,12 @@ fn run_bundle(args: BundleArgs) -> Result<ExitCode, CliError> {
         })
         .collect::<Vec<_>>();
     let outcome = validate_fixture_bundle_payloads(&borrowed, now, generated_at);
-    if let Some(path) = args.telemetry_out {
-        write_json_outcome(&path, &outcome)?;
-    }
-    print_outcome(&outcome, format)?;
-
-    if outcome.is_ok() {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::from(2))
-    }
+    finish_validation(&outcome, args.output.telemetry_out, format)
 }
 
 fn run_governance(args: GovernanceArgs) -> Result<ExitCode, CliError> {
-    let format = args.format.unwrap_or(OutputFormat::Table);
-    let generated_at = match args.generated_at {
-        Some(generated_at) => generated_at,
-        None => unix_time_now()
-            .ok_or_else(|| CliError::Internal("system time is before the UNIX epoch".to_owned()))?,
-    };
+    let format = args.output.format.unwrap_or(OutputFormat::Table);
+    let generated_at = timestamp_or_now(args.output.generated_at)?;
 
     let modes = usize::from(args.node.is_some())
         + usize::from(args.block.is_some())
@@ -587,8 +549,7 @@ fn run_governance(args: GovernanceArgs) -> Result<ExitCode, CliError> {
                 "governance --node does not accept additional --block inputs".to_owned(),
             ));
         }
-        let bytes = fs::read(&node)
-            .map_err(|err| CliError::Io(format!("failed to read {}: {err}", node.display())))?;
+        let bytes = read_cli_bytes(&node)?;
         let cid = args.cid.as_deref().ok_or(CliError::Config(
             "governance --node requires --cid <node-cid>".to_owned(),
         ))?;
@@ -606,8 +567,7 @@ fn run_governance(args: GovernanceArgs) -> Result<ExitCode, CliError> {
                     .to_owned(),
             ));
         }
-        let bytes = fs::read(&block)
-            .map_err(|err| CliError::Io(format!("failed to read {}: {err}", block.display())))?;
+        let bytes = read_cli_bytes(&block)?;
         let expected_cid = args.cid.as_deref().map(parse_cid_arg_bytes).transpose()?;
         validate_governance_dag_block_bytes(
             &bytes,
@@ -627,13 +587,10 @@ fn run_governance(args: GovernanceArgs) -> Result<ExitCode, CliError> {
                     .to_owned(),
             ));
         }
-        let head_bytes = fs::read(&head)
-            .map_err(|err| CliError::Io(format!("failed to read {}: {err}", head.display())))?;
+        let head_bytes = read_cli_bytes(&head)?;
         let mut block_payloads = Vec::with_capacity(args.blocks.len());
         for block in &args.blocks {
-            let bytes = fs::read(block).map_err(|err| {
-                CliError::Io(format!("failed to read {}: {err}", block.display()))
-            })?;
+            let bytes = read_cli_bytes(block)?;
             block_payloads.push((bytes, block.display().to_string()));
         }
         let refs: Vec<(&[u8], String)> = block_payloads
@@ -649,16 +606,7 @@ fn run_governance(args: GovernanceArgs) -> Result<ExitCode, CliError> {
     } else {
         unreachable!("governance mode count checked above")
     };
-    if let Some(path) = args.telemetry_out {
-        write_json_outcome(&path, &outcome)?;
-    }
-    print_outcome(&outcome, format)?;
-
-    if outcome.is_ok() {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::from(2))
-    }
+    finish_validation(&outcome, args.output.telemetry_out, format)
 }
 
 const RELEASE_MANIFEST_MAX_BYTES: u64 = 1024 * 1024;
@@ -811,17 +759,9 @@ fn run_sign_advert(args: SignArgs) -> Result<ExitCode, CliError> {
     let output = args.out.clone().ok_or(CliError::Config(
         "sign --kind advert requires --out <path>".to_owned(),
     ))?;
-    let format = args.format.unwrap_or(OutputFormat::Table);
-    let now = match args.now {
-        Some(now) => now,
-        None => unix_time_now()
-            .ok_or_else(|| CliError::Internal("system time is before the UNIX epoch".to_owned()))?,
-    };
-    let generated_at = match args.generated_at {
-        Some(generated_at) => generated_at,
-        None => unix_time_now()
-            .ok_or_else(|| CliError::Internal("system time is before the UNIX epoch".to_owned()))?,
-    };
+    let format = args.output.format.unwrap_or(OutputFormat::Table);
+    let now = timestamp_or_now(args.now)?;
+    let generated_at = timestamp_or_now(args.output.generated_at)?;
 
     let seed = read_signing_seed(&args)?;
     let input_bytes = read_cli_bytes_bounded(&input, PROVIDER_ADVERT_MAX_CANONICAL_BYTES_V1)?;
@@ -834,11 +774,7 @@ fn run_sign_advert(args: SignArgs) -> Result<ExitCode, CliError> {
                 now,
                 generated_at,
             );
-            if let Some(path) = args.telemetry_out {
-                write_json_outcome(&path, &outcome)?;
-            }
-            print_outcome(&outcome, format)?;
-            return Ok(ExitCode::from(2));
+            return finish_invalid_validation(&outcome, args.output.telemetry_out, format);
         }
     };
 
@@ -867,20 +803,13 @@ fn run_sign_advert(args: SignArgs) -> Result<ExitCode, CliError> {
         output.display().to_string(),
     ));
 
-    if outcome.is_ok() {
-        fs::write(&output, signed_bytes)
-            .map_err(|err| CliError::Io(format!("failed to write {}: {err}", output.display())))?;
-    }
-    if let Some(path) = args.telemetry_out {
-        write_json_outcome(&path, &outcome)?;
-    }
-    print_outcome(&outcome, format)?;
-
-    if outcome.is_ok() {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::from(2))
-    }
+    finish_signed_validation(
+        &output,
+        &signed_bytes,
+        &outcome,
+        args.output.telemetry_out,
+        format,
+    )
 }
 
 fn run_sign_order(args: SignArgs) -> Result<ExitCode, CliError> {
@@ -890,16 +819,11 @@ fn run_sign_order(args: SignArgs) -> Result<ExitCode, CliError> {
     let output = args.out.clone().ok_or(CliError::Config(
         "sign --kind order requires --out <path>".to_owned(),
     ))?;
-    let format = args.format.unwrap_or(OutputFormat::Table);
-    let generated_at = match args.generated_at {
-        Some(generated_at) => generated_at,
-        None => unix_time_now()
-            .ok_or_else(|| CliError::Internal("system time is before the UNIX epoch".to_owned()))?,
-    };
+    let format = args.output.format.unwrap_or(OutputFormat::Table);
+    let generated_at = timestamp_or_now(args.output.generated_at)?;
 
     let seed = read_signing_seed(&args)?;
-    let input_bytes = fs::read(&input)
-        .map_err(|err| CliError::Io(format!("failed to read {}: {err}", input.display())))?;
+    let input_bytes = read_cli_bytes(&input)?;
     let order = match norito::decode_from_bytes::<ReplicationOrderV1>(&input_bytes) {
         Ok(order) => order,
         Err(_) => {
@@ -908,11 +832,7 @@ fn run_sign_order(args: SignArgs) -> Result<ExitCode, CliError> {
                 input.display().to_string(),
                 generated_at,
             );
-            if let Some(path) = args.telemetry_out {
-                write_json_outcome(&path, &outcome)?;
-            }
-            print_outcome(&outcome, format)?;
-            return Ok(ExitCode::from(2));
+            return finish_invalid_validation(&outcome, args.output.telemetry_out, format);
         }
     };
 
@@ -940,20 +860,13 @@ fn run_sign_order(args: SignArgs) -> Result<ExitCode, CliError> {
         output.display().to_string(),
     ));
 
-    if outcome.is_ok() {
-        fs::write(&output, signed_bytes)
-            .map_err(|err| CliError::Io(format!("failed to write {}: {err}", output.display())))?;
-    }
-    if let Some(path) = args.telemetry_out {
-        write_json_outcome(&path, &outcome)?;
-    }
-    print_outcome(&outcome, format)?;
-
-    if outcome.is_ok() {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::from(2))
-    }
+    finish_signed_validation(
+        &output,
+        &signed_bytes,
+        &outcome,
+        args.output.telemetry_out,
+        format,
+    )
 }
 
 fn run_sign_orderbook(args: SignArgs) -> Result<ExitCode, CliError> {
@@ -966,12 +879,8 @@ fn run_sign_orderbook(args: SignArgs) -> Result<ExitCode, CliError> {
     let payload_kind = args.payload_kind.ok_or(CliError::Config(
         "sign --kind orderbook requires --payload-kind order-request, order-cancel, or settlement-receipt".to_owned(),
     ))?;
-    let format = args.format.unwrap_or(OutputFormat::Table);
-    let generated_at = match args.generated_at {
-        Some(generated_at) => generated_at,
-        None => unix_time_now()
-            .ok_or_else(|| CliError::Internal("system time is before the UNIX epoch".to_owned()))?,
-    };
+    let format = args.output.format.unwrap_or(OutputFormat::Table);
+    let generated_at = timestamp_or_now(args.output.generated_at)?;
 
     let seed = read_signing_seed(&args)?;
     let input_bytes = read_cli_bytes_bounded(&input, ORDERBOOK_PAYLOAD_MAX_CANONICAL_BYTES_V1)?;
@@ -984,11 +893,7 @@ fn run_sign_orderbook(args: SignArgs) -> Result<ExitCode, CliError> {
                 input.display().to_string(),
                 generated_at,
             );
-            if let Some(path) = args.telemetry_out {
-                write_json_outcome(&path, &outcome)?;
-            }
-            print_outcome(&outcome, format)?;
-            return Ok(ExitCode::from(2));
+            return finish_invalid_validation(&outcome, args.output.telemetry_out, format);
         }
         Err(SignOrderbookPayloadError::UnsupportedKind(kind)) => {
             return Err(CliError::Config(format!(
@@ -1032,20 +937,13 @@ fn run_sign_orderbook(args: SignArgs) -> Result<ExitCode, CliError> {
         output.display().to_string(),
     ));
 
-    if outcome.is_ok() {
-        fs::write(&output, signed_bytes)
-            .map_err(|err| CliError::Io(format!("failed to write {}: {err}", output.display())))?;
-    }
-    if let Some(path) = args.telemetry_out {
-        write_json_outcome(&path, &outcome)?;
-    }
-    print_outcome(&outcome, format)?;
-
-    if outcome.is_ok() {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::from(2))
-    }
+    finish_signed_validation(
+        &output,
+        &signed_bytes,
+        &outcome,
+        args.output.telemetry_out,
+        format,
+    )
 }
 
 fn run_sign_governance(args: SignArgs) -> Result<ExitCode, CliError> {
@@ -1055,16 +953,11 @@ fn run_sign_governance(args: SignArgs) -> Result<ExitCode, CliError> {
     let output = args.out.clone().ok_or(CliError::Config(
         "sign --kind governance requires --out <path>".to_owned(),
     ))?;
-    let format = args.format.unwrap_or(OutputFormat::Table);
-    let generated_at = match args.generated_at {
-        Some(generated_at) => generated_at,
-        None => unix_time_now()
-            .ok_or_else(|| CliError::Internal("system time is before the UNIX epoch".to_owned()))?,
-    };
+    let format = args.output.format.unwrap_or(OutputFormat::Table);
+    let generated_at = timestamp_or_now(args.output.generated_at)?;
 
     let seed = read_signing_seed(&args)?;
-    let input_bytes = fs::read(&input)
-        .map_err(|err| CliError::Io(format!("failed to read {}: {err}", input.display())))?;
+    let input_bytes = read_cli_bytes(&input)?;
     let mut node = match norito::decode_from_bytes::<GovernanceLogNodeV1>(&input_bytes) {
         Ok(node) => node,
         Err(_) => {
@@ -1074,11 +967,7 @@ fn run_sign_governance(args: SignArgs) -> Result<ExitCode, CliError> {
                 None,
                 generated_at,
             );
-            if let Some(path) = args.telemetry_out {
-                write_json_outcome(&path, &outcome)?;
-            }
-            print_outcome(&outcome, format)?;
-            return Ok(ExitCode::from(2));
+            return finish_invalid_validation(&outcome, args.output.telemetry_out, format);
         }
     };
 
@@ -1109,29 +998,20 @@ fn run_sign_governance(args: SignArgs) -> Result<ExitCode, CliError> {
         output.display().to_string(),
     ));
 
-    if outcome.is_ok() {
-        fs::write(&output, signed_bytes)
-            .map_err(|err| CliError::Io(format!("failed to write {}: {err}", output.display())))?;
-    }
-    if let Some(path) = args.telemetry_out {
-        write_json_outcome(&path, &outcome)?;
-    }
-    print_outcome(&outcome, format)?;
-
-    if outcome.is_ok() {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::from(2))
-    }
+    finish_signed_validation(
+        &output,
+        &signed_bytes,
+        &outcome,
+        args.output.telemetry_out,
+        format,
+    )
 }
 
 #[derive(Debug, Default)]
 struct AdvertArgs {
     input: Option<PathBuf>,
-    format: Option<OutputFormat>,
-    telemetry_out: Option<PathBuf>,
+    output: ValidationOutputArgs,
     now: Option<u64>,
-    generated_at: Option<u64>,
 }
 
 impl AdvertArgs {
@@ -1140,43 +1020,10 @@ impl AdvertArgs {
         let mut index = 0;
         while index < args.len() {
             let arg = &args[index];
-            if let Some(value) = arg.strip_prefix("--input=") {
-                parsed.input = Some(PathBuf::from(value));
-            } else if arg == "--input" {
-                index += 1;
-                parsed.input = Some(PathBuf::from(require_value(args, index, "--input")?));
-            } else if let Some(value) = arg.strip_prefix("--format=") {
-                parsed.format = Some(OutputFormat::parse(value)?);
-            } else if arg == "--format" {
-                index += 1;
-                parsed.format = Some(OutputFormat::parse(require_value(
-                    args, index, "--format",
-                )?)?);
-            } else if let Some(value) = arg.strip_prefix("--telemetry-out=") {
-                parsed.telemetry_out = Some(PathBuf::from(value));
-            } else if arg == "--telemetry-out" {
-                index += 1;
-                parsed.telemetry_out = Some(PathBuf::from(require_value(
-                    args,
-                    index,
-                    "--telemetry-out",
-                )?));
-            } else if let Some(value) = arg.strip_prefix("--now=") {
-                parsed.now = Some(parse_u64_flag(value, "--now")?);
-            } else if arg == "--now" {
-                index += 1;
-                parsed.now = Some(parse_u64_flag(
-                    require_value(args, index, "--now")?,
-                    "--now",
-                )?);
-            } else if let Some(value) = arg.strip_prefix("--generated-at=") {
-                parsed.generated_at = Some(parse_u64_flag(value, "--generated-at")?);
-            } else if arg == "--generated-at" {
-                index += 1;
-                parsed.generated_at = Some(parse_u64_flag(
-                    require_value(args, index, "--generated-at")?,
-                    "--generated-at",
-                )?);
+            if let Some(path) = parse_path_option(args, &mut index, "--input")? {
+                parsed.input = Some(path);
+            } else if parse_validation_output_option(args, &mut index, &mut parsed.output)? {
+            } else if parse_now_option(args, &mut index, &mut parsed.now)? {
             } else {
                 return Err(CliError::Config(format!(
                     "unknown advert option `{arg}`; run `sorafs-validate --help`"
@@ -1193,9 +1040,7 @@ struct AdmissionArgs {
     input: Option<PathBuf>,
     renewal: Option<PathBuf>,
     revocation: Option<PathBuf>,
-    format: Option<OutputFormat>,
-    telemetry_out: Option<PathBuf>,
-    generated_at: Option<u64>,
+    output: ValidationOutputArgs,
 }
 
 impl AdmissionArgs {
@@ -1204,51 +1049,15 @@ impl AdmissionArgs {
         let mut index = 0;
         while index < args.len() {
             let arg = &args[index];
-            if let Some(value) = arg.strip_prefix("--input=") {
-                parsed.input = Some(PathBuf::from(value));
-            } else if arg == "--input" {
-                index += 1;
-                parsed.input = Some(PathBuf::from(require_value(args, index, "--input")?));
-            } else if let Some(value) = arg.strip_prefix("--envelope=") {
-                parsed.input = Some(PathBuf::from(value));
-            } else if arg == "--envelope" {
-                index += 1;
-                parsed.input = Some(PathBuf::from(require_value(args, index, "--envelope")?));
-            } else if let Some(value) = arg.strip_prefix("--renewal=") {
-                parsed.renewal = Some(PathBuf::from(value));
-            } else if arg == "--renewal" {
-                index += 1;
-                parsed.renewal = Some(PathBuf::from(require_value(args, index, "--renewal")?));
-            } else if let Some(value) = arg.strip_prefix("--revocation=") {
-                parsed.revocation = Some(PathBuf::from(value));
-            } else if arg == "--revocation" {
-                index += 1;
-                parsed.revocation =
-                    Some(PathBuf::from(require_value(args, index, "--revocation")?));
-            } else if let Some(value) = arg.strip_prefix("--format=") {
-                parsed.format = Some(OutputFormat::parse(value)?);
-            } else if arg == "--format" {
-                index += 1;
-                parsed.format = Some(OutputFormat::parse(require_value(
-                    args, index, "--format",
-                )?)?);
-            } else if let Some(value) = arg.strip_prefix("--telemetry-out=") {
-                parsed.telemetry_out = Some(PathBuf::from(value));
-            } else if arg == "--telemetry-out" {
-                index += 1;
-                parsed.telemetry_out = Some(PathBuf::from(require_value(
-                    args,
-                    index,
-                    "--telemetry-out",
-                )?));
-            } else if let Some(value) = arg.strip_prefix("--generated-at=") {
-                parsed.generated_at = Some(parse_u64_flag(value, "--generated-at")?);
-            } else if arg == "--generated-at" {
-                index += 1;
-                parsed.generated_at = Some(parse_u64_flag(
-                    require_value(args, index, "--generated-at")?,
-                    "--generated-at",
-                )?);
+            if let Some(path) = parse_path_option(args, &mut index, "--input")? {
+                parsed.input = Some(path);
+            } else if let Some(path) = parse_path_option(args, &mut index, "--envelope")? {
+                parsed.input = Some(path);
+            } else if let Some(path) = parse_path_option(args, &mut index, "--renewal")? {
+                parsed.renewal = Some(path);
+            } else if let Some(path) = parse_path_option(args, &mut index, "--revocation")? {
+                parsed.revocation = Some(path);
+            } else if parse_validation_output_option(args, &mut index, &mut parsed.output)? {
             } else {
                 return Err(CliError::Config(format!(
                     "unknown admission option `{arg}`; run `sorafs-validate --help`"
@@ -1270,9 +1079,7 @@ struct PdpArgs {
     commitment: Option<PathBuf>,
     challenge: Option<PathBuf>,
     proof: Option<PathBuf>,
-    format: Option<OutputFormat>,
-    telemetry_out: Option<PathBuf>,
-    generated_at: Option<u64>,
+    output: ValidationOutputArgs,
 }
 
 impl PdpArgs {
@@ -1281,46 +1088,13 @@ impl PdpArgs {
         let mut index = 0;
         while index < args.len() {
             let arg = &args[index];
-            if let Some(value) = arg.strip_prefix("--commitment=") {
-                parsed.commitment = Some(PathBuf::from(value));
-            } else if arg == "--commitment" {
-                index += 1;
-                parsed.commitment =
-                    Some(PathBuf::from(require_value(args, index, "--commitment")?));
-            } else if let Some(value) = arg.strip_prefix("--challenge=") {
-                parsed.challenge = Some(PathBuf::from(value));
-            } else if arg == "--challenge" {
-                index += 1;
-                parsed.challenge = Some(PathBuf::from(require_value(args, index, "--challenge")?));
-            } else if let Some(value) = arg.strip_prefix("--proof=") {
-                parsed.proof = Some(PathBuf::from(value));
-            } else if arg == "--proof" {
-                index += 1;
-                parsed.proof = Some(PathBuf::from(require_value(args, index, "--proof")?));
-            } else if let Some(value) = arg.strip_prefix("--format=") {
-                parsed.format = Some(OutputFormat::parse(value)?);
-            } else if arg == "--format" {
-                index += 1;
-                parsed.format = Some(OutputFormat::parse(require_value(
-                    args, index, "--format",
-                )?)?);
-            } else if let Some(value) = arg.strip_prefix("--telemetry-out=") {
-                parsed.telemetry_out = Some(PathBuf::from(value));
-            } else if arg == "--telemetry-out" {
-                index += 1;
-                parsed.telemetry_out = Some(PathBuf::from(require_value(
-                    args,
-                    index,
-                    "--telemetry-out",
-                )?));
-            } else if let Some(value) = arg.strip_prefix("--generated-at=") {
-                parsed.generated_at = Some(parse_u64_flag(value, "--generated-at")?);
-            } else if arg == "--generated-at" {
-                index += 1;
-                parsed.generated_at = Some(parse_u64_flag(
-                    require_value(args, index, "--generated-at")?,
-                    "--generated-at",
-                )?);
+            if let Some(path) = parse_path_option(args, &mut index, "--commitment")? {
+                parsed.commitment = Some(path);
+            } else if let Some(path) = parse_path_option(args, &mut index, "--challenge")? {
+                parsed.challenge = Some(path);
+            } else if let Some(path) = parse_path_option(args, &mut index, "--proof")? {
+                parsed.proof = Some(path);
+            } else if parse_validation_output_option(args, &mut index, &mut parsed.output)? {
             } else {
                 return Err(CliError::Config(format!(
                     "unknown pdp option `{arg}`; run `sorafs-validate --help`"
@@ -1336,9 +1110,7 @@ impl PdpArgs {
 struct PorArgs {
     challenge: Option<PathBuf>,
     proof: Option<PathBuf>,
-    format: Option<OutputFormat>,
-    telemetry_out: Option<PathBuf>,
-    generated_at: Option<u64>,
+    output: ValidationOutputArgs,
 }
 
 impl PorArgs {
@@ -1347,40 +1119,11 @@ impl PorArgs {
         let mut index = 0;
         while index < args.len() {
             let arg = &args[index];
-            if let Some(value) = arg.strip_prefix("--challenge=") {
-                parsed.challenge = Some(PathBuf::from(value));
-            } else if arg == "--challenge" {
-                index += 1;
-                parsed.challenge = Some(PathBuf::from(require_value(args, index, "--challenge")?));
-            } else if let Some(value) = arg.strip_prefix("--proof=") {
-                parsed.proof = Some(PathBuf::from(value));
-            } else if arg == "--proof" {
-                index += 1;
-                parsed.proof = Some(PathBuf::from(require_value(args, index, "--proof")?));
-            } else if let Some(value) = arg.strip_prefix("--format=") {
-                parsed.format = Some(OutputFormat::parse(value)?);
-            } else if arg == "--format" {
-                index += 1;
-                parsed.format = Some(OutputFormat::parse(require_value(
-                    args, index, "--format",
-                )?)?);
-            } else if let Some(value) = arg.strip_prefix("--telemetry-out=") {
-                parsed.telemetry_out = Some(PathBuf::from(value));
-            } else if arg == "--telemetry-out" {
-                index += 1;
-                parsed.telemetry_out = Some(PathBuf::from(require_value(
-                    args,
-                    index,
-                    "--telemetry-out",
-                )?));
-            } else if let Some(value) = arg.strip_prefix("--generated-at=") {
-                parsed.generated_at = Some(parse_u64_flag(value, "--generated-at")?);
-            } else if arg == "--generated-at" {
-                index += 1;
-                parsed.generated_at = Some(parse_u64_flag(
-                    require_value(args, index, "--generated-at")?,
-                    "--generated-at",
-                )?);
+            if let Some(path) = parse_path_option(args, &mut index, "--challenge")? {
+                parsed.challenge = Some(path);
+            } else if let Some(path) = parse_path_option(args, &mut index, "--proof")? {
+                parsed.proof = Some(path);
+            } else if parse_validation_output_option(args, &mut index, &mut parsed.output)? {
             } else {
                 return Err(CliError::Config(format!(
                     "unknown por option `{arg}`; run `sorafs-validate --help`"
@@ -1396,18 +1139,14 @@ impl PorArgs {
 struct PotrArgs {
     receipt: Option<PathBuf>,
     profile: Option<ProofStreamTier>,
-    format: Option<OutputFormat>,
-    telemetry_out: Option<PathBuf>,
-    generated_at: Option<u64>,
+    output: ValidationOutputArgs,
 }
 
 #[derive(Debug, Default)]
 struct PopArgs {
     input: Option<PathBuf>,
     kind: Option<PopValidationPayloadKindV1>,
-    format: Option<OutputFormat>,
-    telemetry_out: Option<PathBuf>,
-    generated_at: Option<u64>,
+    output: ValidationOutputArgs,
 }
 
 impl PopArgs {
@@ -1416,167 +1155,15 @@ impl PopArgs {
         let mut index = 0;
         while index < args.len() {
             let arg = &args[index];
-            if let Some(value) = arg.strip_prefix("--input=") {
-                parsed.input = Some(PathBuf::from(value));
-            } else if arg == "--input" {
-                index += 1;
-                parsed.input = Some(PathBuf::from(require_value(args, index, "--input")?));
+            if let Some(path) = parse_path_option(args, &mut index, "--input")? {
+                parsed.input = Some(path);
             } else if let Some(value) = arg.strip_prefix("--kind=") {
                 parsed.kind = Some(parse_pop_kind(value)?);
             } else if arg == "--kind" {
                 index += 1;
                 parsed.kind = Some(parse_pop_kind(require_value(args, index, "--kind")?)?);
-            } else if let Some(value) = arg.strip_prefix("--credential=") {
-                parsed.set_payload(
-                    PopValidationPayloadKindV1::Credential,
-                    PathBuf::from(value),
-                    "--credential",
-                )?;
-            } else if arg == "--credential" {
-                index += 1;
-                parsed.set_payload(
-                    PopValidationPayloadKindV1::Credential,
-                    PathBuf::from(require_value(args, index, "--credential")?),
-                    "--credential",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--root=") {
-                parsed.set_payload(
-                    PopValidationPayloadKindV1::CommitmentRoot,
-                    PathBuf::from(value),
-                    "--root",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--commitment-root=") {
-                parsed.set_payload(
-                    PopValidationPayloadKindV1::CommitmentRoot,
-                    PathBuf::from(value),
-                    "--commitment-root",
-                )?;
-            } else if arg == "--root" || arg == "--commitment-root" {
-                index += 1;
-                parsed.set_payload(
-                    PopValidationPayloadKindV1::CommitmentRoot,
-                    PathBuf::from(require_value(args, index, arg)?),
-                    arg,
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--revocations=") {
-                parsed.set_payload(
-                    PopValidationPayloadKindV1::RevocationList,
-                    PathBuf::from(value),
-                    "--revocations",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--revocation-list=") {
-                parsed.set_payload(
-                    PopValidationPayloadKindV1::RevocationList,
-                    PathBuf::from(value),
-                    "--revocation-list",
-                )?;
-            } else if arg == "--revocations" || arg == "--revocation-list" {
-                index += 1;
-                parsed.set_payload(
-                    PopValidationPayloadKindV1::RevocationList,
-                    PathBuf::from(require_value(args, index, arg)?),
-                    arg,
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--issued-bundle=") {
-                parsed.set_payload(
-                    PopValidationPayloadKindV1::IssuedCredentialBundle,
-                    PathBuf::from(value),
-                    "--issued-bundle",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--issued-credential-bundle=") {
-                parsed.set_payload(
-                    PopValidationPayloadKindV1::IssuedCredentialBundle,
-                    PathBuf::from(value),
-                    "--issued-credential-bundle",
-                )?;
-            } else if arg == "--issued-bundle" || arg == "--issued-credential-bundle" {
-                index += 1;
-                parsed.set_payload(
-                    PopValidationPayloadKindV1::IssuedCredentialBundle,
-                    PathBuf::from(require_value(args, index, arg)?),
-                    arg,
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--enrollment=") {
-                parsed.set_payload(
-                    PopValidationPayloadKindV1::EnrollmentRequest,
-                    PathBuf::from(value),
-                    "--enrollment",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--enrollment-request=") {
-                parsed.set_payload(
-                    PopValidationPayloadKindV1::EnrollmentRequest,
-                    PathBuf::from(value),
-                    "--enrollment-request",
-                )?;
-            } else if arg == "--enrollment" || arg == "--enrollment-request" {
-                index += 1;
-                parsed.set_payload(
-                    PopValidationPayloadKindV1::EnrollmentRequest,
-                    PathBuf::from(require_value(args, index, arg)?),
-                    arg,
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--renewal=") {
-                parsed.set_payload(
-                    PopValidationPayloadKindV1::RenewalRequest,
-                    PathBuf::from(value),
-                    "--renewal",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--renewal-request=") {
-                parsed.set_payload(
-                    PopValidationPayloadKindV1::RenewalRequest,
-                    PathBuf::from(value),
-                    "--renewal-request",
-                )?;
-            } else if arg == "--renewal" || arg == "--renewal-request" {
-                index += 1;
-                parsed.set_payload(
-                    PopValidationPayloadKindV1::RenewalRequest,
-                    PathBuf::from(require_value(args, index, arg)?),
-                    arg,
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--proof=") {
-                parsed.set_payload(
-                    PopValidationPayloadKindV1::MembershipProof,
-                    PathBuf::from(value),
-                    "--proof",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--membership-proof=") {
-                parsed.set_payload(
-                    PopValidationPayloadKindV1::MembershipProof,
-                    PathBuf::from(value),
-                    "--membership-proof",
-                )?;
-            } else if arg == "--proof" || arg == "--membership-proof" {
-                index += 1;
-                parsed.set_payload(
-                    PopValidationPayloadKindV1::MembershipProof,
-                    PathBuf::from(require_value(args, index, arg)?),
-                    arg,
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--format=") {
-                parsed.format = Some(OutputFormat::parse(value)?);
-            } else if arg == "--format" {
-                index += 1;
-                parsed.format = Some(OutputFormat::parse(require_value(
-                    args, index, "--format",
-                )?)?);
-            } else if let Some(value) = arg.strip_prefix("--telemetry-out=") {
-                parsed.telemetry_out = Some(PathBuf::from(value));
-            } else if arg == "--telemetry-out" {
-                index += 1;
-                parsed.telemetry_out = Some(PathBuf::from(require_value(
-                    args,
-                    index,
-                    "--telemetry-out",
-                )?));
-            } else if let Some(value) = arg.strip_prefix("--generated-at=") {
-                parsed.generated_at = Some(parse_u64_flag(value, "--generated-at")?);
-            } else if arg == "--generated-at" {
-                index += 1;
-                parsed.generated_at = Some(parse_u64_flag(
-                    require_value(args, index, "--generated-at")?,
-                    "--generated-at",
-                )?);
+            } else if parsed.parse_payload_alias(args, &mut index)? {
+            } else if parse_validation_output_option(args, &mut index, &mut parsed.output)? {
             } else {
                 return Err(CliError::Config(format!(
                     "unknown pop option `{arg}`; run `sorafs-validate --help`"
@@ -1602,15 +1189,65 @@ impl PopArgs {
         self.kind = Some(kind);
         Ok(())
     }
+
+    fn parse_payload_alias(
+        &mut self,
+        args: &[String],
+        index: &mut usize,
+    ) -> Result<bool, CliError> {
+        for (flag, kind) in [
+            ("--credential", PopValidationPayloadKindV1::Credential),
+            ("--root", PopValidationPayloadKindV1::CommitmentRoot),
+            (
+                "--commitment-root",
+                PopValidationPayloadKindV1::CommitmentRoot,
+            ),
+            ("--revocations", PopValidationPayloadKindV1::RevocationList),
+            (
+                "--revocation-list",
+                PopValidationPayloadKindV1::RevocationList,
+            ),
+            (
+                "--issued-bundle",
+                PopValidationPayloadKindV1::IssuedCredentialBundle,
+            ),
+            (
+                "--issued-credential-bundle",
+                PopValidationPayloadKindV1::IssuedCredentialBundle,
+            ),
+            (
+                "--enrollment",
+                PopValidationPayloadKindV1::EnrollmentRequest,
+            ),
+            (
+                "--enrollment-request",
+                PopValidationPayloadKindV1::EnrollmentRequest,
+            ),
+            ("--renewal", PopValidationPayloadKindV1::RenewalRequest),
+            (
+                "--renewal-request",
+                PopValidationPayloadKindV1::RenewalRequest,
+            ),
+            ("--proof", PopValidationPayloadKindV1::MembershipProof),
+            (
+                "--membership-proof",
+                PopValidationPayloadKindV1::MembershipProof,
+            ),
+        ] {
+            if let Some(path) = parse_path_option(args, index, flag)? {
+                self.set_payload(kind, path, flag)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Default)]
 struct RepairArgs {
     input: Option<PathBuf>,
     kind: Option<RepairValidationPayloadKindV1>,
-    format: Option<OutputFormat>,
-    telemetry_out: Option<PathBuf>,
-    generated_at: Option<u64>,
+    output: ValidationOutputArgs,
 }
 
 impl RepairArgs {
@@ -1619,144 +1256,15 @@ impl RepairArgs {
         let mut index = 0;
         while index < args.len() {
             let arg = &args[index];
-            if let Some(value) = arg.strip_prefix("--input=") {
-                parsed.input = Some(PathBuf::from(value));
-            } else if arg == "--input" {
-                index += 1;
-                parsed.input = Some(PathBuf::from(require_value(args, index, "--input")?));
+            if let Some(path) = parse_path_option(args, &mut index, "--input")? {
+                parsed.input = Some(path);
             } else if let Some(value) = arg.strip_prefix("--kind=") {
                 parsed.kind = Some(parse_repair_kind(value)?);
             } else if arg == "--kind" {
                 index += 1;
                 parsed.kind = Some(parse_repair_kind(require_value(args, index, "--kind")?)?);
-            } else if let Some(value) = arg.strip_prefix("--task=") {
-                parsed.set_payload(
-                    RepairValidationPayloadKindV1::TaskRecord,
-                    PathBuf::from(value),
-                    "--task",
-                )?;
-            } else if arg == "--task" {
-                index += 1;
-                parsed.set_payload(
-                    RepairValidationPayloadKindV1::TaskRecord,
-                    PathBuf::from(require_value(args, index, "--task")?),
-                    "--task",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--evidence=") {
-                parsed.set_payload(
-                    RepairValidationPayloadKindV1::Evidence,
-                    PathBuf::from(value),
-                    "--evidence",
-                )?;
-            } else if arg == "--evidence" {
-                index += 1;
-                parsed.set_payload(
-                    RepairValidationPayloadKindV1::Evidence,
-                    PathBuf::from(require_value(args, index, "--evidence")?),
-                    "--evidence",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--report=") {
-                parsed.set_payload(
-                    RepairValidationPayloadKindV1::Report,
-                    PathBuf::from(value),
-                    "--report",
-                )?;
-            } else if arg == "--report" {
-                index += 1;
-                parsed.set_payload(
-                    RepairValidationPayloadKindV1::Report,
-                    PathBuf::from(require_value(args, index, "--report")?),
-                    "--report",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--slash-proposal=") {
-                parsed.set_payload(
-                    RepairValidationPayloadKindV1::SlashProposal,
-                    PathBuf::from(value),
-                    "--slash-proposal",
-                )?;
-            } else if arg == "--slash-proposal" {
-                index += 1;
-                parsed.set_payload(
-                    RepairValidationPayloadKindV1::SlashProposal,
-                    PathBuf::from(require_value(args, index, "--slash-proposal")?),
-                    "--slash-proposal",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--policy=") {
-                parsed.set_payload(
-                    RepairValidationPayloadKindV1::EscalationPolicy,
-                    PathBuf::from(value),
-                    "--policy",
-                )?;
-            } else if arg == "--policy" {
-                index += 1;
-                parsed.set_payload(
-                    RepairValidationPayloadKindV1::EscalationPolicy,
-                    PathBuf::from(require_value(args, index, "--policy")?),
-                    "--policy",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--approval=") {
-                parsed.set_payload(
-                    RepairValidationPayloadKindV1::EscalationApproval,
-                    PathBuf::from(value),
-                    "--approval",
-                )?;
-            } else if arg == "--approval" {
-                index += 1;
-                parsed.set_payload(
-                    RepairValidationPayloadKindV1::EscalationApproval,
-                    PathBuf::from(require_value(args, index, "--approval")?),
-                    "--approval",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--event=") {
-                parsed.set_payload(
-                    RepairValidationPayloadKindV1::TaskEvent,
-                    PathBuf::from(value),
-                    "--event",
-                )?;
-            } else if arg == "--event" {
-                index += 1;
-                parsed.set_payload(
-                    RepairValidationPayloadKindV1::TaskEvent,
-                    PathBuf::from(require_value(args, index, "--event")?),
-                    "--event",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--audit-event=") {
-                parsed.set_payload(
-                    RepairValidationPayloadKindV1::AuditEvent,
-                    PathBuf::from(value),
-                    "--audit-event",
-                )?;
-            } else if arg == "--audit-event" {
-                index += 1;
-                parsed.set_payload(
-                    RepairValidationPayloadKindV1::AuditEvent,
-                    PathBuf::from(require_value(args, index, "--audit-event")?),
-                    "--audit-event",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--format=") {
-                parsed.format = Some(OutputFormat::parse(value)?);
-            } else if arg == "--format" {
-                index += 1;
-                parsed.format = Some(OutputFormat::parse(require_value(
-                    args, index, "--format",
-                )?)?);
-            } else if let Some(value) = arg.strip_prefix("--telemetry-out=") {
-                parsed.telemetry_out = Some(PathBuf::from(value));
-            } else if arg == "--telemetry-out" {
-                index += 1;
-                parsed.telemetry_out = Some(PathBuf::from(require_value(
-                    args,
-                    index,
-                    "--telemetry-out",
-                )?));
-            } else if let Some(value) = arg.strip_prefix("--generated-at=") {
-                parsed.generated_at = Some(parse_u64_flag(value, "--generated-at")?);
-            } else if arg == "--generated-at" {
-                index += 1;
-                parsed.generated_at = Some(parse_u64_flag(
-                    require_value(args, index, "--generated-at")?,
-                    "--generated-at",
-                )?);
+            } else if parsed.parse_payload_alias(args, &mut index)? {
+            } else if parse_validation_output_option(args, &mut index, &mut parsed.output)? {
             } else {
                 return Err(CliError::Config(format!(
                     "unknown repair option `{arg}`; run `sorafs-validate --help`"
@@ -1782,15 +1290,42 @@ impl RepairArgs {
         self.kind = Some(kind);
         Ok(())
     }
+
+    fn parse_payload_alias(
+        &mut self,
+        args: &[String],
+        index: &mut usize,
+    ) -> Result<bool, CliError> {
+        for (flag, kind) in [
+            ("--task", RepairValidationPayloadKindV1::TaskRecord),
+            ("--evidence", RepairValidationPayloadKindV1::Evidence),
+            ("--report", RepairValidationPayloadKindV1::Report),
+            (
+                "--slash-proposal",
+                RepairValidationPayloadKindV1::SlashProposal,
+            ),
+            ("--policy", RepairValidationPayloadKindV1::EscalationPolicy),
+            (
+                "--approval",
+                RepairValidationPayloadKindV1::EscalationApproval,
+            ),
+            ("--event", RepairValidationPayloadKindV1::TaskEvent),
+            ("--audit-event", RepairValidationPayloadKindV1::AuditEvent),
+        ] {
+            if let Some(path) = parse_path_option(args, index, flag)? {
+                self.set_payload(kind, path, flag)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Default)]
 struct HedgingArgs {
     input: Option<PathBuf>,
     kind: Option<HedgingValidationPayloadKindV1>,
-    format: Option<OutputFormat>,
-    telemetry_out: Option<PathBuf>,
-    generated_at: Option<u64>,
+    output: ValidationOutputArgs,
 }
 
 impl HedgingArgs {
@@ -1799,131 +1334,15 @@ impl HedgingArgs {
         let mut index = 0;
         while index < args.len() {
             let arg = &args[index];
-            if let Some(value) = arg.strip_prefix("--input=") {
-                parsed.input = Some(PathBuf::from(value));
-            } else if arg == "--input" {
-                index += 1;
-                parsed.input = Some(PathBuf::from(require_value(args, index, "--input")?));
+            if let Some(path) = parse_path_option(args, &mut index, "--input")? {
+                parsed.input = Some(path);
             } else if let Some(value) = arg.strip_prefix("--kind=") {
                 parsed.kind = Some(parse_hedging_kind(value)?);
             } else if arg == "--kind" {
                 index += 1;
                 parsed.kind = Some(parse_hedging_kind(require_value(args, index, "--kind")?)?);
-            } else if let Some(value) = arg.strip_prefix("--feed=") {
-                parsed.set_payload(
-                    HedgingValidationPayloadKindV1::PriceFeed,
-                    PathBuf::from(value),
-                    "--feed",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--price-feed=") {
-                parsed.set_payload(
-                    HedgingValidationPayloadKindV1::PriceFeed,
-                    PathBuf::from(value),
-                    "--price-feed",
-                )?;
-            } else if arg == "--feed" || arg == "--price-feed" {
-                index += 1;
-                parsed.set_payload(
-                    HedgingValidationPayloadKindV1::PriceFeed,
-                    PathBuf::from(require_value(args, index, arg)?),
-                    arg,
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--decision=") {
-                parsed.set_payload(
-                    HedgingValidationPayloadKindV1::ReferencePriceDecision,
-                    PathBuf::from(value),
-                    "--decision",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--reference-price=") {
-                parsed.set_payload(
-                    HedgingValidationPayloadKindV1::ReferencePriceDecision,
-                    PathBuf::from(value),
-                    "--reference-price",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--reference-price-decision=") {
-                parsed.set_payload(
-                    HedgingValidationPayloadKindV1::ReferencePriceDecision,
-                    PathBuf::from(value),
-                    "--reference-price-decision",
-                )?;
-            } else if arg == "--decision"
-                || arg == "--reference-price"
-                || arg == "--reference-price-decision"
-            {
-                index += 1;
-                parsed.set_payload(
-                    HedgingValidationPayloadKindV1::ReferencePriceDecision,
-                    PathBuf::from(require_value(args, index, arg)?),
-                    arg,
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--line=") {
-                parsed.set_payload(
-                    HedgingValidationPayloadKindV1::BillingLineItem,
-                    PathBuf::from(value),
-                    "--line",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--line-item=") {
-                parsed.set_payload(
-                    HedgingValidationPayloadKindV1::BillingLineItem,
-                    PathBuf::from(value),
-                    "--line-item",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--billing-line=") {
-                parsed.set_payload(
-                    HedgingValidationPayloadKindV1::BillingLineItem,
-                    PathBuf::from(value),
-                    "--billing-line",
-                )?;
-            } else if arg == "--line" || arg == "--line-item" || arg == "--billing-line" {
-                index += 1;
-                parsed.set_payload(
-                    HedgingValidationPayloadKindV1::BillingLineItem,
-                    PathBuf::from(require_value(args, index, arg)?),
-                    arg,
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--statement=") {
-                parsed.set_payload(
-                    HedgingValidationPayloadKindV1::BillingStatement,
-                    PathBuf::from(value),
-                    "--statement",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--billing-statement=") {
-                parsed.set_payload(
-                    HedgingValidationPayloadKindV1::BillingStatement,
-                    PathBuf::from(value),
-                    "--billing-statement",
-                )?;
-            } else if arg == "--statement" || arg == "--billing-statement" {
-                index += 1;
-                parsed.set_payload(
-                    HedgingValidationPayloadKindV1::BillingStatement,
-                    PathBuf::from(require_value(args, index, arg)?),
-                    arg,
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--format=") {
-                parsed.format = Some(OutputFormat::parse(value)?);
-            } else if arg == "--format" {
-                index += 1;
-                parsed.format = Some(OutputFormat::parse(require_value(
-                    args, index, "--format",
-                )?)?);
-            } else if let Some(value) = arg.strip_prefix("--telemetry-out=") {
-                parsed.telemetry_out = Some(PathBuf::from(value));
-            } else if arg == "--telemetry-out" {
-                index += 1;
-                parsed.telemetry_out = Some(PathBuf::from(require_value(
-                    args,
-                    index,
-                    "--telemetry-out",
-                )?));
-            } else if let Some(value) = arg.strip_prefix("--generated-at=") {
-                parsed.generated_at = Some(parse_u64_flag(value, "--generated-at")?);
-            } else if arg == "--generated-at" {
-                index += 1;
-                parsed.generated_at = Some(parse_u64_flag(
-                    require_value(args, index, "--generated-at")?,
-                    "--generated-at",
-                )?);
+            } else if parsed.parse_payload_alias(args, &mut index)? {
+            } else if parse_validation_output_option(args, &mut index, &mut parsed.output)? {
             } else {
                 return Err(CliError::Config(format!(
                     "unknown hedging option `{arg}`; run `sorafs-validate --help`"
@@ -1949,15 +1368,59 @@ impl HedgingArgs {
         self.kind = Some(kind);
         Ok(())
     }
+
+    fn parse_payload_alias(
+        &mut self,
+        args: &[String],
+        index: &mut usize,
+    ) -> Result<bool, CliError> {
+        for (flag, kind) in [
+            ("--feed", HedgingValidationPayloadKindV1::PriceFeed),
+            ("--price-feed", HedgingValidationPayloadKindV1::PriceFeed),
+            (
+                "--decision",
+                HedgingValidationPayloadKindV1::ReferencePriceDecision,
+            ),
+            (
+                "--reference-price",
+                HedgingValidationPayloadKindV1::ReferencePriceDecision,
+            ),
+            (
+                "--reference-price-decision",
+                HedgingValidationPayloadKindV1::ReferencePriceDecision,
+            ),
+            ("--line", HedgingValidationPayloadKindV1::BillingLineItem),
+            (
+                "--line-item",
+                HedgingValidationPayloadKindV1::BillingLineItem,
+            ),
+            (
+                "--billing-line",
+                HedgingValidationPayloadKindV1::BillingLineItem,
+            ),
+            (
+                "--statement",
+                HedgingValidationPayloadKindV1::BillingStatement,
+            ),
+            (
+                "--billing-statement",
+                HedgingValidationPayloadKindV1::BillingStatement,
+            ),
+        ] {
+            if let Some(path) = parse_path_option(args, index, flag)? {
+                self.set_payload(kind, path, flag)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Default)]
 struct OrderbookArgs {
     input: Option<PathBuf>,
     kind: Option<OrderbookValidationPayloadKindV1>,
-    format: Option<OutputFormat>,
-    telemetry_out: Option<PathBuf>,
-    generated_at: Option<u64>,
+    output: ValidationOutputArgs,
 }
 
 impl OrderbookArgs {
@@ -1966,135 +1429,15 @@ impl OrderbookArgs {
         let mut index = 0;
         while index < args.len() {
             let arg = &args[index];
-            if let Some(value) = arg.strip_prefix("--input=") {
-                parsed.input = Some(PathBuf::from(value));
-            } else if arg == "--input" {
-                index += 1;
-                parsed.input = Some(PathBuf::from(require_value(args, index, "--input")?));
+            if let Some(path) = parse_path_option(args, &mut index, "--input")? {
+                parsed.input = Some(path);
             } else if let Some(value) = arg.strip_prefix("--kind=") {
                 parsed.kind = Some(parse_orderbook_kind(value)?);
             } else if arg == "--kind" {
                 index += 1;
                 parsed.kind = Some(parse_orderbook_kind(require_value(args, index, "--kind")?)?);
-            } else if let Some(value) = arg.strip_prefix("--order=") {
-                parsed.set_payload(
-                    OrderbookValidationPayloadKindV1::OrderRequest,
-                    PathBuf::from(value),
-                    "--order",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--order-request=") {
-                parsed.set_payload(
-                    OrderbookValidationPayloadKindV1::OrderRequest,
-                    PathBuf::from(value),
-                    "--order-request",
-                )?;
-            } else if arg == "--order" || arg == "--order-request" {
-                index += 1;
-                parsed.set_payload(
-                    OrderbookValidationPayloadKindV1::OrderRequest,
-                    PathBuf::from(require_value(args, index, arg)?),
-                    arg,
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--cancel=") {
-                parsed.set_payload(
-                    OrderbookValidationPayloadKindV1::OrderCancel,
-                    PathBuf::from(value),
-                    "--cancel",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--order-cancel=") {
-                parsed.set_payload(
-                    OrderbookValidationPayloadKindV1::OrderCancel,
-                    PathBuf::from(value),
-                    "--order-cancel",
-                )?;
-            } else if arg == "--cancel" || arg == "--order-cancel" {
-                index += 1;
-                parsed.set_payload(
-                    OrderbookValidationPayloadKindV1::OrderCancel,
-                    PathBuf::from(require_value(args, index, arg)?),
-                    arg,
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--trade=") {
-                parsed.set_payload(
-                    OrderbookValidationPayloadKindV1::TradeEvent,
-                    PathBuf::from(value),
-                    "--trade",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--trade-event=") {
-                parsed.set_payload(
-                    OrderbookValidationPayloadKindV1::TradeEvent,
-                    PathBuf::from(value),
-                    "--trade-event",
-                )?;
-            } else if arg == "--trade" || arg == "--trade-event" {
-                index += 1;
-                parsed.set_payload(
-                    OrderbookValidationPayloadKindV1::TradeEvent,
-                    PathBuf::from(require_value(args, index, arg)?),
-                    arg,
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--channel=") {
-                parsed.set_payload(
-                    OrderbookValidationPayloadKindV1::SettlementChannel,
-                    PathBuf::from(value),
-                    "--channel",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--settlement-channel=") {
-                parsed.set_payload(
-                    OrderbookValidationPayloadKindV1::SettlementChannel,
-                    PathBuf::from(value),
-                    "--settlement-channel",
-                )?;
-            } else if arg == "--channel" || arg == "--settlement-channel" {
-                index += 1;
-                parsed.set_payload(
-                    OrderbookValidationPayloadKindV1::SettlementChannel,
-                    PathBuf::from(require_value(args, index, arg)?),
-                    arg,
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--receipt=") {
-                parsed.set_payload(
-                    OrderbookValidationPayloadKindV1::SettlementReceipt,
-                    PathBuf::from(value),
-                    "--receipt",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--settlement-receipt=") {
-                parsed.set_payload(
-                    OrderbookValidationPayloadKindV1::SettlementReceipt,
-                    PathBuf::from(value),
-                    "--settlement-receipt",
-                )?;
-            } else if arg == "--receipt" || arg == "--settlement-receipt" {
-                index += 1;
-                parsed.set_payload(
-                    OrderbookValidationPayloadKindV1::SettlementReceipt,
-                    PathBuf::from(require_value(args, index, arg)?),
-                    arg,
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--format=") {
-                parsed.format = Some(OutputFormat::parse(value)?);
-            } else if arg == "--format" {
-                index += 1;
-                parsed.format = Some(OutputFormat::parse(require_value(
-                    args, index, "--format",
-                )?)?);
-            } else if let Some(value) = arg.strip_prefix("--telemetry-out=") {
-                parsed.telemetry_out = Some(PathBuf::from(value));
-            } else if arg == "--telemetry-out" {
-                index += 1;
-                parsed.telemetry_out = Some(PathBuf::from(require_value(
-                    args,
-                    index,
-                    "--telemetry-out",
-                )?));
-            } else if let Some(value) = arg.strip_prefix("--generated-at=") {
-                parsed.generated_at = Some(parse_u64_flag(value, "--generated-at")?);
-            } else if arg == "--generated-at" {
-                index += 1;
-                parsed.generated_at = Some(parse_u64_flag(
-                    require_value(args, index, "--generated-at")?,
-                    "--generated-at",
-                )?);
+            } else if parsed.parse_payload_alias(args, &mut index)? {
+            } else if parse_validation_output_option(args, &mut index, &mut parsed.output)? {
             } else {
                 return Err(CliError::Config(format!(
                     "unknown orderbook option `{arg}`; run `sorafs-validate --help`"
@@ -2120,15 +1463,59 @@ impl OrderbookArgs {
         self.kind = Some(kind);
         Ok(())
     }
+
+    fn parse_payload_alias(
+        &mut self,
+        args: &[String],
+        index: &mut usize,
+    ) -> Result<bool, CliError> {
+        for (flag, kind) in [
+            ("--order", OrderbookValidationPayloadKindV1::OrderRequest),
+            (
+                "--order-request",
+                OrderbookValidationPayloadKindV1::OrderRequest,
+            ),
+            ("--cancel", OrderbookValidationPayloadKindV1::OrderCancel),
+            (
+                "--order-cancel",
+                OrderbookValidationPayloadKindV1::OrderCancel,
+            ),
+            ("--trade", OrderbookValidationPayloadKindV1::TradeEvent),
+            (
+                "--trade-event",
+                OrderbookValidationPayloadKindV1::TradeEvent,
+            ),
+            (
+                "--channel",
+                OrderbookValidationPayloadKindV1::SettlementChannel,
+            ),
+            (
+                "--settlement-channel",
+                OrderbookValidationPayloadKindV1::SettlementChannel,
+            ),
+            (
+                "--receipt",
+                OrderbookValidationPayloadKindV1::SettlementReceipt,
+            ),
+            (
+                "--settlement-receipt",
+                OrderbookValidationPayloadKindV1::SettlementReceipt,
+            ),
+        ] {
+            if let Some(path) = parse_path_option(args, index, flag)? {
+                self.set_payload(kind, path, flag)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Default)]
 struct BundleArgs {
     bundle: Option<PathBuf>,
-    format: Option<OutputFormat>,
-    telemetry_out: Option<PathBuf>,
+    output: ValidationOutputArgs,
     now: Option<u64>,
-    generated_at: Option<u64>,
 }
 
 impl BundleArgs {
@@ -2137,43 +1524,10 @@ impl BundleArgs {
         let mut index = 0;
         while index < args.len() {
             let arg = &args[index];
-            if let Some(value) = arg.strip_prefix("--bundle=") {
-                parsed.bundle = Some(PathBuf::from(value));
-            } else if arg == "--bundle" {
-                index += 1;
-                parsed.bundle = Some(PathBuf::from(require_value(args, index, "--bundle")?));
-            } else if let Some(value) = arg.strip_prefix("--format=") {
-                parsed.format = Some(OutputFormat::parse(value)?);
-            } else if arg == "--format" {
-                index += 1;
-                parsed.format = Some(OutputFormat::parse(require_value(
-                    args, index, "--format",
-                )?)?);
-            } else if let Some(value) = arg.strip_prefix("--telemetry-out=") {
-                parsed.telemetry_out = Some(PathBuf::from(value));
-            } else if arg == "--telemetry-out" {
-                index += 1;
-                parsed.telemetry_out = Some(PathBuf::from(require_value(
-                    args,
-                    index,
-                    "--telemetry-out",
-                )?));
-            } else if let Some(value) = arg.strip_prefix("--now=") {
-                parsed.now = Some(parse_u64_flag(value, "--now")?);
-            } else if arg == "--now" {
-                index += 1;
-                parsed.now = Some(parse_u64_flag(
-                    require_value(args, index, "--now")?,
-                    "--now",
-                )?);
-            } else if let Some(value) = arg.strip_prefix("--generated-at=") {
-                parsed.generated_at = Some(parse_u64_flag(value, "--generated-at")?);
-            } else if arg == "--generated-at" {
-                index += 1;
-                parsed.generated_at = Some(parse_u64_flag(
-                    require_value(args, index, "--generated-at")?,
-                    "--generated-at",
-                )?);
+            if let Some(path) = parse_path_option(args, &mut index, "--bundle")? {
+                parsed.bundle = Some(path);
+            } else if parse_validation_output_option(args, &mut index, &mut parsed.output)? {
+            } else if parse_now_option(args, &mut index, &mut parsed.now)? {
             } else {
                 return Err(CliError::Config(format!(
                     "unknown bundle option `{arg}`; run `sorafs-validate --help`"
@@ -2192,9 +1546,7 @@ struct GovernanceArgs {
     head: Option<PathBuf>,
     blocks: Vec<PathBuf>,
     cid: Option<String>,
-    format: Option<OutputFormat>,
-    telemetry_out: Option<PathBuf>,
-    generated_at: Option<u64>,
+    output: ValidationOutputArgs,
 }
 
 impl GovernanceArgs {
@@ -2203,74 +1555,29 @@ impl GovernanceArgs {
         let mut index = 0;
         while index < args.len() {
             let arg = &args[index];
-            if let Some(value) = arg.strip_prefix("--node=") {
-                parsed.node = Some(PathBuf::from(value));
-            } else if arg == "--node" {
-                index += 1;
-                parsed.node = Some(PathBuf::from(require_value(args, index, "--node")?));
-            } else if let Some(value) = arg.strip_prefix("--block=") {
+            if let Some(path) = parse_path_option(args, &mut index, "--node")? {
+                parsed.node = Some(path);
+            } else if let Some(path) = parse_path_option(args, &mut index, "--block")? {
                 if parsed.head.is_some() {
-                    parsed.blocks.push(PathBuf::from(value));
+                    parsed.blocks.push(path);
                 } else if parsed.block.is_none() {
-                    parsed.block = Some(PathBuf::from(value));
+                    parsed.block = Some(path);
                 } else {
-                    parsed.blocks.push(PathBuf::from(value));
+                    parsed.blocks.push(path);
                 }
-            } else if arg == "--block" {
-                index += 1;
-                let value = require_value(args, index, "--block")?;
-                if parsed.head.is_some() {
-                    parsed.blocks.push(PathBuf::from(value));
-                } else if parsed.block.is_none() {
-                    parsed.block = Some(PathBuf::from(value));
-                } else {
-                    parsed.blocks.push(PathBuf::from(value));
-                }
-            } else if let Some(value) = arg.strip_prefix("--head=") {
-                parsed.head = Some(PathBuf::from(value));
+            } else if let Some(path) = parse_path_option(args, &mut index, "--head")? {
+                parsed.head = Some(path);
                 if let Some(block) = parsed.block.take() {
                     parsed.blocks.push(block);
                 }
-            } else if arg == "--head" {
-                index += 1;
-                parsed.head = Some(PathBuf::from(require_value(args, index, "--head")?));
-                if let Some(block) = parsed.block.take() {
-                    parsed.blocks.push(block);
-                }
-            } else if let Some(value) = arg.strip_prefix("--input=") {
-                parsed.node = Some(PathBuf::from(value));
-            } else if arg == "--input" {
-                index += 1;
-                parsed.node = Some(PathBuf::from(require_value(args, index, "--input")?));
+            } else if let Some(path) = parse_path_option(args, &mut index, "--input")? {
+                parsed.node = Some(path);
             } else if let Some(value) = arg.strip_prefix("--cid=") {
                 parsed.cid = Some(value.to_owned());
             } else if arg == "--cid" {
                 index += 1;
                 parsed.cid = Some(require_value(args, index, "--cid")?.to_owned());
-            } else if let Some(value) = arg.strip_prefix("--format=") {
-                parsed.format = Some(OutputFormat::parse(value)?);
-            } else if arg == "--format" {
-                index += 1;
-                parsed.format = Some(OutputFormat::parse(require_value(
-                    args, index, "--format",
-                )?)?);
-            } else if let Some(value) = arg.strip_prefix("--telemetry-out=") {
-                parsed.telemetry_out = Some(PathBuf::from(value));
-            } else if arg == "--telemetry-out" {
-                index += 1;
-                parsed.telemetry_out = Some(PathBuf::from(require_value(
-                    args,
-                    index,
-                    "--telemetry-out",
-                )?));
-            } else if let Some(value) = arg.strip_prefix("--generated-at=") {
-                parsed.generated_at = Some(parse_u64_flag(value, "--generated-at")?);
-            } else if arg == "--generated-at" {
-                index += 1;
-                parsed.generated_at = Some(parse_u64_flag(
-                    require_value(args, index, "--generated-at")?,
-                    "--generated-at",
-                )?);
+            } else if parse_validation_output_option(args, &mut index, &mut parsed.output)? {
             } else {
                 return Err(CliError::Config(format!(
                     "unknown governance option `{arg}`; run `sorafs-validate --help`"
@@ -2299,24 +1606,13 @@ impl ReleaseManifestArgs {
         let mut index = 0;
         while index < args.len() {
             let arg = &args[index];
-            if let Some(value) = arg.strip_prefix("--manifest=") {
-                set_release_path(&mut parsed.manifest, value, "--manifest")?;
-            } else if arg == "--manifest" {
-                index += 1;
-                set_release_path(
-                    &mut parsed.manifest,
-                    require_value(args, index, "--manifest")?,
-                    "--manifest",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--public-key=") {
-                set_release_path(&mut parsed.public_key, value, "--public-key")?;
-            } else if arg == "--public-key" {
-                index += 1;
-                set_release_path(
-                    &mut parsed.public_key,
-                    require_value(args, index, "--public-key")?,
-                    "--public-key",
-                )?;
+            if parse_release_path_option(args, &mut index, &mut parsed.manifest, "--manifest")? {
+            } else if parse_release_path_option(
+                args,
+                &mut index,
+                &mut parsed.public_key,
+                "--public-key",
+            )? {
             } else if let Some(value) = arg.strip_prefix("--public-key-fingerprint=") {
                 set_release_string(
                     &mut parsed.public_key_fingerprint,
@@ -2330,33 +1626,24 @@ impl ReleaseManifestArgs {
                     require_value(args, index, "--public-key-fingerprint")?,
                     "--public-key-fingerprint",
                 )?;
-            } else if let Some(value) = arg.strip_prefix("--signature=") {
-                set_release_path(&mut parsed.signature, value, "--signature")?;
-            } else if arg == "--signature" {
-                index += 1;
-                set_release_path(
-                    &mut parsed.signature,
-                    require_value(args, index, "--signature")?,
-                    "--signature",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--signing-seed=") {
-                set_release_path(&mut parsed.signing_seed, value, "--signing-seed")?;
-            } else if arg == "--signing-seed" {
-                index += 1;
-                set_release_path(
-                    &mut parsed.signing_seed,
-                    require_value(args, index, "--signing-seed")?,
-                    "--signing-seed",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--signature-out=") {
-                set_release_path(&mut parsed.signature_out, value, "--signature-out")?;
-            } else if arg == "--signature-out" {
-                index += 1;
-                set_release_path(
-                    &mut parsed.signature_out,
-                    require_value(args, index, "--signature-out")?,
-                    "--signature-out",
-                )?;
+            } else if parse_release_path_option(
+                args,
+                &mut index,
+                &mut parsed.signature,
+                "--signature",
+            )? {
+            } else if parse_release_path_option(
+                args,
+                &mut index,
+                &mut parsed.signing_seed,
+                "--signing-seed",
+            )? {
+            } else if parse_release_path_option(
+                args,
+                &mut index,
+                &mut parsed.signature_out,
+                "--signature-out",
+            )? {
             } else if arg == "--development-local-signing" {
                 if parsed.development_local_signing {
                     return Err(CliError::Config(
@@ -2373,6 +1660,28 @@ impl ReleaseManifestArgs {
             index += 1;
         }
         Ok(parsed)
+    }
+}
+
+fn parse_release_path_option(
+    args: &[String],
+    index: &mut usize,
+    target: &mut Option<PathBuf>,
+    flag: &str,
+) -> Result<bool, CliError> {
+    let arg = &args[*index];
+    let value = if arg == flag {
+        *index += 1;
+        Some(require_value(args, *index, flag)?)
+    } else {
+        arg.strip_prefix(flag)
+            .and_then(|suffix| suffix.strip_prefix('='))
+    };
+    if let Some(value) = value {
+        set_release_path(target, value, flag)?;
+        Ok(true)
+    } else {
+        Ok(false)
     }
 }
 
@@ -2414,10 +1723,8 @@ struct SignArgs {
     out: Option<PathBuf>,
     key_hex: Option<String>,
     key: Option<PathBuf>,
-    format: Option<OutputFormat>,
-    telemetry_out: Option<PathBuf>,
+    output: ValidationOutputArgs,
     now: Option<u64>,
-    generated_at: Option<u64>,
 }
 
 impl SignArgs {
@@ -2440,58 +1747,19 @@ impl SignArgs {
                     index,
                     "--payload-kind",
                 )?)?);
-            } else if let Some(value) = arg.strip_prefix("--input=") {
-                parsed.input = Some(PathBuf::from(value));
-            } else if arg == "--input" {
-                index += 1;
-                parsed.input = Some(PathBuf::from(require_value(args, index, "--input")?));
-            } else if let Some(value) = arg.strip_prefix("--out=") {
-                parsed.out = Some(PathBuf::from(value));
-            } else if arg == "--out" {
-                index += 1;
-                parsed.out = Some(PathBuf::from(require_value(args, index, "--out")?));
+            } else if let Some(path) = parse_path_option(args, &mut index, "--input")? {
+                parsed.input = Some(path);
+            } else if let Some(path) = parse_path_option(args, &mut index, "--out")? {
+                parsed.out = Some(path);
             } else if let Some(value) = arg.strip_prefix("--key-hex=") {
                 parsed.key_hex = Some(value.to_owned());
             } else if arg == "--key-hex" {
                 index += 1;
                 parsed.key_hex = Some(require_value(args, index, "--key-hex")?.to_owned());
-            } else if let Some(value) = arg.strip_prefix("--key=") {
-                parsed.key = Some(PathBuf::from(value));
-            } else if arg == "--key" {
-                index += 1;
-                parsed.key = Some(PathBuf::from(require_value(args, index, "--key")?));
-            } else if let Some(value) = arg.strip_prefix("--format=") {
-                parsed.format = Some(OutputFormat::parse(value)?);
-            } else if arg == "--format" {
-                index += 1;
-                parsed.format = Some(OutputFormat::parse(require_value(
-                    args, index, "--format",
-                )?)?);
-            } else if let Some(value) = arg.strip_prefix("--telemetry-out=") {
-                parsed.telemetry_out = Some(PathBuf::from(value));
-            } else if arg == "--telemetry-out" {
-                index += 1;
-                parsed.telemetry_out = Some(PathBuf::from(require_value(
-                    args,
-                    index,
-                    "--telemetry-out",
-                )?));
-            } else if let Some(value) = arg.strip_prefix("--now=") {
-                parsed.now = Some(parse_u64_flag(value, "--now")?);
-            } else if arg == "--now" {
-                index += 1;
-                parsed.now = Some(parse_u64_flag(
-                    require_value(args, index, "--now")?,
-                    "--now",
-                )?);
-            } else if let Some(value) = arg.strip_prefix("--generated-at=") {
-                parsed.generated_at = Some(parse_u64_flag(value, "--generated-at")?);
-            } else if arg == "--generated-at" {
-                index += 1;
-                parsed.generated_at = Some(parse_u64_flag(
-                    require_value(args, index, "--generated-at")?,
-                    "--generated-at",
-                )?);
+            } else if let Some(path) = parse_path_option(args, &mut index, "--key")? {
+                parsed.key = Some(path);
+            } else if parse_validation_output_option(args, &mut index, &mut parsed.output)? {
+            } else if parse_now_option(args, &mut index, &mut parsed.now)? {
             } else {
                 return Err(CliError::Config(format!(
                     "unknown sign option `{arg}`; run `sorafs-validate --help`"
@@ -2517,40 +1785,14 @@ impl PotrArgs {
         let mut index = 0;
         while index < args.len() {
             let arg = &args[index];
-            if let Some(value) = arg.strip_prefix("--receipt=") {
-                parsed.receipt = Some(PathBuf::from(value));
-            } else if arg == "--receipt" {
-                index += 1;
-                parsed.receipt = Some(PathBuf::from(require_value(args, index, "--receipt")?));
+            if let Some(path) = parse_path_option(args, &mut index, "--receipt")? {
+                parsed.receipt = Some(path);
             } else if let Some(value) = arg.strip_prefix("--profile=") {
                 parsed.profile = Some(parse_profile(value)?);
             } else if arg == "--profile" {
                 index += 1;
                 parsed.profile = Some(parse_profile(require_value(args, index, "--profile")?)?);
-            } else if let Some(value) = arg.strip_prefix("--format=") {
-                parsed.format = Some(OutputFormat::parse(value)?);
-            } else if arg == "--format" {
-                index += 1;
-                parsed.format = Some(OutputFormat::parse(require_value(
-                    args, index, "--format",
-                )?)?);
-            } else if let Some(value) = arg.strip_prefix("--telemetry-out=") {
-                parsed.telemetry_out = Some(PathBuf::from(value));
-            } else if arg == "--telemetry-out" {
-                index += 1;
-                parsed.telemetry_out = Some(PathBuf::from(require_value(
-                    args,
-                    index,
-                    "--telemetry-out",
-                )?));
-            } else if let Some(value) = arg.strip_prefix("--generated-at=") {
-                parsed.generated_at = Some(parse_u64_flag(value, "--generated-at")?);
-            } else if arg == "--generated-at" {
-                index += 1;
-                parsed.generated_at = Some(parse_u64_flag(
-                    require_value(args, index, "--generated-at")?,
-                    "--generated-at",
-                )?);
+            } else if parse_validation_output_option(args, &mut index, &mut parsed.output)? {
             } else {
                 return Err(CliError::Config(format!(
                     "unknown potr option `{arg}`; run `sorafs-validate --help`"
@@ -2566,9 +1808,7 @@ impl PotrArgs {
 struct OrderArgs {
     order: Option<PathBuf>,
     signed: bool,
-    format: Option<OutputFormat>,
-    telemetry_out: Option<PathBuf>,
-    generated_at: Option<u64>,
+    output: ValidationOutputArgs,
 }
 
 impl OrderArgs {
@@ -2577,57 +1817,13 @@ impl OrderArgs {
         let mut index = 0;
         while index < args.len() {
             let arg = &args[index];
-            if let Some(value) = arg.strip_prefix("--order=") {
-                parsed.set_order(PathBuf::from(value), false, "--order")?;
-            } else if arg == "--order" {
-                index += 1;
-                parsed.set_order(
-                    PathBuf::from(require_value(args, index, "--order")?),
-                    false,
-                    "--order",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--input=") {
-                parsed.set_order(PathBuf::from(value), false, "--input")?;
-            } else if arg == "--input" {
-                index += 1;
-                parsed.set_order(
-                    PathBuf::from(require_value(args, index, "--input")?),
-                    false,
-                    "--input",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--signed-order=") {
-                parsed.set_order(PathBuf::from(value), true, "--signed-order")?;
-            } else if arg == "--signed-order" {
-                index += 1;
-                parsed.set_order(
-                    PathBuf::from(require_value(args, index, "--signed-order")?),
-                    true,
-                    "--signed-order",
-                )?;
-            } else if let Some(value) = arg.strip_prefix("--format=") {
-                parsed.format = Some(OutputFormat::parse(value)?);
-            } else if arg == "--format" {
-                index += 1;
-                parsed.format = Some(OutputFormat::parse(require_value(
-                    args, index, "--format",
-                )?)?);
-            } else if let Some(value) = arg.strip_prefix("--telemetry-out=") {
-                parsed.telemetry_out = Some(PathBuf::from(value));
-            } else if arg == "--telemetry-out" {
-                index += 1;
-                parsed.telemetry_out = Some(PathBuf::from(require_value(
-                    args,
-                    index,
-                    "--telemetry-out",
-                )?));
-            } else if let Some(value) = arg.strip_prefix("--generated-at=") {
-                parsed.generated_at = Some(parse_u64_flag(value, "--generated-at")?);
-            } else if arg == "--generated-at" {
-                index += 1;
-                parsed.generated_at = Some(parse_u64_flag(
-                    require_value(args, index, "--generated-at")?,
-                    "--generated-at",
-                )?);
+            if let Some(path) = parse_path_option(args, &mut index, "--order")? {
+                parsed.set_order(path, false, "--order")?;
+            } else if let Some(path) = parse_path_option(args, &mut index, "--input")? {
+                parsed.set_order(path, false, "--input")?;
+            } else if let Some(path) = parse_path_option(args, &mut index, "--signed-order")? {
+                parsed.set_order(path, true, "--signed-order")?;
+            } else if parse_validation_output_option(args, &mut index, &mut parsed.output)? {
             } else {
                 return Err(CliError::Config(format!(
                     "unknown order option `{arg}`; run `sorafs-validate --help`"
@@ -2650,7 +1846,7 @@ impl OrderArgs {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputFormat {
     Json,
     Table,
@@ -3691,24 +2887,37 @@ mod tests {
             .join(path)
     }
 
-    #[test]
-    fn output_format_parse_accepts_supported_values() {
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    fn assert_bounded_cli_reader(maximum_bytes: usize, filename: &str) {
+        let directory = tempfile::tempdir().expect("temporary input directory");
+        let path = directory.path().join(filename);
+        fs::write(&path, vec![0xA5; maximum_bytes]).expect("write exact-boundary input");
+        assert_eq!(
+            read_cli_bytes_bounded(&path, maximum_bytes)
+                .expect("read exact-boundary input")
+                .len(),
+            maximum_bytes
+        );
+
+        fs::write(&path, vec![0xA5; maximum_bytes + 1]).expect("write one-over input");
         assert!(matches!(
-            OutputFormat::parse("json"),
-            Ok(OutputFormat::Json)
-        ));
-        assert!(matches!(
-            OutputFormat::parse("table"),
-            Ok(OutputFormat::Table)
-        ));
-        assert!(matches!(
-            OutputFormat::parse("yaml"),
-            Ok(OutputFormat::Yaml)
+            read_cli_bytes_bounded(&path, maximum_bytes),
+            Err(CliError::Validation(message)) if message.contains("input ceiling")
         ));
     }
 
     #[test]
-    fn output_format_parse_rejects_unknown_values() {
+    fn output_format_parse_accepts_supported_values_and_rejects_unknown_values() {
+        for (value, expected) in [
+            ("json", OutputFormat::Json),
+            ("table", OutputFormat::Table),
+            ("yaml", OutputFormat::Yaml),
+        ] {
+            assert!(matches!(OutputFormat::parse(value), Ok(actual) if actual == expected));
+        }
         assert!(matches!(
             OutputFormat::parse("xml"),
             Err(CliError::Config(message)) if message.contains("unsupported --format")
@@ -3716,50 +2925,13 @@ mod tests {
     }
 
     #[test]
-    fn bounded_cli_reader_accepts_boundary_and_rejects_one_over() {
-        let directory = tempfile::tempdir().expect("temporary input directory");
-        let path = directory.path().join("provider-advert.to");
-        fs::write(&path, vec![0xA5; PROVIDER_ADVERT_MAX_CANONICAL_BYTES_V1])
-            .expect("write exact-boundary input");
-        assert_eq!(
-            read_cli_bytes_bounded(&path, PROVIDER_ADVERT_MAX_CANONICAL_BYTES_V1)
-                .expect("exact input boundary"),
-            vec![0xA5; PROVIDER_ADVERT_MAX_CANONICAL_BYTES_V1]
-        );
-
-        fs::write(
-            &path,
-            vec![0xA5; PROVIDER_ADVERT_MAX_CANONICAL_BYTES_V1 + 1],
-        )
-        .expect("write one-over input");
-        assert!(matches!(
-            read_cli_bytes_bounded(&path, PROVIDER_ADVERT_MAX_CANONICAL_BYTES_V1),
-            Err(CliError::Validation(message)) if message.contains("input ceiling")
-        ));
-    }
-
-    #[test]
-    fn bounded_orderbook_cli_reader_accepts_boundary_and_rejects_one_over() {
-        let directory = tempfile::tempdir().expect("temporary input directory");
-        let path = directory.path().join("orderbook.to");
-        fs::write(&path, vec![0xA5; ORDERBOOK_PAYLOAD_MAX_CANONICAL_BYTES_V1])
-            .expect("write exact-boundary orderbook input");
-        assert_eq!(
-            read_cli_bytes_bounded(&path, ORDERBOOK_PAYLOAD_MAX_CANONICAL_BYTES_V1)
-                .expect("exact orderbook input boundary")
-                .len(),
-            ORDERBOOK_PAYLOAD_MAX_CANONICAL_BYTES_V1
-        );
-
-        fs::write(
-            &path,
-            vec![0xA5; ORDERBOOK_PAYLOAD_MAX_CANONICAL_BYTES_V1 + 1],
-        )
-        .expect("write one-over orderbook input");
-        assert!(matches!(
-            read_cli_bytes_bounded(&path, ORDERBOOK_PAYLOAD_MAX_CANONICAL_BYTES_V1),
-            Err(CliError::Validation(message)) if message.contains("input ceiling")
-        ));
+    fn bounded_cli_reader_enforces_each_payload_ceiling() {
+        for (maximum_bytes, filename) in [
+            (PROVIDER_ADVERT_MAX_CANONICAL_BYTES_V1, "provider-advert.to"),
+            (ORDERBOOK_PAYLOAD_MAX_CANONICAL_BYTES_V1, "orderbook.to"),
+        ] {
+            assert_bounded_cli_reader(maximum_bytes, filename);
+        }
     }
 
     #[test]
@@ -3790,64 +2962,52 @@ mod tests {
         ];
         let parsed = AdvertArgs::parse(&args).expect("parse args");
         assert_eq!(parsed.input, Some(PathBuf::from("advert.to")));
-        assert!(matches!(parsed.format, Some(OutputFormat::Json)));
-        assert_eq!(parsed.telemetry_out, Some(PathBuf::from("out.json")));
+        assert!(matches!(parsed.output.format, Some(OutputFormat::Json)));
+        assert_eq!(parsed.output.telemetry_out, Some(PathBuf::from("out.json")));
         assert_eq!(parsed.now, Some(5));
-        assert_eq!(parsed.generated_at, Some(6));
+        assert_eq!(parsed.output.generated_at, Some(6));
     }
 
     #[test]
-    fn admission_args_parse_reads_input_format_and_generated_at() {
-        let args = [
-            "--input=envelope.to".to_owned(),
-            "--format=json".to_owned(),
-            "--telemetry-out=out.json".to_owned(),
-            "--generated-at=6".to_owned(),
-        ];
-        let parsed = AdmissionArgs::parse(&args).expect("parse args");
+    fn admission_args_parse_covers_inputs_and_mutually_exclusive_updates() {
+        let parsed = AdmissionArgs::parse(&args(&[
+            "--input=envelope.to",
+            "--format=json",
+            "--telemetry-out=out.json",
+            "--generated-at=6",
+        ]))
+        .expect("parse args");
         assert_eq!(parsed.input, Some(PathBuf::from("envelope.to")));
-        assert!(matches!(parsed.format, Some(OutputFormat::Json)));
-        assert_eq!(parsed.telemetry_out, Some(PathBuf::from("out.json")));
-        assert_eq!(parsed.generated_at, Some(6));
-    }
+        assert!(matches!(parsed.output.format, Some(OutputFormat::Json)));
+        assert_eq!(parsed.output.telemetry_out, Some(PathBuf::from("out.json")));
+        assert_eq!(parsed.output.generated_at, Some(6));
 
-    #[test]
-    fn admission_args_parse_accepts_envelope_alias() {
-        let args = ["--envelope=envelope.to".to_owned()];
-        let parsed = AdmissionArgs::parse(&args).expect("parse args");
+        let parsed =
+            AdmissionArgs::parse(&args(&["--envelope=envelope.to"])).expect("parse envelope alias");
         assert_eq!(parsed.input, Some(PathBuf::from("envelope.to")));
-    }
 
-    #[test]
-    fn admission_args_parse_reads_renewal_and_revocation_flags() {
-        let args = [
-            "--envelope=envelope.to".to_owned(),
-            "--renewal=renewal.to".to_owned(),
-        ];
-        let parsed = AdmissionArgs::parse(&args).expect("parse renewal args");
+        let parsed =
+            AdmissionArgs::parse(&args(&["--envelope=envelope.to", "--renewal=renewal.to"]))
+                .expect("parse renewal args");
         assert_eq!(parsed.input, Some(PathBuf::from("envelope.to")));
         assert_eq!(parsed.renewal, Some(PathBuf::from("renewal.to")));
         assert_eq!(parsed.revocation, None);
 
-        let args = [
-            "--envelope=envelope.to".to_owned(),
-            "--revocation=revocation.to".to_owned(),
-        ];
-        let parsed = AdmissionArgs::parse(&args).expect("parse revocation args");
+        let parsed = AdmissionArgs::parse(&args(&[
+            "--envelope=envelope.to",
+            "--revocation=revocation.to",
+        ]))
+        .expect("parse revocation args");
         assert_eq!(parsed.input, Some(PathBuf::from("envelope.to")));
         assert_eq!(parsed.renewal, None);
         assert_eq!(parsed.revocation, Some(PathBuf::from("revocation.to")));
-    }
 
-    #[test]
-    fn admission_args_parse_rejects_renewal_revocation_conflict() {
-        let args = [
-            "--envelope=envelope.to".to_owned(),
-            "--renewal=renewal.to".to_owned(),
-            "--revocation=revocation.to".to_owned(),
-        ];
         assert!(matches!(
-            AdmissionArgs::parse(&args),
+            AdmissionArgs::parse(&args(&[
+                "--envelope=envelope.to",
+                "--renewal=renewal.to",
+                "--revocation=revocation.to",
+            ])),
             Err(CliError::Config(message))
                 if message.contains("either --renewal or --revocation")
         ));
@@ -3865,9 +3025,9 @@ mod tests {
         let parsed = PorArgs::parse(&args).expect("parse args");
         assert_eq!(parsed.challenge, Some(PathBuf::from("challenge.to")));
         assert_eq!(parsed.proof, Some(PathBuf::from("proof.to")));
-        assert!(matches!(parsed.format, Some(OutputFormat::Json)));
-        assert_eq!(parsed.telemetry_out, Some(PathBuf::from("out.json")));
-        assert_eq!(parsed.generated_at, Some(6));
+        assert!(matches!(parsed.output.format, Some(OutputFormat::Json)));
+        assert_eq!(parsed.output.telemetry_out, Some(PathBuf::from("out.json")));
+        assert_eq!(parsed.output.generated_at, Some(6));
     }
 
     #[test]
@@ -3884,9 +3044,9 @@ mod tests {
         assert_eq!(parsed.commitment, Some(PathBuf::from("commitment.to")));
         assert_eq!(parsed.challenge, Some(PathBuf::from("challenge.to")));
         assert_eq!(parsed.proof, Some(PathBuf::from("proof.to")));
-        assert!(matches!(parsed.format, Some(OutputFormat::Json)));
-        assert_eq!(parsed.telemetry_out, Some(PathBuf::from("out.json")));
-        assert_eq!(parsed.generated_at, Some(6));
+        assert!(matches!(parsed.output.format, Some(OutputFormat::Json)));
+        assert_eq!(parsed.output.telemetry_out, Some(PathBuf::from("out.json")));
+        assert_eq!(parsed.output.generated_at, Some(6));
     }
 
     #[test]
@@ -3901,9 +3061,9 @@ mod tests {
         let parsed = PotrArgs::parse(&args).expect("parse args");
         assert_eq!(parsed.receipt, Some(PathBuf::from("receipt.to")));
         assert!(matches!(parsed.profile, Some(ProofStreamTier::Archive)));
-        assert!(matches!(parsed.format, Some(OutputFormat::Json)));
-        assert_eq!(parsed.telemetry_out, Some(PathBuf::from("out.json")));
-        assert_eq!(parsed.generated_at, Some(6));
+        assert!(matches!(parsed.output.format, Some(OutputFormat::Json)));
+        assert_eq!(parsed.output.telemetry_out, Some(PathBuf::from("out.json")));
+        assert_eq!(parsed.output.generated_at, Some(6));
     }
 
     #[test]
@@ -3920,10 +3080,10 @@ mod tests {
             parsed.bundle,
             Some(PathBuf::from("fixtures/sorafs_manifest"))
         );
-        assert!(matches!(parsed.format, Some(OutputFormat::Json)));
-        assert_eq!(parsed.telemetry_out, Some(PathBuf::from("out.json")));
+        assert!(matches!(parsed.output.format, Some(OutputFormat::Json)));
+        assert_eq!(parsed.output.telemetry_out, Some(PathBuf::from("out.json")));
         assert_eq!(parsed.now, Some(5));
-        assert_eq!(parsed.generated_at, Some(6));
+        assert_eq!(parsed.output.generated_at, Some(6));
     }
 
     #[test]
@@ -3939,9 +3099,9 @@ mod tests {
         let parsed = GovernanceArgs::parse(&args).expect("parse args");
         assert_eq!(parsed.node, Some(PathBuf::from("governance.to")));
         assert_eq!(parsed.cid.as_deref(), Some(cid.as_str()));
-        assert!(matches!(parsed.format, Some(OutputFormat::Json)));
-        assert_eq!(parsed.telemetry_out, Some(PathBuf::from("out.json")));
-        assert_eq!(parsed.generated_at, Some(6));
+        assert!(matches!(parsed.output.format, Some(OutputFormat::Json)));
+        assert_eq!(parsed.output.telemetry_out, Some(PathBuf::from("out.json")));
+        assert_eq!(parsed.output.generated_at, Some(6));
     }
 
     #[test]
@@ -3960,7 +3120,7 @@ mod tests {
             parsed.blocks,
             vec![PathBuf::from("block-0.to"), PathBuf::from("block-1.to")]
         );
-        assert!(matches!(parsed.format, Some(OutputFormat::Json)));
+        assert!(matches!(parsed.output.format, Some(OutputFormat::Json)));
     }
 
     #[test]
@@ -4002,10 +3162,10 @@ mod tests {
             parsed.key_hex.as_deref(),
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         );
-        assert!(matches!(parsed.format, Some(OutputFormat::Json)));
-        assert_eq!(parsed.telemetry_out, Some(PathBuf::from("out.json")));
+        assert!(matches!(parsed.output.format, Some(OutputFormat::Json)));
+        assert_eq!(parsed.output.telemetry_out, Some(PathBuf::from("out.json")));
         assert_eq!(parsed.now, Some(5));
-        assert_eq!(parsed.generated_at, Some(6));
+        assert_eq!(parsed.output.generated_at, Some(6));
     }
 
     #[test]
@@ -4043,25 +3203,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_ed25519_seed_hex_accepts_canonical_lowercase_hex() {
+    fn parse_ed25519_seed_hex_enforces_canonical_nonzero_material() {
         let seed = parse_ed25519_seed_hex(
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "--key-hex",
         )
         .expect("parse seed");
         assert_eq!(seed, [0xAA; 32]);
-    }
 
-    #[test]
-    fn parse_ed25519_seed_hex_rejects_wrong_length() {
         assert!(matches!(
             parse_ed25519_seed_hex("abcd", "--key-hex"),
             Err(CliError::Config(message)) if message.contains("lowercase hex")
         ));
-    }
-
-    #[test]
-    fn parse_ed25519_seed_hex_rejects_noncanonical_text() {
         for value in [
             "ed25519:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -4075,10 +3228,6 @@ mod tests {
                 Err(CliError::Config(message)) if message.contains("lowercase hex")
             ));
         }
-    }
-
-    #[test]
-    fn parse_ed25519_seed_hex_rejects_all_zero_seed_material() {
         assert!(matches!(
             parse_ed25519_seed_hex(
                 "0000000000000000000000000000000000000000000000000000000000000000",
@@ -4219,50 +3368,43 @@ mod tests {
     }
 
     #[test]
-    fn repair_args_parse_reads_kind_input_format_and_generated_at() {
-        let args = [
-            "--kind=task".to_owned(),
-            "--input=repair-task.to".to_owned(),
-            "--format=json".to_owned(),
-            "--telemetry-out=out.json".to_owned(),
-            "--generated-at=6".to_owned(),
-        ];
-        let parsed = RepairArgs::parse(&args).expect("parse args");
+    fn repair_args_parse_covers_primary_alias_and_conflicting_inputs() {
+        let parsed = RepairArgs::parse(&args(&[
+            "--kind=task",
+            "--input=repair-task.to",
+            "--format=json",
+            "--telemetry-out=out.json",
+            "--generated-at=6",
+        ]))
+        .expect("parse args");
         assert_eq!(parsed.input, Some(PathBuf::from("repair-task.to")));
         assert!(matches!(
             parsed.kind,
             Some(RepairValidationPayloadKindV1::TaskRecord)
         ));
-        assert!(matches!(parsed.format, Some(OutputFormat::Json)));
-        assert_eq!(parsed.telemetry_out, Some(PathBuf::from("out.json")));
-        assert_eq!(parsed.generated_at, Some(6));
-    }
+        assert!(matches!(parsed.output.format, Some(OutputFormat::Json)));
+        assert_eq!(parsed.output.telemetry_out, Some(PathBuf::from("out.json")));
+        assert_eq!(parsed.output.generated_at, Some(6));
 
-    #[test]
-    fn repair_args_parse_accepts_task_alias() {
-        let args = ["--task=repair-task.to".to_owned()];
-        let parsed = RepairArgs::parse(&args).expect("parse args");
+        let parsed =
+            RepairArgs::parse(&args(&["--task=repair-task.to"])).expect("parse task alias");
         assert_eq!(parsed.input, Some(PathBuf::from("repair-task.to")));
         assert!(matches!(
             parsed.kind,
             Some(RepairValidationPayloadKindV1::TaskRecord)
         ));
-    }
 
-    #[test]
-    fn repair_args_parse_rejects_multiple_payload_aliases() {
-        let args = [
-            "--task=repair-task.to".to_owned(),
-            "--report=repair-report.to".to_owned(),
-        ];
         assert!(matches!(
-            RepairArgs::parse(&args),
+            RepairArgs::parse(&args(&[
+                "--task=repair-task.to",
+                "--report=repair-report.to",
+            ])),
             Err(CliError::Config(message)) if message.contains("repair accepts one payload input")
         ));
     }
 
     #[test]
-    fn parse_repair_kind_accepts_supported_aliases() {
+    fn parse_repair_kind_accepts_current_and_rejects_retired_aliases() {
         assert!(matches!(
             parse_repair_kind("task-record"),
             Ok(RepairValidationPayloadKindV1::TaskRecord)
@@ -4271,10 +3413,6 @@ mod tests {
             parse_repair_kind("audit-event"),
             Ok(RepairValidationPayloadKindV1::AuditEvent)
         ));
-    }
-
-    #[test]
-    fn repair_cli_rejects_retired_envelope_and_worker_aliases() {
         for kind in [
             "signed-auditor",
             "signed-auditor-request",
@@ -4304,269 +3442,232 @@ mod tests {
     }
 
     #[test]
-    fn pop_args_parse_reads_kind_input_format_and_generated_at() {
-        let args = [
-            "--kind=credential".to_owned(),
-            "--input=pop-credential.to".to_owned(),
-            "--format=json".to_owned(),
-            "--telemetry-out=out.json".to_owned(),
-            "--generated-at=6".to_owned(),
-        ];
-        let parsed = PopArgs::parse(&args).expect("parse args");
+    fn pop_args_and_kinds_cover_primary_aliases_and_conflicts() {
+        let parsed = PopArgs::parse(&args(&[
+            "--kind=credential",
+            "--input=pop-credential.to",
+            "--format=json",
+            "--telemetry-out=out.json",
+            "--generated-at=6",
+        ]))
+        .expect("parse args");
         assert_eq!(parsed.input, Some(PathBuf::from("pop-credential.to")));
         assert!(matches!(
             parsed.kind,
             Some(PopValidationPayloadKindV1::Credential)
         ));
-        assert!(matches!(parsed.format, Some(OutputFormat::Json)));
-        assert_eq!(parsed.telemetry_out, Some(PathBuf::from("out.json")));
-        assert_eq!(parsed.generated_at, Some(6));
-    }
+        assert!(matches!(parsed.output.format, Some(OutputFormat::Json)));
+        assert_eq!(parsed.output.telemetry_out, Some(PathBuf::from("out.json")));
+        assert_eq!(parsed.output.generated_at, Some(6));
 
-    #[test]
-    fn pop_args_parse_accepts_membership_proof_alias() {
-        let args = ["--membership-proof=pop-proof.to".to_owned()];
-        let parsed = PopArgs::parse(&args).expect("parse args");
-        assert_eq!(parsed.input, Some(PathBuf::from("pop-proof.to")));
-        assert!(matches!(
-            parsed.kind,
-            Some(PopValidationPayloadKindV1::MembershipProof)
-        ));
-    }
+        for (flag, path, kind) in [
+            (
+                "--membership-proof=pop-proof.to",
+                "pop-proof.to",
+                PopValidationPayloadKindV1::MembershipProof,
+            ),
+            (
+                "--issued-bundle=pop-issued-bundle.to",
+                "pop-issued-bundle.to",
+                PopValidationPayloadKindV1::IssuedCredentialBundle,
+            ),
+        ] {
+            let parsed = PopArgs::parse(&args(&[flag])).expect("parse PoP alias");
+            assert_eq!(parsed.input, Some(PathBuf::from(path)));
+            assert_eq!(parsed.kind, Some(kind));
+        }
 
-    #[test]
-    fn pop_args_parse_accepts_issued_bundle_alias() {
-        let args = ["--issued-bundle=pop-issued-bundle.to".to_owned()];
-        let parsed = PopArgs::parse(&args).expect("parse args");
-        assert_eq!(parsed.input, Some(PathBuf::from("pop-issued-bundle.to")));
         assert!(matches!(
-            parsed.kind,
-            Some(PopValidationPayloadKindV1::IssuedCredentialBundle)
-        ));
-    }
-
-    #[test]
-    fn pop_args_parse_rejects_multiple_payload_aliases() {
-        let args = [
-            "--credential=pop-credential.to".to_owned(),
-            "--root=pop-root.to".to_owned(),
-        ];
-        assert!(matches!(
-            PopArgs::parse(&args),
+            PopArgs::parse(&args(&[
+                "--credential=pop-credential.to",
+                "--root=pop-root.to",
+            ])),
             Err(CliError::Config(message)) if message.contains("pop accepts one payload input")
         ));
+
+        for (label, expected) in [
+            ("credential", PopValidationPayloadKindV1::Credential),
+            (
+                "commitment-root",
+                PopValidationPayloadKindV1::CommitmentRoot,
+            ),
+            (
+                "revocation-list",
+                PopValidationPayloadKindV1::RevocationList,
+            ),
+            (
+                "issued-credential-bundle",
+                PopValidationPayloadKindV1::IssuedCredentialBundle,
+            ),
+            (
+                "enrollment-request",
+                PopValidationPayloadKindV1::EnrollmentRequest,
+            ),
+            (
+                "renewal-request",
+                PopValidationPayloadKindV1::RenewalRequest,
+            ),
+            (
+                "membership-proof",
+                PopValidationPayloadKindV1::MembershipProof,
+            ),
+        ] {
+            assert_eq!(parse_pop_kind(label).expect("parse PoP kind"), expected);
+        }
     }
 
     #[test]
-    fn parse_pop_kind_accepts_supported_aliases() {
-        assert!(matches!(
-            parse_pop_kind("credential"),
-            Ok(PopValidationPayloadKindV1::Credential)
-        ));
-        assert!(matches!(
-            parse_pop_kind("commitment-root"),
-            Ok(PopValidationPayloadKindV1::CommitmentRoot)
-        ));
-        assert!(matches!(
-            parse_pop_kind("revocation-list"),
-            Ok(PopValidationPayloadKindV1::RevocationList)
-        ));
-        assert!(matches!(
-            parse_pop_kind("issued-credential-bundle"),
-            Ok(PopValidationPayloadKindV1::IssuedCredentialBundle)
-        ));
-        assert!(matches!(
-            parse_pop_kind("enrollment-request"),
-            Ok(PopValidationPayloadKindV1::EnrollmentRequest)
-        ));
-        assert!(matches!(
-            parse_pop_kind("renewal-request"),
-            Ok(PopValidationPayloadKindV1::RenewalRequest)
-        ));
-        assert!(matches!(
-            parse_pop_kind("membership-proof"),
-            Ok(PopValidationPayloadKindV1::MembershipProof)
-        ));
-    }
-
-    #[test]
-    fn hedging_args_parse_reads_kind_input_format_and_generated_at() {
-        let args = [
-            "--kind=billing-statement".to_owned(),
-            "--input=statement.to".to_owned(),
-            "--format=json".to_owned(),
-            "--telemetry-out=out.json".to_owned(),
-            "--generated-at=6".to_owned(),
-        ];
-        let parsed = HedgingArgs::parse(&args).expect("parse args");
+    fn hedging_args_and_kinds_cover_primary_alias_and_conflict() {
+        let parsed = HedgingArgs::parse(&args(&[
+            "--kind=billing-statement",
+            "--input=statement.to",
+            "--format=json",
+            "--telemetry-out=out.json",
+            "--generated-at=6",
+        ]))
+        .expect("parse args");
         assert_eq!(parsed.input, Some(PathBuf::from("statement.to")));
         assert!(matches!(
             parsed.kind,
             Some(HedgingValidationPayloadKindV1::BillingStatement)
         ));
-        assert!(matches!(parsed.format, Some(OutputFormat::Json)));
-        assert_eq!(parsed.telemetry_out, Some(PathBuf::from("out.json")));
-        assert_eq!(parsed.generated_at, Some(6));
-    }
+        assert!(matches!(parsed.output.format, Some(OutputFormat::Json)));
+        assert_eq!(parsed.output.telemetry_out, Some(PathBuf::from("out.json")));
+        assert_eq!(parsed.output.generated_at, Some(6));
 
-    #[test]
-    fn hedging_args_parse_accepts_statement_alias() {
-        let args = ["--statement=statement.to".to_owned()];
-        let parsed = HedgingArgs::parse(&args).expect("parse args");
+        let parsed = HedgingArgs::parse(&args(&["--statement=statement.to"]))
+            .expect("parse statement alias");
         assert_eq!(parsed.input, Some(PathBuf::from("statement.to")));
         assert!(matches!(
             parsed.kind,
             Some(HedgingValidationPayloadKindV1::BillingStatement)
         ));
-    }
 
-    #[test]
-    fn hedging_args_parse_rejects_multiple_payload_aliases() {
-        let args = [
-            "--feed=feed.to".to_owned(),
-            "--statement=statement.to".to_owned(),
-        ];
         assert!(matches!(
-            HedgingArgs::parse(&args),
+            HedgingArgs::parse(&args(&[
+                "--feed=feed.to",
+                "--statement=statement.to",
+            ])),
             Err(CliError::Config(message)) if message.contains("hedging accepts one payload input")
         ));
+
+        for (label, expected) in [
+            ("price-feed", HedgingValidationPayloadKindV1::PriceFeed),
+            (
+                "reference-price-decision",
+                HedgingValidationPayloadKindV1::ReferencePriceDecision,
+            ),
+            (
+                "billing-line-item",
+                HedgingValidationPayloadKindV1::BillingLineItem,
+            ),
+            (
+                "billing-statement",
+                HedgingValidationPayloadKindV1::BillingStatement,
+            ),
+        ] {
+            assert_eq!(
+                parse_hedging_kind(label).expect("parse hedging kind"),
+                expected
+            );
+        }
     }
 
     #[test]
-    fn parse_hedging_kind_accepts_supported_aliases() {
-        assert!(matches!(
-            parse_hedging_kind("price-feed"),
-            Ok(HedgingValidationPayloadKindV1::PriceFeed)
-        ));
-        assert!(matches!(
-            parse_hedging_kind("reference-price-decision"),
-            Ok(HedgingValidationPayloadKindV1::ReferencePriceDecision)
-        ));
-        assert!(matches!(
-            parse_hedging_kind("billing-line-item"),
-            Ok(HedgingValidationPayloadKindV1::BillingLineItem)
-        ));
-        assert!(matches!(
-            parse_hedging_kind("billing-statement"),
-            Ok(HedgingValidationPayloadKindV1::BillingStatement)
-        ));
-    }
-
-    #[test]
-    fn orderbook_args_parse_reads_kind_input_format_and_generated_at() {
-        let args = [
-            "--kind=settlement-receipt".to_owned(),
-            "--input=receipt.to".to_owned(),
-            "--format=json".to_owned(),
-            "--telemetry-out=out.json".to_owned(),
-            "--generated-at=6".to_owned(),
-        ];
-        let parsed = OrderbookArgs::parse(&args).expect("parse args");
+    fn orderbook_args_and_kinds_cover_aliases_conflicts_and_retired_inputs() {
+        let parsed = OrderbookArgs::parse(&args(&[
+            "--kind=settlement-receipt",
+            "--input=receipt.to",
+            "--format=json",
+            "--telemetry-out=out.json",
+            "--generated-at=6",
+        ]))
+        .expect("parse args");
         assert_eq!(parsed.input, Some(PathBuf::from("receipt.to")));
         assert!(matches!(
             parsed.kind,
             Some(OrderbookValidationPayloadKindV1::SettlementReceipt)
         ));
-        assert!(matches!(parsed.format, Some(OutputFormat::Json)));
-        assert_eq!(parsed.telemetry_out, Some(PathBuf::from("out.json")));
-        assert_eq!(parsed.generated_at, Some(6));
-    }
+        assert!(matches!(parsed.output.format, Some(OutputFormat::Json)));
+        assert_eq!(parsed.output.telemetry_out, Some(PathBuf::from("out.json")));
+        assert_eq!(parsed.output.generated_at, Some(6));
 
-    #[test]
-    fn orderbook_args_parse_accepts_receipt_alias() {
-        let args = ["--receipt=receipt.to".to_owned()];
-        let parsed = OrderbookArgs::parse(&args).expect("parse args");
+        let parsed =
+            OrderbookArgs::parse(&args(&["--receipt=receipt.to"])).expect("parse receipt alias");
         assert_eq!(parsed.input, Some(PathBuf::from("receipt.to")));
         assert!(matches!(
             parsed.kind,
             Some(OrderbookValidationPayloadKindV1::SettlementReceipt)
         ));
-    }
 
-    #[test]
-    fn orderbook_args_parse_rejects_retired_runtime_snapshot_alias() {
-        let args = ["--runtime-snapshot=snapshot.to".to_owned()];
-        let error = OrderbookArgs::parse(&args).expect_err("retired alias must be rejected");
-        assert!(error.to_string().contains("unsupported orderbook option"));
-    }
+        let error = OrderbookArgs::parse(&args(&["--runtime-snapshot=snapshot.to"]))
+            .expect_err("retired alias must be rejected");
+        assert!(error.to_string().contains("unknown orderbook option"));
 
-    #[test]
-    fn orderbook_args_parse_rejects_multiple_payload_aliases() {
-        let args = [
-            "--order=order.to".to_owned(),
-            "--receipt=receipt.to".to_owned(),
-        ];
         assert!(matches!(
-            OrderbookArgs::parse(&args),
+            OrderbookArgs::parse(&args(&[
+                "--order=order.to",
+                "--receipt=receipt.to",
+            ])),
             Err(CliError::Config(message)) if message.contains("orderbook accepts one payload input")
         ));
-    }
 
-    #[test]
-    fn parse_orderbook_kind_accepts_supported_aliases() {
-        assert!(matches!(
-            parse_orderbook_kind("order-request"),
-            Ok(OrderbookValidationPayloadKindV1::OrderRequest)
-        ));
-        assert!(matches!(
-            parse_orderbook_kind("order-cancel"),
-            Ok(OrderbookValidationPayloadKindV1::OrderCancel)
-        ));
-        assert!(matches!(
-            parse_orderbook_kind("trade-event"),
-            Ok(OrderbookValidationPayloadKindV1::TradeEvent)
-        ));
-        assert!(matches!(
-            parse_orderbook_kind("settlement-channel"),
-            Ok(OrderbookValidationPayloadKindV1::SettlementChannel)
-        ));
-        assert!(matches!(
-            parse_orderbook_kind("settlement-receipt"),
-            Ok(OrderbookValidationPayloadKindV1::SettlementReceipt)
-        ));
+        for (label, expected) in [
+            (
+                "order-request",
+                OrderbookValidationPayloadKindV1::OrderRequest,
+            ),
+            (
+                "order-cancel",
+                OrderbookValidationPayloadKindV1::OrderCancel,
+            ),
+            ("trade-event", OrderbookValidationPayloadKindV1::TradeEvent),
+            (
+                "settlement-channel",
+                OrderbookValidationPayloadKindV1::SettlementChannel,
+            ),
+            (
+                "settlement-receipt",
+                OrderbookValidationPayloadKindV1::SettlementReceipt,
+            ),
+        ] {
+            assert_eq!(
+                parse_orderbook_kind(label).expect("parse orderbook kind"),
+                expected
+            );
+        }
         assert!(parse_orderbook_kind("runtime-snapshot").is_err());
     }
 
     #[test]
-    fn order_args_parse_reads_order_format_and_generated_at() {
-        let args = [
-            "--order=order.to".to_owned(),
-            "--format=yaml".to_owned(),
-            "--telemetry-out=out.json".to_owned(),
-            "--generated-at=6".to_owned(),
-        ];
-        let parsed = OrderArgs::parse(&args).expect("parse args");
+    fn order_args_parse_covers_aliases_signed_state_and_conflicts() {
+        let parsed = OrderArgs::parse(&args(&[
+            "--order=order.to",
+            "--format=yaml",
+            "--telemetry-out=out.json",
+            "--generated-at=6",
+        ]))
+        .expect("parse args");
         assert_eq!(parsed.order, Some(PathBuf::from("order.to")));
         assert!(!parsed.signed);
-        assert!(matches!(parsed.format, Some(OutputFormat::Yaml)));
-        assert_eq!(parsed.telemetry_out, Some(PathBuf::from("out.json")));
-        assert_eq!(parsed.generated_at, Some(6));
-    }
+        assert!(matches!(parsed.output.format, Some(OutputFormat::Yaml)));
+        assert_eq!(parsed.output.telemetry_out, Some(PathBuf::from("out.json")));
+        assert_eq!(parsed.output.generated_at, Some(6));
 
-    #[test]
-    fn order_args_parse_accepts_input_alias() {
-        let args = ["--input=order.to".to_owned()];
-        let parsed = OrderArgs::parse(&args).expect("parse args");
+        let parsed = OrderArgs::parse(&args(&["--input=order.to"])).expect("parse input alias");
         assert_eq!(parsed.order, Some(PathBuf::from("order.to")));
         assert!(!parsed.signed);
-    }
 
-    #[test]
-    fn order_args_parse_accepts_signed_order_alias() {
-        let args = ["--signed-order=signed-order.to".to_owned()];
-        let parsed = OrderArgs::parse(&args).expect("parse args");
+        let parsed = OrderArgs::parse(&args(&["--signed-order=signed-order.to"]))
+            .expect("parse signed order alias");
         assert_eq!(parsed.order, Some(PathBuf::from("signed-order.to")));
         assert!(parsed.signed);
-    }
 
-    #[test]
-    fn order_args_parse_rejects_multiple_inputs() {
-        let args = [
-            "--order=order.to".to_owned(),
-            "--signed-order=signed-order.to".to_owned(),
-        ];
         assert!(matches!(
-            OrderArgs::parse(&args),
+            OrderArgs::parse(&args(&[
+                "--order=order.to",
+                "--signed-order=signed-order.to",
+            ])),
             Err(CliError::Config(message)) if message.contains("one input path")
         ));
     }

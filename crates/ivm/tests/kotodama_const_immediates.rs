@@ -1,8 +1,8 @@
 //! Kotodama integer constant lowering regression tests.
 
+use crate::common;
 use iroha_primitives::bigint::BigInt;
 use ivm::{CoreHost, IVM, kotodama::compiler::Compiler as KotodamaCompiler};
-mod common;
 
 #[test]
 fn compile_large_positive_constant_executes() {

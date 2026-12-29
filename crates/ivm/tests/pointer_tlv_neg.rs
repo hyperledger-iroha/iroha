@@ -2,7 +2,7 @@
 use iroha_crypto::PublicKey;
 use ivm::{IVM, PointerType, ProgramMetadata};
 
-mod common;
+use crate::common;
 
 fn valid_account_id_literal() -> Vec<u8> {
     let public_key: PublicKey =

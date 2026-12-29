@@ -2865,6 +2865,14 @@ mod tests {
         }
     }
 
+    fn signature_fixture(public_key: u8, signature: u8) -> AdvertSignature {
+        AdvertSignature {
+            algorithm: SignatureAlgorithm::Ed25519,
+            public_key: vec![public_key; PUBLIC_KEY_LENGTH],
+            signature: vec![signature; SIGNATURE_LENGTH],
+        }
+    }
+
     fn provider_vrf_submission_fixture() -> ProviderVrfSubmissionV1 {
         ProviderVrfSubmissionV1 {
             version: POR_VRF_SUBMISSION_VERSION_V1,
@@ -2876,11 +2884,7 @@ mod tests {
             proof: iroha_crypto::vrf::VrfProof::SigInG1([6; 48]),
             sequence: 7,
             issued_at: 8,
-            signature: AdvertSignature {
-                algorithm: SignatureAlgorithm::Ed25519,
-                public_key: vec![9; PUBLIC_KEY_LENGTH],
-                signature: vec![10; SIGNATURE_LENGTH],
-            },
+            signature: signature_fixture(9, 10),
         }
     }
 
@@ -2898,11 +2902,7 @@ mod tests {
                 leaf_digest: [5; 32],
             }],
             auth_path: vec![[6; 32], [7; 32]],
-            signature: AdvertSignature {
-                algorithm: SignatureAlgorithm::Ed25519,
-                public_key: vec![8; 32],
-                signature: vec![9; 64],
-            },
+            signature: signature_fixture(8, 9),
             submitted_at: 1_700_000_100,
         }
     }
@@ -2939,6 +2939,46 @@ mod tests {
             public_key: signing_key.verifying_key().to_bytes().to_vec(),
             signature: signing_key.sign(&payload).to_bytes().to_vec(),
         });
+    }
+
+    fn pending_status_fixture() -> PorChallengeStatusV1 {
+        PorChallengeStatusV1 {
+            version: POR_CHALLENGE_STATUS_VERSION_V1,
+            challenge_id: [1; 32],
+            manifest_digest: [2; 32],
+            provider_id: [3; 32],
+            epoch_id: 10,
+            drand_round: 99,
+            status: PorChallengeOutcome::Pending,
+            sample_count: 64,
+            forced: false,
+            issued_at: 1_700_000_000,
+            responded_at: None,
+            proof_digest: None,
+            repair_task_id: None,
+            failure_reason: None,
+            verifier_latency_ms: None,
+        }
+    }
+
+    fn verified_status_fixture() -> PorChallengeStatusV1 {
+        PorChallengeStatusV1 {
+            version: POR_CHALLENGE_STATUS_VERSION_V1,
+            challenge_id: [1; 32],
+            manifest_digest: [2; 32],
+            provider_id: [3; 32],
+            epoch_id: 10,
+            drand_round: 42,
+            status: PorChallengeOutcome::Verified,
+            sample_count: 32,
+            forced: false,
+            issued_at: 1_700_000_000,
+            responded_at: Some(1_700_000_050),
+            proof_digest: Some([4; 32]),
+            repair_task_id: None,
+            failure_reason: None,
+            verifier_latency_ms: Some(950),
+        }
     }
 
     #[test]
@@ -3052,40 +3092,7 @@ mod tests {
 
     #[test]
     fn challenge_validation_succeeds() {
-        let manifest_digest = [2; 32];
-        let provider_id = [3; 32];
-        let epoch_id = 7;
-        let drand_round = 42;
-        let drand_randomness = [0x44; 32];
-        let vrf_output = [0x55; 32];
-        let seed = derive_challenge_seed(
-            &drand_randomness,
-            Some(&vrf_output),
-            &manifest_digest,
-            epoch_id,
-        );
-        let challenge_id =
-            derive_challenge_id(&seed, &manifest_digest, &provider_id, epoch_id, drand_round);
-        let challenge = PorChallengeV1 {
-            version: POR_CHALLENGE_VERSION_V1,
-            challenge_id,
-            manifest_digest,
-            provider_id,
-            epoch_id,
-            drand_round,
-            drand_randomness,
-            drand_signature: [0x66; 48],
-            vrf_output: Some(vrf_output),
-            vrf_proof: Some(iroha_crypto::vrf::VrfProof::SigInG1([0x77; 48])),
-            forced: false,
-            chunking_profile: "sorafs.sf1@1.0.0".to_string(),
-            seed,
-            sample_tier: 2,
-            sample_count: 2,
-            sample_indices: vec![10, 42],
-            issued_at: 1_700_000_000,
-            deadline_at: 1_700_000_900,
-        };
+        let challenge = challenge_fixture(vec![10, 42]);
         assert!(challenge.validate().is_ok());
     }
 
@@ -3559,26 +3566,8 @@ mod tests {
 
     #[test]
     fn proof_validation_rejects_all_zero_signature_material() {
-        let mut proof = PorProofV1 {
-            version: POR_PROOF_VERSION_V1,
-            challenge_id: [1; 32],
-            manifest_digest: [2; 32],
-            provider_id: [3; 32],
-            samples: vec![PorProofSampleV1 {
-                sample_index: 10,
-                chunk_offset: 0,
-                chunk_size: 65_536,
-                chunk_digest: [4; 32],
-                leaf_digest: [5; 32],
-            }],
-            auth_path: vec![[6; 32], [7; 32]],
-            signature: AdvertSignature {
-                algorithm: SignatureAlgorithm::Ed25519,
-                public_key: vec![8; 32],
-                signature: vec![0; 64],
-            },
-            submitted_at: 1_700_000_100,
-        };
+        let mut proof = proof_fixture();
+        proof.signature.signature.fill(0);
 
         assert_eq!(
             proof.validate(),
@@ -3596,22 +3585,8 @@ mod tests {
 
     #[test]
     fn verdict_requires_signatures() {
-        let verdict = AuditVerdictV1 {
-            version: AUDIT_VERDICT_VERSION_V1,
-            manifest_digest: [1; 32],
-            provider_id: [2; 32],
-            challenge_id: [3; 32],
-            proof_digest: Some([4; 32]),
-            outcome: AuditOutcomeV1::Success,
-            failure_reason: None,
-            decided_at: 1_700_000_500,
-            auditor_signatures: vec![AdvertSignature {
-                algorithm: SignatureAlgorithm::Ed25519,
-                public_key: vec![5; 32],
-                signature: vec![6; 64],
-            }],
-            metadata: Vec::new(),
-        };
+        let mut verdict = verdict_fixture();
+        verdict.auditor_signatures.push(signature_fixture(5, 6));
         assert!(verdict.validate().is_ok());
     }
 
@@ -3638,11 +3613,7 @@ mod tests {
         let mut too_many_signatures = verdict.clone();
         too_many_signatures
             .auditor_signatures
-            .push(AdvertSignature {
-                algorithm: SignatureAlgorithm::Ed25519,
-                public_key: vec![0xA5; 32],
-                signature: vec![0xA5; 64],
-            });
+            .push(signature_fixture(0xA5, 0xA5));
         assert_eq!(
             too_many_signatures.validate(),
             Err(AuditVerdictValidationError::TooManySignatures {
@@ -3691,18 +3662,7 @@ mod tests {
     #[test]
     fn verdict_reuses_capacity_metadata_bounds_and_rejects_duplicate_signers() {
         let mut verdict = verdict_fixture();
-        verdict.auditor_signatures = vec![
-            AdvertSignature {
-                algorithm: SignatureAlgorithm::Ed25519,
-                public_key: vec![5; 32],
-                signature: vec![6; 64],
-            },
-            AdvertSignature {
-                algorithm: SignatureAlgorithm::Ed25519,
-                public_key: vec![5; 32],
-                signature: vec![7; 64],
-            },
-        ];
+        verdict.auditor_signatures = vec![signature_fixture(5, 6), signature_fixture(5, 7)];
         assert_eq!(
             verdict.validate(),
             Err(AuditVerdictValidationError::DuplicateAuditorSigner { index: 1 })
@@ -3749,11 +3709,7 @@ mod tests {
     #[test]
     fn verdict_size_preflight_accepts_boundary_and_rejects_one_over() {
         let mut verdict = verdict_fixture();
-        verdict.auditor_signatures.push(AdvertSignature {
-            algorithm: SignatureAlgorithm::Ed25519,
-            public_key: vec![5; 32],
-            signature: vec![6; 64],
-        });
+        verdict.auditor_signatures.push(signature_fixture(5, 6));
         let exact = verdict
             .encoded_len_exact()
             .expect("audit verdict exposes an exact canonical length");
@@ -3772,11 +3728,9 @@ mod tests {
         );
 
         let mut allocation_bomb = verdict_fixture();
-        allocation_bomb.auditor_signatures.push(AdvertSignature {
-            algorithm: SignatureAlgorithm::Ed25519,
-            public_key: vec![5; 32],
-            signature: vec![6; 64],
-        });
+        allocation_bomb
+            .auditor_signatures
+            .push(signature_fixture(5, 6));
         allocation_bomb.auditor_signatures[0].signature =
             vec![9; AUDIT_VERDICT_MAX_CANONICAL_BYTES_V1];
         let error = allocation_bomb
@@ -3955,22 +3909,8 @@ mod tests {
 
     #[test]
     fn verdict_rejects_all_zero_auditor_signature_material() {
-        let mut verdict = AuditVerdictV1 {
-            version: AUDIT_VERDICT_VERSION_V1,
-            manifest_digest: [1; 32],
-            provider_id: [2; 32],
-            challenge_id: [3; 32],
-            proof_digest: Some([4; 32]),
-            outcome: AuditOutcomeV1::Success,
-            failure_reason: None,
-            decided_at: 1_700_000_500,
-            auditor_signatures: vec![AdvertSignature {
-                algorithm: SignatureAlgorithm::Ed25519,
-                public_key: vec![5; 32],
-                signature: vec![0; 64],
-            }],
-            metadata: Vec::new(),
-        };
+        let mut verdict = verdict_fixture();
+        verdict.auditor_signatures.push(signature_fixture(5, 0));
 
         assert_eq!(
             verdict.validate(),
@@ -4006,23 +3946,9 @@ mod tests {
 
     #[test]
     fn challenge_status_requires_failure_reason() {
-        let status = PorChallengeStatusV1 {
-            version: POR_CHALLENGE_STATUS_VERSION_V1,
-            challenge_id: [1; 32],
-            manifest_digest: [2; 32],
-            provider_id: [3; 32],
-            epoch_id: 10,
-            drand_round: 99,
-            status: PorChallengeOutcome::Failed,
-            sample_count: 64,
-            forced: false,
-            issued_at: 1_700_000_000,
-            responded_at: None,
-            proof_digest: None,
-            repair_task_id: Some([4; 32]),
-            failure_reason: None,
-            verifier_latency_ms: None,
-        };
+        let mut status = pending_status_fixture();
+        status.status = PorChallengeOutcome::Failed;
+        status.repair_task_id = Some([4; 32]);
         let err = status
             .validate()
             .expect_err("missing failure reason rejected");
@@ -4031,23 +3957,9 @@ mod tests {
 
     #[test]
     fn failed_challenge_status_requires_native_repair_task() {
-        let mut status = PorChallengeStatusV1 {
-            version: POR_CHALLENGE_STATUS_VERSION_V1,
-            challenge_id: [1; 32],
-            manifest_digest: [2; 32],
-            provider_id: [3; 32],
-            epoch_id: 10,
-            drand_round: 99,
-            status: PorChallengeOutcome::Failed,
-            sample_count: 64,
-            forced: false,
-            issued_at: 1_700_000_000,
-            responded_at: None,
-            proof_digest: None,
-            repair_task_id: None,
-            failure_reason: Some("provider missed deadline".to_owned()),
-            verifier_latency_ms: None,
-        };
+        let mut status = pending_status_fixture();
+        status.status = PorChallengeOutcome::Failed;
+        status.failure_reason = Some("provider missed deadline".to_owned());
         assert_eq!(
             status.validate(),
             Err(PorChallengeStatusValidationError::MissingRepairTaskId)
@@ -4066,23 +3978,7 @@ mod tests {
 
     #[test]
     fn challenge_status_outcome_material_matrix_is_strict() {
-        let mut status = PorChallengeStatusV1 {
-            version: POR_CHALLENGE_STATUS_VERSION_V1,
-            challenge_id: [1; 32],
-            manifest_digest: [2; 32],
-            provider_id: [3; 32],
-            epoch_id: 10,
-            drand_round: 99,
-            status: PorChallengeOutcome::Pending,
-            sample_count: 64,
-            forced: false,
-            issued_at: 1_700_000_000,
-            responded_at: None,
-            proof_digest: None,
-            repair_task_id: None,
-            failure_reason: None,
-            verifier_latency_ms: None,
-        };
+        let mut status = pending_status_fixture();
         status.validate().expect("material-free pending status");
 
         status.responded_at = Some(1_700_000_100);
@@ -4176,46 +4072,18 @@ mod tests {
 
     #[test]
     fn challenge_status_validation_succeeds() {
-        let status = PorChallengeStatusV1 {
-            version: POR_CHALLENGE_STATUS_VERSION_V1,
-            challenge_id: [1; 32],
-            manifest_digest: [2; 32],
-            provider_id: [3; 32],
-            epoch_id: 10,
-            drand_round: 42,
-            status: PorChallengeOutcome::Verified,
-            sample_count: 32,
-            forced: false,
-            issued_at: 1_700_000_000,
-            responded_at: Some(1_700_000_050),
-            proof_digest: Some([4; 32]),
-            repair_task_id: None,
-            failure_reason: None,
-            verifier_latency_ms: Some(950),
-        };
+        let status = verified_status_fixture();
         assert!(status.validate().is_ok());
     }
 
     #[test]
     fn challenge_status_bounds_and_decoder_fail_closed() {
-        let mut status = PorChallengeStatusV1 {
-            version: POR_CHALLENGE_STATUS_VERSION_V1,
-            challenge_id: [1; 32],
-            manifest_digest: [2; 32],
-            provider_id: [3; 32],
-            epoch_id: 10,
-            drand_round: 42,
-            status: PorChallengeOutcome::Failed,
-            sample_count: u16::try_from(POR_CHALLENGE_MAX_SAMPLES_V1)
-                .expect("challenge sample ceiling fits u16"),
-            forced: false,
-            issued_at: 1_700_000_000,
-            responded_at: Some(1_700_000_050),
-            proof_digest: Some([4; 32]),
-            repair_task_id: Some([5; 32]),
-            failure_reason: Some("x".repeat(POR_CHALLENGE_STATUS_FAILURE_REASON_MAX_BYTES_V1)),
-            verifier_latency_ms: Some(950),
-        };
+        let mut status = verified_status_fixture();
+        status.status = PorChallengeOutcome::Failed;
+        status.sample_count =
+            u16::try_from(POR_CHALLENGE_MAX_SAMPLES_V1).expect("challenge sample ceiling fits u16");
+        status.repair_task_id = Some([5; 32]);
+        status.failure_reason = Some("x".repeat(POR_CHALLENGE_STATUS_FAILURE_REASON_MAX_BYTES_V1));
         status
             .validate()
             .expect("exact status field boundaries validate");
@@ -4271,23 +4139,7 @@ mod tests {
 
     #[test]
     fn challenge_status_page_record_bound_is_exact() {
-        let status = PorChallengeStatusV1 {
-            version: POR_CHALLENGE_STATUS_VERSION_V1,
-            challenge_id: [1; 32],
-            manifest_digest: [2; 32],
-            provider_id: [3; 32],
-            epoch_id: 10,
-            drand_round: 42,
-            status: PorChallengeOutcome::Verified,
-            sample_count: 32,
-            forced: false,
-            issued_at: 1_700_000_000,
-            responded_at: Some(1_700_000_050),
-            proof_digest: Some([4; 32]),
-            repair_task_id: None,
-            failure_reason: None,
-            verifier_latency_ms: Some(950),
-        };
+        let status = verified_status_fixture();
         let exact_page = vec![status.clone(); POR_CHALLENGE_STATUS_PAGE_MAX_RECORDS_V1];
         let exact_bytes = norito::to_bytes(&exact_page).expect("encode exact status page");
         assert_eq!(
@@ -4477,19 +4329,14 @@ mod tests {
             verdict_cid: format!("verdict-{decided_at}"),
             decided_at,
         };
-        let mut invalid = report.clone();
-        invalid.slashing_events = vec![slashing_event(2), slashing_event(1)];
-        assert_eq!(
-            invalid.validate(),
-            Err(PorWeeklyReportValidationError::UnsortedOrDuplicateSlashingEvent { index: 1 })
-        );
-
-        let mut invalid = report.clone();
-        invalid.slashing_events = vec![slashing_event(1), slashing_event(1)];
-        assert_eq!(
-            invalid.validate(),
-            Err(PorWeeklyReportValidationError::UnsortedOrDuplicateSlashingEvent { index: 1 })
-        );
+        for (first, second) in [(2, 1), (1, 1)] {
+            let mut invalid = report.clone();
+            invalid.slashing_events = vec![slashing_event(first), slashing_event(second)];
+            assert_eq!(
+                invalid.validate(),
+                Err(PorWeeklyReportValidationError::UnsortedOrDuplicateSlashingEvent { index: 1 })
+            );
+        }
 
         let mut invalid = report.clone();
         invalid.p95_latency_ms = Some(799);

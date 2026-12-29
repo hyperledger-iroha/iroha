@@ -29,6 +29,37 @@ fn start_network(
     sandbox::start_network_blocking_or_skip(builder, context)
 }
 
+struct KingdomFixture {
+    network: sandbox::SerializedNetwork,
+    _runtime: Runtime,
+    client: Client,
+    domain_id: DomainId,
+    bob_id: AccountId,
+    bob_keypair: KeyPair,
+}
+
+fn start_kingdom_fixture(context: &'static str) -> Result<Option<KingdomFixture>> {
+    let Some((network, runtime)) = start_network(NetworkBuilder::new(), context)? else {
+        return Ok(None);
+    };
+    let client = network.client();
+    let domain_id = DomainId::try_new("kingdom", "universal")?;
+    let (bob_id, bob_keypair) = gen_account_in("kingdom");
+    submit_ensure_domain_for_network(&network, &client, Domain::new(domain_id.clone()))?;
+    client.submit_blocking(
+        Register::account(Account::new(bob_id.clone())),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )?;
+    Ok(Some(KingdomFixture {
+        network,
+        _runtime: runtime,
+        client,
+        domain_id,
+        bob_id,
+        bob_keypair,
+    }))
+}
+
 fn checked_random_account_id() -> AccountId {
     AccountId::new(
         KeyPair::try_random()
@@ -78,28 +109,20 @@ fn wait_for_domain_owner(
 
 #[test]
 fn domain_owner_domain_permissions() -> Result<()> {
-    let builder = NetworkBuilder::new();
-    let Some((network, _rt)) = start_network(builder, stringify!(domain_owner_domain_permissions))?
-    else {
+    let Some(fixture) = start_kingdom_fixture(stringify!(domain_owner_domain_permissions))? else {
         return Ok(());
     };
-    let test_client = network.client();
-
-    let kingdom_id: DomainId = DomainId::try_new("kingdom", "universal")?;
-    let (bob_id, _bob_keypair) = gen_account_in("kingdom");
+    let KingdomFixture {
+        network: _network,
+        _runtime,
+        client: test_client,
+        domain_id: kingdom_id,
+        bob_id,
+        ..
+    } = fixture;
     let coin_id: AssetDefinitionId =
         AssetDefinitionId::new(DomainId::try_new("kingdom", "universal")?, "coin".parse()?);
     let coin = AssetDefinition::numeric(coin_id.clone()).with_name(coin_id.name().to_string());
-
-    // the canonical ALICE account is owner of "kingdom" domain
-    let kingdom = Domain::new(kingdom_id.clone());
-    submit_ensure_domain_for_network(&network, &test_client, kingdom)?;
-
-    let bob = Account::new(bob_id.clone());
-    test_client.submit_blocking(
-        Register::account(bob),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )?;
 
     // Asset-definition registration is issuer-owned in first-release semantics.
     test_client.submit_blocking(
@@ -147,26 +170,16 @@ fn domain_owner_domain_permissions() -> Result<()> {
 
 #[test]
 fn domain_owner_account_permissions() -> Result<()> {
-    let builder = NetworkBuilder::new();
-    let Some((network, _rt)) =
-        start_network(builder, stringify!(domain_owner_account_permissions))?
-    else {
+    let Some(fixture) = start_kingdom_fixture(stringify!(domain_owner_account_permissions))? else {
         return Ok(());
     };
-    let test_client = network.client();
-
-    let kingdom_id: DomainId = DomainId::try_new("kingdom", "universal")?;
-    let (mad_hatter_id, _mad_hatter_keypair) = gen_account_in("kingdom");
-
-    // the canonical ALICE account is owner of "kingdom" domain
-    let kingdom = Domain::new(kingdom_id);
-    submit_ensure_domain_for_network(&network, &test_client, kingdom)?;
-
-    let mad_hatter = Account::new(mad_hatter_id.clone());
-    test_client.submit_blocking(
-        Register::account(mad_hatter),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )?;
+    let KingdomFixture {
+        network: _network,
+        _runtime,
+        client: test_client,
+        bob_id: mad_hatter_id,
+        ..
+    } = fixture;
 
     // Domain ownership no longer grants direct account metadata mutation rights.
     let key: Name = "key".parse()?;
@@ -218,31 +231,22 @@ fn domain_owner_account_permissions() -> Result<()> {
 
 #[test]
 fn domain_owner_asset_definition_permissions() -> Result<()> {
-    let builder = NetworkBuilder::new();
-    let Some((network, _rt)) = start_network(
-        builder,
-        stringify!(domain_owner_asset_definition_permissions),
-    )?
+    let Some(fixture) =
+        start_kingdom_fixture(stringify!(domain_owner_asset_definition_permissions))?
     else {
         return Ok(());
     };
-    let test_client = network.client();
-
-    let kingdom_id: DomainId = DomainId::try_new("kingdom", "universal")?;
-    let (bob_id, bob_keypair) = gen_account_in("kingdom");
+    let KingdomFixture {
+        network,
+        _runtime,
+        client: test_client,
+        bob_id,
+        bob_keypair,
+        ..
+    } = fixture;
     let (rabbit_id, _rabbit_keypair) = gen_account_in("kingdom");
     let coin_id: AssetDefinitionId =
         AssetDefinitionId::new(DomainId::try_new("kingdom", "universal")?, "coin".parse()?);
-
-    // the canonical ALICE account is owner of "kingdom" domain
-    let kingdom = Domain::new(kingdom_id.clone());
-    submit_ensure_domain_for_network(&network, &test_client, kingdom)?;
-
-    let bob = Account::new(bob_id.clone());
-    test_client.submit_blocking(
-        Register::account(bob),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )?;
 
     let rabbit = Account::new(rabbit_id.clone());
     test_client.submit_blocking(
@@ -307,28 +311,20 @@ fn domain_owner_asset_definition_permissions() -> Result<()> {
 
 #[test]
 fn domain_owner_asset_permissions() -> Result<()> {
-    let builder = NetworkBuilder::new();
-    let Some((network, _rt)) = start_network(builder, stringify!(domain_owner_asset_permissions))?
-    else {
+    let Some(fixture) = start_kingdom_fixture(stringify!(domain_owner_asset_permissions))? else {
         return Ok(());
     };
-    let test_client = network.client();
-
+    let KingdomFixture {
+        network,
+        _runtime,
+        client: test_client,
+        bob_id,
+        bob_keypair,
+        ..
+    } = fixture;
     let alice_id = ALICE_ID.clone();
-    let kingdom_id: DomainId = DomainId::try_new("kingdom", "universal")?;
-    let (bob_id, bob_keypair) = gen_account_in("kingdom");
     let coin_id: AssetDefinitionId =
         AssetDefinitionId::new(DomainId::try_new("kingdom", "universal")?, "coin".parse()?);
-
-    // the canonical ALICE account is owner of "kingdom" domain
-    let kingdom = Domain::new(kingdom_id.clone());
-    submit_ensure_domain_for_network(&network, &test_client, kingdom)?;
-
-    let bob = Account::new(bob_id.clone());
-    test_client.submit_blocking(
-        Register::account(bob),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )?;
 
     // Register asset definition by "bob@kingdom" so he is owner of it.
     let coin = AssetDefinition::numeric(coin_id.clone()).with_name(coin_id.name().to_string());
@@ -394,7 +390,7 @@ fn domain_owner_asset_permissions() -> Result<()> {
     )])
     .sign(bob_keypair.private_key());
     test_client.submit_transaction_blocking(&revoke_exact)?;
-    test_client
+    let _revocation_error = test_client
         .submit_blocking(
             Transfer::asset_quantity(bob_coin_id.clone(), 1u32, alice_id.clone()),
             iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
@@ -511,26 +507,19 @@ fn active_alias_domain_owner_cannot_transfer_the_aliased_accounts_assets() -> Re
 
 #[test]
 fn domain_owner_nft_permissions() -> Result<()> {
-    let builder = NetworkBuilder::new();
-    let Some((network, _rt)) = start_network(builder, stringify!(domain_owner_nft_permissions))?
-    else {
+    let Some(fixture) = start_kingdom_fixture(stringify!(domain_owner_nft_permissions))? else {
         return Ok(());
     };
-    let test_client = network.client();
-
-    let kingdom_id: DomainId = DomainId::try_new("kingdom", "universal")?;
-    let (bob_id, bob_keypair) = gen_account_in("kingdom");
+    let KingdomFixture {
+        network,
+        _runtime,
+        client: test_client,
+        domain_id: kingdom_id,
+        bob_id,
+        bob_keypair,
+        ..
+    } = fixture;
     let nft_id = NftId::new(DomainId::try_new("kingdom", "universal")?, "nft".parse()?);
-
-    // the canonical ALICE account is owner of "kingdom" domain
-    let kingdom = Domain::new(kingdom_id.clone());
-    submit_ensure_domain_for_network(&network, &test_client, kingdom)?;
-
-    let bob = Account::new(bob_id.clone());
-    test_client.submit_blocking(
-        Register::account(bob),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )?;
 
     // Grant permission to register NFT to "bob@kingdom"
     let permission = CanRegisterNft { domain: kingdom_id };
@@ -586,27 +575,18 @@ fn domain_owner_nft_permissions() -> Result<()> {
 
 #[test]
 fn domain_owner_trigger_permissions() -> Result<()> {
-    let builder = NetworkBuilder::new();
-    let Some((network, _rt)) =
-        start_network(builder, stringify!(domain_owner_trigger_permissions))?
-    else {
+    let Some(fixture) = start_kingdom_fixture(stringify!(domain_owner_trigger_permissions))? else {
         return Ok(());
     };
-    let test_client = network.client();
-
+    let KingdomFixture {
+        network,
+        _runtime,
+        client: test_client,
+        bob_id,
+        bob_keypair,
+        ..
+    } = fixture;
     let alice_id = ALICE_ID.clone();
-    let kingdom_id: DomainId = DomainId::try_new("kingdom", "universal")?;
-    let (bob_id, bob_keypair) = gen_account_in("kingdom");
-
-    // the canonical ALICE account is owner of "kingdom" domain
-    let kingdom = Domain::new(kingdom_id);
-    submit_ensure_domain_for_network(&network, &test_client, kingdom)?;
-
-    let bob = Account::new(bob_id.clone());
-    test_client.submit_blocking(
-        Register::account(bob),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )?;
 
     let asset_definition_id = AssetDefinitionId::new(
         DomainId::try_new("wonderland", "universal")?,
@@ -704,25 +684,18 @@ fn domain_owner_trigger_permissions() -> Result<()> {
 
 #[test]
 fn domain_owner_transfer() -> Result<()> {
-    let builder = NetworkBuilder::new();
-    let Some((network, _rt)) = start_network(builder, stringify!(domain_owner_transfer))? else {
+    let Some(fixture) = start_kingdom_fixture(stringify!(domain_owner_transfer))? else {
         return Ok(());
     };
-    let test_client = network.client();
-
+    let KingdomFixture {
+        network: _network,
+        _runtime,
+        client: test_client,
+        domain_id: kingdom_id,
+        bob_id,
+        ..
+    } = fixture;
     let alice_id = ALICE_ID.clone();
-    let kingdom_id: DomainId = DomainId::try_new("kingdom", "universal")?;
-    let (bob_id, _bob_keypair) = gen_account_in("kingdom");
-
-    // the canonical ALICE account is owner of "kingdom" domain
-    let kingdom = Domain::new(kingdom_id.clone());
-    submit_ensure_domain_for_network(&network, &test_client, kingdom)?;
-
-    let bob = Account::new(bob_id.clone());
-    test_client.submit_blocking(
-        Register::account(bob),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )?;
 
     let domain =
         wait_for_domain_owner(&test_client, &kingdom_id, &alice_id, "domain registration")?;

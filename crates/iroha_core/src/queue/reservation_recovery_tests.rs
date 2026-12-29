@@ -2,11 +2,24 @@
 //
 // Included by `queue::tests` so source-bound libtest names remain stable.
 
+fn commit_recovery_transaction_identity(
+    state: &State,
+    transaction_hash: &HashOf<iroha_data_model::transaction::SignedTransaction>,
+    commit_error: &str,
+) {
+    let block_header = ValidBlock::new_dummy(&checked_random_queue_keypair().into_parts().1)
+        .as_ref()
+        .header();
+    let mut state_block = state.block(block_header);
+    state_block
+        .transactions
+        .insert_block(HashSet::from([transaction_hash.clone()]), nonzero!(1_usize));
+    state_block.commit().expect(commit_error);
+}
+
 #[test]
 fn completed_release_install_and_replay_remain_quarantined_until_explicit_proof() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let plan_path = dir.path().join("completed-release-plans.norito");
     let reservation_path = dir.path().join("completed-release-reservations.norito");
     let barrier = {
@@ -142,21 +155,14 @@ fn reservation_validation_failure_does_not_poison_durability() {
 
 #[test]
 fn reservation_restart_restore_blocks_resync_until_explicit_release() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let plan_path = dir.path().join("queue-plans.norito");
     let reservation_path = dir.path().join("lane-reservations.norito");
     let tx = accepted_tx_by_someone(&time_source);
     let hash = tx.hash();
     let key = {
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
-        queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("install plan journal");
-        queue
-            .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
-            .expect("install reservation journal");
+        install_lane_reservation_test_journals(&queue, &plan_path, &reservation_path);
         push_globally_bound_lane_reservation_candidate(&queue, &state, &dir, tx);
         queue
             .reserve_transactions_for_lane(
@@ -220,9 +226,7 @@ fn reservation_restart_restore_blocks_resync_until_explicit_release() {
 
 #[test]
 fn state_committed_live_reservation_replays_quarantined_until_explicit_proof_commit() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let plan_path = dir.path().join("queue-plans-committed-live-owner.norito");
     let reservation_path = dir
         .path()
@@ -248,14 +252,7 @@ fn state_committed_live_reservation_replays_quarantined_until_explicit_proof_com
             .key()
     };
 
-    let block_header = ValidBlock::new_dummy(&checked_random_queue_keypair().into_parts().1)
-        .as_ref()
-        .header();
-    let mut state_block = state.block(block_header);
-    state_block
-        .transactions
-        .insert_block(HashSet::from([hash]), nonzero!(1_usize));
-    state_block.commit().expect("commit transaction identity");
+    commit_recovery_transaction_identity(&state, &hash, "commit transaction identity");
 
     let queue = Arc::new(Queue::test(config_factory(), &time_source));
     let reservation_replay = queue
@@ -337,9 +334,7 @@ fn state_committed_live_reservation_replays_quarantined_until_explicit_proof_com
 
 #[test]
 fn expired_live_reservation_replays_payload_without_fifo_or_tombstone() {
-    let (time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let plan_path = dir.path().join("queue-plans-expired-live-owner.norito");
     let reservation_path = dir.path().join("reservations-expired-live-owner.norito");
     let config = Config {
@@ -429,9 +424,7 @@ fn expired_live_reservation_replays_payload_without_fifo_or_tombstone() {
 
 #[test]
 fn missing_replayed_reservation_owns_capacity_until_exact_payload_replay() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let mut state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (_time_handle, time_source, mut state, dir) = lane_reservation_test_fixture();
     let plan_path = dir.path().join("queue-plans-owner-capacity.norito");
     let reservation_path = dir.path().join("lane-reservations-owner-capacity.norito");
     let one_slot_config = || Config {
@@ -444,12 +437,7 @@ fn missing_replayed_reservation_owns_capacity_until_exact_payload_replay() {
     let retained_cost = Queue::retained_byte_cost(Queue::compute_tx_encoded_len(&transaction));
     {
         let queue = Arc::new(Queue::test(one_slot_config(), &time_source));
-        queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("install plan journal");
-        queue
-            .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
-            .expect("install reservation journal");
+        install_lane_reservation_test_journals(&queue, &plan_path, &reservation_path);
         push_globally_bound_lane_reservation_candidate(&queue, &state, &dir, transaction);
         queue
             .reserve_transactions_for_lane(
@@ -534,9 +522,7 @@ fn missing_replayed_reservation_owns_capacity_until_exact_payload_replay() {
 
 #[test]
 fn missing_replayed_reservation_owns_retained_budget_until_exact_payload_replay() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let mut state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (_time_handle, time_source, mut state, dir) = lane_reservation_test_fixture();
     let plan_path = dir.path().join("queue-plans-owner-bytes.norito");
     let reservation_path = dir.path().join("lane-reservations-owner-bytes.norito");
     let transaction = accepted_tx_by_someone(&time_source);
@@ -550,12 +536,7 @@ fn missing_replayed_reservation_owns_retained_budget_until_exact_payload_replay(
     };
     {
         let queue = Arc::new(Queue::test(bounded_config(), &time_source));
-        queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("install plan journal");
-        queue
-            .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
-            .expect("install reservation journal");
+        install_lane_reservation_test_journals(&queue, &plan_path, &reservation_path);
         push_globally_bound_lane_reservation_candidate(&queue, &state, &dir, transaction);
         queue
             .reserve_transactions_for_lane(
@@ -630,9 +611,7 @@ fn missing_replayed_reservation_owns_retained_budget_until_exact_payload_replay(
 
 #[test]
 fn restart_commit_barrier_stays_quarantined_until_explicit_proof_commit() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let mut state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (_time_handle, time_source, mut state, dir) = lane_reservation_test_fixture();
     let plan_path = dir.path().join("queue-plans-commit-window.norito");
     let reservation_path = dir.path().join("lane-reservations-commit-window.norito");
     let transaction = accepted_tx_by_someone(&time_source);
@@ -643,12 +622,7 @@ fn restart_commit_barrier_stays_quarantined_until_explicit_proof_commit() {
     let hash = transaction.hash();
     let key = {
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
-        queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("install plan journal");
-        queue
-            .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
-            .expect("install reservation journal");
+        install_lane_reservation_test_journals(&queue, &plan_path, &reservation_path);
         push_globally_bound_lane_reservation_candidate(&queue, &state, &dir, transaction);
         let key = *queue
             .reserve_transactions_for_lane(
@@ -671,14 +645,7 @@ fn restart_commit_barrier_stays_quarantined_until_explicit_proof_commit() {
         key
     };
 
-    let block_header = ValidBlock::new_dummy(&checked_random_queue_keypair().into_parts().1)
-        .as_ref()
-        .header();
-    let mut state_block = state.block(block_header);
-    state_block
-        .transactions
-        .insert_block(HashSet::from([hash]), nonzero!(1_usize));
-    state_block.commit().expect("commit transaction identity");
+    commit_recovery_transaction_identity(&state, &hash, "commit transaction identity");
 
     let queue = Arc::new(Queue::test(config_factory(), &time_source));
     let restored = queue
@@ -727,20 +694,13 @@ fn restart_commit_barrier_stays_quarantined_until_explicit_proof_commit() {
 
 #[test]
 fn stale_reservation_commit_digest_cannot_tombstone_or_forget_live_plan() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let plan_path = dir.path().join("queue-plans-stale-commit.norito");
     let reservation_path = dir.path().join("lane-reservations-stale-commit.norito");
     let hash;
     {
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
-        queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("install plan journal");
-        queue
-            .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
-            .expect("install reservation journal");
+        install_lane_reservation_test_journals(&queue, &plan_path, &reservation_path);
         let transaction = accepted_tx_by_someone(&time_source);
         hash = transaction.hash();
         push_globally_bound_lane_reservation_candidate(&queue, &state, &dir, transaction);
@@ -781,9 +741,7 @@ fn stale_reservation_commit_digest_cannot_tombstone_or_forget_live_plan() {
 
 #[test]
 fn stale_reservation_commit_binding_cannot_tombstone_or_forget_live_plan() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let plan_path = dir.path().join("queue-plans-stale-commit-binding.norito");
     let reservation_path = dir
         .path()
@@ -791,12 +749,7 @@ fn stale_reservation_commit_binding_cannot_tombstone_or_forget_live_plan() {
     let hash;
     {
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
-        queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("install plan journal");
-        queue
-            .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
-            .expect("install reservation journal");
+        install_lane_reservation_test_journals(&queue, &plan_path, &reservation_path);
         let transaction = accepted_tx_by_someone(&time_source);
         hash = transaction.hash();
         push_globally_bound_lane_reservation_candidate(&queue, &state, &dir, transaction);
@@ -838,9 +791,7 @@ fn stale_reservation_commit_binding_cannot_tombstone_or_forget_live_plan() {
 
 #[test]
 fn high_volume_commit_barriers_require_explicit_proof_before_consumption() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let plan_path = test_lane_reservation_plan_path(&dir);
     let reservation_path = dir.path().join("installed-plan-high-volume.norito");
     let make_queue = || {
@@ -956,9 +907,7 @@ fn high_volume_commit_barriers_require_explicit_proof_before_consumption() {
 fn replay_late_forged_commit_barrier_preserves_every_durable_owner() {
     const JOURNAL_LIMIT: u64 = 4 * 1024 * 1024;
 
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let plan_path = test_lane_reservation_plan_path(&dir);
     let reservation_path = dir.path().join("late-forged-barrier-reservations.norito");
     let keys = {
@@ -1046,9 +995,7 @@ fn replay_late_forged_commit_barrier_preserves_every_durable_owner() {
 
 #[test]
 fn restart_commit_barrier_rejects_mismatched_queue_hash_without_tombstone_or_forget() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let plan_path = test_lane_reservation_plan_path(&dir);
     let reservation_path = dir.path().join("restart-mismatched-queue-hash.norito");
     let key = {
@@ -1065,17 +1012,11 @@ fn restart_commit_barrier_rejects_mismatched_queue_hash_without_tombstone_or_for
             b"mismatched-hash-proposal",
         )
     };
-    let block_header = ValidBlock::new_dummy(&checked_random_queue_keypair().into_parts().1)
-        .as_ref()
-        .header();
-    let mut state_block = state.block(block_header);
-    state_block.transactions.insert_block(
-        HashSet::from([key.signed_transaction_hash]),
-        nonzero!(1_usize),
+    commit_recovery_transaction_identity(
+        &state,
+        &key.signed_transaction_hash,
+        "commit exact transaction identity",
     );
-    state_block
-        .commit()
-        .expect("commit exact transaction identity");
 
     {
         let queue = Queue::test(config_factory(), &time_source);
@@ -1145,9 +1086,7 @@ fn restart_commit_barrier_rejects_mismatched_queue_hash_without_tombstone_or_for
 
 #[test]
 fn restart_commit_barrier_rejects_retargeted_coordinator_without_tombstone_or_forget() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let plan_path = test_lane_reservation_plan_path(&dir);
     let reservation_path = dir.path().join("restart-retargeted-coordinator.norito");
     let key = {
@@ -1164,17 +1103,11 @@ fn restart_commit_barrier_rejects_retargeted_coordinator_without_tombstone_or_fo
             b"retargeted-proposal",
         )
     };
-    let block_header = ValidBlock::new_dummy(&checked_random_queue_keypair().into_parts().1)
-        .as_ref()
-        .header();
-    let mut state_block = state.block(block_header);
-    state_block.transactions.insert_block(
-        HashSet::from([key.signed_transaction_hash]),
-        nonzero!(1_usize),
+    commit_recovery_transaction_identity(
+        &state,
+        &key.signed_transaction_hash,
+        "commit exact transaction identity",
     );
-    state_block
-        .commit()
-        .expect("commit exact transaction identity");
 
     {
         let queue = Queue::test(config_factory(), &time_source);
@@ -1246,9 +1179,7 @@ fn restart_commit_barrier_rejects_retargeted_coordinator_without_tombstone_or_fo
 
 #[test]
 fn restart_commit_barrier_rejects_same_plan_binding_aba_without_tombstone_or_forget() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let plan_path = test_lane_reservation_plan_path(&dir);
     let reservation_path = dir.path().join("restart-same-plan-binding-aba.norito");
     {
@@ -1337,9 +1268,7 @@ fn restart_commit_barrier_rejects_same_plan_binding_aba_without_tombstone_or_for
 
 #[test]
 fn plan_tombstoned_commit_barrier_replays_absent_until_explicit_proof() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let plan_path = test_lane_reservation_plan_path(&dir);
     let reservation_path = dir.path().join("restart-after-plan-tombstone.norito");
     let key = {
@@ -1368,17 +1297,11 @@ fn plan_tombstoned_commit_barrier_replays_absent_until_explicit_proof() {
         key
     };
 
-    let block_header = ValidBlock::new_dummy(&checked_random_queue_keypair().into_parts().1)
-        .as_ref()
-        .header();
-    let mut state_block = state.block(block_header);
-    state_block.transactions.insert_block(
-        HashSet::from([key.signed_transaction_hash]),
-        nonzero!(1_usize),
+    commit_recovery_transaction_identity(
+        &state,
+        &key.signed_transaction_hash,
+        "commit exact transaction identity",
     );
-    state_block
-        .commit()
-        .expect("commit exact transaction identity");
 
     let queue = Queue::test(config_factory(), &time_source);
     assert_eq!(
@@ -1431,9 +1354,7 @@ fn plan_tombstoned_commit_barrier_replays_absent_until_explicit_proof() {
 
 #[test]
 fn commit_barrier_pressure_clears_only_after_explicit_proof_commit() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let plan_path = test_lane_reservation_plan_path(&dir);
     let reservation_path = dir.path().join("restart-backpressure-refresh.norito");
     let make_queue = || {
@@ -1461,17 +1382,11 @@ fn commit_barrier_pressure_clears_only_after_explicit_proof_commit() {
         )
     };
 
-    let block_header = ValidBlock::new_dummy(&checked_random_queue_keypair().into_parts().1)
-        .as_ref()
-        .header();
-    let mut state_block = state.block(block_header);
-    state_block.transactions.insert_block(
-        HashSet::from([key.signed_transaction_hash]),
-        nonzero!(1_usize),
+    commit_recovery_transaction_identity(
+        &state,
+        &key.signed_transaction_hash,
+        "commit exact transaction identity",
     );
-    state_block
-        .commit()
-        .expect("commit exact transaction identity");
 
     let queue = make_queue();
     assert_eq!(
@@ -1732,10 +1647,6 @@ fn native_amx_participant_lane_cannot_reserve_or_execute_full_transaction() {
     nexus.configured_lane_catalog = nexus.lane_catalog.clone();
     nexus.lane_config = lane_geometry;
     nexus.dataspace_catalog = (*dataspace_catalog).clone();
-    nexus.fees.base_fee = Quantity::zero();
-    nexus.fees.per_byte_fee = Quantity::zero();
-    nexus.fees.per_instruction_fee = Quantity::zero();
-    nexus.fees.per_gas_unit_fee = Quantity::zero();
     state
         .set_nexus_from_config(nexus)
         .expect("install two-lane reservation test Nexus");

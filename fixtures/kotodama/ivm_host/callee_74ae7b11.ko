@@ -1,0 +1,9 @@
+
+seiyaku Callee {
+  kotoage fn pull_into_vault(AccountId target,
+                             AssetDefinitionId asset,
+                             quantity amount) -> quantity authorize("AssetOps") {
+    ledger::asset::transfer(source: context::authority(), destination: target, asset_definition: asset, amount: amount, dataspace: DataSpaceId::parse("0"));
+    return amount;
+  }
+}

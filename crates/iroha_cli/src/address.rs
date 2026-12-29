@@ -651,14 +651,8 @@ mod tests {
         AccountId::new(key_pair.public_key().clone())
     }
 
-    fn test_i18n() -> Localizer {
-        Localizer::new(Bundle::Cli, Language::English)
-    }
-
-    #[test]
-    fn address_summary_reports_default_domain_kind() {
-        let account = account_id_for_domain("treasury", 1);
-        let address = AccountAddress::from_account_id(&account).expect("address encoding");
+    fn summary_for_account(account: &AccountId) -> AddressSummary {
+        let address = AccountAddress::from_account_id(account).expect("address encoding");
         let parsed = ParsedAddressInput {
             parsed: ParsedAccountAddress {
                 domain_kind: address.domain_kind(),
@@ -666,7 +660,17 @@ mod tests {
             },
             detected_format: DetectedFormat::i105(),
         };
-        let summary = AddressSummary::build(&parsed, DEFAULT_I105_PREFIX).expect("summary");
+        AddressSummary::build(&parsed, DEFAULT_I105_PREFIX).expect("summary")
+    }
+
+    fn test_i18n() -> Localizer {
+        Localizer::new(Bundle::Cli, Language::English)
+    }
+
+    #[test]
+    fn address_summary_reports_default_domain_kind() {
+        let account = account_id_for_domain("treasury", 1);
+        let summary = summary_for_account(&account);
         assert_eq!(summary.domain.kind, "default");
     }
 
@@ -683,15 +687,7 @@ mod tests {
     fn address_summary_suppresses_warning_for_default_domain() {
         let default_label = default_domain_name();
         let account = account_id_for_domain(default_label.as_ref(), 2);
-        let address = AccountAddress::from_account_id(&account).expect("address encoding");
-        let parsed = ParsedAddressInput {
-            parsed: ParsedAccountAddress {
-                domain_kind: address.domain_kind(),
-                address,
-            },
-            detected_format: DetectedFormat::i105(),
-        };
-        let summary = AddressSummary::build(&parsed, DEFAULT_I105_PREFIX).expect("summary");
+        let summary = summary_for_account(&account);
         assert_eq!(summary.domain.kind, "default");
     }
 

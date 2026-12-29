@@ -5,7 +5,7 @@ use iroha_core::{
     kura::Kura,
     query::store::LiveQueryStore,
     smartcontracts::Execute,
-    state::{State, World, WorldReadOnly},
+    state::{State, StateTransaction, World, WorldReadOnly},
 };
 use iroha_data_model::{
     Registrable,
@@ -88,26 +88,59 @@ fn xor_definition_id() -> AssetDefinitionId {
     )
 }
 
+fn register_citizen_bond(
+    transaction: &mut StateTransaction<'_, '_>,
+    owner: &iroha_data_model::account::AccountId,
+    amount: u64,
+    context: &str,
+) {
+    RegisterCitizen {
+        owner: owner.clone(),
+        amount: amount.into(),
+    }
+    .execute(owner, transaction)
+    .expect(context);
+}
+
+fn grant_parliament_management(transaction: &mut StateTransaction<'_, '_>) {
+    Grant::account_permission(Permission::from(CanManageParliament), ALICE_ID.clone())
+        .execute(&ALICE_ID, transaction)
+        .expect("grant parliament management permission");
+}
+
+fn grant_service_discipline(
+    transaction: &mut StateTransaction<'_, '_>,
+    owner: &iroha_data_model::account::AccountId,
+) {
+    let permission: Permission = CanRecordCitizenService {
+        owner: owner.clone(),
+    }
+    .into();
+    Grant::account_permission(permission, owner.clone())
+        .execute(owner, transaction)
+        .expect("grant service discipline permission");
+}
+
 #[test]
 fn council_persist_enforces_service_discipline() {
     let def_id: AssetDefinitionId = xor_definition_id();
-    // Seat cap when cooldown is disabled.
-    let seat_err = {
-        let state = configure_state(&def_id, 0);
+    for (
+        cooldown_blocks,
+        next_epoch,
+        inspect_first_persist,
+        expected_fragment,
+        assertion_context,
+    ) in [
+        (0, 1, true, "seat limit", "seat cap enforced"),
+        (5, 2, false, "cooldown", "cooldown blocks subsequent epoch"),
+    ] {
+        let state = configure_state(&def_id, cooldown_blocks);
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut block = state.block(header);
         let mut tx = block.transaction();
 
-        RegisterCitizen {
-            owner: ALICE_ID.clone(),
-            amount: 25_u64.into(),
-        }
-        .execute(&ALICE_ID, &mut tx)
-        .expect("citizen bond succeeds");
-
-        Grant::account_permission(Permission::from(CanManageParliament), ALICE_ID.clone())
-            .execute(&ALICE_ID, &mut tx)
-            .expect("grant parliament management permission");
+        register_citizen_bond(&mut tx, &ALICE_ID, 25, "citizen bond succeeds");
+        grant_parliament_management(&mut tx);
 
         PersistCouncilForEpoch {
             epoch: 1,
@@ -117,66 +150,29 @@ fn council_persist_enforces_service_discipline() {
         .execute(&ALICE_ID, &mut tx)
         .expect("first council persist succeeds");
 
-        let record = tx
-            .world
-            .citizens()
-            .get(&*ALICE_ID)
-            .cloned()
-            .expect("citizen record stored");
-        assert_eq!(record.seats_in_epoch, 1);
-        assert!(record.cooldown_until > 0, "cooldown applied");
+        if inspect_first_persist {
+            let record = tx
+                .world
+                .citizens()
+                .get(&*ALICE_ID)
+                .cloned()
+                .expect("citizen record stored");
+            assert_eq!(record.seats_in_epoch, 1);
+            assert!(record.cooldown_until > 0, "cooldown applied");
+        }
 
-        PersistCouncilForEpoch {
-            epoch: 1,
+        let error = PersistCouncilForEpoch {
+            epoch: next_epoch,
             members: vec![ALICE_ID.clone()],
             alternates: Vec::new(),
         }
         .execute(&ALICE_ID, &mut tx)
-        .unwrap_err()
-    };
-    assert!(
-        format!("{seat_err:?}").contains("seat limit"),
-        "seat cap enforced"
-    );
-
-    // Cooldown guard when a validator tries to re-enter before the cooldown elapses.
-    let cooldown_err = {
-        let state = configure_state(&def_id, 5);
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut tx = block.transaction();
-
-        RegisterCitizen {
-            owner: ALICE_ID.clone(),
-            amount: 25_u64.into(),
-        }
-        .execute(&ALICE_ID, &mut tx)
-        .expect("citizen bond succeeds");
-
-        Grant::account_permission(Permission::from(CanManageParliament), ALICE_ID.clone())
-            .execute(&ALICE_ID, &mut tx)
-            .expect("grant parliament management permission");
-
-        PersistCouncilForEpoch {
-            epoch: 1,
-            members: vec![ALICE_ID.clone()],
-            alternates: Vec::new(),
-        }
-        .execute(&ALICE_ID, &mut tx)
-        .expect("first council persist succeeds");
-
-        PersistCouncilForEpoch {
-            epoch: 2,
-            members: vec![ALICE_ID.clone()],
-            alternates: Vec::new(),
-        }
-        .execute(&ALICE_ID, &mut tx)
-        .unwrap_err()
-    };
-    assert!(
-        format!("{cooldown_err:?}").contains("cooldown"),
-        "cooldown blocks subsequent epoch"
-    );
+        .unwrap_err();
+        assert!(
+            format!("{error:?}").contains(expected_fragment),
+            "{assertion_context}"
+        );
+    }
 }
 
 #[test]
@@ -187,12 +183,7 @@ fn council_persist_requires_manage_permission_before_mutating_state() {
     let mut block = state.block(header);
     let mut tx = block.transaction();
 
-    RegisterCitizen {
-        owner: ALICE_ID.clone(),
-        amount: 25_u64.into(),
-    }
-    .execute(&ALICE_ID, &mut tx)
-    .expect("citizen bond succeeds");
+    register_citizen_bond(&mut tx, &ALICE_ID, 25, "citizen bond succeeds");
 
     let before = tx
         .world
@@ -240,9 +231,7 @@ fn council_persist_rejects_unregistered_and_underbonded_roster_entries() {
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut block = state.block(header);
         let mut tx = block.transaction();
-        Grant::account_permission(Permission::from(CanManageParliament), ALICE_ID.clone())
-            .execute(&ALICE_ID, &mut tx)
-            .expect("grant parliament management permission");
+        grant_parliament_management(&mut tx);
         let err = PersistCouncilForEpoch {
             epoch: 1,
             members: vec![ALICE_ID.clone()],
@@ -263,15 +252,13 @@ fn council_persist_rejects_unregistered_and_underbonded_roster_entries() {
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut block = state.block(header);
         let mut tx = block.transaction();
-        RegisterCitizen {
-            owner: ALICE_ID.clone(),
-            amount: 19_u64.into(),
-        }
-        .execute(&ALICE_ID, &mut tx)
-        .expect("underbonded citizen registration succeeds");
-        Grant::account_permission(Permission::from(CanManageParliament), ALICE_ID.clone())
-            .execute(&ALICE_ID, &mut tx)
-            .expect("grant parliament management permission");
+        register_citizen_bond(
+            &mut tx,
+            &ALICE_ID,
+            19,
+            "underbonded citizen registration succeeds",
+        );
+        grant_parliament_management(&mut tx);
         let err = PersistCouncilForEpoch {
             epoch: 1,
             members: vec![ALICE_ID.clone()],
@@ -300,21 +287,14 @@ fn council_persist_rejects_unregistered_and_underbonded_roster_entries() {
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut block = state.block(header);
         let mut tx = block.transaction();
-        RegisterCitizen {
-            owner: ALICE_ID.clone(),
-            amount: 25_u64.into(),
-        }
-        .execute(&ALICE_ID, &mut tx)
-        .expect("member bond succeeds");
-        RegisterCitizen {
-            owner: CARPENTER_ID.clone(),
-            amount: 10_u64.into(),
-        }
-        .execute(&CARPENTER_ID, &mut tx)
-        .expect("alternate citizen registration succeeds");
-        Grant::account_permission(Permission::from(CanManageParliament), ALICE_ID.clone())
-            .execute(&ALICE_ID, &mut tx)
-            .expect("grant parliament management permission");
+        register_citizen_bond(&mut tx, &ALICE_ID, 25, "member bond succeeds");
+        register_citizen_bond(
+            &mut tx,
+            &CARPENTER_ID,
+            10,
+            "alternate citizen registration succeeds",
+        );
+        grant_parliament_management(&mut tx);
         let err = PersistCouncilForEpoch {
             epoch: 1,
             members: vec![ALICE_ID.clone()],
@@ -337,114 +317,71 @@ fn council_persist_rejects_unregistered_and_underbonded_roster_entries() {
 #[test]
 fn council_persist_rejects_duplicate_or_overlapping_roster_entries_without_seat_use() {
     let def_id: AssetDefinitionId = xor_definition_id();
-
-    {
+    for (
+        members,
+        alternates,
+        register_alternate,
+        failure_context,
+        expected_fragment,
+        unexpected_context,
+    ) in [
+        (
+            vec![ALICE_ID.clone(), ALICE_ID.clone()],
+            Vec::new(),
+            false,
+            "duplicate member must fail",
+            "duplicate member",
+            "unexpected duplicate-member error",
+        ),
+        (
+            vec![ALICE_ID.clone()],
+            vec![ALICE_ID.clone()],
+            false,
+            "member/alternate overlap must fail",
+            "both member and alternate",
+            "unexpected overlap error",
+        ),
+        (
+            vec![ALICE_ID.clone()],
+            vec![CARPENTER_ID.clone(), CARPENTER_ID.clone()],
+            true,
+            "duplicate alternate must fail",
+            "duplicate alternate",
+            "unexpected duplicate-alternate error",
+        ),
+    ] {
         let state = configure_state(&def_id, 0);
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut block = state.block(header);
         let mut tx = block.transaction();
-        RegisterCitizen {
-            owner: ALICE_ID.clone(),
-            amount: 25_u64.into(),
+        let alice_context = if register_alternate {
+            "member bond succeeds"
+        } else {
+            "citizen bond succeeds"
+        };
+        register_citizen_bond(&mut tx, &ALICE_ID, 25, alice_context);
+        if register_alternate {
+            register_citizen_bond(&mut tx, &CARPENTER_ID, 25, "alternate bond succeeds");
         }
-        .execute(&ALICE_ID, &mut tx)
-        .expect("citizen bond succeeds");
-        Grant::account_permission(Permission::from(CanManageParliament), ALICE_ID.clone())
-            .execute(&ALICE_ID, &mut tx)
-            .expect("grant parliament management permission");
+        grant_parliament_management(&mut tx);
 
         let err = PersistCouncilForEpoch {
             epoch: 1,
-            members: vec![ALICE_ID.clone(), ALICE_ID.clone()],
-            alternates: Vec::new(),
+            members,
+            alternates,
         }
         .execute(&ALICE_ID, &mut tx)
-        .expect_err("duplicate member must fail");
+        .expect_err(failure_context);
         assert!(
-            format!("{err:?}").contains("duplicate member"),
-            "unexpected duplicate-member error: {err:?}"
+            format!("{err:?}").contains(expected_fragment),
+            "{unexpected_context}: {err:?}"
         );
-        let record = tx
-            .world
-            .citizens()
-            .get(&*ALICE_ID)
-            .cloned()
-            .expect("citizen record stored");
-        assert_eq!(record.seats_in_epoch, 0);
-        assert!(tx.world.council().get(&1).is_none());
-        assert!(tx.world.parliament_bodies().get(&1).is_none());
-    }
-
-    {
-        let state = configure_state(&def_id, 0);
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut tx = block.transaction();
-        RegisterCitizen {
-            owner: ALICE_ID.clone(),
-            amount: 25_u64.into(),
-        }
-        .execute(&ALICE_ID, &mut tx)
-        .expect("citizen bond succeeds");
-        Grant::account_permission(Permission::from(CanManageParliament), ALICE_ID.clone())
-            .execute(&ALICE_ID, &mut tx)
-            .expect("grant parliament management permission");
-
-        let err = PersistCouncilForEpoch {
-            epoch: 1,
-            members: vec![ALICE_ID.clone()],
-            alternates: vec![ALICE_ID.clone()],
-        }
-        .execute(&ALICE_ID, &mut tx)
-        .expect_err("member/alternate overlap must fail");
-        assert!(
-            format!("{err:?}").contains("both member and alternate"),
-            "unexpected overlap error: {err:?}"
-        );
-        let record = tx
-            .world
-            .citizens()
-            .get(&*ALICE_ID)
-            .cloned()
-            .expect("citizen record stored");
-        assert_eq!(record.seats_in_epoch, 0);
-        assert!(tx.world.council().get(&1).is_none());
-        assert!(tx.world.parliament_bodies().get(&1).is_none());
-    }
-
-    {
-        let state = configure_state(&def_id, 0);
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut tx = block.transaction();
-        RegisterCitizen {
-            owner: ALICE_ID.clone(),
-            amount: 25_u64.into(),
-        }
-        .execute(&ALICE_ID, &mut tx)
-        .expect("member bond succeeds");
-        RegisterCitizen {
-            owner: CARPENTER_ID.clone(),
-            amount: 25_u64.into(),
-        }
-        .execute(&CARPENTER_ID, &mut tx)
-        .expect("alternate bond succeeds");
-        Grant::account_permission(Permission::from(CanManageParliament), ALICE_ID.clone())
-            .execute(&ALICE_ID, &mut tx)
-            .expect("grant parliament management permission");
-
-        let err = PersistCouncilForEpoch {
-            epoch: 1,
-            members: vec![ALICE_ID.clone()],
-            alternates: vec![CARPENTER_ID.clone(), CARPENTER_ID.clone()],
-        }
-        .execute(&ALICE_ID, &mut tx)
-        .expect_err("duplicate alternate must fail");
-        assert!(
-            format!("{err:?}").contains("duplicate alternate"),
-            "unexpected duplicate-alternate error: {err:?}"
-        );
-        for account_id in [&*ALICE_ID, &*CARPENTER_ID] {
+        let inspected_accounts = if register_alternate {
+            vec![&*ALICE_ID, &*CARPENTER_ID]
+        } else {
+            vec![&*ALICE_ID]
+        };
+        for account_id in inspected_accounts {
             let record = tx
                 .world
                 .citizens()
@@ -507,12 +444,7 @@ fn citizen_bond_decrease_is_rejected_without_releasing_collateral() {
     let mut block = state.block(header);
     let mut tx = block.transaction();
 
-    RegisterCitizen {
-        owner: ALICE_ID.clone(),
-        amount: 25_u64.into(),
-    }
-    .execute(&ALICE_ID, &mut tx)
-    .expect("initial citizen bond succeeds");
+    register_citizen_bond(&mut tx, &ALICE_ID, 25, "initial citizen bond succeeds");
 
     let err = RegisterCitizen {
         owner: ALICE_ID.clone(),
@@ -560,12 +492,7 @@ fn service_outcome_rejections_do_not_mutate_citizen_bond_or_counters() {
         let mut block = state.block(header);
         let mut tx = block.transaction();
 
-        RegisterCitizen {
-            owner: ALICE_ID.clone(),
-            amount: 25_u64.into(),
-        }
-        .execute(&ALICE_ID, &mut tx)
-        .expect("citizen bond succeeds");
+        register_citizen_bond(&mut tx, &ALICE_ID, 25, "citizen bond succeeds");
         let before = tx
             .world
             .citizens()
@@ -603,19 +530,8 @@ fn service_outcome_rejections_do_not_mutate_citizen_bond_or_counters() {
         let mut block = state.block(header);
         let mut tx = block.transaction();
 
-        RegisterCitizen {
-            owner: ALICE_ID.clone(),
-            amount: 10_u64.into(),
-        }
-        .execute(&ALICE_ID, &mut tx)
-        .expect("minimum citizen bond succeeds");
-        let perm: Permission = CanRecordCitizenService {
-            owner: ALICE_ID.clone(),
-        }
-        .into();
-        Grant::account_permission(perm, ALICE_ID.clone())
-            .execute(&ALICE_ID, &mut tx)
-            .expect("grant service discipline permission");
+        register_citizen_bond(&mut tx, &ALICE_ID, 10, "minimum citizen bond succeeds");
+        grant_service_discipline(&mut tx, &ALICE_ID);
 
         let err = RecordCitizenServiceOutcome {
             owner: ALICE_ID.clone(),
@@ -671,20 +587,8 @@ fn citizen_service_outcome_slashes_after_free_decline() {
     let mut block = state.block(header);
     let mut tx = block.transaction();
 
-    RegisterCitizen {
-        owner: ALICE_ID.clone(),
-        amount: 100_u64.into(),
-    }
-    .execute(&ALICE_ID, &mut tx)
-    .expect("citizen bond succeeds");
-
-    let perm: Permission = CanRecordCitizenService {
-        owner: ALICE_ID.clone(),
-    }
-    .into();
-    Grant::account_permission(perm, ALICE_ID.clone())
-        .execute(&ALICE_ID, &mut tx)
-        .expect("grant service discipline permission");
+    register_citizen_bond(&mut tx, &ALICE_ID, 100, "citizen bond succeeds");
+    grant_service_discipline(&mut tx, &ALICE_ID);
 
     RecordCitizenServiceOutcome {
         owner: ALICE_ID.clone(),

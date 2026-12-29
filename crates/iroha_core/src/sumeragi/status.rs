@@ -2539,6 +2539,18 @@ mod v2_liveness_watchdog_tests {
         });
     }
 
+    fn applied_predecessor_status(
+        mut status: SumeragiV2Status,
+        successor_stage: SumeragiV2LocalWorkStage,
+    ) -> SumeragiV2Status {
+        status.phase = SumeragiV2StatusPhase::PendingApply;
+        status.body_state = SumeragiV2BodyState::Applied;
+        status.liveness.work.application = SumeragiV2LocalWorkStage::Complete;
+        status.liveness.work.successor_height = successor_stage;
+        set_progress(&mut status, 3, 0, SumeragiV2ProgressTransition::Applied);
+        status
+    }
+
     fn lane(capacity: usize) -> RuntimeQueueLaneSnapshot {
         RuntimeQueueLaneSnapshot {
             depth: 0,
@@ -2594,6 +2606,13 @@ mod v2_liveness_watchdog_tests {
             watchdog_threshold: threshold,
         }
     }
+
+    fn status_test_window() -> (super::TestLockGuard, Instant) {
+        let guard = super::rbc_status_test_guard();
+        clear_v2_status();
+        (guard, Instant::now())
+    }
+
     #[test]
     fn pending_tip_recovery_overlay_reports_the_exact_local_stage() {
         use SumeragiV2LocalWorkStage::{Complete, Idle, Queued, Running};
@@ -2709,9 +2728,7 @@ mod v2_liveness_watchdog_tests {
     }
     #[test]
     fn repeated_timeout_certificates_do_not_mask_height_no_progress() {
-        let _guard = super::rbc_status_test_guard();
-        clear_v2_status();
-        let started_at = Instant::now();
+        let (_guard, started_at) = status_test_window();
         let mut initial = status();
         set_progress(
             &mut initial,
@@ -2802,9 +2819,7 @@ mod v2_liveness_watchdog_tests {
     }
     #[test]
     fn repeated_tc_reconstruction_of_same_locked_commit_pool_does_not_reset_height_clock() {
-        let _guard = super::rbc_status_test_guard();
-        clear_v2_status();
-        let started_at = Instant::now();
+        let (_guard, started_at) = status_test_window();
         let mut locked = status();
         locked.phase = SumeragiV2StatusPhase::Commit;
         locked.body_state = SumeragiV2BodyState::Validated;
@@ -3142,9 +3157,7 @@ mod v2_liveness_watchdog_tests {
     }
     #[test]
     fn runtime_work_overlay_precedes_watchdog_classification() {
-        let _guard = super::rbc_status_test_guard();
-        clear_v2_status();
-        let started_at = Instant::now();
+        let (_guard, started_at) = status_test_window();
         set_v2_status_at(status(), started_at);
         let mut effects = effect_status(Duration::from_secs(1), started_at);
         effects.pending_applications = 1;
@@ -3163,20 +3176,8 @@ mod v2_liveness_watchdog_tests {
     }
     #[test]
     fn successor_startup_overlays_never_cross_the_height_context_boundary() {
-        let _guard = super::rbc_status_test_guard();
-        clear_v2_status();
-        let started_at = Instant::now();
-        let mut predecessor = status();
-        predecessor.phase = SumeragiV2StatusPhase::PendingApply;
-        predecessor.body_state = SumeragiV2BodyState::Applied;
-        predecessor.liveness.work.application = SumeragiV2LocalWorkStage::Complete;
-        predecessor.liveness.work.successor_height = SumeragiV2LocalWorkStage::Running;
-        set_progress(
-            &mut predecessor,
-            3,
-            0,
-            SumeragiV2ProgressTransition::Applied,
-        );
+        let (_guard, started_at) = status_test_window();
+        let predecessor = applied_predecessor_status(status(), SumeragiV2LocalWorkStage::Running);
         set_v2_status_at(predecessor.clone(), started_at);
         set_v2_effect_status(effect_status(Duration::from_secs(1), started_at));
 
@@ -3274,9 +3275,7 @@ mod v2_liveness_watchdog_tests {
     }
     #[test]
     fn rejected_running_successor_failure_projection_preserves_status() {
-        let _guard = super::rbc_status_test_guard();
-        clear_v2_status();
-        let started_at = Instant::now();
+        let (_guard, started_at) = status_test_window();
         let mut corrupted = status();
         corrupted.height = 0;
         corrupted.restart_required = false;
@@ -3310,15 +3309,8 @@ mod v2_liveness_watchdog_tests {
     }
     #[test]
     fn successor_handoff_is_visible_until_the_exact_successor_becomes_active_once() {
-        let _guard = super::rbc_status_test_guard();
-        clear_v2_status();
-        let started_at = Instant::now();
-        let mut applied = status();
-        applied.phase = SumeragiV2StatusPhase::PendingApply;
-        applied.body_state = SumeragiV2BodyState::Applied;
-        applied.liveness.work.application = SumeragiV2LocalWorkStage::Complete;
-        applied.liveness.work.successor_height = SumeragiV2LocalWorkStage::Queued;
-        set_progress(&mut applied, 3, 0, SumeragiV2ProgressTransition::Applied);
+        let (_guard, started_at) = status_test_window();
+        let applied = applied_predecessor_status(status(), SumeragiV2LocalWorkStage::Queued);
         let height = applied.height;
         set_v2_status_at(applied, started_at);
 
@@ -3432,15 +3424,8 @@ mod v2_liveness_watchdog_tests {
 
     #[test]
     fn completed_predecessor_work_alone_never_claims_successor_activation() {
-        let _guard = super::rbc_status_test_guard();
-        clear_v2_status();
-        let started_at = Instant::now();
-        let mut applied = status();
-        applied.phase = SumeragiV2StatusPhase::PendingApply;
-        applied.body_state = SumeragiV2BodyState::Applied;
-        applied.liveness.work.application = SumeragiV2LocalWorkStage::Complete;
-        applied.liveness.work.successor_height = SumeragiV2LocalWorkStage::Running;
-        set_progress(&mut applied, 3, 0, SumeragiV2ProgressTransition::Applied);
+        let (_guard, started_at) = status_test_window();
+        let applied = applied_predecessor_status(status(), SumeragiV2LocalWorkStage::Running);
         let height = applied.height;
         set_v2_status_at(applied, started_at);
 
@@ -3471,9 +3456,7 @@ mod v2_liveness_watchdog_tests {
 
     #[test]
     fn complete_tip_recovery_publishes_one_exact_live_successor_boundary() {
-        let _guard = super::rbc_status_test_guard();
-        clear_v2_status();
-        let started_at = Instant::now();
+        let (_guard, started_at) = status_test_window();
         let mut successor = status();
         successor.height = 8;
         successor.last_committed_height = 7;
@@ -3627,16 +3610,7 @@ mod v2_liveness_watchdog_tests {
             if let Some((height, stage)) = case.published {
                 let mut predecessor = status();
                 predecessor.height = height;
-                predecessor.phase = SumeragiV2StatusPhase::PendingApply;
-                predecessor.body_state = SumeragiV2BodyState::Applied;
-                predecessor.liveness.work.application = SumeragiV2LocalWorkStage::Complete;
-                predecessor.liveness.work.successor_height = stage;
-                set_progress(
-                    &mut predecessor,
-                    3,
-                    0,
-                    SumeragiV2ProgressTransition::Applied,
-                );
+                let predecessor = applied_predecessor_status(predecessor, stage);
                 set_v2_status_at(predecessor, started_at);
             }
 
@@ -3703,17 +3677,7 @@ mod v2_liveness_watchdog_tests {
         }
 
         clear_v2_status();
-        let mut predecessor = status();
-        predecessor.phase = SumeragiV2StatusPhase::PendingApply;
-        predecessor.body_state = SumeragiV2BodyState::Applied;
-        predecessor.liveness.work.application = SumeragiV2LocalWorkStage::Complete;
-        predecessor.liveness.work.successor_height = SumeragiV2LocalWorkStage::Running;
-        set_progress(
-            &mut predecessor,
-            3,
-            0,
-            SumeragiV2ProgressTransition::Applied,
-        );
+        let predecessor = applied_predecessor_status(status(), SumeragiV2LocalWorkStage::Running);
         let predecessor_height = predecessor.height;
         set_v2_status_at(predecessor, started_at);
         let mut successor = status();
@@ -3767,17 +3731,8 @@ mod v2_liveness_watchdog_tests {
 
         for fault in ["phase", "body", "application", "marker"] {
             clear_v2_status();
-            let mut predecessor = status();
-            predecessor.phase = SumeragiV2StatusPhase::PendingApply;
-            predecessor.body_state = SumeragiV2BodyState::Applied;
-            predecessor.liveness.work.application = SumeragiV2LocalWorkStage::Complete;
-            predecessor.liveness.work.successor_height = SumeragiV2LocalWorkStage::Queued;
-            set_progress(
-                &mut predecessor,
-                3,
-                0,
-                SumeragiV2ProgressTransition::Applied,
-            );
+            let mut predecessor =
+                applied_predecessor_status(status(), SumeragiV2LocalWorkStage::Queued);
             match fault {
                 "phase" => predecessor.phase = SumeragiV2StatusPhase::Commit,
                 "body" => predecessor.body_state = SumeragiV2BodyState::PendingApply,
@@ -3828,9 +3783,7 @@ mod v2_liveness_watchdog_tests {
 
     #[test]
     fn apply_waiting_on_merge_sidecar_is_application_pending_not_body_unavailable() {
-        let _guard = super::rbc_status_test_guard();
-        clear_v2_status();
-        let started_at = Instant::now();
+        let (_guard, started_at) = status_test_window();
         let mut reducer_status = status();
         reducer_status.phase = SumeragiV2StatusPhase::PendingApply;
         reducer_status.body_state = SumeragiV2BodyState::PendingApply;
@@ -3861,9 +3814,7 @@ mod v2_liveness_watchdog_tests {
 
     #[test]
     fn locked_candidate_load_overlay_precedes_commit_quorum_diagnosis() {
-        let _guard = super::rbc_status_test_guard();
-        clear_v2_status();
-        let started_at = Instant::now();
+        let (_guard, started_at) = status_test_window();
         let mut reducer_status = status();
         reducer_status.phase = SumeragiV2StatusPhase::Commit;
         reducer_status.body_state = SumeragiV2BodyState::Validated;
@@ -3887,9 +3838,7 @@ mod v2_liveness_watchdog_tests {
 
     #[test]
     fn paused_status_reads_advance_adapter_and_runtime_queue_ages_once() {
-        let _guard = super::rbc_status_test_guard();
-        clear_v2_status();
-        let captured_at = Instant::now();
+        let (_guard, captured_at) = status_test_window();
         let mut reducer_status = status();
         reducer_status.liveness.queues.push(SumeragiV2QueueStatus {
             queue: SumeragiV2QueueKind::DeferredProgress,
@@ -3939,9 +3888,7 @@ mod v2_liveness_watchdog_tests {
 
     #[test]
     fn effect_completion_overlay_preserves_capacity_age_and_service_debt() {
-        let _guard = super::rbc_status_test_guard();
-        clear_v2_status();
-        let captured_at = Instant::now();
+        let (_guard, captured_at) = status_test_window();
         set_v2_status_at(status(), captured_at);
         let mut effects = effect_status(Duration::from_secs(60), captured_at);
         effects.effect_completion_queue = RuntimeQueueLaneSnapshot {
@@ -3968,9 +3915,7 @@ mod v2_liveness_watchdog_tests {
 
     #[test]
     fn effect_dispatch_overlay_exposes_age_without_claiming_scheduler_starvation() {
-        let _guard = super::rbc_status_test_guard();
-        clear_v2_status();
-        let captured_at = Instant::now();
+        let (_guard, captured_at) = status_test_window();
         set_v2_status_at(status(), captured_at);
         let mut effects = effect_status(Duration::from_secs(1), captured_at);
         effects.effect_dispatch_queue = RuntimeQueueLaneSnapshot {
@@ -4012,9 +3957,7 @@ mod v2_liveness_watchdog_tests {
 
     #[test]
     fn live_effect_completion_observer_survives_stopped_runner_and_clears_stale_depth() {
-        let _guard = super::rbc_status_test_guard();
-        clear_v2_status();
-        let captured_at = Instant::now();
+        let (_guard, captured_at) = status_test_window();
         set_v2_status_at(status(), captured_at);
         set_v2_effect_status(effect_status(Duration::from_secs(60), captured_at));
         let observer = Arc::new(TestCompletionObserver {
@@ -4115,9 +4058,7 @@ mod v2_liveness_watchdog_tests {
 
     #[test]
     fn aged_queue_without_service_debt_does_not_claim_scheduler_starvation() {
-        let _guard = super::rbc_status_test_guard();
-        clear_v2_status();
-        let captured_at = Instant::now();
+        let (_guard, captured_at) = status_test_window();
         let mut reducer_status = status();
         reducer_status.liveness.queues.push(SumeragiV2QueueStatus {
             queue: SumeragiV2QueueKind::DeferredProgress,
@@ -4151,9 +4092,7 @@ mod v2_liveness_watchdog_tests {
 
     #[test]
     fn network_ingress_service_clock_distinguishes_stopped_and_active_scans() {
-        let _guard = super::rbc_status_test_guard();
-        clear_v2_status();
-        let captured_at = Instant::now();
+        let (_guard, captured_at) = status_test_window();
         let (validator, inbound) = authenticated_ingress_prepare(
             b"watchdog-network-ingress-service-clock",
             context_id(),
@@ -4263,9 +4202,7 @@ mod v2_liveness_watchdog_tests {
 
     #[test]
     fn active_watchdog_is_deadline_driven_edge_triggered_and_recovers_on_progress() {
-        let _guard = super::rbc_status_test_guard();
-        clear_v2_status();
-        let started_at = Instant::now();
+        let (_guard, started_at) = status_test_window();
         set_v2_status_at(status(), started_at);
         set_v2_effect_status(effect_status(Duration::from_secs(1), started_at));
         let mut watchdog = V2LivenessWatchdog::default();
@@ -4377,9 +4314,7 @@ mod v2_liveness_watchdog_tests {
 
     #[test]
     fn active_watchdog_resets_on_successor_owner_and_status_clear() {
-        let _guard = super::rbc_status_test_guard();
-        clear_v2_status();
-        let started_at = Instant::now();
+        let (_guard, started_at) = status_test_window();
         set_v2_status_at(status(), started_at);
         set_v2_effect_status(effect_status(Duration::from_secs(1), started_at));
         let mut watchdog = V2LivenessWatchdog::default();
@@ -4430,9 +4365,7 @@ mod v2_liveness_watchdog_tests {
 
     #[test]
     fn clear_resets_the_process_local_progress_clock() {
-        let _guard = super::rbc_status_test_guard();
-        clear_v2_status();
-        let started_at = Instant::now();
+        let (_guard, started_at) = status_test_window();
         let mut initial = status();
         set_progress(
             &mut initial,

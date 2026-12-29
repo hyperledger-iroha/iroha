@@ -1115,10 +1115,13 @@
         }
     }
 
-    fn assert_soracloud_invalid_field(error: SoracloudManifestError, expected_field: &'static str) {
+    fn assert_soracloud_invalid_field(
+        error: &SoracloudManifestError,
+        expected_field: &'static str,
+    ) {
         match error {
             SoracloudManifestError::InvalidField { field, .. } => {
-                assert_eq!(field, expected_field);
+                assert_eq!(*field, expected_field);
             }
             other => panic!("expected invalid `{expected_field}` field, got {other:?}"),
         }
@@ -1572,7 +1575,7 @@
         let archive_bytes =
             iroha_crypto::fhe_bfv::bfv_full_bootstrap_release_audit_archive_bytes_v1(&archive_body)
                 .expect("fixture external-review archive bytes");
-        iroha_crypto::fhe_bfv::bfv_full_bootstrap_release_audit_external_review_package_and_digest_v1(
+        let built = iroha_crypto::fhe_bfv::build_bfv_full_bootstrap_release_audit_package_v1(
             &params,
             &material,
             &artifacts,
@@ -1581,7 +1584,8 @@
             SAMPLE_FULL_BOOTSTRAP_RELEASE_AUDIT_REVIEWER_ID,
             reviewer_keypair.private_key(),
         )
-        .expect("fixture external-review release audit package and digest")
+        .expect("fixture external-review release audit package and digest");
+        (built.package, built.digests.package_digest)
     }
 
     fn sample_structural_full_bootstrap_release_audit_package_and_digest_with_marker_statements(
@@ -2016,13 +2020,7 @@
         let error = binding
             .validate()
             .expect_err("plaintext confidential state must be rejected");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "encryption",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "encryption");
     }
 
     #[test]
@@ -2068,13 +2066,7 @@
         let error = envelope
             .validate()
             .expect_err("host request operation must match payload variant");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "operation",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "operation");
     }
 
     #[test]
@@ -2117,13 +2109,7 @@
         let error = wrong_length
             .validate()
             .expect_err("payload length must bind to the actual payload");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "payload_bytes",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "payload_bytes");
 
         let mut wrong_commitment = sample_host_state_mutation_request_envelope();
         let SoracloudHostRequestPayloadV1::EmitStateMutation(request) =
@@ -2135,13 +2121,7 @@
         let error = wrong_commitment
             .validate()
             .expect_err("payload commitment must bind to the actual payload");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "payload_commitment",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "payload_commitment");
 
         let mut delete_with_payload = sample_host_state_mutation_request_envelope();
         let SoracloudHostRequestPayloadV1::EmitStateMutation(request) =
@@ -2153,13 +2133,7 @@
         let error = delete_with_payload
             .validate()
             .expect_err("delete mutation must not smuggle payload material");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "payload",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "payload");
     }
 
     #[test]
@@ -2178,13 +2152,7 @@
         let error = envelope
             .validate()
             .expect_err("host response operation must match payload variant");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "operation",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "operation");
     }
 
     #[test]
@@ -2268,13 +2236,7 @@
         let error = wrong_body_hash
             .validate()
             .expect_err("egress body hash must bind to the actual response body");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "body_hash",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "body_hash");
 
         let mut empty_content_type = sample_host_egress_response_envelope();
         let SoracloudHostResponsePayloadV1::EgressFetch(response) = &mut empty_content_type.payload
@@ -2285,13 +2247,7 @@
         let error = empty_content_type
             .validate()
             .expect_err("egress content type must not be empty");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "content_type",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "content_type");
     }
 
     #[test]
@@ -2301,13 +2257,7 @@
         let error = container
             .validate()
             .expect_err("healthcheck path must start with slash");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "lifecycle.healthcheck_path",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "lifecycle.healthcheck_path");
     }
 
     #[test]
@@ -2402,13 +2352,7 @@
             let error = container
                 .validate()
                 .expect_err("nonportable Inrou entrypoint must fail admission");
-            assert!(matches!(
-                error,
-                SoracloudManifestError::InvalidField {
-                    field: "entrypoint",
-                    ..
-                }
-            ));
+            assert_soracloud_invalid_field(&error, "entrypoint");
         }
 
         let mut container = sample_container();
@@ -2418,13 +2362,7 @@
         let error = container
             .validate()
             .expect_err("an Inrou entrypoint beyond the USTAR path bound must fail admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "entrypoint",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "entrypoint");
 
         let mut container = sample_container();
         container.runtime = SoraContainerRuntimeV1::Inrou;
@@ -2435,12 +2373,5 @@
         let error = container
             .validate()
             .expect_err("nonportable bootstrap member path must fail admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "bootstrap_user_data_path",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "bootstrap_user_data_path");
     }
-

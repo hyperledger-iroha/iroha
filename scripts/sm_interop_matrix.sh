@@ -15,8 +15,9 @@ pushd "${ROOT_DIR}" >/dev/null
 
 NORITO_SKIP_BINDINGS_SYNC=1 cargo test \
   -p iroha_crypto \
-  --test sm_cli_matrix \
+  --test iroha_crypto_group_01 \
   --features sm \
+  'sm_cli_matrix::' \
   "$@"
 
 popd >/dev/null

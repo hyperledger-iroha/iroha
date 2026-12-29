@@ -17,6 +17,21 @@ fn lane_reservation_test_state() -> Arc<State> {
     Arc::new(state)
 }
 
+fn lane_reservation_test_fixture() -> (
+    iroha_primitives::time::MockTimeHandle,
+    TimeSource,
+    Arc<State>,
+    tempfile::TempDir,
+) {
+    let (time_handle, time_source) = TimeSource::new_mock(Duration::default());
+    (
+        time_handle,
+        time_source,
+        lane_reservation_test_state(),
+        tempdir().expect("tempdir"),
+    )
+}
+
 fn lane_reservation_scope(
     state: &State,
     owner_seed: &[u8],
@@ -173,6 +188,25 @@ fn install_globally_certified_test_reservation_journals(
     install_test_reservation_journal(queue, dir)
 }
 
+fn install_lane_reservation_test_journals(
+    queue: &Queue,
+    plan_path: &std::path::Path,
+    reservation_path: &std::path::Path,
+) {
+    queue
+        .install_plan_journal(plan_path, 1024 * 1024, true)
+        .expect("install plan journal");
+    queue
+        .install_lane_reservation_journal(reservation_path, 1024 * 1024)
+        .expect("install reservation journal");
+}
+
+fn globally_certified_test_queue(time_source: &TimeSource, dir: &tempfile::TempDir) -> Queue {
+    let queue = Queue::test(config_factory(), time_source);
+    install_globally_certified_test_reservation_journals(&queue, dir);
+    queue
+}
+
 fn payload_free_diagnostic_reservation_record(
     route: RoutingDecision,
     lane_incarnation: Hash,
@@ -238,6 +272,123 @@ fn push_globally_bound_lane_reservation_candidate(
     admit_globally_certified_reservation_transaction_for_test(queue, state, transaction)
 }
 
+fn push_lane_reservation_test_transactions(
+    queue: &Queue,
+    state: &State,
+    dir: &tempfile::TempDir,
+    count: usize,
+) -> Vec<AcceptedTransaction<'static>> {
+    let transactions = (0..count)
+        .map(|_| accepted_tx_by_someone(&queue.time_source))
+        .collect::<Vec<_>>();
+    for transaction in &transactions {
+        push_globally_bound_lane_reservation_candidate(queue, state, dir, transaction.clone());
+    }
+    transactions
+}
+
+fn push_lane_reservation_test_transaction_count(
+    queue: &Queue,
+    state: &State,
+    dir: &tempfile::TempDir,
+    count: usize,
+) {
+    for _ in 0..count {
+        push_globally_bound_lane_reservation_candidate(
+            queue,
+            state,
+            dir,
+            accepted_tx_by_someone(&queue.time_source),
+        );
+    }
+}
+
+fn reserve_lane_reservation_test_keys(
+    queue: &Queue,
+    state: &State,
+    scope: LaneQueueReservationScopeV1,
+    count: usize,
+) -> Vec<LaneQueueReservationKeyV2> {
+    queue
+        .reserve_transactions_for_lane(
+            state,
+            scope,
+            NonZeroUsize::new(count).expect("nonempty reservation fixture"),
+        )
+        .expect("reserve lane-reservation test batch")
+        .iter()
+        .map(|transaction| *transaction.key())
+        .collect()
+}
+
+fn assert_global_fifo_and_accounting(
+    queue: &Arc<Queue>,
+    state: &State,
+    expected_hashes: &[HashOf<iroha_data_model::transaction::SignedTransaction>],
+    context: &str,
+) {
+    let mut selected = Vec::new();
+    queue.get_transactions_for_block_with_state(
+        state,
+        NonZeroUsize::new(expected_hashes.len()).expect("nonempty FIFO fixture"),
+        &mut selected,
+    );
+    assert_eq!(
+        selected
+            .iter()
+            .map(|transaction| transaction.as_ref().hash())
+            .collect::<Vec<_>>(),
+        expected_hashes,
+        "{context}"
+    );
+    drop(selected);
+    assert_eq!(queue.active_len(), expected_hashes.len());
+    assert_eq!(queue.queued_len(), expected_hashes.len());
+    assert_eq!(queue.durable_plan_claims.len(), expected_hashes.len());
+}
+
+#[derive(Clone, Copy)]
+enum Observer {
+    Healthy,
+    Closed,
+}
+
+struct ObserverProbe {
+    pressure: BackpressureHandle,
+    route: (LaneId, DataSpaceId, Hash),
+}
+
+fn assert_observer(
+    queue: &Queue,
+    keys: &[LaneQueueReservationKeyV2],
+    probe: &ObserverProbe,
+    expected: Observer,
+) {
+    let (expected_fault, expected_saturation, expected_pending) = match expected {
+        Observer::Healthy => (false, false, false),
+        Observer::Closed => (true, true, true),
+    };
+    assert_eq!(
+        queue.lane_reservation_durability_faulted(),
+        expected_fault,
+        "unexpected reservation durability state"
+    );
+    assert_eq!(
+        probe.pressure.snapshot().is_saturated(),
+        expected_saturation,
+        "unexpected reservation backpressure state"
+    );
+    assert!(
+        !queue.lane_reservation_group_is_finalized_for_diagnostics(keys),
+        "reservation diagnostics must not report finalization"
+    );
+    assert_eq!(
+        queue.lane_has_pending_work(probe.route.0, probe.route.1, probe.route.2),
+        expected_pending,
+        "unexpected unrelated lane drain state"
+    );
+}
+
 fn persist_unreconciled_commit_barrier(
     queue: &Queue,
     state: &State,
@@ -272,11 +423,8 @@ fn persist_unreconciled_commit_barrier(
 
 #[test]
 fn commit_barrier_owns_hash_until_plan_reconciliation() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
-    let queue = Queue::test(config_factory(), &time_source);
-    install_globally_certified_test_reservation_journals(&queue, &dir);
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
+    let queue = globally_certified_test_queue(&time_source, &dir);
     let transaction = accepted_unique_entrypoint_tx_by_someone(&time_source);
     let hash = transaction.hash();
     let key = persist_unreconciled_commit_barrier(
@@ -300,9 +448,7 @@ fn commit_barrier_owns_hash_until_plan_reconciliation() {
 
 #[test]
 fn plan_admission_append_never_owns_queue_mutation_lock() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let mut state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (_time_handle, time_source, mut state, dir) = lane_reservation_test_fixture();
     let queue = Arc::new(Queue::test(config_factory(), &time_source));
     queue
         .install_plan_journal(
@@ -406,11 +552,8 @@ fn plan_admission_append_never_owns_queue_mutation_lock() {
 
 #[test]
 fn reservation_append_does_not_convoy_unrelated_queue_removal() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
-    let queue = Arc::new(Queue::test(config_factory(), &time_source));
-    install_globally_certified_test_reservation_journals(&queue, &dir);
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
+    let queue = Arc::new(globally_certified_test_queue(&time_source, &dir));
     let selected = accepted_unique_entrypoint_tx_by_someone(&time_source);
     let selected_hash = selected.hash();
     push_globally_bound_lane_reservation_candidate(&queue, &state, &dir, selected);
@@ -479,11 +622,8 @@ fn reservation_append_does_not_convoy_unrelated_queue_removal() {
 
 #[test]
 fn global_candidate_lease_excludes_autonomous_reservation_until_exact_drop() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let queue = Arc::new(Queue::test(config_factory(), &time_source));
-    let dir = tempdir().expect("tempdir");
-    install_globally_certified_test_reservation_journals(&queue, &dir);
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
+    let queue = Arc::new(globally_certified_test_queue(&time_source, &dir));
 
     let transaction = accepted_tx_by_someone(&time_source);
     let hash = transaction.hash();
@@ -533,10 +673,8 @@ fn global_candidate_lease_excludes_autonomous_reservation_until_exact_drop() {
 
 #[test]
 fn lane_reservation_group_diagnostics_follow_durable_commit_forget_boundary() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let mut state = lane_reservation_test_state();
+    let (_time_handle, time_source, mut state, dir) = lane_reservation_test_fixture();
     let queue = Arc::new(Queue::test(config_factory(), &time_source));
-    let dir = tempdir().expect("tempdir");
     let transaction = accepted_tx_by_someone(&time_source);
     register_accepted_tx_authority_for_queue_test(
         Arc::get_mut(&mut state).expect("unshared lane-reservation test state"),
@@ -597,17 +735,10 @@ fn lane_reservation_group_diagnostics_follow_durable_commit_forget_boundary() {
 
 #[test]
 fn lane_reservation_group_diagnostics_rechecks_fault_after_store_lock_handoff() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let queue = Arc::new(Queue::test(config_factory(), &time_source));
-    let dir = tempdir().expect("tempdir");
     install_test_reservation_journal(&queue, &dir);
-    push_globally_bound_lane_reservation_candidate(
-        &queue,
-        &state,
-        &dir,
-        accepted_tx_by_someone(&time_source),
-    );
+    push_lane_reservation_test_transaction_count(&queue, &state, &dir, 1);
     let key = *queue
         .reserve_transactions_for_lane(
             &state,
@@ -655,9 +786,7 @@ fn lane_reservation_group_diagnostics_rechecks_fault_after_store_lock_handoff() 
 
 #[test]
 fn durable_reservation_diagnostics_hash_exact_fifo_group_and_reconstruct_after_restart() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let reservation_path;
     let active_route = [(
         LaneId::SINGLE,
@@ -782,11 +911,8 @@ fn durable_reservation_group_binding_rejects_oversized_membership() {
 
 #[test]
 fn durable_reservation_diagnostics_are_bounded_and_report_same_slot_conflicts() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
-    let queue = Queue::test(config_factory(), &time_source);
-    install_globally_certified_test_reservation_journals(&queue, &dir);
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
+    let queue = globally_certified_test_queue(&time_source, &dir);
     let incarnation = state
         .lane_incarnation_at_height(LaneId::SINGLE, 1)
         .expect("active default-lane incarnation");
@@ -1011,27 +1137,15 @@ fn lane_reservation_release_barrier(
 
 #[test]
 fn ordered_release_barrier_is_nonselectable_idempotent_and_aba_safe() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let queue = Arc::new(Queue::test(config_factory(), &time_source));
-    let dir = tempdir().expect("tempdir");
-    install_globally_certified_test_reservation_journals(&queue, &dir);
-    for _ in 0..2 {
-        push_globally_bound_lane_reservation_candidate(
-            &queue,
-            &state,
-            &dir,
-            accepted_tx_by_someone(&time_source),
-        );
-    }
-    let reserved = queue
-        .reserve_transactions_for_lane(
-            &state,
-            lane_reservation_scope(&state, b"release-owner", b"release-proposal"),
-            nonzero!(2_usize),
-        )
-        .expect("reserve ordered release batch");
-    let keys = reserved.iter().map(|tx| *tx.key()).collect::<Vec<_>>();
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
+    let queue = Arc::new(globally_certified_test_queue(&time_source, &dir));
+    push_lane_reservation_test_transaction_count(&queue, &state, &dir, 2);
+    let keys = reserve_lane_reservation_test_keys(
+        &queue,
+        &state,
+        lane_reservation_scope(&state, b"release-owner", b"release-proposal"),
+        2,
+    );
     let barrier = lane_reservation_release_barrier(keys.clone(), b"retirement-a");
     let barrier_digest = barrier.digest();
     {
@@ -1118,42 +1232,24 @@ fn ordered_release_barrier_is_nonselectable_idempotent_and_aba_safe() {
 #[test]
 fn ordered_release_restart_retains_barrier_until_explicit_evidence_gated_finalize() {
     for crash_after_completion in [false, true] {
-        let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-        let state = lane_reservation_test_state();
-        let dir = tempdir().expect("tempdir");
+        let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
         let plan_path = dir.path().join("release-plans.norito");
         let reservation_path = dir.path().join("release-reservations.norito");
         let barrier = {
             let queue = Arc::new(Queue::test(config_factory(), &time_source));
-            queue
-                .install_plan_journal(&plan_path, 1024 * 1024, true)
-                .expect("install plan journal");
-            queue
-                .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
-                .expect("install reservation journal");
-            for _ in 0..2 {
-                push_globally_bound_lane_reservation_candidate(
-                    &queue,
+            install_lane_reservation_test_journals(&queue, &plan_path, &reservation_path);
+            push_lane_reservation_test_transaction_count(&queue, &state, &dir, 2);
+            let keys = reserve_lane_reservation_test_keys(
+                &queue,
+                &state,
+                lane_reservation_scope(
                     &state,
-                    &dir,
-                    accepted_tx_by_someone(&time_source),
-                );
-            }
-            let reserved = queue
-                .reserve_transactions_for_lane(
-                    &state,
-                    lane_reservation_scope(
-                        &state,
-                        b"restart-release-owner",
-                        b"restart-release-proposal",
-                    ),
-                    nonzero!(2_usize),
-                )
-                .expect("reserve restart release batch");
-            let barrier = lane_reservation_release_barrier(
-                reserved.iter().map(|tx| *tx.key()).collect(),
-                b"restart-retirement",
+                    b"restart-release-owner",
+                    b"restart-release-proposal",
+                ),
+                2,
             );
+            let barrier = lane_reservation_release_barrier(keys, b"restart-retirement");
             queue
                 .prepare_lane_reservation_release_barrier(&barrier)
                 .expect("persist prepared release");
@@ -1236,19 +1332,11 @@ fn ordered_release_restart_retains_barrier_until_explicit_evidence_gated_finaliz
 
 #[test]
 fn lane_reservation_is_durable_before_fifo_transfer_and_preserves_accounting() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let queue = Arc::new(Queue::test(config_factory(), &time_source));
-    let dir = tempdir().expect("tempdir");
-    install_globally_certified_test_reservation_journals(&queue, &dir);
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
+    let queue = Arc::new(globally_certified_test_queue(&time_source, &dir));
 
-    let txs: Vec<_> = (0..4)
-        .map(|_| accepted_tx_by_someone(&time_source))
-        .collect();
+    let txs = push_lane_reservation_test_transactions(&queue, &state, &dir, 4);
     let hashes: Vec<_> = txs.iter().map(AcceptedTransaction::hash).collect();
-    for tx in txs {
-        push_globally_bound_lane_reservation_candidate(&queue, &state, &dir, tx);
-    }
     let retained_before = queue.retained_bytes();
     let active_before = queue.active_len();
     #[cfg(feature = "telemetry")]
@@ -1369,33 +1457,19 @@ fn lane_reservation_is_durable_before_fifo_transfer_and_preserves_accounting() {
 
 #[test]
 fn reservation_group_commit_preflights_later_identity_before_any_prefix_mutation() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let queue = Queue::test(config_factory(), &time_source);
-    let dir = tempdir().expect("tempdir");
-    install_globally_certified_test_reservation_journals(&queue, &dir);
-    for _ in 0..2 {
-        push_globally_bound_lane_reservation_candidate(
-            &queue,
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
+    let queue = globally_certified_test_queue(&time_source, &dir);
+    push_lane_reservation_test_transaction_count(&queue, &state, &dir, 2);
+    let keys = reserve_lane_reservation_test_keys(
+        &queue,
+        &state,
+        lane_reservation_scope(
             &state,
-            &dir,
-            accepted_tx_by_someone(&time_source),
-        );
-    }
-    let keys = queue
-        .reserve_transactions_for_lane(
-            &state,
-            lane_reservation_scope(
-                &state,
-                b"group-commit-preflight-owner",
-                b"group-commit-preflight-proposal",
-            ),
-            nonzero!(2_usize),
-        )
-        .expect("reserve exact two-member group")
-        .iter()
-        .map(|reserved| *reserved.key())
-        .collect::<Vec<_>>();
+            b"group-commit-preflight-owner",
+            b"group-commit-preflight-proposal",
+        ),
+        2,
+    );
 
     let mut conflicting_later = keys[1];
     conflicting_later.routing_plan_digest = Hash::new(b"conflicting later routing plan");
@@ -1425,33 +1499,19 @@ fn reservation_group_commit_preflights_later_identity_before_any_prefix_mutation
 
 #[test]
 fn reservation_group_commit_stages_complete_commit_prefix_before_tombstones() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let queue = Queue::test(config_factory(), &time_source);
-    let dir = tempdir().expect("tempdir");
-    install_globally_certified_test_reservation_journals(&queue, &dir);
-    for _ in 0..3 {
-        push_globally_bound_lane_reservation_candidate(
-            &queue,
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
+    let queue = globally_certified_test_queue(&time_source, &dir);
+    push_lane_reservation_test_transaction_count(&queue, &state, &dir, 3);
+    let keys = reserve_lane_reservation_test_keys(
+        &queue,
+        &state,
+        lane_reservation_scope(
             &state,
-            &dir,
-            accepted_tx_by_someone(&time_source),
-        );
-    }
-    let keys = queue
-        .reserve_transactions_for_lane(
-            &state,
-            lane_reservation_scope(
-                &state,
-                b"group-commit-three-phase-owner",
-                b"group-commit-three-phase-proposal",
-            ),
-            nonzero!(3_usize),
-        )
-        .expect("reserve exact three-member group")
-        .iter()
-        .map(|reserved| *reserved.key())
-        .collect::<Vec<_>>();
+            b"group-commit-three-phase-owner",
+            b"group-commit-three-phase-proposal",
+        ),
+        3,
+    );
 
     queue.hold_next_lane_reservation_commit_after_barrier_for_test();
     assert_eq!(
@@ -1490,9 +1550,7 @@ fn reservation_group_commit_stages_complete_commit_prefix_before_tombstones() {
 
 #[test]
 fn reservation_group_forget_prefix_replays_and_resumes_exactly_once() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let plan_path = dir.path().join("queue-plans-for-reservations.norito");
     let reservation_path;
     let keys;
@@ -1500,28 +1558,17 @@ fn reservation_group_forget_prefix_replays_and_resumes_exactly_once() {
     {
         let queue = Queue::test(config_factory(), &time_source);
         reservation_path = install_globally_certified_test_reservation_journals(&queue, &dir);
-        for _ in 0..3 {
-            push_globally_bound_lane_reservation_candidate(
-                &queue,
+        push_lane_reservation_test_transaction_count(&queue, &state, &dir, 3);
+        keys = reserve_lane_reservation_test_keys(
+            &queue,
+            &state,
+            lane_reservation_scope(
                 &state,
-                &dir,
-                accepted_tx_by_someone(&time_source),
-            );
-        }
-        keys = queue
-            .reserve_transactions_for_lane(
-                &state,
-                lane_reservation_scope(
-                    &state,
-                    b"group-forget-prefix-owner",
-                    b"group-forget-prefix-proposal",
-                ),
-                nonzero!(3_usize),
-            )
-            .expect("reserve exact three-member group")
-            .iter()
-            .map(|reserved| *reserved.key())
-            .collect::<Vec<_>>();
+                b"group-forget-prefix-owner",
+                b"group-forget-prefix-proposal",
+            ),
+            3,
+        );
 
         queue
             .lane_reservation_journal
@@ -1587,10 +1634,8 @@ fn reservation_group_forget_prefix_replays_and_resumes_exactly_once() {
 
 #[test]
 fn restart_reconciliation_snapshot_is_fifo_group_complete_and_read_only() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let queue = Arc::new(Queue::test(config_factory(), &time_source));
-    let dir = tempdir().expect("tempdir");
     let reservation_path = install_globally_certified_test_reservation_journals(&queue, &dir);
 
     let first_bindings = (0..2)
@@ -1880,23 +1925,11 @@ fn restart_reconciliation_snapshot_is_fifo_group_complete_and_read_only() {
 
 #[test]
 fn lane_reservation_excludes_locked_global_entrypoints_and_releases_in_payload_order() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let queue = Arc::new(Queue::test(config_factory(), &time_source));
-    let dir = tempdir().expect("tempdir");
-    install_globally_certified_test_reservation_journals(&queue, &dir);
-
-    let txs = (0..4)
-        .map(|_| accepted_tx_by_someone(&time_source))
-        .collect::<Vec<_>>();
-    let hashes = txs
-        .iter()
-        .map(AcceptedTransaction::hash)
-        .collect::<Vec<_>>();
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
+    let queue = Arc::new(globally_certified_test_queue(&time_source, &dir));
+    let txs = push_lane_reservation_test_transactions(&queue, &state, &dir, 4);
+    let hashes: Vec<_> = txs.iter().map(AcceptedTransaction::hash).collect();
     let excluded = BTreeSet::from([txs[0].hash_as_entrypoint(), txs[2].hash_as_entrypoint()]);
-    for tx in txs {
-        push_globally_bound_lane_reservation_candidate(&queue, &state, &dir, tx);
-    }
 
     let reserved = queue
         .reserve_transactions_for_lane_excluding(
@@ -1947,49 +1980,31 @@ fn lane_reservation_excludes_locked_global_entrypoints_and_releases_in_payload_o
         0
     );
 
-    let mut selected = Vec::new();
-    queue.get_transactions_for_block_with_state(&state, nonzero!(4_usize), &mut selected);
-    assert_eq!(
-        selected
-            .iter()
-            .map(|transaction| transaction.as_ref().hash())
-            .collect::<Vec<_>>(),
-        hashes,
+    assert_global_fifo_and_accounting(
+        &queue,
+        &state,
+        &hashes,
         "interleaved lane reservations must regain their original global FIFO positions",
     );
-    drop(selected);
-    assert_eq!(queue.active_len(), hashes.len());
-    assert_eq!(queue.queued_len(), hashes.len());
-    assert_eq!(queue.durable_plan_claims.len(), hashes.len());
 }
 
 #[test]
 fn released_prefix_precedes_work_enqueued_after_reservation() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let queue = Arc::new(Queue::test(config_factory(), &time_source));
-    let dir = tempdir().expect("tempdir");
-    install_globally_certified_test_reservation_journals(&queue, &dir);
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
+    let queue = Arc::new(globally_certified_test_queue(&time_source, &dir));
     let txs = (0..5)
         .map(|_| accepted_tx_by_someone(&time_source))
         .collect::<Vec<_>>();
-    let hashes = txs
-        .iter()
-        .map(AcceptedTransaction::hash)
-        .collect::<Vec<_>>();
+    let hashes: Vec<_> = txs.iter().map(AcceptedTransaction::hash).collect();
     for tx in txs[..3].iter().cloned() {
         push_globally_bound_lane_reservation_candidate(&queue, &state, &dir, tx);
     }
-    let keys = queue
-        .reserve_transactions_for_lane(
-            &state,
-            lane_reservation_scope(&state, b"fifo-owner", b"fifo-proposal"),
-            nonzero!(2_usize),
-        )
-        .expect("reserve A/B")
-        .iter()
-        .map(|transaction| *transaction.key())
-        .collect::<Vec<_>>();
+    let keys = reserve_lane_reservation_test_keys(
+        &queue,
+        &state,
+        lane_reservation_scope(&state, b"fifo-owner", b"fifo-proposal"),
+        2,
+    );
     for tx in txs[3..].iter().cloned() {
         push_globally_bound_lane_reservation_candidate(&queue, &state, &dir, tx);
     }
@@ -2006,38 +2021,20 @@ fn released_prefix_precedes_work_enqueued_after_reservation() {
             .expect("exact release retry"),
         0
     );
-    let mut selected = Vec::new();
-    queue.get_transactions_for_block_with_state(&state, nonzero!(5_usize), &mut selected);
-    assert_eq!(
-        selected
-            .iter()
-            .map(|transaction| transaction.as_ref().hash())
-            .collect::<Vec<_>>(),
-        hashes
+    assert_global_fifo_and_accounting(
+        &queue,
+        &state,
+        &hashes,
+        "released prefix must precede later work",
     );
-    drop(selected);
-    assert_eq!(queue.active_len(), hashes.len());
-    assert_eq!(queue.queued_len(), hashes.len());
-    assert_eq!(queue.durable_plan_claims.len(), hashes.len());
 }
 
 #[test]
 fn interleaved_reservation_batches_restore_one_global_fifo() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let queue = Arc::new(Queue::test(config_factory(), &time_source));
-    let dir = tempdir().expect("tempdir");
-    install_globally_certified_test_reservation_journals(&queue, &dir);
-    let txs = (0..4)
-        .map(|_| accepted_tx_by_someone(&time_source))
-        .collect::<Vec<_>>();
-    let hashes = txs
-        .iter()
-        .map(AcceptedTransaction::hash)
-        .collect::<Vec<_>>();
-    for tx in &txs {
-        push_globally_bound_lane_reservation_candidate(&queue, &state, &dir, tx.clone());
-    }
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
+    let queue = Arc::new(globally_certified_test_queue(&time_source, &dir));
+    let txs = push_lane_reservation_test_transactions(&queue, &state, &dir, 4);
+    let hashes: Vec<_> = txs.iter().map(AcceptedTransaction::hash).collect();
     let excluded = BTreeSet::from([txs[0].hash_as_entrypoint(), txs[2].hash_as_entrypoint()]);
     let second_and_fourth = queue
         .reserve_transactions_for_lane_excluding(
@@ -2054,20 +2051,16 @@ fn interleaved_reservation_batches_restore_one_global_fifo() {
         .iter()
         .map(|transaction| *transaction.key())
         .collect::<Vec<_>>();
-    let first_and_third = queue
-        .reserve_transactions_for_lane(
+    let first_and_third = reserve_lane_reservation_test_keys(
+        &queue,
+        &state,
+        lane_reservation_scope(
             &state,
-            lane_reservation_scope(
-                &state,
-                b"interleaved-owner-odd",
-                b"interleaved-proposal-odd",
-            ),
-            nonzero!(2_usize),
-        )
-        .expect("reserve remaining first/third FIFO entries")
-        .iter()
-        .map(|transaction| *transaction.key())
-        .collect::<Vec<_>>();
+            b"interleaved-owner-odd",
+            b"interleaved-proposal-odd",
+        ),
+        2,
+    );
     assert_eq!(queue.queued_len(), 0);
 
     queue
@@ -2076,56 +2069,35 @@ fn interleaved_reservation_batches_restore_one_global_fifo() {
     queue
         .release_lane_reservations_in_order(&first_and_third)
         .expect("release the other interleaved ownership batch");
-    let mut selected = Vec::new();
-    queue.get_transactions_for_block_with_state(&state, nonzero!(4_usize), &mut selected);
-    assert_eq!(
-        selected
-            .iter()
-            .map(|transaction| transaction.as_ref().hash())
-            .collect::<Vec<_>>(),
-        hashes
+    assert_global_fifo_and_accounting(
+        &queue,
+        &state,
+        &hashes,
+        "interleaved reservation batches must restore one global FIFO",
     );
-    drop(selected);
-    assert_eq!(queue.active_len(), hashes.len());
-    assert_eq!(queue.queued_len(), hashes.len());
-    assert_eq!(queue.durable_plan_claims.len(), hashes.len());
 }
 
 #[test]
 fn reservation_restart_release_restores_exact_global_fifo() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let plan_path = dir.path().join("fifo-plans.norito");
     let reservation_path = dir.path().join("fifo-reservations.norito");
     let txs = (0..5)
         .map(|_| accepted_tx_by_someone(&time_source))
         .collect::<Vec<_>>();
-    let hashes = txs
-        .iter()
-        .map(AcceptedTransaction::hash)
-        .collect::<Vec<_>>();
+    let hashes: Vec<_> = txs.iter().map(AcceptedTransaction::hash).collect();
     let keys = {
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
-        queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("install plan journal");
-        queue
-            .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
-            .expect("install reservation journal");
+        install_lane_reservation_test_journals(&queue, &plan_path, &reservation_path);
         for tx in txs[..3].iter().cloned() {
             push_globally_bound_lane_reservation_candidate(&queue, &state, &dir, tx);
         }
-        let keys = queue
-            .reserve_transactions_for_lane(
-                &state,
-                lane_reservation_scope(&state, b"restart-fifo-owner", b"restart-fifo-proposal"),
-                nonzero!(2_usize),
-            )
-            .expect("reserve restart A/B")
-            .iter()
-            .map(|transaction| *transaction.key())
-            .collect::<Vec<_>>();
+        let keys = reserve_lane_reservation_test_keys(
+            &queue,
+            &state,
+            lane_reservation_scope(&state, b"restart-fifo-owner", b"restart-fifo-proposal"),
+            2,
+        );
         for tx in txs[3..].iter().cloned() {
             push_globally_bound_lane_reservation_candidate(&queue, &state, &dir, tx);
         }
@@ -2160,43 +2132,26 @@ fn reservation_restart_release_restores_exact_global_fifo() {
         .complete_lane_reservation_startup_reconciliation()
         .expect("publish completed FIFO restart reconciliation");
     assert!(!queue.lane_reservation_startup_reconciliation_pending());
-    let mut selected = Vec::new();
-    queue.get_transactions_for_block_with_state(&state, nonzero!(5_usize), &mut selected);
-    assert_eq!(
-        selected
-            .iter()
-            .map(|transaction| transaction.as_ref().hash())
-            .collect::<Vec<_>>(),
-        hashes
+    assert_global_fifo_and_accounting(
+        &queue,
+        &state,
+        &hashes,
+        "restart release must restore exact global FIFO",
     );
-    drop(selected);
-    assert_eq!(queue.active_len(), hashes.len());
-    assert_eq!(queue.queued_len(), hashes.len());
-    assert_eq!(queue.durable_plan_claims.len(), hashes.len());
 }
 
 #[test]
 fn reservation_restart_fits_ordinary_fifo_around_middle_anchor() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let plan_path = dir.path().join("middle-fifo-plans.norito");
     let reservation_path = dir.path().join("middle-fifo-reservations.norito");
     let txs = (0..3)
         .map(|_| accepted_tx_by_someone(&time_source))
         .collect::<Vec<_>>();
-    let hashes = txs
-        .iter()
-        .map(AcceptedTransaction::hash)
-        .collect::<Vec<_>>();
+    let hashes: Vec<_> = txs.iter().map(AcceptedTransaction::hash).collect();
     let reserved_key = {
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
-        queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("install middle-anchor plan journal");
-        queue
-            .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
-            .expect("install middle-anchor reservation journal");
+        install_lane_reservation_test_journals(&queue, &plan_path, &reservation_path);
         for tx in txs.iter().cloned() {
             push_globally_bound_lane_reservation_candidate(&queue, &state, &dir, tx);
         }
@@ -2253,39 +2208,20 @@ fn reservation_restart_fits_ordinary_fifo_around_middle_anchor() {
         1
     );
 
-    let mut selected = Vec::new();
-    queue.get_transactions_for_block_with_state(&state, nonzero!(3_usize), &mut selected);
-    assert_eq!(
-        selected
-            .iter()
-            .map(|transaction| transaction.as_ref().hash())
-            .collect::<Vec<_>>(),
-        hashes,
+    assert_global_fifo_and_accounting(
+        &queue,
+        &state,
+        &hashes,
         "restart replay must preserve A/B/C when only B retained a durable FIFO ordinal",
     );
-    drop(selected);
-    assert_eq!(queue.active_len(), hashes.len());
-    assert_eq!(queue.queued_len(), hashes.len());
-    assert_eq!(queue.durable_plan_claims.len(), hashes.len());
 }
 
 #[test]
 fn bounded_lane_reservation_charges_scans_bytes_and_gas() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let queue = Arc::new(Queue::test(config_factory(), &time_source));
-    let dir = tempdir().expect("tempdir");
-    install_globally_certified_test_reservation_journals(&queue, &dir);
-    let txs = (0..3)
-        .map(|_| accepted_tx_by_someone(&time_source))
-        .collect::<Vec<_>>();
-    let hashes = txs
-        .iter()
-        .map(AcceptedTransaction::hash)
-        .collect::<Vec<_>>();
-    for tx in &txs {
-        push_globally_bound_lane_reservation_candidate(&queue, &state, &dir, tx.clone());
-    }
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
+    let queue = Arc::new(globally_certified_test_queue(&time_source, &dir));
+    let txs = push_lane_reservation_test_transactions(&queue, &state, &dir, 3);
+    let hashes: Vec<_> = txs.iter().map(AcceptedTransaction::hash).collect();
     let excluded = txs
         .iter()
         .take(2)
@@ -2351,10 +2287,8 @@ fn bounded_lane_reservation_charges_scans_bytes_and_gas() {
 
 #[test]
 fn bounded_lane_reservation_rejects_4097_before_fifo_or_journal_mutation() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let queue = Arc::new(Queue::test(config_factory(), &time_source));
-    let dir = tempdir().expect("tempdir");
     let reservation_path = install_globally_certified_test_reservation_journals(&queue, &dir);
     let transaction = accepted_tx_by_someone(&time_source);
     push_globally_bound_lane_reservation_candidate(&queue, &state, &dir, transaction.clone());
@@ -2398,11 +2332,8 @@ fn bounded_lane_reservation_rejects_4097_before_fifo_or_journal_mutation() {
 
 #[test]
 fn committing_reservation_owned_transaction_does_not_create_fifo_tombstone() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let queue = Arc::new(Queue::test(config_factory(), &time_source));
-    let dir = tempdir().expect("tempdir");
-    install_globally_certified_test_reservation_journals(&queue, &dir);
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
+    let queue = Arc::new(globally_certified_test_queue(&time_source, &dir));
     let transaction = accepted_unique_entrypoint_tx_by_someone(&time_source);
     let hash = transaction.hash();
     push_globally_bound_lane_reservation_candidate(&queue, &state, &dir, transaction);
@@ -2428,17 +2359,10 @@ fn committing_reservation_owned_transaction_does_not_create_fifo_tombstone() {
 
 #[test]
 fn lane_pending_work_snapshot_separates_ordinary_and_exact_reservation_ownership() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let queue = Arc::new(Queue::test(config_factory(), &time_source));
-    let dir = tempdir().expect("tempdir");
     install_test_reservation_journal(&queue, &dir);
-    push_globally_bound_lane_reservation_candidate(
-        &queue,
-        &state,
-        &dir,
-        accepted_tx_by_someone(&time_source),
-    );
+    push_lane_reservation_test_transaction_count(&queue, &state, &dir, 1);
     let scope = lane_reservation_scope(&state, b"pending-work-owner", b"pending-work-proposal");
     let other_incarnation = Hash::new(b"pending-work-recreated-incarnation");
 
@@ -2635,9 +2559,7 @@ fn ambiguous_reservation_put_disables_global_and_lane_selection_until_restart_re
         (ReservationJournalAppendFault::PartialWrite, 0),
         (ReservationJournalAppendFault::SyncAfterFullWrite, 1),
     ] {
-        let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-        let state = lane_reservation_test_state();
-        let dir = tempdir().expect("tempdir");
+        let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
         let path = dir.path().join(format!("ambiguous-{fault:?}.norito"));
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
         let pressure_rx = queue.backpressure_handle().subscribe();
@@ -2746,49 +2668,29 @@ fn ambiguous_terminal_reservation_appends_fail_closed_for_diagnostics_and_drain(
         TerminalAppend::CompleteRelease,
         TerminalAppend::Commit,
     ] {
-        let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-        let state = lane_reservation_test_state();
-        let dir = tempdir().expect("tempdir");
+        let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
         install_test_reservation_journal(&queue, &dir);
-        for _ in 0..2 {
-            push_globally_bound_lane_reservation_candidate(
-                &queue,
-                &state,
-                &dir,
-                accepted_tx_by_someone(&time_source),
-            );
-        }
+        push_lane_reservation_test_transaction_count(&queue, &state, &dir, 2);
         let scope = lane_reservation_scope(
             &state,
             format!("terminal-fault-owner-{terminal:?}").as_bytes(),
             format!("terminal-fault-proposal-{terminal:?}").as_bytes(),
         );
-        let reserved = queue
-            .reserve_transactions_for_lane(&state, scope, nonzero!(2_usize))
-            .expect("reserve terminal-fault batch");
-        let keys = reserved.iter().map(|tx| *tx.key()).collect::<Vec<_>>();
+        let keys = reserve_lane_reservation_test_keys(&queue, &state, scope, 2);
         let barrier = lane_reservation_release_barrier(
             keys.clone(),
             format!("terminal-fault-retirement-{terminal:?}").as_bytes(),
         );
-        let unrelated_lane = LaneId::new(93);
-        let unrelated_dataspace = DataSpaceId::new(93);
-        let unrelated_incarnation =
-            Hash::new(format!("terminal-fault-unrelated-{terminal:?}").as_bytes());
-        assert!(
-            !queue.lane_has_pending_work(
-                unrelated_lane,
-                unrelated_dataspace,
-                unrelated_incarnation,
+        let probe = ObserverProbe {
+            pressure: queue.backpressure_handle(),
+            route: (
+                LaneId::new(93),
+                DataSpaceId::new(93),
+                Hash::new(format!("terminal-fault-unrelated-{terminal:?}").as_bytes()),
             ),
-            "{terminal:?}: healthy unrelated route must initially be drainable"
-        );
-        let pressure_rx = queue.backpressure_handle().subscribe();
-        assert!(
-            !pressure_rx.borrow().is_saturated(),
-            "{terminal:?}: pressure must be healthy before fault injection"
-        );
+        };
+        assert_observer(&queue, &keys, &probe, Observer::Healthy);
 
         let inject_ambiguous_append = || {
             queue
@@ -2832,23 +2734,7 @@ fn ambiguous_terminal_reservation_appends_fail_closed_for_diagnostics_and_drain(
             matches!(result, Err(LaneQueueReservationError::Journal(_))),
             "{terminal:?}: ambiguous terminal append must report a journal error"
         );
-        assert!(
-            queue.lane_reservation_durability_faulted(),
-            "{terminal:?}: terminal ambiguity must latch the process fault"
-        );
-        assert!(
-            pressure_rx.borrow().is_saturated(),
-            "{terminal:?}: terminal ambiguity must publish saturated pressure to existing observers"
-        );
-        assert!(
-            !queue.lane_reservation_group_is_finalized_for_diagnostics(&keys),
-            "{terminal:?}: diagnostics must fail closed after terminal ambiguity"
-        );
-        assert!(
-            queue
-                .lane_has_pending_work(unrelated_lane, unrelated_dataspace, unrelated_incarnation,),
-            "{terminal:?}: terminal ambiguity must block even unrelated lane drain"
-        );
+        assert_observer(&queue, &keys, &probe, Observer::Closed);
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -2861,9 +2747,7 @@ fn ambiguous_terminal_reservation_appends_fail_closed_for_diagnostics_and_drain(
         StartupTerminalAppend::ForgetCommitAfterProof,
         StartupTerminalAppend::ForgetReleaseAfterProof,
     ] {
-        let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-        let state = lane_reservation_test_state();
-        let dir = tempdir().expect("tempdir");
+        let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
         let reservation_path = dir
             .path()
             .join(format!("startup-terminal-fault-{terminal:?}.norito"));
@@ -2877,28 +2761,13 @@ fn ambiguous_terminal_reservation_appends_fail_closed_for_diagnostics_and_drain(
                 StartupTerminalAppend::ForgetCommitAfterProof => 1,
                 StartupTerminalAppend::ForgetReleaseAfterProof => 2,
             };
-            for _ in 0..transaction_count {
-                push_globally_bound_lane_reservation_candidate(
-                    &queue,
-                    &state,
-                    &dir,
-                    accepted_tx_by_someone(&time_source),
-                );
-            }
+            push_lane_reservation_test_transaction_count(&queue, &state, &dir, transaction_count);
             let scope = lane_reservation_scope(
                 &state,
                 format!("startup-terminal-owner-{terminal:?}").as_bytes(),
                 format!("startup-terminal-proposal-{terminal:?}").as_bytes(),
             );
-            let reserved = queue
-                .reserve_transactions_for_lane(
-                    &state,
-                    scope,
-                    NonZeroUsize::new(transaction_count)
-                        .expect("startup terminal fixture is nonempty"),
-                )
-                .expect("reserve startup-terminal batch");
-            let keys = reserved.iter().map(|tx| *tx.key()).collect::<Vec<_>>();
+            let keys = reserve_lane_reservation_test_keys(&queue, &state, scope, transaction_count);
             let barrier = lane_reservation_release_barrier(
                 keys.clone(),
                 format!("startup-terminal-retirement-{terminal:?}").as_bytes(),
@@ -2959,6 +2828,20 @@ fn ambiguous_terminal_reservation_appends_fail_closed_for_diagnostics_and_drain(
         let replay = queue
             .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
             .expect("restore startup-terminal boundary before its plan journal");
+        let assert_completed_release = || {
+            let store = queue.lane_reservations.lock();
+            assert_eq!(store.completed_releases.len(), 1);
+            assert_eq!(store.completed_releases[0].barrier, barrier);
+            assert_eq!(
+                store.completed_releases[0]
+                    .ordered_records
+                    .iter()
+                    .map(|record| record.key)
+                    .collect::<Vec<_>>(),
+                keys,
+                "completed release must retain its exact ordered reservation records"
+            );
+        };
         match terminal {
             StartupTerminalAppend::ForgetCommitAfterProof => {
                 assert_eq!(keys.len(), 1);
@@ -2983,30 +2866,18 @@ fn ambiguous_terminal_reservation_appends_fail_closed_for_diagnostics_and_drain(
                     vec![barrier.clone()],
                     "restart must reconstruct the exact completed release barrier"
                 );
-                let store = queue.lane_reservations.lock();
-                assert_eq!(store.completed_releases.len(), 1);
-                assert_eq!(store.completed_releases[0].barrier, barrier);
-                assert_eq!(
-                    store.completed_releases[0]
-                        .ordered_records
-                        .iter()
-                        .map(|record| record.key)
-                        .collect::<Vec<_>>(),
-                    keys,
-                    "completed release replay must retain the exact ordered reservation records"
-                );
+                assert_completed_release();
             }
         }
-        let unrelated_lane = LaneId::new(95);
-        let unrelated_dataspace = DataSpaceId::new(95);
-        let unrelated_incarnation =
-            Hash::new(format!("startup-terminal-unrelated-{terminal:?}").as_bytes());
-        assert!(!queue.lane_has_pending_work(
-            unrelated_lane,
-            unrelated_dataspace,
-            unrelated_incarnation,
-        ));
-        let pressure_rx = queue.backpressure_handle().subscribe();
+        let probe = ObserverProbe {
+            pressure: queue.backpressure_handle(),
+            route: (
+                LaneId::new(95),
+                DataSpaceId::new(95),
+                Hash::new(format!("startup-terminal-unrelated-{terminal:?}").as_bytes()),
+            ),
+        };
+        assert_observer(&queue, &keys, &probe, Observer::Healthy);
         queue
             .install_plan_journal(&plan_path, 1024 * 1024, true)
             .expect("install exact production plan journal without finalizing barriers");
@@ -3046,23 +2917,7 @@ fn ambiguous_terminal_reservation_appends_fail_closed_for_diagnostics_and_drain(
             error.to_string().contains("lane queue reservation journal"),
             "{terminal:?}: startup error must identify the ambiguous reservation boundary: {error}"
         );
-        assert!(
-            queue.lane_reservation_durability_faulted(),
-            "{terminal:?}: ambiguous startup Forget must latch the process fault"
-        );
-        assert!(
-            pressure_rx.borrow().is_saturated(),
-            "{terminal:?}: ambiguous startup Forget must publish saturated pressure"
-        );
-        assert!(
-            !queue.lane_reservation_group_is_finalized_for_diagnostics(&keys),
-            "{terminal:?}: diagnostics must fail closed after startup Forget ambiguity"
-        );
-        assert!(
-            queue
-                .lane_has_pending_work(unrelated_lane, unrelated_dataspace, unrelated_incarnation,),
-            "{terminal:?}: startup Forget ambiguity must block unrelated lane drain"
-        );
+        assert_observer(&queue, &keys, &probe, Observer::Closed);
         match terminal {
             StartupTerminalAppend::ForgetCommitAfterProof => assert_eq!(
                 queue.lane_reservation_commit_barriers(),
@@ -3070,18 +2925,7 @@ fn ambiguous_terminal_reservation_appends_fail_closed_for_diagnostics_and_drain(
                 "ambiguous ForgetCommit must retain the exact affected identity"
             ),
             StartupTerminalAppend::ForgetReleaseAfterProof => {
-                let store = queue.lane_reservations.lock();
-                assert_eq!(store.completed_releases.len(), 1);
-                assert_eq!(store.completed_releases[0].barrier, barrier);
-                assert_eq!(
-                    store.completed_releases[0]
-                        .ordered_records
-                        .iter()
-                        .map(|record| record.key)
-                        .collect::<Vec<_>>(),
-                    keys,
-                    "ambiguous ForgetRelease must retain the exact affected ordered group"
-                );
+                assert_completed_release();
             }
         }
     }
@@ -3089,9 +2933,7 @@ fn ambiguous_terminal_reservation_appends_fail_closed_for_diagnostics_and_drain(
 
 #[test]
 fn ambiguous_reservation_compaction_fails_closed_after_terminal_application() {
-    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-    let state = lane_reservation_test_state();
-    let dir = tempdir().expect("tempdir");
+    let (_time_handle, time_source, state, dir) = lane_reservation_test_fixture();
     let path = dir.path().join("ambiguous-compaction.norito");
     let queue = Arc::new(Queue::test(config_factory(), &time_source));
     queue
@@ -3104,12 +2946,7 @@ fn ambiguous_reservation_compaction_fails_closed_after_terminal_application() {
     queue
         .install_lane_reservation_journal(&path, 1)
         .expect("install aggressively compacting reservation journal");
-    push_globally_bound_lane_reservation_candidate(
-        &queue,
-        &state,
-        &dir,
-        accepted_tx_by_someone(&time_source),
-    );
+    push_lane_reservation_test_transaction_count(&queue, &state, &dir, 1);
     let key = *queue
         .reserve_transactions_for_lane(
             &state,
@@ -3122,19 +2959,15 @@ fn ambiguous_reservation_compaction_fails_closed_after_terminal_application() {
         )
         .expect("reserve compaction-fault transaction")[0]
         .key();
-    let unrelated_lane = LaneId::new(94);
-    let unrelated_dataspace = DataSpaceId::new(94);
-    let unrelated_incarnation = Hash::new(b"compaction-fault-unrelated-incarnation");
-    assert!(!queue.lane_has_pending_work(
-        unrelated_lane,
-        unrelated_dataspace,
-        unrelated_incarnation,
-    ));
-    let pressure_rx = queue.backpressure_handle().subscribe();
-    assert!(
-        !pressure_rx.borrow().is_saturated(),
-        "pressure must be healthy before compaction fault injection"
-    );
+    let probe = ObserverProbe {
+        pressure: queue.backpressure_handle(),
+        route: (
+            LaneId::new(94),
+            DataSpaceId::new(94),
+            Hash::new(b"compaction-fault-unrelated-incarnation"),
+        ),
+    };
+    assert_observer(&queue, &[key], &probe, Observer::Healthy);
     queue
         .lane_reservation_journal
         .lock()
@@ -3153,22 +2986,7 @@ fn ambiguous_reservation_compaction_fails_closed_after_terminal_application() {
     assert!(queue.live_lane_reservations().is_empty());
     assert!(queue.lane_reservation_commit_barriers().is_empty());
     assert!(queue.lane_reservation_release_barriers().is_empty());
-    assert!(
-        queue.lane_reservation_durability_faulted(),
-        "rename-before-parent-sync ambiguity must latch the process fault"
-    );
-    assert!(
-        pressure_rx.borrow().is_saturated(),
-        "compaction ambiguity must publish saturated pressure to existing observers"
-    );
-    assert!(
-        !queue.lane_reservation_group_is_finalized_for_diagnostics(&[key]),
-        "a fully applied terminal transition must still fail diagnostics closed while its compacted replacement is ambiguous"
-    );
-    assert!(
-        queue.lane_has_pending_work(unrelated_lane, unrelated_dataspace, unrelated_incarnation,),
-        "compaction ambiguity must block even unrelated lane drain"
-    );
+    assert_observer(&queue, &[key], &probe, Observer::Closed);
     let mut selected = Vec::new();
     queue.get_transactions_for_block_with_state(&state, nonzero!(1_usize), &mut selected);
     assert!(

@@ -1,0 +1,12 @@
+
+            seiyaku ValidationFeeCreditReader {
+                state quantity AvailableValidationFeeCredit;
+                hajimari() {
+                    let quantity zero = 0;
+                    AvailableValidationFeeCredit = zero;
+                }
+                view fn main() -> quantity {
+                    return AvailableValidationFeeCredit;
+                }
+            }
+        

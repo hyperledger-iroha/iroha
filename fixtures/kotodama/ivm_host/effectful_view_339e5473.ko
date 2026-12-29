@@ -1,0 +1,17 @@
+
+seiyaku EffectfulView {
+  state int Counter;
+
+  hajimari() {
+    Counter = 0;
+  }
+
+  kotoage fn seed(int value) authorize("NestedView") {
+    Counter = value;
+  }
+
+  kotoage fn increment_then_return() -> int authorize("NestedView") {
+    Counter = Counter + 1;
+    return Counter;
+  }
+}

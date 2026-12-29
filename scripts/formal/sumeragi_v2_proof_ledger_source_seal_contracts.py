@@ -626,10 +626,10 @@ _LOCKED_COMMIT_PROGRESS_WITNESS_HELPER_SHA256 = {
     ),
 }
 
-_PRODUCTION_LIVENESS_RELEASE_COUNT = 813
-_PRODUCTION_LIVENESS_RELEASE_CORRIDOR_LEG_COUNT = 82
+_PRODUCTION_LIVENESS_RELEASE_COUNT = 809
+_PRODUCTION_LIVENESS_RELEASE_CORRIDOR_LEG_COUNT = 81
 _PRODUCTION_LIVENESS_RELEASE_INVENTORY_SHA256 = (
-    "708e0ed0221056b20b9d9f03f1ea8cd07225b0c84c39ad18dd25402e090fb30f"
+    "5a41c612386f5fd46245296c52c04fa1cf5480f71fc0524cc070465637a15f1d"
 )
 _CLOSED_SIDECAR_PREFIX_HANDOFF_TEST_SHA256 = (
     "75019365bd62839da229b51671071af1b9165f4c08fc06d36be6bc2e4e14b893"
@@ -709,7 +709,6 @@ _LATE_LANE_RECOVERY_TEST_SHA256 = (
 _PRODUCTION_LIVENESS_RELEASE_MODULE_CONTRACTS = (
     ("production-kura-progress-durability", "kura::tests", 13),
     ("production-kura-lane-geometry", "kura::lane_geometry::tests", 8),
-    ("production-lane-relay-exact-ownership", "nexus::lane_relay::tests", 4),
     (
         "production-authoritative-ingress",
         "sumeragi::authoritative_runtime_gate_tests",
@@ -820,10 +819,6 @@ _PRODUCTION_LIVENESS_RELEASE_MODULES = tuple(
 )
 _PRODUCTION_LIVENESS_NEW_REGRESSIONS = (
     "kura::tests::certified_lane_block_encoding_enforces_source_envelope",
-    "nexus::lane_relay::tests::actor_backpressure_retains_exact_relay_and_fifo_ticket",
-    "nexus::lane_relay::tests::blocked_relay_does_not_starve_a_responsive_relay",
-    "nexus::lane_relay::tests::terminal_actor_failures_return_exact_relay_ownership",
-    "nexus::lane_relay::tests::saturated_relay_owner_returns_sixty_fifth_without_actor_ticket",
     "sumeragi::authoritative_runtime_gate_tests::direct_and_synthetic_envelopes_keep_identity_roles_consistent",
     "sumeragi::authoritative_runtime_gate_tests::atomic_lane_certificate_uses_the_shared_progress_owner",
     "sumeragi::authoritative_runtime_gate_tests::oversized_atomic_lane_certificate_is_returned_exactly",

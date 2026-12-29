@@ -5,14 +5,7 @@ use crate::{
     isi::{
         ActivateIdentifierPolicy, ClaimIdentifier, Log, RegisterIdentifierPolicy,
         RegisterPeerWithPop, RevokeIdentifier,
-        nexus::{
-            ActivateFeeSponsorProgramRevision, BeginCloseFeeSponsorProgram, CloseFeeSponsorProgram,
-            CreateFeeSponsorProgram, EnrollFeeSponsorBeneficiary, FundFeeSponsorProgram,
-            PauseFeeSponsorProgram, RegisterVerifiedFeeSponsorVaultAllocation,
-            RegisterVerifiedLaneRelay, SetLaneRelayEmergencyValidators,
-            StageFeeSponsorProgramRevision, UnenrollFeeSponsorBeneficiary,
-            WithdrawFeeSponsorProgram,
-        },
+        nexus::{RegisterVerifiedLaneRelay, SetLaneRelayEmergencyValidators},
         soracloud::{
             AcknowledgeSoracloudAgentMessage, AdvanceSoracloudRollout, AdvertiseSoracloudInrouHost,
             AdvertiseSoracloudModelHost, AllowSoracloudAgentAutonomyArtifact,
@@ -44,21 +37,13 @@ use crate::{
 
 /// Dispatch a boxed instruction to the corresponding visitor hook.
 pub fn visit_instruction<V: Visit + ?Sized>(visitor: &mut V, isi: &InstructionBox) {
-    if !(visit_core_instruction(visitor, isi)
-        || visit_staking_and_identifier_instruction(visitor, isi)
-        || visit_soracloud_service_instruction(visitor, isi)
-        || visit_soracloud_agent_instruction(visitor, isi)
-        || visit_soracloud_training_instruction(visitor, isi))
-    {
+    if !(visit_core_instruction(visitor, isi) || visit_instruction_suffix(visitor, isi)) {
         unreachable!("Unknown instruction type");
     }
 }
 
 fn visit_core_instruction<V: Visit + ?Sized>(visitor: &mut V, isi: &InstructionBox) -> bool {
-    visit_core_setup_instruction(visitor, isi)
-        || visit_core_box_instruction(visitor, isi)
-        || visit_privacy_instruction(visitor, isi)
-        || visit_integrated_instruction(visitor, isi)
+    visit_core_setup_instruction(visitor, isi) || visit_core_box_instruction(visitor, isi)
 }
 
 fn visit_core_setup_instruction<V: Visit + ?Sized>(visitor: &mut V, isi: &InstructionBox) -> bool {
@@ -132,420 +117,6 @@ fn visit_core_box_instruction<V: Visit + ?Sized>(visitor: &mut V, isi: &Instruct
         visitor.visit_upgrade(v);
     } else if let Some(v) = isi.as_any().downcast_ref::<CustomInstruction>() {
         visitor.visit_custom_instruction(v);
-    } else {
-        return false;
-    }
-    true
-}
-
-fn visit_privacy_instruction<V: Visit + ?Sized>(visitor: &mut V, isi: &InstructionBox) -> bool {
-    if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::RegisterPrivacyProtocolActivationV1>()
-    {
-        visitor.visit_register_privacy_protocol_activation_v1(v);
-    } else if let Some(v) =
-        isi.as_any()
-            .downcast_ref::<crate::isi::privacy::SchedulePrivacyConsensusPolicyTighteningV1>()
-    {
-        visitor.visit_schedule_privacy_consensus_policy_tightening_v1(v);
-    } else if let Some(v) =
-        isi.as_any()
-            .downcast_ref::<crate::isi::privacy::SchedulePrivacyProtocolLimitsTighteningV1>()
-    {
-        visitor.visit_schedule_privacy_protocol_limits_tightening_v1(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::TransitionPrivacyProtocolLifecycleV1>()
-    {
-        visitor.visit_transition_privacy_protocol_lifecycle_v1(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::PublishPrivacyRootV1>()
-    {
-        visitor.visit_publish_privacy_root_v1(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::BootstrapPrivacyOrchardPoolV1>()
-    {
-        visitor.visit_bootstrap_privacy_orchard_pool_v1(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::BootstrapPrivacyProofManagedPoolV1>()
-    {
-        visitor.visit_bootstrap_privacy_proof_managed_pool_v1(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::BootstrapPrivacyPgcAccountsV1>()
-    {
-        visitor.visit_bootstrap_privacy_pgc_accounts_v1(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::BootstrapPrivacyZkAmsRegistryV1>()
-    {
-        visitor.visit_bootstrap_privacy_zk_ams_registry_v1(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::RegisterPrivacyZkAcePolicyV1>()
-    {
-        visitor.visit_register_privacy_zk_ace_policy_v1(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::RotatePrivacyZkAcePolicyV1>()
-    {
-        visitor.visit_rotate_privacy_zk_ace_policy_v1(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::RevokePrivacyZkAcePolicyV1>()
-    {
-        visitor.visit_revoke_privacy_zk_ace_policy_v1(v);
-    } else if let Some(v) =
-        isi.as_any()
-            .downcast_ref::<crate::isi::privacy::RegisterPrivacyBootleLanternIssuerPolicyV1>()
-    {
-        visitor.visit_register_privacy_bootle_lantern_issuer_policy_v1(v);
-    } else if let Some(v) =
-        isi.as_any()
-            .downcast_ref::<crate::isi::privacy::RotatePrivacyBootleLanternIssuerPolicyV1>()
-    {
-        visitor.visit_rotate_privacy_bootle_lantern_issuer_policy_v1(v);
-    } else if let Some(v) =
-        isi.as_any()
-            .downcast_ref::<crate::isi::privacy::RevokePrivacyBootleLanternIssuerPolicyV1>()
-    {
-        visitor.visit_revoke_privacy_bootle_lantern_issuer_policy_v1(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::RegisterPrivacyVegaIssuerV1>()
-    {
-        visitor.visit_register_privacy_vega_issuer_v1(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::RotatePrivacyVegaIssuerV1>()
-    {
-        visitor.visit_rotate_privacy_vega_issuer_v1(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::RevokePrivacyVegaIssuerV1>()
-    {
-        visitor.visit_revoke_privacy_vega_issuer_v1(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::RegisterPrivacyZkX509TrustAnchorV1>()
-    {
-        visitor.visit_register_privacy_zk_x509_trust_anchor_v1(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::RotatePrivacyZkX509TrustAnchorV1>()
-    {
-        visitor.visit_rotate_privacy_zk_x509_trust_anchor_v1(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::RevokePrivacyZkX509TrustAnchorV1>()
-    {
-        visitor.visit_revoke_privacy_zk_x509_trust_anchor_v1(v);
-    } else if let Some(v) =
-        isi.as_any()
-            .downcast_ref::<crate::isi::privacy::RegisterPrivacyZkX509CertificatePolicyV1>()
-    {
-        visitor.visit_register_privacy_zk_x509_certificate_policy_v1(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::RotatePrivacyZkX509CertificatePolicyV1>()
-    {
-        visitor.visit_rotate_privacy_zk_x509_certificate_policy_v1(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::RevokePrivacyZkX509CertificatePolicyV1>()
-    {
-        visitor.visit_revoke_privacy_zk_x509_certificate_policy_v1(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::RegisterPrivacyZkX509CrlV1>()
-    {
-        visitor.visit_register_privacy_zk_x509_crl_v1(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::RotatePrivacyZkX509CrlV1>()
-    {
-        visitor.visit_rotate_privacy_zk_x509_crl_v1(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::RevokePrivacyZkX509CrlV1>()
-    {
-        visitor.visit_revoke_privacy_zk_x509_crl_v1(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::privacy::SubmitPrivacyProofV1>()
-    {
-        visitor.visit_submit_privacy_proof_v1(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<PublishPedersenParams>() {
-        visitor.visit_publish_pedersen_params(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<SetPedersenParamsLifecycle>() {
-        visitor.visit_set_pedersen_params_lifecycle(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<PublishPoseidonParams>() {
-        visitor.visit_publish_poseidon_params(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<SetPoseidonParamsLifecycle>() {
-        visitor.visit_set_poseidon_params_lifecycle(v);
-    } else {
-        return false;
-    }
-    true
-}
-
-fn visit_integrated_instruction<V: Visit + ?Sized>(visitor: &mut V, isi: &InstructionBox) -> bool {
-    if let Some(v) = isi.as_any().downcast_ref::<ClaimTwitterFollowReward>() {
-        visitor.visit_claim_twitter_follow_reward(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<SendToTwitter>() {
-        visitor.visit_send_to_twitter(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<CancelTwitterEscrow>() {
-        visitor.visit_cancel_twitter_escrow(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::rwa::RwaInstructionBox>()
-    {
-        visitor.visit_rwa_instruction_box(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<crate::isi::defi::DeFiInstructionBox>()
-    {
-        visitor.visit_defi_instruction_box(v);
-    } else {
-        return false;
-    }
-    true
-}
-
-fn visit_staking_and_identifier_instruction<V: Visit + ?Sized>(
-    visitor: &mut V,
-    isi: &InstructionBox,
-) -> bool {
-    if let Some(v) = isi.as_any().downcast_ref::<RegisterPublicLaneValidator>() {
-        visitor.visit_register_public_lane_validator(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<RebindPublicLaneValidatorPeer>() {
-        visitor.visit_rebind_public_lane_validator_peer(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<ActivatePublicLaneValidator>() {
-        visitor.visit_activate_public_lane_validator(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<ExitPublicLaneValidator>() {
-        visitor.visit_exit_public_lane_validator(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<SetLaneRelayEmergencyValidators>()
-    {
-        visitor.visit_set_lane_relay_emergency_validators(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<RegisterVerifiedLaneRelay>() {
-        visitor.visit_register_verified_lane_relay(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<RegisterVerifiedFeeSponsorVaultAllocation>()
-    {
-        visitor.visit_register_verified_fee_sponsor_vault_allocation(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<CreateFeeSponsorProgram>() {
-        visitor.visit_create_fee_sponsor_program(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<StageFeeSponsorProgramRevision>()
-    {
-        visitor.visit_stage_fee_sponsor_program_revision(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<ActivateFeeSponsorProgramRevision>()
-    {
-        visitor.visit_activate_fee_sponsor_program_revision(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<PauseFeeSponsorProgram>() {
-        visitor.visit_pause_fee_sponsor_program(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<BeginCloseFeeSponsorProgram>() {
-        visitor.visit_begin_close_fee_sponsor_program(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<CloseFeeSponsorProgram>() {
-        visitor.visit_close_fee_sponsor_program(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<EnrollFeeSponsorBeneficiary>() {
-        visitor.visit_enroll_fee_sponsor_beneficiary(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<UnenrollFeeSponsorBeneficiary>() {
-        visitor.visit_unenroll_fee_sponsor_beneficiary(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<FundFeeSponsorProgram>() {
-        visitor.visit_fund_fee_sponsor_program(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<WithdrawFeeSponsorProgram>() {
-        visitor.visit_withdraw_fee_sponsor_program(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<RegisterIdentifierPolicy>() {
-        visitor.visit_register_identifier_policy(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<ActivateIdentifierPolicy>() {
-        visitor.visit_activate_identifier_policy(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<ClaimIdentifier>() {
-        visitor.visit_claim_identifier(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<RevokeIdentifier>() {
-        visitor.visit_revoke_identifier(v);
-    } else {
-        return false;
-    }
-    true
-}
-
-fn visit_soracloud_service_instruction<V: Visit + ?Sized>(
-    visitor: &mut V,
-    isi: &InstructionBox,
-) -> bool {
-    if let Some(v) = isi.as_any().downcast_ref::<DeploySoracloudService>() {
-        visitor.visit_deploy_soracloud_service(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<UpgradeSoracloudService>() {
-        visitor.visit_upgrade_soracloud_service(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<RollbackSoracloudService>() {
-        visitor.visit_rollback_soracloud_service(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<SetSoracloudServiceConfig>() {
-        visitor.visit_set_soracloud_service_config(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<DeleteSoracloudServiceConfig>() {
-        visitor.visit_delete_soracloud_service_config(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<SetSoracloudServiceSecret>() {
-        visitor.visit_set_soracloud_service_secret(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<DeleteSoracloudServiceSecret>() {
-        visitor.visit_delete_soracloud_service_secret(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<MutateSoracloudState>() {
-        visitor.visit_mutate_soracloud_state(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<RunSoracloudFheJob>() {
-        visitor.visit_run_soracloud_fhe_job(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<RecordSoracloudDecryptionRequest>()
-    {
-        visitor.visit_record_soracloud_decryption_request(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<JoinSoracloudHfSharedLease>() {
-        visitor.visit_join_soracloud_hf_shared_lease(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<LeaveSoracloudHfSharedLease>() {
-        visitor.visit_leave_soracloud_hf_shared_lease(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<RenewSoracloudHfSharedLease>() {
-        visitor.visit_renew_soracloud_hf_shared_lease(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<AdvertiseSoracloudModelHost>() {
-        visitor.visit_advertise_soracloud_model_host(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<HeartbeatSoracloudModelHost>() {
-        visitor.visit_heartbeat_soracloud_model_host(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<WithdrawSoracloudModelHost>() {
-        visitor.visit_withdraw_soracloud_model_host(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<AdvertiseSoracloudInrouHost>() {
-        visitor.visit_advertise_soracloud_inrou_host(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<WithdrawSoracloudInrouHost>() {
-        visitor.visit_withdraw_soracloud_inrou_host(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<ReconcileSoracloudInrouPlacements>()
-    {
-        visitor.visit_reconcile_soracloud_inrou_placements(v);
-    } else {
-        return false;
-    }
-    true
-}
-
-fn visit_soracloud_agent_instruction<V: Visit + ?Sized>(
-    visitor: &mut V,
-    isi: &InstructionBox,
-) -> bool {
-    if let Some(v) = isi.as_any().downcast_ref::<DeploySoracloudAgentApartment>() {
-        visitor.visit_deploy_soracloud_agent_apartment(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<RenewSoracloudAgentLease>() {
-        visitor.visit_renew_soracloud_agent_lease(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<RestartSoracloudAgentApartment>()
-    {
-        visitor.visit_restart_soracloud_agent_apartment(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<RevokeSoracloudAgentPolicy>() {
-        visitor.visit_revoke_soracloud_agent_policy(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<RequestSoracloudAgentWalletSpend>()
-    {
-        visitor.visit_request_soracloud_agent_wallet_spend(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<ApproveSoracloudAgentWalletSpend>()
-    {
-        visitor.visit_approve_soracloud_agent_wallet_spend(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<EnqueueSoracloudAgentMessage>() {
-        visitor.visit_enqueue_soracloud_agent_message(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<AcknowledgeSoracloudAgentMessage>()
-    {
-        visitor.visit_acknowledge_soracloud_agent_message(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<AllowSoracloudAgentAutonomyArtifact>()
-    {
-        visitor.visit_allow_soracloud_agent_autonomy_artifact(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<RunSoracloudAgentAutonomy>() {
-        visitor.visit_run_soracloud_agent_autonomy(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<RecordSoracloudAgentAutonomyExecution>()
-    {
-        visitor.visit_record_soracloud_agent_autonomy_execution(v);
-    } else {
-        return false;
-    }
-    true
-}
-
-fn visit_soracloud_training_instruction<V: Visit + ?Sized>(
-    visitor: &mut V,
-    isi: &InstructionBox,
-) -> bool {
-    if let Some(v) = isi.as_any().downcast_ref::<StartSoracloudTrainingJob>() {
-        visitor.visit_start_soracloud_training_job(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<CheckpointSoracloudTrainingJob>()
-    {
-        visitor.visit_checkpoint_soracloud_training_job(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<RetrySoracloudTrainingJob>() {
-        visitor.visit_retry_soracloud_training_job(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<RegisterSoracloudModelArtifact>()
-    {
-        visitor.visit_register_soracloud_model_artifact(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<RegisterSoracloudModelWeight>() {
-        visitor.visit_register_soracloud_model_weight(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<PromoteSoracloudModelWeight>() {
-        visitor.visit_promote_soracloud_model_weight(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<RollbackSoracloudModelWeight>() {
-        visitor.visit_rollback_soracloud_model_weight(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<RegisterSoracloudUploadedModelBundle>()
-    {
-        visitor.visit_register_soracloud_uploaded_model_bundle(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<FinalizeSoracloudUploadedModelBundle>()
-    {
-        visitor.visit_finalize_soracloud_uploaded_model_bundle(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<AdvanceSoracloudRollout>() {
-        visitor.visit_advance_soracloud_rollout(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<SetSoracloudRuntimeState>() {
-        visitor.visit_set_soracloud_runtime_state(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<SetSoracloudInrouReplicaRuntimeState>()
-    {
-        visitor.visit_set_soracloud_inrou_replica_runtime_state(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<ClearSoracloudInrouReplicaRuntimeState>()
-    {
-        visitor.visit_clear_soracloud_inrou_replica_runtime_state(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<ReportSoracloudServiceLeaseUsage>()
-    {
-        visitor.visit_report_soracloud_service_lease_usage(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<RecordSoracloudMailboxMessage>() {
-        visitor.visit_record_soracloud_mailbox_message(v);
-    } else if let Some(v) = isi.as_any().downcast_ref::<RecordSoracloudRuntimeReceipt>() {
-        visitor.visit_record_soracloud_runtime_receipt(v);
-    } else if let Some(v) = isi
-        .as_any()
-        .downcast_ref::<RecordSoracloudPrivateUploadedModelExecutionReceipt>()
-    {
-        visitor.visit_record_soracloud_private_uploaded_model_execution_receipt(v);
     } else {
         return false;
     }
@@ -877,10 +448,93 @@ macro_rules! instruction_visitors {
 }
 
 macro_rules! define_instruction_visitors {
-    ( $( $visitor:ident($operation:ty) ),+ $(,)? ) => { $(
-        #[doc = concat!("Visit ", stringify!($operation), ".")]
-        pub fn $visitor<V: Visit + ?Sized>(_visitor: &mut V, _operation: $operation) {}
-    )+ };
+    ( $( $visitor:ident($($operation:tt)*) ),+ $(,)? ) => {
+        $(
+            #[doc = concat!("Visit ", stringify!($($operation)*), ".")]
+            pub fn $visitor<V: Visit + ?Sized>(_visitor: &mut V, _operation: $($operation)*) {}
+        )+
+
+        fn visit_instruction_suffix<V: Visit + ?Sized>(
+            visitor: &mut V,
+            isi: &InstructionBox,
+        ) -> bool {
+            define_instruction_visitors!(@skip visitor, isi; $( $visitor($($operation)*), )+)
+        }
+    };
+    (
+        @skip $visitor:ident, $isi:ident;
+        visit_register_privacy_protocol_activation_v1(&$($operation:tt)*),
+        $($rest:tt)*
+    ) => {
+        define_instruction_visitors!(
+            @dispatch $visitor, $isi;
+            visit_register_privacy_protocol_activation_v1(&$($operation)*),
+            $($rest)*
+        )
+    };
+    (
+        @skip $visitor:ident, $isi:ident;
+        $first_visitor:ident($($first_operation:tt)*),
+        $second_visitor:ident($($second_operation:tt)*),
+        $($rest:tt)*
+    ) => {
+        define_instruction_visitors!(@skip $visitor, $isi; $($rest)*)
+    };
+    (
+        @dispatch $visitor:ident, $isi:ident;
+        visit_cancel_twitter_escrow(&$cancel_operation:ty),
+        visit_register_public_lane_validator(&$staking_operation:ty),
+        $($rest:tt)*
+    ) => {
+        if let Some(operation) = $isi.as_any().downcast_ref::<$cancel_operation>() {
+            $visitor.visit_cancel_twitter_escrow(operation);
+            true
+        } else if let Some(operation) = $isi
+            .as_any()
+            .downcast_ref::<crate::isi::rwa::RwaInstructionBox>()
+        {
+            $visitor.visit_rwa_instruction_box(operation);
+            true
+        } else if let Some(operation) = $isi
+            .as_any()
+            .downcast_ref::<crate::isi::defi::DeFiInstructionBox>()
+        {
+            $visitor.visit_defi_instruction_box(operation);
+            true
+        } else if let Some(operation) = $isi.as_any().downcast_ref::<$staking_operation>() {
+            $visitor.visit_register_public_lane_validator(operation);
+            true
+        } else {
+            define_instruction_visitors!(@dispatch $visitor, $isi; $($rest)*)
+        }
+    };
+    (
+        @dispatch $visitor:ident, $isi:ident;
+        $first_visitor:ident(&$first_operation:ty),
+        $second_visitor:ident(&$second_operation:ty),
+        $($rest:tt)*
+    ) => {
+        if let Some(operation) = $isi.as_any().downcast_ref::<$first_operation>() {
+            $visitor.$first_visitor(operation);
+            true
+        } else if let Some(operation) = $isi.as_any().downcast_ref::<$second_operation>() {
+            $visitor.$second_visitor(operation);
+            true
+        } else {
+            define_instruction_visitors!(@dispatch $visitor, $isi; $($rest)*)
+        }
+    };
+    (
+        @dispatch $visitor:ident, $isi:ident;
+        $last_visitor:ident(&$last_operation:ty),
+    ) => {
+        if let Some(operation) = $isi.as_any().downcast_ref::<$last_operation>() {
+            $visitor.$last_visitor(operation);
+            true
+        } else {
+            false
+        }
+    };
 }
 
 instruction_visitors!(define_instruction_visitors);

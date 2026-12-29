@@ -1662,6 +1662,50 @@ mod tests {
         AccountAddress::from_account_id(&account).expect("account id encodes into an address")
     }
 
+    fn ed25519_address() -> AccountAddress {
+        AccountAddress::from_account_id(&AccountId::new(ed25519_pk())).expect("encode")
+    }
+
+    fn assert_same_canonical(actual: &AccountAddress, expected: &AccountAddress) {
+        assert_eq!(
+            actual.canonical_bytes().unwrap(),
+            expected.canonical_bytes().unwrap()
+        );
+    }
+
+    fn assert_legacy_canonical_rejected(canonical: &[u8]) {
+        let err =
+            AccountAddress::from_canonical_bytes(canonical).expect_err("legacy payload rejected");
+        let literal = format!("0x{}", hex::encode(canonical));
+        let parse_err = AccountId::parse_encoded(&literal).expect_err("account parsing fails");
+        assert_eq!(
+            parse_err.reason(),
+            "AccountId must use a canonical I105 literal"
+        );
+        assert_eq!(
+            err.code_str(),
+            AccountAddressErrorCode::UnknownCurve.as_str()
+        );
+    }
+
+    fn assert_single_key_rejected(public_key: &[u8; 32]) {
+        let _guard = guard_default_label();
+        let mut canonical = ed25519_address().canonical_bytes().expect("bytes");
+        let offset = canonical.len() - public_key.len();
+        canonical[offset..].copy_from_slice(public_key);
+
+        let err = AccountAddress::from_canonical_bytes(&canonical).unwrap_err();
+        assert!(matches!(err, AccountAddressError::InvalidPublicKey));
+    }
+
+    fn multisig_policy_fixture() -> MultisigPolicy {
+        let members = Vec::from([
+            MultisigMember::new(ed25519_pk_with(1), 1).expect("member"),
+            MultisigMember::new(ed25519_pk_with(2), 2).expect("member"),
+        ]);
+        MultisigPolicy::new(2, members).expect("policy")
+    }
+
     const LEGACY_IROHA_POEM_KANA_FULLWIDTH: [&str; 47] = [
         "イ", "ロ", "ハ", "ニ", "ホ", "ヘ", "ト", "チ", "リ", "ヌ", "ル", "ヲ", "ワ", "カ", "ヨ",
         "タ", "レ", "ソ", "ツ", "ネ", "ナ", "ラ", "ム", "ウ", "ヰ", "ノ", "オ", "ク", "ヤ", "マ",
@@ -1751,8 +1795,7 @@ mod tests {
         );
         assert_eq!(i105_sentinel_for_discriminant(42), "n42");
 
-        let address = AccountAddress::from_account_id(&AccountId::new(ed25519_pk()))
-            .expect("address encoding");
+        let address = ed25519_address();
         for discriminant in [
             CHAIN_DISCRIMINANT_SORA,
             CHAIN_DISCRIMINANT_TEST,
@@ -1846,19 +1889,7 @@ mod tests {
                 .expect("legacy local-12 fixture");
         let digest_start = 2; // header (0) + tag (1) + digest payload
         canonical.drain(digest_start + 8..digest_start + 12);
-
-        let err =
-            AccountAddress::from_canonical_bytes(&canonical).expect_err("legacy payload rejected");
-        let literal = format!("0x{}", hex::encode(&canonical));
-        let parse_err = AccountId::parse_encoded(&literal).expect_err("account parsing fails");
-        assert_eq!(
-            parse_err.reason(),
-            "AccountId must use a canonical I105 literal"
-        );
-        assert_eq!(
-            err.code_str(),
-            AccountAddressErrorCode::UnknownCurve.as_str()
-        );
+        assert_legacy_canonical_rejected(&canonical);
     }
 
     #[test]
@@ -1867,19 +1898,7 @@ mod tests {
             hex::decode("0201b18fe9c1abbac45b3e38fc5d0001208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c")
                 .expect("legacy local-12 fixture");
         canonical.drain(10..15);
-
-        let err =
-            AccountAddress::from_canonical_bytes(&canonical).expect_err("legacy payload rejected");
-        let literal = format!("0x{}", hex::encode(&canonical));
-        let parse_err = AccountId::parse_encoded(&literal).expect_err("account parsing fails");
-        assert_eq!(
-            parse_err.reason(),
-            "AccountId must use a canonical I105 literal"
-        );
-        assert_eq!(
-            err.code_str(),
-            AccountAddressErrorCode::UnknownCurve.as_str()
-        );
+        assert_legacy_canonical_rejected(&canonical);
     }
 
     #[test]
@@ -1980,8 +1999,7 @@ mod tests {
     #[test]
     fn canonical_payload_omits_domain_selector_bytes() {
         let _guard = guard_default_label();
-        let account = AccountId::new(ed25519_pk());
-        let address = AccountAddress::from_account_id(&account).expect("encode");
+        let address = ed25519_address();
         let canonical = address.canonical_bytes().expect("bytes");
         assert_eq!(canonical[0] >> 5, HEADER_VERSION_V1);
         assert_eq!(canonical[1], CONTROLLER_SINGLE_KEY_TAG);
@@ -2080,8 +2098,7 @@ mod tests {
         let original = default_domain_name();
         let _reset = Reset(original.clone());
         let _canonical = set_default_domain_name("ledger").expect("set default label");
-        let account = AccountId::new(ed25519_pk());
-        let address = AccountAddress::from_account_id(&account).expect("encode");
+        let address = ed25519_address();
         let canonical_bytes = address.canonical_bytes().expect("bytes");
         assert_eq!(canonical_bytes[1], CONTROLLER_SINGLE_KEY_TAG);
     }
@@ -2101,8 +2118,7 @@ mod tests {
     fn i105_encoding_respects_chain_discriminant() {
         let _guard = guard_default_label();
         let _chain = ChainDiscriminantGuard::enter(42);
-        let account = AccountId::new(ed25519_pk());
-        let address = AccountAddress::from_account_id(&account).expect("encode");
+        let address = ed25519_address();
         let encoded = address.to_i105().expect("i105");
         assert_eq!(
             encoded,
@@ -2122,8 +2138,7 @@ mod tests {
     #[test]
     fn i105_known_discriminants_roundtrip() {
         let _guard = guard_default_label();
-        let account = AccountId::new(ed25519_pk());
-        let address = AccountAddress::from_account_id(&account).expect("encode");
+        let address = ed25519_address();
 
         let sora = address
             .to_i105_for_discriminant(CHAIN_DISCRIMINANT_SORA)
@@ -2149,28 +2164,21 @@ mod tests {
         ] {
             let decoded = AccountAddress::from_i105_for_discriminant(&literal, Some(discriminant))
                 .expect("decode succeeds with discriminant");
-            assert_eq!(
-                decoded.canonical_bytes().unwrap(),
-                address.canonical_bytes().unwrap()
-            );
+            assert_same_canonical(&decoded, &address);
         }
     }
 
     #[test]
     fn parse_encoded_without_expected_discriminant_accepts_literal_prefix() {
         let _guard = guard_default_label();
-        let account = AccountId::new(ed25519_pk());
-        let address = AccountAddress::from_account_id(&account).expect("encode");
+        let address = ed25519_address();
         let testnet = address
             .to_i105_for_discriminant(CHAIN_DISCRIMINANT_TEST)
             .expect("testnet i105");
 
         let parsed = AccountAddress::parse_encoded(&testnet, None)
             .expect("omitted expected prefix accepts literal sentinel");
-        assert_eq!(
-            parsed.canonical_bytes().unwrap(),
-            address.canonical_bytes().unwrap()
-        );
+        assert_same_canonical(&parsed, &address);
 
         let err = AccountAddress::parse_encoded(&testnet, Some(CHAIN_DISCRIMINANT_SORA))
             .expect_err("explicit mainnet prefix still rejects testnet literal");
@@ -2185,9 +2193,7 @@ mod tests {
 
     #[test]
     fn parse_encoded_rejects_fullwidth_sentinel_literals() {
-        let account = AccountId::new(ed25519_pk());
-        let canonical = AccountAddress::from_account_id(&account)
-            .expect("encode")
+        let canonical = ed25519_address()
             .to_i105_for_discriminant(CHAIN_DISCRIMINANT_SORA)
             .expect("canonical I105");
         let noncanonical = fullwidth_sentinel_literal(&canonical);
@@ -2202,9 +2208,7 @@ mod tests {
 
     #[test]
     fn i105_canonical_payload_uses_base58_and_iroha_kana() {
-        let account = AccountId::new(ed25519_pk());
-        let literal = AccountAddress::from_account_id(&account)
-            .expect("encode")
+        let literal = ed25519_address()
             .to_i105_for_discriminant(CHAIN_DISCRIMINANT_SORA)
             .expect("i105");
         let payload = literal
@@ -2274,9 +2278,7 @@ mod tests {
 
     #[test]
     fn account_address_rejects_extended_encoding_for_short_single_key() {
-        let account = AccountId::new(ed25519_pk());
-        let canonical = AccountAddress::from_account_id(&account)
-            .expect("encode")
+        let canonical = ed25519_address()
             .canonical_bytes()
             .expect("canonical bytes");
         let key_len = canonical[3];
@@ -2304,22 +2306,17 @@ mod tests {
     #[test]
     fn i105_round_trip_recovers_canonical_payload() {
         let _guard = guard_default_label();
-        let account = AccountId::new(ed25519_pk());
-        let original = AccountAddress::from_account_id(&account).expect("encode");
+        let original = ed25519_address();
         let encoded = original.to_i105_for_discriminant(73).expect("i105");
         let decoded = AccountAddress::from_i105_for_discriminant(&encoded, Some(73))
             .expect("decode succeeds with discriminant");
-        assert_eq!(
-            decoded.canonical_bytes().unwrap(),
-            original.canonical_bytes().unwrap()
-        );
+        assert_same_canonical(&decoded, &original);
     }
 
     #[test]
     fn i105_discriminant_mismatch_fails() {
         let _guard = guard_default_label();
-        let account = AccountId::new(ed25519_pk());
-        let address = AccountAddress::from_account_id(&account).expect("encode");
+        let address = ed25519_address();
         let encoded = address.to_i105_for_discriminant(10).expect("i105");
         let err = AccountAddress::from_i105_for_discriminant(&encoded, Some(11))
             .expect_err("discriminant mismatch");
@@ -2336,8 +2333,7 @@ mod tests {
     fn from_i105_validates_scoped_chain_discriminant() {
         let _guard = guard_default_label();
         let _chain = ChainDiscriminantGuard::enter(73);
-        let account = AccountId::new(ed25519_pk());
-        let address = AccountAddress::from_account_id(&account).expect("encode");
+        let address = ed25519_address();
         let encoded = address.to_i105_for_discriminant(42).expect("i105");
         let err = AccountAddress::from_i105(&encoded).expect_err("foreign discriminant rejected");
         assert!(matches!(
@@ -2352,40 +2348,31 @@ mod tests {
     #[test]
     fn from_i105_without_expected_discriminant_accepts_literal_prefix() {
         let _guard = guard_default_label();
-        let account = AccountId::new(ed25519_pk());
-        let original = AccountAddress::from_account_id(&account).expect("encode");
+        let original = ed25519_address();
         let literal = original.to_i105_for_discriminant(42).expect("i105");
 
         let decoded = AccountAddress::from_i105_for_discriminant(&literal, None)
             .expect("omitted expected discriminant should use literal prefix");
-        assert_eq!(
-            decoded.canonical_bytes().unwrap(),
-            original.canonical_bytes().unwrap()
-        );
+        assert_same_canonical(&decoded, &original);
     }
 
     #[test]
     fn i105_round_trip() {
         let _guard = guard_default_label();
         let _chain = ChainDiscriminantGuard::enter(42);
-        let account = AccountId::new(ed25519_pk());
-        let original = AccountAddress::from_account_id(&account).expect("encode");
+        let original = ed25519_address();
         let literal = original.to_i105().expect("i105 encode");
         assert!(
             literal.starts_with("n42"),
             "scoped discriminant must drive canonical i105 encoding"
         );
         let decoded = AccountAddress::from_i105(&literal).expect("i105 decode");
-        assert_eq!(
-            decoded.canonical_bytes().unwrap(),
-            original.canonical_bytes().unwrap()
-        );
+        assert_same_canonical(&decoded, &original);
     }
 
     #[test]
     fn i105_rejects_legacy_fullwidth_iroha_kana_inputs() {
-        let account = AccountId::new(ed25519_pk());
-        let original = AccountAddress::from_account_id(&account).expect("encode");
+        let original = ed25519_address();
         let canonical = original
             .to_i105_for_discriminant(CHAIN_DISCRIMINANT_SORA)
             .expect("i105 encode");
@@ -2404,9 +2391,7 @@ mod tests {
 
     #[test]
     fn i105_invalid_char_rejected() {
-        let account = AccountId::new(ed25519_pk());
-        let mut chars = AccountAddress::from_account_id(&account)
-            .expect("encode")
+        let mut chars = ed25519_address()
             .to_i105_for_discriminant(CHAIN_DISCRIMINANT_SORA)
             .expect("i105 encode")
             .chars()
@@ -2422,8 +2407,7 @@ mod tests {
 
     #[test]
     fn i105_checksum_mismatch_detected() {
-        let account = AccountId::new(ed25519_pk());
-        let address = AccountAddress::from_account_id(&account).expect("encode");
+        let address = ed25519_address();
         let mut tampered = address
             .to_i105_for_discriminant(CHAIN_DISCRIMINANT_SORA)
             .expect("i105 encode")
@@ -2474,47 +2458,17 @@ mod tests {
 
     #[test]
     fn canonical_decode_rejects_small_order_public_key() {
-        let _guard = guard_default_label();
-        let account = AccountId::new(ed25519_pk());
-        let mut canonical = AccountAddress::from_account_id(&account)
-            .expect("encode")
-            .canonical_bytes()
-            .expect("bytes");
-        let offset = canonical.len() - ED25519_SMALL_ORDER_POINT.len();
-        canonical[offset..].copy_from_slice(&ED25519_SMALL_ORDER_POINT);
-
-        let err = AccountAddress::from_canonical_bytes(&canonical).unwrap_err();
-        assert!(matches!(err, AccountAddressError::InvalidPublicKey));
+        assert_single_key_rejected(&ED25519_SMALL_ORDER_POINT);
     }
 
     #[test]
     fn canonical_decode_rejects_all_zero_public_key() {
-        let _guard = guard_default_label();
-        let account = AccountId::new(ed25519_pk());
-        let mut canonical = AccountAddress::from_account_id(&account)
-            .expect("encode")
-            .canonical_bytes()
-            .expect("bytes");
-        let offset = canonical.len() - ED25519_ALL_ZERO_PUBLIC_KEY.len();
-        canonical[offset..].copy_from_slice(&ED25519_ALL_ZERO_PUBLIC_KEY);
-
-        let err = AccountAddress::from_canonical_bytes(&canonical).unwrap_err();
-        assert!(matches!(err, AccountAddressError::InvalidPublicKey));
+        assert_single_key_rejected(&ED25519_ALL_ZERO_PUBLIC_KEY);
     }
 
     #[test]
     fn canonical_decode_rejects_non_canonical_public_key() {
-        let _guard = guard_default_label();
-        let account = AccountId::new(ed25519_pk());
-        let mut canonical = AccountAddress::from_account_id(&account)
-            .expect("encode")
-            .canonical_bytes()
-            .expect("bytes");
-        let offset = canonical.len() - ED25519_NON_CANONICAL_IDENTITY.len();
-        canonical[offset..].copy_from_slice(&ED25519_NON_CANONICAL_IDENTITY);
-
-        let err = AccountAddress::from_canonical_bytes(&canonical).unwrap_err();
-        assert!(matches!(err, AccountAddressError::InvalidPublicKey));
+        assert_single_key_rejected(&ED25519_NON_CANONICAL_IDENTITY);
     }
 
     #[test]
@@ -2523,23 +2477,18 @@ mod tests {
         let original = default_domain_name();
         let _reset = Reset(original.clone());
         set_default_domain_name(DEFAULT_DOMAIN_NAME).expect("reset default domain label");
-        let account = AccountId::new(ed25519_pk());
-        let address = AccountAddress::from_account_id(&account).expect("encode");
+        let address = ed25519_address();
         let literal = address
             .to_i105_for_discriminant(42)
             .expect("i105 with explicit discriminant");
         let decoded = AccountAddress::parse_encoded(&literal, Some(42)).expect("parse i105");
-        assert_eq!(
-            decoded.canonical_bytes().unwrap(),
-            address.canonical_bytes().unwrap()
-        );
+        assert_same_canonical(&decoded, &address);
     }
 
     #[test]
     fn parse_encoded_accepts_numeric_i105_without_global_discriminant() {
         let _guard = guard_default_label();
-        let account = AccountId::new(ed25519_pk());
-        let address = AccountAddress::from_account_id(&account).expect("encode");
+        let address = ed25519_address();
         let literal = address.to_i105_for_discriminant(42).expect("i105");
 
         assert_eq!(
@@ -2551,29 +2500,19 @@ mod tests {
         let explicit = AccountAddress::parse_encoded(&literal, Some(42))
             .expect("explicit discriminant should parse");
 
-        assert_eq!(
-            inferred.canonical_bytes().unwrap(),
-            address.canonical_bytes().unwrap()
-        );
-        assert_eq!(
-            explicit.canonical_bytes().unwrap(),
-            address.canonical_bytes().unwrap()
-        );
+        assert_same_canonical(&inferred, &address);
+        assert_same_canonical(&explicit, &address);
     }
 
     #[test]
     fn parse_encoded_trims_i105_literal() {
         let _guard = guard_default_label();
-        let account = AccountId::new(ed25519_pk());
-        let address = AccountAddress::from_account_id(&account).expect("encode");
+        let address = ed25519_address();
         let literal = address.to_i105_for_discriminant(42).expect("i105");
         let padded = format!(" \n{literal}\t ");
 
         let decoded = AccountAddress::parse_encoded(&padded, Some(42)).expect("parse padded i105");
-        assert_eq!(
-            decoded.canonical_bytes().unwrap(),
-            address.canonical_bytes().unwrap()
-        );
+        assert_same_canonical(&decoded, &address);
     }
 
     #[test]
@@ -2586,8 +2525,7 @@ mod tests {
     #[test]
     fn parse_encoded_rejects_noncanonical_numeric_sentinel() {
         let _guard = guard_default_label();
-        let account = AccountId::new(ed25519_pk());
-        let address = AccountAddress::from_account_id(&account).expect("encode");
+        let address = ed25519_address();
         let canonical = address.to_i105_for_discriminant(42).expect("i105");
         let noncanonical = canonical.replacen("n42", "n00042", 1);
 
@@ -2599,17 +2537,13 @@ mod tests {
     #[test]
     fn parse_encoded_rejects_wrong_expected_numeric_discriminant() {
         let _guard = guard_default_label();
-        let account = AccountId::new(ed25519_pk());
-        let address = AccountAddress::from_account_id(&account).expect("encode");
+        let address = ed25519_address();
         let literal = address.to_i105_for_discriminant(42).expect("i105");
         let foreign = literal.replacen("n42", "n43", 1);
 
         let inferred = AccountAddress::parse_encoded(&foreign, None)
             .expect("foreign embedded discriminant is valid when no prefix is expected");
-        assert_eq!(
-            inferred.canonical_bytes().unwrap(),
-            address.canonical_bytes().unwrap()
-        );
+        assert_same_canonical(&inferred, &address);
 
         let err = AccountAddress::parse_encoded(&foreign, Some(42))
             .expect_err("explicit expected discriminant must reject foreign prefix");
@@ -2625,8 +2559,7 @@ mod tests {
     #[test]
     fn parse_encoded_rejects_foreign_numeric_discriminant_that_extends_expected_prefix() {
         let _guard = guard_default_label();
-        let account = AccountId::new(ed25519_pk());
-        let address = AccountAddress::from_account_id(&account).expect("encode");
+        let address = ed25519_address();
         let foreign = address
             .to_i105_for_discriminant(421)
             .expect("foreign i105 with longer numeric sentinel");
@@ -2637,10 +2570,7 @@ mod tests {
 
         let inferred = AccountAddress::parse_encoded(&foreign, None)
             .expect("foreign embedded discriminant is valid when no prefix is expected");
-        assert_eq!(
-            inferred.canonical_bytes().unwrap(),
-            address.canonical_bytes().unwrap()
-        );
+        assert_same_canonical(&inferred, &address);
 
         let err = AccountAddress::parse_encoded(&foreign, Some(42))
             .expect_err("expected n42 must reject foreign n421 prefix");
@@ -2656,8 +2586,7 @@ mod tests {
     #[test]
     fn parse_encoded_rejects_numeric_i105_payload_tampering() {
         let _guard = guard_default_label();
-        let account = AccountId::new(ed25519_pk());
-        let address = AccountAddress::from_account_id(&account).expect("encode");
+        let address = ed25519_address();
         let literal = address.to_i105_for_discriminant(42).expect("i105");
         let mut chars = literal.chars().collect::<Vec<_>>();
         let last = chars.len().saturating_sub(1);
@@ -2689,8 +2618,7 @@ mod tests {
     #[test]
     fn parse_encoded_preserves_malformed_i105_errors() {
         let _guard = guard_default_label();
-        let account = AccountId::new(ed25519_pk());
-        let address = AccountAddress::from_account_id(&account).expect("encode");
+        let address = ed25519_address();
         let mut chars = address
             .to_i105_for_discriminant(CHAIN_DISCRIMINANT_SORA)
             .expect("i105")
@@ -2713,8 +2641,7 @@ mod tests {
     #[test]
     fn parse_encoded_accepts_only_i105() {
         let _guard = guard_default_label();
-        let account = AccountId::new(ed25519_pk());
-        let address = AccountAddress::from_account_id(&account).expect("encode");
+        let address = ed25519_address();
         let i105 = address.to_i105_for_discriminant(42).expect("i105");
         let canonical = address.canonical_hex().expect("canonical");
 
@@ -2728,11 +2655,7 @@ mod tests {
     #[test]
     fn multisig_address_round_trip_preserves_policy() {
         let domain = domain("wonderland");
-        let members = vec![
-            MultisigMember::new(ed25519_pk_with(1), 1).expect("member"),
-            MultisigMember::new(ed25519_pk_with(2), 2).expect("member"),
-        ];
-        let policy = MultisigPolicy::new(2, members).expect("policy");
+        let policy = multisig_policy_fixture();
         let account = AccountId::new_multisig(policy.clone());
         let address = AccountAddress::from_account_id(&account).expect("encode");
 
@@ -2754,12 +2677,7 @@ mod tests {
     #[test]
     fn multisig_address_rejects_inert_member_public_key() {
         let _guard = guard_default_label();
-        let members = vec![
-            MultisigMember::new(ed25519_pk_with(1), 1).expect("member"),
-            MultisigMember::new(ed25519_pk_with(2), 2).expect("member"),
-        ];
-        let policy = MultisigPolicy::new(2, members).expect("policy");
-        let account = AccountId::new_multisig(policy);
+        let account = AccountId::new_multisig(multisig_policy_fixture());
 
         for (label, public_key) in [
             ("all-zero", ED25519_ALL_ZERO_PUBLIC_KEY),
@@ -2784,136 +2702,71 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn account_address_error_codes_are_stable() {
-        macro_rules! assert_code {
-            ($error:expr, $code_variant:ident, $code_str:literal) => {{
-                let err: AccountAddressError = $error;
-                assert_eq!(err.code(), AccountAddressErrorCode::$code_variant);
-                assert_eq!(err.code_str(), $code_str);
-            }};
-        }
+        use AccountAddressError as E;
+        use AccountAddressErrorCode as C;
 
-        assert_code!(
-            AccountAddressError::UnsupportedAlgorithm(Algorithm::Secp256k1),
-            UnsupportedAlgorithm,
-            "ERR_UNSUPPORTED_ALGORITHM"
-        );
-        assert_code!(
-            AccountAddressError::KeyPayloadTooLong(1024),
-            KeyPayloadTooLong,
-            "ERR_KEY_PAYLOAD_TOO_LONG"
-        );
-        assert_code!(
-            AccountAddressError::InvalidHeaderVersion(5),
-            InvalidHeaderVersion,
-            "ERR_INVALID_HEADER_VERSION"
-        );
-        assert_code!(
-            AccountAddressError::InvalidNormVersion(3),
-            InvalidNormVersion,
-            "ERR_INVALID_NORM_VERSION"
-        );
-        assert_code!(
-            AccountAddressError::InvalidLength,
-            InvalidLength,
-            "ERR_INVALID_LENGTH"
-        );
-        assert_code!(
-            AccountAddressError::ChecksumMismatch,
-            ChecksumMismatch,
-            "ERR_CHECKSUM_MISMATCH"
-        );
-        assert_code!(
-            AccountAddressError::InvalidHexAddress,
-            InvalidHexAddress,
-            "ERR_INVALID_HEX_ADDRESS"
-        );
-        assert_code!(
-            AccountAddressError::DomainMismatch,
-            DomainMismatch,
-            "ERR_DOMAIN_MISMATCH"
-        );
-        assert_code!(
-            AccountAddressError::InvalidDomainLabel("bad"),
-            InvalidDomainLabel,
-            "ERR_INVALID_DOMAIN_LABEL"
-        );
-        assert_code!(
-            AccountAddressError::UnexpectedNetworkPrefix {
+        let errors: [E; 24] = [
+            E::UnsupportedAlgorithm(Algorithm::Secp256k1),
+            E::KeyPayloadTooLong(1024),
+            E::InvalidHeaderVersion(5),
+            E::InvalidNormVersion(3),
+            E::InvalidLength,
+            E::ChecksumMismatch,
+            E::InvalidHexAddress,
+            E::DomainMismatch,
+            E::InvalidDomainLabel("bad"),
+            E::UnexpectedNetworkPrefix {
                 expected: 0x1200,
-                found: 0x3400
+                found: 0x3400,
             },
-            UnexpectedNetworkPrefix,
-            "ERR_UNEXPECTED_NETWORK_PREFIX"
-        );
-        assert_code!(
-            AccountAddressError::UnknownAddressClass(7),
-            UnknownAddressClass,
-            "ERR_UNKNOWN_ADDRESS_CLASS"
-        );
-        assert_code!(
-            AccountAddressError::UnexpectedExtensionFlag,
-            UnexpectedExtensionFlag,
-            "ERR_UNEXPECTED_EXTENSION_FLAG"
-        );
-        assert_code!(
-            AccountAddressError::UnknownControllerTag(11),
-            UnknownControllerTag,
-            "ERR_UNKNOWN_CONTROLLER_TAG"
-        );
-        assert_code!(
-            AccountAddressError::InvalidPublicKey,
-            InvalidPublicKey,
-            "ERR_INVALID_PUBLIC_KEY"
-        );
-        assert_code!(
-            AccountAddressError::UnknownCurve(4),
-            UnknownCurve,
-            "ERR_UNKNOWN_CURVE"
-        );
-        assert_code!(
-            AccountAddressError::UnexpectedTrailingBytes,
-            UnexpectedTrailingBytes,
-            "ERR_UNEXPECTED_TRAILING_BYTES"
-        );
-        assert_code!(
-            AccountAddressError::MissingI105Sentinel,
-            MissingI105Sentinel,
-            "ERR_MISSING_I105_SENTINEL"
-        );
-        assert_code!(
-            AccountAddressError::I105TooShort,
-            I105TooShort,
-            "ERR_I105_TOO_SHORT"
-        );
-        assert_code!(
-            AccountAddressError::InvalidI105Char('!'),
-            InvalidI105Char,
-            "ERR_INVALID_I105_CHAR"
-        );
-        assert_code!(
-            AccountAddressError::InvalidI105Base,
-            InvalidI105Base,
-            "ERR_INVALID_I105_BASE"
-        );
-        assert_code!(
-            AccountAddressError::InvalidI105Digit(105),
-            InvalidI105Digit,
-            "ERR_INVALID_I105_DIGIT"
-        );
-        assert_code!(
-            AccountAddressError::UnsupportedAddressFormat,
-            UnsupportedAddressFormat,
-            "ERR_UNSUPPORTED_ADDRESS_FORMAT"
-        );
-        assert_code!(
-            AccountAddressError::MultisigMemberOverflow(32),
-            MultisigMemberOverflow,
-            "ERR_MULTISIG_MEMBER_OVERFLOW"
-        );
-        assert_code!(
-            AccountAddressError::InvalidMultisigPolicy(MultisigPolicyError::EmptyMembers),
-            InvalidMultisigPolicy,
-            "ERR_INVALID_MULTISIG_POLICY"
-        );
+            E::UnknownAddressClass(7),
+            E::UnexpectedExtensionFlag,
+            E::UnknownControllerTag(11),
+            E::InvalidPublicKey,
+            E::UnknownCurve(4),
+            E::UnexpectedTrailingBytes,
+            E::MissingI105Sentinel,
+            E::I105TooShort,
+            E::InvalidI105Char('!'),
+            E::InvalidI105Base,
+            E::InvalidI105Digit(105),
+            E::UnsupportedAddressFormat,
+            E::MultisigMemberOverflow(32),
+            E::InvalidMultisigPolicy(MultisigPolicyError::EmptyMembers),
+        ];
+        let expected: [(C, &str); 24] = [
+            (C::UnsupportedAlgorithm, "ERR_UNSUPPORTED_ALGORITHM"),
+            (C::KeyPayloadTooLong, "ERR_KEY_PAYLOAD_TOO_LONG"),
+            (C::InvalidHeaderVersion, "ERR_INVALID_HEADER_VERSION"),
+            (C::InvalidNormVersion, "ERR_INVALID_NORM_VERSION"),
+            (C::InvalidLength, "ERR_INVALID_LENGTH"),
+            (C::ChecksumMismatch, "ERR_CHECKSUM_MISMATCH"),
+            (C::InvalidHexAddress, "ERR_INVALID_HEX_ADDRESS"),
+            (C::DomainMismatch, "ERR_DOMAIN_MISMATCH"),
+            (C::InvalidDomainLabel, "ERR_INVALID_DOMAIN_LABEL"),
+            (C::UnexpectedNetworkPrefix, "ERR_UNEXPECTED_NETWORK_PREFIX"),
+            (C::UnknownAddressClass, "ERR_UNKNOWN_ADDRESS_CLASS"),
+            (C::UnexpectedExtensionFlag, "ERR_UNEXPECTED_EXTENSION_FLAG"),
+            (C::UnknownControllerTag, "ERR_UNKNOWN_CONTROLLER_TAG"),
+            (C::InvalidPublicKey, "ERR_INVALID_PUBLIC_KEY"),
+            (C::UnknownCurve, "ERR_UNKNOWN_CURVE"),
+            (C::UnexpectedTrailingBytes, "ERR_UNEXPECTED_TRAILING_BYTES"),
+            (C::MissingI105Sentinel, "ERR_MISSING_I105_SENTINEL"),
+            (C::I105TooShort, "ERR_I105_TOO_SHORT"),
+            (C::InvalidI105Char, "ERR_INVALID_I105_CHAR"),
+            (C::InvalidI105Base, "ERR_INVALID_I105_BASE"),
+            (C::InvalidI105Digit, "ERR_INVALID_I105_DIGIT"),
+            (
+                C::UnsupportedAddressFormat,
+                "ERR_UNSUPPORTED_ADDRESS_FORMAT",
+            ),
+            (C::MultisigMemberOverflow, "ERR_MULTISIG_MEMBER_OVERFLOW"),
+            (C::InvalidMultisigPolicy, "ERR_INVALID_MULTISIG_POLICY"),
+        ];
+
+        for (error, (expected_code, expected_label)) in errors.into_iter().zip(expected) {
+            assert_eq!(error.code(), expected_code);
+            assert_eq!(error.code_str(), expected_label);
+        }
     }
 }

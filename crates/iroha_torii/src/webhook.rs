@@ -2384,6 +2384,7 @@ mod tests {
     use std::{
         convert::TryFrom,
         fs,
+        path::Path,
         sync::{Arc, Mutex, MutexGuard},
     };
 
@@ -2450,6 +2451,116 @@ mod tests {
         }
     }
 
+    fn reset_registry() {
+        let mut registry = registry().lock().unwrap();
+        registry.next_id = 0;
+        registry.items.clear();
+    }
+
+    fn init_empty_registry() {
+        reset_registry();
+        super::init_persistence();
+    }
+
+    fn reset_queue_dir() {
+        let _ = fs::remove_dir_all(super::queue_dir());
+        super::ensure_dirs();
+    }
+
+    fn json_queue_files() -> Vec<fs::DirEntry> {
+        fs::read_dir(queue_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .collect()
+    }
+
+    fn webhook_entry(
+        id: u64,
+        url: &str,
+        filter: Option<crate::filter::FilterExpr>,
+    ) -> WebhookEntry {
+        WebhookEntry {
+            id,
+            url: url.to_owned(),
+            active: true,
+            secret: None,
+            filter,
+        }
+    }
+
+    fn test_webhook_policy(
+        queue_capacity: usize,
+        max_attempts: u32,
+        backoff_initial: Duration,
+        backoff_max: Duration,
+    ) -> super::WebhookPolicy {
+        super::WebhookPolicy {
+            queue_capacity: NonZeroUsize::new(queue_capacity).unwrap(),
+            max_attempts: NonZeroU32::new(max_attempts).unwrap(),
+            backoff_initial,
+            backoff_max,
+            connect_timeout: Duration::from_secs(1),
+            write_timeout: Duration::from_secs(1),
+            read_timeout: Duration::from_secs(1),
+        }
+    }
+
+    fn write_pending_delivery(
+        path: &Path,
+        id: &str,
+        webhook_id: u64,
+        url: &str,
+        body: &[u8],
+        attempts: u64,
+        contexts: (&str, &str),
+    ) {
+        let mut payload = norito::json::Map::new();
+        payload.insert("id".into(), norito::json::Value::from(id));
+        payload.insert("webhook_id".into(), norito::json::Value::from(webhook_id));
+        payload.insert("url".into(), norito::json::Value::from(url));
+        payload.insert(
+            "content_type".into(),
+            norito::json::Value::from("application/json"),
+        );
+        payload.insert(
+            "body".into(),
+            norito::json::Value::from(STANDARD.encode(body)),
+        );
+        payload.insert("attempts".into(), norito::json::Value::from(attempts));
+        payload.insert("next_attempt_ms".into(), norito::json::Value::from(0u64));
+        let json = norito::json::to_json_pretty(&payload).expect(contexts.0);
+        fs::write(path, json.as_bytes()).expect(contexts.1);
+    }
+
+    async fn response_json(
+        response: axum::response::Response,
+        context: &str,
+    ) -> norito::json::Value {
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        norito::json::from_slice(&bytes).expect(context)
+    }
+
+    fn assert_secret_presence(map: &norito::json::Map, expected: bool) {
+        assert!(!map.contains_key("secret"));
+        assert_eq!(
+            map.get("has_secret").and_then(norito::json::Value::as_bool),
+            Some(expected)
+        );
+    }
+
+    fn guarded_security_policy() -> WebhookSecurityPolicy {
+        WebhookSecurityPolicy {
+            enabled: true,
+            allow_nets: Vec::new(),
+        }
+    }
+
     #[test]
     fn registry_lock_recovers_after_a_guard_unwinds() {
         let mutex = Mutex::new(0_u8);
@@ -2508,12 +2619,7 @@ mod tests {
     #[test]
     fn delivery_worker_processes_queue() {
         let _env = TestDataDirGuard::new();
-        {
-            let mut g = registry().lock().unwrap();
-            g.next_id = 0;
-            g.items.clear();
-        }
-        super::init_persistence();
+        init_empty_registry();
         let rt = Runtime::new().expect("tokio runtime");
 
         rt.block_on(async {
@@ -2532,41 +2638,20 @@ mod tests {
             let webhook_id = {
                 let mut g = registry().lock().unwrap();
                 g.next_id = 1;
-                g.items.insert(
-                    1,
-                    WebhookEntry {
-                        id: 1,
-                        url: target_url.to_string(),
-                        active: true,
-                        secret: None,
-                        filter: None,
-                    },
-                );
+                g.items.insert(1, webhook_entry(1, target_url, None));
                 1
             };
 
             let queue_file = super::queue_dir().join("pending-delivery.json");
-            let mut payload = norito::json::Map::new();
-            payload.insert("id".into(), norito::json::Value::from("test-id"));
-            payload.insert(
-                "webhook_id".into(),
-                norito::json::Value::from(
-                    u64::try_from(webhook_id).expect("webhook id should be non-negative"),
-                ),
+            write_pending_delivery(
+                &queue_file,
+                "test-id",
+                u64::try_from(webhook_id).expect("webhook id should be non-negative"),
+                target_url,
+                b"{\"ok\":true}",
+                0,
+                ("serialize payload", "write queue file"),
             );
-            payload.insert("url".into(), norito::json::Value::from(target_url));
-            payload.insert(
-                "content_type".into(),
-                norito::json::Value::from("application/json"),
-            );
-            payload.insert(
-                "body".into(),
-                norito::json::Value::from(STANDARD.encode(b"{\"ok\":true}")),
-            );
-            payload.insert("attempts".into(), norito::json::Value::from(0u64));
-            payload.insert("next_attempt_ms".into(), norito::json::Value::from(0u64));
-            let payload = norito::json::to_json_pretty(&payload).expect("serialize payload");
-            std::fs::write(&queue_file, payload).expect("write queue file");
 
             let mut delivered = false;
             for _ in 0..50 {
@@ -2588,39 +2673,25 @@ mod tests {
                     .any(|w| w == b"\"ok\":true")
             );
 
-            let mut g = registry().lock().unwrap();
-            g.next_id = 0;
-            g.items.clear();
+            reset_registry();
         });
     }
 
     #[test]
     fn queue_capacity_limits_enqueued_payloads() {
         let _env = TestDataDirGuard::new();
-        let _ = fs::remove_dir_all(super::queue_dir());
-        super::ensure_dirs();
-        let _policy_guard = WebhookPolicyGuard::new(super::WebhookPolicy {
-            queue_capacity: NonZeroUsize::new(1).unwrap(),
-            max_attempts: NonZeroU32::new(3).unwrap(),
-            backoff_initial: Duration::from_secs(1),
-            backoff_max: Duration::from_secs(1),
-            connect_timeout: Duration::from_secs(1),
-            write_timeout: Duration::from_secs(1),
-            read_timeout: Duration::from_secs(1),
-        });
+        reset_queue_dir();
+        let _policy_guard = WebhookPolicyGuard::new(test_webhook_policy(
+            1,
+            3,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        ));
         {
             let mut g = registry().lock().unwrap();
             g.items.clear();
-            g.items.insert(
-                1,
-                WebhookEntry {
-                    id: 1,
-                    url: "http://example.test/webhook".to_string(),
-                    active: true,
-                    secret: None,
-                    filter: None,
-                },
-            );
+            g.items
+                .insert(1, webhook_entry(1, "http://example.test/webhook", None));
         }
 
         super::enqueue_delivery_for_all(b"first".to_vec(), "text/plain");
@@ -2632,51 +2703,29 @@ mod tests {
     #[test]
     fn payload_dropped_after_max_attempts() {
         let _env = TestDataDirGuard::new();
-        let _ = fs::remove_dir_all(super::queue_dir());
-        super::ensure_dirs();
-        let _policy_guard = WebhookPolicyGuard::new(super::WebhookPolicy {
-            queue_capacity: NonZeroUsize::new(10).unwrap(),
-            max_attempts: NonZeroU32::new(2).unwrap(),
-            backoff_initial: Duration::from_millis(10),
-            backoff_max: Duration::from_millis(20),
-            connect_timeout: Duration::from_secs(1),
-            write_timeout: Duration::from_secs(1),
-            read_timeout: Duration::from_secs(1),
-        });
+        reset_queue_dir();
+        let _policy_guard = WebhookPolicyGuard::new(test_webhook_policy(
+            10,
+            2,
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+        ));
         {
             let mut g = registry().lock().unwrap();
             g.items.clear();
-            g.items.insert(
-                1,
-                WebhookEntry {
-                    id: 1,
-                    url: "http://local.test/webhook".to_string(),
-                    active: true,
-                    secret: None,
-                    filter: None,
-                },
-            );
+            g.items
+                .insert(1, webhook_entry(1, "http://local.test/webhook", None));
         }
         let pending_path = super::queue_dir().join("pending-drop.json");
-        let mut payload = norito::json::Map::new();
-        payload.insert("id".into(), norito::json::Value::from("pending-drop"));
-        payload.insert("webhook_id".into(), norito::json::Value::from(1u64));
-        payload.insert(
-            "url".into(),
-            norito::json::Value::from("http://local.test/webhook"),
+        write_pending_delivery(
+            &pending_path,
+            "pending-drop",
+            1u64,
+            "http://local.test/webhook",
+            b"payload",
+            1,
+            ("serialize pending payload", "write pending payload"),
         );
-        payload.insert(
-            "content_type".into(),
-            norito::json::Value::from("application/json"),
-        );
-        payload.insert(
-            "body".into(),
-            norito::json::Value::from(STANDARD.encode(b"payload")),
-        );
-        payload.insert("attempts".into(), norito::json::Value::from(1u64));
-        payload.insert("next_attempt_ms".into(), norito::json::Value::from(0u64));
-        let json = norito::json::to_json_pretty(&payload).expect("serialize pending payload");
-        fs::write(&pending_path, json.as_bytes()).expect("write pending payload");
 
         let _http_guard = super::install_http_post_override(|_, _, _| {
             Err(std::io::Error::new(
@@ -2695,35 +2744,18 @@ mod tests {
     #[test]
     fn overflowing_persisted_attempts_are_removed_without_delivery() {
         let _env = TestDataDirGuard::new();
-        let _ = fs::remove_dir_all(super::queue_dir());
-        super::ensure_dirs();
+        reset_queue_dir();
 
         let pending_path = super::queue_dir().join("overflowing-attempts.json");
-        let mut payload = norito::json::Map::new();
-        payload.insert(
-            "id".into(),
-            norito::json::Value::from("overflowing-attempts"),
+        write_pending_delivery(
+            &pending_path,
+            "overflowing-attempts",
+            1,
+            "http://local.test/webhook",
+            b"payload",
+            u64::from(u32::MAX) + 1,
+            ("serialize pending payload", "write pending payload"),
         );
-        payload.insert("webhook_id".into(), norito::json::Value::from(1u64));
-        payload.insert(
-            "url".into(),
-            norito::json::Value::from("http://local.test/webhook"),
-        );
-        payload.insert(
-            "content_type".into(),
-            norito::json::Value::from("application/json"),
-        );
-        payload.insert(
-            "body".into(),
-            norito::json::Value::from(STANDARD.encode(b"payload")),
-        );
-        payload.insert(
-            "attempts".into(),
-            norito::json::Value::from(u64::from(u32::MAX) + 1),
-        );
-        payload.insert("next_attempt_ms".into(), norito::json::Value::from(0u64));
-        let json = norito::json::to_json_pretty(&payload).expect("serialize pending payload");
-        fs::write(&pending_path, json.as_bytes()).expect("write pending payload");
 
         let delivery_attempts = Arc::new(AtomicU32::new(0));
         let recorded_attempts = Arc::clone(&delivery_attempts);
@@ -2750,12 +2782,7 @@ mod tests {
     #[test]
     fn delivery_worker_times_out_and_continues() {
         let _env = TestDataDirGuard::new();
-        {
-            let mut g = registry().lock().unwrap();
-            g.next_id = 0;
-            g.items.clear();
-        }
-        super::init_persistence();
+        init_empty_registry();
         let rt = Runtime::new().expect("tokio runtime");
         let _timeout_guard = TimeoutOverride::new(super::HttpTimeoutConfig {
             connect: Duration::from_millis(200),
@@ -2790,67 +2817,32 @@ mod tests {
             {
                 let mut g = registry().lock().unwrap();
                 g.next_id = 2;
-                g.items.insert(
-                    1,
-                    WebhookEntry {
-                        id: 1,
-                        url: hung_url.clone(),
-                        active: true,
-                        secret: None,
-                        filter: None,
-                    },
-                );
-                g.items.insert(
-                    2,
-                    WebhookEntry {
-                        id: 2,
-                        url: success_url.clone(),
-                        active: true,
-                        secret: None,
-                        filter: None,
-                    },
-                );
+                g.items.insert(1, webhook_entry(1, &hung_url, None));
+                g.items.insert(2, webhook_entry(2, &success_url, None));
             }
 
             let queue_dir = super::queue_dir();
             let hung_file = queue_dir.join("0001-timeout.json");
             let success_file = queue_dir.join("0002-success.json");
 
-            let mut hung_payload = norito::json::Map::new();
-            hung_payload.insert("id".into(), norito::json::Value::from("timeout-job"));
-            hung_payload.insert("webhook_id".into(), norito::json::Value::from(1u64));
-            hung_payload.insert("url".into(), norito::json::Value::from(hung_url.clone()));
-            hung_payload.insert(
-                "content_type".into(),
-                norito::json::Value::from("application/json"),
+            write_pending_delivery(
+                &hung_file,
+                "timeout-job",
+                1,
+                &hung_url,
+                b"{\"timeout\":true}",
+                0,
+                ("serialize timeout payload", "write timeout payload"),
             );
-            hung_payload.insert(
-                "body".into(),
-                norito::json::Value::from(STANDARD.encode(b"{\"timeout\":true}")),
+            write_pending_delivery(
+                &success_file,
+                "success-job",
+                2u64,
+                &success_url,
+                b"{\"ok\":true}",
+                0,
+                ("serialize success payload", "write success payload"),
             );
-            hung_payload.insert("attempts".into(), norito::json::Value::from(0u64));
-            hung_payload.insert("next_attempt_ms".into(), norito::json::Value::from(0u64));
-            let hung_payload =
-                norito::json::to_json_pretty(&hung_payload).expect("serialize timeout payload");
-            std::fs::write(&hung_file, hung_payload).expect("write timeout payload");
-
-            let mut success_payload = norito::json::Map::new();
-            success_payload.insert("id".into(), norito::json::Value::from("success-job"));
-            success_payload.insert("webhook_id".into(), norito::json::Value::from(2u64));
-            success_payload.insert("url".into(), norito::json::Value::from(success_url.clone()));
-            success_payload.insert(
-                "content_type".into(),
-                norito::json::Value::from("application/json"),
-            );
-            success_payload.insert(
-                "body".into(),
-                norito::json::Value::from(STANDARD.encode(b"{\"ok\":true}")),
-            );
-            success_payload.insert("attempts".into(), norito::json::Value::from(0u64));
-            success_payload.insert("next_attempt_ms".into(), norito::json::Value::from(0u64));
-            let success_payload =
-                norito::json::to_json_pretty(&success_payload).expect("serialize success payload");
-            std::fs::write(&success_file, success_payload).expect("write success payload");
 
             let mut success_delivered = false;
             for _ in 0..50 {
@@ -2907,9 +2899,7 @@ mod tests {
 
             std::fs::remove_file(&hung_file).expect("cleanup timeout payload");
 
-            let mut g = registry().lock().unwrap();
-            g.next_id = 0;
-            g.items.clear();
+            reset_registry();
         });
     }
 
@@ -2923,12 +2913,7 @@ mod tests {
     #[test]
     fn create_list_delete_roundtrip() {
         let _env = TestDataDirGuard::new();
-        {
-            let mut g = registry().lock().unwrap();
-            g.next_id = 0;
-            g.items.clear();
-        }
-        super::init_persistence();
+        init_empty_registry();
         let data_dir = super::data_dir();
         let rt = Runtime::new().expect("tokio runtime");
 
@@ -2943,17 +2928,9 @@ mod tests {
                 .await;
             let created_resp = created_resp.into_response();
             assert_eq!(created_resp.status(), StatusCode::CREATED);
-            let bytes = created_resp.into_body().collect().await.unwrap().to_bytes();
-            let created_value: norito::json::Value =
-                norito::json::from_slice(&bytes).expect("valid json body");
+            let created_value = response_json(created_resp, "valid json body").await;
             let created_map = expect_json_object(created_value, "created webhook");
-            assert!(!created_map.contains_key("secret"));
-            assert_eq!(
-                created_map
-                    .get("has_secret")
-                    .and_then(norito::json::Value::as_bool),
-                Some(true)
-            );
+            assert_secret_presence(&created_map, true);
             let id = created_map
                 .get("id")
                 .and_then(norito::json::Value::as_u64)
@@ -2966,22 +2943,14 @@ mod tests {
 
             let list_resp = super::handle_list_webhooks().await.into_response();
             assert_eq!(list_resp.status(), StatusCode::OK);
-            let list_bytes = list_resp.into_body().collect().await.unwrap().to_bytes();
-            let list_value: norito::json::Value =
-                norito::json::from_slice(&list_bytes).expect("valid list json");
+            let list_value = response_json(list_resp, "valid list json").await;
             let list_array = expect_json_array(list_value, "webhook list");
             assert_eq!(list_array.len(), 1);
             let list_entry_map = expect_json_object(
                 list_array.into_iter().next().expect("one entry"),
                 "list entry",
             );
-            assert!(!list_entry_map.contains_key("secret"));
-            assert_eq!(
-                list_entry_map
-                    .get("has_secret")
-                    .and_then(norito::json::Value::as_bool),
-                Some(true)
-            );
+            assert_secret_presence(&list_entry_map, true);
             (id, url)
         });
 
@@ -2998,22 +2967,13 @@ mod tests {
             assert_eq!(del_status.into_response().status(), StatusCode::NOT_FOUND);
         });
 
-        {
-            let mut g = registry().lock().unwrap();
-            g.next_id = 0;
-            g.items.clear();
-        }
+        reset_registry();
     }
 
     #[test]
     fn responses_report_secret_presence_without_exposing_value() {
         let _env = TestDataDirGuard::new();
-        {
-            let mut g = registry().lock().unwrap();
-            g.next_id = 0;
-            g.items.clear();
-        }
-        super::init_persistence();
+        init_empty_registry();
         let rt = Runtime::new().expect("tokio runtime");
 
         rt.block_on(async {
@@ -3026,23 +2986,11 @@ mod tests {
                 }))
                 .await
                 .into_response();
-            let no_secret_bytes = no_secret_resp
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes();
             let no_secret_map = expect_json_object(
-                norito::json::from_slice(&no_secret_bytes).expect("valid no-secret json"),
+                response_json(no_secret_resp, "valid no-secret json").await,
                 "create webhook without secret",
             );
-            assert!(!no_secret_map.contains_key("secret"));
-            assert_eq!(
-                no_secret_map
-                    .get("has_secret")
-                    .and_then(norito::json::Value::as_bool),
-                Some(false)
-            );
+            assert_secret_presence(&no_secret_map, false);
 
             let with_secret_resp =
                 super::handle_create_webhook(crate::utils::extractors::JsonOnly(WebhookCreate {
@@ -3053,29 +3001,16 @@ mod tests {
                 }))
                 .await
                 .into_response();
-            let with_secret_bytes = with_secret_resp
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes();
             let with_secret_map = expect_json_object(
-                norito::json::from_slice(&with_secret_bytes).expect("valid with-secret json"),
+                response_json(with_secret_resp, "valid with-secret json").await,
                 "create webhook with secret",
             );
-            assert!(!with_secret_map.contains_key("secret"));
-            assert_eq!(
-                with_secret_map
-                    .get("has_secret")
-                    .and_then(norito::json::Value::as_bool),
-                Some(true)
-            );
+            assert_secret_presence(&with_secret_map, true);
 
             let list_resp = super::handle_list_webhooks().await.into_response();
             assert_eq!(list_resp.status(), StatusCode::OK);
-            let list_bytes = list_resp.into_body().collect().await.unwrap().to_bytes();
             let list_entries = expect_json_array(
-                norito::json::from_slice(&list_bytes).expect("valid list json"),
+                response_json(list_resp, "valid list json").await,
                 "list after secret variations",
             );
             assert_eq!(list_entries.len(), 2);
@@ -3106,11 +3041,7 @@ mod tests {
             );
         });
 
-        {
-            let mut g = registry().lock().unwrap();
-            g.next_id = 0;
-            g.items.clear();
-        }
+        reset_registry();
     }
 
     #[test]
@@ -3139,31 +3070,27 @@ mod tests {
             let id1 = g.next_id;
             g.items.insert(
                 id1,
-                WebhookEntry {
-                    id: id1,
-                    url: "http://127.0.0.1:9/blackhole".into(),
-                    active: true,
-                    secret: None,
-                    filter: Some(crate::filter::FilterExpr::Eq(
+                webhook_entry(
+                    id1,
+                    "http://127.0.0.1:9/blackhole",
+                    Some(crate::filter::FilterExpr::Eq(
                         crate::filter::FieldPath("tx_status".into()),
                         norito::json::Value::String("Queued".into()),
                     )),
-                },
+                ),
             );
             g.next_id += 1;
             let id2 = g.next_id;
             g.items.insert(
                 id2,
-                WebhookEntry {
-                    id: id2,
-                    url: "http://127.0.0.1:9/blackhole".into(),
-                    active: true,
-                    secret: None,
-                    filter: Some(crate::filter::FilterExpr::Eq(
+                webhook_entry(
+                    id2,
+                    "http://127.0.0.1:9/blackhole",
+                    Some(crate::filter::FilterExpr::Eq(
                         crate::filter::FieldPath("tx_status".into()),
                         norito::json::Value::String("Approved".into()),
                     )),
-                },
+                ),
             );
         }
 
@@ -3180,18 +3107,7 @@ mod tests {
 
         enqueue_event_for_matching_webhooks(&ev, "application/json");
 
-        let files = std::fs::read_dir(queue_dir()).unwrap();
-        let count = files
-            .filter(|e| {
-                if let Ok(f) = e {
-                    if let Some(ext) = f.path().extension() {
-                        return ext == "json";
-                    }
-                }
-                false
-            })
-            .count();
-        assert_eq!(count, 1);
+        assert_eq!(json_queue_files().len(), 1);
     }
 
     #[test]
@@ -3218,32 +3134,28 @@ mod tests {
             match_id = id1;
             g.items.insert(
                 id1,
-                WebhookEntry {
-                    id: id1,
-                    url: "http://127.0.0.1:9/blackhole".into(),
-                    active: true,
-                    secret: None,
-                    filter: Some(FilterExpr::Eq(
+                webhook_entry(
+                    id1,
+                    "http://127.0.0.1:9/blackhole",
+                    Some(FilterExpr::Eq(
                         FieldPath("proof_envelope_hash".into()),
                         norito::json::Value::String(hex::encode([0xCCu8; 32])),
                     )),
-                },
+                ),
             );
             // non-matching: proof_envelope_hash == 0xDD..DD
             g.next_id += 1;
             let id2 = g.next_id;
             g.items.insert(
                 id2,
-                WebhookEntry {
-                    id: id2,
-                    url: "http://127.0.0.1:9/blackhole".into(),
-                    active: true,
-                    secret: None,
-                    filter: Some(FilterExpr::Eq(
+                webhook_entry(
+                    id2,
+                    "http://127.0.0.1:9/blackhole",
+                    Some(FilterExpr::Eq(
                         FieldPath("proof_envelope_hash".into()),
                         norito::json::Value::String(hex::encode([0xDDu8; 32])),
                     )),
-                },
+                ),
             );
         }
 
@@ -3266,11 +3178,7 @@ mod tests {
         enqueue_event_for_matching_webhooks(&ev, "application/json");
 
         // Exactly one delivery (matching id1) should be enqueued; also assert webhook_id matches
-        let files: Vec<_> = std::fs::read_dir(queue_dir())
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| e.path().extension().map(|x| x == "json").unwrap_or(false))
-            .collect();
+        let files = json_queue_files();
         assert_eq!(files.len(), 1);
         let content = std::fs::read_to_string(files[0].path()).unwrap();
         let v: norito::json::Value = norito::json::from_str(&content).unwrap();
@@ -3318,10 +3226,7 @@ mod tests {
 
     #[test]
     fn webhook_url_validation_rejects_localhost_when_enabled() {
-        let policy = WebhookSecurityPolicy {
-            enabled: true,
-            allow_nets: Vec::new(),
-        };
+        let policy = guarded_security_policy();
         let err = super::validate_webhook_url_for_create("http://localhost/callback", &policy)
             .expect_err("localhost must be rejected");
         assert_eq!(err.0, StatusCode::FORBIDDEN);
@@ -3339,10 +3244,7 @@ mod tests {
 
     #[test]
     fn webhook_url_validation_rejects_private_ip_literal_when_enabled() {
-        let policy = WebhookSecurityPolicy {
-            enabled: true,
-            allow_nets: Vec::new(),
-        };
+        let policy = guarded_security_policy();
         let err = super::validate_webhook_url_for_create("http://127.0.0.1:8080/callback", &policy)
             .expect_err("loopback must be rejected");
         assert_eq!(err.0, StatusCode::FORBIDDEN);
@@ -3361,10 +3263,7 @@ mod tests {
 
     #[test]
     fn webhook_delivery_guard_rejects_private_ip_literal_when_enabled() {
-        let policy = WebhookSecurityPolicy {
-            enabled: true,
-            allow_nets: Vec::new(),
-        };
+        let policy = guarded_security_policy();
         let url = Url::parse("http://127.0.0.1:1/callback").expect("valid url");
         let rt = Runtime::new().expect("tokio runtime");
         let err = rt
@@ -3404,10 +3303,7 @@ mod tests {
     #[cfg(feature = "app_api_wss")]
     #[test]
     fn websocket_pinned_connect_addr_pins_secure_delivery_when_guarded() {
-        let policy = WebhookSecurityPolicy {
-            enabled: true,
-            allow_nets: Vec::new(),
-        };
+        let policy = guarded_security_policy();
         let url = Url::parse("wss://example.test/socket").expect("valid url");
         let addrs = vec!["203.0.113.20:443".parse().expect("addr")];
 

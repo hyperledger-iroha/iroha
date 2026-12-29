@@ -1,0 +1,24 @@
+
+version = 1
+
+[merkle]
+chunk_window = 16
+max_parallel_streams = 4
+
+[kzg]
+trusted_setup = "/tmp/kzg.params"
+proof_cache = "/tmp/cache"
+max_gap_ms = 100
+
+[sdr]
+receipt_dir = "/tmp/sdr"
+max_lag_seconds = 8
+
+[pipeline]
+allow_hybrid_manifest = false
+reject_stale_cache_versions = true
+verify_cache_binding_header = true
+
+[logging]
+level = "info"
+emit_metrics = true

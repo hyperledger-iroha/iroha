@@ -937,7 +937,6 @@ mod tests {
         masked_relaxed::{MASKED_RELAXED_COMMITMENT_COLUMNS_V1, MaskedRelaxedCommitmentWireV1},
     };
     use hex_literal::hex;
-    use norito::NoritoSerialize;
 
     #[derive(Clone)]
     struct AdmissionAssignmentFixture {

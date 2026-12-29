@@ -13,6 +13,79 @@ use iroha_data_model::{prelude::*, query::dsl::CompoundPredicate};
 use iroha_primitives::numeric::Quantity;
 use iroha_test_samples::{ALICE_ID, gen_account_in};
 
+fn test_block_header(height: u64) -> iroha_data_model::block::BlockHeader {
+    iroha_data_model::block::BlockHeader::new(
+        NonZeroU64::new(height).expect("non-zero"),
+        None,
+        None,
+        None,
+        0,
+        0,
+    )
+}
+
+struct TwoDomainAssetFixture {
+    state: State,
+    source_domain: DomainId,
+    foreign_domain: DomainId,
+    foreign_holder: AccountId,
+    definition_id: AssetDefinitionId,
+}
+
+fn two_domain_asset_fixture(
+    definition_name: &str,
+    source_amount: u32,
+    foreign_amount: u32,
+) -> TwoDomainAssetFixture {
+    let state = State::new_for_testing(
+        World::default(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let mut block = state.block(test_block_header(1));
+    let mut transaction = block.transaction();
+    let source_domain = DomainId::try_new("source", "universal").expect("domain");
+    let foreign_domain = DomainId::try_new("foreign", "universal").expect("domain");
+    for domain in [&source_domain, &foreign_domain] {
+        Register::domain(Domain::new(domain.clone()))
+            .execute(&ALICE_ID, &mut transaction)
+            .expect("register domain");
+    }
+    let (source_holder, _) = gen_account_in("source");
+    let (foreign_holder, _) = gen_account_in("foreign");
+    for holder in [&source_holder, &foreign_holder] {
+        Register::account(Account::new(holder.clone()))
+            .execute(&ALICE_ID, &mut transaction)
+            .expect("register holder");
+    }
+    let definition_id = iroha_data_model::asset::AssetDefinitionId::new(
+        source_domain.clone(),
+        definition_name.parse().expect("asset definition name"),
+    );
+    Register::asset_definition(
+        AssetDefinition::numeric(definition_id.clone()).with_name(definition_id.name().to_string()),
+    )
+    .execute(&ALICE_ID, &mut transaction)
+    .expect("register source definition");
+    for (amount, holder) in [
+        (source_amount, source_holder),
+        (foreign_amount, foreign_holder.clone()),
+    ] {
+        Mint::asset_quantity(amount, AssetId::new(definition_id.clone(), holder))
+            .execute(&ALICE_ID, &mut transaction)
+            .expect("mint holder");
+    }
+    transaction.apply();
+    block.commit().expect("commit block 1");
+    TwoDomainAssetFixture {
+        state,
+        source_domain,
+        foreign_domain,
+        foreign_holder,
+        definition_id,
+    }
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn asset_totals_track_multi_account_mint_and_burn() {
@@ -20,15 +93,7 @@ fn asset_totals_track_multi_account_mint_and_burn() {
     let query_handle = LiveQueryStore::start_test();
     let state = State::new_for_testing(World::default(), kura, query_handle);
 
-    let header = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(1).expect("non-zero"),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut state_block = state.block(header);
+    let mut state_block = state.block(test_block_header(1));
     let mut stx = state_block.transaction();
 
     let wonderland: DomainId = DomainId::try_new("wonderland", "universal").expect("domain");
@@ -135,15 +200,7 @@ fn asset_totals_drop_when_unregistering_account() {
     let query_handle = LiveQueryStore::start_test();
     let state = State::new_for_testing(World::default(), kura, query_handle);
 
-    let header_1 = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(1).expect("non-zero"),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block_1 = state.block(header_1);
+    let mut block_1 = state.block(test_block_header(1));
     let mut stx_1 = block_1.transaction();
 
     let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain");
@@ -173,15 +230,7 @@ fn asset_totals_drop_when_unregistering_account() {
     stx_1.apply();
     block_1.commit().expect("commit block 1");
 
-    let header_2 = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(2).expect("non-zero"),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block_2 = state.block(header_2);
+    let mut block_2 = state.block(test_block_header(2));
     let mut stx_2 = block_2.transaction();
     Unregister::account(holder.clone())
         .execute(&ALICE_ID, &mut stx_2)
@@ -210,74 +259,14 @@ fn asset_totals_drop_when_unregistering_account() {
 
 #[test]
 fn asset_totals_preserve_when_unregistering_domain_with_foreign_holders() {
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(World::default(), kura, query_handle);
-
-    let header_1 = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(1).expect("non-zero"),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block_1 = state.block(header_1);
-    let mut stx_1 = block_1.transaction();
-
-    let source_domain: DomainId = DomainId::try_new("source", "universal").expect("domain");
-    let foreign_domain: DomainId = DomainId::try_new("foreign", "universal").expect("domain");
-    Register::domain(Domain::new(source_domain.clone()))
-        .execute(&ALICE_ID, &mut stx_1)
-        .expect("register source domain");
-    Register::domain(Domain::new(foreign_domain.clone()))
-        .execute(&ALICE_ID, &mut stx_1)
-        .expect("register foreign domain");
-
-    let (source_holder, _source_key) = gen_account_in("source");
-    let (foreign_holder, _foreign_key) = gen_account_in("foreign");
-    Register::account(Account::new(source_holder.clone()))
-        .execute(&ALICE_ID, &mut stx_1)
-        .expect("register source holder");
-    Register::account(Account::new(foreign_holder.clone()))
-        .execute(&ALICE_ID, &mut stx_1)
-        .expect("register foreign holder");
-
-    let definition_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-        DomainId::try_new("source", "universal").unwrap(),
-        "domain_drop".parse().unwrap(),
-    );
-    Register::asset_definition(
-        AssetDefinition::numeric(definition_id.clone()).with_name(definition_id.name().to_string()),
-    )
-    .execute(&ALICE_ID, &mut stx_1)
-    .expect("register source definition");
-
-    Mint::asset_quantity(
-        7_u32,
-        AssetId::new(definition_id.clone(), source_holder.clone()),
-    )
-    .execute(&ALICE_ID, &mut stx_1)
-    .expect("mint source holder");
-    Mint::asset_quantity(
-        33_u32,
-        AssetId::new(definition_id.clone(), foreign_holder.clone()),
-    )
-    .execute(&ALICE_ID, &mut stx_1)
-    .expect("mint foreign holder");
-
-    stx_1.apply();
-    block_1.commit().expect("commit block 1");
-
-    let header_2 = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(2).expect("non-zero"),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block_2 = state.block(header_2);
+    let TwoDomainAssetFixture {
+        state,
+        foreign_domain,
+        foreign_holder,
+        definition_id,
+        ..
+    } = two_domain_asset_fixture("domain_drop", 7, 33);
+    let mut block_2 = state.block(test_block_header(2));
     let mut stx_2 = block_2.transaction();
     Unregister::domain(foreign_domain.clone())
         .execute(&ALICE_ID, &mut stx_2)
@@ -314,74 +303,14 @@ fn asset_totals_preserve_when_unregistering_domain_with_foreign_holders() {
 
 #[test]
 fn unregistering_definition_domain_cleans_foreign_assets() {
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(World::default(), kura, query_handle);
-
-    let header_1 = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(1).expect("non-zero"),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block_1 = state.block(header_1);
-    let mut stx_1 = block_1.transaction();
-
-    let source_domain: DomainId = DomainId::try_new("source", "universal").expect("domain");
-    let foreign_domain: DomainId = DomainId::try_new("foreign", "universal").expect("domain");
-    Register::domain(Domain::new(source_domain.clone()))
-        .execute(&ALICE_ID, &mut stx_1)
-        .expect("register source domain");
-    Register::domain(Domain::new(foreign_domain.clone()))
-        .execute(&ALICE_ID, &mut stx_1)
-        .expect("register foreign domain");
-
-    let (source_holder, _source_key) = gen_account_in("source");
-    let (foreign_holder, _foreign_key) = gen_account_in("foreign");
-    Register::account(Account::new(source_holder.clone()))
-        .execute(&ALICE_ID, &mut stx_1)
-        .expect("register source holder");
-    Register::account(Account::new(foreign_holder.clone()))
-        .execute(&ALICE_ID, &mut stx_1)
-        .expect("register foreign holder");
-
-    let definition_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-        DomainId::try_new("source", "universal").unwrap(),
-        "teardown".parse().unwrap(),
-    );
-    Register::asset_definition(
-        AssetDefinition::numeric(definition_id.clone()).with_name(definition_id.name().to_string()),
-    )
-    .execute(&ALICE_ID, &mut stx_1)
-    .expect("register source definition");
-
-    Mint::asset_quantity(
-        4_u32,
-        AssetId::new(definition_id.clone(), source_holder.clone()),
-    )
-    .execute(&ALICE_ID, &mut stx_1)
-    .expect("mint source holder");
-    Mint::asset_quantity(
-        11_u32,
-        AssetId::new(definition_id.clone(), foreign_holder.clone()),
-    )
-    .execute(&ALICE_ID, &mut stx_1)
-    .expect("mint foreign holder");
-
-    stx_1.apply();
-    block_1.commit().expect("commit block 1");
-
-    let header_2 = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(2).expect("non-zero"),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block_2 = state.block(header_2);
+    let TwoDomainAssetFixture {
+        state,
+        source_domain,
+        foreign_holder,
+        definition_id,
+        ..
+    } = two_domain_asset_fixture("teardown", 4, 11);
+    let mut block_2 = state.block(test_block_header(2));
     let mut stx_2 = block_2.transaction();
     Unregister::domain(source_domain.clone())
         .execute(&ALICE_ID, &mut stx_2)

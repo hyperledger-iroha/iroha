@@ -1161,6 +1161,32 @@ mod tests {
         ConfigLaneConfig::from_catalog(&catalog)
     }
 
+    fn plan_receipt_pair(
+        lane: LaneId,
+        epoch: u64,
+        sequence: u64,
+        first: DaIngestReceipt,
+        second: DaIngestReceipt,
+    ) -> Result<Vec<DaReceiptEntry>, DaReceiptQueueError> {
+        let entries = vec![
+            DaReceiptEntry {
+                lane_epoch: LaneEpoch::new(lane, epoch),
+                sequence,
+                manifest_hash: ManifestDigest::new(*first.manifest_hash.as_bytes()),
+                receipt: first,
+            },
+            DaReceiptEntry {
+                lane_epoch: LaneEpoch::new(lane, epoch),
+                sequence,
+                manifest_hash: ManifestDigest::new(*second.manifest_hash.as_bytes()),
+                receipt: second,
+            },
+        ];
+        let lane_config = lane_config_for(lane);
+        let cursors = BTreeMap::new();
+        plan_committable_receipts(&lane_config, &cursors, entries)
+    }
+
     #[test]
     fn receipt_cursor_record_bundle_rolls_back_when_later_record_regresses() {
         let lane0_epoch = LaneEpoch::new(LaneId::new(0), 1);
@@ -1999,24 +2025,7 @@ mod tests {
         let mut receipt_b = sample_receipt(lane.as_u32(), 1, 1);
         receipt_b.manifest_hash = BlobDigest::new([0x02; 32]);
 
-        let entries = vec![
-            DaReceiptEntry {
-                lane_epoch: LaneEpoch::new(lane, 1),
-                sequence: 1,
-                manifest_hash: ManifestDigest::new(*receipt_a.manifest_hash.as_bytes()),
-                receipt: receipt_a,
-            },
-            DaReceiptEntry {
-                lane_epoch: LaneEpoch::new(lane, 1),
-                sequence: 1,
-                manifest_hash: ManifestDigest::new(*receipt_b.manifest_hash.as_bytes()),
-                receipt: receipt_b,
-            },
-        ];
-        let lane_config = lane_config_for(lane);
-        let cursors = BTreeMap::new();
-
-        let result = plan_committable_receipts(&lane_config, &cursors, entries);
+        let result = plan_receipt_pair(lane, 1, 1, receipt_a, receipt_b);
         assert!(matches!(
             result,
             Err(DaReceiptQueueError::ManifestConflict { sequence: 1, .. })
@@ -2030,24 +2039,7 @@ mod tests {
         let mut receipt_b = sample_receipt(lane.as_u32(), 1, 1);
         receipt_b.storage_ticket = StorageTicketId::new([0xAA; 32]);
 
-        let entries = vec![
-            DaReceiptEntry {
-                lane_epoch: LaneEpoch::new(lane, 1),
-                sequence: 1,
-                manifest_hash: ManifestDigest::new(*receipt_a.manifest_hash.as_bytes()),
-                receipt: receipt_a,
-            },
-            DaReceiptEntry {
-                lane_epoch: LaneEpoch::new(lane, 1),
-                sequence: 1,
-                manifest_hash: ManifestDigest::new(*receipt_b.manifest_hash.as_bytes()),
-                receipt: receipt_b,
-            },
-        ];
-        let lane_config = lane_config_for(lane);
-        let cursors = BTreeMap::new();
-
-        let result = plan_committable_receipts(&lane_config, &cursors, entries);
+        let result = plan_receipt_pair(lane, 1, 1, receipt_a, receipt_b);
         assert!(matches!(
             result,
             Err(DaReceiptQueueError::StorageTicketConflict { sequence: 1, .. })
@@ -2063,24 +2055,7 @@ mod tests {
         receipt_b.storage_ticket = receipt_a.storage_ticket;
         receipt_b.blob_hash = BlobDigest::new([0x42; 32]);
 
-        let entries = vec![
-            DaReceiptEntry {
-                lane_epoch: LaneEpoch::new(lane, 1),
-                sequence: 1,
-                manifest_hash: ManifestDigest::new(*receipt_a.manifest_hash.as_bytes()),
-                receipt: receipt_a,
-            },
-            DaReceiptEntry {
-                lane_epoch: LaneEpoch::new(lane, 1),
-                sequence: 1,
-                manifest_hash: ManifestDigest::new(*receipt_b.manifest_hash.as_bytes()),
-                receipt: receipt_b,
-            },
-        ];
-        let lane_config = lane_config_for(lane);
-        let cursors = BTreeMap::new();
-
-        let result = plan_committable_receipts(&lane_config, &cursors, entries);
+        let result = plan_receipt_pair(lane, 1, 1, receipt_a, receipt_b);
         assert!(matches!(
             result,
             Err(DaReceiptQueueError::ReceiptEvidenceConflict { sequence: 1, .. })

@@ -627,7 +627,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "validate-candidate" => VALIDATE_CANDIDATE_OPTIONS,
         _ => return Err(format!("unknown command `{command}`\n\n{HELP}").into()),
     };
-    let options = parse_options(arguments, required_options)?;
+    let options = parse_options(arguments.collect(), required_options)?;
     if options.contains_key("help") {
         print!("{HELP}");
         return Ok(());
@@ -651,7 +651,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn parse_options(
-    arguments: impl IntoIterator<Item = String>,
+    arguments: Vec<String>,
     allowed_options: &[&str],
 ) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
     let mut options = BTreeMap::new();
@@ -3433,34 +3433,32 @@ impl PublicationDirectory {
     }
 
     fn verify_candidate_inventory(&self) -> io::Result<()> {
-        let expected = INPUTS
-            .iter()
-            .map(|spec| spec.file_name)
-            .chain([
-                KAGEMUSHA_TOPUP_FINALITY_ROSTER_FILE_NAME_V4,
-                CANDIDATE_MANIFEST_NORITO_FILE_NAME,
-                CANDIDATE_MANIFEST_SHA256_FILE_NAME,
-                CANDIDATE_MANIFEST_JSON_FILE_NAME,
-            ])
-            .map(str::to_owned)
-            .collect::<BTreeSet<_>>();
-        self.verify_inventory(&expected)
+        self.verify_artifact_inventory(&[
+            KAGEMUSHA_TOPUP_FINALITY_ROSTER_FILE_NAME_V4,
+            CANDIDATE_MANIFEST_NORITO_FILE_NAME,
+            CANDIDATE_MANIFEST_SHA256_FILE_NAME,
+            CANDIDATE_MANIFEST_JSON_FILE_NAME,
+        ])
     }
 
     fn verify_final_inventory(&self) -> io::Result<()> {
+        self.verify_artifact_inventory(&[
+            KAGEMUSHA_TOPUP_FINALITY_ROSTER_FILE_NAME_V4,
+            MANIFEST_NORITO_FILE_NAME,
+            MANIFEST_NORITO_SHA256_FILE_NAME,
+            MANIFEST_JSON_FILE_NAME,
+            KAGEMUSHA_RECURSIVE_SPEND_RELEASE_ATTESTATION_FILE_NAME_V4,
+            KAGEMUSHA_RECURSIVE_SPEND_BENCHMARK_EVIDENCE_FILE_NAME_V1,
+            KAGEMUSHA_RECURSIVE_SPEND_CRYPTOGRAPHIC_REVIEW_FILE_NAME_V1,
+            PROMOTION_RECORD_FILE_NAME_V4,
+        ])
+    }
+
+    fn verify_artifact_inventory(&self, metadata_names: &[&str]) -> io::Result<()> {
         let expected = INPUTS
             .iter()
             .map(|spec| spec.file_name)
-            .chain([
-                KAGEMUSHA_TOPUP_FINALITY_ROSTER_FILE_NAME_V4,
-                MANIFEST_NORITO_FILE_NAME,
-                MANIFEST_NORITO_SHA256_FILE_NAME,
-                MANIFEST_JSON_FILE_NAME,
-                KAGEMUSHA_RECURSIVE_SPEND_RELEASE_ATTESTATION_FILE_NAME_V4,
-                KAGEMUSHA_RECURSIVE_SPEND_BENCHMARK_EVIDENCE_FILE_NAME_V1,
-                KAGEMUSHA_RECURSIVE_SPEND_CRYPTOGRAPHIC_REVIEW_FILE_NAME_V1,
-                PROMOTION_RECORD_FILE_NAME_V4,
-            ])
+            .chain(metadata_names.iter().copied())
             .map(str::to_owned)
             .collect::<BTreeSet<_>>();
         self.verify_inventory(&expected)
@@ -3590,6 +3588,27 @@ mod tests {
         ));
     }
 
+    fn invalid_options(args: &[&str], allowed: &[&str]) -> bool {
+        parse_options(args.iter().map(|arg| (*arg).to_owned()).collect(), allowed).is_err()
+    }
+
+    fn owner_private_tempdir() -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("temporary test root");
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))
+            .expect("owner-private test root");
+        root
+    }
+
+    fn test_publication(root: &tempfile::TempDir) -> (PathBuf, PublicationDirectory) {
+        let path = root.path().join("publication");
+        fs::create_dir(&path).expect("create publication");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+            .expect("owner-private publication");
+        let publication =
+            PublicationDirectory::open_existing(path.clone()).expect("open publication");
+        (path, publication)
+    }
+
     #[test]
     fn embedded_candidate_source_seal_must_be_present_exact_and_canonical() {
         let commit = "a".repeat(40);
@@ -3679,9 +3698,7 @@ mod tests {
 
     #[test]
     fn publication_rejects_a_replaced_staging_directory() {
-        let root = tempfile::tempdir().expect("temporary test root");
-        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))
-            .expect("owner-private test root");
+        let root = owner_private_tempdir();
         let out_dir = root.path().join("published");
         let trusted_parent = TrustedOutputParent::open(&out_dir).expect("open trusted parent");
         let staging_name = std::ffi::OsStr::new("staging");
@@ -3825,15 +3842,8 @@ mod tests {
 
     #[test]
     fn bounded_digest_writer_enforces_cap_and_keeps_anonymous_payload_exact() {
-        let root = tempfile::tempdir().expect("temporary test root");
-        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))
-            .expect("owner-private test root");
-        let publication_path = root.path().join("publication");
-        fs::create_dir(&publication_path).expect("create publication");
-        fs::set_permissions(&publication_path, fs::Permissions::from_mode(0o700))
-            .expect("owner-private publication");
-        let publication = PublicationDirectory::open_existing(publication_path.clone())
-            .expect("open publication");
+        let root = owner_private_tempdir();
+        let (publication_path, publication) = test_publication(&root);
 
         let payload_name = ".bounded-digest-payload.part";
         let mut writer =
@@ -3887,27 +3897,13 @@ mod tests {
 
     #[test]
     fn parser_rejects_unknown_duplicate_and_noncanonical_numbers() {
+        assert!(invalid_options(&["--unknown", "x"], GENERATE_OPTIONS));
+        assert!(invalid_options(
+            &["--out-dir", "a", "--out-dir", "b"],
+            GENERATE_OPTIONS,
+        ));
         assert!(
-            parse_options(["--unknown".to_owned(), "x".to_owned()], GENERATE_OPTIONS,).is_err()
-        );
-        assert!(
-            parse_options(
-                [
-                    "--out-dir".to_owned(),
-                    "a".to_owned(),
-                    "--out-dir".to_owned(),
-                    "b".to_owned(),
-                ],
-                GENERATE_OPTIONS,
-            )
-            .is_err()
-        );
-        assert!(
-            parse_options(
-                ["--release-policy".to_owned(), "policy".to_owned()],
-                GENERATE_OPTIONS,
-            )
-            .is_err(),
+            invalid_options(&["--release-policy", "policy"], GENERATE_OPTIONS,),
             "candidate generation must not accept finalization inputs"
         );
         for obsolete in [
@@ -3916,16 +3912,12 @@ mod tests {
             "--cryptographic-review-sha256",
         ] {
             assert!(
-                parse_options([obsolete.to_owned(), "value".to_owned()], GENERATE_OPTIONS).is_err(),
+                invalid_options(&[obsolete, "value"], GENERATE_OPTIONS),
                 "pre-evidence candidates must reject obsolete option {obsolete}"
             );
         }
         assert!(
-            parse_options(
-                ["--generation".to_owned(), "candidate".to_owned()],
-                FINALIZE_OPTIONS,
-            )
-            .is_err(),
+            invalid_options(&["--generation", "candidate"], FINALIZE_OPTIONS,),
             "finalization must not accept generation inputs"
         );
         assert!(canonical_unsigned_decimal("0"));
@@ -3951,9 +3943,7 @@ mod tests {
 
     #[test]
     fn krv4_framing_is_canonical_and_payload_bound() {
-        let root = tempfile::tempdir().expect("temporary test root");
-        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))
-            .expect("owner-private test root");
+        let root = owner_private_tempdir();
         let payload_path = root.path().join("payload.bin");
         let payload = b"calibrated ParamsIPA fixture bytes";
         fs::write(&payload_path, payload).expect("write payload fixture");
@@ -4008,12 +3998,7 @@ mod tests {
         let header_bytes = norito::to_bytes(&header).expect("encode V4 header");
         let total_size = u64::try_from(8 + 4 + header_bytes.len() + payload.len())
             .expect("small framed test artifact");
-        let publication_path = root.path().join("publication");
-        fs::create_dir(&publication_path).expect("create publication");
-        fs::set_permissions(&publication_path, fs::Permissions::from_mode(0o700))
-            .expect("owner-private publication");
-        let publication = PublicationDirectory::open_existing(publication_path.clone())
-            .expect("open publication");
+        let (publication_path, publication) = test_publication(&root);
         let spec = INPUTS[0];
         let (_, descriptor) = package_artifact(
             &publication,

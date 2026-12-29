@@ -34,8 +34,8 @@ else
   export RUSTFLAGS="-Aunsafe-code"
 fi
 
-echo "+ RUSTFLAGS=\"${RUSTFLAGS}\" cargo test --locked --manifest-path ${CRATE_MANIFEST} --features \"sm sm-ffi-openssl\" --test sm_openssl_smoke $* -- --nocapture"
-if ! cargo test --locked --manifest-path "${CRATE_MANIFEST}" --features "sm sm-ffi-openssl" --test sm_openssl_smoke "$@" -- --nocapture; then
+echo "+ RUSTFLAGS=\"${RUSTFLAGS}\" cargo test --locked --manifest-path ${CRATE_MANIFEST} --features \"sm sm-ffi-openssl\" --test iroha_crypto_group_01 sm_openssl_smoke:: $* -- --nocapture"
+if ! cargo test --locked --manifest-path "${CRATE_MANIFEST}" --features "sm sm-ffi-openssl" --test iroha_crypto_group_01 'sm_openssl_smoke::' "$@" -- --nocapture; then
   if [ -n "${orig_rustflags:-}" ]; then
     export RUSTFLAGS="${orig_rustflags}"
   else

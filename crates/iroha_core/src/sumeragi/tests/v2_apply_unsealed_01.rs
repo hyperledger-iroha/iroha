@@ -81,28 +81,11 @@
         live_merge_publication_persists_application_receipt_before_retry,
         {
             let fixture = ApplyFixture::new();
-            let transaction = fixture
-                .body
-                .external_transactions()
-                .next()
-                .expect("fixture transaction")
-                .clone();
+            let transaction = fixture_transaction(&fixture);
             let (events_sender, _events_receiver) = tokio::sync::broadcast::channel(8);
             let queue = Queue::from_config(QueueConfig::default(), events_sender);
             let journal_dir = tempfile::tempdir().expect("reservation journal directory");
-            queue
-                .install_plan_journal(
-                    journal_dir.path().join("queue-plans.norito"),
-                    1024 * 1024,
-                    true,
-                )
-                .expect("install queue-plan journal");
-            queue
-                .install_lane_reservation_journal(
-                    journal_dir.path().join("lane-reservations.norito"),
-                    1024 * 1024,
-                )
-                .expect("install reservation journal");
+            install_fixture_queue_journals(&queue, journal_dir.path());
             let (reservation, entrypoint) =
                 reserve_transaction_for_test(fixture.state.as_ref(), &queue, transaction);
             let (parent, entry) =
@@ -160,28 +143,11 @@
     );
     v2_apply_test!(committed_merge_reservation_is_finalized_exactly_once, {
         let fixture = ApplyFixture::new();
-        let transaction = fixture
-            .body
-            .external_transactions()
-            .next()
-            .expect("fixture transaction")
-            .clone();
+        let transaction = fixture_transaction(&fixture);
         let (events_sender, _events_receiver) = tokio::sync::broadcast::channel(8);
         let queue = Queue::from_config(QueueConfig::default(), events_sender);
         let journal_dir = tempfile::tempdir().expect("reservation journal directory");
-        queue
-            .install_plan_journal(
-                journal_dir.path().join("queue-plans.norito"),
-                1024 * 1024,
-                true,
-            )
-            .expect("install queue-plan journal");
-        queue
-            .install_lane_reservation_journal(
-                journal_dir.path().join("lane-reservations.norito"),
-                1024 * 1024,
-            )
-            .expect("install reservation journal");
+        install_fixture_queue_journals(&queue, journal_dir.path());
         let (reservation, entrypoint) =
             reserve_transaction_for_test(fixture.state.as_ref(), &queue, transaction);
         let (_parent, entry) =
@@ -227,38 +193,16 @@
             let (events_sender, _events_receiver) = tokio::sync::broadcast::channel(8);
             let queue = Queue::from_config(QueueConfig::default(), events_sender);
             let journal_dir = tempfile::tempdir().expect("reservation journal directory");
-            queue
-                .install_plan_journal(
-                    journal_dir.path().join("queue-plans.norito"),
-                    1024 * 1024,
-                    true,
-                )
-                .expect("install queue-plan journal");
-            queue
-                .install_lane_reservation_journal(
-                    journal_dir.path().join("lane-reservations.norito"),
-                    1024 * 1024,
-                )
-                .expect("install reservation journal");
+            install_fixture_queue_journals(&queue, journal_dir.path());
 
             let owner = Hash::new(b"all-member preflight owner");
             let proposal = Hash::new(b"all-member preflight proposal");
-            let first = fixture
-                .body
-                .external_transactions()
-                .next()
-                .expect("fixture transaction")
-                .clone();
-            let second = TransactionBuilder::new(
-                fixture.context.chain_id.clone(),
-                fixture.service.genesis_account.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(
-                Level::INFO,
+            let first = fixture_transaction(&fixture);
+            let second = fixture_log_transaction(
+                &fixture,
+                &fixture.context,
                 "later committed-group member".to_owned(),
-            )])
-            .sign(fixture.genesis_key.private_key());
+            );
             let members = [first, second]
                 .into_iter()
                 .map(|transaction| {
@@ -279,12 +223,9 @@
                 NonZeroUsize::new(1).expect("committed height"),
             );
 
-            let error = finalize_certified_merge_reservations(
-                fixture.state.as_ref(),
-                &queue,
-                &entry,
-            )
-            .expect_err("a missing later State member must reject before Queue mutation");
+            let error =
+                finalize_certified_merge_reservations(fixture.state.as_ref(), &queue, &entry)
+                    .expect_err("a missing later State member must reject before Queue mutation");
             assert!(matches!(
                 error,
                 V2ReservationLifecycleError::UncommittedMergeTransaction { transaction_hash }
@@ -302,12 +243,8 @@
                 NonZeroUsize::new(1).expect("committed height"),
             );
             assert_eq!(
-                finalize_certified_merge_reservations(
-                    fixture.state.as_ref(),
-                    &queue,
-                    &entry,
-                )
-                .expect("retry exact fully committed group"),
+                finalize_certified_merge_reservations(fixture.state.as_ref(), &queue, &entry,)
+                    .expect("retry exact fully committed group"),
                 2
             );
             assert!(queue.live_lane_reservations().is_empty());
@@ -316,28 +253,11 @@
 
     v2_apply_test!(committed_merge_reservation_rejects_bare_norito, {
         let fixture = ApplyFixture::new();
-        let transaction = fixture
-            .body
-            .external_transactions()
-            .next()
-            .expect("fixture transaction")
-            .clone();
+        let transaction = fixture_transaction(&fixture);
         let (events_sender, _events_receiver) = tokio::sync::broadcast::channel(8);
         let queue = Queue::from_config(QueueConfig::default(), events_sender);
         let journal_dir = tempfile::tempdir().expect("reservation journal directory");
-        queue
-            .install_plan_journal(
-                journal_dir.path().join("queue-plans.norito"),
-                1024 * 1024,
-                true,
-            )
-            .expect("install queue-plan journal");
-        queue
-            .install_lane_reservation_journal(
-                journal_dir.path().join("lane-reservations.norito"),
-                1024 * 1024,
-            )
-            .expect("install reservation journal");
+        install_fixture_queue_journals(&queue, journal_dir.path());
         let (reservation, entrypoint) =
             reserve_transaction_for_test(fixture.state.as_ref(), &queue, transaction);
         let (_parent, mut entry) =
@@ -382,26 +302,17 @@
         startup_reconciliation_consumes_replayed_committed_merge_reservation,
         {
             let fixture = ApplyFixture::new();
-            let transaction = fixture
-                .body
-                .external_transactions()
-                .next()
-                .expect("fixture transaction")
-                .clone();
+            let transaction = fixture_transaction(&fixture);
             let (events_sender, _events_receiver) = tokio::sync::broadcast::channel(8);
             let journal_dir = tempfile::tempdir().expect("reservation journal directory");
             let journal_path = journal_dir.path().join("lane-reservations.norito");
             let first_queue = Queue::from_config(QueueConfig::default(), events_sender.clone());
-            first_queue
-                .install_plan_journal(
-                    journal_dir.path().join("queue-plans.norito"),
-                    1024 * 1024,
-                    true,
-                )
-                .expect("install first-process queue-plan journal");
-            first_queue
-                .install_lane_reservation_journal(&journal_path, 1024 * 1024)
-                .expect("install first-process reservation journal");
+            install_test_queue_journals(
+                &first_queue,
+                journal_dir.path(),
+                "install first-process queue-plan journal",
+                "install first-process reservation journal",
+            );
             let (reservation, entrypoint) =
                 reserve_transaction_for_test(fixture.state.as_ref(), &first_queue, transaction);
             let (parent, entry) =
@@ -493,36 +404,14 @@
             let (events_sender, _events_receiver) = tokio::sync::broadcast::channel(8);
             let queue = Queue::from_config(QueueConfig::default(), events_sender);
             let journal_dir = tempfile::tempdir().expect("reservation journal directory");
-            queue
-                .install_plan_journal(
-                    journal_dir.path().join("queue-plans.norito"),
-                    1024 * 1024,
-                    true,
-                )
-                .expect("install queue-plan journal");
-            queue
-                .install_lane_reservation_journal(
-                    journal_dir.path().join("lane-reservations.norito"),
-                    1024 * 1024,
-                )
-                .expect("install reservation journal");
+            install_fixture_queue_journals(&queue, journal_dir.path());
 
-            let first_transaction = fixture
-                .body
-                .external_transactions()
-                .next()
-                .expect("fixture transaction")
-                .clone();
-            let second_transaction = TransactionBuilder::new(
-                fixture.context.chain_id.clone(),
-                fixture.service.genesis_account.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(
-                Level::INFO,
+            let first_transaction = fixture_transaction(&fixture);
+            let second_transaction = fixture_log_transaction(
+                &fixture,
+                &fixture.context,
                 "malformed later startup group".to_owned(),
-            )])
-            .sign(fixture.genesis_key.private_key());
+            );
             let (first, first_entrypoint) = reserve_transaction_for_test_with_identity(
                 fixture.state.as_ref(),
                 &queue,
@@ -588,42 +477,23 @@
         let (events_sender, _events_receiver) = tokio::sync::broadcast::channel(8);
         let queue = Queue::from_config(QueueConfig::default(), events_sender);
         let journal_dir = tempfile::tempdir().expect("committed suffix journal directory");
-        queue
-            .install_plan_journal(
-                journal_dir.path().join("queue-plans.norito"),
-                1024 * 1024,
-                true,
-            )
-            .expect("install committed suffix QueuePlan journal");
-        queue
-            .install_lane_reservation_journal(
-                journal_dir.path().join("lane-reservations.norito"),
-                1024 * 1024,
-            )
-            .expect("install committed suffix reservation journal");
+        install_test_queue_journals(
+            &queue,
+            journal_dir.path(),
+            "install committed suffix QueuePlan journal",
+            "install committed suffix reservation journal",
+        );
         let owner = Hash::new(b"committed suffix owner");
         let proposal = Hash::new(b"committed suffix proposal");
-        let transactions = std::iter::once(
-            fixture
-                .body
-                .external_transactions()
-                .next()
-                .expect("fixture transaction")
-                .clone(),
-        )
-        .chain((1_u8..=2).map(|index| {
-            TransactionBuilder::new(
-                fixture.context.chain_id.clone(),
-                fixture.service.genesis_account.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(
-                Level::INFO,
-                format!("committed suffix transaction {index}"),
-            )])
-            .sign(fixture.genesis_key.private_key())
-        }))
-        .collect::<Vec<_>>();
+        let transactions = std::iter::once(fixture_transaction(&fixture))
+            .chain((1_u8..=2).map(|index| {
+                fixture_log_transaction(
+                    &fixture,
+                    &fixture.context,
+                    format!("committed suffix transaction {index}"),
+                )
+            }))
+            .collect::<Vec<_>>();
         let members = transactions
             .into_iter()
             .map(|transaction| {
@@ -695,66 +565,42 @@
             let (events_sender, _events_receiver) = tokio::sync::broadcast::channel(8);
             let queue = Queue::from_config(QueueConfig::default(), events_sender);
             let journal_dir = tempfile::tempdir().expect("mixed commit barrier journal directory");
-            queue
-                .install_plan_journal(
-                    journal_dir.path().join("queue-plans.norito"),
-                    1024 * 1024,
-                    true,
-                )
-                .expect("install mixed commit barrier QueuePlan journal");
-            queue
-                .install_lane_reservation_journal(
-                    journal_dir.path().join("lane-reservations.norito"),
-                    1024 * 1024,
-                )
-                .expect("install mixed commit barrier reservation journal");
+            install_test_queue_journals(
+                &queue,
+                journal_dir.path(),
+                "install mixed commit barrier QueuePlan journal",
+                "install mixed commit barrier reservation journal",
+            );
             let first_owner = Hash::new(b"mixed commit barrier first owner");
             let first_proposal = Hash::new(b"mixed commit barrier first proposal");
-            let first_transactions = std::iter::once(
-                fixture
-                    .body
-                    .external_transactions()
-                    .next()
-                    .expect("fixture transaction")
-                    .clone(),
-            )
-            .chain((1_u8..=2).map(|index| {
-                TransactionBuilder::new(
-                    fixture.context.chain_id.clone(),
-                    fixture.service.genesis_account.clone(),
-                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                )
-                .with_instructions([Log::new(
-                    Level::INFO,
-                    format!("mixed commit barrier member {index}"),
-                )])
-                .sign(fixture.genesis_key.private_key())
-            }))
-            .map(|transaction| {
-                let (key, entrypoint) = reserve_transaction_for_test_with_identity(
-                    fixture.state.as_ref(),
-                    &queue,
-                    transaction,
-                    first_owner,
-                    first_proposal,
-                );
-                (entrypoint, key)
-            })
-            .collect::<Vec<_>>();
+            let first_transactions = std::iter::once(fixture_transaction(&fixture))
+                .chain((1_u8..=2).map(|index| {
+                    fixture_log_transaction(
+                        &fixture,
+                        &fixture.context,
+                        format!("mixed commit barrier member {index}"),
+                    )
+                }))
+                .map(|transaction| {
+                    let (key, entrypoint) = reserve_transaction_for_test_with_identity(
+                        fixture.state.as_ref(),
+                        &queue,
+                        transaction,
+                        first_owner,
+                        first_proposal,
+                    );
+                    (entrypoint, key)
+                })
+                .collect::<Vec<_>>();
             let first_keys = first_transactions
                 .iter()
                 .map(|(_, key)| *key)
                 .collect::<Vec<_>>();
-            let later_transaction = TransactionBuilder::new(
-                fixture.context.chain_id.clone(),
-                fixture.service.genesis_account.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(
-                Level::INFO,
+            let later_transaction = fixture_log_transaction(
+                &fixture,
+                &fixture.context,
                 "mixed commit barrier malformed later group".to_owned(),
-            )])
-            .sign(fixture.genesis_key.private_key());
+            );
             let (later_key, _) = reserve_transaction_for_test_with_identity(
                 fixture.state.as_ref(),
                 &queue,
@@ -826,45 +672,31 @@
         let journal_dir = tempfile::tempdir().expect("replayed commit barrier journal directory");
         let plan_path = journal_dir.path().join("queue-plans.norito");
         let reservation_path = journal_dir.path().join("lane-reservations.norito");
-        queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("install replayed commit barrier QueuePlan journal");
-        queue
-            .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
-            .expect("install replayed commit barrier reservation journal");
+        install_test_queue_journals(
+            &queue,
+            journal_dir.path(),
+            "install replayed commit barrier QueuePlan journal",
+            "install replayed commit barrier reservation journal",
+        );
         let owner = Hash::new(b"replayed commit barrier owner");
         let proposal = Hash::new(b"replayed commit barrier proposal");
-        let transactions = std::iter::once(
-            fixture
-                .body
-                .external_transactions()
-                .next()
-                .expect("fixture transaction")
-                .clone(),
-        )
-        .chain(std::iter::once(
-            TransactionBuilder::new(
-                fixture.context.chain_id.clone(),
-                fixture.service.genesis_account.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(
-                Level::INFO,
+        let transactions = std::iter::once(fixture_transaction(&fixture))
+            .chain(std::iter::once(fixture_log_transaction(
+                &fixture,
+                &fixture.context,
                 "replayed commit barrier live suffix".to_owned(),
-            )])
-            .sign(fixture.genesis_key.private_key()),
-        ))
-        .map(|transaction| {
-            let (key, entrypoint) = reserve_transaction_for_test_with_identity(
-                fixture.state.as_ref(),
-                &queue,
-                transaction,
-                owner,
-                proposal,
-            );
-            (entrypoint, key)
-        })
-        .collect::<Vec<_>>();
+            )))
+            .map(|transaction| {
+                let (key, entrypoint) = reserve_transaction_for_test_with_identity(
+                    fixture.state.as_ref(),
+                    &queue,
+                    transaction,
+                    owner,
+                    proposal,
+                );
+                (entrypoint, key)
+            })
+            .collect::<Vec<_>>();
         let keys = transactions.iter().map(|(_, key)| *key).collect::<Vec<_>>();
         queue
             .commit_lane_reservation_group_prefix_for_test(&keys, 1)
@@ -928,19 +760,12 @@
             let (events_sender, _events_receiver) = tokio::sync::broadcast::channel(8);
             let queue = Arc::new(Queue::from_config(QueueConfig::default(), events_sender));
             let journal_dir = tempfile::tempdir().expect("partial-state journal directory");
-            queue
-                .install_plan_journal(
-                    journal_dir.path().join("queue-plans.norito"),
-                    1024 * 1024,
-                    true,
-                )
-                .expect("install partial-state queue-plan journal");
-            queue
-                .install_lane_reservation_journal(
-                    journal_dir.path().join("lane-reservations.norito"),
-                    1024 * 1024,
-                )
-                .expect("install partial-state reservation journal");
+            install_test_queue_journals(
+                queue.as_ref(),
+                journal_dir.path(),
+                "install partial-state queue-plan journal",
+                "install partial-state reservation journal",
+            );
             let (payload, _) = reserve_autonomous_crash_batch(&fixture, &queue, &producer);
             let keys = payload.reservation_keys.clone();
             fixture.state.record_direct_committed_transactions(
@@ -983,19 +808,12 @@
         let (events_sender, _events_receiver) = tokio::sync::broadcast::channel(8);
         let queue = Arc::new(Queue::from_config(QueueConfig::default(), events_sender));
         let journal_dir = tempfile::tempdir().expect("strict-absence journal directory");
-        queue
-            .install_plan_journal(
-                journal_dir.path().join("queue-plans.norito"),
-                1024 * 1024,
-                true,
-            )
-            .expect("install strict-absence queue-plan journal");
-        queue
-            .install_lane_reservation_journal(
-                journal_dir.path().join("lane-reservations.norito"),
-                1024 * 1024,
-            )
-            .expect("install strict-absence reservation journal");
+        install_test_queue_journals(
+            queue.as_ref(),
+            journal_dir.path(),
+            "install strict-absence queue-plan journal",
+            "install strict-absence reservation journal",
+        );
         let (payload, mut expected_fifo) =
             reserve_autonomous_crash_batch(&fixture, &queue, &producer);
         let descriptor = &payload.origin_proposal.descriptor;
@@ -1029,16 +847,11 @@
             if queue.live_lane_reservations() != fifo_keys {
                 break;
             }
-            let transaction = TransactionBuilder::new(
-                fixture.context.chain_id.clone(),
-                fixture.service.genesis_account.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(
-                Level::INFO,
+            let transaction = fixture_log_transaction(
+                &fixture,
+                &fixture.context,
                 format!("strict FIFO digest-order discriminator {index}"),
-            )])
-            .sign(fixture.genesis_key.private_key());
+            );
             expected_fifo.push(transaction.hash());
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(transaction));
             let routing_plan = queue
@@ -1134,19 +947,12 @@
             let (events_sender, _events_receiver) = tokio::sync::broadcast::channel(8);
             let queue = Arc::new(Queue::from_config(QueueConfig::default(), events_sender));
             let journal_dir = tempfile::tempdir().expect("pruned-carrier journal directory");
-            queue
-                .install_plan_journal(
-                    journal_dir.path().join("queue-plans.norito"),
-                    1024 * 1024,
-                    true,
-                )
-                .expect("install pruned-carrier queue-plan journal");
-            queue
-                .install_lane_reservation_journal(
-                    journal_dir.path().join("lane-reservations.norito"),
-                    1024 * 1024,
-                )
-                .expect("install pruned-carrier reservation journal");
+            install_test_queue_journals(
+                queue.as_ref(),
+                journal_dir.path(),
+                "install pruned-carrier queue-plan journal",
+                "install pruned-carrier reservation journal",
+            );
             let (payload, _) = reserve_autonomous_crash_batch(&fixture, &queue, &producer);
             let descriptor = &payload.origin_proposal.descriptor;
             fixture
@@ -1293,12 +1099,12 @@
         let journal_dir = tempfile::tempdir().expect("canonical autonomous journal directory");
         let plan_path = journal_dir.path().join("queue-plans.norito");
         let reservation_path = journal_dir.path().join("lane-reservations.norito");
-        queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("install canonical autonomous queue-plan journal");
-        queue
-            .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
-            .expect("install canonical autonomous reservation journal");
+        install_test_queue_journals(
+            queue.as_ref(),
+            journal_dir.path(),
+            "install canonical autonomous queue-plan journal",
+            "install canonical autonomous reservation journal",
+        );
         let (payload, _) =
             reserve_canonical_successor_autonomous_batch(&fixture, &queue, &context, 2);
         let descriptor = &payload.origin_proposal.descriptor;
@@ -1400,24 +1206,19 @@
         let journal_dir = tempfile::tempdir().expect("current autonomous journal directory");
         let plan_path = journal_dir.path().join("queue-plans.norito");
         let reservation_path = journal_dir.path().join("lane-reservations.norito");
-        queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("install current autonomous QueuePlan journal");
-        queue
-            .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
-            .expect("install current autonomous reservation journal");
+        install_test_queue_journals(
+            queue.as_ref(),
+            journal_dir.path(),
+            "install current autonomous QueuePlan journal",
+            "install current autonomous reservation journal",
+        );
         let (payload, _) =
             reserve_canonical_successor_autonomous_batch(&fixture, &queue, &context, 2);
-        let unreserved_transaction = TransactionBuilder::new(
-            fixture.context.chain_id.clone(),
-            fixture.service.genesis_account.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(
-            Level::INFO,
+        let unreserved_transaction = fixture_log_transaction(
+            &fixture,
+            &fixture.context,
             "current recovery startup-gate probe".to_owned(),
-        )])
-        .sign(fixture.genesis_key.private_key());
+        );
         let unreserved_hash = unreserved_transaction.hash();
         let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(unreserved_transaction));
         let routing_plan = queue
@@ -1538,12 +1339,12 @@
             let journal_dir = tempfile::tempdir().expect("historical autonomous journal directory");
             let plan_path = journal_dir.path().join("queue-plans.norito");
             let reservation_path = journal_dir.path().join("lane-reservations.norito");
-            queue
-                .install_plan_journal(&plan_path, 1024 * 1024, true)
-                .expect("install historical autonomous queue-plan journal");
-            queue
-                .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
-                .expect("install historical autonomous reservation journal");
+            install_test_queue_journals(
+                queue.as_ref(),
+                journal_dir.path(),
+                "install historical autonomous queue-plan journal",
+                "install historical autonomous reservation journal",
+            );
             let (payload, _) =
                 reserve_canonical_successor_autonomous_batch(&fixture, &queue, &context, 2);
             let descriptor = &payload.origin_proposal.descriptor;
@@ -1751,19 +1552,12 @@
         let (events_sender, _events_receiver) = tokio::sync::broadcast::channel(8);
         let queue = Arc::new(Queue::from_config(QueueConfig::default(), events_sender));
         let journal_dir = tempfile::tempdir().expect("pending-split journal directory");
-        queue
-            .install_plan_journal(
-                journal_dir.path().join("queue-plans.norito"),
-                1024 * 1024,
-                true,
-            )
-            .expect("install pending-split queue-plan journal");
-        queue
-            .install_lane_reservation_journal(
-                journal_dir.path().join("lane-reservations.norito"),
-                1024 * 1024,
-            )
-            .expect("install pending-split reservation journal");
+        install_test_queue_journals(
+            queue.as_ref(),
+            journal_dir.path(),
+            "install pending-split queue-plan journal",
+            "install pending-split reservation journal",
+        );
         let (_payload, _) = reserve_autonomous_crash_batch(&fixture, &queue, &producer);
         let group = queue
             .lane_reservation_reconciliation_snapshot()
@@ -1812,19 +1606,12 @@
         let (events_sender, _events_receiver) = tokio::sync::broadcast::channel(8);
         let queue = Arc::new(Queue::from_config(QueueConfig::default(), events_sender));
         let journal_dir = tempfile::tempdir().expect("committed-split journal directory");
-        queue
-            .install_plan_journal(
-                journal_dir.path().join("queue-plans.norito"),
-                1024 * 1024,
-                true,
-            )
-            .expect("install committed-split queue-plan journal");
-        queue
-            .install_lane_reservation_journal(
-                journal_dir.path().join("lane-reservations.norito"),
-                1024 * 1024,
-            )
-            .expect("install committed-split reservation journal");
+        install_test_queue_journals(
+            queue.as_ref(),
+            journal_dir.path(),
+            "install committed-split queue-plan journal",
+            "install committed-split reservation journal",
+        );
         let (_payload, _) = reserve_autonomous_crash_batch(&fixture, &queue, &producer);
         let group = queue
             .lane_reservation_reconciliation_snapshot()
@@ -1857,19 +1644,12 @@
             let (events_sender, _events_receiver) = tokio::sync::broadcast::channel(8);
             let queue = Arc::new(Queue::from_config(QueueConfig::default(), events_sender));
             let journal_dir = tempfile::tempdir().expect("canonical-overlap journal directory");
-            queue
-                .install_plan_journal(
-                    journal_dir.path().join("queue-plans.norito"),
-                    1024 * 1024,
-                    true,
-                )
-                .expect("install canonical-overlap queue-plan journal");
-            queue
-                .install_lane_reservation_journal(
-                    journal_dir.path().join("lane-reservations.norito"),
-                    1024 * 1024,
-                )
-                .expect("install canonical-overlap reservation journal");
+            install_test_queue_journals(
+                queue.as_ref(),
+                journal_dir.path(),
+                "install canonical-overlap queue-plan journal",
+                "install canonical-overlap reservation journal",
+            );
             let (mut substituted, _) = reserve_autonomous_crash_batch(&fixture, &queue, &producer);
             let snapshot = queue
                 .lane_reservation_reconciliation_snapshot()
@@ -2854,13 +2634,14 @@
         {
             let fixture = ApplyFixture::new();
             let mut certificate = fixture.task.certificate().clone();
-            certificate.execution_commitment = wire::ExecutionCommitment::without_topups_or_merge_carrier(
-                Hash::new(b"wrong parent state"),
-                Hash::new(b"wrong post state"),
-                Hash::new(b"wrong ordinary writes"),
-                1,
-                Hash::new(b"wrong executed block wire"),
-            );
+            certificate.execution_commitment =
+                wire::ExecutionCommitment::without_topups_or_merge_carrier(
+                    Hash::new(b"wrong parent state"),
+                    Hash::new(b"wrong post state"),
+                    Hash::new(b"wrong ordinary writes"),
+                    1,
+                    Hash::new(b"wrong executed block wire"),
+                );
             let task = ApplyTask::for_test(
                 2,
                 fixture.task.tag(),
@@ -2874,9 +2655,7 @@
                 fixture.service.execute(&fixture.context, &mut store, &task),
                 Err(V2ApplyError::ExecutionCommitmentMismatch)
             ));
-            assert_eq!(fixture.state.committed_height(), 0);
-            assert_eq!(fixture.kura.exact_durable_blocks_count().unwrap(), 0);
-            fixture.assert_no_post_apply_sidecars();
+            fixture.assert_no_apply_mutation();
         }
     );
 

@@ -830,6 +830,41 @@ mod test {
             .to_bytes()
     }
 
+    fn assert_public_key_parse_cache_stats(hits: usize, misses: usize, inserts: usize) {
+        assert_eq!(
+            public_key_parse_cache_stats_for_tests(),
+            PublicKeyParseCacheStats {
+                hits,
+                misses,
+                inserts,
+            }
+        );
+    }
+
+    fn assert_public_key_rejected(bytes: &[u8], expected_fragment: &str) {
+        let err = Ed25519Sha512::parse_public_key(bytes).unwrap_err();
+        assert!(
+            err.0.contains(expected_fragment),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    fn assert_cached_public_key_rejection(
+        bytes: &[u8; 32],
+        first_error: &str,
+        cached_error: &str,
+        expected_fragment: &str,
+    ) {
+        let first = Ed25519Sha512::parse_public_key(bytes).expect_err(first_error);
+        let second = Ed25519Sha512::parse_public_key(bytes).expect_err(cached_error);
+        assert_eq!(first, second);
+        assert!(
+            second.0.contains(expected_fragment),
+            "unexpected error: {second:?}"
+        );
+        assert_public_key_parse_cache_stats(1, 1, 1);
+    }
+
     #[cfg(feature = "rand")]
     struct FixedTryRng {
         byte: u8,
@@ -1131,72 +1166,32 @@ mod test {
 
         let first = Ed25519Sha512::parse_public_key(&bytes).expect("first parse succeeds");
         assert_eq!(first.to_bytes(), bytes);
-        assert_eq!(
-            public_key_parse_cache_stats_for_tests(),
-            PublicKeyParseCacheStats {
-                hits: 0,
-                misses: 1,
-                inserts: 1,
-            }
-        );
+        assert_public_key_parse_cache_stats(0, 1, 1);
 
         let second = Ed25519Sha512::parse_public_key(&bytes).expect("cached parse succeeds");
         assert_eq!(second.to_bytes(), bytes);
-        assert_eq!(
-            public_key_parse_cache_stats_for_tests(),
-            PublicKeyParseCacheStats {
-                hits: 1,
-                misses: 1,
-                inserts: 1,
-            }
-        );
+        assert_public_key_parse_cache_stats(1, 1, 1);
     }
 
     #[test]
     fn parse_public_key_cache_stores_non_canonical_rejections() {
         reset_public_key_parse_cache_for_tests();
-
-        let first = Ed25519Sha512::parse_public_key(&ED25519_NON_CANONICAL_IDENTITY)
-            .expect_err("non-canonical public key must be rejected");
-        let second = Ed25519Sha512::parse_public_key(&ED25519_NON_CANONICAL_IDENTITY)
-            .expect_err("cached non-canonical public key must be rejected");
-        assert_eq!(first, second);
-        assert!(
-            second.0.contains("non-canonical"),
-            "unexpected error: {second:?}"
-        );
-
-        assert_eq!(
-            public_key_parse_cache_stats_for_tests(),
-            PublicKeyParseCacheStats {
-                hits: 1,
-                misses: 1,
-                inserts: 1,
-            }
+        assert_cached_public_key_rejection(
+            &ED25519_NON_CANONICAL_IDENTITY,
+            "non-canonical public key must be rejected",
+            "cached non-canonical public key must be rejected",
+            "non-canonical",
         );
     }
 
     #[test]
     fn parse_public_key_cache_stores_weak_key_rejections() {
         reset_public_key_parse_cache_for_tests();
-
-        let first = Ed25519Sha512::parse_public_key(&ED25519_SMALL_ORDER_POINT)
-            .expect_err("weak public key must be rejected");
-        let second = Ed25519Sha512::parse_public_key(&ED25519_SMALL_ORDER_POINT)
-            .expect_err("cached weak public key must be rejected");
-        assert_eq!(first, second);
-        assert!(
-            second.0.contains("small-order"),
-            "unexpected error: {second:?}"
-        );
-
-        assert_eq!(
-            public_key_parse_cache_stats_for_tests(),
-            PublicKeyParseCacheStats {
-                hits: 1,
-                misses: 1,
-                inserts: 1,
-            }
+        assert_cached_public_key_rejection(
+            &ED25519_SMALL_ORDER_POINT,
+            "weak public key must be rejected",
+            "cached weak public key must be rejected",
+            "small-order",
         );
     }
 
@@ -1204,47 +1199,22 @@ mod test {
     fn parse_public_key_cache_stores_mixed_torsion_rejections() {
         reset_public_key_parse_cache_for_tests();
         let mixed = mixed_torsion_public_key();
-
-        let first = Ed25519Sha512::parse_public_key(&mixed)
-            .expect_err("mixed-torsion public key must be rejected");
-        let second = Ed25519Sha512::parse_public_key(&mixed)
-            .expect_err("cached mixed-torsion public key must be rejected");
-        assert_eq!(first, second);
-        assert!(
-            second.0.contains("prime-order subgroup"),
-            "unexpected error: {second:?}"
-        );
-        assert_eq!(
-            public_key_parse_cache_stats_for_tests(),
-            PublicKeyParseCacheStats {
-                hits: 1,
-                misses: 1,
-                inserts: 1,
-            }
+        assert_cached_public_key_rejection(
+            &mixed,
+            "mixed-torsion public key must be rejected",
+            "cached mixed-torsion public key must be rejected",
+            "prime-order subgroup",
         );
     }
 
     #[test]
     fn parse_public_key_cache_stores_decompression_rejections() {
         reset_public_key_parse_cache_for_tests();
-
-        let first = Ed25519Sha512::parse_public_key(&ED25519_INVALID_ENCODING)
-            .expect_err("invalid public key encoding must be rejected");
-        let second = Ed25519Sha512::parse_public_key(&ED25519_INVALID_ENCODING)
-            .expect_err("cached invalid public key encoding must be rejected");
-        assert_eq!(first, second);
-        assert!(
-            second.0.contains("invalid ed25519 public key encoding"),
-            "unexpected error: {second:?}"
-        );
-
-        assert_eq!(
-            public_key_parse_cache_stats_for_tests(),
-            PublicKeyParseCacheStats {
-                hits: 1,
-                misses: 1,
-                inserts: 1,
-            }
+        assert_cached_public_key_rejection(
+            &ED25519_INVALID_ENCODING,
+            "invalid public key encoding must be rejected",
+            "cached invalid public key encoding must be rejected",
+            "invalid ed25519 public key encoding",
         );
     }
 
@@ -1344,28 +1314,14 @@ mod test {
             crate::PublicKeyFull::Ed25519(parsed) => assert_eq!(parsed.to_bytes(), pk.to_bytes()),
             _ => panic!("compact Ed25519 key converted to a non-Ed25519 full key"),
         }
-        assert_eq!(
-            public_key_parse_cache_stats_for_tests(),
-            PublicKeyParseCacheStats {
-                hits: 0,
-                misses: 1,
-                inserts: 1,
-            }
-        );
+        assert_public_key_parse_cache_stats(0, 1, 1);
 
         let second = crate::PublicKeyFull::try_from(&compact).expect("compact key converts");
         match second {
             crate::PublicKeyFull::Ed25519(parsed) => assert_eq!(parsed.to_bytes(), pk.to_bytes()),
             _ => panic!("compact Ed25519 key converted to a non-Ed25519 full key"),
         }
-        assert_eq!(
-            public_key_parse_cache_stats_for_tests(),
-            PublicKeyParseCacheStats {
-                hits: 1,
-                misses: 1,
-                inserts: 1,
-            }
-        );
+        assert_public_key_parse_cache_stats(1, 1, 1);
     }
 
     #[cfg(feature = "ecc-batch")]
@@ -1555,37 +1511,31 @@ mod test {
 
     #[test]
     fn parse_public_key_rejects_small_order() {
-        let err = Ed25519Sha512::parse_public_key(&ED25519_SMALL_ORDER_POINT).unwrap_err();
-        assert!(err.0.contains("small-order"), "unexpected error: {err:?}");
+        assert_public_key_rejected(&ED25519_SMALL_ORDER_POINT, "small-order");
     }
 
     #[test]
     fn parse_public_key_rejects_mixed_torsion_point() {
         let mixed = mixed_torsion_public_key();
-        let err = Ed25519Sha512::parse_public_key(&mixed).unwrap_err();
-        assert!(
-            err.0.contains("prime-order subgroup"),
-            "unexpected error: {err:?}"
-        );
+        assert_public_key_rejected(&mixed, "prime-order subgroup");
     }
 
     #[test]
     fn parse_public_key_rejects_all_zero_material() {
-        let err = Ed25519Sha512::parse_public_key(&[0u8; 32]).unwrap_err();
-        assert!(err.0.contains("all zero"), "unexpected error: {err:?}");
+        assert_public_key_rejected(&[0u8; 32], "all zero");
     }
 
     #[test]
     fn parse_public_key_rejects_non_canonical_encoding() {
-        let err = Ed25519Sha512::parse_public_key(&ED25519_NON_CANONICAL_IDENTITY).unwrap_err();
-        assert!(err.0.contains("non-canonical"), "unexpected error: {err:?}");
+        assert_public_key_rejected(&ED25519_NON_CANONICAL_IDENTITY, "non-canonical");
     }
 
     #[test]
     fn parse_public_key_rejects_non_canonical_non_small_order_encoding() {
-        let err = Ed25519Sha512::parse_public_key(&ED25519_NON_CANONICAL_NON_SMALL_ORDER_POINT)
-            .unwrap_err();
-        assert!(err.0.contains("non-canonical"), "unexpected error: {err:?}");
+        assert_public_key_rejected(
+            &ED25519_NON_CANONICAL_NON_SMALL_ORDER_POINT,
+            "non-canonical",
+        );
     }
 
     #[test]
@@ -1620,7 +1570,10 @@ mod test {
             .expect("batch verify ok rev");
     }
 
-    fn ed25519_batch_fixture() -> Vec<(Vec<u8>, Vec<u8>, PublicKey)> {
+    type BatchFixtureEntry = (Vec<u8>, Vec<u8>, PublicKey);
+    type BatchFixture = Vec<BatchFixtureEntry>;
+
+    fn ed25519_batch_fixture() -> BatchFixture {
         (0u8..5)
             .map(|idx| {
                 let seed = [idx.saturating_add(1); 32];
@@ -1632,7 +1585,7 @@ mod test {
             .collect()
     }
 
-    fn ed25519_hash_message_batch_fixture() -> Vec<(Vec<u8>, Vec<u8>, PublicKey)> {
+    fn ed25519_hash_message_batch_fixture() -> BatchFixture {
         (0u8..5)
             .map(|idx| {
                 let seed = [idx.saturating_add(11); 32];
@@ -1644,75 +1597,70 @@ mod test {
             .collect()
     }
 
+    fn batch_slices(triples: &[BatchFixtureEntry]) -> (Vec<&[u8]>, Vec<&[u8]>) {
+        (
+            triples
+                .iter()
+                .map(|(message, _, _)| message.as_slice())
+                .collect(),
+            triples
+                .iter()
+                .map(|(_, signature, _)| signature.as_slice())
+                .collect(),
+        )
+    }
+
+    fn batch_public_keys(triples: &[BatchFixtureEntry]) -> Vec<PublicKey> {
+        triples
+            .iter()
+            .map(|(_, _, public_key)| *public_key)
+            .collect()
+    }
+
+    fn checked_batch_public_keys(
+        triples: &[BatchFixtureEntry],
+    ) -> Vec<crate::Ed25519ParsedPublicKey> {
+        triples
+            .iter()
+            .map(|(_, _, public_key)| {
+                crate::ed25519_parse_public_key(public_key.as_bytes()).expect("parse key")
+            })
+            .collect()
+    }
+
+    fn raw_batch_public_keys(triples: &[BatchFixtureEntry]) -> Vec<&[u8]> {
+        triples
+            .iter()
+            .map(|(_, _, public_key)| public_key.as_bytes().as_slice())
+            .collect()
+    }
+
+    fn verify_batch_fixture(triples: &[BatchFixtureEntry], seed: [u8; 32]) -> Result<(), Error> {
+        let (messages, signatures) = batch_slices(triples);
+        let public_keys = batch_public_keys(triples);
+        Ed25519Sha512::verify_batch_preparsed_deterministic(
+            &messages,
+            &signatures,
+            &public_keys,
+            seed,
+        )
+    }
+
     #[test]
     fn ed25519_batch_preparsed_valid_and_reordered_inputs_pass() {
         let triples = ed25519_batch_fixture();
-        let messages = triples
-            .iter()
-            .map(|(message, _, _)| message.as_slice())
-            .collect::<Vec<_>>();
-        let signatures = triples
-            .iter()
-            .map(|(_, signature, _)| signature.as_slice())
-            .collect::<Vec<_>>();
-        let public_keys = triples
-            .iter()
-            .map(|(_, _, public_key)| *public_key)
-            .collect::<Vec<_>>();
-        Ed25519Sha512::verify_batch_preparsed_deterministic(
-            &messages,
-            &signatures,
-            &public_keys,
-            [0x33; 32],
-        )
-        .expect("valid preparsed batch");
+        verify_batch_fixture(&triples, [0x33; 32]).expect("valid preparsed batch");
 
         let reordered = triples.into_iter().rev().collect::<Vec<_>>();
-        let messages = reordered
-            .iter()
-            .map(|(message, _, _)| message.as_slice())
-            .collect::<Vec<_>>();
-        let signatures = reordered
-            .iter()
-            .map(|(_, signature, _)| signature.as_slice())
-            .collect::<Vec<_>>();
-        let public_keys = reordered
-            .iter()
-            .map(|(_, _, public_key)| *public_key)
-            .collect::<Vec<_>>();
-        Ed25519Sha512::verify_batch_preparsed_deterministic(
-            &messages,
-            &signatures,
-            &public_keys,
-            [0x44; 32],
-        )
-        .expect("reordered valid preparsed batch");
+        verify_batch_fixture(&reordered, [0x44; 32]).expect("reordered valid preparsed batch");
     }
 
     #[test]
     fn ed25519_batch_preparsed_invalid_signature_rejected() {
         let mut triples = ed25519_batch_fixture();
         triples[2].1[0] ^= 0x80;
-        let messages = triples
-            .iter()
-            .map(|(message, _, _)| message.as_slice())
-            .collect::<Vec<_>>();
-        let signatures = triples
-            .iter()
-            .map(|(_, signature, _)| signature.as_slice())
-            .collect::<Vec<_>>();
-        let public_keys = triples
-            .iter()
-            .map(|(_, _, public_key)| *public_key)
-            .collect::<Vec<_>>();
-
-        let err = Ed25519Sha512::verify_batch_preparsed_deterministic(
-            &messages,
-            &signatures,
-            &public_keys,
-            [0x55; 32],
-        )
-        .expect_err("tampered signature must fail");
+        let err =
+            verify_batch_fixture(&triples, [0x55; 32]).expect_err("tampered signature must fail");
         assert_eq!(err, Error::BadSignature);
     }
 
@@ -1758,26 +1706,8 @@ mod test {
         reset_batch_cache_counters_for_tests();
         let mut triples = ed25519_batch_fixture();
         triples[0].1[..32].copy_from_slice(&ED25519_SMALL_ORDER_POINT);
-        let messages = triples
-            .iter()
-            .map(|(message, _, _)| message.as_slice())
-            .collect::<Vec<_>>();
-        let signatures = triples
-            .iter()
-            .map(|(_, signature, _)| signature.as_slice())
-            .collect::<Vec<_>>();
-        let public_keys = triples
-            .iter()
-            .map(|(_, _, public_key)| *public_key)
-            .collect::<Vec<_>>();
-
-        let err = Ed25519Sha512::verify_batch_preparsed_deterministic(
-            &messages,
-            &signatures,
-            &public_keys,
-            [0x56; 32],
-        )
-        .expect_err("small-order R must fail before batch verification");
+        let err = verify_batch_fixture(&triples, [0x56; 32])
+            .expect_err("small-order R must fail before batch verification");
         assert_eq!(err, Error::BadSignature);
         assert_eq!(
             uncached_batch_verify_calls_for_tests(),
@@ -1803,19 +1733,8 @@ mod test {
         );
 
         let triples = ed25519_batch_fixture();
-        let messages = triples
-            .iter()
-            .map(|(message, _, _)| message.as_slice())
-            .collect::<Vec<_>>();
-        let signatures = triples
-            .iter()
-            .map(|(_, signature, _)| signature.as_slice())
-            .collect::<Vec<_>>();
-        let public_keys = triples
-            .iter()
-            .take(1)
-            .map(|(_, _, public_key)| *public_key)
-            .collect::<Vec<_>>();
+        let (messages, signatures) = batch_slices(&triples);
+        let public_keys = batch_public_keys(&triples[..1]);
         assert_eq!(
             Ed25519Sha512::verify_batch_preparsed_deterministic(
                 &messages,
@@ -1831,22 +1750,9 @@ mod test {
     #[test]
     fn ed25519_batch_public_preparsed_api_matches_raw_api() {
         let triples = ed25519_batch_fixture();
-        let messages = triples
-            .iter()
-            .map(|(message, _, _)| message.as_slice())
-            .collect::<Vec<_>>();
-        let signatures = triples
-            .iter()
-            .map(|(_, signature, _)| signature.as_slice())
-            .collect::<Vec<_>>();
-        let raw_public_keys = triples
-            .iter()
-            .map(|(_, _, public_key)| public_key.as_bytes().as_slice())
-            .collect::<Vec<_>>();
-        let parsed_public_keys = raw_public_keys
-            .iter()
-            .map(|public_key| crate::ed25519_parse_public_key(public_key).expect("parse key"))
-            .collect::<Vec<_>>();
+        let (messages, signatures) = batch_slices(&triples);
+        let raw_public_keys = raw_batch_public_keys(&triples);
+        let parsed_public_keys = checked_batch_public_keys(&triples);
 
         crate::ed25519_verify_batch_deterministic(
             &messages,
@@ -1883,20 +1789,8 @@ mod test {
         }
         reset_batch_cache_counters_for_tests();
 
-        let messages = triples
-            .iter()
-            .map(|(message, _, _)| message.as_slice())
-            .collect::<Vec<_>>();
-        let signatures = triples
-            .iter()
-            .map(|(_, signature, _)| signature.as_slice())
-            .collect::<Vec<_>>();
-        let public_keys = triples
-            .iter()
-            .map(|(_, _, public_key)| {
-                crate::ed25519_parse_public_key(public_key.as_bytes()).expect("parse key")
-            })
-            .collect::<Vec<_>>();
+        let (messages, signatures) = batch_slices(&triples);
+        let public_keys = checked_batch_public_keys(&triples);
 
         let mut scratch = crate::Ed25519BatchScratch::default();
         crate::ed25519_verify_batch_preparsed_deterministic_with_scratch(
@@ -1924,26 +1818,7 @@ mod test {
         }
         reset_batch_cache_counters_for_tests();
 
-        let messages = triples
-            .iter()
-            .map(|(message, _, _)| message.as_slice())
-            .collect::<Vec<_>>();
-        let signatures = triples
-            .iter()
-            .map(|(_, signature, _)| signature.as_slice())
-            .collect::<Vec<_>>();
-        let public_keys = triples
-            .iter()
-            .map(|(_, _, public_key)| *public_key)
-            .collect::<Vec<_>>();
-
-        Ed25519Sha512::verify_batch_preparsed_deterministic(
-            &messages,
-            &signatures,
-            &public_keys,
-            [0x73; 32],
-        )
-        .expect("mixed cached batch verifies");
+        verify_batch_fixture(&triples, [0x73; 32]).expect("mixed cached batch verifies");
 
         assert!(
             signature_parse_calls_for_tests() < triples.len(),
@@ -1965,18 +1840,8 @@ mod test {
         }
         reset_batch_cache_counters_for_tests();
 
-        let messages = triples
-            .iter()
-            .map(|(message, _, _)| message.as_slice())
-            .collect::<Vec<_>>();
-        let signatures = triples
-            .iter()
-            .map(|(_, signature, _)| signature.as_slice())
-            .collect::<Vec<_>>();
-        let raw_public_keys = triples
-            .iter()
-            .map(|(_, _, public_key)| public_key.as_bytes().as_slice())
-            .collect::<Vec<_>>();
+        let (messages, signatures) = batch_slices(&triples);
+        let raw_public_keys = raw_batch_public_keys(&triples);
 
         Ed25519Sha512::verify_batch_deterministic(
             &messages,
@@ -2004,20 +1869,8 @@ mod test {
         triples[3].1[0] ^= 0x01;
         reset_batch_cache_counters_for_tests();
 
-        let messages = triples
-            .iter()
-            .map(|(message, _, _)| message.as_slice())
-            .collect::<Vec<_>>();
-        let signatures = triples
-            .iter()
-            .map(|(_, signature, _)| signature.as_slice())
-            .collect::<Vec<_>>();
-        let public_keys = triples
-            .iter()
-            .map(|(_, _, public_key)| {
-                crate::ed25519_parse_public_key(public_key.as_bytes()).expect("parse key")
-            })
-            .collect::<Vec<_>>();
+        let (messages, signatures) = batch_slices(&triples);
+        let public_keys = checked_batch_public_keys(&triples);
 
         let mut scratch = crate::Ed25519BatchScratch::default();
         crate::ed25519_verify_batch_preparsed_deterministic_with_scratch(
@@ -2052,20 +1905,8 @@ mod test {
         }
         triples[3].1[0] ^= 0x80;
 
-        let messages = triples
-            .iter()
-            .map(|(message, _, _)| message.as_slice())
-            .collect::<Vec<_>>();
-        let signatures = triples
-            .iter()
-            .map(|(_, signature, _)| signature.as_slice())
-            .collect::<Vec<_>>();
-        let public_keys = triples
-            .iter()
-            .map(|(_, _, public_key)| {
-                crate::ed25519_parse_public_key(public_key.as_bytes()).expect("parse key")
-            })
-            .collect::<Vec<_>>();
+        let (messages, signatures) = batch_slices(&triples);
+        let public_keys = checked_batch_public_keys(&triples);
 
         let mut scratch = crate::Ed25519BatchScratch::default();
         let (idx, _detail) = crate::ed25519_first_bad_preparsed_deterministic_with_scratch(

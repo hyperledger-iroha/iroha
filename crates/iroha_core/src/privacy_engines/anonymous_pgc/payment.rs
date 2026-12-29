@@ -2592,70 +2592,34 @@ mod tests {
         total_supply: u32,
     }
 
+    enum FixtureProfile {
+        Standard,
+        Boundary64,
+    }
+
     impl Fixture {
         fn new() -> Self {
-            let mut key_pairs = (2_u64..18)
-                .map(|value| TwistedElGamalKeyPairV1::from_secret(secret(value)).expect("key pair"))
-                .collect::<Vec<_>>();
-            key_pairs.sort_by_key(TwistedElGamalKeyPairV1::public_key);
-            let public_keys = key_pairs
-                .iter()
-                .map(TwistedElGamalKeyPairV1::public_key)
-                .collect::<Vec<_>>();
-            let sender_index = 7;
-            let recipient_count = 2;
-            let mut transfer_values = vec![0_i64; public_keys.len()];
-            transfer_values[2] = 20;
-            transfer_values[12] = 30;
-            transfer_values[sender_index] = -50;
-            let transfer_randomness = (0..public_keys.len())
-                .map(|index| {
-                    secret(
-                        100 + u64::try_from(index).expect("test index fits deterministic scalar"),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let transfers = public_keys
-                .iter()
-                .copied()
-                .zip(&transfer_values)
-                .zip(&transfer_randomness)
-                .map(|((key, value), randomness)| {
-                    encrypt_signed_with_randomness(key, *value, randomness)
-                        .expect("signed transfer")
-                })
-                .collect::<Vec<_>>();
-            let current_balances = public_keys
-                .iter()
-                .copied()
-                .enumerate()
-                .map(|(index, key)| {
-                    super::super::encrypt_with_randomness(
-                        key,
-                        100,
-                        &secret(
-                            200 + u64::try_from(index)
-                                .expect("test index fits deterministic scalar"),
-                        ),
-                    )
-                    .expect("current balance")
-                })
-                .collect::<Vec<_>>();
-            Self {
-                key_pairs,
-                public_keys,
-                transfers,
-                current_balances,
-                transfer_values,
-                transfer_randomness,
-                sender_index,
-                recipient_count,
-                total_supply: 1_600,
-            }
+            Self::with_profile(FixtureProfile::Standard)
         }
 
         fn boundary_64() -> Self {
-            let mut key_pairs = (1_000_u64..1_064)
+            Self::with_profile(FixtureProfile::Boundary64)
+        }
+
+        fn with_profile(profile: FixtureProfile) -> Self {
+            let (
+                key_values,
+                sender_index,
+                recipient_count,
+                transfer_randomness_start,
+                balance,
+                balance_randomness_start,
+                total_supply,
+            ) = match &profile {
+                FixtureProfile::Standard => (2_u64..18, 7, 2, 100, 100, 200, 1_600),
+                FixtureProfile::Boundary64 => (1_000_u64..1_064, 31, 1, 2_000, 10, 3_000, 640),
+            };
+            let mut key_pairs = key_values
                 .map(|value| TwistedElGamalKeyPairV1::from_secret(secret(value)).expect("key pair"))
                 .collect::<Vec<_>>();
             key_pairs.sort_by_key(TwistedElGamalKeyPairV1::public_key);
@@ -2663,15 +2627,23 @@ mod tests {
                 .iter()
                 .map(TwistedElGamalKeyPairV1::public_key)
                 .collect::<Vec<_>>();
-            let sender_index = 31;
-            let recipient_count = 1;
             let mut transfer_values = vec![0_i64; public_keys.len()];
-            transfer_values[7] = 1;
-            transfer_values[sender_index] = -1;
+            match profile {
+                FixtureProfile::Standard => {
+                    transfer_values[2] = 20;
+                    transfer_values[12] = 30;
+                    transfer_values[sender_index] = -50;
+                }
+                FixtureProfile::Boundary64 => {
+                    transfer_values[7] = 1;
+                    transfer_values[sender_index] = -1;
+                }
+            }
             let transfer_randomness = (0..public_keys.len())
                 .map(|index| {
                     secret(
-                        2_000 + u64::try_from(index).expect("test index fits deterministic scalar"),
+                        transfer_randomness_start
+                            + u64::try_from(index).expect("test index fits deterministic scalar"),
                     )
                 })
                 .collect::<Vec<_>>();
@@ -2692,9 +2664,9 @@ mod tests {
                 .map(|(index, key)| {
                     super::super::encrypt_with_randomness(
                         key,
-                        10,
+                        balance,
                         &secret(
-                            3_000
+                            balance_randomness_start
                                 + u64::try_from(index)
                                     .expect("test index fits deterministic scalar"),
                         ),
@@ -2711,7 +2683,7 @@ mod tests {
                 transfer_randomness,
                 sender_index,
                 recipient_count,
-                total_supply: 640,
+                total_supply,
             }
         }
 
@@ -2739,6 +2711,19 @@ mod tests {
                 sender_index: self.sender_index,
                 sender_secret: self.key_pairs[self.sender_index].secret_scalar(),
             }
+        }
+
+        fn decrypted_balance(
+            &self,
+            effect: &VerifiedAnonymousPgcPaymentEffectV1,
+            index: usize,
+            expectation: &str,
+        ) -> u32 {
+            super::super::decrypt_u32(
+                self.key_pairs[index].secret_scalar(),
+                effect.next_balance_ciphertexts()[index],
+            )
+            .expect(expectation)
         }
 
         fn prove(&self) -> AnonymousPgcPaymentProofV1 {
@@ -2775,19 +2760,11 @@ mod tests {
         );
         assert_eq!(effect.next_balance_ciphertexts().len(), 16);
         assert_eq!(
-            super::super::decrypt_u32(
-                fixture.key_pairs[fixture.sender_index].secret_scalar(),
-                effect.next_balance_ciphertexts()[fixture.sender_index],
-            )
-            .expect("sender balance"),
+            fixture.decrypted_balance(&effect, fixture.sender_index, "sender balance"),
             50
         );
         assert_eq!(
-            super::super::decrypt_u32(
-                fixture.key_pairs[2].secret_scalar(),
-                effect.next_balance_ciphertexts()[2],
-            )
-            .expect("recipient balance"),
+            fixture.decrypted_balance(&effect, 2, "recipient balance"),
             120
         );
     }
@@ -2843,19 +2820,11 @@ mod tests {
         let effect = verify_payment_encoded(&statement, &encoded).expect("n=64 payment");
         assert_eq!(effect.next_balance_ciphertexts().len(), 64);
         assert_eq!(
-            super::super::decrypt_u32(
-                fixture.key_pairs[fixture.sender_index].secret_scalar(),
-                effect.next_balance_ciphertexts()[fixture.sender_index],
-            )
-            .expect("sender balance"),
+            fixture.decrypted_balance(&effect, fixture.sender_index, "sender balance"),
             9
         );
         assert_eq!(
-            super::super::decrypt_u32(
-                fixture.key_pairs[7].secret_scalar(),
-                effect.next_balance_ciphertexts()[7],
-            )
-            .expect("recipient balance"),
+            fixture.decrypted_balance(&effect, 7, "recipient balance"),
             11
         );
     }
@@ -2935,20 +2904,15 @@ mod tests {
 
     #[test]
     fn rejects_false_witnesses_and_insolvency() {
-        let mut fixture = Fixture::new();
         let mut rng = KatRng::new([0x93; 32]);
-        fixture.transfer_values[2] = 19;
-        assert!(matches!(
-            prove_payment(&fixture.statement(), &fixture.witness(), &mut rng),
-            Err(AnonymousPgcError::InvalidPaymentWitness)
-        ));
-
-        let mut fixture = Fixture::new();
-        fixture.transfer_values[3] = 1;
-        assert!(matches!(
-            prove_payment(&fixture.statement(), &fixture.witness(), &mut rng),
-            Err(AnonymousPgcError::InvalidPaymentWitness)
-        ));
+        for (index, value) in [(2, 19), (3, 1)] {
+            let mut fixture = Fixture::new();
+            fixture.transfer_values[index] = value;
+            assert!(matches!(
+                prove_payment(&fixture.statement(), &fixture.witness(), &mut rng),
+                Err(AnonymousPgcError::InvalidPaymentWitness)
+            ));
+        }
 
         let mut fixture = Fixture::new();
         fixture.current_balances[fixture.sender_index] = super::super::encrypt_with_randomness(

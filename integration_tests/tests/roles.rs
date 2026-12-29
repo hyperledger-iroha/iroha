@@ -19,6 +19,29 @@ fn start_network(context: &'static str) -> Option<(sandbox::SerializedNetwork, R
     sandbox::start_network_blocking_or_skip(NetworkBuilder::new(), context).unwrap()
 }
 
+fn submit_instruction(client: &Client, instruction: InstructionBox) -> Result<()> {
+    client.submit_blocking(
+        instruction,
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )?;
+    Ok(())
+}
+
+fn signed_instruction(
+    chain_id: ChainId,
+    authority: AccountId,
+    private_key: &iroha_crypto::PrivateKey,
+    instruction: InstructionBox,
+) -> SignedTransaction {
+    TransactionBuilder::new(
+        chain_id,
+        authority,
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([instruction])
+    .sign(private_key)
+}
+
 fn poll_detached_metrics(rt: &Runtime, metrics_url: &reqwest::Url) -> Result<(f64, f64, f64)> {
     let http = integration_tests::http::client();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -76,6 +99,21 @@ fn wait_for_role(client: &Client, role_id: &RoleId, context: &str) -> Role {
     );
 }
 
+fn account_has_metadata_permission(
+    client: &Client,
+    account_id: &AccountId,
+    expected: &CanModifyAccountMetadata,
+) -> Result<bool> {
+    Ok(client
+        .query(FindPermissionsByAccountId::new(account_id.clone()))
+        .execute_all()?
+        .iter()
+        .any(|permission| {
+            CanModifyAccountMetadata::try_from(permission)
+                .is_ok_and(|permission| permission == *expected)
+        }))
+}
+
 #[test]
 fn register_empty_role() -> Result<()> {
     let Some((network, _rt)) = start_network(stringify!(register_empty_role)) else {
@@ -115,10 +153,7 @@ fn register_and_grant_role_for_metadata_access() -> Result<()> {
 
     // Registering Mouse
     let register_mouse = Register::account(Account::new(mouse_id.clone()));
-    test_client.submit_blocking(
-        register_mouse,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )?;
+    submit_instruction(&test_client, register_mouse.into())?;
 
     // Registering role
     let role_id = "ACCESS_TO_MOUSE_METADATA".parse::<RoleId>()?;
@@ -127,18 +162,12 @@ fn register_and_grant_role_for_metadata_access() -> Result<()> {
             account: mouse_id.clone(),
         });
     let register_role = Register::role(role);
-    test_client.submit_blocking(
-        register_role,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )?;
+    submit_instruction(&test_client, register_role.into())?;
 
     // Transfer domain ownership to Mouse so Alice no longer has implicit owner privileges.
     let wonderland: DomainId = DomainId::try_new("wonderland", "universal")?;
     let transfer_domain = Transfer::domain(alice_id.clone(), wonderland, mouse_id.clone());
-    test_client.submit_blocking(
-        transfer_domain,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )?;
+    submit_instruction(&test_client, transfer_domain.into())?;
 
     // Metadata edits must fail before the permission is granted.
     let metadata_key = "key".parse::<Name>()?;
@@ -162,21 +191,17 @@ fn register_and_grant_role_for_metadata_access() -> Result<()> {
 
     // Mouse grants role to Alice
     let grant_role = Grant::account_role(role_id.clone(), alice_id.clone());
-    let grant_role_tx = TransactionBuilder::new(
+    let grant_role_tx = signed_instruction(
         network.chain_id(),
         mouse_id.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([grant_role])
-    .sign(mouse_keypair.private_key());
+        mouse_keypair.private_key(),
+        grant_role.into(),
+    );
     test_client.submit_transaction_blocking(&grant_role_tx)?;
 
     // Alice modifies Mouse's metadata
     let set_key_value = SetKeyValue::account(mouse_id, metadata_key, metadata_value);
-    test_client.submit_blocking(
-        set_key_value,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )?;
+    submit_instruction(&test_client, set_key_value.into())?;
 
     // Making request to find Alice's roles
     let found_role_ids = test_client
@@ -201,27 +226,18 @@ fn unregistered_role_removed_from_account() -> Result<()> {
 
     // Registering Mouse
     let register_mouse = Register::account(Account::new(mouse_id.clone()));
-    test_client.submit_blocking(
-        register_mouse,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )?;
+    submit_instruction(&test_client, register_mouse.into())?;
 
     // Register root role
     let register_role = Register::role(
         Role::new(role_id.clone(), alice_id.clone())
             .add_permission(CanModifyAccountMetadata { account: alice_id }),
     );
-    test_client.submit_blocking(
-        register_role,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )?;
+    submit_instruction(&test_client, register_role.into())?;
 
     // Grant root role to Mouse
     let grant_role = Grant::account_role(role_id.clone(), mouse_id.clone());
-    test_client.submit_blocking(
-        grant_role,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )?;
+    submit_instruction(&test_client, grant_role.into())?;
 
     // Check that Mouse has root role
     let found_mouse_roles = test_client
@@ -231,10 +247,7 @@ fn unregistered_role_removed_from_account() -> Result<()> {
 
     // Unregister root role
     let unregister_role = Unregister::role(role_id.clone());
-    test_client.submit_blocking(
-        unregister_role,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )?;
+    submit_instruction(&test_client, unregister_role.into())?;
 
     // Check that Mouse doesn't have the root role
     let found_mouse_roles = test_client
@@ -321,12 +334,7 @@ fn role_permissions_are_deduplicated() {
         .add_permission(allow_alice_to_transfer_rose_1)
         .add_permission(allow_alice_to_transfer_rose_2);
 
-    test_client
-        .submit_blocking(
-            Register::role(role),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .expect("failed to register role");
+    submit_instruction(&test_client, Register::role(role).into()).expect("failed to register role");
 
     let role = wait_for_role(&test_client, &role_id, "role registration");
 
@@ -350,37 +358,27 @@ fn grant_revoke_role_permissions() -> Result<()> {
 
     // Registering Mouse
     let register_mouse = Register::account(Account::new(mouse_id.clone()));
-    test_client.submit_blocking(
-        register_mouse,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )?;
+    submit_instruction(&test_client, register_mouse.into())?;
 
     // Registering role
     let role_id = "ACCESS_TO_MOUSE_METADATA".parse::<RoleId>()?;
     let role = Role::new(role_id.clone(), mouse_id.clone());
     let register_role = Register::role(role);
-    test_client.submit_blocking(
-        register_role,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )?;
+    submit_instruction(&test_client, register_role.into())?;
 
     // Transfer domain ownership to Mouse
     let domain_id = DomainId::try_new("wonderland", "universal")?;
     let transfer_domain = Transfer::domain(alice_id.clone(), domain_id, mouse_id.clone());
-    test_client.submit_blocking(
-        transfer_domain,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )?;
+    submit_instruction(&test_client, transfer_domain.into())?;
 
     // Mouse grants role to Alice
     let grant_role = Grant::account_role(role_id.clone(), alice_id.clone());
-    let grant_role_tx = TransactionBuilder::new(
+    let grant_role_tx = signed_instruction(
         network.chain_id(),
         mouse_id.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([grant_role])
-    .sign(mouse_keypair.private_key());
+        mouse_keypair.private_key(),
+        grant_role.into(),
+    );
     test_client.submit_transaction_blocking(&grant_role_tx)?;
 
     let set_key_value = SetKeyValue::account(mouse_id.clone(), "key".parse()?, Json::from("value"));
@@ -393,16 +391,11 @@ fn grant_revoke_role_permissions() -> Result<()> {
         Revoke::role_permission(can_set_key_value_in_mouse.clone(), role_id.clone());
 
     // Alice can't modify Mouse's metadata without proper permission
-    assert!(
-        !test_client
-            .query(FindPermissionsByAccountId::new(alice_id.clone()))
-            .execute_all()?
-            .iter()
-            .any(|permission| {
-                CanModifyAccountMetadata::try_from(permission)
-                    .is_ok_and(|permission| permission == can_set_key_value_in_mouse)
-            })
-    );
+    assert!(!account_has_metadata_permission(
+        &test_client,
+        &alice_id,
+        &can_set_key_value_in_mouse,
+    )?);
     let _ = test_client
         .submit_blocking(
             set_key_value.clone(),
@@ -411,13 +404,12 @@ fn grant_revoke_role_permissions() -> Result<()> {
         .expect_err("shouldn't be able to modify metadata");
 
     // Alice can modify Mouse's metadata after permission is granted to role
-    let grant_role_permission_tx = TransactionBuilder::new(
+    let grant_role_permission_tx = signed_instruction(
         network.chain_id(),
         mouse_id.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([grant_role_permission])
-    .sign(mouse_keypair.private_key());
+        mouse_keypair.private_key(),
+        grant_role_permission.into(),
+    );
     test_client.submit_transaction_blocking(&grant_role_permission_tx)?;
     assert!(
         test_client
@@ -425,30 +417,21 @@ fn grant_revoke_role_permissions() -> Result<()> {
             .execute_all()?
             .contains(&role_id)
     );
-    test_client.submit_blocking(
-        set_key_value.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )?;
+    submit_instruction(&test_client, set_key_value.clone().into())?;
 
     // Alice can't modify Mouse's metadata after permission is removed from role
-    let revoke_role_permission_tx = TransactionBuilder::new(
+    let revoke_role_permission_tx = signed_instruction(
         network.chain_id(),
         mouse_id,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([revoke_role_permission])
-    .sign(mouse_keypair.private_key());
-    test_client.submit_transaction_blocking(&revoke_role_permission_tx)?;
-    assert!(
-        !test_client
-            .query(FindPermissionsByAccountId::new(alice_id.clone()))
-            .execute_all()?
-            .iter()
-            .any(|permission| {
-                CanModifyAccountMetadata::try_from(permission)
-                    .is_ok_and(|permission| permission == can_set_key_value_in_mouse)
-            })
+        mouse_keypair.private_key(),
+        revoke_role_permission.into(),
     );
+    test_client.submit_transaction_blocking(&revoke_role_permission_tx)?;
+    assert!(!account_has_metadata_permission(
+        &test_client,
+        &alice_id,
+        &can_set_key_value_in_mouse,
+    )?);
     let _ = test_client
         .submit_blocking(
             set_key_value,
@@ -483,18 +466,18 @@ fn role_permission_revoke_then_grant_last_wins_detached() -> Result<()> {
     let alice_id = ALICE_ID.clone();
 
     let role_id: RoleId = "PERM_LAST_WINS".parse()?;
-    test_client.submit_blocking(
-        Register::role(Role::new(role_id.clone(), alice_id.clone())),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    submit_instruction(
+        &test_client,
+        Register::role(Role::new(role_id.clone(), alice_id.clone())).into(),
     )?;
 
     let perm: Permission = CanModifyAccountMetadata {
         account: alice_id.clone(),
     }
     .into();
-    test_client.submit_blocking(
-        Grant::role_permission(perm.clone(), role_id.clone()),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    submit_instruction(
+        &test_client,
+        Grant::role_permission(perm.clone(), role_id.clone()).into(),
     )?;
 
     let revoke_role_permission = Revoke::role_permission(perm.clone(), role_id.clone());

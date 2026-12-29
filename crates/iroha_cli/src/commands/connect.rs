@@ -456,67 +456,8 @@ pub mod queue {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::{CliOutputFormat, RunContext};
-        use iroha_i18n::{Bundle, Language, Localizer};
+        use crate::{CliOutputFormat, test_context::TestContext};
         use tempfile::TempDir;
-
-        struct TestContext {
-            output_format: CliOutputFormat,
-            printed: Vec<String>,
-            config: iroha::config::Config,
-            i18n: Localizer,
-        }
-
-        impl TestContext {
-            fn new(output_format: CliOutputFormat) -> Self {
-                Self {
-                    output_format,
-                    printed: Vec::new(),
-                    config: crate::fallback_config(),
-                    i18n: Localizer::new(Bundle::Cli, Language::English),
-                }
-            }
-        }
-
-        impl RunContext for TestContext {
-            fn config(&self) -> &iroha::config::Config {
-                &self.config
-            }
-
-            fn transaction_metadata(&self) -> Option<&iroha::data_model::metadata::Metadata> {
-                None
-            }
-
-            fn input_instructions(&self) -> bool {
-                false
-            }
-
-            fn output_instructions(&self) -> bool {
-                false
-            }
-
-            fn i18n(&self) -> &Localizer {
-                &self.i18n
-            }
-
-            fn output_format(&self) -> CliOutputFormat {
-                self.output_format
-            }
-
-            fn print_data<T>(&mut self, data: &T) -> Result<()>
-            where
-                T: json::JsonSerialize + ?Sized,
-            {
-                let payload = json::to_json_pretty(data).expect("serialize json");
-                self.printed.push(payload);
-                Ok(())
-            }
-
-            fn println(&mut self, data: impl std::fmt::Display) -> Result<()> {
-                self.printed.push(data.to_string());
-                Ok(())
-            }
-        }
 
         fn write_snapshot(dir: &TempDir, sid: &str, snapshot: &ConnectQueueSnapshot) -> PathBuf {
             let session_dir = dir.path().join(sid);
@@ -582,30 +523,7 @@ pub mod queue {
             fs::create_dir_all(path.parent().expect("parent")).unwrap();
             fs::write(
                 &path,
-                r#"{
-  "schema_version": 1,
-  "session_id_base64": "AQID",
-  "state": "healthy",
-  "warning_watermark": 0.6,
-  "drop_watermark": 0.85,
-  "last_updated_ms": 123,
-  "app_to_wallet": {
-    "depth": 1,
-    "bytes": 64,
-    "oldest_sequence": null,
-    "newest_sequence": null,
-    "oldest_timestamp_ms": null,
-    "newest_timestamp_ms": null
-  },
-  "wallet_to_app": {
-    "depth": 0,
-    "bytes": 0,
-    "oldest_sequence": null,
-    "newest_sequence": null,
-    "oldest_timestamp_ms": null,
-    "newest_timestamp_ms": null
-  }
-}"#,
+                concat!(include_str!("fixtures/v1/connect-01.json"), r#"}"#),
             )
             .unwrap();
             let args = Inspect {
@@ -695,7 +613,7 @@ pub mod queue {
                 metrics: false,
                 format: OutputFormat::Table,
             };
-            let mut ctx = TestContext::new(CliOutputFormat::Json);
+            let mut ctx = TestContext::new(CliOutputFormat::Json).with_panicking_json();
             run(Command::Inspect(args), tmp.path(), &mut ctx).unwrap();
             assert_eq!(ctx.printed.len(), 1);
             let value: json::Value = json::from_str(&ctx.printed[0]).expect("json output");

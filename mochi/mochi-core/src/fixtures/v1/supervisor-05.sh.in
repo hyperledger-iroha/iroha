@@ -1,0 +1,3 @@
+#!/bin/sh
+echo "my-custom iroha2 build"
+exit 0

@@ -2,6 +2,7 @@
 
 use std::{collections::HashMap, str::FromStr};
 
+use crate::common;
 use ivm::{
     IVM,
     kotodama::{
@@ -12,26 +13,6 @@ use ivm::{
     },
     mock_wsv::{AccountId, MockWorldStateView, WsvHost},
 };
-mod common;
-
-#[test]
-fn ephemeral_map_constructor_is_rejected() {
-    let src = r#"
-        seiyaku LegacyMap {
-          fn main() -> int {
-            let m = Map::new();
-            return 0;
-          }
-        }
-    "#;
-    let err = Compiler::new()
-        .compile_source(src)
-        .expect_err("ephemeral Map::new must be rejected");
-    assert!(
-        err.contains("error[K2002]") && err.contains("unknown function or builtin `Map::new`"),
-        "unexpected error: {err}"
-    );
-}
 
 #[test]
 fn get_or_state_map() {

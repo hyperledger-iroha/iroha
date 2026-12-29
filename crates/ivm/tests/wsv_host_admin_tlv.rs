@@ -1,6 +1,5 @@
 use std::{collections::HashMap, str::FromStr};
 
-use iroha_crypto::Hash;
 use iroha_data_model::peer::Peer;
 use ivm::{
     IVM, Memory, PointerType,
@@ -8,32 +7,8 @@ use ivm::{
     syscalls,
 };
 
-mod common;
-use common::assemble_syscalls;
-
-fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
-    let payload = PointerType::from_u16(type_id)
-        .map(|pty| common::payload_for_type(pty, payload))
-        .unwrap_or_else(|| payload.to_vec());
-    let mut out = Vec::with_capacity(7 + payload.len() + 32);
-    out.extend_from_slice(&type_id.to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = Hash::new(payload).into();
-    out.extend_from_slice(&h);
-    out
-}
-
-fn sample_account() -> AccountId {
-    let _domain: ivm::mock_wsv::DomainId =
-        iroha_data_model::DomainId::try_new("domain", "universal").expect("domain id");
-    AccountId::new(
-        "ed012059C8A4DA1EBB5380F74ABA51F502714652FDCCE9611FAFB9904E4A3C4D382774"
-            .parse()
-            .expect("public key"),
-    )
-}
+use crate::common;
+use common::{assemble_syscalls, make_tlv, sample_account};
 
 #[test]
 fn register_peer_then_unregister() {

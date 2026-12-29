@@ -2682,7 +2682,7 @@ def receipt_value(anchor: VerifiedAnchor, result: PublishResult) -> dict[str, An
     receipt: dict[str, Any] = {
         "version": RECEIPT_VERSION,
         "receipt_kind": "iso-audit-notary",
-        "published_at": dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat(),
+        "published_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
         "endpoint": result.endpoint,
         "endpoint_sha256": _endpoint_sha256(result.endpoint),
         "anchor_path": str(anchor.path),

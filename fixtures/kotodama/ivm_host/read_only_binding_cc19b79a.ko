@@ -1,0 +1,12 @@
+
+seiyaku ReadOnlyBinding {
+  state int missing;
+
+  hajimari() {
+    missing = 0;
+  }
+
+  view fn inspect() -> int authorize("CanInspectContract") {
+    return 8;
+  }
+}

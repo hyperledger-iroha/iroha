@@ -6,13 +6,52 @@ use std::sync::{
 use axum::{
     Router,
     body::Body,
-    http::{Request, StatusCode, header},
+    http::{Method, Request, StatusCode, header},
     routing::get,
 };
 use http_body_util::BodyExt as _;
 use tower::ServiceExt as _;
 
 use super::*;
+
+async fn request(
+    router: &Router,
+    method: Method,
+    path: &str,
+    accept: Option<&str>,
+    json_body: bool,
+) -> AxResponse {
+    let mut builder = Request::builder().method(method).uri(path);
+    if let Some(accept) = accept {
+        builder = builder.header(header::ACCEPT, accept);
+    }
+    let body = if json_body {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+        Body::from("{}")
+    } else {
+        Body::empty()
+    };
+    router
+        .clone()
+        .oneshot(builder.body(body).expect("request"))
+        .await
+        .expect("response")
+}
+
+async fn error_code(response: AxResponse, json: bool) -> String {
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("collect response")
+        .to_bytes();
+    let envelope: ErrorEnvelope = if json {
+        norito::json::from_slice(&body).expect("typed JSON error")
+    } else {
+        norito::decode_from_bytes(&body).expect("typed Norito error")
+    };
+    envelope.code().to_owned()
+}
 
 fn test_router(counter: Arc<AtomicUsize>) -> Router {
     Router::new()
@@ -114,31 +153,18 @@ async fn normalization_sequences_are_typed_bad_requests_before_handler_execution
         "/v1/files/./admin",
         "/v1/files/%2e%2E/admin",
     ] {
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(path)
-                    .header(header::ACCEPT, "application/json")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
+        let response = request(&router, Method::GET, path, Some("application/json"), false).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "path={path}");
         assert_eq!(
             response.headers().get(header::VARY),
             Some(&HeaderValue::from_static("Accept")),
             "path={path}"
         );
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("collect response")
-            .to_bytes();
-        let envelope: ErrorEnvelope = norito::json::from_slice(&body).expect("typed JSON error");
-        assert_eq!(envelope.code(), "request_path_invalid", "path={path}");
+        assert_eq!(
+            error_code(response, true).await,
+            "request_path_invalid",
+            "path={path}"
+        );
     }
     assert_eq!(counter.load(Ordering::SeqCst), 0);
 }
@@ -148,38 +174,24 @@ async fn trailing_slash_and_empty_wildcard_tail_do_not_alias_resources() {
     let counter = Arc::new(AtomicUsize::new(0));
     let router = test_router(Arc::clone(&counter));
     for path in ["/v1/files/", "/v1/files/bundle/"] {
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(path)
-                    .header(header::ACCEPT, "application/x-norito")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
+        let response = request(
+            &router,
+            Method::GET,
+            path,
+            Some("application/x-norito"),
+            false,
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "path={path}");
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("collect response")
-            .to_bytes();
-        let envelope: ErrorEnvelope = norito::decode_from_bytes(&body).expect("typed Norito error");
-        assert_eq!(envelope.code(), "route_not_found", "path={path}");
+        assert_eq!(
+            error_code(response, false).await,
+            "route_not_found",
+            "path={path}"
+        );
     }
     assert_eq!(counter.load(Ordering::SeqCst), 0);
 
-    let response = router
-        .oneshot(
-            Request::builder()
-                .uri("/v1/files/bundle/object")
-                .body(Body::empty())
-                .expect("request"),
-        )
-        .await
-        .expect("response");
+    let response = request(&router, Method::GET, "/v1/files/bundle/object", None, false).await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     assert_eq!(counter.load(Ordering::SeqCst), 1);
 }
@@ -191,37 +203,21 @@ async fn offline_operation_id_rejects_percent_encoded_alias_before_handler_execu
     let canonical_id = "11".repeat(32);
     let encoded_id = format!("%31{}", &canonical_id[1..]);
 
-    let response = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("/v1/offline/operations/{encoded_id}"))
-                .header(header::ACCEPT, "application/json")
-                .body(Body::empty())
-                .expect("request"),
-        )
-        .await
-        .expect("response");
+    let encoded_path = format!("/v1/offline/operations/{encoded_id}");
+    let response = request(
+        &router,
+        Method::GET,
+        &encoded_path,
+        Some("application/json"),
+        false,
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .expect("collect response")
-        .to_bytes();
-    let envelope: ErrorEnvelope = norito::json::from_slice(&body).expect("typed JSON error");
-    assert_eq!(envelope.code(), "request_path_invalid");
+    assert_eq!(error_code(response, true).await, "request_path_invalid");
     assert_eq!(counter.load(Ordering::SeqCst), 0);
 
-    let response = router
-        .oneshot(
-            Request::builder()
-                .uri(format!("/v1/offline/operations/{canonical_id}"))
-                .body(Body::empty())
-                .expect("request"),
-        )
-        .await
-        .expect("response");
+    let canonical_path = format!("/v1/offline/operations/{canonical_id}");
+    let response = request(&router, Method::GET, &canonical_path, None, false).await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     assert_eq!(counter.load(Ordering::SeqCst), 1);
 }
@@ -231,16 +227,7 @@ async fn sorafs_root_and_stream_paths_reject_retired_and_normalized_aliases() {
     let counter = Arc::new(AtomicUsize::new(0));
     let router = sorafs_test_router(Arc::clone(&counter));
 
-    let response = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/sorafs/cid/bafyroot")
-                .body(Body::empty())
-                .expect("request"),
-        )
-        .await
-        .expect("response");
+    let response = request(&router, Method::GET, "/sorafs/cid/bafyroot", None, false).await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     assert_eq!(counter.load(Ordering::SeqCst), 1);
 
@@ -251,17 +238,7 @@ async fn sorafs_root_and_stream_paths_reject_retired_and_normalized_aliases() {
         ("/sorafs/cid/bafyroot/%2fsecret", StatusCode::BAD_REQUEST),
         ("/sorafs/cid/bafyroot/%5Csecret", StatusCode::BAD_REQUEST),
     ] {
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(path)
-                    .header(header::ACCEPT, "application/json")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
+        let response = request(&router, Method::GET, path, Some("application/json"), false).await;
         assert_eq!(response.status(), expected, "path={path}");
     }
     assert_eq!(
@@ -278,18 +255,7 @@ async fn sorafs_root_and_stream_paths_reject_retired_and_normalized_aliases() {
         "/v1/sorafs/deal/usage",
         "/v1/sorafs/deal/settle",
     ] {
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(retired_path)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from("{}"))
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
+        let response = request(&router, Method::POST, retired_path, None, true).await;
         assert_eq!(
             response.status(),
             StatusCode::NOT_FOUND,
@@ -302,15 +268,14 @@ async fn sorafs_root_and_stream_paths_reject_retired_and_normalized_aliases() {
         "retired deal requests must not execute any SoraFS handler"
     );
 
-    let response = router
-        .oneshot(
-            Request::builder()
-                .uri("/v1/sorafs/reputation/events/ws")
-                .body(Body::empty())
-                .expect("request"),
-        )
-        .await
-        .expect("response");
+    let response = request(
+        &router,
+        Method::GET,
+        "/v1/sorafs/reputation/events/ws",
+        None,
+        false,
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     assert_eq!(counter.load(Ordering::SeqCst), 2);
 }
@@ -335,17 +300,7 @@ async fn canonical_multisig_read_routes_reject_only_retired_spellings() {
         "/v1/multisig/approvals/lookup-for-authority",
         "/v1/controls/asset-transfer/get",
     ] {
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(retired_path)
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
+        let response = request(&router, Method::POST, retired_path, None, false).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{retired_path}");
     }
     assert_eq!(counter.load(Ordering::SeqCst), 0);
@@ -355,17 +310,7 @@ async fn canonical_multisig_read_routes_reject_only_retired_spellings() {
         "/v1/multisig/proposals/resolve",
         "/v1/controls/asset-transfer/query",
     ] {
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(canonical_path)
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
+        let response = request(&router, Method::POST, canonical_path, None, false).await;
         assert_eq!(
             response.status(),
             StatusCode::NO_CONTENT,
@@ -382,17 +327,7 @@ async fn canonical_multisig_read_routes_reject_only_retired_spellings() {
         "/v1/multisig/proposals/query/",
         "/v1/multisig/proposals/resolve/",
     ] {
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(adversarial_path)
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
+        let response = request(&router, Method::POST, adversarial_path, None, false).await;
         assert!(
             matches!(
                 response.status(),

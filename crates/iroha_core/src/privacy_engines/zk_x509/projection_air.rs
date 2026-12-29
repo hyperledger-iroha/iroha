@@ -3537,16 +3537,57 @@ pub(crate) mod tests {
         (statement, witness)
     }
 
-    fn row_index(
-        trace: &ZkX509ProjectionTraceV1,
-        predicate: impl Fn(ZkX509ProjectionFixedRowV1) -> bool,
-    ) -> usize {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ProjectionRowFixture {
+        InputSpkiStart,
+        InputLengthLastByte,
+        InputByteStart,
+        ConstantSource,
+        SerialSource,
+        ActiveSource,
+        MessageLengthLastByte,
+        OutputStart,
+        ActiveDigest,
+        Padding,
+    }
+
+    fn row_index(trace: &ZkX509ProjectionTraceV1, fixture: ProjectionRowFixture) -> usize {
         trace
             .fixed
             .rows
             .iter()
             .copied()
-            .position(predicate)
+            .position(|row| match row {
+                ZkX509ProjectionFixedRowV1::InputSpki { active, offset, .. } => {
+                    fixture == ProjectionRowFixture::InputSpkiStart && active && offset == 0
+                }
+                ZkX509ProjectionFixedRowV1::InputLength { active, byte, .. } => {
+                    fixture == ProjectionRowFixture::InputLengthLastByte && active && byte == 7
+                }
+                ZkX509ProjectionFixedRowV1::InputByte { active, offset, .. } => {
+                    fixture == ProjectionRowFixture::InputByteStart && active && offset == 0
+                }
+                ZkX509ProjectionFixedRowV1::Source { active, token, .. } => match fixture {
+                    ProjectionRowFixture::ConstantSource => {
+                        matches!(token, ZkX509ProjectionSourceTokenV1::Constant(_))
+                    }
+                    ProjectionRowFixture::SerialSource => {
+                        matches!(token, ZkX509ProjectionSourceTokenV1::Serial(_))
+                    }
+                    ProjectionRowFixture::ActiveSource => active,
+                    _ => false,
+                },
+                ZkX509ProjectionFixedRowV1::MessageLength { active, byte, .. } => {
+                    fixture == ProjectionRowFixture::MessageLengthLastByte && active && byte == 7
+                }
+                ZkX509ProjectionFixedRowV1::Output { active, offset, .. } => {
+                    fixture == ProjectionRowFixture::OutputStart && active && offset == 0
+                }
+                ZkX509ProjectionFixedRowV1::Digest { active, .. } => {
+                    fixture == ProjectionRowFixture::ActiveDigest && active
+                }
+                ZkX509ProjectionFixedRowV1::Padding => fixture == ProjectionRowFixture::Padding,
+            })
             .expect("fixed row exists")
     }
 
@@ -3793,81 +3834,17 @@ pub(crate) mod tests {
         let trace =
             build_zk_x509_projection_trace_v1(&statement, &witness).expect("projection trace");
         let indices = [
-            row_index(&trace, |row| {
-                matches!(
-                    row,
-                    ZkX509ProjectionFixedRowV1::InputSpki {
-                        active: true,
-                        offset: 0,
-                        ..
-                    }
-                )
-            }),
-            row_index(&trace, |row| {
-                matches!(
-                    row,
-                    ZkX509ProjectionFixedRowV1::InputLength {
-                        active: true,
-                        byte: 7,
-                        ..
-                    }
-                )
-            }),
-            row_index(&trace, |row| {
-                matches!(
-                    row,
-                    ZkX509ProjectionFixedRowV1::InputByte {
-                        active: true,
-                        offset: 0,
-                        ..
-                    }
-                )
-            }),
-            row_index(&trace, |row| {
-                matches!(
-                    row,
-                    ZkX509ProjectionFixedRowV1::Source {
-                        token: ZkX509ProjectionSourceTokenV1::Constant(_),
-                        ..
-                    }
-                )
-            }),
-            row_index(&trace, |row| {
-                matches!(
-                    row,
-                    ZkX509ProjectionFixedRowV1::Source {
-                        token: ZkX509ProjectionSourceTokenV1::Serial(_),
-                        ..
-                    }
-                )
-            }),
-            row_index(&trace, |row| {
-                matches!(
-                    row,
-                    ZkX509ProjectionFixedRowV1::MessageLength {
-                        active: true,
-                        byte: 7,
-                        ..
-                    }
-                )
-            }),
-            row_index(&trace, |row| {
-                matches!(
-                    row,
-                    ZkX509ProjectionFixedRowV1::Output {
-                        active: true,
-                        offset: 0,
-                        ..
-                    }
-                )
-            }),
-            row_index(&trace, |row| {
-                matches!(row, ZkX509ProjectionFixedRowV1::Digest { active: true, .. })
-            }),
-            row_index(&trace, |row| {
-                matches!(row, ZkX509ProjectionFixedRowV1::Padding)
-            }),
-        ];
+            ProjectionRowFixture::InputSpkiStart,
+            ProjectionRowFixture::InputLengthLastByte,
+            ProjectionRowFixture::InputByteStart,
+            ProjectionRowFixture::ConstantSource,
+            ProjectionRowFixture::SerialSource,
+            ProjectionRowFixture::MessageLengthLastByte,
+            ProjectionRowFixture::OutputStart,
+            ProjectionRowFixture::ActiveDigest,
+            ProjectionRowFixture::Padding,
+        ]
+        .map(|fixture| row_index(&trace, fixture));
         for (mutation, index) in indices.into_iter().enumerate() {
             let mut changed = trace.clone();
             let column = if mutation % 2 == 0 { VALUE } else { USED };
@@ -3900,9 +3877,7 @@ pub(crate) mod tests {
         );
 
         let mut changed_fixed = trace.clone();
-        let digest = row_index(&changed_fixed, |row| {
-            matches!(row, ZkX509ProjectionFixedRowV1::Digest { active: true, .. })
-        });
+        let digest = row_index(&changed_fixed, ProjectionRowFixture::ActiveDigest);
         if let ZkX509ProjectionFixedRowV1::Digest { expected, .. } =
             &mut changed_fixed.fixed.rows[digest]
         {
@@ -3991,9 +3966,7 @@ pub(crate) mod tests {
 
         let aux = build_zk_x509_projection_aux_trace_v1(&trace.base, &trace.fixed, challenges())
             .expect("aux");
-        let index = row_index(&trace, |row| {
-            matches!(row, ZkX509ProjectionFixedRowV1::Source { active: true, .. })
-        });
+        let index = row_index(&trace, ProjectionRowFixture::ActiveSource);
         let mut changed_aux = aux.clone();
         changed_aux.rows[index][AUX_SOURCE_AFTER] =
             changed_aux.rows[index][AUX_SOURCE_AFTER].add(F::ONE);

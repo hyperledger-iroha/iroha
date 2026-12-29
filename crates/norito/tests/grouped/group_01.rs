@@ -2,6 +2,9 @@
 
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 
+#[path = "../aos_view_test_common.rs"]
+mod aos_view_test_common;
+
 #[path = "../adaptive_codec_telemetry.rs"]
 mod adaptive_codec_telemetry;
 #[path = "../adaptive_combo.rs"]

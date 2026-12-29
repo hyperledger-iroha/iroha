@@ -7,23 +7,28 @@
 //! authentication paths remain advice values and never enter the public-input
 //! or proof-envelope schemas.
 
+use std::{collections::BTreeMap, sync::OnceLock};
+
+#[cfg(feature = "pop-halo2")]
 use std::{
-    collections::BTreeMap,
     io::{self, Read},
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
 };
 
 use blake3::Hasher;
+#[cfg(feature = "pop-halo2")]
+use halo2_proofs::halo2curves::pasta::EqAffine;
+use halo2_proofs::halo2curves::{
+    ff::{Field, PrimeField},
+    pasta::Fp,
+};
+#[cfg(feature = "pop-halo2")]
 use halo2_proofs::{
     SerdeFormat,
     circuit::{Cell, Layouter, SimpleFloorPlanner, Value},
-    halo2curves::{
-        ff::{Field, PrimeField},
-        pasta::{EqAffine, Fp},
-    },
     plonk::{
         Advice, Circuit, Column, ConstraintSystem, Error as PlonkError, Fixed, Instance,
         ProvingKey, Selector, VerifyingKey, create_proof, keygen_pk, keygen_vk, verify_proof,
@@ -43,14 +48,18 @@ use halo2_proofs::{
     },
 };
 use poseidon_primitives::poseidon::primitives::Spec;
+#[cfg(feature = "pop-halo2")]
 use rand_core_06::OsRng;
 
 use super::{
-    POP_CREDENTIAL_TREE_DEPTH_V1, POP_MEMBERSHIP_PROOF_MAX_BYTES_V1,
-    POP_MEMBERSHIP_PROOF_VERSION_V1, POP_REVOCATION_TREE_DEPTH_V1, PopCredentialV1,
-    PopCredentialValidationError, PopEligibilityClassV1, PopMembershipProofSystemV1,
+    POP_CREDENTIAL_TREE_DEPTH_V1, POP_REVOCATION_TREE_DEPTH_V1, PopCredentialV1,
+    PopCredentialValidationError, PopEligibilityClassV1, PopRevocationEntryV1,
+    PopRevocationNonMembershipPathV1,
+};
+#[cfg(feature = "pop-halo2")]
+use super::{
+    POP_MEMBERSHIP_PROOF_MAX_BYTES_V1, POP_MEMBERSHIP_PROOF_VERSION_V1, PopMembershipProofSystemV1,
     PopMembershipProofV1, PopMembershipVerifierMaterialV1, PopMembershipWitnessV1,
-    PopRevocationEntryV1, PopRevocationNonMembershipPathV1,
 };
 
 pub(super) const POP_MEMBERSHIP_CIRCUIT_ID_V1: &str = "sorafs-pop-membership-halo2-ipa-pasta-v1";
@@ -75,18 +84,30 @@ const DOMAIN_CREDENTIAL_LEAF_BINDING: u64 = 10;
 const DOMAIN_CREDENTIAL_NODE_BASE: u64 = 1_000;
 const DOMAIN_REVOCATION_LEAF: u64 = 2_000;
 const DOMAIN_REVOCATION_NODE_BASE: u64 = 3_000;
+#[cfg(feature = "pop-halo2")]
 const DOMAIN_NULLIFIER_CHALLENGE: u64 = 4_000;
+#[cfg(feature = "pop-halo2")]
 const DOMAIN_NULLIFIER_CONTEXT: u64 = 4_001;
 
+#[cfg(feature = "pop-halo2")]
 const PI_COMMITMENT_ROOT: usize = 0;
+#[cfg(feature = "pop-halo2")]
 const PI_TREE_VERSION: usize = 1;
+#[cfg(feature = "pop-halo2")]
 const PI_ELIGIBILITY_CLASS: usize = 2;
+#[cfg(feature = "pop-halo2")]
 const PI_CHALLENGE: usize = 3;
+#[cfg(feature = "pop-halo2")]
 const PI_CONTEXT: usize = 4;
+#[cfg(feature = "pop-halo2")]
 const PI_EXPIRY: usize = 5;
+#[cfg(feature = "pop-halo2")]
 const PI_REVOCATION_ROOT: usize = 6;
+#[cfg(feature = "pop-halo2")]
 const PI_REVOCATION_LIST_VERSION: usize = 7;
+#[cfg(feature = "pop-halo2")]
 const PI_NULLIFIER: usize = 8;
+#[cfg(feature = "pop-halo2")]
 const PUBLIC_INPUT_COUNT: usize = 9;
 
 #[derive(Debug)]
@@ -451,6 +472,7 @@ pub(super) fn build_revocation_non_membership_path_v1(
     Ok(PopRevocationNonMembershipPathV1 { siblings })
 }
 
+#[cfg(feature = "pop-halo2")]
 fn revocation_root_from_path(
     nonce: u128,
     siblings: &[[u8; 32]],
@@ -478,25 +500,30 @@ fn revocation_root_from_path(
     Ok(current)
 }
 
+#[cfg(feature = "pop-halo2")]
 fn challenge_scalar(challenge: [u8; 32]) -> Fp {
     hash_to_scalar(b"sorafs.pop.challenge.scalar.v1", &[&challenge])
 }
 
+#[cfg(feature = "pop-halo2")]
 fn context_scalar(context: &str) -> Fp {
     hash_to_scalar(b"sorafs.pop.context.scalar.v1", &[context.as_bytes()])
 }
 
+#[cfg(feature = "pop-halo2")]
 fn nullifier_scalar(secret: Fp, challenge: Fp, context: Fp) -> Fp {
     let challenge_bound = poseidon_compress(DOMAIN_NULLIFIER_CHALLENGE, secret, challenge);
     poseidon_compress(DOMAIN_NULLIFIER_CONTEXT, challenge_bound, context)
 }
 
+#[cfg(feature = "pop-halo2")]
 #[derive(Clone)]
 struct ScalarCell {
     cell: Cell,
     value: Value<Fp>,
 }
 
+#[cfg(feature = "pop-halo2")]
 #[derive(Clone, Debug)]
 struct PopMembershipConfig {
     state: [Column<Advice>; WIDTH],
@@ -521,6 +548,7 @@ struct PopMembershipConfig {
     instance: Column<Instance>,
 }
 
+#[cfg(feature = "pop-halo2")]
 #[derive(Clone)]
 struct PopMembershipCircuit {
     holder_secret: Option<Fp>,
@@ -542,6 +570,7 @@ struct PopMembershipCircuit {
     revocation_siblings: [Option<Fp>; POP_REVOCATION_TREE_DEPTH_V1 as usize],
 }
 
+#[cfg(feature = "pop-halo2")]
 impl Default for PopMembershipCircuit {
     fn default() -> Self {
         Self {
@@ -566,15 +595,18 @@ impl Default for PopMembershipCircuit {
     }
 }
 
+#[cfg(feature = "pop-halo2")]
 fn optional_value(value: Option<Fp>) -> Value<Fp> {
     value.map(Value::known).unwrap_or_else(Value::unknown)
 }
 
+#[cfg(feature = "pop-halo2")]
 fn value_pow5(value: Value<Fp>) -> Value<Fp> {
     let square = value * value;
     square * square * value
 }
 
+#[cfg(feature = "pop-halo2")]
 impl PopMembershipCircuit {
     fn from_witness(
         credential: &PopCredentialV1,
@@ -866,6 +898,7 @@ impl PopMembershipCircuit {
     }
 }
 
+#[cfg(feature = "pop-halo2")]
 impl Circuit<Fp> for PopMembershipCircuit {
     type Config = PopMembershipConfig;
     type FloorPlanner = SimpleFloorPlanner;
@@ -1271,12 +1304,14 @@ impl Circuit<Fp> for PopMembershipCircuit {
     }
 }
 
+#[cfg(feature = "pop-halo2")]
 struct CachedVerifierMaterial {
     params: ParamsIPA<EqAffine>,
     verifying_key: VerifyingKey<EqAffine>,
     public: PopMembershipVerifierMaterialV1,
 }
 
+#[cfg(feature = "pop-halo2")]
 fn digest_with_domain(domain: &[u8], bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Hasher::new();
     hasher.update(domain);
@@ -1284,6 +1319,7 @@ fn digest_with_domain(domain: &[u8], bytes: &[u8]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+#[cfg(feature = "pop-halo2")]
 fn initialize_verifier_material() -> Result<CachedVerifierMaterial, PopCredentialValidationError> {
     let params = ParamsIPA::<EqAffine>::new(POP_MEMBERSHIP_CIRCUIT_K_V1);
     let verifying_key = keygen_vk(&params, &PopMembershipCircuit::default()).map_err(|error| {
@@ -1321,6 +1357,7 @@ fn initialize_verifier_material() -> Result<CachedVerifierMaterial, PopCredentia
     })
 }
 
+#[cfg(feature = "pop-halo2")]
 fn cached_verifier_material()
 -> Result<&'static CachedVerifierMaterial, PopCredentialValidationError> {
     static MATERIAL: OnceLock<Result<CachedVerifierMaterial, String>> = OnceLock::new();
@@ -1333,6 +1370,7 @@ fn cached_verifier_material()
     }
 }
 
+#[cfg(feature = "pop-halo2")]
 fn cached_proving_key() -> Result<&'static ProvingKey<EqAffine>, PopCredentialValidationError> {
     static PROVING_KEY: OnceLock<Result<ProvingKey<EqAffine>, String>> = OnceLock::new();
     let verifier = cached_verifier_material()?;
@@ -1351,11 +1389,13 @@ fn cached_proving_key() -> Result<&'static ProvingKey<EqAffine>, PopCredentialVa
     }
 }
 
+#[cfg(feature = "pop-halo2")]
 pub(super) fn verifier_material_v1()
 -> Result<PopMembershipVerifierMaterialV1, PopCredentialValidationError> {
     Ok(cached_verifier_material()?.public.clone())
 }
 
+#[cfg(feature = "pop-halo2")]
 fn proof_public_inputs(
     proof: &PopMembershipProofV1,
 ) -> Result<[Fp; PUBLIC_INPUT_COUNT], PopCredentialValidationError> {
@@ -1372,11 +1412,13 @@ fn proof_public_inputs(
     ])
 }
 
+#[cfg(feature = "pop-halo2")]
 struct ExactProofReader<'proof> {
     bytes: &'proof [u8],
     position: Arc<AtomicUsize>,
 }
 
+#[cfg(feature = "pop-halo2")]
 impl Read for ExactProofReader<'_> {
     fn read(&mut self, destination: &mut [u8]) -> io::Result<usize> {
         let start = self.position.load(Ordering::Relaxed);
@@ -1390,6 +1432,7 @@ impl Read for ExactProofReader<'_> {
     }
 }
 
+#[cfg(feature = "pop-halo2")]
 fn verify_proof_bytes(
     material: &CachedVerifierMaterial,
     proof_bytes: &[u8],
@@ -1434,6 +1477,7 @@ fn verify_proof_bytes(
     Ok(())
 }
 
+#[cfg(feature = "pop-halo2")]
 pub(super) fn prove_v1(
     credential: &PopCredentialV1,
     witness: &PopMembershipWitnessV1,
@@ -1522,6 +1566,7 @@ pub(super) fn prove_v1(
     Ok(proof)
 }
 
+#[cfg(feature = "pop-halo2")]
 pub(super) fn verify_v1(proof: &PopMembershipProofV1) -> Result<(), PopCredentialValidationError> {
     proof.validate()?;
     let material = cached_verifier_material()?;
@@ -1535,6 +1580,7 @@ pub(super) fn verify_v1(proof: &PopMembershipProofV1) -> Result<(), PopCredentia
     verify_proof_bytes(material, &proof.proof_bytes, &public_inputs)
 }
 
+#[cfg(feature = "pop-halo2")]
 pub(super) fn validate_prover_paths(
     credential: &PopCredentialV1,
     witness: &PopMembershipWitnessV1,
@@ -1565,7 +1611,7 @@ pub(super) fn validate_prover_paths(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pop-halo2"))]
 pub(super) fn verify_with_reordered_public_inputs_for_test(
     proof: &PopMembershipProofV1,
 ) -> Result<(), PopCredentialValidationError> {
@@ -1575,6 +1621,7 @@ pub(super) fn verify_with_reordered_public_inputs_for_test(
     verify_proof_bytes(material, &proof.proof_bytes, &public_inputs)
 }
 
+#[cfg(feature = "pop-halo2")]
 #[allow(dead_code)]
 fn _assert_send_sync() {
     fn assert_send_sync<T: Send + Sync>() {}

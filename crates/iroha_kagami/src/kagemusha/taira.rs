@@ -1203,34 +1203,10 @@ mod tests {
     }
 
     fn legacy_taira_asset_json() -> JsonValue {
-        norito::json::from_str(
-            r#"{
-                "transactions": [{
-                    "instructions": [
-                        {
-                            "Register": {
-                                "AssetDefinition": {
-                                    "id": "7ZepsJTHCVLKsrFFNZGSRGZgvBhv",
-                                    "name": "sbd",
-                                    "metadata": {
-                                        "currency_code": "SBD",
-                                        "display_code": "e-SBD",
-                                        "display_name": "Digital Solomon Islands Dollar"
-                                    }
-                                }
-                            }
-                        },
-                        {
-                            "SetAssetDefinitionAlias": {
-                                "alias": "sbd#cbsi",
-                                "asset_definition_id": "7ZepsJTHCVLKsrFFNZGSRGZgvBhv",
-                                "lease_expiry_ms": null
-                            }
-                        }
-                    ]
-                }]
-            }"#,
-        )
+        norito::json::from_str(concat!(
+            include_str!("fixtures/v1/taira-01.json"),
+            r#"            }"#
+        ))
         .expect("decode legacy Taira asset fixture")
     }
 

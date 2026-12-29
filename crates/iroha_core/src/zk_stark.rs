@@ -2291,6 +2291,7 @@ pub fn stark_air_public_digest_from_composition(
 /// composition evaluations are the result of their arithmetic constraint system. This helper commits
 /// those already-evaluated vectors and emits transcript-derived AIR openings bound to the same FRI
 /// query roots replayed by the verifier.
+#[cfg(test)]
 pub(crate) fn prove_stark_fri_air_envelope_from_rows_and_composition_values_bytes(
     params: StarkFriParamsV1,
     transcript_label: String,
@@ -2300,6 +2301,33 @@ pub(crate) fn prove_stark_fri_air_envelope_from_rows_and_composition_values_byte
     composition_values: Vec<u64>,
 ) -> Result<Vec<u8>, String> {
     validate_generic_stark_air_circuit_id(&circuit_id)?;
+    prove_stark_fri_air_envelope_from_rows_and_composition_values_bytes_for_validated_circuit(
+        params,
+        transcript_label,
+        circuit_id,
+        public_digest,
+        rows,
+        composition_values,
+        None,
+    )
+}
+
+/// Build a reserved-circuit AIR envelope from caller-validated rows and composition values.
+///
+/// Crate-owned typed provers use this entry point after enforcing their circuit-specific
+/// witness and parameter policy. Generic callers must use
+/// `prove_stark_fri_air_envelope_from_rows_and_composition_values_bytes`, which rejects
+/// reserved circuit families.
+pub(crate) fn prove_stark_fri_reserved_air_envelope_from_rows_and_composition_values_bytes(
+    params: StarkFriParamsV1,
+    transcript_label: String,
+    circuit_id: String,
+    public_digest: [u8; 32],
+    rows: Vec<Vec<u64>>,
+    composition_values: Vec<u64>,
+) -> Result<Vec<u8>, String> {
+    validate_stark_circuit_id(&circuit_id)
+        .map_err(|err| format!("invalid STARK AIR circuit_id: {err}"))?;
     prove_stark_fri_air_envelope_from_rows_and_composition_values_bytes_for_validated_circuit(
         params,
         transcript_label,

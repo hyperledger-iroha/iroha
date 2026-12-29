@@ -1,8 +1,8 @@
 //! Kotodama structs: basic named-field access lowers to pointer-ABI and
 //! passes CoreHost TLV validation for domain transfer.
 
+use crate::common;
 use ivm::{CoreHost, IVM, kotodama::compiler::Compiler as KotodamaCompiler};
-mod common;
 
 #[test]
 fn struct_fields_lower_to_corehost_syscall_args() {

@@ -41,21 +41,18 @@ use super::{
     AUTONOMOUS_LANE_MERGE_BUNDLES_INDEX_FILE, AUTONOMOUS_LANE_ROUTE_LATEST_ATTEMPT_FILE,
     AutonomousLaneBlockArtifact, AutonomousLaneBlockLatestAttemptV1, AutonomousLaneMergeBundleV1,
     BlockStore, BlockStoreCommitMarker, BoundProgressDirectory, BoundProgressNamespace,
-    BoundProgressPair, BoundProgressRecoveryFailure, CERTIFIED_LANE_BLOCKS_DATA_FILE,
-    CERTIFIED_LANE_BLOCKS_INDEX_FILE, COUNT_FILE_NAME, DATA_FILE_NAME, Error, HASHES_FILE_NAME,
-    HISTORICAL_AUTONOMOUS_RECOVERY_DIRECTORY_V1, HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS,
-    HistoricalAutonomousLaneRecoveryRecordV1, INDEX_FILE_NAME, Kura, LANE_ARTIFACTS_DATA_FILE,
-    LANE_ARTIFACTS_DIR_NAME, LANE_ARTIFACTS_INDEX_FILE, LANE_BLOCK_APPLICATION_RECEIPTS_DATA_FILE,
-    LANE_BLOCK_APPLICATION_RECEIPTS_INDEX_FILE, LANE_BLOCK_EXECUTION_INPUTS_DATA_FILE,
-    LANE_BLOCK_EXECUTION_INPUTS_INDEX_FILE, LANE_BLOCK_EXECUTION_PREFLIGHTS_DATA_FILE,
-    LANE_BLOCK_EXECUTION_PREFLIGHTS_INDEX_FILE, LANE_MERGE_APPLICATION_FRONTIER_FILE,
-    LATEST_CERTIFIED_LANE_BLOCK_FRONTIER_BUILD_FILE, LATEST_CERTIFIED_LANE_BLOCK_FRONTIER_FILE,
-    LaneBlockApplicationReceiptArtifact, LaneBlockApplicationReceiptArtifactFormat,
-    LaneBlockExecutionInputArtifact, LaneBlockExecutionPreflightArtifact,
-    LaneMergeApplicationFrontierV1, MAX_AUTONOMOUS_LANE_ATTEMPT_NAMESPACE_FILES,
-    MAX_MERGE_EXECUTION_AUTONOMOUS_SOURCE_BYTES, MergeLedgerCarrierRecord,
-    NATIVE_AMX_PARTICIPANT_RECEIPTS_LATEST_INDEX_FILE, NativeAmxEvidenceKind,
-    NativeAmxParticipantApplicationManifestArtifactV1,
+    BoundProgressPair, BoundProgressRecoveryFailure, CERTIFIED_LANE_BLOCK_FILES, COUNT_FILE_NAME,
+    DATA_FILE_NAME, Error, HASHES_FILE_NAME, HISTORICAL_AUTONOMOUS_RECOVERY_DIRECTORY_V1,
+    HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS, HistoricalAutonomousLaneRecoveryRecordV1,
+    INDEX_FILE_NAME, Kura, LANE_ARTIFACT_FILES, LANE_ARTIFACTS_DIR_NAME,
+    LANE_BLOCK_APPLICATION_RECEIPT_FILES, LANE_BLOCK_EXECUTION_INPUT_FILES,
+    LANE_BLOCK_EXECUTION_PREFLIGHT_FILES, LANE_MERGE_APPLICATION_FRONTIER_FILE,
+    LATEST_CERTIFIED_LANE_BLOCK_FRONTIER_FILES, LaneBlockApplicationReceiptArtifact,
+    LaneBlockApplicationReceiptArtifactFormat, LaneBlockExecutionInputArtifact,
+    LaneBlockExecutionPreflightArtifact, LaneMergeApplicationFrontierV1,
+    MAX_AUTONOMOUS_LANE_ATTEMPT_NAMESPACE_FILES, MAX_MERGE_EXECUTION_AUTONOMOUS_SOURCE_BYTES,
+    MergeLedgerCarrierRecord, NATIVE_AMX_PARTICIPANT_RECEIPTS_LATEST_INDEX_FILE,
+    NativeAmxEvidenceKind, NativeAmxParticipantApplicationManifestArtifactV1,
     NativeAmxParticipantApplicationReceiptArtifact, RecoveredLaneBlockPayload, Result,
     STRICT_INIT_MAX_BLOCK_BYTES, bounded_historical_autonomous_recovery_entries,
     create_dir_all_with_context, sync_dir,
@@ -88,6 +85,27 @@ const CHECKPOINT_DOMAIN: &[u8] = b"iroha:kura:lane-geometry-checkpoint:v3\0";
 #[cfg(test)]
 const UNSCOPED_LINEAGE_DOMAIN: &[u8] = b"iroha:kura:lane-geometry-unscoped-lineage:v1\0";
 const PENDING_GC_DOMAIN: &[u8] = b"iroha:kura:lane-geometry-pending-gc:v3\0";
+
+fn is_lane_geometry_persistent_file(name: &str) -> bool {
+    [
+        LANE_ARTIFACT_FILES.0,
+        LANE_ARTIFACT_FILES.1,
+        CERTIFIED_LANE_BLOCK_FILES.0,
+        CERTIFIED_LANE_BLOCK_FILES.1,
+        LATEST_CERTIFIED_LANE_BLOCK_FRONTIER_FILES.0,
+        LANE_BLOCK_EXECUTION_INPUT_FILES.0,
+        LANE_BLOCK_EXECUTION_INPUT_FILES.1,
+        LANE_BLOCK_EXECUTION_PREFLIGHT_FILES.0,
+        LANE_BLOCK_EXECUTION_PREFLIGHT_FILES.1,
+        AUTONOMOUS_LANE_MERGE_BUNDLES_DATA_FILE,
+        AUTONOMOUS_LANE_MERGE_BUNDLES_INDEX_FILE,
+        LANE_BLOCK_APPLICATION_RECEIPT_FILES.0,
+        LANE_BLOCK_APPLICATION_RECEIPT_FILES.1,
+        NATIVE_AMX_PARTICIPANT_RECEIPTS_LATEST_INDEX_FILE,
+        LANE_MERGE_APPLICATION_FRONTIER_FILE,
+    ]
+    .contains(&name)
+}
 const MERGE_RELEASE_MARKERS_DOMAIN: &[u8] = b"iroha:kura:lane-geometry-merge-markers:v1\0";
 const MERGE_RELEASE_RECEIPT_DOMAIN: &[u8] = b"iroha:kura:lane-geometry-merge-receipt:v1\0";
 const GEOMETRY_MERGE_DIGEST_DOMAIN: &[u8] = b"iroha:kura:lane-geometry-merge-digest:v1\0";
@@ -1782,7 +1800,6 @@ fn promote_initial_configured_catalog_temp(
 impl Kura {
     /// Establish or authenticate the stable configured-catalog journal before
     /// Kura opens any lane-derived storage path.
-    #[cfg(test)]
     pub(super) fn establish_or_verify_configured_lane_catalog_baseline(
         store_root: &Path,
         attempted: Hash,
@@ -2514,7 +2531,7 @@ impl Kura {
             self.geometry_bindings(previous, previous_incarnations, previous_activation_heights)?;
         let updated_bindings =
             self.geometry_bindings(updated, updated_incarnations, updated_activation_heights)?;
-        self.apply_lane_geometry_transition_with_lineage_roots_inner(
+        self.apply_lane_geometry_transition_with_lineage_roots_and_certified_retirements_inner(
             previous,
             updated,
             previous_incarnations,
@@ -2545,7 +2562,7 @@ impl Kura {
         replaced_lane_ids: &BTreeSet<LaneId>,
         transition_height: u64,
     ) -> Result<()> {
-        self.apply_lane_geometry_transition_with_lineage_roots_inner(
+        self.apply_lane_geometry_transition_with_lineage_roots_and_certified_retirements_inner(
             previous,
             updated,
             previous_incarnations,
@@ -2557,37 +2574,6 @@ impl Kura {
             replaced_lane_ids,
             &BTreeSet::new(),
             Some(transition_height),
-        )
-    }
-
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    fn apply_lane_geometry_transition_with_lineage_roots_inner(
-        &self,
-        previous: &LaneConfig,
-        updated: &LaneConfig,
-        previous_incarnations: &BTreeMap<LaneId, Hash>,
-        updated_incarnations: &BTreeMap<LaneId, Hash>,
-        previous_activation_heights: &BTreeMap<LaneId, u64>,
-        updated_activation_heights: &BTreeMap<LaneId, u64>,
-        previous_lineage_root: Hash,
-        updated_lineage_root: Hash,
-        replaced_lane_ids: &BTreeSet<LaneId>,
-        certified_retirements: &BTreeSet<(LaneId, DataSpaceId, Hash)>,
-        transition_height: Option<u64>,
-    ) -> Result<()> {
-        self.apply_lane_geometry_transition_with_lineage_roots_and_certified_retirements_inner(
-            previous,
-            updated,
-            previous_incarnations,
-            updated_incarnations,
-            previous_activation_heights,
-            updated_activation_heights,
-            previous_lineage_root,
-            updated_lineage_root,
-            replaced_lane_ids,
-            certified_retirements,
-            transition_height,
         )
     }
 
@@ -5208,7 +5194,7 @@ impl Kura {
                         path,
                     ));
                 }
-                if name == LATEST_CERTIFIED_LANE_BLOCK_FRONTIER_BUILD_FILE {
+                if name == LATEST_CERTIFIED_LANE_BLOCK_FRONTIER_FILES.1 {
                     return Err(Error::IO(
                         std::io::Error::new(
                             ErrorKind::WouldBlock,
@@ -5217,24 +5203,7 @@ impl Kura {
                         path,
                     ));
                 }
-                if matches!(
-                    name,
-                    LANE_ARTIFACTS_DATA_FILE
-                        | LANE_ARTIFACTS_INDEX_FILE
-                        | CERTIFIED_LANE_BLOCKS_DATA_FILE
-                        | CERTIFIED_LANE_BLOCKS_INDEX_FILE
-                        | LATEST_CERTIFIED_LANE_BLOCK_FRONTIER_FILE
-                        | LANE_BLOCK_EXECUTION_INPUTS_DATA_FILE
-                        | LANE_BLOCK_EXECUTION_INPUTS_INDEX_FILE
-                        | LANE_BLOCK_EXECUTION_PREFLIGHTS_DATA_FILE
-                        | LANE_BLOCK_EXECUTION_PREFLIGHTS_INDEX_FILE
-                        | AUTONOMOUS_LANE_MERGE_BUNDLES_DATA_FILE
-                        | AUTONOMOUS_LANE_MERGE_BUNDLES_INDEX_FILE
-                        | LANE_BLOCK_APPLICATION_RECEIPTS_DATA_FILE
-                        | LANE_BLOCK_APPLICATION_RECEIPTS_INDEX_FILE
-                        | NATIVE_AMX_PARTICIPANT_RECEIPTS_LATEST_INDEX_FILE
-                        | LANE_MERGE_APPLICATION_FRONTIER_FILE
-                ) {
+                if is_lane_geometry_persistent_file(name) {
                     continue;
                 }
                 if Self::parse_native_amx_evidence_path(&path)?.is_some() {
@@ -5273,19 +5242,7 @@ impl Kura {
                         path,
                     ));
                 }
-                if Self::autonomous_lane_block_attempt_coordinates(name).is_some()
-                    || Self::autonomous_two_height_coordinates(
-                        name,
-                        AUTONOMOUS_LANE_BLOCK_ATTEMPT_VIEW_PREFIX,
-                    )
-                    .is_some()
-                    || Self::autonomous_one_height_coordinate(
-                        name,
-                        AUTONOMOUS_LANE_BLOCK_LATEST_ATTEMPT_PREFIX,
-                    )
-                    .is_some()
-                    || name == AUTONOMOUS_LANE_ROUTE_LATEST_ATTEMPT_FILE
-                {
+                if Self::is_lane_geometry_attempt_artifact(name) {
                     continue;
                 }
                 return Err(Error::IO(
@@ -8750,28 +8707,16 @@ impl Kura {
             "retired lane artifact scan",
         )?;
         let paths =
-            |data: &str, index: &str| (lane_artifacts.join(data), lane_artifacts.join(index));
-        let (lane_data, lane_index) = paths(LANE_ARTIFACTS_DATA_FILE, LANE_ARTIFACTS_INDEX_FILE);
-        let (certified_data, certified_index) = paths(
-            CERTIFIED_LANE_BLOCKS_DATA_FILE,
-            CERTIFIED_LANE_BLOCKS_INDEX_FILE,
-        );
-        let (input_data, input_index) = paths(
-            LANE_BLOCK_EXECUTION_INPUTS_DATA_FILE,
-            LANE_BLOCK_EXECUTION_INPUTS_INDEX_FILE,
-        );
-        let (preflight_data, preflight_index) = paths(
-            LANE_BLOCK_EXECUTION_PREFLIGHTS_DATA_FILE,
-            LANE_BLOCK_EXECUTION_PREFLIGHTS_INDEX_FILE,
-        );
-        let (merge_bundle_data, merge_bundle_index) = paths(
+            |files: (&str, &str)| (lane_artifacts.join(files.0), lane_artifacts.join(files.1));
+        let (lane_data, lane_index) = paths(LANE_ARTIFACT_FILES);
+        let (certified_data, certified_index) = paths(CERTIFIED_LANE_BLOCK_FILES);
+        let (input_data, input_index) = paths(LANE_BLOCK_EXECUTION_INPUT_FILES);
+        let (preflight_data, preflight_index) = paths(LANE_BLOCK_EXECUTION_PREFLIGHT_FILES);
+        let (merge_bundle_data, merge_bundle_index) = paths((
             AUTONOMOUS_LANE_MERGE_BUNDLES_DATA_FILE,
             AUTONOMOUS_LANE_MERGE_BUNDLES_INDEX_FILE,
-        );
-        let (receipt_data, receipt_index) = paths(
-            LANE_BLOCK_APPLICATION_RECEIPTS_DATA_FILE,
-            LANE_BLOCK_APPLICATION_RECEIPTS_INDEX_FILE,
-        );
+        ));
+        let (receipt_data, receipt_index) = paths(LANE_BLOCK_APPLICATION_RECEIPT_FILES);
         let native_receipt_latest =
             lane_artifacts.join(NATIVE_AMX_PARTICIPANT_RECEIPTS_LATEST_INDEX_FILE);
         let merge_application_frontier = lane_artifacts.join(LANE_MERGE_APPLICATION_FRONTIER_FILE);
@@ -8874,48 +8819,19 @@ impl Kura {
                     path,
                 ));
             }
-            if name == LATEST_CERTIFIED_LANE_BLOCK_FRONTIER_BUILD_FILE {
+            if name == LATEST_CERTIFIED_LANE_BLOCK_FRONTIER_FILES.1 {
                 return Err(self.geometry_error(
                     ErrorKind::WouldBlock,
                     "retired lane has an unresolved latest-certified frontier build",
                 ));
             }
-            if matches!(
-                name,
-                LANE_ARTIFACTS_DATA_FILE
-                    | LANE_ARTIFACTS_INDEX_FILE
-                    | CERTIFIED_LANE_BLOCKS_DATA_FILE
-                    | CERTIFIED_LANE_BLOCKS_INDEX_FILE
-                    | LATEST_CERTIFIED_LANE_BLOCK_FRONTIER_FILE
-                    | LANE_BLOCK_EXECUTION_INPUTS_DATA_FILE
-                    | LANE_BLOCK_EXECUTION_INPUTS_INDEX_FILE
-                    | LANE_BLOCK_EXECUTION_PREFLIGHTS_DATA_FILE
-                    | LANE_BLOCK_EXECUTION_PREFLIGHTS_INDEX_FILE
-                    | AUTONOMOUS_LANE_MERGE_BUNDLES_DATA_FILE
-                    | AUTONOMOUS_LANE_MERGE_BUNDLES_INDEX_FILE
-                    | LANE_BLOCK_APPLICATION_RECEIPTS_DATA_FILE
-                    | LANE_BLOCK_APPLICATION_RECEIPTS_INDEX_FILE
-                    | NATIVE_AMX_PARTICIPANT_RECEIPTS_LATEST_INDEX_FILE
-                    | LANE_MERGE_APPLICATION_FRONTIER_FILE
-            ) {
+            if is_lane_geometry_persistent_file(name) {
                 continue;
             }
             if Self::parse_native_amx_evidence_path(&path)?.is_some() {
                 continue;
             }
-            if Self::autonomous_lane_block_attempt_coordinates(name).is_some()
-                || Self::autonomous_two_height_coordinates(
-                    name,
-                    AUTONOMOUS_LANE_BLOCK_ATTEMPT_VIEW_PREFIX,
-                )
-                .is_some()
-                || Self::autonomous_one_height_coordinate(
-                    name,
-                    AUTONOMOUS_LANE_BLOCK_LATEST_ATTEMPT_PREFIX,
-                )
-                .is_some()
-                || name == AUTONOMOUS_LANE_ROUTE_LATEST_ATTEMPT_FILE
-            {
+            if Self::is_lane_geometry_attempt_artifact(name) {
                 continue;
             }
             return Err(Error::IO(
@@ -11465,348 +11381,46 @@ impl Kura {
         &self,
         journal: &LaneGeometryJournal,
     ) -> Result<()> {
-        if journal.version != JOURNAL_VERSION
-            || journal.records.len() > MAX_GEOMETRY_TRANSITIONS
-            || journal.pending_archive_gc.len() > MAX_GEOMETRY_TRANSITIONS
-        {
-            return Err(self.geometry_error(
-                ErrorKind::InvalidData,
-                "lane geometry journal has an unsupported version or too many transitions",
-            ));
-        }
-        if journal.configured_primary_binding.is_some() && journal.configured_catalog_hash.is_none()
-        {
-            return Err(self.geometry_error(
-                ErrorKind::InvalidData,
-                "configured primary geometry binding has no configured-catalog baseline",
-            ));
-        }
+        // The structural pass above already validates every journal field and
+        // path. Only ledger-backed checkpoint evidence and the deliberate
+        // second path-binding pass for pending intents remain here.
         if let Some(checkpoint) = journal.checkpoint.as_ref() {
-            self.validate_lane_geometry_checkpoint(checkpoint)?;
-            if journal.records.first().is_some_and(|record| {
-                record.previous_catalog != checkpoint.catalog
-                    || record.previous_lineage_root != checkpoint.lineage_root
-            }) {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "lane geometry journal retained history does not start at its checkpoint catalog",
-                ));
-            }
-            if let Some(first) = journal.records.first()
-                && (checkpoint
-                    .transition_sequence
-                    .is_some_and(|sequence| first.transition_sequence <= sequence)
-                    || first.transition_height <= checkpoint.snapshot_height)
-            {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "retained lane geometry history does not advance beyond its checkpoint cursor",
-                ));
-            }
-        } else if !journal.pending_archive_gc.is_empty() {
-            return Err(self.geometry_error(
-                ErrorKind::InvalidData,
-                "lane geometry journal has pending archive GC without a durable checkpoint",
-            ));
+            self.validate_geometry_merge_releases(
+                &checkpoint.merge_releases,
+                checkpoint.snapshot_height,
+            )?;
         }
-        if let Some(primary) = journal.configured_primary_binding.as_ref() {
-            if primary.lane_id != LaneId::SINGLE || primary.activation_height != 0 {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "configured primary geometry binding is not lane zero at activation zero",
-                ));
-            }
-            self.validate_geometry_binding_from_journal(primary)?;
-        }
-        self.validate_pending_lane_geometry_gc(journal)?;
-        let mut transition_ids = BTreeSet::new();
-        let mut retained_paths = BTreeSet::new();
-        if journal.records.windows(2).any(|pair| {
-            pair[0].transition_sequence >= pair[1].transition_sequence
-                || pair[0].transition_height > pair[1].transition_height
-        }) {
-            return Err(self.geometry_error(
-                ErrorKind::InvalidData,
-                "lane geometry journal transition cursor is not monotonic",
-            ));
-        }
-        for (record_index, record) in journal.records.iter().enumerate() {
-            if record.transition_id
-                != geometry_transition_id(
-                    record.transition_sequence,
-                    record.transition_height,
-                    record.previous_catalog,
-                    record.previous_lineage_root,
-                    record.updated_catalog,
-                    record.updated_lineage_root,
-                )
-                || record.previous_catalog == record.updated_catalog
-                    && record.previous_lineage_root == record.updated_lineage_root
-                || lineage_root_is_zero(record.previous_lineage_root)
-                || lineage_root_is_zero(record.updated_lineage_root)
-                || !transition_ids.insert(record.transition_id)
-            {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "lane geometry journal contains an invalid or duplicate transition",
-                ));
-            }
-            for bindings in [&record.previous_bindings, &record.updated_bindings] {
-                self.validate_geometry_binding_set(bindings)?;
-            }
-            if geometry_catalog_fingerprint(&record.previous_bindings) != record.previous_catalog
-                || geometry_catalog_fingerprint(&record.updated_bindings) != record.updated_catalog
-            {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "lane geometry journal catalog fingerprint does not match its bindings",
-                ));
-            }
-            if record_index > 0
-                && (journal.records[record_index - 1].updated_catalog != record.previous_catalog
-                    || journal.records[record_index - 1].updated_lineage_root
-                        != record.previous_lineage_root)
-            {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "lane geometry journal transition chain is not contiguous",
-                ));
-            }
-            let transition_hex = hex::encode(record.transition_id.as_ref());
-            let previous_by_lane = record
-                .previous_bindings
-                .iter()
-                .map(|binding| (binding.lane_id, binding))
-                .collect::<BTreeMap<_, _>>();
-            let updated_by_lane = record
-                .updated_bindings
-                .iter()
-                .map(|binding| (binding.lane_id, binding))
-                .collect::<BTreeMap<_, _>>();
-            if record
-                .operations
-                .windows(2)
-                .any(|pair| pair[0].lane_id >= pair[1].lane_id)
-            {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "lane geometry journal operations are duplicated or unsorted",
-                ));
-            }
-            let mut lane_ids = BTreeSet::new();
-            for operation in &record.operations {
-                if !lane_ids.insert(operation.lane_id)
-                    || operation
-                        .previous
-                        .as_ref()
-                        .is_some_and(|binding| binding.lane_id != operation.lane_id)
-                    || operation
-                        .updated
-                        .as_ref()
-                        .is_some_and(|binding| binding.lane_id != operation.lane_id)
-                {
-                    return Err(self.geometry_error(
-                        ErrorKind::InvalidData,
-                        "lane geometry journal contains duplicate or mismatched lane operations",
-                    ));
-                }
-                let expected_root = format!(
-                    "retired/lane_geometry/{transition_hex}/lane_{:010}",
-                    operation.lane_id.as_u32()
-                );
-                let expected_paths = [
-                    format!("{expected_root}/previous_blocks"),
-                    format!("{expected_root}/previous_merge.log"),
-                    format!("{expected_root}/unpublished_blocks"),
-                    format!("{expected_root}/unpublished_merge.log"),
-                ];
-                let actual_paths = [
-                    &operation.archived_blocks_path,
-                    &operation.archived_merge_path,
-                    &operation.unpublished_blocks_path,
-                    &operation.unpublished_merge_path,
-                ];
-                if actual_paths
-                    .iter()
-                    .zip(expected_paths.iter())
-                    .any(|(actual, expected)| *actual != expected)
-                    || actual_paths
-                        .iter()
-                        .any(|path| !retained_paths.insert((*path).clone()))
-                {
-                    return Err(self.geometry_error(
-                        ErrorKind::InvalidData,
-                        "lane geometry journal contains forged or colliding archive paths",
-                    ));
-                }
-                for binding in operation.previous.iter().chain(operation.updated.iter()) {
-                    self.validate_geometry_binding_from_journal(binding)?;
-                }
-                if operation.previous.as_ref() != previous_by_lane.get(&operation.lane_id).copied()
-                    || operation.updated.as_ref()
-                        != updated_by_lane.get(&operation.lane_id).copied()
-                {
-                    return Err(self.geometry_error(
-                        ErrorKind::InvalidData,
-                        "lane geometry operation does not match its authenticated catalog bindings",
-                    ));
-                }
-                let shape_is_valid = match operation.kind {
-                    LaneGeometryOperationKind::Create => {
-                        operation.previous.is_none() && operation.updated.is_some()
-                    }
-                    LaneGeometryOperationKind::Retire => {
-                        operation.previous.is_some() && operation.updated.is_none()
-                    }
-                    LaneGeometryOperationKind::Replace => operation
-                        .previous
-                        .as_ref()
-                        .zip(operation.updated.as_ref())
-                        .is_some_and(|(previous, updated)| {
-                            previous.incarnation != updated.incarnation
-                                || previous.activation_height != updated.activation_height
-                        }),
-                    LaneGeometryOperationKind::Relabel => operation
-                        .previous
-                        .as_ref()
-                        .zip(operation.updated.as_ref())
-                        .is_some_and(|(previous, updated)| {
-                            previous.incarnation == updated.incarnation
-                                && previous.activation_height == updated.activation_height
-                                && (previous.blocks_path != updated.blocks_path
-                                    || previous.merge_path != updated.merge_path)
-                        }),
-                };
-                if !shape_is_valid {
-                    return Err(self.geometry_error(
-                        ErrorKind::InvalidData,
-                        "lane geometry journal contains an invalid operation shape",
-                    ));
-                }
-            }
-            let expected_changed_lanes = previous_by_lane
-                .keys()
-                .chain(updated_by_lane.keys())
-                .copied()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .filter(|lane_id| {
-                    previous_by_lane.get(lane_id).copied() != updated_by_lane.get(lane_id).copied()
-                })
-                .count();
-            if record.operations.len() != expected_changed_lanes {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "lane geometry journal omits or invents a catalog binding operation",
-                ));
-            }
-        }
-        Ok(())
+        self.validate_pending_lane_geometry_gc(journal)
+    }
+
+    fn is_lane_geometry_attempt_artifact(name: &str) -> bool {
+        Self::autonomous_lane_block_attempt_coordinates(name).is_some()
+            || Self::autonomous_two_height_coordinates(
+                name,
+                AUTONOMOUS_LANE_BLOCK_ATTEMPT_VIEW_PREFIX,
+            )
+            .is_some()
+            || Self::autonomous_one_height_coordinate(
+                name,
+                AUTONOMOUS_LANE_BLOCK_LATEST_ATTEMPT_PREFIX,
+            )
+            .is_some()
+            || name == AUTONOMOUS_LANE_ROUTE_LATEST_ATTEMPT_FILE
     }
 
     fn validate_lane_geometry_checkpoint(
         &self,
         checkpoint: &LaneGeometrySnapshotCheckpoint,
     ) -> Result<()> {
-        if checkpoint.version != CHECKPOINT_VERSION
-            || checkpoint
-                .snapshot_state_hash
-                .as_ref()
-                .iter()
-                .all(|byte| *byte == 0)
-            || lineage_root_is_zero(checkpoint.lineage_root)
-            || checkpoint.catalog != geometry_catalog_fingerprint(&checkpoint.bindings)
-            || checkpoint.commitment != geometry_checkpoint_commitment(checkpoint)
-        {
-            return Err(self.geometry_error(
-                ErrorKind::InvalidData,
-                "lane geometry checkpoint commitment or catalog is invalid",
-            ));
-        }
-        self.validate_geometry_binding_set(&checkpoint.bindings)?;
+        validate_lane_geometry_checkpoint_structure(&self.store_root, checkpoint)?;
         self.validate_geometry_merge_releases(
             &checkpoint.merge_releases,
             checkpoint.snapshot_height,
-        )?;
-        if checkpoint.snapshot_height == 0
-            || checkpoint.snapshot_block_hash.is_none()
-            || checkpoint
-                .snapshot_block_hash
-                .is_some_and(|hash| hash.as_ref().iter().all(|byte| *byte == 0))
-            || checkpoint
-                .bindings
-                .iter()
-                .any(|binding| binding.activation_height > checkpoint.snapshot_height)
-            || checkpoint
-                .transition_height
-                .is_some_and(|height| height > checkpoint.snapshot_height)
-        {
-            return Err(self.geometry_error(
-                ErrorKind::InvalidData,
-                "lane geometry checkpoint height, block hash, or activation is invalid",
-            ));
-        }
-        match (
-            checkpoint.transition_sequence,
-            checkpoint.transition_height,
-            checkpoint.transition_previous_catalog,
-            checkpoint.transition_previous_lineage_root,
-            checkpoint.transition_id,
-        ) {
-            (None, None, None, None, None) => {}
-            (
-                Some(sequence),
-                Some(height),
-                Some(previous_catalog),
-                Some(previous_lineage_root),
-                Some(transition_id),
-            ) if !lineage_root_is_zero(previous_lineage_root)
-                && transition_id
-                    == geometry_transition_id(
-                        sequence,
-                        height,
-                        previous_catalog,
-                        previous_lineage_root,
-                        checkpoint.catalog,
-                        checkpoint.lineage_root,
-                    ) => {}
-            _ => {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "lane geometry checkpoint transition binding is invalid",
-                ));
-            }
-        }
-        Ok(())
+        )
     }
 
     fn validate_pending_lane_geometry_gc(&self, journal: &LaneGeometryJournal) -> Result<()> {
-        if journal.pending_archive_gc.is_empty() {
-            if journal
-                .checkpoint
-                .as_ref()
-                .is_some_and(|checkpoint| checkpoint.pending_archive_gc_root.is_some())
-            {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "lane geometry checkpoint commits a missing pending archive GC set",
-                ));
-            }
-            return Ok(());
-        }
-        let checkpoint = journal.checkpoint.as_ref().ok_or_else(|| {
-            self.geometry_error(
-                ErrorKind::InvalidData,
-                "pending lane geometry GC has no checkpoint",
-            )
-        })?;
-        let retained_ids = journal
-            .records
-            .iter()
-            .map(|record| record.transition_id)
-            .collect::<BTreeSet<_>>();
-        let mut pending_ids = BTreeSet::new();
-        for (index, pending) in journal.pending_archive_gc.iter().enumerate() {
+        for pending in &journal.pending_archive_gc {
             let intent = &pending.intent;
             let standalone = LaneGeometryJournal {
                 version: JOURNAL_VERSION,
@@ -11817,58 +11431,6 @@ impl Kura {
                 records: vec![intent.clone()],
             };
             self.validate_lane_geometry_journal(&standalone)?;
-            if intent.phase != LaneGeometryPhase::CatalogPublished
-                || !pending_ids.insert(intent.transition_id)
-                || retained_ids.contains(&intent.transition_id)
-                || index > 0
-                    && (journal.pending_archive_gc[index - 1].intent.updated_catalog
-                        != intent.previous_catalog
-                        || journal.pending_archive_gc[index - 1]
-                            .intent
-                            .updated_lineage_root
-                            != intent.previous_lineage_root
-                        || journal.pending_archive_gc[index - 1]
-                            .intent
-                            .transition_sequence
-                            >= intent.transition_sequence
-                        || journal.pending_archive_gc[index - 1]
-                            .intent
-                            .transition_height
-                            > intent.transition_height)
-            {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "lane geometry journal has forged or non-contiguous pending archive GC",
-                ));
-            }
-        }
-        if checkpoint.pending_archive_gc_root
-            != Some(geometry_pending_archive_gc_root(
-                &journal.pending_archive_gc,
-            ))
-        {
-            return Err(self.geometry_error(
-                ErrorKind::InvalidData,
-                "lane geometry checkpoint does not bind its exact pending archive GC set",
-            ));
-        }
-        let last = journal
-            .pending_archive_gc
-            .last()
-            .expect("non-empty pending archive GC");
-        if last.intent.updated_catalog != checkpoint.catalog
-            || last.intent.updated_lineage_root != checkpoint.lineage_root
-            || checkpoint.transition_sequence != Some(last.intent.transition_sequence)
-            || checkpoint.transition_height != Some(last.intent.transition_height)
-            || checkpoint.transition_previous_catalog != Some(last.intent.previous_catalog)
-            || checkpoint.transition_previous_lineage_root
-                != Some(last.intent.previous_lineage_root)
-            || checkpoint.transition_id != Some(last.intent.transition_id)
-        {
-            return Err(self.geometry_error(
-                ErrorKind::InvalidData,
-                "lane geometry pending archive GC does not terminate at its checkpoint",
-            ));
         }
         Ok(())
     }
@@ -12109,30 +11671,13 @@ impl Kura {
         store_root: &Path,
         configured: &LaneConfigEntry,
     ) -> Result<(PathBuf, PathBuf, bool)> {
-        let journal_path = store_root.join(JOURNAL_FILE_NAME);
-        let Some(bytes) = Kura::read_regular_sidecar_bytes_for(
-            store_root,
-            &journal_path,
-            store_root,
-            usize::try_from(MAX_GEOMETRY_JOURNAL_BYTES)?,
-        )?
-        else {
+        let Some(journal) = bootstrap_read_lane_geometry_journal(store_root)? else {
             return Ok((
                 configured.blocks_dir(store_root),
                 configured.merge_log_path(store_root),
                 false,
             ));
         };
-        let mut cursor = bytes.as_slice();
-        let journal = LaneGeometryJournal::decode_all(&mut cursor).map_err(Error::NoritoFrame)?;
-        if journal.encode() != bytes {
-            return Err(lane_geometry_journal_structure_error(
-                store_root,
-                ErrorKind::InvalidData,
-                "lane geometry journal is not canonically encoded",
-            ));
-        }
-        validate_lane_geometry_journal_structure(store_root, &journal)?;
 
         let primary_lane = configured.lane_id;
         let applied_prefix = journal
@@ -12191,48 +11736,12 @@ impl Kura {
             }
         }
 
-        let checkpoint_binding = journal.checkpoint.as_ref().and_then(|checkpoint| {
-            checkpoint
-                .bindings
-                .iter()
-                .find(|binding| binding.lane_id == primary_lane)
-        });
-        let first_previous = journal.records.iter().find_map(|record| {
-            record
-                .previous_bindings
-                .iter()
-                .find(|binding| binding.lane_id == primary_lane)
-        });
-        let mut active_binding = checkpoint_binding.or(first_previous);
-        for record in &journal.records[..applied_prefix] {
-            if let Some(binding) = record
-                .updated_bindings
-                .iter()
-                .find(|binding| binding.lane_id == primary_lane)
-            {
-                active_binding = Some(binding);
-            }
-        }
-        let Some(binding) = active_binding else {
-            return Ok((
-                configured.blocks_dir(store_root),
-                configured.merge_log_path(store_root),
-                false,
-            ));
-        };
-        let blocks = store_root.join(&binding.blocks_path);
-        let merge = store_root.join(&binding.merge_path);
-        if !bootstrap_validate_path_kind(store_root, &blocks, true)?
-            || !bootstrap_validate_path_kind(store_root, &merge, false)?
-        {
-            return Err(lane_geometry_journal_structure_error(
-                store_root,
-                ErrorKind::NotFound,
-                "durable primary binding is not fully present before Kura startup",
-            ));
-        }
-        bootstrap_require_lane_marker(store_root, &blocks, binding)?;
-        Ok((blocks, merge, true))
+        bootstrap_resolve_primary_binding(
+            store_root,
+            configured,
+            bootstrap_primary_binding(&journal, primary_lane, applied_prefix),
+            "durable primary binding is not fully present before Kura startup",
+        )
     }
 
     /// Resolve the committed primary binding without completing any pending geometry move.
@@ -12240,30 +11749,13 @@ impl Kura {
         store_root: &Path,
         configured: &LaneConfigEntry,
     ) -> Result<(PathBuf, PathBuf, bool)> {
-        let journal_path = store_root.join(JOURNAL_FILE_NAME);
-        let Some(bytes) = Kura::read_regular_sidecar_bytes_for(
-            store_root,
-            &journal_path,
-            store_root,
-            usize::try_from(MAX_GEOMETRY_JOURNAL_BYTES)?,
-        )?
-        else {
+        let Some(journal) = bootstrap_read_lane_geometry_journal(store_root)? else {
             return Err(lane_geometry_journal_structure_error(
                 store_root,
                 ErrorKind::NotFound,
                 "configured lane journal is missing during provisional snapshot startup",
             ));
         };
-        let mut cursor = bytes.as_slice();
-        let journal = LaneGeometryJournal::decode_all(&mut cursor).map_err(Error::NoritoFrame)?;
-        if journal.encode() != bytes {
-            return Err(lane_geometry_journal_structure_error(
-                store_root,
-                ErrorKind::InvalidData,
-                "lane geometry journal is not canonically encoded",
-            ));
-        }
-        validate_lane_geometry_journal_structure(store_root, &journal)?;
         if journal.records.iter().any(|record| {
             !matches!(
                 record.phase,
@@ -12278,48 +11770,12 @@ impl Kura {
         }
 
         let primary_lane = configured.lane_id;
-        let checkpoint_binding = journal.checkpoint.as_ref().and_then(|checkpoint| {
-            checkpoint
-                .bindings
-                .iter()
-                .find(|binding| binding.lane_id == primary_lane)
-        });
-        let first_previous = journal.records.iter().find_map(|record| {
-            record
-                .previous_bindings
-                .iter()
-                .find(|binding| binding.lane_id == primary_lane)
-        });
-        let mut active_binding = checkpoint_binding.or(first_previous);
-        for record in &journal.records {
-            if let Some(binding) = record
-                .updated_bindings
-                .iter()
-                .find(|binding| binding.lane_id == primary_lane)
-            {
-                active_binding = Some(binding);
-            }
-        }
-        let Some(binding) = active_binding else {
-            return Ok((
-                configured.blocks_dir(store_root),
-                configured.merge_log_path(store_root),
-                false,
-            ));
-        };
-        let blocks = store_root.join(&binding.blocks_path);
-        let merge = store_root.join(&binding.merge_path);
-        if !bootstrap_validate_path_kind(store_root, &blocks, true)?
-            || !bootstrap_validate_path_kind(store_root, &merge, false)?
-        {
-            return Err(lane_geometry_journal_structure_error(
-                store_root,
-                ErrorKind::NotFound,
-                "durable primary binding is not fully present before provisional startup",
-            ));
-        }
-        bootstrap_require_lane_marker(store_root, &blocks, binding)?;
-        Ok((blocks, merge, true))
+        bootstrap_resolve_primary_binding(
+            store_root,
+            configured,
+            bootstrap_primary_binding(&journal, primary_lane, journal.records.len()),
+            "durable primary binding is not fully present before provisional startup",
+        )
     }
 
     fn geometry_error(&self, kind: ErrorKind, message: &'static str) -> Error {
@@ -12345,6 +11801,92 @@ impl Kura {
         }
         Ok(())
     }
+}
+
+fn bootstrap_read_lane_geometry_journal(store_root: &Path) -> Result<Option<LaneGeometryJournal>> {
+    let journal_path = store_root.join(JOURNAL_FILE_NAME);
+    let Some(bytes) = Kura::read_regular_sidecar_bytes_for(
+        store_root,
+        &journal_path,
+        store_root,
+        usize::try_from(MAX_GEOMETRY_JOURNAL_BYTES)?,
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut cursor = bytes.as_slice();
+    let journal = LaneGeometryJournal::decode_all(&mut cursor).map_err(Error::NoritoFrame)?;
+    if journal.encode() != bytes {
+        return Err(lane_geometry_journal_structure_error(
+            store_root,
+            ErrorKind::InvalidData,
+            "lane geometry journal is not canonically encoded",
+        ));
+    }
+    validate_lane_geometry_journal_structure(store_root, &journal)?;
+    Ok(Some(journal))
+}
+
+fn bootstrap_primary_binding(
+    journal: &LaneGeometryJournal,
+    primary_lane: LaneId,
+    applied_records: usize,
+) -> Option<&LaneGeometryBinding> {
+    let mut active = journal
+        .checkpoint
+        .as_ref()
+        .and_then(|checkpoint| {
+            checkpoint
+                .bindings
+                .iter()
+                .find(|binding| binding.lane_id == primary_lane)
+        })
+        .or_else(|| {
+            journal.records.iter().find_map(|record| {
+                record
+                    .previous_bindings
+                    .iter()
+                    .find(|binding| binding.lane_id == primary_lane)
+            })
+        });
+    for record in &journal.records[..applied_records] {
+        if let Some(binding) = record
+            .updated_bindings
+            .iter()
+            .find(|binding| binding.lane_id == primary_lane)
+        {
+            active = Some(binding);
+        }
+    }
+    active
+}
+
+fn bootstrap_resolve_primary_binding(
+    store_root: &Path,
+    configured: &LaneConfigEntry,
+    binding: Option<&LaneGeometryBinding>,
+    missing_message: &'static str,
+) -> Result<(PathBuf, PathBuf, bool)> {
+    let Some(binding) = binding else {
+        return Ok((
+            configured.blocks_dir(store_root),
+            configured.merge_log_path(store_root),
+            false,
+        ));
+    };
+    let blocks = store_root.join(&binding.blocks_path);
+    let merge = store_root.join(&binding.merge_path);
+    if !bootstrap_validate_path_kind(store_root, &blocks, true)?
+        || !bootstrap_validate_path_kind(store_root, &merge, false)?
+    {
+        return Err(lane_geometry_journal_structure_error(
+            store_root,
+            ErrorKind::NotFound,
+            missing_message,
+        ));
+    }
+    bootstrap_require_lane_marker(store_root, &blocks, binding)?;
+    Ok((blocks, merge, true))
 }
 
 fn bootstrap_validate_path_kind(store_root: &Path, path: &Path, directory: bool) -> Result<bool> {

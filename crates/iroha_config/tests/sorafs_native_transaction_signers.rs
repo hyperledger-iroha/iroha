@@ -174,34 +174,26 @@ fn complete_bindings_accept_exact_ed25519_and_ml_dsa_public_identities() {
     let actual = parse_overlay(&complete_source(&fixtures))
         .expect("four complete, distinct signer bindings must parse");
     let bindings = &actual.torii.sorafs_storage.native_transaction_signers;
+    let proof = bindings
+        .proof_outcome
+        .as_ref()
+        .expect("proof signer binding");
+    let proof_fixture = &fixtures[0];
+    let repair = bindings.repair.as_ref().expect("repair signer binding");
+    let repair_fixture = &fixtures[1];
+    let reserve = bindings.reserve.as_ref().expect("reserve signer binding");
+    let reserve_fixture = &fixtures[2];
+    let orderbook = bindings
+        .orderbook
+        .as_ref()
+        .expect("orderbook signer binding");
+    let orderbook_fixture = &fixtures[3];
 
     for (actual, expected, algorithm) in [
-        (
-            bindings
-                .proof_outcome
-                .as_ref()
-                .expect("proof signer binding"),
-            &fixtures[0],
-            Algorithm::Ed25519,
-        ),
-        (
-            bindings.repair.as_ref().expect("repair signer binding"),
-            &fixtures[1],
-            Algorithm::MlDsa,
-        ),
-        (
-            bindings.reserve.as_ref().expect("reserve signer binding"),
-            &fixtures[2],
-            Algorithm::Ed25519,
-        ),
-        (
-            bindings
-                .orderbook
-                .as_ref()
-                .expect("orderbook signer binding"),
-            &fixtures[3],
-            Algorithm::MlDsa,
-        ),
+        (proof, proof_fixture, Algorithm::Ed25519),
+        (repair, repair_fixture, Algorithm::MlDsa),
+        (reserve, reserve_fixture, Algorithm::Ed25519),
+        (orderbook, orderbook_fixture, Algorithm::MlDsa),
     ] {
         assert_eq!(actual.handle, expected.handle);
         assert_eq!(actual.authority.to_string(), expected.authority);

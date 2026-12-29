@@ -22,6 +22,7 @@ use futures_util::{
 };
 use integration_tests::sandbox;
 use iroha::{
+    client::{Client, Status},
     crypto::{Algorithm, KeyPair},
     data_model::{
         Level,
@@ -53,9 +54,11 @@ use iroha::{
             RamLfeExecutionReceiptPayload, RamLfeOutputOpening, RamLfeOutputOpeningPayload,
             RamLfeProgramId, RamLfeProgramPolicy, RamLfeReceiptAttestation,
         },
+        transaction::FeePaymentIntent,
     },
 };
 use iroha_config::parameters::actual::LaneConfig as ActualLaneConfig;
+use iroha_config_base::toml::{WriteExt as _, Writer as TomlWriter};
 use iroha_core::{da::proof_policy_bundle, sumeragi::network_topology::commit_quorum_from_len};
 use iroha_crypto::{
     BfvEvaluationKeyBundle, BfvParameters, Hash, RamLfeBackend, RamLfeVerificationMode, Signature,
@@ -66,7 +69,8 @@ use iroha_crypto::{
     try_bfv_programmed_public_parameters_with_program,
 };
 use iroha_test_network::{
-    Network, NetworkBuilder, genesis_factory_with_post_topology, init_instruction_registry,
+    Network, NetworkBuilder, NetworkPeer, genesis_factory_with_post_topology,
+    init_instruction_registry,
 };
 use iroha_test_samples::{
     ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR, REAL_GENESIS_ACCOUNT_ID,
@@ -78,10 +82,22 @@ use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use reqwest::Client as HttpClient;
 use tempfile::tempdir;
-use tokio::{sync::Mutex, task, time::sleep};
+use tokio::{
+    sync::{Mutex, MutexGuard},
+    task,
+    time::sleep,
+};
 use toml::{Table, Value as TomlValue};
 
 static LOCALNET_SMOKE_GUARD: OnceLock<Mutex<()>> = OnceLock::new();
+
+async fn localnet_smoke_guard() -> MutexGuard<'static, ()> {
+    init_instruction_registry();
+    LOCALNET_SMOKE_GUARD
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .await
+}
 const SMOKE_PIPELINE_TIME: Duration = Duration::from_secs(2);
 const STATUS_POLL_TIMEOUT: Duration = Duration::from_secs(15);
 const STATUS_LOG_INTERVAL: Duration = Duration::from_secs(2);
@@ -177,6 +193,136 @@ const REALISTIC_30TPS_NPOS_FEE_FUNDING_CHUNK: usize = 128;
 const REALISTIC_30TPS_RAM_LFE_EMAIL_POLICY_ID: &str = "email#realistic";
 const REALISTIC_30TPS_RAM_LFE_EMAIL_PROGRAM_ID: &str = "email_realistic";
 const FAIL_ON_SANDBOX_SKIP_ENV: &str = "IROHA_FAIL_ON_SANDBOX_SKIP";
+
+fn write_local_throughput_torii_limits(layer: &mut TomlWriter<'_>) {
+    let loopback_cidrs = TomlValue::Array(vec![
+        TomlValue::String("127.0.0.0/8".into()),
+        TomlValue::String("::1/128".into()),
+    ]);
+    layer
+        .write(["torii", "preauth_allow_cidrs"], loopback_cidrs.clone())
+        .write(["torii", "api_allow_cidrs"], loopback_cidrs)
+        .write(["torii", "preauth_rate_per_ip_per_sec"], 1_000_000_i64)
+        .write(["torii", "preauth_burst_per_ip"], 2_000_000_i64)
+        .write(["torii", "query_rate_per_authority_per_sec"], 0_i64)
+        .write(["torii", "query_burst_per_authority"], 0_i64)
+        .write(["torii", "tx_rate_per_authority_per_sec"], 0_i64)
+        .write(["torii", "tx_burst_per_authority"], 0_i64)
+        .write(["torii", "api_high_load_tx_threshold"], 262_144_i64);
+}
+
+fn write_public_gossip_fallback(layer: &mut TomlWriter<'_>) {
+    layer
+        .write(
+            ["network", "transaction_gossip_restricted_fallback"],
+            "public_overlay",
+        )
+        .write(
+            ["network", "transaction_gossip_restricted_public_payload"],
+            "forward",
+        );
+}
+
+fn write_local_queue_caps(layer: &mut TomlWriter<'_>) {
+    layer
+        .write(["network", "p2p_post_queue_cap"], 8192_i64)
+        .write(["network", "p2p_queue_cap_high"], 16384_i64)
+        .write(["network", "p2p_queue_cap_low"], 65536_i64)
+        .write(["network", "disconnect_on_post_overflow"], false);
+}
+
+fn write_da_timeouts(
+    layer: &mut TomlWriter<'_>,
+    quorum_multiplier: i64,
+    availability_multiplier: i64,
+    availability_floor_ms: Option<i64>,
+) {
+    layer
+        .write(
+            ["sumeragi", "advanced", "da", "quorum_timeout_multiplier"],
+            quorum_multiplier,
+        )
+        .write(
+            [
+                "sumeragi",
+                "advanced",
+                "da",
+                "availability_timeout_multiplier",
+            ],
+            availability_multiplier,
+        );
+    if let Some(floor_ms) = availability_floor_ms {
+        layer.write(
+            [
+                "sumeragi",
+                "advanced",
+                "da",
+                "availability_timeout_floor_ms",
+            ],
+            floor_ms,
+        );
+    }
+}
+
+fn write_pacemaker_limits(layer: &mut TomlWriter<'_>, max_backoff_ms: i64) {
+    layer
+        .write(
+            ["sumeragi", "advanced", "pacemaker", "max_backoff_ms"],
+            max_backoff_ms,
+        )
+        .write(
+            ["sumeragi", "advanced", "pacemaker", "rtt_floor_multiplier"],
+            1_i64,
+        );
+}
+
+fn permissioned_smoke_builder(cadence: Duration) -> NetworkBuilder {
+    NetworkBuilder::new()
+        .with_peers(4)
+        .with_auto_populated_trusted_peers()
+        .with_real_genesis_keypair()
+        .with_block_cadence(cadence)
+        .with_genesis_instruction(SetParameter::new(Parameter::Block(
+            BlockParameter::MaxTransactions(nonzero!(1_u64)),
+        )))
+        .with_permissioned_consensus()
+}
+
+async fn warmup_localnet(
+    network: &Network,
+    status_timeout: Duration,
+) -> Result<(u64, Vec<Status>)> {
+    wait_for_status_responses(network, Duration::from_secs(30)).await?;
+    let baseline = collect_statuses(network, status_timeout).await?;
+    let warmup_height = baseline
+        .iter()
+        .map(|status| status.blocks)
+        .min()
+        .unwrap_or_default()
+        .saturating_add(1);
+    for peer in network.peers() {
+        let message = format!("localnet warmup block {}", peer.mnemonic());
+        peer.client()
+            .submit::<InstructionBox>(
+                Log::new(Level::INFO, message).into(),
+                FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .wrap_err_with(|| {
+                format!(
+                    "failed to submit warmup log instruction to {}",
+                    peer.mnemonic()
+                )
+            })?;
+    }
+    wait_for_converged_height(network, warmup_height, Duration::from_secs(45)).await?;
+    let statuses = collect_statuses(network, status_timeout).await?;
+    let baseline_height = statuses
+        .iter()
+        .map(|status| status.blocks)
+        .min()
+        .unwrap_or_default();
+    Ok((baseline_height, statuses))
+}
 // Grouped localnet runs can take longer to publish authoritative Nexus bindings
 // than the earlier exact-test-only timeout budget.
 const ROUTE_BINDING_TIMEOUT: Duration = Duration::from_secs(120);
@@ -200,6 +346,20 @@ fn remove_env_var(key: &str) {
     unsafe {
         std::env::remove_var(key);
     }
+}
+
+fn finish_client_ttl_run(
+    result: Result<()>,
+    previous_ttl: Option<std::ffi::OsString>,
+    test_name: &str,
+) -> Result<()> {
+    if let Some(previous_ttl) = previous_ttl {
+        set_env_var("IROHA_TEST_CLIENT_TTL_MS", previous_ttl);
+    } else {
+        remove_env_var("IROHA_TEST_CLIENT_TTL_MS");
+    }
+    sandbox::handle_result(result, test_name)?;
+    Ok(())
 }
 
 fn env_or_default(key: &str, default: u64) -> u64 {
@@ -261,7 +421,7 @@ fn realistic_30tps_snapshot_settings(rotating_fault: bool) -> (&'static str, u64
 }
 
 async fn submit_route_probe_with_retry(
-    client: &iroha::client::Client,
+    client: &Client,
     message: &str,
     timeout: Duration,
     context: &str,
@@ -270,7 +430,7 @@ async fn submit_route_probe_with_retry(
     loop {
         match client.submit::<InstructionBox>(
             Log::new(Level::INFO, message.to_owned()).into(),
-            iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            FeePaymentIntent::authority(Vec::new(), None),
         ) {
             Ok(_) => return Ok(true),
             Err(err)
@@ -456,7 +616,7 @@ async fn submit_logs(
     start_idx: u64,
     tx_count: u64,
     network: &Network,
-    submit_clients: &[iroha::client::Client],
+    submit_clients: &[Client],
     submit_batch: u64,
     submit_parallelism: usize,
     queue_soft_limit: u64,
@@ -491,10 +651,7 @@ async fn submit_logs(
                         client
                             .submit::<InstructionBox>(
                                 Log::new(Level::INFO, payload).into(),
-                                iroha::data_model::transaction::FeePaymentIntent::authority(
-                                    Vec::new(),
-                                    None,
-                                ),
+                                FeePaymentIntent::authority(Vec::new(), None),
                             )
                             .wrap_err_with(|| format!("failed to submit log instruction {idx}"))
                     });
@@ -519,7 +676,7 @@ struct TransferLoadAccount {
 #[derive(Clone)]
 struct TransferSubmitAccount {
     id: AccountId,
-    clients: Vec<iroha::client::Client>,
+    clients: Vec<Client>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -564,7 +721,7 @@ struct RamLfeEmailLoadAccount {
 #[derive(Clone)]
 struct RamLfeEmailSubmitAccount {
     id: AccountId,
-    clients: Vec<iroha::client::Client>,
+    clients: Vec<Client>,
     uaid: UniversalAccountId,
 }
 
@@ -636,11 +793,8 @@ async fn fund_realistic_npos_transfer_fee_accounts(
     let before_statuses = collect_statuses(network, STATUS_POLL_TIMEOUT)
         .await
         .wrap_err("failed to collect baseline status before NPoS fee funding")?;
-    let baseline_approved = before_statuses
-        .iter()
-        .map(|status| status.txs_approved)
-        .min()
-        .unwrap_or_default();
+    let baseline_approved =
+        ThroughputStatusSummary::from_live_statuses(&before_statuses).min_txs_approved;
     let instruction_chunks = realistic_npos_fee_funding_instruction_chunks(accounts);
     let target_approved = baseline_approved.saturating_add(
         u64::try_from(instruction_chunks.len()).expect("funding chunk count fits u64"),
@@ -969,7 +1123,7 @@ fn realistic_submit_accept_quorum(client_count: usize, tolerated_faults: usize) 
 }
 
 fn submit_prepared_to_accept_quorum(
-    clients: &[iroha::client::Client],
+    clients: &[Client],
     payload: &iroha::client::PreparedTransactionPayload,
     required_accepts: usize,
 ) -> Result<()> {
@@ -1176,7 +1330,7 @@ async fn submit_transfers_paced(
 }
 
 fn verify_realistic_transfer_balances(
-    client: &iroha::client::Client,
+    client: &Client,
     asset_definition_id: &AssetDefinitionId,
     accounts: &[TransferLoadAccount],
     tx_count: u64,
@@ -1208,7 +1362,7 @@ fn verify_realistic_transfer_balances(
 }
 
 fn verify_realistic_ram_lfe_email_claim_counts(
-    client: &iroha::client::Client,
+    client: &Client,
     accounts: &[RamLfeEmailLoadAccount],
     tx_count: u64,
     rng_seed: u64,
@@ -1613,7 +1767,7 @@ impl Realistic30TpsStatusRecoverySample {
 }
 
 fn realistic_30tps_peer_snapshot_observation(
-    peer: &iroha_test_network::NetworkPeer,
+    peer: &NetworkPeer,
 ) -> Realistic30TpsSnapshotObservation {
     let store_dir = peer.kura_store_dir().join("snapshot");
     let (data_bytes, data_modified_ms, mut errors) =
@@ -2078,7 +2232,7 @@ async fn restart_realistic_30tps_peer(
 
 async fn wait_for_realistic_peer_status(
     peer_index: usize,
-    peer: &iroha_test_network::NetworkPeer,
+    peer: &NetworkPeer,
     context: &str,
     restart_started_ms: u64,
     timeout: Duration,
@@ -2199,49 +2353,35 @@ async fn realistic_30tps_catch_up_target(
 }
 
 fn realistic_30tps_catch_up_target_from_statuses(
-    statuses: &[iroha::client::Status],
+    statuses: &[Status],
 ) -> Result<Realistic30TpsCatchUpTarget> {
     ensure!(
         !statuses.is_empty(),
         "cannot compute recovery target without any healthy peer status"
     );
+    let summary = ThroughputStatusSummary::from_live_statuses(statuses);
     Ok(Realistic30TpsCatchUpTarget {
-        blocks_non_empty: statuses
-            .iter()
-            .map(|status| status.blocks_non_empty)
-            .max()
-            .unwrap_or_default(),
-        txs_approved: statuses
-            .iter()
-            .map(|status| status.txs_approved)
-            .max()
-            .unwrap_or_default(),
+        blocks_non_empty: summary.max_blocks_non_empty,
+        txs_approved: summary.max_txs_approved,
     })
 }
 
 fn realistic_30tps_strict_progress_target_from_statuses(
-    statuses: &[iroha::client::Status],
+    statuses: &[Status],
 ) -> Result<Realistic30TpsCatchUpTarget> {
     ensure!(
         !statuses.is_empty(),
         "cannot compute strict progress target without any peer status"
     );
+    let summary = ThroughputStatusSummary::from_live_statuses(statuses);
     Ok(Realistic30TpsCatchUpTarget {
-        blocks_non_empty: statuses
-            .iter()
-            .map(|status| status.blocks_non_empty)
-            .min()
-            .unwrap_or_default(),
-        txs_approved: statuses
-            .iter()
-            .map(|status| status.txs_approved)
-            .min()
-            .unwrap_or_default(),
+        blocks_non_empty: summary.min_blocks_non_empty,
+        txs_approved: summary.min_txs_approved,
     })
 }
 
 fn realistic_30tps_statuses_exceed_strict_progress_target(
-    statuses: &[iroha::client::Status],
+    statuses: &[Status],
     target: Realistic30TpsCatchUpTarget,
 ) -> bool {
     realistic_30tps_strict_progress_target_from_statuses(statuses).is_ok_and(|current| {
@@ -2251,7 +2391,7 @@ fn realistic_30tps_statuses_exceed_strict_progress_target(
 }
 
 fn realistic_30tps_statuses_satisfy_post_heal_progress(
-    statuses: &[iroha::client::Status],
+    statuses: &[Status],
     target: Realistic30TpsCatchUpTarget,
     final_target_approved: u64,
 ) -> bool {
@@ -2263,37 +2403,22 @@ fn realistic_30tps_statuses_satisfy_post_heal_progress(
 }
 
 fn realistic_30tps_convergence_span_from_statuses(
-    statuses: &[iroha::client::Status],
+    statuses: &[Status],
 ) -> Result<Realistic30TpsConvergenceSpan> {
     ensure!(
         !statuses.is_empty(),
         "cannot compute all-peer convergence without any peer status"
     );
+    let summary = ThroughputStatusSummary::from_live_statuses(statuses);
     Ok(Realistic30TpsConvergenceSpan {
-        min_blocks_non_empty: statuses
-            .iter()
-            .map(|status| status.blocks_non_empty)
-            .min()
-            .unwrap_or_default(),
-        max_blocks_non_empty: statuses
-            .iter()
-            .map(|status| status.blocks_non_empty)
-            .max()
-            .unwrap_or_default(),
-        min_txs_approved: statuses
-            .iter()
-            .map(|status| status.txs_approved)
-            .min()
-            .unwrap_or_default(),
-        max_txs_approved: statuses
-            .iter()
-            .map(|status| status.txs_approved)
-            .max()
-            .unwrap_or_default(),
+        min_blocks_non_empty: summary.min_blocks_non_empty,
+        max_blocks_non_empty: summary.max_blocks_non_empty,
+        min_txs_approved: summary.min_txs_approved,
+        max_txs_approved: summary.max_txs_approved,
     })
 }
 
-fn realistic_30tps_statuses_are_converged(statuses: &[iroha::client::Status]) -> Result<bool> {
+fn realistic_30tps_statuses_are_converged(statuses: &[Status]) -> Result<bool> {
     let span = realistic_30tps_convergence_span_from_statuses(statuses)?;
     Ok(span
         .max_blocks_non_empty
@@ -2328,7 +2453,7 @@ fn realistic_30tps_convergence_progress_since(
 }
 
 fn realistic_30tps_catch_up_progress_since(
-    status: &iroha::client::Status,
+    status: &Status,
     last_seen: Realistic30TpsCatchUpTarget,
 ) -> Option<Realistic30TpsCatchUpTarget> {
     let current = Realistic30TpsCatchUpTarget {
@@ -2363,7 +2488,7 @@ async fn realistic_30tps_healthy_status_snapshots(
             }),
     )
     .await?;
-    Ok(statuses.iter().map(StatusSnapshot::from_status).collect())
+    Ok(status_snapshots(&statuses))
 }
 
 async fn realistic_30tps_catch_up_sample(
@@ -2763,11 +2888,7 @@ async fn run_realistic_30tps_localnet(
     test_name: &'static str,
     rotating_fault: Option<Realistic30TpsRotatingFaultConfig>,
 ) -> Result<()> {
-    init_instruction_registry();
-    let _guard = LOCALNET_SMOKE_GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .await;
+    let _guard = localnet_smoke_guard().await;
 
     let duration_secs = env_or_default(
         "IROHA_REALISTIC_30TPS_DURATION_SECS",
@@ -2890,7 +3011,7 @@ async fn run_realistic_30tps_localnet(
         .with_config_layer(|layer| {
             let logger_level =
                 std::env::var("IROHA_REALISTIC_30TPS_LOG_LEVEL").unwrap_or_else(|_| "WARN".into());
-            layer
+            let layer = layer
                 .write(["logger", "level"], logger_level)
                 .write(["network", "transaction_gossip_period_ms"], 20_i64)
                 .write(["network", "transaction_gossip_size"], 64_i64)
@@ -2899,19 +3020,10 @@ async fn run_realistic_30tps_localnet(
                 .write(
                     ["network", "transaction_gossip_restricted_target_cap"],
                     8_i64,
-                )
-                .write(
-                    ["network", "transaction_gossip_restricted_fallback"],
-                    "public_overlay",
-                )
-                .write(
-                    ["network", "transaction_gossip_restricted_public_payload"],
-                    "forward",
-                )
-                .write(["network", "p2p_post_queue_cap"], 8192_i64)
-                .write(["network", "p2p_queue_cap_high"], 16384_i64)
-                .write(["network", "p2p_queue_cap_low"], 65536_i64)
-                .write(["network", "disconnect_on_post_overflow"], false)
+                );
+            write_public_gossip_fallback(layer);
+            write_local_queue_caps(layer);
+            layer
                 .write(
                     ["sumeragi", "advanced", "worker", "parallel_ingress"],
                     false,
@@ -2924,29 +3036,9 @@ async fn run_realistic_30tps_localnet(
                         "vote_burst_cap_with_payload_backlog",
                     ],
                     1_i64,
-                )
-                .write(
-                    ["sumeragi", "advanced", "da", "quorum_timeout_multiplier"],
-                    1_i64,
-                )
-                .write(
-                    [
-                        "sumeragi",
-                        "advanced",
-                        "da",
-                        "availability_timeout_multiplier",
-                    ],
-                    1_i64,
-                )
-                .write(
-                    [
-                        "sumeragi",
-                        "advanced",
-                        "da",
-                        "availability_timeout_floor_ms",
-                    ],
-                    100_i64,
-                )
+                );
+            write_da_timeouts(layer, 1_i64, 1_i64, Some(100_i64));
+            layer
                 .write(
                     ["sumeragi", "block", "fast_finality_max_transactions"],
                     i64::try_from(block_max_txs).expect("realistic block max txs fits i64"),
@@ -2963,34 +3055,13 @@ async fn run_realistic_30tps_localnet(
                 .write(
                     ["nexus", "fusion", "exit_teu"],
                     THROUGHPUT_LANE_TEU_CAPACITY,
-                )
-                .write(
-                    ["torii", "preauth_allow_cidrs"],
-                    TomlValue::Array(vec![
-                        TomlValue::String("127.0.0.0/8".into()),
-                        TomlValue::String("::1/128".into()),
-                    ]),
-                )
-                .write(
-                    ["torii", "api_allow_cidrs"],
-                    TomlValue::Array(vec![
-                        TomlValue::String("127.0.0.0/8".into()),
-                        TomlValue::String("::1/128".into()),
-                    ]),
-                )
-                .write(["torii", "preauth_rate_per_ip_per_sec"], 1_000_000_i64)
-                .write(["torii", "preauth_burst_per_ip"], 2_000_000_i64)
-                .write(["torii", "query_rate_per_authority_per_sec"], 0_i64)
-                .write(["torii", "query_burst_per_authority"], 0_i64)
-                .write(["torii", "tx_rate_per_authority_per_sec"], 0_i64)
-                .write(["torii", "tx_burst_per_authority"], 0_i64)
-                .write(["torii", "api_high_load_tx_threshold"], 262_144_i64)
-                .write(["snapshot", "mode"], snapshot_mode)
-                .write(
-                    ["snapshot", "create_every_ms"],
-                    i64::try_from(snapshot_create_every_config_ms)
-                        .expect("snapshot create interval fits i64"),
                 );
+            layer.write(["snapshot", "mode"], snapshot_mode).write(
+                ["snapshot", "create_every_ms"],
+                i64::try_from(snapshot_create_every_config_ms)
+                    .expect("snapshot create interval fits i64"),
+            );
+            write_local_throughput_torii_limits(layer);
         });
     if consensus_mode.is_npos() {
         let mut npos = SumeragiNposParameters::default();
@@ -3068,16 +3139,10 @@ async fn run_realistic_30tps_localnet(
                     .wrap_err("failed to fund realistic NPoS transfer fee accounts")?;
             }
             let baseline_statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?;
-            let baseline_non_empty = baseline_statuses
-                .iter()
-                .map(|status| status.blocks_non_empty)
-                .min()
-                .unwrap_or_default();
-            let baseline_approved = baseline_statuses
-                .iter()
-                .map(|status| status.txs_approved)
-                .min()
-                .unwrap_or_default();
+            let baseline_summary =
+                ThroughputStatusSummary::from_live_statuses(&baseline_statuses);
+            let baseline_non_empty = baseline_summary.min_blocks_non_empty;
+            let baseline_approved = baseline_summary.min_txs_approved;
             let target_non_empty = baseline_non_empty.saturating_add(target_blocks);
             let target_approved = baseline_approved.saturating_add(total_txs);
             artifacts.recipe = Some(ThroughputArtifactRecipe {
@@ -3334,7 +3399,7 @@ async fn run_realistic_30tps_localnet(
                 {
                     Ok(statuses) => {
                         let status_snapshots: Vec<StatusSnapshot> =
-                            statuses.iter().map(StatusSnapshot::from_status).collect();
+                            status_snapshots(&statuses);
                         let progress_summary =
                             ThroughputStatusSummary::from_statuses_tolerating_lagging(
                                 &status_snapshots,
@@ -3355,22 +3420,16 @@ async fn run_realistic_30tps_localnet(
                         )
                         .await
                         {
-                            Ok(sumeragi) => sumeragi
-                                .iter()
-                                .map(SumeragiStatusSnapshot::from_status)
-                                .collect(),
+                            Ok(sumeragi) => sumeragi_snapshots(&sumeragi),
                             Err(err) => {
                                 eprintln!("sumeragi status sample failed: {err:?}");
                                 Vec::new()
                             }
                         };
-                        let timestamp_ms = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis();
+                        let timestamp_ms = unix_timestamp_ms();
                         artifacts.samples.push(ThroughputSample {
                             phase: Some("load".to_owned()),
-                            timestamp_ms: u64::try_from(timestamp_ms).unwrap_or(u64::MAX),
+                            timestamp_ms,
                             statuses: status_snapshots.clone(),
                             sumeragi: sumeragi_snapshots,
                         });
@@ -3456,10 +3515,7 @@ async fn run_realistic_30tps_localnet(
             let load_end_statuses =
                 collect_realistic_statuses(&network, STATUS_POLL_TIMEOUT, fault_controller.is_some())
                     .await?;
-            let load_end_snapshots: Vec<StatusSnapshot> = load_end_statuses
-                .iter()
-                .map(StatusSnapshot::from_status)
-                .collect();
+            let load_end_snapshots: Vec<StatusSnapshot> = status_snapshots(&load_end_statuses);
             let load_end_summary = ThroughputStatusSummary::from_statuses_tolerating_lagging(
                 &load_end_snapshots,
                 tolerated_progress_lagging,
@@ -3502,7 +3558,7 @@ async fn run_realistic_30tps_localnet(
                 )
                 .await?;
                 let status_snapshots: Vec<StatusSnapshot> =
-                    after_statuses.iter().map(StatusSnapshot::from_status).collect();
+                    status_snapshots(&after_statuses);
                 drain_progress_summary =
                     ThroughputStatusSummary::from_statuses_tolerating_lagging(
                         &status_snapshots,
@@ -3514,22 +3570,16 @@ async fn run_realistic_30tps_localnet(
                 )
                 .await
                 {
-                    Ok(sumeragi) => sumeragi
-                        .iter()
-                        .map(SumeragiStatusSnapshot::from_status)
-                        .collect(),
+                    Ok(sumeragi) => sumeragi_snapshots(&sumeragi),
                     Err(err) => {
                         eprintln!("sumeragi status drain sample failed: {err:?}");
                         Vec::new()
                     }
                 };
-                let timestamp_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis();
+                let timestamp_ms = unix_timestamp_ms();
                 artifacts.samples.push(ThroughputSample {
                     phase: Some("drain".to_owned()),
-                    timestamp_ms: u64::try_from(timestamp_ms).unwrap_or(u64::MAX),
+                    timestamp_ms,
                     statuses: status_snapshots.clone(),
                     sumeragi: sumeragi_snapshots,
                 });
@@ -3594,21 +3644,10 @@ async fn run_realistic_30tps_localnet(
                     .wrap_err("healed network did not preserve approved transaction convergence")?;
                 after_statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?;
             }
-            let min_non_empty = after_statuses
-                .iter()
-                .map(|status| status.blocks_non_empty)
-                .min()
-                .unwrap_or_default();
-            let min_approved = after_statuses
-                .iter()
-                .map(|status| status.txs_approved)
-                .min()
-                .unwrap_or_default();
-            let max_rejected = after_statuses
-                .iter()
-                .map(|status| status.txs_rejected)
-                .max()
-                .unwrap_or_default();
+            let after_summary = ThroughputStatusSummary::from_live_statuses(&after_statuses);
+            let min_non_empty = after_summary.min_blocks_non_empty;
+            let min_approved = after_summary.min_txs_approved;
+            let max_rejected = after_summary.max_txs_rejected;
             let produced_blocks = min_non_empty.saturating_sub(baseline_non_empty);
             let load_avg_secs_per_block =
                 seconds_per_block(load_end_elapsed, load_end_produced_blocks);
@@ -3620,7 +3659,7 @@ async fn run_realistic_30tps_localnet(
                 artifacts.after_metrics = after_metrics;
             }
             let final_snapshots: Vec<StatusSnapshot> =
-                after_statuses.iter().map(StatusSnapshot::from_status).collect();
+                status_snapshots(&after_statuses);
             let final_summary = ThroughputStatusSummary::from_statuses(&final_snapshots);
             let total_elapsed = run_start.elapsed();
             let submitted = submitted_counter.load(AtomicOrdering::Relaxed);
@@ -3716,85 +3755,26 @@ async fn run_realistic_30tps_localnet(
         if let Err(err) = &run_result {
             artifacts.error = Some(err.to_string());
         }
-        if let Some(artifact_root) = std::env::var_os("IROHA_THROUGHPUT_ARTIFACT_DIR") {
-            let root = PathBuf::from(artifact_root);
-            let peer_logs: Vec<PeerLogInfo> = network
-                .peers()
-                .iter()
-                .enumerate()
-                .map(|(index, peer)| PeerLogInfo {
-                    index: index as u64,
-                    mnemonic: peer.mnemonic().to_string(),
-                    stdout_log: peer
-                        .latest_stdout_log_path()
-                        .map(|path| path.to_string_lossy().to_string()),
-                    stderr_log: peer
-                        .latest_stderr_log_path()
-                        .map(|path| path.to_string_lossy().to_string()),
-                })
-                .collect();
-            if let Err(err) =
-                write_throughput_artifacts(&root, &network_dir, &peer_logs, &artifacts)
-            {
-                eprintln!("throughput artifact write failed: {err:?}");
-            }
-        }
+        persist_throughput_artifacts(&network, &network_dir, &artifacts);
 
         network.shutdown().await;
         run_result
     }
     .await;
 
-    if let Some(previous_ttl) = previous_ttl {
-        set_env_var("IROHA_TEST_CLIENT_TTL_MS", previous_ttl);
-    } else {
-        remove_env_var("IROHA_TEST_CLIENT_TTL_MS");
-    }
-
-    if sandbox::handle_result(result, test_name)?.is_none() {
-        return Ok(());
-    }
-    Ok(())
+    finish_client_ttl_run(result, previous_ttl, test_name)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn permissioned_localnet_produces_blocks_within_bound() -> Result<()> {
-    init_instruction_registry();
-    let _guard = LOCALNET_SMOKE_GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .await;
+    let _guard = localnet_smoke_guard().await;
 
-    let builder = NetworkBuilder::new()
-        .with_peers(4)
-        .with_auto_populated_trusted_peers()
-        .with_real_genesis_keypair()
-        .with_block_cadence(SMOKE_PIPELINE_TIME)
-        .with_genesis_instruction(SetParameter::new(Parameter::Block(
-            BlockParameter::MaxTransactions(nonzero!(1_u64)),
-        )))
-        .with_permissioned_consensus()
-        .with_config_layer(|layer| {
-            layer
-                .write(["network", "transaction_gossip_period_ms"], 200_i64)
-                .write(
-                    ["network", "transaction_gossip_restricted_fallback"],
-                    "public_overlay",
-                )
-                .write(
-                    ["network", "transaction_gossip_restricted_public_payload"],
-                    "forward",
-                )
-                .write(
-                    ["sumeragi", "advanced", "pacemaker", "max_backoff_ms"],
-                    2_000_i64,
-                )
-                .write(
-                    ["sumeragi", "advanced", "pacemaker", "rtt_floor_multiplier"],
-                    1_i64,
-                );
-        });
+    let builder = permissioned_smoke_builder(SMOKE_PIPELINE_TIME).with_config_layer(|layer| {
+        let layer = layer.write(["network", "transaction_gossip_period_ms"], 200_i64);
+        write_public_gossip_fallback(layer);
+        write_pacemaker_limits(layer, 2_000_i64);
+    });
 
     let Some(network) = sandbox::start_network_async_or_skip(
         builder,
@@ -3811,29 +3791,8 @@ async fn permissioned_localnet_produces_blocks_within_bound() -> Result<()> {
     };
 
     let result: Result<()> = async {
-        wait_for_status_responses(&network, Duration::from_secs(30)).await?;
-        let baseline_statuses = collect_statuses(&network, SOAK_STATUS_POLL_TIMEOUT).await?;
-        let baseline_height = baseline_statuses
-            .iter()
-            .map(|status| status.blocks)
-            .min()
-            .unwrap_or_default();
-        let warmup_height = baseline_height.saturating_add(1);
-        for peer in network.peers() {
-            let message = format!("localnet warmup block {}", peer.mnemonic());
-            peer.client()
-                .submit::<InstructionBox>(Log::new(Level::INFO, message).into(), iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None))
-                .wrap_err_with(|| {
-                    format!("failed to submit warmup log instruction to {}", peer.mnemonic())
-                })?;
-        }
-        wait_for_converged_height(&network, warmup_height, Duration::from_secs(45)).await?;
-        let warmup_statuses = collect_statuses(&network, SOAK_STATUS_POLL_TIMEOUT).await?;
-        let baseline_height = warmup_statuses
-            .iter()
-            .map(|status| status.blocks)
-            .min()
-            .unwrap_or_default();
+        let (baseline_height, warmup_statuses) =
+            warmup_localnet(&network, SOAK_STATUS_POLL_TIMEOUT).await?;
         let baseline_view_changes: Vec<u64> = warmup_statuses
             .iter()
             .map(|status| status.view_changes.into())
@@ -3847,7 +3806,7 @@ async fn permissioned_localnet_produces_blocks_within_bound() -> Result<()> {
         for peer in network.peers() {
             let message = format!("localnet bounded block {}", peer.mnemonic());
             peer.client()
-                .submit::<InstructionBox>(Log::new(Level::INFO, message).into(), iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None))
+                .submit::<InstructionBox>(Log::new(Level::INFO, message).into(), FeePaymentIntent::authority(Vec::new(), None))
                 .wrap_err_with(|| {
                     format!("failed to submit log instruction to {}", peer.mnemonic())
                 })?;
@@ -3911,11 +3870,7 @@ async fn permissioned_localnet_produces_blocks_within_bound() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sumeragi_status_json_endpoint_decodes_to_wire_end_to_end() -> Result<()> {
-    init_instruction_registry();
-    let _guard = LOCALNET_SMOKE_GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .await;
+    let _guard = localnet_smoke_guard().await;
 
     let mut lane_universal = Table::new();
     lane_universal.insert("index".into(), TomlValue::Integer(0));
@@ -4251,11 +4206,7 @@ async fn sumeragi_status_json_endpoint_decodes_to_wire_end_to_end() -> Result<()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn permissioned_localnet_reaches_100_blocks() -> Result<()> {
-    init_instruction_registry();
-    let _guard = LOCALNET_SMOKE_GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .await;
+    let _guard = localnet_smoke_guard().await;
 
     let previous_ttl = std::env::var_os("IROHA_TEST_CLIENT_TTL_MS");
     set_env_var(
@@ -4263,44 +4214,18 @@ async fn permissioned_localnet_reaches_100_blocks() -> Result<()> {
         SOAK_CLIENT_TTL.as_millis().to_string(),
     );
 
-    let builder = NetworkBuilder::new()
-        .with_peers(4)
-        .with_auto_populated_trusted_peers()
-        .with_real_genesis_keypair()
-        .with_block_cadence(SMOKE_PIPELINE_TIME)
-        .with_genesis_instruction(SetParameter::new(Parameter::Block(
-            BlockParameter::MaxTransactions(nonzero!(1_u64)),
-        )))
-        .with_permissioned_consensus()
-        .with_config_layer(|layer| {
-            layer
-                .write(["network", "transaction_gossip_period_ms"], 200_i64)
-                .write(["network", "transaction_gossip_public_target_cap"], 3_i64)
-                .write(
-                    ["network", "transaction_gossip_restricted_target_cap"],
-                    3_i64,
-                )
-                .write(
-                    ["network", "transaction_gossip_restricted_fallback"],
-                    "public_overlay",
-                )
-                .write(
-                    ["network", "transaction_gossip_restricted_public_payload"],
-                    "forward",
-                )
-                .write(["network", "p2p_post_queue_cap"], 8192_i64)
-                .write(["network", "p2p_queue_cap_high"], 16384_i64)
-                .write(["network", "p2p_queue_cap_low"], 65536_i64)
-                .write(["network", "disconnect_on_post_overflow"], false)
-                .write(
-                    ["sumeragi", "advanced", "pacemaker", "max_backoff_ms"],
-                    2_000_i64,
-                )
-                .write(
-                    ["sumeragi", "advanced", "pacemaker", "rtt_floor_multiplier"],
-                    1_i64,
-                );
-        });
+    let builder = permissioned_smoke_builder(SMOKE_PIPELINE_TIME).with_config_layer(|layer| {
+        let layer = layer
+            .write(["network", "transaction_gossip_period_ms"], 200_i64)
+            .write(["network", "transaction_gossip_public_target_cap"], 3_i64)
+            .write(
+                ["network", "transaction_gossip_restricted_target_cap"],
+                3_i64,
+            );
+        write_public_gossip_fallback(layer);
+        write_local_queue_caps(layer);
+        write_pacemaker_limits(layer, 2_000_i64);
+    });
 
     let result: Result<()> = async {
         let Some(network) = sandbox::start_network_async_or_skip(
@@ -4312,29 +4237,7 @@ async fn permissioned_localnet_reaches_100_blocks() -> Result<()> {
             return Ok(());
         };
 
-        wait_for_status_responses(&network, Duration::from_secs(30)).await?;
-        let baseline_statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?;
-        let baseline_height = baseline_statuses
-            .iter()
-            .map(|status| status.blocks)
-            .min()
-            .unwrap_or_default();
-        let warmup_height = baseline_height.saturating_add(1);
-        for peer in network.peers() {
-            let message = format!("localnet warmup block {}", peer.mnemonic());
-            peer.client()
-                .submit::<InstructionBox>(Log::new(Level::INFO, message).into(), iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None))
-                .wrap_err_with(|| {
-                    format!("failed to submit warmup log instruction to {}", peer.mnemonic())
-                })?;
-        }
-        wait_for_converged_height(&network, warmup_height, Duration::from_secs(45)).await?;
-        let warmup_statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?;
-        let baseline_height = warmup_statuses
-            .iter()
-            .map(|status| status.blocks)
-            .min()
-            .unwrap_or_default();
+        let (baseline_height, _) = warmup_localnet(&network, STATUS_POLL_TIMEOUT).await?;
 
         let target_blocks = if cfg!(debug_assertions) { 30_u64 } else { 100_u64 };
         let target_height = baseline_height.saturating_add(target_blocks);
@@ -4387,7 +4290,7 @@ async fn permissioned_localnet_reaches_100_blocks() -> Result<()> {
                 match collect_statuses(&network, STATUS_POLL_TIMEOUT).await {
                     Ok(statuses) => {
                         let snapshot: Vec<StatusSnapshot> =
-                            statuses.iter().map(StatusSnapshot::from_status).collect();
+                            status_snapshots(&statuses);
                         if snapshot != last_snapshot || last_log.elapsed() >= STATUS_LOG_INTERVAL {
                             eprintln!(
                                 "localnet status snapshot (target_height={next_height}): {snapshot:?}"
@@ -4435,7 +4338,7 @@ async fn permissioned_localnet_reaches_100_blocks() -> Result<()> {
                 match collect_statuses(&network, STATUS_POLL_TIMEOUT).await {
                     Ok(statuses) => {
                         let snapshot: Vec<StatusSnapshot> =
-                            statuses.iter().map(StatusSnapshot::from_status).collect();
+                            status_snapshots(&statuses);
                         if snapshot != last_snapshot || last_log.elapsed() >= STATUS_LOG_INTERVAL {
                             eprintln!(
                                 "localnet catch-up snapshot (target_height={target_height}): {snapshot:?}"
@@ -4489,29 +4392,18 @@ async fn permissioned_localnet_reaches_100_blocks() -> Result<()> {
     }
     .await;
 
-    if let Some(previous_ttl) = previous_ttl {
-        set_env_var("IROHA_TEST_CLIENT_TTL_MS", previous_ttl);
-    } else {
-        remove_env_var("IROHA_TEST_CLIENT_TTL_MS");
-    }
-
-    if sandbox::handle_result(result, stringify!(permissioned_localnet_reaches_100_blocks))?
-        .is_none()
-    {
-        return Ok(());
-    }
-    Ok(())
+    finish_client_ttl_run(
+        result,
+        previous_ttl,
+        stringify!(permissioned_localnet_reaches_100_blocks),
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "long-running localnet soak (thousands of blocks/tx)"]
 #[allow(clippy::too_many_lines)]
 async fn permissioned_localnet_soak_thousands() -> Result<()> {
-    init_instruction_registry();
-    let _guard = LOCALNET_SMOKE_GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .await;
+    let _guard = localnet_smoke_guard().await;
 
     let soak_block_time_ms = env_or_default("IROHA_SOAK_BLOCK_TIME_MS", SOAK_BLOCK_TIME_MS);
     let soak_commit_time_ms =
@@ -4525,17 +4417,9 @@ async fn permissioned_localnet_soak_thousands() -> Result<()> {
         SOAK_CLIENT_TTL.as_millis().to_string(),
     );
 
-    let builder = NetworkBuilder::new()
-        .with_peers(4)
-        .with_auto_populated_trusted_peers()
-        .with_real_genesis_keypair()
-        .with_block_cadence(Duration::from_millis(soak_block_time_ms))
-        .with_genesis_instruction(SetParameter::new(Parameter::Block(
-            BlockParameter::MaxTransactions(nonzero!(1_u64)),
-        )))
-        .with_permissioned_consensus()
+    let builder = permissioned_smoke_builder(Duration::from_millis(soak_block_time_ms))
         .with_config_layer(|layer| {
-            layer
+            let layer = layer
                 .write(["logger", "level"], "WARN")
                 .write(["telemetry_profile"], "full")
                 .write(["network", "transaction_gossip_period_ms"], 20_i64)
@@ -4543,50 +4427,13 @@ async fn permissioned_localnet_soak_thousands() -> Result<()> {
                 .write(
                     ["network", "transaction_gossip_restricted_target_cap"],
                     8_i64,
-                )
-                .write(
-                    ["network", "transaction_gossip_restricted_fallback"],
-                    "public_overlay",
-                )
-                .write(
-                    ["network", "transaction_gossip_restricted_public_payload"],
-                    "forward",
-                )
-                .write(["network", "p2p_post_queue_cap"], 8192_i64)
-                .write(["network", "p2p_queue_cap_high"], 16384_i64)
-                .write(["network", "p2p_queue_cap_low"], 65536_i64)
-                .write(["network", "disconnect_on_post_overflow"], false)
-                // Match the sustained-load DA quorum profile used by the other soak cases.
-                .write(
-                    ["sumeragi", "advanced", "da", "quorum_timeout_multiplier"],
-                    7_i64,
-                )
-                .write(
-                    [
-                        "sumeragi",
-                        "advanced",
-                        "da",
-                        "availability_timeout_multiplier",
-                    ],
-                    3_i64,
-                )
-                .write(
-                    [
-                        "sumeragi",
-                        "advanced",
-                        "da",
-                        "availability_timeout_floor_ms",
-                    ],
-                    100_i64,
-                )
-                .write(
-                    ["sumeragi", "advanced", "pacemaker", "max_backoff_ms"],
-                    1_000_i64,
-                )
-                .write(
-                    ["sumeragi", "advanced", "pacemaker", "rtt_floor_multiplier"],
-                    1_i64,
-                )
+                );
+            write_public_gossip_fallback(layer);
+            write_local_queue_caps(layer);
+            // Match the sustained-load DA quorum profile used by the other soak cases.
+            write_da_timeouts(layer, 7_i64, 3_i64, Some(100_i64));
+            write_pacemaker_limits(layer, 1_000_i64);
+            layer
                 // Keep soak timing deterministic for perf assertions by pinning pacing at 1.0x.
                 .write(
                     ["sumeragi", "advanced", "pacing_governor", "min_factor_bps"],
@@ -4614,11 +4461,8 @@ async fn permissioned_localnet_soak_thousands() -> Result<()> {
 
         wait_for_status_responses(&network, Duration::from_secs(30)).await?;
         let baseline_statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?;
-        let baseline_non_empty = baseline_statuses
-            .iter()
-            .map(|status| status.blocks_non_empty)
-            .min()
-            .unwrap_or_default();
+        let baseline_non_empty =
+            ThroughputStatusSummary::from_live_statuses(&baseline_statuses).min_blocks_non_empty;
         let soak_start = Instant::now();
 
         // Allow shorter local runs via IROHA_SOAK_TARGET_BLOCKS while keeping the default.
@@ -4656,24 +4500,14 @@ async fn permissioned_localnet_soak_thousands() -> Result<()> {
 
         loop {
             if let Ok(statuses) = collect_statuses(&network, SOAK_STATUS_POLL_TIMEOUT).await {
-                let min_non_empty = statuses
-                    .iter()
-                    .map(|status| status.blocks_non_empty)
-                    .min()
-                    .unwrap_or_default();
-                let max_non_empty = statuses
-                    .iter()
-                    .map(|status| status.blocks_non_empty)
-                    .max()
-                    .unwrap_or_default();
+                let summary = ThroughputStatusSummary::from_live_statuses(&statuses);
+                let min_non_empty = summary.min_blocks_non_empty;
+                let max_non_empty = summary.max_blocks_non_empty;
                 if min_non_empty > last_min_non_empty {
                     last_min_non_empty = min_non_empty;
                     last_progress = Instant::now();
                 }
-                last_snapshot = statuses
-                    .iter()
-                    .map(StatusSnapshot::from_status)
-                    .collect();
+                last_snapshot = status_snapshots(&statuses);
                 if last_log.elapsed() >= SOAK_PROGRESS_LOG_INTERVAL {
                     if phase_poll_enabled {
                         match collect_sumeragi_phase_snapshot(&network, SOAK_STATUS_POLL_TIMEOUT)
@@ -4771,40 +4605,117 @@ async fn permissioned_localnet_soak_thousands() -> Result<()> {
     }
     .await;
 
-    if let Some(previous_ttl) = previous_ttl {
-        set_env_var("IROHA_TEST_CLIENT_TTL_MS", previous_ttl);
-    } else {
-        remove_env_var("IROHA_TEST_CLIENT_TTL_MS");
-    }
-
-    if sandbox::handle_result(result, stringify!(permissioned_localnet_soak_thousands))?.is_none() {
-        return Ok(());
-    }
-    Ok(())
+    finish_client_ttl_run(
+        result,
+        previous_ttl,
+        stringify!(permissioned_localnet_soak_thousands),
+    )
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "long-running 7-peer localnet throughput regression (10k tps target)"]
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-async fn permissioned_localnet_throughput_10k_tps() -> Result<()> {
-    init_instruction_registry();
-    let _guard = LOCALNET_SMOKE_GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .await;
+enum Throughput10kMode {
+    Permissioned,
+    Npos,
+}
 
-    let previous_ttl = std::env::var_os("IROHA_TEST_CLIENT_TTL_MS");
-    set_env_var(
-        "IROHA_TEST_CLIENT_TTL_MS",
-        THROUGHPUT_CLIENT_TTL.as_millis().to_string(),
-    );
-    let throughput_rbc_encoding =
-        std::env::var("IROHA_THROUGHPUT_RBC_ENCODING").unwrap_or_else(|_| "plain".to_owned());
-    let throughput_rbc_data_shards = env_or_default("IROHA_THROUGHPUT_RBC_DATA_SHARDS", 4);
-    let throughput_rbc_parity_shards = env_or_default("IROHA_THROUGHPUT_RBC_PARITY_SHARDS", 2);
-    let throughput_rbc_encoding_for_config = throughput_rbc_encoding.clone();
+struct ThroughputRbcSettings {
+    encoding: String,
+    data_shards: u64,
+    parity_shards: u64,
+}
 
+impl Throughput10kMode {
+    fn rbc_settings(&self) -> ThroughputRbcSettings {
+        match self {
+            Self::Permissioned => ThroughputRbcSettings {
+                encoding: std::env::var("IROHA_THROUGHPUT_RBC_ENCODING")
+                    .unwrap_or_else(|_| "plain".to_owned()),
+                data_shards: env_or_default("IROHA_THROUGHPUT_RBC_DATA_SHARDS", 4),
+                parity_shards: env_or_default("IROHA_THROUGHPUT_RBC_PARITY_SHARDS", 2),
+            },
+            Self::Npos => ThroughputRbcSettings {
+                encoding: "plain".to_owned(),
+                data_shards: 4,
+                parity_shards: 2,
+            },
+        }
+    }
+
+    fn slo_defaults(&self) -> (u64, u64, f64, f64, f64) {
+        match self {
+            Self::Permissioned => (
+                THROUGHPUT_SLO_P95_MS,
+                THROUGHPUT_SLO_P99_MS,
+                THROUGHPUT_SLO_VIEW_CHANGE_RATE_MAX,
+                THROUGHPUT_SLO_BACKPRESSURE_RATE_MAX,
+                THROUGHPUT_SLO_QUEUE_SAT_FRAC_MAX,
+            ),
+            Self::Npos => (
+                THROUGHPUT_NPOS_SLO_P95_MS,
+                THROUGHPUT_NPOS_SLO_P99_MS,
+                THROUGHPUT_NPOS_SLO_VIEW_CHANGE_RATE_MAX,
+                THROUGHPUT_NPOS_SLO_BACKPRESSURE_RATE_MAX,
+                THROUGHPUT_NPOS_SLO_QUEUE_SAT_FRAC_MAX,
+            ),
+        }
+    }
+
+    fn is_permissioned(&self) -> bool {
+        matches!(self, Self::Permissioned)
+    }
+}
+
+fn throughput_10k_config_table(permissioned_rbc: Option<&ThroughputRbcSettings>) -> Table {
+    let mut layer = Table::new();
+    if let Some(rbc) = permissioned_rbc {
+        layer = layer.write(
+            ["sumeragi", "advanced", "rbc", "encoding"],
+            rbc.encoding.as_str(),
+        );
+    }
+    layer = layer
+        .write(["network", "transaction_gossip_period_ms"], 200_i64)
+        .write(["network", "transaction_gossip_public_target_cap"], 3_i64)
+        .write(
+            ["network", "transaction_gossip_restricted_target_cap"],
+            3_i64,
+        );
+    {
+        let mut writer = TomlWriter::new(&mut layer);
+        write_public_gossip_fallback(&mut writer);
+        write_local_queue_caps(&mut writer);
+        // Keep the generated-load run focused on consensus/network stability. The
+        // default Nexus lane TEU cap is sized for live economic scheduling, not
+        // synthetic 10k-log blocks.
+        writer
+            .write(["nexus", "fusion", "floor_teu"], THROUGHPUT_LANE_TEU_FLOOR)
+            .write(
+                ["nexus", "fusion", "exit_teu"],
+                THROUGHPUT_LANE_TEU_CAPACITY,
+            );
+        // Give DA quorum extra breathing room under sustained load.
+        write_da_timeouts(&mut writer, 7_i64, 3_i64, None);
+        write_pacemaker_limits(&mut writer, 5_000_i64);
+        // Lift Torii limits for sustained local throughput runs.
+        write_local_throughput_torii_limits(&mut writer);
+    }
+    if let Some(rbc) = permissioned_rbc.filter(|rbc| rbc.encoding == "rs16") {
+        layer = layer
+            .write(
+                ["sumeragi", "advanced", "rbc", "data_shards"],
+                i64::try_from(rbc.data_shards).unwrap_or(i64::MAX),
+            )
+            .write(
+                ["sumeragi", "advanced", "rbc", "parity_shards"],
+                i64::try_from(rbc.parity_shards).unwrap_or(i64::MAX),
+            );
+    }
+    layer
+}
+
+fn throughput_10k_network_builder(
+    mode: &Throughput10kMode,
+    rbc: &ThroughputRbcSettings,
+) -> NetworkBuilder {
     let builder = NetworkBuilder::new()
         .with_peers(7)
         .with_auto_populated_trusted_peers()
@@ -4812,223 +4723,259 @@ async fn permissioned_localnet_throughput_10k_tps() -> Result<()> {
         .with_block_cadence(THROUGHPUT_PIPELINE_TIME)
         .with_genesis_instruction(SetParameter::new(Parameter::Block(
             BlockParameter::MaxTransactions(nonzero!(THROUGHPUT_BLOCK_MAX_TXS)),
-        )))
-        .with_permissioned_consensus()
-        .with_config_layer(move |layer| {
-            let layer = layer
-                .write(
-                    ["sumeragi", "advanced", "rbc", "encoding"],
-                    throughput_rbc_encoding_for_config.as_str(),
-                )
-                .write(["network", "transaction_gossip_period_ms"], 200_i64)
-                .write(["network", "transaction_gossip_public_target_cap"], 3_i64)
-                .write(
-                    ["network", "transaction_gossip_restricted_target_cap"],
-                    3_i64,
-                )
-                .write(
-                    ["network", "transaction_gossip_restricted_fallback"],
-                    "public_overlay",
-                )
-                .write(
-                    ["network", "transaction_gossip_restricted_public_payload"],
-                    "forward",
-                )
-                .write(["network", "p2p_post_queue_cap"], 8192_i64)
-                .write(["network", "p2p_queue_cap_high"], 16384_i64)
-                .write(["network", "p2p_queue_cap_low"], 65536_i64)
-                .write(["network", "disconnect_on_post_overflow"], false)
-                // Keep the generated-load run focused on consensus/network stability. The
-                // default Nexus lane TEU cap is sized for live economic scheduling, not
-                // synthetic 10k-log blocks.
-                .write(["nexus", "fusion", "floor_teu"], THROUGHPUT_LANE_TEU_FLOOR)
-                .write(
-                    ["nexus", "fusion", "exit_teu"],
-                    THROUGHPUT_LANE_TEU_CAPACITY,
-                )
-                // Give DA quorum extra breathing room under sustained load.
-                .write(
-                    ["sumeragi", "advanced", "da", "quorum_timeout_multiplier"],
-                    7_i64,
-                )
-                .write(
-                    [
-                        "sumeragi",
-                        "advanced",
-                        "da",
-                        "availability_timeout_multiplier",
-                    ],
-                    3_i64,
-                )
-                .write(
-                    ["sumeragi", "advanced", "pacemaker", "max_backoff_ms"],
-                    5_000_i64,
-                )
-                .write(
-                    ["sumeragi", "advanced", "pacemaker", "rtt_floor_multiplier"],
-                    1_i64,
-                )
-                // Lift Torii limits for sustained local throughput runs.
-                .write(
-                    ["torii", "preauth_allow_cidrs"],
-                    TomlValue::Array(vec![
-                        TomlValue::String("127.0.0.0/8".into()),
-                        TomlValue::String("::1/128".into()),
-                    ]),
-                )
-                .write(
-                    ["torii", "api_allow_cidrs"],
-                    TomlValue::Array(vec![
-                        TomlValue::String("127.0.0.0/8".into()),
-                        TomlValue::String("::1/128".into()),
-                    ]),
-                )
-                .write(["torii", "preauth_rate_per_ip_per_sec"], 1_000_000_i64)
-                .write(["torii", "preauth_burst_per_ip"], 2_000_000_i64)
-                .write(["torii", "query_rate_per_authority_per_sec"], 0_i64)
-                .write(["torii", "query_burst_per_authority"], 0_i64)
-                .write(["torii", "tx_rate_per_authority_per_sec"], 0_i64)
-                .write(["torii", "tx_burst_per_authority"], 0_i64)
-                .write(["torii", "api_high_load_tx_threshold"], 262_144_i64);
-            if throughput_rbc_encoding_for_config == "rs16" {
-                let _ = layer
-                    .write(
-                        ["sumeragi", "advanced", "rbc", "data_shards"],
-                        i64::try_from(throughput_rbc_data_shards).unwrap_or(i64::MAX),
-                    )
-                    .write(
-                        ["sumeragi", "advanced", "rbc", "parity_shards"],
-                        i64::try_from(throughput_rbc_parity_shards).unwrap_or(i64::MAX),
-                    );
+        )));
+    let builder = match mode {
+        Throughput10kMode::Permissioned => builder.with_permissioned_consensus(),
+        Throughput10kMode::Npos => builder
+            .with_genesis_instruction(SetParameter::new(Parameter::Custom(
+                SumeragiNposParameters::default().into_custom_parameter(),
+            )))
+            .with_npos_consensus(),
+    };
+    builder.with_config_table(throughput_10k_config_table(
+        mode.is_permissioned().then_some(rbc),
+    ))
+}
+
+fn throughput_sample(
+    statuses: &[Status],
+    sumeragi_statuses: &[SumeragiDiagnosticsStatus],
+) -> ThroughputSample {
+    let statuses = status_snapshots(&statuses);
+    let sumeragi = sumeragi_snapshots(&sumeragi_statuses);
+    let timestamp_ms = unix_timestamp_ms();
+    ThroughputSample {
+        phase: None,
+        timestamp_ms,
+        statuses,
+        sumeragi,
+    }
+}
+
+async fn wait_for_throughput_warmup(
+    network: &Network,
+    baseline_non_empty: u64,
+    warmup_target_height: u64,
+    poll_interval: Duration,
+) -> Result<()> {
+    let mut last_progress = Instant::now();
+    let mut last_min_non_empty = baseline_non_empty;
+    let mut last_log = Instant::now()
+        .checked_sub(THROUGHPUT_PROGRESS_LOG_INTERVAL)
+        .unwrap_or_else(Instant::now);
+    let mut last_snapshot: Vec<StatusSnapshot> = Vec::new();
+    loop {
+        if let Ok(statuses) = collect_statuses(network, SOAK_STATUS_POLL_TIMEOUT).await {
+            let summary = ThroughputStatusSummary::from_live_statuses(&statuses);
+            let min_non_empty = summary.min_blocks_non_empty;
+            let max_non_empty = summary.max_blocks_non_empty;
+            if min_non_empty > last_min_non_empty {
+                last_min_non_empty = min_non_empty;
+                last_progress = Instant::now();
             }
-        });
+            last_snapshot = status_snapshots(&statuses);
+            if last_log.elapsed() >= THROUGHPUT_PROGRESS_LOG_INTERVAL {
+                eprintln!(
+                    "localnet throughput warmup progress (target_non_empty={warmup_target_height}, min_non_empty={min_non_empty}, max_non_empty={max_non_empty}): {last_snapshot:?}"
+                );
+                last_log = Instant::now();
+            }
+            if min_non_empty >= warmup_target_height {
+                break;
+            }
+        }
 
-    let result: Result<()> = async {
-        let Some(network) = sandbox::start_network_async_or_skip(
-            builder,
-            stringify!(permissioned_localnet_throughput_10k_tps),
-        )
-        .await?
-        else {
-            return Ok(());
-        };
+        if last_progress.elapsed() >= THROUGHPUT_STALL_THRESHOLD {
+            return Err(eyre!(
+                "localnet throughput warmup stalled for {:?} (min_non_empty={last_min_non_empty}, target_non_empty={warmup_target_height}): last_snapshot={last_snapshot:?}",
+                THROUGHPUT_STALL_THRESHOLD
+            ));
+        }
 
-        let network_dir = network.env_dir().to_path_buf();
-        let http = HttpClient::new();
-        let mut artifacts = ThroughputArtifacts::default();
+        sleep(poll_interval).await;
+    }
+    Ok(())
+}
 
-        let run_result: Result<()> = async {
-        wait_for_status_responses(&network, Duration::from_secs(30)).await?;
-        let baseline_statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?;
-        let baseline_non_empty = baseline_statuses
-            .iter()
-            .map(|status| status.blocks_non_empty)
-            .min()
-            .unwrap_or_default();
-        let baseline_approved = baseline_statuses
-            .iter()
-            .map(|status| status.txs_approved)
-            .min()
-            .unwrap_or_default();
+async fn collect_throughput_samples(
+    network: &Network,
+    warmup_target_height: u64,
+    steady_target_height: u64,
+    mode: &Throughput10kMode,
+) -> Result<Vec<ThroughputSample>> {
+    let permissioned = mode.is_permissioned();
+    let mut samples = Vec::new();
+    let mut last_progress = Instant::now();
+    let mut last_min_non_empty = warmup_target_height;
+    let mut last_log = Instant::now()
+        .checked_sub(THROUGHPUT_PROGRESS_LOG_INTERVAL)
+        .unwrap_or_else(Instant::now);
+    let mut last_snapshot: Vec<StatusSnapshot> = Vec::new();
+    loop {
+        if let Ok(statuses) = collect_statuses(network, SOAK_STATUS_POLL_TIMEOUT).await {
+            let summary = ThroughputStatusSummary::from_live_statuses(&statuses);
+            let min_non_empty = summary.min_blocks_non_empty;
+            let max_non_empty = summary.max_blocks_non_empty;
+            if !permissioned {
+                last_snapshot = status_snapshots(&statuses);
+                if min_non_empty >= steady_target_height {
+                    break;
+                }
+            }
+            if min_non_empty > last_min_non_empty {
+                last_min_non_empty = min_non_empty;
+                last_progress = Instant::now();
+            }
+            if permissioned {
+                let sumeragi = collect_sumeragi_statuses(network, SOAK_STATUS_POLL_TIMEOUT).await?;
+                let sample = throughput_sample(&statuses, &sumeragi);
+                last_snapshot = sample.statuses.clone();
+                samples.push(sample);
+            }
+            if last_log.elapsed() >= THROUGHPUT_PROGRESS_LOG_INTERVAL {
+                eprintln!(
+                    "localnet throughput steady progress (target_non_empty={steady_target_height}, min_non_empty={min_non_empty}, max_non_empty={max_non_empty}): {last_snapshot:?}"
+                );
+                last_log = Instant::now();
+            }
+            if permissioned
+                && statuses
+                    .iter()
+                    .all(|status| status.blocks_non_empty >= steady_target_height)
+            {
+                break;
+            }
+        }
 
-        let total_blocks_default = THROUGHPUT_WARMUP_BLOCKS.saturating_add(THROUGHPUT_STEADY_BLOCKS);
-        let total_blocks =
-            env_or_default("IROHA_THROUGHPUT_TARGET_BLOCKS", total_blocks_default).max(1);
-        let warmup_blocks = env_or_default(
-            "IROHA_THROUGHPUT_WARMUP_BLOCKS",
-            THROUGHPUT_WARMUP_BLOCKS,
-        )
+        if last_progress.elapsed() >= THROUGHPUT_STALL_THRESHOLD {
+            return Err(eyre!(
+                "localnet throughput stalled for {:?} (min_non_empty={last_min_non_empty}, target_non_empty={steady_target_height}): last_snapshot={last_snapshot:?}",
+                THROUGHPUT_STALL_THRESHOLD
+            ));
+        }
+        if !permissioned {
+            let statuses = collect_statuses(network, STATUS_POLL_TIMEOUT).await?;
+            let sumeragi = collect_sumeragi_statuses(network, STATUS_POLL_TIMEOUT).await?;
+            samples.push(throughput_sample(&statuses, &sumeragi));
+        }
+        sleep(THROUGHPUT_SAMPLE_INTERVAL).await;
+    }
+    Ok(samples)
+}
+
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+async fn run_throughput_10k_workload(
+    network: &Network,
+    http: &HttpClient,
+    artifacts: &mut ThroughputArtifacts,
+    mode: &Throughput10kMode,
+    rbc: &ThroughputRbcSettings,
+) -> Result<()> {
+    wait_for_status_responses(network, Duration::from_secs(30)).await?;
+    let baseline_statuses = collect_statuses(network, STATUS_POLL_TIMEOUT).await?;
+    let baseline_summary = ThroughputStatusSummary::from_live_statuses(&baseline_statuses);
+    let baseline_non_empty = baseline_summary.min_blocks_non_empty;
+    let baseline_approved = baseline_summary.min_txs_approved;
+
+    let total_blocks_default = THROUGHPUT_WARMUP_BLOCKS.saturating_add(THROUGHPUT_STEADY_BLOCKS);
+    let total_blocks =
+        env_or_default("IROHA_THROUGHPUT_TARGET_BLOCKS", total_blocks_default).max(1);
+    let warmup_blocks = env_or_default("IROHA_THROUGHPUT_WARMUP_BLOCKS", THROUGHPUT_WARMUP_BLOCKS)
         .min(total_blocks.saturating_sub(1).max(1));
-        let steady_blocks_default = total_blocks.saturating_sub(warmup_blocks).max(1);
-        let steady_blocks = env_or_default(
-            "IROHA_THROUGHPUT_STEADY_BLOCKS",
-            steady_blocks_default,
-        )
-        .max(1);
-        let total_blocks = warmup_blocks.saturating_add(steady_blocks);
-        let submit_batch =
-            env_or_default("IROHA_THROUGHPUT_SUBMIT_BATCH", THROUGHPUT_SUBMIT_BATCH).max(1);
-        let submit_parallelism =
-            env_or_default("IROHA_THROUGHPUT_PARALLELISM", THROUGHPUT_SUBMIT_PARALLELISM)
-                .max(1)
-                .min(submit_batch);
-        let submit_parallelism = usize::try_from(submit_parallelism)
-            .wrap_err("submit parallelism exceeds host limits")?;
-        let queue_soft_limit = env_or_default(
-            "IROHA_THROUGHPUT_QUEUE_SOFT_LIMIT",
-            THROUGHPUT_QUEUE_SOFT_LIMIT,
-        );
-        let payload_bytes = env_or_default_usize(
-            "IROHA_THROUGHPUT_PAYLOAD_BYTES",
-            THROUGHPUT_PAYLOAD_BYTES,
-        )
-        .max(32);
-        let rng_seed = env_or_default("IROHA_THROUGHPUT_RNG_SEED", THROUGHPUT_RNG_SEED);
-        let warmup_target_height = baseline_non_empty.saturating_add(warmup_blocks);
-        let steady_target_height = warmup_target_height.saturating_add(steady_blocks);
-        let warmup_txs = warmup_blocks.saturating_mul(THROUGHPUT_BLOCK_MAX_TXS);
-        let steady_txs = steady_blocks.saturating_mul(THROUGHPUT_BLOCK_MAX_TXS);
-        let total_txs = warmup_txs.saturating_add(steady_txs);
+    let steady_blocks_default = total_blocks.saturating_sub(warmup_blocks).max(1);
+    let steady_blocks =
+        env_or_default("IROHA_THROUGHPUT_STEADY_BLOCKS", steady_blocks_default).max(1);
+    let total_blocks = warmup_blocks.saturating_add(steady_blocks);
+    let submit_batch =
+        env_or_default("IROHA_THROUGHPUT_SUBMIT_BATCH", THROUGHPUT_SUBMIT_BATCH).max(1);
+    let submit_parallelism = env_or_default(
+        "IROHA_THROUGHPUT_PARALLELISM",
+        THROUGHPUT_SUBMIT_PARALLELISM,
+    )
+    .max(1)
+    .min(submit_batch);
+    let submit_parallelism =
+        usize::try_from(submit_parallelism).wrap_err("submit parallelism exceeds host limits")?;
+    let queue_soft_limit = env_or_default(
+        "IROHA_THROUGHPUT_QUEUE_SOFT_LIMIT",
+        THROUGHPUT_QUEUE_SOFT_LIMIT,
+    );
+    let payload_bytes =
+        env_or_default_usize("IROHA_THROUGHPUT_PAYLOAD_BYTES", THROUGHPUT_PAYLOAD_BYTES).max(32);
+    let rng_seed = env_or_default("IROHA_THROUGHPUT_RNG_SEED", THROUGHPUT_RNG_SEED);
+    let warmup_target_height = baseline_non_empty.saturating_add(warmup_blocks);
+    let steady_target_height = warmup_target_height.saturating_add(steady_blocks);
+    let warmup_txs = warmup_blocks.saturating_mul(THROUGHPUT_BLOCK_MAX_TXS);
+    let steady_txs = steady_blocks.saturating_mul(THROUGHPUT_BLOCK_MAX_TXS);
+    let total_txs = warmup_txs.saturating_add(steady_txs);
 
-        artifacts.recipe = Some(ThroughputArtifactRecipe {
-            peers: network.peers().len() as u64,
-            block_time_ms: THROUGHPUT_BLOCK_TIME_MS,
-            commit_time_ms: THROUGHPUT_COMMIT_TIME_MS,
-            block_max_txs: THROUGHPUT_BLOCK_MAX_TXS,
-            warmup_blocks,
-            steady_blocks,
-            total_blocks,
-            warmup_txs,
-            steady_txs,
-            total_txs,
-            submit_batch,
-            submit_parallelism: submit_parallelism as u64,
-            queue_soft_limit,
-            payload_bytes: payload_bytes as u64,
-            load_kind: "log".to_owned(),
-            transfer_accounts: 0,
-            transfer_initial_balance: 0,
-            transfer_max_amount: 0,
-            ram_lfe_email_accounts: 0,
-            ram_lfe_email_policy: String::new(),
-            ram_lfe_program: String::new(),
-            rng_seed,
-            snapshot_mode: "disabled".to_owned(),
-            snapshot_create_every_ms: 0,
-            rbc_encoding: throughput_rbc_encoding.clone(),
-            rbc_data_shards: throughput_rbc_data_shards,
-            rbc_parity_shards: throughput_rbc_parity_shards,
-        });
+    artifacts.recipe = Some(ThroughputArtifactRecipe {
+        peers: network.peers().len() as u64,
+        block_time_ms: THROUGHPUT_BLOCK_TIME_MS,
+        commit_time_ms: THROUGHPUT_COMMIT_TIME_MS,
+        block_max_txs: THROUGHPUT_BLOCK_MAX_TXS,
+        warmup_blocks,
+        steady_blocks,
+        total_blocks,
+        warmup_txs,
+        steady_txs,
+        total_txs,
+        submit_batch,
+        submit_parallelism: submit_parallelism as u64,
+        queue_soft_limit,
+        payload_bytes: payload_bytes as u64,
+        load_kind: "log".to_owned(),
+        transfer_accounts: 0,
+        transfer_initial_balance: 0,
+        transfer_max_amount: 0,
+        ram_lfe_email_accounts: 0,
+        ram_lfe_email_policy: String::new(),
+        ram_lfe_program: String::new(),
+        rng_seed,
+        snapshot_mode: "disabled".to_owned(),
+        snapshot_create_every_ms: 0,
+        rbc_encoding: rbc.encoding.clone(),
+        rbc_data_shards: rbc.data_shards,
+        rbc_parity_shards: rbc.parity_shards,
+    });
 
-        let slo_p95_ms = env_or_default("IROHA_THROUGHPUT_SLO_P95_MS", THROUGHPUT_SLO_P95_MS);
-        let slo_p99_ms = env_or_default("IROHA_THROUGHPUT_SLO_P99_MS", THROUGHPUT_SLO_P99_MS);
-        let slo_view_change_rate = env_or_default_f64(
-            "IROHA_THROUGHPUT_SLO_VIEW_CHANGE_RATE",
-            THROUGHPUT_SLO_VIEW_CHANGE_RATE_MAX,
-        );
-        let slo_backpressure_rate = env_or_default_f64(
-            "IROHA_THROUGHPUT_SLO_BACKPRESSURE_RATE",
-            THROUGHPUT_SLO_BACKPRESSURE_RATE_MAX,
-        );
-        let slo_queue_saturation = env_or_default_f64(
-            "IROHA_THROUGHPUT_SLO_QUEUE_SAT_FRAC",
-            THROUGHPUT_SLO_QUEUE_SAT_FRAC_MAX,
-        );
-        artifacts.slo = Some(ThroughputArtifactSlo {
-            commit_p95_ms: slo_p95_ms,
-            commit_p99_ms: slo_p99_ms,
-            view_change_rate_max: slo_view_change_rate,
-            backpressure_rate_max: slo_backpressure_rate,
-            queue_saturation_max: slo_queue_saturation,
-        });
+    let (
+        default_p95_ms,
+        default_p99_ms,
+        default_view_change_rate,
+        default_backpressure_rate,
+        default_queue_saturation,
+    ) = mode.slo_defaults();
+    let slo_p95_ms = env_or_default("IROHA_THROUGHPUT_SLO_P95_MS", default_p95_ms);
+    let slo_p99_ms = env_or_default("IROHA_THROUGHPUT_SLO_P99_MS", default_p99_ms);
+    let slo_view_change_rate = env_or_default_f64(
+        "IROHA_THROUGHPUT_SLO_VIEW_CHANGE_RATE",
+        default_view_change_rate,
+    );
+    let slo_backpressure_rate = env_or_default_f64(
+        "IROHA_THROUGHPUT_SLO_BACKPRESSURE_RATE",
+        default_backpressure_rate,
+    );
+    let slo_queue_saturation = env_or_default_f64(
+        "IROHA_THROUGHPUT_SLO_QUEUE_SAT_FRAC",
+        default_queue_saturation,
+    );
+    artifacts.slo = Some(ThroughputArtifactSlo {
+        commit_p95_ms: slo_p95_ms,
+        commit_p99_ms: slo_p99_ms,
+        view_change_rate_max: slo_view_change_rate,
+        backpressure_rate_max: slo_backpressure_rate,
+        queue_saturation_max: slo_queue_saturation,
+    });
 
-        let submit_clients: Vec<_> =
-            network.peers().iter().map(|peer| peer.client()).collect();
-        ensure!(
-            !submit_clients.is_empty(),
-            "network must have at least one peer"
-        );
-        eprintln!(
+    let submit_clients: Vec<_> = network.peers().iter().map(|peer| peer.client()).collect();
+    ensure!(
+        !submit_clients.is_empty(),
+        "network must have at least one peer"
+    );
+    match mode {
+        Throughput10kMode::Permissioned => eprintln!(
             "localnet throughput recipe: peers={}, block_time_ms={}, commit_time_ms={}, block_max_txs={}, warmup_blocks={}, steady_blocks={}, total_blocks={}, payload_bytes={}, submit_batch={}, submit_parallelism={}, queue_soft_limit={}, rng_seed={}, rbc_encoding={}, rbc_data_shards={}, rbc_parity_shards={}, baseline_non_empty={}, baseline_approved={}",
             network.peers().len(),
             THROUGHPUT_BLOCK_TIME_MS,
@@ -5042,651 +4989,13 @@ async fn permissioned_localnet_throughput_10k_tps() -> Result<()> {
             submit_parallelism,
             queue_soft_limit,
             rng_seed,
-            throughput_rbc_encoding,
-            throughput_rbc_data_shards,
-            throughput_rbc_parity_shards,
+            rbc.encoding,
+            rbc.data_shards,
+            rbc.parity_shards,
             baseline_non_empty,
             baseline_approved,
-        );
-
-        let warmup_submit_elapsed = submit_logs(
-            0,
-            warmup_txs,
-            &network,
-            &submit_clients,
-            submit_batch,
-            submit_parallelism,
-            queue_soft_limit,
-            payload_bytes,
-            rng_seed,
-        )
-        .await?;
-
-        let mut last_progress = Instant::now();
-        let mut last_min_non_empty = baseline_non_empty;
-        let mut last_log = Instant::now()
-            .checked_sub(THROUGHPUT_PROGRESS_LOG_INTERVAL)
-            .unwrap_or_else(Instant::now);
-        let mut last_snapshot: Vec<StatusSnapshot> = Vec::new();
-        loop {
-            if let Ok(statuses) = collect_statuses(&network, SOAK_STATUS_POLL_TIMEOUT).await {
-                let min_non_empty = statuses
-                    .iter()
-                    .map(|status| status.blocks_non_empty)
-                    .min()
-                    .unwrap_or_default();
-                let max_non_empty = statuses
-                    .iter()
-                    .map(|status| status.blocks_non_empty)
-                    .max()
-                    .unwrap_or_default();
-                if min_non_empty > last_min_non_empty {
-                    last_min_non_empty = min_non_empty;
-                    last_progress = Instant::now();
-                }
-                last_snapshot = statuses
-                    .iter()
-                    .map(StatusSnapshot::from_status)
-                    .collect();
-                if last_log.elapsed() >= THROUGHPUT_PROGRESS_LOG_INTERVAL {
-                    eprintln!(
-                        "localnet throughput warmup progress (target_non_empty={warmup_target_height}, min_non_empty={min_non_empty}, max_non_empty={max_non_empty}): {last_snapshot:?}"
-                    );
-                    last_log = Instant::now();
-                }
-                if statuses
-                    .iter()
-                    .all(|status| status.blocks_non_empty >= warmup_target_height)
-                {
-                    break;
-                }
-            }
-
-            if last_progress.elapsed() >= THROUGHPUT_STALL_THRESHOLD {
-                return Err(eyre!(
-                    "localnet throughput warmup stalled for {:?} (min_non_empty={last_min_non_empty}, target_non_empty={warmup_target_height}): last_snapshot={last_snapshot:?}",
-                    THROUGHPUT_STALL_THRESHOLD
-                ));
-            }
-
-            sleep(SOAK_STATUS_POLL_INTERVAL).await;
-        }
-
-        let warmup_metrics =
-            collect_metrics_snapshots(&network, &http, THROUGHPUT_METRICS_TIMEOUT).await?;
-
-        let steady_start_statuses = collect_statuses(&network, SOAK_STATUS_POLL_TIMEOUT).await?;
-        let steady_start_approved = steady_start_statuses
-            .iter()
-            .map(|status| status.txs_approved)
-            .min()
-            .unwrap_or(baseline_approved);
-        let steady_start = Instant::now();
-
-        let steady_submit_elapsed = submit_logs(
-            warmup_txs,
-            steady_txs,
-            &network,
-            &submit_clients,
-            submit_batch,
-            submit_parallelism,
-            queue_soft_limit,
-            payload_bytes,
-            rng_seed,
-        )
-        .await?;
-
-        let mut samples: Vec<ThroughputSample> = Vec::new();
-        let mut last_progress = Instant::now();
-        let mut last_min_non_empty = warmup_target_height;
-        let mut last_log = Instant::now()
-            .checked_sub(THROUGHPUT_PROGRESS_LOG_INTERVAL)
-            .unwrap_or_else(Instant::now);
-        let mut last_snapshot: Vec<StatusSnapshot> = Vec::new();
-
-        loop {
-            if let Ok(statuses) = collect_statuses(&network, SOAK_STATUS_POLL_TIMEOUT).await {
-                let sumeragi_statuses =
-                    collect_sumeragi_statuses(&network, SOAK_STATUS_POLL_TIMEOUT).await?;
-                let min_non_empty = statuses
-                    .iter()
-                    .map(|status| status.blocks_non_empty)
-                    .min()
-                    .unwrap_or_default();
-                let max_non_empty = statuses
-                    .iter()
-                    .map(|status| status.blocks_non_empty)
-                    .max()
-                    .unwrap_or_default();
-                if min_non_empty > last_min_non_empty {
-                    last_min_non_empty = min_non_empty;
-                    last_progress = Instant::now();
-                }
-                let status_snapshots: Vec<StatusSnapshot> = statuses
-                    .iter()
-                    .map(StatusSnapshot::from_status)
-                    .collect();
-                let sumeragi_snapshots: Vec<SumeragiStatusSnapshot> = sumeragi_statuses
-                    .iter()
-                    .map(SumeragiStatusSnapshot::from_status)
-                    .collect();
-                let timestamp_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis();
-                samples.push(ThroughputSample {
-                    phase: None,
-                    timestamp_ms: u64::try_from(timestamp_ms).unwrap_or(u64::MAX),
-                    statuses: status_snapshots.clone(),
-                    sumeragi: sumeragi_snapshots,
-                });
-                last_snapshot = status_snapshots;
-                if last_log.elapsed() >= THROUGHPUT_PROGRESS_LOG_INTERVAL {
-                    eprintln!(
-                        "localnet throughput steady progress (target_non_empty={steady_target_height}, min_non_empty={min_non_empty}, max_non_empty={max_non_empty}): {last_snapshot:?}"
-                    );
-                    last_log = Instant::now();
-                }
-                if statuses
-                    .iter()
-                    .all(|status| status.blocks_non_empty >= steady_target_height)
-                {
-                    break;
-                }
-            }
-
-            if last_progress.elapsed() >= THROUGHPUT_STALL_THRESHOLD {
-                return Err(eyre!(
-                    "localnet throughput stalled for {:?} (min_non_empty={last_min_non_empty}, target_non_empty={steady_target_height}): last_snapshot={last_snapshot:?}",
-                    THROUGHPUT_STALL_THRESHOLD
-                ));
-            }
-
-            sleep(THROUGHPUT_SAMPLE_INTERVAL).await;
-        }
-
-        let steady_elapsed = steady_start.elapsed();
-
-        let after_statuses = collect_statuses(&network, SOAK_STATUS_POLL_TIMEOUT).await?;
-        let after_metrics =
-            collect_metrics_snapshots(&network, &http, THROUGHPUT_METRICS_TIMEOUT).await?;
-        ensure!(
-            after_statuses
-                .iter()
-                .all(|status| status.blocks_non_empty >= steady_target_height),
-            "not all peers reached target non-empty height {steady_target_height}: {after_statuses:?}"
-        );
-        let max_commit_time_ms = after_statuses
-            .iter()
-            .map(|status| status.commit_time_ms)
-            .max()
-            .unwrap_or_default();
-        let max_commit_time_allowed = THROUGHPUT_COMMIT_TIME_MS
-            .saturating_mul(THROUGHPUT_COMMIT_TIME_MAX_MULTIPLIER);
-        let mut min_commit_time_ms = u64::MAX;
-        let mut sum_commit_time_ms = 0_u128;
-        for status in &after_statuses {
-            let value = status.commit_time_ms;
-            min_commit_time_ms = min_commit_time_ms.min(value);
-            sum_commit_time_ms = sum_commit_time_ms.saturating_add(u128::from(value));
-        }
-        let avg_commit_time_ms = if after_statuses.is_empty() {
-            0_u64
-        } else {
-            (sum_commit_time_ms / u128::from(after_statuses.len() as u64)) as u64
-        };
-        let min_commit_time_ms = if min_commit_time_ms == u64::MAX {
-            0_u64
-        } else {
-            min_commit_time_ms
-        };
-
-        let (commit_p95_ms, commit_p99_ms, commit_hist_count) =
-            commit_time_quantiles(&warmup_metrics, &after_metrics);
-        let commit_p95_ms = commit_p95_ms.unwrap_or_default();
-        let commit_p99_ms = commit_p99_ms.unwrap_or_default();
-
-        let committed_approved = after_statuses
-            .iter()
-            .map(|status| status.txs_approved)
-            .min()
-            .unwrap_or(steady_start_approved)
-            .saturating_sub(steady_start_approved);
-        let committed_tps = if steady_elapsed.as_secs_f64() > 0.0 {
-            committed_approved as f64 / steady_elapsed.as_secs_f64()
-        } else {
-            0.0
-        };
-        let submitted_tps = if steady_submit_elapsed.as_secs_f64() > 0.0 {
-            steady_txs as f64 / steady_submit_elapsed.as_secs_f64()
-        } else {
-            0.0
-        };
-
-        let (view_change_avg, view_change_max) = rate_summary(
-            steady_start_statuses
-                .iter()
-                .map(|status| u64::from(status.view_changes))
-                .collect::<Vec<u64>>()
-                .as_slice(),
-            after_statuses
-                .iter()
-                .map(|status| u64::from(status.view_changes))
-                .collect::<Vec<u64>>()
-                .as_slice(),
-            steady_elapsed,
-        );
-        let (backpressure_avg, backpressure_max) = rate_summary(
-            warmup_metrics
-                .iter()
-                .map(|snapshot| {
-                    parse_prom_counter(
-                        &snapshot.payload,
-                        "sumeragi_pacemaker_backpressure_deferrals_total",
-                    )
-                    .expect("metrics must expose pacemaker backpressure counter")
-                })
-                .collect::<Vec<u64>>()
-                .as_slice(),
-            after_metrics
-                .iter()
-                .map(|snapshot| {
-                    parse_prom_counter(
-                        &snapshot.payload,
-                        "sumeragi_pacemaker_backpressure_deferrals_total",
-                    )
-                    .expect("metrics must expose pacemaker backpressure counter")
-                })
-                .collect::<Vec<u64>>()
-                .as_slice(),
-            steady_elapsed,
-        );
-
-        let mut saturated_samples = 0_u64;
-        let mut total_samples = 0_u64;
-        let mut max_queue_depth = 0_u64;
-        for sample in &samples {
-            for status in &sample.sumeragi {
-                total_samples = total_samples.saturating_add(1);
-                if status.tx_queue_saturated {
-                    saturated_samples = saturated_samples.saturating_add(1);
-                }
-                max_queue_depth = max_queue_depth.max(status.tx_queue_depth);
-            }
-        }
-        let queue_saturated_frac = if total_samples > 0 {
-            saturated_samples as f64 / total_samples as f64
-        } else {
-            0.0
-        };
-
-        let metrics = ThroughputArtifactMetrics {
-            submitted_tps,
-            committed_tps,
-            commit_p95_ms,
-            commit_p99_ms,
-            commit_hist_count,
-            commit_time_ms_min: min_commit_time_ms,
-            commit_time_ms_avg: avg_commit_time_ms,
-            commit_time_ms_max: max_commit_time_ms,
-            view_change_rate_avg: view_change_avg,
-            view_change_rate_max: view_change_max,
-            backpressure_rate_avg: backpressure_avg,
-            backpressure_rate_max: backpressure_max,
-            queue_saturated_frac,
-            max_queue_depth,
-            steady_elapsed_ms: steady_elapsed.as_millis() as u64,
-            warmup_submit_elapsed_ms: warmup_submit_elapsed.as_millis() as u64,
-            steady_submit_elapsed_ms: steady_submit_elapsed.as_millis() as u64,
-        };
-        artifacts.metrics = Some(metrics);
-        artifacts.samples = samples;
-        artifacts.warmup_metrics = warmup_metrics;
-        artifacts.after_metrics = after_metrics;
-
-        eprintln!(
-            "localnet throughput metrics: peers={}, warmup_blocks={}, steady_blocks={}, warmup_txs={}, steady_txs={}, submit_batch={}, submit_parallelism={}, queue_soft_limit={}, payload_bytes={}, warmup_submit_elapsed={:?}, steady_submit_elapsed={:?}, steady_elapsed={:?}, submitted_tps={:.2}, committed_tps={:.2}, commit_hist_count={}, commit_time_ms(min/avg/max/p95/p99)={}/{}/{}/{}/{}, view_change_rate(avg/max)={:.4}/{:.4}, backpressure_rate(avg/max)={:.4}/{:.4}, queue_saturated_frac={:.2}, max_queue_depth={}",
-            network.peers().len(),
-            warmup_blocks,
-            steady_blocks,
-            warmup_txs,
-            steady_txs,
-            submit_batch,
-            submit_parallelism,
-            queue_soft_limit,
-            payload_bytes,
-            warmup_submit_elapsed,
-            steady_submit_elapsed,
-            steady_elapsed,
-            submitted_tps,
-            committed_tps,
-            commit_hist_count,
-            min_commit_time_ms,
-            avg_commit_time_ms,
-            max_commit_time_ms,
-            commit_p95_ms,
-            commit_p99_ms,
-            view_change_avg,
-            view_change_max,
-            backpressure_avg,
-            backpressure_max,
-            queue_saturated_frac,
-            max_queue_depth,
-        );
-        ensure!(
-            max_commit_time_ms <= max_commit_time_allowed,
-            "commit time exceeded target: max_commit_time_ms={max_commit_time_ms}, allowed={max_commit_time_allowed}",
-        );
-
-        if commit_hist_count > 0 {
-            ensure!(
-                commit_p95_ms <= slo_p95_ms,
-                "p95 commit time exceeded SLO: p95_ms={commit_p95_ms}, slo_p95_ms={slo_p95_ms}",
-            );
-            ensure!(
-                commit_p99_ms <= slo_p99_ms,
-                "p99 commit time exceeded SLO: p99_ms={commit_p99_ms}, slo_p99_ms={slo_p99_ms}",
-            );
-        }
-        if slo_view_change_rate > 0.0 {
-            ensure!(
-                view_change_max <= slo_view_change_rate,
-                "view change rate exceeded SLO: max_rate={view_change_max:.4}, slo_rate={slo_view_change_rate:.4}",
-            );
-        }
-        if slo_backpressure_rate > 0.0 {
-            ensure!(
-                backpressure_max <= slo_backpressure_rate,
-                "backpressure deferral rate exceeded SLO: max_rate={backpressure_max:.4}, slo_rate={slo_backpressure_rate:.4}",
-            );
-        }
-        if slo_queue_saturation > 0.0 {
-            ensure!(
-                queue_saturated_frac <= slo_queue_saturation,
-                "queue saturation exceeded SLO: fraction={queue_saturated_frac:.2}, slo={slo_queue_saturation:.2}",
-            );
-        }
-
-        Ok(())
-    }
-    .await;
-
-        if let Err(err) = &run_result {
-            artifacts.error = Some(err.to_string());
-        }
-        if let Some(artifact_root) = std::env::var_os("IROHA_THROUGHPUT_ARTIFACT_DIR") {
-            let root = PathBuf::from(artifact_root);
-            let peer_logs: Vec<PeerLogInfo> = network
-                .peers()
-                .iter()
-                .enumerate()
-                .map(|(index, peer)| PeerLogInfo {
-                    index: index as u64,
-                    mnemonic: peer.mnemonic().to_string(),
-                    stdout_log: peer
-                        .latest_stdout_log_path()
-                        .map(|path| path.to_string_lossy().to_string()),
-                    stderr_log: peer
-                        .latest_stderr_log_path()
-                        .map(|path| path.to_string_lossy().to_string()),
-                })
-                .collect();
-            if let Err(err) =
-                write_throughput_artifacts(&root, &network_dir, &peer_logs, &artifacts)
-            {
-                eprintln!("throughput artifact write failed: {err:?}");
-            }
-        }
-
-        network.shutdown().await;
-        run_result
-    }
-    .await;
-
-    if let Some(previous_ttl) = previous_ttl {
-        set_env_var("IROHA_TEST_CLIENT_TTL_MS", previous_ttl);
-    } else {
-        remove_env_var("IROHA_TEST_CLIENT_TTL_MS");
-    }
-
-    if sandbox::handle_result(result, stringify!(permissioned_localnet_throughput_10k_tps))?
-        .is_none()
-    {
-        return Ok(());
-    }
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "long-running 7-peer localnet throughput regression (10k tps target, NPoS)"]
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-async fn npos_localnet_throughput_10k_tps() -> Result<()> {
-    init_instruction_registry();
-    let _guard = LOCALNET_SMOKE_GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .await;
-
-    let previous_ttl = std::env::var_os("IROHA_TEST_CLIENT_TTL_MS");
-    set_env_var(
-        "IROHA_TEST_CLIENT_TTL_MS",
-        THROUGHPUT_CLIENT_TTL.as_millis().to_string(),
-    );
-
-    let npos_params = SumeragiNposParameters::default();
-
-    let builder = NetworkBuilder::new()
-        .with_peers(7)
-        .with_auto_populated_trusted_peers()
-        .with_real_genesis_keypair()
-        .with_block_cadence(THROUGHPUT_PIPELINE_TIME)
-        .with_genesis_instruction(SetParameter::new(Parameter::Block(
-            BlockParameter::MaxTransactions(nonzero!(THROUGHPUT_BLOCK_MAX_TXS)),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Custom(
-            npos_params.into_custom_parameter(),
-        )))
-        .with_npos_consensus()
-        .with_config_layer(|layer| {
-            layer
-                .write(["network", "transaction_gossip_period_ms"], 200_i64)
-                .write(["network", "transaction_gossip_public_target_cap"], 3_i64)
-                .write(
-                    ["network", "transaction_gossip_restricted_target_cap"],
-                    3_i64,
-                )
-                .write(
-                    ["network", "transaction_gossip_restricted_fallback"],
-                    "public_overlay",
-                )
-                .write(
-                    ["network", "transaction_gossip_restricted_public_payload"],
-                    "forward",
-                )
-                .write(["network", "p2p_post_queue_cap"], 8192_i64)
-                .write(["network", "p2p_queue_cap_high"], 16384_i64)
-                .write(["network", "p2p_queue_cap_low"], 65536_i64)
-                .write(["network", "disconnect_on_post_overflow"], false)
-                // Keep the generated-load run focused on consensus/network stability. The
-                // default Nexus lane TEU cap is sized for live economic scheduling, not
-                // synthetic 10k-log blocks.
-                .write(["nexus", "fusion", "floor_teu"], THROUGHPUT_LANE_TEU_FLOOR)
-                .write(
-                    ["nexus", "fusion", "exit_teu"],
-                    THROUGHPUT_LANE_TEU_CAPACITY,
-                )
-                // Give DA quorum extra breathing room under sustained load.
-                .write(
-                    ["sumeragi", "advanced", "da", "quorum_timeout_multiplier"],
-                    7_i64,
-                )
-                .write(
-                    [
-                        "sumeragi",
-                        "advanced",
-                        "da",
-                        "availability_timeout_multiplier",
-                    ],
-                    3_i64,
-                )
-                .write(
-                    ["sumeragi", "advanced", "pacemaker", "max_backoff_ms"],
-                    5_000_i64,
-                )
-                .write(
-                    ["sumeragi", "advanced", "pacemaker", "rtt_floor_multiplier"],
-                    1_i64,
-                )
-                // Lift Torii limits for sustained local throughput runs.
-                .write(
-                    ["torii", "preauth_allow_cidrs"],
-                    TomlValue::Array(vec![
-                        TomlValue::String("127.0.0.0/8".into()),
-                        TomlValue::String("::1/128".into()),
-                    ]),
-                )
-                .write(
-                    ["torii", "api_allow_cidrs"],
-                    TomlValue::Array(vec![
-                        TomlValue::String("127.0.0.0/8".into()),
-                        TomlValue::String("::1/128".into()),
-                    ]),
-                )
-                .write(["torii", "preauth_rate_per_ip_per_sec"], 1_000_000_i64)
-                .write(["torii", "preauth_burst_per_ip"], 2_000_000_i64)
-                .write(["torii", "query_rate_per_authority_per_sec"], 0_i64)
-                .write(["torii", "query_burst_per_authority"], 0_i64)
-                .write(["torii", "tx_rate_per_authority_per_sec"], 0_i64)
-                .write(["torii", "tx_burst_per_authority"], 0_i64)
-                .write(["torii", "api_high_load_tx_threshold"], 262_144_i64);
-        });
-
-    let result: Result<()> = async {
-        let Some(network) = sandbox::start_network_async_or_skip(
-            builder,
-            stringify!(npos_localnet_throughput_10k_tps),
-        )
-        .await?
-        else {
-            return Ok(());
-        };
-
-        let network_dir = network.env_dir().to_path_buf();
-        let http = HttpClient::new();
-        let mut artifacts = ThroughputArtifacts::default();
-
-        let run_result: Result<()> = async {
-        wait_for_status_responses(&network, Duration::from_secs(30)).await?;
-        let baseline_statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?;
-        let baseline_non_empty = baseline_statuses
-            .iter()
-            .map(|status| status.blocks_non_empty)
-            .min()
-            .unwrap_or_default();
-        let baseline_approved = baseline_statuses
-            .iter()
-            .map(|status| status.txs_approved)
-            .min()
-            .unwrap_or_default();
-
-        let total_blocks_default =
-            THROUGHPUT_WARMUP_BLOCKS.saturating_add(THROUGHPUT_STEADY_BLOCKS);
-        let total_blocks =
-            env_or_default("IROHA_THROUGHPUT_TARGET_BLOCKS", total_blocks_default).max(1);
-        let warmup_blocks = env_or_default(
-            "IROHA_THROUGHPUT_WARMUP_BLOCKS",
-            THROUGHPUT_WARMUP_BLOCKS,
-        )
-        .min(total_blocks.saturating_sub(1).max(1));
-        let steady_blocks_default = total_blocks.saturating_sub(warmup_blocks).max(1);
-        let steady_blocks = env_or_default("IROHA_THROUGHPUT_STEADY_BLOCKS", steady_blocks_default)
-            .max(1);
-        let total_blocks = warmup_blocks.saturating_add(steady_blocks);
-        let submit_batch =
-            env_or_default("IROHA_THROUGHPUT_SUBMIT_BATCH", THROUGHPUT_SUBMIT_BATCH).max(1);
-        let submit_parallelism =
-            env_or_default("IROHA_THROUGHPUT_PARALLELISM", THROUGHPUT_SUBMIT_PARALLELISM)
-                .max(1)
-                .min(submit_batch);
-        let submit_parallelism = usize::try_from(submit_parallelism)
-            .wrap_err("submit parallelism exceeds host limits")?;
-        let queue_soft_limit = env_or_default(
-            "IROHA_THROUGHPUT_QUEUE_SOFT_LIMIT",
-            THROUGHPUT_QUEUE_SOFT_LIMIT,
-        );
-        let payload_bytes = env_or_default_usize(
-            "IROHA_THROUGHPUT_PAYLOAD_BYTES",
-            THROUGHPUT_PAYLOAD_BYTES,
-        )
-        .max(32);
-        let rng_seed = env_or_default("IROHA_THROUGHPUT_RNG_SEED", THROUGHPUT_RNG_SEED);
-        let warmup_target_height = baseline_non_empty.saturating_add(warmup_blocks);
-        let steady_target_height = warmup_target_height.saturating_add(steady_blocks);
-        let warmup_txs = warmup_blocks.saturating_mul(THROUGHPUT_BLOCK_MAX_TXS);
-        let steady_txs = steady_blocks.saturating_mul(THROUGHPUT_BLOCK_MAX_TXS);
-        let total_txs = warmup_txs.saturating_add(steady_txs);
-        artifacts.recipe = Some(ThroughputArtifactRecipe {
-            peers: network.peers().len() as u64,
-            block_time_ms: THROUGHPUT_BLOCK_TIME_MS,
-            commit_time_ms: THROUGHPUT_COMMIT_TIME_MS,
-            block_max_txs: THROUGHPUT_BLOCK_MAX_TXS,
-            warmup_blocks,
-            steady_blocks,
-            total_blocks,
-            warmup_txs,
-            steady_txs,
-            total_txs,
-            submit_batch,
-            submit_parallelism: submit_parallelism as u64,
-            queue_soft_limit,
-            payload_bytes: payload_bytes as u64,
-            load_kind: "log".to_owned(),
-            transfer_accounts: 0,
-            transfer_initial_balance: 0,
-            transfer_max_amount: 0,
-            ram_lfe_email_accounts: 0,
-            ram_lfe_email_policy: String::new(),
-            ram_lfe_program: String::new(),
-            rng_seed,
-            snapshot_mode: "disabled".to_owned(),
-            snapshot_create_every_ms: 0,
-            rbc_encoding: "plain".to_owned(),
-            rbc_data_shards: 4,
-            rbc_parity_shards: 2,
-        });
-
-        let slo_p95_ms =
-            env_or_default("IROHA_THROUGHPUT_SLO_P95_MS", THROUGHPUT_NPOS_SLO_P95_MS);
-        let slo_p99_ms =
-            env_or_default("IROHA_THROUGHPUT_SLO_P99_MS", THROUGHPUT_NPOS_SLO_P99_MS);
-        let slo_view_change_rate = env_or_default_f64(
-            "IROHA_THROUGHPUT_SLO_VIEW_CHANGE_RATE",
-            THROUGHPUT_NPOS_SLO_VIEW_CHANGE_RATE_MAX,
-        );
-        let slo_backpressure_rate = env_or_default_f64(
-            "IROHA_THROUGHPUT_SLO_BACKPRESSURE_RATE",
-            THROUGHPUT_NPOS_SLO_BACKPRESSURE_RATE_MAX,
-        );
-        let slo_queue_saturation = env_or_default_f64(
-            "IROHA_THROUGHPUT_SLO_QUEUE_SAT_FRAC",
-            THROUGHPUT_NPOS_SLO_QUEUE_SAT_FRAC_MAX,
-        );
-        artifacts.slo = Some(ThroughputArtifactSlo {
-            commit_p95_ms: slo_p95_ms,
-            commit_p99_ms: slo_p99_ms,
-            view_change_rate_max: slo_view_change_rate,
-            backpressure_rate_max: slo_backpressure_rate,
-            queue_saturation_max: slo_queue_saturation,
-        });
-
-        let submit_clients: Vec<_> =
-            network.peers().iter().map(|peer| peer.client()).collect();
-        ensure!(
-            !submit_clients.is_empty(),
-            "network must have at least one peer"
-        );
-        eprintln!(
+        ),
+        Throughput10kMode::Npos => eprintln!(
             "localnet throughput recipe: peers={}, block_time_ms={}, commit_time_ms={}, block_max_txs={}, warmup_blocks={}, steady_blocks={}, total_blocks={}, payload_bytes={}, submit_batch={}, submit_parallelism={}, queue_soft_limit={}, rng_seed={}, baseline_non_empty={}, baseline_approved={}",
             network.peers().len(),
             THROUGHPUT_BLOCK_TIME_MS,
@@ -5702,403 +5011,178 @@ async fn npos_localnet_throughput_10k_tps() -> Result<()> {
             rng_seed,
             baseline_non_empty,
             baseline_approved,
-        );
+        ),
+    }
 
-        let warmup_submit_elapsed = submit_logs(
-            0,
-            warmup_txs,
-            &network,
-            &submit_clients,
-            submit_batch,
-            submit_parallelism,
-            queue_soft_limit,
-            payload_bytes,
-            rng_seed,
-        )
-        .await?;
+    let warmup_submit_elapsed = submit_logs(
+        0,
+        warmup_txs,
+        network,
+        &submit_clients,
+        submit_batch,
+        submit_parallelism,
+        queue_soft_limit,
+        payload_bytes,
+        rng_seed,
+    )
+    .await?;
 
-        let mut last_progress = Instant::now();
-        let mut last_min_non_empty = baseline_non_empty;
-        let mut last_log = Instant::now()
-            .checked_sub(THROUGHPUT_PROGRESS_LOG_INTERVAL)
-            .unwrap_or_else(Instant::now);
-        let mut last_snapshot: Vec<StatusSnapshot> = Vec::new();
-        loop {
-            if let Ok(statuses) = collect_statuses(&network, SOAK_STATUS_POLL_TIMEOUT).await {
-                let min_non_empty = statuses
-                    .iter()
-                    .map(|status| status.blocks_non_empty)
-                    .min()
-                    .unwrap_or_default();
-                let max_non_empty = statuses
-                    .iter()
-                    .map(|status| status.blocks_non_empty)
-                    .max()
-                    .unwrap_or_default();
-                last_snapshot = statuses
-                    .iter()
-                    .map(StatusSnapshot::from_status)
-                    .collect();
-                if min_non_empty >= warmup_target_height {
-                    break;
-                }
-                if min_non_empty > last_min_non_empty {
-                    last_min_non_empty = min_non_empty;
-                    last_progress = Instant::now();
-                }
-                if last_log.elapsed() >= THROUGHPUT_PROGRESS_LOG_INTERVAL {
-                    last_log = Instant::now();
-                    eprintln!(
-                        "localnet throughput warmup progress (target_non_empty={warmup_target_height}, min_non_empty={min_non_empty}, max_non_empty={max_non_empty}): {last_snapshot:?}"
-                    );
-                }
-            }
-            if last_progress.elapsed() >= THROUGHPUT_STALL_THRESHOLD {
-                bail!(
-                    "localnet throughput warmup stalled for {:?} (min_non_empty={last_min_non_empty}, target_non_empty={warmup_target_height}): last_snapshot={last_snapshot:?}",
-                    THROUGHPUT_STALL_THRESHOLD
-                );
-            }
-            sleep(THROUGHPUT_SAMPLE_INTERVAL).await;
-        }
+    let warmup_poll_interval = if mode.is_permissioned() {
+        SOAK_STATUS_POLL_INTERVAL
+    } else {
+        THROUGHPUT_SAMPLE_INTERVAL
+    };
+    wait_for_throughput_warmup(
+        network,
+        baseline_non_empty,
+        warmup_target_height,
+        warmup_poll_interval,
+    )
+    .await?;
 
-        let warmup_metrics =
-            collect_metrics_snapshots(&network, &http, THROUGHPUT_METRICS_TIMEOUT).await?;
-        let steady_start_statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?;
+    let warmup_metrics =
+        collect_metrics_snapshots(network, http, THROUGHPUT_METRICS_TIMEOUT).await?;
+    let steady_status_timeout = match mode {
+        Throughput10kMode::Permissioned => SOAK_STATUS_POLL_TIMEOUT,
+        Throughput10kMode::Npos => STATUS_POLL_TIMEOUT,
+    };
+    let steady_start_statuses = collect_statuses(network, steady_status_timeout).await?;
+    let steady_start_summary = ThroughputStatusSummary::from_live_statuses(&steady_start_statuses);
+    let permissioned_start_approved = mode.is_permissioned().then(|| {
+        steady_start_statuses
+            .first()
+            .map_or(baseline_approved, |_| steady_start_summary.min_txs_approved)
+    });
+    let steady_start = mode.is_permissioned().then(Instant::now);
 
-        let steady_submit_elapsed = submit_logs(
-            warmup_txs,
-            steady_txs,
-            &network,
-            &submit_clients,
-            submit_batch,
-            submit_parallelism,
-            queue_soft_limit,
-            payload_bytes,
-            rng_seed,
-        )
-        .await?;
+    let steady_submit_elapsed = submit_logs(
+        warmup_txs,
+        steady_txs,
+        network,
+        &submit_clients,
+        submit_batch,
+        submit_parallelism,
+        queue_soft_limit,
+        payload_bytes,
+        rng_seed,
+    )
+    .await?;
 
-        let steady_start = Instant::now();
-        let mut samples: Vec<ThroughputSample> = Vec::new();
-        let mut last_progress = Instant::now();
-        let mut last_min_non_empty = warmup_target_height;
-        let mut last_log = Instant::now()
-            .checked_sub(THROUGHPUT_PROGRESS_LOG_INTERVAL)
-            .unwrap_or_else(Instant::now);
-        let mut last_snapshot: Vec<StatusSnapshot> = Vec::new();
-        loop {
-            if let Ok(statuses) = collect_statuses(&network, SOAK_STATUS_POLL_TIMEOUT).await {
-                let min_non_empty = statuses
-                    .iter()
-                    .map(|status| status.blocks_non_empty)
-                    .min()
-                    .unwrap_or_default();
-                let max_non_empty = statuses
-                    .iter()
-                    .map(|status| status.blocks_non_empty)
-                    .max()
-                    .unwrap_or_default();
-                last_snapshot = statuses
-                    .iter()
-                    .map(StatusSnapshot::from_status)
-                    .collect();
-                if min_non_empty >= steady_target_height {
-                    break;
-                }
-                if min_non_empty > last_min_non_empty {
-                    last_min_non_empty = min_non_empty;
-                    last_progress = Instant::now();
-                }
-                if last_log.elapsed() >= THROUGHPUT_PROGRESS_LOG_INTERVAL {
-                    last_log = Instant::now();
-                    eprintln!(
-                        "localnet throughput steady progress (target_non_empty={steady_target_height}, min_non_empty={min_non_empty}, max_non_empty={max_non_empty}): {last_snapshot:?}"
-                    );
-                }
-            }
-            if last_progress.elapsed() >= THROUGHPUT_STALL_THRESHOLD {
-                bail!(
-                    "localnet throughput stalled for {:?} (min_non_empty={last_min_non_empty}, target_non_empty={steady_target_height}): last_snapshot={last_snapshot:?}",
-                    THROUGHPUT_STALL_THRESHOLD
-                );
-            }
-            let statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?;
-            let sumeragi = collect_sumeragi_statuses(&network, STATUS_POLL_TIMEOUT).await?;
-            let status_snapshots: Vec<StatusSnapshot> =
-                statuses.iter().map(StatusSnapshot::from_status).collect();
-            let sumeragi_snapshots: Vec<SumeragiStatusSnapshot> = sumeragi
-                .iter()
-                .map(SumeragiStatusSnapshot::from_status)
-                .collect();
-            let timestamp_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-            samples.push(ThroughputSample {
-                phase: None,
-                timestamp_ms: u64::try_from(timestamp_ms).unwrap_or(u64::MAX),
-                statuses: status_snapshots,
-                sumeragi: sumeragi_snapshots,
-            });
-            sleep(THROUGHPUT_SAMPLE_INTERVAL).await;
-        }
+    let steady_start = steady_start.unwrap_or_else(Instant::now);
+    let samples =
+        collect_throughput_samples(network, warmup_target_height, steady_target_height, mode)
+            .await?;
+    let steady_elapsed = steady_start.elapsed();
 
-        let steady_elapsed = steady_start.elapsed();
-        let after_statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?;
-        let after_metrics =
-            collect_metrics_snapshots(&network, &http, THROUGHPUT_METRICS_TIMEOUT).await?;
-
-        let max_commit_time_ms = after_statuses
-            .iter()
-            .map(|status| status.commit_time_ms)
-            .max()
-            .unwrap_or_default();
-        let max_commit_time_allowed = THROUGHPUT_COMMIT_TIME_MS
-            .saturating_mul(THROUGHPUT_COMMIT_TIME_MAX_MULTIPLIER);
-        let mut min_commit_time_ms = u64::MAX;
-        let mut sum_commit_time_ms = 0_u128;
-        for status in &after_statuses {
-            let value = status.commit_time_ms;
-            min_commit_time_ms = min_commit_time_ms.min(value);
-            sum_commit_time_ms = sum_commit_time_ms.saturating_add(u128::from(value));
-        }
-        let avg_commit_time_ms = if after_statuses.is_empty() {
-            0_u64
-        } else {
-            (sum_commit_time_ms / u128::from(after_statuses.len() as u64)) as u64
-        };
-        let min_commit_time_ms = if min_commit_time_ms == u64::MAX {
-            0_u64
-        } else {
-            min_commit_time_ms
-        };
-
-        let (commit_p95_ms, commit_p99_ms, commit_hist_count) =
-            commit_time_quantiles(&warmup_metrics, &after_metrics);
-        let commit_p95_ms = commit_p95_ms.unwrap_or_default();
-        let commit_p99_ms = commit_p99_ms.unwrap_or_default();
-
-        let steady_approved = after_statuses
-            .iter()
-            .map(|status| status.txs_approved)
-            .min()
-            .unwrap_or_default()
-            .saturating_sub(
-                steady_start_statuses
-                    .iter()
-                    .map(|status| status.txs_approved)
-                    .min()
-                    .unwrap_or_default(),
-            );
-        let committed_approved = steady_approved.saturating_sub(baseline_approved);
-        let committed_tps = if steady_elapsed.as_secs_f64() > 0.0 {
-            committed_approved as f64 / steady_elapsed.as_secs_f64()
-        } else {
-            0.0
-        };
-        let submitted_tps = if steady_submit_elapsed.as_secs_f64() > 0.0 {
-            steady_txs as f64 / steady_submit_elapsed.as_secs_f64()
-        } else {
-            0.0
-        };
-
-        let (view_change_avg, view_change_max) = rate_summary(
-            steady_start_statuses
-                .iter()
-                .map(|status| u64::from(status.view_changes))
-                .collect::<Vec<u64>>()
-                .as_slice(),
+    let after_statuses = collect_statuses(network, steady_status_timeout).await?;
+    let after_summary = ThroughputStatusSummary::from_live_statuses(&after_statuses);
+    let after_metrics =
+        collect_metrics_snapshots(network, http, THROUGHPUT_METRICS_TIMEOUT).await?;
+    if mode.is_permissioned() {
+        ensure!(
             after_statuses
                 .iter()
-                .map(|status| u64::from(status.view_changes))
-                .collect::<Vec<u64>>()
-                .as_slice(),
-            steady_elapsed,
+                .all(|status| status.blocks_non_empty >= steady_target_height),
+            "not all peers reached target non-empty height {steady_target_height}: {after_statuses:?}"
         );
-        let (backpressure_avg, backpressure_max) = rate_summary(
-            warmup_metrics
-                .iter()
-                .map(|snapshot| {
-                    parse_prom_counter(
-                        &snapshot.payload,
-                        "sumeragi_pacemaker_backpressure_deferrals_total",
-                    )
-                    .expect("metrics must expose pacemaker backpressure counter")
-                })
-                .collect::<Vec<u64>>()
-                .as_slice(),
-            after_metrics
-                .iter()
-                .map(|snapshot| {
-                    parse_prom_counter(
-                        &snapshot.payload,
-                        "sumeragi_pacemaker_backpressure_deferrals_total",
-                    )
-                    .expect("metrics must expose pacemaker backpressure counter")
-                })
-                .collect::<Vec<u64>>()
-                .as_slice(),
-            steady_elapsed,
-        );
-
-        let mut saturated_samples = 0_u64;
-        let mut total_samples = 0_u64;
-        let mut max_queue_depth = 0_u64;
-        for sample in &samples {
-            for status in &sample.sumeragi {
-                total_samples = total_samples.saturating_add(1);
-                if status.tx_queue_saturated {
-                    saturated_samples = saturated_samples.saturating_add(1);
-                }
-                max_queue_depth = max_queue_depth.max(status.tx_queue_depth);
-            }
+    }
+    let committed_approved = match mode {
+        Throughput10kMode::Permissioned => {
+            let steady_start_approved =
+                permissioned_start_approved.expect("permissioned start approval recorded");
+            after_statuses
+                .first()
+                .map_or(steady_start_approved, |_| after_summary.min_txs_approved)
+                .saturating_sub(steady_start_approved)
         }
-        let queue_saturated_frac = if total_samples > 0 {
-            saturated_samples as f64 / total_samples as f64
-        } else {
-            0.0
-        };
-
-        let metrics = ThroughputArtifactMetrics {
-            submitted_tps,
-            committed_tps,
-            commit_p95_ms,
-            commit_p99_ms,
-            commit_hist_count,
-            commit_time_ms_min: min_commit_time_ms,
-            commit_time_ms_avg: avg_commit_time_ms,
-            commit_time_ms_max: max_commit_time_ms,
-            view_change_rate_avg: view_change_avg,
-            view_change_rate_max: view_change_max,
-            backpressure_rate_avg: backpressure_avg,
-            backpressure_rate_max: backpressure_max,
-            queue_saturated_frac,
-            max_queue_depth,
-            steady_elapsed_ms: steady_elapsed.as_millis() as u64,
-            warmup_submit_elapsed_ms: warmup_submit_elapsed.as_millis() as u64,
-            steady_submit_elapsed_ms: steady_submit_elapsed.as_millis() as u64,
-        };
-        artifacts.metrics = Some(metrics);
-        artifacts.samples = samples;
-        artifacts.warmup_metrics = warmup_metrics;
-        artifacts.after_metrics = after_metrics;
-
-        eprintln!(
-            "localnet throughput metrics: peers={}, warmup_blocks={}, steady_blocks={}, warmup_txs={}, steady_txs={}, submit_batch={}, submit_parallelism={}, queue_soft_limit={}, payload_bytes={}, warmup_submit_elapsed={:?}, steady_submit_elapsed={:?}, steady_elapsed={:?}, submitted_tps={:.2}, committed_tps={:.2}, commit_hist_count={}, commit_time_ms(min/avg/max/p95/p99)={}/{}/{}/{}/{}, view_change_rate(avg/max)={:.4}/{:.4}, backpressure_rate(avg/max)={:.4}/{:.4}, queue_saturated_frac={:.2}, max_queue_depth={}",
-            network.peers().len(),
-            warmup_blocks,
-            steady_blocks,
-            warmup_txs,
-            steady_txs,
-            submit_batch,
-            submit_parallelism,
-            queue_soft_limit,
-            payload_bytes,
+        Throughput10kMode::Npos => {
+            let steady_approved = after_summary
+                .min_txs_approved
+                .saturating_sub(steady_start_summary.min_txs_approved);
+            steady_approved.saturating_sub(baseline_approved)
+        }
+    };
+    record_throughput_metrics(
+        artifacts,
+        ThroughputMetricInputs {
+            steady_start_statuses: &steady_start_statuses,
+            after_statuses: &after_statuses,
+            warmup_metrics,
+            after_metrics,
+            samples,
+            committed_approved,
             warmup_submit_elapsed,
             steady_submit_elapsed,
             steady_elapsed,
-            submitted_tps,
-            committed_tps,
-            commit_hist_count,
-            min_commit_time_ms,
-            avg_commit_time_ms,
-            max_commit_time_ms,
-            commit_p95_ms,
-            commit_p99_ms,
-            view_change_avg,
-            view_change_max,
-            backpressure_avg,
-            backpressure_max,
-            queue_saturated_frac,
-            max_queue_depth,
-        );
-        ensure!(
-            max_commit_time_ms <= max_commit_time_allowed,
-            "commit time exceeded target: max_commit_time_ms={max_commit_time_ms}, allowed={max_commit_time_allowed}",
-        );
+        },
+    )?;
 
-        if commit_hist_count > 0 {
-            ensure!(
-                commit_p95_ms <= slo_p95_ms,
-                "p95 commit time exceeded SLO: p95_ms={commit_p95_ms}, slo_p95_ms={slo_p95_ms}",
-            );
-            ensure!(
-                commit_p99_ms <= slo_p99_ms,
-                "p99 commit time exceeded SLO: p99_ms={commit_p99_ms}, slo_p99_ms={slo_p99_ms}",
-            );
-        }
-        if slo_view_change_rate > 0.0 {
-            ensure!(
-                view_change_max <= slo_view_change_rate,
-                "view change rate exceeded SLO: max_rate={view_change_max:.4}, slo_rate={slo_view_change_rate:.4}",
-            );
-        }
-        if slo_backpressure_rate > 0.0 {
-            ensure!(
-                backpressure_max <= slo_backpressure_rate,
-                "backpressure deferral rate exceeded SLO: max_rate={backpressure_max:.4}, slo_rate={slo_backpressure_rate:.4}",
-            );
-        }
-        if slo_queue_saturation > 0.0 {
-            ensure!(
-                queue_saturated_frac <= slo_queue_saturation,
-                "queue saturation exceeded SLO: fraction={queue_saturated_frac:.2}, slo={slo_queue_saturation:.2}",
-            );
-        }
+    Ok(())
+}
 
-        Ok(())
-    }
-    .await;
+async fn run_localnet_throughput_10k(
+    mode: Throughput10kMode,
+    test_name: &'static str,
+) -> Result<()> {
+    let _guard = localnet_smoke_guard().await;
+
+    let previous_ttl = std::env::var_os("IROHA_TEST_CLIENT_TTL_MS");
+    set_env_var(
+        "IROHA_TEST_CLIENT_TTL_MS",
+        THROUGHPUT_CLIENT_TTL.as_millis().to_string(),
+    );
+    let rbc = mode.rbc_settings();
+    let builder = throughput_10k_network_builder(&mode, &rbc);
+
+    let result: Result<()> = async {
+        let Some(network) = sandbox::start_network_async_or_skip(builder, test_name).await? else {
+            return Ok(());
+        };
+
+        let network_dir = network.env_dir().to_path_buf();
+        let http = HttpClient::new();
+        let mut artifacts = ThroughputArtifacts::default();
+        let run_result =
+            run_throughput_10k_workload(&network, &http, &mut artifacts, &mode, &rbc).await;
 
         if let Err(err) = &run_result {
             artifacts.error = Some(err.to_string());
         }
-        if let Some(artifact_root) = std::env::var_os("IROHA_THROUGHPUT_ARTIFACT_DIR") {
-            let root = PathBuf::from(artifact_root);
-            let peer_logs: Vec<PeerLogInfo> = network
-                .peers()
-                .iter()
-                .enumerate()
-                .map(|(index, peer)| PeerLogInfo {
-                    index: index as u64,
-                    mnemonic: peer.mnemonic().to_string(),
-                    stdout_log: peer
-                        .latest_stdout_log_path()
-                        .map(|path| path.to_string_lossy().to_string()),
-                    stderr_log: peer
-                        .latest_stderr_log_path()
-                        .map(|path| path.to_string_lossy().to_string()),
-                })
-                .collect();
-            if let Err(err) =
-                write_throughput_artifacts(&root, &network_dir, &peer_logs, &artifacts)
-            {
-                eprintln!("throughput artifact write failed: {err:?}");
-            }
-        }
+        persist_throughput_artifacts(&network, &network_dir, &artifacts);
 
         network.shutdown().await;
         run_result
     }
     .await;
 
-    if let Some(previous_ttl) = previous_ttl {
-        set_env_var("IROHA_TEST_CLIENT_TTL_MS", previous_ttl);
-    } else {
-        remove_env_var("IROHA_TEST_CLIENT_TTL_MS");
-    }
-
-    if sandbox::handle_result(result, stringify!(npos_localnet_throughput_10k_tps))?.is_none() {
-        return Ok(());
-    }
-    Ok(())
+    finish_client_ttl_run(result, previous_ttl, test_name)
 }
 
-async fn collect_statuses(
-    network: &Network,
-    status_timeout: Duration,
-) -> Result<Vec<iroha::client::Status>> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "long-running 7-peer localnet throughput regression (10k tps target)"]
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+async fn permissioned_localnet_throughput_10k_tps() -> Result<()> {
+    run_localnet_throughput_10k(
+        Throughput10kMode::Permissioned,
+        stringify!(permissioned_localnet_throughput_10k_tps),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "long-running 7-peer localnet throughput regression (10k tps target, NPoS)"]
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+async fn npos_localnet_throughput_10k_tps() -> Result<()> {
+    run_localnet_throughput_10k(
+        Throughput10kMode::Npos,
+        stringify!(npos_localnet_throughput_10k_tps),
+    )
+    .await
+}
+
+async fn collect_statuses(network: &Network, status_timeout: Duration) -> Result<Vec<Status>> {
     try_join_all(network.peers().iter().map(|peer| async move {
         tokio::time::timeout(status_timeout, peer.status())
             .await
@@ -6141,7 +5225,7 @@ async fn collect_realistic_statuses(
     network: &Network,
     status_timeout: Duration,
     tolerate_one_fault: bool,
-) -> Result<Vec<iroha::client::Status>> {
+) -> Result<Vec<Status>> {
     if tolerate_one_fault {
         collect_statuses_allowing_missing(network, status_timeout, 1).await
     } else {
@@ -6153,7 +5237,7 @@ async fn collect_statuses_allowing_missing(
     network: &Network,
     status_timeout: Duration,
     max_missing: usize,
-) -> Result<Vec<iroha::client::Status>> {
+) -> Result<Vec<Status>> {
     let results = join_all(network.peers().iter().map(|peer| async move {
         tokio::time::timeout(status_timeout, peer.status())
             .await
@@ -6379,13 +5463,9 @@ async fn wait_for_min_txs_approved(
     loop {
         match collect_statuses(network, STATUS_POLL_TIMEOUT).await {
             Ok(statuses) => {
-                let min_approved = statuses
-                    .iter()
-                    .map(|status| status.txs_approved)
-                    .min()
-                    .unwrap_or_default();
-                let snapshot: Vec<StatusSnapshot> =
-                    statuses.iter().map(StatusSnapshot::from_status).collect();
+                let min_approved =
+                    ThroughputStatusSummary::from_live_statuses(&statuses).min_txs_approved;
+                let snapshot: Vec<StatusSnapshot> = status_snapshots(&statuses);
                 if min_approved > last_min_approved
                     || snapshot != last_snapshot
                     || last_log.elapsed() >= STATUS_LOG_INTERVAL
@@ -6435,16 +5515,9 @@ async fn wait_for_queue_depth(
     loop {
         match collect_statuses(network, status_timeout).await {
             Ok(statuses) => {
-                let submitter_queue = statuses
-                    .iter()
-                    .map(|status| status.queue_size)
-                    .max()
-                    .unwrap_or_default();
-                let min_non_empty = statuses
-                    .iter()
-                    .map(|status| status.blocks_non_empty)
-                    .min()
-                    .unwrap_or_default();
+                let summary = ThroughputStatusSummary::from_live_statuses(&statuses);
+                let submitter_queue = summary.max_queue_size;
+                let min_non_empty = summary.min_blocks_non_empty;
                 if submitter_queue <= max_queue {
                     return Ok(());
                 }
@@ -6481,1981 +5554,9 @@ async fn wait_for_queue_depth(
     }
 }
 
-#[tokio::test]
-async fn env_or_default_reads_positive_values() {
-    let _guard = LOCALNET_SMOKE_GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .await;
-    let key = "IROHA_ENV_OR_DEFAULT_TEST";
-    set_env_var(key, "42");
-    assert_eq!(env_or_default(key, 7), 42);
-    remove_env_var(key);
-}
-
-#[tokio::test]
-async fn env_or_default_ignores_invalid_or_zero() {
-    let _guard = LOCALNET_SMOKE_GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .await;
-    let key = "IROHA_ENV_OR_DEFAULT_TEST";
-    set_env_var(key, "0");
-    assert_eq!(env_or_default(key, 7), 7);
-    set_env_var(key, "nope");
-    assert_eq!(env_or_default(key, 7), 7);
-    remove_env_var(key);
-}
-
-#[tokio::test]
-async fn env_or_default_usize_reads_positive_values() {
-    let _guard = LOCALNET_SMOKE_GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .await;
-    let key = "IROHA_ENV_OR_DEFAULT_USIZE_TEST";
-    set_env_var(key, "64");
-    assert_eq!(env_or_default_usize(key, 8), 64);
-    remove_env_var(key);
-}
-
-#[tokio::test]
-async fn env_or_default_f64_reads_values() {
-    let _guard = LOCALNET_SMOKE_GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .await;
-    let key = "IROHA_ENV_OR_DEFAULT_F64_TEST";
-    set_env_var(key, "1.25");
-    assert!((env_or_default_f64(key, 0.5) - 1.25).abs() < f64::EPSILON);
-    set_env_var(key, "-1.0");
-    assert!((env_or_default_f64(key, 0.5) - 0.5).abs() < f64::EPSILON);
-    remove_env_var(key);
-}
-
-#[tokio::test]
-async fn realistic_max_avg_secs_per_block_is_fault_aware_and_overridable() {
-    let _guard = LOCALNET_SMOKE_GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .await;
-    remove_env_var(REALISTIC_30TPS_MAX_AVG_SECS_PER_BLOCK_ENV);
-    assert!(
-        (realistic_max_avg_secs_per_block(false) - REALISTIC_30TPS_MAX_AVG_SECS_PER_BLOCK).abs()
-            < f64::EPSILON
-    );
-    assert!(
-        (realistic_max_avg_secs_per_block(true)
-            - REALISTIC_30TPS_ROTATING_FAULT_MAX_AVG_SECS_PER_BLOCK)
-            .abs()
-            < f64::EPSILON
-    );
-
-    set_env_var(REALISTIC_30TPS_MAX_AVG_SECS_PER_BLOCK_ENV, "2.5");
-    assert!((realistic_max_avg_secs_per_block(false) - 2.5).abs() < f64::EPSILON);
-    assert!((realistic_max_avg_secs_per_block(true) - 2.5).abs() < f64::EPSILON);
-    remove_env_var(REALISTIC_30TPS_MAX_AVG_SECS_PER_BLOCK_ENV);
-}
-
-#[tokio::test]
-async fn queue_progress_timeout_reads_override() {
-    let _guard = LOCALNET_SMOKE_GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .await;
-    set_env_var(THROUGHPUT_QUEUE_PROGRESS_TIMEOUT_ENV, "12");
-    assert_eq!(queue_progress_timeout(), Duration::from_secs(12));
-    set_env_var(THROUGHPUT_QUEUE_PROGRESS_TIMEOUT_ENV, "0");
-    assert_eq!(queue_progress_timeout(), SOAK_QUEUE_PROGRESS_TIMEOUT);
-    remove_env_var(THROUGHPUT_QUEUE_PROGRESS_TIMEOUT_ENV);
-}
-
-#[tokio::test]
-async fn fail_on_sandbox_skip_parses_truthy_values() {
-    let _guard = LOCALNET_SMOKE_GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .await;
-    set_env_var(FAIL_ON_SANDBOX_SKIP_ENV, "1");
-    assert!(fail_on_sandbox_skip());
-    set_env_var(FAIL_ON_SANDBOX_SKIP_ENV, "true");
-    assert!(fail_on_sandbox_skip());
-    set_env_var(FAIL_ON_SANDBOX_SKIP_ENV, "yes");
-    assert!(fail_on_sandbox_skip());
-    remove_env_var(FAIL_ON_SANDBOX_SKIP_ENV);
-}
-
-#[tokio::test]
-async fn fail_on_sandbox_skip_defaults_to_false() {
-    let _guard = LOCALNET_SMOKE_GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .await;
-    remove_env_var(FAIL_ON_SANDBOX_SKIP_ENV);
-    assert!(!fail_on_sandbox_skip());
-    set_env_var(FAIL_ON_SANDBOX_SKIP_ENV, "0");
-    assert!(!fail_on_sandbox_skip());
-    set_env_var(FAIL_ON_SANDBOX_SKIP_ENV, "off");
-    assert!(!fail_on_sandbox_skip());
-    remove_env_var(FAIL_ON_SANDBOX_SKIP_ENV);
-}
-
-#[tokio::test]
-async fn realistic_30tps_load_kind_parses_email_mode_and_defaults_to_transfer() {
-    let _guard = LOCALNET_SMOKE_GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .await;
-    remove_env_var("IROHA_REALISTIC_30TPS_LOAD_KIND");
-    assert_eq!(
-        Realistic30TpsLoadKind::from_env().expect("default load kind"),
-        Realistic30TpsLoadKind::Transfer
-    );
-    set_env_var("IROHA_REALISTIC_30TPS_LOAD_KIND", "ram-lfe-email");
-    assert_eq!(
-        Realistic30TpsLoadKind::from_env().expect("email load kind"),
-        Realistic30TpsLoadKind::RamLfeEmail
-    );
-    set_env_var("IROHA_REALISTIC_30TPS_LOAD_KIND", "emails");
-    assert_eq!(
-        Realistic30TpsLoadKind::from_env().expect("email alias load kind"),
-        Realistic30TpsLoadKind::RamLfeEmail
-    );
-    set_env_var("IROHA_REALISTIC_30TPS_LOAD_KIND", "unsupported");
-    assert!(Realistic30TpsLoadKind::from_env().is_err());
-    remove_env_var("IROHA_REALISTIC_30TPS_LOAD_KIND");
-}
-
-#[tokio::test]
-async fn realistic_30tps_rotating_fault_config_reads_rotate_interval_override() {
-    let _guard = LOCALNET_SMOKE_GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .await;
-    remove_env_var(REALISTIC_30TPS_FAULT_KINDS_ENV);
-    remove_env_var(REALISTIC_30TPS_RECOVERY_BOUND_SECS_ENV);
-    remove_env_var(REALISTIC_30TPS_STRICT_ROTATION_CONVERGENCE_ENV);
-    remove_env_var(REALISTIC_30TPS_CONVERGENCE_BOUND_SECS_ENV);
-    set_env_var(REALISTIC_30TPS_BAD_PEER_ROTATE_SECS_ENV, "7");
-    assert_eq!(
-        Realistic30TpsRotatingFaultConfig::from_env()
-            .expect("rotating fault config")
-            .rotate_interval,
-        Duration::from_secs(7)
-    );
-    set_env_var(REALISTIC_30TPS_BAD_PEER_ROTATE_SECS_ENV, "0");
-    assert_eq!(
-        Realistic30TpsRotatingFaultConfig::from_env()
-            .expect("rotating fault config")
-            .rotate_interval,
-        Duration::from_secs(REALISTIC_30TPS_BAD_PEER_ROTATE_SECS)
-    );
-    set_env_var(REALISTIC_30TPS_BAD_PEER_RECOVERY_SECS_ENV, "240");
-    assert_eq!(
-        Realistic30TpsRotatingFaultConfig::from_env()
-            .expect("rotating fault config")
-            .recovery_timeout,
-        Duration::from_secs(240)
-    );
-    set_env_var(REALISTIC_30TPS_BAD_PEER_RECOVERY_SECS_ENV, "0");
-    assert_eq!(
-        Realistic30TpsRotatingFaultConfig::from_env()
-            .expect("rotating fault config")
-            .recovery_timeout,
-        Duration::from_secs(REALISTIC_30TPS_BAD_PEER_RECOVERY_SECS)
-    );
-    assert_eq!(
-        Realistic30TpsRotatingFaultConfig::from_env()
-            .expect("rotating fault config")
-            .recovery_bound,
-        None
-    );
-    assert!(
-        !Realistic30TpsRotatingFaultConfig::from_env()
-            .expect("rotating fault config")
-            .requires_bounded_convergence()
-    );
-    set_env_var(REALISTIC_30TPS_RECOVERY_BOUND_SECS_ENV, "120");
-    let config = Realistic30TpsRotatingFaultConfig::from_env().expect("rotating fault config");
-    assert_eq!(config.recovery_bound, Some(Duration::from_secs(120)));
-    assert_eq!(
-        config.convergence_total_bound,
-        Some(Duration::from_secs(120))
-    );
-    assert!(!config.requires_bounded_convergence());
-    set_env_var(REALISTIC_30TPS_STRICT_ROTATION_CONVERGENCE_ENV, "true");
-    let config = Realistic30TpsRotatingFaultConfig::from_env().expect("rotating fault config");
-    assert!(config.strict_rotation_convergence);
-    assert!(config.requires_bounded_convergence());
-    assert_eq!(
-        config.convergence_progress_timeout(),
-        Duration::from_secs(REALISTIC_30TPS_CONVERGENCE_BOUND_SECS)
-    );
-    assert_eq!(
-        config.convergence_total_bound(),
-        Some(Duration::from_secs(120))
-    );
-    set_env_var(REALISTIC_30TPS_CONVERGENCE_BOUND_SECS_ENV, "30");
-    assert_eq!(
-        Realistic30TpsRotatingFaultConfig::from_env()
-            .expect("rotating fault config")
-            .convergence_total_bound(),
-        Some(Duration::from_secs(30))
-    );
-    set_env_var(REALISTIC_30TPS_STRICT_ROTATION_CONVERGENCE_ENV, "maybe");
-    assert!(Realistic30TpsRotatingFaultConfig::from_env().is_err());
-    remove_env_var(REALISTIC_30TPS_BAD_PEER_ROTATE_SECS_ENV);
-    remove_env_var(REALISTIC_30TPS_BAD_PEER_RECOVERY_SECS_ENV);
-    remove_env_var(REALISTIC_30TPS_RECOVERY_BOUND_SECS_ENV);
-    remove_env_var(REALISTIC_30TPS_STRICT_ROTATION_CONVERGENCE_ENV);
-    remove_env_var(REALISTIC_30TPS_CONVERGENCE_BOUND_SECS_ENV);
-}
-
-#[tokio::test]
-async fn realistic_30tps_rotating_fault_stall_threshold_covers_fault_windows() {
-    let _guard = LOCALNET_SMOKE_GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .await;
-    remove_env_var(REALISTIC_30TPS_STALL_SECS_ENV);
-    let config = Realistic30TpsRotatingFaultConfig {
-        rotate_interval: Duration::from_secs(60),
-        recovery_timeout: Duration::from_secs(REALISTIC_30TPS_BAD_PEER_RECOVERY_SECS),
-        recovery_bound: None,
-        strict_rotation_convergence: false,
-        convergence_total_bound: None,
-        fault_kinds: default_realistic_30tps_fault_kinds(),
-    };
-
-    assert_eq!(
-        realistic_30tps_stall_threshold(None),
-        REALISTIC_30TPS_STALL_THRESHOLD
-    );
-    assert_eq!(
-        realistic_30tps_stall_threshold(Some(&config)),
-        Duration::from_secs(120)
-    );
-
-    set_env_var(REALISTIC_30TPS_STALL_SECS_ENV, "45");
-    assert_eq!(
-        realistic_30tps_stall_threshold(Some(&config)),
-        Duration::from_secs(45)
-    );
-
-    set_env_var(REALISTIC_30TPS_STALL_SECS_ENV, "0");
-    assert_eq!(
-        realistic_30tps_stall_threshold(Some(&config)),
-        Duration::from_secs(120)
-    );
-    remove_env_var(REALISTIC_30TPS_STALL_SECS_ENV);
-}
-
-#[test]
-fn realistic_30tps_fault_kind_parsing_accepts_default_matrix_and_rejects_unknown() -> Result<()> {
-    assert_eq!(
-        parse_realistic_30tps_fault_kinds("default")?,
-        default_realistic_30tps_fault_kinds()
-    );
-    assert_eq!(
-        parse_realistic_30tps_fault_kinds(
-            "conflicting-ready, duplicate-inits, drop-validator-chunks"
-        )?,
-        default_realistic_30tps_fault_kinds()
-    );
-    assert!(parse_realistic_30tps_fault_kinds("conflicting-ready,unknown").is_err());
-    Ok(())
-}
-
-fn realistic_30tps_fault_layer_rbc(layer: &ConfigLayer) -> &Table {
-    layer
-        .as_ref()
-        .get("sumeragi")
-        .and_then(TomlValue::as_table)
-        .and_then(|value| value.get("debug"))
-        .and_then(TomlValue::as_table)
-        .and_then(|value| value.get("rbc"))
-        .and_then(TomlValue::as_table)
-        .expect("fault layer should include sumeragi.debug.rbc")
-}
-
-#[test]
-fn realistic_30tps_fault_kind_layers_set_only_expected_rbc_knob() {
-    let conflicting_ready = Realistic30TpsFaultKind::ConflictingReady.layer(4);
-    let rbc = realistic_30tps_fault_layer_rbc(&conflicting_ready);
-    assert_eq!(rbc.len(), 1);
-    assert_eq!(
-        rbc.get("conflicting_ready_mask")
-            .and_then(TomlValue::as_integer),
-        Some(0b1111)
-    );
-
-    let duplicate_inits = Realistic30TpsFaultKind::DuplicateInits.layer(4);
-    let rbc = realistic_30tps_fault_layer_rbc(&duplicate_inits);
-    assert_eq!(rbc.len(), 1);
-    assert_eq!(
-        rbc.get("duplicate_inits").and_then(TomlValue::as_bool),
-        Some(true)
-    );
-
-    let drop_validator_chunks = Realistic30TpsFaultKind::DropValidatorChunks.layer(4);
-    let rbc = realistic_30tps_fault_layer_rbc(&drop_validator_chunks);
-    assert_eq!(rbc.len(), 1);
-    assert_eq!(
-        rbc.get("drop_validator_mask")
-            .and_then(TomlValue::as_integer),
-        Some(0b1111)
-    );
-}
-
-#[test]
-fn realistic_30tps_fault_rotation_schedule_cycles_peer_and_fault_without_overlap() -> Result<()> {
-    let fault_kinds = default_realistic_30tps_fault_kinds();
-    let windows = (0..6)
-        .map(|idx| {
-            let kind = realistic_30tps_fault_kind_at(&fault_kinds, idx)
-                .expect("default fault kind sequence");
-            Ok(Realistic30TpsFaultWindow {
-                peer_index: realistic_30tps_peer_index_at(REALISTIC_30TPS_PEERS, idx)
-                    .expect("peer sequence"),
-                mnemonic: format!("peer{idx}"),
-                fault: kind.as_str(),
-                started_ms: u64::try_from(idx)? * 60_000,
-                ended_ms: Some(u64::try_from(idx + 1)? * 60_000),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    assert_eq!(
-        windows
-            .iter()
-            .map(|window| window.peer_index)
-            .collect::<Vec<_>>(),
-        vec![0, 1, 2, 3, 0, 1]
-    );
-    assert_eq!(
-        windows
-            .iter()
-            .map(|window| window.fault)
-            .collect::<Vec<_>>(),
-        vec![
-            "conflicting-ready",
-            "duplicate-inits",
-            "drop-validator-chunks",
-            "conflicting-ready",
-            "duplicate-inits",
-            "drop-validator-chunks"
-        ]
-    );
-    assert!(realistic_fault_windows_have_no_overlap(&windows));
-    assert!(realistic_fault_windows_observed_all_kinds(
-        &windows,
-        &fault_kinds
-    ));
-    Ok(())
-}
-
-#[test]
-fn realistic_default_block_max_txs_uses_larger_rotating_fault_batches() {
-    assert_eq!(
-        realistic_default_block_max_txs(false),
-        REALISTIC_30TPS_BLOCK_MAX_TXS
-    );
-    assert_eq!(
-        realistic_default_block_max_txs(true),
-        REALISTIC_30TPS_ROTATING_FAULT_BLOCK_MAX_TXS
-    );
-    assert!(
-        realistic_default_block_max_txs(true) > realistic_default_block_max_txs(false),
-        "rotating fault soak needs enough per-block capacity to absorb one faulty validator"
-    );
-    assert_eq!(realistic_default_block_max_txs(true), 512);
-}
-
-#[test]
-fn realistic_default_queue_soft_limit_is_fault_aware() {
-    assert_eq!(
-        realistic_default_queue_soft_limit(false),
-        REALISTIC_30TPS_QUEUE_SOFT_LIMIT
-    );
-    assert_eq!(
-        realistic_default_queue_soft_limit(true),
-        REALISTIC_30TPS_ROTATING_FAULT_QUEUE_SOFT_LIMIT
-    );
-    assert!(
-        realistic_default_queue_soft_limit(true) > realistic_default_queue_soft_limit(false),
-        "rotating fault soak allows restart bursts without accepting unbounded backlog"
-    );
-}
-
-#[test]
-fn realistic_30tps_snapshot_settings_enable_read_write_for_rotating_faults() {
-    assert_eq!(realistic_30tps_snapshot_settings(false), ("disabled", 0));
-    assert_eq!(
-        realistic_30tps_snapshot_settings(true),
-        (
-            REALISTIC_30TPS_ROTATING_FAULT_SNAPSHOT_MODE,
-            REALISTIC_30TPS_ROTATING_FAULT_SNAPSHOT_CREATE_EVERY_MS
-        )
-    );
-}
-
-#[test]
-fn realistic_30tps_validator_mask_covers_roster_bits() {
-    assert_eq!(realistic_30tps_validator_mask(0), 0);
-    assert_eq!(realistic_30tps_validator_mask(1), 0b1);
-    assert_eq!(realistic_30tps_validator_mask(4), 0b1111);
-    assert_eq!(realistic_30tps_validator_mask(63), i64::MAX);
-}
-
-#[test]
-fn realistic_30tps_catch_up_target_uses_leading_statuses() -> Result<()> {
-    let target = realistic_30tps_catch_up_target_from_statuses(&[
-        iroha::client::Status {
-            blocks_non_empty: 7,
-            txs_approved: 11,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks_non_empty: 9,
-            txs_approved: 10,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks_non_empty: 8,
-            txs_approved: 13,
-            ..Default::default()
-        },
-    ])?;
-    assert_eq!(
-        target,
-        Realistic30TpsCatchUpTarget {
-            blocks_non_empty: 9,
-            txs_approved: 13,
-        }
-    );
-    assert!(realistic_30tps_catch_up_target_from_statuses(&[]).is_err());
-    Ok(())
-}
-
-#[test]
-fn realistic_30tps_catch_up_progress_tracks_block_or_transaction_advances() {
-    let last_seen = Realistic30TpsCatchUpTarget {
-        blocks_non_empty: 10,
-        txs_approved: 100,
-    };
-    assert_eq!(
-        realistic_30tps_catch_up_progress_since(
-            &iroha::client::Status {
-                blocks_non_empty: 10,
-                txs_approved: 100,
-                ..Default::default()
-            },
-            last_seen
-        ),
-        None
-    );
-    assert_eq!(
-        realistic_30tps_catch_up_progress_since(
-            &iroha::client::Status {
-                blocks_non_empty: 11,
-                txs_approved: 100,
-                ..Default::default()
-            },
-            last_seen
-        ),
-        Some(Realistic30TpsCatchUpTarget {
-            blocks_non_empty: 11,
-            txs_approved: 100,
-        })
-    );
-    assert_eq!(
-        realistic_30tps_catch_up_progress_since(
-            &iroha::client::Status {
-                blocks_non_empty: 10,
-                txs_approved: 101,
-                ..Default::default()
-            },
-            last_seen
-        ),
-        Some(Realistic30TpsCatchUpTarget {
-            blocks_non_empty: 10,
-            txs_approved: 101,
-        })
-    );
-    assert_eq!(
-        realistic_30tps_catch_up_progress_since(
-            &iroha::client::Status {
-                blocks_non_empty: 12,
-                txs_approved: 130,
-                ..Default::default()
-            },
-            last_seen
-        ),
-        Some(Realistic30TpsCatchUpTarget {
-            blocks_non_empty: 12,
-            txs_approved: 130,
-        })
-    );
-}
-
-#[test]
-fn realistic_30tps_strict_progress_target_uses_lagging_statuses() -> Result<()> {
-    let target = realistic_30tps_strict_progress_target_from_statuses(&[
-        iroha::client::Status {
-            blocks_non_empty: 7,
-            txs_approved: 11,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks_non_empty: 9,
-            txs_approved: 10,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks_non_empty: 8,
-            txs_approved: 13,
-            ..Default::default()
-        },
-    ])?;
-    assert_eq!(
-        target,
-        Realistic30TpsCatchUpTarget {
-            blocks_non_empty: 7,
-            txs_approved: 10,
-        }
-    );
-    assert!(realistic_30tps_strict_progress_target_from_statuses(&[]).is_err());
-    Ok(())
-}
-
-#[test]
-fn realistic_30tps_strict_progress_requires_all_peers_to_advance() {
-    let target = Realistic30TpsCatchUpTarget {
-        blocks_non_empty: 10,
-        txs_approved: 100,
-    };
-    let one_peer_still_at_baseline = [
-        iroha::client::Status {
-            blocks_non_empty: 10,
-            txs_approved: 100,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks_non_empty: 11,
-            txs_approved: 120,
-            ..Default::default()
-        },
-    ];
-    assert!(!realistic_30tps_statuses_exceed_strict_progress_target(
-        &one_peer_still_at_baseline,
-        target
-    ));
-
-    let all_peers_approved_more = [
-        iroha::client::Status {
-            blocks_non_empty: 10,
-            txs_approved: 101,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks_non_empty: 11,
-            txs_approved: 120,
-            ..Default::default()
-        },
-    ];
-    assert!(realistic_30tps_statuses_exceed_strict_progress_target(
-        &all_peers_approved_more,
-        target
-    ));
-
-    let all_peers_have_more_non_empty_blocks = [
-        iroha::client::Status {
-            blocks_non_empty: 11,
-            txs_approved: 100,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks_non_empty: 12,
-            txs_approved: 100,
-            ..Default::default()
-        },
-    ];
-    assert!(realistic_30tps_statuses_exceed_strict_progress_target(
-        &all_peers_have_more_non_empty_blocks,
-        target
-    ));
-    assert!(!realistic_30tps_statuses_exceed_strict_progress_target(
-        &[],
-        target
-    ));
-}
-
-#[test]
-fn realistic_30tps_post_heal_progress_accepts_completed_target() {
-    let target = Realistic30TpsCatchUpTarget {
-        blocks_non_empty: 1379,
-        txs_approved: 216_016,
-    };
-    let all_peers_at_final_target = [
-        iroha::client::Status {
-            blocks_non_empty: 1379,
-            txs_approved: 216_016,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks_non_empty: 1379,
-            txs_approved: 216_016,
-            ..Default::default()
-        },
-    ];
-    assert!(!realistic_30tps_statuses_exceed_strict_progress_target(
-        &all_peers_at_final_target,
-        target
-    ));
-    assert!(realistic_30tps_statuses_satisfy_post_heal_progress(
-        &all_peers_at_final_target,
-        target,
-        216_016
-    ));
-
-    let one_peer_before_final_target = [
-        iroha::client::Status {
-            blocks_non_empty: 1379,
-            txs_approved: 216_016,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks_non_empty: 1379,
-            txs_approved: 216_015,
-            ..Default::default()
-        },
-    ];
-    assert!(!realistic_30tps_statuses_satisfy_post_heal_progress(
-        &one_peer_before_final_target,
-        target,
-        216_016
-    ));
-}
-
-#[test]
-fn realistic_30tps_all_peer_convergence_rejects_deep_lag() -> Result<()> {
-    let converged = [
-        iroha::client::Status {
-            blocks_non_empty: 42,
-            txs_approved: 10_000,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks_non_empty: 43,
-            txs_approved: 10_300,
-            ..Default::default()
-        },
-    ];
-    assert!(realistic_30tps_statuses_are_converged(&converged)?);
-
-    let lagging = [
-        iroha::client::Status {
-            blocks_non_empty: 42,
-            txs_approved: 10_000,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks_non_empty: 47,
-            txs_approved: 13_000,
-            ..Default::default()
-        },
-    ];
-    assert!(!realistic_30tps_statuses_are_converged(&lagging)?);
-    assert!(realistic_30tps_statuses_are_converged(&[]).is_err());
-    Ok(())
-}
-
-#[test]
-fn realistic_30tps_convergence_progress_tracks_lagging_peer_catch_up() {
-    let last_seen = Realistic30TpsConvergenceSpan {
-        min_blocks_non_empty: 1_111,
-        max_blocks_non_empty: 1_196,
-        min_txs_approved: 163_597,
-        max_txs_approved: 180_156,
-    };
-    let leading_peer_only_advanced = Realistic30TpsConvergenceSpan {
-        min_blocks_non_empty: 1_111,
-        max_blocks_non_empty: 1_197,
-        min_txs_approved: 163_597,
-        max_txs_approved: 180_668,
-    };
-    assert_eq!(
-        realistic_30tps_convergence_progress_since(leading_peer_only_advanced, last_seen),
-        None
-    );
-
-    let lagging_peer_advanced = Realistic30TpsConvergenceSpan {
-        min_blocks_non_empty: 1_112,
-        max_blocks_non_empty: 1_197,
-        min_txs_approved: 163_700,
-        max_txs_approved: 180_668,
-    };
-    assert_eq!(
-        realistic_30tps_convergence_progress_since(lagging_peer_advanced, last_seen),
-        Some(lagging_peer_advanced)
-    );
-
-    let block_gap_narrowed = Realistic30TpsConvergenceSpan {
-        min_blocks_non_empty: 1_111,
-        max_blocks_non_empty: 1_195,
-        min_txs_approved: 163_597,
-        max_txs_approved: 180_156,
-    };
-    assert_eq!(
-        realistic_30tps_convergence_progress_since(block_gap_narrowed, last_seen),
-        Some(block_gap_narrowed)
-    );
-
-    let approved_gap_narrowed = Realistic30TpsConvergenceSpan {
-        min_blocks_non_empty: 1_111,
-        max_blocks_non_empty: 1_196,
-        min_txs_approved: 163_597,
-        max_txs_approved: 179_900,
-    };
-    assert_eq!(
-        realistic_30tps_convergence_progress_since(approved_gap_narrowed, last_seen),
-        Some(approved_gap_narrowed)
-    );
-}
-
-#[test]
-fn realistic_fault_windows_detect_overlap() {
-    let first = Realistic30TpsFaultWindow {
-        peer_index: 0,
-        mnemonic: "peer0".to_string(),
-        fault: "conflicting-ready",
-        started_ms: 10,
-        ended_ms: Some(20),
-    };
-    let second = Realistic30TpsFaultWindow {
-        peer_index: 1,
-        mnemonic: "peer1".to_string(),
-        fault: "duplicate-inits",
-        started_ms: 20,
-        ended_ms: Some(30),
-    };
-    assert!(realistic_fault_windows_have_no_overlap(&[
-        second.clone(),
-        first.clone(),
-    ]));
-    let overlapping = Realistic30TpsFaultWindow {
-        started_ms: 19,
-        ..second
-    };
-    assert!(!realistic_fault_windows_have_no_overlap(&[
-        first,
-        overlapping,
-    ]));
-}
-
-#[test]
-fn realistic_strict_fault_windows_require_convergence_before_next_fault() {
-    let first = Realistic30TpsFaultWindow {
-        peer_index: 0,
-        mnemonic: "peer0".to_string(),
-        fault: "conflicting-ready",
-        started_ms: 10,
-        ended_ms: Some(40),
-    };
-    let second = Realistic30TpsFaultWindow {
-        peer_index: 1,
-        mnemonic: "peer1".to_string(),
-        fault: "duplicate-inits",
-        started_ms: 75,
-        ended_ms: Some(100),
-    };
-    let convergence = Realistic30TpsConvergenceWindow {
-        healed_peer_index: 0,
-        healed_fault: "conflicting-ready",
-        started_ms: 40,
-        ended_ms: 70,
-        start_span: Some(Realistic30TpsConvergenceSpan {
-            min_blocks_non_empty: 10,
-            max_blocks_non_empty: 14,
-            min_txs_approved: 1_000,
-            max_txs_approved: 1_600,
-        }),
-        end_span: Realistic30TpsConvergenceSpan {
-            min_blocks_non_empty: 14,
-            max_blocks_non_empty: 15,
-            min_txs_approved: 1_600,
-            max_txs_approved: 1_700,
-        },
-    };
-    assert!(realistic_strict_fault_windows_start_after_convergence(
-        &[first.clone(), second.clone()],
-        std::slice::from_ref(&convergence)
-    ));
-
-    let early_second = Realistic30TpsFaultWindow {
-        started_ms: 69,
-        ..second
-    };
-    assert!(!realistic_strict_fault_windows_start_after_convergence(
-        &[first, early_second],
-        &[convergence]
-    ));
-}
-
-#[test]
-fn realistic_status_recovery_summary_distinguishes_startup_bound_from_convergence() {
-    let within = Realistic30TpsStatusRecoverySample {
-        peer_index: 0,
-        mnemonic: "peer0".to_string(),
-        context: "heal rotating Byzantine peer".to_string(),
-        restart_started_ms: 10,
-        status_wait_started_ms: 12,
-        ended_ms: 72,
-        bound_ms: 120,
-        recovered: true,
-        poll_attempts: 3,
-        last_error: None,
-        snapshot_before_shutdown: Realistic30TpsSnapshotObservation::default(),
-        snapshot_after_shutdown: Realistic30TpsSnapshotObservation::default(),
-        snapshot_after_status: Realistic30TpsSnapshotObservation::default(),
-    };
-    let outside = Realistic30TpsStatusRecoverySample {
-        status_wait_started_ms: 100,
-        ended_ms: 230,
-        last_error: Some("connection refused".to_string()),
-        ..within.clone()
-    };
-
-    assert_eq!(within.total_duration_ms(), 62);
-    assert_eq!(within.status_wait_ms(), 60);
-    assert!(within.recovered_within_bound());
-    assert!(!outside.recovered_within_bound());
-
-    let Value::Object(summary) = status_recovery_summary_value(&[within, outside]) else {
-        panic!("expected status recovery summary object");
-    };
-    assert_eq!(summary.get("recoveries"), Some(&Value::from(2_u64)));
-    assert_eq!(summary.get("failures"), Some(&Value::from(0_u64)));
-    assert_eq!(summary.get("outside_bound"), Some(&Value::from(1_u64)));
-    assert_eq!(
-        summary.get("all_recovered_within_bound"),
-        Some(&Value::from(false))
-    );
-}
-
-#[test]
-fn realistic_load_metadata_stamps_unique_sequence() {
-    let sequence_key = Name::from_str("tx_sequence").expect("tx_sequence metadata key");
-    let first = realistic_load_metadata(7);
-    let second = realistic_load_metadata(8);
-
-    assert_eq!(
-        first.get(&sequence_key).map(ToString::to_string).as_deref(),
-        Some("7")
-    );
-    assert_eq!(
-        second
-            .get(&sequence_key)
-            .map(ToString::to_string)
-            .as_deref(),
-        Some("8")
-    );
-    assert_ne!(first, second);
-}
-
-#[test]
-fn realistic_submit_retry_filter_only_matches_local_transport_errors() {
-    assert!(realistic_submit_error_is_retryable_message(
-        "Failed to send http GET request to http://127.0.0.1:40097/v1/node/capabilities: tcp connect error: Connection refused"
-    ));
-    assert!(realistic_submit_error_is_retryable_message(
-        "connection reset by peer while reading /v1/node/capabilities"
-    ));
-    assert!(!realistic_submit_error_is_retryable_message(
-        "transaction rejected: insufficient balance"
-    ));
-    assert!(!realistic_submit_error_is_retryable_message(
-        "validation failed after transaction reached Torii"
-    ));
-}
-
-#[test]
-fn realistic_submit_already_known_filter_counts_queue_conflicts_as_accepts() {
-    assert!(realistic_submit_error_is_already_known_message(
-        "Unexpected transaction response: 409 Conflict already_enqueued"
-    ));
-    assert!(realistic_submit_error_is_already_known_message(
-        "transaction already present in the queue"
-    ));
-    assert!(realistic_submit_error_is_already_known_message(
-        "transaction already committed to the blockchain"
-    ));
-    assert!(!realistic_submit_error_is_already_known_message(
-        "transaction rejected: insufficient balance"
-    ));
-}
-
-#[test]
-fn realistic_submit_accept_quorum_requires_one_more_than_tolerated_faults() {
-    assert_eq!(realistic_submit_accept_quorum(4, 0), 1);
-    assert_eq!(realistic_submit_accept_quorum(4, 1), 2);
-    assert_eq!(realistic_submit_accept_quorum(4, 2), 3);
-    assert_eq!(realistic_submit_accept_quorum(1, 1), 1);
-}
-
-#[test]
-fn realistic_npos_fee_funding_instruction_chunks_target_fee_asset() {
-    let accounts = realistic_transfer_accounts(3, 7);
-    let chunks = realistic_npos_fee_funding_instruction_chunks(&accounts);
-    let fee_asset_definition_id = route_fee_asset_definition_id();
-
-    assert_eq!(chunks.len(), 1);
-    assert_eq!(chunks[0].len(), accounts.len());
-    for (instruction, account) in chunks[0].iter().zip(&accounts) {
-        let Some(iroha::data_model::isi::MintBox::Asset(mint)) = instruction
-            .as_any()
-            .downcast_ref::<iroha::data_model::isi::MintBox>(
-        ) else {
-            panic!("expected asset mint instruction");
-        };
-        assert_eq!(
-            mint.destination(),
-            &AssetId::new(fee_asset_definition_id.clone(), account.id.clone())
-        );
-        assert_eq!(
-            mint.object(),
-            &Quantity::from(ROUTE_VALIDATOR_FEE_SEED_AMOUNT)
-        );
-    }
-}
-
-#[test]
-fn realistic_ram_lfe_email_receipt_is_signed_for_generated_email_claim() {
-    let resolver = checked_localnet_smoke_keypair(
-        b"integration_tests::realistic-ram-lfe-email-receipt-test".to_vec(),
-        Algorithm::Ed25519,
-    );
-    let owner = (*ALICE_ID).clone();
-    let (policy, program_policy) = realistic_ram_lfe_email_policy_bundle(&owner, &resolver);
-    let context = realistic_ram_lfe_email_policy_context(policy.id.clone(), &program_policy)
-        .expect("policy context");
-    let account = realistic_ram_lfe_email_accounts(1, 9)
-        .pop()
-        .expect("account");
-
-    let receipt =
-        realistic_ram_lfe_email_receipt(&context, &resolver, &account.id, account.uaid, 7, 9);
-
-    receipt
-        .verify(resolver.public_key())
-        .expect("receipt signature should verify");
-    assert_eq!(receipt.payload.policy_id, policy.id);
-    assert_eq!(receipt.payload.account_id, account.id);
-    assert_eq!(receipt.payload.uaid, account.uaid);
-    assert_eq!(
-        receipt.payload.execution.associated_data_hash,
-        Hash::new(&context.program_id_bytes)
-    );
-}
-
-#[test]
-fn localnet_smoke_fixture_keypairs_use_checked_seed_derivation() {
-    let seed = b"integration_tests::sumeragi_localnet_smoke::checked-fixture".to_vec();
-    let key_pair = checked_localnet_smoke_keypair(seed.clone(), Algorithm::Ed25519);
-    let expected = KeyPair::try_from_seed(seed, Algorithm::Ed25519)
-        .expect("derive expected localnet smoke fixture key");
-
-    assert_eq!(key_pair.public_key(), expected.public_key());
-    assert!(
-        KeyPair::try_from_seed(vec![0; 32], Algorithm::Ed25519).is_err(),
-        "checked localnet smoke fixtures must reject invalid Ed25519 seed material"
-    );
-}
-
-#[test]
-fn realistic_ram_lfe_email_claim_counts_are_deterministic() {
-    let first = expected_realistic_ram_lfe_email_claim_counts(4, 25, 123);
-    let second = expected_realistic_ram_lfe_email_claim_counts(4, 25, 123);
-    assert_eq!(first, second);
-    assert_eq!(first.iter().sum::<usize>(), 25);
-    assert_ne!(
-        first,
-        expected_realistic_ram_lfe_email_claim_counts(4, 25, 124)
-    );
-}
-
-#[test]
-fn write_throughput_artifacts_writes_error_summary() {
-    let dir = tempdir().expect("tempdir");
-    let artifact_root = dir.path().join("artifacts");
-    let network_dir = dir.path().join("network");
-    let artifacts = ThroughputArtifacts {
-        error: Some("boom".to_string()),
-        samples: vec![ThroughputSample {
-            phase: Some("load".to_string()),
-            timestamp_ms: 7,
-            statuses: Vec::new(),
-            sumeragi: Vec::new(),
-        }],
-        ..ThroughputArtifacts::default()
-    };
-    let peer_logs = vec![PeerLogInfo {
-        index: 0,
-        mnemonic: "peer0".to_string(),
-        stdout_log: None,
-        stderr_log: None,
-    }];
-
-    let run_dir = write_throughput_artifacts(&artifact_root, &network_dir, &peer_logs, &artifacts)
-        .expect("write artifacts");
-    let summary_path = run_dir.join("summary.json");
-    let summary_json = fs::read_to_string(&summary_path).expect("read summary");
-    let Value::Object(map) =
-        norito::json::from_json::<Value>(&summary_json).expect("parse summary")
-    else {
-        panic!("expected summary object");
-    };
-    assert_eq!(map.get("error"), Some(&Value::String("boom".to_string())));
-    let samples_json =
-        fs::read_to_string(run_dir.join("status_samples.json")).expect("read samples");
-    let Value::Array(samples) =
-        norito::json::from_json::<Value>(&samples_json).expect("parse samples")
-    else {
-        panic!("expected samples array");
-    };
-    let Some(Value::Object(sample)) = samples.first() else {
-        panic!("expected first sample object");
-    };
-    assert_eq!(
-        sample.get("phase"),
-        Some(&Value::String("load".to_string()))
-    );
-}
-
-#[test]
-fn throughput_status_summary_uses_min_and_max_peer_values() {
-    let statuses = vec![
-        StatusSnapshot {
-            blocks: 10,
-            blocks_non_empty: 9,
-            queue_size: 4,
-            txs_approved: 90,
-            txs_rejected: 0,
-            view_changes: 0,
-        },
-        StatusSnapshot {
-            blocks: 12,
-            blocks_non_empty: 11,
-            queue_size: 7,
-            txs_approved: 100,
-            txs_rejected: 2,
-            view_changes: 0,
-        },
-    ];
-
-    let summary = ThroughputStatusSummary::from_statuses(&statuses);
-
-    assert_eq!(summary.min_blocks, 10);
-    assert_eq!(summary.max_blocks, 12);
-    assert_eq!(summary.min_blocks_non_empty, 9);
-    assert_eq!(summary.max_blocks_non_empty, 11);
-    assert_eq!(summary.min_txs_approved, 90);
-    assert_eq!(summary.max_txs_rejected, 2);
-    assert_eq!(summary.max_queue_size, 7);
-}
-
-#[test]
-fn throughput_status_summary_can_ignore_one_lagging_peer_for_progress() {
-    let statuses = vec![
-        StatusSnapshot {
-            blocks: 201,
-            blocks_non_empty: 201,
-            queue_size: 1_847,
-            txs_approved: 48_193,
-            ..StatusSnapshot::default()
-        },
-        StatusSnapshot {
-            blocks: 208,
-            blocks_non_empty: 208,
-            queue_size: 517,
-            txs_approved: 51_777,
-            ..StatusSnapshot::default()
-        },
-        StatusSnapshot {
-            blocks: 208,
-            blocks_non_empty: 208,
-            queue_size: 525,
-            txs_approved: 51_777,
-            txs_rejected: 1,
-            ..StatusSnapshot::default()
-        },
-    ];
-
-    let summary = ThroughputStatusSummary::from_statuses_tolerating_lagging(&statuses, 1);
-
-    assert_eq!(summary.min_blocks, 208);
-    assert_eq!(summary.min_blocks_non_empty, 208);
-    assert_eq!(summary.min_txs_approved, 51_777);
-    assert_eq!(summary.max_blocks_non_empty, 208);
-    assert_eq!(summary.max_txs_rejected, 1);
-    assert_eq!(summary.max_queue_size, 1_847);
-}
-
-#[test]
-fn throughput_status_summary_uses_strict_min_without_lag_tolerance() {
-    let statuses = vec![
-        StatusSnapshot {
-            blocks_non_empty: 7,
-            txs_approved: 70,
-            ..StatusSnapshot::default()
-        },
-        StatusSnapshot {
-            blocks_non_empty: 9,
-            txs_approved: 90,
-            ..StatusSnapshot::default()
-        },
-    ];
-
-    let summary = ThroughputStatusSummary::from_statuses_tolerating_lagging(&statuses, 0);
-
-    assert_eq!(summary.min_blocks_non_empty, 7);
-    assert_eq!(summary.min_txs_approved, 70);
-}
-
-#[test]
-fn height_quorum_with_bounded_lag_accepts_one_block_tail_lag() {
-    let statuses = [
-        iroha::client::Status {
-            blocks: 2,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks: 3,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks: 3,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks: 3,
-            ..Default::default()
-        },
-    ];
-
-    assert!(height_quorum_with_bounded_lag(&statuses, 3, 3));
-}
-
-#[test]
-fn height_quorum_with_bounded_lag_accepts_tolerated_tail_lag() {
-    let statuses = [
-        iroha::client::Status {
-            blocks: 1,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks: 3,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks: 4,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks: 4,
-            ..Default::default()
-        },
-    ];
-
-    assert!(height_quorum_with_bounded_lag(&statuses, 3, 3));
-}
-
-#[test]
-fn height_quorum_with_bounded_lag_rejects_missing_quorum_or_split_quorum() {
-    let missing_quorum = [
-        iroha::client::Status {
-            blocks: 2,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks: 2,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks: 3,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks: 3,
-            ..Default::default()
-        },
-    ];
-    assert!(!height_quorum_with_bounded_lag(&missing_quorum, 3, 3));
-
-    let split_quorum = [
-        iroha::client::Status {
-            blocks: 1,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks: 3,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks: 3,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks: 5,
-            ..Default::default()
-        },
-    ];
-    assert!(!height_quorum_with_bounded_lag(&split_quorum, 3, 3));
-    assert!(!height_quorum_with_bounded_lag(&[], 3, 3));
-}
-
-#[test]
-fn quorum_low_watermark_height_ignores_tolerated_tail_lag() {
-    let statuses = [
-        iroha::client::Status {
-            blocks: 1,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks: 2,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks: 2,
-            ..Default::default()
-        },
-        iroha::client::Status {
-            blocks: 2,
-            ..Default::default()
-        },
-    ];
-
-    assert_eq!(quorum_low_watermark_height(&statuses, 1), 2);
-    assert_eq!(quorum_low_watermark_height(&statuses, 0), 1);
-    assert_eq!(quorum_low_watermark_height(&[], 1), 0);
-}
-
-#[test]
-fn realistic_artifact_summary_counts_load_samples_and_keeps_zero_block_rates_finite() {
-    let load_end = ThroughputStatusSummary {
-        min_txs_approved: 10,
-        ..ThroughputStatusSummary::default()
-    };
-    let final_status = ThroughputStatusSummary {
-        min_txs_approved: 25,
-        ..ThroughputStatusSummary::default()
-    };
-    let samples = vec![
-        ThroughputSample {
-            phase: Some("load".to_string()),
-            timestamp_ms: 1,
-            statuses: Vec::new(),
-            sumeragi: Vec::new(),
-        },
-        ThroughputSample {
-            phase: Some("drain".to_string()),
-            timestamp_ms: 2,
-            statuses: Vec::new(),
-            sumeragi: Vec::new(),
-        },
-    ];
-
-    let summary = realistic_artifact_summary(
-        0,
-        10,
-        5,
-        30,
-        15,
-        Duration::from_secs(5),
-        Duration::from_secs(5),
-        Duration::from_secs(8),
-        load_end,
-        final_status,
-        0,
-        0,
-        &samples,
-    );
-
-    assert_eq!(summary.load_sample_count, 1);
-    assert_eq!(summary.drain_elapsed_ms, 3_000);
-    assert_eq!(summary.load_avg_secs_per_block, 0.0);
-    assert_eq!(summary.avg_secs_per_block, 0.0);
-    assert!(summary.final_committed_tps.is_finite());
-}
-
-#[test]
-fn realistic_target_blocks_cover_load_capacity() {
-    assert_eq!(realistic_target_blocks(0, 216_000, 512), 422);
-    assert_eq!(realistic_target_blocks(0, 36_000, 100), 360);
-    assert_eq!(realistic_target_blocks(600, 36_000, 100), 600);
-    assert_eq!(realistic_target_blocks(0, 36_001, 50), 721);
-    assert_eq!(realistic_target_blocks(600, 36_000, 0), 600);
-}
-
-#[test]
-fn realistic_target_blocks_handle_extreme_counters() {
-    assert_eq!(realistic_target_blocks(0, u64::MAX, 1), u64::MAX);
-    assert_eq!(realistic_target_blocks(0, u64::MAX, 2), 1u64 << 63);
-    assert_eq!(realistic_target_blocks(u64::MAX, 1, 1), u64::MAX);
-    assert_eq!(realistic_target_blocks(u64::MAX - 1, 1, 0), u64::MAX - 1);
-}
-
-#[test]
-fn realistic_target_blocks_zero_transactions_never_inflates_default() {
-    assert_eq!(realistic_target_blocks(0, 0, 100), 0);
-    assert_eq!(realistic_target_blocks(7, 0, 100), 7);
-    assert_eq!(realistic_target_blocks(7, 0, 0), 7);
-}
-
-#[test]
-fn realistic_target_blocks_rounds_up_partial_capacity() {
-    assert_eq!(realistic_target_blocks(0, 1, 100), 1);
-    assert_eq!(realistic_target_blocks(0, 100, 100), 1);
-    assert_eq!(realistic_target_blocks(0, 101, 100), 2);
-    assert_eq!(realistic_target_blocks(1, 101, 100), 2);
-}
-
-#[test]
-fn realistic_target_blocks_handles_near_max_capacity_without_overflow() {
-    assert_eq!(realistic_target_blocks(0, u64::MAX, u64::MAX), 1);
-    assert_eq!(realistic_target_blocks(0, u64::MAX - 1, u64::MAX), 1);
-    assert_eq!(
-        realistic_target_blocks(0, u64::MAX - 1, (u64::MAX / 2) + 1),
-        2
-    );
-}
-
-#[test]
-fn max_queue_size_for_phase_filters_samples() {
-    let samples = vec![
-        ThroughputSample {
-            phase: Some("load".to_string()),
-            timestamp_ms: 1,
-            statuses: vec![StatusSnapshot {
-                queue_size: 7,
-                ..StatusSnapshot::default()
-            }],
-            sumeragi: Vec::new(),
-        },
-        ThroughputSample {
-            phase: Some("drain".to_string()),
-            timestamp_ms: 2,
-            statuses: vec![StatusSnapshot {
-                queue_size: 99,
-                ..StatusSnapshot::default()
-            }],
-            sumeragi: Vec::new(),
-        },
-        ThroughputSample {
-            phase: Some("load".to_string()),
-            timestamp_ms: 3,
-            statuses: vec![StatusSnapshot {
-                queue_size: 11,
-                ..StatusSnapshot::default()
-            }],
-            sumeragi: Vec::new(),
-        },
-    ];
-
-    assert_eq!(max_queue_size_for_phase(&samples, "load"), 11);
-    assert_eq!(max_queue_size_for_phase(&samples, "drain"), 99);
-    assert_eq!(max_queue_size_for_phase(&samples, "missing"), 0);
-}
-
-#[test]
-fn max_queue_size_for_phase_ignores_adversarial_non_matching_samples() {
-    let samples = vec![
-        ThroughputSample {
-            phase: None,
-            timestamp_ms: 1,
-            statuses: vec![StatusSnapshot {
-                queue_size: u64::MAX,
-                ..StatusSnapshot::default()
-            }],
-            sumeragi: Vec::new(),
-        },
-        ThroughputSample {
-            phase: Some("Load".to_string()),
-            timestamp_ms: 2,
-            statuses: vec![StatusSnapshot {
-                queue_size: u64::MAX - 1,
-                ..StatusSnapshot::default()
-            }],
-            sumeragi: Vec::new(),
-        },
-        ThroughputSample {
-            phase: Some("load".to_string()),
-            timestamp_ms: 3,
-            statuses: Vec::new(),
-            sumeragi: Vec::new(),
-        },
-        ThroughputSample {
-            phase: Some("load".to_string()),
-            timestamp_ms: 4,
-            statuses: vec![
-                StatusSnapshot {
-                    queue_size: 13,
-                    ..StatusSnapshot::default()
-                },
-                StatusSnapshot {
-                    queue_size: 21,
-                    ..StatusSnapshot::default()
-                },
-            ],
-            sumeragi: Vec::new(),
-        },
-    ];
-
-    assert_eq!(max_queue_size_for_phase(&samples, "load"), 21);
-    assert_eq!(max_queue_size_for_phase(&samples, "Load"), u64::MAX - 1);
-    assert_eq!(max_queue_size_for_phase(&samples, ""), 0);
-}
-
-#[test]
-fn max_queue_size_for_phase_counts_all_matching_statuses_without_summing() {
-    let samples = vec![
-        ThroughputSample {
-            phase: Some("load".to_string()),
-            timestamp_ms: 1,
-            statuses: vec![
-                StatusSnapshot {
-                    queue_size: u64::MAX - 10,
-                    ..StatusSnapshot::default()
-                },
-                StatusSnapshot {
-                    queue_size: 9,
-                    ..StatusSnapshot::default()
-                },
-            ],
-            sumeragi: Vec::new(),
-        },
-        ThroughputSample {
-            phase: Some("drain".to_string()),
-            timestamp_ms: 2,
-            statuses: vec![StatusSnapshot {
-                queue_size: u64::MAX,
-                ..StatusSnapshot::default()
-            }],
-            sumeragi: Vec::new(),
-        },
-        ThroughputSample {
-            phase: Some("load".to_string()),
-            timestamp_ms: 3,
-            statuses: vec![StatusSnapshot {
-                queue_size: u64::MAX - 1,
-                ..StatusSnapshot::default()
-            }],
-            sumeragi: Vec::new(),
-        },
-    ];
-
-    assert_eq!(max_queue_size_for_phase(&samples, "load"), u64::MAX - 1);
-    assert_eq!(max_queue_size_for_phase(&samples, "drain"), u64::MAX);
-}
-
-#[test]
-fn max_queue_size_for_phase_requires_exact_phase_match() {
-    let samples = vec![
-        ThroughputSample {
-            phase: Some("load ".to_string()),
-            timestamp_ms: 1,
-            statuses: vec![StatusSnapshot {
-                queue_size: u64::MAX,
-                ..StatusSnapshot::default()
-            }],
-            sumeragi: Vec::new(),
-        },
-        ThroughputSample {
-            phase: Some("load\n".to_string()),
-            timestamp_ms: 2,
-            statuses: vec![StatusSnapshot {
-                queue_size: u64::MAX - 1,
-                ..StatusSnapshot::default()
-            }],
-            sumeragi: Vec::new(),
-        },
-        ThroughputSample {
-            phase: Some("load\0".to_string()),
-            timestamp_ms: 3,
-            statuses: vec![StatusSnapshot {
-                queue_size: u64::MAX - 2,
-                ..StatusSnapshot::default()
-            }],
-            sumeragi: Vec::new(),
-        },
-        ThroughputSample {
-            phase: Some("load".to_string()),
-            timestamp_ms: 4,
-            statuses: vec![StatusSnapshot {
-                queue_size: 5,
-                ..StatusSnapshot::default()
-            }],
-            sumeragi: Vec::new(),
-        },
-    ];
-
-    assert_eq!(max_queue_size_for_phase(&samples, "load"), 5);
-    assert_eq!(max_queue_size_for_phase(&samples, "load "), u64::MAX);
-}
-
-#[test]
-fn write_throughput_artifacts_writes_realistic_summary_and_sample_phases() {
-    let dir = tempdir().expect("tempdir");
-    let artifact_root = dir.path().join("artifacts");
-    let network_dir = dir.path().join("network");
-    let status = StatusSnapshot {
-        blocks: 5,
-        blocks_non_empty: 4,
-        queue_size: 3,
-        txs_approved: 120,
-        txs_rejected: 0,
-        view_changes: 1,
-    };
-    let summary = ThroughputStatusSummary::from_statuses(std::slice::from_ref(&status));
-    let recovering_status = StatusSnapshot {
-        blocks: 4,
-        blocks_non_empty: 3,
-        queue_size: 0,
-        txs_approved: 80,
-        txs_rejected: 0,
-        view_changes: 2,
-    };
-    let healthy_status = StatusSnapshot {
-        blocks: 6,
-        blocks_non_empty: 5,
-        queue_size: 0,
-        txs_approved: 150,
-        txs_rejected: 0,
-        view_changes: 1,
-    };
-    let artifacts = ThroughputArtifacts {
-        realistic: Some(ThroughputArtifactRealistic {
-            baseline_non_empty: 1,
-            baseline_approved: 8,
-            target_non_empty: 4,
-            target_approved: 98,
-            submitted: 90,
-            load_sample_count: 1,
-            load_elapsed_ms: 3_000,
-            submit_elapsed_ms: 3_000,
-            drain_elapsed_ms: 1_000,
-            total_elapsed_ms: 4_000,
-            load_end: summary.clone(),
-            final_status: summary,
-            load_end_produced_blocks: 3,
-            produced_blocks: 3,
-            load_submitted_tps: 30.0,
-            load_committed_tps: 28.0,
-            final_committed_tps: 22.5,
-            load_avg_secs_per_block: 1.0,
-            avg_secs_per_block: 1.333,
-        }),
-        samples: vec![ThroughputSample {
-            phase: Some("load".to_string()),
-            timestamp_ms: 42,
-            statuses: vec![status.clone()],
-            sumeragi: Vec::new(),
-        }],
-        fault_windows: vec![Realistic30TpsFaultWindow {
-            peer_index: 2,
-            mnemonic: "peer2".to_string(),
-            fault: "conflicting-ready",
-            started_ms: 100,
-            ended_ms: Some(160),
-        }],
-        status_recovery_samples: vec![Realistic30TpsStatusRecoverySample {
-            peer_index: 2,
-            mnemonic: "peer2".to_string(),
-            context: "heal rotating Byzantine peer".to_string(),
-            restart_started_ms: 170,
-            status_wait_started_ms: 172,
-            ended_ms: 210,
-            bound_ms: 120_000,
-            recovered: true,
-            poll_attempts: 4,
-            last_error: Some("connection refused".to_string()),
-            snapshot_before_shutdown: Realistic30TpsSnapshotObservation::default(),
-            snapshot_after_shutdown: Realistic30TpsSnapshotObservation {
-                store_dir: "peer2/storage/snapshot".to_string(),
-                data_bytes: Some(4096),
-                digest_bytes: Some(64),
-                signature_bytes: Some(128),
-                merkle_bytes: Some(256),
-                data_modified_ms: Some(180),
-                errors: Vec::new(),
-            },
-            snapshot_after_status: Realistic30TpsSnapshotObservation {
-                store_dir: "peer2/storage/snapshot".to_string(),
-                data_bytes: Some(4096),
-                digest_bytes: Some(64),
-                signature_bytes: Some(128),
-                merkle_bytes: Some(256),
-                data_modified_ms: Some(180),
-                errors: Vec::new(),
-            },
-        }],
-        catch_up_samples: vec![Realistic30TpsCatchUpSample {
-            timestamp_ms: 200,
-            recovering_peer_index: 2,
-            target: Realistic30TpsCatchUpTarget {
-                blocks_non_empty: 4,
-                txs_approved: 98,
-            },
-            recovering_status: Some(recovering_status),
-            healthy_statuses: vec![status, healthy_status],
-            healthy_status_error: None,
-            recovering_no_progress_ms: 12_000,
-        }],
-        convergence_windows: vec![Realistic30TpsConvergenceWindow {
-            healed_peer_index: 2,
-            healed_fault: "conflicting-ready",
-            started_ms: 170,
-            ended_ms: 230,
-            start_span: Some(Realistic30TpsConvergenceSpan {
-                min_blocks_non_empty: 4,
-                max_blocks_non_empty: 7,
-                min_txs_approved: 98,
-                max_txs_approved: 150,
-            }),
-            end_span: Realistic30TpsConvergenceSpan {
-                min_blocks_non_empty: 8,
-                max_blocks_non_empty: 9,
-                min_txs_approved: 180,
-                max_txs_approved: 200,
-            },
-        }],
-        ..ThroughputArtifacts::default()
-    };
-    let peer_logs = vec![PeerLogInfo {
-        index: 0,
-        mnemonic: "peer0".to_string(),
-        stdout_log: None,
-        stderr_log: None,
-    }];
-
-    let run_dir = write_throughput_artifacts(&artifact_root, &network_dir, &peer_logs, &artifacts)
-        .expect("write artifacts");
-    let summary_json = fs::read_to_string(run_dir.join("summary.json")).expect("read summary");
-    let Value::Object(summary_map) =
-        norito::json::from_json::<Value>(&summary_json).expect("parse summary")
-    else {
-        panic!("expected summary object");
-    };
-    let Some(Value::Object(realistic)) = summary_map.get("realistic") else {
-        panic!("expected realistic summary");
-    };
-    assert_eq!(realistic.get("submitted"), Some(&Value::from(90_u64)));
-    assert_eq!(
-        realistic.get("load_end_produced_blocks"),
-        Some(&Value::from(3_u64))
-    );
-    let Some(Value::Array(fault_windows)) = summary_map.get("fault_windows") else {
-        panic!("expected fault windows");
-    };
-    let Some(Value::Object(first_fault)) = fault_windows.first() else {
-        panic!("expected first fault window");
-    };
-    assert_eq!(first_fault.get("peer_index"), Some(&Value::from(2_u64)));
-    assert_eq!(first_fault.get("duration_ms"), Some(&Value::from(60_u64)));
-    let Some(Value::Array(status_recoveries)) = summary_map.get("status_recovery_samples") else {
-        panic!("expected status recovery samples");
-    };
-    let Some(Value::Object(first_status_recovery)) = status_recoveries.first() else {
-        panic!("expected first status recovery sample");
-    };
-    assert_eq!(
-        first_status_recovery.get("status_wait_ms"),
-        Some(&Value::from(38_u64))
-    );
-    assert_eq!(
-        first_status_recovery.get("recovered_within_bound"),
-        Some(&Value::from(true))
-    );
-    let Some(Value::Object(snapshot_after_shutdown)) =
-        first_status_recovery.get("snapshot_after_shutdown")
-    else {
-        panic!("expected snapshot observation");
-    };
-    assert_eq!(
-        snapshot_after_shutdown.get("bundle_complete"),
-        Some(&Value::from(true))
-    );
-    let Some(Value::Object(status_recovery_summary)) = summary_map.get("status_recovery_summary")
-    else {
-        panic!("expected status recovery summary");
-    };
-    assert_eq!(
-        status_recovery_summary.get("max_status_wait_ms"),
-        Some(&Value::from(38_u64))
-    );
-    assert_eq!(
-        status_recovery_summary.get("outside_bound"),
-        Some(&Value::from(0_u64))
-    );
-    assert_eq!(
-        status_recovery_summary.get("complete_bundle_after_shutdown"),
-        Some(&Value::from(1_u64))
-    );
-    assert_eq!(
-        status_recovery_summary.get("all_complete_bundle_after_shutdown"),
-        Some(&Value::from(true))
-    );
-    let Some(Value::Array(catch_up_samples)) = summary_map.get("catch_up_samples") else {
-        panic!("expected catch-up samples");
-    };
-    let Some(Value::Object(first_catch_up)) = catch_up_samples.first() else {
-        panic!("expected first catch-up sample");
-    };
-    assert_eq!(
-        first_catch_up.get("recovering_peer_index"),
-        Some(&Value::from(2_u64))
-    );
-    assert_eq!(
-        first_catch_up.get("recovering_no_progress_ms"),
-        Some(&Value::from(12_000_u64))
-    );
-    let Some(Value::Object(target)) = first_catch_up.get("target") else {
-        panic!("expected catch-up target");
-    };
-    assert_eq!(target.get("blocks_non_empty"), Some(&Value::from(4_u64)));
-    assert_eq!(target.get("txs_approved"), Some(&Value::from(98_u64)));
-    let Some(Value::Object(recovering_status)) = first_catch_up.get("recovering_status") else {
-        panic!("expected recovering status");
-    };
-    assert_eq!(
-        recovering_status.get("blocks_non_empty"),
-        Some(&Value::from(3_u64))
-    );
-    let Some(Value::Array(healthy_statuses)) = first_catch_up.get("healthy_statuses") else {
-        panic!("expected healthy statuses");
-    };
-    assert_eq!(healthy_statuses.len(), 2);
-    let Some(Value::Object(healthy_summary)) = first_catch_up.get("healthy_summary") else {
-        panic!("expected healthy summary");
-    };
-    assert_eq!(
-        healthy_summary.get("min_txs_approved"),
-        Some(&Value::from(120_u64))
-    );
-    assert_eq!(
-        healthy_summary.get("max_txs_approved"),
-        Some(&Value::from(150_u64))
-    );
-    let Some(Value::Array(convergence_windows)) = summary_map.get("strict_convergence_windows")
-    else {
-        panic!("expected strict convergence windows");
-    };
-    let Some(Value::Object(first_convergence)) = convergence_windows.first() else {
-        panic!("expected first convergence window");
-    };
-    assert_eq!(
-        first_convergence.get("healed_peer_index"),
-        Some(&Value::from(2_u64))
-    );
-    assert_eq!(
-        first_convergence.get("duration_ms"),
-        Some(&Value::from(60_u64))
-    );
-    let Some(Value::Object(strict_summary)) = summary_map.get("strict_convergence_summary") else {
-        panic!("expected strict convergence summary");
-    };
-    assert_eq!(
-        strict_summary.get("post_heal_lag_windows"),
-        Some(&Value::from(1_u64))
-    );
-    assert_eq!(
-        strict_summary.get("max_start_block_gap"),
-        Some(&Value::from(3_u64))
-    );
-
-    let samples_json =
-        fs::read_to_string(run_dir.join("status_samples.json")).expect("read samples");
-    let Value::Array(samples) =
-        norito::json::from_json::<Value>(&samples_json).expect("parse samples")
-    else {
-        panic!("expected samples array");
-    };
-    let Some(Value::Object(sample)) = samples.first() else {
-        panic!("expected first sample object");
-    };
-    assert_eq!(
-        sample.get("phase"),
-        Some(&Value::String("load".to_string()))
-    );
-    let Some(Value::Array(statuses)) = sample.get("status") else {
-        panic!("expected status array");
-    };
-    let Some(Value::Object(status)) = statuses.first() else {
-        panic!("expected status object");
-    };
-    assert_eq!(status.get("blocks_non_empty"), Some(&Value::from(4_u64)));
-}
-
-#[test]
-fn throughput_payload_is_deterministic() {
-    let payload = throughput_payload(7, 64, 123);
-    let payload_repeat = throughput_payload(7, 64, 123);
-    assert_eq!(payload, payload_repeat);
-    assert_eq!(payload.len(), 64);
-    assert!(payload.contains("localnet throughput 7"));
-    let different = throughput_payload(8, 64, 123);
-    assert_ne!(payload, different);
-}
-
-#[test]
-fn metrics_url_handles_variants() {
-    assert_eq!(
-        metrics_url("http://127.0.0.1:8080"),
-        "http://127.0.0.1:8080/metrics"
-    );
-    assert_eq!(
-        metrics_url("http://127.0.0.1:8080/"),
-        "http://127.0.0.1:8080/metrics"
-    );
-    assert_eq!(
-        metrics_url("http://127.0.0.1:8080/metrics"),
-        "http://127.0.0.1:8080/metrics"
-    );
-}
-
-#[test]
-fn parse_prom_histogram_extracts_quantiles() {
-    let payload = r#"
-# HELP commit_time_ms Average block commit time on this peer
-# TYPE commit_time_ms histogram
-commit_time_ms_bucket{le="5"} 1
-commit_time_ms_bucket{le="10"} 3
-commit_time_ms_bucket{le="+Inf"} 4
-commit_time_ms_sum 27
-commit_time_ms_count 4
-"#;
-    let hist = parse_prom_histogram(payload, "commit_time_ms");
-    assert_eq!(hist.count, 4);
-    assert_eq!(hist.buckets.len(), 3);
-    let p50 = hist.quantile(0.5).expect("p50");
-    assert!((p50 - 7.5).abs() < 0.25);
-}
-
-#[test]
-fn aggregate_histograms_sums_counts() {
-    let h1 = HistogramSnapshot {
-        buckets: vec![(1.0, 2), (2.0, 3)],
-        sum: 5.0,
-        count: 3,
-    };
-    let h2 = HistogramSnapshot {
-        buckets: vec![(1.0, 1), (2.0, 2)],
-        sum: 4.0,
-        count: 2,
-    };
-    let merged = aggregate_histograms([&h1, &h2]);
-    assert_eq!(merged.count, 5);
-    assert!((merged.sum - 9.0).abs() < f64::EPSILON);
-    assert_eq!(merged.buckets.len(), 2);
-}
-
-#[test]
-fn commit_time_quantiles_use_delta_histogram() {
-    let warmup = PeerMetricsSnapshot {
-        peer: "peer0".to_string(),
-        payload: String::new(),
-        commit_time_hist: HistogramSnapshot {
-            buckets: vec![(5.0, 1), (10.0, 2), (f64::INFINITY, 2)],
-            sum: 15.0,
-            count: 2,
-        },
-    };
-    let steady = PeerMetricsSnapshot {
-        peer: "peer0".to_string(),
-        payload: String::new(),
-        commit_time_hist: HistogramSnapshot {
-            buckets: vec![(5.0, 1), (10.0, 4), (f64::INFINITY, 4)],
-            sum: 35.0,
-            count: 4,
-        },
-    };
-    let (p95, p99, count) = commit_time_quantiles(&[warmup], &[steady]);
-    assert_eq!(count, 2);
-    assert_eq!(p95, Some(10));
-    assert_eq!(p99, Some(10));
-}
-
-#[test]
-fn rate_summary_reports_avg_and_max() {
-    let (avg, max) = rate_summary(&[0, 10], &[10, 40], Duration::from_secs(10));
-    assert!((avg - 2.0).abs() < f64::EPSILON);
-    assert!((max - 3.0).abs() < f64::EPSILON);
-}
-
-#[test]
-fn config_fingerprint_changes_on_update() {
-    let dir = tempdir().expect("tempdir");
-    let config_path = dir.path().join("config.base.toml");
-    fs::write(&config_path, "a = 1").expect("write config");
-    let first = config_fingerprint(dir.path())
-        .expect("fingerprint")
-        .expect("fingerprint value");
-    fs::write(&config_path, "a = 2").expect("write config");
-    let second = config_fingerprint(dir.path())
-        .expect("fingerprint")
-        .expect("fingerprint value");
-    assert_ne!(first, second);
-}
-
-#[test]
-fn status_snapshot_value_contains_only_general_telemetry() {
-    let snapshot = StatusSnapshot {
-        blocks: 1,
-        blocks_non_empty: 1,
-        queue_size: 2,
-        txs_approved: 3,
-        txs_rejected: 4,
-        view_changes: 5,
-    };
-    let value = status_snapshot_value(&snapshot);
-    let Value::Object(map) = value else {
-        panic!("expected object");
-    };
-    assert_eq!(map.get("blocks"), Some(&Value::from(1)));
-    assert!(!map.contains_key("leader_index"));
-    assert!(!map.contains_key("highest_qc_height"));
-    assert!(!map.contains_key("tx_queue_saturated"));
-}
-
-#[test]
-fn sumeragi_snapshot_value_maps_fields() {
-    let snapshot = SumeragiStatusSnapshot {
-        tx_queue_depth: 3,
-        tx_queue_capacity: 4,
-        tx_queue_retained_bytes: 5,
-        tx_queue_max_retained_bytes: 6,
-        tx_queue_saturated: true,
-        tx_queue_saturated_by_count: false,
-        tx_queue_saturated_by_bytes: true,
-        tx_queue_saturated_by_age: true,
-        tx_queue_oldest_queued_age_ms: 7,
-    };
-    let value = sumeragi_snapshot_value(&snapshot);
-    let Value::Object(map) = value else {
-        panic!("expected object");
-    };
-    assert!(map.get("commit_qc_height").is_none());
-    assert_eq!(map.get("tx_queue_retained_bytes"), Some(&Value::from(5)));
-    assert_eq!(
-        map.get("tx_queue_saturated_by_bytes"),
-        Some(&Value::from(true))
-    );
-    assert_eq!(
-        map.get("tx_queue_oldest_queued_age_ms"),
-        Some(&Value::from(7))
-    );
-    assert_eq!(map.get("tx_queue_saturated"), Some(&Value::from(true)));
-}
+#[cfg(test)]
+#[path = "sumeragi_localnet_smoke/tests.rs"]
+mod tests;
 
 async fn wait_for_converged_height(
     network: &Network,
@@ -8470,8 +5571,7 @@ async fn wait_for_converged_height(
     loop {
         match collect_statuses(network, STATUS_POLL_TIMEOUT).await {
             Ok(statuses) => {
-                let snapshot: Vec<StatusSnapshot> =
-                    statuses.iter().map(StatusSnapshot::from_status).collect();
+                let snapshot: Vec<StatusSnapshot> = status_snapshots(&statuses);
                 if snapshot != last_snapshot || last_log.elapsed() >= STATUS_LOG_INTERVAL {
                     eprintln!(
                         "localnet status snapshot (target_height={target_height}): {snapshot:?}"
@@ -8512,7 +5612,7 @@ async fn wait_for_height_quorum_with_bounded_lag(
     network: &Network,
     target_height: u64,
     timeout: Duration,
-) -> Result<Vec<iroha::client::Status>> {
+) -> Result<Vec<Status>> {
     let deadline = Instant::now() + timeout;
     let peer_count = network.peers().len();
     let quorum = commit_quorum_from_len(peer_count).max(1);
@@ -8524,8 +5624,7 @@ async fn wait_for_height_quorum_with_bounded_lag(
     loop {
         match collect_statuses(network, STATUS_POLL_TIMEOUT).await {
             Ok(statuses) => {
-                let snapshot: Vec<StatusSnapshot> =
-                    statuses.iter().map(StatusSnapshot::from_status).collect();
+                let snapshot: Vec<StatusSnapshot> = status_snapshots(&statuses);
                 if snapshot != last_snapshot || last_log.elapsed() >= STATUS_LOG_INTERVAL {
                     eprintln!(
                         "localnet status quorum snapshot (target_height={target_height}, quorum={quorum}, tolerated_lagging={tolerated_lagging}): {snapshot:?}"
@@ -8556,11 +5655,7 @@ async fn wait_for_height_quorum_with_bounded_lag(
     }
 }
 
-fn height_quorum_with_bounded_lag(
-    statuses: &[iroha::client::Status],
-    target_height: u64,
-    quorum: usize,
-) -> bool {
+fn height_quorum_with_bounded_lag(statuses: &[Status], target_height: u64, quorum: usize) -> bool {
     if statuses.is_empty() {
         return false;
     }
@@ -8583,7 +5678,7 @@ fn height_quorum_with_bounded_lag(
     max_height.saturating_sub(low_watermark) <= 1
 }
 
-fn status_height_span(statuses: &[iroha::client::Status]) -> Option<(u64, u64)> {
+fn status_height_span(statuses: &[Status]) -> Option<(u64, u64)> {
     let min_height = statuses.iter().map(|status| status.blocks).min()?;
     let max_height = statuses.iter().map(|status| status.blocks).max()?;
     Some((min_height, max_height))
@@ -8593,10 +5688,7 @@ fn tolerated_lagging_peers(peer_count: usize) -> usize {
     peer_count.saturating_sub(commit_quorum_from_len(peer_count).max(1))
 }
 
-fn quorum_low_watermark_height(
-    statuses: &[iroha::client::Status],
-    tolerated_lagging: usize,
-) -> u64 {
+fn quorum_low_watermark_height(statuses: &[Status], tolerated_lagging: usize) -> u64 {
     let mut heights: Vec<_> = statuses.iter().map(|status| status.blocks).collect();
     if heights.is_empty() {
         return 0;
@@ -8622,7 +5714,7 @@ struct StatusSnapshot {
 }
 
 impl StatusSnapshot {
-    fn from_status(status: &iroha::client::Status) -> Self {
+    fn from_status(status: &Status) -> Self {
         Self {
             blocks: status.blocks,
             blocks_non_empty: status.blocks_non_empty,
@@ -8655,52 +5747,51 @@ struct ThroughputStatusSummary {
 }
 
 impl ThroughputStatusSummary {
-    fn from_statuses(statuses: &[StatusSnapshot]) -> Self {
-        if statuses.is_empty() {
+    fn from_live_statuses(statuses: &[Status]) -> Self {
+        let mut statuses = statuses.iter().map(StatusSnapshot::from_status);
+        let Some(first) = statuses.next() else {
             return Self::default();
+        };
+        let mut summary = Self::from_status(&first);
+        for status in statuses {
+            summary.include_status(&status);
         }
+        summary
+    }
+
+    fn from_statuses(statuses: &[StatusSnapshot]) -> Self {
+        let Some(first) = statuses.first() else {
+            return Self::default();
+        };
+        let mut summary = Self::from_status(first);
+        for status in &statuses[1..] {
+            summary.include_status(status);
+        }
+        summary
+    }
+
+    fn from_status(status: &StatusSnapshot) -> Self {
         Self {
-            min_blocks: statuses
-                .iter()
-                .map(|status| status.blocks)
-                .min()
-                .unwrap_or_default(),
-            max_blocks: statuses
-                .iter()
-                .map(|status| status.blocks)
-                .max()
-                .unwrap_or_default(),
-            min_blocks_non_empty: statuses
-                .iter()
-                .map(|status| status.blocks_non_empty)
-                .min()
-                .unwrap_or_default(),
-            max_blocks_non_empty: statuses
-                .iter()
-                .map(|status| status.blocks_non_empty)
-                .max()
-                .unwrap_or_default(),
-            min_txs_approved: statuses
-                .iter()
-                .map(|status| status.txs_approved)
-                .min()
-                .unwrap_or_default(),
-            max_txs_approved: statuses
-                .iter()
-                .map(|status| status.txs_approved)
-                .max()
-                .unwrap_or_default(),
-            max_txs_rejected: statuses
-                .iter()
-                .map(|status| status.txs_rejected)
-                .max()
-                .unwrap_or_default(),
-            max_queue_size: statuses
-                .iter()
-                .map(|status| status.queue_size)
-                .max()
-                .unwrap_or_default(),
+            min_blocks: status.blocks,
+            max_blocks: status.blocks,
+            min_blocks_non_empty: status.blocks_non_empty,
+            max_blocks_non_empty: status.blocks_non_empty,
+            min_txs_approved: status.txs_approved,
+            max_txs_approved: status.txs_approved,
+            max_txs_rejected: status.txs_rejected,
+            max_queue_size: status.queue_size,
         }
+    }
+
+    fn include_status(&mut self, status: &StatusSnapshot) {
+        self.min_blocks = self.min_blocks.min(status.blocks);
+        self.max_blocks = self.max_blocks.max(status.blocks);
+        self.min_blocks_non_empty = self.min_blocks_non_empty.min(status.blocks_non_empty);
+        self.max_blocks_non_empty = self.max_blocks_non_empty.max(status.blocks_non_empty);
+        self.min_txs_approved = self.min_txs_approved.min(status.txs_approved);
+        self.max_txs_approved = self.max_txs_approved.max(status.txs_approved);
+        self.max_txs_rejected = self.max_txs_rejected.max(status.txs_rejected);
+        self.max_queue_size = self.max_queue_size.max(status.queue_size);
     }
 
     fn from_statuses_tolerating_lagging(
@@ -8769,299 +5860,223 @@ impl SumeragiStatusSnapshot {
     }
 }
 
-fn status_snapshot_value(snapshot: &StatusSnapshot) -> Value {
-    let mut map = Map::new();
+struct JsonObject(Map);
 
-    map.insert("blocks".to_string(), Value::from(snapshot.blocks));
-    map.insert(
-        "blocks_non_empty".to_string(),
-        Value::from(snapshot.blocks_non_empty),
-    );
-    map.insert("queue_size".to_string(), Value::from(snapshot.queue_size));
-    map.insert(
-        "txs_approved".to_string(),
-        Value::from(snapshot.txs_approved),
-    );
-    map.insert(
-        "txs_rejected".to_string(),
-        Value::from(snapshot.txs_rejected),
-    );
-    map.insert(
-        "view_changes".to_string(),
-        Value::from(u64::from(snapshot.view_changes)),
-    );
-    Value::Object(map)
+impl JsonObject {
+    fn new() -> Self {
+        Self(Map::new())
+    }
+
+    fn put(&mut self, key: &'static str, value: Value) {
+        self.0.insert(key.to_string(), value);
+    }
+
+    fn put_u64(&mut self, key: &'static str, value: u64) {
+        self.put(key, value.into());
+    }
+
+    fn put_f64(&mut self, key: &'static str, value: f64) {
+        self.put(key, value.into());
+    }
+
+    fn put_bool(&mut self, key: &'static str, value: bool) {
+        self.put(key, value.into());
+    }
+
+    fn put_text(&mut self, key: &'static str, value: String) {
+        self.put(key, Value::String(value));
+    }
+
+    fn put_optional_text(&mut self, key: &'static str, value: Option<String>) {
+        self.put(key, value.map_or(Value::Null, Value::String));
+    }
+
+    fn put_optional_u64(&mut self, key: &'static str, value: Option<u64>) {
+        self.put(key, value.map_or(Value::Null, Value::from));
+    }
+
+    fn put_optional(&mut self, key: &'static str, value: Option<Value>) {
+        self.put(key, value.unwrap_or(Value::Null));
+    }
+
+    fn put_array(&mut self, key: &'static str, values: Vec<Value>) {
+        self.put(key, Value::Array(values));
+    }
+
+    fn finish(self) -> Value {
+        Value::Object(self.0)
+    }
+}
+
+fn status_snapshot_value(snapshot: &StatusSnapshot) -> Value {
+    let mut map = JsonObject::new();
+
+    map.put("blocks", snapshot.blocks.into());
+    map.put("blocks_non_empty", snapshot.blocks_non_empty.into());
+    map.put("queue_size", snapshot.queue_size.into());
+    map.put("txs_approved", snapshot.txs_approved.into());
+    map.put("txs_rejected", snapshot.txs_rejected.into());
+    map.put("view_changes", (u64::from(snapshot.view_changes)).into());
+    map.finish()
 }
 
 fn throughput_status_summary_value(summary: &ThroughputStatusSummary) -> Value {
-    let mut map = Map::new();
-    map.insert("min_blocks".to_string(), Value::from(summary.min_blocks));
-    map.insert("max_blocks".to_string(), Value::from(summary.max_blocks));
-    map.insert(
-        "min_blocks_non_empty".to_string(),
-        Value::from(summary.min_blocks_non_empty),
-    );
-    map.insert(
-        "max_blocks_non_empty".to_string(),
-        Value::from(summary.max_blocks_non_empty),
-    );
-    map.insert(
-        "min_txs_approved".to_string(),
-        Value::from(summary.min_txs_approved),
-    );
-    map.insert(
-        "max_txs_approved".to_string(),
-        Value::from(summary.max_txs_approved),
-    );
-    map.insert(
-        "max_txs_rejected".to_string(),
-        Value::from(summary.max_txs_rejected),
-    );
-    map.insert(
-        "max_queue_size".to_string(),
-        Value::from(summary.max_queue_size),
-    );
-    Value::Object(map)
+    let mut map = JsonObject::new();
+    map.put("min_blocks", summary.min_blocks.into());
+    map.put("max_blocks", summary.max_blocks.into());
+    map.put("min_blocks_non_empty", summary.min_blocks_non_empty.into());
+    map.put("max_blocks_non_empty", summary.max_blocks_non_empty.into());
+    map.put("min_txs_approved", summary.min_txs_approved.into());
+    map.put("max_txs_approved", summary.max_txs_approved.into());
+    map.put("max_txs_rejected", summary.max_txs_rejected.into());
+    map.put("max_queue_size", summary.max_queue_size.into());
+    map.finish()
 }
 
 fn catch_up_target_value(target: Realistic30TpsCatchUpTarget) -> Value {
-    let mut map = Map::new();
-    map.insert(
-        "blocks_non_empty".to_string(),
-        Value::from(target.blocks_non_empty),
-    );
-    map.insert("txs_approved".to_string(), Value::from(target.txs_approved));
-    Value::Object(map)
+    let mut map = JsonObject::new();
+    map.put("blocks_non_empty", target.blocks_non_empty.into());
+    map.put("txs_approved", target.txs_approved.into());
+    map.finish()
 }
 
 fn convergence_span_value(span: Realistic30TpsConvergenceSpan) -> Value {
-    let mut map = Map::new();
-    map.insert(
-        "min_blocks_non_empty".to_string(),
-        Value::from(span.min_blocks_non_empty),
-    );
-    map.insert(
-        "max_blocks_non_empty".to_string(),
-        Value::from(span.max_blocks_non_empty),
-    );
-    map.insert(
-        "min_txs_approved".to_string(),
-        Value::from(span.min_txs_approved),
-    );
-    map.insert(
-        "max_txs_approved".to_string(),
-        Value::from(span.max_txs_approved),
-    );
-    map.insert("block_gap".to_string(), Value::from(span.block_gap()));
-    map.insert("approved_gap".to_string(), Value::from(span.approved_gap()));
-    Value::Object(map)
+    let mut map = JsonObject::new();
+    map.put("min_blocks_non_empty", span.min_blocks_non_empty.into());
+    map.put("max_blocks_non_empty", span.max_blocks_non_empty.into());
+    map.put("min_txs_approved", span.min_txs_approved.into());
+    map.put("max_txs_approved", span.max_txs_approved.into());
+    map.put("block_gap", (span.block_gap()).into());
+    map.put("approved_gap", (span.approved_gap()).into());
+    map.finish()
 }
 
 fn convergence_window_value(window: &Realistic30TpsConvergenceWindow) -> Value {
-    let mut map = Map::new();
-    map.insert(
-        "healed_peer_index".to_string(),
-        Value::from(u64::try_from(window.healed_peer_index).unwrap_or(u64::MAX)),
+    let mut map = JsonObject::new();
+    map.put_u64(
+        "healed_peer_index",
+        u64::try_from(window.healed_peer_index).unwrap_or(u64::MAX),
     );
-    map.insert(
-        "healed_fault".to_string(),
-        Value::String(window.healed_fault.to_owned()),
+    map.put_text("healed_fault", window.healed_fault.to_owned());
+    map.put("started_ms", window.started_ms.into());
+    map.put("ended_ms", window.ended_ms.into());
+    map.put_u64(
+        "duration_ms",
+        window.ended_ms.saturating_sub(window.started_ms),
     );
-    map.insert("started_ms".to_string(), Value::from(window.started_ms));
-    map.insert("ended_ms".to_string(), Value::from(window.ended_ms));
-    map.insert(
-        "duration_ms".to_string(),
-        Value::from(window.ended_ms.saturating_sub(window.started_ms)),
-    );
-    map.insert(
-        "start_span".to_string(),
-        window
-            .start_span
-            .map_or(Value::Null, convergence_span_value),
-    );
-    map.insert(
-        "end_span".to_string(),
-        convergence_span_value(window.end_span),
-    );
-    Value::Object(map)
+    map.put_optional("start_span", window.start_span.map(convergence_span_value));
+    map.put("end_span", convergence_span_value(window.end_span));
+    map.finish()
 }
 
 fn catch_up_sample_value(sample: &Realistic30TpsCatchUpSample) -> Value {
-    let mut map = Map::new();
-    map.insert("timestamp_ms".to_string(), Value::from(sample.timestamp_ms));
-    map.insert(
-        "recovering_peer_index".to_string(),
-        Value::from(u64::try_from(sample.recovering_peer_index).unwrap_or(u64::MAX)),
+    let mut map = JsonObject::new();
+    map.put("timestamp_ms", sample.timestamp_ms.into());
+    map.put_u64(
+        "recovering_peer_index",
+        u64::try_from(sample.recovering_peer_index).unwrap_or(u64::MAX),
     );
-    map.insert("target".to_string(), catch_up_target_value(sample.target));
-    map.insert(
-        "recovering_status".to_string(),
+    map.put("target", catch_up_target_value(sample.target));
+    map.put_optional(
+        "recovering_status",
+        sample.recovering_status.as_ref().map(status_snapshot_value),
+    );
+    map.put_array(
+        "healthy_statuses",
         sample
-            .recovering_status
-            .as_ref()
-            .map_or(Value::Null, status_snapshot_value),
+            .healthy_statuses
+            .iter()
+            .map(status_snapshot_value)
+            .collect(),
     );
-    map.insert(
-        "healthy_statuses".to_string(),
-        Value::Array(
-            sample
-                .healthy_statuses
-                .iter()
-                .map(status_snapshot_value)
-                .collect(),
-        ),
-    );
-    map.insert(
-        "healthy_summary".to_string(),
+    map.put(
+        "healthy_summary",
         throughput_status_summary_value(&ThroughputStatusSummary::from_statuses(
             &sample.healthy_statuses,
         )),
     );
-    map.insert(
-        "healthy_status_error".to_string(),
-        sample
-            .healthy_status_error
-            .as_ref()
-            .map_or(Value::Null, |error| Value::String(error.clone())),
+    map.put_optional_text("healthy_status_error", sample.healthy_status_error.clone());
+    map.put_u64(
+        "recovering_no_progress_ms",
+        sample.recovering_no_progress_ms,
     );
-    map.insert(
-        "recovering_no_progress_ms".to_string(),
-        Value::from(sample.recovering_no_progress_ms),
-    );
-    Value::Object(map)
+    map.finish()
 }
 
 fn snapshot_observation_value(snapshot: &Realistic30TpsSnapshotObservation) -> Value {
-    let mut map = Map::new();
-    map.insert(
-        "store_dir".to_string(),
-        Value::String(snapshot.store_dir.clone()),
+    let mut map = JsonObject::new();
+    map.put("store_dir", Value::String(snapshot.store_dir.clone()));
+    map.put("data_present", (snapshot.data_present()).into());
+    map.put("bundle_complete", (snapshot.bundle_complete()).into());
+    map.put_optional_u64("data_bytes", snapshot.data_bytes);
+    map.put_optional_u64("digest_bytes", snapshot.digest_bytes);
+    map.put_optional_u64("signature_bytes", snapshot.signature_bytes);
+    map.put_optional_u64("merkle_bytes", snapshot.merkle_bytes);
+    map.put_optional_u64("data_modified_ms", snapshot.data_modified_ms);
+    map.put_array(
+        "errors",
+        snapshot.errors.iter().cloned().map(Value::String).collect(),
     );
-    map.insert(
-        "data_present".to_string(),
-        Value::from(snapshot.data_present()),
-    );
-    map.insert(
-        "bundle_complete".to_string(),
-        Value::from(snapshot.bundle_complete()),
-    );
-    map.insert(
-        "data_bytes".to_string(),
-        snapshot.data_bytes.map_or(Value::Null, Value::from),
-    );
-    map.insert(
-        "digest_bytes".to_string(),
-        snapshot.digest_bytes.map_or(Value::Null, Value::from),
-    );
-    map.insert(
-        "signature_bytes".to_string(),
-        snapshot.signature_bytes.map_or(Value::Null, Value::from),
-    );
-    map.insert(
-        "merkle_bytes".to_string(),
-        snapshot.merkle_bytes.map_or(Value::Null, Value::from),
-    );
-    map.insert(
-        "data_modified_ms".to_string(),
-        snapshot.data_modified_ms.map_or(Value::Null, Value::from),
-    );
-    map.insert(
-        "errors".to_string(),
-        Value::Array(snapshot.errors.iter().cloned().map(Value::String).collect()),
-    );
-    Value::Object(map)
+    map.finish()
 }
 
 fn status_recovery_sample_value(sample: &Realistic30TpsStatusRecoverySample) -> Value {
-    let mut map = Map::new();
-    map.insert(
-        "peer_index".to_string(),
-        Value::from(u64::try_from(sample.peer_index).unwrap_or(u64::MAX)),
+    let mut map = JsonObject::new();
+    map.put_u64(
+        "peer_index",
+        u64::try_from(sample.peer_index).unwrap_or(u64::MAX),
     );
-    map.insert(
-        "mnemonic".to_string(),
-        Value::String(sample.mnemonic.clone()),
-    );
-    map.insert("context".to_string(), Value::String(sample.context.clone()));
-    map.insert(
-        "restart_started_ms".to_string(),
-        Value::from(sample.restart_started_ms),
-    );
-    map.insert(
-        "status_wait_started_ms".to_string(),
-        Value::from(sample.status_wait_started_ms),
-    );
-    map.insert("ended_ms".to_string(), Value::from(sample.ended_ms));
-    map.insert(
-        "total_duration_ms".to_string(),
-        Value::from(sample.total_duration_ms()),
-    );
-    map.insert(
-        "status_wait_ms".to_string(),
-        Value::from(sample.status_wait_ms()),
-    );
-    map.insert("bound_ms".to_string(), Value::from(sample.bound_ms));
-    map.insert("recovered".to_string(), Value::from(sample.recovered));
-    map.insert(
-        "recovered_within_bound".to_string(),
-        Value::from(sample.recovered_within_bound()),
-    );
-    map.insert(
-        "poll_attempts".to_string(),
-        Value::from(sample.poll_attempts),
-    );
-    map.insert(
-        "last_error".to_string(),
-        sample
-            .last_error
-            .as_ref()
-            .map_or(Value::Null, |error| Value::String(error.clone())),
-    );
-    map.insert(
-        "snapshot_before_shutdown".to_string(),
+    map.put("mnemonic", Value::String(sample.mnemonic.clone()));
+    map.put("context", Value::String(sample.context.clone()));
+    map.put("restart_started_ms", sample.restart_started_ms.into());
+    map.put_u64("status_wait_started_ms", sample.status_wait_started_ms);
+    map.put("ended_ms", sample.ended_ms.into());
+    map.put("total_duration_ms", (sample.total_duration_ms()).into());
+    map.put("status_wait_ms", (sample.status_wait_ms()).into());
+    map.put("bound_ms", sample.bound_ms.into());
+    map.put("recovered", sample.recovered.into());
+    map.put_bool("recovered_within_bound", sample.recovered_within_bound());
+    map.put("poll_attempts", sample.poll_attempts.into());
+    map.put_optional_text("last_error", sample.last_error.clone());
+    map.put(
+        "snapshot_before_shutdown",
         snapshot_observation_value(&sample.snapshot_before_shutdown),
     );
-    map.insert(
-        "snapshot_after_shutdown".to_string(),
+    map.put(
+        "snapshot_after_shutdown",
         snapshot_observation_value(&sample.snapshot_after_shutdown),
     );
-    map.insert(
-        "snapshot_after_status".to_string(),
+    map.put(
+        "snapshot_after_status",
         snapshot_observation_value(&sample.snapshot_after_status),
     );
-    Value::Object(map)
+    map.finish()
 }
 
 fn fault_window_value(window: &Realistic30TpsFaultWindow) -> Value {
-    let mut map = Map::new();
-    map.insert(
-        "peer_index".to_string(),
-        Value::from(u64::try_from(window.peer_index).unwrap_or(u64::MAX)),
+    let mut map = JsonObject::new();
+    map.put_u64(
+        "peer_index",
+        u64::try_from(window.peer_index).unwrap_or(u64::MAX),
     );
-    map.insert(
-        "mnemonic".to_string(),
-        Value::String(window.mnemonic.clone()),
+    map.put("mnemonic", Value::String(window.mnemonic.clone()));
+    map.put("fault", Value::String(window.fault.to_owned()));
+    map.put("started_ms", window.started_ms.into());
+    map.put("ended_ms", window.ended_ms.map_or(Value::Null, Value::from));
+    map.put_optional(
+        "duration_ms",
+        window
+            .ended_ms
+            .map(|ended_ms| ended_ms.saturating_sub(window.started_ms).into()),
     );
-    map.insert("fault".to_string(), Value::String(window.fault.to_owned()));
-    map.insert("started_ms".to_string(), Value::from(window.started_ms));
-    map.insert(
-        "ended_ms".to_string(),
-        window.ended_ms.map_or(Value::Null, Value::from),
-    );
-    map.insert(
-        "duration_ms".to_string(),
-        window.ended_ms.map_or(Value::Null, |ended_ms| {
-            Value::from(ended_ms.saturating_sub(window.started_ms))
-        }),
-    );
-    Value::Object(map)
+    map.finish()
 }
 
 fn convergence_summary_value(
     windows: &[Realistic30TpsFaultWindow],
     convergence_windows: &[Realistic30TpsConvergenceWindow],
 ) -> Value {
-    let mut map = Map::new();
+    let mut map = JsonObject::new();
     let strict_fault_starts_after_convergence =
         realistic_strict_fault_windows_start_after_convergence(windows, convergence_windows);
     let post_heal_lag_windows = convergence_windows
@@ -9106,40 +6121,28 @@ fn convergence_summary_value(
         .max()
         .unwrap_or_default();
 
-    map.insert(
-        "strict_fault_starts_after_convergence".to_string(),
-        Value::from(strict_fault_starts_after_convergence),
+    map.put_bool(
+        "strict_fault_starts_after_convergence",
+        strict_fault_starts_after_convergence,
     );
-    map.insert(
-        "convergence_windows".to_string(),
-        Value::from(u64::try_from(convergence_windows.len()).unwrap_or(u64::MAX)),
+    map.put_u64(
+        "convergence_windows",
+        u64::try_from(convergence_windows.len()).unwrap_or(u64::MAX),
     );
-    map.insert(
-        "post_heal_lag_windows".to_string(),
-        Value::from(u64::try_from(post_heal_lag_windows).unwrap_or(u64::MAX)),
+    map.put_u64(
+        "post_heal_lag_windows",
+        u64::try_from(post_heal_lag_windows).unwrap_or(u64::MAX),
     );
-    map.insert(
-        "max_start_block_gap".to_string(),
-        Value::from(max_start_block_gap),
-    );
-    map.insert(
-        "max_start_approved_gap".to_string(),
-        Value::from(max_start_approved_gap),
-    );
-    map.insert(
-        "max_end_block_gap".to_string(),
-        Value::from(max_end_block_gap),
-    );
-    map.insert(
-        "max_end_approved_gap".to_string(),
-        Value::from(max_end_approved_gap),
-    );
-    map.insert("max_wait_ms".to_string(), Value::from(max_wait_ms));
-    Value::Object(map)
+    map.put("max_start_block_gap", max_start_block_gap.into());
+    map.put("max_start_approved_gap", max_start_approved_gap.into());
+    map.put("max_end_block_gap", max_end_block_gap.into());
+    map.put("max_end_approved_gap", max_end_approved_gap.into());
+    map.put("max_wait_ms", max_wait_ms.into());
+    map.finish()
 }
 
 fn status_recovery_summary_value(samples: &[Realistic30TpsStatusRecoverySample]) -> Value {
-    let mut map = Map::new();
+    let mut map = JsonObject::new();
     let recoveries = samples.len();
     let failures = samples.iter().filter(|sample| !sample.recovered).count();
     let outside_bound = samples
@@ -9173,94 +6176,67 @@ fn status_recovery_summary_value(samples: &[Realistic30TpsStatusRecoverySample])
         .map(|sample| sample.bound_ms)
         .max()
         .unwrap_or_default();
-    map.insert(
-        "recoveries".to_string(),
-        Value::from(u64::try_from(recoveries).unwrap_or(u64::MAX)),
+    map.put_u64("recoveries", u64::try_from(recoveries).unwrap_or(u64::MAX));
+    map.put_u64("failures", u64::try_from(failures).unwrap_or(u64::MAX));
+    map.put_u64(
+        "outside_bound",
+        u64::try_from(outside_bound).unwrap_or(u64::MAX),
     );
-    map.insert(
-        "failures".to_string(),
-        Value::from(u64::try_from(failures).unwrap_or(u64::MAX)),
+    map.put_u64(
+        "data_present_after_shutdown",
+        u64::try_from(data_present_after_shutdown).unwrap_or(u64::MAX),
     );
-    map.insert(
-        "outside_bound".to_string(),
-        Value::from(u64::try_from(outside_bound).unwrap_or(u64::MAX)),
+    map.put_u64(
+        "complete_bundle_after_shutdown",
+        u64::try_from(complete_bundle_after_shutdown).unwrap_or(u64::MAX),
     );
-    map.insert(
-        "data_present_after_shutdown".to_string(),
-        Value::from(u64::try_from(data_present_after_shutdown).unwrap_or(u64::MAX)),
+    map.put_u64(
+        "complete_bundle_after_status",
+        u64::try_from(complete_bundle_after_status).unwrap_or(u64::MAX),
     );
-    map.insert(
-        "complete_bundle_after_shutdown".to_string(),
-        Value::from(u64::try_from(complete_bundle_after_shutdown).unwrap_or(u64::MAX)),
+    map.put("all_recovered", (failures == 0).into());
+    map.put("all_recovered_within_bound", (outside_bound == 0).into());
+    map.put_bool(
+        "all_complete_bundle_after_shutdown",
+        complete_bundle_after_shutdown == recoveries,
     );
-    map.insert(
-        "complete_bundle_after_status".to_string(),
-        Value::from(u64::try_from(complete_bundle_after_status).unwrap_or(u64::MAX)),
+    map.put_bool(
+        "all_complete_bundle_after_status",
+        complete_bundle_after_status == recoveries,
     );
-    map.insert("all_recovered".to_string(), Value::from(failures == 0));
-    map.insert(
-        "all_recovered_within_bound".to_string(),
-        Value::from(outside_bound == 0),
-    );
-    map.insert(
-        "all_complete_bundle_after_shutdown".to_string(),
-        Value::from(complete_bundle_after_shutdown == recoveries),
-    );
-    map.insert(
-        "all_complete_bundle_after_status".to_string(),
-        Value::from(complete_bundle_after_status == recoveries),
-    );
-    map.insert(
-        "max_total_duration_ms".to_string(),
-        Value::from(max_total_duration_ms),
-    );
-    map.insert(
-        "max_status_wait_ms".to_string(),
-        Value::from(max_status_wait_ms),
-    );
-    map.insert("max_bound_ms".to_string(), Value::from(max_bound_ms));
-    Value::Object(map)
+    map.put("max_total_duration_ms", max_total_duration_ms.into());
+    map.put("max_status_wait_ms", max_status_wait_ms.into());
+    map.put("max_bound_ms", max_bound_ms.into());
+    map.finish()
 }
 
 fn sumeragi_snapshot_value(snapshot: &SumeragiStatusSnapshot) -> Value {
-    let mut map = Map::new();
-    map.insert(
-        "tx_queue_depth".to_string(),
-        Value::from(snapshot.tx_queue_depth),
+    let mut map = JsonObject::new();
+    map.put("tx_queue_depth", snapshot.tx_queue_depth.into());
+    map.put("tx_queue_capacity", snapshot.tx_queue_capacity.into());
+    map.put_u64("tx_queue_retained_bytes", snapshot.tx_queue_retained_bytes);
+    map.put_u64(
+        "tx_queue_max_retained_bytes",
+        snapshot.tx_queue_max_retained_bytes,
     );
-    map.insert(
-        "tx_queue_capacity".to_string(),
-        Value::from(snapshot.tx_queue_capacity),
+    map.put("tx_queue_saturated", snapshot.tx_queue_saturated.into());
+    map.put_bool(
+        "tx_queue_saturated_by_count",
+        snapshot.tx_queue_saturated_by_count,
     );
-    map.insert(
-        "tx_queue_retained_bytes".to_string(),
-        Value::from(snapshot.tx_queue_retained_bytes),
+    map.put_bool(
+        "tx_queue_saturated_by_bytes",
+        snapshot.tx_queue_saturated_by_bytes,
     );
-    map.insert(
-        "tx_queue_max_retained_bytes".to_string(),
-        Value::from(snapshot.tx_queue_max_retained_bytes),
+    map.put_bool(
+        "tx_queue_saturated_by_age",
+        snapshot.tx_queue_saturated_by_age,
     );
-    map.insert(
-        "tx_queue_saturated".to_string(),
-        Value::from(snapshot.tx_queue_saturated),
+    map.put_u64(
+        "tx_queue_oldest_queued_age_ms",
+        snapshot.tx_queue_oldest_queued_age_ms,
     );
-    map.insert(
-        "tx_queue_saturated_by_count".to_string(),
-        Value::from(snapshot.tx_queue_saturated_by_count),
-    );
-    map.insert(
-        "tx_queue_saturated_by_bytes".to_string(),
-        Value::from(snapshot.tx_queue_saturated_by_bytes),
-    );
-    map.insert(
-        "tx_queue_saturated_by_age".to_string(),
-        Value::from(snapshot.tx_queue_saturated_by_age),
-    );
-    map.insert(
-        "tx_queue_oldest_queued_age_ms".to_string(),
-        Value::from(snapshot.tx_queue_oldest_queued_age_ms),
-    );
-    Value::Object(map)
+    map.finish()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -9311,56 +6287,12 @@ struct ThroughputArtifactSlo {
     queue_saturation_max: f64,
 }
 
-#[derive(Clone, Debug)]
-struct ThroughputArtifactMetrics {
-    submitted_tps: f64,
-    committed_tps: f64,
-    commit_p95_ms: u64,
-    commit_p99_ms: u64,
-    commit_hist_count: u64,
-    commit_time_ms_min: u64,
-    commit_time_ms_avg: u64,
-    commit_time_ms_max: u64,
-    view_change_rate_avg: f64,
-    view_change_rate_max: f64,
-    backpressure_rate_avg: f64,
-    backpressure_rate_max: f64,
-    queue_saturated_frac: f64,
-    max_queue_depth: u64,
-    steady_elapsed_ms: u64,
-    warmup_submit_elapsed_ms: u64,
-    steady_submit_elapsed_ms: u64,
-}
-
-#[derive(Clone, Debug)]
-struct ThroughputArtifactRealistic {
-    baseline_non_empty: u64,
-    baseline_approved: u64,
-    target_non_empty: u64,
-    target_approved: u64,
-    submitted: u64,
-    load_sample_count: u64,
-    load_elapsed_ms: u64,
-    submit_elapsed_ms: u64,
-    drain_elapsed_ms: u64,
-    total_elapsed_ms: u64,
-    load_end: ThroughputStatusSummary,
-    final_status: ThroughputStatusSummary,
-    load_end_produced_blocks: u64,
-    produced_blocks: u64,
-    load_submitted_tps: f64,
-    load_committed_tps: f64,
-    final_committed_tps: f64,
-    load_avg_secs_per_block: f64,
-    avg_secs_per_block: f64,
-}
-
 #[derive(Debug, Default)]
 struct ThroughputArtifacts {
     recipe: Option<ThroughputArtifactRecipe>,
     slo: Option<ThroughputArtifactSlo>,
-    metrics: Option<ThroughputArtifactMetrics>,
-    realistic: Option<ThroughputArtifactRealistic>,
+    metrics: Option<Value>,
+    realistic: Option<Value>,
     warmup_metrics: Vec<PeerMetricsSnapshot>,
     after_metrics: Vec<PeerMetricsSnapshot>,
     samples: Vec<ThroughputSample>,
@@ -9369,6 +6301,249 @@ struct ThroughputArtifacts {
     catch_up_samples: Vec<Realistic30TpsCatchUpSample>,
     convergence_windows: Vec<Realistic30TpsConvergenceWindow>,
     error: Option<String>,
+}
+
+struct ThroughputMetricInputs<'a> {
+    steady_start_statuses: &'a [Status],
+    after_statuses: &'a [Status],
+    warmup_metrics: Vec<PeerMetricsSnapshot>,
+    after_metrics: Vec<PeerMetricsSnapshot>,
+    samples: Vec<ThroughputSample>,
+    committed_approved: u64,
+    warmup_submit_elapsed: Duration,
+    steady_submit_elapsed: Duration,
+    steady_elapsed: Duration,
+}
+
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn record_throughput_metrics(
+    artifacts: &mut ThroughputArtifacts,
+    inputs: ThroughputMetricInputs<'_>,
+) -> Result<()> {
+    let ThroughputMetricInputs {
+        steady_start_statuses,
+        after_statuses,
+        warmup_metrics,
+        after_metrics,
+        samples,
+        committed_approved,
+        warmup_submit_elapsed,
+        steady_submit_elapsed,
+        steady_elapsed,
+    } = inputs;
+    let recipe = artifacts
+        .recipe
+        .as_ref()
+        .expect("throughput recipe recorded");
+    let (
+        peer_count,
+        warmup_blocks,
+        steady_blocks,
+        warmup_txs,
+        steady_txs,
+        submit_batch,
+        submit_parallelism,
+        queue_soft_limit,
+        payload_bytes,
+    ) = (
+        recipe.peers,
+        recipe.warmup_blocks,
+        recipe.steady_blocks,
+        recipe.warmup_txs,
+        recipe.steady_txs,
+        recipe.submit_batch,
+        recipe.submit_parallelism,
+        recipe.queue_soft_limit,
+        recipe.payload_bytes,
+    );
+    let slo = artifacts.slo.as_ref().expect("throughput SLO recorded");
+    let (slo_p95_ms, slo_p99_ms, slo_view_change_rate, slo_backpressure_rate, slo_queue_saturation) = (
+        slo.commit_p95_ms,
+        slo.commit_p99_ms,
+        slo.view_change_rate_max,
+        slo.backpressure_rate_max,
+        slo.queue_saturation_max,
+    );
+
+    let max_commit_time_ms = after_statuses
+        .iter()
+        .map(|status| status.commit_time_ms)
+        .max()
+        .unwrap_or_default();
+    let max_commit_time_allowed =
+        THROUGHPUT_COMMIT_TIME_MS.saturating_mul(THROUGHPUT_COMMIT_TIME_MAX_MULTIPLIER);
+    let mut min_commit_time_ms = u64::MAX;
+    let mut sum_commit_time_ms = 0_u128;
+    for status in after_statuses {
+        let value = status.commit_time_ms;
+        min_commit_time_ms = min_commit_time_ms.min(value);
+        sum_commit_time_ms = sum_commit_time_ms.saturating_add(u128::from(value));
+    }
+    let avg_commit_time_ms = if after_statuses.is_empty() {
+        0
+    } else {
+        (sum_commit_time_ms / u128::from(after_statuses.len() as u64)) as u64
+    };
+    let min_commit_time_ms = (min_commit_time_ms != u64::MAX)
+        .then_some(min_commit_time_ms)
+        .unwrap_or_default();
+    let (commit_p95_ms, commit_p99_ms, commit_hist_count) =
+        commit_time_quantiles(&warmup_metrics, &after_metrics);
+    let commit_p95_ms = commit_p95_ms.unwrap_or_default();
+    let commit_p99_ms = commit_p99_ms.unwrap_or_default();
+    let committed_tps = if steady_elapsed.as_secs_f64() > 0.0 {
+        committed_approved as f64 / steady_elapsed.as_secs_f64()
+    } else {
+        0.0
+    };
+    let submitted_tps = if steady_submit_elapsed.as_secs_f64() > 0.0 {
+        steady_txs as f64 / steady_submit_elapsed.as_secs_f64()
+    } else {
+        0.0
+    };
+    let (view_change_avg, view_change_max) = rate_summary(
+        &steady_start_statuses
+            .iter()
+            .map(|status| u64::from(status.view_changes))
+            .collect::<Vec<_>>(),
+        &after_statuses
+            .iter()
+            .map(|status| u64::from(status.view_changes))
+            .collect::<Vec<_>>(),
+        steady_elapsed,
+    );
+    let metric_counters = |snapshots: &[PeerMetricsSnapshot]| {
+        snapshots
+            .iter()
+            .map(|snapshot| {
+                parse_prom_counter(
+                    &snapshot.payload,
+                    "sumeragi_pacemaker_backpressure_deferrals_total",
+                )
+                .expect("metrics must expose pacemaker backpressure counter")
+            })
+            .collect::<Vec<_>>()
+    };
+    let (backpressure_avg, backpressure_max) = rate_summary(
+        &metric_counters(&warmup_metrics),
+        &metric_counters(&after_metrics),
+        steady_elapsed,
+    );
+    let (saturated_samples, total_samples, max_queue_depth) = samples
+        .iter()
+        .flat_map(|sample| &sample.sumeragi)
+        .fold((0_u64, 0_u64, 0_u64), |(saturated, total, max), status| {
+            (
+                saturated.saturating_add(u64::from(status.tx_queue_saturated)),
+                total.saturating_add(1),
+                max.max(status.tx_queue_depth),
+            )
+        });
+    let queue_saturated_frac = if total_samples > 0 {
+        saturated_samples as f64 / total_samples as f64
+    } else {
+        0.0
+    };
+
+    let mut metrics = JsonObject::new();
+    metrics.put_f64("submitted_tps", submitted_tps);
+    metrics.put_f64("committed_tps", committed_tps);
+    metrics.put_u64("commit_p95_ms", commit_p95_ms);
+    metrics.put_u64("commit_p99_ms", commit_p99_ms);
+    metrics.put_u64("commit_hist_count", commit_hist_count);
+    metrics.put_u64("commit_time_ms_min", min_commit_time_ms);
+    metrics.put_u64("commit_time_ms_avg", avg_commit_time_ms);
+    metrics.put_u64("commit_time_ms_max", max_commit_time_ms);
+    metrics.put_f64("view_change_rate_avg", view_change_avg);
+    metrics.put_f64("view_change_rate_max", view_change_max);
+    metrics.put_f64("backpressure_rate_avg", backpressure_avg);
+    metrics.put_f64("backpressure_rate_max", backpressure_max);
+    metrics.put_f64("queue_saturated_frac", queue_saturated_frac);
+    metrics.put_u64("max_queue_depth", max_queue_depth);
+    metrics.put_u64("steady_elapsed_ms", steady_elapsed.as_millis() as u64);
+    metrics.put_u64(
+        "warmup_submit_elapsed_ms",
+        warmup_submit_elapsed.as_millis() as u64,
+    );
+    metrics.put_u64(
+        "steady_submit_elapsed_ms",
+        steady_submit_elapsed.as_millis() as u64,
+    );
+    artifacts.metrics = Some(metrics.finish());
+    artifacts.samples = samples;
+    artifacts.warmup_metrics = warmup_metrics;
+    artifacts.after_metrics = after_metrics;
+
+    eprintln!(
+        "localnet throughput metrics: peers={peer_count}, warmup_blocks={warmup_blocks}, steady_blocks={steady_blocks}, warmup_txs={warmup_txs}, steady_txs={steady_txs}, submit_batch={submit_batch}, submit_parallelism={submit_parallelism}, queue_soft_limit={queue_soft_limit}, payload_bytes={payload_bytes}, warmup_submit_elapsed={warmup_submit_elapsed:?}, steady_submit_elapsed={steady_submit_elapsed:?}, steady_elapsed={steady_elapsed:?}, submitted_tps={submitted_tps:.2}, committed_tps={committed_tps:.2}, commit_hist_count={commit_hist_count}, commit_time_ms(min/avg/max/p95/p99)={min_commit_time_ms}/{avg_commit_time_ms}/{max_commit_time_ms}/{commit_p95_ms}/{commit_p99_ms}, view_change_rate(avg/max)={view_change_avg:.4}/{view_change_max:.4}, backpressure_rate(avg/max)={backpressure_avg:.4}/{backpressure_max:.4}, queue_saturated_frac={queue_saturated_frac:.2}, max_queue_depth={max_queue_depth}",
+    );
+    ensure!(
+        max_commit_time_ms <= max_commit_time_allowed,
+        "commit time exceeded target: max_commit_time_ms={max_commit_time_ms}, allowed={max_commit_time_allowed}",
+    );
+    if commit_hist_count > 0 {
+        ensure!(
+            commit_p95_ms <= slo_p95_ms,
+            "p95 commit time exceeded SLO: p95_ms={commit_p95_ms}, slo_p95_ms={slo_p95_ms}",
+        );
+        ensure!(
+            commit_p99_ms <= slo_p99_ms,
+            "p99 commit time exceeded SLO: p99_ms={commit_p99_ms}, slo_p99_ms={slo_p99_ms}",
+        );
+    }
+    if slo_view_change_rate > 0.0 {
+        ensure!(
+            view_change_max <= slo_view_change_rate,
+            "view change rate exceeded SLO: max_rate={view_change_max:.4}, slo_rate={slo_view_change_rate:.4}",
+        );
+    }
+    if slo_backpressure_rate > 0.0 {
+        ensure!(
+            backpressure_max <= slo_backpressure_rate,
+            "backpressure deferral rate exceeded SLO: max_rate={backpressure_max:.4}, slo_rate={slo_backpressure_rate:.4}",
+        );
+    }
+    if slo_queue_saturation > 0.0 {
+        ensure!(
+            queue_saturated_frac <= slo_queue_saturation,
+            "queue saturation exceeded SLO: fraction={queue_saturated_frac:.2}, slo={slo_queue_saturation:.2}",
+        );
+    }
+    Ok(())
+}
+
+fn persist_throughput_artifacts(
+    network: &Network,
+    network_dir: &Path,
+    artifacts: &ThroughputArtifacts,
+) {
+    let Some(artifact_root) = std::env::var_os("IROHA_THROUGHPUT_ARTIFACT_DIR") else {
+        return;
+    };
+    let peer_logs = network
+        .peers()
+        .iter()
+        .enumerate()
+        .map(|(index, peer)| PeerLogInfo {
+            index: u64::try_from(index).unwrap_or(u64::MAX),
+            mnemonic: peer.mnemonic().to_string(),
+            stdout_log: peer
+                .latest_stdout_log_path()
+                .map(|path| path.to_string_lossy().into_owned()),
+            stderr_log: peer
+                .latest_stderr_log_path()
+                .map(|path| path.to_string_lossy().into_owned()),
+        })
+        .collect::<Vec<_>>();
+    if let Err(err) = write_throughput_artifacts(
+        &PathBuf::from(artifact_root),
+        network_dir,
+        &peer_logs,
+        artifacts,
+    ) {
+        eprintln!("throughput artifact write failed: {err:?}");
+    }
 }
 
 fn write_throughput_artifacts(
@@ -9408,26 +6583,24 @@ fn write_throughput_artifacts(
             .samples
             .iter()
             .map(|sample| {
-                let mut map = Map::new();
+                let mut map = JsonObject::new();
                 if let Some(phase) = sample.phase.as_ref() {
-                    map.insert("phase".to_string(), Value::String(phase.clone()));
+                    map.put("phase", Value::String(phase.clone()));
                 }
-                map.insert("timestamp_ms".to_string(), Value::from(sample.timestamp_ms));
-                map.insert(
-                    "status".to_string(),
-                    Value::Array(sample.statuses.iter().map(status_snapshot_value).collect()),
+                map.put("timestamp_ms", sample.timestamp_ms.into());
+                map.put_array(
+                    "status",
+                    sample.statuses.iter().map(status_snapshot_value).collect(),
                 );
-                map.insert(
-                    "sumeragi".to_string(),
-                    Value::Array(
-                        sample
-                            .sumeragi
-                            .iter()
-                            .map(sumeragi_snapshot_value)
-                            .collect(),
-                    ),
+                map.put_array(
+                    "sumeragi",
+                    sample
+                        .sumeragi
+                        .iter()
+                        .map(sumeragi_snapshot_value)
+                        .collect(),
                 );
-                Value::Object(map)
+                map.finish()
             })
             .collect(),
     );
@@ -9440,393 +6613,146 @@ fn write_throughput_artifacts(
 
     let config_fingerprint = config_fingerprint(network_dir)?;
 
-    let mut summary = Map::new();
-    summary.insert(
-        "run_id".to_string(),
-        Value::String(
-            run_dir
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string(),
-        ),
+    let mut summary = JsonObject::new();
+    summary.put_text(
+        "run_id",
+        run_dir
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string(),
     );
-    summary.insert(
-        "timestamp_ms".to_string(),
-        Value::from(u64::try_from(timestamp_ms).unwrap_or(u64::MAX)),
+    summary.put_u64(
+        "timestamp_ms",
+        u64::try_from(timestamp_ms).unwrap_or(u64::MAX),
     );
-    summary.insert(
-        "network_dir".to_string(),
-        Value::String(network_dir.to_string_lossy().to_string()),
-    );
-    summary.insert(
-        "config_fingerprint".to_string(),
-        config_fingerprint.map_or(Value::Null, Value::String),
-    );
+    summary.put_text("network_dir", network_dir.to_string_lossy().to_string());
+    summary.put_optional_text("config_fingerprint", config_fingerprint);
     if let Some(error) = artifacts.error.as_ref() {
-        summary.insert("error".to_string(), Value::String(error.clone()));
+        summary.put("error", Value::String(error.clone()));
     }
     if !artifacts.fault_windows.is_empty() {
-        summary.insert(
-            "fault_windows".to_string(),
-            Value::Array(
-                artifacts
-                    .fault_windows
-                    .iter()
-                    .map(fault_window_value)
-                    .collect(),
-            ),
+        summary.put_array(
+            "fault_windows",
+            artifacts
+                .fault_windows
+                .iter()
+                .map(fault_window_value)
+                .collect(),
         );
     }
     if !artifacts.status_recovery_samples.is_empty() {
-        summary.insert(
-            "status_recovery_samples".to_string(),
-            Value::Array(
-                artifacts
-                    .status_recovery_samples
-                    .iter()
-                    .map(status_recovery_sample_value)
-                    .collect(),
-            ),
+        summary.put_array(
+            "status_recovery_samples",
+            artifacts
+                .status_recovery_samples
+                .iter()
+                .map(status_recovery_sample_value)
+                .collect(),
         );
-        summary.insert(
-            "status_recovery_summary".to_string(),
+        summary.put(
+            "status_recovery_summary",
             status_recovery_summary_value(&artifacts.status_recovery_samples),
         );
     }
     if !artifacts.catch_up_samples.is_empty() {
-        summary.insert(
-            "catch_up_samples".to_string(),
-            Value::Array(
-                artifacts
-                    .catch_up_samples
-                    .iter()
-                    .map(catch_up_sample_value)
-                    .collect(),
-            ),
+        summary.put_array(
+            "catch_up_samples",
+            artifacts
+                .catch_up_samples
+                .iter()
+                .map(catch_up_sample_value)
+                .collect(),
         );
     }
     if !artifacts.convergence_windows.is_empty() {
-        summary.insert(
-            "strict_convergence_windows".to_string(),
-            Value::Array(
-                artifacts
-                    .convergence_windows
-                    .iter()
-                    .map(convergence_window_value)
-                    .collect(),
-            ),
+        summary.put_array(
+            "strict_convergence_windows",
+            artifacts
+                .convergence_windows
+                .iter()
+                .map(convergence_window_value)
+                .collect(),
         );
-        summary.insert(
-            "strict_convergence_summary".to_string(),
+        summary.put(
+            "strict_convergence_summary",
             convergence_summary_value(&artifacts.fault_windows, &artifacts.convergence_windows),
         );
     }
 
     if let Some(recipe) = artifacts.recipe.as_ref() {
-        let mut recipe_map = Map::new();
-        recipe_map.insert("peers".to_string(), Value::from(recipe.peers));
-        recipe_map.insert(
-            "block_time_ms".to_string(),
-            Value::from(recipe.block_time_ms),
-        );
-        recipe_map.insert(
-            "commit_time_ms".to_string(),
-            Value::from(recipe.commit_time_ms),
-        );
-        recipe_map.insert(
-            "block_max_txs".to_string(),
-            Value::from(recipe.block_max_txs),
-        );
-        recipe_map.insert(
-            "warmup_blocks".to_string(),
-            Value::from(recipe.warmup_blocks),
-        );
-        recipe_map.insert(
-            "steady_blocks".to_string(),
-            Value::from(recipe.steady_blocks),
-        );
-        recipe_map.insert("total_blocks".to_string(), Value::from(recipe.total_blocks));
-        recipe_map.insert("warmup_txs".to_string(), Value::from(recipe.warmup_txs));
-        recipe_map.insert("steady_txs".to_string(), Value::from(recipe.steady_txs));
-        recipe_map.insert("total_txs".to_string(), Value::from(recipe.total_txs));
-        recipe_map.insert("submit_batch".to_string(), Value::from(recipe.submit_batch));
-        recipe_map.insert(
-            "submit_parallelism".to_string(),
-            Value::from(recipe.submit_parallelism),
-        );
-        recipe_map.insert(
-            "queue_soft_limit".to_string(),
-            Value::from(recipe.queue_soft_limit),
-        );
-        recipe_map.insert(
-            "payload_bytes".to_string(),
-            Value::from(recipe.payload_bytes),
-        );
-        recipe_map.insert(
-            "load_kind".to_string(),
-            Value::from(recipe.load_kind.clone()),
-        );
-        recipe_map.insert(
-            "transfer_accounts".to_string(),
-            Value::from(recipe.transfer_accounts),
-        );
-        recipe_map.insert(
-            "transfer_initial_balance".to_string(),
-            Value::from(recipe.transfer_initial_balance),
-        );
-        recipe_map.insert(
-            "transfer_max_amount".to_string(),
-            Value::from(recipe.transfer_max_amount),
-        );
-        recipe_map.insert(
-            "ram_lfe_email_accounts".to_string(),
-            Value::from(recipe.ram_lfe_email_accounts),
-        );
-        recipe_map.insert(
-            "ram_lfe_email_policy".to_string(),
-            Value::from(recipe.ram_lfe_email_policy.clone()),
-        );
-        recipe_map.insert(
-            "ram_lfe_program".to_string(),
-            Value::from(recipe.ram_lfe_program.clone()),
-        );
-        recipe_map.insert("rng_seed".to_string(), Value::from(recipe.rng_seed));
-        recipe_map.insert(
-            "snapshot_mode".to_string(),
-            Value::from(recipe.snapshot_mode.clone()),
-        );
-        recipe_map.insert(
-            "snapshot_create_every_ms".to_string(),
-            Value::from(recipe.snapshot_create_every_ms),
-        );
-        recipe_map.insert(
-            "rbc_encoding".to_string(),
-            Value::from(recipe.rbc_encoding.clone()),
-        );
-        recipe_map.insert(
-            "rbc_data_shards".to_string(),
-            Value::from(recipe.rbc_data_shards),
-        );
-        recipe_map.insert(
-            "rbc_parity_shards".to_string(),
-            Value::from(recipe.rbc_parity_shards),
-        );
-        summary.insert("recipe".to_string(), Value::Object(recipe_map));
+        let mut recipe_map = JsonObject::new();
+        recipe_map.put("peers", recipe.peers.into());
+        recipe_map.put("block_time_ms", recipe.block_time_ms.into());
+        recipe_map.put("commit_time_ms", recipe.commit_time_ms.into());
+        recipe_map.put("block_max_txs", recipe.block_max_txs.into());
+        recipe_map.put("warmup_blocks", recipe.warmup_blocks.into());
+        recipe_map.put("steady_blocks", recipe.steady_blocks.into());
+        recipe_map.put("total_blocks", recipe.total_blocks.into());
+        recipe_map.put("warmup_txs", recipe.warmup_txs.into());
+        recipe_map.put("steady_txs", recipe.steady_txs.into());
+        recipe_map.put("total_txs", recipe.total_txs.into());
+        recipe_map.put("submit_batch", recipe.submit_batch.into());
+        recipe_map.put("submit_parallelism", recipe.submit_parallelism.into());
+        recipe_map.put("queue_soft_limit", recipe.queue_soft_limit.into());
+        recipe_map.put("payload_bytes", recipe.payload_bytes.into());
+        recipe_map.put("load_kind", (recipe.load_kind.clone()).into());
+        recipe_map.put("transfer_accounts", recipe.transfer_accounts.into());
+        recipe_map.put_u64("transfer_initial_balance", recipe.transfer_initial_balance);
+        recipe_map.put("transfer_max_amount", recipe.transfer_max_amount.into());
+        recipe_map.put_u64("ram_lfe_email_accounts", recipe.ram_lfe_email_accounts);
+        recipe_map.put_text("ram_lfe_email_policy", recipe.ram_lfe_email_policy.clone());
+        recipe_map.put("ram_lfe_program", (recipe.ram_lfe_program.clone()).into());
+        recipe_map.put("rng_seed", recipe.rng_seed.into());
+        recipe_map.put("snapshot_mode", (recipe.snapshot_mode.clone()).into());
+        recipe_map.put_u64("snapshot_create_every_ms", recipe.snapshot_create_every_ms);
+        recipe_map.put("rbc_encoding", (recipe.rbc_encoding.clone()).into());
+        recipe_map.put("rbc_data_shards", recipe.rbc_data_shards.into());
+        recipe_map.put("rbc_parity_shards", recipe.rbc_parity_shards.into());
+        summary.put("recipe", recipe_map.finish());
     }
 
     if let Some(slo) = artifacts.slo.as_ref() {
-        let mut slo_map = Map::new();
-        slo_map.insert("commit_p95_ms".to_string(), Value::from(slo.commit_p95_ms));
-        slo_map.insert("commit_p99_ms".to_string(), Value::from(slo.commit_p99_ms));
-        slo_map.insert(
-            "view_change_rate_max".to_string(),
-            Value::from(slo.view_change_rate_max),
-        );
-        slo_map.insert(
-            "backpressure_rate_max".to_string(),
-            Value::from(slo.backpressure_rate_max),
-        );
-        slo_map.insert(
-            "queue_saturation_max".to_string(),
-            Value::from(slo.queue_saturation_max),
-        );
-        summary.insert("slo".to_string(), Value::Object(slo_map));
+        let mut slo_map = JsonObject::new();
+        slo_map.put("commit_p95_ms", slo.commit_p95_ms.into());
+        slo_map.put("commit_p99_ms", slo.commit_p99_ms.into());
+        slo_map.put("view_change_rate_max", slo.view_change_rate_max.into());
+        slo_map.put("backpressure_rate_max", slo.backpressure_rate_max.into());
+        slo_map.put("queue_saturation_max", slo.queue_saturation_max.into());
+        summary.put("slo", slo_map.finish());
     }
 
     if let Some(metrics) = artifacts.metrics.as_ref() {
-        let mut metrics_map = Map::new();
-        metrics_map.insert(
-            "submitted_tps".to_string(),
-            Value::from(metrics.submitted_tps),
-        );
-        metrics_map.insert(
-            "committed_tps".to_string(),
-            Value::from(metrics.committed_tps),
-        );
-        metrics_map.insert(
-            "commit_p95_ms".to_string(),
-            Value::from(metrics.commit_p95_ms),
-        );
-        metrics_map.insert(
-            "commit_p99_ms".to_string(),
-            Value::from(metrics.commit_p99_ms),
-        );
-        metrics_map.insert(
-            "commit_hist_count".to_string(),
-            Value::from(metrics.commit_hist_count),
-        );
-        metrics_map.insert(
-            "commit_time_ms_min".to_string(),
-            Value::from(metrics.commit_time_ms_min),
-        );
-        metrics_map.insert(
-            "commit_time_ms_avg".to_string(),
-            Value::from(metrics.commit_time_ms_avg),
-        );
-        metrics_map.insert(
-            "commit_time_ms_max".to_string(),
-            Value::from(metrics.commit_time_ms_max),
-        );
-        metrics_map.insert(
-            "view_change_rate_avg".to_string(),
-            Value::from(metrics.view_change_rate_avg),
-        );
-        metrics_map.insert(
-            "view_change_rate_max".to_string(),
-            Value::from(metrics.view_change_rate_max),
-        );
-        metrics_map.insert(
-            "backpressure_rate_avg".to_string(),
-            Value::from(metrics.backpressure_rate_avg),
-        );
-        metrics_map.insert(
-            "backpressure_rate_max".to_string(),
-            Value::from(metrics.backpressure_rate_max),
-        );
-        metrics_map.insert(
-            "queue_saturated_frac".to_string(),
-            Value::from(metrics.queue_saturated_frac),
-        );
-        metrics_map.insert(
-            "max_queue_depth".to_string(),
-            Value::from(metrics.max_queue_depth),
-        );
-        metrics_map.insert(
-            "steady_elapsed_ms".to_string(),
-            Value::from(metrics.steady_elapsed_ms),
-        );
-        metrics_map.insert(
-            "warmup_submit_elapsed_ms".to_string(),
-            Value::from(metrics.warmup_submit_elapsed_ms),
-        );
-        metrics_map.insert(
-            "steady_submit_elapsed_ms".to_string(),
-            Value::from(metrics.steady_submit_elapsed_ms),
-        );
-        summary.insert("metrics".to_string(), Value::Object(metrics_map));
+        summary.put("metrics", metrics.clone());
     }
 
     if let Some(realistic) = artifacts.realistic.as_ref() {
-        let mut realistic_map = Map::new();
-        realistic_map.insert(
-            "baseline_non_empty".to_string(),
-            Value::from(realistic.baseline_non_empty),
-        );
-        realistic_map.insert(
-            "baseline_approved".to_string(),
-            Value::from(realistic.baseline_approved),
-        );
-        realistic_map.insert(
-            "target_non_empty".to_string(),
-            Value::from(realistic.target_non_empty),
-        );
-        realistic_map.insert(
-            "target_approved".to_string(),
-            Value::from(realistic.target_approved),
-        );
-        realistic_map.insert("submitted".to_string(), Value::from(realistic.submitted));
-        realistic_map.insert(
-            "load_sample_count".to_string(),
-            Value::from(realistic.load_sample_count),
-        );
-        realistic_map.insert(
-            "load_elapsed_ms".to_string(),
-            Value::from(realistic.load_elapsed_ms),
-        );
-        realistic_map.insert(
-            "submit_elapsed_ms".to_string(),
-            Value::from(realistic.submit_elapsed_ms),
-        );
-        realistic_map.insert(
-            "drain_elapsed_ms".to_string(),
-            Value::from(realistic.drain_elapsed_ms),
-        );
-        realistic_map.insert(
-            "total_elapsed_ms".to_string(),
-            Value::from(realistic.total_elapsed_ms),
-        );
-        realistic_map.insert(
-            "load_end".to_string(),
-            throughput_status_summary_value(&realistic.load_end),
-        );
-        realistic_map.insert(
-            "final".to_string(),
-            throughput_status_summary_value(&realistic.final_status),
-        );
-        realistic_map.insert(
-            "load_end_produced_blocks".to_string(),
-            Value::from(realistic.load_end_produced_blocks),
-        );
-        realistic_map.insert(
-            "produced_blocks".to_string(),
-            Value::from(realistic.produced_blocks),
-        );
-        realistic_map.insert(
-            "load_submitted_tps".to_string(),
-            Value::from(realistic.load_submitted_tps),
-        );
-        realistic_map.insert(
-            "load_committed_tps".to_string(),
-            Value::from(realistic.load_committed_tps),
-        );
-        realistic_map.insert(
-            "final_committed_tps".to_string(),
-            Value::from(realistic.final_committed_tps),
-        );
-        realistic_map.insert(
-            "load_avg_secs_per_block".to_string(),
-            Value::from(realistic.load_avg_secs_per_block),
-        );
-        realistic_map.insert(
-            "avg_secs_per_block".to_string(),
-            Value::from(realistic.avg_secs_per_block),
-        );
-        summary.insert("realistic".to_string(), Value::Object(realistic_map));
+        summary.put("realistic", realistic.clone());
     }
 
     let peer_logs_value: Vec<Value> = peer_logs
         .iter()
         .map(|peer| {
-            let mut map = Map::new();
+            let mut map = JsonObject::new();
             let copied_stdout = copy_peer_log_into_artifacts(&logs_dir, peer, "stdout");
             let copied_stderr = copy_peer_log_into_artifacts(&logs_dir, peer, "stderr");
-            map.insert("index".to_string(), Value::from(peer.index));
-            map.insert("mnemonic".to_string(), Value::String(peer.mnemonic.clone()));
-            map.insert(
-                "stdout_log".to_string(),
-                copied_stdout.map_or(Value::Null, Value::String),
-            );
-            map.insert(
-                "stderr_log".to_string(),
-                copied_stderr.map_or(Value::Null, Value::String),
-            );
-            map.insert(
-                "stdout_log_original".to_string(),
-                peer.stdout_log
-                    .as_ref()
-                    .map_or(Value::Null, |path| Value::String(path.clone())),
-            );
-            map.insert(
-                "stderr_log_original".to_string(),
-                peer.stderr_log
-                    .as_ref()
-                    .map_or(Value::Null, |path| Value::String(path.clone())),
-            );
-            Value::Object(map)
+            map.put("index", peer.index.into());
+            map.put("mnemonic", Value::String(peer.mnemonic.clone()));
+            map.put_optional_text("stdout_log", copied_stdout);
+            map.put_optional_text("stderr_log", copied_stderr);
+            map.put_optional_text("stdout_log_original", peer.stdout_log.clone());
+            map.put_optional_text("stderr_log_original", peer.stderr_log.clone());
+            map.finish()
         })
         .collect();
-    summary.insert("peer_logs".to_string(), Value::Array(peer_logs_value));
-    summary.insert(
-        "status_samples_path".to_string(),
-        Value::String(status_path.to_string_lossy().to_string()),
+    summary.put("peer_logs", Value::Array(peer_logs_value));
+    summary.put_text(
+        "status_samples_path",
+        status_path.to_string_lossy().to_string(),
     );
-    summary.insert(
-        "metrics_dir".to_string(),
-        Value::String(metrics_dir.to_string_lossy().to_string()),
-    );
+    summary.put_text("metrics_dir", metrics_dir.to_string_lossy().to_string());
 
-    let summary_value = Value::Object(summary);
+    let summary_value = summary.finish();
     let summary_path = run_dir.join("summary.json");
     let summary_json =
         norito::json::to_json_pretty(&summary_value).map_err(|err| eyre!(err.to_string()))?;
@@ -10185,36 +7111,54 @@ fn realistic_artifact_summary(
     load_end_produced_blocks: u64,
     produced_blocks: u64,
     samples: &[ThroughputSample],
-) -> ThroughputArtifactRealistic {
+) -> Value {
     let drain_elapsed = total_elapsed.saturating_sub(load_elapsed);
     let load_committed = load_end.min_txs_approved.saturating_sub(baseline_approved);
     let final_committed = final_status
         .min_txs_approved
         .saturating_sub(baseline_approved);
-    ThroughputArtifactRealistic {
-        baseline_non_empty,
-        baseline_approved,
-        target_non_empty,
-        target_approved,
-        submitted,
-        load_sample_count: samples
+    let mut summary = JsonObject::new();
+    summary.put_u64("baseline_non_empty", baseline_non_empty);
+    summary.put_u64("baseline_approved", baseline_approved);
+    summary.put_u64("target_non_empty", target_non_empty);
+    summary.put_u64("target_approved", target_approved);
+    summary.put_u64("submitted", submitted);
+    summary.put_u64(
+        "load_sample_count",
+        samples
             .iter()
             .filter(|sample| sample.phase.as_deref() == Some("load"))
             .count() as u64,
-        load_elapsed_ms: duration_millis_u64(load_elapsed),
-        submit_elapsed_ms: duration_millis_u64(submit_elapsed),
-        drain_elapsed_ms: duration_millis_u64(drain_elapsed),
-        total_elapsed_ms: duration_millis_u64(total_elapsed),
-        load_end,
-        final_status,
-        load_end_produced_blocks,
-        produced_blocks,
-        load_submitted_tps: rate_per_second(submitted, submit_elapsed),
-        load_committed_tps: rate_per_second(load_committed, load_elapsed),
-        final_committed_tps: rate_per_second(final_committed, total_elapsed),
-        load_avg_secs_per_block: seconds_per_block(load_elapsed, load_end_produced_blocks),
-        avg_secs_per_block: seconds_per_block(total_elapsed, produced_blocks),
-    }
+    );
+    summary.put_u64("load_elapsed_ms", duration_millis_u64(load_elapsed));
+    summary.put_u64("submit_elapsed_ms", duration_millis_u64(submit_elapsed));
+    summary.put_u64("drain_elapsed_ms", duration_millis_u64(drain_elapsed));
+    summary.put_u64("total_elapsed_ms", duration_millis_u64(total_elapsed));
+    summary.put("load_end", throughput_status_summary_value(&load_end));
+    summary.put("final", throughput_status_summary_value(&final_status));
+    summary.put_u64("load_end_produced_blocks", load_end_produced_blocks);
+    summary.put_u64("produced_blocks", produced_blocks);
+    summary.put_f64(
+        "load_submitted_tps",
+        rate_per_second(submitted, submit_elapsed),
+    );
+    summary.put_f64(
+        "load_committed_tps",
+        rate_per_second(load_committed, load_elapsed),
+    );
+    summary.put_f64(
+        "final_committed_tps",
+        rate_per_second(final_committed, total_elapsed),
+    );
+    summary.put_f64(
+        "load_avg_secs_per_block",
+        seconds_per_block(load_elapsed, load_end_produced_blocks),
+    );
+    summary.put_f64(
+        "avg_secs_per_block",
+        seconds_per_block(total_elapsed, produced_blocks),
+    );
+    summary.finish()
 }
 
 fn config_fingerprint(root: &Path) -> Result<Option<String>> {

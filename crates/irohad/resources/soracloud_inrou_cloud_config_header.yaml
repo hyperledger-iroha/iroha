@@ -1,0 +1,11 @@
+#cloud-config
+ssh_pwauth: false
+users:
+  - name: inrou
+    gecos: Inrou Tenant
+    uid: 1000
+    groups: [sudo]
+    sudo: ["ALL=(ALL) NOPASSWD:ALL"]
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys:

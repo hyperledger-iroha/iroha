@@ -8,6 +8,7 @@
 //! and heavy snapshot work can be offloaded after commit to reduce block latency.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt, fs,
     io::{BufWriter, ErrorKind, Write},
@@ -88,6 +89,12 @@ struct TieredSnapshotPlan {
 #[derive(Default)]
 struct SnapshotPayloadCache {
     payloads: BTreeMap<TieredEntryId, Vec<u8>>,
+}
+
+#[derive(Clone, Copy)]
+enum SnapshotPayloadSource<'a> {
+    World(&'a World),
+    Encoded(&'a BTreeMap<TieredEntryId, Vec<u8>>),
 }
 
 /// Changed WSV keys captured during a block for incremental snapshotting.
@@ -216,7 +223,7 @@ impl TieredStateBackend {
     /// Record a snapshot of the current world.
     pub fn record_world_snapshot(&mut self, world: &World) -> Result<()> {
         if let Some(plan) = self.plan_world_snapshot(world)? {
-            self.execute_snapshot_plan(plan, world)?;
+            self.execute_snapshot_plan(plan, SnapshotPayloadSource::World(world))?;
         }
         Ok(())
     }
@@ -231,7 +238,7 @@ impl TieredStateBackend {
             return self.record_world_snapshot(world);
         }
         if let Some(plan) = self.plan_world_snapshot_with_diff(world, diff)? {
-            self.execute_snapshot_plan(plan, world)?;
+            self.execute_snapshot_plan(plan, SnapshotPayloadSource::World(world))?;
         }
         Ok(())
     }
@@ -262,7 +269,10 @@ impl TieredStateBackend {
             scores,
             Some(&payload_cache.payloads),
         )?;
-        self.execute_snapshot_plan_with_payload(plan, &payload_cache.payloads)?;
+        self.execute_snapshot_plan(
+            plan,
+            SnapshotPayloadSource::Encoded(&payload_cache.payloads),
+        )?;
         Ok(())
     }
 
@@ -811,204 +821,10 @@ impl TieredStateBackend {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn execute_snapshot_plan(&mut self, mut plan: TieredSnapshotPlan, world: &World) -> Result<()> {
-        self.ensure_cold_roots()
-            .wrap_err("failed to prepare cold tier root directory")?;
-
-        let staging_dir = plan.snapshot_dir.with_extension("staging");
-        if staging_dir.exists() {
-            fs::remove_dir_all(&staging_dir).wrap_err_with(|| {
-                format!(
-                    "failed to clear previous staging directory {path}",
-                    path = staging_dir.display()
-                )
-            })?;
-        }
-        fs::create_dir_all(&staging_dir).wrap_err_with(|| {
-            format!(
-                "failed to create staging directory {path}",
-                path = staging_dir.display()
-            )
-        })?;
-
-        let mut cold_bytes_total: u64 = 0;
-        let mut cold_reused_entries: usize = 0;
-        let mut cold_reused_bytes: u64 = 0;
-        let mut dirs_to_sync = BTreeSet::new();
-        for cold in &plan.cold_entries {
-            let abs_path = staging_dir.join(&cold.rel_path);
-            let mut parent_dirs = Vec::new();
-            if let Some(parent) = abs_path.parent() {
-                fs::create_dir_all(parent).wrap_err_with(|| {
-                    format!(
-                        "failed to create cold shard directory {dir}",
-                        dir = parent.display()
-                    )
-                })?;
-                for ancestor in parent.ancestors() {
-                    parent_dirs.push(ancestor.to_path_buf());
-                    if ancestor == staging_dir {
-                        break;
-                    }
-                }
-            }
-            let mut payload_len = None;
-            let mut reused = false;
-            if let Some(source) = cold.reuse_source.as_ref() {
-                match Self::try_reuse_cold_payload(source, &abs_path) {
-                    Ok(Some(bytes)) => {
-                        payload_len = Some(bytes);
-                        reused = true;
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        iroha_logger::warn!(
-                            ?err,
-                            source = %source.display(),
-                            target = %abs_path.display(),
-                            "tiered-state: failed to reuse cold shard payload"
-                        );
-                    }
-                }
-            }
-
-            let payload_len = if let Some(bytes) = payload_len {
-                bytes
-            } else {
-                let payload = cold.entry.encode_value(world).with_context(|| {
-                    format!(
-                        "failed to encode value for cold shard {path}",
-                        path = abs_path.display()
-                    )
-                })?;
-                let mut file = BufWriter::new(fs::File::create(&abs_path).wrap_err_with(|| {
-                    format!(
-                        "failed to open cold shard {path} for writing",
-                        path = abs_path.display()
-                    )
-                })?);
-                file.write_all(&payload).wrap_err_with(|| {
-                    format!(
-                        "failed to persist cold shard {path}",
-                        path = abs_path.display()
-                    )
-                })?;
-                file.flush().wrap_err_with(|| {
-                    format!(
-                        "failed to flush cold shard {path}",
-                        path = abs_path.display()
-                    )
-                })?;
-                file.get_ref().sync_all().wrap_err_with(|| {
-                    format!(
-                        "failed to sync cold shard {path}",
-                        path = abs_path.display()
-                    )
-                })?;
-                payload.len() as u64
-            };
-            cold_bytes_total = cold_bytes_total.saturating_add(payload_len);
-            if reused {
-                cold_reused_entries = cold_reused_entries.saturating_add(1);
-                cold_reused_bytes = cold_reused_bytes.saturating_add(payload_len);
-            }
-            if let Some(entry) = plan.manifest.cold_entries.get_mut(cold.manifest_index) {
-                entry.spill_bytes = Some(payload_len);
-            }
-            if let Some(meta) = self.entries.get_mut(&cold.entry.id) {
-                meta.last_cold_snapshot = plan.manifest.snapshot_index;
-                meta.last_cold_rel_path = Some(cold.rel_path.clone());
-            }
-            for dir in parent_dirs {
-                dirs_to_sync.insert(dir);
-            }
-        }
-
-        plan.manifest.cold_bytes_total = cold_bytes_total;
-        plan.manifest.cold_reused_entries = cold_reused_entries;
-        plan.manifest.cold_reused_bytes = cold_reused_bytes;
-
-        for dir in dirs_to_sync {
-            Self::sync_dir(&dir).wrap_err_with(|| {
-                format!(
-                    "failed to sync cold shard directory {path}",
-                    path = dir.display()
-                )
-            })?;
-        }
-
-        Self::write_manifest(&staging_dir, &plan.manifest)?;
-        Self::sync_dir(&staging_dir).wrap_err_with(|| {
-            format!(
-                "failed to sync staging directory {path}",
-                path = staging_dir.display()
-            )
-        })?;
-
-        let backup = if plan.snapshot_dir.exists() {
-            let backup_path = plan.snapshot_dir.with_extension("bak");
-            if backup_path.exists() {
-                fs::remove_dir_all(&backup_path).wrap_err_with(|| {
-                    format!(
-                        "failed to clear previous backup {path}",
-                        path = backup_path.display()
-                    )
-                })?;
-            }
-            fs::rename(&plan.snapshot_dir, &backup_path).wrap_err_with(|| {
-                format!(
-                    "failed to move existing snapshot to backup {path}",
-                    path = backup_path.display()
-                )
-            })?;
-            Some(backup_path)
-        } else {
-            None
-        };
-
-        fs::rename(&staging_dir, &plan.snapshot_dir).wrap_err_with(|| {
-            format!(
-                "failed to promote staging snapshot into place at {path}",
-                path = plan.snapshot_dir.display()
-            )
-        })?;
-
-        Self::sync_dir(&plan.snapshot_dir).wrap_err_with(|| {
-            format!(
-                "failed to sync snapshot directory {path}",
-                path = plan.snapshot_dir.display()
-            )
-        })?;
-        if let Some(parent) = plan.snapshot_dir.parent() {
-            Self::sync_dir(parent).wrap_err_with(|| {
-                format!(
-                    "failed to sync snapshot parent {path}",
-                    path = parent.display()
-                )
-            })?;
-        }
-        if let Some(backup_path) = backup {
-            if let Err(err) = fs::remove_dir_all(&backup_path) {
-                iroha_logger::warn!(
-                    ?err,
-                    path = %backup_path.display(),
-                    "tiered-state: failed to remove snapshot backup directory"
-                );
-            }
-        }
-
-        self.last_manifest = Some(plan.manifest);
-        self.prune_old_snapshots(&plan.root)?;
-        self.prune_to_cold_bytes(&plan.root)?;
-
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn execute_snapshot_plan_with_payload(
+    fn execute_snapshot_plan(
         &mut self,
         mut plan: TieredSnapshotPlan,
-        payloads: &BTreeMap<TieredEntryId, Vec<u8>>,
+        payload_source: SnapshotPayloadSource<'_>,
     ) -> Result<()> {
         self.ensure_cold_roots()
             .wrap_err("failed to prepare cold tier root directory")?;
@@ -1073,16 +889,28 @@ impl TieredStateBackend {
             let payload_len = if let Some(bytes) = payload_len {
                 bytes
             } else {
-                let payload = payloads.get(&cold.entry.id).ok_or_else(|| {
-                    eyre::eyre!("tiered-state: missing payload for {}", cold.entry.key)
-                })?;
+                let payload: Cow<'_, [u8]> = match payload_source {
+                    SnapshotPayloadSource::World(world) => {
+                        Cow::Owned(cold.entry.encode_value(world).with_context(|| {
+                            format!(
+                                "failed to encode value for cold shard {path}",
+                                path = abs_path.display()
+                            )
+                        })?)
+                    }
+                    SnapshotPayloadSource::Encoded(payloads) => {
+                        Cow::Borrowed(payloads.get(&cold.entry.id).ok_or_else(|| {
+                            eyre::eyre!("tiered-state: missing payload for {}", cold.entry.key)
+                        })?)
+                    }
+                };
                 let mut file = BufWriter::new(fs::File::create(&abs_path).wrap_err_with(|| {
                     format!(
                         "failed to open cold shard {path} for writing",
                         path = abs_path.display()
                     )
                 })?);
-                file.write_all(payload).wrap_err_with(|| {
+                file.write_all(payload.as_ref()).wrap_err_with(|| {
                     format!(
                         "failed to persist cold shard {path}",
                         path = abs_path.display()
@@ -5330,7 +5158,7 @@ mod tests {
         proof::{ProofAttachment, ProofAttachmentList, ProofBox, VerifyingKeyId},
     };
     use nonzero_ext::nonzero;
-    use tempfile::tempdir;
+    use tempfile::{TempDir, tempdir};
 
     use super::*;
 
@@ -5556,6 +5384,268 @@ mod tests {
         }
     }
 
+    fn temp_backend(
+        hot_retained_keys: usize,
+        hot_retained_bytes: u64,
+        hot_retained_grace_snapshots: u64,
+        max_snapshots: usize,
+        max_cold_bytes: u64,
+    ) -> (TempDir, TieredStateBackend) {
+        let temp = tempdir().expect("tmpdir");
+        let backend = TieredStateBackend::new(
+            true,
+            hot_retained_keys,
+            hot_retained_bytes,
+            hot_retained_grace_snapshots,
+            Some(temp.path().to_path_buf()),
+            None,
+            max_snapshots,
+            max_cold_bytes,
+        );
+        (temp, backend)
+    }
+
+    fn world_with_two_qcs() -> (World, Qc, Qc) {
+        let mut world = World::default();
+        let qc1 = dummy_qc(1);
+        let qc2 = dummy_qc(2);
+        world.commit_qcs.insert(qc1.subject_block_hash, qc1.clone());
+        world.commit_qcs.insert(qc2.subject_block_hash, qc2.clone());
+        (world, qc1, qc2)
+    }
+
+    fn record_snapshot(backend: &mut TieredStateBackend, world: &World, context: &str) {
+        backend.record_world_snapshot(world).expect(context);
+    }
+
+    fn manifest_index(backend: &TieredStateBackend, context: &str) -> u64 {
+        backend.last_manifest().expect(context).snapshot_index
+    }
+
+    fn read_cold_qc(
+        backend: &TieredStateBackend,
+        snapshot_index: u64,
+        entry: &TieredManifestEntry,
+    ) -> Qc {
+        let encoded = backend
+            .read_cold_payload(snapshot_index, entry)
+            .expect("read cold payload")
+            .expect("payload present");
+        json::from_slice(&encoded).expect("cold payload decodes")
+    }
+
+    fn snapshot_indices(root: &Path) -> Vec<u64> {
+        let mut snapshots = fs::read_dir(root)
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                TieredStateBackend::parse_snapshot_dir_name(&entry.file_name())
+            })
+            .collect::<Vec<_>>();
+        snapshots.sort_unstable();
+        snapshots
+    }
+
+    fn single_lane_config(alias: &str, context: &str) -> RuntimeLaneConfig {
+        let catalog = LaneCatalog::new(
+            nonzero!(1_u32),
+            vec![LaneConfig {
+                alias: alias.to_string(),
+                ..LaneConfig::default()
+            }],
+        )
+        .expect(context);
+        RuntimeLaneConfig::from_catalog(&catalog)
+    }
+
+    #[derive(Clone, Copy)]
+    enum QcSnapshotUpdate {
+        Diff,
+        Payload,
+    }
+
+    fn assert_qc_snapshot_updates_only_touched_entry(update: QcSnapshotUpdate) {
+        let (_temp, mut backend) = temp_backend(0, 0, 0, 0, 0);
+        let (mut world, qc1, qc2) = world_with_two_qcs();
+
+        record_snapshot(&mut backend, &world, "initial snapshot");
+        let snapshot1 = manifest_index(&backend, "manifest recorded");
+
+        let mut qc1_updated = qc1.clone();
+        qc1_updated.view = qc1_updated.view.saturating_add(1);
+        match update {
+            QcSnapshotUpdate::Diff => {
+                world.commit_qcs.insert(qc1.subject_block_hash, qc1_updated);
+                let mut diff = TieredSnapshotDiff::default();
+                diff.push(TieredKeyHandle::CommitQc(qc1.subject_block_hash));
+                backend
+                    .record_world_snapshot_with_diff(&world, &diff)
+                    .expect("diff snapshot");
+            }
+            QcSnapshotUpdate::Payload => {
+                world
+                    .commit_qcs
+                    .insert(qc1.subject_block_hash, qc1_updated.clone());
+                let mut payload = TieredSnapshotPayload::default();
+                payload.push_value(
+                    TieredKeyHandle::CommitQc(qc1.subject_block_hash),
+                    Some(qc1_updated),
+                );
+                backend
+                    .record_world_snapshot_with_payload(&payload)
+                    .expect("payload snapshot");
+            }
+        }
+        let manifest = backend.last_manifest().expect("manifest recorded");
+        let qc1_key = TieredKeyHandle::CommitQc(qc1.subject_block_hash)
+            .encode_key()
+            .expect("qc1 key encode");
+        let qc2_key = TieredKeyHandle::CommitQc(qc2.subject_block_hash)
+            .encode_key()
+            .expect("qc2 key encode");
+        let mut entries = manifest.hot_entries.iter().chain(&manifest.cold_entries);
+        let entry1 = entries
+            .clone()
+            .find(|entry| entry.key_payload == qc1_key)
+            .expect("qc1 entry present");
+        let entry2 = entries
+            .find(|entry| entry.key_payload == qc2_key)
+            .expect("qc2 entry present");
+
+        assert_eq!(entry1.last_mutated_snapshot, manifest.snapshot_index);
+        assert_eq!(entry2.last_mutated_snapshot, snapshot1);
+    }
+
+    enum SccpSnapshotCase {
+        OutboundPending(SccpOutboundMessageKeyV1),
+        OutboundProof(SccpOutboundMessageKeyV1, SccpOutboundProofRecordV1),
+        InboundMessage(SccpInboundMessageKeyV1, SccpInboundMessageRecordV1),
+    }
+
+    fn assert_sccp_snapshot_entry(
+        backend: &mut TieredStateBackend,
+        world: &World,
+        case: SccpSnapshotCase,
+    ) {
+        let snapshot_context = match &case {
+            SccpSnapshotCase::OutboundPending(_) => "snapshot with SCCP outbound outbox",
+            SccpSnapshotCase::OutboundProof(_, _) => {
+                "snapshot with SCCP outbound proof replay entry"
+            }
+            SccpSnapshotCase::InboundMessage(_, _) => "snapshot with SCCP inbound replay entry",
+        };
+        record_snapshot(backend, world, snapshot_context);
+        let (handle, segment, key_context, entry_context) = match &case {
+            SccpSnapshotCase::OutboundPending(key) => (
+                TieredKeyHandle::SccpOutboundMessage(key.clone()),
+                TieredSegment::SccpOutboundPendingMessages,
+                "SCCP outbound key encodes",
+                "SCCP outbound replay key should be snapshotted",
+            ),
+            SccpSnapshotCase::OutboundProof(key, _) => (
+                TieredKeyHandle::SccpOutboundProof(key.clone()),
+                TieredSegment::SccpOutboundProofs,
+                "SCCP outbound proof key encodes",
+                "SCCP outbound proof replay key should be snapshotted",
+            ),
+            SccpSnapshotCase::InboundMessage(key, _) => (
+                TieredKeyHandle::SccpInboundMessage(key.clone()),
+                TieredSegment::SccpInboundMessages,
+                "SCCP inbound key encodes",
+                "SCCP inbound replay key should be snapshotted",
+            ),
+        };
+        let manifest = backend.last_manifest().expect("manifest recorded");
+        let key_payload = handle.encode_key().expect(key_context);
+        let entry = manifest
+            .hot_entries
+            .iter()
+            .chain(&manifest.cold_entries)
+            .find(|entry| entry.segment == segment && entry.key_payload.as_slice() == key_payload)
+            .expect(entry_context);
+
+        assert_eq!(entry.last_present_snapshot, manifest.snapshot_index);
+        assert_eq!(entry.last_mutated_snapshot, manifest.snapshot_index);
+        match case {
+            SccpSnapshotCase::OutboundPending(_) => {}
+            SccpSnapshotCase::OutboundProof(_, record) => {
+                assert_eq!(
+                    entry.value_size_bytes,
+                    MeasuredBytes::measured_bytes(&record)
+                );
+            }
+            SccpSnapshotCase::InboundMessage(_, record) => {
+                assert_eq!(
+                    entry.value_size_bytes,
+                    MeasuredBytes::measured_bytes(&record)
+                );
+            }
+        }
+    }
+
+    fn manifest_entry(
+        manifest: &TieredSnapshotManifest,
+        segment: TieredSegment,
+        key_payload: &[u8],
+        context: &str,
+    ) -> TieredManifestEntry {
+        manifest
+            .hot_entries
+            .iter()
+            .chain(&manifest.cold_entries)
+            .find(|entry| entry.segment == segment && entry.key_payload == key_payload)
+            .cloned()
+            .expect(context)
+    }
+
+    fn manifest_entry_is_removed(
+        manifest: &TieredSnapshotManifest,
+        segment: TieredSegment,
+        key_payload: &[u8],
+    ) -> bool {
+        manifest
+            .hot_entries
+            .iter()
+            .chain(&manifest.cold_entries)
+            .all(|entry| entry.segment != segment || entry.key_payload.as_slice() != key_payload)
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReconfiguredRoot {
+        Cold,
+        Da,
+    }
+
+    fn assert_root_reconfigure_clears_entries(root_kind: ReconfiguredRoot) {
+        let temp = tempdir().expect("tmpdir");
+        let initial_root = match root_kind {
+            ReconfiguredRoot::Cold => temp.path().to_path_buf(),
+            ReconfiguredRoot::Da => temp.path().join("da"),
+        };
+        let (cold_root, da_root) = match root_kind {
+            ReconfiguredRoot::Cold => (Some(initial_root), None),
+            ReconfiguredRoot::Da => (None, Some(initial_root)),
+        };
+        let mut backend = TieredStateBackend::new(true, 1, 0, 0, cold_root, da_root, 0, 0);
+        let mut world = World::default();
+        let qc = dummy_qc(1);
+        world.commit_qcs.insert(qc.subject_block_hash, qc);
+
+        record_snapshot(&mut backend, &world, "snapshot recorded");
+        assert!(!backend.entries.is_empty());
+
+        let new_root = tempdir().expect("tmpdir");
+        let (cold_root, da_root) = match root_kind {
+            ReconfiguredRoot::Cold => (Some(new_root.path().to_path_buf()), None),
+            ReconfiguredRoot::Da => (None, Some(new_root.path().to_path_buf())),
+        };
+        backend.reconfigure(true, 1, 0, 0, cold_root, da_root, 0, 0);
+
+        assert!(backend.entries.is_empty());
+        assert_eq!(backend.snapshot_counter, 0);
+        assert!(backend.last_manifest().is_none());
+    }
+
     #[test]
     fn snapshot_failure_leaves_existing_snapshot_intact() {
         let temp = tempdir().expect("tmpdir");
@@ -5589,7 +5679,8 @@ mod tests {
         let staging_path = plan.snapshot_dir.with_extension("staging");
         fs::write(&staging_path, b"block staging dir creation").expect("write staging file");
 
-        let result = backend.execute_snapshot_plan(plan, &World::default());
+        let world = World::default();
+        let result = backend.execute_snapshot_plan(plan, SnapshotPayloadSource::World(&world));
         assert!(
             result.is_err(),
             "expected staging collision to fail snapshot"
@@ -5635,13 +5726,8 @@ mod tests {
             .contract_code_upload_chunks
             .insert(chunk_key.clone(), final_chunk.clone());
 
-        backend
-            .record_world_snapshot(&world)
-            .expect("persist partial upload snapshot");
-        let snapshot_index = backend
-            .last_manifest()
-            .expect("snapshot manifest recorded")
-            .snapshot_index;
+        record_snapshot(&mut backend, &world, "persist partial upload snapshot");
+        let snapshot_index = manifest_index(&backend, "snapshot manifest recorded");
         drop(backend);
 
         let snapshot_dir = root.join(format!("{snapshot_index:020}"));
@@ -5744,13 +5830,8 @@ mod tests {
             .contract_alias_bindings
             .insert(contract_address.clone(), contract_binding.clone());
 
-        backend
-            .record_world_snapshot(&world)
-            .expect("persist alias binding snapshot");
-        let snapshot_index = backend
-            .last_manifest()
-            .expect("snapshot manifest recorded")
-            .snapshot_index;
+        record_snapshot(&mut backend, &world, "persist alias binding snapshot");
+        let snapshot_index = manifest_index(&backend, "snapshot manifest recorded");
         drop(backend);
 
         let snapshot_dir = root.join(format!("{snapshot_index:020}"));
@@ -5797,19 +5878,10 @@ mod tests {
 
     #[test]
     fn persists_cold_entries_and_prunes_old_snapshots() {
-        let temp = tempdir().expect("tmpdir");
-        let mut backend =
-            TieredStateBackend::new(true, 1, 0, 0, Some(temp.path().to_path_buf()), None, 1, 0);
-        let mut world = World::default();
+        let (temp, mut backend) = temp_backend(1, 0, 0, 1, 0);
+        let (mut world, qc1, qc2) = world_with_two_qcs();
 
-        let qc1 = dummy_qc(1);
-        let qc2 = dummy_qc(2);
-        world.commit_qcs.insert(qc1.subject_block_hash, qc1.clone());
-        world.commit_qcs.insert(qc2.subject_block_hash, qc2.clone());
-
-        backend
-            .record_world_snapshot(&world)
-            .expect("first snapshot");
+        record_snapshot(&mut backend, &world, "first snapshot");
         let manifest = backend.last_manifest().expect("manifest recorded");
         assert_eq!(manifest.total_entries, 2);
         assert_eq!(manifest.cold_entries.len(), 1);
@@ -5846,9 +5918,7 @@ mod tests {
             .commit_qcs
             .insert(updated.subject_block_hash, updated.clone());
 
-        backend
-            .record_world_snapshot(&world)
-            .expect("second snapshot");
+        record_snapshot(&mut backend, &world, "second snapshot");
         let manifest2 = backend.last_manifest().expect("manifest recorded");
         assert_eq!(manifest2.total_entries, 2);
         assert_eq!(manifest2.cold_entries.len(), 1);
@@ -5863,61 +5933,12 @@ mod tests {
 
     #[test]
     fn record_world_snapshot_with_diff_updates_touched_entries() {
-        let temp = tempdir().expect("tmpdir");
-        let mut backend =
-            TieredStateBackend::new(true, 0, 0, 0, Some(temp.path().to_path_buf()), None, 0, 0);
-        let mut world = World::default();
-
-        let qc1 = dummy_qc(1);
-        let qc2 = dummy_qc(2);
-        world.commit_qcs.insert(qc1.subject_block_hash, qc1.clone());
-        world.commit_qcs.insert(qc2.subject_block_hash, qc2.clone());
-
-        backend
-            .record_world_snapshot(&world)
-            .expect("initial snapshot");
-        let snapshot1 = backend
-            .last_manifest()
-            .expect("manifest recorded")
-            .snapshot_index;
-
-        let mut qc1_updated = qc1.clone();
-        qc1_updated.view = qc1_updated.view.saturating_add(1);
-        world.commit_qcs.insert(qc1.subject_block_hash, qc1_updated);
-
-        let mut diff = TieredSnapshotDiff::default();
-        diff.push(TieredKeyHandle::CommitQc(qc1.subject_block_hash));
-
-        backend
-            .record_world_snapshot_with_diff(&world, &diff)
-            .expect("diff snapshot");
-        let manifest = backend.last_manifest().expect("manifest recorded");
-
-        let qc1_key = TieredKeyHandle::CommitQc(qc1.subject_block_hash)
-            .encode_key()
-            .expect("qc1 key encode");
-        let qc2_key = TieredKeyHandle::CommitQc(qc2.subject_block_hash)
-            .encode_key()
-            .expect("qc2 key encode");
-
-        let mut entries = manifest.hot_entries.iter().chain(&manifest.cold_entries);
-        let entry1 = entries
-            .clone()
-            .find(|entry| entry.key_payload == qc1_key)
-            .expect("qc1 entry present");
-        let entry2 = entries
-            .find(|entry| entry.key_payload == qc2_key)
-            .expect("qc2 entry present");
-
-        assert_eq!(entry1.last_mutated_snapshot, manifest.snapshot_index);
-        assert_eq!(entry2.last_mutated_snapshot, snapshot1);
+        assert_qc_snapshot_updates_only_touched_entry(QcSnapshotUpdate::Diff);
     }
 
     #[test]
     fn record_world_snapshot_includes_sccp_outbound_pending_messages() {
-        let temp = tempdir().expect("tmpdir");
-        let mut backend =
-            TieredStateBackend::new(true, 0, 0, 0, Some(temp.path().to_path_buf()), None, 0, 0);
+        let (_temp, mut backend) = temp_backend(0, 0, 0, 0, 0);
         let mut world = World::default();
         let exact = iroha_sccp::sccp_exact_outbound_test_fixture_v1();
         let key = iroha_data_model::bridge::SccpOutboundMessageKeyV1 {
@@ -5941,72 +5962,30 @@ mod tests {
             .insert(key.clone(), record);
         world.sccp_outbound_pending_usage = mv::cell::Cell::new(usage);
 
-        backend
-            .record_world_snapshot(&world)
-            .expect("snapshot with SCCP outbound outbox");
-        let manifest = backend.last_manifest().expect("manifest recorded");
-        let key_payload = TieredKeyHandle::SccpOutboundMessage(key)
-            .encode_key()
-            .expect("SCCP outbound key encodes");
-        let entry = manifest
-            .hot_entries
-            .iter()
-            .chain(&manifest.cold_entries)
-            .find(|entry| {
-                entry.segment == TieredSegment::SccpOutboundPendingMessages
-                    && entry.key_payload == key_payload
-            })
-            .expect("SCCP outbound replay key should be snapshotted");
-
-        assert_eq!(entry.last_present_snapshot, manifest.snapshot_index);
-        assert_eq!(entry.last_mutated_snapshot, manifest.snapshot_index);
+        assert_sccp_snapshot_entry(&mut backend, &world, SccpSnapshotCase::OutboundPending(key));
     }
 
     #[test]
     fn record_world_snapshot_includes_exact_lane_sccp_outbound_proofs() {
-        let temp = tempdir().expect("tmpdir");
-        let mut backend =
-            TieredStateBackend::new(true, 0, 0, 0, Some(temp.path().to_path_buf()), None, 0, 0);
+        let (_temp, mut backend) = temp_backend(0, 0, 0, 0, 0);
         let mut world = World::default();
         let (key, record) = sccp_outbound_proof_fixture();
         world.sccp_outbound_proofs.insert(key, record);
 
-        backend
-            .record_world_snapshot(&world)
-            .expect("snapshot with SCCP outbound proof replay entry");
-        let manifest = backend.last_manifest().expect("manifest recorded");
-        let key_payload = TieredKeyHandle::SccpOutboundProof(key)
-            .encode_key()
-            .expect("SCCP outbound proof key encodes");
-        let entry = manifest
-            .hot_entries
-            .iter()
-            .chain(&manifest.cold_entries)
-            .find(|entry| {
-                entry.segment == TieredSegment::SccpOutboundProofs
-                    && entry.key_payload == key_payload
-            })
-            .expect("SCCP outbound proof replay key should be snapshotted");
-
-        assert_eq!(entry.last_present_snapshot, manifest.snapshot_index);
-        assert_eq!(entry.last_mutated_snapshot, manifest.snapshot_index);
-        assert_eq!(
-            entry.value_size_bytes,
-            MeasuredBytes::measured_bytes(&record)
+        assert_sccp_snapshot_entry(
+            &mut backend,
+            &world,
+            SccpSnapshotCase::OutboundProof(key, record),
         );
     }
 
     #[test]
     fn payload_snapshot_updates_and_removes_sccp_outbound_proofs() {
-        let temp = tempdir().expect("tmpdir");
-        let mut backend =
-            TieredStateBackend::new(true, 0, 0, 0, Some(temp.path().to_path_buf()), None, 0, 0);
+        let (_temp, mut backend) = temp_backend(0, 0, 0, 0, 0);
         let mut world = World::default();
         let (key, record) = sccp_outbound_proof_fixture();
         world.sccp_outbound_proofs.insert(key, record);
-        backend
-            .record_world_snapshot(&world)
-            .expect("initial outbound proof snapshot");
+        record_snapshot(&mut backend, &world, "initial outbound proof snapshot");
 
         let updated = SccpOutboundProofRecordV1 {
             destination_proof_commitment: [0xB7; 32],
@@ -6024,15 +6003,12 @@ mod tests {
             .encode_key()
             .expect("outbound proof key encodes");
         let manifest = backend.last_manifest().expect("updated manifest");
-        let entry = manifest
-            .hot_entries
-            .iter()
-            .chain(&manifest.cold_entries)
-            .find(|entry| {
-                entry.segment == TieredSegment::SccpOutboundProofs
-                    && entry.key_payload == key_payload
-            })
-            .expect("updated outbound proof entry remains tracked");
+        let entry = manifest_entry(
+            manifest,
+            TieredSegment::SccpOutboundProofs,
+            &key_payload,
+            "updated outbound proof entry remains tracked",
+        );
         let expected_payload =
             norito::json::to_vec(&updated).expect("updated proof record encodes");
         assert_eq!(entry.value_hash_hex, hex::encode(sha256(&expected_payload)));
@@ -6045,63 +6021,32 @@ mod tests {
             .expect("outbound proof removal payload snapshot");
         let manifest = backend.last_manifest().expect("removal manifest");
         assert!(
-            manifest
-                .hot_entries
-                .iter()
-                .chain(&manifest.cold_entries)
-                .all(|entry| {
-                    entry.segment != TieredSegment::SccpOutboundProofs
-                        || entry.key_payload != key_payload
-                }),
+            manifest_entry_is_removed(manifest, TieredSegment::SccpOutboundProofs, &key_payload,),
             "removed outbound proof entry must leave the tiered manifest"
         );
     }
 
     #[test]
     fn record_world_snapshot_includes_exact_lane_sccp_inbound_messages() {
-        let temp = tempdir().expect("tmpdir");
-        let mut backend =
-            TieredStateBackend::new(true, 0, 0, 0, Some(temp.path().to_path_buf()), None, 0, 0);
+        let (_temp, mut backend) = temp_backend(0, 0, 0, 0, 0);
         let mut world = World::default();
         let (key, record) = sccp_inbound_fixture();
         world.sccp_inbound_messages.insert(key, record);
 
-        backend
-            .record_world_snapshot(&world)
-            .expect("snapshot with SCCP inbound replay entry");
-        let manifest = backend.last_manifest().expect("manifest recorded");
-        let key_payload = TieredKeyHandle::SccpInboundMessage(key)
-            .encode_key()
-            .expect("SCCP inbound key encodes");
-        let entry = manifest
-            .hot_entries
-            .iter()
-            .chain(&manifest.cold_entries)
-            .find(|entry| {
-                entry.segment == TieredSegment::SccpInboundMessages
-                    && entry.key_payload == key_payload
-            })
-            .expect("SCCP inbound replay key should be snapshotted");
-
-        assert_eq!(entry.last_present_snapshot, manifest.snapshot_index);
-        assert_eq!(entry.last_mutated_snapshot, manifest.snapshot_index);
-        assert_eq!(
-            entry.value_size_bytes,
-            MeasuredBytes::measured_bytes(&record)
+        assert_sccp_snapshot_entry(
+            &mut backend,
+            &world,
+            SccpSnapshotCase::InboundMessage(key, record),
         );
     }
 
     #[test]
     fn payload_snapshot_updates_and_removes_sccp_inbound_entries() {
-        let temp = tempdir().expect("tmpdir");
-        let mut backend =
-            TieredStateBackend::new(true, 0, 0, 0, Some(temp.path().to_path_buf()), None, 0, 0);
+        let (_temp, mut backend) = temp_backend(0, 0, 0, 0, 0);
         let mut world = World::default();
         let (key, record) = sccp_inbound_fixture();
         world.sccp_inbound_messages.insert(key, record);
-        backend
-            .record_world_snapshot(&world)
-            .expect("initial inbound snapshot");
+        record_snapshot(&mut backend, &world, "initial inbound snapshot");
 
         let updated = SccpInboundMessageRecordV1 {
             anchor_interval_height: record.anchor_interval_height + 1,
@@ -6121,15 +6066,12 @@ mod tests {
         let key_payload = TieredKeyHandle::SccpInboundMessage(key)
             .encode_key()
             .expect("inbound key encodes");
-        let entry = manifest
-            .hot_entries
-            .iter()
-            .chain(&manifest.cold_entries)
-            .find(|entry| {
-                entry.segment == TieredSegment::SccpInboundMessages
-                    && entry.key_payload == key_payload
-            })
-            .expect("updated inbound entry remains tracked");
+        let entry = manifest_entry(
+            manifest,
+            TieredSegment::SccpInboundMessages,
+            &key_payload,
+            "updated inbound entry remains tracked",
+        );
         let expected_payload = norito::json::to_vec(&updated).expect("updated record encodes");
         assert_eq!(entry.value_hash_hex, hex::encode(sha256(&expected_payload)));
         assert_eq!(entry.last_mutated_snapshot, manifest.snapshot_index);
@@ -6144,88 +6086,25 @@ mod tests {
             .expect("inbound removal payload snapshot");
         let manifest = backend.last_manifest().expect("removal manifest");
         assert!(
-            manifest
-                .hot_entries
-                .iter()
-                .chain(&manifest.cold_entries)
-                .all(|entry| {
-                    entry.segment != TieredSegment::SccpInboundMessages
-                        || entry.key_payload != key_payload
-                }),
+            manifest_entry_is_removed(manifest, TieredSegment::SccpInboundMessages, &key_payload,),
             "removed inbound replay entry must leave the tiered manifest"
         );
     }
 
     #[test]
     fn record_world_snapshot_with_payload_updates_touched_entries() {
-        let temp = tempdir().expect("tmpdir");
-        let mut backend =
-            TieredStateBackend::new(true, 0, 0, 0, Some(temp.path().to_path_buf()), None, 0, 0);
-        let mut world = World::default();
-
-        let qc1 = dummy_qc(1);
-        let qc2 = dummy_qc(2);
-        world.commit_qcs.insert(qc1.subject_block_hash, qc1.clone());
-        world.commit_qcs.insert(qc2.subject_block_hash, qc2.clone());
-
-        backend
-            .record_world_snapshot(&world)
-            .expect("initial snapshot");
-        let snapshot1 = backend
-            .last_manifest()
-            .expect("manifest recorded")
-            .snapshot_index;
-
-        let mut qc1_updated = qc1.clone();
-        qc1_updated.view = qc1_updated.view.saturating_add(1);
-        world
-            .commit_qcs
-            .insert(qc1.subject_block_hash, qc1_updated.clone());
-
-        let mut payload = TieredSnapshotPayload::default();
-        payload.push_value(
-            TieredKeyHandle::CommitQc(qc1.subject_block_hash),
-            Some(qc1_updated),
-        );
-
-        backend
-            .record_world_snapshot_with_payload(&payload)
-            .expect("payload snapshot");
-        let manifest = backend.last_manifest().expect("manifest recorded");
-
-        let qc1_key = TieredKeyHandle::CommitQc(qc1.subject_block_hash)
-            .encode_key()
-            .expect("qc1 key encode");
-        let qc2_key = TieredKeyHandle::CommitQc(qc2.subject_block_hash)
-            .encode_key()
-            .expect("qc2 key encode");
-
-        let mut entries = manifest.hot_entries.iter().chain(&manifest.cold_entries);
-        let entry1 = entries
-            .clone()
-            .find(|entry| entry.key_payload == qc1_key)
-            .expect("qc1 entry present");
-        let entry2 = entries
-            .find(|entry| entry.key_payload == qc2_key)
-            .expect("qc2 entry present");
-
-        assert_eq!(entry1.last_mutated_snapshot, manifest.snapshot_index);
-        assert_eq!(entry2.last_mutated_snapshot, snapshot1);
+        assert_qc_snapshot_updates_only_touched_entry(QcSnapshotUpdate::Payload);
     }
 
     #[test]
     fn record_world_snapshot_with_payload_keeps_unspillable_entries_hot() {
-        let temp = tempdir().expect("tmpdir");
-        let mut backend =
-            TieredStateBackend::new(true, 1, 0, 0, Some(temp.path().to_path_buf()), None, 0, 0);
+        let (_temp, mut backend) = temp_backend(1, 0, 0, 0, 0);
         let mut world = World::default();
 
         let qc1 = dummy_qc(1);
         world.commit_qcs.insert(qc1.subject_block_hash, qc1.clone());
 
-        backend
-            .record_world_snapshot(&world)
-            .expect("initial snapshot");
+        record_snapshot(&mut backend, &world, "initial snapshot");
 
         let qc2 = dummy_qc(2);
         world.commit_qcs.insert(qc2.subject_block_hash, qc2.clone());
@@ -6247,16 +6126,9 @@ mod tests {
         let temp = tempdir().expect("tmpdir");
         let da_root = temp.path().join("da");
         let mut backend = TieredStateBackend::new(true, 1, 0, 0, None, Some(da_root.clone()), 0, 0);
-        let mut world = World::default();
+        let (world, qc1, qc2) = world_with_two_qcs();
 
-        let qc1 = dummy_qc(1);
-        let qc2 = dummy_qc(2);
-        world.commit_qcs.insert(qc1.subject_block_hash, qc1.clone());
-        world.commit_qcs.insert(qc2.subject_block_hash, qc2.clone());
-
-        backend
-            .record_world_snapshot(&world)
-            .expect("snapshot recorded");
+        record_snapshot(&mut backend, &world, "snapshot recorded");
         let manifest = backend.last_manifest().expect("manifest recorded");
         assert_eq!(manifest.total_entries, 2);
         assert_eq!(manifest.cold_entries.len(), 1);
@@ -6275,11 +6147,7 @@ mod tests {
             "cold payload should be stored under da root"
         );
 
-        let encoded = backend
-            .read_cold_payload(manifest.snapshot_index, cold_entry)
-            .expect("read cold payload")
-            .expect("payload present");
-        let decoded: Qc = json::from_slice(&encoded).expect("cold payload decodes");
+        let decoded = read_cold_qc(&backend, manifest.snapshot_index, cold_entry);
         assert!(decoded == qc1 || decoded == qc2);
     }
 
@@ -6298,16 +6166,9 @@ mod tests {
             0,
             1,
         );
-        let mut world = World::default();
+        let (mut world, qc1, qc2) = world_with_two_qcs();
 
-        let qc1 = dummy_qc(1);
-        let qc2 = dummy_qc(2);
-        world.commit_qcs.insert(qc1.subject_block_hash, qc1.clone());
-        world.commit_qcs.insert(qc2.subject_block_hash, qc2.clone());
-
-        backend
-            .record_world_snapshot(&world)
-            .expect("first snapshot");
+        record_snapshot(&mut backend, &world, "first snapshot");
         let manifest1 = backend.last_manifest().expect("manifest recorded").clone();
         assert!(
             !manifest1.cold_entries.is_empty(),
@@ -6319,13 +6180,8 @@ mod tests {
         updated.view = 99;
         world.commit_qcs.insert(updated.subject_block_hash, updated);
 
-        backend
-            .record_world_snapshot(&world)
-            .expect("second snapshot");
-        let second_index = backend
-            .last_manifest()
-            .expect("manifest recorded")
-            .snapshot_index;
+        record_snapshot(&mut backend, &world, "second snapshot");
+        let second_index = manifest_index(&backend, "manifest recorded");
         assert_ne!(first_index, second_index);
 
         let cold_dir = cold_root.join(format!("{first_index:020}"));
@@ -6344,11 +6200,7 @@ mod tests {
             .spill_path
             .as_ref()
             .expect("cold entry has spill path");
-        let encoded = backend
-            .read_cold_payload(first_index, cold_entry)
-            .expect("read cold payload")
-            .expect("payload present");
-        let decoded: Qc = json::from_slice(&encoded).expect("cold payload decodes");
+        let decoded = read_cold_qc(&backend, first_index, cold_entry);
         assert!(decoded == qc1 || decoded == qc2);
 
         let rehydrated_path = cold_root
@@ -6375,18 +6227,11 @@ mod tests {
             0,
             0,
         );
-        let mut world = World::default();
-
-        let qc1 = dummy_qc(1);
-        let qc2 = dummy_qc(2);
+        let (world, qc1, qc2) = world_with_two_qcs();
         let qc1_hash = qc1.subject_block_hash;
         let qc2_hash = qc2.subject_block_hash;
-        world.commit_qcs.insert(qc1_hash, qc1);
-        world.commit_qcs.insert(qc2_hash, qc2);
 
-        backend
-            .record_world_snapshot(&world)
-            .expect("snapshot recorded");
+        record_snapshot(&mut backend, &world, "snapshot recorded");
         let manifest = backend.last_manifest().expect("manifest recorded");
         let cold_entry = &manifest.cold_entries[0];
         let spill_path = cold_entry
@@ -6406,11 +6251,7 @@ mod tests {
         fs::copy(&cold_payload_path, &da_payload_path).expect("cold payload copied to DA root");
         fs::remove_file(&cold_payload_path).expect("cold payload evicted");
 
-        let encoded = backend
-            .read_cold_payload(manifest.snapshot_index, cold_entry)
-            .expect("read cold payload")
-            .expect("payload present");
-        let decoded: Qc = json::from_slice(&encoded).expect("cold payload decodes");
+        let decoded = read_cold_qc(&backend, manifest.snapshot_index, cold_entry);
         assert!(decoded.subject_block_hash == qc1_hash || decoded.subject_block_hash == qc2_hash);
         assert!(
             cold_payload_path.exists(),
@@ -6420,19 +6261,10 @@ mod tests {
 
     #[test]
     fn hot_byte_budget_demotes_entries_to_cold() {
-        let temp = tempdir().expect("tmpdir");
-        let mut backend =
-            TieredStateBackend::new(true, 0, 1, 0, Some(temp.path().to_path_buf()), None, 0, 0);
-        let mut world = World::default();
+        let (_temp, mut backend) = temp_backend(0, 1, 0, 0, 0);
+        let (world, _qc1, _qc2) = world_with_two_qcs();
 
-        let qc1 = dummy_qc(1);
-        let qc2 = dummy_qc(2);
-        world.commit_qcs.insert(qc1.subject_block_hash, qc1);
-        world.commit_qcs.insert(qc2.subject_block_hash, qc2);
-
-        backend
-            .record_world_snapshot(&world)
-            .expect("snapshot recorded");
+        record_snapshot(&mut backend, &world, "snapshot recorded");
         let manifest = backend.last_manifest().expect("manifest recorded");
         assert!(!manifest.cold_entries.is_empty());
         assert!(
@@ -6443,19 +6275,10 @@ mod tests {
 
     #[test]
     fn hot_grace_snapshots_keep_recent_hot_entry() {
-        let temp = tempdir().expect("tmpdir");
-        let mut backend =
-            TieredStateBackend::new(true, 1, 0, 1, Some(temp.path().to_path_buf()), None, 0, 0);
-        let mut world = World::default();
+        let (_temp, mut backend) = temp_backend(1, 0, 1, 0, 0);
+        let (mut world, qc1, qc2) = world_with_two_qcs();
 
-        let qc1 = dummy_qc(1);
-        let qc2 = dummy_qc(2);
-        world.commit_qcs.insert(qc1.subject_block_hash, qc1.clone());
-        world.commit_qcs.insert(qc2.subject_block_hash, qc2.clone());
-
-        backend
-            .record_world_snapshot(&world)
-            .expect("first snapshot");
+        record_snapshot(&mut backend, &world, "first snapshot");
         let manifest = backend.last_manifest().expect("manifest recorded");
         assert_eq!(manifest.hot_entries.len(), 1);
 
@@ -6476,9 +6299,7 @@ mod tests {
         updated.view = 99;
         world.commit_qcs.insert(updated.subject_block_hash, updated);
 
-        backend
-            .record_world_snapshot(&world)
-            .expect("second snapshot");
+        record_snapshot(&mut backend, &world, "second snapshot");
         let manifest2 = backend.last_manifest().expect("manifest recorded");
         let hot_hash2 = manifest2.hot_entries[0].key_hash_hex.clone();
 
@@ -6487,24 +6308,13 @@ mod tests {
 
     #[test]
     fn hot_grace_allows_budget_overflow_for_previous_hot_entries() {
-        let temp = tempdir().expect("tmpdir");
-        let mut backend =
-            TieredStateBackend::new(true, 2, 0, 1, Some(temp.path().to_path_buf()), None, 0, 0);
-        let mut world = World::default();
+        let (temp, mut backend) = temp_backend(2, 0, 1, 0, 0);
+        let (world, _qc1, _qc2) = world_with_two_qcs();
 
-        let qc1 = dummy_qc(1);
-        let qc2 = dummy_qc(2);
-        world.commit_qcs.insert(qc1.subject_block_hash, qc1);
-        world.commit_qcs.insert(qc2.subject_block_hash, qc2);
-
-        backend
-            .record_world_snapshot(&world)
-            .expect("first snapshot");
+        record_snapshot(&mut backend, &world, "first snapshot");
 
         backend.reconfigure(true, 1, 0, 1, Some(temp.path().to_path_buf()), None, 0, 0);
-        backend
-            .record_world_snapshot(&world)
-            .expect("second snapshot");
+        record_snapshot(&mut backend, &world, "second snapshot");
 
         let manifest = backend.last_manifest().expect("manifest recorded");
         assert_eq!(manifest.hot_entries.len(), 2);
@@ -6513,30 +6323,14 @@ mod tests {
 
     #[test]
     fn tiered_backend_reports_budget_limits_and_cold_bytes() {
-        let temp = tempdir().expect("tmpdir");
-        let mut backend = TieredStateBackend::new(
-            true,
-            1,
-            256,
-            0,
-            Some(temp.path().to_path_buf()),
-            None,
-            0,
-            512,
-        );
+        let (_temp, mut backend) = temp_backend(1, 256, 0, 0, 512);
 
         assert_eq!(backend.hot_retained_bytes(), 256);
         assert_eq!(backend.max_cold_bytes(), 512);
 
-        let mut world = World::default();
-        let qc1 = dummy_qc(1);
-        let qc2 = dummy_qc(2);
-        world.commit_qcs.insert(qc1.subject_block_hash, qc1);
-        world.commit_qcs.insert(qc2.subject_block_hash, qc2);
+        let (world, _qc1, _qc2) = world_with_two_qcs();
 
-        backend
-            .record_world_snapshot(&world)
-            .expect("snapshot recorded");
+        record_snapshot(&mut backend, &world, "snapshot recorded");
         let manifest = backend.last_manifest().expect("manifest recorded");
         let cold_bytes = backend
             .cold_store_bytes()
@@ -6550,25 +6344,14 @@ mod tests {
 
     #[test]
     fn cold_payload_reuse_is_recorded_for_unchanged_entries() {
-        let temp = tempdir().expect("tmpdir");
-        let mut backend =
-            TieredStateBackend::new(true, 1, 0, 0, Some(temp.path().to_path_buf()), None, 0, 0);
-        let mut world = World::default();
+        let (_temp, mut backend) = temp_backend(1, 0, 0, 0, 0);
+        let (world, _qc1, _qc2) = world_with_two_qcs();
 
-        let qc1 = dummy_qc(1);
-        let qc2 = dummy_qc(2);
-        world.commit_qcs.insert(qc1.subject_block_hash, qc1);
-        world.commit_qcs.insert(qc2.subject_block_hash, qc2);
-
-        backend
-            .record_world_snapshot(&world)
-            .expect("first snapshot");
+        record_snapshot(&mut backend, &world, "first snapshot");
         let manifest = backend.last_manifest().expect("manifest recorded");
         assert_eq!(manifest.cold_reused_entries, 0);
 
-        backend
-            .record_world_snapshot(&world)
-            .expect("second snapshot");
+        record_snapshot(&mut backend, &world, "second snapshot");
         let manifest2 = backend.last_manifest().expect("manifest recorded");
         assert_eq!(manifest2.cold_reused_entries, 1);
         assert!(manifest2.cold_reused_bytes > 0);
@@ -6605,44 +6388,20 @@ mod tests {
 
     #[test]
     fn prune_snapshots_to_cold_byte_budget() {
-        let temp = tempdir().expect("tmpdir");
-        let mut backend =
-            TieredStateBackend::new(true, 1, 0, 0, Some(temp.path().to_path_buf()), None, 0, 1);
-        let mut world = World::default();
+        let (temp, mut backend) = temp_backend(1, 0, 0, 0, 1);
+        let (mut world, _qc1, qc2) = world_with_two_qcs();
 
-        let qc1 = dummy_qc(1);
-        let qc2 = dummy_qc(2);
-        world.commit_qcs.insert(qc1.subject_block_hash, qc1.clone());
-        world.commit_qcs.insert(qc2.subject_block_hash, qc2.clone());
-
-        backend
-            .record_world_snapshot(&world)
-            .expect("first snapshot");
-        let first_index = backend
-            .last_manifest()
-            .expect("manifest recorded")
-            .snapshot_index;
+        record_snapshot(&mut backend, &world, "first snapshot");
+        let first_index = manifest_index(&backend, "manifest recorded");
 
         let mut updated = qc2.clone();
         updated.view = 99;
         world.commit_qcs.insert(updated.subject_block_hash, updated);
 
-        backend
-            .record_world_snapshot(&world)
-            .expect("second snapshot");
-        let second_index = backend
-            .last_manifest()
-            .expect("manifest recorded")
-            .snapshot_index;
+        record_snapshot(&mut backend, &world, "second snapshot");
+        let second_index = manifest_index(&backend, "manifest recorded");
 
-        let mut snapshots = fs::read_dir(temp.path())
-            .unwrap()
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                TieredStateBackend::parse_snapshot_dir_name(&entry.file_name())
-            })
-            .collect::<Vec<_>>();
-        snapshots.sort_unstable();
+        let snapshots = snapshot_indices(temp.path());
         assert_eq!(snapshots, vec![second_index]);
         assert_ne!(first_index, second_index);
     }
@@ -6664,14 +6423,7 @@ mod tests {
             .prune_cold_snapshots_to_bytes(80)
             .expect("prune snapshots to budget");
 
-        let mut snapshots = fs::read_dir(&cold_root)
-            .unwrap()
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                TieredStateBackend::parse_snapshot_dir_name(&entry.file_name())
-            })
-            .collect::<Vec<_>>();
-        snapshots.sort_unstable();
+        let snapshots = snapshot_indices(&cold_root);
         assert_eq!(snapshots, vec![3]);
     }
 
@@ -6687,7 +6439,7 @@ mod tests {
         let mut backend = TieredStateBackend::new(true, 0, 0, 0, Some(root.clone()), None, 0, 0);
         let world = World::default();
 
-        backend.record_world_snapshot(&world).expect("snapshot");
+        record_snapshot(&mut backend, &world, "snapshot");
         let manifest = backend.last_manifest().expect("manifest recorded");
         assert_eq!(manifest.snapshot_index, 8);
         let new_dir = root.join(format!("{:020}", manifest.snapshot_index));
@@ -6763,71 +6515,17 @@ mod tests {
 
     #[test]
     fn reconfigure_clears_entries_on_cold_root_change() {
-        let temp = tempdir().expect("tmpdir");
-        let mut backend =
-            TieredStateBackend::new(true, 1, 0, 0, Some(temp.path().to_path_buf()), None, 0, 0);
-        let mut world = World::default();
-        let qc = dummy_qc(1);
-        world.commit_qcs.insert(qc.subject_block_hash, qc);
-
-        backend
-            .record_world_snapshot(&world)
-            .expect("snapshot recorded");
-        assert!(!backend.entries.is_empty());
-
-        let new_root = tempdir().expect("tmpdir");
-        backend.reconfigure(
-            true,
-            1,
-            0,
-            0,
-            Some(new_root.path().to_path_buf()),
-            None,
-            0,
-            0,
-        );
-
-        assert!(backend.entries.is_empty());
-        assert_eq!(backend.snapshot_counter, 0);
-        assert!(backend.last_manifest().is_none());
+        assert_root_reconfigure_clears_entries(ReconfiguredRoot::Cold);
     }
 
     #[test]
     fn reconfigure_clears_entries_on_da_root_change() {
-        let temp = tempdir().expect("tmpdir");
-        let da_root = temp.path().join("da");
-        let mut backend = TieredStateBackend::new(true, 1, 0, 0, None, Some(da_root), 0, 0);
-        let mut world = World::default();
-        let qc = dummy_qc(1);
-        world.commit_qcs.insert(qc.subject_block_hash, qc);
-
-        backend
-            .record_world_snapshot(&world)
-            .expect("snapshot recorded");
-        assert!(!backend.entries.is_empty());
-
-        let new_root = tempdir().expect("tmpdir");
-        backend.reconfigure(
-            true,
-            1,
-            0,
-            0,
-            None,
-            Some(new_root.path().to_path_buf()),
-            0,
-            0,
-        );
-
-        assert!(backend.entries.is_empty());
-        assert_eq!(backend.snapshot_counter, 0);
-        assert!(backend.last_manifest().is_none());
+        assert_root_reconfigure_clears_entries(ReconfiguredRoot::Da);
     }
 
     #[test]
     fn prune_old_snapshots_ignores_lane_and_retired_dirs() {
-        let temp = tempdir().expect("tmpdir");
-        let backend =
-            TieredStateBackend::new(true, 0, 0, 0, Some(temp.path().to_path_buf()), None, 1, 0);
+        let (temp, backend) = temp_backend(0, 0, 0, 1, 0);
 
         let snapshot1 = temp.path().join(format!("{:020}", 1_u64));
         let snapshot2 = temp.path().join(format!("{:020}", 2_u64));
@@ -6857,9 +6555,7 @@ mod tests {
 
     #[test]
     fn reconcile_lane_geometry_manages_lane_directories() {
-        let temp = tempdir().expect("tmpdir");
-        let mut backend =
-            TieredStateBackend::new(true, 1, 0, 0, Some(temp.path().to_path_buf()), None, 4, 0);
+        let (temp, mut backend) = temp_backend(1, 0, 0, 4, 0);
 
         let lane_count = NonZeroU32::new(4).expect("lane count");
         let lane0 = LaneConfig::default();
@@ -6917,9 +6613,7 @@ mod tests {
 
     #[test]
     fn repeated_empty_lane_retirement_reuses_exact_archive() {
-        let temp = tempdir().expect("tmpdir");
-        let mut backend =
-            TieredStateBackend::new(true, 1, 0, 0, Some(temp.path().to_path_buf()), None, 4, 0);
+        let (temp, mut backend) = temp_backend(1, 0, 0, 4, 0);
 
         let lane = LaneConfig {
             id: LaneId::from(1),
@@ -6991,19 +6685,9 @@ mod tests {
 
     #[test]
     fn lane_snapshot_dirs_relabel_on_alias_change() {
-        let temp = tempdir().expect("tmpdir");
-        let mut backend =
-            TieredStateBackend::new(true, 0, 0, 0, Some(temp.path().to_path_buf()), None, 1, 0);
+        let (_temp, mut backend) = temp_backend(0, 0, 0, 1, 0);
 
-        let initial_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                alias: "Alpha Lane".to_string(),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("initial catalog");
-        let initial_cfg = RuntimeLaneConfig::from_catalog(&initial_catalog);
+        let initial_cfg = single_lane_config("Alpha Lane", "initial catalog");
         backend
             .reconcile_lane_geometry(&RuntimeLaneConfig::default(), &initial_cfg, &[])
             .expect("provision initial snapshot");
@@ -7022,15 +6706,7 @@ mod tests {
             "expected snapshot directory for initial alias"
         );
 
-        let updated_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                alias: "Payments Lane".to_string(),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("updated catalog");
-        let updated_cfg = RuntimeLaneConfig::from_catalog(&updated_catalog);
+        let updated_cfg = single_lane_config("Payments Lane", "updated catalog");
         let new_entry = updated_cfg
             .entry(LaneId::SINGLE)
             .expect("updated lane entry");
@@ -7052,19 +6728,9 @@ mod tests {
 
     #[test]
     fn preflight_lane_geometry_rejects_relabel_target_snapshot_dir() {
-        let temp = tempdir().expect("tmpdir");
-        let mut backend =
-            TieredStateBackend::new(true, 0, 0, 0, Some(temp.path().to_path_buf()), None, 1, 0);
+        let (temp, mut backend) = temp_backend(0, 0, 0, 1, 0);
 
-        let initial_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                alias: "Alpha Lane".to_string(),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("initial catalog");
-        let initial_cfg = RuntimeLaneConfig::from_catalog(&initial_catalog);
+        let initial_cfg = single_lane_config("Alpha Lane", "initial catalog");
         backend
             .reconcile_lane_geometry(&RuntimeLaneConfig::default(), &initial_cfg, &[])
             .expect("provision initial snapshot");
@@ -7072,15 +6738,7 @@ mod tests {
             .entry(LaneId::SINGLE)
             .expect("initial lane entry");
 
-        let updated_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                alias: "Payments Lane".to_string(),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("updated catalog");
-        let updated_cfg = RuntimeLaneConfig::from_catalog(&updated_catalog);
+        let updated_cfg = single_lane_config("Payments Lane", "updated catalog");
         let new_entry = updated_cfg
             .entry(LaneId::SINGLE)
             .expect("updated lane entry");
@@ -7108,9 +6766,7 @@ mod tests {
 
     #[test]
     fn preflight_lane_geometry_rejects_retired_lane_root_file() {
-        let temp = tempdir().expect("tmpdir");
-        let mut backend =
-            TieredStateBackend::new(true, 0, 0, 0, Some(temp.path().to_path_buf()), None, 1, 0);
+        let (temp, mut backend) = temp_backend(0, 0, 0, 1, 0);
 
         let lane1 = LaneConfig {
             id: LaneId::from(1),

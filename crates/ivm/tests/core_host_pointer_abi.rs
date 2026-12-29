@@ -4,7 +4,7 @@ use iroha_primitives::numeric::Quantity;
 use ivm::{CoreHost, IVM, Memory, PointerType, encoding, instruction::wide, syscalls};
 use norito::to_bytes;
 
-mod common;
+use crate::common;
 
 const SAMPLE_NFT_ID: &[u8] = b"rose$wonderland.universal";
 const ALT_NFT_ID: &[u8] = b"lily$wonderland.universal";

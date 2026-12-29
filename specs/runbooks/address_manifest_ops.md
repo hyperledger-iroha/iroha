@@ -151,25 +151,24 @@ address-manifest-<REVISION>/
 
 - Dashboards: `dashboards/grafana/address_ingest.json` (panels for
   `torii_address_invalid_total{endpoint,reason}`,
-  `torii_address_local8_total{endpoint}`,
+  `torii_address_domain_total{endpoint,domain_kind="local12"}`,
   `torii_address_collision_total{endpoint,kind="local12_digest"}`, and
   `torii_address_collision_domain_total{endpoint,domain}`) must stay
-  green for 30 days before permanently gating Local-8/Local-12 traffic.
-- Gate evidence: export a 30‑day Prometheus range query for
-  `torii_address_local8_total` and `torii_address_collision_total` (e.g.,
-  `promtool query range --output=json ...`) and run
-  `cargo xtask address-local8-gate --input <file> --json-out artifacts/address_gate.json`;
-  attach the JSON + CLI output to rollout tickets so governance can see the
-  coverage window and confirm counters stayed flat.
+  green for 30 days before permanently gating Local-12 traffic.
+- Gate evidence: attach 30-day Prometheus range-query exports or dashboard
+  captures for Local-12 traffic, Local-12 collisions, and the invalid-address
+  ratio to rollout tickets. The versioned Grafana dashboard and Prometheus
+  alert rules are the executable source of this evidence; Local-8-specific
+  counters and the former standalone gate command are retired.
 - Alerts (see `dashboards/alerts/address_ingest_rules.yml`):
-  - `AddressLocal8Resurgence` — pages whenever any context reports a fresh
-    Local-8 increment. Treat as a release blocker until the offending client
-    is remediated and telemetry is clean.
   - `AddressLocal12Collision` — fires the moment two Local-12 labels hash to
     the same digest. Pause manifest promotions, run
     `scripts/address_local_toolkit.sh` to confirm the digest mapping, and
     coordinate with Nexus governance before reissuing the affected registry
     entry.
+  - `AddressLocal12Traffic` — fires when a production surface still receives
+    Local-12 selectors. Migrate the offending client to I105 or a global
+    selector before resuming rollout.
   - `AddressInvalidRatioSlo` — warns when invalid i105 submissions
     exceed the 0.1 % fleet-wide SLO for ten minutes. Investigate
     `torii_address_invalid_total` by context/reason and coordinate with the

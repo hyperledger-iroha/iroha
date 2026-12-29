@@ -1,0 +1,6 @@
+
+seiyaku Lifecycle {
+  state int initialized;
+  hajimari() { initialized = 1; }
+  kaizen() {}
+}

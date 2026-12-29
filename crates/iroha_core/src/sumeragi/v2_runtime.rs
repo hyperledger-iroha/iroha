@@ -48,11 +48,11 @@ use super::{
         ProducerContinuationTerminalToken,
     },
     v2::{
-        AdapterEffect, AdapterError, AuthenticatedConsensusMessage, BodyPipelineCompletionEvidence,
-        DecisionLocalProposalDisposition, DeferredAdmissionOrdinalSource,
-        DeferredOccurrenceOwnershipEvidence, DeferredRuntimeOwnershipSeal, DeferredServiceEvidence,
-        ProducerContinuationHandoffEvidence, SumeragiV2Adapter, classify_decided_local_proposal,
-        proposal_is_safe_for_lock,
+        AdapterEffect, AdapterError, AdapterOutcome, AuthenticatedConsensusMessage,
+        BodyPipelineCompletionEvidence, DecisionLocalProposalDisposition,
+        DeferredAdmissionOrdinalSource, DeferredOccurrenceOwnershipEvidence,
+        DeferredRuntimeOwnershipSeal, DeferredServiceEvidence, ProducerContinuationHandoffEvidence,
+        SumeragiV2Adapter, classify_decided_local_proposal, proposal_is_safe_for_lock,
     },
     v2_body_store::{DurableBodyReceipt, ValidatedBodyReceipt},
 };
@@ -1419,6 +1419,7 @@ impl RuntimeCandidateCausalOrigin {
 
     /// Whether two exact carriers identify one lifecycle despite diagnostic
     /// process-generation retagging.
+    #[cfg(test)]
     pub(crate) fn same_lifecycle(&self, other: &Self) -> bool {
         self.validate_exact() && other.validate_exact() && self.lifecycle_key == other.lifecycle_key
     }
@@ -1594,6 +1595,7 @@ impl RuntimeEffectOwnership {
     }
 
     /// Frozen inherit/fresh classification. Retries and rebinds retain it.
+    #[cfg(test)]
     pub(crate) const fn causality(&self) -> RuntimeEffectCausality {
         self.causality
     }
@@ -2826,6 +2828,7 @@ struct BoundedIngress<C> {
 }
 
 impl<C: ExactRuntimeCommandIdentity> BoundedIngress<C> {
+    #[cfg(test)]
     fn new(config: RuntimeQueueConfig) -> Self {
         Self::with_lifecycle_ordinals(
             config,
@@ -4140,6 +4143,10 @@ pub(crate) struct BodyAvailableReservation {
     dormant_replacement: Option<RuntimeDormantLocalFifoReservation>,
 }
 
+struct BodyAvailableAdmission {
+    restored_owner: Option<(RuntimeLifecycleOwner, u8)>,
+}
+
 impl BodyAvailableReservation {
     /// Construct a runtime-minted token which owns one unpublished completion slot.
     fn reserved_with_admission_ordinal(
@@ -4750,6 +4757,18 @@ impl BoundedIngress<AdapterCommand> {
         matching_envelope.then_some(Err(RuntimeIngressMergeError::IndependentOccurrence))
     }
 
+    fn check_authenticated_capacity_class(
+        &self,
+        default_class: CommandClass,
+        may_use_progress: bool,
+    ) -> Result<(), EnqueueError> {
+        match self.check_capacity(default_class) {
+            Ok(()) => Ok(()),
+            Err(_) if may_use_progress => self.check_capacity(CommandClass::Progress),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Check whether an independently authenticated form of `message` can
     /// either claim a new slot or coalesce with an exact queued owner.
     ///
@@ -4773,11 +4792,7 @@ impl BoundedIngress<AdapterCommand> {
                 Err(RuntimeIngressMergeError::IndependentOccurrence) => {}
             }
         }
-        match self.check_capacity(default_class) {
-            Ok(()) => Ok(()),
-            Err(_) if may_use_progress => self.check_capacity(CommandClass::Progress),
-            Err(error) => Err(error),
-        }
+        self.check_authenticated_capacity_class(default_class, may_use_progress)
     }
 
     #[cfg(test)]
@@ -4790,11 +4805,7 @@ impl BoundedIngress<AdapterCommand> {
         if self.authenticated_wire_tag(message).is_some() {
             return Ok(());
         }
-        match self.check_capacity(default_class) {
-            Ok(()) => Ok(()),
-            Err(_) if may_use_progress => self.check_capacity(CommandClass::Progress),
-            Err(error) => Err(error),
-        }
+        self.check_authenticated_capacity_class(default_class, may_use_progress)
     }
 
     /// Enqueue one independently authenticated envelope unless its exact wire
@@ -4804,6 +4815,7 @@ impl BoundedIngress<AdapterCommand> {
     /// suppression. Once the queued occurrence leaves, a later retransmission
     /// may be admitted and checked against the adapter's generation-aware
     /// delivery records in the usual way.
+    #[cfg(test)]
     fn enqueue_authenticated_with_ingress_ownership(
         &mut self,
         tag: EventTag,
@@ -4923,6 +4935,7 @@ impl BoundedIngress<AdapterCommand> {
         self.commit_canonical_body_available(reservation)
     }
 
+    #[cfg(test)]
     fn reserve_canonical_body_available(
         &mut self,
         tag: EventTag,
@@ -5310,17 +5323,21 @@ impl BoundedIngress<AdapterCommand> {
             .as_ref()
             .is_some_and(|reservation| reservation.tag == tag && reservation.manifest == *manifest)
         {
-            let reservation = self
-                .reserved_body_available
-                .take()
-                .expect("matched body reservation remains present");
-            if let Some(replacement) = reservation.dormant_replacement {
-                let removed = self.dormant_local_fifo_reservations.remove(&replacement);
-                debug_assert!(removed);
-            }
+            self.retire_reserved_body_available();
             retired = retired.saturating_add(1);
         }
         retired
+    }
+
+    fn retire_reserved_body_available(&mut self) {
+        let reservation = self
+            .reserved_body_available
+            .take()
+            .expect("matched body reservation remains present");
+        if let Some(replacement) = reservation.dormant_replacement {
+            let removed = self.dormant_local_fifo_reservations.remove(&replacement);
+            debug_assert!(removed);
+        }
     }
 
     fn retire_body_pipeline_completions(
@@ -5345,14 +5362,7 @@ impl BoundedIngress<AdapterCommand> {
                     && reservation.manifest.subject == subject
             })
         {
-            let reservation = self
-                .reserved_body_available
-                .take()
-                .expect("matched body reservation remains present");
-            if let Some(replacement) = reservation.dormant_replacement {
-                let removed = self.dormant_local_fifo_reservations.remove(&replacement);
-                debug_assert!(removed);
-            }
+            self.retire_reserved_body_available();
             retired.record_body_available();
         }
         retired
@@ -5521,6 +5531,19 @@ pub(crate) struct RuntimeDriverDispatch<E> {
     producer_handoff: Option<ProducerContinuationHandoffToken>,
 }
 
+fn completed_adapter_dispatch(outcome: AdapterOutcome) -> RuntimeDriverDispatch<AdapterEffect> {
+    let deferred_ordinal = outcome.deferred_admission_ordinal();
+    let retry_unadmitted = outcome.requires_runtime_retry();
+    let producer_handoff = outcome.producer_handoff();
+    RuntimeDriverDispatch {
+        effects: outcome.into_effects(),
+        deferred_ingress: None,
+        deferred_ordinal,
+        retry_unadmitted,
+        producer_handoff,
+    }
+}
+
 /// Current command carrier at the runtime-to-adapter dispatch seam.
 ///
 /// Causal successors retain their root ingress physical pair but do not carry
@@ -5625,6 +5648,7 @@ impl RuntimeDormantLocalFifoReservation {
 }
 
 impl<E> RuntimeDriverDispatch<E> {
+    #[cfg(test)]
     fn completed(effects: Vec<E>) -> Self {
         Self {
             effects,
@@ -5990,36 +6014,14 @@ impl RuntimeDriver for SumeragiV2Adapter {
         &mut self,
         tag: EventTag,
     ) -> Result<RuntimeDriverDispatch<Self::Effect>, Self::Error> {
-        SumeragiV2Adapter::timeout_elapsed(self, tag).map(|outcome| {
-            let deferred_ordinal = outcome.deferred_admission_ordinal();
-            let retry_unadmitted = outcome.requires_runtime_retry();
-            let producer_handoff = outcome.producer_handoff();
-            RuntimeDriverDispatch {
-                effects: outcome.into_effects(),
-                deferred_ingress: None,
-                deferred_ordinal,
-                retry_unadmitted,
-                producer_handoff,
-            }
-        })
+        SumeragiV2Adapter::timeout_elapsed(self, tag).map(completed_adapter_dispatch)
     }
 
     fn retransmit_elapsed(
         &mut self,
         tag: EventTag,
     ) -> Result<RuntimeDriverDispatch<Self::Effect>, Self::Error> {
-        SumeragiV2Adapter::retransmit_elapsed(self, tag).map(|outcome| {
-            let deferred_ordinal = outcome.deferred_admission_ordinal();
-            let retry_unadmitted = outcome.requires_runtime_retry();
-            let producer_handoff = outcome.producer_handoff();
-            RuntimeDriverDispatch {
-                effects: outcome.into_effects(),
-                deferred_ingress: None,
-                deferred_ordinal,
-                retry_unadmitted,
-                producer_handoff,
-            }
-        })
+        SumeragiV2Adapter::retransmit_elapsed(self, tag).map(completed_adapter_dispatch)
     }
 
     fn completion_unblocks_deferred_fence(&self, tag: EventTag, command: &Self::Command) -> bool {
@@ -6498,6 +6500,7 @@ impl<D: RuntimeDriver> SerializedV2Runtime<D> {
         self.fail_closed = true;
     }
 
+    #[cfg(test)]
     fn with_driver(
         driver: D,
         started_at: Instant,
@@ -7016,6 +7019,17 @@ impl<D: RuntimeDriver> SerializedV2Runtime<D> {
         }
     }
 
+    fn retain_enqueue_result(
+        &mut self,
+        result: Result<(), EnqueueError>,
+        failure: &'static str,
+    ) -> Result<(), EnqueueError> {
+        if result == Err(EnqueueError::FailClosed) {
+            self.latch_fail_closed(failure);
+        }
+        result
+    }
+
     fn reject_authenticated_preflight_coalescence(
         &mut self,
         preflight: RuntimeCommandAdmissionPreflight,
@@ -7123,10 +7137,7 @@ impl<D: RuntimeDriver> SerializedV2Runtime<D> {
             RuntimeCommandAdmissionPreflight::Reject => unreachable!("reject handled above"),
         };
         let result = self.ingress.enqueue(tagged);
-        if result == Err(EnqueueError::FailClosed) {
-            self.latch_fail_closed("runtime ingress exact ownership validation failed");
-        }
-        result
+        self.retain_enqueue_result(result, "runtime ingress exact ownership validation failed")
     }
 
     fn enqueue_with_lifecycle_owner(
@@ -7169,10 +7180,10 @@ impl<D: RuntimeDriver> SerializedV2Runtime<D> {
             RuntimeCommandAdmissionPreflight::Reject => unreachable!("reject handled above"),
         };
         let result = self.ingress.enqueue(tagged);
-        if result == Err(EnqueueError::FailClosed) {
-            self.latch_fail_closed("causal-successor ingress ownership validation failed");
-        }
-        result
+        self.retain_enqueue_result(
+            result,
+            "causal-successor ingress ownership validation failed",
+        )
     }
 
     fn reconcile_deferred_ingress_ownership(
@@ -7750,6 +7761,7 @@ impl<D: RuntimeDriver> SerializedV2Runtime<D> {
     /// authenticated ingress or derived deferred continuation whose source
     /// occurrence is at or after this continuation's frozen cut is physically
     /// later and cannot resurrect an older logical queue position.
+    #[cfg(test)]
     fn minimum_active_lifecycle_ordinal_for_deferred(
         &self,
         target: &RuntimeDeferredLifecycleOwnership,
@@ -9384,29 +9396,145 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
         }
     }
 
+    fn body_available_admission(
+        &mut self,
+        tag: EventTag,
+        manifest: &wire::PayloadManifest,
+    ) -> Result<Option<BodyAvailableAdmission>, EnqueueError> {
+        let evidence = BodyPipelineCompletionEvidence::BodyAvailable {
+            manifest: manifest.clone(),
+        };
+        if self.body_pipeline_completion_is_owned(tag, &evidence)?
+            && self.ingress.reserved_body_available.is_none()
+        {
+            return Ok(None);
+        }
+        let command = AdapterCommand::BodyAvailable {
+            manifest: manifest.clone(),
+        };
+        let restored_owner =
+            match self.command_admission_preflight(tag, CommandClass::Completion, &command)? {
+                RuntimeCommandAdmissionPreflight::Coalesce => return Ok(None),
+                RuntimeCommandAdmissionPreflight::Admit => None,
+                RuntimeCommandAdmissionPreflight::ReuseDormant {
+                    causal_lifecycle_key,
+                    admission_ordinal,
+                    producer_stage,
+                } => Some((
+                    self.restored_command_owner(
+                        tag,
+                        CommandClass::Completion,
+                        &command,
+                        None,
+                        causal_lifecycle_key,
+                        admission_ordinal,
+                    )?,
+                    producer_stage,
+                )),
+                RuntimeCommandAdmissionPreflight::Reject => unreachable!("reject handled above"),
+            };
+        Ok(Some(BodyAvailableAdmission { restored_owner }))
+    }
+
+    fn reserve_admitted_body_available(
+        &mut self,
+        tag: EventTag,
+        manifest: wire::PayloadManifest,
+        owner: Option<&RuntimeLifecycleOwner>,
+        restored_producer_stage: Option<u8>,
+        failure: &'static str,
+    ) -> Result<BodyAvailableReservation, EnqueueError> {
+        let result = self.ingress.reserve_canonical_body_available_internal(
+            tag,
+            manifest,
+            owner,
+            restored_producer_stage,
+        );
+        if matches!(
+            result,
+            Err(EnqueueError::FailClosed | EnqueueError::DuplicateCompletionOwnership)
+        ) {
+            self.latch_fail_closed(failure);
+        }
+        result
+    }
+
+    fn validation_failure_command(
+        &mut self,
+        tag: EventTag,
+        round: wire::ConsensusRound,
+        subject: wire::BlockSubject,
+        ownership: Option<&RuntimeEffectOwnership>,
+        admitted_at: Instant,
+    ) -> Result<Option<TaggedCommand<AdapterCommand>>, EnqueueError> {
+        let evidence = BodyPipelineCompletionEvidence::ValidationFailed { round, subject };
+        if self.body_pipeline_completion_is_owned(tag, &evidence)? {
+            return Ok(None);
+        }
+        let command = AdapterCommand::ValidationFailed { round, subject };
+        let tagged =
+            match self.command_admission_preflight(tag, CommandClass::Completion, &command)? {
+                RuntimeCommandAdmissionPreflight::Coalesce => return Ok(None),
+                RuntimeCommandAdmissionPreflight::Admit => match ownership {
+                    Some(ownership) => TaggedCommand::with_causal_origin(
+                        tag,
+                        CommandClass::Completion,
+                        command,
+                        admitted_at,
+                        ownership.owner().causal_origin().clone(),
+                        ownership.owner().lifecycle_ordinal(),
+                    )?,
+                    None => TaggedCommand::new(tag, CommandClass::Completion, command, admitted_at),
+                },
+                RuntimeCommandAdmissionPreflight::ReuseDormant {
+                    causal_lifecycle_key,
+                    admission_ordinal,
+                    producer_stage,
+                } => self.restored_tagged_command(
+                    tag,
+                    CommandClass::Completion,
+                    command,
+                    admitted_at,
+                    causal_lifecycle_key,
+                    admission_ordinal,
+                    producer_stage,
+                )?,
+                RuntimeCommandAdmissionPreflight::Reject => unreachable!("reject handled above"),
+            };
+        Ok(Some(tagged))
+    }
+
+    fn reconcile_after_retirement(
+        &mut self,
+        failure: &'static str,
+        error: &'static str,
+    ) -> Result<(), String> {
+        if self
+            .reconcile_deferred_runtime_ownership_after_retirement()
+            .is_err()
+        {
+            self.latch_fail_closed(failure);
+            return Err(error.to_owned());
+        }
+        Ok(())
+    }
+
     fn enqueue_body_pipeline_completion(
         &mut self,
         tag: EventTag,
         evidence: BodyPipelineCompletionEvidence,
         command: AdapterCommand,
+        ownership: Option<&RuntimeEffectOwnership>,
     ) -> Result<(), EnqueueError> {
         if self.body_pipeline_completion_is_owned(tag, &evidence)? {
             return Ok(());
         }
-        self.enqueue(tag, CommandClass::Completion, command)
-    }
-
-    fn enqueue_body_pipeline_completion_with_owner(
-        &mut self,
-        tag: EventTag,
-        evidence: BodyPipelineCompletionEvidence,
-        command: AdapterCommand,
-        ownership: &RuntimeEffectOwnership,
-    ) -> Result<(), EnqueueError> {
-        if self.body_pipeline_completion_is_owned(tag, &evidence)? {
-            return Ok(());
+        match ownership {
+            Some(ownership) => {
+                self.enqueue_with_lifecycle_owner(tag, CommandClass::Completion, command, ownership)
+            }
+            None => self.enqueue(tag, CommandClass::Completion, command),
         }
-        self.enqueue_with_lifecycle_owner(tag, CommandClass::Completion, command, ownership)
     }
 
     fn body_available_is_uniquely_owned(
@@ -9437,6 +9565,7 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
 
     /// Take exclusive ownership of an opened adapter and preserve its recovery
     /// effects for immediate asynchronous dispatch.
+    #[cfg(test)]
     pub(crate) fn new(
         adapter: SumeragiV2Adapter,
         startup_effects: Vec<AdapterEffect>,
@@ -9942,6 +10071,7 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
                 durable_receipt,
                 validated_receipt,
             },
+            None,
         )
     }
 
@@ -9961,7 +10091,7 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
             durable_receipt: durable_receipt.clone(),
             validated_receipt: validated_receipt.clone(),
         };
-        self.enqueue_body_pipeline_completion_with_owner(
+        self.enqueue_body_pipeline_completion(
             tag,
             evidence,
             AdapterCommand::LocalProposalReady {
@@ -9969,7 +10099,7 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
                 durable_receipt,
                 validated_receipt,
             },
-            ownership,
+            Some(ownership),
         )
     }
 
@@ -9979,6 +10109,7 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
     /// when they advertise a different manifest for this exact round and
     /// subject. Every retained command keeps its original relative order, and
     /// the completion is appended normally.
+    #[cfg(test)]
     pub(crate) fn enqueue_body_available(
         &mut self,
         tag: EventTag,
@@ -9999,55 +10130,17 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
         tag: EventTag,
         manifest: wire::PayloadManifest,
     ) -> Result<BodyAvailableReservation, EnqueueError> {
-        let evidence = BodyPipelineCompletionEvidence::BodyAvailable {
-            manifest: manifest.clone(),
-        };
-        let already_owned = self.body_pipeline_completion_is_owned(tag, &evidence)?;
-        if already_owned && self.ingress.reserved_body_available.is_none() {
+        let Some(admission) = self.body_available_admission(tag, &manifest)? else {
             return Ok(BodyAvailableReservation::coalesced(tag, manifest));
-        }
-        let command = AdapterCommand::BodyAvailable {
-            manifest: manifest.clone(),
         };
-        let preflight =
-            self.command_admission_preflight(tag, CommandClass::Completion, &command)?;
-        let restored_owner = match preflight {
-            RuntimeCommandAdmissionPreflight::Coalesce => {
-                return Ok(BodyAvailableReservation::coalesced(tag, manifest));
-            }
-            RuntimeCommandAdmissionPreflight::Admit => None,
-            RuntimeCommandAdmissionPreflight::ReuseDormant {
-                causal_lifecycle_key,
-                admission_ordinal,
-                producer_stage,
-            } => Some((
-                self.restored_command_owner(
-                    tag,
-                    CommandClass::Completion,
-                    &command,
-                    None,
-                    causal_lifecycle_key,
-                    admission_ordinal,
-                )?,
-                producer_stage,
-            )),
-            RuntimeCommandAdmissionPreflight::Reject => unreachable!("reject handled above"),
-        };
-        let result = self.ingress.reserve_canonical_body_available_internal(
+        let restored = admission.restored_owner.as_ref();
+        self.reserve_admitted_body_available(
             tag,
             manifest,
-            restored_owner.as_ref().map(|(owner, _)| owner),
-            restored_owner
-                .as_ref()
-                .map(|(_, producer_stage)| *producer_stage),
-        );
-        if matches!(
-            result,
-            Err(EnqueueError::FailClosed | EnqueueError::DuplicateCompletionOwnership)
-        ) {
-            self.latch_fail_closed("body-available reservation ownership validation failed");
-        }
-        result
+            restored.map(|(owner, _)| owner),
+            restored.map(|(_, producer_stage)| *producer_stage),
+            "body-available reservation ownership validation failed",
+        )
     }
 
     /// Reserve a reconstructed-body successor while retaining the FetchBody
@@ -10061,58 +10154,18 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
         if self.fail_closed || !ownership.validate_exact() {
             return Err(EnqueueError::FailClosed);
         }
-        let evidence = BodyPipelineCompletionEvidence::BodyAvailable {
-            manifest: manifest.clone(),
-        };
-        let already_owned = self.body_pipeline_completion_is_owned(tag, &evidence)?;
-        if already_owned && self.ingress.reserved_body_available.is_none() {
+        let Some(admission) = self.body_available_admission(tag, &manifest)? else {
             return Ok(BodyAvailableReservation::coalesced(tag, manifest));
-        }
-        let command = AdapterCommand::BodyAvailable {
-            manifest: manifest.clone(),
         };
-        let preflight =
-            self.command_admission_preflight(tag, CommandClass::Completion, &command)?;
-        let restored_owner = match preflight {
-            RuntimeCommandAdmissionPreflight::Coalesce => {
-                return Ok(BodyAvailableReservation::coalesced(tag, manifest));
-            }
-            RuntimeCommandAdmissionPreflight::Admit => None,
-            RuntimeCommandAdmissionPreflight::ReuseDormant {
-                causal_lifecycle_key,
-                admission_ordinal,
-                producer_stage,
-            } => Some((
-                self.restored_command_owner(
-                    tag,
-                    CommandClass::Completion,
-                    &command,
-                    None,
-                    causal_lifecycle_key,
-                    admission_ordinal,
-                )?,
-                producer_stage,
-            )),
-            RuntimeCommandAdmissionPreflight::Reject => unreachable!("reject handled above"),
-        };
-        let owner = restored_owner
-            .as_ref()
-            .map_or_else(|| ownership.owner(), |(owner, _)| owner);
-        let result = self.ingress.reserve_canonical_body_available_internal(
+        let restored = admission.restored_owner.as_ref();
+        let owner = restored.map_or_else(|| ownership.owner(), |(owner, _)| owner);
+        self.reserve_admitted_body_available(
             tag,
             manifest,
             Some(owner),
-            restored_owner
-                .as_ref()
-                .map(|(_, producer_stage)| *producer_stage),
-        );
-        if matches!(
-            result,
-            Err(EnqueueError::FailClosed | EnqueueError::DuplicateCompletionOwnership)
-        ) {
-            self.latch_fail_closed("owned body-available reservation validation failed");
-        }
-        result
+            restored.map(|(_, producer_stage)| *producer_stage),
+            "owned body-available reservation validation failed",
+        )
     }
 
     /// Publish one previously reserved completion without another capacity
@@ -10196,15 +10249,10 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
                 "Sumeragi v2 body completion ownership changed during serialized rebind".to_owned(),
             );
         }
-        if self
-            .reconcile_deferred_runtime_ownership_after_retirement()
-            .is_err()
-        {
-            self.latch_fail_closed("body completion rebind lost deferred runtime ownership");
-            return Err(
-                "Sumeragi v2 body completion rebind lost deferred runtime ownership".to_owned(),
-            );
-        }
+        self.reconcile_after_retirement(
+            "body completion rebind lost deferred runtime ownership",
+            "Sumeragi v2 body completion rebind lost deferred runtime ownership",
+        )?;
 
         match self.body_available_is_uniquely_owned(rebound, manifest) {
             Ok(true) => {}
@@ -10247,15 +10295,10 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
                     .to_owned(),
             );
         }
-        if self
-            .reconcile_deferred_runtime_ownership_after_retirement()
-            .is_err()
-        {
-            self.latch_fail_closed("body completion retirement lost deferred runtime ownership");
-            return Err(
-                "Sumeragi v2 body completion retirement lost deferred runtime ownership".to_owned(),
-            );
-        }
+        self.reconcile_after_retirement(
+            "body completion retirement lost deferred runtime ownership",
+            "Sumeragi v2 body completion retirement lost deferred runtime ownership",
+        )?;
         Ok(true)
     }
 
@@ -10312,17 +10355,10 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
                     .to_owned(),
             );
         }
-        if self
-            .reconcile_deferred_runtime_ownership_after_retirement()
-            .is_err()
-        {
-            self.latch_fail_closed(
-                "body pipeline completion retirement lost deferred runtime ownership",
-            );
-            return Err(
-                "Sumeragi v2 body pipeline retirement lost deferred runtime ownership".to_owned(),
-            );
-        }
+        self.reconcile_after_retirement(
+            "body pipeline completion retirement lost deferred runtime ownership",
+            "Sumeragi v2 body pipeline retirement lost deferred runtime ownership",
+        )?;
         Ok(retired)
     }
 
@@ -10386,15 +10422,10 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
             decision_subject,
             decision_commitment,
         );
-        if self
-            .reconcile_deferred_runtime_ownership_after_retirement()
-            .is_err()
-        {
-            self.latch_fail_closed("decided proposal retirement lost deferred runtime ownership");
-            return Err(
-                "Sumeragi v2 deferred proposal retirement lost runtime ownership".to_owned(),
-            );
-        }
+        self.reconcile_after_retirement(
+            "decided proposal retirement lost deferred runtime ownership",
+            "Sumeragi v2 deferred proposal retirement lost runtime ownership",
+        )?;
         let remaining = self
             .ingress
             .decided_local_proposal_counts(
@@ -10450,13 +10481,10 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
         let deferred = self
             .driver
             .retire_deferred_unsafe_proposals_for_lock(locked_round, locked_subject);
-        if self
-            .reconcile_deferred_runtime_ownership_after_retirement()
-            .is_err()
-        {
-            self.latch_fail_closed("unsafe proposal retirement lost deferred runtime ownership");
-            return Err("Sumeragi v2 unsafe-proposal retirement lost runtime ownership".to_owned());
-        }
+        self.reconcile_after_retirement(
+            "unsafe proposal retirement lost deferred runtime ownership",
+            "Sumeragi v2 unsafe-proposal retirement lost runtime ownership",
+        )?;
         Ok(ingress.saturating_add(deferred))
     }
 
@@ -10481,6 +10509,7 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
                 subject,
                 receipt,
             },
+            None,
         )
     }
 
@@ -10497,7 +10526,7 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
             subject,
             receipt: receipt.clone(),
         };
-        self.enqueue_body_pipeline_completion_with_owner(
+        self.enqueue_body_pipeline_completion(
             tag,
             evidence,
             AdapterCommand::BodyStored {
@@ -10505,7 +10534,7 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
                 subject,
                 receipt,
             },
-            ownership,
+            Some(ownership),
         )
     }
 
@@ -10531,6 +10560,7 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
                 subject,
                 receipt,
             },
+            None,
         )
     }
 
@@ -10547,7 +10577,7 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
             subject,
             receipt: receipt.clone(),
         };
-        self.enqueue_body_pipeline_completion_with_owner(
+        self.enqueue_body_pipeline_completion(
             tag,
             evidence,
             AdapterCommand::ValidationSucceeded {
@@ -10555,7 +10585,7 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
                 subject,
                 receipt,
             },
-            ownership,
+            Some(ownership),
         )
     }
 
@@ -10572,6 +10602,7 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
             tag,
             evidence,
             AdapterCommand::ValidationFailed { round, subject },
+            None,
         )
     }
 
@@ -10583,11 +10614,11 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
         ownership: &RuntimeEffectOwnership,
     ) -> Result<(), EnqueueError> {
         let evidence = BodyPipelineCompletionEvidence::ValidationFailed { round, subject };
-        self.enqueue_body_pipeline_completion_with_owner(
+        self.enqueue_body_pipeline_completion(
             tag,
             evidence,
             AdapterCommand::ValidationFailed { round, subject },
-            ownership,
+            Some(ownership),
         )
     }
 
@@ -10611,40 +10642,17 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
                 self.latch_fail_closed("validation failure batch contained duplicate body owners");
                 return Err(EnqueueError::DuplicateCompletionOwnership);
             }
-            let evidence = BodyPipelineCompletionEvidence::ValidationFailed { round, subject };
-            if self.body_pipeline_completion_is_owned(tag, &evidence)? {
-                continue;
+            if let Some(command) =
+                self.validation_failure_command(tag, round, subject, None, admitted_at)?
+            {
+                commands.push(command);
             }
-            let command = AdapterCommand::ValidationFailed { round, subject };
-            let preflight =
-                self.command_admission_preflight(tag, CommandClass::Completion, &command)?;
-            let tagged = match preflight {
-                RuntimeCommandAdmissionPreflight::Coalesce => continue,
-                RuntimeCommandAdmissionPreflight::Admit => {
-                    TaggedCommand::new(tag, CommandClass::Completion, command, admitted_at)
-                }
-                RuntimeCommandAdmissionPreflight::ReuseDormant {
-                    causal_lifecycle_key,
-                    admission_ordinal,
-                    producer_stage,
-                } => self.restored_tagged_command(
-                    tag,
-                    CommandClass::Completion,
-                    command,
-                    admitted_at,
-                    causal_lifecycle_key,
-                    admission_ordinal,
-                    producer_stage,
-                )?,
-                RuntimeCommandAdmissionPreflight::Reject => unreachable!("reject handled above"),
-            };
-            commands.push(tagged);
         }
         let result = self.ingress.enqueue_completion_batch(commands);
-        if result == Err(EnqueueError::FailClosed) {
-            self.latch_fail_closed("validation failure batch ownership validation failed");
-        }
-        result
+        self.retain_enqueue_result(
+            result,
+            "validation failure batch ownership validation failed",
+        )
     }
 
     /// Atomically enqueue validation rejections while preserving the exact
@@ -10675,62 +10683,18 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
                 self.latch_fail_closed("validation failure batch contained duplicate body owners");
                 return Err(EnqueueError::DuplicateCompletionOwnership);
             }
-            let evidence = BodyPipelineCompletionEvidence::ValidationFailed {
-                round: *round,
-                subject: *subject,
-            };
-            if self.body_pipeline_completion_is_owned(*tag, &evidence)? {
-                continue;
-            }
-            let command = AdapterCommand::ValidationFailed {
-                round: *round,
-                subject: *subject,
-            };
-            let preflight =
-                self.command_admission_preflight(*tag, CommandClass::Completion, &command)?;
-            if preflight == RuntimeCommandAdmissionPreflight::Coalesce {
-                continue;
-            }
-            let restored_owner = match preflight {
-                RuntimeCommandAdmissionPreflight::ReuseDormant {
-                    causal_lifecycle_key,
-                    admission_ordinal,
-                    producer_stage,
-                } => Some((
-                    self.restored_command_owner(
-                        *tag,
-                        CommandClass::Completion,
-                        &command,
-                        None,
-                        causal_lifecycle_key,
-                        admission_ordinal,
-                    )?,
-                    producer_stage,
-                )),
-                RuntimeCommandAdmissionPreflight::Admit => None,
-                RuntimeCommandAdmissionPreflight::Coalesce => unreachable!("handled above"),
-                RuntimeCommandAdmissionPreflight::Reject => unreachable!("reject handled above"),
-            };
-            let owner = restored_owner
-                .as_ref()
-                .map_or_else(|| ownership.owner(), |(owner, _)| owner);
-            let mut tagged = TaggedCommand::with_causal_origin(
+            if let Some(command) = self.validation_failure_command(
                 *tag,
-                CommandClass::Completion,
-                command,
+                *round,
+                *subject,
+                Some(ownership),
                 admitted_at,
-                owner.causal_origin().clone(),
-                owner.lifecycle_ordinal(),
-            )?;
-            tagged.restored_producer_stage =
-                restored_owner.map(|(_, producer_stage)| producer_stage);
-            commands.push(tagged);
+            )? {
+                commands.push(command);
+            }
         }
         let result = self.ingress.enqueue_completion_batch(commands);
-        if result == Err(EnqueueError::FailClosed) {
-            self.latch_fail_closed("owned validation failure batch validation failed");
-        }
-        result
+        self.retain_enqueue_result(result, "owned validation failure batch validation failed")
     }
 
     /// Enqueue a signer completion without retagging it to the current view.

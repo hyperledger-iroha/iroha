@@ -3287,6 +3287,56 @@ mod tests {
         }]
     }
 
+    fn sample_provider_advert_body(
+        provider_id: [u8; 32],
+        pool_id: [u8; 32],
+        label: &str,
+    ) -> ProviderAdvertBodyV1 {
+        let descriptor = chunker_registry::default_descriptor();
+        let profile_id = format!(
+            "{}.{}@{}",
+            descriptor.namespace, descriptor.name, descriptor.semver
+        );
+        let mut profile_aliases = default_profile_aliases();
+        if !profile_aliases.contains(&profile_id) {
+            profile_aliases.push(profile_id.clone());
+        }
+        ProviderAdvertBodyV1 {
+            provider_id,
+            profile_id,
+            profile_aliases: Some(profile_aliases),
+            stake: StakePointer {
+                pool_id,
+                stake_amount: xor_micro(1_000_000),
+            },
+            qos: QosHints {
+                availability: AvailabilityTier::Hot,
+                max_retrieval_latency_ms: 500,
+                max_concurrent_streams: 5,
+            },
+            capabilities: vec![
+                CapabilityTlv {
+                    cap_type: CapabilityType::ToriiGateway,
+                    payload: Vec::new(),
+                },
+                CapabilityTlv {
+                    cap_type: CapabilityType::ChunkRangeFetch,
+                    payload: range_capability_payload(),
+                },
+            ],
+            endpoints: vec![sample_endpoint()],
+            rendezvous_topics: sample_rendezvous_topics(label),
+            path_policy: PathDiversityPolicy {
+                min_guard_weight: 10,
+                max_same_asn_per_path: 1,
+                max_same_pool_per_path: 1,
+            },
+            notes: None,
+            stream_budget: Some(sample_stream_budget()),
+            transport_hints: Some(sample_transport_hints()),
+        }
+    }
+
     fn sample_gateway_manifest_envelope() -> HybridPayloadEnvelopeV1 {
         HybridPayloadEnvelopeV1 {
             version: HYBRID_PAYLOAD_ENVELOPE_VERSION_V1,
@@ -3328,38 +3378,14 @@ mod tests {
 
     #[test]
     fn verify_provider_advert_signature_rejects_all_zero_signature_material() {
-        let descriptor = chunker_registry::default_descriptor();
-        let profile_handle = format!(
-            "{}.{}@{}",
-            descriptor.namespace, descriptor.name, descriptor.semver
-        );
         let advert_body = ProviderAdvertBodyV1 {
-            provider_id: [0x11; 32],
-            profile_id: profile_handle.clone(),
-            profile_aliases: Some(vec![profile_handle]),
-            stake: StakePointer {
-                pool_id: [0x22; 32],
-                stake_amount: xor_micro(1_000_000),
-            },
-            qos: QosHints {
-                availability: AvailabilityTier::Hot,
-                max_retrieval_latency_ms: 500,
-                max_concurrent_streams: 5,
-            },
             capabilities: vec![CapabilityTlv {
                 cap_type: CapabilityType::ToriiGateway,
                 payload: Vec::new(),
             }],
-            endpoints: vec![sample_endpoint()],
-            rendezvous_topics: sample_rendezvous_topics("zero-signature"),
-            path_policy: PathDiversityPolicy {
-                min_guard_weight: 10,
-                max_same_asn_per_path: 1,
-                max_same_pool_per_path: 1,
-            },
-            notes: None,
             stream_budget: None,
             transport_hints: None,
+            ..sample_provider_advert_body([0x11; 32], [0x22; 32], "zero-signature")
         };
         let signing_key = SigningKey::from_bytes(&[0xAB; 32]);
         let mut advert = signed_provider_advert(
@@ -3381,8 +3407,77 @@ mod tests {
         encode_gateway_manifest_envelope(&sample_gateway_manifest_envelope())
     }
 
+    fn sample_fetch_outcome(latency_ms: f64) -> FetchOutcome {
+        let provider = Arc::new(FetchProvider::new("did:sora:test"));
+        FetchOutcome {
+            chunks: vec![vec![1, 2, 3, 4]],
+            chunk_receipts: vec![ChunkReceipt {
+                chunk_index: 0,
+                provider: ProviderId::new("did:sora:test"),
+                attempts: 1,
+                latency_ms,
+                bytes: 4,
+            }],
+            provider_reports: vec![ProviderReport {
+                provider,
+                successes: 1,
+                failures: 0,
+                disabled: false,
+            }],
+        }
+    }
+
+    fn sample_report_context<'a>(outcome: &'a FetchOutcome, digest: &'a [u8]) -> ReportContext<'a> {
+        ReportContext {
+            outcome,
+            payload_len: 4,
+            digest,
+            car_stats: None,
+            car_verification: None,
+            provider_count: 1,
+            gateway_provider_count: 0,
+            provider_mix: "direct-only",
+            manifest_id: None,
+            manifest_cid: None,
+            gateway_manifest_provided: false,
+            telemetry_label: None,
+            telemetry_region: None,
+            transport_labels: transport_policy_labels(
+                Some(TransportPolicy::SoranetPreferred),
+                None,
+            ),
+        }
+    }
+
+    fn sample_scoreboard_options(
+        provider_count: u64,
+        gateway_provider_count: u64,
+    ) -> ScoreboardMetadataOptions<'static> {
+        ScoreboardMetadataOptions {
+            scoreboard_mode: true,
+            allow_implicit_metadata: false,
+            provider_count,
+            gateway_provider_count,
+            provider_mix: provider_mix_label(provider_count, gateway_provider_count),
+            max_parallel: None,
+            max_peers: None,
+            retry_budget: None,
+            failure_threshold: None,
+            assume_now: None,
+            telemetry_label: None,
+            telemetry_region: None,
+            gateway_manifest_id: None,
+            gateway_manifest_cid: None,
+            gateway_manifest_envelope_present: false,
+            transport_policy: None,
+            transport_policy_override: None,
+            anonymity_policy: None,
+            anonymity_policy_override: None,
+        }
+    }
+
     #[test]
-    fn runtime_provider_counts_reports_direct_and_gateway_lengths() {
+    fn runtime_provider_counts_and_mix_labels_cover_provider_combinations() {
         let mut registry = HashMap::new();
         let provider_file = NamedTempFile::new().expect("temp provider payload");
         registry.insert(
@@ -3398,68 +3493,36 @@ mod tests {
 
         assert_eq!(provider_count, 1);
         assert_eq!(gateway_count, 1);
-    }
+        assert_eq!(provider_mix_label(provider_count, gateway_count), "mixed");
 
-    #[test]
-    fn runtime_provider_counts_handles_gateway_only_runs() {
-        let mut registry = HashMap::new();
-        registry.insert("gw-alpha".to_string(), ProviderRuntime::Gateway);
-
-        let (provider_count, gateway_count) = runtime_provider_counts(&registry);
-
-        assert_eq!(provider_count, 0);
-        assert_eq!(gateway_count, 1);
-    }
-
-    #[test]
-    fn provider_mix_labels_gateway_only_runs() {
-        assert_eq!(provider_mix_label(0, 2), "gateway-only");
-    }
-
-    #[test]
-    fn provider_mix_labels_mixed_runs() {
-        assert_eq!(provider_mix_label(2, 2), "mixed");
+        registry.retain(|_, runtime| matches!(runtime, ProviderRuntime::Gateway));
+        assert_eq!(runtime_provider_counts(&registry), (0, 1));
+        for (counts, label) in [
+            ((0, 0), "none"),
+            ((2, 0), "direct-only"),
+            ((0, 2), "gateway-only"),
+            ((2, 2), "mixed"),
+        ] {
+            assert_eq!(provider_mix_label(counts.0, counts.1), label);
+        }
     }
 
     #[test]
     fn report_records_manifest_identifiers_when_present() {
-        let provider = Arc::new(FetchProvider::new("did:sora:test"));
-        let outcome = FetchOutcome {
-            chunks: vec![vec![1, 2, 3, 4]],
-            chunk_receipts: vec![ChunkReceipt {
-                chunk_index: 0,
-                provider: ProviderId::new("did:sora:test"),
-                attempts: 1,
-                latency_ms: 9.5,
-                bytes: 4,
-            }],
-            provider_reports: vec![ProviderReport {
-                provider: Arc::clone(&provider),
-                successes: 1,
-                failures: 0,
-                disabled: false,
-            }],
-        };
+        let outcome = sample_fetch_outcome(9.5);
         let digest = [0_u8; 32];
-        let transport_labels = transport_policy_labels(
-            Some(TransportPolicy::SoranetPreferred),
-            Some(TransportPolicy::DirectOnly),
-        );
         let report = build_report(ReportContext {
-            outcome: &outcome,
-            payload_len: 4,
-            digest: &digest,
-            car_stats: None,
-            car_verification: None,
             provider_count: 0,
             gateway_provider_count: 1,
             provider_mix: "gateway-only",
             manifest_id: Some("feedface"),
             manifest_cid: Some("c0ffee"),
             gateway_manifest_provided: true,
-            telemetry_label: None,
-            telemetry_region: None,
-            transport_labels,
+            transport_labels: transport_policy_labels(
+                Some(TransportPolicy::SoranetPreferred),
+                Some(TransportPolicy::DirectOnly),
+            ),
+            ..sample_report_context(&outcome, &digest)
         });
         let map = report.as_object().expect("report object");
         assert_eq!(
@@ -3493,42 +3556,9 @@ mod tests {
 
     #[test]
     fn report_omits_manifest_identifiers_when_absent() {
-        let provider = Arc::new(FetchProvider::new("did:sora:test"));
-        let outcome = FetchOutcome {
-            chunks: vec![vec![1, 2, 3, 4]],
-            chunk_receipts: vec![ChunkReceipt {
-                chunk_index: 0,
-                provider: ProviderId::new("did:sora:test"),
-                attempts: 1,
-                latency_ms: 9.5,
-                bytes: 4,
-            }],
-            provider_reports: vec![ProviderReport {
-                provider: Arc::clone(&provider),
-                successes: 1,
-                failures: 0,
-                disabled: false,
-            }],
-        };
+        let outcome = sample_fetch_outcome(9.5);
         let digest = [0_u8; 32];
-        let transport_labels =
-            transport_policy_labels(Some(TransportPolicy::SoranetPreferred), None);
-        let report = build_report(ReportContext {
-            outcome: &outcome,
-            payload_len: 4,
-            digest: &digest,
-            car_stats: None,
-            car_verification: None,
-            provider_count: 1,
-            gateway_provider_count: 0,
-            provider_mix: "direct-only",
-            manifest_id: None,
-            manifest_cid: None,
-            gateway_manifest_provided: false,
-            telemetry_label: None,
-            telemetry_region: None,
-            transport_labels,
-        });
+        let report = build_report(sample_report_context(&outcome, &digest));
         let map = report.as_object().expect("report object");
         assert!(map.get("manifest_id").is_none());
         assert!(map.get("manifest_cid").is_none());
@@ -3553,89 +3583,19 @@ mod tests {
     }
 
     #[test]
-    fn report_records_telemetry_label_when_present() {
-        let provider = Arc::new(FetchProvider::new("did:sora:test"));
-        let outcome = FetchOutcome {
-            chunks: vec![vec![1, 2, 3, 4]],
-            chunk_receipts: vec![ChunkReceipt {
-                chunk_index: 0,
-                provider: ProviderId::new("did:sora:test"),
-                attempts: 1,
-                latency_ms: 2.0,
-                bytes: 4,
-            }],
-            provider_reports: vec![ProviderReport {
-                provider: Arc::clone(&provider),
-                successes: 1,
-                failures: 0,
-                disabled: false,
-            }],
-        };
+    fn report_records_telemetry_metadata_when_present() {
+        let outcome = sample_fetch_outcome(2.0);
         let digest = [0_u8; 32];
-        let transport_labels =
-            transport_policy_labels(Some(TransportPolicy::SoranetPreferred), None);
         let report = build_report(ReportContext {
-            outcome: &outcome,
-            payload_len: 4,
-            digest: &digest,
-            car_stats: None,
-            car_verification: None,
-            provider_count: 1,
-            gateway_provider_count: 0,
-            provider_mix: "direct-only",
-            manifest_id: None,
-            manifest_cid: None,
-            gateway_manifest_provided: false,
             telemetry_label: Some("otel::ci"),
-            telemetry_region: None,
-            transport_labels,
+            telemetry_region: Some("regulated-eu"),
+            ..sample_report_context(&outcome, &digest)
         });
         let map = report.as_object().expect("report object");
         assert_eq!(
             map.get("telemetry_source").and_then(Value::as_str),
             Some("otel::ci")
         );
-    }
-
-    #[test]
-    fn report_records_telemetry_region_when_present() {
-        let provider = Arc::new(FetchProvider::new("did:sora:test"));
-        let outcome = FetchOutcome {
-            chunks: vec![vec![1, 2, 3, 4]],
-            chunk_receipts: vec![ChunkReceipt {
-                chunk_index: 0,
-                provider: ProviderId::new("did:sora:test"),
-                attempts: 1,
-                latency_ms: 2.0,
-                bytes: 4,
-            }],
-            provider_reports: vec![ProviderReport {
-                provider: Arc::clone(&provider),
-                successes: 1,
-                failures: 0,
-                disabled: false,
-            }],
-        };
-        let digest = [0_u8; 32];
-        let transport_labels =
-            transport_policy_labels(Some(TransportPolicy::SoranetPreferred), None);
-        let report = build_report(ReportContext {
-            outcome: &outcome,
-            payload_len: 4,
-            digest: &digest,
-            car_stats: None,
-            car_verification: None,
-            provider_count: 1,
-            gateway_provider_count: 0,
-            provider_mix: "direct-only",
-            manifest_id: None,
-            manifest_cid: None,
-            gateway_manifest_provided: false,
-            telemetry_label: None,
-            telemetry_region: Some("regulated-eu"),
-            transport_labels,
-        });
-        let map = report.as_object().expect("report object");
         assert_eq!(
             map.get("telemetry_region").and_then(Value::as_str),
             Some("regulated-eu")
@@ -3644,28 +3604,14 @@ mod tests {
 
     #[test]
     fn scoreboard_metadata_records_manifest_envelope_presence() {
-        let provider_count = 0;
-        let gateway_count = 1;
         let metadata = build_scoreboard_metadata(ScoreboardMetadataOptions {
-            scoreboard_mode: true,
-            allow_implicit_metadata: false,
-            provider_count,
-            gateway_provider_count: gateway_count,
-            provider_mix: provider_mix_label(provider_count, gateway_count),
-            max_parallel: None,
-            max_peers: None,
-            retry_budget: None,
-            failure_threshold: None,
             assume_now: Some(1_700_000_000),
             telemetry_label: Some("test-source"),
             telemetry_region: Some("iad-prod"),
             gateway_manifest_id: Some("feedface"),
             gateway_manifest_cid: Some("c0ffee"),
             gateway_manifest_envelope_present: true,
-            transport_policy: None,
-            transport_policy_override: None,
-            anonymity_policy: None,
-            anonymity_policy_override: None,
+            ..sample_scoreboard_options(0, 1)
         });
         let map = metadata.as_object().expect("metadata object");
         assert_eq!(
@@ -3693,29 +3639,7 @@ mod tests {
 
     #[test]
     fn scoreboard_metadata_marks_missing_manifest_envelope() {
-        let provider_count = 0;
-        let gateway_count = 0;
-        let metadata = build_scoreboard_metadata(ScoreboardMetadataOptions {
-            scoreboard_mode: true,
-            allow_implicit_metadata: false,
-            provider_count,
-            gateway_provider_count: gateway_count,
-            provider_mix: provider_mix_label(provider_count, gateway_count),
-            max_parallel: None,
-            max_peers: None,
-            retry_budget: None,
-            failure_threshold: None,
-            assume_now: None,
-            telemetry_label: None,
-            telemetry_region: None,
-            gateway_manifest_id: None,
-            gateway_manifest_cid: None,
-            gateway_manifest_envelope_present: false,
-            transport_policy: None,
-            transport_policy_override: None,
-            anonymity_policy: None,
-            anonymity_policy_override: None,
-        });
+        let metadata = build_scoreboard_metadata(sample_scoreboard_options(0, 0));
         let map = metadata.as_object().expect("metadata object");
         assert_eq!(
             map.get("gateway_manifest_provided")
@@ -3729,25 +3653,8 @@ mod tests {
     #[test]
     fn scoreboard_metadata_records_transport_policy_labels() {
         let metadata = build_scoreboard_metadata(ScoreboardMetadataOptions {
-            scoreboard_mode: true,
-            allow_implicit_metadata: false,
-            provider_count: 1,
-            gateway_provider_count: 1,
-            provider_mix: provider_mix_label(1, 1),
-            max_parallel: None,
-            max_peers: None,
-            retry_budget: None,
-            failure_threshold: None,
-            assume_now: None,
-            telemetry_label: None,
-            telemetry_region: None,
-            gateway_manifest_id: None,
-            gateway_manifest_cid: None,
-            gateway_manifest_envelope_present: false,
             transport_policy: Some(TransportPolicy::SoranetStrict),
-            transport_policy_override: None,
-            anonymity_policy: None,
-            anonymity_policy_override: None,
+            ..sample_scoreboard_options(1, 1)
         });
         let map = metadata.as_object().expect("metadata object");
         assert_eq!(
@@ -3765,25 +3672,9 @@ mod tests {
         );
 
         let metadata = build_scoreboard_metadata(ScoreboardMetadataOptions {
-            scoreboard_mode: true,
-            allow_implicit_metadata: false,
-            provider_count: 1,
-            gateway_provider_count: 1,
-            provider_mix: provider_mix_label(1, 1),
-            max_parallel: None,
-            max_peers: None,
-            retry_budget: None,
-            failure_threshold: None,
-            assume_now: None,
-            telemetry_label: None,
-            telemetry_region: None,
-            gateway_manifest_id: None,
-            gateway_manifest_cid: None,
-            gateway_manifest_envelope_present: false,
             transport_policy: Some(TransportPolicy::SoranetPreferred),
             transport_policy_override: Some(TransportPolicy::DirectOnly),
-            anonymity_policy: None,
-            anonymity_policy_override: None,
+            ..sample_scoreboard_options(1, 1)
         });
         let map = metadata.as_object().expect("metadata object");
         assert_eq!(
@@ -3805,25 +3696,8 @@ mod tests {
     #[test]
     fn scoreboard_metadata_records_anonymity_policy_labels() {
         let metadata = build_scoreboard_metadata(ScoreboardMetadataOptions {
-            scoreboard_mode: true,
-            allow_implicit_metadata: false,
-            provider_count: 1,
-            gateway_provider_count: 1,
-            provider_mix: provider_mix_label(1, 1),
-            max_parallel: None,
-            max_peers: None,
-            retry_budget: None,
-            failure_threshold: None,
-            assume_now: None,
-            telemetry_label: None,
-            telemetry_region: None,
-            gateway_manifest_id: None,
-            gateway_manifest_cid: None,
-            gateway_manifest_envelope_present: false,
-            transport_policy: None,
-            transport_policy_override: None,
             anonymity_policy: Some(AnonymityPolicy::GuardPq),
-            anonymity_policy_override: None,
+            ..sample_scoreboard_options(1, 1)
         });
         let map = metadata.as_object().expect("metadata object");
         assert_eq!(
@@ -3841,25 +3715,9 @@ mod tests {
         );
 
         let metadata = build_scoreboard_metadata(ScoreboardMetadataOptions {
-            scoreboard_mode: true,
-            allow_implicit_metadata: false,
-            provider_count: 1,
-            gateway_provider_count: 1,
-            provider_mix: provider_mix_label(1, 1),
-            max_parallel: None,
-            max_peers: None,
-            retry_budget: None,
-            failure_threshold: None,
-            assume_now: None,
-            telemetry_label: None,
-            telemetry_region: None,
-            gateway_manifest_id: None,
-            gateway_manifest_cid: None,
-            gateway_manifest_envelope_present: false,
-            transport_policy: None,
-            transport_policy_override: None,
             anonymity_policy: Some(AnonymityPolicy::MajorityPq),
             anonymity_policy_override: Some(AnonymityPolicy::StrictPq),
+            ..sample_scoreboard_options(1, 1)
         });
         let map = metadata.as_object().expect("metadata object");
         assert_eq!(
@@ -3879,41 +3737,27 @@ mod tests {
     }
 
     #[test]
-    fn gateway_manifest_flag_requires_gateway_providers() {
+    fn gateway_manifest_flag_accepts_only_valid_active_gateway_envelopes() {
         let envelope = sample_gateway_manifest_envelope_b64();
         assert!(
             !gateway_manifest_present(&Some(envelope.clone()), false),
             "presence flag should be false when no gateway providers are active"
         );
         assert!(gateway_manifest_present(&Some(envelope), true));
-    }
 
-    #[test]
-    fn gateway_manifest_flag_rejects_unknown_suite() {
         let mut envelope = sample_gateway_manifest_envelope();
         envelope.suite = "unknown-suite".to_string();
         let encoded = encode_gateway_manifest_envelope(&envelope);
         assert!(!gateway_manifest_present(&Some(encoded), true));
-    }
 
-    #[test]
-    fn gateway_manifest_flag_ignores_blank_values() {
-        assert!(!gateway_manifest_present(&Some("   ".to_string()), true));
-        assert!(!gateway_manifest_present(&None, true));
-    }
-
-    #[test]
-    fn gateway_manifest_flag_rejects_non_norito_payloads() {
-        let bogus = base64::engine::general_purpose::STANDARD.encode(b"not-an-envelope");
-        assert!(!gateway_manifest_present(&Some(bogus), true));
-    }
-
-    #[test]
-    fn gateway_manifest_flag_rejects_invalid_base64() {
-        assert!(!gateway_manifest_present(
-            &Some("not-base64!?".to_string()),
-            true
-        ));
+        for invalid in [
+            None,
+            Some("   ".to_string()),
+            Some(base64::engine::general_purpose::STANDARD.encode(b"not-an-envelope")),
+            Some("not-base64!?".to_string()),
+        ] {
+            assert!(!gateway_manifest_present(&invalid, true));
+        }
     }
 
     #[test]
@@ -3963,76 +3807,80 @@ mod tests {
     }
 
     #[test]
-    fn parse_provider_with_concurrency_and_weight() {
-        let spec = parse_provider_spec("alpha=/tmp/payload#4@3").expect("parse");
-        assert_eq!(spec.name, "alpha");
-        assert_eq!(spec.path, PathBuf::from("/tmp/payload"));
-        assert_eq!(spec.max_concurrent.get(), 4);
-        assert_eq!(spec.weight.unwrap().get(), 3);
-        assert!(spec.concurrency_explicit);
-        assert!(spec.weight_explicit);
-    }
-
-    #[test]
-    fn parse_provider_with_weight_only() {
-        let spec = parse_provider_spec("beta=/data/payload@5").expect("parse");
-        assert_eq!(spec.max_concurrent.get(), 2);
-        assert_eq!(spec.weight.unwrap().get(), 5);
-        assert!(!spec.concurrency_explicit);
-        assert!(spec.weight_explicit);
-    }
-
-    #[test]
-    fn parse_provider_with_concurrency_only() {
-        let spec = parse_provider_spec("gamma=/srv/payload#6").expect("parse");
-        assert_eq!(spec.max_concurrent.get(), 6);
-        assert_eq!(spec.weight.unwrap().get(), 1);
-        assert!(spec.concurrency_explicit);
-        assert!(!spec.weight_explicit);
-    }
-
-    #[test]
-    fn parse_provider_defaults_when_flags_omitted() {
-        let spec = parse_provider_spec("delta=/srv/payload").expect("parse");
-        assert_eq!(spec.max_concurrent.get(), 2);
-        assert_eq!(spec.weight.unwrap().get(), 1);
-        assert!(!spec.concurrency_explicit);
-        assert!(!spec.weight_explicit);
-    }
-
-    #[test]
-    fn parse_provider_rejects_noncanonical_concurrency() {
-        for value in [
-            "alpha=/tmp/payload#0",
-            "alpha=/tmp/payload#04",
-            "alpha=/tmp/payload#+4",
-            "alpha=/tmp/payload# 4",
-            "alpha=/tmp/payload#4 ",
-            "alpha=/tmp/payload#1844674407370955161618446744073709551616",
+    fn parse_provider_accepts_explicit_and_default_limits() {
+        for (input, name, path, concurrency, weight, explicit) in [
+            (
+                "alpha=/tmp/payload#4@3",
+                "alpha",
+                "/tmp/payload",
+                4,
+                3,
+                (true, true),
+            ),
+            (
+                "beta=/data/payload@5",
+                "beta",
+                "/data/payload",
+                2,
+                5,
+                (false, true),
+            ),
+            (
+                "gamma=/srv/payload#6",
+                "gamma",
+                "/srv/payload",
+                6,
+                1,
+                (true, false),
+            ),
+            (
+                "delta=/srv/payload",
+                "delta",
+                "/srv/payload",
+                2,
+                1,
+                (false, false),
+            ),
         ] {
-            let err = parse_provider_spec(value).expect_err("invalid concurrency must fail");
-            assert!(
-                err.contains("provider concurrency"),
-                "unexpected error for {value}: {err}"
-            );
+            let spec = parse_provider_spec(input).expect("parse provider fixture");
+            assert_eq!(spec.name, name);
+            assert_eq!(spec.path, PathBuf::from(path));
+            assert_eq!(spec.max_concurrent.get(), concurrency);
+            assert_eq!(spec.weight.expect("provider weight").get(), weight);
+            assert_eq!((spec.concurrency_explicit, spec.weight_explicit), explicit);
         }
     }
 
     #[test]
-    fn parse_provider_rejects_noncanonical_weight() {
-        for value in [
-            "alpha=/tmp/payload@0",
-            "alpha=/tmp/payload@03",
-            "alpha=/tmp/payload@+3",
-            "alpha=/tmp/payload@ 3",
-            "alpha=/tmp/payload@3 ",
-            "alpha=/tmp/payload@4294967296",
+    fn parse_provider_rejects_noncanonical_limits() {
+        for (field, values) in [
+            (
+                "provider concurrency",
+                &[
+                    "alpha=/tmp/payload#0",
+                    "alpha=/tmp/payload#04",
+                    "alpha=/tmp/payload#+4",
+                    "alpha=/tmp/payload# 4",
+                    "alpha=/tmp/payload#4 ",
+                    "alpha=/tmp/payload#1844674407370955161618446744073709551616",
+                ][..],
+            ),
+            (
+                "provider weight",
+                &[
+                    "alpha=/tmp/payload@0",
+                    "alpha=/tmp/payload@03",
+                    "alpha=/tmp/payload@+3",
+                    "alpha=/tmp/payload@ 3",
+                    "alpha=/tmp/payload@3 ",
+                    "alpha=/tmp/payload@4294967296",
+                ][..],
+            ),
         ] {
-            let err = parse_provider_spec(value).expect_err("invalid weight must fail");
-            assert!(
-                err.contains("provider weight"),
-                "unexpected error for {value}: {err}"
-            );
+            for value in values {
+                let err = parse_provider_spec(value).expect_err("invalid provider limit must fail");
+                assert!(err.contains(field), "unexpected error for {value}: {err}");
+            }
         }
     }
 
@@ -4172,35 +4020,8 @@ mod tests {
         write_canonical_plan(&plan_path, &plan);
 
         let advert_path = temp_path.join("provider.advert");
-        let descriptor = chunker_registry::default_descriptor();
-        let profile_handle = format!(
-            "{}.{}@{}",
-            descriptor.namespace, descriptor.name, descriptor.semver
-        );
         let now = unix_time_now().unwrap_or(1_700_000_000);
         let advert_body = ProviderAdvertBodyV1 {
-            provider_id: [0x11; 32],
-            profile_id: profile_handle.clone(),
-            profile_aliases: Some(vec![profile_handle.clone(), "sorafs-sf1".into()]),
-            stake: StakePointer {
-                pool_id: [0x22; 32],
-                stake_amount: xor_micro(1_000_000),
-            },
-            qos: QosHints {
-                availability: AvailabilityTier::Hot,
-                max_retrieval_latency_ms: 500,
-                max_concurrent_streams: 5,
-            },
-            capabilities: vec![
-                CapabilityTlv {
-                    cap_type: CapabilityType::ToriiGateway,
-                    payload: Vec::new(),
-                },
-                CapabilityTlv {
-                    cap_type: CapabilityType::ChunkRangeFetch,
-                    payload: range_capability_payload(),
-                },
-            ],
             endpoints: vec![AdvertEndpoint {
                 kind: EndpointKind::Torii,
                 host_pattern: "localhost".into(),
@@ -4209,19 +4030,10 @@ mod tests {
                     value: b"h2".to_vec(),
                 }],
             }],
-            rendezvous_topics: vec![RendezvousTopic {
-                topic: "sorafs.sf1.primary".into(),
-                region: "global".into(),
-            }],
-            path_policy: PathDiversityPolicy {
-                min_guard_weight: 10,
-                max_same_asn_per_path: 1,
-                max_same_pool_per_path: 1,
-            },
             notes: Some("test provider".into()),
-            stream_budget: Some(sample_stream_budget()),
-            transport_hints: Some(sample_transport_hints()),
+            ..sample_provider_advert_body([0x11; 32], [0x22; 32], "sf1")
         };
+        let profile_handle = advert_body.profile_id.clone();
         let signing_key = SigningKey::from_bytes(&[0xAB; 32]);
         let advert = signed_provider_advert(advert_body, &signing_key, now, now + 3_600, false);
         let advert_bytes = to_bytes(&advert).expect("serialize advert");
@@ -4267,7 +4079,7 @@ mod tests {
                 .get("stake_amount")
                 .and_then(Value::as_str)
                 .expect("stake_amount"),
-            "1000000"
+            xor_micro(1_000_000).to_string()
         );
         assert!(
             metadata
@@ -4354,18 +4166,9 @@ mod tests {
         write_canonical_plan(&plan_path, &plan);
 
         let advert_path = temp_path.join("provider.advert");
-        let descriptor = chunker_registry::default_descriptor();
-        let profile_handle = format!(
-            "{}.{}@{}",
-            descriptor.namespace, descriptor.name, descriptor.semver
-        );
-        let profile_aliases = default_profile_aliases();
         let now = unix_time_now().unwrap_or(1_700_000_000);
         let provider_id = [0x44; 32];
         let advert_body = ProviderAdvertBodyV1 {
-            provider_id,
-            profile_id: profile_handle.clone(),
-            profile_aliases: Some(profile_aliases.clone()),
             stake: StakePointer {
                 pool_id: [0x55; 32],
                 stake_amount: xor_micro(750_000),
@@ -4375,26 +4178,8 @@ mod tests {
                 max_retrieval_latency_ms: 400,
                 max_concurrent_streams: 4,
             },
-            capabilities: vec![
-                CapabilityTlv {
-                    cap_type: CapabilityType::ToriiGateway,
-                    payload: Vec::new(),
-                },
-                CapabilityTlv {
-                    cap_type: CapabilityType::ChunkRangeFetch,
-                    payload: range_capability_payload(),
-                },
-            ],
-            endpoints: vec![sample_endpoint()],
-            rendezvous_topics: sample_rendezvous_topics("alpha"),
-            path_policy: PathDiversityPolicy {
-                min_guard_weight: 10,
-                max_same_asn_per_path: 1,
-                max_same_pool_per_path: 1,
-            },
             notes: Some("scoreboard integration".into()),
-            stream_budget: Some(sample_stream_budget()),
-            transport_hints: Some(sample_transport_hints()),
+            ..sample_provider_advert_body(provider_id, [0x55; 32], "alpha")
         };
         let signing_key = SigningKey::from_bytes(&[0x9F; 32]);
         let advert = signed_provider_advert(advert_body, &signing_key, now, now + 3_600, false);
@@ -4480,18 +4265,9 @@ mod tests {
         let plan_path = temp_path.join("plan.json");
         write_canonical_plan(&plan_path, &plan);
 
-        let descriptor = chunker_registry::default_descriptor();
-        let profile_handle = format!(
-            "{}.{}@{}",
-            descriptor.namespace, descriptor.name, descriptor.semver
-        );
-        let profile_aliases = default_profile_aliases();
         let now = unix_time_now().unwrap_or(1_700_000_000);
 
         let advert_alpha = ProviderAdvertBodyV1 {
-            provider_id: [0x66; 32],
-            profile_id: profile_handle.clone(),
-            profile_aliases: Some(profile_aliases.clone()),
             stake: StakePointer {
                 pool_id: [0x01; 32],
                 stake_amount: xor_micro(600_000),
@@ -4501,31 +4277,10 @@ mod tests {
                 max_retrieval_latency_ms: 400,
                 max_concurrent_streams: 3,
             },
-            capabilities: vec![
-                CapabilityTlv {
-                    cap_type: CapabilityType::ToriiGateway,
-                    payload: Vec::new(),
-                },
-                CapabilityTlv {
-                    cap_type: CapabilityType::ChunkRangeFetch,
-                    payload: range_capability_payload(),
-                },
-            ],
-            endpoints: vec![sample_endpoint()],
-            rendezvous_topics: sample_rendezvous_topics("alpha"),
-            path_policy: PathDiversityPolicy {
-                min_guard_weight: 10,
-                max_same_asn_per_path: 1,
-                max_same_pool_per_path: 1,
-            },
             notes: Some("alpha provider".into()),
-            stream_budget: Some(sample_stream_budget()),
-            transport_hints: Some(sample_transport_hints()),
+            ..sample_provider_advert_body([0x66; 32], [0x01; 32], "alpha")
         };
         let advert_beta = ProviderAdvertBodyV1 {
-            provider_id: [0x77; 32],
-            profile_id: profile_handle.clone(),
-            profile_aliases: Some(profile_aliases.clone()),
             stake: StakePointer {
                 pool_id: [0x02; 32],
                 stake_amount: xor_micro(900_000),
@@ -4535,26 +4290,8 @@ mod tests {
                 max_retrieval_latency_ms: 350,
                 max_concurrent_streams: 4,
             },
-            capabilities: vec![
-                CapabilityTlv {
-                    cap_type: CapabilityType::ToriiGateway,
-                    payload: Vec::new(),
-                },
-                CapabilityTlv {
-                    cap_type: CapabilityType::ChunkRangeFetch,
-                    payload: range_capability_payload(),
-                },
-            ],
-            endpoints: vec![sample_endpoint()],
-            rendezvous_topics: sample_rendezvous_topics("beta"),
-            path_policy: PathDiversityPolicy {
-                min_guard_weight: 10,
-                max_same_asn_per_path: 1,
-                max_same_pool_per_path: 1,
-            },
             notes: Some("beta provider".into()),
-            stream_budget: Some(sample_stream_budget()),
-            transport_hints: Some(sample_transport_hints()),
+            ..sample_provider_advert_body([0x77; 32], [0x02; 32], "beta")
         };
 
         let advert_path_alpha = temp_path.join("alpha.advert");
@@ -4643,16 +4380,8 @@ mod tests {
         let plan_path = temp_path.join("plan.json");
         write_canonical_plan(&plan_path, &plan);
 
-        let descriptor = chunker_registry::default_descriptor();
-        let profile_handle = format!(
-            "{}.{}@{}",
-            descriptor.namespace, descriptor.name, descriptor.semver
-        );
         let now = unix_time_now().unwrap_or(1_700_000_000);
         let advert_body = ProviderAdvertBodyV1 {
-            provider_id: [0xAA; 32],
-            profile_id: profile_handle.clone(),
-            profile_aliases: Some(vec![profile_handle.clone(), "sorafs-sf1".into()]),
             stake: StakePointer {
                 pool_id: [0xBB; 32],
                 stake_amount: xor_micro(1_500_000),
@@ -4666,23 +4395,9 @@ mod tests {
                 cap_type: CapabilityType::ToriiGateway,
                 payload: Vec::new(),
             }],
-            endpoints: vec![AdvertEndpoint {
-                kind: EndpointKind::Torii,
-                host_pattern: "localhost".into(),
-                metadata: Vec::new(),
-            }],
-            rendezvous_topics: vec![RendezvousTopic {
-                topic: "sorafs.sf1.primary".into(),
-                region: "global".into(),
-            }],
-            path_policy: PathDiversityPolicy {
-                min_guard_weight: 10,
-                max_same_asn_per_path: 1,
-                max_same_pool_per_path: 1,
-            },
-            notes: None,
             stream_budget: None,
             transport_hints: None,
+            ..sample_provider_advert_body([0xAA; 32], [0xBB; 32], "sf1")
         };
         let signing_key = SigningKey::from_bytes(&[0x01; 32]);
         let advert = signed_provider_advert(advert_body, &signing_key, now, now + 3_600, false);
@@ -4911,15 +4626,7 @@ mod tests {
 
     #[test]
     fn provider_advert_concurrency_respects_stream_budget() {
-        let descriptor = chunker_registry::default_descriptor();
-        let profile_handle = format!(
-            "{}.{}@{}",
-            descriptor.namespace, descriptor.name, descriptor.semver
-        );
         let advert_body = ProviderAdvertBodyV1 {
-            provider_id: [0x42; 32],
-            profile_id: profile_handle.clone(),
-            profile_aliases: Some(vec![profile_handle.clone(), "sorafs-sf1".into()]),
             stake: StakePointer {
                 pool_id: [0x24; 32],
                 stake_amount: xor_micro(2_000_000),
@@ -4929,33 +4636,17 @@ mod tests {
                 max_retrieval_latency_ms: 800,
                 max_concurrent_streams: 6,
             },
-            capabilities: vec![
-                CapabilityTlv {
-                    cap_type: CapabilityType::ToriiGateway,
-                    payload: Vec::new(),
-                },
-                CapabilityTlv {
-                    cap_type: CapabilityType::ChunkRangeFetch,
-                    payload: range_capability_payload(),
-                },
-            ],
             endpoints: vec![AdvertEndpoint {
                 kind: EndpointKind::Torii,
                 host_pattern: "storage".into(),
                 metadata: vec![],
-            }],
-            rendezvous_topics: vec![RendezvousTopic {
-                topic: "sorafs.sf1.primary".into(),
-                region: "global".into(),
             }],
             path_policy: PathDiversityPolicy {
                 min_guard_weight: 5,
                 max_same_asn_per_path: 1,
                 max_same_pool_per_path: 1,
             },
-            notes: None,
-            stream_budget: Some(sample_stream_budget()),
-            transport_hints: Some(sample_transport_hints()),
+            ..sample_provider_advert_body([0x42; 32], [0x24; 32], "sf1")
         };
         let advert = ProviderAdvertV1 {
             version: PROVIDER_ADVERT_VERSION_V1,
@@ -4984,7 +4675,7 @@ mod tests {
     }
 
     #[test]
-    fn fetch_cli_rejects_unknown_capabilities_without_allow_flag() {
+    fn fetch_cli_enforces_unknown_capability_policy() {
         let (_tempdir, temp_path) = canonical_tempdir();
         let payload_path = temp_path.join("payload.bin");
         let payload = write_payload(&payload_path, 4 * 1024);
@@ -4993,166 +4684,72 @@ mod tests {
         let plan_path = temp_path.join("plan.json");
         write_canonical_plan(&plan_path, &plan);
 
-        let descriptor = chunker_registry::default_descriptor();
-        let profile_handle = format!(
-            "{}.{}@{}",
-            descriptor.namespace, descriptor.name, descriptor.semver
-        );
         let now = unix_time_now().unwrap_or(1_700_000_000);
-        let advert_body = ProviderAdvertBodyV1 {
-            provider_id: [0x21; 32],
-            profile_id: profile_handle.clone(),
-            profile_aliases: Some(vec![profile_handle.clone(), "sorafs-sf1".into()]),
-            stake: StakePointer {
-                pool_id: [0x31; 32],
-                stake_amount: xor_micro(2_000_000),
-            },
-            qos: QosHints {
-                availability: AvailabilityTier::Hot,
-                max_retrieval_latency_ms: 350,
-                max_concurrent_streams: 6,
-            },
-            capabilities: vec![
-                CapabilityTlv {
-                    cap_type: CapabilityType::ToriiGateway,
-                    payload: Vec::new(),
-                },
-                CapabilityTlv {
-                    cap_type: CapabilityType::ChunkRangeFetch,
-                    payload: range_capability_payload(),
-                },
-                CapabilityTlv {
-                    cap_type: CapabilityType::VendorReserved,
-                    payload: vec![0xFF],
-                },
-            ],
-            endpoints: vec![AdvertEndpoint {
-                kind: EndpointKind::Torii,
-                host_pattern: "localhost".into(),
-                metadata: Vec::new(),
-            }],
-            rendezvous_topics: vec![RendezvousTopic {
-                topic: "sorafs.sf1.primary".into(),
-                region: "global".into(),
-            }],
-            path_policy: PathDiversityPolicy {
-                min_guard_weight: 10,
-                max_same_asn_per_path: 1,
-                max_same_pool_per_path: 1,
-            },
-            notes: None,
-            stream_budget: Some(sample_stream_budget()),
-            transport_hints: Some(sample_transport_hints()),
+        let mut advert_body = sample_provider_advert_body([0x41; 32], [0x51; 32], "sf1");
+        advert_body.stake = StakePointer {
+            pool_id: [0x51; 32],
+            stake_amount: xor_micro(2_500_000),
         };
-        let signing_key = SigningKey::from_bytes(&[0x55; 32]);
-        let advert = signed_provider_advert(advert_body, &signing_key, now, now + 6_000, false);
-        let advert_bytes = to_bytes(&advert).expect("serialize advert");
+        advert_body.qos = QosHints {
+            availability: AvailabilityTier::Warm,
+            max_retrieval_latency_ms: 800,
+            max_concurrent_streams: 3,
+        };
+        advert_body.capabilities.push(CapabilityTlv {
+            cap_type: CapabilityType::VendorReserved,
+            payload: vec![0xAA, 0xBB],
+        });
+        advert_body.path_policy = PathDiversityPolicy {
+            min_guard_weight: 8,
+            max_same_asn_per_path: 1,
+            max_same_pool_per_path: 1,
+        };
+        let signing_key = SigningKey::from_bytes(&[0x77; 32]);
         let advert_path = temp_path.join("provider.advert");
-        fs::write(&advert_path, advert_bytes).expect("write advert");
 
-        let assert = sorafs_fetch_cmd()
+        let denied_advert =
+            signed_provider_advert(advert_body.clone(), &signing_key, now, now + 7_200, false);
+        fs::write(
+            &advert_path,
+            to_bytes(&denied_advert).expect("serialize denied advert"),
+        )
+        .expect("write denied advert");
+        let denied = sorafs_fetch_cmd()
             .arg(format!("--plan={}", plan_path.display()))
             .arg(format!("--provider=alpha={}", payload_path.display()))
             .arg(format!("--provider-advert=alpha={}", advert_path.display()))
             .assert()
             .failure();
-
-        let stderr = String::from_utf8(assert.get_output().stderr.clone()).expect("utf8 stderr");
+        let stderr = String::from_utf8(denied.get_output().stderr.clone()).expect("utf8 stderr");
         assert!(stderr.contains("unsupported capabilities"));
-    }
 
-    #[test]
-    fn fetch_cli_ignores_unknown_capabilities_when_allowed() {
-        let (_tempdir, temp_path) = canonical_tempdir();
-        let payload_path = temp_path.join("payload.bin");
-        let payload = write_payload(&payload_path, 4 * 1024);
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let plan_path = temp_path.join("plan.json");
-        write_canonical_plan(&plan_path, &plan);
-
-        let descriptor = chunker_registry::default_descriptor();
-        let profile_handle = format!(
-            "{}.{}@{}",
-            descriptor.namespace, descriptor.name, descriptor.semver
-        );
-        let now = unix_time_now().unwrap_or(1_700_000_000);
-        let advert_body = ProviderAdvertBodyV1 {
-            provider_id: [0x41; 32],
-            profile_id: profile_handle.clone(),
-            profile_aliases: Some(vec![profile_handle.clone(), "sorafs-sf1".into()]),
-            stake: StakePointer {
-                pool_id: [0x51; 32],
-                stake_amount: xor_micro(2_500_000),
-            },
-            qos: QosHints {
-                availability: AvailabilityTier::Warm,
-                max_retrieval_latency_ms: 800,
-                max_concurrent_streams: 3,
-            },
-            capabilities: vec![
-                CapabilityTlv {
-                    cap_type: CapabilityType::ToriiGateway,
-                    payload: Vec::new(),
-                },
-                CapabilityTlv {
-                    cap_type: CapabilityType::ChunkRangeFetch,
-                    payload: range_capability_payload(),
-                },
-                CapabilityTlv {
-                    cap_type: CapabilityType::VendorReserved,
-                    payload: vec![0xAA, 0xBB],
-                },
-            ],
-            endpoints: vec![AdvertEndpoint {
-                kind: EndpointKind::Torii,
-                host_pattern: "localhost".into(),
-                metadata: Vec::new(),
-            }],
-            rendezvous_topics: vec![RendezvousTopic {
-                topic: "sorafs.sf1.primary".into(),
-                region: "global".into(),
-            }],
-            path_policy: PathDiversityPolicy {
-                min_guard_weight: 8,
-                max_same_asn_per_path: 1,
-                max_same_pool_per_path: 1,
-            },
-            notes: None,
-            stream_budget: Some(sample_stream_budget()),
-            transport_hints: Some(sample_transport_hints()),
-        };
-        let signing_key = SigningKey::from_bytes(&[0x77; 32]);
-        let advert = signed_provider_advert(advert_body, &signing_key, now, now + 7_200, true);
-        let advert_bytes = to_bytes(&advert).expect("serialize advert");
-        let advert_path = temp_path.join("provider.advert");
-        fs::write(&advert_path, advert_bytes).expect("write advert");
-
-        let assert = sorafs_fetch_cmd()
+        let allowed_advert =
+            signed_provider_advert(advert_body, &signing_key, now, now + 7_200, true);
+        fs::write(
+            &advert_path,
+            to_bytes(&allowed_advert).expect("serialize allowed advert"),
+        )
+        .expect("write allowed advert");
+        let allowed = sorafs_fetch_cmd()
             .arg(format!("--plan={}", plan_path.display()))
             .arg(format!("--provider=alpha={}", payload_path.display()))
             .arg(format!("--provider-advert=alpha={}", advert_path.display()))
             .assert()
             .success();
 
-        let stderr = String::from_utf8(assert.get_output().stderr.clone()).expect("utf8 stderr");
+        let stderr = String::from_utf8(allowed.get_output().stderr.clone()).expect("utf8 stderr");
         assert!(stderr.contains("advertised unknown capabilities"));
-
-        let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("utf8 stdout");
+        let stdout = String::from_utf8(allowed.get_output().stdout.clone()).expect("utf8 stdout");
         let report: Value = norito::json::from_str(&stdout).expect("parse report");
-        let provider_reports = report
+        let capabilities = report
             .get("provider_reports")
             .and_then(Value::as_array)
-            .expect("provider reports array");
-        let provider = provider_reports.first().expect("provider entry");
-        let metadata = provider
-            .get("metadata")
+            .and_then(|reports| reports.first())
+            .and_then(|provider| provider.get("metadata"))
             .and_then(Value::as_object)
-            .expect("metadata present");
-        let capabilities = metadata
-            .get("capabilities")
+            .and_then(|metadata| metadata.get("capabilities"))
             .and_then(Value::as_array)
-            .expect("capabilities present");
+            .expect("provider capability labels");
         let capability_names: Vec<&str> = capabilities.iter().filter_map(Value::as_str).collect();
         assert!(capability_names.contains(&"chunk_range_fetch"));
         assert!(capability_names.contains(&"torii_gateway"));
@@ -5169,12 +4766,6 @@ mod tests {
         let plan_path = temp_path.join("plan.json");
         write_canonical_plan(&plan_path, &plan);
 
-        let descriptor = chunker_registry::default_descriptor();
-        let profile_handle = format!(
-            "{}.{}@{}",
-            descriptor.namespace, descriptor.name, descriptor.semver
-        );
-        let profile_aliases = default_profile_aliases();
         let now = unix_time_now().unwrap_or(1_700_000_000);
         let pq_payload = ProviderCapabilitySoranetPqV1 {
             supports_guard: true,
@@ -5183,51 +4774,18 @@ mod tests {
         }
         .to_bytes()
         .expect("encode soranet_pq");
-        let advert_body = ProviderAdvertBodyV1 {
-            provider_id: [0x31; 32],
-            profile_id: profile_handle.clone(),
-            profile_aliases: Some(profile_aliases.clone()),
-            stake: StakePointer {
-                pool_id: [0x41; 32],
-                stake_amount: xor_micro(1_500_000),
-            },
-            qos: QosHints {
-                availability: AvailabilityTier::Hot,
-                max_retrieval_latency_ms: 600,
-                max_concurrent_streams: 5,
-            },
-            capabilities: vec![
-                CapabilityTlv {
-                    cap_type: CapabilityType::ToriiGateway,
-                    payload: Vec::new(),
-                },
-                CapabilityTlv {
-                    cap_type: CapabilityType::SoraNetHybridPq,
-                    payload: pq_payload,
-                },
-                CapabilityTlv {
-                    cap_type: CapabilityType::ChunkRangeFetch,
-                    payload: range_capability_payload(),
-                },
-            ],
-            endpoints: vec![AdvertEndpoint {
-                kind: EndpointKind::Torii,
-                host_pattern: "relay.example.com".into(),
-                metadata: Vec::new(),
-            }],
-            rendezvous_topics: vec![RendezvousTopic {
-                topic: "sorafs.sf1.primary".into(),
-                region: "global".into(),
-            }],
-            path_policy: PathDiversityPolicy {
-                min_guard_weight: 10,
-                max_same_asn_per_path: 1,
-                max_same_pool_per_path: 1,
-            },
-            notes: None,
-            stream_budget: Some(sample_stream_budget()),
-            transport_hints: Some(sample_transport_hints()),
-        };
+        let mut advert_body = sample_provider_advert_body([0x31; 32], [0x41; 32], "sf1");
+        advert_body.stake.stake_amount = xor_micro(1_500_000);
+        advert_body.qos.max_retrieval_latency_ms = 600;
+        advert_body.capabilities.push(CapabilityTlv {
+            cap_type: CapabilityType::SoraNetHybridPq,
+            payload: pq_payload,
+        });
+        advert_body.endpoints = vec![AdvertEndpoint {
+            kind: EndpointKind::Torii,
+            host_pattern: "relay.example.com".into(),
+            metadata: Vec::new(),
+        }];
         let signing_key = SigningKey::from_bytes(&[0x66; 32]);
         let advert = signed_provider_advert(advert_body, &signing_key, now, now + 7_200, false);
         let advert_bytes = to_bytes(&advert).expect("serialize advert");
@@ -5286,53 +4844,13 @@ mod tests {
         let plan_path = temp_path.join("plan.json");
         write_canonical_plan(&plan_path, &plan);
 
-        let descriptor = chunker_registry::default_descriptor();
-        let profile_handle = format!(
-            "{}.{}@{}",
-            descriptor.namespace, descriptor.name, descriptor.semver
-        );
         let base_now = unix_time_now().unwrap_or(1_700_000_000);
         let issued_at = base_now.saturating_sub(13 * 3_600);
-        let advert_body = ProviderAdvertBodyV1 {
-            provider_id: [0x61; 32],
-            profile_id: profile_handle.clone(),
-            profile_aliases: Some(vec![profile_handle.clone(), "sorafs-sf1".into()]),
-            stake: StakePointer {
-                pool_id: [0x71; 32],
-                stake_amount: xor_micro(1_000_000),
-            },
-            qos: QosHints {
-                availability: AvailabilityTier::Warm,
-                max_retrieval_latency_ms: 900,
-                max_concurrent_streams: 3,
-            },
-            capabilities: vec![
-                CapabilityTlv {
-                    cap_type: CapabilityType::ToriiGateway,
-                    payload: Vec::new(),
-                },
-                CapabilityTlv {
-                    cap_type: CapabilityType::ChunkRangeFetch,
-                    payload: range_capability_payload(),
-                },
-            ],
-            endpoints: vec![AdvertEndpoint {
-                kind: EndpointKind::Torii,
-                host_pattern: "localhost".into(),
-                metadata: Vec::new(),
-            }],
-            rendezvous_topics: vec![RendezvousTopic {
-                topic: "sorafs.sf1.primary".into(),
-                region: "global".into(),
-            }],
-            path_policy: PathDiversityPolicy {
-                min_guard_weight: 10,
-                max_same_asn_per_path: 1,
-                max_same_pool_per_path: 1,
-            },
-            notes: None,
-            stream_budget: Some(sample_stream_budget()),
-            transport_hints: Some(sample_transport_hints()),
+        let mut advert_body = sample_provider_advert_body([0x61; 32], [0x71; 32], "sf1");
+        advert_body.qos = QosHints {
+            availability: AvailabilityTier::Warm,
+            max_retrieval_latency_ms: 900,
+            max_concurrent_streams: 3,
         };
         let signing_key = SigningKey::from_bytes(&[0x91; 32]);
         let advert = signed_provider_advert(

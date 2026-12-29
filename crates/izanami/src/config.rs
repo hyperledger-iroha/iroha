@@ -1199,13 +1199,12 @@ fn lane_rule_to_value(
 mod tests {
     use super::*;
 
-    #[test]
-    fn chaos_config_rejects_invalid_faulty_counts() {
-        let args = IzanamiArgs {
+    fn valid_args() -> IzanamiArgs {
+        IzanamiArgs {
             tui: false,
             allow_net: true,
-            peers: 2,
-            faulty: 3,
+            peers: 1,
+            faulty: 0,
             duration: Duration::from_secs(1),
             pipeline_time: None,
             target_blocks: None,
@@ -1228,98 +1227,46 @@ mod tests {
             allow_contract_deploy_in_stable: false,
             log_filter: "info".to_string(),
             fault_interval_min: Duration::from_secs(1),
-            fault_interval_max: Duration::from_secs(2),
-            faults: FaultArgs {
-                crash_restart: true,
-                wipe_storage: true,
-                spam_invalid_transactions: true,
-                network_latency: true,
-                network_partition: true,
-                network_packet_loss: true,
-                cpu_stress: true,
-                disk_saturation: true,
-            },
+            fault_interval_max: Duration::from_secs(1),
+            faults: FaultArgs::default(),
             packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
             nexus: false,
             diagnostic_dir: None,
+        }
+    }
+
+    #[test]
+    fn chaos_config_rejects_invalid_faulty_counts() {
+        let mut args = valid_args();
+        args.peers = 2;
+        args.faulty = 3;
+        args.fault_interval_max = Duration::from_secs(2);
+        args.faults = FaultArgs {
+            crash_restart: true,
+            wipe_storage: true,
+            spam_invalid_transactions: true,
+            network_latency: true,
+            network_partition: true,
+            network_packet_loss: true,
+            cpu_stress: true,
+            disk_saturation: true,
         };
         assert!(ChaosConfig::try_from(args).is_err());
     }
 
     #[test]
     fn init_tracing_is_idempotent() {
-        let args = IzanamiArgs {
-            tui: false,
-            allow_net: true,
-            peers: 1,
-            faulty: 0,
-            duration: Duration::from_secs(1),
-            pipeline_time: None,
-            target_blocks: None,
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(42),
-            tps: 1.0,
-            max_inflight: 1,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            log_filter: "warn".to_string(),
-            fault_interval_min: Duration::from_secs(1),
-            fault_interval_max: Duration::from_secs(1),
-            faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            nexus: false,
-            diagnostic_dir: None,
-        };
+        let mut args = valid_args();
+        args.seed = Some(42);
+        args.log_filter = "warn".to_string();
         init_tracing_with_filter(&args.log_filter);
         init_tracing_with_filter(&args.log_filter);
     }
 
     #[test]
     fn chaos_config_requires_allow_net_opt_in() {
-        let args = IzanamiArgs {
-            tui: false,
-            allow_net: false,
-            peers: 1,
-            faulty: 0,
-            duration: Duration::from_secs(1),
-            pipeline_time: None,
-            target_blocks: None,
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: None,
-            tps: 1.0,
-            max_inflight: 1,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            log_filter: "info".to_string(),
-            fault_interval_min: Duration::from_secs(1),
-            fault_interval_max: Duration::from_secs(1),
-            faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            nexus: false,
-            diagnostic_dir: None,
-        };
+        let mut args = valid_args();
+        args.allow_net = false;
         let Err(err) = ChaosConfig::try_from(args) else {
             panic!("allow_net=false should prevent ChaosConfig construction");
         };
@@ -1331,81 +1278,19 @@ mod tests {
 
     #[test]
     fn chaos_config_rejects_zero_target_blocks() {
-        let args = IzanamiArgs {
-            tui: false,
-            allow_net: true,
-            peers: 1,
-            faulty: 0,
-            duration: Duration::from_secs(1),
-            pipeline_time: None,
-            target_blocks: Some(0),
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: None,
-            tps: 1.0,
-            max_inflight: 1,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            log_filter: "info".to_string(),
-            fault_interval_min: Duration::from_secs(1),
-            fault_interval_max: Duration::from_secs(1),
-            faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            nexus: false,
-            diagnostic_dir: None,
-        };
+        let mut args = valid_args();
+        args.target_blocks = Some(0);
         assert!(ChaosConfig::try_from(args).is_err());
     }
 
     #[test]
     fn chaos_config_rejects_pipeline_time_under_minimum() {
-        let args = IzanamiArgs {
-            tui: false,
-            allow_net: true,
-            peers: 1,
-            faulty: 0,
-            duration: Duration::from_secs(1),
-            pipeline_time: Some(
-                MIN_PIPELINE_TIME
-                    .checked_sub(Duration::from_millis(1))
-                    .unwrap_or(Duration::ZERO),
-            ),
-            target_blocks: None,
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: None,
-            tps: 1.0,
-            max_inflight: 1,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            log_filter: "info".to_string(),
-            fault_interval_min: Duration::from_secs(1),
-            fault_interval_max: Duration::from_secs(1),
-            faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            nexus: false,
-            diagnostic_dir: None,
-        };
+        let mut args = valid_args();
+        args.pipeline_time = Some(
+            MIN_PIPELINE_TIME
+                .checked_sub(Duration::from_millis(1))
+                .unwrap_or(Duration::ZERO),
+        );
         let Err(err) = ChaosConfig::try_from(args) else {
             panic!("pipeline_time below minimum should fail");
         };
@@ -1506,39 +1391,10 @@ mod tests {
 
     #[test]
     fn chaos_config_rejects_progress_interval_over_timeout() {
-        let args = IzanamiArgs {
-            tui: false,
-            allow_net: true,
-            peers: 1,
-            faulty: 0,
-            duration: Duration::from_secs(1),
-            pipeline_time: None,
-            target_blocks: Some(5),
-            progress_interval: Duration::from_secs(10),
-            progress_timeout: Duration::from_secs(5),
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: None,
-            tps: 1.0,
-            max_inflight: 1,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            log_filter: "info".to_string(),
-            fault_interval_min: Duration::from_secs(1),
-            fault_interval_max: Duration::from_secs(1),
-            faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            nexus: false,
-            diagnostic_dir: None,
-        };
+        let mut args = valid_args();
+        args.target_blocks = Some(5);
+        args.progress_interval = Duration::from_secs(10);
+        args.progress_timeout = Duration::from_secs(5);
         let Err(err) = ChaosConfig::try_from(args) else {
             panic!("progress_interval > progress_timeout should fail");
         };
@@ -1550,39 +1406,8 @@ mod tests {
 
     #[test]
     fn chaos_config_rejects_non_finite_tps() {
-        let args = IzanamiArgs {
-            tui: false,
-            allow_net: true,
-            peers: 1,
-            faulty: 0,
-            duration: Duration::from_secs(1),
-            pipeline_time: None,
-            target_blocks: None,
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: None,
-            tps: f64::NAN,
-            max_inflight: 1,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            log_filter: "info".to_string(),
-            fault_interval_min: Duration::from_secs(1),
-            fault_interval_max: Duration::from_secs(1),
-            faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            nexus: false,
-            diagnostic_dir: None,
-        };
+        let mut args = valid_args();
+        args.tps = f64::NAN;
         let Err(err) = ChaosConfig::try_from(args) else {
             panic!("non-finite tps should fail");
         };
@@ -1594,39 +1419,8 @@ mod tests {
 
     #[test]
     fn chaos_config_rejects_tps_too_high_for_timer() {
-        let args = IzanamiArgs {
-            tui: false,
-            allow_net: true,
-            peers: 1,
-            faulty: 0,
-            duration: Duration::from_secs(1),
-            pipeline_time: None,
-            target_blocks: None,
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: None,
-            tps: f64::MAX,
-            max_inflight: 1,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            log_filter: "info".to_string(),
-            fault_interval_min: Duration::from_secs(1),
-            fault_interval_max: Duration::from_secs(1),
-            faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            nexus: false,
-            diagnostic_dir: None,
-        };
+        let mut args = valid_args();
+        args.tps = f64::MAX;
         let Err(err) = ChaosConfig::try_from(args) else {
             panic!("tps too high for timer resolution should fail");
         };
@@ -1638,39 +1432,8 @@ mod tests {
 
     #[test]
     fn chaos_config_rejects_tps_too_low_for_timer() {
-        let args = IzanamiArgs {
-            tui: false,
-            allow_net: true,
-            peers: 1,
-            faulty: 0,
-            duration: Duration::from_secs(1),
-            pipeline_time: None,
-            target_blocks: None,
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: None,
-            tps: f64::MIN_POSITIVE,
-            max_inflight: 1,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            log_filter: "info".to_string(),
-            fault_interval_min: Duration::from_secs(1),
-            fault_interval_max: Duration::from_secs(1),
-            faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            nexus: false,
-            diagnostic_dir: None,
-        };
+        let mut args = valid_args();
+        args.tps = f64::MIN_POSITIVE;
         let Err(err) = ChaosConfig::try_from(args) else {
             panic!("tps too low for timer range should fail");
         };
@@ -1682,39 +1445,8 @@ mod tests {
 
     #[test]
     fn chaos_config_accepts_latency_threshold_without_target_blocks() {
-        let args = IzanamiArgs {
-            tui: false,
-            allow_net: true,
-            peers: 1,
-            faulty: 0,
-            duration: Duration::from_secs(1),
-            pipeline_time: None,
-            target_blocks: None,
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: Some(Duration::from_millis(900)),
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: None,
-            tps: 1.0,
-            max_inflight: 1,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            log_filter: "info".to_string(),
-            fault_interval_min: Duration::from_secs(1),
-            fault_interval_max: Duration::from_secs(1),
-            faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            nexus: false,
-            diagnostic_dir: None,
-        };
+        let mut args = valid_args();
+        args.latency_p95_threshold = Some(Duration::from_millis(900));
         let config = ChaosConfig::try_from(args)
             .expect("duration-only cadence gates should not require target_blocks");
         assert_eq!(
@@ -1725,39 +1457,9 @@ mod tests {
 
     #[test]
     fn chaos_config_rejects_zero_latency_threshold() {
-        let args = IzanamiArgs {
-            tui: false,
-            allow_net: true,
-            peers: 1,
-            faulty: 0,
-            duration: Duration::from_secs(1),
-            pipeline_time: None,
-            target_blocks: Some(5),
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: Some(Duration::ZERO),
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: None,
-            tps: 1.0,
-            max_inflight: 1,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            log_filter: "info".to_string(),
-            fault_interval_min: Duration::from_secs(1),
-            fault_interval_max: Duration::from_secs(1),
-            faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            nexus: false,
-            diagnostic_dir: None,
-        };
+        let mut args = valid_args();
+        args.target_blocks = Some(5);
+        args.latency_p95_threshold = Some(Duration::ZERO);
         let Err(err) = ChaosConfig::try_from(args) else {
             panic!("zero latency threshold should fail");
         };
@@ -1827,39 +1529,8 @@ mod tests {
 
     #[test]
     fn chaos_config_rejects_zero_submitters() {
-        let args = IzanamiArgs {
-            tui: false,
-            allow_net: true,
-            peers: 1,
-            faulty: 0,
-            duration: Duration::from_secs(1),
-            pipeline_time: None,
-            target_blocks: None,
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: None,
-            tps: 1.0,
-            max_inflight: 1,
-            submitters: 0,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            log_filter: "info".to_string(),
-            fault_interval_min: Duration::from_secs(1),
-            fault_interval_max: Duration::from_secs(1),
-            faults: FaultArgs::default(),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            nexus: false,
-            diagnostic_dir: None,
-        };
+        let mut args = valid_args();
+        args.submitters = 0;
         let Err(err) = ChaosConfig::try_from(args) else {
             panic!("zero submitters should fail");
         };
@@ -1871,47 +1542,18 @@ mod tests {
 
     #[test]
     fn chaos_config_rejects_faulty_peers_with_no_enabled_faults() {
-        let args = IzanamiArgs {
-            tui: false,
-            allow_net: true,
-            peers: 4,
-            faulty: 1,
-            duration: Duration::from_secs(1),
-            pipeline_time: None,
-            target_blocks: None,
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: None,
-            tps: 1.0,
-            max_inflight: 1,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            log_filter: "info".to_string(),
-            fault_interval_min: Duration::from_secs(1),
-            fault_interval_max: Duration::from_secs(1),
-            faults: FaultArgs {
-                crash_restart: false,
-                wipe_storage: false,
-                spam_invalid_transactions: false,
-                network_latency: false,
-                network_partition: false,
-                network_packet_loss: false,
-                cpu_stress: false,
-                disk_saturation: false,
-            },
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            nexus: false,
-            diagnostic_dir: None,
+        let mut args = valid_args();
+        args.peers = 4;
+        args.faulty = 1;
+        args.faults = FaultArgs {
+            crash_restart: false,
+            wipe_storage: false,
+            spam_invalid_transactions: false,
+            network_latency: false,
+            network_partition: false,
+            network_packet_loss: false,
+            cpu_stress: false,
+            disk_saturation: false,
         };
         let Err(err) = ChaosConfig::try_from(args) else {
             panic!("faulty peers without enabled faults should fail");

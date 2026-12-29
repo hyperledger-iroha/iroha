@@ -3,7 +3,7 @@
 use iroha_crypto::Hash;
 use ivm::{CoreHost, IVM, PointerType, encoding, syscalls};
 
-mod common;
+use crate::common;
 
 fn tlv(pty: PointerType, payload: &[u8]) -> Vec<u8> {
     let payload = common::payload_for_type(pty, payload);

@@ -16,13 +16,7 @@
         let error = request
             .validate_for_policy(&policy)
             .expect_err("jurisdiction mismatch should fail policy admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "jurisdiction_tag",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "jurisdiction_tag");
     }
 
     #[test]
@@ -33,13 +27,7 @@
         let error = request
             .validate_for_policy(&policy)
             .expect_err("missing consent evidence should fail when policy requires it");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "consent_evidence_hash",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "consent_evidence_hash");
     }
 
     #[test]
@@ -50,13 +38,7 @@
         let error = request
             .validate()
             .expect_err("break-glass request without reason must fail");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "break_glass_reason",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "break_glass_reason");
     }
 
     #[test]
@@ -92,13 +74,7 @@
         let error = spec
             .validate()
             .expect_err("max_results above deterministic bound must fail");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "max_results",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "max_results");
     }
 
     #[test]
@@ -108,13 +84,7 @@
         let error = response
             .validate()
             .expect_err("standard projection must require state keys");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "results.state_key",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "results.state_key");
     }
 
     #[test]
@@ -269,13 +239,7 @@
         let error = request
             .validate()
             .expect_err("payload commitment must match payload bytes");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "payload_commitment",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "payload_commitment");
     }
 
     #[test]
@@ -367,13 +331,7 @@
         let error = response
             .validate()
             .expect_err("egress body hash must match response body");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "body_hash",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "body_hash");
     }
 
     #[test]
@@ -401,13 +359,7 @@
         let error = commitment
             .validate()
             .expect_err("secret commitment placeholder must fail admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "commitment",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "commitment");
         assert!(error.to_string().contains("zero prehash sentinel"));
 
         let mut aad_digest = sample_secret_envelope();
@@ -415,13 +367,7 @@
         let error = aad_digest
             .validate()
             .expect_err("secret AAD digest placeholder must fail admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "aad_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "aad_digest");
         assert!(error.to_string().contains("zero prehash sentinel"));
     }
 
@@ -433,13 +379,7 @@
             .metadata
             .validate()
             .expect_err("metadata commitment placeholder must fail admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "commitment",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "commitment");
         assert!(error.to_string().contains("zero prehash sentinel"));
     }
 
@@ -450,13 +390,7 @@
         let error = record
             .validate()
             .expect_err("payload size mismatch must be rejected");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "metadata.payload_bytes",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "metadata.payload_bytes");
     }
 
     #[test]

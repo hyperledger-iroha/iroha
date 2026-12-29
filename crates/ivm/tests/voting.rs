@@ -1,6 +1,6 @@
-use ivm::{IVM, encoding, instruction};
-mod common;
+use crate::common;
 use common::assemble;
+use ivm::{IVM, encoding, instruction};
 
 const HALT: [u8; 4] = encoding::wide::encode_halt().to_le_bytes();
 

@@ -531,9 +531,7 @@ async fn dispatch_app_api_route(
                 Err(response) => return response,
             };
             match super::handler_post_contract_view_batch(
-                State(app),
-                headers,
-                ConnectInfo(remote),
+                (State(app), headers, ConnectInfo(remote)),
                 request,
             )
             .await
@@ -552,9 +550,7 @@ async fn dispatch_app_api_route(
                     Err(response) => return response,
                 };
             match super::handler_contracts_rollups_swaps_fills_get(
-                State(app),
-                headers,
-                ConnectInfo(remote),
+                (State(app), headers, ConnectInfo(remote)),
                 crate::NoritoQuery(params),
             )
             .await
@@ -576,9 +572,7 @@ async fn dispatch_app_api_route(
                 Err(response) => return response,
             };
             match super::handler_contracts_rollups_swaps_candles_get(
-                State(app),
-                headers,
-                ConnectInfo(remote),
+                (State(app), headers, ConnectInfo(remote)),
                 crate::NoritoQuery(params),
             )
             .await
@@ -596,9 +590,7 @@ async fn dispatch_app_api_route(
                 Err(response) => return response,
             };
             match super::handler_contracts_rollups_trader_activity_get(
-                State(app),
-                headers,
-                ConnectInfo(remote),
+                (State(app), headers, ConnectInfo(remote)),
                 crate::NoritoQuery(params),
             )
             .await
@@ -617,9 +609,7 @@ async fn dispatch_app_api_route(
                 Err(response) => return response,
             };
             match super::handler_contracts_rollups_trader_account_get(
-                State(app),
-                headers,
-                ConnectInfo(remote),
+                (State(app), headers, ConnectInfo(remote)),
                 crate::NoritoQuery(params),
             )
             .await
@@ -637,9 +627,7 @@ async fn dispatch_app_api_route(
                 Err(response) => return response,
             };
             match super::handler_contracts_rollups_intents_get(
-                State(app),
-                headers,
-                ConnectInfo(remote),
+                (State(app), headers, ConnectInfo(remote)),
                 crate::NoritoQuery(params),
             )
             .await
@@ -657,9 +645,7 @@ async fn dispatch_app_api_route(
                 Err(response) => return response,
             };
             match super::handler_contracts_rollups_vault_positions_get(
-                State(app),
-                headers,
-                ConnectInfo(remote),
+                (State(app), headers, ConnectInfo(remote)),
                 crate::NoritoQuery(params),
             )
             .await
@@ -677,9 +663,7 @@ async fn dispatch_app_api_route(
                 Err(response) => return response,
             };
             match super::handler_contracts_rollups_operators_status_get(
-                State(app),
-                headers,
-                ConnectInfo(remote),
+                (State(app), headers, ConnectInfo(remote)),
                 crate::NoritoQuery(params),
             )
             .await
@@ -697,9 +681,7 @@ async fn dispatch_app_api_route(
                 Err(response) => return response,
             };
             match super::handler_contracts_rollups_margin_health_get(
-                State(app),
-                headers,
-                ConnectInfo(remote),
+                (State(app), headers, ConnectInfo(remote)),
                 crate::NoritoQuery(params),
             )
             .await
@@ -717,9 +699,7 @@ async fn dispatch_app_api_route(
                 Err(response) => return response,
             };
             match super::handler_contracts_rollups_rwa_lots_get(
-                State(app),
-                headers,
-                ConnectInfo(remote),
+                (State(app), headers, ConnectInfo(remote)),
                 crate::NoritoQuery(params),
             )
             .await
@@ -737,9 +717,7 @@ async fn dispatch_app_api_route(
                 Err(response) => return response,
             };
             match super::handler_contracts_rollups_dlmm_hooks_get(
-                State(app),
-                headers,
-                ConnectInfo(remote),
+                (State(app), headers, ConnectInfo(remote)),
                 crate::NoritoQuery(params),
             )
             .await

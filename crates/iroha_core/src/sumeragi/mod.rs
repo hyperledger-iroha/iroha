@@ -1124,6 +1124,7 @@ impl FairV2IngressLeaderWireToken {
     }
 
     /// Immutable first reservation ordinal.
+    #[cfg(test)]
     pub(crate) const fn admission_ordinal(&self) -> u64 {
         self.admission_ordinal
     }
@@ -4927,11 +4928,12 @@ impl FairV2Ingress {
         Ok(())
     }
 
-    /// Publish a restart-stable terminal after exact producer evidence exists.
-    pub(crate) fn mark_leader_wire_producer_terminal(
+    fn mark_leader_wire_stable_terminal(
         &self,
         runtime: &serviced_candidate_store::LeaderWireLifecycleRuntimeReceipt,
-        producer_terminal: serviced_candidate_store::ProducerContinuationTerminalToken,
+        publish: impl FnOnce(
+            &serviced_candidate_store::LeaderWireLifecycleStoreGate,
+        ) -> Result<(), String>,
     ) -> Result<(), String> {
         let token = runtime.token();
         let mut state = self.state.lock();
@@ -4955,7 +4957,7 @@ impl FairV2Ingress {
         {
             return Err("leader-wire terminal changed exact runtime ownership".to_owned());
         }
-        gate.mark_producer_terminal(runtime, producer_terminal)?;
+        publish(&gate)?;
         let record = state
             .leader_wire_lifecycles
             .get_mut(&token.slot)
@@ -4964,6 +4966,28 @@ impl FairV2Ingress {
         record.ingress_predecessors.clear();
         self.debug_assert_consistent(&state);
         Ok(())
+    }
+
+    /// Publish a restart-stable terminal after exact producer evidence exists.
+    pub(crate) fn mark_leader_wire_producer_terminal(
+        &self,
+        runtime: &serviced_candidate_store::LeaderWireLifecycleRuntimeReceipt,
+        producer_terminal: serviced_candidate_store::ProducerContinuationTerminalToken,
+    ) -> Result<(), String> {
+        self.mark_leader_wire_stable_terminal(runtime, |gate| {
+            gate.mark_producer_terminal(runtime, producer_terminal)
+        })
+    }
+
+    /// Publish a restart-stable terminal after exact durable-body evidence exists.
+    pub(crate) fn mark_leader_wire_durable_body_terminal(
+        &self,
+        runtime: &serviced_candidate_store::LeaderWireLifecycleRuntimeReceipt,
+        receipt: &v2_body_store::DurableBodyReceipt,
+    ) -> Result<(), String> {
+        self.mark_leader_wire_stable_terminal(runtime, |gate| {
+            gate.mark_durable_body_terminal(runtime, receipt)
+        })
     }
 
     /// Return whether one semantic peer belongs to the installed frozen roster.

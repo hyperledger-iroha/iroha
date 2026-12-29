@@ -11,17 +11,11 @@ fn signature(byte: u8) -> OpaqueSignature {
     OpaqueSignature::new(vec![byte; 8])
 }
 
-fn context_with_powers(mode: VotingMode, powers: &[u64]) -> HeightContext {
-    let roster = powers
-        .iter()
-        .enumerate()
-        .map(|(index, power)| {
-            Validator::new(
-                id(u8::try_from(index + 1).expect("small fixture roster")),
-                VotingPower::new(*power),
-            )
-        })
-        .collect();
+fn context_from_roster(
+    roster: Vec<Validator>,
+    mode: VotingMode,
+    leader_seed: Digest,
+) -> Result<HeightContext, HeightContextError> {
     HeightContext::new(
         ContextId::repeat(0x50),
         ChainId::repeat(0x51),
@@ -38,9 +32,22 @@ fn context_with_powers(mode: VotingMode, powers: &[u64]) -> HeightContext {
         Digest::repeat(0x52),
         Digest::repeat(0x55),
         Digest::repeat(0x53),
-        Digest::repeat(0x54),
+        leader_seed,
     )
-    .expect("valid fixture context")
+}
+
+fn context_with_powers(mode: VotingMode, powers: &[u64]) -> HeightContext {
+    let roster = powers
+        .iter()
+        .enumerate()
+        .map(|(index, power)| {
+            Validator::new(
+                id(u8::try_from(index + 1).expect("small fixture roster")),
+                VotingPower::new(*power),
+            )
+        })
+        .collect();
+    context_from_roster(roster, mode, Digest::repeat(0x54)).expect("valid fixture context")
 }
 
 fn context() -> HeightContext {
@@ -90,6 +97,31 @@ fn shares(signers: &[u8]) -> Vec<SignatureShare> {
         .iter()
         .map(|signer| SignatureShare::new(id(*signer), signature(*signer)))
         .collect()
+}
+
+fn signed_vote(
+    context: &HeightContext,
+    round: Round,
+    phase: Phase,
+    subject: Subject,
+    signer: u8,
+) -> SignedVote {
+    SignedVote::new(
+        Vote::new(context.id(), round, phase, subject, id(signer)),
+        signature(signer),
+    )
+}
+
+fn signed_timeout_vote(
+    context: &HeightContext,
+    round: Round,
+    signer: u8,
+    highest_prepare: Option<QuorumCertificate>,
+) -> SignedTimeoutVote {
+    SignedTimeoutVote::new(
+        TimeoutVote::new(context.id(), round, id(signer), highest_prepare),
+        signature(signer),
+    )
 }
 
 fn qc(
@@ -149,6 +181,129 @@ fn proposal(
     )
 }
 
+fn wal(id: u64, record: WalRecord) -> WalEntry {
+    WalEntry::new(PersistenceId::new(id), record)
+}
+
+fn recover_reducer(
+    context: HeightContext,
+    local_validator: Option<ValidatorId>,
+    generation: Generation,
+    entries: &[WalEntry],
+) -> Result<Reducer, ReducerError> {
+    Reducer::recover(
+        context,
+        local_validator,
+        generation,
+        entries.iter().cloned(),
+    )
+}
+
+fn replay_durable_state(
+    context: &HeightContext,
+    local_validator: Option<ValidatorId>,
+    entries: &[WalEntry],
+) -> Result<DurableState, ReplayError> {
+    DurableState::replay(context, local_validator, entries.iter().cloned())
+}
+
+fn step_signature(reducer: &mut Reducer, marker: u8) -> Result<StepOutcome, ReducerError> {
+    reducer.step(Event::Signed {
+        tag: reducer.current_tag(),
+        signature: signature(marker),
+    })
+}
+
+fn step_vote(reducer: &mut Reducer, vote: SignedVote) -> Result<StepOutcome, ReducerError> {
+    reducer.step(Event::VoteReceived {
+        tag: reducer.current_tag(),
+        vote,
+    })
+}
+
+fn step_timeout_vote(
+    reducer: &mut Reducer,
+    vote: SignedTimeoutVote,
+) -> Result<StepOutcome, ReducerError> {
+    reducer.step(Event::TimeoutVoteReceived {
+        tag: reducer.current_tag(),
+        vote,
+    })
+}
+
+fn step_quorum_certificate(
+    reducer: &mut Reducer,
+    certificate: QuorumCertificate,
+) -> Result<StepOutcome, ReducerError> {
+    reducer.step(Event::QuorumCertificateReceived {
+        tag: reducer.current_tag(),
+        certificate,
+    })
+}
+
+fn step_timeout_certificate(
+    reducer: &mut Reducer,
+    certificate: TimeoutCertificate,
+) -> Result<StepOutcome, ReducerError> {
+    reducer.step(Event::TimeoutCertificateReceived {
+        tag: reducer.current_tag(),
+        certificate,
+    })
+}
+
+fn step_proposal(
+    reducer: &mut Reducer,
+    proposal: SignedProposal,
+) -> Result<StepOutcome, ReducerError> {
+    reducer.step(Event::ProposalReceived {
+        tag: reducer.current_tag(),
+        proposal,
+    })
+}
+
+fn step_validation(
+    reducer: &mut Reducer,
+    round: Round,
+    subject: Subject,
+    valid: bool,
+) -> Result<StepOutcome, ReducerError> {
+    let tag = reducer.current_tag();
+    step_validation_at(reducer, tag, round, subject, valid)
+}
+
+fn step_validation_at(
+    reducer: &mut Reducer,
+    tag: EventTag,
+    round: Round,
+    subject: Subject,
+    valid: bool,
+) -> Result<StepOutcome, ReducerError> {
+    reducer.step(Event::ValidationCompleted {
+        tag,
+        round,
+        subject,
+        valid,
+    })
+}
+
+fn step_body_available(
+    reducer: &mut Reducer,
+    round: Round,
+    subject: Subject,
+) -> Result<StepOutcome, ReducerError> {
+    reducer.step(Event::BodyAvailable {
+        tag: reducer.current_tag(),
+        round,
+        subject,
+    })
+}
+
+fn step_retransmit(reducer: &mut Reducer) -> Result<StepOutcome, ReducerError> {
+    reducer.step(Event::RetransmitElapsed {
+        tag: reducer.current_tag(),
+    })
+}
+
 fn only_persist(outcome: StepOutcome) -> WalEntry {
     let effects = outcome.into_effects();
     assert_eq!(effects.len(), 1, "expected one persistence effect");
@@ -156,6 +311,45 @@ fn only_persist(outcome: StepOutcome) -> WalEntry {
         panic!("expected persistence effect, got {:?}", effects[0]);
     };
     entry.clone()
+}
+
+#[track_caller]
+fn persist_timeout_certificate(reducer: &mut Reducer, certificate: TimeoutCertificate) -> WalEntry {
+    only_persist(
+        step_timeout_certificate(reducer, certificate)
+            .expect("timeout certificate starts durable persistence"),
+    )
+}
+
+#[track_caller]
+fn persist_quorum_certificate(reducer: &mut Reducer, certificate: QuorumCertificate) -> WalEntry {
+    only_persist(
+        step_quorum_certificate(reducer, certificate)
+            .expect("quorum certificate starts durable persistence"),
+    )
+}
+
+#[track_caller]
+fn persist_local_timeout(reducer: &mut Reducer) -> WalEntry {
+    only_persist(
+        reducer
+            .step(Event::TimeoutElapsed {
+                tag: reducer.current_tag(),
+            })
+            .expect("local timeout starts durable persistence"),
+    )
+}
+
+#[track_caller]
+fn persisted_entry(outcome: &StepOutcome, message: &str) -> WalEntry {
+    outcome
+        .effects()
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Persist { entry, .. } => Some(entry.clone()),
+            _ => None,
+        })
+        .expect(message)
 }
 
 fn acknowledge(reducer: &mut Reducer, entry: &WalEntry) -> StepOutcome {
@@ -168,14 +362,7 @@ fn acknowledge(reducer: &mut Reducer, entry: &WalEntry) -> StepOutcome {
 }
 
 fn install_decision(reducer: &mut Reducer, certificate: QuorumCertificate) -> StepOutcome {
-    let entry = only_persist(
-        reducer
-            .step(Event::QuorumCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate,
-            })
-            .expect("CommitQC starts durable decision persistence"),
-    );
+    let entry = persist_quorum_certificate(reducer, certificate);
     acknowledge(reducer, &entry)
 }
 
@@ -187,12 +374,18 @@ fn resume_after_replay(reducer: &mut Reducer) -> StepOutcome {
         .expect("replay resumption passes the production refinement gate")
 }
 
+fn assert_resume_signs_vote(reducer: &mut Reducer, expected: &Vote) {
+    assert!(matches!(
+        resume_after_replay(reducer).effects(),
+        [Effect::Sign {
+            message: SignableMessage::Vote(vote),
+            ..
+        }] if vote == expected
+    ));
+}
+
 fn complete_signature(reducer: &mut Reducer, marker: u8) -> StepOutcome {
-    reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(marker),
-        })
+    step_signature(reducer, marker)
         .expect("the recovered durable intent accepts its signature completion")
 }
 
@@ -206,6 +399,147 @@ fn assert_signature_frontier(
     assert_eq!(actual.as_slice(), queued);
 }
 
+fn assert_locked_reference(reducer: &Reducer, expected: &QuorumCertificate) {
+    assert_eq!(
+        reducer
+            .durable_state()
+            .locked()
+            .map(QuorumCertificate::reference),
+        Some(expected.reference())
+    );
+}
+
+fn assert_superseded_commit_retransmit(
+    outcome: &StepOutcome,
+    old_commit: Vote,
+    higher_subject: Subject,
+    higher_prepare: &QuorumCertificate,
+) {
+    assert!(outcome.effects().iter().all(|effect| {
+        !matches!(
+            effect,
+            Effect::Broadcast(ConsensusMessageV2::Vote(vote)) if vote.vote() == old_commit
+        )
+    }));
+    assert!(outcome.effects().iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::FetchBody {
+                subject,
+                certificate: Some(certificate),
+                ..
+            } if *subject == higher_subject && certificate.reference() == higher_prepare.reference()
+        )
+    }));
+}
+
+fn assert_decision_retransmit(
+    outcome: &StepOutcome,
+    decision: &QuorumCertificate,
+    decision_round: Round,
+    decision_subject: Subject,
+) {
+    assert!(outcome.effects().iter().all(|effect| matches!(
+        effect,
+        Effect::Broadcast(ConsensusMessageV2::QuorumCertificate(certificate))
+            if certificate == decision
+    ) || matches!(
+        effect,
+        Effect::FetchBody {
+            round,
+            subject,
+            certificate: Some(certificate),
+            ..
+        } if *round == decision_round
+            && *subject == decision_subject
+            && certificate == decision
+    )));
+}
+
+fn assert_ignored_event_preserves_reducer(
+    reducer: &mut Reducer,
+    event: Event,
+    reason: IgnoreReason,
+    label: &str,
+) {
+    let before = reducer.clone();
+    let outcome = reducer.step(event).expect(label);
+    assert_eq!(
+        outcome.disposition(),
+        StepDisposition::Ignored(reason),
+        "{label}"
+    );
+    assert!(outcome.effects().is_empty(), "{label}");
+    assert_eq!(&*reducer, &before, "{label}");
+}
+
+#[track_caller]
+fn advance_current_body_to_validation(reducer: &mut Reducer, round: Round, subject: Subject) {
+    let tag = reducer.current_tag();
+    let available = reducer
+        .step(Event::BodyAvailable {
+            tag,
+            round,
+            subject,
+        })
+        .expect("body availability starts durable storage");
+    assert!(matches!(
+        available.effects(),
+        [Effect::StoreBody {
+            tag: effect_tag,
+            round: effect_round,
+            subject: effect_subject,
+        }] if *effect_tag == tag && *effect_round == round && *effect_subject == subject
+    ));
+
+    let stored = reducer
+        .step(Event::BodyStored {
+            tag,
+            round,
+            subject,
+        })
+        .expect("durable body storage starts validation");
+    assert!(matches!(
+        stored.effects(),
+        [Effect::ValidateBody {
+            tag: effect_tag,
+            round: effect_round,
+            subject: effect_subject,
+        }] if *effect_tag == tag && *effect_round == round && *effect_subject == subject
+    ));
+}
+
+#[track_caller]
+fn complete_commit_quorum(
+    reducer: &mut Reducer,
+    context: &HeightContext,
+    round: Round,
+    subject: Subject,
+    peer_signers: [u8; 2],
+) -> WalEntry {
+    for (index, signer) in peer_signers.into_iter().enumerate() {
+        let outcome = step_vote(
+            reducer,
+            signed_vote(context, round, Phase::Commit, subject, signer),
+        )
+        .expect("peer Commit vote remains admissible");
+        if index == 0 {
+            assert!(outcome.effects().is_empty());
+        } else {
+            return only_persist(outcome);
+        }
+    }
+    unreachable!("two peer Commit votes always complete this fixture quorum")
+}
+
+#[track_caller]
+fn decision_certificate(entry: &WalEntry) -> &QuorumCertificate {
+    let WalRecord::Decision(certificate) = entry.record() else {
+        panic!("expected Decision, got {:?}", entry.record());
+    };
+    certificate
+}
+
 #[test]
 fn leader_rotation_reduces_the_full_hashed_seed() {
     let mut leader_seed = [0_u8; 32];
@@ -213,25 +547,8 @@ fn leader_rotation_reduces_the_full_hashed_seed() {
     let roster = (1_u8..=4)
         .map(|index| Validator::new(id(index), VotingPower::new(1)))
         .collect();
-    let context = HeightContext::new(
-        ContextId::repeat(0x50),
-        ChainId::repeat(0x51),
-        2,
-        Some(CertificateRef::new(
-            ContextId::repeat(0x40),
-            Round::new(1, 0),
-            Phase::Commit,
-            Subject::repeat(0x41),
-        )),
-        7,
-        roster,
-        VotingMode::Permissioned,
-        Digest::repeat(0x52),
-        Digest::repeat(0x55),
-        Digest::repeat(0x53),
-        Digest::new(leader_seed),
-    )
-    .expect("valid leader fixture");
+    let context = context_from_roster(roster, VotingMode::Permissioned, Digest::new(leader_seed))
+        .expect("valid leader fixture");
 
     assert_eq!(context.leader(0), id(4));
     assert_eq!(context.leader(1), id(1));
@@ -248,24 +565,7 @@ fn height_context_rejects_rosters_above_first_release_bound() {
             )
         })
         .collect();
-    let result = HeightContext::new(
-        ContextId::repeat(0x50),
-        ChainId::repeat(0x51),
-        2,
-        Some(CertificateRef::new(
-            ContextId::repeat(0x40),
-            Round::new(1, 0),
-            Phase::Commit,
-            Subject::repeat(0x41),
-        )),
-        7,
-        oversized,
-        VotingMode::Permissioned,
-        Digest::repeat(0x52),
-        Digest::repeat(0x55),
-        Digest::repeat(0x53),
-        Digest::repeat(0x54),
-    );
+    let result = context_from_roster(oversized, VotingMode::Permissioned, Digest::repeat(0x54));
 
     assert!(matches!(result, Err(HeightContextError::RosterTooLarge)));
 }
@@ -370,17 +670,8 @@ fn equivocation_effects_retain_both_exact_authenticated_artifacts() {
     );
     let mut proposal_reducer =
         Reducer::new(context.clone(), None, Generation::new(70)).expect("proposal reducer");
-    proposal_reducer
-        .step(Event::ProposalReceived {
-            tag: proposal_reducer.current_tag(),
-            proposal: first_proposal.clone(),
-        })
-        .expect("first proposal");
-    let outcome = proposal_reducer
-        .step(Event::ProposalReceived {
-            tag: proposal_reducer.current_tag(),
-            proposal: second_proposal.clone(),
-        })
+    step_proposal(&mut proposal_reducer, first_proposal.clone()).expect("first proposal");
+    let outcome = step_proposal(&mut proposal_reducer, second_proposal.clone())
         .expect("conflicting proposal");
     assert!(matches!(
         outcome.effects(),
@@ -390,11 +681,7 @@ fn equivocation_effects_retain_both_exact_authenticated_artifacts() {
     ));
     let same_proposal_new_signature =
         SignedProposal::new(first_proposal.proposal().clone(), signature(0x7F));
-    let duplicate = proposal_reducer
-        .step(Event::ProposalReceived {
-            tag: proposal_reducer.current_tag(),
-            proposal: same_proposal_new_signature,
-        })
+    let duplicate = step_proposal(&mut proposal_reducer, same_proposal_new_signature)
         .expect("same proposal statement with another signature");
     assert_eq!(
         duplicate.disposition(),
@@ -425,30 +712,19 @@ fn equivocation_effects_retain_both_exact_authenticated_artifacts() {
     );
     let mut vote_reducer =
         Reducer::new(context.clone(), None, Generation::new(71)).expect("vote reducer");
-    vote_reducer
-        .step(Event::VoteReceived {
-            tag: vote_reducer.current_tag(),
-            vote: first_vote.clone(),
-        })
-        .expect("first vote");
-    let outcome = vote_reducer
-        .step(Event::VoteReceived {
-            tag: vote_reducer.current_tag(),
-            vote: second_vote.clone(),
-        })
-        .expect("conflicting vote");
+    step_vote(&mut vote_reducer, first_vote.clone()).expect("first vote");
+    let outcome = step_vote(&mut vote_reducer, second_vote.clone()).expect("conflicting vote");
     assert!(matches!(
         outcome.effects(),
         [Effect::ReportEquivocation {
             evidence: EquivocationEvidence::Vote { first, second },
         }] if first == &first_vote && second == &second_vote
     ));
-    let duplicate = vote_reducer
-        .step(Event::VoteReceived {
-            tag: vote_reducer.current_tag(),
-            vote: SignedVote::new(first_vote.vote(), signature(0x7E)),
-        })
-        .expect("same vote statement with another signature");
+    let duplicate = step_vote(
+        &mut vote_reducer,
+        SignedVote::new(first_vote.vote(), signature(0x7E)),
+    )
+    .expect("same vote statement with another signature");
     assert_eq!(
         duplicate.disposition(),
         StepDisposition::Ignored(IgnoreReason::Duplicate)
@@ -472,17 +748,8 @@ fn equivocation_effects_retain_both_exact_authenticated_artifacts() {
     );
     let mut timeout_reducer =
         Reducer::new(context, None, Generation::new(72)).expect("timeout reducer");
-    timeout_reducer
-        .step(Event::TimeoutVoteReceived {
-            tag: timeout_reducer.current_tag(),
-            vote: first_timeout.clone(),
-        })
-        .expect("first timeout vote");
-    let outcome = timeout_reducer
-        .step(Event::TimeoutVoteReceived {
-            tag: timeout_reducer.current_tag(),
-            vote: second_timeout.clone(),
-        })
+    step_timeout_vote(&mut timeout_reducer, first_timeout.clone()).expect("first timeout vote");
+    let outcome = step_timeout_vote(&mut timeout_reducer, second_timeout.clone())
         .expect("conflicting timeout vote");
     assert!(matches!(
         outcome.effects(),
@@ -490,12 +757,11 @@ fn equivocation_effects_retain_both_exact_authenticated_artifacts() {
             evidence: EquivocationEvidence::Timeout { first, second },
         }] if first == &first_timeout && second == &second_timeout
     ));
-    let duplicate = timeout_reducer
-        .step(Event::TimeoutVoteReceived {
-            tag: timeout_reducer.current_tag(),
-            vote: SignedTimeoutVote::new(first_timeout.vote(), signature(0x7D)),
-        })
-        .expect("same timeout statement with another signature");
+    let duplicate = step_timeout_vote(
+        &mut timeout_reducer,
+        SignedTimeoutVote::new(first_timeout.vote(), signature(0x7D)),
+    )
+    .expect("same timeout statement with another signature");
     assert_eq!(
         duplicate.disposition(),
         StepDisposition::Ignored(IgnoreReason::Duplicate)
@@ -538,25 +804,13 @@ fn local_leader_persists_then_signs_broadcasts_and_prepares() {
         }] if proposal.manifest() == &manifest
     ));
 
-    let signed = reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(leader.as_bytes()[0]),
-        })
-        .unwrap();
+    let signed = step_signature(&mut reducer, leader.as_bytes()[0]).unwrap();
     assert!(matches!(
         signed.effects().first(),
         Some(Effect::Broadcast(ConsensusMessageV2::Proposal(proposal)))
             if proposal.proposal().manifest() == &manifest
     ));
-    let prepare_entry = signed
-        .effects()
-        .iter()
-        .find_map(|effect| match effect {
-            Effect::Persist { entry, .. } => Some(entry.clone()),
-            _ => None,
-        })
-        .expect("local processing requests a Prepare intent");
+    let prepare_entry = persisted_entry(&signed, "local processing requests a Prepare intent");
     assert!(matches!(
         prepare_entry.record(),
         WalRecord::PrepareIntent(vote)
@@ -598,10 +852,7 @@ fn replay_resigns_proposal_with_equivalent_parent_reproposal_round() {
         manifest,
         ProposalJustification::ParentCommit(Some(equivalent_parent)),
     );
-    let entry = WalEntry::new(
-        PersistenceId::new(1),
-        WalRecord::ProposalIntent(proposal.clone()),
-    );
+    let entry = wal(1, WalRecord::ProposalIntent(proposal.clone()));
     let foreign_parent = CertificateRef::new_with_proposal_round(
         ContextId::repeat(0x7f),
         equivalent_parent.round(),
@@ -616,14 +867,11 @@ fn replay_resigns_proposal_with_equivalent_parent_reproposal_round() {
         manifest,
         ProposalJustification::ParentCommit(Some(foreign_parent)),
     );
-    let foreign_error = Reducer::recover(
+    let foreign_error = recover_reducer(
         context.clone(),
         Some(leader),
         Generation::new(31),
-        [WalEntry::new(
-            PersistenceId::new(1),
-            WalRecord::ProposalIntent(foreign_proposal),
-        )],
+        &[wal(1, WalRecord::ProposalIntent(foreign_proposal))],
     )
     .expect_err("a foreign parent context must fail WAL replay closed");
     assert_eq!(
@@ -632,7 +880,7 @@ fn replay_resigns_proposal_with_equivalent_parent_reproposal_round() {
     );
 
     let mut recovered =
-        Reducer::recover(context, Some(leader), Generation::new(31), [entry]).unwrap();
+        recover_reducer(context, Some(leader), Generation::new(31), &[entry]).unwrap();
 
     assert!(matches!(
         resume_after_replay(&mut recovered).effects(),
@@ -641,12 +889,7 @@ fn replay_resigns_proposal_with_equivalent_parent_reproposal_round() {
             ..
         }] if value == &proposal
     ));
-    let completed = recovered
-        .step(Event::Signed {
-            tag: recovered.current_tag(),
-            signature: signature(leader.as_bytes()[0]),
-        })
-        .unwrap();
+    let completed = step_signature(&mut recovered, leader.as_bytes()[0]).unwrap();
     assert!(
         completed
             .effects()
@@ -709,12 +952,8 @@ fn proposal_then_prepare_qc_monotonically_upgrades_the_body_fetch() {
     let prepare = qc(&context, 0, Phase::Prepare, subject, &[1, 2, 3]);
     let mut reducer = Reducer::new(context, Some(id(4)), Generation::new(33)).unwrap();
 
-    let ordinary = reducer
-        .step(Event::ProposalReceived {
-            tag: reducer.current_tag(),
-            proposal,
-        })
-        .expect("proposal starts ordinary acquisition");
+    let ordinary =
+        step_proposal(&mut reducer, proposal).expect("proposal starts ordinary acquisition");
     assert!(matches!(
         ordinary.effects(),
         [Effect::FetchBody {
@@ -724,11 +963,7 @@ fn proposal_then_prepare_qc_monotonically_upgrades_the_body_fetch() {
         }] if *value == manifest
     ));
 
-    let upgraded = reducer
-        .step(Event::QuorumCertificateReceived {
-            tag: reducer.current_tag(),
-            certificate: prepare.clone(),
-        })
+    let upgraded = step_quorum_certificate(&mut reducer, prepare.clone())
         .expect("PrepareQC upgrades the in-flight acquisition");
     assert!(upgraded.effects().iter().any(|effect| matches!(
         effect,
@@ -753,11 +988,7 @@ fn equal_prepare_qcs_with_different_quorum_subsets_reuse_first_fetch_authority()
     assert_ne!(first, second);
     let mut reducer = Reducer::new(context, Some(id(4)), Generation::new(35)).unwrap();
 
-    let started = reducer
-        .step(Event::QuorumCertificateReceived {
-            tag: reducer.current_tag(),
-            certificate: first.clone(),
-        })
+    let started = step_quorum_certificate(&mut reducer, first.clone())
         .expect("first PrepareQC starts certified acquisition");
     assert!(started.effects().iter().any(|effect| matches!(
         effect,
@@ -767,21 +998,10 @@ fn equal_prepare_qcs_with_different_quorum_subsets_reuse_first_fetch_authority()
             ..
         } if certified_sources == &vec![id(1), id(2), id(3)] && value == &first
     )));
-    let persist = started
-        .effects()
-        .iter()
-        .find_map(|effect| match effect {
-            Effect::Persist { entry, .. } => Some(entry.clone()),
-            _ => None,
-        })
-        .expect("first PrepareQC observation is durable");
+    let persist = persisted_entry(&started, "first PrepareQC observation is durable");
     acknowledge(&mut reducer, &persist);
 
-    let repeated = reducer
-        .step(Event::QuorumCertificateReceived {
-            tag: reducer.current_tag(),
-            certificate: second,
-        })
+    let repeated = step_quorum_certificate(&mut reducer, second)
         .expect("same-subject PrepareQC with a different quorum is compatible");
     assert!(matches!(
         repeated.effects(),
@@ -807,11 +1027,7 @@ fn prepare_qc_then_proposal_adds_the_manifest_without_dropping_certification() {
     let prepare = qc(&context, 0, Phase::Prepare, subject, &[1, 2, 3]);
     let mut reducer = Reducer::new(context, Some(id(4)), Generation::new(34)).unwrap();
 
-    let certified = reducer
-        .step(Event::QuorumCertificateReceived {
-            tag: reducer.current_tag(),
-            certificate: prepare.clone(),
-        })
+    let certified = step_quorum_certificate(&mut reducer, prepare.clone())
         .expect("PrepareQC starts certified acquisition");
     assert!(certified.effects().iter().any(|effect| matches!(
         effect,
@@ -821,22 +1037,11 @@ fn prepare_qc_then_proposal_adds_the_manifest_without_dropping_certification() {
             ..
         } if value_certificate == &prepare
     )));
-    let persist = certified
-        .effects()
-        .iter()
-        .find_map(|effect| match effect {
-            Effect::Persist { entry, .. } => Some(entry.clone()),
-            _ => None,
-        })
-        .expect("PrepareQC observation is durable");
+    let persist = persisted_entry(&certified, "PrepareQC observation is durable");
     acknowledge(&mut reducer, &persist);
 
-    let upgraded = reducer
-        .step(Event::ProposalReceived {
-            tag: reducer.current_tag(),
-            proposal,
-        })
-        .expect("proposal adds the canonical manifest");
+    let upgraded =
+        step_proposal(&mut reducer, proposal).expect("proposal adds the canonical manifest");
     assert!(matches!(
         upgraded.effects(),
         [Effect::FetchBody {
@@ -859,16 +1064,7 @@ fn prepare_is_persisted_only_after_durable_body_validation() {
 
     assert_eq!(reducer.body_state(round, subject), BodyState::Durable);
     assert!(reducer.durable_state().prepare_intent(round).is_none());
-    let entry = only_persist(
-        reducer
-            .step(Event::ValidationCompleted {
-                tag,
-                round,
-                subject,
-                valid: true,
-            })
-            .unwrap(),
-    );
+    let entry = only_persist(step_validation_at(&mut reducer, tag, round, subject, true).unwrap());
     assert!(matches!(entry.record(), WalRecord::PrepareIntent(_)));
     assert!(reducer.durable_state().prepare_intent(round).is_none());
 
@@ -903,14 +1099,14 @@ fn stale_generation_completion_is_rejected_after_view_change() {
     assert_ne!(reducer.current_tag().generation(), old_tag.generation());
     assert_eq!(reducer.generation(), reducer.current_tag().generation());
 
-    let stale = reducer
-        .step(Event::ValidationCompleted {
-            tag: old_tag,
-            round: Round::new(context.height(), 0),
-            subject: Subject::repeat(0x71),
-            valid: true,
-        })
-        .unwrap();
+    let stale = step_validation_at(
+        &mut reducer,
+        old_tag,
+        Round::new(context.height(), 0),
+        Subject::repeat(0x71),
+        true,
+    )
+    .unwrap();
     assert_eq!(
         stale.disposition(),
         StepDisposition::Ignored(IgnoreReason::StaleGeneration)
@@ -945,13 +1141,7 @@ fn stale_generation_completion_is_rejected_after_view_change() {
 
     // The stutter rule must not weaken current-owner acknowledgement checks.
     let mut pending = Reducer::new(context, Some(id(1)), Generation::new(9)).unwrap();
-    let pending_entry = only_persist(
-        pending
-            .step(Event::TimeoutElapsed {
-                tag: pending.current_tag(),
-            })
-            .expect("timeout starts WAL persistence"),
-    );
+    let pending_entry = persist_local_timeout(&mut pending);
     let wrong_id = PersistenceId::new(pending_entry.id().get() + 1);
     assert_eq!(
         pending.step(Event::Persisted {
@@ -1012,13 +1202,7 @@ fn queued_timeout_tag_cannot_cross_a_timeout_certificate_view_install() {
 fn stale_persistence_completions_stutter_while_current_append_is_pending() {
     let context = context();
     let mut reducer = Reducer::new(context.clone(), Some(id(1)), Generation::new(9)).unwrap();
-    let pending_entry = only_persist(
-        reducer
-            .step(Event::TimeoutElapsed {
-                tag: reducer.current_tag(),
-            })
-            .expect("current timeout starts a distinct WAL append"),
-    );
+    let pending_entry = persist_local_timeout(&mut reducer);
     let current_tag = reducer.current_tag();
     let stale_tag = EventTag::new(context.height(), current_tag.view(), Generation::new(8));
     let stale_id = PersistenceId::new(pending_entry.id().get() + 1);
@@ -1172,10 +1356,7 @@ fn timeout_is_durable_before_signing_and_view_change() {
         }
     }
     assert_eq!(reducer.current_tag().view(), 1);
-    let retransmit = reducer
-        .step(Event::RetransmitElapsed {
-            tag: reducer.current_tag(),
-        })
+    let retransmit = step_retransmit(&mut reducer)
         .expect("the successor view can retransmit its retained control");
     assert!(retransmit.effects().iter().all(|effect| !matches!(
         effect,
@@ -1200,12 +1381,11 @@ fn self_contained_timeout_high_qc_cannot_poison_an_eligible_quorum() {
 
     for (signer, highest) in [(4_u8, Some(high)), (1, None), (2, None)] {
         let vote = TimeoutVote::new(context.id(), round, id(signer), highest);
-        let outcome = reducer
-            .step(Event::TimeoutVoteReceived {
-                tag: reducer.current_tag(),
-                vote: SignedTimeoutVote::new(vote, signature(signer)),
-            })
-            .unwrap();
+        let outcome = step_timeout_vote(
+            &mut reducer,
+            SignedTimeoutVote::new(vote, signature(signer)),
+        )
+        .unwrap();
         if signer == 2 {
             let install = only_persist(outcome);
             let WalRecord::InstallTimeout(certificate) = install.record() else {
@@ -1225,13 +1405,10 @@ fn timeout_vote_rejects_an_unvalidated_embedded_high_qc() {
     let round = Round::new(context.height(), 0);
     let invalid_high = qc(&context, 0, Phase::Prepare, Subject::repeat(0x72), &[1, 2]);
     let mut reducer = Reducer::new(context.clone(), Some(id(1)), Generation::new(3)).unwrap();
-    let result = reducer.step(Event::TimeoutVoteReceived {
-        tag: reducer.current_tag(),
-        vote: SignedTimeoutVote::new(
-            TimeoutVote::new(context.id(), round, id(4), Some(invalid_high)),
-            signature(4),
-        ),
-    });
+    let result = step_timeout_vote(
+        &mut reducer,
+        signed_timeout_vote(&context, round, 4, Some(invalid_high)),
+    );
     assert!(matches!(result, Err(ReducerError::InvalidTimeoutVote)));
     assert_eq!(reducer.volatile_evidence_counts().1, 0);
 }
@@ -1244,14 +1421,7 @@ fn persisted_tc_starts_certified_fetch_for_a_missing_selected_lock() {
     let timeout = tc_with_high(&context, 0, high.clone(), &[1, 2, 3]);
     let mut reducer = Reducer::new(context, Some(id(1)), Generation::new(4)).unwrap();
 
-    let install = only_persist(
-        reducer
-            .step(Event::TimeoutCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: timeout,
-            })
-            .unwrap(),
-    );
+    let install = persist_timeout_certificate(&mut reducer, timeout);
     let entered = acknowledge(&mut reducer, &install);
     assert!(
         entered
@@ -1275,10 +1445,7 @@ fn persisted_tc_starts_certified_fetch_for_a_missing_selected_lock() {
         ConsensusMessageV2::QuorumCertificate(certificate)
             if certificate == &high
     )));
-    let retransmit = reducer
-        .step(Event::RetransmitElapsed {
-            tag: reducer.current_tag(),
-        })
+    let retransmit = step_retransmit(&mut reducer)
         .expect("the TC-promoted PrepareQC remains an independent control owner");
     assert!(retransmit.effects().iter().any(|effect| matches!(
         effect,
@@ -1340,41 +1507,29 @@ fn adjacent_future_timeout_votes_form_a_catch_up_certificate() {
     let current_round = Round::new(context.height(), 0);
     let future_round = Round::new(context.height(), 1);
 
-    let current = reducer
-        .step(Event::TimeoutVoteReceived {
-            tag: reducer.current_tag(),
-            vote: SignedTimeoutVote::new(
-                TimeoutVote::new(context.id(), current_round, id(4), None),
-                signature(4),
-            ),
-        })
-        .expect("the current timeout share is retained");
+    let current = step_timeout_vote(
+        &mut reducer,
+        signed_timeout_vote(&context, current_round, 4, None),
+    )
+    .expect("the current timeout share is retained");
     assert!(current.effects().is_empty());
 
     for signer in [1_u8, 2] {
-        let future = reducer
-            .step(Event::TimeoutVoteReceived {
-                tag: reducer.current_tag(),
-                vote: SignedTimeoutVote::new(
-                    TimeoutVote::new(context.id(), future_round, id(signer), None),
-                    signature(signer),
-                ),
-            })
-            .expect("an adjacent future timeout share is retained");
+        let future = step_timeout_vote(
+            &mut reducer,
+            signed_timeout_vote(&context, future_round, signer, None),
+        )
+        .expect("an adjacent future timeout share is retained");
         assert!(future.effects().is_empty());
     }
     assert_eq!(reducer.timeout_pool_snapshots().len(), 2);
 
     let install = only_persist(
-        reducer
-            .step(Event::TimeoutVoteReceived {
-                tag: reducer.current_tag(),
-                vote: SignedTimeoutVote::new(
-                    TimeoutVote::new(context.id(), future_round, id(3), None),
-                    signature(3),
-                ),
-            })
-            .expect("future shares form a valid catch-up TC"),
+        step_timeout_vote(
+            &mut reducer,
+            signed_timeout_vote(&context, future_round, 3, None),
+        )
+        .expect("future shares form a valid catch-up TC"),
     );
     assert!(matches!(
         install.record(),
@@ -1396,27 +1551,16 @@ fn timeout_install_preserves_adjacent_shares_for_the_new_current_view() {
     let future_round = Round::new(context.height(), 1);
 
     for signer in [1_u8, 2] {
-        let outcome = reducer
-            .step(Event::TimeoutVoteReceived {
-                tag: reducer.current_tag(),
-                vote: SignedTimeoutVote::new(
-                    TimeoutVote::new(context.id(), future_round, id(signer), None),
-                    signature(signer),
-                ),
-            })
-            .expect("future timeout share enters the bounded lookahead pool");
+        let outcome = step_timeout_vote(
+            &mut reducer,
+            signed_timeout_vote(&context, future_round, signer, None),
+        )
+        .expect("future timeout share enters the bounded lookahead pool");
         assert!(outcome.effects().is_empty());
     }
 
     let current_tc = tc_without_high(&context, 0, &[1, 2, 3]);
-    let install = only_persist(
-        reducer
-            .step(Event::TimeoutCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: current_tc,
-            })
-            .expect("the current TC advances to the prefetched round"),
-    );
+    let install = persist_timeout_certificate(&mut reducer, current_tc);
     acknowledge(&mut reducer, &install);
     assert_eq!(reducer.current_tag().view(), 1);
     assert!(matches!(
@@ -1426,15 +1570,11 @@ fn timeout_install_preserves_adjacent_shares_for_the_new_current_view() {
     ));
 
     let catch_up = only_persist(
-        reducer
-            .step(Event::TimeoutVoteReceived {
-                tag: reducer.current_tag(),
-                vote: SignedTimeoutVote::new(
-                    TimeoutVote::new(context.id(), future_round, id(3), None),
-                    signature(3),
-                ),
-            })
-            .expect("the retained pool completes after view entry"),
+        step_timeout_vote(
+            &mut reducer,
+            signed_timeout_vote(&context, future_round, 3, None),
+        )
+        .expect("the retained pool completes after view entry"),
     );
     assert!(matches!(
         catch_up.record(),
@@ -1447,15 +1587,11 @@ fn timeout_votes_beyond_adjacent_lookahead_are_ignored() {
     let context = context();
     let mut reducer = Reducer::new(context.clone(), Some(id(1)), Generation::new(8)).unwrap();
     let far_round = Round::new(context.height(), 2);
-    let outcome = reducer
-        .step(Event::TimeoutVoteReceived {
-            tag: reducer.current_tag(),
-            vote: SignedTimeoutVote::new(
-                TimeoutVote::new(context.id(), far_round, id(2), None),
-                signature(2),
-            ),
-        })
-        .expect("far-future timeout traffic is bounded back");
+    let outcome = step_timeout_vote(
+        &mut reducer,
+        signed_timeout_vote(&context, far_round, 2, None),
+    )
+    .expect("far-future timeout traffic is bounded back");
     assert_eq!(
         outcome.disposition(),
         StepDisposition::Ignored(IgnoreReason::IrrelevantView)
@@ -1470,22 +1606,16 @@ fn tc_omitting_the_local_high_keeps_its_exact_prepare_qc_retransmittable() {
     let round = Round::new(context.height(), 0);
     let prepare = qc(&context, 0, Phase::Prepare, subject, &[1, 2, 3]);
     let commit = Vote::new(context.id(), round, Phase::Commit, subject, id(1));
-    let lock = WalEntry::new(
-        PersistenceId::new(1),
+    let lock = wal(
+        1,
         WalRecord::LockAndCommit {
             prepare: prepare.clone(),
             vote: commit,
         },
     );
-    let mut reducer = Reducer::recover(context.clone(), Some(id(1)), Generation::new(6), [lock])
+    let mut reducer = recover_reducer(context.clone(), Some(id(1)), Generation::new(6), &[lock])
         .expect("recover the local high before the live TC install");
-    assert!(matches!(
-        resume_after_replay(&mut reducer).effects(),
-        [Effect::Sign {
-            message: SignableMessage::Vote(vote),
-            ..
-        }] if *vote == commit
-    ));
+    assert_resume_signs_vote(&mut reducer, &commit);
     let signed = complete_signature(&mut reducer, 1);
     assert!(signed.effects().iter().any(|effect| matches!(
         effect,
@@ -1493,14 +1623,7 @@ fn tc_omitting_the_local_high_keeps_its_exact_prepare_qc_retransmittable() {
     )));
 
     let omitted = tc_without_high(&context, 0, &[2, 3, 4]);
-    let install = only_persist(
-        reducer
-            .step(Event::TimeoutCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: omitted,
-            })
-            .expect("the quorum TC installs without carrying the local high"),
-    );
+    let install = persist_timeout_certificate(&mut reducer, omitted);
     let entered = acknowledge(&mut reducer, &install);
     assert!(entered.effects().iter().any(|effect| matches!(
         effect,
@@ -1527,10 +1650,7 @@ fn tc_omitting_the_local_high_keeps_its_exact_prepare_qc_retransmittable() {
         ConsensusMessageV2::QuorumCertificate(certificate)
             if certificate == &prepare
     )));
-    let retransmit = reducer
-        .step(Event::RetransmitElapsed {
-            tag: reducer.current_tag(),
-        })
+    let retransmit = step_retransmit(&mut reducer)
         .expect("the omitted local high remains epidemically retransmittable");
     assert!(retransmit.effects().iter().any(|effect| matches!(
         effect,
@@ -1544,22 +1664,11 @@ fn stale_timeout_traffic_cannot_occupy_the_current_view_wal_slot() {
     let context = context();
     let mut reducer = Reducer::new(context.clone(), Some(id(1)), Generation::new(41)).unwrap();
     let stale_tc = tc_without_high(&context, 0, &[1, 2, 3]);
-    let install = only_persist(
-        reducer
-            .step(Event::TimeoutCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: stale_tc.clone(),
-            })
-            .expect("install first timeout certificate"),
-    );
+    let install = persist_timeout_certificate(&mut reducer, stale_tc.clone());
     acknowledge(&mut reducer, &install);
     assert_eq!(reducer.current_tag().view(), 1);
 
-    let stale_certificate = reducer
-        .step(Event::TimeoutCertificateReceived {
-            tag: reducer.current_tag(),
-            certificate: stale_tc,
-        })
+    let stale_certificate = step_timeout_certificate(&mut reducer, stale_tc)
         .expect("stale timeout certificate is safely ignored");
     assert_eq!(
         stale_certificate.disposition(),
@@ -1568,29 +1677,16 @@ fn stale_timeout_traffic_cannot_occupy_the_current_view_wal_slot() {
     assert!(stale_certificate.effects().is_empty());
 
     let old_round = Round::new(context.height(), 0);
-    let stale_vote = SignedTimeoutVote::new(
-        TimeoutVote::new(context.id(), old_round, id(4), None),
-        signature(4),
-    );
-    let stale_vote = reducer
-        .step(Event::TimeoutVoteReceived {
-            tag: reducer.current_tag(),
-            vote: stale_vote,
-        })
-        .expect("stale timeout vote is safely ignored");
+    let stale_vote = signed_timeout_vote(&context, old_round, 4, None);
+    let stale_vote =
+        step_timeout_vote(&mut reducer, stale_vote).expect("stale timeout vote is safely ignored");
     assert_eq!(
         stale_vote.disposition(),
         StepDisposition::Ignored(IgnoreReason::IrrelevantView)
     );
     assert!(stale_vote.effects().is_empty());
 
-    let current_timeout = only_persist(
-        reducer
-            .step(Event::TimeoutElapsed {
-                tag: reducer.current_tag(),
-            })
-            .expect("current view can still reserve the WAL slot"),
-    );
+    let current_timeout = persist_local_timeout(&mut reducer);
     assert!(matches!(
         current_timeout.record(),
         WalRecord::TimeoutIntent(vote) if vote.round().view() == 1
@@ -1606,26 +1702,13 @@ fn same_round_timeout_upgrade_rebinds_lock_and_retains_current_timeout_vote() {
     let upgrade = tc_with_high(&context, 0, prepare.clone(), &[1, 2, 3]);
     let mut reducer = Reducer::new(context.clone(), Some(id(4)), Generation::new(42)).unwrap();
 
-    let first_entry = only_persist(
-        reducer
-            .step(Event::TimeoutCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: first.clone(),
-            })
-            .expect("the first TC enters view one without a high PrepareQC"),
-    );
+    let first_entry = persist_timeout_certificate(&mut reducer, first.clone());
     acknowledge(&mut reducer, &first_entry);
     let before_upgrade = reducer.current_tag();
     assert_eq!(before_upgrade.view(), 1);
     assert!(reducer.durable_state().locked().is_none());
 
-    let timeout_entry = only_persist(
-        reducer
-            .step(Event::TimeoutElapsed {
-                tag: reducer.current_tag(),
-            })
-            .expect("the current view persists one local timeout intent"),
-    );
+    let timeout_entry = persist_local_timeout(&mut reducer);
     let timeout_sign = acknowledge(&mut reducer, &timeout_entry);
     assert!(matches!(
         timeout_sign.effects(),
@@ -1634,12 +1717,8 @@ fn same_round_timeout_upgrade_rebinds_lock_and_retains_current_timeout_vote() {
             ..
         }] if vote.round() == Round::new(context.height(), 1)
     ));
-    let signed_timeout = reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(4),
-        })
-        .expect("the durable current-view timeout intent is signed");
+    let signed_timeout =
+        step_signature(&mut reducer, 4).expect("the durable current-view timeout intent is signed");
     let exact_timeout = signed_timeout
         .effects()
         .iter()
@@ -1648,26 +1727,12 @@ fn same_round_timeout_upgrade_rebinds_lock_and_retains_current_timeout_vote() {
             _ => None,
         })
         .expect("the signed current-view TimeoutVote is broadcast once");
-    let partial_vote = SignedTimeoutVote::new(
-        TimeoutVote::new(context.id(), Round::new(context.height(), 1), id(1), None),
-        signature(1),
-    );
-    let partial = reducer
-        .step(Event::TimeoutVoteReceived {
-            tag: reducer.current_tag(),
-            vote: partial_vote,
-        })
+    let partial_vote = signed_timeout_vote(&context, Round::new(context.height(), 1), 1, None);
+    let partial = step_timeout_vote(&mut reducer, partial_vote)
         .expect("one responsive remote TimeoutVote enters the current pool");
     assert!(partial.effects().is_empty());
 
-    let upgrade_entry = only_persist(
-        reducer
-            .step(Event::TimeoutCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: upgrade.clone(),
-            })
-            .expect("an alternate same-round TC may reveal a strictly higher Prepare origin"),
-    );
+    let upgrade_entry = persist_timeout_certificate(&mut reducer, upgrade.clone());
     assert!(matches!(
         upgrade_entry.record(),
         WalRecord::InstallTimeout(certificate) if certificate == &upgrade
@@ -1679,13 +1744,7 @@ fn same_round_timeout_upgrade_rebinds_lock_and_retains_current_timeout_vote() {
         before_upgrade.generation(),
         "changing the protected lock creates a new asynchronous owner generation"
     );
-    assert_eq!(
-        reducer
-            .durable_state()
-            .locked()
-            .map(QuorumCertificate::reference),
-        Some(prepare.reference())
-    );
+    assert_locked_reference(&reducer, &prepare);
     assert!(matches!(
         reducer.timeout_pool_snapshots().as_slice(),
         [TimeoutPoolSnapshot {
@@ -1729,10 +1788,7 @@ fn same_round_timeout_upgrade_rebinds_lock_and_retains_current_timeout_vote() {
         "the exact strict same-round upgrade replaces the old retained TC owner"
     );
 
-    let retransmit = reducer
-        .step(Event::RetransmitElapsed {
-            tag: reducer.current_tag(),
-        })
+    let retransmit = step_retransmit(&mut reducer)
         .expect("the durable same-round upgrade remains retransmittable");
     assert!(retransmit.effects().iter().any(|effect| matches!(
         effect,
@@ -1750,11 +1806,7 @@ fn same_round_timeout_upgrade_rebinds_lock_and_retains_current_timeout_vote() {
             if certificate == &first
     )));
 
-    let duplicate = reducer
-        .step(Event::TimeoutCertificateReceived {
-            tag: reducer.current_tag(),
-            certificate: upgrade.clone(),
-        })
+    let duplicate = step_timeout_certificate(&mut reducer, upgrade.clone())
         .expect("an equal alternate TC is not a second lock upgrade");
     assert_eq!(
         duplicate.disposition(),
@@ -1762,31 +1814,27 @@ fn same_round_timeout_upgrade_rebinds_lock_and_retains_current_timeout_vote() {
     );
     assert!(duplicate.effects().is_empty());
 
-    let quorum_completion = reducer
-        .step(Event::TimeoutVoteReceived {
-            tag: reducer.current_tag(),
-            vote: SignedTimeoutVote::new(
-                TimeoutVote::new(
-                    context.id(),
-                    Round::new(context.height(), 1),
-                    id(2),
-                    Some(prepare.clone()),
-                ),
-                signature(2),
-            ),
-        })
-        .expect("a post-upgrade vote completes the preserved timeout quorum");
+    let quorum_completion = step_timeout_vote(
+        &mut reducer,
+        signed_timeout_vote(
+            &context,
+            Round::new(context.height(), 1),
+            2,
+            Some(prepare.clone()),
+        ),
+    )
+    .expect("a post-upgrade vote completes the preserved timeout quorum");
     assert!(matches!(
         only_persist(quorum_completion).record(),
         WalRecord::InstallTimeout(certificate)
             if certificate.round() == Round::new(context.height(), 1)
     ));
 
-    let mut recovered = Reducer::recover(
+    let mut recovered = recover_reducer(
         context,
         Some(id(4)),
         Generation::new(99),
-        vec![first_entry, timeout_entry, upgrade_entry],
+        &[first_entry, timeout_entry, upgrade_entry],
     )
     .expect("replay selects the exact durable same-round timeout upgrade");
     assert!(matches!(
@@ -1804,11 +1852,8 @@ fn same_round_timeout_upgrade_rebinds_lock_and_retains_current_timeout_vote() {
             _ => None,
         })
         .expect("replay reconstructs the durable current-view timeout owner");
-    let replay_retransmit = recovered
-        .step(Event::RetransmitElapsed {
-            tag: recovered.current_tag(),
-        })
-        .expect("replayed timeout upgrade remains retransmittable");
+    let replay_retransmit =
+        step_retransmit(&mut recovered).expect("replayed timeout upgrade remains retransmittable");
     assert!(replay_retransmit.effects().iter().any(|effect| matches!(
         effect,
         Effect::Broadcast(ConsensusMessageV2::TimeoutCertificate(certificate))
@@ -1842,23 +1887,9 @@ fn same_round_timeout_upgrade_is_exact_local_proposal_justification() {
     )
     .expect("reducer");
 
-    let first_entry = only_persist(
-        reducer
-            .step(Event::TimeoutCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: first,
-            })
-            .expect("first timeout certificate starts installation"),
-    );
+    let first_entry = persist_timeout_certificate(&mut reducer, first);
     acknowledge(&mut reducer, &first_entry);
-    let upgrade_entry = only_persist(
-        reducer
-            .step(Event::TimeoutCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: upgrade.clone(),
-            })
-            .expect("same-round high-QC upgrade starts installation"),
-    );
+    let upgrade_entry = persist_timeout_certificate(&mut reducer, upgrade.clone());
     acknowledge(&mut reducer, &upgrade_entry);
 
     assert!(
@@ -1911,25 +1942,16 @@ fn recovery_uses_same_round_timeout_upgrade_as_exact_local_proposal_justificatio
         ProposalJustification::Timeout(upgrade.clone()),
     );
     let exact_entries = vec![
-        WalEntry::new(
-            PersistenceId::new(1),
-            WalRecord::InstallTimeout(first.clone()),
-        ),
-        WalEntry::new(
-            PersistenceId::new(2),
-            WalRecord::InstallTimeout(upgrade.clone()),
-        ),
-        WalEntry::new(
-            PersistenceId::new(3),
-            WalRecord::ProposalIntent(exact_proposal.clone()),
-        ),
+        wal(1, WalRecord::InstallTimeout(first.clone())),
+        wal(2, WalRecord::InstallTimeout(upgrade.clone())),
+        wal(3, WalRecord::ProposalIntent(exact_proposal.clone())),
     ];
 
-    let mut recovered = Reducer::recover(
+    let mut recovered = recover_reducer(
         context.clone(),
         Some(context.leader(proposal_view)),
         Generation::new(101),
-        exact_entries,
+        &exact_entries,
     )
     .expect("recovery accepts the exact latest timeout justification");
     assert_eq!(
@@ -1954,17 +1976,14 @@ fn recovery_uses_same_round_timeout_upgrade_as_exact_local_proposal_justificatio
         ProposalJustification::Timeout(first.clone()),
     );
     assert_eq!(
-        Reducer::recover(
+        recover_reducer(
             context.clone(),
             Some(context.leader(proposal_view)),
             Generation::new(102),
-            [
-                WalEntry::new(PersistenceId::new(1), WalRecord::InstallTimeout(first)),
-                WalEntry::new(PersistenceId::new(2), WalRecord::InstallTimeout(upgrade),),
-                WalEntry::new(
-                    PersistenceId::new(3),
-                    WalRecord::ProposalIntent(stale_proposal),
-                ),
+            &[
+                wal(1, WalRecord::InstallTimeout(first)),
+                wal(2, WalRecord::InstallTimeout(upgrade)),
+                wal(3, WalRecord::ProposalIntent(stale_proposal)),
             ],
         ),
         Err(ReducerError::Replay(ReplayError::InvalidProposalIntent)),
@@ -1989,13 +2008,7 @@ fn recovery_excludes_proposal_intent_superseded_by_same_round_timeout_upgrade() 
         Generation::new(103),
     )
     .expect("reducer");
-    let first_entry = only_persist(
-        live.step(Event::TimeoutCertificateReceived {
-            tag: live.current_tag(),
-            certificate: first,
-        })
-        .expect("first timeout certificate starts installation"),
-    );
+    let first_entry = persist_timeout_certificate(&mut live, first);
     acknowledge(&mut live, &first_entry);
     let proposal_entry = only_persist(
         live.step(Event::LocalProposalReady {
@@ -2064,13 +2077,7 @@ fn recovery_excludes_proposal_intent_superseded_by_same_round_timeout_upgrade() 
     assert!(live.awaiting_signature().is_none());
     assert!(live.pending_persistence_record().is_none());
 
-    let upgrade_entry = only_persist(
-        live.step(Event::TimeoutCertificateReceived {
-            tag: live.current_tag(),
-            certificate: upgrade.clone(),
-        })
-        .expect("same-round TC upgrade supersedes proposal-signing authority"),
-    );
+    let upgrade_entry = persist_timeout_certificate(&mut live, upgrade.clone());
     acknowledge(&mut live, &upgrade_entry);
     assert_eq!(
         live.durable_state().proposal_intent(round),
@@ -2081,24 +2088,22 @@ fn recovery_excludes_proposal_intent_superseded_by_same_round_timeout_upgrade() 
     assert!(live.awaiting_signature().is_none());
     assert!(live.queued_signatures().next().is_none());
     assert!(
-        live.step(Event::RetransmitElapsed {
-            tag: live.current_tag(),
-        })
-        .expect("retransmission uses only current durable authorization")
-        .effects()
-        .iter()
-        .all(|effect| !matches!(
-            effect,
-            Effect::Broadcast(ConsensusMessageV2::Proposal(proposal))
-                if proposal.proposal() == &historical_proposal
-        ))
+        step_retransmit(&mut live)
+            .expect("retransmission uses only current durable authorization")
+            .effects()
+            .iter()
+            .all(|effect| !matches!(
+                effect,
+                Effect::Broadcast(ConsensusMessageV2::Proposal(proposal))
+                    if proposal.proposal() == &historical_proposal
+            ))
     );
 
-    let mut recovered = Reducer::recover(
+    let mut recovered = recover_reducer(
         context.clone(),
         Some(context.leader(proposal_view)),
         Generation::new(104),
-        [first_entry, proposal_entry, prepare_entry, upgrade_entry],
+        &[first_entry, proposal_entry, prepare_entry, upgrade_entry],
     )
     .expect("append-only replay retains the proposal followed by its TC upgrade");
 
@@ -2140,19 +2145,13 @@ fn persisted_timeout_prunes_old_vote_pools_and_rejects_late_individual_votes() {
     reducer
         .step(Event::VoteReceived {
             tag,
-            vote: SignedVote::new(
-                Vote::new(context.id(), round, Phase::Prepare, subject, id(4)),
-                signature(4),
-            ),
+            vote: signed_vote(&context, round, Phase::Prepare, subject, 4),
         })
         .expect("current-view vote enters the bounded pool");
     reducer
         .step(Event::TimeoutVoteReceived {
             tag,
-            vote: SignedTimeoutVote::new(
-                TimeoutVote::new(context.id(), round, id(4), None),
-                signature(4),
-            ),
+            vote: signed_timeout_vote(&context, round, 4, None),
         })
         .expect("current-view timeout vote enters the bounded pool");
     assert_eq!(reducer.volatile_evidence_counts(), (1, 1, 0, 0));
@@ -2170,15 +2169,11 @@ fn persisted_timeout_prunes_old_vote_pools_and_rejects_late_individual_votes() {
     assert_eq!(reducer.volatile_evidence_counts(), (0, 0, 0, 0));
 
     for phase in [Phase::Prepare, Phase::Commit] {
-        let late = reducer
-            .step(Event::VoteReceived {
-                tag: reducer.current_tag(),
-                vote: SignedVote::new(
-                    Vote::new(context.id(), round, phase, subject, id(2)),
-                    signature(2),
-                ),
-            })
-            .expect("old individual vote is harmless after view advance");
+        let late = step_vote(
+            &mut reducer,
+            signed_vote(&context, round, phase, subject, 2),
+        )
+        .expect("old individual vote is harmless after view advance");
         assert_eq!(
             late.disposition(),
             StepDisposition::Ignored(IgnoreReason::IrrelevantView)
@@ -2195,22 +2190,22 @@ fn prior_view_commit_votes_rebuild_the_exact_locked_round_quorum() {
     let round = Round::new(context.height(), 0);
     let prepare = qc(&context, 0, Phase::Prepare, subject, &[1, 2, 3]);
     let local_commit = Vote::new(context.id(), round, Phase::Commit, subject, id(1));
-    let lock = WalEntry::new(
-        PersistenceId::new(1),
+    let lock = wal(
+        1,
         WalRecord::LockAndCommit {
             prepare: prepare.clone(),
             vote: local_commit,
         },
     );
-    let install = WalEntry::new(
-        PersistenceId::new(2),
+    let install = wal(
+        2,
         WalRecord::InstallTimeout(tc_with_high(&context, 0, prepare, &[1, 2, 3])),
     );
-    let mut reducer = Reducer::recover(
+    let mut reducer = recover_reducer(
         context.clone(),
         Some(id(1)),
         Generation::new(43),
-        [lock, install],
+        &[lock, install],
     )
     .expect("durable lock survives the view transition");
     assert_eq!(reducer.current_tag().view(), 1);
@@ -2220,23 +2215,13 @@ fn prior_view_commit_votes_rebuild_the_exact_locked_round_quorum() {
         "recovery-pending state owns reconstruction of the durable Commit intent"
     );
 
-    assert!(matches!(
-        resume_after_replay(&mut reducer).effects(),
-        [Effect::Sign {
-            message: SignableMessage::Vote(vote),
-            ..
-        }] if *vote == local_commit
-    ));
+    assert_resume_signs_vote(&mut reducer, &local_commit);
     assert_eq!(
         reducer.progress_witness_violation(),
         None,
         "the resumed signature request witnesses the durable Commit intent"
     );
-    let signed = reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(1),
-        })
+    let signed = step_signature(&mut reducer, 1)
         .expect("retransmitted local CommitVote re-enters its old round pool");
     assert!(signed.effects().iter().any(|effect| matches!(
         effect,
@@ -2267,29 +2252,11 @@ fn prior_view_commit_votes_rebuild_the_exact_locked_round_quorum() {
         |message| matches!(message, ConsensusMessageV2::Vote(vote) if vote.vote() == local_commit)
     ));
 
-    for signer in [2, 3] {
-        let outcome = reducer
-            .step(Event::VoteReceived {
-                tag: reducer.current_tag(),
-                vote: SignedVote::new(
-                    Vote::new(context.id(), round, Phase::Commit, subject, id(signer)),
-                    signature(signer),
-                ),
-            })
-            .expect("known locked-round CommitVote remains admissible");
-        if signer == 2 {
-            assert!(outcome.effects().is_empty());
-        } else {
-            let decision = only_persist(outcome);
-            assert!(matches!(
-                decision.record(),
-                WalRecord::Decision(certificate)
-                    if certificate.round() == round
-                        && certificate.phase() == Phase::Commit
-                        && certificate.subject() == subject
-            ));
-        }
-    }
+    let decision = complete_commit_quorum(&mut reducer, &context, round, subject, [2, 3]);
+    let certificate = decision_certificate(&decision);
+    assert_eq!(certificate.round(), round);
+    assert_eq!(certificate.phase(), Phase::Commit);
+    assert_eq!(certificate.subject(), subject);
 }
 
 #[test]
@@ -2333,58 +2300,36 @@ fn higher_tc_lock_prunes_superseded_commit_retransmission() {
     let old_round = Round::new(context.height(), 0);
     let old_prepare = qc(&context, 0, Phase::Prepare, old_subject, &[1, 2, 3]);
     let old_commit = Vote::new(context.id(), old_round, Phase::Commit, old_subject, id(1));
-    let mut reducer = Reducer::recover(
+    let mut reducer = recover_reducer(
         context.clone(),
         Some(id(1)),
         Generation::new(45),
-        [
-            WalEntry::new(
-                PersistenceId::new(1),
+        &[
+            wal(
+                1,
                 WalRecord::LockAndCommit {
                     prepare: old_prepare,
                     vote: old_commit,
                 },
             ),
-            WalEntry::new(
-                PersistenceId::new(2),
+            wal(
+                2,
                 WalRecord::InstallTimeout(tc_without_high(&context, 0, &[1, 2, 3])),
             ),
         ],
     )
     .expect("recover the old active lock in view one");
 
-    assert!(matches!(
-        resume_after_replay(&mut reducer).effects(),
-        [Effect::Sign {
-            message: SignableMessage::Vote(vote),
-            ..
-        }] if *vote == old_commit
-    ));
-    reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(1),
-        })
-        .expect("sign and retain the old active-lock Commit vote");
+    assert_resume_signs_vote(&mut reducer, &old_commit);
+    step_signature(&mut reducer, 1).expect("sign and retain the old active-lock Commit vote");
     assert!(reducer.outbound_messages().any(|message| {
         matches!(message, ConsensusMessageV2::Vote(vote) if vote.vote() == old_commit)
     }));
 
     let higher_prepare = qc(&context, 1, Phase::Prepare, higher_subject, &[1, 2, 3]);
-    let observed = reducer
-        .step(Event::QuorumCertificateReceived {
-            tag: reducer.current_tag(),
-            certificate: higher_prepare.clone(),
-        })
+    let observed = step_quorum_certificate(&mut reducer, higher_prepare.clone())
         .expect("a strictly higher PrepareQC is safe above the old lock");
-    let observe_entry = observed
-        .effects()
-        .iter()
-        .find_map(|effect| match effect {
-            Effect::Persist { entry, .. } => Some(entry.clone()),
-            _ => None,
-        })
-        .expect("the higher PrepareQC is durably observed");
+    let observe_entry = persisted_entry(&observed, "the higher PrepareQC is durably observed");
     acknowledge(&mut reducer, &observe_entry);
     assert_eq!(
         reducer
@@ -2395,23 +2340,13 @@ fn higher_tc_lock_prunes_superseded_commit_retransmission() {
         "observing a higher PrepareQC alone does not retag the lock"
     );
 
-    let install = only_persist(
-        reducer
-            .step(Event::TimeoutCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: tc_with_high(&context, 1, higher_prepare.clone(), &[1, 2, 3]),
-            })
-            .expect("the next TC starts durable lock promotion"),
+    let install = persist_timeout_certificate(
+        &mut reducer,
+        tc_with_high(&context, 1, higher_prepare.clone(), &[1, 2, 3]),
     );
     let entered = acknowledge(&mut reducer, &install);
     assert_eq!(reducer.current_tag().view(), 2);
-    assert_eq!(
-        reducer
-            .durable_state()
-            .locked()
-            .map(QuorumCertificate::reference),
-        Some(higher_prepare.reference())
-    );
+    assert_locked_reference(&reducer, &higher_prepare);
     assert_eq!(
         reducer.durable_state().commit_intent(old_round),
         Some(old_commit),
@@ -2431,27 +2366,9 @@ fn higher_tc_lock_prunes_superseded_commit_retransmission() {
         !matches!(message, ConsensusMessageV2::Vote(vote) if vote.vote() == old_commit)
     }));
 
-    let retransmit = reducer
-        .step(Event::RetransmitElapsed {
-            tag: reducer.current_tag(),
-        })
+    let retransmit = step_retransmit(&mut reducer)
         .expect("superseded Commit retransmission cannot violate refinement");
-    assert!(retransmit.effects().iter().all(|effect| {
-        !matches!(
-            effect,
-            Effect::Broadcast(ConsensusMessageV2::Vote(vote)) if vote.vote() == old_commit
-        )
-    }));
-    assert!(retransmit.effects().iter().any(|effect| {
-        matches!(
-            effect,
-            Effect::FetchBody {
-                subject,
-                certificate: Some(certificate),
-                ..
-            } if *subject == higher_subject && certificate.reference() == higher_prepare.reference()
-        )
-    }));
+    assert_superseded_commit_retransmit(&retransmit, old_commit, higher_subject, &higher_prepare);
 }
 
 #[test]
@@ -2461,12 +2378,12 @@ fn same_lock_tc_resigns_local_commit_and_rebuilds_quorum_without_self_delivery()
     let round = Round::new(context.height(), 0);
     let prepare = qc(&context, 0, Phase::Prepare, subject, &[1, 2, 3]);
     let local_commit = Vote::new(context.id(), round, Phase::Commit, subject, id(1));
-    let mut reducer = Reducer::recover(
+    let mut reducer = recover_reducer(
         context.clone(),
         Some(id(1)),
         Generation::new(47),
-        [WalEntry::new(
-            PersistenceId::new(1),
+        &[wal(
+            1,
             WalRecord::LockAndCommit {
                 prepare: prepare.clone(),
                 vote: local_commit,
@@ -2475,19 +2392,8 @@ fn same_lock_tc_resigns_local_commit_and_rebuilds_quorum_without_self_delivery()
     )
     .expect("recover the active locked Commit intent");
 
-    assert!(matches!(
-        resume_after_replay(&mut reducer).effects(),
-        [Effect::Sign {
-            message: SignableMessage::Vote(vote),
-            ..
-        }] if *vote == local_commit
-    ));
-    reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(1),
-        })
-        .expect("place the original local Commit in its pool");
+    assert_resume_signs_vote(&mut reducer, &local_commit);
+    step_signature(&mut reducer, 1).expect("place the original local Commit in its pool");
     assert!(matches!(
         reducer.vote_pool_snapshots().as_slice(),
         [VotePoolSnapshot {
@@ -2499,14 +2405,8 @@ fn same_lock_tc_resigns_local_commit_and_rebuilds_quorum_without_self_delivery()
         }] if *pooled_round == round && *pooled_subject == subject && signers == &[id(1)]
     ));
 
-    let install = only_persist(
-        reducer
-            .step(Event::TimeoutCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: tc_with_high(&context, 0, prepare, &[1, 2, 3]),
-            })
-            .expect("begin the same-lock TC installation"),
-    );
+    let install =
+        persist_timeout_certificate(&mut reducer, tc_with_high(&context, 0, prepare, &[1, 2, 3]));
     let entered = acknowledge(&mut reducer, &install);
     assert_eq!(reducer.current_tag().view(), 1);
     assert!(reducer.vote_pool_snapshots().is_empty());
@@ -2523,39 +2423,18 @@ fn same_lock_tc_resigns_local_commit_and_rebuilds_quorum_without_self_delivery()
         "the queued signature owns reconstruction of the local pool entry"
     );
 
-    reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(9),
-        })
+    step_signature(&mut reducer, 9)
         .expect("re-sign the exact durable Commit in the new pool generation");
     assert!(matches!(
         reducer.vote_pool_snapshots().as_slice(),
         [VotePoolSnapshot { signers, .. }] if signers == &[id(1)]
     ));
 
-    for signer in [2_u8, 3] {
-        let outcome = reducer
-            .step(Event::VoteReceived {
-                tag: reducer.current_tag(),
-                vote: SignedVote::new(
-                    Vote::new(context.id(), round, Phase::Commit, subject, id(signer)),
-                    signature(signer),
-                ),
-            })
-            .expect("responsive peer Commit enters the rebuilt locked-round pool");
-        if signer == 2 {
-            assert!(outcome.effects().is_empty());
-        } else {
-            assert!(matches!(
-                only_persist(outcome).record(),
-                WalRecord::Decision(certificate)
-                    if certificate.round() == round
-                        && certificate.phase() == Phase::Commit
-                        && certificate.subject() == subject
-            ));
-        }
-    }
+    let decision = complete_commit_quorum(&mut reducer, &context, round, subject, [2, 3]);
+    let certificate = decision_certificate(&decision);
+    assert_eq!(certificate.round(), round);
+    assert_eq!(certificate.phase(), Phase::Commit);
+    assert_eq!(certificate.subject(), subject);
 }
 
 #[test]
@@ -2574,12 +2453,12 @@ fn later_reproposal_commit_ack_retires_durable_old_round_commit_pool() {
         subject,
         id(4),
     );
-    let mut reducer = Reducer::recover(
+    let mut reducer = recover_reducer(
         context.clone(),
         Some(id(4)),
         Generation::new(51),
-        [WalEntry::new(
-            PersistenceId::new(1),
+        &[wal(
+            1,
             WalRecord::LockAndCommit {
                 prepare: original_prepare.clone(),
                 vote: old_commit,
@@ -2588,36 +2467,14 @@ fn later_reproposal_commit_ack_retires_durable_old_round_commit_pool() {
     )
     .expect("recover the original Commit intent");
 
-    assert!(matches!(
-        resume_after_replay(&mut reducer).effects(),
-        [Effect::Sign {
-            message: SignableMessage::Vote(vote),
-            ..
-        }] if *vote == old_commit
-    ));
-    reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(4),
-        })
-        .expect("rebuild the original Commit pool");
+    assert_resume_signs_vote(&mut reducer, &old_commit);
+    step_signature(&mut reducer, 4).expect("rebuild the original Commit pool");
 
     let timeout = tc_with_high(&context, 0, original_prepare, &[1, 2, 3]);
-    let install = only_persist(
-        reducer
-            .step(Event::TimeoutCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: timeout.clone(),
-            })
-            .expect("install the timeout certificate that opens the reproposal round"),
-    );
+    let install = persist_timeout_certificate(&mut reducer, timeout.clone());
     acknowledge(&mut reducer, &install);
     assert_eq!(reducer.current_tag().view(), reproposal_round.view());
-    reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(5),
-        })
+    step_signature(&mut reducer, 5)
         .expect("retransmit the still-authorized durable old-round Commit");
     assert!(matches!(
         reducer.vote_pool_snapshots().as_slice(),
@@ -2629,17 +2486,16 @@ fn later_reproposal_commit_ack_retires_durable_old_round_commit_pool() {
         }] if *round == original_round && *origin == original_round
     ));
 
-    let received = reducer
-        .step(Event::ProposalReceived {
-            tag: reducer.current_tag(),
-            proposal: proposal(
-                &context,
-                reproposal_round.view(),
-                subject,
-                ProposalJustification::Timeout(timeout),
-            ),
-        })
-        .expect("accept the unchanged locked subject at a new proposal origin");
+    let received = step_proposal(
+        &mut reducer,
+        proposal(
+            &context,
+            reproposal_round.view(),
+            subject,
+            ProposalJustification::Timeout(timeout),
+        ),
+    )
+    .expect("accept the unchanged locked subject at a new proposal origin");
     assert!(matches!(
         received.effects(),
         [Effect::FetchBody {
@@ -2648,36 +2504,9 @@ fn later_reproposal_commit_ack_retires_durable_old_round_commit_pool() {
             ..
         }] if *round == reproposal_round && *fetched_subject == subject
     ));
-    assert!(matches!(
-        reducer
-            .step(Event::BodyAvailable {
-                tag: reducer.current_tag(),
-                round: reproposal_round,
-                subject,
-            })
-            .expect("recover the re-proposed locked body")
-            .effects(),
-        [Effect::StoreBody { .. }]
-    ));
-    assert!(matches!(
-        reducer
-            .step(Event::BodyStored {
-                tag: reducer.current_tag(),
-                round: reproposal_round,
-                subject,
-            })
-            .expect("store the re-proposed locked body")
-            .effects(),
-        [Effect::ValidateBody { .. }]
-    ));
+    advance_current_body_to_validation(&mut reducer, reproposal_round, subject);
     let prepare_entry = only_persist(
-        reducer
-            .step(Event::ValidationCompleted {
-                tag: reducer.current_tag(),
-                round: reproposal_round,
-                subject,
-                valid: true,
-            })
+        step_validation(&mut reducer, reproposal_round, subject, true)
             .expect("validation starts the new same-round Prepare intent"),
     );
     assert!(matches!(
@@ -2706,21 +2535,9 @@ fn later_reproposal_commit_ack_retires_durable_old_round_commit_pool() {
             ..
         }] if vote.phase() == Phase::Prepare && vote.round() == reproposal_round
     ));
-    reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(6),
-        })
-        .expect("self-admit the new same-round Prepare vote");
+    step_signature(&mut reducer, 6).expect("self-admit the new same-round Prepare vote");
 
-    let commit_entry = only_persist(
-        reducer
-            .step(Event::QuorumCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: reproposal_prepare.clone(),
-            })
-            .expect("the new same-round PrepareQC authorizes Commit"),
-    );
+    let commit_entry = persist_quorum_certificate(&mut reducer, reproposal_prepare.clone());
     assert!(matches!(
         commit_entry.record(),
         WalRecord::LockAndCommit { prepare, vote }
@@ -2749,12 +2566,7 @@ fn later_reproposal_commit_ack_retires_durable_old_round_commit_pool() {
             .all(|pool| pool.round == reproposal_round),
         "the durable new lock retires the old-round Commit pool"
     );
-    reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(7),
-        })
-        .expect("self-admit the new same-round Commit vote");
+    step_signature(&mut reducer, 7).expect("self-admit the new same-round Commit vote");
     assert!(reducer.vote_pool_snapshots().iter().any(|pool| {
         pool.round == reproposal_round
             && pool.proposal_round == reproposal_round
@@ -2780,39 +2592,15 @@ fn tc_highest_prepare_missed_locally_requires_same_subject_reproposal_before_com
     );
     let mut reducer = Reducer::new(context.clone(), Some(id(4)), Generation::new(48)).unwrap();
 
-    let timeout_entry = only_persist(
-        reducer
-            .step(Event::TimeoutElapsed {
-                tag: reducer.current_tag(),
-            })
-            .expect("time out without observing the PrepareQC carried by the quorum"),
-    );
+    let timeout_entry = persist_local_timeout(&mut reducer);
     acknowledge(&mut reducer, &timeout_entry);
-    reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(4),
-        })
-        .expect("finish the durable timeout vote");
+    step_signature(&mut reducer, 4).expect("finish the durable timeout vote");
 
     let timeout = tc_with_high(&context, 0, original_prepare.clone(), &[1, 2, 3]);
-    let install = only_persist(
-        reducer
-            .step(Event::TimeoutCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: timeout.clone(),
-            })
-            .expect("the TC starts durable promotion of its highest PrepareQC"),
-    );
+    let install = persist_timeout_certificate(&mut reducer, timeout.clone());
     let entered = acknowledge(&mut reducer, &install);
     assert_eq!(reducer.current_tag().view(), 1);
-    assert_eq!(
-        reducer
-            .durable_state()
-            .locked()
-            .map(QuorumCertificate::reference),
-        Some(original_prepare.reference())
-    );
+    assert_locked_reference(&reducer, &original_prepare);
     assert_eq!(
         reducer.durable_state().commit_intent(reproposal_round),
         None
@@ -2829,35 +2617,8 @@ fn tc_highest_prepare_missed_locally_requires_same_subject_reproposal_before_com
             && certificate.reference() == original_prepare.reference()
     )));
 
-    assert!(matches!(
-        reducer
-            .step(Event::BodyAvailable {
-                tag: reducer.current_tag(),
-                round: original_round,
-                subject,
-            })
-            .expect("recover the exact TC-protected body")
-            .effects(),
-        [Effect::StoreBody { .. }]
-    ));
-    assert!(matches!(
-        reducer
-            .step(Event::BodyStored {
-                tag: reducer.current_tag(),
-                round: original_round,
-                subject,
-            })
-            .expect("durably store the exact TC-protected body")
-            .effects(),
-        [Effect::ValidateBody { .. }]
-    ));
-    let historical_validation = reducer
-        .step(Event::ValidationCompleted {
-            tag: reducer.current_tag(),
-            round: original_round,
-            subject,
-            valid: true,
-        })
+    advance_current_body_to_validation(&mut reducer, original_round, subject);
+    let historical_validation = step_validation(&mut reducer, original_round, subject, true)
         .expect("validating the old origin cannot manufacture a later-view Commit");
     assert_eq!(
         historical_validation.disposition(),
@@ -2869,36 +2630,34 @@ fn tc_highest_prepare_missed_locally_requires_same_subject_reproposal_before_com
         None
     );
 
-    let relabelled = reducer
-        .step(Event::VoteReceived {
-            tag: reducer.current_tag(),
-            vote: SignedVote::new(
-                Vote::new_with_proposal_round(
-                    context.id(),
-                    reproposal_round,
-                    original_round,
-                    Phase::Commit,
-                    subject,
-                    id(1),
-                ),
-                signature(1),
+    let relabelled = step_vote(
+        &mut reducer,
+        SignedVote::new(
+            Vote::new_with_proposal_round(
+                context.id(),
+                reproposal_round,
+                original_round,
+                Phase::Commit,
+                subject,
+                id(1),
             ),
-        })
-        .expect_err("a later-view Commit retaining the old round is malformed");
+            signature(1),
+        ),
+    )
+    .expect_err("a later-view Commit retaining the old round is malformed");
     assert!(matches!(relabelled, ReducerError::InvalidVote));
     assert_eq!(reducer.progress_witness_violation(), None);
 
-    let received = reducer
-        .step(Event::ProposalReceived {
-            tag: reducer.current_tag(),
-            proposal: proposal(
-                &context,
-                reproposal_round.view(),
-                subject,
-                ProposalJustification::Timeout(timeout),
-            ),
-        })
-        .expect("accept the exact locked subject re-proposed in the current view");
+    let received = step_proposal(
+        &mut reducer,
+        proposal(
+            &context,
+            reproposal_round.view(),
+            subject,
+            ProposalJustification::Timeout(timeout),
+        ),
+    )
+    .expect("accept the exact locked subject re-proposed in the current view");
     assert!(matches!(
         received.effects(),
         [Effect::FetchBody {
@@ -2907,36 +2666,9 @@ fn tc_highest_prepare_missed_locally_requires_same_subject_reproposal_before_com
             ..
         }] if *round == reproposal_round && *fetched_subject == subject
     ));
-    assert!(matches!(
-        reducer
-            .step(Event::BodyAvailable {
-                tag: reducer.current_tag(),
-                round: reproposal_round,
-                subject,
-            })
-            .expect("recover the current reproposal body")
-            .effects(),
-        [Effect::StoreBody { .. }]
-    ));
-    assert!(matches!(
-        reducer
-            .step(Event::BodyStored {
-                tag: reducer.current_tag(),
-                round: reproposal_round,
-                subject,
-            })
-            .expect("durably store the current reproposal body")
-            .effects(),
-        [Effect::ValidateBody { .. }]
-    ));
+    advance_current_body_to_validation(&mut reducer, reproposal_round, subject);
     let prepare_entry = only_persist(
-        reducer
-            .step(Event::ValidationCompleted {
-                tag: reducer.current_tag(),
-                round: reproposal_round,
-                subject,
-                valid: true,
-            })
+        step_validation(&mut reducer, reproposal_round, subject, true)
             .expect("the re-proposed body starts a same-round Prepare intent"),
     );
     assert!(matches!(
@@ -2945,21 +2677,9 @@ fn tc_highest_prepare_missed_locally_requires_same_subject_reproposal_before_com
             if vote.round() == reproposal_round && vote.proposal_round() == reproposal_round
     ));
     acknowledge(&mut reducer, &prepare_entry);
-    reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(8),
-        })
-        .expect("sign and self-admit the same-round Prepare");
+    step_signature(&mut reducer, 8).expect("sign and self-admit the same-round Prepare");
 
-    let commit_entry = only_persist(
-        reducer
-            .step(Event::QuorumCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: reproposal_prepare.clone(),
-            })
-            .expect("the same-round PrepareQC authorizes the Commit intent"),
-    );
+    let commit_entry = persist_quorum_certificate(&mut reducer, reproposal_prepare.clone());
     assert!(matches!(
         commit_entry.record(),
         WalRecord::LockAndCommit { prepare, vote }
@@ -2980,42 +2700,15 @@ fn tc_highest_prepare_missed_locally_requires_same_subject_reproposal_before_com
             ..
         }] if *vote == local_commit
     ));
-    reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(9),
-        })
-        .expect("sign and self-admit the re-proposal Commit");
+    step_signature(&mut reducer, 9).expect("sign and self-admit the re-proposal Commit");
 
-    for signer in [1_u8, 2] {
-        let outcome = reducer
-            .step(Event::VoteReceived {
-                tag: reducer.current_tag(),
-                vote: SignedVote::new(
-                    Vote::new(
-                        context.id(),
-                        reproposal_round,
-                        Phase::Commit,
-                        subject,
-                        id(signer),
-                    ),
-                    signature(signer),
-                ),
-            })
-            .expect("responsive peer Commit builds the re-proposal quorum");
-        if signer == 1 {
-            assert!(outcome.effects().is_empty());
-        } else {
-            assert!(matches!(
-                only_persist(outcome).record(),
-                WalRecord::Decision(certificate)
-                    if certificate.round() == reproposal_round
-                        && certificate.proposal_round() == reproposal_round
-                        && certificate.phase() == Phase::Commit
-                        && certificate.subject() == subject
-            ));
-        }
-    }
+    let decision =
+        complete_commit_quorum(&mut reducer, &context, reproposal_round, subject, [1, 2]);
+    let certificate = decision_certificate(&decision);
+    assert_eq!(certificate.round(), reproposal_round);
+    assert_eq!(certificate.proposal_round(), reproposal_round);
+    assert_eq!(certificate.phase(), Phase::Commit);
+    assert_eq!(certificate.subject(), subject);
 }
 
 #[test]
@@ -3029,54 +2722,17 @@ fn tc_lock_survives_closed_view_and_commits_after_later_same_subject_reproposal(
     let mut reducer = Reducer::new(context.clone(), Some(id(4)), Generation::new(49)).unwrap();
 
     let first_timeout = tc_with_high(&context, 0, original_prepare.clone(), &[1, 2, 3]);
-    let first_install = only_persist(
-        reducer
-            .step(Event::TimeoutCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: first_timeout,
-            })
-            .expect("the first TC durably promotes the missed PrepareQC"),
-    );
+    let first_install = persist_timeout_certificate(&mut reducer, first_timeout);
     acknowledge(&mut reducer, &first_install);
     assert_eq!(reducer.current_tag().view(), first_reproposal_round.view());
 
-    reducer
-        .step(Event::BodyAvailable {
-            tag: reducer.current_tag(),
-            round: original_round,
-            subject,
-        })
-        .expect("recover the exact TC-promoted body");
-    reducer
-        .step(Event::BodyStored {
-            tag: reducer.current_tag(),
-            round: original_round,
-            subject,
-        })
-        .expect("store the exact TC-promoted body before validation finishes");
+    advance_current_body_to_validation(&mut reducer, original_round, subject);
 
-    let timeout_entry = only_persist(
-        reducer
-            .step(Event::TimeoutElapsed {
-                tag: reducer.current_tag(),
-            })
-            .expect("the finality view may close while validation is in flight"),
-    );
+    let timeout_entry = persist_local_timeout(&mut reducer);
     acknowledge(&mut reducer, &timeout_entry);
-    reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(4),
-        })
-        .expect("the acknowledged timeout vote is signed");
+    step_signature(&mut reducer, 4).expect("the acknowledged timeout vote is signed");
 
-    let validation = reducer
-        .step(Event::ValidationCompleted {
-            tag: reducer.current_tag(),
-            round: original_round,
-            subject,
-            valid: true,
-        })
+    let validation = step_validation(&mut reducer, original_round, subject, true)
         .expect("the old-origin validation remains a harmless recovery completion");
     assert_eq!(
         validation.disposition(),
@@ -3093,14 +2749,7 @@ fn tc_lock_survives_closed_view_and_commits_after_later_same_subject_reproposal(
     );
 
     let retry_timeout = tc_with_high(&context, 1, original_prepare.clone(), &[1, 2, 3]);
-    let retry_install = only_persist(
-        reducer
-            .step(Event::TimeoutCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: retry_timeout.clone(),
-            })
-            .expect("the next TC preserves the exact locked subject"),
-    );
+    let retry_install = persist_timeout_certificate(&mut reducer, retry_timeout.clone());
     let entered = acknowledge(&mut reducer, &retry_install);
     assert_eq!(reducer.current_tag().view(), retry_reproposal_round.view());
     assert!(entered.effects().iter().any(|effect| matches!(
@@ -3115,17 +2764,16 @@ fn tc_lock_survives_closed_view_and_commits_after_later_same_subject_reproposal(
             && certificate.reference() == original_prepare.reference()
     )));
 
-    let received = reducer
-        .step(Event::ProposalReceived {
-            tag: reducer.current_tag(),
-            proposal: proposal(
-                &context,
-                retry_reproposal_round.view(),
-                subject,
-                ProposalJustification::Timeout(retry_timeout),
-            ),
-        })
-        .expect("the later leader re-proposes the locked subject unchanged");
+    let received = step_proposal(
+        &mut reducer,
+        proposal(
+            &context,
+            retry_reproposal_round.view(),
+            subject,
+            ProposalJustification::Timeout(retry_timeout),
+        ),
+    )
+    .expect("the later leader re-proposes the locked subject unchanged");
     assert!(matches!(
         received.effects(),
         [Effect::FetchBody {
@@ -3134,36 +2782,9 @@ fn tc_lock_survives_closed_view_and_commits_after_later_same_subject_reproposal(
             ..
         }] if *round == retry_reproposal_round && *fetched_subject == subject
     ));
-    assert!(matches!(
-        reducer
-            .step(Event::BodyAvailable {
-                tag: reducer.current_tag(),
-                round: retry_reproposal_round,
-                subject,
-            })
-            .expect("recover the later reproposal body")
-            .effects(),
-        [Effect::StoreBody { .. }]
-    ));
-    assert!(matches!(
-        reducer
-            .step(Event::BodyStored {
-                tag: reducer.current_tag(),
-                round: retry_reproposal_round,
-                subject,
-            })
-            .expect("store the later reproposal body")
-            .effects(),
-        [Effect::ValidateBody { .. }]
-    ));
+    advance_current_body_to_validation(&mut reducer, retry_reproposal_round, subject);
     let prepare_entry = only_persist(
-        reducer
-            .step(Event::ValidationCompleted {
-                tag: reducer.current_tag(),
-                round: retry_reproposal_round,
-                subject,
-                valid: true,
-            })
+        step_validation(&mut reducer, retry_reproposal_round, subject, true)
             .expect("validation starts the later same-round Prepare intent"),
     );
     assert!(matches!(
@@ -3173,22 +2794,10 @@ fn tc_lock_survives_closed_view_and_commits_after_later_same_subject_reproposal(
                 && vote.proposal_round() == retry_reproposal_round
     ));
     acknowledge(&mut reducer, &prepare_entry);
-    reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(5),
-        })
-        .expect("sign and self-admit the later same-round Prepare");
+    step_signature(&mut reducer, 5).expect("sign and self-admit the later same-round Prepare");
 
     let later_prepare = qc(&context, 2, Phase::Prepare, subject, &[1, 2, 3]);
-    let commit_entry = only_persist(
-        reducer
-            .step(Event::QuorumCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: later_prepare.clone(),
-            })
-            .expect("the later same-round PrepareQC authorizes Commit"),
-    );
+    let commit_entry = persist_quorum_certificate(&mut reducer, later_prepare.clone());
     let retry_commit = Vote::new(
         context.id(),
         retry_reproposal_round,
@@ -3222,14 +2831,7 @@ fn tc_promoted_missing_lock_can_acknowledge_a_successor_view_timeout() {
     let timeout = tc_with_high(&context, 0, prepare, &[1, 2, 3]);
     let mut reducer = Reducer::new(context.clone(), Some(id(4)), Generation::new(50)).unwrap();
 
-    let install = only_persist(
-        reducer
-            .step(Event::TimeoutCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: timeout,
-            })
-            .expect("the TC promotes its PrepareQC while the protected body is missing"),
-    );
+    let install = persist_timeout_certificate(&mut reducer, timeout);
     acknowledge(&mut reducer, &install);
     assert_eq!(reducer.current_tag().view(), 1);
     assert_eq!(
@@ -3237,13 +2839,7 @@ fn tc_promoted_missing_lock_can_acknowledge_a_successor_view_timeout() {
         BodyState::Missing
     );
 
-    let timeout_entry = only_persist(
-        reducer
-            .step(Event::TimeoutElapsed {
-                tag: reducer.current_tag(),
-            })
-            .expect("the successor view starts its durable timeout"),
-    );
+    let timeout_entry = persist_local_timeout(&mut reducer);
     let timeout_sign = acknowledge(&mut reducer, &timeout_entry);
     assert!(matches!(
         timeout_sign.effects(),
@@ -3254,48 +2850,40 @@ fn tc_promoted_missing_lock_can_acknowledge_a_successor_view_timeout() {
     ));
 }
 
-#[test]
-fn retained_high_without_lock_can_acknowledge_a_successor_view_timeout() {
-    let context = context();
-    let subject = Subject::repeat(0x9E);
-    let prepare = qc(&context, 0, Phase::Prepare, subject, &[1, 2, 3]);
-    let mut reducer = Reducer::new(context.clone(), Some(id(4)), Generation::new(51)).unwrap();
+struct RetainedHighSuccessorFixture {
+    context: HeightContext,
+    subject: Subject,
+    prepare: QuorumCertificate,
+    timeout: TimeoutCertificate,
+    reducer: Reducer,
+    original_tag: EventTag,
+}
 
-    let first_timeout_entry = only_persist(
-        reducer
-            .step(Event::TimeoutElapsed {
-                tag: reducer.current_tag(),
-            })
-            .expect("the initial view starts its durable timeout"),
-    );
+fn retained_high_successor_fixture(
+    subject_seed: u8,
+    generation: u64,
+) -> RetainedHighSuccessorFixture {
+    let context = context();
+    let subject = Subject::repeat(subject_seed);
+    let prepare = qc(&context, 0, Phase::Prepare, subject, &[1, 2, 3]);
+    let mut reducer =
+        Reducer::new(context.clone(), Some(id(4)), Generation::new(generation)).unwrap();
+    let original_tag = reducer.current_tag();
+
+    let first_timeout_entry = persist_local_timeout(&mut reducer);
     acknowledge(&mut reducer, &first_timeout_entry);
     complete_signature(&mut reducer, 4);
 
-    let observed = reducer
-        .step(Event::QuorumCertificateReceived {
-            tag: reducer.current_tag(),
-            certificate: prepare.clone(),
-        })
+    let observed = step_quorum_certificate(&mut reducer, prepare.clone())
         .expect("the closed view durably retains its high PrepareQC");
-    let observe_entry = observed
-        .effects()
-        .iter()
-        .find_map(|effect| match effect {
-            Effect::Persist { entry, .. } => Some(entry.clone()),
-            _ => None,
-        })
-        .expect("observing the first PrepareQC starts one WAL append");
+    let observe_entry = persisted_entry(
+        &observed,
+        "observing the first PrepareQC starts one WAL append",
+    );
     acknowledge(&mut reducer, &observe_entry);
 
     let timeout = tc_without_high(&context, 0, &[1, 2, 3]);
-    let install = only_persist(
-        reducer
-            .step(Event::TimeoutCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: timeout.clone(),
-            })
-            .expect("the TC without a carried high QC advances the view"),
-    );
+    let install = persist_timeout_certificate(&mut reducer, timeout.clone());
     acknowledge(&mut reducer, &install);
     assert_eq!(reducer.current_tag().view(), 1);
     assert_eq!(reducer.durable_state().highest_prepare(), Some(&prepare));
@@ -3305,6 +2893,27 @@ fn retained_high_without_lock_can_acknowledge_a_successor_view_timeout() {
         BodyState::Missing
     );
 
+    RetainedHighSuccessorFixture {
+        context,
+        subject,
+        prepare,
+        timeout,
+        reducer,
+        original_tag,
+    }
+}
+
+#[test]
+fn retained_high_without_lock_can_acknowledge_a_successor_view_timeout() {
+    let RetainedHighSuccessorFixture {
+        context,
+        subject,
+        prepare,
+        timeout,
+        mut reducer,
+        ..
+    } = retained_high_successor_fixture(0x9E, 51);
+
     let candidate = proposal(
         &context,
         1,
@@ -3312,11 +2921,7 @@ fn retained_high_without_lock_can_acknowledge_a_successor_view_timeout() {
         ProposalJustification::Timeout(timeout),
     );
     assert!(matches!(
-        reducer
-            .step(Event::ProposalReceived {
-                tag: reducer.current_tag(),
-                proposal: candidate,
-            })
+        step_proposal(&mut reducer, candidate)
             .expect("the successor leader re-proposes while its body is unavailable")
             .effects(),
         [Effect::FetchBody {
@@ -3327,36 +2932,9 @@ fn retained_high_without_lock_can_acknowledge_a_successor_view_timeout() {
     ));
 
     let successor_round = Round::new(context.height(), 1);
-    assert!(matches!(
-        reducer
-            .step(Event::BodyAvailable {
-                tag: reducer.current_tag(),
-                round: successor_round,
-                subject,
-            })
-            .expect("recover the current-generation successor body")
-            .effects(),
-        [Effect::StoreBody { .. }]
-    ));
-    assert!(matches!(
-        reducer
-            .step(Event::BodyStored {
-                tag: reducer.current_tag(),
-                round: successor_round,
-                subject,
-            })
-            .expect("durably store the current-generation successor body")
-            .effects(),
-        [Effect::ValidateBody { .. }]
-    ));
+    advance_current_body_to_validation(&mut reducer, successor_round, subject);
     let prepare_entry = only_persist(
-        reducer
-            .step(Event::ValidationCompleted {
-                tag: reducer.current_tag(),
-                round: successor_round,
-                subject,
-                valid: true,
-            })
+        step_validation(&mut reducer, successor_round, subject, true)
             .expect("validation starts the successor Prepare intent"),
     );
     assert!(matches!(
@@ -3367,13 +2945,7 @@ fn retained_high_without_lock_can_acknowledge_a_successor_view_timeout() {
     acknowledge(&mut reducer, &prepare_entry);
     complete_signature(&mut reducer, 5);
 
-    let timeout_entry = only_persist(
-        reducer
-            .step(Event::TimeoutElapsed {
-                tag: reducer.current_tag(),
-            })
-            .expect("the successor view starts its durable timeout with the retained high QC"),
-    );
+    let timeout_entry = persist_local_timeout(&mut reducer);
     assert!(matches!(
         timeout_entry.record(),
         WalRecord::TimeoutIntent(vote)
@@ -3393,48 +2965,14 @@ fn retained_high_without_lock_can_acknowledge_a_successor_view_timeout() {
 
 #[test]
 fn retained_high_without_lock_can_sign_a_successor_view_timeout() {
-    let context = context();
-    let subject = Subject::repeat(0x9F);
-    let prepare = qc(&context, 0, Phase::Prepare, subject, &[1, 2, 3]);
-    let mut reducer = Reducer::new(context.clone(), Some(id(4)), Generation::new(52)).unwrap();
-    let original_tag = reducer.current_tag();
-
-    let first_timeout_entry = only_persist(
-        reducer
-            .step(Event::TimeoutElapsed {
-                tag: reducer.current_tag(),
-            })
-            .expect("the initial view starts its durable timeout"),
-    );
-    acknowledge(&mut reducer, &first_timeout_entry);
-    complete_signature(&mut reducer, 4);
-
-    let observed = reducer
-        .step(Event::QuorumCertificateReceived {
-            tag: reducer.current_tag(),
-            certificate: prepare.clone(),
-        })
-        .expect("the closed view durably retains its high PrepareQC");
-    let observe_entry = observed
-        .effects()
-        .iter()
-        .find_map(|effect| match effect {
-            Effect::Persist { entry, .. } => Some(entry.clone()),
-            _ => None,
-        })
-        .expect("observing the first PrepareQC starts one WAL append");
-    acknowledge(&mut reducer, &observe_entry);
-
-    let timeout = tc_without_high(&context, 0, &[1, 2, 3]);
-    let install = only_persist(
-        reducer
-            .step(Event::TimeoutCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: timeout.clone(),
-            })
-            .expect("the TC without a carried high QC advances the view"),
-    );
-    acknowledge(&mut reducer, &install);
+    let RetainedHighSuccessorFixture {
+        context,
+        subject,
+        prepare,
+        timeout,
+        mut reducer,
+        original_tag,
+    } = retained_high_successor_fixture(0x9F, 52);
 
     let successor_round = Round::new(context.height(), 1);
     let candidate = proposal(
@@ -3444,11 +2982,7 @@ fn retained_high_without_lock_can_sign_a_successor_view_timeout() {
         ProposalJustification::Timeout(timeout.clone()),
     );
     assert!(matches!(
-        reducer
-            .step(Event::ProposalReceived {
-                tag: reducer.current_tag(),
-                proposal: candidate.clone(),
-            })
+        step_proposal(&mut reducer, candidate.clone())
             .expect("the successor proposal starts body recovery")
             .effects(),
         [Effect::FetchBody { round, .. }] if *round == successor_round
@@ -3508,20 +3042,14 @@ fn retained_high_without_lock_can_sign_a_successor_view_timeout() {
             "current-view TimeoutVote",
             Event::TimeoutVoteReceived {
                 tag: current_tag,
-                vote: SignedTimeoutVote::new(
-                    TimeoutVote::new(context.id(), successor_round, id(1), Some(prepare.clone())),
-                    signature(1),
-                ),
+                vote: signed_timeout_vote(&context, successor_round, 1, Some(prepare.clone())),
             },
         ),
         (
             "current-view TimeoutVote without a high QC",
             Event::TimeoutVoteReceived {
                 tag: current_tag,
-                vote: SignedTimeoutVote::new(
-                    TimeoutVote::new(context.id(), successor_round, id(1), None),
-                    signature(1),
-                ),
+                vote: signed_timeout_vote(&context, successor_round, 1, None),
             },
         ),
         (
@@ -3595,16 +3123,7 @@ fn retained_high_without_lock_can_sign_a_successor_view_timeout() {
         formed_prepare
             .step(Event::VoteReceived {
                 tag: current_tag,
-                vote: SignedVote::new(
-                    Vote::new(
-                        context.id(),
-                        successor_round,
-                        Phase::Prepare,
-                        subject,
-                        id(signer),
-                    ),
-                    signature(signer),
-                ),
+                vote: signed_vote(&context, successor_round, Phase::Prepare, subject, signer),
             })
             .unwrap_or_else(|error| {
                 panic!("current-view Prepare vote {signer} must pass refinement: {error}")
@@ -3619,10 +3138,7 @@ fn retained_high_without_lock_can_sign_a_successor_view_timeout() {
             let outcome = formed_timeout
                 .step(Event::TimeoutVoteReceived {
                     tag: current_tag,
-                    vote: SignedTimeoutVote::new(
-                        TimeoutVote::new(context.id(), successor_round, id(signer), highest),
-                        signature(signer),
-                    ),
+                    vote: signed_timeout_vote(&context, successor_round, signer, highest),
                 })
                 .unwrap_or_else(|error| {
                     panic!(
@@ -3647,13 +3163,7 @@ fn retained_high_without_lock_can_sign_a_successor_view_timeout() {
         );
     }
 
-    let timeout_entry = only_persist(
-        reducer
-            .step(Event::TimeoutElapsed {
-                tag: reducer.current_tag(),
-            })
-            .expect("the successor view starts its durable timeout"),
-    );
+    let timeout_entry = persist_local_timeout(&mut reducer);
     acknowledge(&mut reducer, &timeout_entry);
     let signed = complete_signature(&mut reducer, 5);
     assert!(matches!(
@@ -3669,14 +3179,7 @@ fn retained_high_without_lock_can_sign_a_successor_view_timeout() {
         prepare.clone(),
         &[1, 2, 3],
     );
-    let install = only_persist(
-        reducer
-            .step(Event::TimeoutCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: successor_tc,
-            })
-            .expect("a successor TC can carry the exact retained high QC"),
-    );
+    let install = persist_timeout_certificate(&mut reducer, successor_tc);
     let entered = acknowledge(&mut reducer, &install);
     assert_eq!(reducer.current_tag().view(), 2);
     assert_eq!(reducer.durable_state().locked(), Some(&prepare));
@@ -3711,13 +3214,10 @@ fn replay_rejects_later_view_commit_even_after_exact_tc_lock_installation() {
     let timeout = TimeoutVote::new(context.id(), proposal_round, id(4), None);
     let install = tc_with_high(&context, 0, prepare.clone(), &[1, 2, 3]);
     let entries = [
-        WalEntry::new(PersistenceId::new(1), WalRecord::TimeoutIntent(timeout)),
-        WalEntry::new(
-            PersistenceId::new(2),
-            WalRecord::InstallTimeout(install.clone()),
-        ),
-        WalEntry::new(
-            PersistenceId::new(3),
+        wal(1, WalRecord::TimeoutIntent(timeout)),
+        wal(2, WalRecord::InstallTimeout(install.clone())),
+        wal(
+            3,
             WalRecord::LockAndCommit {
                 prepare: prepare.clone(),
                 vote: local_commit,
@@ -3725,20 +3225,20 @@ fn replay_rejects_later_view_commit_even_after_exact_tc_lock_installation() {
         ),
     ];
     assert!(matches!(
-        DurableState::replay(&context, Some(id(4)), entries.clone()),
+        replay_durable_state(&context, Some(id(4)), &entries),
         Err(ReplayError::InvalidLocalVote)
     ));
 
     let unlocked_entries = [
         entries[0].clone(),
-        WalEntry::new(
-            PersistenceId::new(2),
+        wal(
+            2,
             WalRecord::InstallTimeout(tc_without_high(&context, 0, &[1, 2, 3])),
         ),
         entries[2].clone(),
     ];
     assert!(matches!(
-        DurableState::replay(&context, Some(id(4)), unlocked_entries),
+        replay_durable_state(&context, Some(id(4)), &unlocked_entries),
         Err(ReplayError::InvalidLocalVote)
     ));
 
@@ -3746,12 +3246,9 @@ fn replay_rejects_later_view_commit_even_after_exact_tc_lock_installation() {
     let different_prepare = qc(&context, 1, Phase::Prepare, different_subject, &[1, 2, 3]);
     let mismatched_entries = [
         entries[0].clone(),
-        WalEntry::new(
-            PersistenceId::new(2),
-            WalRecord::InstallTimeout(install.clone()),
-        ),
-        WalEntry::new(
-            PersistenceId::new(3),
+        wal(2, WalRecord::InstallTimeout(install.clone())),
+        wal(
+            3,
             WalRecord::LockAndCommit {
                 prepare: different_prepare,
                 vote: Vote::new(context.id(), finality_round, Phase::Commit, subject, id(4)),
@@ -3759,7 +3256,7 @@ fn replay_rejects_later_view_commit_even_after_exact_tc_lock_installation() {
         ),
     ];
     assert!(matches!(
-        DurableState::replay(&context, Some(id(4)), mismatched_entries),
+        replay_durable_state(&context, Some(id(4)), &mismatched_entries),
         Err(ReplayError::CommitDoesNotMatchPrepare)
     ));
 
@@ -3767,13 +3264,13 @@ fn replay_rejects_later_view_commit_even_after_exact_tc_lock_installation() {
     let current_commit = Vote::new(context.id(), finality_round, Phase::Commit, subject, id(4));
     let decision_first_entries = [
         entries[0].clone(),
-        WalEntry::new(PersistenceId::new(2), WalRecord::InstallTimeout(install)),
-        WalEntry::new(
-            PersistenceId::new(3),
+        wal(2, WalRecord::InstallTimeout(install)),
+        wal(
+            3,
             WalRecord::Decision(qc(&context, 0, Phase::Commit, subject, &[1, 2, 3])),
         ),
-        WalEntry::new(
-            PersistenceId::new(4),
+        wal(
+            4,
             WalRecord::LockAndCommit {
                 prepare: current_prepare,
                 vote: current_commit,
@@ -3781,7 +3278,7 @@ fn replay_rejects_later_view_commit_even_after_exact_tc_lock_installation() {
         ),
     ];
     assert!(matches!(
-        DurableState::replay(&context, Some(id(4)), decision_first_entries),
+        replay_durable_state(&context, Some(id(4)), &decision_first_entries),
         Err(ReplayError::InvalidLocalVote)
     ));
 }
@@ -3824,31 +3321,25 @@ fn replay_resigns_same_subject_reproposal_fifo_without_relabelling_old_commit() 
         local,
     );
     let entries = [
-        WalEntry::new(
-            PersistenceId::new(1),
+        wal(
+            1,
             WalRecord::LockAndCommit {
                 prepare: original_prepare,
                 vote: original_commit,
             },
         ),
-        WalEntry::new(PersistenceId::new(2), WalRecord::InstallTimeout(timeout)),
-        WalEntry::new(
-            PersistenceId::new(3),
-            WalRecord::ProposalIntent(reproposal.clone()),
-        ),
-        WalEntry::new(
-            PersistenceId::new(4),
-            WalRecord::PrepareIntent(local_prepare),
-        ),
-        WalEntry::new(
-            PersistenceId::new(5),
+        wal(2, WalRecord::InstallTimeout(timeout)),
+        wal(3, WalRecord::ProposalIntent(reproposal.clone())),
+        wal(4, WalRecord::PrepareIntent(local_prepare)),
+        wal(
+            5,
             WalRecord::LockAndCommit {
                 prepare: reproposal_prepare.clone(),
                 vote: reproposal_commit,
             },
         ),
     ];
-    let mut recovered = Reducer::recover(context, Some(local), Generation::new(50), entries)
+    let mut recovered = recover_reducer(context, Some(local), Generation::new(50), &entries)
         .expect("recover the old Commit and the complete same-subject reproposal path");
 
     assert_eq!(
@@ -3860,13 +3351,7 @@ fn replay_resigns_same_subject_reproposal_fifo_without_relabelling_old_commit() 
         recovered.durable_state().commit_intent(reproposal_round),
         Some(reproposal_commit)
     );
-    assert_eq!(
-        recovered
-            .durable_state()
-            .locked()
-            .map(QuorumCertificate::reference),
-        Some(reproposal_prepare.reference())
-    );
+    assert_locked_reference(&recovered, &reproposal_prepare);
 
     let proposal_message = SignableMessage::Proposal(reproposal);
     let prepare_message = SignableMessage::Vote(local_prepare);
@@ -3911,16 +3396,13 @@ fn higher_conflicting_prepare_intent_fences_historical_commit_reconstruction() {
         id(4),
     );
     let prefix = [
-        WalEntry::new(
-            PersistenceId::new(1),
+        wal(
+            1,
             WalRecord::InstallTimeout(tc_without_high(&context, 0, &[1, 2, 3])),
         ),
-        WalEntry::new(
-            PersistenceId::new(2),
-            WalRecord::PrepareIntent(higher_prepare_vote),
-        ),
-        WalEntry::new(
-            PersistenceId::new(3),
+        wal(2, WalRecord::PrepareIntent(higher_prepare_vote)),
+        wal(
+            3,
             WalRecord::InstallTimeout(tc_with_high(
                 &context,
                 1,
@@ -3930,30 +3412,27 @@ fn higher_conflicting_prepare_intent_fences_historical_commit_reconstruction() {
         ),
     ];
     let mut replay = prefix.to_vec();
-    replay.push(WalEntry::new(
-        PersistenceId::new(4),
+    replay.push(wal(
+        4,
         WalRecord::LockAndCommit {
             prepare: locked_prepare.clone(),
             vote: historical_commit,
         },
     ));
     assert!(matches!(
-        DurableState::replay(&context, Some(id(4)), replay),
+        replay_durable_state(&context, Some(id(4)), &replay),
         Err(ReplayError::InvalidLocalVote)
     ));
 
     let higher_conflicting_qc = qc(&context, 1, Phase::Prepare, conflicting_subject, &[1, 2, 3]);
     let higher_qc_replay = [
-        WalEntry::new(
-            PersistenceId::new(1),
+        wal(
+            1,
             WalRecord::InstallTimeout(tc_without_high(&context, 0, &[1, 2, 3])),
         ),
-        WalEntry::new(
-            PersistenceId::new(2),
-            WalRecord::ObservePrepare(higher_conflicting_qc),
-        ),
-        WalEntry::new(
-            PersistenceId::new(3),
+        wal(2, WalRecord::ObservePrepare(higher_conflicting_qc)),
+        wal(
+            3,
             WalRecord::InstallTimeout(tc_with_high(
                 &context,
                 1,
@@ -3961,8 +3440,8 @@ fn higher_conflicting_prepare_intent_fences_historical_commit_reconstruction() {
                 &[1, 2, 3],
             )),
         ),
-        WalEntry::new(
-            PersistenceId::new(4),
+        wal(
+            4,
             WalRecord::LockAndCommit {
                 prepare: locked_prepare.clone(),
                 vote: historical_commit,
@@ -3970,17 +3449,14 @@ fn higher_conflicting_prepare_intent_fences_historical_commit_reconstruction() {
         ),
     ];
     assert!(matches!(
-        DurableState::replay(&context, Some(id(4)), higher_qc_replay),
+        replay_durable_state(&context, Some(id(4)), &higher_qc_replay),
         Err(ReplayError::InvalidLocalVote)
     ));
 
-    let mut reducer = Reducer::recover(context.clone(), Some(id(4)), Generation::new(50), prefix)
+    let mut reducer = recover_reducer(context.clone(), Some(id(4)), Generation::new(50), &prefix)
         .expect("recover the higher conflicting Prepare and TC-promoted old lock");
     resume_after_replay(&mut reducer);
-    let fetch = reducer
-        .step(Event::RetransmitElapsed {
-            tag: reducer.current_tag(),
-        })
+    let fetch = step_retransmit(&mut reducer)
         .expect("the old lock retains body recovery even when its late Commit is fenced");
     assert!(fetch.effects().iter().any(|effect| matches!(
         effect,
@@ -3993,27 +3469,8 @@ fn higher_conflicting_prepare_intent_fences_historical_commit_reconstruction() {
             && *subject == locked_subject
             && certificate.reference() == locked_prepare.reference()
     )));
-    reducer
-        .step(Event::BodyAvailable {
-            tag: reducer.current_tag(),
-            round: locked_round,
-            subject: locked_subject,
-        })
-        .expect("recover the exact old locked body");
-    reducer
-        .step(Event::BodyStored {
-            tag: reducer.current_tag(),
-            round: locked_round,
-            subject: locked_subject,
-        })
-        .expect("store the exact old locked body");
-    let validation = reducer
-        .step(Event::ValidationCompleted {
-            tag: reducer.current_tag(),
-            round: locked_round,
-            subject: locked_subject,
-            valid: true,
-        })
+    advance_current_body_to_validation(&mut reducer, locked_round, locked_subject);
+    let validation = step_validation(&mut reducer, locked_round, locked_subject, true)
         .expect("validation keeps the temporal-order fence non-fatal");
     assert_eq!(
         validation.disposition(),
@@ -4041,12 +3498,12 @@ fn higher_same_subject_prepare_fences_historical_commit_reconstruction() {
         id(4),
     );
     let entries = [
-        WalEntry::new(
-            PersistenceId::new(1),
+        wal(
+            1,
             WalRecord::InstallTimeout(tc_without_high(&context, 0, &[1, 2, 3])),
         ),
-        WalEntry::new(
-            PersistenceId::new(2),
+        wal(
+            2,
             WalRecord::PrepareIntent(Vote::new(
                 context.id(),
                 higher_round,
@@ -4055,12 +3512,12 @@ fn higher_same_subject_prepare_fences_historical_commit_reconstruction() {
                 id(4),
             )),
         ),
-        WalEntry::new(
-            PersistenceId::new(3),
+        wal(
+            3,
             WalRecord::ObservePrepare(qc(&context, 1, Phase::Prepare, subject, &[1, 2, 3])),
         ),
-        WalEntry::new(
-            PersistenceId::new(4),
+        wal(
+            4,
             WalRecord::InstallTimeout(tc_with_high(
                 &context,
                 1,
@@ -4068,8 +3525,8 @@ fn higher_same_subject_prepare_fences_historical_commit_reconstruction() {
                 &[1, 2, 3],
             )),
         ),
-        WalEntry::new(
-            PersistenceId::new(5),
+        wal(
+            5,
             WalRecord::LockAndCommit {
                 prepare: locked_prepare,
                 vote: historical_commit,
@@ -4077,7 +3534,7 @@ fn higher_same_subject_prepare_fences_historical_commit_reconstruction() {
         ),
     ];
     assert!(matches!(
-        DurableState::replay(&context, Some(id(4)), entries),
+        replay_durable_state(&context, Some(id(4)), &entries),
         Err(ReplayError::InvalidLocalVote)
     ));
 }
@@ -4110,17 +3567,14 @@ fn replay_does_not_resign_proposal_superseded_by_same_round_lock() {
         &[1, 2, 3],
     );
     let locked_commit = Vote::new(context.id(), round, Phase::Commit, locked_subject, local);
-    let mut reducer = Reducer::recover(
+    let mut reducer = recover_reducer(
         context,
         Some(local),
         Generation::new(47),
-        [
-            WalEntry::new(
-                PersistenceId::new(1),
-                WalRecord::ProposalIntent(stale_proposal.clone()),
-            ),
-            WalEntry::new(
-                PersistenceId::new(2),
+        &[
+            wal(1, WalRecord::ProposalIntent(stale_proposal.clone())),
+            wal(
+                2,
                 WalRecord::LockAndCommit {
                     prepare: locked_prepare.clone(),
                     vote: locked_commit,
@@ -4168,28 +3622,25 @@ fn replay_does_not_resign_commit_superseded_by_higher_tc_lock() {
         id(1),
     );
     let higher_prepare = qc(&context, 1, Phase::Prepare, higher_subject, &[1, 2, 3]);
-    let mut reducer = Reducer::recover(
+    let mut reducer = recover_reducer(
         context.clone(),
         Some(id(1)),
         Generation::new(46),
-        [
-            WalEntry::new(
-                PersistenceId::new(1),
+        &[
+            wal(
+                1,
                 WalRecord::LockAndCommit {
                     prepare: old_prepare,
                     vote: old_commit,
                 },
             ),
-            WalEntry::new(
-                PersistenceId::new(2),
+            wal(
+                2,
                 WalRecord::InstallTimeout(tc_without_high(&context, 0, &[1, 2, 3])),
             ),
-            WalEntry::new(
-                PersistenceId::new(3),
-                WalRecord::ObservePrepare(higher_prepare.clone()),
-            ),
-            WalEntry::new(
-                PersistenceId::new(4),
+            wal(3, WalRecord::ObservePrepare(higher_prepare.clone())),
+            wal(
+                4,
                 WalRecord::InstallTimeout(tc_with_high(
                     &context,
                     1,
@@ -4200,13 +3651,7 @@ fn replay_does_not_resign_commit_superseded_by_higher_tc_lock() {
         ],
     )
     .expect("recover the TC-promoted lock");
-    assert_eq!(
-        reducer
-            .durable_state()
-            .locked()
-            .map(QuorumCertificate::reference),
-        Some(higher_prepare.reference())
-    );
+    assert_locked_reference(&reducer, &higher_prepare);
 
     let resumed = resume_after_replay(&mut reducer);
     assert!(
@@ -4221,27 +3666,9 @@ fn replay_does_not_resign_commit_superseded_by_higher_tc_lock() {
     assert_eq!(reducer.queued_signatures().count(), 0);
     assert_eq!(reducer.progress_witness_violation(), None);
 
-    let retransmit = reducer
-        .step(Event::RetransmitElapsed {
-            tag: reducer.current_tag(),
-        })
+    let retransmit = step_retransmit(&mut reducer)
         .expect("recovered promoted lock retains a body reconstruction path");
-    assert!(retransmit.effects().iter().all(|effect| {
-        !matches!(
-            effect,
-            Effect::Broadcast(ConsensusMessageV2::Vote(vote)) if vote.vote() == old_commit
-        )
-    }));
-    assert!(retransmit.effects().iter().any(|effect| {
-        matches!(
-            effect,
-            Effect::FetchBody {
-                subject,
-                certificate: Some(certificate),
-                ..
-            } if *subject == higher_subject && certificate.reference() == higher_prepare.reference()
-        )
-    }));
+    assert_superseded_commit_retransmit(&retransmit, old_commit, higher_subject, &higher_prepare);
 }
 
 #[test]
@@ -4252,8 +3679,8 @@ fn prior_view_commit_vote_for_unlocked_prepare_is_rejected() {
     let locked_prepare = qc(&context, 0, Phase::Prepare, locked_subject, &[1, 2, 3]);
     let unlocked_prepare = qc(&context, 1, Phase::Prepare, unlocked_subject, &[1, 2, 3]);
     let entries = [
-        WalEntry::new(
-            PersistenceId::new(1),
+        wal(
+            1,
             WalRecord::LockAndCommit {
                 prepare: locked_prepare,
                 vote: Vote::new(
@@ -4265,20 +3692,17 @@ fn prior_view_commit_vote_for_unlocked_prepare_is_rejected() {
                 ),
             },
         ),
-        WalEntry::new(
-            PersistenceId::new(2),
+        wal(
+            2,
             WalRecord::InstallTimeout(tc_without_high(&context, 0, &[1, 2, 3])),
         ),
-        WalEntry::new(
-            PersistenceId::new(3),
-            WalRecord::ObservePrepare(unlocked_prepare),
-        ),
-        WalEntry::new(
-            PersistenceId::new(4),
+        wal(3, WalRecord::ObservePrepare(unlocked_prepare)),
+        wal(
+            4,
             WalRecord::InstallTimeout(tc_without_high(&context, 1, &[1, 2, 3])),
         ),
     ];
-    let mut reducer = Reducer::recover(context.clone(), Some(id(1)), Generation::new(44), entries)
+    let mut reducer = recover_reducer(context.clone(), Some(id(1)), Generation::new(44), &entries)
         .expect("higher observed PrepareQC does not replace the durable lock");
     assert_eq!(reducer.current_tag().view(), 2);
     assert!(matches!(
@@ -4288,28 +3712,19 @@ fn prior_view_commit_vote_for_unlocked_prepare_is_rejected() {
             ..
         }] if vote.phase() == Phase::Commit && vote.subject() == locked_subject
     ));
-    reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(1),
-        })
-        .expect("finish replaying the exact durable Commit intent");
+    step_signature(&mut reducer, 1).expect("finish replaying the exact durable Commit intent");
 
-    let outcome = reducer
-        .step(Event::VoteReceived {
-            tag: reducer.current_tag(),
-            vote: SignedVote::new(
-                Vote::new(
-                    context.id(),
-                    Round::new(context.height(), 1),
-                    Phase::Commit,
-                    unlocked_subject,
-                    id(2),
-                ),
-                signature(2),
-            ),
-        })
-        .expect("unlocked historical CommitVote is harmless");
+    let outcome = step_vote(
+        &mut reducer,
+        signed_vote(
+            &context,
+            Round::new(context.height(), 1),
+            Phase::Commit,
+            unlocked_subject,
+            2,
+        ),
+    )
+    .expect("unlocked historical CommitVote is harmless");
     assert_eq!(
         outcome.disposition(),
         StepDisposition::Ignored(IgnoreReason::IrrelevantView)
@@ -4326,70 +3741,39 @@ fn current_view_commit_waits_for_the_exact_durable_lock() {
     let current_round = Round::new(context.height(), 1);
     let old_prepare = qc(&context, 0, Phase::Prepare, old_subject, &[1, 2, 3]);
     let old_commit = Vote::new(context.id(), old_round, Phase::Commit, old_subject, id(1));
-    let mut reducer = Reducer::recover(
+    let mut reducer = recover_reducer(
         context.clone(),
         Some(id(1)),
         Generation::new(50),
-        [
-            WalEntry::new(
-                PersistenceId::new(1),
+        &[
+            wal(
+                1,
                 WalRecord::LockAndCommit {
                     prepare: old_prepare,
                     vote: old_commit,
                 },
             ),
-            WalEntry::new(
-                PersistenceId::new(2),
+            wal(
+                2,
                 WalRecord::InstallTimeout(tc_without_high(&context, 0, &[1, 2, 3])),
             ),
         ],
     )
     .expect("recover the historical lock in the next view");
 
-    assert!(matches!(
-        resume_after_replay(&mut reducer).effects(),
-        [Effect::Sign {
-            message: SignableMessage::Vote(vote),
-            ..
-        }] if *vote == old_commit
-    ));
-    reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(1),
-        })
-        .expect("rebuild the historical locked Commit pool");
-    reducer
-        .step(Event::VoteReceived {
-            tag: reducer.current_tag(),
-            vote: SignedVote::new(
-                Vote::new(
-                    context.id(),
-                    current_round,
-                    Phase::Prepare,
-                    current_subject,
-                    id(2),
-                ),
-                signature(2),
-            ),
-        })
-        .expect("a current-view Prepare vote enters its bounded pool");
+    assert_resume_signs_vote(&mut reducer, &old_commit);
+    step_signature(&mut reducer, 1).expect("rebuild the historical locked Commit pool");
+    step_vote(
+        &mut reducer,
+        signed_vote(&context, current_round, Phase::Prepare, current_subject, 2),
+    )
+    .expect("a current-view Prepare vote enters its bounded pool");
 
-    let premature = reducer
-        .step(Event::VoteReceived {
-            tag: reducer.current_tag(),
-            vote: SignedVote::new(
-                Vote::new(
-                    context.id(),
-                    current_round,
-                    Phase::Commit,
-                    current_subject,
-                    id(2),
-                ),
-                signature(2),
-            ),
-        })
-        .expect("a Commit vote without an exact durable lock is harmless");
+    let premature = step_vote(
+        &mut reducer,
+        signed_vote(&context, current_round, Phase::Commit, current_subject, 2),
+    )
+    .expect("a Commit vote without an exact durable lock is harmless");
     assert_eq!(
         premature.disposition(),
         StepDisposition::Ignored(IgnoreReason::IrrelevantView)
@@ -4407,51 +3791,13 @@ fn current_view_commit_waits_for_the_exact_durable_lock() {
     }));
 
     let current_prepare = qc(&context, 1, Phase::Prepare, current_subject, &[1, 2, 3]);
-    let observed = reducer
-        .step(Event::QuorumCertificateReceived {
-            tag: reducer.current_tag(),
-            certificate: current_prepare.clone(),
-        })
+    let observed = step_quorum_certificate(&mut reducer, current_prepare.clone())
         .expect("observe the current PrepareQC before installing its lock");
-    let observe_entry = observed
-        .effects()
-        .iter()
-        .find_map(|effect| match effect {
-            Effect::Persist { entry, .. } => Some(entry.clone()),
-            _ => None,
-        })
-        .expect("the current PrepareQC is persisted");
+    let observe_entry = persisted_entry(&observed, "the current PrepareQC is persisted");
     acknowledge(&mut reducer, &observe_entry);
-    assert!(matches!(
-        reducer
-            .step(Event::BodyAvailable {
-                tag: reducer.current_tag(),
-                round: current_round,
-                subject: current_subject,
-            })
-            .expect("make the certified body available")
-            .effects(),
-        [Effect::StoreBody { .. }]
-    ));
-    assert!(matches!(
-        reducer
-            .step(Event::BodyStored {
-                tag: reducer.current_tag(),
-                round: current_round,
-                subject: current_subject,
-            })
-            .expect("durably store the certified body")
-            .effects(),
-        [Effect::ValidateBody { .. }]
-    ));
+    advance_current_body_to_validation(&mut reducer, current_round, current_subject);
     let lock_entry = only_persist(
-        reducer
-            .step(Event::ValidationCompleted {
-                tag: reducer.current_tag(),
-                round: current_round,
-                subject: current_subject,
-                valid: true,
-            })
+        step_validation(&mut reducer, current_round, current_subject, true)
             .expect("validation starts the exact LockAndCommit append"),
     );
     let pre_ack_pools = reducer.vote_pool_snapshots();
@@ -4477,28 +3823,13 @@ fn current_view_commit_waits_for_the_exact_durable_lock() {
             .iter()
             .all(|pool| pool.round == current_round)
     );
-    reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(1),
-        })
-        .expect("self-admit the now-authorized current Commit vote");
+    step_signature(&mut reducer, 1).expect("self-admit the now-authorized current Commit vote");
 
-    let admitted = reducer
-        .step(Event::VoteReceived {
-            tag: reducer.current_tag(),
-            vote: SignedVote::new(
-                Vote::new(
-                    context.id(),
-                    current_round,
-                    Phase::Commit,
-                    current_subject,
-                    id(2),
-                ),
-                signature(2),
-            ),
-        })
-        .expect("the same Commit vote is admissible after exact lock persistence");
+    let admitted = step_vote(
+        &mut reducer,
+        signed_vote(&context, current_round, Phase::Commit, current_subject, 2),
+    )
+    .expect("the same Commit vote is admissible after exact lock persistence");
     assert_eq!(admitted.disposition(), StepDisposition::Applied);
     assert!(admitted.effects().is_empty());
     assert!(reducer.vote_pool_snapshots().iter().any(|pool| {
@@ -4529,14 +3860,7 @@ fn durable_timeout_fence_blocks_delayed_prepare_and_commit_votes() {
         })
         .unwrap();
 
-    let delayed_validation = reducer
-        .step(Event::ValidationCompleted {
-            tag,
-            round,
-            subject,
-            valid: true,
-        })
-        .unwrap();
+    let delayed_validation = step_validation_at(&mut reducer, tag, round, subject, true).unwrap();
     assert_eq!(
         delayed_validation.disposition(),
         StepDisposition::Ignored(IgnoreReason::ViewClosed)
@@ -4665,10 +3989,7 @@ fn commit_qc_cannot_overtake_timeout_frontier() {
         let admitted = reducer
             .step(Event::TimeoutVoteReceived {
                 tag: original_tag,
-                vote: SignedTimeoutVote::new(
-                    TimeoutVote::new(context.id(), round, id(signer), None),
-                    signature(signer),
-                ),
+                vote: signed_timeout_vote(&context, round, signer, None),
             })
             .expect("remote timeout vote is admitted before the local timeout");
         assert_eq!(admitted.disposition(), StepDisposition::Applied);
@@ -4782,18 +4103,8 @@ fn commit_qc_cannot_overtake_timeout_frontier() {
     assert!(reducer.durable_state().decision().is_none());
     assert_eq!(reducer.progress_witness_violation(), None);
 
-    let decision_entry = only_persist(
-        reducer
-            .step(Event::QuorumCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: commit.clone(),
-            })
-            .expect("retagged historical CommitQC starts Decision persistence"),
-    );
-    assert!(matches!(
-        decision_entry.record(),
-        WalRecord::Decision(certificate) if certificate == &commit
-    ));
+    let decision_entry = persist_quorum_certificate(&mut reducer, commit.clone());
+    assert_eq!(decision_certificate(&decision_entry), &commit);
     let decided = acknowledge(&mut reducer, &decision_entry);
     assert!(matches!(
         decided.effects(),
@@ -4813,49 +4124,9 @@ fn commit_qc_cannot_overtake_timeout_frontier() {
     assert_eq!(application_owner.view(), 1);
     assert_ne!(application_owner.generation(), original_tag.generation());
 
-    let available = reducer
-        .step(Event::BodyAvailable {
-            tag: application_owner,
-            round,
-            subject,
-        })
-        .expect("the historical decided body enters the current owner's storage pipeline");
-    assert!(matches!(
-        available.effects(),
-        [Effect::StoreBody {
-            tag,
-            round: stored_round,
-            subject: stored_subject,
-        }] if *tag == application_owner
-            && *stored_round == round
-            && *stored_subject == subject
-    ));
+    advance_current_body_to_validation(&mut reducer, round, subject);
 
-    let stored = reducer
-        .step(Event::BodyStored {
-            tag: application_owner,
-            round,
-            subject,
-        })
-        .expect("the historical decided body enters current-owner validation");
-    assert!(matches!(
-        stored.effects(),
-        [Effect::ValidateBody {
-            tag,
-            round: validated_round,
-            subject: validated_subject,
-        }] if *tag == application_owner
-            && *validated_round == round
-            && *validated_subject == subject
-    ));
-
-    let validated = reducer
-        .step(Event::ValidationCompleted {
-            tag: application_owner,
-            round,
-            subject,
-            valid: true,
-        })
+    let validated = step_validation_at(&mut reducer, application_owner, round, subject, true)
         .expect("the historical decided body becomes actionable in the current incarnation");
     assert!(matches!(
         validated.effects(),
@@ -4912,10 +4183,7 @@ fn future_view_commit_qc_uses_current_owner_through_application() {
             })
             .expect("a valid future-view CommitQC starts durable Decision persistence"),
     );
-    assert!(matches!(
-        decision_entry.record(),
-        WalRecord::Decision(certificate) if certificate == &commit
-    ));
+    assert_eq!(decision_certificate(&decision_entry), &commit);
 
     let decided = acknowledge(&mut reducer, &decision_entry);
     assert_eq!(reducer.current_tag(), application_owner);
@@ -4935,50 +4203,11 @@ fn future_view_commit_qc_uses_current_owner_through_application() {
             && certificate == &commit
     ));
 
-    let available = reducer
-        .step(Event::BodyAvailable {
-            tag: application_owner,
-            round: future_round,
-            subject,
-        })
-        .expect("the future-round decided body enters the current owner's storage pipeline");
-    assert!(matches!(
-        available.effects(),
-        [Effect::StoreBody {
-            tag,
-            round,
-            subject: stored_subject,
-        }] if *tag == application_owner
-            && *round == future_round
-            && *stored_subject == subject
-    ));
+    advance_current_body_to_validation(&mut reducer, future_round, subject);
 
-    let stored = reducer
-        .step(Event::BodyStored {
-            tag: application_owner,
-            round: future_round,
-            subject,
-        })
-        .expect("the future-round decided body enters current-owner validation");
-    assert!(matches!(
-        stored.effects(),
-        [Effect::ValidateBody {
-            tag,
-            round,
-            subject: validated_subject,
-        }] if *tag == application_owner
-            && *round == future_round
-            && *validated_subject == subject
-    ));
-
-    let validated = reducer
-        .step(Event::ValidationCompleted {
-            tag: application_owner,
-            round: future_round,
-            subject,
-            valid: true,
-        })
-        .expect("the future-round decided body becomes actionable under the current owner");
+    let validated =
+        step_validation_at(&mut reducer, application_owner, future_round, subject, true)
+            .expect("the future-round decided body becomes actionable under the current owner");
     assert!(matches!(
         validated.effects(),
         [Effect::Apply {
@@ -5026,18 +4255,15 @@ fn later_reproposal_commit_qc_replays_and_applies_its_exact_certified_round() {
         subject,
         &[1, 2, 3],
     );
-    let lock_entry = WalEntry::new(
-        PersistenceId::new(1),
+    let lock_entry = wal(
+        1,
         WalRecord::LockAndCommit {
             prepare,
             vote: Vote::new(context.id(), origin_round, Phase::Commit, subject, local),
         },
     );
-    let entries = [
-        lock_entry,
-        WalEntry::new(PersistenceId::new(2), WalRecord::Decision(commit.clone())),
-    ];
-    let mut reducer = Reducer::recover(context, Some(local), Generation::new(49), entries)
+    let entries = [lock_entry, wal(2, WalRecord::Decision(commit.clone()))];
+    let mut reducer = recover_reducer(context, Some(local), Generation::new(49), &entries)
         .expect("recover the old lock and strict same-round later Decision");
     let owner = reducer.current_tag();
     assert!(owner.view() < finality_round.view());
@@ -5058,35 +4284,8 @@ fn later_reproposal_commit_qc_replays_and_applies_its_exact_certified_round() {
             && certificate.round() == finality_round
     ));
 
-    let available = reducer
-        .step(Event::BodyAvailable {
-            tag: owner,
-            round: finality_round,
-            subject,
-        })
-        .expect("recover the exact later-round certified body bytes");
-    assert!(matches!(
-        available.effects(),
-        [Effect::StoreBody { round, .. }] if *round == finality_round
-    ));
-    let stored = reducer
-        .step(Event::BodyStored {
-            tag: owner,
-            round: finality_round,
-            subject,
-        })
-        .expect("store the later-round certified body");
-    assert!(matches!(
-        stored.effects(),
-        [Effect::ValidateBody { round, .. }] if *round == finality_round
-    ));
-    let validated = reducer
-        .step(Event::ValidationCompleted {
-            tag: owner,
-            round: finality_round,
-            subject,
-            valid: true,
-        })
+    advance_current_body_to_validation(&mut reducer, finality_round, subject);
+    let validated = step_validation_at(&mut reducer, owner, finality_round, subject, true)
         .expect("validate the later-round certified body");
     assert!(matches!(
         validated.effects(),
@@ -5129,8 +4328,8 @@ fn valid_commit_qc_supersedes_different_subject_prepare_lock_live_and_replay() {
         locked_subject,
         local,
     );
-    let lock_entry = WalEntry::new(
-        PersistenceId::new(1),
+    let lock_entry = wal(
+        1,
         WalRecord::LockAndCommit {
             prepare,
             vote: commit_vote,
@@ -5148,30 +4347,17 @@ fn valid_commit_qc_supersedes_different_subject_prepare_lock_live_and_replay() {
         .validate(&context)
         .expect("the different-subject CommitQC is independently valid");
 
-    let mut live = Reducer::recover(
+    let mut live = recover_reducer(
         context.clone(),
         Some(local),
         Generation::new(50),
-        [lock_entry.clone()],
+        &[lock_entry.clone()],
     )
     .expect("recover the older Prepare lock");
-    assert!(matches!(
-        resume_after_replay(&mut live).effects(),
-        [Effect::Sign {
-            message: SignableMessage::Vote(vote),
-            ..
-        }] if *vote == commit_vote
-    ));
-    live.step(Event::Signed {
-        tag: live.current_tag(),
-        signature: signature(1),
-    })
-    .expect("restore the old lock's exact Commit owner");
-    let old_lock_retry = live
-        .step(Event::RetransmitElapsed {
-            tag: live.current_tag(),
-        })
-        .expect("the old lock initially owns certified body recovery");
+    assert_resume_signs_vote(&mut live, &commit_vote);
+    step_signature(&mut live, 1).expect("restore the old lock's exact Commit owner");
+    let old_lock_retry =
+        step_retransmit(&mut live).expect("the old lock initially owns certified body recovery");
     assert!(old_lock_retry.effects().iter().any(|effect| matches!(
         effect,
         Effect::FetchBody {
@@ -5184,17 +4370,8 @@ fn valid_commit_qc_supersedes_different_subject_prepare_lock_live_and_replay() {
             && certificate.phase() == Phase::Prepare
     )));
 
-    let decision_entry = only_persist(
-        live.step(Event::QuorumCertificateReceived {
-            tag: live.current_tag(),
-            certificate: decision.clone(),
-        })
-        .expect("the first valid CommitQC supersedes a different local Prepare lock"),
-    );
-    assert!(matches!(
-        decision_entry.record(),
-        WalRecord::Decision(certificate) if certificate == &decision
-    ));
+    let decision_entry = persist_quorum_certificate(&mut live, decision.clone());
+    assert_eq!(decision_certificate(&decision_entry), &decision);
     let decided = acknowledge(&mut live, &decision_entry);
     assert!(matches!(
         decided.effects(),
@@ -5208,62 +4385,19 @@ fn valid_commit_qc_supersedes_different_subject_prepare_lock_live_and_replay() {
             && certificate == &decision
     ));
     assert_eq!(live.volatile_evidence_counts(), (0, 0, 0, 0));
-    let late_locked_body = live
-        .step(Event::BodyAvailable {
-            tag: live.current_tag(),
-            round: locked_round,
-            subject: locked_subject,
-        })
+    let late_locked_body = step_body_available(&mut live, locked_round, locked_subject)
         .expect("a completion for the superseded lock is an exact terminal stutter");
     assert_eq!(
         late_locked_body.disposition(),
         StepDisposition::Ignored(IgnoreReason::NoMatchingWork)
     );
     assert!(late_locked_body.effects().is_empty());
-    let retransmitted = live
-        .step(Event::RetransmitElapsed {
-            tag: live.current_tag(),
-        })
+    let retransmitted = step_retransmit(&mut live)
         .expect("only the Decision and its exact body frontier remain retransmittable");
-    assert!(retransmitted.effects().iter().all(|effect| matches!(
-        effect,
-        Effect::Broadcast(ConsensusMessageV2::QuorumCertificate(certificate))
-            if certificate == &decision
-    ) || matches!(
-        effect,
-        Effect::FetchBody {
-            round,
-            subject,
-            certificate: Some(certificate),
-            ..
-        } if *round == decision_round
-            && *subject == decision_subject
-            && certificate == &decision
-    )));
+    assert_decision_retransmit(&retransmitted, &decision, decision_round, decision_subject);
 
-    let available = live
-        .step(Event::BodyAvailable {
-            tag: live.current_tag(),
-            round: decision_round,
-            subject: decision_subject,
-        })
-        .expect("acquire the exact decided body");
-    assert!(matches!(available.effects(), [Effect::StoreBody { .. }]));
-    let stored = live
-        .step(Event::BodyStored {
-            tag: live.current_tag(),
-            round: decision_round,
-            subject: decision_subject,
-        })
-        .expect("store the exact decided body");
-    assert!(matches!(stored.effects(), [Effect::ValidateBody { .. }]));
-    let validated = live
-        .step(Event::ValidationCompleted {
-            tag: live.current_tag(),
-            round: decision_round,
-            subject: decision_subject,
-            valid: true,
-        })
+    advance_current_body_to_validation(&mut live, decision_round, decision_subject);
+    let validated = step_validation(&mut live, decision_round, decision_subject, true)
         .expect("validate the exact decided body");
     assert!(matches!(
         validated.effects(),
@@ -5290,22 +4424,16 @@ fn valid_commit_qc_supersedes_different_subject_prepare_lock_live_and_replay() {
         &[1, 2, 3],
     );
     assert!(matches!(
-        live.step(Event::QuorumCertificateReceived {
-            tag: live.current_tag(),
-            certificate: conflicting,
-        }),
+        step_quorum_certificate(&mut live, conflicting),
         Err(ReducerError::ConflictingDecision)
     ));
 
-    let replay_entries = [
-        lock_entry,
-        WalEntry::new(PersistenceId::new(2), WalRecord::Decision(decision.clone())),
-    ];
-    let mut replayed = Reducer::recover(
+    let replay_entries = [lock_entry, wal(2, WalRecord::Decision(decision.clone()))];
+    let mut replayed = recover_reducer(
         context.clone(),
         Some(local),
         Generation::new(51),
-        replay_entries,
+        &replay_entries,
     )
     .expect("WAL replay accepts the first valid Decision over an older lock");
     assert!(matches!(
@@ -5319,26 +4447,14 @@ fn valid_commit_qc_supersedes_different_subject_prepare_lock_live_and_replay() {
             && *subject == decision_subject
             && certificate == &decision
     ));
-    let replay_retransmit = replayed
-        .step(Event::RetransmitElapsed {
-            tag: replayed.current_tag(),
-        })
-        .expect("replay retains only terminal Decision control");
-    assert!(replay_retransmit.effects().iter().all(|effect| matches!(
-        effect,
-        Effect::Broadcast(ConsensusMessageV2::QuorumCertificate(certificate))
-            if certificate == &decision
-    ) || matches!(
-        effect,
-        Effect::FetchBody {
-            round,
-            subject,
-            certificate: Some(certificate),
-            ..
-        } if *round == decision_round
-            && *subject == decision_subject
-            && certificate == &decision
-    )));
+    let replay_retransmit =
+        step_retransmit(&mut replayed).expect("replay retains only terminal Decision control");
+    assert_decision_retransmit(
+        &replay_retransmit,
+        &decision,
+        decision_round,
+        decision_subject,
+    );
 
     let split_round = QuorumCertificate::new(
         CertificateRef::new_with_proposal_round(
@@ -5354,22 +4470,16 @@ fn valid_commit_qc_supersedes_different_subject_prepare_lock_live_and_replay() {
         split_round.validate(&context),
         Err(QuorumError::InvalidProposalRound)
     ));
-    let split_replay = DurableState::replay(
+    let split_replay = replay_durable_state(
         &context,
         Some(local),
-        [WalEntry::new(
-            PersistenceId::new(1),
-            WalRecord::Decision(split_round.clone()),
-        )],
+        &[wal(1, WalRecord::Decision(split_round.clone()))],
     );
     assert!(matches!(split_replay, Err(ReplayError::InvalidCertificate)));
     let mut split_live =
         Reducer::new(context, Some(local), Generation::new(52)).expect("fresh reducer");
     assert!(matches!(
-        split_live.step(Event::QuorumCertificateReceived {
-            tag: split_live.current_tag(),
-            certificate: split_round,
-        }),
+        step_quorum_certificate(&mut split_live, split_round),
         Err(ReducerError::Quorum(QuorumError::InvalidProposalRound))
     ));
 }
@@ -5392,21 +4502,21 @@ fn earlier_same_body_commit_qc_supersedes_a_later_reproposal_lock() {
         subject,
         local,
     );
-    let mut reducer = Reducer::recover(
+    let mut reducer = recover_reducer(
         context.clone(),
         Some(local),
         Generation::new(50),
-        [
-            WalEntry::new(
-                PersistenceId::new(1),
+        &[
+            wal(
+                1,
                 WalRecord::LockAndCommit {
                     prepare: original_prepare,
                     vote: Vote::new(context.id(), original_round, Phase::Commit, subject, local),
                 },
             ),
-            WalEntry::new(PersistenceId::new(2), WalRecord::InstallTimeout(timeout)),
-            WalEntry::new(
-                PersistenceId::new(3),
+            wal(2, WalRecord::InstallTimeout(timeout)),
+            wal(
+                3,
                 WalRecord::LockAndCommit {
                     prepare: reproposal_prepare.clone(),
                     vote: reproposal_vote,
@@ -5423,32 +4533,11 @@ fn earlier_same_body_commit_qc_supersedes_a_later_reproposal_lock() {
         Some(reproposal_round)
     );
 
-    assert!(matches!(
-        resume_after_replay(&mut reducer).effects(),
-        [Effect::Sign {
-            message: SignableMessage::Vote(vote),
-            ..
-        }] if *vote == reproposal_vote
-    ));
-    reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(1),
-        })
-        .expect("restore the later lock's exact local Commit owner");
+    assert_resume_signs_vote(&mut reducer, &reproposal_vote);
+    step_signature(&mut reducer, 1).expect("restore the later lock's exact local Commit owner");
 
-    let decision_entry = only_persist(
-        reducer
-            .step(Event::QuorumCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: original_commit.clone(),
-            })
-            .expect("an earlier same-body CommitQC decides beneath the later lock"),
-    );
-    assert!(matches!(
-        decision_entry.record(),
-        WalRecord::Decision(certificate) if certificate == &original_commit
-    ));
+    let decision_entry = persist_quorum_certificate(&mut reducer, original_commit.clone());
+    assert_eq!(decision_certificate(&decision_entry), &original_commit);
     let decided = acknowledge(&mut reducer, &decision_entry);
     assert!(matches!(
         decided.effects(),
@@ -5462,18 +4551,17 @@ fn earlier_same_body_commit_qc_supersedes_a_later_reproposal_lock() {
             && certificate == &original_commit
     ));
 
-    let semantic_duplicate = reducer
-        .step(Event::QuorumCertificateReceived {
-            tag: reducer.current_tag(),
-            certificate: qc(
-                &context,
-                reproposal_round.view(),
-                Phase::Commit,
-                subject,
-                &[1, 2, 3],
-            ),
-        })
-        .expect("a later same-body CommitQC is the same durable decision");
+    let semantic_duplicate = step_quorum_certificate(
+        &mut reducer,
+        qc(
+            &context,
+            reproposal_round.view(),
+            Phase::Commit,
+            subject,
+            &[1, 2, 3],
+        ),
+    )
+    .expect("a later same-body CommitQC is the same durable decision");
     assert_eq!(
         semantic_duplicate.disposition(),
         StepDisposition::Ignored(IgnoreReason::Duplicate)
@@ -5487,16 +4575,13 @@ fn replay_resigns_prepare_but_timeout_fence_suppresses_old_votes() {
     let round = Round::new(context.height(), 0);
     let subject = Subject::repeat(0x74);
     let prepare_vote = Vote::new(context.id(), round, Phase::Prepare, subject, id(1));
-    let prepare_entry = WalEntry::new(
-        PersistenceId::new(1),
-        WalRecord::PrepareIntent(prepare_vote),
-    );
+    let prepare_entry = wal(1, WalRecord::PrepareIntent(prepare_vote));
 
-    let mut prepared = Reducer::recover(
+    let mut prepared = recover_reducer(
         context.clone(),
         Some(id(1)),
         Generation::new(11),
-        [prepare_entry.clone()],
+        &[prepare_entry.clone()],
     )
     .unwrap();
     assert!(matches!(
@@ -5506,12 +4591,7 @@ fn replay_resigns_prepare_but_timeout_fence_suppresses_old_votes() {
             ..
         }] if vote.phase() == Phase::Prepare
     ));
-    prepared
-        .step(Event::Signed {
-            tag: prepared.current_tag(),
-            signature: signature(1),
-        })
-        .expect("publish the still-open Prepare intent");
+    step_signature(&mut prepared, 1).expect("publish the still-open Prepare intent");
     assert!(prepared.outbound_messages().any(|message| {
         matches!(
             message,
@@ -5519,13 +4599,7 @@ fn replay_resigns_prepare_but_timeout_fence_suppresses_old_votes() {
         )
     }));
 
-    let timeout_entry = only_persist(
-        prepared
-            .step(Event::TimeoutElapsed {
-                tag: prepared.current_tag(),
-            })
-            .expect("begin the durable timeout fence"),
-    );
+    let timeout_entry = persist_local_timeout(&mut prepared);
     let WalRecord::TimeoutIntent(expected_timeout) = timeout_entry.record() else {
         panic!("timeout fence must persist its exact local vote");
     };
@@ -5544,23 +4618,15 @@ fn replay_resigns_prepare_but_timeout_fence_suppresses_old_votes() {
             ConsensusMessageV2::Vote(vote) if vote.vote() == prepare_vote
         )
     }));
-    prepared
-        .step(Event::Signed {
-            tag: prepared.current_tag(),
-            signature: signature(2),
-        })
-        .expect("publish the durable timeout vote");
+    step_signature(&mut prepared, 2).expect("publish the durable timeout vote");
     assert!(prepared.outbound_messages().any(|message| {
         matches!(
             message,
             ConsensusMessageV2::TimeoutVote(vote) if vote.vote() == expected_timeout
         )
     }));
-    let retry = prepared
-        .step(Event::RetransmitElapsed {
-            tag: prepared.current_tag(),
-        })
-        .expect("timeout-fenced retransmission passes refinement");
+    let retry =
+        step_retransmit(&mut prepared).expect("timeout-fenced retransmission passes refinement");
     assert!(retry.effects().iter().all(|effect| {
         !matches!(
             effect,
@@ -5575,11 +4641,11 @@ fn replay_resigns_prepare_but_timeout_fence_suppresses_old_votes() {
         )
     }));
 
-    let mut closed = Reducer::recover(
+    let mut closed = recover_reducer(
         context,
         Some(id(1)),
         Generation::new(12),
-        [prepare_entry, timeout_entry],
+        &[prepare_entry, timeout_entry],
     )
     .unwrap();
     let effects = resume_after_replay(&mut closed).into_effects();
@@ -5609,7 +4675,7 @@ fn replay_resume_is_recovery_authenticated_tagged_and_idempotent() {
         Subject::repeat(0x75),
         local,
     );
-    let entry = WalEntry::new(PersistenceId::new(1), WalRecord::PrepareIntent(vote));
+    let entry = wal(1, WalRecord::PrepareIntent(vote));
 
     let mut fresh = Reducer::new(context.clone(), Some(local), Generation::new(10)).unwrap();
     let fresh_before = fresh.clone();
@@ -5630,7 +4696,7 @@ fn replay_resume_is_recovery_authenticated_tagged_and_idempotent() {
 
     let generation = Generation::new(11);
     let mut recovered =
-        Reducer::recover(context.clone(), Some(local), generation, [entry.clone()]).unwrap();
+        recover_reducer(context.clone(), Some(local), generation, &[entry.clone()]).unwrap();
     let recovered_before = recovered.clone();
     let premature = recovered
         .step(Event::TimeoutElapsed {
@@ -5697,12 +4763,12 @@ fn replay_resume_after_a_second_crash_rejects_old_generation_work() {
         Subject::repeat(0x75),
         local,
     );
-    let entry = WalEntry::new(PersistenceId::new(1), WalRecord::PrepareIntent(vote));
-    let mut first = Reducer::recover(
+    let entry = wal(1, WalRecord::PrepareIntent(vote));
+    let mut first = recover_reducer(
         context.clone(),
         Some(local),
         Generation::new(11),
-        [entry.clone()],
+        &[entry.clone()],
     )
     .unwrap();
     let first_resume = resume_after_replay(&mut first);
@@ -5713,7 +4779,7 @@ fn replay_resume_after_a_second_crash_rejects_old_generation_work() {
     // event remain stale and cannot consume the new lifecycle transition.
     let old_tag = first.current_tag();
     let mut restarted =
-        Reducer::recover(context, Some(local), Generation::new(12), [entry]).unwrap();
+        recover_reducer(context, Some(local), Generation::new(12), &[entry]).unwrap();
     for stale_event in [
         Event::ResumeAfterReplay { tag: old_tag },
         Event::Signed {
@@ -5743,9 +4809,9 @@ fn decision_replay_resume_emits_one_exact_certified_fetch() {
     let local = id(1);
     let subject = Subject::repeat(0x76);
     let decision = qc(&context, 0, Phase::Commit, subject, &[1, 2, 3]);
-    let entry = WalEntry::new(PersistenceId::new(1), WalRecord::Decision(decision.clone()));
+    let entry = wal(1, WalRecord::Decision(decision.clone()));
     let mut recovered =
-        Reducer::recover(context.clone(), Some(local), Generation::new(20), [entry]).unwrap();
+        recover_reducer(context.clone(), Some(local), Generation::new(20), &[entry]).unwrap();
 
     let resumed = resume_after_replay(&mut recovered);
     assert_eq!(resumed.disposition(), StepDisposition::Applied);
@@ -5784,12 +4850,9 @@ fn current_view_high_prepare_replay_rearms_exact_certified_missing_body() {
     let context = context();
     let subject = Subject::repeat(0x77);
     let prepare = qc(&context, 0, Phase::Prepare, subject, &[1, 2, 4]);
-    let entry = WalEntry::new(
-        PersistenceId::new(1),
-        WalRecord::ObservePrepare(prepare.clone()),
-    );
+    let entry = wal(1, WalRecord::ObservePrepare(prepare.clone()));
     let mut recovered =
-        Reducer::recover(context, Some(id(3)), Generation::new(21), [entry]).unwrap();
+        recover_reducer(context, Some(id(3)), Generation::new(21), &[entry]).unwrap();
 
     assert_eq!(
         recovered.body_state(prepare.round(), subject),
@@ -5802,11 +4865,8 @@ fn current_view_high_prepare_replay_rearms_exact_certified_missing_body() {
         "constructor reconstruction must not bypass the replay lifecycle gate"
     );
 
-    let retransmitted = recovered
-        .step(Event::RetransmitElapsed {
-            tag: recovered.current_tag(),
-        })
-        .expect("the recovered certified acquisition is retryable");
+    let retransmitted =
+        step_retransmit(&mut recovered).expect("the recovered certified acquisition is retryable");
     assert_eq!(
         retransmitted
             .effects()
@@ -5839,24 +4899,16 @@ fn old_view_high_prepare_replay_does_not_reactivate_body_work() {
     let prepare = qc(&context, 0, Phase::Prepare, subject, &[1, 2, 3]);
     let timeout = tc_without_high(&context, 0, &[1, 2, 3]);
     let entries = [
-        WalEntry::new(
-            PersistenceId::new(1),
-            WalRecord::ObservePrepare(prepare.clone()),
-        ),
-        WalEntry::new(PersistenceId::new(2), WalRecord::InstallTimeout(timeout)),
+        wal(1, WalRecord::ObservePrepare(prepare.clone())),
+        wal(2, WalRecord::InstallTimeout(timeout)),
     ];
     let mut recovered =
-        Reducer::recover(context, Some(id(4)), Generation::new(22), entries).unwrap();
+        recover_reducer(context, Some(id(4)), Generation::new(22), &entries).unwrap();
 
     assert_eq!(recovered.current_tag().view(), 1);
     assert!(resume_after_replay(&mut recovered).effects().is_empty());
     let before_old_completion = recovered.clone();
-    let old_completion = recovered
-        .step(Event::BodyAvailable {
-            tag: recovered.current_tag(),
-            round: prepare.round(),
-            subject,
-        })
+    let old_completion = step_body_available(&mut recovered, prepare.round(), subject)
         .expect("an old-view completion is an accepted stutter");
     assert_eq!(
         old_completion.disposition(),
@@ -5865,11 +4917,8 @@ fn old_view_high_prepare_replay_does_not_reactivate_body_work() {
     assert!(old_completion.effects().is_empty());
     assert_eq!(recovered, before_old_completion);
 
-    let retransmitted = recovered
-        .step(Event::RetransmitElapsed {
-            tag: recovered.current_tag(),
-        })
-        .expect("old control evidence remains retransmittable");
+    let retransmitted =
+        step_retransmit(&mut recovered).expect("old control evidence remains retransmittable");
     assert!(
         retransmitted
             .effects()
@@ -5887,17 +4936,11 @@ fn timed_out_current_view_high_prepare_replay_does_not_reactivate_body_work() {
     let timeout_vote =
         TimeoutVote::new(context.id(), prepare.round(), id(4), Some(prepare.clone()));
     let entries = [
-        WalEntry::new(
-            PersistenceId::new(1),
-            WalRecord::ObservePrepare(prepare.clone()),
-        ),
-        WalEntry::new(
-            PersistenceId::new(2),
-            WalRecord::TimeoutIntent(timeout_vote.clone()),
-        ),
+        wal(1, WalRecord::ObservePrepare(prepare.clone())),
+        wal(2, WalRecord::TimeoutIntent(timeout_vote.clone())),
     ];
     let mut recovered =
-        Reducer::recover(context, Some(id(4)), Generation::new(25), entries).unwrap();
+        recover_reducer(context, Some(id(4)), Generation::new(25), &entries).unwrap();
 
     let resumed = resume_after_replay(&mut recovered);
     assert!(matches!(
@@ -5915,12 +4958,7 @@ fn timed_out_current_view_high_prepare_replay_does_not_reactivate_body_work() {
     ));
 
     let before_prepare_completion = recovered.clone();
-    let prepare_completion = recovered
-        .step(Event::BodyAvailable {
-            tag: recovered.current_tag(),
-            round: prepare.round(),
-            subject,
-        })
+    let prepare_completion = step_body_available(&mut recovered, prepare.round(), subject)
         .expect("a completion behind the durable timeout fence is an accepted stutter");
     assert_eq!(
         prepare_completion.disposition(),
@@ -5929,10 +4967,7 @@ fn timed_out_current_view_high_prepare_replay_does_not_reactivate_body_work() {
     assert!(prepare_completion.effects().is_empty());
     assert_eq!(recovered, before_prepare_completion);
 
-    let retransmitted = recovered
-        .step(Event::RetransmitElapsed {
-            tag: recovered.current_tag(),
-        })
+    let retransmitted = step_retransmit(&mut recovered)
         .expect("closed-view control evidence remains retransmittable");
     assert!(retransmitted.effects().iter().any(|effect| matches!(
         effect,
@@ -5956,14 +4991,11 @@ fn decision_replay_excludes_a_conflicting_current_prepare_body_owner() {
     let prepare = qc(&context, 0, Phase::Prepare, prepare_subject, &[1, 2, 3]);
     let decision = qc(&context, 0, Phase::Commit, decision_subject, &[1, 3, 4]);
     let entries = [
-        WalEntry::new(
-            PersistenceId::new(1),
-            WalRecord::ObservePrepare(prepare.clone()),
-        ),
-        WalEntry::new(PersistenceId::new(2), WalRecord::Decision(decision.clone())),
+        wal(1, WalRecord::ObservePrepare(prepare.clone())),
+        wal(2, WalRecord::Decision(decision.clone())),
     ];
     let mut recovered =
-        Reducer::recover(context, Some(id(2)), Generation::new(23), entries).unwrap();
+        recover_reducer(context, Some(id(2)), Generation::new(23), &entries).unwrap();
 
     let resumed = resume_after_replay(&mut recovered);
     assert!(matches!(
@@ -5980,12 +5012,7 @@ fn decision_replay_excludes_a_conflicting_current_prepare_body_owner() {
             && certificate == &decision
     ));
     let before_prepare_completion = recovered.clone();
-    let prepare_completion = recovered
-        .step(Event::BodyAvailable {
-            tag: recovered.current_tag(),
-            round: prepare.round(),
-            subject: prepare_subject,
-        })
+    let prepare_completion = step_body_available(&mut recovered, prepare.round(), prepare_subject)
         .expect("the superseded Prepare completion is an accepted stutter");
     assert_eq!(
         prepare_completion.disposition(),
@@ -6002,12 +5029,9 @@ fn durable_lock_replay_retains_one_exact_certified_body_owner() {
     let prepare = qc(&context, 0, Phase::Prepare, subject, &[1, 2, 3]);
     let commit_vote = Vote::new(context.id(), prepare.round(), Phase::Commit, subject, id(4));
     let entries = [
-        WalEntry::new(
-            PersistenceId::new(1),
-            WalRecord::ObservePrepare(prepare.clone()),
-        ),
-        WalEntry::new(
-            PersistenceId::new(2),
+        wal(1, WalRecord::ObservePrepare(prepare.clone())),
+        wal(
+            2,
             WalRecord::LockAndCommit {
                 prepare: prepare.clone(),
                 vote: commit_vote,
@@ -6015,21 +5039,14 @@ fn durable_lock_replay_retains_one_exact_certified_body_owner() {
         ),
     ];
     let mut recovered =
-        Reducer::recover(context, Some(id(4)), Generation::new(24), entries).unwrap();
+        recover_reducer(context, Some(id(4)), Generation::new(24), &entries).unwrap();
 
     assert_eq!(recovered.durable_state().locked(), Some(&prepare));
     assert_eq!(
         recovered.body_state(prepare.round(), subject),
         BodyState::Missing
     );
-    let resumed = resume_after_replay(&mut recovered);
-    assert!(matches!(
-        resumed.effects(),
-        [Effect::Sign {
-            message: SignableMessage::Vote(vote),
-            ..
-        }] if *vote == commit_vote
-    ));
+    assert_resume_signs_vote(&mut recovered, &commit_vote);
     let signed = complete_signature(&mut recovered, 0x7b);
     assert!(matches!(
         signed.effects(),
@@ -6037,11 +5054,8 @@ fn durable_lock_replay_retains_one_exact_certified_body_owner() {
             if vote.vote() == commit_vote
     ));
 
-    let retransmitted = recovered
-        .step(Event::RetransmitElapsed {
-            tag: recovered.current_tag(),
-        })
-        .expect("the exact durable lock body remains retryable");
+    let retransmitted =
+        step_retransmit(&mut recovered).expect("the exact durable lock body remains retryable");
     assert_eq!(
         retransmitted
             .effects()
@@ -6064,29 +5078,8 @@ fn durable_lock_replay_retains_one_exact_certified_body_owner() {
             && certificate == &prepare
     )));
 
-    let available = recovered
-        .step(Event::BodyAvailable {
-            tag: recovered.current_tag(),
-            round: prepare.round(),
-            subject,
-        })
-        .expect("the exact lock body enters the durable pipeline");
-    assert!(matches!(available.effects(), [Effect::StoreBody { .. }]));
-    let stored = recovered
-        .step(Event::BodyStored {
-            tag: recovered.current_tag(),
-            round: prepare.round(),
-            subject,
-        })
-        .expect("the exact lock body enters validation");
-    assert!(matches!(stored.effects(), [Effect::ValidateBody { .. }]));
-    let validated = recovered
-        .step(Event::ValidationCompleted {
-            tag: recovered.current_tag(),
-            round: prepare.round(),
-            subject,
-            valid: true,
-        })
+    advance_current_body_to_validation(&mut recovered, prepare.round(), subject);
+    let validated = step_validation(&mut recovered, prepare.round(), subject, true)
         .expect("the existing durable Commit intent wins lock validation precedence");
     assert_eq!(
         validated.disposition(),
@@ -6108,14 +5101,7 @@ fn certificate_first_decision_validates_and_applies_without_a_proposal() {
     let round = decision.round();
     let mut reducer = Reducer::new(context, Some(id(4)), Generation::new(35)).unwrap();
 
-    let decision_entry = only_persist(
-        reducer
-            .step(Event::QuorumCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: decision.clone(),
-            })
-            .expect("CommitQC starts a certificate-first durable decision"),
-    );
+    let decision_entry = persist_quorum_certificate(&mut reducer, decision.clone());
     let decided = acknowledge(&mut reducer, &decision_entry);
     assert!(matches!(
         decided.effects(),
@@ -6130,31 +5116,9 @@ fn certificate_first_decision_validates_and_applies_without_a_proposal() {
             && certificate == &decision
     ));
 
-    let available = reducer
-        .step(Event::BodyAvailable {
-            tag: reducer.current_tag(),
-            round,
-            subject,
-        })
-        .expect("the canonical certified body enters local storage");
-    assert!(matches!(available.effects(), [Effect::StoreBody { .. }]));
+    advance_current_body_to_validation(&mut reducer, round, subject);
 
-    let stored = reducer
-        .step(Event::BodyStored {
-            tag: reducer.current_tag(),
-            round,
-            subject,
-        })
-        .expect("the durable certified body enters deterministic validation");
-    assert!(matches!(stored.effects(), [Effect::ValidateBody { .. }]));
-
-    let validated = reducer
-        .step(Event::ValidationCompleted {
-            tag: reducer.current_tag(),
-            round,
-            subject,
-            valid: true,
-        })
+    let validated = step_validation(&mut reducer, round, subject, true)
         .expect("a valid certificate-first body advances the durable decision");
     assert!(matches!(
         validated.effects(),
@@ -6175,7 +5139,7 @@ fn replay_rejects_non_contiguous_or_post_timeout_vote_records() {
     let context = context();
     let round = Round::new(context.height(), 0);
     let timeout = TimeoutVote::new(context.id(), round, id(1), None);
-    let timeout_entry = WalEntry::new(PersistenceId::new(1), WalRecord::TimeoutIntent(timeout));
+    let timeout_entry = wal(1, WalRecord::TimeoutIntent(timeout));
     let prepare = Vote::new(
         context.id(),
         round,
@@ -6183,15 +5147,15 @@ fn replay_rejects_non_contiguous_or_post_timeout_vote_records() {
         Subject::repeat(0x75),
         id(1),
     );
-    let late_prepare = WalEntry::new(PersistenceId::new(2), WalRecord::PrepareIntent(prepare));
+    let late_prepare = wal(2, WalRecord::PrepareIntent(prepare));
     assert!(matches!(
-        DurableState::replay(&context, Some(id(1)), [timeout_entry, late_prepare]),
+        replay_durable_state(&context, Some(id(1)), &[timeout_entry, late_prepare]),
         Err(ReplayError::ViewClosed(value)) if value == round
     ));
 
-    let gap = WalEntry::new(PersistenceId::new(2), WalRecord::PrepareIntent(prepare));
+    let gap = wal(2, WalRecord::PrepareIntent(prepare));
     assert!(matches!(
-        DurableState::replay(&context, Some(id(1)), [gap]),
+        replay_durable_state(&context, Some(id(1)), &[gap]),
         Err(ReplayError::NonContiguousSequence { .. })
     ));
 }
@@ -6249,7 +5213,7 @@ fn prepare_intent_replay_derives_local_vote_guards_transactionally() {
     for (vote, local_validator, expected) in invalid {
         let mut state = DurableState::new(&context);
         let before = state.clone();
-        let entry = WalEntry::new(PersistenceId::new(1), WalRecord::PrepareIntent(vote));
+        let entry = wal(1, WalRecord::PrepareIntent(vote));
         assert_eq!(
             state.apply(&context, local_validator, &entry),
             Err(expected)
@@ -6303,7 +5267,7 @@ fn timeout_intent_replay_derives_local_vote_and_full_high_qc_guards_transactiona
     for (vote, local_validator, expected) in invalid {
         let mut state = DurableState::new(&context);
         let before = state.clone();
-        let entry = WalEntry::new(PersistenceId::new(1), WalRecord::TimeoutIntent(vote));
+        let entry = wal(1, WalRecord::TimeoutIntent(vote));
         assert_eq!(
             state.apply(&context, local_validator, &entry),
             Err(expected)
@@ -6313,10 +5277,7 @@ fn timeout_intent_replay_derives_local_vote_and_full_high_qc_guards_transactiona
 
     let subject = Subject::repeat(0x76);
     let highest = qc(&context, 0, Phase::Prepare, subject, &[1, 2, 3]);
-    let observed = WalEntry::new(
-        PersistenceId::new(1),
-        WalRecord::ObservePrepare(highest.clone()),
-    );
+    let observed = wal(1, WalRecord::ObservePrepare(highest.clone()));
     let mut state = DurableState::new(&context);
     state
         .apply(&context, Some(id(1)), &observed)
@@ -6326,8 +5287,8 @@ fn timeout_intent_replay_derives_local_vote_and_full_high_qc_guards_transactiona
     let same_reference_different_evidence =
         QuorumCertificate::new(highest.reference(), shares(&[1, 2, 4]));
     for carried in [None, Some(same_reference_different_evidence)] {
-        let entry = WalEntry::new(
-            PersistenceId::new(2),
+        let entry = wal(
+            2,
             WalRecord::TimeoutIntent(TimeoutVote::new(context.id(), round, id(1), carried)),
         );
         assert_eq!(
@@ -6338,10 +5299,7 @@ fn timeout_intent_replay_derives_local_vote_and_full_high_qc_guards_transactiona
     }
 
     let exact_vote = TimeoutVote::new(context.id(), round, id(1), Some(highest));
-    let exact_entry = WalEntry::new(
-        PersistenceId::new(2),
-        WalRecord::TimeoutIntent(exact_vote.clone()),
-    );
+    let exact_entry = wal(2, WalRecord::TimeoutIntent(exact_vote.clone()));
     state
         .apply(&context, Some(id(1)), &exact_entry)
         .expect("the exact full durable high QC authorizes the timeout intent");
@@ -6363,9 +5321,9 @@ fn every_wal_boundary_replays_to_a_safe_resumable_state() {
         ProposalJustification::ParentCommit(context.parent_commit()),
     );
     let entries = [
-        WalEntry::new(PersistenceId::new(1), WalRecord::ProposalIntent(proposal)),
-        WalEntry::new(
-            PersistenceId::new(2),
+        wal(1, WalRecord::ProposalIntent(proposal)),
+        wal(
+            2,
             WalRecord::PrepareIntent(Vote::new(
                 context.id(),
                 round,
@@ -6374,19 +5332,16 @@ fn every_wal_boundary_replays_to_a_safe_resumable_state() {
                 local,
             )),
         ),
-        WalEntry::new(
-            PersistenceId::new(3),
-            WalRecord::ObservePrepare(prepare.clone()),
-        ),
-        WalEntry::new(
-            PersistenceId::new(4),
+        wal(3, WalRecord::ObservePrepare(prepare.clone())),
+        wal(
+            4,
             WalRecord::LockAndCommit {
                 prepare: prepare.clone(),
                 vote: Vote::new(context.id(), round, Phase::Commit, subject, local),
             },
         ),
-        WalEntry::new(
-            PersistenceId::new(5),
+        wal(
+            5,
             WalRecord::TimeoutIntent(TimeoutVote::new(
                 context.id(),
                 round,
@@ -6394,22 +5349,22 @@ fn every_wal_boundary_replays_to_a_safe_resumable_state() {
                 Some(prepare.clone()),
             )),
         ),
-        WalEntry::new(
-            PersistenceId::new(6),
+        wal(
+            6,
             WalRecord::InstallTimeout(tc_with_high(&context, 0, prepare, &[1, 2, 3])),
         ),
-        WalEntry::new(
-            PersistenceId::new(7),
+        wal(
+            7,
             WalRecord::Decision(qc(&context, 0, Phase::Commit, subject, &[1, 2, 3])),
         ),
     ];
 
     for prefix_len in 0..=entries.len() {
-        let mut recovered = Reducer::recover(
+        let mut recovered = recover_reducer(
             context.clone(),
             Some(local),
             Generation::new(40 + u64::try_from(prefix_len).unwrap()),
-            entries[..prefix_len].iter().cloned(),
+            &entries[..prefix_len],
         )
         .unwrap_or_else(|error| panic!("WAL prefix {prefix_len} must replay: {error}"));
         let effects = resume_after_replay(&mut recovered).into_effects();
@@ -6444,11 +5399,7 @@ fn every_wal_boundary_replays_to_a_safe_resumable_state() {
                             && vote.subject() == subject
                             && vote.signer() == local
                 );
-                let signed = recovered
-                    .step(Event::Signed {
-                        tag: recovered.current_tag(),
-                        signature: signature(0x84 + marker),
-                    })
+                let signed = step_signature(&mut recovered, 0x84 + marker)
                     .expect("the recovered intent accepts its exact signature completion");
                 saw_commit_broadcast |= signed.effects().iter().any(|effect| {
                     matches!(
@@ -6493,23 +5444,17 @@ fn replay_resigns_current_proposal_prepare_then_commit_fifo() {
     );
     let current_prepare = Vote::new(context.id(), current_round, Phase::Prepare, subject, local);
     let entries = [
-        WalEntry::new(
-            PersistenceId::new(1),
-            WalRecord::ProposalIntent(current_proposal.clone()),
-        ),
-        WalEntry::new(
-            PersistenceId::new(2),
-            WalRecord::PrepareIntent(current_prepare),
-        ),
-        WalEntry::new(
-            PersistenceId::new(3),
+        wal(1, WalRecord::ProposalIntent(current_proposal.clone())),
+        wal(2, WalRecord::PrepareIntent(current_prepare)),
+        wal(
+            3,
             WalRecord::LockAndCommit {
                 prepare,
                 vote: commit,
             },
         ),
     ];
-    let mut recovered = Reducer::recover(context, Some(local), Generation::new(60), entries)
+    let mut recovered = recover_reducer(context, Some(local), Generation::new(60), &entries)
         .expect("one exact proposal origin retains its complete signing FIFO");
 
     assert_eq!(recovered.current_tag().view(), 0);
@@ -6635,23 +5580,20 @@ fn replay_resigns_current_timeout_then_durable_old_round_commit_fifo() {
         Some(locked_prepare.clone()),
     );
     let entries = [
-        WalEntry::new(
-            PersistenceId::new(1),
+        wal(
+            1,
             WalRecord::LockAndCommit {
                 prepare: locked_prepare,
                 vote: locked_commit,
             },
         ),
-        WalEntry::new(
-            PersistenceId::new(2),
+        wal(
+            2,
             WalRecord::InstallTimeout(tc_without_high(&context, 0, &[1, 2, 3])),
         ),
-        WalEntry::new(
-            PersistenceId::new(3),
-            WalRecord::TimeoutIntent(current_timeout.clone()),
-        ),
+        wal(3, WalRecord::TimeoutIntent(current_timeout.clone())),
     ];
-    let mut recovered = Reducer::recover(context, Some(local), Generation::new(61), entries)
+    let mut recovered = recover_reducer(context, Some(local), Generation::new(61), &entries)
         .expect("a current Timeout may coexist with an already-durable old-round Commit");
 
     assert_eq!(
@@ -6717,39 +5659,39 @@ fn replay_resigns_current_timeout_then_durable_old_round_commit_fifo() {
     );
 }
 
-#[test]
-fn tc_without_local_high_qc_retains_lock_and_rejects_another_subject() {
+fn assert_timeout_certificate_preserves_lock(
+    subject_seed: u8,
+    generation: u64,
+    carries_high_prepare: bool,
+) {
     let context = context();
-    let subject_a = Subject::repeat(0x76);
-    let subject_b = Subject::repeat(0x77);
+    let subject_a = Subject::repeat(subject_seed);
+    let subject_b = Subject::repeat(subject_seed + 1);
     let prepare_a = qc(&context, 0, Phase::Prepare, subject_a, &[1, 2, 3]);
-    let commit_vote = Vote::new(
-        context.id(),
-        Round::new(context.height(), 0),
-        Phase::Commit,
-        subject_a,
-        id(1),
-    );
-    let lock = WalEntry::new(
-        PersistenceId::new(1),
+    let lock = wal(
+        1,
         WalRecord::LockAndCommit {
-            prepare: prepare_a,
-            vote: commit_vote,
+            prepare: prepare_a.clone(),
+            vote: Vote::new(
+                context.id(),
+                Round::new(context.height(), 0),
+                Phase::Commit,
+                subject_a,
+                id(1),
+            ),
         },
     );
-    // The TC quorum did not observe validator 1's PrepareQC. Installing it
-    // must not lower the local lock; the validator's full-QC timeout vote lets
-    // the following view disseminate that certificate to the honest quorum.
-    let timeout = tc_without_high(&context, 0, &[2, 3, 4]);
-    let install = WalEntry::new(
-        PersistenceId::new(2),
-        WalRecord::InstallTimeout(timeout.clone()),
-    );
-    let mut reducer = Reducer::recover(
+    let timeout = if carries_high_prepare {
+        tc_with_high(&context, 0, prepare_a, &[1, 2, 3])
+    } else {
+        tc_without_high(&context, 0, &[2, 3, 4])
+    };
+    let install = wal(2, WalRecord::InstallTimeout(timeout.clone()));
+    let mut reducer = recover_reducer(
         context.clone(),
         Some(id(1)),
-        Generation::new(20),
-        [lock, install],
+        Generation::new(generation),
+        &[lock, install],
     )
     .unwrap();
     assert!(matches!(
@@ -6759,12 +5701,7 @@ fn tc_without_local_high_qc_retains_lock_and_rejects_another_subject() {
             ..
         }] if vote.phase() == Phase::Commit && vote.subject() == subject_a
     ));
-    reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(1),
-        })
-        .expect("replayed Commit intent signs before new ingress");
+    step_signature(&mut reducer, 1).expect("replayed Commit intent signs before new ingress");
     assert_eq!(
         reducer
             .durable_state()
@@ -6773,34 +5710,32 @@ fn tc_without_local_high_qc_retains_lock_and_rejects_another_subject() {
         Some(subject_a)
     );
 
-    let unsafe_result = reducer
-        .step(Event::ProposalReceived {
-            tag: reducer.current_tag(),
-            proposal: proposal(
-                &context,
-                1,
-                subject_b,
-                ProposalJustification::Timeout(timeout.clone()),
-            ),
-        })
-        .expect("an unsafe proposal is ignored without changing state");
+    let unsafe_result = step_proposal(
+        &mut reducer,
+        proposal(
+            &context,
+            1,
+            subject_b,
+            ProposalJustification::Timeout(timeout.clone()),
+        ),
+    )
+    .expect("an unsafe proposal is ignored without changing state");
     assert_eq!(
         unsafe_result.disposition(),
         StepDisposition::Ignored(IgnoreReason::UnsafeProposal)
     );
     assert!(unsafe_result.effects().is_empty());
 
-    let equal_subject_reproposal = reducer
-        .step(Event::ProposalReceived {
-            tag: reducer.current_tag(),
-            proposal: proposal(
-                &context,
-                1,
-                subject_a,
-                ProposalJustification::Timeout(timeout),
-            ),
-        })
-        .expect("the exact locked subject is safe in the justified later view");
+    let equal_subject_reproposal = step_proposal(
+        &mut reducer,
+        proposal(
+            &context,
+            1,
+            subject_a,
+            ProposalJustification::Timeout(timeout),
+        ),
+    )
+    .expect("the locked subject is safe in the justified later view");
     assert_eq!(
         equal_subject_reproposal.disposition(),
         StepDisposition::Applied
@@ -6813,13 +5748,21 @@ fn tc_without_local_high_qc_retains_lock_and_rejects_another_subject() {
 }
 
 #[test]
+fn tc_without_local_high_qc_retains_lock_and_rejects_another_subject() {
+    // The TC quorum did not observe validator 1's PrepareQC. Installing it
+    // must not lower the local lock; the validator's full-QC timeout vote lets
+    // the following view disseminate that certificate to the honest quorum.
+    assert_timeout_certificate_preserves_lock(0x76, 20, false);
+}
+
+#[test]
 fn replay_accepts_strictly_higher_matching_prepare_qc_proposal() {
     let context = context();
     let subject_a = Subject::repeat(0x7b);
     let subject_b = Subject::repeat(0x7c);
     let local = context.leader(2);
-    let lock = WalEntry::new(
-        PersistenceId::new(1),
+    let lock = wal(
+        1,
         WalRecord::LockAndCommit {
             prepare: qc(&context, 0, Phase::Prepare, subject_a, &[1, 2, 3]),
             vote: Vote::new(
@@ -6831,12 +5774,12 @@ fn replay_accepts_strictly_higher_matching_prepare_qc_proposal() {
             ),
         },
     );
-    let enter_view_one = WalEntry::new(
-        PersistenceId::new(2),
+    let enter_view_one = wal(
+        2,
         WalRecord::InstallTimeout(tc_without_high(&context, 0, &[1, 2, 3])),
     );
-    let enter_view_two = WalEntry::new(
-        PersistenceId::new(3),
+    let enter_view_two = wal(
+        3,
         WalRecord::InstallTimeout(tc_without_high(&context, 1, &[1, 2, 3])),
     );
 
@@ -6846,10 +5789,7 @@ fn replay_accepts_strictly_higher_matching_prepare_qc_proposal() {
     // strictly higher PrepareQC both authorize the new subject.
     let higher_prepare = qc(&context, 1, Phase::Prepare, subject_b, &[1, 2, 3]);
     let higher_timeout = tc_with_high(&context, 1, higher_prepare, &[1, 2, 3]);
-    let install_higher_timeout = WalEntry::new(
-        PersistenceId::new(4),
-        WalRecord::InstallTimeout(higher_timeout.clone()),
-    );
+    let install_higher_timeout = wal(4, WalRecord::InstallTimeout(higher_timeout.clone()));
     let justification = ProposalJustification::Timeout(higher_timeout);
     let proposal = Proposal::new(
         context.id(),
@@ -6864,16 +5804,13 @@ fn replay_accepts_strictly_higher_matching_prepare_qc_proposal() {
         ),
         justification,
     );
-    let proposal_intent = WalEntry::new(
-        PersistenceId::new(5),
-        WalRecord::ProposalIntent(proposal.clone()),
-    );
+    let proposal_intent = wal(5, WalRecord::ProposalIntent(proposal.clone()));
 
-    let recovered = Reducer::recover(
+    let recovered = recover_reducer(
         context,
         Some(local),
         Generation::new(22),
-        [
+        &[
             lock,
             enter_view_one,
             enter_view_two,
@@ -6892,94 +5829,7 @@ fn replay_accepts_strictly_higher_matching_prepare_qc_proposal() {
 
 #[test]
 fn tc_max_preserves_potentially_committable_lock_and_forces_its_subject() {
-    let context = context();
-    let subject_a = Subject::repeat(0x78);
-    let subject_b = Subject::repeat(0x79);
-    let prepare_a = qc(&context, 0, Phase::Prepare, subject_a, &[1, 2, 3]);
-    let commit_vote = Vote::new(
-        context.id(),
-        Round::new(context.height(), 0),
-        Phase::Commit,
-        subject_a,
-        id(1),
-    );
-    let lock = WalEntry::new(
-        PersistenceId::new(1),
-        WalRecord::LockAndCommit {
-            prepare: prepare_a.clone(),
-            vote: commit_vote,
-        },
-    );
-    let timeout = tc_with_high(&context, 0, prepare_a, &[1, 2, 3]);
-    let install = WalEntry::new(
-        PersistenceId::new(2),
-        WalRecord::InstallTimeout(timeout.clone()),
-    );
-    let mut reducer = Reducer::recover(
-        context.clone(),
-        Some(id(1)),
-        Generation::new(21),
-        [lock, install],
-    )
-    .unwrap();
-    assert!(matches!(
-        resume_after_replay(&mut reducer).effects(),
-        [Effect::Sign {
-            message: SignableMessage::Vote(vote),
-            ..
-        }] if vote.phase() == Phase::Commit && vote.subject() == subject_a
-    ));
-    reducer
-        .step(Event::Signed {
-            tag: reducer.current_tag(),
-            signature: signature(1),
-        })
-        .expect("replayed Commit intent signs before new ingress");
-    assert_eq!(
-        reducer
-            .durable_state()
-            .locked()
-            .map(QuorumCertificate::subject),
-        Some(subject_a)
-    );
-
-    let unsafe_result = reducer
-        .step(Event::ProposalReceived {
-            tag: reducer.current_tag(),
-            proposal: proposal(
-                &context,
-                1,
-                subject_b,
-                ProposalJustification::Timeout(timeout.clone()),
-            ),
-        })
-        .expect("an unsafe proposal is ignored without changing state");
-    assert_eq!(
-        unsafe_result.disposition(),
-        StepDisposition::Ignored(IgnoreReason::UnsafeProposal)
-    );
-    assert!(unsafe_result.effects().is_empty());
-
-    let equal_subject_reproposal = reducer
-        .step(Event::ProposalReceived {
-            tag: reducer.current_tag(),
-            proposal: proposal(
-                &context,
-                1,
-                subject_a,
-                ProposalJustification::Timeout(timeout),
-            ),
-        })
-        .expect("the TC-selected locked subject is re-proposed unchanged");
-    assert_eq!(
-        equal_subject_reproposal.disposition(),
-        StepDisposition::Applied
-    );
-    assert!(matches!(
-        equal_subject_reproposal.effects(),
-        [Effect::FetchBody { round, subject, .. }]
-            if *round == Round::new(context.height(), 1) && *subject == subject_a
-    ));
+    assert_timeout_certificate_preserves_lock(0x78, 21, true);
 }
 
 #[test]
@@ -7032,14 +5882,7 @@ fn retransmit_repeats_a_decision_and_its_complete_certified_fetch() {
     let decision = qc(&context, 0, Phase::Commit, subject, &[1, 2, 3]);
     let mut reducer = Reducer::new(context, Some(id(1)), Generation::new(30)).unwrap();
 
-    let decision_entry = only_persist(
-        reducer
-            .step(Event::QuorumCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: decision.clone(),
-            })
-            .unwrap(),
-    );
+    let decision_entry = persist_quorum_certificate(&mut reducer, decision.clone());
     let initial = acknowledge(&mut reducer, &decision_entry);
     assert!(initial.effects().iter().any(|effect| matches!(
         effect,
@@ -7053,11 +5896,7 @@ fn retransmit_repeats_a_decision_and_its_complete_certified_fetch() {
     // Model a pre-GST loss by dropping the first fetch. The periodic reducer
     // transition must provide both the full authorization and the decision
     // retransmission without needing the original inbound envelope.
-    let retry = reducer
-        .step(Event::RetransmitElapsed {
-            tag: reducer.current_tag(),
-        })
-        .unwrap();
+    let retry = step_retransmit(&mut reducer).unwrap();
     assert!(retry.effects().iter().any(|effect| matches!(
         effect,
         Effect::Broadcast(ConsensusMessageV2::QuorumCertificate(certificate))
@@ -7080,38 +5919,25 @@ fn decision_retains_in_flight_body_pipeline_without_duplicate_fetch() {
     let round = Round::new(context.height(), 0);
     let mut reducer = Reducer::new(context.clone(), Some(id(4)), Generation::new(34)).unwrap();
 
-    let proposed = reducer
-        .step(Event::ProposalReceived {
-            tag: reducer.current_tag(),
-            proposal: proposal(
-                &context,
-                0,
-                subject,
-                ProposalJustification::ParentCommit(context.parent_commit()),
-            ),
-        })
-        .expect("proposal starts body acquisition");
+    let proposed = step_proposal(
+        &mut reducer,
+        proposal(
+            &context,
+            0,
+            subject,
+            ProposalJustification::ParentCommit(context.parent_commit()),
+        ),
+    )
+    .expect("proposal starts body acquisition");
     assert!(matches!(proposed.effects(), [Effect::FetchBody { .. }]));
 
-    let available = reducer
-        .step(Event::BodyAvailable {
-            tag: reducer.current_tag(),
-            round,
-            subject,
-        })
-        .expect("exact body becomes available");
+    let available =
+        step_body_available(&mut reducer, round, subject).expect("exact body becomes available");
     assert!(matches!(available.effects(), [Effect::StoreBody { .. }]));
     assert_eq!(reducer.body_state(round, subject), BodyState::Available);
 
     let decision = qc(&context, 0, Phase::Commit, subject, &[1, 2, 3]);
-    let decision_entry = only_persist(
-        reducer
-            .step(Event::QuorumCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: decision.clone(),
-            })
-            .expect("CommitQC starts durable decision"),
-    );
+    let decision_entry = persist_quorum_certificate(&mut reducer, decision.clone());
     let decided = acknowledge(&mut reducer, &decision_entry);
     assert!(
         decided.effects().is_empty(),
@@ -7121,10 +5947,7 @@ fn decision_retains_in_flight_body_pipeline_without_duplicate_fetch() {
     assert!(reducer.durable_state().decision().is_some());
     assert!(reducer.durable_state().prepare_intent(round).is_none());
 
-    let store_retry = reducer
-        .step(Event::RetransmitElapsed {
-            tag: reducer.current_tag(),
-        })
+    let store_retry = step_retransmit(&mut reducer)
         .expect("a lost store owner is reconstructed from the decided body stage");
     assert!(store_retry.effects().iter().any(|effect| matches!(
         effect,
@@ -7144,10 +5967,7 @@ fn decision_retains_in_flight_body_pipeline_without_duplicate_fetch() {
         .expect("retained store completion advances the decided body");
     assert!(matches!(stored.effects(), [Effect::ValidateBody { .. }]));
 
-    let validation_retry = reducer
-        .step(Event::RetransmitElapsed {
-            tag: reducer.current_tag(),
-        })
+    let validation_retry = step_retransmit(&mut reducer)
         .expect("a lost validation owner is reconstructed from the durable body stage");
     assert!(validation_retry.effects().iter().any(|effect| matches!(
         effect,
@@ -7158,13 +5978,7 @@ fn decision_retains_in_flight_body_pipeline_without_duplicate_fetch() {
         } if *retry_round == round && *retry_subject == subject
     )));
 
-    let validated = reducer
-        .step(Event::ValidationCompleted {
-            tag: reducer.current_tag(),
-            round,
-            subject,
-            valid: true,
-        })
+    let validated = step_validation(&mut reducer, round, subject, true)
         .expect("retained validation completion advances PendingApply");
     assert!(matches!(
         validated.effects(),
@@ -7175,10 +5989,7 @@ fn decision_retains_in_flight_body_pipeline_without_duplicate_fetch() {
         }] if *value == subject && certificate == &decision
     ));
 
-    let apply_retry = reducer
-        .step(Event::RetransmitElapsed {
-            tag: reducer.current_tag(),
-        })
+    let apply_retry = step_retransmit(&mut reducer)
         .expect("a lost application owner is reconstructed from the validated body stage");
     assert!(apply_retry.effects().iter().any(|effect| matches!(
         effect,
@@ -7267,20 +6078,20 @@ fn nonmatching_local_body_completions_remain_terminal_after_decision() {
         ),
     ] {
         let mut reducer = decided.clone();
-        let before = reducer.clone();
-        let ignored = reducer
-            .step(Event::LocalProposalReady { tag, manifest })
-            .expect("a foreign completion is a refinement-safe stutter");
-        assert_eq!(ignored.disposition(), StepDisposition::Ignored(expected));
-        assert!(ignored.effects().is_empty());
-        assert_eq!(reducer, before);
+        assert_ignored_event_preserves_reducer(
+            &mut reducer,
+            Event::LocalProposalReady { tag, manifest },
+            expected,
+            "a foreign completion is a refinement-safe stutter",
+        );
     }
 
     let mut wrong_subject = decided.clone();
-    let before = wrong_subject.clone();
-    let ignored = wrong_subject
-        .step(Event::LocalProposalReady {
-            tag: wrong_subject.current_tag(),
+    let tag = wrong_subject.current_tag();
+    assert_ignored_event_preserves_reducer(
+        &mut wrong_subject,
+        Event::LocalProposalReady {
+            tag,
             manifest: PayloadManifest::new(
                 Subject::repeat(0x8d),
                 Digest::repeat(0x93),
@@ -7288,14 +6099,10 @@ fn nonmatching_local_body_completions_remain_terminal_after_decision() {
                 256,
                 4,
             ),
-        })
-        .expect("a foreign subject is terminal after decision");
-    assert_eq!(
-        ignored.disposition(),
-        StepDisposition::Ignored(IgnoreReason::AlreadyDecided)
+        },
+        IgnoreReason::AlreadyDecided,
+        "a foreign subject is terminal after decision",
     );
-    assert!(ignored.effects().is_empty());
-    assert_eq!(wrong_subject, before);
 }
 
 #[test]
@@ -7305,27 +6112,27 @@ fn conflicting_local_manifest_cannot_replace_decided_body_identity() {
     let round = Round::new(context.height(), 0);
     let mut reducer =
         Reducer::new(context.clone(), Some(id(4)), Generation::new(43)).expect("reducer");
-    let admitted = reducer
-        .step(Event::ProposalReceived {
-            tag: reducer.current_tag(),
-            proposal: proposal(
-                &context,
-                0,
-                subject,
-                ProposalJustification::ParentCommit(context.parent_commit()),
-            ),
-        })
-        .expect("authenticated proposal fixes the exact manifest");
+    let admitted = step_proposal(
+        &mut reducer,
+        proposal(
+            &context,
+            0,
+            subject,
+            ProposalJustification::ParentCommit(context.parent_commit()),
+        ),
+    )
+    .expect("authenticated proposal fixes the exact manifest");
     assert!(matches!(admitted.effects(), [Effect::FetchBody { .. }]));
 
     install_decision(
         &mut reducer,
         qc(&context, 0, Phase::Commit, subject, &[1, 2, 3]),
     );
-    let before = reducer.clone();
-    let ignored = reducer
-        .step(Event::LocalProposalReady {
-            tag: reducer.current_tag(),
+    let tag = reducer.current_tag();
+    assert_ignored_event_preserves_reducer(
+        &mut reducer,
+        Event::LocalProposalReady {
+            tag,
             manifest: PayloadManifest::new(
                 subject,
                 Digest::repeat(0xa1),
@@ -7333,14 +6140,10 @@ fn conflicting_local_manifest_cannot_replace_decided_body_identity() {
                 512,
                 8,
             ),
-        })
-        .expect("a conflicting payload commitment is terminal");
-    assert_eq!(
-        ignored.disposition(),
-        StepDisposition::Ignored(IgnoreReason::AlreadyDecided)
+        },
+        IgnoreReason::AlreadyDecided,
+        "a conflicting payload commitment is terminal",
     );
-    assert!(ignored.effects().is_empty());
-    assert_eq!(reducer, before);
     assert_eq!(reducer.body_state(round, subject), BodyState::Missing);
 }
 
@@ -7368,9 +6171,9 @@ fn tc_interleaving_cannot_retag_an_old_local_completion_as_decided_body() {
         &mut reducer,
         qc(&context, 1, Phase::Commit, decided_subject, &[1, 2, 3]),
     );
-    let before = reducer.clone();
-    let stale = reducer
-        .step(Event::LocalProposalReady {
+    assert_ignored_event_preserves_reducer(
+        &mut reducer,
+        Event::LocalProposalReady {
             tag: old_tag,
             manifest: PayloadManifest::new(
                 old_subject,
@@ -7379,14 +6182,10 @@ fn tc_interleaving_cannot_retag_an_old_local_completion_as_decided_body() {
                 128,
                 2,
             ),
-        })
-        .expect("old-generation local completion is rejected");
-    assert_eq!(
-        stale.disposition(),
-        StepDisposition::Ignored(IgnoreReason::StaleGeneration)
+        },
+        IgnoreReason::StaleGeneration,
+        "old-generation local completion is rejected",
     );
-    assert!(stale.effects().is_empty());
-    assert_eq!(reducer, before);
 }
 
 #[test]
@@ -7394,17 +6193,17 @@ fn delayed_lower_prepare_qc_cannot_downgrade_retransmitted_progress() {
     let context = context();
     let high_subject = Subject::repeat(0x7e);
     let old_subject = Subject::repeat(0x7f);
-    let mut reducer = Reducer::recover(
+    let mut reducer = recover_reducer(
         context.clone(),
         Some(id(1)),
         Generation::new(31),
-        [
-            WalEntry::new(
-                PersistenceId::new(1),
+        &[
+            wal(
+                1,
                 WalRecord::InstallTimeout(tc_without_high(&context, 0, &[1, 2, 3])),
             ),
-            WalEntry::new(
-                PersistenceId::new(2),
+            wal(
+                2,
                 WalRecord::InstallTimeout(tc_without_high(&context, 1, &[1, 2, 3])),
             ),
         ],
@@ -7416,29 +6215,14 @@ fn delayed_lower_prepare_qc_cannot_downgrade_retransmitted_progress() {
     assert!(resumed.effects().is_empty());
 
     let higher = qc(&context, 1, Phase::Prepare, high_subject, &[1, 2, 3]);
-    let persist_high = only_persist(
-        reducer
-            .step(Event::QuorumCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: higher.clone(),
-            })
-            .expect("observe high PrepareQC"),
-    );
+    let persist_high = persist_quorum_certificate(&mut reducer, higher.clone());
     acknowledge(&mut reducer, &persist_high);
 
     let older = qc(&context, 0, Phase::Prepare, old_subject, &[1, 2, 3]);
-    reducer
-        .step(Event::QuorumCertificateReceived {
-            tag: reducer.current_tag(),
-            certificate: older,
-        })
+    step_quorum_certificate(&mut reducer, older)
         .expect("an old PrepareQC is valid but cannot regress progress");
 
-    let retry = reducer
-        .step(Event::RetransmitElapsed {
-            tag: reducer.current_tag(),
-        })
-        .expect("retransmit cached controls");
+    let retry = step_retransmit(&mut reducer).expect("retransmit cached controls");
     let retained_prepare_qcs = retry
         .effects()
         .iter()
@@ -7465,18 +6249,13 @@ fn timeout_elapsed_cannot_start_durable_timeout_after_decision() {
         qc(&context, 0, Phase::Commit, subject, &[1, 2, 3]),
     );
 
-    let before = reducer.clone();
-    let ignored = reducer
-        .step(Event::TimeoutElapsed {
-            tag: reducer.current_tag(),
-        })
-        .expect("a local timeout is terminal after decision");
-    assert_eq!(
-        ignored.disposition(),
-        StepDisposition::Ignored(IgnoreReason::AlreadyDecided)
+    let tag = reducer.current_tag();
+    assert_ignored_event_preserves_reducer(
+        &mut reducer,
+        Event::TimeoutElapsed { tag },
+        IgnoreReason::AlreadyDecided,
+        "a local timeout is terminal after decision",
     );
-    assert!(ignored.effects().is_empty());
-    assert_eq!(reducer, before);
 }
 
 #[test]
@@ -7488,15 +6267,11 @@ fn quorum_completing_timeout_vote_cannot_form_tc_after_decision() {
         Reducer::new(context.clone(), Some(id(4)), Generation::new(46)).expect("reducer");
 
     for signer in [1_u8, 2] {
-        let admitted = reducer
-            .step(Event::TimeoutVoteReceived {
-                tag: reducer.current_tag(),
-                vote: SignedTimeoutVote::new(
-                    TimeoutVote::new(context.id(), round, id(signer), None),
-                    signature(signer),
-                ),
-            })
-            .expect("a partial timeout quorum is admitted before decision");
+        let admitted = step_timeout_vote(
+            &mut reducer,
+            signed_timeout_vote(&context, round, signer, None),
+        )
+        .expect("a partial timeout quorum is admitted before decision");
         assert!(admitted.effects().is_empty());
     }
     assert!(matches!(
@@ -7515,22 +6290,16 @@ fn quorum_completing_timeout_vote_cannot_form_tc_after_decision() {
         qc(&context, 0, Phase::Commit, subject, &[1, 2, 3]),
     );
 
-    let before = reducer.clone();
-    let ignored = reducer
-        .step(Event::TimeoutVoteReceived {
-            tag: reducer.current_tag(),
-            vote: SignedTimeoutVote::new(
-                TimeoutVote::new(context.id(), round, id(3), None),
-                signature(3),
-            ),
-        })
-        .expect("a quorum-completing timeout vote is terminal after decision");
-    assert_eq!(
-        ignored.disposition(),
-        StepDisposition::Ignored(IgnoreReason::AlreadyDecided)
+    let tag = reducer.current_tag();
+    assert_ignored_event_preserves_reducer(
+        &mut reducer,
+        Event::TimeoutVoteReceived {
+            tag,
+            vote: signed_timeout_vote(&context, round, 3, None),
+        },
+        IgnoreReason::AlreadyDecided,
+        "a quorum-completing timeout vote is terminal after decision",
     );
-    assert!(ignored.effects().is_empty());
-    assert_eq!(reducer, before);
 }
 
 #[test]
@@ -7540,29 +6309,19 @@ fn timeout_certificate_cannot_advance_a_decided_height() {
     let decision = qc(&context, 0, Phase::Commit, subject, &[1, 2, 3]);
     let mut reducer =
         Reducer::new(context.clone(), Some(id(4)), Generation::new(40)).expect("reducer");
-    let decision_entry = only_persist(
-        reducer
-            .step(Event::QuorumCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: decision,
-            })
-            .expect("CommitQC starts durable decision"),
-    );
+    let decision_entry = persist_quorum_certificate(&mut reducer, decision);
     acknowledge(&mut reducer, &decision_entry);
 
-    let before = reducer.clone();
-    let delayed_tc = reducer
-        .step(Event::TimeoutCertificateReceived {
-            tag: reducer.current_tag(),
+    let tag = reducer.current_tag();
+    assert_ignored_event_preserves_reducer(
+        &mut reducer,
+        Event::TimeoutCertificateReceived {
+            tag,
             certificate: tc_without_high(&context, 0, &[1, 2, 3]),
-        })
-        .expect("a delayed TC is safely ignored after decision");
-    assert_eq!(
-        delayed_tc.disposition(),
-        StepDisposition::Ignored(IgnoreReason::AlreadyDecided)
+        },
+        IgnoreReason::AlreadyDecided,
+        "a delayed TC is safely ignored after decision",
     );
-    assert!(delayed_tc.effects().is_empty());
-    assert_eq!(reducer, before);
 }
 
 #[test]
@@ -7578,14 +6337,7 @@ fn height_closes_only_after_apply_and_a_matching_durable_receipt() {
     );
     let mut reducer = Reducer::new(context.clone(), Some(id(1)), Generation::new(33)).unwrap();
     assert!(!reducer.ready_to_finish());
-    let decision_entry = only_persist(
-        reducer
-            .step(Event::QuorumCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: decision.clone(),
-            })
-            .unwrap(),
-    );
+    let decision_entry = persist_quorum_certificate(&mut reducer, decision.clone());
     acknowledge(&mut reducer, &decision_entry);
     assert!(!reducer.ready_to_finish());
     assert_eq!(
@@ -7594,28 +6346,8 @@ fn height_closes_only_after_apply_and_a_matching_durable_receipt() {
     );
 
     let round = decision.round();
-    reducer
-        .step(Event::BodyAvailable {
-            tag: reducer.current_tag(),
-            round,
-            subject,
-        })
-        .unwrap();
-    reducer
-        .step(Event::BodyStored {
-            tag: reducer.current_tag(),
-            round,
-            subject,
-        })
-        .unwrap();
-    let apply = reducer
-        .step(Event::ValidationCompleted {
-            tag: reducer.current_tag(),
-            round,
-            subject,
-            valid: true,
-        })
-        .unwrap();
+    advance_current_body_to_validation(&mut reducer, round, subject);
+    let apply = step_validation(&mut reducer, round, subject, true).unwrap();
     assert!(matches!(apply.effects(), [Effect::Apply { .. }]));
     reducer
         .step(Event::ApplicationCompleted {
@@ -7695,11 +6427,7 @@ fn future_prepare_qc_is_transactionally_ignored_without_retransmit_ownership() {
         Reducer::new(context, Some(id(4)), Generation::new(42)).expect("fresh reducer");
     let before = reducer.clone();
 
-    let ignored = reducer
-        .step(Event::QuorumCertificateReceived {
-            tag: reducer.current_tag(),
-            certificate: future.clone(),
-        })
+    let ignored = step_quorum_certificate(&mut reducer, future.clone())
         .expect("a valid future PrepareQC is a harmless stutter");
     assert_eq!(
         ignored.disposition(),
@@ -7716,10 +6444,7 @@ fn future_prepare_qc_is_transactionally_ignored_without_retransmit_ownership() {
         )
     }));
 
-    let retransmit = reducer
-        .step(Event::RetransmitElapsed {
-            tag: reducer.current_tag(),
-        })
+    let retransmit = step_retransmit(&mut reducer)
         .expect("the ignored certificate created no retransmission owner");
     assert!(retransmit.effects().iter().all(|effect| {
         !matches!(
@@ -7737,44 +6462,25 @@ fn delayed_proposal_is_ignored_and_never_regresses_body_progress() {
     let prepare = qc(&context, 0, Phase::Prepare, subject, &[1, 2, 3]);
     let mut reducer = Reducer::new(context.clone(), Some(id(4)), Generation::new(31)).unwrap();
 
-    let observed = reducer
-        .step(Event::QuorumCertificateReceived {
-            tag: reducer.current_tag(),
-            certificate: prepare,
-        })
-        .unwrap();
-    let observe_entry = observed
-        .effects()
-        .iter()
-        .find_map(|effect| match effect {
-            Effect::Persist { entry, .. } => Some(entry.clone()),
-            _ => None,
-        })
-        .expect("observing a highest PrepareQC is durable");
+    let observed = step_quorum_certificate(&mut reducer, prepare).unwrap();
+    let observe_entry = persisted_entry(&observed, "observing a highest PrepareQC is durable");
     acknowledge(&mut reducer, &observe_entry);
-    reducer
-        .step(Event::BodyAvailable {
-            tag: reducer.current_tag(),
-            round: Round::new(context.height(), 0),
-            subject,
-        })
-        .unwrap();
+    step_body_available(&mut reducer, Round::new(context.height(), 0), subject).unwrap();
     assert_eq!(
         reducer.body_state(Round::new(context.height(), 0), subject),
         BodyState::Available
     );
 
-    let received = reducer
-        .step(Event::ProposalReceived {
-            tag: reducer.current_tag(),
-            proposal: proposal(
-                &context,
-                0,
-                subject,
-                ProposalJustification::ParentCommit(context.parent_commit()),
-            ),
-        })
-        .unwrap();
+    let received = step_proposal(
+        &mut reducer,
+        proposal(
+            &context,
+            0,
+            subject,
+            ProposalJustification::ParentCommit(context.parent_commit()),
+        ),
+    )
+    .unwrap();
     assert!(received.effects().is_empty());
     assert_eq!(
         reducer.body_state(Round::new(context.height(), 0), subject),
@@ -7782,26 +6488,18 @@ fn delayed_proposal_is_ignored_and_never_regresses_body_progress() {
     );
 
     let timeout = tc_without_high(&context, 0, &[1, 2, 3]);
-    let install = only_persist(
-        reducer
-            .step(Event::TimeoutCertificateReceived {
-                tag: reducer.current_tag(),
-                certificate: timeout,
-            })
-            .unwrap(),
-    );
+    let install = persist_timeout_certificate(&mut reducer, timeout);
     acknowledge(&mut reducer, &install);
-    let old = reducer
-        .step(Event::ProposalReceived {
-            tag: reducer.current_tag(),
-            proposal: proposal(
-                &context,
-                0,
-                subject,
-                ProposalJustification::ParentCommit(context.parent_commit()),
-            ),
-        })
-        .unwrap();
+    let old = step_proposal(
+        &mut reducer,
+        proposal(
+            &context,
+            0,
+            subject,
+            ProposalJustification::ParentCommit(context.parent_commit()),
+        ),
+    )
+    .unwrap();
     assert_eq!(
         old.disposition(),
         StepDisposition::Ignored(IgnoreReason::IrrelevantView)
@@ -7819,20 +6517,8 @@ fn reducer_error_is_transactional_for_conflicting_prepare_certificates() {
         Subject::repeat(0x80),
         &[1, 2, 3],
     );
-    let observe = reducer
-        .step(Event::QuorumCertificateReceived {
-            tag: reducer.current_tag(),
-            certificate: first,
-        })
-        .unwrap();
-    let entry = observe
-        .effects()
-        .iter()
-        .find_map(|effect| match effect {
-            Effect::Persist { entry, .. } => Some(entry.clone()),
-            _ => None,
-        })
-        .expect("highest PrepareQC is persisted");
+    let observe = step_quorum_certificate(&mut reducer, first).unwrap();
+    let entry = persisted_entry(&observe, "highest PrepareQC is persisted");
     acknowledge(&mut reducer, &entry);
 
     let before = reducer.clone();
@@ -7844,10 +6530,7 @@ fn reducer_error_is_transactional_for_conflicting_prepare_certificates() {
         &[1, 2, 3],
     );
     assert_eq!(
-        reducer.step(Event::QuorumCertificateReceived {
-            tag: reducer.current_tag(),
-            certificate: conflicting,
-        }),
+        step_quorum_certificate(&mut reducer, conflicting),
         Err(ReducerError::ConflictingPrepareCertificates)
     );
     assert_eq!(reducer, before);

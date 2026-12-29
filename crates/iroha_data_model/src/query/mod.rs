@@ -424,16 +424,12 @@ use crate::{
 /// Builder helpers for constructing query instances.
 #[doc = "Builder utilities for composing typed queries."]
 pub mod builder;
-// Use the full DSL by default; swap for a lightweight version under `fast_dsl`.
-/// Ergonomic DSL for building queries.
-#[cfg(not(feature = "fast_dsl"))]
-#[doc = "Declarative query DSL."]
-pub mod dsl;
-/// Optimised DSL variant that avoids intermediate allocations.
-#[cfg(feature = "fast_dsl")]
-#[doc = "Optimized query DSL for fast evaluation."]
+/// Optimized query DSL used by application and node builds.
+///
+/// The former parallel implementation duplicated the same public surface and
+/// is retired; `fast_dsl` remains a no-op compatibility feature while every
+/// build uses this allocation-conscious implementation.
 pub mod dsl_fast;
-#[cfg(feature = "fast_dsl")]
 pub use dsl_fast as dsl;
 /// Query parameter types and helpers.
 #[doc = "Query parameter storage and cursor types."]
@@ -3310,6 +3306,63 @@ impl SignedQuery {
     }
 }
 
+#[cfg(test)]
+static QUERY_TEST_ALICE_KEYPAIR: std::sync::LazyLock<iroha_crypto::KeyPair> =
+    std::sync::LazyLock::new(|| {
+        iroha_crypto::KeyPair::new(
+            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
+                .parse()
+                .unwrap(),
+            "802620CCF31D85E3B32A4BEA59987CE0C78E3B8E2DB93881468AB2435FE45D5C9DCD53"
+                .parse()
+                .unwrap(),
+        )
+        .unwrap()
+    });
+
+#[cfg(test)]
+static QUERY_TEST_ALICE_ID: std::sync::LazyLock<AccountId> =
+    std::sync::LazyLock::new(|| AccountId::new(QUERY_TEST_ALICE_KEYPAIR.public_key().clone()));
+
+#[cfg(test)]
+const QUERY_TEST_SMALL_ORDER_R: [u8; 32] = [
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+#[cfg(test)]
+const QUERY_TEST_NONCANONICAL_R: [u8; 32] = [
+    0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+];
+
+#[cfg(test)]
+fn query_test_multisig_authority() -> AccountId {
+    let member =
+        crate::account::MultisigMember::new(QUERY_TEST_ALICE_KEYPAIR.public_key().clone(), 1)
+            .expect("valid member");
+    let policy =
+        crate::account::MultisigPolicy::new(1, vec![member]).expect("valid multisig policy");
+    AccountId::new_multisig(policy)
+}
+
+#[cfg(test)]
+fn signed_executor_data_model_query(key_pair: &iroha_crypto::KeyPair) -> SignedQuery {
+    QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
+        FindExecutorDataModel,
+    ))
+    .with_authority(QUERY_TEST_ALICE_ID.clone())
+    .sign(key_pair)
+}
+
+#[cfg(test)]
+fn signed_parameters_query() -> SignedQuery {
+    QueryRequest::Singular(SingularQueryBox::FindParameters(
+        executor::prelude::FindParameters,
+    ))
+    .with_authority(QUERY_TEST_ALICE_ID.clone())
+    .sign(&QUERY_TEST_ALICE_KEYPAIR)
+}
+
 mod candidate {
     use super::*;
 
@@ -3382,8 +3435,12 @@ mod candidate {
         #[cfg(feature = "json")]
         use norito::json;
 
+        use super::super::{
+            QUERY_TEST_ALICE_KEYPAIR, QUERY_TEST_NONCANONICAL_R, QUERY_TEST_SMALL_ORDER_R,
+            query_test_multisig_authority, signed_executor_data_model_query,
+        };
         use crate::{
-            account::{AccountId, MultisigMember, MultisigPolicy},
+            account::AccountId,
             query::{
                 FindExecutorDataModel, QueryRequest, QueryRequestWithAuthority,
                 SignedQueryValidationError, SingularQueryBox, candidate::SignedQueryCandidate,
@@ -3416,20 +3473,6 @@ mod candidate {
             }
         }
 
-        static ALICE_ID: LazyLock<AccountId> =
-            LazyLock::new(|| AccountId::new(ALICE_KEYPAIR.public_key().clone()));
-        static ALICE_KEYPAIR: LazyLock<KeyPair> = LazyLock::new(|| {
-            KeyPair::new(
-                "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
-                    .parse()
-                    .unwrap(),
-                "802620CCF31D85E3B32A4BEA59987CE0C78E3B8E2DB93881468AB2435FE45D5C9DCD53"
-                    .parse()
-                    .unwrap(),
-            )
-            .unwrap()
-        });
-
         static BOB_KEYPAIR: LazyLock<KeyPair> = LazyLock::new(|| {
             KeyPair::new(
                 "ed012004FF5B81046DDCCF19E2E451C45DFB6F53759D4EB30FA2EFA807284D1CC33016"
@@ -3442,20 +3485,9 @@ mod candidate {
             .unwrap()
         });
 
-        fn multisig_authority() -> AccountId {
-            let member =
-                MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).expect("valid member");
-            let policy = MultisigPolicy::new(1, vec![member]).expect("valid multisig policy");
-            AccountId::new_multisig(policy)
-        }
-
         #[test]
         fn valid() {
-            let signed_query = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
-                FindExecutorDataModel,
-            ))
-            .with_authority(ALICE_ID.clone())
-            .sign(&ALICE_KEYPAIR);
+            let signed_query = signed_executor_data_model_query(&QUERY_TEST_ALICE_KEYPAIR);
 
             let candidate = SignedQueryCandidate {
                 signature: signed_query.signature,
@@ -3467,11 +3499,7 @@ mod candidate {
 
         #[test]
         fn invalid_signature() {
-            let signed_query = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
-                FindExecutorDataModel,
-            ))
-            .with_authority(ALICE_ID.clone())
-            .sign(&ALICE_KEYPAIR);
+            let signed_query = signed_executor_data_model_query(&QUERY_TEST_ALICE_KEYPAIR);
 
             let mut candidate = SignedQueryCandidate {
                 signature: signed_query.signature,
@@ -3494,25 +3522,11 @@ mod candidate {
 
         #[test]
         fn malformed_ed25519_signature_r_rejected_before_verify() {
-            const SMALL_ORDER_R: [u8; 32] = [
-                1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0,
-            ];
-            const NONCANONICAL_R: [u8; 32] = [
-                0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-                0xff, 0xff, 0xff, 0x7f,
-            ];
-
             for (label, replacement_r) in [
-                ("small-order", SMALL_ORDER_R),
-                ("noncanonical", NONCANONICAL_R),
+                ("small-order", QUERY_TEST_SMALL_ORDER_R),
+                ("noncanonical", QUERY_TEST_NONCANONICAL_R),
             ] {
-                let signed_query = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
-                    FindExecutorDataModel,
-                ))
-                .with_authority(ALICE_ID.clone())
-                .sign(&ALICE_KEYPAIR);
+                let signed_query = signed_executor_data_model_query(&QUERY_TEST_ALICE_KEYPAIR);
                 let mut candidate = SignedQueryCandidate {
                     signature: signed_query.signature,
                     payload: signed_query.payload,
@@ -3574,12 +3588,8 @@ mod candidate {
 
         #[test]
         fn mismatching_authority() {
-            let signed_query = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
-                FindExecutorDataModel,
-            ))
-            // signing with a wrong key here
-            .with_authority(ALICE_ID.clone())
-            .sign(&BOB_KEYPAIR);
+            // Sign Alice's query with the wrong key.
+            let signed_query = signed_executor_data_model_query(&BOB_KEYPAIR);
 
             let candidate = SignedQueryCandidate {
                 signature: signed_query.signature,
@@ -3595,23 +3605,19 @@ mod candidate {
 
         #[test]
         fn multisig_authority_is_rejected_without_unwinding() {
-            let signed_query = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
-                FindExecutorDataModel,
-            ))
-            .with_authority(ALICE_ID.clone())
-            .sign(&ALICE_KEYPAIR);
+            let signed_query = signed_executor_data_model_query(&QUERY_TEST_ALICE_KEYPAIR);
             let candidate = SignedQueryCandidate {
                 signature: signed_query.signature,
                 payload: QueryRequestWithAuthority {
-                    authority: multisig_authority(),
+                    authority: query_test_multisig_authority(),
                     request: signed_query.payload.request,
                 },
             };
 
-            let error = match candidate.validate() {
-                Ok(_) => panic!("multisig query authority must be rejected"),
-                Err(error) => error,
-            };
+            let error = candidate
+                .validate()
+                .err()
+                .expect("multisig query authority must be rejected");
             assert_eq!(error, SignedQueryValidationError::AuthorityNotSingleKey);
         }
     }
@@ -3619,43 +3625,19 @@ mod candidate {
 
 #[cfg(test)]
 mod json_roundtrip_tests {
-    use std::sync::LazyLock;
-
-    use iroha_crypto::{KeyPair, Signature, SignatureOf};
+    use iroha_crypto::{Signature, SignatureOf};
     use iroha_version::codec::{DecodeVersioned, EncodeVersioned};
 
     use super::*;
     #[cfg(not(feature = "fast_dsl"))]
     use crate::query::domain::prelude::FindDomains;
     use crate::{
-        account::{AccountId, MultisigMember, MultisigPolicy},
         domain::Domain,
         query::{
             executor::prelude::FindParameters,
             json_wrappers::{SignedQueryJson, query_request_from_json, query_request_to_json},
         },
     };
-
-    static ALICE_ID: LazyLock<AccountId> =
-        LazyLock::new(|| AccountId::new(ALICE_KEYPAIR.public_key().clone()));
-    static ALICE_KEYPAIR: LazyLock<KeyPair> = LazyLock::new(|| {
-        KeyPair::new(
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
-                .parse()
-                .unwrap(),
-            "802620CCF31D85E3B32A4BEA59987CE0C78E3B8E2DB93881468AB2435FE45D5C9DCD53"
-                .parse()
-                .unwrap(),
-        )
-        .unwrap()
-    });
-
-    fn multisig_authority() -> AccountId {
-        let member =
-            MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).expect("valid member");
-        let policy = MultisigPolicy::new(1, vec![member]).expect("valid multisig policy");
-        AccountId::new_multisig(policy)
-    }
 
     #[test]
     fn query_request_json_roundtrip_singular() {
@@ -3670,9 +3652,7 @@ mod json_roundtrip_tests {
 
     #[test]
     fn signed_query_versioned_roundtrip() {
-        let signed = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters))
-            .with_authority(ALICE_ID.clone())
-            .sign(&ALICE_KEYPAIR);
+        let signed = signed_parameters_query();
 
         let bytes = signed.encode_versioned();
         let decoded =
@@ -3688,10 +3668,9 @@ mod json_roundtrip_tests {
 
     #[test]
     fn signed_query_versioned_decode_rejects_empty_payload_without_decode_panic() {
-        let err = match SignedQuery::decode_all_versioned(&[]) {
-            Ok(_) => panic!("empty signed query payload must be rejected"),
-            Err(err) => err,
-        };
+        let err = SignedQuery::decode_all_versioned(&[])
+            .err()
+            .expect("empty signed query payload must be rejected");
 
         assert!(matches!(err, iroha_version::error::Error::NotVersioned));
         assert!(
@@ -3702,10 +3681,9 @@ mod json_roundtrip_tests {
 
     #[test]
     fn signed_query_versioned_decode_rejects_version_only_payload_without_decode_panic() {
-        let err = match SignedQuery::decode_all_versioned(&[1]) {
-            Ok(_) => panic!("version-only signed query payload must be rejected"),
-            Err(err) => err,
-        };
+        let err = SignedQuery::decode_all_versioned(&[1])
+            .err()
+            .expect("version-only signed query payload must be rejected");
 
         assert!(matches!(err, iroha_version::error::Error::NoritoCodec(_)));
         assert!(
@@ -3716,32 +3694,26 @@ mod json_roundtrip_tests {
 
     #[test]
     fn signed_query_versioned_decode_rejects_trailing_bytes() {
-        let signed = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters))
-            .with_authority(ALICE_ID.clone())
-            .sign(&ALICE_KEYPAIR);
+        let signed = signed_parameters_query();
         let mut bytes = signed.encode_versioned();
         bytes.push(0);
 
-        let err = match SignedQuery::decode_all_versioned(&bytes) {
-            Ok(_) => panic!("versioned signed query decoder must reject trailing bytes"),
-            Err(err) => err,
-        };
+        let err = SignedQuery::decode_all_versioned(&bytes)
+            .err()
+            .expect("versioned signed query decoder must reject trailing bytes");
 
         assert!(matches!(err, iroha_version::error::Error::NoritoCodec(_)));
     }
 
     #[test]
     fn signed_query_versioned_decode_rejects_unsupported_version_without_decode_panic() {
-        let signed = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters))
-            .with_authority(ALICE_ID.clone())
-            .sign(&ALICE_KEYPAIR);
+        let signed = signed_parameters_query();
         let mut bytes = signed.encode_versioned();
         bytes[0] = 2;
 
-        let err = match SignedQuery::decode_all_versioned(&bytes) {
-            Ok(_) => panic!("unsupported signed query version must be rejected"),
-            Err(err) => err,
-        };
+        let err = SignedQuery::decode_all_versioned(&bytes)
+            .err()
+            .expect("unsupported signed query version must be rejected");
 
         assert!(matches!(
             err,
@@ -3755,9 +3727,7 @@ mod json_roundtrip_tests {
 
     #[test]
     fn signed_query_versioned_decode_rejects_invalid_signature_without_decode_panic() {
-        let signed = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters))
-            .with_authority(ALICE_ID.clone())
-            .sign(&ALICE_KEYPAIR);
+        let signed = signed_parameters_query();
 
         let mut signature = signed.signature.0.payload().to_vec();
         let last = signature
@@ -3772,10 +3742,9 @@ mod json_roundtrip_tests {
             payload: signed.payload,
         };
 
-        let err = match SignedQuery::decode_all_versioned(&invalid.encode_versioned()) {
-            Ok(_) => panic!("invalid query signature must be rejected"),
-            Err(err) => err,
-        };
+        let err = SignedQuery::decode_all_versioned(&invalid.encode_versioned())
+            .err()
+            .expect("invalid query signature must be rejected");
         let message = err.to_string();
         assert!(
             message.contains("Query request signature is not valid"),
@@ -3789,13 +3758,11 @@ mod json_roundtrip_tests {
 
     #[test]
     fn signed_query_decode_rejects_multisig_authority_without_decode_panic() {
-        let signed = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters))
-            .with_authority(ALICE_ID.clone())
-            .sign(&ALICE_KEYPAIR);
+        let signed = signed_parameters_query();
         let invalid = SignedQuery {
             signature: signed.signature,
             payload: QueryRequestWithAuthority {
-                authority: multisig_authority(),
+                authority: query_test_multisig_authority(),
                 request: signed.payload.request,
             },
         };
@@ -3804,10 +3771,9 @@ mod json_roundtrip_tests {
         let archived =
             norito::from_bytes::<SignedQuery>(&encoded).expect("archive multisig query fixture");
         let archived_error =
-            match <SignedQuery as norito::core::NoritoDeserialize<'_>>::try_deserialize(archived) {
-                Ok(_) => panic!("multisig archived query authority must be rejected"),
-                Err(error) => error,
-            };
+            <SignedQuery as norito::core::NoritoDeserialize<'_>>::try_deserialize(archived)
+                .err()
+                .expect("multisig archived query authority must be rejected");
         assert!(
             archived_error
                 .to_string()
@@ -3815,10 +3781,9 @@ mod json_roundtrip_tests {
             "unexpected archived query error: {archived_error}"
         );
 
-        let err = match SignedQuery::decode_all_versioned(&invalid.encode_versioned()) {
-            Ok(_) => panic!("multisig query authority must be rejected"),
-            Err(error) => error,
-        };
+        let err = SignedQuery::decode_all_versioned(&invalid.encode_versioned())
+            .err()
+            .expect("multisig query authority must be rejected");
         let message = err.to_string();
         assert!(
             message.contains("Query request authority must be single-key"),
@@ -3832,24 +3797,11 @@ mod json_roundtrip_tests {
 
     #[test]
     fn signed_query_json_rejects_malformed_ed25519_signature_r() {
-        const SMALL_ORDER_R: [u8; 32] = [
-            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0,
-        ];
-
-        const NONCANONICAL_R: [u8; 32] = [
-            0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff, 0xff, 0x7f,
-        ];
-
-        let signed = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters))
-            .with_authority(ALICE_ID.clone())
-            .sign(&ALICE_KEYPAIR);
+        let signed = signed_parameters_query();
 
         for (label, replacement_r) in [
-            ("small-order", SMALL_ORDER_R),
-            ("noncanonical", NONCANONICAL_R),
+            ("small-order", QUERY_TEST_SMALL_ORDER_R),
+            ("noncanonical", QUERY_TEST_NONCANONICAL_R),
         ] {
             let mut json = SignedQueryJson::from(&signed);
             let SignedQueryJson::Canonical(canonical) = &mut json;
@@ -3857,10 +3809,9 @@ mod json_roundtrip_tests {
             signature[..replacement_r.len()].copy_from_slice(&replacement_r);
             *canonical.signature.0 = Signature::from_bytes(&signature);
 
-            let err = match SignedQuery::try_from(json) {
-                Ok(_) => panic!("JSON signed query with malformed Ed25519 R must fail admission"),
-                Err(err) => err,
-            };
+            let err = SignedQuery::try_from(json)
+                .err()
+                .expect("JSON signed query with malformed Ed25519 R must fail admission");
 
             assert_eq!(
                 err,
@@ -3872,25 +3823,20 @@ mod json_roundtrip_tests {
 
     #[test]
     fn signed_query_json_rejects_multisig_authority_without_unwinding() {
-        let signed = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters))
-            .with_authority(ALICE_ID.clone())
-            .sign(&ALICE_KEYPAIR);
+        let signed = signed_parameters_query();
         let mut json = SignedQueryJson::from(&signed);
         let SignedQueryJson::Canonical(canonical) = &mut json;
-        canonical.payload.authority = multisig_authority();
+        canonical.payload.authority = query_test_multisig_authority();
 
-        let error = match SignedQuery::try_from(json) {
-            Ok(_) => panic!("multisig JSON query authority must be rejected"),
-            Err(error) => error,
-        };
+        let error = SignedQuery::try_from(json)
+            .err()
+            .expect("multisig JSON query authority must be rejected");
         assert_eq!(error, SignedQueryValidationError::AuthorityNotSingleKey);
     }
 
     #[test]
     fn signed_query_decode_rejects_empty_signature_without_decode_panic() {
-        let signed = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters))
-            .with_authority(ALICE_ID.clone())
-            .sign(&ALICE_KEYPAIR);
+        let signed = signed_parameters_query();
         let invalid = SignedQuery {
             signature: QuerySignature(SignatureOf::from_signature(Signature::from_bytes(&[]))),
             payload: signed.payload,
@@ -3899,21 +3845,18 @@ mod json_roundtrip_tests {
         let archived =
             norito::from_bytes::<SignedQuery>(&encoded).expect("archive invalid signed query");
 
-        let err =
-            match <SignedQuery as norito::core::NoritoDeserialize<'_>>::try_deserialize(archived) {
-                Ok(_) => panic!("empty signed query signature must fail closed"),
-                Err(err) => err,
-            };
+        let err = <SignedQuery as norito::core::NoritoDeserialize<'_>>::try_deserialize(archived)
+            .err()
+            .expect("empty signed query signature must fail closed");
         let message = err.to_string();
         assert!(
             message.contains("empty") || message.contains("length mismatch"),
             "unexpected signed query decode error: {message}"
         );
 
-        let err = match SignedQuery::decode_all_versioned(&invalid.encode_versioned()) {
-            Ok(_) => panic!("empty signed query signature must be rejected"),
-            Err(err) => err,
-        };
+        let err = SignedQuery::decode_all_versioned(&invalid.encode_versioned())
+            .err()
+            .expect("empty signed query signature must be rejected");
         let message = err.to_string();
         assert!(
             message.contains("empty") || message.contains("length mismatch"),
@@ -3927,9 +3870,7 @@ mod json_roundtrip_tests {
 
     #[test]
     fn signed_query_decode_rejects_all_zero_signature_without_decode_panic() {
-        let signed = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters))
-            .with_authority(ALICE_ID.clone())
-            .sign(&ALICE_KEYPAIR);
+        let signed = signed_parameters_query();
         let invalid = SignedQuery {
             signature: QuerySignature(SignatureOf::from_signature(Signature::from_bytes(
                 &[0_u8; 64],
@@ -3940,21 +3881,18 @@ mod json_roundtrip_tests {
         let archived =
             norito::from_bytes::<SignedQuery>(&encoded).expect("archive invalid signed query");
 
-        let err =
-            match <SignedQuery as norito::core::NoritoDeserialize<'_>>::try_deserialize(archived) {
-                Ok(_) => panic!("all-zero signed query signature must fail closed"),
-                Err(err) => err,
-            };
+        let err = <SignedQuery as norito::core::NoritoDeserialize<'_>>::try_deserialize(archived)
+            .err()
+            .expect("all-zero signed query signature must fail closed");
         let message = err.to_string();
         assert!(
             message.contains("all zero"),
             "unexpected signed query decode error: {message}"
         );
 
-        let err = match SignedQuery::decode_all_versioned(&invalid.encode_versioned()) {
-            Ok(_) => panic!("all-zero signed query signature must be rejected"),
-            Err(err) => err,
-        };
+        let err = SignedQuery::decode_all_versioned(&invalid.encode_versioned())
+            .err()
+            .expect("all-zero signed query signature must be rejected");
         let message = err.to_string();
         assert!(
             message.contains("all zero"),
@@ -3985,8 +3923,8 @@ mod json_roundtrip_tests {
         };
 
         let signed = QueryRequest::Start(query_with_params)
-            .with_authority(ALICE_ID.clone())
-            .sign(&ALICE_KEYPAIR);
+            .with_authority(QUERY_TEST_ALICE_ID.clone())
+            .sign(&QUERY_TEST_ALICE_KEYPAIR);
 
         // Wrap to JSON and back
         let json = SignedQueryJson::from(&signed);
@@ -4047,8 +3985,8 @@ mod json_roundtrip_tests {
             params: parameters::QueryParams::default(),
         };
         let signed = QueryRequest::Start(qwp)
-            .with_authority(ALICE_ID.clone())
-            .sign(&ALICE_KEYPAIR);
+            .with_authority(QUERY_TEST_ALICE_ID.clone())
+            .sign(&QUERY_TEST_ALICE_KEYPAIR);
 
         let json = SignedQueryJson::from(&signed);
         let back = SignedQuery::try_from(json).expect("json->native");
@@ -5578,6 +5516,7 @@ pub mod sorafs {
 
     use std::{fmt, string::String};
 
+    use derive_more::Display;
     use hex;
 
     use crate::{
@@ -5623,7 +5562,8 @@ pub mod sorafs {
         }
 
         /// Fetch the active authoritative `SoraFS` orderbook policy.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find active SoraFS orderbook policy")]
         pub struct FindSorafsOrderbookPolicy;
 
         /// Fetch an authoritative `SoraFS` order by its identifier.
@@ -5667,11 +5607,13 @@ pub mod sorafs {
         }
 
         /// Fetch constant-time authoritative orderbook counters.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find SoraFS orderbook status")]
         pub struct FindSorafsOrderbookStatus;
 
         /// Fetch an exclusive-cursor, status-filtered page of authoritative orders.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find SoraFS orderbook orders with limit {limit}")]
         pub struct FindSorafsOrderbookOrders {
             /// Optional finalized anchor; absent selects the latest committed view.
             pub expected_finalized_cursor: Option<OrderbookFinalizedCursorV1>,
@@ -5684,7 +5626,8 @@ pub mod sorafs {
         }
 
         /// Fetch an exclusive-cursor page of authoritative settlement receipts.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find SoraFS orderbook receipts with limit {limit}")]
         pub struct FindSorafsOrderbookReceipts {
             /// Optional finalized anchor; absent selects the latest committed view.
             pub expected_finalized_cursor: Option<OrderbookFinalizedCursorV1>,
@@ -5697,7 +5640,8 @@ pub mod sorafs {
         }
 
         /// Fetch an exclusive-cursor page of authoritative trades.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find SoraFS orderbook trades with limit {limit}")]
         pub struct FindSorafsOrderbookTrades {
             /// Optional finalized anchor; absent selects the latest committed view.
             pub expected_finalized_cursor: Option<OrderbookFinalizedCursorV1>,
@@ -5708,7 +5652,8 @@ pub mod sorafs {
         }
 
         /// Fetch an exclusive-cursor, status-filtered page of settlement channels.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find SoraFS orderbook settlement channels with limit {limit}")]
         pub struct FindSorafsOrderbookChannels {
             /// Optional finalized anchor; absent selects the latest committed view.
             pub expected_finalized_cursor: Option<OrderbookFinalizedCursorV1>,
@@ -5721,7 +5666,8 @@ pub mod sorafs {
         }
 
         /// Fetch an exclusive-cursor page of committed orderbook events.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find committed SoraFS orderbook events with limit {limit}")]
         pub struct FindSorafsOrderbookEvents {
             /// Optional finalized anchor; absent selects the latest committed view.
             pub expected_finalized_cursor: Option<OrderbookFinalizedCursorV1>,
@@ -5732,11 +5678,13 @@ pub mod sorafs {
         }
 
         /// Fetch the active authoritative reserve/rent policy.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find active SoraFS reserve policy")]
         pub struct FindSorafsReservePolicy;
 
         /// Fetch one provider reserve account.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find SoraFS reserve provider `{provider_id}`")]
         #[repr(transparent)]
         pub struct FindSorafsReserveProviderById {
             /// Provider registry identifier.
@@ -5760,7 +5708,8 @@ pub mod sorafs {
         }
 
         /// Fetch an exclusive-provider-id page of authoritative reserve accounts.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find SoraFS reserve providers with limit {limit}")]
         pub struct FindSorafsReserveProviders {
             /// Optional finalized anchor; absent selects the latest committed view.
             pub expected_finalized_cursor: Option<ReserveFinalizedCursorV1>,
@@ -5771,7 +5720,8 @@ pub mod sorafs {
         }
 
         /// Fetch an exclusive-movement-id page of authoritative reserve movements.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find SoraFS reserve movements with limit {limit}")]
         pub struct FindSorafsReserveMovements {
             /// Optional finalized anchor; absent selects the latest committed view.
             pub expected_finalized_cursor: Option<ReserveFinalizedCursorV1>,
@@ -5782,7 +5732,8 @@ pub mod sorafs {
         }
 
         /// Fetch an exclusive-appeal-id page of authoritative reserve appeals.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find SoraFS reserve appeals with limit {limit}")]
         pub struct FindSorafsReserveAppeals {
             /// Optional finalized anchor; absent selects the latest committed view.
             pub expected_finalized_cursor: Option<ReserveFinalizedCursorV1>,
@@ -5793,7 +5744,8 @@ pub mod sorafs {
         }
 
         /// Fetch an exclusive-cursor page of committed reserve-ledger events.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find committed SoraFS reserve events with limit {limit}")]
         pub struct FindSorafsReserveEvents {
             /// Optional finalized anchor; absent selects the latest committed view.
             pub expected_finalized_cursor: Option<ReserveFinalizedCursorV1>,
@@ -5804,7 +5756,8 @@ pub mod sorafs {
         }
 
         /// Fetch the active authoritative `PoP` issuer policy.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find active SoraFS PoP issuer policy")]
         pub struct FindSorafsPopIssuerPolicy;
 
         /// Fetch a payload-free credential record by its exact commitment.
@@ -5816,7 +5769,8 @@ pub mod sorafs {
         }
 
         /// Fetch a commitment-root publication by monotonic tree version.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find SoraFS PoP commitment root version {tree_version}")]
         #[repr(transparent)]
         pub struct FindSorafsPopCommitmentRootByVersion {
             /// Monotonic tree version.
@@ -5824,7 +5778,8 @@ pub mod sorafs {
         }
 
         /// Fetch a revocation publication by monotonic list version.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find SoraFS PoP revocation publication version {list_version}")]
         #[repr(transparent)]
         pub struct FindSorafsPopRevocationPublicationByVersion {
             /// Monotonic revocation-list version.
@@ -5840,7 +5795,8 @@ pub mod sorafs {
         }
 
         /// Fetch one registry audit link by monotonic sequence.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find SoraFS PoP registry audit sequence {sequence}")]
         #[repr(transparent)]
         pub struct FindSorafsPopAuditDigestBySequence {
             /// Monotonic audit sequence.
@@ -5848,10 +5804,13 @@ pub mod sorafs {
         }
 
         /// Fetch constant-time authoritative `PoP` registry anchors and counters.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find SoraFS PoP registry status")]
         pub struct FindSorafsPopRegistryStatus;
 
         /// Fetch one chain-authoritative repair task by canonical ticket identifier.
+        #[derive(Display)]
+        #[display("Find SoraFS repair task `{ticket_id}`")]
         pub struct FindSorafsRepairTask {
             /// Canonical repair ticket identifier.
             pub ticket_id: String,
@@ -5860,7 +5819,8 @@ pub mod sorafs {
         }
 
         /// Fetch an exclusive-cursor page of chain-authoritative repair tasks.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find SoraFS repair tasks with limit {limit}")]
         pub struct FindSorafsRepairTasks {
             /// Optional finalized anchor; absent selects the latest committed view.
             pub expected_finalized_cursor: Option<RepairFinalizedCursorV1>,
@@ -5871,7 +5831,8 @@ pub mod sorafs {
         }
 
         /// Fetch constant-time chain-authoritative repair-ledger counters.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find SoraFS repair ledger status")]
         pub struct FindSorafsRepairStatus {
             /// Optional finalized anchor; absent selects the latest committed view.
             pub expected_finalized_cursor: Option<RepairFinalizedCursorV1>,
@@ -5882,7 +5843,8 @@ pub mod sorafs {
         /// A clean namespace with no repair status or events returns an empty
         /// page bound to the selected finalized cursor. Statusless orphaned
         /// repair state remains an error and fails closed.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find committed SoraFS repair-ledger events with limit {limit}")]
         pub struct FindSorafsRepairEvents {
             /// Optional finalized anchor; absent selects the latest committed view.
             pub expected_finalized_cursor: Option<RepairFinalizedCursorV1>,
@@ -5904,7 +5866,8 @@ pub mod sorafs {
         }
 
         /// Fetch an exclusive-cursor page of finalized PDP/PoTR proof-outcome events.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find committed SoraFS proof-outcome events with limit {limit}")]
         pub struct FindSorafsProofOutcomeEvents {
             /// Optional finalized anchor; absent selects the latest committed view.
             pub expected_finalized_cursor: Option<ProofOutcomeFinalizedCursorV1>,
@@ -5915,7 +5878,8 @@ pub mod sorafs {
         }
 
         /// Fetch the active authoritative reputation-journal authority policy.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find active SoraFS reputation-journal authority policy")]
         pub struct FindSorafsReputationJournalAuthorityPolicy;
 
         /// Fetch one finalized reputation-journal event by authoritative source identifier.
@@ -5931,7 +5895,8 @@ pub mod sorafs {
         ///
         /// Each event exposes the authenticated source time and the distinct
         /// consensus-stamped recorded time.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find committed SoraFS reputation-journal events with limit {limit}")]
         pub struct FindSorafsReputationJournalEvents {
             /// Optional finalized anchor; absent selects the latest committed view.
             pub expected_finalized_cursor: Option<ReputationJournalFinalizedCursorV1>,
@@ -5942,7 +5907,8 @@ pub mod sorafs {
         }
 
         /// Fetch the active authoritative moderation policy.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find active SoraFS moderation policy")]
         pub struct FindSorafsModerationPolicy;
 
         /// Fetch one authoritative appeal-intake and sortition record.
@@ -5950,6 +5916,8 @@ pub mod sorafs {
             clippy::struct_field_names,
             reason = "query model expansion cannot fulfill lint expectations; case and round are distinct keys"
         )]
+        #[derive(Display)]
+        #[display("Find SoraFS moderation appeal `{case_id}` round `{round_id}`")]
         pub struct FindSorafsModerationAppeal {
             /// Moderation case identifier.
             pub case_id: String,
@@ -5958,6 +5926,8 @@ pub mod sorafs {
         }
 
         /// Fetch one payload-free `PoP` eligibility record.
+        #[derive(Display)]
+        #[display("Find SoraFS moderation eligibility `{case_id}` round `{round_id}` juror `{juror}`")]
         pub struct FindSorafsModerationJurorEligibility {
             /// Moderation case identifier.
             pub case_id: String,
@@ -5972,6 +5942,8 @@ pub mod sorafs {
             clippy::struct_field_names,
             reason = "query model expansion cannot fulfill lint expectations; case and round are distinct keys"
         )]
+        #[derive(Display)]
+        #[display("Find SoraFS moderation case `{case_id}` round `{round_id}`")]
         pub struct FindSorafsModerationCase {
             /// Moderation case identifier.
             pub case_id: String,
@@ -5980,6 +5952,8 @@ pub mod sorafs {
         }
 
         /// Fetch one authoritative juror commitment.
+        #[derive(Display)]
+        #[display("Find SoraFS moderation commit `{case_id}` round `{round_id}` juror `{juror}`")]
         pub struct FindSorafsModerationCommit {
             /// Moderation case identifier.
             pub case_id: String,
@@ -5990,6 +5964,8 @@ pub mod sorafs {
         }
 
         /// Fetch one authoritative juror reveal.
+        #[derive(Display)]
+        #[display("Find SoraFS moderation reveal `{case_id}` round `{round_id}` juror `{juror}`")]
         pub struct FindSorafsModerationReveal {
             /// Moderation case identifier.
             pub case_id: String,
@@ -6004,6 +5980,8 @@ pub mod sorafs {
             clippy::struct_field_names,
             reason = "query model expansion cannot fulfill lint expectations; case, round, and challenge are distinct keys"
         )]
+        #[derive(Display)]
+        #[display("Find SoraFS moderation challenge `{challenge_id}` for `{case_id}` round `{round_id}`")]
         pub struct FindSorafsModerationChallenge {
             /// Moderation case identifier.
             pub case_id: String,
@@ -6018,6 +5996,8 @@ pub mod sorafs {
             clippy::struct_field_names,
             reason = "query model expansion cannot fulfill lint expectations; case and round are distinct keys"
         )]
+        #[derive(Display)]
+        #[display("Find SoraFS moderation outcome `{case_id}` round `{round_id}`")]
         pub struct FindSorafsModerationOutcome {
             /// Moderation case identifier.
             pub case_id: String,
@@ -6026,6 +6006,8 @@ pub mod sorafs {
         }
 
         /// Fetch one derived no-show penalty record.
+        #[derive(Display)]
+        #[display("Find SoraFS moderation no-show `{case_id}` round `{round_id}` juror `{juror}`")]
         pub struct FindSorafsModerationNoShow {
             /// Moderation case identifier.
             pub case_id: String,
@@ -6036,11 +6018,13 @@ pub mod sorafs {
         }
 
         /// Fetch constant-time authoritative moderation-ledger counters.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find SoraFS moderation ledger status")]
         pub struct FindSorafsModerationStatus;
 
         /// Fetch a complete bounded moderation projection at one finalized block.
-        #[derive(Copy)]
+        #[derive(Copy, Display)]
+        #[display("Find SoraFS moderation snapshot with at most {max_cases} cases and {max_events} events")]
         pub struct FindSorafsModerationSnapshot {
             /// Maximum appeals and activated cases accepted in the projection.
             pub max_cases: u32,
@@ -6077,12 +6061,6 @@ pub mod sorafs {
                 "Find finalized SoraFS pin manifest `{}`",
                 hex::encode(self.digest.as_bytes())
             )
-        }
-    }
-
-    impl fmt::Display for FindSorafsOrderbookPolicy {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("Find active SoraFS orderbook policy")
         }
     }
 
@@ -6136,66 +6114,6 @@ pub mod sorafs {
         }
     }
 
-    impl fmt::Display for FindSorafsOrderbookStatus {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("Find SoraFS orderbook status")
-        }
-    }
-
-    impl fmt::Display for FindSorafsOrderbookOrders {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "Find SoraFS orderbook orders with limit {}", self.limit)
-        }
-    }
-
-    impl fmt::Display for FindSorafsOrderbookReceipts {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(
-                f,
-                "Find SoraFS orderbook receipts with limit {}",
-                self.limit
-            )
-        }
-    }
-
-    impl fmt::Display for FindSorafsOrderbookTrades {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "Find SoraFS orderbook trades with limit {}", self.limit)
-        }
-    }
-
-    impl fmt::Display for FindSorafsOrderbookChannels {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(
-                f,
-                "Find SoraFS orderbook settlement channels with limit {}",
-                self.limit
-            )
-        }
-    }
-
-    impl fmt::Display for FindSorafsOrderbookEvents {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(
-                f,
-                "Find committed SoraFS orderbook events with limit {}",
-                self.limit
-            )
-        }
-    }
-
-    impl fmt::Display for FindSorafsReservePolicy {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("Find active SoraFS reserve policy")
-        }
-    }
-
-    impl fmt::Display for FindSorafsReserveProviderById {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "Find SoraFS reserve provider `{}`", self.provider_id)
-        }
-    }
-
     impl fmt::Display for FindSorafsReserveMovementById {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             write!(
@@ -6216,66 +6134,12 @@ pub mod sorafs {
         }
     }
 
-    impl fmt::Display for FindSorafsReserveProviders {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "Find SoraFS reserve providers with limit {}", self.limit)
-        }
-    }
-
-    impl fmt::Display for FindSorafsReserveMovements {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "Find SoraFS reserve movements with limit {}", self.limit)
-        }
-    }
-
-    impl fmt::Display for FindSorafsReserveAppeals {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "Find SoraFS reserve appeals with limit {}", self.limit)
-        }
-    }
-
-    impl fmt::Display for FindSorafsReserveEvents {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(
-                f,
-                "Find committed SoraFS reserve events with limit {}",
-                self.limit
-            )
-        }
-    }
-
-    impl fmt::Display for FindSorafsPopIssuerPolicy {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("Find active SoraFS PoP issuer policy")
-        }
-    }
-
     impl fmt::Display for FindSorafsPopCredentialCommitmentByDigest {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             write!(
                 f,
                 "Find SoraFS PoP credential commitment `{}`",
                 hex::encode(self.credential_commitment)
-            )
-        }
-    }
-
-    impl fmt::Display for FindSorafsPopCommitmentRootByVersion {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(
-                f,
-                "Find SoraFS PoP commitment root version {}",
-                self.tree_version
-            )
-        }
-    }
-
-    impl fmt::Display for FindSorafsPopRevocationPublicationByVersion {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(
-                f,
-                "Find SoraFS PoP revocation publication version {}",
-                self.list_version
             )
         }
     }
@@ -6290,50 +6154,6 @@ pub mod sorafs {
         }
     }
 
-    impl fmt::Display for FindSorafsPopAuditDigestBySequence {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(
-                f,
-                "Find SoraFS PoP registry audit sequence {}",
-                self.sequence
-            )
-        }
-    }
-
-    impl fmt::Display for FindSorafsPopRegistryStatus {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("Find SoraFS PoP registry status")
-        }
-    }
-
-    impl fmt::Display for FindSorafsRepairTask {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "Find SoraFS repair task `{}`", self.ticket_id)
-        }
-    }
-
-    impl fmt::Display for FindSorafsRepairTasks {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "Find SoraFS repair tasks with limit {}", self.limit)
-        }
-    }
-
-    impl fmt::Display for FindSorafsRepairStatus {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("Find SoraFS repair ledger status")
-        }
-    }
-
-    impl fmt::Display for FindSorafsRepairEvents {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(
-                f,
-                "Find committed SoraFS repair-ledger events with limit {}",
-                self.limit
-            )
-        }
-    }
-
     impl fmt::Display for FindSorafsProofOutcome {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             write!(
@@ -6342,22 +6162,6 @@ pub mod sorafs {
                 self.kind,
                 hex::encode(self.identity_digest)
             )
-        }
-    }
-
-    impl fmt::Display for FindSorafsProofOutcomeEvents {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(
-                f,
-                "Find committed SoraFS proof-outcome events with limit {}",
-                self.limit
-            )
-        }
-    }
-
-    impl fmt::Display for FindSorafsReputationJournalAuthorityPolicy {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("Find active SoraFS reputation-journal authority policy")
         }
     }
 
@@ -6383,109 +6187,6 @@ pub mod sorafs {
                 f,
                 "Find finalized SoraFS reputation-journal event for source `{}`",
                 hex::encode(self.source_id.as_bytes())
-            )
-        }
-    }
-
-    impl fmt::Display for FindSorafsReputationJournalEvents {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(
-                f,
-                "Find committed SoraFS reputation-journal events with limit {}",
-                self.limit
-            )
-        }
-    }
-
-    impl fmt::Display for FindSorafsModerationPolicy {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("Find active SoraFS moderation policy")
-        }
-    }
-
-    macro_rules! impl_moderation_case_display {
-        ($ty:ty, $label:literal) => {
-            impl fmt::Display for $ty {
-                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    write!(
-                        f,
-                        concat!($label, " `{}` round `{}`"),
-                        self.case_id, self.round_id
-                    )
-                }
-            }
-        };
-    }
-
-    impl_moderation_case_display!(FindSorafsModerationCase, "Find SoraFS moderation case");
-    impl_moderation_case_display!(FindSorafsModerationAppeal, "Find SoraFS moderation appeal");
-    impl_moderation_case_display!(
-        FindSorafsModerationOutcome,
-        "Find SoraFS moderation outcome"
-    );
-
-    impl fmt::Display for FindSorafsModerationCommit {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(
-                f,
-                "Find SoraFS moderation commit `{}` round `{}` juror `{}`",
-                self.case_id, self.round_id, self.juror
-            )
-        }
-    }
-
-    impl fmt::Display for FindSorafsModerationJurorEligibility {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(
-                f,
-                "Find SoraFS moderation eligibility `{}` round `{}` juror `{}`",
-                self.case_id, self.round_id, self.juror
-            )
-        }
-    }
-
-    impl fmt::Display for FindSorafsModerationReveal {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(
-                f,
-                "Find SoraFS moderation reveal `{}` round `{}` juror `{}`",
-                self.case_id, self.round_id, self.juror
-            )
-        }
-    }
-
-    impl fmt::Display for FindSorafsModerationChallenge {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(
-                f,
-                "Find SoraFS moderation challenge `{}` for `{}` round `{}`",
-                self.challenge_id, self.case_id, self.round_id
-            )
-        }
-    }
-
-    impl fmt::Display for FindSorafsModerationNoShow {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(
-                f,
-                "Find SoraFS moderation no-show `{}` round `{}` juror `{}`",
-                self.case_id, self.round_id, self.juror
-            )
-        }
-    }
-
-    impl fmt::Display for FindSorafsModerationStatus {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("Find SoraFS moderation ledger status")
-        }
-    }
-
-    impl fmt::Display for FindSorafsModerationSnapshot {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(
-                f,
-                "Find SoraFS moderation snapshot with at most {} cases and {} events",
-                self.max_cases, self.max_events
             )
         }
     }
@@ -6546,241 +6247,58 @@ pub mod sorafs {
     }
 }
 
-impl seal::SingularQuery for sorafs::prelude::FindSorafsProviderOwner {}
-impl SingularQuery for sorafs::prelude::FindSorafsProviderOwner {
-    type Output = crate::account::AccountId;
-
-    fn dyn_encode(&self) -> Vec<u8> {
-        self.encode()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+impl_singular_queries! {
+    sorafs::prelude::FindSorafsProviderOwner => crate::account::AccountId,
+    sorafs::prelude::FindSorafsPinManifest => crate::sorafs::pin_registry::PinManifestFinalizedRecordV1,
+    sorafs::prelude::FindSorafsOrderbookPolicy => crate::sorafs::orderbook::OrderbookAdmissionPolicyRecord,
+    sorafs::prelude::FindSorafsOrderbookOrderById => crate::sorafs::orderbook::OrderbookOrderRecord,
+    sorafs::prelude::FindSorafsOrderbookCancellationByOrderId => crate::sorafs::orderbook::OrderbookCancellationRecord,
+    sorafs::prelude::FindSorafsOrderbookReceiptById => crate::sorafs::orderbook::OrderbookSettlementReceiptRecord,
+    sorafs::prelude::FindSorafsOrderbookTradeById => crate::sorafs::orderbook::OrderbookTradeRecord,
+    sorafs::prelude::FindSorafsOrderbookChannelById => crate::sorafs::orderbook::OrderbookSettlementChannelRecord,
+    sorafs::prelude::FindSorafsOrderbookStatus => crate::sorafs::orderbook::OrderbookLedgerStatusV1,
+    sorafs::prelude::FindSorafsOrderbookOrders => crate::sorafs::orderbook::OrderbookOrderPageV1,
+    sorafs::prelude::FindSorafsOrderbookReceipts => crate::sorafs::orderbook::OrderbookSettlementReceiptPageV1,
+    sorafs::prelude::FindSorafsOrderbookTrades => crate::sorafs::orderbook::OrderbookTradePageV1,
+    sorafs::prelude::FindSorafsOrderbookChannels => crate::sorafs::orderbook::OrderbookSettlementChannelPageV1,
+    sorafs::prelude::FindSorafsOrderbookEvents => crate::sorafs::orderbook::OrderbookFinalizedEventPageV1,
+    sorafs::prelude::FindSorafsReservePolicy => crate::sorafs::reserve::ReserveAuthorityPolicyRecordV1,
+    sorafs::prelude::FindSorafsReserveProviderById => crate::sorafs::reserve::ReserveProviderAccountV1,
+    sorafs::prelude::FindSorafsReserveMovementById => crate::sorafs::reserve::ReserveMovementRecordV1,
+    sorafs::prelude::FindSorafsReserveAppealById => crate::sorafs::reserve::ReserveAppealRecordV1,
+    sorafs::prelude::FindSorafsReserveProviders => crate::sorafs::reserve::ReserveProviderAccountPageV1,
+    sorafs::prelude::FindSorafsReserveMovements => crate::sorafs::reserve::ReserveMovementPageV1,
+    sorafs::prelude::FindSorafsReserveAppeals => crate::sorafs::reserve::ReserveAppealPageV1,
+    sorafs::prelude::FindSorafsReserveEvents => crate::sorafs::reserve::ReserveFinalizedEventPageV1,
+    sorafs::prelude::FindSorafsPopIssuerPolicy => crate::sorafs::pop_registry::PopIssuerPolicyRecordV1,
+    sorafs::prelude::FindSorafsPopCredentialCommitmentByDigest => crate::sorafs::pop_registry::PopCredentialCommitmentRecordV1,
+    sorafs::prelude::FindSorafsPopCommitmentRootByVersion => crate::sorafs::pop_registry::PopCommitmentRootRecordV1,
+    sorafs::prelude::FindSorafsPopRevocationPublicationByVersion => crate::sorafs::pop_registry::PopRevocationPublicationRecordV1,
+    sorafs::prelude::FindSorafsPopRevocationByNonceCommitment => crate::sorafs::pop_registry::PopRevocationRecordV1,
+    sorafs::prelude::FindSorafsPopAuditDigestBySequence => crate::sorafs::pop_registry::PopRegistryAuditDigestRecordV1,
+    sorafs::prelude::FindSorafsPopRegistryStatus => crate::sorafs::pop_registry::PopRegistryStatusV1,
+    sorafs::prelude::FindSorafsRepairTask => crate::sorafs::moderation_ledger::RepairFinalizedTaskV1,
+    sorafs::prelude::FindSorafsRepairTasks => crate::sorafs::moderation_ledger::RepairLedgerTaskPageV1,
+    sorafs::prelude::FindSorafsRepairStatus => crate::sorafs::moderation_ledger::RepairFinalizedStatusV1,
+    sorafs::prelude::FindSorafsRepairEvents => crate::sorafs::moderation_ledger::RepairFinalizedEventPageV1,
+    sorafs::prelude::FindSorafsProofOutcome => crate::sorafs::proof_ledger::ProofOutcomeFinalizedRecordV1,
+    sorafs::prelude::FindSorafsProofOutcomeEvents => crate::sorafs::proof_ledger::ProofOutcomeFinalizedEventPageV1,
+    sorafs::prelude::FindSorafsReputationJournalAuthorityPolicy => crate::sorafs::reputation::ReputationJournalAuthorityPolicyRecordV1,
+    sorafs::prelude::FindSorafsReputationJournalEventBySourceId => crate::sorafs::reputation::ReputationJournalFinalizedEventV1,
+    sorafs::prelude::FindSorafsReputationJournalEvents => crate::sorafs::reputation::ReputationJournalFinalizedEventPageV1,
+    sorafs::prelude::FindSorafsModerationPolicy => crate::sorafs::moderation_ledger::ModerationLedgerPolicyRecord,
+    sorafs::prelude::FindSorafsModerationAppeal => crate::sorafs::moderation_ledger::ModerationAppealRecordV1,
+    sorafs::prelude::FindSorafsModerationJurorEligibility => crate::sorafs::moderation_ledger::ModerationJurorEligibilityRecordV1,
+    sorafs::prelude::FindSorafsModerationCase => crate::sorafs::moderation_ledger::ModerationCaseRecordV1,
+    sorafs::prelude::FindSorafsModerationCommit => crate::sorafs::moderation_ledger::ModerationCommitRecordV1,
+    sorafs::prelude::FindSorafsModerationReveal => crate::sorafs::moderation_ledger::ModerationRevealRecordV1,
+    sorafs::prelude::FindSorafsModerationChallenge => crate::sorafs::moderation_ledger::ModerationChallengeRecordV1,
+    sorafs::prelude::FindSorafsModerationOutcome => crate::sorafs::moderation_ledger::ModerationOutcomeRecordV1,
+    sorafs::prelude::FindSorafsModerationNoShow => crate::sorafs::moderation_ledger::ModerationNoShowRecordV1,
+    sorafs::prelude::FindSorafsModerationStatus => crate::sorafs::moderation_ledger::ModerationLedgerStatusV1,
+    sorafs::prelude::FindSorafsModerationSnapshot => crate::sorafs::moderation_ledger::ModerationFinalizedLedgerSnapshotV1,
+    sorafs::prelude::FindSorafsModerationEvents => crate::sorafs::moderation_ledger::ModerationFinalizedEventPageV1,
 }
-
-impl seal::SingularQuery for sorafs::prelude::FindSorafsPinManifest {}
-impl SingularQuery for sorafs::prelude::FindSorafsPinManifest {
-    type Output = crate::sorafs::pin_registry::PinManifestFinalizedRecordV1;
-
-    fn dyn_encode(&self) -> Vec<u8> {
-        self.encode()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-macro_rules! impl_sorafs_orderbook_singular_query {
-    ($query:ty => $output:ty) => {
-        impl seal::SingularQuery for $query {}
-        impl SingularQuery for $query {
-            type Output = $output;
-
-            fn dyn_encode(&self) -> Vec<u8> {
-                self.encode()
-            }
-
-            fn as_any(&self) -> &dyn Any {
-                self
-            }
-        }
-    };
-}
-
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsOrderbookPolicy
-        => crate::sorafs::orderbook::OrderbookAdmissionPolicyRecord
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsOrderbookOrderById
-        => crate::sorafs::orderbook::OrderbookOrderRecord
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsOrderbookCancellationByOrderId
-        => crate::sorafs::orderbook::OrderbookCancellationRecord
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsOrderbookReceiptById
-        => crate::sorafs::orderbook::OrderbookSettlementReceiptRecord
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsOrderbookTradeById
-        => crate::sorafs::orderbook::OrderbookTradeRecord
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsOrderbookChannelById
-        => crate::sorafs::orderbook::OrderbookSettlementChannelRecord
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsOrderbookStatus
-        => crate::sorafs::orderbook::OrderbookLedgerStatusV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsOrderbookOrders
-        => crate::sorafs::orderbook::OrderbookOrderPageV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsOrderbookReceipts
-        => crate::sorafs::orderbook::OrderbookSettlementReceiptPageV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsOrderbookTrades
-        => crate::sorafs::orderbook::OrderbookTradePageV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsOrderbookChannels
-        => crate::sorafs::orderbook::OrderbookSettlementChannelPageV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsOrderbookEvents
-        => crate::sorafs::orderbook::OrderbookFinalizedEventPageV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsReservePolicy
-        => crate::sorafs::reserve::ReserveAuthorityPolicyRecordV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsReserveProviderById
-        => crate::sorafs::reserve::ReserveProviderAccountV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsReserveMovementById
-        => crate::sorafs::reserve::ReserveMovementRecordV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsReserveAppealById
-        => crate::sorafs::reserve::ReserveAppealRecordV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsReserveProviders
-        => crate::sorafs::reserve::ReserveProviderAccountPageV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsReserveMovements
-        => crate::sorafs::reserve::ReserveMovementPageV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsReserveAppeals
-        => crate::sorafs::reserve::ReserveAppealPageV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsReserveEvents
-        => crate::sorafs::reserve::ReserveFinalizedEventPageV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsPopIssuerPolicy
-        => crate::sorafs::pop_registry::PopIssuerPolicyRecordV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsPopCredentialCommitmentByDigest
-        => crate::sorafs::pop_registry::PopCredentialCommitmentRecordV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsPopCommitmentRootByVersion
-        => crate::sorafs::pop_registry::PopCommitmentRootRecordV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsPopRevocationPublicationByVersion
-        => crate::sorafs::pop_registry::PopRevocationPublicationRecordV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsPopRevocationByNonceCommitment
-        => crate::sorafs::pop_registry::PopRevocationRecordV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsPopAuditDigestBySequence
-        => crate::sorafs::pop_registry::PopRegistryAuditDigestRecordV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsPopRegistryStatus
-        => crate::sorafs::pop_registry::PopRegistryStatusV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsRepairTask
-        => crate::sorafs::moderation_ledger::RepairFinalizedTaskV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsRepairTasks
-        => crate::sorafs::moderation_ledger::RepairLedgerTaskPageV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsRepairStatus
-        => crate::sorafs::moderation_ledger::RepairFinalizedStatusV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsRepairEvents
-        => crate::sorafs::moderation_ledger::RepairFinalizedEventPageV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsProofOutcome
-        => crate::sorafs::proof_ledger::ProofOutcomeFinalizedRecordV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsProofOutcomeEvents
-        => crate::sorafs::proof_ledger::ProofOutcomeFinalizedEventPageV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsReputationJournalAuthorityPolicy
-        => crate::sorafs::reputation::ReputationJournalAuthorityPolicyRecordV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsReputationJournalEventBySourceId
-        => crate::sorafs::reputation::ReputationJournalFinalizedEventV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsReputationJournalEvents
-        => crate::sorafs::reputation::ReputationJournalFinalizedEventPageV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsModerationPolicy
-        => crate::sorafs::moderation_ledger::ModerationLedgerPolicyRecord
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsModerationAppeal
-        => crate::sorafs::moderation_ledger::ModerationAppealRecordV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsModerationJurorEligibility
-        => crate::sorafs::moderation_ledger::ModerationJurorEligibilityRecordV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsModerationCase
-        => crate::sorafs::moderation_ledger::ModerationCaseRecordV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsModerationCommit
-        => crate::sorafs::moderation_ledger::ModerationCommitRecordV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsModerationReveal
-        => crate::sorafs::moderation_ledger::ModerationRevealRecordV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsModerationChallenge
-        => crate::sorafs::moderation_ledger::ModerationChallengeRecordV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsModerationOutcome
-        => crate::sorafs::moderation_ledger::ModerationOutcomeRecordV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsModerationNoShow
-        => crate::sorafs::moderation_ledger::ModerationNoShowRecordV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsModerationStatus
-        => crate::sorafs::moderation_ledger::ModerationLedgerStatusV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsModerationSnapshot
-        => crate::sorafs::moderation_ledger::ModerationFinalizedLedgerSnapshotV1
-);
-impl_sorafs_orderbook_singular_query!(
-    sorafs::prelude::FindSorafsModerationEvents
-        => crate::sorafs::moderation_ledger::ModerationFinalizedEventPageV1
-);
 
 pub mod sns {
     //! SNS-related query definitions.
@@ -7273,6 +6791,75 @@ pub mod prelude {
     };
 }
 
+#[cfg(all(test, any(feature = "fault_injection", feature = "json")))]
+fn private_kaigi_committed_tx_fixture() -> CommittedTransaction {
+    let mut metadata = Metadata::default();
+    metadata.insert("topic".parse().expect("metadata key"), "private");
+    let entrypoint = crate::transaction::signed::TransactionEntrypoint::PrivateKaigi(
+        crate::transaction::PrivateKaigiTransaction {
+            chain: "test-chain".parse().expect("chain"),
+            creation_time_ms: 42,
+            nonce: None,
+            metadata,
+            action: crate::transaction::PrivateKaigiAction::Create(
+                crate::transaction::PrivateCreateKaigi {
+                    call: crate::transaction::PrivateKaigiTemplate {
+                        id: crate::kaigi::KaigiId::new(
+                            DomainId::try_new("kaigi", "universal").expect("domain"),
+                            "private-room".parse().expect("call"),
+                        ),
+                        title: Some("Private".to_owned()),
+                        description: None,
+                        max_participants: Some(2),
+                        gas_rate_per_minute: 5,
+                        metadata: Metadata::default(),
+                        scheduled_start_ms: None,
+                        privacy_mode: crate::kaigi::KaigiPrivacyMode::ZkRosterV1,
+                        room_policy: crate::kaigi::KaigiRoomPolicy::Authenticated,
+                        relay_manifest: None,
+                    },
+                },
+            ),
+            artifacts: crate::transaction::PrivateKaigiArtifacts {
+                commitment: crate::kaigi::KaigiParticipantCommitment {
+                    commitment: Hash::new(b"commitment"),
+                    alias_tag: None,
+                },
+                nullifier: crate::kaigi::KaigiParticipantNullifier {
+                    digest: Hash::new(b"nullifier"),
+                    issued_at_ms: 42,
+                },
+                roster_root: Hash::new(b"root"),
+                proof: vec![1, 2, 3],
+            },
+            fee_spend: crate::transaction::PrivateKaigiFeeSpend {
+                asset_definition_id: AssetDefinitionId::new(
+                    DomainId::try_new("wonderland", "universal").expect("domain"),
+                    "xor".parse().expect("name"),
+                ),
+                anchor_root: Hash::new(b"anchor"),
+                nullifiers: vec![[0x11; 32]],
+                output_commitments: vec![[0x22; 32]],
+                encrypted_change_payloads: vec![vec![0x33]],
+                proof: vec![0x44],
+            },
+        },
+    );
+    let result = crate::transaction::signed::TransactionResult::new(Ok(
+        crate::trigger::DataTriggerSequence::default(),
+    ));
+    CommittedTransaction {
+        block_hash: HashOf::from_untyped_unchecked(Hash::prehashed([0; 32])),
+        entrypoint_hash: entrypoint.hash(),
+        entrypoint_proof: MerkleProof::from_audit_path(0, vec![]),
+        entrypoint,
+        result_hash: result.hash(),
+        result_proof: MerkleProof::from_audit_path(0, vec![]),
+        result,
+        merge_inclusion: None,
+    }
+}
+
 #[cfg(test)]
 mod certified_merge_inclusion_tests {
     use iroha_crypto::{Hash, HashOf, KeyPair, MerkleProof, MerkleTree};
@@ -7518,15 +7105,7 @@ mod fault_injection_tests {
         AssetDefinitionId, Level,
         events::data::prelude::{AssetBatchTransferLegStatus, AssetBatchTransferOutcome},
         isi::{InstructionBox, Log},
-        kaigi::{
-            KaigiId, KaigiParticipantCommitment, KaigiParticipantNullifier, KaigiPrivacyMode,
-            KaigiRoomPolicy,
-        },
         prelude::{DataTriggerSequence, Quantity, TimeTriggerEntrypoint, TransactionResult},
-        transaction::{
-            PrivateCreateKaigi, PrivateKaigiAction, PrivateKaigiArtifacts, PrivateKaigiFeeSpend,
-            PrivateKaigiTemplate, PrivateKaigiTransaction,
-        },
         trigger::TriggerId,
     };
 
@@ -7544,69 +7123,6 @@ mod fault_injection_tests {
             )
             .map(crate::account::ParsedAccountId::into_account_id)
             .expect("valid authority"),
-        });
-
-        let result = TransactionResult::new(Ok(DataTriggerSequence::default()));
-        CommittedTransaction {
-            block_hash: zero_hash(),
-            entrypoint_hash: entry.hash(),
-            entrypoint_proof: MerkleProof::from_audit_path(0, vec![]),
-            entrypoint: entry,
-            result_hash: result.hash(),
-            result_proof: MerkleProof::from_audit_path(0, vec![]),
-            result,
-            merge_inclusion: None,
-        }
-    }
-
-    fn make_private_committed_tx() -> CommittedTransaction {
-        let mut metadata = Metadata::default();
-        metadata.insert(Name::from_str("topic").expect("metadata key"), "private");
-        let entry = TransactionEntrypoint::PrivateKaigi(PrivateKaigiTransaction {
-            chain: "test-chain".parse().expect("chain"),
-            creation_time_ms: 42,
-            nonce: None,
-            metadata,
-            action: PrivateKaigiAction::Create(PrivateCreateKaigi {
-                call: PrivateKaigiTemplate {
-                    id: KaigiId::new(
-                        DomainId::try_new("kaigi", "universal").expect("domain"),
-                        Name::from_str("private-room").expect("call"),
-                    ),
-                    title: Some("Private".to_owned()),
-                    description: None,
-                    max_participants: Some(2),
-                    gas_rate_per_minute: 5,
-                    metadata: Metadata::default(),
-                    scheduled_start_ms: None,
-                    privacy_mode: KaigiPrivacyMode::ZkRosterV1,
-                    room_policy: KaigiRoomPolicy::Authenticated,
-                    relay_manifest: None,
-                },
-            }),
-            artifacts: PrivateKaigiArtifacts {
-                commitment: KaigiParticipantCommitment {
-                    commitment: Hash::new(b"commitment"),
-                    alias_tag: None,
-                },
-                nullifier: KaigiParticipantNullifier {
-                    digest: Hash::new(b"nullifier"),
-                    issued_at_ms: 42,
-                },
-                roster_root: Hash::new(b"root"),
-                proof: vec![1, 2, 3],
-            },
-            fee_spend: PrivateKaigiFeeSpend {
-                asset_definition_id: AssetDefinitionId::new(
-                    DomainId::try_new("wonderland", "universal").expect("domain"),
-                    Name::from_str("xor").expect("name"),
-                ),
-                anchor_root: Hash::new(b"anchor"),
-                nullifiers: vec![[0x11; 32]],
-                output_commitments: vec![[0x22; 32]],
-                encrypted_change_payloads: vec![vec![0x33]],
-                proof: vec![0x44],
-            },
         });
 
         let result = TransactionResult::new(Ok(DataTriggerSequence::default()));
@@ -7650,7 +7166,7 @@ mod fault_injection_tests {
 
     #[test]
     fn private_kaigi_entrypoint_injection_records_overlay() {
-        let mut tx = make_private_committed_tx();
+        let mut tx = private_kaigi_committed_tx_fixture();
         let original_hash = tx.entrypoint_hash;
         let injected: InstructionBox = Log {
             level: Level::WARN,
@@ -7719,93 +7235,12 @@ mod fault_injection_tests {
 
 #[cfg(all(test, feature = "json"))]
 mod tests {
-    use std::{num::NonZeroU64, str::FromStr};
+    use std::num::NonZeroU64;
 
-    use iroha_crypto::{Hash, HashOf, KeyPair, MerkleProof};
+    use iroha_crypto::KeyPair;
     use norito::json;
 
     use super::*;
-    use crate::{
-        AssetDefinitionId,
-        domain::DomainId,
-        kaigi::{
-            KaigiId, KaigiParticipantCommitment, KaigiParticipantNullifier, KaigiPrivacyMode,
-            KaigiRoomPolicy,
-        },
-        name::Name,
-        transaction::{
-            PrivateCreateKaigi, PrivateKaigiAction, PrivateKaigiArtifacts, PrivateKaigiFeeSpend,
-            PrivateKaigiTemplate, PrivateKaigiTransaction, TransactionEntrypoint,
-            TransactionResult,
-        },
-    };
-
-    fn zero_hash<T>() -> HashOf<T> {
-        let zero = [0u8; 32];
-        HashOf::from_untyped_unchecked(Hash::prehashed(zero))
-    }
-
-    fn private_committed_tx() -> CommittedTransaction {
-        let mut metadata = Metadata::default();
-        metadata.insert(Name::from_str("topic").expect("metadata key"), "private");
-        let entrypoint = TransactionEntrypoint::PrivateKaigi(PrivateKaigiTransaction {
-            chain: "test-chain".parse().expect("chain"),
-            creation_time_ms: 42,
-            nonce: None,
-            metadata,
-            action: PrivateKaigiAction::Create(PrivateCreateKaigi {
-                call: PrivateKaigiTemplate {
-                    id: KaigiId::new(
-                        DomainId::try_new("kaigi", "universal").expect("domain"),
-                        Name::from_str("private-room").expect("call"),
-                    ),
-                    title: Some("Private".to_owned()),
-                    description: None,
-                    max_participants: Some(2),
-                    gas_rate_per_minute: 5,
-                    metadata: Metadata::default(),
-                    scheduled_start_ms: None,
-                    privacy_mode: KaigiPrivacyMode::ZkRosterV1,
-                    room_policy: KaigiRoomPolicy::Authenticated,
-                    relay_manifest: None,
-                },
-            }),
-            artifacts: PrivateKaigiArtifacts {
-                commitment: KaigiParticipantCommitment {
-                    commitment: Hash::new(b"commitment"),
-                    alias_tag: None,
-                },
-                nullifier: KaigiParticipantNullifier {
-                    digest: Hash::new(b"nullifier"),
-                    issued_at_ms: 42,
-                },
-                roster_root: Hash::new(b"root"),
-                proof: vec![1, 2, 3],
-            },
-            fee_spend: PrivateKaigiFeeSpend {
-                asset_definition_id: AssetDefinitionId::new(
-                    DomainId::try_new("wonderland", "universal").expect("domain"),
-                    Name::from_str("xor").expect("name"),
-                ),
-                anchor_root: Hash::new(b"anchor"),
-                nullifiers: vec![[0x11; 32]],
-                output_commitments: vec![[0x22; 32]],
-                encrypted_change_payloads: vec![vec![0x33]],
-                proof: vec![0x44],
-            },
-        });
-        let result = TransactionResult::new(Ok(crate::trigger::DataTriggerSequence::default()));
-        CommittedTransaction {
-            block_hash: zero_hash(),
-            entrypoint_hash: entrypoint.hash(),
-            entrypoint_proof: MerkleProof::from_audit_path(0, vec![]),
-            entrypoint: entrypoint.clone(),
-            result_hash: result.hash(),
-            result_proof: MerkleProof::from_audit_path(0, vec![]),
-            result,
-            merge_inclusion: None,
-        }
-    }
 
     #[test]
     fn proof_backend_query_payload_roundtrips() {
@@ -7856,6 +7291,8 @@ mod tests {
             block_hash: [0xAA; 32],
             finalized_at_unix_ms: 1_700_000_010_000,
         };
+        let case_id = || "case-1".to_owned();
+        let round_id = || "round-1".to_owned();
         let queries: Vec<SingularQueryBox> = vec![
             sorafs::prelude::FindSorafsOrderbookPolicy.into(),
             sorafs::prelude::FindSorafsOrderbookOrderById::new([0x11; 32]).into(),
@@ -8002,51 +7439,26 @@ mod tests {
             )
             .into(),
             sorafs::prelude::FindSorafsModerationPolicy.into(),
-            sorafs::prelude::FindSorafsModerationAppeal::new(
-                "case-1".to_owned(),
-                "round-1".to_owned(),
-            )
-            .into(),
+            sorafs::prelude::FindSorafsModerationAppeal::new(case_id(), round_id()).into(),
             sorafs::prelude::FindSorafsModerationJurorEligibility::new(
-                "case-1".to_owned(),
-                "round-1".to_owned(),
+                case_id(),
+                round_id(),
                 juror.clone(),
             )
             .into(),
-            sorafs::prelude::FindSorafsModerationCase::new(
-                "case-1".to_owned(),
-                "round-1".to_owned(),
-            )
-            .into(),
-            sorafs::prelude::FindSorafsModerationCommit::new(
-                "case-1".to_owned(),
-                "round-1".to_owned(),
-                juror.clone(),
-            )
-            .into(),
-            sorafs::prelude::FindSorafsModerationReveal::new(
-                "case-1".to_owned(),
-                "round-1".to_owned(),
-                juror.clone(),
-            )
-            .into(),
+            sorafs::prelude::FindSorafsModerationCase::new(case_id(), round_id()).into(),
+            sorafs::prelude::FindSorafsModerationCommit::new(case_id(), round_id(), juror.clone())
+                .into(),
+            sorafs::prelude::FindSorafsModerationReveal::new(case_id(), round_id(), juror.clone())
+                .into(),
             sorafs::prelude::FindSorafsModerationChallenge::new(
-                "case-1".to_owned(),
-                "round-1".to_owned(),
+                case_id(),
+                round_id(),
                 "challenge-1".to_owned(),
             )
             .into(),
-            sorafs::prelude::FindSorafsModerationOutcome::new(
-                "case-1".to_owned(),
-                "round-1".to_owned(),
-            )
-            .into(),
-            sorafs::prelude::FindSorafsModerationNoShow::new(
-                "case-1".to_owned(),
-                "round-1".to_owned(),
-                juror,
-            )
-            .into(),
+            sorafs::prelude::FindSorafsModerationOutcome::new(case_id(), round_id()).into(),
+            sorafs::prelude::FindSorafsModerationNoShow::new(case_id(), round_id(), juror).into(),
             sorafs::prelude::FindSorafsModerationStatus.into(),
             sorafs::prelude::FindSorafsModerationSnapshot::new(64, 128).into(),
             sorafs::prelude::FindSorafsModerationEvents::new(
@@ -8124,7 +7536,7 @@ mod tests {
 
     #[test]
     fn committed_tx_filters_treat_private_kaigi_authority_as_absent() {
-        let tx = private_committed_tx();
+        let tx = private_kaigi_committed_tx_fixture();
 
         let filters = CommittedTxFilters {
             authority_exists: Some(false),

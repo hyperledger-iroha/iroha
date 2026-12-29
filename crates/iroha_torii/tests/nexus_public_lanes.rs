@@ -42,8 +42,7 @@ use norito::json::{self, Value};
 use tokio::sync::{broadcast, watch};
 use tower::ServiceExt as _;
 
-#[path = "fixtures.rs"]
-mod fixtures;
+use crate::fixtures;
 
 fn with_loopback_connect_info(mut request: Request<Body>) -> Request<Body> {
     request

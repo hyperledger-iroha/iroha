@@ -11,11 +11,22 @@ import pytest
 
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "check_source_file_budget.py"
+ROOT = MODULE_PATH.parents[1]
 SPEC = importlib.util.spec_from_file_location("check_source_file_budget", MODULE_PATH)
 assert SPEC is not None and SPEC.loader is not None
 MODULE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
+
+
+def test_checked_in_aggregate_rust_goals_match_the_approved_baseline() -> None:
+    aggregate = MODULE.load_budget(
+        ROOT / "ci" / "source_file_budget.json"
+    ).aggregate_rust
+
+    assert aggregate.head_baseline_lines == 4_638_696
+    assert aggregate.hard_ceiling_lines == 4_174_826
+    assert aggregate.working_target_lines == 4_128_696
 
 
 def budget(**exceptions: int):
@@ -25,6 +36,12 @@ def budget(**exceptions: int):
         test_limit=3_000,
         excluded_prefixes=("vendor/",),
         exceptions=exceptions,
+        aggregate_rust=MODULE.AggregateRustBudget(
+            head_baseline_lines=10_000,
+            current_ceiling_lines=10_000,
+            hard_ceiling_lines=9_000,
+            working_target_lines=8_500,
+        ),
     )
 
 
@@ -93,6 +110,12 @@ def test_evaluate_rejects_stale_and_missing_exceptions() -> None:
 
 
 def test_baseline_payload_only_records_oversized_sources() -> None:
+    aggregate = MODULE.AggregateRustBudget(
+        head_baseline_lines=10_000,
+        current_ceiling_lines=10_000,
+        hard_ceiling_lines=9_000,
+        working_target_lines=8_500,
+    )
     payload = MODULE.baseline_payload(
         {
             "crates/core/src/lib.rs": 5_001,
@@ -102,11 +125,96 @@ def test_baseline_payload_only_records_oversized_sources() -> None:
         production_limit=5_000,
         test_limit=3_000,
         excluded_prefixes=("vendor/",),
+        aggregate_rust=aggregate,
+        first_party_rust_lines=9_500,
     )
     assert payload["exceptions"] == {
         "crates/core/src/lib.rs": 5_001,
         "crates/core/tests/large.rs": 3_001,
     }
+    assert payload["aggregate_rust"]["current_ceiling_lines"] == 9_500
+
+
+def test_aggregate_rust_growth_fails_and_reductions_ratchet() -> None:
+    aggregate = MODULE.AggregateRustBudget(
+        head_baseline_lines=1_000,
+        current_ceiling_lines=900,
+        hard_ceiling_lines=800,
+        working_target_lines=750,
+    )
+
+    growth = MODULE.evaluate_aggregate_rust(901, aggregate)
+    reduction = MODULE.evaluate_aggregate_rust(850, aggregate)
+    assert "grew from aggregate ceiling 900 to 901" in growth[0].message
+    assert "refresh the baseline to ratchet it down" in reduction[0].message
+
+    report = MODULE.aggregate_rust_report(
+        files=3,
+        lines=850,
+        aggregate=aggregate,
+    )
+    assert report["reduction_from_head_baseline_lines"] == 150
+    assert report["hard_ceiling_progress_lines"] == 150
+    assert report["hard_ceiling_remaining_lines"] == 50
+    assert report["working_target_progress_lines"] == 150
+    assert report["working_target_remaining_lines"] == 100
+
+    payload = MODULE.baseline_payload(
+        {"crates/core/src/lib.rs": 850},
+        production_limit=5_000,
+        test_limit=3_000,
+        excluded_prefixes=("vendor/",),
+        aggregate_rust=aggregate,
+        first_party_rust_lines=850,
+    )
+    assert payload["aggregate_rust"]["current_ceiling_lines"] == 850
+
+    at_hard = MODULE.baseline_payload(
+        {"crates/core/src/lib.rs": 800},
+        production_limit=5_000,
+        test_limit=3_000,
+        excluded_prefixes=("vendor/",),
+        aggregate_rust=aggregate,
+        first_party_rust_lines=800,
+    )["aggregate_rust"]
+    completed = MODULE.AggregateRustBudget(**at_hard)
+    assert completed.current_ceiling_lines == completed.hard_ceiling_lines
+    assert "grew from aggregate ceiling 800 to 801" in MODULE.evaluate_aggregate_rust(
+        801,
+        completed,
+    )[0].message
+
+    with pytest.raises(ValueError, match="refusing to raise aggregate Rust ceiling"):
+        MODULE.baseline_payload(
+            {"crates/core/src/lib.rs": 901},
+            production_limit=5_000,
+            test_limit=3_000,
+            excluded_prefixes=("vendor/",),
+            aggregate_rust=aggregate,
+            first_party_rust_lines=901,
+        )
+
+
+def test_first_party_rust_counts_excludes_vendor(tmp_path: Path) -> None:
+    first_party = tmp_path / "crates" / "core" / "src" / "lib.rs"
+    vendored = tmp_path / "vendor" / "dependency" / "src" / "lib.rs"
+    script = tmp_path / "scripts" / "check.py"
+    for path, contents in (
+        (first_party, "one\ntwo\n"),
+        (vendored, "one\ntwo\nthree\n"),
+        (script, "one\n"),
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents, encoding="utf-8")
+
+    assert MODULE.collect_first_party_rust_counts(
+        tmp_path,
+        (
+            "crates/core/src/lib.rs",
+            "vendor/dependency/src/lib.rs",
+            "scripts/check.py",
+        ),
+    ) == {"crates/core/src/lib.rs": 2}
 
 
 def test_load_budget_validates_and_normalizes(tmp_path: Path) -> None:
@@ -114,10 +222,16 @@ def test_load_budget_validates_and_normalizes(tmp_path: Path) -> None:
     path.write_text(
         json.dumps(
             {
-                "schema_version": 1,
+                "schema_version": 2,
                 "limits": {"production": 5_000, "test": 3_000},
                 "excluded_prefixes": ["vendor", "target/"],
                 "exceptions": {"crates/core/src/lib.rs": 6_000},
+                "aggregate_rust": {
+                    "head_baseline_lines": 6_000,
+                    "current_ceiling_lines": 6_000,
+                    "hard_ceiling_lines": 5_500,
+                    "working_target_lines": 5_000,
+                },
             }
         ),
         encoding="utf-8",
@@ -125,6 +239,7 @@ def test_load_budget_validates_and_normalizes(tmp_path: Path) -> None:
     parsed = MODULE.load_budget(path)
     assert parsed.excluded_prefixes == ("target/", "vendor/")
     assert parsed.exceptions == {"crates/core/src/lib.rs": 6_000}
+    assert parsed.aggregate_rust.current_ceiling_lines == 6_000
 
 
 def test_source_line_count_uses_logical_lines_and_rejects_symlinks(
@@ -140,15 +255,21 @@ def test_source_line_count_uses_logical_lines_and_rejects_symlinks(
         MODULE.source_line_count(tmp_path, "link.rs")
 
 
-def test_tracked_paths_uses_the_candidate_tree(
+def test_tracked_paths_uses_the_complete_candidate_tree(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     (tmp_path / "present.rs").write_text("//! Present.\n", encoding="utf-8")
-    monkeypatch.setattr(
-        MODULE.subprocess,
-        "check_output",
-        lambda *_args, **_kwargs: b"missing.rs\0present.rs\0",
-    )
+    commands: list[list[str]] = []
 
-    assert MODULE.tracked_paths(tmp_path) == ["present.rs"]
+    def check_output(command, **_kwargs):
+        commands.append(command)
+        return b"missing.rs\0present.rs\0untracked.rs\0"
+
+    (tmp_path / "untracked.rs").write_text("//! New.\n", encoding="utf-8")
+    monkeypatch.setattr(MODULE.subprocess, "check_output", check_output)
+
+    assert MODULE.tracked_paths(tmp_path) == ["present.rs", "untracked.rs"]
+    assert commands == [
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"]
+    ]

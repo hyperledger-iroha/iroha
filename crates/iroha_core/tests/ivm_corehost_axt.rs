@@ -22,21 +22,22 @@ use iroha_core::{
     state::{State, StateReadOnly, World, WorldReadOnly},
 };
 use iroha_crypto::{Algorithm, KeyPair};
-use iroha_data_model::da::commitment::DaProofScheme;
 #[cfg(feature = "app_api")]
 #[allow(unused_imports)]
 use iroha_data_model::nexus::{
-    AssetPermissionManifest, LaneCatalog, LaneConfig, LaneStorageProfile, LaneVisibility,
-    ManifestVersion, UniversalAccountId,
+    AssetPermissionManifest, LaneCatalog, LaneConfig, ManifestVersion, UniversalAccountId,
 };
 #[allow(unused_imports)]
 use iroha_data_model::{
     DataSpaceId,
     block::BlockHeader,
     nexus::{
-        AxtBinding, AxtDescriptor, AxtEnvelopeRecord, AxtHandleFragment, AxtHandleReplayKey,
-        AxtPolicyBinding, AxtPolicyEntry, AxtPolicySnapshot, AxtPolicySnapshotValidationError,
-        AxtRejectReason, AxtReplayRecord, AxtTouchSpec, LaneId,
+        AssetHandle as ModelAssetHandle, AxtBinding, AxtDescriptor, AxtEnvelopeRecord,
+        AxtHandleFragment, AxtHandleReplayKey, AxtPolicyBinding, AxtPolicyEntry, AxtPolicySnapshot,
+        AxtPolicySnapshotValidationError, AxtRejectReason, AxtReplayRecord, AxtTouchSpec,
+        GroupBinding as ModelGroupBinding, HandleBudget as ModelHandleBudget,
+        HandleSubject as ModelHandleSubject, LaneId, RemoteSpendIntent as ModelRemoteSpendIntent,
+        SpendOp as ModelSpendOp,
     },
     prelude::*,
 };
@@ -264,7 +265,280 @@ fn host_with_policy(
         .expect("fixture AXT policy snapshot should be canonical")
 }
 
-#[cfg(feature = "app_api")]
+fn standard_descriptor(dsid: DataSpaceId) -> axt::AxtDescriptor {
+    axt::AxtDescriptor {
+        dsids: vec![dsid],
+        touches: vec![axt::AxtTouchSpec {
+            dsid,
+            read: vec!["orders".into()],
+            write: vec!["ledger".into()],
+        }],
+    }
+}
+
+fn single_dataspace_descriptor(
+    dsid: DataSpaceId,
+    read: Vec<String>,
+    write: Vec<String>,
+) -> axt::AxtDescriptor {
+    axt::AxtDescriptor {
+        dsids: vec![dsid],
+        touches: vec![axt::AxtTouchSpec { dsid, read, write }],
+    }
+}
+
+fn touch_manifest(read: Vec<String>, write: Vec<String>) -> TouchManifest {
+    TouchManifest { read, write }
+}
+
+fn begin_axt(
+    host: &mut CoreHost,
+    vm: &mut IVM,
+    descriptor: &axt::AxtDescriptor,
+) -> Result<u64, VMError> {
+    let descriptor_ptr = store_tlv_codec(vm, PointerType::AxtDescriptor, descriptor);
+    vm.set_register(10, descriptor_ptr);
+    host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, vm)
+}
+
+fn touch_axt(
+    host: &mut CoreHost,
+    vm: &mut IVM,
+    dsid: DataSpaceId,
+    manifest: &TouchManifest,
+) -> Result<u64, VMError> {
+    let ds_ptr = store_tlv_codec(vm, PointerType::DataSpaceId, &dsid);
+    let manifest_ptr = store_tlv_norito(vm, PointerType::NoritoBytes, manifest);
+    vm.set_register(10, ds_ptr);
+    vm.set_register(11, manifest_ptr);
+    host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, vm)
+}
+
+fn verify_axt_proof_with_pointer(
+    host: &mut CoreHost,
+    vm: &mut IVM,
+    dsid: DataSpaceId,
+    proof: &axt::ProofBlob,
+) -> Result<(u64, u64), VMError> {
+    let ds_ptr = store_tlv_codec(vm, PointerType::DataSpaceId, &dsid);
+    let proof_ptr = store_tlv_norito(vm, PointerType::ProofBlob, proof);
+    vm.set_register(10, ds_ptr);
+    vm.set_register(11, proof_ptr);
+    host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, vm)
+        .map(|gas| (gas, proof_ptr))
+}
+
+fn verify_axt_proof(
+    host: &mut CoreHost,
+    vm: &mut IVM,
+    dsid: DataSpaceId,
+    proof: &axt::ProofBlob,
+) -> Result<u64, VMError> {
+    verify_axt_proof_with_pointer(host, vm, dsid, proof).map(|(gas, _)| gas)
+}
+
+fn use_axt_handle_pointers(
+    host: &mut CoreHost,
+    vm: &mut IVM,
+    handle_ptr: u64,
+    intent_ptr: u64,
+    proof_ptr: u64,
+) -> Result<u64, VMError> {
+    vm.set_register(10, handle_ptr);
+    vm.set_register(11, intent_ptr);
+    vm.set_register(12, proof_ptr);
+    host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, vm)
+}
+
+fn use_axt_handle_at(
+    host: &mut CoreHost,
+    vm: &mut IVM,
+    handle: &AssetHandle,
+    intent: &RemoteSpendIntent,
+    proof_ptr: u64,
+) -> Result<u64, VMError> {
+    let handle_ptr = store_tlv_norito(vm, PointerType::AssetHandle, handle);
+    let intent_ptr = store_tlv_norito(vm, PointerType::NoritoBytes, intent);
+    use_axt_handle_pointers(host, vm, handle_ptr, intent_ptr, proof_ptr)
+}
+
+fn use_axt_handle(
+    host: &mut CoreHost,
+    vm: &mut IVM,
+    handle: &AssetHandle,
+    intent: &RemoteSpendIntent,
+    proof: Option<&axt::ProofBlob>,
+) -> Result<u64, VMError> {
+    let proof_ptr = proof.map_or(0, |proof| {
+        store_tlv_norito(vm, PointerType::ProofBlob, proof)
+    });
+    use_axt_handle_at(host, vm, handle, intent, proof_ptr)
+}
+
+fn standard_handle(
+    authority: &AccountId,
+    dsid: DataSpaceId,
+    lane: LaneId,
+    descriptor: &axt::AxtDescriptor,
+    manifest_root: [u8; 32],
+) -> AssetHandle {
+    AssetHandle {
+        scope: vec!["transfer".into()],
+        subject: HandleSubject {
+            account: authority.to_string(),
+            origin_dsid: Some(dsid),
+        },
+        budget: HandleBudget {
+            remaining: Quantity::from(50_u64),
+            per_use: Some(Quantity::from(50_u64)),
+        },
+        handle_era: 1,
+        sub_nonce: 1,
+        group_binding: GroupBinding {
+            composability_group_id: vec![0; 32],
+            epoch_id: 1,
+        },
+        target_lane: lane,
+        axt_binding: axt::compute_binding(descriptor)
+            .expect("standard descriptor binding")
+            .to_vec(),
+        manifest_view_root: manifest_root.to_vec(),
+        expiry_slot: 10,
+        max_clock_skew_ms: Some(0),
+    }
+}
+
+fn remote_intent(
+    authority: &AccountId,
+    dsid: DataSpaceId,
+    destination: &str,
+    amount: u64,
+) -> RemoteSpendIntent {
+    RemoteSpendIntent {
+        asset_dsid: dsid,
+        op: SpendOp {
+            kind: "transfer".into(),
+            from: authority.to_string(),
+            to: destination.into(),
+            amount: Some(Quantity::from(amount)),
+        },
+    }
+}
+
+fn standard_intent(authority: &AccountId, dsid: DataSpaceId, amount: u64) -> RemoteSpendIntent {
+    remote_intent(authority, dsid, FIXTURE_MERCHANT_ACCOUNT_LITERAL, amount)
+}
+
+fn model_handle(
+    authority: &AccountId,
+    dsid: DataSpaceId,
+    lane: LaneId,
+    binding: &AxtBinding,
+    manifest_root: [u8; 32],
+    budget: u64,
+    handle_era: u64,
+    sub_nonce: u64,
+    epoch_id: u64,
+    expiry_slot: u64,
+) -> ModelAssetHandle {
+    ModelAssetHandle {
+        scope: vec!["transfer".into()],
+        subject: ModelHandleSubject {
+            account: authority.to_string(),
+            origin_dsid: Some(dsid),
+        },
+        budget: ModelHandleBudget {
+            remaining: Quantity::from(budget),
+            per_use: Some(Quantity::from(budget)),
+        },
+        handle_era,
+        sub_nonce,
+        group_binding: ModelGroupBinding {
+            composability_group_id: vec![0; 32],
+            epoch_id,
+        },
+        target_lane: lane,
+        axt_binding: binding.clone(),
+        manifest_view_root: manifest_root,
+        expiry_slot,
+        max_clock_skew_ms: Some(0),
+    }
+}
+
+fn model_intent(
+    authority: &AccountId,
+    dsid: DataSpaceId,
+    destination: &str,
+    amount: u64,
+) -> ModelRemoteSpendIntent {
+    ModelRemoteSpendIntent {
+        asset_dsid: dsid,
+        op: ModelSpendOp {
+            kind: "transfer".into(),
+            from: authority.to_string(),
+            to: destination.into(),
+            amount: Some(Quantity::from(amount)),
+        },
+    }
+}
+
+fn model_handle_fragment(
+    handle: ModelAssetHandle,
+    intent: ModelRemoteSpendIntent,
+    amount: u64,
+) -> AxtHandleFragment {
+    AxtHandleFragment {
+        handle,
+        intent,
+        proof: None,
+        amount: Some(Quantity::from(amount)),
+        amount_commitment: None,
+    }
+}
+
+fn model_envelope(
+    descriptor: &axt::AxtDescriptor,
+    lane: LaneId,
+    binding: &AxtBinding,
+    proof_dsid: DataSpaceId,
+    proof: iroha_data_model::nexus::ProofBlob,
+    handle: AxtHandleFragment,
+) -> AxtEnvelopeRecord {
+    AxtEnvelopeRecord {
+        binding: binding.clone(),
+        lane,
+        descriptor: AxtDescriptor {
+            dsids: descriptor.dsids.clone(),
+            touches: descriptor
+                .touches
+                .iter()
+                .map(|touch| AxtTouchSpec {
+                    dsid: touch.dsid,
+                    read: touch.read.clone(),
+                    write: touch.write.clone(),
+                })
+                .collect(),
+        },
+        touches: descriptor
+            .touches
+            .iter()
+            .map(|touch| iroha_data_model::nexus::AxtTouchFragment {
+                dsid: touch.dsid,
+                manifest: iroha_data_model::nexus::TouchManifest {
+                    read: touch.read.clone(),
+                    write: touch.write.clone(),
+                },
+            })
+            .collect(),
+        proofs: vec![iroha_data_model::nexus::AxtProofFragment {
+            dsid: proof_dsid,
+            proof,
+        }],
+        handles: vec![handle],
+        commit_height: 1,
+    }
+}
+
 fn abi_asset_handle_from_model(handle: &iroha_data_model::nexus::AssetHandle) -> AssetHandle {
     AssetHandle {
         scope: handle.scope.clone(),
@@ -342,6 +616,38 @@ fn nexus_with_lane_catalog(
     }
 }
 
+fn axt_lane_catalog(dsid: DataSpaceId, alias: &str) -> LaneCatalog {
+    LaneCatalog::new(
+        nonzero!(2_u32),
+        vec![
+            LaneConfig::default(),
+            LaneConfig {
+                id: LaneId::new(1),
+                dataspace_id: dsid,
+                alias: alias.to_owned(),
+                ..LaneConfig::default()
+            },
+        ],
+    )
+    .expect("AXT fixture lane catalog")
+}
+
+fn axt_policy_entry(
+    manifest_root: [u8; 32],
+    target_lane: LaneId,
+    min_handle_era: u64,
+    min_sub_nonce: u64,
+    current_slot: u64,
+) -> AxtPolicyEntry {
+    AxtPolicyEntry {
+        manifest_root,
+        target_lane,
+        min_handle_era,
+        min_sub_nonce,
+        current_slot,
+    }
+}
+
 #[test]
 fn axt_policy_snapshot_refreshes_current_slot() {
     use iroha_core::{
@@ -392,87 +698,31 @@ fn axt_policy_snapshot_refreshes_current_slot() {
 #[test]
 fn core_host_handles_axt_flow() {
     let authority = fixture_authority();
-
     let dsid = DataSpaceId::new(7);
     let manifest_root = [0x21; 32];
     let mut vm = IVM::new(1_000_000);
     let mut host = host_with_policy(authority.clone(), dsid, manifest_root, LaneId::new(0), 5);
-
-    // Prepare descriptor and begin envelope
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm));
-
-    // Provide manifest to match descriptor prefixes
-    let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
-    let manifest = TouchManifest {
-        read: vec!["orders/0".into()],
-        write: vec!["ledger/0".into()],
-    };
-    let manifest_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm));
-
-    // Declare dataspace proof artifact
+    let descriptor = standard_descriptor(dsid);
+    assert_ok_gas!(begin_axt(&mut host, &mut vm, &descriptor));
+    let manifest = touch_manifest(vec!["orders/0".into()], vec!["ledger/0".into()]);
+    assert_ok_gas!(touch_axt(&mut host, &mut vm, dsid, &manifest));
     let proof = proof_blob_for(dsid, manifest_root, vec![0xA5, 0x5A], 25);
-    let proof_ptr = store_tlv_norito(&mut vm, PointerType::ProofBlob, &proof);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, proof_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm));
-
-    // Prepare handle/intents and use handle
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let handle = AssetHandle {
-        scope: vec!["transfer".into()],
-        subject: HandleSubject {
-            account: authority.to_string(),
-            origin_dsid: Some(dsid),
-        },
-        budget: HandleBudget {
-            remaining: Quantity::from(500_u64),
-            per_use: Some(Quantity::from(300_u64)),
-        },
-        handle_era: 1,
-        sub_nonce: 42,
-        group_binding: GroupBinding {
-            composability_group_id: vec![0; 32],
-            epoch_id: 1,
-        },
-        target_lane: LaneId::new(0),
-        axt_binding: binding.to_vec(),
-        manifest_view_root: manifest_root.to_vec(),
-        expiry_slot: 10,
-        max_clock_skew_ms: Some(0),
+    assert_ok_gas!(verify_axt_proof(&mut host, &mut vm, dsid, &proof));
+    let mut handle = standard_handle(&authority, dsid, LaneId::new(0), &descriptor, manifest_root);
+    handle.budget = HandleBudget {
+        remaining: Quantity::from(500_u64),
+        per_use: Some(Quantity::from(300_u64)),
     };
-    let handle_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &handle);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: authority.to_string(),
-            to: FIXTURE_MERCHANT_ACCOUNT_LITERAL.into(),
-            amount: Some(Quantity::from(200_u64)),
-        },
-    };
-    let intent_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &intent);
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm));
-
-    // Commit the envelope
+    handle.sub_nonce = 42;
+    assert_ok_gas!(use_axt_handle(
+        &mut host,
+        &mut vm,
+        &handle,
+        &standard_intent(&authority, dsid, 200),
+        None,
+    ));
     assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_COMMIT, &mut vm));
-
-    // Subsequent operations without an active envelope must fail
+    let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
     vm.set_register(10, ds_ptr);
     vm.set_register(11, 0);
     assert!(matches!(
@@ -489,35 +739,13 @@ fn core_host_rejects_proof_envelope_for_other_dataspace() {
     let manifest_root = [0x31; 32];
     let mut vm = IVM::new(1_000_000);
     let mut host = host_with_policy(authority, dsid, manifest_root, LaneId::new(0), 5);
-
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm));
-
-    let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
-    let manifest = TouchManifest {
-        read: vec!["orders/0".into()],
-        write: vec!["ledger/0".into()],
-    };
-    let manifest_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm));
-
+    let descriptor = standard_descriptor(dsid);
+    assert_ok_gas!(begin_axt(&mut host, &mut vm, &descriptor));
+    let manifest = touch_manifest(vec!["orders/0".into()], vec!["ledger/0".into()]);
+    assert_ok_gas!(touch_axt(&mut host, &mut vm, dsid, &manifest));
     let wrong_proof = proof_blob_for(other_dsid, manifest_root, b"other-dsid".to_vec(), 25);
-    let wrong_proof_ptr = store_tlv_norito(&mut vm, PointerType::ProofBlob, &wrong_proof);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, wrong_proof_ptr);
     assert!(matches!(
-        host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm),
+        verify_axt_proof(&mut host, &mut vm, dsid, &wrong_proof),
         Err(VMError::PermissionDenied)
     ));
     let reject = host
@@ -534,29 +762,10 @@ fn core_host_rejects_fastpq_binding_source_dsid_mismatch() {
     let manifest_root = [0x32; 32];
     let mut vm = IVM::new(1_000_000);
     let mut host = host_with_policy(authority, dsid, manifest_root, LaneId::new(0), 5);
-
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm));
-
-    let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
-    let manifest = TouchManifest {
-        read: vec!["orders/0".into()],
-        write: vec!["ledger/0".into()],
-    };
-    let manifest_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm));
-
+    let descriptor = standard_descriptor(dsid);
+    assert_ok_gas!(begin_axt(&mut host, &mut vm, &descriptor));
+    let manifest = touch_manifest(vec!["orders/0".into()], vec!["ledger/0".into()]);
+    assert_ok_gas!(touch_axt(&mut host, &mut vm, dsid, &manifest));
     let mut proof = proof_blob_for(dsid, manifest_root, b"source-dsid-mismatch".to_vec(), 25);
     let mut envelope: axt::AxtProofEnvelope =
         norito::decode_from_bytes(&proof.payload).expect("decode proof envelope");
@@ -567,11 +776,8 @@ fn core_host_rejects_fastpq_binding_source_dsid_mismatch() {
         .source_dsid = dsid.as_u64() + 1;
     proof.payload = norito::to_bytes(&envelope).expect("re-encode mutated proof envelope");
 
-    let proof_ptr = store_tlv_norito(&mut vm, PointerType::ProofBlob, &proof);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, proof_ptr);
     assert!(matches!(
-        host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm),
+        verify_axt_proof(&mut host, &mut vm, dsid, &proof),
         Err(VMError::PermissionDenied)
     ));
     let reject = host
@@ -589,74 +795,27 @@ fn axt_policy_reject_exposes_context() {
     let manifest_root = [0x33; 32];
     let snapshot = make_policy_snapshot(dsid, manifest_root, lane, 1, 1, 4);
     let mut vm = IVM::new(50_000);
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
+    let descriptor = standard_descriptor(dsid);
     let mut host = CoreHost::new(authority.clone())
         .with_axt_policy_snapshot(&snapshot)
         .expect("fixture AXT policy snapshot should be canonical");
-
-    // Begin envelope and record a touch for the dataspace.
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm));
-    let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
-    let manifest = TouchManifest {
-        read: vec!["orders/0".into()],
-        write: vec!["ledger/0".into()],
+    let manifest = touch_manifest(vec!["orders/0".into()], vec!["ledger/0".into()]);
+    assert_ok_gas!(begin_axt(&mut host, &mut vm, &descriptor));
+    assert_ok_gas!(touch_axt(&mut host, &mut vm, dsid, &manifest));
+    let mut handle = standard_handle(&authority, dsid, lane, &descriptor, manifest_root);
+    handle.budget = HandleBudget {
+        remaining: Quantity::from(10_u64),
+        per_use: Some(Quantity::from(10_u64)),
     };
-    let manifest_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm));
-
-    // Build a handle with a mismatched manifest root to trigger a policy rejection.
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let handle = AssetHandle {
-        scope: vec!["transfer".into()],
-        subject: HandleSubject {
-            account: authority.to_string(),
-            origin_dsid: Some(dsid),
-        },
-        budget: HandleBudget {
-            remaining: Quantity::from(10_u64),
-            per_use: Some(Quantity::from(10_u64)),
-        },
-        handle_era: 1,
-        sub_nonce: 1,
-        group_binding: GroupBinding {
-            composability_group_id: vec![0xAA],
-            epoch_id: 1,
-        },
-        target_lane: lane,
-        axt_binding: binding.to_vec(),
-        manifest_view_root: vec![0xBA; 32],
-        expiry_slot: 5,
-        max_clock_skew_ms: None,
-    };
-    let model_handle = handle.clone();
-    let handle_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &model_handle);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: authority.to_string(),
-            to: authority.to_string(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
-    let intent_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &intent);
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
+    handle.group_binding.composability_group_id = vec![0xAA];
+    handle.manifest_view_root = vec![0xBA; 32];
+    handle.expiry_slot = 5;
+    handle.max_clock_skew_ms = None;
+    let mut intent = standard_intent(&authority, dsid, 1);
+    intent.op.to = authority.to_string();
 
     assert_eq!(
-        host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm),
+        use_axt_handle(&mut host, &mut vm, &handle, &intent, None),
         Err(VMError::PermissionDenied)
     );
     let context = host
@@ -692,72 +851,18 @@ fn axt_handle_allows_configured_clock_skew_window() {
         .with_axt_policy_snapshot(&snapshot)
         .expect("fixture AXT policy snapshot should be canonical");
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm));
-
-    let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
-    let manifest = TouchManifest {
-        read: vec!["orders/".into()],
-        write: vec!["ledger/".into()],
-    };
-    let manifest_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm));
+    let descriptor = standard_descriptor(dsid);
+    assert_ok_gas!(begin_axt(&mut host, &mut vm, &descriptor));
+    let manifest = touch_manifest(vec!["orders/".into()], vec!["ledger/".into()]);
+    assert_ok_gas!(touch_axt(&mut host, &mut vm, dsid, &manifest));
 
     let proof = proof_blob_for(dsid, manifest_root, vec![0xE5], 10);
-    let proof_ptr = store_tlv_norito(&mut vm, PointerType::ProofBlob, &proof);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, proof_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm));
-
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let handle = AssetHandle {
-        scope: vec!["transfer".into()],
-        subject: HandleSubject {
-            account: authority.to_string(),
-            origin_dsid: Some(dsid),
-        },
-        budget: HandleBudget {
-            remaining: Quantity::from(50_u64),
-            per_use: Some(Quantity::from(50_u64)),
-        },
-        handle_era: 1,
-        sub_nonce: 1,
-        group_binding: GroupBinding {
-            composability_group_id: vec![0; 32],
-            epoch_id: 1,
-        },
-        target_lane: LaneId::new(0),
-        axt_binding: binding.to_vec(),
-        manifest_view_root: manifest_root.to_vec(),
-        expiry_slot: 10,
-        max_clock_skew_ms: Some(5),
-    };
-    let handle_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &handle);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: authority.to_string(),
-            to: FIXTURE_VENDOR_ACCOUNT_LITERAL.into(),
-            amount: Some(Quantity::from(25_u64)),
-        },
-    };
-    let intent_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &intent);
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm));
+    assert_ok_gas!(verify_axt_proof(&mut host, &mut vm, dsid, &proof));
+    let mut handle = standard_handle(&authority, dsid, LaneId::new(0), &descriptor, manifest_root);
+    handle.max_clock_skew_ms = Some(5);
+    let mut intent = standard_intent(&authority, dsid, 25);
+    intent.op.to = FIXTURE_VENDOR_ACCOUNT_LITERAL.into();
+    assert_ok_gas!(use_axt_handle(&mut host, &mut vm, &handle, &intent, None));
 }
 
 #[test]
@@ -780,67 +885,17 @@ fn axt_handle_rejects_clock_skew_above_config() {
         .with_axt_policy_snapshot(&snapshot)
         .expect("fixture AXT policy snapshot should be canonical");
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm));
-
-    let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
-    let manifest = TouchManifest {
-        read: vec!["orders/".into()],
-        write: vec!["ledger/".into()],
-    };
-    let manifest_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm));
-
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let handle = AssetHandle {
-        scope: vec!["transfer".into()],
-        subject: HandleSubject {
-            account: authority.to_string(),
-            origin_dsid: Some(dsid),
-        },
-        budget: HandleBudget {
-            remaining: Quantity::from(50_u64),
-            per_use: Some(Quantity::from(50_u64)),
-        },
-        handle_era: 1,
-        sub_nonce: 1,
-        group_binding: GroupBinding {
-            composability_group_id: vec![0; 32],
-            epoch_id: 1,
-        },
-        target_lane: LaneId::new(0),
-        axt_binding: binding.to_vec(),
-        manifest_view_root: manifest_root.to_vec(),
-        expiry_slot: 50,
-        max_clock_skew_ms: Some(20),
-    };
-    let handle_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &handle);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: authority.to_string(),
-            to: FIXTURE_VENDOR_ACCOUNT_LITERAL.into(),
-            amount: Some(Quantity::from(25_u64)),
-        },
-    };
-    let intent_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &intent);
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
+    let descriptor = standard_descriptor(dsid);
+    assert_ok_gas!(begin_axt(&mut host, &mut vm, &descriptor));
+    let manifest = touch_manifest(vec!["orders/".into()], vec!["ledger/".into()]);
+    assert_ok_gas!(touch_axt(&mut host, &mut vm, dsid, &manifest));
+    let mut handle = standard_handle(&authority, dsid, LaneId::new(0), &descriptor, manifest_root);
+    handle.expiry_slot = 50;
+    handle.max_clock_skew_ms = Some(20);
+    let mut intent = standard_intent(&authority, dsid, 25);
+    intent.op.to = FIXTURE_VENDOR_ACCOUNT_LITERAL.into();
     assert!(matches!(
-        host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm),
+        use_axt_handle(&mut host, &mut vm, &handle, &intent, None),
         Err(VMError::PermissionDenied)
     ));
 }
@@ -851,25 +906,14 @@ fn axt_replay_ledger_persists_through_kura_replay() {
 
     use iroha_core::block::{BlockBuilder, ValidBlock};
     use iroha_crypto::HashOf;
-    use iroha_data_model::{
-        nexus::{
-            AssetHandle as ModelAssetHandle, AxtEnvelopeRecord as ModelAxtEnvelopeRecord,
-            AxtHandleFragment as ModelAxtHandleFragment, AxtHandleReplayKey,
-            AxtProofFragment as ModelAxtProofFragment, AxtTouchFragment as ModelAxtTouchFragment,
-            GroupBinding as ModelGroupBinding, HandleBudget as ModelHandleBudget,
-            HandleSubject as ModelHandleSubject, RemoteSpendIntent as ModelRemoteSpendIntent,
-            SpendOp as ModelSpendOp, TouchManifest as ModelTouchManifest,
-        },
-        peer::PeerId,
-        transaction::TransactionEntrypoint,
-    };
+    use iroha_data_model::{peer::PeerId, transaction::TransactionEntrypoint};
     use iroha_test_samples::SAMPLE_GENESIS_ACCOUNT_KEYPAIR;
 
     ensure_alias_resolver();
 
     let authority = fixture_authority();
     let dsid = DataSpaceId::new(99);
-    let lane = LaneId::new(0);
+    let lane = LaneId::new(1);
     let manifest_root = [0x58; 32];
 
     let genesis_account = iroha_data_model::account::AccountId::new(
@@ -881,113 +925,43 @@ fn axt_replay_ledger_persists_through_kura_replay() {
 
     let world = World::with([genesis_domain], [genesis_account_value], []);
 
-    let lane_meta = LaneConfig {
-        id: lane,
-        dataspace_id: dsid,
-        alias: "primary".to_owned(),
-        description: None,
-        visibility: LaneVisibility::Public,
-        lane_type: None,
-        governance: None,
-        settlement: None,
-        storage: LaneStorageProfile::FullReplica,
-        proof_scheme: DaProofScheme::default(),
-        metadata: BTreeMap::new(),
-    };
-    let lane_catalog = LaneCatalog::new(nonzero!(1_u32), vec![lane_meta]).expect("catalog");
-    let nexus = nexus_with_lane_catalog(lane_catalog);
+    let mut nexus = nexus_with_lane_catalog(axt_lane_catalog(dsid, "kura-replay"));
+    nexus.configured_lane_catalog = nexus.lane_catalog.clone();
 
-    let kura = Kura::blank_kura_for_testing();
     let query = LiveQueryStore::start_test();
-    let mut state = State::new_for_testing(world, Arc::clone(&kura), query);
-    state
-        .set_nexus(nexus.clone())
-        .expect("apply Nexus catalog for AXT tests");
-    state.set_axt_policy(
-        dsid,
-        AxtPolicyEntry {
-            manifest_root,
-            target_lane: lane,
-            min_handle_era: 1,
-            min_sub_nonce: 1,
-            current_slot: 0,
-        },
-    );
+    let mut state = State::new_with_pre_genesis_nexus_for_testing(world, nexus.clone(), query);
+    let kura = state.kura_handle_for_testing();
+    state.set_axt_policy(dsid, axt_policy_entry(manifest_root, lane, 1, 1, 0));
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders/replay".into()],
-            write: vec!["ledger/replay".into()],
-        }],
-    };
-    let binding_bytes = axt::compute_binding(&descriptor).expect("binding");
-    let binding = iroha_data_model::nexus::AxtBinding::new(binding_bytes);
-    let envelope = ModelAxtEnvelopeRecord {
-        binding,
+    let descriptor = single_dataspace_descriptor(
+        dsid,
+        vec!["orders/replay".into()],
+        vec!["ledger/replay".into()],
+    );
+    let binding = AxtBinding::new(axt::compute_binding(&descriptor).expect("binding"));
+    let envelope = model_envelope(
+        &descriptor,
         lane,
-        descriptor: iroha_data_model::nexus::AxtDescriptor {
-            dsids: descriptor.dsids.clone(),
-            touches: descriptor
-                .touches
-                .iter()
-                .map(|t| iroha_data_model::nexus::AxtTouchSpec {
-                    dsid: t.dsid,
-                    read: t.read.clone(),
-                    write: t.write.clone(),
-                })
-                .collect(),
-        },
-        touches: vec![ModelAxtTouchFragment {
-            dsid,
-            manifest: ModelTouchManifest {
-                read: vec!["orders/replay".into()],
-                write: vec!["ledger/replay".into()],
-            },
-        }],
-        proofs: vec![ModelAxtProofFragment {
-            dsid,
-            proof: model_proof_blob_for(dsid, manifest_root, b"kura-replay", 10_000),
-        }],
-        handles: vec![ModelAxtHandleFragment {
-            handle: ModelAssetHandle {
-                scope: vec!["transfer".into()],
-                subject: ModelHandleSubject {
-                    account: authority.to_string(),
-                    origin_dsid: Some(dsid),
-                },
-                budget: ModelHandleBudget {
-                    remaining: Quantity::from(50_u64),
-                    per_use: Some(Quantity::from(50_u64)),
-                },
-                handle_era: 2,
-                sub_nonce: 5,
-                group_binding: ModelGroupBinding {
-                    composability_group_id: vec![0; 32],
-                    epoch_id: 2,
-                },
-                target_lane: lane,
-                axt_binding: binding,
-                manifest_view_root: manifest_root,
-                expiry_slot: 10_000,
-                max_clock_skew_ms: Some(0),
-            },
-            intent: ModelRemoteSpendIntent {
-                asset_dsid: dsid,
-                op: ModelSpendOp {
-                    kind: "transfer".into(),
-                    from: authority.to_string(),
-                    to: FIXTURE_MERCHANT_ACCOUNT_LITERAL.into(),
-                    amount: Some(Quantity::from(10_u64)),
-                },
-            },
-            proof: None,
-            amount: Some(Quantity::from(10_u64)),
-            amount_commitment: None,
-        }],
-        commit_height: 1,
-    };
+        &binding,
+        dsid,
+        model_proof_blob_for(dsid, manifest_root, b"kura-replay", 10_000),
+        model_handle_fragment(
+            model_handle(
+                &authority,
+                dsid,
+                lane,
+                &binding,
+                manifest_root,
+                50,
+                2,
+                5,
+                2,
+                10_000,
+            ),
+            model_intent(&authority, dsid, FIXTURE_MERCHANT_ACCOUNT_LITERAL, 10),
+            10,
+        ),
+    );
 
     let snapshot = state.view().axt_policy_snapshot();
     let entry_hashes: Vec<HashOf<TransactionEntrypoint>> = Vec::new();
@@ -1027,20 +1001,23 @@ fn axt_replay_ledger_persists_through_kura_replay() {
         World::with([genesis_domain], [genesis_account_value], [])
     };
     let replay_query = LiveQueryStore::start_test();
-    let mut replay_state = State::new_for_testing(replay_world, Arc::clone(&kura), replay_query);
+    let mut replay_state = State::try_new_with_chain_with_default_telemetry(
+        replay_world,
+        Arc::clone(&kura),
+        replay_query,
+        ChainId::from("00000000-0000-0000-0000-000000000000"),
+    )
+    .expect("reconstruct replay state");
     replay_state
-        .set_nexus(nexus)
+        .prepare_configured_primary_geometry_anchor(&nexus.configured_lane_catalog)
+        .expect("anchor configured primary during replay");
+    replay_state
+        .restore_kura_lane_segments_before_startup_replay()
+        .expect("restore configured primary before replay");
+    replay_state
+        .set_nexus_from_config(nexus)
         .expect("apply Nexus catalog during replay");
-    replay_state.set_axt_policy(
-        dsid,
-        AxtPolicyEntry {
-            manifest_root,
-            target_lane: lane,
-            min_handle_era: 1,
-            min_sub_nonce: 1,
-            current_slot: 0,
-        },
-    );
+    replay_state.set_axt_policy(dsid, axt_policy_entry(manifest_root, lane, 1, 1, 0));
 
     let mut replay_block = replay_state.block(committed.as_ref().header());
     let _ = replay_block.apply_without_execution(&committed, vec![peer_id.clone()]);
@@ -1072,65 +1049,13 @@ fn axt_replay_ledger_persists_through_kura_replay() {
     let mut host = CoreHost::from_state(authority.clone(), &replay_state)
         .expect("replayed fixture state should produce a valid CoreHost");
 
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm)
-        .expect("begin");
+    let manifest = touch_manifest(vec!["orders/replay".into()], vec!["ledger/replay".into()]);
+    begin_axt(&mut host, &mut vm, &descriptor).expect("begin");
+    touch_axt(&mut host, &mut vm, dsid, &manifest).expect("touch");
 
-    let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
-    let manifest = TouchManifest {
-        read: vec!["orders/replay".into()],
-        write: vec!["ledger/replay".into()],
-    };
-    let manifest_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm)
-        .expect("touch");
-
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: authority.to_string(),
-            to: FIXTURE_MERCHANT_ACCOUNT_LITERAL.into(),
-            amount: Some(Quantity::from(5_u64)),
-        },
-    };
-    let replay_handle = AssetHandle {
-        scope: envelope.handles[0].handle.scope.clone(),
-        subject: HandleSubject {
-            account: envelope.handles[0].handle.subject.account.clone(),
-            origin_dsid: envelope.handles[0].handle.subject.origin_dsid,
-        },
-        budget: HandleBudget {
-            remaining: envelope.handles[0].handle.budget.remaining.clone(),
-            per_use: envelope.handles[0].handle.budget.per_use.clone(),
-        },
-        handle_era: envelope.handles[0].handle.handle_era,
-        sub_nonce: envelope.handles[0].handle.sub_nonce,
-        group_binding: GroupBinding {
-            composability_group_id: envelope.handles[0]
-                .handle
-                .group_binding
-                .composability_group_id
-                .clone(),
-            epoch_id: envelope.handles[0].handle.group_binding.epoch_id,
-        },
-        target_lane: envelope.handles[0].handle.target_lane,
-        axt_binding: envelope.handles[0].handle.axt_binding.as_bytes().to_vec(),
-        manifest_view_root: envelope.handles[0].handle.manifest_view_root.to_vec(),
-        expiry_slot: envelope.handles[0].handle.expiry_slot,
-        max_clock_skew_ms: envelope.handles[0].handle.max_clock_skew_ms,
-    };
-    let handle_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &replay_handle);
-    let intent_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &intent);
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
-
-    let err = host
-        .syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm)
+    let intent = standard_intent(&authority, dsid, 5);
+    let replay_handle = abi_asset_handle_from_model(&envelope.handles[0].handle);
+    let err = use_axt_handle(&mut host, &mut vm, &replay_handle, &intent, None)
         .expect_err("replay should be rejected after kura replay");
     assert!(matches!(err, VMError::PermissionDenied));
     let reject = host.take_axt_reject_for_tests().expect("reject context");
@@ -1155,52 +1080,27 @@ fn axt_replay_ledger_rejects_reuse_after_restart() {
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();
     let mut state = State::new_for_testing(World::new(), kura, query_handle);
-    state.set_axt_policy(
-        dsid,
-        AxtPolicyEntry {
-            manifest_root,
-            target_lane: lane,
-            min_handle_era: 1,
-            min_sub_nonce: 1,
-            current_slot: 0,
-        },
-    );
+    state.set_axt_policy(dsid, axt_policy_entry(manifest_root, lane, 1, 1, 0));
 
     let binding = AxtBinding::new([0xBE; 32]);
+    let handle = model_handle(
+        &authority,
+        dsid,
+        lane,
+        &binding,
+        manifest_root,
+        10,
+        1,
+        1,
+        1,
+        50,
+    );
     let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 25, 0);
     let mut block = state.block(header);
     {
-        use iroha_data_model::nexus::{
-            AssetHandle as ModelAssetHandle, GroupBinding as ModelGroupBinding,
-            HandleBudget as ModelHandleBudget, HandleSubject as ModelHandleSubject,
-            RemoteSpendIntent as ModelRemoteSpendIntent, SpendOp as ModelSpendOp,
-        };
         let mut stx = block.transaction();
-
-        let handle = ModelAssetHandle {
-            scope: vec!["transfer".into()],
-            subject: ModelHandleSubject {
-                account: authority.to_string(),
-                origin_dsid: Some(dsid),
-            },
-            budget: ModelHandleBudget {
-                remaining: Quantity::from(10_u64),
-                per_use: Some(Quantity::from(10_u64)),
-            },
-            handle_era: 1,
-            sub_nonce: 1,
-            group_binding: ModelGroupBinding {
-                composability_group_id: vec![0; 32],
-                epoch_id: 1,
-            },
-            target_lane: lane,
-            axt_binding: binding,
-            manifest_view_root: manifest_root,
-            expiry_slot: 50,
-            max_clock_skew_ms: Some(0),
-        };
         let envelope = AxtEnvelopeRecord {
-            binding,
+            binding: binding.clone(),
             lane,
             descriptor: AxtDescriptor {
                 dsids: vec![dsid],
@@ -1212,21 +1112,11 @@ fn axt_replay_ledger_rejects_reuse_after_restart() {
             },
             touches: Vec::new(),
             proofs: Vec::new(),
-            handles: vec![AxtHandleFragment {
-                handle: handle.clone(),
-                intent: ModelRemoteSpendIntent {
-                    asset_dsid: dsid,
-                    op: ModelSpendOp {
-                        kind: "transfer".into(),
-                        from: authority.to_string(),
-                        to: FIXTURE_VENDOR_ACCOUNT_LITERAL.into(),
-                        amount: Some(Quantity::from(5_u64)),
-                    },
-                },
-                proof: None,
-                amount: Some(Quantity::from(5_u64)),
-                amount_commitment: None,
-            }],
+            handles: vec![model_handle_fragment(
+                handle.clone(),
+                model_intent(&authority, dsid, FIXTURE_VENDOR_ACCOUNT_LITERAL, 5),
+                5,
+            )],
             commit_height: 1,
         };
         stx.record_axt_envelope(envelope);
@@ -1234,81 +1124,23 @@ fn axt_replay_ledger_rejects_reuse_after_restart() {
     }
     block.commit().expect("commit replay ledger setup");
 
-    state.set_axt_policy(
-        dsid,
-        AxtPolicyEntry {
-            manifest_root,
-            target_lane: lane,
-            min_handle_era: 1,
-            min_sub_nonce: 1,
-            current_slot: 0,
-        },
-    );
+    state.set_axt_policy(dsid, axt_policy_entry(manifest_root, lane, 1, 1, 0));
 
     let mut vm = IVM::new(10_000);
     let mut host = CoreHost::from_state(authority.clone(), &state)
         .expect("fixture state should produce a valid CoreHost");
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: Vec::new(),
-            write: Vec::new(),
-        }],
-    };
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm));
+    let descriptor = single_dataspace_descriptor(dsid, Vec::new(), Vec::new());
+    assert_ok_gas!(begin_axt(&mut host, &mut vm, &descriptor));
 
-    let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
-    let manifest = TouchManifest {
-        read: Vec::new(),
-        write: Vec::new(),
-    };
-    let manifest_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm));
+    let manifest = touch_manifest(Vec::new(), Vec::new());
+    assert_ok_gas!(touch_axt(&mut host, &mut vm, dsid, &manifest));
 
-    let handle = AssetHandle {
-        scope: vec!["transfer".into()],
-        subject: HandleSubject {
-            account: authority.to_string(),
-            origin_dsid: Some(dsid),
-        },
-        budget: HandleBudget {
-            remaining: Quantity::from(10_u64),
-            per_use: Some(Quantity::from(10_u64)),
-        },
-        handle_era: 1,
-        sub_nonce: 1,
-        group_binding: GroupBinding {
-            composability_group_id: vec![0; 32],
-            epoch_id: 1,
-        },
-        target_lane: lane,
-        axt_binding: binding.as_bytes().to_vec(),
-        manifest_view_root: manifest_root.to_vec(),
-        expiry_slot: 50,
-        max_clock_skew_ms: Some(0),
-    };
-    let handle_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &handle);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: authority.to_string(),
-            to: FIXTURE_VENDOR_ACCOUNT_LITERAL.into(),
-            amount: Some(Quantity::from(5_u64)),
-        },
-    };
-    let intent_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &intent);
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
+    let handle = abi_asset_handle_from_model(&handle);
+    let mut intent = standard_intent(&authority, dsid, 5);
+    intent.op.to = FIXTURE_VENDOR_ACCOUNT_LITERAL.into();
 
-    let result = host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm);
+    let result = use_axt_handle(&mut host, &mut vm, &handle, &intent, None);
     assert_eq!(result, Err(ivm::VMError::PermissionDenied));
     let reject = host
         .take_axt_reject_for_tests()
@@ -1337,52 +1169,27 @@ fn axt_replay_ledger_prunes_expired_entries_on_slot_rollover() {
     let mut state = State::new_for_testing(World::new(), kura, query_handle);
     state.nexus.get_mut().axt.replay_retention_slots =
         NonZeroU64::new(1).expect("non-zero retention");
-    state.set_axt_policy(
-        dsid,
-        AxtPolicyEntry {
-            manifest_root,
-            target_lane: lane,
-            min_handle_era: 1,
-            min_sub_nonce: 1,
-            current_slot: 0,
-        },
-    );
+    state.set_axt_policy(dsid, axt_policy_entry(manifest_root, lane, 1, 1, 0));
 
     let binding = AxtBinding::new([0xCD; 32]);
     let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 1, 0);
     let mut block = state.block(header);
     {
-        use iroha_data_model::nexus::{
-            AssetHandle as ModelAssetHandle, GroupBinding as ModelGroupBinding,
-            HandleBudget as ModelHandleBudget, HandleSubject as ModelHandleSubject,
-            RemoteSpendIntent as ModelRemoteSpendIntent, SpendOp as ModelSpendOp,
-        };
         let mut stx = block.transaction();
-
-        let handle = ModelAssetHandle {
-            scope: vec!["transfer".into()],
-            subject: ModelHandleSubject {
-                account: authority.to_string(),
-                origin_dsid: Some(dsid),
-            },
-            budget: ModelHandleBudget {
-                remaining: Quantity::from(5_u64),
-                per_use: Some(Quantity::from(5_u64)),
-            },
-            handle_era: 1,
-            sub_nonce: 1,
-            group_binding: ModelGroupBinding {
-                composability_group_id: vec![0; 32],
-                epoch_id: 1,
-            },
-            target_lane: lane,
-            axt_binding: binding,
-            manifest_view_root: manifest_root,
-            expiry_slot: 2,
-            max_clock_skew_ms: Some(0),
-        };
+        let handle = model_handle(
+            &authority,
+            dsid,
+            lane,
+            &binding,
+            manifest_root,
+            5,
+            1,
+            1,
+            1,
+            2,
+        );
         let envelope = AxtEnvelopeRecord {
-            binding,
+            binding: binding.clone(),
             lane,
             descriptor: AxtDescriptor {
                 dsids: vec![dsid],
@@ -1390,21 +1197,11 @@ fn axt_replay_ledger_prunes_expired_entries_on_slot_rollover() {
             },
             touches: Vec::new(),
             proofs: Vec::new(),
-            handles: vec![AxtHandleFragment {
+            handles: vec![model_handle_fragment(
                 handle,
-                intent: ModelRemoteSpendIntent {
-                    asset_dsid: dsid,
-                    op: ModelSpendOp {
-                        kind: "transfer".into(),
-                        from: authority.to_string(),
-                        to: FIXTURE_VENDOR_ACCOUNT_LITERAL.into(),
-                        amount: Some(Quantity::from(5_u64)),
-                    },
-                },
-                proof: None,
-                amount: Some(Quantity::from(5_u64)),
-                amount_commitment: None,
-            }],
+                model_intent(&authority, dsid, FIXTURE_VENDOR_ACCOUNT_LITERAL, 5),
+                5,
+            )],
             commit_height: 1,
         };
         stx.record_axt_envelope(envelope);
@@ -1441,38 +1238,25 @@ fn axt_replay_ledger_blocks_reuse_after_host_rebuild() {
     let target_lane = LaneId::new(0);
     let manifest_root = [0xAB; 32];
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders/replay".into()],
-            write: vec!["ledger/replay".into()],
-        }],
-    };
-    let binding_bytes = axt::compute_binding(&descriptor).expect("binding");
-
-    let model_handle = iroha_data_model::nexus::AssetHandle {
-        scope: vec!["transfer".into()],
-        subject: iroha_data_model::nexus::HandleSubject {
-            account: authority.to_string(),
-            origin_dsid: Some(dsid),
-        },
-        budget: iroha_data_model::nexus::HandleBudget {
-            remaining: Quantity::from(50_u64),
-            per_use: Some(Quantity::from(50_u64)),
-        },
-        handle_era: 1,
-        sub_nonce: 3,
-        group_binding: iroha_data_model::nexus::GroupBinding {
-            composability_group_id: vec![0; 32],
-            epoch_id: 1,
-        },
+    let descriptor = single_dataspace_descriptor(
+        dsid,
+        vec!["orders/replay".into()],
+        vec!["ledger/replay".into()],
+    );
+    let binding = AxtBinding::new(axt::compute_binding(&descriptor).expect("binding"));
+    let model_handle = model_handle(
+        &authority,
+        dsid,
         target_lane,
-        axt_binding: AxtBinding::new(binding_bytes),
-        manifest_view_root: manifest_root,
-        expiry_slot: 25,
-        max_clock_skew_ms: Some(0),
-    };
+        &binding,
+        manifest_root,
+        50,
+        1,
+        3,
+        1,
+        25,
+    );
+    let model_intent = model_intent(&authority, dsid, FIXTURE_MERCHANT_ACCOUNT_LITERAL, 5);
 
     let kura = Kura::blank_kura_for_testing();
     let query = LiveQueryStore::start_test();
@@ -1490,16 +1274,7 @@ fn axt_replay_ledger_blocks_reuse_after_host_rebuild() {
     *state.nexus.get_mut() = nexus_with_lane_catalog(lane_catalog);
     state.nexus.get_mut().axt.replay_retention_slots =
         NonZeroU64::new(64).expect("retention slots");
-    state.set_axt_policy(
-        dsid,
-        AxtPolicyEntry {
-            manifest_root,
-            target_lane,
-            min_handle_era: 1,
-            min_sub_nonce: 1,
-            current_slot: 0,
-        },
-    );
+    state.set_axt_policy(dsid, axt_policy_entry(manifest_root, target_lane, 1, 1, 0));
 
     let model_descriptor = AxtDescriptor {
         dsids: vec![dsid],
@@ -1509,36 +1284,22 @@ fn axt_replay_ledger_blocks_reuse_after_host_rebuild() {
             write: vec!["ledger/replay".into()],
         }],
     };
-    let binding = AxtBinding::new(binding_bytes);
     let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 5, 0);
     let mut block = state.block(header);
     {
-        use iroha_data_model::nexus::{
-            RemoteSpendIntent as ModelRemoteSpendIntent, SpendOp as ModelSpendOp,
-        };
         let mut stx = block.transaction();
         stx.current_lane_id = Some(target_lane);
         stx.record_axt_envelope(AxtEnvelopeRecord {
-            binding,
+            binding: binding.clone(),
             lane: target_lane,
             descriptor: model_descriptor,
             touches: Vec::new(),
             proofs: Vec::new(),
-            handles: vec![AxtHandleFragment {
-                handle: model_handle.clone(),
-                intent: ModelRemoteSpendIntent {
-                    asset_dsid: dsid,
-                    op: ModelSpendOp {
-                        kind: "transfer".into(),
-                        from: authority.to_string(),
-                        to: FIXTURE_MERCHANT_ACCOUNT_LITERAL.into(),
-                        amount: Some(Quantity::from(5_u64)),
-                    },
-                },
-                proof: None,
-                amount: Some(Quantity::from(5_u64)),
-                amount_commitment: None,
-            }],
+            handles: vec![model_handle_fragment(
+                model_handle.clone(),
+                model_intent.clone(),
+                5,
+            )],
             commit_height: 1,
         });
         stx.apply();
@@ -1549,42 +1310,17 @@ fn axt_replay_ledger_blocks_reuse_after_host_rebuild() {
         .expect("fixture state should produce a valid CoreHost");
     let mut vm = IVM::new(1_000_000);
 
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm));
-
-    let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
-    let manifest = TouchManifest {
-        read: vec!["orders/replay".into()],
-        write: vec!["ledger/replay".into()],
-    };
-    let manifest_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm));
-
+    let manifest = touch_manifest(vec!["orders/replay".into()], vec!["ledger/replay".into()]);
     let proof = proof_blob_for(dsid, manifest_root, vec![0xAA, 0x55], 40);
-    let proof_ptr = store_tlv_norito(&mut vm, PointerType::ProofBlob, &proof);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, proof_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm));
+    let handle = abi_asset_handle_from_model(&model_handle);
+    assert_ok_gas!(begin_axt(&mut host, &mut vm, &descriptor));
+    assert_ok_gas!(touch_axt(&mut host, &mut vm, dsid, &manifest));
+    assert_ok_gas!(verify_axt_proof(&mut host, &mut vm, dsid, &proof));
 
-    let intent = iroha_data_model::nexus::RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: iroha_data_model::nexus::SpendOp {
-            kind: "transfer".into(),
-            from: authority.to_string(),
-            to: FIXTURE_MERCHANT_ACCOUNT_LITERAL.into(),
-            amount: Some(Quantity::from(5_u64)),
-        },
-    };
-    let handle_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &model_handle);
-    let intent_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &intent);
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
-
-    let reuse_result = host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm);
+    let model_handle_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &model_handle);
+    let model_intent_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &model_intent);
+    let reuse_result =
+        use_axt_handle_pointers(&mut host, &mut vm, model_handle_ptr, model_intent_ptr, 0);
     if let Err(err @ (VMError::PermissionDenied | VMError::NoritoInvalid)) = reuse_result {
         if let Some(context) = host.take_axt_reject_for_tests() {
             assert_eq!(context.reason, AxtRejectReason::ReplayCache);
@@ -1610,56 +1346,13 @@ fn axt_replay_ledger_blocks_reuse_after_host_rebuild() {
         .expect("fixture state should produce a valid CoreHost");
     let mut vm = IVM::new(1_000_000);
 
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm));
-
-    let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
-    let manifest = TouchManifest {
-        read: vec!["orders/replay".into()],
-        write: vec!["ledger/replay".into()],
-    };
-    let manifest_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm));
-
-    let proof = proof_blob_for(dsid, manifest_root, vec![0xAA, 0x55], 40);
-    let proof_ptr = store_tlv_norito(&mut vm, PointerType::ProofBlob, &proof);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, proof_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm));
-
-    let handle = AssetHandle {
-        scope: model_handle.scope.clone(),
-        subject: HandleSubject {
-            account: model_handle.subject.account.clone(),
-            origin_dsid: model_handle.subject.origin_dsid,
-        },
-        budget: HandleBudget {
-            remaining: model_handle.budget.remaining,
-            per_use: model_handle.budget.per_use,
-        },
-        handle_era: model_handle.handle_era,
-        sub_nonce: model_handle.sub_nonce,
-        group_binding: GroupBinding {
-            composability_group_id: model_handle.group_binding.composability_group_id.clone(),
-            epoch_id: model_handle.group_binding.epoch_id,
-        },
-        target_lane: model_handle.target_lane,
-        axt_binding: model_handle.axt_binding.as_bytes().to_vec(),
-        manifest_view_root: model_handle.manifest_view_root.to_vec(),
-        expiry_slot: model_handle.expiry_slot,
-        max_clock_skew_ms: model_handle.max_clock_skew_ms,
-    };
+    assert_ok_gas!(begin_axt(&mut host, &mut vm, &descriptor));
+    assert_ok_gas!(touch_axt(&mut host, &mut vm, dsid, &manifest));
+    assert_ok_gas!(verify_axt_proof(&mut host, &mut vm, dsid, &proof));
 
     let handle_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &handle);
-    let intent_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &intent);
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
-
-    let result = host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm);
+    let intent_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &model_intent);
+    let result = use_axt_handle_pointers(&mut host, &mut vm, handle_ptr, intent_ptr, 0);
     assert!(
         matches!(
             result,
@@ -1679,38 +1372,13 @@ fn axt_replay_ledger_blocks_reuse_after_host_rebuild() {
 #[cfg(feature = "app_api")]
 #[test]
 fn axt_replay_ledger_blocks_reuse_after_policy_reset() {
-    use iroha_data_model::nexus::{
-        AssetHandle as ModelAssetHandle, AxtDescriptor as ModelAxtDescriptor,
-        AxtEnvelopeRecord as ModelAxtEnvelopeRecord, AxtHandleFragment as ModelAxtHandleFragment,
-        AxtProofFragment as ModelAxtProofFragment, AxtTouchFragment as ModelAxtTouchFragment,
-        AxtTouchSpec as ModelAxtTouchSpec, GroupBinding as ModelGroupBinding,
-        HandleBudget as ModelHandleBudget, HandleSubject as ModelHandleSubject,
-        RemoteSpendIntent as ModelRemoteSpendIntent, SpendOp as ModelSpendOp,
-        TouchManifest as ModelTouchManifest,
-    };
-
     let authority = fixture_authority();
     let dsid = DataSpaceId::new(45);
-    let lane = LaneId::new(0);
+    let lane = LaneId::new(1);
     let manifest_root = [0x33; 32];
 
     let world = World::new();
-
-    let lane_meta = iroha_data_model::nexus::LaneConfig {
-        id: lane,
-        dataspace_id: dsid,
-        alias: "primary".to_owned(),
-        description: None,
-        visibility: LaneVisibility::Public,
-        lane_type: None,
-        governance: None,
-        settlement: None,
-        storage: LaneStorageProfile::FullReplica,
-        proof_scheme: DaProofScheme::default(),
-        metadata: BTreeMap::new(),
-    };
-    let lane_catalog = LaneCatalog::new(nonzero!(1_u32), vec![lane_meta]).expect("catalog");
-    let nexus = nexus_with_lane_catalog(lane_catalog);
+    let nexus = nexus_with_lane_catalog(axt_lane_catalog(dsid, "policy-reset"));
 
     let kura = Kura::blank_kura_for_testing();
     let query = LiveQueryStore::start_test();
@@ -1718,95 +1386,38 @@ fn axt_replay_ledger_blocks_reuse_after_policy_reset() {
     state
         .set_nexus(nexus)
         .expect("apply Nexus catalog for AXT handle test");
-    state.set_axt_policy(
+    state.set_axt_policy(dsid, axt_policy_entry(manifest_root, lane, 2, 5, 0));
+
+    let descriptor = single_dataspace_descriptor(
         dsid,
-        AxtPolicyEntry {
-            manifest_root,
-            target_lane: lane,
-            min_handle_era: 2,
-            min_sub_nonce: 5,
-            current_slot: 0,
-        },
+        vec!["orders/replay".into()],
+        vec!["ledger/replay".into()],
     );
-
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
+    let binding = AxtBinding::new(axt::compute_binding(&descriptor).expect("binding"));
+    let handle_fragment = model_handle_fragment(
+        model_handle(
+            &authority,
             dsid,
-            read: vec!["orders/replay".into()],
-            write: vec!["ledger/replay".into()],
-        }],
-    };
-    let binding_bytes = axt::compute_binding(&descriptor).expect("binding");
-    let binding = AxtBinding::new(binding_bytes);
-    let touch_fragment = ModelAxtTouchFragment {
-        dsid,
-        manifest: ModelTouchManifest {
-            read: vec!["orders/replay".into()],
-            write: vec!["ledger/replay".into()],
-        },
-    };
-    let proof_fragment = ModelAxtProofFragment {
-        dsid,
-        proof: model_proof_blob_for(dsid, manifest_root, b"policy-reset", 50),
-    };
-    let handle_fragment = ModelAxtHandleFragment {
-        handle: ModelAssetHandle {
-            scope: vec!["transfer".into()],
-            subject: ModelHandleSubject {
-                account: authority.to_string(),
-                origin_dsid: Some(dsid),
-            },
-            budget: ModelHandleBudget {
-                remaining: Quantity::from(50_u64),
-                per_use: Some(Quantity::from(50_u64)),
-            },
-            handle_era: 2,
-            sub_nonce: 5,
-            group_binding: ModelGroupBinding {
-                composability_group_id: vec![0; 32],
-                epoch_id: 2,
-            },
-            target_lane: lane,
-            axt_binding: binding,
-            manifest_view_root: manifest_root,
-            expiry_slot: 100,
-            max_clock_skew_ms: Some(0),
-        },
-        intent: ModelRemoteSpendIntent {
-            asset_dsid: dsid,
-            op: ModelSpendOp {
-                kind: "transfer".into(),
-                from: authority.to_string(),
-                to: FIXTURE_MERCHANT_ACCOUNT_LITERAL.into(),
-                amount: Some(Quantity::from(10_u64)),
-            },
-        },
-        proof: None,
-        amount: Some(Quantity::from(10_u64)),
-        amount_commitment: None,
-    };
-
-    let envelope = ModelAxtEnvelopeRecord {
-        binding,
+            lane,
+            &binding,
+            manifest_root,
+            50,
+            2,
+            5,
+            2,
+            100,
+        ),
+        model_intent(&authority, dsid, FIXTURE_MERCHANT_ACCOUNT_LITERAL, 10),
+        10,
+    );
+    let envelope = model_envelope(
+        &descriptor,
         lane,
-        descriptor: ModelAxtDescriptor {
-            dsids: descriptor.dsids.clone(),
-            touches: descriptor
-                .touches
-                .iter()
-                .map(|t| ModelAxtTouchSpec {
-                    dsid: t.dsid,
-                    read: t.read.clone(),
-                    write: t.write.clone(),
-                })
-                .collect(),
-        },
-        touches: vec![touch_fragment],
-        proofs: vec![proof_fragment],
-        handles: vec![handle_fragment.clone()],
-        commit_height: 1,
-    };
+        &binding,
+        dsid,
+        model_proof_blob_for(dsid, manifest_root, b"policy-reset", 50),
+        handle_fragment.clone(),
+    );
 
     let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(header);
@@ -1816,54 +1427,19 @@ fn axt_replay_ledger_blocks_reuse_after_policy_reset() {
     stx.apply();
     block.commit().expect("commit initial replay envelope");
 
-    state.set_axt_policy(
-        dsid,
-        AxtPolicyEntry {
-            manifest_root,
-            target_lane: lane,
-            min_handle_era: 1,
-            min_sub_nonce: 1,
-            current_slot: 0,
-        },
-    );
+    state.set_axt_policy(dsid, axt_policy_entry(manifest_root, lane, 1, 1, 0));
 
     let mut vm = IVM::new(1_000_000);
     let mut host = CoreHost::from_state(authority.clone(), &state)
         .expect("fixture state should produce a valid CoreHost");
 
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm)
-        .expect("begin");
+    let manifest = touch_manifest(vec!["orders/replay".into()], vec!["ledger/replay".into()]);
+    begin_axt(&mut host, &mut vm, &descriptor).expect("begin");
+    touch_axt(&mut host, &mut vm, dsid, &manifest).expect("touch");
 
-    let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
-    let manifest = TouchManifest {
-        read: vec!["orders/replay".into()],
-        write: vec!["ledger/replay".into()],
-    };
-    let manifest_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm)
-        .expect("touch");
-
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: authority.to_string(),
-            to: FIXTURE_MERCHANT_ACCOUNT_LITERAL.into(),
-            amount: Some(Quantity::from(5_u64)),
-        },
-    };
+    let intent = standard_intent(&authority, dsid, 5);
     let replayed_handle = abi_asset_handle_from_model(&handle_fragment.handle);
-    let handle_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &replayed_handle);
-    let intent_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &intent);
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
-    let err = host
-        .syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm)
+    let err = use_axt_handle(&mut host, &mut vm, &replayed_handle, &intent, None)
         .expect_err("replay should be rejected");
     assert!(matches!(err, VMError::PermissionDenied));
     let reject = host.take_axt_reject_for_tests().expect("reject context");
@@ -1873,16 +1449,6 @@ fn axt_replay_ledger_blocks_reuse_after_policy_reset() {
 #[cfg(feature = "app_api")]
 #[test]
 fn axt_replay_ledger_persists_across_apply_without_execution() {
-    use iroha_data_model::nexus::{
-        AssetHandle as ModelAssetHandle, AxtDescriptor as ModelAxtDescriptor,
-        AxtEnvelopeRecord as ModelAxtEnvelopeRecord, AxtHandleFragment as ModelAxtHandleFragment,
-        AxtProofFragment as ModelAxtProofFragment, AxtTouchFragment as ModelAxtTouchFragment,
-        AxtTouchSpec as ModelAxtTouchSpec, GroupBinding as ModelGroupBinding,
-        HandleBudget as ModelHandleBudget, HandleSubject as ModelHandleSubject,
-        RemoteSpendIntent as ModelRemoteSpendIntent, SpendOp as ModelSpendOp,
-        TouchManifest as ModelTouchManifest,
-    };
-
     let authority = fixture_authority();
     let dsid = DataSpaceId::new(58);
     let lane = LaneId::new(1);
@@ -1890,21 +1456,7 @@ fn axt_replay_ledger_persists_across_apply_without_execution() {
 
     let world = World::new();
 
-    let lane_meta = iroha_data_model::nexus::LaneConfig {
-        id: lane,
-        dataspace_id: dsid,
-        alias: "replayed".to_owned(),
-        description: None,
-        visibility: LaneVisibility::Public,
-        lane_type: None,
-        governance: None,
-        settlement: None,
-        storage: LaneStorageProfile::FullReplica,
-        proof_scheme: DaProofScheme::default(),
-        metadata: BTreeMap::new(),
-    };
-    let lane_catalog = LaneCatalog::new(nonzero!(2_u32), vec![lane_meta]).expect("catalog");
-    let nexus = nexus_with_lane_catalog(lane_catalog);
+    let nexus = nexus_with_lane_catalog(axt_lane_catalog(dsid, "replayed"));
 
     let kura = Kura::blank_kura_for_testing();
     let query = LiveQueryStore::start_test();
@@ -1912,95 +1464,38 @@ fn axt_replay_ledger_persists_across_apply_without_execution() {
     state
         .set_nexus(nexus)
         .expect("apply Nexus catalog for AXT expiry test");
-    state.set_axt_policy(
+    state.set_axt_policy(dsid, axt_policy_entry(manifest_root, lane, 1, 1, 0));
+
+    let descriptor = single_dataspace_descriptor(
         dsid,
-        AxtPolicyEntry {
-            manifest_root,
-            target_lane: lane,
-            min_handle_era: 1,
-            min_sub_nonce: 1,
-            current_slot: 0,
-        },
+        vec!["orders/replayed".into()],
+        vec!["ledger/replayed".into()],
     );
-
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
+    let binding = AxtBinding::new(axt::compute_binding(&descriptor).expect("binding"));
+    let handle_fragment = model_handle_fragment(
+        model_handle(
+            &authority,
             dsid,
-            read: vec!["orders/replayed".into()],
-            write: vec!["ledger/replayed".into()],
-        }],
-    };
-    let binding_bytes = axt::compute_binding(&descriptor).expect("binding");
-    let binding = AxtBinding::new(binding_bytes);
-    let touch_fragment = ModelAxtTouchFragment {
-        dsid,
-        manifest: ModelTouchManifest {
-            read: vec!["orders/replayed".into()],
-            write: vec!["ledger/replayed".into()],
-        },
-    };
-    let proof_fragment = ModelAxtProofFragment {
-        dsid,
-        proof: model_proof_blob_for(dsid, manifest_root, b"apply-without-execution", 200),
-    };
-    let handle_fragment = ModelAxtHandleFragment {
-        handle: ModelAssetHandle {
-            scope: vec!["transfer".into()],
-            subject: ModelHandleSubject {
-                account: authority.to_string(),
-                origin_dsid: Some(dsid),
-            },
-            budget: ModelHandleBudget {
-                remaining: Quantity::from(50_u64),
-                per_use: Some(Quantity::from(50_u64)),
-            },
-            handle_era: 2,
-            sub_nonce: 5,
-            group_binding: ModelGroupBinding {
-                composability_group_id: vec![0; 32],
-                epoch_id: 2,
-            },
-            target_lane: lane,
-            axt_binding: binding,
-            manifest_view_root: manifest_root,
-            expiry_slot: 200,
-            max_clock_skew_ms: Some(0),
-        },
-        intent: ModelRemoteSpendIntent {
-            asset_dsid: dsid,
-            op: ModelSpendOp {
-                kind: "transfer".into(),
-                from: authority.to_string(),
-                to: FIXTURE_MERCHANT_ACCOUNT_LITERAL.into(),
-                amount: Some(Quantity::from(10_u64)),
-            },
-        },
-        proof: None,
-        amount: Some(Quantity::from(10_u64)),
-        amount_commitment: None,
-    };
-
-    let envelope = ModelAxtEnvelopeRecord {
-        binding,
+            lane,
+            &binding,
+            manifest_root,
+            50,
+            2,
+            5,
+            2,
+            200,
+        ),
+        model_intent(&authority, dsid, FIXTURE_MERCHANT_ACCOUNT_LITERAL, 10),
+        10,
+    );
+    let envelope = model_envelope(
+        &descriptor,
         lane,
-        descriptor: ModelAxtDescriptor {
-            dsids: descriptor.dsids.clone(),
-            touches: descriptor
-                .touches
-                .iter()
-                .map(|touch| ModelAxtTouchSpec {
-                    dsid: touch.dsid,
-                    read: touch.read.clone(),
-                    write: touch.write.clone(),
-                })
-                .collect(),
-        },
-        touches: vec![touch_fragment],
-        proofs: vec![proof_fragment],
-        handles: vec![handle_fragment.clone()],
-        commit_height: 1,
-    };
+        &binding,
+        dsid,
+        model_proof_blob_for(dsid, manifest_root, b"apply-without-execution", 200),
+        handle_fragment.clone(),
+    );
 
     let entry_hashes: Vec<HashOf<TransactionEntrypoint>> = Vec::new();
     let signer = checked_keypair();
@@ -2041,69 +1536,32 @@ fn axt_replay_ledger_persists_across_apply_without_execution() {
         committed
             .as_ref()
             .axt_envelopes()
-            .map_or(0, <[ModelAxtEnvelopeRecord]>::len),
+            .map_or(0, <[AxtEnvelopeRecord]>::len),
         envelopes.len(),
         "committed block should retain AXT envelopes for replay"
     );
     let _ = state_block.apply_without_execution(&committed, Vec::new());
     state_block.commit().expect("commit replay ledger");
 
-    state.set_axt_policy(
-        dsid,
-        AxtPolicyEntry {
-            manifest_root,
-            target_lane: lane,
-            min_handle_era: 1,
-            min_sub_nonce: 1,
-            current_slot: 0,
-        },
-    );
+    state.set_axt_policy(dsid, axt_policy_entry(manifest_root, lane, 1, 1, 0));
 
     let mut vm = IVM::new(1_000_000);
     let mut host = CoreHost::from_state(authority.clone(), &state)
         .expect("fixture state should produce a valid CoreHost");
 
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm)
-        .expect("begin");
-
-    let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
-    let manifest = TouchManifest {
-        read: vec!["orders/replayed".into()],
-        write: vec!["ledger/replayed".into()],
-    };
-    let manifest_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm)
-        .expect("touch");
+    let manifest = touch_manifest(
+        vec!["orders/replayed".into()],
+        vec!["ledger/replayed".into()],
+    );
+    begin_axt(&mut host, &mut vm, &descriptor).expect("begin");
+    touch_axt(&mut host, &mut vm, dsid, &manifest).expect("touch");
 
     let proof = proof_blob_for(dsid, manifest_root, vec![0xCC], 180);
-    let proof_ptr = store_tlv_norito(&mut vm, PointerType::ProofBlob, &proof);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, proof_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm)
-        .expect("verify proof");
+    verify_axt_proof(&mut host, &mut vm, dsid, &proof).expect("verify proof");
 
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: authority.to_string(),
-            to: FIXTURE_MERCHANT_ACCOUNT_LITERAL.into(),
-            amount: Some(Quantity::from(10_u64)),
-        },
-    };
+    let intent = standard_intent(&authority, dsid, 10);
     let replayed_handle = abi_asset_handle_from_model(&handle_fragment.handle);
-    let handle_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &replayed_handle);
-    let intent_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &intent);
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
-
-    let err = host
-        .syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm)
+    let err = use_axt_handle(&mut host, &mut vm, &replayed_handle, &intent, None)
         .expect_err("replay should be rejected after resync");
     assert!(matches!(err, VMError::PermissionDenied));
     let reject = host.take_axt_reject_for_tests().expect("reject context");
@@ -2118,45 +1576,18 @@ fn axt_replay_entries_expire_after_retention_window() {
         query::store::LiveQueryStore,
         state::{State, World},
     };
-    use iroha_data_model::nexus::{
-        AssetHandle as ModelAssetHandle, AxtHandleReplayKey, AxtReplayRecord,
-        GroupBinding as ModelGroupBinding, HandleBudget as ModelHandleBudget,
-        HandleSubject as ModelHandleSubject,
-    };
-
     let authority = fixture_authority();
     let dsid = DataSpaceId::new(46);
-    let lane = LaneId::new(0);
+    let lane = LaneId::new(1);
     let manifest_root = [0x55; 32];
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders/ttl".into()],
-            write: vec!["ledger/ttl".into()],
-        }],
-    };
-    let binding_bytes = axt::compute_binding(&descriptor).expect("binding");
-    let binding = AxtBinding::new(binding_bytes);
+    let descriptor =
+        single_dataspace_descriptor(dsid, vec!["orders/ttl".into()], vec!["ledger/ttl".into()]);
+    let binding = AxtBinding::new(axt::compute_binding(&descriptor).expect("binding"));
 
     let world = World::new();
 
-    let lane_meta = LaneConfig {
-        id: lane,
-        dataspace_id: dsid,
-        alias: "primary".to_owned(),
-        description: None,
-        visibility: LaneVisibility::Public,
-        lane_type: None,
-        governance: None,
-        settlement: None,
-        storage: LaneStorageProfile::FullReplica,
-        proof_scheme: DaProofScheme::default(),
-        metadata: BTreeMap::new(),
-    };
-    let lane_catalog = LaneCatalog::new(nonzero!(1_u32), vec![lane_meta]).expect("catalog");
-    let mut nexus = nexus_with_lane_catalog(lane_catalog);
+    let mut nexus = nexus_with_lane_catalog(axt_lane_catalog(dsid, "retention"));
     nexus.axt = iroha_config::parameters::actual::NexusAxt {
         slot_length_ms: nonzero!(1_u64),
         max_clock_skew_ms: 0,
@@ -2172,41 +1603,23 @@ fn axt_replay_entries_expire_after_retention_window() {
         .set_nexus(nexus)
         .expect("apply Nexus catalog for retention test");
     state.prune_axt_replay_ledger_for_tests(5, retention_slots);
-    state.set_axt_policy(
-        dsid,
-        AxtPolicyEntry {
-            manifest_root,
-            target_lane: lane,
-            min_handle_era: 1,
-            min_sub_nonce: 0,
-            current_slot: 10,
-        },
-    );
+    state.set_axt_policy(dsid, axt_policy_entry(manifest_root, lane, 1, 0, 10));
 
     // Seed the replay ledger with a stale entry that should expire once the retention window elapses.
+    let replayed_handle = model_handle(
+        &authority,
+        dsid,
+        lane,
+        &binding,
+        manifest_root,
+        10,
+        1,
+        1,
+        1,
+        50,
+    );
     state.insert_axt_replay_entry_for_tests(
-        AxtHandleReplayKey::from_handle(&ModelAssetHandle {
-            scope: vec!["transfer".into()],
-            subject: ModelHandleSubject {
-                account: authority.to_string(),
-                origin_dsid: Some(dsid),
-            },
-            budget: ModelHandleBudget {
-                remaining: Quantity::from(10_u64),
-                per_use: Some(Quantity::from(10_u64)),
-            },
-            handle_era: 1,
-            sub_nonce: 1,
-            group_binding: ModelGroupBinding {
-                composability_group_id: vec![0; 32],
-                epoch_id: 1,
-            },
-            target_lane: lane,
-            axt_binding: binding,
-            manifest_view_root: manifest_root,
-            expiry_slot: 50,
-            max_clock_skew_ms: Some(0),
-        }),
+        AxtHandleReplayKey::from_handle(&replayed_handle),
         AxtReplayRecord {
             dataspace: dsid,
             used_slot: 1,
@@ -2220,60 +1633,14 @@ fn axt_replay_entries_expire_after_retention_window() {
     let mut host = CoreHost::from_state(authority.clone(), &state)
         .expect("fixture state should produce a valid CoreHost");
 
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm)
-        .expect("begin");
+    let manifest = touch_manifest(vec!["orders/ttl".into()], vec!["ledger/ttl".into()]);
+    begin_axt(&mut host, &mut vm, &descriptor).expect("begin");
+    touch_axt(&mut host, &mut vm, dsid, &manifest).expect("touch");
 
-    let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
-    let manifest = TouchManifest {
-        read: vec!["orders/ttl".into()],
-        write: vec!["ledger/ttl".into()],
-    };
-    let manifest_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm)
-        .expect("touch");
+    let handle = abi_asset_handle_from_model(&replayed_handle);
+    let intent = standard_intent(&authority, dsid, 5);
 
-    let handle = axt::AssetHandle {
-        scope: vec!["transfer".into()],
-        subject: HandleSubject {
-            account: authority.to_string(),
-            origin_dsid: Some(dsid),
-        },
-        budget: HandleBudget {
-            remaining: Quantity::from(10_u64),
-            per_use: Some(Quantity::from(10_u64)),
-        },
-        handle_era: 1,
-        sub_nonce: 1,
-        group_binding: GroupBinding {
-            composability_group_id: vec![0; 32],
-            epoch_id: 1,
-        },
-        target_lane: lane,
-        axt_binding: binding_bytes.to_vec(),
-        manifest_view_root: manifest_root.to_vec(),
-        expiry_slot: 50,
-        max_clock_skew_ms: Some(0),
-    };
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: authority.to_string(),
-            to: FIXTURE_MERCHANT_ACCOUNT_LITERAL.into(),
-            amount: Some(Quantity::from(5_u64)),
-        },
-    };
-    let handle_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &handle);
-    let intent_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &intent);
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
-
-    let result = host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm);
+    let result = use_axt_handle(&mut host, &mut vm, &handle, &intent, None);
     assert!(
         result.is_ok(),
         "handle should be accepted after replay ledger entry expires: {result:?}"
@@ -2304,72 +1671,23 @@ fn axt_commit_enforces_amx_budget() {
         syscalls: Vec::new(),
     });
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm));
+    let descriptor = standard_descriptor(dsid);
+    assert_ok_gas!(begin_axt(&mut host, &mut vm, &descriptor));
 
-    let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
-    let manifest = TouchManifest {
-        read: vec!["orders/0".into()],
-        write: vec!["ledger/0".into()],
-    };
-    let manifest_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm));
+    let manifest = touch_manifest(vec!["orders/0".into()], vec!["ledger/0".into()]);
+    assert_ok_gas!(touch_axt(&mut host, &mut vm, dsid, &manifest));
 
     let proof = proof_blob_for(dsid, manifest_root, vec![0xAB], 20);
-    let proof_ptr = store_tlv_norito(&mut vm, PointerType::ProofBlob, &proof);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, proof_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm));
+    assert_ok_gas!(verify_axt_proof(&mut host, &mut vm, dsid, &proof));
 
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let handle = AssetHandle {
-        scope: vec!["transfer".into()],
-        subject: HandleSubject {
-            account: authority.to_string(),
-            origin_dsid: Some(dsid),
-        },
-        budget: HandleBudget {
-            remaining: Quantity::from(10_u64),
-            per_use: Some(Quantity::from(10_u64)),
-        },
-        handle_era: 1,
-        sub_nonce: 1,
-        group_binding: GroupBinding {
-            composability_group_id: vec![0; 32],
-            epoch_id: 1,
-        },
-        target_lane: LaneId::new(0),
-        axt_binding: binding.to_vec(),
-        manifest_view_root: manifest_root.to_vec(),
-        expiry_slot: 20,
-        max_clock_skew_ms: Some(0),
+    let mut handle = standard_handle(&authority, dsid, LaneId::new(0), &descriptor, manifest_root);
+    handle.budget = HandleBudget {
+        remaining: Quantity::from(10_u64),
+        per_use: Some(Quantity::from(10_u64)),
     };
-    let handle_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &handle);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: authority.to_string(),
-            to: FIXTURE_MERCHANT_ACCOUNT_LITERAL.into(),
-            amount: Some(Quantity::from(5_u64)),
-        },
-    };
-    let intent_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &intent);
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm));
+    handle.expiry_slot = 20;
+    let intent = standard_intent(&authority, dsid, 5);
+    assert_ok_gas!(use_axt_handle(&mut host, &mut vm, &handle, &intent, None,));
 
     match host.syscall(ivm::syscalls::SYSCALL_AXT_COMMIT, &mut vm) {
         Err(VMError::AmxBudgetExceeded { stage, .. }) => {
@@ -2434,53 +1752,26 @@ fn core_host_requires_proof_for_all_dataspaces() {
     let mut host = CoreHost::new(authority.clone())
         .with_axt_policy_snapshot(&snapshot)
         .expect("fixture AXT policy snapshot should be canonical");
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm));
+    assert_ok_gas!(begin_axt(&mut host, &mut vm, &descriptor));
 
     let touch_a = TouchManifest {
         read: vec!["orders/a/1".into()],
         write: vec!["ledger/a/1".into()],
     };
-    let ds_a_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &ds_a);
-    let touch_a_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &touch_a);
-    vm.set_register(10, ds_a_ptr);
-    vm.set_register(11, touch_a_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm));
+    assert_ok_gas!(touch_axt(&mut host, &mut vm, ds_a, &touch_a));
 
     let touch_b = TouchManifest {
         read: vec!["orders/b/1".into()],
         write: vec!["ledger/b/1".into()],
     };
-    let ds_b_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &ds_b);
-    let touch_b_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &touch_b);
-    vm.set_register(10, ds_b_ptr);
-    vm.set_register(11, touch_b_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm));
+    assert_ok_gas!(touch_axt(&mut host, &mut vm, ds_b, &touch_b));
 
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let handle_a = AssetHandle {
-        scope: vec!["transfer".into()],
-        subject: HandleSubject {
-            account: authority.to_string(),
-            origin_dsid: Some(ds_a),
-        },
-        budget: HandleBudget {
-            remaining: Quantity::from(10_u64),
-            per_use: None,
-        },
-        handle_era: 1,
-        sub_nonce: 42,
-        group_binding: GroupBinding {
-            composability_group_id: vec![0; 32],
-            epoch_id: 1,
-        },
-        target_lane: LaneId::new(0),
-        axt_binding: binding.to_vec(),
-        manifest_view_root: root_a.to_vec(),
-        expiry_slot: 10,
-        max_clock_skew_ms: Some(0),
+    let mut handle_a = standard_handle(&authority, ds_a, LaneId::new(0), &descriptor, root_a);
+    handle_a.budget = HandleBudget {
+        remaining: Quantity::from(10_u64),
+        per_use: None,
     };
+    handle_a.sub_nonce = 42;
     let handle_b = AssetHandle {
         subject: HandleSubject {
             origin_dsid: Some(ds_b),
@@ -2494,40 +1785,23 @@ fn core_host_requires_proof_for_all_dataspaces() {
     let proof_a = proof_blob_for(ds_a, root_a, vec![0xAA], 12);
     let proof_b = proof_blob_for(ds_b, root_b, vec![0xBB], 12);
 
-    let intent_a = RemoteSpendIntent {
-        asset_dsid: ds_a,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: authority.to_string(),
-            to: FIXTURE_MERCHANT_ACCOUNT_LITERAL.into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
-    let intent_b = RemoteSpendIntent {
-        asset_dsid: ds_b,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: authority.to_string(),
-            to: FIXTURE_MERCHANT_ACCOUNT_LITERAL.into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
+    let intent_a = standard_intent(&authority, ds_a, 1);
+    let intent_b = standard_intent(&authority, ds_b, 1);
 
-    let handle_a_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &handle_a);
-    let intent_a_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &intent_a);
-    let proof_a_ptr = store_tlv_norito(&mut vm, PointerType::ProofBlob, &proof_a);
-    vm.set_register(10, handle_a_ptr);
-    vm.set_register(11, intent_a_ptr);
-    vm.set_register(12, proof_a_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm));
-
-    let handle_b_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &handle_b);
-    let intent_b_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &intent_b);
-    let proof_b_ptr = store_tlv_norito(&mut vm, PointerType::ProofBlob, &proof_b);
-    vm.set_register(10, handle_b_ptr);
-    vm.set_register(11, intent_b_ptr);
-    vm.set_register(12, proof_b_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm));
+    assert_ok_gas!(use_axt_handle(
+        &mut host,
+        &mut vm,
+        &handle_a,
+        &intent_a,
+        Some(&proof_a),
+    ));
+    assert_ok_gas!(use_axt_handle(
+        &mut host,
+        &mut vm,
+        &handle_b,
+        &intent_b,
+        Some(&proof_b),
+    ));
 
     assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_COMMIT, &mut vm));
 
@@ -2536,27 +1810,16 @@ fn core_host_requires_proof_for_all_dataspaces() {
     let mut host_fail = CoreHost::new(authority)
         .with_axt_policy_snapshot(&snapshot)
         .expect("fixture AXT policy snapshot should be canonical");
-    let desc_ptr_fail = store_tlv_codec(&mut vm_fail, PointerType::AxtDescriptor, &descriptor);
-    vm_fail.set_register(10, desc_ptr_fail);
-    assert_ok_gas!(host_fail.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm_fail));
-    let ds_a_ptr_fail = store_tlv_codec(&mut vm_fail, PointerType::DataSpaceId, &ds_a);
-    let touch_a_ptr_fail = store_tlv_norito(&mut vm_fail, PointerType::NoritoBytes, &touch_a);
-    vm_fail.set_register(10, ds_a_ptr_fail);
-    vm_fail.set_register(11, touch_a_ptr_fail);
-    assert_ok_gas!(host_fail.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm_fail));
-    let ds_b_ptr_fail = store_tlv_codec(&mut vm_fail, PointerType::DataSpaceId, &ds_b);
-    let touch_b_ptr_fail = store_tlv_norito(&mut vm_fail, PointerType::NoritoBytes, &touch_b);
-    vm_fail.set_register(10, ds_b_ptr_fail);
-    vm_fail.set_register(11, touch_b_ptr_fail);
-    assert_ok_gas!(host_fail.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm_fail));
-
-    let handle_a_ptr_fail = store_tlv_norito(&mut vm_fail, PointerType::AssetHandle, &handle_a);
-    let intent_a_ptr_fail = store_tlv_norito(&mut vm_fail, PointerType::NoritoBytes, &intent_a);
-    vm_fail.set_register(10, handle_a_ptr_fail);
-    vm_fail.set_register(11, intent_a_ptr_fail);
-    let proof_a_ptr_fail = store_tlv_norito(&mut vm_fail, PointerType::ProofBlob, &proof_a);
-    vm_fail.set_register(12, proof_a_ptr_fail);
-    assert_ok_gas!(host_fail.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm_fail));
+    assert_ok_gas!(begin_axt(&mut host_fail, &mut vm_fail, &descriptor));
+    assert_ok_gas!(touch_axt(&mut host_fail, &mut vm_fail, ds_a, &touch_a));
+    assert_ok_gas!(touch_axt(&mut host_fail, &mut vm_fail, ds_b, &touch_b));
+    assert_ok_gas!(use_axt_handle(
+        &mut host_fail,
+        &mut vm_fail,
+        &handle_a,
+        &intent_a,
+        Some(&proof_a),
+    ));
 
     assert!(matches!(
         host_fail.syscall(ivm::syscalls::SYSCALL_AXT_COMMIT, &mut vm_fail),
@@ -2569,87 +1832,64 @@ fn core_host_rejects_invalid_descriptor() {
     let authority = fixture_authority();
     let mut vm = IVM::new(1_000_000);
     let mut host = CoreHost::new(authority);
-
-    let dup_descriptor = axt::AxtDescriptor {
-        dsids: vec![DataSpaceId::new(7), DataSpaceId::new(7)],
-        touches: Vec::new(),
-    };
-    let dup_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &dup_descriptor);
-    vm.set_register(10, dup_ptr);
-    assert!(matches!(
-        host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm),
-        Err(VMError::PermissionDenied)
-    ));
-    let ctx = host
-        .take_axt_reject_for_tests()
-        .expect("descriptor reject recorded");
-    assert_eq!(
-        ctx.reason,
-        iroha_data_model::nexus::AxtRejectReason::Descriptor
-    );
-    assert!(
-        !ctx.detail.is_empty(),
-        "descriptor rejection should provide detail"
-    );
-
-    let bad_touch_descriptor = axt::AxtDescriptor {
-        dsids: vec![DataSpaceId::new(8)],
-        touches: vec![axt::AxtTouchSpec {
-            dsid: DataSpaceId::new(99),
-            read: vec![],
-            write: vec![],
-        }],
-    };
-    let bad_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &bad_touch_descriptor);
-    vm.set_register(10, bad_ptr);
-    assert!(matches!(
-        host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm),
-        Err(VMError::PermissionDenied)
-    ));
-    let ctx = host
-        .take_axt_reject_for_tests()
-        .expect("descriptor reject recorded");
-    assert_eq!(
-        ctx.reason,
-        iroha_data_model::nexus::AxtRejectReason::Descriptor
-    );
-    assert!(
-        !ctx.detail.is_empty(),
-        "descriptor rejection should include detail"
-    );
-
-    let dup_touch_descriptor = axt::AxtDescriptor {
-        dsids: vec![DataSpaceId::new(9)],
-        touches: vec![
-            axt::AxtTouchSpec {
-                dsid: DataSpaceId::new(9),
-                read: vec![],
-                write: vec![],
+    for (label, descriptor, expects_validation_detail) in [
+        (
+            "duplicate dataspace",
+            axt::AxtDescriptor {
+                dsids: vec![DataSpaceId::new(7), DataSpaceId::new(7)],
+                touches: Vec::new(),
             },
-            axt::AxtTouchSpec {
-                dsid: DataSpaceId::new(9),
-                read: vec![],
-                write: vec![],
+            false,
+        ),
+        (
+            "touch for an undeclared dataspace",
+            axt::AxtDescriptor {
+                dsids: vec![DataSpaceId::new(8)],
+                touches: vec![axt::AxtTouchSpec {
+                    dsid: DataSpaceId::new(99),
+                    read: vec![],
+                    write: vec![],
+                }],
             },
-        ],
-    };
-    let dup_touch_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &dup_touch_descriptor);
-    vm.set_register(10, dup_touch_ptr);
-    assert!(matches!(
-        host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm),
-        Err(VMError::PermissionDenied)
-    ));
-    let ctx = host
-        .take_axt_reject_for_tests()
-        .expect("descriptor reject recorded");
-    assert_eq!(
-        ctx.reason,
-        iroha_data_model::nexus::AxtRejectReason::Descriptor
-    );
-    assert!(
-        ctx.detail.contains("descriptor failed validation"),
-        "descriptor rejection should surface validation failure detail"
-    );
+            false,
+        ),
+        (
+            "duplicate touch",
+            axt::AxtDescriptor {
+                dsids: vec![DataSpaceId::new(9)],
+                touches: vec![
+                    axt::AxtTouchSpec {
+                        dsid: DataSpaceId::new(9),
+                        read: vec![],
+                        write: vec![],
+                    },
+                    axt::AxtTouchSpec {
+                        dsid: DataSpaceId::new(9),
+                        read: vec![],
+                        write: vec![],
+                    },
+                ],
+            },
+            true,
+        ),
+    ] {
+        assert!(matches!(
+            begin_axt(&mut host, &mut vm, &descriptor),
+            Err(VMError::PermissionDenied)
+        ));
+        let ctx = host
+            .take_axt_reject_for_tests()
+            .unwrap_or_else(|| panic!("{label}: descriptor reject recorded"));
+        assert_eq!(ctx.reason, AxtRejectReason::Descriptor, "{label}");
+        assert!(
+            if expects_validation_detail {
+                ctx.detail.contains("descriptor failed validation")
+            } else {
+                !ctx.detail.is_empty()
+            },
+            "{label}: descriptor rejection detail"
+        );
+    }
 }
 
 struct DenyTouchPolicy {
@@ -2706,9 +1946,7 @@ fn core_host_policy_rejects_touch() {
             write: vec![],
         }],
     };
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm));
+    assert_ok_gas!(begin_axt(&mut host, &mut vm, &descriptor));
 
     let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &descriptor.dsids[0]);
     vm.set_register(10, ds_ptr);
@@ -2726,62 +1964,22 @@ fn core_host_policy_rejects_handle() {
     let mut host = CoreHost::new(authority.clone()).with_axt_policy(Arc::new(DenyHandlePolicy));
 
     let dsid = DataSpaceId::new(51);
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm));
+    let descriptor = standard_descriptor(dsid);
+    assert_ok_gas!(begin_axt(&mut host, &mut vm, &descriptor));
 
     let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
     vm.set_register(10, ds_ptr);
     vm.set_register(11, 0);
     assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm));
 
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let handle = AssetHandle {
-        scope: vec!["transfer".into()],
-        subject: HandleSubject {
-            account: authority.to_string(),
-            origin_dsid: Some(dsid),
-        },
-        budget: HandleBudget {
-            remaining: Quantity::from(10_u64),
-            per_use: None,
-        },
-        handle_era: 1,
-        sub_nonce: 1,
-        group_binding: GroupBinding {
-            composability_group_id: vec![0; 32],
-            epoch_id: 1,
-        },
-        target_lane: LaneId::new(0),
-        axt_binding: binding.to_vec(),
-        manifest_view_root: vec![0; 32],
-        expiry_slot: 10,
-        max_clock_skew_ms: Some(0),
+    let mut handle = standard_handle(&authority, dsid, LaneId::new(0), &descriptor, [0; 32]);
+    handle.budget = HandleBudget {
+        remaining: Quantity::from(10_u64),
+        per_use: None,
     };
-    let handle_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &handle);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: authority.to_string(),
-            to: FIXTURE_MERCHANT_ACCOUNT_LITERAL.into(),
-            amount: Some(Quantity::from(1_u64)),
-        },
-    };
-    let intent_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &intent);
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
+    let intent = standard_intent(&authority, dsid, 1);
     assert!(matches!(
-        host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm),
+        use_axt_handle(&mut host, &mut vm, &handle, &intent, None),
         Err(VMError::PermissionDenied)
     ));
 }
@@ -2797,18 +1995,8 @@ fn use_handle_with_snapshot(
         .with_axt_policy_snapshot(snapshot)
         .expect("fixture AXT policy snapshot should be canonical");
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm)?;
-
+    let descriptor = standard_descriptor(dsid);
+    begin_axt(&mut host, &mut vm, &descriptor)?;
     let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
     vm.set_register(10, ds_ptr);
     vm.set_register(11, 0);
@@ -2816,21 +2004,13 @@ fn use_handle_with_snapshot(
 
     let binding = axt::compute_binding(&descriptor).expect("descriptor binding");
     handle.axt_binding = binding.to_vec();
-    let handle_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &handle);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: authority.to_string(),
-            to: FIXTURE_MERCHANT_ACCOUNT_LITERAL.into(),
-            amount: Some(Quantity::from(10_u64)),
-        },
-    };
-    let intent_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &intent);
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
-    host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm)
+    use_axt_handle(
+        &mut host,
+        &mut vm,
+        &handle,
+        &standard_intent(authority, dsid, 10),
+        None,
+    )
 }
 
 #[test]
@@ -2840,41 +2020,24 @@ fn axt_snapshot_policy_enforces_lanes_and_counters() {
     let manifest_root = [0xAAu8; 32];
     let entries = vec![AxtPolicyBinding {
         dsid,
-        policy: AxtPolicyEntry {
-            manifest_root,
-            target_lane: LaneId::new(2),
-            min_handle_era: 3,
-            min_sub_nonce: 2,
-            current_slot: 50,
-        },
+        policy: axt_policy_entry(manifest_root, LaneId::new(2), 3, 2, 50),
     }];
     let snapshot = AxtPolicySnapshot {
         version: AxtPolicySnapshot::compute_version(&entries),
         entries,
     };
 
-    let base_handle = AssetHandle {
-        scope: vec!["transfer".into()],
-        subject: HandleSubject {
-            account: authority.to_string(),
-            origin_dsid: Some(dsid),
-        },
-        budget: HandleBudget {
-            remaining: Quantity::from(500_u64),
-            per_use: Some(Quantity::from(500_u64)),
-        },
-        handle_era: 3,
-        sub_nonce: 2,
-        group_binding: GroupBinding {
-            composability_group_id: vec![0; 32],
-            epoch_id: 1,
-        },
-        target_lane: LaneId::new(2),
-        axt_binding: Vec::new(),
-        manifest_view_root: manifest_root.to_vec(),
-        expiry_slot: 60,
-        max_clock_skew_ms: Some(0),
+    let descriptor = standard_descriptor(dsid);
+    let mut base_handle =
+        standard_handle(&authority, dsid, LaneId::new(2), &descriptor, manifest_root);
+    base_handle.budget = HandleBudget {
+        remaining: Quantity::from(500_u64),
+        per_use: Some(Quantity::from(500_u64)),
     };
+    base_handle.handle_era = 3;
+    base_handle.sub_nonce = 2;
+    base_handle.axt_binding.clear();
+    base_handle.expiry_slot = 60;
 
     let mut wrong_lane = base_handle.clone();
     wrong_lane.target_lane = LaneId::new(1);
@@ -2921,11 +2084,7 @@ fn axt_snapshot_policy_enforces_lanes_and_counters() {
 
 #[test]
 fn core_host_reports_amx_budget_timeout() {
-    let authority = AccountId::new(
-        "ed0120B0D324376E617A1B5CB024B3BAC4BC4F6F2C9B70F0E1CE64E2B3F0859FEB347B"
-            .parse()
-            .expect("budget authority key"),
-    );
+    let authority = fixture_authority();
 
     let mut vm = IVM::new(1_000_000);
     let mut host = CoreHost::new(authority);
@@ -2952,28 +2111,12 @@ fn core_host_reports_amx_budget_timeout() {
     });
 
     let dsid = DataSpaceId::new(33);
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["budget".into()],
-            write: vec!["budget".into()],
-        }],
-    };
-    let manifest = TouchManifest {
-        read: vec!["budget/read".into()],
-        write: vec!["budget/write".into()],
-    };
+    let descriptor =
+        single_dataspace_descriptor(dsid, vec!["budget".into()], vec!["budget".into()]);
+    let manifest = touch_manifest(vec!["budget/read".into()], vec!["budget/write".into()]);
 
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm));
-
-    let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
-    let manifest_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
-    assert_ok_gas!(host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm));
+    assert_ok_gas!(begin_axt(&mut host, &mut vm, &descriptor));
+    assert_ok_gas!(touch_axt(&mut host, &mut vm, dsid, &manifest));
 
     let result = host.syscall(ivm::syscalls::SYSCALL_AXT_COMMIT, &mut vm);
     match result {
@@ -3004,11 +2147,8 @@ fn use_handle_with_state_policy(
     let mut host = CoreHost::from_state(authority.clone(), state)
         .expect("fixture state should produce a valid CoreHost");
 
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, descriptor);
-    vm.set_register(10, desc_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm)?;
+    begin_axt(&mut host, &mut vm, descriptor)?;
 
-    let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
     let manifest = descriptor
         .touches
         .iter()
@@ -3023,29 +2163,18 @@ fn use_handle_with_state_policy(
                 write: touch.write.clone(),
             },
         );
-    let manifest_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm)?;
+    touch_axt(&mut host, &mut vm, dsid, &manifest)?;
 
     let binding = axt::compute_binding(descriptor).expect("descriptor binding");
     handle.axt_binding = binding.to_vec();
 
-    let handle_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &handle);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: authority.to_string(),
-            to: FIXTURE_MERCHANT_ACCOUNT_LITERAL.into(),
-            amount: Some(Quantity::from(5_u64)),
-        },
-    };
-    let intent_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &intent);
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
-    host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm)
+    use_axt_handle(
+        &mut host,
+        &mut vm,
+        &handle,
+        &standard_intent(authority, dsid, 5),
+        None,
+    )
 }
 
 #[cfg(feature = "app_api")]
@@ -3053,6 +2182,7 @@ fn use_handle_with_state_policy(
 fn core_host_from_state_enforces_space_directory_policy() {
     let authority = fixture_authority();
     let dsid = DataSpaceId::new(77);
+    let lane = LaneId::new(1);
     let uaid = UniversalAccountId::from_hash(iroha_crypto::Hash::new(b"uaid-corehost-state"));
 
     let manifest = AssetPermissionManifest {
@@ -3074,68 +2204,26 @@ fn core_host_from_state_enforces_space_directory_policy() {
         .space_directory_manifests_mut_for_testing()
         .insert(uaid, manifest_set);
 
-    let lane_meta = LaneConfig {
-        id: LaneId::new(0),
-        dataspace_id: dsid,
-        alias: "primary".to_owned(),
-        description: None,
-        visibility: LaneVisibility::Public,
-        lane_type: None,
-        governance: None,
-        settlement: None,
-        storage: LaneStorageProfile::FullReplica,
-        proof_scheme: DaProofScheme::default(),
-        metadata: BTreeMap::new(),
-    };
-    let lane_catalog = LaneCatalog::new(nonzero!(1_u32), vec![lane_meta]).expect("catalog");
-    let nexus = nexus_with_lane_catalog(lane_catalog);
+    let nexus = nexus_with_lane_catalog(axt_lane_catalog(dsid, "space-directory"));
 
-    let kura = Kura::blank_kura_for_testing();
     let query = LiveQueryStore::start_test();
-    let mut state = State::new_for_testing(world, kura, query);
-    state
-        .set_nexus(nexus)
-        .expect("apply Nexus catalog for Space Directory seed");
+    let state = State::new_with_pre_genesis_nexus_for_testing(world, nexus, query);
     assert!(
         state.view().world().axt_policies().get(&dsid).is_some(),
         "Space Directory manifests should seed AXT policy cache"
     );
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
+    let descriptor =
+        single_dataspace_descriptor(dsid, vec!["orders".into()], vec!["ledger".into()]);
     let mut manifest_root = [0u8; 32];
     manifest_root.copy_from_slice(manifest_record.manifest_hash.as_ref());
-    let base_handle = AssetHandle {
-        scope: vec!["transfer".into()],
-        subject: HandleSubject {
-            account: authority.to_string(),
-            origin_dsid: Some(dsid),
-        },
-        budget: HandleBudget {
-            remaining: Quantity::from(50_u64),
-            per_use: Some(Quantity::from(50_u64)),
-        },
-        handle_era: manifest_record
-            .lifecycle
-            .activated_epoch
-            .unwrap_or(manifest_record.manifest.activation_epoch),
-        sub_nonce: 1,
-        group_binding: GroupBinding {
-            composability_group_id: vec![0; 32],
-            epoch_id: 1,
-        },
-        target_lane: LaneId::new(0),
-        axt_binding: Vec::new(),
-        manifest_view_root: manifest_root.to_vec(),
-        expiry_slot: 5,
-        max_clock_skew_ms: Some(0),
-    };
+    let mut base_handle = standard_handle(&authority, dsid, lane, &descriptor, manifest_root);
+    base_handle.handle_era = manifest_record
+        .lifecycle
+        .activated_epoch
+        .unwrap_or(manifest_record.manifest.activation_epoch);
+    base_handle.axt_binding.clear();
+    base_handle.expiry_slot = 5;
 
     assert_ok_gas!(use_handle_with_state_policy(
         &state,
@@ -3146,7 +2234,7 @@ fn core_host_from_state_enforces_space_directory_policy() {
     ));
 
     let mut wrong_lane = base_handle.clone();
-    wrong_lane.target_lane = LaneId::new(1);
+    wrong_lane.target_lane = LaneId::new(0);
     assert_eq!(
         use_handle_with_state_policy(&state, &authority, dsid, &descriptor, wrong_lane),
         Err(VMError::PermissionDenied)
@@ -3181,11 +2269,6 @@ fn core_host_rejects_placeholder_policy_with_zero_manifest_root() {
     let domain = Domain::new(domain_id).build(&authority);
 
     let mut world = World::with([domain], [account], []);
-    let mut bindings = UaidDataspaceBindings::default();
-    bindings.bind_account(dsid, authority.clone());
-    world
-        .uaid_dataspaces_mut_for_testing()
-        .insert(uaid, bindings);
     let manifest = AssetPermissionManifest {
         version: ManifestVersion::default(),
         uaid,
@@ -3202,29 +2285,22 @@ fn core_host_rejects_placeholder_policy_with_zero_manifest_root() {
         .space_directory_manifests_mut_for_testing()
         .insert(uaid, manifest_set);
 
-    let lane_meta = LaneConfig {
-        id: LaneId::new(0),
-        dataspace_id: dsid,
-        alias: "primary".to_owned(),
-        description: None,
-        visibility: LaneVisibility::Public,
-        lane_type: None,
-        governance: None,
-        settlement: None,
-        storage: LaneStorageProfile::FullReplica,
-        proof_scheme: DaProofScheme::default(),
-        metadata: BTreeMap::new(),
-    };
-    let lane_catalog =
-        LaneCatalog::new(nonzero!(1_u32), vec![lane_meta]).expect("lane catalog populated");
-    let nexus = nexus_with_lane_catalog(lane_catalog);
+    let nexus = nexus_with_lane_catalog(axt_lane_catalog(dsid, "placeholder-policy"));
 
-    let kura = Kura::blank_kura_for_testing();
     let query = LiveQueryStore::start_test();
-    let mut state = State::new_for_testing(world, kura, query);
-    state
-        .set_nexus(nexus)
-        .expect("apply Nexus catalog for AXT snapshot");
+    let state = State::new_with_pre_genesis_nexus_for_testing(world, nexus, query);
+    let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
+    let mut state_block = state.block(header);
+    let mut transaction = state_block.transaction();
+    let mut bindings = UaidDataspaceBindings::default();
+    bindings.bind_account(dsid, authority.clone());
+    transaction
+        .world_mut_for_testing()
+        .uaid_dataspaces_mut_for_testing()
+        .insert(uaid, bindings);
+    transaction.refresh_axt_policies_from_directory();
+    transaction.apply();
+    state_block.commit().expect("commit test state block");
 
     let snapshot = state.view().axt_policy_snapshot();
     let policy = snapshot
@@ -3238,14 +2314,8 @@ fn core_host_rejects_placeholder_policy_with_zero_manifest_root() {
         "placeholder policies must carry zeroed manifest roots"
     );
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
+    let descriptor =
+        single_dataspace_descriptor(dsid, vec!["orders".into()], vec!["ledger".into()]);
     let handle = AssetHandle {
         scope: vec!["transfer".into()],
         subject: HandleSubject {
@@ -3281,13 +2351,7 @@ fn core_host_binds_proof_to_manifest_root() {
     let manifest_root = [0xAB; 32];
     let entries = vec![AxtPolicyBinding {
         dsid,
-        policy: AxtPolicyEntry {
-            manifest_root,
-            target_lane: LaneId::new(0),
-            min_handle_era: 1,
-            min_sub_nonce: 1,
-            current_slot: 5,
-        },
+        policy: axt_policy_entry(manifest_root, LaneId::new(0), 1, 1, 5),
     }];
     let snapshot = AxtPolicySnapshot {
         version: AxtPolicySnapshot::compute_version(&entries),
@@ -3299,24 +2363,15 @@ fn core_host_binds_proof_to_manifest_root() {
         .with_axt_policy_snapshot(&snapshot)
         .expect("fixture AXT policy snapshot should be canonical");
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
+    let descriptor =
+        single_dataspace_descriptor(dsid, vec!["orders".into()], vec!["ledger".into()]);
     let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
     vm.set_register(10, desc_ptr);
     host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm)
         .expect("begin");
 
     let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
-    let manifest = TouchManifest {
-        read: vec!["orders/proof".into()],
-        write: vec!["ledger/proof".into()],
-    };
+    let manifest = touch_manifest(vec!["orders/proof".into()], vec!["ledger/proof".into()]);
     let manifest_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest);
     vm.set_register(10, ds_ptr);
     vm.set_register(11, manifest_ptr);
@@ -3370,76 +2425,22 @@ fn core_host_exports_axt_envelopes_to_state_block() {
     let mut vm = IVM::new(1_000_000);
     let mut host = host_with_policy(authority.clone(), dsid, manifest_root, lane, 4);
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders".into()],
-            write: vec!["ledger".into()],
-        }],
-    };
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm)
-        .expect("begin");
+    let descriptor = standard_descriptor(dsid);
+    begin_axt(&mut host, &mut vm, &descriptor).expect("begin");
 
-    let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
     let touch_manifest = TouchManifest {
         read: vec!["orders/1".into()],
         write: vec!["ledger/1".into()],
     };
-    let manifest_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &touch_manifest);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm)
-        .expect("touch");
+    touch_axt(&mut host, &mut vm, dsid, &touch_manifest).expect("touch");
 
     let proof = proof_blob_for(dsid, manifest_root, vec![0xAA, 0xBB, 0xCC], 20);
-    let proof_ptr = store_tlv_norito(&mut vm, PointerType::ProofBlob, &proof);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, proof_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm)
-        .expect("proof");
+    let (_, proof_ptr) =
+        verify_axt_proof_with_pointer(&mut host, &mut vm, dsid, &proof).expect("proof");
 
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let handle = AssetHandle {
-        scope: vec!["transfer".into()],
-        subject: HandleSubject {
-            account: authority.to_string(),
-            origin_dsid: Some(dsid),
-        },
-        budget: HandleBudget {
-            remaining: Quantity::from(50_u64),
-            per_use: Some(Quantity::from(50_u64)),
-        },
-        handle_era: 1,
-        sub_nonce: 1,
-        group_binding: GroupBinding {
-            composability_group_id: vec![0; 32],
-            epoch_id: 1,
-        },
-        target_lane: lane,
-        axt_binding: binding.to_vec(),
-        manifest_view_root: manifest_root.to_vec(),
-        expiry_slot: 10,
-        max_clock_skew_ms: Some(0),
-    };
-    let handle_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &handle);
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: authority.to_string(),
-            to: FIXTURE_MERCHANT_ACCOUNT_LITERAL.into(),
-            amount: Some(Quantity::from(5_u64)),
-        },
-    };
-    let intent_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &intent);
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, proof_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm)
-        .expect("use handle");
+    let handle = standard_handle(&authority, dsid, lane, &descriptor, manifest_root);
+    let intent = standard_intent(&authority, dsid, 5);
+    use_axt_handle_at(&mut host, &mut vm, &handle, &intent, proof_ptr).expect("use handle");
     host.syscall(ivm::syscalls::SYSCALL_AXT_COMMIT, &mut vm)
         .expect("commit");
 
@@ -3500,24 +2501,18 @@ fn core_host_rejects_cached_proof_after_manifest_rotation() {
         .expect("current AXT policy snapshot should be canonical");
 
     let mut vm = IVM::new(1_000_000);
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders/cache".into()],
-            write: vec!["ledger/cache".into()],
-        }],
-    };
+    let descriptor = single_dataspace_descriptor(
+        dsid,
+        vec!["orders/cache".into()],
+        vec!["ledger/cache".into()],
+    );
     let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
     vm.set_register(10, desc_ptr);
     host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm)
         .expect("begin");
 
     let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
-    let manifest = TouchManifest {
-        read: vec!["orders/cache".into()],
-        write: vec!["ledger/cache".into()],
-    };
+    let manifest = touch_manifest(vec!["orders/cache".into()], vec!["ledger/cache".into()]);
     let manifest_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest);
     vm.set_register(10, ds_ptr);
     vm.set_register(11, manifest_ptr);
@@ -3617,24 +2612,18 @@ fn core_host_timing_change_aborts_active_envelope() {
         .expect("AXT policy snapshot should be canonical");
 
     let mut vm = IVM::new(1_000_000);
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders/timing".into()],
-            write: vec!["ledger/timing".into()],
-        }],
-    };
+    let descriptor = single_dataspace_descriptor(
+        dsid,
+        vec!["orders/timing".into()],
+        vec!["ledger/timing".into()],
+    );
     let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
     vm.set_register(10, desc_ptr);
     host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm)
         .expect("begin");
 
     let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
-    let manifest = TouchManifest {
-        read: vec!["orders/timing".into()],
-        write: vec!["ledger/timing".into()],
-    };
+    let manifest = touch_manifest(vec!["orders/timing".into()], vec!["ledger/timing".into()]);
     let manifest_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest);
     vm.set_register(10, ds_ptr);
     vm.set_register(11, manifest_ptr);
@@ -3737,13 +2726,8 @@ fn core_host_records_multi_dataspace_envelope() {
             },
         ],
     };
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm)
-        .expect("begin");
+    begin_axt(&mut host, &mut vm, &descriptor).expect("begin");
 
-    let ds_a_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid_a);
-    let ds_b_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid_b);
     let manifest_a = TouchManifest {
         read: vec!["orders/a/touch".into()],
         write: vec!["ledger/a/touch".into()],
@@ -3752,110 +2736,35 @@ fn core_host_records_multi_dataspace_envelope() {
         read: vec!["orders/b/touch".into()],
         write: vec!["ledger/b/touch".into()],
     };
-    let manifest_a_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest_a);
-    let manifest_b_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest_b);
-    vm.set_register(10, ds_a_ptr);
-    vm.set_register(11, manifest_a_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm)
-        .expect("touch a");
-    vm.set_register(10, ds_b_ptr);
-    vm.set_register(11, manifest_b_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm)
-        .expect("touch b");
+    touch_axt(&mut host, &mut vm, dsid_a, &manifest_a).expect("touch a");
+    touch_axt(&mut host, &mut vm, dsid_b, &manifest_b).expect("touch b");
 
     let proof_a = proof_blob_for(dsid_a, [0xA1; 32], b"multi-ds-a".to_vec(), 50);
     let proof_b = proof_blob_for(dsid_b, [0xB2; 32], b"multi-ds-b".to_vec(), 50);
-    let proof_a_ptr = store_tlv_norito(&mut vm, PointerType::ProofBlob, &proof_a);
-    let proof_b_ptr = store_tlv_norito(&mut vm, PointerType::ProofBlob, &proof_b);
-    vm.set_register(10, ds_a_ptr);
-    vm.set_register(11, proof_a_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm)
-        .expect("proof a");
-    vm.set_register(10, ds_b_ptr);
-    vm.set_register(11, proof_b_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm)
-        .expect("proof b");
+    let (_, proof_a_ptr) =
+        verify_axt_proof_with_pointer(&mut host, &mut vm, dsid_a, &proof_a).expect("proof a");
+    let (_, proof_b_ptr) =
+        verify_axt_proof_with_pointer(&mut host, &mut vm, dsid_b, &proof_b).expect("proof b");
 
-    let binding = axt::compute_binding(&descriptor).expect("binding");
-    let handle_a = AssetHandle {
-        scope: vec!["transfer".into()],
-        subject: HandleSubject {
-            account: authority.to_string(),
-            origin_dsid: Some(dsid_a),
-        },
-        budget: HandleBudget {
-            remaining: Quantity::from(80_u64),
-            per_use: Some(Quantity::from(80_u64)),
-        },
-        handle_era: 1,
-        sub_nonce: 3,
-        group_binding: GroupBinding {
-            composability_group_id: vec![0; 32],
-            epoch_id: 1,
-        },
-        target_lane: LaneId::new(1),
-        axt_binding: binding.to_vec(),
-        manifest_view_root: vec![0xA1; 32],
-        expiry_slot: 50,
-        max_clock_skew_ms: Some(0),
+    let mut handle_a = standard_handle(&authority, dsid_a, LaneId::new(1), &descriptor, [0xA1; 32]);
+    handle_a.budget = HandleBudget {
+        remaining: Quantity::from(80_u64),
+        per_use: Some(Quantity::from(80_u64)),
     };
-    let handle_b = AssetHandle {
-        scope: vec!["transfer".into()],
-        subject: HandleSubject {
-            account: authority.to_string(),
-            origin_dsid: Some(dsid_b),
-        },
-        budget: HandleBudget {
-            remaining: Quantity::from(60_u64),
-            per_use: Some(Quantity::from(60_u64)),
-        },
-        handle_era: 1,
-        sub_nonce: 4,
-        group_binding: GroupBinding {
-            composability_group_id: vec![0; 32],
-            epoch_id: 1,
-        },
-        target_lane: LaneId::new(2),
-        axt_binding: binding.to_vec(),
-        manifest_view_root: vec![0xB2; 32],
-        expiry_slot: 50,
-        max_clock_skew_ms: Some(0),
+    handle_a.sub_nonce = 3;
+    handle_a.expiry_slot = 50;
+    let mut handle_b = standard_handle(&authority, dsid_b, LaneId::new(2), &descriptor, [0xB2; 32]);
+    handle_b.budget = HandleBudget {
+        remaining: Quantity::from(60_u64),
+        per_use: Some(Quantity::from(60_u64)),
     };
+    handle_b.sub_nonce = 4;
+    handle_b.expiry_slot = 50;
 
-    let intent_a = RemoteSpendIntent {
-        asset_dsid: dsid_a,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: authority.to_string(),
-            to: FIXTURE_MERCHANT_ACCOUNT_LITERAL.into(),
-            amount: Some(Quantity::from(10_u64)),
-        },
-    };
-    let intent_b = RemoteSpendIntent {
-        asset_dsid: dsid_b,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: authority.to_string(),
-            to: FIXTURE_VENDOR_ACCOUNT_LITERAL.into(),
-            amount: Some(Quantity::from(15_u64)),
-        },
-    };
-
-    let handle_a_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &handle_a);
-    let intent_a_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &intent_a);
-    vm.set_register(10, handle_a_ptr);
-    vm.set_register(11, intent_a_ptr);
-    vm.set_register(12, proof_a_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm)
-        .expect("use handle a");
-
-    let handle_b_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &handle_b);
-    let intent_b_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &intent_b);
-    vm.set_register(10, handle_b_ptr);
-    vm.set_register(11, intent_b_ptr);
-    vm.set_register(12, proof_b_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm)
-        .expect("use handle b");
+    let intent_a = standard_intent(&authority, dsid_a, 10);
+    let intent_b = remote_intent(&authority, dsid_b, FIXTURE_VENDOR_ACCOUNT_LITERAL, 15);
+    use_axt_handle_at(&mut host, &mut vm, &handle_a, &intent_a, proof_a_ptr).expect("use handle a");
+    use_axt_handle_at(&mut host, &mut vm, &handle_b, &intent_b, proof_b_ptr).expect("use handle b");
 
     host.syscall(ivm::syscalls::SYSCALL_AXT_COMMIT, &mut vm)
         .expect("commit");
@@ -3886,34 +2795,12 @@ fn core_host_records_multi_dataspace_envelope() {
 #[cfg(feature = "app_api")]
 #[test]
 fn axt_sub_nonce_floor_persists_across_restart() {
-    use iroha_data_model::nexus::{
-        AssetHandle as ModelAssetHandle, AxtEnvelopeRecord as ModelAxtEnvelopeRecord,
-        AxtHandleFragment as ModelAxtHandleFragment, AxtProofFragment as ModelAxtProofFragment,
-        AxtTouchFragment as ModelAxtTouchFragment, GroupBinding as ModelGroupBinding,
-        HandleBudget as ModelHandleBudget, HandleSubject as ModelHandleSubject, LaneConfig,
-        RemoteSpendIntent as ModelRemoteSpendIntent, SpendOp as ModelSpendOp,
-        TouchManifest as ModelTouchManifest,
-    };
-
     let authority = fixture_authority();
     let dsid = DataSpaceId::new(44);
+    let lane = LaneId::new(1);
 
     let world = World::new();
-    let lane_meta = LaneConfig {
-        id: LaneId::new(0),
-        dataspace_id: dsid,
-        alias: "primary".to_owned(),
-        description: None,
-        visibility: LaneVisibility::Public,
-        lane_type: None,
-        governance: None,
-        settlement: None,
-        storage: LaneStorageProfile::FullReplica,
-        proof_scheme: DaProofScheme::default(),
-        metadata: BTreeMap::new(),
-    };
-    let lane_catalog = LaneCatalog::new(nonzero!(1_u32), vec![lane_meta]).expect("catalog");
-    let nexus = nexus_with_lane_catalog(lane_catalog);
+    let nexus = nexus_with_lane_catalog(axt_lane_catalog(dsid, "sub-nonce-floor"));
 
     let kura = Kura::blank_kura_for_testing();
     let query = LiveQueryStore::start_test();
@@ -3922,7 +2809,7 @@ fn axt_sub_nonce_floor_persists_across_restart() {
         dsid,
         AxtPolicyEntry {
             manifest_root: [0x44; 32],
-            target_lane: LaneId::new(0),
+            target_lane: lane,
             min_handle_era: 1,
             min_sub_nonce: 1,
             current_slot: 0,
@@ -3935,93 +2822,48 @@ fn axt_sub_nonce_floor_persists_across_restart() {
         dsid,
         AxtPolicyEntry {
             manifest_root: [0x44; 32],
-            target_lane: LaneId::new(0),
+            target_lane: lane,
             min_handle_era: 1,
             min_sub_nonce: 1,
             current_slot: 0,
         },
     );
 
-    let descriptor = axt::AxtDescriptor {
-        dsids: vec![dsid],
-        touches: vec![axt::AxtTouchSpec {
-            dsid,
-            read: vec!["orders/replay".into()],
-            write: vec!["ledger/replay".into()],
-        }],
-    };
+    let descriptor = single_dataspace_descriptor(
+        dsid,
+        vec!["orders/replay".into()],
+        vec!["ledger/replay".into()],
+    );
     let manifest_root = [0x44; 32];
-    let binding_bytes = axt::compute_binding(&descriptor).expect("binding");
-    let binding = iroha_data_model::nexus::AxtBinding::new(binding_bytes);
-    let envelope = ModelAxtEnvelopeRecord {
-        binding,
-        lane: LaneId::new(0),
-        descriptor: iroha_data_model::nexus::AxtDescriptor {
-            dsids: descriptor.dsids.clone(),
-            touches: descriptor
-                .touches
-                .iter()
-                .map(|t| iroha_data_model::nexus::AxtTouchSpec {
-                    dsid: t.dsid,
-                    read: t.read.clone(),
-                    write: t.write.clone(),
-                })
-                .collect(),
-        },
-        touches: vec![ModelAxtTouchFragment {
-            dsid,
-            manifest: ModelTouchManifest {
-                read: vec!["orders/replay".into()],
-                write: vec!["ledger/replay".into()],
-            },
-        }],
-        proofs: vec![ModelAxtProofFragment {
-            dsid,
-            proof: model_proof_blob_for(dsid, manifest_root, b"sub-nonce-floor", 10),
-        }],
-        handles: vec![ModelAxtHandleFragment {
-            handle: ModelAssetHandle {
-                scope: vec!["transfer".into()],
-                subject: ModelHandleSubject {
-                    account: authority.to_string(),
-                    origin_dsid: Some(dsid),
-                },
-                budget: ModelHandleBudget {
-                    remaining: Quantity::from(50_u64),
-                    per_use: Some(Quantity::from(50_u64)),
-                },
-                handle_era: 2,
-                sub_nonce: 5,
-                group_binding: ModelGroupBinding {
-                    composability_group_id: vec![0; 32],
-                    epoch_id: 2,
-                },
-                target_lane: LaneId::new(0),
-                axt_binding: binding,
-                manifest_view_root: manifest_root,
-                expiry_slot: 50,
-                max_clock_skew_ms: Some(0),
-            },
-            intent: ModelRemoteSpendIntent {
-                asset_dsid: dsid,
-                op: ModelSpendOp {
-                    kind: "transfer".into(),
-                    from: authority.to_string(),
-                    to: FIXTURE_MERCHANT_ACCOUNT_LITERAL.into(),
-                    amount: Some(Quantity::from(10_u64)),
-                },
-            },
-            proof: None,
-            amount: Some(Quantity::from(10_u64)),
-            amount_commitment: None,
-        }],
-        commit_height: 1,
-    };
+    let binding = AxtBinding::new(axt::compute_binding(&descriptor).expect("binding"));
+    let envelope = model_envelope(
+        &descriptor,
+        lane,
+        &binding,
+        dsid,
+        model_proof_blob_for(dsid, manifest_root, b"sub-nonce-floor", 10),
+        model_handle_fragment(
+            model_handle(
+                &authority,
+                dsid,
+                lane,
+                &binding,
+                manifest_root,
+                50,
+                2,
+                5,
+                2,
+                50,
+            ),
+            model_intent(&authority, dsid, FIXTURE_MERCHANT_ACCOUNT_LITERAL, 10),
+            10,
+        ),
+    );
 
     let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(header);
     let mut stx = block.transaction();
-    stx.current_lane_id = Some(LaneId::new(0));
+    stx.current_lane_id = Some(lane);
     stx.record_axt_envelope(envelope);
     stx.apply();
     block
@@ -4041,61 +2883,25 @@ fn axt_sub_nonce_floor_persists_across_restart() {
     let mut host = CoreHost::from_state(authority.clone(), &state)
         .expect("fixture state should produce a valid CoreHost");
 
-    let desc_ptr = store_tlv_codec(&mut vm, PointerType::AxtDescriptor, &descriptor);
-    vm.set_register(10, desc_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_BEGIN, &mut vm)
-        .expect("begin");
+    let manifest = touch_manifest(vec!["orders/replay".into()], vec!["ledger/replay".into()]);
+    begin_axt(&mut host, &mut vm, &descriptor).expect("begin");
+    touch_axt(&mut host, &mut vm, dsid, &manifest).expect("touch");
 
-    let ds_ptr = store_tlv_codec(&mut vm, PointerType::DataSpaceId, &dsid);
-    let manifest = TouchManifest {
-        read: vec!["orders/replay".into()],
-        write: vec!["ledger/replay".into()],
-    };
-    let manifest_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &manifest);
-    vm.set_register(10, ds_ptr);
-    vm.set_register(11, manifest_ptr);
-    host.syscall(ivm::syscalls::SYSCALL_AXT_TOUCH, &mut vm)
-        .expect("touch");
-
-    let stale_handle = AssetHandle {
-        scope: vec!["transfer".into()],
-        subject: HandleSubject {
-            account: authority.to_string(),
-            origin_dsid: Some(dsid),
-        },
-        budget: HandleBudget {
-            remaining: Quantity::from(50_u64),
-            per_use: Some(Quantity::from(50_u64)),
-        },
-        handle_era: 2,
-        sub_nonce: 5,
-        group_binding: GroupBinding {
-            composability_group_id: vec![0; 32],
-            epoch_id: 2,
-        },
-        target_lane: LaneId::new(0),
-        axt_binding: binding_bytes.to_vec(),
-        manifest_view_root: manifest_root.to_vec(),
-        expiry_slot: 100,
-        max_clock_skew_ms: Some(0),
-    };
-
-    let intent = RemoteSpendIntent {
-        asset_dsid: dsid,
-        op: SpendOp {
-            kind: "transfer".into(),
-            from: authority.to_string(),
-            to: FIXTURE_MERCHANT_ACCOUNT_LITERAL.into(),
-            amount: Some(Quantity::from(5_u64)),
-        },
-    };
-    let handle_ptr = store_tlv_norito(&mut vm, PointerType::AssetHandle, &stale_handle);
-    let intent_ptr = store_tlv_norito(&mut vm, PointerType::NoritoBytes, &intent);
-    vm.set_register(10, handle_ptr);
-    vm.set_register(11, intent_ptr);
-    vm.set_register(12, 0);
+    let stale_handle = abi_asset_handle_from_model(&model_handle(
+        &authority,
+        dsid,
+        lane,
+        &binding,
+        manifest_root,
+        50,
+        2,
+        5,
+        2,
+        100,
+    ));
+    let intent = standard_intent(&authority, dsid, 5);
     assert!(matches!(
-        host.syscall(ivm::syscalls::SYSCALL_USE_ASSET_HANDLE, &mut vm),
+        use_axt_handle(&mut host, &mut vm, &stale_handle, &intent, None),
         Err(VMError::PermissionDenied)
     ));
 }

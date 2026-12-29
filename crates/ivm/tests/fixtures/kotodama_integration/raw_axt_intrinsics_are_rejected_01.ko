@@ -1,0 +1,15 @@
+
+        seiyaku RemovedAxtSurface {{
+          kotoage fn main() authorize("UseAxt") {{
+            let ds = DataSpaceId::parse("{dsid}");
+            let desc = axt_descriptor("0x{desc_hex}");
+            let handle = asset_handle("0x{handle_hex}");
+            let proof = proof_blob("0x{proof_hex}");
+            axt::begin(desc);
+            axt::touch(ds, norito_bytes("manifest"));
+            axt::verify_proof(ds, proof);
+            axt::use_asset_handle(handle: handle, operation: norito_bytes("intent"), proof: proof);
+            axt::commit();
+          }}
+        }}
+    

@@ -69,10 +69,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-use time::{
-    Date, OffsetDateTime,
-    format_description::{self, well_known::Rfc3339},
-};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::runtime::Builder as TokioRuntimeBuilder;
 use tower::ServiceExt;
 
@@ -80,14 +77,9 @@ mod da;
 mod vote_tally;
 use fastpq::{BenchInput, BenchManifestOptions};
 use sorafs_manifest::deal::XorQuantity;
-use soranet_testnet::{
-    DrillBundleOptions, VerificationAttachment, VerificationFeedOptions, evaluate_testnet_metrics,
-    generate_drill_bundle, generate_testnet_kit, generate_verification_feed,
-};
 use vote_tally::{
     BundleSummary, bundle_file_names, iroha_hash, read_summary, summary_to_json, write_bundle,
 };
-mod address_gate;
 mod address_manifest;
 mod codec;
 mod compute;
@@ -113,23 +105,16 @@ mod soracloud_inrou;
 mod soradns;
 mod sorafs;
 mod soranet;
-mod soranet_billing;
 mod soranet_bug_bounty;
 mod soranet_chaos;
 mod soranet_gar_controller;
-mod soranet_gateway;
 mod soranet_gateway_billing;
 mod soranet_gateway_chaos;
 mod soranet_gateway_hardening;
-mod soranet_gateway_m1;
-mod soranet_gateway_m2;
-mod soranet_gateway_m3;
-mod soranet_gateway_ops;
 mod soranet_gateway_pq;
 mod soranet_pop;
 mod soranet_privacy;
 mod soranet_rollout;
-mod soranet_testnet;
 #[cfg(test)]
 mod soranet_vpn;
 mod stage1_bench;
@@ -165,12 +150,6 @@ enum CommandKind {
     AddressVectors {
         target: JsonTarget,
         verify: bool,
-    },
-    AddressLocalGate {
-        input: PathBuf,
-        window_days: u64,
-        json_out: Option<JsonTarget>,
-        check_collisions: bool,
     },
     SoranetFixtures {
         output: PathBuf,
@@ -283,21 +262,6 @@ enum CommandKind {
         frr_out: PathBuf,
         report_out: JsonTarget,
     },
-    SoranetGatewayM0 {
-        options: soranet_gateway::GatewayM0Options,
-    },
-    SoranetGatewayM1 {
-        options: soranet_gateway_m1::GatewayM1Options,
-    },
-    SoranetGatewayM2 {
-        options: soranet_gateway_m2::GatewayM2Options,
-    },
-    SoranetGatewayM3 {
-        options: soranet_gateway_m3::GatewayM3Options,
-    },
-    SoranetGatewayOpsM0 {
-        options: soranet_gateway_ops::GatewayOpsOptions,
-    },
     SoranetGatewayPq {
         options: soranet_gateway_pq::GatewayPqOptions,
     },
@@ -306,9 +270,6 @@ enum CommandKind {
     },
     SoranetBugBounty {
         options: soranet_bug_bounty::BugBountyOptions,
-    },
-    SoranetGatewayOpsM1 {
-        options: soranet_gateway_ops::GatewayOpsMultiOptions,
     },
     SoranetGatewayChaos {
         options: soranet_gateway_chaos::ChaosOptions,
@@ -326,9 +287,6 @@ enum CommandKind {
     },
     SoranetGatewayBilling {
         options: soranet_gateway_billing::BillingOptions,
-    },
-    SoranetGatewayBillingM0 {
-        options: soranet_billing::BillingM0Options,
     },
     TaikaiAnchorBundle {
         options: taikai_anchor::AnchorBundleOptions,
@@ -358,19 +316,6 @@ enum CommandKind {
     NexusFixtures {
         output: PathBuf,
         verify: bool,
-    },
-    SoranetTestnetKit {
-        output: PathBuf,
-    },
-    SoranetTestnetMetrics {
-        input: PathBuf,
-        output: JsonTarget,
-    },
-    SoranetTestnetFeed {
-        options: Box<VerificationFeedOptions>,
-    },
-    SoranetTestnetDrillBundle {
-        options: Box<DrillBundleOptions>,
     },
     FastpqBenchManifest {
         options: Box<BenchManifestOptions>,
@@ -777,6 +722,16 @@ fn parse_u64_flag(raw: &str, flag: &str) -> Result<u64, Box<dyn Error>> {
     Ok(parsed)
 }
 
+fn parse_positive_u32(raw: &str, flag: &str) -> Result<u32, Box<dyn Error>> {
+    raw.parse()
+        .map_err(|_| format!("{flag} must be a positive integer").into())
+}
+
+fn parse_positive_usize(raw: &str, flag: &str) -> Result<usize, Box<dyn Error>> {
+    raw.parse()
+        .map_err(|_| format!("{flag} must be a positive integer").into())
+}
+
 fn validate_sorafs_adoption_override_id(raw: &str) -> Result<(), Box<dyn Error>> {
     let mut chars = raw.chars();
     let Some(first) = chars.next() else {
@@ -1124,6 +1079,23 @@ fn parse_context_frequency(entry: &Value) -> Option<ContextFrequency> {
     })
 }
 
+fn write_rendered_json_target(
+    rendered: &str,
+    target: Option<&JsonTarget>,
+    create_parent: bool,
+) -> Result<(), Box<dyn Error>> {
+    match target {
+        None | Some(JsonTarget::Stdout) => print!("{rendered}"),
+        Some(JsonTarget::File(path)) => {
+            if create_parent && let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(path, rendered)?;
+        }
+    }
+    Ok(())
+}
+
 fn entrypoint() -> Result<(), Box<dyn Error>> {
     let command = parse_command(env::args())?;
     match command {
@@ -1165,17 +1137,6 @@ fn entrypoint() -> Result<(), Box<dyn Error>> {
                 verify_address_vectors(&path)?;
             }
         },
-        CommandKind::AddressLocalGate {
-            input,
-            window_days,
-            json_out,
-            check_collisions,
-        } => address_gate::run_local_gate(address_gate::LocalGateOptions {
-            input,
-            window_days,
-            json_out,
-            check_collisions,
-        })?,
         CommandKind::ZkVoteTallyBundle {
             output,
             verify,
@@ -1419,42 +1380,6 @@ fn entrypoint() -> Result<(), Box<dyn Error>> {
             write_json_output(&value, report_out)?;
             println!("soranet-pop-plan wrote FRR config to {}", frr_out.display());
         }
-        CommandKind::SoranetGatewayM0 { options } => {
-            let outcome = soranet_gateway::write_gateway_m0_pack(options)?;
-            println!(
-                "soranet-gateway-m0 wrote {}",
-                outcome.summary_path.display()
-            );
-        }
-        CommandKind::SoranetGatewayM1 { options } => {
-            let outcome = soranet_gateway_m1::run_gateway_m1(options)?;
-            println!(
-                "soranet-gateway-m1 wrote {}",
-                outcome.summary_path.display()
-            );
-        }
-        CommandKind::SoranetGatewayM2 { options } => {
-            let outcome = soranet_gateway_m2::run_gateway_m2(options)?;
-            println!(
-                "soranet-gateway-m2 wrote {}",
-                outcome.summary_path.display()
-            );
-        }
-        CommandKind::SoranetGatewayM3 { options } => {
-            let outcome = soranet_gateway_m3::run_gateway_m3(options)?;
-            println!(
-                "soranet-gateway-m3 wrote {} (markdown {})",
-                outcome.summary_json.display(),
-                outcome.summary_markdown.display()
-            );
-        }
-        CommandKind::SoranetGatewayOpsM0 { options } => {
-            let outcome = soranet_gateway_ops::write_gateway_ops_pack(options)?;
-            println!(
-                "soranet-gateway-ops-m0 wrote {}",
-                outcome.summary_path.display()
-            );
-        }
         CommandKind::SoranetGatewayPq { options } => {
             let outcome = soranet_gateway_pq::run_gateway_pq_readiness(options)?;
             println!(
@@ -1469,13 +1394,6 @@ fn entrypoint() -> Result<(), Box<dyn Error>> {
                 "soranet-bug-bounty wrote summary={} triage={}",
                 outcome.summary_path.display(),
                 outcome.triage_checklist_path.display()
-            );
-        }
-        CommandKind::SoranetGatewayOpsM1 { options } => {
-            let outcome = soranet_gateway_ops::write_gateway_ops_federated_pack(options)?;
-            println!(
-                "soranet-gateway-ops-m1 wrote {}",
-                outcome.summary_path.display()
             );
         }
         CommandKind::SoranetGatewayChaos { options } => {
@@ -1530,13 +1448,6 @@ fn entrypoint() -> Result<(), Box<dyn Error>> {
                 outcome.parquet_path.display(),
                 outcome.ledger_path.display(),
                 outcome.reconciliation_report_path.display()
-            );
-        }
-        CommandKind::SoranetGatewayBillingM0 { options } => {
-            let outcome = soranet_billing::write_billing_m0_pack(options)?;
-            println!(
-                "soranet-gateway-billing-m0 wrote {}",
-                outcome.summary_path.display()
             );
         }
         CommandKind::TaikaiAnchorBundle { options } => {
@@ -1629,17 +1540,7 @@ fn entrypoint() -> Result<(), Box<dyn Error>> {
             if let Some(target) = json_out {
                 let mut serialized = serde_json::to_string_pretty(&report)?;
                 serialized.push('\n');
-                match target {
-                    JsonTarget::Stdout => {
-                        print!("{serialized}");
-                    }
-                    JsonTarget::File(path) => {
-                        if let Some(parent) = path.parent() {
-                            fs::create_dir_all(parent)?;
-                        }
-                        fs::write(path, serialized)?;
-                    }
-                }
+                write_rendered_json_target(&serialized, Some(&target), true)?;
             }
         }
         CommandKind::NexusLaneMaintenance { options } => {
@@ -1668,18 +1569,6 @@ fn entrypoint() -> Result<(), Box<dyn Error>> {
             } else {
                 nexus::write_lane_commitment_fixtures(&output)?;
             }
-        }
-        CommandKind::SoranetTestnetKit { output } => {
-            generate_testnet_kit(output)?;
-        }
-        CommandKind::SoranetTestnetMetrics { input, output } => {
-            evaluate_testnet_metrics(input, output)?;
-        }
-        CommandKind::SoranetTestnetFeed { options } => {
-            generate_verification_feed(*options)?;
-        }
-        CommandKind::SoranetTestnetDrillBundle { options } => {
-            generate_drill_bundle(*options)?;
         }
         CommandKind::FastpqBenchManifest { options } => {
             fastpq::write_bench_manifest(*options)?;
@@ -1713,14 +1602,7 @@ fn entrypoint() -> Result<(), Box<dyn Error>> {
             if let Some(target) = json {
                 let mut rendered = serde_json::to_string_pretty(&summaries)?;
                 rendered.push('\n');
-                match target {
-                    JsonTarget::Stdout => {
-                        print!("{rendered}");
-                    }
-                    JsonTarget::File(path) => {
-                        fs::write(path, rendered)?;
-                    }
-                }
+                write_rendered_json_target(&rendered, Some(&target), false)?;
             } else {
                 for summary in &summaries {
                     println!("{}", summary.name);
@@ -1744,14 +1626,7 @@ fn entrypoint() -> Result<(), Box<dyn Error>> {
             let render = soradns::build_binding_template(&options)?;
             let mut rendered = serde_json::to_string_pretty(&render.payload)?;
             rendered.push('\n');
-            match json {
-                Some(JsonTarget::Stdout) | None => {
-                    print!("{rendered}");
-                }
-                Some(JsonTarget::File(path)) => {
-                    fs::write(path, rendered)?;
-                }
-            }
+            write_rendered_json_target(&rendered, json.as_ref(), false)?;
             if let Some(path) = headers_out {
                 if let Some(parent) = path.parent() {
                     fs::create_dir_all(parent)?;
@@ -1766,53 +1641,25 @@ fn entrypoint() -> Result<(), Box<dyn Error>> {
             let payload = soradns::build_gar_template(&options)?;
             let mut rendered = serde_json::to_string_pretty(&payload)?;
             rendered.push('\n');
-            match output {
-                Some(JsonTarget::Stdout) | None => {
-                    print!("{rendered}");
-                }
-                Some(JsonTarget::File(path)) => {
-                    fs::write(path, rendered)?;
-                }
-            }
+            write_rendered_json_target(&rendered, output.as_ref(), false)?;
         }
         CommandKind::SoradnsAcmePlan { options, output } => {
             let plan = soradns::build_acme_plan(&options)?;
             let mut rendered = serde_json::to_string_pretty(&plan)?;
             rendered.push('\n');
-            match output {
-                JsonTarget::Stdout => {
-                    print!("{rendered}");
-                }
-                JsonTarget::File(path) => {
-                    fs::write(path, rendered)?;
-                }
-            }
+            write_rendered_json_target(&rendered, Some(&output), false)?;
         }
         CommandKind::SoradnsCachePlan { options, output } => {
             let plan = soradns::build_cache_invalidation_plan(&options)?;
             let mut rendered = serde_json::to_string_pretty(&plan)?;
             rendered.push('\n');
-            match output {
-                JsonTarget::Stdout => {
-                    print!("{rendered}");
-                }
-                JsonTarget::File(path) => {
-                    fs::write(path, rendered)?;
-                }
-            }
+            write_rendered_json_target(&rendered, Some(&output), false)?;
         }
         CommandKind::SoradnsRoutePlan { options, output } => {
             let plan = soradns::build_route_plan(&options)?;
             let mut rendered = serde_json::to_string_pretty(&plan)?;
             rendered.push('\n');
-            match output {
-                JsonTarget::Stdout => {
-                    print!("{rendered}");
-                }
-                JsonTarget::File(path) => {
-                    fs::write(path, rendered)?;
-                }
-            }
+            write_rendered_json_target(&rendered, Some(&output), false)?;
         }
         CommandKind::SoradnsVerifyBinding {
             binding,
@@ -1844,17 +1691,7 @@ fn entrypoint() -> Result<(), Box<dyn Error>> {
             if let Some(target) = &options.json_out {
                 let mut rendered = serde_json::to_string_pretty(&summary.to_json_value())?;
                 rendered.push('\n');
-                match target {
-                    JsonTarget::Stdout => {
-                        print!("{rendered}");
-                    }
-                    JsonTarget::File(path) => {
-                        if let Some(parent) = path.parent() {
-                            fs::create_dir_all(parent)?;
-                        }
-                        fs::write(path, rendered)?;
-                    }
-                }
+                write_rendered_json_target(&rendered, Some(target), true)?;
             } else {
                 println!(
                     "[soradns] verified GAR {} -> {} (canonical_label={}, hosts={}, telemetry_labels={}, valid_from={}, valid_until={})",
@@ -1964,16 +1801,94 @@ where
         print_usage();
         return Err("missing command".into());
     };
+    let required_path = |pending: &mut std::iter::Peekable<I>, flag: &str| {
+        let path = pending
+            .next()
+            .ok_or_else(|| format!("expected path after {flag}"))?;
+        normalize_path(Path::new(&path))
+    };
+    let required_value =
+        |pending: &mut std::iter::Peekable<I>, flag: &str| -> Result<String, Box<dyn Error>> {
+            pending
+                .next()
+                .ok_or_else(|| format!("expected value after {flag}").into())
+        };
+    let json_target =
+        |pending: &mut std::iter::Peekable<I>, flag: &str| -> Result<JsonTarget, Box<dyn Error>> {
+            let path = pending
+                .next()
+                .ok_or_else(|| format!("expected path after {flag}"))?;
+            Ok(if path == "-" {
+                JsonTarget::Stdout
+            } else {
+                JsonTarget::File(normalize_path(Path::new(&path))?)
+            })
+        };
+    let unknown_flag = |command: &str, flag: &str| -> Box<dyn Error> {
+        format!("unknown flag for {command}: {flag}").into()
+    };
+    let parse_pop_bundle_options =
+        |pending: &mut std::iter::Peekable<I>, command: &str| -> Result<_, Box<dyn Error>> {
+            let mut input = None;
+            let mut roa_bundle = None;
+            let mut output_dir = None;
+            let mut edns_resolver = None;
+            let mut edns_tool = None;
+            let mut skip_edns = false;
+            let mut skip_ds = false;
+            let mut image_tag = "latest".to_string();
+            while let Some(arg) = pending.next() {
+                match arg.as_str() {
+                    "--input" => input = Some(required_path(pending, "--input")?),
+                    "--roa" => roa_bundle = Some(required_path(pending, "--roa")?),
+                    "--output-dir" => {
+                        output_dir = Some(required_path(pending, "--output-dir")?);
+                    }
+                    "--edns-resolver" => {
+                        edns_resolver = Some(
+                            pending
+                                .next()
+                                .ok_or("expected resolver address after --edns-resolver")?,
+                        );
+                    }
+                    "--edns-tool" => {
+                        edns_tool = Some(
+                            pending
+                                .next()
+                                .ok_or("expected binary name after --edns-tool")?,
+                        );
+                    }
+                    "--skip-edns" => skip_edns = true,
+                    "--skip-ds" => skip_ds = true,
+                    "--image-tag" => {
+                        image_tag = pending.next().ok_or("expected tag after --image-tag")?;
+                    }
+                    flag => return Err(unknown_flag(command, flag)),
+                }
+            }
+            Ok(soranet_pop::PopBundleOptions {
+                descriptor: input.ok_or_else(|| format!("{command} requires --input <path>"))?,
+                roa_bundle,
+                output_dir: output_dir.unwrap_or_else(|| {
+                    workspace_root()
+                        .join("artifacts")
+                        .join("soranet_pop")
+                        .join("bundle")
+                }),
+                edns_resolver,
+                edns_tool,
+                skip_edns,
+                skip_ds,
+                image_tag,
+            })
+        };
 
     match cmd.as_str() {
         "-h" | "--help" => Ok(CommandKind::Help),
         "soracloud-inrou-smoke" => {
-            let Some(mode) = args.next() else {
-                return Err(
-                    "soracloud-inrou-smoke requires a mode (portable|firecracker|mixed-host)"
-                        .into(),
-                );
-            };
+            let mode = args
+                .next()
+                .ok_or("soracloud-inrou-smoke requires a mode (portable|firecracker|mixed-host)")?;
             match mode.as_str() {
                 "portable" => Ok(CommandKind::SoracloudInrouSmoke {
                     mode: soracloud_inrou::CommandMode::Portable,
@@ -1987,15 +1902,11 @@ where
                     while let Some(arg) = pending.next() {
                         match arg.as_str() {
                             "--inventory" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --inventory".into());
-                                };
-                                inventory = Some(normalize_path(Path::new(&path))?);
+                                inventory = Some(required_path(&mut pending, "--inventory")?);
                             }
                             flag => {
                                 return Err(
-                                    format!("unknown flag for soracloud-inrou-smoke mixed-host: {flag}")
-                                        .into(),
+                                    unknown_flag("soracloud-inrou-smoke mixed-host", flag),
                                 );
                             }
                         }
@@ -2024,31 +1935,20 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "-o" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output".into());
-                        };
-                        outputs.push(normalize_path(Path::new(&path))?);
+                        outputs.push(required_path(&mut pending, "--output")?);
                     }
                     "--manifest" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --manifest".into());
-                        };
-                        manifest_path = Some(normalize_path(Path::new(&path))?);
+                        manifest_path = Some(required_path(&mut pending, "--manifest")?);
                     }
                     "--signature-envelope" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --signature-envelope".into());
-                        };
-                        signature_envelope = Some(normalize_path(Path::new(&path))?);
+                        signature_envelope =
+                            Some(required_path(&mut pending, "--signature-envelope")?);
                     }
                     "--signing-payload" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --signing-payload".into());
-                        };
-                        signing_payload = Some(normalize_path(Path::new(&path))?);
+                        signing_payload = Some(required_path(&mut pending, "--signing-payload")?);
                     }
                     "--unsigned-manifest" => unsigned_manifest = true,
-                    flag => return Err(format!("unknown flag for openapi: {flag}").into()),
+                    flag => return Err(unknown_flag("openapi", flag)),
                 }
             }
 
@@ -2124,31 +2024,17 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --out".into());
-                        };
-                        if path == "-" {
-                            output = Some(JsonTarget::Stdout);
-                        } else {
-                            output = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
-                        }
+                        output = Some(json_target(&mut pending, "--out")?);
                     }
                     "--seed" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --seed".into());
-                        };
+                        let value = required_value(&mut pending, "--seed")?;
                         seed = da::parse_seed(&value)?;
                     }
                     "--config" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --config".into());
-                        };
-                        config_path = Some(normalize_path(Path::new(&path))?);
+                        config_path = Some(required_path(&mut pending, "--config")?);
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for da-threat-model-report: {flag}").into()
-                        );
+                        return Err(unknown_flag("da-threat-model-report", flag));
                     }
                 }
             }
@@ -2170,46 +2056,23 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--config" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --config".into());
-                        };
-                        config = Some(normalize_path(Path::new(&path))?);
+                        config = Some(required_path(&mut pending, "--config")?);
                     }
                     "--manifest" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --manifest".into());
-                        };
-                        manifests.push(normalize_path(Path::new(&path))?);
+                        manifests.push(required_path(&mut pending, "--manifest")?);
                     }
                     "--replication-order" | "--order" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --replication-order".into());
-                        };
-                        orders.push(normalize_path(Path::new(&path))?);
+                        orders.push(required_path(&mut pending, "--replication-order")?);
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
-                        if path == "-" {
-                            json_out = Some(JsonTarget::Stdout);
-                        } else {
-                            json_out = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
-                        }
+                        json_out = Some(json_target(&mut pending, "--json-out")?);
                     }
                     "--plan-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --plan-out".into());
-                        };
-                        if path == "-" {
-                            plan_out = Some(JsonTarget::Stdout);
-                        } else {
-                            plan_out = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
-                        }
+                        plan_out = Some(json_target(&mut pending, "--plan-out")?);
                     }
                     "--allow-mismatch" => allow_mismatch = true,
                     flag => {
-                        return Err(format!("unknown flag for da-replication-audit: {flag}").into());
+                        return Err(unknown_flag("da-replication-audit", flag));
                     }
                 }
             }
@@ -2241,34 +2104,19 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--receipt" | "--receipts" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --receipt/--receipts".into());
-                        };
-                        receipts.push(normalize_path(Path::new(&path))?);
+                        receipts.push(required_path(&mut pending, "--receipt/--receipts")?);
                     }
                     "--block" | "--commitment" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --block".into());
-                        };
-                        blocks.push(normalize_path(Path::new(&path))?);
+                        blocks.push(required_path(&mut pending, "--block")?);
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
-                        if path == "-" {
-                            json_out = Some(JsonTarget::Stdout);
-                        } else {
-                            json_out = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
-                        }
+                        json_out = Some(json_target(&mut pending, "--json-out")?);
                     }
                     "--allow-unexpected" => {
                         allow_unexpected = true;
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for da-commitment-reconcile: {flag}").into()
-                        );
+                        return Err(unknown_flag("da-commitment-reconcile", flag));
                     }
                 }
             }
@@ -2299,29 +2147,16 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--config" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --config".into());
-                        };
-                        config = Some(normalize_path(Path::new(&path))?);
+                        config = Some(required_path(&mut pending, "--config")?);
                     }
                     "--extra-path" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --extra-path".into());
-                        };
-                        extra_paths.push(normalize_path(Path::new(&path))?);
+                        extra_paths.push(required_path(&mut pending, "--extra-path")?);
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
-                        if path == "-" {
-                            json_out = Some(JsonTarget::Stdout);
-                        } else {
-                            json_out = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
-                        }
+                        json_out = Some(json_target(&mut pending, "--json-out")?);
                     }
                     flag => {
-                        return Err(format!("unknown flag for da-privilege-audit: {flag}").into());
+                        return Err(unknown_flag("da-privilege-audit", flag));
                     }
                 }
             }
@@ -2351,21 +2186,13 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--manifest" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --manifest".into());
-                        };
-                        manifest = Some(normalize_path(Path::new(&path))?);
+                        manifest = Some(required_path(&mut pending, "--manifest")?);
                     }
                     "--payload" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --payload".into());
-                        };
-                        payload = Some(normalize_path(Path::new(&path))?);
+                        payload = Some(required_path(&mut pending, "--payload")?);
                     }
                     "--payload-bytes" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --payload-bytes".into());
-                        };
+                        let value = required_value(&mut pending, "--payload-bytes")?;
                         payload_bytes = Some(
                             value
                                 .parse::<usize>()
@@ -2373,9 +2200,7 @@ where
                         );
                     }
                     "--sample-count" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --sample-count".into());
-                        };
+                        let value = required_value(&mut pending, "--sample-count")?;
                         sample_count = Some(
                             value
                                 .parse::<usize>()
@@ -2383,15 +2208,11 @@ where
                         );
                     }
                     "--sample-seed" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --sample-seed".into());
-                        };
+                        let value = required_value(&mut pending, "--sample-seed")?;
                         sample_seed = Some(da::parse_seed(&value)?);
                     }
                     "--budget-ms" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --budget-ms".into());
-                        };
+                        let value = required_value(&mut pending, "--budget-ms")?;
                         budget_ms = Some(
                             value
                                 .parse::<u64>()
@@ -2399,19 +2220,10 @@ where
                         );
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
-                        if path == "-" {
-                            json_out = Some(JsonTarget::Stdout);
-                        } else {
-                            json_out = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
-                        }
+                        json_out = Some(json_target(&mut pending, "--json-out")?);
                     }
                     "--markdown-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --markdown-out".into());
-                        };
+                        let path = pending.next().ok_or("expected path after --markdown-out")?;
                         if path == "-" {
                             markdown_out = Some(PathBuf::from("-"));
                         } else {
@@ -2419,15 +2231,13 @@ where
                         }
                     }
                     "--iterations" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --iterations".into());
-                        };
+                        let value = required_value(&mut pending, "--iterations")?;
                         iterations = value
                             .parse::<usize>()
                             .map_err(|err| format!("invalid --iterations: {err}"))?;
                     }
                     flag => {
-                        return Err(format!("unknown flag for da-proof-bench: {flag}").into());
+                        return Err(unknown_flag("da-proof-bench", flag));
                     }
                 }
             }
@@ -2469,13 +2279,10 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--config" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --config".into());
-                        };
-                        config = Some(normalize_path(Path::new(&path))?);
+                        config = Some(required_path(&mut pending, "--config")?);
                     }
                     flag => {
-                        return Err(format!("unknown flag for config-debug: {flag}").into());
+                        return Err(unknown_flag("config-debug", flag));
                     }
                 }
             }
@@ -2491,26 +2298,17 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--manifest" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --manifest".into());
-                        };
-                        manifest_path = Some(normalize_path(Path::new(&path))?);
+                        manifest_path = Some(required_path(&mut pending, "--manifest")?);
                     }
                     "--spec" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --spec".into());
-                        };
-                        spec_path = Some(normalize_path(Path::new(&path))?);
+                        spec_path = Some(required_path(&mut pending, "--spec")?);
                     }
                     "--allow-unsigned" => allow_unsigned = true,
                     "--allowed-signers" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --allowed-signers".into());
-                        };
-                        allowed_signers = Some(normalize_path(Path::new(&path))?);
+                        allowed_signers = Some(required_path(&mut pending, "--allowed-signers")?);
                     }
                     flag => {
-                        return Err(format!("unknown flag for openapi-verify: {flag}").into());
+                        return Err(unknown_flag("openapi-verify", flag));
                     }
                 }
             }
@@ -2524,9 +2322,9 @@ where
             })
         }
         "address-manifest" => {
-            let Some(subcommand) = args.next() else {
-                return Err("address-manifest requires a subcommand (e.g. `verify`)".into());
-            };
+            let subcommand = args
+                .next()
+                .ok_or("address-manifest requires a subcommand (e.g. `verify`)")?;
             match subcommand.as_str() {
                 "verify" => {
                     let mut bundle: Option<PathBuf> = None;
@@ -2535,22 +2333,13 @@ where
                     while let Some(arg) = pending.next() {
                         match arg.as_str() {
                             "--bundle" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --bundle".into());
-                                };
-                                bundle = Some(normalize_path(Path::new(&path))?);
+                                bundle = Some(required_path(&mut pending, "--bundle")?);
                             }
                             "--previous" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --previous".into());
-                                };
-                                previous = Some(normalize_path(Path::new(&path))?);
+                                previous = Some(required_path(&mut pending, "--previous")?);
                             }
                             flag => {
-                                return Err(format!(
-                                    "unknown flag for address-manifest verify: {flag}"
-                                )
-                                .into());
+                                return Err(unknown_flag("address-manifest verify", flag));
                             }
                         }
                     }
@@ -2570,9 +2359,9 @@ where
             }
         }
         "compute" => {
-            let Some(subcmd) = args.next() else {
-                return Err("compute requires a subcommand (slo-report|fixtures)".into());
-            };
+            let subcmd = args
+                .next()
+                .ok_or("compute requires a subcommand (slo-report|fixtures)")?;
             match subcmd.as_str() {
                 "slo-report" => {
                     let mut manifest =
@@ -2585,21 +2374,17 @@ where
                     while let Some(arg) = pending.next() {
                         match arg.as_str() {
                             "--manifest" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("--manifest requires a path".into());
-                                };
+                                let path = pending.next().ok_or("--manifest requires a path")?;
                                 manifest = normalize_path(Path::new(&path))?;
                             }
                             "--json-out" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("--json-out requires a path".into());
-                                };
+                                let path = pending.next().ok_or("--json-out requires a path")?;
                                 json_out = PathBuf::from(path);
                             }
                             "--markdown-out" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("--markdown-out requires a path or '-'".into());
-                                };
+                                let path = pending
+                                    .next()
+                                    .ok_or("--markdown-out requires a path or '-'")?;
                                 if path == "-" {
                                     markdown_out = None;
                                 } else {
@@ -2607,9 +2392,9 @@ where
                                 }
                             }
                             "--samples" => {
-                                let Some(val) = pending.next() else {
-                                    return Err("--samples requires a positive integer".into());
-                                };
+                                let val = pending
+                                    .next()
+                                    .ok_or("--samples requires a positive integer")?;
                                 let parsed: usize = val.parse().map_err(|_| {
                                     format!("invalid value `{val}` for --samples (usize expected)")
                                 })?;
@@ -2639,9 +2424,7 @@ where
                     while let Some(arg) = pending.next() {
                         match arg.as_str() {
                             "-o" | "--out" | "--output" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("--output requires a directory".into());
-                                };
+                                let path = pending.next().ok_or("--output requires a directory")?;
                                 output_dir = PathBuf::from(path);
                             }
                             flag => {
@@ -2669,15 +2452,12 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output".into());
-                        };
-                        target = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
+                        target = Some(JsonTarget::File(required_path(&mut pending, "--output")?));
                     }
                     "--stdout" => target = Some(JsonTarget::Stdout),
                     "--verify" => verify = true,
                     flag => {
-                        return Err(format!("unknown flag for address-vectors: {flag}").into());
+                        return Err(unknown_flag("address-vectors", flag));
                     }
                 }
             }
@@ -2686,57 +2466,6 @@ where
             }
             let target = target.unwrap_or(JsonTarget::File(default_address_vectors_path()?));
             Ok(CommandKind::AddressVectors { target, verify })
-        }
-        "address-local8-gate" => {
-            let mut input: Option<PathBuf> = None;
-            let mut window_days: u64 = 30;
-            let mut json_out: Option<JsonTarget> = None;
-            let mut check_collisions = true;
-            let mut pending = args.peekable();
-            while let Some(arg) = pending.next() {
-                match arg.as_str() {
-                    "--input" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --input".into());
-                        };
-                        input = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--window-days" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --window-days".into());
-                        };
-                        window_days = value.parse::<u64>().map_err(|err| {
-                            format!("failed to parse --window-days `{value}`: {err}")
-                        })?;
-                        if window_days == 0 {
-                            return Err("--window-days must be greater than zero".into());
-                        }
-                    }
-                    "--json-out" => {
-                        let Some(target) = pending.next() else {
-                            return Err("expected path or '-' after --json-out".into());
-                        };
-                        if target == "-" {
-                            json_out = Some(JsonTarget::Stdout);
-                        } else {
-                            json_out = Some(JsonTarget::File(normalize_path(Path::new(&target))?));
-                        }
-                    }
-                    "--skip-collisions" => {
-                        check_collisions = false;
-                    }
-                    flag => {
-                        return Err(format!("unknown flag for address-local8-gate: {flag}").into());
-                    }
-                }
-            }
-            let input = input.ok_or("address-local8-gate requires --input <prom-range.json>")?;
-            Ok(CommandKind::AddressLocalGate {
-                input,
-                window_days,
-                json_out,
-                check_collisions,
-            })
         }
         "zk-vote-tally-bundle" => {
             let mut output = None;
@@ -2748,17 +2477,12 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --out".into());
-                        };
-                        output = Some(normalize_path(Path::new(&path))?);
+                        output = Some(required_path(&mut pending, "--out")?);
                     }
                     "--verify" => verify = true,
                     "--print-hashes" => print_hashes = true,
                     "--summary-json" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected path after --summary-json".into());
-                        };
+                        let value = pending.next().ok_or("expected path after --summary-json")?;
                         if value == "-" {
                             summary_target = Some(JsonTarget::Stdout);
                         } else {
@@ -2767,9 +2491,7 @@ where
                         }
                     }
                     "--attestation" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected path after --attestation".into());
-                        };
+                        let value = pending.next().ok_or("expected path after --attestation")?;
                         if value == "-" {
                             attestation_target = Some(JsonTarget::Stdout);
                         } else {
@@ -2778,7 +2500,7 @@ where
                         }
                     }
                     flag => {
-                        return Err(format!("unknown flag for zk-vote-tally-bundle: {flag}").into());
+                        return Err(unknown_flag("zk-vote-tally-bundle", flag));
                     }
                 }
             }
@@ -2803,41 +2525,29 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --out".into());
-                        };
-                        output = Some(normalize_path(Path::new(&path))?);
+                        output = Some(required_path(&mut pending, "--out")?);
                     }
                     "--profile" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected profile name after --profile".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected profile name after --profile")?;
                         profile = value;
                     }
                     "--no-archive" => archive = false,
                     "--kagami" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --kagami".into());
-                        };
-                        kagami = Some(normalize_path(Path::new(&path))?);
+                        kagami = Some(required_path(&mut pending, "--kagami")?);
                     }
                     "--matrix" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --matrix".into());
-                        };
-                        matrix = Some(normalize_path(Path::new(&path))?);
+                        matrix = Some(required_path(&mut pending, "--matrix")?);
                     }
                     "--smoke" => {
                         smoke = true;
                     }
                     "--stage" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --stage".into());
-                        };
-                        stage = Some(normalize_path(Path::new(&path))?);
+                        stage = Some(required_path(&mut pending, "--stage")?);
                     }
                     flag => {
-                        return Err(format!("unknown flag for mochi-bundle: {flag}").into());
+                        return Err(unknown_flag("mochi-bundle", flag));
                     }
                 }
             }
@@ -2862,34 +2572,23 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--profile" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected profile after --profile".into());
-                        };
+                        let value = pending.next().ok_or("expected profile after --profile")?;
                         profiles.push(value);
                     }
                     "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --out".into());
-                        };
-                        output = Some(normalize_path(Path::new(&path))?);
+                        output = Some(required_path(&mut pending, "--out")?);
                     }
                     "--kagami" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --kagami".into());
-                        };
-                        kagami = Some(normalize_path(Path::new(&path))?);
+                        kagami = Some(required_path(&mut pending, "--kagami")?);
                     }
                     "--nexus-xor-asset-definition-id" => {
-                        let Some(asset_definition_id) = pending.next() else {
-                            return Err(
-                                "expected canonical Base58 id after --nexus-xor-asset-definition-id"
-                                    .into(),
-                            );
-                        };
+                        let asset_definition_id = pending.next().ok_or(
+                            "expected canonical Base58 id after --nexus-xor-asset-definition-id",
+                        )?;
                         nexus_xor_asset_definition_id = Some(asset_definition_id);
                     }
                     flag => {
-                        return Err(format!("unknown flag for kagami-profiles: {flag}").into());
+                        return Err(unknown_flag("kagami-profiles", flag));
                     }
                 }
             }
@@ -2912,14 +2611,11 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --out".into());
-                        };
-                        output = Some(normalize_path(Path::new(&path))?);
+                        output = Some(required_path(&mut pending, "--out")?);
                     }
                     "--verify" => verify = true,
                     flag => {
-                        return Err(format!("unknown flag for soranet-fixtures: {flag}").into());
+                        return Err(unknown_flag("soranet-fixtures", flag));
                     }
                 }
             }
@@ -2937,44 +2633,31 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--out" | "--output-dir" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output-dir".into());
-                        };
-                        output_dir = Some(normalize_path(Path::new(&path))?);
+                        output_dir = Some(required_path(&mut pending, "--output-dir")?);
                     }
                     "--pop" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected label after --pop".into());
-                        };
+                        let value = pending.next().ok_or("expected label after --pop")?;
                         pop_label = value;
                     }
                     "--gateway" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected host after --gateway".into());
-                        };
+                        let value = pending.next().ok_or("expected host after --gateway")?;
                         gateway_host = value;
                     }
                     "--resolver" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected host after --resolver".into());
-                        };
+                        let value = pending.next().ok_or("expected host after --resolver")?;
                         resolver_host = value;
                     }
                     "--quarter" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected label after --quarter".into());
-                        };
+                        let value = pending.next().ok_or("expected label after --quarter")?;
                         quarter_label = Some(value);
                     }
                     "--now" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected unix seconds after --now".into());
-                        };
+                        let value = pending.next().ok_or("expected unix seconds after --now")?;
                         let secs: u64 = value.parse()?;
                         now_override = Some(UNIX_EPOCH + Duration::from_secs(secs));
                     }
                     flag => {
-                        return Err(format!("unknown flag for soranet-chaos-kit: {flag}").into());
+                        return Err(unknown_flag("soranet-chaos-kit", flag));
                     }
                 }
             }
@@ -2998,23 +2681,13 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--log" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --log".into());
-                        };
-                        log_path = Some(normalize_path(Path::new(&path))?);
+                        log_path = Some(required_path(&mut pending, "--log")?);
                     }
                     "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --out".into());
-                        };
-                        if path == "-" {
-                            json_out = Some(JsonTarget::Stdout);
-                        } else {
-                            json_out = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
-                        }
+                        json_out = Some(json_target(&mut pending, "--out")?);
                     }
                     flag => {
-                        return Err(format!("unknown flag for soranet-chaos-report: {flag}").into());
+                        return Err(unknown_flag("soranet-chaos-report", flag));
                     }
                 }
             }
@@ -3031,18 +2704,13 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --out".into());
-                        };
-                        output = Some(normalize_path(Path::new(&path))?);
+                        output = Some(required_path(&mut pending, "--out")?);
                     }
                     "--verify" | "--check" => {
                         verify = true;
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for sorafs-gateway-fixtures: {flag}").into()
-                        );
+                        return Err(unknown_flag("sorafs-gateway-fixtures", flag));
                     }
                 }
             }
@@ -3058,15 +2726,10 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --out".into());
-                        };
-                        output = Some(normalize_path(Path::new(&path))?);
+                        output = Some(required_path(&mut pending, "--out")?);
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for sorafs-admission-fixtures: {flag}").into(),
-                        );
+                        return Err(unknown_flag("sorafs-admission-fixtures", flag));
                     }
                 }
             }
@@ -3091,15 +2754,10 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--scoreboard" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --scoreboard".into());
-                        };
-                        scoreboard_paths.push(normalize_path(Path::new(&path))?);
+                        scoreboard_paths.push(required_path(&mut pending, "--scoreboard")?);
                     }
                     "--min-providers" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --min-providers".into());
-                        };
+                        let value = required_value(&mut pending, "--min-providers")?;
                         let parsed: usize = value.parse().map_err(|err| {
                             format!("invalid --min-providers value `{value}`: {err}")
                         })?;
@@ -3109,10 +2767,7 @@ where
                         min_providers = parsed;
                     }
                     "--summary" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --summary".into());
-                        };
-                        summary_paths.push(normalize_path(Path::new(&path))?);
+                        summary_paths.push(required_path(&mut pending, "--summary")?);
                     }
                     "--allow-zero-weight" => {
                         require_positive_weight = false;
@@ -3133,22 +2788,15 @@ where
                         require_direct_only = true;
                     }
                     "--adoption-override-id" | "--override-id" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --adoption-override-id".into());
-                        };
+                        let value = required_value(&mut pending, "--adoption-override-id")?;
                         validate_sorafs_adoption_override_id(&value)?;
                         adoption_override_id = Some(value);
                     }
                     "--report" | "--report-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --report".into());
-                        };
-                        report = Some(normalize_path(Path::new(&path))?);
+                        report = Some(required_path(&mut pending, "--report")?);
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for sorafs-adoption-check: {flag}").into()
-                        );
+                        return Err(unknown_flag("sorafs-adoption-check", flag));
                     }
                 }
             }
@@ -3182,35 +2830,22 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--previous" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected path after --previous".into());
-                        };
-                        previous = Some(normalize_path(Path::new(&value))?);
+                        previous = Some(required_path(&mut pending, "--previous")?);
                     }
                     "--current" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected path after --current".into());
-                        };
-                        current = Some(normalize_path(Path::new(&value))?);
+                        current = Some(required_path(&mut pending, "--current")?);
                     }
                     "--threshold-percent" => {
-                        let Some(raw) = pending.next() else {
-                            return Err("expected value after --threshold-percent".into());
-                        };
+                        let raw = required_value(&mut pending, "--threshold-percent")?;
                         threshold_percent = raw.parse().map_err(|err| {
                             format!("invalid --threshold-percent value `{raw}`: {err}")
                         })?;
                     }
                     "--report" | "--report-out" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected path after --report".into());
-                        };
-                        report = Some(normalize_path(Path::new(&value))?);
+                        report = Some(required_path(&mut pending, "--report")?);
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for sorafs-scoreboard-diff: {flag}").into()
-                        );
+                        return Err(unknown_flag("sorafs-scoreboard-diff", flag));
                     }
                 }
             }
@@ -3234,22 +2869,15 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--profile" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --profile".into());
-                        };
+                        let value = required_value(&mut pending, "--profile")?;
                         let path = sorafs::resolve_taikai_cache_profile_path(&value)?;
                         profile_paths.push(path);
                     }
                     "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --out/--output".into());
-                        };
-                        output_root = Some(normalize_path(Path::new(&path))?);
+                        output_root = Some(required_path(&mut pending, "--out/--output")?);
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for sorafs-taikai-cache-bundle: {flag}").into(),
-                        );
+                        return Err(unknown_flag("sorafs-taikai-cache-bundle", flag));
                     }
                 }
             }
@@ -3270,35 +2898,19 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--spool" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected path after --spool".into());
-                        };
-                        spool_dir = Some(normalize_path(Path::new(&value))?);
+                        spool_dir = Some(required_path(&mut pending, "--spool")?);
                     }
                     "--copy-dir" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected path after --copy-dir".into());
-                        };
-                        copy_dir = Some(normalize_path(Path::new(&value))?);
+                        copy_dir = Some(required_path(&mut pending, "--copy-dir")?);
                     }
                     "--signing-key" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected path after --signing-key".into());
-                        };
-                        signing_key = Some(normalize_path(Path::new(&value))?);
+                        signing_key = Some(required_path(&mut pending, "--signing-key")?);
                     }
                     "-o" | "--out" | "--output" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected path after --out/--output".into());
-                        };
-                        if value == "-" {
-                            output = Some(JsonTarget::Stdout);
-                        } else {
-                            output = Some(JsonTarget::File(normalize_path(Path::new(&value))?));
-                        }
+                        output = Some(json_target(&mut pending, "--out/--output")?);
                     }
                     flag => {
-                        return Err(format!("unknown flag for taikai-anchor-bundle: {flag}").into());
+                        return Err(unknown_flag("taikai-anchor-bundle", flag));
                     }
                 }
             }
@@ -3321,33 +2933,19 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--envelope" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --envelope".into());
-                        };
-                        envelope = Some(normalize_path(Path::new(&path))?);
+                        envelope = Some(required_path(&mut pending, "--envelope")?);
                     }
                     "--gar" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --gar".into());
-                        };
-                        gar_path = Some(normalize_path(Path::new(&path))?);
+                        gar_path = Some(required_path(&mut pending, "--gar")?);
                     }
                     "--cek-receipt" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --cek-receipt".into());
-                        };
-                        cek_receipt = Some(normalize_path(Path::new(&path))?);
+                        cek_receipt = Some(required_path(&mut pending, "--cek-receipt")?);
                     }
                     "--bundle" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --bundle".into());
-                        };
-                        bundle_path = Some(normalize_path(Path::new(&path))?);
+                        bundle_path = Some(required_path(&mut pending, "--bundle")?);
                     }
                     "--json-out" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --json-out".into());
-                        };
+                        let value = required_value(&mut pending, "--json-out")?;
                         if value == "-" {
                             json_out = Some(JsonTarget::Stdout);
                         } else {
@@ -3355,7 +2953,7 @@ where
                         }
                     }
                     flag => {
-                        return Err(format!("unknown flag for taikai-rpt-verify: {flag}").into());
+                        return Err(unknown_flag("taikai-rpt-verify", flag));
                     }
                 }
             }
@@ -3383,15 +2981,10 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--log" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --log".into());
-                        };
-                        log_paths.push(normalize_path(Path::new(&path))?);
+                        log_paths.push(required_path(&mut pending, "--log")?);
                     }
                     "--window-days" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --window-days".into());
-                        };
+                        let value = required_value(&mut pending, "--window-days")?;
                         let parsed: u64 = value.parse().map_err(|err| {
                             format!("invalid --window-days value `{value}`: {err}")
                         })?;
@@ -3401,9 +2994,7 @@ where
                         window_days = parsed;
                     }
                     "--min-pq-ratio" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --min-pq-ratio".into());
-                        };
+                        let value = required_value(&mut pending, "--min-pq-ratio")?;
                         let parsed: f64 = value.parse().map_err(|err| {
                             format!("invalid --min-pq-ratio value `{value}`: {err}")
                         })?;
@@ -3413,17 +3004,13 @@ where
                         min_pq_ratio = parsed;
                     }
                     "--max-no-provider-errors" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --max-no-provider-errors".into());
-                        };
+                        let value = required_value(&mut pending, "--max-no-provider-errors")?;
                         max_no_provider_errors = value.parse().map_err(|err| {
                             format!("invalid --max-no-provider-errors value `{value}`: {err}")
                         })?;
                     }
                     "--max-brownout-ratio" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --max-brownout-ratio".into());
-                        };
+                        let value = required_value(&mut pending, "--max-brownout-ratio")?;
                         let parsed: f64 = value.parse().map_err(|err| {
                             format!("invalid --max-brownout-ratio value `{value}`: {err}")
                         })?;
@@ -3433,9 +3020,7 @@ where
                         max_brownout_ratio = parsed;
                     }
                     "--min-fetches" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --min-fetches".into());
-                        };
+                        let value = required_value(&mut pending, "--min-fetches")?;
                         let parsed: u64 = value.parse().map_err(|err| {
                             format!("invalid --min-fetches value `{value}`: {err}")
                         })?;
@@ -3445,13 +3030,10 @@ where
                         min_fetches = parsed;
                     }
                     "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --out".into());
-                        };
-                        output = Some(normalize_path(Path::new(&path))?);
+                        output = Some(required_path(&mut pending, "--out")?);
                     }
                     flag => {
-                        return Err(format!("unknown flag for sorafs-burn-in-check: {flag}").into());
+                        return Err(unknown_flag("sorafs-burn-in-check", flag));
                     }
                 }
             }
@@ -3484,72 +3066,47 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--capacity" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --capacity".into());
-                        };
+                        let value = required_value(&mut pending, "--capacity")?;
                         let parsed = parse_u64_flag(&value, "--capacity")?;
                         capacities.push(parsed);
                     }
                     "--storage-class" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected label after --storage-class".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected label after --storage-class")?;
                         let class = sorafs::parse_storage_class_label(&value)?;
                         storage_classes.push(class);
                     }
                     "--tier" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected label after --tier".into());
-                        };
+                        let value = pending.next().ok_or("expected label after --tier")?;
                         let tier = sorafs::parse_reserve_tier_label(&value)?;
                         tiers.push(tier);
                     }
                     "--duration" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected label after --duration".into());
-                        };
+                        let value = pending.next().ok_or("expected label after --duration")?;
                         let duration = sorafs::parse_reserve_duration_label(&value)?;
                         durations.push(duration);
                     }
                     "--policy-json" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --policy-json".into());
-                        };
-                        policy_json = Some(normalize_path(Path::new(&path))?);
+                        policy_json = Some(required_path(&mut pending, "--policy-json")?);
                     }
                     "--policy-norito" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --policy-norito".into());
-                        };
-                        policy_norito = Some(normalize_path(Path::new(&path))?);
+                        policy_norito = Some(required_path(&mut pending, "--policy-norito")?);
                     }
                     "--reserve-balance" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --reserve-balance".into());
-                        };
+                        let value = required_value(&mut pending, "--reserve-balance")?;
                         let amount = sorafs::parse_xor_amount_decimal(&value)?;
                         reserve_balance = Some(amount);
                     }
                     "--label" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --label".into());
-                        };
+                        let value = required_value(&mut pending, "--label")?;
                         label = Some(value);
                     }
                     "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --out".into());
-                        };
-                        if path == "-" {
-                            target = Some(JsonTarget::Stdout);
-                        } else {
-                            target = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
-                        }
+                        target = Some(json_target(&mut pending, "--out")?);
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for sorafs-reserve-matrix: {flag}").into()
-                        );
+                        return Err(unknown_flag("sorafs-reserve-matrix", flag));
                     }
                 }
             }
@@ -3576,32 +3133,26 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--signatures" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected argument after --signatures".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected argument after --signatures")?;
                         signatures = Some(sorafs::FetchSource::parse(&value)?);
                     }
                     "--manifest" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected argument after --manifest".into());
-                        };
+                        let value = pending.next().ok_or("expected argument after --manifest")?;
                         manifest = Some(sorafs::FetchSource::parse(&value)?);
                     }
                     "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected argument after --out".into());
-                        };
+                        let path = pending.next().ok_or("expected argument after --out")?;
                         output = Some(normalize_path(Path::new(&path))?);
                     }
                     "--profile" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected argument after --profile".into());
-                        };
+                        let value = pending.next().ok_or("expected argument after --profile")?;
                         profile = value;
                     }
                     "--allow-unsigned" => allow_unsigned = true,
                     flag => {
-                        return Err(format!("unknown flag for sorafs-fetch-fixture: {flag}").into());
+                        return Err(unknown_flag("sorafs-fetch-fixture", flag));
                     }
                 }
             }
@@ -3631,39 +3182,26 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --out".into());
-                        };
-                        output = Some(normalize_path(Path::new(&path))?);
+                        output = Some(required_path(&mut pending, "--out")?);
                     }
                     "--signing-key" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --signing-key".into());
-                        };
-                        signing_key = Some(normalize_path(Path::new(&path))?);
+                        signing_key = Some(required_path(&mut pending, "--signing-key")?);
                     }
                     "--signer-account" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected account after --signer-account".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected account after --signer-account")?;
                         signer_account = Some(value);
                     }
                     "--gateway" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected URL after --gateway".into());
-                        };
+                        let value = pending.next().ok_or("expected URL after --gateway")?;
                         gateway_target = Some(value);
                     }
                     "--verify" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --verify".into());
-                        };
-                        verify_envelope = Some(normalize_path(Path::new(&path))?);
+                        verify_envelope = Some(required_path(&mut pending, "--verify")?);
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for sorafs-gateway-attest: {flag}").into()
-                        );
+                        return Err(unknown_flag("sorafs-gateway-attest", flag));
                     }
                 }
             }
@@ -3733,27 +3271,20 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--gateway" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected URL after --gateway".into());
-                        };
+                        let value = pending.next().ok_or("expected URL after --gateway")?;
                         gateway = Some(value);
                     }
                     "--headers-file" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --headers-file".into());
-                        };
-                        headers_path = Some(normalize_path(Path::new(&path))?);
+                        headers_path = Some(required_path(&mut pending, "--headers-file")?);
                     }
                     "--method" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected method after --method".into());
-                        };
+                        let value = pending.next().ok_or("expected method after --method")?;
                         method = Some(value);
                     }
                     "--timeout-secs" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected integer after --timeout-secs".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected integer after --timeout-secs")?;
                         timeout_secs = Some(
                             value
                                 .parse()
@@ -3761,24 +3292,19 @@ where
                         );
                     }
                     "--header" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected `Name: Value` after --header".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected `Name: Value` after --header")?;
                         let (name, val) = value
                             .split_once(':')
                             .ok_or("expected --header value in `Name: Value` form")?;
                         extra_headers.push((name.trim().to_string(), val.trim().to_string()));
                     }
                     "--gar" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --gar".into());
-                        };
-                        gar_path = Some(normalize_path(Path::new(&path))?);
+                        gar_path = Some(required_path(&mut pending, "--gar")?);
                     }
                     "--gar-key" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected `kid=hex` after --gar-key".into());
-                        };
+                        let value = pending.next().ok_or("expected `kid=hex` after --gar-key")?;
                         let (kid, hex_value) = value
                             .split_once('=')
                             .ok_or("expected --gar-key value in `kid=hex` form")?;
@@ -3787,9 +3313,9 @@ where
                         gar_keys.push((kid.trim().to_string(), bytes));
                     }
                     "--cache-max-age" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected integer after --cache-max-age".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected integer after --cache-max-age")?;
                         cache_max_age = Some(
                             value
                                 .parse()
@@ -3797,20 +3323,18 @@ where
                         );
                     }
                     "--cache-stale-while-revalidate" => {
-                        let Some(value) = pending.next() else {
-                            return Err(
-                                "expected integer after --cache-stale-while-revalidate".into()
-                            );
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected integer after --cache-stale-while-revalidate")?;
                         cache_swr =
                             Some(value.parse().map_err(
                                 |_| "invalid integer for --cache-stale-while-revalidate",
                             )?);
                     }
                     "--now" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected unix timestamp after --now".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected unix timestamp after --now")?;
                         now_override = Some(
                             value
                                 .parse()
@@ -3818,18 +3342,16 @@ where
                         );
                     }
                     "--host" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected host after --host".into());
-                        };
+                        let value = pending.next().ok_or("expected host after --host")?;
                         host_override = Some(value);
                     }
                     "--allow-missing-tls-state" => {
                         require_tls_state = false;
                     }
                     "--report-json" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected path or - after --report-json".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected path or - after --report-json")?;
                         if value == "-" {
                             report_target = Some(JsonTarget::Stdout);
                         } else {
@@ -3838,112 +3360,94 @@ where
                         }
                     }
                     "--summary-json" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected path after --summary-json".into());
-                        };
-                        summary_path = Some(normalize_path(Path::new(&value))?);
+                        summary_path = Some(required_path(&mut pending, "--summary-json")?);
                     }
                     "--drill-log" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected path after --drill-log".into());
-                        };
-                        drill_log_path = Some(normalize_path(Path::new(&value))?);
+                        drill_log_path = Some(required_path(&mut pending, "--drill-log")?);
                     }
                     "--drill-scenario" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected name after --drill-scenario".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected name after --drill-scenario")?;
                         drill_scenario = Some(value);
                     }
                     "--drill-ic" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected name after --drill-ic".into());
-                        };
+                        let value = pending.next().ok_or("expected name after --drill-ic")?;
                         drill_ic = Some(value);
                     }
                     "--drill-scribe" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected name after --drill-scribe".into());
-                        };
+                        let value = pending.next().ok_or("expected name after --drill-scribe")?;
                         drill_scribe = Some(value);
                     }
                     "--drill-notes" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected text after --drill-notes".into());
-                        };
+                        let value = pending.next().ok_or("expected text after --drill-notes")?;
                         drill_notes = Some(value);
                     }
                     "--drill-link" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected URL after --drill-link".into());
-                        };
+                        let value = pending.next().ok_or("expected URL after --drill-link")?;
                         drill_link = Some(value);
                     }
                     "--pagerduty-payload" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected path after --pagerduty-payload".into());
-                        };
-                        pagerduty_payload = Some(normalize_path(Path::new(&value))?);
+                        pagerduty_payload =
+                            Some(required_path(&mut pending, "--pagerduty-payload")?);
                     }
                     "--pagerduty-routing-key" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected key after --pagerduty-routing-key".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected key after --pagerduty-routing-key")?;
                         pagerduty_routing_key = Some(value);
                     }
                     "--pagerduty-severity" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected severity after --pagerduty-severity".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected severity after --pagerduty-severity")?;
                         pagerduty_severity = Some(value);
                     }
                     "--pagerduty-source" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected source after --pagerduty-source".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected source after --pagerduty-source")?;
                         pagerduty_source = Some(value);
                     }
                     "--pagerduty-component" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected component after --pagerduty-component".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected component after --pagerduty-component")?;
                         pagerduty_component = Some(value);
                     }
                     "--pagerduty-group" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected group after --pagerduty-group".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected group after --pagerduty-group")?;
                         pagerduty_group = Some(value);
                     }
                     "--pagerduty-class" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected class after --pagerduty-class".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected class after --pagerduty-class")?;
                         pagerduty_class = Some(value);
                     }
                     "--pagerduty-dedup-key" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected key after --pagerduty-dedup-key".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected key after --pagerduty-dedup-key")?;
                         pagerduty_dedup_key = Some(value);
                     }
                     "--pagerduty-link" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected text=url after --pagerduty-link".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected text=url after --pagerduty-link")?;
                         let (text, href) = value
                             .split_once('=')
                             .ok_or("expected --pagerduty-link value in `text=url` form")?;
                         pagerduty_links.push((text.trim().to_string(), href.trim().to_string()));
                     }
                     "--pagerduty-url" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected URL after --pagerduty-url".into());
-                        };
+                        let value = pending.next().ok_or("expected URL after --pagerduty-url")?;
                         pagerduty_url = Some(Url::parse(&value)?);
                     }
                     flag => {
-                        return Err(format!("unknown flag for sorafs-gateway-probe: {flag}").into());
+                        return Err(unknown_flag("sorafs-gateway-probe", flag));
                     }
                 }
             }
@@ -4052,159 +3556,15 @@ where
             })
         }
         "soranet-pop-bundle" => {
-            let mut input_path: Option<PathBuf> = None;
-            let mut roa_path: Option<PathBuf> = None;
-            let mut output_dir: Option<PathBuf> = None;
-            let mut edns_resolver: Option<String> = None;
-            let mut edns_tool: Option<String> = None;
-            let mut skip_edns = false;
-            let mut skip_ds = false;
-            let mut image_tag = "latest".to_string();
             let mut pending = args.peekable();
-            while let Some(arg) = pending.next() {
-                match arg.as_str() {
-                    "--input" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --input".into());
-                        };
-                        input_path = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--roa" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --roa".into());
-                        };
-                        roa_path = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--output-dir" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output-dir".into());
-                        };
-                        output_dir = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--edns-resolver" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected resolver address after --edns-resolver".into());
-                        };
-                        edns_resolver = Some(value);
-                    }
-                    "--edns-tool" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected binary name after --edns-tool".into());
-                        };
-                        edns_tool = Some(value);
-                    }
-                    "--skip-edns" => {
-                        skip_edns = true;
-                    }
-                    "--skip-ds" => {
-                        skip_ds = true;
-                    }
-                    "--image-tag" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected tag after --image-tag".into());
-                        };
-                        image_tag = value;
-                    }
-                    flag => {
-                        return Err(format!("unknown flag for soranet-pop-bundle: {flag}").into());
-                    }
-                }
-            }
-            let input = input_path
-                .ok_or_else(|| "soranet-pop-bundle requires --input <path>".to_string())?;
-            let output_dir = output_dir.unwrap_or_else(|| {
-                workspace_root()
-                    .join("artifacts")
-                    .join("soranet_pop")
-                    .join("bundle")
-            });
-            let options = soranet_pop::PopBundleOptions {
-                descriptor: input,
-                roa_bundle: roa_path,
-                output_dir,
-                edns_resolver,
-                edns_tool,
-                skip_edns,
-                skip_ds,
-                image_tag,
-            };
+            let options = parse_pop_bundle_options(&mut pending, "soranet-pop-bundle")?;
             Ok(CommandKind::SoranetPopBundle {
                 options: Box::new(options),
             })
         }
         "soranet-popctl" => {
-            let mut input_path: Option<PathBuf> = None;
-            let mut roa_path: Option<PathBuf> = None;
-            let mut output_dir: Option<PathBuf> = None;
-            let mut edns_resolver: Option<String> = None;
-            let mut edns_tool: Option<String> = None;
-            let mut skip_edns = false;
-            let mut skip_ds = false;
-            let mut image_tag = "latest".to_string();
             let mut pending = args.peekable();
-            while let Some(arg) = pending.next() {
-                match arg.as_str() {
-                    "--input" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --input".into());
-                        };
-                        input_path = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--roa" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --roa".into());
-                        };
-                        roa_path = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--output-dir" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output-dir".into());
-                        };
-                        output_dir = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--edns-resolver" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected resolver address after --edns-resolver".into());
-                        };
-                        edns_resolver = Some(value);
-                    }
-                    "--edns-tool" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected binary name after --edns-tool".into());
-                        };
-                        edns_tool = Some(value);
-                    }
-                    "--skip-edns" => skip_edns = true,
-                    "--skip-ds" => skip_ds = true,
-                    "--image-tag" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected tag after --image-tag".into());
-                        };
-                        image_tag = value;
-                    }
-                    flag => {
-                        return Err(format!("unknown flag for soranet-popctl: {flag}").into());
-                    }
-                }
-            }
-            let input =
-                input_path.ok_or_else(|| "soranet-popctl requires --input <path>".to_string())?;
-            let output_dir = output_dir.unwrap_or_else(|| {
-                workspace_root()
-                    .join("artifacts")
-                    .join("soranet_pop")
-                    .join("bundle")
-            });
-            let options = soranet_pop::PopBundleOptions {
-                descriptor: input,
-                roa_bundle: roa_path,
-                output_dir,
-                edns_resolver,
-                edns_tool,
-                skip_edns,
-                skip_ds,
-                image_tag,
-            };
+            let options = parse_pop_bundle_options(&mut pending, "soranet-popctl")?;
             Ok(CommandKind::SoranetPopCtl {
                 options: Box::new(options),
             })
@@ -4221,49 +3581,34 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--input" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --input".into());
-                        };
-                        input_path = Some(normalize_path(Path::new(&path))?);
+                        input_path = Some(required_path(&mut pending, "--input")?);
                     }
                     "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output".into());
-                        };
-                        output_path = Some(normalize_path(Path::new(&path))?);
+                        output_path = Some(required_path(&mut pending, "--output")?);
                     }
                     "--resolver-config" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --resolver-config".into());
-                        };
-                        resolver_config = Some(normalize_path(Path::new(&path))?);
+                        resolver_config = Some(required_path(&mut pending, "--resolver-config")?);
                     }
                     "--edns-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --edns-out".into());
-                        };
-                        edns_out = Some(normalize_path(Path::new(&path))?);
+                        edns_out = Some(required_path(&mut pending, "--edns-out")?);
                     }
                     "--edns-resolver" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected resolver address after --edns-resolver".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected resolver address after --edns-resolver")?;
                         edns_resolver = Some(value);
                     }
                     "--edns-tool" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected binary name after --edns-tool".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected binary name after --edns-tool")?;
                         edns_tool = Some(value);
                     }
                     "--ds-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --ds-out".into());
-                        };
-                        ds_out = Some(normalize_path(Path::new(&path))?);
+                        ds_out = Some(required_path(&mut pending, "--ds-out")?);
                     }
                     flag => {
-                        return Err(format!("unknown flag for soranet-pop-template: {flag}").into());
+                        return Err(unknown_flag("soranet-pop-template", flag));
                     }
                 }
             }
@@ -4293,21 +3638,15 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--input" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --input".into());
-                        };
-                        input_path = Some(normalize_path(Path::new(&path))?);
+                        input_path = Some(required_path(&mut pending, "--input")?);
                     }
                     "--roa" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --roa".into());
-                        };
-                        roa_path = Some(normalize_path(Path::new(&path))?);
+                        roa_path = Some(required_path(&mut pending, "--roa")?);
                     }
                     "--out" | "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path or '-' after --json-out".into());
-                        };
+                        let path = pending
+                            .next()
+                            .ok_or("expected path or '-' after --json-out")?;
                         if path == "-" {
                             output = Some(JsonTarget::Stdout);
                         } else {
@@ -4315,7 +3654,7 @@ where
                         }
                     }
                     flag => {
-                        return Err(format!("unknown flag for soranet-pop-validate: {flag}").into());
+                        return Err(unknown_flag("soranet-pop-validate", flag));
                     }
                 }
             }
@@ -4339,45 +3678,25 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--input" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --input".into());
-                        };
-                        input_path = Some(normalize_path(Path::new(&path))?);
+                        input_path = Some(required_path(&mut pending, "--input")?);
                     }
                     "--roa" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --roa".into());
-                        };
-                        roa_path = Some(normalize_path(Path::new(&path))?);
+                        roa_path = Some(required_path(&mut pending, "--roa")?);
                     }
                     "--output-dir" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output-dir".into());
-                        };
-                        output_dir = Some(normalize_path(Path::new(&path))?);
+                        output_dir = Some(required_path(&mut pending, "--output-dir")?);
                     }
                     "--grafana-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --grafana-out".into());
-                        };
-                        grafana_out = Some(normalize_path(Path::new(&path))?);
+                        grafana_out = Some(required_path(&mut pending, "--grafana-out")?);
                     }
                     "--alert-rules-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --alert-rules-out".into());
-                        };
-                        alert_rules_out = Some(normalize_path(Path::new(&path))?);
+                        alert_rules_out = Some(required_path(&mut pending, "--alert-rules-out")?);
                     }
                     "--json-out" | "--report-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out/--report-out".into());
-                        };
-                        report_out = Some(normalize_path(Path::new(&path))?);
+                        report_out = Some(required_path(&mut pending, "--json-out/--report-out")?);
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for soranet-pop-policy-report: {flag}").into(),
-                        );
+                        return Err(unknown_flag("soranet-pop-policy-report", flag));
                     }
                 }
             }
@@ -4410,27 +3729,18 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--input" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --input".into());
-                        };
-                        input_path = Some(normalize_path(Path::new(&path))?);
+                        input_path = Some(required_path(&mut pending, "--input")?);
                     }
                     "--roa" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --roa".into());
-                        };
-                        roa_path = Some(normalize_path(Path::new(&path))?);
+                        roa_path = Some(required_path(&mut pending, "--roa")?);
                     }
                     "--frr-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --frr-out".into());
-                        };
-                        frr_out = Some(normalize_path(Path::new(&path))?);
+                        frr_out = Some(required_path(&mut pending, "--frr-out")?);
                     }
                     "--report-out" | "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path or '-' after --json-out".into());
-                        };
+                        let path = pending
+                            .next()
+                            .ok_or("expected path or '-' after --json-out")?;
                         if path == "-" {
                             report_out = Some(JsonTarget::Stdout);
                         } else {
@@ -4438,7 +3748,7 @@ where
                         }
                     }
                     flag => {
-                        return Err(format!("unknown flag for soranet-pop-plan: {flag}").into());
+                        return Err(unknown_flag("soranet-pop-plan", flag));
                     }
                 }
             }
@@ -4458,232 +3768,6 @@ where
                 report_out,
             })
         }
-        "soranet-gateway-m0" => {
-            let mut output_dir: Option<PathBuf> = None;
-            let mut edge_name = "soranet-edge-m0".to_string();
-            let mut pending = args.peekable();
-            while let Some(arg) = pending.next() {
-                match arg.as_str() {
-                    "--output-dir" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output-dir".into());
-                        };
-                        output_dir = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--edge-name" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected name after --edge-name".into());
-                        };
-                        edge_name = value;
-                    }
-                    flag => {
-                        return Err(format!("unknown flag for soranet-gateway-m0: {flag}").into());
-                    }
-                }
-            }
-            let output_dir = output_dir.unwrap_or_else(|| {
-                workspace_root()
-                    .join("configs")
-                    .join("soranet")
-                    .join("gateway_m0")
-            });
-            Ok(CommandKind::SoranetGatewayM0 {
-                options: soranet_gateway::GatewayM0Options {
-                    output_dir,
-                    edge_name,
-                },
-            })
-        }
-        "soranet-gateway-m1" => {
-            let mut config_path: Option<PathBuf> = None;
-            let mut output_dir: Option<PathBuf> = None;
-            let mut pending = args.peekable();
-            while let Some(arg) = pending.next() {
-                match arg.as_str() {
-                    "--config" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --config".into());
-                        };
-                        config_path = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--output-dir" | "--out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output-dir/--out".into());
-                        };
-                        output_dir = Some(normalize_path(Path::new(&path))?);
-                    }
-                    flag => {
-                        return Err(format!("unknown flag for soranet-gateway-m1: {flag}").into());
-                    }
-                }
-            }
-            let config_path = config_path.unwrap_or_else(|| {
-                workspace_root()
-                    .join("configs")
-                    .join("soranet")
-                    .join("gateway_m1")
-                    .join("alpha_config.json")
-            });
-            let output_dir = output_dir.unwrap_or_else(|| {
-                workspace_root()
-                    .join("artifacts")
-                    .join("soranet")
-                    .join("gateway_m1")
-                    .join("alpha")
-            });
-            Ok(CommandKind::SoranetGatewayM1 {
-                options: soranet_gateway_m1::GatewayM1Options {
-                    config_path,
-                    output_dir,
-                },
-            })
-        }
-        "soranet-gateway-m2" => {
-            let mut config_path: Option<PathBuf> = None;
-            let mut output_dir: Option<PathBuf> = None;
-            let mut pending = args.peekable();
-            while let Some(arg) = pending.next() {
-                match arg.as_str() {
-                    "--config" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --config".into());
-                        };
-                        config_path = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--output-dir" | "--out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output-dir/--out".into());
-                        };
-                        output_dir = Some(normalize_path(Path::new(&path))?);
-                    }
-                    flag => {
-                        return Err(format!("unknown flag for soranet-gateway-m2: {flag}").into());
-                    }
-                }
-            }
-            let config_path = config_path.unwrap_or_else(|| {
-                workspace_root()
-                    .join("configs")
-                    .join("soranet")
-                    .join("gateway_m2")
-                    .join("beta_config.json")
-            });
-            let output_dir = output_dir.unwrap_or_else(|| {
-                workspace_root()
-                    .join("artifacts")
-                    .join("soranet")
-                    .join("gateway_m2")
-                    .join("beta")
-            });
-            Ok(CommandKind::SoranetGatewayM2 {
-                options: soranet_gateway_m2::GatewayM2Options {
-                    config_path,
-                    output_dir,
-                },
-            })
-        }
-        "soranet-gateway-m3" => {
-            let mut m2_summary: Option<PathBuf> = None;
-            let mut autoscale_plan: Option<PathBuf> = None;
-            let mut worker_pack: Option<PathBuf> = None;
-            let mut output_dir: Option<PathBuf> = None;
-            let mut sla_target: Option<String> = None;
-            let mut pending = args.peekable();
-            while let Some(arg) = pending.next() {
-                match arg.as_str() {
-                    "--m2-summary" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --m2-summary".into());
-                        };
-                        m2_summary = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--autoscale-plan" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --autoscale-plan".into());
-                        };
-                        autoscale_plan = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--worker-pack" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --worker-pack".into());
-                        };
-                        worker_pack = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--output-dir" | "--out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output-dir/--out".into());
-                        };
-                        output_dir = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--sla-target" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected label after --sla-target".into());
-                        };
-                        sla_target = Some(value);
-                    }
-                    flag => {
-                        return Err(format!("unknown flag for soranet-gateway-m3: {flag}").into());
-                    }
-                }
-            }
-            let output_dir = output_dir.unwrap_or_else(|| {
-                workspace_root()
-                    .join("artifacts")
-                    .join("soranet")
-                    .join("gateway_m3")
-            });
-            let m2_summary = m2_summary
-                .ok_or_else(|| "soranet-gateway-m3 requires --m2-summary <path>".to_string())?;
-            let autoscale_plan = autoscale_plan
-                .ok_or_else(|| "soranet-gateway-m3 requires --autoscale-plan <path>".to_string())?;
-            let worker_pack = worker_pack
-                .ok_or_else(|| "soranet-gateway-m3 requires --worker-pack <path>".to_string())?;
-            Ok(CommandKind::SoranetGatewayM3 {
-                options: soranet_gateway_m3::GatewayM3Options {
-                    m2_summary,
-                    output_dir,
-                    autoscale_plan,
-                    worker_pack,
-                    sla_target,
-                },
-            })
-        }
-        "soranet-gateway-ops-m0" => {
-            let mut output_dir: Option<PathBuf> = None;
-            let mut pop = "soranet-pop-m0".to_string();
-            let mut pending = args.peekable();
-            while let Some(arg) = pending.next() {
-                match arg.as_str() {
-                    "--output-dir" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output-dir".into());
-                        };
-                        output_dir = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--pop" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected name after --pop".into());
-                        };
-                        pop = value;
-                    }
-                    flag => {
-                        return Err(
-                            format!("unknown flag for soranet-gateway-ops-m0: {flag}").into()
-                        );
-                    }
-                }
-            }
-            let output_dir = output_dir.unwrap_or_else(|| {
-                workspace_root()
-                    .join("configs")
-                    .join("soranet")
-                    .join("gateway_m0")
-                    .join("observability")
-            });
-            Ok(CommandKind::SoranetGatewayOpsM0 {
-                options: soranet_gateway_ops::GatewayOpsOptions { output_dir, pop },
-            })
-        }
         "soranet-gateway-pq" => {
             let mut output_dir: Option<PathBuf> = None;
             let mut pop = "soranet-pop-pq".to_string();
@@ -4696,45 +3780,33 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--output-dir" | "--out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output-dir/--out".into());
-                        };
+                        let path = pending
+                            .next()
+                            .ok_or("expected path after --output-dir/--out")?;
                         output_dir = Some(normalize_path(Path::new(&path))?);
                     }
                     "--pop" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected name after --pop".into());
-                        };
+                        let value = pending.next().ok_or("expected name after --pop")?;
                         pop = value;
                     }
                     "--srcv2" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --srcv2".into());
-                        };
-                        srcv2_bundle = Some(normalize_path(Path::new(&path))?);
+                        srcv2_bundle = Some(required_path(&mut pending, "--srcv2")?);
                     }
                     "--tls-bundle" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected directory after --tls-bundle".into());
-                        };
+                        let path = pending
+                            .next()
+                            .ok_or("expected directory after --tls-bundle")?;
                         tls_bundle_dir = Some(normalize_path(Path::new(&path))?);
                     }
                     "--trustless-config" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --trustless-config".into());
-                        };
-                        trustless_config = Some(normalize_path(Path::new(&path))?);
+                        trustless_config = Some(required_path(&mut pending, "--trustless-config")?);
                     }
                     "--canary" => {
-                        let Some(host) = pending.next() else {
-                            return Err("expected host after --canary".into());
-                        };
+                        let host = pending.next().ok_or("expected host after --canary")?;
                         canary_hosts.push(host);
                     }
                     "--phase" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected phase after --phase".into());
-                        };
+                        let value = pending.next().ok_or("expected phase after --phase")?;
                         phase = match value.as_str() {
                             "1" => CertificateValidationPhase::Phase1AllowSingle,
                             "2" => CertificateValidationPhase::Phase2PreferDual,
@@ -4748,7 +3820,7 @@ where
                         };
                     }
                     flag => {
-                        return Err(format!("unknown flag for soranet-gateway-pq: {flag}").into());
+                        return Err(unknown_flag("soranet-gateway-pq", flag));
                     }
                 }
             }
@@ -4786,19 +3858,13 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--config" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --config".into());
-                        };
-                        config_path = Some(normalize_path(Path::new(&path))?);
+                        config_path = Some(required_path(&mut pending, "--config")?);
                     }
                     "--output-dir" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output-dir".into());
-                        };
-                        output_dir = Some(normalize_path(Path::new(&path))?);
+                        output_dir = Some(required_path(&mut pending, "--output-dir")?);
                     }
                     flag => {
-                        return Err(format!("unknown flag for soranet-bug-bounty: {flag}").into());
+                        return Err(unknown_flag("soranet-bug-bounty", flag));
                     }
                 }
             }
@@ -4818,54 +3884,6 @@ where
                 },
             })
         }
-        "soranet-gateway-ops-m1" => {
-            let mut output_dir: Option<PathBuf> = None;
-            let mut pops: Vec<String> = Vec::new();
-            let mut pending = args.peekable();
-            while let Some(arg) = pending.next() {
-                match arg.as_str() {
-                    "--output-dir" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output-dir".into());
-                        };
-                        output_dir = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--pops" => {
-                        let Some(list) = pending.next() else {
-                            return Err("expected comma-separated list after --pops".into());
-                        };
-                        pops.extend(list.split(',').map(|s| s.to_string()));
-                    }
-                    "--pop" => {
-                        let Some(pop) = pending.next() else {
-                            return Err("expected name after --pop".into());
-                        };
-                        pops.push(pop);
-                    }
-                    flag => {
-                        return Err(
-                            format!("unknown flag for soranet-gateway-ops-m1: {flag}").into()
-                        );
-                    }
-                }
-            }
-            if pops.is_empty() {
-                pops = vec![
-                    "soranet-sjc01".to_string(),
-                    "soranet-iad01".to_string(),
-                    "soranet-fra01".to_string(),
-                ];
-            }
-            let output_dir = output_dir.unwrap_or_else(|| {
-                workspace_root()
-                    .join("configs")
-                    .join("soranet")
-                    .join("gateway_m1")
-            });
-            Ok(CommandKind::SoranetGatewayOpsM1 {
-                options: soranet_gateway_ops::GatewayOpsMultiOptions { output_dir, pops },
-            })
-        }
         "soranet-gateway-chaos" => {
             let mut config: Option<PathBuf> = None;
             let mut output_dir: Option<PathBuf> = None;
@@ -4877,27 +3895,20 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--config" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --config".into());
-                        };
-                        config = Some(normalize_path(Path::new(&path))?);
+                        config = Some(required_path(&mut pending, "--config")?);
                     }
                     "--out" | "--output-dir" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --out/--output-dir".into());
-                        };
+                        let path = pending
+                            .next()
+                            .ok_or("expected path after --out/--output-dir")?;
                         output_dir = Some(normalize_path(Path::new(&path))?);
                     }
                     "--pop" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected name after --pop".into());
-                        };
+                        let value = pending.next().ok_or("expected name after --pop")?;
                         pop = value;
                     }
                     "--scenario" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected id after --scenario".into());
-                        };
+                        let value = pending.next().ok_or("expected id after --scenario")?;
                         let ids = value
                             .split(',')
                             .map(|s| s.trim().to_string())
@@ -4909,15 +3920,11 @@ where
                         execute = true;
                     }
                     "--note" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected note after --note".into());
-                        };
+                        let value = pending.next().ok_or("expected note after --note")?;
                         note = Some(value);
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for soranet-gateway-chaos: {flag}").into()
-                        );
+                        return Err(unknown_flag("soranet-gateway-chaos", flag));
                     }
                 }
             }
@@ -4968,55 +3975,41 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--output-dir" | "--out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output-dir/--out".into());
-                        };
+                        let path = pending
+                            .next()
+                            .ok_or("expected path after --output-dir/--out")?;
                         output_dir = Some(normalize_path(Path::new(&path))?);
                     }
                     "--sbom" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --sbom".into());
-                        };
-                        sbom = Some(normalize_path(Path::new(&path))?);
+                        sbom = Some(required_path(&mut pending, "--sbom")?);
                     }
                     "--vuln-report" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --vuln-report".into());
-                        };
-                        vuln_report = Some(normalize_path(Path::new(&path))?);
+                        vuln_report = Some(required_path(&mut pending, "--vuln-report")?);
                     }
                     "--hsm-policy" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --hsm-policy".into());
-                        };
-                        hsm_policy = Some(normalize_path(Path::new(&path))?);
+                        hsm_policy = Some(required_path(&mut pending, "--hsm-policy")?);
                     }
                     "--sandbox-profile" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --sandbox-profile".into());
-                        };
-                        sandbox_profile = Some(normalize_path(Path::new(&path))?);
+                        sandbox_profile = Some(required_path(&mut pending, "--sandbox-profile")?);
                     }
                     "--data-retention-days" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected integer after --data-retention-days".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected integer after --data-retention-days")?;
                         data_retention_days = value.parse().map_err(|_| {
                             "data retention must be an unsigned integer".to_string()
                         })?;
                     }
                     "--log-retention-days" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected integer after --log-retention-days".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected integer after --log-retention-days")?;
                         log_retention_days = value
                             .parse()
                             .map_err(|_| "log retention must be an unsigned integer")?;
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for soranet-gateway-hardening: {flag}").into(),
-                        );
+                        return Err(unknown_flag("soranet-gateway-hardening", flag));
                     }
                 }
             }
@@ -5047,27 +4040,16 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--config" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --config".into());
-                        };
-                        config = Some(normalize_path(Path::new(&path))?);
+                        config = Some(required_path(&mut pending, "--config")?);
                     }
                     "--output-dir" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output-dir".into());
-                        };
-                        output_dir = Some(normalize_path(Path::new(&path))?);
+                        output_dir = Some(required_path(&mut pending, "--output-dir")?);
                     }
                     "--markdown-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --markdown-out".into());
-                        };
-                        markdown_out = Some(normalize_path(Path::new(&path))?);
+                        markdown_out = Some(required_path(&mut pending, "--markdown-out")?);
                     }
                     "--now" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --now".into());
-                        };
+                        let value = required_value(&mut pending, "--now")?;
                         now_unix = Some(
                             value
                                 .parse::<u64>()
@@ -5075,9 +4057,7 @@ where
                         );
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for soranet-gar-controller: {flag}").into()
-                        );
+                        return Err(unknown_flag("soranet-gar-controller", flag));
                     }
                 }
             }
@@ -5115,43 +4095,23 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--receipts-dir" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --receipts-dir".into());
-                        };
-                        receipts_dir = Some(normalize_path(Path::new(&path))?);
+                        receipts_dir = Some(required_path(&mut pending, "--receipts-dir")?);
                     }
                     "--acks-dir" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --acks-dir".into());
-                        };
-                        ack_dir = Some(normalize_path(Path::new(&path))?);
+                        ack_dir = Some(required_path(&mut pending, "--acks-dir")?);
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
-                        if path == "-" {
-                            json_out = Some(JsonTarget::Stdout);
-                        } else {
-                            json_out = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
-                        }
+                        json_out = Some(json_target(&mut pending, "--json-out")?);
                     }
                     "--markdown-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --markdown-out".into());
-                        };
-                        markdown_out = Some(normalize_path(Path::new(&path))?);
+                        markdown_out = Some(required_path(&mut pending, "--markdown-out")?);
                     }
                     "--pop" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --pop".into());
-                        };
+                        let value = required_value(&mut pending, "--pop")?;
                         pop_label = Some(value);
                     }
                     "--now" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --now".into());
-                        };
+                        let value = required_value(&mut pending, "--now")?;
                         now_unix = Some(
                             value
                                 .parse::<u64>()
@@ -5159,7 +4119,7 @@ where
                         );
                     }
                     flag => {
-                        return Err(format!("unknown flag for soranet-gar-export: {flag}").into());
+                        return Err(unknown_flag("soranet-gar-export", flag));
                     }
                 }
             }
@@ -5203,35 +4163,20 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--policy" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --policy".into());
-                        };
-                        policy_path = Some(normalize_path(Path::new(&path))?);
+                        policy_path = Some(required_path(&mut pending, "--policy")?);
                     }
                     "--out-dir" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --out-dir".into());
-                        };
-                        output_dir = Some(normalize_path(Path::new(&path))?);
+                        output_dir = Some(required_path(&mut pending, "--out-dir")?);
                     }
                     "--pop" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --pop".into());
-                        };
+                        let value = required_value(&mut pending, "--pop")?;
                         pop_label = Some(value);
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
-                        if path == "-" {
-                            json_out = Some(JsonTarget::Stdout);
-                        } else {
-                            json_out = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
-                        }
+                        json_out = Some(json_target(&mut pending, "--json-out")?);
                     }
                     flag => {
-                        return Err(format!("unknown flag for soranet-gar-bus: {flag}").into());
+                        return Err(unknown_flag("soranet-gar-bus", flag));
                     }
                 }
             }
@@ -5262,54 +4207,34 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--usage" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --usage".into());
-                        };
-                        usage_path = Some(normalize_path(Path::new(&path))?);
+                        usage_path = Some(required_path(&mut pending, "--usage")?);
                     }
                     "--catalog" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --catalog".into());
-                        };
-                        catalog_path = Some(normalize_path(Path::new(&path))?);
+                        catalog_path = Some(required_path(&mut pending, "--catalog")?);
                     }
                     "--guardrails" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --guardrails".into());
-                        };
-                        guardrails_path = Some(normalize_path(Path::new(&path))?);
+                        guardrails_path = Some(required_path(&mut pending, "--guardrails")?);
                     }
                     "--output-dir" | "--out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output-dir".into());
-                        };
-                        output_dir = Some(normalize_path(Path::new(&path))?);
+                        output_dir = Some(required_path(&mut pending, "--output-dir")?);
                     }
                     "--payer" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --payer".into());
-                        };
+                        let value = required_value(&mut pending, "--payer")?;
                         payer = value;
                     }
                     "--treasury" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --treasury".into());
-                        };
+                        let value = required_value(&mut pending, "--treasury")?;
                         treasury = value;
                     }
                     "--asset" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --asset".into());
-                        };
+                        let value = required_value(&mut pending, "--asset")?;
                         asset = value;
                     }
                     "--allow-hard-cap" => {
                         allow_hard_cap = true;
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for soranet-gateway-billing: {flag}").into()
-                        );
+                        return Err(unknown_flag("soranet-gateway-billing", flag));
                     }
                 }
             }
@@ -5354,45 +4279,6 @@ where
                 },
             })
         }
-        "soranet-gateway-billing-m0" => {
-            let mut output_dir: Option<PathBuf> = None;
-            let mut billing_period = "2026-11".to_string();
-            let mut pending = args.peekable();
-            while let Some(arg) = pending.next() {
-                match arg.as_str() {
-                    "--output-dir" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output-dir".into());
-                        };
-                        output_dir = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--billing-period" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --billing-period".into());
-                        };
-                        billing_period = value;
-                    }
-                    flag => {
-                        return Err(
-                            format!("unknown flag for soranet-gateway-billing-m0: {flag}").into(),
-                        );
-                    }
-                }
-            }
-            let output_dir = output_dir.unwrap_or_else(|| {
-                workspace_root()
-                    .join("configs")
-                    .join("soranet")
-                    .join("gateway_m0")
-                    .join("billing")
-            });
-            Ok(CommandKind::SoranetGatewayBillingM0 {
-                options: soranet_billing::BillingM0Options {
-                    output_dir,
-                    billing_period,
-                },
-            })
-        }
         "soranet-privacy-report" => {
             let mut pending = args.peekable();
             let mut inputs: Vec<PathBuf> = Vec::new();
@@ -5404,73 +4290,54 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--input" | "-i" | "--in" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --input".into());
-                        };
-                        let resolved = normalize_path(Path::new(&path))?;
+                        let resolved = required_path(&mut pending, "--input")?;
                         inputs.push(resolved);
                     }
                     "--bucket-secs" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --bucket-secs".into());
-                        };
+                        let value = required_value(&mut pending, "--bucket-secs")?;
                         config.bucket_secs = value.parse().map_err(|err| {
                             format!("invalid --bucket-secs value `{value}`: {err}")
                         })?;
                     }
                     "--min-contributors" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --min-contributors".into());
-                        };
+                        let value = required_value(&mut pending, "--min-contributors")?;
                         config.min_contributors = value.parse().map_err(|err| {
                             format!("invalid --min-contributors value `{value}`: {err}")
                         })?;
                     }
                     "--flush-delay-buckets" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --flush-delay-buckets".into());
-                        };
+                        let value = required_value(&mut pending, "--flush-delay-buckets")?;
                         config.flush_delay_buckets = value.parse().map_err(|err| {
                             format!("invalid --flush-delay-buckets value `{value}`: {err}")
                         })?;
                     }
                     "--force-flush-buckets" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --force-flush-buckets".into());
-                        };
+                        let value = required_value(&mut pending, "--force-flush-buckets")?;
                         config.force_flush_buckets = value.parse().map_err(|err| {
                             format!("invalid --force-flush-buckets value `{value}`: {err}")
                         })?;
                     }
                     "--max-completed-buckets" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --max-completed-buckets".into());
-                        };
+                        let value = required_value(&mut pending, "--max-completed-buckets")?;
                         config.max_completed_buckets = value.parse().map_err(|err| {
                             format!("invalid --max-completed-buckets value `{value}`: {err}")
                         })?;
                     }
                     "--expected-shares" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --expected-shares".into());
-                        };
+                        let value = required_value(&mut pending, "--expected-shares")?;
                         config.expected_shares = value.parse().map_err(|err| {
                             format!("invalid --expected-shares value `{value}`: {err}")
                         })?;
                     }
                     "--drain-at" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --drain-at".into());
-                        };
+                        let value = required_value(&mut pending, "--drain-at")?;
                         drain_at_unix =
                             Some(value.parse().map_err(|err| {
                                 format!("invalid --drain-at value `{value}`: {err}")
                             })?);
                     }
                     "--max-buckets" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --max-buckets".into());
-                        };
+                        let value = required_value(&mut pending, "--max-buckets")?;
                         let parsed: usize = value.parse().map_err(|err| {
                             format!("invalid --max-buckets value `{value}`: {err}")
                         })?;
@@ -5480,19 +4347,10 @@ where
                         max_bucket_records = parsed;
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
-                        if path == "-" {
-                            json_out = Some(JsonTarget::Stdout);
-                        } else {
-                            json_out = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
-                        }
+                        json_out = Some(json_target(&mut pending, "--json-out")?);
                     }
                     "--max-suppression-ratio" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --max-suppression-ratio".into());
-                        };
+                        let value = required_value(&mut pending, "--max-suppression-ratio")?;
                         let parsed: f64 = value.parse().map_err(|err| {
                             format!("invalid --max-suppression-ratio value `{value}`: {err}")
                         })?;
@@ -5502,9 +4360,7 @@ where
                         suppression_ratio_budget = Some(parsed);
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for soranet-privacy-report: {flag}").into()
-                        );
+                        return Err(unknown_flag("soranet-privacy-report", flag));
                     }
                 }
             }
@@ -5530,14 +4386,11 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output".into());
-                        };
-                        output = Some(normalize_path(Path::new(&path))?);
+                        output = Some(required_path(&mut pending, "--output")?);
                     }
                     "--verify" => verify = true,
                     flag => {
-                        return Err(format!("unknown flag for nexus-fixtures: {flag}").into());
+                        return Err(unknown_flag("nexus-fixtures", flag));
                     }
                 }
             }
@@ -5552,22 +4405,14 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "-c" | "--config" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --config".into());
-                        };
-                        config = Some(normalize_path(Path::new(&path))?);
+                        config = Some(required_path(&mut pending, "--config")?);
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
-                        json_out = Some(normalize_path(Path::new(&path))?);
+                        json_out = Some(required_path(&mut pending, "--json-out")?);
                     }
                     "--compact-retired" => compact_retired = true,
                     flag => {
-                        return Err(
-                            format!("unknown flag for nexus-lane-maintenance: {flag}").into()
-                        );
+                        return Err(unknown_flag("nexus-lane-maintenance", flag));
                     }
                 }
             }
@@ -5596,43 +4441,26 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--status" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --status".into());
-                        };
-                        status_path = Some(normalize_path(Path::new(&path))?);
+                        status_path = Some(required_path(&mut pending, "--status")?);
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
-                        json_out = Some(normalize_path(Path::new(&path))?);
+                        json_out = Some(required_path(&mut pending, "--json-out")?);
                     }
                     "--parquet-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --parquet-out".into());
-                        };
-                        parquet_out = Some(normalize_path(Path::new(&path))?);
+                        parquet_out = Some(required_path(&mut pending, "--parquet-out")?);
                     }
                     "--markdown-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --markdown-out".into());
-                        };
-                        markdown_out = Some(normalize_path(Path::new(&path))?);
+                        markdown_out = Some(required_path(&mut pending, "--markdown-out")?);
                     }
                     "--captured-at" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --captured-at".into());
-                        };
+                        let value = required_value(&mut pending, "--captured-at")?;
                         captured_at = Some(value);
                     }
                     "--lane-compliance" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --lane-compliance".into());
-                        };
-                        lane_compliance = Some(normalize_path(Path::new(&path))?);
+                        lane_compliance = Some(required_path(&mut pending, "--lane-compliance")?);
                     }
                     flag => {
-                        return Err(format!("unknown flag for nexus-lane-audit: {flag}").into());
+                        return Err(unknown_flag("nexus-lane-audit", flag));
                     }
                 }
             }
@@ -5651,261 +4479,6 @@ where
             };
             Ok(CommandKind::NexusLaneAudit { options })
         }
-        "soranet-testnet-kit" => {
-            let mut output: Option<PathBuf> = None;
-            let mut pending = args.peekable();
-            while let Some(arg) = pending.next() {
-                match arg.as_str() {
-                    "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output".into());
-                        };
-                        output = Some(normalize_path(Path::new(&path))?);
-                    }
-                    flag => {
-                        return Err(format!("unknown flag for soranet-testnet-kit: {flag}").into());
-                    }
-                }
-            }
-            let output = output.unwrap_or_else(default_testnet_kit_path);
-            Ok(CommandKind::SoranetTestnetKit { output })
-        }
-        "soranet-testnet-metrics" => {
-            let mut input_path: Option<PathBuf> = None;
-            let mut output: Option<JsonTarget> = None;
-            let mut pending = args.peekable();
-            while let Some(arg) = pending.next() {
-                match arg.as_str() {
-                    "-i" | "--input" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --input".into());
-                        };
-                        input_path = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output".into());
-                        };
-                        if path == "-" {
-                            output = Some(JsonTarget::Stdout);
-                        } else {
-                            output = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
-                        }
-                    }
-                    flag => {
-                        return Err(
-                            format!("unknown flag for soranet-testnet-metrics: {flag}").into()
-                        );
-                    }
-                }
-            }
-            let Some(input) = input_path else {
-                return Err("soranet-testnet-metrics requires --input <path>".into());
-            };
-            let output = output.unwrap_or(JsonTarget::Stdout);
-            Ok(CommandKind::SoranetTestnetMetrics { input, output })
-        }
-        "soranet-testnet-feed" => {
-            let mut promotion: Option<String> = None;
-            let mut window_start: Option<Date> = None;
-            let mut window_end: Option<Date> = None;
-            let mut relays: Vec<String> = Vec::new();
-            let mut relays_file: Option<PathBuf> = None;
-            let mut metrics_report: Option<PathBuf> = None;
-            let mut drill_log: Option<PathBuf> = None;
-            let mut stage_report: Option<PathBuf> = None;
-            let mut attachments: Vec<VerificationAttachment> = Vec::new();
-            let mut output: Option<JsonTarget> = None;
-
-            let mut pending = args.peekable();
-            while let Some(arg) = pending.next() {
-                match arg.as_str() {
-                    "--promotion" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --promotion".into());
-                        };
-                        promotion = Some(value);
-                    }
-                    "--window-start" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --window-start".into());
-                        };
-                        window_start = Some(parse_gate_date(&value)?);
-                    }
-                    "--window-end" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --window-end".into());
-                        };
-                        window_end = Some(parse_gate_date(&value)?);
-                    }
-                    "--relay" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --relay".into());
-                        };
-                        relays.push(value);
-                    }
-                    "--relays-file" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --relays-file".into());
-                        };
-                        relays_file = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--metrics-report" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --metrics-report".into());
-                        };
-                        metrics_report = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--drill-log" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --drill-log".into());
-                        };
-                        drill_log = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--stage-report" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --stage-report".into());
-                        };
-                        stage_report = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--attachment" => {
-                        let Some(spec) = pending.next() else {
-                            return Err("expected spec after --attachment".into());
-                        };
-                        let (label, path) = parse_attachment_spec(&spec)?;
-                        attachments.push(VerificationAttachment { label, path });
-                    }
-                    "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output".into());
-                        };
-                        if path == "-" {
-                            output = Some(JsonTarget::Stdout);
-                        } else {
-                            output = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
-                        }
-                    }
-                    flag => {
-                        return Err(format!("unknown flag for soranet-testnet-feed: {flag}").into());
-                    }
-                }
-            }
-
-            let promotion = promotion.ok_or("soranet-testnet-feed requires --promotion <value>")?;
-            let window_start =
-                window_start.ok_or("soranet-testnet-feed requires --window-start <date>")?;
-            let window_end =
-                window_end.ok_or("soranet-testnet-feed requires --window-end <date>")?;
-            let metrics_report =
-                metrics_report.ok_or("soranet-testnet-feed requires --metrics-report <path>")?;
-
-            if let Some(path) = relays_file {
-                let mut from_file = load_relays_from_file(&path)?;
-                relays.append(&mut from_file);
-            }
-            if relays.is_empty() {
-                return Err(
-                    "soranet-testnet-feed requires at least one --relay or --relays-file".into(),
-                );
-            }
-
-            let options = VerificationFeedOptions {
-                promotion,
-                window_start,
-                window_end,
-                relays,
-                metrics_report,
-                drill_log,
-                stage_report,
-                attachments,
-                output: output.unwrap_or(JsonTarget::Stdout),
-            };
-            Ok(CommandKind::SoranetTestnetFeed {
-                options: Box::new(options),
-            })
-        }
-        "soranet-testnet-drill-bundle" => {
-            let mut log_path: Option<PathBuf> = None;
-            let mut signing_key: Option<PathBuf> = None;
-            let mut promotion: Option<String> = None;
-            let mut window_start: Option<Date> = None;
-            let mut window_end: Option<Date> = None;
-            let mut attachments: Vec<VerificationAttachment> = Vec::new();
-            let mut output: Option<JsonTarget> = None;
-            let mut pending = args.peekable();
-            while let Some(arg) = pending.next() {
-                match arg.as_str() {
-                    "--log" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --log".into());
-                        };
-                        log_path = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--signing-key" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --signing-key".into());
-                        };
-                        signing_key = Some(normalize_path(Path::new(&path))?);
-                    }
-                    "--promotion" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --promotion".into());
-                        };
-                        promotion = Some(value);
-                    }
-                    "--window-start" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --window-start".into());
-                        };
-                        window_start = Some(parse_gate_date(&value)?);
-                    }
-                    "--window-end" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --window-end".into());
-                        };
-                        window_end = Some(parse_gate_date(&value)?);
-                    }
-                    "--attachment" => {
-                        let Some(spec) = pending.next() else {
-                            return Err("expected spec after --attachment".into());
-                        };
-                        let (label, path) = parse_attachment_spec(&spec)?;
-                        attachments.push(VerificationAttachment { label, path });
-                    }
-                    "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output".into());
-                        };
-                        if path == "-" {
-                            output = Some(JsonTarget::Stdout);
-                        } else {
-                            output = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
-                        }
-                    }
-                    flag => {
-                        return Err(format!(
-                            "unknown flag for soranet-testnet-drill-bundle: {flag}"
-                        )
-                        .into());
-                    }
-                }
-            }
-            let log_path = log_path.ok_or("soranet-testnet-drill-bundle requires --log <path>")?;
-            let signing_key =
-                signing_key.ok_or("soranet-testnet-drill-bundle requires --signing-key <path>")?;
-            let options = DrillBundleOptions {
-                log_path,
-                signing_key,
-                promotion,
-                window_start,
-                window_end,
-                attachments,
-                output: output.unwrap_or(JsonTarget::Stdout),
-            };
-            Ok(CommandKind::SoranetTestnetDrillBundle {
-                options: Box::new(options),
-            })
-        }
         "fastpq-bench-manifest" => {
             let mut benches = Vec::new();
             let mut output: Option<PathBuf> = None;
@@ -5918,58 +4491,45 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--bench" => {
-                        let Some(spec) = pending.next() else {
-                            return Err("expected value after --bench".into());
-                        };
+                        let spec = required_value(&mut pending, "--bench")?;
                         let (label, path) = parse_labelled_path(&spec, "--bench")?;
                         benches.push(BenchInput { label, path });
                     }
                     "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output".into());
-                        };
-                        output = Some(normalize_path(Path::new(&path))?);
+                        output = Some(required_path(&mut pending, "--output")?);
                     }
                     "--require-rows" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected integer after --require-rows".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected integer after --require-rows")?;
                         let rows = value
                             .parse::<u64>()
                             .map_err(|err| format!("invalid --require-rows `{value}`: {err}"))?;
                         require_rows = Some(rows);
                     }
                     "--max-operation-ms" => {
-                        let Some(spec) = pending.next() else {
-                            return Err("expected spec after --max-operation-ms".into());
-                        };
+                        let spec = pending
+                            .next()
+                            .ok_or("expected spec after --max-operation-ms")?;
                         let (name, limit) = parse_operation_limit(&spec, "--max-operation-ms")?;
                         max_operation_ms.insert(name, limit);
                     }
                     "--min-operation-speedup" => {
-                        let Some(spec) = pending.next() else {
-                            return Err("expected spec after --min-operation-speedup".into());
-                        };
+                        let spec = pending
+                            .next()
+                            .ok_or("expected spec after --min-operation-speedup")?;
                         let (name, limit) =
                             parse_operation_limit(&spec, "--min-operation-speedup")?;
                         min_operation_speedup.insert(name, limit);
                     }
                     "--signing-key" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --signing-key".into());
-                        };
-                        signing_key = Some(normalize_path(Path::new(&path))?);
+                        signing_key = Some(required_path(&mut pending, "--signing-key")?);
                     }
                     "--matrix" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --matrix".into());
-                        };
-                        matrix_manifest = Some(normalize_path(Path::new(&path))?);
+                        matrix_manifest = Some(required_path(&mut pending, "--matrix")?);
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for fastpq-bench-manifest: {flag}").into()
-                        );
+                        return Err(unknown_flag("fastpq-bench-manifest", flag));
                     }
                 }
             }
@@ -6007,34 +4567,25 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--rows" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --rows".into());
-                        };
+                        let value = required_value(&mut pending, "--rows")?;
                         options.rows = value
                             .parse::<usize>()
                             .map_err(|err| format!("invalid --rows `{value}`: {err}"))?;
                     }
                     "--warmups" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --warmups".into());
-                        };
+                        let value = required_value(&mut pending, "--warmups")?;
                         options.warmups = value
                             .parse::<usize>()
                             .map_err(|err| format!("invalid --warmups `{value}`: {err}"))?;
                     }
                     "--iterations" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --iterations".into());
-                        };
+                        let value = required_value(&mut pending, "--iterations")?;
                         options.iterations = value
                             .parse::<usize>()
                             .map_err(|err| format!("invalid --iterations `{value}`: {err}"))?;
                     }
                     "--out-dir" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --out-dir".into());
-                        };
-                        options.output_dir = normalize_path(Path::new(&path))?;
+                        options.output_dir = required_path(&mut pending, "--out-dir")?;
                     }
                     "--trace" => {
                         options.capture_trace = true;
@@ -6043,23 +4594,17 @@ where
                         options.capture_trace = false;
                     }
                     "--trace-dir" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --trace-dir".into());
-                        };
+                        let path = pending.next().ok_or("expected path after --trace-dir")?;
                         options.capture_trace = true;
                         options.trace_dir = Some(normalize_path(Path::new(&path))?);
                     }
                     "--trace-template" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --trace-template".into());
-                        };
+                        let value = required_value(&mut pending, "--trace-template")?;
                         options.capture_trace = true;
                         options.trace_template = Some(value);
                     }
                     "--trace-seconds" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --trace-seconds".into());
-                        };
+                        let value = required_value(&mut pending, "--trace-seconds")?;
                         let seconds = value
                             .parse::<u32>()
                             .map_err(|err| format!("invalid --trace-seconds `{value}`: {err}"))?;
@@ -6073,16 +4618,14 @@ where
                         options.gpu_probe = false;
                     }
                     "--stage" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --stage".into());
-                        };
+                        let value = required_value(&mut pending, "--stage")?;
                         let Some(stage) = fastpq::StageKind::from_str(&value) else {
                             return Err(format!("unknown --stage `{value}`").into());
                         };
                         custom_stages.push(stage);
                     }
                     flag => {
-                        return Err(format!("unknown flag for fastpq-stage-profile: {flag}").into());
+                        return Err(unknown_flag("fastpq-stage-profile", flag));
                     }
                 }
             }
@@ -6101,41 +4644,31 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--rows" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --rows".into());
-                        };
+                        let value = required_value(&mut pending, "--rows")?;
                         options.rows = value
                             .parse::<usize>()
                             .map_err(|err| format!("invalid --rows `{value}`: {err}"))?;
                     }
                     "--warmups" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --warmups".into());
-                        };
+                        let value = required_value(&mut pending, "--warmups")?;
                         options.warmups = value
                             .parse::<usize>()
                             .map_err(|err| format!("invalid --warmups `{value}`: {err}"))?;
                     }
                     "--iterations" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --iterations".into());
-                        };
+                        let value = required_value(&mut pending, "--iterations")?;
                         options.iterations = value
                             .parse::<usize>()
                             .map_err(|err| format!("invalid --iterations `{value}`: {err}"))?;
                     }
                     "--columns" | "--column-count" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --columns".into());
-                        };
+                        let value = required_value(&mut pending, "--columns")?;
                         options.column_count = value
                             .parse::<usize>()
                             .map_err(|err| format!("invalid --columns `{value}`: {err}"))?;
                     }
                     "--operation" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --operation".into());
-                        };
+                        let value = required_value(&mut pending, "--operation")?;
                         options.operation = if value.eq_ignore_ascii_case("all") {
                             None
                         } else {
@@ -6147,94 +4680,64 @@ where
                         };
                     }
                     "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output".into());
-                        };
-                        options.output = normalize_path(Path::new(&path))?;
+                        options.output = required_path(&mut pending, "--output")?;
                         output_overridden = true;
                     }
                     "--raw-output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --raw-output".into());
-                        };
-                        options.raw_output = normalize_path(Path::new(&path))?;
+                        options.raw_output = required_path(&mut pending, "--raw-output")?;
                         raw_overridden = true;
                     }
                     "--no-wrap" => {
                         options.wrap_output = false;
                     }
                     "--wrapper" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --wrapper".into());
-                        };
-                        options.wrapper = normalize_path(Path::new(&path))?;
+                        options.wrapper = required_path(&mut pending, "--wrapper")?;
                     }
                     "--require-lde-mean-ms" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --require-lde-mean-ms".into());
-                        };
+                        let value = required_value(&mut pending, "--require-lde-mean-ms")?;
                         options.require_lde_mean_ms = value.parse::<f64>().map_err(|err| {
                             format!("invalid --require-lde-mean-ms `{value}`: {err}")
                         })?;
                     }
                     "--require-poseidon-mean-ms" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --require-poseidon-mean-ms".into());
-                        };
+                        let value = required_value(&mut pending, "--require-poseidon-mean-ms")?;
                         options.require_poseidon_mean_ms = value.parse::<f64>().map_err(|err| {
                             format!("invalid --require-poseidon-mean-ms `{value}`: {err}")
                         })?;
                     }
                     "--label" => {
-                        let Some(spec) = pending.next() else {
-                            return Err("expected value after --label".into());
-                        };
+                        let spec = required_value(&mut pending, "--label")?;
                         let (key, value) = parse_label_value(&spec, "--label")?;
                         options.labels.insert(key, value);
                     }
                     "--row-usage" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --row-usage".into());
-                        };
-                        options.row_usage = Some(normalize_path(Path::new(&path))?);
+                        options.row_usage = Some(required_path(&mut pending, "--row-usage")?);
                     }
                     "--device" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --device".into());
-                        };
+                        let value = required_value(&mut pending, "--device")?;
                         options.device = Some(value);
                     }
                     "--notes" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --notes".into());
-                        };
+                        let value = required_value(&mut pending, "--notes")?;
                         options.notes = Some(value);
                     }
                     "--accel-instance" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --accel-instance".into());
-                        };
+                        let value = required_value(&mut pending, "--accel-instance")?;
                         options.accel_instance = Some(value);
                     }
                     "--accel-state-json" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --accel-state-json".into());
-                        };
-                        options.accel_state_json = Some(normalize_path(Path::new(&path))?);
+                        options.accel_state_json =
+                            Some(required_path(&mut pending, "--accel-state-json")?);
                     }
                     "--accel-state-prom" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --accel-state-prom".into());
-                        };
-                        options.accel_state_prom = Some(normalize_path(Path::new(&path))?);
+                        options.accel_state_prom =
+                            Some(required_path(&mut pending, "--accel-state-prom")?);
                     }
                     "--sign-output" => {
                         options.sign_output = true;
                     }
                     "--gpg-key" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --gpg-key".into());
-                        };
+                        let value = required_value(&mut pending, "--gpg-key")?;
                         options.gpg_key = Some(value);
                     }
                     "--dry-run" => {
@@ -6244,7 +4747,7 @@ where
                         options.require_gpu = true;
                     }
                     flag => {
-                        return Err(format!("unknown flag for fastpq-cuda-suite: {flag}").into());
+                        return Err(unknown_flag("fastpq-cuda-suite", flag));
                     }
                 }
             }
@@ -6269,18 +4772,14 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--profile" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --profile".into());
-                        };
+                        let value = required_value(&mut pending, "--profile")?;
                         if value.trim().is_empty() {
                             return Err("--profile requires a non-empty value".into());
                         }
                         profile_name = Some(value);
                     }
                     "--format" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --format".into());
-                        };
+                        let value = required_value(&mut pending, "--format")?;
                         format = match value.as_str() {
                             "table" => soranet::ConstantRateOutputFormat::Table,
                             "json" => soranet::ConstantRateOutputFormat::Json,
@@ -6297,11 +4796,9 @@ where
                         include_tick_table = true;
                     }
                     "--tick-values" => {
-                        let Some(value) = pending.next() else {
-                            return Err(
-                                "expected comma-separated values after --tick-values".into()
-                            );
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected comma-separated values after --tick-values")?;
                         include_tick_table = true;
                         let mut parsed = Vec::new();
                         for raw in value.split(',') {
@@ -6317,20 +4814,10 @@ where
                         tick_values = parsed;
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
-                        if path == "-" {
-                            json_out = Some(JsonTarget::Stdout);
-                        } else {
-                            json_out = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
-                        }
+                        json_out = Some(json_target(&mut pending, "--json-out")?);
                     }
                     flag => {
-                        return Err(format!(
-                            "unknown flag for soranet-constant-rate-profile: {flag}"
-                        )
-                        .into());
+                        return Err(unknown_flag("soranet-constant-rate-profile", flag));
                     }
                 }
             }
@@ -6355,9 +4842,7 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--name" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --name".into());
-                        };
+                        let value = required_value(&mut pending, "--name")?;
                         let trimmed = value.trim();
                         if trimmed.is_empty() {
                             return Err("--name requires a non-empty value".into());
@@ -6365,9 +4850,7 @@ where
                         names.push(trimmed.to_string());
                     }
                     "--pretty-suffix" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --pretty-suffix".into());
-                        };
+                        let value = required_value(&mut pending, "--pretty-suffix")?;
                         let trimmed = value.trim();
                         if trimmed.is_empty() {
                             return Err("--pretty-suffix requires a non-empty value".into());
@@ -6375,23 +4858,13 @@ where
                         pretty_suffix = trimmed.to_string();
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
-                        if path == "-" {
-                            json_out = Some(JsonTarget::Stdout);
-                        } else {
-                            json_out = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
-                        }
+                        json_out = Some(json_target(&mut pending, "--json-out")?);
                     }
                     "--verify-host-patterns" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --verify-host-patterns".into());
-                        };
-                        verify_paths.push(normalize_path(Path::new(&path))?);
+                        verify_paths.push(required_path(&mut pending, "--verify-host-patterns")?);
                     }
                     flag => {
-                        return Err(format!("unknown flag for soradns-hosts: {flag}").into());
+                        return Err(unknown_flag("soradns-hosts", flag));
                     }
                 }
             }
@@ -6424,73 +4897,44 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--manifest" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected path after --manifest".into());
-                        };
-                        manifest = Some(normalize_path(Path::new(&value))?);
+                        manifest = Some(required_path(&mut pending, "--manifest")?);
                     }
                     "--alias" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --alias".into());
-                        };
+                        let value = required_value(&mut pending, "--alias")?;
                         alias = Some(value);
                     }
                     "--hostname" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --hostname".into());
-                        };
+                        let value = required_value(&mut pending, "--hostname")?;
                         hostname = Some(value);
                     }
                     "--route-label" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --route-label".into());
-                        };
+                        let value = required_value(&mut pending, "--route-label")?;
                         route_label = Some(value);
                     }
                     "--proof-status" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --proof-status".into());
-                        };
+                        let value = required_value(&mut pending, "--proof-status")?;
                         proof_status = Some(value);
                     }
                     "--csp-template" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --csp-template".into());
-                        };
+                        let value = required_value(&mut pending, "--csp-template")?;
                         csp_template = Some(value);
                     }
                     "--permissions-template" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --permissions-template".into());
-                        };
+                        let value = required_value(&mut pending, "--permissions-template")?;
                         permissions_template = Some(value);
                     }
                     "--hsts-template" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --hsts-template".into());
-                        };
+                        let value = required_value(&mut pending, "--hsts-template")?;
                         hsts_template = Some(value);
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
-                        if path == "-" {
-                            json_out = Some(JsonTarget::Stdout);
-                        } else {
-                            json_out = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
-                        }
+                        json_out = Some(json_target(&mut pending, "--json-out")?);
                     }
                     "--headers-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --headers-out".into());
-                        };
-                        headers_out = Some(normalize_path(Path::new(&path))?);
+                        headers_out = Some(required_path(&mut pending, "--headers-out")?);
                     }
                     "--generated-at" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --generated-at".into());
-                        };
+                        let value = required_value(&mut pending, "--generated-at")?;
                         let parsed = OffsetDateTime::parse(&value, &Rfc3339)
                             .map_err(|err| format!("invalid RFC3339 timestamp `{value}`: {err}"))?;
                         generated_at = Some(parsed);
@@ -6499,9 +4943,7 @@ where
                     "--no-permissions-policy" => include_permissions = false,
                     "--no-hsts" => include_hsts = false,
                     flag => {
-                        return Err(
-                            format!("unknown flag for soradns-binding-template: {flag}").into()
-                        );
+                        return Err(unknown_flag("soradns-binding-template", flag));
                     }
                 }
             }
@@ -6546,9 +4988,7 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--name" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --name".into());
-                        };
+                        let value = required_value(&mut pending, "--name")?;
                         let trimmed = value.trim();
                         if trimmed.is_empty() {
                             return Err("--name requires a non-empty value".into());
@@ -6556,9 +4996,7 @@ where
                         name = Some(trimmed.to_string());
                     }
                     "--manifest-cid" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --manifest-cid".into());
-                        };
+                        let value = required_value(&mut pending, "--manifest-cid")?;
                         let trimmed = value.trim();
                         if trimmed.is_empty() {
                             return Err("--manifest-cid requires a non-empty value".into());
@@ -6566,9 +5004,7 @@ where
                         manifest_cid = Some(trimmed.to_string());
                     }
                     "--manifest-digest" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --manifest-digest".into());
-                        };
+                        let value = required_value(&mut pending, "--manifest-digest")?;
                         if value.trim().is_empty() {
                             manifest_digest = None;
                         } else {
@@ -6576,29 +5012,20 @@ where
                         }
                     }
                     "--manifest" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected path after --manifest".into());
-                        };
-                        manifest_path = Some(normalize_path(Path::new(&value))?);
+                        manifest_path = Some(required_path(&mut pending, "--manifest")?);
                     }
                     "--valid-from" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --valid-from".into());
-                        };
+                        let value = required_value(&mut pending, "--valid-from")?;
                         let parsed = parse_u64_flag(&value, "--valid-from")?;
                         valid_from_epoch = Some(parsed);
                     }
                     "--valid-until" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --valid-until".into());
-                        };
+                        let value = required_value(&mut pending, "--valid-until")?;
                         let parsed = parse_u64_flag(&value, "--valid-until")?;
                         valid_until_epoch = Some(parsed);
                     }
                     "--csp-template" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --csp-template".into());
-                        };
+                        let value = required_value(&mut pending, "--csp-template")?;
                         if value.trim().is_empty() {
                             csp_template = None;
                         } else {
@@ -6606,9 +5033,7 @@ where
                         }
                     }
                     "--hsts-template" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --hsts-template".into());
-                        };
+                        let value = required_value(&mut pending, "--hsts-template")?;
                         if value.trim().is_empty() {
                             hsts_template = None;
                         } else {
@@ -6616,9 +5041,7 @@ where
                         }
                     }
                     "--permissions-template" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --permissions-template".into());
-                        };
+                        let value = required_value(&mut pending, "--permissions-template")?;
                         if value.trim().is_empty() {
                             permissions_template = None;
                         } else {
@@ -6626,18 +5049,14 @@ where
                         }
                     }
                     "--telemetry-label" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --telemetry-label".into());
-                        };
+                        let value = required_value(&mut pending, "--telemetry-label")?;
                         let trimmed = value.trim();
                         if !trimmed.is_empty() {
                             telemetry_labels.push(trimmed.to_string());
                         }
                     }
                     "--pretty-suffix" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --pretty-suffix".into());
-                        };
+                        let value = required_value(&mut pending, "--pretty-suffix")?;
                         let trimmed = value.trim();
                         if trimmed.is_empty() {
                             return Err("--pretty-suffix requires a non-empty value".into());
@@ -6645,17 +5064,10 @@ where
                         pretty_suffix = trimmed.to_string();
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
-                        if path == "-" {
-                            json_out = Some(JsonTarget::Stdout);
-                        } else {
-                            json_out = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
-                        }
+                        json_out = Some(json_target(&mut pending, "--json-out")?);
                     }
                     flag => {
-                        return Err(format!("unknown flag for soradns-gar-template: {flag}").into());
+                        return Err(unknown_flag("soradns-gar-template", flag));
                     }
                 }
             }
@@ -6749,21 +5161,15 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--name" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --name".into());
-                        };
+                        let value = required_value(&mut pending, "--name")?;
                         names.push(value);
                     }
                     "--directory-url" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --directory-url".into());
-                        };
+                        let value = required_value(&mut pending, "--directory-url")?;
                         directory_url = Some(value);
                     }
                     "--pretty-suffix" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --pretty-suffix".into());
-                        };
+                        let value = required_value(&mut pending, "--pretty-suffix")?;
                         let trimmed = value.trim();
                         if trimmed.is_empty() {
                             return Err("--pretty-suffix requires a non-empty value".into());
@@ -6771,9 +5177,7 @@ where
                         pretty_suffix = trimmed.to_string();
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
+                        let path = pending.next().ok_or("expected path after --json-out")?;
                         json_out = Some(if path == "-" {
                             JsonTarget::Stdout
                         } else {
@@ -6781,9 +5185,7 @@ where
                         });
                     }
                     "--generated-at" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --generated-at".into());
-                        };
+                        let value = required_value(&mut pending, "--generated-at")?;
                         let parsed = OffsetDateTime::parse(&value, &Rfc3339)
                             .map_err(|err| format!("invalid RFC3339 timestamp `{value}`: {err}"))?;
                         generated_at = Some(parsed);
@@ -6791,7 +5193,7 @@ where
                     "--no-pretty" => include_pretty = false,
                     "--no-canonical-wildcard" => include_canonical_wildcard = false,
                     flag => {
-                        return Err(format!("unknown flag for soradns-acme-plan: {flag}").into());
+                        return Err(unknown_flag("soradns-acme-plan", flag));
                     }
                 }
             }
@@ -6829,48 +5231,34 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--name" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --name".into());
-                        };
+                        let value = required_value(&mut pending, "--name")?;
                         names.push(value);
                     }
                     "--path" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --path".into());
-                        };
+                        let value = required_value(&mut pending, "--path")?;
                         paths.push(value);
                     }
                     "--http-method" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --http-method".into());
-                        };
+                        let value = required_value(&mut pending, "--http-method")?;
                         http_method = Some(value);
                     }
                     "--auth-header" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --auth-header".into());
-                        };
+                        let value = required_value(&mut pending, "--auth-header")?;
                         auth_header = Some(value);
                     }
                     "--auth-env" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --auth-env".into());
-                        };
+                        let value = required_value(&mut pending, "--auth-env")?;
                         auth_env = Some(value);
                     }
                     "--generated-at" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --generated-at".into());
-                        };
+                        let value = required_value(&mut pending, "--generated-at")?;
                         let parsed = OffsetDateTime::parse(&value, &Rfc3339)
                             .map_err(|err| format!("invalid RFC3339 timestamp `{value}`: {err}"))?;
                         generated_at = Some(parsed);
                     }
                     "--no-pretty" => include_pretty_hosts = false,
                     "--pretty-suffix" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --pretty-suffix".into());
-                        };
+                        let value = required_value(&mut pending, "--pretty-suffix")?;
                         let trimmed = value.trim();
                         if trimmed.is_empty() {
                             return Err("--pretty-suffix requires a non-empty value".into());
@@ -6878,9 +5266,7 @@ where
                         pretty_suffix = trimmed.to_string();
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
+                        let path = pending.next().ok_or("expected path after --json-out")?;
                         json_out = Some(if path == "-" {
                             JsonTarget::Stdout
                         } else {
@@ -6888,7 +5274,7 @@ where
                         });
                     }
                     flag => {
-                        return Err(format!("unknown flag for soradns-cache-plan: {flag}").into());
+                        return Err(unknown_flag("soradns-cache-plan", flag));
                     }
                 }
             }
@@ -6920,16 +5306,12 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--name" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --name".into());
-                        };
+                        let value = required_value(&mut pending, "--name")?;
                         names.push(value);
                     }
                     "--no-pretty" => include_pretty_hosts = false,
                     "--pretty-suffix" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --pretty-suffix".into());
-                        };
+                        let value = required_value(&mut pending, "--pretty-suffix")?;
                         let trimmed = value.trim();
                         if trimmed.is_empty() {
                             return Err("--pretty-suffix requires a non-empty value".into());
@@ -6937,17 +5319,13 @@ where
                         pretty_suffix = trimmed.to_string();
                     }
                     "--generated-at" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --generated-at".into());
-                        };
+                        let value = required_value(&mut pending, "--generated-at")?;
                         let parsed = OffsetDateTime::parse(&value, &Rfc3339)
                             .map_err(|err| format!("invalid RFC3339 timestamp `{value}`: {err}"))?;
                         generated_at = Some(parsed);
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
+                        let path = pending.next().ok_or("expected path after --json-out")?;
                         json_out = Some(if path == "-" {
                             JsonTarget::Stdout
                         } else {
@@ -6955,7 +5333,7 @@ where
                         });
                     }
                     flag => {
-                        return Err(format!("unknown flag for soradns-route-plan: {flag}").into());
+                        return Err(unknown_flag("soradns-route-plan", flag));
                     }
                 }
             }
@@ -6985,15 +5363,10 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--gar" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --gar".into());
-                        };
-                        gar_path = Some(normalize_path(Path::new(&path))?);
+                        gar_path = Some(required_path(&mut pending, "--gar")?);
                     }
                     "--name" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --name".into());
-                        };
+                        let value = required_value(&mut pending, "--name")?;
                         let trimmed = value.trim();
                         if trimmed.is_empty() {
                             return Err("--name requires a non-empty value".into());
@@ -7001,29 +5374,21 @@ where
                         name = Some(trimmed.to_string());
                     }
                     "--manifest-cid" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --manifest-cid".into());
-                        };
+                        let value = required_value(&mut pending, "--manifest-cid")?;
                         manifest_cid = Some(value);
                     }
                     "--manifest-digest" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --manifest-digest".into());
-                        };
+                        let value = required_value(&mut pending, "--manifest-digest")?;
                         manifest_digest = Some(value);
                     }
                     "--telemetry-label" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --telemetry-label".into());
-                        };
+                        let value = required_value(&mut pending, "--telemetry-label")?;
                         if !value.trim().is_empty() {
                             telemetry_labels.push(value);
                         }
                     }
                     "--pretty-suffix" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --pretty-suffix".into());
-                        };
+                        let value = required_value(&mut pending, "--pretty-suffix")?;
                         let trimmed = value.trim();
                         if trimmed.is_empty() {
                             return Err("--pretty-suffix requires a non-empty value".into());
@@ -7031,17 +5396,10 @@ where
                         pretty_suffix = trimmed.to_string();
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
-                        if path == "-" {
-                            json_out = Some(JsonTarget::Stdout);
-                        } else {
-                            json_out = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
-                        }
+                        json_out = Some(json_target(&mut pending, "--json-out")?);
                     }
                     flag => {
-                        return Err(format!("unknown flag for soradns-verify-gar: {flag}").into());
+                        return Err(unknown_flag("soradns-verify-gar", flag));
                     }
                 }
             }
@@ -7074,45 +5432,29 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--binding" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --binding".into());
-                        };
-                        binding = Some(normalize_path(Path::new(&path))?);
+                        binding = Some(required_path(&mut pending, "--binding")?);
                     }
                     "--alias" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --alias".into());
-                        };
+                        let value = required_value(&mut pending, "--alias")?;
                         alias = Some(value.trim().to_string());
                     }
                     "--content-cid" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --content-cid".into());
-                        };
+                        let value = required_value(&mut pending, "--content-cid")?;
                         content_cid = Some(value.trim().to_string());
                     }
                     "--hostname" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --hostname".into());
-                        };
+                        let value = required_value(&mut pending, "--hostname")?;
                         hostname = Some(value.trim().to_string());
                     }
                     "--proof-status" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --proof-status".into());
-                        };
+                        let value = required_value(&mut pending, "--proof-status")?;
                         proof_status = Some(value.trim().to_string());
                     }
                     "--manifest-json" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --manifest-json".into());
-                        };
-                        manifest_json = Some(normalize_path(Path::new(&path))?);
+                        manifest_json = Some(required_path(&mut pending, "--manifest-json")?);
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for soradns-verify-binding: {flag}").into()
-                        );
+                        return Err(unknown_flag("soradns-verify-binding", flag));
                     }
                 }
             }
@@ -7140,53 +5482,37 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--rad-dir" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --rad-dir".into());
-                        };
+                        let path = pending.next().ok_or("expected path after --rad-dir")?;
                         rad_dir = Some(PathBuf::from(path));
                     }
                     "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output".into());
-                        };
-                        output_root = Some(normalize_path(Path::new(&path))?);
+                        output_root = Some(required_path(&mut pending, "--output")?);
                     }
                     "--release-key" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --release-key".into());
-                        };
-                        release_key = Some(normalize_path(Path::new(&path))?);
+                        release_key = Some(required_path(&mut pending, "--release-key")?);
                     }
                     "--car-cid" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --car-cid".into());
-                        };
+                        let value = required_value(&mut pending, "--car-cid")?;
                         car_cid = Some(value);
                     }
                     "--prev-id" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --prev-id".into());
-                        };
+                        let value = required_value(&mut pending, "--prev-id")?;
                         prev_id = Some(value.to_ascii_lowercase());
                     }
                     "--created-at" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected RFC3339 timestamp after --created-at".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected RFC3339 timestamp after --created-at")?;
                         let timestamp = OffsetDateTime::parse(&value, &Rfc3339)
                             .map_err(|err| format!("invalid --created-at `{value}`: {err}"))?;
                         created_at = Some(timestamp);
                     }
                     "--note" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected note after --note".into());
-                        };
+                        let value = pending.next().ok_or("expected note after --note")?;
                         note = Some(value);
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for soradns-directory-release: {flag}").into(),
-                        );
+                        return Err(unknown_flag("soradns-directory-release", flag));
                     }
                 }
             }
@@ -7221,71 +5547,55 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--regions" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected comma-separated list after --regions".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected comma-separated list after --regions")?;
                         regions = Some(value);
                     }
                     "--start" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected RFC3339 timestamp after --start".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected RFC3339 timestamp after --start")?;
                         let parsed = OffsetDateTime::parse(&value, &Rfc3339)
                             .map_err(|err| format!("invalid --start timestamp `{value}`: {err}"))?;
                         start = Some(parsed);
                     }
                     "--window" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected duration after --window".into());
-                        };
+                        let value = pending.next().ok_or("expected duration after --window")?;
                         window_spec = Some(value);
                     }
                     "--spacing" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected duration after --spacing".into());
-                        };
+                        let value = pending.next().ok_or("expected duration after --spacing")?;
                         spacing_spec = Some(value);
                     }
                     "--client-offset" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected duration after --client-offset".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected duration after --client-offset")?;
                         client_offset_spec = Some(value);
                     }
                     "--phase" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected phase label after --phase".into());
-                        };
+                        let value = pending.next().ok_or("expected phase label after --phase")?;
                         phase = SorafsRolloutPhase::parse(&value).ok_or_else(|| {
                             format!("invalid rollout phase `{value}`; expected canary|ramp|default")
                         })?;
                     }
                     "--label" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --label".into());
-                        };
+                        let value = required_value(&mut pending, "--label")?;
                         label = Some(value);
                     }
                     "--environment" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --environment".into());
-                        };
+                        let value = required_value(&mut pending, "--environment")?;
                         environment = Some(value);
                     }
                     "-o" | "--out" | "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --out".into());
-                        };
-                        output_json = Some(normalize_path(Path::new(&path))?);
+                        output_json = Some(required_path(&mut pending, "--out")?);
                     }
                     "--markdown" | "--markdown-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --markdown-out".into());
-                        };
-                        markdown_out = Some(normalize_path(Path::new(&path))?);
+                        markdown_out = Some(required_path(&mut pending, "--markdown-out")?);
                     }
                     flag => {
-                        return Err(format!("unknown flag for soranet-rollout-plan: {flag}").into());
+                        return Err(unknown_flag("soranet-rollout-plan", flag));
                     }
                 }
             }
@@ -7337,61 +5647,40 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --out".into());
-                        };
-                        base_dir = Some(normalize_path(Path::new(&path))?);
+                        base_dir = Some(required_path(&mut pending, "--out")?);
                     }
                     "--label" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --label".into());
-                        };
+                        let value = required_value(&mut pending, "--label")?;
                         label = Some(value);
                     }
                     "--environment" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --environment".into());
-                        };
+                        let value = required_value(&mut pending, "--environment")?;
                         environment = value;
                     }
                     "--phase" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected phase label after --phase".into());
-                        };
+                        let value = pending.next().ok_or("expected phase label after --phase")?;
                         phase = SorafsRolloutPhase::parse(&value).ok_or_else(|| {
                             format!("invalid rollout phase `{value}`; expected canary|ramp|default")
                         })?;
                     }
                     "--log" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --log".into());
-                        };
-                        log_path = Some(normalize_path(Path::new(&path))?);
+                        log_path = Some(required_path(&mut pending, "--log")?);
                     }
                     "--artifact" => {
-                        let Some(spec) = pending.next() else {
-                            return Err("expected spec after --artifact".into());
-                        };
+                        let spec = pending.next().ok_or("expected spec after --artifact")?;
                         let (kind, path_str) = parse_rollout_artifact_spec(&spec)?;
                         let path = normalize_path(Path::new(&path_str))?;
                         artifacts.push(soranet_rollout::ArtifactInput { kind, path });
                     }
                     "--key" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --key".into());
-                        };
-                        key_path = Some(normalize_path(Path::new(&path))?);
+                        key_path = Some(required_path(&mut pending, "--key")?);
                     }
                     "--note" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --note".into());
-                        };
+                        let value = required_value(&mut pending, "--note")?;
                         note = Some(value);
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for soranet-rollout-capture: {flag}").into()
-                        );
+                        return Err(unknown_flag("soranet-rollout-capture", flag));
                     }
                 }
             }
@@ -7416,13 +5705,10 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output".into());
-                        };
-                        output = Some(normalize_path(Path::new(&path))?);
+                        output = Some(required_path(&mut pending, "--output")?);
                     }
                     flag => {
-                        return Err(format!("unknown flag for sorafs-pin-fixtures: {flag}").into());
+                        return Err(unknown_flag("sorafs-pin-fixtures", flag));
                     }
                 }
             }
@@ -7485,13 +5771,11 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--format" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --format".into());
-                        };
+                        let value = required_value(&mut pending, "--format")?;
                         format = AccelerationOutputFormat::parse(&value)?;
                     }
                     flag => {
-                        return Err(format!("unknown flag for acceleration-state: {flag}").into());
+                        return Err(unknown_flag("acceleration-state", flag));
                     }
                 }
             }
@@ -7508,43 +5792,26 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--input" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --input".into());
-                        };
-                        input = Some(normalize_path(Path::new(&path))?);
+                        input = Some(required_path(&mut pending, "--input")?);
                     }
                     "--output-json" | "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output-json".into());
-                        };
-                        output_json = Some(normalize_path(Path::new(&path))?);
+                        output_json = Some(required_path(&mut pending, "--output-json")?);
                     }
                     "--output-markdown" | "--markdown-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output-markdown".into());
-                        };
-                        output_markdown = Some(normalize_path(Path::new(&path))?);
+                        output_markdown = Some(required_path(&mut pending, "--output-markdown")?);
                     }
                     "--handoff-json" | "--handoff-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --handoff-json".into());
-                        };
-                        output_handoff_json = Some(normalize_path(Path::new(&path))?);
+                        output_handoff_json = Some(required_path(&mut pending, "--handoff-json")?);
                     }
                     "--handoff-markdown" | "--handoff-md" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --handoff-markdown".into());
-                        };
-                        output_handoff_markdown = Some(normalize_path(Path::new(&path))?);
+                        output_handoff_markdown =
+                            Some(required_path(&mut pending, "--handoff-markdown")?);
                     }
                     "--handoff-dir" | "--handoffs" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --handoff-dir".into());
-                        };
-                        handoff_dir = Some(normalize_path(Path::new(&path))?);
+                        handoff_dir = Some(required_path(&mut pending, "--handoff-dir")?);
                     }
                     flag => {
-                        return Err(format!("unknown flag for sns-scorecard: {flag}").into());
+                        return Err(unknown_flag("sns-scorecard", flag));
                     }
                 }
             }
@@ -7575,53 +5842,43 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--suffix" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected suffix after --suffix (e.g., .sora)".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected suffix after --suffix (e.g., .sora)")?;
                         suffix = Some(value);
                     }
                     "--cycle" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected cycle after --cycle (YYYY-MM)".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected cycle after --cycle (YYYY-MM)")?;
                         cycle = Some(value);
                     }
                     "--dashboard" | "--dashboard-json" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --dashboard".into());
-                        };
-                        dashboard = Some(normalize_path(Path::new(&path))?);
+                        dashboard = Some(required_path(&mut pending, "--dashboard")?);
                     }
                     "--output" | "--output-markdown" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output".into());
-                        };
-                        output = Some(normalize_path(Path::new(&path))?);
+                        output = Some(required_path(&mut pending, "--output")?);
                     }
                     "--dashboard-label" | "--dashboard-path-label" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected string after --dashboard-label".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected string after --dashboard-label")?;
                         dashboard_label = Some(value);
                     }
                     "--dashboard-artifact"
                     | "--dashboard-artifact-path"
                     | "--dashboard-copy-to" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --dashboard-artifact".into());
-                        };
-                        dashboard_artifact = Some(normalize_path(Path::new(&path))?);
+                        dashboard_artifact =
+                            Some(required_path(&mut pending, "--dashboard-artifact")?);
                     }
                     "--regulatory-entry" | "--regulatory-memo" => {
-                        let Some(path) = pending.next() else {
-                            return Err(
-                                "expected path after --regulatory-entry (regulatory memo)".into()
-                            );
-                        };
+                        let path = pending
+                            .next()
+                            .ok_or("expected path after --regulatory-entry (regulatory memo)")?;
                         regulatory_entry = Some(normalize_path(Path::new(&path))?);
                     }
                     flag => {
-                        return Err(format!("unknown flag for sns-annex: {flag}").into());
+                        return Err(unknown_flag("sns-annex", flag));
                     }
                 }
             }
@@ -7649,9 +5906,7 @@ where
             }))
         }
         "codec" => {
-            let Some(subcmd) = args.next() else {
-                return Err("missing codec subcommand".into());
-            };
+            let subcmd = args.next().ok_or("missing codec subcommand")?;
             match subcmd.as_str() {
                 "rans-tables" => {
                     let mut options = codec::RansTablesOptions::default();
@@ -7659,15 +5914,11 @@ where
                     while let Some(arg) = pending.next() {
                         match arg.as_str() {
                             "--seed" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --seed".into());
-                                };
+                                let value = required_value(&mut pending, "--seed")?;
                                 options.seed = parse_seed(&value)?;
                             }
                             "--bundle-width" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --bundle-width".into());
-                                };
+                                let value = required_value(&mut pending, "--bundle-width")?;
                                 let width = value.parse::<u8>().map_err(|_| {
                                     format!("invalid bundle width `{value}` (expected integer)")
                                 })?;
@@ -7684,21 +5935,16 @@ where
                                 options.bundle_width = width;
                             }
                             "-o" | "--out" | "--output" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --output".into());
-                                };
-                                options.output_base = normalize_path(Path::new(&path))?;
+                                options.output_base = required_path(&mut pending, "--output")?;
                             }
                             "--format" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --format".into());
-                                };
+                                let value =
+                                    pending.next().ok_or("expected value after --format")?;
                                 options.add_format(&value)?;
                             }
                             "--signing-key" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --signing-key".into());
-                                };
+                                let path =
+                                    pending.next().ok_or("expected path after --signing-key")?;
                                 options.signing_key = Some(normalize_path(Path::new(&path))?);
                             }
                             "--verify" => {
@@ -7714,9 +5960,7 @@ where
                                 }));
                             }
                             flag => {
-                                return Err(
-                                    format!("unknown flag for codec rans-tables: {flag}").into()
-                                );
+                                return Err(unknown_flag("codec rans-tables", flag));
                             }
                         }
                     }
@@ -7732,13 +5976,10 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--tables" | "--table" | "-t" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --tables".into());
-                        };
-                        paths.push(normalize_path(Path::new(&path))?);
+                        paths.push(required_path(&mut pending, "--tables")?);
                     }
                     flag if flag.starts_with('-') => {
-                        return Err(format!("unknown flag for verify-tables: {flag}").into());
+                        return Err(unknown_flag("verify-tables", flag));
                     }
                     value => {
                         paths.push(normalize_path(Path::new(value))?);
@@ -7760,31 +6001,16 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--config" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --config".into());
-                        };
-                        config = Some(normalize_path(Path::new(&path))?);
+                        config = Some(required_path(&mut pending, "--config")?);
                     }
                     "--tables" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --tables".into());
-                        };
-                        tables = Some(normalize_path(Path::new(&path))?);
+                        tables = Some(required_path(&mut pending, "--tables")?);
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
-                        if path == "-" {
-                            output = Some(JsonTarget::Stdout);
-                        } else {
-                            output = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
-                        }
+                        output = Some(json_target(&mut pending, "--json-out")?);
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for streaming-bundle-check: {flag}").into()
-                        );
+                        return Err(unknown_flag("streaming-bundle-check", flag));
                     }
                 }
             }
@@ -7807,33 +6033,25 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--frames" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --frames".into());
-                        };
+                        let value = required_value(&mut pending, "--frames")?;
                         options.frames_per_segment = value
                             .parse::<u16>()
                             .map_err(|_| "--frames must be a positive integer".to_string())?;
                     }
                     "--segments" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --segments".into());
-                        };
+                        let value = required_value(&mut pending, "--segments")?;
                         options.segments = value
                             .parse::<u16>()
                             .map_err(|_| "--segments must be a positive integer".to_string())?;
                     }
                     "--width" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --width".into());
-                        };
+                        let value = required_value(&mut pending, "--width")?;
                         options.bundle_width = value
                             .parse::<u8>()
                             .map_err(|_| "--width must be between 1 and 255".to_string())?;
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
+                        let path = pending.next().ok_or("expected path after --json-out")?;
                         if path == "-" {
                             output = JsonTarget::Stdout;
                         } else {
@@ -7841,27 +6059,16 @@ where
                         }
                     }
                     "--y4m-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --y4m-out".into());
-                        };
-                        options.y4m_out = Some(normalize_path(Path::new(&path))?);
+                        options.y4m_out = Some(required_path(&mut pending, "--y4m-out")?);
                     }
                     "--y4m-in" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --y4m-in".into());
-                        };
-                        options.y4m_in = Some(normalize_path(Path::new(&path))?);
+                        options.y4m_in = Some(required_path(&mut pending, "--y4m-in")?);
                     }
                     "--chunk-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --chunk-out".into());
-                        };
-                        options.chunk_out = Some(normalize_path(Path::new(&path))?);
+                        options.chunk_out = Some(required_path(&mut pending, "--chunk-out")?);
                     }
                     "--quantizer" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --quantizer".into());
-                        };
+                        let value = required_value(&mut pending, "--quantizer")?;
                         let quantizer = value
                             .parse::<u8>()
                             .map_err(|_| "--quantizer must be between 1 and 255".to_string())?;
@@ -7871,9 +6078,7 @@ where
                         options.quantizers.push(quantizer);
                     }
                     "--target-bitrate-mbps" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --target-bitrate-mbps".into());
-                        };
+                        let value = required_value(&mut pending, "--target-bitrate-mbps")?;
                         let target = value
                             .parse::<f64>()
                             .map_err(|_| "--target-bitrate-mbps must be positive".to_string())?;
@@ -7883,9 +6088,7 @@ where
                         options.target_bitrates_mbps.push(target);
                     }
                     "--psnr-mode" => {
-                        let Some(mode) = pending.next() else {
-                            return Err("expected value after --psnr-mode".into());
-                        };
+                        let mode = required_value(&mut pending, "--psnr-mode")?;
                         options.psnr_mode = match mode.as_str() {
                             "y" => streaming_bench::PsnrMode::Luma,
                             "yuv" => streaming_bench::PsnrMode::Yuv,
@@ -7901,9 +6104,7 @@ where
                         options.tiny_clip_preset = true;
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for streaming-entropy-bench: {flag}").into()
-                        );
+                        return Err(unknown_flag("streaming-entropy-bench", flag));
                     }
                 }
             }
@@ -7921,27 +6122,16 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--input" | "--bundle" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --bundle".into());
-                        };
-                        options.bundle_path = normalize_path(Path::new(&path))?;
+                        options.bundle_path = required_path(&mut pending, "--bundle")?;
                     }
                     "--y4m-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --y4m-out".into());
-                        };
-                        options.y4m_out = normalize_path(Path::new(&path))?;
+                        options.y4m_out = required_path(&mut pending, "--y4m-out")?;
                     }
                     "--psnr-ref" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --psnr-ref".into());
-                        };
-                        options.reference_y4m = Some(normalize_path(Path::new(&path))?);
+                        options.reference_y4m = Some(required_path(&mut pending, "--psnr-ref")?);
                     }
                     "--psnr-mode" => {
-                        let Some(mode) = pending.next() else {
-                            return Err("expected value after --psnr-mode".into());
-                        };
+                        let mode = required_value(&mut pending, "--psnr-mode")?;
                         options.psnr_mode = match mode.as_str() {
                             "y" => streaming_bench::PsnrMode::Luma,
                             "yuv" => streaming_bench::PsnrMode::Yuv,
@@ -7954,16 +6144,14 @@ where
                         };
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
+                        let path = pending.next().ok_or("expected path after --json-out")?;
                         output = if path == "-" {
                             Some(JsonTarget::Stdout)
                         } else {
                             Some(JsonTarget::File(normalize_path(Path::new(&path))?))
                         };
                     }
-                    flag => return Err(format!("unknown flag for streaming-decode: {flag}").into()),
+                    flag => return Err(unknown_flag("streaming-decode", flag)),
                 }
             }
             if options.bundle_path.as_os_str().is_empty() {
@@ -8005,31 +6193,19 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--size" | "--bytes" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --size".into());
-                        };
+                        let value = required_value(&mut pending, "--size")?;
                         let size = parse_size_bytes(&value)?;
                         sizes.push(size);
                     }
                     "--iterations" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --iterations".into());
-                        };
-                        iterations = value
-                            .parse::<u32>()
-                            .map_err(|_| "--iterations must be a positive integer".to_string())?;
+                        let value = required_value(&mut pending, "--iterations")?;
+                        iterations = parse_positive_u32(&value, "--iterations")?;
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
-                        json_out = normalize_path(Path::new(&path))?;
+                        json_out = required_path(&mut pending, "--json-out")?;
                     }
                     "--markdown-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --markdown-out".into());
-                        };
-                        markdown_out = Some(normalize_path(Path::new(&path))?);
+                        markdown_out = Some(required_path(&mut pending, "--markdown-out")?);
                     }
                     "--no-markdown" => {
                         markdown_out = None;
@@ -8038,7 +6214,7 @@ where
                         allow_overwrite = true;
                     }
                     flag => {
-                        return Err(format!("unknown flag for stage1-bench: {flag}").into());
+                        return Err(unknown_flag("stage1-bench", flag));
                     }
                 }
             }
@@ -8068,50 +6244,30 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--iterations" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --iterations".into());
-                        };
-                        iterations = value
-                            .parse::<u32>()
-                            .map_err(|_| "--iterations must be a positive integer".to_string())?;
+                        let value = required_value(&mut pending, "--iterations")?;
+                        iterations = parse_positive_u32(&value, "--iterations")?;
                     }
                     "--sample-count" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --sample-count".into());
-                        };
-                        sample_size = value
-                            .parse::<u32>()
-                            .map_err(|_| "--sample-count must be a positive integer".to_string())?;
+                        let value = required_value(&mut pending, "--sample-count")?;
+                        sample_size = parse_positive_u32(&value, "--sample-count")?;
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
-                        json_out = normalize_path(Path::new(&path))?;
+                        json_out = required_path(&mut pending, "--json-out")?;
                     }
                     "--csv-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --csv-out".into());
-                        };
-                        csv_out = Some(normalize_path(Path::new(&path))?);
+                        csv_out = Some(required_path(&mut pending, "--csv-out")?);
                     }
                     "--no-csv" => {
                         csv_out = None;
                     }
                     "--markdown-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --markdown-out".into());
-                        };
-                        markdown_out = Some(normalize_path(Path::new(&path))?);
+                        markdown_out = Some(required_path(&mut pending, "--markdown-out")?);
                     }
                     "--no-markdown" => {
                         markdown_out = None;
                     }
                     "--threshold" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --threshold".into());
-                        };
-                        threshold = Some(normalize_path(Path::new(&path))?);
+                        threshold = Some(required_path(&mut pending, "--threshold")?);
                     }
                     "--no-threshold" => {
                         threshold = None;
@@ -8123,7 +6279,7 @@ where
                         flamegraph_hint = true;
                     }
                     flag => {
-                        return Err(format!("unknown flag for i3-bench-suite: {flag}").into());
+                        return Err(unknown_flag("i3-bench-suite", flag));
                     }
                 }
             }
@@ -8153,38 +6309,21 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--iterations" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --iterations".into());
-                        };
-                        iterations = value
-                            .parse::<u32>()
-                            .map_err(|_| "--iterations must be a positive integer".to_string())?;
+                        let value = required_value(&mut pending, "--iterations")?;
+                        iterations = parse_positive_u32(&value, "--iterations")?;
                     }
                     "--sample-count" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --sample-count".into());
-                        };
-                        sample_size = value
-                            .parse::<u32>()
-                            .map_err(|_| "--sample-count must be a positive integer".to_string())?;
+                        let value = required_value(&mut pending, "--sample-count")?;
+                        sample_size = parse_positive_u32(&value, "--sample-count")?;
                     }
                     "--out-dir" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --out-dir".into());
-                        };
-                        out_dir = normalize_path(Path::new(&path))?;
+                        out_dir = required_path(&mut pending, "--out-dir")?;
                     }
                     "--budget" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --budget".into());
-                        };
-                        budgets = normalize_path(Path::new(&path))?;
+                        budgets = required_path(&mut pending, "--budget")?;
                     }
                     "--threshold" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --threshold".into());
-                        };
-                        threshold = normalize_path(Path::new(&path))?;
+                        threshold = required_path(&mut pending, "--threshold")?;
                     }
                     "--allow-overwrite" => {
                         allow_overwrite = true;
@@ -8193,7 +6332,7 @@ where
                         flamegraph_hint = true;
                     }
                     flag => {
-                        return Err(format!("unknown flag for i3-slo-harness: {flag}").into());
+                        return Err(unknown_flag("i3-slo-harness", flag));
                     }
                 }
             }
@@ -8223,32 +6362,18 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--batch-size" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --batch-size".into());
-                        };
-                        batch_size = value
-                            .parse::<usize>()
-                            .map_err(|_| "--batch-size must be a positive integer".to_string())?;
+                        let value = required_value(&mut pending, "--batch-size")?;
+                        batch_size = parse_positive_usize(&value, "--batch-size")?;
                     }
                     "--iterations" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --iterations".into());
-                        };
-                        iterations = value
-                            .parse::<u32>()
-                            .map_err(|_| "--iterations must be a positive integer".to_string())?;
+                        let value = required_value(&mut pending, "--iterations")?;
+                        iterations = parse_positive_u32(&value, "--iterations")?;
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
-                        json_out = normalize_path(Path::new(&path))?;
+                        json_out = required_path(&mut pending, "--json-out")?;
                     }
                     "--markdown-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --markdown-out".into());
-                        };
-                        markdown_out = Some(normalize_path(Path::new(&path))?);
+                        markdown_out = Some(required_path(&mut pending, "--markdown-out")?);
                     }
                     "--no-markdown" => {
                         markdown_out = None;
@@ -8257,7 +6382,7 @@ where
                         allow_overwrite = true;
                     }
                     flag => {
-                        return Err(format!("unknown flag for poseidon-cuda-bench: {flag}").into());
+                        return Err(unknown_flag("poseidon-cuda-bench", flag));
                     }
                 }
             }
@@ -8279,33 +6404,17 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--input" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --input".into());
-                        };
-                        input = Some(normalize_path(Path::new(&path))?);
+                        input = Some(required_path(&mut pending, "--input")?);
                     }
                     "--top" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --top".into());
-                        };
-                        top = value
-                            .parse::<usize>()
-                            .map_err(|_| "--top must be a positive integer".to_string())?;
+                        let value = required_value(&mut pending, "--top")?;
+                        top = parse_positive_usize(&value, "--top")?;
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
-                        output = if path == "-" {
-                            JsonTarget::Stdout
-                        } else {
-                            JsonTarget::File(normalize_path(Path::new(&path))?)
-                        };
+                        output = json_target(&mut pending, "--json-out")?;
                     }
                     flag => {
-                        return Err(
-                            format!("unknown flag for streaming-context-remap: {flag}").into()
-                        );
+                        return Err(unknown_flag("streaming-context-remap", flag));
                     }
                 }
             }
@@ -8321,16 +6430,14 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--output-root" if output_root.is_none() => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output-root".into());
-                        };
+                        let path = pending.next().ok_or("expected path after --output-root")?;
                         output_root = Some(normalize_norito_rpc_output_root(&path)?);
                     }
                     "--output-root" => {
                         return Err("--output-root was supplied more than once".into());
                     }
                     flag => {
-                        return Err(format!("unknown flag for norito-rpc-fixtures: {flag}").into());
+                        return Err(unknown_flag("norito-rpc-fixtures", flag));
                     }
                 }
             }
@@ -8344,9 +6451,7 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--json-out" if json_out.is_none() => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
+                        let path = pending.next().ok_or("expected path after --json-out")?;
                         json_out = Some(if path == "-" {
                             JsonTarget::Stdout
                         } else {
@@ -8362,7 +6467,7 @@ where
                         return Err("--json-out was supplied more than once".into());
                     }
                     flag => {
-                        return Err(format!("unknown flag for norito-rpc-verify: {flag}").into());
+                        return Err(unknown_flag("norito-rpc-verify", flag));
                     }
                 }
             }
@@ -8377,9 +6482,7 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--input" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --input".into());
-                        };
+                        let path = pending.next().ok_or("expected path after --input")?;
                         if input.is_some() {
                             return Err(
                                 "sm-wycheproof-sync accepts only one of --input/--input-url/--input-official"
@@ -8389,9 +6492,7 @@ where
                         input = Some(sm::WycheproofInput::File(normalize_path(Path::new(&path))?));
                     }
                     "--input-url" => {
-                        let Some(url) = pending.next() else {
-                            return Err("expected URL after --input-url".into());
-                        };
+                        let url = pending.next().ok_or("expected URL after --input-url")?;
                         if input.is_some() {
                             return Err(
                                 "sm-wycheproof-sync accepts only one of --input/--input-url/--input-official"
@@ -8410,21 +6511,16 @@ where
                         input = Some(sm::WycheproofInput::Official);
                     }
                     "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output".into());
-                        };
-                        output = Some(normalize_path(Path::new(&path))?);
+                        output = Some(required_path(&mut pending, "--output")?);
                     }
                     "--generator-version" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --generator-version".into());
-                        };
+                        let value = required_value(&mut pending, "--generator-version")?;
                         generator_version = Some(value);
                     }
                     "--minify" => pretty = false,
                     "--pretty" => pretty = true,
                     flag => {
-                        return Err(format!("unknown flag for sm-wycheproof-sync: {flag}").into());
+                        return Err(unknown_flag("sm-wycheproof-sync", flag));
                     }
                 }
             }
@@ -8448,21 +6544,17 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--distid" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected value after --distid".into());
-                        };
+                        let value = required_value(&mut pending, "--distid")?;
                         options.distid = Some(value);
                     }
                     "--seed-hex" => {
-                        let Some(value) = pending.next() else {
-                            return Err("expected hex string after --seed-hex".into());
-                        };
+                        let value = pending
+                            .next()
+                            .ok_or("expected hex string after --seed-hex")?;
                         options.seed_hex = Some(value);
                     }
                     "--json-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --json-out".into());
-                        };
+                        let path = pending.next().ok_or("expected path after --json-out")?;
                         if path == "-" {
                             options.json_out = Some(sm::OutputTarget::Stdout);
                         } else {
@@ -8471,9 +6563,7 @@ where
                         }
                     }
                     "--snippet-out" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --snippet-out".into());
-                        };
+                        let path = pending.next().ok_or("expected path after --snippet-out")?;
                         if path == "-" {
                             options.snippet_out = Some(sm::OutputTarget::Stdout);
                         } else {
@@ -8482,7 +6572,7 @@ where
                         }
                     }
                     flag => {
-                        return Err(format!("unknown flag for sm-operator-snippet: {flag}").into());
+                        return Err(unknown_flag("sm-operator-snippet", flag));
                     }
                 }
             }
@@ -8494,31 +6584,19 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--isin" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --isin".into());
-                        };
-                        options.isin_path = Some(normalize_path(Path::new(&path))?);
+                        options.isin_path = Some(required_path(&mut pending, "--isin")?);
                     }
                     "--bic-lei" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --bic-lei".into());
-                        };
-                        options.bic_lei_path = Some(normalize_path(Path::new(&path))?);
+                        options.bic_lei_path = Some(required_path(&mut pending, "--bic-lei")?);
                     }
                     "--mic" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --mic".into());
-                        };
-                        options.mic_path = Some(normalize_path(Path::new(&path))?);
+                        options.mic_path = Some(required_path(&mut pending, "--mic")?);
                     }
                     "--fixtures" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --fixtures".into());
-                        };
-                        options.fixtures_path = Some(normalize_path(Path::new(&path))?);
+                        options.fixtures_path = Some(required_path(&mut pending, "--fixtures")?);
                     }
                     flag => {
-                        return Err(format!("unknown flag for iso-bridge-lint: {flag}").into());
+                        return Err(unknown_flag("iso-bridge-lint", flag));
                     }
                 }
             }
@@ -8526,12 +6604,9 @@ where
         }
         "ministry-transparency" => {
             let mut pending = args.peekable();
-            let Some(subcommand) = pending.next() else {
-                return Err(
-                    "ministry-transparency requires a subcommand (ingest|build|sanitize|anchor|volunteer-validate)"
-                        .into(),
-                );
-            };
+            let subcommand = pending.next().ok_or(
+                "ministry-transparency requires a subcommand (ingest|build|sanitize|anchor|volunteer-validate)",
+            )?;
             match subcommand.as_str() {
                 "ingest" => {
                     let mut quarter = None;
@@ -8551,97 +6626,56 @@ where
                     while let Some(arg) = pending.next() {
                         match arg.as_str() {
                             "--quarter" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --quarter".into());
-                                };
+                                let value = required_value(&mut pending, "--quarter")?;
                                 quarter = Some(value);
                             }
                             "--ledger" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --ledger".into());
-                                };
-                                ledger = Some(normalize_path(Path::new(&path))?);
+                                ledger = Some(required_path(&mut pending, "--ledger")?);
                             }
                             "--appeals" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --appeals".into());
-                                };
-                                appeals = Some(normalize_path(Path::new(&path))?);
+                                appeals = Some(required_path(&mut pending, "--appeals")?);
                             }
                             "--denylist" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --denylist".into());
-                                };
-                                denylist = Some(normalize_path(Path::new(&path))?);
+                                denylist = Some(required_path(&mut pending, "--denylist")?);
                             }
                             "--treasury" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --treasury".into());
-                                };
-                                treasury = Some(normalize_path(Path::new(&path))?);
+                                treasury = Some(required_path(&mut pending, "--treasury")?);
                             }
                             "--volunteer" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --volunteer".into());
-                                };
-                                volunteer = Some(normalize_path(Path::new(&path))?);
+                                volunteer = Some(required_path(&mut pending, "--volunteer")?);
                             }
                             "--red-team-report" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --red-team-report".into());
-                                };
-                                red_team_reports.push(normalize_path(Path::new(&path))?);
+                                red_team_reports.push(required_path(&mut pending, "--red-team-report")?);
                             }
                             "--panel-proposal" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --panel-proposal".into());
-                                };
-                                panel_proposal = Some(normalize_path(Path::new(&path))?);
+                                panel_proposal = Some(required_path(&mut pending, "--panel-proposal")?);
                             }
                             "--panel-ai-manifest" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --panel-ai-manifest".into());
-                                };
-                                panel_ai_manifest = Some(normalize_path(Path::new(&path))?);
+                                panel_ai_manifest = Some(required_path(&mut pending, "--panel-ai-manifest")?);
                             }
                             "--panel-round" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --panel-round".into());
-                                };
+                                let value = required_value(&mut pending, "--panel-round")?;
                                 panel_round = Some(value);
                             }
                             "--panel-summary-out" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --panel-summary-out".into());
-                                };
-                                panel_summary_out = Some(normalize_path(Path::new(&path))?);
+                                panel_summary_out = Some(required_path(&mut pending, "--panel-summary-out")?);
                             }
                             "--panel-language" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --panel-language".into());
-                                };
+                                let value = required_value(&mut pending, "--panel-language")?;
                                 panel_language = Some(value);
                             }
                             "--panel-generated-at" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --panel-generated-at".into());
-                                };
+                                let value = required_value(&mut pending, "--panel-generated-at")?;
                                 let millis: u64 = value.parse().map_err(|err| {
                                     format!("invalid --panel-generated-at value `{value}`: {err}")
                                 })?;
                                 panel_generated_at = Some(millis);
                             }
                             "-o" | "--out" | "--output" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --output".into());
-                                };
-                                output = Some(normalize_path(Path::new(&path))?);
+                                output = Some(required_path(&mut pending, "--output")?);
                             }
                             flag => {
-                                return Err(format!(
-                                    "unknown flag for ministry-transparency ingest: {flag}"
-                                )
-                                .into());
+                                return Err(unknown_flag("ministry-transparency ingest", flag));
                             }
                         }
                     }
@@ -8704,34 +6738,20 @@ where
                     while let Some(arg) = pending.next() {
                         match arg.as_str() {
                             "--ingest" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --ingest".into());
-                                };
-                                ingest = Some(normalize_path(Path::new(&path))?);
+                                ingest = Some(required_path(&mut pending, "--ingest")?);
                             }
                             "--metrics-out" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --metrics-out".into());
-                                };
-                                metrics_out = Some(normalize_path(Path::new(&path))?);
+                                metrics_out = Some(required_path(&mut pending, "--metrics-out")?);
                             }
                             "--manifest-out" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --manifest-out".into());
-                                };
-                                manifest_out = Some(normalize_path(Path::new(&path))?);
+                                manifest_out = Some(required_path(&mut pending, "--manifest-out")?);
                             }
                             "--note" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --note".into());
-                                };
+                                let value = required_value(&mut pending, "--note")?;
                                 note = Some(value);
                             }
                             flag => {
-                                return Err(format!(
-                                    "unknown flag for ministry-transparency build: {flag}"
-                                )
-                                .into());
+                                return Err(unknown_flag("ministry-transparency build", flag));
                             }
                         }
                     }
@@ -8763,68 +6783,40 @@ where
                     while let Some(arg) = pending.next() {
                         match arg.as_str() {
                             "--ingest" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --ingest".into());
-                                };
-                                ingest = Some(normalize_path(Path::new(&path))?);
+                                ingest = Some(required_path(&mut pending, "--ingest")?);
                             }
                             "--output" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --output".into());
-                                };
-                                output = Some(normalize_path(Path::new(&path))?);
+                                output = Some(required_path(&mut pending, "--output")?);
                             }
                             "--report" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --report".into());
-                                };
-                                report = Some(normalize_path(Path::new(&path))?);
+                                report = Some(required_path(&mut pending, "--report")?);
                             }
                             "--epsilon-counts" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --epsilon-counts".into());
-                                };
+                                let value = required_value(&mut pending, "--epsilon-counts")?;
                                 epsilon_counts = value.parse()?;
                             }
                             "--epsilon-accuracy" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --epsilon-accuracy".into());
-                                };
+                                let value = required_value(&mut pending, "--epsilon-accuracy")?;
                                 epsilon_accuracy = value.parse()?;
                             }
                             "--delta" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --delta".into());
-                                };
+                                let value = required_value(&mut pending, "--delta")?;
                                 delta = value.parse()?;
                             }
                             "--suppress-threshold" => {
-                                let Some(value) = pending.next() else {
-                                    return Err(
-                                        "expected value after --suppress-threshold".into()
-                                    );
-                                };
+                                let value = required_value(&mut pending, "--suppress-threshold")?;
                                 suppress_threshold = value.parse()?;
                             }
                             "--min-accuracy-samples" => {
-                                let Some(value) = pending.next() else {
-                                    return Err(
-                                        "expected value after --min-accuracy-samples".into()
-                                    );
-                                };
+                                let value = required_value(&mut pending, "--min-accuracy-samples")?;
                                 min_accuracy_samples = value.parse()?;
                             }
                             "--seed" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --seed".into());
-                                };
+                                let value = required_value(&mut pending, "--seed")?;
                                 seed = Some(value.parse()?);
                             }
                             flag => {
-                                return Err(format!(
-                                    "unknown flag for ministry-transparency sanitize: {flag}"
-                                )
-                                .into());
+                                return Err(unknown_flag("ministry-transparency sanitize", flag));
                             }
                         }
                     }
@@ -8854,24 +6846,13 @@ where
                     while let Some(arg) = pending.next() {
                         match arg.as_str() {
                             "--action" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --action".into());
-                                };
-                                action = Some(normalize_path(Path::new(&path))?);
+                                action = Some(required_path(&mut pending, "--action")?);
                             }
                             "--governance-dir" => {
-                                let Some(path) = pending.next() else {
-                                    return Err(
-                                        "expected path after --governance-dir".into()
-                                    );
-                                };
-                                governance_dir = Some(normalize_path(Path::new(&path))?);
+                                governance_dir = Some(required_path(&mut pending, "--governance-dir")?);
                             }
                             flag => {
-                                return Err(format!(
-                                    "unknown flag for ministry-transparency anchor: {flag}"
-                                )
-                                .into());
+                                return Err(unknown_flag("ministry-transparency anchor", flag));
                             }
                         }
                     }
@@ -8893,24 +6874,13 @@ where
                     while let Some(arg) = pending.next() {
                         match arg.as_str() {
                             "--input" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --input".into());
-                                };
-                                inputs.push(normalize_path(Path::new(&path))?);
+                                inputs.push(required_path(&mut pending, "--input")?);
                             }
                             "--json-output" => {
-                                let Some(path) = pending.next() else {
-                                    return Err(
-                                        "expected path after --json-output".into()
-                                    );
-                                };
-                                json_output = Some(normalize_path(Path::new(&path))?);
+                                json_output = Some(required_path(&mut pending, "--json-output")?);
                             }
                             flag => {
-                                return Err(format!(
-                                    "unknown flag for ministry-transparency volunteer-validate: {flag}"
-                                )
-                                .into());
+                                return Err(unknown_flag("ministry-transparency volunteer-validate", flag));
                             }
                         }
                     }
@@ -8931,11 +6901,9 @@ where
         }
         "ministry-agenda" => {
             let mut pending = args.peekable();
-            let Some(subcommand) = pending.next() else {
-                return Err(
-                    "ministry-agenda requires a subcommand (validate|sortition|impact)".into(),
-                );
-            };
+            let subcommand = pending
+                .next()
+                .ok_or("ministry-agenda requires a subcommand (validate|sortition|impact)")?;
             match subcommand.as_str() {
                 "validate" => {
                     let mut proposal = None;
@@ -8944,23 +6912,14 @@ where
                     while let Some(arg) = pending.next() {
                         match arg.as_str() {
                             "--proposal" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --proposal".into());
-                                };
-                                proposal = Some(normalize_path(Path::new(&path))?);
+                                proposal = Some(required_path(&mut pending, "--proposal")?);
                             }
                             "--registry" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --registry".into());
-                                };
-                                registry = Some(normalize_path(Path::new(&path))?);
+                                registry = Some(required_path(&mut pending, "--registry")?);
                             }
                             "--allow-registry-conflicts" => allow_conflicts = true,
                             flag => {
-                                return Err(format!(
-                                    "unknown flag for ministry-agenda validate: {flag}"
-                                )
-                                .into());
+                                return Err(unknown_flag("ministry-agenda validate", flag));
                             }
                         }
                     }
@@ -8982,37 +6941,24 @@ where
                     while let Some(arg) = pending.next() {
                         match arg.as_str() {
                             "--roster" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --roster".into());
-                                };
-                                roster = Some(normalize_path(Path::new(&path))?);
+                                roster = Some(required_path(&mut pending, "--roster")?);
                             }
                             "--slots" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --slots".into());
-                                };
+                                let value = required_value(&mut pending, "--slots")?;
                                 let parsed: usize = value.parse().map_err(|err| {
                                     format!("invalid --slots value `{value}`: {err}")
                                 })?;
                                 slots = Some(parsed);
                             }
                             "--seed" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --seed".into());
-                                };
+                                let value = required_value(&mut pending, "--seed")?;
                                 seed = Some(value);
                             }
                             "-o" | "--out" | "--output" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --out/--output".into());
-                                };
-                                output = Some(normalize_path(Path::new(&path))?);
+                                output = Some(required_path(&mut pending, "--out/--output")?);
                             }
                             flag => {
-                                return Err(format!(
-                                    "unknown flag for ministry-agenda sortition: {flag}"
-                                )
-                                .into());
+                                return Err(unknown_flag("ministry-agenda sortition", flag));
                             }
                         }
                     }
@@ -9035,45 +6981,30 @@ where
                     while let Some(arg) = pending.next() {
                         match arg.as_str() {
                             "--proposal" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --proposal".into());
-                                };
+                                let path = pending.next().ok_or("expected path after --proposal")?;
                                 options
                                     .proposal_paths
                                     .push(normalize_path(Path::new(&path))?);
                             }
                             "--proposal-dir" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --proposal-dir".into());
-                                };
+                                let path = pending.next().ok_or("expected path after --proposal-dir")?;
                                 options
                                     .proposal_dirs
                                     .push(normalize_path(Path::new(&path))?);
                             }
                             "--registry" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --registry".into());
-                                };
-                                options.registry_path = Some(normalize_path(Path::new(&path))?);
+                                options.registry_path = Some(required_path(&mut pending, "--registry")?);
                             }
                             "--policy-snapshot" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --policy-snapshot".into());
-                                };
+                                let path = pending.next().ok_or("expected path after --policy-snapshot")?;
                                 options.policy_snapshot_path =
                                     Some(normalize_path(Path::new(&path))?);
                             }
                             "-o" | "--out" | "--output" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --out/--output".into());
-                                };
-                                options.output_path = Some(normalize_path(Path::new(&path))?);
+                                options.output_path = Some(required_path(&mut pending, "--out/--output")?);
                             }
                             flag => {
-                                return Err(format!(
-                                    "unknown flag for ministry-agenda impact: {flag}"
-                                )
-                                .into());
+                                return Err(unknown_flag("ministry-agenda impact", flag));
                             }
                         }
                     }
@@ -9095,9 +7026,9 @@ where
         }
         "ministry-panel" => {
             let mut pending = args.peekable();
-            let Some(subcommand) = pending.next() else {
-                return Err("ministry-panel requires a subcommand (synthesize|packet)".into());
-            };
+            let subcommand = pending
+                .next()
+                .ok_or("ministry-panel requires a subcommand (synthesize|packet)")?;
             match subcommand.as_str() {
                 "synthesize" => {
                     let mut proposal = None;
@@ -9110,27 +7041,22 @@ where
                     while let Some(arg) = pending.next() {
                         match arg.as_str() {
                             "--proposal" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --proposal".into());
-                                };
+                                let path =
+                                    pending.next().ok_or("expected path after --proposal")?;
                                 proposal = Some(normalize_path(Path::new(&path))?);
                             }
                             "--volunteer" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --volunteer".into());
-                                };
+                                let path =
+                                    pending.next().ok_or("expected path after --volunteer")?;
                                 volunteer = Some(normalize_path(Path::new(&path))?);
                             }
                             "--ai-manifest" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --ai-manifest".into());
-                                };
+                                let path =
+                                    pending.next().ok_or("expected path after --ai-manifest")?;
                                 ai_manifest = Some(normalize_path(Path::new(&path))?);
                             }
                             "--output" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --output".into());
-                                };
+                                let path = pending.next().ok_or("expected path after --output")?;
                                 let resolved = if path == "-" {
                                     PathBuf::from("-")
                                 } else {
@@ -9139,31 +7065,24 @@ where
                                 output = Some(resolved);
                             }
                             "--panel-round" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --panel-round".into());
-                                };
+                                let value =
+                                    pending.next().ok_or("expected value after --panel-round")?;
                                 panel_round = Some(value);
                             }
                             "--language" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --language".into());
-                                };
+                                let value =
+                                    pending.next().ok_or("expected value after --language")?;
                                 language = Some(value);
                             }
                             "--generated-at" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --generated-at".into());
-                                };
+                                let value = required_value(&mut pending, "--generated-at")?;
                                 let millis = value.parse::<u64>().map_err(|err| {
                                     format!("invalid --generated-at value `{value}`: {err}")
                                 })?;
                                 generated_at = Some(millis);
                             }
                             flag => {
-                                return Err(format!(
-                                    "unknown flag for ministry-panel synthesize: {flag}"
-                                )
-                                .into());
+                                return Err(unknown_flag("ministry-panel synthesize", flag));
                             }
                         }
                     }
@@ -9203,60 +7122,48 @@ where
                     while let Some(arg) = pending.next() {
                         match arg.as_str() {
                             "--proposal" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --proposal".into());
-                                };
+                                let path =
+                                    pending.next().ok_or("expected path after --proposal")?;
                                 proposal = Some(normalize_path(Path::new(&path))?);
                             }
                             "--volunteer" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --volunteer".into());
-                                };
+                                let path =
+                                    pending.next().ok_or("expected path after --volunteer")?;
                                 volunteer = Some(normalize_path(Path::new(&path))?);
                             }
                             "--ai-manifest" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --ai-manifest".into());
-                                };
+                                let path =
+                                    pending.next().ok_or("expected path after --ai-manifest")?;
                                 ai_manifest = Some(normalize_path(Path::new(&path))?);
                             }
                             "--panel-round" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --panel-round".into());
-                                };
+                                let value =
+                                    pending.next().ok_or("expected value after --panel-round")?;
                                 panel_round = Some(value);
                             }
                             "--language" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --language".into());
-                                };
+                                let value =
+                                    pending.next().ok_or("expected value after --language")?;
                                 language = Some(value);
                             }
                             "--generated-at" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --generated-at".into());
-                                };
+                                let value = required_value(&mut pending, "--generated-at")?;
                                 let millis = value.parse::<u64>().map_err(|err| {
                                     format!("invalid --generated-at value `{value}`: {err}")
                                 })?;
                                 generated_at = Some(millis);
                             }
                             "--sortition" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --sortition".into());
-                                };
+                                let path =
+                                    pending.next().ok_or("expected path after --sortition")?;
                                 sortition = Some(normalize_path(Path::new(&path))?);
                             }
                             "--impact" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --impact".into());
-                                };
-                                impact = Some(normalize_path(Path::new(&path))?);
+                                impact = Some(required_path(&mut pending, "--impact")?);
                             }
                             "--summary-out" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --summary-out".into());
-                                };
+                                let path =
+                                    pending.next().ok_or("expected path after --summary-out")?;
                                 let resolved = if path == "-" {
                                     PathBuf::from("-")
                                 } else {
@@ -9265,9 +7172,7 @@ where
                                 summary_out = Some(resolved);
                             }
                             "--output" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --output".into());
-                                };
+                                let path = pending.next().ok_or("expected path after --output")?;
                                 let resolved = if path == "-" {
                                     PathBuf::from("-")
                                 } else {
@@ -9276,10 +7181,7 @@ where
                                 output = Some(resolved);
                             }
                             flag => {
-                                return Err(format!(
-                                    "unknown flag for ministry-panel packet: {flag}"
-                                )
-                                .into());
+                                return Err(unknown_flag("ministry-panel packet", flag));
                             }
                         }
                     }
@@ -9324,9 +7226,9 @@ where
         }
         "ministry-jury" => {
             let mut pending = args.peekable();
-            let Some(subcommand) = pending.next() else {
-                return Err("ministry-jury requires a subcommand (sortition|ballot)".into());
-            };
+            let subcommand = pending
+                .next()
+                .ok_or("ministry-jury requires a subcommand (sortition|ballot)")?;
             match subcommand.as_str() {
                 "sortition" => {
                     let mut roster = None;
@@ -9343,89 +7245,65 @@ where
                     while let Some(arg) = pending.next() {
                         match arg.as_str() {
                             "--roster" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --roster".into());
-                                };
-                                roster = Some(normalize_path(Path::new(&path))?);
+                                roster = Some(required_path(&mut pending, "--roster")?);
                             }
                             "--proposal" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --proposal".into());
-                                };
+                                let value =
+                                    pending.next().ok_or("expected value after --proposal")?;
                                 proposal_id = Some(value);
                             }
                             "--round" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --round".into());
-                                };
+                                let value = required_value(&mut pending, "--round")?;
                                 round_id = Some(value);
                             }
                             "--beacon" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --beacon".into());
-                                };
+                                let value =
+                                    pending.next().ok_or("expected value after --beacon")?;
                                 beacon = Some(value);
                             }
                             "--committee-size" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --committee-size".into());
-                                };
+                                let value = required_value(&mut pending, "--committee-size")?;
                                 let parsed = value.parse::<usize>().map_err(|err| {
                                     format!("invalid --committee-size value `{value}`: {err}")
                                 })?;
                                 committee = Some(parsed);
                             }
                             "--waitlist-size" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --waitlist-size".into());
-                                };
+                                let value = required_value(&mut pending, "--waitlist-size")?;
                                 let parsed = value.parse::<usize>().map_err(|err| {
                                     format!("invalid --waitlist-size value `{value}`: {err}")
                                 })?;
                                 waitlist = Some(parsed);
                             }
                             "--drawn-at" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --drawn-at".into());
-                                };
+                                let value =
+                                    pending.next().ok_or("expected value after --drawn-at")?;
                                 let timestamp = ministry_jury::parse_drawn_at(&value)?;
                                 drawn_at = Some(timestamp);
                             }
                             "--waitlist-ttl-hours" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --waitlist-ttl-hours".into());
-                                };
+                                let value = required_value(&mut pending, "--waitlist-ttl-hours")?;
                                 waitlist_ttl_hours = value.parse::<u32>().map_err(|err| {
                                     format!("invalid --waitlist-ttl-hours value `{value}`: {err}")
                                 })?;
                             }
                             "--grace-period" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --grace-period".into());
-                                };
+                                let value = required_value(&mut pending, "--grace-period")?;
                                 grace_period_secs = value.parse::<u32>().map_err(|err| {
                                     format!("invalid --grace-period value `{value}`: {err}")
                                 })?;
                             }
                             "--failover-grace" => {
-                                let Some(value) = pending.next() else {
-                                    return Err("expected value after --failover-grace".into());
-                                };
+                                let value = required_value(&mut pending, "--failover-grace")?;
                                 failover_grace_secs = value.parse::<u32>().map_err(|err| {
                                     format!("invalid --failover-grace value `{value}`: {err}")
                                 })?;
                             }
                             "--out" => {
-                                let Some(path) = pending.next() else {
-                                    return Err("expected path after --out".into());
-                                };
-                                output = Some(normalize_path(Path::new(&path))?);
+                                output = Some(required_path(&mut pending, "--out")?);
                             }
                             flag => {
-                                return Err(format!(
-                                    "unknown flag for ministry-jury sortition: {flag}"
-                                )
-                                .into());
+                                return Err(unknown_flag("ministry-jury sortition", flag));
                             }
                         }
                     }
@@ -9473,11 +7351,9 @@ where
                     ))
                 }
                 "ballot" => {
-                    let Some(action) = pending.next() else {
-                        return Err(
-                            "ministry-jury ballot requires a subcommand (commit|verify)".into()
-                        );
-                    };
+                    let action = pending
+                        .next()
+                        .ok_or("ministry-jury ballot requires a subcommand (commit|verify)")?;
                     match action.as_str() {
                         "commit" => {
                             let mut proposal_id = None;
@@ -9492,45 +7368,27 @@ where
                             while let Some(flag) = pending.next() {
                                 match flag.as_str() {
                                     "--proposal" => {
-                                        let Some(value) = pending.next() else {
-                                            return Err(
-                                                "expected value after --proposal".into()
-                                            );
-                                        };
+                                        let value = required_value(&mut pending, "--proposal")?;
                                         proposal_id = Some(value);
                                     }
                                     "--round" => {
-                                        let Some(value) = pending.next() else {
-                                            return Err("expected value after --round".into());
-                                        };
+                                        let value = required_value(&mut pending, "--round")?;
                                         round_id = Some(value);
                                     }
                                     "--juror" => {
-                                        let Some(value) = pending.next() else {
-                                            return Err("expected value after --juror".into());
-                                        };
+                                        let value = required_value(&mut pending, "--juror")?;
                                         juror_id = Some(value);
                                     }
                                     "--choice" => {
-                                        let Some(value) = pending.next() else {
-                                            return Err("expected value after --choice".into());
-                                        };
+                                        let value = required_value(&mut pending, "--choice")?;
                                         choice_literal = Some(value);
                                     }
                                     "--nonce-hex" => {
-                                        let Some(value) = pending.next() else {
-                                            return Err(
-                                                "expected value after --nonce-hex".into()
-                                            );
-                                        };
+                                        let value = required_value(&mut pending, "--nonce-hex")?;
                                         nonce_hex = Some(value);
                                     }
                                     "--committed-at" => {
-                                        let Some(value) = pending.next() else {
-                                            return Err(
-                                                "expected value after --committed-at".into()
-                                            );
-                                        };
+                                        let value = required_value(&mut pending, "--committed-at")?;
                                         committed_at =
                                             Some(ministry_jury::parse_ballot_timestamp(
                                                 "--committed-at",
@@ -9538,11 +7396,7 @@ where
                                             )?);
                                     }
                                     "--revealed-at" => {
-                                        let Some(value) = pending.next() else {
-                                            return Err(
-                                                "expected value after --revealed-at".into()
-                                            );
-                                        };
+                                        let value = required_value(&mut pending, "--revealed-at")?;
                                         revealed_at =
                                             Some(ministry_jury::parse_ballot_timestamp(
                                                 "--revealed-at",
@@ -9550,25 +7404,15 @@ where
                                             )?);
                                     }
                                     "--out" => {
-                                        let Some(path) = pending.next() else {
-                                            return Err("expected path after --out".into());
-                                        };
-                                        output = Some(normalize_path(Path::new(&path))?);
+                                        output = Some(required_path(&mut pending, "--out")?);
                                     }
                                     "--reveal-out" => {
-                                        let Some(path) = pending.next() else {
-                                            return Err(
-                                                "expected path after --reveal-out".into()
-                                            );
-                                        };
+                                        let path = pending.next().ok_or("expected path after --reveal-out")?;
                                         reveal_output =
                                             Some(normalize_path(Path::new(&path))?);
                                     }
                                     flag => {
-                                        return Err(format!(
-                                            "unknown flag for ministry-jury ballot commit: {flag}"
-                                        )
-                                        .into());
+                                        return Err(unknown_flag("ministry-jury ballot commit", flag));
                                     }
                                 }
                             }
@@ -9621,28 +7465,17 @@ where
                             while let Some(flag) = pending.next() {
                                 match flag.as_str() {
                                     "--commit" => {
-                                        let Some(path) = pending.next() else {
-                                            return Err(
-                                                "expected path after --commit".into()
-                                            );
-                                        };
+                                        let path = pending.next().ok_or("expected path after --commit")?;
                                         commit_path =
                                             Some(normalize_path(Path::new(&path))?);
                                     }
                                     "--reveal" => {
-                                        let Some(path) = pending.next() else {
-                                            return Err(
-                                                "expected path after --reveal".into()
-                                            );
-                                        };
+                                        let path = pending.next().ok_or("expected path after --reveal")?;
                                         reveal_path =
                                             Some(normalize_path(Path::new(&path))?);
                                     }
                                     flag => {
-                                        return Err(format!(
-                                            "unknown flag for ministry-jury ballot verify: {flag}"
-                                        )
-                                        .into());
+                                        return Err(unknown_flag("ministry-jury ballot verify", flag));
                                     }
                                 }
                             }
@@ -9860,6 +7693,7 @@ const OPENAPI_GENERATOR_INPUT_PATHS: &[&str] = &[
     "IrohaSwift",
     "Makefile",
     "artifacts/openapi/allowed_signers.json",
+    "artifacts/openapi/versions/current/torii.json",
     "ci",
     "ci/check_android_codegen.sh",
     "ci/check_openapi_spec.sh",
@@ -11934,6 +9768,16 @@ mod openapi_tests {
     }
 
     #[test]
+    fn release_openapi_profile_enables_offline_routes() {
+        let mut settlement = actual::Settlement::default();
+        assert!(!settlement.offline.enabled);
+
+        enable_release_openapi_profile(&mut settlement);
+
+        assert!(settlement.offline.enabled);
+    }
+
+    #[test]
     fn manifest_v2_signing_payload_matches_the_cross_language_fixture() {
         const ARTIFACT: &[u8] = b"OpenAPI V2 deterministic fixture\n";
         let manifest = OpenApiManifest {
@@ -11967,7 +9811,7 @@ mod openapi_tests {
     fn openapi_generator_input_closure_matches_the_cross_language_fixture() {
         assert_eq!(
             openapi_generator_input_closure_sha256(b"tree-fixture-v1\0", b"lock-fixture-v1\n"),
-            "6f93a76e9e1490ce1ff577bbd6d0c32760f0a9656920e122000608cc6bbc0e41"
+            "7051466a403db25d5fb5a245146092f441a1ad1354d16c5c5dce848794381b95"
         );
     }
 
@@ -12378,12 +10222,7 @@ mod openapi_tests {
         let envelope_path = tmp.path().join("signature.json");
         fs::write(
             &envelope_path,
-            r#"{
-  "algorithm": "ed25519",
-  "algorithm": "ed25519",
-  "public_key_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "signature_hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-}"#,
+            concat!(include_str!("fixtures/v1/signature-01.json"), r#"}"#),
         )
         .expect("write duplicate-key envelope");
         let err = load_signature_envelope(&envelope_path)
@@ -13902,54 +11741,9 @@ mod space_directory_tests {
 
     use super::*;
 
-    const SAMPLE_MANIFEST: &str = r#"{
-  "version": 1,
-  "uaid": "uaid:0f4d86b20839a8ddbe8a1a3d21cf1c502d49f3f79f0fa1cd88d5f24c56c0ab11",
-  "dataspace": 11,
-  "issued_ms": 1762723200000,
-  "activation_epoch": 4097,
-  "expiry_epoch": 4600,
-  "entries": [
-    {
-      "scope": {
-        "dataspace": 11,
-        "program": "cbdc.transfer",
-        "method": "transfer",
-        "asset": "61CtjvNd9T3THAR65GsMVHr82Bjc",
-        "role": "Initiator"
-      },
-      "effect": {
-        "Allow": {
-          "max_amount": "500000000",
-          "window": "PerDay"
-        }
-      },
-      "notes": "Wholesale transfer allowance (per UAID, per day)."
-    },
-    {
-      "scope": {
-        "dataspace": 11,
-        "program": "cbdc.kit",
-        "method": "withdraw"
-      },
-      "effect": {
-        "Deny": {
-          "reason": "Withdrawals disabled for this UAID."
-        }
-      },
-      "notes": "Deny wins over any preceding allowance."
-    }
-  ]
-}"#;
+    const SAMPLE_MANIFEST: &str = concat!(include_str!("fixtures/v1/signature-02.json"), r#"}"#);
 
-    const INVALID_MANIFEST: &str = r#"{
-  "version": 2,
-  "uaid": "uaid:0f4d86b20839a8ddbe8a1a3d21cf1c502d49f3f79f0fa1cd88d5f24c56c0ab11",
-  "dataspace": 12,
-  "issued_ms": 1700000000000,
-  "activation_epoch": 1024,
-  "entries": []
-}"#;
+    const INVALID_MANIFEST: &str = concat!(include_str!("fixtures/v1/signature-03.json"), r#"}"#);
 
     #[test]
     fn encode_manifest_round_trips_through_norito() {
@@ -14143,11 +11937,9 @@ async fn generate_router_openapi_async() -> Result<Option<Value>, Box<dyn Error>
 
     let kura = Kura::blank_kura_for_testing();
     let query_store = LiveQueryStore::start_test();
-    let state = Arc::new(State::new_for_testing(
-        World::default(),
-        kura.clone(),
-        query_store,
-    ));
+    let mut state = State::new_for_testing(World::default(), kura.clone(), query_store);
+    enable_release_openapi_profile(&mut state.settlement);
+    let state = Arc::new(state);
 
     let queue_cfg = iroha_config::parameters::actual::Queue::default();
     let events_sender: EventsSender = tokio::sync::broadcast::channel(1).0;
@@ -14173,6 +11965,12 @@ async fn generate_router_openapi_async() -> Result<Option<Value>, Box<dyn Error>
     let router = torii.api_router_for_tests();
     let spec = fetch_openapi_from_router(router, OPENAPI_ENDPOINT_CANDIDATES).await;
     Ok(spec)
+}
+
+fn enable_release_openapi_profile(settlement: &mut actual::Settlement) {
+    // Release documentation describes the complete supported Torii surface,
+    // including routes enabled by the offline-settlement runtime profile.
+    settlement.offline.enabled = true;
 }
 
 async fn fetch_openapi_from_router(router: Router, candidates: &[&str]) -> Option<Value> {
@@ -14314,18 +12112,7 @@ fn write_summary_json(summary: &BundleSummary, target: JsonTarget) -> Result<(),
 pub(crate) fn write_json_output(value: &Value, target: JsonTarget) -> Result<(), Box<dyn Error>> {
     let mut json_text = norito::json::to_string_pretty(value)?;
     json_text.push('\n');
-    match target {
-        JsonTarget::Stdout => {
-            print!("{json_text}");
-        }
-        JsonTarget::File(path) => {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(path, json_text)?;
-        }
-    }
-    Ok(())
+    write_rendered_json_target(&json_text, Some(&target), true)
 }
 
 fn write_address_vectors(target: JsonTarget) -> Result<(), Box<dyn Error>> {
@@ -14671,13 +12458,6 @@ fn default_taikai_spool_dir() -> PathBuf {
         .join("taikai")
 }
 
-fn default_testnet_kit_path() -> PathBuf {
-    workspace_root()
-        .join("docs")
-        .join("examples")
-        .join("soranet_testnet_operator_kit")
-}
-
 fn default_rollout_plan_path() -> PathBuf {
     workspace_root()
         .join("artifacts")
@@ -14799,64 +12579,6 @@ fn openapi_path_identity(path: &Path) -> PathBuf {
     normalized
 }
 
-fn parse_gate_date(value: &str) -> Result<Date, Box<dyn Error>> {
-    let spec = format_description::parse("[year]-[month]-[day]")
-        .map_err(|err| -> Box<dyn Error> { format!("invalid gate date spec: {err}").into() })?;
-    Date::parse(value, &spec)
-        .map_err(|err| -> Box<dyn Error> { format!("invalid date `{value}`: {err}").into() })
-}
-
-fn parse_attachment_spec(spec: &str) -> Result<(String, PathBuf), Box<dyn Error>> {
-    let Some((label, path)) = spec.split_once('=') else {
-        return Err(
-            "invalid --attachment spec; expected label=path (e.g., bond=artifacts/bond.json)"
-                .into(),
-        );
-    };
-    let label = label.trim();
-    let path = path.trim();
-    if label.is_empty() {
-        return Err("attachment label cannot be empty".into());
-    }
-    if path.is_empty() {
-        return Err("attachment path cannot be empty".into());
-    }
-    let normalized = normalize_path(Path::new(path))?;
-    Ok((label.to_string(), normalized))
-}
-
-fn load_relays_from_file(path: &Path) -> Result<Vec<String>, Box<dyn Error>> {
-    let raw = fs::read_to_string(path)?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    if trimmed.starts_with('[') {
-        let value: Value = json::from_str(trimmed)?;
-        let array = value
-            .as_array()
-            .ok_or("relays file must contain a JSON array of strings")?;
-        let mut relays = Vec::with_capacity(array.len());
-        for entry in array {
-            let text = entry
-                .as_str()
-                .ok_or("relays file entries must be strings")?
-                .trim();
-            if !text.is_empty() {
-                relays.push(text.to_string());
-            }
-        }
-        Ok(relays)
-    } else {
-        Ok(raw
-            .lines()
-            .map(|line| line.trim())
-            .filter(|line| !line.is_empty())
-            .map(|line| line.to_string())
-            .collect())
-    }
-}
-
 fn parse_label_value(spec: &str, flag: &str) -> Result<(String, String), Box<dyn Error>> {
     let Some((label, value)) = spec.split_once('=') else {
         return Err(format!("{flag} expects label=value").into());
@@ -14921,595 +12643,222 @@ const NORITO_RPC_FIXTURES_USAGE_DESCRIPTION: &str = "    Regenerate canonical No
 const NORITO_RPC_VERIFY_USAGE_DESCRIPTION: &str = "    Re-render and compare canonical Norito-RPC fixture bytes, schema hashes, the compact hash vector, and Android/Python/Swift mirrors; optionally emit a JSON verification report.";
 
 fn print_usage() {
-    eprintln!("xtask usage:");
-    eprintln!(
-        "  cargo xtask soracloud-inrou-smoke <portable|firecracker|mixed-host> [--inventory <path>]"
-    );
-    eprintln!(
-        "    Run the hosted-HTTP Inrou smoke harness for PortableVm, Firecracker/KVM, or a mixed-host inventory gate."
-    );
-    eprintln!(
-        "  cargo xtask openapi [--output <path>] [--signature-envelope <path>|--unsigned-manifest] [--signing-payload <path>]"
-    );
-    eprintln!(
-        "    Generate the Torii OpenAPI spec from a live Torii router. Release signing is detached-only: emit the deterministic V2 payload with --unsigned-manifest --signing-payload, sign it with the HSM, then attach --signature-envelope. Defaults to artifacts/openapi/torii.json"
-    );
-    eprintln!(
-        "  cargo xtask da-threat-model-report [--out <path|->] [--seed <u64|0xhex>] [--config <path>]"
-    );
-    eprintln!(
-        "    Run the DA PDP/PoTR simulator and emit a JSON summary for docs/automation. Defaults to artifacts/da/threat_model_report.json."
-    );
-    eprintln!(
-        "  cargo xtask da-replication-audit --config <torii.toml> --manifest <path> [--manifest <path> ...] [--replication-order <path> ...] [--json-out <path|->] [--plan-out <path|->] [--allow-mismatch]"
-    );
-    eprintln!(
-        "    Audit DA manifests and replication orders against the configured policy, emitting a JSON report and optional remediation plan."
-    );
-    eprintln!(
-        "  cargo xtask da-commitment-reconcile --receipt <path> [--receipt <path> ...] --block <path> [--block <path> ...] [--json-out <path|->] [--allow-unexpected]"
-    );
-    eprintln!(
-        "    Compare DA ingest receipts to DA commitment bundles (SignedBlockWire, .norito, or JSON) and fail on missing/mismatched tickets."
-    );
-    eprintln!(
-        "  cargo xtask da-privilege-audit --config <torii.toml> [--extra-path <path> ...] [--json-out <path|->]"
-    );
-    eprintln!(
-        "    Check DA ingest spool/cursor directories (and any extra paths) for missing/non-directory/world-writable permissions and emit an audit report."
-    );
-    eprintln!(
-        "  cargo xtask da-proof-bench [--manifest <path>] [--payload <path>] [--payload-bytes <n>] [--sample-count <n>] [--sample-seed <u64|0xhex>] [--budget-ms <u64>] [--iterations <n>] [--json-out <path|->] [--markdown-out <path|->]"
-    );
-    eprintln!(
-        "    Measure PoR verification time against the Halo2 verifier budget using the provided manifest/payload (defaults to fixtures/da/reconstruct/rs_parity_v1). Fails if verification exceeds the budget."
-    );
-    eprintln!(
-        "  cargo xtask kagami-profiles [--profile <iroha3-dev|iroha3-taira|iroha3-nexus>] [--out <dir>] [--kagami <path>] [--nexus-xor-asset-definition-id <BASE58>]"
-    );
-    eprintln!(
-        "    Rebuild the canned Kagami profile bundles (genesis + PoPs + snippets) under defaults/kagami for Iroha 3 smoke tests; Nexus regeneration requires an explicit canonical XOR asset id."
-    );
-    eprintln!(
-        "    Lint and migrate Iroha 2 configs/genesis to Iroha 3 defaults (Nexus lanes, SoraFS, fee asset). Writes migrated copies when output paths are provided."
-    );
-    eprintln!("  cargo xtask address-manifest verify --bundle <dir> [--previous <dir>]");
-    eprintln!(
-        "    Validate address manifest bundles (checksums, entry schema, monotonic sequence/digest). See specs/runbooks/address_manifest_ops.md for required inputs."
-    );
-    eprintln!("  cargo xtask address-vectors [--out <path>] [--stdout] [--verify]");
-    eprintln!(
-        "    Emit or verify the ADDR-2 I105/multisig fixture. Defaults to fixtures/account/address_vectors.json"
-    );
-    eprintln!(
-        "  cargo xtask address-local8-gate --input <prom-range.json> [--window-days 30] [--json-out <path|->] [--skip-collisions]"
-    );
-    eprintln!(
-        "    Check torii_address_local8_total / torii_address_collision_total counters over a Prometheus range query response and fail when the 30-day zero-usage gate is not met."
-    );
-    eprintln!(
-        "  cargo xtask zk-vote-tally-bundle [--out <path>] [--verify] [--print-hashes] [--summary-json <path|->] [--attestation <path|->]"
-    );
-    eprintln!(
-        "    Rebuild or verify the Halo2 vote tally fixtures. Defaults to fixtures/zk/vote_tally"
-    );
-    eprintln!("    Run once without --verify to seed fixtures before using --verify.");
-    eprintln!("    Use --summary-json - to emit JSON on stdout or provide a path to write a file.");
-    eprintln!(
-        "    Use --attestation - to emit artifact hashes on stdout or provide a path to write a file."
-    );
-    eprintln!("    Proof envelope hashes are deterministic; mismatches indicate drift.");
-    eprintln!("  cargo xtask soranet-fixtures [--out <path>] [--verify]");
-    eprintln!(
-        "    Generate SoraNet capability negotiation and downgrade telemetry fixtures. Defaults to tests/interop/soranet/capabilities"
-    );
-    eprintln!(
-        "  cargo xtask soranet-chaos-kit [--out <dir>] [--pop <label>] [--gateway <host>] [--resolver <host>] [--quarter <label>] [--now <unix-secs>]"
-    );
-    eprintln!(
-        "    Generate the SNNet-15F1 chaos GameDay kit (plan, scripts, shared log) under artifacts/soranet/chaos_game_day/<date>."
-    );
-    eprintln!("  cargo xtask soranet-chaos-report --log <path> [--out <path|->]");
-    eprintln!(
-        "    Summarise a chaos GameDay log (NDJSON) into JSON detection/recovery timings; defaults to stdout."
-    );
-    eprintln!(
-        "  cargo xtask soranet-pop-bundle --input <path> [--roa <path>] [--output-dir <path>] [--edns-resolver <addr>] [--edns-tool <bin>] [--skip-edns] [--skip-ds] [--image-tag <tag>]"
-    );
-    eprintln!(
-        "    Build a PoP provisioning bundle (SN15-M0-2): FRR + resolver templates, optional EDNS/DS evidence, PXE/env/secret/checklist/CI stubs, sign-off bundle, and a checksum manifest. Defaults to artifacts/soranet_pop/bundle."
-    );
-    eprintln!(
-        "  cargo xtask soranet-popctl --input <path> [--roa <path>] [--output-dir <path>] [--edns-resolver <addr>] [--edns-tool <bin>] [--skip-edns] [--skip-ds] [--image-tag <tag>]"
-    );
-    eprintln!(
-        "    Alias for soranet-pop-bundle with the popctl naming used in SN15-M0-2 docs; emits the same bundle with the signoff/CI assets staged for attestation."
-    );
-    eprintln!(
-        "  cargo xtask soranet-pop-template --input <path> [--output <path>] [--resolver-config <path>] [--edns-out <path>] [--edns-resolver <addr>] [--edns-tool <bin>] [--ds-out <path>]"
-    );
-    eprintln!(
-        "    Render an FRR config for a SoraNet PoP (SNNet-15A2) and optionally emit resolver templates plus EDNS/DS evidence. Defaults to artifacts/soranet_pop/frr.conf when --output is omitted."
-    );
-    eprintln!(
-        "  cargo xtask soranet-pop-validate --input <path> [--roa <path>] [--json-out <path|->]"
-    );
-    eprintln!(
-        "    Validate a PoP descriptor (SNNet-15A1/A2) with optional ROA bundle, surfacing BFD/RPKI defaults and ROA gaps. Defaults to stdout when --json-out is omitted."
-    );
-    eprintln!(
-        "  cargo xtask soranet-pop-policy-report --input <path> [--roa <path>] [--output-dir <path>] [--grafana-out <path>] [--alert-rules-out <path>] [--json-out <path>]"
-    );
-    eprintln!(
-        "    Generate the SN15-M0-3 BGP policy harness: Prometheus alert rules, Grafana dashboard, and a JSON report with route-health baselines. Defaults to artifacts/soranet_pop/policy."
-    );
-    eprintln!(
-        "  cargo xtask soranet-pop-plan --input <path> [--roa <path>] [--frr-out <path>] [--json-out <path|->]"
-    );
-    eprintln!(
-        "    Render FRR config and emit a validation JSON report in one run. Defaults: artifacts/soranet_pop/frr.conf for config, stdout for JSON."
-    );
-    eprintln!("  cargo xtask soranet-gateway-m0 [--output-dir <path>] [--edge-name <name>]");
-    eprintln!(
-        "    Emit the SNNet-15M0 gateway baseline pack (H3 edge config, trustless verifier skeleton, WAF/rate policy) with a JSON summary. Defaults to configs/soranet/gateway_m0."
-    );
-    eprintln!("  cargo xtask soranet-gateway-m1 [--config <path>] [--output-dir <path>]");
-    eprintln!(
-        "    Build the SNNet-15M1 alpha bundle (PoP provisioning, gateway baselines, ops packs, billing dry-run) into a single evidence root. Defaults to configs/soranet/gateway_m1/alpha_config.json and artifacts/soranet/gateway_m1/alpha."
-    );
-    eprintln!("  cargo xtask soranet-gateway-m2 [--config <path>] [--output-dir <path>]");
-    eprintln!(
-        "    Build the SNNet-15M2 beta bundle (DoQ/ODoH preview configs, trustless verifier wiring, PQ readiness, compliance + hardening summaries, prepaid billing). Defaults to configs/soranet/gateway_m2/beta_config.json and artifacts/soranet/gateway_m2/beta."
-    );
-    eprintln!(
-        "  cargo xtask soranet-gateway-m3 --m2-summary <path> --autoscale-plan <path> --worker-pack <path> [--out <path>] [--sla-target <label>]"
-    );
-    eprintln!(
-        "    Emit the SNNet-15M3 GA readiness bundle by hashing autoscale/worker artefacts and linking the M2 summary; outputs JSON + Markdown evidence."
-    );
-    eprintln!("  cargo xtask soranet-gateway-ops-m0 [--output-dir <path>] [--pop <name>]");
-    eprintln!(
-        "    Emit the SN15-M0 ops pack (OTEL pipeline, alerts, GameDay, GAR/security outlines) with a JSON summary. Defaults to configs/soranet/gateway_m0/observability."
-    );
-    eprintln!(
-        "  cargo xtask soranet-gateway-pq --srcv2 <path> --tls-bundle <dir> --trustless-config <path> [--pop <name>] [--out <dir>] [--canary <host> ...] [--phase <1|2|3>]"
-    );
-    eprintln!(
-        "    Generate the SNNet-15PQ readiness bundle (SRCv2 dual-sig validation, TLS/ECH evidence, trustless verifier config, canary host list) under artifacts/soranet/gateway_pq unless overridden."
-    );
-    eprintln!("  cargo xtask soranet-bug-bounty --config <path> [--output-dir <path>]");
-    eprintln!(
-        "    Generate the SNNet-15H1 pen-test and bug bounty kit (overview, triage checklist, remediation template, summary). Defaults to artifacts/soranet/gateway/bug_bounty."
-    );
-    eprintln!(
-        "  cargo xtask soranet-gateway-ops-m1 [--output-dir <path>] [--pops <a,b,c>] [--pop <name>...]"
-    );
-    eprintln!(
-        "    Emit the federated SNNet-15F ops pack for multiple PoPs (per-pop bundles, federated OTEL collector, and GameDay rotation). Defaults to configs/soranet/gateway_m1."
-    );
-    eprintln!(
-        "  cargo xtask soranet-gateway-chaos [--config <path>] [--out <dir>] [--pop <name>] [--scenario <id|all>] [--execute] [--note <text>]"
-    );
-    eprintln!(
-        "    Run or dry-run SNNet-15F1 chaos drills from the scenario pack; defaults to artifacts/soranet/gateway_chaos and the ops-pack scenarios."
-    );
-    eprintln!(
-        "  cargo xtask soranet-gateway-hardening [--sbom <path>] [--vuln-report <path>] [--hsm-policy <path>] [--sandbox-profile <path>] [--data-retention-days <u32>] [--log-retention-days <u32>] [--out <dir>]"
-    );
-    eprintln!(
-        "    Generate the SNNet-15H hardening summary (SBOM/vuln/HSM/sandbox evidence + retention defaults) with JSON + Markdown outputs. Defaults to artifacts/soranet/gateway_hardening."
-    );
-    eprintln!(
-        "  cargo xtask soranet-gar-controller [--config <path>] [--output-dir <path>] [--markdown-out <path>] [--now <unix-secs>]"
-    );
-    eprintln!(
-        "    Build the SNNet-15G GAR controller bundle (NATS event spool, per-pop receipts, summary, Markdown report). Defaults to configs/soranet/gateway_m0/gar_controller.sample.json and artifacts/soranet/gateway/gar_controller."
-    );
-    eprintln!(
-        "  cargo xtask soranet-gar-export [--pop <name>] [--receipts-dir <path>] [--acks-dir <path>] [--json-out <path|->] [--markdown-out <path>] [--now <unix-secs>]"
-    );
-    eprintln!(
-        "    Bundle GAR enforcement receipts and ACK files into a JSON summary (and optional Markdown). Defaults to artifacts/soranet/gateway/<pop>/gar_receipts*, using stdout when no pop/paths are supplied."
-    );
-    eprintln!(
-        "  cargo xtask soranet-gar-bus --policy <path> [--out-dir <path>] [--pop <label>] [--json-out <path|->]"
-    );
-    eprintln!(
-        "    Publish a GAR CDN policy payload to the file-based bus (writes JSON + Markdown into artifacts/soranet/gateway/<pop>/gar_bus by default)."
-    );
-    eprintln!(
-        "  cargo xtask soranet-gateway-billing [--usage <path>] [--catalog <path>] [--guardrails <path>] [--output-dir <path>] [--payer <account>] [--treasury <account>] [--asset <definition>] [--allow-hard-cap]"
-    );
-    eprintln!(
-        "    Rate Gateway usage against the SN15-M0 catalog, exporting JSON/CSV/Parquet invoices plus ledger projection and reconciliation report. Defaults use configs/soranet/gateway_m0/billing_usage_sample.json and configs/soranet/gateway_m0/meter_catalog.json."
-    );
-    eprintln!(
-        "  cargo xtask soranet-gateway-billing-m0 [--output-dir <path>] [--billing-period <period>]"
-    );
-    eprintln!(
-        "    Emit the SN15-M0 billing preview pack (meter catalog + CSV/Parquet exports, rating plan, ledger hooks + projection, guardrails, invoice/dispute/reconciliation templates) with a JSON summary. Defaults to configs/soranet/gateway_m0/billing."
-    );
-    eprintln!("  cargo xtask sorafs-gateway-fixtures [--out <dir>] [--verify]");
-    eprintln!(
-        "    Generate the canonical SoraFS gateway conformance fixtures. Defaults to fixtures/sorafs_gateway/<version>"
-    );
-    eprintln!("  cargo xtask sorafs-admission-fixtures [--out <dir>]");
-    eprintln!(
-        "    Regenerate the provider admission proposal/envelope fixtures. Defaults to fixtures/sorafs_manifest/provider_admission"
-    );
-    eprintln!(
-        "  cargo xtask soradns-hosts --name <fqdn> [--name <fqdn> ...] [--pretty-suffix <suffix>] [--json-out <path|->] [--verify-host-patterns <path> ...]"
-    );
-    eprintln!(
-        "    Derive canonical and pretty gateway hosts for SoraDNS names. Use --json-out to write structured output and --verify-host-patterns to compare derived hosts against GAR host_patterns JSON."
-    );
-    eprintln!(
-        "  cargo xtask soradns-binding-template --manifest <path> --alias <alias> --hostname <host> [--route-label <label>] [--proof-status <status>] [--csp-template <string>] [--permissions-template <string>] [--hsts-template <string>] [--json-out <path|->] [--headers-out <path>] [--generated-at <RFC3339>]"
-    );
-    eprintln!(
-        "    Generate a portal.gateway.binding.json replacement plus the matching headers.txt block so DG-3 tickets can diff alias/CID/route metadata without running the Node helper."
-    );
-    eprintln!(
-        "  cargo xtask soradns-gar-template --name <fqdn> [--pretty-suffix <suffix>] [--manifest <path> | --manifest-cid <cid>] [--manifest-digest <hex>] [--valid-from <secs>] [--valid-until <secs>] [--csp-template <string>] [--hsts-template <string>] [--permissions-template <string>] [--telemetry-label <label> ...] [--json-out <path|->]"
-    );
-    eprintln!(
-        "    Scaffold a Gateway Authorization Record payload with canonical host patterns, default CSP/HSTS templates, and optional telemetry labels. Use --json-out - to emit the JSON on stdout."
-    );
-    eprintln!(
-        "  cargo xtask soradns-acme-plan --name <fqdn> [--name <fqdn> ...] [--pretty-suffix <suffix>] [--directory-url <url>] [--no-pretty] [--no-canonical-wildcard] [--generated-at <RFC3339>] [--json-out <path|->]"
-    );
-    eprintln!(
-        "  cargo xtask soradns-cache-plan --name <fqdn> [--name <fqdn> ...] [--pretty-suffix <suffix>] [--path <path> ...] [--http-method <verb>] [--no-pretty] [--auth-header <name>] [--auth-env <env>] [--generated-at <RFC3339>] [--json-out <path|->]"
-    );
-    eprintln!(
-        "    Emit deterministic cache invalidation plans (hosts + paths + auth hints) so DG-3 change packets can include purge flows alongside GAR/binding templates."
-    );
-    eprintln!(
-        "  cargo xtask soradns-route-plan --name <fqdn> [--name <fqdn> ...] [--pretty-suffix <suffix>] [--no-pretty] [--generated-at <RFC3339>] [--json-out <path|->]"
-    );
-    eprintln!(
-        "    Produce promotion + rollback checklists per alias, including canonical/pretty hosts and staging notes, so DG-3 route changes ship with preflight + revert evidence."
-    );
-    eprintln!(
-        "    Render the wildcard + pretty-host SAN plan with recommended ACME challenges and DNS-01 labels so TLS automation and GAR reviewers share the same evidence bundle."
-    );
-    eprintln!(
-        "  cargo xtask soradns-verify-gar --gar <path> --name <fqdn> [--pretty-suffix <suffix>] [--manifest-cid <cid>] [--manifest-digest <hex>] [--telemetry-label <label> ...] [--json-out <path|->]"
-    );
-    eprintln!(
-        "    Validate a GAR payload against the deterministic host policy before signing or attaching it to DG-3 tickets. Confirms canonical/pretty hosts, manifest metadata, and required telemetry labels."
-    );
-    eprintln!(
-        "  cargo xtask soradns-verify-binding --binding <portal.gateway.binding.json> [--alias <alias>] [--content-cid <cid>] [--hostname <host>] [--proof-status <status>] [--manifest-json <path>]"
-    );
-    eprintln!(
-        "    Validate gateway binding artefacts before attaching them to DG-3 change tickets. Confirms Sora-Name/Proof headers, route metadata, and proof payloads match the expected alias/content CID."
-    );
-    eprintln!(
-        "  cargo xtask sorafs-adoption-check [--scoreboard <path>] [--summary <path>] [--min-providers <count>] [--allow-zero-weight] [--allow-single-source] [--adoption-override-id <id>] [--allow-implicit-metadata] [--require-direct-only] [--require-telemetry] [--require-telemetry-region] [--report <path>]"
-    );
-    eprintln!(
-        "    Validate multi-source adoption evidence by inspecting persisted orchestrator scoreboards and summaries."
-    );
-    eprintln!(
-        "    Provide --report to persist the aggregated JSON summary alongside other release artefacts."
-    );
-    eprintln!(
-        "  cargo xtask sorafs-scoreboard-diff --previous <path> --current <path> [--threshold-percent <float>] [--report <path>]"
-    );
-    eprintln!(
-        "    Compare eligible provider weights between scoreboards; highlights deltas and flags entries exceeding the configured threshold."
-    );
-    eprintln!(
-        "  cargo xtask compute slo-report [--manifest <path>] [--json-out <path>] [--markdown-out <path|->] [--samples <n>]"
-    );
+    fn print_lines(lines: &[&str]) {
+        for line in lines {
+            eprintln!("{}", line);
+        }
+    }
+    const BEFORE_COMPUTE_SLO: &[&str] = &[
+        "xtask usage:",
+        "  cargo xtask soracloud-inrou-smoke <portable|firecracker|mixed-host> [--inventory <path>]",
+        "    Run the hosted-HTTP Inrou smoke harness for PortableVm, Firecracker/KVM, or a mixed-host inventory gate.",
+        "  cargo xtask openapi [--output <path>] [--signature-envelope <path>|--unsigned-manifest] [--signing-payload <path>]",
+        "    Generate the Torii OpenAPI spec from a live Torii router. Release signing is detached-only: emit the deterministic V2 payload with --unsigned-manifest --signing-payload, sign it with the HSM, then attach --signature-envelope. Defaults to artifacts/openapi/torii.json",
+        "  cargo xtask da-threat-model-report [--out <path|->] [--seed <u64|0xhex>] [--config <path>]",
+        "    Run the DA PDP/PoTR simulator and emit a JSON summary for docs/automation. Defaults to artifacts/da/threat_model_report.json.",
+        "  cargo xtask da-replication-audit --config <torii.toml> --manifest <path> [--manifest <path> ...] [--replication-order <path> ...] [--json-out <path|->] [--plan-out <path|->] [--allow-mismatch]",
+        "    Audit DA manifests and replication orders against the configured policy, emitting a JSON report and optional remediation plan.",
+        "  cargo xtask da-commitment-reconcile --receipt <path> [--receipt <path> ...] --block <path> [--block <path> ...] [--json-out <path|->] [--allow-unexpected]",
+        "    Compare DA ingest receipts to DA commitment bundles (SignedBlockWire, .norito, or JSON) and fail on missing/mismatched tickets.",
+        "  cargo xtask da-privilege-audit --config <torii.toml> [--extra-path <path> ...] [--json-out <path|->]",
+        "    Check DA ingest spool/cursor directories (and any extra paths) for missing/non-directory/world-writable permissions and emit an audit report.",
+        "  cargo xtask da-proof-bench [--manifest <path>] [--payload <path>] [--payload-bytes <n>] [--sample-count <n>] [--sample-seed <u64|0xhex>] [--budget-ms <u64>] [--iterations <n>] [--json-out <path|->] [--markdown-out <path|->]",
+        "    Measure PoR verification time against the Halo2 verifier budget using the provided manifest/payload (defaults to fixtures/da/reconstruct/rs_parity_v1). Fails if verification exceeds the budget.",
+        "  cargo xtask kagami-profiles [--profile <iroha3-dev|iroha3-taira|iroha3-nexus>] [--out <dir>] [--kagami <path>] [--nexus-xor-asset-definition-id <BASE58>]",
+        "    Rebuild the canned Kagami profile bundles (genesis + PoPs + snippets) under defaults/kagami for Iroha 3 smoke tests; Nexus regeneration requires an explicit canonical XOR asset id.",
+        "    Lint and migrate Iroha 2 configs/genesis to Iroha 3 defaults (Nexus lanes, SoraFS, fee asset). Writes migrated copies when output paths are provided.",
+        "  cargo xtask address-manifest verify --bundle <dir> [--previous <dir>]",
+        "    Validate address manifest bundles (checksums, entry schema, monotonic sequence/digest). See specs/runbooks/address_manifest_ops.md for required inputs.",
+        "  cargo xtask address-vectors [--out <path>] [--stdout] [--verify]",
+        "    Emit or verify the ADDR-2 I105/multisig fixture. Defaults to fixtures/account/address_vectors.json",
+        "  cargo xtask zk-vote-tally-bundle [--out <path>] [--verify] [--print-hashes] [--summary-json <path|->] [--attestation <path|->]",
+        "    Rebuild or verify the Halo2 vote tally fixtures. Defaults to fixtures/zk/vote_tally",
+        "    Run once without --verify to seed fixtures before using --verify.",
+        "    Use --summary-json - to emit JSON on stdout or provide a path to write a file.",
+        "    Use --attestation - to emit artifact hashes on stdout or provide a path to write a file.",
+        "    Proof envelope hashes are deterministic; mismatches indicate drift.",
+        "  cargo xtask soranet-fixtures [--out <path>] [--verify]",
+        "    Generate SoraNet capability negotiation and downgrade telemetry fixtures. Defaults to tests/interop/soranet/capabilities",
+        "  cargo xtask soranet-chaos-kit [--out <dir>] [--pop <label>] [--gateway <host>] [--resolver <host>] [--quarter <label>] [--now <unix-secs>]",
+        "    Generate the SNNet-15F1 chaos GameDay kit (plan, scripts, shared log) under artifacts/soranet/chaos_game_day/<date>.",
+        "  cargo xtask soranet-chaos-report --log <path> [--out <path|->]",
+        "    Summarise a chaos GameDay log (NDJSON) into JSON detection/recovery timings; defaults to stdout.",
+        "  cargo xtask soranet-pop-bundle --input <path> [--roa <path>] [--output-dir <path>] [--edns-resolver <addr>] [--edns-tool <bin>] [--skip-edns] [--skip-ds] [--image-tag <tag>]",
+        "    Build a PoP provisioning bundle (SN15-M0-2): FRR + resolver templates, optional EDNS/DS evidence, PXE/env/secret/checklist/CI stubs, sign-off bundle, and a checksum manifest. Defaults to artifacts/soranet_pop/bundle.",
+        "  cargo xtask soranet-popctl --input <path> [--roa <path>] [--output-dir <path>] [--edns-resolver <addr>] [--edns-tool <bin>] [--skip-edns] [--skip-ds] [--image-tag <tag>]",
+        "    Alias for soranet-pop-bundle with the popctl naming used in SN15-M0-2 docs; emits the same bundle with the signoff/CI assets staged for attestation.",
+        "  cargo xtask soranet-pop-template --input <path> [--output <path>] [--resolver-config <path>] [--edns-out <path>] [--edns-resolver <addr>] [--edns-tool <bin>] [--ds-out <path>]",
+        "    Render an FRR config for a SoraNet PoP (SNNet-15A2) and optionally emit resolver templates plus EDNS/DS evidence. Defaults to artifacts/soranet_pop/frr.conf when --output is omitted.",
+        "  cargo xtask soranet-pop-validate --input <path> [--roa <path>] [--json-out <path|->]",
+        "    Validate a PoP descriptor (SNNet-15A1/A2) with optional ROA bundle, surfacing BFD/RPKI defaults and ROA gaps. Defaults to stdout when --json-out is omitted.",
+        "  cargo xtask soranet-pop-policy-report --input <path> [--roa <path>] [--output-dir <path>] [--grafana-out <path>] [--alert-rules-out <path>] [--json-out <path>]",
+        "    Generate the SN15-M0-3 BGP policy harness: Prometheus alert rules, Grafana dashboard, and a JSON report with route-health baselines. Defaults to artifacts/soranet_pop/policy.",
+        "  cargo xtask soranet-pop-plan --input <path> [--roa <path>] [--frr-out <path>] [--json-out <path|->]",
+        "    Render FRR config and emit a validation JSON report in one run. Defaults: artifacts/soranet_pop/frr.conf for config, stdout for JSON.",
+        "  cargo xtask soranet-gateway-pq --srcv2 <path> --tls-bundle <dir> --trustless-config <path> [--pop <name>] [--out <dir>] [--canary <host> ...] [--phase <1|2|3>]",
+        "    Generate the SNNet-15PQ readiness bundle (SRCv2 dual-sig validation, TLS/ECH evidence, trustless verifier config, canary host list) under artifacts/soranet/gateway_pq unless overridden.",
+        "  cargo xtask soranet-bug-bounty --config <path> [--output-dir <path>]",
+        "    Generate the SNNet-15H1 pen-test and bug bounty kit (overview, triage checklist, remediation template, summary). Defaults to artifacts/soranet/gateway/bug_bounty.",
+        "  cargo xtask soranet-gateway-chaos [--config <path>] [--out <dir>] [--pop <name>] [--scenario <id|all>] [--execute] [--note <text>]",
+        "    Run or dry-run SNNet-15F1 chaos drills from the scenario pack; defaults to artifacts/soranet/gateway_chaos and the ops-pack scenarios.",
+        "  cargo xtask soranet-gateway-hardening [--sbom <path>] [--vuln-report <path>] [--hsm-policy <path>] [--sandbox-profile <path>] [--data-retention-days <u32>] [--log-retention-days <u32>] [--out <dir>]",
+        "    Generate the SNNet-15H hardening summary (SBOM/vuln/HSM/sandbox evidence + retention defaults) with JSON + Markdown outputs. Defaults to artifacts/soranet/gateway_hardening.",
+        "  cargo xtask soranet-gar-controller [--config <path>] [--output-dir <path>] [--markdown-out <path>] [--now <unix-secs>]",
+        "    Build the SNNet-15G GAR controller bundle (NATS event spool, per-pop receipts, summary, Markdown report). Defaults to configs/soranet/gateway_m0/gar_controller.sample.json and artifacts/soranet/gateway/gar_controller.",
+        "  cargo xtask soranet-gar-export [--pop <name>] [--receipts-dir <path>] [--acks-dir <path>] [--json-out <path|->] [--markdown-out <path>] [--now <unix-secs>]",
+        "    Bundle GAR enforcement receipts and ACK files into a JSON summary (and optional Markdown). Defaults to artifacts/soranet/gateway/<pop>/gar_receipts*, using stdout when no pop/paths are supplied.",
+        "  cargo xtask soranet-gar-bus --policy <path> [--out-dir <path>] [--pop <label>] [--json-out <path|->]",
+        "    Publish a GAR CDN policy payload to the file-based bus (writes JSON + Markdown into artifacts/soranet/gateway/<pop>/gar_bus by default).",
+        "  cargo xtask soranet-gateway-billing [--usage <path>] [--catalog <path>] [--guardrails <path>] [--output-dir <path>] [--payer <account>] [--treasury <account>] [--asset <definition>] [--allow-hard-cap]",
+        "    Rate Gateway usage against the SN15-M0 catalog, exporting JSON/CSV/Parquet invoices plus ledger projection and reconciliation report. Defaults use configs/soranet/gateway_m0/billing_usage_sample.json and configs/soranet/gateway_m0/meter_catalog.json.",
+        "  cargo xtask sorafs-gateway-fixtures [--out <dir>] [--verify]",
+        "    Generate the canonical SoraFS gateway conformance fixtures. Defaults to fixtures/sorafs_gateway/<version>",
+        "  cargo xtask sorafs-admission-fixtures [--out <dir>]",
+        "    Regenerate the provider admission proposal/envelope fixtures. Defaults to fixtures/sorafs_manifest/provider_admission",
+        "  cargo xtask soradns-hosts --name <fqdn> [--name <fqdn> ...] [--pretty-suffix <suffix>] [--json-out <path|->] [--verify-host-patterns <path> ...]",
+        "    Derive canonical and pretty gateway hosts for SoraDNS names. Use --json-out to write structured output and --verify-host-patterns to compare derived hosts against GAR host_patterns JSON.",
+        "  cargo xtask soradns-binding-template --manifest <path> --alias <alias> --hostname <host> [--route-label <label>] [--proof-status <status>] [--csp-template <string>] [--permissions-template <string>] [--hsts-template <string>] [--json-out <path|->] [--headers-out <path>] [--generated-at <RFC3339>]",
+        "    Generate a portal.gateway.binding.json replacement plus the matching headers.txt block so DG-3 tickets can diff alias/CID/route metadata without running the Node helper.",
+        "  cargo xtask soradns-gar-template --name <fqdn> [--pretty-suffix <suffix>] [--manifest <path> | --manifest-cid <cid>] [--manifest-digest <hex>] [--valid-from <secs>] [--valid-until <secs>] [--csp-template <string>] [--hsts-template <string>] [--permissions-template <string>] [--telemetry-label <label> ...] [--json-out <path|->]",
+        "    Scaffold a Gateway Authorization Record payload with canonical host patterns, default CSP/HSTS templates, and optional telemetry labels. Use --json-out - to emit the JSON on stdout.",
+        "  cargo xtask soradns-acme-plan --name <fqdn> [--name <fqdn> ...] [--pretty-suffix <suffix>] [--directory-url <url>] [--no-pretty] [--no-canonical-wildcard] [--generated-at <RFC3339>] [--json-out <path|->]",
+        "  cargo xtask soradns-cache-plan --name <fqdn> [--name <fqdn> ...] [--pretty-suffix <suffix>] [--path <path> ...] [--http-method <verb>] [--no-pretty] [--auth-header <name>] [--auth-env <env>] [--generated-at <RFC3339>] [--json-out <path|->]",
+        "    Emit deterministic cache invalidation plans (hosts + paths + auth hints) so DG-3 change packets can include purge flows alongside GAR/binding templates.",
+        "  cargo xtask soradns-route-plan --name <fqdn> [--name <fqdn> ...] [--pretty-suffix <suffix>] [--no-pretty] [--generated-at <RFC3339>] [--json-out <path|->]",
+        "    Produce promotion + rollback checklists per alias, including canonical/pretty hosts and staging notes, so DG-3 route changes ship with preflight + revert evidence.",
+        "    Render the wildcard + pretty-host SAN plan with recommended ACME challenges and DNS-01 labels so TLS automation and GAR reviewers share the same evidence bundle.",
+        "  cargo xtask soradns-verify-gar --gar <path> --name <fqdn> [--pretty-suffix <suffix>] [--manifest-cid <cid>] [--manifest-digest <hex>] [--telemetry-label <label> ...] [--json-out <path|->]",
+        "    Validate a GAR payload against the deterministic host policy before signing or attaching it to DG-3 tickets. Confirms canonical/pretty hosts, manifest metadata, and required telemetry labels.",
+        "  cargo xtask soradns-verify-binding --binding <portal.gateway.binding.json> [--alias <alias>] [--content-cid <cid>] [--hostname <host>] [--proof-status <status>] [--manifest-json <path>]",
+        "    Validate gateway binding artefacts before attaching them to DG-3 change tickets. Confirms Sora-Name/Proof headers, route metadata, and proof payloads match the expected alias/content CID.",
+        "  cargo xtask sorafs-adoption-check [--scoreboard <path>] [--summary <path>] [--min-providers <count>] [--allow-zero-weight] [--allow-single-source] [--adoption-override-id <id>] [--allow-implicit-metadata] [--require-direct-only] [--require-telemetry] [--require-telemetry-region] [--report <path>]",
+        "    Validate multi-source adoption evidence by inspecting persisted orchestrator scoreboards and summaries.",
+        "    Provide --report to persist the aggregated JSON summary alongside other release artefacts.",
+        "  cargo xtask sorafs-scoreboard-diff --previous <path> --current <path> [--threshold-percent <float>] [--report <path>]",
+        "    Compare eligible provider weights between scoreboards; highlights deltas and flags entries exceeding the configured threshold.",
+        "  cargo xtask compute slo-report [--manifest <path>] [--json-out <path>] [--markdown-out <path|->] [--samples <n>]",
+    ];
+    const BEFORE_NEXUS_AUDIT: &[&str] = &[
+        "  cargo xtask compute fixtures [--output <dir>]",
+        "    Emit cross-SDK compute fixtures (call, receipt, rejection catalog) into fixtures/compute/sdk_parity or the provided directory.",
+        "  cargo xtask sorafs-taikai-cache-bundle [--profile <id|path>] [--out <dir>]",
+        "    Package Taikai cache profiles (JSON + Norito + manifest) into artifacts/taikai_cache or the provided directory.",
+        "  cargo xtask taikai-anchor-bundle [--spool <dir>] [--copy-dir <dir>] [--signing-key <path>] [--out <path|->]",
+        "    Scan the Taikai spool for anchor artefacts, emit a JSON summary (pending + delivered), optionally copy files into a bundle dir, and sign the report with an Ed25519 key.",
+        "  cargo xtask taikai-rpt-verify --envelope <path> [--gar <path>] [--cek-receipt <path>] [--bundle <path>] [--json-out <path|->]",
+        "    Decode a replication proof token (.to or JSON) and optionally verify the referenced GAR, CEK receipt, and bundle digests. Use --json-out - to emit the structured report on stdout.",
+        "  cargo xtask sorafs-burn-in-check --log <telemetry.log> [--log <telemetry.log>] [--window-days <days>] [--min-pq-ratio <ratio>] [--max-brownout-ratio <ratio>] [--max-no-provider-errors <count>] [--min-fetches <count>] [--out <path>]",
+        "    Parse telemetry::sorafs.fetch.* logs, enforce the burn-in SLO (window + PQ/brownout ratios + failure limits), and emit a JSON summary (stdout by default).",
+        "  cargo xtask sorafs-reserve-matrix [--capacity <GiB>]... [--storage-class <hot|warm|cold>]... [--tier <tier-a|tier-b|tier-c>]... [--duration <monthly|quarterly|annual>] [--policy-json <path>] [--policy-norito <path>] [--reserve-balance <XOR>] [--out <path|->]",
+        "    Generate a rent/reserve quote matrix for dashboards and economics tooling. Defaults to stdout when --out is omitted.",
+        "  cargo xtask sorafs-pin-fixtures [--out <path>]",
+        "    Rebuild the pin registry snapshot fixture (manifests, aliases, replication orders). Defaults to crates/iroha_core/tests/fixtures/sorafs_pin_registry/snapshot.json",
+        "  cargo xtask nexus-fixtures [--out <dir>] [--verify]",
+        "    Regenerate Nexus lane commitment fixtures (defaults to fixtures/nexus/lane_commitments); pass --verify to ensure existing files match the generated payloads.",
+        "  cargo xtask nexus-lane-maintenance --config <path> [--json-out <path|->] [--compact-retired]",
+        "    Survey Kura lane storage using the lane catalog, listing active segments and retired directories/logs; pass --compact-retired to archive retired paths under <store>/retired.",
+        "  cargo xtask nexus-lane-audit --status <status.json> [--json-out <path>] [--parquet-out <path>] [--markdown-out <path>] [--captured-at <iso8601>] [--lane-compliance <path>]",
+    ];
+    const BEFORE_NORITO_RPC_FIXTURES: &[&str] = &[
+        "  cargo xtask space-directory encode --json <path> [--out <path>]",
+        "    Encode an AssetPermissionManifest JSON file into Norito bytes (.to). Defaults to replacing the input extension with .to",
+        "  cargo xtask sorafs-fetch-fixture --signatures <path|url> [--manifest <path|url>] [--out <dir>] [--profile <handle>] [--allow-unsigned]",
+        "    Download the Parliament-approved chunker manifest + signature envelope, verify digests/signatures, and write them to fixtures/sorafs_chunker.",
+        "  cargo xtask sorafs-gateway-attest --signing-key <path> --signer-account <account> [--gateway <url>] [--out <dir>]",
+        "    Run the SoraFS gateway conformance harness, then write the JSON report, attestation envelope, and summary to artifacts/sorafs_gateway_attest unless --out is provided.",
+        "  cargo xtask sorafs-gateway-attest --verify <attestation.to>",
+        "    Verify a SoraFS gateway conformance attestation envelope by recomputing the embedded report hash and checking the signer signature.",
+        "  cargo xtask sorafs-gateway-probe --gateway <url>|--headers-file <path> --gar <path> --gar-key kid=hex [options]",
+        "    Fetch gateway headers (or parse a captured dump) and verify Sora-* headers, GAR manifest metadata, CSP/HSTS templates, cache TTLs, and TLS state.",
+        "    Use --report-json <path|-> to capture a machine-readable summary for paging/drill automation.",
+        "  cargo xtask sorafs-gateway tls renew --host <hostname>... --out <dir> [--account-email <email>] [--directory-url <url>] [--dns-provider-id <id>] [--force]",
+        "    Generate a TLS bundle using the self-signed ACME client and write fullchain.pem, privkey.pem, and ech.json to the target directory.",
+        "  cargo xtask sorafs-gateway tls revoke --out <dir> [--archive-dir <dir>] [--reason <text>] [--force]",
+        "    Archive the current TLS bundle into a timestamped backup to simulate revocation on hosts without production ACME wiring.",
+        "  cargo xtask sorafs-gateway key rotate --kind token-signing --out <path> [--public-out <path>] [--force]",
+        "    Rotate the stream-token signing key, writing the private key to disk and printing the new public key fingerprint.",
+        "  cargo xtask soranet-privacy-report --input <ndjson> [--input <ndjson> ...] [--bucket-secs <n>] [--min-contributors <n>] [--json-out <path|->] [--max-buckets <n>] [--max-suppression-ratio <0-1>]",
+        "    Summarise SNNet-8 privacy buckets from NDJSON/Prio share exports, highlight suppression reasons, optionally emit machine-readable reports, and fail fast when suppression exceeds the provided ratio budget.",
+        "  cargo xtask soranet-constant-rate-profile [--profile core|home] [--format table|json|markdown] [--tick-table] [--tick-values <v1,v2,...>]",
+        "    Print the SNNet-17B constant-rate presets (core/home) and optional tick→bandwidth tables so relay operators and SDK tooling can apply consistent lane budgets.",
+        "  cargo xtask norito-rpc-fixtures [--output-root <dir>]",
+    ];
+    const BEFORE_NORITO_RPC_VERIFY: &[&str] =
+        &["  cargo xtask norito-rpc-verify [--json-out <path|->]"];
+    const AFTER_NORITO_RPC_VERIFY: &[&str] = &[
+        "  cargo xtask fastpq-bench-manifest --bench <label=path>... [--require-rows <count>] [--max-operation-ms op=value]... [--min-operation-speedup op=value]... [--matrix <path>] [--signing-key <path>] [--out <path>]",
+        "    Validate Metal/CUDA benchmark bundles, enforce latency/speedup thresholds, and emit a (optionally signed) manifest with BLAKE3/SHA-256 digests for release gating.",
+        "  cargo xtask fastpq-stage-profile [--rows <count>] [--warmups <count>] [--iterations <count>] [--out-dir <path>] [--trace] [--trace-dir <path>] [--trace-template <template>] [--trace-seconds <seconds>] [--stage <fft|ifft|lde|poseidon>] [--debug] [--no-gpu-probe]",
+        "    Run the Metal bench across selected stages, capture optional traces, and emit per-stage summaries for local profiling.",
+        "  cargo xtask fastpq-cuda-suite [--rows <count>] [--warmups <count>] [--iterations <count>] [--columns <count>] [--operation <fft|ifft|lde|poseidon_hash_columns|poseidon_merkle_pairs|bn254_poseidon_words|all>] [--output <path>] [--raw-output <path>] [--row-usage <path>] [--label key=value]... [--device <label>] [--notes <text>] [--require-gpu] [--sign-output] [--gpg-key <id>] [--accel-instance <label>] [--accel-state-json <path>] [--accel-state-prom <path>] [--no-wrap] [--dry-run]",
+        "    Drive the CUDA bench harness, optionally wrap/sign the bundle with row-usage/acceleration-state metadata, and record a plan JSON so GPU runners produce reproducible Stage7 evidence. Filtered runs only enforce wrap thresholds for the selected operation.",
+        "  cargo xtask soranet-rollout-plan --regions <r1,r2,...> --start <RFC3339> [--window <dur>] [--spacing <dur>] [--client-offset <dur>] [--phase <label>] [--environment <name>] [--out <path>] [--markdown-out <path>]",
+        "    Generate SNNet-16 rollout scheduling artefacts (JSON/Markdown). Duration arguments accept s/m/h/d suffixes.",
+        "  cargo xtask soranet-rollout-capture --log <path> --key <ed25519_hex> [--artifact kind=...,path=...]... [--out <dir>] [--phase <label>] [--environment <name>] [--label <tag>] [--note <text>]",
+        "    Copy rollout drill artefacts, compute BLAKE3 digests, and emit a signed metadata package for rollback rehearsals.",
+        "  cargo xtask sm-wycheproof-sync (--input <path>|--input-url <url>) [--output <path>] [--generator-version <tag>] [--minify|--pretty]",
+        "    Sanitize an upstream Wycheproof SM2 JSON suite and write the trimmed fixture to crates/iroha_crypto/tests/fixtures/wycheproof_sm2.json.",
+        "  cargo xtask sm-operator-snippet [--distid <id>] [--seed-hex <hex>] [--json-out <path|->] [--snippet-out <path|->]",
+        "    Generate SM2 operator artifacts (`sm2-key.json`, `client-sm2.toml`) without relying on jq (use `-` to stream to stdout).",
+        "  cargo xtask codec rans-tables [--seed <u64>] [--bundle-width <2-4>] [--output <path>] [--format json|toml|csv] [--signing-key <path>] [--verify [path]]",
+        "    Generate deterministic rANS initialisation tables for NSC-55. Defaults to artifacts/nsc/rans_tables.(json|toml). Use --bundle-width to pick the maximum bundle size; narrower tables are derived deterministically.",
+        "  cargo xtask verify-tables [--tables <path> ...]",
+        "    Verify SignedRansTablesV1 artefacts by re-running deterministic generation and signature checks. Defaults to codec/rans/tables/rans_seed0.toml.",
+        "    Use --signing-key to attach an Ed25519 signature and --verify to validate existing artefacts against the current generator.",
+        "  cargo xtask streaming-bundle-check --config <path> [--tables <path>] [--json-out <path|->]",
+        "    Inspect the streaming codec config, load the SignedRansTablesV1 artefact, and emit checksum metadata in JSON form for rollout/runbook evidence.",
+        "  cargo xtask streaming-entropy-bench [--frames <count>] [--segments <count>] [--width <n>] [--quantizer <qp>]... [--target-bitrate-mbps <mbps>]... [--tiny-clip-preset] [--psnr-mode y|yuv] [--json-out <path|->]",
+        "    Benchmark baseline vs bundled (when enabled) entropy encoding/decoding and emit chunk/latency metrics as JSON for CI dashboards. PSNR supports luma-only (`--psnr-mode y`) and full YUV (`--psnr-mode yuv`). Pass `--quantizer` multiple times to sweep QPs, `--target-bitrate-mbps` to record ladder selections, and `--tiny-clip-preset` for 16–32 px clips.",
+        "  cargo xtask streaming-decode --bundle <path> --y4m-out <path> [--psnr-ref <y4m>] [--psnr-mode y|yuv] [--json-out <path|->]",
+        "    Decode serialized Norito streaming bundles into Y4M clips for RD tooling; optionally compute PSNR/PSNR-YUV against a reference Y4M.",
+        "  cargo xtask stage1-bench [--size <bytes|Nk|Nm>]... [--iterations <n>] [--json-out <path>] [--markdown-out <path>] [--allow-overwrite]",
+        "    Benchmark Norito JSON stage-1 (scalar vs accelerated) across sizes, emit JSON/Markdown summaries, and report a recommended acceleration threshold.",
+        "  cargo xtask poseidon-cuda-bench [--batch-size <n>] [--iterations <n>] [--json-out <path>] [--markdown-out <path>] [--allow-overwrite]",
+        "    Run Poseidon2/6 parity + throughput for scalar vs CUDA backends, emitting JSON/Markdown under benchmarks/poseidon with CUDA/Metal runtime health.",
+        "  cargo xtask streaming-context-remap --input <bundled_telemetry.json> [--top <n>] [--json-out <path|->]",
+        "    Analyse bundled telemetry context frequencies, emit a deterministic remap table for the top-N contexts, and record the dominant symbol mix for pruning/refresh runbooks.",
+        "  cargo xtask ministry-transparency ingest --quarter <YYYY-Q> --ledger <path> --appeals <path> --denylist <path> --treasury <path> [--volunteer <path>] [--red-team-report <path> ...] --output <path>",
+        "    Run the Ministry transparency ingest job to build the quarterly snapshot described in specs/ministry/transparency_plan.md.",
+        "  cargo xtask ministry-transparency build --ingest <path> --metrics-out <path> --manifest-out <path> [--note <text>]",
+        "    Produce dashboard-ready metrics and a signed manifest from an ingest snapshot so MINFO-8 transparency packets are deterministic.",
+        "  cargo xtask ministry-transparency sanitize --ingest <path> --output <path> --report <path> [--epsilon-counts <f64> --epsilon-accuracy <f64> --delta <f64> --suppress-threshold <u64> --min-accuracy-samples <u64> --seed <u64>]",
+        "    Apply the DP sanitizer from specs/ministry/transparency_plan.md to an ingest snapshot, emitting sanitized metrics and an audit report.",
+        "  cargo xtask ministry-transparency volunteer-validate --input <path> [--input <path> ...] [--json-output <path>]",
+        "    Validate volunteer brief payloads against specs/ministry/volunteer_brief_template.md before publishing.",
+        "  cargo xtask ministry-agenda validate --proposal <path> [--registry <path>] [--allow-registry-conflicts]",
+        "    Validate Agenda Council proposal payloads (specs/ministry/agenda_council_proposal.md) and detect duplicate target fingerprints.",
+        "  cargo xtask ministry-agenda sortition --roster <path> --slots <count> --seed <hex> [--out <path>]",
+        "    Generate a deterministic Agenda Council draw with Merkle proofs for audit (specs/ministry/agenda_council_proposal.md#sortition-cli).",
+        "  cargo xtask ministry-agenda impact [--proposal <path>]... [--proposal-dir <dir>]... [--registry <path>] [--policy-snapshot <path>] [--out <path>]",
+        "    Summarize proposal hash families, counting duplicate-registry hits and policy conflicts for MINFO-4b referendum packets.",
+        "  cargo xtask ministry-panel synthesize --proposal <path> --volunteer <path> --ai-manifest <path> --panel-round <RP-YYYY-##> --output <path> [--language <tag> --generated-at <unix-ms>]",
+        "    Generate the review panel neutral summary + lint report for roadmap item MINFO-4a (specs/ministry/review_panel_summary.md).",
+        "  cargo xtask ministry-jury sortition --roster <path> --proposal <id> --round <id> --beacon <hex> --committee-size <count> --waitlist-size <count> --drawn-at <RFC3339> [--waitlist-ttl-hours <hours>] [--grace-period <secs>] [--failover-grace <secs>] [--out <path>]",
+        "    Produce a PolicyJurySortitionV1 manifest for roadmap item MINFO-5 (specs/ministry/policy_jury_ballots.md), wiring deterministic draws + waitlists into referendum packets.",
+        "  cargo xtask mochi-bundle [--out <path>] [--profile <name>] [--no-archive] [--kagami <path>] [--matrix <path>] [--smoke] [--stage <path>]",
+        "    Build the MOCHI desktop bundle with a manifest and optional .tar.gz archive.",
+        "    Use --kagami to point at a prebuilt kagami binary instead of building one from the workspace.",
+        "    Use --matrix to append the bundle metadata to a JSON matrix (created if missing).",
+        "    Use --stage to copy the bundle (and archive when present) into a shared staging directory.",
+        "    Use --smoke to run the packaged `mochi --help` as a basic execution gate.",
+        "  cargo xtask iso-bridge-lint [--isin <path>] [--bic-lei <path>] [--mic <path>] [--fixtures <path>]",
+        "    Lint ISO bridge reference data and fixture bundles (defaults to repository samples).",
+        "  cargo xtask acceleration-state [--format table|json]",
+        "    Print the applied acceleration configuration and Metal/CUDA runtime status to feed parity dashboards.",
+    ];
+    print_lines(BEFORE_COMPUTE_SLO);
     eprintln!(
         "    Generate a deterministic compute SLO report (JSON + optional Markdown) using the built-in harness; defaults to fixtures/compute/manifest_compute_payments.json and artifacts/compute/compute_slo_report.{{json,md}}."
     );
-    eprintln!("  cargo xtask compute fixtures [--output <dir>]");
-    eprintln!(
-        "    Emit cross-SDK compute fixtures (call, receipt, rejection catalog) into fixtures/compute/sdk_parity or the provided directory."
-    );
-    eprintln!("  cargo xtask sorafs-taikai-cache-bundle [--profile <id|path>] [--out <dir>]");
-    eprintln!(
-        "    Package Taikai cache profiles (JSON + Norito + manifest) into artifacts/taikai_cache or the provided directory."
-    );
-    eprintln!(
-        "  cargo xtask taikai-anchor-bundle [--spool <dir>] [--copy-dir <dir>] [--signing-key <path>] [--out <path|->]"
-    );
-    eprintln!(
-        "    Scan the Taikai spool for anchor artefacts, emit a JSON summary (pending + delivered), optionally copy files into a bundle dir, and sign the report with an Ed25519 key."
-    );
-    eprintln!(
-        "  cargo xtask taikai-rpt-verify --envelope <path> [--gar <path>] [--cek-receipt <path>] [--bundle <path>] [--json-out <path|->]"
-    );
-    eprintln!(
-        "    Decode a replication proof token (.to or JSON) and optionally verify the referenced GAR, CEK receipt, and bundle digests. Use --json-out - to emit the structured report on stdout."
-    );
-    eprintln!(
-        "  cargo xtask sorafs-burn-in-check --log <telemetry.log> [--log <telemetry.log>] [--window-days <days>] [--min-pq-ratio <ratio>] [--max-brownout-ratio <ratio>] [--max-no-provider-errors <count>] [--min-fetches <count>] [--out <path>]"
-    );
-    eprintln!(
-        "    Parse telemetry::sorafs.fetch.* logs, enforce the burn-in SLO (window + PQ/brownout ratios + failure limits), and emit a JSON summary (stdout by default)."
-    );
-    eprintln!(
-        "  cargo xtask sorafs-reserve-matrix [--capacity <GiB>]... [--storage-class <hot|warm|cold>]... [--tier <tier-a|tier-b|tier-c>]... [--duration <monthly|quarterly|annual>] [--policy-json <path>] [--policy-norito <path>] [--reserve-balance <XOR>] [--out <path|->]"
-    );
-    eprintln!(
-        "    Generate a rent/reserve quote matrix for dashboards and economics tooling. Defaults to stdout when --out is omitted."
-    );
-    eprintln!("  cargo xtask sorafs-pin-fixtures [--out <path>]");
-    eprintln!(
-        "    Rebuild the pin registry snapshot fixture (manifests, aliases, replication orders). Defaults to crates/iroha_core/tests/fixtures/sorafs_pin_registry/snapshot.json"
-    );
-    eprintln!("  cargo xtask nexus-fixtures [--out <dir>] [--verify]");
-    eprintln!(
-        "    Regenerate Nexus lane commitment fixtures (defaults to fixtures/nexus/lane_commitments); pass --verify to ensure existing files match the generated payloads."
-    );
-    eprintln!(
-        "  cargo xtask nexus-lane-maintenance --config <path> [--json-out <path|->] [--compact-retired]"
-    );
-    eprintln!(
-        "    Survey Kura lane storage using the lane catalog, listing active segments and retired directories/logs; pass --compact-retired to archive retired paths under <store>/retired."
-    );
-    eprintln!(
-        "  cargo xtask nexus-lane-audit --status <status.json> [--json-out <path>] [--parquet-out <path>] [--markdown-out <path>] [--captured-at <iso8601>] [--lane-compliance <path>]"
-    );
+    print_lines(BEFORE_NEXUS_AUDIT);
     eprintln!(
         "    Export the current lane telemetry snapshot (JSON + Parquet + Markdown) for regulators. Defaults to artifacts/nexus_lane_audit.{{json,parquet,md}}; pass --lane-compliance to embed policy/review evidence."
     );
-    eprintln!("  cargo xtask space-directory encode --json <path> [--out <path>]");
-    eprintln!(
-        "    Encode an AssetPermissionManifest JSON file into Norito bytes (.to). Defaults to replacing the input extension with .to"
-    );
-    eprintln!(
-        "  cargo xtask sorafs-fetch-fixture --signatures <path|url> [--manifest <path|url>] [--out <dir>] [--profile <handle>] [--allow-unsigned]"
-    );
-    eprintln!(
-        "    Download the Parliament-approved chunker manifest + signature envelope, verify digests/signatures, and write them to fixtures/sorafs_chunker."
-    );
-    eprintln!(
-        "  cargo xtask sorafs-gateway-attest --signing-key <path> --signer-account <account> [--gateway <url>] [--out <dir>]"
-    );
-    eprintln!(
-        "    Run the SoraFS gateway conformance harness, then write the JSON report, attestation envelope, and summary to artifacts/sorafs_gateway_attest unless --out is provided."
-    );
-    eprintln!("  cargo xtask sorafs-gateway-attest --verify <attestation.to>");
-    eprintln!(
-        "    Verify a SoraFS gateway conformance attestation envelope by recomputing the embedded report hash and checking the signer signature."
-    );
-    eprintln!(
-        "  cargo xtask sorafs-gateway-probe --gateway <url>|--headers-file <path> --gar <path> --gar-key kid=hex [options]"
-    );
-    eprintln!(
-        "    Fetch gateway headers (or parse a captured dump) and verify Sora-* headers, GAR manifest metadata, CSP/HSTS templates, cache TTLs, and TLS state."
-    );
-    eprintln!(
-        "    Use --report-json <path|-> to capture a machine-readable summary for paging/drill automation."
-    );
-    eprintln!(
-        "  cargo xtask sorafs-gateway tls renew --host <hostname>... --out <dir> [--account-email <email>] [--directory-url <url>] [--dns-provider-id <id>] [--force]"
-    );
-    eprintln!(
-        "    Generate a TLS bundle using the self-signed ACME client and write fullchain.pem, privkey.pem, and ech.json to the target directory."
-    );
-    eprintln!(
-        "  cargo xtask sorafs-gateway tls revoke --out <dir> [--archive-dir <dir>] [--reason <text>] [--force]"
-    );
-    eprintln!(
-        "    Archive the current TLS bundle into a timestamped backup to simulate revocation on hosts without production ACME wiring."
-    );
-    eprintln!(
-        "  cargo xtask sorafs-gateway key rotate --kind token-signing --out <path> [--public-out <path>] [--force]"
-    );
-    eprintln!(
-        "    Rotate the stream-token signing key, writing the private key to disk and printing the new public key fingerprint."
-    );
-    eprintln!(
-        "  cargo xtask soranet-privacy-report --input <ndjson> [--input <ndjson> ...] [--bucket-secs <n>] [--min-contributors <n>] [--json-out <path|->] [--max-buckets <n>] [--max-suppression-ratio <0-1>]"
-    );
-    eprintln!(
-        "    Summarise SNNet-8 privacy buckets from NDJSON/Prio share exports, highlight suppression reasons, optionally emit machine-readable reports, and fail fast when suppression exceeds the provided ratio budget."
-    );
-    eprintln!(
-        "  cargo xtask soranet-constant-rate-profile [--profile core|home] [--format table|json|markdown] [--tick-table] [--tick-values <v1,v2,...>]"
-    );
-    eprintln!(
-        "    Print the SNNet-17B constant-rate presets (core/home) and optional tick→bandwidth tables so relay operators and SDK tooling can apply consistent lane budgets."
-    );
-    eprintln!("  cargo xtask norito-rpc-fixtures [--output-root <dir>]");
+    print_lines(BEFORE_NORITO_RPC_FIXTURES);
     eprintln!("{NORITO_RPC_FIXTURES_USAGE_DESCRIPTION}");
-    eprintln!("  cargo xtask norito-rpc-verify [--json-out <path|->]");
+    print_lines(BEFORE_NORITO_RPC_VERIFY);
     eprintln!("{NORITO_RPC_VERIFY_USAGE_DESCRIPTION}");
-    eprintln!("  cargo xtask soranet-testnet-kit [--out <dir>]");
-    eprintln!(
-        "    Materialise the SoraNet testnet operator kit. Defaults to fixtures/documentation/soranet_testnet_operator_kit"
-    );
-    eprintln!("  cargo xtask soranet-testnet-metrics --input <metrics.json> [--out <path|->]");
-    eprintln!(
-        "    Evaluate SNNet-10 success metrics from an aggregated snapshot. Emits a pass/fail report (use --out - for stdout)."
-    );
-    eprintln!(
-        "  cargo xtask soranet-testnet-feed --promotion <label> --window-start <YYYY-MM-DD> --window-end <YYYY-MM-DD> --metrics-report <path> [--relay <id>]... [--relays-file <path>] [--drill-log <path>] [--stage-report <path>] [--attachment label=path]... [--out <path|->]"
-    );
-    eprintln!(
-        "    Aggregate metrics, relay roster, and artefact hashes into a deterministic JSON feed for SNNet-10 stage-gate reviews."
-    );
-    eprintln!(
-        "  cargo xtask soranet-testnet-drill-bundle --log <path> --signing-key <path> [--promotion <label>] [--window-start <YYYY-MM-DD>] [--window-end <YYYY-MM-DD>] [--attachment label=path]... [--out <path|->]"
-    );
-    eprintln!(
-        "    Sign SNNet-10 drill logs plus attachments and emit a deterministic bundle for governance packets and feed ingestion."
-    );
-    eprintln!(
-        "  cargo xtask fastpq-bench-manifest --bench <label=path>... [--require-rows <count>] [--max-operation-ms op=value]... [--min-operation-speedup op=value]... [--matrix <path>] [--signing-key <path>] [--out <path>]"
-    );
-    eprintln!(
-        "    Validate Metal/CUDA benchmark bundles, enforce latency/speedup thresholds, and emit a (optionally signed) manifest with BLAKE3/SHA-256 digests for release gating."
-    );
-    eprintln!(
-        "  cargo xtask fastpq-stage-profile [--rows <count>] [--warmups <count>] [--iterations <count>] [--out-dir <path>] [--trace] [--trace-dir <path>] [--trace-template <template>] [--trace-seconds <seconds>] [--stage <fft|ifft|lde|poseidon>] [--debug] [--no-gpu-probe]"
-    );
-    eprintln!(
-        "    Run the Metal bench across selected stages, capture optional traces, and emit per-stage summaries for local profiling."
-    );
-    eprintln!(
-        "  cargo xtask fastpq-cuda-suite [--rows <count>] [--warmups <count>] [--iterations <count>] [--columns <count>] [--operation <fft|ifft|lde|poseidon_hash_columns|poseidon_merkle_pairs|bn254_poseidon_words|all>] [--output <path>] [--raw-output <path>] [--row-usage <path>] [--label key=value]... [--device <label>] [--notes <text>] [--require-gpu] [--sign-output] [--gpg-key <id>] [--accel-instance <label>] [--accel-state-json <path>] [--accel-state-prom <path>] [--no-wrap] [--dry-run]"
-    );
-    eprintln!(
-        "    Drive the CUDA bench harness, optionally wrap/sign the bundle with row-usage/acceleration-state metadata, and record a plan JSON so GPU runners produce reproducible Stage7 evidence. Filtered runs only enforce wrap thresholds for the selected operation."
-    );
-    eprintln!(
-        "  cargo xtask soranet-rollout-plan --regions <r1,r2,...> --start <RFC3339> [--window <dur>] [--spacing <dur>] [--client-offset <dur>] [--phase <label>] [--environment <name>] [--out <path>] [--markdown-out <path>]"
-    );
-    eprintln!(
-        "    Generate SNNet-16 rollout scheduling artefacts (JSON/Markdown). Duration arguments accept s/m/h/d suffixes."
-    );
-    eprintln!(
-        "  cargo xtask soranet-rollout-capture --log <path> --key <ed25519_hex> [--artifact kind=...,path=...]... [--out <dir>] [--phase <label>] [--environment <name>] [--label <tag>] [--note <text>]"
-    );
-    eprintln!(
-        "    Copy rollout drill artefacts, compute BLAKE3 digests, and emit a signed metadata package for rollback rehearsals."
-    );
-    eprintln!(
-        "  cargo xtask sm-wycheproof-sync (--input <path>|--input-url <url>) [--output <path>] [--generator-version <tag>] [--minify|--pretty]"
-    );
-    eprintln!(
-        "    Sanitize an upstream Wycheproof SM2 JSON suite and write the trimmed fixture to crates/iroha_crypto/tests/fixtures/wycheproof_sm2.json."
-    );
-    eprintln!(
-        "  cargo xtask sm-operator-snippet [--distid <id>] [--seed-hex <hex>] [--json-out <path|->] [--snippet-out <path|->]"
-    );
-    eprintln!(
-        "    Generate SM2 operator artifacts (`sm2-key.json`, `client-sm2.toml`) without relying on jq (use `-` to stream to stdout)."
-    );
-    eprintln!(
-        "  cargo xtask codec rans-tables [--seed <u64>] [--bundle-width <2-4>] [--output <path>] [--format json|toml|csv] [--signing-key <path>] [--verify [path]]"
-    );
-    eprintln!(
-        "    Generate deterministic rANS initialisation tables for NSC-55. Defaults to artifacts/nsc/rans_tables.(json|toml). Use --bundle-width to pick the maximum bundle size; narrower tables are derived deterministically."
-    );
-    eprintln!("  cargo xtask verify-tables [--tables <path> ...]");
-    eprintln!(
-        "    Verify SignedRansTablesV1 artefacts by re-running deterministic generation and signature checks. Defaults to codec/rans/tables/rans_seed0.toml."
-    );
-    eprintln!(
-        "    Use --signing-key to attach an Ed25519 signature and --verify to validate existing artefacts against the current generator."
-    );
-    eprintln!(
-        "  cargo xtask streaming-bundle-check --config <path> [--tables <path>] [--json-out <path|->]"
-    );
-    eprintln!(
-        "    Inspect the streaming codec config, load the SignedRansTablesV1 artefact, and emit checksum metadata in JSON form for rollout/runbook evidence."
-    );
-    eprintln!(
-        "  cargo xtask streaming-entropy-bench [--frames <count>] [--segments <count>] [--width <n>] [--quantizer <qp>]... [--target-bitrate-mbps <mbps>]... [--tiny-clip-preset] [--psnr-mode y|yuv] [--json-out <path|->]"
-    );
-    eprintln!(
-        "    Benchmark baseline vs bundled (when enabled) entropy encoding/decoding and emit chunk/latency metrics as JSON for CI dashboards. PSNR supports luma-only (`--psnr-mode y`) and full YUV (`--psnr-mode yuv`). Pass `--quantizer` multiple times to sweep QPs, `--target-bitrate-mbps` to record ladder selections, and `--tiny-clip-preset` for 16–32 px clips."
-    );
-    eprintln!(
-        "  cargo xtask streaming-decode --bundle <path> --y4m-out <path> [--psnr-ref <y4m>] [--psnr-mode y|yuv] [--json-out <path|->]"
-    );
-    eprintln!(
-        "    Decode serialized Norito streaming bundles into Y4M clips for RD tooling; optionally compute PSNR/PSNR-YUV against a reference Y4M."
-    );
-    eprintln!(
-        "  cargo xtask stage1-bench [--size <bytes|Nk|Nm>]... [--iterations <n>] [--json-out <path>] [--markdown-out <path>] [--allow-overwrite]"
-    );
-    eprintln!(
-        "    Benchmark Norito JSON stage-1 (scalar vs accelerated) across sizes, emit JSON/Markdown summaries, and report a recommended acceleration threshold."
-    );
-    eprintln!(
-        "  cargo xtask poseidon-cuda-bench [--batch-size <n>] [--iterations <n>] [--json-out <path>] [--markdown-out <path>] [--allow-overwrite]"
-    );
-    eprintln!(
-        "    Run Poseidon2/6 parity + throughput for scalar vs CUDA backends, emitting JSON/Markdown under benchmarks/poseidon with CUDA/Metal runtime health."
-    );
-    eprintln!(
-        "  cargo xtask streaming-context-remap --input <bundled_telemetry.json> [--top <n>] [--json-out <path|->]"
-    );
-    eprintln!(
-        "    Analyse bundled telemetry context frequencies, emit a deterministic remap table for the top-N contexts, and record the dominant symbol mix for pruning/refresh runbooks."
-    );
-    eprintln!(
-        "  cargo xtask ministry-transparency ingest --quarter <YYYY-Q> --ledger <path> --appeals <path> --denylist <path> --treasury <path> [--volunteer <path>] [--red-team-report <path> ...] --output <path>"
-    );
-    eprintln!(
-        "    Run the Ministry transparency ingest job to build the quarterly snapshot described in specs/ministry/transparency_plan.md."
-    );
-    eprintln!(
-        "  cargo xtask ministry-transparency build --ingest <path> --metrics-out <path> --manifest-out <path> [--note <text>]"
-    );
-    eprintln!(
-        "    Produce dashboard-ready metrics and a signed manifest from an ingest snapshot so MINFO-8 transparency packets are deterministic."
-    );
-    eprintln!(
-        "  cargo xtask ministry-transparency sanitize --ingest <path> --output <path> --report <path> [--epsilon-counts <f64> --epsilon-accuracy <f64> --delta <f64> --suppress-threshold <u64> --min-accuracy-samples <u64> --seed <u64>]"
-    );
-    eprintln!(
-        "    Apply the DP sanitizer from specs/ministry/transparency_plan.md to an ingest snapshot, emitting sanitized metrics and an audit report."
-    );
-    eprintln!(
-        "  cargo xtask ministry-transparency volunteer-validate --input <path> [--input <path> ...] [--json-output <path>]"
-    );
-    eprintln!(
-        "    Validate volunteer brief payloads against specs/ministry/volunteer_brief_template.md before publishing."
-    );
-    eprintln!(
-        "  cargo xtask ministry-agenda validate --proposal <path> [--registry <path>] [--allow-registry-conflicts]"
-    );
-    eprintln!(
-        "    Validate Agenda Council proposal payloads (specs/ministry/agenda_council_proposal.md) and detect duplicate target fingerprints."
-    );
-    eprintln!(
-        "  cargo xtask ministry-agenda sortition --roster <path> --slots <count> --seed <hex> [--out <path>]"
-    );
-    eprintln!(
-        "    Generate a deterministic Agenda Council draw with Merkle proofs for audit (specs/ministry/agenda_council_proposal.md#sortition-cli)."
-    );
-    eprintln!(
-        "  cargo xtask ministry-agenda impact [--proposal <path>]... [--proposal-dir <dir>]... [--registry <path>] [--policy-snapshot <path>] [--out <path>]"
-    );
-    eprintln!(
-        "    Summarize proposal hash families, counting duplicate-registry hits and policy conflicts for MINFO-4b referendum packets."
-    );
-    eprintln!(
-        "  cargo xtask ministry-panel synthesize --proposal <path> --volunteer <path> --ai-manifest <path> --panel-round <RP-YYYY-##> --output <path> [--language <tag> --generated-at <unix-ms>]"
-    );
-    eprintln!(
-        "    Generate the review panel neutral summary + lint report for roadmap item MINFO-4a (specs/ministry/review_panel_summary.md)."
-    );
-    eprintln!(
-        "  cargo xtask ministry-jury sortition --roster <path> --proposal <id> --round <id> --beacon <hex> --committee-size <count> --waitlist-size <count> --drawn-at <RFC3339> [--waitlist-ttl-hours <hours>] [--grace-period <secs>] [--failover-grace <secs>] [--out <path>]"
-    );
-    eprintln!(
-        "    Produce a PolicyJurySortitionV1 manifest for roadmap item MINFO-5 (specs/ministry/policy_jury_ballots.md), wiring deterministic draws + waitlists into referendum packets."
-    );
-    eprintln!(
-        "  cargo xtask mochi-bundle [--out <path>] [--profile <name>] [--no-archive] [--kagami <path>] [--matrix <path>] [--smoke] [--stage <path>]"
-    );
-    eprintln!("    Build the MOCHI desktop bundle with a manifest and optional .tar.gz archive.");
-    eprintln!(
-        "    Use --kagami to point at a prebuilt kagami binary instead of building one from the workspace."
-    );
-    eprintln!(
-        "    Use --matrix to append the bundle metadata to a JSON matrix (created if missing)."
-    );
-    eprintln!(
-        "    Use --stage to copy the bundle (and archive when present) into a shared staging directory."
-    );
-    eprintln!("    Use --smoke to run the packaged `mochi --help` as a basic execution gate.");
-    eprintln!(
-        "  cargo xtask iso-bridge-lint [--isin <path>] [--bic-lei <path>] [--mic <path>] [--fixtures <path>]"
-    );
-    eprintln!(
-        "    Lint ISO bridge reference data and fixture bundles (defaults to repository samples)."
-    );
-    eprintln!("  cargo xtask acceleration-state [--format table|json]");
-    eprintln!(
-        "    Print the applied acceleration configuration and Metal/CUDA runtime status to feed parity dashboards."
-    );
+    print_lines(AFTER_NORITO_RPC_VERIFY);
 }
 
 #[cfg(test)]
@@ -15517,6 +12866,22 @@ mod tests {
     use norito::json::Value;
 
     use super::*;
+
+    #[test]
+    fn rendered_json_target_writes_file_and_creates_parent() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("nested/report.json");
+        write_rendered_json_target(
+            "{\"status\":\"ok\"}\n",
+            Some(&JsonTarget::File(path.clone())),
+            true,
+        )
+        .expect("write rendered JSON");
+        assert_eq!(
+            fs::read_to_string(path).expect("read rendered JSON"),
+            "{\"status\":\"ok\"}\n"
+        );
+    }
 
     #[test]
     fn norito_rpc_fixtures_accepts_only_the_canonical_output_root_option() {

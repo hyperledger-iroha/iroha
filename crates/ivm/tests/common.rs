@@ -17,6 +17,85 @@ use ivm_abi::state_value::{
 const HALT_WORD: u32 = encoding::wide::encode_halt();
 pub const HALT: [u8; 4] = HALT_WORD.to_le_bytes();
 
+/// Build the canonical pointer envelope used by WSV integration fixtures.
+pub fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
+    let payload = PointerType::from_u16(type_id)
+        .map(|pointer_type| payload_for_type(pointer_type, payload))
+        .unwrap_or_else(|| payload.to_vec());
+    make_raw_tlv(type_id, &payload)
+}
+
+/// Build a normalized pointer envelope from a concrete pointer type.
+pub fn make_pointer_tlv(pointer_type: PointerType, payload: &[u8]) -> Vec<u8> {
+    make_tlv(pointer_type as u16, payload)
+}
+
+/// Build a raw pointer envelope without normalizing its payload.
+pub fn make_raw_pointer_tlv(pointer_type: PointerType, payload: &[u8]) -> Vec<u8> {
+    make_raw_tlv(pointer_type as u16, payload)
+}
+
+/// Build a pointer envelope around an already-encoded payload.
+pub fn make_raw_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
+    let mut envelope = Vec::with_capacity(7 + payload.len() + iroha_crypto::Hash::LENGTH);
+    envelope.extend_from_slice(&type_id.to_be_bytes());
+    envelope.push(1);
+    envelope.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    envelope.extend_from_slice(payload);
+    envelope.extend_from_slice(iroha_crypto::Hash::new(payload).as_ref());
+    envelope
+}
+
+/// Encode one integer quantity pointer envelope for WSV integration fixtures.
+pub fn make_quantity_tlv(amount: u64) -> Vec<u8> {
+    ivm::numeric_tlv::encode_quantity(&iroha_primitives::numeric::Quantity::from(amount))
+        .expect("encode quantity pointer envelope")
+}
+
+/// Encode one canonical account-id pointer envelope.
+pub fn make_account_tlv(account: &AccountId) -> Vec<u8> {
+    make_tlv(
+        PointerType::AccountId as u16,
+        account.to_string().as_bytes(),
+    )
+}
+
+/// Encode one account ID as a Norito-backed pointer envelope.
+pub fn make_account_norito_tlv(account: &AccountId) -> Vec<u8> {
+    let payload = norito::to_bytes(account).expect("encode account into Norito");
+    make_raw_tlv(PointerType::AccountId as u16, &payload)
+}
+
+/// Encode one asset-definition ID as a Norito-backed pointer envelope.
+pub fn make_asset_definition_norito_tlv(asset_definition: &AssetDefinitionId) -> Vec<u8> {
+    let payload = norito::to_bytes(asset_definition).expect("encode asset definition into Norito");
+    make_raw_tlv(PointerType::AssetDefinitionId as u16, &payload)
+}
+
+/// Construct the universal account identity used by legacy domain-shaped fixtures.
+pub fn test_account(_domain: DomainId, public_key: iroha_crypto::PublicKey) -> AccountId {
+    AccountId::new(public_key)
+}
+
+/// Parse a universal account fixture while validating its routing domain label.
+pub fn account(domain: &str, public_key: &str) -> AccountId {
+    let _domain = DomainId::try_new(domain, "universal").expect("domain id");
+    account_from_public_key(public_key)
+}
+
+/// Parse a domainless universal account fixture.
+pub fn account_from_public_key(public_key: &str) -> AccountId {
+    AccountId::new(public_key.parse().expect("public key"))
+}
+
+/// Return the canonical account shared by administration fixtures.
+pub fn sample_account() -> AccountId {
+    account(
+        "domain",
+        "ed012059C8A4DA1EBB5380F74ABA51F502714652FDCCE9611FAFB9904E4A3C4D382774",
+    )
+}
+
 /// Select a named Kotodama V1 entrypoint after loading its artifact.
 ///
 /// V1 artifacts deliberately begin with a non-dispatching `HALT`; raw VM tests
@@ -220,7 +299,7 @@ pub fn assemble_bytes_state_contract_syscalls(numbers: &[u8], state_names: &[&st
     assemble_contract_syscalls_with_states(numbers, states, write_keys)
 }
 
-fn assemble_words(words: &[u32]) -> Vec<u8> {
+pub fn assemble_words(words: &[u32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(words.len() * 4);
     for &word in words {
         bytes.extend_from_slice(&word.to_le_bytes());
@@ -235,45 +314,57 @@ fn syscall_prog(syscall: u8) -> Vec<u8> {
     ])
 }
 
+fn syscall_compact_bundle(
+    vm: &mut IVM,
+    key: u64,
+    depth_cap: Option<usize>,
+    root_offset: u64,
+    syscall: u8,
+) -> ivm::merkle_utils::CompactProofBundle {
+    let out_ptr = ivm::Memory::OUTPUT_START;
+    let root_out = out_ptr + root_offset;
+    vm.set_register(10, key);
+    vm.set_register(11, out_ptr);
+    vm.set_register(12, depth_cap.unwrap_or(0) as u64);
+    vm.set_register(13, root_out);
+    vm.load_program(&syscall_prog(syscall))
+        .expect("load program");
+    vm.run().expect("syscall");
+
+    let mut hdr = [0u8; 1 + 4 + 4];
+    vm.memory.load_bytes(out_ptr, &mut hdr).expect("hdr");
+    let depth = hdr[0] as usize;
+    let mut buf = vec![0u8; 1 + 4 + 4 + depth * 32];
+    vm.memory.load_bytes(out_ptr, &mut buf).expect("body");
+    let (proof, _) = ivm::merkle_utils::decode_compact_proof_bytes(&buf).expect("decode");
+    let mut root = [0u8; 32];
+    vm.memory.load_bytes(root_out, &mut root).expect("root");
+    let siblings = proof
+        .siblings()
+        .iter()
+        .map(|hash| hash.map(|hash| *hash.as_ref()).unwrap_or([0u8; 32]))
+        .collect();
+    ivm::merkle_utils::CompactProofBundle {
+        depth: proof.depth(),
+        dirs: proof.dirs(),
+        siblings,
+        root,
+    }
+}
+
 /// Issue GET_MERKLE_COMPACT via SCALL and decode into a CompactProofBundle.
 pub fn syscall_memory_compact_bundle(
     vm: &mut IVM,
     addr: u64,
     depth_cap: Option<usize>,
 ) -> ivm::merkle_utils::CompactProofBundle {
-    let out_ptr = ivm::Memory::OUTPUT_START;
-    let root_out = out_ptr + 8192;
-    vm.set_register(10, addr);
-    vm.set_register(11, out_ptr);
-    vm.set_register(12, depth_cap.unwrap_or(0) as u64);
-    vm.set_register(13, root_out);
-    let prog = syscall_prog(syscalls::SYSCALL_GET_MERKLE_COMPACT as u8);
-    vm.load_program(&prog).expect("load program");
-    vm.run().expect("syscall");
-
-    // Parse header and decode typed compact proof
-    let mut hdr = [0u8; 1 + 4 + 4];
-    vm.memory.load_bytes(out_ptr, &mut hdr).expect("hdr");
-    let depth = hdr[0] as usize;
-    let total = 1 + 4 + 4 + depth * 32;
-    let mut buf = vec![0u8; total];
-    vm.memory.load_bytes(out_ptr, &mut buf).expect("body");
-    let (cp, _) = ivm::merkle_utils::decode_compact_proof_bytes(&buf).expect("decode");
-    // Read root
-    let mut root = [0u8; 32];
-    vm.memory.load_bytes(root_out, &mut root).expect("root");
-    // Build bundle
-    let siblings: Vec<[u8; 32]> = cp
-        .siblings()
-        .iter()
-        .map(|opt| opt.map(|h| *h.as_ref()).unwrap_or([0u8; 32]))
-        .collect();
-    ivm::merkle_utils::CompactProofBundle {
-        depth: cp.depth(),
-        dirs: cp.dirs(),
-        siblings,
-        root,
-    }
+    syscall_compact_bundle(
+        vm,
+        addr,
+        depth_cap,
+        8192,
+        syscalls::SYSCALL_GET_MERKLE_COMPACT as u8,
+    )
 }
 
 /// Issue GET_REGISTER_MERKLE_COMPACT via SCALL and decode into a CompactProofBundle.
@@ -282,39 +373,13 @@ pub fn syscall_registers_compact_bundle(
     idx: usize,
     depth_cap: Option<usize>,
 ) -> ivm::merkle_utils::CompactProofBundle {
-    let out_ptr = ivm::Memory::OUTPUT_START;
-    let root_out = out_ptr + 12288;
-    vm.set_register(10, idx as u64);
-    vm.set_register(11, out_ptr);
-    vm.set_register(12, depth_cap.unwrap_or(0) as u64);
-    vm.set_register(13, root_out);
-    let prog = syscall_prog(syscalls::SYSCALL_GET_REGISTER_MERKLE_COMPACT as u8);
-    vm.load_program(&prog).expect("load program");
-    vm.run().expect("syscall");
-
-    // Parse header and decode typed compact proof
-    let mut hdr = [0u8; 1 + 4 + 4];
-    vm.memory.load_bytes(out_ptr, &mut hdr).expect("hdr");
-    let depth = hdr[0] as usize;
-    let total = 1 + 4 + 4 + depth * 32;
-    let mut buf = vec![0u8; total];
-    vm.memory.load_bytes(out_ptr, &mut buf).expect("body");
-    let (cp, _) = ivm::merkle_utils::decode_compact_proof_bytes(&buf).expect("decode");
-    // Read root
-    let mut root = [0u8; 32];
-    vm.memory.load_bytes(root_out, &mut root).expect("root");
-    // Build bundle
-    let siblings: Vec<[u8; 32]> = cp
-        .siblings()
-        .iter()
-        .map(|opt| opt.map(|h| *h.as_ref()).unwrap_or([0u8; 32]))
-        .collect();
-    ivm::merkle_utils::CompactProofBundle {
-        depth: cp.depth(),
-        dirs: cp.dirs(),
-        siblings,
-        root,
-    }
+    syscall_compact_bundle(
+        vm,
+        idx as u64,
+        depth_cap,
+        12288,
+        syscalls::SYSCALL_GET_REGISTER_MERKLE_COMPACT as u8,
+    )
 }
 
 pub const MODE_VECTOR: u8 = 0x02;

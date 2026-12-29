@@ -8,7 +8,7 @@ use iroha_core::{
     kura::Kura,
     query::store::LiveQueryStore,
     smartcontracts::Execute,
-    state::{State, World, WorldReadOnly},
+    state::{State, StateTransaction, World, WorldReadOnly},
     tx::ValidationFail,
 };
 use iroha_crypto::{Algorithm, Hash, KeyPair};
@@ -68,28 +68,71 @@ fn init_state() -> (
     (state, header, owner, domain_id, asset_def_id)
 }
 
+fn register_transparent_asset_fixture(
+    transaction: &mut StateTransaction<'_, '_>,
+    owner: &AccountId,
+    domain_id: &DomainId,
+    asset_definition_id: &AssetDefinitionId,
+    recipient: Option<&AccountId>,
+) {
+    let mut instructions = vec![
+        Register::domain(Domain::new(domain_id.clone())).into(),
+        Register::account(NewAccount::new(owner.clone())).into(),
+    ];
+    if let Some(recipient) = recipient {
+        instructions.push(Register::account(NewAccount::new(recipient.clone())).into());
+    }
+    instructions.push(
+        Register::asset_definition(
+            AssetDefinition::numeric(asset_definition_id.clone())
+                .with_name(asset_definition_id.name().to_string()),
+        )
+        .into(),
+    );
+    for instruction in instructions {
+        transaction
+            .world
+            .executor()
+            .clone()
+            .execute_instruction(transaction, owner, instruction)
+            .expect("setup instruction should succeed");
+    }
+}
+
+fn register_hybrid_asset(
+    transaction: &mut StateTransaction<'_, '_>,
+    owner: &AccountId,
+    asset_definition_id: &AssetDefinitionId,
+    context: &str,
+) {
+    let registration = RegisterZkAsset::new(
+        asset_definition_id.clone(),
+        ZkAssetMode::Hybrid,
+        true,
+        true,
+        None,
+        None,
+        None,
+    );
+    transaction
+        .world
+        .executor()
+        .clone()
+        .execute_instruction(transaction, owner, registration.into())
+        .expect(context);
+}
+
+fn block_header(height: NonZeroU64) -> iroha_data_model::block::BlockHeader {
+    iroha_data_model::block::BlockHeader::new(height, None, None, None, 0, 0)
+}
+
 #[test]
 fn transparent_mint_rejected_for_shielded_only_policy() {
     let (state, header, owner, domain_id, asset_def_id) = init_state();
     let mut block = state.block(header);
     let mut stx = block.transaction();
 
-    // Seed domain, account, and asset definition.
-    for instr in [
-        Register::domain(Domain::new(domain_id.clone())).into(),
-        Register::account(NewAccount::new(owner.clone())).into(),
-        Register::asset_definition(
-            AssetDefinition::numeric(asset_def_id.clone())
-                .with_name(asset_def_id.name().to_string()),
-        )
-        .into(),
-    ] {
-        stx.world
-            .executor()
-            .clone()
-            .execute_instruction(&mut stx, &owner, instr)
-            .expect("setup instruction should succeed");
-    }
+    register_transparent_asset_fixture(&mut stx, &owner, &domain_id, &asset_def_id, None);
 
     // Register the asset in ZkNative mode which maps to ShieldedOnly policy.
     let reg = RegisterZkAsset::new(
@@ -134,38 +177,21 @@ fn transparent_transfer_rejected_after_policy_switch_to_shielded_only() {
     let mut stx = block.transaction();
     let recipient = checked_random_confidential_policy_account_id();
 
-    for instr in [
-        Register::domain(Domain::new(domain_id.clone())).into(),
-        Register::account(NewAccount::new(owner.clone())).into(),
-        Register::account(NewAccount::new(recipient.clone())).into(),
-        Register::asset_definition(
-            AssetDefinition::numeric(asset_def_id.clone())
-                .with_name(asset_def_id.name().to_string()),
-        )
-        .into(),
-    ] {
-        stx.world
-            .executor()
-            .clone()
-            .execute_instruction(&mut stx, &owner, instr)
-            .expect("setup instruction should succeed");
-    }
+    register_transparent_asset_fixture(
+        &mut stx,
+        &owner,
+        &domain_id,
+        &asset_def_id,
+        Some(&recipient),
+    );
 
     // Start in convertible mode so transparent mint succeeds.
-    let reg = RegisterZkAsset::new(
-        asset_def_id.clone(),
-        ZkAssetMode::Hybrid,
-        true,
-        true,
-        None,
-        None,
-        None,
+    register_hybrid_asset(
+        &mut stx,
+        &owner,
+        &asset_def_id,
+        "register convertible zk asset",
     );
-    stx.world
-        .executor()
-        .clone()
-        .execute_instruction(&mut stx, &owner, InstructionBox::from(reg))
-        .expect("register convertible zk asset");
 
     let asset_id = AssetId::new(asset_def_id.clone(), owner.clone());
     stx.world
@@ -217,40 +243,17 @@ fn schedule_shielded_only_requires_window() {
     let mut block = state.block(header);
     let mut stx = block.transaction();
 
-    for instr in [
-        Register::domain(Domain::new(domain_id.clone())).into(),
-        Register::account(NewAccount::new(owner.clone())).into(),
-        Register::asset_definition(
-            AssetDefinition::numeric(asset_def_id.clone())
-                .with_name(asset_def_id.name().to_string()),
-        )
-        .into(),
-    ] {
-        stx.world
-            .executor()
-            .clone()
-            .execute_instruction(&mut stx, &owner, instr)
-            .expect("setup instruction should succeed");
-    }
-    let reg = RegisterZkAsset::new(
-        asset_def_id.clone(),
-        ZkAssetMode::Hybrid,
-        true,
-        true,
-        None,
-        None,
-        None,
+    register_transparent_asset_fixture(&mut stx, &owner, &domain_id, &asset_def_id, None);
+    register_hybrid_asset(
+        &mut stx,
+        &owner,
+        &asset_def_id,
+        "register convertible zk asset",
     );
-    stx.world
-        .executor()
-        .clone()
-        .execute_instruction(&mut stx, &owner, InstructionBox::from(reg))
-        .expect("register convertible zk asset");
     stx.apply();
     block.commit().expect("commit setup block");
 
-    let header2 =
-        iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
+    let header2 = block_header(nonzero!(2_u64));
     let mut block2 = state.block(header2);
     let mut stx2 = block2.transaction();
     let delay = defaults::confidential::POLICY_TRANSITION_DELAY_BLOCKS;
@@ -281,37 +284,19 @@ fn shielded_transition_aborts_when_transparent_supply_non_zero() {
     let mut stx = block.transaction();
     let recipient = checked_random_confidential_policy_account_id();
 
-    for instr in [
-        Register::domain(Domain::new(domain_id.clone())).into(),
-        Register::account(NewAccount::new(owner.clone())).into(),
-        Register::account(NewAccount::new(recipient.clone())).into(),
-        Register::asset_definition(
-            AssetDefinition::numeric(asset_def_id.clone())
-                .with_name(asset_def_id.name().to_string()),
-        )
-        .into(),
-    ] {
-        stx.world
-            .executor()
-            .clone()
-            .execute_instruction(&mut stx, &owner, instr)
-            .expect("setup instruction should succeed");
-    }
-
-    let reg = iroha_data_model::isi::zk::RegisterZkAsset::new(
-        asset_def_id.clone(),
-        iroha_data_model::isi::zk::ZkAssetMode::Hybrid,
-        true,
-        true,
-        None,
-        None,
-        None,
+    register_transparent_asset_fixture(
+        &mut stx,
+        &owner,
+        &domain_id,
+        &asset_def_id,
+        Some(&recipient),
     );
-    stx.world
-        .executor()
-        .clone()
-        .execute_instruction(&mut stx, &owner, InstructionBox::from(reg))
-        .expect("register convertible asset");
+    register_hybrid_asset(
+        &mut stx,
+        &owner,
+        &asset_def_id,
+        "register convertible asset",
+    );
 
     let asset_id = AssetId::new(asset_def_id.clone(), owner.clone());
     stx.world
@@ -326,8 +311,7 @@ fn shielded_transition_aborts_when_transparent_supply_non_zero() {
     stx.apply();
     block.commit().expect("commit setup block");
 
-    let header2 =
-        iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
+    let header2 = block_header(nonzero!(2_u64));
     let mut block2 = state.block(header2);
     let mut stx2 = block2.transaction();
     let delay = defaults::confidential::POLICY_TRANSITION_DELAY_BLOCKS;
@@ -348,14 +332,7 @@ fn shielded_transition_aborts_when_transparent_supply_non_zero() {
     stx2.apply();
     block2.commit().expect("commit scheduling block");
 
-    let header3 = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(effective_height).unwrap(),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
+    let header3 = block_header(NonZeroU64::new(effective_height).unwrap());
     let mut block3 = state.block(header3);
     let stx3 = block3.transaction();
     stx3.apply();
@@ -390,41 +367,17 @@ fn policy_transition_reaches_shielded_only_on_schedule() {
 
     let mut block = state.block(header);
     let mut stx = block.transaction();
-    for instr in [
-        Register::domain(Domain::new(domain_id.clone())).into(),
-        Register::account(NewAccount::new(owner.clone())).into(),
-        Register::asset_definition(
-            AssetDefinition::numeric(asset_def_id.clone())
-                .with_name(asset_def_id.name().to_string()),
-        )
-        .into(),
-    ] {
-        stx.world
-            .executor()
-            .clone()
-            .execute_instruction(&mut stx, &owner, instr)
-            .expect("setup instruction should succeed");
-    }
-
-    let reg = RegisterZkAsset::new(
-        asset_def_id.clone(),
-        ZkAssetMode::Hybrid,
-        true,
-        true,
-        None,
-        None,
-        None,
+    register_transparent_asset_fixture(&mut stx, &owner, &domain_id, &asset_def_id, None);
+    register_hybrid_asset(
+        &mut stx,
+        &owner,
+        &asset_def_id,
+        "register convertible asset",
     );
-    stx.world
-        .executor()
-        .clone()
-        .execute_instruction(&mut stx, &owner, InstructionBox::from(reg))
-        .expect("register convertible asset");
     stx.apply();
     block.commit().expect("commit setup block");
 
-    let header2 =
-        iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
+    let header2 = block_header(nonzero!(2_u64));
     let mut block2 = state.block(header2);
     let mut stx2 = block2.transaction();
     let effective_height = stx2.block_height() + 2;
@@ -443,8 +396,7 @@ fn policy_transition_reaches_shielded_only_on_schedule() {
 
     let transition_height =
         NonZeroU64::new(effective_height).expect("effective height must be non-zero");
-    let header_transition =
-        iroha_data_model::block::BlockHeader::new(transition_height, None, None, None, 0, 0);
+    let header_transition = block_header(transition_height);
     let block_transition = state.block(header_transition);
     block_transition.commit().expect("commit transition block");
 

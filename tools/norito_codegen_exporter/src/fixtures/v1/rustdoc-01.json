@@ -1,0 +1,10 @@
+
+        {
+            "paths": {
+                "1": { "crate_id": 0, "path": ["iroha_data_model", "example", "Thing"], "kind": "struct" },
+                "2": { "crate_id": 0, "path": ["other", "IgnoreMe"], "kind": "struct" }
+            },
+            "index": {
+                "1": { "docs": " Example docs " },
+                "2": { "docs": "Other docs" }
+            }

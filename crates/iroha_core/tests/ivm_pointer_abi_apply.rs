@@ -55,6 +55,77 @@ fn opaque_asset_definition_literal(aid_bytes: [u8; 16]) -> String {
         .to_string()
 }
 
+fn scoped_transfer_vm(
+    from: &AccountId,
+    to: &AccountId,
+    asset_definition: &AssetDefinitionId,
+    amount: &Quantity,
+    dataspace: &iroha_data_model::nexus::DataSpaceId,
+) -> IVM {
+    let inputs = [
+        tlv_envelope(PointerType::AccountId, from),
+        tlv_envelope(PointerType::AccountId, to),
+        tlv_envelope(PointerType::AssetDefinitionId, asset_definition),
+        quantity_tlv(amount),
+        tlv_envelope(PointerType::DataSpaceId, dataspace),
+    ];
+    let mut offsets = [0; 5];
+    for index in 1..offsets.len() {
+        offsets[index] = (offsets[index - 1] + inputs[index - 1].len() as u64 + 7) & !7;
+    }
+
+    let mut code = Vec::new();
+    code.extend_from_slice(
+        &encoding::wide::encode_sys(
+            instruction::wide::system::SCALL,
+            u8::try_from(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED).unwrap(),
+        )
+        .to_le_bytes(),
+    );
+    code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
+    let mut program = ProgramMetadata {
+        version_major: 1,
+        version_minor: 0,
+        mode: 0,
+        vector_length: 0,
+        max_cycles: 10_000,
+        abi_version: 1,
+    }
+    .encode();
+    program.extend_from_slice(&code);
+
+    let mut vm = IVM::new(500_000);
+    for (offset, input) in offsets.into_iter().zip(&inputs) {
+        vm.memory
+            .preload_input(offset, input)
+            .expect("preload input");
+    }
+    vm.load_program(&program).unwrap();
+    for (register, offset) in (10..=14).zip(offsets) {
+        vm.set_register(register, ivm::Memory::INPUT_START + offset);
+    }
+    vm
+}
+
+fn empty_test_state() -> State {
+    State::new_for_testing(
+        World::new(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    )
+}
+
+fn test_block_header(height: u64) -> iroha_data_model::block::BlockHeader {
+    iroha_data_model::block::BlockHeader::new(
+        core::num::NonZeroU64::new(height).expect("nonzero test block height"),
+        None,
+        None,
+        None,
+        0,
+        0,
+    )
+}
+
 #[test]
 fn apply_queued_isis_from_corehost_transfer_asset() {
     // Build a minimal IVM program that performs SCALL TRANSFER_ASSET_SCOPED and HALT
@@ -64,84 +135,12 @@ fn apply_queued_isis_from_corehost_transfer_asset() {
         DomainId::try_new("wonderland", "universal").unwrap(),
         "coin".parse().unwrap(),
     );
-    let from_bytes = tlv_envelope(PointerType::AccountId, &from);
-    let to_bytes = tlv_envelope(PointerType::AccountId, &to);
-    let asset_bytes = tlv_envelope(PointerType::AssetDefinitionId, &asset_def);
     let amount = Quantity::from(500_u64);
-    let amount_bytes = quantity_tlv(&amount);
     let dataspace = iroha_data_model::nexus::DataSpaceId::UNIVERSAL;
-    let dataspace_bytes = tlv_envelope(PointerType::DataSpaceId, &dataspace);
-    let align8 = |n: u64| (n + 7) & !7;
-    let off_from = 0u64;
-    let off_to = align8(off_from + from_bytes.len() as u64);
-    let off_asset = align8(off_to + to_bytes.len() as u64);
-    let off_amount = align8(off_asset + asset_bytes.len() as u64);
-    let off_dataspace = align8(off_amount + amount_bytes.len() as u64);
-    let ptr_from = ivm::Memory::INPUT_START + off_from;
-    let ptr_to = ivm::Memory::INPUT_START + off_to;
-    let ptr_asset = ivm::Memory::INPUT_START + off_asset;
-    let ptr_amount = ivm::Memory::INPUT_START + off_amount;
-    let ptr_dataspace = ivm::Memory::INPUT_START + off_dataspace;
-
-    let mut code = Vec::new();
-    // SCALL transfer + HALT
-    code.extend_from_slice(
-        &encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED).unwrap(),
-        )
-        .to_le_bytes(),
-    );
-    code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-
-    // Full program (metadata + code)
-    let meta = ProgramMetadata {
-        version_major: 1,
-        version_minor: 0,
-        mode: 0,
-        vector_length: 0,
-        max_cycles: 10_000,
-        abi_version: 1,
-    };
-    let mut program = meta.encode();
-    program.extend_from_slice(&code);
-
-    // Build VM with CoreHost and preload INPUT
-    let mut vm = IVM::new(500_000);
-    vm.memory
-        .preload_input(off_from, &from_bytes)
-        .expect("preload input");
-    vm.memory
-        .preload_input(off_to, &to_bytes)
-        .expect("preload input");
-    vm.memory
-        .preload_input(off_asset, &asset_bytes)
-        .expect("preload input");
-    vm.memory
-        .preload_input(off_amount, &amount_bytes)
-        .expect("preload input");
-    vm.memory
-        .preload_input(off_dataspace, &dataspace_bytes)
-        .expect("preload input");
-    vm.load_program(&program).unwrap();
-    vm.set_register(10, ptr_from);
-    vm.set_register(11, ptr_to);
-    vm.set_register(12, ptr_asset);
-    vm.set_register(13, ptr_amount);
-    vm.set_register(14, ptr_dataspace);
+    let mut vm = scoped_transfer_vm(&from, &to, &asset_def, &amount, &dataspace);
     // Build a minimal State and apply setup ISIs (register domain/accounts/asset, mint initial balance)
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(World::new(), kura, query_handle);
-    let header = iroha_data_model::block::BlockHeader::new(
-        core::num::NonZeroU64::new(1).unwrap(),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block = state.block(header);
+    let state = empty_test_state();
+    let mut block = state.block(test_block_header(1));
     let mut tx = block.transaction();
 
     // Setup: register domain 'wonderland', register accounts, asset definition, and mint 1_000 to 'from'
@@ -186,15 +185,7 @@ fn apply_queued_isis_from_corehost_transfer_asset() {
         host.set_query_state(&view);
         vm.run_with_host(&mut host).unwrap();
 
-        let header = iroha_data_model::block::BlockHeader::new(
-            core::num::NonZeroU64::new(2).unwrap(),
-            None,
-            None,
-            None,
-            0,
-            0,
-        );
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header(2));
         let mut tx = block.transaction();
 
         // Apply queued transfer via CoreHost bridge.
@@ -252,82 +243,13 @@ fn apply_queued_isis_from_corehost_transfer_asset_with_env_encoded_ids() {
     let asset_def: AssetDefinitionId = asset_raw.parse().expect("valid asset definition");
     let amount = Quantity::from(500_u64);
 
-    let from_bytes = tlv_envelope(PointerType::AccountId, &from);
-    let to_bytes = tlv_envelope(PointerType::AccountId, &to);
-    let asset_bytes = tlv_envelope(PointerType::AssetDefinitionId, &asset_def);
-    let amount_bytes = quantity_tlv(&amount);
     let dataspace = iroha_data_model::nexus::DataSpaceId::UNIVERSAL;
-    let dataspace_bytes = tlv_envelope(PointerType::DataSpaceId, &dataspace);
-    let align8 = |n: u64| (n + 7) & !7;
-    let off_from = 0u64;
-    let off_to = align8(off_from + from_bytes.len() as u64);
-    let off_asset = align8(off_to + to_bytes.len() as u64);
-    let off_amount = align8(off_asset + asset_bytes.len() as u64);
-    let off_dataspace = align8(off_amount + amount_bytes.len() as u64);
-    let ptr_from = ivm::Memory::INPUT_START + off_from;
-    let ptr_to = ivm::Memory::INPUT_START + off_to;
-    let ptr_asset = ivm::Memory::INPUT_START + off_asset;
-    let ptr_amount = ivm::Memory::INPUT_START + off_amount;
-    let ptr_dataspace = ivm::Memory::INPUT_START + off_dataspace;
-
-    let mut code = Vec::new();
-    code.extend_from_slice(
-        &encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED).unwrap(),
-        )
-        .to_le_bytes(),
-    );
-    code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-
-    let meta = ProgramMetadata {
-        version_major: 1,
-        version_minor: 0,
-        mode: 0,
-        vector_length: 0,
-        max_cycles: 10_000,
-        abi_version: 1,
-    };
-    let mut program = meta.encode();
-    program.extend_from_slice(&code);
-
-    let mut vm = IVM::new(500_000);
+    let mut vm = scoped_transfer_vm(&from, &to, &asset_def, &amount, &dataspace);
     vm.set_host(CoreHost::new(from.clone()));
-    vm.memory
-        .preload_input(off_from, &from_bytes)
-        .expect("preload input");
-    vm.memory
-        .preload_input(off_to, &to_bytes)
-        .expect("preload input");
-    vm.memory
-        .preload_input(off_asset, &asset_bytes)
-        .expect("preload input");
-    vm.memory
-        .preload_input(off_amount, &amount_bytes)
-        .expect("preload input");
-    vm.memory
-        .preload_input(off_dataspace, &dataspace_bytes)
-        .expect("preload input");
-    vm.load_program(&program).unwrap();
-    vm.set_register(10, ptr_from);
-    vm.set_register(11, ptr_to);
-    vm.set_register(12, ptr_asset);
-    vm.set_register(13, ptr_amount);
-    vm.set_register(14, ptr_dataspace);
     vm.run().unwrap();
 
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(World::new(), kura, query_handle);
-    let header = iroha_data_model::block::BlockHeader::new(
-        core::num::NonZeroU64::new(1).unwrap(),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block = state.block(header);
+    let state = empty_test_state();
+    let mut block = state.block(test_block_header(1));
     let mut tx = block.transaction();
 
     let domain_id = DomainId::try_new(domain_raw, "universal").expect("domain id");
@@ -427,18 +349,8 @@ fn apply_queued_isis_from_compiled_json_driven_double_transfer() {
     select_kotodama_entrypoint(&mut vm, &program, "main");
     vm.run().expect("run");
 
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(World::new(), kura, query_handle);
-    let header = iroha_data_model::block::BlockHeader::new(
-        core::num::NonZeroU64::new(1).unwrap(),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block = state.block(header);
+    let state = empty_test_state();
+    let mut block = state.block(test_block_header(1));
     let mut tx = block.transaction();
 
     let reg_domain = RegisterBox::from(Register::domain(Domain::new(domain_id.clone())));

@@ -102,15 +102,12 @@ fn enabled_stream_tokens_parse_one_exact_non_secret_runtime_binding() {
         tokens.signer_handle.as_deref(),
         Some("pkcs11:prod/stream-token/v4")
     );
-    assert_eq!(
-        tokens.signer_public_key,
-        Some(
-            hex::decode(public_key_hex)
-                .expect("test public key hex")
-                .try_into()
-                .expect("32-byte test public key")
-        )
-    );
+    let actual_signer_public_key = tokens.signer_public_key;
+    let signer_public_key = hex::decode(public_key_hex)
+        .expect("test public key hex")
+        .try_into()
+        .expect("32-byte test public key");
+    assert_eq!(actual_signer_public_key, Some(signer_public_key));
     assert_eq!(tokens.signer_revision, Some(4));
     assert_eq!(tokens.signer_policy_digest, Some([0xb4; 32]));
     assert_eq!(

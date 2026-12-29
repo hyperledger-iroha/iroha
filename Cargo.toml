@@ -297,24 +297,12 @@ clippy.wildcard_dependencies = "deny"
 [workspace]
 resolver = "2"
 default-members = [
-    "crates/norito",
-    "crates/norito_derive",
-    "crates/iroha_primitives",
-    "crates/iroha_crypto",
-    "crates/iroha_data_model",
-    "crates/iroha_config_base",
-    "crates/iroha_config",
-    "crates/iroha_logger",
-    "crates/iroha_p2p",
-    "crates/iroha_core",
-    "crates/iroha_torii_shared",
-    "crates/iroha_torii",
-    "crates/iroha",
+    # The shipping leaves already compile the complete node/client dependency
+    # closure. Listing their libraries again as workspace roots only enables
+    # extra package targets and makes the ordinary developer build do work
+    # that is covered by the explicit `--workspace` validation lane.
     "crates/irohad",
     "crates/iroha_cli",
-    "crates/ivm",
-    "crates/ivm_abi",
-    "crates/kotodama_lang",
 ]
 members = [
     "crates/*",

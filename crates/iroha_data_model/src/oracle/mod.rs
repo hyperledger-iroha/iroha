@@ -2738,12 +2738,17 @@ mod tests {
         FeedId(Name::from_str(name).expect("feed name"))
     }
 
-    fn oracle(name: &str, domain: &str) -> OracleId {
+    fn oracle(name: &str) -> OracleId {
+        let domain = "validators";
         let _domain_id = DomainId::try_new(domain, "universal").expect("domain id");
         let seed = format!("{name}:{domain}");
         let keypair = KeyPair::try_from_seed(seed.into_bytes(), Algorithm::Ed25519)
             .expect("derive checked oracle fixture keypair");
         AccountId::new(keypair.public_key().clone())
+    }
+
+    fn oracles(names: &[&str]) -> Vec<OracleId> {
+        names.iter().copied().map(oracle).collect()
     }
 
     fn observation_value(mantissa: i128, scale: u32) -> ObservationValue {
@@ -2756,14 +2761,14 @@ mod tests {
     }
 
     fn observation_with_value(provider: &OracleId, mantissa: i128, scale: u32) -> Observation {
-        let mut obs = sample_observation();
+        let mut obs = first_observation(sample_kit());
         obs.body.provider_id = provider.clone();
         obs.body.outcome = ObservationOutcome::Value(observation_value(mantissa, scale));
         obs
     }
 
     fn observation_with_error(provider: &OracleId, code: ObservationErrorCode) -> Observation {
-        let mut obs = sample_observation();
+        let mut obs = first_observation(sample_kit());
         obs.body.provider_id = provider.clone();
         obs.body.outcome = ObservationOutcome::Error(code);
         obs
@@ -2775,75 +2780,111 @@ mod tests {
         json::to_string_pretty(&value).expect("render JSON")
     }
 
-    fn sample_connector_request() -> ConnectorRequest {
-        kits::price_xor_usd().connector_request
-    }
-
-    fn sample_social_connector_request() -> ConnectorRequest {
-        kits::twitter_follow_binding().connector_request
-    }
-
-    fn sample_providers() -> Vec<OracleId> {
-        kits::price_xor_usd().feed_config.providers.clone()
-    }
-
-    fn sample_request_hash() -> Hash {
-        sample_connector_request().request_hash()
-    }
-
-    fn sample_social_request_hash() -> Hash {
-        sample_social_connector_request().request_hash()
-    }
-
-    fn sample_feed_config() -> FeedConfig {
-        kits::price_xor_usd().feed_config
-    }
-
-    fn sample_social_feed_config() -> FeedConfig {
-        kits::twitter_follow_binding().feed_config
-    }
-
-    fn sample_observation() -> Observation {
+    fn sample_kit() -> kits::OracleKit {
         kits::price_xor_usd()
-            .observations
-            .first()
-            .expect("at least one observation")
-            .clone()
     }
 
-    fn sample_social_observation() -> Observation {
+    fn sample_social_kit() -> kits::OracleKit {
         kits::twitter_follow_binding()
-            .observations
-            .first()
+    }
+
+    fn first_observation(kit: kits::OracleKit) -> Observation {
+        kit.observations
+            .into_iter()
+            .next()
             .expect("at least one observation")
-            .clone()
     }
 
-    fn sample_report() -> Report {
-        kits::price_xor_usd().report
+    fn aggregation_fixture(kit: kits::OracleKit) -> (FeedConfig, Hash, Vec<OracleId>, Observation) {
+        let providers = kit.feed_config.providers.clone();
+        let request_hash = kit.connector_request.request_hash();
+        let observation = first_observation(kit.clone());
+        (kit.feed_config, request_hash, providers, observation)
     }
 
-    fn sample_social_report() -> Report {
-        kits::twitter_follow_binding().report
+    #[cfg(feature = "json")]
+    #[derive(Clone, Copy)]
+    struct FixtureSources {
+        label: &'static str,
+        feed_config: &'static str,
+        connector_request: &'static str,
+        observation: &'static str,
+        report: &'static str,
+        event: &'static str,
     }
 
-    fn sample_feed_event() -> FeedEvent {
-        kits::price_xor_usd().feed_event
+    #[cfg(feature = "json")]
+    const FIXTURE_SOURCES: [FixtureSources; 2] = [
+        FixtureSources {
+            label: "price",
+            feed_config: include_str!("../../../../fixtures/oracle/feed_config_price_xor_usd.json"),
+            connector_request: include_str!(
+                "../../../../fixtures/oracle/connector_request_price_xor_usd.json"
+            ),
+            observation: include_str!("../../../../fixtures/oracle/observation_price_xor_usd.json"),
+            report: include_str!("../../../../fixtures/oracle/report_price_xor_usd.json"),
+            event: include_str!("../../../../fixtures/oracle/feed_event_price_xor_usd.json"),
+        },
+        FixtureSources {
+            label: "social",
+            feed_config: include_str!("../../../../fixtures/oracle/feed_config_social_follow.json"),
+            connector_request: include_str!(
+                "../../../../fixtures/oracle/connector_request_social_follow.json"
+            ),
+            observation: include_str!("../../../../fixtures/oracle/observation_social_follow.json"),
+            report: include_str!("../../../../fixtures/oracle/report_social_follow.json"),
+            event: include_str!("../../../../fixtures/oracle/feed_event_social_follow.json"),
+        },
+    ];
+
+    #[cfg(feature = "json")]
+    fn decode_fixture_kit(sources: FixtureSources) -> kits::OracleKit {
+        kits::OracleKit {
+            feed_config: json::from_str(sources.feed_config).expect("feed config fixture"),
+            connector_request: json::from_str(sources.connector_request)
+                .expect("connector request fixture"),
+            observations: vec![json::from_str(sources.observation).expect("observation fixture")],
+            report: json::from_str(sources.report).expect("report fixture"),
+            feed_event: json::from_str(sources.event).expect("feed event fixture"),
+        }
     }
 
-    fn sample_social_feed_event() -> FeedEvent {
-        kits::twitter_follow_binding().feed_event
+    #[cfg(feature = "json")]
+    fn print_fixture_kit(label: &str, kit: &kits::OracleKit) {
+        println!("{label}_feed_config={}", pretty_json(&kit.feed_config));
+        println!(
+            "{label}_connector_request={}",
+            pretty_json(&kit.connector_request)
+        );
+        println!(
+            "{label}_observation={}",
+            pretty_json(kit.observations.first().expect("fixture observation"))
+        );
+        println!("{label}_report={}", pretty_json(&kit.report));
+        println!("{label}_event={}", pretty_json(&kit.feed_event));
+    }
+
+    fn change_stage(
+        stage: OracleChangeStage,
+        started_at: Option<u64>,
+        deadline: Option<u64>,
+    ) -> OracleChangeStageRecord {
+        OracleChangeStageRecord {
+            stage,
+            approvals: BTreeSet::new(),
+            rejections: BTreeSet::new(),
+            evidence: Vec::new(),
+            started_at,
+            deadline,
+            completed_at: None,
+            failure: None,
+        }
     }
 
     #[test]
     fn committee_draw_is_deterministic_and_stable() {
         let feed_id = feed_id("price_xor_usd");
-        let providers = vec![
-            oracle("alice", "validators"),
-            oracle("bob", "validators"),
-            oracle("charlie", "validators"),
-            oracle("diana", "validators"),
-        ];
+        let providers = oracles(&["alice", "bob", "charlie", "diana"]);
         let validator_root = Hash::new(b"validator-set-root");
 
         let draw_one = derive_committee(
@@ -2875,11 +2916,7 @@ mod tests {
     #[test]
     fn leader_changes_per_slot() {
         let feed_id = feed_id("price_xor_usd");
-        let providers = vec![
-            oracle("alice", "validators"),
-            oracle("bob", "validators"),
-            oracle("charlie", "validators"),
-        ];
+        let providers = oracles(&["alice", "bob", "charlie"]);
         let validator_root = Hash::new(b"validator-set-root");
         let draw = derive_committee(
             &feed_id,
@@ -2921,7 +2958,7 @@ mod tests {
         let config = FeedConfig {
             feed_id: feed_id("price_xor_usd"),
             feed_config_version: FeedConfigVersion(1),
-            providers: vec![oracle("alice", "validators"), oracle("bob", "validators")],
+            providers: vec![oracle("alice"), oracle("bob")],
             connector_id: "conn".to_string(),
             connector_version: 1,
             cadence_slots: NonZeroU64::new(5).unwrap(),
@@ -2941,7 +2978,7 @@ mod tests {
             feed_id: config.feed_id.clone(),
             feed_config_version: config.feed_config_version,
             slot: 10,
-            provider_id: oracle("alice", "validators"),
+            provider_id: oracle("alice"),
             connector_id: "conn".to_string(),
             connector_version: 1,
             request_hash: Hash::new(b"req"),
@@ -2956,12 +2993,12 @@ mod tests {
             slot: 10,
             request_hash: Hash::new(b"req"),
             entries: vec![ReportEntry {
-                oracle_id: oracle("alice", "validators"),
+                oracle_id: oracle("alice"),
                 observation_hash,
                 value: observation_value(100, 2),
                 outlier: false,
             }],
-            submitter: oracle("alice", "validators"),
+            submitter: oracle("alice"),
         };
 
         assert_eq!(Ok(()), validate_report_caps(&config, &ok_report));
@@ -2970,13 +3007,13 @@ mod tests {
             entries: vec![
                 ok_report.entries[0].clone(),
                 ReportEntry {
-                    oracle_id: oracle("bob", "validators"),
+                    oracle_id: oracle("bob"),
                     observation_hash,
                     value: observation_value(101, 2),
                     outlier: false,
                 },
                 ReportEntry {
-                    oracle_id: oracle("charlie", "validators"),
+                    oracle_id: oracle("charlie"),
                     observation_hash,
                     value: observation_value(102, 2),
                     outlier: false,
@@ -3011,7 +3048,7 @@ mod tests {
 
     #[test]
     fn observation_fixture_decodes() {
-        let expected = sample_observation();
+        let expected = first_observation(sample_kit());
         let observation: Observation = json::from_str(include_str!(
             "../../../../fixtures/oracle/observation_price_xor_usd.json"
         ))
@@ -3022,12 +3059,12 @@ mod tests {
 
     #[test]
     fn report_fixture_decodes_and_validates() {
-        let expected = sample_report();
+        let expected = sample_kit().report;
         let report: Report = json::from_str(include_str!(
             "../../../../fixtures/oracle/report_price_xor_usd.json"
         ))
         .expect("decode report");
-        let feed = sample_feed_config();
+        let feed = sample_kit().feed_config;
 
         assert_eq!(expected, report);
         assert_eq!(Ok(()), validate_report_caps(&feed, &report.body));
@@ -3035,7 +3072,7 @@ mod tests {
 
     #[test]
     fn feed_event_fixture_decodes() {
-        let expected = sample_feed_event();
+        let expected = sample_kit().feed_event;
         let event: FeedEvent = json::from_str(include_str!(
             "../../../../fixtures/oracle/feed_event_price_xor_usd.json"
         ))
@@ -3049,7 +3086,7 @@ mod tests {
         let config = FeedConfig {
             feed_id: feed_id("cadenced"),
             feed_config_version: FeedConfigVersion(1),
-            providers: vec![oracle("alice", "validators")],
+            providers: vec![oracle("alice")],
             connector_id: "conn".to_string(),
             connector_version: 1,
             cadence_slots: NonZeroU64::new(5).unwrap(),
@@ -3078,7 +3115,7 @@ mod tests {
                 feed_id: feed_id("fx_xor_usd"),
                 feed_config_version: FeedConfigVersion(3),
                 slot: 12,
-                provider_id: oracle("alice", "validators"),
+                provider_id: oracle("alice"),
                 connector_id: "conn".to_string(),
                 connector_version: 2,
                 request_hash,
@@ -3095,7 +3132,7 @@ mod tests {
                 slot: observation.body.slot,
                 request_hash,
                 entries: vec![],
-                submitter: oracle("bob", "validators"),
+                submitter: oracle("bob"),
             },
             signature: SignatureOf::from_signature(signature),
         };
@@ -3127,7 +3164,7 @@ mod tests {
 
     #[test]
     fn connector_request_fixture_round_trip() {
-        let expected = sample_connector_request();
+        let expected = sample_kit().connector_request;
         let request: ConnectorRequest = json::from_str(include_str!(
             "../../../../fixtures/oracle/connector_request_price_xor_usd.json"
         ))
@@ -3143,7 +3180,7 @@ mod tests {
     #[test]
     #[ignore = "fixture printer for manual inspection"]
     fn print_connector_request_fixture() {
-        let request = sample_connector_request();
+        let request = sample_kit().connector_request;
         let json_value = json::to_value(&request).expect("serialize request");
         let json_string = json::to_string_pretty(&json_value).expect("stringify request");
         println!("{json_string}");
@@ -3152,25 +3189,26 @@ mod tests {
             .expect("stringify hash");
         println!("request_hash_literal={hash_literal}");
 
-        let observation_json =
-            json::to_string_pretty(&json::to_value(&sample_observation()).expect("obs json"))
-                .expect("stringify observation");
+        let observation_json = json::to_string_pretty(
+            &json::to_value(&first_observation(sample_kit())).expect("obs json"),
+        )
+        .expect("stringify observation");
         println!("observation_json={observation_json}");
 
         let report_json =
-            json::to_string_pretty(&json::to_value(&sample_report()).expect("report json"))
+            json::to_string_pretty(&json::to_value(&sample_kit().report).expect("report json"))
                 .expect("stringify report");
         println!("report_json={report_json}");
 
         let event_json =
-            json::to_string_pretty(&json::to_value(&sample_feed_event()).expect("event json"))
+            json::to_string_pretty(&json::to_value(&sample_kit().feed_event).expect("event json"))
                 .expect("stringify event");
         println!("event_json={event_json}");
     }
 
     #[test]
     fn connector_request_hash_is_stable() {
-        let request = sample_connector_request();
+        let request = sample_kit().connector_request;
         let hash = request.hash();
         assert_eq!(
             hash.to_string(),
@@ -3181,8 +3219,8 @@ mod tests {
 
     #[test]
     fn feed_config_meta_validation_detects_mismatches() {
-        let config = sample_feed_config();
-        let mut observation = sample_observation().body;
+        let config = sample_kit().feed_config;
+        let mut observation = first_observation(sample_kit()).body;
 
         // Slot not aligned with cadence.
         observation.slot = 11;
@@ -3223,33 +3261,33 @@ mod tests {
 
     #[test]
     fn observation_error_codes_classify() {
-        assert_eq!(
-            ObservationErrorClass::Honest,
-            ObservationErrorCode::ResourceUnavailable.classification()
-        );
-        assert_eq!(
-            ObservationErrorClass::Misconfigured,
-            ObservationErrorCode::AuthFailed.classification()
-        );
-        assert_eq!(
-            ObservationErrorClass::Missing,
-            ObservationErrorCode::Missing.classification()
-        );
-        assert_eq!(
-            ObservationErrorClass::Honest,
-            ObservationErrorCode::Other(7).classification()
-        );
+        for (code, expected) in [
+            (
+                ObservationErrorCode::ResourceUnavailable,
+                ObservationErrorClass::Honest,
+            ),
+            (
+                ObservationErrorCode::AuthFailed,
+                ObservationErrorClass::Misconfigured,
+            ),
+            (
+                ObservationErrorCode::Missing,
+                ObservationErrorClass::Missing,
+            ),
+            (
+                ObservationErrorCode::Other(7),
+                ObservationErrorClass::Honest,
+            ),
+        ] {
+            assert_eq!(expected, code.classification());
+        }
     }
 
     #[test]
     fn committee_fetch_plan_respects_membership_and_backoff() {
         let feed_id = feed_id("price_xor_usd");
         let validator_root = Hash::new(b"validator-set-root");
-        let providers = vec![
-            oracle("alice", "validators"),
-            oracle("bob", "validators"),
-            oracle("charlie", "validators"),
-        ];
+        let providers = oracles(&["alice", "bob", "charlie"]);
         let committee = derive_committee(
             &feed_id,
             FeedConfigVersion(1),
@@ -3258,7 +3296,7 @@ mod tests {
             &providers,
             NonZeroUsize::new(2).unwrap(),
         );
-        let request_hash = sample_request_hash();
+        let request_hash = sample_kit().connector_request.request_hash();
         let policy = FetchDiscipline {
             max_attempts: NonZeroUsize::new(3).unwrap(),
             base_backoff_slots: NonZeroU64::new(2).unwrap(),
@@ -3272,7 +3310,7 @@ mod tests {
         assert_eq!(vec![10, 13, 14], member_plan.attempts);
 
         // Non-member gets a denied plan.
-        let dave = oracle("dave", "validators");
+        let dave = oracle("dave");
         let dave_plan = plan_committee_fetches(&committee, &dave, 10, policy, &request_hash);
         assert!(!dave_plan.is_allowed());
         assert!(dave_plan.attempts.is_empty());
@@ -3280,9 +3318,7 @@ mod tests {
 
     #[test]
     fn aggregation_produces_success_and_outlier_flags() {
-        let config = sample_feed_config();
-        let request_hash = sample_request_hash();
-        let providers = sample_providers();
+        let (config, request_hash, providers, _) = aggregation_fixture(sample_kit());
         let observations = vec![
             observation_with_value(&providers[0], 1_002_500, 5),
             observation_with_value(&providers[1], 1_001_500, 5),
@@ -3315,12 +3351,10 @@ mod tests {
 
     #[test]
     fn aggregation_marks_outliers_and_rejects_when_all_filtered() {
-        let mut config = sample_feed_config();
+        let (mut config, request_hash, providers, _) = aggregation_fixture(sample_kit());
         config.outlier_policy = OutlierPolicy::Mad(350);
-        let carol = oracle("carol", "validators");
+        let carol = oracle("carol");
         config.providers.push(carol.clone());
-        let request_hash = sample_request_hash();
-        let providers = sample_providers();
         let observations = vec![
             observation_with_value(&providers[0], 1_000_000, 5),
             observation_with_value(&providers[1], 1_000_100, 5),
@@ -3358,10 +3392,8 @@ mod tests {
 
     #[test]
     fn aggregation_handles_errors_and_missing() {
-        let mut config = sample_feed_config();
+        let (mut config, request_hash, providers, _) = aggregation_fixture(sample_kit());
         config.max_error_rate_bps = 10_000;
-        let request_hash = sample_request_hash();
-        let providers = sample_providers();
         let errors_only = aggregate_observations(
             &config,
             10,
@@ -3392,16 +3424,15 @@ mod tests {
 
     #[test]
     fn social_follow_feed_requires_matching_hashed_values() {
-        let strict_config = sample_social_feed_config();
+        let (strict_config, request_hash, _, mut first) = aggregation_fixture(sample_social_kit());
         let mut tolerant_config = strict_config.clone();
         tolerant_config.outlier_policy = OutlierPolicy::Absolute(AbsoluteOutlier {
             max_delta: i128::MAX,
         });
         let uaid_value = ObservationValue::from_uaid(&sample_social_uaid());
 
-        let mut first = sample_social_observation();
         first.body.outcome = ObservationOutcome::Value(uaid_value);
-        first.body.request_hash = sample_social_request_hash();
+        first.body.request_hash = request_hash;
 
         let mut second = first.clone();
         second.body.provider_id = strict_config
@@ -3414,7 +3445,7 @@ mod tests {
         let output = aggregate_observations(
             &tolerant_config,
             15,
-            sample_social_request_hash(),
+            request_hash,
             second.body.provider_id.clone(),
             &[first.clone(), second.clone()],
         )
@@ -3437,7 +3468,7 @@ mod tests {
         let err = aggregate_observations(
             &strict_config,
             15,
-            sample_social_request_hash(),
+            request_hash,
             submitter,
             &[first, mismatched],
         )
@@ -3450,13 +3481,12 @@ mod tests {
 
     #[test]
     fn aggregation_rejects_mismatched_request_hash_and_scale() {
-        let config = sample_feed_config();
-        let mut observation = sample_observation();
+        let (config, request_hash, _, mut observation) = aggregation_fixture(sample_kit());
         observation.body.request_hash = Hash::new(b"other");
         let err = aggregate_observations(
             &config,
             10,
-            sample_request_hash(),
+            request_hash,
             observation.body.provider_id.clone(),
             &[observation.clone()],
         )
@@ -3466,7 +3496,7 @@ mod tests {
             OracleAggregationError::RequestHashMismatch { .. }
         ));
 
-        observation.body.request_hash = sample_request_hash();
+        observation.body.request_hash = request_hash;
         observation.body.outcome = ObservationOutcome::Value(ObservationValue::new(1_000, 4));
         let second_provider = config
             .providers
@@ -3477,7 +3507,7 @@ mod tests {
         let err = aggregate_observations(
             &config,
             10,
-            sample_request_hash(),
+            request_hash,
             observation.body.provider_id.clone(),
             &[observation, second],
         )
@@ -3490,13 +3520,12 @@ mod tests {
 
     #[test]
     fn aggregation_rejects_value_length_overflow() {
-        let mut config = sample_feed_config();
+        let (mut config, request_hash, providers, _) = aggregation_fixture(sample_kit());
         config.max_value_len = 4;
-        let provider = sample_providers()[0].clone();
+        let provider = providers[0].clone();
         let observation = observation_with_value(&provider, i128::MAX, 5);
-        let err =
-            aggregate_observations(&config, 10, sample_request_hash(), provider, &[observation])
-                .expect_err("value too long");
+        let err = aggregate_observations(&config, 10, request_hash, provider, &[observation])
+            .expect_err("value too long");
         assert!(matches!(err, OracleAggregationError::ValueTooLong { .. }));
     }
 
@@ -3536,7 +3565,7 @@ mod tests {
 
     #[test]
     fn connector_request_rejects_unredacted_sensitive_headers() {
-        let mut request = sample_connector_request();
+        let mut request = sample_kit().connector_request;
         request.headers.insert(
             "Authorization".to_string(),
             RedactedHeaderValue::Plain("Bearer abc".to_string()),
@@ -3578,158 +3607,30 @@ mod tests {
 
     #[test]
     #[cfg(feature = "json")]
-    #[allow(clippy::too_many_lines)]
     fn oracle_fixtures_round_trip() {
-        let expected_feed_config = sample_feed_config();
-        let expected_social_feed_config = sample_social_feed_config();
-        let expected_connector_request = sample_connector_request();
-        let expected_social_connector_request = sample_social_connector_request();
-        let expected_observation = sample_observation();
-        let expected_social_observation = sample_social_observation();
-        let expected_report = sample_report();
-        let expected_social_report = sample_social_report();
-        let expected_event = sample_feed_event();
-        let expected_social_event = sample_social_feed_event();
+        for (sources, expected) in FIXTURE_SOURCES
+            .into_iter()
+            .zip([sample_kit(), sample_social_kit()])
+        {
+            let decoded = decode_fixture_kit(sources);
+            if std::env::var_os("PRINT_SORACLES_FIXTURES").is_some() {
+                print_fixture_kit(sources.label, &expected);
+            }
+            assert_eq!(expected, decoded);
 
-        let feed_config: FeedConfig = json::from_str(include_str!(
-            "../../../../fixtures/oracle/feed_config_price_xor_usd.json"
-        ))
-        .expect("feed config fixture");
-        let social_feed_config: FeedConfig = json::from_str(include_str!(
-            "../../../../fixtures/oracle/feed_config_social_follow.json"
-        ))
-        .expect("social feed config fixture");
-        let connector_request: ConnectorRequest = json::from_str(include_str!(
-            "../../../../fixtures/oracle/connector_request_price_xor_usd.json"
-        ))
-        .expect("connector request fixture");
-        let social_connector_request: ConnectorRequest = json::from_str(include_str!(
-            "../../../../fixtures/oracle/connector_request_social_follow.json"
-        ))
-        .expect("social connector request fixture");
-        let observation: Observation = json::from_str(include_str!(
-            "../../../../fixtures/oracle/observation_price_xor_usd.json"
-        ))
-        .expect("observation fixture");
-        let social_observation: Observation = json::from_str(include_str!(
-            "../../../../fixtures/oracle/observation_social_follow.json"
-        ))
-        .expect("social observation fixture");
-        let report: Report = json::from_str(include_str!(
-            "../../../../fixtures/oracle/report_price_xor_usd.json"
-        ))
-        .expect("report fixture");
-        let social_report: Report = json::from_str(include_str!(
-            "../../../../fixtures/oracle/report_social_follow.json"
-        ))
-        .expect("social report fixture");
-        let event: FeedEvent = json::from_str(include_str!(
-            "../../../../fixtures/oracle/feed_event_price_xor_usd.json"
-        ))
-        .expect("feed event fixture");
-        let social_event: FeedEvent = json::from_str(include_str!(
-            "../../../../fixtures/oracle/feed_event_social_follow.json"
-        ))
-        .expect("social feed event fixture");
-
-        if std::env::var_os("PRINT_SORACLES_FIXTURES").is_some() {
-            println!("price_feed_config={}", pretty_json(&expected_feed_config));
-            println!(
-                "price_connector_request={}",
-                pretty_json(&expected_connector_request)
-            );
-            println!("price_observation={}", pretty_json(&expected_observation));
-            println!("price_report={}", pretty_json(&expected_report));
-            println!("price_event={}", pretty_json(&expected_event));
-            println!(
-                "social_feed_config={}",
-                pretty_json(&expected_social_feed_config)
-            );
-            println!(
-                "social_connector_request={}",
-                pretty_json(&expected_social_connector_request)
-            );
-            println!(
-                "social_observation={}",
-                pretty_json(&expected_social_observation)
-            );
-            println!("social_report={}", pretty_json(&expected_social_report));
-            println!("social_event={}", pretty_json(&expected_social_event));
+            let encoded = json::to_value(&decoded).expect("oracle kit encodes to JSON");
+            let round_trip: kits::OracleKit =
+                json::from_value(encoded).expect("oracle kit decodes from JSON");
+            assert_eq!(round_trip, decoded);
         }
-
-        assert_eq!(expected_feed_config, feed_config);
-        assert_eq!(expected_social_feed_config, social_feed_config);
-        assert_eq!(expected_connector_request, connector_request);
-        assert_eq!(expected_social_connector_request, social_connector_request);
-        assert_eq!(expected_observation, observation);
-        assert_eq!(expected_social_observation, social_observation);
-        assert_eq!(expected_report, report);
-        assert_eq!(expected_social_report, social_report);
-        assert_eq!(expected_event, event);
-        assert_eq!(expected_social_event, social_event);
-
-        let encoded_feed_config =
-            json::to_value(&feed_config).expect("feed config encodes to JSON");
-        let decoded_feed_config: FeedConfig =
-            json::from_value(encoded_feed_config.clone()).expect("feed config decodes from JSON");
-        assert_eq!(decoded_feed_config, feed_config);
-
-        let encoded_observation =
-            json::to_value(&observation).expect("observation encodes to JSON");
-        let decoded_observation: Observation =
-            json::from_value(encoded_observation.clone()).expect("observation decodes from JSON");
-        assert_eq!(decoded_observation, observation);
-
-        let encoded_report = json::to_value(&report).expect("report encodes to JSON");
-        let decoded_report: Report =
-            json::from_value(encoded_report.clone()).expect("report decodes from JSON");
-        assert_eq!(decoded_report, report);
-
-        let encoded_event = json::to_value(&event).expect("event encodes to JSON");
-        let decoded_event: FeedEvent =
-            json::from_value(encoded_event.clone()).expect("event decodes from JSON");
-        assert_eq!(decoded_event, event);
-
-        let encoded_social_feed_config =
-            json::to_value(&social_feed_config).expect("social feed config encodes to JSON");
-        let decoded_social_feed_config: FeedConfig =
-            json::from_value(encoded_social_feed_config.clone())
-                .expect("social feed config decodes from JSON");
-        assert_eq!(decoded_social_feed_config, social_feed_config);
-
-        let encoded_social_observation =
-            json::to_value(&social_observation).expect("social observation encodes to JSON");
-        let decoded_social_observation: Observation =
-            json::from_value(encoded_social_observation.clone())
-                .expect("social observation decodes from JSON");
-        assert_eq!(decoded_social_observation, social_observation);
-
-        let encoded_social_report =
-            json::to_value(&social_report).expect("social report encodes to JSON");
-        let decoded_social_report: Report =
-            json::from_value(encoded_social_report.clone()).expect("social report decodes");
-        assert_eq!(decoded_social_report, social_report);
-
-        let encoded_social_event =
-            json::to_value(&social_event).expect("social event encodes to JSON");
-        let decoded_social_event: FeedEvent =
-            json::from_value(encoded_social_event.clone()).expect("social event decodes");
-        assert_eq!(decoded_social_event, social_event);
-
-        let encoded_social_connector =
-            json::to_value(&social_connector_request).expect("social connector encodes to JSON");
-        let decoded_social_connector: ConnectorRequest =
-            json::from_value(encoded_social_connector.clone())
-                .expect("social connector decodes from JSON");
-        assert_eq!(decoded_social_connector, social_connector_request);
     }
 
     #[test]
     #[cfg(feature = "json")]
     fn social_oracle_fixtures_preserve_observation_links() {
-        let observation = sample_social_observation();
-        let report = sample_social_report();
-        let event = sample_social_feed_event();
+        let observation = first_observation(sample_social_kit());
+        let report = sample_social_kit().report;
+        let event = sample_social_kit().feed_event;
         let observation_hash = observation.hash();
         let report_entry = report
             .body
@@ -3835,51 +3736,28 @@ mod tests {
         let medium = nonzero!(2_usize);
         let high = nonzero!(3_usize);
 
-        assert_eq!(
-            OracleChangeClass::Low.required_votes(low, medium, high),
-            low
-        );
-        assert_eq!(
-            OracleChangeClass::Medium.required_votes(low, medium, high),
-            medium
-        );
-        assert_eq!(
-            OracleChangeClass::High.required_votes(low, medium, high),
-            high
-        );
+        for (class, expected) in [
+            (OracleChangeClass::Low, low),
+            (OracleChangeClass::Medium, medium),
+            (OracleChangeClass::High, high),
+        ] {
+            assert_eq!(class.required_votes(low, medium, high), expected);
+        }
     }
 
     #[test]
     fn oracle_change_current_stage_tracks_progression() {
         let mut proposal = OracleChangeProposal {
             id: OracleChangeId(Hash::new(b"proposal")),
-            feed: sample_feed_config(),
+            feed: sample_kit().feed_config,
             class: OracleChangeClass::Medium,
             payload_hash: Hash::new(b"payload"),
-            proposer: oracle("alice", "validators"),
+            proposer: oracle("alice"),
             created_at: 5,
             evidence: Vec::new(),
             stages: vec![
-                OracleChangeStageRecord {
-                    stage: OracleChangeStage::Intake,
-                    approvals: BTreeSet::new(),
-                    rejections: BTreeSet::new(),
-                    evidence: Vec::new(),
-                    started_at: Some(5),
-                    deadline: Some(7),
-                    completed_at: None,
-                    failure: None,
-                },
-                OracleChangeStageRecord {
-                    stage: OracleChangeStage::RulesCommittee,
-                    approvals: BTreeSet::new(),
-                    rejections: BTreeSet::new(),
-                    evidence: Vec::new(),
-                    started_at: None,
-                    deadline: None,
-                    completed_at: None,
-                    failure: None,
-                },
+                change_stage(OracleChangeStage::Intake, Some(5), Some(7)),
+                change_stage(OracleChangeStage::RulesCommittee, None, None),
             ],
             status: OracleChangeStatus::Pending,
         };

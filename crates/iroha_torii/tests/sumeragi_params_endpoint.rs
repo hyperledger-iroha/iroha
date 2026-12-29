@@ -2,8 +2,7 @@
 //! Router-level test for GET /v1/sumeragi/params
 
 #[cfg(feature = "telemetry")]
-#[path = "fixtures.rs"]
-mod fixtures;
+use crate::fixtures;
 
 #[cfg(feature = "telemetry")]
 use axum::{
@@ -15,7 +14,7 @@ use http_body_util::BodyExt as _;
 #[cfg(feature = "telemetry")]
 use iroha_config::{
     client_api::ConfigGetDTO,
-    parameters::actual::{ConfidentialGas, Root, TelemetryProfile},
+    parameters::actual::{ConfidentialGas, Root},
 };
 #[cfg(feature = "telemetry")]
 use tower::ServiceExt as _;
@@ -29,40 +28,22 @@ struct ToriiTestHarness {
 
 #[cfg(feature = "telemetry")]
 fn torii_test_harness(cfg: Root) -> ToriiTestHarness {
-    let (kiso, kiso_child) = iroha_core::kiso::KisoHandle::start(cfg.clone());
-    let kura = iroha_core::kura::Kura::blank_kura_for_testing();
-    let state = std::sync::Arc::new(iroha_core::state::State::new_for_testing(
+    let (app, _state, kiso_child) = fixtures::app_with_world(
+        &cfg,
         iroha_core::state::World::default(),
-        kura.clone(),
-        iroha_core::query::store::LiveQueryStore::start_test(),
-    ));
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let events: iroha_core::EventsSender = tokio::sync::broadcast::channel(1).0;
-    let queue = std::sync::Arc::new(iroha_core::queue::Queue::from_config(queue_cfg, events));
-    let (_peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
-    let telemetry_handle =
-        iroha_torii::MaybeTelemetry::for_tests().map_gate(TelemetryProfile::Full);
-
-    let torii = iroha_torii::Torii::new_with_handle(
-        iroha_data_model::ChainId::from("test-chain"),
-        kiso,
-        cfg.torii.clone(),
-        queue,
-        tokio::sync::broadcast::channel(1).0,
-        iroha_core::query::store::LiveQueryStore::start_test(),
-        kura,
-        state,
-        cfg.common.key_pair.clone(),
-        iroha_torii::OnlinePeersProvider::new(peers_rx),
-        None,
-        telemetry_handle,
+        fixtures::TestTelemetry::Full,
     );
 
     ToriiTestHarness {
         cfg,
-        app: torii.api_router_for_tests(),
+        app,
         _kiso_child: kiso_child,
     }
+}
+
+#[cfg(feature = "telemetry")]
+fn default_harness() -> ToriiTestHarness {
+    torii_test_harness(iroha_torii::test_utils::mk_minimal_root_cfg())
 }
 
 #[cfg(feature = "telemetry")]
@@ -98,6 +79,18 @@ async fn get_sumeragi_params(
         .oneshot(builder.body(Body::empty()).unwrap())
         .await
         .unwrap()
+}
+
+#[cfg(feature = "telemetry")]
+async fn assert_rejected_accept(
+    harness: &ToriiTestHarness,
+    accept: &'static str,
+    expected_detail: &str,
+) {
+    let response = get_sumeragi_params(harness, Some(accept)).await;
+    assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
+    let body = collect_body(response).await;
+    assert!(String::from_utf8_lossy(&body).contains(expected_detail));
 }
 
 #[cfg(feature = "telemetry")]
@@ -195,10 +188,64 @@ fn signed_post_configuration(
 }
 
 #[cfg(feature = "telemetry")]
+async fn post_configuration(
+    harness: &ToriiTestHarness,
+    body_bytes: Vec<u8>,
+    signature_body_bytes: &[u8],
+    content_type: &'static str,
+) -> axum::response::Response {
+    let req = signed_post_configuration(harness, body_bytes, signature_body_bytes, content_type);
+    harness.app.clone().oneshot(req).await.unwrap()
+}
+
+#[cfg(feature = "telemetry")]
+async fn post_configuration_signed_over_body(
+    harness: &ToriiTestHarness,
+    body_bytes: Vec<u8>,
+    content_type: &'static str,
+) -> axum::response::Response {
+    let signed_body = body_bytes.clone();
+    post_configuration(harness, body_bytes, &signed_body, content_type).await
+}
+
+#[cfg(feature = "telemetry")]
+async fn configuration_dto(harness: &ToriiTestHarness) -> ConfigGetDTO {
+    let response = signed_get_configuration(harness).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    norito::json::from_slice(&collect_body(response).await).unwrap()
+}
+
+#[cfg(feature = "telemetry")]
+async fn assert_json_error(
+    response: axum::response::Response,
+    expected_status: StatusCode,
+    expected_code: &str,
+) {
+    assert_eq!(response.status(), expected_status);
+    let body = collect_body(response).await;
+    let value: norito::json::Value = norito::json::from_slice(&body).unwrap();
+    assert_eq!(
+        value.get("code").and_then(norito::json::Value::as_str),
+        Some(expected_code)
+    );
+}
+
+#[cfg(feature = "telemetry")]
+async fn assert_rejected_update_preserves_gas(harness: &ToriiTestHarness, body_bytes: Vec<u8>) {
+    let initial_gas = harness.cfg.confidential.gas;
+    let response =
+        post_configuration_signed_over_body(harness, body_bytes, "application/json").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_confidential_gas_matches(
+        configuration_dto(harness).await.confidential_gas,
+        initial_gas,
+    );
+}
+
+#[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn sumeragi_params_endpoint_shape() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let harness = torii_test_harness(cfg);
+    let harness = default_harness();
 
     let resp = get_sumeragi_params(&harness, None).await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -221,8 +268,7 @@ async fn sumeragi_params_endpoint_shape() {
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn sumeragi_params_endpoint_honors_norito_accept_header() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let harness = torii_test_harness(cfg);
+    let harness = default_harness();
 
     let resp = get_sumeragi_params(&harness, Some("application/x-norito")).await;
 
@@ -238,8 +284,7 @@ async fn sumeragi_params_endpoint_honors_norito_accept_header() {
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn sumeragi_params_endpoint_prefers_json_when_quality_is_higher() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let harness = torii_test_harness(cfg);
+    let harness = default_harness();
 
     let resp = get_sumeragi_params(
         &harness,
@@ -257,8 +302,7 @@ async fn sumeragi_params_endpoint_prefers_json_when_quality_is_higher() {
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn sumeragi_params_endpoint_prefers_norito_on_equal_quality() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let harness = torii_test_harness(cfg);
+    let harness = default_harness();
 
     let resp = get_sumeragi_params(
         &harness,
@@ -278,8 +322,7 @@ async fn sumeragi_params_endpoint_prefers_norito_on_equal_quality() {
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn sumeragi_params_endpoint_treats_wildcard_accept_as_json() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let harness = torii_test_harness(cfg);
+    let harness = default_harness();
 
     let resp = get_sumeragi_params(&harness, Some("*/*")).await;
 
@@ -293,54 +336,36 @@ async fn sumeragi_params_endpoint_treats_wildcard_accept_as_json() {
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn sumeragi_params_endpoint_rejects_zero_quality_supported_formats() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let harness = torii_test_harness(cfg);
+    let harness = default_harness();
 
-    let resp = get_sumeragi_params(
+    assert_rejected_accept(
         &harness,
-        Some("application/json;q=0, application/x-norito;q=0"),
+        "application/json;q=0, application/x-norito;q=0",
+        "unsupported Accept header",
     )
     .await;
-
-    assert_eq!(resp.status(), StatusCode::NOT_ACCEPTABLE);
-    let body = collect_body(resp).await;
-    let text = String::from_utf8_lossy(&body);
-    assert!(text.contains("unsupported Accept header"));
 }
 
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn sumeragi_params_endpoint_rejects_invalid_accept_quality() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let harness = torii_test_harness(cfg);
+    let harness = default_harness();
 
-    let resp = get_sumeragi_params(&harness, Some("application/json;q=bogus")).await;
-
-    assert_eq!(resp.status(), StatusCode::NOT_ACCEPTABLE);
-    let body = collect_body(resp).await;
-    let text = String::from_utf8_lossy(&body);
-    assert!(text.contains("invalid q-value"));
+    assert_rejected_accept(&harness, "application/json;q=bogus", "invalid q-value").await;
 }
 
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn sumeragi_params_endpoint_rejects_unsupported_accept_header() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let harness = torii_test_harness(cfg);
+    let harness = default_harness();
 
-    let resp = get_sumeragi_params(&harness, Some("text/plain")).await;
-
-    assert_eq!(resp.status(), StatusCode::NOT_ACCEPTABLE);
-    let body = collect_body(resp).await;
-    let text = String::from_utf8_lossy(&body);
-    assert!(text.contains("unsupported Accept header"));
+    assert_rejected_accept(&harness, "text/plain", "unsupported Accept header").await;
 }
 
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn configuration_endpoint_includes_confidential_gas() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let harness = torii_test_harness(cfg);
+    let harness = default_harness();
 
     let resp = signed_get_configuration(&harness).await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -364,8 +389,7 @@ async fn configuration_endpoint_includes_confidential_gas() {
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn configuration_endpoint_rejects_unsigned_requests() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let harness = torii_test_harness(cfg);
+    let harness = default_harness();
 
     let resp = harness
         .app
@@ -378,20 +402,13 @@ async fn configuration_endpoint_rejects_unsigned_requests() {
         .await
         .unwrap();
 
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    let body = collect_body(resp).await;
-    let v: norito::json::Value = norito::json::from_slice(&body).unwrap();
-    assert_eq!(
-        v.get("code").and_then(norito::json::Value::as_str),
-        Some("operator_signature_missing")
-    );
+    assert_json_error(resp, StatusCode::UNAUTHORIZED, "operator_signature_missing").await;
 }
 
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn configuration_endpoint_rejects_replayed_operator_signature() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let harness = torii_test_harness(cfg);
+    let harness = default_harness();
     let signed = fixtures::operator_signed_request(
         &harness.cfg.common.key_pair,
         Request::builder()
@@ -412,20 +429,13 @@ async fn configuration_endpoint_rejects_replayed_operator_signature() {
     *replay.headers_mut() = replay_headers;
     let resp = harness.app.clone().oneshot(replay).await.unwrap();
 
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    let body = collect_body(resp).await;
-    let v: norito::json::Value = norito::json::from_slice(&body).unwrap();
-    assert_eq!(
-        v.get("code").and_then(norito::json::Value::as_str),
-        Some("operator_signature_replay")
-    );
+    assert_json_error(resp, StatusCode::UNAUTHORIZED, "operator_signature_replay").await;
 }
 
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn configuration_endpoint_rejects_non_node_operator_key() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let harness = torii_test_harness(cfg);
+    let harness = default_harness();
     let outsider = checked_configuration_outsider_fixture();
     let req = fixtures::operator_signed_request(
         &outsider,
@@ -438,20 +448,13 @@ async fn configuration_endpoint_rejects_non_node_operator_key() {
 
     let resp = harness.app.clone().oneshot(req).await.unwrap();
 
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    let body = collect_body(resp).await;
-    let v: norito::json::Value = norito::json::from_slice(&body).unwrap();
-    assert_eq!(
-        v.get("code").and_then(norito::json::Value::as_str),
-        Some("operator_key_not_allowed")
-    );
+    assert_json_error(resp, StatusCode::FORBIDDEN, "operator_key_not_allowed").await;
 }
 
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn configuration_endpoint_rejects_invalid_operator_timestamp_header() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let harness = torii_test_harness(cfg);
+    let harness = default_harness();
     let mut req = fixtures::operator_signed_request(
         &harness.cfg.common.key_pair,
         Request::builder()
@@ -467,20 +470,13 @@ async fn configuration_endpoint_rejects_invalid_operator_timestamp_header() {
 
     let resp = harness.app.clone().oneshot(req).await.unwrap();
 
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let body = collect_body(resp).await;
-    let v: norito::json::Value = norito::json::from_slice(&body).unwrap();
-    assert_eq!(
-        v.get("code").and_then(norito::json::Value::as_str),
-        Some("operator_signature_invalid")
-    );
+    assert_json_error(resp, StatusCode::BAD_REQUEST, "operator_signature_invalid").await;
 }
 
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn configuration_endpoint_accepts_query_when_signature_covers_query() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let harness = torii_test_harness(cfg);
+    let harness = default_harness();
     let req = fixtures::operator_signed_request(
         &harness.cfg.common.key_pair,
         Request::builder()
@@ -501,8 +497,7 @@ async fn configuration_endpoint_accepts_query_when_signature_covers_query() {
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn configuration_endpoint_rejects_signature_bound_to_different_query() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let harness = torii_test_harness(cfg);
+    let harness = default_harness();
     let signed = fixtures::operator_signed_request(
         &harness.cfg.common.key_pair,
         Request::builder()
@@ -519,20 +514,13 @@ async fn configuration_endpoint_rejects_signature_bound_to_different_query() {
 
     let resp = harness.app.clone().oneshot(mismatched).await.unwrap();
 
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    let body = collect_body(resp).await;
-    let v: norito::json::Value = norito::json::from_slice(&body).unwrap();
-    assert_eq!(
-        v.get("code").and_then(norito::json::Value::as_str),
-        Some("operator_signature_bad")
-    );
+    assert_json_error(resp, StatusCode::UNAUTHORIZED, "operator_signature_bad").await;
 }
 
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn configuration_endpoint_rejects_signature_bound_to_different_method() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let harness = torii_test_harness(cfg);
+    let harness = default_harness();
     let signed = fixtures::operator_signed_request(
         &harness.cfg.common.key_pair,
         Request::builder()
@@ -551,20 +539,13 @@ async fn configuration_endpoint_rejects_signature_bound_to_different_method() {
 
     let resp = harness.app.clone().oneshot(mismatched).await.unwrap();
 
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    let body = collect_body(resp).await;
-    let v: norito::json::Value = norito::json::from_slice(&body).unwrap();
-    assert_eq!(
-        v.get("code").and_then(norito::json::Value::as_str),
-        Some("operator_signature_bad")
-    );
+    assert_json_error(resp, StatusCode::UNAUTHORIZED, "operator_signature_bad").await;
 }
 
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn configuration_endpoint_unversioned_path_is_not_registered() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let harness = torii_test_harness(cfg);
+    let harness = default_harness();
     let req = fixtures::operator_signed_request(
         &harness.cfg.common.key_pair,
         Request::builder()
@@ -605,62 +586,41 @@ async fn configuration_endpoint_uses_configured_confidential_gas_values() {
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn configuration_endpoint_rejects_confidential_gas_update_via_post() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let initial_gas = cfg.confidential.gas;
-    let harness = torii_test_harness(cfg);
-    let updated = ConfidentialGas {
-        proof_base: 101,
-        per_public_input: 202,
-        per_proof_byte: 303,
-        per_nullifier: 404,
-        per_commitment: 505,
-    };
-    let body_bytes = configuration_update_body(updated);
-    let req = signed_post_configuration(
+    let harness = default_harness();
+    assert_rejected_update_preserves_gas(
         &harness,
-        body_bytes.clone(),
-        &body_bytes,
-        "application/json",
-    );
-
-    let resp = harness.app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-
-    let resp = signed_get_configuration(&harness).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = collect_body(resp).await;
-    let dto: ConfigGetDTO = norito::json::from_slice(&body).unwrap();
-    assert_confidential_gas_matches(dto.confidential_gas, initial_gas);
+        configuration_update_body(ConfidentialGas {
+            proof_base: 101,
+            per_public_input: 202,
+            per_proof_byte: 303,
+            per_nullifier: 404,
+            per_commitment: 505,
+        }),
+    )
+    .await;
 }
 
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn configuration_endpoint_accepts_vendor_json_content_type() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let harness = torii_test_harness(cfg);
-    let body_bytes = configuration_update_with_logger_level_body("DEBUG");
-    let req = signed_post_configuration(
+    let harness = default_harness();
+    let resp = post_configuration_signed_over_body(
         &harness,
-        body_bytes.clone(),
-        &body_bytes,
+        configuration_update_with_logger_level_body("DEBUG"),
         "application/merge-patch+json",
-    );
-
-    let resp = harness.app.clone().oneshot(req).await.unwrap();
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
-
-    let resp = signed_get_configuration(&harness).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = collect_body(resp).await;
-    let dto: ConfigGetDTO = norito::json::from_slice(&body).unwrap();
-    assert_eq!(dto.logger.level, iroha_data_model::Level::DEBUG);
+    assert_eq!(
+        configuration_dto(&harness).await.logger.level,
+        iroha_data_model::Level::DEBUG
+    );
 }
 
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn configuration_endpoint_accepts_json_update_without_content_type() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let harness = torii_test_harness(cfg);
+    let harness = default_harness();
     let body_bytes = configuration_update_with_logger_level_body("DEBUG");
     let req = fixtures::operator_signed_request(
         &harness.cfg.common.key_pair,
@@ -675,42 +635,33 @@ async fn configuration_endpoint_accepts_json_update_without_content_type() {
     let resp = harness.app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
 
-    let resp = signed_get_configuration(&harness).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = collect_body(resp).await;
-    let dto: ConfigGetDTO = norito::json::from_slice(&body).unwrap();
-    assert_eq!(dto.logger.level, iroha_data_model::Level::DEBUG);
-}
-
-#[cfg(feature = "telemetry")]
-#[tokio::test]
-async fn configuration_endpoint_rejects_post_body_tampering() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let harness = torii_test_harness(cfg);
-    let signed = configuration_update_with_logger_level_body("INFO");
-    let tampered = configuration_update_with_logger_level_body("DEBUG");
-    let req = signed_post_configuration(&harness, tampered, &signed, "application/json");
-
-    let resp = harness.app.clone().oneshot(req).await.unwrap();
-
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    let body = collect_body(resp).await;
-    let v: norito::json::Value = norito::json::from_slice(&body).unwrap();
     assert_eq!(
-        v.get("code").and_then(norito::json::Value::as_str),
-        Some("operator_signature_bad")
+        configuration_dto(&harness).await.logger.level,
+        iroha_data_model::Level::DEBUG
     );
 }
 
 #[cfg(feature = "telemetry")]
 #[tokio::test]
-async fn configuration_endpoint_rejects_signed_non_json_content_type() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let harness = torii_test_harness(cfg);
-    let body_bytes = configuration_update_with_logger_level_body("INFO");
-    let req = signed_post_configuration(&harness, body_bytes.clone(), &body_bytes, "text/plain");
+async fn configuration_endpoint_rejects_post_body_tampering() {
+    let harness = default_harness();
+    let signed = configuration_update_with_logger_level_body("INFO");
+    let tampered = configuration_update_with_logger_level_body("DEBUG");
+    let resp = post_configuration(&harness, tampered, &signed, "application/json").await;
 
-    let resp = harness.app.clone().oneshot(req).await.unwrap();
+    assert_json_error(resp, StatusCode::UNAUTHORIZED, "operator_signature_bad").await;
+}
+
+#[cfg(feature = "telemetry")]
+#[tokio::test]
+async fn configuration_endpoint_rejects_signed_non_json_content_type() {
+    let harness = default_harness();
+    let resp = post_configuration_signed_over_body(
+        &harness,
+        configuration_update_with_logger_level_body("INFO"),
+        "text/plain",
+    )
+    .await;
 
     assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 }
@@ -718,101 +669,42 @@ async fn configuration_endpoint_rejects_signed_non_json_content_type() {
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn configuration_endpoint_rejects_update_without_required_logger() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let initial_gas = cfg.confidential.gas;
-    let harness = torii_test_harness(cfg);
-    let body_bytes = configuration_update_without_logger_body();
-    let req = signed_post_configuration(
-        &harness,
-        body_bytes.clone(),
-        &body_bytes,
-        "application/json",
-    );
-
-    let resp = harness.app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-
-    let resp = signed_get_configuration(&harness).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = collect_body(resp).await;
-    let dto: ConfigGetDTO = norito::json::from_slice(&body).unwrap();
-    assert_confidential_gas_matches(dto.confidential_gas, initial_gas);
+    let harness = default_harness();
+    assert_rejected_update_preserves_gas(&harness, configuration_update_without_logger_body())
+        .await;
 }
 
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn configuration_endpoint_rejects_invalid_logger_level_and_preserves_gas() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let initial_gas = cfg.confidential.gas;
-    let harness = torii_test_harness(cfg);
-    let body_bytes = configuration_update_with_logger_level_body("VERBOSE");
-    let req = signed_post_configuration(
+    let harness = default_harness();
+    assert_rejected_update_preserves_gas(
         &harness,
-        body_bytes.clone(),
-        &body_bytes,
-        "application/json",
-    );
-
-    let resp = harness.app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-
-    let resp = signed_get_configuration(&harness).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = collect_body(resp).await;
-    let dto: ConfigGetDTO = norito::json::from_slice(&body).unwrap();
-    assert_confidential_gas_matches(dto.confidential_gas, initial_gas);
+        configuration_update_with_logger_level_body("VERBOSE"),
+    )
+    .await;
 }
 
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn configuration_endpoint_rejects_incomplete_confidential_gas_and_preserves_state() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let initial_gas = cfg.confidential.gas;
-    let harness = torii_test_harness(cfg);
-    let body_bytes = configuration_update_missing_per_commitment_body(ConfidentialGas {
-        proof_base: 31,
-        per_public_input: 32,
-        per_proof_byte: 33,
-        per_nullifier: 34,
-        per_commitment: 35,
-    });
-    let req = signed_post_configuration(
+    let harness = default_harness();
+    assert_rejected_update_preserves_gas(
         &harness,
-        body_bytes.clone(),
-        &body_bytes,
-        "application/json",
-    );
-
-    let resp = harness.app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-
-    let resp = signed_get_configuration(&harness).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = collect_body(resp).await;
-    let dto: ConfigGetDTO = norito::json::from_slice(&body).unwrap();
-    assert_confidential_gas_matches(dto.confidential_gas, initial_gas);
+        configuration_update_missing_per_commitment_body(ConfidentialGas {
+            proof_base: 31,
+            per_public_input: 32,
+            per_proof_byte: 33,
+            per_nullifier: 34,
+            per_commitment: 35,
+        }),
+    )
+    .await;
 }
 
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn configuration_endpoint_rejects_malformed_json_update() {
-    let cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let initial_gas = cfg.confidential.gas;
-    let harness = torii_test_harness(cfg);
-    let body_bytes = b"{".to_vec();
-    let req = signed_post_configuration(
-        &harness,
-        body_bytes.clone(),
-        &body_bytes,
-        "application/json",
-    );
-
-    let resp = harness.app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-
-    let resp = signed_get_configuration(&harness).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = collect_body(resp).await;
-    let dto: ConfigGetDTO = norito::json::from_slice(&body).unwrap();
-    assert_confidential_gas_matches(dto.confidential_gas, initial_gas);
+    let harness = default_harness();
+    assert_rejected_update_preserves_gas(&harness, b"{".to_vec()).await;
 }

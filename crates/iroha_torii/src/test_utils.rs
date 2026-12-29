@@ -67,16 +67,6 @@ fn checked_random_keypair_with_algorithm(
     })
 }
 
-/// Parameters for invoking a contract within Torii integration tests.
-pub struct ContractCallOptions<'a> {
-    /// Explicit entry point function to call on the contract.
-    pub entrypoint: &'a str,
-    /// Serialized JSON payload passed to the contract call.
-    pub payload: Option<&'a norito::json::Value>,
-    /// Upper bound on gas consumption for the call.
-    pub gas_limit: u64,
-}
-
 /// Parameters for invoking a read-only contract view within Torii integration tests.
 pub struct ContractViewOptions<'a> {
     /// Explicit entry point function to execute.
@@ -563,33 +553,6 @@ pub fn enqueue_locally_signed_contract_deployment_with_subject_permissions(
         hex::encode(verified.code_hash.as_ref()),
         hex::encode(verified.abi_hash.as_ref()),
     )
-}
-
-/// Build JSON string for contract call request body.
-pub fn contract_call_request_json(
-    account: &AccountId,
-    private_key: &ExposedPrivateKey,
-    contract_address: &str,
-    options: ContractCallOptions<'_>,
-) -> String {
-    let mut entries = vec![
-        crate::json_entry("authority", account.clone()),
-        crate::json_entry("private_key", private_key.to_string()),
-        crate::json_entry("contract_address", contract_address),
-    ];
-    entries.push(crate::json_entry("entrypoint", options.entrypoint));
-    if let Some(value) = options.payload {
-        entries.push(crate::json_entry("payload", value.clone()));
-    }
-    entries.push(crate::json_entry(
-        "fee_payment",
-        iroha_data_model::transaction::FeePaymentIntent::authority(
-            Vec::new(),
-            NonZeroU64::new(options.gas_limit),
-        ),
-    ));
-    let value = crate::json_object(entries);
-    norito::json::to_json(&value).expect("serialize contract call request")
 }
 
 /// Build JSON string for contract view request body.

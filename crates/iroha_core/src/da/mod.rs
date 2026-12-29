@@ -1647,6 +1647,64 @@ mod tests {
         }
     }
 
+    fn nexus_with_stale_geometry(alias: &str) -> (LaneId, Nexus) {
+        let stale_lane = LaneId::new(1);
+        let authoritative_catalog = lane_catalog_with(vec![ModelLaneConfig::default()]);
+        let stale_geometry_catalog = lane_catalog_with(vec![
+            ModelLaneConfig::default(),
+            ModelLaneConfig {
+                id: stale_lane,
+                alias: alias.to_owned(),
+                ..ModelLaneConfig::default()
+            },
+        ]);
+        let mut nexus = nexus_with_catalog(authoritative_catalog);
+        nexus.lane_config = LaneConfig::from_catalog(&stale_geometry_catalog);
+        (stale_lane, nexus)
+    }
+
+    fn autoscale_lane(alias: &str, created_height: &str) -> (LaneId, ModelLaneConfig) {
+        let lane = LaneId::new(1);
+        let mut config = ModelLaneConfig {
+            id: lane,
+            alias: alias.to_owned(),
+            ..ModelLaneConfig::default()
+        };
+        config
+            .metadata
+            .insert(AUTOSCALE_META_MANAGED.to_owned(), "true".to_owned());
+        config.metadata.insert(
+            AUTOSCALE_META_CREATED_HEIGHT.to_owned(),
+            created_height.to_owned(),
+        );
+        (lane, config)
+    }
+
+    fn autoscale_enabled_nexus(lane: ModelLaneConfig) -> Nexus {
+        let lane_catalog = lane_catalog_with(vec![ModelLaneConfig::default(), lane]);
+        let mut nexus = nexus_with_catalog(lane_catalog);
+        nexus.autoscale.enabled = true;
+        nexus.autoscale.min_lanes = NonZeroU32::new(1).expect("nonzero min lanes");
+        nexus.autoscale.max_lanes = NonZeroU32::new(3).expect("nonzero max lanes");
+        nexus
+    }
+
+    fn pin_intent_bundle(
+        lane: LaneId,
+        storage_ticket: u8,
+        manifest_hash: u8,
+    ) -> iroha_data_model::da::pin_intent::DaPinIntentBundle {
+        iroha_data_model::da::pin_intent::DaPinIntentBundle::new(vec![
+            iroha_data_model::da::pin_intent::DaPinIntent::new(
+                lane,
+                1,
+                1,
+                StorageTicketId::new([storage_ticket; 32]),
+                iroha_data_model::sorafs::pin_registry::ManifestDigest::new([manifest_hash; 32]),
+            ),
+        ])
+    }
+
     fn attach_valid_autoscale_drain_state(lane: &mut ModelLaneConfig, close_global_height: u64) {
         let keypair =
             KeyPair::try_from_seed(b"da-policy-drain-validator".to_vec(), Algorithm::BlsNormal)
@@ -1700,6 +1758,31 @@ mod tests {
         )
     }
 
+    fn merkle_record_pair(
+        second_sequence: u64,
+        second_manifest: u8,
+        second_ticket: u8,
+    ) -> (DaCommitmentRecord, DaCommitmentRecord) {
+        let first = merkle_record(0);
+        let mut second = first.clone();
+        second.sequence = second_sequence;
+        second.manifest_hash =
+            iroha_data_model::sorafs::pin_registry::ManifestDigest::new([second_manifest; 32]);
+        second.storage_ticket = StorageTicketId::new([second_ticket; 32]);
+        (first, second)
+    }
+
+    fn duplicate_commitment_error(
+        second_sequence: u64,
+        second_manifest: u8,
+        second_ticket: u8,
+    ) -> DaCommitmentValidationError {
+        let lane_config = lane_config_with(vec![ModelLaneConfig::default()]);
+        let (first, second) = merkle_record_pair(second_sequence, second_manifest, second_ticket);
+        let bundle = DaCommitmentBundle::new(vec![first, second]);
+        validate_commitment_bundle(&bundle, &lane_config).expect_err("duplicate must fail")
+    }
+
     #[test]
     fn proof_policies_reflect_lane_config() {
         let lane_a = ModelLaneConfig {
@@ -1735,18 +1818,7 @@ mod tests {
 
     #[test]
     fn active_proof_policy_bundle_ignores_stale_geometry_for_removed_catalog_lane() {
-        let stale_lane = LaneId::new(1);
-        let authoritative_catalog = lane_catalog_with(vec![ModelLaneConfig::default()]);
-        let stale_geometry_catalog = lane_catalog_with(vec![
-            ModelLaneConfig::default(),
-            ModelLaneConfig {
-                id: stale_lane,
-                alias: "stale-da".to_owned(),
-                ..ModelLaneConfig::default()
-            },
-        ]);
-        let mut nexus = nexus_with_catalog(authoritative_catalog);
-        nexus.lane_config = LaneConfig::from_catalog(&stale_geometry_catalog);
+        let (stale_lane, nexus) = nexus_with_stale_geometry("stale-da");
         assert!(
             nexus.lane_config.entry(stale_lane).is_some(),
             "test must seed derived geometry for the removed lane"
@@ -1771,18 +1843,7 @@ mod tests {
 
     #[test]
     fn validate_commitment_bundle_against_nexus_rejects_stale_geometry_lane() {
-        let stale_lane = LaneId::new(1);
-        let authoritative_catalog = lane_catalog_with(vec![ModelLaneConfig::default()]);
-        let stale_geometry_catalog = lane_catalog_with(vec![
-            ModelLaneConfig::default(),
-            ModelLaneConfig {
-                id: stale_lane,
-                alias: "stale-da-commitment".to_owned(),
-                ..ModelLaneConfig::default()
-            },
-        ]);
-        let mut nexus = nexus_with_catalog(authoritative_catalog);
-        nexus.lane_config = LaneConfig::from_catalog(&stale_geometry_catalog);
+        let (stale_lane, nexus) = nexus_with_stale_geometry("stale-da-commitment");
         let bundle = DaCommitmentBundle::new(vec![merkle_record(stale_lane.as_u32())]);
 
         let err = validate_commitment_bundle_against_nexus(&bundle, &nexus)
@@ -1797,27 +1858,8 @@ mod tests {
 
     #[test]
     fn validate_pin_intent_bundle_against_nexus_rejects_stale_geometry_lane() {
-        let stale_lane = LaneId::new(1);
-        let authoritative_catalog = lane_catalog_with(vec![ModelLaneConfig::default()]);
-        let stale_geometry_catalog = lane_catalog_with(vec![
-            ModelLaneConfig::default(),
-            ModelLaneConfig {
-                id: stale_lane,
-                alias: "stale-da-intent".to_owned(),
-                ..ModelLaneConfig::default()
-            },
-        ]);
-        let mut nexus = nexus_with_catalog(authoritative_catalog);
-        nexus.lane_config = LaneConfig::from_catalog(&stale_geometry_catalog);
-        let bundle = iroha_data_model::da::pin_intent::DaPinIntentBundle::new(vec![
-            iroha_data_model::da::pin_intent::DaPinIntent::new(
-                stale_lane,
-                1,
-                1,
-                StorageTicketId::new([0xCD; 32]),
-                iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0xAB; 32]),
-            ),
-        ]);
+        let (stale_lane, nexus) = nexus_with_stale_geometry("stale-da-intent");
+        let bundle = pin_intent_bundle(stale_lane, 0xCD, 0xAB);
 
         let err = validate_pin_intent_bundle_against_nexus(&bundle, &nexus, |_| true)
             .expect_err("stale geometry-only lane must not validate pin intents");
@@ -1868,15 +1910,7 @@ mod tests {
                 if lane == inactive_lane
         ));
 
-        let pin_bundle = iroha_data_model::da::pin_intent::DaPinIntentBundle::new(vec![
-            iroha_data_model::da::pin_intent::DaPinIntent::new(
-                inactive_lane,
-                1,
-                1,
-                StorageTicketId::new([0x41; 32]),
-                iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x43; 32]),
-            ),
-        ]);
+        let pin_bundle = pin_intent_bundle(inactive_lane, 0x41, 0x43);
         let err = validate_pin_intent_bundle_against_nexus(&pin_bundle, &nexus, |_| true)
             .expect_err("missing dataspace must not validate DA pin intents");
         assert!(matches!(
@@ -1888,18 +1922,11 @@ mod tests {
     #[test]
     fn active_proof_policy_rejects_manual_lane_inside_autoscale_elastic_range() {
         let lane = LaneId::new(1);
-        let lane_catalog = lane_catalog_with(vec![
-            ModelLaneConfig::default(),
-            ModelLaneConfig {
-                id: lane,
-                alias: "manual-elastic-slot".to_owned(),
-                ..ModelLaneConfig::default()
-            },
-        ]);
-        let mut nexus = nexus_with_catalog(lane_catalog);
-        nexus.autoscale.enabled = true;
-        nexus.autoscale.min_lanes = NonZeroU32::new(1).expect("nonzero min lanes");
-        nexus.autoscale.max_lanes = NonZeroU32::new(3).expect("nonzero max lanes");
+        let nexus = autoscale_enabled_nexus(ModelLaneConfig {
+            id: lane,
+            alias: "manual-elastic-slot".to_owned(),
+            ..ModelLaneConfig::default()
+        });
 
         let bundle = active_proof_policy_bundle(&nexus);
         assert!(
@@ -1923,24 +1950,9 @@ mod tests {
 
     #[test]
     fn active_proof_policy_accepts_valid_autoscale_elastic_lane() {
-        let lane = LaneId::new(1);
-        let mut autoscale_lane = ModelLaneConfig {
-            id: lane,
-            alias: "elastic-lane-1".to_owned(),
-            ..ModelLaneConfig::default()
-        };
-        autoscale_lane
-            .metadata
-            .insert(AUTOSCALE_META_MANAGED.to_owned(), "true".to_owned());
-        autoscale_lane
-            .metadata
-            .insert(AUTOSCALE_META_CREATED_HEIGHT.to_owned(), "1".to_owned());
+        let (lane, mut autoscale_lane) = autoscale_lane("elastic-lane-1", "1");
         crate::state::attach_synthetic_autoscale_committee_for_test(&mut autoscale_lane);
-        let lane_catalog = lane_catalog_with(vec![ModelLaneConfig::default(), autoscale_lane]);
-        let mut nexus = nexus_with_catalog(lane_catalog);
-        nexus.autoscale.enabled = true;
-        nexus.autoscale.min_lanes = NonZeroU32::new(1).expect("nonzero min lanes");
-        nexus.autoscale.max_lanes = NonZeroU32::new(3).expect("nonzero max lanes");
+        let nexus = autoscale_enabled_nexus(autoscale_lane);
 
         let policy = active_lane_proof_policy(&nexus, lane)
             .expect("valid autoscale elastic lanes must advertise DA policy");
@@ -1955,28 +1967,13 @@ mod tests {
     #[test]
     fn active_proof_policy_rejects_missing_or_malformed_autoscale_committee_pin() {
         for pin in [None, Some("not-canonical-hex")] {
-            let lane = LaneId::new(1);
-            let mut autoscale_lane = ModelLaneConfig {
-                id: lane,
-                alias: "elastic-lane-1".to_owned(),
-                ..ModelLaneConfig::default()
-            };
-            autoscale_lane
-                .metadata
-                .insert(AUTOSCALE_META_MANAGED.to_owned(), "true".to_owned());
-            autoscale_lane
-                .metadata
-                .insert(AUTOSCALE_META_CREATED_HEIGHT.to_owned(), "1".to_owned());
+            let (lane, mut autoscale_lane) = autoscale_lane("elastic-lane-1", "1");
             if let Some(pin) = pin {
                 autoscale_lane
                     .metadata
                     .insert(AUTOSCALE_META_COMMITTEE.to_owned(), pin.to_owned());
             }
-            let lane_catalog = lane_catalog_with(vec![ModelLaneConfig::default(), autoscale_lane]);
-            let mut nexus = nexus_with_catalog(lane_catalog);
-            nexus.autoscale.enabled = true;
-            nexus.autoscale.min_lanes = NonZeroU32::new(1).expect("nonzero min lanes");
-            nexus.autoscale.max_lanes = NonZeroU32::new(3).expect("nonzero max lanes");
+            let nexus = autoscale_enabled_nexus(autoscale_lane);
 
             assert!(matches!(
                 active_lane_proof_policy_at_height(&nexus, lane, 1),
@@ -1987,25 +1984,10 @@ mod tests {
 
     #[test]
     fn active_proof_policy_stops_autoscale_da_after_exact_drain_close_height() {
-        let lane = LaneId::new(1);
-        let mut autoscale_lane = ModelLaneConfig {
-            id: lane,
-            alias: "elastic-lane-1".to_owned(),
-            ..ModelLaneConfig::default()
-        };
-        autoscale_lane
-            .metadata
-            .insert(AUTOSCALE_META_MANAGED.to_owned(), "true".to_owned());
-        autoscale_lane
-            .metadata
-            .insert(AUTOSCALE_META_CREATED_HEIGHT.to_owned(), "1".to_owned());
+        let (lane, mut autoscale_lane) = autoscale_lane("elastic-lane-1", "1");
         crate::state::attach_synthetic_autoscale_committee_for_test(&mut autoscale_lane);
         attach_valid_autoscale_drain_state(&mut autoscale_lane, 10);
-        let lane_catalog = lane_catalog_with(vec![ModelLaneConfig::default(), autoscale_lane]);
-        let mut nexus = nexus_with_catalog(lane_catalog);
-        nexus.autoscale.enabled = true;
-        nexus.autoscale.min_lanes = NonZeroU32::new(1).expect("nonzero min lanes");
-        nexus.autoscale.max_lanes = NonZeroU32::new(3).expect("nonzero max lanes");
+        let nexus = autoscale_enabled_nexus(autoscale_lane);
 
         active_lane_proof_policy_at_height(&nexus, lane, 10)
             .expect("DA work at the exact close height remains admissible");
@@ -2021,24 +2003,9 @@ mod tests {
 
     #[test]
     fn active_proof_policy_at_height_rejects_future_created_autoscale_lane() {
-        let lane = LaneId::new(1);
-        let mut autoscale_lane = ModelLaneConfig {
-            id: lane,
-            alias: "elastic-lane-1".to_owned(),
-            ..ModelLaneConfig::default()
-        };
-        autoscale_lane
-            .metadata
-            .insert(AUTOSCALE_META_MANAGED.to_owned(), "true".to_owned());
-        autoscale_lane
-            .metadata
-            .insert(AUTOSCALE_META_CREATED_HEIGHT.to_owned(), "7".to_owned());
+        let (lane, mut autoscale_lane) = autoscale_lane("elastic-lane-1", "7");
         crate::state::attach_synthetic_autoscale_committee_for_test(&mut autoscale_lane);
-        let lane_catalog = lane_catalog_with(vec![ModelLaneConfig::default(), autoscale_lane]);
-        let mut nexus = nexus_with_catalog(lane_catalog);
-        nexus.autoscale.enabled = true;
-        nexus.autoscale.min_lanes = NonZeroU32::new(1).expect("nonzero min lanes");
-        nexus.autoscale.max_lanes = NonZeroU32::new(3).expect("nonzero max lanes");
+        let nexus = autoscale_enabled_nexus(autoscale_lane);
         let bundle = DaCommitmentBundle::new(vec![merkle_record(lane.as_u32())]);
 
         assert!(
@@ -2082,33 +2049,10 @@ mod tests {
 
     #[test]
     fn pin_intent_policy_at_height_rejects_future_created_autoscale_lane() {
-        let lane = LaneId::new(1);
-        let mut autoscale_lane = ModelLaneConfig {
-            id: lane,
-            alias: "elastic-lane-1".to_owned(),
-            ..ModelLaneConfig::default()
-        };
-        autoscale_lane
-            .metadata
-            .insert(AUTOSCALE_META_MANAGED.to_owned(), "true".to_owned());
-        autoscale_lane
-            .metadata
-            .insert(AUTOSCALE_META_CREATED_HEIGHT.to_owned(), "7".to_owned());
+        let (lane, mut autoscale_lane) = autoscale_lane("elastic-lane-1", "7");
         crate::state::attach_synthetic_autoscale_committee_for_test(&mut autoscale_lane);
-        let lane_catalog = lane_catalog_with(vec![ModelLaneConfig::default(), autoscale_lane]);
-        let mut nexus = nexus_with_catalog(lane_catalog);
-        nexus.autoscale.enabled = true;
-        nexus.autoscale.min_lanes = NonZeroU32::new(1).expect("nonzero min lanes");
-        nexus.autoscale.max_lanes = NonZeroU32::new(3).expect("nonzero max lanes");
-        let bundle = iroha_data_model::da::pin_intent::DaPinIntentBundle::new(vec![
-            iroha_data_model::da::pin_intent::DaPinIntent::new(
-                lane,
-                1,
-                1,
-                StorageTicketId::new([0x61; 32]),
-                iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x63; 32]),
-            ),
-        ]);
+        let nexus = autoscale_enabled_nexus(autoscale_lane);
+        let bundle = pin_intent_bundle(lane, 0x61, 0x63);
 
         validate_pin_intent_bundle_against_nexus(&bundle, &nexus, |_| true)
             .expect("heightless policy snapshots keep well-formed autoscale lanes visible");
@@ -2124,23 +2068,8 @@ mod tests {
 
     #[test]
     fn active_proof_policy_rejects_malformed_autoscale_reserved_lane() {
-        let lane = LaneId::new(1);
-        let mut malformed = ModelLaneConfig {
-            id: lane,
-            alias: "not-elastic".to_owned(),
-            ..ModelLaneConfig::default()
-        };
-        malformed
-            .metadata
-            .insert(AUTOSCALE_META_MANAGED.to_owned(), "true".to_owned());
-        malformed
-            .metadata
-            .insert(AUTOSCALE_META_CREATED_HEIGHT.to_owned(), "1".to_owned());
-        let lane_catalog = lane_catalog_with(vec![ModelLaneConfig::default(), malformed]);
-        let mut nexus = nexus_with_catalog(lane_catalog);
-        nexus.autoscale.enabled = true;
-        nexus.autoscale.min_lanes = NonZeroU32::new(1).expect("nonzero min lanes");
-        nexus.autoscale.max_lanes = NonZeroU32::new(3).expect("nonzero max lanes");
+        let (lane, malformed) = autoscale_lane("not-elastic", "1");
+        let nexus = autoscale_enabled_nexus(malformed);
 
         assert!(matches!(
             active_lane_proof_policy(&nexus, lane),
@@ -2160,11 +2089,7 @@ mod tests {
             malformed
                 .metadata
                 .insert(marker.to_owned(), "malformed-but-reserved".to_owned());
-            let lane_catalog = lane_catalog_with(vec![ModelLaneConfig::default(), malformed]);
-            let mut nexus = nexus_with_catalog(lane_catalog);
-            nexus.autoscale.enabled = true;
-            nexus.autoscale.min_lanes = NonZeroU32::new(1).expect("nonzero min lanes");
-            nexus.autoscale.max_lanes = NonZeroU32::new(3).expect("nonzero max lanes");
+            let nexus = autoscale_enabled_nexus(malformed);
 
             assert!(
                 matches!(
@@ -2224,15 +2149,7 @@ mod tests {
                 if lane == drifted_lane
         ));
 
-        let pin_bundle = iroha_data_model::da::pin_intent::DaPinIntentBundle::new(vec![
-            iroha_data_model::da::pin_intent::DaPinIntent::new(
-                drifted_lane,
-                1,
-                1,
-                StorageTicketId::new([0x51; 32]),
-                iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x53; 32]),
-            ),
-        ]);
+        let pin_bundle = pin_intent_bundle(drifted_lane, 0x51, 0x53);
         let err = validate_pin_intent_bundle_against_nexus(&pin_bundle, &nexus, |_| true)
             .expect_err("catalog/geometry drift must not validate DA pin intents");
         assert!(matches!(
@@ -2317,16 +2234,7 @@ mod tests {
 
     #[test]
     fn validate_commitment_bundle_rejects_duplicate_sequence_with_new_ticket() {
-        let lane_config = lane_config_with(vec![ModelLaneConfig::default()]);
-        let first = merkle_record(0);
-        let mut second = first.clone();
-        second.storage_ticket = StorageTicketId::new([0x99; 32]);
-        second.manifest_hash =
-            iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x77; 32]);
-        let bundle = DaCommitmentBundle::new(vec![first, second]);
-
-        let err =
-            validate_commitment_bundle(&bundle, &lane_config).expect_err("duplicate must fail");
+        let err = duplicate_commitment_error(1, 0x77, 0x99);
         assert!(matches!(
             err,
             DaCommitmentValidationError::DuplicateCommitment { .. }
@@ -2335,15 +2243,7 @@ mod tests {
 
     #[test]
     fn validate_commitment_bundle_rejects_duplicate_manifest() {
-        let lane_config = lane_config_with(vec![ModelLaneConfig::default()]);
-        let first = merkle_record(0);
-        let mut second = merkle_record(0);
-        second.sequence = 9;
-        second.storage_ticket = StorageTicketId::new([0x99; 32]);
-        let bundle = DaCommitmentBundle::new(vec![first.clone(), second.clone()]);
-
-        let err =
-            validate_commitment_bundle(&bundle, &lane_config).expect_err("duplicate must fail");
+        let err = duplicate_commitment_error(9, 0x22, 0x99);
         assert!(matches!(
             err,
             DaCommitmentValidationError::DuplicateManifest { .. }
@@ -2352,16 +2252,7 @@ mod tests {
 
     #[test]
     fn validate_commitment_bundle_rejects_duplicate_storage_ticket() {
-        let lane_config = lane_config_with(vec![ModelLaneConfig::default()]);
-        let first = merkle_record(0);
-        let mut second = merkle_record(0);
-        second.sequence = 9;
-        second.manifest_hash =
-            iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x77; 32]);
-        let bundle = DaCommitmentBundle::new(vec![first.clone(), second.clone()]);
-
-        let err =
-            validate_commitment_bundle(&bundle, &lane_config).expect_err("duplicate must fail");
+        let err = duplicate_commitment_error(9, 0x77, 0x55);
         assert!(matches!(
             err,
             DaCommitmentValidationError::DuplicateStorageTicket { .. }
@@ -2371,12 +2262,7 @@ mod tests {
     #[test]
     fn validate_commitment_bundle_rejects_non_canonical_order() {
         let lane_config = lane_config_with(vec![ModelLaneConfig::default()]);
-        let first = merkle_record(0);
-        let mut second = first.clone();
-        second.sequence = 2;
-        second.manifest_hash =
-            iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x23; 32]);
-        second.storage_ticket = StorageTicketId::new([0x56; 32]);
+        let (first, second) = merkle_record_pair(2, 0x23, 0x56);
         let canonical = vec![first.clone(), second.clone()];
         let reversed = DaCommitmentBundle {
             version: DaCommitmentBundle::VERSION_V1,
@@ -2399,12 +2285,7 @@ mod tests {
     #[test]
     fn validate_commitment_bundle_accepts_constructor_canonicalized_input() {
         let lane_config = lane_config_with(vec![ModelLaneConfig::default()]);
-        let first = merkle_record(0);
-        let mut second = first.clone();
-        second.sequence = 2;
-        second.manifest_hash =
-            iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x25; 32]);
-        second.storage_ticket = StorageTicketId::new([0x58; 32]);
+        let (first, second) = merkle_record_pair(2, 0x25, 0x58);
 
         let bundle = DaCommitmentBundle::new(vec![second, first.clone()]);
 
@@ -2415,12 +2296,7 @@ mod tests {
 
     #[test]
     fn first_commitment_order_mismatch_reports_first_difference() {
-        let first = merkle_record(0);
-        let mut second = first.clone();
-        second.sequence = 2;
-        second.manifest_hash =
-            iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x24; 32]);
-        second.storage_ticket = StorageTicketId::new([0x57; 32]);
+        let (first, second) = merkle_record_pair(2, 0x24, 0x57);
         let canonical = vec![first.clone(), second.clone()];
         let reversed = vec![second, first];
 

@@ -186,7 +186,7 @@ ivm = { workspace = true, default-features = false, features = ["runtime", "halo
 fastpq_prover = { path = "../fastpq_prover" }
 mv = { workspace = true }
 iroha_schema = { workspace = true }
-sorafs_manifest = { path = "../sorafs_manifest", default-features = false }
+sorafs_manifest = { path = "../sorafs_manifest", default-features = false, features = ["pop-halo2"] }
 settlement_router = { path = "../settlement_router" }
 iroha_sccp = { path = "../iroha_sccp" }
 tracing = { workspace = true }

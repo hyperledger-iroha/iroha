@@ -3092,137 +3092,269 @@ mod tests {
         }
     }
 
+    fn proposed_activation(profile: CompiledPrivacyProfileV1) -> PrivacyProtocolActivationRecordV1 {
+        profile.activation_record(PrivacyProtocolLifecycleV1::Proposed(
+            PrivacyProposedLifecycleV1 {
+                proposed_at_height: 100,
+                activate_at_height: 400,
+            },
+        ))
+    }
+
+    fn deterministic_profile(
+        protocol_id: PrivacyProtocolIdV1,
+        context: &'static str,
+    ) -> CompiledPrivacyProfileV1 {
+        let first = compiled_privacy_profile_v1(protocol_id).expect(context);
+        assert_eq!(
+            first,
+            compiled_privacy_profile_v1(protocol_id).expect(context)
+        );
+        first
+    }
+
     fn verange_activation() -> PrivacyProtocolActivationRecordV1 {
-        compiled_privacy_profile_v1(PrivacyProtocolIdV1::VeRangeTransparentRangeV1)
-            .expect("fixed VeRange parameters derive")
-            .activation_record(PrivacyProtocolLifecycleV1::Proposed(
-                PrivacyProposedLifecycleV1 {
-                    proposed_at_height: 100,
-                    activate_at_height: 400,
-                },
-            ))
+        proposed_activation(
+            compiled_privacy_profile_v1(PrivacyProtocolIdV1::VeRangeTransparentRangeV1)
+                .expect("fixed VeRange parameters derive"),
+        )
     }
 
     #[cfg(feature = "zk-stark")]
     fn zk_ace_activation() -> PrivacyProtocolActivationRecordV1 {
-        compiled_privacy_profile_v1(PrivacyProtocolIdV1::ZkAcePqAuthorizationV0)
-            .expect("fixed ZK-ACE profile derives")
-            .activation_record(PrivacyProtocolLifecycleV1::Proposed(
-                PrivacyProposedLifecycleV1 {
-                    proposed_at_height: 100,
-                    activate_at_height: 400,
-                },
-            ))
+        proposed_activation(
+            compiled_privacy_profile_v1(PrivacyProtocolIdV1::ZkAcePqAuthorizationV0)
+                .expect("fixed ZK-ACE profile derives"),
+        )
     }
 
     fn pgc_activation() -> PrivacyProtocolActivationRecordV1 {
-        compiled_privacy_profile_v1(PrivacyProtocolIdV1::AnonymousPgcKOutOfNV1)
-            .expect("fixed Anonymous-PGC parameters derive")
-            .activation_record(PrivacyProtocolLifecycleV1::Proposed(
-                PrivacyProposedLifecycleV1 {
-                    proposed_at_height: 100,
-                    activate_at_height: 400,
-                },
-            ))
+        proposed_activation(
+            compiled_privacy_profile_v1(PrivacyProtocolIdV1::AnonymousPgcKOutOfNV1)
+                .expect("fixed Anonymous-PGC parameters derive"),
+        )
     }
 
     fn zk_ams_activation() -> PrivacyProtocolActivationRecordV1 {
-        compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaZkAmsV1)
-            .expect("fixed ZK-AMS profile derives")
-            .activation_record(PrivacyProtocolLifecycleV1::Proposed(
-                PrivacyProposedLifecycleV1 {
-                    proposed_at_height: 100,
-                    activate_at_height: 400,
-                },
-            ))
+        proposed_activation(
+            compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaZkAmsV1)
+                .expect("fixed ZK-AMS profile derives"),
+        )
     }
 
     fn jindo_activation() -> PrivacyProtocolActivationRecordV1 {
-        compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV0)
-            .expect("fixed Jindo parameters derive")
-            .activation_record(PrivacyProtocolLifecycleV1::Proposed(
-                PrivacyProposedLifecycleV1 {
-                    proposed_at_height: 100,
-                    activate_at_height: 400,
-                },
-            ))
+        proposed_activation(
+            compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV0)
+                .expect("fixed Jindo parameters derive"),
+        )
     }
 
     fn vega_activation() -> PrivacyProtocolActivationRecordV1 {
-        compiled_privacy_profile_v1(PrivacyProtocolIdV1::VegaExistingCredentialZkV0)
-            .expect("fixed Vega profile derives")
-            .activation_record(PrivacyProtocolLifecycleV1::Proposed(
-                PrivacyProposedLifecycleV1 {
-                    proposed_at_height: 100,
-                    activate_at_height: 400,
-                },
-            ))
+        proposed_activation(
+            compiled_privacy_profile_v1(PrivacyProtocolIdV1::VegaExistingCredentialZkV0)
+                .expect("fixed Vega profile derives"),
+        )
     }
 
     fn bootle_lantern_activation() -> PrivacyProtocolActivationRecordV1 {
-        compiled_bootle_lantern_profile_material_v1()
-            .expect("fixed Bootle/Lantern profile derives")
-            .activation_record(PrivacyProtocolLifecycleV1::Proposed(
-                PrivacyProposedLifecycleV1 {
-                    proposed_at_height: 100,
-                    activate_at_height: 400,
-                },
-            ))
+        proposed_activation(
+            compiled_bootle_lantern_profile_material_v1()
+                .expect("fixed Bootle/Lantern profile derives"),
+        )
     }
 
     fn orchard_activation() -> PrivacyProtocolActivationRecordV1 {
-        compiled_privacy_profile_v1(PrivacyProtocolIdV1::OrchardHalo2ActionsV1)
-            .expect("fixed Orchard profile derives")
-            .activation_record(PrivacyProtocolLifecycleV1::Proposed(
-                PrivacyProposedLifecycleV1 {
-                    proposed_at_height: 100,
-                    activate_at_height: 400,
-                },
-            ))
+        proposed_activation(
+            compiled_privacy_profile_v1(PrivacyProtocolIdV1::OrchardHalo2ActionsV1)
+                .expect("fixed Orchard profile derives"),
+        )
     }
 
     fn fcmp_activation() -> PrivacyProtocolActivationRecordV1 {
-        compiled_privacy_profile_v1(PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1)
-            .expect("fixed FCMP++ profile derives")
-            .activation_record(PrivacyProtocolLifecycleV1::Proposed(
-                PrivacyProposedLifecycleV1 {
-                    proposed_at_height: 100,
-                    activate_at_height: 400,
-                },
-            ))
+        proposed_activation(
+            compiled_privacy_profile_v1(PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1)
+                .expect("fixed FCMP++ profile derives"),
+        )
     }
 
     fn ivm_private_note_activation() -> PrivacyProtocolActivationRecordV1 {
-        compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1)
-            .expect("fixed IVM private-note profile derives")
-            .activation_record(PrivacyProtocolLifecycleV1::Proposed(
-                PrivacyProposedLifecycleV1 {
-                    proposed_at_height: 100,
-                    activate_at_height: 400,
-                },
-            ))
+        proposed_activation(
+            compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1)
+                .expect("fixed IVM private-note profile derives"),
+        )
     }
 
     fn pq_masp_activation() -> PrivacyProtocolActivationRecordV1 {
-        compiled_privacy_profile_v1(PrivacyProtocolIdV1::PqMaspStarkV0)
-            .expect("fixed PQ-MASP profile derives")
-            .activation_record(PrivacyProtocolLifecycleV1::Proposed(
-                PrivacyProposedLifecycleV1 {
-                    proposed_at_height: 100,
-                    activate_at_height: 400,
-                },
-            ))
+        proposed_activation(
+            compiled_privacy_profile_v1(PrivacyProtocolIdV1::PqMaspStarkV0)
+                .expect("fixed PQ-MASP profile derives"),
+        )
     }
 
     fn zk_x509_activation() -> PrivacyProtocolActivationRecordV1 {
-        zk_x509_release_candidate_profile_material_v1()
-            .expect("release-pinned zk-X.509 candidate profile derives")
-            .activation_record(PrivacyProtocolLifecycleV1::Proposed(
-                PrivacyProposedLifecycleV1 {
-                    proposed_at_height: 100,
-                    activate_at_height: 400,
-                },
-            ))
+        proposed_activation(
+            zk_x509_release_candidate_profile_material_v1()
+                .expect("release-pinned zk-X.509 candidate profile derives"),
+        )
+    }
+
+    type BindingHex = (String, String, String, String, String);
+
+    fn binding_hex(profile: &CompiledPrivacyProfileV1) -> BindingHex {
+        (
+            hex::encode(profile.parameter_id.as_bytes()),
+            hex::encode(profile.parameter_digest.as_bytes()),
+            hex::encode(profile.verifier_digest.as_bytes()),
+            hex::encode(profile.statement_schema_digest.as_bytes()),
+            hex::encode(profile.engine_manifest_digest.as_bytes()),
+        )
+    }
+
+    fn assert_nonzero_bindings(profile: &CompiledPrivacyProfileV1) {
+        for digest in [
+            *profile.parameter_id.as_bytes(),
+            *profile.parameter_digest.as_bytes(),
+            *profile.verifier_digest.as_bytes(),
+            *profile.statement_schema_digest.as_bytes(),
+            *profile.engine_manifest_digest.as_bytes(),
+        ] {
+            assert_ne!(digest, [0; 32]);
+        }
+    }
+
+    fn assert_same_bindings(
+        activation: &PrivacyProtocolActivationRecordV1,
+        profile: &CompiledPrivacyProfileV1,
+    ) {
+        assert_eq!(activation.parameter_id, profile.parameter_id);
+        assert_eq!(activation.parameter_digest, profile.parameter_digest);
+        assert_eq!(activation.verifier_digest, profile.verifier_digest);
+        assert_eq!(
+            activation.statement_schema_digest,
+            profile.statement_schema_digest
+        );
+        assert_eq!(
+            activation.engine_manifest_digest,
+            profile.engine_manifest_digest
+        );
+    }
+
+    fn verange_limits(max_aggregation_count: u32) -> PrivacyProtocolActivationLimitsV1 {
+        PrivacyProtocolActivationLimitsV1::VeRangeTransparentRangeV1(VeRangeActivationLimitsV1 {
+            max_aggregation_count,
+        })
+    }
+
+    fn pgc_limits(
+        max_anonymity_set_size: u32,
+        max_recipient_count: u32,
+    ) -> PrivacyProtocolActivationLimitsV1 {
+        PrivacyProtocolActivationLimitsV1::AnonymousPgcKOutOfNV1(AnonymousPgcActivationLimitsV1 {
+            max_anonymity_set_size,
+            max_recipient_count,
+        })
+    }
+
+    fn zk_ams_limits(max_batch_size: u32, max_ring_size: u32) -> PrivacyProtocolActivationLimitsV1 {
+        PrivacyProtocolActivationLimitsV1::IrohaZkAmsV1(ZkAmsActivationLimitsV1 {
+            max_batch_size,
+            max_ring_size,
+        })
+    }
+
+    fn jindo_limits(max_polynomial_count: u32) -> PrivacyProtocolActivationLimitsV1 {
+        PrivacyProtocolActivationLimitsV1::IrohaJindoPolynomialCommitmentV0(
+            JindoActivationLimitsV1 {
+                max_polynomial_count,
+            },
+        )
+    }
+
+    fn orchard_limits(max_action_count: u32) -> PrivacyProtocolActivationLimitsV1 {
+        PrivacyProtocolActivationLimitsV1::OrchardHalo2ActionsV1(OrchardActivationLimitsV1 {
+            max_action_count,
+        })
+    }
+
+    #[derive(Clone, Copy)]
+    enum BindingMutation {
+        ProofSystem(PrivacyProofSystemIdV1),
+        Engine(PrivacyEngineIdV1),
+        ParameterId,
+        ParameterDigest,
+        VerifierDigest,
+        StatementSchemaDigest,
+        EngineManifestDigest,
+        ProtocolLimits(PrivacyProtocolActivationLimitsV1),
+    }
+
+    impl BindingMutation {
+        fn apply(self, record: &mut PrivacyProtocolActivationRecordV1) {
+            match self {
+                Self::ProofSystem(value) => record.proof_system_id = value,
+                Self::Engine(value) => record.engine_id = value,
+                Self::ParameterId => record.parameter_id.0[0] ^= 1,
+                Self::ParameterDigest => record.parameter_digest.0[0] ^= 1,
+                Self::VerifierDigest => record.verifier_digest.0[0] ^= 1,
+                Self::StatementSchemaDigest => record.statement_schema_digest.0[0] ^= 1,
+                Self::EngineManifestDigest => record.engine_manifest_digest.0[0] ^= 1,
+                Self::ProtocolLimits(value) => record.protocol_limits = value,
+            }
+        }
+
+        fn expected_error(self) -> CompiledPrivacyProfileValidationErrorV1 {
+            match self {
+                Self::ProofSystem(_) => {
+                    CompiledPrivacyProfileValidationErrorV1::ProofSystemMismatch
+                }
+                Self::Engine(_) => CompiledPrivacyProfileValidationErrorV1::EngineMismatch,
+                Self::ParameterId => CompiledPrivacyProfileValidationErrorV1::ParameterIdMismatch,
+                Self::ParameterDigest => {
+                    CompiledPrivacyProfileValidationErrorV1::ParameterDigestMismatch
+                }
+                Self::VerifierDigest => {
+                    CompiledPrivacyProfileValidationErrorV1::VerifierDigestMismatch
+                }
+                Self::StatementSchemaDigest => {
+                    CompiledPrivacyProfileValidationErrorV1::StatementSchemaDigestMismatch
+                }
+                Self::EngineManifestDigest => {
+                    CompiledPrivacyProfileValidationErrorV1::EngineManifestDigestMismatch
+                }
+                Self::ProtocolLimits(_) => {
+                    CompiledPrivacyProfileValidationErrorV1::ProtocolLimitsMismatch
+                }
+            }
+        }
+    }
+
+    fn assert_binding_mutations(
+        valid: PrivacyProtocolActivationRecordV1,
+        mutations: &[BindingMutation],
+    ) {
+        for &mutation in mutations {
+            let mut changed = valid;
+            mutation.apply(&mut changed);
+            assert_eq!(
+                validate_compiled_privacy_activation_v1(&changed),
+                Err(mutation.expected_error())
+            );
+        }
+    }
+
+    fn assert_binding_mutations_against_profile(
+        valid: PrivacyProtocolActivationRecordV1,
+        profile: &CompiledPrivacyProfileV1,
+        mutations: &[BindingMutation],
+    ) {
+        for &mutation in mutations {
+            let mut changed = valid;
+            mutation.apply(&mut changed);
+            assert_eq!(
+                validate_compiled_privacy_activation_against_profile_v1(&changed, profile),
+                Err(mutation.expected_error())
+            );
+        }
     }
 
     #[test]
@@ -3504,24 +3636,14 @@ mod tests {
         ];
 
         for (protocol_id, valid, expected_limits) in cases {
-            let first = compiled_privacy_profile_v1(protocol_id).expect("compiled native profile");
-            let second = compiled_privacy_profile_v1(protocol_id).expect("deterministic profile");
-            assert_eq!(first, second);
+            let first = deterministic_profile(protocol_id, "compiled native profile");
             assert_eq!(
                 first.proof_system_id,
                 PrivacyProofSystemIdV1::StarkFriSha256Goldilocks
             );
             assert_eq!(first.engine_id, PrivacyEngineIdV1::NativeGoldilocksStarkFri);
             assert_eq!(first.protocol_limits, expected_limits);
-            for digest in [
-                *first.parameter_id.as_bytes(),
-                *first.parameter_digest.as_bytes(),
-                *first.verifier_digest.as_bytes(),
-                *first.statement_schema_digest.as_bytes(),
-                *first.engine_manifest_digest.as_bytes(),
-            ] {
-                assert_ne!(digest, [0; 32]);
-            }
+            assert_nonzero_bindings(&first);
             let expected_bindings = match protocol_id {
                 PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1 => (
                     "b5db09ae42957802c502855459a102ba8e829bfb86a0356691455de0a08fbec0".to_owned(),
@@ -3540,13 +3662,7 @@ mod tests {
                 _ => unreachable!("the test covers only IVM private note and PQ-MASP"),
             };
             assert_eq!(
-                (
-                    hex::encode(first.parameter_id.as_bytes()),
-                    hex::encode(first.parameter_digest.as_bytes()),
-                    hex::encode(first.verifier_digest.as_bytes()),
-                    hex::encode(first.statement_schema_digest.as_bytes()),
-                    hex::encode(first.engine_manifest_digest.as_bytes()),
-                ),
+                binding_hex(&first),
                 expected_bindings,
                 "every consensus-critical {} binding is a pinned KAT",
                 protocol_id.canonical_label(),
@@ -3554,59 +3670,32 @@ mod tests {
 
             validate_compiled_privacy_activation_v1(&valid)
                 .expect("exact compiled activation is accepted");
-            let mutations: [(
-                CompiledPrivacyProfileValidationErrorV1,
-                fn(&mut PrivacyProtocolActivationRecordV1),
-            ); 8] = [
-                (
-                    CompiledPrivacyProfileValidationErrorV1::ProofSystemMismatch,
-                    |record| record.proof_system_id = PrivacyProofSystemIdV1::Halo2IpaPasta,
-                ),
-                (
-                    CompiledPrivacyProfileValidationErrorV1::EngineMismatch,
-                    |record| record.engine_id = PrivacyEngineIdV1::NativeHalo2Orchard,
-                ),
-                (
-                    CompiledPrivacyProfileValidationErrorV1::ParameterIdMismatch,
-                    |record| record.parameter_id.0[0] ^= 1,
-                ),
-                (
-                    CompiledPrivacyProfileValidationErrorV1::ParameterDigestMismatch,
-                    |record| record.parameter_digest.0[0] ^= 1,
-                ),
-                (
-                    CompiledPrivacyProfileValidationErrorV1::VerifierDigestMismatch,
-                    |record| record.verifier_digest.0[0] ^= 1,
-                ),
-                (
-                    CompiledPrivacyProfileValidationErrorV1::StatementSchemaDigestMismatch,
-                    |record| record.statement_schema_digest.0[0] ^= 1,
-                ),
-                (
-                    CompiledPrivacyProfileValidationErrorV1::EngineManifestDigestMismatch,
-                    |record| record.engine_manifest_digest.0[0] ^= 1,
-                ),
-                (
-                    CompiledPrivacyProfileValidationErrorV1::ProtocolLimitsMismatch,
-                    |record| match &mut record.protocol_limits {
-                        PrivacyProtocolActivationLimitsV1::IrohaIvmPrivateNoteStarkV1(limits) => {
-                            limits.max_input_count += 1;
-                        }
-                        PrivacyProtocolActivationLimitsV1::PqMaspStarkV0(limits) => {
-                            limits.max_output_count += 1;
-                        }
-                        _ => unreachable!("test covers only IVM private note and PQ-MASP"),
-                    },
-                ),
-            ];
-            for (expected, mutate) in mutations {
-                let mut changed = valid;
-                mutate(&mut changed);
-                assert_eq!(
-                    validate_compiled_privacy_activation_v1(&changed),
-                    Err(expected)
-                );
+            assert_binding_mutations(
+                valid,
+                &[
+                    BindingMutation::ProofSystem(PrivacyProofSystemIdV1::Halo2IpaPasta),
+                    BindingMutation::Engine(PrivacyEngineIdV1::NativeHalo2Orchard),
+                    BindingMutation::ParameterId,
+                    BindingMutation::ParameterDigest,
+                    BindingMutation::VerifierDigest,
+                    BindingMutation::StatementSchemaDigest,
+                    BindingMutation::EngineManifestDigest,
+                ],
+            );
+            let mut changed = valid;
+            match &mut changed.protocol_limits {
+                PrivacyProtocolActivationLimitsV1::IrohaIvmPrivateNoteStarkV1(limits) => {
+                    limits.max_input_count += 1;
+                }
+                PrivacyProtocolActivationLimitsV1::PqMaspStarkV0(limits) => {
+                    limits.max_output_count += 1;
+                }
+                _ => unreachable!("test covers only IVM private note and PQ-MASP"),
             }
+            assert_eq!(
+                validate_compiled_privacy_activation_v1(&changed),
+                Err(CompiledPrivacyProfileValidationErrorV1::ProtocolLimitsMismatch)
+            );
         }
     }
 
@@ -3637,11 +3726,8 @@ mod tests {
 
     #[test]
     fn fcmp_profile_is_deterministic_exact_bounded_and_mutation_closed() {
-        let first = compiled_privacy_profile_v1(PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1)
-            .expect("compiled FCMP++");
-        let second = compiled_privacy_profile_v1(PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1)
-            .expect("compiled FCMP++");
-        assert_eq!(first, second);
+        let first =
+            deterministic_profile(PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1, "compiled FCMP++");
         assert_eq!(
             first.proof_system_id,
             PrivacyProofSystemIdV1::FcmpPlusPlusCurveTreeBulletproofs
@@ -3668,24 +3754,10 @@ mod tests {
                 <= usize::try_from(TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1)
                     .expect("global proof cap fits usize")
         );
-        for digest in [
-            fcmp_compiled_profile_digest_v1(),
-            *first.parameter_id.as_bytes(),
-            *first.parameter_digest.as_bytes(),
-            *first.verifier_digest.as_bytes(),
-            *first.statement_schema_digest.as_bytes(),
-            *first.engine_manifest_digest.as_bytes(),
-        ] {
-            assert_ne!(digest, [0; 32]);
-        }
+        assert_ne!(fcmp_compiled_profile_digest_v1(), [0; 32]);
+        assert_nonzero_bindings(&first);
         assert_eq!(
-            (
-                hex::encode(first.parameter_id.as_bytes()),
-                hex::encode(first.parameter_digest.as_bytes()),
-                hex::encode(first.verifier_digest.as_bytes()),
-                hex::encode(first.statement_schema_digest.as_bytes()),
-                hex::encode(first.engine_manifest_digest.as_bytes()),
-            ),
+            binding_hex(&first),
             (
                 "8a24198f13ce0dbe0f4747874def956dc15ca98f9308c29ed678afddbe989a04".to_owned(),
                 "92ee53970444330e37716b98a9eb1c04d8e52eb1ffe08103fb2745cc1abc9a89".to_owned(),
@@ -3714,59 +3786,26 @@ mod tests {
 
         let valid = fcmp_activation();
         validate_compiled_privacy_activation_v1(&valid).expect("exact FCMP++ activation");
-        let mutations: [(
-            CompiledPrivacyProfileValidationErrorV1,
-            fn(&mut PrivacyProtocolActivationRecordV1),
-        ); 8] = [
-            (
-                CompiledPrivacyProfileValidationErrorV1::ProofSystemMismatch,
-                |record| record.proof_system_id = PrivacyProofSystemIdV1::Halo2IpaPasta,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::EngineMismatch,
-                |record| record.engine_id = PrivacyEngineIdV1::NativeHalo2Orchard,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ParameterIdMismatch,
-                |record| record.parameter_id.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ParameterDigestMismatch,
-                |record| record.parameter_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::VerifierDigestMismatch,
-                |record| record.verifier_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::StatementSchemaDigestMismatch,
-                |record| record.statement_schema_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::EngineManifestDigestMismatch,
-                |record| record.engine_manifest_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ProtocolLimitsMismatch,
-                |record| {
-                    record.protocol_limits =
-                        PrivacyProtocolActivationLimitsV1::MoneroFcmpPlusPlusV1(
-                            FcmpActivationLimitsV1 {
-                                max_input_count: FCMP_MAX_INPUTS_V1 + 1,
-                                max_output_count: FCMP_MAX_OUTPUTS_V1,
-                            },
-                        );
-                },
-            ),
-        ];
-        for (expected, mutate) in mutations {
-            let mut changed = valid;
-            mutate(&mut changed);
-            assert_eq!(
-                validate_compiled_privacy_activation_v1(&changed),
-                Err(expected)
-            );
-        }
+        assert_binding_mutations(
+            valid,
+            &[
+                BindingMutation::ProofSystem(PrivacyProofSystemIdV1::Halo2IpaPasta),
+                BindingMutation::Engine(PrivacyEngineIdV1::NativeHalo2Orchard),
+                BindingMutation::ParameterId,
+                BindingMutation::ParameterDigest,
+                BindingMutation::VerifierDigest,
+                BindingMutation::StatementSchemaDigest,
+                BindingMutation::EngineManifestDigest,
+                BindingMutation::ProtocolLimits(
+                    PrivacyProtocolActivationLimitsV1::MoneroFcmpPlusPlusV1(
+                        FcmpActivationLimitsV1 {
+                            max_input_count: FCMP_MAX_INPUTS_V1 + 1,
+                            max_output_count: FCMP_MAX_OUTPUTS_V1,
+                        },
+                    ),
+                ),
+            ],
+        );
     }
 
     #[test]
@@ -3852,23 +3891,9 @@ mod tests {
                 <= u64::from(TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1)
         );
         assert_ne!(public_parameter_seed_v1(), [0; 32]);
-        for digest in [
-            *first.parameter_id.as_bytes(),
-            *first.parameter_digest.as_bytes(),
-            *first.verifier_digest.as_bytes(),
-            *first.statement_schema_digest.as_bytes(),
-            *first.engine_manifest_digest.as_bytes(),
-        ] {
-            assert_ne!(digest, [0; 32]);
-        }
+        assert_nonzero_bindings(&first);
         assert_eq!(
-            (
-                hex::encode(first.parameter_id.as_bytes()),
-                hex::encode(first.parameter_digest.as_bytes()),
-                hex::encode(first.verifier_digest.as_bytes()),
-                hex::encode(first.statement_schema_digest.as_bytes()),
-                hex::encode(first.engine_manifest_digest.as_bytes()),
-            ),
+            binding_hex(&first),
             (
                 "c27b9c1fd4fcb0f157fbd2b5c4894ef0c78b15acf0c450512051c8dee8b69380".to_owned(),
                 "bfc9ca1f8ebb1973832be82566946d0713bddaeccdd88937427a376ad6a96ec9".to_owned(),
@@ -3884,61 +3909,21 @@ mod tests {
         }
         let valid = bootle_lantern_activation();
         validate_compiled_privacy_activation_v1(&valid).expect("exact profile");
-        let mutations: [(
-            CompiledPrivacyProfileValidationErrorV1,
-            fn(&mut PrivacyProtocolActivationRecordV1),
-        ); 8] = [
-            (
-                CompiledPrivacyProfileValidationErrorV1::ProofSystemMismatch,
-                |record| {
-                    record.proof_system_id =
-                        PrivacyProofSystemIdV1::FcmpPlusPlusCurveTreeBulletproofs;
-                },
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::EngineMismatch,
-                |record| record.engine_id = PrivacyEngineIdV1::NativeFcmpPlusPlus,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ParameterIdMismatch,
-                |record| record.parameter_id.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ParameterDigestMismatch,
-                |record| record.parameter_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::VerifierDigestMismatch,
-                |record| record.verifier_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::StatementSchemaDigestMismatch,
-                |record| record.statement_schema_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::EngineManifestDigestMismatch,
-                |record| record.engine_manifest_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ProtocolLimitsMismatch,
-                |record| {
-                    record.protocol_limits =
-                        PrivacyProtocolActivationLimitsV1::IrohaJindoPolynomialCommitmentV0(
-                            JindoActivationLimitsV1 {
-                                max_polynomial_count: 1,
-                            },
-                        );
-                },
-            ),
-        ];
-        for (expected, mutate) in mutations {
-            let mut changed = valid;
-            mutate(&mut changed);
-            assert_eq!(
-                validate_compiled_privacy_activation_v1(&changed),
-                Err(expected)
-            );
-        }
+        assert_binding_mutations(
+            valid,
+            &[
+                BindingMutation::ProofSystem(
+                    PrivacyProofSystemIdV1::FcmpPlusPlusCurveTreeBulletproofs,
+                ),
+                BindingMutation::Engine(PrivacyEngineIdV1::NativeFcmpPlusPlus),
+                BindingMutation::ParameterId,
+                BindingMutation::ParameterDigest,
+                BindingMutation::VerifierDigest,
+                BindingMutation::StatementSchemaDigest,
+                BindingMutation::EngineManifestDigest,
+                BindingMutation::ProtocolLimits(jindo_limits(1)),
+            ],
+        );
     }
 
     #[test]
@@ -3977,18 +3962,12 @@ mod tests {
 
     #[test]
     fn orchard_profile_is_deterministic_complete_bounded_and_mutation_closed() {
-        let first = compiled_privacy_profile_v1(PrivacyProtocolIdV1::OrchardHalo2ActionsV1)
-            .expect("profile");
-        let second = compiled_privacy_profile_v1(PrivacyProtocolIdV1::OrchardHalo2ActionsV1)
-            .expect("profile");
-        assert_eq!(first, second);
+        let first = deterministic_profile(PrivacyProtocolIdV1::OrchardHalo2ActionsV1, "profile");
         assert_eq!(first.proof_system_id, PrivacyProofSystemIdV1::Halo2IpaPasta);
         assert_eq!(first.engine_id, PrivacyEngineIdV1::NativeHalo2Orchard);
         assert_eq!(
             first.protocol_limits,
-            PrivacyProtocolActivationLimitsV1::OrchardHalo2ActionsV1(OrchardActivationLimitsV1 {
-                max_action_count: ORCHARD_MODEL_MAX_ACTIONS_V1,
-            })
+            orchard_limits(ORCHARD_MODEL_MAX_ACTIONS_V1)
         );
         assert_eq!(ORCHARD_ENGINE_MAX_ACTIONS_V1, 2);
         assert_eq!(ORCHARD_MODEL_MAX_ACTIONS_V1, 2);
@@ -3998,15 +3977,7 @@ mod tests {
                     .expect("global proof cap fits usize")
         );
         assert_ne!(orchard_empty_root_v1(), [0; 32]);
-        for digest in [
-            *first.parameter_id.as_bytes(),
-            *first.parameter_digest.as_bytes(),
-            *first.verifier_digest.as_bytes(),
-            *first.statement_schema_digest.as_bytes(),
-            *first.engine_manifest_digest.as_bytes(),
-        ] {
-            assert_ne!(digest, [0; 32]);
-        }
+        assert_nonzero_bindings(&first);
         let mut mutated_source_policy = TRY_CRYPTO_PROVER_RANDOMNESS_POLICY_V1.to_vec();
         mutated_source_policy[0] ^= 1;
         let mut mutated_bridge_policy = ORCHARD_PROVER_RANDOMNESS_POLICY_V1.to_vec();
@@ -4048,13 +4019,7 @@ mod tests {
             );
         }
         assert_eq!(
-            (
-                hex::encode(first.parameter_id.as_bytes()),
-                hex::encode(first.parameter_digest.as_bytes()),
-                hex::encode(first.verifier_digest.as_bytes()),
-                hex::encode(first.statement_schema_digest.as_bytes()),
-                hex::encode(first.engine_manifest_digest.as_bytes()),
-            ),
+            binding_hex(&first),
             (
                 "8d5a2946c58314ac12d2968ffe9e8e0c672e3bbceefaaefad6a87420ea7dd212".to_owned(),
                 "b27b73d59151415e21b158c75ed9371cccd795655b604e4a6b53db621660b66e".to_owned(),
@@ -4067,22 +4032,20 @@ mod tests {
 
         let valid = orchard_activation();
         validate_compiled_privacy_activation_v1(&valid).expect("exact profile");
-        let mutations: [fn(&mut PrivacyProtocolActivationRecordV1); 7] = [
-            |record| record.parameter_id.0[0] ^= 1,
-            |record| record.parameter_digest.0[0] ^= 1,
-            |record| record.verifier_digest.0[0] ^= 1,
-            |record| record.statement_schema_digest.0[0] ^= 1,
-            |record| record.engine_manifest_digest.0[0] ^= 1,
-            |record| {
-                record.proof_system_id = PrivacyProofSystemIdV1::FcmpPlusPlusCurveTreeBulletproofs
-            },
-            |record| record.engine_id = PrivacyEngineIdV1::NativeFcmpPlusPlus,
-        ];
-        for mutate in mutations {
-            let mut changed = valid;
-            mutate(&mut changed);
-            assert!(validate_compiled_privacy_activation_v1(&changed).is_err());
-        }
+        assert_binding_mutations(
+            valid,
+            &[
+                BindingMutation::ParameterId,
+                BindingMutation::ParameterDigest,
+                BindingMutation::VerifierDigest,
+                BindingMutation::StatementSchemaDigest,
+                BindingMutation::EngineManifestDigest,
+                BindingMutation::ProofSystem(
+                    PrivacyProofSystemIdV1::FcmpPlusPlusCurveTreeBulletproofs,
+                ),
+                BindingMutation::Engine(PrivacyEngineIdV1::NativeFcmpPlusPlus),
+            ],
+        );
     }
 
     #[cfg(not(feature = "zk-stark"))]
@@ -4098,11 +4061,7 @@ mod tests {
     #[cfg(feature = "zk-stark")]
     #[test]
     fn zk_ace_profile_is_deterministic_complete_and_bounded() {
-        let first = compiled_privacy_profile_v1(PrivacyProtocolIdV1::ZkAcePqAuthorizationV0)
-            .expect("profile");
-        let second = compiled_privacy_profile_v1(PrivacyProtocolIdV1::ZkAcePqAuthorizationV0)
-            .expect("profile");
-        assert_eq!(first, second);
+        let first = deterministic_profile(PrivacyProtocolIdV1::ZkAcePqAuthorizationV0, "profile");
         assert_eq!(
             first.proof_system_id,
             PrivacyProofSystemIdV1::StarkFriSha256Goldilocks
@@ -4114,23 +4073,9 @@ mod tests {
         );
         assert!(ZK_ACE_PRIVACY_MAX_PROOF_BYTES_V1 <= TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1);
         assert_ne!(zk_ace_compiled_profile_digest_v1(), [0; 32]);
-        for digest in [
-            *first.parameter_id.as_bytes(),
-            *first.parameter_digest.as_bytes(),
-            *first.verifier_digest.as_bytes(),
-            *first.statement_schema_digest.as_bytes(),
-            *first.engine_manifest_digest.as_bytes(),
-        ] {
-            assert_ne!(digest, [0; 32]);
-        }
+        assert_nonzero_bindings(&first);
         assert_eq!(
-            (
-                hex::encode(first.parameter_id.as_bytes()),
-                hex::encode(first.parameter_digest.as_bytes()),
-                hex::encode(first.verifier_digest.as_bytes()),
-                hex::encode(first.statement_schema_digest.as_bytes()),
-                hex::encode(first.engine_manifest_digest.as_bytes()),
-            ),
+            binding_hex(&first),
             (
                 "7f6efa99b249c5a95d2828338ffd533bd3e2e3cb8748f9bef984d34783cd727c".to_owned(),
                 "eccf8e390650afa055dd617a18094f064eea06b1a9116fe9d6443d2f8ffb184f".to_owned(),
@@ -4146,65 +4091,26 @@ mod tests {
     fn zk_ace_compiled_profile_rejects_every_binding_mismatch() {
         let valid = zk_ace_activation();
         validate_compiled_privacy_activation_v1(&valid).expect("exact profile");
-        let mutations: [(
-            CompiledPrivacyProfileValidationErrorV1,
-            fn(&mut PrivacyProtocolActivationRecordV1),
-        ); 8] = [
-            (
-                CompiledPrivacyProfileValidationErrorV1::ProofSystemMismatch,
-                |record| {
-                    record.proof_system_id = PrivacyProofSystemIdV1::JindoPolynomialCommitment;
-                },
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::EngineMismatch,
-                |record| record.engine_id = PrivacyEngineIdV1::NativeJindo,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ParameterIdMismatch,
-                |record| record.parameter_id.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ParameterDigestMismatch,
-                |record| record.parameter_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::VerifierDigestMismatch,
-                |record| record.verifier_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::StatementSchemaDigestMismatch,
-                |record| record.statement_schema_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::EngineManifestDigestMismatch,
-                |record| record.engine_manifest_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ProtocolLimitsMismatch,
-                |record| {
-                    record.protocol_limits =
-                        PrivacyProtocolActivationLimitsV1::VegaExistingCredentialZkV0;
-                },
-            ),
-        ];
-        for (expected, mutate) in mutations {
-            let mut changed = valid;
-            mutate(&mut changed);
-            assert_eq!(
-                validate_compiled_privacy_activation_v1(&changed),
-                Err(expected)
-            );
-        }
+        assert_binding_mutations(
+            valid,
+            &[
+                BindingMutation::ProofSystem(PrivacyProofSystemIdV1::JindoPolynomialCommitment),
+                BindingMutation::Engine(PrivacyEngineIdV1::NativeJindo),
+                BindingMutation::ParameterId,
+                BindingMutation::ParameterDigest,
+                BindingMutation::VerifierDigest,
+                BindingMutation::StatementSchemaDigest,
+                BindingMutation::EngineManifestDigest,
+                BindingMutation::ProtocolLimits(
+                    PrivacyProtocolActivationLimitsV1::VegaExistingCredentialZkV0,
+                ),
+            ],
+        );
     }
 
     #[test]
     fn zk_ams_profile_is_deterministic_complete_and_bounded() {
-        let first =
-            compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaZkAmsV1).expect("profile");
-        let second =
-            compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaZkAmsV1).expect("profile");
-        assert_eq!(first, second);
+        let first = deterministic_profile(PrivacyProtocolIdV1::IrohaZkAmsV1, "profile");
         assert_eq!(
             first.proof_system_id,
             PrivacyProofSystemIdV1::ZkAmsMaskedRelaxedSpartanT256Ristretto255Sha3_512
@@ -4215,10 +4121,7 @@ mod tests {
         );
         assert_eq!(
             first.protocol_limits,
-            PrivacyProtocolActivationLimitsV1::IrohaZkAmsV1(ZkAmsActivationLimitsV1 {
-                max_batch_size: ZK_AMS_MAX_BATCH_SIZE_V1,
-                max_ring_size: ZK_AMS_MAX_RING_SIZE_V1,
-            })
+            zk_ams_limits(ZK_AMS_MAX_BATCH_SIZE_V1, ZK_AMS_MAX_RING_SIZE_V1)
         );
         assert!(
             MAX_ZK_AMS_BATCH_ADMISSION_PROOF_BYTES_V1
@@ -4227,23 +4130,9 @@ mod tests {
         assert!(
             MAX_ZK_AMS_LSAG_PROOF_BYTES_V1 <= TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1 as usize
         );
-        for digest in [
-            *first.parameter_id.as_bytes(),
-            *first.parameter_digest.as_bytes(),
-            *first.verifier_digest.as_bytes(),
-            *first.statement_schema_digest.as_bytes(),
-            *first.engine_manifest_digest.as_bytes(),
-        ] {
-            assert_ne!(digest, [0; 32]);
-        }
+        assert_nonzero_bindings(&first);
         assert_eq!(
-            (
-                hex::encode(first.parameter_id.as_bytes()),
-                hex::encode(first.parameter_digest.as_bytes()),
-                hex::encode(first.verifier_digest.as_bytes()),
-                hex::encode(first.statement_schema_digest.as_bytes()),
-                hex::encode(first.engine_manifest_digest.as_bytes()),
-            ),
+            binding_hex(&first),
             (
                 "920c5417cbaa3c125c41e031e8fa53d7c201e5b904020d5e03eadde2136fa4de".to_owned(),
                 "6b5afbf974893db00c7def8c28d74789b0f02f3b13bbc38cb5c1459fb12fbaa7".to_owned(),
@@ -4258,60 +4147,24 @@ mod tests {
     fn zk_ams_compiled_profile_rejects_every_binding_mismatch() {
         let valid = zk_ams_activation();
         validate_compiled_privacy_activation_v1(&valid).expect("exact profile");
-        let mutations: [(
-            CompiledPrivacyProfileValidationErrorV1,
-            fn(&mut PrivacyProtocolActivationRecordV1),
-        ); 8] = [
-            (
-                CompiledPrivacyProfileValidationErrorV1::ProofSystemMismatch,
-                |record| {
-                    record.proof_system_id =
-                        PrivacyProofSystemIdV1::VegaNeutronNovaSpartanHyraxT256;
-                },
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::EngineMismatch,
-                |record| record.engine_id = PrivacyEngineIdV1::NativeVega,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ParameterIdMismatch,
-                |record| record.parameter_id.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ParameterDigestMismatch,
-                |record| record.parameter_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::VerifierDigestMismatch,
-                |record| record.verifier_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::StatementSchemaDigestMismatch,
-                |record| record.statement_schema_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::EngineManifestDigestMismatch,
-                |record| record.engine_manifest_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ProtocolLimitsMismatch,
-                |record| {
-                    record.protocol_limits =
-                        PrivacyProtocolActivationLimitsV1::IrohaZkAmsV1(ZkAmsActivationLimitsV1 {
-                            max_batch_size: ZK_AMS_MAX_BATCH_SIZE_V1 + 1,
-                            max_ring_size: ZK_AMS_MAX_RING_SIZE_V1,
-                        });
-                },
-            ),
-        ];
-        for (expected, mutate) in mutations {
-            let mut changed = valid;
-            mutate(&mut changed);
-            assert_eq!(
-                validate_compiled_privacy_activation_v1(&changed),
-                Err(expected)
-            );
-        }
+        assert_binding_mutations(
+            valid,
+            &[
+                BindingMutation::ProofSystem(
+                    PrivacyProofSystemIdV1::VegaNeutronNovaSpartanHyraxT256,
+                ),
+                BindingMutation::Engine(PrivacyEngineIdV1::NativeVega),
+                BindingMutation::ParameterId,
+                BindingMutation::ParameterDigest,
+                BindingMutation::VerifierDigest,
+                BindingMutation::StatementSchemaDigest,
+                BindingMutation::EngineManifestDigest,
+                BindingMutation::ProtocolLimits(zk_ams_limits(
+                    ZK_AMS_MAX_BATCH_SIZE_V1 + 1,
+                    ZK_AMS_MAX_RING_SIZE_V1,
+                )),
+            ],
+        );
     }
 
     #[test]
@@ -4345,36 +4198,12 @@ mod tests {
 
     #[test]
     fn verange_profile_is_deterministic_and_uses_effective_global_cap() {
-        let first = compiled_privacy_profile_v1(PrivacyProtocolIdV1::VeRangeTransparentRangeV1)
-            .expect("profile");
-        let second = compiled_privacy_profile_v1(PrivacyProtocolIdV1::VeRangeTransparentRangeV1)
-            .expect("profile");
-        assert_eq!(first, second);
+        let first =
+            deterministic_profile(PrivacyProtocolIdV1::VeRangeTransparentRangeV1, "profile");
+        assert_eq!(first.protocol_limits, verange_limits(8));
+        assert_nonzero_bindings(&first);
         assert_eq!(
-            first.protocol_limits,
-            PrivacyProtocolActivationLimitsV1::VeRangeTransparentRangeV1(
-                VeRangeActivationLimitsV1 {
-                    max_aggregation_count: 8,
-                }
-            )
-        );
-        for digest in [
-            *first.parameter_id.as_bytes(),
-            *first.parameter_digest.as_bytes(),
-            *first.verifier_digest.as_bytes(),
-            *first.statement_schema_digest.as_bytes(),
-            *first.engine_manifest_digest.as_bytes(),
-        ] {
-            assert_ne!(digest, [0; 32]);
-        }
-        assert_eq!(
-            (
-                hex::encode(first.parameter_id.as_bytes()),
-                hex::encode(first.parameter_digest.as_bytes()),
-                hex::encode(first.verifier_digest.as_bytes()),
-                hex::encode(first.statement_schema_digest.as_bytes()),
-                hex::encode(first.engine_manifest_digest.as_bytes()),
-            ),
+            binding_hex(&first),
             (
                 "97e8be40e495bb6723db0ca73c04d2441ff166cf2163ddd2662c7e6a083f2c32".to_owned(),
                 "3d79fe744741f956cb589f45774f922b849cf93833e6a9ebdedf1f815f1b7b44".to_owned(),
@@ -4387,32 +4216,14 @@ mod tests {
 
     #[test]
     fn anonymous_pgc_profile_is_deterministic_complete_and_bounded() {
-        let first = compiled_privacy_profile_v1(PrivacyProtocolIdV1::AnonymousPgcKOutOfNV1)
-            .expect("profile");
-        let second = compiled_privacy_profile_v1(PrivacyProtocolIdV1::AnonymousPgcKOutOfNV1)
-            .expect("profile");
-        assert_eq!(first, second);
+        let first = deterministic_profile(PrivacyProtocolIdV1::AnonymousPgcKOutOfNV1, "profile");
         assert_eq!(
             PGC_BOOTSTRAP_INITIAL_EPOCH_V1,
             PRIVACY_PGC_BOOTSTRAP_INITIAL_EPOCH_V1
         );
+        assert_eq!(first.protocol_limits, pgc_limits(64, 8));
         assert_eq!(
-            first.protocol_limits,
-            PrivacyProtocolActivationLimitsV1::AnonymousPgcKOutOfNV1(
-                AnonymousPgcActivationLimitsV1 {
-                    max_anonymity_set_size: 64,
-                    max_recipient_count: 8,
-                }
-            )
-        );
-        assert_eq!(
-            (
-                hex::encode(first.parameter_id.as_bytes()),
-                hex::encode(first.parameter_digest.as_bytes()),
-                hex::encode(first.verifier_digest.as_bytes()),
-                hex::encode(first.statement_schema_digest.as_bytes()),
-                hex::encode(first.engine_manifest_digest.as_bytes()),
-            ),
+            binding_hex(&first),
             (
                 "58c1a93d39f23727ae8b5bbb661414f3dcadf2479575282cd7e3b9ebbb5589fc".to_owned(),
                 "ca09d19ed5f3bb56ba7432a67b7ad14697c4874ab7870ea53441e4df0624bd7b".to_owned(),
@@ -4425,13 +4236,10 @@ mod tests {
 
     #[test]
     fn jindo_profile_is_deterministic_complete_and_bounded() {
-        let first =
-            compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV0)
-                .expect("profile");
-        let second =
-            compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV0)
-                .expect("profile");
-        assert_eq!(first, second);
+        let first = deterministic_profile(
+            PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV0,
+            "profile",
+        );
         assert_eq!(
             first.proof_system_id,
             PrivacyProofSystemIdV1::JindoPolynomialCommitment
@@ -4441,11 +4249,8 @@ mod tests {
         assert_ne!(jindo_crs_digest_v1(), [0; 32]);
         assert_eq!(
             first.protocol_limits,
-            PrivacyProtocolActivationLimitsV1::IrohaJindoPolynomialCommitmentV0(
-                JindoActivationLimitsV1 {
-                    max_polynomial_count: u32::try_from(JINDO_MAX_BATCH_SIZE_V1)
-                        .expect("fixed Jindo batch size fits u32"),
-                }
+            jindo_limits(
+                u32::try_from(JINDO_MAX_BATCH_SIZE_V1).expect("fixed Jindo batch size fits u32")
             )
         );
         assert_eq!(
@@ -4470,11 +4275,8 @@ mod tests {
 
     #[test]
     fn vega_profile_is_deterministic_complete_and_bounded() {
-        let first = compiled_privacy_profile_v1(PrivacyProtocolIdV1::VegaExistingCredentialZkV0)
-            .expect("profile");
-        let second = compiled_privacy_profile_v1(PrivacyProtocolIdV1::VegaExistingCredentialZkV0)
-            .expect("profile");
-        assert_eq!(first, second);
+        let first =
+            deterministic_profile(PrivacyProtocolIdV1::VegaExistingCredentialZkV0, "profile");
         assert_eq!(
             first.proof_system_id,
             PrivacyProofSystemIdV1::VegaNeutronNovaSpartanHyraxT256
@@ -4487,23 +4289,9 @@ mod tests {
         assert!(MAX_VEGA_PROOF_BYTES_V1 <= TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1 as usize);
         assert_ne!(vega_mdl_canonical_relation_digest_v1(), [0; 32]);
         assert_ne!(vega_mdl_compiled_profile_digest_v1(), [0; 32]);
-        for digest in [
-            *first.parameter_id.as_bytes(),
-            *first.parameter_digest.as_bytes(),
-            *first.verifier_digest.as_bytes(),
-            *first.statement_schema_digest.as_bytes(),
-            *first.engine_manifest_digest.as_bytes(),
-        ] {
-            assert_ne!(digest, [0; 32]);
-        }
+        assert_nonzero_bindings(&first);
         assert_eq!(
-            (
-                hex::encode(first.parameter_id.as_bytes()),
-                hex::encode(first.parameter_digest.as_bytes()),
-                hex::encode(first.verifier_digest.as_bytes()),
-                hex::encode(first.statement_schema_digest.as_bytes()),
-                hex::encode(first.engine_manifest_digest.as_bytes()),
-            ),
+            binding_hex(&first),
             (
                 "9fa2a07d17989e07bb7ff804bb408e95e127b80ab5e01258b77af9b00c82607d".to_owned(),
                 "cf6bb53805e982444751db072c04d8b52dd9e14712cb90bbf23f68bbf2650c82".to_owned(),
@@ -4545,157 +4333,55 @@ mod tests {
     fn vega_compiled_profile_rejects_every_binding_mismatch() {
         let valid = vega_activation();
         validate_compiled_privacy_activation_v1(&valid).expect("exact profile");
-        let mutations: [(
-            CompiledPrivacyProfileValidationErrorV1,
-            fn(&mut PrivacyProtocolActivationRecordV1),
-        ); 7] = [
-            (
-                CompiledPrivacyProfileValidationErrorV1::ProofSystemMismatch,
-                |record| {
-                    record.proof_system_id = PrivacyProofSystemIdV1::IrohaVeRangeP256;
-                },
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::EngineMismatch,
-                |record| record.engine_id = PrivacyEngineIdV1::NativeVeRangeP256,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ParameterIdMismatch,
-                |record| record.parameter_id.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ParameterDigestMismatch,
-                |record| record.parameter_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::VerifierDigestMismatch,
-                |record| record.verifier_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::StatementSchemaDigestMismatch,
-                |record| record.statement_schema_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::EngineManifestDigestMismatch,
-                |record| record.engine_manifest_digest.0[0] ^= 1,
-            ),
-        ];
-        for (expected, mutate) in mutations {
-            let mut changed = valid;
-            mutate(&mut changed);
-            assert_eq!(
-                validate_compiled_privacy_activation_v1(&changed),
-                Err(expected)
-            );
-        }
+        assert_binding_mutations(
+            valid,
+            &[
+                BindingMutation::ProofSystem(PrivacyProofSystemIdV1::IrohaVeRangeP256),
+                BindingMutation::Engine(PrivacyEngineIdV1::NativeVeRangeP256),
+                BindingMutation::ParameterId,
+                BindingMutation::ParameterDigest,
+                BindingMutation::VerifierDigest,
+                BindingMutation::StatementSchemaDigest,
+                BindingMutation::EngineManifestDigest,
+            ],
+        );
     }
 
     #[test]
     fn jindo_compiled_profile_rejects_every_binding_and_policy_mismatch() {
         let valid = jindo_activation();
         validate_compiled_privacy_activation_v1(&valid).expect("exact profile");
-        let mutations: [(
-            CompiledPrivacyProfileValidationErrorV1,
-            fn(&mut PrivacyProtocolActivationRecordV1),
-        ); 8] = [
-            (
-                CompiledPrivacyProfileValidationErrorV1::ProofSystemMismatch,
-                |record| {
-                    record.proof_system_id = PrivacyProofSystemIdV1::IrohaVeRangeP256;
-                },
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::EngineMismatch,
-                |record| record.engine_id = PrivacyEngineIdV1::NativeVeRangeP256,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ParameterIdMismatch,
-                |record| record.parameter_id.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ParameterDigestMismatch,
-                |record| record.parameter_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::VerifierDigestMismatch,
-                |record| record.verifier_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::StatementSchemaDigestMismatch,
-                |record| record.statement_schema_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::EngineManifestDigestMismatch,
-                |record| record.engine_manifest_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ProtocolLimitsMismatch,
-                |record| {
-                    record.protocol_limits =
-                        PrivacyProtocolActivationLimitsV1::IrohaJindoPolynomialCommitmentV0(
-                            JindoActivationLimitsV1 {
-                                max_polynomial_count: 5,
-                            },
-                        );
-                },
-            ),
-        ];
-        for (expected, mutate) in mutations {
-            let mut changed = valid;
-            mutate(&mut changed);
-            assert_eq!(
-                validate_compiled_privacy_activation_v1(&changed),
-                Err(expected)
-            );
-        }
+        assert_binding_mutations(
+            valid,
+            &[
+                BindingMutation::ProofSystem(PrivacyProofSystemIdV1::IrohaVeRangeP256),
+                BindingMutation::Engine(PrivacyEngineIdV1::NativeVeRangeP256),
+                BindingMutation::ParameterId,
+                BindingMutation::ParameterDigest,
+                BindingMutation::VerifierDigest,
+                BindingMutation::StatementSchemaDigest,
+                BindingMutation::EngineManifestDigest,
+                BindingMutation::ProtocolLimits(jindo_limits(5)),
+            ],
+        );
     }
 
     #[test]
     fn every_compiled_cryptographic_binding_is_immutable() {
         let valid = verange_activation();
         validate_compiled_privacy_activation_v1(&valid).expect("exact profile");
-
-        let mutations: [(
-            CompiledPrivacyProfileValidationErrorV1,
-            fn(&mut PrivacyProtocolActivationRecordV1),
-        ); 7] = [
-            (
-                CompiledPrivacyProfileValidationErrorV1::ProofSystemMismatch,
-                |record| record.proof_system_id = PrivacyProofSystemIdV1::StarkFriSha256Goldilocks,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::EngineMismatch,
-                |record| record.engine_id = PrivacyEngineIdV1::NativeGoldilocksStarkFri,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ParameterIdMismatch,
-                |record| record.parameter_id.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ParameterDigestMismatch,
-                |record| record.parameter_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::VerifierDigestMismatch,
-                |record| record.verifier_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::StatementSchemaDigestMismatch,
-                |record| record.statement_schema_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::EngineManifestDigestMismatch,
-                |record| record.engine_manifest_digest.0[0] ^= 1,
-            ),
-        ];
-        for (expected, mutate) in mutations {
-            let mut changed = valid;
-            mutate(&mut changed);
-            assert_eq!(
-                validate_compiled_privacy_activation_v1(&changed),
-                Err(expected)
-            );
-        }
+        assert_binding_mutations(
+            valid,
+            &[
+                BindingMutation::ProofSystem(PrivacyProofSystemIdV1::StarkFriSha256Goldilocks),
+                BindingMutation::Engine(PrivacyEngineIdV1::NativeGoldilocksStarkFri),
+                BindingMutation::ParameterId,
+                BindingMutation::ParameterDigest,
+                BindingMutation::VerifierDigest,
+                BindingMutation::StatementSchemaDigest,
+                BindingMutation::EngineManifestDigest,
+            ],
+        );
     }
 
     #[test]
@@ -4704,225 +4390,68 @@ mod tests {
             compiled_privacy_profile_v1(PrivacyProtocolIdV1::VeRangeTransparentRangeV1)
                 .expect("VeRange profile");
         let mut verange = verange_activation();
-        verange.protocol_limits = PrivacyProtocolActivationLimitsV1::VeRangeTransparentRangeV1(
-            VeRangeActivationLimitsV1 {
-                max_aggregation_count: 1,
-            },
-        );
+        verange.protocol_limits = verange_limits(1);
         validate_compiled_privacy_activation_v1(&verange).expect("lower VeRange policy");
-        assert_eq!(verange.parameter_id, verange_compiled.parameter_id);
-        assert_eq!(verange.parameter_digest, verange_compiled.parameter_digest);
-        assert_eq!(verange.verifier_digest, verange_compiled.verifier_digest);
-        assert_eq!(
-            verange.statement_schema_digest,
-            verange_compiled.statement_schema_digest
-        );
-        assert_eq!(
-            verange.engine_manifest_digest,
-            verange_compiled.engine_manifest_digest
-        );
+        assert_same_bindings(&verange, &verange_compiled);
 
         let pgc_compiled = compiled_privacy_profile_v1(PrivacyProtocolIdV1::AnonymousPgcKOutOfNV1)
             .expect("PGC profile");
         let mut pgc = pgc_activation();
-        pgc.protocol_limits = PrivacyProtocolActivationLimitsV1::AnonymousPgcKOutOfNV1(
-            AnonymousPgcActivationLimitsV1 {
-                max_anonymity_set_size: 16,
-                max_recipient_count: 1,
-            },
-        );
+        pgc.protocol_limits = pgc_limits(16, 1);
         validate_compiled_privacy_activation_v1(&pgc).expect("lower PGC policy");
-        assert_eq!(pgc.parameter_id, pgc_compiled.parameter_id);
-        assert_eq!(pgc.parameter_digest, pgc_compiled.parameter_digest);
-        assert_eq!(pgc.verifier_digest, pgc_compiled.verifier_digest);
-        assert_eq!(
-            pgc.statement_schema_digest,
-            pgc_compiled.statement_schema_digest
-        );
-        assert_eq!(
-            pgc.engine_manifest_digest,
-            pgc_compiled.engine_manifest_digest
-        );
+        assert_same_bindings(&pgc, &pgc_compiled);
 
         let zk_ams_compiled =
             compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaZkAmsV1).expect("ZK-AMS profile");
         let mut zk_ams = zk_ams_activation();
-        zk_ams.protocol_limits =
-            PrivacyProtocolActivationLimitsV1::IrohaZkAmsV1(ZkAmsActivationLimitsV1 {
-                max_batch_size: 1,
-                max_ring_size: 16,
-            });
+        zk_ams.protocol_limits = zk_ams_limits(1, 16);
         validate_compiled_privacy_activation_v1(&zk_ams).expect("lower ZK-AMS policy");
-        assert_eq!(zk_ams.parameter_id, zk_ams_compiled.parameter_id);
-        assert_eq!(zk_ams.parameter_digest, zk_ams_compiled.parameter_digest);
-        assert_eq!(zk_ams.verifier_digest, zk_ams_compiled.verifier_digest);
-        assert_eq!(
-            zk_ams.statement_schema_digest,
-            zk_ams_compiled.statement_schema_digest
-        );
-        assert_eq!(
-            zk_ams.engine_manifest_digest,
-            zk_ams_compiled.engine_manifest_digest
-        );
+        assert_same_bindings(&zk_ams, &zk_ams_compiled);
 
         let jindo_compiled =
             compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV0)
                 .expect("Jindo profile");
         let mut jindo = jindo_activation();
-        jindo.protocol_limits = PrivacyProtocolActivationLimitsV1::IrohaJindoPolynomialCommitmentV0(
-            JindoActivationLimitsV1 {
-                max_polynomial_count: 1,
-            },
-        );
+        jindo.protocol_limits = jindo_limits(1);
         validate_compiled_privacy_activation_v1(&jindo).expect("lower Jindo policy");
-        assert_eq!(jindo.parameter_id, jindo_compiled.parameter_id);
-        assert_eq!(jindo.parameter_digest, jindo_compiled.parameter_digest);
-        assert_eq!(jindo.verifier_digest, jindo_compiled.verifier_digest);
-        assert_eq!(
-            jindo.statement_schema_digest,
-            jindo_compiled.statement_schema_digest
-        );
-        assert_eq!(
-            jindo.engine_manifest_digest,
-            jindo_compiled.engine_manifest_digest
-        );
+        assert_same_bindings(&jindo, &jindo_compiled);
 
         let orchard_compiled =
             compiled_privacy_profile_v1(PrivacyProtocolIdV1::OrchardHalo2ActionsV1)
                 .expect("Orchard profile");
         let mut orchard = orchard_activation();
-        orchard.protocol_limits =
-            PrivacyProtocolActivationLimitsV1::OrchardHalo2ActionsV1(OrchardActivationLimitsV1 {
-                max_action_count: 1,
-            });
+        orchard.protocol_limits = orchard_limits(1);
         validate_compiled_privacy_activation_v1(&orchard).expect("lower Orchard policy");
-        assert_eq!(orchard.parameter_id, orchard_compiled.parameter_id);
-        assert_eq!(orchard.parameter_digest, orchard_compiled.parameter_digest);
-        assert_eq!(orchard.verifier_digest, orchard_compiled.verifier_digest);
-        assert_eq!(
-            orchard.statement_schema_digest,
-            orchard_compiled.statement_schema_digest
-        );
-        assert_eq!(
-            orchard.engine_manifest_digest,
-            orchard_compiled.engine_manifest_digest
-        );
+        assert_same_bindings(&orchard, &orchard_compiled);
     }
 
     #[test]
     fn compiled_validation_rejects_protocol_limit_overflow_mismatch_and_invalid_lowering() {
-        let mut invalid = Vec::new();
-
-        let mut verange_over = verange_activation();
-        verange_over.protocol_limits = PrivacyProtocolActivationLimitsV1::VeRangeTransparentRangeV1(
-            VeRangeActivationLimitsV1 {
-                max_aggregation_count: 9,
-            },
-        );
-        invalid.push(verange_over);
-
-        let mut pgc_n_over = pgc_activation();
-        pgc_n_over.protocol_limits = PrivacyProtocolActivationLimitsV1::AnonymousPgcKOutOfNV1(
-            AnonymousPgcActivationLimitsV1 {
-                max_anonymity_set_size: 65,
-                max_recipient_count: 8,
-            },
-        );
-        invalid.push(pgc_n_over);
-
-        let mut pgc_k_over = pgc_activation();
-        pgc_k_over.protocol_limits = PrivacyProtocolActivationLimitsV1::AnonymousPgcKOutOfNV1(
-            AnonymousPgcActivationLimitsV1 {
-                max_anonymity_set_size: 64,
-                max_recipient_count: 9,
-            },
-        );
-        invalid.push(pgc_k_over);
-
-        let mut pgc_bad_closed_set = pgc_activation();
-        pgc_bad_closed_set.protocol_limits =
-            PrivacyProtocolActivationLimitsV1::AnonymousPgcKOutOfNV1(
-                AnonymousPgcActivationLimitsV1 {
-                    max_anonymity_set_size: 17,
-                    max_recipient_count: 1,
-                },
-            );
-        invalid.push(pgc_bad_closed_set);
-
-        let mut zk_ams_batch_over = zk_ams_activation();
-        zk_ams_batch_over.protocol_limits =
-            PrivacyProtocolActivationLimitsV1::IrohaZkAmsV1(ZkAmsActivationLimitsV1 {
-                max_batch_size: ZK_AMS_MAX_BATCH_SIZE_V1 + 1,
-                max_ring_size: ZK_AMS_MAX_RING_SIZE_V1,
-            });
-        invalid.push(zk_ams_batch_over);
-
-        let mut zk_ams_ring_over = zk_ams_activation();
-        zk_ams_ring_over.protocol_limits =
-            PrivacyProtocolActivationLimitsV1::IrohaZkAmsV1(ZkAmsActivationLimitsV1 {
-                max_batch_size: ZK_AMS_MAX_BATCH_SIZE_V1,
-                max_ring_size: ZK_AMS_MAX_RING_SIZE_V1 + 1,
-            });
-        invalid.push(zk_ams_ring_over);
-
-        let mut zk_ams_bad_closed_set = zk_ams_activation();
-        zk_ams_bad_closed_set.protocol_limits =
-            PrivacyProtocolActivationLimitsV1::IrohaZkAmsV1(ZkAmsActivationLimitsV1 {
-                max_batch_size: 1,
-                max_ring_size: 17,
-            });
-        invalid.push(zk_ams_bad_closed_set);
-
-        let mut zero_verange = verange_activation();
-        zero_verange.protocol_limits = PrivacyProtocolActivationLimitsV1::VeRangeTransparentRangeV1(
-            VeRangeActivationLimitsV1 {
-                max_aggregation_count: 0,
-            },
-        );
-        invalid.push(zero_verange);
-
-        let mut jindo_over = jindo_activation();
-        jindo_over.protocol_limits =
-            PrivacyProtocolActivationLimitsV1::IrohaJindoPolynomialCommitmentV0(
-                JindoActivationLimitsV1 {
-                    max_polynomial_count: 5,
-                },
-            );
-        invalid.push(jindo_over);
-
-        let mut zero_jindo = jindo_activation();
-        zero_jindo.protocol_limits =
-            PrivacyProtocolActivationLimitsV1::IrohaJindoPolynomialCommitmentV0(
-                JindoActivationLimitsV1 {
-                    max_polynomial_count: 0,
-                },
-            );
-        invalid.push(zero_jindo);
-
-        let mut orchard_over = orchard_activation();
-        orchard_over.protocol_limits =
-            PrivacyProtocolActivationLimitsV1::OrchardHalo2ActionsV1(OrchardActivationLimitsV1 {
-                max_action_count: ORCHARD_MODEL_MAX_ACTIONS_V1 + 1,
-            });
-        invalid.push(orchard_over);
-
-        let mut zero_orchard = orchard_activation();
-        zero_orchard.protocol_limits =
-            PrivacyProtocolActivationLimitsV1::OrchardHalo2ActionsV1(OrchardActivationLimitsV1 {
-                max_action_count: 0,
-            });
-        invalid.push(zero_orchard);
-
-        let mut wrong_variant = verange_activation();
-        wrong_variant.protocol_limits = PrivacyProtocolActivationLimitsV1::AnonymousPgcKOutOfNV1(
-            AnonymousPgcActivationLimitsV1 {
-                max_anonymity_set_size: 16,
-                max_recipient_count: 1,
-            },
-        );
-        invalid.push(wrong_variant);
-
-        for activation in invalid {
+        for (mut activation, protocol_limits) in [
+            (verange_activation(), verange_limits(9)),
+            (pgc_activation(), pgc_limits(65, 8)),
+            (pgc_activation(), pgc_limits(64, 9)),
+            (pgc_activation(), pgc_limits(17, 1)),
+            (
+                zk_ams_activation(),
+                zk_ams_limits(ZK_AMS_MAX_BATCH_SIZE_V1 + 1, ZK_AMS_MAX_RING_SIZE_V1),
+            ),
+            (
+                zk_ams_activation(),
+                zk_ams_limits(ZK_AMS_MAX_BATCH_SIZE_V1, ZK_AMS_MAX_RING_SIZE_V1 + 1),
+            ),
+            (zk_ams_activation(), zk_ams_limits(1, 17)),
+            (verange_activation(), verange_limits(0)),
+            (jindo_activation(), jindo_limits(5)),
+            (jindo_activation(), jindo_limits(0)),
+            (
+                orchard_activation(),
+                orchard_limits(ORCHARD_MODEL_MAX_ACTIONS_V1 + 1),
+            ),
+            (orchard_activation(), orchard_limits(0)),
+            (verange_activation(), pgc_limits(16, 1)),
+        ] {
+            activation.protocol_limits = protocol_limits;
             assert_eq!(
                 validate_compiled_privacy_activation_v1(&activation),
                 Err(CompiledPrivacyProfileValidationErrorV1::ProtocolLimitsMismatch)
@@ -4935,13 +4464,7 @@ mod tests {
         let candidate = zk_x509_release_candidate_profile_material_v1()
             .expect("release candidate profile material");
         assert_eq!(
-            (
-                hex::encode(candidate.parameter_id.as_bytes()),
-                hex::encode(candidate.parameter_digest.as_bytes()),
-                hex::encode(candidate.verifier_digest.as_bytes()),
-                hex::encode(candidate.statement_schema_digest.as_bytes()),
-                hex::encode(candidate.engine_manifest_digest.as_bytes()),
-            ),
+            binding_hex(&candidate),
             (
                 "1ef8a47c6314a4a91e4446086b8c0c7110879e7770b441c663c1c398d5ea518b".to_owned(),
                 "19c064109579bf83809043cec4e1ea9744af3486251e5253911f4d87634999ff".to_owned(),
@@ -4964,64 +4487,24 @@ mod tests {
             PrivacyProtocolActivationLimitsV1::IrohaZkX509StarkP256V0
         );
 
-        let mutations: [(
-            CompiledPrivacyProfileValidationErrorV1,
-            fn(&mut PrivacyProtocolActivationRecordV1),
-        ); 8] = [
-            (
-                CompiledPrivacyProfileValidationErrorV1::ProofSystemMismatch,
-                |record| {
-                    record.proof_system_id =
-                        PrivacyProtocolIdV1::VeRangeTransparentRangeV1.expected_proof_system();
-                },
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::EngineMismatch,
-                |record| {
-                    record.engine_id =
-                        PrivacyProtocolIdV1::VeRangeTransparentRangeV1.expected_engine();
-                },
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ParameterIdMismatch,
-                |record| record.parameter_id.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ParameterDigestMismatch,
-                |record| record.parameter_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::VerifierDigestMismatch,
-                |record| record.verifier_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::StatementSchemaDigestMismatch,
-                |record| record.statement_schema_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::EngineManifestDigestMismatch,
-                |record| record.engine_manifest_digest.0[0] ^= 1,
-            ),
-            (
-                CompiledPrivacyProfileValidationErrorV1::ProtocolLimitsMismatch,
-                |record| {
-                    record.protocol_limits =
-                        PrivacyProtocolActivationLimitsV1::VeRangeTransparentRangeV1(
-                            VeRangeActivationLimitsV1 {
-                                max_aggregation_count: 1,
-                            },
-                        );
-                },
-            ),
-        ];
-        for (expected, mutate) in mutations {
-            let mut changed = valid;
-            mutate(&mut changed);
-            assert_eq!(
-                validate_compiled_privacy_activation_against_profile_v1(&changed, &candidate),
-                Err(expected)
-            );
-        }
+        assert_binding_mutations_against_profile(
+            valid,
+            &candidate,
+            &[
+                BindingMutation::ProofSystem(
+                    PrivacyProtocolIdV1::VeRangeTransparentRangeV1.expected_proof_system(),
+                ),
+                BindingMutation::Engine(
+                    PrivacyProtocolIdV1::VeRangeTransparentRangeV1.expected_engine(),
+                ),
+                BindingMutation::ParameterId,
+                BindingMutation::ParameterDigest,
+                BindingMutation::VerifierDigest,
+                BindingMutation::StatementSchemaDigest,
+                BindingMutation::EngineManifestDigest,
+                BindingMutation::ProtocolLimits(verange_limits(1)),
+            ],
+        );
 
         let mut wrong_protocol = valid;
         wrong_protocol.protocol_id = PrivacyProtocolIdV1::VeRangeTransparentRangeV1;
@@ -5035,26 +4518,22 @@ mod tests {
     fn anonymous_pgc_compiled_bindings_are_immutable() {
         let valid = pgc_activation();
         validate_compiled_privacy_activation_v1(&valid).expect("exact profile");
-        let mutations: [fn(&mut PrivacyProtocolActivationRecordV1); 5] = [
-            |record| {
-                record.parameter_digest.0[0] ^= 1;
-            },
-            |record| record.verifier_digest.0[0] ^= 1,
-            |record| record.statement_schema_digest.0[0] ^= 1,
-            |record| record.engine_manifest_digest.0[0] ^= 1,
-            |record| {
-                let PrivacyProtocolActivationLimitsV1::AnonymousPgcKOutOfNV1(ref mut limits) =
-                    record.protocol_limits
-                else {
-                    unreachable!("fixture is Anonymous PGC");
-                };
-                limits.max_recipient_count += 1;
-            },
-        ];
-        for mutate in mutations {
-            let mut changed = valid;
-            mutate(&mut changed);
-            assert!(validate_compiled_privacy_activation_v1(&changed).is_err());
-        }
+        assert_binding_mutations(
+            valid,
+            &[
+                BindingMutation::ParameterDigest,
+                BindingMutation::VerifierDigest,
+                BindingMutation::StatementSchemaDigest,
+                BindingMutation::EngineManifestDigest,
+            ],
+        );
+        let mut changed = valid;
+        let PrivacyProtocolActivationLimitsV1::AnonymousPgcKOutOfNV1(ref mut limits) =
+            changed.protocol_limits
+        else {
+            unreachable!("fixture is Anonymous PGC");
+        };
+        limits.max_recipient_count += 1;
+        assert!(validate_compiled_privacy_activation_v1(&changed).is_err());
     }
 }

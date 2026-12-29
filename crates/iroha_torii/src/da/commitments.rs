@@ -729,6 +729,34 @@ mod tests {
         response.expect("proof should be returned").proof
     }
 
+    fn assert_bundle_proof_valid(
+        bundle: &DaCommitmentBundle,
+        proof: &DaCommitmentProof,
+        lanes: &[(LaneId, DaProofScheme)],
+    ) {
+        let mut header = BlockHeader::new(
+            NonZeroU64::new(proof.location.block_height).expect("non-zero height"),
+            None,
+            None,
+            None,
+            0,
+            0,
+        );
+        header.set_da_commitments_hash(bundle.merkle_commitment());
+        let config = lane_config_with_entries(lanes);
+        let policies = iroha_core::da::proof_policy_bundle(&config);
+        header.set_da_proof_policies_hash(Some(iroha_crypto::HashOf::new(&policies)));
+        assert!(verify_da_commitment_proof(proof, &header, &policies).is_ok());
+    }
+
+    async fn two_record_proof_fixture() -> (crate::SharedAppState, DaCommitmentProof) {
+        let records = vec![sample_record(1, 1, 1), sample_record(1, 2, 2)];
+        let manifest = records[1].manifest_hash;
+        let app = app_with_da_commitment_bundle(records);
+        let proof = prove_for_manifest(app.clone(), manifest).await;
+        (app, proof)
+    }
+
     async fn verify_invalid(
         app: crate::SharedAppState,
         proof: DaCommitmentProof,
@@ -899,24 +927,14 @@ mod tests {
         let bundle = store
             .bundle_at(proof.location.block_height)
             .expect("bundle present");
-        let mut header = BlockHeader::new(
-            NonZeroU64::new(proof.location.block_height).expect("non-zero height"),
-            None,
-            None,
-            None,
-            0,
-            0,
+        assert_bundle_proof_valid(
+            bundle,
+            &proof,
+            &[
+                (LaneId::new(1), DaProofScheme::MerkleSha256),
+                (LaneId::new(2), DaProofScheme::MerkleSha256),
+            ],
         );
-        header.set_da_commitments_hash(bundle.merkle_commitment());
-
-        let config = lane_config_with_entries(&[
-            (LaneId::new(1), DaProofScheme::MerkleSha256),
-            (LaneId::new(2), DaProofScheme::MerkleSha256),
-        ]);
-        let policies = iroha_core::da::proof_policy_bundle(&config);
-        header.set_da_proof_policies_hash(Some(iroha_crypto::HashOf::new(&policies)));
-
-        assert!(verify_da_commitment_proof(&proof, &header, &policies).is_ok());
     }
 
     #[test]
@@ -950,20 +968,11 @@ mod tests {
             .bundle_at(proof.location.block_height)
             .expect("committed bundle present");
         assert_eq!(bundle.commitments.as_slice(), &[stale_duplicate, later]);
-        let mut header = BlockHeader::new(
-            NonZeroU64::new(proof.location.block_height).expect("non-zero height"),
-            None,
-            None,
-            None,
-            0,
-            0,
+        assert_bundle_proof_valid(
+            bundle,
+            &proof,
+            &[(LaneId::new(2), DaProofScheme::MerkleSha256)],
         );
-        header.set_da_commitments_hash(bundle.merkle_commitment());
-        let config = lane_config_with_entries(&[(LaneId::new(2), DaProofScheme::MerkleSha256)]);
-        let policies = iroha_core::da::proof_policy_bundle(&config);
-        header.set_da_proof_policies_hash(Some(iroha_crypto::HashOf::new(&policies)));
-
-        assert!(verify_da_commitment_proof(&proof, &header, &policies).is_ok());
     }
 
     #[test]
@@ -1352,20 +1361,7 @@ mod tests {
 
     #[tokio::test]
     async fn verify_handler_rejects_tampered_merkle_root() {
-        let records = vec![sample_record(1, 1, 1), sample_record(1, 2, 2)];
-        let manifest = records[1].manifest_hash;
-        let app = app_with_da_commitment_bundle(records);
-
-        let JsonBody(response) = super::handler_prove_commitment(
-            State(app.clone()),
-            NoritoJson(DaCommitmentProofRequest {
-                manifest_hash: Some(manifest),
-                ..DaCommitmentProofRequest::default()
-            }),
-        )
-        .await
-        .expect("proof handler should succeed");
-        let mut proof = response.expect("proof should be returned").proof;
+        let (app, mut proof) = two_record_proof_fixture().await;
         proof.root = Hash::prehashed([0xEE; 32]);
 
         let JsonBody(verification) =
@@ -1384,10 +1380,7 @@ mod tests {
 
     #[tokio::test]
     async fn verify_handler_rejects_missing_bundle_reference() {
-        let records = vec![sample_record(1, 1, 1), sample_record(1, 2, 2)];
-        let manifest = records[1].manifest_hash;
-        let app = app_with_da_commitment_bundle(records);
-        let mut proof = prove_for_manifest(app.clone(), manifest).await;
+        let (app, mut proof) = two_record_proof_fixture().await;
         proof.location.block_height = 2;
 
         verify_invalid(app, proof, "block 2 not available in Kura").await;
@@ -1410,10 +1403,7 @@ mod tests {
 
     #[tokio::test]
     async fn verify_handler_rejects_out_of_bounds_index() {
-        let records = vec![sample_record(1, 1, 1), sample_record(1, 2, 2)];
-        let manifest = records[1].manifest_hash;
-        let app = app_with_da_commitment_bundle(records);
-        let mut proof = prove_for_manifest(app.clone(), manifest).await;
+        let (app, mut proof) = two_record_proof_fixture().await;
         proof.location.index_in_bundle = u32::MAX;
 
         verify_invalid(app, proof, "out of bounds").await;
@@ -1421,10 +1411,7 @@ mod tests {
 
     #[tokio::test]
     async fn verify_handler_rejects_bundle_len_mismatch() {
-        let records = vec![sample_record(1, 1, 1), sample_record(1, 2, 2)];
-        let manifest = records[1].manifest_hash;
-        let app = app_with_da_commitment_bundle(records);
-        let mut proof = prove_for_manifest(app.clone(), manifest).await;
+        let (app, mut proof) = two_record_proof_fixture().await;
         proof.bundle_len = proof.bundle_len.saturating_add(1);
 
         verify_invalid(app, proof, "Merkle path is not valid").await;
@@ -1432,10 +1419,7 @@ mod tests {
 
     #[tokio::test]
     async fn verify_handler_rejects_commitment_payload_mismatch() {
-        let records = vec![sample_record(1, 1, 1), sample_record(1, 2, 2)];
-        let manifest = records[1].manifest_hash;
-        let app = app_with_da_commitment_bundle(records);
-        let mut proof = prove_for_manifest(app.clone(), manifest).await;
+        let (app, mut proof) = two_record_proof_fixture().await;
         proof.commitment = sample_record(1, 9, 9);
 
         verify_invalid(app, proof, "Merkle path does not fold").await;
@@ -1443,10 +1427,7 @@ mod tests {
 
     #[tokio::test]
     async fn verify_handler_rejects_tampered_bundle_hash() {
-        let records = vec![sample_record(1, 1, 1), sample_record(1, 2, 2)];
-        let manifest = records[1].manifest_hash;
-        let app = app_with_da_commitment_bundle(records);
-        let mut proof = prove_for_manifest(app.clone(), manifest).await;
+        let (app, mut proof) = two_record_proof_fixture().await;
         proof.bundle_hash =
             HashOf::<DaCommitmentBundle>::from_untyped_unchecked(Hash::prehashed([0xAB; 32]));
 

@@ -5,45 +5,37 @@ use norito::{
     core::{self, DecodeFlagsGuard, header_flags, reset_decode_state},
 };
 
-#[test]
-fn compact_len_string_preserves_leading_varint_byte() {
+fn compact_len_string_frame() -> (String, Vec<u8>) {
     let raw = vec![0x01, b'a'];
-    let s = String::from_utf8(raw.clone()).expect("valid utf8");
-
+    let string = String::from_utf8(raw.clone()).expect("valid utf8");
     let mut payload = Vec::new();
     {
         let _guard = DecodeFlagsGuard::enter(header_flags::COMPACT_LEN);
         core::write_len_to_vec(&mut payload, raw.len() as u64);
     }
     payload.extend_from_slice(&raw);
-
     let bytes = core::frame_bare_with_header_flags::<String>(&payload, header_flags::COMPACT_LEN)
         .expect("frame payload");
+    (string, bytes)
+}
+
+#[test]
+fn compact_len_string_preserves_leading_varint_byte() {
+    let (string, bytes) = compact_len_string_frame();
 
     reset_decode_state();
     let out: String = core::decode_from_bytes(&bytes).expect("decode string");
-    assert_eq!(out.as_bytes(), s.as_bytes());
+    assert_eq!(out.as_bytes(), string.as_bytes());
     reset_decode_state();
 }
 
 #[test]
 fn compact_len_str_preserves_leading_varint_byte() {
-    let raw = vec![0x01, b'a'];
-    let s = String::from_utf8(raw.clone()).expect("valid utf8");
-
-    let mut payload = Vec::new();
-    {
-        let _guard = DecodeFlagsGuard::enter(header_flags::COMPACT_LEN);
-        core::write_len_to_vec(&mut payload, raw.len() as u64);
-    }
-    payload.extend_from_slice(&raw);
-
-    let bytes = core::frame_bare_with_header_flags::<String>(&payload, header_flags::COMPACT_LEN)
-        .expect("frame payload");
+    let (string, bytes) = compact_len_string_frame();
 
     reset_decode_state();
     let out: &str = core::decode_from_bytes(&bytes).expect("decode str");
-    assert_eq!(out.as_bytes(), s.as_bytes());
+    assert_eq!(out.as_bytes(), string.as_bytes());
     reset_decode_state();
 }
 

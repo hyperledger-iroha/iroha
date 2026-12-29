@@ -272,10 +272,121 @@ fn account_exists_before_transaction<V: Execute + Visit + ?Sized>(
 }
 
 #[cfg(test)]
-mod contract_deployment_bootstrap_tests {
-    use std::num::NonZeroU64;
+mod test_support {
+    use core::num::NonZeroU64;
 
-    use iroha_crypto::{Algorithm, Hash, KeyPair};
+    use iroha_crypto::{Algorithm, KeyPair};
+
+    use super::*;
+    use crate::{Iroha, prelude};
+
+    pub(super) fn account(seed: u8) -> AccountId {
+        let key_pair = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .expect("deterministic fixture seed must derive an account key");
+        AccountId::new(key_pair.public_key().clone())
+    }
+
+    pub(super) fn assert_post_genesis_dispatch(
+        authority: &AccountId,
+        instructions: &[InstructionBox],
+        scenario: &str,
+    ) {
+        for instruction in instructions {
+            let mut executor = TestExecutor::post_genesis(authority.clone());
+            visit_instruction(&mut executor, instruction);
+            assert!(
+                executor.verdict().is_ok(),
+                "{scenario} must reach Core dispatch: {instruction:?}"
+            );
+        }
+    }
+
+    #[derive(Debug)]
+    pub(super) struct TestExecutor {
+        host: Iroha,
+        context: prelude::Context,
+        verdict: crate::data_model::executor::Result<(), ValidationFail>,
+    }
+
+    impl TestExecutor {
+        pub(super) fn at_height(authority: AccountId, height: u64) -> Self {
+            Self {
+                host: Iroha,
+                context: prelude::Context {
+                    authority,
+                    curr_block: BlockHeader::new(
+                        NonZeroU64::new(height).expect("non-zero block height"),
+                        None,
+                        None,
+                        None,
+                        0,
+                        0,
+                    ),
+                },
+                verdict: Ok(()),
+            }
+        }
+
+        pub(super) fn genesis(authority: AccountId) -> Self {
+            Self::at_height(authority, 1)
+        }
+
+        pub(super) fn post_genesis(authority: AccountId) -> Self {
+            Self::at_height(authority, 2)
+        }
+    }
+
+    impl Execute for TestExecutor {
+        fn host(&self) -> &Iroha {
+            &self.host
+        }
+
+        fn context(&self) -> &prelude::Context {
+            &self.context
+        }
+
+        fn context_mut(&mut self) -> &mut prelude::Context {
+            &mut self.context
+        }
+
+        fn verdict(&self) -> &crate::data_model::executor::Result<(), ValidationFail> {
+            &self.verdict
+        }
+
+        fn deny(&mut self, reason: ValidationFail) {
+            self.verdict = Err(reason);
+        }
+    }
+
+    impl Visit for TestExecutor {
+        fn visit_ensure_alias(&mut self, operation: &EnsureAlias) {
+            super::visit_ensure_alias(self, operation);
+        }
+
+        fn visit_renew_alias_lease(&mut self, operation: &RenewAliasLease) {
+            super::visit_renew_alias_lease(self, operation);
+        }
+
+        fn visit_configure_alias_auto_renew(&mut self, operation: &ConfigureAliasAutoRenew) {
+            super::visit_configure_alias_auto_renew(self, operation);
+        }
+
+        fn visit_rebind_account_alias(&mut self, operation: &RebindAccountAlias) {
+            super::visit_rebind_account_alias(self, operation);
+        }
+
+        fn visit_compare_and_set_primary_account_alias(
+            &mut self,
+            operation: &CompareAndSetPrimaryAccountAlias,
+        ) {
+            super::visit_compare_and_set_primary_account_alias(self, operation);
+        }
+    }
+}
+
+#[cfg(test)]
+mod contract_deployment_bootstrap_tests {
+    use iroha_crypto::Hash;
     use iroha_data_model::{
         account::{AccountAlias, NewAccount, OpaqueAccountId},
         isi::smart_contract_code::{
@@ -288,14 +399,8 @@ mod contract_deployment_bootstrap_tests {
         smart_contract::manifest::ContractManifest,
     };
 
+    use super::test_support::{TestExecutor, account, assert_post_genesis_dispatch};
     use super::*;
-    use crate::{Iroha, prelude};
-
-    fn account(seed: u8) -> AccountId {
-        let key_pair = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
-            .expect("non-zero deterministic key seed");
-        AccountId::new(key_pair.public_key().clone())
-    }
 
     fn upload_instruction() -> InstructionBox {
         UploadSmartContractCodeChunk {
@@ -325,6 +430,36 @@ mod contract_deployment_bootstrap_tests {
         iroha_executor_data_model::permission::smart_contract::CanRegisterSmartContractCode.into()
     }
 
+    fn deployment_bootstrap(
+        authority: &AccountId,
+        deployment: InstructionBox,
+    ) -> Vec<InstructionBox> {
+        bootstrap_prefix(
+            Account::new(authority.clone()),
+            authority.clone(),
+            deployment_permission(),
+            deployment,
+        )
+    }
+
+    fn assert_bootstrap_recognized(authority: &AccountId, instructions: &[InstructionBox]) {
+        assert!(has_contract_deployment_self_bootstrap_prefix(
+            authority,
+            instructions
+        ));
+    }
+
+    fn assert_bootstrap_rejected(
+        authority: &AccountId,
+        instructions: &[InstructionBox],
+        scenario: &str,
+    ) {
+        assert!(
+            !has_contract_deployment_self_bootstrap_prefix(authority, instructions),
+            "bootstrap recognizer accepted {scenario}"
+        );
+    }
+
     fn manifest() -> ContractManifest {
         ContractManifest {
             seiyaku_name: None,
@@ -348,87 +483,20 @@ mod contract_deployment_bootstrap_tests {
         .into()
     }
 
-    #[derive(Debug)]
-    struct TestExecutor {
-        host: Iroha,
-        context: prelude::Context,
-        verdict: crate::data_model::executor::Result<(), ValidationFail>,
-    }
-
-    impl TestExecutor {
-        fn non_genesis(authority: AccountId) -> Self {
-            Self {
-                host: Iroha,
-                context: prelude::Context {
-                    authority,
-                    curr_block: BlockHeader::new(
-                        NonZeroU64::new(2).expect("non-zero block height"),
-                        None,
-                        None,
-                        None,
-                        0,
-                        0,
-                    ),
-                },
-                verdict: Ok(()),
-            }
-        }
-    }
-
-    impl Execute for TestExecutor {
-        fn host(&self) -> &Iroha {
-            &self.host
-        }
-
-        fn context(&self) -> &prelude::Context {
-            &self.context
-        }
-
-        fn context_mut(&mut self) -> &mut prelude::Context {
-            &mut self.context
-        }
-
-        fn verdict(&self) -> &crate::data_model::executor::Result<(), ValidationFail> {
-            &self.verdict
-        }
-
-        fn deny(&mut self, reason: ValidationFail) {
-            self.verdict = Err(reason);
-        }
-    }
-
-    impl Visit for TestExecutor {}
-
     #[test]
     fn exact_native_upload_self_bootstrap_prefix_is_recognized() {
         let authority = account(1);
-        let instructions = bootstrap_prefix(
-            Account::new(authority.clone()),
-            authority.clone(),
-            deployment_permission(),
-            upload_instruction(),
-        );
+        let instructions = deployment_bootstrap(&authority, upload_instruction());
 
-        assert!(has_contract_deployment_self_bootstrap_prefix(
-            &authority,
-            &instructions
-        ));
+        assert_bootstrap_recognized(&authority, &instructions);
     }
 
     #[test]
     fn exact_matching_code_manifest_self_bootstrap_prefix_is_recognized() {
         let authority = account(1);
-        let instructions = bootstrap_prefix(
-            Account::new(authority.clone()),
-            authority.clone(),
-            deployment_permission(),
-            manifest_instruction(),
-        );
+        let instructions = deployment_bootstrap(&authority, manifest_instruction());
 
-        assert!(has_contract_deployment_self_bootstrap_prefix(
-            &authority,
-            &instructions
-        ));
+        assert_bootstrap_recognized(&authority, &instructions);
     }
 
     #[test]
@@ -472,7 +540,7 @@ mod contract_deployment_bootstrap_tests {
         use crate::permission::ValidateGrantRevoke as _;
 
         let authority = account(1);
-        let executor = TestExecutor::non_genesis(authority.clone());
+        let executor = TestExecutor::post_genesis(authority.clone());
         let permission =
             iroha_executor_data_model::permission::smart_contract::CanRegisterSmartContractCode;
 
@@ -542,14 +610,7 @@ mod contract_deployment_bootstrap_tests {
             SetContractAlias::clear(contract_address).into(),
         ];
 
-        for instruction in instructions {
-            let mut executor = TestExecutor::non_genesis(authority.clone());
-            visit_instruction(&mut executor, &instruction);
-            assert!(
-                executor.verdict().is_ok(),
-                "known lifecycle instruction must reach Core dispatch: {instruction:?}"
-            );
-        }
+        assert_post_genesis_dispatch(&authority, &instructions, "known lifecycle instruction");
     }
 
     #[test]
@@ -563,10 +624,11 @@ mod contract_deployment_bootstrap_tests {
             deployment_permission(),
             upload_instruction(),
         );
-        assert!(!has_contract_deployment_self_bootstrap_prefix(
+        assert_bootstrap_rejected(
             &authority,
-            &wrong_account
-        ));
+            &wrong_account,
+            "registration for a different account",
+        );
 
         let wrong_destination = bootstrap_prefix(
             Account::new(authority.clone()),
@@ -574,10 +636,11 @@ mod contract_deployment_bootstrap_tests {
             deployment_permission(),
             upload_instruction(),
         );
-        assert!(!has_contract_deployment_self_bootstrap_prefix(
+        assert_bootstrap_rejected(
             &authority,
-            &wrong_destination
-        ));
+            &wrong_destination,
+            "permission grant to a different account",
+        );
 
         let malformed_permission = Permission::new(
             "CanRegisterSmartContractCode".into(),
@@ -589,28 +652,23 @@ mod contract_deployment_bootstrap_tests {
             malformed_permission,
             upload_instruction(),
         );
-        assert!(!has_contract_deployment_self_bootstrap_prefix(
+        assert_bootstrap_rejected(
             &authority,
-            &malformed_grant
-        ));
+            &malformed_grant,
+            "malformed deployment permission",
+        );
 
-        let cleanup = bootstrap_prefix(
-            Account::new(authority.clone()),
-            authority.clone(),
-            deployment_permission(),
+        let cleanup = deployment_bootstrap(
+            &authority,
             CancelSmartContractCodeUpload {
                 code_hash: Hash::new(b"executor deployment cleanup fixture"),
             }
             .into(),
         );
-        assert!(!has_contract_deployment_self_bootstrap_prefix(
-            &authority, &cleanup
-        ));
+        assert_bootstrap_rejected(&authority, &cleanup, "cleanup instruction");
 
-        let non_initial_upload = bootstrap_prefix(
-            Account::new(authority.clone()),
-            authority.clone(),
-            deployment_permission(),
+        let non_initial_upload = deployment_bootstrap(
+            &authority,
             UploadSmartContractCodeChunk {
                 code_hash: Hash::new(b"executor non-initial bootstrap fixture"),
                 total_size: 2,
@@ -620,43 +678,23 @@ mod contract_deployment_bootstrap_tests {
             }
             .into(),
         );
-        assert!(!has_contract_deployment_self_bootstrap_prefix(
-            &authority,
-            &non_initial_upload
-        ));
+        assert_bootstrap_rejected(&authority, &non_initial_upload, "non-initial upload chunk");
     }
 
     #[test]
     fn deployment_self_bootstrap_rejects_adversarial_sequences() {
         let authority = account(1);
-        let mut reordered = bootstrap_prefix(
-            Account::new(authority.clone()),
-            authority.clone(),
-            deployment_permission(),
-            upload_instruction(),
-        );
+        let mut reordered = deployment_bootstrap(&authority, upload_instruction());
         reordered.swap(1, 2);
-        assert!(!has_contract_deployment_self_bootstrap_prefix(
-            &authority, &reordered
-        ));
+        assert_bootstrap_rejected(&authority, &reordered, "reordered prefix");
 
-        let exact = bootstrap_prefix(
-            Account::new(authority.clone()),
-            authority.clone(),
-            deployment_permission(),
-            upload_instruction(),
-        );
+        let exact = deployment_bootstrap(&authority, upload_instruction());
         for truncated in 0..3 {
-            assert!(!has_contract_deployment_self_bootstrap_prefix(
-                &authority,
-                &exact[..truncated]
-            ));
+            assert_bootstrap_rejected(&authority, &exact[..truncated], "truncated prefix");
         }
         let mut shifted = exact.clone();
         shifted.insert(0, upload_instruction());
-        assert!(!has_contract_deployment_self_bootstrap_prefix(
-            &authority, &shifted
-        ));
+        assert_bootstrap_rejected(&authority, &shifted, "shifted prefix");
 
         let mut atomic_deployment = exact.clone();
         atomic_deployment.push(
@@ -676,10 +714,11 @@ mod contract_deployment_bootstrap_tests {
             }
             .into(),
         );
-        assert!(!has_contract_deployment_self_bootstrap_prefix(
+        assert_bootstrap_rejected(
             &authority,
-            &atomic_deployment
-        ));
+            &atomic_deployment,
+            "prefix with an atomic deployment suffix",
+        );
     }
 
     #[test]
@@ -707,9 +746,7 @@ mod contract_deployment_bootstrap_tests {
                 deployment_permission(),
                 upload_instruction(),
             );
-            assert!(!has_contract_deployment_self_bootstrap_prefix(
-                &authority, &decorated
-            ));
+            assert_bootstrap_rejected(&authority, &decorated, "decorated account");
         }
     }
 }
@@ -1439,15 +1476,12 @@ pub mod settlement {
 
 #[cfg(test)]
 mod core_authorization_dispatch_tests {
-    use core::num::NonZeroU64;
-
-    use iroha_crypto::{Algorithm, Hash, KeyPair};
+    use iroha_crypto::Hash;
     use iroha_data_model::{
         alias_setup::{
             AliasDataSpaceIntentV1, AliasIntentV1, AliasLeaseAcquisitionV1, AliasQuoteGuardV1,
             AliasTargetV1, ResolvedAccountAliasV1, ResolvedDataSpaceV1,
         },
-        block::BlockHeader,
         isi::{
             alias_setup::{
                 CompareAndSetPrimaryAccountAlias, ConfigureAliasAutoRenew, EnsureAlias,
@@ -1460,91 +1494,11 @@ mod core_authorization_dispatch_tests {
             KagemushaDevicePublicKeyV2, OfflineDeviceAttestationPolicy,
             OfflineDeviceAttestationRegistration,
         },
-        prelude::{AccountId, AssetDefinitionId, DomainId, Quantity, ValidationFail},
+        prelude::{AccountId, AssetDefinitionId, DomainId, Quantity},
     };
 
+    use super::test_support::{TestExecutor, account, assert_post_genesis_dispatch};
     use super::*;
-    use crate::{Iroha, prelude};
-
-    #[derive(Debug)]
-    struct TestExecutor {
-        host: Iroha,
-        context: prelude::Context,
-        verdict: crate::data_model::executor::Result<(), ValidationFail>,
-    }
-
-    impl TestExecutor {
-        fn new(authority: AccountId) -> Self {
-            Self {
-                host: Iroha,
-                context: prelude::Context {
-                    authority,
-                    curr_block: BlockHeader::new(
-                        NonZeroU64::new(2).expect("non-genesis block height"),
-                        None,
-                        None,
-                        None,
-                        0,
-                        0,
-                    ),
-                },
-                verdict: Ok(()),
-            }
-        }
-    }
-
-    impl Execute for TestExecutor {
-        fn host(&self) -> &Iroha {
-            &self.host
-        }
-
-        fn context(&self) -> &prelude::Context {
-            &self.context
-        }
-
-        fn context_mut(&mut self) -> &mut prelude::Context {
-            &mut self.context
-        }
-
-        fn verdict(&self) -> &crate::data_model::executor::Result<(), ValidationFail> {
-            &self.verdict
-        }
-
-        fn deny(&mut self, reason: ValidationFail) {
-            self.verdict = Err(reason);
-        }
-    }
-
-    impl Visit for TestExecutor {
-        fn visit_ensure_alias(&mut self, operation: &EnsureAlias) {
-            super::visit_ensure_alias(self, operation);
-        }
-
-        fn visit_renew_alias_lease(&mut self, operation: &RenewAliasLease) {
-            super::visit_renew_alias_lease(self, operation);
-        }
-
-        fn visit_configure_alias_auto_renew(&mut self, operation: &ConfigureAliasAutoRenew) {
-            super::visit_configure_alias_auto_renew(self, operation);
-        }
-
-        fn visit_rebind_account_alias(&mut self, operation: &RebindAccountAlias) {
-            super::visit_rebind_account_alias(self, operation);
-        }
-
-        fn visit_compare_and_set_primary_account_alias(
-            &mut self,
-            operation: &CompareAndSetPrimaryAccountAlias,
-        ) {
-            super::visit_compare_and_set_primary_account_alias(self, operation);
-        }
-    }
-
-    fn account(seed: u8) -> AccountId {
-        let key_pair = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
-            .expect("derive checked FX executor fixture keypair");
-        AccountId::new(key_pair.public_key().clone())
-    }
 
     fn asset(domain: &str, name: &str) -> AssetDefinitionId {
         AssetDefinitionId::new(
@@ -1608,7 +1562,7 @@ mod core_authorization_dispatch_tests {
             recipient: account(0x42),
             source_amount: Quantity::from(10_u32),
         });
-        let mut executor = TestExecutor::new(authority);
+        let mut executor = TestExecutor::post_genesis(authority);
 
         settlement::visit_settlement_instruction(&mut executor, &settlement);
 
@@ -1638,14 +1592,11 @@ mod core_authorization_dispatch_tests {
             )),
         ];
 
-        for instruction in instructions {
-            let mut executor = TestExecutor::new(authority.clone());
-            visit_instruction(&mut executor, &instruction);
-            assert!(
-                executor.verdict().is_ok(),
-                "offline instructions must reach Core authorization"
-            );
-        }
+        assert_post_genesis_dispatch(
+            &authority,
+            &instructions,
+            "offline authorization instruction",
+        );
     }
 
     #[test]
@@ -1688,14 +1639,7 @@ mod core_authorization_dispatch_tests {
                 .into(),
         ];
 
-        for instruction in instructions {
-            let mut executor = TestExecutor::new(authority.clone());
-            visit_instruction(&mut executor, &instruction);
-            assert!(
-                executor.verdict().is_ok(),
-                "registered alias instruction must reach Core dispatch: {instruction:?}"
-            );
-        }
+        assert_post_genesis_dispatch(&authority, &instructions, "registered alias instruction");
     }
 }
 
@@ -1776,15 +1720,17 @@ pub mod peer {
 
     use super::*;
 
+    #[inline]
+    pub(super) fn can_manage(context: &crate::prelude::Context, host: &crate::Iroha) -> bool {
+        context.curr_block.is_genesis() || CanManagePeers.is_owned_by(&context.authority, host)
+    }
+
     /// Registers a peer when genesis or a peer manager submits the instruction.
     pub fn visit_register_peer<V: Execute + Visit + ?Sized>(
         executor: &mut V,
         isi: &RegisterPeerWithPop,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanManagePeers.is_owned_by(&executor.context().authority, executor.host()) {
+        if can_manage(executor.context(), executor.host()) {
             execute!(executor, isi);
         }
 
@@ -1796,10 +1742,7 @@ pub mod peer {
         executor: &mut V,
         isi: &Unregister<Peer>,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanManagePeers.is_owned_by(&executor.context().authority, executor.host()) {
+        if can_manage(executor.context(), executor.host()) {
             execute!(executor, isi);
         }
 
@@ -1809,8 +1752,6 @@ pub mod peer {
 
 /// Permission-checked visitors for public-lane validator lifecycle instructions.
 pub mod staking {
-    use iroha_executor_data_model::permission::peer::CanManagePeers;
-
     use super::*;
 
     /// Register a public-lane validator when the caller is authorised or during genesis.
@@ -1818,10 +1759,7 @@ pub mod staking {
         executor: &mut V,
         isi: &RegisterPublicLaneValidator,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanManagePeers.is_owned_by(&executor.context().authority, executor.host()) {
+        if peer::can_manage(executor.context(), executor.host()) {
             execute!(executor, isi);
         }
         deny!(executor, "Can't register public-lane validator");
@@ -1832,10 +1770,7 @@ pub mod staking {
         executor: &mut V,
         isi: &ActivatePublicLaneValidator,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanManagePeers.is_owned_by(&executor.context().authority, executor.host()) {
+        if peer::can_manage(executor.context(), executor.host()) {
             execute!(executor, isi);
         }
         deny!(executor, "Can't activate public-lane validator");
@@ -1846,10 +1781,7 @@ pub mod staking {
         executor: &mut V,
         isi: &ExitPublicLaneValidator,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanManagePeers.is_owned_by(&executor.context().authority, executor.host()) {
+        if peer::can_manage(executor.context(), executor.host()) {
             execute!(executor, isi);
         }
         deny!(executor, "Can't exit public-lane validator");
@@ -1867,10 +1799,10 @@ pub mod nexus {
         executor: &mut V,
         isi: &SetLaneRelayEmergencyValidators,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanManageLaneRelayEmergency.is_owned_by(&executor.context().authority, executor.host()) {
+        if executor.context().curr_block.is_genesis()
+            || CanManageLaneRelayEmergency
+                .is_owned_by(&executor.context().authority, executor.host())
+        {
             execute!(executor, isi);
         }
         deny!(executor, "Can't set lane relay emergency validators");
@@ -2376,10 +2308,9 @@ pub mod sorafs {
         executor: &mut V,
         isi: &ApprovePinManifest,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanApproveSorafsPin.is_owned_by(&executor.context().authority, executor.host()) {
+        if executor.context().curr_block.is_genesis()
+            || CanApproveSorafsPin.is_owned_by(&executor.context().authority, executor.host())
+        {
             execute!(executor, isi);
         }
 
@@ -2391,10 +2322,9 @@ pub mod sorafs {
         executor: &mut V,
         isi: &RetirePinManifest,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanRetireSorafsPin.is_owned_by(&executor.context().authority, executor.host()) {
+        if executor.context().curr_block.is_genesis()
+            || CanRetireSorafsPin.is_owned_by(&executor.context().authority, executor.host())
+        {
             execute!(executor, isi);
         }
 
@@ -2406,10 +2336,9 @@ pub mod sorafs {
         executor: &mut V,
         isi: &BindManifestAlias,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanBindSorafsAlias.is_owned_by(&executor.context().authority, executor.host()) {
+        if executor.context().curr_block.is_genesis()
+            || CanBindSorafsAlias.is_owned_by(&executor.context().authority, executor.host())
+        {
             execute!(executor, isi);
         }
 
@@ -2437,10 +2366,9 @@ pub mod sorafs {
         executor: &mut V,
         isi: &RegisterCapacityDispute,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanFileSorafsCapacityDispute.is_owned_by(&executor.context().authority, executor.host())
+        if executor.context().curr_block.is_genesis()
+            || CanFileSorafsCapacityDispute
+                .is_owned_by(&executor.context().authority, executor.host())
         {
             execute!(executor, isi);
         }
@@ -2518,11 +2446,9 @@ pub mod sorafs {
         executor: &mut V,
         isi: &IssueReplicationOrder,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanIssueSorafsReplicationOrder
-            .is_owned_by(&executor.context().authority, executor.host())
+        if executor.context().curr_block.is_genesis()
+            || CanIssueSorafsReplicationOrder
+                .is_owned_by(&executor.context().authority, executor.host())
         {
             execute!(executor, isi);
         }
@@ -2535,11 +2461,9 @@ pub mod sorafs {
         executor: &mut V,
         isi: &CompleteReplicationOrder,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanCompleteSorafsReplicationOrder
-            .is_owned_by(&executor.context().authority, executor.host())
+        if executor.context().curr_block.is_genesis()
+            || CanCompleteSorafsReplicationOrder
+                .is_owned_by(&executor.context().authority, executor.host())
         {
             execute!(executor, isi);
         }
@@ -2552,11 +2476,9 @@ pub mod sorafs {
         executor: &mut V,
         isi: &ReviseReplicationOrderAssignments,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanIssueSorafsReplicationOrder
-            .is_owned_by(&executor.context().authority, executor.host())
+        if executor.context().curr_block.is_genesis()
+            || CanIssueSorafsReplicationOrder
+                .is_owned_by(&executor.context().authority, executor.host())
         {
             execute!(executor, isi);
         }
@@ -2572,11 +2494,9 @@ pub mod sorafs {
         executor: &mut V,
         isi: &ExpireReplicationOrder,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanIssueSorafsReplicationOrder
-            .is_owned_by(&executor.context().authority, executor.host())
+        if executor.context().curr_block.is_genesis()
+            || CanIssueSorafsReplicationOrder
+                .is_owned_by(&executor.context().authority, executor.host())
         {
             execute!(executor, isi);
         }
@@ -2589,11 +2509,9 @@ pub mod sorafs {
         executor: &mut V,
         isi: &RegisterProviderOwner,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanRegisterSorafsProviderOwner
-            .is_owned_by(&executor.context().authority, executor.host())
+        if executor.context().curr_block.is_genesis()
+            || CanRegisterSorafsProviderOwner
+                .is_owned_by(&executor.context().authority, executor.host())
         {
             execute!(executor, isi);
         }
@@ -2606,11 +2524,9 @@ pub mod sorafs {
         executor: &mut V,
         isi: &UnregisterProviderOwner,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanUnregisterSorafsProviderOwner
-            .is_owned_by(&executor.context().authority, executor.host())
+        if executor.context().curr_block.is_genesis()
+            || CanUnregisterSorafsProviderOwner
+                .is_owned_by(&executor.context().authority, executor.host())
         {
             execute!(executor, isi);
         }
@@ -2623,11 +2539,9 @@ pub mod sorafs {
         executor: &mut V,
         isi: &SetProviderIngestCompletionAuthority,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanRegisterSorafsProviderOwner
-            .is_owned_by(&executor.context().authority, executor.host())
+        if executor.context().curr_block.is_genesis()
+            || CanRegisterSorafsProviderOwner
+                .is_owned_by(&executor.context().authority, executor.host())
         {
             execute!(executor, isi);
         }
@@ -2643,11 +2557,9 @@ pub mod sorafs {
         executor: &mut V,
         isi: &RevokeProviderIngestCompletionAuthority,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanUnregisterSorafsProviderOwner
-            .is_owned_by(&executor.context().authority, executor.host())
+        if executor.context().curr_block.is_genesis()
+            || CanUnregisterSorafsProviderOwner
+                .is_owned_by(&executor.context().authority, executor.host())
         {
             execute!(executor, isi);
         }
@@ -2663,10 +2575,9 @@ pub mod sorafs {
         executor: &mut V,
         isi: &SetPricingSchedule,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanSetSorafsPricing.is_owned_by(&executor.context().authority, executor.host()) {
+        if executor.context().curr_block.is_genesis()
+            || CanSetSorafsPricing.is_owned_by(&executor.context().authority, executor.host())
+        {
             execute!(executor, isi);
         }
 
@@ -2678,10 +2589,9 @@ pub mod sorafs {
         executor: &mut V,
         isi: &UpsertProviderCredit,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanUpsertSorafsProviderCredit.is_owned_by(&executor.context().authority, executor.host())
+        if executor.context().curr_block.is_genesis()
+            || CanUpsertSorafsProviderCredit
+                .is_owned_by(&executor.context().authority, executor.host())
         {
             execute!(executor, isi);
         }
@@ -2720,10 +2630,9 @@ pub mod sorafs {
         executor: &mut V,
         isi: &SetSorafsOrderbookPolicy,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanSetSorafsPricing.is_owned_by(&executor.context().authority, executor.host()) {
+        if executor.context().curr_block.is_genesis()
+            || CanSetSorafsPricing.is_owned_by(&executor.context().authority, executor.host())
+        {
             execute!(executor, isi);
         }
         deny!(executor, "Can't set SoraFS orderbook policy");
@@ -2750,11 +2659,9 @@ pub mod sorafs {
         executor: &mut V,
         isi: &RecordSorafsOrderbookSettlementReceipt,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanCompleteSorafsReplicationOrder
-            .is_owned_by(&executor.context().authority, executor.host())
+        if executor.context().curr_block.is_genesis()
+            || CanCompleteSorafsReplicationOrder
+                .is_owned_by(&executor.context().authority, executor.host())
         {
             execute!(executor, isi);
         }
@@ -3131,10 +3038,9 @@ pub mod domain {
         let source_id = isi.source();
         let domain_id = isi.object();
 
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if is_account_owner(source_id, &executor.context().authority, executor.host()) {
+        if executor.context().curr_block.is_genesis()
+            || is_account_owner(source_id, &executor.context().authority, executor.host())
+        {
             execute!(executor, isi);
         }
         match is_domain_owner(domain_id, &executor.context().authority, executor.host()) {
@@ -3146,6 +3052,22 @@ pub mod domain {
         deny!(executor, "Can't transfer domain of another account");
     }
 
+    #[inline]
+    fn can_modify_metadata(
+        context: &crate::prelude::Context,
+        host: &crate::Iroha,
+        domain_id: &DomainId,
+    ) -> Result<bool, ValidationFail> {
+        if context.curr_block.is_genesis() || is_domain_owner(domain_id, &context.authority, host)?
+        {
+            return Ok(true);
+        }
+        Ok((CanModifyDomainMetadata {
+            domain: domain_id.clone(),
+        })
+        .is_owned_by(&context.authority, host))
+    }
+
     /// Sets domain metadata after verifying the caller's authority.
     pub fn visit_set_domain_key_value<V: Execute + Visit + ?Sized>(
         executor: &mut V,
@@ -3153,21 +3075,10 @@ pub mod domain {
     ) {
         let domain_id = isi.object();
 
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        match is_domain_owner(domain_id, &executor.context().authority, executor.host()) {
+        match can_modify_metadata(executor.context(), executor.host(), domain_id) {
             Err(err) => deny!(executor, err),
             Ok(true) => execute!(executor, isi),
             Ok(false) => {}
-        }
-        let can_set_key_value_in_domain_token = CanModifyDomainMetadata {
-            domain: domain_id.clone(),
-        };
-        if can_set_key_value_in_domain_token
-            .is_owned_by(&executor.context().authority, executor.host())
-        {
-            execute!(executor, isi);
         }
 
         deny!(executor, "Can't set key value in domain metadata");
@@ -3180,21 +3091,10 @@ pub mod domain {
     ) {
         let domain_id = isi.object();
 
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        match is_domain_owner(domain_id, &executor.context().authority, executor.host()) {
+        match can_modify_metadata(executor.context(), executor.host(), domain_id) {
             Err(err) => deny!(executor, err),
             Ok(true) => execute!(executor, isi),
             Ok(false) => {}
-        }
-        let can_remove_key_value_in_domain_token = CanModifyDomainMetadata {
-            domain: domain_id.clone(),
-        };
-        if can_remove_key_value_in_domain_token
-            .is_owned_by(&executor.context().authority, executor.host())
-        {
-            execute!(executor, isi);
         }
 
         deny!(executor, "Can't remove key value in domain metadata");
@@ -3397,34 +3297,40 @@ pub mod account {
         deny!(executor, "Can't unregister another account");
     }
 
+    #[inline]
+    fn can_modify_metadata(
+        context: &crate::prelude::Context,
+        host: &crate::Iroha,
+        account_id: &AccountId,
+    ) -> bool {
+        context.curr_block.is_genesis()
+            || is_account_owner(account_id, &context.authority, host)
+            || (CanModifyAccountMetadata {
+                account: account_id.clone(),
+            })
+            .is_owned_by(&context.authority, host)
+    }
+
+    #[inline]
+    fn reserved_metadata_error(key: &Name) -> Option<ValidationFail> {
+        crate::default::isi::is_reserved_multisig_metadata_key(key).then(|| {
+            ValidationFail::NotPermitted(format!(
+                "account metadata key `{key}` is reserved for native multisig state"
+            ))
+        })
+    }
+
     /// Sets account metadata after verifying ownership or the metadata permission.
     pub fn visit_set_account_key_value<V: Execute + Visit + ?Sized>(
         executor: &mut V,
         isi: &SetKeyValue<Account>,
     ) {
-        if crate::default::isi::is_reserved_multisig_metadata_key(isi.key()) {
-            deny!(
-                executor,
-                ValidationFail::NotPermitted(format!(
-                    "account metadata key `{}` is reserved for native multisig state",
-                    isi.key()
-                ))
-            );
+        if let Some(error) = reserved_metadata_error(isi.key()) {
+            deny!(executor, error);
         }
         let account_id = isi.object();
 
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if is_account_owner(account_id, &executor.context().authority, executor.host()) {
-            execute!(executor, isi);
-        }
-        let can_set_key_value_in_user_account_token = CanModifyAccountMetadata {
-            account: account_id.clone(),
-        };
-        if can_set_key_value_in_user_account_token
-            .is_owned_by(&executor.context().authority, executor.host())
-        {
+        if can_modify_metadata(executor.context(), executor.host(), account_id) {
             execute!(executor, isi);
         }
 
@@ -3439,29 +3345,12 @@ pub mod account {
         executor: &mut V,
         isi: &RemoveKeyValue<Account>,
     ) {
-        if crate::default::isi::is_reserved_multisig_metadata_key(isi.key()) {
-            deny!(
-                executor,
-                ValidationFail::NotPermitted(format!(
-                    "account metadata key `{}` is reserved for native multisig state",
-                    isi.key()
-                ))
-            );
+        if let Some(error) = reserved_metadata_error(isi.key()) {
+            deny!(executor, error);
         }
         let account_id = isi.object();
 
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if is_account_owner(account_id, &executor.context().authority, executor.host()) {
-            execute!(executor, isi);
-        }
-        let can_remove_key_value_in_user_account_token = CanModifyAccountMetadata {
-            account: account_id.clone(),
-        };
-        if can_remove_key_value_in_user_account_token
-            .is_owned_by(&executor.context().authority, executor.host())
-        {
+        if can_modify_metadata(executor.context(), executor.host(), account_id) {
             execute!(executor, isi);
         }
 
@@ -3471,6 +3360,20 @@ pub mod account {
         );
     }
 
+    #[inline]
+    fn can_replace_controller(
+        context: &crate::prelude::Context,
+        host: &crate::Iroha,
+        account_id: &AccountId,
+    ) -> bool {
+        context.curr_block.is_genesis()
+            || is_account_owner(account_id, &context.authority, host)
+            || (CanReplaceAccountController {
+                account: account_id.clone(),
+            })
+            .is_owned_by(&context.authority, host)
+    }
+
     /// Replaces the controller for an account when the caller owns it or has the replacement permission.
     pub fn visit_replace_account_controller<V: Execute + Visit + ?Sized>(
         executor: &mut V,
@@ -3478,13 +3381,7 @@ pub mod account {
     ) {
         let account_id = isi.account();
 
-        if executor.context().curr_block.is_genesis()
-            || is_account_owner(account_id, &executor.context().authority, executor.host())
-            || (CanReplaceAccountController {
-                account: account_id.clone(),
-            })
-            .is_owned_by(&executor.context().authority, executor.host())
-        {
+        if can_replace_controller(executor.context(), executor.host(), account_id) {
             execute!(executor, isi);
         }
 
@@ -3498,13 +3395,7 @@ pub mod account {
     ) {
         let account_id = isi.account();
 
-        if executor.context().curr_block.is_genesis()
-            || is_account_owner(account_id, &executor.context().authority, executor.host())
-            || (CanReplaceAccountController {
-                account: account_id.clone(),
-            })
-            .is_owned_by(&executor.context().authority, executor.host())
-        {
+        if can_replace_controller(executor.context(), executor.host(), account_id) {
             execute!(executor, isi);
         }
 
@@ -3518,13 +3409,7 @@ pub mod account {
     ) {
         let account_id = isi.account();
 
-        if executor.context().curr_block.is_genesis()
-            || is_account_owner(account_id, &executor.context().authority, executor.host())
-            || (CanReplaceAccountController {
-                account: account_id.clone(),
-            })
-            .is_owned_by(&executor.context().authority, executor.host())
-        {
+        if can_replace_controller(executor.context(), executor.host(), account_id) {
             execute!(executor, isi);
         }
 
@@ -3738,10 +3623,9 @@ pub mod asset_definition {
     ) {
         let source_id = isi.source();
 
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if is_account_owner(source_id, &executor.context().authority, executor.host()) {
+        if executor.context().curr_block.is_genesis()
+            || is_account_owner(source_id, &executor.context().authority, executor.host())
+        {
             execute!(executor, isi);
         }
 
@@ -3751,6 +3635,31 @@ pub mod asset_definition {
         );
     }
 
+    #[inline]
+    pub(super) fn is_owner_or_genesis(
+        context: &crate::prelude::Context,
+        host: &crate::Iroha,
+        asset_definition_id: &AssetDefinitionId,
+    ) -> Result<bool, ValidationFail> {
+        Ok(context.curr_block.is_genesis()
+            || is_asset_definition_owner(asset_definition_id, &context.authority, host)?)
+    }
+
+    #[inline]
+    fn can_modify_metadata(
+        context: &crate::prelude::Context,
+        host: &crate::Iroha,
+        asset_definition_id: &AssetDefinitionId,
+    ) -> Result<bool, ValidationFail> {
+        if is_owner_or_genesis(context, host, asset_definition_id)? {
+            return Ok(true);
+        }
+        Ok((CanModifyAssetDefinitionMetadata {
+            asset_definition: asset_definition_id.clone(),
+        })
+        .is_owned_by(&context.authority, host))
+    }
+
     /// Sets metadata on an asset definition provided the caller is authorised.
     pub fn visit_set_asset_definition_key_value<V: Execute + Visit + ?Sized>(
         executor: &mut V,
@@ -3758,25 +3667,10 @@ pub mod asset_definition {
     ) {
         let asset_definition_id = isi.object();
 
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        match is_asset_definition_owner(
-            asset_definition_id,
-            &executor.context().authority,
-            executor.host(),
-        ) {
+        match can_modify_metadata(executor.context(), executor.host(), asset_definition_id) {
             Err(err) => deny!(executor, err),
             Ok(true) => execute!(executor, isi),
             Ok(false) => {}
-        }
-        let can_set_key_value_in_asset_definition_token = CanModifyAssetDefinitionMetadata {
-            asset_definition: asset_definition_id.clone(),
-        };
-        if can_set_key_value_in_asset_definition_token
-            .is_owned_by(&executor.context().authority, executor.host())
-        {
-            execute!(executor, isi);
         }
 
         deny!(
@@ -3792,25 +3686,10 @@ pub mod asset_definition {
     ) {
         let asset_definition_id = isi.object();
 
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        match is_asset_definition_owner(
-            asset_definition_id,
-            &executor.context().authority,
-            executor.host(),
-        ) {
+        match can_modify_metadata(executor.context(), executor.host(), asset_definition_id) {
             Err(err) => deny!(executor, err),
             Ok(true) => execute!(executor, isi),
             Ok(false) => {}
-        }
-        let can_remove_key_value_in_asset_definition_token = CanModifyAssetDefinitionMetadata {
-            asset_definition: asset_definition_id.clone(),
-        };
-        if can_remove_key_value_in_asset_definition_token
-            .is_owned_by(&executor.context().authority, executor.host())
-        {
-            execute!(executor, isi);
         }
 
         deny!(
@@ -3824,13 +3703,10 @@ pub mod asset_definition {
         executor: &mut V,
         isi: &SetAssetDefinitionAlias,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        match is_asset_definition_owner(
-            &isi.asset_definition_id,
-            &executor.context().authority,
+        match is_owner_or_genesis(
+            executor.context(),
             executor.host(),
+            &isi.asset_definition_id,
         ) {
             Err(err) => deny!(executor, err),
             Ok(true) => execute!(executor, isi),
@@ -3847,13 +3723,10 @@ pub mod asset_definition {
         executor: &mut V,
         isi: &SetAssetDefinitionBalancePolicy,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        match is_asset_definition_owner(
-            &isi.asset_definition_id,
-            &executor.context().authority,
+        match is_owner_or_genesis(
+            executor.context(),
             executor.host(),
+            &isi.asset_definition_id,
         ) {
             Err(err) => deny!(executor, err),
             Ok(true) => execute!(executor, isi),
@@ -4045,13 +3918,10 @@ pub mod asset {
         executor: &mut V,
         isi: &SetAssetTransferAvailability,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        match is_asset_definition_owner(
-            isi.asset_definition_id(),
-            &executor.context().authority,
+        match asset_definition::is_owner_or_genesis(
+            executor.context(),
             executor.host(),
+            isi.asset_definition_id(),
         ) {
             Err(err) => deny!(executor, err),
             Ok(true) => execute!(executor, isi),
@@ -4076,13 +3946,10 @@ pub mod asset {
         executor: &mut V,
         isi: &SetAssetTransferControl,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        match is_asset_definition_owner(
-            isi.asset_definition_id(),
-            &executor.context().authority,
+        match asset_definition::is_owner_or_genesis(
+            executor.context(),
             executor.host(),
+            isi.asset_definition_id(),
         ) {
             Err(err) => deny!(executor, err),
             Ok(true) => execute!(executor, isi),
@@ -4121,13 +3988,10 @@ pub mod asset {
         executor: &mut V,
         isi: &SetAssetHoldingLimit,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        match is_asset_definition_owner(
-            isi.asset_definition_id(),
-            &executor.context().authority,
+        match asset_definition::is_owner_or_genesis(
+            executor.context(),
             executor.host(),
+            isi.asset_definition_id(),
         ) {
             Err(err) => deny!(executor, err),
             Ok(true) => execute!(executor, isi),
@@ -4153,13 +4017,10 @@ pub mod asset {
         Mint<Quantity, Asset>: BuiltInInstruction + NoritoSerialize,
     {
         let asset_id = isi.destination();
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        match is_asset_definition_owner(
-            asset_id.definition(),
-            &executor.context().authority,
+        match asset_definition::is_owner_or_genesis(
+            executor.context(),
             executor.host(),
+            asset_id.definition(),
         ) {
             Err(err) => deny!(executor, err),
             Ok(true) => execute!(executor, isi),
@@ -4200,10 +4061,9 @@ pub mod asset {
         Burn<Quantity, Asset>: BuiltInInstruction + NoritoSerialize,
     {
         let asset_id = isi.destination();
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if is_asset_owner(asset_id, &executor.context().authority, executor.host()) {
+        if executor.context().curr_block.is_genesis()
+            || is_asset_owner(asset_id, &executor.context().authority, executor.host())
+        {
             execute!(executor, isi);
         }
         match is_asset_definition_owner(
@@ -4241,6 +4101,28 @@ pub mod asset {
         execute_burn_asset(executor, isi);
     }
 
+    #[inline]
+    fn can_modify_metadata(
+        context: &crate::prelude::Context,
+        host: &crate::Iroha,
+        asset_id: &AssetId,
+    ) -> Result<bool, ValidationFail> {
+        if context.curr_block.is_genesis()
+            || is_asset_owner(asset_id, &context.authority, host)
+            || is_asset_definition_owner(asset_id.definition(), &context.authority, host)?
+            || (CanModifyAssetMetadataWithDefinition {
+                asset_definition: asset_id.definition().clone(),
+            })
+            .is_owned_by(&context.authority, host)
+        {
+            return Ok(true);
+        }
+        Ok((CanModifyAssetMetadata {
+            asset: asset_id.clone(),
+        })
+        .is_owned_by(&context.authority, host))
+    }
+
     /// Placeholder visitor for asset metadata insertion.
     pub fn visit_set_asset_key_value<V: Execute + Visit + ?Sized>(
         executor: &mut V,
@@ -4248,32 +4130,10 @@ pub mod asset {
     ) {
         let asset_id = isi.asset();
 
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if is_asset_owner(asset_id, &executor.context().authority, executor.host()) {
-            execute!(executor, isi);
-        }
-        match is_asset_definition_owner(
-            asset_id.definition(),
-            &executor.context().authority,
-            executor.host(),
-        ) {
+        match can_modify_metadata(executor.context(), executor.host(), asset_id) {
             Err(err) => deny!(executor, err),
             Ok(true) => execute!(executor, isi),
             Ok(false) => {}
-        }
-        let definition_token = CanModifyAssetMetadataWithDefinition {
-            asset_definition: asset_id.definition().clone(),
-        };
-        if definition_token.is_owned_by(&executor.context().authority, executor.host()) {
-            execute!(executor, isi);
-        }
-        let asset_token = CanModifyAssetMetadata {
-            asset: asset_id.clone(),
-        };
-        if asset_token.is_owned_by(&executor.context().authority, executor.host()) {
-            execute!(executor, isi);
         }
 
         deny!(
@@ -4289,32 +4149,10 @@ pub mod asset {
     ) {
         let asset_id = isi.asset();
 
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if is_asset_owner(asset_id, &executor.context().authority, executor.host()) {
-            execute!(executor, isi);
-        }
-        match is_asset_definition_owner(
-            asset_id.definition(),
-            &executor.context().authority,
-            executor.host(),
-        ) {
+        match can_modify_metadata(executor.context(), executor.host(), asset_id) {
             Err(err) => deny!(executor, err),
             Ok(true) => execute!(executor, isi),
             Ok(false) => {}
-        }
-        let definition_token = CanModifyAssetMetadataWithDefinition {
-            asset_definition: asset_id.definition().clone(),
-        };
-        if definition_token.is_owned_by(&executor.context().authority, executor.host()) {
-            execute!(executor, isi);
-        }
-        let asset_token = CanModifyAssetMetadata {
-            asset: asset_id.clone(),
-        };
-        if asset_token.is_owned_by(&executor.context().authority, executor.host()) {
-            execute!(executor, isi);
         }
 
         deny!(
@@ -4329,10 +4167,9 @@ pub mod asset {
         isi: &Transfer<Asset, Quantity, Account>,
     ) {
         let asset_id = isi.source();
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if is_asset_owner(asset_id, &executor.context().authority, executor.host()) {
+        if executor.context().curr_block.is_genesis()
+            || is_asset_owner(asset_id, &executor.context().authority, executor.host())
+        {
             execute!(executor, isi);
         }
         let can_transfer_assets_with_definition_token = CanTransferAssetWithDefinition {
@@ -4463,6 +4300,42 @@ pub mod asset {
 
         impl Visit for StubExecutor {}
 
+        fn set_metadata_fixture(height: u64) -> (StubExecutor, SetAssetKeyValue) {
+            let (executor, asset) = StubExecutor::new(height);
+            (
+                executor,
+                SetAssetKeyValue::new(
+                    asset,
+                    "tag".parse().expect("valid name"),
+                    Json::new("value"),
+                ),
+            )
+        }
+
+        fn assert_allowed(executor: &StubExecutor, scenario: &str) {
+            assert!(executor.verdict().is_ok(), "{scenario} should be permitted");
+        }
+
+        fn assert_instruction_dispatches(
+            executor: &mut StubExecutor,
+            instruction: InstructionBox,
+            scenario: &str,
+        ) {
+            visit_instruction(executor, &instruction);
+            assert_allowed(executor, scenario);
+        }
+
+        fn assert_denied(executor: &StubExecutor, scenario: &str) {
+            assert!(
+                matches!(
+                    executor.verdict(),
+                    Err(ValidationFail::InstructionFailed(_) | ValidationFail::NotPermitted(_))
+                ),
+                "expected denial for {scenario}, got {:?}",
+                executor.verdict()
+            );
+        }
+
         #[test]
         fn fixture_key_pair_uses_checked_seed_derivation() {
             assert_eq!(fixture_key_pair(1).algorithm(), Algorithm::Ed25519);
@@ -4478,57 +4351,32 @@ pub mod asset {
 
         #[test]
         fn set_asset_key_value_genesis_returns_ok() {
-            let (mut executor, asset) = StubExecutor::new(1);
-            let instruction = SetAssetKeyValue::new(
-                asset,
-                "tag".parse().expect("valid name"),
-                Json::new("value"),
-            );
+            let (mut executor, instruction) = set_metadata_fixture(1);
 
             visit_set_asset_key_value(&mut executor, &instruction);
 
-            assert!(executor.verdict().is_ok());
+            assert_allowed(&executor, "genesis metadata update");
         }
 
         #[test]
         fn set_asset_key_value_non_genesis_owner_allows() {
-            let (mut executor, asset) = StubExecutor::new(2);
-            let instruction = SetAssetKeyValue::new(
-                asset.clone(),
-                "tag".parse().expect("valid name"),
-                Json::new("value"),
-            );
+            let (mut executor, instruction) = set_metadata_fixture(2);
 
             visit_set_asset_key_value(&mut executor, &instruction);
 
-            assert!(
-                executor.verdict().is_ok(),
-                "asset owner should be able to set metadata outside genesis"
-            );
+            assert_allowed(&executor, "non-genesis owner metadata update");
         }
 
         #[test]
         fn set_asset_key_value_non_owner_denied() {
-            let (mut executor, asset) = StubExecutor::new(2);
+            let (mut executor, instruction) = set_metadata_fixture(2);
             let intruder_key = fixture_key_pair(7);
             let intruder = AccountId::new(intruder_key.public_key().clone());
             executor.context_mut().authority = intruder;
-            let instruction = SetAssetKeyValue::new(
-                asset.clone(),
-                "tag".parse().expect("valid name"),
-                Json::new("value"),
-            );
 
             visit_set_asset_key_value(&mut executor, &instruction);
 
-            assert!(
-                matches!(
-                    executor.verdict(),
-                    Err(ValidationFail::InstructionFailed(_) | ValidationFail::NotPermitted(_))
-                ),
-                "expected denial for non-owner, got {:?}",
-                executor.verdict()
-            );
+            assert_denied(&executor, "non-owner metadata update");
         }
 
         #[test]
@@ -4537,13 +4385,10 @@ pub mod asset {
             let peer_keypair = fixture_key_pair(42);
             let peer_id = PeerId::from(peer_keypair.public_key().clone());
             let instruction = RegisterPeerWithPop::new(peer_id, vec![1, 2, 3]);
-            let instruction_box: InstructionBox = instruction.into();
-
-            visit_instruction(&mut executor, &instruction_box);
-
-            assert!(
-                executor.verdict().is_ok(),
-                "register peer with pop should succeed during genesis"
+            assert_instruction_dispatches(
+                &mut executor,
+                instruction.into(),
+                "register peer with proof of possession during genesis",
             );
         }
 
@@ -4559,13 +4404,10 @@ pub mod asset {
                 Quantity::from(1_u64),
                 Metadata::default(),
             );
-            let instruction_box: InstructionBox = instruction.into();
-
-            visit_instruction(&mut executor, &instruction_box);
-
-            assert!(
-                executor.verdict().is_ok(),
-                "register public-lane validator should succeed during genesis"
+            assert_instruction_dispatches(
+                &mut executor,
+                instruction.into(),
+                "public-lane validator registration during genesis",
             );
         }
 
@@ -4576,13 +4418,10 @@ pub mod asset {
                 owner: executor.context().authority.clone(),
                 amount: Quantity::zero(),
             };
-            let instruction_box: InstructionBox = instruction.into();
-
-            visit_instruction(&mut executor, &instruction_box);
-
-            assert!(
-                executor.verdict().is_ok(),
-                "citizen self-registration must reach Core for owner and bond validation"
+            assert_instruction_dispatches(
+                &mut executor,
+                instruction.into(),
+                "citizen self-registration for Core owner and bond validation",
             );
         }
 
@@ -4600,13 +4439,10 @@ pub mod asset {
                 recipient: b"alice@main".to_vec(),
             };
             let instruction = RecordBridgeReceipt::new(receipt);
-            let instruction_box: InstructionBox = instruction.into();
-
-            visit_instruction(&mut executor, &instruction_box);
-
-            assert!(
-                executor.verdict().is_ok(),
-                "record bridge receipt should succeed during genesis"
+            assert_instruction_dispatches(
+                &mut executor,
+                instruction.into(),
+                "bridge receipt recording during genesis",
             );
         }
 
@@ -4636,13 +4472,10 @@ pub mod asset {
                 1,
                 RepoGovernance::with_defaults(0, 0),
             );
-            let instruction_box: InstructionBox = RepoInstructionBox::from(repo_instruction).into();
-
-            visit_instruction(&mut executor, &instruction_box);
-
-            assert!(
-                executor.verdict().is_ok(),
-                "repo instruction box should dispatch through executor"
+            assert_instruction_dispatches(
+                &mut executor,
+                RepoInstructionBox::from(repo_instruction).into(),
+                "repo instruction box",
             );
         }
 
@@ -4654,10 +4487,7 @@ pub mod asset {
 
             visit_remove_asset_key_value(&mut executor, &instruction);
 
-            assert!(
-                executor.verdict().is_ok(),
-                "asset owner should be able to remove metadata outside genesis"
-            );
+            assert_allowed(&executor, "non-genesis owner metadata removal");
         }
 
         #[test]
@@ -4671,14 +4501,7 @@ pub mod asset {
 
             visit_remove_asset_key_value(&mut executor, &instruction);
 
-            assert!(
-                matches!(
-                    executor.verdict(),
-                    Err(ValidationFail::InstructionFailed(_) | ValidationFail::NotPermitted(_))
-                ),
-                "expected denial for non-owner, got {:?}",
-                executor.verdict()
-            );
+            assert_denied(&executor, "non-owner metadata removal");
         }
 
         #[test]
@@ -4689,10 +4512,7 @@ pub mod asset {
 
             visit_transfer_asset_quantity(&mut executor, &instruction);
 
-            assert!(
-                executor.verdict().is_ok(),
-                "the source account owner must be allowed to transfer"
-            );
+            assert_allowed(&executor, "source-account owner transfer");
         }
 
         #[test]
@@ -4705,13 +4525,7 @@ pub mod asset {
 
             visit_transfer_asset_quantity(&mut executor, &instruction);
 
-            assert!(
-                matches!(
-                    executor.verdict(),
-                    Err(ValidationFail::InstructionFailed(_) | ValidationFail::NotPermitted(_))
-                ),
-                "an unrelated authority must need an exact asset or definition permission"
-            );
+            assert_denied(&executor, "unrelated transfer authority");
         }
     }
 }
@@ -4817,10 +4631,9 @@ pub mod nft {
         let source_id = isi.source();
         let nft_id = isi.object();
 
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if is_account_owner(source_id, &executor.context().authority, executor.host()) {
+        if executor.context().curr_block.is_genesis()
+            || is_account_owner(source_id, &executor.context().authority, executor.host())
+        {
             execute!(executor, isi);
         }
         match is_nft_weak_owner(nft_id, &executor.context().authority, executor.host()) {
@@ -4927,10 +4740,9 @@ pub mod parameter {
                 "Validation-fee governance parameters can only be changed by an enacted SORA Parliament proposal"
             );
         }
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanSetParameters.is_owned_by(&executor.context().authority, executor.host()) {
+        if executor.context().curr_block.is_genesis()
+            || CanSetParameters.is_owned_by(&executor.context().authority, executor.host())
+        {
             execute!(executor, isi);
         }
 
@@ -5173,10 +4985,9 @@ pub mod role {
         executor: &mut V,
         isi: &Unregister<Role>,
     ) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanManageRoles.is_owned_by(&executor.context().authority, executor.host()) {
+        if executor.context().curr_block.is_genesis()
+            || CanManageRoles.is_owned_by(&executor.context().authority, executor.host())
+        {
             execute!(executor, isi);
         }
 
@@ -5284,6 +5095,20 @@ pub mod trigger {
         );
     }
 
+    #[inline]
+    fn can_modify_repetitions(
+        context: &crate::prelude::Context,
+        host: &crate::Iroha,
+        trigger_id: &TriggerId,
+    ) -> Result<bool, ValidationFail> {
+        Ok(context.curr_block.is_genesis()
+            || is_trigger_owner(trigger_id, &context.authority, host)?
+            || (CanModifyTrigger {
+                trigger: trigger_id.clone(),
+            })
+            .is_owned_by(&context.authority, host))
+    }
+
     /// Increments the trigger repetition counter when the caller controls the trigger.
     pub fn visit_mint_trigger_repetitions<V: Execute + Visit + ?Sized>(
         executor: &mut V,
@@ -5291,19 +5116,10 @@ pub mod trigger {
     ) {
         let trigger_id = isi.destination();
 
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        match is_trigger_owner(trigger_id, &executor.context().authority, executor.host()) {
+        match can_modify_repetitions(executor.context(), executor.host(), trigger_id) {
             Err(err) => deny!(executor, err),
             Ok(true) => execute!(executor, isi),
             Ok(false) => {}
-        }
-        let can_mint_user_trigger_token = CanModifyTrigger {
-            trigger: trigger_id.clone(),
-        };
-        if can_mint_user_trigger_token.is_owned_by(&executor.context().authority, executor.host()) {
-            execute!(executor, isi);
         }
 
         deny!(
@@ -5319,19 +5135,10 @@ pub mod trigger {
     ) {
         let trigger_id = isi.destination();
 
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        match is_trigger_owner(trigger_id, &executor.context().authority, executor.host()) {
+        match can_modify_repetitions(executor.context(), executor.host(), trigger_id) {
             Err(err) => deny!(executor, err),
             Ok(true) => execute!(executor, isi),
             Ok(false) => {}
-        }
-        let can_mint_user_trigger_token = CanModifyTrigger {
-            trigger: trigger_id.clone(),
-        };
-        if can_mint_user_trigger_token.is_owned_by(&executor.context().authority, executor.host()) {
-            execute!(executor, isi);
         }
 
         deny!(
@@ -5366,6 +5173,20 @@ pub mod trigger {
         deny!(executor, "Can't execute trigger owned by another account");
     }
 
+    #[inline]
+    fn can_modify_metadata(
+        context: &crate::prelude::Context,
+        host: &crate::Iroha,
+        trigger_id: &TriggerId,
+    ) -> Result<bool, ValidationFail> {
+        Ok(context.curr_block.is_genesis()
+            || is_trigger_owner(trigger_id, &context.authority, host)?
+            || (CanModifyTriggerMetadata {
+                trigger: trigger_id.clone(),
+            })
+            .is_owned_by(&context.authority, host))
+    }
+
     /// Sets metadata for a trigger when the caller may mutate its key-value store.
     pub fn visit_set_trigger_key_value<V: Execute + Visit + ?Sized>(
         executor: &mut V,
@@ -5373,21 +5194,10 @@ pub mod trigger {
     ) {
         let trigger_id = isi.object();
 
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        match is_trigger_owner(trigger_id, &executor.context().authority, executor.host()) {
+        match can_modify_metadata(executor.context(), executor.host(), trigger_id) {
             Err(err) => deny!(executor, err),
             Ok(true) => execute!(executor, isi),
             Ok(false) => {}
-        }
-        let can_set_key_value_in_user_trigger_token = CanModifyTriggerMetadata {
-            trigger: trigger_id.clone(),
-        };
-        if can_set_key_value_in_user_trigger_token
-            .is_owned_by(&executor.context().authority, executor.host())
-        {
-            execute!(executor, isi);
         }
 
         deny!(
@@ -5405,21 +5215,10 @@ pub mod trigger {
         let isi = RemoveKeyValueBox::from(isi.clone());
         let isi = &isi;
 
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        match is_trigger_owner(trigger_id, &executor.context().authority, executor.host()) {
+        match can_modify_metadata(executor.context(), executor.host(), trigger_id) {
             Err(err) => deny!(executor, err),
             Ok(true) => execute!(executor, isi),
             Ok(false) => {}
-        }
-        let can_remove_key_value_in_trigger_token = CanModifyTriggerMetadata {
-            trigger: trigger_id.clone(),
-        };
-        if can_remove_key_value_in_trigger_token
-            .is_owned_by(&executor.context().authority, executor.host())
-        {
-            execute!(executor, isi);
         }
 
         deny!(
@@ -5840,6 +5639,8 @@ pub mod trigger {
 mod sorafs_permission_tests {
     use core::num::NonZeroU64;
 
+    use super::*;
+    use crate::{Iroha, prelude, tests::with_mock_permissions};
     use iroha_crypto::PublicKey;
     use iroha_data_model::{
         account::AccountId,
@@ -5916,10 +5717,6 @@ mod sorafs_permission_tests {
     use iroha_executor_data_model::permission::{
         domain::CanRegisterDomain, parameter::CanSetParameters, sccp::CanManageSccpGovernance,
     };
-    use sorafs_manifest::capacity::ReplicationAssignmentV1;
-
-    use super::*;
-    use crate::{Iroha, prelude, tests::with_mock_permissions};
 
     const AUTHORITY_PUBLIC_KEY: &str =
         "ed0120EDF6D7B52C7032D03AEC696F2068BD53101528F3C7B6081BFF05A1662D7FC245";
@@ -6279,11 +6076,7 @@ mod sorafs_permission_tests {
             ReplicationOrderId::new([0x11; 32]),
             1,
             2,
-            vec![ReplicationAssignmentV1 {
-                provider_id: [0x12; 32],
-                slice_gib: 1,
-                lane: None,
-            }],
+            Vec::new(),
         )
     }
 
@@ -7176,11 +6969,7 @@ pub mod permission {
 
 #[cfg(test)]
 mod governed_offline_permission_tests {
-    use core::num::NonZeroU64;
-
-    use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::{
-        block::BlockHeader,
         nexus::FeeSponsorProgramId,
         permission::Permission as PermissionObject,
         prelude::{AccountId, Grant, Json, Register, Revoke, Role, RoleId, ValidationFail},
@@ -7197,73 +6986,9 @@ mod governed_offline_permission_tests {
         role::CanManageRoles,
     };
 
+    use super::test_support::{TestExecutor, account};
     use super::*;
-    use crate::{Iroha, permission::test_override, prelude};
-
-    #[derive(Debug)]
-    struct TestExecutor {
-        host: Iroha,
-        context: prelude::Context,
-        verdict: crate::data_model::executor::Result<(), ValidationFail>,
-    }
-
-    impl TestExecutor {
-        fn at_height(authority: AccountId, height: u64) -> Self {
-            Self {
-                host: Iroha,
-                context: prelude::Context {
-                    authority,
-                    curr_block: BlockHeader::new(
-                        NonZeroU64::new(height).expect("non-zero block height"),
-                        None,
-                        None,
-                        None,
-                        0,
-                        0,
-                    ),
-                },
-                verdict: Ok(()),
-            }
-        }
-
-        fn genesis(authority: AccountId) -> Self {
-            Self::at_height(authority, 1)
-        }
-
-        fn post_genesis(authority: AccountId) -> Self {
-            Self::at_height(authority, 2)
-        }
-    }
-
-    impl Execute for TestExecutor {
-        fn host(&self) -> &Iroha {
-            &self.host
-        }
-
-        fn context(&self) -> &prelude::Context {
-            &self.context
-        }
-
-        fn context_mut(&mut self) -> &mut prelude::Context {
-            &mut self.context
-        }
-
-        fn verdict(&self) -> &crate::data_model::executor::Result<(), ValidationFail> {
-            &self.verdict
-        }
-
-        fn deny(&mut self, reason: ValidationFail) {
-            self.verdict = Err(reason);
-        }
-    }
-
-    impl Visit for TestExecutor {}
-
-    fn account(seed: u8) -> AccountId {
-        let key_pair = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
-            .expect("derive deterministic permission fixture account");
-        AccountId::new(key_pair.public_key().clone())
-    }
+    use crate::permission::test_override;
 
     fn governed_offline_permissions() -> [PermissionObject; 3] {
         [
@@ -7514,10 +7239,9 @@ pub mod executor {
 
     /// Upgrades the executor when invoked during genesis or by an authorised authority.
     pub fn visit_upgrade<V: Execute + Visit + ?Sized>(executor: &mut V, isi: &Upgrade) {
-        if executor.context().curr_block.is_genesis() {
-            execute!(executor, isi);
-        }
-        if CanUpgradeExecutor.is_owned_by(&executor.context().authority, executor.host()) {
+        if executor.context().curr_block.is_genesis()
+            || CanUpgradeExecutor.is_owned_by(&executor.context().authority, executor.host())
+        {
             execute!(executor, isi);
         }
 

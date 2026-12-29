@@ -363,6 +363,107 @@ fn party_asset(record: &AssetEscrowRecord, account: &AccountId) -> AssetId {
     AssetId::new(record.asset_definition.clone(), account.clone())
 }
 
+fn ensure_escrow_id_available(
+    state_transaction: &StateTransaction<'_, '_>,
+    escrow_id: &EscrowId,
+) -> Result<(), Error> {
+    if state_transaction
+        .world
+        .asset_escrows
+        .get(escrow_id)
+        .is_some()
+        || state_transaction
+            .world
+            .anonymous_asset_escrows
+            .get(escrow_id)
+            .is_some()
+    {
+        return Err(validation_err("escrow already exists"));
+    }
+    Ok(())
+}
+
+fn asset_escrow_record(
+    state_transaction: &StateTransaction<'_, '_>,
+    escrow_id: &EscrowId,
+) -> Result<AssetEscrowRecord, Error> {
+    state_transaction
+        .world
+        .asset_escrows
+        .get(escrow_id)
+        .cloned()
+        .ok_or_else(|| validation_err("escrow not found"))
+}
+
+fn persist_asset_escrow_event(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    record: AssetEscrowRecord,
+    event: EscrowEvent,
+) {
+    state_transaction.world.insert_asset_escrow_entry(record);
+    state_transaction.world.emit_events(Some(event));
+}
+
+fn persist_anonymous_asset_escrow(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    record: AnonymousAssetEscrowRecord,
+) {
+    state_transaction
+        .world
+        .insert_anonymous_asset_escrow_entry(record);
+}
+
+fn close_asset_escrow_record(
+    record: &mut AssetEscrowRecord,
+    status: AssetEscrowStatus,
+    closed_at_ms: u64,
+) {
+    record.status = status;
+    record.remaining_amount = Quantity::zero();
+    record.closed_at_ms = Some(closed_at_ms);
+}
+
+fn ensure_escrow_cancellable(
+    status: AssetEscrowStatus,
+    seller: &AccountId,
+    authority: &AccountId,
+) -> Result<(), Error> {
+    if !matches!(
+        status,
+        AssetEscrowStatus::Open | AssetEscrowStatus::Accepted
+    ) {
+        return Err(validation_err(
+            "escrow can only be cancelled before payment is marked",
+        ));
+    }
+    if seller != authority {
+        return Err(validation_err("only seller may cancel escrow"));
+    }
+    Ok(())
+}
+
+fn ensure_escrow_disputable(
+    status: AssetEscrowStatus,
+    seller: &AccountId,
+    buyer: Option<&AccountId>,
+    authority: &AccountId,
+) -> Result<(), Error> {
+    if !matches!(
+        status,
+        AssetEscrowStatus::Accepted | AssetEscrowStatus::PaymentSent
+    ) {
+        return Err(validation_err(
+            "only accepted or paid escrows can enter dispute",
+        ));
+    }
+    if seller != authority && buyer != Some(authority) {
+        return Err(validation_err(
+            "only escrow buyer or seller may open dispute",
+        ));
+    }
+    Ok(())
+}
+
 fn transfer_numeric_asset_for_escrow(
     state_transaction: &mut StateTransaction<'_, '_>,
     source_id: &AssetId,
@@ -403,6 +504,51 @@ fn transfer_numeric_asset_for_escrow(
     );
 
     Ok(delta)
+}
+
+fn fund_asset_escrow_custody(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    authority: &AccountId,
+    escrow_id: &EscrowId,
+    asset_definition: &AssetDefinitionId,
+    amount: &Quantity,
+) -> Result<AccountId, Error> {
+    let custody =
+        escrow_custody_account_id(state_transaction.chain_id(), escrow_id, asset_definition)?;
+    let source_asset = AssetId::new(asset_definition.clone(), authority.clone());
+    let custody_asset = AssetId::new(asset_definition.clone(), custody.clone());
+    let custody_created = ensure_custody_account(&custody, state_transaction)?;
+    let transfer = transfer_numeric_asset_for_escrow(
+        state_transaction,
+        &source_asset,
+        &custody_asset,
+        amount,
+        NumericAssetTransferSourcePolicy::User,
+    );
+    if transfer.is_err() && custody_created {
+        state_transaction.world.accounts.remove(custody.clone());
+    }
+    state_transaction.record_transfer_transcript(authority, transfer?)?;
+    Ok(custody)
+}
+
+fn transfer_escrow_custody_to_account(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    authority: &AccountId,
+    record: &AssetEscrowRecord,
+    destination: &AccountId,
+    amount: &Quantity,
+) -> Result<(), Error> {
+    let source_asset = custody_asset(record);
+    let destination_asset = party_asset(record, destination);
+    let delta = transfer_numeric_asset_for_escrow(
+        state_transaction,
+        &source_asset,
+        &destination_asset,
+        amount,
+        NumericAssetTransferSourcePolicy::NativeEscrowCustody,
+    )?;
+    state_transaction.record_transfer_transcript(authority, delta)
 }
 
 /// Atomically partition an admitted bid lock into one provider-bound channel lock.
@@ -612,32 +758,29 @@ fn close_native_orderbook_asset_lock(
             }
         }
 
-        let custody_asset = custody_asset(&record);
-        let seller_asset = party_asset(&record, &record.seller);
-        let delta = transfer_numeric_asset_for_escrow(
+        transfer_escrow_custody_to_account(
             state_transaction,
-            &custody_asset,
-            &seller_asset,
+            authority,
+            &record,
+            &record.seller,
             &record.remaining_amount,
-            NumericAssetTransferSourcePolicy::NativeEscrowCustody,
         )?;
-        state_transaction.record_transfer_transcript(authority, delta)?;
-        record.remaining_amount = Quantity::zero();
-        record.closed_at_ms = Some(state_transaction.block_unix_timestamp_ms());
-        record.status = match close {
+        let status = match close {
             NativeOrderbookClose::Cancelled => AssetEscrowStatus::Cancelled,
             NativeOrderbookClose::Expired => AssetEscrowStatus::Expired,
             NativeOrderbookClose::Filled => AssetEscrowStatus::DrawnDown,
         };
-        state_transaction
-            .world
-            .insert_asset_escrow_entry(record.clone());
+        close_asset_escrow_record(
+            &mut record,
+            status,
+            state_transaction.block_unix_timestamp_ms(),
+        );
         let event = match close {
             NativeOrderbookClose::Cancelled => EscrowEvent::Cancelled(record.clone()),
             NativeOrderbookClose::Expired => EscrowEvent::Expired(record.clone()),
             NativeOrderbookClose::Filled => EscrowEvent::Released(record.clone()),
         };
-        state_transaction.world.emit_events(Some(event));
+        persist_asset_escrow_event(state_transaction, record.clone(), event);
     }
 
     match kind {
@@ -651,13 +794,17 @@ fn close_native_orderbook_asset_lock(
     Ok(record)
 }
 
-pub(crate) fn cancel_orderbook_order_asset_lock(
+#[allow(clippy::too_many_arguments)]
+fn close_orderbook_order_asset_lock(
     state_transaction: &mut StateTransaction<'_, '_>,
     escrow_id: &EscrowId,
+    authority: &AccountId,
     owner: &AccountId,
     asset_definition: &AssetDefinitionId,
     initial_amount: &Quantity,
     expires_at_ms: u64,
+    allow_fully_drawn: bool,
+    close: NativeOrderbookClose,
 ) -> Result<AssetEscrowRecord, Error> {
     validate_orderbook_order_lock_binding(
         state_transaction,
@@ -666,13 +813,34 @@ pub(crate) fn cancel_orderbook_order_asset_lock(
         asset_definition,
         initial_amount,
         expires_at_ms,
-        false,
+        allow_fully_drawn,
     )?;
     close_native_orderbook_asset_lock(
         state_transaction,
         escrow_id,
-        owner,
+        authority,
         NativeOrderbookLockKind::Order,
+        close,
+    )
+}
+
+pub(crate) fn cancel_orderbook_order_asset_lock(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    escrow_id: &EscrowId,
+    owner: &AccountId,
+    asset_definition: &AssetDefinitionId,
+    initial_amount: &Quantity,
+    expires_at_ms: u64,
+) -> Result<AssetEscrowRecord, Error> {
+    close_orderbook_order_asset_lock(
+        state_transaction,
+        escrow_id,
+        owner,
+        owner,
+        asset_definition,
+        initial_amount,
+        expires_at_ms,
+        false,
         NativeOrderbookClose::Cancelled,
     )
 }
@@ -686,20 +854,15 @@ pub(crate) fn expire_orderbook_order_asset_lock(
     initial_amount: &Quantity,
     expires_at_ms: u64,
 ) -> Result<AssetEscrowRecord, Error> {
-    validate_orderbook_order_lock_binding(
+    close_orderbook_order_asset_lock(
         state_transaction,
         escrow_id,
+        authority,
         owner,
         asset_definition,
         initial_amount,
         expires_at_ms,
         false,
-    )?;
-    close_native_orderbook_asset_lock(
-        state_transaction,
-        escrow_id,
-        authority,
-        NativeOrderbookLockKind::Order,
         NativeOrderbookClose::Expired,
     )
 }
@@ -713,20 +876,15 @@ pub(crate) fn close_filled_orderbook_order_asset_lock(
     initial_amount: &Quantity,
     expires_at_ms: u64,
 ) -> Result<AssetEscrowRecord, Error> {
-    validate_orderbook_order_lock_binding(
+    close_orderbook_order_asset_lock(
         state_transaction,
         escrow_id,
+        authority,
         owner,
         asset_definition,
         initial_amount,
         expires_at_ms,
         true,
-    )?;
-    close_native_orderbook_asset_lock(
-        state_transaction,
-        escrow_id,
-        authority,
-        NativeOrderbookLockKind::Order,
         NativeOrderbookClose::Filled,
     )
 }
@@ -1174,12 +1332,11 @@ pub(crate) fn settle_orderbook_asset_lock(
         record.status = AssetEscrowStatus::DrawnDown;
         record.closed_at_ms = Some(state_transaction.block_unix_timestamp_ms());
     }
-    state_transaction
-        .world
-        .insert_asset_escrow_entry(record.clone());
-    state_transaction
-        .world
-        .emit_events(Some(EscrowEvent::Released(record.clone())));
+    persist_asset_escrow_event(
+        state_transaction,
+        record.clone(),
+        EscrowEvent::Released(record.clone()),
+    );
     if record.remaining_amount.is_zero() {
         remove_orderbook_channel_lock_marker(state_transaction, escrow_id)?;
     }
@@ -1457,19 +1614,7 @@ impl Execute for OpenAssetEscrow {
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         reject_reserved_orderbook_escrow_id(&self.escrow_id)?;
-        if state_transaction
-            .world
-            .asset_escrows
-            .get(&self.escrow_id)
-            .is_some()
-            || state_transaction
-                .world
-                .anonymous_asset_escrows
-                .get(&self.escrow_id)
-                .is_some()
-        {
-            return Err(validation_err("escrow already exists"));
-        }
+        ensure_escrow_id_available(state_transaction, &self.escrow_id)?;
 
         ensure_positive(&self.amount)?;
         let spec = state_transaction
@@ -1481,27 +1626,13 @@ impl Execute for OpenAssetEscrow {
             .world
             .asset_definition(&self.asset_definition)?;
 
-        let custody = escrow_custody_account_id(
-            state_transaction.chain_id(),
+        let custody = fund_asset_escrow_custody(
+            state_transaction,
+            authority,
             &self.escrow_id,
             &self.asset_definition,
-        )?;
-
-        let seller_asset = AssetId::new(self.asset_definition.clone(), authority.clone());
-        let custody_asset = AssetId::new(self.asset_definition.clone(), custody.clone());
-        let custody_created = ensure_custody_account(&custody, state_transaction)?;
-        let transfer_result = transfer_numeric_asset_for_escrow(
-            state_transaction,
-            &seller_asset,
-            &custody_asset,
             &self.amount,
-            NumericAssetTransferSourcePolicy::User,
-        );
-        if transfer_result.is_err() && custody_created {
-            state_transaction.world.accounts.remove(custody.clone());
-        }
-        let delta = transfer_result?;
-        state_transaction.record_transfer_transcript(authority, delta)?;
+        )?;
 
         let record = AssetEscrowRecord {
             id: self.escrow_id,
@@ -1524,12 +1655,11 @@ impl Execute for OpenAssetEscrow {
             closed_at_ms: None,
             resolution: None,
         };
-        state_transaction
-            .world
-            .insert_asset_escrow_entry(record.clone());
-        state_transaction
-            .world
-            .emit_events(Some(EscrowEvent::Opened(record)));
+        persist_asset_escrow_event(
+            state_transaction,
+            record.clone(),
+            EscrowEvent::Opened(record),
+        );
         Ok(())
     }
 }
@@ -1541,14 +1671,7 @@ impl Execute for AcceptAssetEscrow {
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         state_transaction.world.account(authority)?;
-        let Some(mut record) = state_transaction
-            .world
-            .asset_escrows
-            .get(&self.escrow_id)
-            .cloned()
-        else {
-            return Err(validation_err("escrow not found"));
-        };
+        let mut record = asset_escrow_record(state_transaction, &self.escrow_id)?;
         if record.status != AssetEscrowStatus::Open {
             return Err(validation_err("only open escrows can be accepted"));
         }
@@ -1558,12 +1681,11 @@ impl Execute for AcceptAssetEscrow {
         record.buyer = Some(authority.clone());
         record.status = AssetEscrowStatus::Accepted;
         record.accepted_at_ms = Some(state_transaction.block_unix_timestamp_ms());
-        state_transaction
-            .world
-            .insert_asset_escrow_entry(record.clone());
-        state_transaction
-            .world
-            .emit_events(Some(EscrowEvent::Accepted(record)));
+        persist_asset_escrow_event(
+            state_transaction,
+            record.clone(),
+            EscrowEvent::Accepted(record),
+        );
         Ok(())
     }
 }
@@ -1574,14 +1696,7 @@ impl Execute for MarkEscrowPaymentSent {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
-        let Some(mut record) = state_transaction
-            .world
-            .asset_escrows
-            .get(&self.escrow_id)
-            .cloned()
-        else {
-            return Err(validation_err("escrow not found"));
-        };
+        let mut record = asset_escrow_record(state_transaction, &self.escrow_id)?;
         if record.status != AssetEscrowStatus::Accepted {
             return Err(validation_err("only accepted escrows can be marked paid"));
         }
@@ -1590,12 +1705,11 @@ impl Execute for MarkEscrowPaymentSent {
         }
         record.status = AssetEscrowStatus::PaymentSent;
         record.payment_sent_at_ms = Some(state_transaction.block_unix_timestamp_ms());
-        state_transaction
-            .world
-            .insert_asset_escrow_entry(record.clone());
-        state_transaction
-            .world
-            .emit_events(Some(EscrowEvent::PaymentSent(record)));
+        persist_asset_escrow_event(
+            state_transaction,
+            record.clone(),
+            EscrowEvent::PaymentSent(record),
+        );
         Ok(())
     }
 }
@@ -1606,14 +1720,7 @@ impl Execute for ReleaseAssetEscrow {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
-        let Some(mut record) = state_transaction
-            .world
-            .asset_escrows
-            .get(&self.escrow_id)
-            .cloned()
-        else {
-            return Err(validation_err("escrow not found"));
-        };
+        let mut record = asset_escrow_record(state_transaction, &self.escrow_id)?;
         if record.status != AssetEscrowStatus::PaymentSent {
             return Err(validation_err("only paid escrows can be released"));
         }
@@ -1624,25 +1731,23 @@ impl Execute for ReleaseAssetEscrow {
             .buyer
             .clone()
             .ok_or_else(|| validation_err("escrow buyer missing"))?;
-        let escrow_asset = custody_asset(&record);
-        let buyer_asset = party_asset(&record, &buyer);
-        let delta = transfer_numeric_asset_for_escrow(
+        transfer_escrow_custody_to_account(
             state_transaction,
-            &escrow_asset,
-            &buyer_asset,
+            authority,
+            &record,
+            &buyer,
             &record.amount,
-            NumericAssetTransferSourcePolicy::NativeEscrowCustody,
         )?;
-        state_transaction.record_transfer_transcript(authority, delta)?;
-        record.status = AssetEscrowStatus::Released;
-        record.remaining_amount = Quantity::zero();
-        record.closed_at_ms = Some(state_transaction.block_unix_timestamp_ms());
-        state_transaction
-            .world
-            .insert_asset_escrow_entry(record.clone());
-        state_transaction
-            .world
-            .emit_events(Some(EscrowEvent::Released(record)));
+        close_asset_escrow_record(
+            &mut record,
+            AssetEscrowStatus::Released,
+            state_transaction.block_unix_timestamp_ms(),
+        );
+        persist_asset_escrow_event(
+            state_transaction,
+            record.clone(),
+            EscrowEvent::Released(record),
+        );
         Ok(())
     }
 }
@@ -1653,44 +1758,25 @@ impl Execute for CancelAssetEscrow {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
-        let Some(mut record) = state_transaction
-            .world
-            .asset_escrows
-            .get(&self.escrow_id)
-            .cloned()
-        else {
-            return Err(validation_err("escrow not found"));
-        };
-        if !matches!(
-            record.status,
-            AssetEscrowStatus::Open | AssetEscrowStatus::Accepted
-        ) {
-            return Err(validation_err(
-                "escrow can only be cancelled before payment is marked",
-            ));
-        }
-        if &record.seller != authority {
-            return Err(validation_err("only seller may cancel escrow"));
-        }
-        let escrow_asset = custody_asset(&record);
-        let seller_asset = party_asset(&record, &record.seller);
-        let delta = transfer_numeric_asset_for_escrow(
+        let mut record = asset_escrow_record(state_transaction, &self.escrow_id)?;
+        ensure_escrow_cancellable(record.status, &record.seller, authority)?;
+        transfer_escrow_custody_to_account(
             state_transaction,
-            &escrow_asset,
-            &seller_asset,
+            authority,
+            &record,
+            &record.seller,
             &record.amount,
-            NumericAssetTransferSourcePolicy::NativeEscrowCustody,
         )?;
-        state_transaction.record_transfer_transcript(authority, delta)?;
-        record.status = AssetEscrowStatus::Cancelled;
-        record.remaining_amount = Quantity::zero();
-        record.closed_at_ms = Some(state_transaction.block_unix_timestamp_ms());
-        state_transaction
-            .world
-            .insert_asset_escrow_entry(record.clone());
-        state_transaction
-            .world
-            .emit_events(Some(EscrowEvent::Cancelled(record)));
+        close_asset_escrow_record(
+            &mut record,
+            AssetEscrowStatus::Cancelled,
+            state_transaction.block_unix_timestamp_ms(),
+        );
+        persist_asset_escrow_event(
+            state_transaction,
+            record.clone(),
+            EscrowEvent::Cancelled(record),
+        );
         Ok(())
     }
 }
@@ -1701,44 +1787,27 @@ impl Execute for OpenEscrowDispute {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
-        let Some(mut record) = state_transaction
-            .world
-            .asset_escrows
-            .get(&self.escrow_id)
-            .cloned()
-        else {
-            return Err(validation_err("escrow not found"));
-        };
-        if !matches!(
+        let mut record = asset_escrow_record(state_transaction, &self.escrow_id)?;
+        ensure_escrow_disputable(
             record.status,
-            AssetEscrowStatus::Accepted | AssetEscrowStatus::PaymentSent
-        ) {
-            return Err(validation_err(
-                "only accepted or paid escrows can enter dispute",
-            ));
-        }
-        let is_seller = &record.seller == authority;
-        let is_buyer = record.buyer.as_ref() == Some(authority);
-        if !(is_seller || is_buyer) {
-            return Err(validation_err(
-                "only escrow buyer or seller may open dispute",
-            ));
-        }
+            &record.seller,
+            record.buyer.as_ref(),
+            authority,
+        )?;
         record.status = AssetEscrowStatus::Disputed;
         record.disputed_at_ms = Some(state_transaction.block_unix_timestamp_ms());
         record
             .evidence_hashes
             .extend(self.evidence_hashes.iter().copied());
-        state_transaction
-            .world
-            .insert_asset_escrow_entry(record.clone());
-        state_transaction
-            .world
-            .emit_events(Some(EscrowEvent::Disputed(AssetEscrowDisputed {
+        persist_asset_escrow_event(
+            state_transaction,
+            record.clone(),
+            EscrowEvent::Disputed(AssetEscrowDisputed {
                 escrow: record,
                 opened_by: authority.clone(),
                 evidence_hashes: self.evidence_hashes,
-            })));
+            }),
+        );
         Ok(())
     }
 }
@@ -1752,14 +1821,7 @@ impl Execute for ResolveEscrowDispute {
         if !has_permission(state_transaction, authority, CAN_RESOLVE_ESCROW_DISPUTE) {
             return Err(validation_err("not permitted: CanResolveEscrowDispute"));
         }
-        let Some(mut record) = state_transaction
-            .world
-            .asset_escrows
-            .get(&self.escrow_id)
-            .cloned()
-        else {
-            return Err(validation_err("escrow not found"));
-        };
+        let mut record = asset_escrow_record(state_transaction, &self.escrow_id)?;
         if record.status != AssetEscrowStatus::Disputed {
             return Err(validation_err("only disputed escrows can be resolved"));
         }
@@ -1794,9 +1856,7 @@ impl Execute for ResolveEscrowDispute {
         }
         state_transaction.record_transfer_transcripts(authority, deltas)?;
         let resolved_at_ms = state_transaction.block_unix_timestamp_ms();
-        record.status = AssetEscrowStatus::Resolved;
-        record.remaining_amount = Quantity::zero();
-        record.closed_at_ms = Some(resolved_at_ms);
+        close_asset_escrow_record(&mut record, AssetEscrowStatus::Resolved, resolved_at_ms);
         record.resolution = Some(AssetEscrowResolution {
             resolver: authority.clone(),
             buyer_amount: self.buyer_amount.clone(),
@@ -1804,17 +1864,16 @@ impl Execute for ResolveEscrowDispute {
             evidence_hashes: self.evidence_hashes.clone(),
             resolved_at_ms,
         });
-        state_transaction
-            .world
-            .insert_asset_escrow_entry(record.clone());
-        state_transaction
-            .world
-            .emit_events(Some(EscrowEvent::Resolved(AssetEscrowResolved {
+        persist_asset_escrow_event(
+            state_transaction,
+            record.clone(),
+            EscrowEvent::Resolved(AssetEscrowResolved {
                 escrow: record,
                 resolver: authority.clone(),
                 buyer_amount: self.buyer_amount,
                 seller_amount: self.seller_amount,
-            })));
+            }),
+        );
         Ok(())
     }
 }
@@ -1828,19 +1887,7 @@ fn execute_open_asset_lock(
     if !allow_reserved_orderbook_id {
         reject_reserved_orderbook_escrow_id(&instruction.escrow_id)?;
     }
-    if state_transaction
-        .world
-        .asset_escrows
-        .get(&instruction.escrow_id)
-        .is_some()
-        || state_transaction
-            .world
-            .anonymous_asset_escrows
-            .get(&instruction.escrow_id)
-            .is_some()
-    {
-        return Err(validation_err("escrow already exists"));
-    }
+    ensure_escrow_id_available(state_transaction, &instruction.escrow_id)?;
 
     ensure_positive(&instruction.amount)?;
     let spec = state_transaction
@@ -1856,26 +1903,13 @@ fn execute_open_asset_lock(
         .world
         .asset_definition(&instruction.asset_definition)?;
 
-    let custody = escrow_custody_account_id(
-        state_transaction.chain_id(),
+    let custody = fund_asset_escrow_custody(
+        state_transaction,
+        authority,
         &instruction.escrow_id,
         &instruction.asset_definition,
-    )?;
-    let source_asset = AssetId::new(instruction.asset_definition.clone(), authority.clone());
-    let custody_asset = AssetId::new(instruction.asset_definition.clone(), custody.clone());
-    let custody_created = ensure_custody_account(&custody, state_transaction)?;
-    let transfer_result = transfer_numeric_asset_for_escrow(
-        state_transaction,
-        &source_asset,
-        &custody_asset,
         &instruction.amount,
-        NumericAssetTransferSourcePolicy::User,
-    );
-    if transfer_result.is_err() && custody_created {
-        state_transaction.world.accounts.remove(custody.clone());
-    }
-    let delta = transfer_result?;
-    state_transaction.record_transfer_transcript(authority, delta)?;
+    )?;
 
     let record = AssetEscrowRecord {
         id: instruction.escrow_id,
@@ -1898,12 +1932,11 @@ fn execute_open_asset_lock(
         closed_at_ms: None,
         resolution: None,
     };
-    state_transaction
-        .world
-        .insert_asset_escrow_entry(record.clone());
-    state_transaction
-        .world
-        .emit_events(Some(EscrowEvent::Opened(record)));
+    persist_asset_escrow_event(
+        state_transaction,
+        record.clone(),
+        EscrowEvent::Opened(record),
+    );
     Ok(())
 }
 
@@ -1924,14 +1957,7 @@ impl Execute for DrawdownAssetLock {
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         ensure_positive(&self.amount)?;
-        let Some(mut record) = state_transaction
-            .world
-            .asset_escrows
-            .get(&self.escrow_id)
-            .cloned()
-        else {
-            return Err(validation_err("escrow not found"));
-        };
+        let mut record = asset_escrow_record(state_transaction, &self.escrow_id)?;
         ensure_asset_lock(&record)?;
         reject_native_orderbook_lock(state_transaction.world(), &self.escrow_id, "drawn down")?;
         if record.status != AssetEscrowStatus::Locked {
@@ -1962,30 +1988,29 @@ impl Execute for DrawdownAssetLock {
             .buyer
             .clone()
             .ok_or_else(|| validation_err("lock destination missing"))?;
-        let custody_asset = custody_asset(&record);
-        let destination_asset = party_asset(&record, &destination);
-        let delta = transfer_numeric_asset_for_escrow(
+        transfer_escrow_custody_to_account(
             state_transaction,
-            &custody_asset,
-            &destination_asset,
+            authority,
+            &record,
+            &destination,
             &self.amount,
-            NumericAssetTransferSourcePolicy::NativeEscrowCustody,
         )?;
-        state_transaction.record_transfer_transcript(authority, delta)?;
         record.remaining_amount = record
             .remaining_amount
             .checked_sub(&self.amount)
             .map_err(|_| validation_err("lock remaining amount underflow"))?;
         if record.remaining_amount.is_zero() {
-            record.status = AssetEscrowStatus::DrawnDown;
-            record.closed_at_ms = Some(state_transaction.block_unix_timestamp_ms());
+            close_asset_escrow_record(
+                &mut record,
+                AssetEscrowStatus::DrawnDown,
+                state_transaction.block_unix_timestamp_ms(),
+            );
         }
-        state_transaction
-            .world
-            .insert_asset_escrow_entry(record.clone());
-        state_transaction
-            .world
-            .emit_events(Some(EscrowEvent::Released(record)));
+        persist_asset_escrow_event(
+            state_transaction,
+            record.clone(),
+            EscrowEvent::Released(record),
+        );
         Ok(())
     }
 }
@@ -1997,14 +2022,7 @@ impl Execute for CancelAssetLock {
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         ensure_positive(&self.expected_remaining_amount)?;
-        let Some(mut record) = state_transaction
-            .world
-            .asset_escrows
-            .get(&self.escrow_id)
-            .cloned()
-        else {
-            return Err(validation_err("escrow not found"));
-        };
+        let mut record = asset_escrow_record(state_transaction, &self.escrow_id)?;
         ensure_asset_lock(&record)?;
         reject_native_orderbook_lock(state_transaction.world(), &self.escrow_id, "cancelled")?;
         if record.status != AssetEscrowStatus::Locked {
@@ -2022,25 +2040,23 @@ impl Execute for CancelAssetLock {
                 "asset lock remaining amount changed since the cancellation was prepared",
             ));
         }
-        let custody_asset = custody_asset(&record);
-        let seller_asset = party_asset(&record, &record.seller);
-        let delta = transfer_numeric_asset_for_escrow(
+        transfer_escrow_custody_to_account(
             state_transaction,
-            &custody_asset,
-            &seller_asset,
+            authority,
+            &record,
+            &record.seller,
             &record.remaining_amount,
-            NumericAssetTransferSourcePolicy::NativeEscrowCustody,
         )?;
-        state_transaction.record_transfer_transcript(authority, delta)?;
-        record.status = AssetEscrowStatus::Cancelled;
-        record.remaining_amount = Quantity::zero();
-        record.closed_at_ms = Some(state_transaction.block_unix_timestamp_ms());
-        state_transaction
-            .world
-            .insert_asset_escrow_entry(record.clone());
-        state_transaction
-            .world
-            .emit_events(Some(EscrowEvent::Cancelled(record)));
+        close_asset_escrow_record(
+            &mut record,
+            AssetEscrowStatus::Cancelled,
+            state_transaction.block_unix_timestamp_ms(),
+        );
+        persist_asset_escrow_event(
+            state_transaction,
+            record.clone(),
+            EscrowEvent::Cancelled(record),
+        );
         Ok(())
     }
 }
@@ -2051,14 +2067,7 @@ impl Execute for ExpireAssetLock {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
-        let Some(mut record) = state_transaction
-            .world
-            .asset_escrows
-            .get(&self.escrow_id)
-            .cloned()
-        else {
-            return Err(validation_err("escrow not found"));
-        };
+        let mut record = asset_escrow_record(state_transaction, &self.escrow_id)?;
         ensure_asset_lock(&record)?;
         reject_native_orderbook_lock(state_transaction.world(), &self.escrow_id, "expired")?;
         if record.status != AssetEscrowStatus::Locked {
@@ -2070,25 +2079,23 @@ impl Execute for ExpireAssetLock {
         if state_transaction.block_unix_timestamp_ms() < expires_at_ms {
             return Err(validation_err("asset lock expiry has not been reached"));
         }
-        let custody_asset = custody_asset(&record);
-        let seller_asset = party_asset(&record, &record.seller);
-        let delta = transfer_numeric_asset_for_escrow(
+        transfer_escrow_custody_to_account(
             state_transaction,
-            &custody_asset,
-            &seller_asset,
+            authority,
+            &record,
+            &record.seller,
             &record.remaining_amount,
-            NumericAssetTransferSourcePolicy::NativeEscrowCustody,
         )?;
-        state_transaction.record_transfer_transcript(authority, delta)?;
-        record.status = AssetEscrowStatus::Expired;
-        record.remaining_amount = Quantity::zero();
-        record.closed_at_ms = Some(state_transaction.block_unix_timestamp_ms());
-        state_transaction
-            .world
-            .insert_asset_escrow_entry(record.clone());
-        state_transaction
-            .world
-            .emit_events(Some(EscrowEvent::Expired(record)));
+        close_asset_escrow_record(
+            &mut record,
+            AssetEscrowStatus::Expired,
+            state_transaction.block_unix_timestamp_ms(),
+        );
+        persist_asset_escrow_event(
+            state_transaction,
+            record.clone(),
+            EscrowEvent::Expired(record),
+        );
         Ok(())
     }
 }
@@ -2129,19 +2136,7 @@ impl Execute for OpenConditionalEscrow {
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         reject_reserved_orderbook_escrow_id(&self.escrow_id)?;
-        if state_transaction
-            .world
-            .asset_escrows
-            .get(&self.escrow_id)
-            .is_some()
-            || state_transaction
-                .world
-                .anonymous_asset_escrows
-                .get(&self.escrow_id)
-                .is_some()
-        {
-            return Err(validation_err("escrow already exists"));
-        }
+        ensure_escrow_id_available(state_transaction, &self.escrow_id)?;
         ensure_positive(&self.amount)?;
         if self.conditions.is_empty() || self.conditions.len() > MAX_CONDITIONAL_ESCROW_CONDITIONS {
             return Err(validation_err(
@@ -2232,26 +2227,13 @@ impl Execute for OpenConditionalEscrow {
             .world
             .asset_definition(&self.asset_definition)?;
 
-        let custody = escrow_custody_account_id(
-            state_transaction.chain_id(),
+        let custody = fund_asset_escrow_custody(
+            state_transaction,
+            authority,
             &self.escrow_id,
             &self.asset_definition,
-        )?;
-        let source_asset = AssetId::new(self.asset_definition.clone(), authority.clone());
-        let custody_asset = AssetId::new(self.asset_definition.clone(), custody.clone());
-        let custody_created = ensure_custody_account(&custody, state_transaction)?;
-        let transfer_result = transfer_numeric_asset_for_escrow(
-            state_transaction,
-            &source_asset,
-            &custody_asset,
             &self.amount,
-            NumericAssetTransferSourcePolicy::User,
-        );
-        if transfer_result.is_err() && custody_created {
-            state_transaction.world.accounts.remove(custody.clone());
-        }
-        let delta = transfer_result?;
-        state_transaction.record_transfer_transcript(authority, delta)?;
+        )?;
 
         let record = AssetEscrowRecord {
             id: self.escrow_id,
@@ -2282,12 +2264,11 @@ impl Execute for OpenConditionalEscrow {
             closed_at_ms: None,
             resolution: None,
         };
-        state_transaction
-            .world
-            .insert_asset_escrow_entry(record.clone());
-        state_transaction
-            .world
-            .emit_events(Some(EscrowEvent::Opened(record)));
+        persist_asset_escrow_event(
+            state_transaction,
+            record.clone(),
+            EscrowEvent::Opened(record),
+        );
         Ok(())
     }
 }
@@ -2298,14 +2279,7 @@ impl Execute for AttestEscrowCondition {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
-        let Some(mut record) = state_transaction
-            .world
-            .asset_escrows
-            .get(&self.escrow_id)
-            .cloned()
-        else {
-            return Err(validation_err("escrow not found"));
-        };
+        let mut record = asset_escrow_record(state_transaction, &self.escrow_id)?;
         ensure_conditional_escrow(&record)?;
         if record.status != AssetEscrowStatus::Locked {
             return Err(validation_err(
@@ -2406,32 +2380,26 @@ impl Execute for AttestEscrowCondition {
                 .buyer
                 .clone()
                 .ok_or_else(|| validation_err("conditional escrow beneficiary missing"))?;
-            let custody_asset = custody_asset(&record);
-            let destination_asset = party_asset(&record, &destination);
-            let delta = transfer_numeric_asset_for_escrow(
+            transfer_escrow_custody_to_account(
                 state_transaction,
-                &custody_asset,
-                &destination_asset,
+                authority,
+                &record,
+                &destination,
                 &record.remaining_amount,
-                NumericAssetTransferSourcePolicy::NativeEscrowCustody,
             )?;
-            state_transaction.record_transfer_transcript(authority, delta)?;
-            record.remaining_amount = Quantity::zero();
-            record.status = AssetEscrowStatus::Released;
-            record.closed_at_ms = Some(now_ms);
+            close_asset_escrow_record(&mut record, AssetEscrowStatus::Released, now_ms);
         }
 
-        state_transaction
-            .world
-            .insert_asset_escrow_entry(record.clone());
-        state_transaction
-            .world
-            .emit_events(Some(EscrowEvent::Attested(ConditionalEscrowAttested {
+        persist_asset_escrow_event(
+            state_transaction,
+            record.clone(),
+            EscrowEvent::Attested(ConditionalEscrowAttested {
                 escrow: record.clone(),
                 condition_id: self.condition_id,
                 attestor: authority.clone(),
                 automatically_released,
-            })));
+            }),
+        );
         if automatically_released {
             state_transaction
                 .world
@@ -2447,14 +2415,7 @@ impl Execute for ExpireConditionalEscrow {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
-        let Some(mut record) = state_transaction
-            .world
-            .asset_escrows
-            .get(&self.escrow_id)
-            .cloned()
-        else {
-            return Err(validation_err("escrow not found"));
-        };
+        let mut record = asset_escrow_record(state_transaction, &self.escrow_id)?;
         ensure_conditional_escrow(&record)?;
         if record.status != AssetEscrowStatus::Locked {
             return Err(validation_err("only locked conditional escrows can expire"));
@@ -2469,25 +2430,19 @@ impl Execute for ExpireConditionalEscrow {
             ));
         }
 
-        let custody_asset = custody_asset(&record);
-        let seller_asset = party_asset(&record, &record.seller);
-        let delta = transfer_numeric_asset_for_escrow(
+        transfer_escrow_custody_to_account(
             state_transaction,
-            &custody_asset,
-            &seller_asset,
+            authority,
+            &record,
+            &record.seller,
             &record.remaining_amount,
-            NumericAssetTransferSourcePolicy::NativeEscrowCustody,
         )?;
-        state_transaction.record_transfer_transcript(authority, delta)?;
-        record.status = AssetEscrowStatus::Expired;
-        record.remaining_amount = Quantity::zero();
-        record.closed_at_ms = Some(now_ms);
-        state_transaction
-            .world
-            .insert_asset_escrow_entry(record.clone());
-        state_transaction
-            .world
-            .emit_events(Some(EscrowEvent::Expired(record)));
+        close_asset_escrow_record(&mut record, AssetEscrowStatus::Expired, now_ms);
+        persist_asset_escrow_event(
+            state_transaction,
+            record.clone(),
+            EscrowEvent::Expired(record),
+        );
         Ok(())
     }
 }
@@ -2499,19 +2454,7 @@ impl Execute for OpenAnonymousAssetEscrow {
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         reject_reserved_orderbook_escrow_id(&self.escrow_id)?;
-        if state_transaction
-            .world
-            .asset_escrows
-            .get(&self.escrow_id)
-            .is_some()
-            || state_transaction
-                .world
-                .anonymous_asset_escrows
-                .get(&self.escrow_id)
-                .is_some()
-        {
-            return Err(validation_err("escrow already exists"));
-        }
+        ensure_escrow_id_available(state_transaction, &self.escrow_id)?;
         state_transaction.world.account(authority)?;
         ensure_non_zero_bytes("escrow commitment", &self.escrow_commitment)?;
 
@@ -2543,9 +2486,7 @@ impl Execute for OpenAnonymousAssetEscrow {
             closed_at_ms: None,
             resolution: None,
         };
-        state_transaction
-            .world
-            .insert_anonymous_asset_escrow_entry(record);
+        persist_anonymous_asset_escrow(state_transaction, record);
         Ok(())
     }
 }
@@ -2567,9 +2508,7 @@ impl Execute for AcceptAnonymousAssetEscrow {
         record.buyer = Some(authority.clone());
         record.status = AssetEscrowStatus::Accepted;
         record.accepted_at_ms = Some(state_transaction.block_unix_timestamp_ms());
-        state_transaction
-            .world
-            .insert_anonymous_asset_escrow_entry(record);
+        persist_anonymous_asset_escrow(state_transaction, record);
         Ok(())
     }
 }
@@ -2589,9 +2528,7 @@ impl Execute for MarkAnonymousEscrowPaymentSent {
         }
         record.status = AssetEscrowStatus::PaymentSent;
         record.payment_sent_at_ms = Some(state_transaction.block_unix_timestamp_ms());
-        state_transaction
-            .world
-            .insert_anonymous_asset_escrow_entry(record);
+        persist_anonymous_asset_escrow(state_transaction, record);
         Ok(())
     }
 }
@@ -2627,9 +2564,7 @@ impl Execute for ReleaseAnonymousAssetEscrow {
         record.status = AssetEscrowStatus::Released;
         record.closed_at_ms = Some(state_transaction.block_unix_timestamp_ms());
         record.release = Some(release);
-        state_transaction
-            .world
-            .insert_anonymous_asset_escrow_entry(record);
+        persist_anonymous_asset_escrow(state_transaction, record);
         Ok(())
     }
 }
@@ -2641,17 +2576,7 @@ impl Execute for CancelAnonymousAssetEscrow {
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         let mut record = anonymous_escrow_record(state_transaction, &self.escrow_id)?;
-        if !matches!(
-            record.status,
-            AssetEscrowStatus::Open | AssetEscrowStatus::Accepted
-        ) {
-            return Err(validation_err(
-                "escrow can only be cancelled before payment is marked",
-            ));
-        }
-        if &record.seller != authority {
-            return Err(validation_err("only seller may cancel escrow"));
-        }
+        ensure_escrow_cancellable(record.status, &record.seller, authority)?;
         ensure_single_escrow_nullifier(&self.escrow_nullifiers)?;
         ensure_unique_non_zero_bytes("seller output commitment", &self.seller_output_commitments)?;
         ensure_close_proof_spends_escrow_commitment(&self.proof, record.escrow_commitment)?;
@@ -2667,9 +2592,7 @@ impl Execute for CancelAnonymousAssetEscrow {
         record.status = AssetEscrowStatus::Cancelled;
         record.closed_at_ms = Some(state_transaction.block_unix_timestamp_ms());
         record.cancellation = Some(cancellation);
-        state_transaction
-            .world
-            .insert_anonymous_asset_escrow_entry(record);
+        persist_anonymous_asset_escrow(state_transaction, record);
         Ok(())
     }
 }
@@ -2681,29 +2604,18 @@ impl Execute for OpenAnonymousEscrowDispute {
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         let mut record = anonymous_escrow_record(state_transaction, &self.escrow_id)?;
-        if !matches!(
+        ensure_escrow_disputable(
             record.status,
-            AssetEscrowStatus::Accepted | AssetEscrowStatus::PaymentSent
-        ) {
-            return Err(validation_err(
-                "only accepted or paid escrows can enter dispute",
-            ));
-        }
-        let is_seller = &record.seller == authority;
-        let is_buyer = record.buyer.as_ref() == Some(authority);
-        if !(is_seller || is_buyer) {
-            return Err(validation_err(
-                "only escrow buyer or seller may open dispute",
-            ));
-        }
+            &record.seller,
+            record.buyer.as_ref(),
+            authority,
+        )?;
         record.status = AssetEscrowStatus::Disputed;
         record.disputed_at_ms = Some(state_transaction.block_unix_timestamp_ms());
         record
             .evidence_hashes
             .extend(self.evidence_hashes.iter().copied());
-        state_transaction
-            .world
-            .insert_anonymous_asset_escrow_entry(record);
+        persist_anonymous_asset_escrow(state_transaction, record);
         Ok(())
     }
 }
@@ -2762,9 +2674,7 @@ impl Execute for ResolveAnonymousEscrowDispute {
             evidence_hashes: self.evidence_hashes,
             resolved_at_ms,
         });
-        state_transaction
-            .world
-            .insert_anonymous_asset_escrow_entry(record);
+        persist_anonymous_asset_escrow(state_transaction, record);
         Ok(())
     }
 }
@@ -2804,6 +2714,24 @@ fn intersect_escrow_candidate_ids(
         return;
     };
     *best = Some(current.intersection(&candidates).copied().collect());
+}
+
+fn intersect_id_condition(
+    best: &mut Option<BTreeSet<EscrowId>>,
+    field: &str,
+    values: &[Value],
+) -> bool {
+    if field != "id" {
+        return false;
+    }
+    intersect_escrow_candidate_ids(
+        best,
+        values
+            .iter()
+            .filter_map(asset_escrow_id_from_value)
+            .collect(),
+    );
+    true
 }
 
 fn asset_escrow_ids_for_accounts(
@@ -2879,13 +2807,7 @@ fn asset_escrow_candidate_ids(
     let mut best = None;
 
     for cond in &predicate.equals {
-        if cond.field == "id" {
-            intersect_escrow_candidate_ids(
-                &mut best,
-                asset_escrow_id_from_value(&cond.value)
-                    .into_iter()
-                    .collect(),
-            );
+        if intersect_id_condition(&mut best, &cond.field, std::slice::from_ref(&cond.value)) {
             continue;
         }
         if let Some(index) = asset_escrow_account_index(&cond.field) {
@@ -2904,14 +2826,7 @@ fn asset_escrow_candidate_ids(
     }
 
     for cond in &predicate.r#in {
-        if cond.field == "id" {
-            intersect_escrow_candidate_ids(
-                &mut best,
-                cond.values
-                    .iter()
-                    .filter_map(asset_escrow_id_from_value)
-                    .collect(),
-            );
+        if intersect_id_condition(&mut best, &cond.field, &cond.values) {
             continue;
         }
         if let Some(index) = asset_escrow_account_index(&cond.field) {
@@ -2948,13 +2863,7 @@ fn anonymous_asset_escrow_candidate_ids(
     let mut best = None;
 
     for cond in &predicate.equals {
-        if cond.field == "id" {
-            intersect_escrow_candidate_ids(
-                &mut best,
-                asset_escrow_id_from_value(&cond.value)
-                    .into_iter()
-                    .collect(),
-            );
+        if intersect_id_condition(&mut best, &cond.field, std::slice::from_ref(&cond.value)) {
             continue;
         }
         if let Some(index) = asset_escrow_account_index(&cond.field) {
@@ -2980,14 +2889,7 @@ fn anonymous_asset_escrow_candidate_ids(
     }
 
     for cond in &predicate.r#in {
-        if cond.field == "id" {
-            intersect_escrow_candidate_ids(
-                &mut best,
-                cond.values
-                    .iter()
-                    .filter_map(asset_escrow_id_from_value)
-                    .collect(),
-            );
+        if intersect_id_condition(&mut best, &cond.field, &cond.values) {
             continue;
         }
         if let Some(index) = asset_escrow_account_index(&cond.field) {
@@ -3292,6 +3194,18 @@ mod tests {
             asset_definition_entry,
             seller_balance,
         )
+    }
+
+    fn state_with_named_parties(
+        labels: [&str; 3],
+        seller_balance: Quantity,
+    ) -> (AccountId, AccountId, AccountId, AssetDefinitionId, State) {
+        let seller = fixture_account(labels[0]);
+        let buyer = fixture_account(labels[1]);
+        let court = fixture_account(labels[2]);
+        let asset_definition = fixture_asset_definition_id();
+        let state = state_with_parties(&seller, &buyer, &court, &asset_definition, seller_balance);
+        (seller, buyer, court, asset_definition, state)
     }
 
     fn state_with_parties_and_definition(
@@ -3621,6 +3535,134 @@ mod tests {
         .expect("disable outbound asset transfers");
     }
 
+    fn marketplace_state_with_court(
+        seller_balance: Quantity,
+    ) -> (AccountId, AccountId, AccountId, AssetDefinitionId, State) {
+        state_with_named_parties(["seller", "buyer", "court"], seller_balance)
+    }
+
+    fn marketplace_state(
+        seller_balance: Quantity,
+    ) -> (AccountId, AccountId, AssetDefinitionId, State) {
+        let (seller, buyer, _court, asset_definition, state) =
+            marketplace_state_with_court(seller_balance);
+        (seller, buyer, asset_definition, state)
+    }
+
+    fn assert_execution_error_contains(error: &Error, expected: &str) {
+        assert!(
+            error.to_string().contains(expected),
+            "expected {expected:?}, got {error}"
+        );
+    }
+
+    fn assert_balance(
+        state_transaction: &StateTransaction<'_, '_>,
+        account: &AccountId,
+        asset_definition: &AssetDefinitionId,
+        expected: &Quantity,
+    ) {
+        assert_eq!(
+            &balance(state_transaction, account, asset_definition),
+            expected
+        );
+    }
+
+    fn open_marketplace_escrow(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        seller: &AccountId,
+        escrow_id: EscrowId,
+        asset_definition: &AssetDefinitionId,
+        amount: &Quantity,
+    ) {
+        OpenAssetEscrow {
+            escrow_id,
+            asset_definition: asset_definition.clone(),
+            amount: amount.clone(),
+            evidence_hashes: Vec::new(),
+        }
+        .execute(seller, state_transaction)
+        .expect("open escrow");
+    }
+
+    fn assert_marketplace_open_rejected(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        seller: &AccountId,
+        escrow_id: EscrowId,
+        asset_definition: &AssetDefinitionId,
+        expected_error: &str,
+    ) {
+        let error = OpenAssetEscrow {
+            escrow_id,
+            asset_definition: asset_definition.clone(),
+            amount: Quantity::from(40_u32),
+            evidence_hashes: Vec::new(),
+        }
+        .execute(seller, state_transaction)
+        .expect_err("marketplace escrow opening must be rejected");
+        assert_execution_error_contains(&error, expected_error);
+        assert!(
+            state_transaction
+                .world
+                .asset_escrows
+                .get(&escrow_id)
+                .is_none()
+        );
+        assert_balance(
+            state_transaction,
+            seller,
+            asset_definition,
+            &Quantity::from(100_u32),
+        );
+    }
+
+    fn accept_and_mark_payment_sent(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        buyer: &AccountId,
+        escrow_id: EscrowId,
+    ) {
+        AcceptAssetEscrow { escrow_id }
+            .execute(buyer, state_transaction)
+            .expect("accept escrow");
+        MarkEscrowPaymentSent { escrow_id }
+            .execute(buyer, state_transaction)
+            .expect("mark payment sent");
+    }
+
+    fn open_marketplace_dispute(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        buyer: &AccountId,
+        escrow_id: EscrowId,
+        evidence_hashes: Vec<Hash>,
+    ) {
+        OpenEscrowDispute {
+            escrow_id,
+            evidence_hashes,
+        }
+        .execute(buyer, state_transaction)
+        .expect("open dispute");
+    }
+
+    fn assert_generic_custody_debits_rejected(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        authority: &AccountId,
+        destination: &AccountId,
+        custody_asset: &AssetId,
+    ) {
+        assert!(
+            Transfer::asset_quantity(custody_asset.clone(), 1_u32, destination.clone())
+                .execute(authority, state_transaction)
+                .is_err(),
+            "generic asset transfer must not drain native escrow custody"
+        );
+        assert!(
+            Burn::asset_quantity(1_u32, custody_asset.clone())
+                .execute(authority, state_transaction)
+                .is_err(),
+            "generic asset burn must not drain native escrow custody"
+        );
+    }
+
     #[test]
     fn court_permission_constant_matches_typed_permission() {
         assert_eq!(
@@ -3653,10 +3695,7 @@ mod tests {
         for reserved in [order_lock, channel_lock] {
             let err = reject_reserved_orderbook_escrow_id(&reserved)
                 .expect_err("reserved namespace must be native-only");
-            assert!(
-                err.to_string().contains("reserved SoraFS orderbook"),
-                "unexpected error: {err}"
-            );
+            assert_execution_error_contains(&err, "reserved SoraFS orderbook");
         }
         assert!(
             reject_reserved_orderbook_escrow_id(&fixture_escrow_id("ordinary-public-escrow"))
@@ -3702,26 +3741,17 @@ mod tests {
         let wrong = anonymous_close_proof_with_input_commitments([[0x44; 32], [0; 32]]);
         let err = ensure_close_proof_spends_escrow_commitment(&wrong, escrow_commitment)
             .expect_err("wrong close proof input commitment must fail");
-        assert!(
-            err.to_string().contains("input commitment mismatch"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "input commitment mismatch");
 
         let missing = anonymous_close_proof_with_input_commitments([[0; 32], [0; 32]]);
         let err = ensure_close_proof_spends_escrow_commitment(&missing, escrow_commitment)
             .expect_err("close proof without a non-zero input must fail");
-        assert!(
-            err.to_string().contains("exactly one escrow commitment"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "exactly one escrow commitment");
 
         let extra = anonymous_close_proof_with_input_commitments([escrow_commitment, [0x55; 32]]);
         let err = ensure_close_proof_spends_escrow_commitment(&extra, escrow_commitment)
             .expect_err("close proof with multiple non-zero inputs must fail");
-        assert!(
-            err.to_string().contains("exactly one escrow commitment"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "exactly one escrow commitment");
     }
 
     #[test]
@@ -3833,28 +3863,13 @@ mod tests {
 
         let error = ensure_close_proof_spends_escrow_commitment(&proof, escrow_commitment)
             .expect_err("alternate-layout close proof must fail before public-input trust");
-        assert!(
-            error
-                .to_string()
-                .contains("must use OpenVerifyEnvelope payload"),
-            "unexpected alternate-layout error: {error}"
-        );
+        assert_execution_error_contains(&error, "must use OpenVerifyEnvelope payload");
     }
 
     #[test]
     fn anonymous_escrow_accept_mark_and_dispute_updates_lifecycle() {
-        let seller = fixture_account("seller");
-        let buyer = fixture_account("buyer");
-        let court = fixture_account("court");
-        let asset_definition = fixture_asset_definition_id();
+        let (seller, buyer, asset_definition, state) = marketplace_state(Quantity::from(100_u32));
         let escrow_id = fixture_escrow_id("anonymous-lifecycle");
-        let state = state_with_parties(
-            &seller,
-            &buyer,
-            &court,
-            &asset_definition,
-            Quantity::from(100_u32),
-        );
         let mut block = state.block(block_header(5_000));
         let mut tx = block.transaction();
         tx.world
@@ -3949,17 +3964,8 @@ mod tests {
 
     #[test]
     fn anonymous_escrow_close_authorization_runs_before_proof() {
-        let seller = fixture_account("seller");
-        let buyer = fixture_account("buyer");
-        let court = fixture_account("court");
-        let asset_definition = fixture_asset_definition_id();
-        let state = state_with_parties(
-            &seller,
-            &buyer,
-            &court,
-            &asset_definition,
-            Quantity::from(100_u32),
-        );
+        let (seller, buyer, court, asset_definition, state) =
+            marketplace_state_with_court(Quantity::from(100_u32));
         let mut block = state.block(block_header(6_000));
         let mut tx = block.transaction();
         let dummy_proof = ProofAttachment {
@@ -4042,18 +4048,8 @@ mod tests {
 
     #[test]
     fn escrow_open_rejects_id_used_by_anonymous_escrow() {
-        let seller = fixture_account("seller");
-        let buyer = fixture_account("buyer");
-        let court = fixture_account("court");
-        let asset_definition = fixture_asset_definition_id();
+        let (seller, _buyer, asset_definition, state) = marketplace_state(Quantity::from(100_u32));
         let escrow_id = fixture_escrow_id("public-collides-with-anonymous");
-        let state = state_with_parties(
-            &seller,
-            &buyer,
-            &court,
-            &asset_definition,
-            Quantity::from(100_u32),
-        );
         let mut block = state.block(block_header(7_000));
         let mut tx = block.transaction();
         tx.world
@@ -4065,23 +4061,12 @@ mod tests {
                 AssetEscrowStatus::Open,
             ));
 
-        let err = OpenAssetEscrow {
+        assert_marketplace_open_rejected(
+            &mut tx,
+            &seller,
             escrow_id,
-            asset_definition: asset_definition.clone(),
-            amount: Quantity::from(40_u32),
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&seller, &mut tx)
-        .expect_err("public escrow id must not collide with anonymous escrow id");
-
-        assert!(
-            err.to_string().contains("escrow already exists"),
-            "unexpected error: {err}"
-        );
-        assert!(tx.world.asset_escrows.get(&escrow_id).is_none());
-        assert_eq!(
-            balance(&tx, &seller, &asset_definition),
-            Quantity::from(100_u32)
+            &asset_definition,
+            "escrow already exists",
         );
     }
 
@@ -4107,28 +4092,16 @@ mod tests {
         let mut block = state.block(block_header(1_000));
         let mut tx = block.transaction();
 
-        let err = OpenAssetEscrow {
+        assert_marketplace_open_rejected(
+            &mut tx,
+            &seller,
             escrow_id,
-            asset_definition: asset_definition.clone(),
-            amount: Quantity::from(40_u32),
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&seller, &mut tx)
-        .expect_err("shielded-only assets cannot enter transparent escrow custody");
-
-        assert!(
-            err.to_string()
-                .contains("transparent transfer not permitted by policy"),
-            "unexpected error: {err}"
-        );
-        assert!(tx.world.asset_escrows.get(&escrow_id).is_none());
-        assert_eq!(
-            balance(&tx, &seller, &asset_definition),
-            Quantity::from(100_u32)
+            &asset_definition,
+            "transparent transfer not permitted by policy",
         );
         let custody = escrow_custody_account_id(tx.chain_id(), &escrow_id, &asset_definition)
             .expect("custody account derivation succeeds");
-        assert_eq!(balance(&tx, &custody, &asset_definition), Quantity::zero());
+        assert_balance(&tx, &custody, &asset_definition, &Quantity::zero());
     }
 
     #[test]
@@ -4162,41 +4135,19 @@ mod tests {
         let mut block = state.block(block_header(1_000));
         let mut tx = block.transaction();
 
-        let err = OpenAssetEscrow {
+        assert_marketplace_open_rejected(
+            &mut tx,
+            &seller,
             escrow_id,
-            asset_definition: asset_definition.clone(),
-            amount: Quantity::from(40_u32),
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&seller, &mut tx)
-        .expect_err("issuer policy must apply to escrow custody account");
-
-        assert!(
-            err.to_string()
-                .contains("requires explicit subject binding"),
-            "unexpected error: {err}"
-        );
-        assert!(tx.world.asset_escrows.get(&escrow_id).is_none());
-        assert_eq!(
-            balance(&tx, &seller, &asset_definition),
-            Quantity::from(100_u32)
+            &asset_definition,
+            "requires explicit subject binding",
         );
     }
 
     #[test]
     fn escrow_open_rejects_disabled_outbound_asset() {
-        let seller = fixture_account("seller");
-        let buyer = fixture_account("buyer");
-        let court = fixture_account("court");
-        let asset_definition = fixture_asset_definition_id();
+        let (seller, _buyer, asset_definition, state) = marketplace_state(Quantity::from(100_u32));
         let escrow_id = fixture_escrow_id("disabled-outbound-open");
-        let state = state_with_parties(
-            &seller,
-            &buyer,
-            &court,
-            &asset_definition,
-            Quantity::from(100_u32),
-        );
         let mut block = state.block(block_header(1_000));
         let mut tx = block.transaction();
 
@@ -4211,100 +4162,51 @@ mod tests {
         .execute(&seller, &mut tx)
         .expect("outbound disable succeeds");
 
-        let err = OpenAssetEscrow {
+        assert_marketplace_open_rejected(
+            &mut tx,
+            &seller,
             escrow_id,
-            asset_definition: asset_definition.clone(),
-            amount: Quantity::from(40_u32),
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&seller, &mut tx)
-        .expect_err("outbound transfer controls must apply to escrow opening");
-
-        assert!(
-            err.to_string()
-                .contains("Outgoing asset movement is disabled"),
-            "unexpected error: {err}"
-        );
-        assert!(tx.world.asset_escrows.get(&escrow_id).is_none());
-        assert_eq!(
-            balance(&tx, &seller, &asset_definition),
-            Quantity::from(100_u32)
+            &asset_definition,
+            "Outgoing asset movement is disabled",
         );
     }
 
     #[test]
     fn escrow_open_accept_mark_and_release_moves_custody_to_buyer() {
-        let seller = fixture_account("seller");
-        let buyer = fixture_account("buyer");
-        let court = fixture_account("court");
-        let asset_definition = fixture_asset_definition_id();
+        let (seller, buyer, asset_definition, state) = marketplace_state(Quantity::from(100_u32));
         let escrow_id = fixture_escrow_id("release");
         let amount = Quantity::from(40_u32);
-        let state = state_with_parties(
-            &seller,
-            &buyer,
-            &court,
-            &asset_definition,
-            Quantity::from(100_u32),
-        );
         let mut block = state.block(block_header(1_000));
         let mut tx = block.transaction();
         tx.tx_call_hash = Some(Hash::prehashed([0xA2; Hash::LENGTH]));
 
-        OpenAssetEscrow {
-            escrow_id,
-            asset_definition: asset_definition.clone(),
-            amount: amount.clone(),
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&seller, &mut tx)
-        .expect("open escrow");
+        open_marketplace_escrow(&mut tx, &seller, escrow_id, &asset_definition, &amount);
 
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::Open);
-        assert_eq!(
-            balance(&tx, &seller, &asset_definition),
-            Quantity::from(60_u32)
-        );
-        assert_eq!(balance(&tx, &record.custody, &asset_definition), amount);
+        assert_balance(&tx, &seller, &asset_definition, &Quantity::from(60_u32));
+        assert_balance(&tx, &record.custody, &asset_definition, &amount);
 
-        AcceptAssetEscrow { escrow_id }
-            .execute(&buyer, &mut tx)
-            .expect("accept escrow");
-        MarkEscrowPaymentSent { escrow_id }
-            .execute(&buyer, &mut tx)
-            .expect("mark payment sent");
+        accept_and_mark_payment_sent(&mut tx, &buyer, escrow_id);
         ReleaseAssetEscrow { escrow_id }
             .execute(&seller, &mut tx)
             .expect("release escrow");
 
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::Released);
-        assert_eq!(
-            balance(&tx, &buyer, &asset_definition),
-            Quantity::from(40_u32)
-        );
-        assert_eq!(
-            balance(&tx, &record.custody, &asset_definition),
-            Quantity::zero()
-        );
+        assert_balance(&tx, &buyer, &asset_definition, &Quantity::from(40_u32));
+        assert_balance(&tx, &record.custody, &asset_definition, &Quantity::zero());
     }
 
     #[test]
     fn asset_lock_drawdown_respects_release_authority_and_tracks_remaining() {
-        let source = fixture_account("lock-source");
-        let destination = fixture_account("lock-destination");
-        let release_authority = fixture_account("lock-release-authority");
-        let asset_definition = fixture_asset_definition_id();
+        let (source, destination, release_authority, asset_definition, state) =
+            state_with_named_parties(
+                ["lock-source", "lock-destination", "lock-release-authority"],
+                Quantity::from(100_u32),
+            );
         let escrow_id = fixture_escrow_id("lock-drawdown-authority");
         let amount = Quantity::from(40_u32);
-        let state = state_with_parties(
-            &source,
-            &destination,
-            &release_authority,
-            &asset_definition,
-            Quantity::from(100_u32),
-        );
         let mut block = state.block(block_header(1_000));
         let mut tx = block.transaction();
         seed_test_call_hash(&mut tx, 0xC1);
@@ -4327,19 +4229,13 @@ mod tests {
         assert_eq!(record.remaining_amount, amount);
         assert_eq!(record.buyer, Some(destination.clone()));
         assert_eq!(record.release_authority, Some(release_authority.clone()));
-        assert_eq!(
-            balance(&tx, &source, &asset_definition),
-            Quantity::from(60_u32)
-        );
-        assert_eq!(balance(&tx, &record.custody, &asset_definition), amount);
+        assert_balance(&tx, &source, &asset_definition, &Quantity::from(60_u32));
+        assert_balance(&tx, &record.custody, &asset_definition, &amount);
 
         let err = DrawdownAssetLock::new(escrow_id, Quantity::from(15_u32), Quantity::from(40_u32))
             .execute(&destination, &mut tx)
             .expect_err("destination cannot draw down when release authority is set");
-        assert!(
-            err.to_string().contains("release authority"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "release authority");
 
         DrawdownAssetLock::new(escrow_id, Quantity::from(15_u32), Quantity::from(40_u32))
             .execute(&release_authority, &mut tx)
@@ -4347,13 +4243,17 @@ mod tests {
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::Locked);
         assert_eq!(record.remaining_amount, Quantity::from(25_u32));
-        assert_eq!(
-            balance(&tx, &destination, &asset_definition),
-            Quantity::from(15_u32)
+        assert_balance(
+            &tx,
+            &destination,
+            &asset_definition,
+            &Quantity::from(15_u32),
         );
-        assert_eq!(
-            balance(&tx, &record.custody, &asset_definition),
-            Quantity::from(25_u32)
+        assert_balance(
+            &tx,
+            &record.custody,
+            &asset_definition,
+            &Quantity::from(25_u32),
         );
 
         DrawdownAssetLock::new(escrow_id, Quantity::from(25_u32), Quantity::from(25_u32))
@@ -4363,14 +4263,13 @@ mod tests {
         assert_eq!(record.status, AssetEscrowStatus::DrawnDown);
         assert_eq!(record.remaining_amount, Quantity::zero());
         assert_eq!(record.closed_at_ms, Some(1_000));
-        assert_eq!(
-            balance(&tx, &destination, &asset_definition),
-            Quantity::from(40_u32)
+        assert_balance(
+            &tx,
+            &destination,
+            &asset_definition,
+            &Quantity::from(40_u32),
         );
-        assert_eq!(
-            balance(&tx, &record.custody, &asset_definition),
-            Quantity::zero()
-        );
+        assert_balance(&tx, &record.custody, &asset_definition, &Quantity::zero());
     }
 
     #[test]
@@ -4516,18 +4415,15 @@ mod tests {
 
     #[test]
     fn asset_lock_stale_cancel_rejects_after_drawdown_before_exact_refund() {
-        let source = fixture_account("lock-cancel-source");
-        let destination = fixture_account("lock-cancel-destination");
-        let observer = fixture_account("lock-cancel-observer");
-        let asset_definition = fixture_asset_definition_id();
-        let escrow_id = fixture_escrow_id("lock-cancel-after-drawdown");
-        let state = state_with_parties(
-            &source,
-            &destination,
-            &observer,
-            &asset_definition,
+        let (source, destination, _observer, asset_definition, state) = state_with_named_parties(
+            [
+                "lock-cancel-source",
+                "lock-cancel-destination",
+                "lock-cancel-observer",
+            ],
             Quantity::from(100_u32),
         );
+        let escrow_id = fixture_escrow_id("lock-cancel-after-drawdown");
         let mut block = state.block(block_header(2_000));
         let mut tx = block.transaction();
         seed_test_call_hash(&mut tx, 0xC2);
@@ -4548,10 +4444,7 @@ mod tests {
         let err = stale_cancel
             .execute(&source, &mut tx)
             .expect_err("stale cancellation must not refund a changed amount");
-        assert!(
-            err.to_string().contains("remaining amount changed"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "remaining amount changed");
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::Locked);
         assert_eq!(record.remaining_amount, Quantity::from(25_u32));
@@ -4569,10 +4462,7 @@ mod tests {
         let err = CancelAssetLock::new(escrow_id, Quantity::from(25_u32))
             .execute(&destination, &mut tx)
             .expect_err("destination cannot cancel source-opened lock");
-        assert!(
-            err.to_string().contains("lock opener"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "lock opener");
 
         CancelAssetLock::new(escrow_id, Quantity::from(25_u32))
             .execute(&source, &mut tx)
@@ -4581,36 +4471,29 @@ mod tests {
         assert_eq!(record.status, AssetEscrowStatus::Cancelled);
         assert_eq!(record.remaining_amount, Quantity::zero());
         assert_eq!(record.closed_at_ms, Some(2_000));
-        assert_eq!(
-            balance(&tx, &source, &asset_definition),
-            Quantity::from(85_u32)
+        assert_balance(&tx, &source, &asset_definition, &Quantity::from(85_u32));
+        assert_balance(
+            &tx,
+            &destination,
+            &asset_definition,
+            &Quantity::from(15_u32),
         );
-        assert_eq!(
-            balance(&tx, &destination, &asset_definition),
-            Quantity::from(15_u32)
-        );
-        assert_eq!(
-            balance(&tx, &record.custody, &asset_definition),
-            Quantity::zero()
-        );
+        assert_balance(&tx, &record.custody, &asset_definition, &Quantity::zero());
     }
 
     #[test]
     fn asset_lock_expire_requires_deadline_and_refunds_after_deadline() {
-        let source = fixture_account("lock-expire-source");
-        let destination = fixture_account("lock-expire-destination");
-        let observer = fixture_account("lock-expire-observer");
-        let asset_definition = fixture_asset_definition_id();
+        let (source, destination, observer, asset_definition, state) = state_with_named_parties(
+            [
+                "lock-expire-source",
+                "lock-expire-destination",
+                "lock-expire-observer",
+            ],
+            Quantity::from(100_u32),
+        );
         let no_deadline_id = fixture_escrow_id("lock-expire-no-deadline");
         let future_id = fixture_escrow_id("lock-expire-future");
         let expired_id = fixture_escrow_id("lock-expire-past");
-        let state = state_with_parties(
-            &source,
-            &destination,
-            &observer,
-            &asset_definition,
-            Quantity::from(100_u32),
-        );
         let mut block = state.block(block_header(3_000));
         let mut tx = block.transaction();
         seed_test_call_hash(&mut tx, 0xC3);
@@ -4649,17 +4532,11 @@ mod tests {
         let err = ExpireAssetLock::new(no_deadline_id)
             .execute(&observer, &mut tx)
             .expect_err("lock without deadline cannot expire");
-        assert!(
-            err.to_string().contains("no expiry"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "no expiry");
         let err = ExpireAssetLock::new(future_id)
             .execute(&observer, &mut tx)
             .expect_err("future deadline cannot expire");
-        assert!(
-            err.to_string().contains("has not been reached"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "has not been reached");
 
         ExpireAssetLock::new(expired_id)
             .execute(&observer, &mut tx)
@@ -4668,18 +4545,9 @@ mod tests {
         assert_eq!(record.status, AssetEscrowStatus::Expired);
         assert_eq!(record.remaining_amount, Quantity::zero());
         assert_eq!(record.closed_at_ms, Some(3_000));
-        assert_eq!(
-            balance(&tx, &source, &asset_definition),
-            Quantity::from(70_u32)
-        );
-        assert_eq!(
-            balance(&tx, &destination, &asset_definition),
-            Quantity::zero()
-        );
-        assert_eq!(
-            balance(&tx, &record.custody, &asset_definition),
-            Quantity::zero()
-        );
+        assert_balance(&tx, &source, &asset_definition, &Quantity::from(70_u32));
+        assert_balance(&tx, &destination, &asset_definition, &Quantity::zero());
+        assert_balance(&tx, &record.custody, &asset_definition, &Quantity::zero());
         assert_eq!(
             escrow_record(&tx, &no_deadline_id).status,
             AssetEscrowStatus::Locked
@@ -4692,15 +4560,12 @@ mod tests {
 
     #[test]
     fn asset_lock_open_rejects_invalid_inputs_without_state_changes() {
-        let source = fixture_account("lock-open-source");
-        let destination = fixture_account("lock-open-destination");
-        let observer = fixture_account("lock-open-observer");
-        let asset_definition = fixture_asset_definition_id();
-        let state = state_with_parties(
-            &source,
-            &destination,
-            &observer,
-            &asset_definition,
+        let (source, destination, _observer, asset_definition, state) = state_with_named_parties(
+            [
+                "lock-open-source",
+                "lock-open-destination",
+                "lock-open-observer",
+            ],
             Quantity::from(40_u32),
         );
         let mut block = state.block(block_header(3_100));
@@ -4716,10 +4581,7 @@ mod tests {
         )
         .execute(&source, &mut tx)
         .expect_err("zero lock amount must be rejected");
-        assert!(
-            err.to_string().contains("non-zero"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "non-zero");
         assert!(tx.world.asset_escrows.get(&zero_id).is_none());
 
         let negative_id = fixture_escrow_id("lock-open-negative");
@@ -4803,32 +4665,20 @@ mod tests {
         )
         .execute(&source, &mut tx)
         .expect_err("duplicate anonymous escrow id must be rejected");
-        assert!(
-            err.to_string().contains("already exists"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "already exists");
 
-        assert_eq!(
-            balance(&tx, &source, &asset_definition),
-            Quantity::from(40_u32)
-        );
-        assert_eq!(
-            balance(&tx, &destination, &asset_definition),
-            Quantity::zero()
-        );
+        assert_balance(&tx, &source, &asset_definition, &Quantity::from(40_u32));
+        assert_balance(&tx, &destination, &asset_definition, &Quantity::zero());
     }
 
     #[test]
     fn asset_lock_drawdown_rejects_wrong_kind_status_and_amounts() {
-        let source = fixture_account("lock-drawdown-negative-source");
-        let destination = fixture_account("lock-drawdown-negative-destination");
-        let observer = fixture_account("lock-drawdown-negative-observer");
-        let asset_definition = fixture_asset_definition_id();
-        let state = state_with_parties(
-            &source,
-            &destination,
-            &observer,
-            &asset_definition,
+        let (source, destination, observer, asset_definition, state) = state_with_named_parties(
+            [
+                "lock-drawdown-negative-source",
+                "lock-drawdown-negative-destination",
+                "lock-drawdown-negative-observer",
+            ],
             Quantity::from(100_u32),
         );
         let mut block = state.block(block_header(3_200));
@@ -4836,30 +4686,23 @@ mod tests {
         seed_test_call_hash(&mut tx, 0xC5);
 
         let marketplace_id = fixture_escrow_id("lock-drawdown-marketplace");
-        OpenAssetEscrow {
-            escrow_id: marketplace_id,
-            asset_definition: asset_definition.clone(),
-            amount: Quantity::from(10_u32),
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&source, &mut tx)
-        .expect("open marketplace escrow");
+        open_marketplace_escrow(
+            &mut tx,
+            &source,
+            marketplace_id,
+            &asset_definition,
+            &Quantity::from(10_u32),
+        );
         let err = DrawdownAssetLock::new(marketplace_id, Quantity::one(), Quantity::from(10_u32))
             .execute(&destination, &mut tx)
             .expect_err("marketplace escrow cannot be drawn down as a lock");
-        assert!(
-            err.to_string().contains("generic asset lock"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "generic asset lock");
 
         let missing_id = fixture_escrow_id("lock-drawdown-missing");
         let err = DrawdownAssetLock::new(missing_id, Quantity::one(), Quantity::one())
             .execute(&destination, &mut tx)
             .expect_err("missing lock cannot be drawn down");
-        assert!(
-            err.to_string().contains("not found"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "not found");
 
         let lock_id = fixture_escrow_id("lock-drawdown-negative");
         OpenAssetLock::new(
@@ -4875,10 +4718,7 @@ mod tests {
         let err = DrawdownAssetLock::new(lock_id, Quantity::zero(), Quantity::from(30_u32))
             .execute(&destination, &mut tx)
             .expect_err("zero drawdown must be rejected");
-        assert!(
-            err.to_string().contains("non-zero"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "non-zero");
         let err = Quantity::try_from_numeric(Numeric::new(-1_i32, 0))
             .expect_err("negative drawdown must not construct a quantity");
         assert!(
@@ -4888,17 +4728,11 @@ mod tests {
         let err = DrawdownAssetLock::new(lock_id, Quantity::from(31_u32), Quantity::from(30_u32))
             .execute(&destination, &mut tx)
             .expect_err("overdraw must be rejected");
-        assert!(
-            err.to_string().contains("exceeds remaining"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "exceeds remaining");
         let err = DrawdownAssetLock::new(lock_id, Quantity::one(), Quantity::from(30_u32))
             .execute(&observer, &mut tx)
             .expect_err("observer cannot draw down destination-controlled lock");
-        assert!(
-            err.to_string().contains("destination"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "destination");
 
         assert_eq!(
             escrow_record(&tx, &lock_id).status,
@@ -4908,22 +4742,13 @@ mod tests {
             escrow_record(&tx, &lock_id).remaining_amount,
             Quantity::from(30_u32)
         );
-        assert_eq!(
-            balance(&tx, &custody, &asset_definition),
-            Quantity::from(30_u32)
-        );
-        assert_eq!(
-            balance(&tx, &destination, &asset_definition),
-            Quantity::zero()
-        );
+        assert_balance(&tx, &custody, &asset_definition, &Quantity::from(30_u32));
+        assert_balance(&tx, &destination, &asset_definition, &Quantity::zero());
 
         let err = CancelAssetLock::new(lock_id, Quantity::zero())
             .execute(&source, &mut tx)
             .expect_err("zero cancellation precondition must be rejected");
-        assert!(
-            err.to_string().contains("non-zero"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "non-zero");
 
         DrawdownAssetLock::new(lock_id, Quantity::from(30_u32), Quantity::from(30_u32))
             .execute(&destination, &mut tx)
@@ -4950,29 +4775,28 @@ mod tests {
                 .is_err(),
             "closed lock cannot expire"
         );
-        assert_eq!(
-            balance(&tx, &destination, &asset_definition),
-            Quantity::from(30_u32)
+        assert_balance(
+            &tx,
+            &destination,
+            &asset_definition,
+            &Quantity::from(30_u32),
         );
-        assert_eq!(balance(&tx, &custody, &asset_definition), Quantity::zero());
+        assert_balance(&tx, &custody, &asset_definition, &Quantity::zero());
     }
 
     #[test]
     fn disabled_custody_outbound_blocks_drawdown_cancel_and_expire() {
-        let source = fixture_account("lock-disabled-source");
-        let destination = fixture_account("lock-disabled-destination");
-        let observer = fixture_account("lock-disabled-observer");
-        let asset_definition = fixture_asset_definition_id();
+        let (source, destination, observer, asset_definition, state) = state_with_named_parties(
+            [
+                "lock-disabled-source",
+                "lock-disabled-destination",
+                "lock-disabled-observer",
+            ],
+            Quantity::from(100_u32),
+        );
         let drawdown_id = fixture_escrow_id("lock-disabled-drawdown");
         let cancel_id = fixture_escrow_id("lock-disabled-cancel");
         let expire_id = fixture_escrow_id("lock-disabled-expire");
-        let state = state_with_parties(
-            &source,
-            &destination,
-            &observer,
-            &asset_definition,
-            Quantity::from(100_u32),
-        );
         let mut block = state.block(block_header(3_300));
         let mut tx = block.transaction();
         seed_test_call_hash(&mut tx, 0xC6);
@@ -5011,33 +4835,21 @@ mod tests {
             DrawdownAssetLock::new(drawdown_id, Quantity::from(5_u32), Quantity::from(10_u32))
                 .execute(&destination, &mut tx)
                 .expect_err("disabled custody outbound must block drawdown");
-        assert!(
-            err.to_string()
-                .contains("Outgoing asset movement is disabled"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "Outgoing asset movement is disabled");
 
         let cancel_custody = escrow_record(&tx, &cancel_id).custody;
         disable_outbound_asset_transfers(&mut tx, &source, &cancel_custody, &asset_definition);
         let err = CancelAssetLock::new(cancel_id, Quantity::from(20_u32))
             .execute(&source, &mut tx)
             .expect_err("disabled custody outbound must block cancellation refund");
-        assert!(
-            err.to_string()
-                .contains("Outgoing asset movement is disabled"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "Outgoing asset movement is disabled");
 
         let expire_custody = escrow_record(&tx, &expire_id).custody;
         disable_outbound_asset_transfers(&mut tx, &source, &expire_custody, &asset_definition);
         let err = ExpireAssetLock::new(expire_id)
             .execute(&observer, &mut tx)
             .expect_err("disabled custody outbound must block expiry refund");
-        assert!(
-            err.to_string()
-                .contains("Outgoing asset movement is disabled"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "Outgoing asset movement is disabled");
 
         assert_eq!(
             escrow_record(&tx, &drawdown_id).status,
@@ -5051,42 +4863,39 @@ mod tests {
             escrow_record(&tx, &expire_id).status,
             AssetEscrowStatus::Locked
         );
-        assert_eq!(
-            balance(&tx, &drawdown_custody, &asset_definition),
-            Quantity::from(10_u32)
+        assert_balance(
+            &tx,
+            &drawdown_custody,
+            &asset_definition,
+            &Quantity::from(10_u32),
         );
-        assert_eq!(
-            balance(&tx, &cancel_custody, &asset_definition),
-            Quantity::from(20_u32)
+        assert_balance(
+            &tx,
+            &cancel_custody,
+            &asset_definition,
+            &Quantity::from(20_u32),
         );
-        assert_eq!(
-            balance(&tx, &expire_custody, &asset_definition),
-            Quantity::from(30_u32)
+        assert_balance(
+            &tx,
+            &expire_custody,
+            &asset_definition,
+            &Quantity::from(30_u32),
         );
-        assert_eq!(
-            balance(&tx, &destination, &asset_definition),
-            Quantity::zero()
-        );
-        assert_eq!(
-            balance(&tx, &source, &asset_definition),
-            Quantity::from(40_u32)
-        );
+        assert_balance(&tx, &destination, &asset_definition, &Quantity::zero());
+        assert_balance(&tx, &source, &asset_definition, &Quantity::from(40_u32));
     }
 
     #[test]
     fn asset_lock_adversarial_ordering_keeps_balances_consistent() {
-        let source = fixture_account("lock-order-source");
-        let destination = fixture_account("lock-order-destination");
-        let observer = fixture_account("lock-order-observer");
-        let asset_definition = fixture_asset_definition_id();
-        let escrow_id = fixture_escrow_id("lock-order");
-        let state = state_with_parties(
-            &source,
-            &destination,
-            &observer,
-            &asset_definition,
+        let (source, destination, observer, asset_definition, state) = state_with_named_parties(
+            [
+                "lock-order-source",
+                "lock-order-destination",
+                "lock-order-observer",
+            ],
             Quantity::from(100_u32),
         );
+        let escrow_id = fixture_escrow_id("lock-order");
         let mut block = state.block(block_header(3_400));
         let mut tx = block.transaction();
         seed_test_call_hash(&mut tx, 0xC7);
@@ -5113,10 +4922,7 @@ mod tests {
         let stale = DrawdownAssetLock::new(escrow_id, Quantity::one(), Quantity::from(30_u32))
             .execute(&destination, &mut tx)
             .expect_err("stale drawdown precondition must fail");
-        assert!(
-            stale.to_string().contains("remaining amount changed"),
-            "unexpected error: {stale}"
-        );
+        assert_execution_error_contains(&stale, "remaining amount changed");
         assert!(
             ExpireAssetLock::new(escrow_id)
                 .execute(&observer, &mut tx)
@@ -5155,50 +4961,27 @@ mod tests {
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::Cancelled);
         assert_eq!(record.remaining_amount, Quantity::zero());
-        assert_eq!(
-            balance(&tx, &source, &asset_definition),
-            Quantity::from(90_u32)
+        assert_balance(&tx, &source, &asset_definition, &Quantity::from(90_u32));
+        assert_balance(
+            &tx,
+            &destination,
+            &asset_definition,
+            &Quantity::from(10_u32),
         );
-        assert_eq!(
-            balance(&tx, &destination, &asset_definition),
-            Quantity::from(10_u32)
-        );
-        assert_eq!(balance(&tx, &custody, &asset_definition), Quantity::zero());
+        assert_balance(&tx, &custody, &asset_definition, &Quantity::zero());
     }
 
     #[test]
     fn asset_escrow_indexes_track_seller_buyer_and_status_updates() {
-        let seller = fixture_account("seller");
-        let buyer = fixture_account("buyer");
-        let court = fixture_account("court");
-        let asset_definition = fixture_asset_definition_id();
+        let (seller, buyer, asset_definition, state) = marketplace_state(Quantity::from(100_u32));
         let escrow_id = fixture_escrow_id("indexed-query");
         let amount = Quantity::from(40_u32);
-        let state = state_with_parties(
-            &seller,
-            &buyer,
-            &court,
-            &asset_definition,
-            Quantity::from(100_u32),
-        );
         let mut block = state.block(block_header(1_000));
         let mut tx = block.transaction();
         tx.tx_call_hash = Some(Hash::prehashed([0xA3; Hash::LENGTH]));
 
-        OpenAssetEscrow {
-            escrow_id,
-            asset_definition: asset_definition.clone(),
-            amount,
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&seller, &mut tx)
-        .expect("open escrow");
-        AcceptAssetEscrow { escrow_id }
-            .execute(&buyer, &mut tx)
-            .expect("accept escrow");
-        MarkEscrowPaymentSent { escrow_id }
-            .execute(&buyer, &mut tx)
-            .expect("mark payment sent");
+        open_marketplace_escrow(&mut tx, &seller, escrow_id, &asset_definition, &amount);
+        accept_and_mark_payment_sent(&mut tx, &buyer, escrow_id);
 
         assert!(
             tx.world
@@ -5316,19 +5099,12 @@ mod tests {
 
     #[test]
     fn asset_escrow_candidates_intersect_status_and_buyer_indexes() {
-        let seller = fixture_account("candidate-seller");
-        let buyer = fixture_account("candidate-buyer");
-        let wrong_buyer = fixture_account("candidate-wrong-buyer");
-        let wrong_seller = fixture_account("candidate-wrong-seller");
-        let court = fixture_account("candidate-court");
-        let asset_definition = fixture_asset_definition_id();
-        let state = state_with_parties(
-            &seller,
-            &buyer,
-            &court,
-            &asset_definition,
+        let (seller, buyer, _court, asset_definition, state) = state_with_named_parties(
+            ["candidate-seller", "candidate-buyer", "candidate-court"],
             Quantity::from(100_u32),
         );
+        let wrong_buyer = fixture_account("candidate-wrong-buyer");
+        let wrong_seller = fixture_account("candidate-wrong-seller");
         let mut block = state.block(block_header(1_000));
         let mut tx = block.transaction();
         let target = fixture_escrow_id("asset-candidate-target");
@@ -5375,19 +5151,16 @@ mod tests {
 
     #[test]
     fn anonymous_asset_escrow_candidates_intersect_status_and_buyer_indexes() {
-        let seller = fixture_account("anonymous-candidate-seller");
-        let buyer = fixture_account("anonymous-candidate-buyer");
-        let wrong_buyer = fixture_account("anonymous-candidate-wrong-buyer");
-        let wrong_seller = fixture_account("anonymous-candidate-wrong-seller");
-        let court = fixture_account("anonymous-candidate-court");
-        let asset_definition = fixture_asset_definition_id();
-        let state = state_with_parties(
-            &seller,
-            &buyer,
-            &court,
-            &asset_definition,
+        let (seller, buyer, _court, asset_definition, state) = state_with_named_parties(
+            [
+                "anonymous-candidate-seller",
+                "anonymous-candidate-buyer",
+                "anonymous-candidate-court",
+            ],
             Quantity::from(100_u32),
         );
+        let wrong_buyer = fixture_account("anonymous-candidate-wrong-buyer");
+        let wrong_seller = fixture_account("anonymous-candidate-wrong-seller");
         let mut block = state.block(block_header(1_000));
         let mut tx = block.transaction();
         let target = fixture_escrow_id("anonymous-candidate-target");
@@ -5434,32 +5207,15 @@ mod tests {
 
     #[test]
     fn escrow_open_and_release_record_transfer_artifacts() {
-        let seller = fixture_account("seller");
-        let buyer = fixture_account("buyer");
-        let court = fixture_account("court");
-        let asset_definition = fixture_asset_definition_id();
+        let (seller, buyer, asset_definition, state) = marketplace_state(Quantity::from(100_u32));
         let escrow_id = fixture_escrow_id("release-artifacts");
         let amount = Quantity::from(40_u32);
-        let state = state_with_parties(
-            &seller,
-            &buyer,
-            &court,
-            &asset_definition,
-            Quantity::from(100_u32),
-        );
         let mut block = state.block(block_header(1_000));
         let mut tx = block.transaction();
         let call_hash = Hash::prehashed([0xA1; Hash::LENGTH]);
         tx.tx_call_hash = Some(call_hash);
 
-        OpenAssetEscrow {
-            escrow_id,
-            asset_definition: asset_definition.clone(),
-            amount: amount.clone(),
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&seller, &mut tx)
-        .expect("open escrow");
+        open_marketplace_escrow(&mut tx, &seller, escrow_id, &asset_definition, &amount);
         let record = escrow_record(&tx, &escrow_id);
         let custody = record.custody.clone();
         let seller_asset = AssetId::of(asset_definition.clone(), seller.clone());
@@ -5468,12 +5224,7 @@ mod tests {
         assert_asset_transfer_event(&open_events, "removed", &seller_asset, &amount);
         assert_asset_transfer_event(&open_events, "added", &custody_asset, &amount);
 
-        AcceptAssetEscrow { escrow_id }
-            .execute(&buyer, &mut tx)
-            .expect("accept escrow");
-        MarkEscrowPaymentSent { escrow_id }
-            .execute(&buyer, &mut tx)
-            .expect("mark payment sent");
+        accept_and_mark_payment_sent(&mut tx, &buyer, escrow_id);
         ReleaseAssetEscrow { escrow_id }
             .execute(&seller, &mut tx)
             .expect("release escrow");
@@ -5508,37 +5259,15 @@ mod tests {
 
     #[test]
     fn escrow_release_rechecks_transparent_transfer_policy() {
-        let seller = fixture_account("seller");
-        let buyer = fixture_account("buyer");
-        let court = fixture_account("court");
-        let asset_definition = fixture_asset_definition_id();
+        let (seller, buyer, asset_definition, state) = marketplace_state(Quantity::from(100_u32));
         let escrow_id = fixture_escrow_id("release-policy");
         let amount = Quantity::from(40_u32);
-        let state = state_with_parties(
-            &seller,
-            &buyer,
-            &court,
-            &asset_definition,
-            Quantity::from(100_u32),
-        );
         let mut block = state.block(block_header(1_000));
         let mut tx = block.transaction();
         seed_test_call_hash(&mut tx, 0xB1);
 
-        OpenAssetEscrow {
-            escrow_id,
-            asset_definition: asset_definition.clone(),
-            amount: amount.clone(),
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&seller, &mut tx)
-        .expect("open escrow");
-        AcceptAssetEscrow { escrow_id }
-            .execute(&buyer, &mut tx)
-            .expect("accept escrow");
-        MarkEscrowPaymentSent { escrow_id }
-            .execute(&buyer, &mut tx)
-            .expect("mark payment sent");
+        open_marketplace_escrow(&mut tx, &seller, escrow_id, &asset_definition, &amount);
+        accept_and_mark_payment_sent(&mut tx, &buyer, escrow_id);
 
         tx.world
             .asset_definition_mut(&asset_definition)
@@ -5548,95 +5277,54 @@ mod tests {
         let err = ReleaseAssetEscrow { escrow_id }
             .execute(&seller, &mut tx)
             .expect_err("release must obey current transparent transfer policy");
-        assert!(
-            err.to_string()
-                .contains("transparent transfer not permitted by policy"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "transparent transfer not permitted by policy");
 
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::PaymentSent);
-        assert_eq!(balance(&tx, &record.custody, &asset_definition), amount);
-        assert_eq!(balance(&tx, &buyer, &asset_definition), Quantity::zero());
+        assert_balance(&tx, &record.custody, &asset_definition, &amount);
+        assert_balance(&tx, &buyer, &asset_definition, &Quantity::zero());
     }
 
     #[test]
     fn escrow_release_rejects_disabled_custody_outbound_asset() {
-        let seller = fixture_account("seller");
-        let buyer = fixture_account("buyer");
-        let court = fixture_account("court");
-        let asset_definition = fixture_asset_definition_id();
+        let (seller, buyer, asset_definition, state) = marketplace_state(Quantity::from(100_u32));
         let escrow_id = fixture_escrow_id("release-custody-disabled");
         let amount = Quantity::from(40_u32);
-        let state = state_with_parties(
-            &seller,
-            &buyer,
-            &court,
-            &asset_definition,
-            Quantity::from(100_u32),
-        );
         let mut block = state.block(block_header(1_000));
         let mut tx = block.transaction();
         seed_test_call_hash(&mut tx, 0xB2);
 
-        OpenAssetEscrow {
-            escrow_id,
-            asset_definition: asset_definition.clone(),
-            amount: amount.clone(),
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&seller, &mut tx)
-        .expect("open escrow");
+        open_marketplace_escrow(&mut tx, &seller, escrow_id, &asset_definition, &amount);
         let custody = escrow_record(&tx, &escrow_id).custody;
         disable_outbound_asset_transfers(&mut tx, &seller, &custody, &asset_definition);
-        AcceptAssetEscrow { escrow_id }
-            .execute(&buyer, &mut tx)
-            .expect("accept escrow");
-        MarkEscrowPaymentSent { escrow_id }
-            .execute(&buyer, &mut tx)
-            .expect("mark payment sent");
+        accept_and_mark_payment_sent(&mut tx, &buyer, escrow_id);
 
         let err = ReleaseAssetEscrow { escrow_id }
             .execute(&seller, &mut tx)
             .expect_err("disabled custody outbound must block release");
-        assert!(
-            err.to_string()
-                .contains("Outgoing asset movement is disabled"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "Outgoing asset movement is disabled");
 
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::PaymentSent);
-        assert_eq!(balance(&tx, &record.custody, &asset_definition), amount);
-        assert_eq!(balance(&tx, &buyer, &asset_definition), Quantity::zero());
+        assert_balance(&tx, &record.custody, &asset_definition, &amount);
+        assert_balance(&tx, &buyer, &asset_definition, &Quantity::zero());
     }
 
     #[test]
     fn escrow_cancel_before_payment_refunds_seller() {
-        let seller = fixture_account("seller");
-        let buyer = fixture_account("buyer");
-        let court = fixture_account("court");
-        let asset_definition = fixture_asset_definition_id();
+        let (seller, buyer, asset_definition, state) = marketplace_state(Quantity::from(100_u32));
         let escrow_id = fixture_escrow_id("cancel");
-        let state = state_with_parties(
-            &seller,
-            &buyer,
-            &court,
-            &asset_definition,
-            Quantity::from(100_u32),
-        );
         let mut block = state.block(block_header(2_000));
         let mut tx = block.transaction();
         seed_test_call_hash(&mut tx, 0xB3);
 
-        OpenAssetEscrow {
+        open_marketplace_escrow(
+            &mut tx,
+            &seller,
             escrow_id,
-            asset_definition: asset_definition.clone(),
-            amount: Quantity::from(40_u32),
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&seller, &mut tx)
-        .expect("open escrow");
+            &asset_definition,
+            &Quantity::from(40_u32),
+        );
         AcceptAssetEscrow { escrow_id }
             .execute(&buyer, &mut tx)
             .expect("accept escrow");
@@ -5646,75 +5334,39 @@ mod tests {
 
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::Cancelled);
-        assert_eq!(
-            balance(&tx, &seller, &asset_definition),
-            Quantity::from(100_u32)
-        );
-        assert_eq!(balance(&tx, &buyer, &asset_definition), Quantity::zero());
+        assert_balance(&tx, &seller, &asset_definition, &Quantity::from(100_u32));
+        assert_balance(&tx, &buyer, &asset_definition, &Quantity::zero());
     }
 
     #[test]
     fn escrow_cancel_rejects_disabled_custody_outbound_asset() {
-        let seller = fixture_account("seller");
-        let buyer = fixture_account("buyer");
-        let court = fixture_account("court");
-        let asset_definition = fixture_asset_definition_id();
+        let (seller, _buyer, asset_definition, state) = marketplace_state(Quantity::from(100_u32));
         let escrow_id = fixture_escrow_id("cancel-custody-disabled");
         let amount = Quantity::from(40_u32);
-        let state = state_with_parties(
-            &seller,
-            &buyer,
-            &court,
-            &asset_definition,
-            Quantity::from(100_u32),
-        );
         let mut block = state.block(block_header(2_000));
         let mut tx = block.transaction();
         seed_test_call_hash(&mut tx, 0xB4);
 
-        OpenAssetEscrow {
-            escrow_id,
-            asset_definition: asset_definition.clone(),
-            amount: amount.clone(),
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&seller, &mut tx)
-        .expect("open escrow");
+        open_marketplace_escrow(&mut tx, &seller, escrow_id, &asset_definition, &amount);
         let custody = escrow_record(&tx, &escrow_id).custody;
         disable_outbound_asset_transfers(&mut tx, &seller, &custody, &asset_definition);
 
         let err = CancelAssetEscrow { escrow_id }
             .execute(&seller, &mut tx)
             .expect_err("disabled custody outbound must block cancellation");
-        assert!(
-            err.to_string()
-                .contains("Outgoing asset movement is disabled"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "Outgoing asset movement is disabled");
 
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::Open);
-        assert_eq!(balance(&tx, &record.custody, &asset_definition), amount);
-        assert_eq!(
-            balance(&tx, &seller, &asset_definition),
-            Quantity::from(60_u32)
-        );
+        assert_balance(&tx, &record.custody, &asset_definition, &amount);
+        assert_balance(&tx, &seller, &asset_definition, &Quantity::from(60_u32));
     }
 
     #[test]
     fn escrow_dispute_requires_court_permission_and_valid_split() {
-        let seller = fixture_account("seller");
-        let buyer = fixture_account("buyer");
-        let court = fixture_account("court");
-        let asset_definition = fixture_asset_definition_id();
+        let (seller, buyer, court, asset_definition, state) =
+            marketplace_state_with_court(Quantity::from(100_u32));
         let escrow_id = fixture_escrow_id("dispute");
-        let state = state_with_parties(
-            &seller,
-            &buyer,
-            &court,
-            &asset_definition,
-            Quantity::from(100_u32),
-        );
         let mut block = state.block(block_header(3_000));
         let mut tx = block.transaction();
         seed_test_call_hash(&mut tx, 0xB5);
@@ -5730,12 +5382,12 @@ mod tests {
         AcceptAssetEscrow { escrow_id }
             .execute(&buyer, &mut tx)
             .expect("accept escrow");
-        OpenEscrowDispute {
+        open_marketplace_dispute(
+            &mut tx,
+            &buyer,
             escrow_id,
-            evidence_hashes: vec![Hash::new("dispute-evidence")],
-        }
-        .execute(&buyer, &mut tx)
-        .expect("open dispute");
+            vec![Hash::new("dispute-evidence")],
+        );
 
         assert!(
             ResolveEscrowDispute {
@@ -5773,60 +5425,30 @@ mod tests {
 
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::Resolved);
-        assert_eq!(
-            balance(&tx, &buyer, &asset_definition),
-            Quantity::from(25_u32)
-        );
-        assert_eq!(
-            balance(&tx, &seller, &asset_definition),
-            Quantity::from(75_u32)
-        );
-        assert_eq!(
-            balance(&tx, &record.custody, &asset_definition),
-            Quantity::zero()
-        );
+        assert_balance(&tx, &buyer, &asset_definition, &Quantity::from(25_u32));
+        assert_balance(&tx, &seller, &asset_definition, &Quantity::from(75_u32));
+        assert_balance(&tx, &record.custody, &asset_definition, &Quantity::zero());
     }
 
     #[test]
     fn escrow_resolution_records_split_transfer_batch() {
-        let seller = fixture_account("seller");
-        let buyer = fixture_account("buyer");
-        let court = fixture_account("court");
-        let asset_definition = fixture_asset_definition_id();
+        let (seller, buyer, court, asset_definition, state) =
+            marketplace_state_with_court(Quantity::from(100_u32));
         let escrow_id = fixture_escrow_id("resolution-artifacts");
         let amount = Quantity::from(40_u32);
         let buyer_amount = Quantity::from(25_u32);
         let seller_amount = Quantity::from(15_u32);
-        let state = state_with_parties(
-            &seller,
-            &buyer,
-            &court,
-            &asset_definition,
-            Quantity::from(100_u32),
-        );
         let mut block = state.block(block_header(3_000));
         let mut tx = block.transaction();
         let call_hash = Hash::prehashed([0xA2; Hash::LENGTH]);
         tx.tx_call_hash = Some(call_hash);
 
-        OpenAssetEscrow {
-            escrow_id,
-            asset_definition: asset_definition.clone(),
-            amount,
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&seller, &mut tx)
-        .expect("open escrow");
+        open_marketplace_escrow(&mut tx, &seller, escrow_id, &asset_definition, &amount);
         let custody = escrow_record(&tx, &escrow_id).custody;
         AcceptAssetEscrow { escrow_id }
             .execute(&buyer, &mut tx)
             .expect("accept escrow");
-        OpenEscrowDispute {
-            escrow_id,
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&buyer, &mut tx)
-        .expect("open dispute");
+        open_marketplace_dispute(&mut tx, &buyer, escrow_id, Vec::new());
         grant_court_permission(&mut tx, &court);
 
         ResolveEscrowDispute {
@@ -5867,41 +5489,20 @@ mod tests {
 
     #[test]
     fn escrow_resolution_rejects_disabled_custody_outbound_asset() {
-        let seller = fixture_account("seller");
-        let buyer = fixture_account("buyer");
-        let court = fixture_account("court");
-        let asset_definition = fixture_asset_definition_id();
+        let (seller, buyer, court, asset_definition, state) =
+            marketplace_state_with_court(Quantity::from(100_u32));
         let escrow_id = fixture_escrow_id("resolution-custody-disabled");
         let amount = Quantity::from(40_u32);
-        let state = state_with_parties(
-            &seller,
-            &buyer,
-            &court,
-            &asset_definition,
-            Quantity::from(100_u32),
-        );
         let mut block = state.block(block_header(3_000));
         let mut tx = block.transaction();
         seed_test_call_hash(&mut tx, 0xB6);
 
-        OpenAssetEscrow {
-            escrow_id,
-            asset_definition: asset_definition.clone(),
-            amount: amount.clone(),
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&seller, &mut tx)
-        .expect("open escrow");
+        open_marketplace_escrow(&mut tx, &seller, escrow_id, &asset_definition, &amount);
         let custody = escrow_record(&tx, &escrow_id).custody;
         AcceptAssetEscrow { escrow_id }
             .execute(&buyer, &mut tx)
             .expect("accept escrow");
-        OpenEscrowDispute {
-            escrow_id,
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&buyer, &mut tx)
-        .expect("open dispute");
+        open_marketplace_dispute(&mut tx, &buyer, escrow_id, Vec::new());
         grant_court_permission(&mut tx, &court);
         disable_outbound_asset_transfers(&mut tx, &seller, &custody, &asset_definition);
 
@@ -5913,70 +5514,36 @@ mod tests {
         }
         .execute(&court, &mut tx)
         .expect_err("disabled custody outbound must block resolution");
-        assert!(
-            err.to_string()
-                .contains("Outgoing asset movement is disabled"),
-            "unexpected error: {err}"
-        );
+        assert_execution_error_contains(&err, "Outgoing asset movement is disabled");
 
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::Disputed);
-        assert_eq!(balance(&tx, &record.custody, &asset_definition), amount);
-        assert_eq!(balance(&tx, &buyer, &asset_definition), Quantity::zero());
-        assert_eq!(
-            balance(&tx, &seller, &asset_definition),
-            Quantity::from(60_u32)
-        );
+        assert_balance(&tx, &record.custody, &asset_definition, &amount);
+        assert_balance(&tx, &buyer, &asset_definition, &Quantity::zero());
+        assert_balance(&tx, &seller, &asset_definition, &Quantity::from(60_u32));
     }
 
     #[test]
     fn generic_debits_from_native_escrow_custody_are_rejected() {
-        let seller = fixture_account("seller");
-        let buyer = fixture_account("buyer");
-        let court = fixture_account("court");
-        let asset_definition = fixture_asset_definition_id();
+        let (seller, buyer, asset_definition, state) = marketplace_state(Quantity::from(100_u32));
         let escrow_id = fixture_escrow_id("direct-transfer");
-        let state = state_with_parties(
-            &seller,
-            &buyer,
-            &court,
-            &asset_definition,
-            Quantity::from(100_u32),
-        );
         let mut block = state.block(block_header(4_000));
         let mut tx = block.transaction();
         seed_test_call_hash(&mut tx, 0xB7);
 
-        OpenAssetEscrow {
+        open_marketplace_escrow(
+            &mut tx,
+            &seller,
             escrow_id,
-            asset_definition: asset_definition.clone(),
-            amount: Quantity::from(40_u32),
-            evidence_hashes: Vec::new(),
-        }
-        .execute(&seller, &mut tx)
-        .expect("open escrow");
+            &asset_definition,
+            &Quantity::from(40_u32),
+        );
 
         let record = escrow_record(&tx, &escrow_id);
         let custody_asset = AssetId::of(asset_definition.clone(), record.custody.clone());
-        assert!(
-            Transfer::asset_quantity(custody_asset.clone(), 1_u32, buyer.clone())
-                .execute(&seller, &mut tx)
-                .is_err(),
-            "generic asset transfer must not drain active native escrow custody"
-        );
-        assert!(
-            Burn::asset_quantity(1_u32, custody_asset.clone())
-                .execute(&seller, &mut tx)
-                .is_err(),
-            "generic asset burn must not drain active native escrow custody"
-        );
+        assert_generic_custody_debits_rejected(&mut tx, &seller, &buyer, &custody_asset);
 
-        AcceptAssetEscrow { escrow_id }
-            .execute(&buyer, &mut tx)
-            .expect("accept escrow");
-        MarkEscrowPaymentSent { escrow_id }
-            .execute(&buyer, &mut tx)
-            .expect("mark payment sent");
+        accept_and_mark_payment_sent(&mut tx, &buyer, escrow_id);
         ReleaseAssetEscrow { escrow_id }
             .execute(&seller, &mut tx)
             .expect("release escrow");
@@ -5986,34 +5553,20 @@ mod tests {
             Quantity::from(1_u32),
         );
 
-        assert!(
-            Transfer::asset_quantity(custody_asset.clone(), 1_u32, buyer)
-                .execute(&seller, &mut tx)
-                .is_err(),
-            "generic asset transfer must not drain recorded native escrow custody after close"
-        );
-        assert!(
-            Burn::asset_quantity(1_u32, custody_asset.clone())
-                .execute(&seller, &mut tx)
-                .is_err(),
-            "generic asset burn must not drain recorded native escrow custody after close"
-        );
+        assert_generic_custody_debits_rejected(&mut tx, &seller, &buyer, &custody_asset);
     }
 
     #[test]
     fn generic_debits_from_native_asset_lock_custody_are_rejected() {
-        let source = fixture_account("lock-direct-source");
-        let destination = fixture_account("lock-direct-destination");
-        let observer = fixture_account("lock-direct-observer");
-        let asset_definition = fixture_asset_definition_id();
-        let escrow_id = fixture_escrow_id("lock-direct-transfer");
-        let state = state_with_parties(
-            &source,
-            &destination,
-            &observer,
-            &asset_definition,
+        let (source, destination, _observer, asset_definition, state) = state_with_named_parties(
+            [
+                "lock-direct-source",
+                "lock-direct-destination",
+                "lock-direct-observer",
+            ],
             Quantity::from(100_u32),
         );
+        let escrow_id = fixture_escrow_id("lock-direct-transfer");
         let mut block = state.block(block_header(4_100));
         let mut tx = block.transaction();
         seed_test_call_hash(&mut tx, 0xC8);
@@ -6029,18 +5582,7 @@ mod tests {
 
         let record = escrow_record(&tx, &escrow_id);
         let custody_asset = AssetId::of(asset_definition.clone(), record.custody.clone());
-        assert!(
-            Transfer::asset_quantity(custody_asset.clone(), 1_u32, destination.clone())
-                .execute(&source, &mut tx)
-                .is_err(),
-            "generic asset transfer must not drain active native lock custody"
-        );
-        assert!(
-            Burn::asset_quantity(1_u32, custody_asset.clone())
-                .execute(&source, &mut tx)
-                .is_err(),
-            "generic asset burn must not drain active native lock custody"
-        );
+        assert_generic_custody_debits_rejected(&mut tx, &source, &destination, &custody_asset);
 
         DrawdownAssetLock::new(escrow_id, Quantity::from(40_u32), Quantity::from(40_u32))
             .execute(&destination, &mut tx)
@@ -6051,17 +5593,6 @@ mod tests {
             Quantity::from(1_u32),
         );
 
-        assert!(
-            Transfer::asset_quantity(custody_asset.clone(), 1_u32, destination.clone())
-                .execute(&source, &mut tx)
-                .is_err(),
-            "generic asset transfer must not drain recorded native lock custody after close"
-        );
-        assert!(
-            Burn::asset_quantity(1_u32, custody_asset.clone())
-                .execute(&source, &mut tx)
-                .is_err(),
-            "generic asset burn must not drain recorded native lock custody after close"
-        );
+        assert_generic_custody_debits_rejected(&mut tx, &source, &destination, &custody_asset);
     }
 }

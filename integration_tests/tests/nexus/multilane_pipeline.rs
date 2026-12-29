@@ -1,35 +1,23 @@
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Multi-lane routing and storage provisioning integration.
 
-use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc, time::Duration};
+use super::multilane_fixture::{kura_config, new_state, sample_dataspaces, sample_lanes};
+
+use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use eyre::Result;
-use iroha_config::{
-    kura::{FsyncMode, InitMode},
-    parameters::{
-        actual::{
-            Crypto, Kura as KuraConfig, LaneConfig as LaneDerivedConfig, LaneRoutingMatcher,
-            LaneRoutingPolicy, LaneRoutingRule,
-        },
-        defaults,
-    },
+use iroha_config::parameters::actual::{
+    Crypto, LaneConfig as LaneDerivedConfig, LaneRoutingMatcher, LaneRoutingPolicy, LaneRoutingRule,
 };
-use iroha_config_base::WithOrigin;
 use iroha_core::{
     kura::Kura,
-    query::store::LiveQueryStore,
     queue::{ConfigLaneRouter, LaneRouter, RoutingDecision},
-    state::{State, World},
     tx::AcceptedTransaction,
 };
 use iroha_data_model::{
-    da::commitment::DaProofScheme,
     isi::{InstructionBox, prelude::SetKeyValue},
     metadata::Metadata,
-    nexus::{
-        DataSpaceCatalog, DataSpaceId, DataSpaceMetadata, LaneCatalog,
-        LaneConfig as LaneConfigMetadata, LaneId, LaneStorageProfile, LaneVisibility,
-    },
+    nexus::{DataSpaceCatalog, DataSpaceId, LaneCatalog, LaneId},
     prelude::*,
     transaction::TransactionBuilder,
 };
@@ -73,96 +61,19 @@ fn sample_transaction(
 fn multilane_catalog_sets_up_storage_and_routing() -> Result<()> {
     let lane_catalog = LaneCatalog::new(
         NonZeroU32::new(3).expect("non-zero lane count"),
-        vec![
-            LaneConfigMetadata {
-                id: LaneId::new(0),
-                dataspace_id: DataSpaceId::UNIVERSAL,
-                alias: "core".to_string(),
-                description: Some("Primary execution lane".to_string()),
-                visibility: LaneVisibility::Public,
-                lane_type: Some("default_public".to_string()),
-                governance: None,
-                settlement: None,
-                storage: LaneStorageProfile::FullReplica,
-                proof_scheme: DaProofScheme::default(),
-                metadata: BTreeMap::default(),
-            },
-            LaneConfigMetadata {
-                id: LaneId::new(1),
-                dataspace_id: DataSpaceId::new(1),
-                alias: "governance".to_string(),
-                description: Some("Governance & parliament traffic".to_string()),
-                visibility: LaneVisibility::Restricted,
-                lane_type: Some("governance".to_string()),
-                governance: None,
-                settlement: None,
-                storage: LaneStorageProfile::FullReplica,
-                proof_scheme: DaProofScheme::default(),
-                metadata: BTreeMap::default(),
-            },
-            LaneConfigMetadata {
-                id: LaneId::new(2),
-                dataspace_id: DataSpaceId::new(2),
-                alias: "zk".to_string(),
-                description: Some("Zero-knowledge attachments".to_string()),
-                visibility: LaneVisibility::Restricted,
-                lane_type: Some("attachments".to_string()),
-                governance: None,
-                settlement: None,
-                storage: LaneStorageProfile::FullReplica,
-                proof_scheme: DaProofScheme::default(),
-                metadata: BTreeMap::default(),
-            },
-        ],
+        sample_lanes(),
     )
     .expect("static multi-lane catalog");
     let lane_config = LaneDerivedConfig::from_catalog(&lane_catalog);
-
-    let dataspace_catalog = DataSpaceCatalog::new(vec![
-        DataSpaceMetadata::default(),
-        DataSpaceMetadata {
-            id: DataSpaceId::new(1),
-            alias: "governance".to_string(),
-            description: Some("Governance proposals & manifests".to_string()),
-            fault_tolerance: 1,
-        },
-        DataSpaceMetadata {
-            id: DataSpaceId::new(2),
-            alias: "zk".to_string(),
-            description: Some("Zero-knowledge proofs and attachments".to_string()),
-            fault_tolerance: 1,
-        },
-    ])
-    .expect("static multi-dataspace catalog");
-
+    let dataspace_catalog =
+        DataSpaceCatalog::new(sample_dataspaces(false)).expect("static multi-dataspace catalog");
     let temp = tempdir()?;
-    let kura_cfg = KuraConfig {
-        init_mode: InitMode::Strict,
-        store_dir: WithOrigin::inline(temp.path().to_path_buf()),
-        max_disk_usage_bytes: defaults::kura::MAX_DISK_USAGE_BYTES,
-        blocks_in_memory: defaults::kura::BLOCKS_IN_MEMORY,
-        debug_output_new_blocks: false,
-        merge_ledger_cache_capacity: defaults::kura::MERGE_LEDGER_CACHE_CAPACITY,
-        fsync_mode: FsyncMode::Batched,
-        fsync_interval: defaults::kura::FSYNC_INTERVAL,
-        block_sync_roster_retention: defaults::kura::BLOCK_SYNC_ROSTER_RETENTION,
-        roster_sidecar_retention: defaults::kura::ROSTER_SIDECAR_RETENTION,
-        replica_advert: defaults::kura::REPLICA_ADVERT_POLICY,
-    };
+    let kura_cfg = kura_config(temp.path().to_path_buf());
 
     let (kura, block_count) =
         Kura::new_with_configured_lane_catalog(&kura_cfg, &lane_config, &lane_catalog)?;
     assert_eq!(block_count.0, 0, "fresh Kura should have no blocks");
-    let query = LiveQueryStore::start_test();
-    #[cfg(feature = "telemetry")]
-    let mut state = State::new(
-        World::default(),
-        Arc::clone(&kura),
-        query,
-        iroha_core::telemetry::StateTelemetry::default(),
-    );
-    #[cfg(not(feature = "telemetry"))]
-    let mut state = State::new(World::default(), Arc::clone(&kura), query);
+    let mut state = new_state(Arc::clone(&kura));
     state.prepare_configured_primary_geometry_anchor(&lane_catalog)?;
     state.restore_kura_lane_segments_before_startup_replay()?;
     state.set_nexus_from_config(iroha_config::parameters::actual::Nexus {

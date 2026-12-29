@@ -1,0 +1,6 @@
+
+seiyaku Test {
+  kotoage fn make() authorize("Admin") {
+    ledger::trigger::create(Json::parse("{\"id\":\"t1\"}"));
+  }
+}

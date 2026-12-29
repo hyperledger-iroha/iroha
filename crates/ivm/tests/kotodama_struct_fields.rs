@@ -2,11 +2,11 @@
 
 use std::collections::HashMap;
 
+use crate::common;
 use ivm::{
     IVM, KotodamaCompiler,
     mock_wsv::{AccountId, MockWorldStateView, WsvHost},
 };
-mod common;
 
 #[test]
 fn struct_fields_lower_to_syscall_args() {

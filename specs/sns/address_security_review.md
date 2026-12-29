@@ -54,29 +54,21 @@ while Local‑8 would have produced a measurable ~2.7 % collision probability.
 ## 2. Telemetry & alerting
 
 - Every Torii surface feeds `torii_address_invalid_total{context,reason}`,
-  `torii_address_local8_total{context}`,
+  `torii_address_domain_total{context,domain_kind}`,
   `torii_address_collision_total{context,kind="local12_digest"}`, and
   `torii_address_collision_domain_total{context,domain}` by incrementing
   the metrics inside `parse_account_literal`
   (`crates/iroha_torii/src/routing.rs:10105`,
   `crates/iroha_telemetry/src/metrics.rs:9352`).
-- `cargo xtask address-local8-gate --input <prom-range.json> [--window-days 30] [--json-out <path>]`
-  consumes the Prometheus range-query JSON for
-  `torii_address_local8_total` and `torii_address_collision_total`, fails when
-  any counter increases or the coverage window is shorter than the requested
-  days, and emits an optional JSON report that can be attached to governance
-  packets. Pair it with `promtool query range --output=json` or the Prometheus
-  HTTP API to harvest the 30‑day window for production/staging clusters.
-- `dashboards/grafana/address_ingest.json` charts both counters and tags the
-  Local‑8 series with the same `context` label so operators can prove a
-  sustained zero rate ahead of Local-8/Local-12 enforcement gates.
-- `dashboards/alerts/address_ingest_rules.yml` asserts that both
-  `torii_address_local8_total` and `torii_address_collision_total` stay zero
-  outside the `/tests/*` contexts; the Alertmanager template links back to the
-  Local→Global toolkit runbook.
-- `ci/check_address_normalize.sh` and `ci/check_sorafs_orchestrator_adoption.sh`
-  attach scoreboard summaries plus `torii_address_local8_total` snapshots to
-  every release candidate, making Local‑8 regressions release blocking material.
+- `dashboards/grafana/address_ingest.json` is the canonical operator view for
+  Local-12 traffic, collisions, domain mix, and the invalid-address ratio.
+- `dashboards/alerts/address_ingest_rules.yml` pages on production Local-12
+  traffic or collisions and warns when invalid submissions exceed the 0.1%
+  SLO. Local-8-specific counters and the former standalone range-query gate
+  are retired; attach dashboard or Prometheus captures from these live metrics
+  to governance packets.
+- `ci/check_address_normalize.sh` validates canonical fixture conversion and
+  rejects residual Local-12 rows before release evidence is accepted.
 
 ## 3. Checksum, kana, and parser hardening
 
@@ -106,24 +98,24 @@ while Local‑8 would have produced a measurable ~2.7 % collision probability.
   (`specs/sns/registry_schema.md:129`), so gateway caches and the DNS
   publishing pipeline can prove that sealed tombstones are never re-allocated.
 - `specs/sns/governance_playbook.md` now lists this review as required
-  evidence before activating Local-8/Local-12 enforcement or onboarding new suffixes.
+  evidence before activating Local-12 enforcement or onboarding new suffixes.
 
 ## 5. Operator checklist
 
 1. **Run the toolkit:** execute `scripts/address_local_toolkit.sh` (or the JS
    `audit.json`/`normalized.txt` pair referenced in the Local→Global runbook.
-2. **Run the gate check:** export a 30‑day Prometheus range query for both
-   `torii_address_local8_total` and `torii_address_collision_total`
-   (`promtool query range --output=json ...`) and feed it to
-   `cargo xtask address-local8-gate --input <file> --json-out artifacts/address_gate.json`.
-   Attach the CLI output and JSON report to the readiness ticket; the gate must
-   be clean (no increments, no counter resets, >=30 days observed) before
-   Local-8 enforcement is activated in production.
+2. **Collect the gate window:** export 30 days of
+   `torii_address_domain_total{domain_kind="local12"}` and
+   `torii_address_collision_total{kind="local12_digest"}` from Prometheus, or
+   capture the equivalent panels from `address_ingest.json`. Attach the
+   evidence and alert state to the readiness ticket; both counters must remain
+   flat before Local-12 enforcement is activated in production.
 3. **Attach telemetry:** capture the `address_ingest` dashboard panels for
-   `torii_address_local8_total{context!~"/tests/.*"}`,
+   `torii_address_domain_total{context!~"/tests/.*",domain_kind="local12"}`,
    `torii_address_collision_total{context!~"/tests/.*",kind="local12_digest"}`,
-   and `torii_address_collision_domain_total{context!~"/tests/.*",domain=~"<target-domain>"}` plus the alert snapshot, proving 30 consecutive days of zero Local‑8
-   detections and zero collisions scoped to production/staging domains.
+   and `torii_address_collision_domain_total{context!~"/tests/.*",domain=~"<target-domain>"}`
+   plus the alert snapshot, proving 30 consecutive days of zero Local-12
+   traffic and collisions scoped to production/staging domains.
 4. **Document inputs:** include copies of the i105 checksum fixtures
    (`fixtures/account/address_vectors.json`) with the readiness ticket so IME
    behaviour can be reproduced during support escalations.
@@ -131,5 +123,5 @@ while Local‑8 would have produced a measurable ~2.7 % collision probability.
    suffixes) via the registrar API and verify that tombstoned entries remain
    immutable in both storage and replay events.
 6. **Record governance approval:** link this document and the captured artefacts
-   in the SNS governance tracker so auditors can trace how Local‑8 was
-   disabled and how address spoofing risks are mitigated.
+   in the SNS governance tracker so auditors can trace the Local-12 cutover and
+   how address spoofing risks are mitigated.

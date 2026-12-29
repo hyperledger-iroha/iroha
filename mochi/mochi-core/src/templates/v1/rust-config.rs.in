@@ -1,0 +1,25 @@
+#[derive(Debug, Clone)]
+pub struct IrohaLocalConfig {{
+    pub api_base: String,
+    pub torii_url: String,
+    pub mcp_url: Option<String>,
+    pub chain_id: String,
+    pub account_id: Option<String>,
+    pub private_key: Option<String>,
+}}
+
+impl IrohaLocalConfig {{
+    pub fn from_env() -> Self {{
+        Self {{
+            api_base: std::env::var("IROHA_API_BASE")
+                .unwrap_or_else(|_| "{api_base}".to_owned()),
+            torii_url: std::env::var("IROHA_TORII_URL")
+                .unwrap_or_else(|_| "{torii_url}".to_owned()),
+            mcp_url: std::env::var("IROHA_MCP_URL").ok().or_else(|| {mcp_url}),
+            chain_id: std::env::var("IROHA_CHAIN_ID")
+                .unwrap_or_else(|_| "{chain_id}".to_owned()),
+            account_id: std::env::var("IROHA_ACCOUNT_ID").ok(),
+            private_key: std::env::var("IROHA_PRIVATE_KEY").ok(),
+        }}
+    }}
+}}

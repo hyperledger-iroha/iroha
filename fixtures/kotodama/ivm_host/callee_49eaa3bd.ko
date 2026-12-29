@@ -1,0 +1,8 @@
+
+seiyaku Callee {
+  state StateMap<int, int> Values;
+
+  view fn value() -> int {
+    return Values.get(1).unwrap_or(0);
+  }
+}

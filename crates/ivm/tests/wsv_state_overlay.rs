@@ -8,19 +8,8 @@ use std::{
 
 use ivm::{IVM, Memory, MockWorldStateView, PointerType, WsvHost, host::IVMHost, syscalls};
 
-mod common;
-
-fn make_tlv(pty: PointerType, payload: &[u8]) -> Vec<u8> {
-    let payload = common::payload_for_type(pty, payload);
-    let mut v = Vec::with_capacity(7 + payload.len() + 32);
-    v.extend_from_slice(&(pty as u16).to_be_bytes());
-    v.push(1);
-    v.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    v.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = iroha_crypto::Hash::new(payload).into();
-    v.extend_from_slice(&h);
-    v
-}
+use crate::common;
+use common::make_pointer_tlv as make_tlv;
 
 fn state_path_tlv(path: &str) -> Vec<u8> {
     let path: iroha_data_model::state_path::StatePath = path.parse().expect("canonical state path");

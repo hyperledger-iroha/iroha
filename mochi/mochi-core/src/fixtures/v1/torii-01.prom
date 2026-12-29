@@ -1,0 +1,7 @@
+
+# HELP queue_size number of txs
+queue_size 3
+view_changes 1
+accounts{domain="wonderland"} 10
+sumeragi_tx_queue_capacity 64
+state_tiered_cold_entries 2

@@ -1,0 +1,17 @@
+# {slug} sample bundle
+
+- chain id: {chain}
+{chain_discriminant_line}
+- {vrf_line}
+- genesis public key: {genesis_pk}
+- peers:
+{peer_rows}
+
+Files:
+- genesis.json — generated with `kagami genesis generate --profile {profile}`, patched with deterministic topology+PoPs, and rebound to the exact staged Nexus/AMX context through `kagami genesis sign`
+- verify.txt — stdout from `kagami verify --profile {profile} --genesis genesis.json`
+- config.toml — minimal Nexus config matching the topology (ports 8080/1337)
+{site_bindings_file}- docker-compose.yml — single-node snippet mounting the config/genesis
+
+Regenerate:
+- cargo xtask kagami-profiles --profile {profile}

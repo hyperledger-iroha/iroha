@@ -53,12 +53,12 @@ fn compile_and_run(source: &str, arguments: Option<&Json>) -> IVM {
         .expect("run entrypoint descriptor");
     let entry_pc = u64::try_from(parsed.prefix_len()).expect("prefix fits u64") + run.entry_pc;
 
+    let host = DefaultHost::new().with_chain_id(b"kotodama-vrf-transport".to_vec());
     let host = if let Some(arguments) = arguments {
         let key: Name = "trigger_event_json".parse().expect("public input key");
-        DefaultHost::new()
-            .with_public_inputs(BTreeMap::from([(key, argument_record_tlv(run, arguments))]))
+        host.with_public_inputs(BTreeMap::from([(key, argument_record_tlv(run, arguments))]))
     } else {
-        DefaultHost::new()
+        host
     };
     let mut vm = IVM::new(u64::MAX);
     vm.load_program(&code).expect("load VRF transport contract");

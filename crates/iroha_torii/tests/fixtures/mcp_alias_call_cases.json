@@ -1,0 +1,603 @@
+[
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_contracts_code_get_accepts_hash_shortcut",
+    "id": 10406,
+    "tool": "iroha.contracts.code.get",
+    "arguments": {
+      "hash": "not-a-code-hash"
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_contracts_code_bytes_get_accepts_hash_shortcut",
+    "id": 10409,
+    "tool": "iroha.contracts.code.bytes.get",
+    "arguments": {
+      "hash": "not-a-code-hash"
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_contracts_state_get_accepts_flat_query_fields",
+    "id": 10407,
+    "tool": "iroha.contracts.state.get",
+    "arguments": {
+      "path": "k"
+    },
+    "writer": false,
+    "outcome": "status_present"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_account_transactions_uses_path_and_query_arguments",
+    "id": 104,
+    "tool": "iroha.accounts.transactions",
+    "arguments": {
+      "path": {
+        "account_id": "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE"
+      },
+      "query": {
+        "limit": 0
+      }
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_account_history_uses_path_and_query_arguments",
+    "id": 10450,
+    "tool": "iroha.accounts.history",
+    "arguments": {
+      "path": {
+        "account_id": "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE"
+      },
+      "query": {
+        "limit": 0
+      }
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_accounts_list_dispatches_route",
+    "id": 105,
+    "tool": "iroha.accounts.list",
+    "arguments": {},
+    "writer": false,
+    "outcome": "status_present"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_accounts_get_accepts_flat_account_id",
+    "id": 1051,
+    "tool": "iroha.accounts.get",
+    "arguments": {
+      "account_id": "not-an-account-id"
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_accounts_qr_accepts_flat_account_id",
+    "id": 1052,
+    "tool": "iroha.accounts.qr",
+    "arguments": {
+      "account_id": "not-an-account-id"
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_transaction_status_validates_query",
+    "id": 106,
+    "tool": "iroha.transactions.status",
+    "arguments": {
+      "query": {
+        "hash": "not-a-hash"
+      }
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_transaction_status_accepts_flat_hash",
+    "id": 1061,
+    "tool": "iroha.transactions.status",
+    "arguments": {
+      "hash": "not-a-hash"
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_transaction_status_accepts_transaction_hash_alias",
+    "id": 10616,
+    "tool": "iroha.transactions.status",
+    "arguments": {
+      "transaction_hash": "not-a-hash"
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_transaction_wait_accepts_flat_hash",
+    "id": 1062,
+    "tool": "iroha.transactions.wait",
+    "arguments": {
+      "hash": "not-a-hash",
+      "timeout_ms": 1000,
+      "poll_interval_ms": 100
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_transaction_wait_accepts_query_transaction_hash_alias",
+    "id": 10621,
+    "tool": "iroha.transactions.wait",
+    "arguments": {
+      "query": {
+        "transaction_hash": "not-a-hash"
+      },
+      "timeout_ms": 1000,
+      "poll_interval_ms": 100
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_transactions_list_accepts_flat_query_fields",
+    "id": 10611,
+    "tool": "iroha.transactions.list",
+    "arguments": {
+      "limit": 2
+    },
+    "writer": false,
+    "outcome": "success_200"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_transactions_get_accepts_flat_hash",
+    "id": 10612,
+    "tool": "iroha.transactions.get",
+    "arguments": {
+      "hash": "not-a-hash"
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_transactions_get_accepts_path_transaction_hash_alias",
+    "id": 106121,
+    "tool": "iroha.transactions.get",
+    "arguments": {
+      "path": {
+        "transaction_hash": "not-a-hash"
+      }
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_instructions_list_accepts_flat_query_fields",
+    "id": 10613,
+    "tool": "iroha.instructions.list",
+    "arguments": {
+      "page": 1
+    },
+    "writer": false,
+    "outcome": "success_200"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_instructions_get_accepts_flat_hash_and_index",
+    "id": 10614,
+    "tool": "iroha.instructions.get",
+    "arguments": {
+      "hash": "not-a-hash",
+      "index": 0
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_instructions_get_accepts_alias_shortcuts",
+    "id": 10615,
+    "tool": "iroha.instructions.get",
+    "arguments": {
+      "transaction_hash": "not-a-hash",
+      "instruction_index": 1
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_instructions_get_accepts_path_transaction_hash_alias",
+    "id": 1061511,
+    "tool": "iroha.instructions.get",
+    "arguments": {
+      "path": {
+        "transaction_hash": "not-a-hash",
+        "index": 0
+      }
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_assets_list_accepts_flat_query_fields",
+    "id": 106151,
+    "tool": "iroha.assets.list",
+    "arguments": {
+      "page": 1
+    },
+    "writer": false,
+    "outcome": "success_200"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_assets_get_accepts_flat_asset_id",
+    "id": 106152,
+    "tool": "iroha.assets.get",
+    "arguments": {
+      "asset_id": "not-an-asset-id"
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_nfts_chain_list_dispatches_route",
+    "id": 106151,
+    "tool": "iroha.nfts.chain.list",
+    "arguments": {},
+    "writer": false,
+    "outcome": "status_or_error"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_nfts_list_accepts_flat_query_fields",
+    "id": 106153,
+    "tool": "iroha.nfts.list",
+    "arguments": {
+      "page": 1
+    },
+    "writer": false,
+    "outcome": "success_200"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_nfts_get_accepts_flat_nft_id",
+    "id": 106154,
+    "tool": "iroha.nfts.get",
+    "arguments": {
+      "nft_id": "not-an-nft-id"
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_nfts_query_accepts_flat_envelope_fields",
+    "id": 106155,
+    "tool": "iroha.nfts.query",
+    "arguments": {
+      "limit": 2
+    },
+    "writer": false,
+    "outcome": "success_200"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_rwas_chain_list_dispatches_route",
+    "id": 106156,
+    "tool": "iroha.rwas.chain.list",
+    "arguments": {},
+    "writer": false,
+    "outcome": "status_or_error"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_rwas_list_accepts_flat_query_fields",
+    "id": 106157,
+    "tool": "iroha.rwas.list",
+    "arguments": {
+      "page": 1
+    },
+    "writer": false,
+    "outcome": "success_200"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_rwas_get_accepts_flat_rwa_id",
+    "id": 106158,
+    "tool": "iroha.rwas.get",
+    "arguments": {
+      "rwa_id": "not-a-rwa-id"
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_rwas_query_accepts_flat_envelope_fields",
+    "id": 106159,
+    "tool": "iroha.rwas.query",
+    "arguments": {
+      "limit": 2
+    },
+    "writer": false,
+    "outcome": "success_200"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_blocks_list_accepts_flat_query_fields",
+    "id": 10616,
+    "tool": "iroha.blocks.list",
+    "arguments": {
+      "page": 1
+    },
+    "writer": false,
+    "outcome": "success_200"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_blocks_get_accepts_height_alias",
+    "id": 10617,
+    "tool": "iroha.blocks.get",
+    "arguments": {
+      "block_height": 0
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_account_transactions_accepts_flat_arguments",
+    "id": 1062,
+    "tool": "iroha.accounts.transactions",
+    "arguments": {
+      "account_id": "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+      "limit": 0
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_account_history_accepts_flat_arguments",
+    "id": 10621,
+    "tool": "iroha.accounts.history",
+    "arguments": {
+      "account_id": "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+      "limit": 0
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_accounts_query_accepts_flat_envelope_fields",
+    "id": 10620,
+    "tool": "iroha.accounts.query",
+    "arguments": {
+      "limit": 2,
+      "offset": 0
+    },
+    "writer": false,
+    "outcome": "success_200"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_accounts_onboard_accepts_shortcuts",
+    "id": 106201,
+    "tool": "iroha.accounts.onboard",
+    "arguments": {
+      "alias": "agent-alice",
+      "account_id": "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+      "uaid": "uaid:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    },
+    "writer": true,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_account_transactions_query_accepts_flat_arguments",
+    "id": 10623,
+    "tool": "iroha.accounts.transactions.query",
+    "arguments": {
+      "account_id": "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+      "limit": 2
+    },
+    "writer": false,
+    "outcome": "success_200"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_account_assets_accepts_flat_arguments",
+    "id": 10621,
+    "tool": "iroha.accounts.assets",
+    "arguments": {
+      "account_id": "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+      "limit": 0
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_account_assets_query_accepts_flat_arguments",
+    "id": 10624,
+    "tool": "iroha.accounts.assets.query",
+    "arguments": {
+      "account_id": "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+      "limit": 2
+    },
+    "writer": false,
+    "outcome": "success_200"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_account_permissions_accepts_flat_account_id",
+    "id": 10622,
+    "tool": "iroha.accounts.permissions",
+    "arguments": {
+      "account_id": "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE"
+    },
+    "writer": false,
+    "outcome": "success_200"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_account_portfolio_accepts_flat_uaid",
+    "id": 106221,
+    "tool": "iroha.accounts.portfolio",
+    "arguments": {
+      "uaid": "uaid:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    },
+    "writer": false,
+    "outcome": "success_200"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_domains_list_accepts_flat_query_fields",
+    "id": 106222,
+    "tool": "iroha.domains.list",
+    "arguments": {
+      "limit": 0
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_domains_get_accepts_flat_domain_id",
+    "id": 1062221,
+    "tool": "iroha.domains.get",
+    "arguments": {
+      "domain_id": "not-a-domain-id"
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_domains_query_accepts_flat_envelope_fields",
+    "id": 106223,
+    "tool": "iroha.domains.query",
+    "arguments": {
+      "limit": 2
+    },
+    "writer": false,
+    "outcome": "success_200"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_subscriptions_plans_list_accepts_flat_query_fields",
+    "id": 1062231,
+    "tool": "iroha.subscriptions.plans.list",
+    "arguments": {
+      "limit": 1
+    },
+    "writer": false,
+    "outcome": "status_present"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_subscriptions_plans_create_accepts_body",
+    "id": 10622315,
+    "tool": "iroha.subscriptions.plans.create",
+    "arguments": {
+      "body": {}
+    },
+    "writer": true,
+    "outcome": "status_present"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_subscriptions_list_accepts_flat_query_fields",
+    "id": 1062232,
+    "tool": "iroha.subscriptions.list",
+    "arguments": {
+      "limit": 1
+    },
+    "writer": false,
+    "outcome": "status_present"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_subscriptions_create_accepts_body",
+    "id": 10622325,
+    "tool": "iroha.subscriptions.create",
+    "arguments": {
+      "body": {}
+    },
+    "writer": true,
+    "outcome": "status_present"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_subscriptions_get_accepts_flat_subscription_id",
+    "id": 1062233,
+    "tool": "iroha.subscriptions.get",
+    "arguments": {
+      "subscription_id": "not-a-subscription-id"
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_subscriptions_cancel_accepts_flat_subscription_id",
+    "id": 10622335,
+    "tool": "iroha.subscriptions.cancel",
+    "arguments": {
+      "subscription_id": "not-a-subscription-id",
+      "body": {}
+    },
+    "writer": true,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_asset_definitions_accepts_flat_query_fields",
+    "id": 106224,
+    "tool": "iroha.assets.definitions",
+    "arguments": {
+      "limit": 0
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_asset_definitions_get_accepts_flat_definition_id",
+    "id": 1062241,
+    "tool": "iroha.assets.definitions.get",
+    "arguments": {
+      "definition_id": "not-a-definition-id"
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_asset_definitions_query_accepts_flat_envelope_fields",
+    "id": 106225,
+    "tool": "iroha.assets.definitions.query",
+    "arguments": {
+      "limit": 2
+    },
+    "writer": false,
+    "outcome": "success_200"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_asset_holders_accepts_flat_arguments",
+    "id": 106226,
+    "tool": "iroha.assets.holders",
+    "arguments": {
+      "definition_id": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
+      "limit": 0
+    },
+    "writer": false,
+    "outcome": "error_status"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_alias_asset_holders_query_accepts_flat_arguments",
+    "id": 106227,
+    "tool": "iroha.assets.holders.query",
+    "arguments": {
+      "definition_id": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
+      "limit": 2
+    },
+    "writer": false,
+    "outcome": "status_or_error"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_aliases_resolve_accepts_flat_alias_shortcut",
+    "id": 10631,
+    "tool": "iroha.aliases.resolve",
+    "arguments": {
+      "alias": "missing-alias"
+    },
+    "writer": true,
+    "outcome": "status_or_error"
+  },
+  {
+    "case": "mcp_jsonrpc_tools_call_agent_aliases_resolve_index_accepts_flat_index_shortcut",
+    "id": 10632,
+    "tool": "iroha.aliases.resolve_index",
+    "arguments": {
+      "index": 0
+    },
+    "writer": true,
+    "outcome": "status_or_error"
+  }
+]
+

@@ -15,6 +15,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(any(feature = "cli", feature = "da_harness"))]
+use eyre::WrapErr as _;
 use norito::json::{Map, Number, Value, to_string_pretty};
 
 use crate::{
@@ -309,9 +311,138 @@ impl std::fmt::Display for IneligibilityReason {
     }
 }
 
-fn write_output_bytes(path: &Path, label: &str, bytes: &[u8]) -> io::Result<()> {
+/// Write bytes to a regular output file without following symlinks.
+///
+/// This is public so companion SoraFS tools can share the same path-hardening
+/// implementation instead of compiling independent copies.
+#[doc(hidden)]
+pub fn write_output_bytes(path: &Path, label: &str, bytes: &[u8]) -> io::Result<()> {
     let mut file = open_output_file(path, label)?;
     file.write_all(bytes)
+}
+
+/// Open a regular output file for an `eyre`-based companion tool.
+///
+/// This preserves the companion tools' source-chain-aware inspection errors
+/// while sharing their exact path-hardening and open sequence.
+#[doc(hidden)]
+#[cfg(any(feature = "cli", feature = "da_harness"))]
+pub fn open_eyre_output_file(path: &Path, label: &str) -> eyre::Result<fs::File> {
+    open_eyre_output_file_with_inspection_sources(path, label, true)
+}
+
+/// Open a regular output file while flattening inspection errors into messages.
+#[doc(hidden)]
+#[cfg(any(feature = "cli", feature = "da_harness"))]
+pub fn open_flat_eyre_output_file(path: &Path, label: &str) -> eyre::Result<fs::File> {
+    open_eyre_output_file_with_inspection_sources(path, label, false)
+}
+
+#[cfg(any(feature = "cli", feature = "da_harness"))]
+fn open_eyre_output_file_with_inspection_sources(
+    path: &Path,
+    label: &str,
+    preserve_inspection_sources: bool,
+) -> eyre::Result<fs::File> {
+    validate_eyre_output_path(path, preserve_inspection_sources)?;
+    ensure_eyre_output_parent_dir(path)?;
+    validate_eyre_output_path(path, preserve_inspection_sources)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    set_no_follow_flag(&mut options);
+    let file = options
+        .open(path)
+        .wrap_err_with(|| format!("failed to open {label} `{}`", path.display()))?;
+    let metadata = file
+        .metadata()
+        .wrap_err_with(|| format!("failed to inspect {label} `{}` after open", path.display()))?;
+    if !metadata.is_file() {
+        return Err(eyre::eyre!(
+            "failed to write {label} `{}`: output must be a regular file",
+            path.display()
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(any(feature = "cli", feature = "da_harness"))]
+fn ensure_eyre_output_parent_dir(path: &Path) -> eyre::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent)
+            .wrap_err_with(|| format!("failed to create output parent `{}`", parent.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "cli", feature = "da_harness"))]
+fn validate_eyre_output_path(path: &Path, preserve_inspection_sources: bool) -> eyre::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(eyre::eyre!(
+                    "output `{}` must not be a symlink",
+                    path.display()
+                ));
+            }
+            if metadata.is_dir() {
+                return Err(eyre::eyre!(
+                    "output `{}` must not be a directory",
+                    path.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            if preserve_inspection_sources {
+                return Err(err)
+                    .wrap_err_with(|| format!("failed to inspect output `{}`", path.display()));
+            }
+            return Err(eyre::eyre!(
+                "failed to inspect output `{}`: {err}",
+                path.display()
+            ));
+        }
+    }
+
+    if let Some(parent) = path.parent() {
+        for ancestor in std::iter::once(parent).chain(parent.ancestors().skip(1)) {
+            if ancestor.as_os_str().is_empty() {
+                continue;
+            }
+            match fs::symlink_metadata(ancestor) {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() {
+                        return Err(eyre::eyre!(
+                            "output parent `{}` must not be a symlink",
+                            ancestor.display()
+                        ));
+                    }
+                    if !metadata.is_dir() {
+                        return Err(eyre::eyre!(
+                            "output parent `{}` must be a directory",
+                            ancestor.display()
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    if preserve_inspection_sources {
+                        return Err(err).wrap_err_with(|| {
+                            format!("failed to inspect output parent `{}`", ancestor.display())
+                        });
+                    }
+                    return Err(eyre::eyre!(
+                        "failed to inspect output parent `{}`: {err}",
+                        ancestor.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn open_output_file(path: &Path, label: &str) -> io::Result<fs::File> {
@@ -425,12 +556,16 @@ fn validate_output_path(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn set_no_follow_flag(options: &mut fs::OpenOptions) {
+/// Configure an output open to reject the final symlink component.
+#[doc(hidden)]
+pub fn set_no_follow_flag(options: &mut fs::OpenOptions) {
     options.custom_flags(platform_no_follow_flag());
 }
 
 #[cfg(not(unix))]
-fn set_no_follow_flag(_options: &mut fs::OpenOptions) {}
+/// Configure an output open to reject the final symlink component.
+#[doc(hidden)]
+pub fn set_no_follow_flag(_options: &mut fs::OpenOptions) {}
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn platform_no_follow_flag() -> i32 {

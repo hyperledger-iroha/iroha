@@ -2,10 +2,7 @@
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 #![cfg(feature = "app_api")]
 
-use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::Arc,
-};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use axum::http::Request;
 use http::{
@@ -13,16 +10,12 @@ use http::{
     header::{ACCEPT, ALLOW, CONTENT_TYPE, VARY},
 };
 use http_body_util::BodyExt as _;
-use iroha_core::{
-    kiso::KisoHandle,
-    kura::Kura,
-    query::store::LiveQueryStore,
-    queue::Queue,
-    state::{State, World},
-};
-use iroha_torii::{OnlinePeersProvider, Torii, test_utils};
+use iroha_core::state::World;
+use iroha_torii::test_utils;
 use iroha_torii_shared::{ErrorEnvelope, uri};
 use tower::ServiceExt as _;
+
+use crate::fixtures;
 
 fn local_connect_info() -> axum::extract::connect_info::ConnectInfo<SocketAddr> {
     axum::extract::connect_info::ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
@@ -395,34 +388,7 @@ async fn canonical_sumeragi_spellings_reach_their_resource_handlers() {
 
 fn build_router() -> axum::Router {
     let cfg = test_utils::mk_minimal_root_cfg();
-    let (kiso, _child) = KisoHandle::start(cfg.clone());
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = Arc::new(State::new_for_testing(
-        World::default(),
-        kura.clone(),
-        query,
-    ));
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let events_sender: iroha_core::EventsSender = tokio::sync::broadcast::channel(1).0;
-    let queue = Arc::new(Queue::from_config(queue_cfg, events_sender));
-    let (peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
-    let _ = peers_tx;
-
-    let torii = Torii::new_with_handle(
-        cfg.common.chain.clone(),
-        kiso,
-        cfg.torii.clone(),
-        queue,
-        tokio::sync::broadcast::channel(1).0,
-        LiveQueryStore::start_test(),
-        kura,
-        state,
-        cfg.common.key_pair.clone(),
-        OnlinePeersProvider::new(peers_rx),
-        None,
-        iroha_torii::MaybeTelemetry::disabled(),
-    );
-
-    torii.api_router_for_tests()
+    let (app, _state, _child) =
+        fixtures::app_with_world(&cfg, World::default(), fixtures::TestTelemetry::Disabled);
+    app
 }

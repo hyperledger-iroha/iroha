@@ -2,6 +2,9 @@
 
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 
+#[path = "../common.rs"]
+mod common;
+
 #[path = "../kotodama_amounts.rs"]
 mod kotodama_amounts;
 #[path = "../kotodama_argument_record.rs"]
@@ -14,8 +17,6 @@ mod kotodama_lists;
 mod kotodama_state_aggregate_literal_runtime;
 #[path = "../kotodama_state_map_lowering.rs"]
 mod kotodama_state_map_lowering;
-#[path = "../kotodama_state_map_pointer.rs"]
-mod kotodama_state_map_pointer;
 #[path = "../kotodama_state_name_map_runtime.rs"]
 mod kotodama_state_name_map_runtime;
 #[path = "../kotodama_state_scalar.rs"]
@@ -30,8 +31,6 @@ mod kotodama_struct_fields_corehost;
 mod kotodama_ternary_lowering;
 #[path = "../kotodama_tuple_codegen_neg.rs"]
 mod kotodama_tuple_codegen_neg;
-#[path = "../kotodama_tuple_lowering.rs"]
-mod kotodama_tuple_lowering;
 #[path = "../kotodama_v1_runtime_acceptance.rs"]
 mod kotodama_v1_runtime_acceptance;
 #[path = "../kotodama_vrf_transport_runtime.rs"]

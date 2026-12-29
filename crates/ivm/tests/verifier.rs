@@ -1,6 +1,6 @@
-use ivm::{IVM, encoding, instruction, zk::verify_trace};
-mod common;
+use crate::common;
 use common::assemble_zk;
+use ivm::{IVM, encoding, instruction, zk::verify_trace};
 
 #[test]
 fn test_verify_trace_pass() {

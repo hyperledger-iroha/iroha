@@ -1,0 +1,6 @@
+
+seiyaku PrivilegedBinding {
+  kotoage fn administer() -> int authorize("CanAdministerContract") {
+    return 3;
+  }
+}

@@ -2,6 +2,9 @@
 
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 
+#[path = "../fixtures.rs"]
+mod fixtures;
+
 #[path = "../bridge_finality_endpoint.rs"]
 mod bridge_finality_endpoint;
 #[path = "../contracts_call_integration.rs"]

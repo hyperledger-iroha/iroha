@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::fs;
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use norito::json::{self, Value};
@@ -9,9 +9,7 @@ use tempfile::tempdir;
 fn soranet_gateway_billing_runs_end_to_end() {
     let temp = tempdir().expect("tempdir");
     let out_dir = temp.path().join("billing");
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root");
+    let workspace_root = super::workspace_parent().expect("workspace root");
 
     let usage = workspace_root
         .join("configs")

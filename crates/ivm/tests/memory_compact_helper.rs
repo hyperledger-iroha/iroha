@@ -1,6 +1,6 @@
 use ivm::IVM;
 
-mod common;
+use crate::common;
 
 #[test]
 fn memory_compact_helper_matches_syscall() {

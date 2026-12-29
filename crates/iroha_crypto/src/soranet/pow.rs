@@ -1403,6 +1403,35 @@ mod tests {
         Parameters::new(5, Duration::from_secs(600), Duration::from_secs(30))
     }
 
+    fn ticket_fixture(
+        version: u8,
+        difficulty: u8,
+        expires_at: u64,
+        client_nonce: [u8; 32],
+        solution: [u8; 32],
+    ) -> Ticket {
+        Ticket {
+            version,
+            difficulty,
+            expires_at,
+            client_nonce,
+            solution,
+        }
+    }
+
+    fn pow_ticket(version: u8, difficulty: u8, expires_at: u64) -> Ticket {
+        ticket_fixture(version, difficulty, expires_at, [0xAA; 32], [0xBB; 32])
+    }
+
+    fn signed_ticket_fixture(ticket: Ticket, signature: Vec<u8>) -> SignedTicket {
+        SignedTicket {
+            ticket,
+            relay_id: RELAY_A,
+            transcript_hash: TRANSCRIPT,
+            signature,
+        }
+    }
+
     fn binding(descriptor: &[u8; 32]) -> ChallengeBinding<'_> {
         ChallengeBinding::new(descriptor, &RELAY_A, &TRANSCRIPT)
     }
@@ -1464,18 +1493,10 @@ mod tests {
     impl TryCryptoRng for FixedTryRng {}
 
     fn signed_ticket_with_expiry(expires_at: u64, signature_byte: u8) -> SignedTicket {
-        SignedTicket {
-            ticket: Ticket {
-                version: 1,
-                difficulty: 0,
-                expires_at,
-                client_nonce: [0u8; 32],
-                solution: [0u8; 32],
-            },
-            relay_id: RELAY_A,
-            transcript_hash: TRANSCRIPT,
-            signature: vec![signature_byte; MlDsaSuite::MlDsa44.signature_len()],
-        }
+        signed_ticket_fixture(
+            ticket_fixture(1, 0, expires_at, [0u8; 32], [0u8; 32]),
+            vec![signature_byte; MlDsaSuite::MlDsa44.signature_len()],
+        )
     }
 
     fn write_revocation_snapshot(
@@ -1634,13 +1655,7 @@ mod tests {
             }
         ));
 
-        let ticket = Ticket {
-            version: Ticket::VERSION,
-            difficulty: 0,
-            expires_at: 1_120,
-            client_nonce: [0u8; 32],
-            solution: [0u8; 32],
-        };
+        let ticket = ticket_fixture(Ticket::VERSION, 0, 1_120, [0u8; 32], [0u8; 32]);
         let verify_err = verify_at(
             &ticket,
             &binding,
@@ -1708,22 +1723,11 @@ mod tests {
 
     #[test]
     fn ticket_expiry_accessors_fail_closed_on_unrepresentable_timestamp() {
-        let ticket = Ticket {
-            version: Ticket::VERSION,
-            difficulty: 0,
-            expires_at: u64::MAX,
-            client_nonce: [0u8; 32],
-            solution: [0u8; 32],
-        };
+        let ticket = ticket_fixture(Ticket::VERSION, 0, u64::MAX, [0u8; 32], [0u8; 32]);
         assert!(ticket.checked_expires_at_time().is_none());
         assert_eq!(ticket.expires_at_time(), UNIX_EPOCH);
 
-        let signed = SignedTicket {
-            ticket,
-            relay_id: RELAY_A,
-            transcript_hash: TRANSCRIPT,
-            signature: vec![0xAA; MlDsaSuite::MlDsa44.signature_len()],
-        };
+        let signed = signed_ticket_fixture(ticket, vec![0xAA; MlDsaSuite::MlDsa44.signature_len()]);
         assert!(signed.checked_expires_at().is_none());
         assert_eq!(signed.expires_at(), UNIX_EPOCH);
     }
@@ -1733,13 +1737,13 @@ mod tests {
         let params = Parameters::new(0, Duration::from_secs(600), Duration::from_secs(30));
         let descriptor = [0xAA; 32];
         let binding = binding(&descriptor);
-        let ticket = Ticket {
-            version: Ticket::VERSION,
-            difficulty: params.difficulty(),
-            expires_at: u64::MAX,
-            client_nonce: [0x11; 32],
-            solution: [0x22; 32],
-        };
+        let ticket = ticket_fixture(
+            Ticket::VERSION,
+            params.difficulty(),
+            u64::MAX,
+            [0x11; 32],
+            [0x22; 32],
+        );
 
         let err = verify_at(
             &ticket,
@@ -1756,18 +1760,10 @@ mod tests {
         let params = Parameters::new(0, Duration::from_secs(600), Duration::from_secs(30));
         let descriptor = [0xCC; 32];
         let binding = binding(&descriptor);
-        let signed = SignedTicket {
-            ticket: Ticket {
-                version: Ticket::VERSION,
-                difficulty: params.difficulty(),
-                expires_at: u64::MAX,
-                client_nonce: [0xAA; 32],
-                solution: [0xBB; 32],
-            },
-            relay_id: RELAY_A,
-            transcript_hash: TRANSCRIPT,
-            signature: Vec::new(),
-        };
+        let signed = signed_ticket_fixture(
+            pow_ticket(Ticket::VERSION, params.difficulty(), u64::MAX),
+            Vec::new(),
+        );
 
         let err = verify_signed_ticket_at(
             &signed,
@@ -1814,13 +1810,7 @@ mod tests {
 
     #[test]
     fn ticket_parse_rejects_truncated_prefixes_without_panic() {
-        let ticket = Ticket {
-            version: Ticket::VERSION,
-            difficulty: 0,
-            expires_at: 1_700_000_120,
-            client_nonce: [0x11; 32],
-            solution: [0x22; 32],
-        };
+        let ticket = ticket_fixture(Ticket::VERSION, 0, 1_700_000_120, [0x11; 32], [0x22; 32]);
         let bytes = ticket.to_bytes();
 
         for len in 0..TICKET_LEN {
@@ -1832,13 +1822,7 @@ mod tests {
 
     #[test]
     fn ticket_parse_rejects_unrepresentable_expiry() {
-        let ticket = Ticket {
-            version: Ticket::VERSION,
-            difficulty: 0,
-            expires_at: u64::MAX,
-            client_nonce: [0x11; 32],
-            solution: [0x22; 32],
-        };
+        let ticket = ticket_fixture(Ticket::VERSION, 0, u64::MAX, [0x11; 32], [0x22; 32]);
 
         let err = Ticket::parse(&ticket.to_bytes())
             .expect_err("unrepresentable expiry must fail at ticket parse time");
@@ -1863,13 +1847,7 @@ mod tests {
     #[test]
     fn verify_rejects_malformed_binding_lengths() {
         let params = Parameters::new(0, Duration::from_secs(600), Duration::from_secs(30));
-        let ticket = Ticket {
-            version: Ticket::VERSION,
-            difficulty: params.difficulty(),
-            expires_at: 1_700_000_060,
-            client_nonce: [0xAA; 32],
-            solution: [0xBB; 32],
-        };
+        let ticket = pow_ticket(Ticket::VERSION, params.difficulty(), 1_700_000_060);
         let short_descriptor = [0x11; 31];
         let binding = ChallengeBinding::new(&short_descriptor, &RELAY_A, &TRANSCRIPT);
 
@@ -1887,12 +1865,7 @@ mod tests {
             other => panic!("expected malformed binding error, got {other:?}"),
         }
 
-        let signed = SignedTicket {
-            ticket,
-            relay_id: RELAY_A,
-            transcript_hash: TRANSCRIPT,
-            signature: vec![0xAA; MlDsaSuite::MlDsa44.signature_len()],
-        };
+        let signed = signed_ticket_fixture(ticket, vec![0xAA; MlDsaSuite::MlDsa44.signature_len()]);
         let err = verify_signed_ticket_at(
             &signed,
             &[],
@@ -1940,13 +1913,13 @@ mod tests {
             .unwrap()
             .as_secs();
         let client_nonce = [0x11; 32];
-        let mut ticket = Ticket {
-            version: 1,
-            difficulty: params.difficulty(),
+        let mut ticket = ticket_fixture(
+            1,
+            params.difficulty(),
             expires_at,
             client_nonce,
-            solution: invalid_solution_for(&binding, client_nonce, expires_at, params.difficulty()),
-        };
+            invalid_solution_for(&binding, client_nonce, expires_at, params.difficulty()),
+        );
         let err = verify(&ticket, &binding, &params).expect_err("should fail");
         assert!(matches!(err, Error::InvalidSolution));
 
@@ -1958,18 +1931,18 @@ mod tests {
     fn detects_future_skew() {
         let params = params();
         let descriptor = [0u8; 32];
-        let ticket = Ticket {
-            version: 1,
-            difficulty: params.difficulty(),
-            expires_at: SystemTime::now()
+        let ticket = ticket_fixture(
+            1,
+            params.difficulty(),
+            SystemTime::now()
                 .checked_add(params.max_future_skew() + Duration::from_secs(60))
                 .unwrap()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_secs(),
-            client_nonce: [0x22; 32],
-            solution: [0x33; 32],
-        };
+            [0x22; 32],
+            [0x33; 32],
+        );
         let binding = binding(&descriptor);
         let err = verify(&ticket, &binding, &params).expect_err("should fail");
         matches!(err, Error::FutureSkewExceeded(_));
@@ -1980,13 +1953,13 @@ mod tests {
         let params = Parameters::new(0, Duration::from_secs(600), Duration::from_secs(30));
         let base = 1_700_000_000;
         let descriptor = [0u8; 32];
-        let ticket = Ticket {
-            version: 1,
-            difficulty: params.difficulty(),
-            expires_at: base + params.min_ticket_ttl().as_secs(),
-            client_nonce: [0x44; 32],
-            solution: [0x55; 32],
-        };
+        let ticket = ticket_fixture(
+            1,
+            params.difficulty(),
+            base + params.min_ticket_ttl().as_secs(),
+            [0x44; 32],
+            [0x55; 32],
+        );
         let now = UNIX_EPOCH + Duration::from_secs(base + 1);
         let binding = binding(&descriptor);
         verify_at(&ticket, &binding, &params, now).expect("slack should accept ticket");
@@ -1997,13 +1970,13 @@ mod tests {
         let params = Parameters::new(0, Duration::from_secs(600), Duration::from_secs(30));
         let base = 1_700_000_000;
         let descriptor = [0u8; 32];
-        let ticket = Ticket {
-            version: 1,
-            difficulty: params.difficulty(),
-            expires_at: base + params.min_ticket_ttl().as_secs(),
-            client_nonce: [0x55; 32],
-            solution: [0x66; 32],
-        };
+        let ticket = ticket_fixture(
+            1,
+            params.difficulty(),
+            base + params.min_ticket_ttl().as_secs(),
+            [0x55; 32],
+            [0x66; 32],
+        );
         let now = UNIX_EPOCH + Duration::from_secs(base + 2);
         let binding = binding(&descriptor);
         let err =
@@ -2015,13 +1988,7 @@ mod tests {
     fn signed_ticket_roundtrip() {
         use soranet_pq::generate_mldsa_keypair_from_os as generate_mldsa_keypair;
         let kp = generate_mldsa_keypair(MlDsaSuite::MlDsa44).expect("keygen");
-        let ticket = Ticket {
-            version: 1,
-            difficulty: 5,
-            expires_at: 100,
-            client_nonce: [0x11; 32],
-            solution: [0x22; 32],
-        };
+        let ticket = ticket_fixture(1, 5, 100, [0x11; 32], [0x22; 32]);
         let relay_id = [0x33; 32];
         let transcript = [0x44; 32];
 
@@ -2047,13 +2014,7 @@ mod tests {
 
     #[test]
     fn signed_ticket_payload_matches_canonical_contiguous_layout() {
-        let ticket = Ticket {
-            version: Ticket::VERSION,
-            difficulty: 7,
-            expires_at: 1_700_000_600,
-            client_nonce: [0x11; 32],
-            solution: [0x22; 32],
-        };
+        let ticket = ticket_fixture(Ticket::VERSION, 7, 1_700_000_600, [0x11; 32], [0x22; 32]);
         let relay_id = [0x33; 32];
         let transcript = [0x44; 32];
 
@@ -2074,13 +2035,7 @@ mod tests {
         use soranet_pq::generate_mldsa_keypair_from_os as generate_mldsa_keypair;
 
         let kp = generate_mldsa_keypair(MlDsaSuite::MlDsa44).expect("keygen");
-        let ticket = Ticket {
-            version: 1,
-            difficulty: 0,
-            expires_at: 123,
-            client_nonce: [0xAA; 32],
-            solution: [0xBB; 32],
-        };
+        let ticket = pow_ticket(1, 0, 123);
         let signed = SignedTicket::sign(ticket, &RELAY_A, &TRANSCRIPT, kp.secret_key())
             .expect("sign ticket");
         let encoded = signed.encode();
@@ -2102,13 +2057,7 @@ mod tests {
         }
 
         let payload = SignedTicketWithoutTranscript {
-            ticket: Ticket {
-                version: Ticket::VERSION,
-                difficulty: 1,
-                expires_at: 1_700_000_600,
-                client_nonce: [0x11; 32],
-                solution: [0x22; 32],
-            },
+            ticket: ticket_fixture(Ticket::VERSION, 1, 1_700_000_600, [0x11; 32], [0x22; 32]),
             relay_id: RELAY_A,
             transcript_hash: None,
             signature: vec![0x33; MlDsaSuite::MlDsa44.signature_len()],
@@ -2122,19 +2071,8 @@ mod tests {
 
     #[test]
     fn signed_ticket_decode_rejects_unsupported_version() {
-        let ticket = Ticket {
-            version: Ticket::VERSION + 1,
-            difficulty: 0,
-            expires_at: 123,
-            client_nonce: [0xAA; 32],
-            solution: [0xBB; 32],
-        };
-        let signed = SignedTicket {
-            ticket,
-            relay_id: RELAY_A,
-            transcript_hash: TRANSCRIPT,
-            signature: vec![0x11],
-        };
+        let ticket = pow_ticket(Ticket::VERSION + 1, 0, 123);
+        let signed = signed_ticket_fixture(ticket, vec![0x11]);
         let encoded = signed.encode();
         let err = SignedTicket::decode(&encoded).expect_err("unsupported version should fail");
         assert!(matches!(err, Error::UnsupportedVersion(_)));
@@ -2142,19 +2080,9 @@ mod tests {
 
     #[test]
     fn signed_ticket_decode_rejects_invalid_signature_length() {
-        let ticket = Ticket {
-            version: Ticket::VERSION,
-            difficulty: 0,
-            expires_at: 123,
-            client_nonce: [0xAA; 32],
-            solution: [0xBB; 32],
-        };
-        let signed = SignedTicket {
-            ticket,
-            relay_id: RELAY_A,
-            transcript_hash: TRANSCRIPT,
-            signature: vec![0x11; MlDsaSuite::MlDsa44.signature_len() + 1],
-        };
+        let ticket = pow_ticket(Ticket::VERSION, 0, 123);
+        let signed =
+            signed_ticket_fixture(ticket, vec![0x11; MlDsaSuite::MlDsa44.signature_len() + 1]);
         let encoded = signed.encode();
 
         let err = SignedTicket::decode(&encoded).expect_err("invalid signature length should fail");
@@ -2169,19 +2097,8 @@ mod tests {
 
     #[test]
     fn signed_ticket_decode_rejects_all_zero_signature_material() {
-        let ticket = Ticket {
-            version: Ticket::VERSION,
-            difficulty: 0,
-            expires_at: 123,
-            client_nonce: [0xAA; 32],
-            solution: [0xBB; 32],
-        };
-        let signed = SignedTicket {
-            ticket,
-            relay_id: RELAY_A,
-            transcript_hash: TRANSCRIPT,
-            signature: vec![0u8; MlDsaSuite::MlDsa44.signature_len()],
-        };
+        let ticket = pow_ticket(Ticket::VERSION, 0, 123);
+        let signed = signed_ticket_fixture(ticket, vec![0u8; MlDsaSuite::MlDsa44.signature_len()]);
         let encoded = signed.encode();
 
         let err = SignedTicket::decode(&encoded).expect_err("all-zero signature should fail");
@@ -2193,18 +2110,7 @@ mod tests {
 
     #[test]
     fn signed_ticket_decode_rejects_unrepresentable_expiry_before_signature_preflight() {
-        let signed = SignedTicket {
-            ticket: Ticket {
-                version: Ticket::VERSION,
-                difficulty: 0,
-                expires_at: u64::MAX,
-                client_nonce: [0xAA; 32],
-                solution: [0xBB; 32],
-            },
-            relay_id: RELAY_A,
-            transcript_hash: TRANSCRIPT,
-            signature: Vec::new(),
-        };
+        let signed = signed_ticket_fixture(pow_ticket(Ticket::VERSION, 0, u64::MAX), Vec::new());
         let encoded = signed.encode();
 
         let err = SignedTicket::decode(&encoded)
@@ -2214,18 +2120,7 @@ mod tests {
 
     #[test]
     fn signed_ticket_verify_rejects_unrepresentable_expiry_before_signature_preflight() {
-        let signed = SignedTicket {
-            ticket: Ticket {
-                version: Ticket::VERSION,
-                difficulty: 0,
-                expires_at: u64::MAX,
-                client_nonce: [0xAA; 32],
-                solution: [0xBB; 32],
-            },
-            relay_id: RELAY_A,
-            transcript_hash: TRANSCRIPT,
-            signature: Vec::new(),
-        };
+        let signed = signed_ticket_fixture(pow_ticket(Ticket::VERSION, 0, u64::MAX), Vec::new());
 
         let err = signed
             .verify(&[])
@@ -2235,19 +2130,9 @@ mod tests {
 
     #[test]
     fn signed_ticket_verify_rejects_invalid_signature_length_before_backend() {
-        let ticket = Ticket {
-            version: Ticket::VERSION,
-            difficulty: 0,
-            expires_at: 123,
-            client_nonce: [0xAA; 32],
-            solution: [0xBB; 32],
-        };
-        let signed = SignedTicket {
-            ticket,
-            relay_id: RELAY_A,
-            transcript_hash: TRANSCRIPT,
-            signature: vec![0x11; MlDsaSuite::MlDsa44.signature_len() - 1],
-        };
+        let ticket = pow_ticket(Ticket::VERSION, 0, 123);
+        let signed =
+            signed_ticket_fixture(ticket, vec![0x11; MlDsaSuite::MlDsa44.signature_len() - 1]);
 
         let err = signed
             .verify(&[])
@@ -2263,19 +2148,8 @@ mod tests {
 
     #[test]
     fn signed_ticket_verify_rejects_all_zero_signature_before_backend() {
-        let ticket = Ticket {
-            version: Ticket::VERSION,
-            difficulty: 0,
-            expires_at: 123,
-            client_nonce: [0xAA; 32],
-            solution: [0xBB; 32],
-        };
-        let signed = SignedTicket {
-            ticket,
-            relay_id: RELAY_A,
-            transcript_hash: TRANSCRIPT,
-            signature: vec![0u8; MlDsaSuite::MlDsa44.signature_len()],
-        };
+        let ticket = pow_ticket(Ticket::VERSION, 0, 123);
+        let signed = signed_ticket_fixture(ticket, vec![0u8; MlDsaSuite::MlDsa44.signature_len()]);
 
         let err = signed
             .verify(&[])
@@ -2288,19 +2162,8 @@ mod tests {
 
     #[test]
     fn signed_ticket_verify_rejects_unsupported_version_before_signature_preflight() {
-        let ticket = Ticket {
-            version: Ticket::VERSION + 1,
-            difficulty: 0,
-            expires_at: 123,
-            client_nonce: [0xAA; 32],
-            solution: [0xBB; 32],
-        };
-        let signed = SignedTicket {
-            ticket,
-            relay_id: RELAY_A,
-            transcript_hash: TRANSCRIPT,
-            signature: Vec::new(),
-        };
+        let ticket = pow_ticket(Ticket::VERSION + 1, 0, 123);
+        let signed = signed_ticket_fixture(ticket, Vec::new());
 
         let err = signed
             .verify(&[])
@@ -2310,13 +2173,7 @@ mod tests {
 
     #[test]
     fn signed_ticket_sign_rejects_unsupported_version_before_secret_key_preflight() {
-        let ticket = Ticket {
-            version: Ticket::VERSION + 1,
-            difficulty: 0,
-            expires_at: 123,
-            client_nonce: [0xAA; 32],
-            solution: [0xBB; 32],
-        };
+        let ticket = pow_ticket(Ticket::VERSION + 1, 0, 123);
 
         let err = SignedTicket::sign(ticket, &RELAY_A, &TRANSCRIPT, &[])
             .expect_err("unsupported version must fail before secret-key validation");
@@ -2325,13 +2182,7 @@ mod tests {
 
     #[test]
     fn signed_ticket_sign_rejects_unrepresentable_expiry_before_secret_key_preflight() {
-        let ticket = Ticket {
-            version: Ticket::VERSION,
-            difficulty: 0,
-            expires_at: u64::MAX,
-            client_nonce: [0xAA; 32],
-            solution: [0xBB; 32],
-        };
+        let ticket = pow_ticket(Ticket::VERSION, 0, u64::MAX);
 
         let err = SignedTicket::sign(ticket, &RELAY_A, &TRANSCRIPT, &[])
             .expect_err("unrepresentable expiry must fail before secret-key validation");
@@ -2340,13 +2191,7 @@ mod tests {
 
     #[test]
     fn signed_ticket_sign_rejects_invalid_secret_key_length_before_backend() {
-        let ticket = Ticket {
-            version: Ticket::VERSION,
-            difficulty: 0,
-            expires_at: 123,
-            client_nonce: [0xAA; 32],
-            solution: [0xBB; 32],
-        };
+        let ticket = pow_ticket(Ticket::VERSION, 0, 123);
 
         let err = SignedTicket::sign(ticket, &RELAY_A, &TRANSCRIPT, &[])
             .expect_err("invalid secret key length must fail before signing");
@@ -2363,13 +2208,7 @@ mod tests {
 
     #[test]
     fn signed_ticket_sign_rejects_all_zero_secret_key_material_before_backend() {
-        let ticket = Ticket {
-            version: Ticket::VERSION,
-            difficulty: 0,
-            expires_at: 123,
-            client_nonce: [0xAA; 32],
-            solution: [0xBB; 32],
-        };
+        let ticket = pow_ticket(Ticket::VERSION, 0, 123);
         let secret_key = vec![0u8; MlDsaSuite::MlDsa44.secret_key_len()];
 
         let err = SignedTicket::sign(ticket, &RELAY_A, &TRANSCRIPT, &secret_key)
@@ -2384,19 +2223,8 @@ mod tests {
 
     #[test]
     fn signed_ticket_verify_rejects_invalid_public_key_length_before_backend() {
-        let ticket = Ticket {
-            version: Ticket::VERSION,
-            difficulty: 0,
-            expires_at: 123,
-            client_nonce: [0xAA; 32],
-            solution: [0xBB; 32],
-        };
-        let signed = SignedTicket {
-            ticket,
-            relay_id: RELAY_A,
-            transcript_hash: TRANSCRIPT,
-            signature: vec![0x11; MlDsaSuite::MlDsa44.signature_len()],
-        };
+        let ticket = pow_ticket(Ticket::VERSION, 0, 123);
+        let signed = signed_ticket_fixture(ticket, vec![0x11; MlDsaSuite::MlDsa44.signature_len()]);
 
         let err = signed
             .verify(&[])
@@ -2414,19 +2242,8 @@ mod tests {
 
     #[test]
     fn signed_ticket_verify_rejects_all_zero_public_key_material_before_backend() {
-        let ticket = Ticket {
-            version: Ticket::VERSION,
-            difficulty: 0,
-            expires_at: 123,
-            client_nonce: [0xAA; 32],
-            solution: [0xBB; 32],
-        };
-        let signed = SignedTicket {
-            ticket,
-            relay_id: RELAY_A,
-            transcript_hash: TRANSCRIPT,
-            signature: vec![0x11; MlDsaSuite::MlDsa44.signature_len()],
-        };
+        let ticket = pow_ticket(Ticket::VERSION, 0, 123);
+        let signed = signed_ticket_fixture(ticket, vec![0x11; MlDsaSuite::MlDsa44.signature_len()]);
         let all_zero_public_key = vec![0u8; MlDsaSuite::MlDsa44.public_key_len()];
 
         let err = signed
@@ -2443,19 +2260,8 @@ mod tests {
     #[test]
     fn signed_ticket_verifier_rejects_relay_mismatch_before_signature_preflight() {
         let params = Parameters::new(0, Duration::from_secs(600), Duration::from_secs(30));
-        let ticket = Ticket {
-            version: Ticket::VERSION,
-            difficulty: params.difficulty(),
-            expires_at: 1_700_000_120,
-            client_nonce: [0xAA; 32],
-            solution: [0xBB; 32],
-        };
-        let signed = SignedTicket {
-            ticket,
-            relay_id: RELAY_A,
-            transcript_hash: TRANSCRIPT,
-            signature: Vec::new(),
-        };
+        let ticket = pow_ticket(Ticket::VERSION, params.difficulty(), 1_700_000_120);
+        let signed = signed_ticket_fixture(ticket, Vec::new());
         let descriptor = [0xCC; 32];
         let binding = other_binding(&descriptor);
 
@@ -2474,13 +2280,7 @@ mod tests {
     #[test]
     fn signed_ticket_verifier_rejects_transcript_mismatch_before_signature_preflight() {
         let params = Parameters::new(0, Duration::from_secs(600), Duration::from_secs(30));
-        let ticket = Ticket {
-            version: Ticket::VERSION,
-            difficulty: params.difficulty(),
-            expires_at: 1_700_000_120,
-            client_nonce: [0xAA; 32],
-            solution: [0xBB; 32],
-        };
+        let ticket = pow_ticket(Ticket::VERSION, params.difficulty(), 1_700_000_120);
         let signed = SignedTicket {
             ticket,
             relay_id: RELAY_A,
@@ -2506,19 +2306,8 @@ mod tests {
     #[test]
     fn signed_ticket_verifier_rejects_policy_mismatch_before_signature_preflight() {
         let params = Parameters::new(0, Duration::from_secs(600), Duration::from_secs(30));
-        let ticket = Ticket {
-            version: Ticket::VERSION,
-            difficulty: params.difficulty() + 1,
-            expires_at: 1_700_000_120,
-            client_nonce: [0xAA; 32],
-            solution: [0xBB; 32],
-        };
-        let signed = SignedTicket {
-            ticket,
-            relay_id: RELAY_A,
-            transcript_hash: TRANSCRIPT,
-            signature: Vec::new(),
-        };
+        let ticket = pow_ticket(Ticket::VERSION, params.difficulty() + 1, 1_700_000_120);
+        let signed = signed_ticket_fixture(ticket, Vec::new());
         let descriptor = [0xCC; 32];
         let binding = ChallengeBinding::new(&descriptor, &RELAY_A, &TRANSCRIPT);
 
@@ -2538,19 +2327,8 @@ mod tests {
     fn signed_ticket_verifier_rejects_expiry_before_signature_preflight() {
         let params = Parameters::new(0, Duration::from_secs(600), Duration::from_secs(30));
         let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let ticket = Ticket {
-            version: Ticket::VERSION,
-            difficulty: params.difficulty(),
-            expires_at: 1_699_999_999,
-            client_nonce: [0xAA; 32],
-            solution: [0xBB; 32],
-        };
-        let signed = SignedTicket {
-            ticket,
-            relay_id: RELAY_A,
-            transcript_hash: TRANSCRIPT,
-            signature: Vec::new(),
-        };
+        let ticket = pow_ticket(Ticket::VERSION, params.difficulty(), 1_699_999_999);
+        let signed = signed_ticket_fixture(ticket, Vec::new());
         let descriptor = [0xCC; 32];
         let binding = ChallengeBinding::new(&descriptor, &RELAY_A, &TRANSCRIPT);
 
@@ -2825,19 +2603,8 @@ mod tests {
         let now = UNIX_EPOCH + Duration::from_secs(5_000);
         let limits = TicketRevocationStoreLimits::new(4, Duration::from_secs(60)).expect("limits");
         let mut store = TicketRevocationStore::in_memory(limits).expect("store");
-        let ticket = Ticket {
-            version: Ticket::VERSION,
-            difficulty: 0,
-            expires_at: u64::MAX,
-            client_nonce: [0u8; 32],
-            solution: [0u8; 32],
-        };
-        let signed = SignedTicket {
-            ticket,
-            relay_id: RELAY_A,
-            transcript_hash: TRANSCRIPT,
-            signature: vec![0xAA; MlDsaSuite::MlDsa44.signature_len()],
-        };
+        let ticket = ticket_fixture(Ticket::VERSION, 0, u64::MAX, [0u8; 32], [0u8; 32]);
+        let signed = signed_ticket_fixture(ticket, vec![0xAA; MlDsaSuite::MlDsa44.signature_len()]);
 
         let err = store
             .revoke_ticket_payload(&ticket, now)
@@ -2932,13 +2699,7 @@ mod tests {
         let limits = TicketRevocationStoreLimits::new(2, Duration::from_secs(600)).expect("limits");
         let mut store = TicketRevocationStore::in_memory(limits).expect("store");
 
-        let ticket = Ticket {
-            version: 1,
-            difficulty: 0,
-            expires_at: 12_120,
-            client_nonce: [0xAB; 32],
-            solution: [0xCD; 32],
-        };
+        let ticket = ticket_fixture(1, 0, 12_120, [0xAB; 32], [0xCD; 32]);
 
         let first = store
             .revoke_ticket_bytes(&ticket, now)
@@ -2962,18 +2723,17 @@ mod tests {
         let descriptor = [0xAB; 32];
         let binding = binding(&descriptor);
         let params = Parameters::new(0, Duration::from_secs(600), Duration::from_secs(60));
-        let ticket = Ticket {
-            version: 1,
-            difficulty: params.difficulty(),
-            expires_at: now
-                .checked_add(Duration::from_secs(300))
+        let ticket = ticket_fixture(
+            1,
+            params.difficulty(),
+            now.checked_add(Duration::from_secs(300))
                 .unwrap()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_secs(),
-            client_nonce: [0x10; 32],
-            solution: [0x20; 32],
-        };
+            [0x10; 32],
+            [0x20; 32],
+        );
 
         verify_with_revocations_at(&ticket, &binding, &params, Some(&mut store), now)
             .expect("first verification");
@@ -3001,12 +2761,14 @@ mod tests {
         let descriptor = [0xBC; 32];
         let binding = binding(&descriptor);
 
-        let mk_ticket = |expires_at_secs: u64, nonce: u8| Ticket {
-            version: 1,
-            difficulty: params.difficulty(),
-            expires_at: expires_at_secs,
-            client_nonce: [nonce; 32],
-            solution: [nonce.wrapping_add(1); 32],
+        let mk_ticket = |expires_at_secs: u64, nonce: u8| {
+            ticket_fixture(
+                1,
+                params.difficulty(),
+                expires_at_secs,
+                [nonce; 32],
+                [nonce.wrapping_add(1); 32],
+            )
         };
 
         let ticket_a = mk_ticket(8_120, 0x01);
@@ -3048,13 +2810,7 @@ mod tests {
         let params = Parameters::new(0, Duration::from_secs(900), Duration::from_secs(60));
         let descriptor = [0xAA; 32];
         let expires_at = now.duration_since(UNIX_EPOCH).expect("epoch").as_secs() + 120;
-        let ticket = Ticket {
-            version: 1,
-            difficulty: 0,
-            expires_at,
-            client_nonce: [0u8; 32],
-            solution: [0u8; 32],
-        };
+        let ticket = ticket_fixture(1, 0, expires_at, [0u8; 32], [0u8; 32]);
         let binding = ChallengeBinding::new(&descriptor, &RELAY_A, &TRANSCRIPT);
         let signed =
             SignedTicket::sign(ticket, &RELAY_A, &TRANSCRIPT, keypair.secret_key()).expect("sign");
@@ -3124,13 +2880,7 @@ mod tests {
         let params = Parameters::new(0, Duration::from_secs(600), Duration::from_secs(45));
         let descriptor = [0x55; 32];
         let expires_at = now.duration_since(UNIX_EPOCH).expect("epoch").as_secs() + 90;
-        let ticket = Ticket {
-            version: 1,
-            difficulty: 0,
-            expires_at,
-            client_nonce: [0u8; 32],
-            solution: [0u8; 32],
-        };
+        let ticket = ticket_fixture(1, 0, expires_at, [0u8; 32], [0u8; 32]);
         let signed =
             SignedTicket::sign(ticket, &RELAY_A, &TRANSCRIPT, keypair.secret_key()).expect("sign");
         let mismatched = ChallengeBinding::new(&descriptor, &RELAY_B, &TRANSCRIPT);

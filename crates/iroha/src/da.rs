@@ -1219,6 +1219,7 @@ mod tests {
         prelude::{AccountId, DomainId},
         sorafs::pin_registry::StorageClass,
     };
+    use iroha_primitives::numeric::Quantity;
     use sorafs_manifest::{ChunkingProfileV1, pdp::PdpMerkleTreeV1};
     use sorafs_orchestrator::prelude::ChunkStore;
     use tempfile::tempdir;
@@ -1229,6 +1230,11 @@ mod tests {
     fn checked_seed_keypair(seed: u8) -> KeyPair {
         KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
             .expect("fixture seed derives DA Ed25519 keypair")
+    }
+
+    fn checked_seed_account(seed: u8) -> AccountId {
+        let key_pair = checked_seed_keypair(seed);
+        AccountId::new(key_pair.public_key().clone())
     }
 
     fn empty_chunk_fetch_plan(payload_digest_byte: u8) -> Value {
@@ -1243,6 +1249,31 @@ mod tests {
             ),
             ("chunk_fetch_specs".into(), Value::Array(Vec::new())),
         ]))
+    }
+
+    fn single_sample_proof_config(sample_seed: u64) -> DaProofConfig {
+        DaProofConfig {
+            sample_count: 1,
+            sample_seed,
+            leaf_indexes: Vec::new(),
+        }
+    }
+
+    fn public_metadata_entry(key: &str, value: &[u8]) -> MetadataEntry {
+        MetadataEntry::new(key, value.to_vec(), MetadataVisibility::Public)
+    }
+
+    fn transfer_instruction(
+        asset_definition: &AssetDefinitionId,
+        source: &AccountId,
+        amount: Quantity,
+        destination: &AccountId,
+    ) -> InstructionBox {
+        InstructionBox::from(Transfer::asset_quantity(
+            AssetId::new(asset_definition.clone(), source.clone()),
+            amount,
+            destination.clone(),
+        ))
     }
 
     #[test]
@@ -1556,11 +1587,7 @@ mod tests {
     #[test]
     fn benchmark_reports_under_budget() {
         let (manifest, payload) = sample_manifest_and_payload();
-        let config = DaProofConfig {
-            sample_count: 1,
-            sample_seed: 42,
-            leaf_indexes: Vec::new(),
-        };
+        let config = single_sample_proof_config(42);
         let bench = benchmark_da_proof_verification_with_measure(
             &manifest,
             &payload,
@@ -1586,11 +1613,7 @@ mod tests {
     #[test]
     fn benchmark_flags_over_budget_runs() {
         let (manifest, payload) = sample_manifest_and_payload();
-        let config = DaProofConfig {
-            sample_count: 1,
-            sample_seed: 7,
-            leaf_indexes: Vec::new(),
-        };
+        let config = single_sample_proof_config(7);
         let bench = benchmark_da_proof_verification_with_measure(
             &manifest,
             &payload,
@@ -1612,11 +1635,7 @@ mod tests {
     #[test]
     fn benchmark_rejects_failed_verification() {
         let (manifest, payload) = sample_manifest_and_payload();
-        let config = DaProofConfig {
-            sample_count: 1,
-            sample_seed: 0,
-            leaf_indexes: Vec::new(),
-        };
+        let config = single_sample_proof_config(0);
         let err = benchmark_da_proof_verification_with_measure(
             &manifest,
             &payload,
@@ -1689,23 +1708,12 @@ mod tests {
             DomainId::try_new("wonderland", "universal").expect("domain");
         let _sora_domain: DomainId = DomainId::try_new("sora", "universal").expect("domain");
 
-        let payer_key = checked_seed_keypair(1);
-        let payer = AccountId::new(payer_key.public_key().clone());
-
-        let treasury_key = checked_seed_keypair(2);
-        let treasury = AccountId::new(treasury_key.public_key().clone());
-
-        let reserve_key = checked_seed_keypair(3);
-        let protocol_reserve = AccountId::new(reserve_key.public_key().clone());
-
-        let provider_key = checked_seed_keypair(4);
-        let provider = AccountId::new(provider_key.public_key().clone());
-
-        let pdp_key = checked_seed_keypair(5);
-        let pdp_bonus = AccountId::new(pdp_key.public_key().clone());
-
-        let potr_key = checked_seed_keypair(6);
-        let potr_bonus = AccountId::new(potr_key.public_key().clone());
+        let payer = checked_seed_account(1);
+        let treasury = checked_seed_account(2);
+        let protocol_reserve = checked_seed_account(3);
+        let provider = checked_seed_account(4);
+        let pdp_bonus = checked_seed_account(5);
+        let potr_bonus = checked_seed_account(6);
         let asset_definition: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
             DomainId::try_new("wonderland", "universal").unwrap(),
             "xor".parse().unwrap(),
@@ -1733,31 +1741,16 @@ mod tests {
         let potr_amount = projection.potr_bonus_pool.as_quantity().clone();
 
         let expected = vec![
-            InstructionBox::from(Transfer::asset_quantity(
-                AssetId::new(asset_definition.clone(), payer.clone()),
-                rent_amount,
-                treasury.clone(),
-            )),
-            InstructionBox::from(Transfer::asset_quantity(
-                AssetId::new(asset_definition.clone(), treasury.clone()),
+            transfer_instruction(&asset_definition, &payer, rent_amount, &treasury),
+            transfer_instruction(
+                &asset_definition,
+                &treasury,
                 reserve_amount,
-                protocol_reserve.clone(),
-            )),
-            InstructionBox::from(Transfer::asset_quantity(
-                AssetId::new(asset_definition.clone(), treasury.clone()),
-                provider_amount,
-                provider.clone(),
-            )),
-            InstructionBox::from(Transfer::asset_quantity(
-                AssetId::new(asset_definition.clone(), treasury.clone()),
-                pdp_amount,
-                pdp_bonus.clone(),
-            )),
-            InstructionBox::from(Transfer::asset_quantity(
-                AssetId::new(asset_definition.clone(), treasury.clone()),
-                potr_amount,
-                potr_bonus.clone(),
-            )),
+                &protocol_reserve,
+            ),
+            transfer_instruction(&asset_definition, &treasury, provider_amount, &provider),
+            transfer_instruction(&asset_definition, &treasury, pdp_amount, &pdp_bonus),
+            transfer_instruction(&asset_definition, &treasury, potr_amount, &potr_bonus),
         ];
         assert_eq!(plan.instructions, expected);
     }
@@ -1833,26 +1826,10 @@ mod tests {
         );
         let metadata = ExtraMetadata {
             items: vec![
-                MetadataEntry::new(
-                    "taikai.event_id",
-                    b"event".to_vec(),
-                    MetadataVisibility::Public,
-                ),
-                MetadataEntry::new(
-                    "taikai.stream_id",
-                    b"stream".to_vec(),
-                    MetadataVisibility::Public,
-                ),
-                MetadataEntry::new(
-                    "taikai.rendition_id",
-                    b"main".to_vec(),
-                    MetadataVisibility::Public,
-                ),
-                MetadataEntry::new(
-                    "taikai.segment.sequence",
-                    b"0".to_vec(),
-                    MetadataVisibility::Public,
-                ),
+                public_metadata_entry("taikai.event_id", b"event"),
+                public_metadata_entry("taikai.stream_id", b"stream"),
+                public_metadata_entry("taikai.rendition_id", b"main"),
+                public_metadata_entry("taikai.segment.sequence", b"0"),
             ],
         };
         let manifest = DaManifestV1 {

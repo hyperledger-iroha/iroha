@@ -1,0 +1,5 @@
+
+seiyaku RuntimeBinding {
+  kotoage fn update() authorize("CanUpdateContract") {}
+  view fn inspect() -> int { return 1; }
+}

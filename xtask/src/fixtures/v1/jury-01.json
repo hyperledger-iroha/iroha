@@ -1,0 +1,8 @@
+{
+                "format_version": 1,
+                "jurors": [
+                    {"juror_id": "citizen:ada", "pop_identity": "pop:ada"},
+                    {"juror_id": "citizen:ben", "pop_identity": "pop:ben"},
+                    {"juror_id": "citizen:chai", "pop_identity": "pop:chai"},
+                    {"juror_id": "citizen:dina", "pop_identity": "pop:dina"}
+                ]

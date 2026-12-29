@@ -1,6 +1,7 @@
 //! Gas cost golden tests for IVM opcodes and syscalls.
 
-mod common;
+use crate::common;
+use common::make_raw_tlv as make_tlv;
 
 use instruction::wide;
 use ivm::{
@@ -14,18 +15,6 @@ fn push32(code: &mut Vec<u8>, word: u32) {
 }
 fn halt32(code: &mut Vec<u8>) {
     code.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
-}
-
-fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
-    use iroha_crypto::Hash;
-    let mut out = Vec::with_capacity(7 + payload.len() + Hash::LENGTH);
-    out.extend_from_slice(&type_id.to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload.as_ref());
-    let h: [u8; Hash::LENGTH] = Hash::new(payload).into();
-    out.extend_from_slice(&h);
-    out
 }
 
 // Execution mode flag for VECTOR operations in ProgramMetadata

@@ -365,37 +365,30 @@ pub struct ExitRoutingConfig {
     pub kaigi_stream: Option<KaigiStreamRoutingConfig>,
 }
 
+fn normalize_websocket_url(value: &str, field: &str) -> Result<String, ConfigError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::Routing(format!("{field} must not be empty")));
+    }
+    if !trimmed.starts_with("ws://") && !trimmed.starts_with("wss://") {
+        return Err(ConfigError::Routing(format!(
+            "{field} must start with ws:// or wss:// (got `{trimmed}`)"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
 impl ExitRoutingConfig {
     pub fn validate(&mut self) -> Result<(), ConfigError> {
         if let Some(route) = self.norito_stream.as_mut() {
             route.apply_defaults();
-            let trimmed = route.torii_ws_url.trim();
-            if trimmed.is_empty() {
-                return Err(ConfigError::Routing(
-                    "norito_stream.torii_ws_url must not be empty".to_string(),
-                ));
-            }
-            if !trimmed.starts_with("ws://") && !trimmed.starts_with("wss://") {
-                return Err(ConfigError::Routing(format!(
-                    "norito_stream.torii_ws_url must start with ws:// or wss:// (got `{trimmed}`)"
-                )));
-            }
-            route.torii_ws_url = trimmed.to_owned();
+            route.torii_ws_url =
+                normalize_websocket_url(&route.torii_ws_url, "norito_stream.torii_ws_url")?;
         }
         if let Some(route) = self.kaigi_stream.as_mut() {
             route.apply_defaults();
-            let trimmed = route.hub_ws_url.trim();
-            if trimmed.is_empty() {
-                return Err(ConfigError::Routing(
-                    "kaigi_stream.hub_ws_url must not be empty".to_string(),
-                ));
-            }
-            if !trimmed.starts_with("ws://") && !trimmed.starts_with("wss://") {
-                return Err(ConfigError::Routing(format!(
-                    "kaigi_stream.hub_ws_url must start with ws:// or wss:// (got `{trimmed}`)"
-                )));
-            }
-            route.hub_ws_url = trimmed.to_owned();
+            route.hub_ws_url =
+                normalize_websocket_url(&route.hub_ws_url, "kaigi_stream.hub_ws_url")?;
         }
         Ok(())
     }
@@ -555,6 +548,35 @@ impl Default for VpnConfig {
     }
 }
 
+fn decode_vpn_hex_32(value: &str, field: &str) -> Result<[u8; 32], ConfigError> {
+    let decoded = hex::decode(value)
+        .map_err(|error| ConfigError::Vpn(format!("{field} must be valid hex: {error}")))?;
+    let mut bytes = [0; 32];
+    if decoded.len() != bytes.len() {
+        return Err(ConfigError::Vpn(format!("{field} must decode to 32 bytes")));
+    }
+    bytes.copy_from_slice(&decoded);
+    Ok(bytes)
+}
+
+fn normalize_optional_vpn_hex_32(
+    value: Option<&str>,
+    field: &str,
+) -> Result<Option<String>, ConfigError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let trimmed = value
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X");
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    decode_vpn_hex_32(trimmed, field)?;
+    Ok(Some(trimmed.to_ascii_lowercase()))
+}
+
 impl VpnConfig {
     fn apply_defaults(&mut self) {
         if self.cell_size_bytes == 0 {
@@ -651,19 +673,7 @@ impl VpnConfig {
 
     /// Return the configured meter hash as raw bytes.
     pub fn try_meter_hash_bytes(&self) -> Result<[u8; 32], ConfigError> {
-        let decoded = hex::decode(&self.billing.meter_hash_hex).map_err(|err| {
-            ConfigError::Vpn(format!(
-                "vpn.billing.meter_hash_hex must be valid hex: {err}"
-            ))
-        })?;
-        if decoded.len() != 32 {
-            return Err(ConfigError::Vpn(
-                "vpn.billing.meter_hash_hex must decode to 32 bytes".to_string(),
-            ));
-        }
-        let mut meter_hash = [0u8; 32];
-        meter_hash.copy_from_slice(&decoded);
-        Ok(meter_hash)
+        decode_vpn_hex_32(&self.billing.meter_hash_hex, "vpn.billing.meter_hash_hex")
     }
 
     /// Return the configured meter hash as raw bytes. Only safe to call after `validate`.
@@ -743,27 +753,10 @@ impl VpnConfig {
     }
 
     pub(crate) fn parse_helper_ticket_secret_hex(&self) -> Result<Option<String>, ConfigError> {
-        let Some(secret) = self.helper_ticket_secret_hex.as_ref() else {
-            return Ok(None);
-        };
-        let trimmed = secret
-            .trim()
-            .trim_start_matches("0x")
-            .trim_start_matches("0X");
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        let decoded = hex::decode(trimmed).map_err(|err| {
-            ConfigError::Vpn(format!(
-                "vpn.helper_ticket_secret_hex must be valid hex: {err}"
-            ))
-        })?;
-        if decoded.len() != 32 {
-            return Err(ConfigError::Vpn(
-                "vpn.helper_ticket_secret_hex must decode to 32 bytes".to_string(),
-            ));
-        }
-        Ok(Some(trimmed.to_ascii_lowercase()))
+        normalize_optional_vpn_hex_32(
+            self.helper_ticket_secret_hex.as_deref(),
+            "vpn.helper_ticket_secret_hex",
+        )
     }
 
     pub(crate) fn parse_backend_endpoint(&self) -> Result<Option<String>, ConfigError> {
@@ -778,27 +771,10 @@ impl VpnConfig {
     }
 
     pub(crate) fn parse_backend_bootstrap_secret_hex(&self) -> Result<Option<String>, ConfigError> {
-        let Some(secret) = self.backend_bootstrap_secret_hex.as_ref() else {
-            return Ok(None);
-        };
-        let trimmed = secret
-            .trim()
-            .trim_start_matches("0x")
-            .trim_start_matches("0X");
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        let decoded = hex::decode(trimmed).map_err(|err| {
-            ConfigError::Vpn(format!(
-                "vpn.backend_bootstrap_secret_hex must be valid hex: {err}"
-            ))
-        })?;
-        if decoded.len() != 32 {
-            return Err(ConfigError::Vpn(
-                "vpn.backend_bootstrap_secret_hex must decode to 32 bytes".to_string(),
-            ));
-        }
-        Ok(Some(trimmed.to_ascii_lowercase()))
+        normalize_optional_vpn_hex_32(
+            self.backend_bootstrap_secret_hex.as_deref(),
+            "vpn.backend_bootstrap_secret_hex",
+        )
     }
 
     pub(crate) fn parse_receipt_spool_dir(&self) -> Option<PathBuf> {
@@ -812,19 +788,7 @@ impl VpnConfig {
         let Some(secret) = self.parse_helper_ticket_secret_hex()? else {
             return Ok(None);
         };
-        let decoded = hex::decode(&secret).map_err(|err| {
-            ConfigError::Vpn(format!(
-                "vpn.helper_ticket_secret_hex must be valid hex: {err}"
-            ))
-        })?;
-        if decoded.len() != 32 {
-            return Err(ConfigError::Vpn(
-                "vpn.helper_ticket_secret_hex must decode to 32 bytes".to_string(),
-            ));
-        }
-        let mut bytes = [0u8; 32];
-        bytes.copy_from_slice(&decoded);
-        Ok(Some(bytes))
+        decode_vpn_hex_32(&secret, "vpn.helper_ticket_secret_hex").map(Some)
     }
 
     pub fn helper_ticket_secret_bytes(&self) -> Option<[u8; 32]> {
@@ -848,19 +812,7 @@ impl VpnConfig {
         let Some(secret) = self.parse_backend_bootstrap_secret_hex()? else {
             return Ok(None);
         };
-        let decoded = hex::decode(&secret).map_err(|err| {
-            ConfigError::Vpn(format!(
-                "vpn.backend_bootstrap_secret_hex must be valid hex: {err}"
-            ))
-        })?;
-        if decoded.len() != 32 {
-            return Err(ConfigError::Vpn(
-                "vpn.backend_bootstrap_secret_hex must decode to 32 bytes".to_string(),
-            ));
-        }
-        let mut bytes = [0u8; 32];
-        bytes.copy_from_slice(&decoded);
-        Ok(Some(bytes))
+        decode_vpn_hex_32(&secret, "vpn.backend_bootstrap_secret_hex").map(Some)
     }
 
     pub fn backend_bootstrap_secret_bytes(&self) -> Option<[u8; 32]> {
@@ -3212,16 +3164,37 @@ mod tests {
     use super::*;
     use crate::vpn::VpnOverlay;
 
-    fn write_config(json: &str) -> PathBuf {
+    fn load_config(json: &str) -> Result<RelayConfig, ConfigError> {
         let file = NamedTempFile::new().expect("create temp file");
         std::fs::write(file.path(), json).expect("write config");
-        file.into_temp_path().keep().expect("persist temp file")
+        RelayConfig::load(file.path())
+    }
+
+    fn load_entry_config(fields: &str) -> Result<RelayConfig, ConfigError> {
+        load_config(&format!(
+            r#"{{"mode":"Entry","listen":"127.0.0.1:0",{fields}}}"#
+        ))
     }
 
     fn write_manifest(json: &str) -> NamedTempFile {
         let file = NamedTempFile::new().expect("create manifest file");
         std::fs::write(file.path(), json).expect("write manifest");
         file
+    }
+
+    fn load_manifest_config(manifest: &NamedTempFile) -> RelayConfig {
+        load_config(&format!(
+            r#"{{"mode":"Entry","listen":"127.0.0.1:0","handshake":{{"descriptor_manifest_path":{:?}}}}}"#,
+            manifest.path().display().to_string()
+        ))
+        .expect("load manifest config")
+    }
+
+    fn assert_vpn_validation_error(mut config: VpnConfig, needle: &str) {
+        match config.validate().expect_err("invalid VPN config") {
+            ConfigError::Vpn(message) => assert!(message.contains(needle), "{message}"),
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[test]
@@ -3242,17 +3215,7 @@ mod tests {
             public_hex = public_hex,
         );
         let manifest = write_manifest(&manifest_json);
-        let manifest_path = manifest.path().display().to_string();
-        let manifest_json_path = format!("{manifest_path:?}");
-        let config_json = format!(
-            r#"{{
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "handshake": {{ "descriptor_manifest_path": {manifest_json_path} }}
-            }}"#
-        );
-        let config_path = write_config(&config_json);
-        let cfg = RelayConfig::load(config_path).expect("load config");
+        let cfg = load_manifest_config(&manifest);
         let policy = cfg.handshake_policy();
 
         let secrets = policy
@@ -3291,17 +3254,7 @@ mod tests {
             public_hex = "cc".repeat(ML_KEM_768_PUBLIC_LEN),
         );
         let manifest = write_manifest(&manifest_json);
-        let manifest_path = manifest.path().display().to_string();
-        let manifest_json_path = format!("{manifest_path:?}");
-        let config_json = format!(
-            r#"{{
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "handshake": {{ "descriptor_manifest_path": {manifest_json_path} }}
-            }}"#
-        );
-        let config_path = write_config(&config_json);
-        let cfg = RelayConfig::load(config_path).expect("load config");
+        let cfg = load_manifest_config(&manifest);
         let policy = cfg.handshake_policy();
 
         let err = policy
@@ -3321,142 +3274,81 @@ mod tests {
 
     #[test]
     fn load_self_signed_config() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "admin_listen": "127.0.0.1:0",
-                "admin_auth_token_path": "/run/secrets/soranet-admin-token",
-                "tls": {},
-                "pow": { "required": true, "difficulty": 18 },
-                "padding": { "cell_size": 1024, "max_idle_millis": 150 }
-            }
-        "#;
-        let path = write_config(json);
-        let cfg = RelayConfig::load(path).expect("load config");
+        let cfg = load_entry_config(
+            r#""admin_listen":"127.0.0.1:0","admin_auth_token_path":"/run/secrets/soranet-admin-token","tls":{},"pow":{"required":true,"difficulty":18},"padding":{"cell_size":1024,"max_idle_millis":150}"#,
+        )
+        .expect("load config");
 
         assert_eq!(cfg.mode, RelayMode::Entry);
         assert_eq!(cfg.listen_addr().unwrap().port(), 0);
-        assert!(cfg.pow_config().required);
-        assert_eq!(cfg.pow_config().difficulty, 18);
-        assert_eq!(cfg.pow_config().max_future_skew_secs, 300);
-        assert_eq!(cfg.pow_config().min_ticket_ttl_secs, 30);
+        let pow = cfg.pow_config();
+        assert!(pow.required);
+        assert_eq!(pow.difficulty, 18);
+        assert_eq!(pow.max_future_skew_secs, 300);
+        assert_eq!(pow.min_ticket_ttl_secs, 30);
         assert_eq!(cfg.self_signed_subject(), DEFAULT_SELF_SIGNED_SUBJECT);
-        assert_eq!(cfg.padding_config().cell_size, 1024);
-        assert_eq!(cfg.padding_config().max_idle_millis, 150);
+        let padding = cfg.padding_config();
+        assert_eq!(padding.cell_size, 1024);
+        assert_eq!(padding.max_idle_millis, 150);
         assert_eq!(
-            cfg.padding_config().global_rate_limit_bytes_per_sec,
+            padding.global_rate_limit_bytes_per_sec,
             PaddingConfig::default_global_rate_limit_bytes_per_sec()
         );
-        assert_eq!(
-            cfg.padding_config().burst_bytes,
-            PaddingConfig::default_burst_bytes()
-        );
-        assert_eq!(cfg.congestion_config().max_circuits_per_client, 8);
-        assert_eq!(cfg.congestion_config().handshake_cooldown_millis, 200);
-        assert!(!cfg.compliance_config().enable);
-        assert_eq!(cfg.compliance_config().max_log_bytes, 64 * 1024 * 1024);
-        assert_eq!(cfg.compliance_config().max_backup_files, 5);
-        assert!(cfg.compliance_config().pipeline_spool_dir().is_none());
+        assert_eq!(padding.burst_bytes, PaddingConfig::default_burst_bytes());
+        let congestion = cfg.congestion_config();
+        assert_eq!(congestion.max_circuits_per_client, 8);
+        assert_eq!(congestion.handshake_cooldown_millis, 200);
+        let compliance = cfg.compliance_config();
+        assert!(!compliance.enable);
+        assert_eq!(compliance.max_log_bytes, 64 * 1024 * 1024);
+        assert_eq!(compliance.max_backup_files, 5);
+        assert!(compliance.pipeline_spool_dir().is_none());
         assert!(!cfg.incentive_log_config().enable);
         assert!(cfg.incentive_log_config().spool_dir.is_none());
     }
 
     #[test]
-    fn non_loopback_admin_listener_is_rejected() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "admin_listen": "0.0.0.0:9090"
+    fn admin_listener_security_policy_is_enforced() {
+        for (case, json, needle) in [
+            (
+                "remote listener without token",
+                r#"{"mode":"Entry","listen":"127.0.0.1:0","admin_listen":"0.0.0.0:9090"}"#,
+                "loopback",
+            ),
+            (
+                "remote listener with token",
+                r#"{"mode":"Entry","listen":"127.0.0.1:0","admin_listen":"0.0.0.0:9090","admin_auth_token_path":"/run/secrets/soranet-admin-token"}"#,
+                "loopback",
+            ),
+            (
+                "loopback listener without token",
+                r#"{"mode":"Entry","listen":"127.0.0.1:0","admin_listen":"127.0.0.1:9090"}"#,
+                "admin_auth_token_path",
+            ),
+        ] {
+            match load_config(json).expect_err(case) {
+                ConfigError::Admin(message) => {
+                    assert!(message.contains(needle), "{case}: {message}")
+                }
+                other => panic!("{case}: unexpected error: {other:?}"),
             }
-        "#;
-        let path = write_config(json);
-        let err = RelayConfig::load(path).expect_err("remote admin listener must be protected");
-        match err {
-            ConfigError::Admin(message) => {
-                assert!(message.contains("loopback"));
-            }
-            other => panic!("unexpected error: {other:?}"),
         }
     }
 
     #[test]
-    fn non_loopback_admin_listener_remains_rejected_with_token_file() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "admin_listen": "0.0.0.0:9090",
-                "admin_auth_token_path": "/run/secrets/soranet-admin-token"
+    fn invalid_padding_cell_sizes_are_rejected() {
+        for (cell_size, needle) in [
+            (0, "non-zero"),
+            (PaddingConfig::max_cell_size_bytes() + 1, "MTU-safe"),
+        ] {
+            let padding = PaddingConfig {
+                cell_size,
+                ..PaddingConfig::default()
+            };
+            match padding.validate().expect_err("invalid cell size") {
+                ConfigError::Padding(message) => assert!(message.contains(needle), "{message}"),
+                other => panic!("unexpected error: {other:?}"),
             }
-        "#;
-        let path = write_config(json);
-        let err = RelayConfig::load(path).expect_err("admin listener must remain local");
-        assert!(matches!(err, ConfigError::Admin(message) if message.contains("loopback")));
-    }
-
-    #[test]
-    fn loopback_admin_listener_requires_token_file() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "admin_listen": "127.0.0.1:9090"
-            }
-        "#;
-        let path = write_config(json);
-        let err = RelayConfig::load(path).expect_err("local admin listener still requires auth");
-        assert!(
-            matches!(err, ConfigError::Admin(message) if message.contains("admin_auth_token_path"))
-        );
-    }
-
-    #[test]
-    fn padding_cell_size_must_be_non_zero() {
-        let json = r#"
-            {
-                "mode": "Middle",
-                "listen": "127.0.0.1:0",
-                "pow": { "required": true, "difficulty": 18 },
-                "padding": { "cell_size": 0, "max_idle_millis": 200 }
-            }
-        "#;
-        let path = write_config(json);
-        let err = RelayConfig::load(path).expect_err("validation must fail");
-        match err {
-            ConfigError::Padding(message) => {
-                assert!(
-                    message.contains("non-zero"),
-                    "unexpected padding error: {message}"
-                );
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn padding_cell_size_must_fit_ipv6_mtu() {
-        let max = PaddingConfig::max_cell_size_bytes();
-        let invalid = u32::from(max) + 1;
-        let json = format!(
-            r#"{{
-                "mode": "Middle",
-                "listen": "127.0.0.1:0",
-                "pow": {{ "required": true, "difficulty": 18 }},
-                "padding": {{ "cell_size": {invalid}, "max_idle_millis": 200 }}
-            }}"#
-        );
-        let path = write_config(&json);
-        let err = RelayConfig::load(path).expect_err("validation must fail");
-        match err {
-            ConfigError::Padding(message) => {
-                assert!(
-                    message.contains("MTU-safe"),
-                    "unexpected padding error: {message}"
-                );
-            }
-            other => panic!("unexpected error: {other:?}"),
         }
     }
 
@@ -3471,16 +3363,10 @@ mod tests {
 
     #[test]
     fn constant_rate_capability_rejects_future_versions() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "pow": { "required": true, "difficulty": 18 },
-                "constant_rate_capability": { "enabled": true, "version": 2, "strict": true }
-            }
-        "#;
-        let path = write_config(json);
-        let err = RelayConfig::load(path).expect_err("validation must fail");
+        let err = load_entry_config(
+            r#""pow":{"required":true,"difficulty":18},"constant_rate_capability":{"enabled":true,"version":2,"strict":true}"#,
+        )
+        .expect_err("validation must fail");
         match err {
             ConfigError::ConstantRateCapability(message) => {
                 assert!(
@@ -3494,52 +3380,24 @@ mod tests {
 
     #[test]
     fn constant_rate_capability_returns_none_when_disabled() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "pow": { "required": true, "difficulty": 18 },
-                "constant_rate_capability": { "enabled": false, "strict": true }
-            }
-        "#;
-        let path = write_config(json);
-        let cfg = RelayConfig::load(path).expect("load config");
+        let cfg = load_entry_config(
+            r#""pow":{"required":true,"difficulty":18},"constant_rate_capability":{"enabled":false,"strict":true}"#,
+        )
+        .expect("load config");
         assert!(cfg.constant_rate_capability().is_none());
     }
 
     #[test]
     fn incentive_log_defaults_when_enabled() {
-        let mut cfg = RelayConfig {
-            mode: RelayMode::Entry,
-            listen: "127.0.0.1:0".to_owned(),
-            admin_listen: None,
-            admin_auth_token_path: None,
-            tls: None,
-            pow: None,
-            padding: None,
-            handshake: None,
-            congestion: None,
-            compliance: None,
-            incentives: Some(IncentiveLogConfig {
-                enable: true,
-                spool_dir: None,
-            }),
-            exit_routing: ExitRoutingConfig::default(),
-            vpn: None,
-            privacy: None,
-            guard_directory: None,
-            constant_rate_capability: None,
-            constant_rate_profile: ConstantRateProfileName::Core,
-        };
-        cfg.validate().expect("validate config");
+        let cfg = load_entry_config(r#""incentives":{"enable":true}"#).expect("load config");
         let incentives = cfg.incentive_log_config();
         assert!(incentives.enable);
         assert!(incentives.spool_dir.is_some());
     }
 
     #[test]
-    fn exit_routing_validation_rejects_plain_http() {
-        let mut routing = ExitRoutingConfig {
+    fn exit_routing_rejects_plain_http_for_every_stream() {
+        let norito = ExitRoutingConfig {
             norito_stream: Some(NoritoStreamRoutingConfig {
                 torii_ws_url: "http://localhost:8080/ws".into(),
                 connect_timeout_millis: 0,
@@ -3551,21 +3409,7 @@ mod tests {
             }),
             ..ExitRoutingConfig::default()
         };
-        let err = routing.validate().expect_err("validation must fail");
-        match err {
-            ConfigError::Routing(message) => {
-                assert!(
-                    message.contains("ws://"),
-                    "unexpected routing error message: {message}"
-                );
-            }
-            other => panic!("unexpected error {other:?}"),
-        }
-    }
-
-    #[test]
-    fn exit_routing_validation_rejects_kaigi_plain_http() {
-        let mut routing = ExitRoutingConfig {
+        let kaigi = ExitRoutingConfig {
             kaigi_stream: Some(KaigiStreamRoutingConfig {
                 hub_ws_url: "http://localhost:9090/ws".into(),
                 connect_timeout_millis: 0,
@@ -3576,151 +3420,67 @@ mod tests {
             }),
             ..ExitRoutingConfig::default()
         };
-        let err = routing.validate().expect_err("validation must fail");
-        match err {
-            ConfigError::Routing(message) => {
-                assert!(
-                    message.contains("ws://"),
-                    "unexpected routing error message: {message}"
-                );
+        for mut routing in [norito, kaigi] {
+            match routing.validate().expect_err("plain HTTP must fail") {
+                ConfigError::Routing(message) => assert!(message.contains("ws://"), "{message}"),
+                other => panic!("unexpected error {other:?}"),
             }
-            other => panic!("unexpected error {other:?}"),
         }
     }
 
     #[test]
-    fn pow_defaults_match_first_release_admission_policy() {
-        let pow = PowConfig::default();
-        assert!(pow.required);
-        assert_eq!(pow.difficulty, u32::from(puzzle::DEFAULT_DIFFICULTY));
-        assert!(
-            pow.puzzle.as_ref().is_some_and(|puzzle| puzzle.enabled),
-            "the default Argon2 gate must be enabled"
-        );
+    fn pow_defaults_enforce_first_release_admission_policy() {
+        let direct = PowConfig::default();
+        let config =
+            load_entry_config(r#""pow":{}"#).expect("load config with secure PoW defaults");
+        for pow in [&direct, config.pow_config()] {
+            assert!(pow.required);
+            assert_eq!(pow.difficulty, u32::from(puzzle::DEFAULT_DIFFICULTY));
+            assert!(
+                pow.puzzle.as_ref().is_some_and(|puzzle| puzzle.enabled),
+                "the default Argon2 gate must be enabled"
+            );
+        }
     }
 
     #[test]
-    fn omitted_pow_policy_fields_use_secure_first_release_defaults() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "pow": {}
-            }
-        "#;
-        let path = write_config(json);
-        let config = RelayConfig::load(path).expect("load config with secure PoW defaults");
-        assert!(config.pow_config().required);
-        assert_eq!(
-            config.pow_config().difficulty,
-            u32::from(puzzle::DEFAULT_DIFFICULTY)
-        );
-        assert!(
-            config
-                .pow_config()
-                .puzzle
-                .as_ref()
-                .is_some_and(|puzzle| puzzle.enabled)
-        );
-    }
+    fn invalid_pow_configs_are_rejected() {
+        let mut zero_difficulty = PowConfig::default();
+        zero_difficulty.difficulty = 0;
+        let mut excessive_difficulty = PowConfig::default();
+        excessive_difficulty.difficulty = u32::from(puzzle::MAX_DIFFICULTY) + 1;
+        let mut optional_admission = PowConfig::default();
+        optional_admission.required = false;
+        let mut zero_adaptive_floor = PowConfig::default();
+        zero_adaptive_floor.adaptive.min_difficulty = 0;
+        let mut excessive_adaptive_ceiling = PowConfig::default();
+        excessive_adaptive_ceiling.adaptive.max_difficulty = puzzle::MAX_DIFFICULTY + 1;
+        let mut disabled_puzzle = PowConfig::default();
+        disabled_puzzle
+            .puzzle
+            .as_mut()
+            .expect("default puzzle")
+            .enabled = false;
 
-    #[test]
-    fn pow_config_rejects_zero_difficulty() {
-        let mut pow = PowConfig {
-            difficulty: 0,
-            ..PowConfig::default()
-        };
-        let err = pow
-            .apply_defaults()
-            .expect_err("zero work factor must fail");
-        assert!(
-            matches!(err, ConfigError::Puzzle(ref message) if message.contains("difficulty")),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn pow_config_rejects_difficulty_above_supported_corridor() {
-        let mut pow = PowConfig {
-            difficulty: u32::from(puzzle::MAX_DIFFICULTY) + 1,
-            ..PowConfig::default()
-        };
-        let err = pow
-            .apply_defaults()
-            .expect_err("oversized work factor must fail");
-        assert!(
-            matches!(err, ConfigError::Puzzle(ref message) if message.contains("difficulty")),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn pow_config_rejects_optional_admission() {
-        let mut pow = PowConfig {
-            required: false,
-            ..PowConfig::default()
-        };
-        let err = pow
-            .apply_defaults()
-            .expect_err("optional admission must fail");
-        assert!(
-            matches!(err, ConfigError::Puzzle(ref message) if message.contains("required")),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn pow_config_rejects_zero_adaptive_difficulty_floor() {
-        let mut pow = PowConfig {
-            adaptive: AdaptiveDifficultyConfig {
-                min_difficulty: 0,
-                ..AdaptiveDifficultyConfig::default()
-            },
-            ..PowConfig::default()
-        };
-        let err = pow
-            .apply_defaults()
-            .expect_err("zero adaptive difficulty floor must fail");
-        assert!(
-            matches!(err, ConfigError::Puzzle(ref message) if message.contains("min_difficulty")),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn pow_config_rejects_adaptive_difficulty_above_supported_corridor() {
-        let mut pow = PowConfig {
-            adaptive: AdaptiveDifficultyConfig {
-                max_difficulty: puzzle::MAX_DIFFICULTY + 1,
-                ..AdaptiveDifficultyConfig::default()
-            },
-            ..PowConfig::default()
-        };
-        let err = pow
-            .apply_defaults()
-            .expect_err("oversized adaptive difficulty ceiling must fail");
-        assert!(
-            matches!(err, ConfigError::Puzzle(ref message) if message.contains("max_difficulty")),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn puzzle_config_disabled_is_rejected() {
-        let mut pow = PowConfig {
-            puzzle: Some(PuzzleConfig {
-                enabled: false,
-                memory_kib: 0,
-                time_cost: 0,
-                lanes: 0,
-            }),
-            ..PowConfig::default()
-        };
-        let err = pow.apply_defaults().expect_err("disabled puzzle must fail");
-        assert!(
-            matches!(err, ConfigError::Puzzle(ref message) if message.contains("enabled")),
-            "unexpected error: {err:?}"
-        );
+        for (case, mut pow, needle) in [
+            ("zero difficulty", zero_difficulty, "difficulty"),
+            ("excessive difficulty", excessive_difficulty, "difficulty"),
+            ("optional admission", optional_admission, "required"),
+            ("zero adaptive floor", zero_adaptive_floor, "min_difficulty"),
+            (
+                "excessive adaptive ceiling",
+                excessive_adaptive_ceiling,
+                "max_difficulty",
+            ),
+            ("disabled puzzle", disabled_puzzle, "enabled"),
+        ] {
+            let err = pow.apply_defaults().expect_err(case);
+            let message = match err {
+                ConfigError::Puzzle(message) => message,
+                other => panic!("{case}: unexpected error: {other:?}"),
+            };
+            assert!(message.contains(needle), "{case}: {message}");
+        }
     }
 
     #[test]
@@ -3876,69 +3636,32 @@ mod tests {
 
     #[test]
     fn replay_filter_rejects_invalid_parameters() {
-        let mut too_many_bits = ReplayFilterConfig {
-            enabled: true,
-            bits: (1 << 24) + 1,
-            hash_functions: 4,
-            ttl_secs: 10,
-        };
-        let err = too_many_bits
-            .apply_defaults()
-            .expect_err("bits exceeding limit should fail");
-        assert!(
-            matches!(err, ConfigError::ReplayFilter(ref message) if message.contains("bits")),
-            "unexpected error: {err:?}"
-        );
-
-        let mut overflowing_bits = ReplayFilterConfig {
-            enabled: true,
-            bits: u32::MAX,
-            hash_functions: 4,
-            ttl_secs: 10,
-        };
-        let err = overflowing_bits
-            .apply_defaults()
-            .expect_err("overflowing bit count should fail");
-        assert!(
-            matches!(err, ConfigError::ReplayFilter(ref message) if message.contains("bits")),
-            "unexpected error: {err:?}"
-        );
-
-        let mut too_many_hashes = ReplayFilterConfig {
-            enabled: true,
-            bits: 256,
-            hash_functions: 17,
-            ttl_secs: 10,
-        };
-        let err = too_many_hashes
-            .apply_defaults()
-            .expect_err("hash functions exceeding limit should fail");
-        assert!(
-            matches!(err, ConfigError::ReplayFilter(ref message) if message.contains("hash_functions")),
-            "unexpected error: {err:?}"
-        );
+        for (case, bits, hash_functions, needle) in [
+            ("bits exceeding limit", (1 << 24) + 1, 4, "bits"),
+            ("overflowing bit count", u32::MAX, 4, "bits"),
+            ("hash functions exceeding limit", 256, 17, "hash_functions"),
+        ] {
+            let mut config = ReplayFilterConfig {
+                enabled: true,
+                bits,
+                hash_functions,
+                ttl_secs: 10,
+            };
+            match config.apply_defaults().expect_err(case) {
+                ConfigError::ReplayFilter(message) => {
+                    assert!(message.contains(needle), "{case}: {message}");
+                }
+                other => panic!("{case}: unexpected error: {other:?}"),
+            }
+        }
     }
 
     #[test]
     fn relay_config_loads_replay_filter_settings() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "pow": {
-                    "required": true,
-                    "difficulty": 14,
-                    "replay_filter": {
-                        "enabled": true,
-                        "bits": 4096,
-                        "hash_functions": 3,
-                        "ttl_secs": 45
-                    }
-                }
-            }
-        "#;
-        let path = write_config(json);
-        let cfg = RelayConfig::load(path).expect("load config");
+        let cfg = load_entry_config(
+            r#""pow":{"required":true,"difficulty":14,"replay_filter":{"enabled":true,"bits":4096,"hash_functions":3,"ttl_secs":45}}"#,
+        )
+        .expect("load config");
         let filter = cfg.pow_config().replay_filter();
         assert!(filter.is_enabled());
         assert_eq!(filter.bits_usize(), 4_096);
@@ -3948,15 +3671,10 @@ mod tests {
 
     #[test]
     fn rejects_partial_tls_paths() {
-        let json = r#"
-            {
-                "mode": "Exit",
-                "listen": "127.0.0.1:0",
-                "tls": { "certificate_path": "/tmp/server.crt" }
-            }
-        "#;
-        let path = write_config(json);
-        let err = RelayConfig::load(path).expect_err("config should fail");
+        let err = load_config(
+            r#"{"mode":"Exit","listen":"127.0.0.1:0","tls":{"certificate_path":"/tmp/server.crt"}}"#,
+        )
+        .expect_err("config should fail");
         match err {
             ConfigError::TlsPaths(message) => assert!(message.contains("private key path")),
             other => panic!("unexpected error variant: {other:?}"),
@@ -3965,15 +3683,8 @@ mod tests {
 
     #[test]
     fn rejects_bad_address() {
-        let json = r#"
-            {
-                "mode": "Middle",
-                "listen": "invalid:address",
-                "tls": {}
-            }
-        "#;
-        let path = write_config(json);
-        let err = RelayConfig::load(path).expect_err("config should fail");
+        let err = load_config(r#"{"mode":"Middle","listen":"invalid:address","tls":{}}"#)
+            .expect_err("config should fail");
         match err {
             ConfigError::InvalidAddress(field, value) => {
                 assert_eq!(field, "listen");
@@ -3985,17 +3696,10 @@ mod tests {
 
     #[test]
     fn handshake_descriptor_commit_is_decoded() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "handshake": {
-                    "descriptor_commit_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-                }
-            }
-        "#;
-        let path = write_config(json);
-        let cfg = RelayConfig::load(path).expect("load config");
+        let cfg = load_entry_config(
+            r#""handshake":{"descriptor_commit_hex":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}"#,
+        )
+        .expect("load config");
         let commit = cfg
             .handshake_policy()
             .descriptor_commit_bytes()
@@ -4013,23 +3717,10 @@ mod tests {
 
     #[test]
     fn rejects_unknown_kem_identifier() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "handshake": {
-                    "kem": [
-                        { "id": "unknown-kem", "required": true }
-                    ],
-                    "signatures": [
-                        { "id": "dilithium3", "required": true }
-                    ],
-                    "grease": []
-                }
-            }
-        "#;
-        let path = write_config(json);
-        let err = RelayConfig::load(path).expect_err("config should fail");
+        let err = load_entry_config(
+            r#""handshake":{"kem":[{"id":"unknown-kem","required":true}],"signatures":[{"id":"dilithium3","required":true}],"grease":[]}"#,
+        )
+        .expect_err("config should fail");
         match err {
             ConfigError::Handshake(message) => {
                 assert!(message.contains("unknown KEM identifier"));
@@ -4041,19 +3732,10 @@ mod tests {
     #[test]
     fn rejects_oversized_handshake_grease_value() {
         let value_hex = "aa".repeat(usize::from(u16::MAX) + 1);
-        let json = format!(
-            r#"{{
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "handshake": {{
-                    "grease": [
-                        {{ "typ": 32528, "value_hex": "{value_hex}" }}
-                    ]
-                }}
-            }}"#
-        );
-        let path = write_config(&json);
-        let err = RelayConfig::load(path).expect_err("oversized GREASE value should fail");
+        let err = load_entry_config(&format!(
+            r#""handshake":{{"grease":[{{"typ":32528,"value_hex":"{value_hex}"}}]}}"#
+        ))
+        .expect_err("oversized GREASE value should fail");
         match err {
             ConfigError::Handshake(message) => {
                 assert!(message.contains("value length"));
@@ -4065,37 +3747,18 @@ mod tests {
 
     #[test]
     fn pow_defaults_populate_missing_fields() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "pow": {
-                    "required": true,
-                    "difficulty": 5,
-                    "max_future_skew_secs": 0,
-                    "min_ticket_ttl_secs": 0
-                }
-            }
-        "#;
-        let path = write_config(json);
-        let cfg = RelayConfig::load(path).expect("load config");
+        let cfg = load_entry_config(
+            r#""pow":{"required":true,"difficulty":5,"max_future_skew_secs":0,"min_ticket_ttl_secs":0}"#,
+        )
+        .expect("load config");
         assert_eq!(cfg.pow_config().max_future_skew_secs, 300);
         assert_eq!(cfg.pow_config().min_ticket_ttl_secs, 30);
     }
 
     #[test]
     fn rejects_identity_private_key_with_wrong_length() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "handshake": {
-                    "identity_private_key_hex": "0011"
-                }
-            }
-        "#;
-        let path = write_config(json);
-        let err = RelayConfig::load(path).expect_err("config should fail");
+        let err = load_entry_config(r#""handshake":{"identity_private_key_hex":"0011"}"#)
+            .expect_err("config should fail");
         match err {
             ConfigError::Handshake(message) => {
                 assert!(message.contains("identity_private_key_hex"));
@@ -4106,35 +3769,18 @@ mod tests {
 
     #[test]
     fn custom_congestion_config_validates() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "congestion": {
-                    "max_circuits_per_client": 4,
-                    "handshake_cooldown_millis": 750
-                }
-            }
-        "#;
-        let path = write_config(json);
-        let cfg = RelayConfig::load(path).expect("load config");
+        let cfg = load_entry_config(
+            r#""congestion":{"max_circuits_per_client":4,"handshake_cooldown_millis":750}"#,
+        )
+        .expect("load config");
         assert_eq!(cfg.congestion_config().max_circuits_per_client, 4);
         assert_eq!(cfg.congestion_config().handshake_cooldown_millis, 750);
     }
 
     #[test]
     fn compliance_requires_log_path_when_enabled() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "compliance": {
-                    "enable": true
-                }
-            }
-        "#;
-        let path = write_config(json);
-        let err = RelayConfig::load(path).expect_err("config should fail");
+        let err =
+            load_entry_config(r#""compliance":{"enable":true}"#).expect_err("config should fail");
         match err {
             ConfigError::Compliance(message) => {
                 assert!(message.contains("log_path"));
@@ -4146,22 +3792,10 @@ mod tests {
     #[test]
     fn compliance_salt_decodes() {
         let salt_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
-        let json = format!(
-            r#"{{
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "compliance": {{
-                    "enable": true,
-                    "log_path": "/tmp/logger.jsonl",
-                    "hash_salt_hex": "{salt_hex}",
-                    "max_log_bytes": 123456,
-                    "max_backup_files": 3,
-                    "pipeline_spool_dir": "/tmp/spool"
-                }}
-            }}"#
-        );
-        let path = write_config(&json);
-        let cfg = RelayConfig::load(path).expect("load config");
+        let cfg = load_entry_config(&format!(
+            r#""compliance":{{"enable":true,"log_path":"/tmp/logger.jsonl","hash_salt_hex":"{salt_hex}","max_log_bytes":123456,"max_backup_files":3,"pipeline_spool_dir":"/tmp/spool"}}"#
+        ))
+        .expect("load config");
         let salt = cfg
             .compliance_config()
             .hash_salt_bytes()
@@ -4191,19 +3825,7 @@ mod tests {
                 }}
             }}"#
         ));
-        let manifest_path = manifest.path().to_str().expect("manifest path utf-8");
-
-        let json = format!(
-            r#"{{
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "handshake": {{
-                    "descriptor_manifest_path": "{manifest_path}"
-                }}
-            }}"#
-        );
-        let config_path = write_config(&json);
-        let config = RelayConfig::load(config_path).expect("load config");
+        let config = load_manifest_config(&manifest);
         let seed = config
             .handshake_policy()
             .identity_private_key_from_manifest()
@@ -4219,19 +3841,7 @@ mod tests {
     fn identity_manifest_missing_key_errors() {
         let manifest =
             write_manifest(r#"{ "version": 1, "identity": { "metadata": "placeholder" } }"#);
-        let manifest_path = manifest.path().to_str().expect("manifest path utf-8");
-
-        let json = format!(
-            r#"{{
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "handshake": {{
-                    "descriptor_manifest_path": "{manifest_path}"
-                }}
-            }}"#
-        );
-        let config_path = write_config(&json);
-        let config = RelayConfig::load(config_path).expect("load config");
+        let config = load_manifest_config(&manifest);
         match config
             .handshake_policy()
             .identity_private_key_from_manifest()
@@ -4283,25 +3893,22 @@ mod tests {
             "/var/spool/soranet/audit"
         );
         assert_eq!(cfg.constant_rate_profile(), ConstantRateProfileName::Core);
+        let privacy = cfg.privacy_config();
         assert_eq!(
-            cfg.privacy_config().bucket_secs,
-            DEFAULT_PRIVACY_BUCKET_SECS
-        );
-        assert_eq!(
-            cfg.privacy_config().min_handshakes,
-            DEFAULT_PRIVACY_MIN_HANDSHAKES
-        );
-        assert_eq!(
-            cfg.privacy_config().flush_delay_buckets,
-            DEFAULT_PRIVACY_FLUSH_DELAY_BUCKETS
-        );
-        assert_eq!(
-            cfg.privacy_config().force_flush_buckets,
-            DEFAULT_PRIVACY_FORCE_FLUSH_BUCKETS
-        );
-        assert_eq!(
-            cfg.privacy_config().max_completed_buckets,
-            DEFAULT_PRIVACY_MAX_COMPLETED_BUCKETS
+            (
+                privacy.bucket_secs,
+                privacy.min_handshakes,
+                privacy.flush_delay_buckets,
+                privacy.force_flush_buckets,
+                privacy.max_completed_buckets,
+            ),
+            (
+                DEFAULT_PRIVACY_BUCKET_SECS,
+                DEFAULT_PRIVACY_MIN_HANDSHAKES,
+                DEFAULT_PRIVACY_FLUSH_DELAY_BUCKETS,
+                DEFAULT_PRIVACY_FORCE_FLUSH_BUCKETS,
+                DEFAULT_PRIVACY_MAX_COMPLETED_BUCKETS,
+            )
         );
     }
 
@@ -4348,40 +3955,21 @@ mod tests {
     }
 
     #[test]
-    fn certificate_config_rejects_all_zero_issuer_ed25519_key_material() {
-        let config = CertificateConfig {
-            bundle_path: PathBuf::from("relay.cbor"),
-            issuer_ed25519_hex: hex::encode([0u8; 32]),
-            issuer_mldsa_hex: hex::encode(vec![0x55; MlDsaSuite::MlDsa65.public_key_len()]),
-        };
-
-        match config.parse_issuer_ed25519() {
-            Err(ConfigError::Certificate { message, .. }) => assert!(
-                message.contains("all zero"),
-                "unexpected certificate config error: {message}"
-            ),
-            other => panic!("expected certificate config error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn certificate_config_rejects_small_order_issuer_ed25519_key_material() {
-        const SMALL_ORDER_ED25519_POINT: [u8; 32] = [
-            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0,
-        ];
-        let config = CertificateConfig {
-            bundle_path: PathBuf::from("relay.cbor"),
-            issuer_ed25519_hex: hex::encode(SMALL_ORDER_ED25519_POINT),
-            issuer_mldsa_hex: hex::encode(vec![0x55; MlDsaSuite::MlDsa65.public_key_len()]),
-        };
-
-        match config.parse_issuer_ed25519() {
-            Err(ConfigError::Certificate { message, .. }) => assert!(
-                message.contains("small-order"),
-                "unexpected certificate config error: {message}"
-            ),
-            other => panic!("expected certificate config error, got {other:?}"),
+    fn certificate_config_rejects_unsafe_ed25519_key_material() {
+        let mut small_order = [0; 32];
+        small_order[0] = 1;
+        for (key, needle) in [([0; 32], "all zero"), (small_order, "small-order")] {
+            let config = CertificateConfig {
+                bundle_path: PathBuf::from("relay.cbor"),
+                issuer_ed25519_hex: hex::encode(key),
+                issuer_mldsa_hex: hex::encode(vec![0x55; MlDsaSuite::MlDsa65.public_key_len()]),
+            };
+            match config.parse_issuer_ed25519() {
+                Err(ConfigError::Certificate { message, .. }) => {
+                    assert!(message.contains(needle), "{message}");
+                }
+                other => panic!("expected certificate config error, got {other:?}"),
+            }
         }
     }
 
@@ -4474,23 +4062,10 @@ mod tests {
 
     #[test]
     fn privacy_config_overrides_are_applied() {
-        let json = r#"
-            {
-                "mode": "Middle",
-                "listen": "127.0.0.1:0",
-                "privacy": {
-                    "bucket_secs": 90,
-                    "min_handshakes": 8,
-                    "flush_delay_buckets": 2,
-                    "force_flush_buckets": 4,
-                    "max_completed_buckets": 12,
-                    "expected_shares": 3,
-                    "event_buffer_capacity": 2048
-                }
-            }
-        "#;
-        let path = write_config(json);
-        let cfg = RelayConfig::load(path).expect("load config");
+        let cfg = load_config(
+            r#"{"mode":"Middle","listen":"127.0.0.1:0","privacy":{"bucket_secs":90,"min_handshakes":8,"flush_delay_buckets":2,"force_flush_buckets":4,"max_completed_buckets":12,"expected_shares":3,"event_buffer_capacity":2048}}"#,
+        )
+        .expect("load config");
         let privacy = cfg.privacy_config();
         assert_eq!(privacy.bucket_secs, 90);
         assert_eq!(privacy.min_handshakes, 8);
@@ -4503,18 +4078,10 @@ mod tests {
 
     #[test]
     fn privacy_config_validates_force_flush_ordering() {
-        let json = r#"
-            {
-                "mode": "Exit",
-                "listen": "127.0.0.1:0",
-                "privacy": {
-                    "flush_delay_buckets": 3,
-                    "force_flush_buckets": 2
-                }
-            }
-        "#;
-        let path = write_config(json);
-        let err = RelayConfig::load(path).expect_err("expected privacy validation error");
+        let err = load_config(
+            r#"{"mode":"Exit","listen":"127.0.0.1:0","privacy":{"flush_delay_buckets":3,"force_flush_buckets":2}}"#,
+        )
+        .expect_err("expected privacy validation error");
         match err {
             ConfigError::Privacy(message) => {
                 assert!(
@@ -4527,42 +4094,43 @@ mod tests {
     }
 
     #[test]
-    fn vpn_route_push_rejects_invalid_cidr() {
-        let mut cfg = VpnConfig {
-            enabled: true,
-            route_push: vec!["not-a-cidr".to_string()],
-            ..VpnConfig::default()
-        };
-        let err = cfg
-            .validate()
-            .expect_err("expected CIDR validation failure");
-        match err {
-            ConfigError::Vpn(message) => {
-                assert!(
-                    message.contains("CIDR"),
-                    "unexpected vpn route error: {message}"
-                );
-            }
-            other => panic!("unexpected error {other:?}"),
-        }
-    }
-
-    #[test]
-    fn vpn_dns_override_rejects_non_ip() {
-        let mut cfg = VpnConfig {
-            enabled: true,
-            dns_overrides: vec!["example.com".to_string()],
-            ..VpnConfig::default()
-        };
-        let err = cfg.validate().expect_err("expected dns validation failure");
-        match err {
-            ConfigError::Vpn(message) => {
-                assert!(
-                    message.contains("dns_overrides"),
-                    "unexpected vpn dns error: {message}"
-                );
-            }
-            other => panic!("unexpected error {other:?}"),
+    fn vpn_rejects_invalid_routes_dns_and_secrets() {
+        for (config, needle) in [
+            (
+                VpnConfig {
+                    enabled: true,
+                    route_push: vec!["not-a-cidr".to_string()],
+                    ..VpnConfig::default()
+                },
+                "CIDR",
+            ),
+            (
+                VpnConfig {
+                    enabled: true,
+                    dns_overrides: vec!["example.com".to_string()],
+                    ..VpnConfig::default()
+                },
+                "dns_overrides",
+            ),
+            (
+                VpnConfig {
+                    enabled: true,
+                    helper_ticket_secret_hex: Some("ab".repeat(16)),
+                    ..VpnConfig::default()
+                },
+                "helper_ticket_secret_hex",
+            ),
+            (
+                VpnConfig {
+                    enabled: true,
+                    helper_ticket_secret_hex: Some("ab".repeat(32)),
+                    backend_endpoint: Some("not-a-socket".to_string()),
+                    ..VpnConfig::default()
+                },
+                "backend_endpoint",
+            ),
+        ] {
+            assert_vpn_validation_error(config, needle);
         }
     }
 
@@ -4595,27 +4163,6 @@ mod tests {
         cfg.validate().expect("vpn config should validate");
         assert_eq!(cfg.helper_ticket_secret_hex, Some("ab".repeat(32)));
         assert_eq!(cfg.helper_ticket_secret_bytes(), Some([0xAB; 32]));
-    }
-
-    #[test]
-    fn vpn_helper_ticket_secret_rejects_short_hex() {
-        let mut cfg = VpnConfig {
-            enabled: true,
-            helper_ticket_secret_hex: Some("ab".repeat(16)),
-            ..VpnConfig::default()
-        };
-        let err = cfg
-            .validate()
-            .expect_err("expected helper ticket secret validation failure");
-        match err {
-            ConfigError::Vpn(message) => {
-                assert!(
-                    message.contains("helper_ticket_secret_hex"),
-                    "unexpected vpn helper ticket error: {message}"
-                );
-            }
-            other => panic!("unexpected error {other:?}"),
-        }
     }
 
     #[test]
@@ -4711,28 +4258,6 @@ mod tests {
                 "unexpected vpn config error: {message}"
             ),
             other => panic!("expected vpn config error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn vpn_backend_endpoint_rejects_invalid_endpoint() {
-        let mut cfg = VpnConfig {
-            enabled: true,
-            helper_ticket_secret_hex: Some("ab".repeat(32)),
-            backend_endpoint: Some("not-a-socket".to_string()),
-            ..VpnConfig::default()
-        };
-        let err = cfg
-            .validate()
-            .expect_err("expected backend endpoint validation failure");
-        match err {
-            ConfigError::Vpn(message) => {
-                assert!(
-                    message.contains("backend_endpoint"),
-                    "unexpected vpn backend endpoint error: {message}"
-                );
-            }
-            other => panic!("unexpected error {other:?}"),
         }
     }
 

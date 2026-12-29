@@ -51,6 +51,11 @@ use iroha_primitives::{numeric::Quantity, time::TimeSource};
 use norito::codec::Encode as _;
 use thiserror::Error;
 
+use V2LaneIngressOutcome::{Duplicate, Inserted, Rejected};
+use V2LaneWorkError::{
+    InvalidContext, Persistence, RestartRequired, SigningGuard, StateHeightMismatch,
+};
+
 #[cfg(test)]
 use super::v2_worker::durable_exact_output_handoff_owner_pair;
 use super::{
@@ -67,7 +72,7 @@ use super::{
         LaneHistoricalRecoveryRequestV1, LaneHistoricalRecoveryResponseV1,
     },
     network_topology::commit_quorum_from_len,
-    output_guard::ConsensusOutputGuard,
+    output_guard::{ConsensusFailStopOperation, ConsensusOutputGuard},
     v2_apply::validate_historical_autonomous_lane_recovery_record,
     v2_candidate::{
         CandidateDescriptor, CandidateLimits, CandidateWorkProvider, CandidateWorkUnavailable,
@@ -89,15 +94,18 @@ use crate::{
     },
     lane_consensus::{
         CommittedLaneBlockSession, DurableLaneBlockNewViewCertificateV1,
-        DurableLanePayloadAvailabilityCertificateV1, LaneBlockNewViewCacheOutcome,
-        LaneBlockNewViewCertificateCache, LaneBlockNewViewVoteCache, LaneBlockSessionCache,
-        LaneBlockSessionInsertOutcome, LaneBlockSessionKey, LaneBlockVoteV1, LaneDrainVoteState,
-        LaneDrainVoteV1, LaneExecutablePayloadV1, LanePayloadAvailabilityVoteV1,
-        aggregate_lane_drain_votes, autonomous_lane_payload_envelope,
-        decode_autonomous_lane_payload_envelope, deterministic_lane_author,
-        lane_drain_vote_recipients, lane_payload_availability_body,
-        validate_committed_lane_block_session, validate_lane_block_proposal, validate_lane_block_qc,
-        validate_lane_block_qc_aggregate,
+        DurableLanePayloadAvailabilityCertificateV1, LaneBlockNewViewBodyV1,
+        LaneBlockNewViewCacheOutcome, LaneBlockNewViewCertificateCache,
+        LaneBlockNewViewCertificateV1, LaneBlockNewViewVoteCache, LaneBlockNewViewVoteV1,
+        LaneBlockSessionCache, LaneBlockSessionError, LaneBlockSessionInsertOutcome,
+        LaneBlockSessionKey, LaneBlockVoteV1, LaneDrainVoteState, LaneDrainVoteV1,
+        LaneExecutablePayloadV1, LanePayloadAvailabilityVoteV1, aggregate_lane_drain_votes,
+        autonomous_lane_payload_envelope, decode_autonomous_lane_payload_envelope,
+        deterministic_lane_author, lane_drain_vote_recipients, lane_payload_availability_body,
+        retarget_lane_block_proposal_view, validate_committed_lane_block_session,
+        validate_lane_block_new_view_certificate, validate_lane_block_proposal,
+        validate_lane_block_qc, validate_lane_block_qc_aggregate,
+        validate_lane_payload_availability_certificate, validate_lane_payload_availability_qc,
     },
     lane_drain::LaneDrainSigningGuard,
     merge_sidecar::{
@@ -126,12 +134,12 @@ use crate::{
 };
 
 #[cfg(test)]
+use crate::lane_consensus::LaneAutonomousArtifactError;
+#[cfg(test)]
 use crate::merge_sidecar::{
     CertifiedMergeSidecarSemanticSequenceV1, CertifiedMergeSidecarServiceGenerationV1,
     CertifiedMergeSidecarStreamEpochV1,
 };
-#[cfg(test)]
-use crate::lane_consensus::LaneAutonomousArtifactError;
 #[cfg(test)]
 use crate::native_amx::{
     MAX_NATIVE_AMX_SIGNING_GUARD_ANCHOR_BYTES_HARD, MAX_NATIVE_AMX_SIGNING_GUARD_RECORD_BYTES_HARD,
@@ -153,6 +161,35 @@ const NANOS_PER_SECOND: u128 = 1_000_000_000;
 /// replayable responder control receives its own scheduler turn.
 const SIDECAR_PROGRESS_DRAIN_WEIGHT: u8 = 3;
 
+#[inline]
+fn begin_fail_stop(
+    output_guard: &ConsensusOutputGuard,
+) -> Result<ConsensusFailStopOperation<'_>, V2LaneWorkError> {
+    output_guard
+        .begin_fail_stop_operation()
+        .ok_or(RestartRequired)
+}
+
+#[inline]
+fn persistence_error(message: &'static str) -> V2LaneWorkError {
+    Persistence(message.to_owned())
+}
+
+#[inline]
+fn invalid_context_error(message: &'static str) -> V2LaneWorkError {
+    InvalidContext(message.to_owned())
+}
+
+#[inline]
+fn signing_guard_error(message: &'static str) -> V2LaneWorkError {
+    SigningGuard(message.to_owned())
+}
+
+#[inline]
+fn merge_signing_guard_error(message: &'static str) -> MergeSidecarError {
+    MergeSidecarError::SigningGuard(message.to_owned())
+}
+
 /// Derive the same saturating linear timeout used by certified global views.
 ///
 /// A lane's synthetic cursor is independent of the global reducer view, but it
@@ -169,6 +206,7 @@ fn autonomous_new_view_timeout(base_timeout: Duration, view: u64) -> Duration {
     Duration::new(seconds, nanoseconds)
 }
 
+#[cfg(test)]
 fn classify_committed_lane_block_execution_status(
     receipt_conflicts: impl FnOnce() -> bool,
     matching_receipt: impl FnOnce() -> Option<LaneBlockApplicationReceiptArtifactFormat>,
@@ -212,6 +250,27 @@ fn classify_committed_lane_block_execution_status(
     Status::AwaitingExecutablePayload
 }
 
+fn height_context_validator_set(context: &wire::HeightContext) -> Vec<PeerId> {
+    context
+        .roster
+        .iter()
+        .map(|entry| entry.validator.clone())
+        .collect()
+}
+
+fn height_context_parent_hash(context: &wire::HeightContext) -> Option<HashOf<BlockHeader>> {
+    context
+        .parent_commit_qc
+        .as_ref()
+        .map(|certificate| certificate.subject.block_hash)
+        .or_else(|| {
+            context
+                .snapshot_bootstrap
+                .as_ref()
+                .map(|anchor| anchor.snapshot_block_hash)
+        })
+}
+
 fn preferred_merge_candidates<T: Clone>(
     authorized_digest: Option<Hash>,
     relays: Vec<T>,
@@ -235,45 +294,112 @@ fn preferred_merge_candidates<T: Clone>(
     installed
 }
 
-fn lane_proposal_carries_incarnation(
-    proposal: &LaneBlockProposalV1,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LaneIncarnation {
     lane_id: LaneId,
     dataspace_id: DataSpaceId,
-    lane_incarnation: Hash,
+    incarnation: Hash,
+}
+
+impl LaneIncarnation {
+    const fn new(lane_id: LaneId, dataspace_id: DataSpaceId, incarnation: Hash) -> Self {
+        Self {
+            lane_id,
+            dataspace_id,
+            incarnation,
+        }
+    }
+
+    fn from_descriptor(descriptor: &LaneBlockDescriptorV1) -> Self {
+        Self::new(
+            descriptor.lane_id,
+            descriptor.dataspace_id,
+            descriptor.lane_incarnation,
+        )
+    }
+
+    fn from_vote_body(body: &iroha_data_model::block::consensus::LaneBlockVoteBodyV1) -> Self {
+        Self::new(body.lane_id, body.dataspace_id, body.lane_incarnation)
+    }
+
+    fn from_ownership(ownership: &SumeragiLanePayloadOwnership) -> Self {
+        Self::new(
+            ownership.lane_id,
+            ownership.dataspace_id,
+            ownership.lane_incarnation,
+        )
+    }
+}
+
+fn lane_proposal_carries_incarnation(
+    proposal: &LaneBlockProposalV1,
+    lane: LaneIncarnation,
 ) -> bool {
+    LaneIncarnation::from_descriptor(&proposal.descriptor) == lane
+}
+
+fn lane_session_key(proposal: &LaneBlockProposalV1) -> LaneBlockSessionKey {
     let descriptor = &proposal.descriptor;
-    descriptor.lane_id == lane_id
-        && descriptor.dataspace_id == dataspace_id
-        && descriptor.lane_incarnation == lane_incarnation
+    LaneBlockSessionKey {
+        lane_id: descriptor.lane_id,
+        dataspace_id: descriptor.dataspace_id,
+        lane_incarnation: descriptor.lane_incarnation,
+        lane_block_height: descriptor.lane_block_height,
+        lane_block_view: descriptor.lane_block_view,
+        proposal_hash: proposal.proposal_hash,
+    }
 }
 
 fn native_amx_receipt_carries_separate_participant_incarnation(
     receipt: &NativeAmxReceipt,
-    lane_id: LaneId,
-    dataspace_id: DataSpaceId,
-    lane_incarnation: Hash,
+    lane: LaneIncarnation,
 ) -> bool {
     crate::native_amx::native_amx_receipt_requires_separate_participant_application_for(
         receipt,
-        lane_id,
-        dataspace_id,
-        lane_incarnation,
+        lane.lane_id,
+        lane.dataspace_id,
+        lane.incarnation,
     )
     .unwrap_or(true)
 }
 
+fn lane_entry_matches_origin(
+    entrypoint: &iroha_data_model::transaction::TransactionEntrypoint,
+    entrypoint_hash: Hash,
+    reservation: &LaneQueueReservationKeyV2,
+    routing_plan: &RoutingPlan,
+    receipt: Option<&NativeAmxReceipt>,
+    chain_id_hash: Hash,
+    origin_proposal: &LaneBlockProposalV1,
+) -> bool {
+    let computed_entrypoint_hash = entrypoint.hash();
+    let descriptor = &origin_proposal.descriptor;
+    Hash::from(computed_entrypoint_hash) == entrypoint_hash
+        && reservation.validate().is_ok()
+        && reservation.entrypoint_hash == computed_entrypoint_hash
+        && reservation.routing_plan_digest == routing_plan.digest()
+        && reservation.coordinator_leg == routing_plan.coordinator_leg()
+        && reservation.lane_id == descriptor.lane_id
+        && reservation.dataspace_id == descriptor.dataspace_id
+        && reservation.lane_incarnation == descriptor.lane_incarnation
+        && reservation.proposal_height == descriptor.proposal_height
+        && reservation.lane_block_height == descriptor.lane_block_height
+        && reservation.lane_block_view == descriptor.lane_block_view
+        && crate::native_amx::receipt_shape_matches_coordinator_payload(
+            receipt,
+            routing_plan,
+            reservation.signed_transaction_hash.as_ref(),
+            entrypoint_hash,
+            chain_id_hash,
+            origin_proposal,
+        )
+}
+
 fn lane_executable_payload_carries_lane(
     payload: &LaneExecutablePayloadV1,
-    lane_id: LaneId,
-    dataspace_id: DataSpaceId,
-    lane_incarnation: Hash,
+    lane: LaneIncarnation,
 ) -> bool {
-    if lane_proposal_carries_incarnation(
-        &payload.origin_proposal,
-        lane_id,
-        dataspace_id,
-        lane_incarnation,
-    ) {
+    if lane_proposal_carries_incarnation(&payload.origin_proposal, lane) {
         return true;
     }
     let entry_count = payload.entrypoints.len();
@@ -284,7 +410,6 @@ fn lane_executable_payload_carries_lane(
     {
         return true;
     }
-    let descriptor = &payload.origin_proposal.descriptor;
     payload
         .entrypoints
         .iter()
@@ -294,36 +419,19 @@ fn lane_executable_payload_carries_lane(
         .zip(&payload.native_amx_receipts)
         .any(
             |((((entrypoint, entrypoint_hash), reservation), routing_plan), receipt)| {
-                let computed_entrypoint_hash = entrypoint.hash();
-                if Hash::from(computed_entrypoint_hash) != *entrypoint_hash
-                    || reservation.validate().is_err()
-                    || reservation.entrypoint_hash != computed_entrypoint_hash
-                    || reservation.routing_plan_digest != routing_plan.digest()
-                    || reservation.coordinator_leg != routing_plan.coordinator_leg()
-                    || reservation.lane_id != descriptor.lane_id
-                    || reservation.dataspace_id != descriptor.dataspace_id
-                    || reservation.lane_incarnation != descriptor.lane_incarnation
-                    || reservation.proposal_height != descriptor.proposal_height
-                    || reservation.lane_block_height != descriptor.lane_block_height
-                    || reservation.lane_block_view != descriptor.lane_block_view
-                    || !crate::native_amx::receipt_shape_matches_coordinator_payload(
-                        receipt.as_ref(),
-                        routing_plan,
-                        reservation.signed_transaction_hash.as_ref(),
-                        *entrypoint_hash,
-                        payload.chain_id_hash,
-                        &payload.origin_proposal,
-                    )
-                {
+                if !lane_entry_matches_origin(
+                    entrypoint,
+                    *entrypoint_hash,
+                    reservation,
+                    routing_plan,
+                    receipt.as_ref(),
+                    payload.chain_id_hash,
+                    &payload.origin_proposal,
+                ) {
                     return true;
                 }
                 receipt.as_ref().is_some_and(|receipt| {
-                    native_amx_receipt_carries_separate_participant_incarnation(
-                        receipt,
-                        lane_id,
-                        dataspace_id,
-                        lane_incarnation,
-                    )
+                    native_amx_receipt_carries_separate_participant_incarnation(receipt, lane)
                 })
             },
         )
@@ -331,21 +439,11 @@ fn lane_executable_payload_carries_lane(
 
 fn merge_lane_execution_carries_lane(
     execution: &iroha_data_model::merge::MergeLaneExecution,
-    lane_id: LaneId,
-    dataspace_id: DataSpaceId,
-    lane_incarnation: Hash,
+    lane: LaneIncarnation,
 ) -> bool {
-    if lane_proposal_carries_incarnation(
-        &execution.proposal,
-        lane_id,
-        dataspace_id,
-        lane_incarnation,
-    ) || lane_proposal_carries_incarnation(
-        &execution.origin_proposal,
-        lane_id,
-        dataspace_id,
-        lane_incarnation,
-    ) {
+    if lane_proposal_carries_incarnation(&execution.proposal, lane)
+        || lane_proposal_carries_incarnation(&execution.origin_proposal, lane)
+    {
         return true;
     }
     let certified = &execution.proposal.descriptor;
@@ -379,36 +477,19 @@ fn merge_lane_execution_carries_lane(
                 let Some(routing_plan) = decode_canonical_merge_routing_plan(encoded_plan) else {
                     return true;
                 };
-                let computed_entrypoint_hash = entrypoint.hash();
-                if Hash::from(computed_entrypoint_hash) != *entrypoint_hash
-                    || reservation.validate().is_err()
-                    || reservation.entrypoint_hash != computed_entrypoint_hash
-                    || reservation.routing_plan_digest != routing_plan.digest()
-                    || reservation.coordinator_leg != routing_plan.coordinator_leg()
-                    || reservation.lane_id != origin.lane_id
-                    || reservation.dataspace_id != origin.dataspace_id
-                    || reservation.lane_incarnation != origin.lane_incarnation
-                    || reservation.proposal_height != origin.proposal_height
-                    || reservation.lane_block_height != origin.lane_block_height
-                    || reservation.lane_block_view != origin.lane_block_view
-                    || !crate::native_amx::receipt_shape_matches_coordinator_payload(
-                        receipt.as_ref(),
-                        &routing_plan,
-                        reservation.signed_transaction_hash.as_ref(),
-                        *entrypoint_hash,
-                        execution.autonomous_chain_id_hash,
-                        &execution.origin_proposal,
-                    )
-                {
+                if !lane_entry_matches_origin(
+                    entrypoint,
+                    *entrypoint_hash,
+                    &reservation,
+                    &routing_plan,
+                    receipt.as_ref(),
+                    execution.autonomous_chain_id_hash,
+                    &execution.origin_proposal,
+                ) {
                     return true;
                 }
                 receipt.as_ref().is_some_and(|receipt| {
-                    native_amx_receipt_carries_separate_participant_incarnation(
-                        receipt,
-                        lane_id,
-                        dataspace_id,
-                        lane_incarnation,
-                    )
+                    native_amx_receipt_carries_separate_participant_incarnation(receipt, lane)
                 })
             },
         )
@@ -422,55 +503,66 @@ fn decode_canonical_merge_routing_plan(encoded: &[u8]) -> Option<RoutingPlan> {
     norito::decode_canonical(encoded).ok()
 }
 
+fn anchored_autonomous_payload(
+    envelope: &AutonomousLanePayloadEnvelopeV1,
+    chain_id_hash: Hash,
+    epoch: u64,
+    hint: LaneBlockProposalPayloadHintV1,
+) -> Result<LaneExecutablePayloadV1, String> {
+    decode_autonomous_lane_payload_envelope(envelope, chain_id_hash, epoch)
+        .and_then(|payload| payload.attach_global_hint_exact(hint, chain_id_hash, epoch))
+        .map_err(|error| error.to_string())
+}
+
 fn merge_execution_batch_carries_lane(
     batch: &iroha_data_model::merge::MergeExecutionBatch,
-    lane_id: LaneId,
-    dataspace_id: DataSpaceId,
-    lane_incarnation: Hash,
+    lane: LaneIncarnation,
 ) -> bool {
-    batch.lanes.iter().any(|execution| {
-        merge_lane_execution_carries_lane(execution, lane_id, dataspace_id, lane_incarnation)
-    })
+    batch
+        .lanes
+        .iter()
+        .any(|execution| merge_lane_execution_carries_lane(execution, lane))
+}
+
+fn merge_material_carries_lane(
+    lane_snapshots: &[iroha_data_model::merge::MergeLaneSnapshot],
+    execution_batch: Option<&iroha_data_model::merge::MergeExecutionBatch>,
+    lane_drain_certificates: &[iroha_data_model::merge::LaneDrainCertificateV1],
+    lane: LaneIncarnation,
+) -> bool {
+    lane_snapshots.iter().any(|snapshot| {
+        LaneIncarnation::new(
+            snapshot.lane_id,
+            snapshot.dataspace_id,
+            snapshot.lane_incarnation,
+        ) == lane
+    }) || execution_batch.is_some_and(|batch| merge_execution_batch_carries_lane(batch, lane))
+        || lane_drain_certificates.iter().any(|certificate| {
+            let intent = &certificate.body.intent;
+            LaneIncarnation::new(intent.lane_id, intent.dataspace_id, intent.lane_incarnation)
+                == lane
+        })
 }
 
 fn merge_candidate_carries_lane(
     candidate: &crate::merge::MergeLedgerCandidate,
-    lane_id: LaneId,
-    dataspace_id: DataSpaceId,
-    lane_incarnation: Hash,
+    lane: LaneIncarnation,
 ) -> bool {
-    candidate.lane_snapshots.iter().any(|snapshot| {
-        snapshot.lane_id == lane_id
-            && snapshot.dataspace_id == dataspace_id
-            && snapshot.lane_incarnation == lane_incarnation
-    }) || candidate.execution_batch.as_ref().is_some_and(|batch| {
-        merge_execution_batch_carries_lane(batch, lane_id, dataspace_id, lane_incarnation)
-    }) || candidate.lane_drain_certificates.iter().any(|certificate| {
-        let intent = &certificate.body.intent;
-        intent.lane_id == lane_id
-            && intent.dataspace_id == dataspace_id
-            && intent.lane_incarnation == lane_incarnation
-    })
+    merge_material_carries_lane(
+        &candidate.lane_snapshots,
+        candidate.execution_batch.as_ref(),
+        &candidate.lane_drain_certificates,
+        lane,
+    )
 }
 
-fn merge_entry_carries_lane(
-    entry: &MergeLedgerEntry,
-    lane_id: LaneId,
-    dataspace_id: DataSpaceId,
-    lane_incarnation: Hash,
-) -> bool {
-    entry.lane_snapshots.iter().any(|snapshot| {
-        snapshot.lane_id == lane_id
-            && snapshot.dataspace_id == dataspace_id
-            && snapshot.lane_incarnation == lane_incarnation
-    }) || entry.execution_batch.as_ref().is_some_and(|batch| {
-        merge_execution_batch_carries_lane(batch, lane_id, dataspace_id, lane_incarnation)
-    }) || entry.lane_drain_certificates.iter().any(|certificate| {
-        let intent = &certificate.body.intent;
-        intent.lane_id == lane_id
-            && intent.dataspace_id == dataspace_id
-            && intent.lane_incarnation == lane_incarnation
-    })
+fn merge_entry_carries_lane(entry: &MergeLedgerEntry, lane: LaneIncarnation) -> bool {
+    merge_material_carries_lane(
+        &entry.lane_snapshots,
+        entry.execution_batch.as_ref(),
+        &entry.lane_drain_certificates,
+        lane,
+    )
 }
 
 /// Authenticated source for the sole height-one projection which is not yet
@@ -628,16 +720,7 @@ fn merge_entry_has_exact_carrier_binding(
     context: &wire::HeightContext,
     entry: &MergeLedgerEntry,
 ) -> bool {
-    let expected_parent = context
-        .parent_commit_qc
-        .as_ref()
-        .map(|certificate| certificate.subject.block_hash)
-        .or_else(|| {
-            context
-                .snapshot_bootstrap
-                .as_ref()
-                .map(|anchor| anchor.snapshot_block_hash)
-        });
+    let expected_parent = height_context_parent_hash(context);
     entry.merge_qc.carrier_height == context.height
         && expected_parent == Some(entry.merge_qc.carrier_parent_hash)
 }
@@ -831,6 +914,26 @@ pub(crate) enum V2LaneIngressOutcome {
     Rejected,
 }
 
+impl V2LaneIngressOutcome {
+    fn from_inserted(inserted: bool) -> Self {
+        if inserted {
+            Self::Inserted
+        } else {
+            Self::Duplicate
+        }
+    }
+}
+
+fn lane_session_ingress_outcome(
+    outcome: Result<LaneBlockSessionInsertOutcome, LaneBlockSessionError>,
+) -> V2LaneIngressOutcome {
+    match outcome {
+        Ok(LaneBlockSessionInsertOutcome::Inserted) => Inserted,
+        Ok(LaneBlockSessionInsertOutcome::Duplicate) => Duplicate,
+        Err(_) => Rejected,
+    }
+}
+
 /// Result of binding reducer-owned Prepare-lock identity into lane work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GlobalBodyLockOutcome {
@@ -922,6 +1025,16 @@ struct MergeKey {
     epoch_id: u64,
     view: u64,
     digest: Hash,
+}
+
+impl MergeKey {
+    const fn new(epoch_id: u64, view: wire::View, digest: Hash) -> Self {
+        Self {
+            epoch_id,
+            view,
+            digest,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1097,21 +1210,33 @@ impl DurableLaneRolloverAuthority {
 }
 
 impl DurableLaneSessionSource {
+    fn source_hash(
+        domain: &[u8],
+        finality_artifact: &wire::finality::V2FinalityArtifact,
+        durable_artifact: &CertifiedLaneBlockArtifact,
+        evidence_hash: &[u8],
+    ) -> Hash {
+        Hash::new_from_chunks(&[
+            domain,
+            HashOf::new(finality_artifact).as_ref(),
+            HashOf::new(durable_artifact).as_ref(),
+            evidence_hash,
+        ])
+    }
+
     fn persistent(
         finality_artifact: &wire::finality::V2FinalityArtifact,
         durable_artifact: &CertifiedLaneBlockArtifact,
         application_receipt: &LaneBlockApplicationReceiptArtifact,
         signer_pops: BTreeMap<PublicKey, Vec<u8>>,
     ) -> Self {
-        let finality_artifact_hash = HashOf::new(finality_artifact);
-        let durable_artifact_hash = HashOf::new(durable_artifact);
         let application_receipt_hash = HashOf::new(application_receipt);
-        let durable_source_hash = Hash::new_from_chunks(&[
+        let durable_source_hash = Self::source_hash(
             b"iroha:sumeragi:v2:lane-rollover-source:v1\0",
-            finality_artifact_hash.as_ref(),
-            durable_artifact_hash.as_ref(),
+            finality_artifact,
+            durable_artifact,
             application_receipt_hash.as_ref(),
-        ]);
+        );
         Self::Persistent {
             proposal: durable_artifact.proposal.clone(),
             signer_pops,
@@ -1125,15 +1250,13 @@ impl DurableLaneSessionSource {
         executable_payload: &LaneExecutablePayloadV1,
         signer_pops: BTreeMap<PublicKey, Vec<u8>>,
     ) -> Self {
-        let finality_artifact_hash = HashOf::new(finality_artifact);
-        let durable_artifact_hash = HashOf::new(durable_artifact);
         let executable_payload_hash = HashOf::new(executable_payload);
-        let durable_source_hash = Hash::new_from_chunks(&[
+        let durable_source_hash = Self::source_hash(
             b"iroha:sumeragi:v2:autonomous-lane-rollover-source:v1\0",
-            finality_artifact_hash.as_ref(),
-            durable_artifact_hash.as_ref(),
+            finality_artifact,
+            durable_artifact,
             executable_payload_hash.as_ref(),
-        ]);
+        );
         Self::Persistent {
             proposal: durable_artifact.proposal.clone(),
             signer_pops,
@@ -1289,8 +1412,8 @@ pub(crate) struct HistoricalRecoveryIdentity {
 impl HistoricalRecoveryIdentity {
     fn from_proposal(proposal: &LaneBlockProposalV1) -> Result<Self, V2LaneWorkError> {
         let Some(hint) = proposal.payload_block_hint else {
-            return Err(V2LaneWorkError::Persistence(
-                "historical lane certificate has no canonical proposal hint".to_owned(),
+            return Err(persistence_error(
+                "historical lane certificate has no canonical proposal hint",
             ));
         };
         let descriptor = &proposal.descriptor;
@@ -1592,37 +1715,42 @@ struct AutonomousLanePayloadKey {
     lane_block_height: u64,
 }
 
+impl AutonomousLanePayloadKey {
+    const fn new(lane: LaneIncarnation, lane_block_height: u64) -> Self {
+        Self {
+            lane_id: lane.lane_id,
+            dataspace_id: lane.dataspace_id,
+            lane_incarnation: lane.incarnation,
+            lane_block_height,
+        }
+    }
+}
+
 impl From<&LaneBlockProposalV1> for AutonomousLanePayloadKey {
     fn from(proposal: &LaneBlockProposalV1) -> Self {
         let descriptor = &proposal.descriptor;
-        Self {
-            lane_id: descriptor.lane_id,
-            dataspace_id: descriptor.dataspace_id,
-            lane_incarnation: descriptor.lane_incarnation,
-            lane_block_height: descriptor.lane_block_height,
-        }
+        Self::new(
+            LaneIncarnation::from_descriptor(descriptor),
+            descriptor.lane_block_height,
+        )
     }
 }
 
 impl From<&iroha_data_model::block::consensus::LaneBlockVoteBodyV1> for AutonomousLanePayloadKey {
     fn from(body: &iroha_data_model::block::consensus::LaneBlockVoteBodyV1) -> Self {
-        Self {
-            lane_id: body.lane_id,
-            dataspace_id: body.dataspace_id,
-            lane_incarnation: body.lane_incarnation,
-            lane_block_height: body.lane_block_height,
-        }
+        Self::new(
+            LaneIncarnation::from_vote_body(body),
+            body.lane_block_height,
+        )
     }
 }
 
-impl From<&crate::lane_consensus::LaneBlockNewViewBodyV1> for AutonomousLanePayloadKey {
-    fn from(body: &crate::lane_consensus::LaneBlockNewViewBodyV1) -> Self {
-        Self {
-            lane_id: body.lane_id,
-            dataspace_id: body.dataspace_id,
-            lane_incarnation: body.lane_incarnation,
-            lane_block_height: body.lane_block_height,
-        }
+impl From<&LaneBlockNewViewBodyV1> for AutonomousLanePayloadKey {
+    fn from(body: &LaneBlockNewViewBodyV1) -> Self {
+        Self::new(
+            LaneIncarnation::new(body.lane_id, body.dataspace_id, body.lane_incarnation),
+            body.lane_block_height,
+        )
     }
 }
 
@@ -1651,14 +1779,14 @@ impl PendingAutonomousReservationBatch {
         &self,
     ) -> Result<PreKuraDirectReleaseContext, V2LaneWorkError> {
         if self.reservations.is_empty() {
-            return Err(V2LaneWorkError::InvalidContext(
-                "pre-Kura direct release requires at least one exact reservation".to_owned(),
+            return Err(invalid_context_error(
+                "pre-Kura direct release requires at least one exact reservation",
             ));
         }
         let validator_count = self.slot.validator_set.len();
         if validator_count == 0 || validator_count > 128 {
-            return Err(V2LaneWorkError::InvalidContext(
-                "pre-Kura direct release requires a 1..=128 validator committee".to_owned(),
+            return Err(invalid_context_error(
+                "pre-Kura direct release requires a 1..=128 validator committee",
             ));
         }
         if self
@@ -1667,37 +1795,28 @@ impl PendingAutonomousReservationBatch {
             .windows(2)
             .any(|peers| peers[0] >= peers[1])
         {
-            return Err(V2LaneWorkError::InvalidContext(
-                "pre-Kura direct release requires a canonical validator order".to_owned(),
+            return Err(invalid_context_error(
+                "pre-Kura direct release requires a canonical validator order",
             ));
         }
         if self.slot.validator_set_hash != HashOf::new(&self.slot.validator_set) {
-            return Err(V2LaneWorkError::InvalidContext(
-                "pre-Kura direct release validator-set hash is not canonical".to_owned(),
+            return Err(invalid_context_error(
+                "pre-Kura direct release validator-set hash is not canonical",
             ));
         }
         let validator_count_u32 = u32::try_from(validator_count).map_err(|_| {
-            V2LaneWorkError::InvalidContext(
-                "pre-Kura direct release validator count exceeds u32".to_owned(),
-            )
+            invalid_context_error("pre-Kura direct release validator count exceeds u32")
         })?;
         let validator_count_u8 = u8::try_from(validator_count).map_err(|_| {
-            V2LaneWorkError::InvalidContext(
-                "pre-Kura direct release validator count exceeds u8".to_owned(),
-            )
+            invalid_context_error("pre-Kura direct release validator count exceeds u8")
         })?;
-        let expected_quorum =
-            u32::try_from(commit_quorum_from_len(validator_count)).map_err(|_| {
-                V2LaneWorkError::InvalidContext(
-                    "pre-Kura direct release quorum exceeds u32".to_owned(),
-                )
-            })?;
+        let expected_quorum = u32::try_from(commit_quorum_from_len(validator_count))
+            .map_err(|_| invalid_context_error("pre-Kura direct release quorum exceeds u32"))?;
         if self.slot.quorum.validator_count != validator_count_u32
             || self.slot.quorum.min_quorum != expected_quorum
         {
-            return Err(V2LaneWorkError::InvalidContext(
-                "pre-Kura direct release quorum differs from the canonical committee quorum"
-                    .to_owned(),
+            return Err(invalid_context_error(
+                "pre-Kura direct release quorum differs from the canonical committee quorum",
             ));
         }
         let producer_index = self
@@ -1706,14 +1825,10 @@ impl PendingAutonomousReservationBatch {
             .iter()
             .position(|peer| peer == &self.slot.author)
             .ok_or_else(|| {
-                V2LaneWorkError::InvalidContext(
-                    "pre-Kura direct-release producer is outside its committee".to_owned(),
-                )
+                invalid_context_error("pre-Kura direct-release producer is outside its committee")
             })?;
         let producer_shift = u32::try_from(producer_index).map_err(|_| {
-            V2LaneWorkError::InvalidContext(
-                "pre-Kura direct-release producer index exceeds u32".to_owned(),
-            )
+            invalid_context_error("pre-Kura direct-release producer index exceeds u32")
         })?;
         let producer = 1_u128 << producer_shift;
         let ordered_keys = self
@@ -1722,7 +1837,7 @@ impl PendingAutonomousReservationBatch {
             .map(|reservation| *reservation.key())
             .collect::<Vec<_>>();
         let expected_group = lane_queue_reservation_group_binding_from_ordered_keys(&ordered_keys)
-            .map_err(|reason| V2LaneWorkError::InvalidContext(reason.to_owned()))?;
+            .map_err(|reason| InvalidContext(reason.to_owned()))?;
         let expected_identity = LaneQueueReservationGroupIdentityV1 {
             lane_id: self.slot.lane_id,
             dataspace_id: self.slot.dataspace_id,
@@ -1734,8 +1849,8 @@ impl PendingAutonomousReservationBatch {
             proposal_identity_hash: self.slot.proposal_identity_hash,
         };
         if expected_group.identity != expected_identity {
-            return Err(V2LaneWorkError::InvalidContext(
-                "pre-Kura direct-release batch differs from its autonomous slot".to_owned(),
+            return Err(invalid_context_error(
+                "pre-Kura direct-release batch differs from its autonomous slot",
             ));
         }
         Ok(PreKuraDirectReleaseContext {
@@ -1821,8 +1936,8 @@ impl RetainedMergeSidecars {
         if self.successor_context_id != successor.id()
             || self.successor_context_hash != HashOf::new(successor)
         {
-            return Err(V2LaneWorkError::InvalidContext(
-                "retained merge-sidecar handoff names another successor context".to_owned(),
+            return Err(invalid_context_error(
+                "retained merge-sidecar handoff names another successor context",
             ));
         }
         let authority = DurableMergeSidecarRolloverAuthority {
@@ -1837,7 +1952,7 @@ impl RetainedMergeSidecars {
                 now,
                 authority,
             )
-            .map_err(|error| V2LaneWorkError::InvalidContext(error.to_string()))
+            .map_err(|error| InvalidContext(error.to_string()))
     }
 }
 
@@ -2021,12 +2136,10 @@ impl V2LaneWorkAdapter {
             sumeragi_v2_validator_storage_supported(),
         )?;
         let construction_guard = Arc::clone(&output_guard);
-        let construction = construction_guard
-            .begin_fail_stop_operation()
-            .ok_or(V2LaneWorkError::RestartRequired)?;
+        let construction = begin_fail_stop(&construction_guard)?;
         context
             .validate()
-            .map_err(|error| V2LaneWorkError::InvalidContext(error.to_string()))?;
+            .map_err(|error| InvalidContext(error.to_string()))?;
         if local_peer.public_key() != key_pair.public_key() {
             return Err(V2LaneWorkError::LocalKeyMismatch);
         }
@@ -2035,7 +2148,7 @@ impl V2LaneWorkAdapter {
         let is_pre_apply = state_height.checked_add(1) == Some(context.height);
         let is_post_apply = state_height == context.height;
         if !is_pre_apply && !is_post_apply {
-            return Err(V2LaneWorkError::StateHeightMismatch);
+            return Err(StateHeightMismatch);
         }
         let is_fresh_genesis_pre_apply = is_pre_apply
             && state_height == 0
@@ -2091,7 +2204,7 @@ impl V2LaneWorkAdapter {
             state_height,
             limits.merge_signing_guard_limits,
         )
-        .map_err(|error| V2LaneWorkError::SigningGuard(error.to_string()))?;
+        .map_err(|error| SigningGuard(error.to_string()))?;
         let native_signing_guard = if voting_enabled
             && local_peer.public_key().try_algorithm().ok() == Some(Algorithm::BlsNormal)
         {
@@ -2107,7 +2220,7 @@ impl V2LaneWorkAdapter {
                     local_peer.clone(),
                     limits.native_amx_signing_guard_limits,
                 )
-                .map_err(|error| V2LaneWorkError::SigningGuard(error.to_string()))?,
+                .map_err(|error| SigningGuard(error.to_string()))?,
             )
         } else {
             None
@@ -2121,16 +2234,12 @@ impl V2LaneWorkAdapter {
                 .collect::<BTreeSet<_>>();
             Some(
                 LaneDrainSigningGuard::open(&kura.store_root(), &active_incarnations)
-                    .map_err(|error| V2LaneWorkError::SigningGuard(error.to_string()))?,
+                    .map_err(|error| SigningGuard(error.to_string()))?,
             )
         } else {
             None
         };
-        let sidecar_server_roster = context
-            .roster
-            .iter()
-            .map(|entry| entry.validator.clone())
-            .collect::<Vec<_>>();
+        let sidecar_server_roster = height_context_validator_set(&context);
         let sidecar_server_stream_capacity = sidecar_server_roster.len();
         let sidecar_server_roster_digest =
             canonical_merge_sidecar_roster_digest(&sidecar_server_roster);
@@ -2150,7 +2259,7 @@ impl V2LaneWorkAdapter {
                 sidecar_server_stream_capacity,
                 sidecar_server_roster_digest,
             )
-            .map_err(|error| V2LaneWorkError::InvalidContext(error.to_string())),
+            .map_err(|error| InvalidContext(error.to_string())),
         }?;
         let mut adapter = Self {
             context,
@@ -2247,7 +2356,7 @@ impl V2LaneWorkAdapter {
         adapter
             .kura
             .prune_finalized_pending_certified_merge_entries(finalized_cleanup_height)
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            .map_err(|error| Persistence(error.to_string()))?;
         adapter.ensure_globally_applied_lane_receipts_durable()?;
         adapter.hydrate_canonical_lane_artifacts()?;
         adapter.drive_lane_sessions();
@@ -2269,39 +2378,35 @@ impl V2LaneWorkAdapter {
         successor: &wire::HeightContext,
     ) -> Result<RetainedMergeSidecars, V2LaneWorkError> {
         let output_guard = Arc::clone(&self.output_guard);
-        let handoff = output_guard
-            .begin_fail_stop_operation()
-            .ok_or(V2LaneWorkError::RestartRequired)?;
+        let handoff = begin_fail_stop(&output_guard)?;
         if self.has_pending_committed_output_handoff() {
-            return Err(V2LaneWorkError::InvalidContext(
-                "retained merge-sidecar handoff still owns committed lane output".to_owned(),
+            return Err(invalid_context_error(
+                "retained merge-sidecar handoff still owns committed lane output",
             ));
         }
         if self.effect_count() != 0 {
-            return Err(V2LaneWorkError::InvalidContext(
-                "retained merge-sidecar handoff still owns undispatched lane output".to_owned(),
+            return Err(invalid_context_error(
+                "retained merge-sidecar handoff still owns undispatched lane output",
             ));
         }
         successor
             .validate()
-            .map_err(|error| V2LaneWorkError::InvalidContext(error.to_string()))?;
+            .map_err(|error| InvalidContext(error.to_string()))?;
         if !exact_output_handoff.is_bound_to_transport_owner(&self.exact_output_handoff_owner) {
-            return Err(V2LaneWorkError::InvalidContext(
-                "durable exact-output handoff belongs to another service/transport owner"
-                    .to_owned(),
+            return Err(invalid_context_error(
+                "durable exact-output handoff belongs to another service/transport owner",
             ));
         }
         if !exact_output_handoff.matches_predecessor_context(&self.context)
             || !exact_output_handoff.matches_finality_artifact(artifact)
         {
-            return Err(V2LaneWorkError::InvalidContext(
-                "durable exact-output handoff belongs to another predecessor artifact".to_owned(),
+            return Err(invalid_context_error(
+                "durable exact-output handoff belongs to another predecessor artifact",
             ));
         }
         if !exact_output_handoff.authorizes_immediate_successor(successor) {
-            return Err(V2LaneWorkError::InvalidContext(
-                "durable exact-output handoff does not authorize the immediate successor"
-                    .to_owned(),
+            return Err(invalid_context_error(
+                "durable exact-output handoff does not authorize the immediate successor",
             ));
         }
         let retained = RetainedMergeSidecars {
@@ -2328,8 +2433,8 @@ impl V2LaneWorkAdapter {
             .as_ref()
             .is_some_and(|installed| !Arc::ptr_eq(installed, &queue))
         {
-            return Err(V2LaneWorkError::InvalidContext(
-                "lane-drain queue source changed within one height".to_owned(),
+            return Err(invalid_context_error(
+                "lane-drain queue source changed within one height",
             ));
         }
         let nexus = self.state.nexus_snapshot();
@@ -2345,10 +2450,10 @@ impl V2LaneWorkAdapter {
             for reservation in &payload.reservation_keys {
                 if queue
                     .retain_lane_reservation(reservation)
-                    .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?
+                    .map_err(|error| Persistence(error.to_string()))?
                     != LaneQueueReservationOutcome::Retained
                 {
-                    return Err(V2LaneWorkError::Persistence(format!(
+                    return Err(Persistence(format!(
                         "durable hint-free autonomous payload is missing exact live queue reservation {}",
                         reservation.signed_transaction_hash
                     )));
@@ -2527,9 +2632,9 @@ impl V2LaneWorkAdapter {
             self.native_chain_id_hash(),
             self.context.epoch,
         )
-        .map_err(|error| V2LaneWorkError::InvalidContext(error.to_string()))?;
+        .map_err(|error| InvalidContext(error.to_string()))?;
         let envelope_len = canonical_autonomous_lane_payload_envelope_len(&envelope)
-            .map_err(|error| V2LaneWorkError::InvalidContext(error.to_string()))?;
+            .map_err(|error| InvalidContext(error.to_string()))?;
         if envelope_len > batch.envelope_byte_limit {
             self.release_autonomous_reservation_batch(&batch)?;
             return Ok(AutonomousProducerBatchOutcome::Released);
@@ -2544,13 +2649,13 @@ impl V2LaneWorkAdapter {
                 self.native_chain_id_hash(),
                 self.context.epoch,
             )
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            .map_err(|error| Persistence(error.to_string()))?;
         let local_peer = self.local_peer.clone();
         if self.insert_autonomous_lane_payload(payload.clone(), Some(&local_peer), active_view)
-            == V2LaneIngressOutcome::Rejected
+            == Rejected
         {
-            return Err(V2LaneWorkError::Persistence(
-                "durable local autonomous payload failed exact adapter admission".to_owned(),
+            return Err(persistence_error(
+                "durable local autonomous payload failed exact adapter admission",
             ));
         }
         let global_committee = self.frozen_validator_set();
@@ -2580,8 +2685,8 @@ impl V2LaneWorkAdapter {
         {
             return Ok(());
         }
-        let committed_height = u64::try_from(self.state.committed_height())
-            .map_err(|_| V2LaneWorkError::StateHeightMismatch)?;
+        let committed_height =
+            u64::try_from(self.state.committed_height()).map_err(|_| StateHeightMismatch)?;
         if committed_height.checked_add(1) != Some(self.context.height) {
             return Ok(());
         }
@@ -2597,9 +2702,7 @@ impl V2LaneWorkAdapter {
             .checked_add(self.limits.autonomous_producer_recheck)
             .unwrap_or(now);
         let output_guard = Arc::clone(&self.output_guard);
-        let operation = output_guard
-            .begin_fail_stop_operation()
-            .ok_or(V2LaneWorkError::RestartRequired)?;
+        let operation = begin_fail_stop(&output_guard)?;
 
         let pending_routes = self
             .pending_autonomous_reservation_batches
@@ -2653,8 +2756,8 @@ impl V2LaneWorkAdapter {
         let usable_envelope_bytes = max_payload_bytes
             .checked_sub(self.limits.autonomous_carrier_headroom_bytes.get())
             .ok_or_else(|| {
-                V2LaneWorkError::InvalidContext(
-                    "autonomous carrier headroom exhausts the configured payload budget".to_owned(),
+                invalid_context_error(
+                    "autonomous carrier headroom exhausts the configured payload budget",
                 )
             })?;
         let block_gas_limit = {
@@ -2672,9 +2775,7 @@ impl V2LaneWorkAdapter {
                 )
             });
         let queue = Arc::clone(self.lane_drain_queue.as_ref().ok_or_else(|| {
-            V2LaneWorkError::InvalidContext(
-                "autonomous lane production requires the installed live queue".to_owned(),
-            )
+            invalid_context_error("autonomous lane production requires the installed live queue")
         })?);
 
         for (route_index, (lane_id, dataspace_id)) in routes.into_iter().enumerate() {
@@ -2766,7 +2867,7 @@ impl V2LaneWorkAdapter {
             };
             let selection_authorization = slot
                 .selection_authorization()
-                .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+                .map_err(|error| Persistence(error.to_string()))?;
             let reservations = queue
                 .reserve_transactions_for_lane_bounded(
                     self.state.as_ref(),
@@ -2775,7 +2876,7 @@ impl V2LaneWorkAdapter {
                     &BTreeSet::new(),
                     LaneQueueReservationRoutingMode::AnyCoordinatorPlan,
                 )
-                .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+                .map_err(|error| Persistence(error.to_string()))?;
             if reservations.is_empty() {
                 continue;
             }
@@ -2814,20 +2915,18 @@ impl V2LaneWorkAdapter {
         &self,
         active_view: wire::View,
     ) -> Result<BlockHeader, V2LaneWorkError> {
-        let committed_height = u64::try_from(self.state.committed_height())
-            .map_err(|_| V2LaneWorkError::StateHeightMismatch)?;
+        let committed_height =
+            u64::try_from(self.state.committed_height()).map_err(|_| StateHeightMismatch)?;
         if committed_height.checked_add(1) != Some(self.context.height) {
-            return Err(V2LaneWorkError::StateHeightMismatch);
+            return Err(StateHeightMismatch);
         }
         let cadence = self.state.sumeragi_block_cadence();
         let cadence_ms = u64::try_from(cadence.as_millis()).map_err(|_| {
-            V2LaneWorkError::InvalidContext(
-                "Sumeragi block cadence exceeds the carrier timestamp namespace".to_owned(),
-            )
+            invalid_context_error("Sumeragi block cadence exceeds the carrier timestamp namespace")
         })?;
         if cadence_ms == 0 || Duration::from_millis(cadence_ms) != cadence {
-            return Err(V2LaneWorkError::InvalidContext(
-                "Sumeragi block cadence is not an exact positive millisecond duration".to_owned(),
+            return Err(invalid_context_error(
+                "Sumeragi block cadence is not an exact positive millisecond duration",
             ));
         }
 
@@ -2839,48 +2938,42 @@ impl V2LaneWorkAdapter {
                 let parent_height = usize::try_from(committed_height)
                     .ok()
                     .and_then(NonZeroUsize::new)
-                    .ok_or(V2LaneWorkError::StateHeightMismatch)?;
+                    .ok_or(StateHeightMismatch)?;
                 if self
                     .kura
                     .exact_durable_blocks_count()
-                    .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?
+                    .map_err(|error| Persistence(error.to_string()))?
                     != parent_height.get()
                 {
-                    return Err(V2LaneWorkError::StateHeightMismatch);
+                    return Err(StateHeightMismatch);
                 }
                 let parent = self
                     .kura
                     .get_block(parent_height)
-                    .ok_or(V2LaneWorkError::StateHeightMismatch)?;
+                    .ok_or(StateHeightMismatch)?;
                 if parent.hash() != parent_qc.subject.block_hash
                     || self.state.latest_block_hash_fast() != Some(parent.hash())
                 {
-                    return Err(V2LaneWorkError::StateHeightMismatch);
+                    return Err(StateHeightMismatch);
                 }
                 let logical_time = parent
                     .header()
                     .creation_time()
                     .checked_add(cadence)
-                    .ok_or_else(|| {
-                        V2LaneWorkError::InvalidContext(
-                            "merge carrier timestamp overflow".to_owned(),
-                        )
-                    })?;
+                    .ok_or_else(|| invalid_context_error("merge carrier timestamp overflow"))?;
                 (logical_time, committed_height, parent.hash(), Some(parent))
             }
             (None, Some(anchor)) => {
                 if anchor.snapshot_height != committed_height
                     || self.state.latest_block_hash_fast() != Some(anchor.snapshot_block_hash)
                 {
-                    return Err(V2LaneWorkError::StateHeightMismatch);
+                    return Err(StateHeightMismatch);
                 }
                 let logical_time_ms = anchor
                     .snapshot_block_creation_time_ms
                     .checked_add(cadence_ms)
                     .ok_or_else(|| {
-                        V2LaneWorkError::InvalidContext(
-                            "snapshot-successor carrier timestamp overflow".to_owned(),
-                        )
+                        invalid_context_error("snapshot-successor carrier timestamp overflow")
                     })?;
                 (
                     Duration::from_millis(logical_time_ms),
@@ -2890,8 +2983,8 @@ impl V2LaneWorkAdapter {
                 )
             }
             (Some(_), Some(_)) | (None, None) => {
-                return Err(V2LaneWorkError::InvalidContext(
-                    "non-genesis carrier requires exactly one authenticated parent".to_owned(),
+                return Err(invalid_context_error(
+                    "non-genesis carrier requires exactly one authenticated parent",
                 ));
             }
         };
@@ -2912,8 +3005,8 @@ impl V2LaneWorkAdapter {
             || header.merkle_root().is_some()
             || header.result_merkle_root().is_some()
         {
-            return Err(V2LaneWorkError::InvalidContext(
-                "derived merge carrier header differs from the frozen round".to_owned(),
+            return Err(invalid_context_error(
+                "derived merge carrier header differs from the frozen round",
             ));
         }
         Ok(header)
@@ -2923,21 +3016,88 @@ impl V2LaneWorkAdapter {
         let ordinary = self
             .state
             .lane_application_certified_repair_snapshot_cached(self.limits.session_capacity.get())
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            .map_err(|error| Persistence(error.to_string()))?;
         let native = self
             .state
             .native_amx_participant_frontiers_pending_durable_evidence_snapshot_cached()
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            .map_err(|error| Persistence(error.to_string()))?;
         if !ordinary.pair_repairs.is_empty()
             || !ordinary.earliest_unapplied.is_empty()
             || !native.is_empty()
         {
-            return Err(V2LaneWorkError::Persistence(
-                "lane adapter construction observed application evidence not completed by startup repair"
-                    .to_owned(),
+            return Err(persistence_error(
+                "lane adapter construction observed application evidence not completed by startup repair",
             ));
         }
         Ok(())
+    }
+
+    fn committed_lane_block_execution_status(
+        &self,
+        proposal: &LaneBlockProposalV1,
+        current_state_height: u64,
+        current_state_hash: &mut Option<HashOf<BlockHeader>>,
+    ) -> super::status::CommittedLaneBlockExecutionStatus {
+        use super::status::CommittedLaneBlockExecutionStatus as Status;
+
+        let descriptor = &proposal.descriptor;
+        if self
+            .kura
+            .lane_block_application_receipt_conflicts_with_preflight_without_sidecar_repair(
+                proposal,
+            )
+        {
+            return Status::ApplicationReceiptConflictsWithPreflight;
+        }
+        if let Some(format) = self
+            .kura
+            .read_lane_block_application_receipt(descriptor.lane_id, descriptor.lane_block_height)
+            .filter(|receipt| receipt.proposal == *proposal)
+            .map(|receipt| receipt.format)
+        {
+            return match format {
+                LaneBlockApplicationReceiptArtifactFormat::DirectExecution => {
+                    Status::StateAppliedByDirectExecution
+                }
+                LaneBlockApplicationReceiptArtifactFormat::Current
+                | LaneBlockApplicationReceiptArtifactFormat::MergeExecution => {
+                    Status::StateAppliedByCanonicalBlock
+                }
+            };
+        }
+        if !self
+            .state
+            .certified_lane_block_predecessor_is_applied_or_snapshot_anchored_cached(proposal)
+        {
+            return Status::AwaitingPredecessorApplication;
+        }
+        if let Some(preflight) = self
+            .kura
+            .read_lane_block_execution_preflight(descriptor.lane_id, descriptor.lane_block_height)
+            && preflight.proposal == *proposal
+            && preflight.preflight_state_height == current_state_height
+        {
+            let state_hash =
+                *current_state_hash.get_or_insert_with(|| self.state.lane_execution_state_hash());
+            if preflight.preflight_state_hash == Some(state_hash) {
+                return if preflight.has_rejections() {
+                    Status::PayloadPreflightRejectedAwaitingStateApplication
+                } else {
+                    Status::PayloadPreflightedAwaitingStateApplication
+                };
+            }
+        }
+        if self
+            .kura
+            .read_lane_block_execution_input(descriptor.lane_id, descriptor.lane_block_height)
+            .is_some_and(|input| input.proposal == *proposal)
+        {
+            return Status::PayloadRecoveredAwaitingStateApplication;
+        }
+        if self.kura.lane_block_payload_is_recoverable(proposal) {
+            return Status::PayloadAvailableAwaitingExecutor;
+        }
+        Status::AwaitingExecutablePayload
     }
 
     /// Project the latest exact certified block for every active lane.
@@ -2971,9 +3131,7 @@ impl V2LaneWorkAdapter {
                 }
                 let descriptor = &session.proposal.descriptor;
                 if !self.lane_route_active(
-                    descriptor.lane_id,
-                    descriptor.dataspace_id,
-                    descriptor.lane_incarnation,
+                    LaneIncarnation::from_descriptor(descriptor),
                     descriptor.proposal_height,
                 ) {
                     return;
@@ -3031,53 +3189,10 @@ impl V2LaneWorkAdapter {
             .filter_map(|(session, ambiguous)| (!ambiguous).then_some(session))
             .map(|session| {
                 let proposal = &session.proposal;
-                let descriptor = &proposal.descriptor;
-                let execution_status = classify_committed_lane_block_execution_status(
-                    || {
-                        self.kura
-                            .lane_block_application_receipt_conflicts_with_preflight_without_sidecar_repair(
-                                proposal,
-                            )
-                    },
-                    || {
-                        self.kura
-                            .read_lane_block_application_receipt(
-                                descriptor.lane_id,
-                                descriptor.lane_block_height,
-                            )
-                            .filter(|receipt| receipt.proposal == *proposal)
-                            .map(|receipt| receipt.format)
-                    },
-                    || {
-                        self.state
-                            .certified_lane_block_predecessor_is_applied_or_snapshot_anchored_cached(
-                                proposal,
-                            )
-                    },
-                    || {
-                        let preflight = self.kura.read_lane_block_execution_preflight(
-                            descriptor.lane_id,
-                            descriptor.lane_block_height,
-                        )?;
-                        if preflight.proposal != *proposal
-                            || preflight.preflight_state_height != current_state_height
-                        {
-                            return None;
-                        }
-                        let state_hash = *current_state_hash
-                            .get_or_insert_with(|| self.state.lane_execution_state_hash());
-                        (preflight.preflight_state_hash == Some(state_hash))
-                            .then(|| preflight.has_rejections())
-                    },
-                    || {
-                        self.kura
-                            .read_lane_block_execution_input(
-                                descriptor.lane_id,
-                                descriptor.lane_block_height,
-                            )
-                            .is_some_and(|input| input.proposal == *proposal)
-                    },
-                    || self.kura.lane_block_payload_is_recoverable(proposal),
+                let execution_status = self.committed_lane_block_execution_status(
+                    proposal,
+                    current_state_height,
+                    &mut current_state_hash,
                 );
                 super::status::CommittedLaneBlockSnapshot::from_committed_session_with_execution_status(
                     &session,
@@ -3108,26 +3223,26 @@ impl V2LaneWorkAdapter {
     ) -> V2LaneIngressOutcome {
         let output_guard = Arc::clone(&self.output_guard);
         let Some(_permit) = output_guard.acquire() else {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         };
         if !self.round_is_current(round) {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         let Some(global_leader) = usize::try_from(self.context.leader(round.view))
             .ok()
             .and_then(|index| self.context.roster.get(index))
             .map(|entry| entry.validator.clone())
         else {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         };
         if self.local_peer != global_leader {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         let nexus = self.state.nexus_snapshot();
         let shared_committee =
             !nexus.enabled || !proposal_lookahead_enabled(&nexus, self.context.height);
         let Some(proposals) = self.planned_lane_proposals.remove(&round) else {
-            return V2LaneIngressOutcome::Duplicate;
+            return Duplicate;
         };
         let proposals = proposals
             .into_iter()
@@ -3143,19 +3258,19 @@ impl V2LaneWorkAdapter {
         let mut inserted = false;
         for proposal in &proposals {
             let Some(lane_author) = self.expected_lane_author(proposal).cloned() else {
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             };
             if (shared_committee && lane_author != global_leader)
                 || !self.lane_proposal_authorized(proposal, Some(&lane_author), false, round.view)
             {
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             }
             match next_sessions
                 .insert_replanned_proposal_replacing_uncommitted_conflict(proposal.clone())
             {
                 Ok(LaneBlockSessionInsertOutcome::Inserted) => inserted = true,
                 Ok(LaneBlockSessionInsertOutcome::Duplicate) => {}
-                Err(_) => return V2LaneIngressOutcome::Rejected,
+                Err(_) => return Rejected,
             }
         }
         self.lane_sessions = next_sessions;
@@ -3163,11 +3278,7 @@ impl V2LaneWorkAdapter {
         self.pending_local_lane_proposals.clear();
         self.pending_local_lane_proposals
             .insert(block_hash, proposals);
-        if inserted {
-            V2LaneIngressOutcome::Inserted
-        } else {
-            V2LaneIngressOutcome::Duplicate
-        }
+        V2LaneIngressOutcome::from_inserted(inserted)
     }
 
     /// Record the one global subject protected by the reducer's durable
@@ -3195,9 +3306,7 @@ impl V2LaneWorkAdapter {
             None
         };
         let output_guard = Arc::clone(&self.output_guard);
-        let operation = output_guard
-            .begin_fail_stop_operation()
-            .ok_or(V2LaneWorkError::RestartRequired)?;
+        let operation = begin_fail_stop(&output_guard)?;
         self.globally_locked_body = Some(GlobalBodyLock { round, subject });
         if let Some(superseded_subject) = superseded_subject
             && superseded_subject.block_hash == subject.block_hash
@@ -3230,9 +3339,7 @@ impl V2LaneWorkAdapter {
         decided_subject: Option<wire::BlockSubject>,
     ) -> Result<(), V2LaneWorkError> {
         let output_guard = Arc::clone(&self.output_guard);
-        let operation = output_guard
-            .begin_fail_stop_operation()
-            .ok_or(V2LaneWorkError::RestartRequired)?;
+        let operation = begin_fail_stop(&output_guard)?;
         let result = self.retain_merge_sidecars_for_global_view_guarded(
             view,
             locked_subject,
@@ -3276,28 +3383,17 @@ impl V2LaneWorkAdapter {
         {
             self.merge_retention_scans = self.merge_retention_scans.saturating_add(1);
         }
-        let Some(parent) = self
-            .context
-            .parent_commit_qc
-            .as_ref()
-            .map(|certificate| certificate.subject.block_hash)
-            .or_else(|| {
-                self.context
-                    .snapshot_bootstrap
-                    .as_ref()
-                    .map(|anchor| anchor.snapshot_block_hash)
-            })
-        else {
+        let Some(parent) = height_context_parent_hash(&self.context) else {
             self.kura
                 .retain_pending_certified_merge_entry_for_locked_carrier(self.context.height, None)
-                .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+                .map_err(|error| Persistence(error.to_string()))?;
             self.retained_merge_carrier_state = Some(carrier_state);
             self.refresh_merge_candidates(view)?;
             return Ok(());
         };
         self.kura
             .prune_pending_certified_merge_entries_not_bound_to(self.context.height, parent, view)
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            .map_err(|error| Persistence(error.to_string()))?;
         self.retained_merge_carrier_state = Some(carrier_state);
         self.refresh_merge_candidates(view)?;
         Ok(())
@@ -3358,22 +3454,16 @@ impl V2LaneWorkAdapter {
                     proposal_from_ownership(ownership, decided.block_hash).as_ref()
                         == Some(proposal)
                 }) || bundle.autonomous_lane_payloads.iter().any(|envelope| {
-                    decode_autonomous_lane_payload_envelope(
+                    anchored_autonomous_payload(
                         envelope,
                         self.native_chain_id_hash(),
                         self.context.epoch,
+                        LaneBlockProposalPayloadHintV1 {
+                            proposal_height: block.header().height().get(),
+                            proposal_view: block.header().view_change_index(),
+                            proposal_block_hash: block.hash(),
+                        },
                     )
-                    .and_then(|payload| {
-                        payload.attach_global_hint_exact(
-                            LaneBlockProposalPayloadHintV1 {
-                                proposal_height: block.header().height().get(),
-                                proposal_view: block.header().view_change_index(),
-                                proposal_block_hash: block.hash(),
-                            },
-                            self.native_chain_id_hash(),
-                            self.context.epoch,
-                        )
-                    })
                     .is_ok_and(|payload| payload.origin_proposal == *proposal)
                 })
             })
@@ -3440,8 +3530,8 @@ impl V2LaneWorkAdapter {
             return Ok(());
         }
         let queue = self.lane_drain_queue.as_ref().ok_or_else(|| {
-            V2LaneWorkError::InvalidContext(
-                "autonomous reservation release requires the installed live queue".to_owned(),
+            invalid_context_error(
+                "autonomous reservation release requires the installed live queue",
             )
         })?;
         let chain_id_hash = self.native_chain_id_hash();
@@ -3457,19 +3547,18 @@ impl V2LaneWorkAdapter {
                     chain_id_hash,
                     epoch,
                 )
-                .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?
+                .map_err(|error| Persistence(error.to_string()))?
             {
                 Some(existing) if existing == retirement => {}
                 Some(_) => {
-                    return Err(V2LaneWorkError::Persistence(
-                        "losing autonomous carrier conflicts with its durable slot retirement"
-                            .to_owned(),
+                    return Err(persistence_error(
+                        "losing autonomous carrier conflicts with its durable slot retirement",
                     ));
                 }
                 None => self
                     .kura
                     .persist_lane_executable_payload(payload, chain_id_hash, epoch)
-                    .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?,
+                    .map_err(|error| Persistence(error.to_string()))?,
             }
             super::v2_apply::retire_autonomous_lane_slot_and_release_reservations(
                 self.kura.as_ref(),
@@ -3478,7 +3567,7 @@ impl V2LaneWorkAdapter {
                 chain_id_hash,
                 epoch,
             )
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            .map_err(|error| Persistence(error.to_string()))?;
         }
         Ok(())
     }
@@ -3488,8 +3577,8 @@ impl V2LaneWorkAdapter {
             return Ok(0);
         }
         let queue = self.lane_drain_queue.as_ref().ok_or_else(|| {
-            V2LaneWorkError::InvalidContext(
-                "autonomous reservation release requires the installed live queue".to_owned(),
+            invalid_context_error(
+                "autonomous reservation release requires the installed live queue",
             )
         })?;
         let batches = std::mem::take(&mut self.pending_autonomous_reservation_batches);
@@ -3502,7 +3591,7 @@ impl V2LaneWorkAdapter {
             released = released.saturating_add(
                 queue
                     .release_pre_kura_autonomous_reservation_batch(context)
-                    .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?,
+                    .map_err(|error| Persistence(error.to_string()))?,
             );
         }
         Ok(released)
@@ -3513,8 +3602,8 @@ impl V2LaneWorkAdapter {
         batch: &PendingAutonomousReservationBatch,
     ) -> Result<usize, V2LaneWorkError> {
         let queue = self.lane_drain_queue.as_ref().ok_or_else(|| {
-            V2LaneWorkError::InvalidContext(
-                "autonomous reservation release requires the installed live queue".to_owned(),
+            invalid_context_error(
+                "autonomous reservation release requires the installed live queue",
             )
         })?;
         if batch.reservations.is_empty() {
@@ -3523,7 +3612,7 @@ impl V2LaneWorkAdapter {
         let context = batch.pre_kura_direct_release_context()?;
         queue
             .release_pre_kura_autonomous_reservation_batch(context)
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))
+            .map_err(|error| Persistence(error.to_string()))
     }
 
     fn retain_autonomous_carrier(
@@ -3647,16 +3736,12 @@ impl V2LaneWorkAdapter {
         artifact: &wire::finality::V2FinalityArtifact,
     ) -> Result<V2LaneIngressOutcome, V2LaneWorkError> {
         let output_guard = Arc::clone(&self.output_guard);
-        let operation = output_guard
-            .begin_fail_stop_operation()
-            .ok_or(V2LaneWorkError::RestartRequired)?;
+        let operation = begin_fail_stop(&output_guard)?;
         let decided = self
             .retained_merge_carrier_state
             .and_then(|(_, _, decided)| decided)
             .ok_or_else(|| {
-                V2LaneWorkError::InvalidContext(
-                    "canonical lane recovery requires an exact retained Decision".to_owned(),
-                )
+                invalid_context_error("canonical lane recovery requires an exact retained Decision")
             })?;
         let certificate = receipt.certificate();
         if artifact.height_context != self.context
@@ -3678,31 +3763,28 @@ impl V2LaneWorkAdapter {
             || u64::try_from(self.state.committed_height()).ok() != Some(self.context.height)
             || self.state.latest_block_hash_fast() != Some(decided.block_hash)
         {
-            return Err(V2LaneWorkError::InvalidContext(
-                "durable global Decision does not match lane recovery state".to_owned(),
+            return Err(invalid_context_error(
+                "durable global Decision does not match lane recovery state",
             ));
         }
         let height = usize::try_from(self.context.height)
             .ok()
             .and_then(NonZeroUsize::new)
             .ok_or_else(|| {
-                V2LaneWorkError::InvalidContext(
-                    "canonical lane carrier height is not representable".to_owned(),
-                )
+                invalid_context_error("canonical lane carrier height is not representable")
             })?;
         let durable_count = self
             .kura
             .exact_durable_blocks_count()
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
-        let block = self.kura.get_block(height).ok_or_else(|| {
-            V2LaneWorkError::Persistence(
-                "durably decided lane carrier is absent from Kura".to_owned(),
-            )
-        })?;
+            .map_err(|error| Persistence(error.to_string()))?;
+        let block = self
+            .kura
+            .get_block(height)
+            .ok_or_else(|| persistence_error("durably decided lane carrier is absent from Kura"))?;
         let proposal = block.canonical_resultless_proposal();
         let canonical_wire = proposal
             .encode_wire()
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            .map_err(|error| Persistence(error.to_string()))?;
         let canonical_subject = wire::BlockSubject {
             parent_block_hash: proposal.header().prev_block_hash(),
             block_hash: proposal.hash(),
@@ -3713,8 +3795,8 @@ impl V2LaneWorkAdapter {
             || canonical_subject != decided
             || artifact.validate_for_header(&proposal.header()).is_err()
         {
-            return Err(V2LaneWorkError::InvalidContext(
-                "Kura canonical lane carrier does not match the durable Decision".to_owned(),
+            return Err(invalid_context_error(
+                "Kura canonical lane carrier does not match the durable Decision",
             ));
         }
 
@@ -3723,22 +3805,21 @@ impl V2LaneWorkAdapter {
                 .execution_context()
                 .is_some_and(|bundle| !bundle.autonomous_lane_payloads.is_empty());
             if has_autonomous_envelope || !self.pending_autonomous_anchor_payloads.is_empty() {
-                return Err(V2LaneWorkError::InvalidContext(
-                    "genesis cannot recover autonomous lane work through a decided-body origin"
-                        .to_owned(),
+                return Err(invalid_context_error(
+                    "genesis cannot recover autonomous lane work through a decided-body origin",
                 ));
             }
             operation.complete();
-            return Ok(V2LaneIngressOutcome::Duplicate);
+            return Ok(Duplicate);
         }
 
         // Repair current-height ordinary ownership sidecars and recover any
         // producer-durable hint-free payload before binding a mixed carrier.
         self.hydrate_canonical_lane_artifacts()?;
         let outcome = self.bind_decided_canonical_global_body(&proposal);
-        if outcome == V2LaneIngressOutcome::Rejected {
-            return Err(V2LaneWorkError::Persistence(
-                "canonical decided body failed exact lane-carrier binding".to_owned(),
+        if outcome == Rejected {
+            return Err(persistence_error(
+                "canonical decided body failed exact lane-carrier binding",
             ));
         }
         operation.complete();
@@ -3752,11 +3833,11 @@ impl V2LaneWorkAdapter {
     ) -> V2LaneIngressOutcome {
         let output_guard = Arc::clone(&self.output_guard);
         let Some(validation_permit) = output_guard.acquire() else {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         };
         let block_hash = block.hash();
         let Ok(canonical_wire) = block.encode_wire() else {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         };
         let subject = wire::BlockSubject {
             parent_block_hash: block.header().prev_block_hash(),
@@ -3779,7 +3860,7 @@ impl V2LaneWorkAdapter {
                     .canonical_resultless_proposal()
                     .encode_wire()
                 else {
-                    return V2LaneIngressOutcome::Rejected;
+                    return Rejected;
                 };
                 self.globally_locked_body
                     .is_some_and(|global_lock| global_lock.subject == subject)
@@ -3813,7 +3894,7 @@ impl V2LaneWorkAdapter {
             }
         };
         if !origin_matches || block.header().height().get() != self.context.height {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         let canonical_recovery = canonical_v2_lane_payload_matches_kura(
             self.state.as_ref(),
@@ -3822,7 +3903,7 @@ impl V2LaneWorkAdapter {
             block,
         );
         if canonical_decided && !canonical_recovery {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         let bundle = block.execution_context();
         let ownerships = bundle.map_or(&[][..], |bundle| bundle.lane_payload_ownerships.as_slice());
@@ -3831,7 +3912,7 @@ impl V2LaneWorkAdapter {
         if ownerships.len().saturating_add(autonomous_envelopes.len())
             > self.limits.session_capacity.get()
         {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         let routes = bundle
             .into_iter()
@@ -3849,7 +3930,7 @@ impl V2LaneWorkAdapter {
             .and_then(|index| self.context.roster.get(index))
             .map(|entry| &entry.validator)
         else {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         };
         let nexus = self.state.nexus_snapshot();
         let shared_committee =
@@ -3864,45 +3945,32 @@ impl V2LaneWorkAdapter {
                 &routes,
                 &hashes,
             ) else {
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             };
             if !expected.unavailable_indices.is_empty() || expected.ownerships != ownerships {
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             }
         }
         let mut proposals = Vec::with_capacity(ownerships.len());
         for ownership in ownerships {
             let Some(proposal) = proposal_from_ownership(ownership, block_hash) else {
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             };
             let descriptor = &proposal.descriptor;
             let expected_lane_author = self.expected_lane_author(&proposal);
-            if descriptor.proposal_height != self.context.height
-                || ownership.proposal_view != global_view
-                || !self.qc_mode_tag_matches_context(
-                    &descriptor.qc_mode_tag,
-                    descriptor.lane_id,
-                    descriptor.dataspace_id,
-                )
-                || !self.lane_route_active(
-                    descriptor.lane_id,
-                    descriptor.dataspace_id,
-                    descriptor.lane_incarnation,
-                    descriptor.proposal_height,
-                )
-                || self.expected_lane_validators(descriptor.lane_id, descriptor.proposal_height)
-                    != Some(descriptor.validator_set.clone())
+            if ownership.proposal_view != global_view
+                || !self.lane_descriptor_matches_current_context(descriptor)
                 || expected_lane_author.is_none()
                 || (shared_committee && expected_lane_author != Some(global_leader))
             {
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             }
             proposals.push(proposal);
         }
 
         let local = self.pending_local_lane_proposals.get(&block_hash).cloned();
         if local.as_ref().is_some_and(|planned| planned != &proposals) {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         let global_hint = LaneBlockProposalPayloadHintV1 {
             proposal_height: self.context.height,
@@ -3917,7 +3985,7 @@ impl V2LaneWorkAdapter {
                 self.native_chain_id_hash(),
                 self.context.epoch,
             ) else {
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             };
             let proposal = &payload.origin_proposal;
             let descriptor = &proposal.descriptor;
@@ -3930,14 +3998,14 @@ impl V2LaneWorkAdapter {
                 )
                 || descriptor.proposal_height != self.context.height
             {
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             }
             let Ok(attached) = payload.attach_global_hint_exact(
                 global_hint,
                 self.native_chain_id_hash(),
                 self.context.epoch,
             ) else {
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             };
             if autonomous_authors
                 .insert(
@@ -3946,7 +4014,7 @@ impl V2LaneWorkAdapter {
                 )
                 .is_some()
             {
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             }
             proposals.push(attached.origin_proposal.clone());
             anchored_autonomous_payloads.push(attached);
@@ -3958,7 +4026,7 @@ impl V2LaneWorkAdapter {
             .len()
             != proposals.len()
         {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         let locally_authored = proposals
             .iter()
@@ -3978,7 +4046,7 @@ impl V2LaneWorkAdapter {
             {
                 Ok(LaneBlockSessionInsertOutcome::Inserted) => inserted = true,
                 Ok(LaneBlockSessionInsertOutcome::Duplicate) => {}
-                Err(_) => return V2LaneIngressOutcome::Rejected,
+                Err(_) => return Rejected,
             }
         }
         let Some(locally_bound_lane_proposals) = proposals
@@ -3990,14 +4058,14 @@ impl V2LaneWorkAdapter {
             })
             .collect::<Option<BTreeMap<_, _>>>()
         else {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         };
         // Do not delete any losing durable sidecar until every in-memory
         // locked-body check and session insertion has succeeded. Once this
         // exact retention succeeds, the remaining operations are infallible.
         drop(validation_permit);
         let Some(persistence) = output_guard.begin_fail_stop_operation() else {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         };
         if self
             .kura
@@ -4007,7 +4075,7 @@ impl V2LaneWorkAdapter {
             )
             .is_err()
         {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         let mut winning_unanchored = BTreeMap::new();
         for payload in &anchored_autonomous_payloads {
@@ -4015,7 +4083,7 @@ impl V2LaneWorkAdapter {
             let mut unanchored = payload.clone();
             unanchored.origin_proposal.payload_block_hint = None;
             if winning_unanchored.insert(key, unanchored).is_some() {
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             }
         }
         if winning_unanchored.iter().any(|(key, payload)| {
@@ -4023,7 +4091,7 @@ impl V2LaneWorkAdapter {
                 .get(key)
                 .is_some_and(|pending| pending != payload)
         }) {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         let losing_pending = self
             .pending_autonomous_anchor_payloads
@@ -4035,14 +4103,14 @@ impl V2LaneWorkAdapter {
             .retire_autonomous_payload_batch(&losing_pending)
             .is_err()
         {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         self.pending_autonomous_anchor_payloads.clear();
         for payload in &anchored_autonomous_payloads {
             let key = AutonomousLanePayloadKey::from(&payload.origin_proposal);
             match self.autonomous_payloads.get(&key) {
                 Some(existing) if existing == payload => {}
-                Some(_) => return V2LaneIngressOutcome::Rejected,
+                Some(_) => return Rejected,
                 None => {
                     self.autonomous_payload_views
                         .insert(key, payload.origin_proposal.descriptor.lane_block_view);
@@ -4066,7 +4134,7 @@ impl V2LaneWorkAdapter {
                     lane_block_height = proposal.descriptor.lane_block_height,
                     "globally protected autonomous payload failed its durable READY boundary"
                 );
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             }
             if let Err(error) =
                 self.restore_autonomous_new_view_state(&payload, global_view, Instant::now())
@@ -4077,7 +4145,7 @@ impl V2LaneWorkAdapter {
                     lane_block_height = proposal.descriptor.lane_block_height,
                     "globally protected autonomous payload failed NewView cursor restoration"
                 );
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             }
         }
         for proposal in locally_authored {
@@ -4087,13 +4155,33 @@ impl V2LaneWorkAdapter {
             );
         }
         self.drive_lane_sessions();
-        let outcome = if inserted {
-            V2LaneIngressOutcome::Inserted
-        } else {
-            V2LaneIngressOutcome::Duplicate
-        };
+        let outcome = V2LaneIngressOutcome::from_inserted(inserted);
         persistence.complete();
         outcome
+    }
+
+    fn persist_global_lane_application_receipt(
+        &self,
+        proposal: &LaneBlockProposalV1,
+    ) -> Result<(), V2LaneWorkError> {
+        if !self
+            .state
+            .certified_lane_block_predecessor_is_applied_or_snapshot_anchored_cached(proposal)
+        {
+            return Err(persistence_error(
+                "globally applied lane block has no applied predecessor",
+            ));
+        }
+        if !self
+            .kura
+            .persist_lane_block_application_receipt_if_ready(proposal)
+            .map_err(|error| Persistence(error.to_string()))?
+        {
+            return Err(persistence_error(
+                "globally applied lane block has no recoverable canonical results",
+            ));
+        }
+        Ok(())
     }
 
     /// Persist only completed lane sessions anchored by canonical Kura blocks.
@@ -4104,9 +4192,7 @@ impl V2LaneWorkAdapter {
     /// its canonical globally-applied receipt cannot be written durably.
     pub(crate) fn persist_anchored_sessions(&mut self) -> Result<usize, V2LaneWorkError> {
         let output_guard = Arc::clone(&self.output_guard);
-        let operation = output_guard
-            .begin_fail_stop_operation()
-            .ok_or(V2LaneWorkError::RestartRequired)?;
+        let operation = begin_fail_stop(&output_guard)?;
         // Block sync can deliver and apply the current canonical body after
         // this height's adapter was constructed. Rehydrate its exact Kura
         // ownerships at the rollover boundary so a validator which missed the
@@ -4137,8 +4223,8 @@ impl V2LaneWorkAdapter {
                 continue;
             }
             if !self.proposal_anchor_is_committed_in_state(&session.proposal) {
-                return Err(V2LaneWorkError::Persistence(
-                    "lane certificate anchor is not committed in State".to_owned(),
+                return Err(persistence_error(
+                    "lane certificate anchor is not committed in State",
                 ));
             }
             // A complete certificate may arrive through recovery without this
@@ -4155,7 +4241,7 @@ impl V2LaneWorkAdapter {
             let pops = self.pops_for_lane_session(&session);
             let candidate = CertifiedLaneBlockArtifact::new(session.clone(), pops.clone());
             Kura::validate_certified_lane_block_artifact(&candidate).map_err(|message| {
-                V2LaneWorkError::Persistence(format!(
+                Persistence(format!(
                     "pending committed lane certificate is invalid: {message}"
                 ))
             })?;
@@ -4182,26 +4268,7 @@ impl V2LaneWorkAdapter {
                     .state
                     .certified_lane_block_session_is_applied_or_snapshot_anchored_cached(&session)
                 {
-                    if !self
-                        .state
-                        .certified_lane_block_predecessor_is_applied_or_snapshot_anchored_cached(
-                            &durable.proposal,
-                        )
-                    {
-                        return Err(V2LaneWorkError::Persistence(
-                            "globally applied lane block has no applied predecessor".to_owned(),
-                        ));
-                    }
-                    let receipt_persisted = self
-                        .kura
-                        .persist_lane_block_application_receipt_if_ready(&durable.proposal)
-                        .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
-                    if !receipt_persisted {
-                        return Err(V2LaneWorkError::Persistence(
-                            "globally applied lane block has no recoverable canonical results"
-                                .to_owned(),
-                        ));
-                    }
+                    self.persist_global_lane_application_receipt(&durable.proposal)?;
                 }
                 // Quorum signer subsets are proof variants, not lane-block
                 // identity. Retain the first exact durable proof and retire
@@ -4226,25 +4293,7 @@ impl V2LaneWorkAdapter {
                 persisted = persisted.saturating_add(1);
                 continue;
             }
-            if !self
-                .state
-                .certified_lane_block_predecessor_is_applied_or_snapshot_anchored_cached(
-                    &session.proposal,
-                )
-            {
-                return Err(V2LaneWorkError::Persistence(
-                    "globally applied lane block has no applied predecessor".to_owned(),
-                ));
-            }
-            let receipt_persisted = self
-                .kura
-                .persist_lane_block_application_receipt_if_ready(&session.proposal)
-                .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
-            if !receipt_persisted {
-                return Err(V2LaneWorkError::Persistence(
-                    "globally applied lane block has no recoverable canonical results".to_owned(),
-                ));
-            }
+            self.persist_global_lane_application_receipt(&session.proposal)?;
             persisted = persisted.saturating_add(1);
         }
         self.pending_committed_lanes = retained;
@@ -4260,17 +4309,13 @@ impl V2LaneWorkAdapter {
         &self,
         finality_artifact: &wire::finality::V2FinalityArtifact,
     ) -> Result<Option<DurableLaneRolloverAuthority>, V2LaneWorkError> {
-        let _permit = self
-            .output_guard
-            .acquire()
-            .ok_or(V2LaneWorkError::RestartRequired)?;
+        let _permit = self.output_guard.acquire().ok_or(RestartRequired)?;
         finality_artifact
             .validate()
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            .map_err(|error| Persistence(error.to_string()))?;
         if finality_artifact.height_context != self.context {
-            return Err(V2LaneWorkError::Persistence(
-                "lane rollover finality authority differs from the frozen height context"
-                    .to_owned(),
+            return Err(persistence_error(
+                "lane rollover finality authority differs from the frozen height context",
             ));
         }
 
@@ -4278,20 +4323,18 @@ impl V2LaneWorkAdapter {
             .ok()
             .and_then(NonZeroUsize::new)
         else {
-            return Err(V2LaneWorkError::Persistence(
-                "lane rollover finality authority has an invalid zero height".to_owned(),
+            return Err(persistence_error(
+                "lane rollover finality authority has an invalid zero height",
             ));
         };
         let block = self.kura.get_block(height).ok_or_else(|| {
-            V2LaneWorkError::Persistence(
-                "lane rollover finality authority has no canonical block body".to_owned(),
-            )
+            persistence_error("lane rollover finality authority has no canonical block body")
         })?;
         if block.header().height().get() != finality_artifact.height
             || block.hash() != finality_artifact.block_hash
         {
-            return Err(V2LaneWorkError::Persistence(
-                "lane rollover finality authority differs from the canonical block body".to_owned(),
+            return Err(persistence_error(
+                "lane rollover finality authority differs from the canonical block body",
             ));
         }
         // This boundary audits canonical lane ownership, not the already
@@ -4306,48 +4349,42 @@ impl V2LaneWorkAdapter {
         if ownerships.len().saturating_add(autonomous_envelopes.len())
             > self.limits.session_capacity.get()
         {
-            return Err(V2LaneWorkError::Persistence(
-                "canonical lane payload exceeds the frozen session capacity".to_owned(),
+            return Err(persistence_error(
+                "canonical lane payload exceeds the frozen session capacity",
             ));
         }
         let mut winning_proposals = BTreeMap::new();
         for ownership in ownerships {
             let proposal = proposal_from_ownership(ownership, finality_artifact.block_hash)
                 .ok_or_else(|| {
-                    V2LaneWorkError::Persistence(
-                        "canonical lane ownership cannot reconstruct its exact proposal".to_owned(),
+                    persistence_error(
+                        "canonical lane ownership cannot reconstruct its exact proposal",
                     )
                 })?;
             if winning_proposals
                 .insert(proposal.proposal_hash, proposal)
                 .is_some()
             {
-                return Err(V2LaneWorkError::Persistence(
-                    "canonical lane payload contains a duplicate winning proposal".to_owned(),
+                return Err(persistence_error(
+                    "canonical lane payload contains a duplicate winning proposal",
                 ));
             }
         }
         let chain_id = self.context.chain_id.clone().into_inner();
         let chain_id_hash = Hash::new(chain_id.as_bytes());
         for envelope in autonomous_envelopes {
-            let payload = decode_autonomous_lane_payload_envelope(
+            let payload = anchored_autonomous_payload(
                 envelope,
                 chain_id_hash,
                 self.context.epoch,
+                LaneBlockProposalPayloadHintV1 {
+                    proposal_height: finality_artifact.height,
+                    proposal_view: block.header().view_change_index(),
+                    proposal_block_hash: finality_artifact.block_hash,
+                },
             )
-            .and_then(|payload| {
-                payload.attach_global_hint_exact(
-                    LaneBlockProposalPayloadHintV1 {
-                        proposal_height: finality_artifact.height,
-                        proposal_view: block.header().view_change_index(),
-                        proposal_block_hash: finality_artifact.block_hash,
-                    },
-                    chain_id_hash,
-                    self.context.epoch,
-                )
-            })
             .map_err(|error| {
-                V2LaneWorkError::Persistence(format!(
+                Persistence(format!(
                     "canonical autonomous lane anchor is invalid: {error}"
                 ))
             })?;
@@ -4356,8 +4393,8 @@ impl V2LaneWorkAdapter {
                 .insert(proposal.proposal_hash, proposal)
                 .is_some()
             {
-                return Err(V2LaneWorkError::Persistence(
-                    "canonical lane payload contains a duplicate autonomous proposal".to_owned(),
+                return Err(persistence_error(
+                    "canonical lane payload contains a duplicate autonomous proposal",
                 ));
             }
         }
@@ -4368,9 +4405,8 @@ impl V2LaneWorkAdapter {
             if winning_proposals.get(&proposal.proposal_hash) != Some(proposal)
                 || !retained_proposal_hashes.insert(proposal.proposal_hash)
             {
-                return Err(V2LaneWorkError::Persistence(
-                    "retained lane CommitQC is not an exact unique winner of the applied block"
-                        .to_owned(),
+                return Err(persistence_error(
+                    "retained lane CommitQC is not an exact unique winner of the applied block",
                 ));
             }
         }
@@ -4389,9 +4425,7 @@ impl V2LaneWorkAdapter {
                     descriptor.lane_block_height,
                 )
                 .ok_or_else(|| {
-                    V2LaneWorkError::Persistence(
-                        "retained lane CommitQC has no durable certified artifact".to_owned(),
-                    )
+                    persistence_error("retained lane CommitQC has no durable certified artifact")
                 })?;
             let autonomous_payload = self
                 .canonical_autonomous_anchor_matches_kura(proposal)
@@ -4415,16 +4449,15 @@ impl V2LaneWorkAdapter {
                             descriptor.lane_block_height,
                         )
                         .ok_or_else(|| {
-                            V2LaneWorkError::Persistence(
-                                "retained lane CommitQC has no durable application receipt"
-                                    .to_owned(),
+                            persistence_error(
+                                "retained lane CommitQC has no durable application receipt",
                             )
                         })?,
                 )
             };
             let Some(hint) = proposal.payload_block_hint else {
-                return Err(V2LaneWorkError::Persistence(
-                    "retained current-height lane CommitQC has no global block anchor".to_owned(),
+                return Err(persistence_error(
+                    "retained current-height lane CommitQC has no global block anchor",
                 ));
             };
             let retained = self
@@ -4436,7 +4469,7 @@ impl V2LaneWorkAdapter {
                 let pops = self.pops_for_lane_session(session);
                 let candidate = CertifiedLaneBlockArtifact::new(session.clone(), pops);
                 Kura::validate_certified_lane_block_artifact(&candidate).map_err(|message| {
-                    V2LaneWorkError::Persistence(format!(
+                    Persistence(format!(
                         "retained lane CommitQC output is invalid: {message}"
                     ))
                 })?;
@@ -4448,8 +4481,8 @@ impl V2LaneWorkAdapter {
                     && session.commit_qc.payload_availability_qc
                         == durable.commit_qc.payload_availability_qc;
                 if !same_commit_decision {
-                    return Err(V2LaneWorkError::Persistence(
-                        "retained lane CommitQC differs from the exact durable decision".to_owned(),
+                    return Err(persistence_error(
+                        "retained lane CommitQC differs from the exact durable decision",
                     ));
                 }
             }
@@ -4463,9 +4496,8 @@ impl V2LaneWorkAdapter {
                         || receipt.application_block_hash != finality_artifact.block_hash
                 })
             {
-                return Err(V2LaneWorkError::Persistence(
-                    "retained lane CommitQC is not bound to the exact applied global artifact"
-                        .to_owned(),
+                return Err(persistence_error(
+                    "retained lane CommitQC is not bound to the exact applied global artifact",
                 ));
             }
             let mut signer_pops = durable.signer_pops.clone();
@@ -4474,9 +4506,8 @@ impl V2LaneWorkAdapter {
             }
             let source = if let Some(payload) = autonomous_payload {
                 if payload.origin_proposal != *proposal {
-                    return Err(V2LaneWorkError::Persistence(
-                        "autonomous rollover payload differs from its certified proposal"
-                            .to_owned(),
+                    return Err(persistence_error(
+                        "autonomous rollover payload differs from its certified proposal",
                     ));
                 }
                 DurableLaneSessionSource::autonomous_certified(
@@ -4499,8 +4530,8 @@ impl V2LaneWorkAdapter {
                 .insert(proposal.proposal_hash, source)
                 .is_some()
             {
-                return Err(V2LaneWorkError::Persistence(
-                    "duplicate winning lane proposal in rollover authority".to_owned(),
+                return Err(persistence_error(
+                    "duplicate winning lane proposal in rollover authority",
                 ));
             }
         }
@@ -4528,7 +4559,7 @@ impl V2LaneWorkAdapter {
         let output_guard = Arc::clone(&self.output_guard);
         let Some(operation) = output_guard.begin_fail_stop_operation() else {
             self.historical_recovery_sessions.push_front(session);
-            return Err(V2LaneWorkError::RestartRequired);
+            return Err(RestartRequired);
         };
         let identity = match HistoricalRecoveryIdentity::from_proposal(&session.proposal) {
             Ok(identity) => identity,
@@ -4670,44 +4701,43 @@ impl V2LaneWorkAdapter {
         // Autonomous READY evidence already carries the complete historical
         // validator-set PoP vector. Project only the union of Prepare/Commit
         // signers so the certified artifact retains an exact, no-extras map.
-        let signer_pops = if let Some(availability) =
-            session.prepare_qc.payload_availability_qc.as_ref()
-        {
-            crate::lane_consensus::validate_lane_payload_availability_qc(availability).map_err(
-                |error| format!("historical autonomous READY signer PoPs are invalid: {error}"),
-            )?;
-            if availability.validator_set != session.prepare_qc.validator_set
-                || availability.validator_set != session.commit_qc.validator_set
-                || availability.validator_set_pops.len() != availability.validator_set.len()
-            {
-                return Err(
-                    "historical autonomous READY PoPs differ from the lane certificate roster"
-                        .to_owned(),
-                );
-            }
-            let mut pops = BTreeMap::new();
-            for qc in [&session.prepare_qc, &session.commit_qc] {
-                for (index, validator) in qc.validator_set.iter().enumerate() {
-                    if bitmap_selects(&qc.signers_bitmap, index) {
-                        let pop = availability
-                            .validator_set_pops
-                            .get(index)
-                            .ok_or_else(|| {
-                                "historical autonomous READY PoP index is missing".to_owned()
-                            })?
-                            .clone();
-                        pops.insert(validator.public_key().clone(), pop);
+        let signer_pops =
+            if let Some(availability) = session.prepare_qc.payload_availability_qc.as_ref() {
+                validate_lane_payload_availability_qc(availability).map_err(|error| {
+                    format!("historical autonomous READY signer PoPs are invalid: {error}")
+                })?;
+                if availability.validator_set != session.prepare_qc.validator_set
+                    || availability.validator_set != session.commit_qc.validator_set
+                    || availability.validator_set_pops.len() != availability.validator_set.len()
+                {
+                    return Err(
+                        "historical autonomous READY PoPs differ from the lane certificate roster"
+                            .to_owned(),
+                    );
+                }
+                let mut pops = BTreeMap::new();
+                for qc in [&session.prepare_qc, &session.commit_qc] {
+                    for (index, validator) in qc.validator_set.iter().enumerate() {
+                        if bitmap_selects(&qc.signers_bitmap, index) {
+                            let pop = availability
+                                .validator_set_pops
+                                .get(index)
+                                .ok_or_else(|| {
+                                    "historical autonomous READY PoP index is missing".to_owned()
+                                })?
+                                .clone();
+                            pops.insert(validator.public_key().clone(), pop);
+                        }
                     }
                 }
-            }
-            pops
-        } else {
-            // Ordinary lane certificates do not carry PoPs. This fallback is
-            // used only while constructing the first self-contained request;
-            // the result is immediately validated and thereafter retained in
-            // the request or certified Kura artifact.
-            self.pops_for_lane_session(session)
-        };
+                pops
+            } else {
+                // Ordinary lane certificates do not carry PoPs. This fallback is
+                // used only while constructing the first self-contained request;
+                // the result is immediately validated and thereafter retained in
+                // the request or certified Kura artifact.
+                self.pops_for_lane_session(session)
+            };
         let candidate = CertifiedLaneBlockArtifact::new(session.clone(), signer_pops.clone());
         Kura::validate_certified_lane_block_artifact(&candidate).map_err(|error| {
             format!("historical lane session lacks exact validated signer PoPs: {error}")
@@ -4724,9 +4754,7 @@ impl V2LaneWorkAdapter {
         let descriptor = &session.proposal.descriptor;
         if retry != HistoricalRecoveryRetry::LocalState
             && (!self.lane_route_active(
-                descriptor.lane_id,
-                descriptor.dataspace_id,
-                descriptor.lane_incarnation,
+                LaneIncarnation::from_descriptor(descriptor),
                 descriptor.proposal_height,
             ) || !self
                 .state
@@ -4734,17 +4762,15 @@ impl V2LaneWorkAdapter {
                     &session.proposal,
                 ))
         {
-            return Err(V2LaneWorkError::Persistence(
-                "refusing historical recovery request for a stale route, incarnation, or predecessor"
-                    .to_owned(),
+            return Err(persistence_error(
+                "refusing historical recovery request for a stale route, incarnation, or predecessor",
             ));
         }
         if retry == HistoricalRecoveryRetry::AuthenticatedLanePayload
             && !self.session_has_canonical_anchor(session)
         {
-            return Err(V2LaneWorkError::Persistence(
-                "refusing historical payload request without its exact committed global anchor"
-                    .to_owned(),
+            return Err(persistence_error(
+                "refusing historical payload request without its exact committed global anchor",
             ));
         }
         let (kind, peers) = match retry {
@@ -4756,7 +4782,7 @@ impl V2LaneWorkAdapter {
                 let Some(finality) = self
                     .kura
                     .v2_finality_artifact(identity.proposal_height)
-                    .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?
+                    .map_err(|error| Persistence(error.to_string()))?
                 else {
                     // The authenticated global synchronizer owns recovery when
                     // even the immutable proof is absent. Never issue an
@@ -4765,7 +4791,7 @@ impl V2LaneWorkAdapter {
                     return Ok(());
                 };
                 finality.verify().map_err(|error| {
-                    V2LaneWorkError::Persistence(format!(
+                    Persistence(format!(
                         "historical canonical-body finality is invalid: {error}"
                     ))
                 })?;
@@ -4777,9 +4803,8 @@ impl V2LaneWorkAdapter {
                             .payload_block_hint
                             .map_or(u64::MAX, |hint| hint.proposal_view)
                 {
-                    return Err(V2LaneWorkError::Persistence(
-                        "historical canonical-body finality conflicts with the lane anchor"
-                            .to_owned(),
+                    return Err(persistence_error(
+                        "historical canonical-body finality conflicts with the lane anchor",
                     ));
                 }
                 let peers = finality
@@ -4802,16 +4827,15 @@ impl V2LaneWorkAdapter {
             }
             HistoricalRecoveryRetry::AuthenticatedLanePayload => {
                 let Some(availability) = session.prepare_qc.payload_availability_qc.as_ref() else {
-                    return Err(V2LaneWorkError::Persistence(
-                        "historical autonomous payload wait has no READY certificate".to_owned(),
+                    return Err(persistence_error(
+                        "historical autonomous payload wait has no READY certificate",
                     ));
                 };
-                crate::lane_consensus::validate_lane_payload_availability_qc(availability)
-                    .map_err(|error| {
-                        V2LaneWorkError::Persistence(format!(
-                            "historical autonomous READY certificate is invalid: {error}"
-                        ))
-                    })?;
+                validate_lane_payload_availability_qc(availability).map_err(|error| {
+                    Persistence(format!(
+                        "historical autonomous READY certificate is invalid: {error}"
+                    ))
+                })?;
                 let peers = availability
                     .validator_set
                     .iter()
@@ -4847,8 +4871,8 @@ impl V2LaneWorkAdapter {
         let request_hash = HashOf::new(&request);
         let message = BlockMessage::LaneHistoricalRecoveryRequest(Box::new(request.clone()));
         if !self.historical_recovery_request_fits_frame(&request) {
-            return Err(V2LaneWorkError::Persistence(
-                "historical recovery request exceeds the authenticated frame bound".to_owned(),
+            return Err(persistence_error(
+                "historical recovery request exceeds the authenticated frame bound",
             ));
         }
 
@@ -4859,8 +4883,8 @@ impl V2LaneWorkAdapter {
         }
         if !self.historical_recovery_requests.contains_key(&identity) {
             if self.historical_recovery_requests.len() >= self.limits.session_capacity.get() {
-                return Err(V2LaneWorkError::Persistence(
-                    "historical recovery request capacity exhausted".to_owned(),
+                return Err(persistence_error(
+                    "historical recovery request capacity exhausted",
                 ));
             }
             if self
@@ -4868,8 +4892,8 @@ impl V2LaneWorkAdapter {
                 .insert(request_hash, identity)
                 .is_some()
             {
-                return Err(V2LaneWorkError::Persistence(
-                    "historical recovery request hash aliases another owner".to_owned(),
+                return Err(persistence_error(
+                    "historical recovery request hash aliases another owner",
                 ));
             }
             self.historical_recovery_requests.insert(
@@ -4918,9 +4942,7 @@ impl V2LaneWorkAdapter {
             .map_err(V2LaneWorkError::Persistence)?;
         let candidate = CertifiedLaneBlockArtifact::new(session.clone(), pops.clone());
         Kura::validate_certified_lane_block_artifact(&candidate).map_err(|message| {
-            V2LaneWorkError::Persistence(format!(
-                "historical lane certificate is invalid: {message}"
-            ))
+            Persistence(format!("historical lane certificate is invalid: {message}"))
         })?;
         if let Some(reason) = self.historical_proposal_anchor_wait(&session.proposal)? {
             return Ok(HistoricalRecoveryPersistence::Waiting(reason));
@@ -4932,8 +4954,7 @@ impl V2LaneWorkAdapter {
             let expected_epoch = if proposal_height == self.context.height {
                 self.context.epoch
             } else {
-                let world = self.state.world_view();
-                crate::sumeragi::epoch_for_height_from_world(&world, proposal_height)
+                self.epoch_for_height(proposal_height)
             };
             let recovered = match self.kura.recover_autonomous_lane_block_payload(
                 &session.proposal,
@@ -4959,9 +4980,8 @@ impl V2LaneWorkAdapter {
                                 HistoricalRecoveryWaitReason::AutonomousPayloadPending,
                             ));
                         }
-                        return Err(V2LaneWorkError::Persistence(
-                            "historical autonomous certificate is absent from its canonical carrier"
-                                .to_owned(),
+                        return Err(persistence_error(
+                            "historical autonomous certificate is absent from its canonical carrier",
                         ));
                     };
                     // A pure autonomous carrier authenticates the complete
@@ -4973,7 +4993,7 @@ impl V2LaneWorkAdapter {
                             self.native_chain_id_hash(),
                             expected_epoch,
                         )
-                        .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+                        .map_err(|error| Persistence(error.to_string()))?;
                     self.kura.recover_autonomous_lane_block_payload(
                         &session.proposal,
                         self.native_chain_id_hash(),
@@ -4997,7 +5017,7 @@ impl V2LaneWorkAdapter {
                 ));
             }
             Err(availability) => {
-                return Err(V2LaneWorkError::Persistence(format!(
+                return Err(Persistence(format!(
                     "historical lane certificate is anchored to invalid payload: {availability:?}"
                 )));
             }
@@ -5009,14 +5029,14 @@ impl V2LaneWorkAdapter {
         if !self.session_has_canonical_anchor(session)
             || !self.proposal_anchor_is_committed_in_state(&session.proposal)
         {
-            return Err(V2LaneWorkError::Persistence(
-                "historical lane payload differs from its committed canonical anchor".to_owned(),
+            return Err(persistence_error(
+                "historical lane payload differs from its committed canonical anchor",
             ));
         }
         if let Some(expected_epoch) = autonomous_epoch {
             self.kura
                 .persist_lane_block_execution_input(&recovered_payload)
-                .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+                .map_err(|error| Persistence(error.to_string()))?;
             self.kura
                 .persist_lane_payload_availability_certificate(
                     session.proposal.descriptor.lane_id,
@@ -5027,7 +5047,7 @@ impl V2LaneWorkAdapter {
                     self.native_chain_id_hash(),
                     expected_epoch,
                 )
-                .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+                .map_err(|error| Persistence(error.to_string()))?;
         }
         let descriptor = &session.proposal.descriptor;
         let durable = self
@@ -5065,7 +5085,7 @@ impl V2LaneWorkAdapter {
         let receipt_persisted = self
             .kura
             .persist_lane_block_application_receipt_if_ready(&durable_proposal)
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            .map_err(|error| Persistence(error.to_string()))?;
         if !receipt_persisted {
             let reason = match self.kura.lane_block_payload_availability(&durable_proposal) {
                 LaneBlockPayloadAvailability::MissingProposalBlock => {
@@ -5075,7 +5095,7 @@ impl V2LaneWorkAdapter {
                     HistoricalRecoveryWaitReason::CanonicalResultsPending
                 }
                 availability => {
-                    return Err(V2LaneWorkError::Persistence(format!(
+                    return Err(Persistence(format!(
                         "historical lane application evidence is immutably invalid: {availability:?}"
                     )));
                 }
@@ -5091,27 +5111,20 @@ impl V2LaneWorkAdapter {
         expected_epoch: u64,
     ) -> Result<(Option<LaneExecutablePayloadV1>, bool), V2LaneWorkError> {
         let hint = proposal.payload_block_hint.ok_or_else(|| {
-            V2LaneWorkError::Persistence(
-                "historical autonomous certificate has no canonical proposal hint".to_owned(),
-            )
+            persistence_error("historical autonomous certificate has no canonical proposal hint")
         })?;
         let height = usize::try_from(hint.proposal_height)
             .ok()
             .and_then(NonZeroUsize::new)
             .ok_or_else(|| {
-                V2LaneWorkError::Persistence(
-                    "historical autonomous proposal height is not representable".to_owned(),
-                )
+                persistence_error("historical autonomous proposal height is not representable")
             })?;
         let block = self.kura.get_block(height).ok_or_else(|| {
-            V2LaneWorkError::Persistence(
-                "historical autonomous carrier disappeared after anchor validation".to_owned(),
-            )
+            persistence_error("historical autonomous carrier disappeared after anchor validation")
         })?;
         let bundle = block.execution_context().ok_or_else(|| {
-            V2LaneWorkError::Persistence(
-                "historical autonomous certificate names a carrier without execution context"
-                    .to_owned(),
+            persistence_error(
+                "historical autonomous certificate names a carrier without execution context",
             )
         })?;
         if bundle
@@ -5120,8 +5133,8 @@ impl V2LaneWorkAdapter {
             .saturating_add(bundle.autonomous_lane_payloads.len())
             > self.limits.session_capacity.get()
         {
-            return Err(V2LaneWorkError::Persistence(
-                "historical autonomous carrier exceeds the frozen lane-session bound".to_owned(),
+            return Err(persistence_error(
+                "historical autonomous carrier exceeds the frozen lane-session bound",
             ));
         }
 
@@ -5132,12 +5145,9 @@ impl V2LaneWorkAdapter {
         let mut exact = None;
         for envelope in &bundle.autonomous_lane_payloads {
             let payload =
-                decode_autonomous_lane_payload_envelope(envelope, chain_id_hash, expected_epoch)
-                    .and_then(|payload| {
-                        payload.attach_global_hint_exact(hint, chain_id_hash, expected_epoch)
-                    })
+                anchored_autonomous_payload(envelope, chain_id_hash, expected_epoch, hint)
                     .map_err(|error| {
-                        V2LaneWorkError::Persistence(format!(
+                        Persistence(format!(
                             "historical autonomous carrier contains an invalid payload: {error}"
                         ))
                     })?;
@@ -5145,8 +5155,8 @@ impl V2LaneWorkAdapter {
                 continue;
             }
             if exact.replace(payload).is_some() {
-                return Err(V2LaneWorkError::Persistence(
-                    "historical autonomous carrier contains duplicate exact payloads".to_owned(),
+                return Err(persistence_error(
+                    "historical autonomous carrier contains duplicate exact payloads",
                 ));
             }
         }
@@ -5157,9 +5167,7 @@ impl V2LaneWorkAdapter {
     /// finalized at this height.
     pub(crate) fn prune_finalized_merge_sidecars(&mut self) -> Result<(), V2LaneWorkError> {
         let output_guard = Arc::clone(&self.output_guard);
-        let operation = output_guard
-            .begin_fail_stop_operation()
-            .ok_or(V2LaneWorkError::RestartRequired)?;
+        let operation = begin_fail_stop(&output_guard)?;
         #[cfg(test)]
         if let Some(pause) = &self.persistence_pause {
             let _ = pause.entered.send(());
@@ -5167,17 +5175,17 @@ impl V2LaneWorkAdapter {
         }
         #[cfg(test)]
         if let Some(reason) = self.persistence_failure.take() {
-            return Err(V2LaneWorkError::Persistence(reason));
+            return Err(Persistence(reason));
         }
         self.merge_entries.clear();
         self.merge_claims.clear();
         self.purge_queued_merge_broadcasts();
         self.merge_sidecars
             .retain_pending_blocks(&BTreeSet::new(), self.context.height)
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            .map_err(|error| Persistence(error.to_string()))?;
         self.kura
             .prune_finalized_pending_certified_merge_entries(self.context.height)
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            .map_err(|error| Persistence(error.to_string()))?;
         operation.complete();
         Ok(())
     }
@@ -5193,28 +5201,28 @@ impl V2LaneWorkAdapter {
             return Ok(None);
         }
         let Some(hint) = proposal.payload_block_hint else {
-            return Err(V2LaneWorkError::Persistence(
-                "historical lane certificate has no canonical proposal hint".to_owned(),
+            return Err(persistence_error(
+                "historical lane certificate has no canonical proposal hint",
             ));
         };
         if hint.proposal_height != proposal.descriptor.proposal_height || hint.proposal_height == 0
         {
-            return Err(V2LaneWorkError::Persistence(
-                "historical lane certificate has an invalid canonical proposal height".to_owned(),
+            return Err(persistence_error(
+                "historical lane certificate has an invalid canonical proposal height",
             ));
         }
         let Some(height) = usize::try_from(hint.proposal_height)
             .ok()
             .and_then(NonZeroUsize::new)
         else {
-            return Err(V2LaneWorkError::Persistence(
-                "historical lane certificate proposal height is not representable".to_owned(),
+            return Err(persistence_error(
+                "historical lane certificate proposal height is not representable",
             ));
         };
 
         let committed_height = u64::try_from(self.state.committed_height()).map_err(|_| {
-            V2LaneWorkError::Persistence(
-                "committed State height is not representable during historical recovery".to_owned(),
+            persistence_error(
+                "committed State height is not representable during historical recovery",
             )
         })?;
         let Some(committed_hash) = self
@@ -5224,22 +5232,21 @@ impl V2LaneWorkAdapter {
             if committed_height < hint.proposal_height {
                 return Ok(Some(HistoricalRecoveryWaitReason::StateCommitPending));
             }
-            return Err(V2LaneWorkError::Persistence(
-                "committed State is missing a historical block identity".to_owned(),
+            return Err(persistence_error(
+                "committed State is missing a historical block identity",
             ));
         };
         if committed_hash != hint.proposal_block_hash {
-            return Err(V2LaneWorkError::Persistence(
-                "historical lane certificate conflicts with committed State".to_owned(),
+            return Err(persistence_error(
+                "historical lane certificate conflicts with committed State",
             ));
         }
 
         match self.kura.get_durable_block_hash(height) {
             Some(hash) if hash == hint.proposal_block_hash => {}
             Some(_) => {
-                return Err(V2LaneWorkError::Persistence(
-                    "historical lane certificate conflicts with Kura's canonical hash journal"
-                        .to_owned(),
+                return Err(persistence_error(
+                    "historical lane certificate conflicts with Kura's canonical hash journal",
                 ));
             }
             None => {
@@ -5253,9 +5260,8 @@ impl V2LaneWorkAdapter {
             || block.hash() != hint.proposal_block_hash
             || block.header().view_change_index() != hint.proposal_view
         {
-            return Err(V2LaneWorkError::Persistence(
-                "historical lane certificate conflicts with the canonical Kura block body"
-                    .to_owned(),
+            return Err(persistence_error(
+                "historical lane certificate conflicts with the canonical Kura block body",
             ));
         }
         Ok(None)
@@ -5294,19 +5300,14 @@ impl V2LaneWorkAdapter {
                 proposal_from_ownership(ownership, block.hash()).as_ref() == Some(proposal)
             })
             .count();
-        let expected_epoch = {
-            let world = self.state.world_view();
-            crate::sumeragi::epoch_for_height_from_world(&world, hint.proposal_height)
-        };
+        let expected_epoch = self.epoch_for_height(hint.proposal_height);
         for envelope in &bundle.autonomous_lane_payloads {
-            let Ok(payload) = decode_autonomous_lane_payload_envelope(
+            let Ok(payload) = anchored_autonomous_payload(
                 envelope,
                 self.native_chain_id_hash(),
                 expected_epoch,
-            )
-            .and_then(|payload| {
-                payload.attach_global_hint_exact(hint, self.native_chain_id_hash(), expected_epoch)
-            }) else {
+                hint,
+            ) else {
                 return false;
             };
             if payload.origin_proposal == *proposal {
@@ -5331,18 +5332,7 @@ impl V2LaneWorkAdapter {
         let Some(hint) = proposal.payload_block_hint else {
             return false;
         };
-        let Some(height) = usize::try_from(hint.proposal_height)
-            .ok()
-            .and_then(NonZeroUsize::new)
-        else {
-            return false;
-        };
-        let Some(block) = self.kura.get_block(height) else {
-            return false;
-        };
         if hint.proposal_height != proposal.descriptor.proposal_height
-            || block.hash() != hint.proposal_block_hash
-            || block.header().view_change_index() != hint.proposal_view
             || self
                 .state
                 .committed_block_hash_at_height(hint.proposal_height)
@@ -5350,6 +5340,9 @@ impl V2LaneWorkAdapter {
         {
             return false;
         }
+        let Some(block) = self.kura_block_for_payload_hint(hint) else {
+            return false;
+        };
         if let Some(anchor) = self.canonical_anchor_for_proposal(proposal) {
             return hint.proposal_block_hash == anchor.proposal_block_hash
                 && hint.proposal_view == anchor.ownership.proposal_view
@@ -5363,6 +5356,19 @@ impl V2LaneWorkAdapter {
         self.canonical_autonomous_anchor_matches_kura(proposal)
     }
 
+    fn kura_block_for_payload_hint(
+        &self,
+        hint: LaneBlockProposalPayloadHintV1,
+    ) -> Option<Arc<SignedBlock>> {
+        let height = usize::try_from(hint.proposal_height)
+            .ok()
+            .and_then(NonZeroUsize::new)?;
+        let block = self.kura.get_block(height)?;
+        (block.hash() == hint.proposal_block_hash
+            && block.header().view_change_index() == hint.proposal_view)
+            .then_some(block)
+    }
+
     /// Consume the exact fair-ingress carrier while accepting a lane message.
     ///
     /// Missing, altered, or route-inconsistent ownership fails closed at this
@@ -5373,7 +5379,7 @@ impl V2LaneWorkAdapter {
         active_view: wire::View,
     ) -> V2LaneIngressOutcome {
         let Some(ingress_ownership) = inbound.take_ingress_ownership() else {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         };
         self.accept_lane_message_owned(inbound, Some(ingress_ownership), active_view)
     }
@@ -5399,7 +5405,7 @@ impl V2LaneWorkAdapter {
     ) -> V2LaneIngressOutcome {
         let output_guard = Arc::clone(&self.output_guard);
         let Some(_permit) = output_guard.acquire() else {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         };
         let (message, sender, reply_routes) = inbound.into_message_sender_and_reply_routes();
         if ingress_ownership.as_ref().is_some_and(|ownership| {
@@ -5408,14 +5414,14 @@ impl V2LaneWorkAdapter {
                 || !ownership.matches_semantic_origin(sender.as_ref())
                 || !ownership.matches_reply_routes(reply_routes.as_ref())
         }) {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         if self.decision_pending()
             && let BlockMessage::LaneBlockProposal(proposal) = &message
             && proposal.descriptor.proposal_height >= self.context.height
             && !self.proposal_is_bound_to_decided_carrier(proposal)
         {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         if let BlockMessage::LaneBlockProposal(proposal) = &message
             && let Some(outcome) = self.serve_durable_lane_certificate(
@@ -5428,7 +5434,7 @@ impl V2LaneWorkAdapter {
             return outcome;
         }
         if self.decision_pending() && !self.lane_message_is_allowed_after_decision(&message) {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         let outcome = match message {
             BlockMessage::LaneBlockProposal(proposal) => {
@@ -5455,9 +5461,9 @@ impl V2LaneWorkAdapter {
             BlockMessage::LaneHistoricalRecoveryResponse(response) => {
                 self.accept_historical_recovery_response(*response, sender.as_ref())
             }
-            _ => V2LaneIngressOutcome::Rejected,
+            _ => Rejected,
         };
-        if outcome != V2LaneIngressOutcome::Rejected {
+        if outcome != Rejected {
             self.drive_lane_sessions();
         }
         outcome
@@ -5486,22 +5492,7 @@ impl V2LaneWorkAdapter {
                 // proposal proven by the canonical Kura envelope.
                 || (self.decision_pending()
                     && self.proposal_is_bound_to_decided_carrier(proposal)))
-            && self.qc_mode_tag_matches_context(
-                &descriptor.qc_mode_tag,
-                descriptor.lane_id,
-                descriptor.dataspace_id,
-            )
-            && self.lane_route_active(
-                descriptor.lane_id,
-                descriptor.dataspace_id,
-                descriptor.lane_incarnation,
-                descriptor.proposal_height,
-            )
-            && self.expected_lane_validators(descriptor.lane_id, descriptor.proposal_height)
-                == Some(descriptor.validator_set.clone())
-            && self
-                .state
-                .certified_lane_block_predecessor_is_applied_or_snapshot_anchored_cached(proposal)
+            && self.autonomous_origin_route_matches_context(proposal)
     }
 
     fn unanchored_autonomous_origin_matches_context(&self, proposal: &LaneBlockProposalV1) -> bool {
@@ -5510,19 +5501,22 @@ impl V2LaneWorkAdapter {
             && validate_lane_block_proposal(proposal).is_ok()
             && descriptor.proposal_height == self.context.height
             && descriptor.lane_block_view == 0
-            && self.qc_mode_tag_matches_context(
-                &descriptor.qc_mode_tag,
-                descriptor.lane_id,
-                descriptor.dataspace_id,
-            )
-            && self.lane_route_active(
-                descriptor.lane_id,
-                descriptor.dataspace_id,
-                descriptor.lane_incarnation,
-                descriptor.proposal_height,
-            )
-            && self.expected_lane_validators(descriptor.lane_id, descriptor.proposal_height)
-                == Some(descriptor.validator_set.clone())
+            && self.autonomous_origin_route_matches_context(proposal)
+    }
+
+    fn autonomous_origin_route_matches_context(&self, proposal: &LaneBlockProposalV1) -> bool {
+        let descriptor = &proposal.descriptor;
+        self.qc_mode_tag_matches_context(
+            &descriptor.qc_mode_tag,
+            descriptor.lane_id,
+            descriptor.dataspace_id,
+        ) && self.lane_route_active(
+            LaneIncarnation::from_descriptor(descriptor),
+            descriptor.proposal_height,
+        ) && self
+            .expected_lane_validators(descriptor.lane_id, descriptor.proposal_height)
+            .as_deref()
+            == Some(descriptor.validator_set.as_slice())
             && self
                 .state
                 .certified_lane_block_predecessor_is_applied_or_snapshot_anchored_cached(proposal)
@@ -5725,18 +5719,6 @@ impl V2LaneWorkAdapter {
             .is_some()
     }
 
-    fn lane_ready_session_key(proposal: &LaneBlockProposalV1) -> LaneBlockSessionKey {
-        let descriptor = &proposal.descriptor;
-        LaneBlockSessionKey {
-            lane_id: descriptor.lane_id,
-            dataspace_id: descriptor.dataspace_id,
-            lane_incarnation: descriptor.lane_incarnation,
-            lane_block_height: descriptor.lane_block_height,
-            lane_block_view: descriptor.lane_block_view,
-            proposal_hash: proposal.proposal_hash,
-        }
-    }
-
     fn prune_lane_ready_authorizations(&mut self) {
         let lane_sessions = &self.lane_sessions;
         self.lane_ready_authorizations
@@ -5752,23 +5734,15 @@ impl V2LaneWorkAdapter {
         proposal: &LaneBlockProposalV1,
         height_context_id: wire::HeightContextId,
     ) -> Result<(), String> {
-        let availability = lane_payload_availability_body(
-            payload,
-            proposal,
-            payload.chain_id_hash,
-            payload.epoch,
-        )
-        .map_err(|error| format!("failed to derive autonomous READY body: {error}"))?;
+        let availability =
+            lane_payload_availability_body(payload, proposal, payload.chain_id_hash, payload.epoch)
+                .map_err(|error| format!("failed to derive autonomous READY body: {error}"))?;
         self.prune_lane_ready_authorizations();
-        let key = Self::lane_ready_session_key(proposal);
+        let key = lane_session_key(proposal);
         let local_can_sign = self.voting_enabled
             && self.local_peer.public_key().try_algorithm().ok() == Some(Algorithm::BlsNormal)
-            && proposal
-                .descriptor
-                .validator_set
-                .contains(&self.local_peer);
-        let authorization = if local_can_sign
-            && !self.lane_ready_authorizations.contains_key(&key)
+            && proposal.descriptor.validator_set.contains(&self.local_peer);
+        let authorization = if local_can_sign && !self.lane_ready_authorizations.contains_key(&key)
         {
             Some(
                 self.kura
@@ -5797,8 +5771,7 @@ impl V2LaneWorkAdapter {
         {
             if !self.lane_ready_authorizations.contains_key(&key) {
                 let authorization = authorization.ok_or_else(|| {
-                    "local autonomous READY vote lacks durable execution-input authority"
-                        .to_owned()
+                    "local autonomous READY vote lacks durable execution-input authority".to_owned()
                 })?;
                 if self.lane_ready_authorizations.len() >= self.limits.session_capacity.get() {
                     return Err(
@@ -5891,15 +5864,14 @@ impl V2LaneWorkAdapter {
             || payload
                 .validate(self.native_chain_id_hash(), self.context.epoch)
                 .is_err()
-            || self.expected_autonomous_lane_author(&payload.origin_proposal)
-                != Some(&payload.producer)
+            || lane_proposal_author(&payload.origin_proposal) != Some(&payload.producer)
             || !self.autonomous_reservation_keys_are_canonical(
                 &payload.origin_proposal,
                 &payload.producer,
                 &payload.reservation_keys,
             )
         {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
 
         let key = AutonomousLanePayloadKey::from(&payload.origin_proposal);
@@ -5912,13 +5884,13 @@ impl V2LaneWorkAdapter {
                     .get(&key)
                     .is_some_and(|existing| existing != &payload)
             {
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             }
             if let Some(existing) = self.pending_autonomous_anchor_payloads.get(&key) {
                 return if existing == &payload {
-                    V2LaneIngressOutcome::Duplicate
+                    Duplicate
                 } else {
-                    V2LaneIngressOutcome::Rejected
+                    Rejected
                 };
             }
             if self
@@ -5927,19 +5899,19 @@ impl V2LaneWorkAdapter {
                 .saturating_add(self.autonomous_payloads.len())
                 >= self.limits.session_capacity.get()
             {
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             }
             self.pending_autonomous_anchor_payloads.insert(key, payload);
-            return V2LaneIngressOutcome::Inserted;
+            return Inserted;
         }
         if !self.autonomous_origin_matches_context(&payload.origin_proposal, active_view) {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         let outcome = if let Some(existing) = self.autonomous_payloads.get(&key) {
             if existing != &payload {
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             }
-            V2LaneIngressOutcome::Duplicate
+            Duplicate
         } else {
             if self
                 .pending_autonomous_anchor_payloads
@@ -5947,13 +5919,13 @@ impl V2LaneWorkAdapter {
                 .saturating_add(self.autonomous_payloads.len())
                 >= self.limits.session_capacity.get()
             {
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             }
             self.autonomous_payload_views
                 .insert(key, payload.origin_proposal.descriptor.lane_block_view);
             self.autonomous_payloads.insert(key, payload.clone());
             self.autonomous_payload_order.push_back(key);
-            V2LaneIngressOutcome::Inserted
+            Inserted
         };
         if self.proposal_body_available(&payload.origin_proposal) {
             let durable = self
@@ -5969,7 +5941,7 @@ impl V2LaneWorkAdapter {
                     "autonomous payload durability failed; closing consensus output"
                 );
                 self.output_guard.close_admission_for_restart();
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             }
         }
         outcome
@@ -5977,7 +5949,7 @@ impl V2LaneWorkAdapter {
 
     fn autonomous_new_view_transition_is_current(
         &self,
-        body: &crate::lane_consensus::LaneBlockNewViewBodyV1,
+        body: &LaneBlockNewViewBodyV1,
         active_view: wire::View,
     ) -> bool {
         if body.chain_id_hash != self.native_chain_id_hash()
@@ -5985,9 +5957,7 @@ impl V2LaneWorkAdapter {
             || body.proposal_height != self.context.height
             || !self.qc_mode_tag_matches_context(&body.qc_mode_tag, body.lane_id, body.dataspace_id)
             || !self.lane_route_active(
-                body.lane_id,
-                body.dataspace_id,
-                body.lane_incarnation,
+                LaneIncarnation::new(body.lane_id, body.dataspace_id, body.lane_incarnation),
                 body.proposal_height,
             )
         {
@@ -6027,7 +5997,7 @@ impl V2LaneWorkAdapter {
         if durable_payload != *payload || source.descriptor.lane_block_view != body.from_view {
             return false;
         }
-        crate::lane_consensus::LaneBlockNewViewBodyV1::for_transition(
+        LaneBlockNewViewBodyV1::for_transition(
             &source,
             &durable_payload,
             body.target_view,
@@ -6039,7 +6009,7 @@ impl V2LaneWorkAdapter {
 
     fn pops_for_autonomous_new_view(
         &self,
-        certificate: &crate::lane_consensus::LaneBlockNewViewCertificateV1,
+        certificate: &LaneBlockNewViewCertificateV1,
     ) -> Option<BTreeMap<PublicKey, Vec<u8>>> {
         let aligned_pops = match pinned_autoscale_validator_pops_for_set(
             &self.state,
@@ -6071,12 +6041,7 @@ impl V2LaneWorkAdapter {
                 .iter()
                 .zip(aligned_pops)
                 .enumerate()
-                .filter(|(index, _)| {
-                    certificate
-                        .signers_bitmap
-                        .get(index / 8)
-                        .is_some_and(|byte| byte & (1_u8 << (index % 8)) != 0)
-                })
+                .filter(|(index, _)| bitmap_selects(&certificate.signers_bitmap, *index))
                 .map(|(_, (peer, pop))| (peer.public_key().clone(), pop))
                 .collect(),
         )
@@ -6084,34 +6049,27 @@ impl V2LaneWorkAdapter {
 
     fn persist_and_install_autonomous_new_view_certificate(
         &mut self,
-        certificate: crate::lane_consensus::LaneBlockNewViewCertificateV1,
+        certificate: LaneBlockNewViewCertificateV1,
         signer_pops: BTreeMap<PublicKey, Vec<u8>>,
         next_certificates: LaneBlockNewViewCertificateCache,
         active_view: wire::View,
         installed_at: Instant,
     ) -> Result<(), V2LaneWorkError> {
         if !self.autonomous_new_view_transition_is_current(&certificate.body, active_view)
-            || crate::lane_consensus::validate_lane_block_new_view_certificate(
-                &certificate,
-                &signer_pops,
-            )
-            .is_err()
+            || validate_lane_block_new_view_certificate(&certificate, &signer_pops).is_err()
         {
-            return Err(V2LaneWorkError::InvalidContext(
-                "autonomous NewView certificate no longer extends the exact current cursor"
-                    .to_owned(),
+            return Err(invalid_context_error(
+                "autonomous NewView certificate no longer extends the exact current cursor",
             ));
         }
         let key = AutonomousLanePayloadKey::from(&certificate.body);
         let Some(expected_payload) = self.autonomous_payloads.get(&key).cloned() else {
-            return Err(V2LaneWorkError::InvalidContext(
-                "autonomous NewView certificate has no retained executable payload".to_owned(),
+            return Err(invalid_context_error(
+                "autonomous NewView certificate has no retained executable payload",
             ));
         };
         let output_guard = Arc::clone(&self.output_guard);
-        let operation = output_guard
-            .begin_fail_stop_operation()
-            .ok_or(V2LaneWorkError::RestartRequired)?;
+        let operation = begin_fail_stop(&output_guard)?;
         let (durable_payload, durable_source) = self
             .kura
             .current_autonomous_lane_payload(
@@ -6121,28 +6079,24 @@ impl V2LaneWorkAdapter {
                 self.context.epoch,
             )
             .ok_or_else(|| {
-                V2LaneWorkError::Persistence(
-                    "missing or invalid durable autonomous payload at NewView installation"
-                        .to_owned(),
+                persistence_error(
+                    "missing or invalid durable autonomous payload at NewView installation",
                 )
             })?;
         if durable_payload != expected_payload
             || durable_source.descriptor.lane_block_view != certificate.body.from_view
         {
-            return Err(V2LaneWorkError::Persistence(
-                "durable autonomous NewView cursor differs from the validated live transition"
-                    .to_owned(),
+            return Err(persistence_error(
+                "durable autonomous NewView cursor differs from the validated live transition",
             ));
         }
-        let expected_target = crate::lane_consensus::retarget_lane_block_proposal_view(
-            &durable_source,
-            certificate.body.target_view,
-        )
-        .map_err(|error| {
-            V2LaneWorkError::Persistence(format!(
-                "failed to derive durable autonomous NewView target: {error}"
-            ))
-        })?;
+        let expected_target =
+            retarget_lane_block_proposal_view(&durable_source, certificate.body.target_view)
+                .map_err(|error| {
+                    Persistence(format!(
+                        "failed to derive durable autonomous NewView target: {error}"
+                    ))
+                })?;
         let target = self
             .kura
             .persist_lane_new_view_certificate(
@@ -6155,11 +6109,10 @@ impl V2LaneWorkAdapter {
                 self.native_chain_id_hash(),
                 self.context.epoch,
             )
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            .map_err(|error| Persistence(error.to_string()))?;
         if target != expected_target {
-            return Err(V2LaneWorkError::Persistence(
-                "persisted autonomous NewView target differs from the deterministic cursor"
-                    .to_owned(),
+            return Err(persistence_error(
+                "persisted autonomous NewView target differs from the deterministic cursor",
             ));
         }
 
@@ -6191,43 +6144,43 @@ impl V2LaneWorkAdapter {
 
     fn try_insert_autonomous_new_view_vote(
         &mut self,
-        vote: crate::lane_consensus::LaneBlockNewViewVoteV1,
+        vote: LaneBlockNewViewVoteV1,
         sender: Option<&PeerId>,
         active_view: wire::View,
         observed_at: Instant,
     ) -> Result<V2LaneIngressOutcome, V2LaneWorkError> {
         if sender != Some(&vote.signer) {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         }
         let Some(validators) =
             self.expected_lane_validators(vote.body.lane_id, vote.body.proposal_height)
         else {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         };
         if !validators.contains(&vote.signer) {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         }
         if self.autonomous_new_view_votes.contains(&vote) {
-            return Ok(V2LaneIngressOutcome::Duplicate);
+            return Ok(Duplicate);
         }
         if !self.autonomous_new_view_transition_is_current(&vote.body, active_view) {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         }
 
         let mut next_votes = self.autonomous_new_view_votes.clone();
         let Ok((outcome, certificate)) = next_votes.insert_and_maybe_seal(vote, &validators) else {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         };
         if let Some(certificate) = certificate {
             let Some(pops) = self.pops_for_autonomous_new_view(&certificate) else {
-                return Ok(V2LaneIngressOutcome::Rejected);
+                return Ok(Rejected);
             };
             let mut next_certificates = self.autonomous_new_view_certificates.clone();
             if next_certificates
                 .insert(certificate.clone(), &pops)
                 .is_err()
             {
-                return Ok(V2LaneIngressOutcome::Rejected);
+                return Ok(Rejected);
             }
             self.persist_and_install_autonomous_new_view_certificate(
                 certificate,
@@ -6239,14 +6192,14 @@ impl V2LaneWorkAdapter {
         }
         self.autonomous_new_view_votes = next_votes;
         Ok(match outcome {
-            LaneBlockNewViewCacheOutcome::Inserted => V2LaneIngressOutcome::Inserted,
-            LaneBlockNewViewCacheOutcome::Duplicate => V2LaneIngressOutcome::Duplicate,
+            LaneBlockNewViewCacheOutcome::Inserted => Inserted,
+            LaneBlockNewViewCacheOutcome::Duplicate => Duplicate,
         })
     }
 
     fn insert_autonomous_new_view_vote(
         &mut self,
-        vote: crate::lane_consensus::LaneBlockNewViewVoteV1,
+        vote: LaneBlockNewViewVoteV1,
         sender: Option<&PeerId>,
         active_view: wire::View,
     ) -> V2LaneIngressOutcome {
@@ -6258,14 +6211,14 @@ impl V2LaneWorkAdapter {
                     height = self.context.height,
                     "failed to durably install an autonomous NewView certificate"
                 );
-                V2LaneIngressOutcome::Rejected
+                Rejected
             }
         }
     }
 
     fn try_insert_autonomous_new_view_certificate(
         &mut self,
-        certificate: crate::lane_consensus::LaneBlockNewViewCertificateV1,
+        certificate: LaneBlockNewViewCertificateV1,
         sender: Option<&PeerId>,
         active_view: wire::View,
         observed_at: Instant,
@@ -6275,21 +6228,19 @@ impl V2LaneWorkAdapter {
         if !sender.is_some_and(|sender| certificate.validator_set.contains(sender))
             || expected_validators != Some(certificate.validator_set.clone())
         {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         }
         let Some(pops) = self.pops_for_autonomous_new_view(&certificate) else {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         };
-        if crate::lane_consensus::validate_lane_block_new_view_certificate(&certificate, &pops)
-            .is_err()
-        {
-            return Ok(V2LaneIngressOutcome::Rejected);
+        if validate_lane_block_new_view_certificate(&certificate, &pops).is_err() {
+            return Ok(Rejected);
         }
         if self.autonomous_new_view_certificates.contains(&certificate) {
-            return Ok(V2LaneIngressOutcome::Duplicate);
+            return Ok(Duplicate);
         }
         if !self.autonomous_new_view_transition_is_current(&certificate.body, active_view) {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         }
         let mut next = self.autonomous_new_view_certificates.clone();
         match next.insert(certificate.clone(), &pops) {
@@ -6301,16 +6252,16 @@ impl V2LaneWorkAdapter {
                     active_view,
                     observed_at,
                 )?;
-                Ok(V2LaneIngressOutcome::Inserted)
+                Ok(Inserted)
             }
-            Ok(LaneBlockNewViewCacheOutcome::Duplicate) => Ok(V2LaneIngressOutcome::Duplicate),
-            Err(_) => Ok(V2LaneIngressOutcome::Rejected),
+            Ok(LaneBlockNewViewCacheOutcome::Duplicate) => Ok(Duplicate),
+            Err(_) => Ok(Rejected),
         }
     }
 
     fn insert_autonomous_new_view_certificate(
         &mut self,
-        certificate: crate::lane_consensus::LaneBlockNewViewCertificateV1,
+        certificate: LaneBlockNewViewCertificateV1,
         sender: Option<&PeerId>,
         active_view: wire::View,
     ) -> V2LaneIngressOutcome {
@@ -6327,7 +6278,7 @@ impl V2LaneWorkAdapter {
                     height = self.context.height,
                     "failed to durably install a received autonomous NewView certificate"
                 );
-                V2LaneIngressOutcome::Rejected
+                Rejected
             }
         }
     }
@@ -6347,15 +6298,15 @@ impl V2LaneWorkAdapter {
     ) -> Option<V2LaneIngressOutcome> {
         let sender = sender?;
         let Some(reply_routes) = reply_routes else {
-            return Some(V2LaneIngressOutcome::Rejected);
+            return Some(Rejected);
         };
         if !reply_routes_are_live_for_peer(&reply_routes, sender) {
-            return Some(V2LaneIngressOutcome::Rejected);
+            return Some(Rejected);
         }
         let certificate = match self.reconstruct_durable_lane_certificate(proposal, sender) {
             Ok(Some(certificate)) => certificate,
             Ok(None) => return None,
-            Err(()) => return Some(V2LaneIngressOutcome::Rejected),
+            Err(()) => return Some(Rejected),
         };
         let queued = self.push_effect(V2LaneWorkEffect::PostDurableLaneCertificate {
             peer: sender.clone(),
@@ -6363,11 +6314,7 @@ impl V2LaneWorkAdapter {
             ingress_ownership,
             certificate,
         });
-        Some(if queued {
-            V2LaneIngressOutcome::Inserted
-        } else {
-            V2LaneIngressOutcome::Duplicate
-        })
+        Some(V2LaneIngressOutcome::from_inserted(queued))
     }
 
     fn reconstruct_durable_lane_certificate(
@@ -6444,6 +6391,27 @@ impl V2LaneWorkAdapter {
             .is_some_and(|index| bitmap_selects(&availability.signers_bitmap, index))
     }
 
+    fn validate_historical_recovery_route(
+        &self,
+        proposal: &LaneBlockProposalV1,
+    ) -> Result<(), String> {
+        let descriptor = &proposal.descriptor;
+        if self.lane_route_active(
+            LaneIncarnation::from_descriptor(descriptor),
+            descriptor.proposal_height,
+        ) && self
+            .state
+            .certified_lane_block_predecessor_is_applied_or_snapshot_anchored_cached(proposal)
+        {
+            Ok(())
+        } else {
+            Err(
+                "historical recovery certificate has a stale route, incarnation, or predecessor"
+                    .to_owned(),
+            )
+        }
+    }
+
     fn validate_historical_recovery_request(
         &self,
         request: &LaneHistoricalRecoveryRequestV1,
@@ -6490,23 +6458,7 @@ impl V2LaneWorkAdapter {
             .map_err(|error| format!("historical recovery certificate is invalid: {error}"))?;
         let identity = HistoricalRecoveryIdentity::from_proposal(&session.proposal)
             .map_err(|error| error.to_string())?;
-        let descriptor = &session.proposal.descriptor;
-        if !self.lane_route_active(
-            descriptor.lane_id,
-            descriptor.dataspace_id,
-            descriptor.lane_incarnation,
-            descriptor.proposal_height,
-        ) || !self
-            .state
-            .certified_lane_block_predecessor_is_applied_or_snapshot_anchored_cached(
-                &session.proposal,
-            )
-        {
-            return Err(
-                "historical recovery certificate has a stale route, incarnation, or predecessor"
-                    .to_owned(),
-            );
-        }
+        self.validate_historical_recovery_route(&session.proposal)?;
         match self
             .historical_proposal_anchor_wait(&session.proposal)
             .map_err(|error| error.to_string())?
@@ -6565,7 +6517,7 @@ impl V2LaneWorkAdapter {
                     .ok_or_else(|| {
                         "historical autonomous request lacks a READY certificate".to_owned()
                     })?;
-                crate::lane_consensus::validate_lane_payload_availability_qc(availability)
+                validate_lane_payload_availability_qc(availability)
                     .map_err(|error| error.to_string())?;
                 if availability.body.executable_payload_hash != *executable_payload_hash
                     || HashOf::new(&session.prepare_qc) != *prepare_qc_hash
@@ -6592,7 +6544,7 @@ impl V2LaneWorkAdapter {
         sender: Option<&PeerId>,
     ) -> V2LaneIngressOutcome {
         let Some(sender) = sender else {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         };
         if matches!(
             &request.kind,
@@ -6613,23 +6565,21 @@ impl V2LaneWorkAdapter {
                         %error,
                         "rejected canonical executed-block recovery request"
                     );
-                    return V2LaneIngressOutcome::Rejected;
+                    return Rejected;
                 }
             };
-            return if self.push_effect(V2LaneWorkEffect::PostLaneBlock {
-                peer: sender.clone(),
-                message: BlockMessage::LaneHistoricalRecoveryResponse(Box::new(response)),
-            }) {
-                V2LaneIngressOutcome::Inserted
-            } else {
-                V2LaneIngressOutcome::Duplicate
-            };
+            return V2LaneIngressOutcome::from_inserted(self.push_effect(
+                V2LaneWorkEffect::PostLaneBlock {
+                    peer: sender.clone(),
+                    message: BlockMessage::LaneHistoricalRecoveryResponse(Box::new(response)),
+                },
+            ));
         }
         let session = match self.validate_historical_recovery_request(&request, sender) {
             Ok(session) => session,
             Err(error) => {
                 iroha_logger::debug!(%error, "rejected historical lane recovery request");
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             }
         };
         let request_hash = HashOf::new(&request);
@@ -6638,21 +6588,21 @@ impl V2LaneWorkAdapter {
                 let height = session.proposal.descriptor.proposal_height;
                 let finality = match self.kura.v2_finality_artifact(height) {
                     Ok(Some(finality)) => finality,
-                    _ => return V2LaneIngressOutcome::Rejected,
+                    _ => return Rejected,
                 };
                 if !Self::peer_is_historical_global_finality_signer(&finality, &self.local_peer) {
-                    return V2LaneIngressOutcome::Rejected;
+                    return Rejected;
                 }
                 let Some(height) = usize::try_from(height).ok().and_then(NonZeroUsize::new) else {
-                    return V2LaneIngressOutcome::Rejected;
+                    return Rejected;
                 };
                 let Some(block) = self.kura.get_block(height) else {
-                    return V2LaneIngressOutcome::Rejected;
+                    return Rejected;
                 };
                 if finality.validate_for_header(&block.header()).is_err()
                     || finality.verify().is_err()
                 {
-                    return V2LaneIngressOutcome::Rejected;
+                    return Rejected;
                 }
                 LaneHistoricalRecoveryPayloadV1::CanonicalBlock {
                     block: block.as_ref().clone(),
@@ -6662,16 +6612,13 @@ impl V2LaneWorkAdapter {
             LaneHistoricalRecoveryKindV1::AutonomousPayload { .. } => {
                 let availability = match session.prepare_qc.payload_availability_qc.as_ref() {
                     Some(availability) => availability,
-                    None => return V2LaneIngressOutcome::Rejected,
+                    None => return Rejected,
                 };
                 if !Self::peer_is_ready_signer(availability, &self.local_peer) {
-                    return V2LaneIngressOutcome::Rejected;
+                    return Rejected;
                 }
                 let descriptor = &session.proposal.descriptor;
-                let expected_epoch = {
-                    let world = self.state.world_view();
-                    crate::sumeragi::epoch_for_height_from_world(&world, descriptor.proposal_height)
-                };
+                let expected_epoch = self.epoch_for_height(descriptor.proposal_height);
                 let certified = match self.kura.read_certified_lane_block_artifact(
                     descriptor.lane_id,
                     descriptor.lane_block_height,
@@ -6684,7 +6631,7 @@ impl V2LaneWorkAdapter {
                     {
                         certified
                     }
-                    _ => return V2LaneIngressOutcome::Rejected,
+                    _ => return Rejected,
                 };
                 let Some((payload, _)) = self.kura.current_autonomous_lane_payload(
                     descriptor.lane_id,
@@ -6692,7 +6639,7 @@ impl V2LaneWorkAdapter {
                     self.native_chain_id_hash(),
                     expected_epoch,
                 ) else {
-                    return V2LaneIngressOutcome::Rejected;
+                    return Rejected;
                 };
                 let durable_availability = self.kura.read_autonomous_lane_block_artifact(
                     descriptor.lane_id,
@@ -6705,7 +6652,7 @@ impl V2LaneWorkAdapter {
                     .and_then(|artifact| artifact.availability_certificate.as_ref())
                     .is_none_or(|certificate| certificate.certificate != session.prepare_qc)
                 {
-                    return V2LaneIngressOutcome::Rejected;
+                    return Rejected;
                 }
                 LaneHistoricalRecoveryPayloadV1::AutonomousPayload {
                     payload,
@@ -6714,7 +6661,7 @@ impl V2LaneWorkAdapter {
                 }
             }
             LaneHistoricalRecoveryKindV1::CanonicalExecutedBlock { .. } => {
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             }
         };
         let response = LaneHistoricalRecoveryResponseV1 {
@@ -6723,16 +6670,12 @@ impl V2LaneWorkAdapter {
             payload: response_payload,
         };
         if !self.historical_recovery_response_fits_frame(&response) {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
-        if self.push_effect(V2LaneWorkEffect::PostLaneBlock {
+        V2LaneIngressOutcome::from_inserted(self.push_effect(V2LaneWorkEffect::PostLaneBlock {
             peer: sender.clone(),
             message: BlockMessage::LaneHistoricalRecoveryResponse(Box::new(response)),
-        }) {
-            V2LaneIngressOutcome::Inserted
-        } else {
-            V2LaneIngressOutcome::Duplicate
-        }
+        }))
     }
 
     fn accept_historical_recovery_response(
@@ -6741,31 +6684,31 @@ impl V2LaneWorkAdapter {
         sender: Option<&PeerId>,
     ) -> V2LaneIngressOutcome {
         let Some(sender) = sender else {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         };
         if response.version != LANE_HISTORICAL_RECOVERY_VERSION_V4
             || !self.historical_recovery_response_fits_frame(&response)
         {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         let Some(identity) = self
             .historical_recovery_request_owners
             .get(&response.request_hash)
             .copied()
         else {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         };
         let Some(outstanding) = self.historical_recovery_requests.get(&identity) else {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         };
         if outstanding.request_hash != response.request_hash
             || HashOf::new(&outstanding.request) != response.request_hash
         {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         let request = outstanding.request.clone();
         let Some(certificate) = request.certificate.as_ref() else {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         };
         let request_session = CommittedLaneBlockSession {
             proposal: certificate.proposal.clone(),
@@ -6780,21 +6723,13 @@ impl V2LaneWorkAdapter {
             ))
             .is_err()
         {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
-        let request_descriptor = &certificate.proposal.descriptor;
-        if !self.lane_route_active(
-            request_descriptor.lane_id,
-            request_descriptor.dataspace_id,
-            request_descriptor.lane_incarnation,
-            request_descriptor.proposal_height,
-        ) || !self
-            .state
-            .certified_lane_block_predecessor_is_applied_or_snapshot_anchored_cached(
-                &certificate.proposal,
-            )
+        if self
+            .validate_historical_recovery_route(&certificate.proposal)
+            .is_err()
         {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         // Authenticate the transport source from the request's frozen proof
         // before consulting or mutating Kura. A canonical body may come only
@@ -6820,7 +6755,7 @@ impl V2LaneWorkAdapter {
                 .payload_availability_qc
                 .as_ref()
                 .is_some_and(|availability| Self::peer_is_ready_signer(availability, sender)) => {}
-            _ => return V2LaneIngressOutcome::Rejected,
+            _ => return Rejected,
         }
         let result = match (&request.kind, response.payload) {
             (
@@ -6833,11 +6768,11 @@ impl V2LaneWorkAdapter {
                 },
             ) => {
                 let Some(hint) = certificate.proposal.payload_block_hint else {
-                    return V2LaneIngressOutcome::Rejected;
+                    return Rejected;
                 };
                 let local_finality = match self.kura.v2_finality_artifact(hint.proposal_height) {
                     Ok(Some(finality)) => finality,
-                    _ => return V2LaneIngressOutcome::Rejected,
+                    _ => return Rejected,
                 };
                 if HashOf::new(&finality_artifact) != *finality_artifact_hash
                     || finality_artifact != local_finality
@@ -6855,7 +6790,7 @@ impl V2LaneWorkAdapter {
                         .committed_block_hash_at_height(hint.proposal_height)
                         != Some(hint.proposal_block_hash)
                 {
-                    return V2LaneIngressOutcome::Rejected;
+                    return Rejected;
                 }
                 self.kura
                     .cache_block_body(&block)
@@ -6877,12 +6812,9 @@ impl V2LaneWorkAdapter {
                 let descriptor = &proposal.descriptor;
                 let signer_pops = request.signer_pops.clone();
                 let Some(availability) = prepare_qc.payload_availability_qc.as_ref() else {
-                    return V2LaneIngressOutcome::Rejected;
+                    return Rejected;
                 };
-                let expected_epoch = {
-                    let world = self.state.world_view();
-                    crate::sumeragi::epoch_for_height_from_world(&world, descriptor.proposal_height)
-                };
+                let expected_epoch = self.epoch_for_height(descriptor.proposal_height);
                 if prepare_qc != certificate.prepare_qc
                     || commit_qc != certificate.commit_qc
                     || HashOf::new(&prepare_qc) != *prepare_qc_hash
@@ -6896,7 +6828,7 @@ impl V2LaneWorkAdapter {
                         .is_err()
                     || validate_lane_block_qc_aggregate(&prepare_qc, &signer_pops).is_err()
                     || validate_lane_block_qc_aggregate(&commit_qc, &signer_pops).is_err()
-                    || crate::lane_consensus::validate_lane_payload_availability_certificate(
+                    || validate_lane_payload_availability_certificate(
                         &DurableLanePayloadAvailabilityCertificateV1 {
                             certificate: prepare_qc.clone(),
                         },
@@ -6906,7 +6838,7 @@ impl V2LaneWorkAdapter {
                     )
                     .is_err()
                 {
-                    return V2LaneIngressOutcome::Rejected;
+                    return Rejected;
                 }
                 let session = CommittedLaneBlockSession {
                     proposal: proposal.clone(),
@@ -6916,7 +6848,7 @@ impl V2LaneWorkAdapter {
                 let candidate =
                     CertifiedLaneBlockArtifact::new(session.clone(), signer_pops.clone());
                 if Kura::validate_certified_lane_block_artifact(&candidate).is_err() {
-                    return V2LaneIngressOutcome::Rejected;
+                    return Rejected;
                 }
                 self.kura
                     .persist_lane_executable_payload(
@@ -6958,7 +6890,7 @@ impl V2LaneWorkAdapter {
                             .map_err(|error| error.to_string())
                     })
             }
-            _ => return V2LaneIngressOutcome::Rejected,
+            _ => return Rejected,
         };
         if let Err(error) = result {
             iroha_logger::error!(
@@ -6968,10 +6900,10 @@ impl V2LaneWorkAdapter {
                 "authenticated historical recovery import failed; requiring restart"
             );
             self.output_guard.close_admission_for_restart();
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         self.retire_historical_recovery_request(identity);
-        V2LaneIngressOutcome::Inserted
+        Inserted
     }
 
     /// Register a deterministic validation blocked only on one exact certified
@@ -7006,9 +6938,7 @@ impl V2LaneWorkAdapter {
         decided: bool,
     ) -> Result<MergeSidecarDeferralDisposition, V2LaneWorkError> {
         let output_guard = Arc::clone(&self.output_guard);
-        let operation = output_guard
-            .begin_fail_stop_operation()
-            .ok_or(V2LaneWorkError::RestartRequired)?;
+        let operation = begin_fail_stop(&output_guard)?;
         let result = self.defer_missing_merge_sidecar_guarded(round, subject, reference, decided);
         if result.is_ok() {
             operation.complete();
@@ -7070,15 +7000,15 @@ impl V2LaneWorkAdapter {
             }
             Ok(None) => {}
             Err(error) => {
-                return Err(V2LaneWorkError::Persistence(error.to_string()));
+                return Err(Persistence(error.to_string()));
             }
         }
 
         if let Err(error) = self.authenticate_merge_sidecar_reference(&reference) {
             return Ok(MergeSidecarDeferralDisposition::Rejected(error));
         }
-        let committed_height = u64::try_from(self.state.committed_height())
-            .map_err(|_| V2LaneWorkError::StateHeightMismatch)?;
+        let committed_height =
+            u64::try_from(self.state.committed_height()).map_err(|_| StateHeightMismatch)?;
         let deferred = if decided {
             self.merge_sidecars.defer_decided_block(
                 subject.block_hash,
@@ -7108,7 +7038,7 @@ impl V2LaneWorkAdapter {
             Ok(None) => Ok(MergeSidecarDeferralDisposition::Fetching),
             Err(MergeSidecarError::Capacity(_)) => Ok(MergeSidecarDeferralDisposition::RetryLater),
             Err(error @ MergeSidecarError::LifecycleJournal(_)) => {
-                Err(V2LaneWorkError::Persistence(error.to_string()))
+                Err(Persistence(error.to_string()))
             }
             Err(error) => Ok(MergeSidecarDeferralDisposition::Rejected(error.to_string())),
         }
@@ -7173,14 +7103,12 @@ impl V2LaneWorkAdapter {
         pending_blocks: &BTreeSet<HashOf<BlockHeader>>,
     ) -> Result<(), V2LaneWorkError> {
         let output_guard = Arc::clone(&self.output_guard);
-        let operation = output_guard
-            .begin_fail_stop_operation()
-            .ok_or(V2LaneWorkError::RestartRequired)?;
-        let committed_height = u64::try_from(self.state.committed_height())
-            .map_err(|_| V2LaneWorkError::StateHeightMismatch)?;
+        let operation = begin_fail_stop(&output_guard)?;
+        let committed_height =
+            u64::try_from(self.state.committed_height()).map_err(|_| StateHeightMismatch)?;
         self.merge_sidecars
             .retain_pending_blocks(pending_blocks, committed_height)
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            .map_err(|error| Persistence(error.to_string()))?;
         operation.complete();
         Ok(())
     }
@@ -7193,13 +7121,13 @@ impl V2LaneWorkAdapter {
     ) -> V2LaneIngressOutcome {
         let output_guard = Arc::clone(&self.output_guard);
         let Some(operation) = output_guard.begin_fail_stop_operation() else {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         };
         if self.decision_pending()
             && !matches!(&message, LaneRelayMessage::CertifiedMergeSidecar { .. })
         {
             operation.complete();
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         let result = match message {
             LaneRelayMessage::Envelope(envelope) => self.accept_lane_relay(envelope, active_view),
@@ -7231,8 +7159,18 @@ impl V2LaneWorkAdapter {
                     "Sumeragi v2 lane relay hit a fatal local durability failure"
                 );
                 drop(operation);
-                V2LaneIngressOutcome::Rejected
+                Rejected
             }
+        }
+    }
+
+    #[inline]
+    fn should_take_sidecar_effect(&self) -> bool {
+        let both_ready = !self.sidecar_effects.is_empty() && !self.effects.is_empty();
+        if both_ready {
+            self.drain_sidecar_next
+        } else {
+            !self.sidecar_effects.is_empty()
         }
     }
 
@@ -7240,13 +7178,7 @@ impl V2LaneWorkAdapter {
     pub(crate) fn next_effect(&self) -> Option<V2LaneWorkEffect> {
         let output_guard = Arc::clone(&self.output_guard);
         let _permit = output_guard.acquire()?;
-        let both_ready = !self.sidecar_effects.is_empty() && !self.effects.is_empty();
-        let take_sidecar = if both_ready {
-            self.drain_sidecar_next
-        } else {
-            !self.sidecar_effects.is_empty()
-        };
-        if take_sidecar {
+        if self.should_take_sidecar_effect() {
             self.next_sidecar_effect_selection()
                 .and_then(|(index, _)| self.sidecar_effects.get(index))
                 .cloned()
@@ -7293,12 +7225,7 @@ impl V2LaneWorkAdapter {
         );
         while drained.len() < limit {
             let both_ready = !self.sidecar_effects.is_empty() && !self.effects.is_empty();
-            let take_sidecar = if both_ready {
-                self.drain_sidecar_next
-            } else {
-                !self.sidecar_effects.is_empty()
-            };
-            let effect = if take_sidecar {
+            let effect = if self.should_take_sidecar_effect() {
                 let (index, retryable_control) = self
                     .next_sidecar_effect_selection()
                     .expect("sidecar effect selected only when present");
@@ -7343,14 +7270,12 @@ impl V2LaneWorkAdapter {
         base_timeout: Duration,
     ) -> Result<(), V2LaneWorkError> {
         if base_timeout.is_zero() {
-            return Err(V2LaneWorkError::InvalidContext(
-                "autonomous NewView timeout must be positive".to_owned(),
+            return Err(invalid_context_error(
+                "autonomous NewView timeout must be positive",
             ));
         }
         let output_guard = Arc::clone(&self.output_guard);
-        let operation = output_guard
-            .begin_fail_stop_operation()
-            .ok_or(V2LaneWorkError::RestartRequired)?;
+        let operation = begin_fail_stop(&output_guard)?;
         let incomplete_proposals = self
             .lane_sessions
             .proposals_without_commit_qc()
@@ -7388,20 +7313,20 @@ impl V2LaneWorkAdapter {
                     self.native_chain_id_hash(),
                     self.context.epoch,
                 )
-                .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?
+                .map_err(|error| Persistence(error.to_string()))?
                 .is_some()
             {
                 self.autonomous_new_view_started_at.remove(&key);
                 continue;
             }
             let Some(memory_view) = self.autonomous_payload_views.get(&key).copied() else {
-                return Err(V2LaneWorkError::Persistence(
-                    "active autonomous payload lacks its volatile NewView cursor".to_owned(),
+                return Err(persistence_error(
+                    "active autonomous payload lacks its volatile NewView cursor",
                 ));
             };
             if memory_view != clock_view {
-                return Err(V2LaneWorkError::Persistence(
-                    "autonomous NewView clock differs from the installed cursor".to_owned(),
+                return Err(persistence_error(
+                    "autonomous NewView clock differs from the installed cursor",
                 ));
             }
             if now.saturating_duration_since(started_at)
@@ -7419,24 +7344,20 @@ impl V2LaneWorkAdapter {
                     self.context.epoch,
                 )
                 .ok_or_else(|| {
-                    V2LaneWorkError::Persistence(
-                        "active autonomous NewView clock lacks its exact durable payload"
-                            .to_owned(),
+                    persistence_error(
+                        "active autonomous NewView clock lacks its exact durable payload",
                     )
                 })?;
             if durable_payload != payload || durable_source.descriptor.lane_block_view != clock_view
             {
-                return Err(V2LaneWorkError::Persistence(
-                    "active autonomous NewView clock differs from Kura's authoritative cursor"
-                        .to_owned(),
+                return Err(persistence_error(
+                    "active autonomous NewView clock differs from Kura's authoritative cursor",
                 ));
             }
             let target_view = clock_view.checked_add(1).ok_or_else(|| {
-                V2LaneWorkError::InvalidContext(
-                    "autonomous NewView cursor exhausted its view space".to_owned(),
-                )
+                invalid_context_error("autonomous NewView cursor exhausted its view space")
             })?;
-            let body = crate::lane_consensus::LaneBlockNewViewBodyV1::for_transition(
+            let body = LaneBlockNewViewBodyV1::for_transition(
                 &durable_source,
                 &durable_payload,
                 target_view,
@@ -7444,13 +7365,13 @@ impl V2LaneWorkAdapter {
                 self.context.epoch,
             )
             .map_err(|error| {
-                V2LaneWorkError::InvalidContext(format!(
+                InvalidContext(format!(
                     "failed to derive autonomous NewView timeout body: {error}"
                 ))
             })?;
             if !self.autonomous_new_view_transition_is_current(&body, active_view) {
-                return Err(V2LaneWorkError::InvalidContext(
-                    "autonomous NewView timeout body failed current-state revalidation".to_owned(),
+                return Err(invalid_context_error(
+                    "autonomous NewView timeout body failed current-state revalidation",
                 ));
             }
 
@@ -7462,13 +7383,13 @@ impl V2LaneWorkAdapter {
             {
                 vote
             } else {
-                crate::lane_consensus::LaneBlockNewViewVoteV1::new_signed(
+                LaneBlockNewViewVoteV1::new_signed(
                     body,
                     self.local_peer.clone(),
                     self.key_pair.private_key(),
                 )
                 .map_err(|error| {
-                    V2LaneWorkError::InvalidContext(format!(
+                    InvalidContext(format!(
                         "failed to sign autonomous NewView timeout vote: {error}"
                     ))
                 })?
@@ -7480,15 +7401,15 @@ impl V2LaneWorkAdapter {
                 active_view,
                 now,
             )? {
-                V2LaneIngressOutcome::Inserted | V2LaneIngressOutcome::Duplicate => {
+                Inserted | Duplicate => {
                     self.fanout_lane_message(
                         BlockMessage::LaneBlockNewViewVote(vote),
                         &descriptor.validator_set,
                     );
                 }
-                V2LaneIngressOutcome::Rejected => {
-                    return Err(V2LaneWorkError::InvalidContext(
-                        "locally derived autonomous NewView vote was rejected".to_owned(),
+                Rejected => {
+                    return Err(invalid_context_error(
+                        "locally derived autonomous NewView vote was rejected",
                     ));
                 }
             }
@@ -7510,14 +7431,12 @@ impl V2LaneWorkAdapter {
 
     fn schedule_retransmission_at(&mut self, now: Instant) -> Result<(), V2LaneWorkError> {
         let output_guard = Arc::clone(&self.output_guard);
-        let operation = output_guard
-            .begin_fail_stop_operation()
-            .ok_or(V2LaneWorkError::RestartRequired)?;
+        let operation = begin_fail_stop(&output_guard)?;
         let _ = self.service_next_certified_merge_sidecar_materialization(now)?;
         let sidecar_posts = self
             .merge_sidecars
             .tick_bounded(&self.local_peer, now, self.sidecar_effect_slots())
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            .map_err(|error| Persistence(error.to_string()))?;
         for post in sidecar_posts {
             self.push_merge_sidecar_post_or_restart(post)?;
         }
@@ -7720,11 +7639,7 @@ impl V2LaneWorkAdapter {
             ));
         }
         for proposal in self.lane_sessions.proposals_without_commit_qc() {
-            if proposal.descriptor.proposal_height != self.context.height
-                || (self.decision_pending()
-                    && !self.proposal_is_bound_to_decided_carrier(&proposal))
-                || !self.proposal_body_available(&proposal)
-            {
+            if !self.lane_proposal_retransmittable(&proposal) {
                 continue;
             }
             lane_artifacts.push((
@@ -7736,11 +7651,7 @@ impl V2LaneWorkAdapter {
             .lane_sessions
             .local_vote_rebroadcast_artifacts_for(&self.local_peer)
         {
-            if proposal.descriptor.proposal_height != self.context.height
-                || (self.decision_pending()
-                    && !self.proposal_is_bound_to_decided_carrier(&proposal))
-                || !self.proposal_body_available(&proposal)
-            {
+            if !self.lane_proposal_retransmittable(&proposal) {
                 continue;
             }
             lane_artifacts.push((
@@ -7775,6 +7686,12 @@ impl V2LaneWorkAdapter {
             }
             self.lane_artifact_cursor = (start + advanced.max(1)) % lane_artifacts.len();
         }
+    }
+
+    fn lane_proposal_retransmittable(&self, proposal: &LaneBlockProposalV1) -> bool {
+        proposal.descriptor.proposal_height == self.context.height
+            && (!self.decision_pending() || self.proposal_is_bound_to_decided_carrier(proposal))
+            && self.proposal_body_available(proposal)
     }
 
     fn schedule_native_retransmissions(&mut self) {
@@ -7871,6 +7788,14 @@ impl V2LaneWorkAdapter {
         }
     }
 
+    fn rebuild_sidecar_effect_keys(&mut self) {
+        self.sidecar_effect_keys = self
+            .sidecar_effects
+            .iter()
+            .map(lane_work_effect_key)
+            .collect();
+    }
+
     fn push_merge_sidecar_post(&mut self, post: MergeSidecarPost) -> bool {
         let MergeSidecarPost {
             peer,
@@ -7945,9 +7870,9 @@ impl V2LaneWorkAdapter {
         if let Some(request) = unsent_request {
             self.merge_sidecars
                 .release_unsent_request(&request)
-                .map_err(|_| V2LaneWorkError::RestartRequired)?;
+                .map_err(|_| RestartRequired)?;
         }
-        Err(V2LaneWorkError::RestartRequired)
+        Err(RestartRequired)
     }
 
     /// Apply one exact peer-writer flush receipt and schedule the source's next
@@ -7958,13 +7883,11 @@ impl V2LaneWorkAdapter {
         now: Instant,
     ) -> Result<(), V2LaneWorkError> {
         let output_guard = Arc::clone(&self.output_guard);
-        let operation = output_guard
-            .begin_fail_stop_operation()
-            .ok_or(V2LaneWorkError::RestartRequired)?;
+        let operation = begin_fail_stop(&output_guard)?;
         let acknowledged = self
             .merge_sidecars
             .acknowledge_outbound_chunk(admission, now)
-            .map_err(|_| V2LaneWorkError::RestartRequired)?;
+            .map_err(|_| RestartRequired)?;
         if acknowledged {
             self.remove_acknowledged_sidecar_retry_effect(admission);
         }
@@ -7976,7 +7899,7 @@ impl V2LaneWorkAdapter {
                     .min(self.limits.sidecar_service_burst.get()),
                 now,
             )
-            .map_err(|_| V2LaneWorkError::RestartRequired)?;
+            .map_err(|_| RestartRequired)?;
         for post in posts {
             self.push_merge_sidecar_post_or_restart(post)?;
         }
@@ -8015,11 +7938,7 @@ impl V2LaneWorkAdapter {
             }
         }
         self.sidecar_effects = retained;
-        self.sidecar_effect_keys = self
-            .sidecar_effects
-            .iter()
-            .map(lane_work_effect_key)
-            .collect();
+        self.rebuild_sidecar_effect_keys();
     }
 
     fn apply_closed_server_prefixes(&mut self) -> bool {
@@ -8048,11 +7967,7 @@ impl V2LaneWorkAdapter {
             });
             changed |= self.sidecar_effects.len() != effects_before;
         }
-        self.sidecar_effect_keys = self
-            .sidecar_effects
-            .iter()
-            .map(lane_work_effect_key)
-            .collect();
+        self.rebuild_sidecar_effect_keys();
         changed
     }
 
@@ -8332,6 +8247,16 @@ impl V2LaneWorkAdapter {
             && authenticate_merge_entry_for_height_context(historical_context, entry).is_ok()
     }
 
+    fn retire_unmaterialized_sidecar_request(
+        &mut self,
+        requester: &PeerId,
+        request: &crate::merge_sidecar::CertifiedMergeSidecarRequestV1,
+    ) -> Result<(), V2LaneWorkError> {
+        self.merge_sidecars
+            .retire_unmaterialized_server_request(requester, request)
+            .map_err(|error| Persistence(error.to_string()))
+    }
+
     /// Materialize at most one responder request selected by the transport's
     /// durable two-level round-robin scheduler.
     ///
@@ -8345,11 +8270,11 @@ impl V2LaneWorkAdapter {
     ) -> Result<bool, V2LaneWorkError> {
         self.merge_sidecars
             .reclaim_inactive_outbound_attempts(now)
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            .map_err(|error| Persistence(error.to_string()))?;
         let Some(materialization) = self
             .merge_sidecars
             .next_server_request_materialization(now)
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?
+            .map_err(|error| Persistence(error.to_string()))?
         else {
             return Ok(false);
         };
@@ -8360,17 +8285,11 @@ impl V2LaneWorkAdapter {
         let entry = match self.kura.merge_entry_by_hash(request.entry_hash) {
             Ok(Some(entry)) => entry,
             Ok(None) => {
-                self.merge_sidecars
-                    .retire_unmaterialized_server_request(&requester, &request)
-                    .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+                self.retire_unmaterialized_sidecar_request(&requester, &request)?;
                 return Ok(false);
             }
             Err(error) => {
-                self.merge_sidecars
-                    .retire_unmaterialized_server_request(&requester, &request)
-                    .map_err(|retire_error| {
-                        V2LaneWorkError::Persistence(retire_error.to_string())
-                    })?;
+                self.retire_unmaterialized_sidecar_request(&requester, &request)?;
                 iroha_logger::warn!(
                     %requester,
                     ?error,
@@ -8384,9 +8303,7 @@ impl V2LaneWorkAdapter {
             && request.epoch_id == reference.epoch_id
             && request.reference_digest == certified_merge_reference_digest(&reference);
         if !metadata_matches {
-            self.merge_sidecars
-                .retire_unmaterialized_server_request(&requester, &request)
-                .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            self.retire_unmaterialized_sidecar_request(&requester, &request)?;
             return Ok(false);
         }
         let local_is_holder = self
@@ -8394,9 +8311,7 @@ impl V2LaneWorkAdapter {
             && certified_merge_sidecar_holders(&reference)
                 .is_ok_and(|holders| holders.contains(&self.local_peer));
         if !local_is_holder {
-            self.merge_sidecars
-                .retire_unmaterialized_server_request(&requester, &request)
-                .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            self.retire_unmaterialized_sidecar_request(&requester, &request)?;
             return Ok(false);
         }
 
@@ -8430,7 +8345,7 @@ impl V2LaneWorkAdapter {
                 Ok(false)
             }
             Err(error @ MergeSidecarError::LifecycleJournal(_)) => {
-                Err(V2LaneWorkError::Persistence(error.to_string()))
+                Err(Persistence(error.to_string()))
             }
             Err(error) => {
                 iroha_logger::error!(
@@ -8438,7 +8353,7 @@ impl V2LaneWorkAdapter {
                     ?error,
                     "fair v2 merge-sidecar materialization violated its admitted invariant"
                 );
-                Err(V2LaneWorkError::RestartRequired)
+                Err(RestartRequired)
             }
         }
     }
@@ -8454,10 +8369,10 @@ impl V2LaneWorkAdapter {
         // before the transport can allocate a stream, gate, route attempt, or
         // materialization slot.
         if !self.frozen_roster_contains(&sender) {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         }
         let Some(reply_route) = reply_route else {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         };
         let now = Instant::now();
         let admission = match self.merge_sidecars.admit_server_request(
@@ -8469,11 +8384,11 @@ impl V2LaneWorkAdapter {
         ) {
             Ok(admission) => admission,
             Err(error @ MergeSidecarError::LifecycleJournal(_)) => {
-                return Err(V2LaneWorkError::Persistence(error.to_string()));
+                return Err(Persistence(error.to_string()));
             }
             Err(error) => {
                 iroha_logger::debug!(%sender, ?error, "dropping v2 certified merge-sidecar request");
-                return Ok(V2LaneIngressOutcome::Rejected);
+                return Ok(Rejected);
             }
         };
         let ingress_selected = matches!(&admission, ServerRequestAdmission::Materialize);
@@ -8485,20 +8400,26 @@ impl V2LaneWorkAdapter {
             // fail-stop: the requester will retransmit the stale occurrence
             // and receive the same durable fence.
             let _ = self.apply_closed_server_prefixes();
-            return Ok(if self.push_merge_sidecar_post(post) {
-                V2LaneIngressOutcome::Inserted
-            } else {
-                V2LaneIngressOutcome::Duplicate
-            });
+            return Ok(V2LaneIngressOutcome::from_inserted(
+                self.push_merge_sidecar_post(post),
+            ));
         }
         self.merge_sidecars
             .persist_lifecycle_state()
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            .map_err(|error| Persistence(error.to_string()))?;
         let _ = self.apply_closed_server_prefixes();
         let materialized = self.service_next_certified_merge_sidecar_materialization(now)?;
         if ingress_selected && !materialized {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         }
+        let inserted = self.drain_certified_merge_sidecar_posts(now)?;
+        Ok(V2LaneIngressOutcome::from_inserted(inserted))
+    }
+
+    fn drain_certified_merge_sidecar_posts(
+        &mut self,
+        now: Instant,
+    ) -> Result<bool, V2LaneWorkError> {
         let posts = self
             .merge_sidecars
             .drain_outbound_chunks_durable(
@@ -8506,16 +8427,12 @@ impl V2LaneWorkAdapter {
                     .min(self.limits.sidecar_service_burst.get()),
                 now,
             )
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
-        let inserted = !posts.is_empty();
+            .map_err(|error| Persistence(error.to_string()))?;
+        let progress = !posts.is_empty();
         for post in posts {
             self.push_merge_sidecar_post_or_restart(post)?;
         }
-        Ok(if inserted {
-            V2LaneIngressOutcome::Inserted
-        } else {
-            V2LaneIngressOutcome::Duplicate
-        })
+        Ok(progress)
     }
 
     fn accept_certified_merge_sidecar_close(
@@ -8529,14 +8446,11 @@ impl V2LaneWorkAdapter {
         // the authenticated relay source is deliberately not admission
         // authority.
         if !self.frozen_roster_contains(&sender) {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         }
-        let Some(reply_route) = reply_route else {
-            return Ok(V2LaneIngressOutcome::Rejected);
+        let Some(reply_route) = authenticated_reply_route(&sender, reply_route) else {
+            return Ok(Rejected);
         };
-        if !reply_route.is_active() || reply_route.semantic_target() != &sender {
-            return Ok(V2LaneIngressOutcome::Rejected);
-        }
         let ack = match self.merge_sidecars.admit_server_close(
             &sender,
             &close,
@@ -8545,39 +8459,24 @@ impl V2LaneWorkAdapter {
         ) {
             Ok(ack) => ack,
             Err(error @ MergeSidecarError::LifecycleJournal(_)) => {
-                return Err(V2LaneWorkError::Persistence(error.to_string()));
+                return Err(Persistence(error.to_string()));
             }
             Err(error) => {
                 iroha_logger::debug!(%sender, ?error, "dropping v2 merge-sidecar close");
-                return Ok(V2LaneIngressOutcome::Rejected);
+                return Ok(Rejected);
             }
         };
         let close_progress = self.apply_closed_server_prefixes();
         let now = Instant::now();
         let _ = self.service_next_certified_merge_sidecar_materialization(now)?;
-        let posts = self
-            .merge_sidecars
-            .drain_outbound_chunks_durable(
-                self.sidecar_effect_slots()
-                    .min(self.limits.sidecar_service_burst.get()),
-                now,
-            )
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
-        let materialized_progress = !posts.is_empty();
-        for post in posts {
-            self.push_merge_sidecar_post_or_restart(post)?;
-        }
+        let materialized_progress = self.drain_certified_merge_sidecar_posts(now)?;
         // Both an ordinary CloseAck and a stale-generation Hint are
         // deterministically regenerated by replaying this authenticated Close.
         // They share the bounded, coalesced responder-control corridor and can
         // be dropped under output pressure without process fail-stop.
-        Ok(
-            if close_progress || self.push_merge_sidecar_post(ack) || materialized_progress {
-                V2LaneIngressOutcome::Inserted
-            } else {
-                V2LaneIngressOutcome::Duplicate
-            },
-        )
+        Ok(V2LaneIngressOutcome::from_inserted(
+            close_progress || self.push_merge_sidecar_post(ack) || materialized_progress,
+        ))
     }
 
     fn accept_certified_merge_sidecar_close_ack(
@@ -8586,24 +8485,20 @@ impl V2LaneWorkAdapter {
         reply_route: Option<NetworkReplyRoute>,
         ack: &CertifiedMergeSidecarCloseAckV1,
     ) -> Result<V2LaneIngressOutcome, V2LaneWorkError> {
-        let Some(reply_route) = reply_route else {
-            return Ok(V2LaneIngressOutcome::Rejected);
-        };
-        if !reply_route.is_active() || reply_route.semantic_target() != &sender {
-            return Ok(V2LaneIngressOutcome::Rejected);
+        if authenticated_reply_route(&sender, reply_route).is_none() {
+            return Ok(Rejected);
         }
         match self
             .merge_sidecars
             .acknowledge_close(&sender, ack, &self.local_peer)
         {
-            Ok(true) => Ok(V2LaneIngressOutcome::Inserted),
-            Ok(false) => Ok(V2LaneIngressOutcome::Duplicate),
+            Ok(inserted) => Ok(V2LaneIngressOutcome::from_inserted(inserted)),
             Err(error @ MergeSidecarError::LifecycleJournal(_)) => {
-                Err(V2LaneWorkError::Persistence(error.to_string()))
+                Err(Persistence(error.to_string()))
             }
             Err(error) => {
                 iroha_logger::debug!(%sender, ?error, "dropping v2 merge-sidecar close ACK");
-                Ok(V2LaneIngressOutcome::Rejected)
+                Ok(Rejected)
             }
         }
     }
@@ -8614,11 +8509,8 @@ impl V2LaneWorkAdapter {
         reply_route: Option<NetworkReplyRoute>,
         hint: &crate::merge_sidecar::CertifiedMergeSidecarGenerationHintV1,
     ) -> Result<V2LaneIngressOutcome, V2LaneWorkError> {
-        let Some(reply_route) = reply_route else {
-            return Ok(V2LaneIngressOutcome::Rejected);
-        };
-        if !reply_route.is_active() || reply_route.semantic_target() != &sender {
-            return Ok(V2LaneIngressOutcome::Rejected);
+        if authenticated_reply_route(&sender, reply_route).is_none() {
+            return Ok(Rejected);
         }
         match self
             .merge_sidecars
@@ -8642,16 +8534,12 @@ impl V2LaneWorkAdapter {
                             )
                     )
                 });
-                self.sidecar_effect_keys = self
-                    .sidecar_effects
-                    .iter()
-                    .map(lane_work_effect_key)
-                    .collect();
-                Ok(V2LaneIngressOutcome::Inserted)
+                self.rebuild_sidecar_effect_keys();
+                Ok(Inserted)
             }
-            Ok(false) => Ok(V2LaneIngressOutcome::Duplicate),
+            Ok(false) => Ok(Duplicate),
             Err(error @ MergeSidecarError::LifecycleJournal(_)) => {
-                Err(V2LaneWorkError::Persistence(error.to_string()))
+                Err(Persistence(error.to_string()))
             }
             Err(error) => {
                 iroha_logger::debug!(
@@ -8659,7 +8547,7 @@ impl V2LaneWorkAdapter {
                     ?error,
                     "dropping v2 merge-sidecar generation Hint"
                 );
-                Ok(V2LaneIngressOutcome::Rejected)
+                Ok(Rejected)
             }
         }
     }
@@ -8675,11 +8563,11 @@ impl V2LaneWorkAdapter {
             Ok(outcome) => outcome,
             Err(error) => {
                 iroha_logger::debug!(%sender, %entry_hash, ?error, "dropping invalid v2 merge-sidecar chunk");
-                return Ok(V2LaneIngressOutcome::Rejected);
+                return Ok(Rejected);
             }
         };
         let ChunkIngestOutcome::Complete(completed) = outcome else {
-            return Ok(V2LaneIngressOutcome::Inserted);
+            return Ok(Inserted);
         };
         let reference_digest = certified_merge_reference_digest(&completed.reference);
         let entry = match decode_certified_merge_sidecar(&completed.reference, &completed.bytes) {
@@ -8692,20 +8580,20 @@ impl V2LaneWorkAdapter {
                     "reassembled v2 certified merge sidecar is corrupt; rotating holder"
                 );
                 self.retry_completed_merge_sidecar(entry_hash, reference_digest, now)?;
-                return Ok(V2LaneIngressOutcome::Rejected);
+                return Ok(Rejected);
             }
         };
         if let Err(error) = authenticate_merge_entry_for_height_context(&self.context, &entry) {
             let affected = self
                 .merge_sidecars
                 .discard_invalid(entry_hash)
-                .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+                .map_err(|error| Persistence(error.to_string()))?;
             if !affected.is_empty() {
                 self.rejected_merge_sidecars
                     .entry(entry_hash)
                     .or_insert(error);
             }
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         }
         if let Err(error) = self
             .state
@@ -8714,29 +8602,29 @@ impl V2LaneWorkAdapter {
             let affected = self
                 .merge_sidecars
                 .discard_invalid(entry_hash)
-                .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+                .map_err(|error| Persistence(error.to_string()))?;
             if !affected.is_empty() {
                 self.rejected_merge_sidecars
                     .entry(entry_hash)
                     .or_insert_with(|| error.to_string());
             }
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         }
         match self.kura.persist_pending_certified_merge_entry(&entry) {
             Ok(persisted_hash) if persisted_hash == entry_hash => {
                 let (affected, _) = self
                     .merge_sidecars
                     .finish_completed(entry_hash, reference_digest, true, &self.local_peer, now)
-                    .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+                    .map_err(|error| Persistence(error.to_string()))?;
                 if !affected.is_empty() {
                     self.completed_merge_sidecars.insert(entry_hash);
                 }
-                Ok(V2LaneIngressOutcome::Inserted)
+                Ok(Inserted)
             }
-            Ok(other_hash) => Err(V2LaneWorkError::Persistence(format!(
+            Ok(other_hash) => Err(Persistence(format!(
                 "Kura persisted conflicting certified merge sidecar hash {other_hash}"
             ))),
-            Err(error) => Err(V2LaneWorkError::Persistence(error.to_string())),
+            Err(error) => Err(Persistence(error.to_string())),
         }
     }
 
@@ -8749,7 +8637,7 @@ impl V2LaneWorkAdapter {
         let (_, retry) = self
             .merge_sidecars
             .finish_completed(entry_hash, reference_digest, false, &self.local_peer, now)
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            .map_err(|error| Persistence(error.to_string()))?;
         if let Some(post) = retry {
             self.push_merge_sidecar_post_or_restart(post)?;
         }
@@ -8773,21 +8661,21 @@ impl V2LaneWorkAdapter {
             Hash::from(envelope.settlement_hash),
         );
         if self.admitted_relays.contains(&key) {
-            return Ok(V2LaneIngressOutcome::Duplicate);
+            return Ok(Duplicate);
         }
         if self.admitted_relays.len() >= self.limits.relay_capacity.get() {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         }
         match self.state.record_lane_relay(&envelope) {
-            Ok(crate::state::LaneRelayInsert::Duplicate) => Ok(V2LaneIngressOutcome::Duplicate),
+            Ok(crate::state::LaneRelayInsert::Duplicate) => Ok(Duplicate),
             Ok(
                 crate::state::LaneRelayInsert::Inserted | crate::state::LaneRelayInsert::Replaced,
             ) => {
                 self.admitted_relays.insert(key);
                 self.refresh_merge_candidates(active_view)?;
-                Ok(V2LaneIngressOutcome::Inserted)
+                Ok(Inserted)
             }
-            Err(_) => Ok(V2LaneIngressOutcome::Rejected),
+            Err(_) => Ok(Rejected),
         }
     }
 
@@ -8801,13 +8689,9 @@ impl V2LaneWorkAdapter {
         if !self.proposal_body_available(&proposal)
             || !self.lane_proposal_authorized(&proposal, sender, local, active_view)
         {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
-        match self.lane_sessions.insert_proposal(proposal) {
-            Ok(LaneBlockSessionInsertOutcome::Inserted) => V2LaneIngressOutcome::Inserted,
-            Ok(LaneBlockSessionInsertOutcome::Duplicate) => V2LaneIngressOutcome::Duplicate,
-            Err(_) => V2LaneIngressOutcome::Rejected,
-        }
+        lane_session_ingress_outcome(self.lane_sessions.insert_proposal(proposal))
     }
 
     fn insert_lane_vote(
@@ -8820,13 +8704,9 @@ impl V2LaneWorkAdapter {
             || !self.lane_vote_body_available(&vote.body)
             || !self.lane_vote_authorized(&vote, active_view)
         {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
-        match self.lane_sessions.insert_vote(vote, sender) {
-            Ok(LaneBlockSessionInsertOutcome::Inserted) => V2LaneIngressOutcome::Inserted,
-            Ok(LaneBlockSessionInsertOutcome::Duplicate) => V2LaneIngressOutcome::Duplicate,
-            Err(_) => V2LaneIngressOutcome::Rejected,
-        }
+        lane_session_ingress_outcome(self.lane_sessions.insert_vote(vote, sender))
     }
 
     fn insert_lane_qc(
@@ -8835,14 +8715,10 @@ impl V2LaneWorkAdapter {
         active_view: wire::View,
     ) -> V2LaneIngressOutcome {
         if !self.lane_vote_body_available(&qc.body) || !self.lane_qc_authorized(&qc, active_view) {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         let pops = self.pops_for_lane_qc(&qc);
-        match self.lane_sessions.insert_qc_with_pops(qc, &pops) {
-            Ok(LaneBlockSessionInsertOutcome::Inserted) => V2LaneIngressOutcome::Inserted,
-            Ok(LaneBlockSessionInsertOutcome::Duplicate) => V2LaneIngressOutcome::Duplicate,
-            Err(_) => V2LaneIngressOutcome::Rejected,
-        }
+        lane_session_ingress_outcome(self.lane_sessions.insert_qc_with_pops(qc, &pops))
     }
 
     fn insert_lane_certificate(
@@ -8858,11 +8734,11 @@ impl V2LaneWorkAdapter {
         if prepare_qc.body != proposal.vote_body(CertPhase::Prepare)
             || commit_qc.body != proposal.vote_body(CertPhase::Commit)
         {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
 
         if proposal.descriptor.proposal_height > self.context.height {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         if proposal.descriptor.proposal_height < self.context.height {
             // Historical certificates carry their complete aggregate proof.
@@ -8870,7 +8746,7 @@ impl V2LaneWorkAdapter {
             // requiring a proposer-local sidecar, but reject immutable
             // State/Kura identity drift at ingress.
             if self.historical_proposal_anchor_wait(&proposal).is_err() {
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             }
             return self.insert_historical_lane_certificate(proposal, prepare_qc, commit_qc);
         }
@@ -8878,7 +8754,7 @@ impl V2LaneWorkAdapter {
             || !self.lane_qc_authorized(&prepare_qc, active_view)
             || !self.lane_qc_authorized(&commit_qc, active_view)
         {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         if self
             .committed_lane_outputs
@@ -8886,7 +8762,7 @@ impl V2LaneWorkAdapter {
             .saturating_add(self.historical_recovery_sessions.len())
             >= self.limits.session_capacity.get()
         {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
 
         let mut next_sessions = self.lane_sessions.clone();
@@ -8901,15 +8777,11 @@ impl V2LaneWorkAdapter {
             match outcome {
                 Ok(LaneBlockSessionInsertOutcome::Inserted) => inserted = true,
                 Ok(LaneBlockSessionInsertOutcome::Duplicate) => {}
-                Err(_) => return V2LaneIngressOutcome::Rejected,
+                Err(_) => return Rejected,
             }
         }
         self.lane_sessions = next_sessions;
-        if inserted {
-            V2LaneIngressOutcome::Inserted
-        } else {
-            V2LaneIngressOutcome::Duplicate
-        }
+        V2LaneIngressOutcome::from_inserted(inserted)
     }
 
     fn insert_historical_lane_certificate(
@@ -8926,31 +8798,48 @@ impl V2LaneWorkAdapter {
         let pops = self.pops_for_lane_session(&session);
         let candidate = CertifiedLaneBlockArtifact::new(session.clone(), pops);
         if Kura::validate_certified_lane_block_artifact(&candidate).is_err() {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         if self
             .state
             .certified_lane_block_session_is_applied_or_snapshot_anchored_cached(&session)
         {
-            return V2LaneIngressOutcome::Duplicate;
+            return Duplicate;
         }
         if self
             .historical_recovery_sessions
             .iter()
             .any(|pending| pending.proposal == session.proposal)
         {
-            return V2LaneIngressOutcome::Duplicate;
+            return Duplicate;
         }
         let retained_sessions = self
             .committed_lane_outputs
             .len()
             .saturating_add(self.historical_recovery_sessions.len());
         if retained_sessions >= self.limits.session_capacity.get() {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         self.historical_recovery_sessions.push_back(session);
         self.note_committed_lane_status_change();
-        V2LaneIngressOutcome::Inserted
+        Inserted
+    }
+
+    fn lane_descriptor_matches_current_context(&self, descriptor: &LaneBlockDescriptorV1) -> bool {
+        descriptor.proposal_height == self.context.height
+            && self.qc_mode_tag_matches_context(
+                &descriptor.qc_mode_tag,
+                descriptor.lane_id,
+                descriptor.dataspace_id,
+            )
+            && self.lane_route_active(
+                LaneIncarnation::from_descriptor(descriptor),
+                descriptor.proposal_height,
+            )
+            && self
+                .expected_lane_validators(descriptor.lane_id, descriptor.proposal_height)
+                .as_deref()
+                == Some(descriptor.validator_set.as_slice())
     }
 
     fn lane_proposal_authorized(
@@ -8962,7 +8851,7 @@ impl V2LaneWorkAdapter {
     ) -> bool {
         let descriptor = &proposal.descriptor;
         if let Some(record) = self.historical_autonomous_recovery_record_for_proposal(proposal) {
-            let Some(author) = self.expected_autonomous_lane_author(proposal) else {
+            let Some(author) = lane_proposal_author(proposal) else {
                 return false;
             };
             return &record.payload.producer == author
@@ -8975,32 +8864,19 @@ impl V2LaneWorkAdapter {
                     && hint.proposal_view == anchor.ownership.proposal_view
             });
         }
-        if descriptor.proposal_height != self.context.height
-            || descriptor.lane_block_view > active_view
+        if descriptor.lane_block_view > active_view
             || proposal.payload_block_hint.as_ref().is_none_or(|hint| {
                 hint.proposal_height != descriptor.proposal_height
                     || hint.proposal_view > active_view
             })
-            || !self.qc_mode_tag_matches_context(
-                &descriptor.qc_mode_tag,
-                descriptor.lane_id,
-                descriptor.dataspace_id,
-            )
-            || !self.lane_route_active(
-                descriptor.lane_id,
-                descriptor.dataspace_id,
-                descriptor.lane_incarnation,
-                descriptor.proposal_height,
-            )
-            || self.expected_lane_validators(descriptor.lane_id, descriptor.proposal_height)
-                != Some(descriptor.validator_set.clone())
+            || !self.lane_descriptor_matches_current_context(descriptor)
         {
             return false;
         }
         let autonomous_author = self
             .durable_autonomous_payload_for_proposal(proposal)
             .and_then(|payload| {
-                (self.expected_autonomous_lane_author(proposal) == Some(&payload.producer))
+                (lane_proposal_author(proposal) == Some(&payload.producer))
                     .then_some(payload.producer)
             });
         let Some(author) = autonomous_author
@@ -9042,27 +8918,27 @@ impl V2LaneWorkAdapter {
         lane_proposal_author(proposal)
     }
 
+    fn current_lane_body_validators(
+        &self,
+        body: &iroha_data_model::block::consensus::LaneBlockVoteBodyV1,
+        active_view: wire::View,
+    ) -> Option<Vec<PeerId>> {
+        (body.proposal_height == self.context.height
+            && body.lane_block_view <= active_view
+            && self.qc_mode_tag_matches_context(&body.qc_mode_tag, body.lane_id, body.dataspace_id)
+            && self.lane_route_active(LaneIncarnation::from_vote_body(body), body.proposal_height))
+        .then(|| self.expected_lane_validators(body.lane_id, body.proposal_height))
+        .flatten()
+    }
+
     fn lane_vote_authorized(&self, vote: &LaneBlockVoteV1, active_view: wire::View) -> bool {
         let body = &vote.body;
         if body.proposal_height == self.context.height {
-            body.lane_block_view <= active_view
-                && self.qc_mode_tag_matches_context(
-                    &body.qc_mode_tag,
-                    body.lane_id,
-                    body.dataspace_id,
-                )
-                && self.lane_route_active(
-                    body.lane_id,
-                    body.dataspace_id,
-                    body.lane_incarnation,
-                    body.proposal_height,
-                )
-                && self
-                    .expected_lane_validators(body.lane_id, body.proposal_height)
-                    .is_some_and(|validators| {
-                        HashOf::new(&validators) == body.validator_set_hash
-                            && validators.contains(&vote.signer)
-                    })
+            self.current_lane_body_validators(body, active_view)
+                .is_some_and(|validators| {
+                    HashOf::new(&validators) == body.validator_set_hash
+                        && validators.contains(&vote.signer)
+                })
         } else {
             self.historical_autonomous_recovery_proposal_for_vote_body(body)
                 .is_some_and(|proposal| proposal.descriptor.validator_set.contains(&vote.signer))
@@ -9077,21 +8953,8 @@ impl V2LaneWorkAdapter {
     fn lane_qc_authorized(&self, qc: &LaneBlockQcV1, active_view: wire::View) -> bool {
         let body = &qc.body;
         if body.proposal_height == self.context.height {
-            body.lane_block_view <= active_view
-                && self.qc_mode_tag_matches_context(
-                    &body.qc_mode_tag,
-                    body.lane_id,
-                    body.dataspace_id,
-                )
-                && self.lane_route_active(
-                    body.lane_id,
-                    body.dataspace_id,
-                    body.lane_incarnation,
-                    body.proposal_height,
-                )
-                && self
-                    .expected_lane_validators(body.lane_id, body.proposal_height)
-                    .is_some_and(|validators| validators == qc.validator_set)
+            self.current_lane_body_validators(body, active_view)
+                .is_some_and(|validators| validators == qc.validator_set)
         } else {
             self.historical_autonomous_recovery_proposal_for_vote_body(body)
                 .is_some_and(|proposal| proposal.descriptor.validator_set == qc.validator_set)
@@ -9101,51 +8964,50 @@ impl V2LaneWorkAdapter {
         }
     }
 
+    fn lane_proposal_can_progress(&self, proposal: &LaneBlockProposalV1) -> bool {
+        let historical = self
+            .historical_autonomous_recovery_record_for_proposal(proposal)
+            .is_some();
+        (proposal.descriptor.proposal_height == self.context.height || historical)
+            && (historical
+                || !self.decision_pending()
+                || self.proposal_is_bound_to_decided_carrier(proposal))
+            && self.proposal_body_available(proposal)
+    }
+
+    fn sign_and_fanout_lane_vote(&mut self, proposal: &LaneBlockProposalV1, phase: CertPhase) {
+        let Some(vote) = self.sign_lane_vote(proposal, phase) else {
+            return;
+        };
+        if self
+            .lane_sessions
+            .insert_vote(vote.clone(), Some(&self.local_peer))
+            .is_ok()
+        {
+            self.fanout_lane_message(
+                BlockMessage::LaneBlockVote(vote),
+                &proposal.descriptor.validator_set,
+            );
+        }
+    }
+
     fn drive_lane_sessions(&mut self) {
         self.prune_lane_ready_authorizations();
         let proposals = self
             .lane_sessions
             .local_prepare_vote_proposals_for(&self.local_peer);
         for proposal in proposals {
-            let historical = self
-                .historical_autonomous_recovery_record_for_proposal(&proposal)
-                .is_some();
-            if (proposal.descriptor.proposal_height != self.context.height && !historical)
-                || (!historical
-                    && self.decision_pending()
-                    && !self.proposal_is_bound_to_decided_carrier(&proposal))
-                || !self.proposal_body_available(&proposal)
-            {
+            if !self.lane_proposal_can_progress(&proposal) {
                 continue;
             }
-            let Some(vote) = self.sign_lane_vote(&proposal, CertPhase::Prepare) else {
-                continue;
-            };
-            if self
-                .lane_sessions
-                .insert_vote(vote.clone(), Some(&self.local_peer))
-                .is_ok()
-            {
-                self.fanout_lane_message(
-                    BlockMessage::LaneBlockVote(vote),
-                    &proposal.descriptor.validator_set,
-                );
-            }
+            self.sign_and_fanout_lane_vote(&proposal, CertPhase::Prepare);
         }
 
         let commit_requests = self
             .lane_sessions
             .local_commit_vote_requests_for(&self.local_peer);
         for request in commit_requests {
-            let historical = self
-                .historical_autonomous_recovery_record_for_proposal(&request.proposal)
-                .is_some();
-            if (request.proposal.descriptor.proposal_height != self.context.height && !historical)
-                || (!historical
-                    && self.decision_pending()
-                    && !self.proposal_is_bound_to_decided_carrier(&request.proposal))
-                || !self.proposal_body_available(&request.proposal)
-            {
+            if !self.lane_proposal_can_progress(&request.proposal) {
                 continue;
             }
             if let Err(error) =
@@ -9160,19 +9022,7 @@ impl V2LaneWorkAdapter {
                 self.output_guard.close_admission_for_restart();
                 return;
             }
-            let Some(vote) = self.sign_lane_vote(&request.proposal, CertPhase::Commit) else {
-                continue;
-            };
-            if self
-                .lane_sessions
-                .insert_vote(vote.clone(), Some(&self.local_peer))
-                .is_ok()
-            {
-                self.fanout_lane_message(
-                    BlockMessage::LaneBlockVote(vote),
-                    &request.proposal.descriptor.validator_set,
-                );
-            }
+            self.sign_and_fanout_lane_vote(&request.proposal, CertPhase::Commit);
         }
 
         for qc in self.lane_sessions.drain_newly_sealed_qcs() {
@@ -9214,13 +9064,11 @@ impl V2LaneWorkAdapter {
                 .authorized_payload_availability_body_for(proposal)
             {
                 Some(availability) => {
-                    let historical = self
-                        .historical_autonomous_recovery_record_for_proposal(proposal);
+                    let historical =
+                        self.historical_autonomous_recovery_record_for_proposal(proposal);
                     if historical.is_none()
                         && !self.lane_route_active(
-                            proposal.descriptor.lane_id,
-                            proposal.descriptor.dataspace_id,
-                            proposal.descriptor.lane_incarnation,
+                            LaneIncarnation::from_descriptor(&proposal.descriptor),
                             proposal.descriptor.proposal_height,
                         )
                     {
@@ -9247,7 +9095,7 @@ impl V2LaneWorkAdapter {
                     };
                     let authorization = self
                         .lane_ready_authorizations
-                        .remove(&Self::lane_ready_session_key(proposal))?;
+                        .remove(&lane_session_key(proposal))?;
                     Some(
                         LanePayloadAvailabilityVoteV1::new_signed_with_authorization(
                             authorization,
@@ -9581,7 +9429,7 @@ impl V2LaneWorkAdapter {
         &self,
         body: &iroha_data_model::block::consensus::LaneBlockVoteBodyV1,
     ) -> bool {
-        let key = crate::lane_consensus::LaneBlockSessionKey {
+        let key = LaneBlockSessionKey {
             lane_id: body.lane_id,
             dataspace_id: body.dataspace_id,
             lane_incarnation: body.lane_incarnation,
@@ -9610,28 +9458,18 @@ impl V2LaneWorkAdapter {
             self.state
                 .authoritative_lane_peer_ids_at_height(lane_id, proposal_height)
         } else {
-            self.context
-                .roster
-                .iter()
-                .map(|entry| entry.validator.clone())
-                .collect()
+            height_context_validator_set(&self.context)
         };
         validators.sort();
         validators.dedup();
         (!validators.is_empty()).then_some(validators)
     }
 
-    fn lane_route_active(
-        &self,
-        lane_id: LaneId,
-        dataspace_id: DataSpaceId,
-        lane_incarnation: Hash,
-        proposal_height: u64,
-    ) -> bool {
+    fn lane_route_active(&self, lane: LaneIncarnation, proposal_height: u64) -> bool {
         self.state.lane_route_and_incarnation_active_at_height(
-            lane_id,
-            dataspace_id,
-            lane_incarnation,
+            lane.lane_id,
+            lane.dataspace_id,
+            lane.incarnation,
             proposal_height,
         )
     }
@@ -9669,6 +9507,11 @@ impl V2LaneWorkAdapter {
         LaneRelayEnvelope::lane_qc_mode_tag_for(lane_id, dataspace_id, &context_tag)
     }
 
+    fn hydration_error(&self, message: &'static str) -> V2LaneWorkError {
+        self.output_guard.close_admission_for_restart();
+        InvalidContext(message.to_owned())
+    }
+
     fn hydrate_canonical_lane_artifacts(&mut self) -> Result<(), V2LaneWorkError> {
         let active_routes = self
             .state
@@ -9684,12 +9527,10 @@ impl V2LaneWorkAdapter {
         let historical_records = self
             .kura
             .historical_autonomous_lane_recovery_records_bounded(historical_read_limit)
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            .map_err(|error| Persistence(error.to_string()))?;
         if historical_records.len() > hydration_capacity {
-            self.output_guard.close_admission_for_restart();
-            return Err(V2LaneWorkError::InvalidContext(
-                "historical autonomous recovery inventory exceeds bounded session capacity"
-                    .to_owned(),
+            return Err(self.hydration_error(
+                "historical autonomous recovery inventory exceeds bounded session capacity",
             ));
         }
         for record in historical_records {
@@ -9698,16 +9539,14 @@ impl V2LaneWorkAdapter {
                 self.kura.as_ref(),
                 &record,
             )
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            .map_err(|error| Persistence(error.to_string()))?;
             self.kura
                 .validate_historical_autonomous_lane_recovery_record_dependencies(&record)
-                .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+                .map_err(|error| Persistence(error.to_string()))?;
             let proposal = &record.payload.origin_proposal;
             if proposal.descriptor.proposal_height >= self.context.height {
-                self.output_guard.close_admission_for_restart();
-                return Err(V2LaneWorkError::InvalidContext(
-                    "historical autonomous recovery record is not earlier than the live context"
-                        .to_owned(),
+                return Err(self.hydration_error(
+                    "historical autonomous recovery record is not earlier than the live context",
                 ));
             }
             let committed = record
@@ -9720,10 +9559,8 @@ impl V2LaneWorkAdapter {
                 })
                 .count();
             if committed != 0 && committed != record.reservation_group.ordered_keys.len() {
-                self.output_guard.close_admission_for_restart();
-                return Err(V2LaneWorkError::InvalidContext(
-                    "historical autonomous recovery FIFO group is only partially committed"
-                        .to_owned(),
+                return Err(self.hydration_error(
+                    "historical autonomous recovery FIFO group is only partially committed",
                 ));
             }
             if committed == record.reservation_group.ordered_keys.len() {
@@ -9745,10 +9582,8 @@ impl V2LaneWorkAdapter {
                             != Some(pop)
                     })
                 {
-                    self.output_guard.close_admission_for_restart();
-                    return Err(V2LaneWorkError::InvalidContext(
-                        "historical autonomous recovery record conflicts with its certified slot"
-                            .to_owned(),
+                    return Err(self.hydration_error(
+                        "historical autonomous recovery record conflicts with its certified slot",
                     ));
                 }
                 continue;
@@ -9760,24 +9595,21 @@ impl V2LaneWorkAdapter {
                 }
                 std::collections::btree_map::Entry::Occupied(entry) if entry.get() == &record => {}
                 std::collections::btree_map::Entry::Occupied(_) => {
-                    self.output_guard.close_admission_for_restart();
-                    return Err(V2LaneWorkError::InvalidContext(
-                        "historical autonomous recovery slot has conflicting immutable records"
-                            .to_owned(),
+                    return Err(self.hydration_error(
+                        "historical autonomous recovery slot has conflicting immutable records",
                     ));
                 }
             }
             if self.lane_sessions.len() >= hydration_capacity
                 && !self.lane_sessions.contains_proposal(proposal)
             {
-                self.output_guard.close_admission_for_restart();
-                return Err(V2LaneWorkError::InvalidContext(
-                    "historical autonomous recovery sessions exceed bounded capacity".to_owned(),
+                return Err(self.hydration_error(
+                    "historical autonomous recovery sessions exceed bounded capacity",
                 ));
             }
             self.lane_sessions
                 .insert_recovered_proposal_replacing_uncommitted_conflict(proposal.clone())
-                .map_err(|error| V2LaneWorkError::InvalidContext(error.to_string()))?;
+                .map_err(|error| InvalidContext(error.to_string()))?;
             self.authorize_autonomous_ready_from_durable_input(
                 &record.payload,
                 proposal,
@@ -9802,11 +9634,10 @@ impl V2LaneWorkAdapter {
                     }
                 },
             )
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            .map_err(|error| Persistence(error.to_string()))?;
         if recovered_autonomous.len() > hydration_capacity {
-            self.output_guard.close_admission_for_restart();
-            return Err(V2LaneWorkError::InvalidContext(
-                "durable autonomous route count exceeds bounded hydration capacity".to_owned(),
+            return Err(self.hydration_error(
+                "durable autonomous route count exceeds bounded hydration capacity",
             ));
         }
         for (artifact, _) in recovered_autonomous {
@@ -9827,7 +9658,7 @@ impl V2LaneWorkAdapter {
                     .flatten()
                     .is_some()
                 || !self.unanchored_autonomous_origin_matches_context(proposal)
-                || self.expected_autonomous_lane_author(proposal) != Some(&payload.producer)
+                || lane_proposal_author(proposal) != Some(&payload.producer)
                 || !self.autonomous_reservation_keys_are_canonical(
                     proposal,
                     &payload.producer,
@@ -9847,10 +9678,8 @@ impl V2LaneWorkAdapter {
                     // idempotent replay, not a second owner for the slot.
                 }
                 std::collections::btree_map::Entry::Occupied(_) => {
-                    self.output_guard.close_admission_for_restart();
-                    return Err(V2LaneWorkError::InvalidContext(
-                        "durable autonomous payload index contains conflicting bytes for the current slot"
-                            .to_owned(),
+                    return Err(self.hydration_error(
+                        "durable autonomous payload index contains conflicting bytes for the current slot",
                     ));
                 }
             }
@@ -9861,9 +9690,8 @@ impl V2LaneWorkAdapter {
             .saturating_add(self.historical_autonomous_recovery_records.len())
             > hydration_capacity
         {
-            self.output_guard.close_admission_for_restart();
-            return Err(V2LaneWorkError::InvalidContext(
-                "current and historical autonomous hydration exceeds bounded capacity".to_owned(),
+            return Err(self.hydration_error(
+                "current and historical autonomous hydration exceeds bounded capacity",
             ));
         }
         // Reconstruct a sidecar if this is the post-application crash window.
@@ -9904,9 +9732,7 @@ impl V2LaneWorkAdapter {
                     .state
                     .lane_block_artifact_is_applied_or_snapshot_anchored_cached(&artifact)
                 || !self.lane_route_active(
-                    ownership.lane_id,
-                    ownership.dataspace_id,
-                    ownership.lane_incarnation,
+                    LaneIncarnation::from_ownership(&ownership),
                     ownership.proposal_height,
                 )
             {
@@ -9936,9 +9762,7 @@ impl V2LaneWorkAdapter {
             .filter(|artifact| {
                 let ownership = &artifact.ownership;
                 self.lane_route_active(
-                    ownership.lane_id,
-                    ownership.dataspace_id,
-                    ownership.lane_incarnation,
+                    LaneIncarnation::from_ownership(ownership),
                     ownership.proposal_height,
                 ) && proposal_from_ownership(ownership, artifact.proposal_block_hash).as_ref()
                     == Some(proposal)
@@ -10028,25 +9852,13 @@ impl V2LaneWorkAdapter {
         let Some(hint) = proposal.payload_block_hint else {
             return false;
         };
-        let Some(height) = usize::try_from(hint.proposal_height)
-            .ok()
-            .and_then(NonZeroUsize::new)
-        else {
+        let Some(block) = self.kura_block_for_payload_hint(hint) else {
             return false;
         };
-        let Some(block) = self.kura.get_block(height) else {
-            return false;
-        };
-        if block.hash() != hint.proposal_block_hash
-            || block.header().view_change_index() != hint.proposal_view
-        {
-            return false;
-        }
         let expected_epoch = if hint.proposal_height == self.context.height {
             self.context.epoch
         } else {
-            let world = self.state.world_view();
-            crate::sumeragi::epoch_for_height_from_world(&world, hint.proposal_height)
+            self.epoch_for_height(hint.proposal_height)
         };
         let Some(durable_payload) = self
             .kura
@@ -10063,49 +9875,38 @@ impl V2LaneWorkAdapter {
         durable_payload.origin_proposal == *proposal
             && block.execution_context().is_some_and(|bundle| {
                 bundle.autonomous_lane_payloads.iter().any(|envelope| {
-                    decode_autonomous_lane_payload_envelope(
+                    anchored_autonomous_payload(
                         envelope,
                         self.native_chain_id_hash(),
                         expected_epoch,
+                        hint,
                     )
-                    .and_then(|payload| {
-                        payload.attach_global_hint_exact(
-                            hint,
-                            self.native_chain_id_hash(),
-                            expected_epoch,
-                        )
-                    })
                     .is_ok_and(|payload| payload == durable_payload)
                 })
             })
     }
 
     fn pops_for_lane_qc(&self, qc: &LaneBlockQcV1) -> BTreeMap<PublicKey, Vec<u8>> {
-        if let Some(record) = self
+        let historical = self
             .historical_autonomous_recovery_proposal_for_vote_body(&qc.body)
-            .and_then(|proposal| self.historical_autonomous_recovery_record_for_proposal(&proposal))
-        {
-            return qc
-                .validator_set
-                .iter()
-                .zip(&record.validator_pops)
-                .enumerate()
-                .filter(|(index, _)| bitmap_selects(&qc.signers_bitmap, *index))
-                .map(|(_, (peer, pop))| (peer.public_key().clone(), pop.clone()))
-                .collect();
-        }
-        let world = self.state.world_view();
+            .and_then(|proposal| {
+                self.historical_autonomous_recovery_record_for_proposal(&proposal)
+            });
+        let world = historical.is_none().then(|| self.state.world_view());
         qc.validator_set
             .iter()
             .enumerate()
-            .filter(|(index, _)| {
-                qc.signers_bitmap
-                    .get(index / 8)
-                    .is_some_and(|byte| byte & (1_u8 << (index % 8)) != 0)
-            })
-            .filter_map(|(_, peer)| {
-                crate::state::live_consensus_key_pop_for_peer(&world, peer, qc.body.proposal_height)
-                    .map(|pop| (peer.public_key().clone(), pop))
+            .filter(|(index, _)| bitmap_selects(&qc.signers_bitmap, *index))
+            .filter_map(|(index, peer)| {
+                let pop = match historical {
+                    Some(record) => record.validator_pops.get(index).cloned(),
+                    None => crate::state::live_consensus_key_pop_for_peer(
+                        world.as_ref()?,
+                        peer,
+                        qc.body.proposal_height,
+                    ),
+                }?;
+                Some((peer.public_key().clone(), pop))
             })
             .collect()
     }
@@ -10155,14 +9956,14 @@ impl V2LaneWorkAdapter {
         active_view: wire::View,
     ) -> V2LaneIngressOutcome {
         let Some(reply_route) = reply_route else {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         };
         let body = request.body;
         if reply_route.semantic_target() != &sender {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         let Ok(reply_routes) = NetworkReplyRoutes::try_from_route(reply_route) else {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         };
         let expected_leader = usize::try_from(self.context.leader(body.round.view))
             .ok()
@@ -10171,21 +9972,21 @@ impl V2LaneWorkAdapter {
         if !self.native_request_matches_context(&request, active_view)
             || expected_leader != Some(&sender)
         {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         let Some((validators, min_signers, pops, _)) = self.native_committee(&body) else {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         };
         if !validators.contains(&self.local_peer) {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         match body.phase {
             NativeAmxPhase::Prepare if prepare_qc.is_some() => {
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             }
             NativeAmxPhase::Commit => {
                 let Some(prepare_qc) = prepare_qc else {
-                    return V2LaneIngressOutcome::Rejected;
+                    return Rejected;
                 };
                 let request = NativeAmxCommitRequestV2 {
                     request: request.clone(),
@@ -10201,13 +10002,13 @@ impl V2LaneWorkAdapter {
                     )
                     .is_err()
                 {
-                    return V2LaneIngressOutcome::Rejected;
+                    return Rejected;
                 }
             }
             NativeAmxPhase::Prepare => {}
         }
         let Some(vote) = self.sign_native_request_once(&request, active_view) else {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         };
         if !self.push_effect(V2LaneWorkEffect::PostNativeAmx {
             peer: sender,
@@ -10217,9 +10018,9 @@ impl V2LaneWorkAdapter {
                 NativeAmxPhase::Commit => NativeAmxMessage::CommitVote(vote),
             },
         }) {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
-        V2LaneIngressOutcome::Inserted
+        Inserted
     }
 
     fn accept_native_vote(
@@ -10234,13 +10035,13 @@ impl V2LaneWorkAdapter {
                 .validate_ingress(expected_phase, Some(&sender))
                 .is_err()
         {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         let Some((validators, _, _, _)) = self.native_committee(&vote.body) else {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         };
         if !validators.contains(&vote.signer) {
-            return V2LaneIngressOutcome::Rejected;
+            return Rejected;
         }
         let key = NativeVoteClaimKey {
             session: NativeAmxSessionKey::from_body(&vote.body),
@@ -10253,9 +10054,9 @@ impl V2LaneWorkAdapter {
         };
         if let Some(existing) = self.native_claims.get(&key) {
             return if existing == &vote.body {
-                V2LaneIngressOutcome::Duplicate
+                Duplicate
             } else {
-                V2LaneIngressOutcome::Rejected
+                Rejected
             };
         }
         let claim_capacity = self
@@ -10265,7 +10066,7 @@ impl V2LaneWorkAdapter {
             .saturating_mul(self.limits.body_buckets_per_session.get());
         while self.native_claims.len() >= claim_capacity {
             let Some(oldest) = self.native_claim_order.pop_front() else {
-                return V2LaneIngressOutcome::Rejected;
+                return Rejected;
             };
             self.native_claims.remove(&oldest);
         }
@@ -10274,14 +10075,14 @@ impl V2LaneWorkAdapter {
             Ok(()) => {
                 self.native_claims.insert(key, body);
                 self.native_claim_order.push_back(key);
-                V2LaneIngressOutcome::Inserted
+                Inserted
             }
-            Err(NativeAmxSessionError::DuplicateSigner) => V2LaneIngressOutcome::Duplicate,
+            Err(NativeAmxSessionError::DuplicateSigner) => Duplicate,
             Err(
                 NativeAmxSessionError::PhaseMismatch
                 | NativeAmxSessionError::PlanEquivocation
                 | NativeAmxSessionError::Capacity,
-            ) => V2LaneIngressOutcome::Rejected,
+            ) => Rejected,
         }
     }
 
@@ -10333,20 +10134,31 @@ impl V2LaneWorkAdapter {
         Hash::new(chain_id.as_bytes())
     }
 
-    fn native_coordinator_height_is_current(&self, body: &NativeAmxAttestationBodyV2) -> bool {
-        let expected = self
-            .kura
+    #[inline]
+    fn epoch_for_height(&self, height: u64) -> u64 {
+        let world = self.state.world_view();
+        crate::sumeragi::epoch_for_height_from_world(&world, height)
+    }
+
+    fn latest_native_coordinator_artifact(
+        &self,
+        body: &NativeAmxAttestationBodyV2,
+    ) -> Option<crate::kura::LaneBlockArtifact> {
+        self.kura
             .latest_lane_block_artifact_matching(body.coordinator_lane_id, |artifact| {
                 let ownership = &artifact.ownership;
                 ownership.dataspace_id == body.coordinator_dataspace_id
                     && ownership.lane_incarnation == body.coordinator_lane_incarnation
                     && self.lane_route_active(
-                        ownership.lane_id,
-                        ownership.dataspace_id,
-                        ownership.lane_incarnation,
+                        LaneIncarnation::from_ownership(ownership),
                         ownership.proposal_height,
                     )
             })
+    }
+
+    fn native_coordinator_height_is_current(&self, body: &NativeAmxAttestationBodyV2) -> bool {
+        let expected = self
+            .latest_native_coordinator_artifact(body)
             .map_or(1, |artifact| {
                 artifact.ownership.lane_block_height.saturating_add(1)
             });
@@ -10359,20 +10171,7 @@ impl V2LaneWorkAdapter {
     ) -> bool {
         let body = &request.body;
         let descriptor = &request.coordinator_proposal.descriptor;
-        let latest =
-            self.kura
-                .latest_lane_block_artifact_matching(body.coordinator_lane_id, |artifact| {
-                    let ownership = &artifact.ownership;
-                    ownership.dataspace_id == body.coordinator_dataspace_id
-                        && ownership.lane_incarnation == body.coordinator_lane_incarnation
-                        && self.lane_route_active(
-                            ownership.lane_id,
-                            ownership.dataspace_id,
-                            ownership.lane_incarnation,
-                            ownership.proposal_height,
-                        )
-                });
-        match latest {
+        match self.latest_native_coordinator_artifact(body) {
             None => {
                 descriptor.previous_lane_block_height == 0
                     && descriptor.previous_lane_block_descriptor_hash.is_none()
@@ -10736,28 +10535,9 @@ impl V2LaneWorkAdapter {
                 ownership.payload_ownership_hash = replay.payload_ownership_hash;
                 ownership.rbc_instance_hash = replay.rbc_instance_hash;
                 ownership.lane_block_descriptor_hash = Some(replay.lane_block_descriptor_hash);
-                let descriptor = LaneBlockDescriptorV1 {
-                    lane_id: ownership.lane_id,
-                    dataspace_id: ownership.dataspace_id,
-                    lane_incarnation: ownership.lane_incarnation,
-                    proposal_height: ownership.proposal_height,
-                    previous_lane_block_height: ownership.previous_lane_block_height,
-                    previous_lane_block_descriptor_hash: ownership
-                        .previous_lane_block_descriptor_hash,
-                    lane_block_height: ownership.lane_block_height,
-                    lane_block_view: ownership.lane_block_view,
-                    subject_hash: ownership.subject_hash,
-                    payload_ownership_hash: ownership.payload_ownership_hash,
-                    rbc_instance_hash: ownership.rbc_instance_hash,
-                    accepted_candidate_indices,
-                    accepted_transaction_hashes,
-                    validator_set_hash_version: VALIDATOR_SET_HASH_VERSION_V1,
-                    validator_set_hash: HashOf::new(&validators),
-                    validator_set: validators.clone(),
-                    validator_count: ownership.lane_block_descriptor_validator_count,
-                    min_quorum: ownership.lane_block_descriptor_min_quorum,
-                    qc_mode_tag,
-                    descriptor_hash: replay.lane_block_descriptor_hash,
+                let Some(descriptor) = lane_block_descriptor_from_ownership(&ownership) else {
+                    unavailable.extend(members.iter().map(|(index, _, _)| *index));
+                    continue;
                 };
                 let mut proposal = LaneBlockProposalV1 {
                     descriptor,
@@ -10767,7 +10547,7 @@ impl V2LaneWorkAdapter {
                 proposal.proposal_hash = proposal.computed_proposal_hash();
                 proposal
             };
-            if crate::lane_consensus::validate_lane_block_proposal(&proposal).is_err()
+            if validate_lane_block_proposal(&proposal).is_err()
                 || proposal.descriptor.lane_incarnation != participant_lane_incarnation
                 || proposal.descriptor.validator_set != validators
                 || usize::try_from(proposal.descriptor.min_quorum).ok() != Some(min_signers)
@@ -10841,7 +10621,7 @@ impl V2LaneWorkAdapter {
         });
         let coordinator_proposal = matching_proposals.next()?;
         if matching_proposals.next().is_some()
-            || crate::lane_consensus::validate_lane_block_proposal(coordinator_proposal).is_err()
+            || validate_lane_block_proposal(coordinator_proposal).is_err()
         {
             return None;
         }
@@ -10948,28 +10728,16 @@ impl V2LaneWorkAdapter {
         for (participant, prepare_request, validators, min_signers, pops, aligned_pops) in prepared
         {
             let prepare_body = prepare_request.body;
-            let prepare_votes = self.native_sessions.sorted_votes_for_body_from(
+            let prepare_qc = self.certify_native_amx_phase(
                 session,
-                &prepare_body,
-                &validators,
-            );
-            if prepare_votes.len() < min_signers {
-                return None;
-            }
-            let prepare_qc = aggregate_votes_to_qc(
                 prepare_body,
-                validators.clone(),
-                aligned_pops.clone(),
-                &prepare_votes,
+                validators,
                 min_signers,
-            )
-            .ok()?;
-            if validate_native_amx_qc(&prepare_qc, &prepare_body, &validators, min_signers, &pops)
-                .is_err()
-            {
-                return None;
-            }
-            self.retire_native_requests(&prepare_body);
+                &pops,
+                aligned_pops,
+            )?;
+            let validators = prepare_qc.validator_set().to_vec();
+            let aligned_pops = prepare_qc.validator_set_pops().to_vec();
             let mut commit_request = prepare_request;
             commit_request.body.phase = NativeAmxPhase::Commit;
             self.ensure_native_commit_requests(&commit_request, &prepare_qc, &validators, view);
@@ -10996,26 +10764,14 @@ impl V2LaneWorkAdapter {
         ) in certified_prepares
         {
             let commit_body = commit_request.body;
-            let commit_votes =
-                self.native_sessions
-                    .sorted_votes_for_body_from(session, &commit_body, &validators);
-            if commit_votes.len() < min_signers {
-                return None;
-            }
-            let commit_qc = aggregate_votes_to_qc(
+            let commit_qc = self.certify_native_amx_phase(
+                session,
                 commit_body,
-                validators.clone(),
-                aligned_pops,
-                &commit_votes,
+                validators,
                 min_signers,
-            )
-            .ok()?;
-            if validate_native_amx_qc(&commit_qc, &commit_body, &validators, min_signers, &pops)
-                .is_err()
-            {
-                return None;
-            }
-            self.retire_native_requests(&commit_body);
+                &pops,
+                aligned_pops,
+            )?;
             legs.push(NativeAmxLegRecordV2 {
                 lane_id: participant.route.lane_id,
                 dataspace_id: participant.route.dataspace_id,
@@ -11037,6 +10793,29 @@ impl V2LaneWorkAdapter {
         )
     }
 
+    fn certify_native_amx_phase(
+        &mut self,
+        session: NativeAmxSessionKey,
+        body: NativeAmxAttestationBodyV2,
+        validators: Vec<PeerId>,
+        min_signers: usize,
+        pops: &BTreeMap<PublicKey, Vec<u8>>,
+        aligned_pops: Vec<Vec<u8>>,
+    ) -> Option<NativeAmxAttestationQcV2> {
+        let votes = self
+            .native_sessions
+            .sorted_votes_for_body_from(session, &body, &validators);
+        if votes.len() < min_signers {
+            return None;
+        }
+        let qc = aggregate_votes_to_qc(body, validators, aligned_pops, &votes, min_signers).ok()?;
+        if validate_native_amx_qc(&qc, &body, qc.validator_set(), min_signers, pops).is_err() {
+            return None;
+        }
+        self.retire_native_requests(&body);
+        Some(qc)
+    }
+
     fn assemble_native_receipt(
         &self,
         source_id: [u8; Hash::LENGTH],
@@ -11046,7 +10825,7 @@ impl V2LaneWorkAdapter {
         legs: Vec<NativeAmxLegRecordV2>,
     ) -> Option<NativeAmxReceipt> {
         let descriptor = &coordinator_proposal.descriptor;
-        if crate::lane_consensus::validate_lane_block_proposal(coordinator_proposal).is_err()
+        if validate_lane_block_proposal(coordinator_proposal).is_err()
             || descriptor.lane_id != coordinator.lane_id
             || descriptor.dataspace_id != coordinator.dataspace_id
             || descriptor.proposal_height != self.context.height
@@ -11083,26 +10862,12 @@ impl V2LaneWorkAdapter {
         validators: &[PeerId],
         active_view: wire::View,
     ) {
-        let body = request.body;
-        for peer in validators {
-            if peer == &self.local_peer {
-                if self
-                    .native_sessions
-                    .sorted_votes_for_body(NativeAmxSessionKey::from_body(&body), &body)
-                    .iter()
-                    .all(|vote| vote.signer != self.local_peer)
-                    && let Some(vote) = self.sign_native_request_once(request, active_view)
-                {
-                    let _ = self.native_sessions.insert_vote(vote);
-                }
-                continue;
-            }
-            self.register_native_request(
-                body,
-                peer.clone(),
-                NativeAmxMessage::PrepareRequest(request.clone()),
-            );
-        }
+        self.ensure_native_requests(
+            request,
+            validators,
+            active_view,
+            NativeAmxMessage::PrepareRequest(request.clone()),
+        );
     }
 
     fn ensure_native_commit_requests(
@@ -11111,6 +10876,24 @@ impl V2LaneWorkAdapter {
         prepare_qc: &NativeAmxAttestationQcV2,
         validators: &[PeerId],
         active_view: wire::View,
+    ) {
+        self.ensure_native_requests(
+            request,
+            validators,
+            active_view,
+            NativeAmxMessage::CommitRequest(NativeAmxCommitRequestV2 {
+                request: request.clone(),
+                prepare_qc: prepare_qc.clone(),
+            }),
+        );
+    }
+
+    fn ensure_native_requests(
+        &mut self,
+        request: &NativeAmxAttestationRequestV2,
+        validators: &[PeerId],
+        active_view: wire::View,
+        remote_message: NativeAmxMessage,
     ) {
         let body = request.body;
         for peer in validators {
@@ -11126,14 +10909,7 @@ impl V2LaneWorkAdapter {
                 }
                 continue;
             }
-            self.register_native_request(
-                body,
-                peer.clone(),
-                NativeAmxMessage::CommitRequest(NativeAmxCommitRequestV2 {
-                    request: request.clone(),
-                    prepare_qc: prepare_qc.clone(),
-                }),
-            );
+            self.register_native_request(body, peer.clone(), remote_message.clone());
         }
     }
 
@@ -11178,18 +10954,13 @@ impl V2LaneWorkAdapter {
 
     fn lane_drain_has_local_blockers(&self, body: &LaneDrainCertificateBodyV1) -> bool {
         let intent = &body.intent;
+        let lane =
+            LaneIncarnation::new(intent.lane_id, intent.dataspace_id, intent.lane_incarnation);
         let route_matches = |lane_id: LaneId, dataspace_id: DataSpaceId, incarnation: Hash| {
-            lane_id == intent.lane_id
-                && dataspace_id == intent.dataspace_id
-                && incarnation == intent.lane_incarnation
+            LaneIncarnation::new(lane_id, dataspace_id, incarnation) == lane
         };
         let proposal_matches = |proposal: &LaneBlockProposalV1| {
-            let descriptor = &proposal.descriptor;
-            route_matches(
-                descriptor.lane_id,
-                descriptor.dataspace_id,
-                descriptor.lane_incarnation,
-            )
+            LaneIncarnation::from_descriptor(&proposal.descriptor) == lane
         };
 
         let Some(queue) = self.lane_drain_queue.as_ref() else {
@@ -11238,22 +11009,11 @@ impl V2LaneWorkAdapter {
             || self
                 .pending_autonomous_anchor_payloads
                 .values()
-                .any(|payload| {
-                    lane_executable_payload_carries_lane(
-                        payload,
-                        intent.lane_id,
-                        intent.dataspace_id,
-                        intent.lane_incarnation,
-                    )
-                })
-            || self.autonomous_payloads.values().any(|payload| {
-                lane_executable_payload_carries_lane(
-                    payload,
-                    intent.lane_id,
-                    intent.dataspace_id,
-                    intent.lane_incarnation,
-                )
-            })
+                .any(|payload| lane_executable_payload_carries_lane(payload, lane))
+            || self
+                .autonomous_payloads
+                .values()
+                .any(|payload| lane_executable_payload_carries_lane(payload, lane))
             || self.native_sessions.has_pending_votes_for_lane(
                 intent.lane_id,
                 intent.dataspace_id,
@@ -11275,18 +11035,10 @@ impl V2LaneWorkAdapter {
                 .merge_entries
                 .values()
                 .any(|pending| match &pending.stage {
-                    PendingMergeStage::Collecting(candidate) => merge_candidate_carries_lane(
-                        candidate,
-                        intent.lane_id,
-                        intent.dataspace_id,
-                        intent.lane_incarnation,
-                    ),
-                    PendingMergeStage::Certified(entry) => merge_entry_carries_lane(
-                        entry,
-                        intent.lane_id,
-                        intent.dataspace_id,
-                        intent.lane_incarnation,
-                    ),
+                    PendingMergeStage::Collecting(candidate) => {
+                        merge_candidate_carries_lane(candidate, lane)
+                    }
+                    PendingMergeStage::Certified(entry) => merge_entry_carries_lane(entry, lane),
                 })
         {
             return true;
@@ -11314,7 +11066,7 @@ impl V2LaneWorkAdapter {
             .collect::<Vec<_>>();
         let certificate = aggregate_lane_drain_votes(body.clone(), committee.to_vec(), &votes)
             .map_err(|error| {
-                V2LaneWorkError::InvalidContext(format!(
+                InvalidContext(format!(
                     "validated lane-drain votes failed exact quorum aggregation: {error}"
                 ))
             })?;
@@ -11334,26 +11086,22 @@ impl V2LaneWorkAdapter {
             return Ok(());
         }
         let output_guard = Arc::clone(&self.output_guard);
-        let operation = output_guard
-            .begin_fail_stop_operation()
-            .ok_or(V2LaneWorkError::RestartRequired)?;
+        let operation = begin_fail_stop(&output_guard)?;
         let signing_guard = self.lane_drain_signing_guard.as_ref().ok_or_else(|| {
-            V2LaneWorkError::SigningGuard(
-                "lane-drain validator has no durable drain/commit signing guard".to_owned(),
-            )
+            signing_guard_error("lane-drain validator has no durable drain/commit signing guard")
         })?;
         signing_guard
             .authorize_drain(body)
-            .map_err(|error| V2LaneWorkError::SigningGuard(error.to_string()))?;
+            .map_err(|error| SigningGuard(error.to_string()))?;
         let vote = LaneDrainVoteV1::new_signed(
             body.clone(),
             self.local_peer.clone(),
             self.key_pair.private_key(),
         )
-        .map_err(|error| V2LaneWorkError::SigningGuard(error.to_string()))?;
+        .map_err(|error| SigningGuard(error.to_string()))?;
         self.lane_drain_votes
             .insert_vote(vote, Instant::now())
-            .map_err(|reason| V2LaneWorkError::InvalidContext(reason.to_owned()))?;
+            .map_err(|reason| InvalidContext(reason.to_owned()))?;
         operation.complete();
         Ok(())
     }
@@ -11412,28 +11160,24 @@ impl V2LaneWorkAdapter {
             || self.pre_apply_unlocked_merge_view() != Some(active_view)
             || !self.merge_parent_frontier_is_exact()
         {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         }
         let Some((body, committee)) = self.refresh_lane_drain_body() else {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         };
         if self.lane_drain_has_local_blockers(&body) {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         }
         let inserted = match self.lane_drain_votes.insert_vote(vote, Instant::now()) {
             Ok(inserted) => inserted,
             Err(reason) => {
                 iroha_logger::warn!(%sender, reason, "rejecting invalid lane-drain vote");
-                return Ok(V2LaneIngressOutcome::Rejected);
+                return Ok(Rejected);
             }
         };
         self.seal_lane_drain_certificate_if_quorate(&body, &committee)?;
         self.drive_lane_drain(active_view)?;
-        Ok(if inserted {
-            V2LaneIngressOutcome::Inserted
-        } else {
-            V2LaneIngressOutcome::Duplicate
-        })
+        Ok(V2LaneIngressOutcome::from_inserted(inserted))
     }
 
     fn lane_drain_merge_candidate(
@@ -11453,7 +11197,7 @@ impl V2LaneWorkAdapter {
             .merge_drain_candidate_for_next_carrier(parent_header, active_view, certificate)
             .map(Some)
             .map_err(|error| {
-                V2LaneWorkError::InvalidContext(format!(
+                InvalidContext(format!(
                     "exact lane-drain certificate could not enter canonical merge flow: {error}"
                 ))
             })
@@ -11477,18 +11221,7 @@ impl V2LaneWorkAdapter {
         let Some(parent_height) = NonZeroUsize::new(committed_height) else {
             return false;
         };
-        let Some(expected_parent) = self
-            .context
-            .parent_commit_qc
-            .as_ref()
-            .map(|qc| qc.subject.block_hash)
-            .or_else(|| {
-                self.context
-                    .snapshot_bootstrap
-                    .as_ref()
-                    .map(|anchor| anchor.snapshot_block_hash)
-            })
-        else {
+        let Some(expected_parent) = height_context_parent_hash(&self.context) else {
             return false;
         };
         self.kura
@@ -11659,15 +11392,15 @@ impl V2LaneWorkAdapter {
             let Some((durable_digest, durable_candidate, durable_bytes)) = self
                 .merge_signing_guard
                 .authorized_candidate(&signing_context)
-                .map_err(|error| V2LaneWorkError::SigningGuard(error.to_string()))?
+                .map_err(|error| SigningGuard(error.to_string()))?
             else {
-                return Err(V2LaneWorkError::SigningGuard(
-                    "merge leader candidate body is not durable".to_owned(),
+                return Err(signing_guard_error(
+                    "merge leader candidate body is not durable",
                 ));
             };
             if durable_digest != key.digest || durable_candidate != *candidate {
-                return Err(V2LaneWorkError::SigningGuard(
-                    "durable merge leader candidate differs from the signed value".to_owned(),
+                return Err(signing_guard_error(
+                    "durable merge leader candidate differs from the signed value",
                 ));
             }
             Some(durable_bytes)
@@ -11699,20 +11432,9 @@ impl V2LaneWorkAdapter {
         signer: wire::ValidatorIndex,
         message_digest: Hash,
     ) -> Result<(), MergeSidecarError> {
-        let Some(expected_parent) = self
-            .context
-            .parent_commit_qc
-            .as_ref()
-            .map(|qc| qc.subject.block_hash)
-            .or_else(|| {
-                self.context
-                    .snapshot_bootstrap
-                    .as_ref()
-                    .map(|anchor| anchor.snapshot_block_hash)
-            })
-        else {
-            return Err(MergeSidecarError::SigningGuard(
-                "merge signing requires a committed global parent".to_owned(),
+        let Some(expected_parent) = height_context_parent_hash(&self.context) else {
+            return Err(merge_signing_guard_error(
+                "merge signing requires a committed global parent",
             ));
         };
         if self.pre_apply_unlocked_merge_view() != Some(active_view)
@@ -11781,40 +11503,35 @@ impl V2LaneWorkAdapter {
         }
         let committed_height_usize = self.state.committed_height();
         let committed_height = u64::try_from(committed_height_usize)
-            .map_err(|_| MergeSidecarError::SigningGuard("State height overflow".to_owned()))?;
+            .map_err(|_| merge_signing_guard_error("State height overflow"))?;
         let durable_height = self
             .kura
             .exact_durable_blocks_count()
             .map_err(|error| MergeSidecarError::SigningGuard(error.to_string()))?;
         if durable_height != committed_height_usize {
-            return Err(MergeSidecarError::SigningGuard(
-                "merge signing requires identical committed State and durable Kura frontiers"
-                    .to_owned(),
+            return Err(merge_signing_guard_error(
+                "merge signing requires identical committed State and durable Kura frontiers",
             ));
         }
         let parent_height = usize::try_from(committed_height)
             .ok()
             .and_then(NonZeroUsize::new)
             .ok_or_else(|| {
-                MergeSidecarError::SigningGuard(
-                    "merge signing parent height is not representable".to_owned(),
-                )
+                merge_signing_guard_error("merge signing parent height is not representable")
             })?;
         if self.kura.get_durable_block_hash(parent_height) != Some(expected_parent) {
-            return Err(MergeSidecarError::SigningGuard(
-                "merge signing parent is not the exact durable Kura tip".to_owned(),
+            return Err(merge_signing_guard_error(
+                "merge signing parent is not the exact durable Kura tip",
             ));
         }
         let parent_header = self.state.latest_block_header_fast().ok_or_else(|| {
-            MergeSidecarError::SigningGuard(
-                "merge signing parent header is absent from committed State".to_owned(),
-            )
+            merge_signing_guard_error("merge signing parent header is absent from committed State")
         })?;
         if parent_header.hash() != expected_parent
             || parent_header.height().get() != committed_height
         {
-            return Err(MergeSidecarError::SigningGuard(
-                "merge signing parent header differs from the frozen context".to_owned(),
+            return Err(merge_signing_guard_error(
+                "merge signing parent header differs from the frozen context",
             ));
         }
         self.validate_merge_candidate_for_active_round(candidate, &parent_header, active_view)
@@ -11843,18 +11560,7 @@ impl V2LaneWorkAdapter {
             return Ok(());
         }
 
-        let Some(expected_parent) = self
-            .context
-            .parent_commit_qc
-            .as_ref()
-            .map(|qc| qc.subject.block_hash)
-            .or_else(|| {
-                self.context
-                    .snapshot_bootstrap
-                    .as_ref()
-                    .map(|anchor| anchor.snapshot_block_hash)
-            })
-        else {
+        let Some(expected_parent) = height_context_parent_hash(&self.context) else {
             return Ok(());
         };
         let Some(parent_header) = self.state.latest_block_header_fast() else {
@@ -11878,13 +11584,13 @@ impl V2LaneWorkAdapter {
             .pending_queue_plan_admission_certificates_bounded(
                 self.kura.pending_queue_plan_admission_capacity(),
             )
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?
+            .map_err(|error| Persistence(error.to_string()))?
         {
             let (admission, disposition) = self
                 .state
                 .classify_pending_queue_plan_admission(&certificate_bytes, self.context.height)
                 .map_err(|error| {
-                    V2LaneWorkError::Persistence(format!(
+                    Persistence(format!(
                         "pending QueuePlan admission certificate cannot be reconciled: {error}"
                     ))
                 })?;
@@ -11892,13 +11598,12 @@ impl V2LaneWorkAdapter {
                 PendingQueuePlanAdmissionDisposition::Exact => self
                     .kura
                     .remove_pending_queue_plan_admission_certificate(certificate_hash)
-                    .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?,
+                    .map_err(|error| Persistence(error.to_string()))?,
                 PendingQueuePlanAdmissionDisposition::DefinitiveConflict
                 | PendingQueuePlanAdmissionDisposition::Stale => {
                     let queue = self.lane_drain_queue.as_ref().ok_or_else(|| {
-                        V2LaneWorkError::Persistence(
-                            "losing QueuePlan admission cannot be retired without the live queue"
-                                .to_owned(),
+                        persistence_error(
+                            "losing QueuePlan admission cannot be retired without the live queue",
                         )
                     })?;
                     queue
@@ -11906,13 +11611,13 @@ impl V2LaneWorkAdapter {
                             &admission.certificate.binding,
                         )
                         .map_err(|error| {
-                            V2LaneWorkError::Persistence(format!(
+                            Persistence(format!(
                                 "losing QueuePlan admission queue claim cannot be durably rejected: {error}"
                             ))
                         })?;
                     self.kura
                         .remove_pending_queue_plan_admission_certificate(certificate_hash)
-                        .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+                        .map_err(|error| Persistence(error.to_string()))?;
                 }
                 PendingQueuePlanAdmissionDisposition::EligibleAbsent => {
                     pending_queue_plan_admissions.push(certificate_bytes);
@@ -11937,7 +11642,7 @@ impl V2LaneWorkAdapter {
         let authorized_candidate = self
             .merge_signing_guard
             .authorized_candidate(&signing_context)
-            .map_err(|error| V2LaneWorkError::SigningGuard(error.to_string()))?;
+            .map_err(|error| SigningGuard(error.to_string()))?;
         let authorized_digest = authorized_candidate.as_ref().map(|(digest, _, _)| *digest);
         if let Some((digest, candidate, bytes)) = authorized_candidate.as_ref() {
             let recomputed = crate::merge::merge_qc_message_digest(
@@ -11956,9 +11661,8 @@ impl V2LaneWorkAdapter {
                     )
                     .is_err()
             {
-                return Err(V2LaneWorkError::SigningGuard(
-                    "durable merge candidate no longer revalidates against its exact global round"
-                        .to_owned(),
+                return Err(signing_guard_error(
+                    "durable merge candidate no longer revalidates against its exact global round",
                 ));
             }
         }
@@ -12016,7 +11720,7 @@ impl V2LaneWorkAdapter {
                     pending_queue_plan_admissions,
                 )
                 .map_err(|error| {
-                    V2LaneWorkError::Persistence(format!(
+                    Persistence(format!(
                         "pending QueuePlan admissions cannot be attached to the canonical merge candidate: {error}"
                     ))
                 })?
@@ -12045,11 +11749,7 @@ impl V2LaneWorkAdapter {
                 VALIDATOR_SET_HASH_VERSION_V1,
                 validator_set_hash,
             );
-            let key = MergeKey {
-                epoch_id: candidate.epoch_id,
-                view: candidate.view,
-                digest,
-            };
+            let key = MergeKey::new(candidate.epoch_id, candidate.view, digest);
             if !self.merge_entries.contains_key(&key)
                 && self.merge_entries.len() >= self.limits.merge_capacity.get()
             {
@@ -12072,7 +11772,7 @@ impl V2LaneWorkAdapter {
                 self.authorize_local_merge_claim(&candidate, active_view, local_index, digest)
             {
                 if let MergeSidecarError::SigningGuard(reason) = &error {
-                    return Err(V2LaneWorkError::SigningGuard(reason.clone()));
+                    return Err(SigningGuard(reason.clone()));
                 }
                 iroha_logger::warn!(
                     ?error,
@@ -12083,7 +11783,7 @@ impl V2LaneWorkAdapter {
                 continue;
             }
             let signature = Signature::try_new(self.key_pair.private_key(), digest.as_ref())
-                .map_err(|error| V2LaneWorkError::SigningGuard(error.to_string()))?;
+                .map_err(|error| SigningGuard(error.to_string()))?;
             let payload = signature.payload().to_vec();
             let share = self.local_merge_share(key, &candidate, local_index, payload.clone())?;
             self.merge_entries
@@ -12109,7 +11809,7 @@ impl V2LaneWorkAdapter {
                 .validate_merge_share_transport_shape(&signature)
                 .is_err()
         {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         }
         let Some(peer) = self
             .context
@@ -12117,21 +11817,21 @@ impl V2LaneWorkAdapter {
             .get(usize::try_from(signature.signer).unwrap_or(usize::MAX))
             .map(|entry| &entry.validator)
         else {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         };
         let Ok(parsed) = Signature::try_from_bytes(&signature.bls_sig) else {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         };
         if parsed
             .verify(peer.public_key(), signature.message_digest.as_ref())
             .is_err()
         {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         }
         let leader = self.context.leader(active_view);
         if signature.signer == leader {
             let Some(parent_header) = self.state.latest_block_header_fast() else {
-                return Ok(V2LaneIngressOutcome::Rejected);
+                return Ok(Rejected);
             };
             let candidate = match self.decode_and_validate_leader_candidate(
                 &signature,
@@ -12146,7 +11846,7 @@ impl V2LaneWorkAdapter {
                         reason,
                         "rejecting invalid authenticated merge leader candidate"
                     );
-                    return Ok(V2LaneIngressOutcome::Rejected);
+                    return Ok(Rejected);
                 }
             };
             let signing_context = MergeSigningContextV1 {
@@ -12159,7 +11859,7 @@ impl V2LaneWorkAdapter {
             if let Some((durable_digest, durable_candidate, durable_bytes)) = self
                 .merge_signing_guard
                 .authorized_candidate(&signing_context)
-                .map_err(|error| V2LaneWorkError::SigningGuard(error.to_string()))?
+                .map_err(|error| SigningGuard(error.to_string()))?
                 && (durable_digest != signature.message_digest
                     || durable_candidate != candidate
                     || durable_bytes.as_slice()
@@ -12169,9 +11869,8 @@ impl V2LaneWorkAdapter {
                             .expect("leader shape validated above")
                             .as_slice())
             {
-                return Err(V2LaneWorkError::SigningGuard(
-                    "authenticated merge leader equivocated for one durable signing context"
-                        .to_owned(),
+                return Err(signing_guard_error(
+                    "authenticated merge leader equivocated for one durable signing context",
                 ));
             }
             if self
@@ -12179,27 +11878,22 @@ impl V2LaneWorkAdapter {
                 .get(&(signature.epoch_id, signature.view, leader))
                 .is_some_and(|digest| *digest != signature.message_digest)
             {
-                return Err(V2LaneWorkError::SigningGuard(
-                    "authenticated merge leader equivocated after volatile admission".to_owned(),
+                return Err(signing_guard_error(
+                    "authenticated merge leader equivocated after volatile admission",
                 ));
             }
             self.merge_signing_guard
                 .authorize(signing_context, signature.message_digest, &candidate)
-                .map_err(|error| V2LaneWorkError::SigningGuard(error.to_string()))?;
-            let key = MergeKey {
-                epoch_id: candidate.epoch_id,
-                view: candidate.view,
-                digest: signature.message_digest,
-            };
+                .map_err(|error| SigningGuard(error.to_string()))?;
+            let key = MergeKey::new(candidate.epoch_id, candidate.view, signature.message_digest);
             self.merge_entries.retain(|existing, pending| {
                 existing == &key || matches!(&pending.stage, PendingMergeStage::Certified(_))
             });
             if !self.merge_entries.contains_key(&key)
                 && self.merge_entries.len() >= self.limits.merge_capacity.get()
             {
-                return Err(V2LaneWorkError::SigningGuard(
-                    "authenticated merge leader candidate exceeds bounded admission capacity"
-                        .to_owned(),
+                return Err(signing_guard_error(
+                    "authenticated merge leader candidate exceeds bounded admission capacity",
                 ));
             }
             self.merge_entries.entry(key).or_insert(PendingMerge {
@@ -12208,13 +11902,9 @@ impl V2LaneWorkAdapter {
             });
         }
         self.refresh_merge_candidates(active_view)?;
-        let key = MergeKey {
-            epoch_id: signature.epoch_id,
-            view: signature.view,
-            digest: signature.message_digest,
-        };
+        let key = MergeKey::new(signature.epoch_id, signature.view, signature.message_digest);
         let Some(pending) = self.merge_entries.get(&key) else {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         };
         let expected_digest = match &pending.stage {
             PendingMergeStage::Collecting(candidate) => crate::merge::merge_qc_message_digest(
@@ -12226,28 +11916,28 @@ impl V2LaneWorkAdapter {
             PendingMergeStage::Certified(entry) => entry.merge_qc.message_digest,
         };
         if expected_digest != signature.message_digest {
-            return Ok(V2LaneIngressOutcome::Rejected);
+            return Ok(Rejected);
         }
         let claim_key = (signature.epoch_id, signature.view, signature.signer);
         if let Some(existing) = self.merge_claims.get(&claim_key) {
             if existing != &signature.message_digest {
                 if signature.signer == leader {
-                    return Err(V2LaneWorkError::SigningGuard(
-                        "authenticated merge leader equivocated after claim admission".to_owned(),
+                    return Err(signing_guard_error(
+                        "authenticated merge leader equivocated after claim admission",
                     ));
                 }
-                return Ok(V2LaneIngressOutcome::Rejected);
+                return Ok(Rejected);
             }
             if self.merge_entries[&key].signatures.get(&signature.signer)
                 != Some(&signature.bls_sig)
             {
-                return Ok(V2LaneIngressOutcome::Rejected);
+                return Ok(Rejected);
             }
             // Re-evaluate the existing exact quorum without accepting another
             // signer claim. Any durable publication failure propagates to the
             // enclosing fail-stop relay operation.
             self.try_commit_merge(key)?;
-            return Ok(V2LaneIngressOutcome::Duplicate);
+            return Ok(Duplicate);
         }
         self.merge_claims
             .insert(claim_key, signature.message_digest);
@@ -12257,7 +11947,7 @@ impl V2LaneWorkAdapter {
             .signatures
             .insert(signature.signer, signature.bls_sig);
         self.try_commit_merge(key)?;
-        Ok(V2LaneIngressOutcome::Inserted)
+        Ok(Inserted)
     }
 
     fn try_commit_merge(&mut self, key: MergeKey) -> Result<(), V2LaneWorkError> {
@@ -12383,7 +12073,7 @@ impl V2LaneWorkAdapter {
     ) -> Result<(), V2LaneWorkError> {
         self.kura
             .persist_pending_certified_merge_entry(entry)
-            .map_err(|error| V2LaneWorkError::Persistence(error.to_string()))?;
+            .map_err(|error| Persistence(error.to_string()))?;
         self.merge_entries.remove(&key);
         Ok(())
     }
@@ -12411,11 +12101,7 @@ impl V2LaneWorkAdapter {
     }
 
     fn frozen_validator_set(&self) -> Vec<PeerId> {
-        self.context
-            .roster
-            .iter()
-            .map(|entry| entry.validator.clone())
-            .collect()
+        height_context_validator_set(&self.context)
     }
 
     fn frozen_validator_set_hash(&self) -> HashOf<Vec<PeerId>> {
@@ -12623,6 +12309,13 @@ fn reply_routes_are_live_for_peer(reply_routes: &NetworkReplyRoutes, peer: &Peer
         && reply_routes.iter().any(NetworkReplyRoute::is_active)
 }
 
+fn authenticated_reply_route(
+    sender: &PeerId,
+    reply_route: Option<NetworkReplyRoute>,
+) -> Option<NetworkReplyRoute> {
+    reply_route.filter(|route| route.is_active() && route.semantic_target() == sender)
+}
+
 fn retryable_sidecar_server_control_peer(effect: &V2LaneWorkEffect) -> Option<&PeerId> {
     let V2LaneWorkEffect::PostCertifiedMergeSidecar {
         peer,
@@ -12656,10 +12349,27 @@ fn retryable_sidecar_server_control_has_writable_route(effect: &V2LaneWorkEffect
         )
 }
 
-fn lane_work_effect_reply_routes_have_valid_shape(effect: &V2LaneWorkEffect) -> bool {
-    let reply_routes_target_peer = |reply_routes: &NetworkReplyRoutes, peer: &PeerId| {
-        !reply_routes.is_empty() && reply_routes.semantic_target() == peer
-    };
+#[derive(Clone, Copy)]
+enum ReplyRouteValidation {
+    Shape,
+    Live,
+}
+
+fn reply_routes_match_validation(
+    reply_routes: &NetworkReplyRoutes,
+    peer: &PeerId,
+    validation: ReplyRouteValidation,
+) -> bool {
+    !reply_routes.is_empty()
+        && reply_routes.semantic_target() == peer
+        && (matches!(validation, ReplyRouteValidation::Shape)
+            || reply_routes.iter().any(NetworkReplyRoute::is_active))
+}
+
+fn lane_work_effect_reply_routes_match(
+    effect: &V2LaneWorkEffect,
+    validation: ReplyRouteValidation,
+) -> bool {
     match effect {
         V2LaneWorkEffect::PostLaneBlock { .. }
         | V2LaneWorkEffect::PostLaneDrainVote { .. }
@@ -12670,7 +12380,7 @@ fn lane_work_effect_reply_routes_have_valid_shape(effect: &V2LaneWorkEffect) -> 
             ingress_ownership,
             ..
         } => reply_routes.as_ref().is_some_and(|routes| {
-            reply_routes_target_peer(routes, peer)
+            reply_routes_match_validation(routes, peer, validation)
                 && ingress_ownership.as_ref().map_or(cfg!(test), |ownership| {
                     ownership.validate_exact() && ownership.matches_reply_routes(Some(routes))
                 })
@@ -12685,7 +12395,7 @@ fn lane_work_effect_reply_routes_have_valid_shape(effect: &V2LaneWorkEffect) -> 
             }
             NativeAmxMessage::PrepareVote(_) | NativeAmxMessage::CommitVote(_) => reply_routes
                 .as_ref()
-                .is_some_and(|routes| reply_routes_target_peer(routes, peer)),
+                .is_some_and(|routes| reply_routes_match_validation(routes, peer, validation)),
         },
         V2LaneWorkEffect::PostCertifiedMergeSidecar {
             peer,
@@ -12699,54 +12409,17 @@ fn lane_work_effect_reply_routes_have_valid_shape(effect: &V2LaneWorkEffect) -> 
             | CertifiedMergeSidecarMessage::GenerationHint(_)
             | CertifiedMergeSidecarMessage::Chunk(_) => reply_routes
                 .as_ref()
-                .is_some_and(|routes| reply_routes_target_peer(routes, peer)),
+                .is_some_and(|routes| reply_routes_match_validation(routes, peer, validation)),
         },
     }
 }
 
+fn lane_work_effect_reply_routes_have_valid_shape(effect: &V2LaneWorkEffect) -> bool {
+    lane_work_effect_reply_routes_match(effect, ReplyRouteValidation::Shape)
+}
+
 fn lane_work_effect_reply_routes_are_valid(effect: &V2LaneWorkEffect) -> bool {
-    match effect {
-        V2LaneWorkEffect::PostLaneBlock { .. }
-        | V2LaneWorkEffect::PostLaneDrainVote { .. }
-        | V2LaneWorkEffect::BroadcastMerge(_) => true,
-        V2LaneWorkEffect::PostDurableLaneCertificate {
-            peer,
-            reply_routes,
-            ingress_ownership,
-            ..
-        } => reply_routes.as_ref().is_some_and(|routes| {
-            reply_routes_are_live_for_peer(routes, peer)
-                && ingress_ownership.as_ref().map_or(cfg!(test), |ownership| {
-                    ownership.validate_exact() && ownership.matches_reply_routes(Some(routes))
-                })
-        }),
-        V2LaneWorkEffect::PostNativeAmx {
-            peer,
-            reply_routes,
-            message,
-        } => match message {
-            NativeAmxMessage::PrepareRequest(_) | NativeAmxMessage::CommitRequest(_) => {
-                reply_routes.is_none()
-            }
-            NativeAmxMessage::PrepareVote(_) | NativeAmxMessage::CommitVote(_) => reply_routes
-                .as_ref()
-                .is_some_and(|routes| reply_routes_are_live_for_peer(routes, peer)),
-        },
-        V2LaneWorkEffect::PostCertifiedMergeSidecar {
-            peer,
-            reply_routes,
-            message,
-        } => match message.as_ref() {
-            CertifiedMergeSidecarMessage::Request(_) | CertifiedMergeSidecarMessage::Close(_) => {
-                reply_routes.is_none()
-            }
-            CertifiedMergeSidecarMessage::CloseAck(_)
-            | CertifiedMergeSidecarMessage::GenerationHint(_)
-            | CertifiedMergeSidecarMessage::Chunk(_) => reply_routes
-                .as_ref()
-                .is_some_and(|routes| reply_routes_are_live_for_peer(routes, peer)),
-        },
-    }
+    lane_work_effect_reply_routes_match(effect, ReplyRouteValidation::Live)
 }
 
 fn optional_reply_routes_retain_candidate(
@@ -12802,17 +12475,14 @@ fn merge_lane_work_effect_reply_routes(
     queued: &mut V2LaneWorkEffect,
     candidate: &V2LaneWorkEffect,
 ) -> bool {
-    merge_lane_work_effect_reply_routes_after_route_merge(queued, candidate, || {})
+    merge_lane_work_effect_reply_routes_after_route_merge(queued, candidate, None)
 }
 
-fn merge_lane_work_effect_reply_routes_after_route_merge<AfterRouteMerge>(
+fn merge_lane_work_effect_reply_routes_after_route_merge(
     queued: &mut V2LaneWorkEffect,
     candidate: &V2LaneWorkEffect,
-    after_route_merge: AfterRouteMerge,
-) -> bool
-where
-    AfterRouteMerge: FnOnce(),
-{
+    after_route_merge: Option<&mut dyn FnMut()>,
+) -> bool {
     // A queued source may have disconnected since reservation. The
     // per-source merge prunes such retained attempts while allowing other live
     // members of the same occurrence to attach.
@@ -12844,7 +12514,9 @@ where
                     (None, None) if cfg!(test) => (None, None),
                     (Some(_), None) | (None, Some(_)) | (None, None) => return false,
                 };
-            after_route_merge();
+            if let Some(after_route_merge) = after_route_merge {
+                after_route_merge();
+            }
             let mut merged_ownership = queued_ownership.clone();
             match (&mut merged_ownership, candidate_ownership) {
                 (Some(retained), Some(candidate)) => {
@@ -13054,22 +12726,16 @@ pub(crate) fn durable_lane_completion_matches_finality(
         .into_inner();
     let chain_id_hash = Hash::new(chain_id.as_bytes());
     for envelope in autonomous_envelopes {
-        let payload = decode_autonomous_lane_payload_envelope(
+        let payload = anchored_autonomous_payload(
             envelope,
             chain_id_hash,
             finality_artifact.height_context.epoch,
+            LaneBlockProposalPayloadHintV1 {
+                proposal_height: finality_artifact.height,
+                proposal_view: block.header().view_change_index(),
+                proposal_block_hash: finality_artifact.block_hash,
+            },
         )
-        .and_then(|payload| {
-            payload.attach_global_hint_exact(
-                LaneBlockProposalPayloadHintV1 {
-                    proposal_height: finality_artifact.height,
-                    proposal_view: block.header().view_change_index(),
-                    proposal_block_hash: finality_artifact.block_hash,
-                },
-                chain_id_hash,
-                finality_artifact.height_context.epoch,
-            )
-        })
         .map_err(|error| format!("canonical autonomous lane anchor is invalid: {error}"))?;
         let proposal = &payload.origin_proposal;
         let descriptor = &proposal.descriptor;
@@ -13175,11 +12841,7 @@ pub(crate) fn canonical_v2_lane_payload_matches_kura(
             return false;
         }
         let mut expected_validators = if shared_committee {
-            context
-                .roster
-                .iter()
-                .map(|entry| entry.validator.clone())
-                .collect::<Vec<_>>()
+            height_context_validator_set(context)
         } else {
             state.authoritative_lane_peer_ids_at_height(ownership.lane_id, context.height)
         };
@@ -13222,6 +12884,23 @@ fn proposal_from_ownership(
     ownership: &SumeragiLanePayloadOwnership,
     block_hash: HashOf<BlockHeader>,
 ) -> Option<LaneBlockProposalV1> {
+    let descriptor = lane_block_descriptor_from_ownership(ownership)?;
+    let mut proposal = LaneBlockProposalV1 {
+        descriptor,
+        proposal_hash: Hash::prehashed([0; Hash::LENGTH]),
+        payload_block_hint: Some(LaneBlockProposalPayloadHintV1 {
+            proposal_height: ownership.proposal_height,
+            proposal_view: ownership.proposal_view,
+            proposal_block_hash: block_hash,
+        }),
+    };
+    proposal.proposal_hash = proposal.computed_proposal_hash();
+    Some(proposal)
+}
+
+fn lane_block_descriptor_from_ownership(
+    ownership: &SumeragiLanePayloadOwnership,
+) -> Option<LaneBlockDescriptorV1> {
     let descriptor_hash = ownership.lane_block_descriptor_hash?;
     let descriptor = LaneBlockDescriptorV1 {
         lane_id: ownership.lane_id,
@@ -13248,24 +12927,13 @@ fn proposal_from_ownership(
     if descriptor.computed_descriptor_hash() != descriptor_hash {
         return None;
     }
-    let mut proposal = LaneBlockProposalV1 {
-        descriptor,
-        proposal_hash: Hash::prehashed([0; Hash::LENGTH]),
-        payload_block_hint: Some(LaneBlockProposalPayloadHintV1 {
-            proposal_height: ownership.proposal_height,
-            proposal_view: ownership.proposal_view,
-            proposal_block_hash: block_hash,
-        }),
-    };
-    proposal.proposal_hash = proposal.computed_proposal_hash();
-    Some(proposal)
+    Some(descriptor)
 }
 
 #[cfg(test)]
 /// Shared durable-lane fixtures and lane-work unit tests.
 pub(super) mod tests {
     use std::{
-        cell::Cell,
         collections::{BTreeMap, BTreeSet},
         num::{NonZeroU32, NonZeroU64, NonZeroUsize},
         sync::{
@@ -13286,8 +12954,8 @@ pub(super) mod tests {
             SignedBlock,
             builder::BlockBuilder,
             consensus::{
-                LaneBlockCommitment, NativeAmxAttestationBodyV2, NativeAmxPhase,
-                SumeragiLanePayloadOwnership,
+                LaneBlockCommitment, LanePayloadAvailabilityBodyV1, NativeAmxAttestationBodyV2,
+                NativeAmxPhase, SumeragiLanePayloadOwnership,
             },
             consensus_v2 as wire,
         },
@@ -13350,7 +13018,7 @@ pub(super) mod tests {
     }
 
     pub(in crate::sumeragi) fn changed_merge_sidecar_server_roster() -> Vec<PeerId> {
-        vec![PeerId::new(KeyPair::random().public_key().clone())]
+        vec![random_peer()]
     }
 
     pub(in crate::sumeragi) fn fixture(
@@ -13386,11 +13054,7 @@ pub(super) mod tests {
     pub(in crate::sumeragi) fn durable_lane_history_fixture() -> DurableLaneHistoryFixture {
         let (adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 1);
         let (_, proposal) = globally_anchored_lane_block_fixture(&adapter, &keys);
-        let session = CommittedLaneBlockSession {
-            proposal: proposal.clone(),
-            prepare_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Commit),
-        };
+        let session = committed_lane_session_fixture(&proposal, &keys);
         let pops = adapter.pops_for_lane_session(&session);
         adapter
             .kura
@@ -13433,26 +13097,8 @@ pub(super) mod tests {
             mode,
             height,
             persist_parent_chain,
-            V2LaneWorkLimits::new(
+            test_lane_work_limits(
                 nonzero,
-                nonzero,
-                nonzero,
-                nonzero,
-                nonzero,
-                nonzero,
-                nonzero,
-                iroha_config::parameters::defaults::network::MAX_FRAME_BYTES_CONSENSUS,
-                iroha_config::parameters::defaults::network::MAX_FRAME_BYTES_BLOCK_SYNC,
-                iroha_config::parameters::defaults::sumeragi::V2_AUTHENTICATED_MERGE_QC_CAPACITY,
-                iroha_config::parameters::defaults::sumeragi::V2_MERGE_LEADER_BODY_FRAME_HEADROOM_BYTES,
-                iroha_config::parameters::defaults::sumeragi::V2_AUTONOMOUS_CARRIER_HEADROOM_BYTES,
-                iroha_config::parameters::defaults::sumeragi::V2_AUTONOMOUS_PRODUCER_RECHECK,
-                iroha_config::parameters::defaults::sumeragi::V2_HISTORICAL_RECOVERY_STUCK_ATTEMPTS,
-                iroha_config::parameters::defaults::sumeragi::V2_HISTORICAL_RECOVERY_RETRY_TIER_ATTEMPTS,
-                iroha_config::parameters::defaults::sumeragi::V2_HISTORICAL_RECOVERY_MAX_RETRY_TIER,
-                iroha_config::parameters::defaults::sumeragi::V2_SIDECAR_SERVICE_BURST,
-                MergeSidecarLimits::defaults(),
-                MergeSigningGuardLimits::defaults(),
                 NativeAmxSigningGuardLimits::new(
                     iroha_config::parameters::defaults::sumeragi::V2_NATIVE_AMX_SIGNING_GUARD_RECORD_CAPACITY,
                     iroha_config::parameters::defaults::sumeragi::V2_NATIVE_AMX_SIGNING_GUARD_RECORD_BYTES,
@@ -13487,12 +13133,7 @@ pub(super) mod tests {
         kura: Arc<Kura>,
     ) -> (V2LaneWorkAdapter, Vec<KeyPair>) {
         let chain_id: ChainId = "v2-lane-work-test".into();
-        let mut keys = (1_u8..=4)
-            .map(|seed| {
-                KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
-                    .expect("deterministic BLS key")
-            })
-            .collect::<Vec<_>>();
+        let mut keys = (1_u8..=4).map(deterministic_bls_key).collect::<Vec<_>>();
         keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
         let mut world = World::new();
         for (index, key) in keys.iter().enumerate() {
@@ -13529,10 +13170,18 @@ pub(super) mod tests {
             .iter()
             .zip(powers)
             .map(|(key, power)| wire::ValidatorPower {
-                validator: PeerId::new(key.public_key().clone()),
+                validator: peer_for_key(key),
                 power,
             })
             .collect::<Vec<_>>();
+        let parent_height = height.saturating_sub(1);
+        let parent_round = wire::ConsensusRound {
+            context_id: wire::HeightContextId(HashOf::from_untyped_unchecked(Hash::new(
+                format!("v2-lane-work-parent-context:{parent_height}").as_bytes(),
+            ))),
+            height: parent_height,
+            view: 0,
+        };
         let mut context = wire::HeightContext {
             chain_id,
             protocol_version: wire::PROTOCOL_VERSION,
@@ -13542,28 +13191,16 @@ pub(super) mod tests {
             next_epoch_snapshot: None,
             mode,
             parent_commit_qc: (height > 1).then(|| wire::QuorumCertificate {
-                round: wire::ConsensusRound {
-                    context_id: wire::HeightContextId(HashOf::from_untyped_unchecked(Hash::new(
-                        format!("v2-lane-work-parent-context:{}", height - 1).as_bytes(),
-                    ))),
-                    height: height - 1,
-                    view: 0,
-                },
-                proposal_round: wire::ConsensusRound {
-                    context_id: wire::HeightContextId(HashOf::from_untyped_unchecked(Hash::new(
-                        format!("v2-lane-work-parent-context:{}", height - 1).as_bytes(),
-                    ))),
-                    height: height - 1,
-                    view: 0,
-                },
+                round: parent_round,
+                proposal_round: parent_round,
                 phase: wire::GlobalPhase::Commit,
                 subject: wire::BlockSubject {
                     parent_block_hash: None,
-                    block_hash: HashOf::from_untyped_unchecked(Hash::new(
-                        format!("v2-lane-work-parent-block:{}", height - 1).as_bytes(),
-                    )),
+                    block_hash: test_block_hash(
+                        format!("v2-lane-work-parent-block:{parent_height}").as_bytes(),
+                    ),
                     payload_hash: Hash::new(
-                        format!("v2-lane-work-parent-payload:{}", height - 1).as_bytes(),
+                        format!("v2-lane-work-parent-payload:{parent_height}").as_bytes(),
                     ),
                 },
                 execution_commitment: wire::ExecutionCommitment::without_topups_or_merge_carrier(
@@ -13622,7 +13259,7 @@ pub(super) mod tests {
         }
         let local_index = usize::try_from(context.leader(0)).expect("leader index");
         let local_key = keys[local_index].clone();
-        let local_peer = PeerId::new(local_key.public_key().clone());
+        let local_peer = peer_for_key(&local_key);
         let authenticated_genesis_nexus_amx_context = (height == 1).then(|| {
             AuthenticatedGenesisNexusAmxContext::Staged(StagedGenesisNexusAmxContext::for_test(
                 context.nexus_amx_context_hash,
@@ -13642,6 +13279,65 @@ pub(super) mod tests {
         )
         .expect("open lane adapter");
         (adapter, keys)
+    }
+
+    struct AdapterReopenFixture {
+        local_peer: PeerId,
+        key_pair: KeyPair,
+        voting_enabled: bool,
+        state: Arc<State>,
+        kura: Arc<Kura>,
+        limits: V2LaneWorkLimits,
+    }
+
+    impl AdapterReopenFixture {
+        fn capture(adapter: V2LaneWorkAdapter) -> Self {
+            Self {
+                local_peer: adapter.local_peer.clone(),
+                key_pair: adapter.key_pair.clone(),
+                voting_enabled: adapter.voting_enabled,
+                state: Arc::clone(&adapter.state),
+                kura: Arc::clone(&adapter.kura),
+                limits: adapter.limits,
+            }
+        }
+
+        fn open(
+            &self,
+            context: wire::HeightContext,
+            voting_enabled: bool,
+            genesis: Option<AuthenticatedGenesisNexusAmxContext>,
+            recovery: Option<super::super::v2_recovery::PendingKuraApply>,
+        ) -> Result<V2LaneWorkAdapter, V2LaneWorkError> {
+            V2LaneWorkAdapter::new_with_output_guard(
+                context,
+                self.local_peer.clone(),
+                self.key_pair.clone(),
+                voting_enabled,
+                Arc::clone(&self.state),
+                Arc::clone(&self.kura),
+                self.limits,
+                genesis,
+                recovery,
+                ConsensusOutputGuard::isolated(),
+            )
+        }
+    }
+
+    fn reopen_adapter(adapter: V2LaneWorkAdapter) -> V2LaneWorkAdapter {
+        let context = adapter.context.clone();
+        reopen_adapter_at_context(adapter, context)
+    }
+
+    fn reopen_adapter_at_context(
+        adapter: V2LaneWorkAdapter,
+        context: wire::HeightContext,
+    ) -> V2LaneWorkAdapter {
+        let fixture = AdapterReopenFixture::capture(adapter);
+        let voting_enabled = fixture.voting_enabled;
+        fixture
+            .open(context, voting_enabled, None, None)
+            .expect("reopen lane-work adapter")
     }
 
     fn enable_multilane_nexus(
@@ -13683,32 +13379,7 @@ pub(super) mod tests {
         }
         adapter.state.reseed_static_lane_incarnations_for_tests();
 
-        let mut world_block = adapter.state.world.block();
-        {
-            let mut peers = world_block.peers_mut_for_testing().transaction();
-            for key in keys {
-                let peer = PeerId::new(key.public_key().clone());
-                if !peers.iter().any(|existing| existing == &peer) {
-                    peers.push(peer);
-                }
-            }
-            peers.apply();
-        }
-        world_block.commit();
-
-        let validators = keys
-            .iter()
-            .map(|key| AccountId::new(key.public_key().clone()))
-            .collect::<Vec<_>>();
-        let validator_bindings = validators
-            .iter()
-            .zip(keys)
-            .map(|(validator, key)| ManifestValidatorBinding {
-                validator: validator.clone(),
-                peer_id: PeerId::new(key.public_key().clone()),
-                torii_url: None,
-            })
-            .collect::<Vec<_>>();
+        let (validators, validator_bindings) = install_test_world_peers(&adapter.state, keys);
         let default_status = LaneManifestStatus {
             lane: LaneId::SINGLE,
             alias: "default".to_owned(),
@@ -13767,18 +13438,66 @@ pub(super) mod tests {
         validators
     }
 
+    fn install_test_world_peers(
+        state: &State,
+        keys: &[KeyPair],
+    ) -> (Vec<AccountId>, Vec<ManifestValidatorBinding>) {
+        let mut world_block = state.world.block();
+        {
+            let mut peers = world_block.peers_mut_for_testing().transaction();
+            for key in keys {
+                let peer = peer_for_key(key);
+                if !peers.iter().any(|existing| existing == &peer) {
+                    peers.push(peer);
+                }
+            }
+            peers.apply();
+        }
+        world_block.commit();
+
+        let validators = keys
+            .iter()
+            .map(|key| AccountId::new(key.public_key().clone()))
+            .collect::<Vec<_>>();
+        let validator_bindings = validators
+            .iter()
+            .zip(keys)
+            .map(|(validator, key)| ManifestValidatorBinding {
+                validator: validator.clone(),
+                peer_id: peer_for_key(key),
+                torii_url: None,
+            })
+            .collect();
+        (validators, validator_bindings)
+    }
+
     fn limits_with_native_capacity(record_capacity: usize) -> V2LaneWorkLimits {
         let one = NonZeroUsize::new(1).expect("non-zero fixture limit");
         let record_capacity =
             NonZeroUsize::new(record_capacity).expect("non-zero signing-record capacity");
+        test_lane_work_limits(
+            one,
+            NativeAmxSigningGuardLimits::new(
+                record_capacity,
+                iroha_config::parameters::defaults::sumeragi::V2_NATIVE_AMX_SIGNING_GUARD_RECORD_BYTES,
+                iroha_config::parameters::defaults::sumeragi::V2_NATIVE_AMX_SIGNING_GUARD_ANCHOR_BYTES,
+            )
+            .expect("valid explicit Native AMX signing limits"),
+        )
+    }
+
+    fn test_lane_work_limits(
+        common_capacity: NonZeroUsize,
+        native_signing_guard: NativeAmxSigningGuardLimits,
+    ) -> V2LaneWorkLimits {
         V2LaneWorkLimits::new(
-            one,
-            one,
-            one,
-            one,
-            one,
-            one,
-            one,
+            common_capacity,
+            common_capacity,
+            common_capacity,
+            common_capacity,
+            common_capacity,
+            common_capacity,
+            common_capacity,
             iroha_config::parameters::defaults::network::MAX_FRAME_BYTES_CONSENSUS,
             iroha_config::parameters::defaults::network::MAX_FRAME_BYTES_BLOCK_SYNC,
             iroha_config::parameters::defaults::sumeragi::V2_AUTHENTICATED_MERGE_QC_CAPACITY,
@@ -13791,20 +13510,26 @@ pub(super) mod tests {
             iroha_config::parameters::defaults::sumeragi::V2_SIDECAR_SERVICE_BURST,
             MergeSidecarLimits::defaults(),
             MergeSigningGuardLimits::defaults(),
-            NativeAmxSigningGuardLimits::new(
-                record_capacity,
-                iroha_config::parameters::defaults::sumeragi::V2_NATIVE_AMX_SIGNING_GUARD_RECORD_BYTES,
-                iroha_config::parameters::defaults::sumeragi::V2_NATIVE_AMX_SIGNING_GUARD_ANCHOR_BYTES,
-            )
-            .expect("valid explicit Native AMX signing limits"),
+            native_signing_guard,
         )
     }
 
     #[test]
-    fn native_amx_signing_guard_capacity_preserves_explicit_runtime_bound() {
-        let capacity = native_amx_signing_guard_capacity(limits_with_native_capacity(128))
-            .expect("explicit capacity");
-        assert_eq!(capacity.get(), 128);
+    fn native_amx_signing_guard_capacity_preserves_configured_bounds() {
+        for (label, expected) in [
+            (
+                "native_amx_signing_guard_capacity_preserves_explicit_runtime_bound",
+                128,
+            ),
+            (
+                "native_amx_signing_guard_capacity_preserves_exact_hard_boundary",
+                MAX_NATIVE_AMX_SIGNING_GUARD_RECORDS_HARD,
+            ),
+        ] {
+            let capacity = native_amx_signing_guard_capacity(limits_with_native_capacity(expected))
+                .expect(label);
+            assert_eq!(capacity.get(), expected, "{label}");
+        }
     }
 
     #[test]
@@ -13852,10 +13577,7 @@ pub(super) mod tests {
     #[test]
     fn lane_drain_blocks_until_one_stable_live_queue_is_installed() {
         let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let validator_set = keys
-            .iter()
-            .map(|key| PeerId::new(key.public_key().clone()))
-            .collect::<Vec<_>>();
+        let validator_set = keys.iter().map(peer_for_key).collect::<Vec<_>>();
         let body = LaneDrainCertificateBodyV1 {
             version: 1,
             intent: iroha_data_model::merge::LaneDrainIntentV1 {
@@ -14046,49 +13768,38 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn native_amx_signing_guard_capacity_preserves_exact_hard_boundary() {
-        let capacity = native_amx_signing_guard_capacity(limits_with_native_capacity(
-            MAX_NATIVE_AMX_SIGNING_GUARD_RECORDS_HARD,
-        ))
-        .expect("exact protocol boundary");
-        assert_eq!(capacity.get(), MAX_NATIVE_AMX_SIGNING_GUARD_RECORDS_HARD);
-    }
-
-    #[test]
-    fn native_amx_signing_guard_capacity_rejects_above_hard_bound_without_clipping() {
-        let above_hard =
-            NonZeroUsize::new(MAX_NATIVE_AMX_SIGNING_GUARD_RECORDS_HARD + 1).expect("non-zero");
-        let error = NativeAmxSigningGuardLimits::new(
-            above_hard,
-            iroha_config::parameters::defaults::sumeragi::V2_NATIVE_AMX_SIGNING_GUARD_RECORD_BYTES,
-            iroha_config::parameters::defaults::sumeragi::V2_NATIVE_AMX_SIGNING_GUARD_ANCHOR_BYTES,
-        )
-        .expect_err("above-hard record capacity must fail closed");
-        assert!(matches!(
-            error,
-            crate::native_amx::NativeAmxSigningGuardError::InvalidInput(message)
-                if message.contains("exceeds its implementation maximum")
-        ));
-    }
-
-    #[test]
-    fn native_amx_signing_guard_limits_reject_oversized_record_and_anchor_bytes() {
-        let one = NonZeroUsize::new(1).expect("non-zero");
-        for (record_bytes, anchor_bytes) in [
-            (MAX_NATIVE_AMX_SIGNING_GUARD_RECORD_BYTES_HARD + 1, 1),
-            (1, MAX_NATIVE_AMX_SIGNING_GUARD_ANCHOR_BYTES_HARD + 1),
+    fn native_amx_signing_guard_limits_reject_values_above_hard_bounds() {
+        for (label, record_capacity, record_bytes, anchor_bytes) in [
+            (
+                "native_amx_signing_guard_capacity_rejects_above_hard_bound_without_clipping",
+                MAX_NATIVE_AMX_SIGNING_GUARD_RECORDS_HARD + 1,
+                iroha_config::parameters::defaults::sumeragi::V2_NATIVE_AMX_SIGNING_GUARD_RECORD_BYTES.get(),
+                iroha_config::parameters::defaults::sumeragi::V2_NATIVE_AMX_SIGNING_GUARD_ANCHOR_BYTES.get(),
+            ),
+            (
+                "native_amx_signing_guard_limits_reject_oversized_record_and_anchor_bytes",
+                1,
+                MAX_NATIVE_AMX_SIGNING_GUARD_RECORD_BYTES_HARD + 1,
+                1,
+            ),
+            (
+                "native_amx_signing_guard_limits_reject_oversized_record_and_anchor_bytes",
+                1,
+                1,
+                MAX_NATIVE_AMX_SIGNING_GUARD_ANCHOR_BYTES_HARD + 1,
+            ),
         ] {
             let error = NativeAmxSigningGuardLimits::new(
-                one,
+                NonZeroUsize::new(record_capacity).expect("non-zero"),
                 NonZeroUsize::new(record_bytes).expect("non-zero"),
                 NonZeroUsize::new(anchor_bytes).expect("non-zero"),
             )
-            .expect_err("an oversized byte ceiling must fail closed");
+            .expect_err(label);
             assert!(matches!(
                 error,
                 crate::native_amx::NativeAmxSigningGuardError::InvalidInput(message)
                     if message.contains("exceeds its implementation maximum")
-            ));
+            ), "{label}");
         }
     }
 
@@ -14141,12 +13852,7 @@ pub(super) mod tests {
         carrier_view: wire::View,
         signer_indices: &[usize],
     ) -> CertifiedMergeLedgerReference {
-        let validator_set = adapter
-            .context
-            .roster
-            .iter()
-            .map(|entry| entry.validator.clone())
-            .collect::<Vec<_>>();
+        let validator_set = height_context_validator_set(&adapter.context);
         let mut signers_bitmap = vec![0_u8; validator_set.len().div_ceil(8)];
         let message_digest = Hash::new(b"missing v2 merge sidecar QC");
         let mut signatures = Vec::with_capacity(signer_indices.len());
@@ -14204,6 +13910,82 @@ pub(super) mod tests {
         }
     }
 
+    fn missing_sidecar_context(
+        adapter: &V2LaneWorkAdapter,
+        keys: &[KeyPair],
+        carrier_view: wire::View,
+        block_hash: Hash,
+        payload_hash: Hash,
+    ) -> (
+        wire::ConsensusRound,
+        wire::BlockSubject,
+        CertifiedMergeLedgerReference,
+    ) {
+        (
+            test_consensus_round(&adapter.context, 3),
+            wire::BlockSubject {
+                parent_block_hash: adapter
+                    .context
+                    .parent_commit_qc
+                    .as_ref()
+                    .map(|qc| qc.subject.block_hash),
+                block_hash: HashOf::from_untyped_unchecked(block_hash),
+                payload_hash,
+            },
+            missing_sidecar_reference(adapter, keys, carrier_view),
+        )
+    }
+
+    fn test_consensus_round(
+        context: &wire::HeightContext,
+        view: wire::View,
+    ) -> wire::ConsensusRound {
+        wire::ConsensusRound {
+            context_id: context.id(),
+            height: context.height,
+            view,
+        }
+    }
+
+    fn test_block_hash(bytes: &[u8]) -> HashOf<BlockHeader> {
+        HashOf::from_untyped_unchecked(Hash::new(bytes))
+    }
+
+    fn test_block_subject(
+        parent_block_hash: Option<HashOf<BlockHeader>>,
+        block_hash: &[u8],
+        payload_hash: &[u8],
+    ) -> wire::BlockSubject {
+        wire::BlockSubject {
+            parent_block_hash,
+            block_hash: test_block_hash(block_hash),
+            payload_hash: Hash::new(payload_hash),
+        }
+    }
+
+    fn defer_missing_sidecar(
+        adapter: &mut V2LaneWorkAdapter,
+        round: wire::ConsensusRound,
+        subject: wire::BlockSubject,
+        reference: CertifiedMergeLedgerReference,
+    ) -> MergeSidecarDeferralDisposition {
+        adapter
+            .defer_missing_merge_sidecar(round, subject, reference)
+            .expect("sidecar deferral remains locally available")
+    }
+
+    fn assert_sidecar_fetching(
+        adapter: &mut V2LaneWorkAdapter,
+        round: wire::ConsensusRound,
+        subject: wire::BlockSubject,
+        reference: CertifiedMergeLedgerReference,
+    ) {
+        assert_eq!(
+            defer_missing_sidecar(adapter, round, subject, reference),
+            MergeSidecarDeferralDisposition::Fetching
+        );
+    }
+
     fn pending_sidecar_entry(
         adapter: &V2LaneWorkAdapter,
         keys: &[KeyPair],
@@ -14247,11 +14029,8 @@ pub(super) mod tests {
             .expect("persist Kura-backed sidecar server fixture");
         let reference = CertifiedMergeLedgerReference::new(&entry);
         assert_eq!(entry_hash, reference.entry_hash);
-        let requester = adapter
-            .context
-            .roster
-            .iter()
-            .map(|entry| entry.validator.clone())
+        let requester = height_context_validator_set(&adapter.context)
+            .into_iter()
             .find(|peer| peer != &adapter.local_peer)
             .expect("sidecar server fixture has a remote requester");
         let local_validator = adapter
@@ -14289,6 +14068,306 @@ pub(super) mod tests {
         }
     }
 
+    fn changed_sidecar_server_fixture() -> CertifiedSidecarServerFixture {
+        let mut fixture = certified_sidecar_server_fixture();
+        fixture
+            .adapter
+            .transition_merge_sidecar_responder_roster_for_test(
+                &changed_merge_sidecar_server_roster(),
+            )
+            .expect("persist a quiescent successor responder generation");
+        fixture
+    }
+
+    struct FullStaleSidecarControlFixture {
+        adapter: V2LaneWorkAdapter,
+        validators: Vec<KeyPair>,
+        requester: PeerId,
+        request: crate::merge_sidecar::CertifiedMergeSidecarRequestV1,
+        hub: PeerId,
+        routes: NetworkReplyRouteTestFixture,
+        effect_capacity: usize,
+    }
+
+    fn full_stale_sidecar_control_fixture(
+        obstruct_lifecycle_journal: bool,
+    ) -> FullStaleSidecarControlFixture {
+        let CertifiedSidecarServerFixture {
+            mut adapter,
+            validators,
+            requester,
+            request,
+            ..
+        } = changed_sidecar_server_fixture();
+        if obstruct_lifecycle_journal {
+            adapter
+                .merge_sidecars
+                .obstruct_lifecycle_journal_temp_for_test();
+        }
+        let hub = random_peer();
+        let mut routes = NetworkReplyRouteTestFixture::with_source_capacity(
+            hub.clone(),
+            adapter.limits.reply_source_capacity.get(),
+        );
+        let mut remote_requesters = vec![requester.clone()];
+        remote_requesters.extend(
+            height_context_validator_set(&adapter.context)
+                .into_iter()
+                .filter(|peer| peer != &adapter.local_peer && peer != &requester),
+        );
+        adapter.limits.relay_capacity =
+            NonZeroUsize::new(remote_requesters.len()).expect("fixture has remote validators");
+        let effect_capacity = adapter.limits.relay_capacity.get();
+        for sender in remote_requesters {
+            let mut stale = request.clone();
+            stale.requester = sender.clone();
+            stale.request_id = stale.canonical_request_id();
+            let reply_route = routes.mint_via(sender.clone(), hub.clone());
+            assert_inserted(accept_sidecar_request(
+                &mut adapter,
+                sender,
+                reply_route,
+                stale,
+            ));
+        }
+        FullStaleSidecarControlFixture {
+            adapter,
+            validators,
+            requester,
+            request,
+            hub,
+            routes,
+            effect_capacity,
+        }
+    }
+
+    fn accept_sidecar_request(
+        adapter: &mut V2LaneWorkAdapter,
+        requester: PeerId,
+        reply_route: NetworkReplyRoute,
+        request: crate::merge_sidecar::CertifiedMergeSidecarRequestV1,
+    ) -> V2LaneIngressOutcome {
+        adapter
+            .accept_certified_merge_sidecar_for_test(requester, reply_route, request)
+            .expect("sidecar request fixture remains locally healthy")
+    }
+
+    fn accept_sidecar_relay(
+        adapter: &mut V2LaneWorkAdapter,
+        sender: PeerId,
+        reply_route: Option<NetworkReplyRoute>,
+        message: CertifiedMergeSidecarMessage,
+    ) -> V2LaneIngressOutcome {
+        adapter.accept_relay_message(
+            LaneRelayMessage::CertifiedMergeSidecar {
+                sender,
+                reply_route,
+                message,
+            },
+            0,
+        )
+    }
+
+    fn random_reply_route(
+        source_capacity: usize,
+        target: &PeerId,
+    ) -> (PeerId, NetworkReplyRouteTestFixture, NetworkReplyRoute) {
+        let hub = random_peer();
+        let mut routes =
+            NetworkReplyRouteTestFixture::with_source_capacity(hub.clone(), source_capacity);
+        let reply_route = routes.mint_via(target.clone(), hub.clone());
+        (hub, routes, reply_route)
+    }
+
+    fn assert_sidecar_server_state(
+        transport: &MergeSidecarTransport,
+        counts: [usize; 4],
+        has_retained_bytes: bool,
+    ) {
+        assert_eq!(
+            [
+                transport.server_stream_count_for_test(),
+                transport.server_request_gate_count_for_test(),
+                transport.server_request_attempt_count_for_test(),
+                transport.retained_outbound_attempt_count_for_test(),
+            ],
+            counts,
+        );
+        assert_eq!(
+            transport.retained_outbound_bytes_for_test() != 0,
+            has_retained_bytes,
+        );
+    }
+
+    fn certified_sidecar_close(
+        service_generation: CertifiedMergeSidecarServiceGenerationV1,
+        stream_epoch: CertifiedMergeSidecarStreamEpochV1,
+        closed_through: u64,
+        requester: PeerId,
+        responder: PeerId,
+    ) -> CertifiedMergeSidecarCloseV1 {
+        let mut close = CertifiedMergeSidecarCloseV1 {
+            version: CERTIFIED_MERGE_SIDECAR_VERSION_V1,
+            service_generation,
+            stream_epoch,
+            closed_through,
+            close_id: Hash::prehashed([0; Hash::LENGTH]),
+            requester,
+            responder,
+        };
+        close.close_id = close.canonical_close_id();
+        close
+    }
+
+    fn queued_sidecar_request(
+        adapter: &V2LaneWorkAdapter,
+    ) -> Option<crate::merge_sidecar::CertifiedMergeSidecarRequestV1> {
+        queued_sidecar_message(adapter).find_map(|message| match message {
+            CertifiedMergeSidecarMessage::Request(request) => Some(request.clone()),
+            _ => None,
+        })
+    }
+
+    fn queued_sidecar_close(adapter: &V2LaneWorkAdapter) -> Option<CertifiedMergeSidecarCloseV1> {
+        queued_sidecar_message(adapter).find_map(|message| match message {
+            CertifiedMergeSidecarMessage::Close(close) => Some(close.clone()),
+            _ => None,
+        })
+    }
+
+    fn queued_sidecar_message(
+        adapter: &V2LaneWorkAdapter,
+    ) -> impl Iterator<Item = &CertifiedMergeSidecarMessage> {
+        adapter
+            .sidecar_effects
+            .iter()
+            .filter_map(|effect| match effect {
+                V2LaneWorkEffect::PostCertifiedMergeSidecar { message, .. } => {
+                    Some(message.as_ref())
+                }
+                _ => None,
+            })
+    }
+
+    fn drain_sidecar_request(
+        adapter: &mut V2LaneWorkAdapter,
+    ) -> Option<crate::merge_sidecar::CertifiedMergeSidecarRequestV1> {
+        drain_sidecar_message(adapter).find_map(|message| match message {
+            CertifiedMergeSidecarMessage::Request(request) => Some(request),
+            _ => None,
+        })
+    }
+
+    fn drain_sidecar_close(
+        adapter: &mut V2LaneWorkAdapter,
+    ) -> Option<CertifiedMergeSidecarCloseV1> {
+        drain_sidecar_message(adapter).find_map(|message| match message {
+            CertifiedMergeSidecarMessage::Close(close) => Some(close),
+            _ => None,
+        })
+    }
+
+    fn drain_sidecar_message(
+        adapter: &mut V2LaneWorkAdapter,
+    ) -> impl Iterator<Item = CertifiedMergeSidecarMessage> {
+        adapter
+            .drain_effects(usize::MAX)
+            .into_iter()
+            .filter_map(|effect| match effect {
+                V2LaneWorkEffect::PostCertifiedMergeSidecar { message, .. } => {
+                    Some(Arc::unwrap_or_clone(message))
+                }
+                _ => None,
+            })
+    }
+
+    fn drain_new_view_votes(
+        adapter: &mut V2LaneWorkAdapter,
+    ) -> Vec<crate::lane_consensus::LaneBlockNewViewVoteV1> {
+        adapter
+            .drain_effects(usize::MAX)
+            .into_iter()
+            .filter_map(|effect| match effect {
+                V2LaneWorkEffect::PostLaneBlock {
+                    message: BlockMessage::LaneBlockNewViewVote(vote),
+                    ..
+                } => Some(vote),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn assert_output_fail_stopped(output_guard: &ConsensusOutputGuard) {
+        assert!(output_guard.restart_required());
+        assert!(output_guard.acquire().is_none());
+    }
+
+    #[track_caller]
+    fn assert_inserted(outcome: V2LaneIngressOutcome) {
+        assert_inserted_with(outcome, "unexpected ingress outcome");
+    }
+
+    #[track_caller]
+    fn assert_rejected(outcome: V2LaneIngressOutcome) {
+        assert_rejected_with(outcome, "unexpected ingress outcome");
+    }
+
+    #[track_caller]
+    fn assert_duplicate(outcome: V2LaneIngressOutcome) {
+        assert_duplicate_with(outcome, "unexpected ingress outcome");
+    }
+
+    #[track_caller]
+    fn assert_inserted_with(outcome: V2LaneIngressOutcome, reason: &str) {
+        assert_eq!(outcome, V2LaneIngressOutcome::Inserted, "{reason}");
+    }
+
+    #[track_caller]
+    fn assert_rejected_with(outcome: V2LaneIngressOutcome, reason: &str) {
+        assert_eq!(outcome, V2LaneIngressOutcome::Rejected, "{reason}");
+    }
+
+    #[track_caller]
+    fn assert_duplicate_with(outcome: V2LaneIngressOutcome, reason: &str) {
+        assert_eq!(outcome, V2LaneIngressOutcome::Duplicate, "{reason}");
+    }
+
+    #[track_caller]
+    fn assert_not_rejected(outcome: V2LaneIngressOutcome, reason: &str) {
+        assert_ne!(outcome, V2LaneIngressOutcome::Rejected, "{reason}");
+    }
+
+    #[track_caller]
+    fn assert_global_lock_inserted(outcome: Result<GlobalBodyLockOutcome, V2LaneWorkError>) {
+        assert_eq!(outcome, Ok(GlobalBodyLockOutcome::Inserted));
+    }
+
+    #[track_caller]
+    fn assert_session_inserted(
+        outcome: Result<
+            LaneBlockSessionInsertOutcome,
+            crate::lane_consensus::LaneBlockSessionError,
+        >,
+    ) {
+        assert_eq!(outcome, Ok(LaneBlockSessionInsertOutcome::Inserted));
+    }
+
+    #[track_caller]
+    fn assert_no_merge_broadcast(adapter: &mut V2LaneWorkAdapter, drain: bool, reason: &str) {
+        let found = if drain {
+            adapter
+                .drain_effects(usize::MAX)
+                .iter()
+                .any(|effect| matches!(effect, V2LaneWorkEffect::BroadcastMerge(_)))
+        } else {
+            adapter
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, V2LaneWorkEffect::BroadcastMerge(_)))
+        };
+        assert!(!found, "{reason}");
+    }
+
     fn immediate_successor_context(
         artifact: &wire::finality::V2FinalityArtifact,
         replacement: Option<PeerId>,
@@ -14317,8 +14396,23 @@ pub(super) mod tests {
         successor
     }
 
-    #[test]
-    fn typed_finality_handoff_fences_changed_roster_after_sealing_active_writer() {
+    struct SidecarRolloverFixture {
+        adapter: V2LaneWorkAdapter,
+        kura: Arc<Kura>,
+        service: super::super::v2_worker::ProductionV2Services,
+        receipt: KuraV2CommitReceipt,
+        artifact: wire::finality::V2FinalityArtifact,
+        lane_authority: DurableLaneRolloverAuthority,
+        requester: PeerId,
+        request: crate::merge_sidecar::CertifiedMergeSidecarRequestV1,
+        reply_source_capacity: usize,
+        sidecar_limits: MergeSidecarLimits,
+    }
+
+    fn sidecar_rollover_fixture(
+        witness_label: &[u8],
+        use_server_local_validator: bool,
+    ) -> SidecarRolloverFixture {
         let CertifiedSidecarServerFixture {
             mut adapter,
             validators,
@@ -14327,61 +14421,95 @@ pub(super) mod tests {
             local_validator,
             requester,
             request,
-            ..
         } = certified_sidecar_server_fixture();
         let (service_owner, transport_owner) = durable_exact_output_handoff_owner_pair();
         adapter.exact_output_handoff_owner = transport_owner;
-        let mut service = service_for_history_context_with_local_validator_and_handoff_owner(
-            Arc::clone(&kura),
-            context,
-            &validators,
-            local_validator,
-            service_owner,
-        );
-        let (durable_receipt, artifact) = durable_finality_fixture(&service, &validators);
+        let service = if use_server_local_validator {
+            service_for_history_context_with_local_validator_and_handoff_owner(
+                Arc::clone(&kura),
+                context,
+                &validators,
+                local_validator,
+                service_owner,
+            )
+        } else {
+            service_for_history_context_with_handoff_owner(
+                Arc::clone(&kura),
+                context,
+                &validators,
+                service_owner,
+            )
+        };
+        let (receipt, artifact) = durable_finality_fixture(&service, &validators);
         let lane_authority = DurableLaneRolloverAuthority::missing_winning_witness_for_test(
             &artifact,
-            Hash::new(b"typed sidecar rollover has no winning lane output"),
+            Hash::new(witness_label),
         );
-        let predecessor_generation = request.service_generation;
-        let predecessor_roster = adapter
-            .context
-            .roster
-            .iter()
-            .map(|entry| entry.validator.clone())
-            .collect::<Vec<_>>();
-        let predecessor_roster_digest = canonical_merge_sidecar_roster_digest(&predecessor_roster);
-        let reply_source_capacity = adapter.limits.reply_source_capacity.get();
-        let sidecar_limits = adapter.limits.merge_sidecar_limits;
-        let hub = PeerId::new(
-            KeyPair::try_from_seed(vec![0xE6; 32], Algorithm::BlsNormal)
-                .expect("deterministic typed-rollover hub")
-                .public_key()
-                .clone(),
-        );
+        SidecarRolloverFixture {
+            reply_source_capacity: adapter.limits.reply_source_capacity.get(),
+            sidecar_limits: adapter.limits.merge_sidecar_limits,
+            adapter,
+            kura,
+            service,
+            receipt,
+            artifact,
+            lane_authority,
+            requester,
+            request,
+        }
+    }
+
+    struct ActiveSidecarWriterFixture {
+        adapter: V2LaneWorkAdapter,
+        service: super::super::v2_worker::ProductionV2Services,
+        receipt: KuraV2CommitReceipt,
+        artifact: wire::finality::V2FinalityArtifact,
+        lane_authority: DurableLaneRolloverAuthority,
+        requester: PeerId,
+        request: crate::merge_sidecar::CertifiedMergeSidecarRequestV1,
+        reply_source_capacity: usize,
+        sidecar_limits: MergeSidecarLimits,
+        _routes: NetworkReplyRouteTestFixture,
+        route: NetworkReplyRoute,
+        expected_message: Arc<CertifiedMergeSidecarMessage>,
+        writer_control: Arc<Mutex<Option<NetworkReplyFlushAckTestFixture>>>,
+    }
+
+    fn active_sidecar_writer_fixture(
+        witness_label: &[u8],
+        hub_seed: u8,
+    ) -> ActiveSidecarWriterFixture {
+        let SidecarRolloverFixture {
+            mut adapter,
+            mut service,
+            receipt,
+            artifact,
+            lane_authority,
+            requester,
+            request,
+            reply_source_capacity,
+            sidecar_limits,
+            ..
+        } = sidecar_rollover_fixture(witness_label, true);
+        let hub = deterministic_bls_peer(hub_seed);
         let mut routes =
             NetworkReplyRouteTestFixture::with_source_capacity(hub.clone(), reply_source_capacity);
         let route = routes.mint_via(requester.clone(), hub);
         assert!(route.is_active() && route.is_reply_writable());
-        assert_eq!(
-            adapter
-                .accept_certified_merge_sidecar_for_test(
-                    requester.clone(),
-                    route.clone(),
-                    request.clone(),
-                )
-                .expect("materialize one active predecessor response"),
-            V2LaneIngressOutcome::Inserted
-        );
-        let effect = adapter
-            .sidecar_effects
-            .pop_front()
-            .expect("active response owns one lane effect");
+        assert_inserted(accept_sidecar_request(
+            &mut adapter,
+            requester.clone(),
+            route.clone(),
+            request.clone(),
+        ));
         let V2LaneWorkEffect::PostCertifiedMergeSidecar {
             peer,
             reply_routes: Some(reply_routes),
             message,
-        } = effect
+        } = adapter
+            .sidecar_effects
+            .pop_front()
+            .expect("active response owns one lane effect")
         else {
             panic!("active response must preserve its exact reply routes")
         };
@@ -14392,6 +14520,7 @@ pub(super) mod tests {
             .expect("singleton reply-route history")
             .clone();
         assert!(writer_route.same_delivery(&route));
+        let expected_message = Arc::clone(&message);
         let writer_control = Arc::new(Mutex::new(None));
         let writer_control_for_hook = Arc::clone(&writer_control);
         service.set_exact_output_flush_admission_hook(move |post, ticket| {
@@ -14417,6 +14546,46 @@ pub(super) mod tests {
                 .has_pending_exact_output()
                 .expect("inspect predecessor writer")
         );
+        ActiveSidecarWriterFixture {
+            adapter,
+            service,
+            receipt,
+            artifact,
+            lane_authority,
+            requester,
+            request,
+            reply_source_capacity,
+            sidecar_limits,
+            _routes: routes,
+            route,
+            expected_message,
+            writer_control,
+        }
+    }
+
+    #[test]
+    fn typed_finality_handoff_fences_changed_roster_after_sealing_active_writer() {
+        let ActiveSidecarWriterFixture {
+            adapter,
+            service,
+            receipt: durable_receipt,
+            artifact,
+            lane_authority,
+            requester,
+            request,
+            reply_source_capacity,
+            sidecar_limits,
+            _routes,
+            route,
+            writer_control,
+            ..
+        } = active_sidecar_writer_fixture(
+            b"typed sidecar rollover has no winning lane output",
+            0xE6,
+        );
+        let predecessor_generation = request.service_generation;
+        let predecessor_roster = height_context_validator_set(&adapter.context);
+        let predecessor_roster_digest = canonical_merge_sidecar_roster_digest(&predecessor_roster);
         assert_eq!(
             service
                 .handoff_applied_height_output_to_durable_reconstruction(
@@ -14437,18 +14606,9 @@ pub(super) mod tests {
         let predecessor_root =
             std::fs::read(&lifecycle_root).expect("read the active predecessor V3 root");
 
-        let replacement = PeerId::new(
-            KeyPair::try_from_seed(vec![0xE7; 32], Algorithm::BlsNormal)
-                .expect("deterministic replacement validator")
-                .public_key()
-                .clone(),
-        );
+        let replacement = deterministic_bls_peer(0xE7);
         let successor = immediate_successor_context(&artifact, Some(replacement));
-        let successor_roster = successor
-            .roster
-            .iter()
-            .map(|entry| entry.validator.clone())
-            .collect::<Vec<_>>();
+        let successor_roster = height_context_validator_set(&successor);
         let successor_roster_digest = canonical_merge_sidecar_roster_digest(&successor_roster);
         let retained = adapter
             .into_retained_merge_sidecars(exact_output_handoff, &artifact, &successor)
@@ -14497,17 +14657,7 @@ pub(super) mod tests {
             successor_transport.server_roster_digest_for_test(),
             &predecessor_roster_digest
         );
-        assert_eq!(successor_transport.server_stream_count_for_test(), 0);
-        assert_eq!(successor_transport.server_request_gate_count_for_test(), 0);
-        assert_eq!(
-            successor_transport.server_request_attempt_count_for_test(),
-            0
-        );
-        assert_eq!(
-            successor_transport.retained_outbound_attempt_count_for_test(),
-            0
-        );
-        assert_eq!(successor_transport.retained_outbound_bytes_for_test(), 0);
+        assert_sidecar_server_state(&successor_transport, [0; 4], false);
         assert!(
             successor_transport
                 .drain_closed_server_prefixes()
@@ -14562,88 +14712,26 @@ pub(super) mod tests {
 
     #[test]
     fn typed_finality_handoff_preserves_same_roster_current_chunk_for_retry() {
-        let CertifiedSidecarServerFixture {
-            mut adapter,
-            validators,
-            kura,
-            context,
-            local_validator,
+        let ActiveSidecarWriterFixture {
+            adapter,
+            service,
+            receipt: durable_receipt,
+            artifact,
+            lane_authority,
             requester,
             request,
+            reply_source_capacity,
+            sidecar_limits,
+            _routes,
+            route,
+            expected_message,
+            writer_control,
             ..
-        } = certified_sidecar_server_fixture();
-        let (service_owner, transport_owner) = durable_exact_output_handoff_owner_pair();
-        adapter.exact_output_handoff_owner = transport_owner;
-        let mut service = service_for_history_context_with_local_validator_and_handoff_owner(
-            kura,
-            context,
-            &validators,
-            local_validator,
-            service_owner,
-        );
-        let (durable_receipt, artifact) = durable_finality_fixture(&service, &validators);
-        let lane_authority = DurableLaneRolloverAuthority::missing_winning_witness_for_test(
-            &artifact,
-            Hash::new(b"same-roster sidecar retry has no winning lane output"),
+        } = active_sidecar_writer_fixture(
+            b"same-roster sidecar retry has no winning lane output",
+            0xE8,
         );
         let predecessor_generation = request.service_generation;
-        let reply_source_capacity = adapter.limits.reply_source_capacity.get();
-        let sidecar_limits = adapter.limits.merge_sidecar_limits;
-        let hub = PeerId::new(
-            KeyPair::try_from_seed(vec![0xE8; 32], Algorithm::BlsNormal)
-                .expect("deterministic same-roster rollover hub")
-                .public_key()
-                .clone(),
-        );
-        let mut routes =
-            NetworkReplyRouteTestFixture::with_source_capacity(hub.clone(), reply_source_capacity);
-        let route = routes.mint_via(requester.clone(), hub);
-        assert_eq!(
-            adapter
-                .accept_certified_merge_sidecar_for_test(requester.clone(), route.clone(), request,)
-                .expect("materialize one same-roster predecessor response"),
-            V2LaneIngressOutcome::Inserted
-        );
-        let effect = adapter
-            .sidecar_effects
-            .pop_front()
-            .expect("same-roster response owns one lane effect");
-        let V2LaneWorkEffect::PostCertifiedMergeSidecar {
-            peer,
-            reply_routes: Some(reply_routes),
-            message,
-        } = effect
-        else {
-            panic!("same-roster response must preserve its exact reply routes")
-        };
-        assert_eq!(peer, requester);
-        let expected_message = Arc::clone(&message);
-        let writer_route = reply_routes
-            .iter()
-            .next()
-            .expect("singleton same-roster reply-route history")
-            .clone();
-        assert!(writer_route.same_delivery(&route));
-        let writer_control = Arc::new(Mutex::new(None));
-        let writer_control_for_hook = Arc::clone(&writer_control);
-        service.set_exact_output_flush_admission_hook(move |post, ticket| {
-            assert!(ticket.is_none());
-            let (control, ack) = NetworkReplyFlushAckTestFixture::for_reply(&post, &writer_route);
-            *writer_control_for_hook
-                .lock()
-                .expect("retain same-roster predecessor writer control") = Some(control);
-            Ok(ExactOutputTestAdmission::SidecarFlush(ack))
-        });
-        assert_eq!(
-            service
-                .post_certified_merge_sidecar_with_reply_routes(
-                    requester.clone(),
-                    Some(reply_routes),
-                    message,
-                )
-                .expect("dispatch same-roster predecessor writer"),
-            super::super::v2_worker::ExactFanoutOwnership::Owned
-        );
         assert_eq!(
             service
                 .handoff_applied_height_output_to_durable_reconstruction(
@@ -14658,11 +14746,7 @@ pub(super) mod tests {
             .seal_applied_height_output_handoff(&durable_receipt, &artifact, &lane_authority)
             .expect("seal the empty same-roster writer corridor");
         let successor = immediate_successor_context(&artifact, None);
-        let successor_roster = successor
-            .roster
-            .iter()
-            .map(|entry| entry.validator.clone())
-            .collect::<Vec<_>>();
+        let successor_roster = height_context_validator_set(&successor);
         let successor_roster_digest = canonical_merge_sidecar_roster_digest(&successor_roster);
         let retained = adapter
             .into_retained_merge_sidecars(exact_output_handoff, &artifact, &successor)
@@ -14688,10 +14772,7 @@ pub(super) mod tests {
             &successor_roster_digest,
             "an equal roster must retain its exact responder identity"
         );
-        assert_eq!(transitioned.server_stream_count_for_test(), 1);
-        assert_eq!(transitioned.server_request_gate_count_for_test(), 1);
-        assert_eq!(transitioned.retained_outbound_attempt_count_for_test(), 1);
-        assert!(transitioned.retained_outbound_bytes_for_test() != 0);
+        assert_sidecar_server_state(&transitioned, [1; 4], true);
         let retried = transitioned
             .drain_outbound_chunks_durable(1, Instant::now())
             .expect("retry the retained current chunk")
@@ -14723,52 +14804,30 @@ pub(super) mod tests {
 
     #[test]
     fn typed_changed_roster_v3_lifecycle_failure_preserves_predecessor_pair() {
-        let CertifiedSidecarServerFixture {
-            mut adapter,
-            validators,
+        let SidecarRolloverFixture {
+            adapter,
             kura,
-            context,
+            service,
+            receipt,
+            artifact,
+            lane_authority,
+            reply_source_capacity,
+            sidecar_limits,
             ..
-        } = certified_sidecar_server_fixture();
-        let (service_owner, transport_owner) = durable_exact_output_handoff_owner_pair();
-        adapter.exact_output_handoff_owner = transport_owner;
-        let service = service_for_history_context_with_handoff_owner(
-            Arc::clone(&kura),
-            context,
-            &validators,
-            service_owner,
-        );
-        let (receipt, artifact) = durable_finality_fixture(&service, &validators);
-        let lane_authority = DurableLaneRolloverAuthority::missing_winning_witness_for_test(
-            &artifact,
-            Hash::new(b"typed V3 lifecycle crash has no winning lane output"),
+        } = sidecar_rollover_fixture(
+            b"typed V3 lifecycle crash has no winning lane output",
+            false,
         );
         let handoff = service
             .seal_applied_height_output_handoff(&receipt, &artifact, &lane_authority)
             .expect("seal the empty typed V3 lifecycle fixture");
         let predecessor_generation = adapter.merge_sidecars.server_service_generation_for_test();
-        let predecessor_roster = adapter
-            .context
-            .roster
-            .iter()
-            .map(|entry| entry.validator.clone())
-            .collect::<Vec<_>>();
+        let predecessor_roster = height_context_validator_set(&adapter.context);
         let predecessor_roster_digest = canonical_merge_sidecar_roster_digest(&predecessor_roster);
-        let replacement = PeerId::new(
-            KeyPair::try_from_seed(vec![0xE9; 32], Algorithm::BlsNormal)
-                .expect("deterministic V2-snapshot replacement validator")
-                .public_key()
-                .clone(),
-        );
+        let replacement = deterministic_bls_peer(0xE9);
         let successor = immediate_successor_context(&artifact, Some(replacement));
-        let successor_roster = successor
-            .roster
-            .iter()
-            .map(|entry| entry.validator.clone())
-            .collect::<Vec<_>>();
+        let successor_roster = height_context_validator_set(&successor);
         let successor_roster_digest = canonical_merge_sidecar_roster_digest(&successor_roster);
-        let reply_source_capacity = adapter.limits.reply_source_capacity.get();
-        let sidecar_limits = adapter.limits.merge_sidecar_limits;
         let lifecycle_temp = adapter
             .merge_sidecars
             .lifecycle_journal_temp_path_for_test();
@@ -14842,11 +14901,7 @@ pub(super) mod tests {
             recovered_predecessor.server_roster_digest_for_test(),
             &predecessor_roster_digest
         );
-        assert_eq!(recovered_predecessor.server_stream_count_for_test(), 0);
-        assert_eq!(
-            recovered_predecessor.server_request_gate_count_for_test(),
-            0
-        );
+        assert_sidecar_server_state(&recovered_predecessor, [0; 4], false);
         drop(recovered_predecessor);
 
         let recovered_successor = MergeSidecarTransport::open_durable_with_server_stream_capacity(
@@ -14867,8 +14922,7 @@ pub(super) mod tests {
             recovered_successor.server_roster_digest_for_test(),
             &successor_roster_digest
         );
-        assert_eq!(recovered_successor.server_stream_count_for_test(), 0);
-        assert_eq!(recovered_successor.server_request_gate_count_for_test(), 0);
+        assert_sidecar_server_state(&recovered_successor, [0; 4], false);
     }
 
     #[test]
@@ -14918,37 +14972,21 @@ pub(super) mod tests {
             "a post-finality owner mismatch must fail closed rather than remain recoverable"
         );
 
-        let CertifiedSidecarServerFixture {
-            mut adapter,
-            validators,
-            kura,
-            context,
+        let SidecarRolloverFixture {
+            adapter,
+            service,
+            receipt,
+            artifact,
+            lane_authority,
+            reply_source_capacity,
+            sidecar_limits,
             ..
-        } = certified_sidecar_server_fixture();
-        let (service_owner, transport_owner) = durable_exact_output_handoff_owner_pair();
-        adapter.exact_output_handoff_owner = transport_owner;
-        let service = service_for_history_context_with_handoff_owner(
-            kura,
-            context,
-            &validators,
-            service_owner,
-        );
-        let (receipt, artifact) = durable_finality_fixture(&service, &validators);
-        let lane_authority = DurableLaneRolloverAuthority::missing_winning_witness_for_test(
-            &artifact,
-            Hash::new(b"wrong successor context lane witness"),
-        );
+        } = sidecar_rollover_fixture(b"wrong successor context lane witness", false);
         let handoff = service
             .seal_applied_height_output_handoff(&receipt, &artifact, &lane_authority)
             .expect("matching service seals its empty corridor");
         let successor = immediate_successor_context(&artifact, None);
-        let reply_source_capacity = adapter.limits.reply_source_capacity.get();
-        let sidecar_limits = adapter.limits.merge_sidecar_limits;
-        let successor_roster = successor
-            .roster
-            .iter()
-            .map(|entry| entry.validator.clone())
-            .collect::<Vec<_>>();
+        let successor_roster = height_context_validator_set(&successor);
         let retained = adapter
             .into_retained_merge_sidecars(handoff, &artifact, &successor)
             .expect("matching owner binds the exact successor");
@@ -14979,19 +15017,9 @@ pub(super) mod tests {
             request,
             ..
         } = certified_sidecar_server_fixture();
-        let outsider = PeerId::new(
-            KeyPair::try_from_seed(vec![0xE3; 32], Algorithm::BlsNormal)
-                .expect("deterministic outsider key")
-                .public_key()
-                .clone(),
-        );
+        let outsider = deterministic_bls_peer(0xE3);
         assert!(!adapter.frozen_roster_contains(&outsider));
-        let hub = PeerId::new(
-            KeyPair::try_from_seed(vec![0xE4; 32], Algorithm::BlsNormal)
-                .expect("deterministic non-roster hub key")
-                .public_key()
-                .clone(),
-        );
+        let hub = deterministic_bls_peer(0xE4);
         assert!(!adapter.frozen_roster_contains(&hub));
         let mut routes = NetworkReplyRouteTestFixture::with_source_capacity(
             hub.clone(),
@@ -15002,46 +15030,22 @@ pub(super) mod tests {
         outsider_request.requester = outsider.clone();
         outsider_request.request_id = outsider_request.canonical_request_id();
         let outsider_route = routes.mint_via(outsider.clone(), hub.clone());
-        assert_eq!(
-            adapter
-                .accept_certified_merge_sidecar_for_test(
-                    outsider.clone(),
-                    outsider_route.clone(),
-                    outsider_request,
-                )
-                .expect("outsider request is rejected without local failure"),
-            V2LaneIngressOutcome::Rejected
-        );
-        assert_eq!(adapter.merge_sidecars.server_stream_count_for_test(), 0);
-        assert_eq!(
-            adapter.merge_sidecars.server_request_gate_count_for_test(),
-            0
-        );
-        assert_eq!(
-            adapter
-                .merge_sidecars
-                .server_request_attempt_count_for_test(),
-            0
-        );
-        assert_eq!(
-            adapter
-                .merge_sidecars
-                .retained_outbound_attempt_count_for_test(),
-            0
-        );
-        assert_eq!(adapter.merge_sidecars.retained_outbound_bytes_for_test(), 0);
+        assert_rejected(accept_sidecar_request(
+            &mut adapter,
+            outsider.clone(),
+            outsider_route.clone(),
+            outsider_request,
+        ));
+        assert_sidecar_server_state(&adapter.merge_sidecars, [0; 4], false);
 
-        let mut outsider_close = CertifiedMergeSidecarCloseV1 {
-            version: CERTIFIED_MERGE_SIDECAR_VERSION_V1,
-            service_generation: request.service_generation,
-            stream_epoch: request.stream_epoch,
-            closed_through: request.semantic_sequence.get(),
-            close_id: Hash::prehashed([0; Hash::LENGTH]),
-            requester: outsider.clone(),
-            responder: adapter.local_peer.clone(),
-        };
-        outsider_close.close_id = outsider_close.canonical_close_id();
-        assert_eq!(
+        let outsider_close = certified_sidecar_close(
+            request.service_generation,
+            request.stream_epoch,
+            request.semantic_sequence.get(),
+            outsider.clone(),
+            adapter.local_peer.clone(),
+        );
+        assert_rejected(
             adapter
                 .accept_certified_merge_sidecar_close(
                     outsider,
@@ -15049,49 +15053,17 @@ pub(super) mod tests {
                     outsider_close,
                 )
                 .expect("outsider close is rejected without local failure"),
-            V2LaneIngressOutcome::Rejected
         );
-        assert_eq!(adapter.merge_sidecars.server_stream_count_for_test(), 0);
-        assert_eq!(
-            adapter.merge_sidecars.server_request_gate_count_for_test(),
-            0
-        );
-        assert_eq!(
-            adapter
-                .merge_sidecars
-                .server_request_attempt_count_for_test(),
-            0
-        );
+        assert_sidecar_server_state(&adapter.merge_sidecars, [0; 4], false);
 
         let requester_route = routes.mint_via(requester.clone(), hub);
-        assert_eq!(
-            adapter
-                .accept_certified_merge_sidecar_for_test(
-                    requester.clone(),
-                    requester_route,
-                    request,
-                )
-                .expect("roster requester via a non-roster hub is serviceable"),
-            V2LaneIngressOutcome::Inserted
-        );
-        assert_eq!(adapter.merge_sidecars.server_stream_count_for_test(), 1);
-        assert_eq!(
-            adapter.merge_sidecars.server_request_gate_count_for_test(),
-            1
-        );
-        assert_eq!(
-            adapter
-                .merge_sidecars
-                .server_request_attempt_count_for_test(),
-            1
-        );
-        assert_eq!(
-            adapter
-                .merge_sidecars
-                .retained_outbound_attempt_count_for_test(),
-            1
-        );
-        assert!(adapter.merge_sidecars.retained_outbound_bytes_for_test() > 0);
+        assert_inserted(accept_sidecar_request(
+            &mut adapter,
+            requester.clone(),
+            requester_route,
+            request,
+        ));
+        assert_sidecar_server_state(&adapter.merge_sidecars, [1; 4], true);
     }
 
     #[test]
@@ -15102,22 +15074,14 @@ pub(super) mod tests {
             request: first_request,
             ..
         } = certified_sidecar_server_fixture();
-        let second_requester = adapter
-            .context
-            .roster
-            .iter()
-            .map(|entry| entry.validator.clone())
+        let second_requester = height_context_validator_set(&adapter.context)
+            .into_iter()
             .find(|peer| peer != &adapter.local_peer && peer != &first_requester)
             .expect("fixture has a second remote roster requester");
         let mut second_request = first_request.clone();
         second_request.requester = second_requester.clone();
         second_request.request_id = second_request.canonical_request_id();
-        let hub = PeerId::new(
-            KeyPair::try_from_seed(vec![0xE5; 32], Algorithm::BlsNormal)
-                .expect("deterministic scheduler hub key")
-                .public_key()
-                .clone(),
-        );
+        let hub = deterministic_bls_peer(0xE5);
         let mut routes = NetworkReplyRouteTestFixture::with_source_capacity(
             hub.clone(),
             adapter.limits.reply_source_capacity.get(),
@@ -15140,16 +15104,12 @@ pub(super) mod tests {
         assert!(adapter.sidecar_effects.is_empty());
 
         let second_route = routes.mint_via(second_requester.clone(), hub);
-        assert_eq!(
-            adapter
-                .accept_certified_merge_sidecar_for_test(
-                    second_requester.clone(),
-                    second_route,
-                    second_request.clone(),
-                )
-                .expect("newer ingress services the scheduler-owned older request"),
-            V2LaneIngressOutcome::Inserted
-        );
+        assert_inserted(accept_sidecar_request(
+            &mut adapter,
+            second_requester.clone(),
+            second_route,
+            second_request.clone(),
+        ));
         assert!(adapter.sidecar_effects.iter().any(|effect| {
             matches!(
                 effect,
@@ -15255,11 +15215,7 @@ pub(super) mod tests {
                 .canonical_proposal_wire_hash()
                 .expect("encode historical sidecar carrier"),
         };
-        let round = wire::ConsensusRound {
-            context_id: context.id(),
-            height: context.height,
-            view: block.header().view_change_index(),
-        };
+        let round = test_consensus_round(context, block.header().view_change_index());
         let mut commit_qc = wire::QuorumCertificate {
             round,
             proposal_round: round,
@@ -15307,12 +15263,7 @@ pub(super) mod tests {
             context.clone(),
             subject,
             commit_qc,
-            keys.iter()
-                .map(|key| {
-                    iroha_crypto::bls_normal_pop_prove(key.private_key())
-                        .expect("derive historical sidecar finality PoP")
-                })
-                .collect(),
+            bls_pops(keys),
         );
         artifact
             .verify()
@@ -15358,17 +15309,12 @@ pub(super) mod tests {
                 finality_context.chain_id = "wrong-historical-sidecar-chain".into();
             }
             HistoricalSidecarFinality::WrongRoster => {
-                finality_keys = (11_u8..=14)
-                    .map(|seed| {
-                        KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
-                            .expect("deterministic wrong historical roster key")
-                    })
-                    .collect();
+                finality_keys = (11_u8..=14).map(deterministic_bls_key).collect();
                 finality_keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
                 finality_context.roster = finality_keys
                     .iter()
                     .map(|key| wire::ValidatorPower {
-                        validator: PeerId::new(key.public_key().clone()),
+                        validator: peer_for_key(key),
                         power: 1,
                     })
                     .collect();
@@ -15384,34 +15330,15 @@ pub(super) mod tests {
                 .expect("persist historical sidecar finality");
         }
 
-        let committed = ValidBlock::committed_from_replay_signed_block(block.clone());
-        commit_test_block_to_state(adapter.state.as_ref(), &committed, &adapter.context);
+        commit_signed_test_block(&adapter, block.clone());
         let successor_context = successor_context_for_parent(&adapter, &block);
         let local_peer = adapter.local_peer.clone();
-        let local_key = adapter.key_pair.clone();
-        let state = Arc::clone(&adapter.state);
-        let kura = Arc::clone(&adapter.kura);
-        let limits = adapter.limits;
         let carrier_height = adapter.context.height;
-        let requester = adapter
-            .context
-            .roster
-            .iter()
-            .map(|entry| entry.validator.clone())
+        let requester = height_context_validator_set(&adapter.context)
+            .into_iter()
             .find(|peer| peer != &local_peer)
             .expect("historical sidecar fixture has a remote requester");
-        drop(adapter);
-        let successor = V2LaneWorkAdapter::new(
-            successor_context,
-            local_peer.clone(),
-            local_key,
-            true,
-            state,
-            kura,
-            limits,
-            None,
-        )
-        .expect("open advanced historical sidecar responder");
+        let successor = reopen_adapter_at_context(adapter, successor_context);
         let requested_entry_hash = if request_noncanonical_entry {
             successor
                 .kura
@@ -15449,30 +15376,23 @@ pub(super) mod tests {
     fn dispatch_historical_sidecar_request(
         fixture: &mut HistoricalSidecarServerFixture,
     ) -> V2LaneIngressOutcome {
-        let hub = PeerId::new(KeyPair::random().public_key().clone());
-        let mut routes = NetworkReplyRouteTestFixture::with_source_capacity(
-            hub.clone(),
+        let (_, _routes, reply_route) = random_reply_route(
             fixture.adapter.limits.reply_source_capacity.get(),
+            &fixture.requester,
         );
-        let reply_route = routes.mint_via(fixture.requester.clone(), hub);
-        fixture
-            .adapter
-            .accept_certified_merge_sidecar_for_test(
-                fixture.requester.clone(),
-                reply_route,
-                fixture.request.clone(),
-            )
-            .expect("historical sidecar request handling remains operational")
+        accept_sidecar_request(
+            &mut fixture.adapter,
+            fixture.requester.clone(),
+            reply_route,
+            fixture.request.clone(),
+        )
     }
 
     #[test]
     fn advanced_responder_serves_exact_finalized_historical_merge_sidecar() {
         let mut fixture =
             historical_sidecar_server_fixture(HistoricalSidecarFinality::Exact, None, false);
-        assert_eq!(
-            dispatch_historical_sidecar_request(&mut fixture),
-            V2LaneIngressOutcome::Inserted
-        );
+        assert_inserted(dispatch_historical_sidecar_request(&mut fixture));
         assert!(fixture.adapter.sidecar_effects.iter().any(|effect| {
             matches!(
                 effect,
@@ -15499,8 +15419,7 @@ pub(super) mod tests {
             .merge_entry_by_hash(request.entry_hash)
             .expect("read current-height sidecar entry")
             .expect("current-height sidecar entry exists");
-        entry.merge_qc.carrier_parent_hash =
-            HashOf::from_untyped_unchecked(Hash::new(b"wrong current carrier parent"));
+        entry.merge_qc.carrier_parent_hash = test_block_hash(b"wrong current carrier parent");
         request.entry_hash = adapter
             .kura
             .persist_pending_certified_merge_entry(&entry)
@@ -15510,18 +15429,14 @@ pub(super) mod tests {
         request.epoch_id = reference.epoch_id;
         request.reference_digest = certified_merge_reference_digest(&reference);
         request.request_id = request.canonical_request_id();
-        let hub = PeerId::new(KeyPair::random().public_key().clone());
-        let mut routes = NetworkReplyRouteTestFixture::with_source_capacity(
-            hub.clone(),
-            adapter.limits.reply_source_capacity.get(),
-        );
-        let reply_route = routes.mint_via(requester.clone(), hub);
-        assert_eq!(
-            adapter
-                .accept_certified_merge_sidecar_for_test(requester, reply_route, request)
-                .expect("wrong-parent current request is handled"),
-            V2LaneIngressOutcome::Rejected
-        );
+        let (_, _routes, reply_route) =
+            random_reply_route(adapter.limits.reply_source_capacity.get(), &requester);
+        assert_rejected(accept_sidecar_request(
+            &mut adapter,
+            requester,
+            reply_route,
+            request,
+        ));
         assert!(adapter.sidecar_effects.is_empty());
     }
 
@@ -15540,23 +15455,15 @@ pub(super) mod tests {
             .expect("the sidecar fixture exists");
         kura.remove_pending_certified_merge_entry(request.entry_hash)
             .expect("remove the sidecar before its first exact request");
-        let hub = PeerId::new(KeyPair::random().public_key().clone());
-        let mut routes = NetworkReplyRouteTestFixture::with_source_capacity(
-            hub.clone(),
-            adapter.limits.reply_source_capacity.get(),
-        );
-        let reply_route = routes.mint_via(requester.clone(), hub);
+        let (_, _routes, reply_route) =
+            random_reply_route(adapter.limits.reply_source_capacity.get(), &requester);
 
-        assert_eq!(
-            adapter
-                .accept_certified_merge_sidecar_for_test(
-                    requester.clone(),
-                    reply_route.clone(),
-                    request.clone(),
-                )
-                .expect("missing Kura entry is a terminal nonfatal request outcome"),
-            V2LaneIngressOutcome::Rejected
-        );
+        assert_rejected(accept_sidecar_request(
+            &mut adapter,
+            requester.clone(),
+            reply_route.clone(),
+            request.clone(),
+        ));
         assert!(adapter.sidecar_effects.is_empty());
         assert!(
             !adapter
@@ -15570,12 +15477,12 @@ pub(super) mod tests {
                 .expect("restore the exact sidecar after terminal retirement"),
             request.entry_hash
         );
-        assert_eq!(
-            adapter
-                .accept_certified_merge_sidecar_for_test(requester, reply_route, request.clone(),)
-                .expect("the exact replay acquires fresh materialization ownership"),
-            V2LaneIngressOutcome::Inserted
-        );
+        assert_inserted(accept_sidecar_request(
+            &mut adapter,
+            requester,
+            reply_route,
+            request.clone(),
+        ));
         assert!(
             adapter
                 .merge_sidecars
@@ -15610,27 +15517,17 @@ pub(super) mod tests {
         adapter
             .merge_sidecars
             .obstruct_next_terminal_retirement_persist_for_test();
-        let hub = PeerId::new(KeyPair::random().public_key().clone());
-        let mut routes = NetworkReplyRouteTestFixture::with_source_capacity(
-            hub.clone(),
-            adapter.limits.reply_source_capacity.get(),
-        );
-        let reply_route = routes.mint_via(requester.clone(), hub);
+        let (_, _routes, reply_route) =
+            random_reply_route(adapter.limits.reply_source_capacity.get(), &requester);
         let output_guard = Arc::clone(&adapter.output_guard);
 
-        assert_eq!(
-            adapter.accept_relay_message(
-                LaneRelayMessage::CertifiedMergeSidecar {
-                    sender: requester.clone(),
-                    reply_route: Some(reply_route),
-                    message: CertifiedMergeSidecarMessage::Request(request.clone()),
-                },
-                0,
-            ),
-            V2LaneIngressOutcome::Rejected
-        );
-        assert!(output_guard.restart_required());
-        assert!(output_guard.acquire().is_none());
+        assert_rejected(accept_sidecar_relay(
+            &mut adapter,
+            requester.clone(),
+            Some(reply_route),
+            CertifiedMergeSidecarMessage::Request(request.clone()),
+        ));
+        assert_output_fail_stopped(&output_guard);
         assert!(
             adapter
                 .merge_sidecars
@@ -15648,10 +15545,7 @@ pub(super) mod tests {
             HistoricalSidecarFinality::WrongRoster,
         ] {
             let mut fixture = historical_sidecar_server_fixture(finality_kind, None, false);
-            assert_eq!(
-                dispatch_historical_sidecar_request(&mut fixture),
-                V2LaneIngressOutcome::Rejected
-            );
+            assert_rejected(dispatch_historical_sidecar_request(&mut fixture));
             assert!(
                 fixture.adapter.sidecar_effects.is_empty(),
                 "missing or mismatched historical authority must emit no sidecar output"
@@ -15661,17 +15555,13 @@ pub(super) mod tests {
         let mut corrupt =
             historical_sidecar_server_fixture(HistoricalSidecarFinality::Exact, None, false);
         let mut wrong = corrupt.finality.clone();
-        wrong.block_hash =
-            HashOf::from_untyped_unchecked(Hash::new(b"wrong historical finality block"));
+        wrong.block_hash = test_block_hash(b"wrong historical finality block");
         corrupt
             .adapter
             .kura
             .overwrite_v2_finality_without_validation_for_tests(corrupt.carrier_height, wrong)
             .expect("inject malformed historical finality");
-        assert_eq!(
-            dispatch_historical_sidecar_request(&mut corrupt),
-            V2LaneIngressOutcome::Rejected
-        );
+        assert_rejected(dispatch_historical_sidecar_request(&mut corrupt));
         assert!(corrupt.adapter.sidecar_effects.is_empty());
     }
 
@@ -15679,10 +15569,7 @@ pub(super) mod tests {
     fn historical_merge_sidecar_rejects_noncanonical_future_and_non_holder_requests() {
         let mut noncanonical =
             historical_sidecar_server_fixture(HistoricalSidecarFinality::Exact, None, true);
-        assert_eq!(
-            dispatch_historical_sidecar_request(&mut noncanonical),
-            V2LaneIngressOutcome::Rejected
-        );
+        assert_rejected(dispatch_historical_sidecar_request(&mut noncanonical));
         assert!(noncanonical.adapter.sidecar_effects.is_empty());
 
         let mut future =
@@ -15706,10 +15593,7 @@ pub(super) mod tests {
         future.request.epoch_id = future_reference.epoch_id;
         future.request.reference_digest = certified_merge_reference_digest(&future_reference);
         future.request.request_id = future.request.canonical_request_id();
-        assert_eq!(
-            dispatch_historical_sidecar_request(&mut future),
-            V2LaneIngressOutcome::Rejected
-        );
+        assert_rejected(dispatch_historical_sidecar_request(&mut future));
         assert!(future.adapter.sidecar_effects.is_empty());
 
         let (probe, _) = fixture_at_height(wire::ConsensusMode::Permissioned, 2);
@@ -15728,10 +15612,7 @@ pub(super) mod tests {
             Some(&holder_indices),
             false,
         );
-        assert_eq!(
-            dispatch_historical_sidecar_request(&mut non_holder),
-            V2LaneIngressOutcome::Rejected
-        );
+        assert_rejected(dispatch_historical_sidecar_request(&mut non_holder));
         assert!(non_holder.adapter.sidecar_effects.is_empty());
     }
 
@@ -15751,7 +15632,7 @@ pub(super) mod tests {
                 .parent_commit_qc
                 .as_ref()
                 .map(|certificate| certificate.subject.block_hash),
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(b"direct WAL Decision carrier")),
+            block_hash: test_block_hash(b"direct WAL Decision carrier"),
             payload_hash: Hash::new(b"direct WAL Decision carrier payload"),
         };
 
@@ -15830,60 +15711,22 @@ pub(super) mod tests {
             Err(V2LaneWorkError::Persistence(reason))
                 if reason == "injected lane persistence failure"
         ));
-        assert!(output_guard.restart_required());
-        assert!(output_guard.acquire().is_none());
+        assert_output_fail_stopped(&output_guard);
         assert_eq!(adapter.merge_claims, claims_before);
     }
 
     #[test]
     fn stale_generation_hint_bypasses_obstructed_journal_without_latching_restart() {
-        let CertifiedSidecarServerFixture {
+        let FullStaleSidecarControlFixture {
             mut adapter,
             requester,
             request,
+            hub,
+            mut routes,
+            effect_capacity,
             ..
-        } = certified_sidecar_server_fixture();
-        let changed_roster = changed_merge_sidecar_server_roster();
-        adapter
-            .transition_merge_sidecar_responder_roster_for_test(&changed_roster)
-            .expect("persist a quiescent successor responder generation");
-        adapter
-            .merge_sidecars
-            .obstruct_lifecycle_journal_temp_for_test();
-        let hub = PeerId::new(KeyPair::random().public_key().clone());
-        let mut routes = NetworkReplyRouteTestFixture::with_source_capacity(
-            hub.clone(),
-            adapter.limits.reply_source_capacity.get(),
-        );
+        } = full_stale_sidecar_control_fixture(true);
         let output_guard = Arc::clone(&adapter.output_guard);
-        let mut remote_requesters = vec![requester.clone()];
-        remote_requesters.extend(
-            adapter
-                .context
-                .roster
-                .iter()
-                .map(|entry| entry.validator.clone())
-                .filter(|peer| peer != &adapter.local_peer && peer != &requester),
-        );
-        adapter.limits.relay_capacity =
-            NonZeroUsize::new(remote_requesters.len()).expect("fixture has remote validators");
-        let effect_capacity = adapter.limits.relay_capacity.get();
-        for sender in &remote_requesters {
-            let mut candidate = request.clone();
-            candidate.requester = sender.clone();
-            candidate.request_id = candidate.canonical_request_id();
-            let reply_route = routes.mint_via(sender.clone(), hub.clone());
-            assert_eq!(
-                adapter
-                    .accept_certified_merge_sidecar_for_test(
-                        sender.clone(),
-                        reply_route,
-                        candidate,
-                    )
-                    .expect("a stale request returns its stateless generation Hint"),
-                V2LaneIngressOutcome::Inserted
-            );
-        }
         let mut second_request = request.clone();
         second_request.semantic_sequence = semantic_sequence(
             second_request
@@ -15894,16 +15737,14 @@ pub(super) mod tests {
         );
         second_request.request_id = second_request.canonical_request_id();
         let full_queue_route = routes.mint_via(requester.clone(), hub.clone());
-        assert_eq!(
-            adapter
-                .accept_certified_merge_sidecar_for_test(
-                    requester.clone(),
-                    full_queue_route,
-                    second_request,
-                )
-                .expect("the full responder-control corridor remains nonfatal"),
-            V2LaneIngressOutcome::Duplicate,
-            "one roster requester cannot occupy a second responder-control slot"
+        assert_duplicate_with(
+            accept_sidecar_request(
+                &mut adapter,
+                requester.clone(),
+                full_queue_route,
+                second_request,
+            ),
+            "one roster requester cannot occupy a second responder-control slot",
         );
         assert!(!output_guard.restart_required());
         assert!(output_guard.acquire().is_some());
@@ -15925,46 +15766,37 @@ pub(super) mod tests {
             )
         }));
 
-        let mut close = CertifiedMergeSidecarCloseV1 {
-            version: CERTIFIED_MERGE_SIDECAR_VERSION_V1,
-            service_generation: request.service_generation,
-            stream_epoch: request.stream_epoch,
-            closed_through: request.semantic_sequence.get(),
-            close_id: Hash::prehashed([0; Hash::LENGTH]),
-            requester: requester.clone(),
-            responder: adapter.local_peer.clone(),
-        };
-        close.close_id = close.canonical_close_id();
+        let close = certified_sidecar_close(
+            request.service_generation,
+            request.stream_epoch,
+            request.semantic_sequence.get(),
+            requester.clone(),
+            adapter.local_peer.clone(),
+        );
         let close_hash: Hash = HashOf::new(&close).into();
         let full_queue_reply_route = routes.mint_via(requester.clone(), hub.clone());
-        assert_eq!(
-            adapter.accept_relay_message(
-                LaneRelayMessage::CertifiedMergeSidecar {
-                    sender: requester.clone(),
-                    reply_route: Some(full_queue_reply_route),
-                    message: CertifiedMergeSidecarMessage::Close(close.clone()),
-                },
-                0,
+        assert_duplicate_with(
+            accept_sidecar_relay(
+                &mut adapter,
+                requester.clone(),
+                Some(full_queue_reply_route),
+                CertifiedMergeSidecarMessage::Close(close.clone()),
             ),
-            V2LaneIngressOutcome::Duplicate,
-            "a full queue may drop a retryable stale-Close Hint without fail-stop"
+            "a full queue may drop a retryable stale-Close Hint without fail-stop",
         );
         assert!(!output_guard.restart_required());
         assert_eq!(adapter.sidecar_effects.len(), effect_capacity);
 
         assert_eq!(adapter.drain_effects(1).len(), 1);
         let replay_reply_route = routes.mint_via(requester.clone(), hub);
-        assert_eq!(
-            adapter.accept_relay_message(
-                LaneRelayMessage::CertifiedMergeSidecar {
-                    sender: requester,
-                    reply_route: Some(replay_reply_route.clone()),
-                    message: CertifiedMergeSidecarMessage::Close(close),
-                },
-                0,
+        assert_inserted_with(
+            accept_sidecar_relay(
+                &mut adapter,
+                requester,
+                Some(replay_reply_route.clone()),
+                CertifiedMergeSidecarMessage::Close(close),
             ),
-            V2LaneIngressOutcome::Inserted,
-            "replay after queue capacity returns the same durable generation fence"
+            "replay after queue capacity returns the same durable generation fence",
         );
         assert!(adapter.sidecar_effects.iter().any(|effect| {
             matches!(
@@ -15993,64 +15825,45 @@ pub(super) mod tests {
             requester,
             request,
             ..
-        } = certified_sidecar_server_fixture();
-        let changed_roster = changed_merge_sidecar_server_roster();
-        adapter
-            .transition_merge_sidecar_responder_roster_for_test(&changed_roster)
-            .expect("persist a quiescent successor responder generation");
-        let hub_a = PeerId::new(KeyPair::random().public_key().clone());
-        let hub_b = PeerId::new(KeyPair::random().public_key().clone());
-        let hub_c = PeerId::new(KeyPair::random().public_key().clone());
-        let hub_d = PeerId::new(KeyPair::random().public_key().clone());
+        } = changed_sidecar_server_fixture();
+        let hub_a = random_peer();
+        let hub_b = random_peer();
+        let hub_c = random_peer();
+        let hub_d = random_peer();
         let mut routes = NetworkReplyRouteTestFixture::with_source_capacity(hub_a.clone(), 1);
         let route_a = routes.mint_via(requester.clone(), hub_a);
-        assert_eq!(
-            adapter
-                .accept_certified_merge_sidecar_for_test(
-                    requester.clone(),
-                    route_a.clone(),
-                    request.clone(),
-                )
-                .expect("the first stale request creates one generation Hint"),
-            V2LaneIngressOutcome::Inserted
-        );
-        let other_requester = adapter
-            .context
-            .roster
-            .iter()
-            .map(|entry| entry.validator.clone())
+        assert_inserted(accept_sidecar_request(
+            &mut adapter,
+            requester.clone(),
+            route_a.clone(),
+            request.clone(),
+        ));
+        let other_requester = height_context_validator_set(&adapter.context)
+            .into_iter()
             .find(|peer| peer != &adapter.local_peer && peer != &requester)
             .expect("the four-validator fixture has another remote requester");
         let mut other_request = request.clone();
         other_request.requester = other_requester.clone();
         other_request.request_id = other_request.canonical_request_id();
         let other_route = routes.mint_via(other_requester.clone(), hub_d);
-        assert_eq!(
-            adapter
-                .accept_certified_merge_sidecar_for_test(
-                    other_requester.clone(),
-                    other_route,
-                    other_request,
-                )
-                .expect("an independent target owns the next queue position"),
-            V2LaneIngressOutcome::Inserted
-        );
+        assert_inserted(accept_sidecar_request(
+            &mut adapter,
+            other_requester.clone(),
+            other_route,
+            other_request,
+        ));
         assert!(
             routes.mark_reply_unwritable_while_delivery_active(&route_a),
             "the first exact return route starts draining"
         );
 
         let route_b = routes.mint_via(requester.clone(), hub_b);
-        assert_eq!(
-            adapter
-                .accept_certified_merge_sidecar_for_test(
-                    requester.clone(),
-                    route_b.clone(),
-                    request.clone(),
-                )
-                .expect("an exact replay replaces the stranded unwritable attempt"),
-            V2LaneIngressOutcome::Inserted
-        );
+        assert_inserted(accept_sidecar_request(
+            &mut adapter,
+            requester.clone(),
+            route_b.clone(),
+            request.clone(),
+        ));
         assert_eq!(adapter.sidecar_effects.len(), 2);
         assert_eq!(adapter.sidecar_effect_keys.len(), 2);
         assert_eq!(
@@ -16092,16 +15905,12 @@ pub(super) mod tests {
         later_request.request_id = later_request.canonical_request_id();
         let later_request_hash: Hash = HashOf::new(&later_request).into();
         let route_c = routes.mint_via(requester.clone(), hub_c);
-        assert_eq!(
-            adapter
-                .accept_certified_merge_sidecar_for_test(
-                    requester.clone(),
-                    route_c.clone(),
-                    later_request,
-                )
-                .expect("a distinct live trigger replaces the stranded Hint"),
-            V2LaneIngressOutcome::Inserted
-        );
+        assert_inserted(accept_sidecar_request(
+            &mut adapter,
+            requester.clone(),
+            route_c.clone(),
+            later_request,
+        ));
         assert_eq!(adapter.sidecar_effects.len(), 2);
         assert_eq!(adapter.sidecar_effect_keys.len(), 2);
         assert!(matches!(
@@ -16131,13 +15940,9 @@ pub(super) mod tests {
             requester,
             request,
             ..
-        } = certified_sidecar_server_fixture();
-        let changed_roster = changed_merge_sidecar_server_roster();
-        adapter
-            .transition_merge_sidecar_responder_roster_for_test(&changed_roster)
-            .expect("persist a quiescent successor responder generation");
-        let hub_a = PeerId::new(KeyPair::random().public_key().clone());
-        let hub_b = PeerId::new(KeyPair::random().public_key().clone());
+        } = changed_sidecar_server_fixture();
+        let hub_a = random_peer();
+        let hub_b = random_peer();
         let mut routes = NetworkReplyRouteTestFixture::with_source_capacity(
             hub_a.clone(),
             adapter.limits.reply_source_capacity.get(),
@@ -16146,52 +15951,40 @@ pub(super) mod tests {
         let route_b = routes.mint_via(requester.clone(), hub_b);
 
         for route in [first_a.clone(), route_b.clone()] {
-            assert_eq!(
-                adapter
-                    .accept_certified_merge_sidecar_for_test(
-                        requester.clone(),
-                        route,
-                        request.clone(),
-                    )
-                    .expect("the same stale request retains each authenticated return source"),
-                V2LaneIngressOutcome::Inserted
-            );
+            assert_inserted(accept_sidecar_request(
+                &mut adapter,
+                requester.clone(),
+                route,
+                request.clone(),
+            ));
         }
         assert_eq!(adapter.sidecar_effects.len(), 1);
 
         let later_a = routes
             .redeliver(&first_a)
             .expect("redeliver the first authenticated return source");
-        assert_eq!(
-            adapter
-                .accept_certified_merge_sidecar_for_test(
-                    requester.clone(),
-                    later_a.clone(),
-                    request.clone(),
-                )
-                .expect("a later delivery supersedes only its own source"),
-            V2LaneIngressOutcome::Inserted
-        );
-        assert_eq!(
-            adapter
-                .accept_certified_merge_sidecar_for_test(
-                    requester.clone(),
-                    first_a.clone(),
-                    request.clone(),
-                )
-                .expect("a stale delivery cannot regress the retained source"),
-            V2LaneIngressOutcome::Duplicate
-        );
+        assert_inserted(accept_sidecar_request(
+            &mut adapter,
+            requester.clone(),
+            later_a.clone(),
+            request.clone(),
+        ));
+        assert_duplicate(accept_sidecar_request(
+            &mut adapter,
+            requester.clone(),
+            first_a.clone(),
+            request.clone(),
+        ));
 
-        let foreign_target = PeerId::new(KeyPair::random().public_key().clone());
-        let foreign_hub = PeerId::new(KeyPair::random().public_key().clone());
+        let foreign_target = random_peer();
+        let foreign_hub = random_peer();
         let foreign_route = routes.mint_via(foreign_target, foreign_hub);
-        assert_eq!(
-            adapter
-                .accept_certified_merge_sidecar_for_test(requester.clone(), foreign_route, request,)
-                .expect("a foreign semantic target is rejected without disturbing the Hint"),
-            V2LaneIngressOutcome::Rejected
-        );
+        assert_rejected(accept_sidecar_request(
+            &mut adapter,
+            requester.clone(),
+            foreign_route,
+            request,
+        ));
 
         let Some(V2LaneWorkEffect::PostCertifiedMergeSidecar {
             peer,
@@ -16215,17 +16008,15 @@ pub(super) mod tests {
 
     #[test]
     fn retryable_control_flood_cannot_fail_stop_close_or_block_request_progress() {
-        let CertifiedSidecarServerFixture {
+        let FullStaleSidecarControlFixture {
             mut adapter,
             validators,
             requester,
             request,
-            ..
-        } = certified_sidecar_server_fixture();
-        let changed_roster = changed_merge_sidecar_server_roster();
-        adapter
-            .transition_merge_sidecar_responder_roster_for_test(&changed_roster)
-            .expect("persist a quiescent successor responder generation");
+            hub,
+            mut routes,
+            effect_capacity,
+        } = full_stale_sidecar_control_fixture(false);
         let current_generation = CertifiedMergeSidecarServiceGenerationV1(
             NonZeroU64::new(
                 request
@@ -16236,35 +16027,6 @@ pub(super) mod tests {
             )
             .expect("the successor generation is non-zero"),
         );
-        let hub = PeerId::new(KeyPair::random().public_key().clone());
-        let mut routes = NetworkReplyRouteTestFixture::with_source_capacity(
-            hub.clone(),
-            adapter.limits.reply_source_capacity.get(),
-        );
-        let mut remote_requesters = vec![requester.clone()];
-        remote_requesters.extend(
-            adapter
-                .context
-                .roster
-                .iter()
-                .map(|entry| entry.validator.clone())
-                .filter(|peer| peer != &adapter.local_peer && peer != &requester),
-        );
-        adapter.limits.relay_capacity =
-            NonZeroUsize::new(remote_requesters.len()).expect("fixture has remote validators");
-        let effect_capacity = adapter.limits.relay_capacity.get();
-        for sender in &remote_requesters {
-            let mut stale = request.clone();
-            stale.requester = sender.clone();
-            stale.request_id = stale.canonical_request_id();
-            let reply_route = routes.mint_via(sender.clone(), hub.clone());
-            assert_eq!(
-                adapter
-                    .accept_certified_merge_sidecar_for_test(sender.clone(), reply_route, stale,)
-                    .expect("a stale request returns its bounded stateless Hint"),
-                V2LaneIngressOutcome::Inserted
-            );
-        }
         assert_eq!(adapter.sidecar_effects.len(), effect_capacity);
         assert!(
             adapter
@@ -16283,69 +16045,46 @@ pub(super) mod tests {
         );
         second_same_peer.request_id = second_same_peer.canonical_request_id();
         let same_peer_route = routes.mint_via(requester.clone(), hub.clone());
-        assert_eq!(
-            adapter
-                .accept_certified_merge_sidecar_for_test(
-                    requester.clone(),
-                    same_peer_route,
-                    second_same_peer,
-                )
-                .expect("a second exact stale occurrence is retryable"),
-            V2LaneIngressOutcome::Duplicate,
-            "one peer cannot occupy multiple stateless responder-control slots"
+        assert_duplicate_with(
+            accept_sidecar_request(
+                &mut adapter,
+                requester.clone(),
+                same_peer_route,
+                second_same_peer,
+            ),
+            "one peer cannot occupy multiple stateless responder-control slots",
         );
         assert_eq!(adapter.sidecar_effects.len(), effect_capacity);
 
-        let mut close = CertifiedMergeSidecarCloseV1 {
-            version: CERTIFIED_MERGE_SIDECAR_VERSION_V1,
-            service_generation: current_generation,
-            stream_epoch: request.stream_epoch,
-            closed_through: request.semantic_sequence.get(),
-            close_id: Hash::prehashed([0; Hash::LENGTH]),
-            requester: requester.clone(),
-            responder: adapter.local_peer.clone(),
-        };
-        close.close_id = close.canonical_close_id();
+        let close = certified_sidecar_close(
+            current_generation,
+            request.stream_epoch,
+            request.semantic_sequence.get(),
+            requester.clone(),
+            adapter.local_peer.clone(),
+        );
         let close_route = routes.mint_via(requester.clone(), hub.clone());
         let output_guard = Arc::clone(&adapter.output_guard);
-        assert_eq!(
-            adapter.accept_relay_message(
-                LaneRelayMessage::CertifiedMergeSidecar {
-                    sender: requester.clone(),
-                    reply_route: Some(close_route),
-                    message: CertifiedMergeSidecarMessage::Close(close.clone()),
-                },
-                0,
+        assert_duplicate_with(
+            accept_sidecar_relay(
+                &mut adapter,
+                requester.clone(),
+                Some(close_route),
+                CertifiedMergeSidecarMessage::Close(close.clone()),
             ),
-            V2LaneIngressOutcome::Duplicate,
-            "a durable Close may drop its exactly reproducible ACK under control pressure"
+            "a durable Close may drop its exactly reproducible ACK under control pressure",
         );
         assert!(!output_guard.restart_required());
         assert!(output_guard.acquire().is_some());
 
-        let round = wire::ConsensusRound {
-            context_id: adapter.context.id(),
-            height: adapter.context.height,
-            view: 3,
-        };
-        let subject = wire::BlockSubject {
-            parent_block_hash: adapter
-                .context
-                .parent_commit_qc
-                .as_ref()
-                .map(|qc| qc.subject.block_hash),
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(
-                b"retryable control flood progress carrier",
-            )),
-            payload_hash: Hash::new(b"retryable control flood progress payload"),
-        };
-        let reference = missing_sidecar_reference(&adapter, &validators, 1);
-        assert_eq!(
-            adapter
-                .defer_missing_merge_sidecar(round, subject, reference)
-                .expect("progress output evicts retryable responder control"),
-            MergeSidecarDeferralDisposition::Fetching
+        let (round, subject, reference) = missing_sidecar_context(
+            &adapter,
+            &validators,
+            1,
+            Hash::new(b"retryable control flood progress carrier"),
+            Hash::new(b"retryable control flood progress payload"),
         );
+        assert_sidecar_fetching(&mut adapter, round, subject, reference);
         assert_eq!(adapter.sidecar_effects.len(), effect_capacity);
         assert_eq!(
             adapter
@@ -16407,17 +16146,12 @@ pub(super) mod tests {
         );
         assert_eq!(adapter.drain_effects(usize::MAX).len(), effect_capacity - 1);
         let replay_route = routes.mint_via(requester.clone(), hub);
-        assert_eq!(
-            adapter.accept_relay_message(
-                LaneRelayMessage::CertifiedMergeSidecar {
-                    sender: requester,
-                    reply_route: Some(replay_route),
-                    message: CertifiedMergeSidecarMessage::Close(close.clone()),
-                },
-                0,
-            ),
-            V2LaneIngressOutcome::Inserted
-        );
+        assert_inserted(accept_sidecar_relay(
+            &mut adapter,
+            requester,
+            Some(replay_route),
+            CertifiedMergeSidecarMessage::Close(close.clone()),
+        ));
         assert!(adapter.sidecar_effects.iter().any(|effect| {
             matches!(
                 effect,
@@ -16449,42 +16183,12 @@ pub(super) mod tests {
             adapter.drain_effects(usize::MAX).is_empty(),
             "the requester fixture starts without unrelated lane output"
         );
-        let round = wire::ConsensusRound {
-            context_id: adapter.context.id(),
-            height: adapter.context.height,
-            view: 3,
-        };
-        let subject = wire::BlockSubject {
-            parent_block_hash: adapter
-                .context
-                .parent_commit_qc
-                .as_ref()
-                .map(|qc| qc.subject.block_hash),
-            block_hash: HashOf::from_untyped_unchecked(Hash::new_from_chunks(&[
-                b"generation Hint carrier",
-                label,
-            ])),
-            payload_hash: Hash::new_from_chunks(&[b"generation Hint payload", label]),
-        };
-        let reference = missing_sidecar_reference(&adapter, &keys, 1);
-        assert_eq!(
-            adapter
-                .defer_missing_merge_sidecar(round, subject, reference)
-                .expect("begin the exact durable requester occurrence"),
-            MergeSidecarDeferralDisposition::Fetching
-        );
-        let request = adapter
-            .sidecar_effects
-            .iter()
-            .find_map(|effect| match effect {
-                V2LaneWorkEffect::PostCertifiedMergeSidecar { message, .. } => {
-                    match message.as_ref() {
-                        CertifiedMergeSidecarMessage::Request(request) => Some(request.clone()),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            })
+        let block_hash = Hash::new_from_chunks(&[b"generation Hint carrier", label]);
+        let payload_hash = Hash::new_from_chunks(&[b"generation Hint payload", label]);
+        let (round, subject, reference) =
+            missing_sidecar_context(&adapter, &keys, 1, block_hash, payload_hash);
+        assert_sidecar_fetching(&mut adapter, round, subject, reference);
+        let request = queued_sidecar_request(&adapter)
             .expect("the active requester occurrence remains queued");
         (adapter, request)
     }
@@ -16517,71 +16221,83 @@ pub(super) mod tests {
         hint
     }
 
+    #[derive(Clone, Copy)]
+    enum QueuedSidecarOccurrence<'a> {
+        Request(&'a crate::merge_sidecar::CertifiedMergeSidecarRequestV1),
+        Close(&'a CertifiedMergeSidecarCloseV1),
+    }
+
+    fn assert_generation_hint_journal_failure(
+        adapter: &mut V2LaneWorkAdapter,
+        occurrence: QueuedSidecarOccurrence<'_>,
+        check_missing_reply_route: bool,
+    ) {
+        let (generation, message_hash, requester, responder) = match occurrence {
+            QueuedSidecarOccurrence::Request(request) => (
+                request.service_generation,
+                HashOf::new(request).into(),
+                &request.requester,
+                &request.responder,
+            ),
+            QueuedSidecarOccurrence::Close(close) => (
+                close.service_generation,
+                HashOf::new(close).into(),
+                &close.requester,
+                &close.responder,
+            ),
+        };
+        let hint = exact_successor_generation_hint(generation, message_hash, requester, responder);
+        let output_guard = Arc::clone(&adapter.output_guard);
+        let (_, _routes, reply_route) =
+            random_reply_route(adapter.limits.reply_source_capacity.get(), responder);
+        if check_missing_reply_route {
+            assert_rejected_with(
+                accept_sidecar_relay(
+                    adapter,
+                    responder.clone(),
+                    None,
+                    CertifiedMergeSidecarMessage::GenerationHint(hint.clone()),
+                ),
+                "GenerationHint must retain exact reply-route authentication",
+            );
+            assert!(!output_guard.restart_required());
+        }
+        adapter
+            .merge_sidecars
+            .obstruct_lifecycle_journal_temp_for_test();
+        assert_rejected(accept_sidecar_relay(
+            adapter,
+            responder.clone(),
+            Some(reply_route),
+            CertifiedMergeSidecarMessage::GenerationHint(hint),
+        ));
+        assert_output_fail_stopped(&output_guard);
+        assert!(adapter.sidecar_effects.iter().any(|effect| {
+            let V2LaneWorkEffect::PostCertifiedMergeSidecar { message, .. } = effect else {
+                return false;
+            };
+            match occurrence {
+                QueuedSidecarOccurrence::Request(expected) => matches!(
+                    message.as_ref(),
+                    CertifiedMergeSidecarMessage::Request(queued) if queued == expected
+                ),
+                QueuedSidecarOccurrence::Close(expected) => matches!(
+                    message.as_ref(),
+                    CertifiedMergeSidecarMessage::Close(queued) if queued == expected
+                ),
+            }
+        }));
+        assert!(adapter.drain_effects(usize::MAX).is_empty());
+    }
+
     #[test]
     fn request_generation_hint_journal_failure_preserves_queued_occurrence() {
         let (mut adapter, request) =
             requester_generation_hint_fixture(b"active request occurrence");
-        let hint = exact_successor_generation_hint(
-            request.service_generation,
-            HashOf::new(&request).into(),
-            &request.requester,
-            &request.responder,
-        );
-        let responder = request.responder.clone();
-        let output_guard = Arc::clone(&adapter.output_guard);
-        let hub = PeerId::new(KeyPair::random().public_key().clone());
-        let mut routes = NetworkReplyRouteTestFixture::with_source_capacity(
-            hub.clone(),
-            adapter.limits.reply_source_capacity.get(),
-        );
-        let reply_route = routes.mint_via(responder.clone(), hub);
-        assert_eq!(
-            adapter.accept_relay_message(
-                LaneRelayMessage::CertifiedMergeSidecar {
-                    sender: responder.clone(),
-                    reply_route: None,
-                    message: CertifiedMergeSidecarMessage::GenerationHint(hint.clone()),
-                },
-                0,
-            ),
-            V2LaneIngressOutcome::Rejected,
-            "GenerationHint must retain exact reply-route authentication"
-        );
-        assert!(!output_guard.restart_required());
-        adapter
-            .merge_sidecars
-            .obstruct_lifecycle_journal_temp_for_test();
-
-        assert_eq!(
-            adapter.accept_relay_message(
-                LaneRelayMessage::CertifiedMergeSidecar {
-                    sender: responder,
-                    reply_route: Some(reply_route),
-                    message: CertifiedMergeSidecarMessage::GenerationHint(hint),
-                },
-                0,
-            ),
-            V2LaneIngressOutcome::Rejected
-        );
-        assert!(output_guard.restart_required());
-        assert!(output_guard.acquire().is_none());
-        assert!(
-            adapter.sidecar_effects.iter().any(|effect| {
-                matches!(
-                    effect,
-                    V2LaneWorkEffect::PostCertifiedMergeSidecar { message, .. }
-                        if matches!(
-                            message.as_ref(),
-                            CertifiedMergeSidecarMessage::Request(queued)
-                                if queued == &request
-                        )
-                )
-            }),
-            "failed Hint persistence must not retire the old queued request occurrence"
-        );
-        assert!(
-            adapter.drain_effects(usize::MAX).is_empty(),
-            "the fail-stop latch must suppress every still-owned occurrence"
+        assert_generation_hint_journal_failure(
+            &mut adapter,
+            QueuedSidecarOccurrence::Request(&request),
+            true,
         );
     }
 
@@ -16607,107 +16323,78 @@ pub(super) mod tests {
         adapter
             .schedule_retransmission()
             .expect("schedule the requester's cumulative close");
-        let close = adapter
-            .sidecar_effects
-            .iter()
-            .find_map(|effect| match effect {
-                V2LaneWorkEffect::PostCertifiedMergeSidecar { message, .. } => {
-                    match message.as_ref() {
-                        CertifiedMergeSidecarMessage::Close(close) => Some(close.clone()),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            })
+        let close = queued_sidecar_close(&adapter)
             .expect("the requester's last Close occurrence remains queued");
         assert_eq!(close.closed_through, request.semantic_sequence.get());
         assert_eq!(close.responder, request.responder);
-        let hint = exact_successor_generation_hint(
-            close.service_generation,
-            HashOf::new(&close).into(),
-            &close.requester,
-            &close.responder,
-        );
-        let responder = close.responder.clone();
-        let output_guard = Arc::clone(&adapter.output_guard);
-        let hub = PeerId::new(KeyPair::random().public_key().clone());
-        let mut routes = NetworkReplyRouteTestFixture::with_source_capacity(
-            hub.clone(),
-            adapter.limits.reply_source_capacity.get(),
-        );
-        let reply_route = routes.mint_via(responder.clone(), hub);
-        adapter
-            .merge_sidecars
-            .obstruct_lifecycle_journal_temp_for_test();
-
-        assert_eq!(
-            adapter.accept_relay_message(
-                LaneRelayMessage::CertifiedMergeSidecar {
-                    sender: responder,
-                    reply_route: Some(reply_route),
-                    message: CertifiedMergeSidecarMessage::GenerationHint(hint),
-                },
-                0,
-            ),
-            V2LaneIngressOutcome::Rejected
-        );
-        assert!(output_guard.restart_required());
-        assert!(output_guard.acquire().is_none());
-        assert!(
-            adapter.sidecar_effects.iter().any(|effect| {
-                matches!(
-                    effect,
-                    V2LaneWorkEffect::PostCertifiedMergeSidecar { message, .. }
-                        if matches!(
-                            message.as_ref(),
-                            CertifiedMergeSidecarMessage::Close(queued)
-                                if queued == &close
-                        )
-                )
-            }),
-            "failed Hint persistence must not retire the requester's last Close occurrence"
-        );
-        assert!(
-            adapter.drain_effects(usize::MAX).is_empty(),
-            "the fail-stop latch must suppress every still-owned occurrence"
+        assert_generation_hint_journal_failure(
+            &mut adapter,
+            QueuedSidecarOccurrence::Close(&close),
+            false,
         );
     }
 
     #[test]
-    fn sidecar_lifecycle_journal_failure_latches_restart_before_request_dispatch() {
-        let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let round = wire::ConsensusRound {
-            context_id: adapter.context.id(),
-            height: adapter.context.height,
-            view: 3,
-        };
-        let subject = wire::BlockSubject {
-            parent_block_hash: adapter
-                .context
-                .parent_commit_qc
-                .as_ref()
-                .map(|qc| qc.subject.block_hash),
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(b"journal failure carrier")),
-            payload_hash: Hash::new(b"journal failure payload"),
-        };
-        let reference = missing_sidecar_reference(&adapter, &keys, 1);
-        let output_guard = Arc::clone(&adapter.output_guard);
-        adapter
-            .merge_sidecars
-            .obstruct_lifecycle_journal_temp_for_test();
+    fn sidecar_request_journal_failures_latch_before_initial_or_retry_dispatch() {
+        enum FailurePoint {
+            InitialRequest,
+            TimeoutRetry,
+        }
 
-        assert!(matches!(
-            adapter.defer_missing_merge_sidecar(round, subject, reference),
-            Err(V2LaneWorkError::Persistence(reason))
-                if reason.contains("unsafe lifecycle journal temp artifact")
-        ));
-        assert!(output_guard.restart_required());
-        assert!(output_guard.acquire().is_none());
-        assert!(adapter.sidecar_effects.is_empty());
-        assert!(
-            adapter.drain_effects(usize::MAX).is_empty(),
-            "a request whose semantic sequence was not durably committed must never dispatch"
-        );
+        for (label, failure_point, block_hash, payload_hash) in [
+            (
+                "sidecar_lifecycle_journal_failure_latches_restart_before_request_dispatch",
+                FailurePoint::InitialRequest,
+                Hash::new(b"journal failure carrier"),
+                Hash::new(b"journal failure payload"),
+            ),
+            (
+                "sidecar_timeout_journal_failure_latches_restart_before_retry_dispatch",
+                FailurePoint::TimeoutRetry,
+                Hash::new(b"timeout carrier"),
+                Hash::new(b"timeout payload"),
+            ),
+        ] {
+            let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
+            let (round, subject, reference) =
+                missing_sidecar_context(&adapter, &keys, 1, block_hash, payload_hash);
+            let output_guard = Arc::clone(&adapter.output_guard);
+            let error = match failure_point {
+                FailurePoint::InitialRequest => {
+                    adapter
+                        .merge_sidecars
+                        .obstruct_lifecycle_journal_temp_for_test();
+                    adapter
+                        .defer_missing_merge_sidecar(round, subject, reference)
+                        .expect_err(label)
+                }
+                FailurePoint::TimeoutRetry => {
+                    assert_sidecar_fetching(&mut adapter, round, subject, reference);
+                    assert!(matches!(
+                        adapter.drain_effects(usize::MAX).as_slice(),
+                        [V2LaneWorkEffect::PostCertifiedMergeSidecar { message, .. }]
+                            if matches!(message.as_ref(), CertifiedMergeSidecarMessage::Request(_))
+                    ));
+                    adapter
+                        .merge_sidecars
+                        .obstruct_lifecycle_journal_temp_for_test();
+                    let timeout_now = Instant::now()
+                        + iroha_config::parameters::defaults::sumeragi::V2_MERGE_SIDECAR_REQUEST_TIMEOUT
+                            .saturating_mul(2);
+                    adapter
+                        .schedule_retransmission_at(timeout_now)
+                        .expect_err(label)
+                }
+            };
+            assert!(matches!(
+                error,
+                V2LaneWorkError::Persistence(reason)
+                    if reason.contains("unsafe lifecycle journal temp artifact")
+            ));
+            assert_output_fail_stopped(&output_guard);
+            assert!(adapter.sidecar_effects.is_empty(), "{label}");
+            assert!(adapter.drain_effects(usize::MAX).is_empty(), "{label}");
+        }
     }
 
     #[test]
@@ -16718,56 +16405,39 @@ pub(super) mod tests {
             request,
             ..
         } = certified_sidecar_server_fixture();
-        let hub = PeerId::new(KeyPair::random().public_key().clone());
-        let mut routes = NetworkReplyRouteTestFixture::with_source_capacity(
-            hub.clone(),
-            adapter.limits.reply_source_capacity.get(),
-        );
-        let reply_route = routes.mint_via(requester.clone(), hub);
-        assert_eq!(
-            adapter
-                .accept_certified_merge_sidecar_for_test(
-                    requester.clone(),
-                    reply_route.clone(),
-                    request.clone(),
-                )
-                .expect("admit the Kura-backed sidecar request"),
-            V2LaneIngressOutcome::Inserted
-        );
+        let (_, _routes, reply_route) =
+            random_reply_route(adapter.limits.reply_source_capacity.get(), &requester);
+        assert_inserted(accept_sidecar_request(
+            &mut adapter,
+            requester.clone(),
+            reply_route.clone(),
+            request.clone(),
+        ));
         assert!(matches!(
             adapter.sidecar_effects.front(),
             Some(V2LaneWorkEffect::PostCertifiedMergeSidecar { message, .. })
                 if matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(_))
         ));
 
-        let mut close = CertifiedMergeSidecarCloseV1 {
-            version: CERTIFIED_MERGE_SIDECAR_VERSION_V1,
-            service_generation: request.service_generation,
-            stream_epoch: request.stream_epoch,
-            closed_through: request.semantic_sequence.get(),
-            close_id: Hash::prehashed([0; Hash::LENGTH]),
-            requester: requester.clone(),
-            responder: adapter.local_peer.clone(),
-        };
-        close.close_id = close.canonical_close_id();
+        let close = certified_sidecar_close(
+            request.service_generation,
+            request.stream_epoch,
+            request.semantic_sequence.get(),
+            requester.clone(),
+            adapter.local_peer.clone(),
+        );
         let output_guard = Arc::clone(&adapter.output_guard);
         adapter
             .merge_sidecars
             .obstruct_lifecycle_journal_temp_for_test();
 
-        assert_eq!(
-            adapter.accept_relay_message(
-                LaneRelayMessage::CertifiedMergeSidecar {
-                    sender: requester,
-                    reply_route: Some(reply_route),
-                    message: CertifiedMergeSidecarMessage::Close(close),
-                },
-                0,
-            ),
-            V2LaneIngressOutcome::Rejected
-        );
-        assert!(output_guard.restart_required());
-        assert!(output_guard.acquire().is_none());
+        assert_rejected(accept_sidecar_relay(
+            &mut adapter,
+            requester,
+            Some(reply_route),
+            CertifiedMergeSidecarMessage::Close(close),
+        ));
+        assert_output_fail_stopped(&output_guard);
         assert_eq!(
             adapter.sidecar_effects.len(),
             1,
@@ -16797,22 +16467,14 @@ pub(super) mod tests {
         next_epoch_request.stream_epoch = next_epoch;
         next_epoch_request.request_id = next_epoch_request.canonical_request_id();
         let responder = adapter.local_peer.clone();
-        let hub = PeerId::new(KeyPair::random().public_key().clone());
-        let mut routes = NetworkReplyRouteTestFixture::with_source_capacity(
-            hub.clone(),
-            adapter.limits.reply_source_capacity.get(),
-        );
-        let reply_route = routes.mint_via(requester.clone(), hub);
-        assert_eq!(
-            adapter
-                .accept_certified_merge_sidecar_for_test(
-                    requester.clone(),
-                    reply_route.clone(),
-                    request,
-                )
-                .expect("admit the first-epoch Kura-backed sidecar request"),
-            V2LaneIngressOutcome::Inserted
-        );
+        let (_, _routes, reply_route) =
+            random_reply_route(adapter.limits.reply_source_capacity.get(), &requester);
+        assert_inserted(accept_sidecar_request(
+            &mut adapter,
+            requester.clone(),
+            reply_route.clone(),
+            request,
+        ));
 
         let (peer, reply_routes, mut next_epoch_chunk) = adapter
             .sidecar_effects
@@ -16844,19 +16506,15 @@ pub(super) mod tests {
         );
 
         let make_close = |stream_epoch| {
-            let mut close = CertifiedMergeSidecarCloseV1 {
-                version: CERTIFIED_MERGE_SIDECAR_VERSION_V1,
+            certified_sidecar_close(
                 service_generation,
                 stream_epoch,
-                closed_through: semantic_sequence.get(),
-                close_id: Hash::prehashed([0; Hash::LENGTH]),
-                requester: requester.clone(),
-                responder: responder.clone(),
-            };
-            close.close_id = close.canonical_close_id();
-            close
+                semantic_sequence.get(),
+                requester.clone(),
+                responder.clone(),
+            )
         };
-        assert_eq!(
+        assert_inserted(
             adapter
                 .accept_certified_merge_sidecar_close(
                     requester.clone(),
@@ -16864,7 +16522,6 @@ pub(super) mod tests {
                     make_close(first_epoch),
                 )
                 .expect("apply the first-epoch cumulative close"),
-            V2LaneIngressOutcome::Inserted
         );
         let queued_chunk_epochs = adapter
             .sidecar_effects
@@ -16896,7 +16553,7 @@ pub(super) mod tests {
             Some((first_epoch, semantic_sequence.get()))
         );
 
-        assert_eq!(
+        assert_inserted(
             adapter
                 .accept_certified_merge_sidecar_close(
                     requester.clone(),
@@ -16904,7 +16561,6 @@ pub(super) mod tests {
                     make_close(next_epoch),
                 )
                 .expect("apply the next-epoch cumulative close"),
-            V2LaneIngressOutcome::Inserted
         );
         assert_eq!(
             adapter.closed_sidecar_prefixes.len(),
@@ -16937,58 +16593,23 @@ pub(super) mod tests {
     #[test]
     fn sidecar_close_ack_journal_failure_latches_restart_before_completion() {
         let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let round = wire::ConsensusRound {
-            context_id: adapter.context.id(),
-            height: adapter.context.height,
-            view: 3,
-        };
-        let subject = wire::BlockSubject {
-            parent_block_hash: adapter
-                .context
-                .parent_commit_qc
-                .as_ref()
-                .map(|qc| qc.subject.block_hash),
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(b"close ACK carrier")),
-            payload_hash: Hash::new(b"close ACK payload"),
-        };
-        let reference = missing_sidecar_reference(&adapter, &keys, 1);
-        assert_eq!(
-            adapter
-                .defer_missing_merge_sidecar(round, subject, reference)
-                .expect("begin the exact sidecar request"),
-            MergeSidecarDeferralDisposition::Fetching
+        let (round, subject, reference) = missing_sidecar_context(
+            &adapter,
+            &keys,
+            1,
+            Hash::new(b"close ACK carrier"),
+            Hash::new(b"close ACK payload"),
         );
-        let request = adapter
-            .drain_effects(usize::MAX)
-            .into_iter()
-            .find_map(|effect| match effect {
-                V2LaneWorkEffect::PostCertifiedMergeSidecar { message, .. } => {
-                    match Arc::unwrap_or_clone(message) {
-                        CertifiedMergeSidecarMessage::Request(request) => Some(request),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            })
-            .expect("the deferral emits its durable request");
+        assert_sidecar_fetching(&mut adapter, round, subject, reference);
+        let request =
+            drain_sidecar_request(&mut adapter).expect("the deferral emits its durable request");
         adapter
             .retain_deferred_merge_sidecars(&BTreeSet::new())
             .expect("retire the only deferred carrier");
         adapter
             .schedule_retransmission()
             .expect("schedule the cumulative close");
-        let close = adapter
-            .drain_effects(usize::MAX)
-            .into_iter()
-            .find_map(|effect| match effect {
-                V2LaneWorkEffect::PostCertifiedMergeSidecar { message, .. } => {
-                    match Arc::unwrap_or_clone(message) {
-                        CertifiedMergeSidecarMessage::Close(close) => Some(close),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            })
+        let close = drain_sidecar_close(&mut adapter)
             .expect("retiring the request stream emits a cumulative close");
         assert_eq!(close.closed_through, request.semantic_sequence.get());
         let ack = CertifiedMergeSidecarCloseAckV1 {
@@ -17000,84 +16621,23 @@ pub(super) mod tests {
             requester: close.requester,
             responder: close.responder.clone(),
         };
-        let hub = PeerId::new(KeyPair::random().public_key().clone());
-        let mut routes = NetworkReplyRouteTestFixture::with_source_capacity(
-            hub.clone(),
-            adapter.limits.reply_source_capacity.get(),
-        );
-        let reply_route = routes.mint_via(close.responder, hub);
+        let (_, _routes, reply_route) =
+            random_reply_route(adapter.limits.reply_source_capacity.get(), &close.responder);
         let output_guard = Arc::clone(&adapter.output_guard);
         adapter
             .merge_sidecars
             .obstruct_lifecycle_journal_temp_for_test();
 
-        assert_eq!(
-            adapter.accept_relay_message(
-                LaneRelayMessage::CertifiedMergeSidecar {
-                    sender: ack.responder.clone(),
-                    reply_route: Some(reply_route),
-                    message: CertifiedMergeSidecarMessage::CloseAck(ack),
-                },
-                0,
-            ),
-            V2LaneIngressOutcome::Rejected
-        );
-        assert!(output_guard.restart_required());
-        assert!(output_guard.acquire().is_none());
+        assert_rejected(accept_sidecar_relay(
+            &mut adapter,
+            ack.responder.clone(),
+            Some(reply_route),
+            CertifiedMergeSidecarMessage::CloseAck(ack),
+        ));
+        assert_output_fail_stopped(&output_guard);
         assert!(
             adapter.drain_effects(usize::MAX).is_empty(),
             "an ACK whose completion was not durable must close all later output"
-        );
-    }
-
-    #[test]
-    fn sidecar_timeout_journal_failure_latches_restart_before_retry_dispatch() {
-        let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let round = wire::ConsensusRound {
-            context_id: adapter.context.id(),
-            height: adapter.context.height,
-            view: 3,
-        };
-        let subject = wire::BlockSubject {
-            parent_block_hash: adapter
-                .context
-                .parent_commit_qc
-                .as_ref()
-                .map(|qc| qc.subject.block_hash),
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(b"timeout carrier")),
-            payload_hash: Hash::new(b"timeout payload"),
-        };
-        let reference = missing_sidecar_reference(&adapter, &keys, 1);
-        assert_eq!(
-            adapter
-                .defer_missing_merge_sidecar(round, subject, reference)
-                .expect("begin the exact sidecar request"),
-            MergeSidecarDeferralDisposition::Fetching
-        );
-        assert!(matches!(
-            adapter.drain_effects(usize::MAX).as_slice(),
-            [V2LaneWorkEffect::PostCertifiedMergeSidecar { message, .. }]
-                if matches!(message.as_ref(), CertifiedMergeSidecarMessage::Request(_))
-        ));
-        let output_guard = Arc::clone(&adapter.output_guard);
-        adapter
-            .merge_sidecars
-            .obstruct_lifecycle_journal_temp_for_test();
-        let timeout_now = Instant::now()
-            + iroha_config::parameters::defaults::sumeragi::V2_MERGE_SIDECAR_REQUEST_TIMEOUT
-                .saturating_mul(2);
-
-        assert!(matches!(
-            adapter.schedule_retransmission_at(timeout_now),
-            Err(V2LaneWorkError::Persistence(reason))
-                if reason.contains("unsafe lifecycle journal temp artifact")
-        ));
-        assert!(output_guard.restart_required());
-        assert!(output_guard.acquire().is_none());
-        assert!(adapter.sidecar_effects.is_empty());
-        assert!(
-            adapter.drain_effects(usize::MAX).is_empty(),
-            "a timed-out request cannot rotate or emit Close before its lifecycle is durable"
         );
     }
 
@@ -17168,24 +16728,15 @@ pub(super) mod tests {
     fn direct_decision_retires_and_suppresses_merge_candidate_production() {
         let (mut adapter, _) = fixture(wire::ConsensusMode::Permissioned);
         let candidate = merge_candidate_for_persistence_retry(&adapter, 0);
-        let digest = crate::merge::merge_qc_message_digest(
-            &adapter.context.chain_id,
-            &candidate,
-            VALIDATOR_SET_HASH_VERSION_V1,
-            adapter.frozen_validator_set_hash(),
-        );
-        let key = MergeKey {
-            epoch_id: candidate.epoch_id,
-            view: candidate.view,
-            digest,
-        };
+        let digest = merge_candidate_digest(&adapter, &candidate);
+        let key = MergeKey::new(candidate.epoch_id, candidate.view, digest);
         let decided = wire::BlockSubject {
             parent_block_hash: adapter
                 .context
                 .parent_commit_qc
                 .as_ref()
                 .map(|qc| qc.subject.block_hash),
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(b"decided carrier")),
+            block_hash: test_block_hash(b"decided carrier"),
             payload_hash: Hash::new(b"decided carrier payload"),
         };
         adapter.merge_entries.insert(
@@ -17243,7 +16794,7 @@ pub(super) mod tests {
         adapter.effects.push_back(effect);
         let decided = wire::BlockSubject {
             parent_block_hash: losing_block.header().prev_block_hash(),
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(b"different decided block")),
+            block_hash: test_block_hash(b"different decided block"),
             payload_hash: Hash::new(b"different decided payload"),
         };
 
@@ -17266,11 +16817,7 @@ pub(super) mod tests {
     #[test]
     fn merge_sidecar_deferral_rejects_partial_and_fetches_full_execution_projection() {
         let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let round = wire::ConsensusRound {
-            context_id: adapter.context.id(),
-            height: adapter.context.height,
-            view: 1,
-        };
+        let round = test_consensus_round(&adapter.context, 1);
         let parent_block_hash = adapter
             .context
             .parent_commit_qc
@@ -17295,15 +16842,13 @@ pub(super) mod tests {
             b"full base state",
         )));
 
-        let partial_subject = wire::BlockSubject {
+        let partial_subject = test_block_subject(
             parent_block_hash,
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(b"partial execution carrier")),
-            payload_hash: Hash::new(b"partial execution payload"),
-        };
+            b"partial execution carrier",
+            b"partial execution payload",
+        );
         assert!(matches!(
-            adapter
-                .defer_missing_merge_sidecar(round, partial_subject, partial)
-                .expect("partial projection rejection is non-fatal"),
+            defer_missing_sidecar(&mut adapter, round, partial_subject, partial),
             MergeSidecarDeferralDisposition::Rejected(reason)
                 if reason == "certified merge reference has a partial execution projection"
         ));
@@ -17311,33 +16856,24 @@ pub(super) mod tests {
 
         let mut invalid_count = full.clone();
         invalid_count.entrypoint_count = Some(0);
-        let invalid_count_subject = wire::BlockSubject {
+        let invalid_count_subject = test_block_subject(
             parent_block_hash,
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(
-                b"invalid execution count carrier",
-            )),
-            payload_hash: Hash::new(b"invalid execution count payload"),
-        };
+            b"invalid execution count carrier",
+            b"invalid execution count payload",
+        );
         assert!(matches!(
-            adapter
-                .defer_missing_merge_sidecar(round, invalid_count_subject, invalid_count)
-                .expect("invalid execution count rejection is non-fatal"),
+            defer_missing_sidecar(&mut adapter, round, invalid_count_subject, invalid_count),
             MergeSidecarDeferralDisposition::Rejected(reason)
                 if reason == "certified merge reference has an invalid execution entrypoint count"
         ));
         assert_eq!(adapter.merge_qc_preflight_checks, 0);
 
-        let full_subject = wire::BlockSubject {
+        let full_subject = test_block_subject(
             parent_block_hash,
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(b"full execution carrier")),
-            payload_hash: Hash::new(b"full execution payload"),
-        };
-        assert_eq!(
-            adapter
-                .defer_missing_merge_sidecar(round, full_subject, full)
-                .expect("complete execution projection is fetchable"),
-            MergeSidecarDeferralDisposition::Fetching
+            b"full execution carrier",
+            b"full execution payload",
         );
+        assert_sidecar_fetching(&mut adapter, round, full_subject, full);
         assert_eq!(adapter.merge_qc_preflight_checks, 1);
         assert_eq!(adapter.drain_effects(usize::MAX).len(), 1);
     }
@@ -17345,45 +16881,29 @@ pub(super) mod tests {
     #[test]
     fn missing_sidecar_deferral_preserves_origin_view_and_rejects_carrier_drift() {
         let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let round = wire::ConsensusRound {
-            context_id: adapter.context.id(),
-            height: adapter.context.height,
-            view: 3,
-        };
-        let subject = wire::BlockSubject {
-            parent_block_hash: adapter
-                .context
-                .parent_commit_qc
-                .as_ref()
-                .map(|qc| qc.subject.block_hash),
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(b"deferred v2 carrier")),
-            payload_hash: Hash::new(b"deferred v2 carrier payload"),
-        };
-        let reference = missing_sidecar_reference(&adapter, &keys, 1);
+        let (round, subject, reference) = missing_sidecar_context(
+            &adapter,
+            &keys,
+            1,
+            Hash::new(b"deferred v2 carrier"),
+            Hash::new(b"deferred v2 carrier payload"),
+        );
 
         let mut wrong_height = reference.clone();
         wrong_height.merge_qc.carrier_height = round.height + 1;
         let mut wrong_parent = reference.clone();
-        wrong_parent.merge_qc.carrier_parent_hash =
-            HashOf::from_untyped_unchecked(Hash::new(b"wrong carrier parent"));
+        wrong_parent.merge_qc.carrier_parent_hash = test_block_hash(b"wrong carrier parent");
         let mut future_view = reference.clone();
         future_view.merge_qc.view = round.view + 1;
         for invalid in [wrong_height, wrong_parent, future_view] {
             assert!(matches!(
-                adapter
-                    .defer_missing_merge_sidecar(round, subject, invalid)
-                    .expect("carrier drift is a deterministic rejection"),
+                defer_missing_sidecar(&mut adapter, round, subject, invalid),
                 MergeSidecarDeferralDisposition::Rejected(_)
             ));
         }
         assert!(adapter.drain_effects(usize::MAX).is_empty());
 
-        assert_eq!(
-            adapter
-                .defer_missing_merge_sidecar(round, subject, reference)
-                .expect("earlier immutable carrier view remains fetchable"),
-            MergeSidecarDeferralDisposition::Fetching
-        );
+        assert_sidecar_fetching(&mut adapter, round, subject, reference);
         assert!(matches!(
             adapter.drain_effects(1).as_slice(),
             [V2LaneWorkEffect::PostCertifiedMergeSidecar { .. }]
@@ -17393,26 +16913,17 @@ pub(super) mod tests {
     #[test]
     fn missing_sidecar_fetch_rejects_untrusted_rosters_caps_and_authentication() {
         let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let round = wire::ConsensusRound {
-            context_id: adapter.context.id(),
-            height: adapter.context.height,
-            view: 3,
-        };
-        let subject = wire::BlockSubject {
-            parent_block_hash: adapter
-                .context
-                .parent_commit_qc
-                .as_ref()
-                .map(|qc| qc.subject.block_hash),
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(b"preflight carrier")),
-            payload_hash: Hash::new(b"preflight carrier payload"),
-        };
-        let reference = missing_sidecar_reference(&adapter, &keys, 1);
+        let (round, subject, reference) = missing_sidecar_context(
+            &adapter,
+            &keys,
+            1,
+            Hash::new(b"preflight carrier"),
+            Hash::new(b"preflight carrier payload"),
+        );
 
-        let attacker = KeyPair::try_from_seed(vec![0xE1; 32], Algorithm::BlsNormal)
-            .expect("deterministic attacker key");
+        let attacker = deterministic_bls_key(0xE1);
         let mut foreign_roster = reference.clone();
-        foreign_roster.merge_qc.validator_set[0] = PeerId::new(attacker.public_key().clone());
+        foreign_roster.merge_qc.validator_set[0] = peer_for_key(&attacker);
         foreign_roster.merge_qc.validator_set_hash =
             HashOf::new(&foreign_roster.merge_qc.validator_set);
 
@@ -17434,9 +16945,7 @@ pub(super) mod tests {
             insufficient_quorum,
         ] {
             assert!(matches!(
-                adapter
-                    .defer_missing_merge_sidecar(round, subject, invalid)
-                    .expect("invalid compact QC is a deterministic rejection"),
+                defer_missing_sidecar(&mut adapter, round, subject, invalid),
                 MergeSidecarDeferralDisposition::Rejected(_)
             ));
         }
@@ -17449,11 +16958,7 @@ pub(super) mod tests {
     #[test]
     fn attacker_first_reference_metadata_cannot_poison_honest_fetch_registration() {
         let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let round = wire::ConsensusRound {
-            context_id: adapter.context.id(),
-            height: adapter.context.height,
-            view: 3,
-        };
+        let round = test_consensus_round(&adapter.context, 3);
         let parent_block_hash = adapter
             .context
             .parent_commit_qc
@@ -17462,29 +16967,19 @@ pub(super) mod tests {
         let honest = missing_sidecar_reference(&adapter, &keys, 1);
         let mut attacker = honest.clone();
         attacker.encoded_len += 1;
-        let attacker_subject = wire::BlockSubject {
+        let attacker_subject = test_block_subject(
             parent_block_hash,
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(b"attacker-first carrier")),
-            payload_hash: Hash::new(b"attacker-first payload"),
-        };
-        let honest_subject = wire::BlockSubject {
+            b"attacker-first carrier",
+            b"attacker-first payload",
+        );
+        let honest_subject = test_block_subject(
             parent_block_hash,
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(b"honest decided carrier")),
-            payload_hash: Hash::new(b"honest decided payload"),
-        };
+            b"honest decided carrier",
+            b"honest decided payload",
+        );
 
-        assert_eq!(
-            adapter
-                .defer_missing_merge_sidecar(round, attacker_subject, attacker)
-                .expect("attacker reference remains bounded and isolated"),
-            MergeSidecarDeferralDisposition::Fetching
-        );
-        assert_eq!(
-            adapter
-                .defer_missing_merge_sidecar(round, honest_subject, honest)
-                .expect("honest same-hash reference gets an independent session"),
-            MergeSidecarDeferralDisposition::Fetching
-        );
+        assert_sidecar_fetching(&mut adapter, round, attacker_subject, attacker);
+        assert_sidecar_fetching(&mut adapter, round, honest_subject, honest);
         assert_eq!(
             adapter.sidecar_effects.len(),
             2,
@@ -17495,11 +16990,7 @@ pub(super) mod tests {
     #[test]
     fn merge_sidecar_posts_use_reserved_capacity_without_dropping_new_work() {
         let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let round = wire::ConsensusRound {
-            context_id: adapter.context.id(),
-            height: adapter.context.height,
-            view: 3,
-        };
+        let round = test_consensus_round(&adapter.context, 3);
         let parent = adapter
             .context
             .parent_commit_qc
@@ -17509,17 +17000,8 @@ pub(super) mod tests {
             let index_byte = u8::try_from(index).expect("fixture index fits u8");
             let mut reference = missing_sidecar_reference(&adapter, &keys, 1);
             reference.entry_hash = HashOf::from_untyped_unchecked(Hash::new(index.to_le_bytes()));
-            let subject = wire::BlockSubject {
-                parent_block_hash: parent,
-                block_hash: HashOf::from_untyped_unchecked(Hash::new([0xA5, index_byte])),
-                payload_hash: Hash::new([index_byte, 0x5A]),
-            };
-            assert_eq!(
-                adapter
-                    .defer_missing_merge_sidecar(round, subject, reference)
-                    .expect("register within reserved sidecar effect capacity"),
-                MergeSidecarDeferralDisposition::Fetching
-            );
+            let subject = test_block_subject(parent, &[0xA5, index_byte], &[index_byte, 0x5A]);
+            assert_sidecar_fetching(&mut adapter, round, subject, reference);
         }
         assert_eq!(
             adapter.sidecar_effects.len(),
@@ -17530,21 +17012,14 @@ pub(super) mod tests {
         let mut overflow = missing_sidecar_reference(&adapter, &keys, 1);
         overflow.entry_hash =
             HashOf::from_untyped_unchecked(Hash::new(b"reserved sidecar overflow"));
-        let overflow_subject = wire::BlockSubject {
-            parent_block_hash: parent,
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(b"overflow carrier")),
-            payload_hash: Hash::new(b"overflow carrier payload"),
-        };
+        let overflow_subject =
+            test_block_subject(parent, b"overflow carrier", b"overflow carrier payload");
         assert_eq!(
-            adapter
-                .defer_missing_merge_sidecar(round, overflow_subject, overflow.clone())
-                .expect("capacity pressure stays retryable"),
+            defer_missing_sidecar(&mut adapter, round, overflow_subject, overflow.clone()),
             MergeSidecarDeferralDisposition::RetryLater
         );
         assert_eq!(
-            adapter
-                .defer_missing_merge_sidecar(round, overflow_subject, overflow.clone())
-                .expect("repeated capacity pressure stays retryable"),
+            defer_missing_sidecar(&mut adapter, round, overflow_subject, overflow.clone()),
             MergeSidecarDeferralDisposition::RetryLater
         );
         assert_eq!(
@@ -17553,12 +17028,7 @@ pub(super) mod tests {
         );
 
         assert_eq!(adapter.drain_effects(1).len(), 1);
-        assert_eq!(
-            adapter
-                .defer_missing_merge_sidecar(round, overflow_subject, overflow)
-                .expect("released reserved slot accepts exact retry"),
-            MergeSidecarDeferralDisposition::Fetching
-        );
+        assert_sidecar_fetching(&mut adapter, round, overflow_subject, overflow);
         assert_eq!(
             adapter.sidecar_effects.len(),
             adapter.limits.relay_capacity.get()
@@ -17573,8 +17043,8 @@ pub(super) mod tests {
     fn retired_sidecar_route_between_drain_and_lane_queue_preserves_live_sibling() {
         let (mut adapter, _) = fixture(wire::ConsensusMode::Permissioned);
         let requester = adapter.context.roster[1].validator.clone();
-        let hub_a = PeerId::new(KeyPair::random().public_key().clone());
-        let hub_b = PeerId::new(KeyPair::random().public_key().clone());
+        let hub_a = random_peer();
+        let hub_b = random_peer();
         let mut routes = NetworkReplyRouteTestFixture::with_source_capacity(hub_a.clone(), 2);
         let route_a = routes.mint_via(requester.clone(), hub_a);
         let route_b = routes.mint_via(requester.clone(), hub_b);
@@ -17624,8 +17094,8 @@ pub(super) mod tests {
     fn late_old_sidecar_flush_removes_only_reconnected_source_retry() {
         let (mut adapter, _) = fixture(wire::ConsensusMode::Permissioned);
         let requester = adapter.context.roster[1].validator.clone();
-        let hub_a = PeerId::new(KeyPair::random().public_key().clone());
-        let hub_b = PeerId::new(KeyPair::random().public_key().clone());
+        let hub_a = random_peer();
+        let hub_b = random_peer();
         let mut routes = NetworkReplyRouteTestFixture::with_source_capacity(
             hub_a.clone(),
             adapter.limits.reply_source_capacity.get(),
@@ -17729,11 +17199,7 @@ pub(super) mod tests {
     #[test]
     fn same_qc_reference_variants_reuse_bounded_positive_authentication() {
         let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let round = wire::ConsensusRound {
-            context_id: adapter.context.id(),
-            height: adapter.context.height,
-            view: 3,
-        };
+        let round = test_consensus_round(&adapter.context, 3);
         let parent_block_hash = adapter
             .context
             .parent_commit_qc
@@ -17746,42 +17212,30 @@ pub(super) mod tests {
         malformed_variant.execution_batch_hash = Some(Hash::new(b"partial projection"));
         let first = wire::BlockSubject {
             parent_block_hash,
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(b"cached QC first carrier")),
+            block_hash: test_block_hash(b"cached QC first carrier"),
             payload_hash: Hash::new(b"cached QC first payload"),
         };
         let second = wire::BlockSubject {
             parent_block_hash,
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(b"cached QC second carrier")),
+            block_hash: test_block_hash(b"cached QC second carrier"),
             payload_hash: Hash::new(b"cached QC second payload"),
         };
         let malformed = wire::BlockSubject {
             parent_block_hash,
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(b"cached QC malformed carrier")),
+            block_hash: test_block_hash(b"cached QC malformed carrier"),
             payload_hash: Hash::new(b"cached QC malformed payload"),
         };
 
-        assert_eq!(
-            adapter
-                .defer_missing_merge_sidecar(round, first, reference.clone())
-                .expect("register first exact deferral"),
-            MergeSidecarDeferralDisposition::Fetching
-        );
+        assert_sidecar_fetching(&mut adapter, round, first, reference.clone());
         assert_eq!(adapter.merge_qc_preflight_checks, 1);
         assert_eq!(adapter.drain_effects(1).len(), 1);
-        assert_eq!(
-            adapter
-                .defer_missing_merge_sidecar(round, second, same_qc_variant)
-                .expect("register a distinct reference around the authenticated QC"),
-            MergeSidecarDeferralDisposition::Fetching
-        );
+        assert_sidecar_fetching(&mut adapter, round, second, same_qc_variant);
         assert_eq!(
             adapter.merge_qc_preflight_checks, 1,
             "unsigned reference variants around one QC must not repeat BLS verification"
         );
         assert!(matches!(
-            adapter
-                .defer_missing_merge_sidecar(round, malformed, malformed_variant)
-                .expect("cheap reference-shape checks remain active on a cached QC"),
+            defer_missing_sidecar(&mut adapter, round, malformed, malformed_variant),
             MergeSidecarDeferralDisposition::Rejected(_)
         ));
         assert_eq!(adapter.merge_qc_preflight_checks, 1);
@@ -17798,117 +17252,179 @@ pub(super) mod tests {
         state_block.commit().expect("commit synthetic state block");
     }
 
+    fn commit_signed_test_block(adapter: &V2LaneWorkAdapter, block: SignedBlock) {
+        commit_test_block_to_state(
+            adapter.state.as_ref(),
+            &ValidBlock::committed_from_replay_signed_block(block),
+            &adapter.context,
+        );
+    }
+
+    fn empty_signed_transaction(
+        chain_id: ChainId,
+        seed: u8,
+    ) -> (
+        iroha_data_model::transaction::signed::SignedTransaction,
+        KeyPair,
+    ) {
+        let key = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .expect("deterministic transaction key");
+        let transaction = TransactionBuilder::new(
+            chain_id,
+            AccountId::new(key.public_key().clone()),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .sign(key.private_key());
+        (transaction, key)
+    }
+
+    fn peer_for_key(key: &KeyPair) -> PeerId {
+        PeerId::new(key.public_key().clone())
+    }
+
+    fn random_peer() -> PeerId {
+        peer_for_key(&KeyPair::random())
+    }
+
+    fn bls_pops(keys: &[KeyPair]) -> Vec<Vec<u8>> {
+        keys.iter()
+            .map(|key| {
+                iroha_crypto::bls_normal_pop_prove(key.private_key())
+                    .expect("fixture BLS proof of possession")
+            })
+            .collect()
+    }
+
+    fn proposal_validator_pops(proposal: &LaneBlockProposalV1, keys: &[KeyPair]) -> Vec<Vec<u8>> {
+        proposal
+            .descriptor
+            .validator_set
+            .iter()
+            .map(|validator| {
+                let key = keys
+                    .iter()
+                    .find(|candidate| candidate.public_key() == validator.public_key())
+                    .expect("fixture validator key");
+                iroha_crypto::bls_normal_pop_prove(key.private_key())
+                    .expect("fixture validator proof of possession")
+            })
+            .collect()
+    }
+
+    fn deterministic_bls_key(seed: u8) -> KeyPair {
+        KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal).expect("deterministic BLS key")
+    }
+
+    fn deterministic_bls_peer(seed: u8) -> PeerId {
+        peer_for_key(&deterministic_bls_key(seed))
+    }
+
+    fn persist_and_commit_test_block(
+        adapter: &V2LaneWorkAdapter,
+        block: &SignedBlock,
+        expectation: &'static str,
+    ) {
+        adapter.kura.store_block(block.clone()).expect(expectation);
+        commit_signed_test_block(adapter, block.clone());
+    }
+
+    fn store_canonical_recovery_body(adapter: &V2LaneWorkAdapter, block: &SignedBlock) {
+        adapter
+            .kura
+            .store_block(block.clone())
+            .expect("persist exact canonical recovery body");
+        assert!(canonical_v2_lane_payload_matches_kura(
+            adapter.state.as_ref(),
+            adapter.kura.as_ref(),
+            &adapter.context,
+            block,
+        ));
+    }
+
+    fn persist_finalized_test_block(
+        adapter: &V2LaneWorkAdapter,
+        keys: &[KeyPair],
+        block: &SignedBlock,
+    ) -> (wire::finality::V2FinalityArtifact, KuraV2CommitReceipt) {
+        adapter
+            .kura
+            .store_block(block.clone())
+            .expect("persist finalized test block");
+        let finality = verified_finality_artifact_for_block(adapter, keys, block);
+        let receipt = adapter
+            .kura
+            .store_v2_finality_artifact(&finality)
+            .expect("persist test-block finality");
+        commit_signed_test_block(adapter, block.clone());
+        (finality, receipt)
+    }
+
     #[test]
     fn fresh_genesis_requires_the_exact_authenticated_staged_nexus_projection() {
         let (adapter, _keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 1);
         let mut context = adapter.context.clone();
-        let local_peer = adapter.local_peer.clone();
-        let local_key = adapter.key_pair.clone();
-        let state = Arc::clone(&adapter.state);
-        let kura = Arc::clone(&adapter.kura);
-        let limits = adapter.limits;
-        drop(adapter);
+        let fixture = AdapterReopenFixture::capture(adapter);
 
         assert_eq!(
             context.nexus_amx_context_hash,
-            super::super::v2_recovery::committed_nexus_amx_context_hash(state.as_ref()),
+            super::super::v2_recovery::committed_nexus_amx_context_hash(fixture.state.as_ref()),
             "the default fresh-genesis fixture starts with the empty committed projection"
         );
         assert!(matches!(
-            V2LaneWorkAdapter::new(
-                context.clone(),
-                local_peer.clone(),
-                local_key.clone(),
-                true,
-                Arc::clone(&state),
-                Arc::clone(&kura),
-                limits,
-                None,
-            ),
+            fixture.open(context.clone(), true, None, None,),
             Err(V2LaneWorkError::NexusContextMismatch)
         ));
 
         context.nexus_amx_context_hash = Hash::new(b"staged post-genesis Nexus/AMX projection");
         assert_ne!(
             context.nexus_amx_context_hash,
-            super::super::v2_recovery::committed_nexus_amx_context_hash(state.as_ref()),
+            super::super::v2_recovery::committed_nexus_amx_context_hash(fixture.state.as_ref()),
             "fixture must distinguish the staged post-genesis projection from empty committed state"
         );
         assert!(matches!(
-            V2LaneWorkAdapter::new(
-                context.clone(),
-                local_peer.clone(),
-                local_key.clone(),
-                true,
-                Arc::clone(&state),
-                Arc::clone(&kura),
-                limits,
-                None,
-            ),
+            fixture.open(context.clone(), true, None, None,),
             Err(V2LaneWorkError::NexusContextMismatch)
         ));
         assert!(matches!(
-            V2LaneWorkAdapter::new_with_output_guard(
+            fixture.open(
                 context.clone(),
-                local_peer.clone(),
-                local_key.clone(),
                 true,
-                Arc::clone(&state),
-                Arc::clone(&kura),
-                limits,
                 Some(AuthenticatedGenesisNexusAmxContext::Staged(
                     StagedGenesisNexusAmxContext::for_test(Hash::new(
                         b"different staged Nexus/AMX projection",
                     )),
                 )),
                 None,
-                ConsensusOutputGuard::isolated(),
             ),
             Err(V2LaneWorkError::NexusContextMismatch)
         ));
 
-        V2LaneWorkAdapter::new_with_output_guard(
-            context.clone(),
-            local_peer,
-            local_key,
-            false,
-            state,
-            kura,
-            limits,
-            Some(AuthenticatedGenesisNexusAmxContext::Staged(
-                StagedGenesisNexusAmxContext::for_test(context.nexus_amx_context_hash),
-            )),
-            None,
-            ConsensusOutputGuard::isolated(),
-        )
-        .expect("the exact staged-genesis capability opens height one");
+        fixture
+            .open(
+                context.clone(),
+                false,
+                Some(AuthenticatedGenesisNexusAmxContext::Staged(
+                    StagedGenesisNexusAmxContext::for_test(context.nexus_amx_context_hash),
+                )),
+                None,
+            )
+            .expect("the exact staged-genesis capability opens height one");
     }
 
     #[test]
     fn staged_genesis_nexus_capability_cannot_open_a_successor_height() {
         let (adapter, _keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 2);
         let context = adapter.context.clone();
-        let local_peer = adapter.local_peer.clone();
-        let local_key = adapter.key_pair.clone();
-        let state = Arc::clone(&adapter.state);
-        let kura = Arc::clone(&adapter.kura);
-        let limits = adapter.limits;
-        drop(adapter);
+        let fixture = AdapterReopenFixture::capture(adapter);
 
         assert!(matches!(
-            V2LaneWorkAdapter::new_with_output_guard(
+            fixture.open(
                 context.clone(),
-                local_peer.clone(),
-                local_key.clone(),
                 true,
-                Arc::clone(&state),
-                Arc::clone(&kura),
-                limits,
                 Some(AuthenticatedGenesisNexusAmxContext::Staged(
                     StagedGenesisNexusAmxContext::for_test(context.nexus_amx_context_hash),
                 )),
                 None,
-                ConsensusOutputGuard::isolated(),
             ),
             Err(V2LaneWorkError::NexusContextMismatch)
         ));
@@ -17917,16 +17433,7 @@ pub(super) mod tests {
         drifted_context.nexus_amx_context_hash =
             Hash::new(b"drifted successor Nexus/AMX projection");
         assert!(matches!(
-            V2LaneWorkAdapter::new(
-                drifted_context,
-                local_peer,
-                local_key,
-                true,
-                state,
-                kura,
-                limits,
-                None,
-            ),
+            fixture.open(drifted_context, true, None, None),
             Err(V2LaneWorkError::NexusContextMismatch)
         ));
     }
@@ -17935,45 +17442,26 @@ pub(super) mod tests {
     fn post_apply_recovery_requires_exact_state_and_kura_tip_binding() {
         let (adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 1);
         let context = adapter.context.clone();
-        let local_peer = adapter.local_peer.clone();
-        let local_key = adapter.key_pair.clone();
-        let state = Arc::clone(&adapter.state);
-        let kura = Arc::clone(&adapter.kura);
-        let limits = adapter.limits;
-        drop(adapter);
+        let fixture = AdapterReopenFixture::capture(adapter);
 
         let pre_apply_token = super::super::v2_recovery::PendingKuraApply::for_test(
             context.id(),
             context.height,
-            HashOf::from_untyped_unchecked(Hash::new(b"executor-owned pre-apply token")),
+            test_block_hash(b"executor-owned pre-apply token"),
         );
-        let pre_apply = V2LaneWorkAdapter::new_with_output_guard(
-            context.clone(),
-            local_peer.clone(),
-            local_key.clone(),
-            true,
-            Arc::clone(&state),
-            Arc::clone(&kura),
-            limits,
-            Some(AuthenticatedGenesisNexusAmxContext::Staged(
-                StagedGenesisNexusAmxContext::for_test(context.nexus_amx_context_hash),
-            )),
-            None,
-            ConsensusOutputGuard::isolated(),
-        )
-        .expect("pre-apply recovery continues to use the committed lifecycle projection");
+        let pre_apply = fixture
+            .open(
+                context.clone(),
+                true,
+                Some(AuthenticatedGenesisNexusAmxContext::Staged(
+                    StagedGenesisNexusAmxContext::for_test(context.nexus_amx_context_hash),
+                )),
+                None,
+            )
+            .expect("pre-apply recovery continues to use the committed lifecycle projection");
         drop(pre_apply);
         assert!(matches!(
-            V2LaneWorkAdapter::new(
-                context.clone(),
-                local_peer.clone(),
-                local_key.clone(),
-                true,
-                Arc::clone(&state),
-                Arc::clone(&kura),
-                limits,
-                Some(pre_apply_token),
-            ),
+            fixture.open(context.clone(), true, None, Some(pre_apply_token)),
             Err(V2LaneWorkError::RecoveredAppliedTipMismatch)
         ));
 
@@ -17987,36 +17475,29 @@ pub(super) mod tests {
         )
         .commit_unchecked()
         .unpack(|_| {});
-        kura.store_block(block.clone())
+        fixture
+            .kura
+            .store_block(block.clone())
             .expect("persist canonical recovery tip");
-        commit_test_block_to_state(state.as_ref(), &block, &context);
+        commit_test_block_to_state(fixture.state.as_ref(), &block, &context);
 
         {
-            let mut nexus = state.nexus.write();
+            let mut nexus = fixture.state.nexus.write();
             nexus.enabled = !nexus.enabled;
         }
         assert_ne!(
             context.nexus_amx_context_hash,
-            super::super::v2_recovery::committed_nexus_amx_context_hash(state.as_ref()),
+            super::super::v2_recovery::committed_nexus_amx_context_hash(fixture.state.as_ref()),
             "fixture must exercise the post-application context-hash exception without changing the frozen context id"
         );
         let block_hash = block.as_ref().hash();
         let wrong = super::super::v2_recovery::PendingKuraApply::for_test(
             context.id(),
             context.height,
-            HashOf::from_untyped_unchecked(Hash::new(b"wrong recovery block")),
+            test_block_hash(b"wrong recovery block"),
         );
         assert!(matches!(
-            V2LaneWorkAdapter::new(
-                context.clone(),
-                local_peer.clone(),
-                local_key.clone(),
-                true,
-                Arc::clone(&state),
-                Arc::clone(&kura),
-                limits,
-                Some(wrong),
-            ),
+            fixture.open(context.clone(), true, None, Some(wrong)),
             Err(V2LaneWorkError::RecoveredAppliedTipMismatch)
         ));
 
@@ -18025,48 +17506,20 @@ pub(super) mod tests {
             context.height,
             block_hash,
         );
-        V2LaneWorkAdapter::new(
-            context,
-            local_peer,
-            local_key,
-            true,
-            state,
-            kura,
-            limits,
-            Some(exact),
-        )
-        .expect("exact post-application recovery tip bypasses mutable lifecycle drift");
+        fixture
+            .open(context, true, None, Some(exact))
+            .expect("exact post-application recovery tip bypasses mutable lifecycle drift");
     }
 
     #[test]
     fn canonical_kura_lane_recovery_rejects_body_lifecycle_and_qc_tag_drift() {
         let (adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 1);
-        let incarnation = adapter
-            .state
-            .lane_incarnation_at_height(LaneId::SINGLE, 1)
-            .expect("canonical lane incarnation");
-        let proposal = proposal_for_route(
-            &adapter,
-            &keys,
-            LaneId::SINGLE,
-            DataSpaceId::UNIVERSAL,
-            incarnation,
-            1,
-            1,
-        );
+        let proposal = historical_single_lane_proposal(&adapter, &keys);
+        let incarnation = proposal.descriptor.lane_incarnation;
         let ownership = ownership_from_proposal(&proposal);
         let leader = usize::try_from(adapter.context.leader(0)).expect("leader index");
         let block = test_block(1, None, Some(ownership), &keys[leader]);
-        adapter
-            .kura
-            .store_block(block.clone())
-            .expect("persist exact canonical recovery body");
-        assert!(canonical_v2_lane_payload_matches_kura(
-            adapter.state.as_ref(),
-            adapter.kura.as_ref(),
-            &adapter.context,
-            &block,
-        ));
+        store_canonical_recovery_body(&adapter, &block);
 
         let drifted_body = test_block(1, None, None, &keys[leader]);
         assert_ne!(drifted_body.hash(), block.hash());
@@ -18094,13 +17547,10 @@ pub(super) mod tests {
             let mut ownership = ownership_from_proposal(&proposal);
             if let Some(suffix) = tag_suffix {
                 ownership.qc_mode_tag.push_str(suffix);
-                let replay = ownership
-                    .compute_replay_hashes()
-                    .expect("recompute adversarial ownership hashes");
-                ownership.subject_hash = replay.subject_hash;
-                ownership.payload_ownership_hash = replay.payload_ownership_hash;
-                ownership.rbc_instance_hash = replay.rbc_instance_hash;
-                ownership.lane_block_descriptor_hash = Some(replay.lane_block_descriptor_hash);
+                refresh_ownership_replay_hashes(
+                    &mut ownership,
+                    "recompute adversarial ownership hashes",
+                );
             }
             let leader = usize::try_from(drifted.context.leader(0)).expect("leader index");
             let block = test_block(1, None, Some(ownership), &keys[leader]);
@@ -18130,28 +17580,13 @@ pub(super) mod tests {
         let proposal =
             proposal_for_route(&adapter, &keys, lane_id, dataspace_id, incarnation, 1, 1);
         let canonical = store_canonical_anchor(&adapter, &proposal, &keys[0]);
-        let descriptor = &canonical.descriptor;
-        let session_key = crate::lane_consensus::LaneBlockSessionKey {
-            lane_id: descriptor.lane_id,
-            dataspace_id: descriptor.dataspace_id,
-            lane_incarnation: descriptor.lane_incarnation,
-            lane_block_height: descriptor.lane_block_height,
-            lane_block_view: descriptor.lane_block_view,
-            proposal_hash: canonical.proposal_hash,
-        };
+        let session_key = lane_session_key(&canonical);
 
         let context = adapter.context.clone();
-        let local_peer = adapter.local_peer.clone();
-        let local_key = adapter.key_pair.clone();
-        let state = Arc::clone(&adapter.state);
-        let kura = Arc::clone(&adapter.kura);
-        let limits = adapter.limits;
-        drop(adapter);
-
-        let recovered = V2LaneWorkAdapter::new(
-            context, local_peer, local_key, true, state, kura, limits, None,
-        )
-        .expect("open successor-height adapter");
+        let fixture = AdapterReopenFixture::capture(adapter);
+        let recovered = fixture
+            .open(context, true, None, None)
+            .expect("open successor-height adapter");
         assert!(
             recovered.lane_sessions.get(&session_key).is_some(),
             "successor height must retain unfinished lane consensus anchored by the prior block"
@@ -18181,35 +17616,13 @@ pub(super) mod tests {
             1,
         );
         let canonical = store_canonical_anchor(&adapter, &proposal, &keys[0]);
-        let descriptor = &canonical.descriptor;
-        let session_key = crate::lane_consensus::LaneBlockSessionKey {
-            lane_id: descriptor.lane_id,
-            dataspace_id: descriptor.dataspace_id,
-            lane_incarnation: descriptor.lane_incarnation,
-            lane_block_height: descriptor.lane_block_height,
-            lane_block_view: descriptor.lane_block_view,
-            proposal_hash: canonical.proposal_hash,
-        };
+        let session_key = lane_session_key(&canonical);
 
         let context = adapter.context.clone();
-        let local_peer = adapter.local_peer.clone();
-        let local_key = adapter.key_pair.clone();
-        let state = Arc::clone(&adapter.state);
-        let kura = Arc::clone(&adapter.kura);
-        let limits = adapter.limits;
-        drop(adapter);
-
-        let mut recovered = V2LaneWorkAdapter::new(
-            context.clone(),
-            local_peer,
-            local_key,
-            true,
-            state,
-            Arc::clone(&kura),
-            limits,
-            None,
-        )
-        .expect("open successor-height adapter");
+        let fixture = AdapterReopenFixture::capture(adapter);
+        let mut recovered = fixture
+            .open(context.clone(), true, None, None)
+            .expect("open successor-height adapter");
         assert!(
             recovered.lane_sessions.get(&session_key).is_some(),
             "the prior-height proposal remains available for historical certificate recovery"
@@ -18240,7 +17653,7 @@ pub(super) mod tests {
             peer: target.clone(),
             message: BlockMessage::LaneBlockProposal(canonical.clone()),
         };
-        let mut service = service_for_history_context(kura, context, &keys);
+        let mut service = service_for_history_context(Arc::clone(&fixture.kura), context, &keys);
         let attempts = Arc::new(AtomicUsize::new(0));
         let attempts_for_hook = Arc::clone(&attempts);
         service.set_exact_output_admission_hook(move |post, ticket| {
@@ -18279,105 +17692,23 @@ pub(super) mod tests {
     fn persisted_v2_lane_qc_records_globally_applied_receipt_and_unblocks_next_height() {
         let (mut adapter, keys) =
             fixture_at_height_inner(wire::ConsensusMode::Permissioned, 2, true);
-        let lane_id = LaneId::SINGLE;
-        let dataspace_id = DataSpaceId::UNIVERSAL;
-        let incarnation = adapter
-            .state
-            .lane_incarnation_at_height(lane_id, adapter.context.height)
-            .expect("canonical lane incarnation is active");
-        let transaction_key =
-            KeyPair::try_from_seed(vec![0xD1; 32], Algorithm::Ed25519).expect("transaction key");
-        let transaction = TransactionBuilder::new(
-            adapter.context.chain_id.clone(),
-            AccountId::new(transaction_key.public_key().clone()),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(transaction_key.private_key());
-        let entrypoint_hash = transaction.hash_as_entrypoint();
-
-        let base = proposal_for_route(
-            &adapter,
-            &keys,
-            lane_id,
-            dataspace_id,
-            incarnation,
-            adapter.context.height,
-            1,
+        let (block, proposal) = globally_anchored_lane_block_fixture(&adapter, &keys);
+        let descriptor = &proposal.descriptor;
+        let (lane_id, dataspace_id, incarnation) = (
+            descriptor.lane_id,
+            descriptor.dataspace_id,
+            descriptor.lane_incarnation,
         );
-        let mut ownership = ownership_from_proposal(&base);
-        ownership.accepted_transaction_hashes = vec![Hash::from(entrypoint_hash)];
-        let replay = ownership
-            .compute_replay_hashes()
-            .expect("receipt fixture replay material");
-        ownership.subject_hash = replay.subject_hash;
-        ownership.payload_ownership_hash = replay.payload_ownership_hash;
-        ownership.rbc_instance_hash = replay.rbc_instance_hash;
-        ownership.lane_block_descriptor_hash = Some(replay.lane_block_descriptor_hash);
-
-        let header = BlockHeader::new(
-            NonZeroU64::new(adapter.context.height).expect("non-zero fixture height"),
-            adapter
-                .context
-                .parent_commit_qc
-                .as_ref()
-                .map(|qc| qc.subject.block_hash),
-            None,
-            None,
-            1,
-            0,
-        );
-        let leader = usize::try_from(adapter.context.leader(0)).expect("leader index fits usize");
-        let signature = SignatureOf::try_from_hash(keys[leader].private_key(), header.hash())
-            .expect("sign receipt fixture block");
-        let mut block = SignedBlock::presigned(
-            BlockSignature::new(
-                u64::try_from(leader).expect("leader index fits u64"),
-                signature,
-            ),
-            header,
-            vec![transaction],
-        );
-        block.set_execution_context(Some(
-            BlockExecutionContextBundle::new(Vec::new())
-                .with_lane_payload_ownerships(vec![ownership.clone()]),
-        ));
-        block
-            .set_transaction_results(
-                Vec::new(),
-                &[entrypoint_hash],
-                vec![TransactionResultInner::Ok(DataTriggerSequence::default())],
-            )
-            .expect("attach canonical transaction result");
-        let proposal = proposal_from_ownership(&ownership, block.hash())
-            .expect("reconstruct globally anchored proposal");
         adapter
             .kura
             .store_block(block.clone())
             .expect("persist globally applied canonical block");
         let proposal_block = block.canonical_resultless_proposal();
-        let (locked_round, locked_subject) = global_lock_for_block(&adapter, &proposal_block);
-        assert_eq!(
-            adapter.mark_global_body_locked(locked_round, locked_subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
-        assert_eq!(
-            adapter.bind_locked_global_body(&proposal_block),
-            V2LaneIngressOutcome::Inserted
-        );
-
-        assert_eq!(
-            adapter.insert_lane_qc(lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare), 0,),
-            V2LaneIngressOutcome::Inserted
-        );
-        assert_eq!(
-            adapter.insert_lane_qc(lane_qc_for_phase(&proposal, &keys, CertPhase::Commit), 0,),
-            V2LaneIngressOutcome::Inserted
-        );
+        let _ = lock_and_insert_global_body(&mut adapter, &proposal_block);
+        insert_lane_qcs(&mut adapter, &proposal, &keys, 0);
         adapter.collect_committed_lane_sessions();
         assert!(
-            !adapter
-                .kura
-                .lane_block_application_receipt_available(&proposal),
+            !lane_application_receipt_available(&adapter, &proposal),
             "Kura-ahead recovery must not manufacture a WSV application receipt"
         );
         let pending_status = adapter.committed_lane_block_status_snapshot();
@@ -18389,19 +17720,14 @@ pub(super) mod tests {
             "recoverable payload must remain visible before canonical application"
         );
 
-        let committed = ValidBlock::committed_from_replay_signed_block(block.clone());
-        commit_test_block_to_state(adapter.state.as_ref(), &committed, &adapter.context);
+        commit_signed_test_block(&adapter, block.clone());
         assert_eq!(
             adapter
                 .persist_anchored_sessions()
                 .expect("persist v2 certificate and application receipt"),
             1
         );
-        assert!(
-            adapter
-                .kura
-                .lane_block_application_receipt_available(&proposal)
-        );
+        assert!(lane_application_receipt_available(&adapter, &proposal));
         adapter.committed_lane_outputs.clear();
         adapter.historical_recovery_sessions.clear();
         assert!(adapter.pending_committed_lanes.is_empty());
@@ -18433,107 +17759,65 @@ pub(super) mod tests {
 
     #[test]
     fn committed_lane_status_classification_is_exhaustive_and_priority_ordered() {
-        use super::super::status::CommittedLaneBlockExecutionStatus as Status;
+        use super::super::status::CommittedLaneBlockExecutionStatus::{
+            ApplicationReceiptConflictsWithPreflight as ReceiptConflict,
+            AwaitingExecutablePayload as MissingPayload,
+            AwaitingPredecessorApplication as MissingPredecessor,
+            PayloadAvailableAwaitingExecutor as AwaitingExecutor,
+            PayloadPreflightRejectedAwaitingStateApplication as RejectedPreflight,
+            PayloadPreflightedAwaitingStateApplication as PassedPreflight,
+            PayloadRecoveredAwaitingStateApplication as RecoveredPayload,
+            StateAppliedByCanonicalBlock as CanonicalApplied,
+            StateAppliedByDirectExecution as DirectApplied,
+        };
+        use LaneBlockApplicationReceiptArtifactFormat::{Current, DirectExecution, MergeExecution};
 
         let cases = [
             (
-                true,
-                Some(LaneBlockApplicationReceiptArtifactFormat::DirectExecution),
-                false,
+                [true, false, true, true],
+                Some(DirectExecution),
                 Some(true),
-                true,
-                true,
-                Status::ApplicationReceiptConflictsWithPreflight,
+                ReceiptConflict,
+            ),
+            ([false; 4], Some(DirectExecution), Some(true), DirectApplied),
+            ([false; 4], Some(Current), Some(true), CanonicalApplied),
+            (
+                [false; 4],
+                Some(MergeExecution),
+                Some(true),
+                CanonicalApplied,
             ),
             (
-                false,
-                Some(LaneBlockApplicationReceiptArtifactFormat::DirectExecution),
-                false,
-                Some(true),
-                false,
-                false,
-                Status::StateAppliedByDirectExecution,
-            ),
-            (
-                false,
-                Some(LaneBlockApplicationReceiptArtifactFormat::Current),
-                false,
-                Some(true),
-                false,
-                false,
-                Status::StateAppliedByCanonicalBlock,
-            ),
-            (
-                false,
-                Some(LaneBlockApplicationReceiptArtifactFormat::MergeExecution),
-                false,
-                Some(true),
-                false,
-                false,
-                Status::StateAppliedByCanonicalBlock,
-            ),
-            (
-                false,
+                [false, false, true, true],
                 None,
-                false,
                 Some(false),
-                true,
-                true,
-                Status::AwaitingPredecessorApplication,
+                MissingPredecessor,
             ),
             (
-                false,
+                [false, true, true, true],
                 None,
-                true,
                 Some(true),
-                true,
-                true,
-                Status::PayloadPreflightRejectedAwaitingStateApplication,
+                RejectedPreflight,
             ),
             (
-                false,
+                [false, true, true, true],
                 None,
-                true,
                 Some(false),
-                true,
-                true,
-                Status::PayloadPreflightedAwaitingStateApplication,
+                PassedPreflight,
             ),
-            (
-                false,
-                None,
-                true,
-                None,
-                true,
-                true,
-                Status::PayloadRecoveredAwaitingStateApplication,
-            ),
-            (
-                false,
-                None,
-                true,
-                None,
-                false,
-                true,
-                Status::PayloadAvailableAwaitingExecutor,
-            ),
-            (
-                false,
-                None,
-                true,
-                None,
-                false,
-                false,
-                Status::AwaitingExecutablePayload,
-            ),
+            ([false, true, true, true], None, None, RecoveredPayload),
+            ([false, true, false, true], None, None, AwaitingExecutor),
+            ([false, true, false, false], None, None, MissingPayload),
         ];
         for (
-            receipt_conflicts,
+            [
+                receipt_conflicts,
+                predecessor_is_applied,
+                matching_input,
+                recoverable_payload,
+            ],
             matching_receipt,
-            predecessor_is_applied,
             matching_preflight,
-            matching_input,
-            recoverable_payload,
             expected,
         ) in cases
         {
@@ -18550,37 +17834,16 @@ pub(super) mod tests {
             );
         }
 
-        let lower_priority_calls = Cell::new(0_u8);
         assert_eq!(
             classify_committed_lane_block_execution_status(
                 || true,
-                || {
-                    lower_priority_calls.set(lower_priority_calls.get().saturating_add(1));
-                    None
-                },
-                || {
-                    lower_priority_calls.set(lower_priority_calls.get().saturating_add(1));
-                    true
-                },
-                || {
-                    lower_priority_calls.set(lower_priority_calls.get().saturating_add(1));
-                    None
-                },
-                || {
-                    lower_priority_calls.set(lower_priority_calls.get().saturating_add(1));
-                    true
-                },
-                || {
-                    lower_priority_calls.set(lower_priority_calls.get().saturating_add(1));
-                    true
-                },
+                || unreachable!("receipt lookup must short-circuit"),
+                || unreachable!("predecessor lookup must short-circuit"),
+                || unreachable!("preflight lookup must short-circuit"),
+                || unreachable!("execution-input lookup must short-circuit"),
+                || unreachable!("payload lookup must short-circuit"),
             ),
-            Status::ApplicationReceiptConflictsWithPreflight
-        );
-        assert_eq!(
-            lower_priority_calls.get(),
-            0,
-            "higher-priority evidence must short-circuit every lower readiness probe"
+            ReceiptConflict
         );
     }
 
@@ -18593,11 +17856,8 @@ pub(super) mod tests {
             .state
             .lane_incarnation_at_height(lane_id, 1)
             .expect("canonical lane incarnation is active");
-        let session = |proposal: LaneBlockProposalV1| CommittedLaneBlockSession {
-            prepare_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Commit),
-            proposal,
-        };
+        let session =
+            |proposal: LaneBlockProposalV1| committed_lane_session_fixture(&proposal, &keys);
         let first = session(proposal_for_route(
             &adapter,
             &keys,
@@ -18679,11 +17939,7 @@ pub(super) mod tests {
             "a malformed higher session must not replace exact committed identity"
         );
 
-        let alternative_proof = CommittedLaneBlockSession {
-            proposal: latest.proposal.clone(),
-            prepare_qc: lane_qc_for_phase(&latest.proposal, &keys[1..], CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&latest.proposal, &keys[1..], CertPhase::Commit),
-        };
+        let alternative_proof = lane_session_with_signers(&latest.proposal, &keys[1..], &keys[1..]);
         adapter
             .historical_recovery_sessions
             .push_back(alternative_proof);
@@ -18696,14 +17952,10 @@ pub(super) mod tests {
         let mut conflicting_ownership = ownership_from_proposal(&latest.proposal);
         conflicting_ownership.accepted_transaction_hashes =
             vec![Hash::new(b"same-slot conflicting status payload")];
-        let conflicting_replay = conflicting_ownership
-            .compute_replay_hashes()
-            .expect("conflicting ownership replay material");
-        conflicting_ownership.subject_hash = conflicting_replay.subject_hash;
-        conflicting_ownership.payload_ownership_hash = conflicting_replay.payload_ownership_hash;
-        conflicting_ownership.rbc_instance_hash = conflicting_replay.rbc_instance_hash;
-        conflicting_ownership.lane_block_descriptor_hash =
-            Some(conflicting_replay.lane_block_descriptor_hash);
+        refresh_ownership_replay_hashes(
+            &mut conflicting_ownership,
+            "conflicting ownership replay material",
+        );
         let conflicting_proposal = proposal_from_ownership(
             &conflicting_ownership,
             latest
@@ -18716,11 +17968,7 @@ pub(super) mod tests {
         assert_ne!(conflicting_proposal, latest.proposal);
         adapter
             .pending_committed_lanes
-            .push_back(CommittedLaneBlockSession {
-                prepare_qc: lane_qc_for_phase(&conflicting_proposal, &keys, CertPhase::Prepare),
-                commit_qc: lane_qc_for_phase(&conflicting_proposal, &keys, CertPhase::Commit),
-                proposal: conflicting_proposal.clone(),
-            });
+            .push_back(committed_lane_session_fixture(&conflicting_proposal, &keys));
         assert!(
             adapter.committed_lane_block_status_snapshot().is_empty(),
             "different certified proposals at one lane height/view must fail closed"
@@ -18741,11 +17989,7 @@ pub(super) mod tests {
         );
         adapter
             .pending_committed_lanes
-            .push_back(CommittedLaneBlockSession {
-                prepare_qc: lane_qc_for_phase(&higher_view_proposal, &keys, CertPhase::Prepare),
-                commit_qc: lane_qc_for_phase(&higher_view_proposal, &keys, CertPhase::Commit),
-                proposal: higher_view_proposal.clone(),
-            });
+            .push_back(committed_lane_session_fixture(&higher_view_proposal, &keys));
         assert!(
             adapter.committed_lane_block_status_snapshot().is_empty(),
             "different Commit-certified proposals at one lane height must fail closed across views"
@@ -18780,11 +18024,7 @@ pub(super) mod tests {
                 proposal_for_route(&adapter, &keys, lane_id, dataspace_id, incarnation, 1, 1);
             adapter
                 .pending_committed_lanes
-                .push_back(CommittedLaneBlockSession {
-                    prepare_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare),
-                    commit_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Commit),
-                    proposal,
-                });
+                .push_back(committed_lane_session_fixture(&proposal, &keys));
         }
         let snapshot = adapter.committed_lane_block_status_snapshot();
         assert_eq!(snapshot.len(), 2);
@@ -18816,11 +18056,7 @@ pub(super) mod tests {
         let (block, proposal) = globally_anchored_lane_block_fixture(&adapter, &keys);
         adapter
             .pending_committed_lanes
-            .push_back(CommittedLaneBlockSession {
-                prepare_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare),
-                commit_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Commit),
-                proposal: proposal.clone(),
-            });
+            .push_back(committed_lane_session_fixture(&proposal, &keys));
         adapter.note_committed_lane_status_change();
 
         assert!(
@@ -18909,86 +18145,33 @@ pub(super) mod tests {
         let (mut adapter, keys) =
             fixture_at_height_inner(wire::ConsensusMode::Permissioned, 2, true);
         let (block, proposal) = globally_anchored_lane_block_fixture(&adapter, &keys);
-        let entrypoint = block
-            .external_entrypoints_cloned()
-            .next()
-            .expect("autonomous recovery fixture entrypoint");
-        let accepted = crate::tx::AcceptedTransaction::new_unchecked_entrypoint(
-            std::borrow::Cow::Owned(entrypoint.clone()),
-        );
-        let routing_plan = RoutingPlan::single(RoutingDecision::new(
-            proposal.descriptor.lane_id,
-            proposal.descriptor.dataspace_id,
-        ));
-        let mut reservation = crate::queue::LaneQueueReservationKeyV2 {
-            version: crate::queue::LaneQueueReservationKeyV2::VERSION,
-            signed_transaction_hash: accepted.hash(),
-            entrypoint_hash: entrypoint.hash(),
-            queue_plan_admission_binding_hash: Hash::new(
-                b"autonomous-recovery-queue-plan-admission-binding",
-            ),
-            routing_plan_digest: routing_plan.digest(),
-            coordinator_leg: routing_plan.coordinator_leg(),
-            lane_id: proposal.descriptor.lane_id,
-            dataspace_id: proposal.descriptor.dataspace_id,
-            lane_incarnation: proposal.descriptor.lane_incarnation,
-            proposal_height: proposal.descriptor.proposal_height,
-            lane_block_height: proposal.descriptor.lane_block_height,
-            lane_block_view: proposal.descriptor.lane_block_view,
-            reservation_owner_hash: Hash::new(b"autonomous-recovery-reservation-owner"),
-            proposal_identity_hash: proposal.proposal_hash,
-        };
-        let producer = adapter
-            .expected_autonomous_lane_author(&proposal)
-            .expect("deterministic autonomous recovery producer")
-            .clone();
-        bind_canonical_autonomous_reservation_identity(
+        let AutonomousPayloadFixture {
+            block,
+            proposal,
+            payload,
+            producer,
+            ..
+        } = autonomous_payload_from_candidate(
             &adapter,
-            &proposal,
-            &producer,
-            &mut reservation,
+            &keys,
+            block,
+            proposal,
+            b"autonomous-recovery-queue-plan-admission-binding",
+            b"autonomous-recovery-reservation-owner",
         );
-        let producer_key = keys
-            .iter()
-            .find(|key| key.public_key() == producer.public_key())
-            .expect("autonomous recovery producer key");
-        let payload = LaneExecutablePayloadV1::new_signed_with_reservations(
-            adapter.native_chain_id_hash(),
-            adapter.context.epoch,
-            proposal.clone(),
-            vec![entrypoint],
-            vec![reservation],
-            vec![routing_plan],
-            vec![None],
-            producer.clone(),
-            producer_key.private_key(),
-        )
-        .expect("signed autonomous recovery payload");
-        assert_eq!(
-            adapter.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneExecutablePayload(payload.clone()),
-                    Some(producer),
-                ),
-                0,
-            ),
-            V2LaneIngressOutcome::Inserted
-        );
+        assert_inserted(accept_autonomous_payload(
+            &mut adapter,
+            payload.clone(),
+            producer,
+            0,
+        ));
 
         adapter
             .kura
             .store_block(block.clone())
             .expect("persist autonomous recovery carrier");
         let proposal_block = block.canonical_resultless_proposal();
-        let (locked_round, locked_subject) = global_lock_for_block(&adapter, &proposal_block);
-        assert_eq!(
-            adapter.mark_global_body_locked(locked_round, locked_subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
-        assert_ne!(
-            adapter.bind_locked_global_body(&proposal_block),
-            V2LaneIngressOutcome::Rejected
-        );
+        let _ = lock_and_bind_global_body(&mut adapter, &proposal_block);
         let prepare_votes = keys
             .iter()
             .map(|key| signed_autonomous_prepare_vote(&proposal, &payload, key, &keys))
@@ -19006,20 +18189,12 @@ pub(super) mod tests {
         };
         adapter.pending_committed_lanes.push_back(recovered);
         assert!(
-            adapter
-                .kura
-                .read_autonomous_lane_block_artifact(
-                    proposal.descriptor.lane_id,
-                    proposal.descriptor.lane_block_height,
-                    adapter.native_chain_id_hash(),
-                    adapter.context.epoch,
-                )
+            autonomous_lane_artifact(&adapter, &proposal)
                 .is_some_and(|artifact| artifact.availability_certificate.is_none()),
             "direct certificate recovery starts before local READY publication"
         );
 
-        let committed = ValidBlock::committed_from_replay_signed_block(block);
-        commit_test_block_to_state(adapter.state.as_ref(), &committed, &adapter.context);
+        commit_signed_test_block(&adapter, block);
         assert_eq!(
             adapter
                 .persist_anchored_sessions()
@@ -19027,14 +18202,7 @@ pub(super) mod tests {
             1
         );
         assert_eq!(
-            adapter
-                .kura
-                .read_autonomous_lane_block_artifact(
-                    proposal.descriptor.lane_id,
-                    proposal.descriptor.lane_block_height,
-                    adapter.native_chain_id_hash(),
-                    adapter.context.epoch,
-                )
+            autonomous_lane_artifact(&adapter, &proposal)
                 .and_then(|artifact| artifact.availability_certificate),
             Some(DurableLanePayloadAvailabilityCertificateV1 {
                 certificate: prepare_qc,
@@ -19042,13 +18210,7 @@ pub(super) mod tests {
             "READY durability must be repaired before recovered certified publication"
         );
         assert!(
-            adapter
-                .kura
-                .read_certified_lane_block_artifact(
-                    proposal.descriptor.lane_id,
-                    proposal.descriptor.lane_block_height,
-                )
-                .is_some(),
+            certified_lane_artifact(&adapter, &proposal).is_some(),
             "the exact recovered autonomous certificate becomes durable"
         );
     }
@@ -19060,14 +18222,8 @@ pub(super) mod tests {
         // malformed lane plan or a missing lane certificate.
         {
             let (adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 1);
-            let transaction_key = KeyPair::try_from_seed(vec![0xE2; 32], Algorithm::Ed25519)
-                .expect("external-only transaction key");
-            let transaction = TransactionBuilder::new(
-                adapter.context.chain_id.clone(),
-                AccountId::new(transaction_key.public_key().clone()),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .sign(transaction_key.private_key());
+            let (transaction, transaction_key) =
+                empty_signed_transaction(adapter.context.chain_id.clone(), 0xE2);
             let entrypoint_hash = transaction.hash_as_entrypoint();
             let mut block =
                 SignedBlock::genesis(vec![transaction], transaction_key.private_key(), None, None);
@@ -19105,17 +18261,8 @@ pub(super) mod tests {
             .store_block(block.clone())
             .expect("persist canonical decided lane carrier");
         let proposal_block = block.canonical_resultless_proposal();
-        let (locked_round, decided) = global_lock_for_block(&adapter, &proposal_block);
-        assert_eq!(
-            adapter.mark_global_body_locked(locked_round, decided),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
-        assert_eq!(
-            adapter.bind_locked_global_body(&proposal_block),
-            V2LaneIngressOutcome::Inserted
-        );
-        let committed = ValidBlock::committed_from_replay_signed_block(block.clone());
-        commit_test_block_to_state(adapter.state.as_ref(), &committed, &adapter.context);
+        let (locked_round, decided) = lock_and_insert_global_body(&mut adapter, &proposal_block);
+        commit_signed_test_block(&adapter, block.clone());
         adapter
             .retain_merge_sidecars_for_global_view(locked_round.view, Some(decided), Some(decided))
             .expect("install exact global Decision");
@@ -19133,7 +18280,7 @@ pub(super) mod tests {
         assert_eq!(proposal.descriptor.min_quorum, 3);
         let remote_keys = keys
             .iter()
-            .filter(|key| PeerId::new(key.public_key().clone()) != adapter.local_peer)
+            .filter(|key| peer_for_key(key) != adapter.local_peer)
             .take(2)
             .collect::<Vec<_>>();
         assert_eq!(
@@ -19144,16 +18291,14 @@ pub(super) mod tests {
         for phase in [CertPhase::Prepare, CertPhase::Commit] {
             for key in &remote_keys {
                 let vote = signed_lane_vote(&proposal, phase, key);
-                assert_ne!(
-                    adapter.accept_lane_message(
-                        InboundBlockMessage::new(
-                            BlockMessage::LaneBlockVote(vote),
-                            Some(PeerId::new(key.public_key().clone())),
-                        ),
+                assert_not_rejected(
+                    accept_lane_message_from(
+                        &mut adapter,
+                        BlockMessage::LaneBlockVote(vote),
+                        peer_for_key(key),
                         locked_round.view,
                     ),
-                    V2LaneIngressOutcome::Rejected,
-                    "the exact decided carrier must keep accepting quorum progress"
+                    "the exact decided carrier must keep accepting quorum progress",
                 );
             }
             let _ = adapter.drain_effects(usize::MAX);
@@ -19164,18 +18309,9 @@ pub(super) mod tests {
                 .expect("persist decided lane certificate and application receipt"),
             1
         );
-        let durable = adapter
-            .kura
-            .read_certified_lane_block_artifact(
-                proposal.descriptor.lane_id,
-                proposal.descriptor.lane_block_height,
-            )
+        let durable = certified_lane_artifact(&adapter, &proposal)
             .expect("read exact decided lane certificate");
-        assert!(
-            adapter
-                .kura
-                .lane_block_application_receipt_available(&proposal)
-        );
+        assert!(lane_application_receipt_available(&adapter, &proposal));
         let authority = adapter
             .durable_lane_rollover_authority(&finality_artifact)
             .expect("inspect completed decided lane boundary")
@@ -19196,18 +18332,9 @@ pub(super) mod tests {
     fn applied_lane_certificate_retires_alternative_qc_replays_without_weakening_conflicts() {
         let (mut adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 1);
         let (block, proposal) = globally_anchored_lane_block_fixture(&adapter, &keys);
-        adapter
-            .kura
-            .store_block(block.clone())
-            .expect("persist canonical lane anchor");
-        let committed = ValidBlock::committed_from_replay_signed_block(block.clone());
-        commit_test_block_to_state(adapter.state.as_ref(), &committed, &adapter.context);
+        persist_and_commit_test_block(&adapter, &block, "persist canonical lane anchor");
 
-        let persisted = CommittedLaneBlockSession {
-            proposal: proposal.clone(),
-            prepare_qc: lane_qc_for_phase(&proposal, &keys[..3], CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&proposal, &keys[..3], CertPhase::Commit),
-        };
+        let persisted = lane_session_with_signers(&proposal, &keys[..3], &keys[..3]);
         let persisted_pops = adapter.pops_for_lane_session(&persisted);
         adapter
             .kura
@@ -19224,11 +18351,7 @@ pub(super) mod tests {
             .persist_committed_lane_block_session(&persisted, &persisted_pops)
             .expect("an exact durable duplicate remains idempotent");
 
-        let alternative_qc = CommittedLaneBlockSession {
-            proposal: proposal.clone(),
-            prepare_qc: lane_qc_for_phase(&proposal, &keys[1..], CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&proposal, &keys[1..], CertPhase::Commit),
-        };
+        let alternative_qc = lane_session_with_signers(&proposal, &keys[1..], &keys[1..]);
         assert_ne!(
             persisted.prepare_qc.signers_bitmap, alternative_qc.prepare_qc.signers_bitmap,
             "fixture must model two valid 3-of-4 certificates for one proposal"
@@ -19258,11 +18381,8 @@ pub(super) mod tests {
             conflicting_proposal, proposal,
             "fixture must model a different valid body at the occupied lane height"
         );
-        let conflicting_body = CommittedLaneBlockSession {
-            prepare_qc: lane_qc_for_phase(&conflicting_proposal, &keys[..3], CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&conflicting_proposal, &keys[..3], CertPhase::Commit),
-            proposal: conflicting_proposal,
-        };
+        let conflicting_body =
+            lane_session_with_signers(&conflicting_proposal, &keys[..3], &keys[..3]);
         let conflicting_pops = adapter.pops_for_lane_session(&conflicting_body);
         let body_error = adapter
             .kura
@@ -19320,13 +18440,8 @@ pub(super) mod tests {
             "a valid alternative proof must not replace the exact durable certificate"
         );
         assert!(adapter.pending_committed_lanes.is_empty());
-        let durable = adapter
-            .kura
-            .read_certified_lane_block_artifact(
-                proposal.descriptor.lane_id,
-                proposal.descriptor.lane_block_height,
-            )
-            .expect("retained certified artifact");
+        let durable =
+            certified_lane_artifact(&adapter, &proposal).expect("retained certified artifact");
         assert_eq!(durable.proposal, persisted.proposal);
         assert_eq!(durable.prepare_qc, persisted.prepare_qc);
         assert_eq!(durable.commit_qc, persisted.commit_qc);
@@ -19385,17 +18500,8 @@ pub(super) mod tests {
         {
             let (mut adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 1);
             let (block, proposal) = globally_anchored_lane_block_fixture(&adapter, &keys);
-            adapter
-                .kura
-                .store_block(block.clone())
-                .expect("persist canonical lane anchor");
-            let committed = ValidBlock::committed_from_replay_signed_block(block);
-            commit_test_block_to_state(adapter.state.as_ref(), &committed, &adapter.context);
-            let pending = CommittedLaneBlockSession {
-                proposal: proposal.clone(),
-                prepare_qc: lane_qc_for_phase(&proposal, &keys[..3], CertPhase::Prepare),
-                commit_qc: lane_qc_for_phase(&proposal, &keys[..3], CertPhase::Commit),
-            };
+            persist_and_commit_test_block(&adapter, &block, "persist canonical lane anchor");
+            let pending = lane_session_with_signers(&proposal, &keys[..3], &keys[..3]);
             let pops = adapter.pops_for_lane_session(&pending);
             adapter
                 .kura
@@ -19472,18 +18578,9 @@ pub(super) mod tests {
         {
             let (mut adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 1);
             let (block, proposal) = globally_anchored_lane_block_fixture(&adapter, &keys);
-            adapter
-                .kura
-                .store_block(block.clone())
-                .expect("persist canonical lane anchor");
-            let committed = ValidBlock::committed_from_replay_signed_block(block);
-            commit_test_block_to_state(adapter.state.as_ref(), &committed, &adapter.context);
+            persist_and_commit_test_block(&adapter, &block, "persist canonical lane anchor");
 
-            let retained = CommittedLaneBlockSession {
-                proposal: proposal.clone(),
-                prepare_qc: lane_qc_for_phase(&proposal, &keys[..3], CertPhase::Prepare),
-                commit_qc: lane_qc_for_phase(&proposal, &keys[..3], CertPhase::Commit),
-            };
+            let retained = lane_session_with_signers(&proposal, &keys[..3], &keys[..3]);
             adapter
                 .kura
                 .persist_committed_lane_block_session(&retained, &lane_signer_pops(&keys[..3]))
@@ -19595,12 +18692,7 @@ pub(super) mod tests {
                 Some(&pending),
                 "rejected {qc_under_test:?} {variant:?} proof must retain its volatile owner for fail-stop diagnosis"
             );
-            let durable = adapter
-                .kura
-                .read_certified_lane_block_artifact(
-                    proposal.descriptor.lane_id,
-                    proposal.descriptor.lane_block_height,
-                )
+            let durable = certified_lane_artifact(&adapter, &proposal)
                 .expect("retained certificate remains authoritative");
             assert_eq!(durable.prepare_qc, retained.prepare_qc);
             assert_eq!(durable.commit_qc, retained.commit_qc);
@@ -19611,35 +18703,20 @@ pub(super) mod tests {
     fn alternative_qc_repairs_missing_receipt_from_retained_exact_certificate() {
         let (mut adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 1);
         let (block, proposal) = globally_anchored_lane_block_fixture(&adapter, &keys);
-        adapter
-            .kura
-            .store_block(block.clone())
-            .expect("persist canonical lane anchor");
-        let committed = ValidBlock::committed_from_replay_signed_block(block);
-        commit_test_block_to_state(adapter.state.as_ref(), &committed, &adapter.context);
+        persist_and_commit_test_block(&adapter, &block, "persist canonical lane anchor");
 
-        let retained = CommittedLaneBlockSession {
-            proposal: proposal.clone(),
-            prepare_qc: lane_qc_for_phase(&proposal, &keys[..3], CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&proposal, &keys[..3], CertPhase::Commit),
-        };
+        let retained = lane_session_with_signers(&proposal, &keys[..3], &keys[..3]);
         let retained_pops = adapter.pops_for_lane_session(&retained);
         adapter
             .kura
             .persist_committed_lane_block_session(&retained, &retained_pops)
             .expect("persist certificate before the simulated crash");
         assert!(
-            !adapter
-                .kura
-                .lane_block_application_receipt_available(&proposal),
+            !lane_application_receipt_available(&adapter, &proposal),
             "fixture must stop between certificate and receipt durability"
         );
 
-        let replayed = CommittedLaneBlockSession {
-            proposal: proposal.clone(),
-            prepare_qc: lane_qc_for_phase(&proposal, &keys[1..], CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&proposal, &keys[1..], CertPhase::Commit),
-        };
+        let replayed = lane_session_with_signers(&proposal, &keys[1..], &keys[1..]);
         assert_ne!(
             retained.prepare_qc.signers_bitmap, replayed.prepare_qc.signers_bitmap,
             "the replay must carry a distinct valid quorum proof"
@@ -19652,18 +18729,11 @@ pub(super) mod tests {
             1
         );
         assert!(
-            adapter
-                .kura
-                .lane_block_application_receipt_available(&proposal),
+            lane_application_receipt_available(&adapter, &proposal),
             "the retained certificate must finish its interrupted receipt"
         );
-        let durable = adapter
-            .kura
-            .read_certified_lane_block_artifact(
-                proposal.descriptor.lane_id,
-                proposal.descriptor.lane_block_height,
-            )
-            .expect("retained exact certificate");
+        let durable =
+            certified_lane_artifact(&adapter, &proposal).expect("retained exact certificate");
         assert_eq!(durable.proposal, retained.proposal);
         assert_eq!(durable.prepare_qc, retained.prepare_qc);
         assert_eq!(durable.commit_qc, retained.commit_qc);
@@ -19687,8 +18757,7 @@ pub(super) mod tests {
             .expect("persist canonical lane anchor without its certificate");
         let (decided_round, decided_subject) = global_lock_for_block(&adapter, &block);
         let finality_artifact = finality_artifact_for_block(&adapter, &keys, &block);
-        let committed = ValidBlock::committed_from_replay_signed_block(block.clone());
-        commit_test_block_to_state(adapter.state.as_ref(), &committed, &adapter.context);
+        commit_signed_test_block(&adapter, block.clone());
         adapter
             .retain_merge_sidecars_for_global_view(
                 decided_round.view,
@@ -19698,20 +18767,10 @@ pub(super) mod tests {
             .expect("install the direct block-sync Decision without binding its lane body");
         assert!(adapter.decision_pending());
 
-        let recovered = CommittedLaneBlockSession {
-            proposal: proposal.clone(),
-            prepare_qc: lane_qc_for_phase(&proposal, &keys[1..], CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&proposal, &keys[1..], CertPhase::Commit),
-        };
+        let recovered = lane_session_with_signers(&proposal, &keys[1..], &keys[1..]);
         assert!(adapter.proposal_anchor_is_committed_in_state(&proposal));
         assert!(
-            adapter
-                .kura
-                .read_certified_lane_block_artifact(
-                    proposal.descriptor.lane_id,
-                    proposal.descriptor.lane_block_height,
-                )
-                .is_none(),
+            certified_lane_artifact(&adapter, &proposal).is_none(),
             "the globally applied body must begin without lane certificate durability"
         );
         assert!(
@@ -19768,36 +18827,25 @@ pub(super) mod tests {
             prepare_qc: recovered.prepare_qc.clone(),
             commit_qc: recovered.commit_qc.clone(),
         };
-        assert_eq!(
-            adapter.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneBlockCertificate(Box::new(certificate)),
-                    Some(PeerId::new(keys[1].public_key().clone())),
-                ),
-                0,
-            ),
-            V2LaneIngressOutcome::Inserted
-        );
+        assert_inserted(accept_lane_certificate(
+            &mut adapter,
+            certificate,
+            peer_for_key(&keys[1]),
+            0,
+        ));
         assert_eq!(
             adapter
                 .persist_anchored_sessions()
                 .expect("persist recovered certificate and application receipt"),
             1
         );
-        let durable = adapter
-            .kura
-            .read_certified_lane_block_artifact(
-                proposal.descriptor.lane_id,
-                proposal.descriptor.lane_block_height,
-            )
-            .expect("recovered durable certificate");
+        let durable =
+            certified_lane_artifact(&adapter, &proposal).expect("recovered durable certificate");
         assert_eq!(durable.proposal, recovered.proposal);
         assert_eq!(durable.prepare_qc, recovered.prepare_qc);
         assert_eq!(durable.commit_qc, recovered.commit_qc);
         assert!(
-            adapter
-                .kura
-                .lane_block_application_receipt_available(&proposal),
+            lane_application_receipt_available(&adapter, &proposal),
             "certificate recovery must finish the lane application boundary"
         );
         assert!(
@@ -19814,13 +18862,7 @@ pub(super) mod tests {
         let (adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 1);
         let (_, proposal) = globally_anchored_lane_block_fixture(&adapter, &keys);
         let selected_keys = &keys[..3];
-        let prepare_qc = lane_qc_for_phase(&proposal, selected_keys, CertPhase::Prepare);
-        let commit_qc = lane_qc_for_phase(&proposal, selected_keys, CertPhase::Commit);
-        let session = CommittedLaneBlockSession {
-            proposal,
-            prepare_qc,
-            commit_qc,
-        };
+        let session = lane_session_with_signers(&proposal, selected_keys, selected_keys);
         let signer_pops = adapter.pops_for_lane_session(&session);
         let expected_signers = selected_keys
             .iter()
@@ -19876,60 +18918,38 @@ pub(super) mod tests {
     fn restart_repairs_certified_lane_sidecar_missing_only_application_receipt() {
         let (adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 1);
         let (block, proposal) = globally_anchored_lane_block_fixture(&adapter, &keys);
-        adapter
-            .kura
-            .store_block(block.clone())
-            .expect("persist globally anchored lane block");
-        let committed = ValidBlock::committed_from_replay_signed_block(block.clone());
-        commit_test_block_to_state(adapter.state.as_ref(), &committed, &adapter.context);
+        persist_and_commit_test_block(&adapter, &block, "persist globally anchored lane block");
 
-        let certified = CommittedLaneBlockSession {
-            proposal: proposal.clone(),
-            prepare_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Commit),
-        };
+        let certified = committed_lane_session_fixture(&proposal, &keys);
         adapter
             .kura
             .persist_committed_lane_block_session(&certified, &lane_signer_pops(&keys))
             .expect("persist certificate before simulated crash");
         assert!(
-            !adapter
-                .kura
-                .lane_block_application_receipt_available(&proposal),
+            !lane_application_receipt_available(&adapter, &proposal),
             "fixture must stop after certificate durability but before receipt publication"
         );
 
         let context = adapter.context.clone();
-        let local_peer = adapter.local_peer.clone();
-        let local_key = adapter.key_pair.clone();
-        let state = Arc::clone(&adapter.state);
-        let kura = Arc::clone(&adapter.kura);
-        let limits = adapter.limits;
         let recovery = super::super::v2_recovery::PendingKuraApply::for_test(
             context.id(),
             context.height,
             block.hash(),
         );
         let finality_artifact = finality_artifact_for_block(&adapter, &keys, &block);
-        drop(adapter);
-
-        let reopened = V2LaneWorkAdapter::new(
-            context,
-            local_peer,
-            local_key,
-            true,
-            Arc::clone(&state),
-            Arc::clone(&kura),
-            limits,
-            Some(recovery),
-        )
-        .expect("restart repairs the exact certificate/receipt crash boundary");
+        let fixture = AdapterReopenFixture::capture(adapter);
+        let reopened = fixture
+            .open(context, true, None, Some(recovery))
+            .expect("restart repairs the exact certificate/receipt crash boundary");
         assert!(
-            kura.lane_block_application_receipt_available(&proposal),
+            fixture
+                .kura
+                .lane_block_application_receipt_available(&proposal),
             "restart must publish the missing canonical application receipt"
         );
         assert!(
-            state
+            fixture
+                .state
                 .unapplied_lane_block_artifact_heights_snapshot_cached()
                 .is_empty(),
             "the repaired receipt must unblock the next lane-local height"
@@ -20004,6 +19024,25 @@ pub(super) mod tests {
         )
     }
 
+    fn historical_single_lane_proposal(
+        adapter: &V2LaneWorkAdapter,
+        keys: &[KeyPair],
+    ) -> LaneBlockProposalV1 {
+        let lane_incarnation = adapter
+            .state
+            .lane_incarnation_at_height(LaneId::SINGLE, 1)
+            .expect("historical default-lane incarnation");
+        proposal_for_route(
+            adapter,
+            keys,
+            LaneId::SINGLE,
+            DataSpaceId::UNIVERSAL,
+            lane_incarnation,
+            1,
+            1,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn proposal_for_route_at_view(
         adapter: &V2LaneWorkAdapter,
@@ -20015,10 +19054,7 @@ pub(super) mod tests {
         lane_block_height: u64,
         lane_block_view: u64,
     ) -> LaneBlockProposalV1 {
-        let validator_set = keys
-            .iter()
-            .map(|key| PeerId::new(key.public_key().clone()))
-            .collect::<Vec<_>>();
+        let validator_set = keys.iter().map(peer_for_key).collect::<Vec<_>>();
         let validator_count =
             u32::try_from(validator_set.len()).expect("fixture validator count fits u32");
         let min_quorum = u32::try_from(
@@ -20059,18 +19095,15 @@ pub(super) mod tests {
             payload_ownership_hash: Hash::prehashed([0; Hash::LENGTH]),
             rbc_instance_hash: Hash::prehashed([0; Hash::LENGTH]),
         };
-        let replay = ownership
-            .compute_replay_hashes()
-            .expect("fixture ownership replay material is well-formed");
-        ownership.subject_hash = replay.subject_hash;
-        ownership.payload_ownership_hash = replay.payload_ownership_hash;
-        ownership.rbc_instance_hash = replay.rbc_instance_hash;
-        ownership.lane_block_descriptor_hash = Some(replay.lane_block_descriptor_hash);
+        refresh_ownership_replay_hashes(
+            &mut ownership,
+            "fixture ownership replay material is well-formed",
+        );
         proposal_from_ownership(
             &ownership,
-            HashOf::from_untyped_unchecked(Hash::new(
+            test_block_hash(
                 format!("v2-lane-work-hint:{proposal_height}:{lane_block_height}").as_bytes(),
-            )),
+            ),
         )
         .expect("canonical fixture ownership reconstructs a proposal")
     }
@@ -20094,7 +19127,7 @@ pub(super) mod tests {
         LaneBlockVoteV1 {
             body,
             payload_availability_vote: None,
-            signer: PeerId::new(key_pair.public_key().clone()),
+            signer: peer_for_key(key_pair),
             bls_signature: signature.payload().to_vec(),
         }
     }
@@ -20111,22 +19144,10 @@ pub(super) mod tests {
         let availability_body =
             lane_payload_availability_body(payload, proposal, payload.chain_id_hash, payload.epoch)
                 .expect("fixture READY body");
-        let validator_set_pops = proposal
-            .descriptor
-            .validator_set
-            .iter()
-            .map(|validator| {
-                let key = validator_keys
-                    .iter()
-                    .find(|candidate| candidate.public_key() == validator.public_key())
-                    .expect("fixture validator key");
-                iroha_crypto::bls_normal_pop_prove(key.private_key())
-                    .expect("fixture validator proof of possession")
-            })
-            .collect();
+        let validator_set_pops = proposal_validator_pops(proposal, validator_keys);
         let availability_vote = LanePayloadAvailabilityVoteV1::new_signed(
             availability_body,
-            PeerId::new(key_pair.public_key().clone()),
+            peer_for_key(key_pair),
             validator_set_pops,
             key_pair.private_key(),
         )
@@ -20134,9 +19155,76 @@ pub(super) mod tests {
         LaneBlockVoteV1 {
             body,
             payload_availability_vote: Some(availability_vote),
-            signer: PeerId::new(key_pair.public_key().clone()),
+            signer: peer_for_key(key_pair),
             bls_signature: signature.payload().to_vec(),
         }
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReadyAuthorizationDrift {
+        None,
+        LaneIncarnation,
+        ProposalHash,
+        Signer,
+        HeightContext,
+    }
+
+    fn ready_vote_with_authorization_drift(
+        adapter: &V2LaneWorkAdapter,
+        keys: &[KeyPair],
+        payload: &LaneExecutablePayloadV1,
+        proposal: &LaneBlockProposalV1,
+        body: &LanePayloadAvailabilityBodyV1,
+        validator_set_pops: &[Vec<u8>],
+        drift: ReadyAuthorizationDrift,
+    ) -> Result<LanePayloadAvailabilityVoteV1, LaneAutonomousArtifactError> {
+        let authorization = adapter
+            .kura
+            .mint_lane_ready_authorization(
+                payload,
+                proposal,
+                body,
+                &adapter.local_peer,
+                adapter.context.id(),
+            )
+            .expect("mint exact durable READY authority");
+        let mut candidate = proposal.clone();
+        let mut signer = adapter.local_peer.clone();
+        let mut height_context_id = adapter.context.id();
+        match drift {
+            ReadyAuthorizationDrift::None => {}
+            ReadyAuthorizationDrift::LaneIncarnation => {
+                candidate.descriptor.lane_incarnation = Hash::new(b"stale-ready-lane-incarnation");
+            }
+            ReadyAuthorizationDrift::ProposalHash => {
+                candidate.proposal_hash = Hash::new(b"drifted-ready-proposal");
+            }
+            ReadyAuthorizationDrift::Signer => {
+                signer = keys
+                    .iter()
+                    .map(peer_for_key)
+                    .find(|peer| peer != &adapter.local_peer)
+                    .expect("different committee signer");
+            }
+            ReadyAuthorizationDrift::HeightContext => {
+                height_context_id = wire::HeightContextId(HashOf::from_untyped_unchecked(
+                    Hash::new(b"wrong-ready-height-context"),
+                ));
+            }
+        }
+        let signer_key = keys
+            .iter()
+            .find(|key| key.public_key() == signer.public_key())
+            .expect("READY signer key");
+        LanePayloadAvailabilityVoteV1::new_signed_with_authorization(
+            authorization,
+            &candidate,
+            body.clone(),
+            signer,
+            validator_set_pops.to_vec(),
+            signer_key.private_key(),
+            height_context_id,
+        )
     }
 
     fn lane_qc(proposal: &LaneBlockProposalV1, keys: &[KeyPair]) -> LaneBlockQcV1 {
@@ -20158,6 +19246,151 @@ pub(super) mod tests {
             &votes,
         )
         .expect("fixture lane votes form a valid QC")
+    }
+
+    fn insert_lane_qcs(
+        adapter: &mut V2LaneWorkAdapter,
+        proposal: &LaneBlockProposalV1,
+        keys: &[KeyPair],
+        view: wire::View,
+    ) {
+        insert_lane_qc_pair(
+            adapter,
+            lane_qc_for_phase(proposal, keys, CertPhase::Prepare),
+            lane_qc_for_phase(proposal, keys, CertPhase::Commit),
+            view,
+        );
+    }
+
+    fn insert_lane_qc_pair(
+        adapter: &mut V2LaneWorkAdapter,
+        prepare_qc: LaneBlockQcV1,
+        commit_qc: LaneBlockQcV1,
+        view: wire::View,
+    ) {
+        for qc in [prepare_qc, commit_qc] {
+            assert_inserted(adapter.insert_lane_qc(qc, view));
+        }
+    }
+
+    fn committed_lane_session_fixture(
+        proposal: &LaneBlockProposalV1,
+        keys: &[KeyPair],
+    ) -> CommittedLaneBlockSession {
+        lane_session_with_signers(proposal, keys, keys)
+    }
+
+    fn lane_session_with_signers(
+        proposal: &LaneBlockProposalV1,
+        prepare_signers: &[KeyPair],
+        commit_signers: &[KeyPair],
+    ) -> CommittedLaneBlockSession {
+        CommittedLaneBlockSession {
+            proposal: proposal.clone(),
+            prepare_qc: lane_qc_for_phase(proposal, prepare_signers, CertPhase::Prepare),
+            commit_qc: lane_qc_for_phase(proposal, commit_signers, CertPhase::Commit),
+        }
+    }
+
+    fn lane_session_from_certificate(
+        certificate: &LaneBlockCertificateV1,
+    ) -> CommittedLaneBlockSession {
+        CommittedLaneBlockSession {
+            proposal: certificate.proposal.clone(),
+            prepare_qc: certificate.prepare_qc.clone(),
+            commit_qc: certificate.commit_qc.clone(),
+        }
+    }
+
+    fn lane_block_certificate_fixture(
+        proposal: &LaneBlockProposalV1,
+        keys: &[KeyPair],
+    ) -> LaneBlockCertificateV1 {
+        let session = committed_lane_session_fixture(proposal, keys);
+        LaneBlockCertificateV1 {
+            proposal: session.proposal,
+            prepare_qc: session.prepare_qc,
+            commit_qc: session.commit_qc,
+        }
+    }
+
+    fn certified_lane_artifact(
+        adapter: &V2LaneWorkAdapter,
+        proposal: &LaneBlockProposalV1,
+    ) -> Option<CertifiedLaneBlockArtifact> {
+        adapter.kura.read_certified_lane_block_artifact(
+            proposal.descriptor.lane_id,
+            proposal.descriptor.lane_block_height,
+        )
+    }
+
+    fn autonomous_lane_artifact(
+        adapter: &V2LaneWorkAdapter,
+        proposal: &LaneBlockProposalV1,
+    ) -> Option<AutonomousLaneBlockArtifact> {
+        autonomous_lane_artifact_at(
+            adapter,
+            proposal.descriptor.lane_id,
+            proposal.descriptor.lane_block_height,
+        )
+    }
+
+    fn autonomous_lane_artifact_at(
+        adapter: &V2LaneWorkAdapter,
+        lane_id: LaneId,
+        lane_block_height: u64,
+    ) -> Option<AutonomousLaneBlockArtifact> {
+        adapter.kura.read_autonomous_lane_block_artifact(
+            lane_id,
+            lane_block_height,
+            adapter.native_chain_id_hash(),
+            adapter.context.epoch,
+        )
+    }
+
+    fn lane_application_receipt_available(
+        adapter: &V2LaneWorkAdapter,
+        proposal: &LaneBlockProposalV1,
+    ) -> bool {
+        adapter
+            .kura
+            .lane_block_application_receipt_available(proposal)
+    }
+
+    fn lane_execution_input_available(
+        adapter: &V2LaneWorkAdapter,
+        proposal: &LaneBlockProposalV1,
+    ) -> bool {
+        adapter
+            .kura
+            .read_lane_block_execution_input(
+                proposal.descriptor.lane_id,
+                proposal.descriptor.lane_block_height,
+            )
+            .is_some()
+    }
+
+    fn accept_lane_certificate(
+        adapter: &mut V2LaneWorkAdapter,
+        certificate: LaneBlockCertificateV1,
+        sender: PeerId,
+        view: wire::View,
+    ) -> V2LaneIngressOutcome {
+        accept_lane_message_from(
+            adapter,
+            BlockMessage::LaneBlockCertificate(Box::new(certificate)),
+            sender,
+            view,
+        )
+    }
+
+    fn accept_lane_message_from(
+        adapter: &mut V2LaneWorkAdapter,
+        message: BlockMessage,
+        sender: PeerId,
+        view: wire::View,
+    ) -> V2LaneIngressOutcome {
+        adapter.accept_lane_message(InboundBlockMessage::new(message, Some(sender)), view)
     }
 
     fn ownership_from_proposal(proposal: &LaneBlockProposalV1) -> SumeragiLanePayloadOwnership {
@@ -20185,6 +19418,17 @@ pub(super) mod tests {
         }
     }
 
+    fn refresh_ownership_replay_hashes(
+        ownership: &mut SumeragiLanePayloadOwnership,
+        expectation: &'static str,
+    ) {
+        let replay = ownership.compute_replay_hashes().expect(expectation);
+        ownership.subject_hash = replay.subject_hash;
+        ownership.payload_ownership_hash = replay.payload_ownership_hash;
+        ownership.rbc_instance_hash = replay.rbc_instance_hash;
+        ownership.lane_block_descriptor_hash = Some(replay.lane_block_descriptor_hash);
+    }
+
     fn global_lock_for_block(
         adapter: &V2LaneWorkAdapter,
         block: &SignedBlock,
@@ -20193,17 +19437,63 @@ pub(super) mod tests {
             .canonical_proposal_wire_hash()
             .expect("encode locked block fixture");
         (
-            wire::ConsensusRound {
-                context_id: adapter.context.id(),
-                height: adapter.context.height,
-                view: block.header().view_change_index(),
-            },
+            test_consensus_round(&adapter.context, block.header().view_change_index()),
             wire::BlockSubject {
                 parent_block_hash: block.header().prev_block_hash(),
                 block_hash: block.hash(),
                 payload_hash: canonical_payload_hash,
             },
         )
+    }
+
+    fn lock_and_bind_global_body(
+        adapter: &mut V2LaneWorkAdapter,
+        block: &SignedBlock,
+    ) -> (wire::ConsensusRound, wire::BlockSubject) {
+        let (round, subject) = global_lock_for_block(adapter, block);
+        assert_global_lock_inserted(adapter.mark_global_body_locked(round, subject));
+        assert_not_rejected(
+            adapter.bind_locked_global_body(block),
+            "ingress was unexpectedly rejected",
+        );
+        (round, subject)
+    }
+
+    fn bind_local_planned_candidate(
+        adapter: &mut V2LaneWorkAdapter,
+        block: &SignedBlock,
+        proposal: &LaneBlockProposalV1,
+        view: wire::View,
+    ) -> wire::ConsensusRound {
+        let round = test_consensus_round(&adapter.context, view);
+        adapter
+            .planned_lane_proposals
+            .insert(round, vec![proposal.clone()]);
+        assert_inserted(adapter.bind_local_candidate(round, block.hash()));
+        round
+    }
+
+    fn lock_and_insert_global_body(
+        adapter: &mut V2LaneWorkAdapter,
+        block: &SignedBlock,
+    ) -> (wire::ConsensusRound, wire::BlockSubject) {
+        let (round, subject) = global_lock_for_block(adapter, block);
+        assert_global_lock_inserted(adapter.mark_global_body_locked(round, subject));
+        assert_inserted(adapter.bind_locked_global_body(block));
+        (round, subject)
+    }
+
+    fn locked_lane_fixture() -> (
+        V2LaneWorkAdapter,
+        Vec<KeyPair>,
+        LaneBlockProposalV1,
+        wire::ConsensusRound,
+        wire::BlockSubject,
+    ) {
+        let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
+        let (block, proposal) = planned_lane_candidate_block_at_view(&adapter, &keys, 0);
+        let (round, subject) = lock_and_bind_global_body(&mut adapter, &block);
+        (adapter, keys, proposal, round, subject)
     }
 
     fn finality_artifact_for_block(
@@ -20230,12 +19520,7 @@ pub(super) mod tests {
                 signers: vec![0, 1, 2],
                 aggregate_signature: vec![0xA5; 48],
             },
-            keys.iter()
-                .map(|key| {
-                    iroha_crypto::bls_normal_pop_prove(key.private_key())
-                        .expect("global validator proof of possession")
-                })
-                .collect(),
+            bls_pops(keys),
         );
         artifact
             .validate()
@@ -20308,13 +19593,7 @@ pub(super) mod tests {
         commit_qc.aggregate_signature =
             iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
                 .expect("aggregate historical finality votes");
-        let validator_set_pops = keys
-            .iter()
-            .map(|key| {
-                iroha_crypto::bls_normal_pop_prove(key.private_key())
-                    .expect("derive historical finality signer PoP")
-            })
-            .collect();
+        let validator_set_pops = bls_pops(keys);
         let artifact = wire::finality::V2FinalityArtifact::new(
             adapter.context.clone(),
             subject,
@@ -20378,14 +19657,7 @@ pub(super) mod tests {
             .state
             .lane_incarnation_at_height(lane_id, adapter.context.height)
             .expect("canonical lane incarnation is active");
-        let transaction_key =
-            KeyPair::try_from_seed(vec![0xD2; 32], Algorithm::Ed25519).expect("transaction key");
-        let transaction = TransactionBuilder::new(
-            adapter.context.chain_id.clone(),
-            AccountId::new(transaction_key.public_key().clone()),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(transaction_key.private_key());
+        let (transaction, _) = empty_signed_transaction(adapter.context.chain_id.clone(), 0xD2);
         let entrypoint_hash = transaction.hash_as_entrypoint();
         let base = proposal_for_route(
             adapter,
@@ -20398,13 +19670,7 @@ pub(super) mod tests {
         );
         let mut ownership = ownership_from_proposal(&base);
         ownership.accepted_transaction_hashes = vec![Hash::from(entrypoint_hash)];
-        let replay = ownership
-            .compute_replay_hashes()
-            .expect("restart receipt replay material");
-        ownership.subject_hash = replay.subject_hash;
-        ownership.payload_ownership_hash = replay.payload_ownership_hash;
-        ownership.rbc_instance_hash = replay.rbc_instance_hash;
-        ownership.lane_block_descriptor_hash = Some(replay.lane_block_descriptor_hash);
+        refresh_ownership_replay_hashes(&mut ownership, "restart receipt replay material");
 
         let header = BlockHeader::new(
             NonZeroU64::new(adapter.context.height).expect("non-zero fixture height"),
@@ -20518,17 +19784,10 @@ pub(super) mod tests {
         lane_id: LaneId,
         dataspace_id: DataSpaceId,
     ) -> (SignedBlock, LaneBlockProposalV1) {
-        let transaction_key = KeyPair::try_from_seed(
-            vec![u8::try_from(view).unwrap_or(u8::MAX).wrapping_add(0x40); 32],
-            Algorithm::Ed25519,
-        )
-        .expect("deterministic candidate transaction key");
-        let transaction = TransactionBuilder::new(
+        let (transaction, _) = empty_signed_transaction(
             adapter.context.chain_id.clone(),
-            AccountId::new(transaction_key.public_key().clone()),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(transaction_key.private_key());
+            u8::try_from(view).unwrap_or(u8::MAX).wrapping_add(0x40),
+        );
         let entrypoint_hash = transaction.hash_as_entrypoint();
         let leader_index =
             usize::try_from(adapter.context.leader(view)).expect("global leader index fits usize");
@@ -20575,6 +19834,121 @@ pub(super) mod tests {
             .expect("planned ownership reconstructs a proposal");
         assert_eq!(proposal.proposal_hash, plan.proposals[0].proposal_hash);
         (block, proposal)
+    }
+
+    struct AutonomousPayloadFixture {
+        block: SignedBlock,
+        proposal: LaneBlockProposalV1,
+        entrypoint: TransactionEntrypoint,
+        routing_plan: RoutingPlan,
+        payload: LaneExecutablePayloadV1,
+        producer: PeerId,
+    }
+
+    fn autonomous_payload_fixture(
+        adapter: &V2LaneWorkAdapter,
+        keys: &[KeyPair],
+        hint_free: bool,
+        queue_binding_domain: &[u8],
+        reservation_owner_domain: &[u8],
+    ) -> AutonomousPayloadFixture {
+        let (block, mut proposal) = planned_lane_candidate_block_at_view(adapter, keys, 0);
+        if hint_free {
+            proposal.payload_block_hint = None;
+        }
+        autonomous_payload_from_candidate(
+            adapter,
+            keys,
+            block,
+            proposal,
+            queue_binding_domain,
+            reservation_owner_domain,
+        )
+    }
+
+    fn autonomous_payload_from_candidate(
+        adapter: &V2LaneWorkAdapter,
+        keys: &[KeyPair],
+        block: SignedBlock,
+        proposal: LaneBlockProposalV1,
+        queue_binding_domain: &[u8],
+        reservation_owner_domain: &[u8],
+    ) -> AutonomousPayloadFixture {
+        let entrypoint = block
+            .external_entrypoints_cloned()
+            .next()
+            .expect("planned autonomous entrypoint");
+        let accepted = crate::tx::AcceptedTransaction::new_unchecked_entrypoint(
+            std::borrow::Cow::Owned(entrypoint.clone()),
+        );
+        let routing_plan = RoutingPlan::single(RoutingDecision::new(
+            proposal.descriptor.lane_id,
+            proposal.descriptor.dataspace_id,
+        ));
+        let mut reservation = crate::queue::LaneQueueReservationKeyV2 {
+            version: crate::queue::LaneQueueReservationKeyV2::VERSION,
+            signed_transaction_hash: accepted.hash(),
+            entrypoint_hash: entrypoint.hash(),
+            queue_plan_admission_binding_hash: Hash::new(queue_binding_domain),
+            routing_plan_digest: routing_plan.digest(),
+            coordinator_leg: routing_plan.coordinator_leg(),
+            lane_id: proposal.descriptor.lane_id,
+            dataspace_id: proposal.descriptor.dataspace_id,
+            lane_incarnation: proposal.descriptor.lane_incarnation,
+            proposal_height: proposal.descriptor.proposal_height,
+            lane_block_height: proposal.descriptor.lane_block_height,
+            lane_block_view: proposal.descriptor.lane_block_view,
+            reservation_owner_hash: Hash::new(reservation_owner_domain),
+            proposal_identity_hash: proposal.proposal_hash,
+        };
+        let producer = adapter
+            .expected_autonomous_lane_author(&proposal)
+            .expect("deterministic autonomous producer")
+            .clone();
+        bind_canonical_autonomous_reservation_identity(
+            adapter,
+            &proposal,
+            &producer,
+            &mut reservation,
+        );
+        let producer_key = keys
+            .iter()
+            .find(|key| key.public_key() == producer.public_key())
+            .expect("autonomous producer key");
+        let payload = LaneExecutablePayloadV1::new_signed_with_reservations(
+            adapter.native_chain_id_hash(),
+            adapter.context.epoch,
+            proposal.clone(),
+            vec![entrypoint.clone()],
+            vec![reservation],
+            vec![routing_plan.clone()],
+            vec![None],
+            producer.clone(),
+            producer_key.private_key(),
+        )
+        .expect("signed autonomous payload");
+        AutonomousPayloadFixture {
+            block,
+            proposal,
+            entrypoint,
+            routing_plan,
+            payload,
+            producer,
+        }
+    }
+
+    fn accept_autonomous_payload(
+        adapter: &mut V2LaneWorkAdapter,
+        payload: LaneExecutablePayloadV1,
+        producer: PeerId,
+        view: wire::View,
+    ) -> V2LaneIngressOutcome {
+        accept_lane_message_from(
+            adapter,
+            BlockMessage::LaneExecutablePayload(payload),
+            producer,
+            view,
+        )
     }
 
     fn store_canonical_anchor(
@@ -20695,16 +20069,13 @@ pub(super) mod tests {
         );
         let mut ownership = ownership_from_proposal(&base);
         ownership.accepted_transaction_hashes = vec![Hash::from(body.tx_entrypoint_hash)];
-        let replay = ownership
-            .compute_replay_hashes()
-            .expect("fixture native AMX ownership replay material");
-        ownership.subject_hash = replay.subject_hash;
-        ownership.payload_ownership_hash = replay.payload_ownership_hash;
-        ownership.rbc_instance_hash = replay.rbc_instance_hash;
-        ownership.lane_block_descriptor_hash = Some(replay.lane_block_descriptor_hash);
+        refresh_ownership_replay_hashes(
+            &mut ownership,
+            "fixture native AMX ownership replay material",
+        );
         let proposal = proposal_from_ownership(
             &ownership,
-            HashOf::from_untyped_unchecked(Hash::new(b"native-amx-test-proposal-hint")),
+            test_block_hash(b"native-amx-test-proposal-hint"),
         )
         .expect("fixture native AMX proposal");
         body.coordinator_proposal_hash = proposal.proposal_hash;
@@ -20801,17 +20172,13 @@ pub(super) mod tests {
         coordinator_ownership.previous_lane_block_descriptor_hash = coordinator_predecessor_hash;
         coordinator_ownership.accepted_transaction_hashes =
             vec![Hash::from(body.tx_entrypoint_hash)];
-        let coordinator_replay = coordinator_ownership
-            .compute_replay_hashes()
-            .expect("fixture coordinator ownership replay material");
-        coordinator_ownership.subject_hash = coordinator_replay.subject_hash;
-        coordinator_ownership.payload_ownership_hash = coordinator_replay.payload_ownership_hash;
-        coordinator_ownership.rbc_instance_hash = coordinator_replay.rbc_instance_hash;
-        coordinator_ownership.lane_block_descriptor_hash =
-            Some(coordinator_replay.lane_block_descriptor_hash);
+        refresh_ownership_replay_hashes(
+            &mut coordinator_ownership,
+            "fixture coordinator ownership replay material",
+        );
         let coordinator_proposal = proposal_from_ownership(
             &coordinator_ownership,
-            HashOf::from_untyped_unchecked(Hash::new(b"native-amx-coordinator-successor-hint")),
+            test_block_hash(b"native-amx-coordinator-successor-hint"),
         )
         .expect("fixture coordinator successor proposal");
         body.coordinator_proposal_hash = coordinator_proposal.proposal_hash;
@@ -20854,17 +20221,8 @@ pub(super) mod tests {
         body: NativeAmxAttestationBodyV2,
         keys: &[KeyPair],
     ) -> iroha_data_model::block::consensus::NativeAmxAttestationQcV2 {
-        let validators = keys
-            .iter()
-            .map(|key| PeerId::new(key.public_key().clone()))
-            .collect::<Vec<_>>();
-        let validator_pops = keys
-            .iter()
-            .map(|key| {
-                iroha_crypto::bls_normal_pop_prove(key.private_key())
-                    .expect("derive Native recovery fixture validator PoP")
-            })
-            .collect::<Vec<_>>();
+        let validators = keys.iter().map(peer_for_key).collect::<Vec<_>>();
+        let validator_pops = bls_pops(keys);
         let votes = keys
             .iter()
             .map(|key| {
@@ -20872,7 +20230,7 @@ pub(super) mod tests {
                     .expect("sign Native recovery fixture attestation");
                 NativeAmxVoteV2 {
                     body,
-                    signer: PeerId::new(key.public_key().clone()),
+                    signer: peer_for_key(key),
                     bls_signature: signature.payload().to_vec(),
                 }
             })
@@ -20888,11 +20246,38 @@ pub(super) mod tests {
         .expect("aggregate Native recovery fixture QC")
     }
 
+    fn native_guard_record_count(adapter: &V2LaneWorkAdapter) -> usize {
+        usize::try_from(
+            adapter
+                .native_signing_guard
+                .as_ref()
+                .expect("validator has durable Native AMX guard")
+                .record_count_for_test(),
+        )
+        .expect("Native AMX guard record count fits usize")
+    }
+
+    fn native_request_route(
+        adapter: &V2LaneWorkAdapter,
+        view: wire::View,
+    ) -> (PeerId, NetworkReplyRouteTestFixture, NetworkReplyRoute) {
+        let leader = usize::try_from(adapter.context.leader(view))
+            .ok()
+            .and_then(|index| adapter.context.roster.get(index))
+            .expect("fixture view has a leader")
+            .validator
+            .clone();
+        let relay = height_context_validator_set(&adapter.context)
+            .into_iter()
+            .find(|peer| peer != &leader)
+            .expect("fixture has a distinct authenticated relay");
+        let mut routes = NetworkReplyRouteTestFixture::new(relay);
+        let route = routes.mint(leader.clone());
+        (leader, routes, route)
+    }
+
     fn coordinator_proposal(adapter: &V2LaneWorkAdapter, keys: &[KeyPair]) -> LaneBlockProposalV1 {
-        let validator_set = keys
-            .iter()
-            .map(|key| PeerId::new(key.public_key().clone()))
-            .collect::<Vec<_>>();
+        let validator_set = keys.iter().map(peer_for_key).collect::<Vec<_>>();
         let mut descriptor = LaneBlockDescriptorV1 {
             lane_id: LaneId::new(1),
             dataspace_id: DataSpaceId::new(7),
@@ -21001,11 +20386,7 @@ pub(super) mod tests {
             "rejected context drift must not become volatile signing authority"
         );
         assert_eq!(
-            adapter
-                .native_signing_guard
-                .as_ref()
-                .expect("validator has durable Native AMX guard")
-                .record_count_for_test(),
+            native_guard_record_count(&adapter),
             0,
             "context drift must be rejected before any durable claim is recorded"
         );
@@ -21017,56 +20398,25 @@ pub(super) mod tests {
         adapter
             .sign_native_vote_once(exact, 0)
             .expect("the exact body remains signable under its authoritative active view");
-        assert_eq!(
-            adapter
-                .native_signing_guard
-                .as_ref()
-                .expect("validator has durable Native AMX guard")
-                .record_count_for_test(),
-            1
-        );
+        assert_eq!(native_guard_record_count(&adapter), 1);
     }
 
     #[test]
     fn native_amx_request_rejects_inactive_reply_route_before_signing() {
         let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
         let request = native_request(&adapter, &keys);
-        let leader = usize::try_from(adapter.context.leader(request.body.round.view))
-            .ok()
-            .and_then(|index| adapter.context.roster.get(index))
-            .expect("fixture view has a leader")
-            .validator
-            .clone();
-        let relay = adapter
-            .context
-            .roster
-            .iter()
-            .map(|entry| entry.validator.clone())
-            .find(|peer| peer != &leader)
-            .expect("fixture has a distinct authenticated relay");
-        let mut routes = NetworkReplyRouteTestFixture::new(relay);
-        let route = routes.mint(leader.clone());
+        let (leader, routes, route) = native_request_route(&adapter, request.body.round.view);
         assert!(routes.retire(&route));
 
-        assert_eq!(
-            adapter.accept_native_amx(
-                leader,
-                Some(route),
-                NativeAmxMessage::PrepareRequest(request),
-                0,
-            ),
-            V2LaneIngressOutcome::Rejected
-        );
+        assert_rejected(adapter.accept_native_amx(
+            leader,
+            Some(route),
+            NativeAmxMessage::PrepareRequest(request),
+            0,
+        ));
         assert!(adapter.local_native_claims.is_empty());
         assert!(adapter.drain_effects(usize::MAX).is_empty());
-        assert_eq!(
-            adapter
-                .native_signing_guard
-                .as_ref()
-                .expect("validator has durable Native AMX guard")
-                .record_count_for_test(),
-            0
-        );
+        assert_eq!(native_guard_record_count(&adapter), 0);
     }
 
     #[test]
@@ -21140,38 +20490,19 @@ pub(super) mod tests {
             "the production signing boundary must retain and reject the forged proposal"
         );
 
-        let leader = usize::try_from(adapter.context.leader(forged.body.round.view))
-            .ok()
-            .and_then(|index| adapter.context.roster.get(index))
-            .expect("fixture view has a leader")
-            .validator
-            .clone();
-        let relay = adapter
-            .context
-            .roster
-            .iter()
-            .map(|entry| entry.validator.clone())
-            .find(|peer| peer != &leader)
-            .expect("fixture has a distinct authenticated relay");
-        let mut routes = NetworkReplyRouteTestFixture::new(relay);
-        let route = routes.mint(leader.clone());
-        assert_eq!(
+        let (leader, _routes, route) = native_request_route(&adapter, forged.body.round.view);
+        assert_rejected_with(
             adapter.accept_native_amx(
                 leader,
                 Some(route),
                 NativeAmxMessage::PrepareRequest(forged),
                 0,
             ),
-            V2LaneIngressOutcome::Rejected,
-            "request admission must use the exact production signing predicate"
+            "request admission must use the exact production signing predicate",
         );
         assert!(adapter.local_native_claims.is_empty());
         assert_eq!(
-            adapter
-                .native_signing_guard
-                .as_ref()
-                .expect("validator has durable Native AMX guard")
-                .record_count_for_test(),
+            native_guard_record_count(&adapter),
             0,
             "a forged predecessor must be rejected before durable authority is recorded"
         );
@@ -21308,11 +20639,7 @@ pub(super) mod tests {
             .expect("an exact retransmission is idempotently signable");
         assert_eq!(first, retransmission);
         assert_eq!(
-            adapter
-                .native_signing_guard
-                .as_ref()
-                .expect("validator has durable Native AMX guard")
-                .record_count_for_test(),
+            native_guard_record_count(&adapter),
             1,
             "the exact retransmission must reuse one durable signing decision"
         );
@@ -21339,14 +20666,7 @@ pub(super) mod tests {
             adapter.sign_native_vote_once(commit, 0).is_some(),
             "Prepare and Commit are distinct durable claims"
         );
-        assert_eq!(
-            adapter
-                .native_signing_guard
-                .as_ref()
-                .expect("validator has durable Native AMX guard")
-                .record_count_for_test(),
-            2
-        );
+        assert_eq!(native_guard_record_count(&adapter), 2);
     }
 
     #[test]
@@ -21359,27 +20679,7 @@ pub(super) mod tests {
             .sign_native_request_once(&request, 0)
             .expect("first full request is durably signable");
 
-        let context = adapter.context.clone();
-        let local_peer = adapter.local_peer.clone();
-        let key_pair = adapter.key_pair.clone();
-        let state = Arc::clone(&adapter.state);
-        let kura = Arc::clone(&adapter.kura);
-        let limits = adapter.limits;
-        drop(adapter);
-
-        let mut reopened = V2LaneWorkAdapter::new_with_output_guard(
-            context,
-            local_peer,
-            key_pair,
-            true,
-            state,
-            kura,
-            limits,
-            None,
-            None,
-            ConsensusOutputGuard::isolated(),
-        )
-        .expect("reopen adapter against the exact durable height context");
+        let mut reopened = reopen_adapter(adapter);
         assert_eq!(
             reopened
                 .sign_native_request_once(&request, 0)
@@ -21400,14 +20700,7 @@ pub(super) mod tests {
             reopened.sign_native_request_once(&conflicting, 0).is_none(),
             "the reopened production signer must reject a conflicting durable claim"
         );
-        assert_eq!(
-            reopened
-                .native_signing_guard
-                .as_ref()
-                .expect("reopened validator has durable guard")
-                .record_count_for_test(),
-            1
-        );
+        assert_eq!(native_guard_record_count(&reopened), 1);
     }
 
     #[test]
@@ -21459,29 +20752,8 @@ pub(super) mod tests {
             global_view
         );
 
-        let round = wire::ConsensusRound {
-            context_id: adapter.context.id(),
-            height: adapter.context.height,
-            view: global_view,
-        };
-        adapter
-            .planned_lane_proposals
-            .insert(round, vec![proposal.clone()]);
-        assert_eq!(
-            adapter.bind_local_candidate(round, block.hash()),
-            V2LaneIngressOutcome::Inserted,
-            "the rotated global leader must bind a fresh lane-local proposal"
-        );
-        let (locked_round, locked_subject) = global_lock_for_block(&adapter, &block);
-        assert_eq!(
-            adapter.mark_global_body_locked(locked_round, locked_subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
-        assert_ne!(
-            adapter.bind_locked_global_body(&block),
-            V2LaneIngressOutcome::Rejected,
-            "the exact locked body keeps its global view independently of the lane-local view"
-        );
+        bind_local_planned_candidate(&mut adapter, &block, &proposal, global_view);
+        let _ = lock_and_bind_global_body(&mut adapter, &block);
 
         let expected_hint = proposal
             .payload_block_hint
@@ -21503,10 +20775,9 @@ pub(super) mod tests {
         let forged_sender = adapter.context.roster[forged_sender_index]
             .validator
             .clone();
-        assert_eq!(
+        assert_rejected_with(
             adapter.insert_lane_proposal(tampered, Some(&forged_sender), false, global_view),
-            V2LaneIngressOutcome::Rejected,
-            "an advisory hint must exactly match the authenticated locked-body binding"
+            "an advisory hint must exactly match the authenticated locked-body binding",
         );
     }
 
@@ -21554,40 +20825,10 @@ pub(super) mod tests {
             global_view
         );
 
-        let round = wire::ConsensusRound {
-            context_id: adapter.context.id(),
-            height: adapter.context.height,
-            view: global_view,
-        };
-        adapter
-            .planned_lane_proposals
-            .insert(round, vec![proposal.clone()]);
-        assert_eq!(
-            adapter.bind_local_candidate(round, block.hash()),
-            V2LaneIngressOutcome::Inserted,
-            "the global leader may bind work authored by the independent lane rotation"
-        );
-        let (locked_round, locked_subject) = global_lock_for_block(&adapter, &block);
-        assert_eq!(
-            adapter.mark_global_body_locked(locked_round, locked_subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
-        assert_ne!(
-            adapter.bind_locked_global_body(&block),
-            V2LaneIngressOutcome::Rejected,
-            "the exact global lock must not require the independent lane author to be its leader"
-        );
+        bind_local_planned_candidate(&mut adapter, &block, &proposal, global_view);
+        let _ = lock_and_bind_global_body(&mut adapter, &block);
 
-        adapter
-            .kura
-            .store_block(block.clone())
-            .expect("persist exact enabled-Nexus recovery body");
-        assert!(canonical_v2_lane_payload_matches_kura(
-            adapter.state.as_ref(),
-            adapter.kura.as_ref(),
-            &adapter.context,
-            &block,
-        ));
+        store_canonical_recovery_body(&adapter, &block);
     }
 
     #[test]
@@ -21597,17 +20838,7 @@ pub(super) mod tests {
         let (block, proposal) = planned_lane_candidate_block_at_view(&adapter, &keys, global_view);
         assert_eq!(block.header().view_change_index(), global_view);
         assert_eq!(proposal.descriptor.lane_block_view, 0);
-        adapter
-            .kura
-            .store_block(block.clone())
-            .expect("persist planner-produced canonical recovery body");
-
-        assert!(canonical_v2_lane_payload_matches_kura(
-            adapter.state.as_ref(),
-            adapter.kura.as_ref(),
-            &adapter.context,
-            &block,
-        ));
+        store_canonical_recovery_body(&adapter, &block);
         assert!(
             adapter.canonical_anchor_for_proposal(&proposal).is_some(),
             "the exact ownership/header global view must authenticate the lane-local proposal"
@@ -21624,13 +20855,10 @@ pub(super) mod tests {
             .lane_payload_ownerships[0]
             .clone();
         ownership.lane_block_view = 1;
-        let replay = ownership
-            .compute_replay_hashes()
-            .expect("nonzero lane-view ownership replay material recomputes");
-        ownership.subject_hash = replay.subject_hash;
-        ownership.payload_ownership_hash = replay.payload_ownership_hash;
-        ownership.rbc_instance_hash = replay.rbc_instance_hash;
-        ownership.lane_block_descriptor_hash = Some(replay.lane_block_descriptor_hash);
+        refresh_ownership_replay_hashes(
+            &mut ownership,
+            "nonzero lane-view ownership replay material recomputes",
+        );
         ownership
             .validate_replay_material()
             .expect("nonzero lane-view fixture must not rely on stale replay hashes");
@@ -21664,18 +20892,7 @@ pub(super) mod tests {
 
         let (block_zero, proposal_at_view_zero) =
             planned_lane_candidate_block_at_view(&adapter, &keys, 0);
-        let round_zero = wire::ConsensusRound {
-            context_id: adapter.context.id(),
-            height: adapter.context.height,
-            view: 0,
-        };
-        adapter
-            .planned_lane_proposals
-            .insert(round_zero, vec![proposal_at_view_zero.clone()]);
-        assert_eq!(
-            adapter.bind_local_candidate(round_zero, block_zero.hash()),
-            V2LaneIngressOutcome::Inserted
-        );
+        bind_local_planned_candidate(&mut adapter, &block_zero, &proposal_at_view_zero, 0);
         adapter
             .schedule_retransmission()
             .expect("schedule pre-lock retransmission");
@@ -21700,34 +20917,22 @@ pub(super) mod tests {
             later_view,
             "a full global-leader rotation must not advance the fresh lane-local view"
         );
-        let later_round = wire::ConsensusRound {
-            context_id: adapter.context.id(),
-            height: adapter.context.height,
-            view: later_view,
-        };
-        adapter
-            .planned_lane_proposals
-            .insert(later_round, vec![proposal_at_later_view.clone()]);
-        assert_eq!(
-            adapter.bind_local_candidate(later_round, later_block.hash()),
-            V2LaneIngressOutcome::Inserted,
-            "a later global view must remain free to replan before any PrepareQC lock"
+        bind_local_planned_candidate(
+            &mut adapter,
+            &later_block,
+            &proposal_at_later_view,
+            later_view,
         );
 
-        assert_eq!(
+        assert_rejected_with(
             adapter.bind_locked_global_body(&block_zero),
-            V2LaneIngressOutcome::Rejected,
-            "a validated body alone is insufficient without the reducer lock"
+            "a validated body alone is insufficient without the reducer lock",
         );
         let (locked_round, locked_subject) = global_lock_for_block(&adapter, &later_block);
-        assert_eq!(
-            adapter.mark_global_body_locked(locked_round, locked_subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
-        assert_eq!(
+        assert_global_lock_inserted(adapter.mark_global_body_locked(locked_round, locked_subject));
+        assert_rejected_with(
             adapter.bind_locked_global_body(&block_zero),
-            V2LaneIngressOutcome::Rejected,
-            "a stale body must not satisfy the exact locked subject"
+            "a stale body must not satisfy the exact locked subject",
         );
         adapter
             .schedule_retransmission()
@@ -21737,9 +20942,9 @@ pub(super) mod tests {
             "the lock without its exact durable body must not release lane work"
         );
 
-        assert_ne!(
+        assert_not_rejected(
             adapter.bind_locked_global_body(&later_block),
-            V2LaneIngressOutcome::Rejected
+            "ingress was unexpectedly rejected",
         );
         let effects = adapter.drain_effects(usize::MAX);
         assert!(effects.iter().any(|effect| matches!(
@@ -21786,17 +20991,13 @@ pub(super) mod tests {
             height,
             view,
         };
-        assert_eq!(
+        assert_session_inserted(
             adapter
                 .lane_sessions
                 .insert_proposal(losing_proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
         );
 
-        assert_eq!(
-            adapter.mark_global_body_locked(round(0), subject_a),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
+        assert_global_lock_inserted(adapter.mark_global_body_locked(round(0), subject_a));
         assert_eq!(
             adapter.mark_global_body_locked(round(0), subject_a),
             Ok(GlobalBodyLockOutcome::Duplicate)
@@ -21824,10 +21025,7 @@ pub(super) mod tests {
                 proposal_block_hash: block_hash,
             },
         );
-        assert_eq!(
-            adapter.mark_global_body_locked(round(1), subject_b),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
+        assert_global_lock_inserted(adapter.mark_global_body_locked(round(1), subject_b));
         assert_eq!(
             adapter.globally_locked_body,
             Some(GlobalBodyLock {
@@ -21855,44 +21053,22 @@ pub(super) mod tests {
 
     #[test]
     fn superseded_commit_protected_lane_session_cannot_retransmit() {
-        let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let (block, proposal) = planned_lane_candidate_block_at_view(&adapter, &keys, 0);
-        let (locked_round, locked_subject) = global_lock_for_block(&adapter, &block);
-        assert_eq!(
-            adapter.mark_global_body_locked(locked_round, locked_subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
-        assert_ne!(
-            adapter.bind_locked_global_body(&block),
-            V2LaneIngressOutcome::Rejected
-        );
-        assert_eq!(
-            adapter.lane_sessions.insert_qc_with_pops(
-                lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare),
-                &lane_signer_pops(&keys),
-            ),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        let (mut adapter, keys, proposal, locked_round, locked_subject) = locked_lane_fixture();
+        assert_session_inserted(adapter.lane_sessions.insert_qc_with_pops(
+            lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare),
+            &lane_signer_pops(&keys),
+        ));
         let commit_vote = signed_lane_vote(&proposal, CertPhase::Commit, &keys[0]);
-        assert_eq!(
-            adapter.lane_sessions.insert_vote(commit_vote, None),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        assert_session_inserted(adapter.lane_sessions.insert_vote(commit_vote, None));
 
-        let replacement_round = wire::ConsensusRound {
-            view: locked_round.view + 1,
-            ..locked_round
-        };
+        let replacement_round = test_consensus_round(&adapter.context, locked_round.view + 1);
         let replacement_subject = wire::BlockSubject {
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(
-                b"replacement global carrier block hash",
-            )),
+            block_hash: test_block_hash(b"replacement global carrier block hash"),
             payload_hash: Hash::new(b"replacement global carrier payload"),
             ..locked_subject
         };
-        assert_eq!(
+        assert_global_lock_inserted(
             adapter.mark_global_body_locked(replacement_round, replacement_subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
         );
         assert!(
             adapter.lane_sessions.contains_proposal(&proposal),
@@ -21929,34 +21105,11 @@ pub(super) mod tests {
 
     #[test]
     fn decision_cleanup_fairly_reconstructs_completed_commit_qc_fanout() {
-        let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let (block, proposal) = planned_lane_candidate_block_at_view(&adapter, &keys, 0);
-        let (locked_round, locked_subject) = global_lock_for_block(&adapter, &block);
-        assert_eq!(
-            adapter.mark_global_body_locked(locked_round, locked_subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
-        assert_ne!(
-            adapter.bind_locked_global_body(&block),
-            V2LaneIngressOutcome::Rejected
-        );
+        let (mut adapter, keys, proposal, locked_round, locked_subject) = locked_lane_fixture();
         let _ = adapter.drain_effects(usize::MAX);
         adapter.limits.effect_capacity = NonZeroUsize::new(1).expect("non-zero capacity");
 
-        assert_eq!(
-            adapter.insert_lane_qc(
-                lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare),
-                locked_round.view,
-            ),
-            V2LaneIngressOutcome::Inserted
-        );
-        assert_eq!(
-            adapter.insert_lane_qc(
-                lane_qc_for_phase(&proposal, &keys, CertPhase::Commit),
-                locked_round.view,
-            ),
-            V2LaneIngressOutcome::Inserted
-        );
+        insert_lane_qcs(&mut adapter, &proposal, &keys, locked_round.view);
         adapter.drive_lane_sessions();
         assert!(adapter.has_pending_committed_output_handoff());
 
@@ -22005,24 +21158,25 @@ pub(super) mod tests {
         assert!(!adapter.has_pending_committed_output_handoff());
     }
 
-    #[test]
-    fn durable_lane_certificate_is_one_atomic_kura_backed_response() {
+    fn durable_lane_response_fixture() -> (
+        V2LaneWorkAdapter,
+        LaneBlockProposalV1,
+        CommittedLaneBlockSession,
+        PeerId,
+    ) {
         let (mut adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 1);
         let (_, proposal) = globally_anchored_lane_block_fixture(&adapter, &keys);
-        let session = CommittedLaneBlockSession {
-            proposal: proposal.clone(),
-            prepare_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Commit),
-        };
-        let pops = adapter.pops_for_lane_session(&session);
+        let session = committed_lane_session_fixture(&proposal, &keys);
         adapter
             .kura
-            .persist_committed_lane_block_session(&session, &pops)
+            .persist_committed_lane_block_session(
+                &session,
+                &adapter.pops_for_lane_session(&session),
+            )
             .expect("persist the authoritative recovery source");
         adapter.effects.clear();
         adapter.effect_keys.clear();
         adapter.lane_sessions = LaneBlockSessionCache::new(adapter.limits.session_capacity.get());
-
         let requester = session
             .commit_qc
             .validator_set
@@ -22030,24 +21184,23 @@ pub(super) mod tests {
             .find(|peer| *peer != &adapter.local_peer)
             .cloned()
             .expect("fixture has a remote committee member");
-        assert_eq!(
-            adapter.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneBlockProposal(proposal.clone()),
-                    Some(requester.clone()),
-                ),
+        (adapter, proposal, session, requester)
+    }
+
+    #[test]
+    fn durable_lane_certificate_is_one_atomic_kura_backed_response() {
+        let (mut adapter, proposal, session, requester) = durable_lane_response_fixture();
+        assert_rejected_with(
+            accept_lane_message_from(
+                &mut adapter,
+                BlockMessage::LaneBlockProposal(proposal.clone()),
+                requester.clone(),
                 0,
             ),
-            V2LaneIngressOutcome::Rejected,
-            "a durable response must never fall back to topology without an exact request route"
+            "a durable response must never fall back to topology without an exact request route",
         );
         assert!(adapter.drain_effects(usize::MAX).is_empty());
-        let relay = PeerId::new(
-            KeyPair::try_from_seed(vec![0xD6; 32], Algorithm::BlsNormal)
-                .expect("relay key")
-                .public_key()
-                .clone(),
-        );
+        let relay = deterministic_bls_peer(0xD6);
         assert_ne!(relay, requester);
         let mut routes = NetworkReplyRouteTestFixture::new(relay.clone());
         let cancelled_route = routes.mint(requester.clone());
@@ -22063,7 +21216,7 @@ pub(super) mod tests {
         ));
         assert!(adapter.drain_effects(usize::MAX).is_empty());
         let reply_route = routes.mint(requester.clone());
-        assert_eq!(
+        assert_inserted(
             adapter.accept_lane_message(
                 InboundBlockMessage::try_from_transport_with_reply_route(
                     BlockMessage::LaneBlockProposal(proposal.clone()),
@@ -22074,7 +21227,6 @@ pub(super) mod tests {
                 .expect("active durable request route"),
                 0,
             ),
-            V2LaneIngressOutcome::Inserted
         );
         let effects = adapter.drain_effects(usize::MAX);
         assert_eq!(
@@ -22102,31 +21254,9 @@ pub(super) mod tests {
 
     #[test]
     fn durable_lane_certificate_coalescing_preserves_alternate_ingress_owners() {
-        let (mut adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 1);
-        let (_, proposal) = globally_anchored_lane_block_fixture(&adapter, &keys);
-        let session = CommittedLaneBlockSession {
-            proposal: proposal.clone(),
-            prepare_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Commit),
-        };
-        let pops = adapter.pops_for_lane_session(&session);
-        adapter
-            .kura
-            .persist_committed_lane_block_session(&session, &pops)
-            .expect("persist the authoritative recovery source");
-        adapter.effects.clear();
-        adapter.effect_keys.clear();
-        adapter.lane_sessions = LaneBlockSessionCache::new(adapter.limits.session_capacity.get());
-
-        let requester = session
-            .commit_qc
-            .validator_set
-            .iter()
-            .find(|peer| *peer != &adapter.local_peer)
-            .cloned()
-            .expect("fixture has a remote committee member");
-        let hub_a = PeerId::new(KeyPair::random().public_key().clone());
-        let hub_b = PeerId::new(KeyPair::random().public_key().clone());
+        let (mut adapter, proposal, session, requester) = durable_lane_response_fixture();
+        let hub_a = random_peer();
+        let hub_b = random_peer();
         let mut route_fixture =
             NetworkReplyRouteTestFixture::with_source_capacity(hub_a.clone(), 2);
         let route_a = route_fixture.mint_via(requester.clone(), hub_a.clone());
@@ -22143,13 +21273,11 @@ pub(super) mod tests {
             )
         };
 
-        assert_eq!(
+        assert_inserted(
             adapter.accept_lane_message_with_ingress_ownership(admitted(hub_a, route_a.clone()), 0),
-            V2LaneIngressOutcome::Inserted
         );
-        assert_eq!(
+        assert_inserted(
             adapter.accept_lane_message_with_ingress_ownership(admitted(hub_b, route_b.clone()), 0),
-            V2LaneIngressOutcome::Inserted
         );
         let effect = adapter
             .drain_effects(1)
@@ -22187,8 +21315,8 @@ pub(super) mod tests {
         assert_eq!(ownership.admission_count, 2);
         assert!(ownership.matches_reply_routes(Some(&reply_routes)));
 
-        let hub_c = PeerId::new(KeyPair::random().public_key().clone());
-        let hub_d = PeerId::new(KeyPair::random().public_key().clone());
+        let hub_c = random_peer();
+        let hub_d = random_peer();
         let route_c = route_fixture.mint_via(requester.clone(), hub_c.clone());
         let route_d = route_fixture.mint_via(requester.clone(), hub_d.clone());
         let race_effect = |via: PeerId, route: NetworkReplyRoute| {
@@ -22206,10 +21334,11 @@ pub(super) mod tests {
         };
         let mut queued = race_effect(hub_c, route_c.clone());
         let candidate = race_effect(hub_d, route_d.clone());
+        let mut retire_source_c = || assert!(route_fixture.retire(&route_c));
         assert!(merge_lane_work_effect_reply_routes_after_route_merge(
             &mut queued,
             &candidate,
-            || assert!(route_fixture.retire(&route_c))
+            Some(&mut retire_source_c),
         ));
         let V2LaneWorkEffect::PostDurableLaneCertificate {
             reply_routes: Some(mut race_routes),
@@ -22258,11 +21387,8 @@ pub(super) mod tests {
     #[test]
     fn durable_lane_certificate_serves_rotated_validator_after_pressure() {
         let (mut adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 1);
-        let requester = adapter
-            .context
-            .roster
-            .iter()
-            .map(|entry| entry.validator.clone())
+        let requester = height_context_validator_set(&adapter.context)
+            .into_iter()
             .find(|peer| peer != &adapter.local_peer)
             .expect("fixture has a remote current validator");
         let historical_keys = keys
@@ -22284,11 +21410,7 @@ pub(super) mod tests {
             1,
         );
         let proposal = store_canonical_anchor(&adapter, &proposal, &historical_keys[0]);
-        let session = CommittedLaneBlockSession {
-            proposal: proposal.clone(),
-            prepare_qc: lane_qc_for_phase(&proposal, &historical_keys, CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&proposal, &historical_keys, CertPhase::Commit),
-        };
+        let session = committed_lane_session_fixture(&proposal, &historical_keys);
         assert!(!session.commit_qc.validator_set.contains(&requester));
         let pops = adapter.pops_for_lane_session(&session);
         adapter
@@ -22305,7 +21427,7 @@ pub(super) mod tests {
         let mut routes = NetworkReplyRouteTestFixture::new(requester.clone());
         let requester_route = routes.mint(requester.clone());
 
-        assert_eq!(
+        assert_duplicate_with(
             adapter.accept_lane_message(
                 InboundBlockMessage::try_from_transport_with_reply_route(
                     BlockMessage::LaneBlockProposal(proposal.clone()),
@@ -22316,20 +21438,14 @@ pub(super) mod tests {
                 .expect("active historical request route"),
                 0,
             ),
-            V2LaneIngressOutcome::Duplicate,
-            "a full response slot must leave reconstruction at the requester's exact proposal"
+            "a full response slot must leave reconstruction at the requester's exact proposal",
         );
         let _ = adapter.drain_effects(1);
 
-        let unauthorized = PeerId::new(
-            KeyPair::try_from_seed(vec![0xE7; 32], Algorithm::BlsNormal)
-                .expect("outsider key")
-                .public_key()
-                .clone(),
-        );
+        let unauthorized = deterministic_bls_peer(0xE7);
         let mut unauthorized_routes = NetworkReplyRouteTestFixture::new(unauthorized.clone());
         let unauthorized_route = unauthorized_routes.mint(unauthorized.clone());
-        assert_eq!(
+        assert_rejected_with(
             adapter.accept_lane_message(
                 InboundBlockMessage::try_from_transport_with_reply_route(
                     BlockMessage::LaneBlockProposal(proposal.clone()),
@@ -22340,10 +21456,9 @@ pub(super) mod tests {
                 .expect("active unauthorized route reaches consensus validation"),
                 0,
             ),
-            V2LaneIngressOutcome::Rejected,
-            "an authenticated transport identity outside both canonical rosters is unauthorized"
+            "an authenticated transport identity outside both canonical rosters is unauthorized",
         );
-        assert_eq!(
+        assert_inserted_with(
             adapter.accept_lane_message(
                 InboundBlockMessage::try_from_transport_with_reply_route(
                     BlockMessage::LaneBlockProposal(proposal.clone()),
@@ -22354,8 +21469,7 @@ pub(super) mod tests {
                 .expect("active retried request route"),
                 0,
             ),
-            V2LaneIngressOutcome::Inserted,
-            "the durable request must reconstruct the atomic response after capacity opens"
+            "the durable request must reconstruct the atomic response after capacity opens",
         );
         assert!(matches!(
             adapter.drain_effects(1).as_slice(),
@@ -22375,17 +21489,7 @@ pub(super) mod tests {
 
     #[test]
     fn decided_lane_accepts_atomic_certificate_recovery_and_rejects_mismatch() {
-        let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let (block, proposal) = planned_lane_candidate_block_at_view(&adapter, &keys, 0);
-        let (locked_round, locked_subject) = global_lock_for_block(&adapter, &block);
-        assert_eq!(
-            adapter.mark_global_body_locked(locked_round, locked_subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
-        assert_ne!(
-            adapter.bind_locked_global_body(&block),
-            V2LaneIngressOutcome::Rejected
-        );
+        let (mut adapter, keys, proposal, locked_round, locked_subject) = locked_lane_fixture();
         let _ = adapter.drain_effects(usize::MAX);
         adapter
             .retain_merge_sidecars_for_global_view(
@@ -22395,36 +21499,24 @@ pub(super) mod tests {
             )
             .expect("install the exact decided carrier");
 
-        let certificate = LaneBlockCertificateV1 {
-            proposal: proposal.clone(),
-            prepare_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Commit),
-        };
+        let certificate = lane_block_certificate_fixture(&proposal, &keys);
         let mut mismatched = certificate.clone();
         mismatched.prepare_qc.body.phase = CertPhase::Commit;
         let before = adapter.lane_sessions.len();
-        assert_eq!(
-            adapter.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneBlockCertificate(Box::new(mismatched)),
-                    Some(keys[0].public_key().clone().into()),
-                ),
-                locked_round.view,
-            ),
-            V2LaneIngressOutcome::Rejected
-        );
+        assert_rejected(accept_lane_certificate(
+            &mut adapter,
+            mismatched,
+            keys[0].public_key().clone().into(),
+            locked_round.view,
+        ));
         assert_eq!(adapter.lane_sessions.len(), before);
 
-        assert_eq!(
-            adapter.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneBlockCertificate(Box::new(certificate)),
-                    Some(keys[0].public_key().clone().into()),
-                ),
-                locked_round.view,
-            ),
-            V2LaneIngressOutcome::Inserted
-        );
+        assert_inserted(accept_lane_certificate(
+            &mut adapter,
+            certificate,
+            keys[0].public_key().clone().into(),
+            locked_round.view,
+        ));
         assert_eq!(adapter.pending_committed_lanes.len(), 1);
         assert!(adapter.has_pending_committed_output_handoff());
     }
@@ -22433,36 +21525,16 @@ pub(super) mod tests {
     fn historical_certificate_survives_successor_lock_decision_persistence_and_restart() {
         let (adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 1);
         let (parent_block, proposal) = globally_anchored_lane_block_fixture(&adapter, &keys);
-        adapter
-            .kura
-            .store_block(parent_block.clone())
-            .expect("persist the globally committed lane carrier");
-        let committed_parent = ValidBlock::committed_from_replay_signed_block(parent_block.clone());
-        commit_test_block_to_state(adapter.state.as_ref(), &committed_parent, &adapter.context);
-        let certificate = LaneBlockCertificateV1 {
-            proposal: proposal.clone(),
-            prepare_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Commit),
-        };
+        persist_and_commit_test_block(
+            &adapter,
+            &parent_block,
+            "persist the globally committed lane carrier",
+        );
+        let certificate = lane_block_certificate_fixture(&proposal, &keys);
         let successor_context = successor_context_for_parent(&adapter, &parent_block);
-        let local_peer = adapter.local_peer.clone();
-        let local_key = adapter.key_pair.clone();
         let state = Arc::clone(&adapter.state);
         let kura = Arc::clone(&adapter.kura);
-        let limits = adapter.limits;
-        drop(adapter);
-
-        let mut successor = V2LaneWorkAdapter::new(
-            successor_context.clone(),
-            local_peer.clone(),
-            local_key.clone(),
-            true,
-            Arc::clone(&state),
-            Arc::clone(&kura),
-            limits,
-            None,
-        )
-        .expect("open the true successor-height adapter");
+        let mut successor = reopen_adapter_at_context(adapter, successor_context);
         assert!(
             successor
                 .lane_sessions
@@ -22472,16 +21544,12 @@ pub(super) mod tests {
             "the successor must hydrate the exact older proposal as its request source"
         );
         let _ = successor.drain_effects(usize::MAX);
-        assert_eq!(
-            successor.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneBlockCertificate(Box::new(certificate)),
-                    Some(PeerId::new(keys[0].public_key().clone())),
-                ),
-                0,
-            ),
-            V2LaneIngressOutcome::Inserted
-        );
+        assert_inserted(accept_lane_certificate(
+            &mut successor,
+            certificate,
+            peer_for_key(&keys[0]),
+            0,
+        ));
         assert_eq!(successor.historical_recovery_sessions.len(), 1);
         assert!(
             successor.pending_committed_lanes.is_empty(),
@@ -22499,9 +21567,8 @@ pub(super) mod tests {
             &keys[0],
         );
         let (locked_round, locked_subject) = global_lock_for_block(&successor, &successor_block);
-        assert_eq!(
+        assert_global_lock_inserted(
             successor.mark_global_body_locked(locked_round, locked_subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
         );
         successor
             .retain_merge_sidecars_for_global_view(
@@ -22538,19 +21605,7 @@ pub(super) mod tests {
                 .is_empty(),
             "the recovered application witness must unblock the lane frontier"
         );
-        drop(successor);
-
-        let reopened = V2LaneWorkAdapter::new(
-            successor_context,
-            local_peer,
-            local_key,
-            true,
-            Arc::clone(&state),
-            Arc::clone(&kura),
-            limits,
-            None,
-        )
-        .expect("restart after historical recovery remains self-sufficient");
+        let reopened = reopen_adapter(successor);
         assert!(!reopened.has_pending_historical_recovery());
         assert!(
             state
@@ -22569,7 +21624,7 @@ pub(super) mod tests {
             proposal_height: u64::from(seed).saturating_add(1),
             proposal_hash: Hash::new([seed, 0x22]),
             descriptor_hash: Hash::new([seed, 0x33]),
-            proposal_block_hash: HashOf::from_untyped_unchecked(Hash::new([seed, 0x44])),
+            proposal_block_hash: test_block_hash(&[seed, 0x44]),
         };
         let reasons = [
             (
@@ -22697,40 +21752,11 @@ pub(super) mod tests {
         let (adapter, keys) =
             fixture_at_height_inner_with_kura(wire::ConsensusMode::Permissioned, 1, false, kura);
         let (block, proposal) = globally_anchored_lane_block_fixture(&adapter, &keys);
-        adapter
-            .kura
-            .store_block(block.clone())
-            .expect("persist historical request carrier");
-        let finality = verified_finality_artifact_for_block(&adapter, &keys, &block);
-        let _finality_receipt = adapter
-            .kura
-            .store_v2_finality_artifact(&finality)
-            .expect("persist historical request finality");
-        let committed = ValidBlock::committed_from_replay_signed_block(block.clone());
-        commit_test_block_to_state(adapter.state.as_ref(), &committed, &adapter.context);
-        let certificate = LaneBlockCertificateV1 {
-            proposal: proposal.clone(),
-            prepare_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Commit),
-        };
+        let (finality, _) = persist_finalized_test_block(&adapter, &keys, &block);
+        let certificate = lane_block_certificate_fixture(&proposal, &keys);
         let successor_context = successor_context_for_parent(&adapter, &block);
         let local_peer = adapter.local_peer.clone();
-        let local_key = adapter.key_pair.clone();
-        let state = Arc::clone(&adapter.state);
-        let kura = Arc::clone(&adapter.kura);
-        let limits = adapter.limits;
-        drop(adapter);
-        let successor = V2LaneWorkAdapter::new(
-            successor_context,
-            local_peer.clone(),
-            local_key,
-            true,
-            state,
-            kura,
-            limits,
-            None,
-        )
-        .expect("open historical request source at successor height");
+        let successor = reopen_adapter_at_context(adapter, successor_context);
         let request = LaneHistoricalRecoveryRequestV1 {
             version: LANE_HISTORICAL_RECOVERY_VERSION_V4,
             requester: local_peer,
@@ -22758,22 +21784,9 @@ pub(super) mod tests {
             ),
         );
         let (block, _) = globally_anchored_lane_block_fixture(&adapter, &keys);
-        adapter
-            .kura
-            .store_block(block.clone())
-            .expect("persist canonical executed-block recovery fixture");
-        let finality = verified_finality_artifact_for_block(&adapter, &keys, &block);
-        let finality_receipt = adapter
-            .kura
-            .store_v2_finality_artifact(&finality)
-            .expect("persist canonical executed-block recovery finality");
+        let (finality, finality_receipt) = persist_finalized_test_block(&adapter, &keys, &block);
         assert_eq!(finality_receipt.height(), block.header().height().get());
         assert_eq!(finality_receipt.block_hash(), block.hash());
-        commit_test_block_to_state(
-            adapter.state.as_ref(),
-            &ValidBlock::committed_from_replay_signed_block(block.clone()),
-            &adapter.context,
-        );
         (adapter, keys, block, finality)
     }
 
@@ -22818,11 +21831,7 @@ pub(super) mod tests {
             .kura
             .store_block(tail.clone())
             .expect("persist canonical recovery eviction tail");
-        commit_test_block_to_state(
-            adapter.state.as_ref(),
-            &ValidBlock::committed_from_replay_signed_block(tail),
-            &adapter.context,
-        );
+        commit_signed_test_block(&adapter, tail);
         let (durable_height, payload_len) = adapter
             .kura
             .durable_block_payload_len_by_hash(block.hash())
@@ -22874,6 +21883,24 @@ pub(super) mod tests {
         }
     }
 
+    fn canonical_executed_block_response(
+        adapter: &V2LaneWorkAdapter,
+        responder: &PeerId,
+        request: &LaneHistoricalRecoveryRequestV1,
+        requester: &PeerId,
+    ) -> LaneHistoricalRecoveryResponseV1 {
+        build_canonical_executed_block_response(
+            &adapter.context,
+            adapter.state.as_ref(),
+            adapter.kura.as_ref(),
+            adapter.limits,
+            responder,
+            request,
+            requester,
+        )
+        .expect("fixture signer serves the canonical executed block")
+    }
+
     fn drain_canonical_executed_block_request(
         recovery: &mut CanonicalExecutedBlockRecovery,
     ) -> (PeerId, LaneHistoricalRecoveryRequestV1) {
@@ -22888,6 +21915,71 @@ pub(super) mod tests {
             panic!("canonical recovery effect must carry a historical request");
         };
         (peer, *request)
+    }
+
+    fn accept_canonical_executed_block_response(
+        recovery: &mut CanonicalExecutedBlockRecovery,
+        response: LaneHistoricalRecoveryResponseV1,
+        sender: PeerId,
+    ) -> V2LaneIngressOutcome {
+        recovery
+            .accept_with_ingress_ownership(fair_v2_ingress_admit_for_test(
+                InboundBlockMessage::new(
+                    BlockMessage::LaneHistoricalRecoveryResponse(Box::new(response)),
+                    Some(sender),
+                ),
+            ))
+            .expect("canonical executed-block response admission remains locally available")
+    }
+
+    #[derive(Clone, Copy)]
+    enum CanonicalResponseDrift {
+        RequestHash,
+        FinalityBlock,
+        ChunkIndex,
+        WireLength,
+        ChunkCount,
+        OversizeWire,
+        OversizeChunk,
+        Body,
+    }
+
+    fn drift_canonical_response(
+        response: &LaneHistoricalRecoveryResponseV1,
+        drift: CanonicalResponseDrift,
+    ) -> LaneHistoricalRecoveryResponseV1 {
+        let mut drifted = response.clone();
+        if matches!(drift, CanonicalResponseDrift::RequestHash) {
+            drifted.request_hash = HashOf::from_untyped_unchecked(Hash::new(
+                b"wrong canonical executed-block request",
+            ));
+            return drifted;
+        }
+        let LaneHistoricalRecoveryPayloadV1::CanonicalExecutedBlockChunk {
+            finality_artifact,
+            wire_len,
+            chunk_index,
+            chunk_count,
+            bytes,
+        } = &mut drifted.payload
+        else {
+            panic!("fixture response is a canonical chunk");
+        };
+        match drift {
+            CanonicalResponseDrift::RequestHash => unreachable!(),
+            CanonicalResponseDrift::FinalityBlock => {
+                finality_artifact.block_hash = test_block_hash(b"wrong canonical finality block");
+            }
+            CanonicalResponseDrift::ChunkIndex => *chunk_index = 1,
+            CanonicalResponseDrift::WireLength => *wire_len = wire_len.saturating_add(1),
+            CanonicalResponseDrift::ChunkCount => *chunk_count = chunk_count.saturating_add(1),
+            CanonicalResponseDrift::OversizeWire => {
+                *wire_len = STRICT_INIT_MAX_BLOCK_BYTES.saturating_add(1);
+            }
+            CanonicalResponseDrift::OversizeChunk => bytes.push(0),
+            CanonicalResponseDrift::Body => bytes[0] ^= 1,
+        }
+        drifted
     }
 
     #[test]
@@ -22906,7 +21998,7 @@ pub(super) mod tests {
         let need = canonical_executed_block_need(&block, &finality);
         let requester = keys
             .iter()
-            .map(|key| PeerId::new(key.public_key().clone()))
+            .map(peer_for_key)
             .find(|peer| peer != &adapter.local_peer)
             .expect("fixture has a remote finality signer");
         let request = canonical_executed_block_request(requester.clone(), need, 0);
@@ -22914,12 +22006,7 @@ pub(super) mod tests {
         assert!(request.certificate.is_none());
         assert!(request.signer_pops.is_empty());
 
-        let outsider = PeerId::new(
-            KeyPair::try_from_seed(vec![0xE1; 32], Algorithm::BlsNormal)
-                .expect("derive outsider")
-                .public_key()
-                .clone(),
-        );
+        let outsider = deterministic_bls_peer(0xE1);
         assert!(
             build_canonical_executed_block_response(
                 &adapter.context,
@@ -22969,9 +22056,8 @@ pub(super) mod tests {
         );
 
         adapter.effects.clear();
-        assert_eq!(
+        assert_inserted(
             adapter.serve_historical_recovery_request(request.clone(), Some(&requester)),
-            V2LaneIngressOutcome::Inserted
         );
         let effect = adapter
             .drain_effects(1)
@@ -23024,7 +22110,7 @@ pub(super) mod tests {
         let need = canonical_executed_block_need(&canonical_block, &finality);
         let requester = keys
             .iter()
-            .map(|key| PeerId::new(key.public_key().clone()))
+            .map(peer_for_key)
             .find(|peer| peer != &adapter.local_peer)
             .expect("fixture has a remote finality signer");
         let responder = finality
@@ -23040,16 +22126,8 @@ pub(super) mod tests {
             .find(|peer| peer != &requester)
             .expect("fixture has a first deterministic remote responder");
         let request = canonical_executed_block_request(requester.clone(), need, 0);
-        let response = build_canonical_executed_block_response(
-            &adapter.context,
-            adapter.state.as_ref(),
-            adapter.kura.as_ref(),
-            adapter.limits,
-            &responder,
-            &request,
-            &requester,
-        )
-        .expect("exact CommitQC signer serves canonical body before pruning");
+        let response =
+            canonical_executed_block_response(&adapter, &responder, &request, &requester);
         evict_canonical_executed_block_fixture(&adapter, &keys, &canonical_block);
         let context = adapter.context.clone();
         let state = Arc::clone(&adapter.state);
@@ -23124,134 +22202,29 @@ pub(super) mod tests {
             BlockMessage::LaneHistoricalRecoveryRequest(Box::new(request.clone())).encode()
         );
 
-        let admit = |response: LaneHistoricalRecoveryResponseV1, sender: PeerId| {
-            fair_v2_ingress_admit_for_test(InboundBlockMessage::new(
-                BlockMessage::LaneHistoricalRecoveryResponse(Box::new(response)),
-                Some(sender),
-            ))
-        };
-        let outsider = PeerId::new(
-            KeyPair::try_from_seed(vec![0xE2; 32], Algorithm::BlsNormal)
-                .expect("derive recovery outsider")
-                .public_key()
-                .clone(),
-        );
-        assert_eq!(
-            recovery
-                .accept_with_ingress_ownership(admit(response.clone(), outsider))
-                .expect("reject non-QC response without local failure"),
-            V2LaneIngressOutcome::Rejected
-        );
+        let outsider = deterministic_bls_peer(0xE2);
+        assert_rejected(accept_canonical_executed_block_response(
+            &mut recovery,
+            response.clone(),
+            outsider,
+        ));
 
-        let mut wrong_request_hash = response.clone();
-        wrong_request_hash.request_hash =
-            HashOf::from_untyped_unchecked(Hash::new(b"wrong canonical executed-block request"));
-        assert_eq!(
-            recovery
-                .accept_with_ingress_ownership(admit(wrong_request_hash, responder.clone()))
-                .expect("reject wrong request hash without local failure"),
-            V2LaneIngressOutcome::Rejected
-        );
-
-        let mut wrong_finality = response.clone();
-        let LaneHistoricalRecoveryPayloadV1::CanonicalExecutedBlockChunk {
-            finality_artifact, ..
-        } = &mut wrong_finality.payload
-        else {
-            panic!("fixture response is a canonical chunk");
-        };
-        finality_artifact.block_hash =
-            HashOf::from_untyped_unchecked(Hash::new(b"wrong canonical finality block"));
-        assert_eq!(
-            recovery
-                .accept_with_ingress_ownership(admit(wrong_finality, responder.clone()))
-                .expect("reject finality drift without local failure"),
-            V2LaneIngressOutcome::Rejected
-        );
-
-        let mut reordered = response.clone();
-        let LaneHistoricalRecoveryPayloadV1::CanonicalExecutedBlockChunk { chunk_index, .. } =
-            &mut reordered.payload
-        else {
-            panic!("fixture response is a canonical chunk");
-        };
-        *chunk_index = 1;
-        assert_eq!(
-            recovery
-                .accept_with_ingress_ownership(admit(reordered, responder.clone()))
-                .expect("reject reordered chunk without local failure"),
-            V2LaneIngressOutcome::Rejected
-        );
-
-        let mut wrong_len = response.clone();
-        let LaneHistoricalRecoveryPayloadV1::CanonicalExecutedBlockChunk { wire_len, .. } =
-            &mut wrong_len.payload
-        else {
-            panic!("fixture response is a canonical chunk");
-        };
-        *wire_len = wire_len.saturating_add(1);
-        assert_eq!(
-            recovery
-                .accept_with_ingress_ownership(admit(wrong_len, responder.clone()))
-                .expect("reject wire-length drift without local failure"),
-            V2LaneIngressOutcome::Rejected
-        );
-
-        let mut wrong_count = response.clone();
-        let LaneHistoricalRecoveryPayloadV1::CanonicalExecutedBlockChunk { chunk_count, .. } =
-            &mut wrong_count.payload
-        else {
-            panic!("fixture response is a canonical chunk");
-        };
-        *chunk_count = chunk_count.saturating_add(1);
-        assert_eq!(
-            recovery
-                .accept_with_ingress_ownership(admit(wrong_count, responder.clone()))
-                .expect("reject chunk-count drift without local failure"),
-            V2LaneIngressOutcome::Rejected
-        );
-
-        let mut oversized = response.clone();
-        let LaneHistoricalRecoveryPayloadV1::CanonicalExecutedBlockChunk { wire_len, .. } =
-            &mut oversized.payload
-        else {
-            panic!("fixture response is a canonical chunk");
-        };
-        *wire_len = STRICT_INIT_MAX_BLOCK_BYTES.saturating_add(1);
-        assert_eq!(
-            recovery
-                .accept_with_ingress_ownership(admit(oversized, responder.clone()))
-                .expect("reject oversized wire without local failure"),
-            V2LaneIngressOutcome::Rejected
-        );
-
-        let mut oversized_chunk = response.clone();
-        let LaneHistoricalRecoveryPayloadV1::CanonicalExecutedBlockChunk { bytes, .. } =
-            &mut oversized_chunk.payload
-        else {
-            panic!("fixture response is a canonical chunk");
-        };
-        bytes.push(0);
-        assert_eq!(
-            recovery
-                .accept_with_ingress_ownership(admit(oversized_chunk, responder.clone()))
-                .expect("reject oversized chunk without local failure"),
-            V2LaneIngressOutcome::Rejected
-        );
-
-        let mut wrong_body = response.clone();
-        let LaneHistoricalRecoveryPayloadV1::CanonicalExecutedBlockChunk { bytes, .. } =
-            &mut wrong_body.payload
-        else {
-            panic!("fixture response is a canonical chunk");
-        };
-        bytes[0] ^= 1;
-        assert_eq!(
-            recovery
-                .accept_with_ingress_ownership(admit(wrong_body, responder.clone()))
-                .expect("reject body-hash drift without local failure"),
-            V2LaneIngressOutcome::Rejected
-        );
+        for drift in [
+            CanonicalResponseDrift::RequestHash,
+            CanonicalResponseDrift::FinalityBlock,
+            CanonicalResponseDrift::ChunkIndex,
+            CanonicalResponseDrift::WireLength,
+            CanonicalResponseDrift::ChunkCount,
+            CanonicalResponseDrift::OversizeWire,
+            CanonicalResponseDrift::OversizeChunk,
+            CanonicalResponseDrift::Body,
+        ] {
+            assert_rejected(accept_canonical_executed_block_response(
+                &mut recovery,
+                drift_canonical_response(&response, drift),
+                responder.clone(),
+            ));
+        }
         assert!(recovery.has_pending());
         assert!(!output_guard.restart_required());
         assert!(kura.get_block_without_merge_sidecar(height).is_none());
@@ -23279,12 +22252,11 @@ pub(super) mod tests {
             "a poisoned assembly restarts from the exact first chunk"
         );
 
-        assert_eq!(
-            recovery
-                .accept_with_ingress_ownership(admit(response.clone(), retry_peer.clone()))
-                .expect("accept exact canonical executed block"),
-            V2LaneIngressOutcome::Inserted
-        );
+        assert_inserted(accept_canonical_executed_block_response(
+            &mut recovery,
+            response.clone(),
+            retry_peer.clone(),
+        ));
         assert!(!recovery.has_pending());
         assert!(!output_guard.restart_required());
         let cached = kura
@@ -23305,12 +22277,11 @@ pub(super) mod tests {
             Some(finality),
             "body recovery must not rewrite finality"
         );
-        assert_eq!(
-            recovery
-                .accept_with_ingress_ownership(admit(response, retry_peer))
-                .expect("reject duplicate after recovery without local failure"),
-            V2LaneIngressOutcome::Rejected
-        );
+        assert_rejected(accept_canonical_executed_block_response(
+            &mut recovery,
+            response,
+            retry_peer,
+        ));
     }
 
     #[test]
@@ -23390,25 +22361,10 @@ pub(super) mod tests {
             "the fixture must exercise a real two-chunk canonical wire"
         );
 
-        adapter
-            .kura
-            .store_block(canonical_block.clone())
-            .expect("persist large canonical body");
-        let finality = verified_finality_artifact_for_block(&adapter, &keys, &canonical_block);
-        let _finality_receipt = adapter
-            .kura
-            .store_v2_finality_artifact(&finality)
-            .expect("persist large canonical finality");
-        let committed = ValidBlock::committed_from_replay_signed_block(canonical_block.clone());
-        commit_test_block_to_state(adapter.state.as_ref(), &committed, &adapter.context);
+        let (finality, _) = persist_finalized_test_block(&adapter, &keys, &canonical_block);
         let need = canonical_executed_block_need(&canonical_block, &finality);
 
-        let requester = PeerId::new(
-            keys.last()
-                .expect("fixture validator roster is non-empty")
-                .public_key()
-                .clone(),
-        );
+        let requester = peer_for_key(keys.last().expect("fixture validator roster is non-empty"));
         let responders = finality
             .commit_qc
             .signers
@@ -23429,46 +22385,18 @@ pub(super) mod tests {
         let honest = responders[1].clone();
         let chunk_zero_request = canonical_executed_block_request(requester.clone(), need, 0);
         let chunk_one_request = canonical_executed_block_request(requester.clone(), need, 1);
-        let byzantine_chunk_zero = build_canonical_executed_block_response(
-            &adapter.context,
-            adapter.state.as_ref(),
-            adapter.kura.as_ref(),
-            adapter.limits,
+        let byzantine_chunk_zero = canonical_executed_block_response(
+            &adapter,
             &byzantine,
             &chunk_zero_request,
             &requester,
-        )
-        .expect("first signer serves chunk zero before poisoning the suffix");
-        let mut byzantine_chunk_one = build_canonical_executed_block_response(
-            &adapter.context,
-            adapter.state.as_ref(),
-            adapter.kura.as_ref(),
-            adapter.limits,
-            &byzantine,
-            &chunk_one_request,
-            &requester,
-        )
-        .expect("first signer serves a shape-valid final chunk");
-        let honest_chunk_zero = build_canonical_executed_block_response(
-            &adapter.context,
-            adapter.state.as_ref(),
-            adapter.kura.as_ref(),
-            adapter.limits,
-            &honest,
-            &chunk_zero_request,
-            &requester,
-        )
-        .expect("second signer serves exact chunk zero");
-        let honest_chunk_one = build_canonical_executed_block_response(
-            &adapter.context,
-            adapter.state.as_ref(),
-            adapter.kura.as_ref(),
-            adapter.limits,
-            &honest,
-            &chunk_one_request,
-            &requester,
-        )
-        .expect("second signer serves exact chunk one");
+        );
+        let mut byzantine_chunk_one =
+            canonical_executed_block_response(&adapter, &byzantine, &chunk_one_request, &requester);
+        let honest_chunk_zero =
+            canonical_executed_block_response(&adapter, &honest, &chunk_zero_request, &requester);
+        let honest_chunk_one =
+            canonical_executed_block_response(&adapter, &honest, &chunk_one_request, &requester);
         let LaneHistoricalRecoveryPayloadV1::CanonicalExecutedBlockChunk { bytes, .. } =
             &mut byzantine_chunk_one.payload
         else {
@@ -23499,13 +22427,6 @@ pub(super) mod tests {
             vec![need],
         )
         .expect("install multi-chunk canonical recovery");
-        let admit = |response: LaneHistoricalRecoveryResponseV1, sender: PeerId| {
-            fair_v2_ingress_admit_for_test(InboundBlockMessage::new(
-                BlockMessage::LaneHistoricalRecoveryResponse(Box::new(response)),
-                Some(sender),
-            ))
-        };
-
         recovery.service_next().expect("request first chunk");
         let (first_peer, first_request) = drain_canonical_executed_block_request(&mut recovery);
         assert_eq!(first_peer, byzantine);
@@ -23522,12 +22443,11 @@ pub(super) mod tests {
             first_request.encode(),
             "same-signer retries preserve the exact request bytes"
         );
-        assert_eq!(
-            recovery
-                .accept_with_ingress_ownership(admit(byzantine_chunk_zero, byzantine.clone()))
-                .expect("accept the first signer's exact prefix"),
-            V2LaneIngressOutcome::Inserted
-        );
+        assert_inserted(accept_canonical_executed_block_response(
+            &mut recovery,
+            byzantine_chunk_zero,
+            byzantine.clone(),
+        ));
         assert_eq!(
             recovery.assembly.len(),
             CANONICAL_EXECUTED_BLOCK_CHUNK_BYTES
@@ -23538,12 +22458,11 @@ pub(super) mod tests {
         let (suffix_peer, suffix_request) = drain_canonical_executed_block_request(&mut recovery);
         assert_eq!(suffix_peer, byzantine);
         assert_eq!(suffix_request, chunk_one_request);
-        assert_eq!(
-            recovery
-                .accept_with_ingress_ownership(admit(byzantine_chunk_one, byzantine.clone()))
-                .expect("reject the first signer's poisoned final chunk"),
-            V2LaneIngressOutcome::Rejected
-        );
+        assert_rejected(accept_canonical_executed_block_response(
+            &mut recovery,
+            byzantine_chunk_one,
+            byzantine.clone(),
+        ));
         assert!(recovery.assembly.is_empty());
         assert_eq!(recovery.assembly.capacity(), 0);
         assert_eq!(recovery.next_chunk_index, 0);
@@ -23557,23 +22476,21 @@ pub(super) mod tests {
             restart_request, chunk_zero_request,
             "failover discards the unverified prefix and restarts at chunk zero"
         );
-        assert_eq!(
-            recovery
-                .accept_with_ingress_ownership(admit(honest_chunk_zero, honest.clone()))
-                .expect("accept honest restart prefix"),
-            V2LaneIngressOutcome::Inserted
-        );
+        assert_inserted(accept_canonical_executed_block_response(
+            &mut recovery,
+            honest_chunk_zero,
+            honest.clone(),
+        ));
         recovery.service_next().expect("request honest suffix");
         let (honest_suffix_peer, honest_suffix_request) =
             drain_canonical_executed_block_request(&mut recovery);
         assert_eq!(honest_suffix_peer, honest);
         assert_eq!(honest_suffix_request, chunk_one_request);
-        assert_eq!(
-            recovery
-                .accept_with_ingress_ownership(admit(honest_chunk_one, honest))
-                .expect("cache exact canonical wire from one honest signer"),
-            V2LaneIngressOutcome::Inserted
-        );
+        assert_inserted(accept_canonical_executed_block_response(
+            &mut recovery,
+            honest_chunk_one,
+            honest,
+        ));
         assert!(!recovery.has_pending());
         assert_eq!(recovery.effect_count(), 0);
         assert_eq!(recovery.assembly.capacity(), 0);
@@ -23612,8 +22529,7 @@ pub(super) mod tests {
             "a missing historical signer PoP must fail closed"
         );
 
-        let outsider = KeyPair::try_from_seed(vec![0xEC; 32], Algorithm::BlsNormal)
-            .expect("derive extra historical PoP signer");
+        let outsider = deterministic_bls_key(0xEC);
         let mut extra = request.clone();
         extra.signer_pops.insert(
             outsider.public_key().clone(),
@@ -23668,11 +22584,7 @@ pub(super) mod tests {
             .certificate
             .as_ref()
             .expect("historical lane request certificate");
-        let session = CommittedLaneBlockSession {
-            proposal: certificate.proposal.clone(),
-            prepare_qc: certificate.prepare_qc.clone(),
-            commit_qc: certificate.commit_qc.clone(),
-        };
+        let session = lane_session_from_certificate(certificate);
         adapter
             .kura
             .persist_committed_lane_block_session(&session, &request.signer_pops)
@@ -23722,11 +22634,7 @@ pub(super) mod tests {
             .certificate
             .as_ref()
             .expect("historical lane request certificate");
-        let stale_session = CommittedLaneBlockSession {
-            proposal: stale_certificate.proposal.clone(),
-            prepare_qc: stale_certificate.prepare_qc.clone(),
-            commit_qc: stale_certificate.commit_qc.clone(),
-        };
+        let stale_session = lane_session_from_certificate(stale_certificate);
         Kura::validate_certified_lane_block_artifact(&CertifiedLaneBlockArtifact::new(
             stale_session,
             stale_incarnation.signer_pops.clone(),
@@ -23764,11 +22672,7 @@ pub(super) mod tests {
             .certificate
             .as_ref()
             .expect("historical lane request certificate");
-        let unanchored_session = CommittedLaneBlockSession {
-            proposal: unanchored_certificate.proposal.clone(),
-            prepare_qc: unanchored_certificate.prepare_qc.clone(),
-            commit_qc: unanchored_certificate.commit_qc.clone(),
-        };
+        let unanchored_session = lane_session_from_certificate(unanchored_certificate);
         Kura::validate_certified_lane_block_artifact(&CertifiedLaneBlockArtifact::new(
             unanchored_session,
             unanchored_view.signer_pops.clone(),
@@ -23785,26 +22689,10 @@ pub(super) mod tests {
     #[test]
     fn historical_recovery_request_rejects_legacy_sender_drift_and_noncommittee() {
         let (mut adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 2);
-        let lane_incarnation = adapter
-            .state
-            .lane_incarnation_at_height(LaneId::SINGLE, 1)
-            .expect("historical default-lane incarnation");
-        let proposal = proposal_for_route(
-            &adapter,
-            &keys,
-            LaneId::SINGLE,
-            DataSpaceId::UNIVERSAL,
-            lane_incarnation,
-            1,
-            1,
-        );
+        let proposal = historical_single_lane_proposal(&adapter, &keys);
         let proposal = store_canonical_anchor(&adapter, &proposal, &keys[0]);
-        let certificate = LaneBlockCertificateV1 {
-            proposal: proposal.clone(),
-            prepare_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Commit),
-        };
-        let authorized = PeerId::new(keys[0].public_key().clone());
+        let certificate = lane_block_certificate_fixture(&proposal, &keys);
+        let authorized = peer_for_key(&keys[0]);
         let mut request = LaneHistoricalRecoveryRequestV1 {
             version: LANE_HISTORICAL_RECOVERY_VERSION_V4.saturating_sub(1),
             requester: authorized.clone(),
@@ -23816,29 +22704,24 @@ pub(super) mod tests {
                 )),
             },
         };
-        assert_eq!(
+        assert_rejected_with(
             adapter.serve_historical_recovery_request(request.clone(), Some(&authorized)),
-            V2LaneIngressOutcome::Rejected,
-            "legacy recovery layouts must fail closed"
+            "legacy recovery layouts must fail closed",
         );
 
         request.version = LANE_HISTORICAL_RECOVERY_VERSION_V4;
-        let other_committee_member = PeerId::new(keys[1].public_key().clone());
-        assert_eq!(
+        let other_committee_member = peer_for_key(&keys[1]);
+        assert_rejected_with(
             adapter
                 .serve_historical_recovery_request(request.clone(), Some(&other_committee_member)),
-            V2LaneIngressOutcome::Rejected,
-            "the authenticated envelope sender must equal the request owner"
+            "the authenticated envelope sender must equal the request owner",
         );
 
-        let outsider_key = KeyPair::try_from_seed(vec![0xED; 32], Algorithm::BlsNormal)
-            .expect("derive historical recovery outsider");
-        let outsider = PeerId::new(outsider_key.public_key().clone());
+        let outsider = deterministic_bls_peer(0xED);
         request.requester = outsider.clone();
-        assert_eq!(
+        assert_rejected_with(
             adapter.serve_historical_recovery_request(request, Some(&outsider)),
-            V2LaneIngressOutcome::Rejected,
-            "noncommittee requesters must not obtain historical evidence"
+            "noncommittee requesters must not obtain historical evidence",
         );
         assert!(
             adapter.effects.is_empty(),
@@ -23849,19 +22732,7 @@ pub(super) mod tests {
     #[test]
     fn historical_recovery_response_rejects_wrong_source_conflict_oversize_and_duplicate() {
         let (mut adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 2);
-        let lane_incarnation = adapter
-            .state
-            .lane_incarnation_at_height(LaneId::SINGLE, 1)
-            .expect("historical default-lane incarnation");
-        let proposal = proposal_for_route(
-            &adapter,
-            &keys,
-            LaneId::SINGLE,
-            DataSpaceId::UNIVERSAL,
-            lane_incarnation,
-            1,
-            1,
-        );
+        let proposal = historical_single_lane_proposal(&adapter, &keys);
         let proposal = store_canonical_anchor(&adapter, &proposal, &keys[0]);
         let block = adapter
             .kura
@@ -23870,11 +22741,7 @@ pub(super) mod tests {
         let (historical_adapter, _) = fixture_at_height(wire::ConsensusMode::Permissioned, 1);
         let finality_artifact =
             finality_artifact_for_block(&historical_adapter, &keys, block.as_ref());
-        let certificate = LaneBlockCertificateV1 {
-            proposal: proposal.clone(),
-            prepare_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Commit),
-        };
+        let certificate = lane_block_certificate_fixture(&proposal, &keys);
         let request = LaneHistoricalRecoveryRequestV1 {
             version: LANE_HISTORICAL_RECOVERY_VERSION_V4,
             requester: adapter.local_peer.clone(),
@@ -23913,13 +22780,10 @@ pub(super) mod tests {
         };
         assert!(adapter.historical_recovery_response_fits_frame(&response));
 
-        let outsider_key = KeyPair::try_from_seed(vec![0xEE; 32], Algorithm::BlsNormal)
-            .expect("derive historical response outsider");
-        let outsider = PeerId::new(outsider_key.public_key().clone());
-        assert_eq!(
+        let outsider = deterministic_bls_peer(0xEE);
+        assert_rejected_with(
             adapter.accept_historical_recovery_response(response.clone(), Some(&outsider)),
-            V2LaneIngressOutcome::Rejected,
-            "only an exact CommitQC signer may source the canonical body"
+            "only an exact CommitQC signer may source the canonical body",
         );
 
         let mut conflicting = response.clone();
@@ -23929,27 +22793,21 @@ pub(super) mod tests {
         else {
             unreachable!("canonical response fixture")
         };
-        finality_artifact.block_hash =
-            HashOf::from_untyped_unchecked(Hash::new(b"conflicting historical block"));
-        assert_eq!(
-            adapter.accept_historical_recovery_response(
-                conflicting,
-                Some(&PeerId::new(keys[0].public_key().clone())),
-            ),
-            V2LaneIngressOutcome::Rejected,
-            "conflicting finality must fail before Kura import"
+        finality_artifact.block_hash = test_block_hash(b"conflicting historical block");
+        assert_rejected_with(
+            adapter.accept_historical_recovery_response(conflicting, Some(&peer_for_key(&keys[0]))),
+            "conflicting finality must fail before Kura import",
         );
 
         let frame_capacity = adapter.limits.historical_recovery_response_frame_capacity;
         adapter.limits.historical_recovery_response_frame_capacity =
             NonZeroUsize::new(1).expect("non-zero undersized frame");
-        assert_eq!(
+        assert_rejected_with(
             adapter.accept_historical_recovery_response(
                 response.clone(),
-                Some(&PeerId::new(keys[0].public_key().clone())),
+                Some(&peer_for_key(&keys[0])),
             ),
-            V2LaneIngressOutcome::Rejected,
-            "oversized responses must fail before Kura import"
+            "oversized responses must fail before Kura import",
         );
         adapter.limits.historical_recovery_response_frame_capacity = frame_capacity;
         assert!(
@@ -23958,13 +22816,9 @@ pub(super) mod tests {
         );
 
         adapter.retire_historical_recovery_request(identity);
-        assert_eq!(
-            adapter.accept_historical_recovery_response(
-                response,
-                Some(&PeerId::new(keys[0].public_key().clone())),
-            ),
-            V2LaneIngressOutcome::Rejected,
-            "a delayed duplicate must not resurrect a completed request"
+        assert_rejected_with(
+            adapter.accept_historical_recovery_response(response, Some(&peer_for_key(&keys[0]))),
+            "a delayed duplicate must not resurrect a completed request",
         );
         assert!(adapter.historical_recovery_request_owners.is_empty());
     }
@@ -23973,8 +22827,7 @@ pub(super) mod tests {
     fn historical_missing_canonical_block_schedules_authenticated_retry_then_completes() {
         let (adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 1);
         let (parent_block, proposal) = globally_anchored_lane_block_fixture(&adapter, &keys);
-        let committed_parent = ValidBlock::committed_from_replay_signed_block(parent_block.clone());
-        commit_test_block_to_state(adapter.state.as_ref(), &committed_parent, &adapter.context);
+        commit_signed_test_block(&adapter, parent_block.clone());
         assert!(
             adapter
                 .kura
@@ -23982,39 +22835,16 @@ pub(super) mod tests {
                 .is_none(),
             "fixture must model State publication before canonical Kura body arrival"
         );
-        let certificate = LaneBlockCertificateV1 {
-            proposal: proposal.clone(),
-            prepare_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Commit),
-        };
+        let certificate = lane_block_certificate_fixture(&proposal, &keys);
         let successor_context = successor_context_for_parent(&adapter, &parent_block);
-        let local_peer = adapter.local_peer.clone();
-        let local_key = adapter.key_pair.clone();
-        let state = Arc::clone(&adapter.state);
         let kura = Arc::clone(&adapter.kura);
-        let limits = adapter.limits;
-        drop(adapter);
-        let mut successor = V2LaneWorkAdapter::new(
-            successor_context,
-            local_peer,
-            local_key,
-            true,
-            state,
-            Arc::clone(&kura),
-            limits,
-            None,
-        )
-        .expect("open successor across the recoverable Kura publication gap");
-        assert_eq!(
-            successor.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneBlockCertificate(Box::new(certificate)),
-                    Some(PeerId::new(keys[0].public_key().clone())),
-                ),
-                0,
-            ),
-            V2LaneIngressOutcome::Inserted
-        );
+        let mut successor = reopen_adapter_at_context(adapter, successor_context);
+        assert_inserted(accept_lane_certificate(
+            &mut successor,
+            certificate,
+            peer_for_key(&keys[0]),
+            0,
+        ));
         let wait = match successor
             .service_next_historical_recovery()
             .expect("missing canonical body is a typed retry")
@@ -24062,17 +22892,12 @@ pub(super) mod tests {
     fn historical_certificate_repairs_missing_ownership_before_canonical_application() {
         let (adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 1);
         let (parent_block, proposal) = globally_anchored_lane_block_fixture(&adapter, &keys);
-        adapter
-            .kura
-            .store_block(parent_block.clone())
-            .expect("persist the globally committed lane carrier");
-        let committed_parent = ValidBlock::committed_from_replay_signed_block(parent_block.clone());
-        commit_test_block_to_state(adapter.state.as_ref(), &committed_parent, &adapter.context);
-        let certificate = LaneBlockCertificateV1 {
-            proposal: proposal.clone(),
-            prepare_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Commit),
-        };
+        persist_and_commit_test_block(
+            &adapter,
+            &parent_block,
+            "persist the globally committed lane carrier",
+        );
+        let certificate = lane_block_certificate_fixture(&proposal, &keys);
 
         let lane_entry = adapter
             .state
@@ -24100,34 +22925,12 @@ pub(super) mod tests {
         );
 
         let successor_context = successor_context_for_parent(&adapter, &parent_block);
-        let local_peer = adapter.local_peer.clone();
-        let local_key = adapter.key_pair.clone();
-        let state = Arc::clone(&adapter.state);
         let kura = Arc::clone(&adapter.kura);
-        let limits = adapter.limits;
-        drop(adapter);
-        let mut successor = V2LaneWorkAdapter::new(
-            successor_context,
-            local_peer,
-            local_key,
-            true,
-            Arc::clone(&state),
-            Arc::clone(&kura),
-            limits,
-            None,
-        )
-        .expect("open the successor with the recoverable missing sidecar");
+        let mut successor = reopen_adapter_at_context(adapter, successor_context);
 
-        assert_eq!(
-            successor.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneBlockCertificate(Box::new(certificate)),
-                    Some(PeerId::new(keys[0].public_key().clone())),
-                ),
-                0,
-            ),
-            V2LaneIngressOutcome::Inserted,
-            "complete historical proof must not depend on a proposer-local ownership sidecar"
+        assert_inserted_with(
+            accept_lane_certificate(&mut successor, certificate, peer_for_key(&keys[0]), 0),
+            "complete historical proof must not depend on a proposer-local ownership sidecar",
         );
         assert!(matches!(
             successor
@@ -24153,25 +22956,9 @@ pub(super) mod tests {
     #[test]
     fn historical_certificate_state_anchor_conflict_is_rejected_without_persistence() {
         let (mut adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 2);
-        let lane_incarnation = adapter
-            .state
-            .lane_incarnation_at_height(LaneId::SINGLE, 1)
-            .expect("historical default-lane incarnation");
-        let proposal = proposal_for_route(
-            &adapter,
-            &keys,
-            LaneId::SINGLE,
-            DataSpaceId::UNIVERSAL,
-            lane_incarnation,
-            1,
-            1,
-        );
+        let proposal = historical_single_lane_proposal(&adapter, &keys);
         let proposal = store_canonical_anchor(&adapter, &proposal, &keys[0]);
-        let certificate = LaneBlockCertificateV1 {
-            proposal: proposal.clone(),
-            prepare_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Commit),
-        };
+        let certificate = lane_block_certificate_fixture(&proposal, &keys);
         assert_ne!(
             adapter.state.committed_block_hash_at_height(1),
             proposal
@@ -24183,54 +22970,32 @@ pub(super) mod tests {
         adapter
             .committed_lane_outputs
             .push_back(PendingCommittedLaneOutput {
-                session: CommittedLaneBlockSession {
-                    proposal: certificate.proposal.clone(),
-                    prepare_qc: certificate.prepare_qc.clone(),
-                    commit_qc: certificate.commit_qc.clone(),
-                },
+                session: lane_session_from_certificate(&certificate),
                 next_validator: 0,
             });
-        assert_eq!(
-            adapter.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneBlockCertificate(Box::new(certificate.clone())),
-                    Some(PeerId::new(keys[0].public_key().clone())),
-                ),
-                0,
-            ),
-            V2LaneIngressOutcome::Rejected,
-            "historical recovery must be charged against the shared session bound"
+        assert_rejected_with(
+            accept_lane_certificate(&mut adapter, certificate.clone(), peer_for_key(&keys[0]), 0),
+            "historical recovery must be charged against the shared session bound",
         );
         assert!(adapter.historical_recovery_sessions.is_empty());
         adapter.committed_lane_outputs.clear();
         adapter.limits.effect_capacity = NonZeroUsize::new(1).expect("non-zero capacity");
         assert!(adapter.push_effect(V2LaneWorkEffect::PostLaneBlock {
-            peer: PeerId::new(keys[1].public_key().clone()),
+            peer: peer_for_key(&keys[1]),
             message: BlockMessage::LaneBlockProposal(proposal.clone()),
         }));
         let mut invalid = certificate.clone();
         invalid.commit_qc.bls_aggregate_signature[0] ^= 0x01;
-        assert_eq!(
-            adapter.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneBlockCertificate(Box::new(invalid)),
-                    Some(PeerId::new(keys[0].public_key().clone())),
-                ),
-                0,
-            ),
-            V2LaneIngressOutcome::Rejected
-        );
+        assert_rejected(accept_lane_certificate(
+            &mut adapter,
+            invalid,
+            peer_for_key(&keys[0]),
+            0,
+        ));
         assert!(adapter.historical_recovery_sessions.is_empty());
-        assert_eq!(
-            adapter.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneBlockCertificate(Box::new(certificate)),
-                    Some(PeerId::new(keys[0].public_key().clone())),
-                ),
-                0,
-            ),
-            V2LaneIngressOutcome::Rejected,
-            "a valid lane aggregate cannot override committed State identity"
+        assert_rejected_with(
+            accept_lane_certificate(&mut adapter, certificate, peer_for_key(&keys[0]), 0),
+            "a valid lane aggregate cannot override committed State identity",
         );
         assert_eq!(
             adapter.effects.len(),
@@ -24239,13 +23004,7 @@ pub(super) mod tests {
         );
         assert!(adapter.historical_recovery_sessions.is_empty());
         assert!(
-            adapter
-                .kura
-                .read_certified_lane_block_artifact(
-                    proposal.descriptor.lane_id,
-                    proposal.descriptor.lane_block_height,
-                )
-                .is_none(),
+            certified_lane_artifact(&adapter, &proposal).is_none(),
             "certificate persistence must wait for the exact committed State anchor"
         );
         assert!(!adapter.output_guard.restart_required());
@@ -24254,19 +23013,7 @@ pub(super) mod tests {
     #[test]
     fn historical_certificate_payload_corruption_is_fail_stop_and_retains_owner() {
         let (adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 1);
-        let lane_incarnation = adapter
-            .state
-            .lane_incarnation_at_height(LaneId::SINGLE, 1)
-            .expect("default lane incarnation");
-        let proposal = proposal_for_route(
-            &adapter,
-            &keys,
-            LaneId::SINGLE,
-            DataSpaceId::UNIVERSAL,
-            lane_incarnation,
-            1,
-            1,
-        );
+        let proposal = historical_single_lane_proposal(&adapter, &keys);
         let proposal = store_canonical_anchor(&adapter, &proposal, &keys[0]);
         let parent_block = adapter
             .kura
@@ -24274,41 +23021,16 @@ pub(super) mod tests {
             .expect("canonical corrupt-payload carrier")
             .as_ref()
             .clone();
-        let committed_parent = ValidBlock::committed_from_replay_signed_block(parent_block.clone());
-        commit_test_block_to_state(adapter.state.as_ref(), &committed_parent, &adapter.context);
-        let certificate = LaneBlockCertificateV1 {
-            proposal: proposal.clone(),
-            prepare_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Commit),
-        };
+        commit_signed_test_block(&adapter, parent_block.clone());
+        let certificate = lane_block_certificate_fixture(&proposal, &keys);
         let successor_context = successor_context_for_parent(&adapter, &parent_block);
-        let local_peer = adapter.local_peer.clone();
-        let local_key = adapter.key_pair.clone();
-        let state = Arc::clone(&adapter.state);
-        let kura = Arc::clone(&adapter.kura);
-        let limits = adapter.limits;
-        drop(adapter);
-        let mut successor = V2LaneWorkAdapter::new(
-            successor_context,
-            local_peer,
-            local_key,
-            true,
-            state,
-            kura,
-            limits,
-            None,
-        )
-        .expect("open successor before the historical certificate arrives");
-        assert_eq!(
-            successor.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneBlockCertificate(Box::new(certificate)),
-                    Some(PeerId::new(keys[0].public_key().clone())),
-                ),
-                0,
-            ),
-            V2LaneIngressOutcome::Inserted
-        );
+        let mut successor = reopen_adapter_at_context(adapter, successor_context);
+        assert_inserted(accept_lane_certificate(
+            &mut successor,
+            certificate,
+            peer_for_key(&keys[0]),
+            0,
+        ));
 
         let error = successor
             .service_next_historical_recovery()
@@ -24327,17 +23049,7 @@ pub(super) mod tests {
 
     #[test]
     fn committed_output_source_remains_hard_bounded_after_persistence() {
-        let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let (block, proposal) = planned_lane_candidate_block_at_view(&adapter, &keys, 0);
-        let (locked_round, locked_subject) = global_lock_for_block(&adapter, &block);
-        assert_eq!(
-            adapter.mark_global_body_locked(locked_round, locked_subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
-        assert_ne!(
-            adapter.bind_locked_global_body(&block),
-            V2LaneIngressOutcome::Rejected
-        );
+        let (mut adapter, keys, proposal, locked_round, _) = locked_lane_fixture();
         let _ = adapter.drain_effects(usize::MAX);
 
         let prepare_qc = lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare);
@@ -24355,14 +23067,7 @@ pub(super) mod tests {
                 session: completed,
             });
 
-        assert_eq!(
-            adapter.insert_lane_qc(prepare_qc, locked_round.view),
-            V2LaneIngressOutcome::Inserted
-        );
-        assert_eq!(
-            adapter.insert_lane_qc(commit_qc, locked_round.view),
-            V2LaneIngressOutcome::Inserted
-        );
+        insert_lane_qc_pair(&mut adapter, prepare_qc, commit_qc, locked_round.view);
         adapter.drive_lane_sessions();
         assert_eq!(adapter.committed_lane_outputs.len(), 1);
         assert!(
@@ -24390,12 +23095,8 @@ pub(super) mod tests {
             "carrier replacement fixture must use distinct global subjects"
         );
 
-        let sessions =
-            [losing_proposal, winning_proposal].map(|proposal| CommittedLaneBlockSession {
-                prepare_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare),
-                commit_qc: lane_qc_for_phase(&proposal, &keys, CertPhase::Commit),
-                proposal,
-            });
+        let sessions = [losing_proposal, winning_proposal]
+            .map(|proposal| committed_lane_session_fixture(&proposal, &keys));
         adapter.limits.session_capacity = NonZeroUsize::new(1).expect("non-zero capacity");
         for session in &sessions {
             adapter.pending_committed_lanes.push_back(session.clone());
@@ -24446,16 +23147,8 @@ pub(super) mod tests {
         let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
         let (_, first_proposal) = planned_lane_candidate_block_at_view(&adapter, &keys, 0);
         let (_, second_proposal) = planned_lane_candidate_block_at_view(&adapter, &keys, 1);
-        let first_session = CommittedLaneBlockSession {
-            prepare_qc: lane_qc_for_phase(&first_proposal, &keys, CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&first_proposal, &keys, CertPhase::Commit),
-            proposal: first_proposal.clone(),
-        };
-        let second_session = CommittedLaneBlockSession {
-            prepare_qc: lane_qc_for_phase(&second_proposal, &keys, CertPhase::Prepare),
-            commit_qc: lane_qc_for_phase(&second_proposal, &keys, CertPhase::Commit),
-            proposal: second_proposal.clone(),
-        };
+        let first_session = committed_lane_session_fixture(&first_proposal, &keys);
+        let second_session = committed_lane_session_fixture(&second_proposal, &keys);
         adapter.effects.clear();
         adapter.effect_keys.clear();
         adapter.limits.effect_capacity = NonZeroUsize::new(1).expect("non-zero capacity");
@@ -24489,33 +23182,10 @@ pub(super) mod tests {
 
     #[test]
     fn completed_commit_qc_retransmits_after_volatile_peer_handoff() {
-        let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let (block, proposal) = planned_lane_candidate_block_at_view(&adapter, &keys, 0);
-        let (locked_round, locked_subject) = global_lock_for_block(&adapter, &block);
-        assert_eq!(
-            adapter.mark_global_body_locked(locked_round, locked_subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
-        assert_ne!(
-            adapter.bind_locked_global_body(&block),
-            V2LaneIngressOutcome::Rejected
-        );
+        let (mut adapter, keys, proposal, locked_round, _) = locked_lane_fixture();
         let _ = adapter.drain_effects(usize::MAX);
 
-        assert_eq!(
-            adapter.insert_lane_qc(
-                lane_qc_for_phase(&proposal, &keys, CertPhase::Prepare),
-                locked_round.view,
-            ),
-            V2LaneIngressOutcome::Inserted
-        );
-        assert_eq!(
-            adapter.insert_lane_qc(
-                lane_qc_for_phase(&proposal, &keys, CertPhase::Commit),
-                locked_round.view,
-            ),
-            V2LaneIngressOutcome::Inserted
-        );
+        insert_lane_qcs(&mut adapter, &proposal, &keys, locked_round.view);
         adapter.drive_lane_sessions();
         let _ = adapter.drain_effects(usize::MAX);
         assert!(
@@ -24554,14 +23224,8 @@ pub(super) mod tests {
     #[test]
     fn fixed_view_zero_genesis_binds_under_a_later_proposal_lock() {
         let (mut adapter, _keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 1);
-        let genesis_key = KeyPair::try_from_seed(vec![0xE1; 32], Algorithm::Ed25519)
-            .expect("deterministic genesis key");
-        let genesis_transaction = TransactionBuilder::new(
-            ChainId::from("fixed-view-zero-genesis"),
-            AccountId::new(genesis_key.public_key().clone()),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(genesis_key.private_key());
+        let (genesis_transaction, genesis_key) =
+            empty_signed_transaction(ChainId::from("fixed-view-zero-genesis"), 0xE1);
         let staged_genesis = SignedBlock::genesis(
             vec![genesis_transaction.clone()],
             genesis_key.private_key(),
@@ -24575,19 +23239,11 @@ pub(super) mod tests {
             block_hash: proposal.hash(),
             payload_hash: Hash::new(&canonical_wire),
         };
-        let later_round = wire::ConsensusRound {
-            context_id: adapter.context.id(),
-            height: 1,
-            view: 3,
-        };
-        assert_eq!(
-            adapter.mark_global_body_locked(later_round, subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
-        assert_eq!(
+        let later_round = test_consensus_round(&adapter.context, 3);
+        assert_global_lock_inserted(adapter.mark_global_body_locked(later_round, subject));
+        assert_rejected_with(
             adapter.bind_locked_global_body(&proposal),
-            V2LaneIngressOutcome::Rejected,
-            "the ordinary binding path must keep exact proposal-view semantics"
+            "the ordinary binding path must keep exact proposal-view semantics",
         );
 
         let wrong_key = KeyPair::try_from_seed(vec![0xE2; 32], Algorithm::Ed25519)
@@ -24598,15 +23254,13 @@ pub(super) mod tests {
             None,
             None,
         );
-        assert_eq!(
+        assert_rejected_with(
             adapter.bind_locked_genesis_body(&proposal, &wrong_genesis),
-            V2LaneIngressOutcome::Rejected,
-            "the fixed-view exception must match the authenticated staged genesis bytes"
+            "the fixed-view exception must match the authenticated staged genesis bytes",
         );
-        assert_ne!(
+        assert_not_rejected(
             adapter.bind_locked_genesis_body(&proposal, &staged_genesis),
-            V2LaneIngressOutcome::Rejected,
-            "the exact authenticated view-zero genesis remains recoverable after a certified view change"
+            "the exact authenticated view-zero genesis remains recoverable after a certified view change",
         );
     }
 
@@ -24615,51 +23269,37 @@ pub(super) mod tests {
         let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
         let (block, _) = planned_lane_candidate_block_at_view(&adapter, &keys, 0);
         let (original_round, subject) = global_lock_for_block(&adapter, &block);
-        assert_eq!(
-            adapter.mark_global_body_locked(original_round, subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
-        assert_ne!(
+        assert_global_lock_inserted(adapter.mark_global_body_locked(original_round, subject));
+        assert_not_rejected(
             adapter.bind_locked_global_body(&block),
-            V2LaneIngressOutcome::Rejected
+            "ingress was unexpectedly rejected",
         );
 
         let higher_round = wire::ConsensusRound {
             view: original_round.view + 1,
             ..original_round
         };
-        assert_eq!(
-            adapter.mark_global_body_locked(higher_round, subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
-        assert_ne!(
+        assert_global_lock_inserted(adapter.mark_global_body_locked(higher_round, subject));
+        assert_not_rejected(
             adapter.bind_locked_global_body(&block),
-            V2LaneIngressOutcome::Rejected,
-            "a higher same-subject lock must retain the immutable earlier-view body"
+            "a higher same-subject lock must retain the immutable earlier-view body",
         );
-        assert_eq!(
+        assert_rejected_with(
             adapter.bind_locked_genesis_body(&block, &block),
-            V2LaneIngressOutcome::Rejected,
-            "the fixed-view genesis path cannot weaken a successor-height lock"
+            "the fixed-view genesis path cannot weaken a successor-height lock",
         );
 
         let (mut future_adapter, future_keys) = fixture(wire::ConsensusMode::Permissioned);
         let (future_block, _) =
             planned_lane_candidate_block_at_view(&future_adapter, &future_keys, 1);
         let (_, future_subject) = global_lock_for_block(&future_adapter, &future_block);
-        let premature_lock = wire::ConsensusRound {
-            context_id: future_adapter.context.id(),
-            height: future_adapter.context.height,
-            view: 0,
-        };
-        assert_eq!(
+        let premature_lock = test_consensus_round(&future_adapter.context, 0);
+        assert_global_lock_inserted(
             future_adapter.mark_global_body_locked(premature_lock, future_subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
         );
-        assert_eq!(
+        assert_rejected_with(
             future_adapter.bind_locked_global_body(&future_block),
-            V2LaneIngressOutcome::Rejected,
-            "a body originating after the installed lock cannot borrow its authority"
+            "a body originating after the installed lock cannot borrow its authority",
         );
     }
 
@@ -24689,25 +23329,17 @@ pub(super) mod tests {
             locked_proposal.descriptor.lane_block_view,
         );
         assert_ne!(conflict.proposal_hash, locked_proposal.proposal_hash);
-        assert_eq!(
-            adapter.lane_sessions.insert_proposal(conflict.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
+        assert_session_inserted(adapter.lane_sessions.insert_proposal(conflict.clone()));
+        assert_session_inserted(
             adapter
                 .lane_sessions
                 .insert_qc_with_pops(lane_qc(&conflict, &keys), &lane_signer_pops(&keys)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
         );
         let (locked_round, locked_subject) = global_lock_for_block(&adapter, &block);
-        assert_eq!(
-            adapter.mark_global_body_locked(locked_round, locked_subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
-        assert_eq!(
+        assert_global_lock_inserted(adapter.mark_global_body_locked(locked_round, locked_subject));
+        assert_rejected_with(
             adapter.bind_locked_global_body(&block),
-            V2LaneIngressOutcome::Rejected,
-            "a lane-local QC for a conflicting payload must remain safety-protected"
+            "a lane-local QC for a conflicting payload must remain safety-protected",
         );
         assert_eq!(
             adapter
@@ -24735,21 +23367,9 @@ pub(super) mod tests {
             descriptor.lane_block_view,
         );
         assert_ne!(conflict.proposal_hash, locked_proposal.proposal_hash);
-        assert_eq!(
-            adapter.lane_sessions.insert_proposal(conflict.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        assert_session_inserted(adapter.lane_sessions.insert_proposal(conflict.clone()));
 
-        let (locked_round, locked_subject) = global_lock_for_block(&adapter, &block);
-        assert_eq!(
-            adapter.mark_global_body_locked(locked_round, locked_subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
-        assert_eq!(
-            adapter.bind_locked_global_body(&block),
-            V2LaneIngressOutcome::Inserted,
-            "the globally locked payload must displace an uncertified attacker shell"
-        );
+        let _ = lock_and_insert_global_body(&mut adapter, &block);
         assert!(adapter.lane_sessions.contains_proposal(&locked_proposal));
         assert!(!adapter.lane_sessions.contains_proposal(&conflict));
     }
@@ -24778,9 +23398,7 @@ pub(super) mod tests {
         );
         assert!(
             fresh_adapter.lane_route_active(
-                lane_id,
-                dataspace_id,
-                fresh_incarnation,
+                LaneIncarnation::new(lane_id, dataspace_id, fresh_incarnation),
                 fresh_lane_one.descriptor.proposal_height,
             ),
             "a newly recreated lane-local height 1 must become active at global reset + 1"
@@ -24815,9 +23433,7 @@ pub(super) mod tests {
         );
         assert!(
             !stale_adapter.lane_route_active(
-                lane_id,
-                dataspace_id,
-                stale_incarnation,
+                LaneIncarnation::new(lane_id, dataspace_id, stale_incarnation),
                 stale_high_lane_height.descriptor.proposal_height,
             ),
             "a high lane-local height must not outrun the global reset watermark"
@@ -24867,7 +23483,10 @@ pub(super) mod tests {
         let stale_vote = signed_lane_vote(&stale, CertPhase::Prepare, &keys[0]);
         let stale_qc = lane_qc(&stale, &keys);
         assert!(
-            !adapter.lane_route_active(lane_id, dataspace_id, stale_incarnation, proposal_height,),
+            !adapter.lane_route_active(
+                LaneIncarnation::new(lane_id, dataspace_id, stale_incarnation),
+                proposal_height,
+            ),
             "route admission must bind the exact active incarnation"
         );
         assert!(
@@ -24927,7 +23546,7 @@ pub(super) mod tests {
             .find(|key| (key.public_key() == slot.author.public_key()) == author)
             .expect("fixture contains the requested autonomous lane role")
             .clone();
-        adapter.local_peer = PeerId::new(key.public_key().clone());
+        adapter.local_peer = peer_for_key(&key);
         adapter.key_pair = key;
     }
 
@@ -25046,6 +23665,65 @@ pub(super) mod tests {
             .collect()
     }
 
+    struct AutonomousQueueFixture {
+        adapter: V2LaneWorkAdapter,
+        lane_id: LaneId,
+        dataspace_id: DataSpaceId,
+        _journal_dir: tempfile::TempDir,
+        journal_path: std::path::PathBuf,
+        empty_journal_len: u64,
+        queue: Arc<Queue>,
+        entrypoints: Vec<TransactionEntrypoint>,
+    }
+
+    fn autonomous_queue_fixture(author: bool, transaction_count: usize) -> AutonomousQueueFixture {
+        let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
+        let lane_id = LaneId::new(1);
+        let dataspace_id = DataSpaceId::new(7);
+        prepare_autonomous_test_lane(&mut adapter, &keys, lane_id, dataspace_id);
+        select_autonomous_test_role(&mut adapter, &keys, lane_id, dataspace_id, author);
+        let journal_dir = tempfile::tempdir().expect("autonomous reservation journal directory");
+        let journal_path = journal_dir.path().join("lane-reservations.norito");
+        let queue =
+            install_autonomous_test_queue(&mut adapter, lane_id, dataspace_id, &journal_path);
+        let empty_journal_len = std::fs::metadata(&journal_path)
+            .expect("stat empty autonomous reservation journal")
+            .len();
+        let entrypoints = enqueue_autonomous_test_transactions(
+            &adapter,
+            &queue,
+            lane_id,
+            dataspace_id,
+            transaction_count,
+        );
+        AutonomousQueueFixture {
+            adapter,
+            lane_id,
+            dataspace_id,
+            _journal_dir: journal_dir,
+            journal_path,
+            empty_journal_len,
+            queue,
+            entrypoints,
+        }
+    }
+
+    fn produced_autonomous_restart_fixture() -> (AutonomousQueueFixture, LaneExecutablePayloadV1) {
+        let mut fixture = autonomous_queue_fixture(true, 1);
+        fixture
+            .adapter
+            .schedule_autonomous_lane_production(0, autonomous_test_candidate_limits(2, 2))
+            .expect("produce durable autonomous payload");
+        let payload = fixture
+            .adapter
+            .pending_autonomous_anchor_payloads
+            .values()
+            .next()
+            .expect("pending autonomous payload")
+            .clone();
+        (fixture, payload)
+    }
+
     fn install_autonomous_fixture_queue_plan_registry_value(
         state: &State,
         binding: &crate::torii_proxy::QueuePlanAdmissionBindingV2,
@@ -25118,20 +23796,15 @@ pub(super) mod tests {
 
     #[test]
     fn pre_kura_direct_release_projection_is_four_validator_bound_and_fail_closed() {
-        let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let lane_id = LaneId::new(1);
-        let dataspace_id = DataSpaceId::new(7);
-        prepare_autonomous_test_lane(&mut adapter, &keys, lane_id, dataspace_id);
-        select_autonomous_test_role(&mut adapter, &keys, lane_id, dataspace_id, true);
-
-        let journal_dir = tempfile::tempdir().expect("pre-Kura release journal directory");
-        let journal_path = journal_dir.path().join("lane-reservations.norito");
-        let queue =
-            install_autonomous_test_queue(&mut adapter, lane_id, dataspace_id, &journal_path);
-        let empty_journal_len = std::fs::metadata(&journal_path)
-            .expect("stat empty pre-Kura reservation journal")
-            .len();
-        enqueue_autonomous_test_transactions(&adapter, &queue, lane_id, dataspace_id, 2);
+        let AutonomousQueueFixture {
+            adapter,
+            lane_id,
+            dataspace_id,
+            journal_path,
+            empty_journal_len,
+            queue,
+            ..
+        } = autonomous_queue_fixture(true, 2);
         let slot = plan_autonomous_lane_reservation_slot(
             adapter.state.as_ref(),
             adapter.kura.as_ref(),
@@ -25242,18 +23915,15 @@ pub(super) mod tests {
 
     #[test]
     fn autonomous_local_author_reserves_fifo_before_durable_hint_free_publication() {
-        let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let lane_id = LaneId::new(1);
-        let dataspace_id = DataSpaceId::new(7);
-        prepare_autonomous_test_lane(&mut adapter, &keys, lane_id, dataspace_id);
-        select_autonomous_test_role(&mut adapter, &keys, lane_id, dataspace_id, true);
-
-        let journal_dir = tempfile::tempdir().expect("autonomous reservation journal directory");
-        let journal_path = journal_dir.path().join("lane-reservations.norito");
-        let queue =
-            install_autonomous_test_queue(&mut adapter, lane_id, dataspace_id, &journal_path);
-        let expected_entrypoints =
-            enqueue_autonomous_test_transactions(&adapter, &queue, lane_id, dataspace_id, 4);
+        let AutonomousQueueFixture {
+            mut adapter,
+            lane_id,
+            dataspace_id,
+            journal_path,
+            queue,
+            entrypoints: expected_entrypoints,
+            ..
+        } = autonomous_queue_fixture(true, 4);
         let journal_len_before = std::fs::metadata(&journal_path)
             .expect("stat empty reservation journal")
             .len();
@@ -25277,16 +23947,20 @@ pub(super) mod tests {
         assert_eq!(payload.origin_proposal.payload_block_hint, None);
         assert!(lane_executable_payload_carries_lane(
             &payload,
-            lane_id,
-            dataspace_id,
-            payload.origin_proposal.descriptor.lane_incarnation,
+            LaneIncarnation::new(
+                lane_id,
+                dataspace_id,
+                payload.origin_proposal.descriptor.lane_incarnation,
+            ),
         ));
         assert!(
             !lane_executable_payload_carries_lane(
                 &payload,
-                lane_id,
-                dataspace_id,
-                Hash::new(b"recreated autonomous lane incarnation"),
+                LaneIncarnation::new(
+                    lane_id,
+                    dataspace_id,
+                    Hash::new(b"recreated autonomous lane incarnation"),
+                ),
             ),
             "incarnation-A payload ownership must not ABA-block incarnation B"
         );
@@ -25295,9 +23969,11 @@ pub(super) mod tests {
         assert!(
             lane_executable_payload_carries_lane(
                 &misaligned_payload,
-                lane_id,
-                dataspace_id,
-                Hash::new(b"recreated autonomous lane incarnation"),
+                LaneIncarnation::new(
+                    lane_id,
+                    dataspace_id,
+                    Hash::new(b"recreated autonomous lane incarnation"),
+                ),
             ),
             "malformed routing/receipt alignment must fail closed"
         );
@@ -25320,16 +23996,13 @@ pub(super) mod tests {
             "queue ownership must be appended durably before publication"
         );
         assert_eq!(
-            adapter
-                .kura
-                .read_autonomous_lane_block_artifact(
-                    lane_id,
-                    payload.origin_proposal.descriptor.lane_block_height,
-                    adapter.native_chain_id_hash(),
-                    adapter.context.epoch,
-                )
-                .expect("read durable autonomous payload")
-                .executable_payload,
+            autonomous_lane_artifact_at(
+                &adapter,
+                lane_id,
+                payload.origin_proposal.descriptor.lane_block_height,
+            )
+            .expect("read durable autonomous payload")
+            .executable_payload,
             payload,
             "the published payload must already be recoverable from Kura"
         );
@@ -25367,11 +24040,13 @@ pub(super) mod tests {
 
     #[test]
     fn autonomous_non_author_does_not_take_queue_ownership() {
-        let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let lane_id = LaneId::new(1);
-        let dataspace_id = DataSpaceId::new(7);
-        prepare_autonomous_test_lane(&mut adapter, &keys, lane_id, dataspace_id);
-        select_autonomous_test_role(&mut adapter, &keys, lane_id, dataspace_id, false);
+        let AutonomousQueueFixture {
+            mut adapter,
+            lane_id,
+            dataspace_id,
+            queue,
+            ..
+        } = autonomous_queue_fixture(false, 1);
         let slot = plan_autonomous_lane_reservation_slot(
             adapter.state.as_ref(),
             adapter.kura.as_ref(),
@@ -25381,12 +24056,6 @@ pub(super) mod tests {
         )
         .expect("plan non-author autonomous slot");
 
-        let journal_dir = tempfile::tempdir().expect("autonomous reservation journal directory");
-        let journal_path = journal_dir.path().join("lane-reservations.norito");
-        let queue =
-            install_autonomous_test_queue(&mut adapter, lane_id, dataspace_id, &journal_path);
-        enqueue_autonomous_test_transactions(&adapter, &queue, lane_id, dataspace_id, 1);
-
         adapter
             .schedule_autonomous_lane_production(0, autonomous_test_candidate_limits(2, 2))
             .expect("run non-author autonomous producer tick");
@@ -25394,63 +24063,24 @@ pub(super) mod tests {
         assert!(queue.live_lane_reservations().is_empty());
         assert_eq!(queue.queued_len(), 1);
         assert!(adapter.pending_autonomous_anchor_payloads.is_empty());
-        assert!(
-            adapter
-                .kura
-                .read_autonomous_lane_block_artifact(
-                    lane_id,
-                    slot.lane_block_height,
-                    adapter.native_chain_id_hash(),
-                    adapter.context.epoch,
-                )
-                .is_none()
-        );
+        assert!(autonomous_lane_artifact_at(&adapter, lane_id, slot.lane_block_height).is_none());
     }
 
     #[test]
     fn autonomous_restart_hydrates_durable_hint_free_payload_and_queue_owner() {
-        let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let lane_id = LaneId::new(1);
-        let dataspace_id = DataSpaceId::new(7);
-        prepare_autonomous_test_lane(&mut adapter, &keys, lane_id, dataspace_id);
-        select_autonomous_test_role(&mut adapter, &keys, lane_id, dataspace_id, true);
-
-        let journal_dir = tempfile::tempdir().expect("autonomous reservation journal directory");
-        let journal_path = journal_dir.path().join("lane-reservations.norito");
-        let queue =
-            install_autonomous_test_queue(&mut adapter, lane_id, dataspace_id, &journal_path);
-        enqueue_autonomous_test_transactions(&adapter, &queue, lane_id, dataspace_id, 1);
-        adapter
-            .schedule_autonomous_lane_production(0, autonomous_test_candidate_limits(2, 2))
-            .expect("produce durable autonomous payload");
-        let payload = adapter
-            .pending_autonomous_anchor_payloads
-            .values()
-            .next()
-            .expect("pending autonomous payload")
-            .clone();
+        let (fixture, payload) = produced_autonomous_restart_fixture();
+        let AutonomousQueueFixture {
+            adapter,
+            lane_id,
+            dataspace_id,
+            journal_path,
+            queue,
+            ..
+        } = fixture;
         assert_eq!(payload.origin_proposal.payload_block_hint, None);
 
-        let context = adapter.context.clone();
-        let local_peer = adapter.local_peer.clone();
-        let local_key = adapter.key_pair.clone();
-        let state = Arc::clone(&adapter.state);
-        let kura = Arc::clone(&adapter.kura);
-        let adapter_limits = adapter.limits;
-        drop(adapter);
         drop(queue);
-
-        let mut recovered = V2LaneWorkAdapter::new(
-            context,
-            local_peer,
-            local_key,
-            true,
-            state,
-            kura,
-            adapter_limits,
-            None,
-        )
-        .expect("reopen autonomous lane adapter");
+        let mut recovered = reopen_adapter(adapter);
         assert_eq!(
             recovered.pending_autonomous_anchor_payloads.values().next(),
             Some(&payload),
@@ -25475,48 +24105,12 @@ pub(super) mod tests {
 
     #[test]
     fn autonomous_restart_rejects_conflicting_in_memory_payload_for_durable_slot() {
-        let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let lane_id = LaneId::new(1);
-        let dataspace_id = DataSpaceId::new(7);
-        prepare_autonomous_test_lane(&mut adapter, &keys, lane_id, dataspace_id);
-        select_autonomous_test_role(&mut adapter, &keys, lane_id, dataspace_id, true);
-
-        let journal_dir = tempfile::tempdir().expect("autonomous reservation journal directory");
-        let journal_path = journal_dir.path().join("lane-reservations.norito");
-        let queue =
-            install_autonomous_test_queue(&mut adapter, lane_id, dataspace_id, &journal_path);
-        enqueue_autonomous_test_transactions(&adapter, &queue, lane_id, dataspace_id, 1);
-        adapter
-            .schedule_autonomous_lane_production(0, autonomous_test_candidate_limits(2, 2))
-            .expect("produce durable autonomous payload");
-        let payload = adapter
-            .pending_autonomous_anchor_payloads
-            .values()
-            .next()
-            .expect("pending autonomous payload")
-            .clone();
+        let (fixture, payload) = produced_autonomous_restart_fixture();
+        let AutonomousQueueFixture { adapter, queue, .. } = fixture;
         let payload_key = AutonomousLanePayloadKey::from(&payload.origin_proposal);
 
-        let context = adapter.context.clone();
-        let local_peer = adapter.local_peer.clone();
-        let local_key = adapter.key_pair.clone();
-        let state = Arc::clone(&adapter.state);
-        let kura = Arc::clone(&adapter.kura);
-        let adapter_limits = adapter.limits;
-        drop(adapter);
         drop(queue);
-
-        let mut recovered = V2LaneWorkAdapter::new(
-            context,
-            local_peer,
-            local_key,
-            true,
-            state,
-            kura,
-            adapter_limits,
-            None,
-        )
-        .expect("reopen autonomous lane adapter");
+        let mut recovered = reopen_adapter(adapter);
         recovered
             .pending_autonomous_anchor_payloads
             .get_mut(&payload_key)
@@ -25543,18 +24137,14 @@ pub(super) mod tests {
 
     #[test]
     fn autonomous_small_payload_and_scan_limits_cannot_over_reserve() {
-        let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let lane_id = LaneId::new(1);
-        let dataspace_id = DataSpaceId::new(7);
-        prepare_autonomous_test_lane(&mut adapter, &keys, lane_id, dataspace_id);
-        select_autonomous_test_role(&mut adapter, &keys, lane_id, dataspace_id, true);
-
-        let journal_dir = tempfile::tempdir().expect("autonomous reservation journal directory");
-        let journal_path = journal_dir.path().join("lane-reservations.norito");
-        let queue =
-            install_autonomous_test_queue(&mut adapter, lane_id, dataspace_id, &journal_path);
-        let expected_entrypoints =
-            enqueue_autonomous_test_transactions(&adapter, &queue, lane_id, dataspace_id, 3);
+        let AutonomousQueueFixture {
+            mut adapter,
+            lane_id,
+            dataspace_id,
+            queue,
+            entrypoints: expected_entrypoints,
+            ..
+        } = autonomous_queue_fixture(true, 3);
         assert_eq!(
             autonomous_route_quota_for_test(&adapter, lane_id, dataspace_id, 2),
             1
@@ -25603,7 +24193,7 @@ pub(super) mod tests {
         let key = keys[0].clone();
         let mut context = base.context.clone();
         context.roster = vec![wire::ValidatorPower {
-            validator: PeerId::new(key.public_key().clone()),
+            validator: peer_for_key(&key),
             power: 1,
         }];
         context.quorum =
@@ -25619,7 +24209,7 @@ pub(super) mod tests {
         drop(base);
         let mut adapter = V2LaneWorkAdapter::new(
             context,
-            PeerId::new(key.public_key().clone()),
+            peer_for_key(&key),
             key.clone(),
             true,
             state,
@@ -25629,57 +24219,19 @@ pub(super) mod tests {
         )
         .expect("open single-validator lane adapter");
 
-        let (source_block, mut proposal) =
-            planned_lane_candidate_block_at_view(&adapter, std::slice::from_ref(&key), 0);
-        proposal.payload_block_hint = None;
-        let entrypoint = source_block
-            .external_entrypoints_cloned()
-            .next()
-            .expect("autonomous entrypoint");
-        let accepted = crate::tx::AcceptedTransaction::new_unchecked_entrypoint(
-            std::borrow::Cow::Owned(entrypoint.clone()),
-        );
-        let routing_plan = RoutingPlan::single(RoutingDecision::new(
-            proposal.descriptor.lane_id,
-            proposal.descriptor.dataspace_id,
-        ));
-        let mut reservation = crate::queue::LaneQueueReservationKeyV2 {
-            version: crate::queue::LaneQueueReservationKeyV2::VERSION,
-            signed_transaction_hash: accepted.hash(),
-            entrypoint_hash: entrypoint.hash(),
-            queue_plan_admission_binding_hash: Hash::new(
-                b"direct-decision-queue-plan-admission-binding",
-            ),
-            routing_plan_digest: routing_plan.digest(),
-            coordinator_leg: routing_plan.coordinator_leg(),
-            lane_id: proposal.descriptor.lane_id,
-            dataspace_id: proposal.descriptor.dataspace_id,
-            lane_incarnation: proposal.descriptor.lane_incarnation,
-            proposal_height: proposal.descriptor.proposal_height,
-            lane_block_height: proposal.descriptor.lane_block_height,
-            lane_block_view: proposal.descriptor.lane_block_view,
-            reservation_owner_hash: Hash::new(b"direct-decision-reservation-owner"),
-            proposal_identity_hash: proposal.proposal_hash,
-        };
-        let producer = adapter.local_peer.clone();
-        bind_canonical_autonomous_reservation_identity(
+        let AutonomousPayloadFixture {
+            block: _,
+            proposal,
+            payload,
+            producer,
+            ..
+        } = autonomous_payload_fixture(
             &adapter,
-            &proposal,
-            &producer,
-            &mut reservation,
+            std::slice::from_ref(&key),
+            true,
+            b"direct-decision-queue-plan-admission-binding",
+            b"direct-decision-reservation-owner",
         );
-        let payload = LaneExecutablePayloadV1::new_signed_with_reservations(
-            adapter.native_chain_id_hash(),
-            adapter.context.epoch,
-            proposal.clone(),
-            vec![entrypoint],
-            vec![reservation],
-            vec![routing_plan],
-            vec![None],
-            producer.clone(),
-            key.private_key(),
-        )
-        .expect("signed hint-free autonomous payload");
         adapter
             .kura
             .persist_lane_executable_payload(
@@ -25688,16 +24240,12 @@ pub(super) mod tests {
                 adapter.context.epoch,
             )
             .expect("persist producer payload before carrier selection");
-        assert_eq!(
-            adapter.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneExecutablePayload(payload.clone()),
-                    Some(producer),
-                ),
-                0,
-            ),
-            V2LaneIngressOutcome::Inserted
-        );
+        assert_inserted(accept_autonomous_payload(
+            &mut adapter,
+            payload.clone(),
+            producer,
+            0,
+        ));
 
         let envelope = autonomous_lane_payload_envelope(
             &payload,
@@ -25733,15 +24281,10 @@ pub(super) mod tests {
         let receipt = KuraV2CommitReceipt::for_test(&finality);
         let stale_lock = wire::BlockSubject {
             parent_block_hash: decided.parent_block_hash,
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(
-                b"stale-single-validator-local-lock",
-            )),
+            block_hash: test_block_hash(b"stale-single-validator-local-lock"),
             payload_hash: Hash::new(b"stale-single-validator-local-lock-payload"),
         };
-        assert_eq!(
-            adapter.mark_global_body_locked(locked_round, stale_lock),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
+        assert_global_lock_inserted(adapter.mark_global_body_locked(locked_round, stale_lock));
         // Model the runner race exactly: Decision is published before another
         // local proposal-scheduling turn can consume the worker's body load,
         // and it supersedes this validator's different local Prepare lock.
@@ -25756,33 +24299,20 @@ pub(super) mod tests {
             adapter.globally_locked_body.map(|lock| lock.subject),
             Some(stale_lock)
         );
-        let committed = ValidBlock::committed_from_replay_signed_block(carrier);
-        commit_test_block_to_state(adapter.state.as_ref(), &committed, &adapter.context);
+        commit_signed_test_block(&adapter, carrier);
         assert!(
-            adapter
-                .kura
-                .read_lane_block_execution_input(
-                    proposal.descriptor.lane_id,
-                    proposal.descriptor.lane_block_height,
-                )
-                .is_none(),
+            !lane_execution_input_available(&adapter, &proposal),
             "Decision arrived before the live locked-body binding path"
         );
 
-        assert_ne!(
+        assert_not_rejected(
             adapter
                 .recover_decided_canonical_lane_body(&receipt, &finality)
                 .expect("recover exact receipt-authorized canonical carrier"),
-            V2LaneIngressOutcome::Rejected
+            "receipt-authorized canonical recovery must make progress",
         );
         assert!(
-            adapter
-                .kura
-                .read_lane_block_execution_input(
-                    proposal.descriptor.lane_id,
-                    proposal.descriptor.lane_block_height,
-                )
-                .is_some(),
+            lane_execution_input_available(&adapter, &proposal),
             "receipt-bound recovery must persist execution input before READY"
         );
         assert_eq!(
@@ -25792,21 +24322,10 @@ pub(super) mod tests {
             1
         );
         assert!(
-            adapter
-                .kura
-                .read_lane_block_execution_input(
-                    proposal.descriptor.lane_id,
-                    proposal.descriptor.lane_block_height,
-                )
-                .is_some(),
+            lane_execution_input_available(&adapter, &proposal),
             "canonical fallback must persist execution input before READY"
         );
-        let durable = adapter
-            .kura
-            .read_certified_lane_block_artifact(
-                proposal.descriptor.lane_id,
-                proposal.descriptor.lane_block_height,
-            )
+        let durable = certified_lane_artifact(&adapter, &proposal)
             .expect("1-of-1 READY and Commit votes produce a durable certificate");
         assert!(durable.prepare_qc.payload_availability_qc.is_some());
         assert!(
@@ -25821,7 +24340,19 @@ pub(super) mod tests {
     #[test]
     fn autonomous_ready_crosses_payload_and_certificate_durability_before_commit_vote() {
         let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let (block, proposal) = planned_lane_candidate_block_at_view(&adapter, &keys, 0);
+        let AutonomousPayloadFixture {
+            block,
+            proposal,
+            payload,
+            producer,
+            ..
+        } = autonomous_payload_fixture(
+            &adapter,
+            &keys,
+            false,
+            b"autonomous-ready-queue-plan-admission-binding",
+            b"autonomous-ready-reservation-owner",
+        );
         select_autonomous_test_role(
             &mut adapter,
             &keys,
@@ -25829,81 +24360,14 @@ pub(super) mod tests {
             proposal.descriptor.dataspace_id,
             true,
         );
-        let entrypoint = block
-            .external_entrypoints_cloned()
-            .next()
-            .expect("planned autonomous entrypoint");
-        let accepted = crate::tx::AcceptedTransaction::new_unchecked_entrypoint(
-            std::borrow::Cow::Owned(entrypoint.clone()),
-        );
-        let routing_plan = RoutingPlan::single(RoutingDecision::new(
-            proposal.descriptor.lane_id,
-            proposal.descriptor.dataspace_id,
+        assert_inserted(accept_autonomous_payload(
+            &mut adapter,
+            payload.clone(),
+            producer,
+            0,
         ));
-        let mut reservation = crate::queue::LaneQueueReservationKeyV2 {
-            version: crate::queue::LaneQueueReservationKeyV2::VERSION,
-            signed_transaction_hash: accepted.hash(),
-            entrypoint_hash: entrypoint.hash(),
-            queue_plan_admission_binding_hash: Hash::new(
-                b"autonomous-ready-queue-plan-admission-binding",
-            ),
-            routing_plan_digest: routing_plan.digest(),
-            coordinator_leg: routing_plan.coordinator_leg(),
-            lane_id: proposal.descriptor.lane_id,
-            dataspace_id: proposal.descriptor.dataspace_id,
-            lane_incarnation: proposal.descriptor.lane_incarnation,
-            proposal_height: proposal.descriptor.proposal_height,
-            lane_block_height: proposal.descriptor.lane_block_height,
-            lane_block_view: proposal.descriptor.lane_block_view,
-            reservation_owner_hash: Hash::new(b"autonomous-ready-reservation-owner"),
-            proposal_identity_hash: proposal.proposal_hash,
-        };
-        let producer = adapter
-            .expected_autonomous_lane_author(&proposal)
-            .expect("deterministic autonomous producer")
-            .clone();
-        bind_canonical_autonomous_reservation_identity(
-            &adapter,
-            &proposal,
-            &producer,
-            &mut reservation,
-        );
-        let producer_key = keys
-            .iter()
-            .find(|key| key.public_key() == producer.public_key())
-            .expect("producer key");
-        let payload = LaneExecutablePayloadV1::new_signed_with_reservations(
-            adapter.native_chain_id_hash(),
-            adapter.context.epoch,
-            proposal.clone(),
-            vec![entrypoint],
-            vec![reservation],
-            vec![routing_plan],
-            vec![None],
-            producer.clone(),
-            producer_key.private_key(),
-        )
-        .expect("signed autonomous payload");
-        assert_eq!(
-            adapter.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneExecutablePayload(payload.clone()),
-                    Some(producer),
-                ),
-                0,
-            ),
-            V2LaneIngressOutcome::Inserted
-        );
         assert!(
-            adapter
-                .kura
-                .read_autonomous_lane_block_artifact(
-                    proposal.descriptor.lane_id,
-                    proposal.descriptor.lane_block_height,
-                    adapter.native_chain_id_hash(),
-                    adapter.context.epoch,
-                )
-                .is_none(),
+            autonomous_lane_artifact(&adapter, &proposal).is_none(),
             "an unprotected global carrier must not make payload bytes durable"
         );
         let availability_body = lane_payload_availability_body(
@@ -25924,54 +24388,26 @@ pub(super) mod tests {
             Err("READY execution input is not durably readable")
         ));
 
-        let (locked_round, locked_subject) = global_lock_for_block(&adapter, &block);
-        assert_eq!(
-            adapter.mark_global_body_locked(locked_round, locked_subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
-        assert_ne!(
-            adapter.bind_locked_global_body(&block),
-            V2LaneIngressOutcome::Rejected
-        );
-        let session_key = crate::lane_consensus::LaneBlockSessionKey {
-            lane_id: proposal.descriptor.lane_id,
-            dataspace_id: proposal.descriptor.dataspace_id,
-            lane_incarnation: proposal.descriptor.lane_incarnation,
-            lane_block_height: proposal.descriptor.lane_block_height,
-            lane_block_view: proposal.descriptor.lane_block_view,
-            proposal_hash: proposal.proposal_hash,
-        };
+        let _ = lock_and_bind_global_body(&mut adapter, &block);
+        let session_key = lane_session_key(&proposal);
         let local_prepare = adapter
             .lane_sessions
             .get(&session_key)
             .and_then(|session| session.prepare_votes.get(&adapter.local_peer))
             .expect("protected durable payload produces a local READY vote");
         assert!(local_prepare.payload_availability_vote.is_some());
-        let durable_payload = adapter
-            .kura
-            .read_autonomous_lane_block_artifact(
-                proposal.descriptor.lane_id,
-                proposal.descriptor.lane_block_height,
-                adapter.native_chain_id_hash(),
-                adapter.context.epoch,
-            )
+        let durable_payload = autonomous_lane_artifact(&adapter, &proposal)
             .expect("protected payload is durable before READY");
         assert_eq!(durable_payload.executable_payload, payload);
         assert!(durable_payload.availability_certificate.is_none());
         assert!(
-            adapter
-                .kura
-                .read_lane_block_execution_input(
-                    proposal.descriptor.lane_id,
-                    proposal.descriptor.lane_block_height,
-                )
-                .is_some(),
+            lane_execution_input_available(&adapter, &proposal),
             "READY authorization must follow durable execution input"
         );
         assert!(
             !adapter
                 .lane_ready_authorizations
-                .contains_key(&V2LaneWorkAdapter::lane_ready_session_key(&proposal)),
+                .contains_key(&lane_session_key(&proposal)),
             "the local READY signer must consume its move-only authorization"
         );
         assert!(
@@ -25981,147 +24417,35 @@ pub(super) mod tests {
             "an authorized in-memory READY body cannot replay without a fresh durable capability"
         );
 
-        let validator_set_pops = proposal
-            .descriptor
-            .validator_set
-            .iter()
-            .map(|validator| {
-                let key = keys
-                    .iter()
-                    .find(|candidate| candidate.public_key() == validator.public_key())
-                    .expect("fixture validator key");
-                iroha_crypto::bls_normal_pop_prove(key.private_key())
-                    .expect("fixture validator proof of possession")
-            })
-            .collect::<Vec<_>>();
-        let local_key = keys
-            .iter()
-            .find(|key| key.public_key() == adapter.local_peer.public_key())
-            .expect("local READY key");
+        let validator_set_pops = proposal_validator_pops(&proposal, &keys);
+        for drift in [
+            ReadyAuthorizationDrift::LaneIncarnation,
+            ReadyAuthorizationDrift::ProposalHash,
+            ReadyAuthorizationDrift::Signer,
+            ReadyAuthorizationDrift::HeightContext,
+        ] {
+            assert_eq!(
+                ready_vote_with_authorization_drift(
+                    &adapter,
+                    &keys,
+                    &payload,
+                    &proposal,
+                    &availability_body,
+                    &validator_set_pops,
+                    drift,
+                ),
+                Err(LaneAutonomousArtifactError::AvailabilityAuthorizationMismatch)
+            );
+        }
 
-        let authorization = adapter
-            .kura
-            .mint_lane_ready_authorization(
-                &payload,
-                &proposal,
-                &availability_body,
-                &adapter.local_peer,
-                adapter.context.id(),
-            )
-            .expect("exact durable input remints restart authority");
-        let mut stale_incarnation = proposal.clone();
-        stale_incarnation.descriptor.lane_incarnation =
-            Hash::new(b"stale-ready-lane-incarnation");
-        assert_eq!(
-            LanePayloadAvailabilityVoteV1::new_signed_with_authorization(
-                authorization,
-                &stale_incarnation,
-                availability_body.clone(),
-                adapter.local_peer.clone(),
-                validator_set_pops.clone(),
-                local_key.private_key(),
-                adapter.context.id(),
-            ),
-            Err(LaneAutonomousArtifactError::AvailabilityAuthorizationMismatch)
-        );
-
-        let authorization = adapter
-            .kura
-            .mint_lane_ready_authorization(
-                &payload,
-                &proposal,
-                &availability_body,
-                &adapter.local_peer,
-                adapter.context.id(),
-            )
-            .expect("exact proposal authority");
-        let mut proposal_drift = proposal.clone();
-        proposal_drift.proposal_hash = Hash::new(b"drifted-ready-proposal");
-        assert_eq!(
-            LanePayloadAvailabilityVoteV1::new_signed_with_authorization(
-                authorization,
-                &proposal_drift,
-                availability_body.clone(),
-                adapter.local_peer.clone(),
-                validator_set_pops.clone(),
-                local_key.private_key(),
-                adapter.context.id(),
-            ),
-            Err(LaneAutonomousArtifactError::AvailabilityAuthorizationMismatch)
-        );
-
-        let wrong_signer_key = keys
-            .iter()
-            .find(|key| key.public_key() != adapter.local_peer.public_key())
-            .expect("different committee signer");
-        let wrong_signer = PeerId::new(wrong_signer_key.public_key().clone());
-        let authorization = adapter
-            .kura
-            .mint_lane_ready_authorization(
-                &payload,
-                &proposal,
-                &availability_body,
-                &adapter.local_peer,
-                adapter.context.id(),
-            )
-            .expect("exact signer authority");
-        assert_eq!(
-            LanePayloadAvailabilityVoteV1::new_signed_with_authorization(
-                authorization,
-                &proposal,
-                availability_body.clone(),
-                wrong_signer,
-                validator_set_pops.clone(),
-                wrong_signer_key.private_key(),
-                adapter.context.id(),
-            ),
-            Err(LaneAutonomousArtifactError::AvailabilityAuthorizationMismatch)
-        );
-
-        let authorization = adapter
-            .kura
-            .mint_lane_ready_authorization(
-                &payload,
-                &proposal,
-                &availability_body,
-                &adapter.local_peer,
-                adapter.context.id(),
-            )
-            .expect("exact session authority");
-        let wrong_context_id = wire::HeightContextId(HashOf::from_untyped_unchecked(Hash::new(
-            b"wrong-ready-height-context",
-        )));
-        assert_eq!(
-            LanePayloadAvailabilityVoteV1::new_signed_with_authorization(
-                authorization,
-                &proposal,
-                availability_body.clone(),
-                adapter.local_peer.clone(),
-                validator_set_pops.clone(),
-                local_key.private_key(),
-                wrong_context_id,
-            ),
-            Err(LaneAutonomousArtifactError::AvailabilityAuthorizationMismatch)
-        );
-
-        let recovered_authorization = adapter
-            .kura
-            .mint_lane_ready_authorization(
-                &payload,
-                &proposal,
-                &availability_body,
-                &adapter.local_peer,
-                adapter.context.id(),
-            )
-            .expect("restart recovery remints exact durable READY authority");
-        let recovered_vote = LanePayloadAvailabilityVoteV1::new_signed_with_authorization(
-            recovered_authorization,
+        let recovered_vote = ready_vote_with_authorization_drift(
+            &adapter,
+            &keys,
+            &payload,
             &proposal,
-            availability_body.clone(),
-            adapter.local_peer.clone(),
-            validator_set_pops,
-            local_key.private_key(),
-            adapter.context.id(),
+            &availability_body,
+            &validator_set_pops,
+            ReadyAuthorizationDrift::None,
         )
         .expect("recovered exact authority signs the same READY body");
         assert_eq!(recovered_vote.body, availability_body);
@@ -26207,14 +24531,7 @@ pub(super) mod tests {
             .expect("READY quorum seals autonomous PrepareQC");
         assert!(prepare_qc.payload_availability_qc.is_some());
         assert!(
-            adapter
-                .kura
-                .read_autonomous_lane_block_artifact(
-                    proposal.descriptor.lane_id,
-                    proposal.descriptor.lane_block_height,
-                    adapter.native_chain_id_hash(),
-                    adapter.context.epoch,
-                )
+            autonomous_lane_artifact(&adapter, &proposal)
                 .is_some_and(|artifact| artifact.availability_certificate.is_none()),
             "quorum formation alone is not a durability boundary"
         );
@@ -26232,14 +24549,7 @@ pub(super) mod tests {
             "Commit vote follows durable READY publication and carries no second READY vote"
         );
         assert_eq!(
-            adapter
-                .kura
-                .read_autonomous_lane_block_artifact(
-                    proposal.descriptor.lane_id,
-                    proposal.descriptor.lane_block_height,
-                    adapter.native_chain_id_hash(),
-                    adapter.context.epoch,
-                )
+            autonomous_lane_artifact(&adapter, &proposal)
                 .and_then(|artifact| artifact.availability_certificate),
             Some(DurableLanePayloadAvailabilityCertificateV1 {
                 certificate: prepare_qc,
@@ -26250,73 +24560,28 @@ pub(super) mod tests {
     #[test]
     fn candidate_provider_anchors_pending_autonomous_payload_and_defers_queue_conflict() {
         let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let (block, mut proposal) = planned_lane_candidate_block_at_view(&adapter, &keys, 0);
-        proposal.payload_block_hint = None;
-        let entrypoint = block
-            .external_entrypoints_cloned()
-            .next()
-            .expect("pending autonomous entrypoint");
+        let AutonomousPayloadFixture {
+            entrypoint,
+            routing_plan,
+            payload,
+            producer,
+            ..
+        } = autonomous_payload_fixture(
+            &adapter,
+            &keys,
+            true,
+            b"pending-autonomous-queue-plan-admission-binding",
+            b"pending-autonomous-reservation-owner",
+        );
         let accepted = crate::tx::AcceptedTransaction::new_unchecked_entrypoint(
             std::borrow::Cow::Owned(entrypoint.clone()),
         );
-        let routing_plan = RoutingPlan::single(RoutingDecision::new(
-            proposal.descriptor.lane_id,
-            proposal.descriptor.dataspace_id,
+        assert_inserted(accept_autonomous_payload(
+            &mut adapter,
+            payload.clone(),
+            producer,
+            0,
         ));
-        let mut reservation = crate::queue::LaneQueueReservationKeyV2 {
-            version: crate::queue::LaneQueueReservationKeyV2::VERSION,
-            signed_transaction_hash: accepted.hash(),
-            entrypoint_hash: entrypoint.hash(),
-            queue_plan_admission_binding_hash: Hash::new(
-                b"pending-autonomous-queue-plan-admission-binding",
-            ),
-            routing_plan_digest: routing_plan.digest(),
-            coordinator_leg: routing_plan.coordinator_leg(),
-            lane_id: proposal.descriptor.lane_id,
-            dataspace_id: proposal.descriptor.dataspace_id,
-            lane_incarnation: proposal.descriptor.lane_incarnation,
-            proposal_height: proposal.descriptor.proposal_height,
-            lane_block_height: proposal.descriptor.lane_block_height,
-            lane_block_view: proposal.descriptor.lane_block_view,
-            reservation_owner_hash: Hash::new(b"pending-autonomous-reservation-owner"),
-            proposal_identity_hash: proposal.proposal_hash,
-        };
-        let producer = adapter
-            .expected_autonomous_lane_author(&proposal)
-            .expect("deterministic pending autonomous producer")
-            .clone();
-        bind_canonical_autonomous_reservation_identity(
-            &adapter,
-            &proposal,
-            &producer,
-            &mut reservation,
-        );
-        let producer_key = keys
-            .iter()
-            .find(|key| key.public_key() == producer.public_key())
-            .expect("pending autonomous producer key");
-        let payload = LaneExecutablePayloadV1::new_signed_with_reservations(
-            adapter.native_chain_id_hash(),
-            adapter.context.epoch,
-            proposal,
-            vec![entrypoint],
-            vec![reservation],
-            vec![routing_plan.clone()],
-            vec![None],
-            producer.clone(),
-            producer_key.private_key(),
-        )
-        .expect("signed hint-free autonomous payload");
-        assert_eq!(
-            adapter.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneExecutablePayload(payload.clone()),
-                    Some(producer),
-                ),
-                0,
-            ),
-            V2LaneIngressOutcome::Inserted
-        );
 
         let context = adapter.context.clone();
         let conflicting = CandidateDescriptor::new(&accepted, &routing_plan);
@@ -26396,14 +24661,7 @@ pub(super) mod tests {
         let dataspace_id = DataSpaceId::new(7);
         prepare_autonomous_test_lane(&mut adapter, &keys, lane_id, dataspace_id);
 
-        let transaction_key = KeyPair::try_from_seed(vec![0xE1; 32], Algorithm::Ed25519)
-            .expect("deterministic autonomous-route transaction key");
-        let transaction = TransactionBuilder::new(
-            adapter.context.chain_id.clone(),
-            AccountId::new(transaction_key.public_key().clone()),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(transaction_key.private_key());
+        let (transaction, _) = empty_signed_transaction(adapter.context.chain_id.clone(), 0xE1);
         let accepted =
             crate::tx::AcceptedTransaction::new_unchecked(std::borrow::Cow::Owned(transaction));
         let routing_plan = RoutingPlan::single(RoutingDecision::new(lane_id, dataspace_id));
@@ -26431,72 +24689,25 @@ pub(super) mod tests {
     #[test]
     fn losing_autonomous_carrier_is_durably_retired_before_cache_drop() {
         let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let (losing_block, proposal) = planned_lane_candidate_block_at_view(&adapter, &keys, 0);
-        let entrypoint = losing_block
-            .external_entrypoints_cloned()
-            .next()
-            .expect("losing autonomous entrypoint");
-        let accepted = crate::tx::AcceptedTransaction::new_unchecked_entrypoint(
-            std::borrow::Cow::Owned(entrypoint.clone()),
-        );
-        let routing_plan = RoutingPlan::single(RoutingDecision::new(
-            proposal.descriptor.lane_id,
-            proposal.descriptor.dataspace_id,
-        ));
-        let mut reservation = crate::queue::LaneQueueReservationKeyV2 {
-            version: crate::queue::LaneQueueReservationKeyV2::VERSION,
-            signed_transaction_hash: accepted.hash(),
-            entrypoint_hash: entrypoint.hash(),
-            queue_plan_admission_binding_hash: Hash::new(
-                b"losing-autonomous-queue-plan-admission-binding",
-            ),
-            routing_plan_digest: routing_plan.digest(),
-            coordinator_leg: routing_plan.coordinator_leg(),
-            lane_id: proposal.descriptor.lane_id,
-            dataspace_id: proposal.descriptor.dataspace_id,
-            lane_incarnation: proposal.descriptor.lane_incarnation,
-            proposal_height: proposal.descriptor.proposal_height,
-            lane_block_height: proposal.descriptor.lane_block_height,
-            lane_block_view: proposal.descriptor.lane_block_view,
-            reservation_owner_hash: Hash::new(b"losing-autonomous-reservation-owner"),
-            proposal_identity_hash: proposal.proposal_hash,
-        };
-        let producer = adapter
-            .expected_autonomous_lane_author(&proposal)
-            .expect("deterministic losing autonomous producer")
-            .clone();
-        bind_canonical_autonomous_reservation_identity(
+        let AutonomousPayloadFixture {
+            block: losing_block,
+            proposal,
+            payload,
+            producer,
+            ..
+        } = autonomous_payload_fixture(
             &adapter,
-            &proposal,
-            &producer,
-            &mut reservation,
+            &keys,
+            false,
+            b"losing-autonomous-queue-plan-admission-binding",
+            b"losing-autonomous-reservation-owner",
         );
-        let producer_key = keys
-            .iter()
-            .find(|key| key.public_key() == producer.public_key())
-            .expect("losing autonomous producer key");
-        let payload = LaneExecutablePayloadV1::new_signed_with_reservations(
-            adapter.native_chain_id_hash(),
-            adapter.context.epoch,
-            proposal.clone(),
-            vec![entrypoint],
-            vec![reservation],
-            vec![routing_plan],
-            vec![None],
+        assert_inserted(accept_autonomous_payload(
+            &mut adapter,
+            payload.clone(),
             producer.clone(),
-            producer_key.private_key(),
-        )
-        .expect("signed losing autonomous payload");
-        assert_eq!(
-            adapter.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneExecutablePayload(payload.clone()),
-                    Some(producer.clone()),
-                ),
-                0,
-            ),
-            V2LaneIngressOutcome::Inserted
-        );
+            0,
+        ));
 
         let queue = Arc::new(Queue::test(
             iroha_config::parameters::actual::Queue::default(),
@@ -26507,16 +24718,11 @@ pub(super) mod tests {
             .expect("install live queue before retiring losing ownership");
         let (round, losing_subject) = global_lock_for_block(&adapter, &losing_block);
         let winning_subject = wire::BlockSubject {
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(
-                b"winning-control-only-carrier-block",
-            )),
+            block_hash: test_block_hash(b"winning-control-only-carrier-block"),
             payload_hash: Hash::new(b"winning-control-only-carrier-payload"),
             ..losing_subject
         };
-        assert_eq!(
-            adapter.mark_global_body_locked(round, winning_subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
+        assert_global_lock_inserted(adapter.mark_global_body_locked(round, winning_subject));
 
         assert!(adapter.autonomous_payloads.is_empty());
         let retirement = adapter
@@ -26535,127 +24741,60 @@ pub(super) mod tests {
         );
         assert!(queue.live_lane_reservations().is_empty());
         assert!(!adapter.output_guard.restart_required());
-        assert_eq!(
-            adapter.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneExecutablePayload(payload),
-                    Some(producer),
-                ),
-                round.view,
-            ),
-            V2LaneIngressOutcome::Rejected,
-            "a delayed payload from the retired carrier must not reclaim the slot"
+        assert_rejected_with(
+            accept_autonomous_payload(&mut adapter, payload, producer, round.view),
+            "a delayed payload from the retired carrier must not reclaim the slot",
         );
     }
 
     #[test]
     fn autonomous_payload_and_new_view_ingress_are_exact_and_contiguous() {
         let (mut adapter, keys) = fixture(wire::ConsensusMode::Permissioned);
-        let (block, proposal) = planned_lane_candidate_block_at_view(&adapter, &keys, 0);
-        let entrypoint = block
-            .external_entrypoints_cloned()
-            .next()
-            .expect("planned autonomous entrypoint");
-        let accepted = crate::tx::AcceptedTransaction::new_unchecked_entrypoint(
-            std::borrow::Cow::Owned(entrypoint.clone()),
-        );
-        let routing_plan = RoutingPlan::single(RoutingDecision::new(
-            proposal.descriptor.lane_id,
-            proposal.descriptor.dataspace_id,
-        ));
-        let mut reservation = crate::queue::LaneQueueReservationKeyV2 {
-            version: crate::queue::LaneQueueReservationKeyV2::VERSION,
-            signed_transaction_hash: accepted.hash(),
-            entrypoint_hash: entrypoint.hash(),
-            queue_plan_admission_binding_hash: Hash::new(
-                b"autonomous-ingress-queue-plan-admission-binding",
-            ),
-            routing_plan_digest: routing_plan.digest(),
-            coordinator_leg: routing_plan.coordinator_leg(),
-            lane_id: proposal.descriptor.lane_id,
-            dataspace_id: proposal.descriptor.dataspace_id,
-            lane_incarnation: proposal.descriptor.lane_incarnation,
-            proposal_height: proposal.descriptor.proposal_height,
-            lane_block_height: proposal.descriptor.lane_block_height,
-            lane_block_view: proposal.descriptor.lane_block_view,
-            reservation_owner_hash: Hash::new(b"autonomous-ingress-reservation-owner"),
-            proposal_identity_hash: proposal.proposal_hash,
-        };
-        let producer = adapter
-            .expected_autonomous_lane_author(&proposal)
-            .expect("deterministic autonomous producer")
-            .clone();
-        bind_canonical_autonomous_reservation_identity(
+        let AutonomousPayloadFixture {
+            block,
+            payload,
+            producer,
+            ..
+        } = autonomous_payload_fixture(
             &adapter,
-            &proposal,
-            &producer,
-            &mut reservation,
+            &keys,
+            false,
+            b"autonomous-ingress-queue-plan-admission-binding",
+            b"autonomous-ingress-reservation-owner",
         );
-        let producer_key = keys
-            .iter()
-            .find(|key| key.public_key() == producer.public_key())
-            .expect("producer key");
-        let payload = LaneExecutablePayloadV1::new_signed_with_reservations(
-            adapter.native_chain_id_hash(),
-            adapter.context.epoch,
-            proposal,
-            vec![entrypoint],
-            vec![reservation],
-            vec![routing_plan],
-            vec![None],
-            producer.clone(),
-            producer_key.private_key(),
-        )
-        .expect("signed autonomous payload");
 
         let wrong_sender = keys
             .iter()
-            .map(|key| PeerId::new(key.public_key().clone()))
+            .map(peer_for_key)
             .find(|peer| peer != &producer)
             .expect("non-producer sender");
-        assert_eq!(
-            adapter.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneExecutablePayload(payload.clone()),
-                    Some(wrong_sender),
-                ),
-                0,
-            ),
-            V2LaneIngressOutcome::Rejected
-        );
+        assert_rejected(accept_autonomous_payload(
+            &mut adapter,
+            payload.clone(),
+            wrong_sender,
+            0,
+        ));
 
         let mut zero_owner = payload.clone();
         zero_owner.reservation_keys[0].reservation_owner_hash = Hash::prehashed([0; Hash::LENGTH]);
-        assert_eq!(
-            adapter.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneExecutablePayload(zero_owner),
-                    Some(producer.clone()),
-                ),
-                0,
-            ),
-            V2LaneIngressOutcome::Rejected
-        );
-        assert_eq!(
-            adapter.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneExecutablePayload(payload.clone()),
-                    Some(producer.clone()),
-                ),
-                0,
-            ),
-            V2LaneIngressOutcome::Inserted
-        );
-        assert_eq!(
-            adapter.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneExecutablePayload(payload.clone()),
-                    Some(producer),
-                ),
-                0,
-            ),
-            V2LaneIngressOutcome::Duplicate
-        );
+        assert_rejected(accept_autonomous_payload(
+            &mut adapter,
+            zero_owner,
+            producer.clone(),
+            0,
+        ));
+        assert_inserted(accept_autonomous_payload(
+            &mut adapter,
+            payload.clone(),
+            producer.clone(),
+            0,
+        ));
+        assert_duplicate(accept_autonomous_payload(
+            &mut adapter,
+            payload.clone(),
+            producer,
+            0,
+        ));
         let premature_body = crate::lane_consensus::LaneBlockNewViewBodyV1::for_transition(
             &payload.origin_proposal,
             &payload,
@@ -26675,27 +24814,16 @@ pub(super) mod tests {
             premature_key.private_key(),
         )
         .expect("signed pre-lock NewView vote");
-        assert_eq!(
-            adapter.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneBlockNewViewVote(premature_vote),
-                    Some(premature_signer),
-                ),
+        assert_rejected_with(
+            accept_lane_message_from(
+                &mut adapter,
+                BlockMessage::LaneBlockNewViewVote(premature_vote),
+                premature_signer,
                 0,
             ),
-            V2LaneIngressOutcome::Rejected,
-            "hinted bytes cannot advance before their exact protected carrier is durable"
+            "hinted bytes cannot advance before their exact protected carrier is durable",
         );
-        let (locked_round, locked_subject) = global_lock_for_block(&adapter, &block);
-        assert_eq!(
-            adapter.mark_global_body_locked(locked_round, locked_subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
-        assert_ne!(
-            adapter.bind_locked_global_body(&block),
-            V2LaneIngressOutcome::Rejected,
-            "NewView is legal only after the exact carrier and payload are durable"
-        );
+        let _ = lock_and_bind_global_body(&mut adapter, &block);
         let payload_key = AutonomousLanePayloadKey::from(&payload.origin_proposal);
         assert_eq!(
             adapter
@@ -26729,16 +24857,14 @@ pub(super) mod tests {
             gap_key.private_key(),
         )
         .expect("signed premature NewView vote");
-        assert_eq!(
-            adapter.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneBlockNewViewVote(gap_vote),
-                    Some(gap_signer),
-                ),
+        assert_rejected_with(
+            accept_lane_message_from(
+                &mut adapter,
+                BlockMessage::LaneBlockNewViewVote(gap_vote),
+                gap_signer,
                 0,
             ),
-            V2LaneIngressOutcome::Rejected,
-            "a valid future transition cannot skip the retained view cursor"
+            "a valid future transition cannot skip the retained view cursor",
         );
 
         let body = crate::lane_consensus::LaneBlockNewViewBodyV1::for_transition(
@@ -26775,17 +24901,7 @@ pub(super) mod tests {
         adapter
             .schedule_autonomous_new_view_timeouts(started_at + timeout, 0, timeout)
             .expect("deadline NewView tick");
-        let first_fanout = adapter
-            .drain_effects(usize::MAX)
-            .into_iter()
-            .filter_map(|effect| match effect {
-                V2LaneWorkEffect::PostLaneBlock {
-                    message: BlockMessage::LaneBlockNewViewVote(vote),
-                    ..
-                } => Some(vote),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let first_fanout = drain_new_view_votes(&mut adapter);
         let local_vote = first_fanout
             .first()
             .cloned()
@@ -26801,17 +24917,7 @@ pub(super) mod tests {
                 timeout,
             )
             .expect("due NewView retransmission tick");
-        let repeated_fanout = adapter
-            .drain_effects(usize::MAX)
-            .into_iter()
-            .filter_map(|effect| match effect {
-                V2LaneWorkEffect::PostLaneBlock {
-                    message: BlockMessage::LaneBlockNewViewVote(vote),
-                    ..
-                } => Some(vote),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let repeated_fanout = drain_new_view_votes(&mut adapter);
         assert!(
             !repeated_fanout.is_empty() && repeated_fanout.iter().all(|vote| vote == &local_vote),
             "a still-due clock retransmits the exact cached vote without changing identity"
@@ -26840,16 +24946,12 @@ pub(super) mod tests {
                 signer_key.private_key(),
             )
             .expect("signed contiguous NewView vote");
-            assert_eq!(
-                adapter.accept_lane_message(
-                    InboundBlockMessage::new(
-                        BlockMessage::LaneBlockNewViewVote(vote.clone()),
-                        Some(signer.clone()),
-                    ),
-                    0,
-                ),
-                V2LaneIngressOutcome::Inserted
-            );
+            assert_inserted(accept_lane_message_from(
+                &mut adapter,
+                BlockMessage::LaneBlockNewViewVote(vote.clone()),
+                signer.clone(),
+                0,
+            ));
             last_vote = vote;
             accepted = accepted.saturating_add(1);
         }
@@ -26873,65 +24975,28 @@ pub(super) mod tests {
                     .all(|proposal| proposal.descriptor.lane_block_view == 0),
             "NewView must not create a second READY/Prepare/Commit subject"
         );
-        assert_eq!(
-            adapter.accept_lane_message(
-                InboundBlockMessage::new(
-                    BlockMessage::LaneBlockNewViewVote(last_vote.clone()),
-                    Some(last_vote.signer.clone()),
-                ),
+        assert_duplicate_with(
+            accept_lane_message_from(
+                &mut adapter,
+                BlockMessage::LaneBlockNewViewVote(last_vote.clone()),
+                last_vote.signer.clone(),
                 0,
             ),
-            V2LaneIngressOutcome::Duplicate,
-            "a post-seal retransmission remains idempotent after the cursor advances"
+            "a post-seal retransmission remains idempotent after the cursor advances",
         );
 
-        let durable_certificate = adapter
-            .kura
-            .read_autonomous_lane_block_artifact(
-                payload.origin_proposal.descriptor.lane_id,
-                payload.origin_proposal.descriptor.lane_block_height,
-                adapter.native_chain_id_hash(),
-                adapter.context.epoch,
-            )
+        let durable_certificate = autonomous_lane_artifact(&adapter, &payload.origin_proposal)
             .and_then(|artifact| {
                 V2LaneWorkAdapter::latest_durable_autonomous_new_view_certificate(&artifact, 1)
                     .cloned()
             })
             .expect("durable view-one certificate");
-        let context = adapter.context.clone();
-        let local_peer = adapter.local_peer.clone();
-        let key_pair = adapter.key_pair.clone();
-        let state = Arc::clone(&adapter.state);
-        let kura = Arc::clone(&adapter.kura);
-        let limits = adapter.limits;
-        drop(adapter);
-
-        let mut recovered = V2LaneWorkAdapter::new_with_output_guard(
-            context,
-            local_peer,
-            key_pair,
-            true,
-            state,
-            kura,
-            limits,
-            None,
-            None,
-            ConsensusOutputGuard::isolated(),
-        )
-        .expect("reopen adapter after durable NewView publication");
+        let mut recovered = reopen_adapter(adapter);
         assert!(
             recovered.autonomous_payloads.is_empty(),
             "constructor cannot trust a hinted payload before reducer lock replay"
         );
-        let (recovered_round, recovered_subject) = global_lock_for_block(&recovered, &block);
-        assert_eq!(
-            recovered.mark_global_body_locked(recovered_round, recovered_subject),
-            Ok(GlobalBodyLockOutcome::Inserted)
-        );
-        assert_ne!(
-            recovered.bind_locked_global_body(&block),
-            V2LaneIngressOutcome::Rejected
-        );
+        let _ = lock_and_bind_global_body(&mut recovered, &block);
         assert_eq!(
             recovered.autonomous_payload_views.get(&payload_key),
             Some(&1),
@@ -27015,73 +25080,51 @@ pub(super) mod tests {
             );
         }
 
-        {
-            let (adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 2);
-            let incarnation = adapter
-                .state
-                .lane_incarnation_at_height(lane_id, adapter.context.height)
-                .expect("canonical lane incarnation is active");
-            let wrong_dataspace = DataSpaceId::new(91);
-            let proposal = proposal_for_route(
-                &adapter,
-                &keys,
-                lane_id,
-                wrong_dataspace,
-                incarnation,
-                adapter.context.height,
-                1,
-            );
-            if let Some(canonical) = try_store_canonical_anchor(&adapter, &proposal, &keys[0]) {
-                assert!(
-                    adapter.canonical_anchor_for_proposal(&canonical).is_none(),
-                    "canonical storage must not make an inactive dataspace route authoritative"
-                );
-                assert!(
-                    adapter
-                        .canonical_proposal_for_vote_body(&canonical.vote_body(CertPhase::Prepare))
-                        .is_none()
-                );
-                assert!(!adapter.lane_proposal_authorized(&canonical, None, true, 0));
-            } else {
-                assert!(
-                    adapter.kura.read_lane_block_artifact(lane_id, 1).is_none(),
-                    "Kura must not expose an artifact rejected for inactive route geometry"
-                );
-            }
-        }
-
-        {
+        for retired_incarnation in [false, true] {
             let (adapter, keys) = fixture_at_height(wire::ConsensusMode::Permissioned, 2);
             let active_incarnation = adapter
                 .state
                 .lane_incarnation_at_height(lane_id, adapter.context.height)
                 .expect("canonical lane incarnation is active");
-            let stale_incarnation = Hash::new(b"canonical-but-retired-lane-incarnation");
-            assert_ne!(stale_incarnation, active_incarnation);
+            let (proposal_dataspace, proposal_incarnation, label) = if retired_incarnation {
+                let stale = Hash::new(b"canonical-but-retired-lane-incarnation");
+                assert_ne!(stale, active_incarnation);
+                (dataspace_id, stale, "retired incarnation")
+            } else {
+                (
+                    DataSpaceId::new(91),
+                    active_incarnation,
+                    "inactive dataspace",
+                )
+            };
             let proposal = proposal_for_route(
                 &adapter,
                 &keys,
                 lane_id,
-                dataspace_id,
-                stale_incarnation,
+                proposal_dataspace,
+                proposal_incarnation,
                 adapter.context.height,
                 1,
             );
             if let Some(canonical) = try_store_canonical_anchor(&adapter, &proposal, &keys[0]) {
                 assert!(
                     adapter.canonical_anchor_for_proposal(&canonical).is_none(),
-                    "canonical storage must not authorize a retired incarnation"
+                    "canonical storage must not authorize {label}"
                 );
                 assert!(
                     adapter
                         .canonical_proposal_for_vote_body(&canonical.vote_body(CertPhase::Prepare))
-                        .is_none()
+                        .is_none(),
+                    "historical recovery must reject {label}"
                 );
-                assert!(!adapter.lane_proposal_authorized(&canonical, None, true, 0));
+                assert!(
+                    !adapter.lane_proposal_authorized(&canonical, None, true, 0),
+                    "authorization must reject {label}"
+                );
             } else {
                 assert!(
                     adapter.kura.read_lane_block_artifact(lane_id, 1).is_none(),
-                    "Kura must not expose an artifact rejected for a retired incarnation"
+                    "Kura must not expose an artifact rejected for {label}"
                 );
             }
         }
@@ -27172,35 +25215,27 @@ pub(super) mod tests {
         let relay_digest = Hash::new(b"relay candidate");
         let installed_digest = Hash::new(b"installed candidate");
         let digest = |candidate: &(u8, Hash)| candidate.1;
-
-        assert_eq!(
+        let candidates = |authorized_digest| {
             preferred_merge_candidates(
-                None,
-                vec![(2, relay_digest)],
-                vec![(3, installed_digest)],
-                digest,
-            ),
-            vec![(2, relay_digest)],
-            "the deterministic leader candidate takes priority over opportunistic installation"
-        );
-        assert_eq!(
-            preferred_merge_candidates(
-                Some(relay_digest),
-                vec![(2, relay_digest)],
-                vec![(3, installed_digest)],
-                digest,
-            ),
-            vec![(2, relay_digest)],
-            "a durable signing decision must survive later candidate installation"
-        );
-        assert!(
-            preferred_merge_candidates(
-                Some(Hash::new(b"unavailable authorized candidate")),
+                authorized_digest,
                 vec![(2, relay_digest)],
                 vec![(3, installed_digest)],
                 digest,
             )
-            .is_empty(),
+        };
+
+        assert_eq!(
+            candidates(None),
+            vec![(2, relay_digest)],
+            "the deterministic leader candidate takes priority over opportunistic installation"
+        );
+        assert_eq!(
+            candidates(Some(relay_digest)),
+            vec![(2, relay_digest)],
+            "a durable signing decision must survive later candidate installation"
+        );
+        assert!(
+            candidates(Some(Hash::new(b"unavailable authorized candidate"))).is_empty(),
             "an unavailable durable decision must fail closed instead of selecting another digest"
         );
     }
@@ -27214,13 +25249,9 @@ pub(super) mod tests {
         adapter.drain_effects(usize::MAX);
 
         let mut candidate = merge_candidate_for_persistence_retry(&adapter, 0);
-        candidate.execution_batch = Some(iroha_data_model::merge::MergeExecutionBatch {
-            version: 1,
-            base_state_height: adapter.context.height.saturating_sub(1),
-            base_state_hash: HashOf::from_untyped_unchecked(Hash::new(
-                b"retired execution base state",
-            )),
-            application_block_header: BlockHeader::new(
+        candidate.execution_batch = Some(synthetic_merge_execution_batch_for_test(
+            &adapter,
+            BlockHeader::new(
                 NonZeroU64::new(adapter.context.height).expect("non-zero carrier height"),
                 Some(candidate.carrier_parent_hash),
                 None,
@@ -27228,33 +25259,10 @@ pub(super) mod tests {
                 1,
                 candidate.view,
             ),
-            lanes: Vec::new(),
-            entrypoint_count: 1,
-            entrypoint_merkle_root: HashOf::from_untyped_unchecked(Hash::new(
-                b"retired execution entrypoints",
-            )),
-            result_merkle_root: HashOf::from_untyped_unchecked(Hash::new(
-                b"retired execution results",
-            )),
-            execution_root: Hash::new(b"retired execution root"),
-            application_write_set_root: Hash::new(b"retired execution application writes"),
-            write_set_root: Hash::new(b"retired execution writes"),
-            expected_post_state_hash: HashOf::from_untyped_unchecked(Hash::new(
-                b"retired execution post state",
-            )),
-            batch_hash: Hash::new(b"retired execution batch"),
-        });
-        let digest = crate::merge::merge_qc_message_digest(
-            &adapter.context.chain_id,
-            &candidate,
-            VALIDATOR_SET_HASH_VERSION_V1,
-            adapter.frozen_validator_set_hash(),
-        );
-        let key = MergeKey {
-            epoch_id: candidate.epoch_id,
-            view: candidate.view,
-            digest,
-        };
+            1,
+        ));
+        let digest = merge_candidate_digest(&adapter, &candidate);
+        let key = MergeKey::new(candidate.epoch_id, candidate.view, digest);
         adapter.merge_entries.insert(
             key,
             PendingMerge {
@@ -27267,12 +25275,10 @@ pub(super) mod tests {
             .refresh_merge_candidates(0)
             .expect("carrier-mismatched execution candidate fails closed without signing");
         assert!(adapter.merge_entries[&key].signatures.is_empty());
-        assert!(
-            adapter
-                .drain_effects(usize::MAX)
-                .iter()
-                .all(|effect| !matches!(effect, V2LaneWorkEffect::BroadcastMerge(_))),
-            "a carrier-mismatched execution-batch candidate must not reach the private key"
+        assert_no_merge_broadcast(
+            &mut adapter,
+            true,
+            "a carrier-mismatched execution-batch candidate must not reach the private key",
         );
     }
 
@@ -27287,6 +25293,31 @@ pub(super) mod tests {
             parent_hash: candidate.carrier_parent_hash,
             validator_set_hash: adapter.frozen_validator_set_hash(),
         }
+    }
+
+    fn assert_no_authorized_merge_candidate(
+        adapter: &V2LaneWorkAdapter,
+        candidate: &crate::merge::MergeLedgerCandidate,
+    ) {
+        assert_eq!(
+            adapter
+                .merge_signing_guard
+                .authorized_candidate(&merge_signing_context_for_test(adapter, candidate))
+                .expect("read untouched signing guard"),
+            None
+        );
+    }
+
+    fn merge_candidate_digest(
+        adapter: &V2LaneWorkAdapter,
+        candidate: &crate::merge::MergeLedgerCandidate,
+    ) -> Hash {
+        crate::merge::merge_qc_message_digest(
+            &adapter.context.chain_id,
+            candidate,
+            VALIDATOR_SET_HASH_VERSION_V1,
+            adapter.frozen_validator_set_hash(),
+        )
     }
 
     fn remote_merge_leader_view(adapter: &V2LaneWorkAdapter) -> wire::View {
@@ -27307,12 +25338,7 @@ pub(super) mod tests {
         candidate: &crate::merge::MergeLedgerCandidate,
         signer: wire::ValidatorIndex,
     ) -> MergeCommitteeSignature {
-        let digest = crate::merge::merge_qc_message_digest(
-            &adapter.context.chain_id,
-            candidate,
-            VALIDATOR_SET_HASH_VERSION_V1,
-            adapter.frozen_validator_set_hash(),
-        );
+        let digest = merge_candidate_digest(adapter, candidate);
         let signature = Signature::try_new(
             keys[usize::try_from(signer).expect("fixture signer index fits usize")].private_key(),
             digest.as_ref(),
@@ -27332,9 +25358,33 @@ pub(super) mod tests {
         }
     }
 
+    fn accept_merge_share(
+        adapter: &mut V2LaneWorkAdapter,
+        share: MergeCommitteeSignature,
+        view: wire::View,
+    ) -> V2LaneIngressOutcome {
+        adapter
+            .accept_merge_signature(share, view)
+            .expect("merge-share fixture admission remains locally healthy")
+    }
+
+    fn drain_merge_share(
+        adapter: &mut V2LaneWorkAdapter,
+        signer: wire::ValidatorIndex,
+    ) -> Option<MergeCommitteeSignature> {
+        adapter
+            .drain_effects(usize::MAX)
+            .into_iter()
+            .find_map(|effect| match effect {
+                V2LaneWorkEffect::BroadcastMerge(share) if share.signer == signer => Some(share),
+                _ => None,
+            })
+    }
+
     fn synthetic_merge_execution_batch_for_test(
         adapter: &V2LaneWorkAdapter,
         application_block_header: BlockHeader,
+        entrypoint_count: u64,
     ) -> iroha_data_model::merge::MergeExecutionBatch {
         iroha_data_model::merge::MergeExecutionBatch {
             version: 1,
@@ -27342,7 +25392,7 @@ pub(super) mod tests {
             base_state_hash: adapter.state.lane_execution_state_hash(),
             application_block_header,
             lanes: Vec::new(),
-            entrypoint_count: 0,
+            entrypoint_count,
             entrypoint_merkle_root: HashOf::from_untyped_unchecked(Hash::new(
                 b"synthetic execution entrypoints",
             )),
@@ -27359,13 +25409,18 @@ pub(super) mod tests {
         }
     }
 
-    #[test]
-    fn authenticated_leader_candidate_recovers_exact_follower_share_after_restart() {
+    fn merge_follower_fixture() -> (
+        V2LaneWorkAdapter,
+        Vec<KeyPair>,
+        crate::merge::MergeLedgerCandidate,
+        wire::View,
+        wire::ValidatorIndex,
+        wire::ValidatorIndex,
+    ) {
         let (mut adapter, keys) = fixture_with_durable_parent(wire::ConsensusMode::Permissioned);
         let view = remote_merge_leader_view(&adapter);
         let candidate =
             record_production_merge_candidate_for_persistence_retry(&adapter, &keys, view);
-        let candidate_bytes = candidate.canonical_bytes();
         let leader = adapter.context.leader(view);
         let local = adapter
             .local_validator_index()
@@ -27374,13 +25429,18 @@ pub(super) mod tests {
         adapter
             .retain_merge_sidecars_for_global_view(view, None, None)
             .expect("install exact unlocked follower directive");
-        assert!(
-            adapter
-                .drain_effects(usize::MAX)
-                .iter()
-                .all(|effect| !matches!(effect, V2LaneWorkEffect::BroadcastMerge(_))),
-            "a follower must not select or sign a proposer-local candidate"
+        assert_no_merge_broadcast(
+            &mut adapter,
+            true,
+            "a follower must not select or sign a proposer-local candidate",
         );
+        (adapter, keys, candidate, view, leader, local)
+    }
+
+    #[test]
+    fn authenticated_leader_candidate_recovers_exact_follower_share_after_restart() {
+        let (mut adapter, keys, candidate, view, leader, local) = merge_follower_fixture();
+        let candidate_bytes = candidate.canonical_bytes();
 
         let leader_share = signed_merge_share_for_test(&adapter, &keys, &candidate, leader);
         let leader_digest = leader_share.message_digest;
@@ -27388,25 +25448,9 @@ pub(super) mod tests {
             leader_share.leader_candidate_body.as_deref(),
             Some(candidate_bytes.as_slice())
         );
-        assert_eq!(
-            adapter
-                .accept_merge_signature(leader_share.clone(), view)
-                .expect("admit authenticated leader candidate"),
-            V2LaneIngressOutcome::Inserted
-        );
-        assert_eq!(
-            adapter
-                .accept_merge_signature(leader_share, view)
-                .expect("re-admit exact leader candidate"),
-            V2LaneIngressOutcome::Duplicate
-        );
-        let follower_share = adapter
-            .drain_effects(usize::MAX)
-            .into_iter()
-            .find_map(|effect| match effect {
-                V2LaneWorkEffect::BroadcastMerge(share) if share.signer == local => Some(share),
-                _ => None,
-            })
+        assert_inserted(accept_merge_share(&mut adapter, leader_share.clone(), view));
+        assert_duplicate(accept_merge_share(&mut adapter, leader_share, view));
+        let follower_share = drain_merge_share(&mut adapter, local)
             .expect("leader admission releases one local follower share");
         assert_eq!(follower_share.version, MERGE_COMMITTEE_SIGNATURE_VERSION_V2);
         assert_eq!(follower_share.message_digest, leader_digest);
@@ -27426,27 +25470,11 @@ pub(super) mod tests {
             ))
         );
 
-        let context = adapter.context.clone();
-        let local_peer = adapter.local_peer.clone();
-        let key_pair = adapter.key_pair.clone();
-        let state = Arc::clone(&adapter.state);
-        let kura = Arc::clone(&adapter.kura);
-        let limits = adapter.limits;
-        drop(adapter);
-        let mut reopened = V2LaneWorkAdapter::new(
-            context, local_peer, key_pair, true, state, kura, limits, None,
-        )
-        .expect("reopen adapter with exact pre-QC journal");
+        let mut reopened = reopen_adapter(adapter);
         reopened
             .retain_merge_sidecars_for_global_view(view, None, None)
             .expect("reconstruct exact candidate under the follower directive");
-        let recovered = reopened
-            .drain_effects(usize::MAX)
-            .into_iter()
-            .find_map(|effect| match effect {
-                V2LaneWorkEffect::BroadcastMerge(share) if share.signer == local => Some(share),
-                _ => None,
-            })
+        let recovered = drain_merge_share(&mut reopened, local)
             .expect("restart reconstructs the exact follower share");
         assert_eq!(recovered.message_digest, follower_share.message_digest);
         assert!(recovered.leader_candidate_body.is_none());
@@ -27454,14 +25482,8 @@ pub(super) mod tests {
         reopened
             .schedule_merge_share_retransmissions(view)
             .expect("schedule exact follower retransmission");
-        let retransmitted = reopened
-            .drain_effects(usize::MAX)
-            .into_iter()
-            .find_map(|effect| match effect {
-                V2LaneWorkEffect::BroadcastMerge(share) if share.signer == local => Some(share),
-                _ => None,
-            })
-            .expect("retransmit recovered follower share");
+        let retransmitted =
+            drain_merge_share(&mut reopened, local).expect("retransmit recovered follower share");
         assert_eq!(retransmitted, recovered);
         assert_eq!(
             reopened
@@ -27474,67 +25496,27 @@ pub(super) mod tests {
 
     #[test]
     fn merge_share_transport_rejects_omission_nonleader_body_and_legacy_version() {
-        let (mut adapter, keys) = fixture_with_durable_parent(wire::ConsensusMode::Permissioned);
-        let view = remote_merge_leader_view(&adapter);
-        let candidate =
-            record_production_merge_candidate_for_persistence_retry(&adapter, &keys, view);
-        let leader = adapter.context.leader(view);
-        let follower = adapter
-            .local_validator_index()
-            .expect("fixture local validator is in the frozen roster");
-        adapter
-            .retain_merge_sidecars_for_global_view(view, None, None)
-            .expect("install exact unlocked follower directive");
-        adapter.drain_effects(usize::MAX);
+        let (mut adapter, keys, candidate, view, leader, follower) = merge_follower_fixture();
 
         let mut omitted = signed_merge_share_for_test(&adapter, &keys, &candidate, leader);
         omitted.leader_candidate_body = None;
-        assert_eq!(
-            adapter
-                .accept_merge_signature(omitted, view)
-                .expect("reject omitted leader body"),
-            V2LaneIngressOutcome::Rejected
-        );
+        assert_rejected(accept_merge_share(&mut adapter, omitted, view));
 
         let mut legacy = signed_merge_share_for_test(&adapter, &keys, &candidate, leader);
         legacy.version = MERGE_COMMITTEE_SIGNATURE_VERSION_V2.saturating_sub(1);
-        assert_eq!(
-            adapter
-                .accept_merge_signature(legacy, view)
-                .expect("reject legacy merge-share version"),
-            V2LaneIngressOutcome::Rejected
-        );
+        assert_rejected(accept_merge_share(&mut adapter, legacy, view));
 
         let mut follower_with_body =
             signed_merge_share_for_test(&adapter, &keys, &candidate, follower);
         assert!(follower_with_body.leader_candidate_body.is_none());
         follower_with_body.leader_candidate_body = Some(candidate.canonical_bytes());
-        assert_eq!(
-            adapter
-                .accept_merge_signature(follower_with_body, view)
-                .expect("reject nonleader candidate body"),
-            V2LaneIngressOutcome::Rejected
-        );
-        assert_eq!(
-            adapter
-                .merge_signing_guard
-                .authorized_candidate(&merge_signing_context_for_test(&adapter, &candidate))
-                .expect("read untouched signing guard"),
-            None
-        );
+        assert_rejected(accept_merge_share(&mut adapter, follower_with_body, view));
+        assert_no_authorized_merge_candidate(&adapter, &candidate);
     }
 
     #[test]
     fn merge_leader_candidate_body_is_canonical_under_ambient_layout() {
-        let (mut adapter, keys) = fixture_with_durable_parent(wire::ConsensusMode::Permissioned);
-        let view = remote_merge_leader_view(&adapter);
-        let candidate =
-            record_production_merge_candidate_for_persistence_retry(&adapter, &keys, view);
-        adapter
-            .retain_merge_sidecars_for_global_view(view, None, None)
-            .expect("install exact unlocked follower directive");
-        adapter.drain_effects(usize::MAX);
-        let leader = adapter.context.leader(view);
+        let (adapter, keys, candidate, view, leader, _) = merge_follower_fixture();
         let share = signed_merge_share_for_test(&adapter, &keys, &candidate, leader);
         let parent = adapter
             .state
@@ -27577,291 +25559,169 @@ pub(super) mod tests {
 
     #[test]
     fn merge_leader_candidate_rejects_substitution_outer_epoch_and_oversize_before_journal() {
-        let (mut adapter, keys) = fixture_with_durable_parent(wire::ConsensusMode::Permissioned);
-        let view = remote_merge_leader_view(&adapter);
-        let candidate =
-            record_production_merge_candidate_for_persistence_retry(&adapter, &keys, view);
-        let leader = adapter.context.leader(view);
-        adapter
-            .retain_merge_sidecars_for_global_view(view, None, None)
-            .expect("install exact unlocked follower directive");
-        adapter.drain_effects(usize::MAX);
+        let (mut adapter, keys, candidate, view, leader, _) = merge_follower_fixture();
 
         let mut substituted = candidate.clone();
         substituted.global_state_root = Hash::new(b"authenticated substituted merge body");
         let mut substituted_share =
             signed_merge_share_for_test(&adapter, &keys, &candidate, leader);
         substituted_share.leader_candidate_body = Some(substituted.canonical_bytes());
-        assert_eq!(
-            adapter
-                .accept_merge_signature(substituted_share, view)
-                .expect("reject body substitution"),
-            V2LaneIngressOutcome::Rejected
-        );
+        assert_rejected(accept_merge_share(&mut adapter, substituted_share, view));
 
         let mut wrong_outer_epoch =
             signed_merge_share_for_test(&adapter, &keys, &candidate, leader);
         wrong_outer_epoch.epoch_id = wrong_outer_epoch.epoch_id.saturating_add(1);
-        assert_eq!(
-            adapter
-                .accept_merge_signature(wrong_outer_epoch, view)
-                .expect("reject outer epoch drift"),
-            V2LaneIngressOutcome::Rejected
-        );
+        assert_rejected(accept_merge_share(&mut adapter, wrong_outer_epoch, view));
 
         adapter.limits.merge_share_frame_capacity =
             iroha_config::parameters::defaults::sumeragi::V2_MERGE_LEADER_BODY_FRAME_HEADROOM_BYTES;
         let oversize = signed_merge_share_for_test(&adapter, &keys, &candidate, leader);
-        assert_eq!(
-            adapter
-                .accept_merge_signature(oversize, view)
-                .expect("reject candidate outside configured full-frame partition"),
-            V2LaneIngressOutcome::Rejected
-        );
-        assert_eq!(
-            adapter
-                .merge_signing_guard
-                .authorized_candidate(&merge_signing_context_for_test(&adapter, &candidate))
-                .expect("read untouched signing guard"),
-            None
-        );
+        assert_rejected(accept_merge_share(&mut adapter, oversize, view));
+        assert_no_authorized_merge_candidate(&adapter, &candidate);
     }
 
     #[test]
-    fn authenticated_execution_candidate_rejects_noncanonical_carrier_context_header() {
-        let (mut adapter, keys) = fixture_with_durable_parent(wire::ConsensusMode::Permissioned);
-        let view = remote_merge_leader_view(&adapter);
-        let mut candidate = merge_candidate_for_persistence_retry(&adapter, view);
-        let expected_header = adapter
-            .merge_carrier_context_header(view)
-            .expect("derive exact deterministic carrier context");
-        let wrong_creation_time = u64::try_from(expected_header.creation_time().as_millis())
-            .expect("fixture carrier time fits u64")
-            .checked_add(1)
-            .expect("fixture carrier time can advance");
-        let wrong_header = BlockHeader::new(
-            expected_header.height(),
-            expected_header.prev_block_hash(),
-            None,
-            None,
-            wrong_creation_time,
-            expected_header.view_change_index(),
-        );
-        assert_ne!(wrong_header, expected_header);
-        candidate.execution_batch = Some(synthetic_merge_execution_batch_for_test(
-            &adapter,
-            wrong_header,
-        ));
-        assert!(
-            candidate.lane_snapshots.is_empty(),
-            "the carrier-context test must not be preempted by mixed candidate forms"
-        );
+    fn authenticated_execution_candidates_reject_context_and_material_drift() {
+        for (label, mixed_relay, expected_reason) in [
+            (
+                "authenticated_execution_candidate_rejects_noncanonical_carrier_context_header",
+                false,
+                "exact deterministic carrier context header",
+            ),
+            (
+                "authenticated_relay_candidate_cannot_be_relabelled_as_execution",
+                true,
+                "execution candidates must not mix relay snapshots",
+            ),
+        ] {
+            let (mut adapter, keys) =
+                fixture_with_durable_parent(wire::ConsensusMode::Permissioned);
+            let view = remote_merge_leader_view(&adapter);
+            let mut candidate = if mixed_relay {
+                record_production_merge_candidate_for_persistence_retry(&adapter, &keys, view)
+            } else {
+                merge_candidate_for_persistence_retry(&adapter, view)
+            };
+            let expected_header = adapter
+                .merge_carrier_context_header(view)
+                .expect("derive exact deterministic carrier context");
+            let execution_header = if mixed_relay {
+                expected_header.clone()
+            } else {
+                let wrong_creation_time =
+                    u64::try_from(expected_header.creation_time().as_millis())
+                        .expect("fixture carrier time fits u64")
+                        .checked_add(1)
+                        .expect("fixture carrier time can advance");
+                BlockHeader::new(
+                    expected_header.height(),
+                    expected_header.prev_block_hash(),
+                    None,
+                    None,
+                    wrong_creation_time,
+                    expected_header.view_change_index(),
+                )
+            };
+            assert_eq!(execution_header == expected_header, mixed_relay, "{label}");
+            candidate.execution_batch = Some(synthetic_merge_execution_batch_for_test(
+                &adapter,
+                execution_header,
+                0,
+            ));
+            assert_eq!(!candidate.lane_snapshots.is_empty(), mixed_relay, "{label}");
 
-        let leader = adapter.context.leader(view);
-        let share = signed_merge_share_for_test(&adapter, &keys, &candidate, leader);
-        adapter
-            .retain_merge_sidecars_for_global_view(view, None, None)
-            .expect("install exact unlocked follower directive");
-        adapter.drain_effects(usize::MAX);
-        let parent = adapter
-            .state
-            .latest_block_header_fast()
-            .expect("fixture has exact committed parent");
-        let reason = adapter
-            .decode_and_validate_leader_candidate(&share, view, &parent)
-            .expect_err("wrong-time execution candidate must not obtain a follower share");
-        assert!(
-            reason.contains("exact deterministic carrier context header"),
-            "unexpected carrier-context rejection: {reason}"
-        );
-        assert_eq!(
+            let leader = adapter.context.leader(view);
+            let share = signed_merge_share_for_test(&adapter, &keys, &candidate, leader);
             adapter
-                .accept_merge_signature(share, view)
-                .expect("reject execution candidate for an uncarryable header"),
-            V2LaneIngressOutcome::Rejected
-        );
-        assert_eq!(
-            adapter
-                .merge_signing_guard
-                .authorized_candidate(&merge_signing_context_for_test(&adapter, &candidate))
-                .expect("read untouched signing guard"),
-            None
-        );
+                .retain_merge_sidecars_for_global_view(view, None, None)
+                .expect("install exact unlocked follower directive");
+            adapter.drain_effects(usize::MAX);
+            let parent = adapter
+                .state
+                .latest_block_header_fast()
+                .expect("fixture has exact committed parent");
+            let reason = adapter
+                .decode_and_validate_leader_candidate(&share, view, &parent)
+                .expect_err(label);
+            assert!(reason.contains(expected_reason), "{label}: {reason}");
+            assert_rejected_with(accept_merge_share(&mut adapter, share, view), label);
+            assert_no_authorized_merge_candidate(&adapter, &candidate);
+        }
     }
 
     #[test]
-    fn authenticated_relay_candidate_cannot_be_relabelled_as_execution() {
-        let (mut adapter, keys) = fixture_with_durable_parent(wire::ConsensusMode::Permissioned);
-        let view = remote_merge_leader_view(&adapter);
-        let mut candidate =
-            record_production_merge_candidate_for_persistence_retry(&adapter, &keys, view);
-        let exact_header = adapter
-            .merge_carrier_context_header(view)
-            .expect("derive exact deterministic carrier context");
-        candidate.execution_batch = Some(synthetic_merge_execution_batch_for_test(
-            &adapter,
-            exact_header,
-        ));
-        let leader = adapter.context.leader(view);
-        let share = signed_merge_share_for_test(&adapter, &keys, &candidate, leader);
-        adapter
-            .retain_merge_sidecars_for_global_view(view, None, None)
-            .expect("install exact unlocked follower directive");
-        adapter.drain_effects(usize::MAX);
-        let parent = adapter
-            .state
-            .latest_block_header_fast()
-            .expect("fixture has exact committed parent");
-        let reason = adapter
-            .decode_and_validate_leader_candidate(&share, view, &parent)
-            .expect_err("relay snapshots cannot be relabeled as autonomous execution");
-        assert!(
-            reason.contains("execution candidates must not mix relay snapshots"),
-            "unexpected authenticated execution rejection: {reason}"
-        );
-        assert_eq!(
+    fn durable_local_merge_claim_rejects_candidate_drift_before_and_after_reopen() {
+        for (label, reopen, drift_label) in [
+            (
+                "durable_local_merge_claim_rejects_same_context_candidate_drift",
+                false,
+                &b"same-context conflicting merge payload"[..],
+            ),
+            (
+                "durable_local_merge_claim_rejects_conflict_after_adapter_reopen",
+                true,
+                &b"post-restart conflicting merge payload"[..],
+            ),
+        ] {
+            let (mut adapter, keys) =
+                fixture_with_durable_parent(wire::ConsensusMode::Permissioned);
+            let candidate =
+                record_production_merge_candidate_for_persistence_retry(&adapter, &keys, 0);
+            let signer = adapter
+                .local_validator_index()
+                .expect("fixture local validator is in the frozen roster");
+            let first_digest = merge_candidate_digest(&adapter, &candidate);
             adapter
-                .accept_merge_signature(share, view)
-                .expect("reject unmarked autonomous candidate"),
-            V2LaneIngressOutcome::Rejected
-        );
-        assert_eq!(
-            adapter
-                .merge_signing_guard
-                .authorized_candidate(&merge_signing_context_for_test(&adapter, &candidate))
-                .expect("read untouched signing guard"),
-            None
-        );
-    }
+                .retain_merge_sidecars_for_global_view(0, None, None)
+                .expect("authorize merge decision from the exact unlocked directive");
 
-    #[test]
-    fn durable_local_merge_claim_rejects_same_context_candidate_drift() {
-        let (mut adapter, keys) = fixture_with_durable_parent(wire::ConsensusMode::Permissioned);
-        let candidate = record_production_merge_candidate_for_persistence_retry(&adapter, &keys, 0);
-        let signer = adapter
-            .local_validator_index()
-            .expect("fixture local validator is in the frozen roster");
-        let first_digest = crate::merge::merge_qc_message_digest(
-            &adapter.context.chain_id,
-            &candidate,
-            VALIDATOR_SET_HASH_VERSION_V1,
-            adapter.frozen_validator_set_hash(),
-        );
-        adapter
-            .retain_merge_sidecars_for_global_view(0, None, None)
-            .expect("install exact unlocked reducer directive");
-        assert_eq!(
-            adapter
+            if reopen {
+                adapter = reopen_adapter(adapter);
+                assert_no_merge_broadcast(&mut adapter, true, label);
+                adapter
+                    .retain_merge_sidecars_for_global_view(0, None, None)
+                    .expect("install reopened exact unlocked directive");
+                assert!(
+                    adapter.drain_effects(usize::MAX).iter().any(
+                        |effect| matches!(effect, V2LaneWorkEffect::BroadcastMerge(signature) if signature.message_digest == first_digest)
+                    ),
+                    "{label}: the exact unlocked directive may release the recovered candidate share"
+                );
+                adapter.merge_claims.clear();
+                adapter.merge_entries.clear();
+                adapter.purge_queued_merge_broadcasts();
+            } else {
+                assert_eq!(
+                    adapter
+                        .merge_claims
+                        .get(&(candidate.epoch_id, candidate.view, signer)),
+                    Some(&first_digest),
+                    "{label}"
+                );
+            }
+
+            let mut drifted = candidate.clone();
+            drifted.global_state_root = Hash::new(drift_label);
+            let drifted_digest = merge_candidate_digest(&adapter, &drifted);
+            assert_ne!(first_digest, drifted_digest, "{label}");
+            assert_eq!(
+                adapter.authorize_local_merge_claim(&drifted, 0, signer, drifted_digest),
+                Err(MergeSidecarError::LocalSigningEquivocation),
+                "{label}"
+            );
+            let claim = adapter
                 .merge_claims
-                .get(&(candidate.epoch_id, candidate.view, signer)),
-            Some(&first_digest)
-        );
-
-        let mut drifted = candidate.clone();
-        drifted.global_state_root = Hash::new(b"same-context conflicting merge payload");
-        let drifted_digest = crate::merge::merge_qc_message_digest(
-            &adapter.context.chain_id,
-            &drifted,
-            VALIDATOR_SET_HASH_VERSION_V1,
-            adapter.frozen_validator_set_hash(),
-        );
-        assert_ne!(first_digest, drifted_digest);
-        assert_eq!(
-            adapter.authorize_local_merge_claim(&drifted, 0, signer, drifted_digest),
-            Err(MergeSidecarError::LocalSigningEquivocation)
-        );
-        assert_eq!(
-            adapter
-                .merge_claims
-                .get(&(candidate.epoch_id, candidate.view, signer)),
-            Some(&first_digest),
-            "a conflicting candidate must never overwrite the in-memory decision"
-        );
-        assert_eq!(
-            adapter
-                .merge_signing_guard
-                .authorized_digest(&merge_signing_context_for_test(&adapter, &candidate))
-                .expect("read durable exact-context decision"),
-            Some(first_digest),
-            "a conflicting candidate must never overwrite the durable decision"
-        );
-    }
-
-    #[test]
-    fn durable_local_merge_claim_rejects_conflict_after_adapter_reopen() {
-        let (mut adapter, keys) = fixture_with_durable_parent(wire::ConsensusMode::Permissioned);
-        let candidate = record_production_merge_candidate_for_persistence_retry(&adapter, &keys, 0);
-        let signer = adapter
-            .local_validator_index()
-            .expect("fixture local validator is in the frozen roster");
-        let first_digest = crate::merge::merge_qc_message_digest(
-            &adapter.context.chain_id,
-            &candidate,
-            VALIDATOR_SET_HASH_VERSION_V1,
-            adapter.frozen_validator_set_hash(),
-        );
-        adapter
-            .retain_merge_sidecars_for_global_view(0, None, None)
-            .expect("authorize pre-restart merge decision from the unlocked directive");
-
-        let context = adapter.context.clone();
-        let local_peer = adapter.local_peer.clone();
-        let key_pair = adapter.key_pair.clone();
-        let state = Arc::clone(&adapter.state);
-        let kura = Arc::clone(&adapter.kura);
-        let limits = adapter.limits;
-        drop(adapter);
-
-        let mut reopened = V2LaneWorkAdapter::new(
-            context, local_peer, key_pair, true, state, kura, limits, None,
-        )
-        .expect("reopen adapter against the same committed frontier");
-        assert!(
-            reopened
-                .drain_effects(usize::MAX)
-                .iter()
-                .all(|effect| !matches!(effect, V2LaneWorkEffect::BroadcastMerge(_))),
-            "constructor must not emit a merge share before reducer recovery"
-        );
-        reopened
-            .retain_merge_sidecars_for_global_view(0, None, None)
-            .expect("install reopened exact unlocked directive");
-        assert!(
-            reopened
-                .drain_effects(usize::MAX)
-                .iter()
-                .any(|effect| matches!(effect, V2LaneWorkEffect::BroadcastMerge(signature) if signature.message_digest == first_digest)),
-            "the exact unlocked directive may release the recovered candidate share"
-        );
-        reopened.merge_claims.clear();
-        reopened.merge_entries.clear();
-        reopened.purge_queued_merge_broadcasts();
-        let mut drifted = candidate.clone();
-        drifted.global_state_root = Hash::new(b"post-restart conflicting merge payload");
-        let drifted_digest = crate::merge::merge_qc_message_digest(
-            &reopened.context.chain_id,
-            &drifted,
-            VALIDATOR_SET_HASH_VERSION_V1,
-            reopened.frozen_validator_set_hash(),
-        );
-        assert_eq!(
-            reopened.authorize_local_merge_claim(&drifted, 0, signer, drifted_digest),
-            Err(MergeSidecarError::LocalSigningEquivocation)
-        );
-        assert!(
-            reopened
-                .merge_claims
-                .get(&(candidate.epoch_id, candidate.view, signer))
-                .is_none(),
-            "restart rejection must not manufacture a conflicting in-memory claim"
-        );
-        assert_eq!(
-            reopened
-                .merge_signing_guard
-                .authorized_digest(&merge_signing_context_for_test(&reopened, &candidate))
-                .expect("read restarted durable decision"),
-            Some(first_digest)
-        );
+                .get(&(candidate.epoch_id, candidate.view, signer));
+            assert_eq!(claim, (!reopen).then_some(&first_digest), "{label}");
+            assert_eq!(
+                adapter
+                    .merge_signing_guard
+                    .authorized_digest(&merge_signing_context_for_test(&adapter, &candidate))
+                    .expect("read durable exact-context decision"),
+                Some(first_digest),
+                "{label}: a conflicting candidate must never overwrite the durable decision"
+            );
+        }
     }
 
     #[test]
@@ -27877,7 +25737,7 @@ pub(super) mod tests {
 
         let locked = wire::BlockSubject {
             parent_block_hash: Some(candidate.carrier_parent_hash),
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(b"locked later-view carrier")),
+            block_hash: test_block_hash(b"locked later-view carrier"),
             payload_hash: Hash::new(b"locked later-view payload"),
         };
         adapter
@@ -27885,21 +25745,11 @@ pub(super) mod tests {
             .expect("install locked later-view directive");
         assert!(adapter.merge_entries.is_empty());
         assert!(adapter.merge_claims.is_empty());
-        assert!(
-            adapter
-                .effects
-                .iter()
-                .all(|effect| !matches!(effect, V2LaneWorkEffect::BroadcastMerge(_)))
-        );
+        assert_no_merge_broadcast(&mut adapter, false, "locked view retained merge output");
         adapter
             .schedule_retransmission()
             .expect("schedule locked-view retransmission");
-        assert!(
-            adapter
-                .drain_effects(usize::MAX)
-                .iter()
-                .all(|effect| !matches!(effect, V2LaneWorkEffect::BroadcastMerge(_)))
-        );
+        assert_no_merge_broadcast(&mut adapter, true, "locked view retransmitted merge output");
     }
 
     fn record_production_merge_candidate_for_persistence_retry(
@@ -27932,32 +25782,7 @@ pub(super) mod tests {
             }
             topology.commit();
         }
-        let mut world_block = adapter.state.world.block();
-        {
-            let mut peers = world_block.peers_mut_for_testing().transaction();
-            for key in keys {
-                let peer = PeerId::new(key.public_key().clone());
-                if !peers.iter().any(|existing| existing == &peer) {
-                    peers.push(peer);
-                }
-            }
-            peers.apply();
-        }
-        world_block.commit();
-
-        let validators = keys
-            .iter()
-            .map(|key| AccountId::new(key.public_key().clone()))
-            .collect::<Vec<_>>();
-        let validator_bindings = validators
-            .iter()
-            .zip(keys)
-            .map(|(validator, key)| ManifestValidatorBinding {
-                validator: validator.clone(),
-                peer_id: PeerId::new(key.public_key().clone()),
-                torii_url: None,
-            })
-            .collect::<Vec<_>>();
+        let (validators, validator_bindings) = install_test_world_peers(&adapter.state, keys);
         let status = LaneManifestStatus {
             lane: lane_id,
             alias: "default".to_owned(),
@@ -28192,31 +26017,20 @@ pub(super) mod tests {
         let mut wrong_height = candidate.clone();
         wrong_height.carrier_height = wrong_height.carrier_height.saturating_add(1);
         let mut wrong_parent = candidate.clone();
-        wrong_parent.carrier_parent_hash =
-            HashOf::from_untyped_unchecked(Hash::new(b"wrong merge signing parent"));
+        wrong_parent.carrier_parent_hash = test_block_hash(b"wrong merge signing parent");
         for (label, drifted) in [
             ("view", wrong_view),
             ("height", wrong_height),
             ("parent", wrong_parent),
         ] {
-            let digest = crate::merge::merge_qc_message_digest(
-                &adapter.context.chain_id,
-                &drifted,
-                VALIDATOR_SET_HASH_VERSION_V1,
-                adapter.frozen_validator_set_hash(),
-            );
+            let digest = merge_candidate_digest(&adapter, &drifted);
             assert_eq!(
                 adapter.authorize_local_merge_claim(&drifted, 0, signer, digest),
                 Err(MergeSidecarError::LocalSigningEquivocation),
                 "wrong {label} must fail before private-key use"
             );
         }
-        assert!(
-            adapter
-                .effects
-                .iter()
-                .all(|effect| !matches!(effect, V2LaneWorkEffect::BroadcastMerge(_)))
-        );
+        assert_no_merge_broadcast(&mut adapter, false, "wrong round emitted a merge share");
 
         let applied = test_block(
             adapter.context.height,
@@ -28224,18 +26038,8 @@ pub(super) mod tests {
             None,
             &keys[0],
         );
-        adapter
-            .kura
-            .store_block(applied.clone())
-            .expect("persist exact post-apply carrier");
-        let committed = ValidBlock::committed_from_replay_signed_block(applied);
-        commit_test_block_to_state(adapter.state.as_ref(), &committed, &adapter.context);
-        let digest = crate::merge::merge_qc_message_digest(
-            &adapter.context.chain_id,
-            &candidate,
-            VALIDATOR_SET_HASH_VERSION_V1,
-            adapter.frozen_validator_set_hash(),
-        );
+        persist_and_commit_test_block(&adapter, &applied, "persist exact post-apply carrier");
+        let digest = merge_candidate_digest(&adapter, &candidate);
         assert_eq!(
             adapter.authorize_local_merge_claim(&candidate, 0, signer, digest),
             Err(MergeSidecarError::LocalSigningEquivocation),
@@ -28247,12 +26051,7 @@ pub(super) mod tests {
         adapter
             .schedule_retransmission()
             .expect("schedule post-apply retransmission");
-        assert!(
-            adapter
-                .drain_effects(usize::MAX)
-                .iter()
-                .all(|effect| !matches!(effect, V2LaneWorkEffect::BroadcastMerge(_)))
-        );
+        assert_no_merge_broadcast(&mut adapter, true, "post-apply path emitted a merge share");
     }
 
     #[test]
@@ -28262,12 +26061,7 @@ pub(super) mod tests {
         let signer = adapter
             .local_validator_index()
             .expect("fixture local validator is in the frozen roster");
-        let digest = crate::merge::merge_qc_message_digest(
-            &adapter.context.chain_id,
-            &candidate,
-            VALIDATOR_SET_HASH_VERSION_V1,
-            adapter.frozen_validator_set_hash(),
-        );
+        let digest = merge_candidate_digest(&adapter, &candidate);
         let durable_carrier = test_block(
             adapter.context.height,
             Some(candidate.carrier_parent_hash),
@@ -28282,12 +26076,10 @@ pub(super) mod tests {
         adapter
             .retain_merge_sidecars_for_global_view(candidate.view, None, None)
             .expect("install exact unlocked reducer directive");
-        assert!(
-            adapter
-                .drain_effects(usize::MAX)
-                .iter()
-                .all(|effect| !matches!(effect, V2LaneWorkEffect::BroadcastMerge(_))),
-            "a Kura-ahead crash image must not release a private-key operation"
+        assert_no_merge_broadcast(
+            &mut adapter,
+            true,
+            "a Kura-ahead crash image must not release a private-key operation",
         );
         assert!(matches!(
             adapter.authorize_local_merge_claim(&candidate, candidate.view, signer, digest),
@@ -28318,17 +26110,8 @@ pub(super) mod tests {
             &keys,
             local_leader_view,
         );
-        let digest = crate::merge::merge_qc_message_digest(
-            &adapter.context.chain_id,
-            &candidate,
-            VALIDATOR_SET_HASH_VERSION_V1,
-            adapter.frozen_validator_set_hash(),
-        );
-        let key = MergeKey {
-            epoch_id: candidate.epoch_id,
-            view: candidate.view,
-            digest,
-        };
+        let digest = merge_candidate_digest(&adapter, &candidate);
+        let key = MergeKey::new(candidate.epoch_id, candidate.view, digest);
         adapter
             .retain_merge_sidecars_for_global_view(candidate.view, None, None)
             .expect("install exact unlocked reducer directive");
@@ -28341,34 +26124,13 @@ pub(super) mod tests {
         );
 
         let mut accepted_remote_signers = Vec::new();
-        for (index, key_pair) in keys.iter().enumerate() {
+        for (index, _) in keys.iter().enumerate() {
             let signer = u32::try_from(index).expect("fixture signer index fits u32");
             if signer == local_index {
                 continue;
             }
-            let signature = Signature::try_new(key_pair.private_key(), digest.as_ref())
-                .expect("sign remote merge share")
-                .payload()
-                .to_vec();
-            assert_eq!(
-                adapter
-                    .accept_merge_signature(
-                        MergeCommitteeSignature {
-                            version: MERGE_COMMITTEE_SIGNATURE_VERSION_V2,
-                            epoch_id: candidate.epoch_id,
-                            view: candidate.view,
-                            signer,
-                            message_digest: digest,
-                            bls_sig: signature,
-                            leader_candidate_body: (signer
-                                == adapter.context.leader(candidate.view))
-                            .then(|| candidate.canonical_bytes()),
-                        },
-                        candidate.view,
-                    )
-                    .expect("persist remote merge signature"),
-                V2LaneIngressOutcome::Inserted
-            );
+            let share = signed_merge_share_for_test(&adapter, &keys, &candidate, signer);
+            assert_inserted(accept_merge_share(&mut adapter, share, candidate.view));
             accepted_remote_signers.push(signer);
             if !adapter.merge_entries.contains_key(&key) {
                 break;
@@ -28402,17 +26164,8 @@ pub(super) mod tests {
         adapter
             .retain_merge_sidecars_for_global_view(candidate.view, None, None)
             .expect("install exact unlocked reducer directive");
-        let digest = crate::merge::merge_qc_message_digest(
-            &adapter.context.chain_id,
-            &candidate,
-            VALIDATOR_SET_HASH_VERSION_V1,
-            adapter.frozen_validator_set_hash(),
-        );
-        let key = MergeKey {
-            epoch_id: candidate.epoch_id,
-            view: candidate.view,
-            digest,
-        };
+        let digest = merge_candidate_digest(&adapter, &candidate);
+        let key = MergeKey::new(candidate.epoch_id, candidate.view, digest);
         let signatures = keys
             .iter()
             .enumerate()
@@ -28512,12 +26265,7 @@ pub(super) mod tests {
             bls_sig: vec![0xA5; 96],
             leader_candidate_body: None,
         };
-        assert_eq!(
-            adapter
-                .accept_merge_signature(stale, 1)
-                .expect("reject stale remote signature without local durability work"),
-            V2LaneIngressOutcome::Rejected
-        );
+        assert_rejected(accept_merge_share(&mut adapter, stale, 1));
         assert!(adapter.merge_claims.is_empty());
         assert!(adapter.merge_entries.is_empty());
     }

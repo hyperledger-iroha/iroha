@@ -10,8 +10,7 @@ use iroha_core::telemetry::Telemetry;
 use iroha_telemetry::metrics::Metrics;
 use iroha_torii::{MaybeTelemetry, handle_metrics, handle_status, handle_v1_sumeragi_pacemaker};
 
-#[path = "fixtures.rs"]
-mod fixtures;
+use crate::fixtures;
 
 fn telemetry_disabled() -> MaybeTelemetry {
     MaybeTelemetry::from_profile(None, TelemetryProfile::Disabled)

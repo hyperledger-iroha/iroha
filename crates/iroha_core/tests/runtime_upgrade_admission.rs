@@ -8,7 +8,9 @@ use iroha_config::parameters::actual::RuntimeUpgradeProvenanceMode;
 use iroha_core::smartcontracts::Execute; // bring trait for `.execute()` on ISIs
 use iroha_core::{
     governance::manifest::LaneManifestRegistry,
+    kura::Kura,
     prelude::World,
+    query::store::LiveQueryStore,
     state::{State, WorldReadOnly},
     tx::AcceptedTransaction,
 };
@@ -21,7 +23,6 @@ use iroha_data_model::{
 use iroha_primitives::json::Json;
 use ivm::ProgramMetadata;
 use mv::storage::StorageReadOnly;
-use nonzero_ext::nonzero;
 
 const TEST_GAS_LIMIT: u64 = 1_000_000;
 
@@ -61,6 +62,66 @@ fn install_current_lane_manifest_registry(state: &State) {
     ));
 }
 
+struct RuntimeUpgradeFixture {
+    state: State,
+    account_id: AccountId,
+    keypair: KeyPair,
+}
+
+fn runtime_upgrade_fixture(chain_id: Option<ChainId>) -> RuntimeUpgradeFixture {
+    let kura = Kura::blank_kura_for_testing();
+    let query = LiveQueryStore::start_test();
+    let keypair = checked_keypair();
+    let account_id = AccountId::of(keypair.public_key().clone());
+    let domain_id = DomainId::try_new("wonderland", "universal").unwrap();
+    let world = World::with(
+        [Domain::new(domain_id).build(&account_id)],
+        [new_account_in_domain(&account_id)],
+        std::iter::empty::<AssetDefinition>(),
+    );
+    let state = match chain_id {
+        Some(chain_id) => State::new_with_chain_for_testing(world, kura, query, chain_id),
+        None => State::new_for_testing(world, kura, query),
+    };
+    RuntimeUpgradeFixture {
+        state,
+        account_id,
+        keypair,
+    }
+}
+
+fn runtime_upgrade_manifest(
+    description: &str,
+    abi_version: u16,
+    start_height: u64,
+    end_height: u64,
+) -> iroha_data_model::runtime::RuntimeUpgradeManifest {
+    iroha_data_model::runtime::RuntimeUpgradeManifest {
+        name: format!("ABI version {abi_version}"),
+        description: description.to_owned(),
+        abi_version,
+        abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
+        added_syscalls: Vec::new(),
+        added_pointer_types: Vec::new(),
+        start_height,
+        end_height,
+        sbom_digests: Vec::new(),
+        slsa_attestation: Vec::new(),
+        provenance: Vec::new(),
+    }
+}
+
+fn block_header(height: u64) -> iroha_data_model::block::BlockHeader {
+    iroha_data_model::block::BlockHeader::new(
+        NonZeroU64::new(height).expect("nonzero runtime-upgrade test height"),
+        None,
+        None,
+        None,
+        0,
+        0,
+    )
+}
+
 #[test]
 fn checked_keypair_preserves_default_algorithm() {
     assert_eq!(checked_keypair().algorithm(), Algorithm::default());
@@ -68,22 +129,10 @@ fn checked_keypair_preserves_default_algorithm() {
 
 #[test]
 fn runtime_upgrade_rejects_non_v1_manifest() {
-    use iroha_core::{kura::Kura, query::store::LiveQueryStore};
-
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-
-    let kp = checked_keypair();
-    let (pubkey, _) = kp.clone().into_parts();
-    let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-    let account_id = AccountId::of(pubkey);
-    let domain = Domain::new(domain_id.clone()).build(&account_id);
-    let account = new_account_in_domain(&account_id);
-    let world = World::with([domain], [account], std::iter::empty::<AssetDefinition>());
-    let state = State::new_for_testing(world, kura, query_handle);
-
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
+    let RuntimeUpgradeFixture {
+        state, account_id, ..
+    } = runtime_upgrade_fixture(None);
+    let mut block = state.block(block_header(1));
     let mut stx = block.transaction();
 
     let perm = Permission::new("CanManageRuntimeUpgrades".to_string(), Json::new(()));
@@ -92,19 +141,7 @@ fn runtime_upgrade_rejects_non_v1_manifest() {
         .execute(&account_id, &mut stx)
         .expect("grant permission");
 
-    let manifest = iroha_data_model::runtime::RuntimeUpgradeManifest {
-        name: "ABI version 2".to_string(),
-        description: "Unsupported ABI version".to_string(),
-        abi_version: 2,
-        abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
-        added_syscalls: vec![],
-        added_pointer_types: vec![],
-        start_height: 2,
-        end_height: 10,
-        sbom_digests: Vec::new(),
-        slsa_attestation: Vec::new(),
-        provenance: Vec::new(),
-    };
+    let manifest = runtime_upgrade_manifest("Unsupported ABI version", 2, 2, 10);
     let manifest_bytes = manifest.canonical_bytes();
     let err = iroha_data_model::isi::runtime_upgrade::ProposeRuntimeUpgrade { manifest_bytes }
         .execute(&account_id, &mut stx)
@@ -123,24 +160,12 @@ fn runtime_upgrade_rejects_non_v1_manifest() {
 
 #[test]
 fn propose_runtime_upgrade_allows_v1_when_v1_active() {
-    use iroha_core::{kura::Kura, query::store::LiveQueryStore};
     use iroha_data_model::prelude::Grant;
 
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-
-    let kp = checked_keypair();
-    let (pubkey, _) = kp.clone().into_parts();
-    let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-    let account_id = AccountId::of(pubkey);
-    let domain = Domain::new(domain_id.clone()).build(&account_id);
-    let account = new_account_in_domain(&account_id);
-    let world = World::with([domain], [account], std::iter::empty::<AssetDefinition>());
-    let state = State::new_for_testing(world, kura, query_handle);
-
-    let header1 =
-        iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block1 = state.block(header1);
+    let RuntimeUpgradeFixture {
+        state, account_id, ..
+    } = runtime_upgrade_fixture(None);
+    let mut block1 = state.block(block_header(1));
     let mut stx1 = block1.transaction();
 
     let perm = Permission::new("CanManageRuntimeUpgrades".to_string(), Json::new(()));
@@ -148,19 +173,7 @@ fn propose_runtime_upgrade_allows_v1_when_v1_active() {
         .execute(&account_id, &mut stx1)
         .expect("grant permission");
 
-    let active_manifest = iroha_data_model::runtime::RuntimeUpgradeManifest {
-        name: "ABI version 1".to_string(),
-        description: "Activated ABI v1".to_string(),
-        abi_version: 1,
-        abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
-        added_syscalls: vec![],
-        added_pointer_types: vec![],
-        start_height: 1,
-        end_height: 5,
-        sbom_digests: Vec::new(),
-        slsa_attestation: Vec::new(),
-        provenance: Vec::new(),
-    };
+    let active_manifest = runtime_upgrade_manifest("Activated ABI v1", 1, 1, 5);
     let active_id = active_manifest.id();
     stx1.world.runtime_upgrades_mut().insert(
         active_id,
@@ -174,24 +187,10 @@ fn propose_runtime_upgrade_allows_v1_when_v1_active() {
     stx1.apply();
     block1.commit().unwrap();
 
-    let header2 =
-        iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-    let mut block2 = state.block(header2);
+    let mut block2 = state.block(block_header(2));
     let mut stx2 = block2.transaction();
 
-    let manifest = iroha_data_model::runtime::RuntimeUpgradeManifest {
-        name: "ABI version 1".to_string(),
-        description: "Runtime upgrade without ABI bump".to_string(),
-        abi_version: 1,
-        abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
-        added_syscalls: vec![],
-        added_pointer_types: vec![],
-        start_height: 10,
-        end_height: 20,
-        sbom_digests: Vec::new(),
-        slsa_attestation: Vec::new(),
-        provenance: Vec::new(),
-    };
+    let manifest = runtime_upgrade_manifest("Runtime upgrade without ABI bump", 1, 10, 20);
     let id = manifest.id();
     let manifest_bytes = manifest.canonical_bytes();
     iroha_data_model::isi::runtime_upgrade::ProposeRuntimeUpgrade { manifest_bytes }
@@ -206,22 +205,10 @@ fn propose_runtime_upgrade_allows_v1_when_v1_active() {
 
 #[test]
 fn propose_runtime_upgrade_rejects_non_matching_abi_hash() {
-    use iroha_core::{kura::Kura, query::store::LiveQueryStore};
-
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-
-    let kp = checked_keypair();
-    let (pubkey, _) = kp.clone().into_parts();
-    let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-    let account_id = AccountId::of(pubkey);
-    let domain = Domain::new(domain_id.clone()).build(&account_id);
-    let account = new_account_in_domain(&account_id);
-    let world = World::with([domain], [account], std::iter::empty::<AssetDefinition>());
-    let state = State::new_for_testing(world, kura, query_handle);
-
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
+    let RuntimeUpgradeFixture {
+        state, account_id, ..
+    } = runtime_upgrade_fixture(None);
+    let mut block = state.block(block_header(1));
     let mut stx = block.transaction();
 
     let perm = Permission::new("CanManageRuntimeUpgrades".to_string(), Json::new(()));
@@ -229,19 +216,8 @@ fn propose_runtime_upgrade_rejects_non_matching_abi_hash() {
         .execute(&account_id, &mut stx)
         .expect("grant permission");
 
-    let mut manifest = iroha_data_model::runtime::RuntimeUpgradeManifest {
-        name: "ABI version 1".to_string(),
-        description: "Activate ABI version 1".to_string(),
-        abi_version: 1,
-        abi_hash: [0xAA; 32], // wrong hash: should be compute_abi_hash(AbiV1)
-        added_syscalls: vec![],
-        added_pointer_types: vec![],
-        start_height: 10,
-        end_height: 20,
-        sbom_digests: Vec::new(),
-        slsa_attestation: Vec::new(),
-        provenance: Vec::new(),
-    };
+    let mut manifest = runtime_upgrade_manifest("Activate ABI version 1", 1, 10, 20);
+    manifest.abi_hash = [0xAA; 32];
     // Deliberately scramble abi_hash while keeping other fields valid.
     manifest.abi_hash[0] ^= 0xFF;
     let manifest_bytes = manifest.canonical_bytes();
@@ -257,22 +233,10 @@ fn propose_runtime_upgrade_rejects_non_matching_abi_hash() {
 
 #[test]
 fn propose_runtime_upgrade_rejects_incorrect_added_sets() {
-    use iroha_core::{kura::Kura, query::store::LiveQueryStore};
-
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-
-    let kp = checked_keypair();
-    let (pubkey, _) = kp.clone().into_parts();
-    let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-    let account_id = AccountId::of(pubkey);
-    let domain = Domain::new(domain_id.clone()).build(&account_id);
-    let account = new_account_in_domain(&account_id);
-    let world = World::with([domain], [account], std::iter::empty::<AssetDefinition>());
-    let state = State::new_for_testing(world, kura, query_handle);
-
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
+    let RuntimeUpgradeFixture {
+        state, account_id, ..
+    } = runtime_upgrade_fixture(None);
+    let mut block = state.block(block_header(1));
     let mut stx = block.transaction();
 
     let perm = Permission::new("CanManageRuntimeUpgrades".to_string(), Json::new(()));
@@ -280,20 +244,9 @@ fn propose_runtime_upgrade_rejects_incorrect_added_sets() {
         .execute(&account_id, &mut stx)
         .expect("grant permission");
 
-    let manifest = iroha_data_model::runtime::RuntimeUpgradeManifest {
-        name: "ABI version 1".to_string(),
-        description: "Activate ABI version 1".to_string(),
-        abi_version: 1,
-        abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
-        // No new syscalls/types exist in this build, so added_* must be empty.
-        added_syscalls: vec![9000],
-        added_pointer_types: vec![0x00FF],
-        start_height: 10,
-        end_height: 20,
-        sbom_digests: Vec::new(),
-        slsa_attestation: Vec::new(),
-        provenance: Vec::new(),
-    };
+    let mut manifest = runtime_upgrade_manifest("Activate ABI version 1", 1, 10, 20);
+    manifest.added_syscalls = vec![9000];
+    manifest.added_pointer_types = vec![0x00FF];
     let manifest_bytes = manifest.canonical_bytes();
     let err = iroha_data_model::isi::runtime_upgrade::ProposeRuntimeUpgrade { manifest_bytes }
         .execute(&account_id, &mut stx)
@@ -307,22 +260,10 @@ fn propose_runtime_upgrade_rejects_incorrect_added_sets() {
 
 #[test]
 fn propose_runtime_upgrade_is_idempotent_for_identical_manifest() {
-    use iroha_core::{kura::Kura, query::store::LiveQueryStore};
-
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-
-    let kp = checked_keypair();
-    let (pubkey, _) = kp.clone().into_parts();
-    let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-    let account_id = AccountId::of(pubkey);
-    let domain = Domain::new(domain_id.clone()).build(&account_id);
-    let account = new_account_in_domain(&account_id);
-    let world = World::with([domain], [account], std::iter::empty::<AssetDefinition>());
-    let state = State::new_for_testing(world, kura, query_handle);
-
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
+    let RuntimeUpgradeFixture {
+        state, account_id, ..
+    } = runtime_upgrade_fixture(None);
+    let mut block = state.block(block_header(1));
     let mut stx = block.transaction();
 
     let perm = Permission::new("CanManageRuntimeUpgrades".to_string(), Json::new(()));
@@ -330,19 +271,7 @@ fn propose_runtime_upgrade_is_idempotent_for_identical_manifest() {
         .execute(&account_id, &mut stx)
         .expect("grant permission");
 
-    let manifest = iroha_data_model::runtime::RuntimeUpgradeManifest {
-        name: "ABI version 1".to_string(),
-        description: "Activate ABI version 1".to_string(),
-        abi_version: 1,
-        abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
-        added_syscalls: vec![],
-        added_pointer_types: vec![],
-        start_height: 10,
-        end_height: 20,
-        sbom_digests: Vec::new(),
-        slsa_attestation: Vec::new(),
-        provenance: Vec::new(),
-    };
+    let manifest = runtime_upgrade_manifest("Activate ABI version 1", 1, 10, 20);
     let manifest_bytes = manifest.canonical_bytes();
     iroha_data_model::isi::runtime_upgrade::ProposeRuntimeUpgrade {
         manifest_bytes: manifest_bytes.clone(),
@@ -369,24 +298,12 @@ fn propose_runtime_upgrade_is_idempotent_for_identical_manifest() {
 
 #[test]
 fn activate_runtime_upgrade_is_idempotent_at_start_height() {
-    use iroha_core::{kura::Kura, query::store::LiveQueryStore};
-
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-
-    let kp = checked_keypair();
-    let (pubkey, _) = kp.clone().into_parts();
-    let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-    let account_id = AccountId::of(pubkey);
-    let domain = Domain::new(domain_id.clone()).build(&account_id);
-    let account = new_account_in_domain(&account_id);
-    let world = World::with([domain], [account], std::iter::empty::<AssetDefinition>());
-    let state = State::new_for_testing(world, kura, query_handle);
+    let RuntimeUpgradeFixture {
+        state, account_id, ..
+    } = runtime_upgrade_fixture(None);
 
     // Block 1: grant permission and propose upgrade starting at height 5
-    let header1 =
-        iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block1 = state.block(header1);
+    let mut block1 = state.block(block_header(1));
     let mut stx1 = block1.transaction();
 
     let perm = Permission::new("CanManageRuntimeUpgrades".to_string(), Json::new(()));
@@ -394,19 +311,7 @@ fn activate_runtime_upgrade_is_idempotent_at_start_height() {
         .execute(&account_id, &mut stx1)
         .expect("grant permission");
 
-    let manifest = iroha_data_model::runtime::RuntimeUpgradeManifest {
-        name: "ABI version 1".to_string(),
-        description: "Activate ABI version 1".to_string(),
-        abi_version: 1,
-        abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
-        added_syscalls: vec![],
-        added_pointer_types: vec![],
-        start_height: 5,
-        end_height: 15,
-        sbom_digests: Vec::new(),
-        slsa_attestation: Vec::new(),
-        provenance: Vec::new(),
-    };
+    let manifest = runtime_upgrade_manifest("Activate ABI version 1", 1, 5, 15);
     let id = manifest.id();
     let manifest_bytes = manifest.canonical_bytes();
     iroha_data_model::isi::runtime_upgrade::ProposeRuntimeUpgrade { manifest_bytes }
@@ -416,9 +321,7 @@ fn activate_runtime_upgrade_is_idempotent_at_start_height() {
     block1.commit().unwrap();
 
     // Block 5: activate twice at the same height; the second invocation should be a no-op
-    let header2 =
-        iroha_data_model::block::BlockHeader::new(nonzero!(5_u64), None, None, None, 0, 0);
-    let mut block2 = state.block(header2);
+    let mut block2 = state.block(block_header(5));
     let mut stx2 = block2.transaction();
 
     iroha_data_model::isi::runtime_upgrade::ActivateRuntimeUpgrade { id }
@@ -441,30 +344,20 @@ fn activate_runtime_upgrade_is_idempotent_at_start_height() {
 
 #[test]
 fn activation_allows_v1_in_same_block() {
-    use iroha_core::{
-        kura::Kura, query::store::LiveQueryStore, smartcontracts::ivm::cache::IvmCache,
-    };
+    use iroha_core::smartcontracts::ivm::cache::IvmCache;
 
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-
-    let kp = checked_keypair();
-    let (pubkey, _) = kp.clone().into_parts();
-    let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-    let account_id = AccountId::of(pubkey);
-    let domain = Domain::new(domain_id.clone()).build(&account_id);
-    let account = new_account_in_domain(&account_id);
-    let world = World::with([domain], [account], std::iter::empty::<AssetDefinition>());
     let chain: ChainId = "chain".parse().unwrap();
-    let state = State::new_with_chain_for_testing(world, kura, query_handle, chain.clone());
+    let RuntimeUpgradeFixture {
+        state,
+        account_id,
+        keypair,
+    } = runtime_upgrade_fixture(Some(chain.clone()));
     install_current_lane_manifest_registry(&state);
 
     let prog_current = minimal_ivm_program(1);
 
     // Block 1: grant permission and propose upgrade [2, 10)
-    let header1 =
-        iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block1 = state.block(header1);
+    let mut block1 = state.block(block_header(1));
     let mut stx1 = block1.transaction();
 
     let perm = Permission::new("CanManageRuntimeUpgrades".to_string(), Json::new(()));
@@ -472,19 +365,7 @@ fn activation_allows_v1_in_same_block() {
         .execute(&account_id, &mut stx1)
         .expect("grant permission");
 
-    let manifest = iroha_data_model::runtime::RuntimeUpgradeManifest {
-        name: "ABI version 1".to_string(),
-        description: "Activate ABI version 1".to_string(),
-        abi_version: 1,
-        abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
-        added_syscalls: vec![],
-        added_pointer_types: vec![],
-        start_height: 2,
-        end_height: 10,
-        sbom_digests: Vec::new(),
-        slsa_attestation: Vec::new(),
-        provenance: Vec::new(),
-    };
+    let manifest = runtime_upgrade_manifest("Activate ABI version 1", 1, 2, 10);
     let id = manifest.id();
     let manifest_bytes = manifest.canonical_bytes();
     iroha_data_model::isi::runtime_upgrade::ProposeRuntimeUpgrade { manifest_bytes }
@@ -494,9 +375,7 @@ fn activation_allows_v1_in_same_block() {
     block1.commit().unwrap();
 
     // Block 2: activate upgrade, then validate a v1 program in the same block
-    let header2 =
-        iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-    let mut block2 = state.block(header2);
+    let mut block2 = state.block(block_header(2));
     let mut stx2 = block2.transaction();
 
     iroha_data_model::isi::runtime_upgrade::ActivateRuntimeUpgrade { id }
@@ -510,7 +389,7 @@ fn activation_allows_v1_in_same_block() {
         fee_payment_with_gas_limit(TEST_GAS_LIMIT),
     )
     .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog_current)))
-    .sign(kp.private_key());
+    .sign(keypair.private_key());
     let mut ivm_cache = IvmCache::new();
     let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
     let (_hash, result) = block2.validate_transaction(accepted, &mut ivm_cache);
@@ -519,38 +398,17 @@ fn activation_allows_v1_in_same_block() {
 
 #[test]
 fn active_manifest_hash_mismatch_rejects_block_construction() {
-    use iroha_core::{kura::Kura, query::store::LiveQueryStore};
     use iroha_data_model::executor::IvmAdmissionError;
 
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-
-    let kp = checked_keypair();
-    let (pubkey, _) = kp.clone().into_parts();
-    let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-    let account_id = AccountId::of(pubkey);
-    let domain = Domain::new(domain_id.clone()).build(&account_id);
-    let account = new_account_in_domain(&account_id);
-    let world = World::with([domain], [account], std::iter::empty::<AssetDefinition>());
-    let state = State::new_for_testing(world, kura, query_handle);
+    let RuntimeUpgradeFixture {
+        state, account_id, ..
+    } = runtime_upgrade_fixture(None);
 
     // Seed an activated upgrade record with an incorrect abi_hash.
-    let manifest = iroha_data_model::runtime::RuntimeUpgradeManifest {
-        name: "ABI version 1".to_string(),
-        description: "Activate ABI version 1".to_string(),
-        abi_version: 1,
-        abi_hash: [0x11; 32], // deliberately wrong
-        added_syscalls: vec![],
-        added_pointer_types: vec![],
-        start_height: 1,
-        end_height: 5,
-        sbom_digests: Vec::new(),
-        slsa_attestation: Vec::new(),
-        provenance: Vec::new(),
-    };
+    let mut manifest = runtime_upgrade_manifest("Activate ABI version 1", 1, 1, 5);
+    manifest.abi_hash = [0x11; 32];
     let id = manifest.id();
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
+    let mut block = state.block(block_header(1));
     let mut stx = block.transaction();
     stx.world.runtime_upgrades_mut().insert(
         id,
@@ -566,9 +424,7 @@ fn active_manifest_hash_mismatch_rejects_block_construction() {
 
     // The next block must fail closed before any transaction can execute under
     // an ABI surface that differs from the local binary.
-    let header2 =
-        iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-    match state.try_block(header2) {
+    match state.try_block(block_header(2)) {
         Err(IvmAdmissionError::ManifestAbiHashMismatch(info)) => {
             assert_eq!(info.expected, Hash::prehashed(manifest.abi_hash));
         }
@@ -579,23 +435,14 @@ fn active_manifest_hash_mismatch_rejects_block_construction() {
 
 #[test]
 fn propose_runtime_upgrade_rejects_missing_provenance_when_required() {
-    use iroha_core::{kura::Kura, query::store::LiveQueryStore};
-
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-
-    let kp = checked_keypair();
-    let (pubkey, _) = kp.clone().into_parts();
-    let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-    let account_id = AccountId::of(pubkey);
-    let domain = Domain::new(domain_id.clone()).build(&account_id);
-    let account = new_account_in_domain(&account_id);
-    let world = World::with([domain], [account], std::iter::empty::<AssetDefinition>());
-    let mut state = State::new_for_testing(world, kura, query_handle);
+    let RuntimeUpgradeFixture {
+        mut state,
+        account_id,
+        ..
+    } = runtime_upgrade_fixture(None);
     state.gov.runtime_upgrade_provenance.mode = RuntimeUpgradeProvenanceMode::Required;
 
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
+    let mut block = state.block(block_header(1));
     let mut stx = block.transaction();
 
     let perm = Permission::new("CanManageRuntimeUpgrades".to_string(), Json::new(()));
@@ -603,19 +450,7 @@ fn propose_runtime_upgrade_rejects_missing_provenance_when_required() {
         .execute(&account_id, &mut stx)
         .expect("grant permission");
 
-    let manifest = iroha_data_model::runtime::RuntimeUpgradeManifest {
-        name: "ABI version 1".to_string(),
-        description: "Activate ABI version 1".to_string(),
-        abi_version: 1,
-        abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
-        added_syscalls: vec![],
-        added_pointer_types: vec![],
-        start_height: 10,
-        end_height: 20,
-        sbom_digests: Vec::new(),
-        slsa_attestation: Vec::new(),
-        provenance: Vec::new(),
-    };
+    let manifest = runtime_upgrade_manifest("Activate ABI version 1", 1, 10, 20);
     let manifest_bytes = manifest.canonical_bytes();
     let err = iroha_data_model::isi::runtime_upgrade::ProposeRuntimeUpgrade { manifest_bytes }
         .execute(&account_id, &mut stx)
@@ -634,27 +469,18 @@ fn propose_runtime_upgrade_rejects_missing_provenance_when_required() {
 
 #[test]
 fn propose_runtime_upgrade_rejects_untrusted_signer() {
-    use iroha_core::{kura::Kura, query::store::LiveQueryStore};
-
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-
-    let trusted = checked_keypair();
+    let RuntimeUpgradeFixture {
+        mut state,
+        account_id,
+        keypair: trusted,
+    } = runtime_upgrade_fixture(None);
     let untrusted = checked_keypair();
-    let (pubkey, _) = trusted.clone().into_parts();
-    let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-    let account_id = AccountId::of(pubkey);
-    let domain = Domain::new(domain_id.clone()).build(&account_id);
-    let account = new_account_in_domain(&account_id);
-    let world = World::with([domain], [account], std::iter::empty::<AssetDefinition>());
-    let mut state = State::new_for_testing(world, kura, query_handle);
     state.gov.runtime_upgrade_provenance.mode = RuntimeUpgradeProvenanceMode::Required;
     state.gov.runtime_upgrade_provenance.signature_threshold = 1;
     state.gov.runtime_upgrade_provenance.trusted_signers =
         BTreeSet::from([trusted.public_key().clone()]);
 
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
+    let mut block = state.block(block_header(1));
     let mut stx = block.transaction();
 
     let perm = Permission::new("CanManageRuntimeUpgrades".to_string(), Json::new(()));
@@ -662,20 +488,7 @@ fn propose_runtime_upgrade_rejects_untrusted_signer() {
         .execute(&account_id, &mut stx)
         .expect("grant permission");
 
-    let manifest = iroha_data_model::runtime::RuntimeUpgradeManifest {
-        name: "ABI version 1".to_string(),
-        description: "Activate ABI version 1".to_string(),
-        abi_version: 1,
-        abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
-        added_syscalls: vec![],
-        added_pointer_types: vec![],
-        start_height: 10,
-        end_height: 20,
-        sbom_digests: Vec::new(),
-        slsa_attestation: Vec::new(),
-        provenance: Vec::new(),
-    }
-    .signed(&untrusted);
+    let manifest = runtime_upgrade_manifest("Activate ABI version 1", 1, 10, 20).signed(&untrusted);
 
     let manifest_bytes = manifest.canonical_bytes();
     let err = iroha_data_model::isi::runtime_upgrade::ProposeRuntimeUpgrade { manifest_bytes }

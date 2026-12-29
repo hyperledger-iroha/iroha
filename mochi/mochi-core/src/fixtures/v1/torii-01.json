@@ -1,0 +1,8 @@
+{
+  "hash":"aa00bb11",
+  "height":7,
+  "created_at":"2026-01-01T00:00:00Z",
+  "prev_block_hash":"cc22dd33",
+  "transactions_hash":"ee44ff55",
+  "transactions_rejected":1,
+  "transactions_total":2

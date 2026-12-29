@@ -1958,21 +1958,28 @@ mod tests {
         },
     };
 
-    fn verified_context() -> (VerifiedHeightContext, Vec<KeyPair>) {
-        let mut keys = (1_u8..=4)
+    fn sorted_bls_keys(first: u8, last: u8, message: &str) -> Vec<KeyPair> {
+        let mut keys = (first..=last)
             .map(|seed| {
-                KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
-                    .expect("deterministic BLS key")
+                KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal).expect(message)
             })
             .collect::<Vec<_>>();
         keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
-        let roster = keys
-            .iter()
+        keys
+    }
+
+    fn validator_roster(keys: &[KeyPair]) -> Vec<wire::ValidatorPower> {
+        keys.iter()
             .map(|key| wire::ValidatorPower {
                 validator: PeerId::new(key.public_key().clone()),
                 power: 1,
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    fn verified_context() -> (VerifiedHeightContext, Vec<KeyPair>) {
+        let keys = sorted_bls_keys(1_u8, 4, "deterministic BLS key");
+        let roster = validator_roster(&keys);
         let chain_id = ChainId::from("sumeragi-v2-recovery-test");
         let policy_kura = Kura::blank_kura_for_testing();
         let policy_state = state_for(&policy_kura, chain_id.clone());
@@ -2074,6 +2081,34 @@ mod tests {
             header.merkle_root = None;
         });
         valid.commit_unchecked().unpack(|_| {})
+    }
+
+    enum FixtureWorld {
+        Empty,
+        ConsensusKeys,
+    }
+
+    fn height_one_fixture(
+        world: FixtureWorld,
+    ) -> (
+        VerifiedHeightContext,
+        Vec<KeyPair>,
+        wire::HeightContext,
+        Arc<Kura>,
+        State,
+        CommittedBlock,
+    ) {
+        let (verified, keys) = verified_context();
+        let context = verified.context().clone();
+        let kura = Kura::blank_kura_for_testing();
+        let state = match world {
+            FixtureWorld::Empty => state_for(&kura, context.chain_id.clone()),
+            FixtureWorld::ConsensusKeys => {
+                state_with_consensus_keys(&kura, context.chain_id.clone(), &keys)
+            }
+        };
+        let block = dummy_block(&keys[0], 1, None);
+        (verified, keys, context, kura, state, block)
     }
 
     fn lane_owned_block_for_recovery(
@@ -2331,19 +2366,20 @@ mod tests {
             assert!(kura.is_hash_only_block_height(index));
         }
 
-        assert_eq!(
-            state.commit_topology_snapshot(),
-            record
-                .context
-                .roster
-                .iter()
-                .map(|entry| entry.validator.clone())
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(state.commit_topology_snapshot(), snapshot_roster(&record));
         if install_record {
             state.set_authenticated_snapshot_v2_bootstrap_for_testing(record.clone());
         }
         (kura, state, record, keys)
+    }
+
+    fn snapshot_roster(record: &wire::SnapshotV2BootstrapRecord) -> Vec<PeerId> {
+        record
+            .context
+            .roster
+            .iter()
+            .map(|entry| entry.validator.clone())
+            .collect()
     }
 
     fn snapshot_record_for_state(
@@ -2406,12 +2442,63 @@ mod tests {
         block
     }
 
+    fn finalized_snapshot_boundary(
+        anchor_height: u64,
+    ) -> (
+        Arc<Kura>,
+        State,
+        wire::SnapshotV2BootstrapRecord,
+        Vec<KeyPair>,
+        wire::SnapshotBootstrapAnchor,
+    ) {
+        let (kura, state, record, keys) = hash_only_snapshot_boundary(anchor_height, true);
+        let anchor = record
+            .context
+            .snapshot_bootstrap
+            .as_ref()
+            .expect("fixture anchor")
+            .clone();
+        let plan = plan_v2_startup_replay(kura.as_ref()).expect("plan hash-only snapshot");
+        authenticate_v2_snapshot_startup(kura.as_ref(), &state, &plan)
+            .expect("authenticate first executable context")
+            .expect("snapshot startup requires finalization");
+        model_successful_snapshot_finalization(kura.as_ref(), &record);
+        (kura, state, record, keys, anchor)
+    }
+
+    fn finalized_snapshot_with_first_full(
+        anchor_height: u64,
+    ) -> (Arc<Kura>, State, wire::SnapshotV2BootstrapRecord) {
+        let (kura, state, record, keys) = hash_only_snapshot_boundary(anchor_height, true);
+        let initial_plan =
+            plan_v2_startup_replay(kura.as_ref()).expect("plan initial hash-only snapshot");
+        authenticate_v2_snapshot_startup(kura.as_ref(), &state, &initial_plan)
+            .expect("authenticate original boundary context")
+            .expect("snapshot startup requires finalization");
+        model_successful_snapshot_finalization(kura.as_ref(), &record);
+        complete_first_post_snapshot_height(kura.as_ref(), &state, &record, &keys);
+        (kura, state, record)
+    }
+
     fn store_context(kura: &Kura, height: u64) -> PersistedHeightContext {
         V2ContextStore::open(kura.sumeragi_v2_storage_root())
             .expect("open context store")
             .load(height)
             .expect("read context store")
             .expect("persisted context exists")
+    }
+
+    fn persist_verified_context(
+        kura: &Kura,
+        verified: &VerifiedHeightContext,
+        persist_message: &str,
+    ) -> V2ContextStore {
+        let store =
+            V2ContextStore::open(kura.sumeragi_v2_storage_root()).expect("open context store");
+        store
+            .persist(&PersistedHeightContext::from_verified(verified))
+            .expect(persist_message);
+        store
     }
 
     fn model_successful_snapshot_finalization(
@@ -2455,6 +2542,23 @@ mod tests {
         let mut entries = Vec::new();
         visit(root, root, &mut entries);
         entries
+    }
+
+    fn rejected_snapshot_storage_trees(
+        kura: &Kura,
+        state: &State,
+        plan: &super::V2StartupReplayPlan,
+    ) -> (
+        Vec<(PathBuf, Option<Vec<u8>>)>,
+        Vec<(PathBuf, Option<Vec<u8>>)>,
+    ) {
+        let storage_root = kura.sumeragi_v2_storage_root();
+        let tree_before = storage_tree(&storage_root);
+        assert!(matches!(
+            authenticate_v2_snapshot_startup(kura, state, plan),
+            Err(V2StartupReplayError::SnapshotBootstrapAuthentication { .. })
+        ));
+        (storage_tree(&storage_root), tree_before)
     }
 
     fn primary_lane_blocks_dir(kura: &Kura) -> PathBuf {
@@ -2610,17 +2714,11 @@ mod tests {
     fn all_hash_only_snapshot_without_authenticated_record_fails_closed() {
         let (kura, state, _record, _keys) = hash_only_snapshot_boundary(2, false);
         let plan = plan_v2_startup_replay(kura.as_ref()).expect("plan snapshot import");
-        let storage_root = kura.sumeragi_v2_storage_root();
-        let tree_before = storage_tree(&storage_root);
-
-        assert!(matches!(
-            authenticate_v2_snapshot_startup(kura.as_ref(), &state, &plan),
-            Err(V2StartupReplayError::SnapshotBootstrapAuthentication { .. })
-        ));
+        let (tree_after, tree_before) =
+            rejected_snapshot_storage_trees(kura.as_ref(), &state, &plan);
         assert_eq!(
-            storage_tree(&storage_root),
-            tree_before,
-            "failed token minting must leave the complete storage tree unchanged"
+            tree_after, tree_before,
+            "failed token minting must leave the complete storage tree unchanged",
         );
     }
 
@@ -2635,20 +2733,8 @@ mod tests {
             .as_ref()
             .expect("fixture anchor");
 
-        let mut attacker_keys = (81_u8..=84)
-            .map(|seed| {
-                KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
-                    .expect("deterministic attacker BLS key")
-            })
-            .collect::<Vec<_>>();
-        attacker_keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
-        let attacker_roster = attacker_keys
-            .iter()
-            .map(|key| wire::ValidatorPower {
-                validator: PeerId::new(key.public_key().clone()),
-                power: 1,
-            })
-            .collect::<Vec<_>>();
+        let attacker_keys = sorted_bls_keys(81_u8, 84, "deterministic attacker BLS key");
+        let attacker_roster = validator_roster(&attacker_keys);
         let mut attacker_context = record.context.clone();
         attacker_context.roster = attacker_roster;
         attacker_context.quorum = wire::DualQuorum::from_roster(&attacker_context.roster)
@@ -2690,20 +2776,8 @@ mod tests {
         let kura = Kura::blank_kura_for_testing();
         let state =
             state_with_consensus_keys(&kura, verified.context().chain_id.clone(), &current_keys);
-        let mut transitioned_keys = (21_u8..=24)
-            .map(|seed| {
-                KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
-                    .expect("deterministic transitioned BLS key")
-            })
-            .collect::<Vec<_>>();
-        transitioned_keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
-        let transitioned_roster = transitioned_keys
-            .iter()
-            .map(|key| wire::ValidatorPower {
-                validator: PeerId::new(key.public_key().clone()),
-                power: 1,
-            })
-            .collect::<Vec<_>>();
+        let transitioned_keys = sorted_bls_keys(21_u8, 24, "deterministic transitioned BLS key");
+        let transitioned_roster = validator_roster(&transitioned_keys);
         let transitioned_pops = transitioned_keys
             .iter()
             .map(|key| {
@@ -2735,20 +2809,8 @@ mod tests {
             authenticated_artifact_for(parent_context.clone(), block_one.as_ref(), &current_keys);
         persist_complete_height(kura.as_ref(), &state, &parent_artifact);
 
-        let mut attacker_keys = (81_u8..=84)
-            .map(|seed| {
-                KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
-                    .expect("deterministic attacker BLS key")
-            })
-            .collect::<Vec<_>>();
-        attacker_keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
-        let attacker_roster = attacker_keys
-            .iter()
-            .map(|key| wire::ValidatorPower {
-                validator: PeerId::new(key.public_key().clone()),
-                power: 1,
-            })
-            .collect::<Vec<_>>();
+        let attacker_keys = sorted_bls_keys(81_u8, 84, "deterministic attacker BLS key");
+        let attacker_roster = validator_roster(&attacker_keys);
         let attacker_quorum =
             wire::DualQuorum::from_roster(&attacker_roster).expect("attacker quorum");
         let child_context = wire::HeightContext {
@@ -2784,18 +2846,7 @@ mod tests {
 
     #[test]
     fn anchor_snapshot_reopens_pending_first_full_block_without_parent_finality() {
-        let (kura, state, record, keys) = hash_only_snapshot_boundary(2, true);
-        let anchor = record
-            .context
-            .snapshot_bootstrap
-            .as_ref()
-            .expect("fixture anchor");
-        let all_hash_only_plan =
-            plan_v2_startup_replay(kura.as_ref()).expect("plan hash-only snapshot");
-        authenticate_v2_snapshot_startup(kura.as_ref(), &state, &all_hash_only_plan)
-            .expect("authenticate first executable context")
-            .expect("snapshot startup requires finalization");
-        model_successful_snapshot_finalization(kura.as_ref(), &record);
+        let (kura, state, record, keys, anchor) = finalized_snapshot_boundary(2);
 
         let block = dummy_block(
             &keys[0],
@@ -2823,18 +2874,7 @@ mod tests {
 
     #[test]
     fn later_snapshot_before_first_full_finality_is_rejected_without_mutation() {
-        let (kura, state, record, keys) = hash_only_snapshot_boundary(2, true);
-        let anchor = record
-            .context
-            .snapshot_bootstrap
-            .as_ref()
-            .expect("fixture anchor");
-        let all_hash_only_plan =
-            plan_v2_startup_replay(kura.as_ref()).expect("plan hash-only snapshot");
-        authenticate_v2_snapshot_startup(kura.as_ref(), &state, &all_hash_only_plan)
-            .expect("authenticate first executable context")
-            .expect("snapshot startup requires finalization");
-        model_successful_snapshot_finalization(kura.as_ref(), &record);
+        let (kura, state, record, keys, anchor) = finalized_snapshot_boundary(2);
 
         let block = dummy_block(
             &keys[0],
@@ -2887,11 +2927,11 @@ mod tests {
         let (kura, state, record, keys) = hash_only_snapshot_boundary(2, false);
         let verified = VerifiedHeightContext::snapshot_bootstrap(&record)
             .expect("fixture bootstrap context is valid");
-        let store =
-            V2ContextStore::open(kura.sumeragi_v2_storage_root()).expect("open context store");
-        store
-            .persist(&PersistedHeightContext::from_verified(&verified))
-            .expect("persist original boundary context");
+        persist_verified_context(
+            kura.as_ref(),
+            &verified,
+            "persist original boundary context",
+        );
         complete_first_post_snapshot_height(kura.as_ref(), &state, &record, &keys);
         let plan = plan_v2_startup_replay(kura.as_ref()).expect("plan complete first height");
 
@@ -3003,14 +3043,7 @@ mod tests {
 
     #[test]
     fn later_snapshot_rejects_lineage_changed_from_immutable_first_height() {
-        let (kura, mut state, record, keys) = hash_only_snapshot_boundary(2, true);
-        let initial_plan =
-            plan_v2_startup_replay(kura.as_ref()).expect("plan initial hash-only snapshot");
-        authenticate_v2_snapshot_startup(kura.as_ref(), &state, &initial_plan)
-            .expect("authenticate original boundary context")
-            .expect("snapshot startup requires finalization");
-        model_successful_snapshot_finalization(kura.as_ref(), &record);
-        complete_first_post_snapshot_height(kura.as_ref(), &state, &record, &keys);
+        let (kura, mut state, record) = finalized_snapshot_with_first_full(2);
 
         let mut substituted = record.clone();
         substituted.context.leader_seed[0] ^= 0x80;
@@ -3032,14 +3065,7 @@ mod tests {
 
     #[test]
     fn later_snapshot_uses_historical_lineage_not_current_topology_or_anchor_wsv() {
-        let (kura, mut state, record, keys) = hash_only_snapshot_boundary(2, true);
-        let initial_plan =
-            plan_v2_startup_replay(kura.as_ref()).expect("plan initial hash-only snapshot");
-        authenticate_v2_snapshot_startup(kura.as_ref(), &state, &initial_plan)
-            .expect("authenticate original boundary context")
-            .expect("snapshot startup requires finalization");
-        model_successful_snapshot_finalization(kura.as_ref(), &record);
-        complete_first_post_snapshot_height(kura.as_ref(), &state, &record, &keys);
+        let (kura, mut state, record) = finalized_snapshot_with_first_full(2);
 
         let changed_topology = (91_u8..=94)
             .map(|seed| {
@@ -3054,15 +3080,7 @@ mod tests {
             topology.extend(changed_topology.clone());
             topology.commit();
         }
-        assert_ne!(
-            state.commit_topology_snapshot(),
-            record
-                .context
-                .roster
-                .iter()
-                .map(|entry| entry.validator.clone())
-                .collect::<Vec<_>>()
-        );
+        assert_ne!(state.commit_topology_snapshot(), snapshot_roster(&record));
         assert_ne!(
             crate::snapshot::canonical_state_snapshot_hash(&state),
             record
@@ -3113,17 +3131,11 @@ mod tests {
             .expect("publish adversarial hash-only vector fixture");
         state.set_authenticated_snapshot_v2_bootstrap_for_testing(record.clone());
         let plan = plan_v2_startup_replay(kura.as_ref()).expect("plan hash-only snapshot");
-        let storage_root = kura.sumeragi_v2_storage_root();
-        let tree_before = storage_tree(&storage_root);
-
-        assert!(matches!(
-            authenticate_v2_snapshot_startup(kura.as_ref(), &state, &plan),
-            Err(V2StartupReplayError::SnapshotBootstrapAuthentication { .. })
-        ));
+        let (tree_after, tree_before) =
+            rejected_snapshot_storage_trees(kura.as_ref(), &state, &plan);
         assert_eq!(
-            storage_tree(&storage_root),
-            tree_before,
-            "hash-vector substitution must fail before any storage publication"
+            tree_after, tree_before,
+            "hash-vector substitution must fail before any storage publication",
         );
     }
 
@@ -3135,10 +3147,7 @@ mod tests {
         );
         let state = state_with_consensus_keys(&kura, verified.context().chain_id.clone(), &keys);
         let store =
-            V2ContextStore::open(kura.sumeragi_v2_storage_root()).expect("open context store");
-        store
-            .persist(&PersistedHeightContext::from_verified(&verified))
-            .expect("persist height-one context");
+            persist_verified_context(kura.as_ref(), &verified, "persist height-one context");
         let mut parent = None;
         for height in 1..=4 {
             let context = verified.context().clone();
@@ -3223,20 +3232,8 @@ mod tests {
             "non-boundary recovery must retain the exact historical PoP bytes"
         );
 
-        let mut next_keys = (21_u8..=24)
-            .map(|seed| {
-                KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
-                    .expect("deterministic next-epoch BLS key")
-            })
-            .collect::<Vec<_>>();
-        next_keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
-        let next_roster = next_keys
-            .iter()
-            .map(|key| wire::ValidatorPower {
-                validator: PeerId::new(key.public_key().clone()),
-                power: 1,
-            })
-            .collect::<Vec<_>>();
+        let next_keys = sorted_bls_keys(21_u8, 24, "deterministic next-epoch BLS key");
+        let next_roster = validator_roster(&next_keys);
         let next_pops = next_keys
             .iter()
             .map(|key| {
@@ -3274,18 +3271,10 @@ mod tests {
 
     #[test]
     fn durable_block_before_wsv_reopens_only_its_persisted_height_context() {
-        let (verified, keys) = verified_context();
-        let context = verified.context().clone();
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_for(&kura, context.chain_id.clone());
-        let block = dummy_block(&keys[0], 1, None);
+        let (verified, keys, context, kura, state, block) = height_one_fixture(FixtureWorld::Empty);
         kura.store_block(block.clone())
             .expect("persist canonical block");
-        let store =
-            V2ContextStore::open(kura.sumeragi_v2_storage_root()).expect("open context store");
-        store
-            .persist(&PersistedHeightContext::from_verified(&verified))
-            .expect("persist active context");
+        persist_verified_context(kura.as_ref(), &verified, "persist active context");
 
         let recovered =
             recover_active_height(kura.as_ref(), &state, None, keys[0].public_key().clone())
@@ -3314,10 +3303,7 @@ mod tests {
         state.pipeline.overlay_max_bytes = state.pipeline.overlay_max_bytes.saturating_add(1);
         let block = dummy_block(&keys[0], 1, None);
         kura.store_block(block).expect("persist canonical block");
-        V2ContextStore::open(kura.sumeragi_v2_storage_root())
-            .expect("open context store")
-            .persist(&PersistedHeightContext::from_verified(&verified))
-            .expect("persist active context");
+        persist_verified_context(kura.as_ref(), &verified, "persist active context");
 
         assert!(matches!(
             recover_active_height(kura.as_ref(), &state, None, keys[0].public_key().clone()),
@@ -3346,10 +3332,7 @@ mod tests {
             .expect("pre-genesis autoscale policy drift is structurally valid");
         let block = dummy_block(&keys[0], 1, None);
         kura.store_block(block).expect("persist canonical block");
-        V2ContextStore::open(kura.sumeragi_v2_storage_root())
-            .expect("open context store")
-            .persist(&PersistedHeightContext::from_verified(&verified))
-            .expect("persist active context");
+        persist_verified_context(kura.as_ref(), &verified, "persist active context");
 
         assert!(matches!(
             recover_active_height(kura.as_ref(), &state, None, keys[0].public_key().clone()),
@@ -3359,22 +3342,14 @@ mod tests {
 
     #[test]
     fn checkpoint_before_finality_reopens_same_height_without_reapplying() {
-        let (verified, keys) = verified_context();
-        let context = verified.context().clone();
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_for(&kura, context.chain_id.clone());
-        let block = dummy_block(&keys[0], 1, None);
+        let (verified, keys, context, kura, state, block) = height_one_fixture(FixtureWorld::Empty);
         kura.store_block(block.clone())
             .expect("persist canonical block");
         commit_to_state(&state, &block, &context);
         let checkpoint = crate::snapshot::canonical_state_snapshot_hash(&state);
         kura.store_wsv_checkpoint(1, block.as_ref().hash(), checkpoint)
             .expect("persist interrupted post-WSV checkpoint");
-        let store =
-            V2ContextStore::open(kura.sumeragi_v2_storage_root()).expect("open context store");
-        store
-            .persist(&PersistedHeightContext::from_verified(&verified))
-            .expect("persist active context");
+        persist_verified_context(kura.as_ref(), &verified, "persist active context");
 
         let recovered =
             recover_active_height(kura.as_ref(), &state, None, keys[0].public_key().clone())
@@ -3408,11 +3383,7 @@ mod tests {
         commit_to_state(&state, &block, &context);
         let artifact = authenticated_artifact_for(context.clone(), block.as_ref(), &keys);
         persist_complete_height(kura.as_ref(), &state, &artifact);
-        let store =
-            V2ContextStore::open(kura.sumeragi_v2_storage_root()).expect("open context store");
-        store
-            .persist(&PersistedHeightContext::from_verified(&verified))
-            .expect("persist active context");
+        let store = persist_verified_context(kura.as_ref(), &verified, "persist active context");
 
         assert!(
             kura.v2_finality_artifact_with_receipt(1)
@@ -3461,19 +3432,11 @@ mod tests {
 
     #[test]
     fn applied_tip_without_persisted_checkpoint_fails_closed() {
-        let (verified, keys) = verified_context();
-        let context = verified.context().clone();
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_for(&kura, context.chain_id.clone());
-        let block = dummy_block(&keys[0], 1, None);
+        let (verified, keys, context, kura, state, block) = height_one_fixture(FixtureWorld::Empty);
         kura.store_block(block.clone())
             .expect("persist canonical block");
         commit_to_state(&state, &block, &context);
-        let store =
-            V2ContextStore::open(kura.sumeragi_v2_storage_root()).expect("open context store");
-        store
-            .persist(&PersistedHeightContext::from_verified(&verified))
-            .expect("persist active context");
+        persist_verified_context(kura.as_ref(), &verified, "persist active context");
 
         assert!(matches!(
             recover_active_height(kura.as_ref(), &state, None, keys[0].public_key().clone()),
@@ -3483,11 +3446,8 @@ mod tests {
 
     #[test]
     fn finality_without_checkpoint_and_manifest_fails_closed() {
-        let (verified, keys) = verified_context();
-        let context = verified.context().clone();
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_for(&kura, context.chain_id.clone());
-        let block = dummy_block(&keys[0], 1, None);
+        let (_verified, keys, context, kura, state, block) =
+            height_one_fixture(FixtureWorld::Empty);
         kura.store_block(block.clone())
             .expect("persist canonical block");
         let artifact = authenticated_artifact_for(context.clone(), block.as_ref(), &keys);
@@ -3505,11 +3465,8 @@ mod tests {
 
     #[test]
     fn parent_finality_and_immutable_context_mismatch_fails_closed() {
-        let (verified, keys) = verified_context();
-        let context = verified.context().clone();
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_for(&kura, context.chain_id.clone());
-        let block = dummy_block(&keys[0], 1, None);
+        let (_verified, keys, context, kura, state, block) =
+            height_one_fixture(FixtureWorld::Empty);
         kura.store_block(block.clone())
             .expect("persist canonical block");
         commit_to_state(&state, &block, &context);
@@ -3527,11 +3484,7 @@ mod tests {
             .collect();
         let different = VerifiedHeightContext::genesis(different, proofs)
             .expect("different context is independently valid");
-        let store =
-            V2ContextStore::open(kura.sumeragi_v2_storage_root()).expect("open context store");
-        store
-            .persist(&PersistedHeightContext::from_verified(&different))
-            .expect("persist mismatching context");
+        persist_verified_context(kura.as_ref(), &different, "persist mismatching context");
 
         assert!(matches!(
             recover_active_height(kura.as_ref(), &state, None, keys[0].public_key().clone(),),
@@ -3575,11 +3528,8 @@ mod tests {
 
     #[test]
     fn startup_plan_never_generic_replays_a_kura_first_tip() {
-        let (verified, keys) = verified_context();
-        let context = verified.context().clone();
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_for(&kura, context.chain_id.clone());
-        let first = dummy_block(&keys[0], 1, None);
+        let (_verified, keys, context, kura, state, first) =
+            height_one_fixture(FixtureWorld::Empty);
         kura.store_block(first.clone())
             .expect("persist first canonical block");
         commit_to_state(&state, &first, &context);
@@ -3608,11 +3558,8 @@ mod tests {
 
     #[test]
     fn startup_audit_is_reused_by_planning_and_recovery_then_cleared() {
-        let (verified, keys) = verified_context();
-        let context = verified.context().clone();
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_consensus_keys(&kura, context.chain_id.clone(), &keys);
-        let block = dummy_block(&keys[0], 1, None);
+        let (verified, keys, context, kura, state, block) =
+            height_one_fixture(FixtureWorld::ConsensusKeys);
         kura.store_block(block.clone())
             .expect("persist audited canonical block");
         commit_to_state(&state, &block, &context);
@@ -3801,11 +3748,8 @@ mod tests {
 
     #[test]
     fn startup_plan_rejects_an_incomplete_interior_height() {
-        let (verified, keys) = verified_context();
-        let context = verified.context().clone();
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_for(&kura, context.chain_id);
-        let first = dummy_block(&keys[0], 1, None);
+        let (verified, keys, _context, kura, state, first) =
+            height_one_fixture(FixtureWorld::Empty);
         kura.store_block(first.clone())
             .expect("persist first canonical block");
         commit_to_state(&state, &first, verified.context());
@@ -3829,11 +3773,8 @@ mod tests {
 
     #[test]
     fn startup_plan_accepts_each_post_checkpoint_crash_window_as_one_tip() {
-        let (verified, keys) = verified_context();
-        let context = verified.context().clone();
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_for(&kura, context.chain_id);
-        let block = dummy_block(&keys[0], 1, None);
+        let (verified, keys, _context, kura, state, block) =
+            height_one_fixture(FixtureWorld::Empty);
         kura.store_block(block.clone())
             .expect("persist canonical block");
         commit_to_state(&state, &block, verified.context());
@@ -3918,11 +3859,8 @@ mod tests {
 
     #[test]
     fn startup_plan_rejects_finality_bound_to_an_unauthenticated_manifest() {
-        let (verified, keys) = verified_context();
-        let context = verified.context().clone();
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_for(&kura, context.chain_id);
-        let block = dummy_block(&keys[0], 1, None);
+        let (verified, keys, _context, kura, state, block) =
+            height_one_fixture(FixtureWorld::Empty);
         kura.store_block(block.clone())
             .expect("persist canonical block");
         commit_to_state(&state, &block, verified.context());
@@ -3952,21 +3890,14 @@ mod tests {
 
     #[test]
     fn finalized_tip_derives_one_idempotent_successor_context() {
-        let (verified, keys) = verified_context();
-        let context = verified.context().clone();
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_consensus_keys(&kura, context.chain_id.clone(), &keys);
-        let block = dummy_block(&keys[0], 1, None);
+        let (verified, keys, context, kura, state, block) =
+            height_one_fixture(FixtureWorld::ConsensusKeys);
         kura.store_block(block.clone())
             .expect("persist canonical block");
         commit_to_state(&state, &block, &context);
         let artifact = authenticated_artifact_for(context.clone(), block.as_ref(), &keys);
         persist_complete_height(kura.as_ref(), &state, &artifact);
-        let store =
-            V2ContextStore::open(kura.sumeragi_v2_storage_root()).expect("open context store");
-        store
-            .persist(&PersistedHeightContext::from_verified(&verified))
-            .expect("persist parent context");
+        persist_verified_context(kura.as_ref(), &verified, "persist parent context");
 
         let first =
             recover_active_height(kura.as_ref(), &state, None, keys[0].public_key().clone())
@@ -4010,21 +3941,18 @@ mod tests {
 
     #[test]
     fn successor_rejects_foreign_same_height_predecessor_and_mismatched_receipt() {
-        let (verified, keys) = verified_context();
-        let context = verified.context().clone();
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_consensus_keys(&kura, context.chain_id.clone(), &keys);
-        let block = dummy_block(&keys[0], 1, None);
+        let (verified, keys, context, kura, state, block) =
+            height_one_fixture(FixtureWorld::ConsensusKeys);
         kura.store_block(block.clone())
             .expect("persist canonical predecessor block");
         commit_to_state(&state, &block, &context);
         let artifact = authenticated_artifact_for(context, block.as_ref(), &keys);
         let receipt = crate::kura::KuraV2CommitReceipt::for_test(&artifact);
-        let store =
-            V2ContextStore::open(kura.sumeragi_v2_storage_root()).expect("open context store");
-        store
-            .persist(&PersistedHeightContext::from_verified(&verified))
-            .expect("persist canonical predecessor context");
+        let store = persist_verified_context(
+            kura.as_ref(),
+            &verified,
+            "persist canonical predecessor context",
+        );
 
         let mut foreign = artifact.clone();
         let foreign_block_hash =

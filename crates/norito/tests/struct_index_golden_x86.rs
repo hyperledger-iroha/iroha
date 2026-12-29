@@ -3,24 +3,7 @@
 
 use norito::json::build_struct_index;
 
-// Helper: left-pad with spaces to align a target substring index to a 32-byte boundary.
-fn pad_to_align(doc: &str, target_sub: &str, lane: usize) -> String {
-    let bytes = doc.as_bytes();
-    let sub = target_sub.as_bytes();
-    let pos = bytes
-        .windows(sub.len())
-        .position(|w| w == sub)
-        .expect("substring present");
-    let cur = pos % 32;
-    let want = if lane < 32 { lane } else { lane % 32 };
-    let pad = (32 + want - cur) % 32;
-    let mut s = String::with_capacity(pad + doc.len());
-    for _ in 0..pad {
-        s.push(' ');
-    }
-    s.push_str(doc);
-    s
-}
+use crate::struct_index_test_common::{base_docs, crafted_docs};
 
 #[cfg(feature = "json")]
 fn build_struct_index_scalar(doc: &str) -> norito::json::StructIndex {
@@ -33,29 +16,13 @@ fn avx2_matches_scalar_on_examples_or_skips() {
         // Skip on machines without AVX2 support
         return;
     }
-    let docs = vec![
-        r#"{}"#,
-        r#"{"a":1}"#,
-        r#"{"arr":[1,2,3],"o":{}}"#,
-        r#"{"s":"x"}"#,
-        r#"{"s":"a\"b"}"#,
-        r#"{"s":"c\\\\d"}"#,
-        r#"{"s":"\u0041"}"#,
-        r#"{"nested":{"x":[{"y":"z"}]}}"#,
-    ];
-    for d in docs {
+    for d in base_docs() {
         let scalar = build_struct_index_scalar(d);
         let avx2 = build_struct_index(d);
         assert_eq!(scalar.offsets, avx2.offsets, "doc: {}", d);
     }
 
-    // Crafted cases to test 32-byte lane edges and escaped quotes
-    let crafted = vec![
-        pad_to_align(r#"{"k":"a\\\"b"}"#, r#"\""#, 31), // '\\' at 31, '"' at 32
-        pad_to_align(r#"{"k":"c\\\"d"}"#, r#"\""#, 0),  // aligns quote at lane start
-        pad_to_align(r#"{"k":"e\\\\\\\"f"}"#, r#"\""#, 31),
-    ];
-    for doc in crafted {
+    for doc in crafted_docs(32) {
         let scalar = build_struct_index_scalar(&doc);
         let avx2 = build_struct_index(&doc);
         assert_eq!(scalar.offsets, avx2.offsets, "crafted doc: {}", doc);

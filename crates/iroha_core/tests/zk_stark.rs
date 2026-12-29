@@ -298,16 +298,66 @@ fn stark_open_verify_domain_tag_current(
     hex::encode(digest)
 }
 
+#[derive(Clone, Copy)]
+enum SampleHash {
+    Sha256,
+    Poseidon2,
+}
+
+impl SampleHash {
+    fn selector(self) -> u8 {
+        match self {
+            Self::Sha256 => STARK_HASH_SHA256_V1,
+            Self::Poseidon2 => STARK_HASH_POSEIDON2_V1,
+        }
+    }
+
+    fn leaf(self, value: u64) -> [u8; 32] {
+        match self {
+            Self::Sha256 => leaf_hash_u64(value),
+            Self::Poseidon2 => leaf_hash_poseidon_u64(value),
+        }
+    }
+
+    fn merkle_root(self, leaves: Vec<[u8; 32]>) -> ([u8; 32], Vec<Vec<[u8; 32]>>) {
+        match self {
+            Self::Sha256 => merkle_root_from_leaves(leaves),
+            Self::Poseidon2 => merkle_root_from_leaves_poseidon(leaves),
+        }
+    }
+
+    fn challenge(self, label: &str, bytes: &[u8]) -> u64 {
+        match self {
+            Self::Sha256 => challenge_u64(label, bytes),
+            Self::Poseidon2 => challenge_poseidon_u64(label, bytes),
+        }
+    }
+
+    fn query_index(
+        self,
+        label: &str,
+        params: &StarkFriParamsV1,
+        roots: &[[u8; 32]],
+        query_idx: usize,
+    ) -> usize {
+        match self {
+            Self::Sha256 => derive_query_index_for_test(label, params, roots, query_idx),
+            Self::Poseidon2 => {
+                derive_query_index_for_test_poseidon(label, params, roots, query_idx)
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
-fn build_sample_envelope_with_domain_tag(domain_tag: String) -> StarkVerifyEnvelopeV1 {
-    // Domain size 8, degree-1 poly f(x) = 3x+5 over u64 (no modular wrap for small x)
+fn build_sample_envelope_with_hash(domain_tag: String, hash: SampleHash) -> StarkVerifyEnvelopeV1 {
     let n_log2 = 3u8;
     let n = 1usize << n_log2;
     let evals: Vec<u64> = (0..n)
         .map(|x| field_add(field_mul(3, x as u64), 5))
         .collect();
-    let leaves0: Vec<[u8; 32]> = evals.iter().map(|&v| leaf_hash_u64(v)).collect();
-    let (root0, levels0) = merkle_root_from_leaves(leaves0.clone());
+    let leaves0 = evals.iter().map(|&value| hash.leaf(value)).collect();
+    let (root0, levels0) = hash.merkle_root(leaves0);
 
     let params = StarkFriParamsV1 {
         version: 1,
@@ -316,7 +366,7 @@ fn build_sample_envelope_with_domain_tag(domain_tag: String) -> StarkVerifyEnvel
         fold_arity: 2,
         queries: 1,
         merkle_arity: 2,
-        hash_fn: STARK_HASH_SHA256_V1,
+        hash_fn: hash.selector(),
         domain_tag,
     };
 
@@ -338,23 +388,18 @@ fn build_sample_envelope_with_domain_tag(domain_tag: String) -> StarkVerifyEnvel
         tb
     };
 
-    // Transcript-derived r (mirror the verifier logic)
-    let r0 = challenge_u64("stark:fri:r:k", &build_transcript(&root0));
+    let r0 = hash.challenge("stark:fri:r:k", &build_transcript(&root0));
 
-    // Layer 1 with r0
     let layer1: Vec<u64> = (0..n / 2)
         .map(|j| {
             fri_fold_pair_for_test(evals[2 * j], evals[2 * j + 1], r0, domain_x_for_pair(n, j))
         })
         .collect();
-    let leaves1: Vec<[u8; 32]> = layer1.iter().map(|&v| leaf_hash_u64(v)).collect();
-    let (root1, levels1) = merkle_root_from_leaves(leaves1.clone());
+    let leaves1 = layer1.iter().map(|&value| hash.leaf(value)).collect();
+    let (root1, levels1) = hash.merkle_root(leaves1);
 
-    // Derive r1 from label+params+root1
-    let r1 = challenge_u64("stark:fri:r:k", &build_transcript(&root1));
+    let r1 = hash.challenge("stark:fri:r:k", &build_transcript(&root1));
 
-    // Derive r2 from label+params+root2 (will be used for next fold)
-    // Layer 2 with r1
     let layer2: Vec<u64> = (0..n / 4)
         .map(|j| {
             fri_fold_pair_for_test(
@@ -365,12 +410,11 @@ fn build_sample_envelope_with_domain_tag(domain_tag: String) -> StarkVerifyEnvel
             )
         })
         .collect();
-    let leaves2: Vec<[u8; 32]> = layer2.iter().map(|&v| leaf_hash_u64(v)).collect();
-    let (root2, levels2) = merkle_root_from_leaves(leaves2.clone());
+    let leaves2 = layer2.iter().map(|&value| hash.leaf(value)).collect();
+    let (root2, levels2) = hash.merkle_root(leaves2);
 
-    let r2 = challenge_u64("stark:fri:r:k", &build_transcript(&root2));
+    let r2 = hash.challenge("stark:fri:r:k", &build_transcript(&root2));
 
-    // Layer 3 with r2 (final layer size = 1); only j=0 valid
     let layer3: Vec<u64> = (0..n / 8)
         .map(|j| {
             fri_fold_pair_for_test(
@@ -381,12 +425,11 @@ fn build_sample_envelope_with_domain_tag(domain_tag: String) -> StarkVerifyEnvel
             )
         })
         .collect();
-    let leaves3: Vec<[u8; 32]> = layer3.iter().map(|&v| leaf_hash_u64(v)).collect();
-    let (root3, levels3) = merkle_root_from_leaves(leaves3.clone());
+    let leaves3 = layer3.iter().map(|&value| hash.leaf(value)).collect();
+    let (root3, levels3) = hash.merkle_root(leaves3);
 
-    // Prepare a single query chain (j0 = 0) covering three folds (layers 0->1->2->3)
     let commitments_roots = vec![root0, root1, root2, root3];
-    let base_index = derive_query_index_for_test("TEST-STARK", &params, &commitments_roots, 0);
+    let base_index = hash.query_index("TEST-STARK", &params, &commitments_roots, 0);
     let mut idx_layer = base_index;
     let mut chain = Vec::new();
     let layer_values: [&[u64]; 4] = [&evals, &layer1, &layer2, &layer3];
@@ -416,7 +459,6 @@ fn build_sample_envelope_with_domain_tag(domain_tag: String) -> StarkVerifyEnvel
     }
     let queries: Vec<Vec<FoldDecommitV1>> = vec![chain];
 
-    // Richer composition: comp_value = c + a0 * z_final + sum coeff_i * aux_i
     let comp_constant = 7u64;
     let comp_z_coeff = 2u64;
     let aux_wire0 = layer2[0];
@@ -448,8 +490,7 @@ fn build_sample_envelope_with_domain_tag(domain_tag: String) -> StarkVerifyEnvel
         field_mul(comp_aux_terms[1].coeff, comp_aux_terms[1].value),
     );
     assert_eq!(comp_leaf, expected_comp, "composition leaf mismatch");
-    let comp_leaves = vec![leaf_hash_u64(comp_leaf)];
-    let (comp_root, comp_levels) = merkle_root_from_leaves(comp_leaves);
+    let (comp_root, comp_levels) = hash.merkle_root(vec![hash.leaf(comp_leaf)]);
     let comp_values = Some(vec![StarkCompositionValueV1 {
         leaf: comp_leaf,
         constant: comp_constant,
@@ -475,173 +516,8 @@ fn build_sample_envelope_with_domain_tag(domain_tag: String) -> StarkVerifyEnvel
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn build_sample_envelope_poseidon2_with_domain_tag(domain_tag: String) -> StarkVerifyEnvelopeV1 {
-    let n_log2 = 3u8;
-    let n = 1usize << n_log2;
-    let evals: Vec<u64> = (0..n)
-        .map(|x| field_add(field_mul(3, x as u64), 5))
-        .collect();
-    let leaves0: Vec<[u8; 32]> = evals.iter().map(|&v| leaf_hash_poseidon_u64(v)).collect();
-    let (root0, levels0) = merkle_root_from_leaves_poseidon(leaves0.clone());
-
-    let params = StarkFriParamsV1 {
-        version: 1,
-        n_log2,
-        blowup_log2: 3,
-        fold_arity: 2,
-        queries: 1,
-        merkle_arity: 2,
-        hash_fn: STARK_HASH_POSEIDON2_V1,
-        domain_tag,
-    };
-
-    let build_transcript = |root: &[u8; 32]| {
-        let mut tb = Vec::new();
-        tb.extend_from_slice(b"TEST-STARK");
-        tb.extend_from_slice(&params.version.to_le_bytes());
-        tb.extend_from_slice(&[
-            params.n_log2,
-            params.blowup_log2,
-            params.fold_arity,
-            params.merkle_arity,
-            params.hash_fn,
-        ]);
-        tb.extend_from_slice(&params.queries.to_le_bytes());
-        tb.extend_from_slice(&(params.domain_tag.len() as u32).to_le_bytes());
-        tb.extend_from_slice(params.domain_tag.as_bytes());
-        tb.extend_from_slice(root);
-        tb
-    };
-
-    let r0 = challenge_poseidon_u64("stark:fri:r:k", &build_transcript(&root0));
-
-    let layer1: Vec<u64> = (0..n / 2)
-        .map(|j| {
-            fri_fold_pair_for_test(evals[2 * j], evals[2 * j + 1], r0, domain_x_for_pair(n, j))
-        })
-        .collect();
-    let leaves1: Vec<[u8; 32]> = layer1.iter().map(|&v| leaf_hash_poseidon_u64(v)).collect();
-    let (root1, levels1) = merkle_root_from_leaves_poseidon(leaves1.clone());
-
-    let r1 = challenge_poseidon_u64("stark:fri:r:k", &build_transcript(&root1));
-
-    let layer2: Vec<u64> = (0..n / 4)
-        .map(|j| {
-            fri_fold_pair_for_test(
-                layer1[2 * j],
-                layer1[2 * j + 1],
-                r1,
-                domain_x_for_pair(n / 2, j),
-            )
-        })
-        .collect();
-    let leaves2: Vec<[u8; 32]> = layer2.iter().map(|&v| leaf_hash_poseidon_u64(v)).collect();
-    let (root2, levels2) = merkle_root_from_leaves_poseidon(leaves2.clone());
-
-    let r2 = challenge_poseidon_u64("stark:fri:r:k", &build_transcript(&root2));
-
-    let layer3: Vec<u64> = (0..n / 8)
-        .map(|j| {
-            fri_fold_pair_for_test(
-                layer2[2 * j],
-                layer2[2 * j + 1],
-                r2,
-                domain_x_for_pair(n / 4, j),
-            )
-        })
-        .collect();
-    let leaves3: Vec<[u8; 32]> = layer3.iter().map(|&v| leaf_hash_poseidon_u64(v)).collect();
-    let (root3, levels3) = merkle_root_from_leaves_poseidon(leaves3.clone());
-
-    let commitments_roots = vec![root0, root1, root2, root3];
-    let base_index =
-        derive_query_index_for_test_poseidon("TEST-STARK", &params, &commitments_roots, 0);
-    let mut idx_layer = base_index;
-    let mut chain = Vec::new();
-    let layer_values: [&[u64]; 4] = [&evals, &layer1, &layer2, &layer3];
-    let level_refs: [&[Vec<[u8; 32]>]; 4] = [&levels0, &levels1, &levels2, &levels3];
-    let mut domain = n;
-    let fold = params.fold_arity as usize;
-    for k in 0..commitments_roots.len() - 1 {
-        assert!(domain >= fold, "domain must have pairs at layer {k}");
-        let j = idx_layer / fold;
-        let y0 = layer_values[k][2 * j];
-        let y1 = layer_values[k][2 * j + 1];
-        let z = layer_values[k + 1][j];
-        let path_y0 = path_for(2 * j, level_refs[k]);
-        let path_y1 = path_for(2 * j + 1, level_refs[k]);
-        let path_z = path_for(j, level_refs[k + 1]);
-        chain.push(FoldDecommitV1 {
-            j: j as u32,
-            y0,
-            y1,
-            path_y0,
-            path_y1,
-            z,
-            path_z,
-        });
-        idx_layer = j;
-        domain /= fold;
-    }
-    let queries: Vec<Vec<FoldDecommitV1>> = vec![chain];
-
-    let comp_constant = 7u64;
-    let comp_z_coeff = 2u64;
-    let aux_wire0 = layer2[0];
-    let aux_wire1 = layer2[1];
-    let comp_aux_terms = vec![
-        StarkCompositionTermV1 {
-            wire_index: 0,
-            value: aux_wire0,
-            coeff: 3,
-        },
-        StarkCompositionTermV1 {
-            wire_index: 1,
-            value: aux_wire1,
-            coeff: 5,
-        },
-    ];
-    let comp_leaf = field_add(
-        field_add(
-            field_add(comp_constant, field_mul(comp_z_coeff, layer3[0])),
-            field_mul(3, aux_wire0),
-        ),
-        field_mul(5, aux_wire1),
-    );
-    let expected_comp = field_add(
-        field_add(
-            field_add(comp_constant, field_mul(comp_z_coeff, layer3[0])),
-            field_mul(comp_aux_terms[0].coeff, comp_aux_terms[0].value),
-        ),
-        field_mul(comp_aux_terms[1].coeff, comp_aux_terms[1].value),
-    );
-    assert_eq!(comp_leaf, expected_comp, "composition leaf mismatch");
-    let comp_leaves = vec![leaf_hash_poseidon_u64(comp_leaf)];
-    let (comp_root, comp_levels) = merkle_root_from_leaves_poseidon(comp_leaves);
-    let comp_values = Some(vec![StarkCompositionValueV1 {
-        leaf: comp_leaf,
-        constant: comp_constant,
-        z_coeff: comp_z_coeff,
-        aux_terms: comp_aux_terms,
-        path: path_for(0, &comp_levels),
-    }]);
-
-    StarkVerifyEnvelopeV1 {
-        params,
-        proof: StarkProofV1 {
-            version: 1,
-            commits: StarkCommitmentsV1 {
-                version: 1,
-                roots: commitments_roots,
-                comp_root: Some(comp_root),
-            },
-            queries,
-            comp_values,
-            air: None,
-        },
-        transcript_label: "TEST-STARK".to_string(),
-    }
+fn build_sample_envelope_with_domain_tag(domain_tag: String) -> StarkVerifyEnvelopeV1 {
+    build_sample_envelope_with_hash(domain_tag, SampleHash::Sha256)
 }
 
 fn build_sample_envelope() -> StarkVerifyEnvelopeV1 {
@@ -717,13 +593,14 @@ fn build_sample_air_composition_envelope() -> StarkVerifyEnvelopeV1 {
     build_sample_air_composition_envelope_with_domain_tag("fastpq:v1:fri".to_string())
 }
 
-fn build_stark_open_verify_envelope_bytes_for_columns(
+fn build_stark_open_verify_envelope_for_columns(
+    hash: SampleHash,
     backend: &str,
     circuit_id: &str,
     vk_hash: [u8; 32],
     schema_descriptor: &[u8],
     public_inputs: Vec<Vec<[u8; 32]>>,
-) -> Vec<u8> {
+) -> iroha_data_model::zk::OpenVerifyEnvelope {
     use iroha_data_model::zk::{BackendTag, OpenVerifyEnvelope, StarkFriOpenProofV1};
 
     let domain_tag = stark_open_verify_domain_tag_current(
@@ -733,7 +610,7 @@ fn build_stark_open_verify_envelope_bytes_for_columns(
         schema_descriptor,
         &public_inputs,
     );
-    let inner = build_sample_envelope_with_domain_tag(domain_tag);
+    let inner = build_sample_envelope_with_hash(domain_tag, hash);
     let envelope_bytes = norito::to_bytes(&inner).expect("encode STARK inner envelope");
     let open = StarkFriOpenProofV1 {
         version: 1,
@@ -741,15 +618,32 @@ fn build_stark_open_verify_envelope_bytes_for_columns(
         envelope_bytes,
     };
     let proof_bytes = norito::to_bytes(&open).expect("encode STARK open proof");
-    let env = OpenVerifyEnvelope {
+    OpenVerifyEnvelope {
         backend: BackendTag::Stark,
         circuit_id: circuit_id.to_string(),
         vk_hash,
         public_inputs: schema_descriptor.to_vec(),
         proof_bytes,
         aux: Vec::new(),
-    };
-    norito::to_bytes(&env).expect("encode OpenVerifyEnvelope")
+    }
+}
+
+fn build_stark_open_verify_envelope_bytes_for_columns(
+    backend: &str,
+    circuit_id: &str,
+    vk_hash: [u8; 32],
+    schema_descriptor: &[u8],
+    public_inputs: Vec<Vec<[u8; 32]>>,
+) -> Vec<u8> {
+    let envelope = build_stark_open_verify_envelope_for_columns(
+        SampleHash::Sha256,
+        backend,
+        circuit_id,
+        vk_hash,
+        schema_descriptor,
+        public_inputs,
+    );
+    norito::to_bytes(&envelope).expect("encode OpenVerifyEnvelope")
 }
 
 fn derive_ballot_nullifier_for_test(
@@ -797,6 +691,97 @@ fn sample_stark_vk_box(
     };
     let bytes = norito::to_bytes(&payload).expect("encode STARK verifying key payload");
     iroha_data_model::proof::VerifyingKeyBox::new(backend.into(), bytes)
+}
+
+fn stark_governance_state(
+    halo2_enabled: bool,
+    zero_governance_bonds: bool,
+) -> iroha_core::state::State {
+    use iroha_data_model::{Registrable, account::Account, domain::Domain};
+    use iroha_test_samples::ALICE_ID;
+
+    let domain_id =
+        iroha_data_model::domain::DomainId::try_new("wonderland", "universal").expect("domain");
+    let domain = Domain::new(domain_id).build(&ALICE_ID);
+    let account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
+    let world = iroha_core::state::World::with([domain], [account], Vec::new());
+    let mut state = iroha_core::state::State::new_for_testing(
+        world,
+        iroha_core::kura::Kura::blank_kura_for_testing(),
+        iroha_core::query::store::LiveQueryStore::start_test(),
+    );
+    state.zk.stark.enabled = true;
+    state.zk.halo2.enabled = halo2_enabled;
+    state.zk.verify_timeout = std::time::Duration::ZERO;
+    if zero_governance_bonds {
+        state.gov.citizenship_bond_amount = 0_u64.into();
+        state.gov.min_bond_amount = 0_u64.into();
+    }
+    state
+}
+
+fn grant_governance_management(stx: &mut iroha_core::state::StateTransaction<'_, '_>) {
+    use iroha_core::smartcontracts::Execute;
+    use iroha_data_model::{isi::Grant, permission::Permission};
+    use iroha_executor_data_model::permission::governance::CanManageParliament;
+    use iroha_primitives::json::Json;
+    use iroha_test_samples::ALICE_ID;
+
+    let verifying_keys = Permission::new("CanManageVerifyingKeys".to_string(), Json::new(()));
+    Grant::account_permission(verifying_keys, ALICE_ID.clone())
+        .execute(&ALICE_ID, stx)
+        .expect("grant CanManageVerifyingKeys");
+    let parliament: Permission = CanManageParliament.into();
+    Grant::account_permission(parliament, ALICE_ID.clone())
+        .execute(&ALICE_ID, stx)
+        .expect("grant CanManageParliament");
+}
+
+struct RegisteredStarkVk {
+    id: iroha_data_model::proof::VerifyingKeyId,
+    hash: [u8; 32],
+}
+
+fn register_stark_vk(
+    stx: &mut iroha_core::state::StateTransaction<'_, '_>,
+    key_name: &str,
+    circuit_id: &str,
+    schema: &[u8],
+    gas_schedule_id: &str,
+    expect_context: &str,
+) -> RegisteredStarkVk {
+    use iroha_core::smartcontracts::Execute;
+    use iroha_data_model::{
+        confidential::ConfidentialStatus,
+        isi::verifying_keys,
+        proof::{VerifyingKeyId, VerifyingKeyRecord},
+        zk::BackendTag,
+    };
+    use iroha_test_samples::ALICE_ID;
+
+    let backend = "stark/fri/sha256-goldilocks";
+    let id = VerifyingKeyId::new(backend, key_name);
+    let key = sample_stark_vk_box(backend, circuit_id, STARK_HASH_SHA256_V1);
+    let hash = iroha_core::zk::hash_vk(&key);
+    let schema_hash: [u8; 32] = iroha_crypto::Hash::new(schema).into();
+    let mut record = VerifyingKeyRecord::new(
+        1,
+        circuit_id,
+        BackendTag::Stark,
+        "goldilocks",
+        schema_hash,
+        hash,
+    );
+    record.status = ConfidentialStatus::Active;
+    record.gas_schedule_id = Some(gas_schedule_id.to_owned());
+    record.key = Some(key.clone());
+    verifying_keys::RegisterVerifyingKey {
+        id: id.clone(),
+        record,
+    }
+    .execute(&ALICE_ID, stx)
+    .unwrap_or_else(|error| panic!("{expect_context}: {error:?}"));
+    RegisteredStarkVk { id, hash }
 }
 
 #[test]
@@ -1093,10 +1078,7 @@ fn stark_air_width_limit_is_enforced() {
 
 #[test]
 fn stark_open_verify_envelope_rejects_synthetic_air_proof() {
-    use iroha_data_model::{
-        proof::ProofBox,
-        zk::{BackendTag, OpenVerifyEnvelope, StarkFriOpenProofV1},
-    };
+    use iroha_data_model::proof::ProofBox;
 
     let backend = "stark/fri/sha256-goldilocks";
     let circuit_id = "ivm-execution-v1";
@@ -1106,33 +1088,14 @@ fn stark_open_verify_envelope_rejects_synthetic_air_proof() {
 
     // Two columns, one row each (matches the instance-column shape used by other backends).
     let public_inputs = vec![vec![[0xAA; 32]], vec![[0xBB; 32]]];
-    let env_public_inputs = b"schema:test".to_vec();
-
-    let domain_tag = stark_open_verify_domain_tag_current(
+    let env = build_stark_open_verify_envelope_for_columns(
+        SampleHash::Sha256,
         backend,
         circuit_id,
         vk_hash,
-        &env_public_inputs,
-        &public_inputs,
+        b"schema:test",
+        public_inputs,
     );
-    let inner = build_sample_envelope_with_domain_tag(domain_tag);
-    let envelope_bytes = norito::to_bytes(&inner).expect("encode stark envelope");
-
-    let open = StarkFriOpenProofV1 {
-        version: 1,
-        public_inputs: public_inputs.clone(),
-        envelope_bytes,
-    };
-    let proof_bytes = norito::to_bytes(&open).expect("encode open proof");
-
-    let env = OpenVerifyEnvelope {
-        backend: BackendTag::Stark,
-        circuit_id: circuit_id.to_string(),
-        vk_hash,
-        public_inputs: env_public_inputs,
-        proof_bytes,
-        aux: Vec::new(),
-    };
 
     let proof = ProofBox::new(
         backend.into(),
@@ -1158,10 +1121,7 @@ fn stark_open_verify_envelope_rejects_synthetic_air_proof() {
 
 #[test]
 fn stark_open_verify_envelope_poseidon2_variant_rejects_synthetic_air_proof() {
-    use iroha_data_model::{
-        proof::ProofBox,
-        zk::{BackendTag, OpenVerifyEnvelope, StarkFriOpenProofV1},
-    };
+    use iroha_data_model::proof::ProofBox;
 
     let backend = "stark/fri/poseidon2-goldilocks";
     let circuit_id = "ivm-execution-v1";
@@ -1170,32 +1130,14 @@ fn stark_open_verify_envelope_poseidon2_variant_rejects_synthetic_air_proof() {
     let vk_hash = iroha_core::zk::hash_vk(&vk_box);
 
     let public_inputs = vec![vec![[0x11; 32]], vec![[0x22; 32]]];
-    let env_public_inputs = b"schema:test".to_vec();
-    let domain_tag = stark_open_verify_domain_tag_current(
+    let env = build_stark_open_verify_envelope_for_columns(
+        SampleHash::Poseidon2,
         backend,
         circuit_id,
         vk_hash,
-        &env_public_inputs,
-        &public_inputs,
+        b"schema:test",
+        public_inputs,
     );
-    let inner = build_sample_envelope_poseidon2_with_domain_tag(domain_tag);
-    let envelope_bytes = norito::to_bytes(&inner).expect("encode stark envelope");
-
-    let open = StarkFriOpenProofV1 {
-        version: 1,
-        public_inputs: public_inputs.clone(),
-        envelope_bytes,
-    };
-    let proof_bytes = norito::to_bytes(&open).expect("encode open proof");
-
-    let env = OpenVerifyEnvelope {
-        backend: BackendTag::Stark,
-        circuit_id: circuit_id.to_string(),
-        vk_hash,
-        public_inputs: env_public_inputs,
-        proof_bytes,
-        aux: Vec::new(),
-    };
     let proof = ProofBox::new(
         backend.into(),
         norito::to_bytes(&env).expect("encode OpenVerifyEnvelope"),
@@ -1257,7 +1199,7 @@ fn stark_ivm_proved_execution_admission_rejects_synthetic_air_proof() {
             ProofAttachment, ProofAttachmentList, ProofBox, VerifyingKeyId, VerifyingKeyRecord,
         },
         transaction::{Executable, IvmProved},
-        zk::{BackendTag, OpenVerifyEnvelope, StarkFriOpenProofV1},
+        zk::BackendTag,
     };
 
     let backend = "stark/fri/sha256-goldilocks";
@@ -1353,37 +1295,14 @@ fn stark_ivm_proved_execution_admission_rejects_synthetic_air_proof() {
     let public_inputs = inputs.into_iter().map(|v| vec![v]).collect::<Vec<_>>();
 
     // Public-input schema descriptor is the same for both Halo2 and STARK wrappers.
-    let env_public_inputs =
-        iroha_core::zk::ivm_execution_public_inputs_schema_descriptor().to_vec();
-
-    let domain_tag = stark_open_verify_domain_tag_current(
+    let envelope_bytes = build_stark_open_verify_envelope_bytes_for_columns(
         backend,
         circuit_id,
         vk_hash,
-        &env_public_inputs,
-        &public_inputs,
+        iroha_core::zk::ivm_execution_public_inputs_schema_descriptor(),
+        public_inputs,
     );
-    let inner = build_sample_envelope_with_domain_tag(domain_tag);
-    let envelope_bytes = norito::to_bytes(&inner).expect("encode stark envelope");
-    let open = StarkFriOpenProofV1 {
-        version: 1,
-        public_inputs: public_inputs.clone(),
-        envelope_bytes,
-    };
-    let proof_bytes = norito::to_bytes(&open).expect("encode open proof");
-    let env = OpenVerifyEnvelope {
-        backend: iroha_data_model::zk::BackendTag::Stark,
-        circuit_id: circuit_id.to_string(),
-        vk_hash,
-        public_inputs: env_public_inputs,
-        proof_bytes,
-        aux: Vec::new(),
-    };
-
-    let proof_box = ProofBox::new(
-        backend.into(),
-        norito::to_bytes(&env).expect("encode OpenVerifyEnvelope"),
-    );
+    let proof_box = ProofBox::new(backend.into(), envelope_bytes);
     let attachment = ProofAttachment::new_ref(backend.into(), proof_box, vk_id);
     let attachments = ProofAttachmentList::try_from(vec![attachment])
         .expect("one attachment is a valid bounded proof list");
@@ -1419,46 +1338,16 @@ fn stark_ivm_proved_execution_admission_rejects_synthetic_air_proof() {
 fn create_election_rejects_generic_stark_vote_role_labels() {
     use core::num::NonZeroU64;
 
-    use iroha_core::{
-        kura::Kura,
-        query::store::LiveQueryStore,
-        smartcontracts::Execute,
-        state::{State, World},
-    };
-    use iroha_data_model::{
-        Registrable,
-        account::Account,
-        block::BlockHeader,
-        confidential::ConfidentialStatus,
-        domain::Domain,
-        isi::{Grant, verifying_keys, zk::CreateElection},
-        permission::Permission,
-        proof::{VerifyingKeyId, VerifyingKeyRecord},
-        zk::BackendTag,
-    };
-    use iroha_executor_data_model::permission::governance::CanManageParliament;
-    use iroha_primitives::json::Json;
+    use iroha_core::smartcontracts::Execute;
+    use iroha_data_model::{block::BlockHeader, isi::zk::CreateElection};
     use iroha_test_samples::ALICE_ID;
 
-    let backend = "stark/fri/sha256-goldilocks";
     let ballot_circuit_id = "stark/fri/sha256-goldilocks:vote-ballot";
     let tally_circuit_id = "stark/fri/sha256-goldilocks:vote-tally";
     let election_id = "stark-vote-e2e".to_string();
     let nullifier_domain = "gov:ballot:v1";
 
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let domain_id: iroha_data_model::domain::DomainId =
-        iroha_data_model::domain::DomainId::try_new("wonderland", "universal").expect("domain");
-    let domain: Domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
-    let account: Account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
-    let world = World::with([domain], [account], Vec::new());
-    let mut state = State::new_for_testing(world, kura, query);
-    state.zk.stark.enabled = true;
-    state.zk.halo2.enabled = false;
-    state.zk.verify_timeout = std::time::Duration::ZERO;
-    state.gov.citizenship_bond_amount = 0_u64.into();
-    state.gov.min_bond_amount = 0_u64.into();
+    let state = stark_governance_state(false, true);
 
     let header = BlockHeader::new(
         NonZeroU64::new(1).expect("non-zero"),
@@ -1471,59 +1360,25 @@ fn create_election_rejects_generic_stark_vote_role_labels() {
     let mut block = state.block(header);
     let mut stx = block.transaction();
 
-    let perm_vk = Permission::new("CanManageVerifyingKeys".to_string(), Json::new(()));
-    Grant::account_permission(perm_vk, ALICE_ID.clone())
-        .execute(&ALICE_ID, &mut stx)
-        .expect("grant CanManageVerifyingKeys");
-    let perm_parliament: Permission = CanManageParliament.into();
-    Grant::account_permission(perm_parliament, ALICE_ID.clone())
-        .execute(&ALICE_ID, &mut stx)
-        .expect("grant CanManageParliament");
-    let ballot_vk_id = VerifyingKeyId::new(backend, "vote_ballot");
-    let ballot_vk_box = sample_stark_vk_box(backend, ballot_circuit_id, STARK_HASH_SHA256_V1);
-    let ballot_vk_hash = iroha_core::zk::hash_vk(&ballot_vk_box);
-    let ballot_schema = b"gov:vote:ballot:schema:v1".to_vec();
-    let ballot_schema_hash: [u8; 32] = iroha_crypto::Hash::new(&ballot_schema).into();
-    let mut ballot_vk_record = VerifyingKeyRecord::new(
-        1,
+    grant_governance_management(&mut stx);
+    let ballot_vk_id = register_stark_vk(
+        &mut stx,
+        "vote_ballot",
         ballot_circuit_id,
-        BackendTag::Stark,
-        "goldilocks",
-        ballot_schema_hash,
-        ballot_vk_hash,
-    );
-    ballot_vk_record.status = ConfidentialStatus::Active;
-    ballot_vk_record.gas_schedule_id = Some("sched_ballot".to_string());
-    ballot_vk_record.key = Some(ballot_vk_box.clone());
-    verifying_keys::RegisterVerifyingKey {
-        id: ballot_vk_id.clone(),
-        record: ballot_vk_record,
-    }
-    .execute(&ALICE_ID, &mut stx)
-    .expect("register ballot vk");
-
-    let tally_vk_id = VerifyingKeyId::new(backend, "vote_tally");
-    let tally_vk_box = sample_stark_vk_box(backend, tally_circuit_id, STARK_HASH_SHA256_V1);
-    let tally_vk_hash = iroha_core::zk::hash_vk(&tally_vk_box);
-    let tally_schema = b"gov:vote:tally:schema:v1".to_vec();
-    let tally_schema_hash: [u8; 32] = iroha_crypto::Hash::new(&tally_schema).into();
-    let mut tally_vk_record = VerifyingKeyRecord::new(
-        1,
+        b"gov:vote:ballot:schema:v1",
+        "sched_ballot",
+        "register ballot vk",
+    )
+    .id;
+    let tally_vk_id = register_stark_vk(
+        &mut stx,
+        "vote_tally",
         tally_circuit_id,
-        BackendTag::Stark,
-        "goldilocks",
-        tally_schema_hash,
-        tally_vk_hash,
-    );
-    tally_vk_record.status = ConfidentialStatus::Active;
-    tally_vk_record.gas_schedule_id = Some("sched_tally".to_string());
-    tally_vk_record.key = Some(tally_vk_box.clone());
-    verifying_keys::RegisterVerifyingKey {
-        id: tally_vk_id.clone(),
-        record: tally_vk_record,
-    }
-    .execute(&ALICE_ID, &mut stx)
-    .expect("register tally vk");
+        b"gov:vote:tally:schema:v1",
+        "sched_tally",
+        "register tally vk",
+    )
+    .id;
 
     let eligible_root = [0x22; 32];
     let err = CreateElection {
@@ -1549,44 +1404,13 @@ fn create_election_rejects_generic_stark_vote_role_labels() {
 fn create_election_rejects_stark_vk_with_wrong_vote_circuit_role() {
     use core::num::NonZeroU64;
 
-    use iroha_core::{
-        kura::Kura, query::store::LiveQueryStore, smartcontracts::Execute, state::State,
-    };
-    use iroha_data_model::{
-        Registrable,
-        account::Account,
-        block::BlockHeader,
-        confidential::ConfidentialStatus,
-        domain::Domain,
-        isi::{Grant, verifying_keys, zk::CreateElection},
-        permission::Permission,
-        proof::{VerifyingKeyId, VerifyingKeyRecord},
-        zk::BackendTag,
-    };
-    use iroha_executor_data_model::permission::governance::CanManageParliament;
-    use iroha_primitives::json::Json;
+    use iroha_core::smartcontracts::Execute;
+    use iroha_data_model::{block::BlockHeader, isi::zk::CreateElection};
     use iroha_test_samples::ALICE_ID;
 
-    let backend = "stark/fri/sha256-goldilocks";
     let bad_ballot_circuit_id = "stark/fri/sha256-goldilocks:not-a-ballot-circuit";
     let tally_circuit_id = "stark/fri/sha256-goldilocks:vote-tally";
-    let ballot_schema_hash: [u8; 32] = iroha_crypto::Hash::new(b"gov:vote:ballot:schema:v1").into();
-    let tally_schema_hash: [u8; 32] = iroha_crypto::Hash::new(b"gov:vote:tally:schema:v1").into();
-
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let domain_id: iroha_data_model::domain::DomainId =
-        iroha_data_model::domain::DomainId::try_new("wonderland", "universal").expect("domain");
-    let domain: Domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
-    let account: Account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
-    let mut state = State::new_for_testing(
-        iroha_core::state::World::with([domain], [account], Vec::new()),
-        kura,
-        query,
-    );
-    state.zk.stark.enabled = true;
-    state.zk.halo2.enabled = false;
-    state.zk.verify_timeout = std::time::Duration::ZERO;
+    let state = stark_governance_state(false, false);
 
     let header = BlockHeader::new(
         NonZeroU64::new(1).expect("non-zero"),
@@ -1599,54 +1423,25 @@ fn create_election_rejects_stark_vk_with_wrong_vote_circuit_role() {
     let mut block = state.block(header);
     let mut stx = block.transaction();
 
-    let perm_vk = Permission::new("CanManageVerifyingKeys".to_string(), Json::new(()));
-    Grant::account_permission(perm_vk, ALICE_ID.clone())
-        .execute(&ALICE_ID, &mut stx)
-        .expect("grant CanManageVerifyingKeys");
-    let perm_parliament: Permission = CanManageParliament.into();
-    Grant::account_permission(perm_parliament, ALICE_ID.clone())
-        .execute(&ALICE_ID, &mut stx)
-        .expect("grant CanManageParliament");
-
-    let ballot_vk_id = VerifyingKeyId::new(backend, "bad_vote_ballot");
-    let ballot_vk_box = sample_stark_vk_box(backend, bad_ballot_circuit_id, STARK_HASH_SHA256_V1);
-    let mut ballot_vk_record = VerifyingKeyRecord::new(
-        1,
+    grant_governance_management(&mut stx);
+    let ballot_vk_id = register_stark_vk(
+        &mut stx,
+        "bad_vote_ballot",
         bad_ballot_circuit_id,
-        BackendTag::Stark,
-        "goldilocks",
-        ballot_schema_hash,
-        iroha_core::zk::hash_vk(&ballot_vk_box),
-    );
-    ballot_vk_record.status = ConfidentialStatus::Active;
-    ballot_vk_record.gas_schedule_id = Some("sched_bad_ballot".to_owned());
-    ballot_vk_record.key = Some(ballot_vk_box);
-    verifying_keys::RegisterVerifyingKey {
-        id: ballot_vk_id.clone(),
-        record: ballot_vk_record,
-    }
-    .execute(&ALICE_ID, &mut stx)
-    .expect("register bad ballot vk");
-
-    let tally_vk_id = VerifyingKeyId::new(backend, "vote_tally");
-    let tally_vk_box = sample_stark_vk_box(backend, tally_circuit_id, STARK_HASH_SHA256_V1);
-    let mut tally_vk_record = VerifyingKeyRecord::new(
-        1,
+        b"gov:vote:ballot:schema:v1",
+        "sched_bad_ballot",
+        "register bad ballot vk",
+    )
+    .id;
+    let tally_vk_id = register_stark_vk(
+        &mut stx,
+        "vote_tally",
         tally_circuit_id,
-        BackendTag::Stark,
-        "goldilocks",
-        tally_schema_hash,
-        iroha_core::zk::hash_vk(&tally_vk_box),
-    );
-    tally_vk_record.status = ConfidentialStatus::Active;
-    tally_vk_record.gas_schedule_id = Some("sched_tally".to_owned());
-    tally_vk_record.key = Some(tally_vk_box);
-    verifying_keys::RegisterVerifyingKey {
-        id: tally_vk_id.clone(),
-        record: tally_vk_record,
-    }
-    .execute(&ALICE_ID, &mut stx)
-    .expect("register tally vk");
+        b"gov:vote:tally:schema:v1",
+        "sched_tally",
+        "register tally vk",
+    )
+    .id;
 
     let err = CreateElection {
         election_id: "stark-vote-role-check".to_owned(),
@@ -1671,44 +1466,13 @@ fn create_election_rejects_stark_vk_with_wrong_vote_circuit_role() {
 fn create_election_rejects_generic_stark_ballot_before_tally_resolution() {
     use core::num::NonZeroU64;
 
-    use iroha_core::{
-        kura::Kura, query::store::LiveQueryStore, smartcontracts::Execute, state::State,
-    };
-    use iroha_data_model::{
-        Registrable,
-        account::Account,
-        block::BlockHeader,
-        confidential::ConfidentialStatus,
-        domain::Domain,
-        isi::{Grant, verifying_keys, zk::CreateElection},
-        permission::Permission,
-        proof::{VerifyingKeyId, VerifyingKeyRecord},
-        zk::BackendTag,
-    };
-    use iroha_executor_data_model::permission::governance::CanManageParliament;
-    use iroha_primitives::json::Json;
+    use iroha_core::smartcontracts::Execute;
+    use iroha_data_model::{block::BlockHeader, isi::zk::CreateElection};
     use iroha_test_samples::ALICE_ID;
 
-    let backend = "stark/fri/sha256-goldilocks";
     let ballot_circuit_id = "stark/fri/sha256-goldilocks:vote-ballot";
     let bad_tally_circuit_id = "stark/fri/sha256-goldilocks:not-a-tally-circuit";
-    let ballot_schema_hash: [u8; 32] = iroha_crypto::Hash::new(b"gov:vote:ballot:schema:v1").into();
-    let tally_schema_hash: [u8; 32] = iroha_crypto::Hash::new(b"gov:vote:tally:schema:v1").into();
-
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let domain_id: iroha_data_model::domain::DomainId =
-        iroha_data_model::domain::DomainId::try_new("wonderland", "universal").expect("domain");
-    let domain: Domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
-    let account: Account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
-    let mut state = State::new_for_testing(
-        iroha_core::state::World::with([domain], [account], Vec::new()),
-        kura,
-        query,
-    );
-    state.zk.stark.enabled = true;
-    state.zk.halo2.enabled = false;
-    state.zk.verify_timeout = std::time::Duration::ZERO;
+    let state = stark_governance_state(false, false);
 
     let header = BlockHeader::new(
         NonZeroU64::new(1).expect("non-zero"),
@@ -1721,54 +1485,25 @@ fn create_election_rejects_generic_stark_ballot_before_tally_resolution() {
     let mut block = state.block(header);
     let mut stx = block.transaction();
 
-    let perm_vk = Permission::new("CanManageVerifyingKeys".to_string(), Json::new(()));
-    Grant::account_permission(perm_vk, ALICE_ID.clone())
-        .execute(&ALICE_ID, &mut stx)
-        .expect("grant CanManageVerifyingKeys");
-    let perm_parliament: Permission = CanManageParliament.into();
-    Grant::account_permission(perm_parliament, ALICE_ID.clone())
-        .execute(&ALICE_ID, &mut stx)
-        .expect("grant CanManageParliament");
-
-    let ballot_vk_id = VerifyingKeyId::new(backend, "vote_ballot");
-    let ballot_vk_box = sample_stark_vk_box(backend, ballot_circuit_id, STARK_HASH_SHA256_V1);
-    let mut ballot_vk_record = VerifyingKeyRecord::new(
-        1,
+    grant_governance_management(&mut stx);
+    let ballot_vk_id = register_stark_vk(
+        &mut stx,
+        "vote_ballot",
         ballot_circuit_id,
-        BackendTag::Stark,
-        "goldilocks",
-        ballot_schema_hash,
-        iroha_core::zk::hash_vk(&ballot_vk_box),
-    );
-    ballot_vk_record.status = ConfidentialStatus::Active;
-    ballot_vk_record.gas_schedule_id = Some("sched_ballot".to_owned());
-    ballot_vk_record.key = Some(ballot_vk_box);
-    verifying_keys::RegisterVerifyingKey {
-        id: ballot_vk_id.clone(),
-        record: ballot_vk_record,
-    }
-    .execute(&ALICE_ID, &mut stx)
-    .expect("register ballot vk");
-
-    let tally_vk_id = VerifyingKeyId::new(backend, "bad_vote_tally");
-    let tally_vk_box = sample_stark_vk_box(backend, bad_tally_circuit_id, STARK_HASH_SHA256_V1);
-    let mut tally_vk_record = VerifyingKeyRecord::new(
-        1,
+        b"gov:vote:ballot:schema:v1",
+        "sched_ballot",
+        "register ballot vk",
+    )
+    .id;
+    let tally_vk_id = register_stark_vk(
+        &mut stx,
+        "bad_vote_tally",
         bad_tally_circuit_id,
-        BackendTag::Stark,
-        "goldilocks",
-        tally_schema_hash,
-        iroha_core::zk::hash_vk(&tally_vk_box),
-    );
-    tally_vk_record.status = ConfidentialStatus::Active;
-    tally_vk_record.gas_schedule_id = Some("sched_bad_tally".to_owned());
-    tally_vk_record.key = Some(tally_vk_box);
-    verifying_keys::RegisterVerifyingKey {
-        id: tally_vk_id.clone(),
-        record: tally_vk_record,
-    }
-    .execute(&ALICE_ID, &mut stx)
-    .expect("register bad tally vk");
+        b"gov:vote:tally:schema:v1",
+        "sched_bad_tally",
+        "register bad tally vk",
+    )
+    .id;
 
     let err = CreateElection {
         election_id: "stark-vote-role-check-tally".to_owned(),
@@ -1795,18 +1530,11 @@ fn governance_accepts_halo2_and_rejects_synthetic_stark_ballot() {
     use core::num::NonZeroU64;
 
     use iroha_core::{
-        kura::Kura,
-        query::store::LiveQueryStore,
-        smartcontracts::Execute,
-        state::{State, World, WorldReadOnly},
-        zk::test_utils::halo2_fixture_envelope,
+        smartcontracts::Execute, state::WorldReadOnly, zk::test_utils::halo2_fixture_envelope,
     };
     use iroha_data_model::{
-        Registrable,
-        account::Account,
         block::BlockHeader,
         confidential::ConfidentialStatus,
-        domain::Domain,
         isi::{
             Grant, verifying_keys,
             zk::{CreateElection, SubmitBallot},
@@ -1815,26 +1543,11 @@ fn governance_accepts_halo2_and_rejects_synthetic_stark_ballot() {
         proof::{ProofAttachment, ProofBox, VerifyingKeyId, VerifyingKeyRecord},
         zk::BackendTag,
     };
-    use iroha_executor_data_model::permission::governance::{
-        CanManageParliament, CanSubmitGovernanceBallot,
-    };
-    use iroha_primitives::json::Json;
+    use iroha_executor_data_model::permission::governance::CanSubmitGovernanceBallot;
     use iroha_test_samples::ALICE_ID;
     use mv::storage::StorageReadOnly;
 
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let domain_id: iroha_data_model::domain::DomainId =
-        iroha_data_model::domain::DomainId::try_new("wonderland", "universal").expect("domain");
-    let domain: Domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
-    let account: Account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
-    let world = World::with([domain], [account], Vec::new());
-    let mut state = State::new_for_testing(world, kura, query);
-    state.zk.stark.enabled = true;
-    state.zk.halo2.enabled = true;
-    state.zk.verify_timeout = std::time::Duration::ZERO;
-    state.gov.citizenship_bond_amount = 0_u64.into();
-    state.gov.min_bond_amount = 0_u64.into();
+    let state = stark_governance_state(true, true);
 
     let header = BlockHeader::new(
         NonZeroU64::new(1).expect("non-zero"),
@@ -1847,14 +1560,7 @@ fn governance_accepts_halo2_and_rejects_synthetic_stark_ballot() {
     let mut block = state.block(header);
     let mut stx = block.transaction();
 
-    let perm_vk = Permission::new("CanManageVerifyingKeys".to_string(), Json::new(()));
-    Grant::account_permission(perm_vk, ALICE_ID.clone())
-        .execute(&ALICE_ID, &mut stx)
-        .expect("grant CanManageVerifyingKeys");
-    let perm_parliament: Permission = CanManageParliament.into();
-    Grant::account_permission(perm_parliament, ALICE_ID.clone())
-        .execute(&ALICE_ID, &mut stx)
-        .expect("grant CanManageParliament");
+    grant_governance_management(&mut stx);
 
     let halo2_election_id = "mixed-backend-halo2".to_string();
     let stark_election_id = "mixed-backend-stark".to_string();
@@ -1943,53 +1649,27 @@ fn governance_accepts_halo2_and_rejects_synthetic_stark_ballot() {
     let stark_backend = "stark/fri/sha256-goldilocks";
     let stark_ballot_circuit_id = "stark/fri/sha256-goldilocks:vote-ballot";
     let stark_tally_circuit_id = "stark/fri/sha256-goldilocks:vote-tally";
-    let stark_ballot_vk_id = VerifyingKeyId::new(stark_backend, "mixed_stark_ballot");
-    let stark_ballot_vk_box =
-        sample_stark_vk_box(stark_backend, stark_ballot_circuit_id, STARK_HASH_SHA256_V1);
-    let stark_ballot_vk_hash = iroha_core::zk::hash_vk(&stark_ballot_vk_box);
     let stark_ballot_schema = b"gov:vote:ballot:schema:v1".to_vec();
-    let stark_ballot_schema_hash: [u8; 32] = iroha_crypto::Hash::new(&stark_ballot_schema).into();
-    let mut stark_ballot_vk_record = VerifyingKeyRecord::new(
-        1,
+    let RegisteredStarkVk {
+        id: stark_ballot_vk_id,
+        hash: stark_ballot_vk_hash,
+    } = register_stark_vk(
+        &mut stx,
+        "mixed_stark_ballot",
         stark_ballot_circuit_id,
-        BackendTag::Stark,
-        "goldilocks",
-        stark_ballot_schema_hash,
-        stark_ballot_vk_hash,
+        &stark_ballot_schema,
+        "sched_stark_ballot",
+        "register stark ballot vk",
     );
-    stark_ballot_vk_record.status = ConfidentialStatus::Active;
-    stark_ballot_vk_record.gas_schedule_id = Some("sched_stark_ballot".to_string());
-    stark_ballot_vk_record.key = Some(stark_ballot_vk_box.clone());
-    verifying_keys::RegisterVerifyingKey {
-        id: stark_ballot_vk_id.clone(),
-        record: stark_ballot_vk_record,
-    }
-    .execute(&ALICE_ID, &mut stx)
-    .expect("register stark ballot vk");
-
-    let stark_tally_vk_id = VerifyingKeyId::new(stark_backend, "mixed_stark_tally");
-    let stark_tally_vk_box =
-        sample_stark_vk_box(stark_backend, stark_tally_circuit_id, STARK_HASH_SHA256_V1);
-    let stark_tally_vk_hash = iroha_core::zk::hash_vk(&stark_tally_vk_box);
-    let stark_tally_schema = b"gov:vote:tally:schema:v1".to_vec();
-    let stark_tally_schema_hash: [u8; 32] = iroha_crypto::Hash::new(&stark_tally_schema).into();
-    let mut stark_tally_vk_record = VerifyingKeyRecord::new(
-        1,
+    let stark_tally_vk_id = register_stark_vk(
+        &mut stx,
+        "mixed_stark_tally",
         stark_tally_circuit_id,
-        BackendTag::Stark,
-        "goldilocks",
-        stark_tally_schema_hash,
-        stark_tally_vk_hash,
-    );
-    stark_tally_vk_record.status = ConfidentialStatus::Active;
-    stark_tally_vk_record.gas_schedule_id = Some("sched_stark_tally".to_string());
-    stark_tally_vk_record.key = Some(stark_tally_vk_box);
-    verifying_keys::RegisterVerifyingKey {
-        id: stark_tally_vk_id.clone(),
-        record: stark_tally_vk_record,
-    }
-    .execute(&ALICE_ID, &mut stx)
-    .expect("register stark tally vk");
+        b"gov:vote:tally:schema:v1",
+        "sched_stark_tally",
+        "register stark tally vk",
+    )
+    .id;
 
     let stark_commit = [0x11; 32];
     let stark_root = [0x22; 32];

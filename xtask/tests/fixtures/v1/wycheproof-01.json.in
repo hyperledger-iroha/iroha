@@ -1,0 +1,26 @@
+{{
+            "algorithm": "SM2",
+            "generatorVersion": "wycheproof-sm2-fixture-test",
+            "numberOfTests": 999,
+            "testGroups": [
+                {{
+                    "distid": "device:test",
+                    "groupId": 7,
+                    "key": {{
+                        "uncompressed": "{key}"
+                    }},
+                    "comment": "group comment",
+                    "tests": [
+                        {{
+                            "tcId": 1,
+                            "comment": "ok",
+                            "flags": ["RandomFlag"],
+                            "msg": "",
+                            "sig": "3006020100020100",
+                            "result": "valid",
+                            "unused": true
+                        }}
+                    ],
+                    "unused_group_field": 42
+                }}
+            ]

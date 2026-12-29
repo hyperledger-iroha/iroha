@@ -623,6 +623,76 @@ mod tests {
             .expect("program id")
     }
 
+    struct RegisteredPhonePolicyFixture {
+        service: IdentifierResolutionService,
+        owner: AccountId,
+        signer: KeyPair,
+        policy: IdentifierPolicy,
+        program_policy: RamLfeProgramPolicy,
+    }
+
+    fn registered_phone_policy_fixture(
+        owner_seed: u8,
+        signer_seed: u8,
+    ) -> RegisteredPhonePolicyFixture {
+        let service = IdentifierResolutionService::new();
+        let owner = checked_fixture_account(owner_seed);
+        let signer = checked_fixture_ed25519_keypair(signer_seed);
+        register_phone_policy_fixture(service, owner, signer)
+    }
+
+    fn register_phone_policy_fixture(
+        service: IdentifierResolutionService,
+        owner: AccountId,
+        signer: KeyPair,
+    ) -> RegisteredPhonePolicyFixture {
+        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
+        let secret = b"hidden-phone-policy".to_vec();
+        let (policy, program_policy) =
+            sample_policy_bundle(policy_id, owner.clone(), &signer, &secret);
+        service.register_program_runtime(
+            program_policy.program_id.clone(),
+            secret,
+            default_bfv_programmed_hidden_program(),
+            signer.clone(),
+            Some(30_000),
+        );
+        RegisteredPhonePolicyFixture {
+            service,
+            owner,
+            signer,
+            policy,
+            program_policy,
+        }
+    }
+
+    impl RegisteredPhonePolicyFixture {
+        fn execute_identifier(
+            &self,
+            seed: &[u8],
+        ) -> (BfvIdentifierCiphertext, RamLfeExecutionDraft) {
+            let ciphertext = encrypted_identifier(&self.program_policy, b"+15551234567", seed);
+            let execution = self
+                .service
+                .execute_encrypted(&self.program_policy, &ciphertext)
+                .expect("execute encrypted input");
+            (ciphertext, execution)
+        }
+
+        fn output_opening(&self, execution: &RamLfeExecutionDraft) -> RamLfeOutputOpening {
+            opening_for_execution(&self.program_policy, &self.signer, execution)
+        }
+
+        fn derive_identifier(
+            &self,
+            ciphertext: &BfvIdentifierCiphertext,
+            opening: RamLfeOutputOpening,
+        ) -> Result<IdentifierResolutionDraft, IdentifierResolutionError> {
+            self.service
+                .derive_encrypted(&self.policy, &self.program_policy, ciphertext, opening)
+        }
+    }
+
     fn encrypted_identifier(
         program_policy: &RamLfeProgramPolicy,
         input: &[u8],
@@ -1002,58 +1072,41 @@ mod tests {
 
     #[test]
     fn derive_and_sign_receipt_roundtrip() {
-        let service = IdentifierResolutionService::new();
-        let owner = checked_fixture_account(0x51);
-        let signer = checked_fixture_ed25519_keypair(0x52);
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let secret = b"hidden-phone-policy".to_vec();
-        let (policy, program_policy) =
-            sample_policy_bundle(policy_id.clone(), owner.clone(), &signer, &secret);
-        service.register_program_runtime(
-            program_policy.program_id.clone(),
-            secret,
-            default_bfv_programmed_hidden_program(),
-            signer.clone(),
-            Some(30_000),
-        );
-
-        let ciphertext = encrypted_identifier(
-            &program_policy,
-            b"+15551234567",
-            b"derive-and-sign-ciphertext",
-        );
-        let execution = service
-            .execute_encrypted(&program_policy, &ciphertext)
-            .expect("execute encrypted input");
-        let opening = opening_for_execution(&program_policy, &signer, &execution);
-        let draft = service
-            .derive_encrypted(&policy, &program_policy, &ciphertext, opening)
+        let fixture = registered_phone_policy_fixture(0x51, 0x52);
+        let (ciphertext, execution) = fixture.execute_identifier(b"derive-and-sign-ciphertext");
+        let opening = fixture.output_opening(&execution);
+        let draft = fixture
+            .derive_identifier(&ciphertext, opening)
             .expect("derive opaque identifier");
         let claim = IdentifierClaimRecord {
-            policy_id: policy_id.clone(),
+            policy_id: fixture.policy.id.clone(),
             opaque_id: draft.opaque_id,
             receipt_hash: draft.receipt_hash,
             uaid: UniversalAccountId::from_hash(Hash::new(b"uaid")),
-            account_id: owner.clone(),
+            account_id: fixture.owner.clone(),
             verified_at_ms: draft.resolved_at_ms,
             expires_at_ms: None,
         };
 
-        let receipt = service
-            .sign_receipt(&policy, &program_policy, &draft, &claim)
+        let receipt = fixture
+            .service
+            .sign_receipt(&fixture.policy, &fixture.program_policy, &draft, &claim)
             .expect("sign receipt");
 
         let RamLfeReceiptAttestation::Signed(signature) = &receipt.attestation else {
             panic!("receipt attestation must be signed");
         };
         SignatureOf::<IdentifierResolutionReceiptPayload>::from_signature(signature.clone())
-            .verify(&program_policy.resolver_public_key, &receipt.payload)
+            .verify(
+                &fixture.program_policy.resolver_public_key,
+                &receipt.payload,
+            )
             .expect("receipt signature should verify");
-        assert_eq!(receipt.payload.policy_id, policy_id);
+        assert_eq!(receipt.payload.policy_id, fixture.policy.id);
         assert_eq!(receipt.payload.opaque_id, draft.opaque_id);
         assert_eq!(receipt.payload.receipt_hash, draft.receipt_hash);
         assert_eq!(receipt.payload.uaid, claim.uaid);
-        assert_eq!(receipt.payload.account_id, owner);
+        assert_eq!(receipt.payload.account_id, fixture.owner);
     }
 
     #[test]
@@ -1115,36 +1168,25 @@ mod tests {
 
     #[test]
     fn derive_rejects_replayed_output_opening_for_different_ciphertext() {
-        let service = IdentifierResolutionService::new();
-        let owner = checked_fixture_account(0x57);
-        let signer = checked_fixture_ed25519_keypair(0x58);
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let secret = b"hidden-phone-policy".to_vec();
-        let (policy, program_policy) = sample_policy_bundle(policy_id, owner, &signer, &secret);
-        service.register_program_runtime(
-            program_policy.program_id.clone(),
-            secret,
-            default_bfv_programmed_hidden_program(),
-            signer.clone(),
-            Some(30_000),
+        let fixture = registered_phone_policy_fixture(0x57, 0x58);
+        let first_ciphertext = encrypted_identifier(
+            &fixture.program_policy,
+            b"+15551234567",
+            b"opening-replay-first",
+        );
+        let first_execution = fixture
+            .service
+            .execute_encrypted(&fixture.program_policy, &first_ciphertext)
+            .expect("execute first encrypted input");
+        let replayed_opening = fixture.output_opening(&first_execution);
+        let second_ciphertext = encrypted_identifier(
+            &fixture.program_policy,
+            b"+15557654321",
+            b"opening-replay-second",
         );
 
-        let first_ciphertext =
-            encrypted_identifier(&program_policy, b"+15551234567", b"opening-replay-first");
-        let first_execution = service
-            .execute_encrypted(&program_policy, &first_ciphertext)
-            .expect("execute first encrypted input");
-        let replayed_opening = opening_for_execution(&program_policy, &signer, &first_execution);
-        let second_ciphertext =
-            encrypted_identifier(&program_policy, b"+15557654321", b"opening-replay-second");
-
-        let err = service
-            .derive_encrypted(
-                &policy,
-                &program_policy,
-                &second_ciphertext,
-                replayed_opening,
-            )
+        let err = fixture
+            .derive_identifier(&second_ciphertext, replayed_opening)
             .expect_err("opening bound to one ciphertext must not verify for another");
         assert!(matches!(
             err,
@@ -1155,33 +1197,13 @@ mod tests {
 
     #[test]
     fn derive_rejects_tampered_output_opening_signature() {
-        let service = IdentifierResolutionService::new();
-        let owner = checked_fixture_account(0x59);
-        let signer = checked_fixture_ed25519_keypair(0x5A);
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let secret = b"hidden-phone-policy".to_vec();
-        let (policy, program_policy) = sample_policy_bundle(policy_id, owner, &signer, &secret);
-        service.register_program_runtime(
-            program_policy.program_id.clone(),
-            secret,
-            default_bfv_programmed_hidden_program(),
-            signer.clone(),
-            Some(30_000),
-        );
-
-        let ciphertext = encrypted_identifier(
-            &program_policy,
-            b"+15551234567",
-            b"tampered-opening-signature",
-        );
-        let execution = service
-            .execute_encrypted(&program_policy, &ciphertext)
-            .expect("execute encrypted input");
-        let mut opening = opening_for_execution(&program_policy, &signer, &execution);
+        let fixture = registered_phone_policy_fixture(0x59, 0x5A);
+        let (ciphertext, execution) = fixture.execute_identifier(b"tampered-opening-signature");
+        let mut opening = fixture.output_opening(&execution);
         opening.payload.opened_output_hash = Hash::new(b"tampered-opened-output");
 
-        let err = service
-            .derive_encrypted(&policy, &program_policy, &ciphertext, opening)
+        let err = fixture
+            .derive_identifier(&ciphertext, opening)
             .expect_err("payload mutation must invalidate output-opening signature");
         assert!(matches!(
             err,
@@ -1205,35 +1227,16 @@ mod tests {
             ("small-order", SMALL_ORDER_R),
             ("noncanonical", NONCANONICAL_R),
         ] {
-            let service = IdentifierResolutionService::new();
-            let owner = checked_fixture_account(0x5D);
-            let signer = checked_fixture_ed25519_keypair(0x5E);
-            let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-            let secret = b"hidden-phone-policy".to_vec();
-            let (policy, program_policy) = sample_policy_bundle(policy_id, owner, &signer, &secret);
-            service.register_program_runtime(
-                program_policy.program_id.clone(),
-                secret,
-                default_bfv_programmed_hidden_program(),
-                signer.clone(),
-                Some(30_000),
-            );
-
-            let ciphertext = encrypted_identifier(
-                &program_policy,
-                b"+15551234567",
-                b"malformed-opening-signature-r",
-            );
-            let execution = service
-                .execute_encrypted(&program_policy, &ciphertext)
-                .expect("execute encrypted input");
-            let mut opening = opening_for_execution(&program_policy, &signer, &execution);
+            let fixture = registered_phone_policy_fixture(0x5D, 0x5E);
+            let (ciphertext, execution) =
+                fixture.execute_identifier(b"malformed-opening-signature-r");
+            let mut opening = fixture.output_opening(&execution);
             let mut signature = opening.signature.payload().to_vec();
             signature[..replacement_r.len()].copy_from_slice(&replacement_r);
             opening.signature = Signature::from_bytes(&signature);
 
-            let err = service
-                .derive_encrypted(&policy, &program_policy, &ciphertext, opening)
+            let err = fixture
+                .derive_identifier(&ciphertext, opening)
                 .expect_err("malformed output-opening signature R must fail admission");
             assert!(
                 matches!(err, IdentifierResolutionError::InvalidOutputOpening(_)),
@@ -1244,31 +1247,14 @@ mod tests {
 
     #[test]
     fn derive_rejects_signed_zero_output_opening_hash() {
-        let service = IdentifierResolutionService::new();
-        let owner = checked_fixture_account(0x5B);
-        let signer = checked_fixture_ed25519_keypair(0x5C);
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let secret = b"hidden-phone-policy".to_vec();
-        let (policy, program_policy) = sample_policy_bundle(policy_id, owner, &signer, &secret);
-        service.register_program_runtime(
-            program_policy.program_id.clone(),
-            secret,
-            default_bfv_programmed_hidden_program(),
-            signer.clone(),
-            Some(30_000),
-        );
-
-        let ciphertext =
-            encrypted_identifier(&program_policy, b"+15551234567", b"zero-opening-hash");
-        let execution = service
-            .execute_encrypted(&program_policy, &ciphertext)
-            .expect("execute encrypted input");
-        let mut opening = opening_for_execution(&program_policy, &signer, &execution);
+        let fixture = registered_phone_policy_fixture(0x5B, 0x5C);
+        let (ciphertext, execution) = fixture.execute_identifier(b"zero-opening-hash");
+        let mut opening = fixture.output_opening(&execution);
         opening.payload.opened_output_hash = Hash::prehashed([0; Hash::LENGTH]);
-        opening.signature = checked_output_opening_signature(&signer, &opening.payload);
+        opening.signature = checked_output_opening_signature(&fixture.signer, &opening.payload);
 
-        let err = service
-            .derive_encrypted(&policy, &program_policy, &ciphertext, opening)
+        let err = fixture
+            .derive_identifier(&ciphertext, opening)
             .expect_err("zero opened-output hash must be rejected even when signed");
         assert!(matches!(
             err,
@@ -1279,31 +1265,15 @@ mod tests {
 
     #[test]
     fn derive_rejects_future_output_opening_timestamp() {
-        let service = IdentifierResolutionService::new();
-        let owner = checked_fixture_account(0x5D);
-        let signer = checked_fixture_ed25519_keypair(0x5E);
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let secret = b"hidden-phone-policy".to_vec();
-        let (policy, program_policy) = sample_policy_bundle(policy_id, owner, &signer, &secret);
-        service.register_program_runtime(
-            program_policy.program_id.clone(),
-            secret,
-            default_bfv_programmed_hidden_program(),
-            signer.clone(),
-            Some(30_000),
-        );
-
-        let ciphertext = encrypted_identifier(&program_policy, b"+15551234567", b"future-opening");
-        let execution = service
-            .execute_encrypted(&program_policy, &ciphertext)
-            .expect("execute encrypted input");
-        let mut opening = opening_for_execution(&program_policy, &signer, &execution);
+        let fixture = registered_phone_policy_fixture(0x5D, 0x5E);
+        let (ciphertext, execution) = fixture.execute_identifier(b"future-opening");
+        let mut opening = fixture.output_opening(&execution);
         opening.payload.opened_at_ms = now_ms().saturating_add(60_000);
         opening.payload.expires_at_ms = opening.payload.opened_at_ms.checked_add(60_000);
-        opening.signature = checked_output_opening_signature(&signer, &opening.payload);
+        opening.signature = checked_output_opening_signature(&fixture.signer, &opening.payload);
 
-        let err = service
-            .derive_encrypted(&policy, &program_policy, &ciphertext, opening)
+        let err = fixture
+            .derive_identifier(&ciphertext, opening)
             .expect_err("future-dated output opening must be rejected");
         assert!(matches!(
             err,
@@ -1351,30 +1321,14 @@ mod tests {
 
     #[test]
     fn derive_rejects_expired_output_opening() {
-        let service = IdentifierResolutionService::new();
-        let owner = checked_fixture_account(0x62);
-        let signer = checked_fixture_ed25519_keypair(0x63);
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let secret = b"hidden-phone-policy".to_vec();
-        let (policy, program_policy) = sample_policy_bundle(policy_id, owner, &signer, &secret);
-        service.register_program_runtime(
-            program_policy.program_id.clone(),
-            secret,
-            default_bfv_programmed_hidden_program(),
-            signer.clone(),
-            Some(30_000),
-        );
-
-        let ciphertext = encrypted_identifier(&program_policy, b"+15551234567", b"expired-opening");
-        let execution = service
-            .execute_encrypted(&program_policy, &ciphertext)
-            .expect("execute encrypted input");
-        let mut opening = opening_for_execution(&program_policy, &signer, &execution);
+        let fixture = registered_phone_policy_fixture(0x62, 0x63);
+        let (ciphertext, execution) = fixture.execute_identifier(b"expired-opening");
+        let mut opening = fixture.output_opening(&execution);
         opening.payload.expires_at_ms = Some(opening.payload.opened_at_ms);
-        opening.signature = checked_output_opening_signature(&signer, &opening.payload);
+        opening.signature = checked_output_opening_signature(&fixture.signer, &opening.payload);
 
-        let err = service
-            .derive_encrypted(&policy, &program_policy, &ciphertext, opening)
+        let err = fixture
+            .derive_identifier(&ciphertext, opening)
             .expect_err("expired output opening must be rejected");
         assert!(matches!(
             err,
@@ -1385,34 +1339,14 @@ mod tests {
 
     #[test]
     fn derive_rejects_output_opening_program_id_mismatch() {
-        let service = IdentifierResolutionService::new();
-        let owner = checked_fixture_account(0x64);
-        let signer = checked_fixture_ed25519_keypair(0x65);
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let secret = b"hidden-phone-policy".to_vec();
-        let (policy, program_policy) = sample_policy_bundle(policy_id, owner, &signer, &secret);
-        service.register_program_runtime(
-            program_policy.program_id.clone(),
-            secret,
-            default_bfv_programmed_hidden_program(),
-            signer.clone(),
-            Some(30_000),
-        );
-
-        let ciphertext = encrypted_identifier(
-            &program_policy,
-            b"+15551234567",
-            b"mismatched-opening-program",
-        );
-        let execution = service
-            .execute_encrypted(&program_policy, &ciphertext)
-            .expect("execute encrypted input");
-        let mut opening = opening_for_execution(&program_policy, &signer, &execution);
+        let fixture = registered_phone_policy_fixture(0x64, 0x65);
+        let (ciphertext, execution) = fixture.execute_identifier(b"mismatched-opening-program");
+        let mut opening = fixture.output_opening(&execution);
         opening.payload.program_id = "other_phone_program".parse().expect("program id");
-        opening.signature = checked_output_opening_signature(&signer, &opening.payload);
+        opening.signature = checked_output_opening_signature(&fixture.signer, &opening.payload);
 
-        let err = service
-            .derive_encrypted(&policy, &program_policy, &ciphertext, opening)
+        let err = fixture
+            .derive_identifier(&ciphertext, opening)
             .expect_err("opening for another program must be rejected");
         assert!(matches!(
             err,
@@ -1423,28 +1357,17 @@ mod tests {
 
     #[test]
     fn execute_rejects_non_programmed_commitment_backend() {
-        let service = IdentifierResolutionService::new();
-        let owner = checked_fixture_account(0x66);
-        let signer = checked_fixture_ed25519_keypair(0x67);
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let secret = b"hidden-phone-policy".to_vec();
-        let (_, mut program_policy) = sample_policy_bundle(policy_id, owner, &signer, &secret);
-        service.register_program_runtime(
-            program_policy.program_id.clone(),
-            secret,
-            default_bfv_programmed_hidden_program(),
-            signer,
-            Some(30_000),
-        );
+        let mut fixture = registered_phone_policy_fixture(0x66, 0x67);
         let ciphertext = encrypted_identifier(
-            &program_policy,
+            &fixture.program_policy,
             b"+15551234567",
             b"non-programmed-backend-ciphertext",
         );
-        program_policy.commitment.backend = RamLfeBackend::BfvAffineSha3_256V1;
+        fixture.program_policy.commitment.backend = RamLfeBackend::BfvAffineSha3_256V1;
 
-        let err = service
-            .execute_encrypted(&program_policy, &ciphertext)
+        let err = fixture
+            .service
+            .execute_encrypted(&fixture.program_policy, &ciphertext)
             .expect_err("Torii execution must reject non-programmed commitment backends");
         assert!(matches!(
             err,
@@ -1478,40 +1401,23 @@ mod tests {
 
     #[test]
     fn issue_execution_receipt_and_output_opening_signatures_verify() {
-        let service = IdentifierResolutionService::new();
-        let owner = checked_fixture_account(0x68);
-        let signer = checked_fixture_ed25519_keypair(0x69);
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let secret = b"hidden-phone-policy".to_vec();
-        let (_, program_policy) = sample_policy_bundle(policy_id, owner, &signer, &secret);
-        service.register_program_runtime(
-            program_policy.program_id.clone(),
-            secret,
-            default_bfv_programmed_hidden_program(),
-            signer,
-            Some(30_000),
-        );
-        let ciphertext = encrypted_identifier(
-            &program_policy,
-            b"+15551234567",
-            b"signed-execution-receipt-ciphertext",
-        );
-        let draft = service
-            .execute_encrypted(&program_policy, &ciphertext)
-            .expect("execute encrypted input");
+        let fixture = registered_phone_policy_fixture(0x68, 0x69);
+        let (_, draft) = fixture.execute_identifier(b"signed-execution-receipt-ciphertext");
 
-        let receipt = service
-            .issue_execution_receipt(&program_policy, &draft)
+        let receipt = fixture
+            .service
+            .issue_execution_receipt(&fixture.program_policy, &draft)
             .expect("issue execution receipt");
         receipt
-            .verify_signature(&program_policy.resolver_public_key)
+            .verify_signature(&fixture.program_policy.resolver_public_key)
             .expect("execution receipt signature verifies");
 
-        let opening = service
-            .issue_output_opening(&program_policy, &draft)
+        let opening = fixture
+            .service
+            .issue_output_opening(&fixture.program_policy, &draft)
             .expect("issue output opening");
         opening
-            .verify_signature(&program_policy.output_opening_public_key)
+            .verify_signature(&fixture.program_policy.output_opening_public_key)
             .expect("output opening signature verifies");
         assert_eq!(
             opening.payload.opened_output_hash,
@@ -1525,69 +1431,36 @@ mod tests {
         let owner = checked_fixture_account(0x6A);
         let signer = checked_fixture_ed25519_keypair(0x6B);
         let wrong_signer = checked_fixture_ed25519_keypair(0x6C);
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let secret = b"hidden-phone-policy".to_vec();
-        let (_, mut program_policy) = sample_policy_bundle(policy_id, owner, &signer, &secret);
-        service.register_program_runtime(
-            program_policy.program_id.clone(),
-            secret,
-            default_bfv_programmed_hidden_program(),
-            signer,
-            Some(30_000),
-        );
-        let ciphertext = encrypted_identifier(
-            &program_policy,
-            b"+15551234567",
-            b"signer-mismatch-execution-ciphertext",
-        );
-        let draft = service
-            .execute_encrypted(&program_policy, &ciphertext)
-            .expect("execute encrypted input");
-        program_policy.resolver_public_key = wrong_signer.public_key().clone();
+        let mut fixture = register_phone_policy_fixture(service, owner, signer);
+        let (_, draft) = fixture.execute_identifier(b"signer-mismatch-execution-ciphertext");
+        fixture.program_policy.resolver_public_key = wrong_signer.public_key().clone();
 
-        let err = service
-            .issue_execution_receipt(&program_policy, &draft)
+        let err = fixture
+            .service
+            .issue_execution_receipt(&fixture.program_policy, &draft)
             .expect_err("receipt signing must fail when runtime key differs from policy key");
         assert!(matches!(err, IdentifierResolutionError::SignerMismatch));
     }
 
     #[test]
     fn issue_claim_receipt_rejects_proof_mode_draft_without_prover_runtime() {
-        let service = IdentifierResolutionService::new();
-        let owner = checked_fixture_account(0x6D);
-        let signer = checked_fixture_ed25519_keypair(0x6E);
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let secret = b"hidden-phone-policy".to_vec();
-        let (policy, program_policy) =
-            sample_policy_bundle(policy_id, owner.clone(), &signer, &secret);
-        service.register_program_runtime(
-            program_policy.program_id.clone(),
-            secret,
-            default_bfv_programmed_hidden_program(),
-            signer.clone(),
-            Some(30_000),
-        );
-        let ciphertext = encrypted_identifier(
-            &program_policy,
-            b"+15551234567",
-            b"proof-mode-claim-receipt-ciphertext",
-        );
-        let execution = service
-            .execute_encrypted(&program_policy, &ciphertext)
-            .expect("execute encrypted input");
-        let opening = opening_for_execution(&program_policy, &signer, &execution);
-        let mut draft = service
-            .derive_encrypted(&policy, &program_policy, &ciphertext, opening)
+        let fixture = registered_phone_policy_fixture(0x6D, 0x6E);
+        let (ciphertext, execution) =
+            fixture.execute_identifier(b"proof-mode-claim-receipt-ciphertext");
+        let opening = fixture.output_opening(&execution);
+        let mut draft = fixture
+            .derive_identifier(&ciphertext, opening)
             .expect("derive encrypted identifier");
         draft.verification_mode = RamLfeVerificationMode::Proof;
 
-        let err = service
+        let err = fixture
+            .service
             .issue_claim_receipt(
-                &policy,
-                &program_policy,
+                &fixture.policy,
+                &fixture.program_policy,
                 &draft,
                 UniversalAccountId::from_hash(Hash::new(b"uaid")),
-                owner,
+                fixture.owner,
             )
             .expect_err("Torii must not issue signed claim receipts for proof-mode drafts");
         assert!(matches!(
@@ -1598,35 +1471,15 @@ mod tests {
 
     #[test]
     fn programmed_backend_derives_deterministic_receipts() {
-        let service = IdentifierResolutionService::new();
-        let owner = checked_fixture_account(0x6F);
-        let signer = checked_fixture_ed25519_keypair(0x70);
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let secret = b"hidden-phone-policy".to_vec();
-        let (policy, program_policy) =
-            sample_policy_bundle(policy_id.clone(), owner, &signer, &secret);
-        service.register_program_runtime(
-            program_policy.program_id.clone(),
-            secret,
-            default_bfv_programmed_hidden_program(),
-            signer.clone(),
-            Some(30_000),
-        );
-
-        let ciphertext = encrypted_identifier(
-            &program_policy,
-            b"+15551234567",
-            b"deterministic-programmed-ciphertext",
-        );
-        let execution = service
-            .execute_encrypted(&program_policy, &ciphertext)
-            .expect("execute encrypted input");
-        let opening = opening_for_execution(&program_policy, &signer, &execution);
-        let first = service
-            .derive_encrypted(&policy, &program_policy, &ciphertext, opening.clone())
+        let fixture = registered_phone_policy_fixture(0x6F, 0x70);
+        let (ciphertext, execution) =
+            fixture.execute_identifier(b"deterministic-programmed-ciphertext");
+        let opening = fixture.output_opening(&execution);
+        let first = fixture
+            .derive_identifier(&ciphertext, opening.clone())
             .expect("first derive");
-        let second = service
-            .derive_encrypted(&policy, &program_policy, &ciphertext, opening)
+        let second = fixture
+            .derive_identifier(&ciphertext, opening)
             .expect("second derive");
         assert_eq!(first.opaque_id, second.opaque_id);
         assert_eq!(first.receipt_hash, second.receipt_hash);
@@ -1635,32 +1488,11 @@ mod tests {
 
     #[test]
     fn programmed_backend_resolves_encrypted_input() {
-        let service = IdentifierResolutionService::new();
-        let owner = checked_fixture_account(0x71);
-        let signer = checked_fixture_ed25519_keypair(0x72);
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
-        let secret = b"hidden-phone-policy".to_vec();
-        let (policy, program_policy) =
-            sample_policy_bundle(policy_id.clone(), owner, &signer, &secret);
-        service.register_program_runtime(
-            program_policy.program_id.clone(),
-            secret,
-            default_bfv_programmed_hidden_program(),
-            signer.clone(),
-            Some(30_000),
-        );
-
-        let ciphertext = encrypted_identifier(
-            &program_policy,
-            b"+15551234567",
-            b"programmed-bfv-ciphertext",
-        );
-        let execution = service
-            .execute_encrypted(&program_policy, &ciphertext)
-            .expect("execute encrypted input");
-        let opening = opening_for_execution(&program_policy, &signer, &execution);
-        let encrypted = service
-            .derive_encrypted(&policy, &program_policy, &ciphertext, opening)
+        let fixture = registered_phone_policy_fixture(0x71, 0x72);
+        let (ciphertext, execution) = fixture.execute_identifier(b"programmed-bfv-ciphertext");
+        let opening = fixture.output_opening(&execution);
+        let encrypted = fixture
+            .derive_identifier(&ciphertext, opening)
             .expect("encrypted derive");
 
         assert_eq!(encrypted.backend, RamLfeBackend::BfvProgrammedSha3_256V1);

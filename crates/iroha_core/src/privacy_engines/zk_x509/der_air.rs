@@ -4734,9 +4734,9 @@ mod tests {
         encoded
     }
 
-    fn sequence(values: &[Vec<u8>]) -> Vec<u8> {
+    fn constructed(tag: u8, values: &[Vec<u8>]) -> Vec<u8> {
         tlv(
-            &[0x30],
+            &[tag],
             &values
                 .iter()
                 .flat_map(|value| value.iter().copied())
@@ -4744,14 +4744,12 @@ mod tests {
         )
     }
 
+    fn sequence(values: &[Vec<u8>]) -> Vec<u8> {
+        constructed(0x30, values)
+    }
+
     fn set(values: &[Vec<u8>]) -> Vec<u8> {
-        tlv(
-            &[0x31],
-            &values
-                .iter()
-                .flat_map(|value| value.iter().copied())
-                .collect::<Vec<_>>(),
-        )
+        constructed(0x31, values)
     }
 
     fn rich_document() -> Vec<u8> {
@@ -5277,70 +5275,64 @@ mod tests {
 
     #[test]
     fn every_node_row_family_is_algebraically_bound() {
+        type NodeMutation = fn(&mut ZkX509DerNodeRowV1);
+
         let trace = build_strict_der_document_trace_v1(&rich_document()).expect("trace");
         assert!(trace.nodes.len() >= 10);
         for node_index in 0..trace.nodes.len() {
-            let mut mutations: Vec<Box<dyn Fn(&mut ZkX509DerNodeRowV1)>> = vec![
-                Box::new(|row| row.ordinal.value = row.ordinal.value.add(F::ONE)),
-                Box::new(|row| row.ordinal.bits[0] = row.ordinal.bits[0].add(F::ONE)),
-                Box::new(|row| row.start.value = row.start.value.add(F::ONE)),
-                Box::new(|row| row.content_start.value = row.content_start.value.add(F::ONE)),
-                Box::new(|row| row.content_len.value = row.content_len.value.add(F::ONE)),
-                Box::new(|row| row.end.value = row.end.value.add(F::ONE)),
-                Box::new(|row| row.depth.value = row.depth.value.add(F::ONE)),
-                Box::new(|row| row.tag_class.value = row.tag_class.value.add(F::ONE)),
-                Box::new(|row| row.constructed = row.constructed.add(F::ONE)),
-                Box::new(|row| row.tag_number.value = row.tag_number.value.add(F::ONE)),
-                Box::new(|row| row.identifier_len.value = row.identifier_len.value.add(F::ONE)),
-                Box::new(|row| row.length_len.value = row.length_len.value.add(F::ONE)),
-                Box::new(|row| row.identifier[0].value = row.identifier[0].value.add(F::ONE)),
-                Box::new(|row| row.identifier[0].bits[0] = row.identifier[0].bits[0].add(F::ONE)),
-                Box::new(|row| row.identifier_active[0] = row.identifier_active[0].sub(F::ONE)),
-                Box::new(|row| row.universal_selectors[0] = row.universal_selectors[0].add(F::ONE)),
-                Box::new(|row| row.length[0].value = row.length[0].value.add(F::ONE)),
-                Box::new(|row| row.length[0].bits[0] = row.length[0].bits[0].add(F::ONE)),
-                Box::new(|row| row.length_active[0] = row.length_active[0].sub(F::ONE)),
-                Box::new(|row| {
-                    row.max_minus_content.value = row.max_minus_content.value.add(F::ONE)
-                }),
-                Box::new(|row| row.content_is_zero = row.content_is_zero.add(F::ONE)),
-                Box::new(|row| row.content_inverse = row.content_inverse.add(F::ONE)),
+            let mut mutations: Vec<NodeMutation> = vec![
+                |row| row.ordinal.value = row.ordinal.value.add(F::ONE),
+                |row| row.ordinal.bits[0] = row.ordinal.bits[0].add(F::ONE),
+                |row| row.start.value = row.start.value.add(F::ONE),
+                |row| row.content_start.value = row.content_start.value.add(F::ONE),
+                |row| row.content_len.value = row.content_len.value.add(F::ONE),
+                |row| row.end.value = row.end.value.add(F::ONE),
+                |row| row.depth.value = row.depth.value.add(F::ONE),
+                |row| row.tag_class.value = row.tag_class.value.add(F::ONE),
+                |row| row.constructed = row.constructed.add(F::ONE),
+                |row| row.tag_number.value = row.tag_number.value.add(F::ONE),
+                |row| row.identifier_len.value = row.identifier_len.value.add(F::ONE),
+                |row| row.length_len.value = row.length_len.value.add(F::ONE),
+                |row| row.identifier[0].value = row.identifier[0].value.add(F::ONE),
+                |row| row.identifier[0].bits[0] = row.identifier[0].bits[0].add(F::ONE),
+                |row| row.identifier_active[0] = row.identifier_active[0].sub(F::ONE),
+                |row| row.universal_selectors[0] = row.universal_selectors[0].add(F::ONE),
+                |row| row.length[0].value = row.length[0].value.add(F::ONE),
+                |row| row.length[0].bits[0] = row.length[0].bits[0].add(F::ONE),
+                |row| row.length_active[0] = row.length_active[0].sub(F::ONE),
+                |row| row.max_minus_content.value = row.max_minus_content.value.add(F::ONE),
+                |row| row.content_is_zero = row.content_is_zero.add(F::ONE),
+                |row| row.content_inverse = row.content_inverse.add(F::ONE),
             ];
             if trace.nodes[node_index].identifier_active[1] == F::ONE {
-                mutations.push(Box::new(|row| {
-                    row.tag_accumulators[0] = row.tag_accumulators[0].add(F::ONE)
-                }));
-                mutations.push(Box::new(|row| {
+                mutations.push(|row| row.tag_accumulators[0] = row.tag_accumulators[0].add(F::ONE));
+                mutations.push(|row| {
                     row.first_high_group_inverse = row.first_high_group_inverse.add(F::ONE)
-                }));
-                mutations.push(Box::new(|row| {
-                    row.tag_minus_31.value = row.tag_minus_31.value.add(F::ONE)
-                }));
+                });
+                mutations.push(|row| row.tag_minus_31.value = row.tag_minus_31.value.add(F::ONE));
             }
             if trace.nodes[node_index].length_active[1] == F::ONE {
-                mutations.push(Box::new(|row| {
+                mutations.push(|row| {
                     row.first_long_body_inverse = row.first_long_body_inverse.add(F::ONE)
-                }));
-                mutations.push(Box::new(|row| {
+                });
+                mutations.push(|row| {
                     row.content_minus_128.value = row.content_minus_128.value.add(F::ONE)
-                }));
+                });
             }
             if trace.nodes[node_index].depth.value != F::ZERO {
-                mutations.push(Box::new(|row| {
+                mutations.push(|row| {
                     row.ancestor_ends[0].value = row.ancestor_ends[0].value.add(F::ONE)
-                }));
-                mutations.push(Box::new(|row| {
-                    row.ancestor_active[0] = row.ancestor_active[0].sub(F::ONE)
-                }));
-                mutations.push(Box::new(|row| {
+                });
+                mutations.push(|row| row.ancestor_active[0] = row.ancestor_active[0].sub(F::ONE));
+                mutations.push(|row| {
                     row.ancestor_gaps[0].value = row.ancestor_gaps[0].value.add(F::ONE)
-                }));
-                mutations.push(Box::new(|row| {
+                });
+                mutations.push(|row| {
                     row.ancestor_gap_inverses[0] = row.ancestor_gap_inverses[0].add(F::ONE)
-                }));
-                mutations.push(Box::new(|row| {
+                });
+                mutations.push(|row| {
                     row.ancestor_gap_is_zero[0] = row.ancestor_gap_is_zero[0].add(F::ONE)
-                }));
+                });
             }
             for (mutation_index, mutate) in mutations.into_iter().enumerate() {
                 let mut changed = trace.clone();
@@ -5515,24 +5507,23 @@ mod tests {
     #[test]
     fn byte_cover_topology_and_fixed_resource_caps_fail_closed() {
         let trace = build_strict_der_document_trace_v1(&rich_document()).expect("trace");
-        let mut changed = trace.clone();
-        changed.bytes[7].value.value = changed.bytes[7].value.value.add(F::ONE);
-        assert!(changed.validate().is_err());
-        let mut changed = trace.clone();
-        changed.bytes[7].value.bits[0] = changed.bytes[7].value.bits[0].add(F::ONE);
-        assert!(changed.validate().is_err());
-        let mut changed = trace.clone();
-        changed.bytes[7].offset.value = changed.bytes[7].offset.value.add(F::ONE);
-        assert!(changed.validate().is_err());
-        let mut changed = trace.clone();
-        changed.bytes[7].offset.bits[0] = changed.bytes[7].offset.bits[0].add(F::ONE);
-        assert!(changed.validate().is_err());
-        let mut changed = trace.clone();
-        changed.nodes.remove(1);
-        assert!(changed.validate().is_err());
-        let mut changed = trace.clone();
-        changed.primitive_rows.remove(0);
-        assert!(changed.validate().is_err());
+        let mutations: &[fn(&mut ZkX509DerDocumentTraceV1)] = &[
+            |changed| changed.bytes[7].value.value = changed.bytes[7].value.value.add(F::ONE),
+            |changed| changed.bytes[7].value.bits[0] = changed.bytes[7].value.bits[0].add(F::ONE),
+            |changed| changed.bytes[7].offset.value = changed.bytes[7].offset.value.add(F::ONE),
+            |changed| changed.bytes[7].offset.bits[0] = changed.bytes[7].offset.bits[0].add(F::ONE),
+            |changed| {
+                changed.nodes.remove(1);
+            },
+            |changed| {
+                changed.primitive_rows.remove(0);
+            },
+        ];
+        for &mutate in mutations {
+            let mut changed = trace.clone();
+            mutate(&mut changed);
+            assert!(changed.validate().is_err());
+        }
 
         assert_eq!(
             plan_zk_x509_der_air_v1(&[]),

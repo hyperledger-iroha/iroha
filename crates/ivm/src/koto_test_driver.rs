@@ -2778,6 +2778,33 @@ mod tests {
         compile_suite(&suite, false).expect("compile fixture suite")
     }
 
+    fn fixture_host(caller: AccountId) -> KotoTestHost {
+        KotoTestHost::new(
+            WsvHost::new_with_subject(MockWorldStateView::default(), caller, HashMap::new()),
+            None,
+            HashMap::new(),
+        )
+    }
+
+    fn fixture_action(name: &str, args: Vec<Expr>) -> FixtureAction {
+        FixtureAction {
+            name: name.to_owned(),
+            args,
+        }
+    }
+
+    fn filtering_cases() -> Vec<TestCase> {
+        let mut cases = Vec::with_capacity(3);
+        for (name, line) in [("beta", 2), ("alpha", 1), ("alphabet", 3)] {
+            cases.push(TestCase {
+                name: name.to_owned(),
+                fixture: None,
+                line,
+            });
+        }
+        cases
+    }
+
     #[test]
     fn pure_unit_test_suite_executes_without_runtime_artifact() {
         let compiled = compiled_suite_with_fixtures(Vec::new());
@@ -3031,23 +3058,7 @@ mod tests {
 
     #[test]
     fn filtering_exact_and_seeded_order_are_deterministic() {
-        let mut tests = vec![
-            TestCase {
-                name: "beta".to_owned(),
-                fixture: None,
-                line: 2,
-            },
-            TestCase {
-                name: "alpha".to_owned(),
-                fixture: None,
-                line: 1,
-            },
-            TestCase {
-                name: "alphabet".to_owned(),
-                fixture: None,
-                line: 3,
-            },
-        ];
+        let mut tests = filtering_cases();
         let options = TestOptions {
             command: Command::Run,
             path: PathBuf::from("demo.ko"),
@@ -3065,23 +3076,7 @@ mod tests {
             .iter()
             .map(|test| test.name.clone())
             .collect::<Vec<_>>();
-        let mut repeated = vec![
-            TestCase {
-                name: "beta".to_owned(),
-                fixture: None,
-                line: 2,
-            },
-            TestCase {
-                name: "alpha".to_owned(),
-                fixture: None,
-                line: 1,
-            },
-            TestCase {
-                name: "alphabet".to_owned(),
-                fixture: None,
-                line: 3,
-            },
-        ];
+        let mut repeated = filtering_cases();
         filter_and_order_tests(&mut repeated, &options);
         assert_eq!(
             first,
@@ -3834,17 +3829,10 @@ mod tests {
     #[test]
     fn apply_fixture_action_rejects_unknown_action() {
         let caller = parse_account_literal(DEFAULT_CALLER).expect("caller");
-        let mut host = KotoTestHost::new(
-            WsvHost::new_with_subject(MockWorldStateView::default(), caller, HashMap::new()),
-            None,
-            HashMap::new(),
-        );
+        let mut host = fixture_host(caller);
         let mut public_inputs = BTreeMap::new();
         let err = apply_fixture_action(
-            &FixtureAction {
-                name: "wat".to_string(),
-                args: Vec::new(),
-            },
+            &fixture_action("wat", Vec::new()),
             &mut host,
             &mut public_inputs,
         )
@@ -3855,29 +3843,25 @@ mod tests {
     #[test]
     fn apply_fixture_action_populates_state_and_public_inputs() {
         let caller = parse_account_literal(DEFAULT_CALLER).expect("caller");
-        let mut host = KotoTestHost::new(
-            WsvHost::new_with_subject(MockWorldStateView::default(), caller, HashMap::new()),
-            None,
-            HashMap::new(),
-        );
+        let mut host = fixture_host(caller);
         let mut public_inputs = BTreeMap::new();
 
         apply_fixture_action(
-            &FixtureAction {
-                name: "state_set".to_string(),
-                args: vec![
+            &fixture_action(
+                "state_set",
+                vec![
                     Expr::String("demo/counter".to_string()),
                     Expr::IntLiteral(7_i64.into()),
                 ],
-            },
+            ),
             &mut host,
             &mut public_inputs,
         )
         .expect("apply state_set");
         apply_fixture_action(
-            &FixtureAction {
-                name: "public_input".to_string(),
-                args: vec![
+            &fixture_action(
+                "public_input",
+                vec![
                     Expr::Call {
                         name: "Name::parse".to_string(),
                         args: vec![Expr::String("trigger_event_json".to_string())],
@@ -3891,7 +3875,7 @@ mod tests {
                         implicit_receiver: false,
                     },
                 ],
-            },
+            ),
             &mut host,
             &mut public_inputs,
         )
@@ -3931,17 +3915,14 @@ mod tests {
         let fixture = FixtureDecl {
             name: "seeded".to_string(),
             actions: vec![
-                FixtureAction {
-                    name: "caller".to_string(),
-                    args: vec![Expr::String(DEFAULT_CALLER.to_string())],
-                },
-                FixtureAction {
-                    name: "state_set".to_string(),
-                    args: vec![
+                fixture_action("caller", vec![Expr::String(DEFAULT_CALLER.to_string())]),
+                fixture_action(
+                    "state_set",
+                    vec![
                         Expr::String("demo/value".to_string()),
                         Expr::String("hello".to_string()),
                     ],
-                },
+                ),
             ],
         };
         let compiled = compiled_suite_with_fixtures(vec![fixture]);
@@ -3960,11 +3941,7 @@ mod tests {
     #[test]
     fn apply_fixture_action_registers_actor_seed() {
         let caller = parse_account_literal(DEFAULT_CALLER).expect("caller");
-        let mut host = KotoTestHost::new(
-            WsvHost::new_with_subject(MockWorldStateView::default(), caller, HashMap::new()),
-            None,
-            HashMap::new(),
-        );
+        let mut host = fixture_host(caller);
         let mut public_inputs = BTreeMap::new();
         let actor_seed = [7_u8; 32];
         let signing_key = SigningKey::from_bytes(&actor_seed);
@@ -3975,14 +3952,14 @@ mod tests {
         .expect("public key")
         .to_string();
         apply_fixture_action(
-            &FixtureAction {
-                name: "actor".to_string(),
-                args: vec![
+            &fixture_action(
+                "actor",
+                vec![
                     Expr::String("seller".to_string()),
                     Expr::String(actor_account.clone()),
                     Expr::String(format!("0x{}", hex::encode(actor_seed))),
                 ],
-            },
+            ),
             &mut host,
             &mut public_inputs,
         )
@@ -4003,22 +3980,18 @@ mod tests {
     fn fixture_entrypoint_grant_is_address_and_selector_scoped() {
         let caller = parse_account_literal(DEFAULT_CALLER).expect("caller");
         let actor = caller.clone();
-        let mut host = KotoTestHost::new(
-            WsvHost::new_with_subject(MockWorldStateView::default(), caller, HashMap::new()),
-            None,
-            HashMap::new(),
-        );
+        let mut host = fixture_host(caller);
         host.register_actor("operator".to_owned(), actor.clone())
             .expect("register fixture actor");
         let mut public_inputs = BTreeMap::new();
         apply_fixture_action(
-            &FixtureAction {
-                name: "grant_seiyaku_kotoage_permission".to_owned(),
-                args: vec![
+            &fixture_action(
+                "grant_seiyaku_kotoage_permission",
+                vec![
                     Expr::String("operator".to_owned()),
                     Expr::String("apply".to_owned()),
                 ],
-            },
+            ),
             &mut host,
             &mut public_inputs,
         )
@@ -4048,11 +4021,7 @@ mod tests {
     #[test]
     fn fixture_feature_actions_use_seiyaku_and_kotoage_names_only() {
         let caller = parse_account_literal(DEFAULT_CALLER).expect("caller");
-        let mut host = KotoTestHost::new(
-            WsvHost::new_with_subject(MockWorldStateView::default(), caller, HashMap::new()),
-            None,
-            HashMap::new(),
-        );
+        let mut host = fixture_host(caller);
         let mut public_inputs = BTreeMap::new();
 
         for retired in [
@@ -4061,10 +4030,7 @@ mod tests {
             "grant_contract_transfer_effect_permission",
         ] {
             let error = apply_fixture_action(
-                &FixtureAction {
-                    name: retired.to_owned(),
-                    args: Vec::new(),
-                },
+                &fixture_action(retired, Vec::new()),
                 &mut host,
                 &mut public_inputs,
             )
@@ -4078,10 +4044,7 @@ mod tests {
             ("grant_seiyaku_transfer_effect_permission", 3),
         ] {
             let error = apply_fixture_action(
-                &FixtureAction {
-                    name: branded.to_owned(),
-                    args: Vec::new(),
-                },
+                &fixture_action(branded, Vec::new()),
                 &mut host,
                 &mut public_inputs,
             )
@@ -4107,15 +4070,7 @@ mod tests {
     #[test]
     fn fixture_contract_effect_grant_targets_only_the_immutable_contract_subject() {
         let caller = parse_account_literal(DEFAULT_CALLER).expect("caller");
-        let mut host = KotoTestHost::new(
-            WsvHost::new_with_subject(
-                MockWorldStateView::default(),
-                caller.clone(),
-                HashMap::new(),
-            ),
-            None,
-            HashMap::new(),
-        );
+        let mut host = fixture_host(caller.clone());
         host.register_actor("app".to_owned(), caller.clone())
             .expect("register app actor");
         let asset = AssetDefinitionId::new(
@@ -4125,10 +4080,10 @@ mod tests {
         let permission = PermissionToken::MintAsset(asset.clone());
         let mut public_inputs = BTreeMap::new();
         apply_fixture_action(
-            &FixtureAction {
-                name: "grant_seiyaku_effect_permission".to_owned(),
-                args: vec![Expr::String(format!("mint_asset:{asset}"))],
-            },
+            &fixture_action(
+                "grant_seiyaku_effect_permission",
+                vec![Expr::String(format!("mint_asset:{asset}"))],
+            ),
             &mut host,
             &mut public_inputs,
         )
@@ -4158,43 +4113,35 @@ mod tests {
             "pkr".parse().expect("asset name"),
         );
         let asset_literal = asset.canonical_address();
-        let mut host = KotoTestHost::new(
-            WsvHost::new_with_subject(
-                MockWorldStateView::default(),
-                controller.clone(),
-                HashMap::new(),
-            ),
-            None,
-            HashMap::new(),
-        );
+        let mut host = fixture_host(controller.clone());
         host.register_actor("controller".to_owned(), controller.clone())
             .expect("register controller");
         host.register_actor("target".to_owned(), target.clone())
             .expect("register target");
         let mut public_inputs = BTreeMap::new();
         apply_fixture_action(
-            &FixtureAction {
-                name: "register_asset_definition".to_owned(),
-                args: vec![Expr::Call {
+            &fixture_action(
+                "register_asset_definition",
+                vec![Expr::Call {
                     name: "AssetDefinitionId::parse".to_owned(),
                     args: vec![Expr::String(asset_literal.clone())],
                     argument_names: None,
                     implicit_receiver: false,
                 }],
-            },
+            ),
             &mut host,
             &mut public_inputs,
         )
         .expect("register control asset");
         apply_fixture_action(
-            &FixtureAction {
-                name: "register_account_alias".to_owned(),
-                args: vec![
+            &fixture_action(
+                "register_account_alias",
+                vec![
                     Expr::String("target@hbl.sbp".to_owned()),
                     Expr::String("target".to_owned()),
                     Expr::IntLiteral(10_i64.into()),
                 ],
-            },
+            ),
             &mut host,
             &mut public_inputs,
         )
@@ -4225,22 +4172,22 @@ mod tests {
             implicit_receiver: false,
         };
         apply_fixture_action(
-            &FixtureAction {
-                name: "grant_permission".to_owned(),
-                args: vec![
+            &fixture_action(
+                "grant_permission",
+                vec![
                     Expr::String("controller".to_owned()),
                     availability_permission_expr(&target),
                 ],
-            },
+            ),
             &mut host,
             &mut public_inputs,
         )
         .expect("grant exact availability permission to app only");
         apply_fixture_action(
-            &FixtureAction {
-                name: "grant_seiyaku_effect_permission".to_owned(),
-                args: vec![availability_permission_expr(&controller)],
-            },
+            &fixture_action(
+                "grant_seiyaku_effect_permission",
+                vec![availability_permission_expr(&controller)],
+            ),
             &mut host,
             &mut public_inputs,
         )
@@ -4289,10 +4236,10 @@ mod tests {
         );
 
         apply_fixture_action(
-            &FixtureAction {
-                name: "grant_seiyaku_effect_permission".to_owned(),
-                args: vec![availability_permission_expr(&target)],
-            },
+            &fixture_action(
+                "grant_seiyaku_effect_permission",
+                vec![availability_permission_expr(&target)],
+            ),
             &mut host,
             &mut public_inputs,
         )
@@ -4315,13 +4262,13 @@ mod tests {
         assert_eq!(observed_authority, controller);
 
         apply_fixture_action(
-            &FixtureAction {
-                name: "grant_seiyaku_effect_permission".to_owned(),
-                args: vec![scoped_permission_expr(
+            &fixture_action(
+                "grant_seiyaku_effect_permission",
+                vec![scoped_permission_expr(
                     "CanSetAssetTransferDailyLimit",
                     "hbl",
                 )],
-            },
+            ),
             &mut host,
             &mut public_inputs,
         )
@@ -4364,10 +4311,10 @@ mod tests {
         );
 
         apply_fixture_action(
-            &FixtureAction {
-                name: "grant_seiyaku_effect_permission".to_owned(),
-                args: vec![exact_holding_permission_expr(&target)],
-            },
+            &fixture_action(
+                "grant_seiyaku_effect_permission",
+                vec![exact_holding_permission_expr(&target)],
+            ),
             &mut host,
             &mut public_inputs,
         )
@@ -4412,27 +4359,19 @@ mod tests {
                 .public_key()
                 .clone(),
         );
-        let mut host = KotoTestHost::new(
-            WsvHost::new_with_subject(
-                MockWorldStateView::default(),
-                caller.clone(),
-                HashMap::new(),
-            ),
-            None,
-            HashMap::new(),
-        );
+        let mut host = fixture_host(caller.clone());
         host.register_actor("merchant".to_owned(), caller.clone())
             .expect("register merchant actor");
         host.register_actor("other".to_owned(), other)
             .expect("register other actor");
         let mut public_inputs = BTreeMap::new();
-        let registration = FixtureAction {
-            name: "register_account_alias".to_owned(),
-            args: vec![
+        let registration = fixture_action(
+            "register_account_alias",
+            vec![
                 Expr::String("merchant@hbl.sbp".to_owned()),
                 Expr::String("merchant".to_owned()),
             ],
-        };
+        );
         apply_fixture_action(&registration, &mut host, &mut public_inputs)
             .expect("register canonical domain-scoped account alias");
 
@@ -4456,13 +4395,13 @@ mod tests {
             .expect_err("duplicate alias registration must fail");
         assert!(duplicate.contains("duplicate account alias registration"));
         let conflict = apply_fixture_action(
-            &FixtureAction {
-                name: "register_account_alias".to_owned(),
-                args: vec![
+            &fixture_action(
+                "register_account_alias",
+                vec![
                     Expr::String("merchant@hbl.sbp".to_owned()),
                     Expr::String("other".to_owned()),
                 ],
-            },
+            ),
             &mut host,
             &mut public_inputs,
         )
@@ -4479,13 +4418,13 @@ mod tests {
             "merchant@sbp ",
         ] {
             let error = apply_fixture_action(
-                &FixtureAction {
-                    name: "register_account_alias".to_owned(),
-                    args: vec![
+                &fixture_action(
+                    "register_account_alias",
+                    vec![
                         Expr::String(alias.to_owned()),
                         Expr::String("merchant".to_owned()),
                     ],
-                },
+                ),
                 &mut host,
                 &mut public_inputs,
             )
@@ -4508,14 +4447,8 @@ mod tests {
             .expect_err("invalid mintability should fail");
         assert!(err.contains("unsupported mintability"));
 
-        let err = expect_arg_count(
-            &FixtureAction {
-                name: "caller".to_string(),
-                args: Vec::new(),
-            },
-            1,
-        )
-        .expect_err("wrong arg count should fail");
+        let err = expect_arg_count(&fixture_action("caller", Vec::new()), 1)
+            .expect_err("wrong arg count should fail");
         assert!(err.contains("expects 1 arguments"));
     }
 

@@ -17,105 +17,45 @@ use iroha_crypto::{
 };
 #[cfg(feature = "json")]
 use iroha_data_model::soracloud::SoraInrouManifestV1;
-use iroha_data_model::soracloud::SoracloudManifestError;
-use iroha_data_model::{
-    Decode, Encode,
-    soracloud::{
-        AGENT_APARTMENT_MANIFEST_VERSION_V1, AgentApartmentManifestV1, AgentSpendLimitV1,
-        AgentToolCapabilityV1, AgentUpgradePolicyV1, BfvRefreshTranscriptModeV1,
-        CIPHERTEXT_QUERY_PROOF_VERSION_V1, CIPHERTEXT_QUERY_RESPONSE_VERSION_V1,
-        CIPHERTEXT_QUERY_SPEC_VERSION_V1, CIPHERTEXT_STATE_RECORD_VERSION_V1,
-        CiphertextInclusionProofV1, CiphertextQueryMetadataLevelV1, CiphertextQueryResponseV1,
-        CiphertextQueryResultItemV1, CiphertextQuerySpecV1, CiphertextStateMetadataV1,
-        CiphertextStateRecordV1, DECRYPTION_AUTHORITY_POLICY_VERSION_V1,
-        DECRYPTION_REQUEST_VERSION_V1, DecryptionAuthorityModeV1, DecryptionAuthorityPolicyV1,
-        DecryptionRequestV1, FHE_EXECUTION_POLICY_VERSION_V1, FHE_GOVERNANCE_BUNDLE_VERSION_V1,
-        FHE_JOB_SPEC_VERSION_V1, FHE_PARAM_SET_VERSION_V1, FheDeterministicRoundingModeV1,
-        FheExecutionPolicyV1, FheGovernanceBundleV1, FheJobInputRefV1, FheJobOperationV1,
-        FheJobSpecV1, FheParamLifecycleV1, FheParamSetV1, FheSchemeV1, SECRET_ENVELOPE_VERSION_V1,
-        SORA_CONTAINER_MANIFEST_VERSION_V1, SORA_DEPLOYMENT_BUNDLE_VERSION_V1,
-        SORA_SERVICE_MANIFEST_VERSION_V1, SORA_STATE_BINDING_VERSION_V1, SORACLOUD_XOR_SCALE,
-        SecretEnvelopeEncryptionV1, SecretEnvelopeV1, SoraArtifactKindV1, SoraArtifactRefV1,
-        SoraCapabilityPolicyV1, SoraCertifiedResponsePolicyV1, SoraConfigExportTargetV1,
-        SoraConfigExportV1, SoraContainerManifestRefV1, SoraContainerManifestV1,
-        SoraContainerRuntimeV1, SoraDeploymentBundleV1, SoraLeaseVolumeBindingV1,
-        SoraLeaseVolumeKindV1, SoraLifecycleHooksV1, SoraMailboxContractV1,
-        SoraNetworkAllowlistEntryV1, SoraNetworkPolicyV1, SoraResourceLimitsV1,
-        SoraRolloutPolicyV1, SoraRouteTargetV1, SoraRouteVisibilityV1, SoraServiceExecutionPlaneV1,
-        SoraServiceHandlerClassV1, SoraServiceHandlerV1, SoraServiceManifestV1, SoraStateBindingV1,
-        SoraStateEncryptionV1, SoraStateMutabilityV1, SoraStateScopeV1, SoraTlsModeV1,
-    },
-    sorafs::pin_registry::StorageClass,
-};
+use iroha_data_model::{Decode, Encode, soracloud::*, sorafs::pin_registry::StorageClass};
 use iroha_primitives::numeric::{Numeric, Quantity};
 #[cfg(feature = "json")]
 use norito::json::{self, FastJsonWrite, JsonDeserialize, JsonSerialize};
 
-const CONTAINER_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/soracloud/sora_container_manifest_v1.json"
-));
-const SERVICE_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/soracloud/sora_service_manifest_v1.json"
-));
-const STATE_BINDING_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/soracloud/sora_state_binding_v1.json"
-));
-const DEPLOYMENT_BUNDLE_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/soracloud/sora_deployment_bundle_v1.json"
-));
-const AGENT_APARTMENT_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/soracloud/agent_apartment_manifest_v1.json"
-));
-const FHE_PARAM_SET_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/soracloud/fhe_param_set_v1.json"
-));
-const FHE_EXECUTION_POLICY_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/soracloud/fhe_execution_policy_v1.json"
-));
+const CONTAINER_FIXTURE: &str =
+    include_str!("../../../fixtures/soracloud/sora_container_manifest_v1.json");
+const SERVICE_FIXTURE: &str =
+    include_str!("../../../fixtures/soracloud/sora_service_manifest_v1.json");
+const STATE_BINDING_FIXTURE: &str =
+    include_str!("../../../fixtures/soracloud/sora_state_binding_v1.json");
+const DEPLOYMENT_BUNDLE_FIXTURE: &str =
+    include_str!("../../../fixtures/soracloud/sora_deployment_bundle_v1.json");
+const AGENT_APARTMENT_FIXTURE: &str =
+    include_str!("../../../fixtures/soracloud/agent_apartment_manifest_v1.json");
+const FHE_PARAM_SET_FIXTURE: &str =
+    include_str!("../../../fixtures/soracloud/fhe_param_set_v1.json");
+const FHE_EXECUTION_POLICY_FIXTURE: &str =
+    include_str!("../../../fixtures/soracloud/fhe_execution_policy_v1.json");
 
 fn xor_quantity_nanos(value: u128) -> Quantity {
     Quantity::from_canonical_numeric(Numeric::new(value, SORACLOUD_XOR_SCALE))
         .expect("u128 nano-XOR manifest fixture fits Quantity")
 }
-const FHE_GOVERNANCE_BUNDLE_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/soracloud/fhe_governance_bundle_v1.json"
-));
-const SECRET_ENVELOPE_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/soracloud/secret_envelope_v1.json"
-));
-const CIPHERTEXT_STATE_RECORD_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/soracloud/ciphertext_state_record_v1.json"
-));
-const FHE_JOB_SPEC_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/soracloud/fhe_job_spec_v1.json"
-));
-const DECRYPTION_AUTHORITY_POLICY_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/soracloud/decryption_authority_policy_v1.json"
-));
-const DECRYPTION_REQUEST_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/soracloud/decryption_request_v1.json"
-));
-const CIPHERTEXT_QUERY_SPEC_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/soracloud/ciphertext_query_spec_v1.json"
-));
-const CIPHERTEXT_QUERY_RESPONSE_FIXTURE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/soracloud/ciphertext_query_response_v1.json"
-));
+const FHE_GOVERNANCE_BUNDLE_FIXTURE: &str =
+    include_str!("../../../fixtures/soracloud/fhe_governance_bundle_v1.json");
+const SECRET_ENVELOPE_FIXTURE: &str =
+    include_str!("../../../fixtures/soracloud/secret_envelope_v1.json");
+const CIPHERTEXT_STATE_RECORD_FIXTURE: &str =
+    include_str!("../../../fixtures/soracloud/ciphertext_state_record_v1.json");
+const FHE_JOB_SPEC_FIXTURE: &str = include_str!("../../../fixtures/soracloud/fhe_job_spec_v1.json");
+const DECRYPTION_AUTHORITY_POLICY_FIXTURE: &str =
+    include_str!("../../../fixtures/soracloud/decryption_authority_policy_v1.json");
+const DECRYPTION_REQUEST_FIXTURE: &str =
+    include_str!("../../../fixtures/soracloud/decryption_request_v1.json");
+const CIPHERTEXT_QUERY_SPEC_FIXTURE: &str =
+    include_str!("../../../fixtures/soracloud/ciphertext_query_spec_v1.json");
+const CIPHERTEXT_QUERY_RESPONSE_FIXTURE: &str =
+    include_str!("../../../fixtures/soracloud/ciphertext_query_response_v1.json");
 
 fn sample_hash(seed: u8) -> Hash {
     let mut bytes = [0u8; 32];
@@ -328,29 +268,10 @@ fn expected_inrou_http_deployment_bundle() -> SoraDeploymentBundleV1 {
     let mut container = expected_container_manifest();
     container.runtime = SoraContainerRuntimeV1::Inrou;
     container.inrou = Some(
-        json::from_str::<SoraInrouManifestV1>(
-            r#"{
-              "schema_version": 1,
-              "guest_os": {
-                "guest_os": "DebianSlim",
-                "value": null
-              },
-              "guest_images": {
-                "x86_64": {
-                  "kernel_image_path": "/inrou/x86_64/vmlinux",
-                  "rootfs_image_path": "/inrou/x86_64/rootfs.ext4",
-                  "initrd_image_path": null
-                },
-                "aarch64": {
-                  "kernel_image_path": "/inrou/aarch64/vmlinux",
-                  "rootfs_image_path": "/inrou/aarch64/rootfs.ext4",
-                  "initrd_image_path": null
-                }
-              },
-              "bootstrap_user_data_path": null,
-              "ssh_authorized_keys": ["ssh-ed25519 test-key fixture"]
-            }"#,
-        )
+        json::from_str::<SoraInrouManifestV1>(concat!(
+            include_str!("fixtures/v1/soracloud-01.json"),
+            r#"            }"#
+        ))
         .expect("valid inrou manifest fixture"),
     );
     container.capabilities.network = SoraNetworkPolicyV1::Open;
@@ -682,6 +603,20 @@ where
     );
 }
 
+fn assert_invalid_field(error: SoracloudManifestError, expected_field: &'static str) {
+    assert!(matches!(
+        error,
+        SoracloudManifestError::InvalidField { field, .. } if field == expected_field
+    ));
+}
+
+fn assert_empty_field(error: SoracloudManifestError, expected_field: &'static str) {
+    assert!(matches!(
+        error,
+        SoracloudManifestError::EmptyField { field, .. } if field == expected_field
+    ));
+}
+
 #[cfg(feature = "json")]
 fn write_fixture<T: JsonSerialize>(path: &Path, value: &T) {
     let json = json::to_json_pretty(value).expect("serialize fixture");
@@ -725,13 +660,7 @@ fn state_binding_rejects_relative_key_prefix() {
         .validate()
         .expect_err("state binding key prefixes must be absolute");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "key_prefix",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "key_prefix");
 }
 
 #[test]
@@ -744,13 +673,7 @@ fn state_binding_rejects_item_limit_above_total_limit() {
         .validate()
         .expect_err("per-item state limit must not exceed total state limit");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "max_item_bytes",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "max_item_bytes");
 }
 
 #[test]
@@ -762,13 +685,7 @@ fn state_binding_rejects_plaintext_confidential_state() {
         .validate()
         .expect_err("confidential state must require ciphertext encryption");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "encryption",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "encryption");
 }
 
 #[cfg(feature = "json")]
@@ -901,29 +818,10 @@ fn container_manifest_fixture_rejects_inrou_metadata_for_ivm_runtime() {
     let mut value: json::Value =
         json::from_str(CONTAINER_FIXTURE).expect("fixture must decode as JSON value");
     let object = value.as_object_mut().expect("fixture root must be object");
-    let inrou: json::Value = json::from_str(
-        r#"{
-          "schema_version": 1,
-          "guest_os": {
-            "guest_os": "DebianSlim",
-            "value": null
-          },
-          "guest_images": {
-            "x86_64": {
-              "kernel_image_path": "/inrou/x86_64/vmlinux",
-              "rootfs_image_path": "/inrou/x86_64/rootfs.ext4",
-              "initrd_image_path": null
-            },
-            "aarch64": {
-              "kernel_image_path": "/inrou/aarch64/vmlinux",
-              "rootfs_image_path": "/inrou/aarch64/rootfs.ext4",
-              "initrd_image_path": null
-            }
-          },
-          "bootstrap_user_data_path": null,
-          "ssh_authorized_keys": ["ssh-ed25519 test-key fixture"]
-        }"#,
-    )
+    let inrou: json::Value = json::from_str(concat!(
+        include_str!("fixtures/v1/soracloud-02.json"),
+        r#"        }"#
+    ))
     .expect("inrou JSON must decode");
     assert!(
         object.insert("inrou".to_string(), inrou).is_some(),
@@ -936,10 +834,7 @@ fn container_manifest_fixture_rejects_inrou_metadata_for_ivm_runtime() {
         .validate()
         .expect_err("Ivm containers must reject Inrou metadata");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField { field: "inrou", .. }
-    ));
+    assert_invalid_field(error, "inrou");
 }
 
 #[cfg(feature = "json")]
@@ -961,10 +856,7 @@ fn container_manifest_fixture_rejects_inrou_runtime_without_metadata() {
         .validate()
         .expect_err("Inrou containers must require explicit metadata");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField { field: "inrou", .. }
-    ));
+    assert_invalid_field(error, "inrou");
 }
 
 #[test]
@@ -996,13 +888,7 @@ fn container_manifest_rejects_duplicate_required_config_names() {
         .validate()
         .expect_err("duplicate required config names must fail validation");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "required_config_names",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "required_config_names");
 }
 
 #[test]
@@ -1014,13 +900,7 @@ fn container_manifest_rejects_duplicate_required_secret_names() {
         .validate()
         .expect_err("duplicate required secret names must fail validation");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "required_secret_names",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "required_secret_names");
 }
 
 #[test]
@@ -1032,13 +912,7 @@ fn container_manifest_rejects_required_config_path_traversal() {
         .validate()
         .expect_err("required config names must reject traversal segments");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "required_config_names",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "required_config_names");
 }
 
 #[test]
@@ -1053,13 +927,7 @@ fn container_manifest_rejects_export_for_undeclared_required_config() {
         .validate()
         .expect_err("config exports must reference declared required configs");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "config_exports",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "config_exports");
 }
 
 #[test]
@@ -1082,13 +950,7 @@ fn container_manifest_rejects_duplicate_config_export_env_targets() {
         .validate()
         .expect_err("duplicate config export env targets must fail validation");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "config_exports",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "config_exports");
 }
 
 #[test]
@@ -1104,13 +966,7 @@ fn container_manifest_rejects_invalid_config_export_env_target() {
         .validate()
         .expect_err("config export env targets must start with a valid character");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "config_exports",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "config_exports");
 }
 
 #[test]
@@ -1126,13 +982,7 @@ fn container_manifest_rejects_invalid_config_export_file_target() {
         .validate()
         .expect_err("config export file targets must reject traversal segments");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "config_exports",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "config_exports");
 }
 
 #[test]
@@ -1155,13 +1005,7 @@ fn container_manifest_rejects_duplicate_config_export_file_targets() {
         .validate()
         .expect_err("duplicate config export file targets must fail validation");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "config_exports",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "config_exports");
 }
 
 #[test]
@@ -1173,13 +1017,7 @@ fn container_manifest_rejects_relative_healthcheck_path() {
         .validate()
         .expect_err("healthcheck paths must be absolute");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "lifecycle.healthcheck_path",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "lifecycle.healthcheck_path");
 }
 
 #[cfg(feature = "json")]
@@ -1235,13 +1073,7 @@ fn service_manifest_rejects_empty_service_version() {
         .validate()
         .expect_err("blank service versions must fail validation");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::EmptyField {
-            field: "service_version",
-            ..
-        }
-    ));
+    assert_empty_field(error, "service_version");
 }
 
 #[test]
@@ -1253,13 +1085,7 @@ fn service_manifest_rejects_rollout_canary_percent_over_100() {
         .validate()
         .expect_err("canary percent must be in range");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "rollout.canary_percent",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "rollout.canary_percent");
 }
 
 #[test]
@@ -1271,13 +1097,7 @@ fn service_manifest_rejects_empty_route_host() {
         .validate()
         .expect_err("blank route hosts must fail validation");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::EmptyField {
-            field: "route.host",
-            ..
-        }
-    ));
+    assert_empty_field(error, "route.host");
 }
 
 #[test]
@@ -1289,13 +1109,7 @@ fn service_manifest_rejects_relative_route_path_prefix() {
         .validate()
         .expect_err("route path prefixes must be absolute");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "route.path_prefix",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "route.path_prefix");
 }
 
 #[test]
@@ -1307,13 +1121,7 @@ fn service_manifest_rejects_deterministic_service_without_handlers() {
         .validate()
         .expect_err("deterministic services must declare handlers");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::EmptyField {
-            field: "handlers",
-            ..
-        }
-    ));
+    assert_empty_field(error, "handlers");
 }
 
 #[test]
@@ -1325,13 +1133,7 @@ fn service_manifest_rejects_blank_quota_class() {
         .validate()
         .expect_err("blank hosted-service quota classes must fail validation");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::EmptyField {
-            field: "quota_class",
-            ..
-        }
-    ));
+    assert_empty_field(error, "quota_class");
 }
 
 #[test]
@@ -1349,13 +1151,7 @@ fn service_manifest_rejects_deterministic_service_with_lease_volume() {
         .validate()
         .expect_err("deterministic services must not declare lease volumes");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "lease_volumes",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "lease_volumes");
 }
 
 #[test]
@@ -1397,13 +1193,7 @@ fn service_handler_rejects_empty_entrypoint() {
         .validate()
         .expect_err("handler entrypoints must not be blank");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::EmptyField {
-            field: "entrypoint",
-            ..
-        }
-    ));
+    assert_empty_field(error, "entrypoint");
 }
 
 #[test]
@@ -1415,13 +1205,7 @@ fn service_handler_rejects_relative_route_path() {
         .validate()
         .expect_err("handler route paths must be absolute");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "route_path",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "route_path");
 }
 
 #[test]
@@ -1433,13 +1217,7 @@ fn service_handler_rejects_uncertified_asset_handler() {
         .validate()
         .expect_err("asset handlers must use certified responses");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "certified_response",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "certified_response");
 }
 
 #[test]
@@ -1456,13 +1234,7 @@ fn service_handler_rejects_mailbox_on_query_handler() {
         .validate()
         .expect_err("query handlers must not declare mailboxes");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "mailbox",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "mailbox");
 }
 
 #[test]
@@ -1474,13 +1246,7 @@ fn service_handler_rejects_update_without_mailbox() {
         .validate()
         .expect_err("update handlers must declare mailbox contracts");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "mailbox",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "mailbox");
 }
 
 #[test]
@@ -1495,13 +1261,7 @@ fn mailbox_contract_rejects_tiny_message_limit() {
         .validate()
         .expect_err("mailbox messages must have a minimum payload budget");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "max_message_bytes",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "max_message_bytes");
 }
 
 #[test]
@@ -1513,13 +1273,7 @@ fn service_manifest_rejects_artifact_referencing_unknown_handler() {
         .validate()
         .expect_err("artifacts must reference declared handlers");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "artifacts.handler_name",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "artifacts.handler_name");
 }
 
 #[test]
@@ -1531,13 +1285,7 @@ fn artifact_ref_rejects_empty_path() {
         .validate()
         .expect_err("artifact paths must not be blank");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::EmptyField {
-            field: "artifact_path",
-            ..
-        }
-    ));
+    assert_empty_field(error, "artifact_path");
 }
 
 #[test]
@@ -1549,13 +1297,7 @@ fn artifact_ref_rejects_control_character_path() {
         .validate()
         .expect_err("artifact paths must reject control characters");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "artifact_path",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "artifact_path");
 }
 
 #[cfg(feature = "json")]
@@ -1617,13 +1359,7 @@ fn deployment_bundle_fixture_rejects_container_drift_without_reference_update() 
         .validate_for_admission()
         .expect_err("container drift must invalidate the embedded manifest reference");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "service.container.manifest_hash",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "service.container.manifest_hash");
 }
 
 #[cfg(feature = "json")]
@@ -1654,13 +1390,7 @@ fn deployment_bundle_fixture_rejects_public_route_without_healthcheck() {
         .validate_for_admission()
         .expect_err("public routes must require a healthcheck path");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "container.lifecycle.healthcheck_path",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "container.lifecycle.healthcheck_path");
 }
 
 #[test]
@@ -1673,13 +1403,7 @@ fn deployment_bundle_rejects_mutable_binding_without_state_write_capability() {
         .validate_for_admission()
         .expect_err("mutable state bindings require state-write capability");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "container.capabilities.allow_state_writes",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "container.capabilities.allow_state_writes");
 }
 
 #[test]
@@ -1695,13 +1419,7 @@ fn deployment_bundle_rejects_update_handler_without_state_write_capability() {
         .validate_for_admission()
         .expect_err("update handlers require state-write capability");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "container.capabilities.allow_state_writes",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "container.capabilities.allow_state_writes");
 }
 
 #[test]
@@ -1717,13 +1435,7 @@ fn deployment_bundle_rejects_http_service_with_ivm_runtime() {
         .validate_for_admission()
         .expect_err("HTTP services require Inrou runtime containers");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "container.runtime",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "container.runtime");
 }
 
 #[cfg(feature = "json")]
@@ -1749,13 +1461,7 @@ fn deployment_bundle_rejects_http_service_without_root_lease_volume() {
         .validate_for_admission()
         .expect_err("Inrou HTTP services require one persistent root volume");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "service.lease_volumes",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "service.lease_volumes");
 }
 
 #[cfg(feature = "json")]
@@ -1771,13 +1477,7 @@ fn deployment_bundle_rejects_http_service_without_shared_lease_volume() {
         .validate_for_admission()
         .expect_err("Inrou HTTP services require shared lease-backed storage");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "service.lease_volumes",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "service.lease_volumes");
 }
 
 #[cfg(feature = "json")]
@@ -1797,13 +1497,7 @@ fn deployment_bundle_rejects_inrou_http_service_without_ssh_key() {
         .validate_for_admission()
         .expect_err("Inrou HTTP services require SSH authorized keys");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "container.inrou.ssh_authorized_keys",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "container.inrou.ssh_authorized_keys");
 }
 
 #[cfg(feature = "json")]
@@ -1816,13 +1510,7 @@ fn deployment_bundle_rejects_http_service_replica_count_over_quota() {
         .validate_for_admission()
         .expect_err("HTTP service replicas must stay within quota class limits");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "service.replicas",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "service.replicas");
 }
 
 #[cfg(feature = "json")]
@@ -1836,13 +1524,7 @@ fn deployment_bundle_rejects_http_service_task_limit_over_quota() {
         .validate_for_admission()
         .expect_err("HTTP service resources must stay within quota class limits");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "container.resources.max_tasks",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "container.resources.max_tasks");
 }
 
 #[cfg(feature = "json")]
@@ -1861,13 +1543,7 @@ fn deployment_bundle_rejects_http_service_lease_bytes_over_quota() {
         .validate_for_admission()
         .expect_err("HTTP service lease storage must stay within quota class limits");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "service.lease_volumes",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "service.lease_volumes");
 }
 
 #[cfg(feature = "json")]
@@ -1882,13 +1558,7 @@ fn deployment_bundle_fixture_rejects_expected_schema_version_drift() {
         .validate_for_admission()
         .expect_err("container schema-version drift must fail admission");
 
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "container.expected_schema_version",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "container.expected_schema_version");
 }
 
 #[cfg(feature = "json")]
@@ -1983,13 +1653,7 @@ fn fhe_execution_policy_fixture_rejects_adversarial_bootstrap_digest_drift() {
     let error = decoded_missing_digest
         .validate()
         .expect_err("bootstrap-capable decoded fixture must reject missing proof digest");
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "bootstrap_key_zero_refresh_proof_statement_digest",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "bootstrap_key_zero_refresh_proof_statement_digest");
 
     let mut ambiguous_digest: json::Value =
         json::from_str(FHE_EXECUTION_POLICY_FIXTURE).expect("fixture must decode as JSON value");
@@ -2005,26 +1669,14 @@ fn fhe_execution_policy_fixture_rejects_adversarial_bootstrap_digest_drift() {
     let error = decoded_ambiguous_digest
         .validate()
         .expect_err("bootstrap policy must reject both proof statement digest classes");
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "full_bootstrap_material_proof_statement_digest",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "full_bootstrap_material_proof_statement_digest");
 
     let mut stale_digest = expected_fhe_execution_policy();
     stale_digest.max_bootstrap_count = 0;
     let error = stale_digest
         .validate()
         .expect_err("zero-bootstrap policies must reject stale proof digests");
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "bootstrap_key_zero_refresh_proof_statement_digest",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "bootstrap_key_zero_refresh_proof_statement_digest");
 
     let mut non_bootstrap_json: json::Value =
         json::from_str(FHE_EXECUTION_POLICY_FIXTURE).expect("fixture must decode as JSON value");
@@ -2062,13 +1714,7 @@ fn fhe_execution_policy_norito_rejects_adversarial_bootstrap_digest_drift_after_
     let error = decoded_missing_digest
         .validate_for_param_set(&param_set)
         .expect_err("binary-decoded bootstrap policy must reject missing proof digest");
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "bootstrap_key_zero_refresh_proof_statement_digest",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "bootstrap_key_zero_refresh_proof_statement_digest");
 
     let mut stale_digest = expected_fhe_execution_policy();
     stale_digest.max_bootstrap_count = 0;
@@ -2076,13 +1722,7 @@ fn fhe_execution_policy_norito_rejects_adversarial_bootstrap_digest_drift_after_
     let error = decoded_stale_digest
         .validate_for_param_set(&param_set)
         .expect_err("binary-decoded zero-bootstrap policy must reject stale proof digest");
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "bootstrap_key_zero_refresh_proof_statement_digest",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "bootstrap_key_zero_refresh_proof_statement_digest");
 
     let mut ambiguous_digest = expected_fhe_execution_policy();
     ambiguous_digest.full_bootstrap_material_proof_statement_digest = Some(sample_hash(201));
@@ -2090,13 +1730,7 @@ fn fhe_execution_policy_norito_rejects_adversarial_bootstrap_digest_drift_after_
     let error = decoded_ambiguous_digest
         .validate_for_param_set(&param_set)
         .expect_err("binary-decoded policy must reject both proof statement digest classes");
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "full_bootstrap_material_proof_statement_digest",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "full_bootstrap_material_proof_statement_digest");
 
     let mut non_bootstrap_policy = expected_fhe_execution_policy();
     non_bootstrap_policy.max_bootstrap_count = 0;
@@ -2147,13 +1781,7 @@ fn fhe_governance_bundle_fixture_rejects_adversarial_policy_digest_drift() {
     let error = decoded_missing_public_key_digest
         .validate_for_admission()
         .expect_err("production governance bundles must reject missing public-key proof digest");
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "public_key_proof_statement_digest",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "public_key_proof_statement_digest");
 
     let mut missing_digest: json::Value =
         json::from_str(FHE_GOVERNANCE_BUNDLE_FIXTURE).expect("fixture must decode as JSON value");
@@ -2175,13 +1803,7 @@ fn fhe_governance_bundle_fixture_rejects_adversarial_policy_digest_drift() {
     let error = decoded_missing_digest
         .validate_for_admission()
         .expect_err("bootstrap-capable nested policy must reject missing proof digest");
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "bootstrap_key_zero_refresh_proof_statement_digest",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "bootstrap_key_zero_refresh_proof_statement_digest");
 
     let mut ambiguous_digest: json::Value =
         json::from_str(FHE_GOVERNANCE_BUNDLE_FIXTURE).expect("fixture must decode as JSON value");
@@ -2201,26 +1823,14 @@ fn fhe_governance_bundle_fixture_rejects_adversarial_policy_digest_drift() {
     let error = decoded_ambiguous_digest
         .validate_for_admission()
         .expect_err("nested policy must reject both proof statement digest classes");
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "full_bootstrap_material_proof_statement_digest",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "full_bootstrap_material_proof_statement_digest");
 
     let mut stale_digest = expected_fhe_governance_bundle();
     stale_digest.execution_policy.max_bootstrap_count = 0;
     let error = stale_digest
         .validate_for_admission()
         .expect_err("zero-bootstrap nested policy must reject stale proof digest");
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "bootstrap_key_zero_refresh_proof_statement_digest",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "bootstrap_key_zero_refresh_proof_statement_digest");
 
     let mut non_bootstrap_json: json::Value =
         json::from_str(FHE_GOVERNANCE_BUNDLE_FIXTURE).expect("fixture must decode as JSON value");
@@ -2259,13 +1869,7 @@ fn fhe_governance_bundle_norito_rejects_adversarial_policy_digest_drift_after_de
     let error = decoded_missing_public_key_digest
         .validate_for_admission()
         .expect_err("binary-decoded governance bundle must reject missing public-key proof digest");
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "public_key_proof_statement_digest",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "public_key_proof_statement_digest");
 
     let mut missing_digest = expected_fhe_governance_bundle();
     missing_digest
@@ -2279,13 +1883,7 @@ fn fhe_governance_bundle_norito_rejects_adversarial_policy_digest_drift_after_de
     let error = decoded_missing_digest
         .validate_for_admission()
         .expect_err("binary-decoded bootstrap bundle must reject missing proof digest");
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "bootstrap_key_zero_refresh_proof_statement_digest",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "bootstrap_key_zero_refresh_proof_statement_digest");
 
     let mut stale_digest = expected_fhe_governance_bundle();
     stale_digest.execution_policy.max_bootstrap_count = 0;
@@ -2293,13 +1891,7 @@ fn fhe_governance_bundle_norito_rejects_adversarial_policy_digest_drift_after_de
     let error = decoded_stale_digest
         .validate_for_admission()
         .expect_err("binary-decoded zero-bootstrap bundle must reject stale proof digest");
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "bootstrap_key_zero_refresh_proof_statement_digest",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "bootstrap_key_zero_refresh_proof_statement_digest");
 
     let mut ambiguous_digest = expected_fhe_governance_bundle();
     ambiguous_digest
@@ -2310,13 +1902,7 @@ fn fhe_governance_bundle_norito_rejects_adversarial_policy_digest_drift_after_de
     let error = decoded_ambiguous_digest
         .validate_for_admission()
         .expect_err("binary-decoded nested policy must reject both proof statement digest classes");
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "full_bootstrap_material_proof_statement_digest",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "full_bootstrap_material_proof_statement_digest");
 
     let mut non_bootstrap_bundle = expected_fhe_governance_bundle();
     non_bootstrap_bundle.execution_policy.max_bootstrap_count = 0;
@@ -2356,13 +1942,7 @@ fn fhe_governance_bundle_fixture_rejects_adversarial_parameter_drift() {
     let error = wrong_policy_version
         .validate_for_admission()
         .expect_err("policy version drift must be rejected");
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "param_set_version",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "param_set_version");
 
     let mut wrong_chain = bundle.clone();
     wrong_chain.param_set.ciphertext_modulus_bits = vec![
@@ -2372,13 +1952,7 @@ fn fhe_governance_bundle_fixture_rejects_adversarial_parameter_drift() {
     let error = wrong_chain
         .validate_for_admission()
         .expect_err("ascending ciphertext modulus chains must be rejected");
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "ciphertext_modulus_bits",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "ciphertext_modulus_bits");
 
     let mut output_overflow = bundle.clone();
     output_overflow.execution_policy.max_output_ciphertexts =
@@ -2387,13 +1961,7 @@ fn fhe_governance_bundle_fixture_rejects_adversarial_parameter_drift() {
     let error = output_overflow
         .validate_for_admission()
         .expect_err("policy output-count overflow must be rejected");
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "max_output_ciphertexts",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "max_output_ciphertexts");
 
     let mut proposed_param_set = bundle.clone();
     proposed_param_set.param_set.lifecycle = FheParamLifecycleV1::Proposed;
@@ -2402,13 +1970,7 @@ fn fhe_governance_bundle_fixture_rejects_adversarial_parameter_drift() {
     let error = proposed_param_set
         .validate_for_admission()
         .expect_err("proposed parameter sets must not admit execution");
-    assert!(matches!(
-        error,
-        SoracloudManifestError::InvalidField {
-            field: "param_set.lifecycle",
-            ..
-        }
-    ));
+    assert_invalid_field(error, "param_set.lifecycle");
 }
 
 #[cfg(feature = "json")]

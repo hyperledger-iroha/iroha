@@ -1,0 +1,69 @@
+#!/bin/sh
+if [ -n "$MOCHI_KAGAMI_LOG" ]; then
+  printf 'args:%s\n' "$*" >> "$MOCHI_KAGAMI_LOG"
+fi
+case "$1" in
+  --version)
+    echo "kagami-stub iroha3"
+    exit 0
+    ;;
+  verify)
+    exit 0
+    ;;
+  genesis)
+    case "$2" in
+      generate)
+        cat <<'JSON'
+{manifest}
+JSON
+        exit 0
+        ;;
+      sign)
+        if [ "$MOCHI_KAGAMI_FAIL_SIGN" = "1" ]; then
+          echo "requested kagami sign failure" >&2
+          exit 23
+        fi
+        manifest_path="$3"
+        shift 3
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            --out-file)
+              out_file="$2"
+              shift 2
+              ;;
+            --bound-manifest-out)
+              bound_manifest_out="$2"
+              shift 2
+              ;;
+            --private-key-file)
+              private_key_file="$2"
+              shift 2
+              ;;
+            --config)
+              config_file="$2"
+              shift 2
+              ;;
+            *)
+              shift
+              ;;
+          esac
+        done
+        test -s "$private_key_file"
+        test -s "$config_file"
+        printf 'stub-signed-genesis' > "$out_file"
+        if [ "$bound_manifest_out" != "$manifest_path" ]; then
+          cp "$manifest_path" "$bound_manifest_out"
+        fi
+        exit 0
+        ;;
+      *)
+        echo "unsupported kagami genesis command: $2" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  *)
+    echo "unsupported kagami stub command: $1" >&2
+    exit 1
+    ;;
+esac

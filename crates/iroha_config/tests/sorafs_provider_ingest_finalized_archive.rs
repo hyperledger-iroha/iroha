@@ -49,17 +49,7 @@ fn native_signer_bindings() -> String {
             .to_i105_for_discriminant(defaults::common::CHAIN_DISCRIMINANT)
             .expect("test authority must encode as I105");
         let policy_digest_hex = hex::encode([seed; 32]);
-        format!(
-            r#"
-[sorafs.storage.native_transaction_signers.{role}]
-handle = "hsm://sorafs/{handle_role}/provider-ingest-primary"
-authority = "{authority}"
-algorithm = "ed25519"
-public_key_hex = "{public_key_hex}"
-revision = 1
-policy_digest_hex = "{policy_digest_hex}"
-"#
-        )
+        format!(include_str!("fixtures/v1/provider-01.toml"))
     })
     .collect::<Vec<_>>()
     .join("")
@@ -68,37 +58,7 @@ policy_digest_hex = "{policy_digest_hex}"
 fn enabled_overlay(archive_policy: &str) -> String {
     let native_signers = native_signer_bindings();
     format!(
-        r#"
-[sorafs.storage]
-enabled = true
-provider_id_hex = "{}"
-
-{native_signers}
-
-[sorafs.storage.provider_ingest_runtime]
-enabled = true
-authenticated_source_fetch_handle = "network.sorafs.authenticated-source.primary"
-authenticated_source_fetch_revision = 5
-authenticated_source_fetch_policy_digest_hex = "{}"
-completion_signer_resolver_handle = "hsm.sorafs.provider-completion.primary"
-completion_signer_resolver_revision = 6
-completion_signer_resolver_policy_digest_hex = "{}"
-completion_signer_handle = "pkcs11.sorafs.provider-completion.key-primary"
-completion_signer_adapter_revision = 3
-completion_signer_policy_id_hex = "{}"
-completion_signer_policy_revision = 1
-completion_signer_policy_digest_hex = "{}"
-completion_signer_algorithm = "ed25519"
-completion_signer_public_key_hex = "{}"
-checkpoint_store_handle = "sealed.sorafs.provider-ingest.primary"
-checkpoint_store_revision = 7
-checkpoint_store_policy_digest_hex = "{}"
-max_page_rows = 2
-max_pages_per_tick = 2
-
-[sorafs.storage.provider_ingest_runtime.finalized_archive]
-{archive_policy}
-"#,
+        include_str!("fixtures/v1/provider-02.toml"),
         "51".repeat(32),
         "b1".repeat(32),
         "b2".repeat(32),
@@ -110,17 +70,7 @@ max_pages_per_tick = 2
 }
 
 fn valid_archive_policy() -> &'static str {
-    r#"
-relative_root = "provider-ingest/finalized-v1"
-max_record_bytes = 8388608
-max_archive_entries = 1234
-max_total_bytes = 33554432
-max_providers_per_anchor = 4
-max_orders_per_provider = 4
-max_total_orders_per_anchor = 16
-max_page_rows = 2
-max_kura_tip_lag_blocks = 0
-"#
+    include_str!("fixtures/v1/provider-03.toml")
 }
 
 #[test]

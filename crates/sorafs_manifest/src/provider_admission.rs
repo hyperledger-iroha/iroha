@@ -1729,6 +1729,127 @@ mod tests {
         advert.signature.signature = key.sign(&payload).to_bytes().to_vec();
     }
 
+    fn unsigned_envelope(
+        proposal: ProviderAdmissionProposalV1,
+        advert_body: ProviderAdvertBodyV1,
+        issued_at: u64,
+        retention_epoch: u64,
+    ) -> ProviderAdmissionEnvelopeV1 {
+        let proposal_digest = compute_proposal_digest(&proposal).expect("digest");
+        let advert_body_digest = compute_advert_body_digest(&advert_body).expect("digest");
+        ProviderAdmissionEnvelopeV1 {
+            version: PROVIDER_ADMISSION_ENVELOPE_VERSION_V1,
+            proposal,
+            proposal_digest,
+            advert_body,
+            advert_body_digest,
+            issued_at,
+            retention_epoch,
+            council_signatures: Vec::new(),
+            notes: None,
+        }
+    }
+
+    fn unsigned_advert(
+        body: ProviderAdvertBodyV1,
+        issued_at: u64,
+        expires_at: u64,
+    ) -> ProviderAdvertV1 {
+        ProviderAdvertV1 {
+            version: PROVIDER_ADVERT_VERSION_V1,
+            issued_at,
+            expires_at,
+            body,
+            signature: AdvertSignature {
+                algorithm: SignatureAlgorithm::Ed25519,
+                public_key: Vec::new(),
+                signature: Vec::new(),
+            },
+            signature_strict: true,
+            allow_unknown_capabilities: false,
+        }
+    }
+
+    fn signed_provider_envelope_fixture(
+        provider_seed: [u8; 32],
+        council_seed: [u8; 32],
+        issued_at: u64,
+        retention_epoch: u64,
+    ) -> (ProviderAdmissionEnvelopeV1, ProviderAdmissionCouncilPolicy) {
+        let provider_key = SigningKey::from_bytes(&provider_seed);
+        let mut proposal = sample_proposal();
+        proposal.advert_key = *provider_key.verifying_key().as_bytes();
+        let advert_body = advert_body_from_proposal(&proposal);
+        let council_key = SigningKey::from_bytes(&council_seed);
+        let mut envelope = unsigned_envelope(proposal, advert_body, issued_at, retention_epoch);
+        sign_envelope(&mut envelope, &[&council_key]);
+        (envelope, council_policy(&[&council_key], 1))
+    }
+
+    fn signed_advert_record_fixture(
+        provider_seed: [u8; 32],
+        council_seed: [u8; 32],
+        advert_issued_at: u64,
+        advert_expires_at: u64,
+        envelope_issued_at: u64,
+        retention_epoch: u64,
+    ) -> (ProviderAdvertV1, AdmissionRecord) {
+        let provider_key = SigningKey::from_bytes(&provider_seed);
+        let mut proposal = sample_proposal();
+        proposal.advert_key = *provider_key.verifying_key().as_bytes();
+        let advert_body = advert_body_from_proposal(&proposal);
+        let mut advert = unsigned_advert(advert_body.clone(), advert_issued_at, advert_expires_at);
+        sign_advert(&provider_key, &mut advert);
+
+        let council_key = SigningKey::from_bytes(&council_seed);
+        let mut envelope =
+            unsigned_envelope(proposal, advert_body, envelope_issued_at, retention_epoch);
+        sign_envelope(&mut envelope, &[&council_key]);
+        let policy = council_policy(&[&council_key], 1);
+        let record = AdmissionRecord::new(envelope, &policy).expect("record");
+        (advert, record)
+    }
+
+    fn assert_signature_verification_error(error: ProviderAdmissionEnvelopeError) {
+        assert!(matches!(
+            error,
+            ProviderAdmissionEnvelopeError::Signature(
+                ProviderAdmissionSignatureError::Verification { .. }
+            )
+        ));
+    }
+
+    fn assert_untrusted_signer_error(error: ProviderAdmissionEnvelopeError) {
+        assert!(matches!(
+            error,
+            ProviderAdmissionEnvelopeError::Signature(
+                ProviderAdmissionSignatureError::UntrustedSigner { .. }
+            )
+        ));
+    }
+
+    fn assert_core_field_mismatch(
+        proposal: &ProviderAdmissionProposalV1,
+        advert: &ProviderAdvertBodyV1,
+        expected_field: &'static str,
+    ) {
+        assert!(matches!(
+            compare_core_fields(proposal, advert),
+            Err(ProviderAdmissionValidationError::FieldMismatch { field })
+                if field == expected_field
+        ));
+    }
+
+    fn assert_range_metadata_requires_capability(mut proposal: ProviderAdmissionProposalV1) {
+        proposal
+            .capabilities
+            .retain(|cap| cap.cap_type != CapabilityType::ChunkRangeFetch);
+        assert!(matches!(
+            proposal.validate(),
+            Err(ProviderAdmissionValidationError::RangeMetadataWithoutCapability)
+        ));
+    }
+
     #[test]
     fn admission_record_provenance_survives_clone_and_cannot_be_upgraded_by_renewal() {
         let council_key = SigningKey::from_bytes(&[0xA9; 32]);
@@ -1781,12 +1902,7 @@ mod tests {
         let proposal = sample_proposal();
         let mut advert = advert_body_from_proposal(&proposal);
         advert.stream_budget = None;
-        let err = compare_core_fields(&proposal, &advert).unwrap_err();
-        assert!(matches!(
-            err,
-            ProviderAdmissionValidationError::FieldMismatch { field }
-                if field == "stream_budget"
-        ));
+        assert_core_field_mismatch(&proposal, &advert, "stream_budget");
     }
 
     #[test]
@@ -1794,12 +1910,7 @@ mod tests {
         let proposal = sample_proposal();
         let mut advert = advert_body_from_proposal(&proposal);
         advert.transport_hints = None;
-        let err = compare_core_fields(&proposal, &advert).unwrap_err();
-        assert!(matches!(
-            err,
-            ProviderAdmissionValidationError::FieldMismatch { field }
-                if field == "transport_hints"
-        ));
+        assert_core_field_mismatch(&proposal, &advert, "transport_hints");
     }
 
     #[test]
@@ -1840,29 +1951,14 @@ mod tests {
 
     #[test]
     fn proposal_requires_range_capability_for_stream_budget() {
-        let mut proposal = sample_proposal();
-        proposal
-            .capabilities
-            .retain(|cap| cap.cap_type != CapabilityType::ChunkRangeFetch);
-        let err = proposal.validate().unwrap_err();
-        assert!(matches!(
-            err,
-            ProviderAdmissionValidationError::RangeMetadataWithoutCapability
-        ));
+        assert_range_metadata_requires_capability(sample_proposal());
     }
 
     #[test]
     fn proposal_requires_range_capability_for_transport_hints() {
         let mut proposal = sample_proposal();
         proposal.stream_budget = None;
-        proposal
-            .capabilities
-            .retain(|cap| cap.cap_type != CapabilityType::ChunkRangeFetch);
-        let err = proposal.validate().unwrap_err();
-        assert!(matches!(
-            err,
-            ProviderAdmissionValidationError::RangeMetadataWithoutCapability
-        ));
+        assert_range_metadata_requires_capability(proposal);
     }
 
     #[test]
@@ -1972,26 +2068,7 @@ mod tests {
 
     #[test]
     fn verify_envelope_accepts_valid_signature() {
-        let mut proposal = sample_proposal();
-        let provider_key = SigningKey::from_bytes(&[0x11; 32]);
-        proposal.advert_key = *provider_key.verifying_key().as_bytes();
-        let advert_body = advert_body_from_proposal(&proposal);
-        let advert_digest = compute_advert_body_digest(&advert_body).expect("digest");
-        let proposal_digest = compute_proposal_digest(&proposal).expect("digest");
-        let council_key = SigningKey::from_bytes(&[0x22; 32]);
-        let mut envelope = ProviderAdmissionEnvelopeV1 {
-            version: PROVIDER_ADMISSION_ENVELOPE_VERSION_V1,
-            proposal,
-            proposal_digest,
-            advert_body,
-            advert_body_digest: advert_digest,
-            issued_at: 100,
-            retention_epoch: 200,
-            council_signatures: Vec::new(),
-            notes: None,
-        };
-        sign_envelope(&mut envelope, &[&council_key]);
-        let policy = council_policy(&[&council_key], 1);
+        let (envelope, policy) = signed_provider_envelope_fixture([0x11; 32], [0x22; 32], 100, 200);
 
         let digest = verify_envelope(&envelope, &policy).expect("envelope verifies");
         assert_eq!(digest, envelope.advert_body_digest);
@@ -1999,68 +2076,22 @@ mod tests {
 
     #[test]
     fn verify_envelope_rejects_invalid_signature() {
-        let mut proposal = sample_proposal();
-        let provider_key = SigningKey::from_bytes(&[0x33; 32]);
-        proposal.advert_key = *provider_key.verifying_key().as_bytes();
-        let advert_body = advert_body_from_proposal(&proposal);
-        let advert_digest = compute_advert_body_digest(&advert_body).expect("digest");
-        let proposal_digest = compute_proposal_digest(&proposal).expect("digest");
-        let council_key = SigningKey::from_bytes(&[0x44; 32]);
-        let mut envelope = ProviderAdmissionEnvelopeV1 {
-            version: PROVIDER_ADMISSION_ENVELOPE_VERSION_V1,
-            proposal,
-            proposal_digest,
-            advert_body,
-            advert_body_digest: advert_digest,
-            issued_at: 50,
-            retention_epoch: 150,
-            council_signatures: Vec::new(),
-            notes: None,
-        };
-        sign_envelope(&mut envelope, &[&council_key]);
+        let (mut envelope, policy) =
+            signed_provider_envelope_fixture([0x33; 32], [0x44; 32], 50, 150);
         envelope.council_signatures[0].signature[0] ^= 0x01;
-        let policy = council_policy(&[&council_key], 1);
 
         let err = verify_envelope(&envelope, &policy).unwrap_err();
-        assert!(matches!(
-            err,
-            ProviderAdmissionEnvelopeError::Signature(
-                ProviderAdmissionSignatureError::Verification { .. }
-            )
-        ));
+        assert_signature_verification_error(err);
     }
 
     #[test]
     fn verify_envelope_rejects_all_zero_signature_material() {
-        let mut proposal = sample_proposal();
-        let provider_key = SigningKey::from_bytes(&[0x33; 32]);
-        proposal.advert_key = *provider_key.verifying_key().as_bytes();
-        let advert_body = advert_body_from_proposal(&proposal);
-        let advert_digest = compute_advert_body_digest(&advert_body).expect("digest");
-        let proposal_digest = compute_proposal_digest(&proposal).expect("digest");
-        let council_key = SigningKey::from_bytes(&[0x44; 32]);
-        let mut envelope = ProviderAdmissionEnvelopeV1 {
-            version: PROVIDER_ADMISSION_ENVELOPE_VERSION_V1,
-            proposal,
-            proposal_digest,
-            advert_body,
-            advert_body_digest: advert_digest,
-            issued_at: 50,
-            retention_epoch: 150,
-            council_signatures: Vec::new(),
-            notes: None,
-        };
-        sign_envelope(&mut envelope, &[&council_key]);
+        let (mut envelope, policy) =
+            signed_provider_envelope_fixture([0x33; 32], [0x44; 32], 50, 150);
         envelope.council_signatures[0].signature.fill(0);
-        let policy = council_policy(&[&council_key], 1);
 
         let err = verify_envelope(&envelope, &policy).unwrap_err();
-        assert!(matches!(
-            err,
-            ProviderAdmissionEnvelopeError::Signature(
-                ProviderAdmissionSignatureError::Verification { .. }
-            )
-        ));
+        assert_signature_verification_error(err);
     }
 
     #[test]
@@ -2069,27 +2100,9 @@ mod tests {
             ("small-order", SMALL_ORDER_R, "small-order"),
             ("noncanonical", NONCANONICAL_R, "not a canonical"),
         ] {
-            let mut proposal = sample_proposal();
-            let provider_key = SigningKey::from_bytes(&[0x33; 32]);
-            proposal.advert_key = *provider_key.verifying_key().as_bytes();
-            let advert_body = advert_body_from_proposal(&proposal);
-            let advert_digest = compute_advert_body_digest(&advert_body).expect("digest");
-            let proposal_digest = compute_proposal_digest(&proposal).expect("digest");
-            let council_key = SigningKey::from_bytes(&[0x44; 32]);
-            let mut envelope = ProviderAdmissionEnvelopeV1 {
-                version: PROVIDER_ADMISSION_ENVELOPE_VERSION_V1,
-                proposal,
-                proposal_digest,
-                advert_body,
-                advert_body_digest: advert_digest,
-                issued_at: 50,
-                retention_epoch: 150,
-                council_signatures: Vec::new(),
-                notes: None,
-            };
-            sign_envelope(&mut envelope, &[&council_key]);
+            let (mut envelope, policy) =
+                signed_provider_envelope_fixture([0x33; 32], [0x44; 32], 50, 150);
             envelope.council_signatures[0].signature[..32].copy_from_slice(&replacement_r);
-            let policy = council_policy(&[&council_key], 1);
 
             let err = verify_envelope(&envelope, &policy).unwrap_err();
             assert!(
@@ -2143,12 +2156,7 @@ mod tests {
         let policy = council_policy(&[&trusted], 1);
 
         let error = verify_envelope(&envelope, &policy).unwrap_err();
-        assert!(matches!(
-            error,
-            ProviderAdmissionEnvelopeError::Signature(
-                ProviderAdmissionSignatureError::UntrustedSigner { .. }
-            )
-        ));
+        assert_untrusted_signer_error(error);
     }
 
     #[test]
@@ -2160,12 +2168,7 @@ mod tests {
         let policy = council_policy(&[&trusted_a, &trusted_b], 1);
 
         let error = verify_envelope(&envelope, &policy).unwrap_err();
-        assert!(matches!(
-            error,
-            ProviderAdmissionEnvelopeError::Signature(
-                ProviderAdmissionSignatureError::UntrustedSigner { .. }
-            )
-        ));
+        assert_untrusted_signer_error(error);
     }
 
     #[test]
@@ -2225,24 +2228,14 @@ mod tests {
         let mut extended_retention = envelope.clone();
         extended_retention.retention_epoch += 1;
         let error = verify_envelope(&extended_retention, &policy).unwrap_err();
-        assert!(matches!(
-            error,
-            ProviderAdmissionEnvelopeError::Signature(
-                ProviderAdmissionSignatureError::Verification { .. }
-            )
-        ));
+        assert_signature_verification_error(error);
 
         let mut rerouted = envelope;
         rerouted.advert_body.path_policy.min_guard_weight += 1;
         rerouted.advert_body_digest =
             compute_advert_body_digest(&rerouted.advert_body).expect("updated advert digest");
         let error = verify_envelope(&rerouted, &policy).unwrap_err();
-        assert!(matches!(
-            error,
-            ProviderAdmissionEnvelopeError::Signature(
-                ProviderAdmissionSignatureError::Verification { .. }
-            )
-        ));
+        assert_signature_verification_error(error);
     }
 
     #[test]
@@ -2255,12 +2248,7 @@ mod tests {
 
         let rotated_policy = council_policy(&[&replacement], 1);
         let error = verify_envelope(&old_envelope, &rotated_policy).unwrap_err();
-        assert!(matches!(
-            error,
-            ProviderAdmissionEnvelopeError::Signature(
-                ProviderAdmissionSignatureError::UntrustedSigner { .. }
-            )
-        ));
+        assert_untrusted_signer_error(error);
 
         let replacement_envelope = signed_sample_envelope(&[&replacement]);
         verify_envelope(&replacement_envelope, &rotated_policy)
@@ -2287,41 +2275,7 @@ mod tests {
 
     #[test]
     fn verify_advert_against_record_succeeds() {
-        let mut proposal = sample_proposal();
-        let provider_key = SigningKey::from_bytes(&[0x55; 32]);
-        proposal.advert_key = *provider_key.verifying_key().as_bytes();
-        let advert_body = advert_body_from_proposal(&proposal);
-        let mut advert = ProviderAdvertV1 {
-            version: PROVIDER_ADVERT_VERSION_V1,
-            issued_at: 10,
-            expires_at: 40,
-            body: advert_body.clone(),
-            signature: AdvertSignature {
-                algorithm: SignatureAlgorithm::Ed25519,
-                public_key: Vec::new(),
-                signature: Vec::new(),
-            },
-            signature_strict: true,
-            allow_unknown_capabilities: false,
-        };
-        sign_advert(&provider_key, &mut advert);
-        let proposal_digest = compute_proposal_digest(&proposal).expect("digest");
-        let advert_digest = compute_advert_body_digest(&advert_body).expect("digest");
-        let council_key = SigningKey::from_bytes(&[0x66; 32]);
-        let mut envelope = ProviderAdmissionEnvelopeV1 {
-            version: PROVIDER_ADMISSION_ENVELOPE_VERSION_V1,
-            proposal,
-            proposal_digest,
-            advert_body,
-            advert_body_digest: advert_digest,
-            issued_at: 5,
-            retention_epoch: 50,
-            council_signatures: Vec::new(),
-            notes: None,
-        };
-        sign_envelope(&mut envelope, &[&council_key]);
-        let policy = council_policy(&[&council_key], 1);
-        let record = AdmissionRecord::new(envelope, &policy).expect("record");
+        let (advert, record) = signed_advert_record_fixture([0x55; 32], [0x66; 32], 10, 40, 5, 50);
 
         advert
             .verify_signature()
@@ -2331,41 +2285,8 @@ mod tests {
 
     #[test]
     fn verify_advert_against_record_detects_key_mismatch() {
-        let mut proposal = sample_proposal();
-        let provider_key = SigningKey::from_bytes(&[0x77; 32]);
-        proposal.advert_key = *provider_key.verifying_key().as_bytes();
-        let advert_body = advert_body_from_proposal(&proposal);
-        let mut advert = ProviderAdvertV1 {
-            version: PROVIDER_ADVERT_VERSION_V1,
-            issued_at: 20,
-            expires_at: 60,
-            body: advert_body.clone(),
-            signature: AdvertSignature {
-                algorithm: SignatureAlgorithm::Ed25519,
-                public_key: Vec::new(),
-                signature: Vec::new(),
-            },
-            signature_strict: true,
-            allow_unknown_capabilities: false,
-        };
-        sign_advert(&provider_key, &mut advert);
-        let proposal_digest = compute_proposal_digest(&proposal).expect("digest");
-        let advert_digest = compute_advert_body_digest(&advert_body).expect("digest");
-        let council_key = SigningKey::from_bytes(&[0x88; 32]);
-        let mut envelope = ProviderAdmissionEnvelopeV1 {
-            version: PROVIDER_ADMISSION_ENVELOPE_VERSION_V1,
-            proposal,
-            proposal_digest,
-            advert_body,
-            advert_body_digest: advert_digest,
-            issued_at: 15,
-            retention_epoch: 55,
-            council_signatures: Vec::new(),
-            notes: None,
-        };
-        sign_envelope(&mut envelope, &[&council_key]);
-        let policy = council_policy(&[&council_key], 1);
-        let record = AdmissionRecord::new(envelope, &policy).expect("record");
+        let (mut advert, record) =
+            signed_advert_record_fixture([0x77; 32], [0x88; 32], 20, 60, 15, 55);
 
         advert.signature.public_key[0] ^= 0xFF;
         let err = verify_advert_against_record(&advert, &record).unwrap_err();
@@ -2381,19 +2302,8 @@ mod tests {
 
         let base_proposal = sample_proposal();
         let base_advert = advert_body_from_proposal(&base_proposal);
-        let base_proposal_digest = compute_proposal_digest(&base_proposal).expect("digest");
-        let base_advert_digest = compute_advert_body_digest(&base_advert).expect("digest");
-        let mut base_envelope = ProviderAdmissionEnvelopeV1 {
-            version: PROVIDER_ADMISSION_ENVELOPE_VERSION_V1,
-            proposal: base_proposal.clone(),
-            proposal_digest: base_proposal_digest,
-            advert_body: base_advert.clone(),
-            advert_body_digest: base_advert_digest,
-            issued_at: 100,
-            retention_epoch: 500,
-            council_signatures: Vec::new(),
-            notes: None,
-        };
+        let mut base_envelope =
+            unsigned_envelope(base_proposal.clone(), base_advert.clone(), 100, 500);
         sign_envelope(&mut base_envelope, &[&council_key]);
         let policy = council_policy(&[&council_key], 1);
         let record = AdmissionRecord::new(base_envelope.clone(), &policy).expect("record");
@@ -2474,19 +2384,7 @@ mod tests {
         };
         base_proposal.capabilities.push(extra_capability.clone());
         base_advert.capabilities.push(extra_capability);
-        let base_proposal_digest = compute_proposal_digest(&base_proposal).expect("digest");
-        let base_advert_digest = compute_advert_body_digest(&base_advert).expect("digest");
-        let mut base_envelope = ProviderAdmissionEnvelopeV1 {
-            version: PROVIDER_ADMISSION_ENVELOPE_VERSION_V1,
-            proposal: base_proposal,
-            proposal_digest: base_proposal_digest,
-            advert_body: base_advert.clone(),
-            advert_body_digest: base_advert_digest,
-            issued_at: 1,
-            retention_epoch: 10,
-            council_signatures: Vec::new(),
-            notes: None,
-        };
+        let mut base_envelope = unsigned_envelope(base_proposal, base_advert.clone(), 1, 10);
         sign_envelope(&mut base_envelope, &[&council_key]);
         let policy = council_policy(&[&council_key], 1);
         let record = AdmissionRecord::new(base_envelope.clone(), &policy).expect("record");
@@ -2607,19 +2505,7 @@ mod tests {
         let council_key = SigningKey::from_bytes(&[0x65; 32]);
         let proposal = sample_proposal();
         let advert = advert_body_from_proposal(&proposal);
-        let proposal_digest = compute_proposal_digest(&proposal).expect("digest");
-        let advert_digest = compute_advert_body_digest(&advert).expect("digest");
-        let mut envelope = ProviderAdmissionEnvelopeV1 {
-            version: PROVIDER_ADMISSION_ENVELOPE_VERSION_V1,
-            proposal,
-            proposal_digest,
-            advert_body: advert,
-            advert_body_digest: advert_digest,
-            issued_at: 1,
-            retention_epoch: 5,
-            council_signatures: Vec::new(),
-            notes: None,
-        };
+        let mut envelope = unsigned_envelope(proposal, advert, 1, 5);
         sign_envelope(&mut envelope, &[&council_key]);
         let policy = council_policy(&[&council_key], 1);
         let record = AdmissionRecord::new(envelope, &policy).expect("record");

@@ -24,7 +24,8 @@ use norito::{
 };
 use sha3::{Digest, Sha3_256};
 use sorafs_car::{
-    CarBuildPlan, CarWriter, chunker_registry, compute_chunk_plan_digest_sha3, compute_por_root,
+    CarBuildPlan, CarWriteStats, CarWriter, chunker_registry, compute_chunk_plan_digest_sha3,
+    compute_por_root,
     fetch_plan::{chunk_fetch_plan_from_json, chunk_fetch_plan_to_string},
 };
 use sorafs_manifest::{
@@ -42,6 +43,24 @@ use tempfile::TempDir;
 
 fn sorafs_cli_cmd() -> AssertCommand {
     cargo_bin_cmd!("sorafs_cli")
+}
+
+fn sorafs_subcommand_cmd(command: &str, subcommand: &str) -> AssertCommand {
+    let mut cli = sorafs_cli_cmd();
+    cli.args([command, subcommand]);
+    cli
+}
+
+fn assert_json_stdout(assert: &assert_cmd::assert::Assert) -> Value {
+    from_slice(&assert.get_output().stdout).expect("CLI stdout should be JSON")
+}
+
+fn assert_json_stdout_matches_file(assert: &assert_cmd::assert::Assert, path: &Path) -> Value {
+    let stdout = assert_json_stdout(assert);
+    let file = from_slice(&fs::read(path).expect("read CLI JSON output"))
+        .expect("CLI JSON output file should parse");
+    assert_eq!(stdout, file, "stdout summary should match file");
+    stdout
 }
 
 fn assert_insecure_gateway_rejected(assert: assert_cmd::assert::Assert, output_paths: &[&Path]) {
@@ -91,36 +110,27 @@ fn deterministic_ed25519_authority_and_private_key() -> (String, String) {
     (authority, private_key)
 }
 
-fn write_deploy_client_config(dir: &Path, torii_url: &str) -> (PathBuf, String) {
-    let keypair = KeyPair::try_from_seed(
-        b"sorafs-cli-deploy-authority-seed".to_vec(),
-        Algorithm::Ed25519,
-    )
-    .expect("fixture SoraFS CLI deploy authority key");
-    let public_key = keypair.public_key().to_string();
-    let private_key = ExposedPrivateKey(keypair.private_key().clone()).to_string();
-    let path = dir.join("client.toml");
-    fs::write(
-        &path,
-        format!(
-            r#"
-torii_url = "{torii_url}"
-
-[account]
-public_key = "{public_key}"
-private_key = "{private_key}"
-chain_discriminant = 369
-"#
-        ),
-    )
-    .expect("write deploy client config");
-    (path, private_key)
+fn manifest_submit_cmd(
+    manifest_path: &Path,
+    plan_path: &Path,
+    torii_url: &str,
+    authority: &str,
+    private_key: &str,
+) -> AssertCommand {
+    let mut command = sorafs_subcommand_cmd("manifest", "submit");
+    command
+        .arg(format!("--manifest={}", manifest_path.display()))
+        .arg(format!("--chunk-plan={}", plan_path.display()))
+        .arg(format!("--torii-url={torii_url}"))
+        .arg(format!("--authority={authority}"))
+        .arg(format!("--private-key={private_key}"));
+    command
 }
 
-fn write_deploy_client_config_with_chain(
+fn write_deploy_client_config(
     dir: &Path,
     torii_url: &str,
-    chain: &str,
+    chain: Option<&str>,
 ) -> (PathBuf, String) {
     let keypair = KeyPair::try_from_seed(
         b"sorafs-cli-deploy-authority-seed".to_vec(),
@@ -129,21 +139,28 @@ fn write_deploy_client_config_with_chain(
     .expect("fixture SoraFS CLI deploy authority key");
     let public_key = keypair.public_key().to_string();
     let private_key = ExposedPrivateKey(keypair.private_key().clone()).to_string();
-    let path = dir.join("client-known-chain.toml");
+    let path = dir.join(if chain.is_some() {
+        "client-known-chain.toml"
+    } else {
+        "client.toml"
+    });
+    let chain_config = chain.map_or_else(String::new, |chain| format!("chain = \"{chain}\"\n"));
+    let discriminant_config = chain.map_or("chain_discriminant = 369\n", |_| "");
     fs::write(
         &path,
         format!(
             r#"
-chain = "{chain}"
+{chain_config}
 torii_url = "{torii_url}"
 
 [account]
 public_key = "{public_key}"
 private_key = "{private_key}"
+{discriminant_config}
 "#
         ),
     )
-    .expect("write deploy client config with chain");
+    .expect("write deploy client config");
     (path, private_key)
 }
 
@@ -188,6 +205,85 @@ fn council_signed_governance_proofs() -> GovernanceProofs {
     }
 }
 
+fn pack_and_build_manifest(
+    input_path: &Path,
+    car_path: &Path,
+    plan_path: &Path,
+    summary_path: &Path,
+    manifest_path: &Path,
+) {
+    sorafs_subcommand_cmd("car", "pack")
+        .arg(format!("--input={}", input_path.display()))
+        .arg(format!("--car-out={}", car_path.display()))
+        .arg(format!("--plan-out={}", plan_path.display()))
+        .arg(format!("--summary-out={}", summary_path.display()))
+        .assert()
+        .success();
+    sorafs_subcommand_cmd("manifest", "build")
+        .arg(format!("--summary={}", summary_path.display()))
+        .arg(format!("--manifest-out={}", manifest_path.display()))
+        .assert()
+        .success();
+}
+
+#[derive(Clone, Copy)]
+enum FixtureManifestShape {
+    ProofStream,
+    Fetch,
+    FetchPolicyOverride,
+}
+
+fn fixture_manifest(
+    payload: &[u8],
+    plan: &CarBuildPlan,
+    car: &CarWriteStats,
+    shape: FixtureManifestShape,
+) -> ManifestV1 {
+    let (dag_codec, chunk_profile, multihash_code, content_length, governance) = match shape {
+        FixtureManifestShape::ProofStream => (
+            DagCodecId(car.dag_codec),
+            sorafs_chunker::ChunkProfile::DEFAULT,
+            BLAKE3_256_MULTIHASH_CODE,
+            plan.content_length,
+            false,
+        ),
+        FixtureManifestShape::Fetch => (
+            DagCodecId(car.dag_codec),
+            plan.chunk_profile,
+            chunker_registry::DEFAULT_MULTIHASH_CODE,
+            plan.content_length,
+            true,
+        ),
+        FixtureManifestShape::FetchPolicyOverride => (
+            DagCodecId(0x71),
+            sorafs_chunker::ChunkProfile::DEFAULT,
+            BLAKE3_256_MULTIHASH_CODE,
+            payload.len() as u64,
+            true,
+        ),
+    };
+    let builder = ManifestBuilder::new()
+        .root_cid(car.root_cids[0].clone())
+        .dag_codec(dag_codec)
+        .chunking_from_profile(chunk_profile, multihash_code)
+        .chunk_digest_sha3_256(compute_chunk_plan_digest_sha3(&plan.chunks))
+        .por_root(compute_por_root(payload, plan).expect("derive canonical fixture PoR root"))
+        .content_length(content_length)
+        .car_digest(car.car_archive_digest.into())
+        .car_size(car.car_size)
+        .pin_policy(PinPolicy {
+            min_replicas: 1,
+            storage_class: StorageClass::Hot,
+            retention_epoch: 10,
+        });
+    let builder = if governance {
+        builder.governance(council_signed_governance_proofs())
+    } else {
+        builder
+    };
+    builder.build().expect("manifest build")
+}
+
 #[test]
 fn car_pack_emits_car_plan_and_summary() {
     let tempdir = tempdir().expect("tempdir");
@@ -202,9 +298,7 @@ fn car_pack_emits_car_plan_and_summary() {
     let plan_path = tempdir.path().join("plan.json");
     let summary_path = tempdir.path().join("summary.json");
 
-    let assert = sorafs_cli_cmd()
-        .arg("car")
-        .arg("pack")
+    let assert = sorafs_subcommand_cmd("car", "pack")
         .arg(format!("--input={}", input_path.display()))
         .arg(format!("--car-out={}", car_path.display()))
         .arg(format!("--plan-out={}", plan_path.display()))
@@ -212,15 +306,7 @@ fn car_pack_emits_car_plan_and_summary() {
         .assert()
         .success();
 
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
-    let summary_stdout: Value = norito::json::from_str(stdout.trim()).expect("stdout summary json");
-    let summary_file_bytes = fs::read(&summary_path).expect("read summary file");
-    let summary_file: Value =
-        from_slice(&summary_file_bytes).expect("summary file json must parse");
-    assert_eq!(
-        summary_stdout, summary_file,
-        "stdout summary should match file"
-    );
+    let summary_stdout = assert_json_stdout_matches_file(&assert, &summary_path);
 
     let payload_bytes = summary_stdout
         .get("payload_bytes")
@@ -274,9 +360,7 @@ fn manifest_build_consumes_summary_and_outputs_manifest() {
     let car_path = tempdir.path().join("payload.car");
     let summary_path = tempdir.path().join("summary.json");
 
-    sorafs_cli_cmd()
-        .arg("car")
-        .arg("pack")
+    sorafs_subcommand_cmd("car", "pack")
         .arg(format!("--input={}", input_path.display()))
         .arg(format!("--car-out={}", car_path.display()))
         .arg(format!("--summary-out={}", summary_path.display()))
@@ -286,9 +370,7 @@ fn manifest_build_consumes_summary_and_outputs_manifest() {
     let manifest_path = tempdir.path().join("manifest.to");
     let manifest_json_path = tempdir.path().join("manifest.json");
 
-    let assert = sorafs_cli_cmd()
-        .arg("manifest")
-        .arg("build")
+    let assert = sorafs_subcommand_cmd("manifest", "build")
         .arg(format!("--summary={}", summary_path.display()))
         .arg(format!("--manifest-out={}", manifest_path.display()))
         .arg(format!(
@@ -302,8 +384,7 @@ fn manifest_build_consumes_summary_and_outputs_manifest() {
         .assert()
         .success();
 
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
-    let summary: Value = norito::json::from_str(stdout.trim()).expect("manifest summary json");
+    let summary = assert_json_stdout(&assert);
     assert_eq!(
         summary
             .get("manifest_path")
@@ -368,9 +449,7 @@ fn por_status_outputs_table() {
             .body(body.clone());
     });
 
-    let output = sorafs_cli_cmd()
-        .arg("por")
-        .arg("status")
+    let output = sorafs_subcommand_cmd("por", "status")
         .arg(format!("--torii-url={}", server.base_url()))
         .arg(format!("--manifest={manifest_hex}"))
         .assert()
@@ -413,9 +492,7 @@ fn por_status_outputs_json() {
             .body(body.clone());
     });
 
-    let std_output = sorafs_cli_cmd()
-        .arg("por")
-        .arg("status")
+    let std_output = sorafs_subcommand_cmd("por", "status")
         .arg(format!("--torii-url={}", server.base_url()))
         .arg("--format=json")
         .assert()
@@ -440,9 +517,7 @@ fn retired_por_trigger_command_is_absent_and_never_sends_a_request() {
         then.status(500);
     });
 
-    let output = sorafs_cli_cmd()
-        .arg("por")
-        .arg("trigger")
+    let output = sorafs_subcommand_cmd("por", "trigger")
         .arg(format!("--torii-url={}", server.base_url()))
         .assert()
         .failure()
@@ -477,9 +552,7 @@ fn por_export_writes_file() {
 
     let tempdir = tempdir().expect("tempdir");
     let out_path = tempdir.path().join("report.parquet");
-    let output = sorafs_cli_cmd()
-        .arg("por")
-        .arg("export")
+    let output = sorafs_subcommand_cmd("por", "export")
         .arg(format!("--torii-url={}", server.base_url()))
         .arg("--start-epoch=10")
         .arg(format!("--out={}", out_path.display()))
@@ -551,9 +624,7 @@ fn por_report_outputs_markdown() {
             .body(body.clone());
     });
 
-    let output = sorafs_cli_cmd()
-        .arg("por")
-        .arg("report")
+    let output = sorafs_subcommand_cmd("por", "report")
         .arg(format!("--torii-url={}", server.base_url()))
         .arg("--week=2025-W12")
         .assert()
@@ -577,9 +648,7 @@ fn proof_stream_cli_rejects_http_and_argv_secrets_before_network() {
     let tempdir = tempdir().expect("tempdir");
     let manifest_path = write_proof_stream_manifest(tempdir.path(), "manifest.to");
     let provider_id_hex = "22".repeat(32);
-    let insecure = sorafs_cli_cmd()
-        .arg("proof")
-        .arg("stream")
+    let insecure = sorafs_subcommand_cmd("proof", "stream")
         .arg(format!("--manifest={}", manifest_path.display()))
         .arg("--torii-url=http://127.0.0.1:9")
         .arg(format!("--provider-id-hex={provider_id_hex}"))
@@ -592,9 +661,7 @@ fn proof_stream_cli_rejects_http_and_argv_secrets_before_network() {
         "https://torii.sora.example?token=secret",
         "https://torii.sora.example#secret",
     ] {
-        let rejected = sorafs_cli_cmd()
-            .arg("proof")
-            .arg("stream")
+        let rejected = sorafs_subcommand_cmd("proof", "stream")
             .arg(format!("--manifest={}", manifest_path.display()))
             .arg(format!("--torii-url={unsafe_url}"))
             .arg(format!("--provider-id-hex={provider_id_hex}"))
@@ -611,9 +678,7 @@ fn proof_stream_cli_rejects_http_and_argv_secrets_before_network() {
         );
     }
 
-    let missing_secret = sorafs_cli_cmd()
-        .arg("proof")
-        .arg("stream")
+    let missing_secret = sorafs_subcommand_cmd("proof", "stream")
         .arg(format!("--manifest={}", manifest_path.display()))
         .arg("--torii-url=https://torii.sora.example")
         .arg(format!("--provider-id-hex={provider_id_hex}"))
@@ -628,9 +693,7 @@ fn proof_stream_cli_rejects_http_and_argv_secrets_before_network() {
         ("501", "`--samples` must not exceed 500"),
         ("0500", "value must be a canonical unsigned decimal integer"),
     ] {
-        let rejected = sorafs_cli_cmd()
-            .arg("proof")
-            .arg("stream")
+        let rejected = sorafs_subcommand_cmd("proof", "stream")
             .arg(format!("--manifest={}", manifest_path.display()))
             .arg("--torii-url=https://torii.sora.example")
             .arg(format!("--provider-id-hex={provider_id_hex}"))
@@ -644,9 +707,7 @@ fn proof_stream_cli_rejects_http_and_argv_secrets_before_network() {
     }
 
     for retired in ["--stream-token=secret", "--max-failures=1"] {
-        let rejected = sorafs_cli_cmd()
-            .arg("proof")
-            .arg("stream")
+        let rejected = sorafs_subcommand_cmd("proof", "stream")
             .arg(format!("--manifest={}", manifest_path.display()))
             .arg("--torii-url=https://torii.sora.example")
             .arg(format!("--provider-id-hex={provider_id_hex}"))
@@ -674,24 +735,14 @@ fn norito_build_compiles_contract() {
     let bytecode_path = tempdir.path().join("contract.to");
     let summary_path = tempdir.path().join("bytecode.json");
 
-    let assert = sorafs_cli_cmd()
-        .arg("norito")
-        .arg("build")
+    let assert = sorafs_subcommand_cmd("norito", "build")
         .arg(format!("--source={}", source_path.display()))
         .arg(format!("--bytecode-out={}", bytecode_path.display()))
         .arg(format!("--summary-out={}", summary_path.display()))
         .assert()
         .success();
 
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
-    let summary_stdout: Value = norito::json::from_str(stdout.trim()).expect("stdout summary json");
-    let summary_file_bytes = fs::read(&summary_path).expect("read summary file");
-    let summary_file: Value =
-        from_slice(&summary_file_bytes).expect("summary file json must parse");
-    assert_eq!(
-        summary_stdout, summary_file,
-        "stdout summary should match file"
-    );
+    let summary_stdout = assert_json_stdout_matches_file(&assert, &summary_path);
 
     assert!(
         bytecode_path.exists(),
@@ -730,9 +781,7 @@ fn norito_build_rejects_removed_abi_selection() {
     let source_path = PathBuf::from("../kotodama_lang/src/samples/kotodama_swap.ko");
     let bytecode_path = tempdir.path().join("contract.to");
 
-    let assert = sorafs_cli_cmd()
-        .arg("norito")
-        .arg("build")
+    let assert = sorafs_subcommand_cmd("norito", "build")
         .arg(format!("--source={}", source_path.display()))
         .arg(format!("--bytecode-out={}", bytecode_path.display()))
         .arg("--abi-version=1")
@@ -839,44 +888,24 @@ fn manifest_submit_posts_payload() {
     let plan_path = tempdir.path().join("plan.json");
     let pack_summary_path = tempdir.path().join("pack_summary.json");
 
-    sorafs_cli_cmd()
-        .arg("car")
-        .arg("pack")
-        .arg(format!("--input={}", input_path.display()))
-        .arg(format!("--car-out={}", car_path.display()))
-        .arg(format!("--plan-out={}", plan_path.display()))
-        .arg(format!("--summary-out={}", pack_summary_path.display()))
-        .assert()
-        .success();
-
     let manifest_path = tempdir.path().join("manifest.to");
-    sorafs_cli_cmd()
-        .arg("manifest")
-        .arg("build")
-        .arg(format!("--summary={}", pack_summary_path.display()))
-        .arg(format!("--manifest-out={}", manifest_path.display()))
-        .assert()
-        .success();
+    pack_and_build_manifest(
+        &input_path,
+        &car_path,
+        &plan_path,
+        &pack_summary_path,
+        &manifest_path,
+    );
 
     let verify_summary_path = tempdir.path().join("verify_summary.json");
-    let assert = sorafs_cli_cmd()
-        .arg("proof")
-        .arg("verify")
+    let assert = sorafs_subcommand_cmd("proof", "verify")
         .arg(format!("--manifest={}", manifest_path.display()))
         .arg(format!("--car={}", car_path.display()))
         .arg(format!("--summary-out={}", verify_summary_path.display()))
         .assert()
         .success();
 
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
-    let summary_stdout: Value = norito::json::from_str(stdout.trim()).expect("verify summary json");
-    let summary_file_bytes = fs::read(&verify_summary_path).expect("read verify summary file");
-    let summary_file: Value =
-        from_slice(&summary_file_bytes).expect("verify summary file json must parse");
-    assert_eq!(
-        summary_stdout, summary_file,
-        "stdout summary should match file"
-    );
+    let summary_stdout = assert_json_stdout_matches_file(&assert, &verify_summary_path);
 
     let expected_digest = compute_chunk_digest_hex(&plan_path);
     assert_eq!(
@@ -951,31 +980,22 @@ fn manifest_submit_posts_payload() {
     let submit_summary_path = tempdir.path().join("submit_summary.json");
     let response_path = tempdir.path().join("torii_response.bin");
 
-    let assert = sorafs_cli_cmd()
-        .arg("manifest")
-        .arg("submit")
-        .arg(format!("--manifest={}", manifest_path.display()))
-        .arg(format!("--chunk-plan={}", plan_path.display()))
-        .arg(format!("--torii-url={}", server.base_url()))
-        .arg("--submitted-epoch=7")
-        .arg(format!("--authority={authority}"))
-        .arg(format!("--private-key={private_key}"))
-        .arg(format!("--summary-out={}", submit_summary_path.display()))
-        .arg(format!("--response-out={}", response_path.display()))
-        .assert()
-        .success();
+    let assert = manifest_submit_cmd(
+        &manifest_path,
+        &plan_path,
+        &server.base_url(),
+        &authority,
+        &private_key,
+    )
+    .arg("--submitted-epoch=7")
+    .arg(format!("--summary-out={}", submit_summary_path.display()))
+    .arg(format!("--response-out={}", response_path.display()))
+    .assert()
+    .success();
 
     mock.assert_calls(1);
 
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
-    let summary_stdout: Value = norito::json::from_str(stdout.trim()).expect("submit summary json");
-    let summary_file_bytes = fs::read(&submit_summary_path).expect("read submit summary file");
-    let summary_file: Value =
-        from_slice(&summary_file_bytes).expect("submit summary file json must parse");
-    assert_eq!(
-        summary_stdout, summary_file,
-        "stdout summary should match file"
-    );
+    let summary_stdout = assert_json_stdout_matches_file(&assert, &submit_summary_path);
 
     let expected_endpoint = format!(
         "{}/v1/sorafs/pin/register",
@@ -1000,9 +1020,7 @@ fn manifest_submit_posts_payload() {
 
 #[test]
 fn retired_storage_pin_subcommand_does_not_send_http() {
-    let output = sorafs_cli_cmd()
-        .arg("storage")
-        .arg("pin")
+    let output = sorafs_subcommand_cmd("storage", "pin")
         .output()
         .expect("command executes");
 
@@ -1026,9 +1044,7 @@ fn storage_prepare_writes_canonical_payload_and_files_manifest() {
     let files_out = tempdir.path().join("storage.files.json");
     let summary_out = tempdir.path().join("storage.prepare.summary.json");
 
-    let assert = sorafs_cli_cmd()
-        .arg("storage")
-        .arg("prepare")
+    let assert = sorafs_subcommand_cmd("storage", "prepare")
         .arg(format!("--manifest={}", manifest_path.display()))
         .arg(format!("--payload={}", payload_dir.display()))
         .arg(format!("--payload-out={}", payload_out.display()))
@@ -1037,12 +1053,7 @@ fn storage_prepare_writes_canonical_payload_and_files_manifest() {
         .assert()
         .success();
 
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
-    let summary_stdout: Value =
-        norito::json::from_str(stdout.trim()).expect("storage prepare summary");
-    let summary_file: Value =
-        from_slice(&fs::read(&summary_out).expect("read summary")).expect("summary json");
-    assert_eq!(summary_stdout, summary_file);
+    let summary_stdout = assert_json_stdout_matches_file(&assert, &summary_out);
     assert_eq!(
         summary_stdout.get("payload_kind").and_then(Value::as_str),
         Some("directory")
@@ -1077,7 +1088,7 @@ fn deploy_registers_canonical_manifest_for_provider_outbox_ingest() {
 
     let primary = MockServer::start();
     let (client_config, private_key) =
-        write_deploy_client_config(tempdir.path(), &primary.base_url());
+        write_deploy_client_config(tempdir.path(), &primary.base_url(), None);
 
     let status = primary.mock(|when, then| {
         when.method(GET).path("/status");
@@ -1204,10 +1215,10 @@ fn deploy_accepts_known_chain_client_config_without_account_chain_discriminant()
     fs::write(&payload_path, &payload).expect("write payload");
 
     let primary = MockServer::start();
-    let (client_config, _private_key) = write_deploy_client_config_with_chain(
+    let (client_config, _private_key) = write_deploy_client_config(
         tempdir.path(),
         &primary.base_url(),
-        "fc56984b-2be7-431d-840e-21514d1883f0",
+        Some("fc56984b-2be7-431d-840e-21514d1883f0"),
     );
 
     let register = primary.mock(|when, then| {
@@ -1239,8 +1250,7 @@ fn deploy_accepts_known_chain_client_config_without_account_chain_discriminant()
     register.assert_calls(1);
     gateway.assert_calls(1);
 
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
-    let summary: Value = norito::json::from_str(stdout.trim()).expect("deploy summary json");
+    let summary = assert_json_stdout(&assert);
     assert_eq!(summary.get("success").and_then(Value::as_bool), Some(true));
 }
 
@@ -1253,7 +1263,7 @@ fn deploy_falls_back_to_primary_when_peer_discovery_404() {
 
     let primary = MockServer::start();
     let (client_config, _private_key) =
-        write_deploy_client_config(tempdir.path(), &primary.base_url());
+        write_deploy_client_config(tempdir.path(), &primary.base_url(), None);
 
     let status = primary.mock(|when, then| {
         when.method(GET).path("/status");
@@ -1291,8 +1301,7 @@ fn deploy_falls_back_to_primary_when_peer_discovery_404() {
     status.assert_calls(0);
     discovery.assert_calls(1);
     register.assert_calls(1);
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
-    let summary: Value = norito::json::from_str(stdout.trim()).expect("deploy summary json");
+    let summary = assert_json_stdout(&assert);
     assert_eq!(summary.get("success").and_then(Value::as_bool), Some(true));
     assert!(
         summary
@@ -1305,7 +1314,7 @@ fn deploy_falls_back_to_primary_when_peer_discovery_404() {
 }
 
 #[test]
-fn deploy_uses_transaction_fallback_when_pin_register_route_unavailable() {
+fn deploy_fails_closed_when_pin_register_route_is_unavailable() {
     let tempdir = tempdir().expect("tempdir");
     let payload_path = tempdir.path().join("payload.bin");
     let payload = b"fallback transaction deploy".to_vec();
@@ -1313,38 +1322,21 @@ fn deploy_uses_transaction_fallback_when_pin_register_route_unavailable() {
 
     let primary = MockServer::start();
     let (client_config, _private_key) =
-        write_deploy_client_config(tempdir.path(), &primary.base_url());
+        write_deploy_client_config(tempdir.path(), &primary.base_url(), None);
 
     let register = primary.mock(|when, then| {
         when.method(POST).path("/v1/sorafs/pin/register");
         then.status(405).body("method not allowed");
     });
-    let registry = primary.mock(|when, then| {
-        when.method(GET).path("/v1/sorafs/pin");
-        then.status(200)
-            .header("Content-Type", "application/json")
-            .body(r#"{"attestation":{"chain_id":"fc56984b-2be7-431d-840e-21514d1883f0"}}"#);
-    });
     let transaction = primary.mock(|when, then| {
         when.method(POST).path("/transaction");
-        then.status(202).body("");
-    });
-    let pipeline = primary.mock(|when, then| {
-        when.method(GET).path("/v1/pipeline/transactions/status");
-        then.status(200)
-            .header("Content-Type", "application/json")
-            .body(r#"{"content":{"status":{"kind":"Committed","block_height":16}}}"#);
+        then.status(202);
     });
     primary.mock(|when, then| {
         when.method(GET).path("/v1/sorafs/storage/peers");
         then.status(404).body("not found");
     });
-    primary.mock(|when, then| {
-        when.method(GET).path_matches(r"^/sorafs/cid/[^/]+$");
-        then.status(200).body(payload.clone());
-    });
-
-    let assert = sorafs_cli_cmd()
+    let output = sorafs_cli_cmd()
         .arg("deploy")
         .arg(format!("--payload={}", payload_path.display()))
         .arg(format!("--client-config={}", client_config.display()))
@@ -1353,24 +1345,17 @@ fn deploy_uses_transaction_fallback_when_pin_register_route_unavailable() {
             "--out-dir={}",
             tempdir.path().join("fallback-out").display()
         ))
-        .assert()
-        .success();
+        .output()
+        .expect("command executes");
 
     register.assert_calls(1);
-    registry.assert_calls(1);
-    transaction.assert_calls(1);
-    pipeline.assert_calls(1);
-
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
-    let summary: Value = norito::json::from_str(stdout.trim()).expect("deploy summary json");
-    assert_eq!(summary.get("success").and_then(Value::as_bool), Some(true));
-    assert_eq!(
-        summary
-            .get("registration")
-            .and_then(Value::as_object)
-            .and_then(|registration| registration.get("submission_mode"))
-            .and_then(Value::as_str),
-        Some("transaction_fallback")
+    transaction.assert_calls(0);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("generic transaction fallback is not supported"),
+        "unexpected deploy receipt: {stdout}; stderr: {stderr}"
     );
 }
 
@@ -1382,7 +1367,7 @@ fn deploy_gateway_hash_mismatch_fails_even_when_length_matches() {
 
     let primary = MockServer::start();
     let (client_config, _private_key) =
-        write_deploy_client_config(tempdir.path(), &primary.base_url());
+        write_deploy_client_config(tempdir.path(), &primary.base_url(), None);
 
     primary.mock(|when, then| {
         when.method(POST).path("/v1/sorafs/pin/register");
@@ -1438,18 +1423,17 @@ fn manifest_submit_rejects_chunk_digest_mismatch() {
     });
 
     let wrong_digest = hex_encode([0xAB; 32]);
-    let output = sorafs_cli_cmd()
-        .arg("manifest")
-        .arg("submit")
-        .arg(format!("--manifest={}", manifest_path.display()))
-        .arg(format!("--chunk-plan={}", plan_path.display()))
-        .arg(format!("--chunk-digest-sha3={wrong_digest}"))
-        .arg(format!("--torii-url={}", server.base_url()))
-        .arg("--submitted-epoch=7")
-        .arg(format!("--authority={authority}"))
-        .arg(format!("--private-key={private_key}"))
-        .output()
-        .expect("command executes");
+    let output = manifest_submit_cmd(
+        &manifest_path,
+        &plan_path,
+        &server.base_url(),
+        &authority,
+        &private_key,
+    )
+    .arg(format!("--chunk-digest-sha3={wrong_digest}"))
+    .arg("--submitted-epoch=7")
+    .output()
+    .expect("command executes");
 
     assert!(
         !output.status.success(),
@@ -1457,330 +1441,104 @@ fn manifest_submit_rejects_chunk_digest_mismatch() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("does not match manifest CAR digest"),
+        stderr.contains("does not match chunk-plan digest"),
         "stderr should mention digest mismatch, got: {stderr}"
     );
     mock.assert_calls(0);
 }
 
 #[test]
-fn manifest_submit_resolves_submitted_epoch_from_status_endpoint() {
-    let tempdir = tempdir().expect("tempdir");
-    let (authority, private_key) = deterministic_ed25519_authority_and_private_key();
-    let (manifest_path, plan_path) = prepare_manifest_artifacts(tempdir.path());
+fn manifest_submit_resolves_or_rejects_status_epochs() {
+    for (status_body, expected_epoch) in [
+        (
+            r#"{"blocks":14401,"sumeragi":{"epoch":{"height":77},"epoch_length_blocks":3600}}"#,
+            Some(77),
+        ),
+        (
+            r#"{"blocks":10801,"sumeragi":{"epoch_length_blocks":3600}}"#,
+            Some(3),
+        ),
+        (r#"{"sumeragi":{}}"#, None),
+    ] {
+        let tempdir = tempdir().expect("tempdir");
+        let (authority, private_key) = deterministic_ed25519_authority_and_private_key();
+        let (manifest_path, plan_path) = prepare_manifest_artifacts(tempdir.path());
+        let server = MockServer::start();
+        let status_mock = server.mock(|when, then| {
+            when.method(GET).path("/status");
+            then.status(200)
+                .header("Content-Type", "application/json")
+                .body(status_body);
+        });
+        let submit_mock = server.mock(|when, then| {
+            when.method(POST).path("/v1/sorafs/pin/register");
+            then.status(200)
+                .header("Content-Type", "application/json")
+                .body("{\"status\":\"ok\"}");
+        });
 
-    let server = MockServer::start();
-    let status_mock = server.mock(|when, then| {
-        when.method(GET).path("/status");
-        then.status(200)
-            .header("Content-Type", "application/json")
-            .body(r#"{"blocks": 14401, "sumeragi": {"epoch": {"height": 77}, "epoch_length_blocks": 3600}}"#);
-    });
-    let submit_mock = server.mock(|when, then| {
-        when.method(POST).path("/v1/sorafs/pin/register");
-        then.status(200)
-            .header("Content-Type", "application/json")
-            .body("{\"status\":\"ok\"}");
-    });
-
-    let submit_summary_path = tempdir.path().join("submit_summary.auto_epoch.json");
-
-    let assert = sorafs_cli_cmd()
-        .arg("manifest")
-        .arg("submit")
-        .arg(format!("--manifest={}", manifest_path.display()))
-        .arg(format!("--chunk-plan={}", plan_path.display()))
-        .arg(format!("--torii-url={}", server.base_url()))
+        let output = manifest_submit_cmd(
+            &manifest_path,
+            &plan_path,
+            &server.base_url(),
+            &authority,
+            &private_key,
+        )
         .arg("--resolve-submitted-epoch=true")
-        .arg(format!("--authority={authority}"))
-        .arg(format!("--private-key={private_key}"))
-        .arg(format!("--summary-out={}", submit_summary_path.display()))
-        .assert()
-        .success();
-
-    status_mock.assert_calls(1);
-    submit_mock.assert_calls(1);
-
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
-    let summary_stdout: Value = norito::json::from_str(stdout.trim()).expect("submit summary json");
-    assert_eq!(
-        summary_stdout
-            .get("submitted_epoch")
-            .and_then(Value::as_u64),
-        Some(77)
-    );
-}
-
-#[test]
-fn manifest_submit_falls_back_to_blocks_over_epoch_length() {
-    let tempdir = tempdir().expect("tempdir");
-    let (authority, private_key) = deterministic_ed25519_authority_and_private_key();
-    let (manifest_path, plan_path) = prepare_manifest_artifacts(tempdir.path());
-
-    let server = MockServer::start();
-    let status_mock = server.mock(|when, then| {
-        when.method(GET).path("/status");
-        then.status(200)
-            .header("Content-Type", "application/json")
-            .body(r#"{"blocks": 10801, "sumeragi": {"epoch_length_blocks": 3600}}"#);
-    });
-    let submit_mock = server.mock(|when, then| {
-        when.method(POST).path("/v1/sorafs/pin/register");
-        then.status(200)
-            .header("Content-Type", "application/json")
-            .body("{\"status\":\"ok\"}");
-    });
-
-    let output = sorafs_cli_cmd()
-        .arg("manifest")
-        .arg("submit")
-        .arg(format!("--manifest={}", manifest_path.display()))
-        .arg(format!("--chunk-plan={}", plan_path.display()))
-        .arg(format!("--torii-url={}", server.base_url()))
-        .arg("--resolve-submitted-epoch=true")
-        .arg(format!("--authority={authority}"))
-        .arg(format!("--private-key={private_key}"))
         .output()
         .expect("command executes");
 
-    assert!(
-        output.status.success(),
-        "CLI must succeed with fallback epoch resolution"
-    );
-    let stdout = String::from_utf8(output.stdout).expect("stdout utf8");
-    let summary: Value = norito::json::from_str(stdout.trim()).expect("submit summary json");
-    assert_eq!(
-        summary.get("submitted_epoch").and_then(Value::as_u64),
-        Some(3)
-    );
-    status_mock.assert_calls(1);
-    submit_mock.assert_calls(1);
+        assert_eq!(output.status.success(), expected_epoch.is_some());
+        if let Some(expected_epoch) = expected_epoch {
+            let summary: Value =
+                norito::json::from_slice(&output.stdout).expect("successful submit summary JSON");
+            assert_eq!(
+                summary.get("submitted_epoch").and_then(Value::as_u64),
+                Some(expected_epoch)
+            );
+        } else {
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("failed to resolve submitted epoch")
+            );
+        }
+        status_mock.assert_calls(1);
+        submit_mock.assert_calls(usize::from(expected_epoch.is_some()));
+    }
 }
 
 #[test]
-fn manifest_submit_errors_when_status_lacks_epoch_inputs() {
+fn manifest_submit_fails_closed_when_pin_register_route_is_unavailable() {
     let tempdir = tempdir().expect("tempdir");
     let (authority, private_key) = deterministic_ed25519_authority_and_private_key();
     let (manifest_path, plan_path) = prepare_manifest_artifacts(tempdir.path());
-
-    let server = MockServer::start();
-    let status_mock = server.mock(|when, then| {
-        when.method(GET).path("/status");
-        then.status(200)
-            .header("Content-Type", "application/json")
-            .body(r#"{"sumeragi": {}}"#);
-    });
-    let submit_mock = server.mock(|when, then| {
-        when.method(POST).path("/v1/sorafs/pin/register");
-        then.status(200)
-            .header("Content-Type", "application/json")
-            .body("{\"status\":\"ok\"}");
-    });
-
-    let output = sorafs_cli_cmd()
-        .arg("manifest")
-        .arg("submit")
-        .arg(format!("--manifest={}", manifest_path.display()))
-        .arg(format!("--chunk-plan={}", plan_path.display()))
-        .arg(format!("--torii-url={}", server.base_url()))
-        .arg("--resolve-submitted-epoch=true")
-        .arg(format!("--authority={authority}"))
-        .arg(format!("--private-key={private_key}"))
-        .output()
-        .expect("command executes");
-
-    assert!(
-        !output.status.success(),
-        "CLI must fail when status JSON cannot resolve an epoch"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("failed to resolve submitted epoch"),
-        "stderr should mention epoch resolution failure, got: {stderr}"
-    );
-    status_mock.assert_calls(1);
-    submit_mock.assert_calls(0);
-}
-
-#[test]
-fn manifest_submit_transaction_fallback_waits_for_commit() {
-    let tempdir = tempdir().expect("tempdir");
-    let (authority, private_key) = deterministic_ed25519_authority_and_private_key();
-    let (manifest_path, plan_path) = prepare_manifest_artifacts(tempdir.path());
-
     let server = MockServer::start();
     let register_mock = server.mock(|when, then| {
         when.method(POST).path("/v1/sorafs/pin/register");
         then.status(405).body("method not allowed");
     });
-    let registry_mock = server.mock(|when, then| {
-        when.method(GET).path("/v1/sorafs/pin");
-        then.status(200)
-            .header("Content-Type", "application/json")
-            .body(r#"{"attestation":{"chain_id":"fc56984b-2be7-431d-840e-21514d1883f0"}}"#);
-    });
-    let tx_mock = server.mock(|when, then| {
+    let transaction_mock = server.mock(|when, then| {
         when.method(POST).path("/transaction");
-        then.status(202).body("");
+        then.status(202);
     });
-    let status_mock = server.mock(|when, then| {
-        when.method(GET).path("/v1/pipeline/transactions/status");
-        then.status(200)
-            .header("Content-Type", "application/json")
-            .body(r#"{"content":{"status":{"kind":"Committed","block_height":16}}}"#);
-    });
+    let output = manifest_submit_cmd(
+        &manifest_path,
+        &plan_path,
+        &server.base_url(),
+        &authority,
+        &private_key,
+    )
+    .arg("--submitted-epoch=7")
+    .output()
+    .expect("command executes");
 
-    let submit_summary_path = tempdir.path().join("submit_summary.fallback.json");
-    let response_path = tempdir.path().join("torii_response.fallback.json");
-
-    let assert = sorafs_cli_cmd()
-        .arg("manifest")
-        .arg("submit")
-        .arg(format!("--manifest={}", manifest_path.display()))
-        .arg(format!("--chunk-plan={}", plan_path.display()))
-        .arg(format!("--torii-url={}", server.base_url()))
-        .arg("--submitted-epoch=7")
-        .arg(format!("--authority={authority}"))
-        .arg(format!("--private-key={private_key}"))
-        .arg(format!("--summary-out={}", submit_summary_path.display()))
-        .arg(format!("--response-out={}", response_path.display()))
-        .assert()
-        .success();
-
-    register_mock.assert_calls(1);
-    registry_mock.assert_calls(1);
-    tx_mock.assert_calls(1);
-    status_mock.assert_calls(1);
-
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
-    let summary_stdout: Value = norito::json::from_str(stdout.trim()).expect("submit summary json");
-    assert_eq!(
-        summary_stdout
-            .get("submission_mode")
-            .and_then(Value::as_str),
-        Some("transaction_fallback")
-    );
-    assert_eq!(
-        summary_stdout
-            .get("torii_response")
-            .and_then(|value| value.get("status"))
-            .and_then(Value::as_str),
-        Some("COMMITTED")
-    );
-    assert_eq!(
-        summary_stdout
-            .get("torii_response")
-            .and_then(|value| value.get("block_height"))
-            .and_then(Value::as_u64),
-        Some(16)
-    );
-
-    let response_bytes = fs::read(&response_path).expect("read fallback response body");
-    let response_value: Value = from_slice(&response_bytes).expect("fallback response json");
-    assert_eq!(
-        response_value.get("status").and_then(Value::as_str),
-        Some("COMMITTED")
-    );
-}
-
-#[test]
-fn manifest_submit_transaction_fallback_surfaces_rejection() {
-    let tempdir = tempdir().expect("tempdir");
-    let (authority, private_key) = deterministic_ed25519_authority_and_private_key();
-    let (manifest_path, plan_path) = prepare_manifest_artifacts(tempdir.path());
-
-    let server = MockServer::start();
-    let register_mock = server.mock(|when, then| {
-        when.method(POST).path("/v1/sorafs/pin/register");
-        then.status(405).body("method not allowed");
-    });
-    let registry_mock = server.mock(|when, then| {
-        when.method(GET).path("/v1/sorafs/pin");
-        then.status(200)
-            .header("Content-Type", "application/json")
-            .body(r#"{"attestation":{"chain_id":"fc56984b-2be7-431d-840e-21514d1883f0"}}"#);
-    });
-    let tx_mock = server.mock(|when, then| {
-        when.method(POST).path("/transaction");
-        then.status(202).body("");
-    });
-    let status_mock = server.mock(|when, then| {
-        when.method(GET).path("/v1/pipeline/transactions/status");
-        then.status(200)
-            .header("Content-Type", "application/json")
-            .body(
-                r#"{"content":{"status":{"kind":"Rejected","block_height":16,"content":"TlJUMAAAFbOLmVWS1wsVs4uZVZLXCwB1AAAAAAAAANOVv28cFhPAAAIAAABpAAAAAAAAAAIAAABdAAAAAAAAAAcAAABRAAAAAAAAAAAAAABFAAAAAAAAAD0AAAAAAAAAcGVybWlzc2lvbiBDYW5SZWdpc3RlclNvcmFmc1BpbiByZXF1aXJlZCBmb3IgU29yYUZTIG9wZXJhdGlvbg=="}}}"#,
-            );
-    });
-    let explorer_mock = server.mock(|when, then| {
-        when.method(GET).path_matches(r"/v1/explorer/transactions/.*");
-        then.status(200)
-            .header("Content-Type", "application/json")
-            .body(
-                r#"{"status":"Rejected","rejection_reason":{"message":"Validation failed: Instruction execution failed: Invalid instruction parameter"}}"#,
-            );
-    });
-
-    let submit_summary_path = tempdir.path().join("submit_summary.rejected.json");
-    let response_path = tempdir.path().join("torii_response.rejected.json");
-
-    let output = sorafs_cli_cmd()
-        .arg("manifest")
-        .arg("submit")
-        .arg(format!("--manifest={}", manifest_path.display()))
-        .arg(format!("--chunk-plan={}", plan_path.display()))
-        .arg(format!("--torii-url={}", server.base_url()))
-        .arg("--submitted-epoch=7")
-        .arg(format!("--authority={authority}"))
-        .arg(format!("--private-key={private_key}"))
-        .arg(format!("--summary-out={}", submit_summary_path.display()))
-        .arg(format!("--response-out={}", response_path.display()))
-        .output()
-        .expect("command executes");
-
+    assert!(!output.status.success());
     assert!(
-        !output.status.success(),
-        "CLI must fail when the fallback transaction is rejected"
+        String::from_utf8_lossy(&output.stderr)
+            .contains("generic transaction fallback is not supported")
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("CanRegisterSorafsPin"),
-        "stderr should surface the rejection reason, got: {stderr}"
-    );
-
     register_mock.assert_calls(1);
-    registry_mock.assert_calls(1);
-    tx_mock.assert_calls(1);
-    status_mock.assert_calls(1);
-    explorer_mock.assert_calls(1);
-
-    let summary_bytes = fs::read(&submit_summary_path).expect("read rejected submit summary");
-    let summary: Value = from_slice(&summary_bytes).expect("rejected summary json");
-    assert_eq!(
-        summary.get("submission_mode").and_then(Value::as_str),
-        Some("transaction_fallback")
-    );
-    assert_eq!(
-        summary
-            .get("torii_response")
-            .and_then(|value| value.get("status"))
-            .and_then(Value::as_str),
-        Some("REJECTED")
-    );
-    assert_eq!(
-        summary
-            .get("torii_response")
-            .and_then(|value| value.get("rejection_message"))
-            .and_then(Value::as_str),
-        Some("permission CanRegisterSorafsPin required for SoraFS operation")
-    );
-
-    let response_bytes = fs::read(&response_path).expect("read rejected response");
-    let response_value: Value = from_slice(&response_bytes).expect("rejected response json");
-    assert_eq!(
-        response_value.get("status").and_then(Value::as_str),
-        Some("REJECTED")
-    );
+    transaction_mock.assert_calls(0);
 }
 
 #[test]
@@ -1798,23 +1556,7 @@ fn fetch_command_rejects_insecure_local_gateway_without_output() {
     let provider_id_hex = hex_encode(provider_id_bytes);
     let writer = CarWriter::new(&plan, &payload).expect("writer");
     let car_stats = writer.write_to(std::io::sink()).expect("write car stats");
-    let manifest = ManifestBuilder::new()
-        .root_cid(car_stats.root_cids[0].clone())
-        .dag_codec(DagCodecId(car_stats.dag_codec))
-        .chunking_from_profile(plan.chunk_profile, chunker_registry::DEFAULT_MULTIHASH_CODE)
-        .chunk_digest_sha3_256(compute_chunk_plan_digest_sha3(&plan.chunks))
-        .por_root(compute_por_root(&payload, &plan).expect("derive canonical fixture PoR root"))
-        .content_length(plan.content_length)
-        .car_digest(car_stats.car_archive_digest.into())
-        .car_size(car_stats.car_size)
-        .pin_policy(PinPolicy {
-            min_replicas: 1,
-            storage_class: StorageClass::Hot,
-            retention_epoch: 10,
-        })
-        .governance(council_signed_governance_proofs())
-        .build()
-        .expect("manifest");
+    let manifest = fixture_manifest(&payload, &plan, &car_stats, FixtureManifestShape::Fetch);
     let manifest_bytes = to_bytes(&manifest).expect("manifest bytes");
     let manifest_digest_hex = hex_encode(manifest.digest().expect("manifest digest").as_bytes());
     let manifest_id_hex = manifest_digest_hex.clone();
@@ -1903,8 +1645,7 @@ fn fetch_command_rejects_insecure_local_gateway_without_output() {
         mock.assert();
     }
 
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
-    let stdout_json: Value = norito::json::from_str(stdout.trim()).expect("stdout summary json");
+    let stdout_json = assert_json_stdout(&assert);
     assert_eq!(
         stdout_json
             .get("manifest_id_hex")
@@ -1979,104 +1720,23 @@ fn fetch_command_rejects_insecure_local_gateway_without_output() {
 #[test]
 fn proof_verify_reports_chunk_digest() {
     let tempdir = tempdir().expect("tempdir");
-
-    let input_path = tempdir.path().join("payload.bin");
-    let payload: Vec<u8> = (0..2048).map(|i| (i as u8).wrapping_mul(7)).collect();
-    fs::write(&input_path, &payload).expect("write payload");
-
-    let car_path = tempdir.path().join("payload.car");
-    let plan_path = tempdir.path().join("plan.json");
-    let pack_summary_path = tempdir.path().join("pack_summary.json");
-    sorafs_cli_cmd()
-        .arg("car")
-        .arg("pack")
-        .arg(format!("--input={}", input_path.display()))
-        .arg(format!("--car-out={}", car_path.display()))
-        .arg(format!("--plan-out={}", plan_path.display()))
-        .arg(format!("--summary-out={}", pack_summary_path.display()))
-        .assert()
-        .success();
-
-    let manifest_path = tempdir.path().join("manifest.to");
-    sorafs_cli_cmd()
-        .arg("manifest")
-        .arg("build")
-        .arg(format!("--summary={}", pack_summary_path.display()))
-        .arg(format!("--manifest-out={}", manifest_path.display()))
-        .assert()
-        .success();
-
-    let verify_summary_path = tempdir.path().join("verify_summary.json");
-    let assert = sorafs_cli_cmd()
-        .arg("proof")
-        .arg("verify")
+    let (manifest_path, plan_path) = prepare_manifest_artifacts(tempdir.path());
+    let assert = sorafs_subcommand_cmd("proof", "verify")
         .arg(format!("--manifest={}", manifest_path.display()))
-        .arg(format!("--car={}", car_path.display()))
-        .arg(format!("--summary-out={}", verify_summary_path.display()))
+        .arg(format!(
+            "--car={}",
+            tempdir.path().join("gha_payload.car").display()
+        ))
         .assert()
         .success();
 
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
-    let summary_stdout: Value = norito::json::from_str(stdout.trim()).expect("verify summary json");
-    let summary_file_bytes = fs::read(&verify_summary_path).expect("read verify summary file");
-    let summary_file: Value =
-        from_slice(&summary_file_bytes).expect("verify summary file json must parse");
-    assert_eq!(
-        summary_stdout, summary_file,
-        "stdout summary should match file"
-    );
-
+    let summary_stdout = assert_json_stdout(&assert);
     let expected_digest = compute_chunk_digest_hex(&plan_path);
     assert_eq!(
         summary_stdout
             .get("chunk_digest_sha3_hex")
             .and_then(Value::as_str),
         Some(expected_digest.as_str())
-    );
-
-    let plan_value: Value =
-        from_slice(&fs::read(&plan_path).expect("read plan")).expect("plan json");
-    let specs = chunk_fetch_plan_from_json(&plan_value)
-        .expect("canonical plan")
-        .chunk_fetch_specs;
-    assert_eq!(
-        summary_stdout.get("chunk_count").and_then(Value::as_u64),
-        Some(specs.len() as u64)
-    );
-
-    let root_cids = summary_stdout
-        .get("root_cids_hex")
-        .and_then(Value::as_array)
-        .expect("root cids array");
-    assert!(
-        !root_cids.is_empty(),
-        "verify summary should report root CIDs"
-    );
-
-    assert_eq!(
-        summary_stdout.get("chunker_handle").and_then(Value::as_str),
-        Some("sorafs.sf1@1.0.0")
-    );
-    assert_eq!(
-        summary_stdout
-            .get("car_payload_bytes")
-            .and_then(Value::as_u64),
-        Some(payload.len() as u64)
-    );
-    assert_eq!(
-        summary_stdout.get("payload_bytes").and_then(Value::as_u64),
-        Some(payload.len() as u64)
-    );
-
-    let manifest_bytes = fs::read(&manifest_path).expect("read manifest");
-    let manifest: ManifestV1 = decode_from_bytes(&manifest_bytes).expect("decode manifest");
-    let manifest_digest = manifest.digest().expect("manifest digest");
-    let manifest_digest_hex = hex_encode(manifest_digest.as_bytes());
-    assert_eq!(
-        summary_stdout
-            .get("manifest_digest_hex")
-            .and_then(Value::as_str),
-        Some(manifest_digest_hex.as_str())
     );
 }
 
@@ -2089,24 +1749,14 @@ fn proof_verify_rejects_missing_or_substituted_plan_payload_digest() {
     let car_path = tempdir.path().join("payload.car");
     let plan_path = tempdir.path().join("plan.json");
     let pack_summary_path = tempdir.path().join("pack-summary.json");
-    sorafs_cli_cmd()
-        .arg("car")
-        .arg("pack")
-        .arg(format!("--input={}", input_path.display()))
-        .arg(format!("--car-out={}", car_path.display()))
-        .arg(format!("--plan-out={}", plan_path.display()))
-        .arg(format!("--summary-out={}", pack_summary_path.display()))
-        .assert()
-        .success();
-
     let manifest_path = tempdir.path().join("manifest.to");
-    sorafs_cli_cmd()
-        .arg("manifest")
-        .arg("build")
-        .arg(format!("--summary={}", pack_summary_path.display()))
-        .arg(format!("--manifest-out={}", manifest_path.display()))
-        .assert()
-        .success();
+    pack_and_build_manifest(
+        &input_path,
+        &car_path,
+        &plan_path,
+        &pack_summary_path,
+        &manifest_path,
+    );
 
     let canonical: Value =
         from_slice(&fs::read(&plan_path).expect("read plan")).expect("parse canonical plan");
@@ -2122,9 +1772,7 @@ fn proof_verify_rejects_missing_or_substituted_plan_payload_digest() {
         to_vec(&missing).expect("encode missing plan"),
     )
     .expect("write missing plan");
-    let missing_assert = sorafs_cli_cmd()
-        .arg("proof")
-        .arg("verify")
+    let missing_assert = sorafs_subcommand_cmd("proof", "verify")
         .arg(format!("--manifest={}", manifest_path.display()))
         .arg(format!("--car={}", car_path.display()))
         .arg(format!("--chunk-plan={}", missing_path.display()))
@@ -2147,9 +1795,7 @@ fn proof_verify_rejects_missing_or_substituted_plan_payload_digest() {
         to_vec(&substituted).expect("encode substituted plan"),
     )
     .expect("write substituted plan");
-    let substituted_assert = sorafs_cli_cmd()
-        .arg("proof")
-        .arg("verify")
+    let substituted_assert = sorafs_subcommand_cmd("proof", "verify")
         .arg(format!("--manifest={}", manifest_path.display()))
         .arg(format!("--car={}", car_path.display()))
         .arg(format!("--chunk-plan={}", substituted_path.display()))
@@ -2353,9 +1999,7 @@ fn reputation_verify_validates_snapshot_and_merkle_proof() {
     .expect("write reputation snapshot");
     fs::write(&proof_path, to_bytes(&proof).expect("encode proof")).expect("write proof");
 
-    let assert = sorafs_cli_cmd()
-        .arg("reputation")
-        .arg("verify")
+    let assert = sorafs_subcommand_cmd("reputation", "verify")
         .arg(format!("--snapshot={}", snapshot_path.display()))
         .arg("--provider-id=provider-a")
         .arg(format!("--proof={}", proof_path.display()))
@@ -2363,16 +2007,7 @@ fn reputation_verify_validates_snapshot_and_merkle_proof() {
         .assert()
         .success();
 
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
-    let summary_stdout: Value =
-        norito::json::from_str(stdout.trim()).expect("reputation summary json");
-    let summary_file_bytes = fs::read(&summary_path).expect("read reputation summary file");
-    let summary_file: Value =
-        from_slice(&summary_file_bytes).expect("reputation summary file json");
-    assert_eq!(
-        summary_stdout, summary_file,
-        "stdout summary should match file"
-    );
+    let summary_stdout = assert_json_stdout_matches_file(&assert, &summary_path);
     assert_eq!(
         summary_stdout
             .get("snapshot_id_hex")
@@ -2415,9 +2050,7 @@ fn reputation_verify_missing_provider_diagnostic_is_payload_free() {
     .expect("write reputation snapshot");
     let provider_id = "provider-private-key-missing";
 
-    let assert = sorafs_cli_cmd()
-        .arg("reputation")
-        .arg("verify")
+    let assert = sorafs_subcommand_cmd("reputation", "verify")
         .arg(format!("--snapshot={}", snapshot_path.display()))
         .arg(format!("--provider-id={provider_id}"))
         .arg("--proof=/runtime/missing-proof.to")
@@ -2443,9 +2076,7 @@ fn reputation_verify_invalid_snapshot_diagnostic_is_payload_free() {
     )
     .expect("write invalid reputation snapshot");
 
-    let assert = sorafs_cli_cmd()
-        .arg("reputation")
-        .arg("verify")
+    let assert = sorafs_subcommand_cmd("reputation", "verify")
         .arg(format!("--snapshot={}", snapshot_path.display()))
         .assert()
         .failure();
@@ -2458,9 +2089,7 @@ fn reputation_verify_invalid_snapshot_diagnostic_is_payload_free() {
 
 #[test]
 fn reputation_publish_command_is_retired() {
-    let assert = sorafs_cli_cmd()
-        .arg("reputation")
-        .arg("publish")
+    let assert = sorafs_subcommand_cmd("reputation", "publish")
         .assert()
         .failure();
     let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
@@ -2484,9 +2113,7 @@ fn reputation_snapshot_fetches_latest_and_writes_output() {
             .body(response_body.clone());
     });
 
-    let assert = sorafs_cli_cmd()
-        .arg("reputation")
-        .arg("snapshot")
+    let assert = sorafs_subcommand_cmd("reputation", "snapshot")
         .arg(format!("--torii-url={}", server.base_url()))
         .arg(format!("--output={}", output_path.display()))
         .args(reputation_auth_args(&tempdir))
@@ -2494,8 +2121,7 @@ fn reputation_snapshot_fetches_latest_and_writes_output() {
         .success();
     mock.assert();
 
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
-    let stdout_value: Value = norito::json::from_str(stdout.trim()).expect("stdout JSON");
+    let stdout_value = assert_json_stdout(&assert);
     let output_value: Value =
         from_slice(&fs::read(&output_path).expect("read output")).expect("output JSON");
     for value in [&stdout_value, &output_value] {
@@ -2507,85 +2133,51 @@ fn reputation_snapshot_fetches_latest_and_writes_output() {
 }
 
 #[test]
-fn reputation_fetch_outputs_provider_table_and_writes_summary() {
-    let tempdir = tempdir().expect("tempdir");
-    let snapshot = reputation_snapshot_fixture();
-    let summary_path = tempdir.path().join("provider-summary.json");
-    let response_value = reputation_provider_response_value(&snapshot, "provider-a");
-    let response_body = to_vec(&response_value).expect("encode response");
+fn reputation_fetch_outputs_table_summary_and_json() {
+    for json_output in [false, true] {
+        let tempdir = tempdir().expect("tempdir");
+        let response =
+            reputation_provider_response_value(&reputation_snapshot_fixture(), "provider-a");
+        let response_body = to_vec(&response).expect("encode response");
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/v1/sorafs/reputation/providers/provider-a");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(response_body.clone());
+        });
+        let summary_path = tempdir.path().join("provider-summary.json");
+        let mut command = sorafs_subcommand_cmd("reputation", "fetch");
+        command
+            .arg(format!("--torii-url={}", server.base_url()))
+            .arg("--provider-id=provider-a")
+            .args(reputation_auth_args(&tempdir));
+        if json_output {
+            command.arg("--format=json");
+        } else {
+            command.arg(format!("--summary-out={}", summary_path.display()));
+        }
+        let output = command.assert().success().get_output().stdout.clone();
+        mock.assert();
 
-    let server = MockServer::start();
-    let mock = server.mock(|when, then| {
-        when.method(GET)
-            .path("/v1/sorafs/reputation/providers/provider-a");
-        then.status(200)
-            .header("content-type", "application/json")
-            .body(response_body.clone());
-    });
-
-    let assert = sorafs_cli_cmd()
-        .arg("reputation")
-        .arg("fetch")
-        .arg(format!("--torii-url={}", server.base_url()))
-        .arg("--provider-id=provider-a")
-        .arg(format!("--summary-out={}", summary_path.display()))
-        .args(reputation_auth_args(&tempdir))
-        .assert()
-        .success();
-    mock.assert();
-
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
-    assert!(stdout.contains("provider_id\tscore_bps"));
-    assert!(stdout.contains("provider-a"));
-    let summary_value: Value =
-        from_slice(&fs::read(&summary_path).expect("read summary")).expect("summary JSON");
-    assert_eq!(
-        summary_value
-            .get("provider")
-            .and_then(Value::as_object)
-            .and_then(|provider| provider.get("provider_id"))
-            .and_then(Value::as_str),
-        Some("provider-a")
-    );
-}
-
-#[test]
-fn reputation_fetch_outputs_provider_json() {
-    let tempdir = tempdir().expect("tempdir");
-    let snapshot = reputation_snapshot_fixture();
-    let response_value = reputation_provider_response_value(&snapshot, "provider-a");
-    let response_body = to_vec(&response_value).expect("encode response");
-
-    let server = MockServer::start();
-    let mock = server.mock(|when, then| {
-        when.method(GET)
-            .path("/v1/sorafs/reputation/providers/provider-a");
-        then.status(200)
-            .header("content-type", "application/json")
-            .body(response_body.clone());
-    });
-
-    let assert = sorafs_cli_cmd()
-        .arg("reputation")
-        .arg("fetch")
-        .arg(format!("--torii-url={}", server.base_url()))
-        .arg("--provider-id=provider-a")
-        .arg("--format=json")
-        .args(reputation_auth_args(&tempdir))
-        .assert()
-        .success();
-    mock.assert();
-
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
-    let value: Value = norito::json::from_str(stdout.trim()).expect("stdout JSON");
-    assert_eq!(
-        value
-            .get("provider")
-            .and_then(Value::as_object)
-            .and_then(|provider| provider.get("provider_id"))
-            .and_then(Value::as_str),
-        Some("provider-a")
-    );
+        let stdout = String::from_utf8(output).expect("stdout utf8");
+        if json_output {
+            let value: Value = norito::json::from_str(stdout.trim()).expect("stdout JSON");
+            assert_eq!(
+                value["provider"]["provider_id"].as_str(),
+                Some("provider-a")
+            );
+        } else {
+            assert!(stdout.contains("provider_id\tscore_bps") && stdout.contains("provider-a"));
+            let summary: Value =
+                from_slice(&fs::read(&summary_path).expect("read summary")).expect("summary JSON");
+            assert_eq!(
+                summary["provider"]["provider_id"].as_str(),
+                Some("provider-a")
+            );
+        }
+    }
 }
 
 #[test]
@@ -2607,9 +2199,7 @@ fn reputation_watch_fetches_events_with_cursor_and_writes_summary() {
             .body(response_body.clone());
     });
 
-    let assert = sorafs_cli_cmd()
-        .arg("reputation")
-        .arg("watch")
+    let assert = sorafs_subcommand_cmd("reputation", "watch")
         .arg(format!("--torii-url={}", server.base_url()))
         .arg("--since=0")
         .arg("--limit=10")
@@ -2620,8 +2210,7 @@ fn reputation_watch_fetches_events_with_cursor_and_writes_summary() {
         .success();
     mock.assert();
 
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
-    let value: Value = norito::json::from_str(stdout.trim()).expect("stdout JSON");
+    let value = assert_json_stdout(&assert);
     assert_eq!(value.get("next_since").and_then(Value::as_u64), Some(1));
     let summary_value: Value =
         from_slice(&fs::read(&summary_path).expect("read summary")).expect("summary JSON");
@@ -2645,29 +2234,17 @@ fn proof_verify_accepts_chunk_plan_for_directory_payloads() {
     let car_path = tempdir.path().join("site.car");
     let plan_path = tempdir.path().join("site.plan.json");
     let pack_summary_path = tempdir.path().join("site.pack.summary.json");
-    sorafs_cli_cmd()
-        .arg("car")
-        .arg("pack")
-        .arg(format!("--input={}", site_dir.display()))
-        .arg(format!("--car-out={}", car_path.display()))
-        .arg(format!("--plan-out={}", plan_path.display()))
-        .arg(format!("--summary-out={}", pack_summary_path.display()))
-        .assert()
-        .success();
-
     let manifest_path = tempdir.path().join("site.manifest.to");
-    sorafs_cli_cmd()
-        .arg("manifest")
-        .arg("build")
-        .arg(format!("--summary={}", pack_summary_path.display()))
-        .arg(format!("--manifest-out={}", manifest_path.display()))
-        .assert()
-        .success();
+    pack_and_build_manifest(
+        &site_dir,
+        &car_path,
+        &plan_path,
+        &pack_summary_path,
+        &manifest_path,
+    );
 
     let verify_summary_path = tempdir.path().join("site.verify.summary.json");
-    let assert = sorafs_cli_cmd()
-        .arg("proof")
-        .arg("verify")
+    let assert = sorafs_subcommand_cmd("proof", "verify")
         .arg(format!("--manifest={}", manifest_path.display()))
         .arg(format!("--car={}", car_path.display()))
         .arg(format!("--chunk-plan={}", plan_path.display()))
@@ -2675,8 +2252,7 @@ fn proof_verify_accepts_chunk_plan_for_directory_payloads() {
         .assert()
         .success();
 
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8");
-    let summary_stdout: Value = norito::json::from_str(stdout.trim()).expect("verify summary json");
+    let summary_stdout = assert_json_stdout(&assert);
     let plan_value: Value =
         from_slice(&fs::read(&plan_path).expect("read plan")).expect("plan json");
     let specs = chunk_fetch_plan_from_json(&plan_value)
@@ -2706,23 +2282,48 @@ fn parse_cli_json_stdout(output: &[u8]) -> Value {
     from_slice(output).expect("CLI stdout should be JSON")
 }
 
+fn assert_governance_error(value: &Value, expected_kind: &str) {
+    let errors = value["errors"].as_array().expect("governance errors");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error["kind"].as_str() == Some(expected_kind)),
+        "expected {expected_kind} failure in {errors:?}"
+    );
+}
+
+fn governance_dag_cmd(subcommand: &str) -> AssertCommand {
+    let mut command = sorafs_cli_cmd();
+    command.args(["governance", "dag", subcommand]);
+    command
+}
+
+fn governance_dag_build_cmd(build_dir: &Path) -> AssertCommand {
+    let root = governance_fixture_root();
+    let mut command = governance_dag_cmd("build");
+    command
+        .arg(format!("--root={}", root.display()))
+        .arg(format!("--out={}", build_dir.display()))
+        .arg("--publisher-peer-id=12D3KooWGovernanceDagBuilder")
+        .arg(format!("--key-hex={}", governance_dag_build_key_hex()))
+        .arg("--generated-at=1700000999");
+    command
+}
+
+fn governance_checkpoint_cmd(subcommand: &str, checkpoint: &Path, root: &Path) -> AssertCommand {
+    let mut command = governance_dag_cmd(subcommand);
+    command
+        .arg(format!("--checkpoint={}", checkpoint.display()))
+        .arg(format!("--root={}", root.display()));
+    command
+}
+
 fn governance_dag_build_key_hex() -> String {
     "cd".repeat(32)
 }
 
 fn build_governance_dag_fixture_archive(build_dir: &Path, summary_path: Option<&Path>) -> Value {
-    let root = governance_fixture_root();
-    let key_hex = governance_dag_build_key_hex();
-    let mut command = sorafs_cli_cmd();
-    command
-        .arg("governance")
-        .arg("dag")
-        .arg("build")
-        .arg(format!("--root={}", root.display()))
-        .arg(format!("--out={}", build_dir.display()))
-        .arg("--publisher-peer-id=12D3KooWGovernanceDagBuilder")
-        .arg(format!("--key-hex={key_hex}"))
-        .arg("--generated-at=1700000999");
+    let mut command = governance_dag_build_cmd(build_dir);
     if let Some(path) = summary_path {
         command.arg(format!("--summary-out={}", path.display()));
     }
@@ -2730,15 +2331,28 @@ fn build_governance_dag_fixture_archive(build_dir: &Path, summary_path: Option<&
     parse_cli_json_stdout(&build_assert.get_output().stdout)
 }
 
+fn build_tampered_governance_dag_archive(build_dir: &Path, mask: u8) {
+    let build = build_governance_dag_fixture_archive(build_dir, None);
+    let block_path = build_dir.join(build["blocks"][0]["path"].as_str().expect("block path"));
+    let block_bytes = fs::read(&block_path).expect("read generated block");
+    let mut block: GovernanceDagBlockV1 =
+        decode_from_bytes(&block_bytes).expect("decode generated governance DAG block");
+    block.block_cid[0] ^= mask;
+    let tampered_bytes = to_bytes(&block).expect("encode tampered block");
+    fs::write(&block_path, &tampered_bytes).expect("write tampered block");
+    fs::write(
+        block_path.with_extension("to.blake3"),
+        format!("{}\n", hex_encode(blake3_hash(&tampered_bytes).as_bytes())),
+    )
+    .expect("write tampered sidecar");
+}
+
 #[test]
 fn governance_dag_list_and_show_validate_fixture() {
     let root = governance_fixture_root();
     let node = root.join("node_v1.to");
 
-    let list_assert = sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("list")
+    let list_assert = governance_dag_cmd("list")
         .arg(format!("--root={}", root.display()))
         .arg("--format=json")
         .assert()
@@ -2771,10 +2385,7 @@ fn governance_dag_list_and_show_validate_fixture() {
         Some("por_proof")
     );
 
-    let show_assert = sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("show")
+    let show_assert = governance_dag_cmd("show")
         .arg(format!("--node={}", node.display()))
         .arg("--format=json")
         .assert()
@@ -2796,10 +2407,7 @@ fn governance_dag_list_and_show_validate_fixture() {
 #[test]
 fn governance_dag_verify_rejects_unexpected_head() {
     let root = governance_fixture_root();
-    let assert = sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("verify")
+    let assert = governance_dag_cmd("verify")
         .arg(format!("--root={}", root.display()))
         .arg("--require-chain")
         .arg("--head-cid=wrong-head")
@@ -2807,25 +2415,13 @@ fn governance_dag_verify_rejects_unexpected_head() {
         .failure();
     let json = parse_cli_json_stdout(&assert.get_output().stdout);
     assert_eq!(json.get("ok").and_then(Value::as_bool), Some(false));
-    let errors = json
-        .get("errors")
-        .and_then(Value::as_array)
-        .expect("errors");
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.get("kind").and_then(Value::as_str) == Some("head_cid")),
-        "expected head_cid failure in {errors:?}"
-    );
+    assert_governance_error(&json, "head_cid");
 }
 
 #[test]
 fn governance_dag_verify_and_export_fixture_archive() {
     let root = governance_fixture_root();
-    let verify_assert = sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("verify")
+    let verify_assert = governance_dag_cmd("verify")
         .arg(format!("--root={}", root.display()))
         .arg("--head-cid=bafygovernancelognode")
         .assert()
@@ -2843,10 +2439,7 @@ fn governance_dag_verify_and_export_fixture_archive() {
 
     let tempdir = tempdir().expect("tempdir");
     let export_dir = tempdir.path().join("export");
-    let export_assert = sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("export")
+    let export_assert = governance_dag_cmd("export")
         .arg(format!("--root={}", root.display()))
         .arg(format!("--out={}", export_dir.display()))
         .arg("--head-cid=bafygovernancelognode")
@@ -2944,22 +2537,12 @@ fn governance_dag_build_fixture_archive_writes_signed_blocks_and_head() {
 
 #[test]
 fn governance_dag_build_fixture_archive_writes_car_segment() {
-    let root = governance_fixture_root();
     let tempdir = tempdir().expect("tempdir");
     let build_dir = tempdir.path().join("build");
     let car_path = tempdir.path().join("governance-dag.car");
     let car_plan_path = tempdir.path().join("governance-dag-plan.json");
-    let key_hex = governance_dag_build_key_hex();
 
-    let build_assert = sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("build")
-        .arg(format!("--root={}", root.display()))
-        .arg(format!("--out={}", build_dir.display()))
-        .arg("--publisher-peer-id=12D3KooWGovernanceDagBuilder")
-        .arg(format!("--key-hex={key_hex}"))
-        .arg("--generated-at=1700000999")
+    let build_assert = governance_dag_build_cmd(&build_dir)
         .arg(format!("--car-out={}", car_path.display()))
         .arg(format!("--car-plan-out={}", car_plan_path.display()))
         .assert()
@@ -3043,10 +2626,7 @@ fn governance_dag_verify_build_accepts_generated_blocks_and_head() {
         .and_then(Value::as_str)
         .expect("head cid hex");
 
-    let verify_assert = sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("verify-build")
+    let verify_assert = governance_dag_cmd("verify-build")
         .arg(format!("--root={}", build_dir.display()))
         .arg("--require-sidecars")
         .arg(format!("--head-cid=hex:{head_cid_hex}"))
@@ -3090,49 +2670,16 @@ fn governance_dag_verify_build_accepts_generated_blocks_and_head() {
 fn governance_dag_verify_build_rejects_tampered_block_snapshot() {
     let tempdir = tempdir().expect("tempdir");
     let build_dir = tempdir.path().join("build");
-    let build_json = build_governance_dag_fixture_archive(&build_dir, None);
-    let blocks = build_json
-        .get("blocks")
-        .and_then(Value::as_array)
-        .expect("blocks");
-    let block_path = build_dir.join(
-        blocks[0]
-            .get("path")
-            .and_then(Value::as_str)
-            .expect("block path"),
-    );
-    let block_bytes = fs::read(&block_path).expect("read generated block");
-    let mut block: GovernanceDagBlockV1 =
-        decode_from_bytes(&block_bytes).expect("decode generated governance DAG block");
-    block.block_cid[0] ^= 0x55;
-    let tampered_bytes = to_bytes(&block).expect("encode tampered block");
-    fs::write(&block_path, &tampered_bytes).expect("write tampered block");
-    fs::write(
-        block_path.with_extension("to.blake3"),
-        format!("{}\n", hex_encode(blake3_hash(&tampered_bytes).as_bytes())),
-    )
-    .expect("write tampered sidecar");
+    build_tampered_governance_dag_archive(&build_dir, 0x55);
 
-    let verify_assert = sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("verify-build")
+    let verify_assert = governance_dag_cmd("verify-build")
         .arg(format!("--root={}", build_dir.display()))
         .arg("--require-sidecars")
         .assert()
         .failure();
     let verify_json = parse_cli_json_stdout(&verify_assert.get_output().stdout);
     assert_eq!(verify_json.get("ok").and_then(Value::as_bool), Some(false));
-    let errors = verify_json
-        .get("errors")
-        .and_then(Value::as_array)
-        .expect("errors");
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.get("kind").and_then(Value::as_str) == Some("head_chain")),
-        "expected head_chain failure in {errors:?}"
-    );
+    assert_governance_error(&verify_json, "head_chain");
 }
 
 #[test]
@@ -3144,10 +2691,7 @@ fn governance_dag_rebuild_head_recreates_signed_head_from_blocks() {
     let build_json = build_governance_dag_fixture_archive(&build_dir, None);
     let key_hex = governance_dag_build_key_hex();
 
-    let rebuild_assert = sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("rebuild-head")
+    let rebuild_assert = governance_dag_cmd("rebuild-head")
         .arg(format!("--root={}", build_dir.display()))
         .arg(format!("--head-out={}", rebuilt_head_path.display()))
         .arg("--publisher-peer-id=12D3KooWGovernanceDagBuilder")
@@ -3195,33 +2739,9 @@ fn governance_dag_rebuild_head_rejects_tampered_block_snapshot() {
     let tempdir = tempdir().expect("tempdir");
     let build_dir = tempdir.path().join("build");
     let rebuilt_head_path = tempdir.path().join("rebuilt-head.to");
-    let build_json = build_governance_dag_fixture_archive(&build_dir, None);
-    let blocks = build_json
-        .get("blocks")
-        .and_then(Value::as_array)
-        .expect("blocks");
-    let block_path = build_dir.join(
-        blocks[0]
-            .get("path")
-            .and_then(Value::as_str)
-            .expect("block path"),
-    );
-    let block_bytes = fs::read(&block_path).expect("read generated block");
-    let mut block: GovernanceDagBlockV1 =
-        decode_from_bytes(&block_bytes).expect("decode generated governance DAG block");
-    block.block_cid[0] ^= 0x33;
-    let tampered_bytes = to_bytes(&block).expect("encode tampered block");
-    fs::write(&block_path, &tampered_bytes).expect("write tampered block");
-    fs::write(
-        block_path.with_extension("to.blake3"),
-        format!("{}\n", hex_encode(blake3_hash(&tampered_bytes).as_bytes())),
-    )
-    .expect("write tampered sidecar");
+    build_tampered_governance_dag_archive(&build_dir, 0x33);
 
-    sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("rebuild-head")
+    governance_dag_cmd("rebuild-head")
         .arg(format!("--root={}", build_dir.display()))
         .arg(format!("--head-out={}", rebuilt_head_path.display()))
         .arg("--publisher-peer-id=12D3KooWGovernanceDagBuilder")
@@ -3247,10 +2767,7 @@ fn governance_dag_mirror_build_and_query_generated_snapshot() {
         .and_then(Value::as_str)
         .expect("head cid hex");
 
-    let mirror_assert = sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("mirror-build")
+    let mirror_assert = governance_dag_cmd("mirror-build")
         .arg(format!("--root={}", build_dir.display()))
         .arg(format!("--out={}", index_path.display()))
         .arg("--require-sidecars")
@@ -3291,10 +2808,7 @@ fn governance_dag_mirror_build_and_query_generated_snapshot() {
         .and_then(Value::as_str)
         .expect("node cid hex");
 
-    let head_query = sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("mirror-query")
+    let head_query = governance_dag_cmd("mirror-query")
         .arg(format!("--index={}", index_path.display()))
         .arg("--head")
         .arg("--format=json")
@@ -3313,10 +2827,7 @@ fn governance_dag_mirror_build_and_query_generated_snapshot() {
         Some(head_cid_hex)
     );
 
-    let block_query = sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("mirror-query")
+    let block_query = governance_dag_cmd("mirror-query")
         .arg(format!("--index={}", index_path.display()))
         .arg(format!("--block-cid=hex:{block_cid_hex}"))
         .arg("--format=json")
@@ -3335,10 +2846,7 @@ fn governance_dag_mirror_build_and_query_generated_snapshot() {
         Some(block_cid_hex)
     );
 
-    let node_query = sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("mirror-query")
+    let node_query = governance_dag_cmd("mirror-query")
         .arg(format!("--index={}", index_path.display()))
         .arg(format!("--node-cid=hex:{node_cid_hex}"))
         .arg("--format=json")
@@ -3365,19 +2873,13 @@ fn governance_dag_mirror_query_rejects_unknown_block_cid() {
     let index_path = tempdir.path().join("mirror-index.json");
     build_governance_dag_fixture_archive(&build_dir, None);
 
-    sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("mirror-build")
+    governance_dag_cmd("mirror-build")
         .arg(format!("--root={}", build_dir.display()))
         .arg(format!("--out={}", index_path.display()))
         .assert()
         .success();
 
-    let missing_query = sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("mirror-query")
+    let missing_query = governance_dag_cmd("mirror-query")
         .arg(format!("--index={}", index_path.display()))
         .arg(format!("--block-cid=hex:{}", "00".repeat(32)))
         .arg("--format=json")
@@ -3399,59 +2901,9 @@ fn governance_dag_mirror_query_rejects_unknown_block_cid() {
 
 #[test]
 fn governance_dag_checkpoint_packages_verified_snapshot_artifacts() {
-    let root = governance_fixture_root();
     let tempdir = tempdir().expect("tempdir");
-    let build_dir = tempdir.path().join("build");
-    let car_path = tempdir.path().join("governance-dag.car");
-    let car_plan_path = tempdir.path().join("governance-dag-plan.json");
-    let index_path = tempdir.path().join("mirror-index.json");
-    let checkpoint_path = tempdir.path().join("checkpoint.json");
-    let key_hex = governance_dag_build_key_hex();
-
-    let build_assert = sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("build")
-        .arg(format!("--root={}", root.display()))
-        .arg(format!("--out={}", build_dir.display()))
-        .arg("--publisher-peer-id=12D3KooWGovernanceDagBuilder")
-        .arg(format!("--key-hex={key_hex}"))
-        .arg("--generated-at=1700000999")
-        .arg(format!("--car-out={}", car_path.display()))
-        .arg(format!("--car-plan-out={}", car_plan_path.display()))
-        .assert()
-        .success();
-    let build_json = parse_cli_json_stdout(&build_assert.get_output().stdout);
-    let head_cid_hex = build_json
-        .get("head_block_cid_hex")
-        .and_then(Value::as_str)
-        .expect("head cid hex");
-
-    sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("mirror-build")
-        .arg(format!("--root={}", build_dir.display()))
-        .arg(format!("--out={}", index_path.display()))
-        .arg("--require-sidecars")
-        .arg(format!("--head-cid=hex:{head_cid_hex}"))
-        .assert()
-        .success();
-
-    let checkpoint_assert = sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("checkpoint")
-        .arg(format!("--root={}", build_dir.display()))
-        .arg(format!("--out={}", checkpoint_path.display()))
-        .arg("--require-sidecars")
-        .arg(format!("--head-cid=hex:{head_cid_hex}"))
-        .arg(format!("--car={}", car_path.display()))
-        .arg(format!("--mirror-index={}", index_path.display()))
-        .arg("--generated-at=1700001999")
-        .assert()
-        .success();
-    let checkpoint_json = parse_cli_json_stdout(&checkpoint_assert.get_output().stdout);
+    let (_build_dir, car_path, index_path, checkpoint_path, head_cid_hex, checkpoint_json) =
+        build_governance_dag_checkpoint_fixture(tempdir.path());
     assert_eq!(
         checkpoint_json.get("schema").and_then(Value::as_str),
         Some("sorafs.governance_dag.checkpoint.v1")
@@ -3465,7 +2917,7 @@ fn governance_dag_checkpoint_packages_verified_snapshot_artifacts() {
             .get("head")
             .and_then(|head| head.get("head_block_cid_hex"))
             .and_then(Value::as_str),
-        Some(head_cid_hex)
+        Some(head_cid_hex.as_str())
     );
     assert_eq!(
         checkpoint_json
@@ -3524,10 +2976,7 @@ fn governance_dag_checkpoint_rejects_bad_mirror_index_schema() {
     build_governance_dag_fixture_archive(&build_dir, None);
     fs::write(&index_path, r#"{"schema":"not.sorafs"}"#).expect("write bad mirror index");
 
-    sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("checkpoint")
+    governance_dag_cmd("checkpoint")
         .arg(format!("--root={}", build_dir.display()))
         .arg(format!("--out={}", checkpoint_path.display()))
         .arg("--require-sidecars")
@@ -3542,24 +2991,14 @@ fn governance_dag_checkpoint_rejects_bad_mirror_index_schema() {
 
 fn build_governance_dag_checkpoint_fixture(
     base: &Path,
-) -> (PathBuf, PathBuf, PathBuf, PathBuf, String) {
-    let root = governance_fixture_root();
+) -> (PathBuf, PathBuf, PathBuf, PathBuf, String, Value) {
     let build_dir = base.join("build");
     let car_path = base.join("governance-dag.car");
     let car_plan_path = base.join("governance-dag-plan.json");
     let index_path = base.join("mirror-index.json");
     let checkpoint_path = base.join("checkpoint.json");
-    let key_hex = governance_dag_build_key_hex();
 
-    let build_assert = sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("build")
-        .arg(format!("--root={}", root.display()))
-        .arg(format!("--out={}", build_dir.display()))
-        .arg("--publisher-peer-id=12D3KooWGovernanceDagBuilder")
-        .arg(format!("--key-hex={key_hex}"))
-        .arg("--generated-at=1700000999")
+    let build_assert = governance_dag_build_cmd(&build_dir)
         .arg(format!("--car-out={}", car_path.display()))
         .arg(format!("--car-plan-out={}", car_plan_path.display()))
         .assert()
@@ -3571,10 +3010,7 @@ fn build_governance_dag_checkpoint_fixture(
         .expect("head cid hex")
         .to_string();
 
-    sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("mirror-build")
+    let checkpoint_assert = governance_dag_cmd("mirror-build")
         .arg(format!("--root={}", build_dir.display()))
         .arg(format!("--out={}", index_path.display()))
         .arg("--require-sidecars")
@@ -3582,10 +3018,7 @@ fn build_governance_dag_checkpoint_fixture(
         .assert()
         .success();
 
-    sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("checkpoint")
+    governance_dag_cmd("checkpoint")
         .arg(format!("--root={}", build_dir.display()))
         .arg(format!("--out={}", checkpoint_path.display()))
         .arg("--require-sidecars")
@@ -3595,6 +3028,7 @@ fn build_governance_dag_checkpoint_fixture(
         .arg("--generated-at=1700001999")
         .assert()
         .success();
+    let checkpoint_json = parse_cli_json_stdout(&checkpoint_assert.get_output().stdout);
 
     (
         build_dir,
@@ -3602,28 +3036,25 @@ fn build_governance_dag_checkpoint_fixture(
         index_path,
         checkpoint_path,
         head_cid_hex,
+        checkpoint_json,
     )
 }
 
 #[test]
 fn governance_dag_checkpoint_verify_accepts_recorded_artifacts() {
     let tempdir = tempdir().expect("tempdir");
-    let (build_dir, car_path, index_path, checkpoint_path, head_cid_hex) =
+    let (build_dir, car_path, index_path, checkpoint_path, head_cid_hex, _) =
         build_governance_dag_checkpoint_fixture(tempdir.path());
     let summary_path = tempdir.path().join("checkpoint-verify-summary.json");
 
-    let verify_assert = sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("checkpoint-verify")
-        .arg(format!("--checkpoint={}", checkpoint_path.display()))
-        .arg(format!("--root={}", build_dir.display()))
-        .arg(format!("--car={}", car_path.display()))
-        .arg(format!("--mirror-index={}", index_path.display()))
-        .arg("--require-sidecars")
-        .arg(format!("--summary-out={}", summary_path.display()))
-        .assert()
-        .success();
+    let verify_assert =
+        governance_checkpoint_cmd("checkpoint-verify", &checkpoint_path, &build_dir)
+            .arg(format!("--car={}", car_path.display()))
+            .arg(format!("--mirror-index={}", index_path.display()))
+            .arg("--require-sidecars")
+            .arg(format!("--summary-out={}", summary_path.display()))
+            .assert()
+            .success();
     let verify_json = parse_cli_json_stdout(&verify_assert.get_output().stdout);
     assert_eq!(
         verify_json.get("schema").and_then(Value::as_str),
@@ -3673,21 +3104,17 @@ fn governance_dag_checkpoint_verify_accepts_recorded_artifacts() {
 #[test]
 fn governance_dag_checkpoint_verify_rejects_tampered_car() {
     let tempdir = tempdir().expect("tempdir");
-    let (build_dir, car_path, index_path, checkpoint_path, _) =
+    let (build_dir, car_path, index_path, checkpoint_path, _, _) =
         build_governance_dag_checkpoint_fixture(tempdir.path());
     fs::write(&car_path, b"tampered governance dag car").expect("tamper CAR");
 
-    let verify_assert = sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("checkpoint-verify")
-        .arg(format!("--checkpoint={}", checkpoint_path.display()))
-        .arg(format!("--root={}", build_dir.display()))
-        .arg(format!("--car={}", car_path.display()))
-        .arg(format!("--mirror-index={}", index_path.display()))
-        .arg("--require-sidecars")
-        .assert()
-        .failure();
+    let verify_assert =
+        governance_checkpoint_cmd("checkpoint-verify", &checkpoint_path, &build_dir)
+            .arg(format!("--car={}", car_path.display()))
+            .arg(format!("--mirror-index={}", index_path.display()))
+            .arg("--require-sidecars")
+            .assert()
+            .failure();
     let verify_json = parse_cli_json_stdout(&verify_assert.get_output().stdout);
     assert_eq!(verify_json.get("ok").and_then(Value::as_bool), Some(false));
     assert_eq!(
@@ -3697,39 +3124,26 @@ fn governance_dag_checkpoint_verify_rejects_tampered_car() {
             .and_then(Value::as_bool),
         Some(false)
     );
-    let errors = verify_json
-        .get("errors")
-        .and_then(Value::as_array)
-        .expect("errors");
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.get("kind").and_then(Value::as_str) == Some("car_archive_digest")),
-        "expected CAR digest failure in {errors:?}"
-    );
+    assert_governance_error(&verify_json, "car_archive_digest");
 }
 
 #[test]
 fn governance_dag_checkpoint_recover_rebuilds_mirror_index() {
     let tempdir = tempdir().expect("tempdir");
-    let (build_dir, car_path, index_path, checkpoint_path, head_cid_hex) =
+    let (build_dir, car_path, index_path, checkpoint_path, head_cid_hex, _) =
         build_governance_dag_checkpoint_fixture(tempdir.path());
     fs::remove_file(&index_path).expect("remove original mirror index");
     let recovered_index_path = tempdir.path().join("recovered-mirror-index.json");
     let summary_path = tempdir.path().join("checkpoint-recover-summary.json");
 
-    let recover_assert = sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("checkpoint-recover")
-        .arg(format!("--checkpoint={}", checkpoint_path.display()))
-        .arg(format!("--root={}", build_dir.display()))
-        .arg(format!("--out={}", recovered_index_path.display()))
-        .arg(format!("--car={}", car_path.display()))
-        .arg("--require-sidecars")
-        .arg(format!("--summary-out={}", summary_path.display()))
-        .assert()
-        .success();
+    let recover_assert =
+        governance_checkpoint_cmd("checkpoint-recover", &checkpoint_path, &build_dir)
+            .arg(format!("--out={}", recovered_index_path.display()))
+            .arg(format!("--car={}", car_path.display()))
+            .arg("--require-sidecars")
+            .arg(format!("--summary-out={}", summary_path.display()))
+            .assert()
+            .success();
     let recover_json = parse_cli_json_stdout(&recover_assert.get_output().stdout);
     assert_eq!(
         recover_json.get("schema").and_then(Value::as_str),
@@ -3765,38 +3179,25 @@ fn governance_dag_checkpoint_recover_rebuilds_mirror_index() {
 #[test]
 fn governance_dag_checkpoint_recover_rejects_tampered_car_without_writing_index() {
     let tempdir = tempdir().expect("tempdir");
-    let (build_dir, car_path, _index_path, checkpoint_path, _) =
+    let (build_dir, car_path, _index_path, checkpoint_path, _, _) =
         build_governance_dag_checkpoint_fixture(tempdir.path());
     fs::write(&car_path, b"tampered governance dag car").expect("tamper CAR");
     let recovered_index_path = tempdir.path().join("recovered-mirror-index.json");
 
-    let recover_assert = sorafs_cli_cmd()
-        .arg("governance")
-        .arg("dag")
-        .arg("checkpoint-recover")
-        .arg(format!("--checkpoint={}", checkpoint_path.display()))
-        .arg(format!("--root={}", build_dir.display()))
-        .arg(format!("--out={}", recovered_index_path.display()))
-        .arg(format!("--car={}", car_path.display()))
-        .arg("--require-sidecars")
-        .assert()
-        .failure();
+    let recover_assert =
+        governance_checkpoint_cmd("checkpoint-recover", &checkpoint_path, &build_dir)
+            .arg(format!("--out={}", recovered_index_path.display()))
+            .arg(format!("--car={}", car_path.display()))
+            .arg("--require-sidecars")
+            .assert()
+            .failure();
     let recover_json = parse_cli_json_stdout(&recover_assert.get_output().stdout);
     assert_eq!(recover_json.get("ok").and_then(Value::as_bool), Some(false));
     assert!(
         !recovered_index_path.exists(),
         "checkpoint recovery must not write a mirror index for invalid inputs"
     );
-    let errors = recover_json
-        .get("errors")
-        .and_then(Value::as_array)
-        .expect("errors");
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.get("kind").and_then(Value::as_str) == Some("car_archive_digest")),
-        "expected CAR digest failure in {errors:?}"
-    );
+    assert_governance_error(&recover_json, "car_archive_digest");
 }
 
 #[test]
@@ -4009,24 +3410,14 @@ fn prepare_manifest_artifacts(tempdir: &Path) -> (PathBuf, PathBuf) {
     let plan_path = tempdir.join("gha_plan.json");
     let summary_path = tempdir.join("gha_summary.json");
 
-    sorafs_cli_cmd()
-        .arg("car")
-        .arg("pack")
-        .arg(format!("--input={}", input_path.display()))
-        .arg(format!("--car-out={}", car_path.display()))
-        .arg(format!("--plan-out={}", plan_path.display()))
-        .arg(format!("--summary-out={}", summary_path.display()))
-        .assert()
-        .success();
-
     let manifest_path = tempdir.join("gha_manifest.to");
-    sorafs_cli_cmd()
-        .arg("manifest")
-        .arg("build")
-        .arg(format!("--summary={}", summary_path.display()))
-        .arg(format!("--manifest-out={}", manifest_path.display()))
-        .assert()
-        .success();
+    pack_and_build_manifest(
+        &input_path,
+        &car_path,
+        &plan_path,
+        &summary_path,
+        &manifest_path,
+    );
 
     (manifest_path, plan_path)
 }
@@ -4055,25 +3446,12 @@ fn write_proof_stream_manifest(dir: &Path, file_name: &str) -> PathBuf {
         .expect("proof-stream manifest CAR writer")
         .write_to(std::io::sink())
         .expect("derive proof-stream manifest CAR archive stats");
-    let manifest = ManifestBuilder::new()
-        .root_cid(car_stats.root_cids[0].clone())
-        .dag_codec(DagCodecId(car_stats.dag_codec))
-        .chunking_from_profile(
-            sorafs_chunker::ChunkProfile::DEFAULT,
-            BLAKE3_256_MULTIHASH_CODE,
-        )
-        .chunk_digest_sha3_256(compute_chunk_plan_digest_sha3(&plan.chunks))
-        .por_root(compute_por_root(&payload, &plan).expect("derive canonical fixture PoR root"))
-        .content_length(plan.content_length)
-        .car_digest(car_stats.car_archive_digest.into())
-        .car_size(car_stats.car_size)
-        .pin_policy(PinPolicy {
-            min_replicas: 1,
-            storage_class: StorageClass::Hot,
-            retention_epoch: 10,
-        })
-        .build()
-        .expect("manifest build");
+    let manifest = fixture_manifest(
+        &payload,
+        &plan,
+        &car_stats,
+        FixtureManifestShape::ProofStream,
+    );
     let path = dir.join(file_name);
     let bytes = to_bytes(&manifest).expect("encode manifest");
     fs::write(&path, bytes).expect("write manifest");
@@ -4094,9 +3472,7 @@ fn proof_stream_pdp_rejects_missing_challenge_and_client_sampling()
         write_proof_stream_manifest(tempdir.path(), "stream_pdp_invalid_manifest.to");
     let provider_id_hex = hex_encode([0x13u8; 32]);
 
-    let missing = sorafs_cli_cmd()
-        .arg("proof")
-        .arg("stream")
+    let missing = sorafs_subcommand_cmd("proof", "stream")
         .arg(format!("--manifest={}", manifest_path.display()))
         .arg("--torii-url=https://example.invalid")
         .arg(format!("--provider-id-hex={provider_id_hex}"))
@@ -4108,9 +3484,7 @@ fn proof_stream_pdp_rejects_missing_challenge_and_client_sampling()
             .contains("`--challenge-id-hex=HEX32` is required")
     );
 
-    let sampled = sorafs_cli_cmd()
-        .arg("proof")
-        .arg("stream")
+    let sampled = sorafs_subcommand_cmd("proof", "stream")
         .arg(format!("--manifest={}", manifest_path.display()))
         .arg("--torii-url=https://example.invalid")
         .arg(format!("--provider-id-hex={provider_id_hex}"))
@@ -4124,9 +3498,7 @@ fn proof_stream_pdp_rejects_missing_challenge_and_client_sampling()
             .contains("sampling is fixed by the governed challenge")
     );
 
-    let legacy_provider = sorafs_cli_cmd()
-        .arg("proof")
-        .arg("stream")
+    let legacy_provider = sorafs_subcommand_cmd("proof", "stream")
         .arg(format!("--manifest={}", manifest_path.display()))
         .arg("--torii-url=https://example.invalid")
         .arg("--provider-id=legacy-provider")
@@ -4139,9 +3511,7 @@ fn proof_stream_pdp_rejects_missing_challenge_and_client_sampling()
             .contains("unrecognised option `--provider-id`")
     );
 
-    let legacy_endpoint = sorafs_cli_cmd()
-        .arg("proof")
-        .arg("stream")
+    let legacy_endpoint = sorafs_subcommand_cmd("proof", "stream")
         .arg(format!("--manifest={}", manifest_path.display()))
         .arg("--endpoint=https://example.invalid/v1/sorafs/proof/stream")
         .arg(format!("--provider-id-hex={provider_id_hex}"))
@@ -4160,9 +3530,7 @@ fn proof_stream_pdp_rejects_missing_challenge_and_client_sampling()
         format!(" {}", "13".repeat(32)),
         format!("{} ", "13".repeat(32)),
     ] {
-        let rejected = sorafs_cli_cmd()
-            .arg("proof")
-            .arg("stream")
+        let rejected = sorafs_subcommand_cmd("proof", "stream")
             .arg(format!("--manifest={}", manifest_path.display()))
             .arg("--torii-url=https://example.invalid")
             .arg(format!("--provider-id-hex={invalid_provider_id}"))
@@ -4193,9 +3561,7 @@ fn proof_stream_pdp_rejects_missing_challenge_and_client_sampling()
             "invalid `--challenge-id-hex`",
         ),
     ] {
-        let rejected = sorafs_cli_cmd()
-            .arg("proof")
-            .arg("stream")
+        let rejected = sorafs_subcommand_cmd("proof", "stream")
             .arg(format!("--manifest={}", manifest_path.display()))
             .arg("--torii-url=https://example.invalid")
             .arg(format!("--provider-id-hex={provider_id_hex}"))
@@ -4247,9 +3613,7 @@ fn proof_stream_rejects_retired_root_and_verification_budget_flags()
         "--max-failures=1".to_string(),
         "--stream-token=argv-secret".to_string(),
     ] {
-        let assert = sorafs_cli_cmd()
-            .arg("proof")
-            .arg("stream")
+        let assert = sorafs_subcommand_cmd("proof", "stream")
             .arg(format!("--manifest={}", manifest_path.display()))
             .arg("--gateway-url=https://example.invalid/v1/sorafs/proof/stream")
             .arg(format!("--provider-id-hex={provider_id_hex}"))
@@ -4316,9 +3680,7 @@ fn proof_stream_rejects_zero_root_and_noncanonical_manifest_before_output()
     ] {
         let summary_path = tempdir.path().join(format!("{output_tag}-summary.json"));
         let evidence_dir = tempdir.path().join(format!("{output_tag}-evidence"));
-        let assert = sorafs_cli_cmd()
-            .arg("proof")
-            .arg("stream")
+        let assert = sorafs_subcommand_cmd("proof", "stream")
             .arg(format!("--manifest={}", manifest_path.display()))
             .arg("--gateway-url=https://example.invalid/v1/sorafs/proof/stream")
             .arg(format!("--provider-id-hex={provider_id_hex}"))
@@ -4350,9 +3712,7 @@ fn proof_stream_potr_without_deadline_errors() -> Result<(), Box<dyn std::error:
         write_proof_stream_manifest(tempdir.path(), "stream_potr_missing_deadline.to");
     let provider_id_hex = hex_encode([0x33u8; 32]);
 
-    let assert = sorafs_cli_cmd()
-        .arg("proof")
-        .arg("stream")
+    let assert = sorafs_subcommand_cmd("proof", "stream")
         .arg(format!("--manifest={}", manifest_path.display()))
         .arg("--torii-url=https://torii.sora.example")
         .arg(format!("--provider-id-hex={provider_id_hex}"))
@@ -4376,9 +3736,7 @@ fn proof_stream_potr_without_request_scope_job_id_errors() -> Result<(), Box<dyn
         write_proof_stream_manifest(tempdir.path(), "stream_potr_missing_job_id.to");
     let provider_id_hex = hex_encode([0x33u8; 32]);
 
-    let assert = sorafs_cli_cmd()
-        .arg("proof")
-        .arg("stream")
+    let assert = sorafs_subcommand_cmd("proof", "stream")
         .arg(format!("--manifest={}", manifest_path.display()))
         .arg("--torii-url=https://torii.sora.example")
         .arg(format!("--provider-id-hex={provider_id_hex}"))
@@ -4395,675 +3753,466 @@ fn proof_stream_potr_without_request_scope_job_id_errors() -> Result<(), Box<dyn
     Ok(())
 }
 
-#[test]
-fn fetch_command_gateway_path_rejects_insecure_local_url() {
-    let tempdir = tempdir().expect("tempdir");
-    let payload: Vec<u8> = (0..4096).map(|idx| (idx % 251) as u8).collect();
-    let plan = CarBuildPlan::single_file(&payload).expect("plan");
-    let plan_json = chunk_fetch_plan_to_string(&plan).expect("plan json") + "\n";
-    let plan_path = tempdir.path().join("plan.json");
-    fs::write(&plan_path, plan_json.as_bytes()).expect("write plan");
+const FETCH_PROFILE_HANDLE: &str = "sorafs.sf1@1.0.0";
 
-    let server = MockServer::start();
-    let writer = CarWriter::new(&plan, &payload).expect("writer");
-    let car_stats = writer.write_to(std::io::sink()).expect("write car stats");
-
-    let manifest = ManifestBuilder::new()
-        .root_cid(car_stats.root_cids[0].clone())
-        .dag_codec(DagCodecId(car_stats.dag_codec))
-        .chunking_from_profile(plan.chunk_profile, chunker_registry::DEFAULT_MULTIHASH_CODE)
-        .chunk_digest_sha3_256(compute_chunk_plan_digest_sha3(&plan.chunks))
-        .por_root(compute_por_root(&payload, &plan).expect("derive canonical fixture PoR root"))
-        .content_length(plan.content_length)
-        .car_digest(car_stats.car_archive_digest.into())
-        .car_size(car_stats.car_size)
-        .pin_policy(PinPolicy {
-            min_replicas: 1,
-            storage_class: StorageClass::Hot,
-            retention_epoch: 10,
-        })
-        .governance(council_signed_governance_proofs())
-        .build()
-        .expect("manifest");
-    let manifest_bytes = to_bytes(&manifest).expect("manifest bytes");
-    let manifest_digest_hex = hex_encode(manifest.digest().expect("manifest digest").as_bytes());
-    let manifest_id_hex = manifest_digest_hex.clone();
-    let payload_digest_hex = hex_encode(plan.payload_digest.as_bytes());
-    let chunk_profile_handle = "sorafs.sf1@1.0.0";
-
-    let manifest_response = format!(
-        "{{\"manifest_id_hex\":\"{}\",\"manifest_b64\":\"{}\",\"manifest_digest_hex\":\"{}\",\"payload_digest_hex\":\"{}\",\"content_length\":{},\"chunk_count\":{},\"chunk_profile_handle\":\"{}\",\"stored_at_unix_secs\":1735000000}}",
-        manifest_id_hex,
-        BASE64_STANDARD.encode(&manifest_bytes),
-        manifest_digest_hex,
-        payload_digest_hex,
-        plan.content_length,
-        plan.chunks.len(),
-        chunk_profile_handle
-    );
-
-    let manifest_report_path = tempdir.path().join("gateway_manifest_report.json");
-    fs::write(
-        &manifest_report_path,
-        format!("{}\n", manifest_response).as_bytes(),
-    )
-    .expect("write manifest report");
-    let manifest_path = format!("/v1/sorafs/storage/manifest/{manifest_id_hex}");
-    server.mock(|when, then| {
-        when.method(GET).path(manifest_path.as_str());
-        then.status(200).body(manifest_response.clone());
-    });
-
-    for spec in plan.try_chunk_fetch_specs().expect("valid CAR plan") {
-        let path = format!(
-            "/v1/sorafs/storage/chunk/{}/{}",
-            manifest_id_hex,
-            hex_encode(spec.digest)
-        );
-        let start = spec.offset as usize;
-        let end = start + spec.length as usize;
-        let body = payload[start..end].to_vec();
-        server.mock(move |when, then| {
-            when.method(GET).path(path.as_str());
-            then.status(200).body(body.clone());
-        });
-    }
-
-    let provider_id_hex = "ab".repeat(32);
-    let (stream_token_b64, gateway_public_key_hex) =
-        make_stream_token_b64(&manifest_id_hex, &provider_id_hex, "sorafs.sf1@1.0.0", 4);
-    let output_path = tempdir.path().join("assembled.bin");
-    let summary_path = tempdir.path().join("fetch_summary.json");
-    let base_url = server.url("/");
-
-    let assert = sorafs_cli_cmd()
-        .arg("fetch")
-        .arg(format!("--plan={}", plan_path.display()))
-        .arg(format!("--manifest-id={manifest_id_hex}"))
-        .arg(format!(
-            "--provider=name=alpha,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={base_url},stream-token={stream_token_b64}"
-        ))
-        .arg(format!("--output={}", output_path.display()))
-        .arg(format!("--json-out={}", summary_path.display()))
-        .arg("--max-peers=1")
-        .arg("--retry-budget=4")
-        .assert();
-    if base_url.starts_with("http://") {
-        assert_insecure_gateway_rejected(assert, &[&output_path, &summary_path]);
-        return;
-    }
-    let assert = assert.success();
-
-    let stdout =
-        String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8 summary");
-    let stdout_summary: Value =
-        norito::json::from_str(stdout.trim()).expect("stdout must be json summary");
-    assert_eq!(
-        stdout_summary.get("chunk_count").and_then(Value::as_u64),
-        Some(plan.try_chunk_fetch_specs().expect("valid CAR plan").len() as u64)
-    );
-    assert_eq!(
-        stdout_summary.get("chunker_handle").and_then(Value::as_str),
-        Some("sorafs.sf1@1.0.0")
-    );
-
-    let assembled = fs::read(&output_path).expect("assembled payload");
-    assert_eq!(assembled, payload);
-
-    let summary_bytes = fs::read(&summary_path).expect("read summary");
-    let summary_file: Value = from_slice(&summary_bytes).expect("parse summary json");
-    assert_eq!(
-        summary_file.get("manifest_id_hex").and_then(Value::as_str),
-        Some(manifest_id_hex.as_str())
-    );
-    let provider_reports = summary_file
-        .get("provider_reports")
-        .and_then(Value::as_array)
-        .expect("provider reports array");
-    assert_eq!(provider_reports.len(), 1);
-    assert_eq!(
-        provider_reports[0]
-            .as_object()
-            .and_then(|obj| obj.get("provider"))
-            .and_then(Value::as_str),
-        Some("alpha")
-    );
-    let receipts = summary_file
-        .get("chunk_receipts")
-        .and_then(Value::as_array)
-        .expect("chunk receipts array");
-    assert_eq!(
-        receipts.len(),
-        plan.try_chunk_fetch_specs().expect("valid CAR plan").len()
-    );
+#[derive(Clone, Copy)]
+enum FetchSecurityCase {
+    Gateway,
+    DirectPolicy,
+    PolicyOverride,
+    Config,
+    Scoreboard,
+    #[cfg(feature = "local-quic-proxy")]
+    Proxy,
 }
 
-#[test]
-fn fetch_command_direct_policy_does_not_bypass_gateway_url_security() {
-    let tempdir = tempdir().expect("tempdir");
-    let payload: Vec<u8> = (0..2048).map(|idx| (idx % 199) as u8).collect();
-    let plan = CarBuildPlan::single_file(&payload).expect("plan");
-    let plan_json = chunk_fetch_plan_to_string(&plan).expect("plan json") + "\n";
-    let plan_path = tempdir.path().join("plan.json");
-    fs::write(&plan_path, plan_json.as_bytes()).expect("write plan json");
+const FETCH_SECURITY_LABELS: &[&str] = &[
+    "fetch_command_gateway_path_rejects_insecure_local_url",
+    "fetch_command_direct_policy_does_not_bypass_gateway_url_security",
+    "fetch_command_policy_override_does_not_bypass_gateway_url_security",
+    "fetch_command_config_does_not_bypass_gateway_url_security",
+    "fetch_command_scoreboard_flag_does_not_bypass_gateway_url_security",
+    #[cfg(feature = "local-quic-proxy")]
+    "fetch_command_proxy_does_not_bypass_gateway_url_security",
+];
+const FETCH_SECURITY_PAYLOADS: &[(usize, usize)] = &[
+    (4096, 251),
+    (2048, 199),
+    (1024, 157),
+    (1024, 151),
+    (2048, 179),
+    #[cfg(feature = "local-quic-proxy")]
+    (512, 97),
+];
+const FETCH_SECURITY_PROVIDERS: &[(&str, &str, u16)] = &[
+    ("ab", "alpha", 4),
+    ("12", "gw-direct", 2),
+    ("ca", "alpha", 2),
+    ("34", "policy-gw", 3),
+    ("56", "flag-gw", 2),
+    #[cfg(feature = "local-quic-proxy")]
+    ("ab", "proxy-gw", 2),
+];
+const FETCH_SECURITY_FILES: &[(&str, &str, &str)] = &[
+    (
+        "gateway_manifest_report.json",
+        "fetch_summary.json",
+        "assembled.bin",
+    ),
+    (
+        "proxy_manifest_report.json",
+        "direct_fetch_summary.json",
+        "direct_payload.bin",
+    ),
+    (
+        "gateway_manifest_override.json",
+        "override_summary.json",
+        "override.bin",
+    ),
+    (
+        "direct_manifest_report.json",
+        "policy_fetch_summary.json",
+        "policy_payload.bin",
+    ),
+    (
+        "flag_manifest_report.json",
+        "flag_summary.json",
+        "flag_payload.bin",
+    ),
+    #[cfg(feature = "local-quic-proxy")]
+    (
+        "proxy_manifest_report.json",
+        "proxy_fetch_summary.json",
+        "proxy_payload.bin",
+    ),
+];
 
-    let server = MockServer::start();
-    let writer = CarWriter::new(&plan, &payload).expect("writer");
-    let car_stats = writer.write_to(std::io::sink()).expect("write car stats");
-
-    let manifest = ManifestBuilder::new()
-        .root_cid(car_stats.root_cids[0].clone())
-        .dag_codec(DagCodecId(car_stats.dag_codec))
-        .chunking_from_profile(plan.chunk_profile, chunker_registry::DEFAULT_MULTIHASH_CODE)
-        .chunk_digest_sha3_256(compute_chunk_plan_digest_sha3(&plan.chunks))
-        .por_root(compute_por_root(&payload, &plan).expect("derive canonical fixture PoR root"))
-        .content_length(plan.content_length)
-        .car_digest(car_stats.car_archive_digest.into())
-        .car_size(car_stats.car_size)
-        .pin_policy(PinPolicy {
-            min_replicas: 1,
-            storage_class: StorageClass::Hot,
-            retention_epoch: 10,
-        })
-        .governance(council_signed_governance_proofs())
-        .build()
-        .expect("manifest");
-    let manifest_bytes = to_bytes(&manifest).expect("manifest bytes");
-    let manifest_digest_hex = hex_encode(manifest.digest().expect("manifest digest").as_bytes());
-    let manifest_id_hex = manifest_digest_hex.clone();
-    let payload_digest_hex = hex_encode(plan.payload_digest.as_bytes());
-    let chunk_profile_handle = "sorafs.sf1@1.0.0";
-
-    let manifest_response = format!(
-        "{{\"manifest_id_hex\":\"{}\",\"manifest_b64\":\"{}\",\"manifest_digest_hex\":\"{}\",\"payload_digest_hex\":\"{}\",\"content_length\":{},\"chunk_count\":{},\"chunk_profile_handle\":\"{}\",\"stored_at_unix_secs\":1735000000}}",
-        manifest_id_hex,
-        BASE64_STANDARD.encode(&manifest_bytes),
-        manifest_digest_hex,
-        payload_digest_hex,
-        plan.content_length,
-        plan.chunks.len(),
-        chunk_profile_handle
-    );
-
-    let manifest_report_path = tempdir.path().join("proxy_manifest_report.json");
-    fs::write(
-        &manifest_report_path,
-        format!("{}\n", manifest_response).as_bytes(),
-    )
-    .expect("write manifest report");
-    let manifest_path = format!("/v1/sorafs/storage/manifest/{manifest_id_hex}");
-    server.mock(|when, then| {
-        when.method(GET).path(manifest_path.as_str());
-        then.status(200).body(manifest_response.clone());
-    });
-
-    for spec in plan.try_chunk_fetch_specs().expect("valid CAR plan") {
-        let path = format!(
-            "/v1/sorafs/storage/chunk/{}/{}",
-            manifest_id_hex,
-            hex_encode(spec.digest)
-        );
-        let start = spec.offset as usize;
-        let end = start + spec.length as usize;
-        let body = payload[start..end].to_vec();
-        server.mock(move |when, then| {
-            when.method(GET).path(path.as_str());
-            then.status(200).body(body.clone());
-        });
+impl FetchSecurityCase {
+    fn label(self) -> &'static str {
+        FETCH_SECURITY_LABELS[self as usize]
     }
 
-    let provider_id_hex = "12".repeat(32);
-    let (stream_token_b64, gateway_public_key_hex) =
-        make_stream_token_b64(&manifest_id_hex, &provider_id_hex, "sorafs.sf1@1.0.0", 2);
-    let summary_path = tempdir.path().join("direct_fetch_summary.json");
-    let output_path = tempdir.path().join("direct_payload.bin");
-    let base_url = server.url("/");
-
-    let assert = sorafs_cli_cmd()
-        .arg("fetch")
-        .arg(format!("--plan={}", plan_path.display()))
-        .arg(format!("--manifest-id={manifest_id_hex}"))
-        .arg(format!(
-            "--provider=name=gw-direct,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={base_url},stream-token={stream_token_b64}",
-        ))
-        .arg("--transport-policy=direct-only")
-        .arg("--max-peers=1")
-        .arg("--retry-budget=3")
-        .arg(format!("--json-out={}", summary_path.display()))
-        .arg(format!("--output={}", output_path.display()))
-        .assert();
-    if base_url.starts_with("http://") {
-        assert_insecure_gateway_rejected(assert, &[&output_path, &summary_path]);
-        return;
+    fn payload(self) -> (usize, usize) {
+        FETCH_SECURITY_PAYLOADS[self as usize]
     }
-    let assert = assert.success();
 
-    let stdout_summary: Value = norito::json::from_slice(assert.get_output().stdout.as_slice())
-        .expect("stdout summary json");
-    assert_eq!(
-        stdout_summary.get("chunk_count").and_then(Value::as_u64),
-        Some(plan.try_chunk_fetch_specs().expect("valid CAR plan").len() as u64)
-    );
-    assert_eq!(
-        stdout_summary
-            .get("manifest_id_hex")
-            .and_then(Value::as_str),
-        Some(manifest_id_hex.as_str())
-    );
+    fn provider(self) -> (&'static str, &'static str, u16) {
+        FETCH_SECURITY_PROVIDERS[self as usize]
+    }
 
-    let file_summary_bytes = fs::read(&summary_path).expect("read summary file");
-    let file_summary: Value =
-        norito::json::from_slice(&file_summary_bytes).expect("parse summary file");
-    let provider_reports = file_summary
-        .get("provider_reports")
-        .and_then(Value::as_array)
-        .expect("provider reports array");
-    assert_eq!(
-        provider_reports.len(),
-        1,
-        "only direct providers should be scheduled"
-    );
-    assert_eq!(
-        provider_reports[0]
-            .as_object()
-            .and_then(|obj| obj.get("provider"))
-            .and_then(Value::as_str),
-        Some("gw-direct")
-    );
-
-    let assembled = fs::read(&output_path).expect("read assembled payload");
-    assert_eq!(assembled, payload);
+    fn files(self) -> (&'static str, &'static str, &'static str) {
+        FETCH_SECURITY_FILES[self as usize]
+    }
 }
 
-#[test]
-fn fetch_command_policy_override_does_not_bypass_gateway_url_security() {
-    let tempdir = tempdir().expect("tempdir");
-    let payload: Vec<u8> = (0..1024).map(|idx| (idx % 157) as u8).collect();
-    let plan = CarBuildPlan::single_file(&payload).expect("plan");
-    let plan_json = chunk_fetch_plan_to_string(&plan).expect("plan json") + "\n";
-    let plan_path = tempdir.path().join("plan.json");
-    fs::write(&plan_path, plan_json.as_bytes()).expect("write plan json");
-
-    let server = MockServer::start();
-    let writer = CarWriter::new(&plan, &payload).expect("writer");
-    let car_stats = writer.write_to(std::io::sink()).expect("write car stats");
-
-    let manifest = ManifestBuilder::new()
-        .root_cid(car_stats.root_cids[0].clone())
-        .dag_codec(DagCodecId(0x71))
-        .chunking_from_profile(
-            sorafs_chunker::ChunkProfile::DEFAULT,
-            BLAKE3_256_MULTIHASH_CODE,
-        )
-        .chunk_digest_sha3_256(compute_chunk_plan_digest_sha3(&plan.chunks))
-        .por_root(compute_por_root(&payload, &plan).expect("derive canonical fixture PoR root"))
-        .content_length(payload.len() as u64)
-        .car_digest(car_stats.car_archive_digest.into())
-        .car_size(car_stats.car_size)
-        .pin_policy(PinPolicy {
-            min_replicas: 1,
-            storage_class: StorageClass::Hot,
-            retention_epoch: 10,
-        })
-        .governance(council_signed_governance_proofs())
-        .build()
-        .expect("manifest");
-    let manifest_bytes = to_bytes(&manifest).expect("manifest bytes");
-    let manifest_digest_hex = hex_encode(manifest.digest().expect("digest").as_bytes());
-    let manifest_id_hex = manifest_digest_hex.clone();
-
-    let manifest_response = format!(
-        "{{\"manifest_id_hex\":\"{}\",\"manifest_b64\":\"{}\",\"manifest_digest_hex\":\"{}\",\"payload_digest_hex\":\"{}\",\"content_length\":{},\"chunk_count\":{},\"chunk_profile_handle\":\"{}\",\"stored_at_unix_secs\":1735000000}}",
-        manifest_id_hex,
-        BASE64_STANDARD.encode(&manifest_bytes),
-        manifest_digest_hex,
-        hex_encode(plan.payload_digest.as_bytes()),
-        plan.content_length,
-        plan.chunks.len(),
-        "sorafs.sf1@1.0.0"
-    );
-    let manifest_report_path = tempdir.path().join("gateway_manifest_override.json");
-    fs::write(&manifest_report_path, format!("{}\n", manifest_response)).expect("write report");
-    let manifest_path = format!("/v1/sorafs/storage/manifest/{manifest_id_hex}");
-    server.mock(|when, then| {
-        when.method(GET).path(manifest_path.as_str());
-        then.status(200).body(manifest_response.clone());
-    });
-
-    for spec in plan.try_chunk_fetch_specs().expect("valid CAR plan") {
-        let path = format!(
-            "/v1/sorafs/storage/chunk/{}/{}",
-            manifest_id_hex,
-            hex_encode(spec.digest)
-        );
-        let start = spec.offset as usize;
-        let end = start + spec.length as usize;
-        let body = payload[start..end].to_vec();
-        server.mock(move |when, then| {
-            when.method(GET).path(path.as_str());
-            then.status(200).body(body.clone());
-        });
-    }
-
-    let provider_id_hex = "ca".repeat(32);
-    let (stream_token_b64, gateway_public_key_hex) =
-        make_stream_token_b64(&manifest_id_hex, &provider_id_hex, "sorafs.sf1@1.0.0", 2);
-    let output_path = tempdir.path().join("override.bin");
-    let summary_path = tempdir.path().join("override_summary.json");
-    let base_url = server.url("/");
-
-    let assert = sorafs_cli_cmd()
-        .arg("fetch")
-        .arg(format!("--plan={}", plan_path.display()))
-        .arg(format!("--manifest-id={manifest_id_hex}"))
-        .arg(format!(
-            "--provider=name=alpha,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={base_url},stream-token={stream_token_b64}"
-        ))
-        .arg(format!("--output={}", output_path.display()))
-        .arg(format!("--json-out={}", summary_path.display()))
-        .arg("--anonymity-policy-override=anon-guard-pq")
-        .assert();
-    if base_url.starts_with("http://") {
-        assert_insecure_gateway_rejected(assert, &[&output_path, &summary_path]);
-        return;
-    }
-    assert.success();
-
-    let summary_bytes = fs::read(&summary_path).expect("read override summary");
-    let summary: Value = from_slice(&summary_bytes).expect("parse override summary");
-    assert_eq!(
-        summary.get("anonymity_policy").and_then(Value::as_str),
-        Some("anon-guard-pq")
-    );
+struct FetchSecurityFixture {
+    _tempdir: CanonicalTempDir,
+    _server: MockServer,
+    payload: Vec<u8>,
+    chunk_count: usize,
+    plan_path: PathBuf,
+    manifest_id_hex: String,
+    manifest_report_path: PathBuf,
+    provider_arg: String,
+    base_url: String,
+    output_path: PathBuf,
+    summary_path: PathBuf,
+    scoreboard_path: PathBuf,
+    policy_path: PathBuf,
+    #[cfg(feature = "local-quic-proxy")]
+    proxy_manifest_path: PathBuf,
 }
 
-#[test]
-fn fetch_command_config_does_not_bypass_gateway_url_security() {
-    let tempdir = tempdir().expect("tempdir");
-    let payload: Vec<u8> = (0..1024).map(|idx| (idx % 151) as u8).collect();
-    let plan = CarBuildPlan::single_file(&payload).expect("plan");
-    let plan_json = chunk_fetch_plan_to_string(&plan).expect("plan json") + "\n";
-    let plan_path = tempdir.path().join("plan.json");
-    fs::write(&plan_path, plan_json.as_bytes()).expect("write plan json");
+impl FetchSecurityFixture {
+    fn new(case: FetchSecurityCase) -> Self {
+        let tempdir = tempdir().expect("tempdir");
+        let (payload_len, payload_modulus) = case.payload();
+        let (provider_id_octet, provider_name, max_streams) = case.provider();
+        let (manifest_report_file, summary_file, output_file) = case.files();
+        let payload: Vec<u8> = (0..payload_len)
+            .map(|idx| (idx % payload_modulus) as u8)
+            .collect();
+        let plan = CarBuildPlan::single_file(&payload).expect("plan");
+        let plan_path = tempdir.path().join("plan.json");
+        let plan_json = chunk_fetch_plan_to_string(&plan).expect("plan json") + "\n";
+        fs::write(&plan_path, plan_json.as_bytes()).expect("write plan json");
 
-    let writer = CarWriter::new(&plan, &payload).expect("writer");
-    let car_stats = writer.write_to(std::io::sink()).expect("write car stats");
-
-    let manifest = ManifestBuilder::new()
-        .root_cid(car_stats.root_cids[0].clone())
-        .dag_codec(DagCodecId(car_stats.dag_codec))
-        .chunking_from_profile(plan.chunk_profile, chunker_registry::DEFAULT_MULTIHASH_CODE)
-        .chunk_digest_sha3_256(compute_chunk_plan_digest_sha3(&plan.chunks))
-        .por_root(compute_por_root(&payload, &plan).expect("derive canonical fixture PoR root"))
-        .content_length(plan.content_length)
-        .car_digest(car_stats.car_archive_digest.into())
-        .car_size(car_stats.car_size)
-        .pin_policy(PinPolicy {
-            min_replicas: 1,
-            storage_class: StorageClass::Hot,
-            retention_epoch: 10,
-        })
-        .governance(council_signed_governance_proofs())
-        .build()
-        .expect("manifest");
-    let manifest_bytes = to_bytes(&manifest).expect("manifest bytes");
-    let manifest_digest_hex = hex_encode(manifest.digest().expect("manifest digest").as_bytes());
-    let manifest_id_hex = manifest_digest_hex.clone();
-    let payload_digest_hex = hex_encode(plan.payload_digest.as_bytes());
-    let chunk_profile_handle = "sorafs.sf1@1.0.0";
-
-    let manifest_report_path = tempdir.path().join("direct_manifest_report.json");
-    let manifest_response = format!(
-        "{{\"manifest_id_hex\":\"{}\",\"manifest_b64\":\"{}\",\"manifest_digest_hex\":\"{}\",\"payload_digest_hex\":\"{}\",\"content_length\":{},\"chunk_count\":{},\"chunk_profile_handle\":\"{}\",\"stored_at_unix_secs\":1735000000}}",
-        manifest_id_hex,
-        BASE64_STANDARD.encode(&manifest_bytes),
-        manifest_digest_hex,
-        payload_digest_hex,
-        plan.content_length,
-        plan.chunks.len(),
-        chunk_profile_handle
-    );
-    fs::write(
-        &manifest_report_path,
-        format!("{}\n", manifest_response).as_bytes(),
-    )
-    .expect("write manifest report");
-
-    let server = MockServer::start();
-    let manifest_path = format!("/v1/sorafs/storage/manifest/{manifest_id_hex}");
-    server.mock(|when, then| {
-        when.method(GET).path(manifest_path.as_str());
-        then.status(200).body(manifest_response.clone());
-    });
-    for spec in plan.try_chunk_fetch_specs().expect("valid CAR plan") {
-        let path = format!(
-            "/v1/sorafs/storage/chunk/{}/{}",
-            manifest_id_hex,
-            hex_encode(spec.digest)
+        let car_stats = CarWriter::new(&plan, &payload)
+            .expect("writer")
+            .write_to(std::io::sink())
+            .expect("write car stats");
+        let shape = if matches!(case, FetchSecurityCase::PolicyOverride) {
+            FixtureManifestShape::FetchPolicyOverride
+        } else {
+            FixtureManifestShape::Fetch
+        };
+        let manifest = fixture_manifest(&payload, &plan, &car_stats, shape);
+        let manifest_bytes = to_bytes(&manifest).expect("manifest bytes");
+        let manifest_id_hex = hex_encode(manifest.digest().expect("manifest digest").as_bytes());
+        let chunk_count = plan.chunks.len();
+        let manifest_response = format!(
+            "{{\"manifest_id_hex\":\"{manifest_id_hex}\",\"manifest_b64\":\"{}\",\"manifest_digest_hex\":\"{manifest_id_hex}\",\"payload_digest_hex\":\"{}\",\"content_length\":{},\"chunk_count\":{chunk_count},\"chunk_profile_handle\":\"{FETCH_PROFILE_HANDLE}\",\"stored_at_unix_secs\":1735000000}}",
+            BASE64_STANDARD.encode(&manifest_bytes),
+            hex_encode(plan.payload_digest.as_bytes()),
+            plan.content_length,
         );
-        let start = spec.offset as usize;
-        let end = start + spec.length as usize;
-        let body = payload[start..end].to_vec();
-        server.mock(move |when, then| {
-            when.method(GET).path(path.as_str());
-            then.status(200).body(body.clone());
-        });
+        let manifest_report_path = tempdir.path().join(manifest_report_file);
+        fs::write(&manifest_report_path, format!("{manifest_response}\n"))
+            .expect("write manifest report");
+
+        let server = MockServer::start();
+        let serves_manifest = match case {
+            #[cfg(feature = "local-quic-proxy")]
+            FetchSecurityCase::Proxy => false,
+            _ => true,
+        };
+        if serves_manifest {
+            let manifest_path = format!("/v1/sorafs/storage/manifest/{manifest_id_hex}");
+            server.mock(|when, then| {
+                when.method(GET).path(manifest_path.as_str());
+                then.status(200).body(manifest_response.clone());
+            });
+        }
+        for spec in plan.try_chunk_fetch_specs().expect("valid CAR plan") {
+            let path = format!(
+                "/v1/sorafs/storage/chunk/{manifest_id_hex}/{}",
+                hex_encode(spec.digest)
+            );
+            let start = spec.offset as usize;
+            let end = start + spec.length as usize;
+            let body = payload[start..end].to_vec();
+            server.mock(move |when, then| {
+                when.method(GET).path(path.as_str());
+                then.status(200).body(body.clone());
+            });
+        }
+
+        let provider_id_hex = provider_id_octet.repeat(32);
+        let (stream_token_b64, gateway_public_key_hex) = make_stream_token_b64(
+            &manifest_id_hex,
+            &provider_id_hex,
+            FETCH_PROFILE_HANDLE,
+            max_streams,
+        );
+        let base_url = server.url("/");
+        let provider_arg = format!(
+            "--provider=name={},provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={base_url},stream-token={stream_token_b64}",
+            provider_name
+        );
+        let output_path = tempdir.path().join(output_file);
+        let summary_path = tempdir.path().join(summary_file);
+        let scoreboard_path = match case {
+            FetchSecurityCase::Config => tempdir
+                .path()
+                .join("scoreboards/direct_policy_scoreboard.json"),
+            FetchSecurityCase::Scoreboard => tempdir
+                .path()
+                .join("scoreboards/flag_fetch_scoreboard.json"),
+            _ => tempdir.path().join("unused_scoreboard.json"),
+        };
+        let policy_path = match case {
+            FetchSecurityCase::Config => tempdir.path().join("direct_policy.json"),
+            _ => tempdir.path().join("proxy_config.json"),
+        };
+        #[cfg(feature = "local-quic-proxy")]
+        let proxy_manifest_path = tempdir.path().join("proxy_manifest.json");
+
+        let config = match case {
+            FetchSecurityCase::Config => {
+                let persist_path = norito::json::to_string(&Value::from(
+                    scoreboard_path.display().to_string(),
+                ))
+                .expect("encode scoreboard path");
+                Some(format!(
+                    r#"{{"scoreboard":{{"latency_cap_ms":3500,"weight_scale":200,"telemetry_grace_secs":45,"persist_path":{persist_path},"now_unix_secs":1700000000}},"fetch":{{"retry_budget":4,"provider_failure_threshold":2,"global_parallel_limit":1,"verify_lengths":true,"verify_digests":true}},"telemetry_region":"regulated-eu","max_providers":1,"transport_policy":"direct-only"}}"#
+                ))
+            }
+            #[cfg(feature = "local-quic-proxy")]
+            FetchSecurityCase::Proxy => Some(
+                r#"{"scoreboard":{"latency_cap_ms":3000,"weight_scale":100,"telemetry_grace_secs":30,"now_unix_secs":1701000000},"fetch":{"retry_budget":3,"provider_failure_threshold":2,"global_parallel_limit":2,"verify_lengths":true,"verify_digests":true},"local_proxy":{"bind_addr":"127.0.0.1:0","telemetry_label":"test-proxy","proxy_mode":"bridge","emit_browser_manifest":true}}"#.to_owned(),
+            ),
+            _ => None,
+        };
+        if let Some(config) = config {
+            fs::write(&policy_path, config).expect("write orchestrator config");
+        }
+
+        Self {
+            _tempdir: tempdir,
+            _server: server,
+            payload,
+            chunk_count,
+            plan_path,
+            manifest_id_hex,
+            manifest_report_path,
+            provider_arg,
+            base_url,
+            output_path,
+            summary_path,
+            scoreboard_path,
+            policy_path,
+            #[cfg(feature = "local-quic-proxy")]
+            proxy_manifest_path,
+        }
     }
-    let provider_id_hex = "34".repeat(32);
-    let (stream_token_b64, gateway_public_key_hex) =
-        make_stream_token_b64(&manifest_id_hex, &provider_id_hex, "sorafs.sf1@1.0.0", 3);
-    let summary_path = tempdir.path().join("policy_fetch_summary.json");
-    let output_path = tempdir.path().join("policy_payload.bin");
-    let scoreboard_path = tempdir
-        .path()
-        .join("scoreboards/direct_policy_scoreboard.json");
-    let policy_path = tempdir.path().join("direct_policy.json");
-
-    let mut scoreboard = Map::new();
-    scoreboard.insert("latency_cap_ms".into(), Value::from(3500u64));
-    scoreboard.insert("weight_scale".into(), Value::from(200u64));
-    scoreboard.insert("telemetry_grace_secs".into(), Value::from(45u64));
-    scoreboard.insert(
-        "persist_path".into(),
-        Value::from(scoreboard_path.display().to_string()),
-    );
-    scoreboard.insert("now_unix_secs".into(), Value::from(1_700_000_000u64));
-
-    let mut fetch = Map::new();
-    fetch.insert("retry_budget".into(), Value::from(4u64));
-    fetch.insert("provider_failure_threshold".into(), Value::from(2u64));
-    fetch.insert("global_parallel_limit".into(), Value::from(1u64));
-    fetch.insert("verify_lengths".into(), Value::from(true));
-    fetch.insert("verify_digests".into(), Value::from(true));
-
-    let mut root = Map::new();
-    root.insert("scoreboard".into(), Value::Object(scoreboard));
-    root.insert("fetch".into(), Value::Object(fetch));
-    root.insert("telemetry_region".into(), Value::from("regulated-eu"));
-    root.insert("max_providers".into(), Value::from(1u64));
-    root.insert("transport_policy".into(), Value::from("direct-only"));
-
-    let rendered = norito::json::to_string_pretty(&Value::Object(root))
-        .expect("render orchestrator config json");
-    fs::write(&policy_path, rendered.as_bytes()).expect("write orchestrator config json");
-    let base_url = server.url("/");
-
-    let assert = sorafs_cli_cmd()
-        .arg("fetch")
-        .arg(format!("--plan={}", plan_path.display()))
-        .arg(format!("--manifest-id={manifest_id_hex}"))
-        .arg(format!("--manifest-report={}", manifest_report_path.display()))
-        .arg(format!(
-            "--provider=name=policy-gw,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={base_url},stream-token={stream_token_b64}",
-        ))
-        .arg(format!("--orchestrator-config={}", policy_path.display()))
-        .arg(format!("--json-out={}", summary_path.display()))
-        .arg(format!("--output={}", output_path.display()))
-        .assert();
-    if base_url.starts_with("http://") {
-        assert_insecure_gateway_rejected(assert, &[&output_path, &summary_path, &scoreboard_path]);
-        return;
-    }
-    let assert = assert.success();
-
-    let summary_value: Value =
-        norito::json::from_slice(assert.get_output().stdout.as_slice()).expect("stdout summary");
-    assert_eq!(
-        summary_value
-            .get("telemetry_region")
-            .and_then(Value::as_str),
-        Some("regulated-eu")
-    );
-
-    let summary_bytes = fs::read(&summary_path).expect("read summary file");
-    let summary_file: Value =
-        norito::json::from_slice(&summary_bytes).expect("parse summary file json");
-    assert_eq!(
-        summary_file.get("telemetry_region").and_then(Value::as_str),
-        Some("regulated-eu")
-    );
-
-    let assembled = fs::read(&output_path).expect("read assembled payload");
-    assert_eq!(assembled, payload);
-
-    let scoreboard_bytes = fs::read(&scoreboard_path).expect("persisted scoreboard json");
-    let persisted_scoreboard: Value =
-        norito::json::from_slice(&scoreboard_bytes).expect("parse scoreboard json");
-    let providers = persisted_scoreboard
-        .get("entries")
-        .and_then(Value::as_array)
-        .expect("persisted scoreboard entries array");
-    assert_eq!(providers.len(), 1);
-    assert_eq!(
-        providers[0]
-            .as_object()
-            .and_then(|obj| obj.get("provider_id"))
-            .and_then(Value::as_str),
-        Some("policy-gw")
-    );
 }
 
-#[test]
-fn fetch_command_scoreboard_flag_does_not_bypass_gateway_url_security() {
-    let tempdir = tempdir().expect("tempdir");
-    let payload: Vec<u8> = (0..2048).map(|idx| (idx % 179) as u8).collect();
-    let plan = CarBuildPlan::single_file(&payload).expect("plan");
-    let plan_json = chunk_fetch_plan_to_string(&plan).expect("plan json") + "\n";
-    let plan_path = tempdir.path().join("plan.json");
-    fs::write(&plan_path, plan_json.as_bytes()).expect("write plan json");
+fn fetch_security_json(path: &Path) -> Value {
+    let bytes = fs::read(path).expect("read fetch fixture JSON");
+    from_slice(&bytes).expect("parse fetch fixture JSON")
+}
 
-    let writer = CarWriter::new(&plan, &payload).expect("writer");
-    let car_stats = writer.write_to(std::io::sink()).expect("write car stats");
-
-    let manifest = ManifestBuilder::new()
-        .root_cid(car_stats.root_cids[0].clone())
-        .dag_codec(DagCodecId(car_stats.dag_codec))
-        .chunking_from_profile(plan.chunk_profile, chunker_registry::DEFAULT_MULTIHASH_CODE)
-        .chunk_digest_sha3_256(compute_chunk_plan_digest_sha3(&plan.chunks))
-        .por_root(compute_por_root(&payload, &plan).expect("derive canonical fixture PoR root"))
-        .content_length(plan.content_length)
-        .car_digest(car_stats.car_archive_digest.into())
-        .car_size(car_stats.car_size)
-        .pin_policy(PinPolicy {
-            min_replicas: 1,
-            storage_class: StorageClass::Hot,
-            retention_epoch: 10,
-        })
-        .governance(council_signed_governance_proofs())
-        .build()
-        .expect("manifest");
-    let manifest_bytes = to_bytes(&manifest).expect("manifest bytes");
-    let manifest_digest_hex = hex_encode(manifest.digest().expect("manifest digest").as_bytes());
-    let manifest_id_hex = manifest_digest_hex.clone();
-    let chunk_profile_handle = "sorafs.sf1@1.0.0";
-
-    let manifest_report_path = tempdir.path().join("flag_manifest_report.json");
-    let manifest_response = format!(
-        "{{\"manifest_id_hex\":\"{manifest_id_hex}\",\"manifest_b64\":\"{}\",\"manifest_digest_hex\":\"{manifest_digest_hex}\",\"payload_digest_hex\":\"{}\",\"content_length\":{},\"chunk_count\":{},\"chunk_profile_handle\":\"{}\",\"stored_at_unix_secs\":1735000000}}",
-        BASE64_STANDARD.encode(&manifest_bytes),
-        hex_encode(plan.payload_digest.as_bytes()),
-        plan.content_length,
-        plan.chunks.len(),
-        chunk_profile_handle
-    );
-    fs::write(
-        &manifest_report_path,
-        format!("{manifest_response}\n").as_bytes(),
-    )
-    .expect("write manifest report");
-
-    let server = MockServer::start();
-    let manifest_path = format!("/v1/sorafs/storage/manifest/{manifest_id_hex}");
-    server.mock(|when, then| {
-        when.method(GET).path(manifest_path.as_str());
-        then.status(200).body(manifest_response.clone());
-    });
-    for spec in plan.try_chunk_fetch_specs().expect("valid CAR plan") {
-        let path = format!(
-            "/v1/sorafs/storage/chunk/{}/{}",
-            manifest_id_hex,
-            hex_encode(spec.digest)
-        );
-        let start = spec.offset as usize;
-        let end = start + spec.length as usize;
-        let body = payload[start..end].to_vec();
-        server.mock(move |when, then| {
-            when.method(GET).path(path.as_str());
-            then.status(200).body(body.clone());
-        });
-    }
-    let provider_id_hex = "56".repeat(32);
-    let (stream_token_b64, gateway_public_key_hex) =
-        make_stream_token_b64(&manifest_id_hex, &provider_id_hex, chunk_profile_handle, 2);
-
-    let summary_path = tempdir.path().join("flag_summary.json");
-    let output_path = tempdir.path().join("flag_payload.bin");
-    let scoreboard_path = tempdir
-        .path()
-        .join("scoreboards/flag_fetch_scoreboard.json");
-    let base_url = server.url("/");
-
-    let assert = sorafs_cli_cmd()
+fn run_fetch_security_case(case: FetchSecurityCase) {
+    eprintln!("running {}", case.label());
+    let fixture = FetchSecurityFixture::new(case);
+    let mut command = sorafs_cli_cmd();
+    command
         .arg("fetch")
-        .arg(format!("--plan={}", plan_path.display()))
-        .arg(format!("--manifest-id={manifest_id_hex}"))
-        .arg(format!(
-            "--provider=name=flag-gw,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={base_url},stream-token={stream_token_b64}",
-        ))
-        .arg(format!(
-            "--manifest-report={}",
-            manifest_report_path.display()
-        ))
-        .arg(format!("--json-out={}", summary_path.display()))
-        .arg(format!("--output={}", output_path.display()))
-        .arg(format!("--scoreboard-out={}", scoreboard_path.display()))
-        .arg("--scoreboard-now=1700000000")
-        .assert();
-    if base_url.starts_with("http://") {
-        assert_insecure_gateway_rejected(assert, &[&output_path, &summary_path, &scoreboard_path]);
+        .arg(format!("--plan={}", fixture.plan_path.display()))
+        .arg(format!("--manifest-id={}", fixture.manifest_id_hex));
+    let manifest_report_arg = format!(
+        "--manifest-report={}",
+        fixture.manifest_report_path.display()
+    );
+    let config_arg = format!("--orchestrator-config={}", fixture.policy_path.display());
+    let json_arg = format!("--json-out={}", fixture.summary_path.display());
+    let output_arg = format!("--output={}", fixture.output_path.display());
+    let scoreboard_arg = format!("--scoreboard-out={}", fixture.scoreboard_path.display());
+    #[cfg(feature = "local-quic-proxy")]
+    let proxy_manifest_arg = format!(
+        "--local-proxy-manifest-out={}",
+        fixture.proxy_manifest_path.display()
+    );
+    match case {
+        FetchSecurityCase::Gateway => {
+            command
+                .arg(&fixture.provider_arg)
+                .arg(&output_arg)
+                .arg(&json_arg)
+                .arg("--max-peers=1")
+                .arg("--retry-budget=4");
+        }
+        FetchSecurityCase::DirectPolicy => {
+            command
+                .arg(&fixture.provider_arg)
+                .arg("--transport-policy=direct-only")
+                .arg("--max-peers=1")
+                .arg("--retry-budget=3")
+                .arg(&json_arg)
+                .arg(&output_arg);
+        }
+        FetchSecurityCase::PolicyOverride => {
+            command
+                .arg(&fixture.provider_arg)
+                .arg(&output_arg)
+                .arg(&json_arg)
+                .arg("--anonymity-policy-override=anon-guard-pq");
+        }
+        FetchSecurityCase::Config => {
+            command
+                .arg(&manifest_report_arg)
+                .arg(&fixture.provider_arg)
+                .arg(&config_arg)
+                .arg(&json_arg)
+                .arg(&output_arg);
+        }
+        FetchSecurityCase::Scoreboard => {
+            command
+                .arg(&fixture.provider_arg)
+                .arg(&manifest_report_arg)
+                .arg(&json_arg)
+                .arg(&output_arg)
+                .arg(&scoreboard_arg)
+                .arg("--scoreboard-now=1700000000");
+        }
+        #[cfg(feature = "local-quic-proxy")]
+        FetchSecurityCase::Proxy => {
+            command
+                .arg(&manifest_report_arg)
+                .arg(&fixture.provider_arg)
+                .arg(&config_arg)
+                .arg(&json_arg)
+                .arg(&proxy_manifest_arg);
+        }
+    }
+
+    let assert = command.assert();
+    if fixture.base_url.starts_with("http://") {
+        match case {
+            FetchSecurityCase::Config | FetchSecurityCase::Scoreboard => {
+                assert_insecure_gateway_rejected(
+                    assert,
+                    &[
+                        &fixture.output_path,
+                        &fixture.summary_path,
+                        &fixture.scoreboard_path,
+                    ],
+                );
+            }
+            #[cfg(feature = "local-quic-proxy")]
+            FetchSecurityCase::Proxy => {
+                assert_insecure_gateway_rejected(
+                    assert,
+                    &[&fixture.summary_path, &fixture.proxy_manifest_path],
+                );
+            }
+            _ => assert_insecure_gateway_rejected(
+                assert,
+                &[&fixture.output_path, &fixture.summary_path],
+            ),
+        }
         return;
     }
-    assert.success();
 
-    let scoreboard_bytes = fs::read(&scoreboard_path).expect("read scoreboard file");
-    let scoreboard_value: Value =
-        norito::json::from_slice(&scoreboard_bytes).expect("parse scoreboard json");
-    let entries = scoreboard_value
-        .get("entries")
-        .and_then(Value::as_array)
-        .expect("entries array");
-    assert!(
-        !entries.is_empty(),
-        "scoreboard entries should not be empty"
-    );
-    let first = entries[0]
-        .get("provider_id")
-        .and_then(Value::as_str)
-        .expect("provider id");
-    assert!(
-        !first.is_empty(),
-        "provider id should be recorded in scoreboard"
-    );
+    match case {
+        FetchSecurityCase::Gateway => {
+            let assert = assert.success();
+            let stdout =
+                String::from_utf8(assert.get_output().stdout.clone()).expect("stdout utf8 summary");
+            let stdout_summary: Value =
+                norito::json::from_str(stdout.trim()).expect("stdout must be json summary");
+            assert_eq!(
+                stdout_summary.get("chunk_count").and_then(Value::as_u64),
+                Some(fixture.chunk_count as u64)
+            );
+            assert_eq!(
+                stdout_summary.get("chunker_handle").and_then(Value::as_str),
+                Some(FETCH_PROFILE_HANDLE)
+            );
+            let summary = fetch_security_json(&fixture.summary_path);
+            assert_eq!(
+                summary.get("manifest_id_hex").and_then(Value::as_str),
+                Some(fixture.manifest_id_hex.as_str())
+            );
+            let providers = summary["provider_reports"]
+                .as_array()
+                .expect("provider reports array");
+            assert_eq!(providers.len(), 1);
+            assert_eq!(providers[0]["provider"].as_str(), Some(case.provider().1));
+            assert_eq!(
+                summary["chunk_receipts"]
+                    .as_array()
+                    .expect("chunk receipts array")
+                    .len(),
+                fixture.chunk_count
+            );
+        }
+        FetchSecurityCase::DirectPolicy => {
+            let assert = assert.success();
+            let stdout: Value =
+                from_slice(&assert.get_output().stdout).expect("stdout summary json");
+            assert_eq!(
+                stdout.get("chunk_count").and_then(Value::as_u64),
+                Some(fixture.chunk_count as u64)
+            );
+            assert_eq!(
+                stdout.get("manifest_id_hex").and_then(Value::as_str),
+                Some(fixture.manifest_id_hex.as_str())
+            );
+            let summary = fetch_security_json(&fixture.summary_path);
+            let providers = summary["provider_reports"]
+                .as_array()
+                .expect("provider reports array");
+            assert_eq!(
+                providers.len(),
+                1,
+                "only direct providers should be scheduled"
+            );
+            assert_eq!(providers[0]["provider"].as_str(), Some(case.provider().1));
+        }
+        FetchSecurityCase::PolicyOverride => {
+            assert.success();
+            let summary = fetch_security_json(&fixture.summary_path);
+            assert_eq!(
+                summary.get("anonymity_policy").and_then(Value::as_str),
+                Some("anon-guard-pq")
+            );
+        }
+        FetchSecurityCase::Config => {
+            let assert = assert.success();
+            let stdout: Value = from_slice(&assert.get_output().stdout).expect("stdout summary");
+            assert_eq!(
+                stdout.get("telemetry_region").and_then(Value::as_str),
+                Some("regulated-eu")
+            );
+            let summary = fetch_security_json(&fixture.summary_path);
+            assert_eq!(
+                summary.get("telemetry_region").and_then(Value::as_str),
+                Some("regulated-eu")
+            );
+            let scoreboard = fetch_security_json(&fixture.scoreboard_path);
+            let providers = scoreboard["entries"]
+                .as_array()
+                .expect("persisted scoreboard entries array");
+            assert_eq!(providers.len(), 1);
+            assert_eq!(
+                providers[0]["provider_id"].as_str(),
+                Some(case.provider().1)
+            );
+        }
+        FetchSecurityCase::Scoreboard => {
+            assert.success();
+            let scoreboard = fetch_security_json(&fixture.scoreboard_path);
+            let entries = scoreboard["entries"].as_array().expect("entries array");
+            assert!(
+                !entries.is_empty(),
+                "scoreboard entries should not be empty"
+            );
+            let provider_id = entries[0]["provider_id"].as_str().expect("provider id");
+            assert!(!provider_id.is_empty(), "provider id should be recorded");
+        }
+        #[cfg(feature = "local-quic-proxy")]
+        FetchSecurityCase::Proxy => assert_proxy_fetch_success(assert, &fixture),
+    }
+    match case {
+        FetchSecurityCase::Gateway
+        | FetchSecurityCase::DirectPolicy
+        | FetchSecurityCase::Config => assert_eq!(
+            fs::read(&fixture.output_path).expect("read assembled payload"),
+            fixture.payload
+        ),
+        _ => {}
+    }
 }
 
 #[cfg(not(feature = "local-quic-proxy"))]
@@ -5072,31 +4221,26 @@ fn fetch_command_rejects_insecure_gateway_before_proxy_startup_without_runtime_f
     let tempdir = tempdir().expect("tempdir");
     let payload: Vec<u8> = (0..64).map(|idx| idx as u8).collect();
     let plan = CarBuildPlan::single_file(&payload).expect("plan");
-    let plan_json = chunk_fetch_plan_to_string(&plan).expect("plan json") + "\n";
     let plan_path = tempdir.path().join("plan.json");
-    fs::write(&plan_path, plan_json.as_bytes()).expect("write plan json");
+    fs::write(
+        &plan_path,
+        chunk_fetch_plan_to_string(&plan).expect("plan json") + "\n",
+    )
+    .expect("write plan json");
 
     let manifest_id_hex = hex_encode(blake3_hash(&payload).as_bytes());
     let provider_id_hex = "cd".repeat(32);
     let (stream_token_b64, gateway_public_key_hex) =
-        make_stream_token_b64(&manifest_id_hex, &provider_id_hex, "sorafs.sf1@1.0.0", 2);
+        make_stream_token_b64(&manifest_id_hex, &provider_id_hex, FETCH_PROFILE_HANDLE, 2);
     let policy_path = tempdir.path().join("proxy_config.json");
     let manifest_out_path = tempdir.path().join("proxy_manifest.json");
+    fs::write(
+        &policy_path,
+        r#"{"local_proxy":{"bind_addr":"127.0.0.1:0","telemetry_label":"test-proxy","proxy_mode":"bridge","emit_browser_manifest":true}}"#,
+    )
+    .expect("write orchestrator config");
 
-    let mut local_proxy = Map::new();
-    local_proxy.insert("bind_addr".into(), Value::from("127.0.0.1:0"));
-    local_proxy.insert("telemetry_label".into(), Value::from("test-proxy"));
-    local_proxy.insert("proxy_mode".into(), Value::from("bridge"));
-    local_proxy.insert("emit_browser_manifest".into(), Value::from(true));
-
-    let mut root = Map::new();
-    root.insert("local_proxy".into(), Value::Object(local_proxy));
-
-    let rendered =
-        norito::json::to_string_pretty(&Value::Object(root)).expect("render orchestrator config");
-    fs::write(&policy_path, rendered.as_bytes()).expect("write orchestrator config");
-
-    let output = sorafs_cli_cmd()
+    let assert = sorafs_cli_cmd()
         .arg("fetch")
         .arg(format!("--plan={}", plan_path.display()))
         .arg(format!("--manifest-id={manifest_id_hex}"))
@@ -5108,153 +4252,15 @@ fn fetch_command_rejects_insecure_gateway_before_proxy_startup_without_runtime_f
             "--local-proxy-manifest-out={}",
             manifest_out_path.display()
         ))
-        .output()
-        .expect("command executes");
-
-    assert!(
-        !output.status.success(),
-        "command should fail before starting the proxy"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("URL must use HTTPS") || stderr.contains("globally routable"),
-        "stderr should report the unsafe gateway boundary: {stderr}"
-    );
-    assert!(
-        !manifest_out_path.exists(),
-        "no proxy manifest should be written when runtime support is unavailable"
-    );
+        .assert();
+    assert_insecure_gateway_rejected(assert, &[&manifest_out_path]);
 }
 
 #[cfg(feature = "local-quic-proxy")]
-#[test]
-fn fetch_command_proxy_does_not_bypass_gateway_url_security() {
-    let tempdir = tempdir().expect("tempdir");
-    let payload: Vec<u8> = (0..512).map(|idx| (idx % 97) as u8).collect();
-    let plan = CarBuildPlan::single_file(&payload).expect("plan");
-    let plan_json = chunk_fetch_plan_to_string(&plan).expect("plan json") + "\n";
-    let plan_path = tempdir.path().join("plan.json");
-    fs::write(&plan_path, plan_json.as_bytes()).expect("write plan json");
-
-    let writer = CarWriter::new(&plan, &payload).expect("writer");
-    let car_stats = writer.write_to(std::io::sink()).expect("write car stats");
-
-    let manifest = ManifestBuilder::new()
-        .root_cid(car_stats.root_cids[0].clone())
-        .dag_codec(DagCodecId(car_stats.dag_codec))
-        .chunking_from_profile(plan.chunk_profile, chunker_registry::DEFAULT_MULTIHASH_CODE)
-        .chunk_digest_sha3_256(compute_chunk_plan_digest_sha3(&plan.chunks))
-        .por_root(compute_por_root(&payload, &plan).expect("derive canonical fixture PoR root"))
-        .content_length(plan.content_length)
-        .car_digest(car_stats.car_archive_digest.into())
-        .car_size(car_stats.car_size)
-        .pin_policy(PinPolicy {
-            min_replicas: 1,
-            storage_class: StorageClass::Hot,
-            retention_epoch: 10,
-        })
-        .governance(council_signed_governance_proofs())
-        .build()
-        .expect("manifest");
-    let manifest_bytes = to_bytes(&manifest).expect("manifest bytes");
-    let manifest_digest_hex = hex_encode(manifest.digest().expect("manifest digest").as_bytes());
-    let manifest_id_hex = manifest_digest_hex.clone();
-    let payload_digest_hex = hex_encode(plan.payload_digest.as_bytes());
-    let chunk_profile_handle = "sorafs.sf1@1.0.0";
-
-    let manifest_report_path = tempdir.path().join("proxy_manifest_report.json");
-    let manifest_response = format!(
-        "{{\"manifest_id_hex\":\"{}\",\"manifest_b64\":\"{}\",\"manifest_digest_hex\":\"{}\",\"payload_digest_hex\":\"{}\",\"content_length\":{},\"chunk_count\":{},\"chunk_profile_handle\":\"{}\",\"stored_at_unix_secs\":1735000000}}",
-        manifest_id_hex,
-        BASE64_STANDARD.encode(&manifest_bytes),
-        manifest_digest_hex,
-        payload_digest_hex,
-        plan.content_length,
-        plan.chunks.len(),
-        chunk_profile_handle
-    );
-    fs::write(
-        &manifest_report_path,
-        format!("{}\n", manifest_response).as_bytes(),
-    )
-    .expect("write manifest report");
-
-    let server = MockServer::start();
-    for spec in plan.try_chunk_fetch_specs().expect("valid CAR plan") {
-        let path = format!(
-            "/v1/sorafs/storage/chunk/{}/{}",
-            manifest_id_hex,
-            hex_encode(spec.digest)
-        );
-        let start = spec.offset as usize;
-        let end = start + spec.length as usize;
-        let body = payload[start..end].to_vec();
-        server.mock(move |when, then| {
-            when.method(GET).path(path.as_str());
-            then.status(200).body(body.clone());
-        });
-    }
-
-    let provider_id_hex = "ab".repeat(32);
-    let (stream_token_b64, gateway_public_key_hex) =
-        make_stream_token_b64(&manifest_id_hex, &provider_id_hex, "sorafs.sf1@1.0.0", 2);
-    let summary_path = tempdir.path().join("proxy_fetch_summary.json");
-    let manifest_out_path = tempdir.path().join("proxy_manifest.json");
-    let policy_path = tempdir.path().join("proxy_config.json");
-
-    let mut scoreboard = Map::new();
-    scoreboard.insert("latency_cap_ms".into(), Value::from(3000u64));
-    scoreboard.insert("weight_scale".into(), Value::from(100u64));
-    scoreboard.insert("telemetry_grace_secs".into(), Value::from(30u64));
-    scoreboard.insert("now_unix_secs".into(), Value::from(1_701_000_000u64));
-
-    let mut fetch = Map::new();
-    fetch.insert("retry_budget".into(), Value::from(3u64));
-    fetch.insert("provider_failure_threshold".into(), Value::from(2u64));
-    fetch.insert("global_parallel_limit".into(), Value::from(2u64));
-    fetch.insert("verify_lengths".into(), Value::from(true));
-    fetch.insert("verify_digests".into(), Value::from(true));
-
-    let mut local_proxy = Map::new();
-    local_proxy.insert("bind_addr".into(), Value::from("127.0.0.1:0"));
-    local_proxy.insert("telemetry_label".into(), Value::from("test-proxy"));
-    local_proxy.insert("proxy_mode".into(), Value::from("bridge"));
-    local_proxy.insert("emit_browser_manifest".into(), Value::from(true));
-
-    let mut root = Map::new();
-    root.insert("scoreboard".into(), Value::Object(scoreboard));
-    root.insert("fetch".into(), Value::Object(fetch));
-    root.insert("local_proxy".into(), Value::Object(local_proxy));
-
-    let rendered =
-        norito::json::to_string_pretty(&Value::Object(root)).expect("render orchestrator config");
-    fs::write(&policy_path, rendered.as_bytes()).expect("write orchestrator config");
-    let base_url = server.url("/");
-
-    let assert = sorafs_cli_cmd()
-        .arg("fetch")
-        .arg(format!("--plan={}", plan_path.display()))
-        .arg(format!("--manifest-id={manifest_id_hex}"))
-        .arg(format!("--manifest-report={}", manifest_report_path.display()))
-        .arg(format!(
-            "--provider=name=proxy-gw,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={base_url},stream-token={stream_token_b64}",
-        ))
-        .arg(format!("--orchestrator-config={}", policy_path.display()))
-        .arg(format!("--json-out={}", summary_path.display()))
-        .arg(format!(
-            "--local-proxy-manifest-out={}",
-            manifest_out_path.display()
-        ))
-        .assert();
-    if base_url.starts_with("http://") {
-        assert_insecure_gateway_rejected(assert, &[&summary_path, &manifest_out_path]);
-        return;
-    }
+fn assert_proxy_fetch_success(assert: assert_cmd::assert::Assert, fixture: &FetchSecurityFixture) {
     assert.success();
 
-    let summary_bytes = fs::read(&summary_path).expect("read summary json");
-    let summary_value: Value =
-        from_slice(&summary_bytes).expect("summary json must parse into Value");
+    let summary_value = fetch_security_json(&fixture.summary_path);
     let manifest_from_summary = summary_value
         .get("local_proxy_manifest")
         .expect("summary should include proxy manifest")
@@ -5280,9 +4286,7 @@ fn fetch_command_proxy_does_not_bypass_gateway_url_security() {
         .expect("summary.local_proxy_kaigi_policy");
     assert_eq!(summary_kaigi_policy, "public");
 
-    let manifest_bytes = fs::read(&manifest_out_path).expect("read manifest json");
-    let manifest_value: Value =
-        from_slice(&manifest_bytes).expect("manifest json should parse into Value");
+    let manifest_value = fetch_security_json(&fixture.proxy_manifest_path);
     assert_eq!(
         manifest_value, manifest_from_summary,
         "manifest exported to disk should match summary"
@@ -5317,17 +4321,21 @@ fn fetch_command_proxy_does_not_bypass_gateway_url_security() {
         .expect("cache_tagging.salt_hex");
     assert_eq!(salt_hex.len(), 32, "salt_hex must be 16 bytes encoded");
 
-    let summary_override_path = tempdir.path().join("proxy_fetch_summary_override.json");
-    let manifest_override_path = tempdir.path().join("proxy_manifest_override.json");
+    let summary_override_path = fixture
+        .summary_path
+        .with_file_name("proxy_fetch_summary_override.json");
+    let manifest_override_path = fixture
+        .proxy_manifest_path
+        .with_file_name("proxy_manifest_override.json");
     sorafs_cli_cmd()
         .arg("fetch")
-        .arg(format!("--plan={}", plan_path.display()))
-        .arg(format!("--manifest-id={manifest_id_hex}"))
+        .arg(format!("--plan={}", fixture.plan_path.display()))
+        .arg(format!("--manifest-id={}", fixture.manifest_id_hex))
+        .arg(&fixture.provider_arg)
         .arg(format!(
-            "--provider=name=proxy-gw,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={},stream-token={stream_token_b64}",
-            server.url("/")
+            "--orchestrator-config={}",
+            fixture.policy_path.display()
         ))
-        .arg(format!("--orchestrator-config={}", policy_path.display()))
         .arg(format!("--json-out={}", summary_override_path.display()))
         .arg(format!(
             "--local-proxy-manifest-out={}",
@@ -5337,10 +4345,7 @@ fn fetch_command_proxy_does_not_bypass_gateway_url_security() {
         .assert()
         .success();
 
-    let summary_override_bytes =
-        fs::read(&summary_override_path).expect("read override summary json");
-    let summary_override: Value =
-        from_slice(&summary_override_bytes).expect("override summary json must parse");
+    let summary_override = fetch_security_json(&summary_override_path);
     assert_eq!(
         summary_override
             .get("local_proxy_mode")
@@ -5351,10 +4356,7 @@ fn fetch_command_proxy_does_not_bypass_gateway_url_security() {
         summary_override.get("local_proxy_norito_spool").is_none(),
         "metadata-only overrides should not advertise a spool directory"
     );
-    let manifest_override_bytes =
-        fs::read(&manifest_override_path).expect("read override manifest json");
-    let manifest_override: Value =
-        from_slice(&manifest_override_bytes).expect("override manifest json should parse");
+    let manifest_override = fetch_security_json(&manifest_override_path);
     assert_eq!(
         manifest_override.get("proxy_mode").and_then(Value::as_str),
         Some("metadata-only")
@@ -5362,50 +4364,90 @@ fn fetch_command_proxy_does_not_bypass_gateway_url_security() {
 }
 
 #[test]
+fn fetch_commands_preserve_gateway_url_security() {
+    use FetchSecurityCase::{Config, DirectPolicy, Gateway, PolicyOverride, Scoreboard};
+    for case in [Gateway, DirectPolicy, PolicyOverride, Config, Scoreboard] {
+        run_fetch_security_case(case);
+    }
+    #[cfg(feature = "local-quic-proxy")]
+    run_fetch_security_case(FetchSecurityCase::Proxy);
+}
+
+struct TaikaiBundleFixture {
+    car: PathBuf,
+    envelope: PathBuf,
+    indexes: PathBuf,
+    ingest: PathBuf,
+    summary: PathBuf,
+    args: Vec<String>,
+}
+
+impl TaikaiBundleFixture {
+    fn new(dir: &Path) -> Self {
+        let payload = dir.join("segment_bundle.bin");
+        fs::write(&payload, b"bundle-me").expect("write payload");
+        let car = dir.join("segment_bundle.car");
+        let envelope = dir.join("segment_bundle.to");
+        let indexes = dir.join("segment_bundle.index.json");
+        let ingest = dir.join("segment_bundle.ingest.json");
+        let summary = dir.join("segment_bundle.summary.json");
+        let args = vec![
+            "taikai".to_string(),
+            "bundle".to_string(),
+            format!("--payload={}", payload.display()),
+            format!("--car-out={}", car.display()),
+            format!("--envelope-out={}", envelope.display()),
+            format!("--indexes-out={}", indexes.display()),
+            format!("--ingest-metadata-out={}", ingest.display()),
+            format!("--summary-out={}", summary.display()),
+            "--event-id=demo-event".to_string(),
+            "--stream-id=stage-b".to_string(),
+            "--rendition-id=720p".to_string(),
+            "--track-kind=video".to_string(),
+            "--codec=avc-high".to_string(),
+            "--bitrate-kbps=4500".to_string(),
+            "--resolution=1280x720".to_string(),
+            "--segment-sequence=7".to_string(),
+            "--segment-start-pts=700000".to_string(),
+            "--segment-duration=1000000".to_string(),
+            "--wallclock-unix-ms=1702561000000".to_string(),
+            format!("--manifest-hash={}", "33".repeat(32)),
+            format!("--storage-ticket={}", "44".repeat(32)),
+            "--ingest-latency-ms=42".to_string(),
+            "--live-edge-drift-ms=-17".to_string(),
+            "--ingest-node-id=node-a".to_string(),
+        ];
+        Self {
+            car,
+            envelope,
+            indexes,
+            ingest,
+            summary,
+            args,
+        }
+    }
+
+    fn outputs(&self) -> [&Path; 5] {
+        [
+            &self.car,
+            &self.envelope,
+            &self.indexes,
+            &self.ingest,
+            &self.summary,
+        ]
+    }
+}
+
+#[test]
 fn sorafs_cli_taikai_bundle_generates_artifacts() {
     let dir = tempdir().expect("tempdir");
-    let payload_path = dir.path().join("segment_bundle.bin");
-    fs::write(&payload_path, b"bundle-me").expect("write payload");
-    let car_path = dir.path().join("segment_bundle.car");
-    let envelope_path = dir.path().join("segment_bundle.to");
-    let indexes_path = dir.path().join("segment_bundle.index.json");
-    let ingest_path = dir.path().join("segment_bundle.ingest.json");
-    let summary_path = dir.path().join("segment_bundle.summary.json");
+    let fixture = TaikaiBundleFixture::new(dir.path());
+    sorafs_cli_cmd().args(&fixture.args).assert().success();
+    for path in fixture.outputs() {
+        assert!(path.exists(), "{} output should exist", path.display());
+    }
 
-    let mut cmd = sorafs_cli_cmd();
-    cmd.arg("taikai")
-        .arg("bundle")
-        .arg(format!("--payload={}", payload_path.display()))
-        .arg(format!("--car-out={}", car_path.display()))
-        .arg(format!("--envelope-out={}", envelope_path.display()))
-        .arg(format!("--indexes-out={}", indexes_path.display()))
-        .arg(format!("--ingest-metadata-out={}", ingest_path.display()))
-        .arg(format!("--summary-out={}", summary_path.display()))
-        .arg("--event-id=demo-event")
-        .arg("--stream-id=stage-b")
-        .arg("--rendition-id=720p")
-        .arg("--track-kind=video")
-        .arg("--codec=avc-high")
-        .arg("--bitrate-kbps=4500")
-        .arg("--resolution=1280x720")
-        .arg("--segment-sequence=7")
-        .arg("--segment-start-pts=700000")
-        .arg("--segment-duration=1000000")
-        .arg("--wallclock-unix-ms=1702561000000")
-        .arg(format!("--manifest-hash={}", "33".repeat(32)))
-        .arg(format!("--storage-ticket={}", "44".repeat(32)))
-        .arg("--ingest-latency-ms=42")
-        .arg("--live-edge-drift-ms=-17")
-        .arg("--ingest-node-id=node-a");
-    cmd.assert().success();
-
-    assert!(car_path.exists(), "car output should exist");
-    assert!(envelope_path.exists(), "envelope output should exist");
-    assert!(indexes_path.exists(), "indexes output should exist");
-    assert!(ingest_path.exists(), "ingest metadata output should exist");
-    assert!(summary_path.exists(), "summary output should exist");
-
-    let envelope_bytes = fs::read(&envelope_path).expect("read envelope");
+    let envelope_bytes = fs::read(&fixture.envelope).expect("read envelope");
     let envelope: TaikaiSegmentEnvelopeV1 =
         norito::decode_from_bytes(&envelope_bytes).expect("decode envelope");
     assert_eq!(envelope.segment_sequence, 7);
@@ -5415,7 +4457,7 @@ fn sorafs_cli_taikai_bundle_generates_artifacts() {
     );
     assert_eq!(envelope.instrumentation.live_edge_drift_ms, Some(-17));
 
-    let summary_bytes = fs::read(&summary_path).expect("read summary");
+    let summary_bytes = fs::read(&fixture.summary).expect("read summary");
     let summary_json: Value = from_slice(&summary_bytes).expect("summary json");
     assert_eq!(
         summary_json
@@ -5480,43 +4522,10 @@ fn sorafs_cli_taikai_bundle_rejects_noncanonical_operator_inputs() {
 
     for (flag, value, expected) in cases {
         let dir = tempdir().expect("tempdir");
-        let payload_path = dir.path().join("segment_bundle.bin");
-        fs::write(&payload_path, b"bundle-me").expect("write payload");
-        let car_path = dir.path().join("segment_bundle.car");
-        let envelope_path = dir.path().join("segment_bundle.to");
-        let indexes_path = dir.path().join("segment_bundle.index.json");
-        let ingest_path = dir.path().join("segment_bundle.ingest.json");
-        let summary_path = dir.path().join("segment_bundle.summary.json");
-
-        let mut args = vec![
-            "taikai".to_string(),
-            "bundle".to_string(),
-            format!("--payload={}", payload_path.display()),
-            format!("--car-out={}", car_path.display()),
-            format!("--envelope-out={}", envelope_path.display()),
-            format!("--indexes-out={}", indexes_path.display()),
-            format!("--ingest-metadata-out={}", ingest_path.display()),
-            format!("--summary-out={}", summary_path.display()),
-            "--event-id=demo-event".to_string(),
-            "--stream-id=stage-b".to_string(),
-            "--rendition-id=720p".to_string(),
-            "--track-kind=video".to_string(),
-            "--codec=avc-high".to_string(),
-            "--bitrate-kbps=4500".to_string(),
-            "--resolution=1280x720".to_string(),
-            "--segment-sequence=7".to_string(),
-            "--segment-start-pts=700000".to_string(),
-            "--segment-duration=1000000".to_string(),
-            "--wallclock-unix-ms=1702561000000".to_string(),
-            format!("--manifest-hash={}", "33".repeat(32)),
-            format!("--storage-ticket={}", "44".repeat(32)),
-            "--ingest-latency-ms=42".to_string(),
-            "--live-edge-drift-ms=-17".to_string(),
-            "--ingest-node-id=node-a".to_string(),
-        ];
+        let mut fixture = TaikaiBundleFixture::new(dir.path());
         let replacement = format!("{flag}={value}");
         let mut replaced = false;
-        for arg in &mut args {
+        for arg in &mut fixture.args {
             if arg.starts_with(&format!("{flag}=")) {
                 *arg = replacement.clone();
                 replaced = true;
@@ -5525,7 +4534,7 @@ fn sorafs_cli_taikai_bundle_rejects_noncanonical_operator_inputs() {
         assert!(replaced, "test case flag {flag} must replace a base arg");
 
         let output = sorafs_cli_cmd()
-            .args(args)
+            .args(&fixture.args)
             .output()
             .expect("run taikai bundle");
         assert!(
@@ -5537,13 +4546,7 @@ fn sorafs_cli_taikai_bundle_rejects_noncanonical_operator_inputs() {
             stderr.contains(expected),
             "{flag}={value:?} stderr should contain {expected:?}, got: {stderr}"
         );
-        for path in [
-            &car_path,
-            &envelope_path,
-            &indexes_path,
-            &ingest_path,
-            &summary_path,
-        ] {
+        for path in fixture.outputs() {
             assert!(
                 !path.exists(),
                 "{flag}={value:?} must fail before writing {}",

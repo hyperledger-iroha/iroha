@@ -557,13 +557,21 @@ pub mod quic {
 
         const MIB: usize = 1024 * 1024;
 
+        const fn flow_control_config(
+            max_encrypted_frame_bytes: usize,
+            max_total_connections: usize,
+            process_budget_bytes: usize,
+        ) -> FlowControlConfig {
+            FlowControlConfig {
+                max_encrypted_frame_bytes,
+                max_total_connections,
+                process_budget_bytes,
+            }
+        }
+
         #[test]
         fn core_profile_flow_control_stays_within_process_budget() {
-            let cfg = FlowControlConfig {
-                max_encrypted_frame_bytes: 16 * MIB,
-                max_total_connections: 120,
-                process_budget_bytes: 128 * MIB,
-            };
+            let cfg = flow_control_config(16 * MIB, 120, 128 * MIB);
             let geometry = flow_control_geometry(cfg).expect("valid core geometry");
 
             assert_eq!(geometry.stream_receive_window_bytes, 256 * 1024);
@@ -583,12 +591,8 @@ pub mod quic {
 
         #[test]
         fn home_profile_uses_larger_window_under_same_process_budget() {
-            let geometry = flow_control_geometry(FlowControlConfig {
-                max_encrypted_frame_bytes: 16 * MIB,
-                max_total_connections: 32,
-                process_budget_bytes: 128 * MIB,
-            })
-            .expect("valid home geometry");
+            let geometry = flow_control_geometry(flow_control_config(16 * MIB, 32, 128 * MIB))
+                .expect("valid home geometry");
 
             assert_eq!(geometry.stream_receive_window_bytes, MIB as u64);
             assert_eq!(geometry.connection_receive_window_bytes, (2 * MIB) as u64);
@@ -600,12 +604,8 @@ pub mod quic {
             let connections = 7;
             let minimum =
                 connections * FLOW_CONTROL_DIRECTIONS_PER_CONNECTION * FLOW_CONTROL_GRANULE_BYTES;
-            let error = flow_control_geometry(FlowControlConfig {
-                max_encrypted_frame_bytes: MIB,
-                max_total_connections: connections,
-                process_budget_bytes: minimum - 1,
-            })
-            .expect_err("undersized process budget must fail closed");
+            let error = flow_control_geometry(flow_control_config(MIB, connections, minimum - 1))
+                .expect_err("undersized process budget must fail closed");
 
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
             assert!(error.to_string().contains("must be at least"));
@@ -613,12 +613,9 @@ pub mod quic {
 
         #[test]
         fn small_frame_window_includes_stream_length_prefix() {
-            let geometry = flow_control_geometry(FlowControlConfig {
-                max_encrypted_frame_bytes: 4096,
-                max_total_connections: 1,
-                process_budget_bytes: 4 * FLOW_CONTROL_GRANULE_BYTES,
-            })
-            .expect("valid small-frame geometry");
+            let geometry =
+                flow_control_geometry(flow_control_config(4096, 1, 4 * FLOW_CONTROL_GRANULE_BYTES))
+                    .expect("valid small-frame geometry");
 
             assert_eq!(
                 geometry.stream_receive_window_bytes,
@@ -628,30 +625,18 @@ pub mod quic {
 
         #[test]
         fn zero_connections_and_arithmetic_overflow_are_rejected() {
-            let zero_connections = flow_control_geometry(FlowControlConfig {
-                max_encrypted_frame_bytes: 1,
-                max_total_connections: 0,
-                process_budget_bytes: usize::MAX,
-            })
-            .expect_err("zero connections must fail closed");
+            let zero_connections = flow_control_geometry(flow_control_config(1, 0, usize::MAX))
+                .expect_err("zero connections must fail closed");
             assert_eq!(zero_connections.kind(), io::ErrorKind::InvalidInput);
 
-            let overflow = flow_control_geometry(FlowControlConfig {
-                max_encrypted_frame_bytes: 1,
-                max_total_connections: usize::MAX,
-                process_budget_bytes: usize::MAX,
-            })
-            .expect_err("minimum budget multiplication must be checked");
+            let overflow = flow_control_geometry(flow_control_config(1, usize::MAX, usize::MAX))
+                .expect_err("minimum budget multiplication must be checked");
             assert_eq!(overflow.kind(), io::ErrorKind::InvalidInput);
         }
 
         #[test]
         fn endpoint_buffers_follow_connection_cap_with_checked_aggregates() {
-            let cfg = FlowControlConfig {
-                max_encrypted_frame_bytes: MIB,
-                max_total_connections: 4,
-                process_budget_bytes: 4 * 4 * FLOW_CONTROL_GRANULE_BYTES,
-            };
+            let cfg = flow_control_config(MIB, 4, 4 * 4 * FLOW_CONTROL_GRANULE_BYTES);
             let geometry = endpoint_buffer_geometry(cfg, 2, Some(1024), 2048)
                 .expect("small endpoint geometry must fit");
 
@@ -680,11 +665,7 @@ pub mod quic {
 
         #[test]
         fn cap_one_and_datagram_overflow_fail_closed() {
-            let cap_one = FlowControlConfig {
-                max_encrypted_frame_bytes: MIB,
-                max_total_connections: 1,
-                process_budget_bytes: 4 * FLOW_CONTROL_GRANULE_BYTES,
-            };
+            let cap_one = flow_control_config(MIB, 1, 4 * FLOW_CONTROL_GRANULE_BYTES);
             let geometry = endpoint_buffer_geometry(cap_one, 1, None, 0)
                 .expect("cap-one endpoint geometry must be valid");
             assert_eq!(geometry.max_incoming, 1);
@@ -701,11 +682,7 @@ pub mod quic {
             assert_eq!(excessive_incoming.kind(), io::ErrorKind::InvalidInput);
 
             let overflow = endpoint_buffer_geometry(
-                FlowControlConfig {
-                    max_encrypted_frame_bytes: 1,
-                    max_total_connections: 2,
-                    process_budget_bytes: 8 * FLOW_CONTROL_GRANULE_BYTES,
-                },
+                flow_control_config(1, 2, 8 * FLOW_CONTROL_GRANULE_BYTES),
                 2,
                 Some(usize::MAX),
                 1,
@@ -714,11 +691,7 @@ pub mod quic {
             assert_eq!(overflow.kind(), io::ErrorKind::InvalidInput);
 
             let aggregate_overflow = endpoint_buffer_geometry(
-                FlowControlConfig {
-                    max_encrypted_frame_bytes: 1,
-                    max_total_connections: 2,
-                    process_budget_bytes: 8 * FLOW_CONTROL_GRANULE_BYTES,
-                },
+                flow_control_config(1, 2, 8 * FLOW_CONTROL_GRANULE_BYTES),
                 2,
                 Some(usize::MAX / 2 + 1),
                 0,
@@ -730,11 +703,7 @@ pub mod quic {
         #[test]
         fn incoming_first_packet_reserve_is_checked_in_combined_endpoint_geometry() {
             let combined_overflow = endpoint_buffer_geometry(
-                FlowControlConfig {
-                    max_encrypted_frame_bytes: usize::MAX / 8,
-                    max_total_connections: 2,
-                    process_budget_bytes: usize::MAX,
-                },
+                flow_control_config(usize::MAX / 8, 2, usize::MAX),
                 2,
                 None,
                 2 * FLOW_CONTROL_GRANULE_BYTES,
@@ -1304,13 +1273,27 @@ pub mod ws {
 
         use super::*;
 
-        async fn assert_chunked_stream_roundtrip(byte_len: usize) {
+        async fn raw_websocket_pair() -> (
+            WebSocketStream<tokio::io::DuplexStream>,
+            WebSocketStream<tokio::io::DuplexStream>,
+        ) {
             let (client_io, server_io) = tokio::io::duplex(WEBSOCKET_CHUNK_BYTES * 2);
-            let (client_ws, mut server_ws) = tokio::join!(
+            tokio::join!(
                 WebSocketStream::from_raw_socket(client_io, Role::Client, Some(websocket_config()),),
                 WebSocketStream::from_raw_socket(server_io, Role::Server, Some(websocket_config()),),
-            );
-            let mut client = WsDuplex::new(client_ws);
+            )
+        }
+
+        async fn websocket_pair() -> (
+            WsDuplex<tokio::io::DuplexStream>,
+            WebSocketStream<tokio::io::DuplexStream>,
+        ) {
+            let (client, server) = raw_websocket_pair().await;
+            (WsDuplex::new(client), server)
+        }
+
+        async fn assert_chunked_stream_roundtrip(byte_len: usize) {
+            let (mut client, mut server_ws) = websocket_pair().await;
             let expected = (0..byte_len)
                 .map(|index| u8::try_from(index % 251).expect("bounded fixture byte"))
                 .collect::<Vec<_>>();
@@ -1358,11 +1341,7 @@ pub mod ws {
 
         #[tokio::test(flavor = "current_thread")]
         async fn websocket_config_rejects_one_oversized_transport_message() {
-            let (client_io, server_io) = tokio::io::duplex(WEBSOCKET_CHUNK_BYTES * 2);
-            let (mut client_ws, mut server_ws) = tokio::join!(
-                WebSocketStream::from_raw_socket(client_io, Role::Client, Some(websocket_config()),),
-                WebSocketStream::from_raw_socket(server_io, Role::Server, Some(websocket_config()),),
-            );
+            let (mut client_ws, mut server_ws) = raw_websocket_pair().await;
             let send = async {
                 futures::SinkExt::send(
                     &mut client_ws,
@@ -1379,35 +1358,53 @@ pub mod ws {
             );
         }
 
-        struct ReadPollGuard<S> {
-            inner: S,
-            reject_reads: Arc<AtomicBool>,
+        struct GuardedDuplex {
+            inner: tokio::io::DuplexStream,
+            reject_reads: Option<Arc<AtomicBool>>,
+            pending_flush_observed: Option<Arc<AtomicBool>>,
+            pending_flush: bool,
         }
 
-        impl<S> ReadPollGuard<S> {
-            fn new(inner: S, reject_reads: Arc<AtomicBool>) -> Self {
+        impl GuardedDuplex {
+            fn reject_reads(inner: tokio::io::DuplexStream, reject_reads: Arc<AtomicBool>) -> Self {
                 Self {
                     inner,
-                    reject_reads,
+                    reject_reads: Some(reject_reads),
+                    pending_flush_observed: None,
+                    pending_flush: false,
+                }
+            }
+
+            fn pending_flush_once(
+                inner: tokio::io::DuplexStream,
+                observed: Arc<AtomicBool>,
+            ) -> Self {
+                Self {
+                    inner,
+                    reject_reads: None,
+                    pending_flush_observed: Some(observed),
+                    pending_flush: true,
                 }
             }
         }
 
-        impl<S: AsyncRead + Unpin> AsyncRead for ReadPollGuard<S> {
+        impl AsyncRead for GuardedDuplex {
             fn poll_read(
                 mut self: std::pin::Pin<&mut Self>,
                 cx: &mut std::task::Context<'_>,
                 buf: &mut tokio::io::ReadBuf<'_>,
             ) -> std::task::Poll<std::io::Result<()>> {
-                assert!(
-                    !self.reject_reads.load(Ordering::SeqCst),
-                    "WebSocket adaptor polled its transport after reads were forbidden"
-                );
+                if let Some(reject_reads) = &self.reject_reads {
+                    assert!(
+                        !reject_reads.load(Ordering::SeqCst),
+                        "WebSocket adaptor polled its transport after reads were forbidden"
+                    );
+                }
                 std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
             }
         }
 
-        impl<S: AsyncWrite + Unpin> AsyncWrite for ReadPollGuard<S> {
+        impl AsyncWrite for GuardedDuplex {
             fn poll_write(
                 mut self: std::pin::Pin<&mut Self>,
                 cx: &mut std::task::Context<'_>,
@@ -1420,6 +1417,14 @@ pub mod ws {
                 mut self: std::pin::Pin<&mut Self>,
                 cx: &mut std::task::Context<'_>,
             ) -> std::task::Poll<std::io::Result<()>> {
+                if self.pending_flush {
+                    self.pending_flush = false;
+                    if let Some(observed) = &self.pending_flush_observed {
+                        observed.store(true, Ordering::SeqCst);
+                    }
+                    cx.waker().wake_by_ref();
+                    return std::task::Poll::Pending;
+                }
                 std::pin::Pin::new(&mut self.inner).poll_flush(cx)
             }
 
@@ -1431,16 +1436,26 @@ pub mod ws {
             }
         }
 
+        async fn guarded_websocket_pair(
+            client_io: GuardedDuplex,
+            server_io: tokio::io::DuplexStream,
+        ) -> (
+            WsDuplex<GuardedDuplex>,
+            WebSocketStream<tokio::io::DuplexStream>,
+        ) {
+            let (client, server) = tokio::join!(
+                WebSocketStream::from_raw_socket(client_io, Role::Client, Some(websocket_config()),),
+                WebSocketStream::from_raw_socket(server_io, Role::Server, Some(websocket_config()),),
+            );
+            (WsDuplex::new(client), server)
+        }
+
         #[tokio::test(flavor = "current_thread")]
         async fn websocket_duplex_zero_capacity_read_does_not_poll_or_consume_frame() {
             let (client_io, server_io) = tokio::io::duplex(WEBSOCKET_CHUNK_BYTES * 2);
             let reject_reads = Arc::new(AtomicBool::new(false));
-            let client_io = ReadPollGuard::new(client_io, Arc::clone(&reject_reads));
-            let (client_ws, mut server_ws) = tokio::join!(
-                WebSocketStream::from_raw_socket(client_io, Role::Client, Some(websocket_config()),),
-                WebSocketStream::from_raw_socket(server_io, Role::Server, Some(websocket_config()),),
-            );
-            let mut client = WsDuplex::new(client_ws);
+            let client_io = GuardedDuplex::reject_reads(client_io, Arc::clone(&reject_reads));
+            let (mut client, mut server_ws) = guarded_websocket_pair(client_io, server_io).await;
             let expected = [0xC3, 0x7E, 0x41, 0x19];
 
             server_ws
@@ -1469,12 +1484,7 @@ pub mod ws {
 
         #[tokio::test(flavor = "current_thread")]
         async fn websocket_duplex_ignores_empty_binary_without_reporting_stream_eof() {
-            let (client_io, server_io) = tokio::io::duplex(WEBSOCKET_CHUNK_BYTES * 2);
-            let (client_ws, mut server_ws) = tokio::join!(
-                WebSocketStream::from_raw_socket(client_io, Role::Client, Some(websocket_config()),),
-                WebSocketStream::from_raw_socket(server_io, Role::Server, Some(websocket_config()),),
-            );
-            let mut client = WsDuplex::new(client_ws);
+            let (mut client, mut server_ws) = websocket_pair().await;
             let expected = [0xA5, 0x5A, 0x11, 0x22];
 
             server_ws
@@ -1498,12 +1508,8 @@ pub mod ws {
         async fn websocket_duplex_flushes_close_reply_before_sticky_eof() {
             let (client_io, server_io) = tokio::io::duplex(WEBSOCKET_CHUNK_BYTES * 2);
             let reject_reads = Arc::new(AtomicBool::new(false));
-            let client_io = ReadPollGuard::new(client_io, Arc::clone(&reject_reads));
-            let (client_ws, mut server_ws) = tokio::join!(
-                WebSocketStream::from_raw_socket(client_io, Role::Client, Some(websocket_config()),),
-                WebSocketStream::from_raw_socket(server_io, Role::Server, Some(websocket_config()),),
-            );
-            let mut client = WsDuplex::new(client_ws);
+            let client_io = GuardedDuplex::reject_reads(client_io, Arc::clone(&reject_reads));
+            let (mut client, mut server_ws) = guarded_websocket_pair(client_io, server_io).await;
 
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 let consume_close = async {
@@ -1545,72 +1551,13 @@ pub mod ws {
             .expect("close acknowledgement and sticky EOF must not stall");
         }
 
-        struct PendingFlushOnce<S> {
-            inner: S,
-            observed: Arc<AtomicBool>,
-            pending: bool,
-        }
-
-        impl<S> PendingFlushOnce<S> {
-            fn new(inner: S, observed: Arc<AtomicBool>) -> Self {
-                Self {
-                    inner,
-                    observed,
-                    pending: true,
-                }
-            }
-        }
-
-        impl<S: AsyncRead + Unpin> AsyncRead for PendingFlushOnce<S> {
-            fn poll_read(
-                mut self: std::pin::Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-                buf: &mut tokio::io::ReadBuf<'_>,
-            ) -> std::task::Poll<std::io::Result<()>> {
-                std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
-            }
-        }
-
-        impl<S: AsyncWrite + Unpin> AsyncWrite for PendingFlushOnce<S> {
-            fn poll_write(
-                mut self: std::pin::Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-                data: &[u8],
-            ) -> std::task::Poll<std::io::Result<usize>> {
-                std::pin::Pin::new(&mut self.inner).poll_write(cx, data)
-            }
-
-            fn poll_flush(
-                mut self: std::pin::Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<std::io::Result<()>> {
-                if self.pending {
-                    self.pending = false;
-                    self.observed.store(true, Ordering::SeqCst);
-                    cx.waker().wake_by_ref();
-                    return std::task::Poll::Pending;
-                }
-                std::pin::Pin::new(&mut self.inner).poll_flush(cx)
-            }
-
-            fn poll_shutdown(
-                mut self: std::pin::Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<std::io::Result<()>> {
-                std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
-            }
-        }
-
         #[tokio::test(flavor = "current_thread")]
         async fn websocket_duplex_cancelled_shutdown_rejects_late_writes_and_resumes() {
             let (client_io, server_io) = tokio::io::duplex(WEBSOCKET_CHUNK_BYTES * 2);
             let pending_observed = Arc::new(AtomicBool::new(false));
-            let client_io = PendingFlushOnce::new(client_io, Arc::clone(&pending_observed));
-            let (client_ws, mut server_ws) = tokio::join!(
-                WebSocketStream::from_raw_socket(client_io, Role::Client, Some(websocket_config()),),
-                WebSocketStream::from_raw_socket(server_io, Role::Server, Some(websocket_config()),),
-            );
-            let mut client = WsDuplex::new(client_ws);
+            let client_io =
+                GuardedDuplex::pending_flush_once(client_io, Arc::clone(&pending_observed));
+            let (mut client, mut server_ws) = guarded_websocket_pair(client_io, server_io).await;
 
             let mut shutdown = Box::pin(client.shutdown());
             futures::future::poll_fn(
@@ -2346,6 +2293,27 @@ fn apply_tcp_socket_options_sockref(
 mod tests {
     use super::*;
 
+    fn test_proxy(kind: ProxyKind, host: &str, port: u16, auth: Option<(&str, &str)>) -> Proxy {
+        Proxy {
+            kind,
+            host: host.into(),
+            port,
+            auth: auth.map(|(user, pass)| (user.into(), pass.into())),
+        }
+    }
+
+    async fn send_socks5_success(server: &mut tokio::io::DuplexStream) -> io::Result<()> {
+        server
+            .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+    }
+
+    fn assert_socks5_roundtrip(results: (io::Result<()>, io::Result<()>)) {
+        let (client_res, server_res) = results;
+        client_res.expect("client should succeed");
+        server_res.expect("server should complete");
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn connect_failure_sampling_limits_logs() {
         let mut sampler = crate::sampler::LogSampler::new();
@@ -2400,21 +2368,16 @@ mod tests {
 
     #[test]
     fn connect_request_includes_basic_auth_when_present() {
-        let proxy = Proxy {
-            kind: ProxyKind::HttpConnect,
-            host: "example.com".into(),
-            port: 8080,
-            auth: Some(("user".into(), "pass".into())),
-        };
+        let proxy = test_proxy(
+            ProxyKind::HttpConnect,
+            "example.com",
+            8080,
+            Some(("user", "pass")),
+        );
         let req = build_connect_request("dest:443", &proxy);
         assert!(req.contains("Proxy-Authorization: Basic dXNlcjpwYXNz"));
 
-        let proxy_no_auth = Proxy {
-            kind: ProxyKind::HttpConnect,
-            host: "example.com".into(),
-            port: 8080,
-            auth: None,
-        };
+        let proxy_no_auth = test_proxy(ProxyKind::HttpConnect, "example.com", 8080, None);
         let req = build_connect_request("dest:443", &proxy_no_auth);
         assert!(!req.contains("Proxy-Authorization"));
     }
@@ -2442,12 +2405,7 @@ mod tests {
         use iroha_primitives::addr::socket_addr;
 
         let (mut client, mut server) = tokio::io::duplex(1024);
-        let proxy = Proxy {
-            kind: ProxyKind::Socks5,
-            host: "proxy.example.com".into(),
-            port: 1080,
-            auth: None,
-        };
+        let proxy = test_proxy(ProxyKind::Socks5, "proxy.example.com", 1080, None);
         let target = socket_addr!(1.2.3.4:1234);
 
         let client_fut = async { socks5_connect(&mut client, &proxy, &target).await };
@@ -2481,16 +2439,12 @@ mod tests {
             assert_eq!(u16::from_be_bytes(port), 1234);
 
             // Reply: success, bind 0.0.0.0:0
-            server
-                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                .await?;
+            send_socks5_success(&mut server).await?;
 
             Ok::<_, io::Error>(())
         };
 
-        let (client_res, server_res) = tokio::join!(client_fut, server_fut);
-        client_res.expect("client should succeed");
-        server_res.expect("server should complete");
+        assert_socks5_roundtrip(tokio::join!(client_fut, server_fut));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2498,12 +2452,12 @@ mod tests {
         use iroha_primitives::addr::socket_addr;
 
         let (mut client, mut server) = tokio::io::duplex(1024);
-        let proxy = Proxy {
-            kind: ProxyKind::Socks5,
-            host: "proxy.example.com".into(),
-            port: 1080,
-            auth: Some(("user".into(), "pass".into())),
-        };
+        let proxy = test_proxy(
+            ProxyKind::Socks5,
+            "proxy.example.com",
+            1080,
+            Some(("user", "pass")),
+        );
         let target = socket_addr!(5.6.7.8:4321);
 
         let client_fut = async { socks5_connect(&mut client, &proxy, &target).await };
@@ -2551,16 +2505,12 @@ mod tests {
             assert_eq!(ip, [5, 6, 7, 8]);
             assert_eq!(u16::from_be_bytes(port), 4321);
 
-            server
-                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                .await?;
+            send_socks5_success(&mut server).await?;
 
             Ok::<_, io::Error>(())
         };
 
-        let (client_res, server_res) = tokio::join!(client_fut, server_fut);
-        client_res.expect("client should succeed");
-        server_res.expect("server should complete");
+        assert_socks5_roundtrip(tokio::join!(client_fut, server_fut));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2568,12 +2518,7 @@ mod tests {
         use iroha_primitives::addr::SocketAddrHost;
 
         let (mut client, mut server) = tokio::io::duplex(1024);
-        let proxy = Proxy {
-            kind: ProxyKind::Socks5,
-            host: "proxy.example.com".into(),
-            port: 1080,
-            auth: None,
-        };
+        let proxy = test_proxy(ProxyKind::Socks5, "proxy.example.com", 1080, None);
         let target = SocketAddr::Host(SocketAddrHost {
             host: "example.com".into(),
             port: 9999,
@@ -2604,16 +2549,12 @@ mod tests {
             assert_eq!(name, b"example.com");
             assert_eq!(u16::from_be_bytes(port), 9999);
 
-            server
-                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                .await?;
+            send_socks5_success(&mut server).await?;
 
             Ok::<_, io::Error>(())
         };
 
-        let (client_res, server_res) = tokio::join!(client_fut, server_fut);
-        client_res.expect("client should succeed");
-        server_res.expect("server should complete");
+        assert_socks5_roundtrip(tokio::join!(client_fut, server_fut));
     }
 
     #[cfg(feature = "p2p_tls")]

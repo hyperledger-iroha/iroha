@@ -1,0 +1,6 @@
+
+[nexus.fees]
+fee_asset_id = "xor#universal"
+
+[nexus.staking]
+stake_asset_id = "xor#universal"

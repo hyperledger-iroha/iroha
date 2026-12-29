@@ -10,6 +10,23 @@ use norito::{
     },
 };
 
+type OwnedStrRow = (u64, String, u32, bool);
+type BorrowedStrRow<'a> = (u64, &'a str, u32, bool);
+type OwnedBytesRow = (u64, Vec<u8>, u32, bool);
+type BorrowedBytesRow<'a> = (u64, &'a [u8], u32, bool);
+
+fn borrow_str_rows(rows: &[OwnedStrRow]) -> Vec<BorrowedStrRow<'_>> {
+    rows.iter()
+        .map(|(id, value, number, flag)| (*id, value.as_str(), *number, *flag))
+        .collect()
+}
+
+fn borrow_bytes_rows(rows: &[OwnedBytesRow]) -> Vec<BorrowedBytesRow<'_>> {
+    rows.iter()
+        .map(|(id, value, number, flag)| (*id, value.as_slice(), *number, *flag))
+        .collect()
+}
+
 fn decode_ncb_str_u32_bool(body: &[u8]) -> Vec<(u64, String, u32, bool)> {
     let view = view_ncb_u64_str_u32_bool(body).expect("view");
     (0..view.len())
@@ -22,6 +39,32 @@ fn decode_ncb_str_u32_bool(body: &[u8]) -> Vec<(u64, String, u32, bool)> {
             )
         })
         .collect()
+}
+
+fn assert_combo_policy(
+    rows_owned: Vec<OwnedStrRow>,
+    bit: u8,
+    policy: ComboPolicy,
+    default_set: bool,
+    forced_set: bool,
+    default_message: &str,
+) {
+    let rows_borrowed = borrow_str_rows(&rows_owned);
+    let default_bit = ncb::encode_ncb_u64_str_u32_bool(&rows_borrowed)[4] & bit;
+    if default_set {
+        assert_ne!(default_bit, 0, "{default_message}");
+    } else {
+        assert_eq!(default_bit, 0, "{default_message}");
+    }
+
+    let forced_bytes = encode_ncb_u64_str_u32_bool_with_policy(&rows_borrowed, policy);
+    let forced_bit = forced_bytes[4] & bit;
+    if forced_set {
+        assert_ne!(forced_bit, 0);
+    } else {
+        assert_eq!(forced_bit, 0);
+    }
+    assert_eq!(decode_ncb_str_u32_bool(&forced_bytes), rows_owned);
 }
 
 #[test]
@@ -40,10 +83,7 @@ fn adaptive_str_u32_small_prefers_aos() {
             i % 2 == 0,
         ));
     }
-    let rows_borrowed: Vec<(u64, &str, u32, bool)> = rows_owned
-        .iter()
-        .map(|(id, s, v, b)| (*id, s.as_str(), *v, *b))
-        .collect();
+    let rows_borrowed = borrow_str_rows(&rows_owned);
     let bytes = encode_rows_u64_str_u32_bool_adaptive(&rows_borrowed);
     let aos_len = norito::aos::encode_rows_u64_str_u32_bool(&rows_borrowed).len();
     let ncb_len = ncb::encode_ncb_u64_str_u32_bool(&rows_borrowed).len();
@@ -69,10 +109,7 @@ fn adaptive_str_u32_large_prefers_ncb() {
             i % 3 == 0,
         ));
     }
-    let rows_borrowed: Vec<(u64, &str, u32, bool)> = rows_owned
-        .iter()
-        .map(|(id, s, v, b)| (*id, s.as_str(), *v, *b))
-        .collect();
+    let rows_borrowed = borrow_str_rows(&rows_owned);
     let bytes = encode_rows_u64_str_u32_bool_adaptive(&rows_borrowed);
     let expected_tag = if should_use_columnar(rows_borrowed.len()) {
         ADAPTIVE_TAG_NCB
@@ -97,10 +134,7 @@ fn adaptive_str_u32_small_can_choose_ncb_when_beneficial() {
         (7, "x".to_string(), 13, true),
         (8, "x".to_string(), 14, false),
     ];
-    let rows_borrowed: Vec<(u64, &str, u32, bool)> = rows_owned
-        .iter()
-        .map(|(id, s, v, b)| (*id, s.as_str(), *v, *b))
-        .collect();
+    let rows_borrowed = borrow_str_rows(&rows_owned);
     let bytes = encode_rows_u64_str_u32_bool_adaptive(&rows_borrowed);
     // Ensure roundtrip regardless of tag; small two-pass may choose NCB here.
     assert!(bytes[0] == ADAPTIVE_TAG_NCB || bytes[0] == ADAPTIVE_TAG_AOS);
@@ -122,10 +156,7 @@ fn adaptive_bytes_u32_small_prefers_aos() {
             i % 2 == 1,
         ));
     }
-    let rows_borrowed: Vec<(u64, &[u8], u32, bool)> = rows_owned
-        .iter()
-        .map(|(id, b, v, f)| (*id, b.as_slice(), *v, *f))
-        .collect();
+    let rows_borrowed = borrow_bytes_rows(&rows_owned);
     let bytes = encode_rows_u64_bytes_u32_bool_adaptive(&rows_borrowed);
     let aos_len = norito::aos::encode_rows_u64_bytes_u32_bool(&rows_borrowed).len();
     let ncb_len = ncb::encode_ncb_u64_bytes_u32_bool(&rows_borrowed).len();
@@ -151,10 +182,7 @@ fn adaptive_bytes_u32_large_prefers_ncb() {
             i % 3 == 1,
         ));
     }
-    let rows_borrowed: Vec<(u64, &[u8], u32, bool)> = rows_owned
-        .iter()
-        .map(|(id, b, v, f)| (*id, b.as_slice(), *v, *f))
-        .collect();
+    let rows_borrowed = borrow_bytes_rows(&rows_owned);
     let bytes = encode_rows_u64_bytes_u32_bool_adaptive(&rows_borrowed);
     let expected_tag = if should_use_columnar(rows_borrowed.len()) {
         ADAPTIVE_TAG_NCB
@@ -226,28 +254,14 @@ fn combo_policy_can_disable_dictionary() {
             )
         })
         .collect();
-    let rows_borrowed: Vec<(u64, &str, u32, bool)> = rows_owned
-        .iter()
-        .map(|(id, s, v, b)| (*id, s.as_str(), *v, *b))
-        .collect();
-
-    let default_bytes = ncb::encode_ncb_u64_str_u32_bool(&rows_borrowed);
-    assert_ne!(
-        default_bytes[4] & DICT_BIT,
-        0,
-        "heuristics should enable dict"
-    );
-    let forced_bytes = encode_ncb_u64_str_u32_bool_with_policy(
-        &rows_borrowed,
+    assert_combo_policy(
+        rows_owned,
+        DICT_BIT,
         ComboPolicy::default().with_dictionary(false),
+        true,
+        false,
+        "heuristics should enable dict",
     );
-    assert_eq!(forced_bytes[4] & DICT_BIT, 0);
-    let decoded = decode_ncb_str_u32_bool(&forced_bytes);
-    let expected: Vec<(u64, String, u32, bool)> = rows_owned
-        .iter()
-        .map(|(id, s, v, b)| (*id, s.clone(), *v, *b))
-        .collect();
-    assert_eq!(decoded, expected);
 }
 
 #[test]
@@ -263,28 +277,14 @@ fn combo_policy_can_force_dictionary() {
             )
         })
         .collect();
-    let rows_borrowed: Vec<(u64, &str, u32, bool)> = rows_owned
-        .iter()
-        .map(|(id, s, v, b)| (*id, s.as_str(), *v, *b))
-        .collect();
-
-    let default_bytes = ncb::encode_ncb_u64_str_u32_bool(&rows_borrowed);
-    assert_eq!(
-        default_bytes[4] & DICT_BIT,
-        0,
-        "heuristics skip dict for unique names"
-    );
-    let forced_bytes = encode_ncb_u64_str_u32_bool_with_policy(
-        &rows_borrowed,
+    assert_combo_policy(
+        rows_owned,
+        DICT_BIT,
         ComboPolicy::default().with_dictionary(true),
+        false,
+        true,
+        "heuristics skip dict for unique names",
     );
-    assert_ne!(forced_bytes[4] & DICT_BIT, 0);
-    let decoded = decode_ncb_str_u32_bool(&forced_bytes);
-    let expected: Vec<(u64, String, u32, bool)> = rows_owned
-        .iter()
-        .map(|(id, s, v, b)| (*id, s.clone(), *v, *b))
-        .collect();
-    assert_eq!(decoded, expected);
 }
 
 #[test]
@@ -293,28 +293,14 @@ fn combo_policy_can_disable_id_delta() {
     let rows_owned: Vec<(u64, String, u32, bool)> = (0..16u64)
         .map(|i| (i, format!("user_{i:02}"), 400 + (i as u32), i % 2 == 0))
         .collect();
-    let rows_borrowed: Vec<(u64, &str, u32, bool)> = rows_owned
-        .iter()
-        .map(|(id, s, v, b)| (*id, s.as_str(), *v, *b))
-        .collect();
-
-    let default_bytes = ncb::encode_ncb_u64_str_u32_bool(&rows_borrowed);
-    assert_ne!(
-        default_bytes[4] & ID_DELTA_BIT,
-        0,
-        "heuristics should use id delta"
-    );
-    let forced_bytes = encode_ncb_u64_str_u32_bool_with_policy(
-        &rows_borrowed,
+    assert_combo_policy(
+        rows_owned,
+        ID_DELTA_BIT,
         ComboPolicy::default().with_id_delta(false),
+        true,
+        false,
+        "heuristics should use id delta",
     );
-    assert_eq!(forced_bytes[4] & ID_DELTA_BIT, 0);
-    let decoded = decode_ncb_str_u32_bool(&forced_bytes);
-    let expected: Vec<(u64, String, u32, bool)> = rows_owned
-        .iter()
-        .map(|(id, s, v, b)| (*id, s.clone(), *v, *b))
-        .collect();
-    assert_eq!(decoded, expected);
 }
 
 #[test]
@@ -330,26 +316,12 @@ fn combo_policy_can_force_id_delta() {
             )
         })
         .collect();
-    let rows_borrowed: Vec<(u64, &str, u32, bool)> = rows_owned
-        .iter()
-        .map(|(id, s, v, b)| (*id, s.as_str(), *v, *b))
-        .collect();
-
-    let default_bytes = ncb::encode_ncb_u64_str_u32_bool(&rows_borrowed);
-    assert_eq!(
-        default_bytes[4] & ID_DELTA_BIT,
-        0,
-        "heuristics should avoid id delta"
-    );
-    let forced_bytes = encode_ncb_u64_str_u32_bool_with_policy(
-        &rows_borrowed,
+    assert_combo_policy(
+        rows_owned,
+        ID_DELTA_BIT,
         ComboPolicy::default().with_id_delta(true),
+        false,
+        true,
+        "heuristics should avoid id delta",
     );
-    assert_ne!(forced_bytes[4] & ID_DELTA_BIT, 0);
-    let decoded = decode_ncb_str_u32_bool(&forced_bytes);
-    let expected: Vec<(u64, String, u32, bool)> = rows_owned
-        .iter()
-        .map(|(id, s, v, b)| (*id, s.clone(), *v, *b))
-        .collect();
-    assert_eq!(decoded, expected);
 }

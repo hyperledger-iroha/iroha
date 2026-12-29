@@ -9,13 +9,23 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use axum::{body::Body, http::Request};
+use axum::{Router, body::Body, http::Request};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use iroha_core::state::World;
+use iroha_config::parameters::actual;
+use iroha_core::{
+    kiso::KisoHandle,
+    kura::Kura,
+    query::store::LiveQueryStore,
+    state::{State, World},
+};
 use iroha_crypto::{KeyPair, Signature};
-use iroha_data_model::{account::AccountId, peer::PeerId};
+use iroha_data_model::{ChainId, account::AccountId, peer::PeerId};
+use iroha_futures::supervisor::Child;
 use iroha_telemetry::metrics::Metrics;
 use iroha_test_samples::ALICE_ID;
+#[cfg(feature = "telemetry")]
+use iroha_torii::MaybeTelemetry;
+use iroha_torii::{OnlinePeersProvider, Torii};
 
 static SHARED_METRICS: LazyLock<Mutex<Arc<Metrics>>> =
     LazyLock::new(|| Mutex::new(Arc::new(Metrics::default())));
@@ -93,6 +103,206 @@ where
 #[allow(dead_code)]
 pub fn seed_peer(world: &mut World, peer_id: PeerId) {
     seed_peers(world, [peer_id]);
+}
+
+/// Telemetry mode for a shared Torii application fixture.
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+pub enum TestTelemetry {
+    /// Start the same telemetry worker used by telemetry-aware route tests.
+    Enabled,
+    /// Use the full in-memory telemetry handle without starting a worker.
+    Full,
+    /// Construct Torii with telemetry explicitly disabled.
+    Disabled,
+}
+
+/// Build a Torii router and state from a concrete world fixture.
+///
+/// The returned child must remain alive for as long as the router is used.
+#[allow(dead_code)]
+pub fn app_with_world(
+    cfg: &actual::Root,
+    mut world: World,
+    telemetry_mode: TestTelemetry,
+) -> (Router, Arc<State>, Child) {
+    let local_peer_id = PeerId::new(cfg.common.key_pair.public_key().clone());
+    if matches!(telemetry_mode, TestTelemetry::Enabled) {
+        seed_peer(&mut world, local_peer_id);
+    }
+    let kura = Kura::blank_kura_for_testing();
+    let state = Arc::new(State::new_for_testing(
+        world,
+        kura.clone(),
+        LiveQueryStore::start_test(),
+    ));
+    let (app, child) = app_with_state_and_kura(cfg, state.clone(), kura, telemetry_mode);
+    (app, state, child)
+}
+
+/// Build a Torii router around an existing state using a blank Kura handle.
+///
+/// The returned child must remain alive for as long as the router is used.
+#[allow(dead_code)]
+pub fn app_with_state(
+    cfg: &actual::Root,
+    state: Arc<State>,
+    telemetry_mode: TestTelemetry,
+) -> (Router, Child) {
+    app_with_state_and_kura(cfg, state, Kura::blank_kura_for_testing(), telemetry_mode)
+}
+
+fn app_with_state_and_kura(
+    cfg: &actual::Root,
+    state: Arc<State>,
+    kura: Arc<Kura>,
+    telemetry_mode: TestTelemetry,
+) -> (Router, Child) {
+    let (kiso, child) = KisoHandle::start(cfg.clone());
+    let queue = Arc::new(iroha_core::queue::Queue::from_config(
+        actual::Queue::default(),
+        tokio::sync::broadcast::channel(1).0,
+    ));
+    app_with_started_runtime(
+        cfg,
+        ChainId::from("test-chain"),
+        kiso,
+        child,
+        state,
+        kura,
+        queue,
+        telemetry_mode,
+    )
+}
+
+/// Build a Torii router from prestarted Kiso and concrete runtime components.
+///
+/// This preserves tests that intentionally start Kiso before mutating the
+/// endpoint-specific Torii configuration. The returned child must remain alive
+/// for as long as the router is used.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn app_with_started_runtime(
+    cfg: &actual::Root,
+    chain_id: ChainId,
+    kiso: KisoHandle,
+    child: Child,
+    state: Arc<State>,
+    kura: Arc<Kura>,
+    queue: Arc<iroha_core::queue::Queue>,
+    telemetry_mode: TestTelemetry,
+) -> (Router, Child) {
+    let local_peer_id = PeerId::new(cfg.common.key_pair.public_key().clone());
+    app_with_started_runtime_for_peer(
+        cfg,
+        chain_id,
+        kiso,
+        child,
+        state,
+        kura,
+        queue,
+        local_peer_id,
+        telemetry_mode,
+    )
+}
+
+/// Build a Torii router with an explicit telemetry peer identity.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn app_with_started_runtime_for_peer(
+    cfg: &actual::Root,
+    chain_id: ChainId,
+    kiso: KisoHandle,
+    child: Child,
+    state: Arc<State>,
+    kura: Arc<Kura>,
+    queue: Arc<iroha_core::queue::Queue>,
+    _local_peer_id: PeerId,
+    telemetry_mode: TestTelemetry,
+) -> (Router, Child) {
+    let (_peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
+    let da_receipt_signer = cfg.common.key_pair.clone();
+
+    #[cfg(feature = "telemetry")]
+    let torii = match telemetry_mode {
+        TestTelemetry::Enabled => {
+            use iroha_core::telemetry as core_telemetry;
+            use iroha_primitives::time::TimeSource;
+
+            let (_metrics_handle, time_source) =
+                TimeSource::new_mock(core::time::Duration::default());
+            let telemetry = core_telemetry::start(
+                shared_metrics(),
+                state.clone(),
+                kura.clone(),
+                queue.clone(),
+                peers_rx.clone(),
+                _local_peer_id,
+                time_source,
+                false,
+            )
+            .0;
+            Torii::new(
+                chain_id,
+                kiso,
+                cfg.torii.clone(),
+                queue,
+                tokio::sync::broadcast::channel(1).0,
+                LiveQueryStore::start_test(),
+                kura,
+                state,
+                da_receipt_signer,
+                OnlinePeersProvider::new(peers_rx),
+                telemetry,
+                true,
+            )
+        }
+        TestTelemetry::Full => Torii::new_with_handle(
+            chain_id,
+            kiso,
+            cfg.torii.clone(),
+            queue,
+            tokio::sync::broadcast::channel(1).0,
+            LiveQueryStore::start_test(),
+            kura,
+            state,
+            da_receipt_signer,
+            OnlinePeersProvider::new(peers_rx),
+            None,
+            MaybeTelemetry::for_tests().map_gate(actual::TelemetryProfile::Full),
+        ),
+        TestTelemetry::Disabled => Torii::new_with_handle(
+            chain_id,
+            kiso,
+            cfg.torii.clone(),
+            queue,
+            tokio::sync::broadcast::channel(1).0,
+            LiveQueryStore::start_test(),
+            kura,
+            state,
+            da_receipt_signer,
+            OnlinePeersProvider::new(peers_rx),
+            None,
+            MaybeTelemetry::disabled(),
+        ),
+    };
+
+    #[cfg(not(feature = "telemetry"))]
+    let torii = {
+        let _ = telemetry_mode;
+        Torii::new(
+            chain_id,
+            kiso,
+            cfg.torii.clone(),
+            queue,
+            tokio::sync::broadcast::channel(1).0,
+            LiveQueryStore::start_test(),
+            kura,
+            state,
+            da_receipt_signer,
+            OnlinePeersProvider::new(peers_rx),
+        )
+    };
+
+    (torii.api_router_for_tests(), child)
 }
 
 /// Attach operator signature headers to a request targeting operator-only endpoints.

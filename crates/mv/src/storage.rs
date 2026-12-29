@@ -446,39 +446,48 @@ mod tests {
 
     use super::*;
 
+    enum StandardStage {
+        Initial,
+        Update,
+        Final,
+    }
+
+    fn commit_standard_stage(storage: &Storage<u64, u64>, stage: StandardStage) {
+        let mut block = storage.block();
+        let entries: &[(u64, u64)] = match stage {
+            StandardStage::Initial => &[(0, 0), (1, 0), (2, 0)],
+            StandardStage::Update => &[(0, 1), (1, 1), (3, 1)],
+            StandardStage::Final => &[(1, 2), (4, 2)],
+        };
+        for &(key, value) in entries {
+            block.insert(key, value);
+        }
+        block.commit();
+    }
+
+    fn standard_storage() -> Storage<u64, u64> {
+        let storage = Storage::new();
+        commit_standard_stage(&storage, StandardStage::Initial);
+        commit_standard_stage(&storage, StandardStage::Update);
+        commit_standard_stage(&storage, StandardStage::Final);
+        storage
+    }
+
     #[test]
     fn get() {
         let storage = Storage::<u64, u64>::new();
 
         let view0 = storage.view();
 
-        {
-            let mut block = storage.block();
-            for (key, value) in [(0, 0), (1, 0), (2, 0)] {
-                block.insert(key, value);
-            }
-            block.commit()
-        }
+        commit_standard_stage(&storage, StandardStage::Initial);
 
         let view1 = storage.view();
 
-        {
-            let mut block = storage.block();
-            for (key, value) in [(0, 1), (1, 1), (3, 1)] {
-                block.insert(key, value);
-            }
-            block.commit()
-        }
+        commit_standard_stage(&storage, StandardStage::Update);
 
         let view2 = storage.view();
 
-        {
-            let mut block = storage.block();
-            for (key, value) in [(1, 2), (4, 2)] {
-                block.insert(key, value);
-            }
-            block.commit()
-        }
+        commit_standard_stage(&storage, StandardStage::Final);
 
         let view3 = storage.view();
 
@@ -544,31 +553,7 @@ mod tests {
 
     #[test]
     fn iter() {
-        let storage = Storage::<u64, u64>::new();
-
-        {
-            let mut block = storage.block();
-            for (key, value) in [(0, 0), (1, 0), (2, 0)] {
-                block.insert(key, value);
-            }
-            block.commit()
-        }
-
-        {
-            let mut block = storage.block();
-            for (key, value) in [(0, 1), (1, 1), (3, 1)] {
-                block.insert(key, value);
-            }
-            block.commit()
-        }
-
-        {
-            let mut block = storage.block();
-            for (key, value) in [(1, 2), (4, 2)] {
-                block.insert(key, value);
-            }
-            block.commit()
-        }
+        let storage = standard_storage();
 
         let view = storage.view();
 
@@ -602,31 +587,7 @@ mod tests {
 
     #[test]
     fn range() {
-        let storage = Storage::<u64, u64>::new();
-
-        {
-            let mut block = storage.block();
-            for (key, value) in [(0, 0), (1, 0), (2, 0)] {
-                block.insert(key, value);
-            }
-            block.commit()
-        }
-
-        {
-            let mut block = storage.block();
-            for (key, value) in [(0, 1), (1, 1), (3, 1)] {
-                block.insert(key, value);
-            }
-            block.commit()
-        }
-
-        {
-            let mut block = storage.block();
-            for (key, value) in [(1, 2), (4, 2)] {
-                block.insert(key, value);
-            }
-            block.commit()
-        }
+        let storage = standard_storage();
 
         let view = storage.view();
 
@@ -834,29 +795,9 @@ mod tests {
         // Newly created storage should have no entries
         assert!(storage.view().is_empty());
 
-        {
-            let mut block = storage.block();
-            for (key, value) in [(0, 0), (1, 0), (2, 0)] {
-                block.insert(key, value);
-            }
-            block.commit()
-        }
-
-        {
-            let mut block = storage.block();
-            for (key, value) in [(0, 1), (1, 1), (3, 1)] {
-                block.insert(key, value);
-            }
-            block.commit()
-        }
-
-        {
-            let mut block = storage.block();
-            for (key, value) in [(1, 2), (4, 2)] {
-                block.insert(key, value);
-            }
-            block.commit()
-        }
+        commit_standard_stage(&storage, StandardStage::Initial);
+        commit_standard_stage(&storage, StandardStage::Update);
+        commit_standard_stage(&storage, StandardStage::Final);
 
         let view = storage.view();
         assert_eq!(view.len(), 5);

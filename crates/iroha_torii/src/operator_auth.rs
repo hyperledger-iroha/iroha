@@ -1970,11 +1970,36 @@ mod tests {
         .expect("operator auth")
     }
 
+    fn operator_token_auth_fixture(
+        token_fallback: OperatorTokenFallback,
+        tokens: &[&str],
+    ) -> (tempfile::TempDir, OperatorAuth) {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let config = base_operator_auth_config(
+            token_fallback,
+            OperatorTokenSource::OperatorTokens,
+            tokens.iter().map(|token| (*token).to_owned()).collect(),
+            OperatorAuthLockout::default(),
+            vec![OperatorWebAuthnAlgorithm::Es256],
+        );
+        let auth = build_operator_auth(config, HashSet::new(), tempdir.path());
+        (tempdir, auth)
+    }
+
     fn base_headers() -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(
             limits::REMOTE_ADDR_HEADER,
             HeaderValue::from_static("127.0.0.1"),
+        );
+        headers
+    }
+
+    fn forwarded_mtls_headers() -> HeaderMap {
+        let mut headers = base_headers();
+        headers.insert(
+            HEADER_MTLS_FORWARD,
+            HeaderValue::from_static("cert=present"),
         );
         headers
     }
@@ -2029,31 +2054,17 @@ mod tests {
 
     #[test]
     fn rate_per_minute_to_per_sec_rounds_up() {
-        assert_eq!(
-            rate_per_minute_to_per_sec(NonZeroU32::new(1).expect("non-zero")),
-            1
-        );
-        assert_eq!(
-            rate_per_minute_to_per_sec(NonZeroU32::new(60).expect("non-zero")),
-            1
-        );
-        assert_eq!(
-            rate_per_minute_to_per_sec(NonZeroU32::new(61).expect("non-zero")),
-            2
-        );
+        for (rate, expected) in [(1, 1), (60, 1), (61, 2)] {
+            assert_eq!(
+                rate_per_minute_to_per_sec(NonZeroU32::new(rate).expect("non-zero")),
+                expected
+            );
+        }
     }
 
     #[test]
     fn registration_options_reports_challenge_rng_failure() {
-        let tempdir = tempfile::tempdir().expect("tempdir");
-        let config = base_operator_auth_config(
-            OperatorTokenFallback::Always,
-            OperatorTokenSource::OperatorTokens,
-            Vec::new(),
-            OperatorAuthLockout::default(),
-            vec![OperatorWebAuthnAlgorithm::Es256],
-        );
-        let auth = build_operator_auth(config, HashSet::new(), tempdir.path());
+        let (_tempdir, auth) = operator_token_auth_fixture(OperatorTokenFallback::Always, &[]);
         let ctx = AuthContext {
             key: "registration-rng".to_owned(),
         };
@@ -2069,15 +2080,7 @@ mod tests {
 
     #[test]
     fn authentication_options_reports_challenge_rng_failure() {
-        let tempdir = tempfile::tempdir().expect("tempdir");
-        let config = base_operator_auth_config(
-            OperatorTokenFallback::Always,
-            OperatorTokenSource::OperatorTokens,
-            Vec::new(),
-            OperatorAuthLockout::default(),
-            vec![OperatorWebAuthnAlgorithm::Es256],
-        );
-        let auth = build_operator_auth(config, HashSet::new(), tempdir.path());
+        let (_tempdir, auth) = operator_token_auth_fixture(OperatorTokenFallback::Always, &[]);
         auth.credentials_write().push(StoredCredential {
             id: vec![1, 2, 3],
             public_key: Vec::new(),
@@ -2100,15 +2103,7 @@ mod tests {
 
     #[test]
     fn issue_session_reports_token_rng_failure() {
-        let tempdir = tempfile::tempdir().expect("tempdir");
-        let config = base_operator_auth_config(
-            OperatorTokenFallback::Always,
-            OperatorTokenSource::OperatorTokens,
-            Vec::new(),
-            OperatorAuthLockout::default(),
-            vec![OperatorWebAuthnAlgorithm::Es256],
-        );
-        let auth = build_operator_auth(config, HashSet::new(), tempdir.path());
+        let (_tempdir, auth) = operator_token_auth_fixture(OperatorTokenFallback::Always, &[]);
 
         let err = match auth.issue_session_with_rng(
             b"credential-id",
@@ -2265,15 +2260,8 @@ mod tests {
 
     #[tokio::test]
     async fn operator_auth_registration_login_and_rollover_es256() {
-        let tempdir = tempfile::tempdir().expect("tempdir");
-        let config = base_operator_auth_config(
-            OperatorTokenFallback::Bootstrap,
-            OperatorTokenSource::OperatorTokens,
-            vec!["bootstrap".to_owned()],
-            OperatorAuthLockout::default(),
-            vec![OperatorWebAuthnAlgorithm::Es256],
-        );
-        let auth = build_operator_auth(config, HashSet::new(), tempdir.path());
+        let (_tempdir, auth) =
+            operator_token_auth_fixture(OperatorTokenFallback::Bootstrap, &["bootstrap"]);
 
         let headers = headers_with_operator_token("bootstrap");
         let ctx = auth
@@ -2364,15 +2352,8 @@ mod tests {
 
     #[tokio::test]
     async fn operator_auth_accepts_operator_token_when_fallback_always() {
-        let tempdir = tempfile::tempdir().expect("tempdir");
-        let config = base_operator_auth_config(
-            OperatorTokenFallback::Always,
-            OperatorTokenSource::OperatorTokens,
-            vec!["operator-token".to_owned()],
-            OperatorAuthLockout::default(),
-            vec![OperatorWebAuthnAlgorithm::Es256],
-        );
-        let auth = build_operator_auth(config, HashSet::new(), tempdir.path());
+        let (_tempdir, auth) =
+            operator_token_auth_fixture(OperatorTokenFallback::Always, &["operator-token"]);
 
         let headers = headers_with_operator_token("operator-token");
         auth.authorize_operator_endpoint(&headers, loopback_ip())
@@ -2423,11 +2404,7 @@ mod tests {
             .expect_err("missing mTLS");
         assert_eq!(err.code, "operator_mtls_required");
 
-        let mut headers = base_headers();
-        headers.insert(
-            HEADER_MTLS_FORWARD,
-            HeaderValue::from_static("cert=present"),
-        );
+        let headers = forwarded_mtls_headers();
         let _ = auth
             .authorize_operator_endpoint(&headers, loopback_ip())
             .await;
@@ -2454,11 +2431,7 @@ mod tests {
         config.require_mtls = true;
         let auth = build_operator_auth(config, HashSet::new(), tempdir.path());
 
-        let mut headers = base_headers();
-        headers.insert(
-            HEADER_MTLS_FORWARD,
-            HeaderValue::from_static("cert=present"),
-        );
+        let headers = forwarded_mtls_headers();
         let err = auth
             .authorize_login(
                 &headers,
@@ -2472,15 +2445,8 @@ mod tests {
 
     #[tokio::test]
     async fn operator_auth_key_uses_remote_ip_when_internal_header_missing() {
-        let tempdir = tempfile::tempdir().expect("tempdir");
-        let config = base_operator_auth_config(
-            OperatorTokenFallback::Always,
-            OperatorTokenSource::OperatorTokens,
-            vec!["valid".to_owned()],
-            OperatorAuthLockout::default(),
-            vec![OperatorWebAuthnAlgorithm::Es256],
-        );
-        let auth = build_operator_auth(config, HashSet::new(), tempdir.path());
+        let (_tempdir, auth) =
+            operator_token_auth_fixture(OperatorTokenFallback::Always, &["valid"]);
 
         let remote_ip: IpAddr = "198.51.100.33".parse().expect("remote ip");
         let ctx = auth
@@ -2493,15 +2459,8 @@ mod tests {
 
     #[tokio::test]
     async fn operator_auth_key_prefers_injected_header_over_transport_remote_ip() {
-        let tempdir = tempfile::tempdir().expect("tempdir");
-        let config = base_operator_auth_config(
-            OperatorTokenFallback::Always,
-            OperatorTokenSource::OperatorTokens,
-            vec!["valid".to_owned()],
-            OperatorAuthLockout::default(),
-            vec![OperatorWebAuthnAlgorithm::Es256],
-        );
-        let auth = build_operator_auth(config, HashSet::new(), tempdir.path());
+        let (_tempdir, auth) =
+            operator_token_auth_fixture(OperatorTokenFallback::Always, &["valid"]);
 
         let mut headers = HeaderMap::new();
         headers.insert(

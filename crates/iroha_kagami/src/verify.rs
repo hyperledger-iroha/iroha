@@ -406,18 +406,7 @@ mod tests {
         vrf_seed: [u8; 32],
         peers: &[(PublicKey, Vec<u8>)],
     ) -> RawGenesisTransaction {
-        let defaults = profile_defaults(profile);
-        let builder =
-            GenesisBuilder::new_without_executor(defaults.chain_id.clone(), PathBuf::from("."));
-        let manifest = crate::genesis::generate_default(
-            builder,
-            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
-            None,
-            consensus_mode,
-            Some(&defaults),
-            Some(vrf_seed),
-        )
-        .expect("generate profile manifest");
+        let manifest = generate_profile_manifest(profile, consensus_mode, vrf_seed);
         let manifest = if profile_uses_public_xor(profile) {
             append_public_xor_binding_for_test(
                 manifest,
@@ -426,6 +415,35 @@ mod tests {
         } else {
             manifest
         };
+
+        append_test_topology(manifest, peers)
+    }
+
+    fn generate_profile_manifest(
+        profile: GenesisProfile,
+        consensus_mode: SumeragiConsensusMode,
+        vrf_seed: [u8; 32],
+    ) -> RawGenesisTransaction {
+        let defaults = profile_defaults(profile);
+        let builder =
+            GenesisBuilder::new_without_executor(defaults.chain_id.clone(), PathBuf::from("."));
+        crate::genesis::generate_default(
+            builder,
+            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
+            None,
+            consensus_mode,
+            Some(&defaults),
+            Some(vrf_seed),
+        )
+        .expect("generate profile manifest")
+    }
+
+    fn append_test_topology(
+        manifest: RawGenesisTransaction,
+        peers: &[(PublicKey, Vec<u8>)],
+    ) -> RawGenesisTransaction {
+        let consensus_mode = manifest.consensus_mode();
+        let chain_discriminant = manifest.chain_discriminant();
 
         manifest
             .into_builder()
@@ -439,6 +457,12 @@ mod tests {
                     .collect(),
             )
             .build_raw()
+            .with_consensus_mode(consensus_mode)
+            .with_chain_discriminant(chain_discriminant)
+    }
+
+    fn four_peer_pops() -> Vec<(PublicKey, Vec<u8>)> {
+        (0..4).map(|_| generate_peer_pop()).collect()
     }
 
     fn generate_peer_pop() -> (PublicKey, Vec<u8>) {
@@ -498,7 +522,7 @@ mod tests {
     #[test]
     fn verify_requires_seed_for_taira_profile() {
         let seed = [7u8; 32];
-        let peers = (0..4).map(|_| generate_peer_pop()).collect::<Vec<_>>();
+        let peers = four_peer_pops();
         let manifest = build_manifest_with_profile(
             GenesisProfile::Iroha3Taira,
             SumeragiConsensusMode::Npos,
@@ -523,7 +547,7 @@ mod tests {
     #[test]
     fn verify_accepts_nexus_profile_with_explicit_public_xor_binding() {
         let seed = [8u8; 32];
-        let peers = (0..4).map(|_| generate_peer_pop()).collect::<Vec<_>>();
+        let peers = four_peer_pops();
         let manifest = build_manifest_with_profile(
             GenesisProfile::Iroha3Nexus,
             SumeragiConsensusMode::Npos,
@@ -539,30 +563,15 @@ mod tests {
     #[test]
     fn verify_rejects_public_profile_missing_xor_binding() {
         let seed = [9u8; 32];
-        let peers = (0..4).map(|_| generate_peer_pop()).collect::<Vec<_>>();
-        let defaults = profile_defaults(GenesisProfile::Iroha3Taira);
-        let builder =
-            GenesisBuilder::new_without_executor(defaults.chain_id.clone(), PathBuf::from("."));
-        let manifest = crate::genesis::generate_default(
-            builder,
-            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
-            None,
-            SumeragiConsensusMode::Npos,
-            Some(&defaults),
-            Some(seed),
-        )
-        .expect("generate profile manifest")
-        .into_builder()
-        .next_transaction()
-        .set_topology(
-            peers
-                .iter()
-                .map(|(pk, pop)| GenesisTopologyEntry::new(PeerId::new(pk.clone()), pop.clone()))
-                .collect(),
-        )
-        .build_raw()
-        .with_consensus_mode(SumeragiConsensusMode::Npos)
-        .with_chain_discriminant(crate::genesis::profile::TAIRA_CHAIN_DISCRIMINANT);
+        let peers = four_peer_pops();
+        let manifest = append_test_topology(
+            generate_profile_manifest(
+                GenesisProfile::Iroha3Taira,
+                SumeragiConsensusMode::Npos,
+                seed,
+            ),
+            &peers,
+        );
 
         let err = verify_manifest(&manifest, GenesisProfile::Iroha3Taira, Some(seed))
             .expect_err("missing public XOR binding should fail");
@@ -575,35 +584,18 @@ mod tests {
     #[test]
     fn verify_rejects_taira_wrong_public_xor_binding() {
         let seed = [10u8; 32];
-        let peers = (0..4).map(|_| generate_peer_pop()).collect::<Vec<_>>();
-        let defaults = profile_defaults(GenesisProfile::Iroha3Taira);
-        let builder =
-            GenesisBuilder::new_without_executor(defaults.chain_id.clone(), PathBuf::from("."));
-        let manifest = crate::genesis::generate_default(
-            builder,
-            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
-            None,
+        let peers = four_peer_pops();
+        let manifest = generate_profile_manifest(
+            GenesisProfile::Iroha3Taira,
             SumeragiConsensusMode::Npos,
-            Some(&defaults),
-            Some(seed),
-        )
-        .expect("generate profile manifest");
+            seed,
+        );
         let wrong_xor = AssetDefinitionId::parse_address_literal("61CtjvNd9T3THAR65GsMVHr82Bjc")
             .expect("valid fixture id");
-        let manifest = append_public_xor_binding_for_test(manifest, wrong_xor)
-            .into_builder()
-            .next_transaction()
-            .set_topology(
-                peers
-                    .iter()
-                    .map(|(pk, pop)| {
-                        GenesisTopologyEntry::new(PeerId::new(pk.clone()), pop.clone())
-                    })
-                    .collect(),
-            )
-            .build_raw()
-            .with_consensus_mode(SumeragiConsensusMode::Npos)
-            .with_chain_discriminant(crate::genesis::profile::TAIRA_CHAIN_DISCRIMINANT);
+        let manifest = append_test_topology(
+            append_public_xor_binding_for_test(manifest, wrong_xor),
+            &peers,
+        );
 
         let err = verify_manifest(&manifest, GenesisProfile::Iroha3Taira, Some(seed))
             .expect_err("wrong Taira XOR id should fail");
@@ -616,37 +608,20 @@ mod tests {
     #[test]
     fn verify_rejects_public_profile_synthetic_xor_binding() {
         let seed = [11u8; 32];
-        let peers = (0..4).map(|_| generate_peer_pop()).collect::<Vec<_>>();
-        let defaults = profile_defaults(GenesisProfile::Iroha3Taira);
-        let builder =
-            GenesisBuilder::new_without_executor(defaults.chain_id.clone(), PathBuf::from("."));
-        let manifest = crate::genesis::generate_default(
-            builder,
-            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
-            None,
+        let peers = four_peer_pops();
+        let manifest = generate_profile_manifest(
+            GenesisProfile::Iroha3Taira,
             SumeragiConsensusMode::Npos,
-            Some(&defaults),
-            Some(seed),
-        )
-        .expect("generate profile manifest");
+            seed,
+        );
         let synthetic_xor = AssetDefinitionId::new(
             DomainId::parse_fully_qualified("nexus.universal").expect("valid domain"),
             "xor".parse().expect("valid asset name"),
         );
-        let manifest = append_public_xor_binding_for_test(manifest, synthetic_xor)
-            .into_builder()
-            .next_transaction()
-            .set_topology(
-                peers
-                    .iter()
-                    .map(|(pk, pop)| {
-                        GenesisTopologyEntry::new(PeerId::new(pk.clone()), pop.clone())
-                    })
-                    .collect(),
-            )
-            .build_raw()
-            .with_consensus_mode(SumeragiConsensusMode::Npos)
-            .with_chain_discriminant(crate::genesis::profile::TAIRA_CHAIN_DISCRIMINANT);
+        let manifest = append_test_topology(
+            append_public_xor_binding_for_test(manifest, synthetic_xor),
+            &peers,
+        );
 
         let err = verify_manifest(&manifest, GenesisProfile::Iroha3Taira, Some(seed))
             .expect_err("synthetic public XOR binding should fail");
@@ -659,37 +634,20 @@ mod tests {
     #[test]
     fn verify_rejects_public_profile_domain_derived_xor_binding() {
         let seed = [12u8; 32];
-        let peers = (0..4).map(|_| generate_peer_pop()).collect::<Vec<_>>();
-        let defaults = profile_defaults(GenesisProfile::Iroha3Nexus);
-        let builder =
-            GenesisBuilder::new_without_executor(defaults.chain_id.clone(), PathBuf::from("."));
-        let manifest = crate::genesis::generate_default(
-            builder,
-            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
-            None,
+        let peers = four_peer_pops();
+        let manifest = generate_profile_manifest(
+            GenesisProfile::Iroha3Nexus,
             SumeragiConsensusMode::Npos,
-            Some(&defaults),
-            Some(seed),
-        )
-        .expect("generate profile manifest");
+            seed,
+        );
         let domain_derived_xor = AssetDefinitionId::new(
             DomainId::parse_fully_qualified("universal.universal").expect("valid domain"),
             "xor".parse().expect("valid asset name"),
         );
-        let manifest = append_public_xor_binding_for_test(manifest, domain_derived_xor)
-            .into_builder()
-            .next_transaction()
-            .set_topology(
-                peers
-                    .iter()
-                    .map(|(pk, pop)| {
-                        GenesisTopologyEntry::new(PeerId::new(pk.clone()), pop.clone())
-                    })
-                    .collect(),
-            )
-            .build_raw()
-            .with_consensus_mode(SumeragiConsensusMode::Npos)
-            .with_chain_discriminant(crate::genesis::profile::NEXUS_CHAIN_DISCRIMINANT);
+        let manifest = append_test_topology(
+            append_public_xor_binding_for_test(manifest, domain_derived_xor),
+            &peers,
+        );
 
         let err = verify_manifest(&manifest, GenesisProfile::Iroha3Nexus, Some(seed))
             .expect_err("domain-derived public XOR binding should fail");

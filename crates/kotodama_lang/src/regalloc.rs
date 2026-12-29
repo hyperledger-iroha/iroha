@@ -2796,6 +2796,45 @@ mod tests {
     use super::*;
     use crate::ir::{self, BasicBlock, Instr, Terminator};
 
+    fn test_function(name: &str, params: Vec<String>, blocks: Vec<BasicBlock>) -> Function {
+        Function {
+            name: name.to_owned(),
+            params,
+            blocks,
+            entry: Label(0),
+            location: crate::ast::SourceLocation { line: 1, column: 1 },
+        }
+    }
+
+    fn single_block_function(
+        name: &str,
+        params: Vec<String>,
+        instrs: Vec<Instr>,
+        terminator: Terminator,
+    ) -> Function {
+        test_function(
+            name,
+            params,
+            vec![BasicBlock {
+                label: Label(0),
+                instrs,
+                terminator,
+            }],
+        )
+    }
+
+    fn stack_allocation(entries: &[(Temp, usize)]) -> Allocation {
+        Allocation {
+            regs: HashMap::new(),
+            stack: entries.iter().copied().collect(),
+            frame_size: 16,
+        }
+    }
+
+    fn test_program(functions: Vec<Function>) -> Program {
+        Program { functions }
+    }
+
     #[test]
     fn private_numeric_commitment_reports_each_pointer_operand_once() {
         let value = Temp(1);
@@ -2868,55 +2907,50 @@ mod tests {
         let extracted_status = Temp(5);
         let schema = Temp(6);
         let encoded = Temp(7);
-        let function = Function {
-            name: "aggregate_constant_state".into(),
-            params: vec![],
-            blocks: vec![BasicBlock {
-                label: Label(0),
-                instrs: vec![
-                    Instr::DataRef {
-                        dest: status,
-                        kind: ir::DataRefKind::Int,
-                        value: "1".into(),
-                    },
-                    Instr::TuplePack {
-                        dest: nested_record,
-                        items: vec![status],
-                    },
-                    Instr::TuplePack {
-                        dest: record,
-                        items: vec![nested_record],
-                    },
-                    Instr::Copy {
-                        dest: record_copy,
-                        src: record,
-                    },
-                    Instr::TupleGet {
-                        dest: extracted_record,
-                        tuple: record_copy,
-                        index: 0,
-                    },
-                    Instr::TupleGet {
-                        dest: extracted_status,
-                        tuple: extracted_record,
-                        index: 0,
-                    },
-                    Instr::DataRef {
-                        dest: schema,
-                        kind: ir::DataRefKind::NoritoBytes,
-                        value: "0x00".into(),
-                    },
-                    Instr::StateValueEncode {
-                        dest: encoded,
-                        schema,
-                        words: vec![extracted_status],
-                    },
-                ],
-                terminator: Terminator::Return(Some(encoded)),
-            }],
-            entry: Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
+        let function = single_block_function(
+            "aggregate_constant_state",
+            vec![],
+            vec![
+                Instr::DataRef {
+                    dest: status,
+                    kind: ir::DataRefKind::Int,
+                    value: "1".into(),
+                },
+                Instr::TuplePack {
+                    dest: nested_record,
+                    items: vec![status],
+                },
+                Instr::TuplePack {
+                    dest: record,
+                    items: vec![nested_record],
+                },
+                Instr::Copy {
+                    dest: record_copy,
+                    src: record,
+                },
+                Instr::TupleGet {
+                    dest: extracted_record,
+                    tuple: record_copy,
+                    index: 0,
+                },
+                Instr::TupleGet {
+                    dest: extracted_status,
+                    tuple: extracted_record,
+                    index: 0,
+                },
+                Instr::DataRef {
+                    dest: schema,
+                    kind: ir::DataRefKind::NoritoBytes,
+                    value: "0x00".into(),
+                },
+                Instr::StateValueEncode {
+                    dest: encoded,
+                    schema,
+                    words: vec![extracted_status],
+                },
+            ],
+            Terminator::Return(Some(encoded)),
+        );
 
         let intervals = collect_live_intervals(&function);
         let status_interval = intervals
@@ -2934,36 +2968,31 @@ mod tests {
         let field = Temp(0);
         let tuple = Temp(1);
         let extracted = Temp(2);
-        let function = Function {
-            name: "tuple_across_call".into(),
-            params: vec![],
-            blocks: vec![BasicBlock {
-                label: Label(0),
-                instrs: vec![
-                    Instr::Const {
-                        dest: field,
-                        value: 7,
-                    },
-                    Instr::TuplePack {
-                        dest: tuple,
-                        items: vec![field],
-                    },
-                    Instr::Call {
-                        callee: "helper".into(),
-                        args: Vec::new(),
-                        dest: None,
-                    },
-                    Instr::TupleGet {
-                        dest: extracted,
-                        tuple,
-                        index: 0,
-                    },
-                ],
-                terminator: Terminator::Return(Some(extracted)),
-            }],
-            entry: Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
+        let function = single_block_function(
+            "tuple_across_call",
+            vec![],
+            vec![
+                Instr::Const {
+                    dest: field,
+                    value: 7,
+                },
+                Instr::TuplePack {
+                    dest: tuple,
+                    items: vec![field],
+                },
+                Instr::Call {
+                    callee: "helper".into(),
+                    args: Vec::new(),
+                    dest: None,
+                },
+                Instr::TupleGet {
+                    dest: extracted,
+                    tuple,
+                    index: 0,
+                },
+            ],
+            Terminator::Return(Some(extracted)),
+        );
 
         let allocation = allocate(&function);
         assert!(
@@ -2974,7 +3003,6 @@ mod tests {
 
     #[test]
     fn reuse_registers_when_intervals_do_not_overlap() {
-        let mut blocks = Vec::new();
         let mut instrs = Vec::new();
         for i in 0..35 {
             instrs.push(Instr::Const {
@@ -2982,18 +3010,7 @@ mod tests {
                 value: i as i64,
             });
         }
-        blocks.push(BasicBlock {
-            label: ir::Label(0),
-            instrs,
-            terminator: Terminator::Return(None),
-        });
-        let func = Function {
-            name: "f".into(),
-            params: vec![],
-            blocks,
-            entry: ir::Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
+        let func = single_block_function("f", vec![], instrs, Terminator::Return(None));
         let alloc = allocate(&func);
         assert!(alloc.stack.is_empty());
         assert_eq!(alloc.frame_size, 0);
@@ -3005,20 +3022,15 @@ mod tests {
     #[test]
     fn precolors_leaf_parameters_in_abi_argument_registers() {
         let parameter = Temp(0);
-        let func = Function {
-            name: "identity".into(),
-            params: vec!["value".into()],
-            blocks: vec![BasicBlock {
-                label: Label(0),
-                instrs: vec![Instr::LoadVar {
-                    dest: parameter,
-                    name: "value".into(),
-                }],
-                terminator: Terminator::Return(Some(parameter)),
+        let func = single_block_function(
+            "identity",
+            vec!["value".into()],
+            vec![Instr::LoadVar {
+                dest: parameter,
+                name: "value".into(),
             }],
-            entry: Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
+            Terminator::Return(Some(parameter)),
+        );
 
         let alloc = allocate(&func);
         assert_eq!(alloc.regs.get(&parameter), Some(&RET_REG));
@@ -3033,37 +3045,32 @@ mod tests {
         let argument = Temp(1);
         let call_result = Temp(2);
         let result = Temp(3);
-        let function = Function {
-            name: "call_aware".into(),
-            params: Vec::new(),
-            blocks: vec![BasicBlock {
-                label: Label(0),
-                instrs: vec![
-                    Instr::Const {
-                        dest: carried,
-                        value: 7,
-                    },
-                    Instr::Const {
-                        dest: argument,
-                        value: 11,
-                    },
-                    Instr::Call {
-                        callee: "helper".into(),
-                        args: vec![argument],
-                        dest: Some(call_result),
-                    },
-                    Instr::Binary {
-                        dest: result,
-                        op: crate::ast::BinaryOp::Add,
-                        left: carried,
-                        right: call_result,
-                    },
-                ],
-                terminator: Terminator::Return(Some(result)),
-            }],
-            entry: Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
+        let function = single_block_function(
+            "call_aware",
+            Vec::new(),
+            vec![
+                Instr::Const {
+                    dest: carried,
+                    value: 7,
+                },
+                Instr::Const {
+                    dest: argument,
+                    value: 11,
+                },
+                Instr::Call {
+                    callee: "helper".into(),
+                    args: vec![argument],
+                    dest: Some(call_result),
+                },
+                Instr::Binary {
+                    dest: result,
+                    op: crate::ast::BinaryOp::Add,
+                    left: carried,
+                    right: call_result,
+                },
+            ],
+            Terminator::Return(Some(result)),
+        );
 
         let allocation = allocate(&function);
         assert!(ALLOC_POOL.contains(&allocation.regs[&carried]));
@@ -3076,57 +3083,47 @@ mod tests {
     fn parameter_precolouring_is_kept_only_when_it_does_not_cross_a_call() {
         let parameter = Temp(0);
         let call_result = Temp(1);
-        let dead_at_call = Function {
-            name: "dead_at_call".into(),
-            params: vec!["value".into()],
-            blocks: vec![BasicBlock {
-                label: Label(0),
-                instrs: vec![
-                    Instr::LoadVar {
-                        dest: parameter,
-                        name: "value".into(),
-                    },
-                    Instr::Call {
-                        callee: "helper".into(),
-                        args: vec![parameter],
-                        dest: Some(call_result),
-                    },
-                ],
-                terminator: Terminator::Return(Some(call_result)),
-            }],
-            entry: Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
+        let dead_at_call = single_block_function(
+            "dead_at_call",
+            vec!["value".into()],
+            vec![
+                Instr::LoadVar {
+                    dest: parameter,
+                    name: "value".into(),
+                },
+                Instr::Call {
+                    callee: "helper".into(),
+                    args: vec![parameter],
+                    dest: Some(call_result),
+                },
+            ],
+            Terminator::Return(Some(call_result)),
+        );
         assert_eq!(allocate(&dead_at_call).regs[&parameter], RET_REG);
 
         let after_call = Temp(2);
-        let live_across_call = Function {
-            name: "live_across_call".into(),
-            params: vec!["value".into()],
-            blocks: vec![BasicBlock {
-                label: Label(0),
-                instrs: vec![
-                    Instr::LoadVar {
-                        dest: parameter,
-                        name: "value".into(),
-                    },
-                    Instr::Call {
-                        callee: "helper".into(),
-                        args: Vec::new(),
-                        dest: Some(call_result),
-                    },
-                    Instr::Binary {
-                        dest: after_call,
-                        op: crate::ast::BinaryOp::Add,
-                        left: parameter,
-                        right: call_result,
-                    },
-                ],
-                terminator: Terminator::Return(Some(after_call)),
-            }],
-            entry: Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
+        let live_across_call = single_block_function(
+            "live_across_call",
+            vec!["value".into()],
+            vec![
+                Instr::LoadVar {
+                    dest: parameter,
+                    name: "value".into(),
+                },
+                Instr::Call {
+                    callee: "helper".into(),
+                    args: Vec::new(),
+                    dest: Some(call_result),
+                },
+                Instr::Binary {
+                    dest: after_call,
+                    op: crate::ast::BinaryOp::Add,
+                    left: parameter,
+                    right: call_result,
+                },
+            ],
+            Terminator::Return(Some(after_call)),
+        );
         let allocation = allocate(&live_across_call);
         assert_ne!(allocation.regs[&parameter], RET_REG);
         assert!(ALLOC_POOL.contains(&allocation.regs[&parameter]));
@@ -3138,38 +3135,33 @@ mod tests {
         let first_result = Temp(1);
         let second_result = Temp(2);
         let result = Temp(3);
-        let function = Function {
-            name: "multiple_calls".into(),
-            params: Vec::new(),
-            blocks: vec![BasicBlock {
-                label: Label(0),
-                instrs: vec![
-                    Instr::Const {
-                        dest: carried,
-                        value: 5,
-                    },
-                    Instr::Call {
-                        callee: "first".into(),
-                        args: Vec::new(),
-                        dest: Some(first_result),
-                    },
-                    Instr::Call {
-                        callee: "second".into(),
-                        args: vec![first_result],
-                        dest: Some(second_result),
-                    },
-                    Instr::Binary {
-                        dest: result,
-                        op: crate::ast::BinaryOp::Add,
-                        left: carried,
-                        right: second_result,
-                    },
-                ],
-                terminator: Terminator::Return(Some(result)),
-            }],
-            entry: Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
+        let function = single_block_function(
+            "multiple_calls",
+            Vec::new(),
+            vec![
+                Instr::Const {
+                    dest: carried,
+                    value: 5,
+                },
+                Instr::Call {
+                    callee: "first".into(),
+                    args: Vec::new(),
+                    dest: Some(first_result),
+                },
+                Instr::Call {
+                    callee: "second".into(),
+                    args: vec![first_result],
+                    dest: Some(second_result),
+                },
+                Instr::Binary {
+                    dest: result,
+                    op: crate::ast::BinaryOp::Add,
+                    left: carried,
+                    right: second_result,
+                },
+            ],
+            Terminator::Return(Some(result)),
+        );
 
         let allocation = allocate(&function);
         assert!(ALLOC_POOL.contains(&allocation.regs[&carried]));
@@ -3182,10 +3174,10 @@ mod tests {
     fn loop_carried_value_uses_a_preserved_home_across_calls() {
         let carried = Temp(0);
         let call_result = Temp(1);
-        let function = Function {
-            name: "call_in_loop".into(),
-            params: Vec::new(),
-            blocks: vec![
+        let function = test_function(
+            "call_in_loop",
+            Vec::new(),
+            vec![
                 BasicBlock {
                     label: Label(0),
                     instrs: vec![Instr::Const {
@@ -3213,9 +3205,7 @@ mod tests {
                     terminator: Terminator::Return(Some(carried)),
                 },
             ],
-            entry: Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
+        );
 
         let allocation = allocate(&function);
         assert!(ALLOC_POOL.contains(&allocation.regs[&carried]));
@@ -3226,10 +3216,10 @@ mod tests {
     fn join_live_value_uses_a_preserved_home_across_one_branch_call() {
         let carried = Temp(0);
         let call_result = Temp(1);
-        let function = Function {
-            name: "call_before_join".into(),
-            params: Vec::new(),
-            blocks: vec![
+        let function = test_function(
+            "call_before_join",
+            Vec::new(),
+            vec![
                 BasicBlock {
                     label: Label(0),
                     instrs: vec![Instr::Const {
@@ -3262,9 +3252,7 @@ mod tests {
                     terminator: Terminator::Return(Some(carried)),
                 },
             ],
-            entry: Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
+        );
 
         let allocation = allocate(&function);
         assert!(ALLOC_POOL.contains(&allocation.regs[&carried]));
@@ -3278,10 +3266,10 @@ mod tests {
         let merged = Temp(3);
         let call_result = Temp(4);
         let rhs_value = Temp(5);
-        let function = Function {
-            name: "disjoint_branch_call".into(),
-            params: Vec::new(),
-            blocks: vec![
+        let function = test_function(
+            "disjoint_branch_call",
+            Vec::new(),
+            vec![
                 BasicBlock {
                     label: Label(0),
                     instrs: vec![
@@ -3339,9 +3327,7 @@ mod tests {
                     terminator: Terminator::Jump(Label(2)),
                 },
             ],
-            entry: Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
+        );
 
         let call_position = 6;
         let intervals = collect_live_intervals(&function);
@@ -3371,26 +3357,21 @@ mod tests {
     fn host_call_operands_are_preserved_while_results_use_argument_registers() {
         let actor = Temp(0);
         let account = Temp(1);
-        let function = Function {
-            name: "host_operand".into(),
-            params: Vec::new(),
-            blocks: vec![BasicBlock {
-                label: Label(0),
-                instrs: vec![
-                    Instr::Const {
-                        dest: actor,
-                        value: 1,
-                    },
-                    Instr::ActorAccount {
-                        dest: account,
-                        actor,
-                    },
-                ],
-                terminator: Terminator::Return(Some(account)),
-            }],
-            entry: Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
+        let function = single_block_function(
+            "host_operand",
+            Vec::new(),
+            vec![
+                Instr::Const {
+                    dest: actor,
+                    value: 1,
+                },
+                Instr::ActorAccount {
+                    dest: account,
+                    actor,
+                },
+            ],
+            Terminator::Return(Some(account)),
+        );
 
         let allocation = allocate(&function);
         assert!(ALLOC_POOL.contains(&allocation.regs[&actor]));
@@ -3437,17 +3418,12 @@ mod tests {
             left: carried,
             right: call_result,
         });
-        let function = Function {
-            name: "call_pressure".into(),
-            params: Vec::new(),
-            blocks: vec![BasicBlock {
-                label: Label(0),
-                instrs: instructions,
-                terminator: Terminator::Return(Some(result)),
-            }],
-            entry: Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
+        let function = single_block_function(
+            "call_pressure",
+            Vec::new(),
+            instructions,
+            Terminator::Return(Some(result)),
+        );
 
         let allocation = allocate(&function);
         assert!(allocation.stack.is_empty(), "{allocation:#?}");
@@ -3466,39 +3442,35 @@ mod tests {
         let dead_copy = Temp(1);
         let live = Temp(2);
         let unreachable = Temp(3);
-        let mut program = Program {
-            functions: vec![Function {
-                name: "optimized".into(),
-                params: vec![],
-                blocks: vec![
-                    BasicBlock {
-                        label: Label(0),
-                        instrs: vec![
-                            Instr::Const {
-                                dest: dead_source,
-                                value: 1,
-                            },
-                            Instr::Copy {
-                                dest: dead_copy,
-                                src: dead_source,
-                            },
-                            Instr::Const {
-                                dest: live,
-                                value: 2,
-                            },
-                        ],
-                        terminator: Terminator::Return(Some(live)),
-                    },
-                    BasicBlock {
-                        label: Label(1),
-                        instrs: vec![Instr::StateDel { path: unreachable }],
-                        terminator: Terminator::Return(None),
-                    },
-                ],
-                entry: Label(0),
-                location: crate::ast::SourceLocation { line: 1, column: 1 },
-            }],
-        };
+        let mut program = test_program(vec![test_function(
+            "optimized",
+            vec![],
+            vec![
+                BasicBlock {
+                    label: Label(0),
+                    instrs: vec![
+                        Instr::Const {
+                            dest: dead_source,
+                            value: 1,
+                        },
+                        Instr::Copy {
+                            dest: dead_copy,
+                            src: dead_source,
+                        },
+                        Instr::Const {
+                            dest: live,
+                            value: 2,
+                        },
+                    ],
+                    terminator: Terminator::Return(Some(live)),
+                },
+                BasicBlock {
+                    label: Label(1),
+                    instrs: vec![Instr::StateDel { path: unreachable }],
+                    terminator: Terminator::Return(None),
+                },
+            ],
+        )]);
 
         optimize_program(&mut program);
         let function = &program.functions[0];
@@ -3517,34 +3489,27 @@ mod tests {
         let left = Temp(0);
         let right = Temp(1);
         let result = Temp(2);
-        let mut program = Program {
-            functions: vec![Function {
-                name: "checked".into(),
-                params: vec![],
-                blocks: vec![BasicBlock {
-                    label: Label(0),
-                    instrs: vec![
-                        Instr::Const {
-                            dest: left,
-                            value: i64::MAX,
-                        },
-                        Instr::Const {
-                            dest: right,
-                            value: 1,
-                        },
-                        Instr::Binary {
-                            dest: result,
-                            op: crate::ast::BinaryOp::Add,
-                            left,
-                            right,
-                        },
-                    ],
-                    terminator: Terminator::Return(None),
-                }],
-                entry: Label(0),
-                location: crate::ast::SourceLocation { line: 1, column: 1 },
-            }],
-        };
+        let mut program = test_program(vec![single_block_function(
+            "checked",
+            vec![],
+            vec![
+                Instr::Const {
+                    dest: left,
+                    value: i64::MAX,
+                },
+                Instr::Const {
+                    dest: right,
+                    value: 1,
+                },
+                Instr::Binary {
+                    dest: result,
+                    op: crate::ast::BinaryOp::Add,
+                    left,
+                    right,
+                },
+            ],
+            Terminator::Return(None),
+        )]);
 
         optimize_program(&mut program);
         assert!(
@@ -3561,53 +3526,49 @@ mod tests {
         let right = Temp(1);
         let cond = Temp(2);
         let result = Temp(3);
-        let mut program = Program {
-            functions: vec![Function {
-                name: "constant_branch".into(),
-                params: vec![],
-                blocks: vec![
-                    BasicBlock {
-                        label: Label(0),
-                        instrs: vec![
-                            Instr::Const {
-                                dest: left,
-                                value: 3,
-                            },
-                            Instr::Const {
-                                dest: right,
-                                value: 4,
-                            },
-                            Instr::Binary {
-                                dest: cond,
-                                op: crate::ast::BinaryOp::Lt,
-                                left,
-                                right,
-                            },
-                        ],
-                        terminator: Terminator::Branch {
-                            cond,
-                            then_bb: Label(1),
-                            else_bb: Label(2),
+        let mut program = test_program(vec![test_function(
+            "constant_branch",
+            vec![],
+            vec![
+                BasicBlock {
+                    label: Label(0),
+                    instrs: vec![
+                        Instr::Const {
+                            dest: left,
+                            value: 3,
                         },
+                        Instr::Const {
+                            dest: right,
+                            value: 4,
+                        },
+                        Instr::Binary {
+                            dest: cond,
+                            op: crate::ast::BinaryOp::Lt,
+                            left,
+                            right,
+                        },
+                    ],
+                    terminator: Terminator::Branch {
+                        cond,
+                        then_bb: Label(1),
+                        else_bb: Label(2),
                     },
-                    BasicBlock {
-                        label: Label(1),
-                        instrs: vec![Instr::Const {
-                            dest: result,
-                            value: 9,
-                        }],
-                        terminator: Terminator::Return(Some(result)),
-                    },
-                    BasicBlock {
-                        label: Label(2),
-                        instrs: vec![Instr::StateDel { path: Temp(99) }],
-                        terminator: Terminator::Return(None),
-                    },
-                ],
-                entry: Label(0),
-                location: crate::ast::SourceLocation { line: 1, column: 1 },
-            }],
-        };
+                },
+                BasicBlock {
+                    label: Label(1),
+                    instrs: vec![Instr::Const {
+                        dest: result,
+                        value: 9,
+                    }],
+                    terminator: Terminator::Return(Some(result)),
+                },
+                BasicBlock {
+                    label: Label(2),
+                    instrs: vec![Instr::StateDel { path: Temp(99) }],
+                    terminator: Terminator::Return(None),
+                },
+            ],
+        )]);
 
         optimize_program(&mut program);
 
@@ -3632,63 +3593,56 @@ mod tests {
         let min = Temp(2);
         let minus_one = Temp(3);
         let zero = Temp(4);
-        let mut program = Program {
-            functions: vec![Function {
-                name: "checked_boundaries".into(),
-                params: vec![],
-                blocks: vec![BasicBlock {
-                    label: Label(0),
-                    instrs: vec![
-                        Instr::Const {
-                            dest: max,
-                            value: i64::MAX,
-                        },
-                        Instr::Const {
-                            dest: one,
-                            value: 1,
-                        },
-                        Instr::Const {
-                            dest: min,
-                            value: i64::MIN,
-                        },
-                        Instr::Const {
-                            dest: minus_one,
-                            value: -1,
-                        },
-                        Instr::Const {
-                            dest: zero,
-                            value: 0,
-                        },
-                        Instr::Binary {
-                            dest: Temp(5),
-                            op: BinaryOp::Add,
-                            left: max,
-                            right: one,
-                        },
-                        Instr::Binary {
-                            dest: Temp(6),
-                            op: BinaryOp::Div,
-                            left: min,
-                            right: minus_one,
-                        },
-                        Instr::Binary {
-                            dest: Temp(7),
-                            op: BinaryOp::Div,
-                            left: one,
-                            right: zero,
-                        },
-                        Instr::Unary {
-                            dest: Temp(8),
-                            op: UnaryOp::Neg,
-                            operand: min,
-                        },
-                    ],
-                    terminator: Terminator::Return(None),
-                }],
-                entry: Label(0),
-                location: crate::ast::SourceLocation { line: 1, column: 1 },
-            }],
-        };
+        let mut program = test_program(vec![single_block_function(
+            "checked_boundaries",
+            vec![],
+            vec![
+                Instr::Const {
+                    dest: max,
+                    value: i64::MAX,
+                },
+                Instr::Const {
+                    dest: one,
+                    value: 1,
+                },
+                Instr::Const {
+                    dest: min,
+                    value: i64::MIN,
+                },
+                Instr::Const {
+                    dest: minus_one,
+                    value: -1,
+                },
+                Instr::Const {
+                    dest: zero,
+                    value: 0,
+                },
+                Instr::Binary {
+                    dest: Temp(5),
+                    op: BinaryOp::Add,
+                    left: max,
+                    right: one,
+                },
+                Instr::Binary {
+                    dest: Temp(6),
+                    op: BinaryOp::Div,
+                    left: min,
+                    right: minus_one,
+                },
+                Instr::Binary {
+                    dest: Temp(7),
+                    op: BinaryOp::Div,
+                    left: one,
+                    right: zero,
+                },
+                Instr::Unary {
+                    dest: Temp(8),
+                    op: UnaryOp::Neg,
+                    operand: min,
+                },
+            ],
+            Terminator::Return(None),
+        )]);
 
         optimize_program(&mut program);
 
@@ -3720,32 +3674,25 @@ mod tests {
         let input = Temp(0);
         let first_copy = Temp(1);
         let result = Temp(2);
-        let mut program = Program {
-            functions: vec![Function {
-                name: "copy_chain".into(),
-                params: vec!["value".into()],
-                blocks: vec![BasicBlock {
-                    label: Label(0),
-                    instrs: vec![
-                        Instr::LoadVar {
-                            dest: input,
-                            name: "value".into(),
-                        },
-                        Instr::Copy {
-                            dest: first_copy,
-                            src: input,
-                        },
-                        Instr::Copy {
-                            dest: result,
-                            src: first_copy,
-                        },
-                    ],
-                    terminator: Terminator::Return(Some(result)),
-                }],
-                entry: Label(0),
-                location: crate::ast::SourceLocation { line: 1, column: 1 },
-            }],
-        };
+        let mut program = test_program(vec![single_block_function(
+            "copy_chain",
+            vec!["value".into()],
+            vec![
+                Instr::LoadVar {
+                    dest: input,
+                    name: "value".into(),
+                },
+                Instr::Copy {
+                    dest: first_copy,
+                    src: input,
+                },
+                Instr::Copy {
+                    dest: result,
+                    src: first_copy,
+                },
+            ],
+            Terminator::Return(Some(result)),
+        )]);
 
         optimize_program(&mut program);
 
@@ -3763,34 +3710,27 @@ mod tests {
         let left = Temp(0);
         let right = Temp(1);
         let result = Temp(2);
-        let mut program = Program {
-            functions: vec![Function {
-                name: "dead_constants".into(),
-                params: vec![],
-                blocks: vec![BasicBlock {
-                    label: Label(0),
-                    instrs: vec![
-                        Instr::Const {
-                            dest: left,
-                            value: 20,
-                        },
-                        Instr::Const {
-                            dest: right,
-                            value: 22,
-                        },
-                        Instr::Binary {
-                            dest: result,
-                            op: crate::ast::BinaryOp::Add,
-                            left,
-                            right,
-                        },
-                    ],
-                    terminator: Terminator::Return(None),
-                }],
-                entry: Label(0),
-                location: crate::ast::SourceLocation { line: 1, column: 1 },
-            }],
-        };
+        let mut program = test_program(vec![single_block_function(
+            "dead_constants",
+            vec![],
+            vec![
+                Instr::Const {
+                    dest: left,
+                    value: 20,
+                },
+                Instr::Const {
+                    dest: right,
+                    value: 22,
+                },
+                Instr::Binary {
+                    dest: result,
+                    op: crate::ast::BinaryOp::Add,
+                    left,
+                    right,
+                },
+            ],
+            Terminator::Return(None),
+        )]);
 
         optimize_program(&mut program);
 
@@ -3802,34 +3742,27 @@ mod tests {
         let input = Temp(0);
         let one = Temp(1);
         let result = Temp(2);
-        let mut program = Program {
-            functions: vec![Function {
-                name: "identity_multiply".into(),
-                params: vec!["value".into()],
-                blocks: vec![BasicBlock {
-                    label: Label(0),
-                    instrs: vec![
-                        Instr::LoadVar {
-                            dest: input,
-                            name: "value".into(),
-                        },
-                        Instr::Const {
-                            dest: one,
-                            value: 1,
-                        },
-                        Instr::Binary {
-                            dest: result,
-                            op: crate::ast::BinaryOp::Mul,
-                            left: input,
-                            right: one,
-                        },
-                    ],
-                    terminator: Terminator::Return(Some(result)),
-                }],
-                entry: Label(0),
-                location: crate::ast::SourceLocation { line: 1, column: 1 },
-            }],
-        };
+        let mut program = test_program(vec![single_block_function(
+            "identity_multiply",
+            vec!["value".into()],
+            vec![
+                Instr::LoadVar {
+                    dest: input,
+                    name: "value".into(),
+                },
+                Instr::Const {
+                    dest: one,
+                    value: 1,
+                },
+                Instr::Binary {
+                    dest: result,
+                    op: crate::ast::BinaryOp::Mul,
+                    left: input,
+                    right: one,
+                },
+            ],
+            Terminator::Return(Some(result)),
+        )]);
 
         optimize_program(&mut program);
 
@@ -3844,31 +3777,25 @@ mod tests {
 
     #[test]
     fn whole_program_dce_keeps_only_transitively_reachable_functions_and_fails_closed() {
-        let function = |name: &str, instructions: Vec<Instr>| Function {
-            name: name.to_owned(),
-            params: vec![],
-            blocks: vec![BasicBlock {
-                label: Label(0),
-                instrs: instructions,
-                terminator: Terminator::Return(None),
-            }],
-            entry: Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
-        let mut program = Program {
-            functions: vec![
-                function("dead", vec![Instr::StateDel { path: Temp(90) }]),
-                function(
-                    "root",
-                    vec![Instr::Call {
-                        callee: "helper".to_owned(),
-                        args: Vec::new(),
-                        dest: None,
-                    }],
-                ),
-                function("helper", Vec::new()),
-            ],
-        };
+        let mut program = test_program(vec![
+            single_block_function(
+                "dead",
+                vec![],
+                vec![Instr::StateDel { path: Temp(90) }],
+                Terminator::Return(None),
+            ),
+            single_block_function(
+                "root",
+                vec![],
+                vec![Instr::Call {
+                    callee: "helper".to_owned(),
+                    args: Vec::new(),
+                    dest: None,
+                }],
+                Terminator::Return(None),
+            ),
+            single_block_function("helper", vec![], Vec::new(), Terminator::Return(None)),
+        ]);
 
         retain_reachable_functions(&mut program, &BTreeSet::from(["root".to_owned()]))
             .expect("reachable direct-call graph");
@@ -3881,16 +3808,16 @@ mod tests {
             ["root", "helper"],
         );
 
-        let mut unresolved = Program {
-            functions: vec![function(
-                "root",
-                vec![Instr::Call {
-                    callee: "missing".to_owned(),
-                    args: Vec::new(),
-                    dest: None,
-                }],
-            )],
-        };
+        let mut unresolved = test_program(vec![single_block_function(
+            "root",
+            vec![],
+            vec![Instr::Call {
+                callee: "missing".to_owned(),
+                args: Vec::new(),
+                dest: None,
+            }],
+            Terminator::Return(None),
+        )]);
         let error =
             retain_reachable_functions(&mut unresolved, &BTreeSet::from(["root".to_owned()]))
                 .expect_err("unresolved direct callee must fail closed");
@@ -3911,7 +3838,6 @@ mod tests {
     #[test]
     fn spills_when_live_set_exceeds_pool() {
         let live = ALLOC_POOL.len() + ARG_REGS.len() + 4;
-        let mut blocks = Vec::new();
         let mut instrs = Vec::new();
         for i in 0..live {
             instrs.push(Instr::Const {
@@ -3923,18 +3849,7 @@ mod tests {
             dest: Temp(live),
             items: (0..live).map(Temp).collect(),
         });
-        blocks.push(BasicBlock {
-            label: ir::Label(0),
-            instrs,
-            terminator: Terminator::Return(None),
-        });
-        let func = Function {
-            name: "g".into(),
-            params: vec![],
-            blocks,
-            entry: ir::Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
+        let func = single_block_function("g", vec![], instrs, Terminator::Return(None));
         let alloc = allocate(&func);
         assert!(
             !alloc.stack.is_empty(),
@@ -3978,17 +3893,12 @@ mod tests {
             left: reused,
             right: reused,
         });
-        let function = Function {
-            name: "split_reuse".into(),
-            params: vec!["reused".into()],
-            blocks: vec![BasicBlock {
-                label: Label(0),
-                instrs: instructions,
-                terminator: Terminator::Return(Some(second_result)),
-            }],
-            entry: Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
+        let function = single_block_function(
+            "split_reuse",
+            vec!["reused".into()],
+            instructions,
+            Terminator::Return(Some(second_result)),
+        );
 
         let baseline = allocate(&function);
         assert!(
@@ -4023,39 +3933,30 @@ mod tests {
     fn split_candidates_reload_again_after_a_definition_epoch() {
         let value = Temp(0);
         let replacement = Temp(1);
-        let function = Function {
-            name: "split_definition_epoch".into(),
-            params: vec![],
-            blocks: vec![BasicBlock {
-                label: Label(0),
-                instrs: vec![
-                    Instr::Binary {
-                        dest: Temp(2),
-                        op: crate::ast::BinaryOp::Add,
-                        left: value,
-                        right: value,
-                    },
-                    Instr::Copy {
-                        dest: value,
-                        src: replacement,
-                    },
-                    Instr::Binary {
-                        dest: Temp(3),
-                        op: crate::ast::BinaryOp::Add,
-                        left: value,
-                        right: value,
-                    },
-                ],
-                terminator: Terminator::Return(None),
-            }],
-            entry: Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
-        let home = Allocation {
-            regs: HashMap::new(),
-            stack: [(value, 0)].into_iter().collect(),
-            frame_size: 16,
-        };
+        let function = single_block_function(
+            "split_definition_epoch",
+            vec![],
+            vec![
+                Instr::Binary {
+                    dest: Temp(2),
+                    op: crate::ast::BinaryOp::Add,
+                    left: value,
+                    right: value,
+                },
+                Instr::Copy {
+                    dest: value,
+                    src: replacement,
+                },
+                Instr::Binary {
+                    dest: Temp(3),
+                    op: crate::ast::BinaryOp::Add,
+                    left: value,
+                    right: value,
+                },
+            ],
+            Terminator::Return(None),
+        );
+        let home = stack_allocation(&[(value, 0)]);
 
         let mut candidates = collect_split_candidates(&function, &home);
         candidates.sort_unstable_by_key(|candidate| candidate.start);
@@ -4082,52 +3983,43 @@ mod tests {
     #[test]
     fn split_reload_segments_stop_at_internal_call_clobbers() {
         let value = Temp(0);
-        let function = Function {
-            name: "split_at_call".into(),
-            params: Vec::new(),
-            blocks: vec![BasicBlock {
-                label: Label(0),
-                instrs: vec![
-                    Instr::Binary {
-                        dest: Temp(1),
-                        op: crate::ast::BinaryOp::Add,
-                        left: value,
-                        right: value,
-                    },
-                    Instr::Binary {
-                        dest: Temp(2),
-                        op: crate::ast::BinaryOp::Add,
-                        left: value,
-                        right: value,
-                    },
-                    Instr::Call {
-                        callee: "clobber".into(),
-                        args: vec![value],
-                        dest: None,
-                    },
-                    Instr::Binary {
-                        dest: Temp(3),
-                        op: crate::ast::BinaryOp::Add,
-                        left: value,
-                        right: value,
-                    },
-                    Instr::Binary {
-                        dest: Temp(4),
-                        op: crate::ast::BinaryOp::Add,
-                        left: value,
-                        right: value,
-                    },
-                ],
-                terminator: Terminator::Return(None),
-            }],
-            entry: Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
-        let home = Allocation {
-            regs: HashMap::new(),
-            stack: [(value, 0)].into_iter().collect(),
-            frame_size: 16,
-        };
+        let function = single_block_function(
+            "split_at_call",
+            Vec::new(),
+            vec![
+                Instr::Binary {
+                    dest: Temp(1),
+                    op: crate::ast::BinaryOp::Add,
+                    left: value,
+                    right: value,
+                },
+                Instr::Binary {
+                    dest: Temp(2),
+                    op: crate::ast::BinaryOp::Add,
+                    left: value,
+                    right: value,
+                },
+                Instr::Call {
+                    callee: "clobber".into(),
+                    args: vec![value],
+                    dest: None,
+                },
+                Instr::Binary {
+                    dest: Temp(3),
+                    op: crate::ast::BinaryOp::Add,
+                    left: value,
+                    right: value,
+                },
+                Instr::Binary {
+                    dest: Temp(4),
+                    op: crate::ast::BinaryOp::Add,
+                    left: value,
+                    right: value,
+                },
+            ],
+            Terminator::Return(None),
+        );
+        let home = stack_allocation(&[(value, 0)]);
         let intervals = [Interval {
             temp: value,
             start: 0,
@@ -4156,49 +4048,38 @@ mod tests {
         let literal = Temp(0);
         let rematerialized_copy = Temp(1);
         let virtual_tuple = Temp(2);
-        let function = Function {
-            name: "split_rematerialization".into(),
-            params: vec![],
-            blocks: vec![BasicBlock {
-                label: Label(0),
-                instrs: vec![
-                    Instr::Const {
-                        dest: literal,
-                        value: 7,
-                    },
-                    Instr::Copy {
-                        dest: rematerialized_copy,
-                        src: literal,
-                    },
-                    Instr::TuplePack {
-                        dest: virtual_tuple,
-                        items: vec![rematerialized_copy],
-                    },
-                    Instr::Binary {
-                        dest: Temp(3),
-                        op: crate::ast::BinaryOp::Add,
-                        left: rematerialized_copy,
-                        right: rematerialized_copy,
-                    },
-                    Instr::Binary {
-                        dest: Temp(4),
-                        op: crate::ast::BinaryOp::Add,
-                        left: rematerialized_copy,
-                        right: rematerialized_copy,
-                    },
-                ],
-                terminator: Terminator::Return2(virtual_tuple, virtual_tuple),
-            }],
-            entry: Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
-        let home = Allocation {
-            regs: HashMap::new(),
-            stack: [(rematerialized_copy, 0), (virtual_tuple, 8)]
-                .into_iter()
-                .collect(),
-            frame_size: 16,
-        };
+        let function = single_block_function(
+            "split_rematerialization",
+            vec![],
+            vec![
+                Instr::Const {
+                    dest: literal,
+                    value: 7,
+                },
+                Instr::Copy {
+                    dest: rematerialized_copy,
+                    src: literal,
+                },
+                Instr::TuplePack {
+                    dest: virtual_tuple,
+                    items: vec![rematerialized_copy],
+                },
+                Instr::Binary {
+                    dest: Temp(3),
+                    op: crate::ast::BinaryOp::Add,
+                    left: rematerialized_copy,
+                    right: rematerialized_copy,
+                },
+                Instr::Binary {
+                    dest: Temp(4),
+                    op: crate::ast::BinaryOp::Add,
+                    left: rematerialized_copy,
+                    right: rematerialized_copy,
+                },
+            ],
+            Terminator::Return2(virtual_tuple, virtual_tuple),
+        );
+        let home = stack_allocation(&[(rematerialized_copy, 0), (virtual_tuple, 8)]);
 
         assert!(
             collect_split_candidates(&function, &home).is_empty(),
@@ -4210,23 +4091,16 @@ mod tests {
     fn deterministic_allocation_for_equal_start_intervals() {
         let dest0 = Temp(0);
         let dest1 = Temp(1);
-        let instrs = vec![Instr::CallMulti {
-            callee: "f".into(),
-            args: Vec::new(),
-            dests: vec![dest0, dest1],
-        }];
-        let block = BasicBlock {
-            label: ir::Label(0),
-            instrs,
-            terminator: Terminator::Return(None),
-        };
-        let func = Function {
-            name: "f".into(),
-            params: vec![],
-            blocks: vec![block],
-            entry: ir::Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
+        let func = single_block_function(
+            "f",
+            vec![],
+            vec![Instr::CallMulti {
+                callee: "f".into(),
+                args: Vec::new(),
+                dests: vec![dest0, dest1],
+            }],
+            Terminator::Return(None),
+        );
         let alloc = allocate(&func);
         let expected_first = *ARG_REGS.last().expect("argument register pool");
         let expected_second = ARG_REGS[ARG_REGS.len() - 2];
@@ -4258,33 +4132,15 @@ mod tests {
         let mut one_phase = Vec::new();
         let mut next_temp = 0;
         pressure_phase(&mut one_phase, &mut next_temp, live);
-        let one_phase = Function {
-            name: "one_phase".into(),
-            params: vec![],
-            blocks: vec![BasicBlock {
-                label: Label(0),
-                instrs: one_phase,
-                terminator: Terminator::Return(None),
-            }],
-            entry: Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
+        let one_phase =
+            single_block_function("one_phase", vec![], one_phase, Terminator::Return(None));
 
         let mut two_phases = Vec::new();
         let mut next_temp = 0;
         pressure_phase(&mut two_phases, &mut next_temp, live);
         pressure_phase(&mut two_phases, &mut next_temp, live);
-        let two_phases = Function {
-            name: "two_phases".into(),
-            params: vec![],
-            blocks: vec![BasicBlock {
-                label: Label(0),
-                instrs: two_phases,
-                terminator: Terminator::Return(None),
-            }],
-            entry: Label(0),
-            location: crate::ast::SourceLocation { line: 1, column: 1 },
-        };
+        let two_phases =
+            single_block_function("two_phases", vec![], two_phases, Terminator::Return(None));
 
         let one = allocate(&one_phase);
         let two = allocate(&two_phases);

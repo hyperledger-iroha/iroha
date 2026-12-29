@@ -143,6 +143,33 @@ fn build_block_with_txs(
     SignedBlock::presigned(sig, header, txs)
 }
 
+fn validate_test_block(
+    state: &State,
+    block: SignedBlock,
+    chain: &ChainId,
+    authority: &AccountId,
+    leader: &KeyPair,
+) -> Result<
+    ValidBlock,
+    (
+        Box<SignedBlock>,
+        Box<iroha_core::block::BlockValidationError>,
+    ),
+> {
+    let topology = iroha_core::sumeragi::network_topology::Topology::new(vec![PeerId::from(
+        leader.public_key().clone(),
+    )]);
+    ValidBlock::validate(
+        block,
+        &topology,
+        chain,
+        authority,
+        &iroha_primitives::time::TimeSource::new_system(),
+        &mut state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0)),
+    )
+    .unpack(|_| {})
+}
+
 #[cfg(feature = "bls")]
 fn bls_pop_metadata(kp: &KeyPair) -> iroha_data_model::Metadata {
     let pop = iroha_crypto::bls_normal_pop_prove(kp.private_key()).expect("BLS PoP");
@@ -307,18 +334,7 @@ fn bls_same_message_group_duplicate_rejected() {
         checked_signature_from_hash(leader.private_key(), header.hash()),
     );
     let block = SignedBlock::presigned(sig, header, vec![tx1, tx2]);
-    let peer = PeerId::from(leader.public_key().clone());
-    let topology = iroha_core::sumeragi::network_topology::Topology::new(vec![peer]);
-
-    let result = ValidBlock::validate(
-        block,
-        &topology,
-        &chain,
-        &authority,
-        &iroha_primitives::time::TimeSource::new_system(),
-        &mut state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0)),
-    )
-    .unpack(|_| {});
+    let result = validate_test_block(&state, block, &chain, &authority, &leader);
     assert!(
         result.is_err(),
         "duplicate identical BLS transactions should be rejected"
@@ -355,18 +371,7 @@ fn bls_mixed_group_and_singletons_duplicate_rejected() {
 
     let block =
         presigned_block_with_creation_after_txs(&leader, vec![tx_same1, tx_same2, tx_s1, tx_s2]);
-    let peer = PeerId::from(leader.public_key().clone());
-    let topology = iroha_core::sumeragi::network_topology::Topology::new(vec![peer]);
-
-    let result = ValidBlock::validate(
-        block,
-        &topology,
-        &chain,
-        &authority,
-        &iroha_primitives::time::TimeSource::new_system(),
-        &mut state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0)),
-    )
-    .unpack(|_| {});
+    let result = validate_test_block(&state, block, &chain, &authority, &leader);
     assert!(
         result.is_err(),
         "block with duplicate BLS txs should be rejected, got {result:?}"
@@ -395,18 +400,7 @@ fn bls_same_message_group_bisect_bad() {
     let tx_bad = mk_tx_with_creation_time(&chain, &authority, "same", ct, &bad, &good);
 
     let block = presigned_block_with_creation_after_txs(&leader, vec![tx_good, tx_bad]);
-    let peer = PeerId::from(leader.public_key().clone());
-    let topology = iroha_core::sumeragi::network_topology::Topology::new(vec![peer]);
-
-    let result = ValidBlock::validate(
-        block,
-        &topology,
-        &chain,
-        &authority,
-        &iroha_primitives::time::TimeSource::new_system(),
-        &mut state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0)),
-    )
-    .unpack(|_| {});
+    let result = validate_test_block(&state, block, &chain, &authority, &leader);
     assert!(
         result.is_err(),
         "block must be rejected when one same-message sig is invalid"
@@ -451,18 +445,7 @@ fn bls_multi_message_verification_ok() {
     .sign(good.private_key());
 
     let block = presigned_block_with_creation_after_txs(&leader, vec![tx1, tx2]);
-    let peer = PeerId::from(leader.public_key().clone());
-    let topology = iroha_core::sumeragi::network_topology::Topology::new(vec![peer]);
-
-    let result = ValidBlock::validate(
-        block,
-        &topology,
-        &chain,
-        &authority,
-        &iroha_primitives::time::TimeSource::new_system(),
-        &mut state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0)),
-    )
-    .unpack(|_| {});
+    let result = validate_test_block(&state, block, &chain, &authority, &leader);
     assert!(
         result.is_ok(),
         "block with distinct valid BLS txs must be accepted, got {result:?}"
@@ -478,21 +461,10 @@ fn bls_multi_message_verification_ok() {
     #[cfg(feature = "sm")]
     #[test]
     fn sm2_transactions_rejected_when_sm_disabled() {
-        let (mut state, authority, chain, signer) = setup_world_with_account(Algorithm::Sm2);
+        let (state, authority, chain, signer) = setup_world_with_account(Algorithm::Sm2);
         let leader = checked_random_keypair();
         let block = build_block_with_txs(&signer, &signer, &leader, &authority, &chain);
-        let peer = PeerId::from(leader.public_key().clone());
-        let topology = iroha_core::sumeragi::network_topology::Topology::new(vec![peer]);
-
-        let result = ValidBlock::validate(
-            block,
-            &topology,
-            &chain,
-            &authority,
-            &iroha_primitives::time::TimeSource::new_system(),
-            &mut state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0)),
-        )
-        .unpack(|_| {});
+        let result = validate_test_block(&state, block, &chain, &authority, &leader);
         assert!(
             result.is_err(),
             "SM2 block should be rejected when SM is disabled"
@@ -502,21 +474,10 @@ fn bls_multi_message_verification_ok() {
     #[cfg(feature = "sm")]
     #[test]
     fn sm2_transactions_accepted() {
-        let (mut state, authority, chain, signer) = setup_world_with_account(Algorithm::Sm2);
+        let (state, authority, chain, signer) = setup_world_with_account(Algorithm::Sm2);
         let leader = checked_random_keypair();
         let block = build_block_with_txs(&signer, &signer, &leader, &authority, &chain);
-        let peer = PeerId::from(leader.public_key().clone());
-        let topology = iroha_core::sumeragi::network_topology::Topology::new(vec![peer]);
-
-        let result = ValidBlock::validate(
-            block,
-            &topology,
-            &chain,
-            &authority,
-            &iroha_primitives::time::TimeSource::new_system(),
-            &mut state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0)),
-        )
-        .unpack(|_| {});
+        let result = validate_test_block(&state, block, &chain, &authority, &leader);
         assert!(
             result.is_ok(),
             "SM2 block should be accepted when SM is enabled"
@@ -589,17 +550,7 @@ fn bls_multi_message_rejects_balancing_altered_transaction_signatures() {
         .expect_err("second altered transaction signature must fail independently");
 
     let block = presigned_block_with_creation_after_txs(&leader, vec![tx1, tx2]);
-    let peer = PeerId::from(leader.public_key().clone());
-    let topology = iroha_core::sumeragi::network_topology::Topology::new(vec![peer]);
-    let result = ValidBlock::validate(
-        block,
-        &topology,
-        &chain,
-        &authority,
-        &iroha_primitives::time::TimeSource::new_system(),
-        &mut state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0)),
-    )
-    .unpack(|_| {});
+    let result = validate_test_block(&state, block, &chain, &authority, &leader);
 
     assert!(
         result.is_err(),
@@ -622,18 +573,7 @@ fn bls_multi_message_verification_fails_and_counts() {
     let tx_bad = mk_tx_with_creation_time(&chain, &authority, "m2", ct + 1, &bad, &good);
 
     let block = presigned_block_with_creation_after_txs(&leader, vec![tx_valid, tx_bad]);
-    let peer = PeerId::from(leader.public_key().clone());
-    let topology = iroha_core::sumeragi::network_topology::Topology::new(vec![peer]);
-
-    let result = ValidBlock::validate(
-        block,
-        &topology,
-        &chain,
-        &authority,
-        &iroha_primitives::time::TimeSource::new_system(),
-        &mut state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0)),
-    )
-    .unpack(|_| {});
+    let result = validate_test_block(&state, block, &chain, &authority, &leader);
     assert!(
         result.is_err(),
         "block must be rejected when multi-message verification finds a bad signature"
@@ -667,19 +607,8 @@ fn bls_batch_bisection_finds_bad_sig() {
     let bad = checked_random_keypair_with_algorithm(Algorithm::BlsNormal);
     let leader = good.clone();
     let block = build_block_with_txs(&good, &bad, &leader, &authority, &chain);
-    let peer = PeerId::from(leader.public_key().clone());
-    let topology = iroha_core::sumeragi::network_topology::Topology::new(vec![peer]);
-
     // Validate statically; expect rejection due to bad signature
-    let result = ValidBlock::validate(
-        block,
-        &topology,
-        &chain,
-        &authority,
-        &iroha_primitives::time::TimeSource::new_system(),
-        &mut state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0)),
-    )
-    .unpack(|_| {});
+    let result = validate_test_block(&state, block, &chain, &authority, &leader);
     assert!(
         result.is_err(),
         "block with one bad BLS signature must be rejected"
@@ -693,18 +622,7 @@ fn mldsa_batch_bisection_finds_bad_sig() {
     let bad = checked_random_keypair_with_algorithm(Algorithm::MlDsa);
     let leader = checked_random_keypair();
     let block = build_block_with_txs(&good, &bad, &leader, &authority, &chain);
-    let peer = PeerId::from(leader.public_key().clone());
-    let topology = iroha_core::sumeragi::network_topology::Topology::new(vec![peer]);
-
-    let result = ValidBlock::validate(
-        block,
-        &topology,
-        &chain,
-        &authority,
-        &iroha_primitives::time::TimeSource::new_system(),
-        &mut state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0)),
-    )
-    .unpack(|_| {});
+    let result = validate_test_block(&state, block, &chain, &authority, &leader);
     assert!(
         result.is_err(),
         "block with one bad ML‑DSA signature must be rejected"
@@ -717,18 +635,7 @@ fn ed25519_batch_bisection_finds_bad_sig() {
     let bad = checked_random_keypair_with_algorithm(Algorithm::Ed25519);
     let leader = checked_random_keypair();
     let block = build_block_with_txs(&good, &bad, &leader, &authority, &chain);
-    let peer = PeerId::from(leader.public_key().clone());
-    let topology = iroha_core::sumeragi::network_topology::Topology::new(vec![peer]);
-
-    let result = ValidBlock::validate(
-        block,
-        &topology,
-        &chain,
-        &authority,
-        &iroha_primitives::time::TimeSource::new_system(),
-        &mut state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0)),
-    )
-    .unpack(|_| {});
+    let result = validate_test_block(&state, block, &chain, &authority, &leader);
     assert!(
         result.is_err(),
         "block with one bad Ed25519 signature must be rejected"
@@ -741,18 +648,7 @@ fn secp256k1_batch_bisection_finds_bad_sig() {
     let bad = checked_random_keypair_with_algorithm(Algorithm::Secp256k1);
     let leader = checked_random_keypair();
     let block = build_block_with_txs(&good, &bad, &leader, &authority, &chain);
-    let peer = PeerId::from(leader.public_key().clone());
-    let topology = iroha_core::sumeragi::network_topology::Topology::new(vec![peer]);
-
-    let result = ValidBlock::validate(
-        block,
-        &topology,
-        &chain,
-        &authority,
-        &iroha_primitives::time::TimeSource::new_system(),
-        &mut state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0)),
-    )
-    .unpack(|_| {});
+    let result = validate_test_block(&state, block, &chain, &authority, &leader);
     assert!(
         result.is_err(),
         "block with one bad secp256k1 signature must be rejected"

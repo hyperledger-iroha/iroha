@@ -5,19 +5,13 @@
 //! Builds a minimal Torii instance and checks that a couple of App API
 //! endpoints are reachable via the consolidated helper-built router.
 
-use std::sync::Arc;
-
 use axum::http::{Request, StatusCode, Uri, header::CONTENT_TYPE};
 // use iroha_config::base::WithOrigin; // unused in this smoke test
-use iroha_core::{
-    kiso::KisoHandle, kura::Kura, prelude::World, query::store::LiveQueryStore, state::State,
-};
-use iroha_data_model::{ChainId, peer::PeerId};
+use iroha_core::prelude::World;
 use tower::ServiceExt as _; // for Router::oneshot
 // use iroha_primitives::addr::socket_addr; // unused in this smoke test
 
-#[path = "fixtures.rs"]
-mod fixtures;
+use crate::fixtures;
 
 // Minimal root config for starting Kiso and wiring Torii
 fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
@@ -43,75 +37,8 @@ async fn app_api_router_smoke() {
     let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
     let mut cfg = mk_minimal_root_cfg();
     cfg.torii.webhooks_enabled = true;
-    let (kiso, _child) = KisoHandle::start(cfg.clone());
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let local_peer_id = PeerId::new(cfg.common.key_pair.public_key().clone());
-    let mut world = World::default();
-    fixtures::seed_peer(&mut world, local_peer_id.clone());
-    let state = Arc::new(State::new_for_testing(world, kura.clone(), query));
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let events_sender: iroha_core::EventsSender = tokio::sync::broadcast::channel(1).0;
-    let queue = Arc::new(iroha_core::queue::Queue::from_config(
-        queue_cfg,
-        events_sender,
-    ));
-    let (peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
-    let _ = peers_tx;
-    let da_receipt_signer = cfg.common.key_pair.clone();
-
-    // Build Torii (telemetry optional)
-    let torii = {
-        #[cfg(feature = "telemetry")]
-        {
-            use iroha_core::telemetry as core_telemetry;
-            use iroha_primitives::time::TimeSource;
-            let metrics = fixtures::shared_metrics();
-            let (_mh, ts) = TimeSource::new_mock(core::time::Duration::default());
-            let telemetry = core_telemetry::start(
-                metrics,
-                state.clone(),
-                kura.clone(),
-                queue.clone(),
-                peers_rx.clone(),
-                local_peer_id,
-                ts,
-                false,
-            )
-            .0;
-            iroha_torii::Torii::new(
-                ChainId::from("test-chain"),
-                kiso,
-                cfg.torii.clone(),
-                queue,
-                tokio::sync::broadcast::channel(1).0,
-                LiveQueryStore::start_test(),
-                kura,
-                state,
-                da_receipt_signer.clone(),
-                iroha_torii::OnlinePeersProvider::new(peers_rx),
-                telemetry,
-                true,
-            )
-        }
-        #[cfg(not(feature = "telemetry"))]
-        {
-            iroha_torii::Torii::new(
-                ChainId::from("test-chain"),
-                kiso,
-                cfg.torii.clone(),
-                queue,
-                tokio::sync::broadcast::channel(1).0,
-                LiveQueryStore::start_test(),
-                kura,
-                state,
-                da_receipt_signer,
-                iroha_torii::OnlinePeersProvider::new(peers_rx),
-            )
-        }
-    };
-
-    let app = torii.api_router_for_tests();
+    let (app, _state, _child) =
+        fixtures::app_with_world(&cfg, World::default(), fixtures::TestTelemetry::Enabled);
 
     // The v1 alias VOPRF-shaped hash helper was retired before release because it was
     // neither keyed nor verifiable. Every legacy request shape must remain unroutable,
@@ -396,74 +323,8 @@ async fn contract_routes_honor_api_token_requirement() {
     let mut cfg = mk_minimal_root_cfg();
     cfg.torii.require_api_token = true;
     cfg.torii.api_tokens = vec!["test-token".to_owned()];
-    let (kiso, _child) = KisoHandle::start(cfg.clone());
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let local_peer_id = PeerId::new(cfg.common.key_pair.public_key().clone());
-    let mut world = World::default();
-    fixtures::seed_peer(&mut world, local_peer_id.clone());
-    let state = Arc::new(State::new_for_testing(world, kura.clone(), query));
-    let queue_cfg = iroha_config::parameters::actual::Queue::default();
-    let events_sender: iroha_core::EventsSender = tokio::sync::broadcast::channel(1).0;
-    let queue = Arc::new(iroha_core::queue::Queue::from_config(
-        queue_cfg,
-        events_sender,
-    ));
-    let (peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
-    let _ = peers_tx;
-    let da_receipt_signer = cfg.common.key_pair.clone();
-
-    let torii = {
-        #[cfg(feature = "telemetry")]
-        {
-            use iroha_core::telemetry as core_telemetry;
-            use iroha_primitives::time::TimeSource;
-            let metrics = fixtures::shared_metrics();
-            let (_mh, ts) = TimeSource::new_mock(core::time::Duration::default());
-            let telemetry = core_telemetry::start(
-                metrics,
-                state.clone(),
-                kura.clone(),
-                queue.clone(),
-                peers_rx.clone(),
-                local_peer_id,
-                ts,
-                false,
-            )
-            .0;
-            iroha_torii::Torii::new(
-                ChainId::from("test-chain"),
-                kiso,
-                cfg.torii.clone(),
-                queue,
-                tokio::sync::broadcast::channel(1).0,
-                LiveQueryStore::start_test(),
-                kura,
-                state,
-                da_receipt_signer.clone(),
-                iroha_torii::OnlinePeersProvider::new(peers_rx),
-                telemetry,
-                true,
-            )
-        }
-        #[cfg(not(feature = "telemetry"))]
-        {
-            iroha_torii::Torii::new(
-                ChainId::from("test-chain"),
-                kiso,
-                cfg.torii.clone(),
-                queue,
-                tokio::sync::broadcast::channel(1).0,
-                LiveQueryStore::start_test(),
-                kura,
-                state,
-                da_receipt_signer,
-                iroha_torii::OnlinePeersProvider::new(peers_rx),
-            )
-        }
-    };
-
-    let app = torii.api_router_for_tests();
+    let (app, _state, _child) =
+        fixtures::app_with_world(&cfg, World::default(), fixtures::TestTelemetry::Enabled);
 
     for (method, path) in [
         ("POST", "/v1/contracts/deploy"),

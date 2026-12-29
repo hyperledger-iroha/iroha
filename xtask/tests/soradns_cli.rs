@@ -1,4 +1,4 @@
-use std::{fs, path::PathBuf};
+use std::fs;
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use blake3::hash as blake3_hash;
@@ -10,12 +10,7 @@ use iroha_primitives::soradns::{
 use norito::json::{self as serde_json, Value};
 use tempfile::TempDir;
 
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
+use super::workspace_root;
 
 #[test]
 fn soradns_hosts_reports_expected_derivations() {

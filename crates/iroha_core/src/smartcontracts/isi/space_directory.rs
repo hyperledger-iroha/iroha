@@ -404,6 +404,10 @@ mod tests {
         State::new_for_testing(World::default(), kura, query)
     }
 
+    fn test_block_header() -> BlockHeader {
+        BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0)
+    }
+
     fn checked_keypair() -> KeyPair {
         KeyPair::try_random().expect("Space Directory fixture key generation should succeed")
     }
@@ -513,8 +517,7 @@ mod tests {
         grant_uaid_manifest_permission(&mut state.world, &hbl_registrar, dataspace, hbl_uaid);
         grant_uaid_manifest_permission(&mut state.world, &ubl_registrar, dataspace, ubl_uaid);
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut tx = block.transaction();
 
         PublishSpaceDirectoryManifest {
@@ -587,8 +590,7 @@ mod tests {
             ubl_domain,
         );
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut tx = block.transaction();
         Register::account(NewAccount::new(hbl_customer.clone()).with_uaid(Some(hbl_uaid)))
             .execute(&hbl_registrar, &mut tx)
@@ -693,8 +695,7 @@ mod tests {
             ubl_domain,
         );
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut tx = block.transaction();
         Register::account(NewAccount::new(customer.clone()).with_uaid(Some(uaid)))
             .execute(&hbl_registrar, &mut tx)
@@ -770,6 +771,24 @@ mod tests {
         }
     }
 
+    fn take_space_directory_event(
+        transaction: &mut StateTransaction<'_, '_>,
+        expectation: &str,
+    ) -> SpaceDirectoryEvent {
+        transaction
+            .world
+            .take_external_events()
+            .into_iter()
+            .find_map(|event| match event {
+                EventBox::Data(shared) => match shared.as_ref() {
+                    DataEvent::SpaceDirectory(space_event) => Some(space_event.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect(expectation)
+    }
+
     fn seed_domain(state: &mut State, id: &DomainId, owner: &AccountId) {
         let domain = Domain {
             id: id.clone(),
@@ -802,6 +821,28 @@ mod tests {
             DataSpaceCatalog::new(entries).expect("dataspace catalog");
     }
 
+    fn state_with_only_universal_dataspace() -> State {
+        let state = test_state();
+        state.nexus.write().dataspace_catalog = DataSpaceCatalog::new(vec![DataSpaceMetadata {
+            id: DataSpaceId::UNIVERSAL,
+            alias: "universal".to_string(),
+            description: None,
+            fault_tolerance: 1,
+        }])
+        .expect("dataspace catalog");
+        state
+    }
+
+    fn assert_unknown_dataspace_error(err: Error) {
+        let Error::InvalidParameter(InvalidParameterError::SmartContract(message)) = err else {
+            panic!("unexpected error: {err:?}");
+        };
+        assert!(
+            message.contains("unknown dataspace id"),
+            "error should mention unknown dataspace: {message}"
+        );
+    }
+
     #[test]
     fn publish_manifest_requires_permission() {
         let mut state = test_state();
@@ -811,8 +852,7 @@ mod tests {
         seed_dataspace_catalog(&mut state, dataspace);
         let manifest = sample_manifest(uaid, dataspace, 1);
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut tx = block.transaction();
 
         let err = PublishSpaceDirectoryManifest { manifest }
@@ -835,8 +875,7 @@ mod tests {
         grant_manifest_permission(&mut state.world, &authority, dataspace);
         let manifest = sample_manifest(uaid, dataspace, 5);
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut tx = block.transaction();
 
         PublishSpaceDirectoryManifest {
@@ -878,8 +917,7 @@ mod tests {
         grant_manifest_permission(&mut state.world, &grantee, dataspace);
         let manifest = sample_manifest(uaid, dataspace, 7);
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut tx = block.transaction();
 
         PublishSpaceDirectoryManifest {
@@ -912,12 +950,10 @@ mod tests {
 
         let domain_id: DomainId = DomainId::try_new("space", "publish").expect("domain id");
         seed_domain(&mut state, &domain_id, &authority);
-        let keypair = checked_keypair();
-        let account_id = AccountId::new(keypair.public_key().clone());
+        let account_id = checked_account_id();
         let new_account = NewAccount::new(account_id.clone()).with_uaid(Some(uaid));
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut tx = block.transaction();
         Register::account(new_account)
             .execute(&authority, &mut tx)
@@ -980,12 +1016,10 @@ mod tests {
 
         let domain_id: DomainId = DomainId::try_new("spaces", "activate").expect("domain id");
         seed_domain(&mut state, &domain_id, &authority);
-        let keypair = checked_keypair();
-        let account_id = AccountId::new(keypair.public_key().clone());
+        let account_id = checked_account_id();
         let new_account = NewAccount::new(account_id.clone()).with_uaid(Some(uaid));
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut tx = block.transaction();
         Register::account(new_account)
             .execute(&authority, &mut tx)
@@ -1010,17 +1044,7 @@ mod tests {
             "account bound to dataspace after activation"
         );
 
-        let events = tx.world.take_external_events();
-        let activated = events
-            .into_iter()
-            .find_map(|event| match event {
-                EventBox::Data(shared) => match shared.as_ref() {
-                    DataEvent::SpaceDirectory(space_event) => Some(space_event.clone()),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .expect("activation event emitted");
+        let activated = take_space_directory_event(&mut tx, "activation event emitted");
         match activated {
             SpaceDirectoryEvent::ManifestActivated(payload) => {
                 assert_eq!(payload.dataspace, dataspace);
@@ -1043,12 +1067,10 @@ mod tests {
 
         let domain_id: DomainId = DomainId::try_new("spaces", "revoke").expect("domain id");
         seed_domain(&mut state, &domain_id, &authority);
-        let kp = checked_keypair();
-        let account_id = AccountId::new(kp.public_key().clone());
+        let account_id = checked_account_id();
         let new_account = NewAccount::new(account_id.clone()).with_uaid(Some(uaid));
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut tx = block.transaction();
         Register::account(new_account)
             .execute(&authority, &mut tx)
@@ -1101,17 +1123,7 @@ mod tests {
             "bindings cleared by revocation"
         );
 
-        let events = tx.world.take_external_events();
-        let revoked = events
-            .into_iter()
-            .find_map(|event| match event {
-                EventBox::Data(shared) => match shared.as_ref() {
-                    DataEvent::SpaceDirectory(space_event) => Some(space_event.clone()),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .expect("revocation event emitted");
+        let revoked = take_space_directory_event(&mut tx, "revocation event emitted");
         match revoked {
             SpaceDirectoryEvent::ManifestRevoked(payload) => {
                 assert_eq!(payload.dataspace, dataspace);
@@ -1134,12 +1146,10 @@ mod tests {
 
         let domain_id: DomainId = DomainId::try_new("spaces", "expire").expect("domain id");
         seed_domain(&mut state, &domain_id, &authority);
-        let kp = checked_keypair();
-        let account_id = AccountId::new(kp.public_key().clone());
+        let account_id = checked_account_id();
         let new_account = NewAccount::new(account_id.clone()).with_uaid(Some(uaid));
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut tx = block.transaction();
         Register::account(new_account)
             .execute(&authority, &mut tx)
@@ -1185,17 +1195,7 @@ mod tests {
             "bindings cleared by expiry"
         );
 
-        let events = tx.world.take_external_events();
-        let expired = events
-            .into_iter()
-            .find_map(|event| match event {
-                EventBox::Data(shared) => match shared.as_ref() {
-                    DataEvent::SpaceDirectory(space_event) => Some(space_event.clone()),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .expect("expiry event emitted");
+        let expired = take_space_directory_event(&mut tx, "expiry event emitted");
         match expired {
             SpaceDirectoryEvent::ManifestExpired(payload) => {
                 assert_eq!(payload.dataspace, dataspace);
@@ -1208,14 +1208,7 @@ mod tests {
 
     #[test]
     fn publish_manifest_rejects_unknown_dataspace() {
-        let mut state = test_state();
-        state.nexus.write().dataspace_catalog = DataSpaceCatalog::new(vec![DataSpaceMetadata {
-            id: DataSpaceId::UNIVERSAL,
-            alias: "universal".to_string(),
-            description: None,
-            fault_tolerance: 1,
-        }])
-        .expect("dataspace catalog");
+        let mut state = state_with_only_universal_dataspace();
 
         let authority = (*ALICE_ID).clone();
         let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::unknown-publish"));
@@ -1223,40 +1216,25 @@ mod tests {
         grant_manifest_permission(&mut state.world, &authority, dataspace);
         let manifest = sample_manifest(uaid, dataspace, 1);
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut tx = block.transaction();
 
         let err = PublishSpaceDirectoryManifest { manifest }
             .execute(&authority, &mut tx)
             .expect_err("unknown dataspace should be rejected");
-        let Error::InvalidParameter(InvalidParameterError::SmartContract(message)) = err else {
-            panic!("unexpected error: {err:?}");
-        };
-        assert!(
-            message.contains("unknown dataspace id"),
-            "error should mention unknown dataspace: {message}"
-        );
+        assert_unknown_dataspace_error(err);
     }
 
     #[test]
     fn revoke_manifest_rejects_unknown_dataspace() {
-        let mut state = test_state();
-        state.nexus.write().dataspace_catalog = DataSpaceCatalog::new(vec![DataSpaceMetadata {
-            id: DataSpaceId::UNIVERSAL,
-            alias: "universal".to_string(),
-            description: None,
-            fault_tolerance: 1,
-        }])
-        .expect("dataspace catalog");
+        let mut state = state_with_only_universal_dataspace();
 
         let authority = (*ALICE_ID).clone();
         let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::unknown-revoke"));
         let dataspace = DataSpaceId::new(405);
         grant_manifest_permission(&mut state.world, &authority, dataspace);
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut tx = block.transaction();
 
         let err = RevokeSpaceDirectoryManifest {
@@ -1267,33 +1245,19 @@ mod tests {
         }
         .execute(&authority, &mut tx)
         .expect_err("unknown dataspace should be rejected");
-        let Error::InvalidParameter(InvalidParameterError::SmartContract(message)) = err else {
-            panic!("unexpected error: {err:?}");
-        };
-        assert!(
-            message.contains("unknown dataspace id"),
-            "error should mention unknown dataspace: {message}"
-        );
+        assert_unknown_dataspace_error(err);
     }
 
     #[test]
     fn expire_manifest_rejects_unknown_dataspace() {
-        let mut state = test_state();
-        state.nexus.write().dataspace_catalog = DataSpaceCatalog::new(vec![DataSpaceMetadata {
-            id: DataSpaceId::UNIVERSAL,
-            alias: "universal".to_string(),
-            description: None,
-            fault_tolerance: 1,
-        }])
-        .expect("dataspace catalog");
+        let mut state = state_with_only_universal_dataspace();
 
         let authority = (*ALICE_ID).clone();
         let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::unknown-expire"));
         let dataspace = DataSpaceId::new(406);
         grant_manifest_permission(&mut state.world, &authority, dataspace);
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut tx = block.transaction();
 
         let err = ExpireSpaceDirectoryManifest {
@@ -1303,13 +1267,7 @@ mod tests {
         }
         .execute(&authority, &mut tx)
         .expect_err("unknown dataspace should be rejected");
-        let Error::InvalidParameter(InvalidParameterError::SmartContract(message)) = err else {
-            panic!("unexpected error: {err:?}");
-        };
-        assert!(
-            message.contains("unknown dataspace id"),
-            "error should mention unknown dataspace: {message}"
-        );
+        assert_unknown_dataspace_error(err);
     }
 
     #[test]
@@ -1326,8 +1284,7 @@ mod tests {
             .insert(grantee.clone(), Permissions::new());
         let manifest = sample_manifest(uaid, dataspace, 8);
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut tx = block.transaction();
 
         let err = PublishSpaceDirectoryManifest { manifest }

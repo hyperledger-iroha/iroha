@@ -75,17 +75,7 @@ fn native_signer_bindings() -> String {
             .to_i105_for_discriminant(defaults::common::CHAIN_DISCRIMINANT)
             .expect("test authority must encode as I105");
         let policy_digest_hex = hex::encode([seed; 32]);
-        format!(
-            r#"
-[sorafs.storage.native_transaction_signers.{role}]
-handle = "hsm://sorafs/{handle_role}/reputation-primary"
-authority = "{authority}"
-algorithm = "ed25519"
-public_key_hex = "{public_key_hex}"
-revision = 1
-policy_digest_hex = "{policy_digest_hex}"
-"#
-        )
+        format!(include_str!("fixtures/v1/reputation-01.toml"))
     })
     .collect::<Vec<_>>()
     .join("")
@@ -101,39 +91,7 @@ fn enabled_overlay(
     let trust_policy_path = toml_path(&absolute_trust_policy_path());
     let publisher_public_key_hex = ed25519_public_key_hex(0x71);
     let native_signers = native_signer_bindings();
-    format!(
-        r#"
-[sorafs.storage]
-enabled = true
-reputation_trust_policy_path = "{trust_policy_path}"
-
-[sorafs.storage.reputation_runtime]
-enabled = true
-state_dir = "{state_dir}"
-window_start_height = 10
-window_end_height = 20
-finalized_query_handle = "ledger.finalized.primary"
-journal_checkpoint_provider_handle = "sealed.reputation.journal.primary"
-journal_checkpoint_provider_revision = 1
-journal_checkpoint_provider_policy_digest_hex = "6060606060606060606060606060606060606060606060606060606060606060"
-journal_transaction_submitter_handle = "queue.reputation.journal"
-journal_transaction_submitter_revision = 11
-journal_transaction_submitter_policy_digest_hex = "6161616161616161616161616161616161616161616161616161616161616161"
-threshold_signer_handle = "hsm.reputation.threshold"
-threshold_signer_revision = 12
-threshold_signer_policy_digest_hex = "6262626262626262626262626262626262626262626262626262626262626262"
-governance_dag_handle = "governance.dag.publisher"
-governance_dag_revision = 13
-governance_dag_policy_digest_hex = "6363636363636363636363636363636363636363636363636363636363636363"
-governance_publisher_peer_id = "12D3KooWProductionPublisher"
-governance_publisher_public_key_hex = "{publisher_public_key_hex}"
-finalized_archive_max_record_bytes = {max_record_bytes}
-finalized_archive_max_entries = {max_entries}
-finalized_archive_max_total_bytes = {max_total_bytes}
-finalized_archive_max_kura_tip_lag_blocks = {max_kura_tip_lag_blocks}
-{native_signers}
-"#
-    )
+    format!(include_str!("fixtures/v1/reputation-02.toml"))
 }
 
 #[test]
@@ -260,17 +218,7 @@ fn reserve_transparency_overlay(query_handle: &str) -> String {
         "/var/lib/iroha/sorafs/reserve-transparency".to_owned()
     };
     format!(
-        r#"
-[sorafs.storage.reserve_transparency_runtime]
-enabled = true
-state_dir = "{}"
-finalized_query_handle = "{query_handle}"
-poll_interval_ms = 250
-retry_max_interval_ms = 4000
-page_items = 32
-max_pages_per_tick = 12
-checkpoint_max_bytes = 32768
-"#,
+        include_str!("fixtures/v1/reputation-03.toml"),
         state_dir.replace('\\', "\\\\")
     )
 }

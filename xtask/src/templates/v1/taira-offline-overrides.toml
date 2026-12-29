@@ -1,0 +1,5 @@
+
+[settlement.offline]
+enabled = true
+escrow_required = true
+escrow_accounts = {}

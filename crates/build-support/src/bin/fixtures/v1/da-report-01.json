@@ -1,0 +1,21 @@
+{
+            "scenario": "queue_test",
+            "peers": 4,
+            "payload_bytes": 1024,
+            "timings": {
+                "rbc_deliver_ms": 900,
+                "commit_ms": 1100,
+                "throughput_mib_s": 3.7
+            },
+            "rbc": {
+                "height": 2,
+                "view": 1,
+                "total_chunks": 10,
+                "received_chunks": 10,
+                "ready_count": 3,
+                "block_hash": "abcdef"
+            },
+            "queue": {
+                "bg_post_queue_depth_max": 3.0,
+                "p2p_queue_dropped_total_max": 1.0
+            }

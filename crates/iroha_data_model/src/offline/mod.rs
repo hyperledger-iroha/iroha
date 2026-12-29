@@ -655,14 +655,19 @@ impl From<norito::Error> for KagemushaValidationError {
     }
 }
 
-fn ensure_kagemusha_encoded_size_at_most(
-    actual: usize,
-    max: usize,
-) -> Result<(), KagemushaValidationError> {
+fn ensure_encoded_size(actual: usize, max: usize) -> Result<(), KagemushaValidationError> {
     if actual > max {
         return Err(KagemushaValidationError::EncodedSizeExceeded { actual, max });
     }
     Ok(())
+}
+
+const fn invalid_note(field: &'static str) -> KagemushaValidationError {
+    KagemushaValidationError::InvalidRecursiveSpendNote { field }
+}
+
+const fn invalid_proof(field: &'static str) -> KagemushaValidationError {
+    KagemushaValidationError::InvalidRecursiveSpendProof { field }
 }
 
 /// Stable failure returned while authenticating or promoting a V4 artifact release.
@@ -785,16 +790,6 @@ fn kagemusha_poseidon_preimage<T: Encode>(
     Ok(iroha_zkp_halo2::poseidon::hash_bytes(
         &norito::encode_canonical(value)?,
     ))
-}
-
-fn validate_kagemusha_root(
-    field: &'static str,
-    root: [u8; Hash::LENGTH],
-) -> Result<(), KagemushaValidationError> {
-    if root == [0; Hash::LENGTH] {
-        return Err(KagemushaValidationError::InvalidRecursiveSpendProof { field });
-    }
-    Ok(())
 }
 
 /// Derive the deterministic Kagemusha escrow account for an asset definition.
@@ -3454,26 +3449,16 @@ impl KagemushaDevicePublicKeyV2 {
     ///
     /// Returns [`KagemushaValidationError`] when the supplied inputs fail canonical validation or required contextual bindings.
     pub fn from_sec1_bytes(bytes: &[u8]) -> Result<Self, KagemushaValidationError> {
-        let raw: [u8; KAGEMUSHA_DEVICE_PUBLIC_KEY_SEC1_BYTES_V2] =
-            bytes
-                .try_into()
-                .map_err(|_| KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "device_public_key",
-                })?;
+        let raw: [u8; KAGEMUSHA_DEVICE_PUBLIC_KEY_SEC1_BYTES_V2] = bytes
+            .try_into()
+            .map_err(|_| invalid_proof("device_public_key"))?;
         if raw[0] != 0x04 {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "device_public_key",
-            });
+            return Err(invalid_proof("device_public_key"));
         }
-        let verifying_key = P256VerifyingKey::from_sec1_bytes(&raw).map_err(|_| {
-            KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "device_public_key",
-            }
-        })?;
+        let verifying_key = P256VerifyingKey::from_sec1_bytes(&raw)
+            .map_err(|_| invalid_proof("device_public_key"))?;
         if verifying_key.to_encoded_point(false).as_bytes() != raw {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "device_public_key",
-            });
+            return Err(invalid_proof("device_public_key"));
         }
         Ok(Self(raw))
     }
@@ -3495,11 +3480,7 @@ impl KagemushaDevicePublicKeyV2 {
 
     fn verifying_key(&self) -> Result<P256VerifyingKey, KagemushaValidationError> {
         self.validate()?;
-        P256VerifyingKey::from_sec1_bytes(&self.0).map_err(|_| {
-            KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "device_public_key",
-            }
-        })
+        P256VerifyingKey::from_sec1_bytes(&self.0).map_err(|_| invalid_proof("device_public_key"))
     }
 }
 
@@ -3534,21 +3515,13 @@ impl KagemushaDeviceSignatureV2 {
     ///
     /// Returns [`KagemushaValidationError`] when the supplied inputs fail canonical validation or required contextual bindings.
     pub fn from_raw_bytes(bytes: &[u8]) -> Result<Self, KagemushaValidationError> {
-        let raw: [u8; KAGEMUSHA_DEVICE_SIGNATURE_BYTES_V2] =
-            bytes
-                .try_into()
-                .map_err(|_| KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "device_signature",
-                })?;
-        let signature = P256Signature::from_slice(&raw).map_err(|_| {
-            KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "device_signature",
-            }
-        })?;
+        let raw: [u8; KAGEMUSHA_DEVICE_SIGNATURE_BYTES_V2] = bytes
+            .try_into()
+            .map_err(|_| invalid_proof("device_signature"))?;
+        let signature =
+            P256Signature::from_slice(&raw).map_err(|_| invalid_proof("device_signature"))?;
         if signature.normalize_s().is_some() {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "device_signature",
-            });
+            return Err(invalid_proof("device_signature"));
         }
         Ok(Self(raw))
     }
@@ -3579,17 +3552,12 @@ impl KagemushaDeviceSignatureV2 {
         message: &[u8],
     ) -> Result<(), KagemushaValidationError> {
         self.validate()?;
-        let signature = P256Signature::from_slice(&self.0).map_err(|_| {
-            KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "device_signature",
-            }
-        })?;
+        let signature =
+            P256Signature::from_slice(&self.0).map_err(|_| invalid_proof("device_signature"))?;
         public_key
             .verifying_key()?
             .verify(message, &signature)
-            .map_err(|_| KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "device_signature",
-            })
+            .map_err(|_| invalid_proof("device_signature"))
     }
 }
 
@@ -3747,14 +3715,10 @@ impl KagemushaSpendableNoteDescriptorV2 {
     pub fn validate_public_binding(&self) -> Result<(), KagemushaValidationError> {
         self.amount.validate()?;
         if self.note_commitment == [0; 32] {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendNote {
-                field: "note_commitment",
-            });
+            return Err(invalid_note("note_commitment"));
         }
         if self.spend_nullifier == [0; 32] || self.spend_nullifier == self.note_commitment {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendNote {
-                field: "spend_nullifier",
-            });
+            return Err(invalid_note("spend_nullifier"));
         }
         Ok(())
     }
@@ -3773,9 +3737,7 @@ pub fn kagemusha_recursive_spend_lineage_root_v2(
     anchor_digest: [u8; 32],
 ) -> Result<[u8; 32], KagemushaValidationError> {
     if anchor_digest == [0; 32] {
-        return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-            field: "topup_anchor_ref.anchor_digest",
-        });
+        return Err(invalid_proof("topup_anchor_ref.anchor_digest"));
     }
     Ok(anchor_digest)
 }
@@ -3789,9 +3751,7 @@ pub fn kagemusha_recursive_spend_transition_tag_v2(
     transition_binding: [u8; 32],
 ) -> Result<[u8; 24], KagemushaValidationError> {
     if transition_binding == [0; 32] {
-        return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-            field: "branch_claim.transition_binding",
-        });
+        return Err(invalid_proof("branch_claim.transition_binding"));
     }
     let mut hasher = Sha256::new();
     hasher.update(KAGEMUSHA_RECURSIVE_SPEND_TRANSITION_TAG_DOMAIN_V2.as_bytes());
@@ -3801,9 +3761,7 @@ pub fn kagemusha_recursive_spend_transition_tag_v2(
     let mut tag = [0_u8; 24];
     tag.copy_from_slice(&digest[..24]);
     if tag == [0; 24] {
-        return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-            field: "branch_claim.transition_tag",
-        });
+        return Err(invalid_proof("branch_claim.transition_tag"));
     }
     Ok(tag)
 }
@@ -3835,9 +3793,7 @@ impl KagemushaRecursiveSpendBranchPathV2 {
     ) -> Result<Self, KagemushaValidationError> {
         self.validate()?;
         if self.depth == KAGEMUSHA_RECURSIVE_SPEND_MAX_BRANCH_DEPTH_V2 {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "branch_path.depth",
-            });
+            return Err(invalid_proof("branch_path.depth"));
         }
         let mut child = self;
         if matches!(branch, KagemushaRecursiveSpendBranchV2::Change) {
@@ -3872,9 +3828,7 @@ impl KagemushaRecursiveSpendBranchPathV2 {
     pub fn prefix(self, depth: u8) -> Result<Self, KagemushaValidationError> {
         self.validate()?;
         if depth > self.depth {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "branch_path.prefix_depth",
-            });
+            return Err(invalid_proof("branch_path.prefix_depth"));
         }
         let mut prefix = self;
         prefix.depth = depth;
@@ -3897,22 +3851,16 @@ impl KagemushaRecursiveSpendBranchPathV2 {
     /// Returns [`KagemushaValidationError`] when a required structure, bound, authorization, or contextual binding is invalid.
     pub fn validate(self) -> Result<(), KagemushaValidationError> {
         if self.lineage_root == [0; 32] {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "branch_path.lineage_root",
-            });
+            return Err(invalid_proof("branch_path.lineage_root"));
         }
         if self.depth > KAGEMUSHA_RECURSIVE_SPEND_MAX_BRANCH_DEPTH_V2 {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "branch_path.depth",
-            });
+            return Err(invalid_proof("branch_path.depth"));
         }
         let full_bytes = usize::from(self.depth / 8);
         let partial_bits = self.depth % 8;
         if partial_bits == 0 {
             if self.path_bits[full_bytes..].iter().any(|byte| *byte != 0) {
-                return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "branch_path.path_bits",
-                });
+                return Err(invalid_proof("branch_path.path_bits"));
             }
         } else {
             let unused_mask = (1_u8 << (8 - partial_bits)) - 1;
@@ -3921,9 +3869,7 @@ impl KagemushaRecursiveSpendBranchPathV2 {
                     .iter()
                     .any(|byte| *byte != 0)
             {
-                return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "branch_path.path_bits",
-                });
+                return Err(invalid_proof("branch_path.path_bits"));
             }
         }
         Ok(())
@@ -4005,9 +3951,7 @@ impl KagemushaRecursiveSpendBranchClaimV2 {
         let path = self.path.prefix(depth)?;
         let history_len = usize::from(depth)
             .checked_mul(KAGEMUSHA_RECURSIVE_SPEND_TRANSITION_TAG_BYTES_V2)
-            .ok_or(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "branch_claim.transition_tags.length",
-            })?;
+            .ok_or(invalid_proof("branch_claim.transition_tags.length"))?;
         let prefix = Self {
             path,
             transition_tags: self.transition_tags[..history_len].to_vec(),
@@ -4025,22 +3969,16 @@ impl KagemushaRecursiveSpendBranchClaimV2 {
         self.path.validate()?;
         let expected_len = usize::from(self.path.depth)
             .checked_mul(KAGEMUSHA_RECURSIVE_SPEND_TRANSITION_TAG_BYTES_V2)
-            .ok_or(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "branch_claim.transition_tags.length",
-            })?;
+            .ok_or(invalid_proof("branch_claim.transition_tags.length"))?;
         if self.transition_tags.len() != expected_len {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "branch_claim.transition_tags.length",
-            });
+            return Err(invalid_proof("branch_claim.transition_tags.length"));
         }
         if self
             .transition_tags
             .chunks_exact(KAGEMUSHA_RECURSIVE_SPEND_TRANSITION_TAG_BYTES_V2)
             .any(|tag| tag.iter().all(|byte| *byte == 0))
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "branch_claim.transition_tags",
-            });
+            return Err(invalid_proof("branch_claim.transition_tags"));
         }
         Ok(())
     }
@@ -4098,34 +4036,26 @@ impl KagemushaRecursiveSpendBranchClaimV2 {
     }
 }
 
-fn validate_kagemusha_recursive_spend_branch_claims_v2(
+fn validate_branch_claims(
     claims: &[KagemushaRecursiveSpendBranchClaimV2],
 ) -> Result<(), KagemushaValidationError> {
     if claims.is_empty() || claims.len() > KAGEMUSHA_RECURSIVE_SPEND_MAX_BRANCH_CLAIMS_V2 {
-        return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-            field: "branch_claims",
-        });
+        return Err(invalid_proof("branch_claims"));
     }
     for (index, claim) in claims.iter().enumerate() {
         claim.validate()?;
         if index > 0 && claims[index - 1].path >= claim.path {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "branch_claims.order",
-            });
+            return Err(invalid_proof("branch_claims.order"));
         }
         if claims[..index]
             .iter()
             .any(|previous| previous.path.conflicts_with(claim.path))
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "branch_claims.conflict",
-            });
+            return Err(invalid_proof("branch_claims.conflict"));
         }
         for previous in &claims[..index] {
             if previous.transition_history_conflicts_with(claim)? {
-                return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "branch_claims.transition_choice",
-                });
+                return Err(invalid_proof("branch_claims.transition_choice"));
             }
         }
     }
@@ -4141,9 +4071,7 @@ impl KagemushaRecipientOutputDerivationRequestV2 {
     pub fn validate(&self) -> Result<(), KagemushaValidationError> {
         self.amount.validate()?;
         if self.request_id == [0; 32] {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "recipient_output_derivation.request_id",
-            });
+            return Err(invalid_proof("recipient_output_derivation.request_id"));
         }
         Ok(())
     }
@@ -4172,16 +4100,12 @@ impl KagemushaRecipientOutputDerivationResultV2 {
             return Err(KagemushaValidationError::RecursiveSpendAssetMismatch);
         }
         if self.recipient_output.amount != request.amount {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendNote {
-                field: "recipient_output_derivation.amount",
-            });
+            return Err(invalid_note("recipient_output_derivation.amount"));
         }
         if self.sender_output_prover_material.is_empty()
             || self.sender_output_prover_material.len() > 4 * 1024
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "recipient_output_derivation.prover_material",
-            });
+            return Err(invalid_proof("recipient_output_derivation.prover_material"));
         }
         Ok(())
     }
@@ -4206,44 +4130,32 @@ impl KagemushaRecipientPaymentRequestSigningPayloadV2 {
         if self.recipient_key_reference
             != kagemusha_receiver_key_reference_v2(&self.receiver_public_key)?
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "recipient_key_reference",
-            });
+            return Err(invalid_proof("recipient_key_reference"));
         }
         if self.receiver_device_id.is_empty()
             || self.receiver_device_id.len() > 128
             || self.receiver_device_id.trim() != self.receiver_device_id
             || self.receiver_device_id.chars().any(char::is_control)
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "receiver_device_id",
-            });
+            return Err(invalid_proof("receiver_device_id"));
         }
         if self.request_id == [0; 32] {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "request_id",
-            });
+            return Err(invalid_proof("request_id"));
         }
         if self.issued_at_ms == 0
             || self.expires_at_ms <= self.issued_at_ms
             || self.expires_at_ms - self.issued_at_ms
                 > KAGEMUSHA_REQUEST_AUTHORIZATION_MAX_TTL_MS_V2
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "expires_at_ms",
-            });
+            return Err(invalid_proof("expires_at_ms"));
         }
         if self.recipient_output.amount != self.amount {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendNote {
-                field: "recipient_output.amount",
-            });
+            return Err(invalid_note("recipient_output.amount"));
         }
         if self.sender_output_prover_material.is_empty()
             || self.sender_output_prover_material.len() > 4 * 1024
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "sender_output_prover_material",
-            });
+            return Err(invalid_proof("sender_output_prover_material"));
         }
         Ok(())
     }
@@ -4370,16 +4282,12 @@ impl KagemushaRecipientPaymentRequestV2 {
         payload.validate_public_binding()?;
         self.signature
             .verify(&self.receiver_public_key, &payload.signing_bytes()?)
-            .map_err(|_| KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "recipient_request.signature",
-            })?;
+            .map_err(|_| invalid_proof("recipient_request.signature"))?;
         let encoded_len = norito::encode_canonical(self)?.len();
-        if encoded_len > KAGEMUSHA_RECURSIVE_SPEND_MAX_PEER_ARCHIVE_BYTES_V2 {
-            return Err(KagemushaValidationError::EncodedSizeExceeded {
-                max: KAGEMUSHA_RECURSIVE_SPEND_MAX_PEER_ARCHIVE_BYTES_V2,
-                actual: encoded_len,
-            });
-        }
+        ensure_encoded_size(
+            encoded_len,
+            KAGEMUSHA_RECURSIVE_SPEND_MAX_PEER_ARCHIVE_BYTES_V2,
+        )?;
         Ok(())
     }
 
@@ -4391,9 +4299,7 @@ impl KagemushaRecipientPaymentRequestV2 {
     pub fn validate_at(&self, now_ms: u64) -> Result<(), KagemushaValidationError> {
         self.validate_public_binding()?;
         if now_ms < self.issued_at_ms || now_ms >= self.expires_at_ms {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "recipient_request.expires_at_ms",
-            });
+            return Err(invalid_proof("recipient_request.expires_at_ms"));
         }
         Ok(())
     }
@@ -4424,36 +4330,6 @@ impl KagemushaOnlineHardwareAssertionV1 {
 }
 
 impl KagemushaRequestAuthorizationV2 {
-    #[allow(clippy::too_many_arguments)]
-    fn hardware_assertion_preimage_bytes_for_fields(
-        authority: &AccountId,
-        device_id: &str,
-        asset_definition_id: &AssetDefinitionId,
-        operation_id: [u8; 32],
-        issued_at_ms: u64,
-        expires_at_ms: u64,
-        nonce: [u8; 32],
-        payload_digest: [u8; 32],
-        registration_hash: [u8; 32],
-        platform: &str,
-    ) -> Result<Vec<u8>, KagemushaValidationError> {
-        Ok(norito::encode_canonical(
-            &KagemushaRequestAuthorizationSigningPreimageV2 {
-                domain: KAGEMUSHA_ONLINE_HARDWARE_ASSERTION_DOMAIN_V1.to_owned(),
-                authority: authority.clone(),
-                device_id: device_id.to_owned(),
-                asset_definition_id: asset_definition_id.clone(),
-                operation_id,
-                issued_at_ms,
-                expires_at_ms,
-                nonce,
-                payload_digest,
-                registration_hash,
-                platform: platform.to_owned(),
-            },
-        )?)
-    }
-
     /// Derive platform signing input from unsigned public fields without constructing an
     /// on-wire authorization or fabricating a signature/authenticatorData value.
     #[allow(clippy::too_many_arguments)]
@@ -4473,26 +4349,25 @@ impl KagemushaRequestAuthorizationV2 {
         registration_hash: [u8; 32],
         platform: &str,
     ) -> Result<Vec<u8>, KagemushaValidationError> {
-        let preimage = Self::hardware_assertion_preimage_bytes_for_fields(
-            authority,
-            device_id,
-            asset_definition_id,
+        let preimage = norito::encode_canonical(&KagemushaRequestAuthorizationSigningPreimageV2 {
+            domain: KAGEMUSHA_ONLINE_HARDWARE_ASSERTION_DOMAIN_V1.to_owned(),
+            authority: authority.clone(),
+            device_id: device_id.to_owned(),
+            asset_definition_id: asset_definition_id.clone(),
             operation_id,
             issued_at_ms,
             expires_at_ms,
             nonce,
             payload_digest,
             registration_hash,
-            platform,
-        )?;
+            platform: platform.to_owned(),
+        })?;
         match platform {
             OFFLINE_DEVICE_ATTESTATION_ANDROID_KEYMINT_PLATFORM => Ok(preimage),
             OFFLINE_DEVICE_ATTESTATION_IOS_APP_ATTEST_PLATFORM => {
                 Ok(Sha256::digest(preimage).to_vec())
             }
-            _ => Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "authorization.hardware_assertion.platform",
-            }),
+            _ => Err(invalid_proof("authorization.hardware_assertion.platform")),
         }
     }
 
@@ -4530,9 +4405,7 @@ impl KagemushaRequestAuthorizationV2 {
         assertion_public_key: &[u8],
     ) -> Result<(), KagemushaValidationError> {
         let public_key = KagemushaDevicePublicKeyV2::from_sec1_bytes(assertion_public_key)
-            .map_err(|_| KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "authorization.assertion_public_key",
-            })?;
+            .map_err(|_| invalid_proof("authorization.assertion_public_key"))?;
         let signing_bytes = self.signing_bytes()?;
         match &self.hardware_assertion {
             KagemushaOnlineHardwareAssertionV1::AndroidKeyMint(assertion) => {
@@ -4546,9 +4419,7 @@ impl KagemushaRequestAuthorizationV2 {
                 assertion.signature.verify(&public_key, &signed)
             }
         }
-        .map_err(|_| KagemushaValidationError::InvalidRecursiveSpendProof {
-            field: "authorization.hardware_assertion.signature",
-        })
+        .map_err(|_| invalid_proof("authorization.hardware_assertion.signature"))
     }
 
     /// Replace only the hardware signature in a prepared authorization.
@@ -4589,9 +4460,7 @@ impl KagemushaRequestAuthorizationV2 {
             || self.expires_at_ms - self.issued_at_ms
                 > KAGEMUSHA_REQUEST_AUTHORIZATION_MAX_TTL_MS_V2
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "authorization",
-            });
+            return Err(invalid_proof("authorization"));
         }
         match &self.hardware_assertion {
             KagemushaOnlineHardwareAssertionV1::AndroidKeyMint(assertion) => {
@@ -4611,15 +4480,11 @@ impl KagemushaRequestAuthorizationV2 {
             {
                 assertion.signature.validate()
             }
-            KagemushaOnlineHardwareAssertionV1::IosAppAttest(_) => {
-                Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "authorization.hardware_assertion.authenticator_data",
-                })
-            }
+            KagemushaOnlineHardwareAssertionV1::IosAppAttest(_) => Err(invalid_proof(
+                "authorization.hardware_assertion.authenticator_data",
+            )),
         }
-        .map_err(|_| KagemushaValidationError::InvalidRecursiveSpendProof {
-            field: "authorization.hardware_assertion.signature",
-        })
+        .map_err(|_| invalid_proof("authorization.hardware_assertion.signature"))
     }
 
     /// Verify the signed request is live at the authoritative Torii time.
@@ -4634,9 +4499,7 @@ impl KagemushaRequestAuthorizationV2 {
     ) -> Result<(), KagemushaValidationError> {
         self.validate_for_payload(expected_payload_digest)?;
         if now_ms < self.issued_at_ms || now_ms > self.expires_at_ms {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "authorization.expires_at_ms",
-            });
+            return Err(invalid_proof("authorization.expires_at_ms"));
         }
         Ok(())
     }
@@ -4669,30 +4532,22 @@ impl KagemushaScaledAmountV2 {
         asset_scale: u32,
     ) -> Result<Self, KagemushaValidationError> {
         if asset_scale > KAGEMUSHA_SCALED_AMOUNT_MAX_SCALE_V2 || amount.scale() > asset_scale {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendNote {
-                field: "amount.scale",
-            });
+            return Err(invalid_note("amount.scale"));
         }
         let Some(mantissa) = amount
             .as_numeric()
             .try_mantissa_u128()
             .filter(|value| *value > 0)
         else {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendNote {
-                field: "amount.atomic_units",
-            });
+            return Err(invalid_note("amount.atomic_units"));
         };
         let exponent = asset_scale - amount.scale();
-        let factor = 10_u128.checked_pow(exponent).ok_or(
-            KagemushaValidationError::InvalidRecursiveSpendNote {
-                field: "amount.atomic_units",
-            },
-        )?;
-        let atomic_units = mantissa.checked_mul(factor).ok_or(
-            KagemushaValidationError::InvalidRecursiveSpendNote {
-                field: "amount.atomic_units",
-            },
-        )?;
+        let factor = 10_u128
+            .checked_pow(exponent)
+            .ok_or(invalid_note("amount.atomic_units"))?;
+        let atomic_units = mantissa
+            .checked_mul(factor)
+            .ok_or(invalid_note("amount.atomic_units"))?;
         Self::new(atomic_units, asset_scale)
     }
 
@@ -4710,14 +4565,10 @@ impl KagemushaScaledAmountV2 {
     /// Returns [`KagemushaValidationError`] for zero amounts or unsupported scales.
     pub fn validate(self) -> Result<(), KagemushaValidationError> {
         if self.atomic_units == 0 {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendNote {
-                field: "amount.atomic_units",
-            });
+            return Err(invalid_note("amount.atomic_units"));
         }
         if self.scale > KAGEMUSHA_SCALED_AMOUNT_MAX_SCALE_V2 {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendNote {
-                field: "amount.scale",
-            });
+            return Err(invalid_note("amount.scale"));
         }
         Ok(())
     }
@@ -4735,9 +4586,7 @@ impl KagemushaConfidentialMerklePathV2 {
             || self.directions.iter().any(|direction| *direction > 1)
             || self.root == [0; 32]
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "membership_witness.path",
-            });
+            return Err(invalid_proof("membership_witness.path"));
         }
         Ok(())
     }
@@ -4767,9 +4616,7 @@ impl KagemushaConfidentialMerklePathV2 {
         self.validate_structure()?;
         if leaf_index >= KAGEMUSHA_TOPUP_SHIELD_TREE_CAPACITY_V2 || self.leaf_index()? != leaf_index
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "membership_witness.leaf_index",
-            });
+            return Err(invalid_proof("membership_witness.leaf_index"));
         }
         Ok(())
     }
@@ -4791,9 +4638,7 @@ impl KagemushaNoteMembershipWitnessV2 {
         if self.input_path.root != self.dummy_input_path.root
             || self.dummy_input_path.leaf_index()? == self.leaf_index
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "membership_witness",
-            });
+            return Err(invalid_proof("membership_witness"));
         }
         Ok(())
     }
@@ -4806,9 +4651,7 @@ impl KagemushaNoteMembershipWitnessV2 {
     pub fn validate_for_root(&self, root: [u8; 32]) -> Result<(), KagemushaValidationError> {
         self.validate_structure()?;
         if self.input_path.root != root {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "membership_witness.root",
-            });
+            return Err(invalid_proof("membership_witness.root"));
         }
         Ok(())
     }
@@ -4825,9 +4668,7 @@ impl KagemushaNoteMembershipWitnessV2 {
         statement.validate_public_binding()?;
         self.validate_for_root(statement.final_root)?;
         if self.dummy_input_path.leaf_index()? != statement.next_zero_leaf_index {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "membership_witness.next_zero_leaf_index",
-            });
+            return Err(invalid_proof("membership_witness.next_zero_leaf_index"));
         }
         Ok(())
     }
@@ -4869,9 +4710,7 @@ impl KagemushaRecursiveSpendStateBoundaryV2 {
             || self.state_limbs.first().copied()
                 != Some(KAGEMUSHA_RECURSIVE_SPEND_STATE_VECTOR_LAYOUT_VERSION_V5)
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.state_boundary",
-            });
+            return Err(invalid_proof("pasta_cycle.state_boundary"));
         }
         Ok(())
     }
@@ -4885,18 +4724,18 @@ impl KagemushaPastaPublicLayoutV4 {
     /// Returns [`KagemushaValidationError`] when the supplied inputs fail canonical validation or required contextual bindings.
     pub fn for_ipa_round_count(ipa_round_count: u32) -> Result<Self, KagemushaValidationError> {
         if ipa_round_count != KAGEMUSHA_STEP_CIRCUIT_MINIMUM_K_V4 {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.public_layout.ipa_round_count",
-            });
+            return Err(invalid_proof(
+                "pasta_cycle.v4.public_layout.ipa_round_count",
+            ));
         }
         // Version + round count, followed by two canonical u128 chunks for
         // each round challenge and the folded point encoding.
         let accumulator_limbs = ipa_round_count
             .checked_mul(2)
             .and_then(|value| value.checked_add(4))
-            .ok_or(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.public_layout.accumulator_limbs",
-            })?;
+            .ok_or(invalid_proof(
+                "pasta_cycle.v4.public_layout.accumulator_limbs",
+            ))?;
         // Nineteen common-header cells precede the parity-local accumulator;
         // the common live/bootstrap selector remains the final (66th) cell so
         // recursive parent loading cannot confuse it with lineage material.
@@ -4904,24 +4743,24 @@ impl KagemushaPastaPublicLayoutV4 {
         let parent_ep_accumulator_offset = parent_eq_accumulator_offset;
         let parent_eq_deferred_offset = parent_eq_accumulator_offset
             .checked_add(accumulator_limbs)
-            .ok_or(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.public_layout.eq_deferred_offset",
-            })?;
-        let parent_ep_deferred_offset = parent_eq_deferred_offset.checked_add(4).ok_or(
-            KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.public_layout.ep_deferred_offset",
-            },
-        )?;
-        let live_selector_offset = parent_ep_deferred_offset.checked_add(4).ok_or(
-            KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.public_layout.live_selector_offset",
-            },
-        )?;
-        let instance_column_limbs = live_selector_offset.checked_add(1).ok_or(
-            KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.public_layout.instance_column_limbs",
-            },
-        )?;
+            .ok_or(invalid_proof(
+                "pasta_cycle.v4.public_layout.eq_deferred_offset",
+            ))?;
+        let parent_ep_deferred_offset =
+            parent_eq_deferred_offset
+                .checked_add(4)
+                .ok_or(invalid_proof(
+                    "pasta_cycle.v4.public_layout.ep_deferred_offset",
+                ))?;
+        let live_selector_offset =
+            parent_ep_deferred_offset
+                .checked_add(4)
+                .ok_or(invalid_proof(
+                    "pasta_cycle.v4.public_layout.live_selector_offset",
+                ))?;
+        let instance_column_limbs = live_selector_offset.checked_add(1).ok_or(invalid_proof(
+            "pasta_cycle.v4.public_layout.instance_column_limbs",
+        ))?;
         Ok(Self {
             ipa_round_count,
             accumulator_limbs,
@@ -4943,11 +4782,9 @@ impl KagemushaStepCircuitParamsV4 {
     /// Returns [`KagemushaValidationError`] when a required structure, bound, authorization, or contextual binding is invalid.
     pub fn validate(&self) -> Result<KagemushaPastaPublicLayoutV4, KagemushaValidationError> {
         let layout = KagemushaPastaPublicLayoutV4::for_ipa_round_count(self.k)?;
-        let domain_rows = 1_u64.checked_shl(self.k).ok_or(
-            KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.circuit_params.domain_rows",
-            },
-        )?;
+        let domain_rows = 1_u64
+            .checked_shl(self.k)
+            .ok_or(invalid_proof("pasta_cycle.v4.circuit_params.domain_rows"))?;
         let phase_count = self.num_advice_per_phase.len();
         if self.version != KAGEMUSHA_STEP_CIRCUIT_PARAMS_VERSION_V4
             || !(KAGEMUSHA_STEP_CIRCUIT_MINIMUM_K_V4..=KAGEMUSHA_STEP_CIRCUIT_MAXIMUM_K_V4)
@@ -4969,9 +4806,7 @@ impl KagemushaStepCircuitParamsV4 {
                 .checked_add(u64::from(self.minimum_unusable_rows))
                 .is_none_or(|minimum_rows| minimum_rows >= domain_rows)
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.circuit_params",
-            });
+            return Err(invalid_proof("pasta_cycle.v4.circuit_params"));
         }
         Ok(layout)
     }
@@ -4997,9 +4832,9 @@ impl KagemushaStepCircuitParamsV4 {
             || self.minimum_unusable_rows != KAGEMUSHA_STEP_CIRCUIT_MINIMUM_UNUSABLE_ROWS_V4
             || self.max_parent_proof_bytes != KAGEMUSHA_STEP_PROOF_RELEASE_BYTES_V4
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.circuit_params.release_generation_profile",
-            });
+            return Err(invalid_proof(
+                "pasta_cycle.v4.circuit_params.release_generation_profile",
+            ));
         }
         Ok(layout)
     }
@@ -5011,11 +4846,8 @@ impl KagemushaStepCircuitParamsV4 {
     /// Returns [`KagemushaValidationError`] when the value is invalid or its canonical digest preimage cannot be encoded.
     pub fn sha256(&self) -> Result<[u8; 32], KagemushaValidationError> {
         self.validate()?;
-        let encoded = norito::encode_canonical(self).map_err(|_| {
-            KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.circuit_params.encoding",
-            }
-        })?;
+        let encoded = norito::encode_canonical(self)
+            .map_err(|_| invalid_proof("pasta_cycle.v4.circuit_params.encoding"))?;
         let mut hasher = Sha256::new();
         hasher.update(KAGEMUSHA_STEP_CIRCUIT_PARAMS_SHA256_DOMAIN_V4);
         hasher.update([0]);
@@ -5041,9 +4873,7 @@ impl KagemushaPastaCycleArtifactV4 {
             || self.payload_sha256 == [0; 32]
             || self.payload_sha256 == self.sha256
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.artifact",
-            });
+            return Err(invalid_proof("pasta_cycle.v4.artifact"));
         }
         Ok(())
     }
@@ -5078,9 +4908,7 @@ impl KagemushaPastaCycleFramedArtifactHeaderV4 {
             || self.payload_size_bytes > KAGEMUSHA_RECURSIVE_SPEND_ARTIFACT_MAX_FILE_BYTES_V4
             || self.payload_sha256 == [0; 32]
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.artifact_header",
-            });
+            return Err(invalid_proof("pasta_cycle.v4.artifact_header"));
         }
         Ok(())
     }
@@ -5130,9 +4958,7 @@ impl KagemushaPastaCycleFramedArtifactHeaderV4 {
             .profiles
             .iter()
             .find(|profile| profile.parity == self.parity)
-            .ok_or(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.artifact_header.profile",
-            })?;
+            .ok_or(invalid_proof("pasta_cycle.v4.artifact_header.profile"))?;
         if !profile
             .artifacts
             .iter()
@@ -5148,9 +4974,9 @@ impl KagemushaPastaCycleFramedArtifactHeaderV4 {
             || self.payload_size_bytes != descriptor.payload_size_bytes
             || self.payload_sha256 != descriptor.payload_sha256
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.artifact_header.manifest_binding",
-            });
+            return Err(invalid_proof(
+                "pasta_cycle.v4.artifact_header.manifest_binding",
+            ));
         }
         Ok(())
     }
@@ -5174,11 +5000,32 @@ impl KagemushaTopUpFinalityRosterArtifactReferenceV4 {
             || self.artifact_type != KAGEMUSHA_TOPUP_FINALITY_ROSTER_ARTIFACT_TYPE_V2
             || self.required_bridge_abi_version != KAGEMUSHA_RECURSIVE_SPEND_NATIVE_BRIDGE_ABI_V4
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_finality.v4.roster_artifact_reference",
-            });
+            return Err(invalid_proof("topup_finality.v4.roster_artifact_reference"));
         }
         Ok(())
+    }
+}
+
+fn profile_identity(parity: KagemushaPastaCycleParityV1) -> (&'static str, [&'static str; 4]) {
+    match parity {
+        KagemushaPastaCycleParityV1::StepEq => (
+            KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_CIRCUIT_ID_V4,
+            [
+                KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_PARAMS_IPA_FILE_NAME_V4,
+                KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_PROVING_KEY_FILE_NAME_V4,
+                KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_VERIFYING_KEY_FILE_NAME_V4,
+                KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_BOOTSTRAP_FILE_NAME_V4,
+            ],
+        ),
+        KagemushaPastaCycleParityV1::StepEp => (
+            KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_CIRCUIT_ID_V4,
+            [
+                KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_PARAMS_IPA_FILE_NAME_V4,
+                KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_PROVING_KEY_FILE_NAME_V4,
+                KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_VERIFYING_KEY_FILE_NAME_V4,
+                KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_BOOTSTRAP_FILE_NAME_V4,
+            ],
+        ),
     }
 }
 
@@ -5189,26 +5036,7 @@ impl KagemushaPastaCycleProofProfileV4 {
     ///
     /// Returns [`KagemushaValidationError`] when a required structure, bound, authorization, or contextual binding is invalid.
     pub fn validate(&self) -> Result<(), KagemushaValidationError> {
-        let (expected_circuit, expected_file_names) = match self.parity {
-            KagemushaPastaCycleParityV1::StepEq => (
-                KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_CIRCUIT_ID_V4,
-                [
-                    KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_PARAMS_IPA_FILE_NAME_V4,
-                    KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_PROVING_KEY_FILE_NAME_V4,
-                    KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_VERIFYING_KEY_FILE_NAME_V4,
-                    KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_BOOTSTRAP_FILE_NAME_V4,
-                ],
-            ),
-            KagemushaPastaCycleParityV1::StepEp => (
-                KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_CIRCUIT_ID_V4,
-                [
-                    KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_PARAMS_IPA_FILE_NAME_V4,
-                    KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_PROVING_KEY_FILE_NAME_V4,
-                    KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_VERIFYING_KEY_FILE_NAME_V4,
-                    KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_BOOTSTRAP_FILE_NAME_V4,
-                ],
-            ),
-        };
+        let (expected_circuit, expected_file_names) = profile_identity(self.parity);
         self.circuit_params.validate()?;
         if self.circuit_id != expected_circuit
             || !is_kagemusha_portable_identifier(&self.parameter_generation)
@@ -5227,17 +5055,13 @@ impl KagemushaPastaCycleProofProfileV4 {
                 .zip(expected_file_names)
                 .any(|(artifact, expected)| artifact.file_name != expected)
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.profile",
-            });
+            return Err(invalid_proof("pasta_cycle.v4.profile"));
         }
         let mut names = std::collections::BTreeSet::new();
         for artifact in &self.artifacts {
             artifact.validate()?;
             if !names.insert(artifact.file_name.as_str()) {
-                return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "pasta_cycle.v4.profile.artifact_name",
-                });
+                return Err(invalid_proof("pasta_cycle.v4.profile.artifact_name"));
             }
         }
         Ok(())
@@ -5360,9 +5184,7 @@ impl KagemushaReviewedSourceClosureV1 {
             || self.ignored_cargo_lock_size_bytes
                 > KAGEMUSHA_REVIEWED_SOURCE_CLOSURE_MAX_CARGO_LOCK_BYTES_V1
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.reviewed_source_closure",
-            });
+            return Err(invalid_proof("pasta_cycle.v4.reviewed_source_closure"));
         }
 
         let mut previous_path: Option<Vec<u8>> = None;
@@ -5371,9 +5193,7 @@ impl KagemushaReviewedSourceClosureV1 {
         for entry in &self.untracked_path_mode_blob_oid_manifest {
             let path = BASE64_STANDARD
                 .decode(entry.path_bytes_base64.as_bytes())
-                .map_err(|_| KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "pasta_cycle.v4.reviewed_source_closure.path",
-                })?;
+                .map_err(|_| invalid_proof("pasta_cycle.v4.reviewed_source_closure.path"))?;
             let display_matches =
                 core::str::from_utf8(&path).is_ok_and(|display| display == entry.path);
             let path_is_strictly_ordered = previous_path
@@ -5387,30 +5207,26 @@ impl KagemushaReviewedSourceClosureV1 {
                 || !kagemusha_reviewed_source_path_is_safe(&path)
                 || !path_is_strictly_ordered
             {
-                return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "pasta_cycle.v4.reviewed_source_closure.entry",
-                });
+                return Err(invalid_proof(
+                    "pasta_cycle.v4.reviewed_source_closure.entry",
+                ));
             }
             previous_path = Some(path);
             let entry_json = kagemusha_reviewed_source_manifest_entry_json(entry);
-            descriptor_size = descriptor_size.checked_add(entry_json.len()).ok_or(
-                KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "pasta_cycle.v4.reviewed_source_closure.size",
-                },
-            )?;
+            descriptor_size = descriptor_size
+                .checked_add(entry_json.len())
+                .ok_or(invalid_proof("pasta_cycle.v4.reviewed_source_closure.size"))?;
             if descriptor_size > KAGEMUSHA_REVIEWED_SOURCE_CLOSURE_MAX_DESCRIPTOR_BYTES_V1 {
-                return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "pasta_cycle.v4.reviewed_source_closure.size",
-                });
+                return Err(invalid_proof("pasta_cycle.v4.reviewed_source_closure.size"));
             }
             manifest_hasher.update(entry_json.as_bytes());
             manifest_hasher.update(b"\n");
         }
         let manifest_sha256: [u8; 32] = manifest_hasher.finalize().into();
         if manifest_sha256 != self.untracked_path_mode_blob_oid_manifest_sha256 {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.reviewed_source_closure.manifest_sha256",
-            });
+            return Err(invalid_proof(
+                "pasta_cycle.v4.reviewed_source_closure.manifest_sha256",
+            ));
         }
 
         let mut combined = Sha256::new();
@@ -5424,9 +5240,9 @@ impl KagemushaReviewedSourceClosureV1 {
         let derived_dirty =
             self.tracked_binary_diff_sha256 != empty_sha256 || self.untracked_file_count != 0;
         if combined_sha256 != self.combined_source_fingerprint_sha256 || !derived_dirty {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.reviewed_source_closure.fingerprint",
-            });
+            return Err(invalid_proof(
+                "pasta_cycle.v4.reviewed_source_closure.fingerprint",
+            ));
         }
         Ok(())
     }
@@ -5469,9 +5285,7 @@ impl KagemushaReviewedSourceClosureV1 {
         ));
         out.push_str("\"}\n");
         if out.len() > KAGEMUSHA_REVIEWED_SOURCE_CLOSURE_MAX_DESCRIPTOR_BYTES_V1 {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.reviewed_source_closure.size",
-            });
+            return Err(invalid_proof("pasta_cycle.v4.reviewed_source_closure.size"));
         }
         Ok(out.into_bytes())
     }
@@ -5591,9 +5405,7 @@ impl KagemushaRecursiveSpendArtifactManifestV4 {
             || (!finalized && self.cryptographic_review_sha256 != [0; 32])
             || (!finalized && self.release_attestation_sha256 != [0; 32])
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.artifact_manifest",
-            });
+            return Err(invalid_proof("pasta_cycle.v4.artifact_manifest"));
         }
         self.topup_finality_roster_artifact.validate()?;
         let mut names = std::collections::BTreeSet::new();
@@ -5609,18 +5421,18 @@ impl KagemushaRecursiveSpendArtifactManifestV4 {
             profile.validate()?;
             let _ = profile.circuit_params_sha256()?;
             if !structure_digests.insert(profile.compiled_protocol_structure_sha256) {
-                return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "pasta_cycle.v4.artifact_manifest.profile_identity",
-                });
+                return Err(invalid_proof(
+                    "pasta_cycle.v4.artifact_manifest.profile_identity",
+                ));
             }
             for artifact in &profile.artifacts {
                 let name_is_new = names.insert(artifact.file_name.to_ascii_lowercase());
                 let framed_digest_is_new = digests.insert(artifact.sha256);
                 let payload_digest_is_new = digests.insert(artifact.payload_sha256);
                 if !name_is_new || !framed_digest_is_new || !payload_digest_is_new {
-                    return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                        field: "pasta_cycle.v4.artifact_manifest.artifact_identity",
-                    });
+                    return Err(invalid_proof(
+                        "pasta_cycle.v4.artifact_manifest.artifact_identity",
+                    ));
                 }
             }
         }
@@ -5630,15 +5442,15 @@ impl KagemushaRecursiveSpendArtifactManifestV4 {
                 self.cryptographic_review_sha256,
             ] {
                 if !digests.insert(evidence_digest) {
-                    return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                        field: "pasta_cycle.v4.artifact_manifest.evidence_sha256",
-                    });
+                    return Err(invalid_proof(
+                        "pasta_cycle.v4.artifact_manifest.evidence_sha256",
+                    ));
                 }
             }
             if !digests.insert(self.release_attestation_sha256) {
-                return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "pasta_cycle.v4.artifact_manifest.evidence_sha256",
-                });
+                return Err(invalid_proof(
+                    "pasta_cycle.v4.artifact_manifest.evidence_sha256",
+                ));
             }
         }
         Ok(())
@@ -5690,9 +5502,7 @@ impl KagemushaRecursiveSpendCandidateV4 {
         if self.schema != KAGEMUSHA_RECURSIVE_SPEND_CANDIDATE_SCHEMA_V4
             || self.version != KAGEMUSHA_RECURSIVE_SPEND_CANDIDATE_VERSION_V4
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.candidate",
-            });
+            return Err(invalid_proof("pasta_cycle.v4.candidate"));
         }
         self.manifest.validate_unsigned_candidate()
     }
@@ -5764,15 +5574,15 @@ impl KagemushaRecursiveSpendCryptographicReviewPayloadV4 {
         let mut evidence_digests = std::collections::BTreeSet::new();
         evidence_digests.insert(subject.candidate_sha256);
         if report_sha256 == [0; 32] || !evidence_digests.insert(report_sha256) {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.cryptographic_review_evidence",
-            });
+            return Err(invalid_proof(
+                "pasta_cycle.v4.cryptographic_review_evidence",
+            ));
         }
         for evidence_sha256 in &check_evidence_sha256 {
             if *evidence_sha256 == [0; 32] || !evidence_digests.insert(*evidence_sha256) {
-                return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "pasta_cycle.v4.cryptographic_review_evidence",
-                });
+                return Err(invalid_proof(
+                    "pasta_cycle.v4.cryptographic_review_evidence",
+                ));
             }
         }
         let checks = KagemushaRecursiveSpendCryptographicReviewCheckV4::ALL
@@ -6495,9 +6305,7 @@ impl KagemushaRecursiveSpendArtifactBindingV4 {
             || !is_kagemusha_portable_identifier(&self.generation)
             || self.manifest_sha256 == [0; 32]
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "artifact_binding.v4",
-            });
+            return Err(invalid_proof("artifact_binding.v4"));
         }
         Ok(())
     }
@@ -6516,9 +6324,7 @@ impl KagemushaRecursiveSpendArtifactBindingV4 {
         manifest.validate()?;
         let digest: [u8; 32] = Sha256::digest(canonical_manifest_bytes).into();
         if self.generation != manifest.generation || self.manifest_sha256 != digest {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "artifact_binding.v4.manifest",
-            });
+            return Err(invalid_proof("artifact_binding.v4.manifest"));
         }
         Ok(())
     }
@@ -6558,9 +6364,7 @@ impl KagemushaRecursiveSpendNativeCapabilitiesV4 {
             || (self.proof_backend_available && !self.missing_gates.is_empty())
             || (!self.proof_backend_available && !missing_gates_are_canonical)
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.capabilities",
-            });
+            return Err(invalid_proof("pasta_cycle.v4.capabilities"));
         }
         Ok(())
     }
@@ -6593,9 +6397,7 @@ impl KagemushaPastaCycleProofEnvelopeV4 {
             || self.proof.bytes.len()
                 > KAGEMUSHA_RECURSIVE_SPEND_PROOF_PAIR_ABSOLUTE_MAX_BYTES_V4 as usize
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.proof_envelope",
-            });
+            return Err(invalid_proof("pasta_cycle.v4.proof_envelope"));
         }
         self.state_boundary.validate()
     }
@@ -6637,17 +6439,13 @@ impl KagemushaPastaCycleProofEnvelopeV4 {
         }
         self.validate()?;
         let [vesta_profile, pallas_profile] = manifest.profiles.as_slice() else {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.proof_envelope.profile_pair",
-            });
+            return Err(invalid_proof("pasta_cycle.v4.proof_envelope.profile_pair"));
         };
-        let manifest_sha256: [u8; 32] =
-            Sha256::digest(norito::encode_canonical(manifest).map_err(|_| {
-                KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "pasta_cycle.v4.proof_envelope.manifest_sha256",
-                }
-            })?)
-            .into();
+        let manifest_sha256: [u8; 32] = Sha256::digest(
+            norito::encode_canonical(manifest)
+                .map_err(|_| invalid_proof("pasta_cycle.v4.proof_envelope.manifest_sha256"))?,
+        )
+        .into();
         if self.artifact_generation != manifest.generation
             || self.manifest_sha256 != manifest_sha256
             || self.step_eq_circuit_id != vesta_profile.circuit_id
@@ -6660,9 +6458,9 @@ impl KagemushaPastaCycleProofEnvelopeV4 {
             || self.step_ep_verifier_key_sha256 != pallas_profile.artifacts[2].payload_sha256
             || self.proof.bytes.len() > manifest.max_proof_bytes as usize
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.proof_envelope.manifest_binding",
-            });
+            return Err(invalid_proof(
+                "pasta_cycle.v4.proof_envelope.manifest_binding",
+            ));
         }
         Ok(())
     }
@@ -6687,9 +6485,9 @@ impl KagemushaPastaCycleProofEnvelopeV4 {
             || block_height < manifest.activation_height
             || block_height >= manifest.withdrawal_height
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "pasta_cycle.v4.proof_envelope.release_context",
-            });
+            return Err(invalid_proof(
+                "pasta_cycle.v4.proof_envelope.release_context",
+            ));
         }
         Ok(())
     }
@@ -6763,11 +6561,10 @@ impl KagemushaTopUpShieldEvidenceV2 {
     ///
     /// Returns [`KagemushaValidationError`] when a required structure, bound, authorization, or contextual binding is invalid.
     pub fn validate_public_binding(&self) -> Result<(), KagemushaValidationError> {
-        let commitment = self.proof.vk_commitment.ok_or(
-            KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "shield_evidence.proof.vk_commitment",
-            },
-        )?;
+        let commitment = self
+            .proof
+            .vk_commitment
+            .ok_or(invalid_proof("shield_evidence.proof.vk_commitment"))?;
         if self.initial_root == [0; 32]
             || self.finalized_root == [0; 32]
             || self.initial_root == self.finalized_root
@@ -6778,9 +6575,7 @@ impl KagemushaTopUpShieldEvidenceV2 {
             || self.proof.proof.bytes.len() > KAGEMUSHA_TOPUP_SHIELD_MAX_PROOF_BYTES_V2
             || self.proof.lane_privacy.is_some()
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "shield_evidence",
-            });
+            return Err(invalid_proof("shield_evidence"));
         }
         Ok(())
     }
@@ -6794,9 +6589,7 @@ impl KagemushaRecursiveSpendTopUpAnchorRefV2 {
     /// Returns [`KagemushaValidationError`] when a required structure, bound, authorization, or contextual binding is invalid.
     pub fn validate(self) -> Result<(), KagemushaValidationError> {
         if self.topup_operation_id == [0; 32] || self.anchor_digest == [0; 32] {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_anchor_ref",
-            });
+            return Err(invalid_proof("topup_anchor_ref"));
         }
         Ok(())
     }
@@ -6810,9 +6603,9 @@ impl KagemushaTopUpFinalityHeightContextV2 {
     /// Returns [`KagemushaValidationError`] when a required structure, bound, authorization, or contextual binding is invalid.
     pub fn validate_structure(&self) -> Result<(), KagemushaValidationError> {
         if self.execution_policy_hash == Hash::prehashed([0; Hash::LENGTH]) {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_finality.height_context.execution_policy_hash",
-            });
+            return Err(invalid_proof(
+                "topup_finality.height_context.execution_policy_hash",
+            ));
         }
         let next_roster_too_large = self.next_epoch_snapshot.as_ref().is_some_and(|snapshot| {
             snapshot.roster.len() > KAGEMUSHA_TOPUP_FINALITY_MAX_VALIDATORS_V2
@@ -6828,9 +6621,7 @@ impl KagemushaTopUpFinalityHeightContextV2 {
             || next_roster_too_large
             || parent_signers_too_large
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_finality.height_context",
-            });
+            return Err(invalid_proof("topup_finality.height_context"));
         }
         Ok(())
     }
@@ -6851,9 +6642,7 @@ impl KagemushaTopUpFinalityHeightContextV2 {
             || self.height >= window.withdraws_at_height
             || self.mode != window.consensus_mode
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_finality.height_context.roster_window",
-            });
+            return Err(invalid_proof("topup_finality.height_context.roster_window"));
         }
         let context = HeightContext {
             chain_id: self.chain_id.clone(),
@@ -6866,20 +6655,15 @@ impl KagemushaTopUpFinalityHeightContextV2 {
             parent_commit_qc: self.parent_commit_qc.clone(),
             snapshot_bootstrap: self.snapshot_bootstrap,
             roster: window.validator_set.clone(),
-            quorum: DualQuorum::from_roster(&window.validator_set).map_err(|_| {
-                KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "topup_finality.height_context.quorum",
-                }
-            })?,
+            quorum: DualQuorum::from_roster(&window.validator_set)
+                .map_err(|_| invalid_proof("topup_finality.height_context.quorum"))?,
             nexus_amx_context_hash: self.nexus_amx_context_hash,
             execution_policy_hash: self.execution_policy_hash,
             da_layout: self.da_layout,
             leader_seed: self.leader_seed,
         };
         if context.validate().is_err() || context.id() != self.context_id {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_finality.height_context.context_id",
-            });
+            return Err(invalid_proof("topup_finality.height_context.context_id"));
         }
         Ok(context)
     }
@@ -6914,9 +6698,7 @@ impl KagemushaTopUpFinalityCompactQcV2 {
                 .windows(2)
                 .any(|pair| pair[0] >= pair[1])
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_finality.commit_qc",
-            });
+            return Err(invalid_proof("topup_finality.commit_qc"));
         }
         Ok(())
     }
@@ -6934,11 +6716,9 @@ impl KagemushaTopUpFinalityCompactQcV2 {
         window.validate_structure()?;
         let context = &self.height_context;
         let complete = context.reconstruct_for_roster_window(window)?;
-        self.certificate.validate(&complete).map_err(|_| {
-            KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_finality.commit_qc.roster_window",
-            }
-        })?;
+        self.certificate
+            .validate(&complete)
+            .map_err(|_| invalid_proof("topup_finality.commit_qc.roster_window"))?;
         Ok(())
     }
 }
@@ -6954,9 +6734,7 @@ impl KagemushaTopUpAnchorMerkleProofV2 {
             || self.leaf_count > KAGEMUSHA_TOPUP_FINALITY_MAX_ANCHORS_PER_BLOCK_V2
             || self.leaf_index >= self.leaf_count
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_finality.anchor_path",
-            });
+            return Err(invalid_proof("topup_finality.anchor_path"));
         }
         let width = self.leaf_count.next_power_of_two();
         let expected_depth = width.trailing_zeros() as usize;
@@ -6964,9 +6742,7 @@ impl KagemushaTopUpAnchorMerkleProofV2 {
             || self.siblings.len() > KAGEMUSHA_TOPUP_FINALITY_MAX_SIBLINGS_V2
             || self.siblings.contains(&[0; 32])
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_finality.anchor_path.siblings",
-            });
+            return Err(invalid_proof("topup_finality.anchor_path.siblings"));
         }
         Ok(())
     }
@@ -6981,9 +6757,7 @@ impl KagemushaTopUpFinalityProofV2 {
     /// Returns [`KagemushaValidationError`] when a required structure, bound, authorization, or contextual binding is invalid.
     pub fn validate_structure(&self) -> Result<(), KagemushaValidationError> {
         if self.version != KAGEMUSHA_TOPUP_FINALITY_PROOF_VERSION_V2 {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_finality",
-            });
+            return Err(invalid_proof("topup_finality"));
         }
         self.anchor.validate()?;
         self.commit_qc.validate_structure()?;
@@ -6995,9 +6769,7 @@ impl KagemushaTopUpFinalityProofV2 {
                 .execution_commitment
                 .topup_anchor_count
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_finality.anchor_path.leaf_count",
-            });
+            return Err(invalid_proof("topup_finality.anchor_path.leaf_count"));
         }
         Ok(())
     }
@@ -7017,9 +6789,7 @@ impl KagemushaTopUpFinalityRosterWindowV2 {
             || self.validator_set.len() > KAGEMUSHA_TOPUP_FINALITY_MAX_VALIDATORS_V2
             || self.validator_set.len() != self.validator_set_pops.len()
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_finality.roster_window",
-            });
+            return Err(invalid_proof("topup_finality.roster_window"));
         }
         let unique = self
             .validator_set
@@ -7038,9 +6808,7 @@ impl KagemushaTopUpFinalityRosterWindowV2 {
                 && self.validator_set.iter().any(|entry| entry.power != 1))
             || DualQuorum::from_roster(&self.validator_set).is_err()
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_finality.roster_window.validator_set",
-            });
+            return Err(invalid_proof("topup_finality.roster_window.validator_set"));
         }
         Ok(())
     }
@@ -7062,9 +6830,9 @@ impl KagemushaTopUpFinalityRosterWindowV2 {
                 iroha_crypto::bls_normal_pop_verify(entry.validator.public_key(), pop).is_err()
             })
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_finality.roster_window.validator_set_pops",
-            });
+            return Err(invalid_proof(
+                "topup_finality.roster_window.validator_set_pops",
+            ));
         }
         Ok(())
     }
@@ -7084,17 +6852,15 @@ impl KagemushaTopUpFinalityRosterArtifactV2 {
             || self.windows.is_empty()
             || self.windows.len() > KAGEMUSHA_TOPUP_FINALITY_MAX_ROSTER_WINDOWS_V2
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_finality.roster_artifact",
-            });
+            return Err(invalid_proof("topup_finality.roster_artifact"));
         }
         let mut previous_withdrawal = None;
         for window in &self.windows {
             window.validate_structure()?;
             if previous_withdrawal.is_some_and(|height| height > window.activates_at_height) {
-                return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "topup_finality.roster_artifact.windows.order",
-                });
+                return Err(invalid_proof(
+                    "topup_finality.roster_artifact.windows.order",
+                ));
             }
             previous_withdrawal = Some(window.withdraws_at_height);
         }
@@ -7128,26 +6894,22 @@ impl KagemushaTopUpFinalityRosterArtifactV2 {
             height >= window.activates_at_height && height < window.withdraws_at_height
         });
         let Some(window) = matching.next() else {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_finality.roster_artifact.window",
-            });
+            return Err(invalid_proof("topup_finality.roster_artifact.window"));
         };
         if matching.next().is_some() {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_finality.roster_artifact.window.ambiguous",
-            });
+            return Err(invalid_proof(
+                "topup_finality.roster_artifact.window.ambiguous",
+            ));
         }
         Ok(window)
     }
 }
 
-fn validate_kagemusha_recursive_spend_topup_anchor_refs_v2(
+fn validate_anchor_refs(
     refs: &[KagemushaRecursiveSpendTopUpAnchorRefV2],
 ) -> Result<Vec<[u8; 32]>, KagemushaValidationError> {
     if refs.is_empty() || refs.len() > KAGEMUSHA_RECURSIVE_SPEND_MAX_INPUTS_V2 {
-        return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-            field: "topup_anchor_refs",
-        });
+        return Err(invalid_proof("topup_anchor_refs"));
     }
     let mut lineage_roots = Vec::with_capacity(refs.len());
     let mut previous = None;
@@ -7157,9 +6919,7 @@ fn validate_kagemusha_recursive_spend_topup_anchor_refs_v2(
         if !seen_operations.insert(anchor_ref.topup_operation_id)
             || previous.is_some_and(|value| value >= *anchor_ref)
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_anchor_refs.order",
-            });
+            return Err(invalid_proof("topup_anchor_refs.order"));
         }
         previous = Some(*anchor_ref);
         lineage_roots.push(kagemusha_recursive_spend_lineage_root_v2(
@@ -7201,6 +6961,18 @@ mod kagemusha_v4_artifact_contract_tests {
     };
 
     use super::*;
+
+    const ARTIFACT_KINDS: [KagemushaPastaCycleArtifactKindV4; 4] = [
+        KagemushaPastaCycleArtifactKindV4::ParamsIpa,
+        KagemushaPastaCycleArtifactKindV4::ProvingKey,
+        KagemushaPastaCycleArtifactKindV4::VerifyingKey,
+        KagemushaPastaCycleArtifactKindV4::BootstrapWitness,
+    ];
+    const RELEASE_ROLES: [KagemushaRecursiveSpendReleaseApprovalRoleV1; 3] = [
+        KagemushaRecursiveSpendReleaseApprovalRoleV1::Release,
+        KagemushaRecursiveSpendReleaseApprovalRoleV1::CryptographicReview,
+        KagemushaRecursiveSpendReleaseApprovalRoleV1::PhysicalDeviceBenchmark,
+    ];
 
     fn digest(label: &[u8]) -> [u8; 32] {
         Sha256::digest(label).into()
@@ -7306,33 +7078,8 @@ mod kagemusha_v4_artifact_contract_tests {
         params: &KagemushaStepCircuitParamsV4,
         seed: u8,
     ) -> KagemushaPastaCycleProofProfileV4 {
-        let (circuit_id, names) = match parity {
-            KagemushaPastaCycleParityV1::StepEq => (
-                KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_CIRCUIT_ID_V4,
-                [
-                    KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_PARAMS_IPA_FILE_NAME_V4,
-                    KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_PROVING_KEY_FILE_NAME_V4,
-                    KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_VERIFYING_KEY_FILE_NAME_V4,
-                    KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_BOOTSTRAP_FILE_NAME_V4,
-                ],
-            ),
-            KagemushaPastaCycleParityV1::StepEp => (
-                KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_CIRCUIT_ID_V4,
-                [
-                    KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_PARAMS_IPA_FILE_NAME_V4,
-                    KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_PROVING_KEY_FILE_NAME_V4,
-                    KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_VERIFYING_KEY_FILE_NAME_V4,
-                    KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_BOOTSTRAP_FILE_NAME_V4,
-                ],
-            ),
-        };
-        let kinds = [
-            KagemushaPastaCycleArtifactKindV4::ParamsIpa,
-            KagemushaPastaCycleArtifactKindV4::ProvingKey,
-            KagemushaPastaCycleArtifactKindV4::VerifyingKey,
-            KagemushaPastaCycleArtifactKindV4::BootstrapWitness,
-        ];
-        let artifacts = kinds
+        let (circuit_id, names) = profile_identity(parity);
+        let artifacts = ARTIFACT_KINDS
             .into_iter()
             .zip(names)
             .enumerate()
@@ -7403,17 +7150,9 @@ mod kagemusha_v4_artifact_contract_tests {
     fn unsigned_candidate(
         template: &KagemushaRecursiveSpendArtifactManifestV4,
     ) -> KagemushaRecursiveSpendCandidateV4 {
-        let mut manifest = template.clone();
-        manifest.benchmark_evidence_sha256 = [0; 32];
-        manifest.cryptographic_review_sha256 = [0; 32];
-        manifest.release_attestation_sha256 = [0; 32];
-        let candidate = KagemushaRecursiveSpendCandidateV4 {
-            schema: KAGEMUSHA_RECURSIVE_SPEND_CANDIDATE_SCHEMA_V4.to_owned(),
-            version: KAGEMUSHA_RECURSIVE_SPEND_CANDIDATE_VERSION_V4,
-            manifest,
-        };
-        candidate.validate().expect("valid test V4 candidate");
-        candidate
+        template
+            .immutable_candidate()
+            .expect("valid test V4 candidate")
     }
 
     fn signed_review_bytes(
@@ -7453,64 +7192,54 @@ mod kagemusha_v4_artifact_contract_tests {
         .expect("canonical signed review evidence")
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    struct ArtifactIdentities {
+        manifest: [u8; 32],
+        candidate: [u8; 32],
+        params: [u8; 32],
+        attestation: KagemushaRecursiveSpendReleaseAttestationSubjectV4,
+    }
+
+    fn artifact_identities(
+        manifest: &KagemushaRecursiveSpendArtifactManifestV4,
+        candidate: &KagemushaRecursiveSpendCandidateV4,
+    ) -> ArtifactIdentities {
+        ArtifactIdentities {
+            manifest: manifest.canonical_sha256().expect("manifest identity"),
+            candidate: candidate.sha256().expect("candidate identity"),
+            params: manifest.profiles[0]
+                .circuit_params
+                .sha256()
+                .expect("parameter identity"),
+            attestation: manifest
+                .release_attestation_subject()
+                .expect("release-attestation subject"),
+        }
+    }
+
     #[test]
     fn v4_artifact_identities_ignore_ambient_norito_layout() {
         let manifest = manifest();
         let candidate = unsigned_candidate(&manifest);
-        let params = &manifest.profiles[0].circuit_params;
-        let expected_manifest_sha256 = manifest
-            .canonical_sha256()
-            .expect("canonical manifest identity");
-        let expected_candidate_sha256 = candidate.sha256().expect("canonical candidate identity");
-        let expected_params_sha256 = params.sha256().expect("canonical parameter identity");
-        let expected_attestation_subject = manifest
-            .release_attestation_subject()
-            .expect("canonical release-attestation subject");
+        let expected = artifact_identities(&manifest, &candidate);
 
         let alternate_flags =
             norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
         let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
-        assert_eq!(
-            manifest
-                .canonical_sha256()
-                .expect("manifest identity under alternate ambient layout"),
-            expected_manifest_sha256
-        );
-        assert_eq!(
-            candidate
-                .sha256()
-                .expect("candidate identity under alternate ambient layout"),
-            expected_candidate_sha256
-        );
-        assert_eq!(
-            params
-                .sha256()
-                .expect("parameter identity under alternate ambient layout"),
-            expected_params_sha256
-        );
-        assert_eq!(
-            manifest
-                .release_attestation_subject()
-                .expect("release-attestation subject under alternate ambient layout"),
-            expected_attestation_subject
-        );
+        assert_eq!(artifact_identities(&manifest, &candidate), expected);
     }
 
     fn promoted_release() -> KagemushaRecursiveSpendPromotedReleaseV4 {
-        let approved_signers = [
-            KagemushaRecursiveSpendReleaseApprovalRoleV1::Release,
-            KagemushaRecursiveSpendReleaseApprovalRoleV1::CryptographicReview,
-            KagemushaRecursiveSpendReleaseApprovalRoleV1::PhysicalDeviceBenchmark,
-        ]
-        .into_iter()
-        .zip([31_u8, 32, 33])
-        .map(|(role, seed)| KagemushaRecursiveSpendApprovedSignerV1 {
-            role,
-            public_key: KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
-                .public_key()
-                .clone(),
-        })
-        .collect();
+        let approved_signers = RELEASE_ROLES
+            .into_iter()
+            .zip([31_u8, 32, 33])
+            .map(|(role, seed)| KagemushaRecursiveSpendApprovedSignerV1 {
+                role,
+                public_key: KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+                    .public_key()
+                    .clone(),
+            })
+            .collect();
         KagemushaRecursiveSpendPromotedReleaseV4 {
             schema: KAGEMUSHA_RECURSIVE_SPEND_PROMOTED_RELEASE_SCHEMA_V4.to_owned(),
             version: KAGEMUSHA_RECURSIVE_SPEND_RELEASE_AUTH_VERSION_V4,
@@ -7527,6 +7256,48 @@ mod kagemusha_v4_artifact_contract_tests {
                 .to_vec(),
             max_proof_bytes: KAGEMUSHA_RECURSIVE_SPEND_PROOF_PAIR_ABSOLUTE_MAX_BYTES_V4,
         }
+    }
+
+    fn assert_review_bytes_err(
+        bytes: &[u8],
+        candidate: &KagemushaRecursiveSpendCandidateV4,
+        expected: KagemushaReleaseVerificationError,
+    ) {
+        assert_eq!(
+            KagemushaRecursiveSpendCryptographicReviewEvidenceV4::validate_canonical_bytes_against_candidate(
+                bytes, candidate,
+            ),
+            Err(expected)
+        );
+    }
+
+    fn assert_review_err(
+        review: &KagemushaRecursiveSpendCryptographicReviewEvidenceV4,
+        candidate: &KagemushaRecursiveSpendCandidateV4,
+        expected: KagemushaReleaseVerificationError,
+    ) {
+        let bytes = norito::encode_canonical(review).expect("canonical tampered review bytes");
+        assert_review_bytes_err(&bytes, candidate, expected);
+    }
+
+    fn assert_release_err(
+        manifest: &KagemushaRecursiveSpendArtifactManifestV4,
+        policy: &KagemushaRecursiveSpendReleasePolicyV1,
+        attestation: &KagemushaRecursiveSpendReleaseAttestationV4,
+        benchmark: &[u8],
+        review: &[u8],
+        expected: KagemushaReleaseVerificationError,
+    ) {
+        assert_eq!(
+            KagemushaAuthenticatedReleaseV4::verify(
+                manifest,
+                policy,
+                attestation,
+                benchmark,
+                review,
+            ),
+            Err(expected)
+        );
     }
 
     fn release_activation_wire_fixture() -> KagemushaRecursiveSpendReleaseActivationV4 {
@@ -7661,98 +7432,39 @@ mod kagemusha_v4_artifact_contract_tests {
     fn v4_promotion_record_is_distinct_and_fail_closed() {
         let record = promoted_release();
         record.validate().expect("valid V4 promotion record");
-
-        let mut tampered = record.clone();
-        tampered.schema = "retired-promoted-release".to_owned();
-        assert_eq!(
-            tampered.validate(),
-            Err(KagemushaReleaseVerificationError::InvalidPromotionRecord)
-        );
-
-        let mut tampered = record.clone();
-        tampered.version = KAGEMUSHA_RECURSIVE_SPEND_RELEASE_AUTH_VERSION_V1;
-        assert_eq!(
-            tampered.validate(),
-            Err(KagemushaReleaseVerificationError::InvalidPromotionRecord)
-        );
-
-        let mut tampered = record.clone();
-        tampered.generation = "not portable/".to_owned();
-        assert_eq!(
-            tampered.validate(),
-            Err(KagemushaReleaseVerificationError::InvalidPromotionRecord)
-        );
-
-        let mut tampered = record.clone();
-        tampered.manifest_sha256 = [0; 32];
-        assert_eq!(
-            tampered.validate(),
-            Err(KagemushaReleaseVerificationError::InvalidPromotionRecord)
-        );
-
-        let mut tampered = record.clone();
-        tampered.release_policy_sha256 = tampered.release_attestation_sha256;
-        assert_eq!(
-            tampered.validate(),
-            Err(KagemushaReleaseVerificationError::InvalidPromotionRecord)
-        );
-
-        let mut tampered = record.clone();
-        tampered.approved_signers.swap(0, 1);
-        assert_eq!(
-            tampered.validate(),
-            Err(KagemushaReleaseVerificationError::InvalidPromotionRecord)
-        );
-
-        let mut tampered = record.clone();
-        tampered.approved_signers.pop();
-        assert_eq!(
-            tampered.validate(),
-            Err(KagemushaReleaseVerificationError::InvalidPromotionRecord)
-        );
-
-        let mut tampered = record.clone();
-        let duplicate_signer = tampered.approved_signers[0].clone();
-        tampered.approved_signers.insert(1, duplicate_signer);
-        assert_eq!(
-            tampered.validate(),
-            Err(KagemushaReleaseVerificationError::InvalidPromotionRecord)
-        );
-
-        let mut tampered = record.clone();
-        tampered.artifact_inventory_verified = false;
-        assert_eq!(
-            tampered.validate(),
-            Err(KagemushaReleaseVerificationError::InvalidPromotionRecord)
-        );
-
-        let mut tampered = record.clone();
-        tampered.bridge_abi_version = KAGEMUSHA_RECURSIVE_SPEND_NATIVE_BRIDGE_ABI_V4 - 1;
-        assert_eq!(
-            tampered.validate(),
-            Err(KagemushaReleaseVerificationError::InvalidPromotionRecord)
-        );
-
-        let mut tampered = record.clone();
-        tampered.artifact_roles.swap(0, 1);
-        assert_eq!(
-            tampered.validate(),
-            Err(KagemushaReleaseVerificationError::InvalidPromotionRecord)
-        );
-
-        let mut tampered = record.clone();
-        tampered.max_proof_bytes = 0;
-        assert_eq!(
-            tampered.validate(),
-            Err(KagemushaReleaseVerificationError::InvalidPromotionRecord)
-        );
-
-        let mut tampered = record;
-        tampered.max_proof_bytes = KAGEMUSHA_RECURSIVE_SPEND_PROOF_PAIR_ABSOLUTE_MAX_BYTES_V4 + 1;
-        assert_eq!(
-            tampered.validate(),
-            Err(KagemushaReleaseVerificationError::InvalidPromotionRecord)
-        );
+        let tampers: [fn(&mut KagemushaRecursiveSpendPromotedReleaseV4); 13] = [
+            |value| value.schema = "retired-promoted-release".to_owned(),
+            |value| value.version = KAGEMUSHA_RECURSIVE_SPEND_RELEASE_AUTH_VERSION_V1,
+            |value| value.generation = "not portable/".to_owned(),
+            |value| value.manifest_sha256 = [0; 32],
+            |value| value.release_policy_sha256 = value.release_attestation_sha256,
+            |value| value.approved_signers.swap(0, 1),
+            |value| {
+                value.approved_signers.pop();
+            },
+            |value| {
+                let signer = value.approved_signers[0].clone();
+                value.approved_signers.insert(1, signer);
+            },
+            |value| value.artifact_inventory_verified = false,
+            |value| {
+                value.bridge_abi_version = KAGEMUSHA_RECURSIVE_SPEND_NATIVE_BRIDGE_ABI_V4 - 1;
+            },
+            |value| value.artifact_roles.swap(0, 1),
+            |value| value.max_proof_bytes = 0,
+            |value| {
+                value.max_proof_bytes =
+                    KAGEMUSHA_RECURSIVE_SPEND_PROOF_PAIR_ABSOLUTE_MAX_BYTES_V4 + 1;
+            },
+        ];
+        for tamper in tampers {
+            let mut tampered = record.clone();
+            tamper(&mut tampered);
+            assert_eq!(
+                tampered.validate(),
+                Err(KagemushaReleaseVerificationError::InvalidPromotionRecord)
+            );
+        }
     }
 
     #[test]
@@ -7773,42 +7485,36 @@ mod kagemusha_v4_artifact_contract_tests {
         assert_eq!(KAGEMUSHA_STEP_CIRCUIT_RELEASE_ADVICE_COLUMNS_V4, [220]);
         assert_eq!(KAGEMUSHA_STEP_CIRCUIT_RELEASE_LOOKUP_COLUMNS_V4, [25, 0, 0]);
 
-        let mut uncalibrated = reviewed.clone();
-        uncalibrated.num_advice_per_phase = vec![1];
-        uncalibrated.num_lookup_advice_per_phase = vec![1];
-        assert!(uncalibrated.validate().is_err());
-        assert!(
-            uncalibrated.validate_release_generation_profile().is_err(),
-            "uncalibrated geometry must not authorize release generation"
-        );
-
-        let mut uncalibrated_proof = reviewed.clone();
-        uncalibrated_proof.max_parent_proof_bytes += 1;
-        assert!(uncalibrated_proof.validate().is_ok());
-        assert!(
-            uncalibrated_proof
-                .validate_release_generation_profile()
-                .is_err(),
-            "uncalibrated proof length must not authorize release generation"
-        );
-
-        let mut phantom_phase = reviewed.clone();
-        phantom_phase.num_advice_per_phase.push(1);
-        phantom_phase.num_lookup_advice_per_phase.push(0);
-        assert!(
-            phantom_phase.validate().is_err(),
-            "Kagemusha must reject an unconstrained speculative advice phase"
-        );
-
-        let mut unreviewed_degree = reviewed;
-        unreviewed_degree.k = KAGEMUSHA_STEP_CIRCUIT_MAXIMUM_K_V4 + 1;
-        unreviewed_degree.lookup_bits = unreviewed_degree.k - 1;
-        assert!(unreviewed_degree.validate().is_err());
-        assert!(
-            unreviewed_degree
-                .validate_release_generation_profile()
-                .is_err()
-        );
+        let invalid_profiles: [(fn(&mut KagemushaStepCircuitParamsV4), bool); 4] = [
+            (
+                |value| {
+                    value.num_advice_per_phase = vec![1];
+                    value.num_lookup_advice_per_phase = vec![1];
+                },
+                false,
+            ),
+            (|value| value.max_parent_proof_bytes += 1, true),
+            (
+                |value| {
+                    value.num_advice_per_phase.push(1);
+                    value.num_lookup_advice_per_phase.push(0);
+                },
+                false,
+            ),
+            (
+                |value| {
+                    value.k = KAGEMUSHA_STEP_CIRCUIT_MAXIMUM_K_V4 + 1;
+                    value.lookup_bits = value.k - 1;
+                },
+                false,
+            ),
+        ];
+        for (mutate, structurally_valid) in invalid_profiles {
+            let mut profile = reviewed.clone();
+            mutate(&mut profile);
+            assert_eq!(profile.validate().is_ok(), structurally_valid);
+            assert!(profile.validate_release_generation_profile().is_err());
+        }
     }
 
     #[test]
@@ -7848,16 +7554,16 @@ mod kagemusha_v4_artifact_contract_tests {
             maximum_params.validate().expect("maximum V4 parameters"),
             maximum_layout,
         );
-        let mut below_minimum = circuit_params();
-        below_minimum.k = KAGEMUSHA_STEP_CIRCUIT_MINIMUM_K_V4 - 1;
-        below_minimum.lookup_bits = below_minimum.k - 1;
-        below_minimum.public_input_limbs = 66;
-        assert!(below_minimum.validate().is_err());
-        let mut above_maximum = circuit_params();
-        above_maximum.k = KAGEMUSHA_STEP_CIRCUIT_MAXIMUM_K_V4 + 1;
-        above_maximum.lookup_bits = above_maximum.k - 1;
-        above_maximum.public_input_limbs = 66;
-        assert!(above_maximum.validate().is_err());
+        for k in [
+            KAGEMUSHA_STEP_CIRCUIT_MINIMUM_K_V4 - 1,
+            KAGEMUSHA_STEP_CIRCUIT_MAXIMUM_K_V4 + 1,
+        ] {
+            let mut outside_range = circuit_params();
+            outside_range.k = k;
+            outside_range.lookup_bits = k - 1;
+            outside_range.public_input_limbs = 66;
+            assert!(outside_range.validate().is_err());
+        }
 
         for schema in [
             KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_PUBLIC_INPUTS_SCHEMA_V4,
@@ -7931,12 +7637,7 @@ mod kagemusha_v4_artifact_contract_tests {
                     .iter()
                     .map(|artifact| artifact.kind)
                     .collect::<Vec<_>>(),
-                vec![
-                    KagemushaPastaCycleArtifactKindV4::ParamsIpa,
-                    KagemushaPastaCycleArtifactKindV4::ProvingKey,
-                    KagemushaPastaCycleArtifactKindV4::VerifyingKey,
-                    KagemushaPastaCycleArtifactKindV4::BootstrapWitness,
-                ]
+                ARTIFACT_KINDS
             );
             assert_eq!(
                 profile
@@ -7980,13 +7681,7 @@ mod kagemusha_v4_artifact_contract_tests {
             }
         }
 
-        let kinds = [
-            KagemushaPastaCycleArtifactKindV4::ParamsIpa,
-            KagemushaPastaCycleArtifactKindV4::ProvingKey,
-            KagemushaPastaCycleArtifactKindV4::VerifyingKey,
-            KagemushaPastaCycleArtifactKindV4::BootstrapWitness,
-        ];
-        assert_eq!(kinds.map(canonical_index), [0, 1, 2, 3]);
+        assert_eq!(ARTIFACT_KINDS.map(canonical_index), [0, 1, 2, 3]);
         assert_eq!(KAGEMUSHA_RECURSIVE_SPEND_ARTIFACT_ROLES_V4.len(), 8);
         assert!(
             manifest()
@@ -8076,11 +7771,6 @@ mod kagemusha_v4_artifact_contract_tests {
     )]
     fn v4_attestation_subject_breaks_only_the_attestation_digest_cycle() {
         let benchmark = b"signed V4 physical-device benchmark evidence".to_vec();
-        let roles = [
-            KagemushaRecursiveSpendReleaseApprovalRoleV1::Release,
-            KagemushaRecursiveSpendReleaseApprovalRoleV1::CryptographicReview,
-            KagemushaRecursiveSpendReleaseApprovalRoleV1::PhysicalDeviceBenchmark,
-        ];
         let key_pairs = [
             KeyPair::from_seed(vec![21; 32], Algorithm::Ed25519),
             KeyPair::from_seed(vec![22; 32], Algorithm::Ed25519),
@@ -8101,31 +7791,26 @@ mod kagemusha_v4_artifact_contract_tests {
             .release_attestation_subject()
             .expect("second V4 attestation subject");
         assert_eq!(first_subject, second_subject);
-
-        let mut params_tamper = manifest.clone();
-        params_tamper.profiles[0]
-            .circuit_params
-            .minimum_unusable_rows += 1;
-        assert_ne!(
-            second_subject,
-            params_tamper
-                .release_attestation_subject()
-                .expect("valid modified inline params subject")
-        );
-        let mut bootstrap_tamper = manifest.clone();
-        bootstrap_tamper.profiles[0].artifacts[3].payload_sha256[0] ^= 1;
-        assert_ne!(
-            second_subject,
-            bootstrap_tamper
-                .release_attestation_subject()
-                .expect("valid modified bootstrap subject")
-        );
+        let manifest_tampers: [fn(&mut KagemushaRecursiveSpendArtifactManifestV4); 2] = [
+            |value| value.profiles[0].circuit_params.minimum_unusable_rows += 1,
+            |value| value.profiles[0].artifacts[3].payload_sha256[0] ^= 1,
+        ];
+        for tamper in manifest_tampers {
+            let mut tampered = manifest.clone();
+            tamper(&mut tampered);
+            assert_ne!(
+                second_subject,
+                tampered
+                    .release_attestation_subject()
+                    .expect("valid modified artifact subject")
+            );
+        }
 
         let policy = KagemushaRecursiveSpendReleasePolicyV1 {
             schema: KAGEMUSHA_RECURSIVE_SPEND_RELEASE_POLICY_SCHEMA_V1.to_owned(),
             version: KAGEMUSHA_RECURSIVE_SPEND_RELEASE_AUTH_VERSION_V1,
             policy_id: "v4-artifact-test-policy".to_owned(),
-            roles: roles
+            roles: RELEASE_ROLES
                 .iter()
                 .zip(&key_pairs)
                 .map(
@@ -8144,7 +7829,7 @@ mod kagemusha_v4_artifact_contract_tests {
             schema: KAGEMUSHA_RECURSIVE_SPEND_RELEASE_ATTESTATION_SCHEMA_V4.to_owned(),
             version: KAGEMUSHA_RECURSIVE_SPEND_RELEASE_AUTH_VERSION_V4,
             subject: subject.clone(),
-            approvals: roles
+            approvals: RELEASE_ROLES
                 .iter()
                 .zip(&key_pairs)
                 .map(
@@ -8171,7 +7856,7 @@ mod kagemusha_v4_artifact_contract_tests {
         )
         .expect("fully authenticated V4 release");
         assert_eq!(authenticated.manifest(), &manifest);
-        assert_eq!(authenticated.approved_signers().len(), roles.len());
+        assert_eq!(authenticated.approved_signers().len(), RELEASE_ROLES.len());
 
         let alternate_reviewer = KeyPair::from_seed(vec![24; 32], Algorithm::Ed25519);
         let mut mismatched_policy = policy.clone();
@@ -8200,43 +7885,27 @@ mod kagemusha_v4_artifact_contract_tests {
             &norito::encode_canonical(&mismatched_attestation)
                 .expect("mismatched canonical attestation"),
         );
-        assert_eq!(
-            KagemushaAuthenticatedReleaseV4::verify(
-                &mismatched_manifest,
-                &mismatched_policy,
-                &mismatched_attestation,
-                &benchmark,
-                &review,
-            ),
-            Err(KagemushaReleaseVerificationError::InvalidCryptographicReview)
+        assert_release_err(
+            &mismatched_manifest,
+            &mismatched_policy,
+            &mismatched_attestation,
+            &benchmark,
+            &review,
+            KagemushaReleaseVerificationError::InvalidCryptographicReview,
         );
 
-        let mut signed_params_tamper = manifest.clone();
-        signed_params_tamper.profiles[0]
-            .circuit_params
-            .minimum_unusable_rows += 1;
-        assert_eq!(
-            KagemushaAuthenticatedReleaseV4::verify(
-                &signed_params_tamper,
+        for tamper in manifest_tampers {
+            let mut tampered = manifest.clone();
+            tamper(&mut tampered);
+            assert_release_err(
+                &tampered,
                 &policy,
                 &attestation,
                 &benchmark,
                 &review,
-            ),
-            Err(KagemushaReleaseVerificationError::InvalidCryptographicReview)
-        );
-        let mut signed_bootstrap_tamper = manifest;
-        signed_bootstrap_tamper.profiles[0].artifacts[3].payload_sha256[0] ^= 1;
-        assert_eq!(
-            KagemushaAuthenticatedReleaseV4::verify(
-                &signed_bootstrap_tamper,
-                &policy,
-                &attestation,
-                &benchmark,
-                &review,
-            ),
-            Err(KagemushaReleaseVerificationError::InvalidCryptographicReview)
-        );
+                KagemushaReleaseVerificationError::InvalidCryptographicReview,
+            );
+        }
     }
 
     #[test]
@@ -8279,22 +7948,18 @@ mod kagemusha_v4_artifact_contract_tests {
         );
         let oversized_review =
             vec![0; KAGEMUSHA_RECURSIVE_SPEND_CRYPTOGRAPHIC_REVIEW_MAX_BYTES_V4 + 1];
-        assert_eq!(
-            KagemushaRecursiveSpendCryptographicReviewEvidenceV4::validate_canonical_bytes_against_candidate(
-                &oversized_review,
-                &candidate,
-            ),
-            Err(KagemushaReleaseVerificationError::EvidenceMismatch {
+        assert_review_bytes_err(
+            &oversized_review,
+            &candidate,
+            KagemushaReleaseVerificationError::EvidenceMismatch {
                 role: KagemushaRecursiveSpendReleaseApprovalRoleV1::CryptographicReview,
-            })
+            },
         );
 
-        assert_eq!(
-            KagemushaRecursiveSpendCryptographicReviewEvidenceV4::validate_canonical_bytes_against_candidate(
-                b"approved by independent review",
-                &candidate,
-            ),
-            Err(KagemushaReleaseVerificationError::InvalidCryptographicReview)
+        assert_review_bytes_err(
+            b"approved by independent review",
+            &candidate,
+            KagemushaReleaseVerificationError::InvalidCryptographicReview,
         );
 
         let mut wrong_candidate = candidate.clone();
@@ -8302,12 +7967,10 @@ mod kagemusha_v4_artifact_contract_tests {
         wrong_candidate
             .validate()
             .expect("valid distinct review candidate");
-        assert_eq!(
-            KagemushaRecursiveSpendCryptographicReviewEvidenceV4::validate_canonical_bytes_against_candidate(
-                &review_bytes,
-                &wrong_candidate,
-            ),
-            Err(KagemushaReleaseVerificationError::InvalidCryptographicReview)
+        assert_review_bytes_err(
+            &review_bytes,
+            &wrong_candidate,
+            KagemushaReleaseVerificationError::InvalidCryptographicReview,
         );
 
         let review: KagemushaRecursiveSpendCryptographicReviewEvidenceV4 =
@@ -8321,44 +7984,36 @@ mod kagemusha_v4_artifact_contract_tests {
             .expect("alternate-layout review remains structurally decodable"),
             review
         );
-        assert_eq!(
-            KagemushaRecursiveSpendCryptographicReviewEvidenceV4::validate_canonical_bytes_against_candidate(
-                &alternate_review_bytes,
-                &candidate,
-            ),
-            Err(KagemushaReleaseVerificationError::InvalidCryptographicReview)
+        assert_review_bytes_err(
+            &alternate_review_bytes,
+            &candidate,
+            KagemushaReleaseVerificationError::InvalidCryptographicReview,
         );
 
         let mut rejected = review.clone();
         rejected.payload.decision = KagemushaRecursiveSpendCryptographicReviewDecisionV4::Rejected;
-        assert_eq!(
-            KagemushaRecursiveSpendCryptographicReviewEvidenceV4::validate_canonical_bytes_against_candidate(
-                &norito::encode_canonical(&rejected).expect("rejected review bytes"),
-                &candidate,
-            ),
-            Err(KagemushaReleaseVerificationError::InvalidCryptographicReview)
+        assert_review_err(
+            &rejected,
+            &candidate,
+            KagemushaReleaseVerificationError::InvalidCryptographicReview,
         );
 
         let mut failed_check = review.clone();
         failed_check.payload.checks[0].status =
             KagemushaRecursiveSpendCryptographicReviewCheckStatusV4::Failed;
-        assert_eq!(
-            KagemushaRecursiveSpendCryptographicReviewEvidenceV4::validate_canonical_bytes_against_candidate(
-                &norito::encode_canonical(&failed_check).expect("failed-check review bytes"),
-                &candidate,
-            ),
-            Err(KagemushaReleaseVerificationError::InvalidCryptographicReview)
+        assert_review_err(
+            &failed_check,
+            &candidate,
+            KagemushaReleaseVerificationError::InvalidCryptographicReview,
         );
 
         let mut duplicate_digest = review.clone();
         duplicate_digest.payload.checks[1].evidence_sha256 =
             duplicate_digest.payload.checks[0].evidence_sha256;
-        assert_eq!(
-            KagemushaRecursiveSpendCryptographicReviewEvidenceV4::validate_canonical_bytes_against_candidate(
-                &norito::encode_canonical(&duplicate_digest).expect("duplicate-digest review bytes"),
-                &candidate,
-            ),
-            Err(KagemushaReleaseVerificationError::InvalidCryptographicReview)
+        assert_review_err(
+            &duplicate_digest,
+            &candidate,
+            KagemushaReleaseVerificationError::InvalidCryptographicReview,
         );
 
         let impostor = KeyPair::from_seed(vec![62; 32], Algorithm::Ed25519);
@@ -8366,14 +8021,12 @@ mod kagemusha_v4_artifact_contract_tests {
         invalid_signature.approvals[0].signature =
             SignatureOf::try_new(impostor.private_key(), &invalid_signature.payload)
                 .expect("impostor review signature");
-        assert_eq!(
-            KagemushaRecursiveSpendCryptographicReviewEvidenceV4::validate_canonical_bytes_against_candidate(
-                &norito::encode_canonical(&invalid_signature).expect("invalid-signature review bytes"),
-                &candidate,
-            ),
-            Err(KagemushaReleaseVerificationError::InvalidSignature {
+        assert_review_err(
+            &invalid_signature,
+            &candidate,
+            KagemushaReleaseVerificationError::InvalidSignature {
                 role: KagemushaRecursiveSpendReleaseApprovalRoleV1::CryptographicReview,
-            })
+            },
         );
     }
 
@@ -8386,23 +8039,11 @@ mod kagemusha_v4_artifact_contract_tests {
             "a finalized manifest must not be accepted as an unsigned candidate"
         );
 
-        let mut candidate_manifest = finalized.clone();
-        candidate_manifest.benchmark_evidence_sha256 = [0; 32];
-        candidate_manifest.cryptographic_review_sha256 = [0; 32];
-        candidate_manifest.release_attestation_sha256 = [0; 32];
+        let candidate = unsigned_candidate(&finalized);
         assert!(
-            candidate_manifest.validate().is_err(),
+            candidate.manifest.validate().is_err(),
             "production manifest validation must reject a pre-evidence candidate"
         );
-        candidate_manifest
-            .validate_unsigned_candidate()
-            .expect("valid unsigned V4 candidate");
-        let candidate = KagemushaRecursiveSpendCandidateV4 {
-            schema: KAGEMUSHA_RECURSIVE_SPEND_CANDIDATE_SCHEMA_V4.to_owned(),
-            version: KAGEMUSHA_RECURSIVE_SPEND_CANDIDATE_VERSION_V4,
-            manifest: candidate_manifest,
-        };
-        candidate.validate().expect("valid candidate record");
         assert_ne!(candidate.sha256().expect("candidate digest"), [0; 32]);
 
         let mut unreviewed = candidate;
@@ -8866,6 +8507,42 @@ mod device_authority_p256_tests {
         KagemushaReceiverAcknowledgementV2 { payload, signature }
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    struct SignedArtifacts {
+        authorization_signing_bytes: Vec<u8>,
+        request_signing_bytes: Vec<u8>,
+        request_digest: [u8; 32],
+        bundle_digest: [u8; 32],
+        acknowledgement_signing_bytes: Vec<u8>,
+        acknowledgement_digest: [u8; 32],
+        acknowledgement_archive: Vec<u8>,
+    }
+
+    fn signed_artifacts(
+        authorization: &KagemushaRequestAuthorizationV2,
+        request: &KagemushaRecipientPaymentRequestV2,
+        bundle: &KagemushaRecursiveSpendBundleV4,
+        acknowledgement: &KagemushaReceiverAcknowledgementV2,
+    ) -> SignedArtifacts {
+        SignedArtifacts {
+            authorization_signing_bytes: authorization.signing_bytes().expect("signing bytes"),
+            request_signing_bytes: request
+                .signing_payload()
+                .signing_bytes()
+                .expect("request signing bytes"),
+            request_digest: request.digest().expect("request digest"),
+            bundle_digest: bundle.digest().expect("bundle digest"),
+            acknowledgement_signing_bytes: acknowledgement
+                .payload
+                .signing_bytes()
+                .expect("acknowledgement signing bytes"),
+            acknowledgement_digest: acknowledgement.digest().expect("acknowledgement digest"),
+            acknowledgement_archive: acknowledgement
+                .canonical_archive_for_payment_v4(request, bundle)
+                .expect("acknowledgement archive"),
+        }
+    }
+
     #[test]
     fn device_public_key_accepts_only_canonical_uncompressed_p256() {
         let key = signing_key(7);
@@ -8926,14 +8603,14 @@ mod device_authority_p256_tests {
             .expect("valid scalar pair")
             .to_der();
         assert!(KagemushaDeviceSignatureV2::from_raw_bytes(der.as_bytes()).is_err());
-        assert!(KagemushaDeviceSignatureV2::from_raw_bytes(&scalar_pair([0; 32], one())).is_err());
-        assert!(KagemushaDeviceSignatureV2::from_raw_bytes(&scalar_pair(one(), [0; 32])).is_err());
-        assert!(
-            KagemushaDeviceSignatureV2::from_raw_bytes(&scalar_pair(P256_ORDER, one())).is_err()
-        );
-        assert!(
-            KagemushaDeviceSignatureV2::from_raw_bytes(&scalar_pair(one(), P256_ORDER)).is_err()
-        );
+        for invalid in [
+            scalar_pair([0; 32], one()),
+            scalar_pair(one(), [0; 32]),
+            scalar_pair(P256_ORDER, one()),
+            scalar_pair(one(), P256_ORDER),
+        ] {
+            assert!(KagemushaDeviceSignatureV2::from_raw_bytes(&invalid).is_err());
+        }
         let mut high_s = P256_HALF_ORDER;
         high_s[31] += 1;
         let high_s = scalar_pair(one(), high_s);
@@ -8989,27 +8666,7 @@ mod device_authority_p256_tests {
         let acknowledgement =
             receiver_acknowledgement(&receiver_key, &request, &bundle, issued_at_ms + 1);
 
-        let expected_authorization_signing_bytes = authorization
-            .signing_bytes()
-            .expect("canonical authorization signing bytes");
-        let expected_request_signing_bytes = request
-            .signing_payload()
-            .signing_bytes()
-            .expect("canonical recipient-request signing bytes");
-        let expected_request_digest = request
-            .digest()
-            .expect("canonical recipient-request digest");
-        let expected_bundle_digest = bundle.digest().expect("canonical bundle digest");
-        let expected_acknowledgement_signing_bytes = acknowledgement
-            .payload
-            .signing_bytes()
-            .expect("canonical acknowledgement signing bytes");
-        let expected_acknowledgement_digest = acknowledgement
-            .digest()
-            .expect("canonical acknowledgement digest");
-        let expected_acknowledgement_archive = acknowledgement
-            .canonical_archive_for_payment_v4(&request, &bundle)
-            .expect("canonical acknowledgement archive");
+        let expected = signed_artifacts(&authorization, &request, &bundle, &acknowledgement);
 
         let alternate_flags =
             norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
@@ -9027,48 +8684,8 @@ mod device_authority_p256_tests {
             .validate_for_payment_v4(&request, &bundle)
             .expect("acknowledgement remains valid under alternate ambient layout");
         assert_eq!(
-            authorization
-                .signing_bytes()
-                .expect("authorization signing bytes under alternate ambient layout"),
-            expected_authorization_signing_bytes
-        );
-        assert_eq!(
-            request
-                .signing_payload()
-                .signing_bytes()
-                .expect("recipient-request signing bytes under alternate ambient layout"),
-            expected_request_signing_bytes
-        );
-        assert_eq!(
-            request
-                .digest()
-                .expect("recipient-request digest under alternate ambient layout"),
-            expected_request_digest
-        );
-        assert_eq!(
-            bundle
-                .digest()
-                .expect("bundle digest under alternate ambient layout"),
-            expected_bundle_digest
-        );
-        assert_eq!(
-            acknowledgement
-                .payload
-                .signing_bytes()
-                .expect("acknowledgement signing bytes under alternate ambient layout"),
-            expected_acknowledgement_signing_bytes
-        );
-        assert_eq!(
-            acknowledgement
-                .digest()
-                .expect("acknowledgement digest under alternate ambient layout"),
-            expected_acknowledgement_digest
-        );
-        assert_eq!(
-            acknowledgement
-                .canonical_archive_for_payment_v4(&request, &bundle)
-                .expect("acknowledgement archive under alternate ambient layout"),
-            expected_acknowledgement_archive
+            signed_artifacts(&authorization, &request, &bundle, &acknowledgement),
+            expected
         );
     }
 
@@ -9194,11 +8811,11 @@ mod device_authority_p256_tests {
             VerifyingKeyId::new(unshield_backend, "unshield-v3-wire-limit"),
         );
         semantic_unshield.vk_commitment = Some([0x68; 32]);
-        validate_kagemusha_redeem_proof_attachment_v2(&semantic_unshield)
+        validate_redeem_proof(&semantic_unshield)
             .expect("maximum-sized unshield proof remains structurally valid");
         semantic_unshield.proof.bytes.push(0x65);
         assert!(matches!(
-            validate_kagemusha_redeem_proof_attachment_v2(&semantic_unshield),
+            validate_redeem_proof(&semantic_unshield),
             Err(KagemushaValidationError::InvalidRecursiveSpendProof {
                 field: "redeem_proof",
             })
@@ -9283,7 +8900,7 @@ mod device_authority_p256_tests {
         let decoded =
             norito::decode_canonical_with_limits::<KagemushaRecursiveSpendRedeemRequestV4>(
                 &maximum_archive,
-                kagemusha_recursive_spend_redeem_decode_limits_v4(maximum_archive.len()),
+                redeem_decode_limits(maximum_archive.len()),
             )
             .expect("maximum-shaped redeem request must fit the schema-bounded allocation budget");
         assert_eq!(decoded, maximum_request);
@@ -9291,32 +8908,26 @@ mod device_authority_p256_tests {
 
     #[test]
     fn redeem_result_decode_limits_cover_the_exact_archive_ceiling() {
-        let limits = kagemusha_recursive_spend_redeem_decode_limits_v4(
-            KAGEMUSHA_RECURSIVE_SPEND_REDEEM_REQUEST_MAX_BYTES_V4,
-        );
-        assert_eq!(
-            limits.max_sequence_elements(),
-            KAGEMUSHA_RECURSIVE_SPEND_REDEEM_REQUEST_MAX_BYTES_V4
-        );
-        assert_eq!(
-            limits.max_field_bytes(),
-            KAGEMUSHA_RECURSIVE_SPEND_REDEEM_REQUEST_MAX_BYTES_V4
-        );
-        assert_eq!(
-            limits.max_total_elements(),
-            KAGEMUSHA_RECURSIVE_SPEND_REDEEM_REQUEST_MAX_BYTES_V4 * 2
-        );
-        assert_eq!(
-            limits.max_total_allocated_bytes(),
-            KAGEMUSHA_RECURSIVE_SPEND_REDEEM_REQUEST_MAX_BYTES_V4
-                * (KAGEMUSHA_CANONICAL_DECODE_BASE_ALLOCATION_MULTIPLIER_V4
-                    + KAGEMUSHA_REDEEM_CANONICAL_DECODE_EXTRA_ALLOCATION_MULTIPLIER_V4)
-                + KAGEMUSHA_REDEEM_CANONICAL_DECODE_FIXED_ALLOCATION_ALLOWANCE_V4
-        );
-        assert_eq!(
-            limits.max_nesting_depth(),
-            KAGEMUSHA_RECURSIVE_SPEND_REDEEM_DECODE_MAX_NESTING_DEPTH_V4
-        );
+        let limits = redeem_decode_limits(KAGEMUSHA_RECURSIVE_SPEND_REDEEM_REQUEST_MAX_BYTES_V4);
+        let ceiling = KAGEMUSHA_RECURSIVE_SPEND_REDEEM_REQUEST_MAX_BYTES_V4;
+        for (actual, expected) in [
+            (limits.max_sequence_elements(), ceiling),
+            (limits.max_field_bytes(), ceiling),
+            (limits.max_total_elements(), ceiling * 2),
+            (
+                limits.max_total_allocated_bytes(),
+                ceiling
+                    * (KAGEMUSHA_CANONICAL_DECODE_BASE_ALLOCATION_MULTIPLIER_V4
+                        + KAGEMUSHA_REDEEM_CANONICAL_DECODE_EXTRA_ALLOCATION_MULTIPLIER_V4)
+                    + KAGEMUSHA_REDEEM_CANONICAL_DECODE_FIXED_ALLOCATION_ALLOWANCE_V4,
+            ),
+            (
+                limits.max_nesting_depth(),
+                KAGEMUSHA_RECURSIVE_SPEND_REDEEM_DECODE_MAX_NESTING_DEPTH_V4,
+            ),
+        ] {
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]
@@ -9376,49 +8987,34 @@ mod device_authority_p256_tests {
             "a substituted assertion key must fail",
         );
 
-        let mut mutations = Vec::new();
-        let mut changed = authorization.clone();
-        changed.authority = account(22);
-        mutations.push(changed);
-        let mut changed = authorization.clone();
-        changed.device_id = "hardware-device-22".to_owned();
-        mutations.push(changed);
-        let mut changed = authorization.clone();
-        changed.asset_definition_id = asset("other_cash");
-        mutations.push(changed);
-        let mut changed = authorization.clone();
-        changed.operation_id = [0x31; 32];
-        mutations.push(changed);
-        let mut changed = authorization.clone();
-        changed.issued_at_ms += 1;
-        mutations.push(changed);
-        let mut changed = authorization.clone();
-        changed.expires_at_ms += 1;
-        mutations.push(changed);
-        let mut changed = authorization.clone();
-        changed.nonce = [0x32; 32];
-        mutations.push(changed);
-        let mut changed = authorization.clone();
-        changed.payload_digest = [0x33; 32];
-        mutations.push(changed);
-        let mut changed = authorization.clone();
-        changed.registration_hash = [0x34; 32];
-        mutations.push(changed);
-        let mut changed = authorization.clone();
-        changed.hardware_assertion = KagemushaOnlineHardwareAssertionV1::IosAppAttest(
-            KagemushaIosAppAttestHardwareAssertionV1 {
-                authenticator_data: vec![0; 37],
-                signature: match &authorization.hardware_assertion {
-                    KagemushaOnlineHardwareAssertionV1::AndroidKeyMint(assertion) => {
-                        assertion.signature
-                    }
-                    KagemushaOnlineHardwareAssertionV1::IosAppAttest(_) => unreachable!(),
-                },
+        let mutations: [fn(&mut KagemushaRequestAuthorizationV2); 10] = [
+            |value| value.authority = account(22),
+            |value| value.device_id = "hardware-device-22".to_owned(),
+            |value| value.asset_definition_id = asset("other_cash"),
+            |value| value.operation_id = [0x31; 32],
+            |value| value.issued_at_ms += 1,
+            |value| value.expires_at_ms += 1,
+            |value| value.nonce = [0x32; 32],
+            |value| value.payload_digest = [0x33; 32],
+            |value| value.registration_hash = [0x34; 32],
+            |value| {
+                let KagemushaOnlineHardwareAssertionV1::AndroidKeyMint(assertion) =
+                    &value.hardware_assertion
+                else {
+                    unreachable!()
+                };
+                let signature = assertion.signature;
+                value.hardware_assertion = KagemushaOnlineHardwareAssertionV1::IosAppAttest(
+                    KagemushaIosAppAttestHardwareAssertionV1 {
+                        authenticator_data: vec![0; 37],
+                        signature,
+                    },
+                );
             },
-        );
-        mutations.push(changed);
-
-        for mutation in mutations {
+        ];
+        for mutate in mutations {
+            let mut mutation = authorization.clone();
+            mutate(&mut mutation);
             assert!(
                 mutation
                     .verify_hardware_signature(public_key.as_bytes())
@@ -9505,9 +9101,7 @@ impl KagemushaReceiverAcknowledgementPayloadV2 {
             || self.receiver_key_reference
                 != kagemusha_receiver_key_reference_v2(&self.receiver_public_key)?
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "receiver_acknowledgement.payload",
-            });
+            return Err(invalid_proof("receiver_acknowledgement.payload"));
         }
         Ok(())
     }
@@ -9563,9 +9157,7 @@ impl KagemushaReceiverAcknowledgementV2 {
         let Some(KagemushaRecursiveSpendTransitionV4::PeerSplit(transition)) =
             recipient_bundle.statement.transition.as_ref()
         else {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "receiver_acknowledgement.v4.split",
-            });
+            return Err(invalid_proof("receiver_acknowledgement.v4.split"));
         };
         if transition.branch != KagemushaRecursiveSpendBranchV2::Recipient
             || recipient_bundle.statement.current_note != recipient_request.recipient_output
@@ -9583,25 +9175,19 @@ impl KagemushaReceiverAcknowledgementV2 {
             || self.payload.accepted_at_ms >= recipient_request.expires_at_ms
             || self.payload.accepted_at_ms < recipient_request.issued_at_ms
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "receiver_acknowledgement.v4.binding",
-            });
+            return Err(invalid_proof("receiver_acknowledgement.v4.binding"));
         }
         self.signature
             .verify(
                 &self.payload.receiver_public_key,
                 &self.payload.signing_bytes()?,
             )
-            .map_err(|_| KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "receiver_acknowledgement.v4.signature",
-            })?;
+            .map_err(|_| invalid_proof("receiver_acknowledgement.v4.signature"))?;
         let encoded_len = norito::encode_canonical(self)?.len();
-        if encoded_len > KAGEMUSHA_RECURSIVE_SPEND_MAX_PEER_ARCHIVE_BYTES_V4 {
-            return Err(KagemushaValidationError::EncodedSizeExceeded {
-                max: KAGEMUSHA_RECURSIVE_SPEND_MAX_PEER_ARCHIVE_BYTES_V4,
-                actual: encoded_len,
-            });
-        }
+        ensure_encoded_size(
+            encoded_len,
+            KAGEMUSHA_RECURSIVE_SPEND_MAX_PEER_ARCHIVE_BYTES_V4,
+        )?;
         Ok(())
     }
 
@@ -9653,17 +9239,13 @@ impl KagemushaReceiverAcknowledgementVerifyResultV2 {
             || self.payment_bundle_digest == [0; 32]
             || self.acknowledgement_digest == [0; 32]
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "receiver_acknowledgement_verify_result",
-            });
+            return Err(invalid_proof("receiver_acknowledgement_verify_result"));
         }
         Ok(())
     }
 }
 
-fn validate_kagemusha_redeem_proof_attachment_v2(
-    proof: &ProofAttachment,
-) -> Result<(), KagemushaValidationError> {
+fn validate_redeem_proof(proof: &ProofAttachment) -> Result<(), KagemushaValidationError> {
     if proof.structural_error().is_some()
         || proof.backend.as_str() != KAGEMUSHA_CONFIDENTIAL_PROOF_BACKEND
         || proof.proof.backend.as_str() != KAGEMUSHA_CONFIDENTIAL_PROOF_BACKEND
@@ -9676,9 +9258,7 @@ fn validate_kagemusha_redeem_proof_attachment_v2(
             .is_none_or(|commitment| commitment == [0; 32])
         || proof.lane_privacy.is_some()
     {
-        return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-            field: "redeem_proof",
-        });
+        return Err(invalid_proof("redeem_proof"));
     }
     Ok(())
 }
@@ -9816,9 +9396,7 @@ impl KagemushaRecursiveSpendTopUpAnchorV4 {
             || self.finalized_tx_hash == [0; 32]
             || self.anchor_digest != self.compute_anchor_digest()?
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_anchor.v4",
-            });
+            return Err(invalid_proof("topup_anchor.v4"));
         }
         Ok(())
     }
@@ -9856,9 +9434,7 @@ impl KagemushaRecursiveSpendTopUpUnsignedV4 {
             || self.operation_id == [0; 32]
             || self.current_note.note_commitment == self.current_note.spend_nullifier
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_request.v4",
-            });
+            return Err(invalid_proof("topup_request.v4"));
         }
         Ok(())
     }
@@ -9955,7 +9531,7 @@ impl KagemushaRecursiveSpendTopUpRequestV4 {
     /// Returns [`KagemushaValidationError`] when a required structure, bound, authorization, or contextual binding is invalid.
     pub fn validate_public_binding(&self) -> Result<(), KagemushaValidationError> {
         let encoded_len = norito::encode_canonical(self)?.len();
-        ensure_kagemusha_encoded_size_at_most(
+        ensure_encoded_size(
             encoded_len,
             KAGEMUSHA_RECURSIVE_SPEND_TOPUP_REQUEST_MAX_BYTES_V4,
         )?;
@@ -9965,9 +9541,7 @@ impl KagemushaRecursiveSpendTopUpRequestV4 {
             || self.asset.definition() != &self.authorization.asset_definition_id
             || self.authorization.operation_id != self.operation_id
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "authorization.v4",
-            });
+            return Err(invalid_proof("authorization.v4"));
         }
         self.authorization.validate_for_payload(unsigned.digest()?)
     }
@@ -10012,9 +9586,7 @@ impl KagemushaRecursiveSpendInitRequestV4 {
             || self.topup_finality_roster_artifact.artifact_generation
                 != self.artifact_binding.generation
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "init_request.v4",
-            });
+            return Err(invalid_proof("init_request.v4"));
         }
         Ok(())
     }
@@ -10034,8 +9606,7 @@ impl KagemushaRecursiveSpendSplitIntentV4 {
         self.output_artifact_binding.validate()?;
         self.transfer_amount.validate()?;
         self.recipient_output.validate_public_binding()?;
-        let lineage_roots =
-            validate_kagemusha_recursive_spend_topup_anchor_refs_v2(&self.topup_anchor_refs)?;
+        let lineage_roots = validate_anchor_refs(&self.topup_anchor_refs)?;
         if self.inputs.is_empty()
             || self.inputs.len() > KAGEMUSHA_RECURSIVE_SPEND_MAX_INPUTS_V2
             || self.asset_scale != self.transfer_amount.scale
@@ -10053,7 +9624,7 @@ impl KagemushaRecursiveSpendSplitIntentV4 {
         let mut consumed_material = std::collections::BTreeSet::new();
         for input in &self.inputs {
             input.input_note.validate_public_binding()?;
-            validate_kagemusha_recursive_spend_branch_claims_v2(&input.branch_claims)?;
+            validate_branch_claims(&input.branch_claims)?;
             if input.bundle_digest == [0; 32]
                 || previous_digest.is_some_and(|previous| previous >= input.bundle_digest)
                 || input.input_note.chain_id != self.chain_id
@@ -10066,16 +9637,12 @@ impl KagemushaRecursiveSpendSplitIntentV4 {
                 || !consumed_material.insert(input.input_note.note_commitment)
                 || !consumed_material.insert(input.input_note.spend_nullifier)
             {
-                return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "split.v4.inputs",
-                });
+                return Err(invalid_proof("split.v4.inputs"));
             }
             previous_digest = Some(input.bundle_digest);
             input_total = input_total
                 .checked_add(input.input_note.amount.atomic_units)
-                .ok_or(KagemushaValidationError::InvalidRecursiveSpendNote {
-                    field: "split.v4.input_amount",
-                })?;
+                .ok_or(invalid_note("split.v4.input_amount"))?;
             actual_roots.extend(
                 input
                     .branch_claims
@@ -10086,9 +9653,7 @@ impl KagemushaRecursiveSpendSplitIntentV4 {
         actual_roots.sort_unstable();
         actual_roots.dedup();
         if actual_roots != lineage_roots {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "split.v4.topup_anchor_refs",
-            });
+            return Err(invalid_proof("split.v4.topup_anchor_refs"));
         }
         let output_total = self
             .change_output
@@ -10105,13 +9670,9 @@ impl KagemushaRecursiveSpendSplitIntentV4 {
                     .atomic_units
                     .checked_add(change.amount.atomic_units)
             })
-            .ok_or(KagemushaValidationError::InvalidRecursiveSpendNote {
-                field: "split.v4.change_output",
-            })?;
+            .ok_or(invalid_note("split.v4.change_output"))?;
         if output_total != input_total {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendNote {
-                field: "split.v4.conservation",
-            });
+            return Err(invalid_note("split.v4.conservation"));
         }
         let mut output_material = vec![
             self.recipient_output.note_commitment,
@@ -10130,9 +9691,7 @@ impl KagemushaRecursiveSpendSplitIntentV4 {
                 .len()
                 != output_material.len()
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendNote {
-                field: "split.v4.output_material",
-            });
+            return Err(invalid_note("split.v4.output_material"));
         }
         Ok(())
     }
@@ -10148,9 +9707,7 @@ impl KagemushaRecursiveSpendSplitIntentV4 {
             sum.checked_add(input.input_note.amount.atomic_units)
         });
         KagemushaScaledAmountV2::new(
-            atomic_units.ok_or(KagemushaValidationError::InvalidRecursiveSpendNote {
-                field: "split.v4.input_amount",
-            })?,
+            atomic_units.ok_or(invalid_note("split.v4.input_amount"))?,
             self.asset_scale,
         )
     }
@@ -10192,7 +9749,7 @@ impl KagemushaRecursiveSpendSplitIntentV4 {
             .map(|claim| claim.child(branch, binding))
             .collect::<Result<Vec<_>, _>>()?;
         claims.sort_unstable_by_key(|claim| claim.path);
-        validate_kagemusha_recursive_spend_branch_claims_v2(&claims)?;
+        validate_branch_claims(&claims)?;
         Ok(claims)
     }
 }
@@ -10205,7 +9762,7 @@ impl KagemushaRecursiveSpendRedemptionIntentV4 {
     /// Returns [`KagemushaValidationError`] when a required structure, bound, authorization, or contextual binding is invalid.
     pub fn validate_public_binding(&self) -> Result<(), KagemushaValidationError> {
         self.input_note.validate_public_binding()?;
-        validate_kagemusha_recursive_spend_branch_claims_v2(&self.parent_branch_claims)?;
+        validate_branch_claims(&self.parent_branch_claims)?;
         self.public_amount.validate()?;
         if self.input_note.chain_id != self.chain_id {
             return Err(KagemushaValidationError::RecursiveSpendChainMismatch);
@@ -10213,9 +9770,7 @@ impl KagemushaRecursiveSpendRedemptionIntentV4 {
         if self.input_note.asset != self.asset {
             return Err(KagemushaValidationError::RecursiveSpendAssetMismatch);
         }
-        let expected_lineage_roots = validate_kagemusha_recursive_spend_topup_anchor_refs_v2(
-            &self.parent_topup_anchor_refs,
-        )?;
+        let expected_lineage_roots = validate_anchor_refs(&self.parent_topup_anchor_refs)?;
         let mut actual_lineage_roots = self
             .parent_branch_claims
             .iter()
@@ -10234,9 +9789,7 @@ impl KagemushaRecursiveSpendRedemptionIntentV4 {
             || self.unshield_public_inputs_digest == [0; 32]
             || self.unshield_public_inputs_digest != self.unshield_public_inputs.digest()?
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "redemption.v4",
-            });
+            return Err(invalid_proof("redemption.v4"));
         }
         let zero = [0_u8; 32];
         if self.unshield_public_inputs.input_commitment_0 != self.input_note.note_commitment
@@ -10249,9 +9802,7 @@ impl KagemushaRecursiveSpendRedemptionIntentV4 {
             || self.unshield_public_inputs.asset_tag == zero
             || self.unshield_public_inputs.chain_tag == zero
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "redemption.v4.unshield_public_inputs",
-            });
+            return Err(invalid_proof("redemption.v4.unshield_public_inputs"));
         }
         let input_amount = self.input_note.amount.atomic_units;
         match (&self.change_output, &self.change_artifact_binding) {
@@ -10282,15 +9833,11 @@ impl KagemushaRecursiveSpendRedemptionIntentV4 {
                                 || *value == self.input_note.spend_nullifier
                         })
                 {
-                    return Err(KagemushaValidationError::InvalidRecursiveSpendNote {
-                        field: "redemption.v4.change_output",
-                    });
+                    return Err(invalid_note("redemption.v4.change_output"));
                 }
             }
             _ => {
-                return Err(KagemushaValidationError::InvalidRecursiveSpendNote {
-                    field: "redemption.v4.change_output",
-                });
+                return Err(invalid_note("redemption.v4.change_output"));
             }
         }
         Ok(())
@@ -10319,9 +9866,7 @@ impl KagemushaRecursiveSpendRedemptionIntentV4 {
     ) -> Result<Vec<KagemushaRecursiveSpendBranchClaimV2>, KagemushaValidationError> {
         self.validate_public_binding()?;
         if self.change_output.is_none() || self.change_artifact_binding.is_none() {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendNote {
-                field: "redemption.v4.change_output",
-            });
+            return Err(invalid_note("redemption.v4.change_output"));
         }
         let binding = self.binding_digest()?;
         let mut claims = self
@@ -10330,7 +9875,7 @@ impl KagemushaRecursiveSpendRedemptionIntentV4 {
             .map(|claim| claim.child(KagemushaRecursiveSpendBranchV2::Change, binding))
             .collect::<Result<Vec<_>, _>>()?;
         claims.sort_unstable_by_key(|claim| claim.path);
-        validate_kagemusha_recursive_spend_branch_claims_v2(&claims)?;
+        validate_branch_claims(&claims)?;
         Ok(claims)
     }
 }
@@ -10348,10 +9893,11 @@ impl KagemushaRecursiveSpendPublicStatementV4 {
             KagemushaPastaCycleParityV1::StepEq,
             self.artifact_binding.manifest_sha256,
         );
-        validate_kagemusha_root("final_root.v4", self.final_root)?;
-        let lineage_roots =
-            validate_kagemusha_recursive_spend_topup_anchor_refs_v2(&self.topup_anchor_refs)?;
-        validate_kagemusha_recursive_spend_branch_claims_v2(&self.branch_claims)?;
+        if self.final_root == [0; Hash::LENGTH] {
+            return Err(invalid_proof("final_root.v4"));
+        }
+        let lineage_roots = validate_anchor_refs(&self.topup_anchor_refs)?;
+        validate_branch_claims(&self.branch_claims)?;
         let mut claim_roots = self
             .branch_claims
             .iter()
@@ -10369,9 +9915,7 @@ impl KagemushaRecursiveSpendPublicStatementV4 {
             || claim_roots != lineage_roots
             || self.verifier_key_id != expected_verifier_key_id
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "public_statement.v4",
-            });
+            return Err(invalid_proof("public_statement.v4"));
         }
         match &self.transition {
             None if self.proof_step_count == 1 && self.peer_hop_count == 0 => {}
@@ -10393,9 +9937,7 @@ impl KagemushaRecursiveSpendPublicStatementV4 {
                         == Some(self.proof_step_count)
                     && self.peer_hop_count == transition.parent_peer_hop_count => {}
             _ => {
-                return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "public_statement.v4.transition",
-                });
+                return Err(invalid_proof("public_statement.v4.transition"));
             }
         }
         Ok(())
@@ -10421,39 +9963,39 @@ mod kagemusha_v4_lifecycle_domain_tests {
 
     #[test]
     fn abi21_lifecycle_digest_domains_are_distinct_from_v2() {
-        let v4 = [
-            KAGEMUSHA_TOPUP_PAYLOAD_DIGEST_DOMAIN_V4,
-            KAGEMUSHA_TOPUP_ANCHOR_DIGEST_DOMAIN_V4,
-            KAGEMUSHA_RECURSIVE_SPEND_SPLIT_BINDING_DIGEST_DOMAIN_V4,
-            KAGEMUSHA_REDEMPTION_TRANSITION_DIGEST_DOMAIN_V4,
-            KAGEMUSHA_RECURSIVE_SPEND_PUBLIC_STATEMENT_DIGEST_DOMAIN_V4,
+        let domains = [
+            (
+                KAGEMUSHA_TOPUP_PAYLOAD_DIGEST_DOMAIN_V4,
+                KAGEMUSHA_TOPUP_PAYLOAD_DIGEST_DOMAIN_V2,
+            ),
+            (
+                KAGEMUSHA_TOPUP_ANCHOR_DIGEST_DOMAIN_V4,
+                KAGEMUSHA_TOPUP_ANCHOR_DIGEST_DOMAIN_V2,
+            ),
+            (
+                KAGEMUSHA_RECURSIVE_SPEND_SPLIT_BINDING_DIGEST_DOMAIN_V4,
+                KAGEMUSHA_RECURSIVE_SPEND_SPLIT_BINDING_DIGEST_DOMAIN_V2,
+            ),
+            (
+                KAGEMUSHA_REDEMPTION_TRANSITION_DIGEST_DOMAIN_V4,
+                KAGEMUSHA_REDEMPTION_TRANSITION_DIGEST_DOMAIN_V2,
+            ),
+            (
+                KAGEMUSHA_RECURSIVE_SPEND_PUBLIC_STATEMENT_DIGEST_DOMAIN_V4,
+                KAGEMUSHA_RECURSIVE_SPEND_PUBLIC_STATEMENT_DIGEST_DOMAIN_V2,
+            ),
         ];
         assert_eq!(
-            v4.into_iter()
+            domains
+                .iter()
+                .map(|(v4, _)| v4)
                 .collect::<std::collections::BTreeSet<_>>()
                 .len(),
-            v4.len()
+            domains.len()
         );
-        assert_ne!(
-            KAGEMUSHA_TOPUP_PAYLOAD_DIGEST_DOMAIN_V4,
-            KAGEMUSHA_TOPUP_PAYLOAD_DIGEST_DOMAIN_V2
-        );
-        assert_ne!(
-            KAGEMUSHA_TOPUP_ANCHOR_DIGEST_DOMAIN_V4,
-            KAGEMUSHA_TOPUP_ANCHOR_DIGEST_DOMAIN_V2
-        );
-        assert_ne!(
-            KAGEMUSHA_RECURSIVE_SPEND_SPLIT_BINDING_DIGEST_DOMAIN_V4,
-            KAGEMUSHA_RECURSIVE_SPEND_SPLIT_BINDING_DIGEST_DOMAIN_V2
-        );
-        assert_ne!(
-            KAGEMUSHA_REDEMPTION_TRANSITION_DIGEST_DOMAIN_V4,
-            KAGEMUSHA_REDEMPTION_TRANSITION_DIGEST_DOMAIN_V2
-        );
-        assert_ne!(
-            KAGEMUSHA_RECURSIVE_SPEND_PUBLIC_STATEMENT_DIGEST_DOMAIN_V4,
-            KAGEMUSHA_RECURSIVE_SPEND_PUBLIC_STATEMENT_DIGEST_DOMAIN_V2
-        );
+        for (v4, v2) in domains {
+            assert_ne!(v4, v2);
+        }
     }
 
     #[test]
@@ -10466,27 +10008,17 @@ mod kagemusha_v4_lifecycle_domain_tests {
 
         let mut equal = limbs;
         equal[..8].copy_from_slice(&KAGEMUSHA_RECURSIVE_SPEND_OPERATION_FP_MODULUS_U32_LE_V4);
-        assert!(
-            KagemushaRecursiveSpendOperationVectorV4 { limbs: equal }
-                .validate()
-                .is_err()
-        );
-
         let mut greater = equal;
         greater[0] = greater[0].saturating_add(1);
-        assert!(
-            KagemushaRecursiveSpendOperationVectorV4 { limbs: greater }
-                .validate()
-                .is_err()
-        );
-
         let mut high_limb = limbs;
         high_limb[7] = 0x4000_0001;
-        assert!(
-            KagemushaRecursiveSpendOperationVectorV4 { limbs: high_limb }
-                .validate()
-                .is_err()
-        );
+        for invalid in [equal, greater, high_limb] {
+            assert!(
+                KagemushaRecursiveSpendOperationVectorV4 { limbs: invalid }
+                    .validate()
+                    .is_err()
+            );
+        }
 
         let mut below_by_high_limb = limbs;
         below_by_high_limb[..7].fill(u32::MAX);
@@ -10559,7 +10091,7 @@ pub const KAGEMUSHA_REDEEM_BUILD_RESULT_CANONICAL_DECODE_FIXED_ALLOCATION_ALLOWA
     + 1024 * 1024;
 const KAGEMUSHA_RECURSIVE_SPEND_REDEEM_DECODE_MAX_NESTING_DEPTH_V4: usize = 64;
 
-fn canonical_kagemusha_archive_payload_v4<T: norito::NoritoSerialize>(
+fn canonical_archive_payload<T: norito::NoritoSerialize>(
     frame: &[u8],
 ) -> Result<&[u8], norito::Error> {
     let header = norito::core::Header::read(std::io::Cursor::new(frame))?;
@@ -10635,11 +10167,11 @@ fn canonical_kagemusha_compact_field_v4(
     Err(norito::Error::LengthMismatch)
 }
 
-fn preflight_kagemusha_unshield_proof_archive_v4<T: norito::NoritoSerialize>(
+fn preflight_unshield_proof_archive<T: norito::NoritoSerialize>(
     frame: &[u8],
     field_path: &[usize],
 ) -> Result<(), norito::Error> {
-    let mut field = canonical_kagemusha_archive_payload_v4::<T>(frame)?;
+    let mut field = canonical_archive_payload::<T>(frame)?;
     for &index in field_path {
         field = canonical_kagemusha_compact_field_v4(field, index)?;
     }
@@ -10672,10 +10204,7 @@ fn preflight_kagemusha_unshield_proof_archive_v4<T: norito::NoritoSerialize>(
 /// error when the archive cannot be safely classified or the proof exceeds the
 /// ABI-21 limit.
 pub fn preflight_kagemusha_redeem_request_archive_v4(frame: &[u8]) -> Result<(), norito::Error> {
-    preflight_kagemusha_unshield_proof_archive_v4::<KagemushaRecursiveSpendRedeemRequestV4>(
-        frame,
-        &[4, 1, 1],
-    )
+    preflight_unshield_proof_archive::<KagemushaRecursiveSpendRedeemRequestV4>(frame, &[4, 1, 1])
 }
 
 /// Reject an oversized unshield proof in canonical unsigned redemption fields
@@ -10687,10 +10216,7 @@ pub fn preflight_kagemusha_redeem_request_archive_v4(frame: &[u8]) -> Result<(),
 /// error when the archive cannot be safely classified or the proof exceeds the
 /// ABI-21 limit.
 pub fn preflight_kagemusha_redeem_unsigned_archive_v4(frame: &[u8]) -> Result<(), norito::Error> {
-    preflight_kagemusha_unshield_proof_archive_v4::<KagemushaRecursiveSpendRedeemUnsignedV4>(
-        frame,
-        &[4, 1, 1],
-    )
+    preflight_unshield_proof_archive::<KagemushaRecursiveSpendRedeemUnsignedV4>(frame, &[4, 1, 1])
 }
 
 /// Reject an oversized nested unshield proof in a canonical redemption-build
@@ -10704,13 +10230,13 @@ pub fn preflight_kagemusha_redeem_unsigned_archive_v4(frame: &[u8]) -> Result<()
 pub fn preflight_kagemusha_redeem_build_result_archive_v4(
     frame: &[u8],
 ) -> Result<(), norito::Error> {
-    preflight_kagemusha_unshield_proof_archive_v4::<KagemushaRecursiveSpendRedeemBuildResultV4>(
+    preflight_unshield_proof_archive::<KagemushaRecursiveSpendRedeemBuildResultV4>(
         frame,
         &[0, 4, 1, 1],
     )
 }
 
-fn kagemusha_recursive_spend_redeem_decode_limits_v4(encoded_len: usize) -> norito::DecodeLimits {
+fn redeem_decode_limits(encoded_len: usize) -> norito::DecodeLimits {
     // The canonical wire preflight enforces the unshield cap before Vec
     // reconstruction. The fourfold base covers decoded structures and ordinary
     // collection storage; the fixed allowance covers the bounded unshield,
@@ -10767,9 +10293,7 @@ impl KagemushaRecursiveSpendOperationVectorV4 {
     /// Returns [`KagemushaValidationError`] when a required structure, bound, authorization, or contextual binding is invalid.
     pub fn validate(&self) -> Result<(), KagemushaValidationError> {
         if self.limbs.iter().all(|limb| *limb == 0) {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "operation_vector.v4",
-            });
+            return Err(invalid_proof("operation_vector.v4"));
         }
         for field in self.limbs.chunks_exact(8) {
             let is_less = (0..8).rev().find_map(|index| {
@@ -10778,9 +10302,7 @@ impl KagemushaRecursiveSpendOperationVectorV4 {
                 (actual != modulus).then_some(actual < modulus)
             });
             if is_less != Some(true) {
-                return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "operation_vector.v4.canonical_field",
-                });
+                return Err(invalid_proof("operation_vector.v4.canonical_field"));
             }
         }
         Ok(())
@@ -10804,17 +10326,13 @@ impl KagemushaRecursiveSpendBundleV4 {
             || envelope.artifact_generation != self.statement.artifact_binding.generation
             || envelope.manifest_sha256 != self.statement.artifact_binding.manifest_sha256
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "recursive_proof.v4",
-            });
+            return Err(invalid_proof("recursive_proof.v4"));
         }
         let encoded_len = norito::encode_canonical(self)?.len();
-        if encoded_len > KAGEMUSHA_RECURSIVE_SPEND_MAX_PEER_ARCHIVE_BYTES_V4 {
-            return Err(KagemushaValidationError::EncodedSizeExceeded {
-                actual: encoded_len,
-                max: KAGEMUSHA_RECURSIVE_SPEND_MAX_PEER_ARCHIVE_BYTES_V4,
-            });
-        }
+        ensure_encoded_size(
+            encoded_len,
+            KAGEMUSHA_RECURSIVE_SPEND_MAX_PEER_ARCHIVE_BYTES_V4,
+        )?;
         Ok(())
     }
 
@@ -10887,11 +10405,10 @@ impl KagemushaRecursiveSpendInitResultV4 {
             || self.bundle.statement.asset_scale != anchor.asset_scale
             || self.bundle.statement.final_root != anchor.finalized_root
             || self.bundle.statement.next_zero_leaf_index
-                != anchor.shield_leaf_index.checked_add(1).ok_or(
-                    KagemushaValidationError::InvalidRecursiveSpendProof {
-                        field: "init_result.v4.next_zero_leaf_index",
-                    },
-                )?
+                != anchor
+                    .shield_leaf_index
+                    .checked_add(1)
+                    .ok_or(invalid_proof("init_result.v4.next_zero_leaf_index"))?
             || self.bundle.statement.topup_anchor_refs != vec![anchor.compact_ref()?]
             || self.bundle.statement.proof_step_count != 1
             || self.bundle.statement.peer_hop_count != 0
@@ -10902,9 +10419,7 @@ impl KagemushaRecursiveSpendInitResultV4 {
             || self.bundle.statement.transition.is_some()
             || self.bundle.statement.artifact_binding != request.artifact_binding
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "init_result.v4",
-            });
+            return Err(invalid_proof("init_result.v4"));
         }
         Ok(())
     }
@@ -10940,16 +10455,12 @@ impl KagemushaRecursiveSpendAppendRequestV4 {
                 .is_none_or(|commitment| commitment == [0; 32])
             || self.confidential_transfer_proof.lane_privacy.is_some()
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "append_request.v4",
-            });
+            return Err(invalid_proof("append_request.v4"));
         }
         let expected_next_zero_leaf_index = self
             .previous_inputs
             .first()
-            .ok_or(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "append_request.v4.previous_inputs",
-            })?
+            .ok_or(invalid_proof("append_request.v4.previous_inputs"))?
             .previous_bundle
             .statement
             .next_zero_leaf_index;
@@ -10968,9 +10479,7 @@ impl KagemushaRecursiveSpendAppendRequestV4 {
                 || statement.next_zero_leaf_index != expected_next_zero_leaf_index
                 || statement.artifact_binding != self.split.output_artifact_binding
             {
-                return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "append_request.v4.previous_inputs",
-                });
+                return Err(invalid_proof("append_request.v4.previous_inputs"));
             }
         }
         let merged = KagemushaRecursiveSpendTopUpProvenanceV4::merge_for_append_inputs(
@@ -10978,9 +10487,7 @@ impl KagemushaRecursiveSpendAppendRequestV4 {
             self.block_height,
         )?;
         if merged.anchor_refs()? != self.split.topup_anchor_refs {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "append_request.v4.topup_provenance",
-            });
+            return Err(invalid_proof("append_request.v4.topup_provenance"));
         }
         Ok(())
     }
@@ -11001,28 +10508,23 @@ impl KagemushaRecursiveSpendSplitIntentV4 {
         bundle.validate_public_binding()?;
         let expected_note = match branch {
             KagemushaRecursiveSpendBranchV2::Recipient => &self.recipient_output,
-            KagemushaRecursiveSpendBranchV2::Change => self.change_output.as_ref().ok_or(
-                KagemushaValidationError::InvalidRecursiveSpendNote {
-                    field: "split.v4.change_output",
-                },
-            )?,
+            KagemushaRecursiveSpendBranchV2::Change => self
+                .change_output
+                .as_ref()
+                .ok_or(invalid_note("split.v4.change_output"))?,
         };
         let parent_max_proof_step_count = self
             .inputs
             .iter()
             .map(|input| input.proof_step_count)
             .max()
-            .ok_or(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "split.v4.inputs",
-            })?;
+            .ok_or(invalid_proof("split.v4.inputs"))?;
         let parent_max_peer_hop_count = self
             .inputs
             .iter()
             .map(|input| input.peer_hop_count)
             .max()
-            .ok_or(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "split.v4.inputs",
-            })?;
+            .ok_or(invalid_proof("split.v4.inputs"))?;
         let expected_transition = KagemushaRecursiveSpendTransitionV4::PeerSplit(
             KagemushaRecursiveSpendPeerSplitTransitionV4 {
                 binding_digest: self.binding_digest()?,
@@ -11043,9 +10545,7 @@ impl KagemushaRecursiveSpendSplitIntentV4 {
             || statement.artifact_binding != self.output_artifact_binding
             || statement.transition.as_ref() != Some(&expected_transition)
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "split.v4.output_bundle",
-            });
+            return Err(invalid_proof("split.v4.output_bundle"));
         }
         Ok(())
     }
@@ -11060,9 +10560,7 @@ impl KagemushaRecursiveSpendSplitResultV4 {
     pub fn validate_public_binding(&self) -> Result<(), KagemushaValidationError> {
         self.split.validate_public_binding()?;
         if self.split_binding_digest != self.split.binding_digest()? {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "split_binding_digest.v4",
-            });
+            return Err(invalid_proof("split_binding_digest.v4"));
         }
         self.split.validate_output_bundle(
             &self.recipient_bundle,
@@ -11106,15 +10604,11 @@ impl KagemushaRecursiveSpendSplitResultV4 {
                         })
                     })
                 {
-                    return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                        field: "split_result.v4.branch_lineage",
-                    });
+                    return Err(invalid_proof("split_result.v4.branch_lineage"));
                 }
                 Ok(())
             }
-            _ => Err(KagemushaValidationError::InvalidRecursiveSpendNote {
-                field: "split_result.v4.change_bundle",
-            }),
+            _ => Err(invalid_note("split_result.v4.change_bundle")),
         }
     }
 }
@@ -11150,14 +10644,10 @@ impl KagemushaRecursiveSpendPeerPaymentV4 {
         let Some(KagemushaRecursiveSpendTransitionV4::PeerSplit(transition)) =
             self.recipient_bundle.statement.transition.as_ref()
         else {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "peer_payment.v4.transition",
-            });
+            return Err(invalid_proof("peer_payment.v4.transition"));
         };
         if transition.branch != KagemushaRecursiveSpendBranchV2::Recipient {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "peer_payment.v4.binding",
-            });
+            return Err(invalid_proof("peer_payment.v4.binding"));
         }
         Ok(transition)
     }
@@ -11192,17 +10682,13 @@ impl KagemushaRecursiveSpendPeerPaymentV4 {
         self.topup_provenance
             .validate_for_bundle(&self.recipient_bundle)?;
         if transition.operation_id == [0; 32] || transition.recipient_request_digest == [0; 32] {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "peer_payment.v4.binding",
-            });
+            return Err(invalid_proof("peer_payment.v4.binding"));
         }
         let encoded_len = norito::encode_canonical(self)?.len();
-        if encoded_len > KAGEMUSHA_RECURSIVE_SPEND_MAX_PEER_ARCHIVE_BYTES_V4 {
-            return Err(KagemushaValidationError::EncodedSizeExceeded {
-                max: KAGEMUSHA_RECURSIVE_SPEND_MAX_PEER_ARCHIVE_BYTES_V4,
-                actual: encoded_len,
-            });
-        }
+        ensure_encoded_size(
+            encoded_len,
+            KAGEMUSHA_RECURSIVE_SPEND_MAX_PEER_ARCHIVE_BYTES_V4,
+        )?;
         Ok(())
     }
 }
@@ -11227,9 +10713,7 @@ impl KagemushaRecursiveSpendTopUpFinalityEvidenceV4 {
             || self.topup_finality_proof.commit_qc.height_context.height
                 != self.topup_anchor.finalized_height
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_provenance.v4.evidence",
-            });
+            return Err(invalid_proof("topup_provenance.v4.evidence"));
         }
         Ok(())
     }
@@ -11247,18 +10731,14 @@ impl KagemushaRecursiveSpendTopUpFinalityEvidenceV4 {
             || evidence.len() != expected_refs.len()
             || evidence.len() > KAGEMUSHA_RECURSIVE_SPEND_MAX_INPUTS_V2
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_provenance.v4.evidence_count",
-            });
+            return Err(invalid_proof("topup_provenance.v4.evidence_count"));
         }
         let mut seen = std::collections::BTreeSet::new();
         for (evidence, expected_ref) in evidence.iter().zip(expected_refs) {
             evidence.validate_public_binding()?;
             let actual_ref = evidence.topup_anchor.compact_ref()?;
             if actual_ref != *expected_ref || !seen.insert(actual_ref) {
-                return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "topup_provenance.v4.evidence_order",
-                });
+                return Err(invalid_proof("topup_provenance.v4.evidence_order"));
             }
         }
         Ok(())
@@ -11292,9 +10772,7 @@ impl KagemushaRecursiveSpendTopUpProvenanceV4 {
             || self.topup_finality_roster_artifact.artifact_generation
                 != statement.artifact_binding.generation
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_provenance.v4",
-            });
+            return Err(invalid_proof("topup_provenance.v4"));
         }
         KagemushaRecursiveSpendTopUpFinalityEvidenceV4::validate_ordered_set(
             &self.topup_finality_evidence,
@@ -11317,20 +10795,14 @@ impl KagemushaRecursiveSpendTopUpProvenanceV4 {
                 || !finality_height_matches_anchor
                 || height_context.mode != window.consensus_mode
             {
-                return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "topup_provenance.v4.evidence_binding",
-                });
+                return Err(invalid_proof("topup_provenance.v4.evidence_binding"));
             }
             anchored_total = anchored_total
                 .checked_add(anchor.amount.atomic_units)
-                .ok_or(KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "topup_provenance.v4.amount",
-                })?;
+                .ok_or(invalid_proof("topup_provenance.v4.amount"))?;
         }
         if anchored_total < statement.current_note.amount.atomic_units {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "topup_provenance.v4.amount",
-            });
+            return Err(invalid_proof("topup_provenance.v4.amount"));
         }
         Ok(())
     }
@@ -11370,34 +10842,28 @@ impl KagemushaRecursiveSpendTopUpProvenanceV4 {
             || inputs.is_empty()
             || inputs.len() > KAGEMUSHA_RECURSIVE_SPEND_MAX_INPUTS_V2
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "append_request.v4.topup_provenance_count",
-            });
+            return Err(invalid_proof("append_request.v4.topup_provenance_count"));
         }
         let roster = inputs[0].1.topup_finality_roster_artifact.clone();
         let mut merged = std::collections::BTreeMap::new();
         for (statement, provenance) in inputs {
             provenance.validate_for_statement_at_height(statement, Some(block_height))?;
             if provenance.topup_finality_roster_artifact != roster {
-                return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                    field: "append_request.v4.topup_provenance_roster",
-                });
+                return Err(invalid_proof("append_request.v4.topup_provenance_roster"));
             }
             for evidence in &provenance.topup_finality_evidence {
                 let anchor_ref = evidence.topup_anchor.compact_ref()?;
                 if let Some(previous) = merged.insert(anchor_ref, evidence.clone())
                     && previous != *evidence
                 {
-                    return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                        field: "append_request.v4.topup_provenance_conflict",
-                    });
+                    return Err(invalid_proof("append_request.v4.topup_provenance_conflict"));
                 }
             }
         }
         if merged.is_empty() || merged.len() > KAGEMUSHA_RECURSIVE_SPEND_MAX_INPUTS_V2 {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "append_request.v4.topup_provenance_inventory",
-            });
+            return Err(invalid_proof(
+                "append_request.v4.topup_provenance_inventory",
+            ));
         }
         let provenance = Self {
             topup_finality_roster_artifact: roster,
@@ -11411,9 +10877,9 @@ impl KagemushaRecursiveSpendTopUpProvenanceV4 {
                 .into_iter()
                 .collect::<Vec<_>>()
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "append_request.v4.topup_provenance_inventory",
-            });
+            return Err(invalid_proof(
+                "append_request.v4.topup_provenance_inventory",
+            ));
         }
         Ok(provenance)
     }
@@ -11652,6 +11118,15 @@ mod kagemusha_v4_topup_provenance_tests {
         );
     }
 
+    fn rejects_statement(fixture: &Fixture, statement: &KagemushaRecursiveSpendPublicStatementV4) {
+        assert!(
+            fixture
+                .provenance
+                .validate_for_statement_at_height(statement, Some(50))
+                .is_err()
+        );
+    }
+
     #[test]
     fn provenance_rejects_zero_many_duplicate_reordered_and_wrong_refs() {
         let fixture = fixture_with_seeds(&[0x11, 0x21]);
@@ -11707,45 +11182,22 @@ mod kagemusha_v4_topup_provenance_tests {
     #[test]
     fn provenance_rejects_wrong_context_binding_window_height_qc_and_size() {
         let fixture = fixture_with_seeds(&[0x31]);
-
-        let mut wrong_chain = fixture.statement.clone();
-        wrong_chain.chain_id = ChainId::from("wrong-chain");
-        assert!(
-            fixture
-                .provenance
-                .validate_for_statement_at_height(&wrong_chain, Some(50))
-                .is_err()
-        );
-
-        let mut wrong_asset = fixture.statement.clone();
-        wrong_asset.asset = AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").expect("test domain"),
-            "wrong".parse().expect("test asset name"),
-        );
-        assert!(
-            fixture
-                .provenance
-                .validate_for_statement_at_height(&wrong_asset, Some(50))
-                .is_err()
-        );
-
-        let mut wrong_scale = fixture.statement.clone();
-        wrong_scale.asset_scale = 3;
-        assert!(
-            fixture
-                .provenance
-                .validate_for_statement_at_height(&wrong_scale, Some(50))
-                .is_err()
-        );
-
-        let mut wrong_binding = fixture.statement.clone();
-        wrong_binding.artifact_binding.manifest_sha256[0] ^= 1;
-        assert!(
-            fixture
-                .provenance
-                .validate_for_statement_at_height(&wrong_binding, Some(50))
-                .is_err()
-        );
+        let statement_mutations: [fn(&mut KagemushaRecursiveSpendPublicStatementV4); 4] = [
+            |value| value.chain_id = ChainId::from("wrong-chain"),
+            |value| {
+                value.asset = AssetDefinitionId::new(
+                    DomainId::try_new("wonderland", "universal").expect("test domain"),
+                    "wrong".parse().expect("test asset name"),
+                );
+            },
+            |value| value.asset_scale = 3,
+            |value| value.artifact_binding.manifest_sha256[0] ^= 1,
+        ];
+        for mutate in statement_mutations {
+            let mut statement = fixture.statement.clone();
+            mutate(&mut statement);
+            rejects_statement(&fixture, &statement);
+        }
 
         let mut wrong_generation = fixture.provenance.clone();
         wrong_generation
@@ -11895,33 +11347,25 @@ impl KagemushaRecursiveSpendVerifyRequestV4 {
             || self.recipient_request.amount.scale != statement.asset_scale
             || statement.current_note != self.recipient_request.recipient_output
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "verify_request.v4",
-            });
+            return Err(invalid_proof("verify_request.v4"));
         }
         self.topup_provenance
             .validate_for_bundle_at(&self.bundle, self.block_height)?;
         let Some(KagemushaRecursiveSpendTransitionV4::PeerSplit(transition)) =
             statement.transition.as_ref()
         else {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "verify_request.v4.transition",
-            });
+            return Err(invalid_proof("verify_request.v4.transition"));
         };
         if transition.branch != KagemushaRecursiveSpendBranchV2::Recipient
             || transition.recipient_request_digest != self.recipient_request.digest()?
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "verify_request.v4.recipient_binding",
-            });
+            return Err(invalid_proof("verify_request.v4.recipient_binding"));
         }
         let encoded_len = norito::encode_canonical(self)?.len();
-        if encoded_len > KAGEMUSHA_RECURSIVE_SPEND_VERIFY_REQUEST_MAX_BYTES_V4 {
-            return Err(KagemushaValidationError::EncodedSizeExceeded {
-                actual: encoded_len,
-                max: KAGEMUSHA_RECURSIVE_SPEND_VERIFY_REQUEST_MAX_BYTES_V4,
-            });
-        }
+        ensure_encoded_size(
+            encoded_len,
+            KAGEMUSHA_RECURSIVE_SPEND_VERIFY_REQUEST_MAX_BYTES_V4,
+        )?;
         Ok(())
     }
 
@@ -11954,7 +11398,7 @@ impl KagemushaRecursiveSpendVerifyResultV4 {
             KagemushaPastaCycleParityV1::StepEq,
             self.summary.artifact_binding.manifest_sha256,
         );
-        validate_kagemusha_recursive_spend_branch_claims_v2(&self.summary.branch_claims)?;
+        validate_branch_claims(&self.summary.branch_claims)?;
         let activation_window_valid = matches!(
             (self.verifier_activation_height, self.verifier_withdraw_height),
             (Some(activation), Some(withdrawal))
@@ -11977,9 +11421,7 @@ impl KagemushaRecursiveSpendVerifyResultV4 {
             || self.summary.verifier_key_id != self.verifier_key_id
             || self.verifier_key_id != expected_verifier_key_id
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "verify_result.v4",
-            });
+            return Err(invalid_proof("verify_result.v4"));
         }
         Ok(())
     }
@@ -11995,7 +11437,7 @@ impl KagemushaRecursiveSpendRedeemBuildRequestV4 {
         self.bundle.validate_public_binding()?;
         self.redemption.validate_public_binding()?;
         self.public_amount.validate()?;
-        validate_kagemusha_redeem_proof_attachment_v2(&self.unshield_proof)?;
+        validate_redeem_proof(&self.unshield_proof)?;
         let statement = &self.bundle.statement;
         if self.block_height == 0
             || self.operation_id == [0; 32]
@@ -12012,9 +11454,7 @@ impl KagemushaRecursiveSpendRedeemBuildRequestV4 {
             || self.redemption.parent_proof_step_count != statement.proof_step_count
             || self.redemption.parent_peer_hop_count != statement.peer_hop_count
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "redeem_build_request.v4",
-            });
+            return Err(invalid_proof("redeem_build_request.v4"));
         }
         match (
             &self.redemption.change_output,
@@ -12022,9 +11462,7 @@ impl KagemushaRecursiveSpendRedeemBuildRequestV4 {
         ) {
             (None, None) => Ok(()),
             (Some(_), Some(binding)) if binding == &statement.artifact_binding => Ok(()),
-            _ => Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "redeem_build_request.v4.change",
-            }),
+            _ => Err(invalid_proof("redeem_build_request.v4.change")),
         }
     }
 }
@@ -12044,32 +11482,26 @@ impl KagemushaRecursiveSpendRedeemChangeBranchV4 {
         redemption.validate_public_binding()?;
         self.output.validate_public_binding()?;
         self.bundle.validate_public_binding()?;
-        let expected_output = redemption.change_output.as_ref().ok_or(
-            KagemushaValidationError::InvalidRecursiveSpendNote {
-                field: "offline_change.v4",
-            },
-        )?;
-        let expected_binding = redemption.change_artifact_binding.as_ref().ok_or(
-            KagemushaValidationError::InvalidRecursiveSpendNote {
-                field: "offline_change.v4",
-            },
-        )?;
+        let expected_output = redemption
+            .change_output
+            .as_ref()
+            .ok_or(invalid_note("offline_change.v4"))?;
+        let expected_binding = redemption
+            .change_artifact_binding
+            .as_ref()
+            .ok_or(invalid_note("offline_change.v4"))?;
         let expected_claims = redemption.change_branch_claims()?;
         if &self.output != expected_output
             || self.branch_claims != expected_claims
             || self.bundle.statement.current_note != self.output
             || self.bundle.statement.branch_claims != self.branch_claims
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendNote {
-                field: "offline_change.v4.branch",
-            });
+            return Err(invalid_note("offline_change.v4.branch"));
         }
         let Some(KagemushaRecursiveSpendTransitionV4::RedemptionChange(transition)) =
             self.bundle.statement.transition.as_ref()
         else {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "offline_change.v4.transition",
-            });
+            return Err(invalid_proof("offline_change.v4.transition"));
         };
         if transition.binding_digest != redemption.binding_digest()?
             || transition.parent_bundle_digest != redemption.parent_bundle_digest
@@ -12077,9 +11509,7 @@ impl KagemushaRecursiveSpendRedeemChangeBranchV4 {
             || transition.parent_proof_step_count != redemption.parent_proof_step_count
             || transition.parent_peer_hop_count != redemption.parent_peer_hop_count
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "offline_change.v4.transition",
-            });
+            return Err(invalid_proof("offline_change.v4.transition"));
         }
         let input = &input_bundle.statement;
         let change = &self.bundle.statement;
@@ -12106,9 +11536,7 @@ impl KagemushaRecursiveSpendRedeemChangeBranchV4 {
             || &change.artifact_binding != expected_binding
             || change.verifier_key_id != expected_verifier_key_id
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "offline_change.v4.parent_binding",
-            });
+            return Err(invalid_proof("offline_change.v4.parent_binding"));
         }
         Ok(())
     }
@@ -12124,7 +11552,7 @@ impl KagemushaRecursiveSpendRedeemUnsignedV4 {
         self.bundle.validate_public_binding()?;
         self.redemption.validate_public_binding()?;
         self.amount.validate()?;
-        validate_kagemusha_redeem_proof_attachment_v2(&self.redeem_proof)?;
+        validate_redeem_proof(&self.redeem_proof)?;
         let statement = &self.bundle.statement;
         if self.version != KAGEMUSHA_RECURSIVE_SPEND_WIRE_VERSION_V4
             || self.block_height == 0
@@ -12142,18 +11570,14 @@ impl KagemushaRecursiveSpendRedeemUnsignedV4 {
             || self.redemption.parent_proof_step_count != statement.proof_step_count
             || self.redemption.parent_peer_hop_count != statement.peer_hop_count
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "redeem_request.v4",
-            });
+            return Err(invalid_proof("redeem_request.v4"));
         }
         match (&self.redemption.change_output, &self.offline_change) {
             (None, None) => Ok(()),
             (Some(_), Some(change)) => {
                 change.validate_for_redemption(&self.bundle, &self.redemption)
             }
-            _ => Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "redeem_request.v4.offline_change",
-            }),
+            _ => Err(invalid_proof("redeem_request.v4.offline_change")),
         }
     }
 
@@ -12216,9 +11640,7 @@ impl KagemushaRecursiveSpendRedeemBuildResultV4 {
             || self.operation_id != self.unsigned.operation_id
             || self.authorization_digest != self.unsigned.digest()?
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "redeem_build_result.v4",
-            });
+            return Err(invalid_proof("redeem_build_result.v4"));
         }
         match (
             &self.unsigned.offline_change,
@@ -12234,9 +11656,7 @@ impl KagemushaRecursiveSpendRedeemBuildResultV4 {
                 witness.validate_for_statement_v4(&bundle.statement)?;
                 provenance.validate_for_bundle(bundle)
             }
-            _ => Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "redeem_build_result.v4.offline_change",
-            }),
+            _ => Err(invalid_proof("redeem_build_result.v4.offline_change")),
         }
     }
 
@@ -12260,9 +11680,7 @@ impl KagemushaRecursiveSpendRedeemBuildResultV4 {
             || self.unsigned.block_height != request.block_height
             || self.offline_change_bundle.is_some() != request.redemption.change_output.is_some()
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "redeem_build_result.v4.request",
-            });
+            return Err(invalid_proof("redeem_build_result.v4.request"));
         }
         Ok(())
     }
@@ -12319,7 +11737,7 @@ impl KagemushaRecursiveSpendRedeemRequestV4 {
     /// Returns [`KagemushaValidationError`] when a required structure, bound, authorization, or contextual binding is invalid.
     pub fn validate_public_binding(&self) -> Result<(), KagemushaValidationError> {
         let encoded_len = norito::encode_canonical(self)?.len();
-        ensure_kagemusha_encoded_size_at_most(
+        ensure_encoded_size(
             encoded_len,
             KAGEMUSHA_RECURSIVE_SPEND_REDEEM_REQUEST_MAX_BYTES_V4,
         )?;
@@ -12329,9 +11747,7 @@ impl KagemushaRecursiveSpendRedeemRequestV4 {
             || self.authorization.authority != self.recipient
             || self.authorization.asset_definition_id != self.bundle.statement.asset
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "authorization.v4",
-            });
+            return Err(invalid_proof("authorization.v4"));
         }
         self.authorization.validate_for_payload(unsigned.digest()?)
     }
@@ -12370,27 +11786,18 @@ impl KagemushaRecursiveSpendRedeemResultV4 {
             || self.redeem_request_archive.len()
                 > KAGEMUSHA_RECURSIVE_SPEND_REDEEM_REQUEST_MAX_BYTES_V4
         {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "redeem_result.v4",
-            });
+            return Err(invalid_proof("redeem_result.v4"));
         }
-        preflight_kagemusha_redeem_request_archive_v4(&self.redeem_request_archive).map_err(
-            |_| KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "redeem_result.v4.request_archive",
-            },
-        )?;
+        preflight_kagemusha_redeem_request_archive_v4(&self.redeem_request_archive)
+            .map_err(|_| invalid_proof("redeem_result.v4.request_archive"))?;
         let request: KagemushaRecursiveSpendRedeemRequestV4 = norito::decode_canonical_with_limits(
             &self.redeem_request_archive,
-            kagemusha_recursive_spend_redeem_decode_limits_v4(self.redeem_request_archive.len()),
+            redeem_decode_limits(self.redeem_request_archive.len()),
         )
-        .map_err(|_| KagemushaValidationError::InvalidRecursiveSpendProof {
-            field: "redeem_result.v4.request_archive",
-        })?;
+        .map_err(|_| invalid_proof("redeem_result.v4.request_archive"))?;
         request.validate_public_binding()?;
         if request.operation_id != self.operation_id {
-            return Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "redeem_result.v4.operation_id",
-            });
+            return Err(invalid_proof("redeem_result.v4.operation_id"));
         }
         match (
             &request.offline_change,
@@ -12406,9 +11813,7 @@ impl KagemushaRecursiveSpendRedeemResultV4 {
                 witness.validate_for_statement_v4(&bundle.statement)?;
                 provenance.validate_for_bundle(bundle)
             }
-            _ => Err(KagemushaValidationError::InvalidRecursiveSpendProof {
-                field: "redeem_result.v4.offline_change",
-            }),
+            _ => Err(invalid_proof("redeem_result.v4.offline_change")),
         }
     }
 }

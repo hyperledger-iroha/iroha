@@ -3163,14 +3163,7 @@ mod tests {
             "seiyaku App { view fn run() -> int { return missing() + also_missing(); } }";
         let error = ModuleBuildGraph::default()
             .link(
-                SourceLinkRequest {
-                    root: SourceModuleUnit {
-                        source_name: "app.ko".to_owned(),
-                        source: root_source.to_owned(),
-                    },
-                    imports: Vec::new(),
-                    packages: Vec::new(),
-                },
+                root_source_request(source_module("app.ko", root_source)),
                 LinkerOptions::default(),
             )
             .expect_err("unknown calls must fail in resolved HIR");
@@ -3203,14 +3196,7 @@ mod tests {
             "seiyaku App { view fn run() -> int { return missing::one() + other::two(); } }";
         let error = ModuleBuildGraph::default()
             .link(
-                SourceLinkRequest {
-                    root: SourceModuleUnit {
-                        source_name: "app.ko".to_owned(),
-                        source: root_source.to_owned(),
-                    },
-                    imports: Vec::new(),
-                    packages: Vec::new(),
-                },
+                root_source_request(source_module("app.ko", root_source)),
                 LinkerOptions::default(),
             )
             .expect_err("unknown import aliases must fail in the typed linker");
@@ -3760,14 +3746,10 @@ mod tests {
 
     #[test]
     fn source_graph_rejects_excessive_aggregate_bytes_before_parsing() {
-        let request = SourceLinkRequest {
-            root: SourceModuleUnit {
-                source_name: "root.ko".to_owned(),
-                source: "x".repeat(MAX_MODULE_GRAPH_SOURCE_BYTES + 1),
-            },
-            imports: Vec::new(),
-            packages: Vec::new(),
-        };
+        let request = root_source_request(source_module(
+            "root.ko",
+            &"x".repeat(MAX_MODULE_GRAPH_SOURCE_BYTES + 1),
+        ));
         let error = validate_source_graph_budget(&request)
             .expect_err("oversized aggregate source must fail before parsing");
         assert!(matches!(
@@ -3838,6 +3820,21 @@ mod tests {
         SourceModuleUnit {
             source_name: name.to_owned(),
             source: source.to_owned(),
+        }
+    }
+
+    fn root_source_request(root: SourceModuleUnit) -> SourceLinkRequest {
+        SourceLinkRequest {
+            root,
+            imports: Vec::new(),
+            packages: Vec::new(),
+        }
+    }
+
+    fn package_request(package: SourcePackageUnit) -> SourcePackageGraphRequest {
+        SourcePackageGraphRequest {
+            package,
+            dependencies: Vec::new(),
         }
     }
 
@@ -3942,16 +3939,13 @@ mod tests {
         let graph = ModuleBuildGraph::default();
         let missing = graph
             .validate_package(
-                SourcePackageGraphRequest {
-                    package: publish_package(
-                        vec![source_module(
-                            "quotes.ko",
-                            "module Quotes { fn quote() -> int { return 1; } }",
-                        )],
-                        &["missing"],
-                    ),
-                    dependencies: Vec::new(),
-                },
+                package_request(publish_package(
+                    vec![source_module(
+                        "quotes.ko",
+                        "module Quotes { fn quote() -> int { return 1; } }",
+                    )],
+                    &["missing"],
+                )),
                 LinkerOptions::default(),
             )
             .expect_err("missing export must fail");
@@ -3961,16 +3955,13 @@ mod tests {
         let second_source = "module B { fn quote() -> int { return 2; } }";
         let ambiguous = graph
             .validate_package(
-                SourcePackageGraphRequest {
-                    package: publish_package(
-                        vec![
-                            source_module("a.ko", first_source),
-                            source_module("b.ko", second_source),
-                        ],
-                        &["quote"],
-                    ),
-                    dependencies: Vec::new(),
-                },
+                package_request(publish_package(
+                    vec![
+                        source_module("a.ko", first_source),
+                        source_module("b.ko", second_source),
+                    ],
+                    &["quote"],
+                )),
                 LinkerOptions::default(),
             )
             .expect_err("ambiguous export must fail");
@@ -4023,13 +4014,10 @@ mod tests {
         ] {
             let error = ModuleBuildGraph::default()
                 .validate_package(
-                    SourcePackageGraphRequest {
-                        package: publish_package(
-                            vec![source_module("invalid.ko", source)],
-                            &["quote"],
-                        ),
-                        dependencies: Vec::new(),
-                    },
+                    package_request(publish_package(
+                        vec![source_module("invalid.ko", source)],
+                        &["quote"],
+                    )),
                     LinkerOptions::default(),
                 )
                 .expect_err("invalid typed module must fail");
@@ -4057,16 +4045,13 @@ mod tests {
     fn package_graph_rejects_duplicate_symbols_and_module_names() {
         let duplicate_symbol = ModuleBuildGraph::default()
             .validate_package(
-                SourcePackageGraphRequest {
-                    package: publish_package(
+                package_request(publish_package(
                         vec![source_module(
                             "duplicate.ko",
                             "module Quotes { fn quote() -> int { return 1; } fn quote() -> int { return 2; } }",
                         )],
                         &["quote"],
-                    ),
-                    dependencies: Vec::new(),
-                },
+                    )),
                 LinkerOptions::default(),
             )
             .expect_err("duplicate symbol must fail closed");
@@ -4078,22 +4063,13 @@ mod tests {
 
         let duplicate_module = ModuleBuildGraph::default()
             .validate_package(
-                SourcePackageGraphRequest {
-                    package: publish_package(
-                        vec![
-                            source_module(
-                                "a.ko",
-                                "module Quotes { fn quote() -> int { return 1; } }",
-                            ),
-                            source_module(
-                                "b.ko",
-                                "module Quotes { fn other() -> int { return 2; } }",
-                            ),
-                        ],
-                        &["quote"],
-                    ),
-                    dependencies: Vec::new(),
-                },
+                package_request(publish_package(
+                    vec![
+                        source_module("a.ko", "module Quotes { fn quote() -> int { return 1; } }"),
+                        source_module("b.ko", "module Quotes { fn other() -> int { return 2; } }"),
+                    ],
+                    &["quote"],
+                )),
                 LinkerOptions::default(),
             )
             .expect_err("duplicate module name must fail");
@@ -4110,16 +4086,13 @@ mod tests {
     fn package_graph_rejects_seiyaku_and_test_only_exports() {
         let seiyaku = ModuleBuildGraph::default()
             .validate_package(
-                SourcePackageGraphRequest {
-                    package: publish_package(
-                        vec![source_module(
-                            "app.ko",
-                            "seiyaku Quotes { view fn quote() -> int { return 1; } }",
-                        )],
-                        &["quote"],
-                    ),
-                    dependencies: Vec::new(),
-                },
+                package_request(publish_package(
+                    vec![source_module(
+                        "app.ko",
+                        "seiyaku Quotes { view fn quote() -> int { return 1; } }",
+                    )],
+                    &["quote"],
+                )),
                 LinkerOptions::default(),
             )
             .expect_err("seiyaku cannot satisfy package export");
@@ -4133,16 +4106,13 @@ mod tests {
 
         let test_only = ModuleBuildGraph::default()
             .validate_package(
-                SourcePackageGraphRequest {
-                    package: publish_package(
-                        vec![source_module(
-                            "test.ko",
-                            "module Quotes { #[test] fn quote() -> int { return 1; } }",
-                        )],
-                        &["quote"],
-                    ),
-                    dependencies: Vec::new(),
-                },
+                package_request(publish_package(
+                    vec![source_module(
+                        "test.ko",
+                        "module Quotes { #[test] fn quote() -> int { return 1; } }",
+                    )],
+                    &["quote"],
+                )),
                 LinkerOptions::default(),
             )
             .expect_err("test-only function cannot satisfy production export");
@@ -4233,16 +4203,13 @@ mod tests {
 
     #[test]
     fn package_graph_rejects_duplicate_normalized_logical_sources_before_parsing() {
-        let request = SourcePackageGraphRequest {
-            package: publish_package(
-                vec![
-                    source_module("src/../lib.ko", "not parsed"),
-                    source_module("lib.ko", "also not parsed"),
-                ],
-                &[],
-            ),
-            dependencies: Vec::new(),
-        };
+        let request = package_request(publish_package(
+            vec![
+                source_module("src/../lib.ko", "not parsed"),
+                source_module("lib.ko", "also not parsed"),
+            ],
+            &[],
+        ));
         let graph = ModuleBuildGraph::default();
         let error = graph
             .validate_package(request, LinkerOptions::default())
@@ -4257,16 +4224,13 @@ mod tests {
 
     #[test]
     fn package_fingerprint_normalizes_portable_logical_source_paths() {
-        let left = SourcePackageGraphRequest {
-            package: publish_package(
-                vec![source_module(
-                    "src/lib.ko",
-                    "module Quotes { fn quote() -> int { return 1; } }",
-                )],
-                &["quote"],
-            ),
-            dependencies: Vec::new(),
-        };
+        let left = package_request(publish_package(
+            vec![source_module(
+                "src/lib.ko",
+                "module Quotes { fn quote() -> int { return 1; } }",
+            )],
+            &["quote"],
+        ));
         let mut right = left.clone();
         right.package.modules[0].source_name = ".\\src\\lib.ko".to_owned();
         assert_eq!(
@@ -4303,11 +4267,7 @@ mod tests {
             let graph = ModuleBuildGraph::default();
             let error = graph
                 .link(
-                    SourceLinkRequest {
-                        root: source_module(&source_name, "not parsed"),
-                        imports: Vec::new(),
-                        packages: Vec::new(),
-                    },
+                    root_source_request(source_module(&source_name, "not parsed")),
                     LinkerOptions::default(),
                 )
                 .expect_err("invalid root logical paths must fail closed");
@@ -4346,13 +4306,10 @@ mod tests {
             let graph = ModuleBuildGraph::default();
             let error = graph
                 .validate_package(
-                    SourcePackageGraphRequest {
-                        package: publish_package(
-                            vec![source_module(&source_name, "not parsed")],
-                            &[],
-                        ),
-                        dependencies: Vec::new(),
-                    },
+                    package_request(publish_package(
+                        vec![source_module(&source_name, "not parsed")],
+                        &[],
+                    )),
                     LinkerOptions::default(),
                 )
                 .expect_err("invalid package logical paths must fail closed");
@@ -4376,11 +4333,7 @@ mod tests {
         let graph = ModuleBuildGraph::default();
         let error = graph
             .link(
-                SourceLinkRequest {
-                    root: source_module(r".\src\nested\..\app.ko", "@"),
-                    imports: Vec::new(),
-                    packages: Vec::new(),
-                },
+                root_source_request(source_module(r".\src\nested\..\app.ko", "@")),
                 LinkerOptions::default(),
             )
             .expect_err("invalid source text must reach the parser");
@@ -4408,13 +4361,10 @@ mod tests {
 
     #[test]
     fn canonical_module_order_makes_parallel_parse_failure_deterministic() {
-        let request = SourcePackageGraphRequest {
-            package: publish_package(
-                vec![source_module("z.ko", "@"), source_module("a.ko", "$")],
-                &[],
-            ),
-            dependencies: Vec::new(),
-        };
+        let request = package_request(publish_package(
+            vec![source_module("z.ko", "@"), source_module("a.ko", "$")],
+            &[],
+        ));
         let mut reordered = request.clone();
         reordered.package.modules.reverse();
 

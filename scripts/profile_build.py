@@ -12,19 +12,22 @@ sampled at least once, including when Cargo exits before the first poll.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
 import resource
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 
 
 SCENARIOS: dict[str, tuple[str, ...]] = {
+    "default": ("build", "--locked", "--timings"),
     "workspace": ("build", "--locked", "--workspace", "--timings"),
     "data-model": (
         "build",
@@ -54,6 +57,65 @@ SCENARIOS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+BUILD_ENVIRONMENT_KEYS = frozenset(
+    {
+        "AR",
+        "CC",
+        "CARGO_BUILD_JOBS",
+        "CARGO_BUILD_RUSTC",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTFLAGS",
+        "CARGO_BUILD_TARGET",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_INCREMENTAL",
+        "CFLAGS",
+        "CPPFLAGS",
+        "CXX",
+        "CXXFLAGS",
+        "HOST_AR",
+        "HOST_CC",
+        "HOST_CFLAGS",
+        "HOST_CXX",
+        "HOST_CXXFLAGS",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "RUSTC",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "RUSTDOC",
+        "RUSTDOCFLAGS",
+        "RUSTFLAGS",
+        "SOURCE_DATE_EPOCH",
+    }
+)
+BUILD_ENVIRONMENT_PREFIXES = ("CARGO_PROFILE_", "CARGO_TARGET_")
+TARGET_SIZE_EXCLUDED_PREFIXES = ("cargo-timings/",)
+
+
+@dataclass(frozen=True)
+class CargoUnitCounts:
+    """Cargo compiler-artifact messages split by cache disposition."""
+
+    fresh: int
+    rebuilt: int
+
+    @property
+    def total(self) -> int:
+        """Return all observed Cargo compiler-artifact units."""
+
+        return self.fresh + self.rebuilt
+
+
+@dataclass(frozen=True)
+class ReportContext:
+    """Build identity inputs captured immediately before Cargo starts."""
+
+    source: dict[str, object]
+    build_environment: dict[str, str]
+    platform: str
+    machine: str
+    rustc: str
+    cargo: str
+
 
 @dataclass(frozen=True)
 class Measurement:
@@ -67,6 +129,8 @@ class Measurement:
     system_cpu_seconds: float
     peak_process_tree_rss_bytes: int
     target_bytes: int
+    cargo_units: CargoUnitCounts
+    target_was_empty: bool
     return_code: int
 
 
@@ -117,18 +181,175 @@ def validate_target_dir(path: Path, *, reuse: bool) -> Path:
     return resolved
 
 
-def directory_size(path: Path) -> int:
-    """Return the total size of regular files below ``path`` without following links."""
+def directory_size(
+    path: Path,
+    *,
+    excluded_prefixes: Sequence[str] = (),
+) -> int:
+    """Return regular-file bytes below ``path``, excluding relative prefixes."""
+
+    normalized_prefixes = tuple(
+        f"{prefix.strip('/')}/" for prefix in excluded_prefixes if prefix.strip("/")
+    )
+
+    def excluded(relative: Path, *, directory: bool = False) -> bool:
+        rendered = relative.as_posix()
+        if directory:
+            rendered += "/"
+        return any(rendered.startswith(prefix) for prefix in normalized_prefixes)
+
     total = 0
     for root, directories, files in os.walk(path, followlinks=False):
+        root_path = Path(root)
         directories[:] = [
-            name for name in directories if not (Path(root) / name).is_symlink()
+            name
+            for name in directories
+            if not (root_path / name).is_symlink()
+            and not excluded((root_path / name).relative_to(path), directory=True)
         ]
         for name in files:
-            candidate = Path(root) / name
-            if not candidate.is_symlink():
+            candidate = root_path / name
+            if not candidate.is_symlink() and not excluded(candidate.relative_to(path)):
                 total += candidate.stat().st_size
     return total
+
+
+def parse_cargo_messages(output: str) -> tuple[CargoUnitCounts, tuple[str, ...]]:
+    """Count compiler-artifact JSON messages and retain rendered diagnostics."""
+
+    fresh = 0
+    rebuilt = 0
+    diagnostics: list[str] = []
+    for raw_line in output.splitlines():
+        try:
+            message = json.loads(raw_line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(message, dict):
+            continue
+        reason = message.get("reason")
+        if reason == "compiler-artifact":
+            disposition = message.get("fresh")
+            if disposition is True:
+                fresh += 1
+            elif disposition is False:
+                rebuilt += 1
+        elif reason == "compiler-message":
+            diagnostic = message.get("message")
+            if isinstance(diagnostic, dict):
+                rendered = diagnostic.get("rendered")
+                if isinstance(rendered, str) and rendered:
+                    diagnostics.append(rendered)
+    return CargoUnitCounts(fresh=fresh, rebuilt=rebuilt), tuple(diagnostics)
+
+
+def build_environment(environment: Mapping[str, str]) -> dict[str, str]:
+    """Return a stable allowlist of environment inputs that affect compilation."""
+
+    return {
+        key: environment[key]
+        for key in sorted(environment)
+        if key != "CARGO_TARGET_DIR"
+        and (
+            key in BUILD_ENVIRONMENT_KEYS
+            or any(key.startswith(prefix) for prefix in BUILD_ENVIRONMENT_PREFIXES)
+        )
+    }
+
+
+def json_fingerprint(payload: object) -> str:
+    """Hash a JSON-compatible value using a canonical representation."""
+
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def git_state(root: Path) -> dict[str, object]:
+    """Return the revision and a content-sensitive fingerprint of local changes."""
+
+    revision = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    status = subprocess.run(
+        ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    ).stdout
+    tracked_diff = subprocess.run(
+        ["git", "diff", "--binary", "HEAD", "--"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    ).stdout
+    untracked = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    ).stdout
+
+    fingerprint = hashlib.sha256()
+    fingerprint.update(b"tracked-diff\0")
+    fingerprint.update(tracked_diff)
+    fingerprint.update(b"untracked\0")
+    for raw_path in sorted(path for path in untracked.split(b"\0") if path):
+        relative = os.fsdecode(raw_path)
+        candidate = root / relative
+        fingerprint.update(len(raw_path).to_bytes(8, "big"))
+        fingerprint.update(raw_path)
+        if candidate.is_symlink():
+            fingerprint.update(b"symlink\0")
+            fingerprint.update(os.fsencode(os.readlink(candidate)))
+        elif candidate.is_file():
+            fingerprint.update(b"file\0")
+            with candidate.open("rb") as source:
+                for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                    fingerprint.update(chunk)
+        else:
+            fingerprint.update(b"other\0")
+
+    return {
+        "revision": revision,
+        "dirty": bool(status),
+        "dirty_fingerprint_sha256": fingerprint.hexdigest(),
+    }
+
+
+def collect_report_context(root: Path) -> ReportContext:
+    """Capture source, environment, host, and toolchain identity before a build."""
+
+    rustc = subprocess.run(
+        ["rustc", "--version", "--verbose"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    cargo = subprocess.run(
+        ["cargo", "--version", "--verbose"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    return ReportContext(
+        source=git_state(root),
+        build_environment=build_environment(os.environ),
+        platform=platform.platform(),
+        machine=platform.machine(),
+        rustc=rustc,
+        cargo=cargo,
+    )
 
 
 def parse_process_table(output: str) -> dict[int, tuple[int, int]]:
@@ -184,35 +405,50 @@ def measure(
         if jobs <= 0:
             raise ValueError("--jobs must be greater than zero")
         command.extend(("--jobs", str(jobs)))
+    command.extend(("--message-format", "json-render-diagnostics"))
 
     environment = os.environ.copy()
     environment["CARGO_TARGET_DIR"] = str(target_dir)
+    target_was_empty = not any(target_dir.iterdir())
     before_user_cpu, before_system_cpu = _child_cpu_seconds()
     started = time.monotonic()
-    process = subprocess.Popen(command, cwd=root, env=environment)
-    peak_process_tree_rss = 0
-    sampler_user_cpu = 0.0
-    sampler_system_cpu = 0.0
-    while True:
-        sampler_before_user, sampler_before_system = _child_cpu_seconds()
-        try:
-            peak_process_tree_rss = max(
-                peak_process_tree_rss,
-                process_tree_rss_bytes(process.pid),
-            )
-        except (OSError, subprocess.SubprocessError):
-            # Resource sampling must never terminate the build being measured.
-            pass
-        finally:
-            sampler_after_user, sampler_after_system = _child_cpu_seconds()
-            sampler_user_cpu += max(0.0, sampler_after_user - sampler_before_user)
-            sampler_system_cpu += max(
-                0.0, sampler_after_system - sampler_before_system
-            )
-        if process.poll() is not None:
-            break
-        time.sleep(0.25)
-    return_code = process.wait()
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as cargo_output:
+        process = subprocess.Popen(
+            command,
+            cwd=root,
+            env=environment,
+            stdout=cargo_output,
+        )
+        peak_process_tree_rss = 0
+        sampler_user_cpu = 0.0
+        sampler_system_cpu = 0.0
+        while True:
+            sampler_before_user, sampler_before_system = _child_cpu_seconds()
+            try:
+                peak_process_tree_rss = max(
+                    peak_process_tree_rss,
+                    process_tree_rss_bytes(process.pid),
+                )
+            except (OSError, subprocess.SubprocessError):
+                # Resource sampling must never terminate the build being measured.
+                pass
+            finally:
+                sampler_after_user, sampler_after_system = _child_cpu_seconds()
+                sampler_user_cpu += max(
+                    0.0, sampler_after_user - sampler_before_user
+                )
+                sampler_system_cpu += max(
+                    0.0, sampler_after_system - sampler_before_system
+                )
+            if process.poll() is not None:
+                break
+            time.sleep(0.25)
+        return_code = process.wait()
+        cargo_output.seek(0)
+        cargo_units, diagnostics = parse_cargo_messages(cargo_output.read())
+    if return_code != 0:
+        for diagnostic in diagnostics:
+            sys.stderr.write(diagnostic)
     elapsed = time.monotonic() - started
     after_user_cpu, after_system_cpu = _child_cpu_seconds()
 
@@ -228,34 +464,60 @@ def measure(
             0.0, after_system_cpu - before_system_cpu - sampler_system_cpu
         ),
         peak_process_tree_rss_bytes=peak_process_tree_rss,
-        target_bytes=directory_size(target_dir),
+        target_bytes=directory_size(
+            target_dir,
+            excluded_prefixes=TARGET_SIZE_EXCLUDED_PREFIXES,
+        ),
+        cargo_units=cargo_units,
+        target_was_empty=target_was_empty,
         return_code=return_code,
     )
 
 
-def render_report(root: Path, measurement: Measurement) -> dict[str, object]:
+def render_report(
+    root: Path,
+    measurement: Measurement,
+    *,
+    context: ReportContext | None = None,
+) -> dict[str, object]:
     """Add reproducibility metadata to a measurement."""
-    revision = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=root,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    rustc = subprocess.run(
-        ["rustc", "--version", "--verbose"],
-        cwd=root,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
+    if context is None:
+        context = collect_report_context(root)
+    measurement_payload = asdict(measurement)
+    measurement_payload["cargo_units"]["total"] = measurement.cargo_units.total
+    fingerprint_inputs = {
+        "cargo": context.cargo,
+        "command": measurement.command,
+        "environment": context.build_environment,
+        "machine": context.machine,
+        "platform": context.platform,
+        "rustc": context.rustc,
+        "source": context.source,
+    }
     return {
-        "schema_version": 1,
-        "git_revision": revision,
-        "platform": platform.platform(),
-        "machine": platform.machine(),
-        "rustc": rustc,
-        "measurement": asdict(measurement),
+        "schema_version": 2,
+        "git_revision": context.source["revision"],
+        "git_dirty": context.source["dirty"],
+        "git_dirty_fingerprint_sha256": context.source[
+            "dirty_fingerprint_sha256"
+        ],
+        "build_environment": context.build_environment,
+        "build_environment_fingerprint_sha256": json_fingerprint(
+            context.build_environment
+        ),
+        "build_fingerprint_sha256": json_fingerprint(fingerprint_inputs),
+        "platform": context.platform,
+        "machine": context.machine,
+        "rustc": context.rustc,
+        "cargo": context.cargo,
+        "measurement_method": {
+            "cargo_units": "Cargo compiler-artifact JSON messages grouped by fresh",
+            "cpu_seconds": "reaped Cargo child CPU excluding profiler samplers",
+            "elapsed_seconds": "monotonic wall clock",
+            "peak_process_tree_rss_bytes": "Cargo process-tree RSS sampled every 250 ms",
+            "target_bytes": "regular non-symlink files excluding cargo-timings/",
+        },
+        "measurement": measurement_payload,
     }
 
 
@@ -265,8 +527,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     root = Path(__file__).resolve().parents[1]
     try:
         target_dir = validate_target_dir(args.target_dir, reuse=args.reuse)
+        context = collect_report_context(root)
         measurement = measure(root, args.scenario, target_dir, args.jobs)
-        report = render_report(root, measurement)
+        report = render_report(root, measurement, context=context)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"ERROR: build profiling failed: {error}", file=sys.stderr)
         return 2

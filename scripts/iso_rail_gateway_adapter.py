@@ -2252,7 +2252,7 @@ def receipt_value(message: GatewayMessage, result: SubmitResult, endpoint_url: s
     receipt: dict[str, Any] = {
         "version": RECEIPT_VERSION,
         "receipt_kind": "iso-rail-gateway",
-        "submitted_at": dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat(),
+        "submitted_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
         "xml_path": str(message.xml_path),
         "sidecar_path": str(message.sidecar_path),
         "message_type": message.message_type,

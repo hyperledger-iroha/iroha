@@ -12,13 +12,15 @@
 
 use clap::ArgAction;
 use eyre::Result;
-use fastpq_prover::{OperationKind, RowUsage, StateTransition, TransitionBatch, build_trace};
+use fastpq_prover::{
+    ENTRY_HASH_METADATA_KEY, FASTPQ_CANONICAL_PARAMETER_SET, OperationKind, RowUsage,
+    StateTransition, TransitionBatch, batches_from_exec_witness, build_trace,
+};
 use iroha::client::Client;
 use iroha::data_model::{
     block::consensus::{ExecKv, ExecWitness},
     fastpq::TransferTranscriptBundle,
 };
-use iroha_core::fastpq;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -92,7 +94,7 @@ pub struct WitnessArgs {
     #[arg(
         long,
         value_name = "NAME",
-        default_value_t = fastpq::FASTPQ_CANONICAL_PARAMETER_SET.to_string()
+        default_value_t = FASTPQ_CANONICAL_PARAMETER_SET.to_string()
     )]
     fastpq_parameter: String,
 }
@@ -200,7 +202,7 @@ impl WitnessArgs {
     }
 
     fn collect_fastpq_batches(&self, witness: &ExecWitness) -> Result<Vec<norito::json::Value>> {
-        let batches = fastpq::batches_from_exec_witness(witness)?;
+        let batches = batches_from_exec_witness(witness)?;
         if !self.fastpq_parameter.is_empty() {
             for batch in &batches {
                 if batch.parameter != self.fastpq_parameter {
@@ -232,7 +234,7 @@ impl WitnessArgs {
             ("metadata", Self::metadata_json(&batch.metadata)?),
             ("row_usage", row_usage_json(trace.row_usage)?),
         ];
-        if let Some(entry_hash) = batch.metadata.get(fastpq::ENTRY_HASH_METADATA_KEY) {
+        if let Some(entry_hash) = batch.metadata.get(ENTRY_HASH_METADATA_KEY) {
             fields.push(("entry_hash", json_value(&Self::hex(entry_hash))?));
         }
         json_object(fields)

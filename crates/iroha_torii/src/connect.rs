@@ -1601,6 +1601,65 @@ mod tests {
         }
     }
 
+    fn test_connect_config() -> iroha_config::parameters::actual::Connect {
+        iroha_config::parameters::actual::Connect {
+            enabled: true,
+            ws_max_sessions: 1000,
+            ws_per_ip_max_sessions: 10,
+            ws_rate_per_ip_per_min: 120,
+            session_ttl: Duration::from_mins(5),
+            frame_max_bytes: 64_000,
+            session_buffer_max_bytes: 262_144,
+            ping_interval: Duration::from_secs(30),
+            ping_miss_tolerance: 3,
+            ping_min_interval: Duration::from_secs(15),
+            dedupe_ttl: Duration::from_mins(2),
+            dedupe_cap: 8192,
+            relay_enabled: true,
+            relay_strategy: "broadcast",
+            p2p_ttl_hops: 0,
+        }
+    }
+
+    async fn install_test_claim(bus: &Bus, sid: Sid, relay_token: &str) {
+        let claim = test_claim(
+            sid,
+            "app-token",
+            "wallet-token",
+            "management-token",
+            relay_token,
+        );
+        bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(claim))
+            .await;
+    }
+
+    async fn attach_closed_test_network(bus: &Bus) {
+        let mut p2p = bus.p2p.write().await;
+        *p2p = Some(corelib::IrohaNetwork::closed_for_tests());
+    }
+
+    fn ping_frame(sid: Sid, dir: proto::Dir, seq: u64, nonce: u64) -> proto::ConnectFrameV1 {
+        proto::ConnectFrameV1 {
+            sid,
+            dir,
+            seq,
+            kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce }),
+        }
+    }
+
+    async fn relay_ping_and_status(bus: &Bus, sid: Sid, nonce: u64) -> ConnectStatus {
+        let _app_inbox = bus.attach(sid, proto::Role::App).await;
+        let mut wallet_inbox = bus.attach(sid, proto::Role::Wallet).await;
+        let frame = ping_frame(sid, proto::Dir::AppToWallet, 1, nonce);
+        bus.relay(frame).await;
+        let got = wallet_inbox
+            .recv()
+            .await
+            .expect("wallet should receive frame");
+        assert_eq!(got.seq, 1);
+        bus.status().await
+    }
+
     #[tokio::test]
     async fn register_tokens_rejects_duplicate_sid() {
         let bus = Bus::new();
@@ -1686,16 +1745,7 @@ mod tests {
     async fn p2p_session_claim_installs_shadow_session() {
         let bus = Bus::new();
         let sid = [0x52u8; 32];
-        let claim = test_claim(
-            sid,
-            "app-token",
-            "wallet-token",
-            "management-token",
-            "relay-token",
-        );
-
-        bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(claim))
-            .await;
+        install_test_claim(&bus, sid, "relay-token").await;
 
         let status = bus
             .session_status(sid, "management-token")
@@ -1712,15 +1762,7 @@ mod tests {
     async fn p2p_role_consumed_clears_peer_token_hash() {
         let bus = Bus::new();
         let sid = [0x53u8; 32];
-        let claim = test_claim(
-            sid,
-            "app-token",
-            "wallet-token",
-            "management-token",
-            "relay-token",
-        );
-        bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(claim))
-            .await;
+        install_test_claim(&bus, sid, "relay-token").await;
 
         bus.handle_p2p_message(proto::ConnectP2pMessageV1::RoleConsumed(
             proto::ConnectSessionRoleConsumedV1 {
@@ -1743,15 +1785,7 @@ mod tests {
     async fn p2p_session_terminated_removes_peer_session() {
         let bus = Bus::new();
         let sid = [0x54u8; 32];
-        let claim = test_claim(
-            sid,
-            "app-token",
-            "wallet-token",
-            "management-token",
-            "relay-token",
-        );
-        bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(claim))
-            .await;
+        install_test_claim(&bus, sid, "relay-token").await;
 
         bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionTerminated(
             proto::ConnectSessionTerminatedV1 {
@@ -1769,15 +1803,7 @@ mod tests {
     async fn p2p_conflicting_session_claim_is_ignored() {
         let bus = Bus::new();
         let sid = [0x55u8; 32];
-        let claim = test_claim(
-            sid,
-            "app-token",
-            "wallet-token",
-            "management-token",
-            "relay-token",
-        );
-        bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(claim))
-            .await;
+        install_test_claim(&bus, sid, "relay-token").await;
         let conflict = test_claim(
             sid,
             "app-token",
@@ -1802,12 +1828,7 @@ mod tests {
         let sid = [0x56u8; 32];
         let relay_token = "relay-token";
         let relay_key = connect_sdk::derive_relay_mac_key(&sid, relay_token);
-        let frame = proto::ConnectFrameV1 {
-            sid,
-            dir: proto::Dir::AppToWallet,
-            seq: 1,
-            kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 42 }),
-        };
+        let frame = ping_frame(sid, proto::Dir::AppToWallet, 1, 42);
         let envelope =
             connect_sdk::seal_relay_envelope(&relay_key, frame.clone(), 1).expect("envelope");
 
@@ -1815,15 +1836,7 @@ mod tests {
             .await;
         assert_eq!(bus.status().await.p2p_unknown_session_drops_total, 1);
 
-        let claim = test_claim(
-            sid,
-            "app-token",
-            "wallet-token",
-            "management-token",
-            relay_token,
-        );
-        bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(claim))
-            .await;
+        install_test_claim(&bus, sid, relay_token).await;
         let mut wallet_inbox = bus.attach(sid, proto::Role::Wallet).await;
         bus.handle_p2p_message(proto::ConnectP2pMessageV1::RelayEnvelope(envelope))
             .await;
@@ -1836,23 +1849,10 @@ mod tests {
 
     #[tokio::test]
     async fn session_creation_rate_limited() {
-        let cfg = iroha_config::parameters::actual::Connect {
-            enabled: true,
-            ws_max_sessions: 16,
-            ws_per_ip_max_sessions: 16,
-            ws_rate_per_ip_per_min: 1,
-            session_ttl: Duration::from_mins(5),
-            frame_max_bytes: 64_000,
-            session_buffer_max_bytes: 262_144,
-            ping_interval: Duration::from_secs(30),
-            ping_miss_tolerance: 3,
-            ping_min_interval: Duration::from_secs(15),
-            dedupe_ttl: Duration::from_mins(2),
-            dedupe_cap: 8192,
-            relay_enabled: true,
-            relay_strategy: "broadcast",
-            p2p_ttl_hops: 0,
-        };
+        let mut cfg = test_connect_config();
+        cfg.ws_max_sessions = 16;
+        cfg.ws_per_ip_max_sessions = 16;
+        cfg.ws_rate_per_ip_per_min = 1;
         let bus = Bus::from_config(&cfg);
         let ip: IpAddr = "198.51.100.7".parse().unwrap();
         bus.pre_session_create(ip).await.expect("first create ok");
@@ -1862,23 +1862,9 @@ mod tests {
 
     #[tokio::test]
     async fn session_creation_respects_global_cap() {
-        let cfg = iroha_config::parameters::actual::Connect {
-            enabled: true,
-            ws_max_sessions: 1,
-            ws_per_ip_max_sessions: 16,
-            ws_rate_per_ip_per_min: 120,
-            session_ttl: Duration::from_mins(5),
-            frame_max_bytes: 64_000,
-            session_buffer_max_bytes: 262_144,
-            ping_interval: Duration::from_secs(30),
-            ping_miss_tolerance: 3,
-            ping_min_interval: Duration::from_secs(15),
-            dedupe_ttl: Duration::from_mins(2),
-            dedupe_cap: 8192,
-            relay_enabled: true,
-            relay_strategy: "broadcast",
-            p2p_ttl_hops: 0,
-        };
+        let mut cfg = test_connect_config();
+        cfg.ws_max_sessions = 1;
+        cfg.ws_per_ip_max_sessions = 16;
         let bus = Bus::from_config(&cfg);
         let sid = [0xABu8; 32];
         bus.register_tokens(
@@ -1905,12 +1891,7 @@ mod tests {
         let _app_inbox = bus.attach(sid, proto::Role::App).await;
         let mut wallet_inbox = bus.attach(sid, proto::Role::Wallet).await;
         // Send a frame from app to wallet
-        let frame = proto::ConnectFrameV1 {
-            sid,
-            dir: proto::Dir::AppToWallet,
-            seq: 1,
-            kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 1 }),
-        };
+        let frame = ping_frame(sid, proto::Dir::AppToWallet, 1, 1);
         bus.relay(frame.clone()).await;
         let got = wallet_inbox.recv().await.expect("wallet should receive");
         assert_eq!(got, frame);
@@ -1921,23 +1902,8 @@ mod tests {
 
     #[tokio::test]
     async fn per_ip_session_cap_enforced() {
-        let cfg = iroha_config::parameters::actual::Connect {
-            enabled: true,
-            ws_max_sessions: 1000,
-            ws_per_ip_max_sessions: 2,
-            ws_rate_per_ip_per_min: 120,
-            session_ttl: Duration::from_mins(5),
-            frame_max_bytes: 64_000,
-            session_buffer_max_bytes: 262_144,
-            ping_interval: Duration::from_secs(30),
-            ping_miss_tolerance: 3,
-            ping_min_interval: Duration::from_secs(15),
-            dedupe_ttl: Duration::from_mins(2),
-            dedupe_cap: 8192,
-            relay_enabled: true,
-            relay_strategy: "broadcast",
-            p2p_ttl_hops: 0,
-        };
+        let mut cfg = test_connect_config();
+        cfg.ws_per_ip_max_sessions = 2;
         let bus = Bus::from_config(&cfg);
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         // Two sessions should be allowed
@@ -2008,23 +1974,9 @@ mod tests {
 
     #[tokio::test]
     async fn clones_share_session_counters() {
-        let cfg = iroha_config::parameters::actual::Connect {
-            enabled: true,
-            ws_max_sessions: 1,
-            ws_per_ip_max_sessions: 5,
-            ws_rate_per_ip_per_min: 120,
-            session_ttl: Duration::from_mins(5),
-            frame_max_bytes: 64_000,
-            session_buffer_max_bytes: 262_144,
-            ping_interval: Duration::from_secs(30),
-            ping_miss_tolerance: 3,
-            ping_min_interval: Duration::from_secs(15),
-            dedupe_ttl: Duration::from_mins(2),
-            dedupe_cap: 8192,
-            relay_enabled: true,
-            relay_strategy: "broadcast",
-            p2p_ttl_hops: 0,
-        };
+        let mut cfg = test_connect_config();
+        cfg.ws_max_sessions = 1;
+        cfg.ws_per_ip_max_sessions = 5;
         let bus_primary = Bus::from_config(&cfg);
         let bus_clone = bus_primary.clone();
         let ip: IpAddr = "192.0.2.1".parse().unwrap();
@@ -2085,23 +2037,9 @@ mod tests {
 
     #[tokio::test]
     async fn prune_handshake_buckets_removes_idle_entries() {
-        let cfg = iroha_config::parameters::actual::Connect {
-            enabled: true,
-            ws_max_sessions: 1000,
-            ws_per_ip_max_sessions: 1000,
-            ws_rate_per_ip_per_min: 1,
-            session_ttl: Duration::from_mins(5),
-            frame_max_bytes: 64_000,
-            session_buffer_max_bytes: 262_144,
-            ping_interval: Duration::from_secs(30),
-            ping_miss_tolerance: 3,
-            ping_min_interval: Duration::from_secs(15),
-            dedupe_ttl: Duration::from_mins(2),
-            dedupe_cap: 8192,
-            relay_enabled: true,
-            relay_strategy: "broadcast",
-            p2p_ttl_hops: 0,
-        };
+        let mut cfg = test_connect_config();
+        cfg.ws_per_ip_max_sessions = 1000;
+        cfg.ws_rate_per_ip_per_min = 1;
         let bus = Bus::from_config(&cfg);
         let ip: IpAddr = "203.0.113.99".parse().unwrap();
         let mut permit = bus.pre_ws_handshake(ip).await.expect("handshake ok");
@@ -2116,23 +2054,9 @@ mod tests {
 
     #[tokio::test]
     async fn handshake_rate_zero_disables_limit() {
-        let cfg = iroha_config::parameters::actual::Connect {
-            enabled: true,
-            ws_max_sessions: 1000,
-            ws_per_ip_max_sessions: 1000,
-            ws_rate_per_ip_per_min: 0,
-            session_ttl: Duration::from_mins(5),
-            frame_max_bytes: 64_000,
-            session_buffer_max_bytes: 262_144,
-            ping_interval: Duration::from_secs(30),
-            ping_miss_tolerance: 3,
-            ping_min_interval: Duration::from_secs(15),
-            dedupe_ttl: Duration::from_mins(2),
-            dedupe_cap: 8192,
-            relay_enabled: true,
-            relay_strategy: "broadcast",
-            p2p_ttl_hops: 0,
-        };
+        let mut cfg = test_connect_config();
+        cfg.ws_per_ip_max_sessions = 1000;
+        cfg.ws_rate_per_ip_per_min = 0;
         let bus = Bus::from_config(&cfg);
         let ip: IpAddr = "203.0.113.10".parse().unwrap();
         for _ in 0..4 {
@@ -2143,23 +2067,8 @@ mod tests {
 
     #[tokio::test]
     async fn per_ip_session_cap_zero_disables_limit() {
-        let cfg = iroha_config::parameters::actual::Connect {
-            enabled: true,
-            ws_max_sessions: 1000,
-            ws_per_ip_max_sessions: 0,
-            ws_rate_per_ip_per_min: 120,
-            session_ttl: Duration::from_mins(5),
-            frame_max_bytes: 64_000,
-            session_buffer_max_bytes: 262_144,
-            ping_interval: Duration::from_secs(30),
-            ping_miss_tolerance: 3,
-            ping_min_interval: Duration::from_secs(15),
-            dedupe_ttl: Duration::from_mins(2),
-            dedupe_cap: 8192,
-            relay_enabled: true,
-            relay_strategy: "broadcast",
-            p2p_ttl_hops: 0,
-        };
+        let mut cfg = test_connect_config();
+        cfg.ws_per_ip_max_sessions = 0;
         let bus = Bus::from_config(&cfg);
         let ip: IpAddr = "198.51.100.1".parse().unwrap();
         let mut first = bus.pre_ws_handshake(ip).await.expect("first ok");
@@ -2172,23 +2081,9 @@ mod tests {
 
     #[tokio::test]
     async fn handshake_rate_limited() {
-        let cfg = iroha_config::parameters::actual::Connect {
-            enabled: true,
-            ws_max_sessions: 1000,
-            ws_per_ip_max_sessions: 1000,
-            ws_rate_per_ip_per_min: 2,
-            session_ttl: Duration::from_mins(5),
-            frame_max_bytes: 64_000,
-            session_buffer_max_bytes: 262_144,
-            ping_interval: Duration::from_secs(30),
-            ping_miss_tolerance: 3,
-            ping_min_interval: Duration::from_secs(15),
-            dedupe_ttl: Duration::from_mins(2),
-            dedupe_cap: 8192,
-            relay_enabled: true,
-            relay_strategy: "broadcast",
-            p2p_ttl_hops: 0,
-        };
+        let mut cfg = test_connect_config();
+        cfg.ws_per_ip_max_sessions = 1000;
+        cfg.ws_rate_per_ip_per_min = 2;
         let bus = Bus::from_config(&cfg);
         let ip: IpAddr = "10.0.0.1".parse().unwrap();
         // Two immediate handshakes allowed (burst = 2)
@@ -2202,34 +2097,20 @@ mod tests {
 
     #[tokio::test]
     async fn heartbeat_failure_detected() {
-        let cfg = iroha_config::parameters::actual::Connect {
-            enabled: true,
-            ws_max_sessions: 16,
-            ws_per_ip_max_sessions: 16,
-            ws_rate_per_ip_per_min: 120,
-            session_ttl: Duration::from_mins(1),
-            frame_max_bytes: 64_000,
-            session_buffer_max_bytes: 262_144,
-            ping_interval: Duration::from_millis(100),
-            ping_miss_tolerance: 2,
-            ping_min_interval: Duration::from_millis(50),
-            dedupe_ttl: Duration::from_mins(2),
-            dedupe_cap: 8192,
-            relay_enabled: false,
-            relay_strategy: "broadcast",
-            p2p_ttl_hops: 0,
-        };
+        let mut cfg = test_connect_config();
+        cfg.ws_max_sessions = 16;
+        cfg.ws_per_ip_max_sessions = 16;
+        cfg.session_ttl = Duration::from_mins(1);
+        cfg.ping_interval = Duration::from_millis(100);
+        cfg.ping_miss_tolerance = 2;
+        cfg.ping_min_interval = Duration::from_millis(50);
+        cfg.relay_enabled = false;
         let bus = Bus::from_config(&cfg);
         let sid = [0xAAu8; 32];
         let mut _app_inbox = bus.attach(sid, proto::Role::App).await;
         let mut _wallet_inbox = bus.attach(sid, proto::Role::Wallet).await;
         for nonce in 1..=2u64 {
-            let frame = proto::ConnectFrameV1 {
-                sid,
-                dir: proto::Dir::WalletToApp,
-                seq: nonce,
-                kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce }),
-            };
+            let frame = ping_frame(sid, proto::Dir::WalletToApp, nonce, nonce);
             bus.relay(frame).await;
         }
         {
@@ -2263,12 +2144,7 @@ mod tests {
         let mut wallet_inbox = bus.attach(sid, proto::Role::Wallet).await;
 
         // Send first contiguous frame.
-        let f1 = proto::ConnectFrameV1 {
-            sid,
-            dir: proto::Dir::AppToWallet,
-            seq: 1,
-            kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 7 }),
-        };
+        let f1 = ping_frame(sid, proto::Dir::AppToWallet, 1, 7);
         bus.relay(f1).await;
         let got = wallet_inbox
             .recv()
@@ -2277,12 +2153,7 @@ mod tests {
         assert_eq!(got.seq, 1);
 
         // Skip seq=2 and send seq=3; session should be terminated.
-        let f3 = proto::ConnectFrameV1 {
-            sid,
-            dir: proto::Dir::AppToWallet,
-            seq: 3,
-            kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 8 }),
-        };
+        let f3 = ping_frame(sid, proto::Dir::AppToWallet, 3, 8);
         bus.relay(f3).await;
 
         let close_to_wallet = timeout(Duration::from_millis(100), wallet_inbox.recv())
@@ -2314,12 +2185,7 @@ mod tests {
         let mut app_inbox = bus.attach(sid, proto::Role::App).await;
         let mut wallet_inbox = bus.attach(sid, proto::Role::Wallet).await;
 
-        let f1 = proto::ConnectFrameV1 {
-            sid,
-            dir: proto::Dir::AppToWallet,
-            seq: 1,
-            kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 11 }),
-        };
+        let f1 = ping_frame(sid, proto::Dir::AppToWallet, 1, 11);
         bus.relay(f1.clone()).await;
         let got1 = wallet_inbox
             .recv()
@@ -2342,12 +2208,7 @@ mod tests {
             "duplicate frame should not close the session"
         );
 
-        let f2 = proto::ConnectFrameV1 {
-            sid,
-            dir: proto::Dir::AppToWallet,
-            seq: 2,
-            kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 12 }),
-        };
+        let f2 = ping_frame(sid, proto::Dir::AppToWallet, 2, 12);
         bus.relay(f2).await;
         let got2 = wallet_inbox
             .recv()
@@ -2368,12 +2229,7 @@ mod tests {
         let mut wallet_inbox = bus.attach(sid, proto::Role::Wallet).await;
 
         // App role is only allowed to send AppToWallet, so this must close the session.
-        let mismatch = proto::ConnectFrameV1 {
-            sid,
-            dir: proto::Dir::WalletToApp,
-            seq: 1,
-            kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 1 }),
-        };
+        let mismatch = ping_frame(sid, proto::Dir::WalletToApp, 1, 1);
         let accepted = bus.relay_from_role(proto::Role::App, mismatch).await;
         assert!(!accepted, "mismatched role/direction must be rejected");
 
@@ -2412,23 +2268,8 @@ mod tests {
 
     #[tokio::test]
     async fn unsupported_relay_strategy_forces_local_only() {
-        let cfg = iroha_config::parameters::actual::Connect {
-            enabled: true,
-            ws_max_sessions: 1000,
-            ws_per_ip_max_sessions: 10,
-            ws_rate_per_ip_per_min: 120,
-            session_ttl: Duration::from_mins(5),
-            frame_max_bytes: 64_000,
-            session_buffer_max_bytes: 262_144,
-            ping_interval: Duration::from_secs(30),
-            ping_miss_tolerance: 3,
-            ping_min_interval: Duration::from_secs(15),
-            dedupe_ttl: Duration::from_mins(2),
-            dedupe_cap: 8192,
-            relay_enabled: true,
-            relay_strategy: "bogus_strategy",
-            p2p_ttl_hops: 0,
-        };
+        let mut cfg = test_connect_config();
+        cfg.relay_strategy = "bogus_strategy";
         let bus = Bus::from_config(&cfg);
         let status = bus.status().await;
         assert_eq!(status.policy.relay_strategy, "local_only");
@@ -2439,23 +2280,8 @@ mod tests {
     #[tokio::test]
     async fn relay_strategy_aliases_normalize_to_local_only() {
         for relay_strategy in ["local_only", "local-only", "local"] {
-            let cfg = iroha_config::parameters::actual::Connect {
-                enabled: true,
-                ws_max_sessions: 1000,
-                ws_per_ip_max_sessions: 10,
-                ws_rate_per_ip_per_min: 120,
-                session_ttl: Duration::from_mins(5),
-                frame_max_bytes: 64_000,
-                session_buffer_max_bytes: 262_144,
-                ping_interval: Duration::from_secs(30),
-                ping_miss_tolerance: 3,
-                ping_min_interval: Duration::from_secs(15),
-                dedupe_ttl: Duration::from_mins(2),
-                dedupe_cap: 8192,
-                relay_enabled: true,
-                relay_strategy,
-                p2p_ttl_hops: 0,
-            };
+            let mut cfg = test_connect_config();
+            cfg.relay_strategy = relay_strategy;
             let bus = Bus::from_config(&cfg);
             let status = bus.status().await;
             assert_eq!(status.policy.relay_strategy, "local_only");
@@ -2466,23 +2292,8 @@ mod tests {
 
     #[tokio::test]
     async fn relay_strategy_parser_trims_and_lowercases() {
-        let broadcast_cfg = iroha_config::parameters::actual::Connect {
-            enabled: true,
-            ws_max_sessions: 1000,
-            ws_per_ip_max_sessions: 10,
-            ws_rate_per_ip_per_min: 120,
-            session_ttl: Duration::from_mins(5),
-            frame_max_bytes: 64_000,
-            session_buffer_max_bytes: 262_144,
-            ping_interval: Duration::from_secs(30),
-            ping_miss_tolerance: 3,
-            ping_min_interval: Duration::from_secs(15),
-            dedupe_ttl: Duration::from_mins(2),
-            dedupe_cap: 8192,
-            relay_enabled: true,
-            relay_strategy: "  BROADCAST  ",
-            p2p_ttl_hops: 0,
-        };
+        let mut broadcast_cfg = test_connect_config();
+        broadcast_cfg.relay_strategy = "  BROADCAST  ";
         let broadcast_bus = Bus::from_config(&broadcast_cfg);
         let broadcast_status = broadcast_bus.status().await;
         assert_eq!(broadcast_status.policy.relay_strategy, "broadcast");
@@ -2492,23 +2303,8 @@ mod tests {
         );
         assert!(!broadcast_status.policy.relay_p2p_attached);
 
-        let local_cfg = iroha_config::parameters::actual::Connect {
-            enabled: true,
-            ws_max_sessions: 1000,
-            ws_per_ip_max_sessions: 10,
-            ws_rate_per_ip_per_min: 120,
-            session_ttl: Duration::from_mins(5),
-            frame_max_bytes: 64_000,
-            session_buffer_max_bytes: 262_144,
-            ping_interval: Duration::from_secs(30),
-            ping_miss_tolerance: 3,
-            ping_min_interval: Duration::from_secs(15),
-            dedupe_ttl: Duration::from_mins(2),
-            dedupe_cap: 8192,
-            relay_enabled: true,
-            relay_strategy: "  LOCAL-ONLY  ",
-            p2p_ttl_hops: 0,
-        };
+        let mut local_cfg = test_connect_config();
+        local_cfg.relay_strategy = "  LOCAL-ONLY  ";
         let local_bus = Bus::from_config(&local_cfg);
         let local_status = local_bus.status().await;
         assert_eq!(local_status.policy.relay_strategy, "local_only");
@@ -2518,28 +2314,9 @@ mod tests {
 
     #[tokio::test]
     async fn broadcast_strategy_with_zero_ttl_reports_local_only_when_p2p_attached() {
-        let cfg = iroha_config::parameters::actual::Connect {
-            enabled: true,
-            ws_max_sessions: 1000,
-            ws_per_ip_max_sessions: 10,
-            ws_rate_per_ip_per_min: 120,
-            session_ttl: Duration::from_mins(5),
-            frame_max_bytes: 64_000,
-            session_buffer_max_bytes: 262_144,
-            ping_interval: Duration::from_secs(30),
-            ping_miss_tolerance: 3,
-            ping_min_interval: Duration::from_secs(15),
-            dedupe_ttl: Duration::from_mins(2),
-            dedupe_cap: 8192,
-            relay_enabled: true,
-            relay_strategy: "broadcast",
-            p2p_ttl_hops: 0,
-        };
+        let cfg = test_connect_config();
         let bus = Bus::from_config(&cfg);
-        {
-            let mut p2p = bus.p2p.write().await;
-            *p2p = Some(corelib::IrohaNetwork::closed_for_tests());
-        }
+        attach_closed_test_network(&bus).await;
 
         let status = bus.status().await;
         assert_eq!(status.policy.relay_strategy, "broadcast");
@@ -2550,28 +2327,10 @@ mod tests {
 
     #[tokio::test]
     async fn broadcast_strategy_records_p2p_rebroadcast_when_network_attached() {
-        let cfg = iroha_config::parameters::actual::Connect {
-            enabled: true,
-            ws_max_sessions: 1000,
-            ws_per_ip_max_sessions: 10,
-            ws_rate_per_ip_per_min: 120,
-            session_ttl: Duration::from_mins(5),
-            frame_max_bytes: 64_000,
-            session_buffer_max_bytes: 262_144,
-            ping_interval: Duration::from_secs(30),
-            ping_miss_tolerance: 3,
-            ping_min_interval: Duration::from_secs(15),
-            dedupe_ttl: Duration::from_mins(2),
-            dedupe_cap: 8192,
-            relay_enabled: true,
-            relay_strategy: "broadcast",
-            p2p_ttl_hops: 1,
-        };
+        let mut cfg = test_connect_config();
+        cfg.p2p_ttl_hops = 1;
         let bus = Bus::from_config(&cfg);
-        {
-            let mut p2p = bus.p2p.write().await;
-            *p2p = Some(corelib::IrohaNetwork::closed_for_tests());
-        }
+        attach_closed_test_network(&bus).await;
         let sid = [0xB1u8; 32];
         bus.register_tokens(
             sid,
@@ -2582,23 +2341,7 @@ mod tests {
         )
         .await
         .expect("register session tokens");
-        let _app_inbox = bus.attach(sid, proto::Role::App).await;
-        let mut wallet_inbox = bus.attach(sid, proto::Role::Wallet).await;
-
-        let frame = proto::ConnectFrameV1 {
-            sid,
-            dir: proto::Dir::AppToWallet,
-            seq: 1,
-            kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 42 }),
-        };
-        bus.relay(frame).await;
-        let got = wallet_inbox
-            .recv()
-            .await
-            .expect("wallet should receive frame");
-        assert_eq!(got.seq, 1);
-
-        let status = bus.status().await;
+        let status = relay_ping_and_status(&bus, sid, 42).await;
         assert!(status.policy.relay_p2p_attached);
         assert_eq!(status.policy.relay_effective_strategy, "broadcast");
         assert_eq!(status.p2p_rebroadcasts_total, 1);
@@ -2607,42 +2350,11 @@ mod tests {
 
     #[tokio::test]
     async fn broadcast_strategy_without_network_does_not_increment_rebroadcast_counter() {
-        let cfg = iroha_config::parameters::actual::Connect {
-            enabled: true,
-            ws_max_sessions: 1000,
-            ws_per_ip_max_sessions: 10,
-            ws_rate_per_ip_per_min: 120,
-            session_ttl: Duration::from_mins(5),
-            frame_max_bytes: 64_000,
-            session_buffer_max_bytes: 262_144,
-            ping_interval: Duration::from_secs(30),
-            ping_miss_tolerance: 3,
-            ping_min_interval: Duration::from_secs(15),
-            dedupe_ttl: Duration::from_mins(2),
-            dedupe_cap: 8192,
-            relay_enabled: true,
-            relay_strategy: "broadcast",
-            p2p_ttl_hops: 1,
-        };
+        let mut cfg = test_connect_config();
+        cfg.p2p_ttl_hops = 1;
         let bus = Bus::from_config(&cfg);
         let sid = [0xB4u8; 32];
-        let _app_inbox = bus.attach(sid, proto::Role::App).await;
-        let mut wallet_inbox = bus.attach(sid, proto::Role::Wallet).await;
-
-        let frame = proto::ConnectFrameV1 {
-            sid,
-            dir: proto::Dir::AppToWallet,
-            seq: 1,
-            kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 45 }),
-        };
-        bus.relay(frame).await;
-        let got = wallet_inbox
-            .recv()
-            .await
-            .expect("wallet should receive frame");
-        assert_eq!(got.seq, 1);
-
-        let status = bus.status().await;
+        let status = relay_ping_and_status(&bus, sid, 45).await;
         assert_eq!(
             status.policy.relay_strategy, "broadcast",
             "policy should still report broadcast"
@@ -2661,46 +2373,12 @@ mod tests {
 
     #[tokio::test]
     async fn local_only_strategy_skips_p2p_rebroadcast_when_network_attached() {
-        let cfg = iroha_config::parameters::actual::Connect {
-            enabled: true,
-            ws_max_sessions: 1000,
-            ws_per_ip_max_sessions: 10,
-            ws_rate_per_ip_per_min: 120,
-            session_ttl: Duration::from_mins(5),
-            frame_max_bytes: 64_000,
-            session_buffer_max_bytes: 262_144,
-            ping_interval: Duration::from_secs(30),
-            ping_miss_tolerance: 3,
-            ping_min_interval: Duration::from_secs(15),
-            dedupe_ttl: Duration::from_mins(2),
-            dedupe_cap: 8192,
-            relay_enabled: true,
-            relay_strategy: "bogus_strategy",
-            p2p_ttl_hops: 0,
-        };
+        let mut cfg = test_connect_config();
+        cfg.relay_strategy = "bogus_strategy";
         let bus = Bus::from_config(&cfg);
-        {
-            let mut p2p = bus.p2p.write().await;
-            *p2p = Some(corelib::IrohaNetwork::closed_for_tests());
-        }
+        attach_closed_test_network(&bus).await;
         let sid = [0xB2u8; 32];
-        let _app_inbox = bus.attach(sid, proto::Role::App).await;
-        let mut wallet_inbox = bus.attach(sid, proto::Role::Wallet).await;
-
-        let frame = proto::ConnectFrameV1 {
-            sid,
-            dir: proto::Dir::AppToWallet,
-            seq: 1,
-            kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 43 }),
-        };
-        bus.relay(frame).await;
-        let got = wallet_inbox
-            .recv()
-            .await
-            .expect("wallet should receive frame");
-        assert_eq!(got.seq, 1);
-
-        let status = bus.status().await;
+        let status = relay_ping_and_status(&bus, sid, 43).await;
         assert_eq!(
             status.policy.relay_strategy, "local_only",
             "unsupported relay strategy should be forced to local_only"
@@ -2713,46 +2391,12 @@ mod tests {
 
     #[tokio::test]
     async fn relay_disabled_skips_p2p_rebroadcast_when_network_attached() {
-        let cfg = iroha_config::parameters::actual::Connect {
-            enabled: true,
-            ws_max_sessions: 1000,
-            ws_per_ip_max_sessions: 10,
-            ws_rate_per_ip_per_min: 120,
-            session_ttl: Duration::from_mins(5),
-            frame_max_bytes: 64_000,
-            session_buffer_max_bytes: 262_144,
-            ping_interval: Duration::from_secs(30),
-            ping_miss_tolerance: 3,
-            ping_min_interval: Duration::from_secs(15),
-            dedupe_ttl: Duration::from_mins(2),
-            dedupe_cap: 8192,
-            relay_enabled: false,
-            relay_strategy: "broadcast",
-            p2p_ttl_hops: 0,
-        };
+        let mut cfg = test_connect_config();
+        cfg.relay_enabled = false;
         let bus = Bus::from_config(&cfg);
-        {
-            let mut p2p = bus.p2p.write().await;
-            *p2p = Some(corelib::IrohaNetwork::closed_for_tests());
-        }
+        attach_closed_test_network(&bus).await;
         let sid = [0xB3u8; 32];
-        let _app_inbox = bus.attach(sid, proto::Role::App).await;
-        let mut wallet_inbox = bus.attach(sid, proto::Role::Wallet).await;
-
-        let frame = proto::ConnectFrameV1 {
-            sid,
-            dir: proto::Dir::AppToWallet,
-            seq: 1,
-            kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 44 }),
-        };
-        bus.relay(frame).await;
-        let got = wallet_inbox
-            .recv()
-            .await
-            .expect("wallet should receive frame");
-        assert_eq!(got.seq, 1);
-
-        let status = bus.status().await;
+        let status = relay_ping_and_status(&bus, sid, 44).await;
         assert!(!status.policy.relay_enabled);
         assert!(status.policy.relay_p2p_attached);
         assert_eq!(status.policy.relay_effective_strategy, "local_only");
@@ -2851,12 +2495,7 @@ mod tests {
         let mut app_inbox = bus.attach(sid, proto::Role::App).await;
         let session = bus.get_or_create(&sid).await;
 
-        let initial = proto::ConnectFrameV1 {
-            sid,
-            dir: proto::Dir::WalletToApp,
-            seq: 1,
-            kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 1 }),
-        };
+        let initial = ping_frame(sid, proto::Dir::WalletToApp, 1, 1);
         bus.relay(initial).await;
         let got = timeout(Duration::from_millis(50), app_inbox.recv())
             .await
@@ -2901,12 +2540,7 @@ mod tests {
             "server events should update session activity"
         );
 
-        let next = proto::ConnectFrameV1 {
-            sid,
-            dir: proto::Dir::WalletToApp,
-            seq: 2,
-            kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 2 }),
-        };
+        let next = ping_frame(sid, proto::Dir::WalletToApp, 2, 2);
         bus.relay(next).await;
         let got_next = timeout(Duration::from_millis(50), app_inbox.recv())
             .await

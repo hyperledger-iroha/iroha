@@ -2267,6 +2267,18 @@ mod tests {
         bytes
     }
 
+    fn assert_zero_limbs(limbs: &[u32]) {
+        assert!(limbs.iter().all(|limb| *limb == 0));
+    }
+
+    fn state_vector_bytes(vector: &KagemushaRecursiveSpendStateVectorV2) -> Vec<u8> {
+        vector
+            .limbs
+            .iter()
+            .flat_map(|limb| limb.to_le_bytes())
+            .collect()
+    }
+
     fn init_statement() -> KagemushaRecursiveSpendPublicStatementV4 {
         use iroha_data_model::{
             ChainId,
@@ -2555,24 +2567,14 @@ mod tests {
         assert_eq!(vector.limbs[S_BRANCH_CLAIM_COUNT], 1);
         assert_eq!(vector.limbs[S_PROOF_STEP_COUNT], 1);
         assert_eq!(vector.limbs[S_PEER_HOP_COUNT], 0);
-        assert!(
-            vector.limbs[S_TOPUP_ANCHORS + 16..S_PROOF_STEP_COUNT]
-                .iter()
-                .all(|limb| *limb == 0)
-        );
+        assert_zero_limbs(&vector.limbs[S_TOPUP_ANCHORS + 16..S_PROOF_STEP_COUNT]);
         let first_history = S_BRANCH_CLAIMS + 11;
-        assert!(
-            vector.limbs[first_history
-                ..S_BRANCH_CLAIMS + KAGEMUSHA_RECURSIVE_SPEND_STATE_VECTOR_CLAIM_LIMBS_V2]
-                .iter()
-                .all(|limb| *limb == 0)
+        assert_zero_limbs(
+            &vector.limbs[first_history
+                ..S_BRANCH_CLAIMS + KAGEMUSHA_RECURSIVE_SPEND_STATE_VECTOR_CLAIM_LIMBS_V2],
         );
         let second_claim = S_BRANCH_CLAIMS + KAGEMUSHA_RECURSIVE_SPEND_STATE_VECTOR_CLAIM_LIMBS_V2;
-        assert!(
-            vector.limbs[second_claim..S_ARTIFACT_MANIFEST_SHA256]
-                .iter()
-                .all(|limb| *limb == 0)
-        );
+        assert_zero_limbs(&vector.limbs[second_claim..S_ARTIFACT_MANIFEST_SHA256]);
 
         for &index in &[
             S_VERSION,
@@ -2611,20 +2613,25 @@ mod tests {
 
         let vector = KagemushaRecursiveSpendStateVectorV2::from_statement_v4(&init_statement())
             .expect("canonical init state vector");
-        let bytes = vector
-            .limbs
-            .iter()
-            .flat_map(|limb| limb.to_le_bytes())
-            .collect::<Vec<_>>();
+        let bytes = state_vector_bytes(&vector);
         let actual: [u8; 32] = Sha256::digest(bytes).into();
-        let repeated = KagemushaRecursiveSpendStateVectorV2::from_statement_v4(&init_statement())
-            .expect("repeated canonical init state vector")
-            .limbs
-            .iter()
-            .flat_map(|limb| limb.to_le_bytes())
-            .collect::<Vec<_>>();
+        let repeated_vector =
+            KagemushaRecursiveSpendStateVectorV2::from_statement_v4(&init_statement())
+                .expect("repeated canonical init state vector");
+        let repeated = state_vector_bytes(&repeated_vector);
         assert_ne!(actual, [0; 32]);
         assert_eq!(actual.as_slice(), Sha256::digest(repeated).as_slice());
+    }
+
+    fn output_membership_wire_path(
+        path: super::super::confidential_v2::ConfidentialMerklePathV2,
+    ) -> iroha_data_model::offline::KagemushaConfidentialMerklePathV2 {
+        let (siblings, directions, _witness_nodes, root) = path.into_parts();
+        iroha_data_model::offline::KagemushaConfidentialMerklePathV2 {
+            siblings,
+            directions,
+            root,
+        }
     }
 
     fn output_membership_path(
@@ -2636,12 +2643,7 @@ mod tests {
             leaf_index,
         )
         .expect("canonical output-membership path");
-        let (siblings, directions, _witness_nodes, root) = path.into_parts();
-        iroha_data_model::offline::KagemushaConfidentialMerklePathV2 {
-            siblings,
-            directions,
-            root,
-        }
+        output_membership_wire_path(path)
     }
 
     fn sparse_output_membership_path(
@@ -2664,12 +2666,7 @@ mod tests {
             )
             .expect("valid sparse fixture empty-leaf path");
         }
-        let (siblings, directions, _witness_nodes, root) = path.into_parts();
-        iroha_data_model::offline::KagemushaConfidentialMerklePathV2 {
-            siblings,
-            directions,
-            root,
-        }
+        output_membership_wire_path(path)
     }
 
     fn output_membership_fixture(
@@ -2795,6 +2792,12 @@ mod tests {
         bytes
     }
 
+    fn recipient_leaf(
+        witness: &mut KagemushaOutputMembershipWitnessV4,
+    ) -> &mut KagemushaOutputMembershipLeafV4 {
+        witness.recipient.as_mut().expect("recipient")
+    }
+
     #[test]
     fn output_membership_assignment_gadget_embeds_in_existing_builder() {
         use halo2_base::gates::circuit::builder::BaseCircuitBuilder;
@@ -2897,46 +2900,34 @@ mod tests {
                 witness.final_root = bump_scalar_bytes(witness.final_root);
             }),
             ("recipient commitment", |witness| {
-                let recipient = witness.recipient.as_mut().expect("recipient");
+                let recipient = recipient_leaf(witness);
                 recipient.commitment = bump_scalar_bytes(recipient.commitment);
             }),
             ("recipient index", |witness| {
-                witness.recipient.as_mut().expect("recipient").leaf_index += 1;
+                recipient_leaf(witness).leaf_index += 1;
             }),
             ("recipient update sibling", |witness| {
-                let path = &mut witness.recipient.as_mut().expect("recipient").update_path;
+                let path = &mut recipient_leaf(witness).update_path;
                 path.siblings[0] = bump_scalar_bytes(path.siblings[0]);
             }),
             ("recipient update direction", |witness| {
-                let path = &mut witness.recipient.as_mut().expect("recipient").update_path;
+                let path = &mut recipient_leaf(witness).update_path;
                 path.directions[0] ^= 1;
             }),
             ("recipient update root", |witness| {
-                let path = &mut witness.recipient.as_mut().expect("recipient").update_path;
+                let path = &mut recipient_leaf(witness).update_path;
                 path.root = bump_scalar_bytes(path.root);
             }),
             ("recipient membership sibling", |witness| {
-                let path = &mut witness
-                    .recipient
-                    .as_mut()
-                    .expect("recipient")
-                    .membership_path;
+                let path = &mut recipient_leaf(witness).membership_path;
                 path.siblings[1] = bump_scalar_bytes(path.siblings[1]);
             }),
             ("recipient membership direction", |witness| {
-                let path = &mut witness
-                    .recipient
-                    .as_mut()
-                    .expect("recipient")
-                    .membership_path;
+                let path = &mut recipient_leaf(witness).membership_path;
                 path.directions[0] ^= 1;
             }),
             ("recipient membership root", |witness| {
-                let path = &mut witness
-                    .recipient
-                    .as_mut()
-                    .expect("recipient")
-                    .membership_path;
+                let path = &mut recipient_leaf(witness).membership_path;
                 path.root = bump_scalar_bytes(path.root);
             }),
             ("change commitment", |witness| {

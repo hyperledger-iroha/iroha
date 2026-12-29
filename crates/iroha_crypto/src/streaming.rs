@@ -2172,6 +2172,61 @@ mod key_update_tests {
         mutated
     }
 
+    fn seeded_x25519_key_update() -> (KeyPair, KeyUpdate) {
+        let publisher_keys = KeyPair::try_from_seed(vec![0x5A; 32], Algorithm::Ed25519)
+            .expect("seeded Ed25519 keypair");
+        let suite = EncryptionSuite::X25519ChaCha20Poly1305([0x42; 32]);
+        let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
+        publisher_session
+            .set_local_ephemeral_x25519([0x11; 32])
+            .expect("deterministic x25519 ephemeral");
+        let update = publisher_session
+            .build_key_update([0xC7; 32], &suite, 1, 1, publisher_keys.private_key())
+            .expect("key update");
+        (publisher_keys, update)
+    }
+
+    fn x25519_viewer_session() -> StreamingSession {
+        let mut session = StreamingSession::new(CapabilityRole::Viewer);
+        session
+            .set_local_ephemeral_x25519([0x22; 32])
+            .expect("deterministic x25519 ephemeral");
+        session
+    }
+
+    fn assert_bad_remote_update(
+        update: &KeyUpdate,
+        remote_identity: &PublicKey,
+        context: &'static str,
+    ) {
+        let mut viewer_session = x25519_viewer_session();
+        let err = viewer_session
+            .process_remote_key_update(update, remote_identity)
+            .expect_err(context);
+        assert!(matches!(err, HandshakeError::BadSignature));
+        assert!(viewer_session.transport_keys().is_none());
+        assert!(viewer_session.negotiated_suite().is_none());
+    }
+
+    fn assert_content_key_roundtrip(
+        publisher_session: &mut StreamingSession,
+        viewer_session: &mut StreamingSession,
+        gck_plaintext: [u8; GROUP_CONTENT_KEY_LEN],
+    ) {
+        let content_update = publisher_session
+            .build_content_key_update(&gck_plaintext, 1, 1)
+            .expect("content key update");
+        let decrypted_gck = viewer_session
+            .process_content_key_update(&content_update)
+            .expect("decrypted group content key");
+        assert_eq!(decrypted_gck, gck_plaintext);
+        assert_eq!(
+            publisher_session.latest_gck(),
+            Some(gck_plaintext.as_slice())
+        );
+        assert_eq!(viewer_session.latest_gck(), Some(gck_plaintext.as_slice()));
+    }
+
     struct FixedTryRng {
         byte: u8,
     }
@@ -2301,10 +2356,7 @@ mod key_update_tests {
             .build_key_update(session_id, &suite, 1, 1, publisher_keys.private_key())
             .expect("publisher key update");
 
-        let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-        viewer_session
-            .set_local_ephemeral_x25519([0x22; 32])
-            .expect("deterministic x25519 ephemeral");
+        let mut viewer_session = x25519_viewer_session();
         viewer_session
             .process_remote_key_update(&publisher_update, publisher_keys.public_key())
             .expect("viewer transport keys");
@@ -2316,20 +2368,11 @@ mod key_update_tests {
             .process_remote_key_update(&viewer_update, viewer_keys.public_key())
             .expect("publisher transport keys");
 
-        let gck_plaintext = [0xAB; GROUP_CONTENT_KEY_LEN];
-        let content_update = publisher_session
-            .build_content_key_update(&gck_plaintext, 1, 1)
-            .expect("content key update");
-        let decrypted_gck = viewer_session
-            .process_content_key_update(&content_update)
-            .expect("decrypted group content key");
-
-        assert_eq!(decrypted_gck, gck_plaintext);
-        assert_eq!(
-            publisher_session.latest_gck(),
-            Some(gck_plaintext.as_slice())
+        assert_content_key_roundtrip(
+            &mut publisher_session,
+            &mut viewer_session,
+            [0xAB; GROUP_CONTENT_KEY_LEN],
         );
-        assert_eq!(viewer_session.latest_gck(), Some(gck_plaintext.as_slice()));
     }
 
     #[test]
@@ -2362,20 +2405,11 @@ mod key_update_tests {
             .process_remote_key_update(&publisher_update, publisher_keys.public_key())
             .expect("viewer transport keys");
 
-        let gck_plaintext = [0xCD; GROUP_CONTENT_KEY_LEN];
-        let content_update = publisher_session
-            .build_content_key_update(&gck_plaintext, 1, 1)
-            .expect("content key update");
-        let decrypted_gck = viewer_session
-            .process_content_key_update(&content_update)
-            .expect("decrypted group content key");
-
-        assert_eq!(decrypted_gck, gck_plaintext);
-        assert_eq!(
-            publisher_session.latest_gck(),
-            Some(gck_plaintext.as_slice())
+        assert_content_key_roundtrip(
+            &mut publisher_session,
+            &mut viewer_session,
+            [0xCD; GROUP_CONTENT_KEY_LEN],
         );
-        assert_eq!(viewer_session.latest_gck(), Some(gck_plaintext.as_slice()));
     }
 
     #[test]
@@ -2477,47 +2511,20 @@ mod key_update_tests {
 
     #[test]
     fn process_remote_key_update_rejects_malformed_remote_identity_without_state_change() {
-        let publisher_keys = KeyPair::try_from_seed(vec![0x5A; 32], Algorithm::Ed25519)
-            .expect("seeded Ed25519 keypair");
-        let suite = EncryptionSuite::X25519ChaCha20Poly1305([0x42; 32]);
-
-        let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-        publisher_session
-            .set_local_ephemeral_x25519([0x11; 32])
-            .expect("deterministic x25519 ephemeral");
-        let update = publisher_session
-            .build_key_update([0xC7; 32], &suite, 1, 1, publisher_keys.private_key())
-            .expect("key update");
+        let (_, update) = seeded_x25519_key_update();
 
         let malformed_identity =
             crate::PublicKey(crate::PublicKeyCompact::new(Algorithm::Ed25519, &[]));
-
-        let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-        viewer_session
-            .set_local_ephemeral_x25519([0x22; 32])
-            .expect("deterministic x25519 ephemeral");
-        let err = viewer_session
-            .process_remote_key_update(&update, &malformed_identity)
-            .expect_err("malformed identity must fail before signature verification");
-
-        assert!(matches!(err, HandshakeError::BadSignature));
-        assert!(viewer_session.transport_keys().is_none());
-        assert!(viewer_session.negotiated_suite().is_none());
+        assert_bad_remote_update(
+            &update,
+            &malformed_identity,
+            "malformed identity must fail before signature verification",
+        );
     }
 
     #[test]
     fn process_remote_key_update_rejects_inert_or_weak_remote_identity_without_state_change() {
-        let publisher_keys = KeyPair::try_from_seed(vec![0x5A; 32], Algorithm::Ed25519)
-            .expect("seeded Ed25519 keypair");
-        let suite = EncryptionSuite::X25519ChaCha20Poly1305([0x42; 32]);
-
-        let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-        publisher_session
-            .set_local_ephemeral_x25519([0x11; 32])
-            .expect("deterministic x25519 ephemeral");
-        let update = publisher_session
-            .build_key_update([0xC7; 32], &suite, 1, 1, publisher_keys.private_key())
-            .expect("key update");
+        let (_, update) = seeded_x25519_key_update();
 
         for remote_identity in [
             [0u8; 32],
@@ -2529,49 +2536,27 @@ mod key_update_tests {
                 &remote_identity,
             ));
 
-            let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-            viewer_session
-                .set_local_ephemeral_x25519([0x22; 32])
-                .expect("deterministic x25519 ephemeral");
-            let err = viewer_session
-                .process_remote_key_update(&update, &remote_identity)
-                .expect_err("invalid identity must fail before state mutation");
-
-            assert!(matches!(err, HandshakeError::BadSignature));
-            assert!(viewer_session.transport_keys().is_none());
-            assert!(viewer_session.negotiated_suite().is_none());
+            assert_bad_remote_update(
+                &update,
+                &remote_identity,
+                "invalid identity must fail before state mutation",
+            );
         }
     }
 
     #[test]
     fn process_remote_key_update_rejects_malformed_signature_r_without_state_change() {
-        let publisher_keys = KeyPair::try_from_seed(vec![0x5A; 32], Algorithm::Ed25519)
-            .expect("seeded Ed25519 keypair");
-        let suite = EncryptionSuite::X25519ChaCha20Poly1305([0x42; 32]);
-
-        let mut publisher_session = StreamingSession::new(CapabilityRole::Publisher);
-        publisher_session
-            .set_local_ephemeral_x25519([0x11; 32])
-            .expect("deterministic x25519 ephemeral");
-        let update = publisher_session
-            .build_key_update([0xC7; 32], &suite, 1, 1, publisher_keys.private_key())
-            .expect("key update");
+        let (publisher_keys, update) = seeded_x25519_key_update();
 
         for invalid_r in [ED25519_SMALL_ORDER_POINT, ED25519_NONCANONICAL_IDENTITY] {
             let mut tampered = update.clone();
             tampered.signature[..32].copy_from_slice(&invalid_r);
 
-            let mut viewer_session = StreamingSession::new(CapabilityRole::Viewer);
-            viewer_session
-                .set_local_ephemeral_x25519([0x22; 32])
-                .expect("deterministic x25519 ephemeral");
-            let err = viewer_session
-                .process_remote_key_update(&tampered, publisher_keys.public_key())
-                .expect_err("malformed signature R must fail before state mutation");
-
-            assert!(matches!(err, HandshakeError::BadSignature));
-            assert!(viewer_session.transport_keys().is_none());
-            assert!(viewer_session.negotiated_suite().is_none());
+            assert_bad_remote_update(
+                &tampered,
+                publisher_keys.public_key(),
+                "malformed signature R must fail before state mutation",
+            );
         }
     }
 }

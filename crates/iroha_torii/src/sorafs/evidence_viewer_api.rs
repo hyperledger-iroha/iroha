@@ -1694,53 +1694,12 @@ fn network_time_now_ms() -> u64 {
         .unwrap_or_default()
 }
 
-const EVIDENCE_VIEWER_HTML: &str = r#"<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="referrer" content="no-referrer">
-  <title>SoraFS protected evidence viewer</title>
-  <link rel="stylesheet" href="/v1/evidence/viewer/app.css">
-  <script defer src="/v1/evidence/viewer/app.js"></script>
-</head>
-<body>
-  <main aria-labelledby="viewer-title">
-    <header>
-      <p class="classification">Protected review session</p>
-      <h1 id="viewer-title">SoraFS evidence viewer</h1>
-      <p id="case-binding">Waiting for a case-bound manifest.</p>
-    </header>
-    <section id="warning" aria-live="polite">
-      <h2>Content warning</h2>
-      <p>This material may be distressing. Confirm only when you are ready to review it.</p>
-      <button id="reveal" type="button">I am ready to review</button>
-    </section>
-    <section id="stage" aria-label="Protected evidence" hidden>
-      <canvas id="evidence" width="1280" height="720"></canvas>
-      <div id="watermarks" aria-hidden="true">
-        <span></span><span></span><span></span>
-        <span></span><span></span><span></span>
-      </div>
-    </section>
-    <p id="status" role="status">No evidence frame loaded.</p>
-  </main>
-</body>
-</html>
-"#;
+const EVIDENCE_VIEWER_HTML: &str = include_str!("assets/v1/viewer.html");
 
-const EVIDENCE_VIEWER_CSS: &str = r#"*{box-sizing:border-box}html{color-scheme:dark;background:#090b10}
-body{margin:0;background:#090b10;color:#f5f7fb;font:16px/1.5 system-ui,sans-serif;user-select:none}
-main{max-width:92rem;margin:auto;padding:1.5rem}header{border-bottom:1px solid #394257;margin-bottom:1.5rem}
-.classification{color:#ffc857;font-weight:800;letter-spacing:.08em;text-transform:uppercase}
-#warning{max-width:44rem;padding:1.25rem;border:2px solid #ffc857;background:#181710}
-button{padding:.7rem 1rem;border:0;border-radius:.25rem;background:#f2f5ff;color:#111827;font-weight:800}
-#stage{position:relative;overflow:hidden;background:#000;min-height:20rem;border:1px solid #65708a}
-#evidence{display:block;width:100%;height:auto;max-height:78vh;object-fit:contain}
-#watermarks{position:absolute;inset:-10%;display:grid;grid-template-columns:repeat(3,1fr);
-align-items:center;justify-items:center;pointer-events:none;transform:rotate(-18deg);opacity:.3}
-#watermarks span{font-weight:900;color:#fff;text-shadow:0 0 3px #000;white-space:nowrap}
-#status{color:#b7c1d9}@media print{body{display:none!important}}"#;
+const EVIDENCE_VIEWER_CSS: &str = concat!(
+    include_str!("assets/v1/viewer.css"),
+    r#"#status{color:#b7c1d9}@media print{body{display:none!important}}"#
+);
 
 const EVIDENCE_VIEWER_JS: &str = r#"'use strict';
 (() => {
@@ -1818,15 +1777,23 @@ const EVIDENCE_VIEWER_JS: &str = r#"'use strict';
 mod tests {
     use super::*;
 
-    #[test]
-    fn embedded_viewer_is_no_store_and_disables_offline_execution() {
-        let response = static_asset_response("text/html; charset=utf-8", EVIDENCE_VIEWER_HTML);
+    fn assert_no_store(response: &Response, missing_header: &str, directive: &str) {
         let cache_control = response
             .headers()
             .get(CACHE_CONTROL)
             .and_then(|value| value.to_str().ok())
-            .expect("cache-control");
-        assert!(cache_control.contains("no-store"));
+            .expect(missing_header);
+        assert!(cache_control.contains(directive));
+    }
+
+    fn assert_json_string_field(value: &Value, field: &str) {
+        assert!(value.get(field).and_then(Value::as_str).is_some());
+    }
+
+    #[test]
+    fn embedded_viewer_is_no_store_and_disables_offline_execution() {
+        let response = static_asset_response("text/html; charset=utf-8", EVIDENCE_VIEWER_HTML);
+        assert_no_store(&response, "cache-control", "no-store");
         let csp = response
             .headers()
             .get("content-security-policy")
@@ -2041,12 +2008,7 @@ mod tests {
         );
         assert_eq!(value.get("has_more").and_then(Value::as_bool), Some(false));
         assert_eq!(value.get("page_limit").and_then(Value::as_u64), Some(17));
-        assert!(
-            value
-                .get("projection_norito_b64")
-                .and_then(Value::as_str)
-                .is_some()
-        );
+        assert_json_string_field(&value, "projection_norito_b64");
         let anchor = value
             .get("checkpoint_anchor")
             .and_then(Value::as_object)
@@ -2129,12 +2091,7 @@ mod tests {
                 .and_then(Value::as_u64),
             Some(4)
         );
-        assert!(
-            value
-                .get("status_norito_b64")
-                .and_then(Value::as_str)
-                .is_some()
-        );
+        assert_json_string_field(&value, "status_norito_b64");
         for retired_duplicate in [
             "latest_receipt_sequence",
             "latest_receipt_digest_hex",
@@ -2173,12 +2130,7 @@ mod tests {
     async fn active_retention_is_a_payload_free_conflict() {
         let response = service_error(EvidenceViewerErrorV1::RetentionActive);
         assert_eq!(response.status(), StatusCode::CONFLICT);
-        let cache_control = response
-            .headers()
-            .get(CACHE_CONTROL)
-            .and_then(|value| value.to_str().ok())
-            .expect("cache-control");
-        assert!(cache_control.contains("no-store"));
+        assert_no_store(&response, "cache-control", "no-store");
         let body = axum::body::to_bytes(response.into_body(), 1_024)
             .await
             .expect("collect retention error");

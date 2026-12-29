@@ -5,13 +5,7 @@
         let error = policy
             .validate()
             .expect_err("output ciphertext count above input count must fail");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "max_output_ciphertexts",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "max_output_ciphertexts");
     }
 
     #[test]
@@ -21,13 +15,7 @@
         let error = policy
             .validate()
             .expect_err("unsupported rounding mode must fail admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "rounding_mode",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "rounding_mode");
     }
 
     #[test]
@@ -40,26 +28,14 @@
         let error = depth_overflow
             .validate()
             .expect_err("policy depth above exact evaluator budget must fail");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "max_multiplication_depth",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "max_multiplication_depth");
 
         let mut bootstrap_overflow = sample_fhe_execution_policy();
         bootstrap_overflow.max_bootstrap_count = evaluator_budget.max_bootstrap_refresh_rounds + 1;
         let error = bootstrap_overflow
             .validate()
             .expect_err("policy bootstrap count above exact evaluator budget must fail");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "max_bootstrap_count",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "max_bootstrap_count");
     }
 
     #[test]
@@ -69,13 +45,7 @@
         let error = policy
             .validate()
             .expect_err("public-key proof statement placeholder must fail admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "public_key_proof_statement_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "public_key_proof_statement_digest");
         assert!(error.to_string().contains("zero prehash sentinel"));
     }
 
@@ -86,13 +56,7 @@
         let error = policy
             .validate()
             .expect_err("production FHE execution policies must bind public-key proof statements");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "public_key_proof_statement_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "public_key_proof_statement_digest");
     }
 
     #[test]
@@ -103,13 +67,7 @@
         let error = non_full_bootstrap_policy
             .validate()
             .expect_err("release-audit fields must require full-bootstrap material policy");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "full_bootstrap_release_audit_package",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "full_bootstrap_release_audit_package");
 
         let reviewer_keypair = sample_ed25519_keypair(0x50);
         let (package, package_digest) =
@@ -124,13 +82,7 @@
         let error = package_only_policy
             .validate()
             .expect_err("release-audit package alone must be rejected");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "full_bootstrap_release_audit_package_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "full_bootstrap_release_audit_package_digest");
         assert!(
             error
                 .to_string()
@@ -142,13 +94,7 @@
         let error = digest_only_policy
             .validate()
             .expect_err("release-audit package digest alone must be rejected");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "full_bootstrap_release_audit_package",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "full_bootstrap_release_audit_package");
         assert!(error.to_string().contains("requires release audit package"));
 
         let mut reviewer_id_only_policy = full_bootstrap_policy.clone();
@@ -157,13 +103,7 @@
         let error = reviewer_id_only_policy
             .validate()
             .expect_err("release-audit trusted reviewer id alone must be rejected");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "full_bootstrap_release_audit_package",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "full_bootstrap_release_audit_package");
         assert!(error.to_string().contains("requires release audit package"));
 
         let mut reviewer_key_only_policy = full_bootstrap_policy;
@@ -172,13 +112,7 @@
         let error = reviewer_key_only_policy
             .validate()
             .expect_err("release-audit trusted reviewer public key alone must be rejected");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "full_bootstrap_release_audit_package",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "full_bootstrap_release_audit_package");
         assert!(error.to_string().contains("requires release audit package"));
     }
 
@@ -264,15 +198,22 @@
         let machine_generated_params = ram_lfe_bfv_parameters_v1();
         let machine_generated_artifacts = sample_full_bootstrap_circuit_artifacts();
         let machine_generated_material = sample_full_bootstrap_material(&machine_generated_params);
-        let (machine_generated_package, machine_generated_package_digest) =
-            iroha_crypto::fhe_bfv::bfv_full_bootstrap_release_audit_package_and_digest_for_artifacts_v1(
+        let machine_generated_package =
+            iroha_crypto::fhe_bfv::bfv_full_bootstrap_release_audit_package_for_artifacts_v1(
                 &machine_generated_params,
                 &machine_generated_material,
                 &machine_generated_artifacts,
                 SAMPLE_FULL_BOOTSTRAP_RELEASE_AUDIT_REVIEWER_ID,
                 reviewer_keypair.private_key(),
             )
-            .expect("machine-generated package remains structurally valid for deterministic evidence");
+            .expect(
+                "machine-generated package remains structurally valid for deterministic evidence",
+            );
+        let machine_generated_package_digest =
+            iroha_crypto::fhe_bfv::bfv_full_bootstrap_release_audit_package_digest_v1(
+                &machine_generated_package,
+            )
+            .expect("machine-generated package digest");
         let mut machine_generated_policy = policy.clone();
         machine_generated_policy.full_bootstrap_release_audit_package =
             Some(machine_generated_package);
@@ -281,13 +222,7 @@
         let error = machine_generated_policy
             .validate()
             .expect_err("policy must reject machine-generated release-audit bodies");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "full_bootstrap_release_audit_package",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "full_bootstrap_release_audit_package");
         assert!(error.to_string().contains("machine-generated"));
 
         let mut stale_digest_policy = policy.clone();
@@ -295,13 +230,7 @@
         let error = stale_digest_policy
             .validate()
             .expect_err("policy must reject a release-audit package digest mismatch");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "full_bootstrap_release_audit_package_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "full_bootstrap_release_audit_package_digest");
         assert!(error.to_string().contains("does not match"));
 
         let mut zero_digest_policy = policy.clone();
@@ -416,13 +345,7 @@
         let error = record_digest_alias_policy
             .validate()
             .expect_err("policy must reject a package record digest as the pinned package digest");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "full_bootstrap_release_audit_package_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "full_bootstrap_release_audit_package_digest");
         assert!(error.to_string().contains("record digest"));
 
         let mut manifest_digest_alias_policy = policy.clone();
@@ -431,13 +354,7 @@
         let error = manifest_digest_alias_policy.validate().expect_err(
             "policy must reject a package manifest digest as the pinned package digest",
         );
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "full_bootstrap_release_audit_package_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "full_bootstrap_release_audit_package_digest");
         assert!(error.to_string().contains("manifest digest"));
 
         let mut blank_reviewer_policy = policy.clone();
@@ -492,13 +409,7 @@
         let error = wrong_reviewer_policy
             .validate()
             .expect_err("policy must reject a release-audit package signed by another reviewer");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "full_bootstrap_release_audit_package",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "full_bootstrap_release_audit_package");
         assert!(error.to_string().contains("reviewer"));
     }
 
@@ -509,13 +420,7 @@
         let error = missing_digest
             .validate()
             .expect_err("bootstrap-capable policies must bind bootstrap proof statement digest");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "bootstrap_key_zero_refresh_proof_statement_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "bootstrap_key_zero_refresh_proof_statement_digest");
 
         missing_digest.max_bootstrap_count = 0;
         missing_digest
@@ -535,39 +440,21 @@
         let error = ambiguous_statement
             .validate()
             .expect_err("policies must not bind both bootstrap statement classes");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "full_bootstrap_material_proof_statement_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "full_bootstrap_material_proof_statement_digest");
 
         let mut stale_digest = sample_fhe_execution_policy();
         stale_digest.max_bootstrap_count = 0;
         let error = stale_digest
             .validate()
             .expect_err("policies without bootstrap budget must reject stale proof statements");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "bootstrap_key_zero_refresh_proof_statement_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "bootstrap_key_zero_refresh_proof_statement_digest");
 
         let mut stale_full_digest = full_bootstrap_statement;
         stale_full_digest.max_bootstrap_count = 0;
         let error = stale_full_digest.validate().expect_err(
             "policies without bootstrap budget must reject stale full-bootstrap proof statements",
         );
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "full_bootstrap_material_proof_statement_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "full_bootstrap_material_proof_statement_digest");
     }
 
     #[test]
@@ -580,13 +467,7 @@
         let error = zero_refresh_statement
             .validate()
             .expect_err("zero-refresh statement placeholder must fail admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "bootstrap_key_zero_refresh_proof_statement_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "bootstrap_key_zero_refresh_proof_statement_digest");
         assert!(error.to_string().contains("zero prehash sentinel"));
 
         let mut full_bootstrap_statement = sample_fhe_execution_policy();
@@ -596,13 +477,7 @@
         let error = full_bootstrap_statement
             .validate()
             .expect_err("full-bootstrap material statement placeholder must fail admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "full_bootstrap_material_proof_statement_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "full_bootstrap_material_proof_statement_digest");
         assert!(error.to_string().contains("zero prehash sentinel"));
     }
 
@@ -615,13 +490,7 @@
         let error = evaluation_key_digest
             .validate()
             .expect_err("evaluation-key digest placeholder must fail admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "evaluation_key_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "evaluation_key_digest");
         assert!(error.to_string().contains("zero prehash sentinel"));
 
         let mut refresh_transcript_digest = sample_fhe_execution_policy();
@@ -629,13 +498,7 @@
         let error = refresh_transcript_digest
             .validate()
             .expect_err("refresh-transcript digest placeholder must fail admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "evaluation_key_refresh_transcript_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "evaluation_key_refresh_transcript_digest");
         assert!(error.to_string().contains("zero prehash sentinel"));
     }
 
@@ -688,13 +551,7 @@
         let error = malformed
             .public_key_proof_statement_digest(&params)
             .expect_err("malformed transcript public keys must fail statement derivation");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "public_key",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "public_key");
 
         let all_zero_key = BfvEvaluationKeyRefreshTranscriptV1 {
             public_key: BfvPublicKey {
@@ -707,13 +564,7 @@
         let error = all_zero_key
             .public_key_proof_statement_digest(&params)
             .expect_err("inert all-zero transcript public keys must fail statement derivation");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "public_key_proof_statement_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "public_key_proof_statement_digest");
         assert!(
             error.to_string().contains("all zero"),
             "unexpected error: {error}"
@@ -788,13 +639,7 @@
         let error = transcript
             .ciphertext_proof_statement_digest(&params, &all_zero, 0)
             .expect_err("all-zero ciphertexts must fail statement derivation");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "ciphertext_proof_statement_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "ciphertext_proof_statement_digest");
         assert!(
             error.to_string().contains("all-zero ciphertext"),
             "unexpected error: {error}"
@@ -811,13 +656,7 @@
         let error = all_zero_key_transcript
             .ciphertext_proof_statement_digest(&params, &ciphertext, declared_bound)
             .expect_err("inert all-zero transcript public keys must fail ciphertext statements");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "ciphertext_proof_statement_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "ciphertext_proof_statement_digest");
         assert!(
             error.to_string().contains("all zero"),
             "unexpected error: {error}"
@@ -826,13 +665,7 @@
         let error = transcript
             .ciphertext_proof_statement_digest(&params, &ciphertext, u128::MAX)
             .expect_err("impossible exact residual bounds must fail statement derivation");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "ciphertext_proof_statement_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "ciphertext_proof_statement_digest");
         assert!(
             error
                 .to_string()
@@ -967,13 +800,7 @@
                 BfvRefreshTranscriptModeV1::ExactLift,
             )
             .expect_err("bootstrap transcript seed drift must fail");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "bootstrap_key_zero_refresh_proof_statement_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "bootstrap_key_zero_refresh_proof_statement_digest");
 
         let mut drifted_evaluation_keys = evaluation_keys.clone();
         drifted_evaluation_keys.relinearization_key.entries[0].b[0] =
@@ -1006,13 +833,7 @@
                 BfvRefreshTranscriptModeV1::ExactLift,
             )
             .expect_err("bootstrap transcript metadata drift must fail");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "bootstrap_transcript",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "bootstrap_transcript");
     }
 
     #[test]
@@ -1186,13 +1007,7 @@
                 &missing_material_keys,
             )
             .expect_err("full-bootstrap mode without material must fail");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "full_bootstrap_material_proof_statement_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "full_bootstrap_material_proof_statement_digest");
     }
 
     #[test]
@@ -1266,13 +1081,7 @@
         let error = all_zero_rotation_seed
             .validate_seed_bounds()
             .expect_err("all-zero rotation transcript seeds must fail admission preflight");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "rotation_transcripts.seed",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "rotation_transcripts.seed");
 
         let mut all_zero_bootstrap_seed = sample_bfv_refresh_transcript();
         all_zero_bootstrap_seed.bootstrap_transcript = Some(BfvBootstrapRefreshTranscriptV1 {
@@ -1283,13 +1092,7 @@
         let error = all_zero_bootstrap_seed
             .validate_seed_bounds()
             .expect_err("all-zero bootstrap transcript seeds must fail admission preflight");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "bootstrap_transcript.seed",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "bootstrap_transcript.seed");
     }
 
     #[test]
@@ -1304,13 +1107,7 @@
         let error = transcript
             .validate_seed_bounds()
             .expect_err("too many rotation transcript seeds must fail admission preflight");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "rotation_transcripts",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "rotation_transcripts");
     }
 
     #[test]
@@ -1325,13 +1122,7 @@
         let error = zero_rotation_steps
             .validate_seed_bounds()
             .expect_err("zero rotation transcript steps must fail admission preflight");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "rotation_transcripts.rotation_steps",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "rotation_transcripts.rotation_steps");
 
         let mut duplicate_rotation_steps = sample_bfv_refresh_transcript();
         duplicate_rotation_steps.rotation_transcripts = vec![
@@ -1347,13 +1138,7 @@
         let error = duplicate_rotation_steps
             .validate_seed_bounds()
             .expect_err("duplicate rotation transcript steps must fail admission preflight");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "rotation_transcripts.rotation_steps",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "rotation_transcripts.rotation_steps");
     }
 
     #[test]
@@ -1368,13 +1153,7 @@
         let error = oversized_rotation_seed
             .validate_seed_bounds()
             .expect_err("oversized rotation transcript seeds must fail admission preflight");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "rotation_transcripts.seed",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "rotation_transcripts.seed");
 
         let mut oversized_bootstrap_seed = sample_bfv_refresh_transcript();
         oversized_bootstrap_seed.bootstrap_transcript = Some(BfvBootstrapRefreshTranscriptV1 {
@@ -1385,13 +1164,7 @@
         let error = oversized_bootstrap_seed
             .validate_seed_bounds()
             .expect_err("oversized bootstrap transcript seeds must fail admission preflight");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "bootstrap_transcript.seed",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "bootstrap_transcript.seed");
     }
 
     #[test]
@@ -1422,13 +1195,7 @@
         let error = oversized_key_id
             .validate_seed_bounds()
             .expect_err("oversized bootstrap transcript key ids must fail admission preflight");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "bootstrap_transcript.key_id",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "bootstrap_transcript.key_id");
 
         let mut padded_key_id = sample_bfv_refresh_transcript();
         padded_key_id.bootstrap_transcript = Some(BfvBootstrapRefreshTranscriptV1 {
@@ -1439,13 +1206,7 @@
         let error = padded_key_id
             .validate_seed_bounds()
             .expect_err("padded bootstrap transcript key ids must fail admission preflight");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "bootstrap_transcript.key_id",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "bootstrap_transcript.key_id");
 
         let mut control_byte_key_id = sample_bfv_refresh_transcript();
         control_byte_key_id.bootstrap_transcript = Some(BfvBootstrapRefreshTranscriptV1 {
@@ -1456,13 +1217,7 @@
         let error = control_byte_key_id
             .validate_seed_bounds()
             .expect_err("non-printable bootstrap transcript key ids must fail admission preflight");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "bootstrap_transcript.key_id",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "bootstrap_transcript.key_id");
 
         let mut delimiter_key_id = sample_bfv_refresh_transcript();
         delimiter_key_id.bootstrap_transcript = Some(BfvBootstrapRefreshTranscriptV1 {
@@ -1473,13 +1228,7 @@
         let error = delimiter_key_id
             .validate_seed_bounds()
             .expect_err("delimiter bootstrap transcript key ids must fail admission preflight");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "bootstrap_transcript.key_id",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "bootstrap_transcript.key_id");
     }
 
     #[test]
@@ -1493,13 +1242,7 @@
         let error = zero_rounds
             .validate_seed_bounds()
             .expect_err("zero bootstrap transcript rounds must fail admission preflight");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "bootstrap_transcript.max_refresh_rounds",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "bootstrap_transcript.max_refresh_rounds");
 
         let mut over_budget_rounds = sample_bfv_refresh_transcript();
         over_budget_rounds.bootstrap_transcript = Some(BfvBootstrapRefreshTranscriptV1 {
@@ -1512,13 +1255,7 @@
         let error = over_budget_rounds
             .validate_seed_bounds()
             .expect_err("over-budget bootstrap transcript rounds must fail admission preflight");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "bootstrap_transcript.max_refresh_rounds",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "bootstrap_transcript.max_refresh_rounds");
     }
 
     #[test]
@@ -1541,13 +1278,7 @@
                 BfvRefreshTranscriptModeV1::ExactLift,
             )
             .expect_err("malformed transcript public keys must fail before bundle validation");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "public_key",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "public_key");
     }
 
     #[test]
@@ -1623,13 +1354,7 @@
         let err = transcript
             .digest_for_evaluation_keys(&params, &bundle)
             .expect_err("exact transcript digest must reject bounded-noise refresh masks");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "refresh_transcript",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&err, "refresh_transcript");
     }
 
     #[test]
@@ -1640,13 +1365,7 @@
         let error = policy
             .validate_for_param_set(&param_set)
             .expect_err("withdrawn parameter sets must reject new execution policy admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "param_set.lifecycle",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "param_set.lifecycle");
     }
 
     #[test]
@@ -1658,39 +1377,21 @@
         let error = policy
             .validate_for_param_set(&wrong_param_name)
             .expect_err("policy must not bind to a different parameter set name");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "param_set",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "param_set");
 
         let mut wrong_version = sample_fhe_param_set();
         wrong_version.version = NonZeroU32::new(3).expect("nonzero");
         let error = policy
             .validate_for_param_set(&wrong_version)
             .expect_err("policy must not bind to a different parameter set version");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "param_set_version",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "param_set_version");
 
         let mut shallow_param_set = sample_fhe_param_set();
         shallow_param_set.max_multiplicative_depth = NonZeroU16::new(1).expect("nonzero");
         let error = policy
             .validate_for_param_set(&shallow_param_set)
             .expect_err("policy depth cannot exceed the parameter-set budget");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "max_multiplication_depth",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "max_multiplication_depth");
 
         let mut proposed_param_set = sample_fhe_param_set();
         proposed_param_set.lifecycle = FheParamLifecycleV1::Proposed;
@@ -1699,13 +1400,7 @@
         let error = policy
             .validate_for_param_set(&proposed_param_set)
             .expect_err("proposed parameter sets are not executable");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "param_set.lifecycle",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "param_set.lifecycle");
     }
 
     #[test]
@@ -1733,13 +1428,7 @@
         let error = bundle
             .validate_for_admission()
             .expect_err("production governance bundles must bind public-key proof statements");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "public_key_proof_statement_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "public_key_proof_statement_digest");
     }
 
     #[test]
@@ -1753,13 +1442,7 @@
         let error = job
             .validate()
             .expect_err("duplicate input state keys must be rejected");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "inputs.state_key",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "inputs.state_key");
     }
 
     #[test]
@@ -1769,13 +1452,7 @@
         let error = job
             .validate()
             .expect_err("input commitment placeholder must fail job admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "inputs.commitment",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "inputs.commitment");
         assert!(error.to_string().contains("zero prehash sentinel"));
     }
 
@@ -1924,13 +1601,7 @@
         let error = relative_input
             .validate()
             .expect_err("input state keys must be absolute");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "inputs.state_key",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "inputs.state_key");
 
         let mut empty_input = sample_fhe_job_spec();
         empty_input.inputs[0].state_key = "   ".to_string();
@@ -1950,13 +1621,7 @@
         let error = relative_output
             .validate()
             .expect_err("output state keys must be absolute");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "output_state_key",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "output_state_key");
     }
 
     #[test]
@@ -1966,13 +1631,7 @@
         let error = job
             .validate_for_execution(&sample_fhe_execution_policy(), &sample_fhe_param_set())
             .expect_err("job with policy mismatch must fail execution admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "policy_name",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "policy_name");
     }
 
     #[test]
@@ -1991,13 +1650,7 @@
         let error = too_many_inputs
             .validate_for_execution(&policy, &param_set)
             .expect_err("jobs above policy input count must fail admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "inputs",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "inputs");
 
         let mut depth_overflow = sample_fhe_job_spec();
         depth_overflow.operation = FheJobOperationV1::Multiply;
@@ -2005,13 +1658,7 @@
         let error = depth_overflow
             .validate_for_execution(&policy, &param_set)
             .expect_err("jobs above policy multiplication depth must fail admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "requested_multiplication_depth",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "requested_multiplication_depth");
 
         let mut rotation_overflow = sample_fhe_job_spec();
         rotation_overflow.operation = FheJobOperationV1::RotateLeft;
@@ -2020,13 +1667,7 @@
         let error = rotation_overflow
             .validate_for_execution(&policy, &param_set)
             .expect_err("jobs above policy rotation budget must fail admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "rotation_steps",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "rotation_steps");
 
         let mut bootstrap_overflow = sample_fhe_job_spec();
         bootstrap_overflow.operation = FheJobOperationV1::Bootstrap;
@@ -2035,26 +1676,14 @@
         let error = bootstrap_overflow
             .validate_for_execution(&policy, &param_set)
             .expect_err("jobs above policy bootstrap budget must fail admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "bootstrap_count",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "bootstrap_count");
 
         let mut input_payload_overflow = sample_fhe_job_spec();
         input_payload_overflow.inputs[0].payload_bytes = NonZeroU64::new(131_073).expect("nonzero");
         let error = input_payload_overflow
             .validate_for_execution(&policy, &param_set)
             .expect_err("inputs above ciphertext size policy must fail admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "inputs.payload_bytes",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "inputs.payload_bytes");
 
         let mut tight_policy = sample_fhe_execution_policy();
         tight_policy.max_ciphertext_bytes = NonZeroU64::new(2_048).expect("nonzero");
@@ -2062,13 +1691,7 @@
         let output_error = sample_fhe_job_spec()
             .validate_for_execution(&tight_policy, &param_set)
             .expect_err("deterministic output above ciphertext size policy must fail admission");
-        assert!(matches!(
-            output_error,
-            SoracloudManifestError::InvalidField {
-                field: "output_state_key",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&output_error, "output_state_key");
     }
 
     #[test]
@@ -2083,13 +1706,7 @@
         let projection_error = job
             .try_deterministic_output_payload_bytes()
             .expect_err("projected FHE output overflow must be reported");
-        assert!(matches!(
-            projection_error,
-            SoracloudManifestError::InvalidField {
-                field: "output_state_key",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&projection_error, "output_state_key");
         assert_eq!(
             job.deterministic_output_payload_bytes(),
             u64::MAX,
@@ -2099,13 +1716,7 @@
         let admission_error = job
             .validate_for_execution(&policy, &sample_fhe_param_set())
             .expect_err("overflowed FHE output projection must fail execution admission");
-        assert!(matches!(
-            admission_error,
-            SoracloudManifestError::InvalidField {
-                field: "output_state_key",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&admission_error, "output_state_key");
     }
 
     #[test]
@@ -2118,26 +1729,14 @@
         let error = wrong_param_name
             .validate_for_execution(&policy, &param_set)
             .expect_err("job parameter name must match the execution policy");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "param_set",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "param_set");
 
         let mut wrong_param_version = sample_fhe_job_spec();
         wrong_param_version.param_set_version = NonZeroU32::new(3).expect("nonzero");
         let error = wrong_param_version
             .validate_for_execution(&policy, &param_set)
             .expect_err("job parameter version must match the execution policy");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "param_set_version",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "param_set_version");
     }
 
     #[test]
@@ -2218,13 +1817,7 @@
         let error = policy
             .validate()
             .expect_err("unsorted approver list must be rejected");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "approver_ids",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "approver_ids");
     }
 
     #[test]
@@ -2235,13 +1828,7 @@
         let error = request
             .validate_for_policy(&policy)
             .expect_err("ttl overflow must be rejected");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "requested_ttl_blocks",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "requested_ttl_blocks");
     }
 
     #[test]
@@ -2253,12 +1840,5 @@
         let error = request
             .validate_for_policy(&policy)
             .expect_err("break-glass should fail when policy disallows it");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "break_glass",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "break_glass");
     }
-

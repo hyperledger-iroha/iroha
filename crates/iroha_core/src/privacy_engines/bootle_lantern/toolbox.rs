@@ -25,6 +25,8 @@ use sha3::{Digest, Sha3_256};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(test)]
+use super::transcript::PresentationTranscriptV1;
 use super::{
     params::{
         APPLICATION_MODULUS_INVERSE_IN_PROOF_V1, APPLICATION_RING_DEGREE_V1, APPLICATION_ROWS_V1,
@@ -38,8 +40,7 @@ use super::{
     },
     ring::ProofPolynomialV1,
     transcript::{
-        MatrixRoleV1, PresentationTranscriptV1, ProofMatrixV1, ProofTranscriptCoreV1,
-        TranscriptErrorV1,
+        MatrixRoleV1, ProofMatrixV1, ProofTranscriptCoreV1, TranscriptErrorV1,
         expand_proof_matrix_v1,
     },
 };

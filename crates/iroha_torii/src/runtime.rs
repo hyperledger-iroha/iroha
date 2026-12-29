@@ -2000,6 +2000,51 @@ mod tests {
 
     use super::*;
 
+    fn test_state_with_world(world: iroha_core::state::World) -> std::sync::Arc<State> {
+        std::sync::Arc::new(State::new_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        ))
+    }
+
+    fn default_test_state() -> std::sync::Arc<State> {
+        test_state_with_world(iroha_core::state::World::default())
+    }
+
+    fn persist_test_projection_checkpoint(
+        state: &State,
+        shards: Vec<iroha_core::query::projection_checkpoint::QueryProjectionCheckpointShard>,
+    ) -> iroha_crypto::HashOf<iroha_data_model::block::BlockHeader> {
+        let expected_hash =
+            iroha_crypto::HashOf::<iroha_data_model::block::BlockHeader>::from_untyped_unchecked(
+                iroha_crypto::Hash::new([0x5A; iroha_crypto::Hash::LENGTH]),
+            );
+        state.persist_query_projection_checkpoint(Some(
+            iroha_core::query::projection_checkpoint::QueryProjectionCheckpoint::from_index_status(
+                iroha_core::query::index_status::QueryIndexStatus {
+                    indexed_height: 44,
+                    indexed_block_hash: Some(expected_hash),
+                },
+                1_714_000_444,
+                shards,
+            ),
+        ));
+        expected_hash
+    }
+
+    fn assert_projection_capability_contract(projection: &NodeProjectionCapabilities) {
+        assert_eq!(
+            projection.archive_version,
+            QUERY_PROJECTION_SHARD_ARCHIVE_VERSION
+        );
+        assert_eq!(projection.rowset_codec, QUERY_PROJECTION_SHARD_ROWSET_CODEC);
+        assert_eq!(projection.archive_export_v1, cfg!(feature = "app_api"));
+        assert_eq!(projection.checkpoint_plan_v1, cfg!(feature = "app_api"));
+        assert_eq!(projection.checkpoint_publish_v1, cfg!(feature = "app_api"));
+        assert_eq!(projection.shard_catalog_v1, cfg!(feature = "app_api"));
+    }
+
     #[cfg(feature = "app_api")]
     fn checked_projection_ed25519_keypair(seed: u8) -> iroha_crypto::KeyPair {
         iroha_crypto::KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
@@ -2033,64 +2078,155 @@ mod tests {
     }
 
     #[cfg(feature = "app_api")]
-    fn projection_checkpoint_request_for_state(
-        state: &std::sync::Arc<State>,
-        emitted_at_unix: u64,
-        archive_emitted_at_unix: u64,
-        manifest_seed: u8,
-        ticket_seed: u8,
-    ) -> NodeProjectionCheckpointPublishRequest {
-        let mut shards = Vec::new();
-        let mut next_seed = 0u8;
-        let mut push_entries = |resource: &str, entries: Vec<NodeProjectionShardCatalogEntry>| {
-            for entry in entries {
-                shards.push(NodeProjectionCheckpointPublishShardRef {
-                    resource: resource.to_owned(),
-                    partition_id: entry.partition_id,
-                    asset_definition_id: entry.asset_definition_id,
-                    archive_emitted_at_unix,
-                    manifest_digest_hex: hex::encode([manifest_seed.wrapping_add(next_seed); 32]),
-                    storage_ticket_hex: hex::encode([ticket_seed.wrapping_add(next_seed); 32]),
-                });
-                next_seed = next_seed.wrapping_add(1);
-            }
+    mod projection_fixtures {
+        use iroha_data_model::{
+            Registrable,
+            prelude::{
+                Account, Asset, AssetDefinition, AssetDefinitionId, AssetId, Domain, DomainId,
+            },
         };
-        push_entries(
-            "accounts",
-            build_accounts_projection_shard_catalog_entries(state.as_ref()),
-        );
-        push_entries(
-            "account_assets",
-            build_account_assets_projection_shard_catalog_entries(state.as_ref()),
-        );
-        push_entries(
-            "asset_holders",
-            build_asset_holders_projection_shard_catalog_entries(state.as_ref(), None)
-                .expect("asset_holders catalog"),
-        );
-        push_entries(
-            "asset_definitions",
-            build_asset_definitions_projection_shard_catalog_entries(state.as_ref()),
-        );
-        push_entries(
-            "domains",
-            build_domains_projection_shard_catalog_entries(state.as_ref()),
-        );
-        NodeProjectionCheckpointPublishRequest {
-            emitted_at_unix: Some(emitted_at_unix),
-            shards,
+        use iroha_primitives::numeric::Quantity;
+
+        use super::*;
+
+        fn accounts_from_seeds(seeds: Vec<u8>) -> Vec<iroha_data_model::account::AccountId> {
+            seeds.into_iter().map(checked_projection_account).collect()
+        }
+
+        fn registered_accounts(accounts: &[iroha_data_model::account::AccountId]) -> Vec<Account> {
+            let authority_id = &accounts[0];
+            accounts
+                .iter()
+                .cloned()
+                .map(|account_id| Account::new(account_id).build(authority_id))
+                .collect()
+        }
+
+        pub(super) fn account_state(
+            domain_name: &str,
+            seeds: Vec<u8>,
+        ) -> (
+            std::sync::Arc<State>,
+            Vec<iroha_data_model::account::AccountId>,
+        ) {
+            let accounts = accounts_from_seeds(seeds);
+            let authority_id = &accounts[0];
+            let domain_id = DomainId::try_new(domain_name, "universal").expect("domain");
+            let world = iroha_core::state::World::with(
+                [Domain::new(domain_id).build(authority_id)],
+                registered_accounts(&accounts),
+                [],
+            );
+            (test_state_with_world(world), accounts)
+        }
+
+        pub(super) fn asset_holder_state(
+            domain_name: &str,
+            seeds: Vec<u8>,
+            definition_names: Vec<&'static str>,
+            holdings: Vec<(usize, usize, u32)>,
+        ) -> (
+            std::sync::Arc<State>,
+            Vec<iroha_data_model::account::AccountId>,
+            Vec<AssetDefinitionId>,
+        ) {
+            let accounts = accounts_from_seeds(seeds);
+            let authority_id = &accounts[0];
+            let domain_id = DomainId::try_new(domain_name, "universal").expect("domain");
+            let definition_ids = definition_names
+                .iter()
+                .map(|name| AssetDefinitionId::new(domain_id.clone(), name.parse().expect("name")))
+                .collect::<Vec<_>>();
+            let definitions = definition_ids
+                .iter()
+                .zip(definition_names)
+                .map(|(definition_id, name)| {
+                    AssetDefinition::numeric(definition_id.clone())
+                        .with_name(name.to_owned())
+                        .build(authority_id)
+                })
+                .collect::<Vec<_>>();
+            let assets = holdings
+                .into_iter()
+                .map(|(definition_index, account_index, quantity)| {
+                    Asset::new(
+                        AssetId::new(
+                            definition_ids[definition_index].clone(),
+                            accounts[account_index].clone(),
+                        ),
+                        Quantity::from(quantity),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let world = iroha_core::state::World::with_assets(
+                [Domain::new(domain_id).build(authority_id)],
+                registered_accounts(&accounts),
+                definitions,
+                assets,
+                [],
+            );
+            (test_state_with_world(world), accounts, definition_ids)
+        }
+
+        pub(super) fn checkpoint_request(
+            state: &std::sync::Arc<State>,
+            emitted_at_unix: u64,
+            archive_emitted_at_unix: u64,
+            manifest_seed: u8,
+            ticket_seed: u8,
+        ) -> NodeProjectionCheckpointPublishRequest {
+            let mut shards = Vec::new();
+            let mut next_seed = 0u8;
+            let mut push_entries =
+                |resource: &str, entries: Vec<NodeProjectionShardCatalogEntry>| {
+                    for entry in entries {
+                        shards.push(NodeProjectionCheckpointPublishShardRef {
+                            resource: resource.to_owned(),
+                            partition_id: entry.partition_id,
+                            asset_definition_id: entry.asset_definition_id,
+                            archive_emitted_at_unix,
+                            manifest_digest_hex: hex::encode(
+                                [manifest_seed.wrapping_add(next_seed); 32],
+                            ),
+                            storage_ticket_hex: hex::encode(
+                                [ticket_seed.wrapping_add(next_seed); 32],
+                            ),
+                        });
+                        next_seed = next_seed.wrapping_add(1);
+                    }
+                };
+            push_entries(
+                "accounts",
+                build_accounts_projection_shard_catalog_entries(state.as_ref()),
+            );
+            push_entries(
+                "account_assets",
+                build_account_assets_projection_shard_catalog_entries(state.as_ref()),
+            );
+            push_entries(
+                "asset_holders",
+                build_asset_holders_projection_shard_catalog_entries(state.as_ref(), None)
+                    .expect("asset_holders catalog"),
+            );
+            push_entries(
+                "asset_definitions",
+                build_asset_definitions_projection_shard_catalog_entries(state.as_ref()),
+            );
+            push_entries(
+                "domains",
+                build_domains_projection_shard_catalog_entries(state.as_ref()),
+            );
+            NodeProjectionCheckpointPublishRequest {
+                emitted_at_unix: Some(emitted_at_unix),
+                shards,
+            }
         }
     }
 
     #[tokio::test]
     async fn runtime_abi_hash_matches_ivm() {
         // Build a minimal state (not used by the handler, but required by signature)
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let world = iroha_core::state::World::default();
-        let state = State::new_for_testing(world, kura, query_handle);
-
-        let resp = handle_runtime_abi_hash(std::sync::Arc::new(state))
+        let resp = handle_runtime_abi_hash(default_test_state())
             .await
             .expect("ok");
         assert_eq!(resp.policy, "V1");
@@ -2102,12 +2238,7 @@ mod tests {
 
     #[tokio::test]
     async fn node_capabilities_reports_v1() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let world = iroha_core::state::World::default();
-        let state = State::new_for_testing(world, kura, query_handle);
-
-        let resp = handle_node_capabilities(std::sync::Arc::new(state))
+        let resp = handle_node_capabilities(default_test_state())
             .await
             .expect("ok");
         assert_eq!(resp.abi_version, 1);
@@ -2147,35 +2278,12 @@ mod tests {
         );
         assert!(resp.query.projection.checkpoint_contract_v1);
         assert!(!resp.query.projection.da_v1_enabled);
-        assert_eq!(
-            resp.query.projection.checkpoint_plan_v1,
-            cfg!(feature = "app_api")
-        );
-        assert_eq!(
-            resp.query.projection.checkpoint_publish_v1,
-            cfg!(feature = "app_api")
-        );
-        assert_eq!(
-            resp.query.projection.shard_catalog_v1,
-            cfg!(feature = "app_api")
-        );
-        assert_eq!(
-            resp.query.projection.archive_export_v1,
-            cfg!(feature = "app_api")
-        );
-        assert_eq!(
-            resp.query.projection.archive_version,
-            QUERY_PROJECTION_SHARD_ARCHIVE_VERSION
-        );
+        assert_projection_capability_contract(&resp.query.projection);
         assert_eq!(
             resp.query.projection.blob_class_custom_id,
             QUERY_PROJECTION_DA_BLOB_CLASS_CUSTOM_ID
         );
         assert_eq!(resp.query.projection.codec, QUERY_PROJECTION_DA_CODEC);
-        assert_eq!(
-            resp.query.projection.rowset_codec,
-            QUERY_PROJECTION_SHARD_ROWSET_CODEC
-        );
         assert_eq!(resp.query.projection.compression, "zstd");
         assert_eq!(
             resp.query.projection.default_partition_count,
@@ -2226,12 +2334,7 @@ mod tests {
 
     #[tokio::test]
     async fn privacy_capabilities_are_built_from_one_committed_state_view() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let world = iroha_core::state::World::default();
-        let state = State::new_for_testing(world, kura, query_handle);
-
-        let snapshot = handle_privacy_capabilities(std::sync::Arc::new(state))
+        let snapshot = handle_privacy_capabilities(default_test_state())
             .await
             .expect("valid committed privacy snapshot");
         assert_eq!(snapshot.committed_height, 0);
@@ -2264,52 +2367,11 @@ mod tests {
 
     #[tokio::test]
     async fn node_capabilities_reports_projection_checkpoint_snapshot_when_present() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let world = iroha_core::state::World::default();
-        let state = State::new_for_testing(world, kura, query_handle);
-        let expected_hash =
-            iroha_crypto::HashOf::<iroha_data_model::block::BlockHeader>::from_untyped_unchecked(
-                iroha_crypto::Hash::new([0x5A; iroha_crypto::Hash::LENGTH]),
-            );
-        state.persist_query_projection_checkpoint(Some(
-            iroha_core::query::projection_checkpoint::QueryProjectionCheckpoint::from_index_status(
-                iroha_core::query::index_status::QueryIndexStatus {
-                    indexed_height: 44,
-                    indexed_block_hash: Some(expected_hash),
-                },
-                1_714_000_444,
-                Vec::new(),
-            ),
-        ));
+        let state = default_test_state();
+        let expected_hash = persist_test_projection_checkpoint(state.as_ref(), Vec::new());
 
-        let resp = handle_node_capabilities(std::sync::Arc::new(state))
-            .await
-            .expect("ok");
-        assert_eq!(
-            resp.query.projection.archive_version,
-            QUERY_PROJECTION_SHARD_ARCHIVE_VERSION
-        );
-        assert_eq!(
-            resp.query.projection.rowset_codec,
-            QUERY_PROJECTION_SHARD_ROWSET_CODEC
-        );
-        assert_eq!(
-            resp.query.projection.archive_export_v1,
-            cfg!(feature = "app_api")
-        );
-        assert_eq!(
-            resp.query.projection.checkpoint_plan_v1,
-            cfg!(feature = "app_api")
-        );
-        assert_eq!(
-            resp.query.projection.checkpoint_publish_v1,
-            cfg!(feature = "app_api")
-        );
-        assert_eq!(
-            resp.query.projection.shard_catalog_v1,
-            cfg!(feature = "app_api")
-        );
+        let resp = handle_node_capabilities(state).await.expect("ok");
+        assert_projection_capability_contract(&resp.query.projection);
         assert_eq!(
             resp.query.projection.latest_checkpoint_indexed_height,
             Some(44)
@@ -2322,13 +2384,8 @@ mod tests {
 
     #[tokio::test]
     async fn node_query_projection_checkpoint_returns_none_when_absent() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let world = iroha_core::state::World::default();
-        let state = State::new_for_testing(world, kura, query_handle);
-
         assert!(
-            handle_node_query_projection_checkpoint(std::sync::Arc::new(state))
+            handle_node_query_projection_checkpoint(default_test_state())
                 .await
                 .is_none()
         );
@@ -2336,22 +2393,10 @@ mod tests {
 
     #[tokio::test]
     async fn node_query_projection_checkpoint_returns_persisted_descriptor() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let world = iroha_core::state::World::default();
-        let state = State::new_for_testing(world, kura, query_handle);
-        let expected_hash =
-            iroha_crypto::HashOf::<iroha_data_model::block::BlockHeader>::from_untyped_unchecked(
-                iroha_crypto::Hash::new([0x5A; iroha_crypto::Hash::LENGTH]),
-            );
-        state.persist_query_projection_checkpoint(Some(
-            iroha_core::query::projection_checkpoint::QueryProjectionCheckpoint::from_index_status(
-                iroha_core::query::index_status::QueryIndexStatus {
-                    indexed_height: 44,
-                    indexed_block_hash: Some(expected_hash),
-                },
-                1_714_000_444,
-                vec![iroha_core::query::projection_checkpoint::QueryProjectionCheckpointShard {
+        let state = default_test_state();
+        let expected_hash = persist_test_projection_checkpoint(
+            state.as_ref(),
+            vec![iroha_core::query::projection_checkpoint::QueryProjectionCheckpointShard {
                     resource:
                         iroha_core::query::projection_checkpoint::QueryProjectionResourceKind::AssetHolders,
                     partition_id: 7,
@@ -2359,11 +2404,10 @@ mod tests {
                     manifest_digest: iroha_data_model::da::types::BlobDigest::new([0x11; 32]),
                     storage_ticket: iroha_data_model::da::types::StorageTicketId::new([0x22; 32]),
                     blob_hash: iroha_data_model::da::types::BlobDigest::new([0x33; 32]),
-                }],
-            ),
-        ));
+            }],
+        );
 
-        let resp = handle_node_query_projection_checkpoint(std::sync::Arc::new(state))
+        let resp = handle_node_query_projection_checkpoint(state)
             .await
             .expect("checkpoint response");
         assert_eq!(resp.version, 1);
@@ -2396,28 +2440,10 @@ mod tests {
     #[cfg(feature = "app_api")]
     #[tokio::test]
     async fn node_query_projection_checkpoint_plan_rebuilds_uploaded_shards() {
-        use iroha_data_model::Registrable;
-        use iroha_data_model::prelude::{Account, Domain, DomainId};
-
-        let authority_id = checked_projection_account(0x60);
-        let alice_id = checked_projection_account(0x61);
-        let domain_id = DomainId::try_new("projection-plan", "universal").expect("domain");
-        let world = iroha_core::state::World::with(
-            [Domain::new(domain_id).build(&authority_id)],
-            [
-                Account::new(authority_id.clone()).build(&authority_id),
-                Account::new(alice_id.clone()).build(&authority_id),
-            ],
-            [],
-        );
-        let state = std::sync::Arc::new(State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
+        let (state, _) = projection_fixtures::account_state("projection-plan", vec![0x60, 0x61]);
         let archive_emitted_at_unix = 1_714_001_111;
         let checkpoint_emitted_at_unix = 1_714_001_222;
-        let request = projection_checkpoint_request_for_state(
+        let request = projection_fixtures::checkpoint_request(
             &state,
             checkpoint_emitted_at_unix,
             archive_emitted_at_unix,
@@ -2486,28 +2512,12 @@ mod tests {
     #[cfg(feature = "app_api")]
     #[tokio::test]
     async fn node_query_projection_checkpoint_plan_rejects_incomplete_shard_set() {
-        use iroha_data_model::Registrable;
-        use iroha_data_model::prelude::{Account, Domain, DomainId};
         use iroha_data_model::{ValidationFail, query::error::QueryExecutionFail};
 
-        let authority_id = checked_projection_account(0x62);
-        let domain_id = DomainId::try_new("projection-plan-gap", "universal").expect("domain");
-        let mut accounts = vec![Account::new(authority_id.clone()).build(&authority_id)];
-        for seed in 0x63..=0x82 {
-            let account_id = checked_projection_account(seed);
-            accounts.push(Account::new(account_id).build(&authority_id));
-        }
-        let world = iroha_core::state::World::with(
-            [Domain::new(domain_id).build(&authority_id)],
-            accounts,
-            [],
-        );
-        let state = std::sync::Arc::new(State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
-        let mut request = projection_checkpoint_request_for_state(
+        let mut seeds = vec![0x62];
+        seeds.extend(0x63..=0x82);
+        let (state, _) = projection_fixtures::account_state("projection-plan-gap", seeds);
+        let mut request = projection_fixtures::checkpoint_request(
             &state,
             1_714_001_260,
             1_714_001_250,
@@ -2538,27 +2548,9 @@ mod tests {
     #[cfg(feature = "app_api")]
     #[tokio::test]
     async fn node_query_projection_checkpoint_publish_persists_descriptor() {
-        use iroha_data_model::Registrable;
-        use iroha_data_model::prelude::{Account, Domain, DomainId};
-
-        let authority_id = checked_projection_account(0x83);
-        let alice_id = checked_projection_account(0x84);
-        let domain_id = DomainId::try_new("projection-publish", "universal").expect("domain");
-        let world = iroha_core::state::World::with(
-            [Domain::new(domain_id).build(&authority_id)],
-            [
-                Account::new(authority_id.clone()).build(&authority_id),
-                Account::new(alice_id.clone()).build(&authority_id),
-            ],
-            [],
-        );
-        let state = std::sync::Arc::new(State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
+        let (state, _) = projection_fixtures::account_state("projection-publish", vec![0x83, 0x84]);
         let checkpoint_emitted_at_unix = 1_714_001_333;
-        let request = projection_checkpoint_request_for_state(
+        let request = projection_fixtures::checkpoint_request(
             &state,
             checkpoint_emitted_at_unix,
             1_714_001_300,
@@ -2591,14 +2583,10 @@ mod tests {
     fn build_query_projection_uploaded_archives_rejects_asset_holders_without_asset_definition() {
         use iroha_data_model::{ValidationFail, query::error::QueryExecutionFail};
 
-        let state = State::new_for_testing(
-            iroha_core::state::World::default(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let state = default_test_state();
 
         let err = build_query_projection_uploaded_archives(
-            &state,
+            state.as_ref(),
             vec![NodeProjectionCheckpointPublishShardRef {
                 resource: "asset_holders".to_string(),
                 partition_id: 0,
@@ -2625,30 +2613,11 @@ mod tests {
     #[cfg(feature = "app_api")]
     #[tokio::test]
     async fn node_query_projection_shard_catalog_builds_accounts_entries() {
-        use iroha_data_model::Registrable;
-        use iroha_data_model::prelude::{Account, Domain, DomainId};
-
-        let authority_id = checked_projection_account(0x85);
-        let alice_id = checked_projection_account(0x86);
-        let bob_id = checked_projection_account(0x87);
-        let domain_id = DomainId::try_new("projection-catalog", "universal").expect("domain");
-        let world = iroha_core::state::World::with(
-            [Domain::new(domain_id).build(&authority_id)],
-            [
-                Account::new(authority_id.clone()).build(&authority_id),
-                Account::new(alice_id.clone()).build(&authority_id),
-                Account::new(bob_id.clone()).build(&authority_id),
-            ],
-            [],
-        );
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let (state, _) =
+            projection_fixtures::account_state("projection-catalog", vec![0x85, 0x86, 0x87]);
 
         let response = handle_node_query_projection_shard_catalog(
-            std::sync::Arc::new(state),
+            state,
             "accounts".to_string(),
             NodeProjectionShardCatalogQuery {
                 asset_definition_id: None,
@@ -2689,59 +2658,15 @@ mod tests {
     #[cfg(feature = "app_api")]
     #[tokio::test]
     async fn node_query_projection_shard_catalog_builds_asset_holder_entries() {
-        use iroha_data_model::Registrable;
-        use iroha_data_model::prelude::{
-            Account, Asset, AssetDefinition, AssetDefinitionId, AssetId, Domain, DomainId,
-        };
-        use iroha_primitives::numeric::Quantity;
-
-        let authority_id = checked_projection_account(0x88);
-        let alice_id = checked_projection_account(0x89);
-        let bob_id = checked_projection_account(0x8A);
-        let domain_id =
-            DomainId::try_new("projection-catalog-assets", "universal").expect("domain");
-        let rose_definition_id =
-            AssetDefinitionId::new(domain_id.clone(), "rose".parse().expect("name"));
-        let tulip_definition_id =
-            AssetDefinitionId::new(domain_id.clone(), "tulip".parse().expect("name"));
-        let rose_definition = AssetDefinition::numeric(rose_definition_id.clone())
-            .with_name("rose".to_owned())
-            .build(&authority_id);
-        let tulip_definition = AssetDefinition::numeric(tulip_definition_id.clone())
-            .with_name("tulip".to_owned())
-            .build(&authority_id);
-        let world = iroha_core::state::World::with_assets(
-            [Domain::new(domain_id).build(&authority_id)],
-            [
-                Account::new(authority_id.clone()).build(&authority_id),
-                Account::new(alice_id.clone()).build(&authority_id),
-                Account::new(bob_id.clone()).build(&authority_id),
-            ],
-            [rose_definition, tulip_definition],
-            [
-                Asset::new(
-                    AssetId::new(rose_definition_id.clone(), alice_id.clone()),
-                    Quantity::from(10_u32),
-                ),
-                Asset::new(
-                    AssetId::new(rose_definition_id.clone(), bob_id.clone()),
-                    Quantity::from(25_u32),
-                ),
-                Asset::new(
-                    AssetId::new(tulip_definition_id.clone(), alice_id.clone()),
-                    Quantity::from(50_u32),
-                ),
-            ],
-            [],
-        );
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
+        let (state, _, _) = projection_fixtures::asset_holder_state(
+            "projection-catalog-assets",
+            vec![0x88, 0x89, 0x8A],
+            vec!["rose", "tulip"],
+            vec![(0, 1, 10_u32), (0, 2, 25_u32), (1, 1, 50_u32)],
         );
 
         let response = handle_node_query_projection_shard_catalog(
-            std::sync::Arc::new(state),
+            state,
             "asset_holders".to_string(),
             NodeProjectionShardCatalogQuery {
                 asset_definition_id: None,
@@ -2770,29 +2695,12 @@ mod tests {
     #[cfg(feature = "app_api")]
     #[tokio::test]
     async fn node_query_projection_shard_export_builds_accounts_archive() {
-        use iroha_data_model::Registrable;
-        use iroha_data_model::prelude::{Account, Domain, DomainId};
-
-        let authority_id = checked_projection_account(0x8B);
-        let alice_id = checked_projection_account(0x8C);
-        let domain_id = DomainId::try_new("projection", "universal").expect("domain");
-        let world = iroha_core::state::World::with(
-            [Domain::new(domain_id).build(&authority_id)],
-            [
-                Account::new(authority_id.clone()).build(&authority_id),
-                Account::new(alice_id.clone()).build(&authority_id),
-            ],
-            [],
-        );
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let (state, accounts) = projection_fixtures::account_state("projection", vec![0x8B, 0x8C]);
+        let alice_id = &accounts[1];
         let partition_id = query_projection_default_partition_for_account(&alice_id.to_string());
 
         let archive = handle_node_query_projection_shard_export(
-            std::sync::Arc::new(state),
+            state,
             "accounts".to_string(),
             partition_id,
             NodeProjectionShardExportQuery {
@@ -2827,50 +2735,18 @@ mod tests {
     #[cfg(feature = "app_api")]
     #[tokio::test]
     async fn node_query_projection_shard_export_builds_asset_holders_archive() {
-        use iroha_data_model::Registrable;
-        use iroha_data_model::prelude::{
-            Account, Asset, AssetDefinition, AssetDefinitionId, AssetId, Domain, DomainId,
-        };
-        use iroha_primitives::numeric::Quantity;
-
-        let authority_id = checked_projection_account(0x8D);
-        let alice_id = checked_projection_account(0x8E);
-        let bob_id = checked_projection_account(0x8F);
-        let domain_id = DomainId::try_new("projection-holders", "universal").expect("domain");
-        let definition_id =
-            AssetDefinitionId::new(domain_id.clone(), "rose".parse().expect("name"));
-        let definition = AssetDefinition::numeric(definition_id.clone())
-            .with_name("rose".to_owned())
-            .build(&authority_id);
-        let world = iroha_core::state::World::with_assets(
-            [Domain::new(domain_id).build(&authority_id)],
-            [
-                Account::new(authority_id.clone()).build(&authority_id),
-                Account::new(alice_id.clone()).build(&authority_id),
-                Account::new(bob_id.clone()).build(&authority_id),
-            ],
-            [definition],
-            [
-                Asset::new(
-                    AssetId::new(definition_id.clone(), alice_id.clone()),
-                    Quantity::from(10_u32),
-                ),
-                Asset::new(
-                    AssetId::new(definition_id.clone(), bob_id.clone()),
-                    Quantity::from(20_u32),
-                ),
-            ],
-            [],
+        let (state, accounts, definition_ids) = projection_fixtures::asset_holder_state(
+            "projection-holders",
+            vec![0x8D, 0x8E, 0x8F],
+            vec!["rose"],
+            vec![(0, 1, 10_u32), (0, 2, 20_u32)],
         );
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let alice_id = &accounts[1];
+        let definition_id = &definition_ids[0];
         let partition_id = query_projection_default_partition_for_account(&alice_id.to_string());
 
         let archive = handle_node_query_projection_shard_export(
-            std::sync::Arc::new(state),
+            state,
             "asset_holders".to_string(),
             partition_id,
             NodeProjectionShardExportQuery {
@@ -2906,12 +2782,7 @@ mod tests {
 
     #[tokio::test]
     async fn runtime_metrics_defaults() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let world = iroha_core::state::World::default();
-        let state = State::new_for_testing(world, kura, query_handle);
-
-        let resp = handle_runtime_metrics(std::sync::Arc::new(state))
+        let resp = handle_runtime_metrics(default_test_state())
             .await
             .expect("ok");
         assert_eq!(resp.abi_version, 1);

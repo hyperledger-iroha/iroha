@@ -608,11 +608,15 @@ impl fmt::Display for DigestError {
 }
 
 #[cfg(test)]
+#[path = "../rng_fixtures.rs"]
+mod test_rng;
+
+#[cfg(test)]
 mod tests {
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
-    use rand_core::{TryCryptoRng, TryRngCore};
 
+    use super::test_rng::{FailingTryRng, FixedTryRng};
     use super::*;
 
     const DESCRIPTOR: [u8; 32] = [0x11; 32];
@@ -629,58 +633,6 @@ mod tests {
             Duration::from_secs(5),
         )
     }
-
-    struct FailingTryRng;
-
-    #[derive(Debug)]
-    struct FailingTryRngError;
-
-    impl std::fmt::Display for FailingTryRngError {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("failing puzzle ticket RNG")
-        }
-    }
-
-    impl TryRngCore for FailingTryRng {
-        type Error = FailingTryRngError;
-
-        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-            Err(FailingTryRngError)
-        }
-
-        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-            Err(FailingTryRngError)
-        }
-
-        fn try_fill_bytes(&mut self, _dst: &mut [u8]) -> Result<(), Self::Error> {
-            Err(FailingTryRngError)
-        }
-    }
-
-    impl TryCryptoRng for FailingTryRng {}
-
-    struct FixedTryRng {
-        byte: u8,
-    }
-
-    impl TryRngCore for FixedTryRng {
-        type Error = core::convert::Infallible;
-
-        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-            Ok(u32::from_le_bytes([self.byte; 4]))
-        }
-
-        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-            Ok(u64::from_le_bytes([self.byte; 8]))
-        }
-
-        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
-            dest.fill(self.byte);
-            Ok(())
-        }
-    }
-
-    impl TryCryptoRng for FixedTryRng {}
 
     #[test]
     fn parameters_try_new_rejects_invalid_runtime_bounds() {
@@ -876,7 +828,7 @@ mod tests {
 
     #[test]
     fn mint_ticket_reports_rng_failure() {
-        let mut rng = FailingTryRng;
+        let mut rng = FailingTryRng::new("failing puzzle ticket RNG");
 
         let err = mint_ticket(
             &test_parameters(),
@@ -900,7 +852,7 @@ mod tests {
 
     #[test]
     fn fill_random_rejects_all_zero_nonce_material() {
-        let mut rng = FixedTryRng { byte: 0 };
+        let mut rng = FixedTryRng::new(0);
         let mut nonce = [0u8; 32];
 
         let err = fill_random(&mut rng, "minting puzzle solution nonce", &mut nonce)

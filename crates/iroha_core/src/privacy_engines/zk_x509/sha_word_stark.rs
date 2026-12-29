@@ -4060,6 +4060,29 @@ mod tests {
         .expect("capacity residues")
     }
 
+    fn capacity_fixture() -> ZkX509ShaWordCapacityTraceV1 {
+        build_sha_word_capacity_trace_v1(b"abc", 127, false, challenges()).expect("capacity")
+    }
+
+    fn capacity_marker_row(trace: &ZkX509ShaWordCapacityTraceV1, missing: &str) -> usize {
+        trace
+            .base_rows
+            .iter()
+            .position(|row| {
+                row[SHA_WORD_CAPACITY_MARKER_MASK_V1..SHA_WORD_CAPACITY_MARKER_MASK_V1 + 4]
+                    .contains(&F::ONE)
+            })
+            .expect(missing)
+    }
+
+    fn assert_capacity_row_rejected(trace: &ZkX509ShaWordCapacityTraceV1, index: usize) {
+        assert!(
+            capacity_row_residues(trace, index)
+                .iter()
+                .any(|residue| *residue != F::ZERO)
+        );
+    }
+
     #[test]
     fn verifier_capacity_fixed_schedule_exactly_replays_trace_fixed_rows() {
         for (message, maximum, exact) in [
@@ -4197,14 +4220,7 @@ mod tests {
                 build_sha_word_capacity_trace_v1(&vec![0x5a; length], 127, false, challenges())
                     .expect("two-block padding");
             assert_eq!(trace.active_blocks, 2);
-            let marker_row = trace
-                .base_rows
-                .iter()
-                .position(|row| {
-                    row[SHA_WORD_CAPACITY_MARKER_MASK_V1..SHA_WORD_CAPACITY_MARKER_MASK_V1 + 4]
-                        .contains(&F::ONE)
-                })
-                .expect("padding marker");
+            let marker_row = capacity_marker_row(&trace, "padding marker");
             assert_eq!(
                 trace.base_rows[marker_row][SHA_WORD_CAPACITY_FINAL_BLOCK_V1],
                 F::ZERO,
@@ -4225,26 +4241,13 @@ mod tests {
             Err(ZkX509ShaWordStarkErrorV1::Resource)
         ));
 
-        let mut trace =
-            build_sha_word_capacity_trace_v1(b"abc", 127, false, challenges()).expect("capacity");
-        let marker_row = trace
-            .base_rows
-            .iter()
-            .position(|row| {
-                row[SHA_WORD_CAPACITY_MARKER_MASK_V1..SHA_WORD_CAPACITY_MARKER_MASK_V1 + 4]
-                    .contains(&F::ONE)
-            })
-            .expect("marker row");
+        let mut trace = capacity_fixture();
+        let marker_row = capacity_marker_row(&trace, "marker row");
         trace.base_rows[marker_row][SHA_WORD_CAPACITY_MARKER_MASK_V1] =
             trace.base_rows[marker_row][SHA_WORD_CAPACITY_MARKER_MASK_V1].add(F::ONE);
-        assert!(
-            capacity_row_residues(&trace, marker_row)
-                .iter()
-                .any(|residue| *residue != F::ZERO)
-        );
+        assert_capacity_row_rejected(&trace, marker_row);
 
-        let mut trace =
-            build_sha_word_capacity_trace_v1(b"abc", 127, false, challenges()).expect("capacity");
+        let mut trace = capacity_fixture();
         let inactive_row = trace.base_rows[..trace.maximum_local_rows]
             .iter()
             .position(|row| row[SHA_WORD_CAPACITY_ROW_ACTIVE_V1] == F::ZERO)
@@ -4254,25 +4257,15 @@ mod tests {
             F::ZERO
         );
         trace.base_rows[inactive_row][0] = F::ONE;
-        assert!(
-            capacity_row_residues(&trace, inactive_row)
-                .iter()
-                .any(|residue| *residue != F::ZERO)
-        );
+        assert_capacity_row_rejected(&trace, inactive_row);
 
-        let mut trace =
-            build_sha_word_capacity_trace_v1(b"abc", 127, false, challenges()).expect("capacity");
+        let mut trace = capacity_fixture();
         let digest_row = trace.maximum_local_rows - SHA_WORD_CAPACITY_LOCAL_ROWS_PER_CALL_V1;
         trace.base_rows[digest_row][SHA_WORD_CAPACITY_DYNAMIC_ADDRESS_V1] =
             trace.base_rows[digest_row][SHA_WORD_CAPACITY_DYNAMIC_ADDRESS_V1].add(F::ONE);
-        assert!(
-            capacity_row_residues(&trace, digest_row)
-                .iter()
-                .any(|residue| *residue != F::ZERO)
-        );
+        assert_capacity_row_rejected(&trace, digest_row);
 
-        let mut trace =
-            build_sha_word_capacity_trace_v1(b"abc", 127, false, challenges()).expect("capacity");
+        let mut trace = capacity_fixture();
         let disallowed_message_row = trace
             .fixed_rows
             .iter()
@@ -4286,14 +4279,9 @@ mod tests {
             F::ZERO
         );
         trace.base_rows[disallowed_message_row][SHA_WORD_CAPACITY_MESSAGE_MASK_V1 + 3] = F::ONE;
-        assert!(
-            capacity_row_residues(&trace, disallowed_message_row)
-                .iter()
-                .any(|residue| *residue != F::ZERO)
-        );
+        assert_capacity_row_rejected(&trace, disallowed_message_row);
 
-        let mut trace =
-            build_sha_word_capacity_trace_v1(b"abc", 127, false, challenges()).expect("capacity");
+        let mut trace = capacity_fixture();
         let inactive_input_row = trace
             .fixed_rows
             .iter()
@@ -4311,14 +4299,9 @@ mod tests {
             F::ZERO
         );
         trace.base_rows[inactive_input_row][SHA_WORD_CAPACITY_MARKER_MASK_V1] = F::ONE;
-        assert!(
-            capacity_row_residues(&trace, inactive_input_row)
-                .iter()
-                .any(|residue| *residue != F::ZERO)
-        );
+        assert_capacity_row_rejected(&trace, inactive_input_row);
 
-        let mut trace =
-            build_sha_word_capacity_trace_v1(b"abc", 127, false, challenges()).expect("capacity");
+        let mut trace = capacity_fixture();
         let inactive_memory_row =
             trace.maximum_local_rows + capacity_memory_rows_v1(trace.active_blocks).expect("rows");
         assert_eq!(
@@ -4326,11 +4309,7 @@ mod tests {
             F::ZERO
         );
         trace.base_rows[inactive_memory_row][SHA_WORD_CAPACITY_SORTED_SAME_NEXT_V1] = F::ONE;
-        assert!(
-            capacity_row_residues(&trace, inactive_memory_row)
-                .iter()
-                .any(|residue| *residue != F::ZERO)
-        );
+        assert_capacity_row_rejected(&trace, inactive_memory_row);
     }
 
     #[test]
@@ -4353,11 +4332,7 @@ mod tests {
         );
         trace.aux_rows[last][SHA_WORD_CAPACITY_MESSAGE_COUNT_V1] =
             trace.aux_rows[last][SHA_WORD_CAPACITY_MESSAGE_COUNT_V1].sub(F::ONE);
-        assert!(
-            capacity_row_residues(&trace, last)
-                .iter()
-                .any(|residue| *residue != F::ZERO)
-        );
+        assert_capacity_row_rejected(&trace, last);
     }
 
     fn aggregate_row_residues(

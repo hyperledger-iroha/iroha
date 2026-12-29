@@ -8,7 +8,10 @@
 ///
 /// Only constructors whose enclosing [`Builtin`] has a source-visible surface
 /// are part of Kotodama V1; the remaining variants are host/compiler plumbing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, strum::EnumIter)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, strum::EnumIter, strum::IntoStaticStr,
+)]
+#[strum(serialize_all = "snake_case", const_into_str)]
 pub enum PointerConstructor {
     #[default]
     AccountId,
@@ -21,6 +24,7 @@ pub enum PointerConstructor {
     DomainId,
     Blob,
     NoritoBytes,
+    #[strum(serialize = "dataspace_id")]
     DataSpaceId,
     AxtDescriptor,
     AssetHandle,
@@ -53,24 +57,7 @@ impl PointerConstructor {
     }
 
     pub const fn name(self) -> &'static str {
-        match self {
-            Self::AccountId => "account_id",
-            Self::AssetDefinition => "asset_definition",
-            Self::AssetId => "asset_id",
-            Self::NftId => "nft_id",
-            Self::Name => "name",
-            Self::Json => "json",
-            Self::Domain => "domain",
-            Self::DomainId => "domain_id",
-            Self::Blob => "blob",
-            Self::NoritoBytes => "norito_bytes",
-            Self::DataSpaceId => "dataspace_id",
-            Self::AxtDescriptor => "axt_descriptor",
-            Self::AssetHandle => "asset_handle",
-            Self::ProofBlob => "proof_blob",
-            Self::SoracloudRequest => "soracloud_request",
-            Self::SoracloudResponse => "soracloud_response",
-        }
+        self.into_str()
     }
 
     const fn return_type_name(self) -> &'static str {
@@ -300,13 +287,16 @@ pub struct BuiltinSpec {
 
 /// Canonical Kotodama helper/builtin calls that are part of the current source
 /// surface and are worth classifying centrally.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::EnumIter)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::EnumIter, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case", const_into_str)]
 pub enum Builtin {
+    // The derived tuple spelling is never exposed by `name` or `from_name`.
     PointerConstructor(PointerConstructor),
     Contains,
     GetOrDefault,
     GetOr,
     Ensure,
+    #[strum(serialize = "remove")]
     StateMapRemove,
     KeysTake2,
     ValuesTake2,
@@ -348,11 +338,17 @@ pub enum Builtin {
     Require,
     Info,
     AssertEq,
+    #[strum(serialize = "invoke_entrypoint")]
     TestInvokeEntrypoint,
+    #[strum(serialize = "invoke_entrypoint_as")]
     TestInvokeEntrypointAs,
+    #[strum(serialize = "expect_reject_as")]
     TestExpectRejectAs,
+    #[strum(serialize = "actor_account")]
     TestActorAccount,
+    #[strum(serialize = "actor_public_key")]
     TestActorPublicKey,
+    #[strum(serialize = "actor_sign")]
     TestActorSign,
     SetAccountDetail,
     MintAsset,
@@ -493,7 +489,9 @@ pub enum Builtin {
     JsonGetNftIdDirect,
     JsonGetBlobHexDirect,
     BuildPathKeyNoritoDirect,
+    #[strum(serialize = "encode_schema")]
     SchemaEncode,
+    #[strum(serialize = "decode_schema")]
     SchemaDecode,
     SchemaInfo,
     SchemaEncodeDirect,
@@ -544,6 +542,7 @@ pub enum Builtin {
     Poseidon6,
     Pubkgen,
     Valcom,
+    #[strum(serialize = "setvl")]
     SetVl,
     GetInt,
     GetDecimal,
@@ -863,263 +862,7 @@ impl Builtin {
     pub const fn name(self) -> &'static str {
         match self {
             Self::PointerConstructor(constructor) => constructor.name(),
-            Self::Contains => "contains",
-            Self::GetOrDefault => "get_or_default",
-            Self::GetOr => "get_or",
-            Self::Ensure => "ensure",
-            Self::StateMapRemove => "remove",
-            Self::KeysTake2 => "keys_take2",
-            Self::ValuesTake2 => "values_take2",
-            Self::KeysValuesTake2 => "keys_values_take2",
-            Self::StateGet => "state_get",
-            Self::StateSet => "state_set",
-            Self::StateDel => "state_del",
-            Self::StateKeys => "state_keys",
-            Self::StateHas => "state_has",
-            Self::StateLen => "state_len",
-            Self::StateCount => "state_count",
-            Self::QueryExecuteNorito => "query_execute_norito",
-            Self::QueryGetAccount => "query_get_account",
-            Self::QueryGetAsset => "query_get_asset",
-            Self::QueryGetAssetDefinition => "query_get_asset_definition",
-            Self::QueryGetDomain => "query_get_domain",
-            Self::QueryGetNft => "query_get_nft",
-            Self::QueryPageAccounts => "query_page_accounts",
-            Self::QueryPageAssets => "query_page_assets",
-            Self::QueryPageAssetDefinitions => "query_page_asset_definitions",
-            Self::QueryPageDomains => "query_page_domains",
-            Self::QueryPageNfts => "query_page_nfts",
-            Self::QueryGetParameter => "query_get_parameter",
-            Self::QueryGetContractManifest => "query_get_contract_manifest",
-            Self::QueryGetContractInstance => "query_get_contract_instance",
-            Self::RecordSccpMessage => "record_sccp_message",
-            Self::ExecuteQuery => "execute_query",
-            Self::ScExecuteSubmitBallot => "sc_execute_submit_ballot",
-            Self::ScExecuteUnshield => "sc_execute_unshield",
-            Self::ResolveAccountAlias => "resolve_account_alias",
-            Self::SubscriptionBill => "subscription_bill",
-            Self::SubscriptionRecordUsage => "subscription_record_usage",
-            Self::GetAccountBalance => "get_account_balance",
-            Self::GetPublicInput => "get_public_input",
-            Self::ContractInvokeQuantity2 => "contract_invoke_quantity2",
-            Self::DebugPrint => "debug_print",
-            Self::DebugLog => "debug_log",
-            Self::Assert => "assert",
-            Self::Require => "require",
-            Self::Info => "info",
-            Self::AssertEq => "assert_eq",
-            Self::TestInvokeEntrypoint => "invoke_entrypoint",
-            Self::TestInvokeEntrypointAs => "invoke_entrypoint_as",
-            Self::TestExpectRejectAs => "expect_reject_as",
-            Self::TestActorAccount => "actor_account",
-            Self::TestActorPublicKey => "actor_public_key",
-            Self::TestActorSign => "actor_sign",
-            Self::SetAccountDetail => "set_account_detail",
-            Self::MintAsset => "mint_asset",
-            Self::BurnAsset => "burn_asset",
-            Self::TransferAsset => "transfer_asset",
-            Self::SetAssetTransferAvailability => "set_asset_transfer_availability",
-            Self::SetAssetTransferDailyLimit => "set_asset_transfer_daily_limit",
-            Self::SetAssetHoldingLimit => "set_asset_holding_limit",
-            Self::AccountRecoveryPropose => "account_recovery_propose",
-            Self::AccountRecoveryApprove => "account_recovery_approve",
-            Self::AccountRecoveryCancel => "account_recovery_cancel",
-            Self::AccountRecoveryFinalize => "account_recovery_finalize",
-            Self::NftMintAsset => "nft_mint_asset",
-            Self::NftSetMetadata => "nft_set_metadata",
-            Self::NftBurnAsset => "nft_burn_asset",
-            Self::NftTransferAsset => "nft_transfer_asset",
-            Self::RegisterDomain => "register_domain",
-            Self::UnregisterDomain => "unregister_domain",
-            Self::TransferDomain => "transfer_domain",
-            Self::RegisterAccount => "register_account",
-            Self::UnregisterAccount => "unregister_account",
-            Self::RegisterAsset => "register_asset",
-            Self::CreateNewAsset => "create_new_asset",
-            Self::UnregisterAsset => "unregister_asset",
-            Self::RegisterPeer => "register_peer",
-            Self::UnregisterPeer => "unregister_peer",
-            Self::CreateTrigger => "create_trigger",
-            Self::RegisterTrigger => "register_trigger",
-            Self::RemoveTrigger => "remove_trigger",
-            Self::UnregisterTrigger => "unregister_trigger",
-            Self::SetTriggerEnabled => "set_trigger_enabled",
-            Self::CreateRole => "create_role",
-            Self::DeleteRole => "delete_role",
-            Self::GrantRole => "grant_role",
-            Self::RevokeRole => "revoke_role",
-            Self::GrantPermission => "grant_permission",
-            Self::RevokePermission => "revoke_permission",
-            Self::GrantContractEntrypoint => "grant_contract_entrypoint",
-            Self::RevokeContractEntrypoint => "revoke_contract_entrypoint",
-            Self::EscrowOpenOffer => "escrow_open_offer",
-            Self::EscrowAccept => "escrow_accept",
-            Self::EscrowMarkPaymentSent => "escrow_mark_payment_sent",
-            Self::EscrowRelease => "escrow_release",
-            Self::EscrowCancel => "escrow_cancel",
-            Self::EscrowOpenDispute => "escrow_open_dispute",
-            Self::EscrowResolveDispute => "escrow_resolve_dispute",
-            Self::AnonymousEscrowOpenOffer => "anonymous_escrow_open_offer",
-            Self::AnonymousEscrowAccept => "anonymous_escrow_accept",
-            Self::AnonymousEscrowMarkPaymentSent => "anonymous_escrow_mark_payment_sent",
-            Self::AnonymousEscrowRelease => "anonymous_escrow_release",
-            Self::AnonymousEscrowCancel => "anonymous_escrow_cancel",
-            Self::AnonymousEscrowOpenDispute => "anonymous_escrow_open_dispute",
-            Self::AnonymousEscrowResolveDispute => "anonymous_escrow_resolve_dispute",
-            Self::GetPrivateInput => "get_private_input",
-            Self::CommitOutput => "commit_output",
-            Self::CreateNftsForAllUsers => "create_nfts_for_all_users",
-            Self::SetExecutionDepth => "set_execution_depth",
-            Self::TransferV1BatchBegin => "transfer_v1_batch_begin",
-            Self::TransferV1BatchEnd => "transfer_v1_batch_end",
-            Self::TransferV1BatchApply => "transfer_v1_batch_apply",
-            Self::TransferBatch => "transfer_batch",
-            Self::AxtBegin => "axt_begin",
-            Self::AxtTouch => "axt_touch",
-            Self::VerifyDsProof => "verify_ds_proof",
-            Self::UseAssetHandle => "use_asset_handle",
-            Self::AxtCommit => "axt_commit",
-            Self::DeactivateContractInstance => "deactivate_contract_instance",
-            Self::RemoveSmartContractBytes => "remove_smart_contract_bytes",
-            Self::RegisterSmartContractCode => "register_smart_contract_code",
-            Self::RegisterSmartContractBytes => "register_smart_contract_bytes",
-            Self::ActivateContractInstance => "activate_contract_instance",
-            Self::ZkRootsGet => "zk_roots_get",
-            Self::ZkVoteGetTally => "zk_vote_get_tally",
-            Self::ZkVerifyTransfer => "zk_verify_transfer",
-            Self::ZkVerifyUnshield => "zk_verify_unshield",
-            Self::ZkVerifyBatch => "zk_verify_batch",
-            Self::ZkVoteVerifyBallot => "zk_vote_verify_ballot",
-            Self::ZkVoteVerifyTally => "zk_vote_verify_tally",
-            Self::BuildSubmitBallotInline => "build_submit_ballot_inline",
-            Self::BuildUnshieldInline => "build_unshield_inline",
-            Self::VrfEpochSeed => "vrf_epoch_seed",
-            Self::VrfVerify => "vrf_verify",
-            Self::VrfVerifyBatch => "vrf_verify_batch",
-            Self::Sm3Hash => "sm3_hash",
-            Self::Sha256Hash => "sha256_hash",
-            Self::Sha3Hash => "sha3_hash",
-            Self::Blake2b256Hash => "blake2b256_hash",
-            Self::Keccak256Hash => "keccak256_hash",
-            Self::IrohaHash => "iroha_hash",
-            Self::Sm2Verify => "sm2_verify",
-            Self::VerifySignature => "verify_signature",
-            Self::Sm4GcmSeal => "sm4_gcm_seal",
-            Self::Sm4GcmOpen => "sm4_gcm_open",
-            Self::Sm4CcmSeal => "sm4_ccm_seal",
-            Self::Sm4CcmOpen => "sm4_ccm_open",
-            Self::Alloc => "alloc",
-            Self::ProveExecution => "prove_execution",
-            Self::GrowHeap => "grow_heap",
-            Self::VerifyProof => "verify_proof",
-            Self::GetMerklePath => "get_merkle_path",
-            Self::GetMerkleCompact => "get_merkle_compact",
-            Self::GetRegisterMerkleCompact => "get_register_merkle_compact",
-            Self::SoracloudReadCommittedState => "soracloud_read_committed_state",
-            Self::SoracloudEmitStateMutation => "soracloud_emit_state_mutation",
-            Self::SoracloudEmitMailboxMessage => "soracloud_emit_mailbox_message",
-            Self::SoracloudAppendJournal => "soracloud_append_journal",
-            Self::SoracloudPublishCheckpoint => "soracloud_publish_checkpoint",
-            Self::SoracloudReadSecret => "soracloud_read_secret",
-            Self::SoracloudReadCredential => "soracloud_read_credential",
-            Self::SoracloudEgressFetch => "soracloud_egress_fetch",
-            Self::SoracloudReadConfig => "soracloud_read_config",
-            Self::SoracloudReadSecretEnvelope => "soracloud_read_secret_envelope",
-            Self::AddSignatory => "add_signatory",
-            Self::RemoveSignatory => "remove_signatory",
-            Self::SetAccountQuorum => "set_account_quorum",
-            Self::Path => "path",
-            Self::NameDecode => "name_decode",
-            Self::TlvEq => "tlv_eq",
-            Self::TlvLen => "tlv_len",
-            Self::BytesLen => "bytes_len",
-            Self::PointerToNorito => "pointer_to_norito",
-            Self::JsonObject => "json_object",
-            Self::JsonSetInt => "json_set_int",
-            Self::JsonSetAccountId => "json_set_account_id",
-            Self::EncodeInt => "encode_int",
-            Self::DecodeInt => "decode_int",
-            Self::EncodeJson => "encode_json",
-            Self::DecodeJson => "decode_json",
-            Self::JsonSetIntDirect => "json_set_int_direct",
-            Self::JsonSetAccountIdDirect => "json_set_account_id_direct",
-            Self::JsonGetIntDirect => "json_get_int_direct",
-            Self::JsonGetDecimalDirect => "json_get_decimal_direct",
-            Self::JsonGetQuantityDirect => "json_get_quantity_direct",
-            Self::JsonGetJsonDirect => "json_get_json_direct",
-            Self::JsonGetNameDirect => "json_get_name_direct",
-            Self::JsonGetAccountIdDirect => "json_get_account_id_direct",
-            Self::JsonGetAssetDefinitionIdDirect => "json_get_asset_definition_id_direct",
-            Self::JsonGetNftIdDirect => "json_get_nft_id_direct",
-            Self::JsonGetBlobHexDirect => "json_get_blob_hex_direct",
-            Self::BuildPathKeyNoritoDirect => "build_path_key_norito_direct",
-            Self::SchemaEncode => "encode_schema",
-            Self::SchemaDecode => "decode_schema",
-            Self::SchemaInfo => "schema_info",
-            Self::SchemaEncodeDirect => "schema_encode_direct",
-            Self::SchemaDecodeDirect => "schema_decode_direct",
-            Self::SchemaInfoDirect => "schema_info_direct",
-            Self::NumericToInt => "numeric_to_int",
-            Self::NumericNeg => "numeric_neg",
-            Self::NumericAdd => "numeric_add",
-            Self::NumericSub => "numeric_sub",
-            Self::NumericMul => "numeric_mul",
-            Self::NumericDiv => "numeric_div",
-            Self::NumericRem => "numeric_rem",
-            Self::NumericEq => "numeric_eq",
-            Self::NumericNe => "numeric_ne",
-            Self::NumericLt => "numeric_lt",
-            Self::NumericLe => "numeric_le",
-            Self::NumericGt => "numeric_gt",
-            Self::NumericGe => "numeric_ge",
-            Self::NumericToIntDirect => "numeric_to_int_direct",
-            Self::NumericAddDirect => "numeric_add_direct",
-            Self::NumericSubDirect => "numeric_sub_direct",
-            Self::NumericMulDirect => "numeric_mul_direct",
-            Self::NumericDivDirect => "numeric_div_direct",
-            Self::NumericRemDirect => "numeric_rem_direct",
-            Self::NumericNegDirect => "numeric_neg_direct",
-            Self::NumericEqDirect => "numeric_eq_direct",
-            Self::NumericNeDirect => "numeric_ne_direct",
-            Self::NumericLtDirect => "numeric_lt_direct",
-            Self::NumericLeDirect => "numeric_le_direct",
-            Self::NumericGtDirect => "numeric_gt_direct",
-            Self::NumericGeDirect => "numeric_ge_direct",
-            Self::WrappingAdd => "wrapping_add",
-            Self::WrappingSub => "wrapping_sub",
-            Self::WrappingMul => "wrapping_mul",
-            Self::WrappingNeg => "wrapping_neg",
-            Self::Isqrt => "isqrt",
-            Self::Abs => "abs",
-            Self::Min => "min",
-            Self::Max => "max",
-            Self::DivCeil => "div_ceil",
-            Self::Gcd => "gcd",
-            Self::Mean => "mean",
-            Self::Poseidon2 => "poseidon2",
-            Self::Poseidon6 => "poseidon6",
-            Self::Pubkgen => "pubkgen",
-            Self::Valcom => "valcom",
-            Self::SetVl => "setvl",
-            Self::GetInt => "get_int",
-            Self::GetDecimal => "get_decimal",
-            Self::GetQuantity => "get_quantity",
-            Self::GetJson => "get_json",
-            Self::GetName => "get_name",
-            Self::GetAccountId => "get_account_id",
-            Self::GetAssetDefinitionId => "get_asset_definition_id",
-            Self::GetNftId => "get_nft_id",
-            Self::GetBlobHex => "get_blob_hex",
-            Self::TriggerEvent => "trigger_event",
-            Self::Authority => "authority",
-            Self::ContractSubject => "contract_subject",
-            Self::CurrentTimeMs => "current_time_ms",
-            Self::BlockHeight => "block_height",
-            Self::BlockTimeMs => "block_time_ms",
-            Self::ChainId => "chain_id",
-            Self::ContractAddress => "contract_address",
-            Self::Entrypoint => "entrypoint",
-            Self::SysvarAuthority => "sysvar_authority",
+            _ => self.into_str(),
         }
     }
 
@@ -2760,6 +2503,23 @@ mod tests {
         BuiltinLowering, BuiltinMode, BuiltinSurface, PointerConstructor,
     };
 
+    fn assert_compiler_internal(builtin: Builtin) {
+        assert_eq!(builtin.mode(), BuiltinMode::CompilerInternal, "{builtin:?}");
+        assert_eq!(builtin.surface(), BuiltinSurface::CompilerInternal);
+        assert_eq!(Builtin::from_source_name(builtin.source_name()), None);
+    }
+
+    fn assert_direct_ledger_write_builtin(builtin: Builtin, syscall: u32) {
+        let source_name = builtin.source_name();
+        assert_eq!(Builtin::from_name(builtin.name()), Some(builtin));
+        assert_eq!(Builtin::from_source_name(source_name), Some(builtin));
+        assert_eq!(builtin.operation_syscalls(), &[syscall]);
+        assert_eq!(builtin.syscall(), Some(syscall));
+        assert_eq!(builtin.lowering(), BuiltinLowering::DirectSyscall);
+        assert_eq!(builtin.effects(), BuiltinEffects::HOST);
+        assert_eq!(builtin.access(), BuiltinAccess::LedgerWrite);
+    }
+
     #[test]
     fn release_mutators_are_effectful_in_canonical_registry() {
         for name in [
@@ -2782,13 +2542,6 @@ mod tests {
     #[test]
     fn raw_and_private_builtins_have_restricted_modes() {
         assert_eq!(Builtin::Alloc.mode(), BuiltinMode::CompilerInternal);
-        assert_eq!(Builtin::DebugPrint.mode(), BuiltinMode::CompilerInternal);
-        assert_eq!(Builtin::DebugLog.mode(), BuiltinMode::CompilerInternal);
-        assert_eq!(
-            Builtin::SetExecutionDepth.mode(),
-            BuiltinMode::CompilerInternal
-        );
-        assert_eq!(Builtin::SetVl.mode(), BuiltinMode::CompilerInternal);
         assert_eq!(
             Builtin::NumericAddDirect.mode(),
             BuiltinMode::CompilerInternal
@@ -2853,9 +2606,7 @@ mod tests {
             Builtin::SoracloudReadConfig,
             Builtin::SoracloudReadSecretEnvelope,
         ] {
-            assert_eq!(builtin.mode(), BuiltinMode::CompilerInternal, "{builtin:?}");
-            assert_eq!(builtin.surface(), BuiltinSurface::CompilerInternal);
-            assert_eq!(Builtin::from_source_name(builtin.source_name()), None);
+            assert_compiler_internal(builtin);
         }
         assert_eq!(
             Builtin::GetPrivateInput.syscall(),
@@ -3084,13 +2835,7 @@ mod tests {
         ] {
             assert_eq!(builtin.name(), name);
             assert_eq!(builtin.source_name(), source_name);
-            assert_eq!(Builtin::from_name(name), Some(builtin));
-            assert_eq!(Builtin::from_source_name(source_name), Some(builtin));
-            assert_eq!(builtin.operation_syscalls(), &[syscall]);
-            assert_eq!(builtin.syscall(), Some(syscall));
-            assert_eq!(builtin.lowering(), BuiltinLowering::DirectSyscall);
-            assert_eq!(builtin.effects(), BuiltinEffects::HOST);
-            assert_eq!(builtin.access(), BuiltinAccess::LedgerWrite);
+            assert_direct_ledger_write_builtin(builtin, syscall);
             let signature = builtin.signature();
             assert_eq!(signature.parameters, parameters);
             assert_eq!(signature.parameter_names, parameter_names);
@@ -3118,14 +2863,8 @@ mod tests {
         ] {
             assert_eq!(builtin.name(), internal_name);
             assert_eq!(builtin.source_name(), source_name);
-            assert_eq!(Builtin::from_name(internal_name), Some(builtin));
-            assert_eq!(Builtin::from_source_name(source_name), Some(builtin));
+            assert_direct_ledger_write_builtin(builtin, syscall);
             assert_eq!(Builtin::from_source_name(internal_name), None);
-            assert_eq!(builtin.operation_syscalls(), &[syscall]);
-            assert_eq!(builtin.syscall(), Some(syscall));
-            assert_eq!(builtin.lowering(), BuiltinLowering::DirectSyscall);
-            assert_eq!(builtin.effects(), BuiltinEffects::HOST);
-            assert_eq!(builtin.access(), BuiltinAccess::LedgerWrite);
             let signature = builtin.signature();
             assert_eq!(signature.parameters, &["AccountId", "string"]);
             assert_eq!(signature.parameter_names, &["account", "kotoage"]);
@@ -3395,9 +3134,7 @@ mod tests {
             (Builtin::Pubkgen, "crypto::pubkgen"),
         ] {
             assert_eq!(builtin.source_name(), source_name);
-            assert_eq!(builtin.mode(), BuiltinMode::CompilerInternal);
-            assert_eq!(builtin.surface(), BuiltinSurface::CompilerInternal);
-            assert_eq!(Builtin::from_source_name(source_name), None);
+            assert_compiler_internal(builtin);
             // Internal lowering identifiers must not accidentally resolve as
             // source spellings either.
             assert_eq!(Builtin::from_source_name(builtin.name()), None);
@@ -3428,9 +3165,7 @@ mod tests {
             let signature = builtin.signature();
             assert_eq!(signature.parameters, &["int|decimal"], "{builtin:?}");
             assert_eq!(signature.return_type, "same-as-arg0", "{builtin:?}");
-            assert_eq!(builtin.mode(), BuiltinMode::CompilerInternal);
-            assert_eq!(builtin.surface(), BuiltinSurface::CompilerInternal);
-            assert_eq!(Builtin::from_source_name(builtin.source_name()), None);
+            assert_compiler_internal(builtin);
         }
     }
 

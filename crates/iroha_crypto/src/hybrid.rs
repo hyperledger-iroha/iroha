@@ -763,65 +763,18 @@ fn validate_kyber_ciphertext_not_all_zero(kyber_ciphertext: &[u8]) -> Result<(),
 }
 
 #[cfg(test)]
+#[path = "rng_fixtures.rs"]
+mod test_rng;
+
+#[cfg(test)]
 mod tests {
     use rand::SeedableRng as _;
     use rand_chacha::ChaCha20Rng;
     use rand_core::{TryCryptoRng, TryRngCore};
     use zeroize::Zeroize as _;
 
+    use super::test_rng::{FailingTryRng, FixedTryRng};
     use super::*;
-
-    struct FailingTryRng;
-
-    #[derive(Debug)]
-    struct FailingTryRngError;
-
-    impl fmt::Display for FailingTryRngError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("failing hybrid RNG")
-        }
-    }
-
-    impl TryRngCore for FailingTryRng {
-        type Error = FailingTryRngError;
-
-        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-            Err(FailingTryRngError)
-        }
-
-        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-            Err(FailingTryRngError)
-        }
-
-        fn try_fill_bytes(&mut self, _dst: &mut [u8]) -> Result<(), Self::Error> {
-            Err(FailingTryRngError)
-        }
-    }
-
-    impl TryCryptoRng for FailingTryRng {}
-
-    struct FixedTryRng {
-        byte: u8,
-    }
-
-    impl TryRngCore for FixedTryRng {
-        type Error = core::convert::Infallible;
-
-        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-            Ok(u32::from_le_bytes([self.byte; 4]))
-        }
-
-        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-            Ok(u64::from_le_bytes([self.byte; 8]))
-        }
-
-        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
-            dst.fill(self.byte);
-            Ok(())
-        }
-    }
-
-    impl TryCryptoRng for FixedTryRng {}
 
     struct ScriptedTryRng {
         fills: Vec<u8>,
@@ -861,7 +814,7 @@ mod tests {
 
     #[test]
     fn fill_random_rejects_all_zero_material() {
-        let mut rng = FixedTryRng { byte: 0 };
+        let mut rng = FixedTryRng::new(0);
         let mut dest = [0xFF; 32];
 
         let err = fill_random(&mut rng, "generating hybrid x25519 secret", &mut dest)
@@ -1087,7 +1040,7 @@ mod tests {
 
     #[test]
     fn try_generate_reports_rng_failure() {
-        let mut rng = FailingTryRng;
+        let mut rng = FailingTryRng::new("failing hybrid RNG");
         let err = HybridKeyPair::try_generate(&mut rng).expect_err("RNG failure must be reported");
         match err {
             HybridError::RandomBytes { operation, message } => {
@@ -1100,7 +1053,7 @@ mod tests {
 
     #[test]
     fn try_generate_rejects_all_zero_x25519_random_material() {
-        let mut rng = FixedTryRng { byte: 0 };
+        let mut rng = FixedTryRng::new(0);
 
         let err = HybridKeyPair::try_generate(&mut rng)
             .expect_err("all-zero generated X25519 material must fail");
@@ -1134,7 +1087,7 @@ mod tests {
     fn encapsulate_reports_rng_failure() {
         let mut key_rng = ChaCha20Rng::from_seed([0x44; 32]);
         let pair = HybridKeyPair::generate(&mut key_rng).expect("generated hybrid keypair");
-        let mut rng = FailingTryRng;
+        let mut rng = FailingTryRng::new("failing hybrid RNG");
 
         let err = encapsulate(
             HybridSuite::X25519MlKem768ChaCha20Poly1305,
@@ -1155,7 +1108,7 @@ mod tests {
     fn encapsulate_rejects_all_zero_ephemeral_x25519_random_material() {
         let mut key_rng = ChaCha20Rng::from_seed([0x44; 32]);
         let pair = HybridKeyPair::generate(&mut key_rng).expect("generated hybrid keypair");
-        let mut rng = FixedTryRng { byte: 0 };
+        let mut rng = FixedTryRng::new(0);
 
         let err = encapsulate(
             HybridSuite::X25519MlKem768ChaCha20Poly1305,

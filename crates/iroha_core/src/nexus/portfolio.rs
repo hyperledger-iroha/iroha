@@ -199,11 +199,31 @@ mod tests {
         state::{State, World},
     };
 
-    #[test]
-    fn aggregates_account_by_uaid() {
+    fn test_state() -> State {
         let kura = Kura::blank_kura_for_testing();
         let query = LiveQueryStore::start_test();
-        let mut state = State::new_for_testing(World::default(), kura, query);
+        State::new_for_testing(World::default(), kura, query)
+    }
+
+    fn two_dataspace_catalog(second_dataspace: DataSpaceId) -> DataSpaceCatalog {
+        DataSpaceCatalog::new(vec![
+            DataSpaceMetadata {
+                id: DataSpaceId::UNIVERSAL,
+                alias: "universal".to_string(),
+                ..DataSpaceMetadata::default()
+            },
+            DataSpaceMetadata {
+                id: second_dataspace,
+                alias: "cbdc".to_string(),
+                ..DataSpaceMetadata::default()
+            },
+        ])
+        .expect("dataspace catalog")
+    }
+
+    #[test]
+    fn aggregates_account_by_uaid() {
+        let mut state = test_state();
 
         let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::portfolio"));
         let account = iroha_test_samples::ALICE_ID.clone();
@@ -214,12 +234,14 @@ mod tests {
             "cash".parse().expect("static asset name"),
         );
 
-        seed_world(
+        seed_world_with_scoped_assets(
             &mut state,
             &domain_id,
-            &def_id,
-            &[(account.clone(), uaid, 777u64)],
+            account.clone(),
+            uaid,
+            &[(def_id.clone(), AssetBalanceScope::Global, 777u64)],
             None,
+            true,
         );
 
         let snapshot = collect_portfolio(&state.view(), uaid);
@@ -238,9 +260,7 @@ mod tests {
 
     #[test]
     fn splits_accounts_by_dataspace_when_directory_is_present() {
-        let kura = Kura::blank_kura_for_testing();
-        let query = LiveQueryStore::start_test();
-        let mut state = State::new_for_testing(World::default(), kura, query);
+        let mut state = test_state();
 
         let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::split"));
         let account = iroha_test_samples::ALICE_ID.clone();
@@ -252,27 +272,17 @@ mod tests {
         );
 
         let second_dataspace = DataSpaceId::new(11);
-        let dataspace_catalog = DataSpaceCatalog::new(vec![
-            DataSpaceMetadata {
-                id: DataSpaceId::UNIVERSAL,
-                alias: "universal".to_string(),
-                ..DataSpaceMetadata::default()
-            },
-            DataSpaceMetadata {
-                id: second_dataspace,
-                alias: "cbdc".to_string(),
-                ..DataSpaceMetadata::default()
-            },
-        ])
-        .expect("dataspace catalog");
+        let dataspace_catalog = two_dataspace_catalog(second_dataspace);
         state.nexus.get_mut().dataspace_catalog = dataspace_catalog;
 
-        seed_world(
+        seed_world_with_scoped_assets(
             &mut state,
             &domain_id,
-            &def_id,
-            &[(account.clone(), uaid, 5u64)],
+            account.clone(),
+            uaid,
+            &[(def_id.clone(), AssetBalanceScope::Global, 5u64)],
             Some(&[(account.clone(), uaid, second_dataspace)]),
+            true,
         );
 
         let snapshot = collect_portfolio(&state.view(), uaid);
@@ -288,9 +298,7 @@ mod tests {
 
     #[test]
     fn groups_assets_by_balance_scope_dataspace() {
-        let kura = Kura::blank_kura_for_testing();
-        let query = LiveQueryStore::start_test();
-        let mut state = State::new_for_testing(World::default(), kura, query);
+        let mut state = test_state();
 
         let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::asset-scope"));
         let account = iroha_test_samples::ALICE_ID.clone();
@@ -306,19 +314,7 @@ mod tests {
         );
 
         let second_dataspace = DataSpaceId::new(11);
-        state.nexus.get_mut().dataspace_catalog = DataSpaceCatalog::new(vec![
-            DataSpaceMetadata {
-                id: DataSpaceId::UNIVERSAL,
-                alias: "universal".to_string(),
-                ..DataSpaceMetadata::default()
-            },
-            DataSpaceMetadata {
-                id: second_dataspace,
-                alias: "cbdc".to_string(),
-                ..DataSpaceMetadata::default()
-            },
-        ])
-        .expect("dataspace catalog");
+        state.nexus.get_mut().dataspace_catalog = two_dataspace_catalog(second_dataspace);
 
         seed_world_with_scoped_assets(
             &mut state,
@@ -334,6 +330,7 @@ mod tests {
                 ),
             ],
             Some(&[(account.clone(), uaid, DataSpaceId::UNIVERSAL)]),
+            false,
         );
 
         let snapshot = collect_portfolio(&state.view(), uaid);
@@ -367,60 +364,6 @@ mod tests {
         );
     }
 
-    fn seed_world(
-        state: &mut State,
-        domain_id: &DomainId,
-        def_id: &AssetDefinitionId,
-        accounts: &[(AccountId, UniversalAccountId, u64)],
-        bindings: Option<&[(AccountId, UniversalAccountId, DataSpaceId)]>,
-    ) {
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut tx = block.transaction();
-        {
-            let world = tx.world_mut_for_testing();
-            if world.domains.get(domain_id).is_none() {
-                world.domains.insert(
-                    domain_id.clone(),
-                    Domain::new(domain_id.clone()).build(&ALICE_ID),
-                );
-            }
-            let definition = AssetDefinition::numeric(def_id.clone())
-                .with_name(def_id.name().to_string())
-                .build(&ALICE_ID);
-            world.asset_definitions.insert(def_id.clone(), definition);
-            world.track_asset_definition_domain(def_id);
-
-            for (account_id, uaid, amount) in accounts {
-                let details =
-                    AccountDetails::new(Metadata::default(), None, Some(*uaid), Vec::new());
-                world
-                    .accounts
-                    .insert(account_id.clone(), Owned::new(details));
-                world.uaid_accounts.insert(*uaid, account_id.clone());
-                let asset_id = AssetId::new(def_id.clone(), account_id.clone());
-                world
-                    .assets
-                    .insert(asset_id.clone(), Owned::new(Quantity::from(*amount)));
-                world.track_asset_holder(&asset_id);
-            }
-
-            if let Some(entries) = bindings {
-                for (account_id, binding_uaid, dataspace) in entries {
-                    if let Some(existing) = world.uaid_dataspaces.get_mut(binding_uaid) {
-                        existing.bind_account(*dataspace, account_id.clone());
-                    } else {
-                        let mut entry = UaidDataspaceBindings::default();
-                        entry.bind_account(*dataspace, account_id.clone());
-                        world.uaid_dataspaces.insert(*binding_uaid, entry);
-                    }
-                }
-            }
-        }
-        tx.apply();
-        block.commit().expect("apply seeded block");
-    }
-
     fn seed_world_with_scoped_assets(
         state: &mut State,
         domain_id: &DomainId,
@@ -428,6 +371,7 @@ mod tests {
         uaid: UniversalAccountId,
         assets: &[(AssetDefinitionId, AssetBalanceScope, u64)],
         bindings: Option<&[(AccountId, UniversalAccountId, DataSpaceId)]>,
+        use_default_global_asset_id: bool,
     ) {
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut block = state.block(header);
@@ -454,8 +398,11 @@ mod tests {
                 .insert(account_id.clone(), Owned::new(details));
             world.uaid_accounts.insert(uaid, account_id.clone());
             for (def_id, scope, amount) in assets {
-                let asset_id =
-                    AssetId::with_scope(def_id.clone(), account_id.clone(), scope.clone());
+                let asset_id = if use_default_global_asset_id {
+                    AssetId::new(def_id.clone(), account_id.clone())
+                } else {
+                    AssetId::with_scope(def_id.clone(), account_id.clone(), scope.clone())
+                };
                 world
                     .assets
                     .insert(asset_id.clone(), Owned::new(Quantity::from(*amount)));

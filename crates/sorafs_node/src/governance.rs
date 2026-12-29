@@ -2523,6 +2523,28 @@ impl FilesystemGovernancePublisher {
         self.root.join("appeals").join("finance")
     }
 
+    fn write_encoded_artifact(
+        &self,
+        base_path: &Path,
+        encoded: &[u8],
+    ) -> Result<PathBuf, GovernancePublishError> {
+        let path = base_path.with_extension("to");
+        write_atomic(&self.root_guard, &path, encoded)?;
+        write_digest_sidecar(&self.root_guard, &path, encoded)?;
+        Ok(path)
+    }
+
+    fn write_json_artifact(
+        &self,
+        base_path: &Path,
+        json_body: &str,
+    ) -> Result<PathBuf, GovernancePublishError> {
+        let path = base_path.with_extension("json");
+        write_atomic(&self.root_guard, &path, json_body.as_bytes())?;
+        write_digest_sidecar(&self.root_guard, &path, json_body.as_bytes())?;
+        Ok(path)
+    }
+
     fn record_publish_index(
         &self,
         payload_kind: &str,
@@ -2588,6 +2610,34 @@ impl FilesystemGovernancePublisher {
             digest_hex,
             encoded_len,
             observed_timestamp,
+        )
+    }
+
+    fn record_published_payload(
+        &self,
+        payload_kind: &str,
+        payload: GovernanceLogPayloadV1,
+        encoded_path: &Path,
+        json_path: &Path,
+        digest_hex: &str,
+        encoded_len: usize,
+        labels: JsonMap,
+    ) -> Result<(), GovernancePublishError> {
+        self.record_publish_index(
+            payload_kind,
+            encoded_path,
+            json_path,
+            digest_hex,
+            encoded_len,
+            labels,
+        )?;
+        self.record_runtime_signed_payload(
+            payload_kind,
+            payload,
+            encoded_path,
+            json_path,
+            digest_hex,
+            encoded_len,
         )
     }
 
@@ -10186,6 +10236,19 @@ fn record_governance_dag_publish_result(
     );
 }
 
+fn governance_payload_digest_hex(encoded: &[u8]) -> String {
+    blake3::hash(encoded).to_hex().to_string()
+}
+
+fn finish_governance_dag_publish(
+    payload_kind: &str,
+    result: Result<(), GovernancePublishError>,
+    encoded_len: usize,
+) -> Result<(), GovernancePublishError> {
+    record_governance_dag_publish_result(payload_kind, &result, encoded_len);
+    result
+}
+
 fn record_governance_dag_backlog(pending_count: u64) {
     let Some(metrics) = iroha_telemetry::metrics::global() else {
         return;
@@ -10253,13 +10316,10 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
             let runtime_payload =
                 GovernanceLogPayloadV1::DealSettlement(Box::new(settlement.clone()));
             self.preflight_runtime_signed_payload(&runtime_payload, encoded.len())?;
-            let digest = blake3::hash(encoded);
-            let digest_hex = digest.to_hex().to_string();
+            let digest_hex = governance_payload_digest_hex(encoded);
             let base_path = self.base_path(settlement, &digest_hex);
 
-            let encoded_path = base_path.with_extension("to");
-            write_atomic(&self.root_guard, &encoded_path, encoded)?;
-            write_digest_sidecar(&self.root_guard, &encoded_path, encoded)?;
+            let encoded_path = self.write_encoded_artifact(&base_path, encoded)?;
 
             let mut settlement_obj = JsonMap::new();
             settlement_obj.insert("version".into(), JsonValue::from(settlement.version as u64));
@@ -10348,21 +10408,14 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
                 "status".into(),
                 JsonValue::from(status_label(settlement.status)),
             );
-            metadata.insert("encoded_blake3".into(), JsonValue::from(digest_hex.clone()));
-            metadata.insert("encoded_len".into(), JsonValue::from(encoded.len() as u64));
-            metadata.insert(
-                "encoded_base64".into(),
-                JsonValue::from(BASE64_STANDARD.encode(encoded)),
-            );
+            append_encoded_metadata(&mut metadata, encoded, &digest_hex);
             payload.insert("metadata".into(), JsonValue::Object(metadata));
 
             let json_body = json::to_json_pretty(&JsonValue::Object(payload)).map_err(|err| {
                 GovernancePublishError::other(format!("serialize settlement json: {err}"))
             })?;
 
-            let json_path = base_path.with_extension("json");
-            write_atomic(&self.root_guard, &json_path, json_body.as_bytes())?;
-            write_digest_sidecar(&self.root_guard, &json_path, json_body.as_bytes())?;
+            let json_path = self.write_json_artifact(&base_path, &json_body)?;
             let mut labels = JsonMap::new();
             labels.insert(
                 "deal_id".into(),
@@ -10381,27 +10434,19 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
                 JsonValue::from(status_label(settlement.status)),
             );
             labels.insert("settled_at".into(), JsonValue::from(settlement.settled_at));
-            self.record_publish_index(
-                "deal_settlement",
-                &encoded_path,
-                &json_path,
-                &digest_hex,
-                encoded.len(),
-                labels,
-            )?;
-            self.record_runtime_signed_payload(
+            self.record_published_payload(
                 "deal_settlement",
                 runtime_payload,
                 &encoded_path,
                 &json_path,
                 &digest_hex,
                 encoded.len(),
+                labels,
             )?;
 
             Ok(())
         })();
-        record_governance_dag_publish_result("deal_settlement", &result, encoded.len());
-        result
+        finish_governance_dag_publish("deal_settlement", result, encoded.len())
     }
 
     fn publish_pdp_archive(
@@ -10417,8 +10462,7 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
             })?;
             let runtime_payload = GovernanceLogPayloadV1::PdpArchive(archive.clone());
             self.preflight_runtime_signed_payload(&runtime_payload, encoded.len())?;
-            let digest = blake3::hash(encoded);
-            let digest_hex = digest.to_hex().to_string();
+            let digest_hex = governance_payload_digest_hex(encoded);
             let base_path = self.pdp_archive_root().join(format!(
                 "{:020}-{}-{}-{digest_hex}",
                 archive.epoch_id,
@@ -10426,9 +10470,7 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
                 hex::encode(archive.challenge_id),
             ));
 
-            let encoded_path = base_path.with_extension("to");
-            write_atomic(&self.root_guard, &encoded_path, encoded)?;
-            write_digest_sidecar(&self.root_guard, &encoded_path, encoded)?;
+            let encoded_path = self.write_encoded_artifact(&base_path, encoded)?;
 
             let decision = pdp_decision_label(archive.decision);
             let mut payload = JsonMap::new();
@@ -10490,9 +10532,7 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
             let json_body = json::to_json_pretty(&JsonValue::Object(payload)).map_err(|error| {
                 GovernancePublishError::other(format!("serialize PDP archive json: {error}"))
             })?;
-            let json_path = base_path.with_extension("json");
-            write_atomic(&self.root_guard, &json_path, json_body.as_bytes())?;
-            write_digest_sidecar(&self.root_guard, &json_path, json_body.as_bytes())?;
+            let json_path = self.write_json_artifact(&base_path, &json_body)?;
 
             let mut labels = JsonMap::new();
             labels.insert(
@@ -10510,26 +10550,18 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
             labels.insert("epoch_id".into(), JsonValue::from(archive.epoch_id));
             labels.insert("decision".into(), JsonValue::from(decision));
             labels.insert("sequence".into(), JsonValue::from(archive.sequence));
-            self.record_publish_index(
-                "pdp_archive",
-                &encoded_path,
-                &json_path,
-                &digest_hex,
-                encoded.len(),
-                labels,
-            )?;
-            self.record_runtime_signed_payload(
+            self.record_published_payload(
                 "pdp_archive",
                 runtime_payload,
                 &encoded_path,
                 &json_path,
                 &digest_hex,
                 encoded.len(),
+                labels,
             )?;
             Ok(())
         })();
-        record_governance_dag_publish_result("pdp_archive", &result, encoded.len());
-        result
+        finish_governance_dag_publish("pdp_archive", result, encoded.len())
     }
 
     fn publish_por_challenge_publication(
@@ -10551,16 +10583,13 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
                 GovernanceLogPayloadV1::PorChallengePublication(publication.clone());
             self.preflight_runtime_signed_payload(&runtime_payload, encoded.len())?;
             let challenge = &publication.challenge;
-            let digest = blake3::hash(encoded);
-            let digest_hex = digest.to_hex().to_string();
+            let digest_hex = governance_payload_digest_hex(encoded);
             let base_path = self
                 .por_challenge_root()
                 .join(format!("{:020}", challenge.epoch_id))
                 .join(hex::encode(challenge.challenge_id));
 
-            let encoded_path = base_path.with_extension("to");
-            write_atomic(&self.root_guard, &encoded_path, encoded)?;
-            write_digest_sidecar(&self.root_guard, &encoded_path, encoded)?;
+            let encoded_path = self.write_encoded_artifact(&base_path, encoded)?;
 
             let mut payload = JsonMap::new();
             payload.insert(
@@ -10577,9 +10606,7 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
                     "serialize PoR challenge publication json: {error}"
                 ))
             })?;
-            let json_path = base_path.with_extension("json");
-            write_atomic(&self.root_guard, &json_path, json_body.as_bytes())?;
-            write_digest_sidecar(&self.root_guard, &json_path, json_body.as_bytes())?;
+            let json_path = self.write_json_artifact(&base_path, &json_body)?;
 
             let mut labels = JsonMap::new();
             labels.insert(
@@ -10600,26 +10627,18 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
                 JsonValue::from(u64::from(publication.duplicate_samples)),
             );
             labels.insert("forced".into(), JsonValue::from(challenge.forced));
-            self.record_publish_index(
-                "por_challenge_publication",
-                &encoded_path,
-                &json_path,
-                &digest_hex,
-                encoded.len(),
-                labels,
-            )?;
-            self.record_runtime_signed_payload(
+            self.record_published_payload(
                 "por_challenge_publication",
                 runtime_payload,
                 &encoded_path,
                 &json_path,
                 &digest_hex,
                 encoded.len(),
+                labels,
             )?;
             Ok(())
         })();
-        record_governance_dag_publish_result("por_challenge_publication", &result, encoded.len());
-        result
+        finish_governance_dag_publish("por_challenge_publication", result, encoded.len())
     }
 
     fn publish_por_weekly_report(
@@ -10635,8 +10654,7 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
             })?;
             let runtime_payload = GovernanceLogPayloadV1::PorWeeklyReport(report.clone());
             self.preflight_runtime_signed_payload(&runtime_payload, encoded.len())?;
-            let digest = blake3::hash(encoded);
-            let digest_hex = digest.to_hex().to_string();
+            let digest_hex = governance_payload_digest_hex(encoded);
             let base_path = self.por_report_root().join(format!(
                 "{:04}-W{:02}_{:020}_{}",
                 report.cycle.year,
@@ -10645,9 +10663,7 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
                 &digest_hex[..16],
             ));
 
-            let encoded_path = base_path.with_extension("to");
-            write_atomic(&self.root_guard, &encoded_path, encoded)?;
-            write_digest_sidecar(&self.root_guard, &encoded_path, encoded)?;
+            let encoded_path = self.write_encoded_artifact(&base_path, encoded)?;
 
             let mut payload = JsonMap::new();
             payload.insert(
@@ -10662,9 +10678,7 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
             let json_body = json::to_json_pretty(&JsonValue::Object(payload)).map_err(|error| {
                 GovernancePublishError::other(format!("serialize PoR weekly report json: {error}"))
             })?;
-            let json_path = base_path.with_extension("json");
-            write_atomic(&self.root_guard, &json_path, json_body.as_bytes())?;
-            write_digest_sidecar(&self.root_guard, &json_path, json_body.as_bytes())?;
+            let json_path = self.write_json_artifact(&base_path, &json_body)?;
 
             let mut labels = JsonMap::new();
             labels.insert("cycle".into(), JsonValue::from(report.cycle.to_string()));
@@ -10681,26 +10695,18 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
                 "forced_challenges".into(),
                 JsonValue::from(u64::from(report.forced_challenges)),
             );
-            self.record_publish_index(
-                "por_weekly_report",
-                &encoded_path,
-                &json_path,
-                &digest_hex,
-                encoded.len(),
-                labels,
-            )?;
-            self.record_runtime_signed_payload(
+            self.record_published_payload(
                 "por_weekly_report",
                 runtime_payload,
                 &encoded_path,
                 &json_path,
                 &digest_hex,
                 encoded.len(),
+                labels,
             )?;
             Ok(())
         })();
-        record_governance_dag_publish_result("por_weekly_report", &result, encoded.len());
-        result
+        finish_governance_dag_publish("por_weekly_report", result, encoded.len())
     }
 
     fn publish_gc_audit_event(
@@ -10718,13 +10724,10 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
                 .map_err(|err| GovernancePublishError::other(err.to_string()))?;
             let runtime_payload = GovernanceLogPayloadV1::ExternalPayload(external);
             self.preflight_runtime_signed_payload(&runtime_payload, encoded.len())?;
-            let digest = blake3::hash(encoded);
-            let digest_hex = digest.to_hex().to_string();
+            let digest_hex = governance_payload_digest_hex(encoded);
             let base_path = self.gc_audit_path(event, &digest_hex);
 
-            let encoded_path = base_path.with_extension("to");
-            write_atomic(&self.root_guard, &encoded_path, encoded)?;
-            write_digest_sidecar(&self.root_guard, &encoded_path, encoded)?;
+            let encoded_path = self.write_encoded_artifact(&base_path, encoded)?;
 
             let mut payload = JsonMap::new();
             payload.insert(
@@ -10742,21 +10745,14 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
             if let Some(blocked) = &event.payload.blocked_reason {
                 metadata.insert("blocked_reason".into(), JsonValue::from(blocked.clone()));
             }
-            metadata.insert("encoded_blake3".into(), JsonValue::from(digest_hex.clone()));
-            metadata.insert("encoded_len".into(), JsonValue::from(encoded.len() as u64));
-            metadata.insert(
-                "encoded_base64".into(),
-                JsonValue::from(BASE64_STANDARD.encode(encoded)),
-            );
+            append_encoded_metadata(&mut metadata, encoded, &digest_hex);
             payload.insert("metadata".into(), JsonValue::Object(metadata));
 
             let json_body = json::to_json_pretty(&JsonValue::Object(payload)).map_err(|err| {
                 GovernancePublishError::other(format!("serialize gc audit json: {err}"))
             })?;
 
-            let json_path = base_path.with_extension("json");
-            write_atomic(&self.root_guard, &json_path, json_body.as_bytes())?;
-            write_digest_sidecar(&self.root_guard, &json_path, json_body.as_bytes())?;
+            let json_path = self.write_json_artifact(&base_path, &json_body)?;
             let mut labels = JsonMap::new();
             labels.insert(
                 "manifest".into(),
@@ -10775,27 +10771,19 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
                 "evicted_at_unix".into(),
                 JsonValue::from(event.payload.evicted_at_unix),
             );
-            self.record_publish_index(
-                "gc_audit",
-                &encoded_path,
-                &json_path,
-                &digest_hex,
-                encoded.len(),
-                labels,
-            )?;
-            self.record_runtime_signed_payload(
+            self.record_published_payload(
                 "gc_audit",
                 runtime_payload,
                 &encoded_path,
                 &json_path,
                 &digest_hex,
                 encoded.len(),
+                labels,
             )?;
 
             Ok(())
         })();
-        record_governance_dag_publish_result("gc_audit", &result, encoded.len());
-        result
+        finish_governance_dag_publish("gc_audit", result, encoded.len())
     }
 
     fn publish_reconciliation_report(
@@ -10813,13 +10801,10 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
                 .map_err(|err| GovernancePublishError::other(err.to_string()))?;
             let runtime_payload = GovernanceLogPayloadV1::ExternalPayload(external);
             self.preflight_runtime_signed_payload(&runtime_payload, encoded.len())?;
-            let digest = blake3::hash(encoded);
-            let digest_hex = digest.to_hex().to_string();
+            let digest_hex = governance_payload_digest_hex(encoded);
             let base_path = self.reconciliation_path(report, &digest_hex);
 
-            let encoded_path = base_path.with_extension("to");
-            write_atomic(&self.root_guard, &encoded_path, encoded)?;
-            write_digest_sidecar(&self.root_guard, &encoded_path, encoded)?;
+            let encoded_path = self.write_encoded_artifact(&base_path, encoded)?;
 
             let mut payload = JsonMap::new();
             payload.insert(
@@ -10884,12 +10869,7 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
                     ),
                 );
             }
-            metadata.insert("encoded_blake3".into(), JsonValue::from(digest_hex.clone()));
-            metadata.insert("encoded_len".into(), JsonValue::from(encoded.len() as u64));
-            metadata.insert(
-                "encoded_base64".into(),
-                JsonValue::from(BASE64_STANDARD.encode(encoded)),
-            );
+            append_encoded_metadata(&mut metadata, encoded, &digest_hex);
             payload.insert("metadata".into(), JsonValue::Object(metadata));
 
             let json_body = json::to_json_pretty(&JsonValue::Object(payload)).map_err(|err| {
@@ -10898,9 +10878,7 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
                 ))
             })?;
 
-            let json_path = base_path.with_extension("json");
-            write_atomic(&self.root_guard, &json_path, json_body.as_bytes())?;
-            write_digest_sidecar(&self.root_guard, &json_path, json_body.as_bytes())?;
+            let json_path = self.write_json_artifact(&base_path, &json_body)?;
             let mut labels = JsonMap::new();
             labels.insert(
                 "provider".into(),
@@ -10928,27 +10906,19 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
                     JsonValue::from(appeal_finance.total_treasury_xor.to_string()),
                 );
             }
-            self.record_publish_index(
-                "reconciliation",
-                &encoded_path,
-                &json_path,
-                &digest_hex,
-                encoded.len(),
-                labels,
-            )?;
-            self.record_runtime_signed_payload(
+            self.record_published_payload(
                 "reconciliation",
                 runtime_payload,
                 &encoded_path,
                 &json_path,
                 &digest_hex,
                 encoded.len(),
+                labels,
             )?;
 
             Ok(())
         })();
-        record_governance_dag_publish_result("reconciliation", &result, encoded.len());
-        result
+        finish_governance_dag_publish("reconciliation", result, encoded.len())
     }
 
     fn publish_reputation_snapshot(
@@ -10969,19 +10939,13 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
             let runtime_payload =
                 GovernanceLogPayloadV1::SignedReputationSnapshot(envelope.clone());
             self.preflight_runtime_signed_payload(&runtime_payload, encoded.len())?;
-            let snapshot = &envelope.snapshot;
-            let digest = blake3::hash(encoded);
-            let digest_hex = digest.to_hex().to_string();
+            let digest_hex = governance_payload_digest_hex(encoded);
             let base_path = self.reputation_snapshot_path(envelope, &digest_hex);
 
-            let encoded_path = base_path.with_extension("to");
-            write_atomic(&self.root_guard, &encoded_path, encoded)?;
-            write_digest_sidecar(&self.root_guard, &encoded_path, encoded)?;
+            let encoded_path = self.write_encoded_artifact(&base_path, encoded)?;
 
             let json_body = reputation_snapshot_json(envelope, encoded, &digest_hex)?;
-            let json_path = base_path.with_extension("json");
-            write_atomic(&self.root_guard, &json_path, json_body.as_bytes())?;
-            write_digest_sidecar(&self.root_guard, &json_path, json_body.as_bytes())?;
+            let json_path = self.write_json_artifact(&base_path, &json_body)?;
 
             let latest_path = self.reputation_root().join("latest");
             let latest_encoded_path = latest_path.with_extension("to");
@@ -10990,56 +10954,20 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
             let latest_json_path = latest_path.with_extension("json");
             write_atomic(&self.root_guard, &latest_json_path, json_body.as_bytes())?;
             write_digest_sidecar(&self.root_guard, &latest_json_path, json_body.as_bytes())?;
-            let mut labels = JsonMap::new();
-            labels.insert(
-                "snapshot_id_hex".into(),
-                JsonValue::from(hex::encode(snapshot.snapshot_id)),
-            );
-            labels.insert(
-                "generated_at_unix".into(),
-                JsonValue::from(snapshot.generated_at_unix),
-            );
-            labels.insert(
-                "provider_count".into(),
-                JsonValue::from(snapshot.providers.len() as u64),
-            );
-            labels.insert(
-                "merkle_root_hex".into(),
-                JsonValue::from(hex::encode(snapshot.merkle_root)),
-            );
-            labels.insert(
-                "policy_digest_hex".into(),
-                JsonValue::from(hex::encode(envelope.policy_digest)),
-            );
-            labels.insert(
-                "scoring_evidence_digest_hex".into(),
-                JsonValue::from(hex::encode(envelope.scoring_evidence_digest)),
-            );
-            labels.insert(
-                "signature_count".into(),
-                JsonValue::from(envelope.signatures.len() as u64),
-            );
-            self.record_publish_index(
-                "reputation_snapshot",
-                &encoded_path,
-                &json_path,
-                &digest_hex,
-                encoded.len(),
-                labels,
-            )?;
-            self.record_runtime_signed_payload(
+            let labels = reputation_snapshot_metadata(envelope);
+            self.record_published_payload(
                 "reputation_snapshot",
                 runtime_payload,
                 &encoded_path,
                 &json_path,
                 &digest_hex,
                 encoded.len(),
+                labels,
             )?;
 
             Ok(())
         })();
-        record_governance_dag_publish_result("reputation_snapshot", &result, encoded.len());
-        result
+        finish_governance_dag_publish("reputation_snapshot", result, encoded.len())
     }
 
     fn publish_moderation_ballot_event(
@@ -11055,71 +10983,28 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
             })?;
             let runtime_payload = GovernanceLogPayloadV1::ModerationBallotEvent(event.clone());
             self.preflight_runtime_signed_payload(&runtime_payload, encoded.len())?;
-            let digest = blake3::hash(encoded);
-            let digest_hex = digest.to_hex().to_string();
+            let digest_hex = governance_payload_digest_hex(encoded);
             let base_path = self.moderation_ballot_event_path(event, &digest_hex);
 
-            let encoded_path = base_path.with_extension("to");
-            write_atomic(&self.root_guard, &encoded_path, encoded)?;
-            write_digest_sidecar(&self.root_guard, &encoded_path, encoded)?;
+            let encoded_path = self.write_encoded_artifact(&base_path, encoded)?;
 
             let json_body = moderation_ballot_event_json(event, encoded, &digest_hex)?;
-            let json_path = base_path.with_extension("json");
-            write_atomic(&self.root_guard, &json_path, json_body.as_bytes())?;
-            write_digest_sidecar(&self.root_guard, &json_path, json_body.as_bytes())?;
+            let json_path = self.write_json_artifact(&base_path, &json_body)?;
 
-            let mut labels = JsonMap::new();
-            labels.insert("case_id".into(), JsonValue::from(event.case_id.clone()));
-            labels.insert("round_id".into(), JsonValue::from(event.round_id.clone()));
-            labels.insert("kind".into(), JsonValue::from(event.kind.as_str()));
-            labels.insert("sequence".into(), JsonValue::from(event.sequence));
-            labels.insert(
-                "generated_at_unix_ms".into(),
-                JsonValue::from(event.generated_at_unix_ms),
-            );
-            labels.insert(
-                "committed_count".into(),
-                JsonValue::from(event.committed_count),
-            );
-            labels.insert(
-                "revealed_count".into(),
-                JsonValue::from(event.revealed_count),
-            );
-            if let Some(juror_id) = &event.juror_id {
-                labels.insert("juror_id".into(), JsonValue::from(juror_id.clone()));
-            }
-            if let Some(tally) = &event.tally {
-                labels.insert(
-                    "votes_total".into(),
-                    JsonValue::from(u64::from(tally.votes_total)),
-                );
-                labels.insert("quorum".into(), JsonValue::from(u64::from(tally.quorum)));
-                labels.insert("contested".into(), JsonValue::from(tally.contested));
-                if let Some(choice) = tally.winning_choice {
-                    labels.insert("winning_choice".into(), JsonValue::from(choice.as_str()));
-                }
-            }
-            self.record_publish_index(
-                "moderation_ballot_event",
-                &encoded_path,
-                &json_path,
-                &digest_hex,
-                encoded.len(),
-                labels,
-            )?;
-            self.record_runtime_signed_payload(
+            let labels = moderation_ballot_metadata(event, false);
+            self.record_published_payload(
                 "moderation_ballot_event",
                 runtime_payload,
                 &encoded_path,
                 &json_path,
                 &digest_hex,
                 encoded.len(),
+                labels,
             )?;
 
             Ok(())
         })();
-        record_governance_dag_publish_result("moderation_ballot_event", &result, encoded.len());
-        result
+        finish_governance_dag_publish("moderation_ballot_event", result, encoded.len())
     }
 
     fn publish_transparency_ledger_publication(
@@ -11239,61 +11124,16 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
             } else {
                 None
             };
-            let digest = blake3::hash(encoded);
-            let digest_hex = digest.to_hex().to_string();
+            let digest_hex = governance_payload_digest_hex(encoded);
             let base_path = self.transparency_ledger_publication_path(publication, &digest_hex);
 
-            let encoded_path = base_path.with_extension("to");
-            write_atomic(&self.root_guard, &encoded_path, encoded)?;
-            write_digest_sidecar(&self.root_guard, &encoded_path, encoded)?;
+            let encoded_path = self.write_encoded_artifact(&base_path, encoded)?;
 
             let json_body =
                 transparency_ledger_publication_json(publication, encoded, &digest_hex)?;
-            let json_path = base_path.with_extension("json");
-            write_atomic(&self.root_guard, &json_path, json_body.as_bytes())?;
-            write_digest_sidecar(&self.root_guard, &json_path, json_body.as_bytes())?;
+            let json_path = self.write_json_artifact(&base_path, &json_body)?;
 
-            let block_hash = publication.block.block_hash().map_err(|err| {
-                GovernancePublishError::other(format!("hash transparency ledger block: {err}"))
-            })?;
-            let publication_hash = publication.publication_hash().map_err(|err| {
-                GovernancePublishError::other(format!(
-                    "hash transparency ledger publication: {err}"
-                ))
-            })?;
-            let mut labels = JsonMap::new();
-            labels.insert(
-                "cycle_id_hex".into(),
-                JsonValue::from(hex::encode(publication.block.cycle_id)),
-            );
-            labels.insert(
-                "cycle_start_unix".into(),
-                JsonValue::from(publication.block.cycle_start_unix),
-            );
-            labels.insert(
-                "cycle_end_unix".into(),
-                JsonValue::from(publication.block.cycle_end_unix),
-            );
-            labels.insert(
-                "generated_at_unix".into(),
-                JsonValue::from(publication.block.generated_at_unix),
-            );
-            labels.insert(
-                "entry_count".into(),
-                JsonValue::from(publication.block.entry_count),
-            );
-            labels.insert(
-                "entry_root_hex".into(),
-                JsonValue::from(hex::encode(publication.block.entry_root)),
-            );
-            labels.insert(
-                "block_hash_hex".into(),
-                JsonValue::from(hex::encode(block_hash)),
-            );
-            labels.insert(
-                "publication_hash_hex".into(),
-                JsonValue::from(hex::encode(publication_hash)),
-            );
+            let mut labels = transparency_ledger_metadata(publication, false)?;
             if let Some((_, authorization)) = &fenced_publication {
                 let lease = authorization.leader_lease();
                 labels.insert(
@@ -11400,12 +11240,7 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
 
             Ok(())
         })();
-        record_governance_dag_publish_result(
-            "transparency_ledger_publication",
-            &result,
-            encoded.len(),
-        );
-        result
+        finish_governance_dag_publish("transparency_ledger_publication", result, encoded.len())
     }
 
     fn publish_proof_token_issuance(
@@ -11424,90 +11259,28 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
                     .map_err(|err| GovernancePublishError::other(err.to_string()))?;
             let runtime_payload = GovernanceLogPayloadV1::ExternalPayload(external);
             self.preflight_runtime_signed_payload(&runtime_payload, encoded.len())?;
-            let digest = blake3::hash(encoded);
-            let digest_hex = digest.to_hex().to_string();
+            let digest_hex = governance_payload_digest_hex(encoded);
             let base_path = self.proof_token_issuance_path(issuance, &digest_hex);
 
-            let encoded_path = base_path.with_extension("to");
-            write_atomic(&self.root_guard, &encoded_path, encoded)?;
-            write_digest_sidecar(&self.root_guard, &encoded_path, encoded)?;
+            let encoded_path = self.write_encoded_artifact(&base_path, encoded)?;
 
             let json_body = proof_token_issuance_json(issuance, encoded, &digest_hex)?;
-            let json_path = base_path.with_extension("json");
-            write_atomic(&self.root_guard, &json_path, json_body.as_bytes())?;
-            write_digest_sidecar(&self.root_guard, &json_path, json_body.as_bytes())?;
+            let json_path = self.write_json_artifact(&base_path, &json_body)?;
 
-            let mut labels = JsonMap::new();
-            labels.insert(
-                "token_id_hex".into(),
-                JsonValue::from(hex::encode(issuance.token_id)),
-            );
-            labels.insert(
-                "issued_at_unix".into(),
-                JsonValue::from(issuance.issued_at_unix),
-            );
-            if let Some(expires_at_unix) = issuance.expires_at_unix {
-                labels.insert("expires_at_unix".into(), JsonValue::from(expires_at_unix));
-            }
-            labels.insert(
-                "moderation_action_code".into(),
-                JsonValue::from(u64::from(issuance.moderation_action_code)),
-            );
-            labels.insert(
-                "signer_key_hex".into(),
-                JsonValue::from(hex::encode(issuance.signer_key)),
-            );
-            labels.insert(
-                "token_blake3_hex".into(),
-                JsonValue::from(hex::encode(issuance.token_blake3)),
-            );
-            labels.insert(
-                "blinded_digest_hex".into(),
-                JsonValue::from(hex::encode(issuance.blinded_digest)),
-            );
-            labels.insert(
-                "entry_count".into(),
-                JsonValue::from(issuance.entry_ids.len() as u64),
-            );
-            if let Some(first_entry_id) = issuance.entry_ids.first() {
-                labels.insert(
-                    "first_entry_id".into(),
-                    JsonValue::from(first_entry_id.clone()),
-                );
-            }
-            if let Some(evidence_digest) = issuance.evidence_digest {
-                labels.insert(
-                    "evidence_digest_hex".into(),
-                    JsonValue::from(hex::encode(evidence_digest)),
-                );
-            }
-            if let Some(policy_digest) = issuance.policy_digest {
-                labels.insert(
-                    "policy_digest_hex".into(),
-                    JsonValue::from(hex::encode(policy_digest)),
-                );
-            }
-            self.record_publish_index(
-                "proof_token_issuance",
-                &encoded_path,
-                &json_path,
-                &digest_hex,
-                encoded.len(),
-                labels,
-            )?;
-            self.record_runtime_signed_payload(
+            let labels = proof_token_issuance_metadata(issuance, false);
+            self.record_published_payload(
                 "proof_token_issuance",
                 runtime_payload,
                 &encoded_path,
                 &json_path,
                 &digest_hex,
                 encoded.len(),
+                labels,
             )?;
 
             Ok(())
         })();
-        record_governance_dag_publish_result("proof_token_issuance", &result, encoded.len());
-        result
+        finish_governance_dag_publish("proof_token_issuance", result, encoded.len())
     }
 
     fn publish_appeal_finance_report(
@@ -11523,98 +11296,28 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
             })?;
             let runtime_payload = GovernanceLogPayloadV1::AppealFinanceReport(report.clone());
             self.preflight_runtime_signed_payload(&runtime_payload, encoded.len())?;
-            let digest = blake3::hash(encoded);
-            let digest_hex = digest.to_hex().to_string();
+            let digest_hex = governance_payload_digest_hex(encoded);
             let base_path = self.appeal_finance_report_path(report, &digest_hex);
 
-            let encoded_path = base_path.with_extension("to");
-            write_atomic(&self.root_guard, &encoded_path, encoded)?;
-            write_digest_sidecar(&self.root_guard, &encoded_path, encoded)?;
+            let encoded_path = self.write_encoded_artifact(&base_path, encoded)?;
 
             let json_body = appeal_finance_report_json(report, encoded, &digest_hex)?;
-            let json_path = base_path.with_extension("json");
-            write_atomic(&self.root_guard, &json_path, json_body.as_bytes())?;
-            write_digest_sidecar(&self.root_guard, &json_path, json_body.as_bytes())?;
+            let json_path = self.write_json_artifact(&base_path, &json_body)?;
 
-            let mut labels = JsonMap::new();
-            labels.insert("case_id".into(), JsonValue::from(report.case_id.clone()));
-            if let Some(round_id) = &report.round_id {
-                labels.insert("round_id".into(), JsonValue::from(round_id.clone()));
-            }
-            labels.insert(
-                "report_id_hex".into(),
-                JsonValue::from(hex::encode(report.report_id)),
-            );
-            labels.insert("outcome".into(), JsonValue::from(report.outcome.as_str()));
-            labels.insert(
-                "generated_at_unix_ms".into(),
-                JsonValue::from(report.generated_at_unix_ms),
-            );
-            labels.insert(
-                "appeal_finance_config_version".into(),
-                JsonValue::from(report.appeal_finance_config_version.clone()),
-            );
-            labels.insert(
-                "deposit_xor".into(),
-                JsonValue::from(report.deposit_xor.to_string()),
-            );
-            labels.insert(
-                "refund_xor".into(),
-                JsonValue::from(report.refund.amount_xor.to_string()),
-            );
-            labels.insert(
-                "treasury_xor".into(),
-                JsonValue::from(report.treasury.amount_xor.to_string()),
-            );
-            labels.insert(
-                "held_xor".into(),
-                JsonValue::from(report.held.amount_xor.to_string()),
-            );
-            labels.insert(
-                "panel_size".into(),
-                JsonValue::from(u64::from(report.panel_size)),
-            );
-            labels.insert(
-                "panel_reward_total_xor".into(),
-                JsonValue::from(report.panel_reward_total_xor.to_string()),
-            );
-            labels.insert(
-                "rewards_paid_total_xor".into(),
-                JsonValue::from(report.rewards_paid_total_xor.to_string()),
-            );
-            labels.insert(
-                "rewards_forfeited_treasury_xor".into(),
-                JsonValue::from(report.rewards_forfeited_treasury_xor.to_string()),
-            );
-            labels.insert(
-                "juror_payout_count".into(),
-                JsonValue::from(report.juror_payouts.len() as u64),
-            );
-            labels.insert(
-                "no_show_count".into(),
-                JsonValue::from(report.no_show_juror_ids.len() as u64),
-            );
-            self.record_publish_index(
-                "appeal_finance_report",
-                &encoded_path,
-                &json_path,
-                &digest_hex,
-                encoded.len(),
-                labels,
-            )?;
-            self.record_runtime_signed_payload(
+            let labels = appeal_finance_report_metadata(report, true);
+            self.record_published_payload(
                 "appeal_finance_report",
                 runtime_payload,
                 &encoded_path,
                 &json_path,
                 &digest_hex,
                 encoded.len(),
+                labels,
             )?;
 
             Ok(())
         })();
-        record_governance_dag_publish_result("appeal_finance_report", &result, encoded.len());
-        result
+        finish_governance_dag_publish("appeal_finance_report", result, encoded.len())
     }
 
     fn publish_appeal_finance_weekly_rollup(
@@ -11632,76 +11335,28 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
             })?;
             let runtime_payload = GovernanceLogPayloadV1::AppealFinanceWeeklyRollup(rollup.clone());
             self.preflight_runtime_signed_payload(&runtime_payload, encoded.len())?;
-            let digest = blake3::hash(encoded);
-            let digest_hex = digest.to_hex().to_string();
+            let digest_hex = governance_payload_digest_hex(encoded);
             let base_path = self.appeal_finance_weekly_rollup_path(rollup, &digest_hex);
 
-            let encoded_path = base_path.with_extension("to");
-            write_atomic(&self.root_guard, &encoded_path, encoded)?;
-            write_digest_sidecar(&self.root_guard, &encoded_path, encoded)?;
+            let encoded_path = self.write_encoded_artifact(&base_path, encoded)?;
 
             let json_body = appeal_finance_weekly_rollup_json(rollup, encoded, &digest_hex)?;
-            let json_path = base_path.with_extension("json");
-            write_atomic(&self.root_guard, &json_path, json_body.as_bytes())?;
-            write_digest_sidecar(&self.root_guard, &json_path, json_body.as_bytes())?;
+            let json_path = self.write_json_artifact(&base_path, &json_body)?;
 
-            let mut labels = JsonMap::new();
-            labels.insert("cycle".into(), JsonValue::from(rollup.cycle.to_string()));
-            labels.insert(
-                "generated_at_unix_ms".into(),
-                JsonValue::from(rollup.generated_at_unix_ms),
-            );
-            labels.insert("report_count".into(), JsonValue::from(rollup.report_count));
-            labels.insert("case_count".into(), JsonValue::from(rollup.case_count));
-            labels.insert(
-                "config_version_count".into(),
-                JsonValue::from(rollup.appeal_finance_config_versions.len() as u64),
-            );
-            labels.insert(
-                "outcome_count".into(),
-                JsonValue::from(rollup.outcomes.len() as u64),
-            );
-            labels.insert(
-                "juror_payout_count".into(),
-                JsonValue::from(rollup.juror_payout_count),
-            );
-            labels.insert(
-                "no_show_count".into(),
-                JsonValue::from(rollup.no_show_juror_count),
-            );
-            labels.insert(
-                "total_treasury_xor".into(),
-                JsonValue::from(rollup.total_treasury_xor.to_string()),
-            );
-            labels.insert(
-                "total_rewards_forfeited_treasury_xor".into(),
-                JsonValue::from(rollup.total_rewards_forfeited_treasury_xor.to_string()),
-            );
-            self.record_publish_index(
-                "appeal_finance_weekly_rollup",
-                &encoded_path,
-                &json_path,
-                &digest_hex,
-                encoded.len(),
-                labels,
-            )?;
-            self.record_runtime_signed_payload(
+            let labels = appeal_finance_weekly_rollup_metadata(rollup, true);
+            self.record_published_payload(
                 "appeal_finance_weekly_rollup",
                 runtime_payload,
                 &encoded_path,
                 &json_path,
                 &digest_hex,
                 encoded.len(),
+                labels,
             )?;
 
             Ok(())
         })();
-        record_governance_dag_publish_result(
-            "appeal_finance_weekly_rollup",
-            &result,
-            encoded.len(),
-        );
-        result
+        finish_governance_dag_publish("appeal_finance_weekly_rollup", result, encoded.len())
     }
 
     fn publish_appeal_finance_settlement_receipt(
@@ -11724,146 +11379,88 @@ impl GovernancePublisher for FilesystemGovernancePublisher {
             let runtime_payload =
                 GovernanceLogPayloadV1::AppealFinanceSettlementReceipt(receipt.clone());
             self.preflight_runtime_signed_payload(&runtime_payload, encoded.len())?;
-            let digest = blake3::hash(encoded);
-            let digest_hex = digest.to_hex().to_string();
+            let digest_hex = governance_payload_digest_hex(encoded);
             let base_path = self.appeal_finance_settlement_receipt_path(receipt, &digest_hex);
 
-            let encoded_path = base_path.with_extension("to");
-            write_atomic(&self.root_guard, &encoded_path, encoded)?;
-            write_digest_sidecar(&self.root_guard, &encoded_path, encoded)?;
+            let encoded_path = self.write_encoded_artifact(&base_path, encoded)?;
 
             let json_body = appeal_finance_settlement_receipt_json(receipt, encoded, &digest_hex)?;
-            let json_path = base_path.with_extension("json");
-            write_atomic(&self.root_guard, &json_path, json_body.as_bytes())?;
-            write_digest_sidecar(&self.root_guard, &json_path, json_body.as_bytes())?;
+            let json_path = self.write_json_artifact(&base_path, &json_body)?;
 
-            let mut labels = JsonMap::new();
-            labels.insert("case_id".into(), JsonValue::from(receipt.case_id.clone()));
-            if let Some(round_id) = &receipt.round_id {
-                labels.insert("round_id".into(), JsonValue::from(round_id.clone()));
-            }
-            labels.insert(
-                "receipt_id_hex".into(),
-                JsonValue::from(hex::encode(receipt.receipt_id)),
-            );
-            labels.insert(
-                "generated_at_unix_ms".into(),
-                JsonValue::from(receipt.generated_at_unix_ms),
-            );
-            labels.insert(
-                "finalized_block_height".into(),
-                JsonValue::from(receipt.finalized_block_height),
-            );
-            labels.insert(
-                "finalized_block_hash_hex".into(),
-                JsonValue::from(hex::encode(receipt.finalized_block_hash)),
-            );
-            labels.insert(
-                "appeal_finance_config_version".into(),
-                JsonValue::from(receipt.appeal_finance_config_version.clone()),
-            );
-            labels.insert(
-                "appeal_finance_policy_digest_hex".into(),
-                JsonValue::from(hex::encode(receipt.appeal_finance_policy_digest)),
-            );
-            labels.insert("outcome".into(), JsonValue::from(receipt.outcome.as_str()));
-            labels.insert(
-                "escrow_id_hex".into(),
-                JsonValue::from(receipt.escrow_id_hex.clone()),
-            );
-            labels.insert(
-                "submitted_step".into(),
-                JsonValue::from(receipt.submitted_step.clone()),
-            );
-            labels.insert(
-                "required_authority".into(),
-                JsonValue::from(receipt.required_authority.clone()),
-            );
-            labels.insert(
-                "tx_hash_hex".into(),
-                JsonValue::from(receipt.tx_hash_hex.clone()),
-            );
-            labels.insert(
-                "reconciliation_digest_hex".into(),
-                JsonValue::from(receipt.reconciliation_digest_hex.clone()),
-            );
-            labels.insert(
-                "reconciliation_status".into(),
-                JsonValue::from(receipt.reconciliation_status.clone()),
-            );
-            labels.insert(
-                "observed_lifecycle_status".into(),
-                JsonValue::from(receipt.observed_lifecycle_status.clone()),
-            );
-            labels.insert(
-                "amount_xor".into(),
-                JsonValue::from(receipt.amount_xor.to_string()),
-            );
-            labels.insert(
-                "deposit_xor".into(),
-                JsonValue::from(receipt.deposit_xor.to_string()),
-            );
-            labels.insert(
-                "refund_xor".into(),
-                JsonValue::from(receipt.refund_xor.to_string()),
-            );
-            labels.insert(
-                "treasury_xor".into(),
-                JsonValue::from(receipt.treasury_xor.to_string()),
-            );
-            labels.insert(
-                "held_xor".into(),
-                JsonValue::from(receipt.held_xor.to_string()),
-            );
-            labels.insert(
-                "panel_size".into(),
-                JsonValue::from(u64::from(receipt.panel_size)),
-            );
-            labels.insert(
-                "configured_signer_count".into(),
-                JsonValue::from(u64::from(receipt.configured_signer_count)),
-            );
-            self.record_publish_index(
-                "appeal_finance_settlement_receipt",
-                &encoded_path,
-                &json_path,
-                &digest_hex,
-                encoded.len(),
-                labels,
-            )?;
-            self.record_runtime_signed_payload(
+            let labels = appeal_finance_settlement_receipt_metadata(receipt, true);
+            self.record_published_payload(
                 "appeal_finance_settlement_receipt",
                 runtime_payload,
                 &encoded_path,
                 &json_path,
                 &digest_hex,
                 encoded.len(),
+                labels,
             )?;
 
             Ok(())
         })();
-        record_governance_dag_publish_result(
-            "appeal_finance_settlement_receipt",
-            &result,
-            encoded.len(),
-        );
-        result
+        finish_governance_dag_publish("appeal_finance_settlement_receipt", result, encoded.len())
     }
 }
 
-fn reputation_snapshot_json(
-    envelope: &SignedReputationSnapshotV1,
-    encoded: &[u8],
-    digest_hex: &str,
-) -> Result<String, GovernancePublishError> {
-    let mut payload = JsonMap::new();
-    payload.insert(
-        "signed_snapshot".into(),
-        json::to_value(envelope).map_err(|err| {
-            GovernancePublishError::other(format!("serialize signed reputation snapshot: {err}"))
-        })?,
+fn append_encoded_metadata(metadata: &mut JsonMap, encoded: &[u8], digest_hex: &str) {
+    metadata.insert(
+        "encoded_blake3".into(),
+        JsonValue::from(digest_hex.to_string()),
     );
+    metadata.insert("encoded_len".into(), JsonValue::from(encoded.len() as u64));
+    metadata.insert(
+        "encoded_base64".into(),
+        JsonValue::from(BASE64_STANDARD.encode(encoded)),
+    );
+}
 
+enum GovernanceJsonKind {
+    ReputationSnapshot,
+    ModerationBallotEvent,
+    TransparencyLedgerPublication,
+    ProofTokenIssuance,
+    AppealFinanceReport,
+    AppealFinanceWeeklyRollup,
+    AppealFinanceSettlementReceipt,
+}
+
+fn finish_json_payload(
+    mut payload: JsonMap,
+    metadata: JsonMap,
+    kind: GovernanceJsonKind,
+) -> Result<String, GovernancePublishError> {
+    payload.insert("metadata".into(), JsonValue::Object(metadata));
+    json::to_json_pretty(&JsonValue::Object(payload)).map_err(|err| {
+        let message = match kind {
+            GovernanceJsonKind::ReputationSnapshot => {
+                format!("serialize signed reputation snapshot json: {err}")
+            }
+            GovernanceJsonKind::ModerationBallotEvent => {
+                format!("serialize moderation ballot event json: {err}")
+            }
+            GovernanceJsonKind::TransparencyLedgerPublication => {
+                format!("serialize transparency ledger publication json: {err}")
+            }
+            GovernanceJsonKind::ProofTokenIssuance => {
+                format!("serialize proof-token issuance json: {err}")
+            }
+            GovernanceJsonKind::AppealFinanceReport => {
+                format!("serialize appeal finance report json: {err}")
+            }
+            GovernanceJsonKind::AppealFinanceWeeklyRollup => {
+                format!("serialize appeal finance weekly rollup json: {err}")
+            }
+            GovernanceJsonKind::AppealFinanceSettlementReceipt => {
+                format!("serialize appeal finance settlement receipt json: {err}")
+            }
+        };
+        GovernancePublishError::other(message)
+    })
+}
+
+fn reputation_snapshot_metadata(envelope: &SignedReputationSnapshotV1) -> JsonMap {
     let snapshot = &envelope.snapshot;
     let mut metadata = JsonMap::new();
     metadata.insert(
@@ -11894,35 +11491,13 @@ fn reputation_snapshot_json(
         "signature_count".into(),
         JsonValue::from(envelope.signatures.len() as u64),
     );
-    metadata.insert(
-        "encoded_blake3".into(),
-        JsonValue::from(digest_hex.to_string()),
-    );
-    metadata.insert("encoded_len".into(), JsonValue::from(encoded.len() as u64));
-    metadata.insert(
-        "encoded_base64".into(),
-        JsonValue::from(BASE64_STANDARD.encode(encoded)),
-    );
-    payload.insert("metadata".into(), JsonValue::Object(metadata));
-
-    json::to_json_pretty(&JsonValue::Object(payload)).map_err(|err| {
-        GovernancePublishError::other(format!("serialize signed reputation snapshot json: {err}"))
-    })
+    metadata
 }
 
-fn moderation_ballot_event_json(
+fn moderation_ballot_metadata(
     event: &SoraFsModerationBallotGovernanceEventV1,
-    encoded: &[u8],
-    digest_hex: &str,
-) -> Result<String, GovernancePublishError> {
-    let mut payload = JsonMap::new();
-    payload.insert(
-        "event".into(),
-        json::to_value(event).map_err(|err| {
-            GovernancePublishError::other(format!("serialize moderation ballot event: {err}"))
-        })?,
-    );
-
+    include_challenge: bool,
+) -> JsonMap {
     let mut metadata = JsonMap::new();
     metadata.insert("case_id".into(), JsonValue::from(event.case_id.clone()));
     metadata.insert("round_id".into(), JsonValue::from(event.round_id.clone()));
@@ -11940,27 +11515,31 @@ fn moderation_ballot_event_json(
         "revealed_count".into(),
         JsonValue::from(event.revealed_count),
     );
-    metadata.insert(
-        "challenge_count".into(),
-        JsonValue::from(event.challenge_count),
-    );
+    if include_challenge {
+        metadata.insert(
+            "challenge_count".into(),
+            JsonValue::from(event.challenge_count),
+        );
+    }
     if let Some(juror_id) = &event.juror_id {
         metadata.insert("juror_id".into(), JsonValue::from(juror_id.clone()));
     }
-    if let Some(challenge) = &event.challenge {
-        metadata.insert(
-            "challenge_id".into(),
-            JsonValue::from(challenge.challenge_id.clone()),
-        );
-        metadata.insert(
-            "challenge_kind".into(),
-            JsonValue::from(challenge.kind.as_str()),
-        );
-        if let Some(decision) = challenge.decision {
+    if include_challenge {
+        if let Some(challenge) = &event.challenge {
             metadata.insert(
-                "challenge_decision".into(),
-                JsonValue::from(decision.as_str()),
+                "challenge_id".into(),
+                JsonValue::from(challenge.challenge_id.clone()),
             );
+            metadata.insert(
+                "challenge_kind".into(),
+                JsonValue::from(challenge.kind.as_str()),
+            );
+            if let Some(decision) = challenge.decision {
+                metadata.insert(
+                    "challenge_decision".into(),
+                    JsonValue::from(decision.as_str()),
+                );
+            }
         }
     }
     if let Some(tally) = &event.tally {
@@ -11974,117 +11553,17 @@ fn moderation_ballot_event_json(
             metadata.insert("winning_choice".into(), JsonValue::from(choice.as_str()));
         }
     }
-    metadata.insert(
-        "encoded_blake3".into(),
-        JsonValue::from(digest_hex.to_string()),
-    );
-    metadata.insert("encoded_len".into(), JsonValue::from(encoded.len() as u64));
-    metadata.insert(
-        "encoded_base64".into(),
-        JsonValue::from(BASE64_STANDARD.encode(encoded)),
-    );
-    payload.insert("metadata".into(), JsonValue::Object(metadata));
-
-    json::to_json_pretty(&JsonValue::Object(payload)).map_err(|err| {
-        GovernancePublishError::other(format!("serialize moderation ballot event json: {err}"))
-    })
+    metadata
 }
 
-fn transparency_ledger_publication_json(
-    publication: &ModerationLedgerCyclePublicationV1,
-    encoded: &[u8],
-    digest_hex: &str,
-) -> Result<String, GovernancePublishError> {
-    let block_hash = publication.block.block_hash().map_err(|err| {
-        GovernancePublishError::other(format!("hash transparency ledger block: {err}"))
-    })?;
-    let publication_hash = publication.publication_hash().map_err(|err| {
-        GovernancePublishError::other(format!("hash transparency ledger publication: {err}"))
-    })?;
-
-    let mut payload = JsonMap::new();
-    payload.insert(
-        "publication".into(),
-        json::to_value(publication).map_err(|err| {
-            GovernancePublishError::other(format!(
-                "serialize transparency ledger publication: {err}"
-            ))
-        })?,
-    );
-
+fn proof_token_issuance_metadata(issuance: &ProofTokenIssuanceV1, full: bool) -> JsonMap {
     let mut metadata = JsonMap::new();
-    metadata.insert(
-        "cycle_id_hex".into(),
-        JsonValue::from(hex::encode(publication.block.cycle_id)),
-    );
-    metadata.insert(
-        "cycle_start_unix".into(),
-        JsonValue::from(publication.block.cycle_start_unix),
-    );
-    metadata.insert(
-        "cycle_end_unix".into(),
-        JsonValue::from(publication.block.cycle_end_unix),
-    );
-    metadata.insert(
-        "generated_at_unix".into(),
-        JsonValue::from(publication.block.generated_at_unix),
-    );
-    metadata.insert(
-        "entry_count".into(),
-        JsonValue::from(publication.block.entry_count),
-    );
-    metadata.insert(
-        "proof_count".into(),
-        JsonValue::from(publication.proofs.len() as u64),
-    );
-    metadata.insert(
-        "entry_root_hex".into(),
-        JsonValue::from(hex::encode(publication.block.entry_root)),
-    );
-    metadata.insert(
-        "block_hash_hex".into(),
-        JsonValue::from(hex::encode(block_hash)),
-    );
-    metadata.insert(
-        "publication_hash_hex".into(),
-        JsonValue::from(hex::encode(publication_hash)),
-    );
-    metadata.insert(
-        "encoded_blake3".into(),
-        JsonValue::from(digest_hex.to_string()),
-    );
-    metadata.insert("encoded_len".into(), JsonValue::from(encoded.len() as u64));
-    metadata.insert(
-        "encoded_base64".into(),
-        JsonValue::from(BASE64_STANDARD.encode(encoded)),
-    );
-    payload.insert("metadata".into(), JsonValue::Object(metadata));
-
-    json::to_json_pretty(&JsonValue::Object(payload)).map_err(|err| {
-        GovernancePublishError::other(format!(
-            "serialize transparency ledger publication json: {err}"
-        ))
-    })
-}
-
-fn proof_token_issuance_json(
-    issuance: &ProofTokenIssuanceV1,
-    encoded: &[u8],
-    digest_hex: &str,
-) -> Result<String, GovernancePublishError> {
-    let mut payload = JsonMap::new();
-    payload.insert(
-        "issuance".into(),
-        json::to_value(issuance).map_err(|err| {
-            GovernancePublishError::other(format!("serialize proof-token issuance: {err}"))
-        })?,
-    );
-
-    let mut metadata = JsonMap::new();
-    metadata.insert(
-        "payload_version".into(),
-        JsonValue::from(u64::from(PROOF_TOKEN_ISSUANCE_VERSION_V1)),
-    );
+    if full {
+        metadata.insert(
+            "payload_version".into(),
+            JsonValue::from(u64::from(PROOF_TOKEN_ISSUANCE_VERSION_V1)),
+        );
+    }
     metadata.insert(
         "token_id_hex".into(),
         JsonValue::from(hex::encode(issuance.token_id)),
@@ -12116,17 +11595,24 @@ fn proof_token_issuance_json(
         "entry_count".into(),
         JsonValue::from(issuance.entry_ids.len() as u64),
     );
-    metadata.insert(
-        "entry_ids".into(),
-        JsonValue::Array(
-            issuance
-                .entry_ids
-                .iter()
-                .cloned()
-                .map(JsonValue::from)
-                .collect(),
-        ),
-    );
+    if full {
+        metadata.insert(
+            "entry_ids".into(),
+            JsonValue::Array(
+                issuance
+                    .entry_ids
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::from)
+                    .collect(),
+            ),
+        );
+    } else if let Some(first_entry_id) = issuance.entry_ids.first() {
+        metadata.insert(
+            "first_entry_id".into(),
+            JsonValue::from(first_entry_id.clone()),
+        );
+    }
     if let Some(evidence_digest) = issuance.evidence_digest {
         metadata.insert(
             "evidence_digest_hex".into(),
@@ -12139,43 +11625,29 @@ fn proof_token_issuance_json(
             JsonValue::from(hex::encode(policy_digest)),
         );
     }
-    metadata.insert(
-        "encoded_blake3".into(),
-        JsonValue::from(digest_hex.to_string()),
-    );
-    metadata.insert("encoded_len".into(), JsonValue::from(encoded.len() as u64));
-    metadata.insert(
-        "encoded_base64".into(),
-        JsonValue::from(BASE64_STANDARD.encode(encoded)),
-    );
-    payload.insert("metadata".into(), JsonValue::Object(metadata));
-
-    json::to_json_pretty(&JsonValue::Object(payload)).map_err(|err| {
-        GovernancePublishError::other(format!("serialize proof-token issuance json: {err}"))
-    })
+    metadata
 }
 
-fn appeal_finance_report_json(
-    report: &SoraFsAppealFinanceReportV1,
-    encoded: &[u8],
-    digest_hex: &str,
-) -> Result<String, GovernancePublishError> {
-    let mut payload = JsonMap::new();
-    payload.insert(
-        "report".into(),
-        json::to_value(report).map_err(|err| {
-            GovernancePublishError::other(format!("serialize appeal finance report: {err}"))
-        })?,
-    );
-
+fn appeal_finance_report_metadata(report: &SoraFsAppealFinanceReportV1, index: bool) -> JsonMap {
     let mut metadata = JsonMap::new();
-    metadata.insert(
-        "report_id_hex".into(),
-        JsonValue::from(hex::encode(report.report_id)),
-    );
-    metadata.insert("case_id".into(), JsonValue::from(report.case_id.clone()));
-    if let Some(round_id) = &report.round_id {
-        metadata.insert("round_id".into(), JsonValue::from(round_id.clone()));
+    if index {
+        metadata.insert("case_id".into(), JsonValue::from(report.case_id.clone()));
+        if let Some(round_id) = &report.round_id {
+            metadata.insert("round_id".into(), JsonValue::from(round_id.clone()));
+        }
+        metadata.insert(
+            "report_id_hex".into(),
+            JsonValue::from(hex::encode(report.report_id)),
+        );
+    } else {
+        metadata.insert(
+            "report_id_hex".into(),
+            JsonValue::from(hex::encode(report.report_id)),
+        );
+        metadata.insert("case_id".into(), JsonValue::from(report.case_id.clone()));
+        if let Some(round_id) = &report.round_id {
+            metadata.insert("round_id".into(), JsonValue::from(round_id.clone()));
+        }
     }
     metadata.insert("outcome".into(), JsonValue::from(report.outcome.as_str()));
     metadata.insert(
@@ -12206,6 +11678,20 @@ fn appeal_finance_report_json(
         "panel_size".into(),
         JsonValue::from(u64::from(report.panel_size)),
     );
+    if index {
+        metadata.insert(
+            "panel_reward_total_xor".into(),
+            JsonValue::from(report.panel_reward_total_xor.to_string()),
+        );
+        metadata.insert(
+            "rewards_paid_total_xor".into(),
+            JsonValue::from(report.rewards_paid_total_xor.to_string()),
+        );
+        metadata.insert(
+            "rewards_forfeited_treasury_xor".into(),
+            JsonValue::from(report.rewards_forfeited_treasury_xor.to_string()),
+        );
+    }
     metadata.insert(
         "juror_payout_count".into(),
         JsonValue::from(report.juror_payouts.len() as u64),
@@ -12214,35 +11700,13 @@ fn appeal_finance_report_json(
         "no_show_count".into(),
         JsonValue::from(report.no_show_juror_ids.len() as u64),
     );
-    metadata.insert(
-        "encoded_blake3".into(),
-        JsonValue::from(digest_hex.to_string()),
-    );
-    metadata.insert("encoded_len".into(), JsonValue::from(encoded.len() as u64));
-    metadata.insert(
-        "encoded_base64".into(),
-        JsonValue::from(BASE64_STANDARD.encode(encoded)),
-    );
-    payload.insert("metadata".into(), JsonValue::Object(metadata));
-
-    json::to_json_pretty(&JsonValue::Object(payload)).map_err(|err| {
-        GovernancePublishError::other(format!("serialize appeal finance report json: {err}"))
-    })
+    metadata
 }
 
-fn appeal_finance_weekly_rollup_json(
+fn appeal_finance_weekly_rollup_metadata(
     rollup: &SoraFsAppealFinanceWeeklyRollupV1,
-    encoded: &[u8],
-    digest_hex: &str,
-) -> Result<String, GovernancePublishError> {
-    let mut payload = JsonMap::new();
-    payload.insert(
-        "rollup".into(),
-        json::to_value(rollup).map_err(|err| {
-            GovernancePublishError::other(format!("serialize appeal finance weekly rollup: {err}"))
-        })?,
-    );
-
+    index: bool,
+) -> JsonMap {
     let mut metadata = JsonMap::new();
     metadata.insert("cycle".into(), JsonValue::from(rollup.cycle.to_string()));
     metadata.insert(
@@ -12251,86 +11715,98 @@ fn appeal_finance_weekly_rollup_json(
     );
     metadata.insert("report_count".into(), JsonValue::from(rollup.report_count));
     metadata.insert("case_count".into(), JsonValue::from(rollup.case_count));
-    metadata.insert(
-        "config_versions".into(),
-        JsonValue::Array(
-            rollup
-                .appeal_finance_config_versions
-                .iter()
-                .cloned()
-                .map(JsonValue::from)
-                .collect(),
-        ),
-    );
-    metadata.insert(
-        "total_deposit_xor".into(),
-        JsonValue::from(rollup.total_deposit_xor.to_string()),
-    );
-    metadata.insert(
-        "total_refund_xor".into(),
-        JsonValue::from(rollup.total_refund_xor.to_string()),
-    );
-    metadata.insert(
-        "total_treasury_xor".into(),
-        JsonValue::from(rollup.total_treasury_xor.to_string()),
-    );
-    metadata.insert(
-        "total_held_xor".into(),
-        JsonValue::from(rollup.total_held_xor.to_string()),
-    );
-    metadata.insert(
-        "total_rewards_forfeited_treasury_xor".into(),
-        JsonValue::from(rollup.total_rewards_forfeited_treasury_xor.to_string()),
-    );
-    metadata.insert(
-        "juror_payout_count".into(),
-        JsonValue::from(rollup.juror_payout_count),
-    );
-    metadata.insert(
-        "no_show_count".into(),
-        JsonValue::from(rollup.no_show_juror_count),
-    );
-    metadata.insert(
-        "encoded_blake3".into(),
-        JsonValue::from(digest_hex.to_string()),
-    );
-    metadata.insert("encoded_len".into(), JsonValue::from(encoded.len() as u64));
-    metadata.insert(
-        "encoded_base64".into(),
-        JsonValue::from(BASE64_STANDARD.encode(encoded)),
-    );
-    payload.insert("metadata".into(), JsonValue::Object(metadata));
-
-    json::to_json_pretty(&JsonValue::Object(payload)).map_err(|err| {
-        GovernancePublishError::other(format!(
-            "serialize appeal finance weekly rollup json: {err}"
-        ))
-    })
+    if index {
+        metadata.insert(
+            "config_version_count".into(),
+            JsonValue::from(rollup.appeal_finance_config_versions.len() as u64),
+        );
+        metadata.insert(
+            "outcome_count".into(),
+            JsonValue::from(rollup.outcomes.len() as u64),
+        );
+        metadata.insert(
+            "juror_payout_count".into(),
+            JsonValue::from(rollup.juror_payout_count),
+        );
+        metadata.insert(
+            "no_show_count".into(),
+            JsonValue::from(rollup.no_show_juror_count),
+        );
+        metadata.insert(
+            "total_treasury_xor".into(),
+            JsonValue::from(rollup.total_treasury_xor.to_string()),
+        );
+        metadata.insert(
+            "total_rewards_forfeited_treasury_xor".into(),
+            JsonValue::from(rollup.total_rewards_forfeited_treasury_xor.to_string()),
+        );
+    } else {
+        metadata.insert(
+            "config_versions".into(),
+            JsonValue::Array(
+                rollup
+                    .appeal_finance_config_versions
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::from)
+                    .collect(),
+            ),
+        );
+        metadata.insert(
+            "total_deposit_xor".into(),
+            JsonValue::from(rollup.total_deposit_xor.to_string()),
+        );
+        metadata.insert(
+            "total_refund_xor".into(),
+            JsonValue::from(rollup.total_refund_xor.to_string()),
+        );
+        metadata.insert(
+            "total_treasury_xor".into(),
+            JsonValue::from(rollup.total_treasury_xor.to_string()),
+        );
+        metadata.insert(
+            "total_held_xor".into(),
+            JsonValue::from(rollup.total_held_xor.to_string()),
+        );
+        metadata.insert(
+            "total_rewards_forfeited_treasury_xor".into(),
+            JsonValue::from(rollup.total_rewards_forfeited_treasury_xor.to_string()),
+        );
+        metadata.insert(
+            "juror_payout_count".into(),
+            JsonValue::from(rollup.juror_payout_count),
+        );
+        metadata.insert(
+            "no_show_count".into(),
+            JsonValue::from(rollup.no_show_juror_count),
+        );
+    }
+    metadata
 }
 
-fn appeal_finance_settlement_receipt_json(
+fn appeal_finance_settlement_receipt_metadata(
     receipt: &SoraFsAppealFinanceSettlementReceiptV1,
-    encoded: &[u8],
-    digest_hex: &str,
-) -> Result<String, GovernancePublishError> {
-    let mut payload = JsonMap::new();
-    payload.insert(
-        "receipt".into(),
-        json::to_value(receipt).map_err(|err| {
-            GovernancePublishError::other(format!(
-                "serialize appeal finance settlement receipt: {err}"
-            ))
-        })?,
-    );
-
+    index: bool,
+) -> JsonMap {
     let mut metadata = JsonMap::new();
-    metadata.insert(
-        "receipt_id_hex".into(),
-        JsonValue::from(hex::encode(receipt.receipt_id)),
-    );
-    metadata.insert("case_id".into(), JsonValue::from(receipt.case_id.clone()));
-    if let Some(round_id) = &receipt.round_id {
-        metadata.insert("round_id".into(), JsonValue::from(round_id.clone()));
+    if index {
+        metadata.insert("case_id".into(), JsonValue::from(receipt.case_id.clone()));
+        if let Some(round_id) = &receipt.round_id {
+            metadata.insert("round_id".into(), JsonValue::from(round_id.clone()));
+        }
+        metadata.insert(
+            "receipt_id_hex".into(),
+            JsonValue::from(hex::encode(receipt.receipt_id)),
+        );
+    } else {
+        metadata.insert(
+            "receipt_id_hex".into(),
+            JsonValue::from(hex::encode(receipt.receipt_id)),
+        );
+        metadata.insert("case_id".into(), JsonValue::from(receipt.case_id.clone()));
+        if let Some(round_id) = &receipt.round_id {
+            metadata.insert("round_id".into(), JsonValue::from(round_id.clone()));
+        }
     }
     metadata.insert(
         "generated_at_unix_ms".into(),
@@ -12381,6019 +11857,234 @@ fn appeal_finance_settlement_receipt_json(
         "observed_lifecycle_status".into(),
         JsonValue::from(receipt.observed_lifecycle_status.clone()),
     );
-    metadata.insert(
-        "encoded_blake3".into(),
-        JsonValue::from(digest_hex.to_string()),
-    );
-    metadata.insert("encoded_len".into(), JsonValue::from(encoded.len() as u64));
-    metadata.insert(
-        "encoded_base64".into(),
-        JsonValue::from(BASE64_STANDARD.encode(encoded)),
-    );
-    payload.insert("metadata".into(), JsonValue::Object(metadata));
+    if index {
+        metadata.insert(
+            "amount_xor".into(),
+            JsonValue::from(receipt.amount_xor.to_string()),
+        );
+        metadata.insert(
+            "deposit_xor".into(),
+            JsonValue::from(receipt.deposit_xor.to_string()),
+        );
+        metadata.insert(
+            "refund_xor".into(),
+            JsonValue::from(receipt.refund_xor.to_string()),
+        );
+        metadata.insert(
+            "treasury_xor".into(),
+            JsonValue::from(receipt.treasury_xor.to_string()),
+        );
+        metadata.insert(
+            "held_xor".into(),
+            JsonValue::from(receipt.held_xor.to_string()),
+        );
+        metadata.insert(
+            "panel_size".into(),
+            JsonValue::from(u64::from(receipt.panel_size)),
+        );
+        metadata.insert(
+            "configured_signer_count".into(),
+            JsonValue::from(u64::from(receipt.configured_signer_count)),
+        );
+    }
+    metadata
+}
 
-    json::to_json_pretty(&JsonValue::Object(payload)).map_err(|err| {
-        GovernancePublishError::other(format!(
-            "serialize appeal finance settlement receipt json: {err}"
-        ))
-    })
+fn reputation_snapshot_json(
+    envelope: &SignedReputationSnapshotV1,
+    encoded: &[u8],
+    digest_hex: &str,
+) -> Result<String, GovernancePublishError> {
+    let mut payload = JsonMap::new();
+    payload.insert(
+        "signed_snapshot".into(),
+        json::to_value(envelope).map_err(|err| {
+            GovernancePublishError::other(format!("serialize signed reputation snapshot: {err}"))
+        })?,
+    );
+
+    let mut metadata = reputation_snapshot_metadata(envelope);
+    append_encoded_metadata(&mut metadata, encoded, digest_hex);
+    finish_json_payload(payload, metadata, GovernanceJsonKind::ReputationSnapshot)
+}
+
+fn moderation_ballot_event_json(
+    event: &SoraFsModerationBallotGovernanceEventV1,
+    encoded: &[u8],
+    digest_hex: &str,
+) -> Result<String, GovernancePublishError> {
+    let mut payload = JsonMap::new();
+    payload.insert(
+        "event".into(),
+        json::to_value(event).map_err(|err| {
+            GovernancePublishError::other(format!("serialize moderation ballot event: {err}"))
+        })?,
+    );
+
+    let mut metadata = moderation_ballot_metadata(event, true);
+    append_encoded_metadata(&mut metadata, encoded, digest_hex);
+    finish_json_payload(payload, metadata, GovernanceJsonKind::ModerationBallotEvent)
+}
+
+fn transparency_ledger_metadata(
+    publication: &ModerationLedgerCyclePublicationV1,
+    include_proof_count: bool,
+) -> Result<JsonMap, GovernancePublishError> {
+    let block_hash = publication.block.block_hash().map_err(|err| {
+        GovernancePublishError::other(format!("hash transparency ledger block: {err}"))
+    })?;
+    let publication_hash = publication.publication_hash().map_err(|err| {
+        GovernancePublishError::other(format!("hash transparency ledger publication: {err}"))
+    })?;
+
+    let mut metadata = JsonMap::new();
+    metadata.insert(
+        "cycle_id_hex".into(),
+        JsonValue::from(hex::encode(publication.block.cycle_id)),
+    );
+    metadata.insert(
+        "cycle_start_unix".into(),
+        JsonValue::from(publication.block.cycle_start_unix),
+    );
+    metadata.insert(
+        "cycle_end_unix".into(),
+        JsonValue::from(publication.block.cycle_end_unix),
+    );
+    metadata.insert(
+        "generated_at_unix".into(),
+        JsonValue::from(publication.block.generated_at_unix),
+    );
+    metadata.insert(
+        "entry_count".into(),
+        JsonValue::from(publication.block.entry_count),
+    );
+    if include_proof_count {
+        metadata.insert(
+            "proof_count".into(),
+            JsonValue::from(publication.proofs.len() as u64),
+        );
+    }
+    metadata.insert(
+        "entry_root_hex".into(),
+        JsonValue::from(hex::encode(publication.block.entry_root)),
+    );
+    metadata.insert(
+        "block_hash_hex".into(),
+        JsonValue::from(hex::encode(block_hash)),
+    );
+    metadata.insert(
+        "publication_hash_hex".into(),
+        JsonValue::from(hex::encode(publication_hash)),
+    );
+    Ok(metadata)
+}
+
+fn transparency_ledger_publication_json(
+    publication: &ModerationLedgerCyclePublicationV1,
+    encoded: &[u8],
+    digest_hex: &str,
+) -> Result<String, GovernancePublishError> {
+    let mut metadata = transparency_ledger_metadata(publication, true)?;
+
+    let mut payload = JsonMap::new();
+    payload.insert(
+        "publication".into(),
+        json::to_value(publication).map_err(|err| {
+            GovernancePublishError::other(format!(
+                "serialize transparency ledger publication: {err}"
+            ))
+        })?,
+    );
+
+    append_encoded_metadata(&mut metadata, encoded, digest_hex);
+    finish_json_payload(
+        payload,
+        metadata,
+        GovernanceJsonKind::TransparencyLedgerPublication,
+    )
+}
+
+fn proof_token_issuance_json(
+    issuance: &ProofTokenIssuanceV1,
+    encoded: &[u8],
+    digest_hex: &str,
+) -> Result<String, GovernancePublishError> {
+    let mut payload = JsonMap::new();
+    payload.insert(
+        "issuance".into(),
+        json::to_value(issuance).map_err(|err| {
+            GovernancePublishError::other(format!("serialize proof-token issuance: {err}"))
+        })?,
+    );
+
+    let mut metadata = proof_token_issuance_metadata(issuance, true);
+    append_encoded_metadata(&mut metadata, encoded, digest_hex);
+    finish_json_payload(payload, metadata, GovernanceJsonKind::ProofTokenIssuance)
+}
+
+fn appeal_finance_report_json(
+    report: &SoraFsAppealFinanceReportV1,
+    encoded: &[u8],
+    digest_hex: &str,
+) -> Result<String, GovernancePublishError> {
+    let mut payload = JsonMap::new();
+    payload.insert(
+        "report".into(),
+        json::to_value(report).map_err(|err| {
+            GovernancePublishError::other(format!("serialize appeal finance report: {err}"))
+        })?,
+    );
+
+    let mut metadata = appeal_finance_report_metadata(report, false);
+    append_encoded_metadata(&mut metadata, encoded, digest_hex);
+    finish_json_payload(payload, metadata, GovernanceJsonKind::AppealFinanceReport)
+}
+
+fn appeal_finance_weekly_rollup_json(
+    rollup: &SoraFsAppealFinanceWeeklyRollupV1,
+    encoded: &[u8],
+    digest_hex: &str,
+) -> Result<String, GovernancePublishError> {
+    let mut payload = JsonMap::new();
+    payload.insert(
+        "rollup".into(),
+        json::to_value(rollup).map_err(|err| {
+            GovernancePublishError::other(format!("serialize appeal finance weekly rollup: {err}"))
+        })?,
+    );
+
+    let mut metadata = appeal_finance_weekly_rollup_metadata(rollup, false);
+    append_encoded_metadata(&mut metadata, encoded, digest_hex);
+    finish_json_payload(
+        payload,
+        metadata,
+        GovernanceJsonKind::AppealFinanceWeeklyRollup,
+    )
+}
+
+fn appeal_finance_settlement_receipt_json(
+    receipt: &SoraFsAppealFinanceSettlementReceiptV1,
+    encoded: &[u8],
+    digest_hex: &str,
+) -> Result<String, GovernancePublishError> {
+    let mut payload = JsonMap::new();
+    payload.insert(
+        "receipt".into(),
+        json::to_value(receipt).map_err(|err| {
+            GovernancePublishError::other(format!(
+                "serialize appeal finance settlement receipt: {err}"
+            ))
+        })?,
+    );
+
+    let mut metadata = appeal_finance_settlement_receipt_metadata(receipt, false);
+    append_encoded_metadata(&mut metadata, encoded, digest_hex);
+    finish_json_payload(
+        payload,
+        metadata,
+        GovernanceJsonKind::AppealFinanceSettlementReceipt,
+    )
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{
-        collections::BTreeMap,
-        fs, io,
-        panic::{AssertUnwindSafe, catch_unwind},
-        path::{Path, PathBuf},
-        sync::{
-            Arc, Condvar, Mutex,
-            atomic::{AtomicBool, AtomicU64, Ordering},
-        },
-        thread,
-        time::{Duration, Instant},
-    };
-
-    use iroha_crypto::{Algorithm, KeyPair, Signature as IrohaSignature};
-    use iroha_data_model::sorafs::transparency::{
-        MODERATION_PRIVACY_AGGREGATE_VERSION_V1, MODERATION_PRIVACY_PARAMETERS_VERSION_V1,
-        ModerationLedgerMetadataV1, ModerationPrivacyAggregateMetricV1,
-        ModerationPrivacyAggregateV1, ModerationPrivacyModeV1, ModerationPrivacyNoiseSourceV1,
-        ModerationPrivacyParametersV1, ModerationPrivacyThresholdPrfCommitmentV1,
-    };
-    use norito::codec::Encode;
-    use sorafs_manifest::PorReportIsoWeek;
-    use sorafs_manifest::deal::{
-        DEAL_LEDGER_VERSION_V1, DEAL_SETTLEMENT_VERSION_V1, DealLedgerSnapshotV1, XorQuantity,
-    };
-    use sorafs_manifest::por::{
-        POR_CHALLENGE_VERSION_V1, POR_WEEKLY_REPORT_VERSION_V1, PorChallengeV1,
-        derive_challenge_id, derive_challenge_seed,
-    };
-    use sorafs_manifest::repair::{
-        GC_AUDIT_EVENT_VERSION_V1, GC_AUDIT_PAYLOAD_VERSION_V1, GC_AUDIT_SIGNER_V1, GcAuditEventV1,
-        GcAuditPayloadV1, SorafsAuditHeaderV1, gc_audit_payload_digest_v1,
-    };
-    use sorafs_manifest::{
-        GovernanceDagBlockV1, GovernanceDagHeadV1, GovernanceLogPayloadV1,
-        MODERATION_LEDGER_PUBLICATION_VERSION_V1, REPUTATION_PROVIDER_INPUT_VERSION_V1,
-        REPUTATION_PROVIDER_METRICS_VERSION_V1, REPUTATION_SCORING_EVIDENCE_VERSION_V1,
-        ReputationProviderInputV1, ReputationProviderMetricsV1, ReputationReserveStageV1,
-        ReputationScoringEvidenceV1, ReputationSnapshotSignatureV1, ReputationWeightsV1,
-        SIGNED_REPUTATION_SNAPSHOT_VERSION_V1, SORAFS_APPEAL_FINANCE_REPORT_VERSION_V1,
-        SORAFS_APPEAL_FINANCE_SETTLEMENT_RECEIPT_VERSION_V1,
-        SORAFS_MODERATION_BALLOT_GOVERNANCE_EVENT_VERSION_V1,
-        SORAFS_RECONCILIATION_REPORT_VERSION_V1, SignedReputationSnapshotV1,
-        SoraFsAppealFinanceAccountFlowV1, SoraFsAppealFinanceJurorPayoutV1,
-        SoraFsAppealFinanceOutcomeV1, SoraFsAppealFinanceReportV1,
-        SoraFsAppealFinanceSettlementReceiptV1, SoraFsAppealFinanceWeeklyRollupV1,
-        SoraFsModerationBallotGovernanceEventKindV1, SoraFsModerationBallotGovernanceEventV1,
-        SoraFsModerationBallotGovernanceTallyV1, SoraFsModerationVoteChoiceV1,
-        SoraFsModerationVoteCountsV1, SorafsReconciliationReportV1, build_reputation_snapshot,
-        validate_governance_dag_head_against_chain_v1,
-    };
-    use tempfile::TempDir;
-
-    use super::*;
-    #[test]
-    fn runtime_dag_decode_allocation_budget_is_scaled_and_absolutely_capped() {
-        assert_eq!(
-            runtime_dag_decode_allocation_limit(1),
-            GOVERNANCE_RUNTIME_DAG_DECODE_ALLOCATION_MULTIPLIER_V1
-        );
-        let cap_input = GOVERNANCE_RUNTIME_DAG_DECODE_MAX_ALLOCATED_BYTES_V1
-            / GOVERNANCE_RUNTIME_DAG_DECODE_ALLOCATION_MULTIPLIER_V1;
-        assert_eq!(
-            runtime_dag_decode_allocation_limit(cap_input),
-            GOVERNANCE_RUNTIME_DAG_DECODE_MAX_ALLOCATED_BYTES_V1
-        );
-        assert_eq!(
-            runtime_dag_decode_allocation_limit(cap_input.saturating_add(1)),
-            GOVERNANCE_RUNTIME_DAG_DECODE_MAX_ALLOCATED_BYTES_V1
-        );
-        assert_eq!(
-            runtime_dag_decode_allocation_limit(usize::MAX),
-            GOVERNANCE_RUNTIME_DAG_DECODE_MAX_ALLOCATED_BYTES_V1
-        );
-    }
-
-    // Keep one target-gated assertion for every ABI branch. Overlapping branches
-    // fail with duplicate definitions; missing branches fail to resolve the flag.
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "m68k",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    #[test]
-    fn linux_directory_open_flags_match_low_flag_target_abi() {
-        assert_eq!(platform_no_follow_flag(), 0x8000);
-        assert_eq!(platform_directory_only_flag(), 0x4000);
-    }
-
-    #[cfg(all(
-        target_os = "linux",
-        not(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "m68k",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))
-    ))]
-    #[test]
-    fn linux_directory_open_flags_match_generic_target_abi() {
-        assert_eq!(platform_no_follow_flag(), 0x20000);
-        assert_eq!(platform_directory_only_flag(), 0x10000);
-    }
-
-    #[cfg(all(
-        target_os = "android",
-        any(target_arch = "aarch64", target_arch = "arm")
-    ))]
-    #[test]
-    fn android_arm_directory_open_flags_match_target_abi() {
-        assert_eq!(platform_no_follow_flag(), 0x8000);
-        assert_eq!(platform_directory_only_flag(), 0x4000);
-    }
-
-    #[cfg(all(
-        target_os = "android",
-        any(target_arch = "x86", target_arch = "x86_64")
-    ))]
-    #[test]
-    fn android_x86_directory_open_flags_match_target_abi() {
-        assert_eq!(platform_no_follow_flag(), 0x20000);
-        assert_eq!(platform_directory_only_flag(), 0x10000);
-    }
-
-    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
-    #[test]
-    fn android_riscv64_directory_open_flags_match_target_abi() {
-        assert_eq!(platform_no_follow_flag(), 0x400000);
-        assert_eq!(platform_directory_only_flag(), 0x200000);
-    }
-
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "riscv32", target_arch = "riscv64")
-    ))]
-    #[test]
-    fn linux_riscv_directory_open_flags_remain_generic_target_abi() {
-        assert_eq!(platform_no_follow_flag(), 0x20000);
-        assert_eq!(platform_directory_only_flag(), 0x10000);
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    #[test]
-    fn apple_directory_open_flags_match_target_abi() {
-        assert_eq!(platform_no_follow_flag(), 0x100);
-        assert_eq!(platform_directory_only_flag(), 0x0010_0000);
-    }
-
-    #[cfg(target_os = "freebsd")]
-    #[test]
-    fn freebsd_directory_open_flags_match_target_abi() {
-        assert_eq!(platform_no_follow_flag(), 0x100);
-        assert_eq!(platform_directory_only_flag(), 0x0002_0000);
-    }
-
-    #[cfg(target_os = "dragonfly")]
-    #[test]
-    fn dragonfly_directory_open_flags_match_target_abi() {
-        assert_eq!(platform_no_follow_flag(), 0x100);
-        assert_eq!(platform_directory_only_flag(), 0x0800_0000);
-    }
-
-    #[cfg(target_os = "openbsd")]
-    #[test]
-    fn openbsd_directory_open_flags_match_target_abi() {
-        assert_eq!(platform_no_follow_flag(), 0x100);
-        assert_eq!(platform_directory_only_flag(), 0x0002_0000);
-    }
-
-    #[cfg(target_os = "netbsd")]
-    #[test]
-    fn netbsd_directory_open_flags_match_target_abi() {
-        assert_eq!(platform_no_follow_flag(), 0x100);
-        assert_eq!(platform_directory_only_flag(), 0x0020_0000);
-    }
-
-    const TEST_RUNTIME_DAG_SIGNER_POLICY_DIGEST: [u8; 32] = [0x71; 32];
-    const TEST_RUNTIME_DAG_STORE_POLICY_DIGEST: [u8; 32] = [0x73; 32];
-
-    fn test_runtime_dag_signer_qualification() -> GovernanceDagRuntimeProviderQualificationV1 {
-        GovernanceDagRuntimeProviderQualificationV1::new(1, TEST_RUNTIME_DAG_SIGNER_POLICY_DIGEST)
-    }
-
-    #[derive(Debug)]
-    struct TestRuntimeDagCheckpointStoreState {
-        records: [Option<GovernanceDagSealedStateRecord>; 6],
-        generation_floors: [u64; 6],
-    }
-
-    impl Default for TestRuntimeDagCheckpointStoreState {
-        fn default() -> Self {
-            Self {
-                records: std::array::from_fn(|_| None),
-                generation_floors: [0; 6],
-            }
-        }
-    }
-
-    #[derive(Debug, Default)]
-    struct TestRuntimeDagCheckpointStore {
-        state: Mutex<TestRuntimeDagCheckpointStoreState>,
-        fail_after_next_intent_cas: AtomicBool,
-        fail_before_next_checkpoint_cas: AtomicBool,
-        fail_after_next_checkpoint_cas: AtomicBool,
-    }
-
-    impl TestRuntimeDagCheckpointStore {
-        const HANDLE: &'static str = "kms:governance-dag:producer-checkpoint-primary";
-
-        const fn qualification() -> GovernanceDagRuntimeProviderQualificationV1 {
-            GovernanceDagRuntimeProviderQualificationV1::new(
-                1,
-                TEST_RUNTIME_DAG_STORE_POLICY_DIGEST,
-            )
-        }
-
-        const fn slot_index(slot: GovernanceDagSealedStateSlot) -> usize {
-            match slot {
-                GovernanceDagSealedStateSlot::Checkpoint => 0,
-                GovernanceDagSealedStateSlot::PublishIntent => 1,
-                GovernanceDagSealedStateSlot::ProducerCheckpoint => 2,
-                GovernanceDagSealedStateSlot::ProducerPublishIntent => 3,
-                GovernanceDagSealedStateSlot::IpfsRequestReplay => 4,
-                GovernanceDagSealedStateSlot::SignedHeadRequestReplay => 5,
-            }
-        }
-    }
-
-    impl GovernanceDagSealedCheckpointStore for TestRuntimeDagCheckpointStore {
-        fn handle(&self) -> &str {
-            Self::HANDLE
-        }
-
-        fn qualification(&self) -> Result<GovernanceDagRuntimeProviderQualificationV1, String> {
-            Ok(Self::qualification())
-        }
-
-        fn load(
-            &self,
-            slot: GovernanceDagSealedStateSlot,
-        ) -> Result<Option<GovernanceDagSealedStateRecord>, String> {
-            let state = self.state.lock().map_err(|_| "poisoned".to_owned())?;
-            Ok(state.records[Self::slot_index(slot)].clone())
-        }
-
-        fn compare_and_swap(
-            &self,
-            slot: GovernanceDagSealedStateSlot,
-            expected_revision: Option<[u8; 32]>,
-            next: GovernanceDagSealedStateRecord,
-        ) -> Result<(), String> {
-            if slot == GovernanceDagSealedStateSlot::ProducerCheckpoint
-                && self
-                    .fail_before_next_checkpoint_cas
-                    .swap(false, Ordering::SeqCst)
-            {
-                return Err("checkpoint CAS refused before install".to_owned());
-            }
-            let index = Self::slot_index(slot);
-            let mut state = self.state.lock().map_err(|_| "poisoned".to_owned())?;
-            if state.records[index].as_ref().map(|record| record.revision) != expected_revision {
-                return Err("compare-and-swap conflict".to_owned());
-            }
-            if next.generation <= state.generation_floors[index]
-                || next.payload.is_empty()
-                || !next.has_valid_revision(slot)
-            {
-                return Err("invalid or non-monotonic record".to_owned());
-            }
-            state.generation_floors[index] = next.generation;
-            state.records[index] = Some(next);
-            drop(state);
-            if slot == GovernanceDagSealedStateSlot::ProducerPublishIntent
-                && self
-                    .fail_after_next_intent_cas
-                    .swap(false, Ordering::SeqCst)
-            {
-                return Err("ambiguous intent CAS response".to_owned());
-            }
-            if slot == GovernanceDagSealedStateSlot::ProducerCheckpoint
-                && self
-                    .fail_after_next_checkpoint_cas
-                    .swap(false, Ordering::SeqCst)
-            {
-                return Err("ambiguous checkpoint CAS response".to_owned());
-            }
-            Ok(())
-        }
-
-        fn delete(
-            &self,
-            slot: GovernanceDagSealedStateSlot,
-            expected_revision: [u8; 32],
-        ) -> Result<(), String> {
-            let index = Self::slot_index(slot);
-            let mut state = self.state.lock().map_err(|_| "poisoned".to_owned())?;
-            if state.records[index].as_ref().map(|record| record.revision)
-                != Some(expected_revision)
-            {
-                return Err("delete conflict".to_owned());
-            }
-            state.records[index] = None;
-            Ok(())
-        }
-    }
-
-    const TEST_FENCED_PUBLISHER_HANDLE: &str = "hsm:governance:fenced-privacy-primary";
-    const TEST_FENCED_PUBLISHER_POLICY_DIGEST: [u8; 32] = [0x72; 32];
-    const TEST_FENCED_HEAD_READER_HANDLE: &str = TEST_FENCED_PUBLISHER_HANDLE;
-    const TEST_FENCED_HEAD_READER_POLICY_DIGEST: [u8; 32] = TEST_FENCED_PUBLISHER_POLICY_DIGEST;
-    const TEST_PRIVACY_QUERY_ID: [u8; 32] = [0x91; 32];
-    const TEST_PRIVACY_CYCLE_START: u64 = 1_800_000_000;
-    const TEST_PRIVACY_CYCLE_END: u64 = 1_800_604_800;
-
-    fn test_fenced_publisher_qualification() -> GovernanceDagRuntimeProviderQualificationV1 {
-        GovernanceDagRuntimeProviderQualificationV1::new(1, TEST_FENCED_PUBLISHER_POLICY_DIGEST)
-    }
-
-    fn test_fenced_head_reader_qualification() -> GovernanceDagRuntimeProviderQualificationV1 {
-        GovernanceDagRuntimeProviderQualificationV1::new(1, TEST_FENCED_HEAD_READER_POLICY_DIGEST)
-    }
-
-    #[derive(Debug, Default)]
-    struct TestFencedPublisherState {
-        head: Option<FencedTransparencyTargetHeadV1>,
-        fencing_floor: u64,
-        publications:
-            BTreeMap<([u8; 32], [u8; 16]), ([u8; 32], [u8; 32], FencedTransparencyTargetHeadV1)>,
-        receipts: BTreeMap<
-            [u8; 32],
-            (
-                FencedPrivacyPublicationRequestV1,
-                FencedPrivacyPublicationReceiptV1,
-            ),
-        >,
-        history: Vec<FencedTransparencyTargetHeadV1>,
-        append_count: usize,
-    }
-
-    #[derive(Debug, Default)]
-    struct TestFencedPublisherPause {
-        reached: bool,
-        released: bool,
-    }
-
-    #[derive(Debug)]
-    struct TestFencedTransparencyPublisher {
-        state: Mutex<TestFencedPublisherState>,
-        pause_token: AtomicU64,
-        pause: Mutex<TestFencedPublisherPause>,
-        pause_changed: Condvar,
-        substitute_receipt: AtomicBool,
-    }
-
-    #[derive(Debug)]
-    struct TestFencedTransparencyHeadReader {
-        target: Arc<TestFencedTransparencyPublisher>,
-        handle: String,
-        revision: AtomicU64,
-        policy_digest: [u8; 32],
-        head_override: Mutex<Option<Option<FencedTransparencyTargetHeadV1>>>,
-        fail_read: AtomicBool,
-    }
-
-    impl TestFencedTransparencyPublisher {
-        fn new() -> Self {
-            Self {
-                state: Mutex::new(TestFencedPublisherState::default()),
-                pause_token: AtomicU64::new(0),
-                pause: Mutex::new(TestFencedPublisherPause::default()),
-                pause_changed: Condvar::new(),
-                substitute_receipt: AtomicBool::new(false),
-            }
-        }
-
-        fn pause_fencing_token(&self, fencing_token: u64) {
-            self.pause_token.store(fencing_token, Ordering::Release);
-            *self.pause.lock().expect("fenced publisher pause") =
-                TestFencedPublisherPause::default();
-        }
-
-        fn wait_until_paused(&self) {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut pause = self.pause.lock().expect("fenced publisher pause");
-            while !pause.reached {
-                let remaining = deadline
-                    .checked_duration_since(Instant::now())
-                    .expect("fenced publisher reached pause deadline");
-                let (next, wait) = self
-                    .pause_changed
-                    .wait_timeout(pause, remaining)
-                    .expect("fenced publisher pause");
-                pause = next;
-                assert!(!wait.timed_out(), "fenced publisher did not pause");
-            }
-        }
-
-        fn release_paused(&self) {
-            self.pause.lock().expect("fenced publisher pause").released = true;
-            self.pause_changed.notify_all();
-        }
-
-        fn set_substitute_receipt(&self, substitute: bool) {
-            self.substitute_receipt.store(substitute, Ordering::Release);
-        }
-
-        fn append_count(&self) -> usize {
-            self.state
-                .lock()
-                .expect("fenced publisher state")
-                .append_count
-        }
-
-        fn head(&self) -> Option<FencedTransparencyTargetHeadV1> {
-            self.state.lock().expect("fenced publisher state").head
-        }
-
-        fn pause_if_requested(&self, fencing_token: u64) {
-            if self.pause_token.load(Ordering::Acquire) != fencing_token {
-                return;
-            }
-            let mut pause = self.pause.lock().expect("fenced publisher pause");
-            pause.reached = true;
-            self.pause_changed.notify_all();
-            while !pause.released {
-                pause = self
-                    .pause_changed
-                    .wait(pause)
-                    .expect("fenced publisher pause");
-            }
-            self.pause_token.store(0, Ordering::Release);
-        }
-    }
-
-    impl TestFencedTransparencyHeadReader {
-        fn new(target: Arc<TestFencedTransparencyPublisher>) -> Self {
-            Self {
-                target,
-                handle: TEST_FENCED_HEAD_READER_HANDLE.to_owned(),
-                revision: AtomicU64::new(1),
-                policy_digest: TEST_FENCED_HEAD_READER_POLICY_DIGEST,
-                head_override: Mutex::new(None),
-                fail_read: AtomicBool::new(false),
-            }
-        }
-
-        fn with_handle(
-            target: Arc<TestFencedTransparencyPublisher>,
-            handle: impl Into<String>,
-        ) -> Self {
-            Self {
-                handle: handle.into(),
-                ..Self::new(target)
-            }
-        }
-
-        fn with_binding(
-            target: Arc<TestFencedTransparencyPublisher>,
-            handle: impl Into<String>,
-            revision: u64,
-            policy_digest: [u8; 32],
-        ) -> Self {
-            Self {
-                target,
-                handle: handle.into(),
-                revision: AtomicU64::new(revision),
-                policy_digest,
-                head_override: Mutex::new(None),
-                fail_read: AtomicBool::new(false),
-            }
-        }
-
-        fn set_revision(&self, revision: u64) {
-            self.revision.store(revision, Ordering::Release);
-        }
-
-        fn override_head(&self, head: Option<FencedTransparencyTargetHeadV1>) {
-            *self.head_override.lock().expect("head reader override") = Some(head);
-        }
-
-        fn set_fail_read(&self, fail: bool) {
-            self.fail_read.store(fail, Ordering::Release);
-        }
-    }
-
-    impl FencedTransparencyPublisherV1 for TestFencedTransparencyPublisher {
-        fn handle(&self) -> &str {
-            TEST_FENCED_PUBLISHER_HANDLE
-        }
-
-        fn qualification(&self) -> Result<GovernanceDagRuntimeProviderQualificationV1, String> {
-            Ok(test_fenced_publisher_qualification())
-        }
-
-        fn compare_and_append_privacy(
-            &self,
-            request: &FencedPrivacyPublicationRequestV1,
-        ) -> Result<FencedPrivacyPublicationReceiptV1, FencedTransparencyPublishErrorV1> {
-            request.validate()?;
-            self.pause_if_requested(request.fencing_token());
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| FencedTransparencyPublishErrorV1::UnqualifiedProvider)?;
-            if let Some((retained_request, receipt)) = state.receipts.get(&request.request_digest())
-            {
-                return if retained_request == request {
-                    Ok(receipt.clone())
-                } else {
-                    Err(FencedTransparencyPublishErrorV1::Rejected)
-                };
-            }
-            if let Some((idempotency_digest, payload_digest, included_head)) = state
-                .publications
-                .get(&request.publication_scope())
-                .copied()
-            {
-                if idempotency_digest != request.publication_idempotency_digest()
-                    || payload_digest != request.payload_digest()
-                {
-                    return Err(FencedTransparencyPublishErrorV1::PublicationConflict);
-                }
-                let readback_head = state
-                    .head
-                    .ok_or(FencedTransparencyPublishErrorV1::InvalidReceipt)?;
-                let receipt = FencedPrivacyPublicationReceiptV1::from_verified_existing(
-                    request,
-                    TEST_FENCED_PUBLISHER_HANDLE,
-                    test_fenced_publisher_qualification(),
-                    included_head,
-                    readback_head,
-                )?;
-                state
-                    .receipts
-                    .insert(request.request_digest(), (request.clone(), receipt.clone()));
-                return Ok(receipt);
-            }
-            if request.fencing_token() <= state.fencing_floor {
-                return Err(FencedTransparencyPublishErrorV1::StaleFencingToken);
-            }
-            if request.expected_authoritative_head() != state.head {
-                return Err(FencedTransparencyPublishErrorV1::CompareConflict);
-            }
-            let receipt = FencedPrivacyPublicationReceiptV1::from_verified_append(
-                request,
-                TEST_FENCED_PUBLISHER_HANDLE,
-                test_fenced_publisher_qualification(),
-            )?;
-            state.head = Some(receipt.included_head());
-            state.fencing_floor = request.fencing_token();
-            state.append_count += 1;
-            state.history.push(receipt.included_head());
-            state.publications.insert(
-                request.publication_scope(),
-                (
-                    request.publication_idempotency_digest(),
-                    request.payload_digest(),
-                    receipt.included_head(),
-                ),
-            );
-            state
-                .receipts
-                .insert(request.request_digest(), (request.clone(), receipt.clone()));
-            if self.substitute_receipt.load(Ordering::Acquire) {
-                let mut substituted = receipt;
-                substituted.head_inclusion_digest[0] ^= 0x80;
-                Ok(substituted)
-            } else {
-                Ok(receipt)
-            }
-        }
-    }
-
-    impl FencedTransparencyAuthoritativeHeadReaderV1 for TestFencedTransparencyHeadReader {
-        fn handle(&self) -> &str {
-            &self.handle
-        }
-
-        fn qualification(&self) -> Result<GovernanceDagRuntimeProviderQualificationV1, String> {
-            Ok(GovernanceDagRuntimeProviderQualificationV1::new(
-                self.revision.load(Ordering::Acquire),
-                self.policy_digest,
-            ))
-        }
-
-        fn read_authoritative_head_with_ancestry(
-            &self,
-            required_ancestors: &[FencedTransparencyTargetHeadV1],
-            required_publications: &[FencedTransparencyPublicationInclusionV1],
-        ) -> Result<FencedTransparencyHeadAncestryProofV1, String> {
-            if self.fail_read.load(Ordering::Acquire) {
-                return Err("redacted test read failure".to_owned());
-            }
-            let observed =
-                if let Some(head) = *self.head_override.lock().expect("head reader override") {
-                    head
-                } else {
-                    self.target.head()
-                };
-            let state = self
-                .target
-                .state
-                .lock()
-                .map_err(|_| "redacted test target failure".to_owned())?;
-            if observed != state.head {
-                return Err("redacted test ancestry failure".to_owned());
-            }
-            let current_index = observed
-                .map(|head| {
-                    state
-                        .history
-                        .iter()
-                        .position(|candidate| *candidate == head)
-                        .ok_or_else(|| "redacted test current-head proof failure".to_owned())
-                })
-                .transpose()?;
-            for ancestor in required_ancestors {
-                let ancestor_index = state
-                    .history
-                    .iter()
-                    .position(|candidate| candidate == ancestor)
-                    .ok_or_else(|| "redacted test ancestry failure".to_owned())?;
-                if current_index.is_none_or(|current| ancestor_index > current) {
-                    return Err("redacted test ancestry failure".to_owned());
-                }
-            }
-            for publication in required_publications {
-                if !state.publications.values().any(
-                    |(publication_idempotency_digest, payload_digest, included_head)| {
-                        *publication_idempotency_digest
-                            == publication.publication_idempotency_digest()
-                            && *payload_digest == publication.payload_digest()
-                            && *included_head == publication.included_head()
-                    },
-                ) {
-                    return Err("redacted test publication inclusion failure".to_owned());
-                }
-            }
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(b"sorafs.test.fenced-head-ancestry-proof.v1");
-            crate::fenced_privacy_digest_head(&mut hasher, observed);
-            for ancestor in required_ancestors {
-                crate::fenced_privacy_digest_head(&mut hasher, Some(*ancestor));
-            }
-            for publication in required_publications {
-                hasher.update(&publication.publication_idempotency_digest());
-                hasher.update(&publication.payload_digest());
-                crate::fenced_privacy_digest_head(&mut hasher, Some(publication.included_head()));
-            }
-            FencedTransparencyHeadAncestryProofV1::try_new(
-                observed,
-                required_ancestors.to_vec(),
-                required_publications.to_vec(),
-                *hasher.finalize().as_bytes(),
-            )
-            .map_err(|_| "redacted test ancestry proof encoding failure".to_owned())
-        }
-    }
-
-    fn qualified_test_fenced_publisher(
-        provider: Arc<TestFencedTransparencyPublisher>,
-    ) -> QualifiedFencedTransparencyPublisherV1 {
-        let provider: Arc<dyn FencedTransparencyPublisherV1> = provider;
-        QualifiedFencedTransparencyPublisherV1::try_new(
-            TEST_FENCED_PUBLISHER_HANDLE.to_owned(),
-            test_fenced_publisher_qualification(),
-            provider,
-        )
-        .expect("qualify test fused publisher")
-    }
-
-    fn qualified_test_fenced_head_reader(
-        reader: Arc<TestFencedTransparencyHeadReader>,
-    ) -> QualifiedFencedTransparencyHeadReaderV1 {
-        let reader: Arc<dyn FencedTransparencyAuthoritativeHeadReaderV1> = reader;
-        QualifiedFencedTransparencyHeadReaderV1::try_new(
-            TEST_FENCED_HEAD_READER_HANDLE.to_owned(),
-            test_fenced_head_reader_qualification(),
-            reader,
-        )
-        .expect("qualify test fused head reader")
-    }
-
-    fn test_fenced_head_reader(
-        provider: Arc<TestFencedTransparencyPublisher>,
-    ) -> Arc<TestFencedTransparencyHeadReader> {
-        Arc::new(TestFencedTransparencyHeadReader::new(provider))
-    }
-
-    fn xor(value: &str) -> sorafs_manifest::deal::XorQuantity {
-        value.parse().expect("canonical XOR quantity")
-    }
-
-    #[derive(Clone, Copy)]
-    struct SamplePrivacyReleaseSpec {
-        query_id: [u8; 32],
-        cycle_start_unix: u64,
-        cycle_end_unix: u64,
-        release_sequence: u64,
-        release_record_digest: [u8; 32],
-    }
-
-    impl SamplePrivacyReleaseSpec {
-        const fn primary() -> Self {
-            Self {
-                query_id: TEST_PRIVACY_QUERY_ID,
-                cycle_start_unix: TEST_PRIVACY_CYCLE_START,
-                cycle_end_unix: TEST_PRIVACY_CYCLE_END,
-                release_sequence: 1,
-                release_record_digest: [0x98; 32],
-            }
-        }
-
-        const fn next() -> Self {
-            let cycle_seconds = TEST_PRIVACY_CYCLE_END - TEST_PRIVACY_CYCLE_START;
-            Self {
-                query_id: TEST_PRIVACY_QUERY_ID,
-                cycle_start_unix: TEST_PRIVACY_CYCLE_END,
-                cycle_end_unix: TEST_PRIVACY_CYCLE_END + cycle_seconds,
-                release_sequence: 2,
-                release_record_digest: [0xA8; 32],
-            }
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    struct SampleFinalizedAnchorSpec {
-        sequence: u64,
-        release_id: [u8; 16],
-        record_digest: [u8; 32],
-        latest_publication_block_hash: Option<[u8; 32]>,
-    }
-
-    fn sample_privacy_publication_for(
-        spec: SamplePrivacyReleaseSpec,
-    ) -> (ModerationLedgerCyclePublicationV1, Vec<u8>) {
-        let cycle_id = crate::privacy_aggregate_cycle_id(
-            spec.query_id,
-            spec.cycle_start_unix,
-            spec.cycle_end_unix,
-        );
-        let aggregate = ModerationPrivacyAggregateV1 {
-            version: MODERATION_PRIVACY_AGGREGATE_VERSION_V1,
-            aggregate_id: format!("sfm4c-fenced-publication-{}", spec.release_sequence),
-            window_start_unix: spec.cycle_start_unix,
-            window_end_unix: spec.cycle_end_unix,
-            generated_at_unix: spec.cycle_end_unix,
-            population_label: "fenced-population".to_owned(),
-            population_digest: [0x92; 32],
-            privacy: ModerationPrivacyParametersV1 {
-                version: MODERATION_PRIVACY_PARAMETERS_VERSION_V1,
-                mode: ModerationPrivacyModeV1::DifferentialPrivacyWithSuppression,
-                epsilon_numerator: Some(4),
-                epsilon_denominator: Some(5),
-                delta_ppb: Some(0),
-                per_subject_metric_cap: Some(1),
-                suppression_threshold: Some(25),
-            },
-            noise_source: ModerationPrivacyNoiseSourceV1::ThresholdPrf(
-                ModerationPrivacyThresholdPrfCommitmentV1 {
-                    commitment: [0x93; 32],
-                },
-            ),
-            metrics: vec![ModerationPrivacyAggregateMetricV1 {
-                key: "moderation_actions".to_owned(),
-                value: 7,
-                unit: "count".to_owned(),
-            }],
-            policy_digest: [0x94; 32],
-            metadata: vec![ModerationLedgerMetadataV1 {
-                key: "publisher".to_owned(),
-                value: "fenced-runtime".to_owned(),
-            }],
-        };
-        let publication = crate::NodeHandle::build_privacy_aggregate_publication(
-            cycle_id,
-            spec.cycle_start_unix,
-            spec.cycle_end_unix,
-            spec.cycle_end_unix,
-            None,
-            vec![aggregate],
-        )
-        .expect("build privacy publication");
-        let encoded = norito::to_bytes(&publication).expect("encode privacy publication");
-        (publication, encoded)
-    }
-
-    fn sample_privacy_publication() -> (ModerationLedgerCyclePublicationV1, Vec<u8>) {
-        sample_privacy_publication_for(SamplePrivacyReleaseSpec::primary())
-    }
-
-    fn sample_privacy_authorization_for(
-        spec: SamplePrivacyReleaseSpec,
-        publication: &ModerationLedgerCyclePublicationV1,
-        encoded: &[u8],
-        fencing_token: u64,
-        finalized_anchor: Option<SampleFinalizedAnchorSpec>,
-    ) -> PrivacyPublicationAuthorizationV1 {
-        let cycle_seconds = spec.cycle_end_unix - spec.cycle_start_unix;
-        let window = crate::PrivacyAggregateCycleWindow {
-            cycle_start_unix: spec.cycle_start_unix,
-            cycle_end_unix: spec.cycle_end_unix,
-            due_at_unix: spec.cycle_end_unix,
-        };
-        let scope =
-            crate::TransparencyLeaderLeaseScopeV1::try_new(spec.query_id, window, [0x95; 32])
-                .expect("privacy leader scope");
-        assert_eq!(scope.cycle_id(), publication.block.cycle_id);
-        let lease_binding = crate::TransparencyRuntimeProviderBindingV1::try_new(
-            "hsm:transparency:leader-primary",
-            1,
-            [0x96; 32],
-        )
-        .expect("privacy leader provider binding");
-        let mut lease_id = [0x97; 32];
-        lease_id[..8].copy_from_slice(&fencing_token.to_le_bytes());
-        let lease = crate::TransparencyLeaderLeaseGrantV1::try_new(
-            lease_id,
-            scope,
-            fencing_token,
-            spec.cycle_end_unix,
-            spec.cycle_end_unix + 300,
-            lease_binding,
-        )
-        .expect("privacy leader lease");
-        let payload_digest = *blake3::hash(encoded).as_bytes();
-        let block_hash = publication
-            .block
-            .block_hash()
-            .expect("privacy publication block hash");
-        let release = crate::transparency::PrivacyReleaseRecordV1 {
-            sequence: spec.release_sequence,
-            release_id: publication.block.cycle_id,
-            query_id: spec.query_id,
-            first_cycle_start_unix: spec.cycle_start_unix,
-            cycle_seconds,
-            publish_delay_seconds: 0,
-            cycle_start_unix: spec.cycle_start_unix,
-            cycle_end_unix: spec.cycle_end_unix,
-            due_at_unix: spec.cycle_end_unix,
-            private_source_digest: [0x99; 32],
-            policy_digest: [0x94; 32],
-            population_inventory_digest: [0x9A; 32],
-            metric_schema_digest: [0x9B; 32],
-            privacy: publication.privacy_aggregates[0].privacy,
-            prf_request_binding: Some([0x9C; 32]),
-            prf_commitment: Some([0x93; 32]),
-            budget_charge_digest: None,
-            publication_payload_digest: Some(payload_digest),
-            published_aggregate_inventory_digest: Some([0x9D; 32]),
-            previous_publication_block_hash: None,
-            publication_block_hash: Some(block_hash),
-            status: crate::transparency::PrivacyReleaseStatusV1::Published,
-            previous_record_digest: None,
-            record_digest: spec.release_record_digest,
-        };
-        let finalized_anchor = finalized_anchor.unwrap_or(SampleFinalizedAnchorSpec {
-            sequence: spec.release_sequence,
-            release_id: publication.block.cycle_id,
-            record_digest: spec.release_record_digest,
-            latest_publication_block_hash: Some(block_hash),
-        });
-        let anchor = crate::PrivacyReleaseAnchorHeadV1::try_from_parts(
-            spec.query_id,
-            finalized_anchor.sequence,
-            finalized_anchor.release_id,
-            finalized_anchor.record_digest,
-            finalized_anchor.latest_publication_block_hash,
-        )
-        .expect("privacy finalized anchor");
-        PrivacyPublicationAuthorizationV1::try_new(&lease, anchor, &release, payload_digest)
-            .expect("privacy publication authorization")
-    }
-
-    fn sample_privacy_authorization(
-        publication: &ModerationLedgerCyclePublicationV1,
-        encoded: &[u8],
-        fencing_token: u64,
-    ) -> PrivacyPublicationAuthorizationV1 {
-        sample_privacy_authorization_for(
-            SamplePrivacyReleaseSpec::primary(),
-            publication,
-            encoded,
-            fencing_token,
-            None,
-        )
-    }
-
-    fn sample_fenced_request(
-        fencing_token: u64,
-        expected_head: Option<FencedTransparencyTargetHeadV1>,
-    ) -> FencedPrivacyPublicationRequestV1 {
-        let (publication, encoded) = sample_privacy_publication();
-        let authorization = sample_privacy_authorization(&publication, &encoded, fencing_token);
-        FencedPrivacyPublicationRequestV1::try_new(
-            authorization,
-            &publication,
-            encoded,
-            expected_head,
-            expected_head.map_or(0, |head| head.fencing_floor()),
-        )
-        .expect("fenced privacy request")
-    }
-
-    fn assert_no_privacy_publication_side_effects(root: &Path) {
-        assert!(
-            !root.join("transparency").exists(),
-            "privacy artifacts must remain absent"
-        );
-        assert!(
-            !root.join(GOVERNANCE_PUBLISH_INDEX_FILE).exists(),
-            "publish index must remain absent"
-        );
-        assert!(
-            !root.join(GOVERNANCE_RUNTIME_DAG_INDEX_FILE).exists(),
-            "runtime DAG index must remain absent"
-        );
-        assert!(
-            !fenced_privacy_head_cache_path(root).exists(),
-            "authoritative-head cache must remain absent"
-        );
-    }
-
-    struct CanonicalTempDir {
-        _inner: TempDir,
-        path: PathBuf,
-    }
-
-    impl CanonicalTempDir {
-        fn path(&self) -> &Path {
-            &self.path
-        }
-    }
-
-    fn tempdir() -> std::io::Result<CanonicalTempDir> {
-        let inner = tempfile::tempdir()?;
-        let path = inner.path().canonicalize()?;
-        Ok(CanonicalTempDir {
-            _inner: inner,
-            path,
-        })
-    }
-
-    fn canonical_temp_path(dir: &CanonicalTempDir) -> PathBuf {
-        dir.path().to_path_buf()
-    }
-
-    fn sample_settlement() -> (DealSettlementV1, Vec<u8>) {
-        let deal_id = [0xAB; 32];
-        let provider_id = [0xCD; 32];
-        let client_id = [0xEF; 32];
-        let mut ledger = DealLedgerSnapshotV1 {
-            version: DEAL_LEDGER_VERSION_V1,
-            snapshot_id: [0; 32],
-            sequence: 1,
-            previous_snapshot_id: None,
-            deal_id,
-            terms_digest: [0xA4; 32],
-            provider_id,
-            client_id,
-            deal_start_epoch: 1_699_999_990,
-            deal_end_epoch: 1_699_999_999,
-            settlement_window_epochs: 10,
-            window_start_epoch: 1_699_999_990,
-            window_end_epoch: 1_700_000_000,
-            provider_accrual: xor("0.5"),
-            client_liability: xor("0.5"),
-            micropayment_credit_generated: XorQuantity::zero(),
-            micropayment_credit_applied: XorQuantity::zero(),
-            micropayment_credit_carry: XorQuantity::zero(),
-            client_debit: xor("0.5"),
-            outstanding_liability: XorQuantity::zero(),
-            bond_total: xor("1"),
-            bond_locked: XorQuantity::zero(),
-            bond_slashed: XorQuantity::zero(),
-            bond_released: xor("1"),
-            window_expected_charge: xor("0.5"),
-            window_micropayment_generated: XorQuantity::zero(),
-            window_micropayment_applied: XorQuantity::zero(),
-            window_client_debit: xor("0.5"),
-            window_bond_slashed: XorQuantity::zero(),
-            window_bond_released: xor("1"),
-            captured_at: 1_700_000_000,
-        };
-        ledger.snapshot_id = ledger.derive_snapshot_id().expect("ledger id");
-        let mut settlement = DealSettlementV1 {
-            version: DEAL_SETTLEMENT_VERSION_V1,
-            settlement_id: [0; 32],
-            deal_id,
-            ledger,
-            status: DealSettlementStatusV1::Completed,
-            settled_at: 1_700_000_000,
-            audit_notes: None,
-        };
-        settlement.settlement_id = settlement.derive_settlement_id().expect("settlement id");
-        let encoded = norito::to_bytes(&settlement).expect("encode settlement");
-        (settlement, encoded)
-    }
-
-    fn sample_por_challenge_publication() -> (PorChallengePublicationV1, Vec<u8>) {
-        let manifest_digest = [0x41; 32];
-        let provider_id = [0x42; 32];
-        let epoch_id = 7;
-        let drand_round = 11;
-        let drand_randomness = [0x43; 32];
-        let seed = derive_challenge_seed(&drand_randomness, None, &manifest_digest, epoch_id);
-        let challenge = PorChallengeV1 {
-            version: POR_CHALLENGE_VERSION_V1,
-            challenge_id: derive_challenge_id(
-                &seed,
-                &manifest_digest,
-                &provider_id,
-                epoch_id,
-                drand_round,
-            ),
-            manifest_digest,
-            provider_id,
-            epoch_id,
-            drand_round,
-            drand_randomness,
-            drand_signature: [0x44; iroha_crypto::drand::DRAND_SIGNATURE_BYTES],
-            vrf_output: None,
-            vrf_proof: None,
-            forced: true,
-            chunking_profile: "sorafs.sf1@1.0.0".to_owned(),
-            seed,
-            sample_tier: 1,
-            sample_count: 3,
-            sample_indices: vec![5, 5, 9],
-            issued_at: 1_800_000_000,
-            deadline_at: 1_800_000_900,
-        };
-        let publication =
-            PorChallengePublicationV1::try_new(challenge, 1).expect("challenge publication");
-        let encoded = norito::to_bytes(&publication).expect("encode challenge publication");
-        (publication, encoded)
-    }
-
-    fn sample_por_weekly_report() -> (PorWeeklyReportV1, Vec<u8>) {
-        let report = PorWeeklyReportV1 {
-            version: POR_WEEKLY_REPORT_VERSION_V1,
-            cycle: PorReportIsoWeek {
-                year: 2026,
-                week: 30,
-            },
-            generated_at: 1_800_604_800,
-            challenges_total: 3,
-            challenges_verified: 2,
-            challenges_failed: 1,
-            forced_challenges: 1,
-            repairs_enqueued: 1,
-            repairs_completed: 1,
-            mean_latency_ms: Some(75),
-            p95_latency_ms: Some(120),
-            slashing_events: Vec::new(),
-            providers_missing_vrf: vec![[0x42; 32]],
-            top_offenders: Vec::new(),
-            notes: None,
-        };
-        report.validate().expect("weekly report");
-        let encoded = norito::to_bytes(&report).expect("encode weekly report");
-        (report, encoded)
-    }
-
-    fn sample_reputation_snapshot() -> (SignedReputationSnapshotV1, Vec<u8>) {
-        let metrics = ReputationProviderMetricsV1 {
-            version: REPUTATION_PROVIDER_METRICS_VERSION_V1,
-            por_success_bps: 9_800,
-            pdp_success_bps: 9_700,
-            potr_success_bps: 9_600,
-            latency_health_bps: 9_000,
-            dispute_rate_bps: 100,
-            token_violation_rate_bps: 50,
-            repair_breach_rate_bps: 0,
-        };
-        let input = ReputationProviderInputV1 {
-            version: REPUTATION_PROVIDER_INPUT_VERSION_V1,
-            provider_id: "provider-a".to_string(),
-            metrics,
-            reserve_stage: ReputationReserveStageV1::Active,
-            previous_score_bps: None,
-            active_dispute: false,
-            slashing_event: false,
-        };
-        let inputs = vec![input];
-        let snapshot = build_reputation_snapshot(
-            [0x42; 16],
-            1_800_000_000,
-            ReputationWeightsV1::default(),
-            &inputs,
-            None,
-        )
-        .expect("reputation snapshot");
-        let scoring_evidence = ReputationScoringEvidenceV1 {
-            version: REPUTATION_SCORING_EVIDENCE_VERSION_V1,
-            provider_inputs: inputs,
-            trust_edges: Vec::new(),
-        };
-        let mut envelope = SignedReputationSnapshotV1 {
-            version: SIGNED_REPUTATION_SNAPSHOT_VERSION_V1,
-            policy_digest: [0xA5; 32],
-            snapshot,
-            scoring_evidence_digest: scoring_evidence
-                .canonical_digest()
-                .expect("scoring evidence digest"),
-            scoring_evidence,
-            signatures: Vec::new(),
-        };
-        let signing_key = KeyPair::try_from_seed(vec![0x5A; 32], Algorithm::Ed25519)
-            .expect("derive reputation signing key");
-        let signature = IrohaSignature::try_new(
-            signing_key.private_key(),
-            &envelope.signing_digest().expect("signing digest"),
-        )
-        .expect("sign reputation snapshot");
-        envelope.signatures.push(ReputationSnapshotSignatureV1 {
-            signer_id: "council-1".to_owned(),
-            signature: signature
-                .payload()
-                .try_into()
-                .expect("Ed25519 signature is fixed-width"),
-        });
-        let encoded = envelope
-            .canonical_bytes()
-            .expect("encode signed reputation snapshot");
-        (envelope, encoded)
-    }
-
-    fn sample_moderation_ballot_event() -> (SoraFsModerationBallotGovernanceEventV1, Vec<u8>) {
-        let event = SoraFsModerationBallotGovernanceEventV1 {
-            version: SORAFS_MODERATION_BALLOT_GOVERNANCE_EVENT_VERSION_V1,
-            sequence: 6,
-            kind: SoraFsModerationBallotGovernanceEventKindV1::BallotTallied,
-            generated_at_unix_ms: 1_800_000_030_000,
-            case_id: "case-42".to_string(),
-            round_id: "round-1".to_string(),
-            juror_id: None,
-            committed_count: 2,
-            revealed_count: 2,
-            challenge_count: 0,
-            tally: Some(SoraFsModerationBallotGovernanceTallyV1 {
-                case_id: "case-42".to_string(),
-                round_id: "round-1".to_string(),
-                counts: SoraFsModerationVoteCountsV1 {
-                    uphold: 2,
-                    overturn: 0,
-                    modify: 0,
-                    escalate: 0,
-                },
-                votes_total: 2,
-                quorum: 2,
-                winning_choice: Some(SoraFsModerationVoteChoiceV1::Uphold),
-                contested: false,
-                tallied_at_unix_ms: 1_800_000_030_000,
-            }),
-            challenge: None,
-        };
-        let encoded = norito::to_bytes(&event).expect("encode moderation ballot event");
-        (event, encoded)
-    }
-
-    fn sample_transparency_ledger_publication() -> (ModerationLedgerCyclePublicationV1, Vec<u8>) {
-        use iroha_data_model::sorafs::transparency::{
-            MODERATION_LEDGER_ENTRY_VERSION_V1, ModerationLedgerEntryKindV1,
-            ModerationLedgerEntryV1, ModerationLedgerMetadataV1,
-        };
-
-        let cycle_id = *b"cycle-2026-wk-03";
-        let entries = [
-            ModerationLedgerEntryV1 {
-                version: MODERATION_LEDGER_ENTRY_VERSION_V1,
-                cycle_id,
-                entry_id: [0x32; 16],
-                sequence: 2,
-                occurred_at_unix: 1_800_000_032,
-                kind: ModerationLedgerEntryKindV1::GarEnforcementReceipt,
-                subject: "gar-receipt-32".to_string(),
-                subject_digest: [0x32; 32],
-                payload_digest: [0x33; 32],
-                summary_digest: [0x34; 32],
-                policy_digest: Some([0x35; 32]),
-                evidence_uris: vec!["sora://transparency/32".to_string()],
-                metadata: vec![ModerationLedgerMetadataV1 {
-                    key: "source".to_string(),
-                    value: "gar".to_string(),
-                }],
-            },
-            ModerationLedgerEntryV1 {
-                version: MODERATION_LEDGER_ENTRY_VERSION_V1,
-                cycle_id,
-                entry_id: [0x31; 16],
-                sequence: 1,
-                occurred_at_unix: 1_800_000_031,
-                kind: ModerationLedgerEntryKindV1::ModerationAction,
-                subject: "moderation-case-31".to_string(),
-                subject_digest: [0x31; 32],
-                payload_digest: [0x32; 32],
-                summary_digest: [0x33; 32],
-                policy_digest: Some([0x34; 32]),
-                evidence_uris: vec!["sora://transparency/31".to_string()],
-                metadata: vec![ModerationLedgerMetadataV1 {
-                    key: "source".to_string(),
-                    value: "moderation".to_string(),
-                }],
-            },
-        ];
-        let publication = ModerationLedgerCyclePublicationV1::from_entries(
-            cycle_id,
-            1_800_000_000,
-            1_800_604_800,
-            1_800_604_801,
-            None,
-            &entries,
-        )
-        .expect("transparency ledger publication");
-        let encoded =
-            norito::to_bytes(&publication).expect("encode transparency ledger publication");
-        (publication, encoded)
-    }
-
-    fn sample_proof_token_issuance() -> (ProofTokenIssuanceV1, Vec<u8>) {
-        let issuance = ProofTokenIssuanceV1 {
-            version: PROOF_TOKEN_ISSUANCE_VERSION_V1,
-            token_id: [0x61; 16],
-            issued_at_unix: 1_800_000_030,
-            expires_at_unix: Some(1_800_086_430),
-            moderation_action_code: 2,
-            signer_key: [0x62; 32],
-            token_blake3: [0x63; 32],
-            blinded_digest: [0x64; 32],
-            entry_ids: vec!["denylist/global".to_string(), "gar/policy/42".to_string()],
-            evidence_digest: Some([0x65; 32]),
-            policy_digest: Some([0x66; 32]),
-            metadata: Vec::new(),
-        };
-        let encoded = norito::to_bytes(&issuance).expect("encode proof-token issuance");
-        (issuance, encoded)
-    }
-
-    fn sample_appeal_finance_report() -> (SoraFsAppealFinanceReportV1, Vec<u8>) {
-        let report = SoraFsAppealFinanceReportV1 {
-            version: SORAFS_APPEAL_FINANCE_REPORT_VERSION_V1,
-            report_id: [0x42; 16],
-            case_id: "case-42".to_string(),
-            round_id: Some("round-1".to_string()),
-            generated_at_unix_ms: 1_800_000_031_000,
-            appeal_finance_config_version: "baseline-v1".to_string(),
-            evidence_bundle_digest: Some([0xA7; 32]),
-            outcome: SoraFsAppealFinanceOutcomeV1::Overturn,
-            deposit_xor: xor("420"),
-            refund: SoraFsAppealFinanceAccountFlowV1 {
-                account_id: "refund-account".to_string(),
-                amount_xor: xor("420"),
-            },
-            treasury: SoraFsAppealFinanceAccountFlowV1 {
-                account_id: "treasury-account".to_string(),
-                amount_xor: xor("50"),
-            },
-            held: SoraFsAppealFinanceAccountFlowV1 {
-                account_id: "escrow-account".to_string(),
-                amount_xor: xor("0"),
-            },
-            panel_size: 3,
-            panel_reward_total_xor: xor("85"),
-            rewards_paid_total_xor: xor("60"),
-            rewards_forfeited_treasury_xor: xor("25"),
-            juror_payouts: vec![
-                SoraFsAppealFinanceJurorPayoutV1 {
-                    juror_id: "juror-a".to_string(),
-                    stipend_xor: xor("25"),
-                    bonus_xor: xor("5"),
-                    total_xor: xor("30"),
-                },
-                SoraFsAppealFinanceJurorPayoutV1 {
-                    juror_id: "juror-b".to_string(),
-                    stipend_xor: xor("25"),
-                    bonus_xor: xor("5"),
-                    total_xor: xor("30"),
-                },
-            ],
-            no_show_juror_ids: vec!["juror-c".to_string()],
-        };
-        let encoded = norito::to_bytes(&report).expect("encode appeal finance report");
-        (report, encoded)
-    }
-
-    fn sample_appeal_finance_weekly_rollup() -> (SoraFsAppealFinanceWeeklyRollupV1, Vec<u8>) {
-        let (report, _) = sample_appeal_finance_report();
-        let rollup = SoraFsAppealFinanceWeeklyRollupV1::from_reports(
-            PorReportIsoWeek {
-                year: 2026,
-                week: 26,
-            },
-            1_800_000_100_000,
-            &[report],
-        )
-        .expect("appeal finance weekly rollup");
-        let encoded = norito::to_bytes(&rollup).expect("encode appeal finance weekly rollup");
-        (rollup, encoded)
-    }
-
-    fn sample_appeal_finance_settlement_receipt()
-    -> (SoraFsAppealFinanceSettlementReceiptV1, Vec<u8>) {
-        let receipt = SoraFsAppealFinanceSettlementReceiptV1 {
-            version: SORAFS_APPEAL_FINANCE_SETTLEMENT_RECEIPT_VERSION_V1,
-            receipt_id: [0x52; 16],
-            case_id: "case-42".to_string(),
-            round_id: Some("round-1".to_string()),
-            generated_at_unix_ms: 1_800_000_032_000,
-            finalized_block_height: 42,
-            finalized_block_hash: [0x43; 32],
-            appeal_finance_config_version: "baseline-v1".to_string(),
-            appeal_finance_policy_digest: [0x44; 32],
-            outcome: SoraFsAppealFinanceOutcomeV1::Frivolous,
-            escrow_id_hex: "11".repeat(32),
-            payer_account: "payer-account".to_string(),
-            destination_account: "escrow-account".to_string(),
-            release_authority_account: Some("release-authority".to_string()),
-            submitted_step: "drawdown_non_refund".to_string(),
-            required_authority: "release-authority".to_string(),
-            amount_xor: xor("420"),
-            tx_hash_hex: "22".repeat(32),
-            reconciliation_digest_hex: "33".repeat(32),
-            reconciliation_status: "settled".to_string(),
-            observed_lifecycle_status: "drawn_down".to_string(),
-            observed_remaining_xor: xor("0"),
-            deposit_xor: xor("420"),
-            refund_xor: xor("0"),
-            treasury_xor: xor("210"),
-            held_xor: xor("210"),
-            panel_size: 7,
-            configured_signer_count: 1,
-        };
-        let encoded = norito::to_bytes(&receipt).expect("encode appeal finance settlement receipt");
-        (receipt, encoded)
-    }
-
-    #[test]
-    fn governance_car_queue_pending_count_tracks_unassembled_segments() {
-        let mut assembled = JsonMap::new();
-        assembled.insert("status".into(), JsonValue::from("assembled"));
-        let mut pending = JsonMap::new();
-        pending.insert("status".into(), JsonValue::from("pending"));
-        let malformed = JsonValue::from("not-a-segment");
-
-        assert_eq!(
-            governance_car_queue_pending_count(&[
-                JsonValue::Object(assembled),
-                JsonValue::Object(pending),
-                malformed,
-            ]),
-            2
-        );
-    }
-
-    #[test]
-    fn governance_dag_head_age_seconds_saturates_for_future_heads() {
-        assert_eq!(
-            governance_dag_head_age_seconds(1_800_000_000, 1_800_000_045),
-            45
-        );
-        assert_eq!(
-            governance_dag_head_age_seconds(1_800_000_100, 1_800_000_045),
-            0
-        );
-    }
-
-    #[test]
-    fn governance_dag_head_generated_at_from_index_prefers_head_timestamp() {
-        let mut index = JsonMap::new();
-        assert_eq!(governance_dag_head_generated_at_from_index(&index), None);
-
-        index.insert("generated_at".into(), JsonValue::from(1_800_000_000u64));
-        assert_eq!(
-            governance_dag_head_generated_at_from_index(&index),
-            Some(1_800_000_000)
-        );
-
-        index.insert(
-            "head_generated_at".into(),
-            JsonValue::from(1_800_000_045u64),
-        );
-        assert_eq!(
-            governance_dag_head_generated_at_from_index(&index),
-            Some(1_800_000_045)
-        );
-    }
-
-    #[test]
-    fn bounded_governance_state_reader_rejects_oversized_file() {
-        let temp = tempdir().expect("tempdir");
-        let path = temp.path().join("index.json");
-        fs::write(&path, b"123456789").expect("write oversized state");
-
-        let error = read_bounded_governance_state_file(&path, 8)
-            .expect_err("oversized governance state must fail before allocation");
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("exceeds 8 bytes"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn bounded_governance_state_reader_rejects_symlink() {
-        let temp = tempdir().expect("tempdir");
-        let target = temp.path().join("target.json");
-        let path = temp.path().join("index.json");
-        fs::write(&target, b"{}").expect("write target");
-        std::os::unix::fs::symlink(&target, &path).expect("create index symlink");
-
-        let error = read_bounded_governance_state_file(&path, 8)
-            .expect_err("governance state symlink must fail closed");
-        assert!(error.to_string().contains("must not be a symlink"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn bounded_governance_state_reader_rejects_hard_link() {
-        let temp = tempdir().expect("tempdir");
-        let target = temp.path().join("target.json");
-        let path = temp.path().join("index.json");
-        fs::write(&target, b"{}").expect("write target");
-        fs::hard_link(&target, &path).expect("create index hard link");
-
-        let error = read_bounded_governance_state_file(&path, 8)
-            .expect_err("hard-linked governance state must fail closed");
-        assert!(error.to_string().contains("exactly one hard link"));
-    }
-
-    struct TestRuntimeDagSigner {
-        handle: String,
-        publisher_peer_id: Vec<u8>,
-        key_pair: KeyPair,
-        public_key_override: Option<[u8; 32]>,
-        qualification_revision: AtomicU64,
-        qualification_reads: AtomicU64,
-        drift_on_second_qualification_read: AtomicBool,
-        qualification_error: Option<String>,
-        drift_during_sign: AtomicBool,
-        refuse_with: Option<String>,
-        corrupt_signature: bool,
-    }
-
-    impl fmt::Debug for TestRuntimeDagSigner {
-        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter
-                .debug_struct("TestRuntimeDagSigner")
-                .field("handle", &self.handle)
-                .field("publisher_peer_id", &self.publisher_peer_id)
-                .finish_non_exhaustive()
-        }
-    }
-
-    impl TestRuntimeDagSigner {
-        fn new(handle: &str, publisher_peer_id: &[u8], seed: u8) -> Self {
-            Self {
-                handle: handle.to_owned(),
-                publisher_peer_id: publisher_peer_id.to_vec(),
-                key_pair: KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
-                    .expect("derive test runtime DAG signer"),
-                public_key_override: None,
-                qualification_revision: AtomicU64::new(1),
-                qualification_reads: AtomicU64::new(0),
-                drift_on_second_qualification_read: AtomicBool::new(false),
-                qualification_error: None,
-                drift_during_sign: AtomicBool::new(false),
-                refuse_with: None,
-                corrupt_signature: false,
-            }
-        }
-
-        fn public_key_bytes(&self) -> [u8; 32] {
-            let (algorithm, bytes) = self
-                .key_pair
-                .public_key()
-                .try_to_bytes()
-                .expect("serialize test public key");
-            assert_eq!(algorithm, Algorithm::Ed25519);
-            bytes.try_into().expect("Ed25519 public key is fixed-width")
-        }
-    }
-
-    impl GovernanceDagRuntimeSigner for TestRuntimeDagSigner {
-        fn handle(&self) -> &str {
-            &self.handle
-        }
-
-        fn qualification(&self) -> Result<GovernanceDagRuntimeProviderQualificationV1, String> {
-            if let Some(error) = &self.qualification_error {
-                return Err(error.clone());
-            }
-            let read_index = self.qualification_reads.fetch_add(1, Ordering::SeqCst);
-            let revision = self.qualification_revision.load(Ordering::SeqCst);
-            let revision = if self
-                .drift_on_second_qualification_read
-                .load(Ordering::SeqCst)
-                && read_index == 1
-            {
-                revision.saturating_add(1)
-            } else {
-                revision
-            };
-            Ok(GovernanceDagRuntimeProviderQualificationV1::new(
-                revision,
-                TEST_RUNTIME_DAG_SIGNER_POLICY_DIGEST,
-            ))
-        }
-
-        fn publisher_peer_id(&self) -> &[u8] {
-            &self.publisher_peer_id
-        }
-
-        fn public_key(&self) -> [u8; 32] {
-            self.public_key_override
-                .unwrap_or_else(|| self.public_key_bytes())
-        }
-
-        fn sign(&self, payload: &[u8]) -> Result<[u8; 64], String> {
-            if self.drift_during_sign.swap(false, Ordering::SeqCst) {
-                self.qualification_revision.fetch_add(1, Ordering::SeqCst);
-            }
-            if let Some(error) = &self.refuse_with {
-                return Err(error.clone());
-            }
-            let mut signature: [u8; 64] =
-                IrohaSignature::try_new(self.key_pair.private_key(), payload)
-                    .expect("test runtime signer can sign")
-                    .payload()
-                    .try_into()
-                    .expect("Ed25519 signature is fixed-width");
-            if self.corrupt_signature {
-                signature[0] ^= 0x80;
-            }
-            Ok(signature)
-        }
-    }
-
-    fn qualified_test_runtime_dag_signer(revision: u64, seed: u8) -> GovernanceRuntimeDagSigner {
-        let peer_id = b"12D3KooWRuntimeDagPublisher".to_vec();
-        let signer = Arc::new(TestRuntimeDagSigner::new(
-            "pkcs11:governance-dag:primary",
-            &peer_id,
-            seed,
-        ));
-        signer
-            .qualification_revision
-            .store(revision, Ordering::SeqCst);
-        let public_key = signer.public_key();
-        GovernanceRuntimeDagSigner::try_new(
-            "pkcs11:governance-dag:primary".to_owned(),
-            peer_id,
-            public_key,
-            GovernanceDagRuntimeProviderQualificationV1::new(
-                revision,
-                TEST_RUNTIME_DAG_SIGNER_POLICY_DIGEST,
-            ),
-            signer,
-        )
-        .expect("qualify runtime DAG signer")
-    }
-
-    fn qualified_test_runtime_dag_checkpoint_store(
-        store: Arc<TestRuntimeDagCheckpointStore>,
-    ) -> GovernanceRuntimeDagCheckpointStore {
-        GovernanceRuntimeDagCheckpointStore::try_new(
-            TestRuntimeDagCheckpointStore::HANDLE.to_owned(),
-            TestRuntimeDagCheckpointStore::qualification(),
-            store,
-        )
-        .expect("qualify runtime DAG checkpoint store")
-    }
-
-    fn signed_runtime_publisher_with_store(
-        root: &Path,
-        store: Arc<TestRuntimeDagCheckpointStore>,
-    ) -> FilesystemGovernancePublisher {
-        FilesystemGovernancePublisher::try_new(root.to_path_buf())
-            .expect("publisher")
-            .with_qualified_runtime_dag_providers(
-                qualified_test_runtime_dag_signer(1, 0x31),
-                qualified_test_runtime_dag_checkpoint_store(store),
-            )
-            .expect("runtime DAG providers")
-    }
-
-    fn signed_runtime_publisher(root: &Path) -> FilesystemGovernancePublisher {
-        signed_runtime_publisher_with_store(
-            root,
-            Arc::new(TestRuntimeDagCheckpointStore::default()),
-        )
-    }
-
-    fn runtime_index(root: &Path) -> JsonValue {
-        let bytes =
-            fs::read(root.join(GOVERNANCE_RUNTIME_DAG_INDEX_FILE)).expect("runtime index exists");
-        norito::json::from_slice(&bytes).expect("runtime index parses")
-    }
-
-    fn runtime_blocks_from_index(root: &Path, index: &JsonValue) -> Vec<GovernanceDagBlockV1> {
-        index
-            .get("blocks")
-            .and_then(JsonValue::as_array)
-            .expect("runtime blocks")
-            .iter()
-            .map(|entry| {
-                let block_path = entry
-                    .get("block_path")
-                    .and_then(JsonValue::as_str)
-                    .expect("block path");
-                let block_path = resolve_index_path(root, block_path).expect("resolve block path");
-                let bytes = fs::read(block_path).expect("read runtime block");
-                norito::decode_from_bytes(&bytes).expect("decode runtime block")
-            })
-            .collect()
-    }
-
-    fn assert_single_runtime_external(root: &Path, kind: &str, encoded: &[u8]) {
-        let index = runtime_index(root);
-        let blocks = runtime_blocks_from_index(root, &index);
-        assert_eq!(blocks.len(), 1);
-        match &blocks[0].node.payload {
-            GovernanceLogPayloadV1::ExternalPayload(payload) => {
-                payload.validate().expect("external payload validates");
-                assert_eq!(payload.payload_kind, kind);
-                assert_eq!(payload.encoded_payload, encoded);
-                assert_eq!(payload.encoded_blake3, *blake3::hash(encoded).as_bytes());
-            }
-            other => panic!("expected external runtime payload, found {other:?}"),
-        }
-    }
-
-    #[test]
-    fn filesystem_publisher_rejects_noncanonical_or_mismatched_payload_bytes() {
-        let temp = tempdir().expect("tempdir");
-        let publisher =
-            FilesystemGovernancePublisher::try_new(temp.path().to_path_buf()).expect("publisher");
-        let (settlement, canonical) = sample_settlement();
-
-        let bare = settlement.encode();
-        let error = publisher
-            .publish_deal_settlement(&settlement, &bare)
-            .expect_err("bare payload without a Norito header must fail");
-        assert!(error.to_string().contains("canonical header-bearing"));
-
-        let mut conflicting = settlement.clone();
-        conflicting.audit_notes = Some("different typed payload".to_owned());
-        let error = publisher
-            .publish_deal_settlement(&conflicting, &canonical)
-            .expect_err("typed payload and canonical bytes must match");
-        assert!(error.to_string().contains("do not match"));
-        assert!(
-            !temp.path().join("settlements").exists(),
-            "validation must fail before any governance artifact is written"
-        );
-    }
-
-    #[test]
-    fn filesystem_publisher_rejects_semantically_invalid_payload_before_writes() {
-        let temp = tempdir().expect("tempdir");
-        let publisher =
-            FilesystemGovernancePublisher::try_new(temp.path().to_path_buf()).expect("publisher");
-        let (mut settlement, _) = sample_settlement();
-        settlement.deal_id[0] ^= 0x80;
-        let encoded = norito::to_bytes(&settlement).expect("encode invalid settlement");
-
-        let error = publisher
-            .publish_deal_settlement(&settlement, &encoded)
-            .expect_err("ledger and settlement deal identifiers must match");
-        assert!(error.to_string().contains("invalid deal settlement"));
-        assert!(
-            !temp.path().join("settlements").exists(),
-            "semantic validation must fail before any governance artifact is written"
-        );
-    }
-
-    #[test]
-    fn filesystem_publisher_writes_por_payloads_into_one_signed_canonical_chain() {
-        let temp = tempdir().expect("tempdir");
-        let publisher = signed_runtime_publisher(temp.path());
-        let (publication, publication_encoded) = sample_por_challenge_publication();
-        let (report, report_encoded) = sample_por_weekly_report();
-
-        publisher
-            .publish_por_challenge_publication(&publication, &publication_encoded)
-            .expect("publish PoR challenge");
-        publisher
-            .publish_por_weekly_report(&report, &report_encoded)
-            .expect("publish PoR weekly report");
-
-        let challenge_path = temp
-            .path()
-            .join("por")
-            .join("challenges")
-            .join(format!("{:020}", publication.challenge.epoch_id))
-            .join(hex::encode(publication.challenge.challenge_id))
-            .with_extension("to");
-        assert_eq!(
-            fs::read(&challenge_path).expect("read canonical challenge publication"),
-            publication_encoded
-        );
-
-        let report_digest = blake3::hash(&report_encoded).to_hex().to_string();
-        let report_path = temp
-            .path()
-            .join("por")
-            .join("reports")
-            .join(format!(
-                "{:04}-W{:02}_{:020}_{}",
-                report.cycle.year,
-                report.cycle.week,
-                report.generated_at,
-                &report_digest[..16],
-            ))
-            .with_extension("to");
-        assert_eq!(
-            fs::read(&report_path).expect("read canonical weekly report"),
-            report_encoded
-        );
-
-        let index = runtime_index(temp.path());
-        let blocks = runtime_blocks_from_index(temp.path(), &index);
-        assert_eq!(blocks.len(), 2);
-        assert_eq!(blocks[1].prev_block_cid, Some(blocks[0].block_cid.clone()));
-        assert_eq!(
-            blocks[1].node.prev_cid,
-            Some(blocks[0].node.node_cid.clone())
-        );
-        assert_eq!(
-            blocks[0].node.payload,
-            GovernanceLogPayloadV1::PorChallengePublication(publication)
-        );
-        assert_eq!(
-            blocks[1].node.payload,
-            GovernanceLogPayloadV1::PorWeeklyReport(report)
-        );
-        let head_bytes =
-            fs::read(runtime_dag_head_path(temp.path())).expect("read signed runtime head");
-        let head: GovernanceDagHeadV1 =
-            norito::decode_from_bytes(&head_bytes).expect("decode signed runtime head");
-        validate_governance_dag_head_against_chain_v1(&head, &blocks)
-            .expect("PoR runtime chain and head validate");
-    }
-
-    #[test]
-    fn filesystem_publisher_root_has_a_single_process_owner() {
-        let temp = tempdir().expect("tempdir");
-        let owner = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
-            .expect("acquire publisher root");
-
-        let error = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
-            .expect_err("a second publisher must not share mutable index state");
-        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        assert!(error.to_string().contains("already in use"));
-
-        drop(owner);
-        FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
-            .expect("publisher root ownership releases on drop");
-    }
-
-    #[test]
-    fn filesystem_publisher_restart_rejects_runtime_signer_revision_substitution() {
-        let temp = tempdir().expect("tempdir");
-        let checkpoint_store = Arc::new(TestRuntimeDagCheckpointStore::default());
-        {
-            let publisher =
-                signed_runtime_publisher_with_store(temp.path(), Arc::clone(&checkpoint_store));
-            let (settlement, encoded) = sample_settlement();
-            publisher
-                .publish_deal_settlement(&settlement, &encoded)
-                .expect("seed signed runtime DAG");
-        }
-        let index = runtime_index(temp.path());
-        assert_eq!(
-            index.get("signer_revision").and_then(JsonValue::as_u64),
-            Some(1)
-        );
-        let expected_policy_digest = hex::encode(TEST_RUNTIME_DAG_SIGNER_POLICY_DIGEST);
-        assert_eq!(
-            index
-                .get("signer_policy_digest_hex")
-                .and_then(JsonValue::as_str),
-            Some(expected_policy_digest.as_str())
-        );
-
-        let peer_id = b"12D3KooWRuntimeDagPublisher".to_vec();
-        let provider = Arc::new(TestRuntimeDagSigner::new(
-            "pkcs11:governance-dag:primary",
-            &peer_id,
-            0x31,
-        ));
-        provider.qualification_revision.store(2, Ordering::SeqCst);
-        let signer = GovernanceRuntimeDagSigner::try_new(
-            "pkcs11:governance-dag:primary".to_owned(),
-            peer_id,
-            provider.public_key(),
-            GovernanceDagRuntimeProviderQualificationV1::new(
-                2,
-                TEST_RUNTIME_DAG_SIGNER_POLICY_DIGEST,
-            ),
-            provider,
-        )
-        .expect("qualify rotated runtime signer");
-        let error = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
-            .expect("reopen publisher root")
-            .with_qualified_runtime_dag_providers(
-                signer,
-                qualified_test_runtime_dag_checkpoint_store(checkpoint_store),
-            )
-            .expect_err("implicit signer revision rotation must fail startup");
-        assert!(
-            error.to_string().contains("malformed")
-                || error.to_string().contains("another root or signer")
-                || error.to_string().contains("provider binding")
-        );
-    }
-
-    #[test]
-    fn filesystem_publisher_replays_authenticated_provider_transition_after_ambiguous_cas() {
-        let temp = tempdir().expect("tempdir");
-        let checkpoint_store = Arc::new(TestRuntimeDagCheckpointStore::default());
-        let mut publisher =
-            signed_runtime_publisher_with_store(temp.path(), Arc::clone(&checkpoint_store));
-        let (settlement, encoded) = sample_settlement();
-        publisher
-            .publish_deal_settlement(&settlement, &encoded)
-            .expect("seed signed runtime DAG");
-
-        checkpoint_store
-            .fail_after_next_checkpoint_cas
-            .store(true, Ordering::SeqCst);
-        let next_store = publisher
-            .runtime_dag_checkpoint_store
-            .as_ref()
-            .expect("checkpoint store")
-            .clone();
-        let error = publisher
-            .transition_qualified_runtime_dag_providers(
-                qualified_test_runtime_dag_signer(2, 0x31),
-                next_store,
-            )
-            .expect_err("ambiguous provider-transition checkpoint CAS must surface");
-        assert!(error.to_string().contains("compare-and-swap failed"));
-        drop(publisher);
-
-        let recovered = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
-            .expect("reopen publisher")
-            .with_qualified_runtime_dag_providers(
-                qualified_test_runtime_dag_signer(2, 0x31),
-                qualified_test_runtime_dag_checkpoint_store(Arc::clone(&checkpoint_store)),
-            )
-            .expect("replay exact signed provider transition");
-        let index = runtime_index(temp.path());
-        assert_eq!(
-            index.get("signer_revision").and_then(JsonValue::as_u64),
-            Some(2)
-        );
-        let binding = runtime_dag_provider_binding(
-            recovered
-                .runtime_dag_signer
-                .as_ref()
-                .expect("recovered signer"),
-            recovered
-                .runtime_dag_checkpoint_store
-                .as_ref()
-                .expect("recovered store"),
-        );
-        let (_, summary) = read_runtime_dag_qualification_history(temp.path(), Some(&binding))
-            .expect("read transition history")
-            .expect("transition history exists");
-        assert_eq!(summary.transition_generation, 1);
-        assert_ne!(summary.transition_digest, [0; 32]);
-        drop(recovered);
-    }
-
-    #[test]
-    fn filesystem_publisher_rotates_signing_keys_with_authenticated_authority_segments() {
-        let temp = tempdir().expect("tempdir");
-        let checkpoint_store = Arc::new(TestRuntimeDagCheckpointStore::default());
-        let initial_signer = qualified_test_runtime_dag_signer(1, 0x31);
-        let initial_public_key = initial_signer.public_key;
-        let mut publisher = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
-            .expect("publisher")
-            .with_qualified_runtime_dag_providers(
-                initial_signer,
-                qualified_test_runtime_dag_checkpoint_store(Arc::clone(&checkpoint_store)),
-            )
-            .expect("initial runtime DAG providers");
-        let (settlement, settlement_encoded) = sample_settlement();
-        publisher
-            .publish_deal_settlement(&settlement, &settlement_encoded)
-            .expect("publish under the outgoing authority");
-
-        let next_signer = qualified_test_runtime_dag_signer(2, 0x32);
-        let next_public_key = next_signer.public_key;
-        assert_ne!(initial_public_key, next_public_key);
-        let next_store = publisher
-            .runtime_dag_checkpoint_store
-            .as_ref()
-            .expect("checkpoint store")
-            .clone();
-        publisher
-            .transition_qualified_runtime_dag_providers(next_signer, next_store)
-            .expect("rotate to a distinct authenticated signing key");
-
-        let current_signer = publisher
-            .runtime_dag_signer
-            .as_ref()
-            .expect("rotated signer");
-        let current_store = publisher
-            .runtime_dag_checkpoint_store
-            .as_ref()
-            .expect("rotated checkpoint store");
-        validate_existing_runtime_dag_root(temp.path(), current_signer, current_store)
-            .expect("an outgoing-signed tip remains valid until the incoming key appends");
-        let current_binding = runtime_dag_provider_binding(current_signer, current_store);
-        let lineage = runtime_dag_authority_lineage(temp.path(), &current_binding)
-            .expect("read authenticated authority lineage");
-        assert_eq!(lineage.segments.len(), 2);
-        assert_eq!(lineage.transitions.len(), 1);
-        assert_eq!(lineage.segments[0].activation_block_count, 0);
-        assert_eq!(lineage.segments[0].revision, 1);
-        assert_eq!(
-            lineage.segments[0].binding.publisher_public_key,
-            initial_public_key
-        );
-        assert_eq!(lineage.segments[1].activation_block_count, 1);
-        assert_eq!(lineage.segments[1].revision, 2);
-        assert_eq!(
-            lineage.segments[1].binding.publisher_public_key,
-            next_public_key
-        );
-        validate_runtime_dag_qualification_transition(
-            &lineage.transitions[0],
-            runtime_dag_producer_root_digest(temp.path()).expect("root digest"),
-        )
-        .expect("both continuity signatures authenticate the key transition");
-
-        let (publication, publication_encoded) = sample_por_challenge_publication();
-        publisher
-            .publish_por_challenge_publication(&publication, &publication_encoded)
-            .expect("publish under the incoming authority");
-        let index = runtime_index(temp.path());
-        let blocks = runtime_blocks_from_index(temp.path(), &index);
-        assert_eq!(blocks.len(), 2);
-        assert_eq!(
-            blocks[0].block_signature.public_key,
-            initial_public_key.to_vec()
-        );
-        assert_eq!(
-            blocks[1].block_signature.public_key,
-            next_public_key.to_vec()
-        );
-        let head_bytes =
-            fs::read(runtime_dag_head_path(temp.path())).expect("read rotated signed head");
-        let head: GovernanceDagHeadV1 =
-            norito::decode_from_bytes(&head_bytes).expect("decode rotated signed head");
-        assert_eq!(head.head_signature.public_key, next_public_key.to_vec());
-        validate_existing_runtime_dag_root(temp.path(), current_signer, current_store)
-            .expect("segmented chain validates after the incoming key appends");
-        drop(publisher);
-
-        let recovered = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
-            .expect("reopen publisher after key rotation")
-            .with_qualified_runtime_dag_providers(
-                qualified_test_runtime_dag_signer(2, 0x32),
-                qualified_test_runtime_dag_checkpoint_store(Arc::clone(&checkpoint_store)),
-            )
-            .expect("recover using only the current runtime providers");
-        validate_existing_runtime_dag_root(
-            temp.path(),
-            recovered
-                .runtime_dag_signer
-                .as_ref()
-                .expect("recovered signer"),
-            recovered
-                .runtime_dag_checkpoint_store
-                .as_ref()
-                .expect("recovered checkpoint store"),
-        )
-        .expect("bounded recovery authenticates every historical signer segment");
-    }
-
-    #[test]
-    fn qualification_compaction_seals_archive_before_prune_and_recovers_idempotently() {
-        let temp = tempdir().expect("tempdir");
-        let checkpoint_store = Arc::new(TestRuntimeDagCheckpointStore::default());
-        let mut publisher =
-            signed_runtime_publisher_with_store(temp.path(), Arc::clone(&checkpoint_store));
-        let (settlement, encoded) = sample_settlement();
-        publisher
-            .publish_deal_settlement(&settlement, &encoded)
-            .expect("seed signed runtime DAG");
-        for revision in 2..=4 {
-            let next_store = publisher
-                .runtime_dag_checkpoint_store
-                .as_ref()
-                .expect("checkpoint store")
-                .clone();
-            publisher
-                .transition_qualified_runtime_dag_providers(
-                    qualified_test_runtime_dag_signer(revision, 0x31),
-                    next_store,
-                )
-                .expect("append provider transition");
-        }
-
-        checkpoint_store
-            .fail_before_next_checkpoint_cas
-            .store(true, Ordering::SeqCst);
-        let error = publisher
-            .compact_runtime_dag_qualification_history(1)
-            .expect_err("archive checkpoint refusal must surface after durable archive install");
-        assert!(error.to_string().contains("compare-and-swap failed"));
-        drop(publisher);
-
-        let mut recovered = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
-            .expect("reopen publisher")
-            .with_qualified_runtime_dag_providers(
-                qualified_test_runtime_dag_signer(4, 0x31),
-                qualified_test_runtime_dag_checkpoint_store(Arc::clone(&checkpoint_store)),
-            )
-            .expect("finish archive prune from sealed checkpoint");
-        let binding = runtime_dag_provider_binding(
-            recovered
-                .runtime_dag_signer
-                .as_ref()
-                .expect("recovered signer"),
-            recovered
-                .runtime_dag_checkpoint_store
-                .as_ref()
-                .expect("recovered store"),
-        );
-        let (history, summary) =
-            read_runtime_dag_qualification_history(temp.path(), Some(&binding))
-                .expect("read compacted history")
-                .expect("compacted history exists");
-        assert_eq!(history.transitions.len(), 1);
-        assert_eq!(history.archived_through_generation, 2);
-        assert_eq!(summary.transition_generation, 3);
-        assert_eq!(summary.archive_generation, 1);
-        assert_ne!(summary.archive_digest, [0; 32]);
-        let archive_path = runtime_dag_qualification_archive_path(
-            temp.path(),
-            summary.archive_generation,
-            summary.archive_digest,
-        );
-        fs::remove_file(digest_sidecar_path_for(&archive_path))
-            .expect("simulate crash before archive sidecar install");
-        let archive = read_runtime_dag_qualification_archive(
-            temp.path(),
-            summary.archive_generation,
-            summary.archive_digest,
-            history.root_digest,
-        )
-        .expect("read signed qualification archive");
-        assert!(
-            digest_sidecar_path_for(&archive_path).is_file(),
-            "authenticated archive replay restores its missing sidecar"
-        );
-        let mut tampered_archive = archive;
-        tampered_archive.signature[0] ^= 0x80;
-        assert!(
-            validate_runtime_dag_qualification_archive(&tampered_archive, history.root_digest,)
-                .is_err()
-        );
-        assert_eq!(
-            recovered
-                .compact_runtime_dag_qualification_history(1)
-                .expect("idempotent compaction replay"),
-            0
-        );
-        for revision in 5..=6 {
-            let next_store = recovered
-                .runtime_dag_checkpoint_store
-                .as_ref()
-                .expect("checkpoint store")
-                .clone();
-            recovered
-                .transition_qualified_runtime_dag_providers(
-                    qualified_test_runtime_dag_signer(revision, 0x31),
-                    next_store,
-                )
-                .expect("append post-archive provider transition");
-        }
-        checkpoint_store
-            .fail_after_next_checkpoint_cas
-            .store(true, Ordering::SeqCst);
-        let error = recovered
-            .compact_runtime_dag_qualification_history(1)
-            .expect_err("ambiguous post-CAS archive checkpoint response must surface");
-        assert!(error.to_string().contains("compare-and-swap failed"));
-        drop(recovered);
-
-        let recovered = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
-            .expect("reopen publisher after post-CAS crash")
-            .with_qualified_runtime_dag_providers(
-                qualified_test_runtime_dag_signer(6, 0x31),
-                qualified_test_runtime_dag_checkpoint_store(Arc::clone(&checkpoint_store)),
-            )
-            .expect("finish post-CAS archive prune");
-        let binding = runtime_dag_provider_binding(
-            recovered
-                .runtime_dag_signer
-                .as_ref()
-                .expect("recovered signer"),
-            recovered
-                .runtime_dag_checkpoint_store
-                .as_ref()
-                .expect("recovered store"),
-        );
-        let (history, summary) =
-            read_runtime_dag_qualification_history(temp.path(), Some(&binding))
-                .expect("read twice-compacted history")
-                .expect("twice-compacted history exists");
-        assert_eq!(history.transitions.len(), 1);
-        assert_eq!(summary.transition_generation, 5);
-        assert_eq!(summary.archive_generation, 2);
-        assert_eq!(
-            recovered
-                .compact_runtime_dag_qualification_history(1)
-                .expect("second idempotent compaction replay"),
-            0
-        );
-        drop(recovered);
-    }
-
-    #[test]
-    fn qualification_history_rejects_tamper_fork_duplicate_rollback_and_bad_bytes() {
-        let temp = tempdir().expect("tempdir");
-        let checkpoint_store = Arc::new(TestRuntimeDagCheckpointStore::default());
-        let mut publisher =
-            signed_runtime_publisher_with_store(temp.path(), Arc::clone(&checkpoint_store));
-        let (settlement, encoded) = sample_settlement();
-        publisher
-            .publish_deal_settlement(&settlement, &encoded)
-            .expect("seed signed runtime DAG");
-        for revision in 2..=4 {
-            let next_store = publisher
-                .runtime_dag_checkpoint_store
-                .as_ref()
-                .expect("checkpoint store")
-                .clone();
-            publisher
-                .transition_qualified_runtime_dag_providers(
-                    qualified_test_runtime_dag_signer(revision, 0x31),
-                    next_store,
-                )
-                .expect("append provider transition");
-        }
-        let binding = runtime_dag_provider_binding(
-            publisher
-                .runtime_dag_signer
-                .as_ref()
-                .expect("current signer"),
-            publisher
-                .runtime_dag_checkpoint_store
-                .as_ref()
-                .expect("current store"),
-        );
-        let (history, _) = read_runtime_dag_qualification_history(temp.path(), Some(&binding))
-            .expect("read qualification history")
-            .expect("qualification history exists");
-        assert_eq!(history.transitions.len(), 3);
-        let history_path = runtime_dag_qualification_history_path(temp.path());
-        fs::remove_file(digest_sidecar_path_for(&history_path))
-            .expect("simulate crash before history sidecar install");
-        read_runtime_dag_qualification_history(temp.path(), Some(&binding))
-            .expect("replay signed history with a missing sidecar")
-            .expect("signed history remains present");
-        assert!(
-            digest_sidecar_path_for(&history_path).is_file(),
-            "authenticated history replay restores its missing sidecar"
-        );
-
-        let mut tampered = history.clone();
-        tampered.transitions[1].key_transition.incoming_signature[0] ^= 0x80;
-        assert!(
-            validate_runtime_dag_qualification_history(
-                temp.path(),
-                &tampered,
-                Some(&binding),
-                None,
-            )
-            .is_err()
-        );
-
-        let mut outgoing_tampered = history.clone();
-        outgoing_tampered.transitions[1]
-            .key_transition
-            .outgoing_signature[0] ^= 0x80;
-        assert!(
-            validate_runtime_dag_qualification_history(
-                temp.path(),
-                &outgoing_tampered,
-                Some(&binding),
-                None,
-            )
-            .is_err()
-        );
-
-        let mut segment_revision_rollback = history.clone();
-        let outgoing_revision = segment_revision_rollback.transitions[1]
-            .key_transition
-            .outgoing_segment_revision;
-        segment_revision_rollback.transitions[1]
-            .key_transition
-            .incoming_segment_revision = outgoing_revision;
-        assert!(
-            validate_runtime_dag_qualification_history(
-                temp.path(),
-                &segment_revision_rollback,
-                Some(&binding),
-                None,
-            )
-            .is_err()
-        );
-
-        let mut replayed_envelope = history.clone();
-        replayed_envelope.transitions[1].key_transition =
-            replayed_envelope.transitions[0].key_transition.clone();
-        assert!(
-            validate_runtime_dag_qualification_history(
-                temp.path(),
-                &replayed_envelope,
-                Some(&binding),
-                None,
-            )
-            .is_err()
-        );
-
-        let mut forked = history.clone();
-        forked.transitions.swap(1, 2);
-        assert!(
-            validate_runtime_dag_qualification_history(temp.path(), &forked, Some(&binding), None,)
-                .is_err()
-        );
-
-        let mut duplicated = history.clone();
-        duplicated
-            .transitions
-            .insert(1, duplicated.transitions[0].clone());
-        assert!(
-            validate_runtime_dag_qualification_history(
-                temp.path(),
-                &duplicated,
-                Some(&binding),
-                None,
-            )
-            .is_err()
-        );
-
-        let mut rolled_back = history.clone();
-        rolled_back.transitions.pop();
-        assert!(
-            validate_runtime_dag_qualification_history(
-                temp.path(),
-                &rolled_back,
-                Some(&binding),
-                None,
-            )
-            .is_err()
-        );
-
-        let mut substituted = history.clone();
-        substituted.transitions[2].body.next.signer_revision += 1;
-        assert!(
-            validate_runtime_dag_qualification_history(
-                temp.path(),
-                &substituted,
-                Some(&binding),
-                None,
-            )
-            .is_err()
-        );
-
-        let bytes = norito::to_bytes(&history).expect("encode canonical history");
-        assert!(
-            decode_canonical_runtime_dag::<RuntimeDagQualificationHistoryV1>(
-                &bytes[..bytes.len() - 1],
-                "truncated qualification history",
-            )
-            .is_err()
-        );
-        let mut trailing = bytes;
-        trailing.push(0);
-        assert!(
-            decode_canonical_runtime_dag::<RuntimeDagQualificationHistoryV1>(
-                &trailing,
-                "qualification history with trailing bytes",
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn filesystem_publisher_recovers_all_atomic_temp_boundaries_from_sealed_intent() {
-        let temp = tempdir().expect("tempdir");
-        let checkpoint_store = Arc::new(TestRuntimeDagCheckpointStore::default());
-        checkpoint_store
-            .fail_after_next_intent_cas
-            .store(true, Ordering::SeqCst);
-        {
-            let publisher =
-                signed_runtime_publisher_with_store(temp.path(), Arc::clone(&checkpoint_store));
-            let (settlement, encoded) = sample_settlement();
-            let error = publisher
-                .publish_deal_settlement(&settlement, &encoded)
-                .expect_err("ambiguous intent CAS response must surface");
-            assert!(error.to_string().contains("compare-and-swap failed"));
-        }
-
-        let intent_record = checkpoint_store
-            .load(GovernanceDagSealedStateSlot::ProducerPublishIntent)
-            .expect("load sealed producer intent")
-            .expect("ambiguous CAS retained producer intent");
-        let intent: RuntimeDagProducerPublishIntentV1 =
-            norito::decode_from_bytes(&intent_record.payload).expect("decode producer intent");
-        let block_path = runtime_dag_producer_block_path_from_intent(temp.path(), &intent)
-            .expect("resolve intent block path");
-        let head_path = runtime_dag_head_path(temp.path());
-        let index_path = temp.path().join(GOVERNANCE_RUNTIME_DAG_INDEX_FILE);
-        let mut stale_temps = Vec::new();
-        for (target_index, target) in [&block_path, &head_path, &index_path]
-            .into_iter()
-            .flat_map(|target| [target.clone(), digest_sidecar_path_for(target)])
-            .enumerate()
-        {
-            fs::create_dir_all(target.parent().expect("transaction target parent"))
-                .expect("create transaction target parent");
-            let stale = temp_path_for_atomic(
-                &target,
-                40_000 + u32::try_from(target_index).expect("small target index"),
-                u64::try_from(target_index).expect("small target index"),
-            );
-            fs::write(&stale, b"crash-before-rename").expect("seed stale atomic temp");
-            stale_temps.push(stale);
-        }
-
-        let publisher =
-            signed_runtime_publisher_with_store(temp.path(), Arc::clone(&checkpoint_store));
-        for stale in stale_temps {
-            assert!(
-                !stale.exists(),
-                "sealed recovery must remove only its exact stale transaction temp"
-            );
-        }
-        assert!(
-            checkpoint_store
-                .load(GovernanceDagSealedStateSlot::ProducerPublishIntent)
-                .expect("reload producer intent")
-                .is_none()
-        );
-        let index = runtime_index(temp.path());
-        assert_eq!(
-            index.get("block_count").and_then(JsonValue::as_u64),
-            Some(1)
-        );
-        drop(publisher);
-    }
-
-    #[test]
-    fn filesystem_publisher_reconstructs_each_missing_transaction_boundary() {
-        for missing_boundary in 0..6 {
-            let temp = tempdir().expect("tempdir");
-            let checkpoint_store = Arc::new(TestRuntimeDagCheckpointStore::default());
-            let publisher =
-                signed_runtime_publisher_with_store(temp.path(), Arc::clone(&checkpoint_store));
-            let (first, first_encoded) = sample_settlement();
-            publisher
-                .publish_deal_settlement(&first, &first_encoded)
-                .expect("seed predecessor runtime DAG block");
-
-            let mut successor = first;
-            successor.deal_id = [0x42; 32];
-            successor.ledger.deal_id = successor.deal_id;
-            successor.ledger.snapshot_id = successor
-                .ledger
-                .derive_snapshot_id()
-                .expect("reseal successor ledger snapshot");
-            successor.settlement_id = successor
-                .derive_settlement_id()
-                .expect("reseal successor settlement");
-            let successor_encoded =
-                norito::to_bytes(&successor).expect("encode successor settlement");
-            checkpoint_store
-                .fail_after_next_intent_cas
-                .store(true, Ordering::SeqCst);
-            publisher
-                .publish_deal_settlement(&successor, &successor_encoded)
-                .expect_err("retain sealed successor intent before filesystem apply");
-
-            let intent_record = checkpoint_store
-                .load(GovernanceDagSealedStateSlot::ProducerPublishIntent)
-                .expect("load retained producer intent")
-                .expect("producer intent exists");
-            let intent: RuntimeDagProducerPublishIntentV1 =
-                norito::decode_from_bytes(&intent_record.payload).expect("decode producer intent");
-            let staged = load_runtime_dag_producer_staged_transaction(
-                temp.path(),
-                publisher.root_guard(),
-                &intent,
-            )
-            .expect("load exact staged transaction");
-            let signer = publisher
-                .runtime_dag_signer
-                .as_ref()
-                .expect("test publisher signer");
-            let store = publisher
-                .runtime_dag_checkpoint_store
-                .as_ref()
-                .expect("test publisher checkpoint store");
-            let previous_record = store
-                .load(GovernanceDagSealedStateSlot::ProducerCheckpoint)
-                .expect("load predecessor checkpoint")
-                .expect("predecessor checkpoint exists");
-            let previous = decode_runtime_dag_producer_checkpoint_record(
-                &previous_record,
-                temp.path(),
-                signer,
-                store,
-            )
-            .expect("decode predecessor checkpoint");
-            validate_runtime_dag_producer_intent_successor(
-                temp.path(),
-                signer,
-                &intent,
-                &staged,
-                Some(&previous),
-            )
-            .expect("authenticate successor before applying it");
-            apply_runtime_dag_producer_intent(
-                temp.path(),
-                &publisher.root_guard,
-                signer,
-                store,
-                &intent,
-                &staged,
-                Some(&previous),
-            )
-            .expect("materialize all successor transaction files without checkpoint CAS");
-
-            let block_path = runtime_dag_producer_block_path_from_intent(temp.path(), &intent)
-                .expect("resolve successor block path");
-            let head_path = runtime_dag_head_path(temp.path());
-            let index_path = temp.path().join(GOVERNANCE_RUNTIME_DAG_INDEX_FILE);
-            let boundaries = [
-                block_path.clone(),
-                digest_sidecar_path_for(&block_path),
-                head_path.clone(),
-                digest_sidecar_path_for(&head_path),
-                index_path.clone(),
-                digest_sidecar_path_for(&index_path),
-            ];
-            let missing = boundaries
-                .get(missing_boundary)
-                .expect("six transaction boundaries");
-            fs::remove_file(missing).expect("simulate lost renamed transaction boundary");
-            drop(publisher);
-
-            let recovered =
-                signed_runtime_publisher_with_store(temp.path(), Arc::clone(&checkpoint_store));
-            assert!(
-                missing.is_file(),
-                "sealed recovery did not reconstruct boundary {missing_boundary}: {}",
-                missing.display()
-            );
-            for primary in [&block_path, &head_path, &index_path] {
-                let max_bytes = if primary == &block_path {
-                    GOVERNANCE_RUNTIME_DAG_BLOCK_MAX_BYTES
-                } else {
-                    GOVERNANCE_MUTABLE_INDEX_MAX_BYTES
-                };
-                let bytes = read_bounded_governance_state_file(primary, max_bytes)
-                    .expect("read reconstructed primary");
-                verify_digest_sidecar(primary, &bytes)
-                    .expect("reconstructed primary has its exact digest sidecar");
-            }
-            assert!(
-                checkpoint_store
-                    .load(GovernanceDagSealedStateSlot::ProducerPublishIntent)
-                    .expect("reload producer intent")
-                    .is_none()
-            );
-            assert_eq!(
-                runtime_index(temp.path())
-                    .get("block_count")
-                    .and_then(JsonValue::as_u64),
-                Some(2)
-            );
-            drop(recovered);
-        }
-    }
-
-    #[test]
-    fn filesystem_publisher_clamps_clock_regression_before_sealing_and_recovers() {
-        let temp = tempdir().expect("tempdir");
-        let checkpoint_store = Arc::new(TestRuntimeDagCheckpointStore::default());
-        let publisher =
-            signed_runtime_publisher_with_store(temp.path(), Arc::clone(&checkpoint_store));
-        let (first, first_encoded) = sample_settlement();
-        publisher
-            .publish_deal_settlement(&first, &first_encoded)
-            .expect("seed predecessor runtime DAG block");
-        let predecessor_timestamp = runtime_index(temp.path())
-            .get("head_generated_at")
-            .and_then(JsonValue::as_u64)
-            .expect("predecessor head timestamp");
-        publisher
-            .set_runtime_dag_observed_timestamp_for_test(predecessor_timestamp.saturating_sub(1));
-
-        let mut successor = first;
-        successor.deal_id = [0x43; 32];
-        successor.ledger.deal_id = successor.deal_id;
-        successor.ledger.snapshot_id = successor
-            .ledger
-            .derive_snapshot_id()
-            .expect("reseal successor ledger snapshot");
-        successor.settlement_id = successor
-            .derive_settlement_id()
-            .expect("reseal successor settlement");
-        let successor_encoded = norito::to_bytes(&successor).expect("encode successor settlement");
-        checkpoint_store
-            .fail_after_next_intent_cas
-            .store(true, Ordering::SeqCst);
-        publisher
-            .publish_deal_settlement(&successor, &successor_encoded)
-            .expect_err("retain the monotonically timestamped successor intent");
-        let intent_record = checkpoint_store
-            .load(GovernanceDagSealedStateSlot::ProducerPublishIntent)
-            .expect("load retained producer intent")
-            .expect("producer intent exists");
-        let intent: RuntimeDagProducerPublishIntentV1 =
-            norito::decode_from_bytes(&intent_record.payload).expect("decode producer intent");
-        let staged = load_runtime_dag_producer_staged_transaction(
-            temp.path(),
-            publisher.root_guard(),
-            &intent,
-        )
-        .expect("load staged clock-regression successor");
-        let block: GovernanceDagBlockV1 =
-            decode_canonical_runtime_dag(&staged.block_bytes, "clock-regression successor block")
-                .expect("decode successor block");
-        assert_eq!(block.timestamp, predecessor_timestamp);
-        assert_eq!(block.node.timestamp, predecessor_timestamp);
-        drop(publisher);
-
-        let recovered =
-            signed_runtime_publisher_with_store(temp.path(), Arc::clone(&checkpoint_store));
-        assert!(
-            checkpoint_store
-                .load(GovernanceDagSealedStateSlot::ProducerPublishIntent)
-                .expect("reload producer intent")
-                .is_none(),
-            "restart must complete the clamped successor rather than wedge on timestamp regression"
-        );
-        assert_eq!(
-            runtime_index(temp.path())
-                .get("block_count")
-                .and_then(JsonValue::as_u64),
-            Some(2)
-        );
-        drop(recovered);
-    }
-
-    #[test]
-    fn filesystem_publisher_recovers_checkpoint_cas_applied_response_error() {
-        let temp = tempdir().expect("tempdir");
-        let checkpoint_store = Arc::new(TestRuntimeDagCheckpointStore::default());
-        checkpoint_store
-            .fail_after_next_checkpoint_cas
-            .store(true, Ordering::SeqCst);
-        {
-            let publisher =
-                signed_runtime_publisher_with_store(temp.path(), Arc::clone(&checkpoint_store));
-            let (settlement, encoded) = sample_settlement();
-            let error = publisher
-                .publish_deal_settlement(&settlement, &encoded)
-                .expect_err("ambiguous checkpoint CAS response must surface");
-            assert!(error.to_string().contains("compare-and-swap failed"));
-        }
-        assert!(
-            checkpoint_store
-                .load(GovernanceDagSealedStateSlot::ProducerPublishIntent)
-                .expect("load retained producer intent")
-                .is_some()
-        );
-        fs::remove_dir_all(
-            temp.path()
-                .join(GOVERNANCE_RUNTIME_DAG_PRODUCER_STAGING_DIR),
-        )
-        .expect("simulate loss of staging bytes after committed checkpoint CAS");
-
-        let publisher =
-            signed_runtime_publisher_with_store(temp.path(), Arc::clone(&checkpoint_store));
-        assert!(
-            checkpoint_store
-                .load(GovernanceDagSealedStateSlot::ProducerPublishIntent)
-                .expect("reload producer intent")
-                .is_none(),
-            "restart must authenticate the committed target and delete its retained intent"
-        );
-        let index = runtime_index(temp.path());
-        assert_eq!(
-            index.get("block_count").and_then(JsonValue::as_u64),
-            Some(1)
-        );
-        drop(publisher);
-    }
-
-    #[test]
-    fn runtime_dag_producer_bounds_accept_exact_limits_and_reject_successors() {
-        let mutable_limit = GOVERNANCE_MUTABLE_INDEX_MAX_BYTES;
-        let block_limit = GOVERNANCE_RUNTIME_DAG_BLOCK_MAX_BYTES;
-        validate_runtime_dag_producer_file_lengths(block_limit, mutable_limit, mutable_limit)
-            .expect("exact per-file limits are accepted");
-        assert!(
-            validate_runtime_dag_producer_file_lengths(block_limit + 1, 1, 1).is_err(),
-            "block limit + 1 must fail before sealing"
-        );
-        assert!(
-            validate_runtime_dag_producer_file_lengths(1, mutable_limit + 1, 1).is_err(),
-            "head limit + 1 must fail before sealing"
-        );
-        assert!(
-            validate_runtime_dag_producer_file_lengths(1, 1, mutable_limit + 1).is_err(),
-            "index limit + 1 must fail before sealing"
-        );
-        assert!(
-            GOVERNANCE_RUNTIME_DAG_BLOCK_MAX_BYTES
-                > GOVERNANCE_RUNTIME_DAG_SOURCE_PAYLOAD_MAX_BYTES
-        );
-        validate_runtime_dag_producer_entry_count(
-            GOVERNANCE_RUNTIME_DAG_ENTRY_HARD_CAP_V1,
-            u64::try_from(GOVERNANCE_RUNTIME_DAG_ENTRY_HARD_CAP_V1).expect("entry cap fits u64"),
-        )
-        .expect("exact entry cap is accepted");
-        assert!(
-            validate_runtime_dag_producer_entry_count(
-                GOVERNANCE_RUNTIME_DAG_ENTRY_HARD_CAP_V1 + 1,
-                u64::try_from(GOVERNANCE_RUNTIME_DAG_ENTRY_HARD_CAP_V1 + 1)
-                    .expect("entry cap successor fits u64"),
-            )
-            .is_err(),
-            "entry cap + 1 must fail before sealing"
-        );
-        let mut total = GOVERNANCE_RUNTIME_DAG_TOTAL_BYTES_HARD_CAP_V1 - 1;
-        add_runtime_dag_audit_bytes(&mut total, 1).expect("exact root byte cap is accepted");
-        assert!(
-            add_runtime_dag_audit_bytes(&mut total, 1).is_err(),
-            "root byte cap + 1 must fail before sealing"
-        );
-        assert_eq!(
-            governance_dag_sealed_state_payload_max_bytes_v1(
-                GovernanceDagSealedStateSlot::ProducerCheckpoint,
-            ),
-            64 * 1024
-        );
-        assert_eq!(
-            governance_dag_sealed_state_payload_max_bytes_v1(
-                GovernanceDagSealedStateSlot::ProducerPublishIntent,
-            ),
-            64 * 1024
-        );
-        assert_eq!(
-            governance_dag_sealed_state_payload_max_bytes_v1(
-                GovernanceDagSealedStateSlot::IpfsRequestReplay,
-            ),
-            256 * 1024
-        );
-        assert_eq!(
-            governance_dag_sealed_state_payload_max_bytes_v1(
-                GovernanceDagSealedStateSlot::SignedHeadRequestReplay,
-            ),
-            256 * 1024
-        );
-        assert!(
-            governance_dag_sealed_state_payload_max_bytes_v1(
-                GovernanceDagSealedStateSlot::ProducerPublishIntent,
-            ) < governance_dag_sealed_state_payload_max_bytes_v1(
-                GovernanceDagSealedStateSlot::PublishIntent,
-            ),
-            "the digest-only producer intent must retain its small independent ceiling"
-        );
-        assert!(
-            governance_dag_sealed_state_payload_max_bytes_v1(
-                GovernanceDagSealedStateSlot::ProducerCheckpoint,
-            ) < governance_dag_sealed_state_payload_max_bytes_v1(
-                GovernanceDagSealedStateSlot::Checkpoint,
-            ),
-            "the bounded producer checkpoint must retain its small independent ceiling"
-        );
-    }
-
-    #[test]
-    fn runtime_dag_producer_intent_is_digest_only_and_stage_tamper_fails_closed() {
-        let temp = tempdir().expect("tempdir");
-        let checkpoint_store = Arc::new(TestRuntimeDagCheckpointStore::default());
-        checkpoint_store
-            .fail_after_next_intent_cas
-            .store(true, Ordering::SeqCst);
-        {
-            let publisher =
-                signed_runtime_publisher_with_store(temp.path(), Arc::clone(&checkpoint_store));
-            let (settlement, encoded) = sample_settlement();
-            publisher
-                .publish_deal_settlement(&settlement, &encoded)
-                .expect_err("retain the digest-only producer intent");
-        }
-        let intent_record = checkpoint_store
-            .load(GovernanceDagSealedStateSlot::ProducerPublishIntent)
-            .expect("load retained producer intent")
-            .expect("producer intent exists");
-        assert!(
-            intent_record.payload.len()
-                <= governance_dag_sealed_state_payload_max_bytes_v1(
-                    GovernanceDagSealedStateSlot::ProducerPublishIntent,
-                )
-        );
-        let intent: RuntimeDagProducerPublishIntentV1 =
-            norito::decode_from_bytes(&intent_record.payload).expect("decode digest-only intent");
-        let root_guard = GovernanceFilesystemRootGuard::capture_writer(temp.path())
-            .expect("retain producer root");
-        let staged =
-            load_runtime_dag_producer_staged_transaction(temp.path(), &root_guard, &intent)
-                .expect("authenticate the durable staged transaction");
-        assert_eq!(
-            intent.index.byte_len,
-            u64::try_from(staged.index_bytes.len()).expect("staged index length fits u64")
-        );
-
-        let index_path = runtime_dag_producer_staging_paths(temp.path())[2].clone();
-        let mut substituted = staged.index_bytes;
-        substituted[0] ^= 0x80;
-        fs::write(&index_path, &substituted).expect("substitute staged index");
-        write_digest_sidecar(&root_guard, &index_path, &substituted)
-            .expect("refresh only the unauthenticated sidecar");
-
-        let error = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
-            .expect("reopen publisher root")
-            .with_qualified_runtime_dag_providers(
-                qualified_test_runtime_dag_signer(1, 0x31),
-                qualified_test_runtime_dag_checkpoint_store(Arc::clone(&checkpoint_store)),
-            )
-            .expect_err("staged index substitution must fail closed");
-        assert!(error.to_string().contains("staged index is substituted"));
-        assert!(
-            checkpoint_store
-                .load(GovernanceDagSealedStateSlot::ProducerPublishIntent)
-                .expect("reload retained producer intent")
-                .is_some(),
-            "a failed staged readback must not erase the recovery intent"
-        );
-    }
-
-    #[test]
-    fn runtime_dag_checkpoint_wrapper_rejects_oversized_producer_records() {
-        for slot in [
-            GovernanceDagSealedStateSlot::ProducerCheckpoint,
-            GovernanceDagSealedStateSlot::ProducerPublishIntent,
-        ] {
-            let checkpoint_store = Arc::new(TestRuntimeDagCheckpointStore::default());
-            let oversized_payload =
-                vec![0xA5; governance_dag_sealed_state_payload_max_bytes_v1(slot) + 1];
-            let record = GovernanceDagSealedStateRecord::new(slot, 1, oversized_payload);
-            let mut state = checkpoint_store
-                .state
-                .lock()
-                .expect("lock test checkpoint store");
-            state.records[TestRuntimeDagCheckpointStore::slot_index(slot)] = Some(record);
-            drop(state);
-            let qualified =
-                qualified_test_runtime_dag_checkpoint_store(Arc::clone(&checkpoint_store));
-            let error = qualified
-                .load(slot)
-                .expect_err("oversized producer record must fail before canonical decode");
-            assert!(error.to_string().contains("oversized record"));
-        }
-    }
-
-    #[test]
-    fn runtime_dag_staging_root_is_created_through_the_retained_root() {
-        let temp = tempdir().expect("tempdir");
-        let publisher =
-            FilesystemGovernancePublisher::try_new(temp.path().to_path_buf()).expect("publisher");
-        ensure_runtime_dag_producer_staging_root(temp.path(), publisher.root_guard())
-            .expect("create and synchronize the producer staging root");
-        publisher
-            .root_guard()
-            .rooted_directory()
-            .open_directory(OsStr::new(GOVERNANCE_RUNTIME_DAG_PRODUCER_STAGING_DIR))
-            .expect("staging root remains bound below the retained producer root");
-    }
-
-    #[test]
-    fn runtime_dag_payload_preflight_counts_without_allocating_dummy_envelopes() {
-        let (settlement, encoded) = sample_settlement();
-        let payload = GovernanceLogPayloadV1::DealSettlement(Box::new(settlement));
-
-        assert_eq!(
-            canonical_runtime_source_payload_len(&payload).expect("count canonical source"),
-            encoded.len()
-        );
-        preflight_runtime_signed_dag_payload(&payload, encoded.len())
-            .expect("small canonical payload fits every runtime DAG envelope");
-        assert!(
-            preflight_runtime_signed_dag_payload(&payload, encoded.len().saturating_add(1))
-                .is_err(),
-            "source-length substitution must fail before publication"
-        );
-    }
-
-    #[test]
-    fn runtime_dag_audit_rejects_substituted_generated_at_with_fresh_sidecar() {
-        let temp = tempdir().expect("tempdir");
-        let publisher = signed_runtime_publisher(temp.path());
-        let (settlement, encoded) = sample_settlement();
-        publisher
-            .publish_deal_settlement(&settlement, &encoded)
-            .expect("seed signed runtime DAG");
-        let index_path = temp.path().join(GOVERNANCE_RUNTIME_DAG_INDEX_FILE);
-        let mut index = runtime_index(temp.path());
-        let head_generated_at = index
-            .get("head_generated_at")
-            .and_then(JsonValue::as_u64)
-            .expect("head timestamp");
-        index.as_object_mut().expect("runtime index object").insert(
-            "generated_at".to_owned(),
-            JsonValue::from(head_generated_at.saturating_add(1)),
-        );
-        let bytes = json::to_json_pretty(&index)
-            .expect("encode tampered runtime index")
-            .into_bytes();
-        fs::write(&index_path, &bytes).expect("replace runtime index");
-        write_digest_sidecar(publisher.root_guard(), &index_path, &bytes)
-            .expect("replace index sidecar");
-
-        let error = validate_existing_runtime_dag_root(
-            temp.path(),
-            publisher
-                .runtime_dag_signer
-                .as_ref()
-                .expect("signed publisher"),
-            publisher
-                .runtime_dag_checkpoint_store
-                .as_ref()
-                .expect("signed publisher store"),
-        )
-        .expect_err("unchecked generated_at substitution must fail");
-        assert!(error.to_string().contains("index and signed head"));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn atomic_temp_recovery_deletes_the_exact_opened_windows_object() {
-        let temp = tempdir().expect("tempdir");
-        let target = temp.path().join(GOVERNANCE_RUNTIME_DAG_INDEX_FILE);
-        let stale = temp_path_for_atomic(&target, 42_000, 1);
-        fs::write(&stale, b"recover-exact-object").expect("seed matching crash temp");
-        let root_guard = GovernanceFilesystemRootGuard::capture_writer(temp.path())
-            .expect("retain Windows producer root");
-        remove_recoverable_atomic_temps_for_target(&root_guard, &target)
-            .expect("delete exact matching crash temp");
-        assert!(!stale.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn filesystem_publisher_temp_recovery_never_follows_substituted_parent() {
-        let temp = tempdir().expect("tempdir");
-        let checkpoint_store = Arc::new(TestRuntimeDagCheckpointStore::default());
-        checkpoint_store
-            .fail_after_next_intent_cas
-            .store(true, Ordering::SeqCst);
-        {
-            let publisher =
-                signed_runtime_publisher_with_store(temp.path(), Arc::clone(&checkpoint_store));
-            let (settlement, encoded) = sample_settlement();
-            publisher
-                .publish_deal_settlement(&settlement, &encoded)
-                .expect_err("retain sealed producer intent");
-        }
-        let intent_record = checkpoint_store
-            .load(GovernanceDagSealedStateSlot::ProducerPublishIntent)
-            .expect("load sealed producer intent")
-            .expect("producer intent exists");
-        let intent: RuntimeDagProducerPublishIntentV1 =
-            norito::decode_from_bytes(&intent_record.payload).expect("decode producer intent");
-        let block_path = runtime_dag_producer_block_path_from_intent(temp.path(), &intent)
-            .expect("resolve block path");
-        let outside = temp.path().join("outside-runtime");
-        let outside_blocks = outside.join(GOVERNANCE_RUNTIME_DAG_BLOCKS_DIR);
-        fs::create_dir_all(&outside_blocks).expect("create outside blocks directory");
-        let outside_target = outside_blocks.join(
-            block_path
-                .file_name()
-                .expect("producer block has a file name"),
-        );
-        let outside_temp = temp_path_for_atomic(&outside_target, 41_000, 9);
-        fs::write(&outside_temp, b"must-remain-outside").expect("seed outside temp");
-        std::os::unix::fs::symlink(&outside, temp.path().join(GOVERNANCE_RUNTIME_DAG_DIR))
-            .expect("substitute runtime parent");
-
-        let error = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
-            .expect("reopen publisher root")
-            .with_qualified_runtime_dag_providers(
-                qualified_test_runtime_dag_signer(1, 0x31),
-                qualified_test_runtime_dag_checkpoint_store(checkpoint_store),
-            )
-            .expect_err("substituted parent must fail closed");
-        assert!(
-            error.to_string().contains("symlink") || error.to_string().contains("real directory")
-        );
-        assert_eq!(
-            fs::read(&outside_temp).expect("outside temp remains"),
-            b"must-remain-outside"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn filesystem_publisher_root_lock_rejects_symlink() {
-        let temp = tempdir().expect("tempdir");
-        let target = temp.path().join("lock-target");
-        fs::write(&target, b"must remain untouched").expect("write lock target");
-        std::os::unix::fs::symlink(&target, temp.path().join(GOVERNANCE_PUBLISHER_LOCK_FILE))
-            .expect("create publisher lock symlink");
-
-        let error = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
-            .expect_err("publisher lock symlink must fail closed");
-        assert!(error.to_string().contains("must not be a symlink"));
-        assert_eq!(
-            fs::read(&target).expect("read lock target"),
-            b"must remain untouched"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn filesystem_publisher_root_lock_rejects_hard_link() {
-        let temp = tempdir().expect("tempdir");
-        let target = temp.path().join("lock-target");
-        fs::write(&target, b"must remain untouched").expect("write lock target");
-        fs::hard_link(&target, temp.path().join(GOVERNANCE_PUBLISHER_LOCK_FILE))
-            .expect("create publisher lock hard link");
-
-        let error = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
-            .expect_err("publisher lock hard link must fail closed");
-        assert!(error.to_string().contains("exactly one hard link"));
-        assert_eq!(
-            fs::read(&target).expect("read lock target"),
-            b"must remain untouched"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn governance_directory_policy_enforces_role_owner_and_sticky_ancestor_matrix() {
-        let effective_uid = 42;
-        let producer_uid = 77;
-        let unrelated_uid = 99;
-
-        assert!(governance_directory_policy_accepts(
-            effective_uid,
-            0o755,
-            true,
-            effective_uid,
-            effective_uid,
-            true,
-        ));
-        assert!(!governance_directory_policy_accepts(
-            0,
-            0o755,
-            true,
-            effective_uid,
-            effective_uid,
-            true,
-        ));
-        assert!(!governance_directory_policy_accepts(
-            effective_uid,
-            0o1777,
-            true,
-            effective_uid,
-            effective_uid,
-            true,
-        ));
-        assert!(governance_directory_policy_accepts(
-            producer_uid,
-            0o755,
-            true,
-            effective_uid,
-            producer_uid,
-            false,
-        ));
-        assert!(!governance_directory_policy_accepts(
-            effective_uid,
-            0o755,
-            true,
-            effective_uid,
-            producer_uid,
-            false,
-        ));
-
-        for owner in [0, effective_uid, producer_uid] {
-            assert!(governance_directory_policy_accepts(
-                owner,
-                0o755,
-                false,
-                effective_uid,
-                producer_uid,
-                false,
-            ));
-        }
-        assert!(governance_directory_policy_accepts(
-            0,
-            0o1777,
-            false,
-            effective_uid,
-            producer_uid,
-            false,
-        ));
-        assert!(!governance_directory_policy_accepts(
-            unrelated_uid,
-            0o1777,
-            false,
-            effective_uid,
-            producer_uid,
-            false,
-        ));
-        assert!(!governance_directory_policy_accepts(
-            effective_uid,
-            0o775,
-            false,
-            effective_uid,
-            producer_uid,
-            false,
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn governance_root_guard_accepts_exact_canonical_root_and_trusted_sticky_parent() {
-        let temp = tempdir().expect("canonical tempdir");
-        let writer_guard = GovernanceFilesystemRootGuard::capture_writer(temp.path())
-            .expect("canonical writer root");
-        let source_guard = GovernanceFilesystemRootGuard::capture_source(temp.path())
-            .expect("canonical source root");
-        assert_eq!(writer_guard.root(), temp.path());
-        assert_eq!(source_guard.root(), temp.path());
-        writer_guard
-            .revalidate()
-            .expect("writer root remains pinned");
-        source_guard
-            .revalidate()
-            .expect("source root remains pinned");
-
-        let sticky = temp.path().join("sticky-parent");
-        fs::create_dir(&sticky).expect("create sticky parent");
-        fs::set_permissions(&sticky, fs::Permissions::from_mode(0o1777))
-            .expect("set sticky-parent mode");
-        let child = sticky.join("writer-root");
-        fs::create_dir(&child).expect("create writer root");
-        fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).expect("secure writer root");
-        GovernanceFilesystemRootGuard::capture_writer(&child)
-            .expect("trusted sticky ancestor is accepted")
-            .revalidate()
-            .expect("sticky-root identity remains pinned");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn governance_root_guard_rejects_descriptor_bound_acl_mutation_grant() {
-        let temp = tempdir().expect("canonical tempdir");
-        let status = std::process::Command::new("chmod")
-            .args(["+a", "everyone allow add_file"])
-            .arg(temp.path())
-            .status()
-            .expect("install macOS ACL mutation grant");
-        assert!(status.success(), "install macOS ACL mutation grant");
-        let result = GovernanceFilesystemRootGuard::capture_writer(temp.path());
-        let cleanup = std::process::Command::new("chmod")
-            .arg("-RN")
-            .arg(temp.path())
-            .status()
-            .expect("remove macOS ACL mutation grant");
-        assert!(cleanup.success(), "remove macOS ACL mutation grant");
-        let error = result.expect_err("ACL mutation grant must fail root capture");
-        assert!(
-            error.to_string().contains("ACL mutation grant"),
-            "unexpected ACL rejection: {error}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn governance_root_guard_rejects_lexical_symlink_ancestor() {
-        let temp = tempdir().expect("canonical tempdir");
-        let real_parent = temp.path().join("real-parent");
-        let real_root = real_parent.join("producer");
-        fs::create_dir_all(&real_root).expect("create real producer root");
-        let linked_parent = temp.path().join("linked-parent");
-        std::os::unix::fs::symlink(&real_parent, &linked_parent)
-            .expect("create lexical ancestor symlink");
-
-        let error = GovernanceFilesystemRootGuard::capture_writer(&linked_parent.join("producer"))
-            .expect_err("lexical symlink ancestor must fail closed");
-        assert!(
-            error.to_string().contains("canonical")
-                || error.to_string().contains("symlink")
-                || error.to_string().contains("real directory"),
-            "unexpected lexical-symlink error: {error}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn filesystem_publisher_rejects_root_mode_drift_before_publication() {
-        let temp = tempdir().expect("canonical tempdir");
-        let publisher =
-            FilesystemGovernancePublisher::try_new(temp.path().to_path_buf()).expect("publisher");
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o777))
-            .expect("make root unsafe");
-        let (settlement, encoded) = sample_settlement();
-        let error = publisher
-            .publish_deal_settlement(&settlement, &encoded)
-            .expect_err("unsafe root mode must fail before publication");
-        assert!(
-            error.to_string().contains("mode")
-                || error.to_string().contains("group/world writable"),
-            "unexpected mode-drift error: {error}"
-        );
-        assert!(!temp.path().join("settlements").exists());
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))
-            .expect("restore root mode for cleanup");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn filesystem_publisher_rejects_root_rename_replacement_without_touching_replacement() {
-        let temp = tempdir().expect("canonical tempdir");
-        let root = temp.path().join("producer");
-        fs::create_dir(&root).expect("create producer root");
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
-            .expect("secure producer root");
-        let publisher = FilesystemGovernancePublisher::try_new(root.clone()).expect("publisher");
-        let detached = temp.path().join("producer.detached");
-        fs::rename(&root, &detached).expect("detach pinned producer root");
-        fs::create_dir(&root).expect("create replacement producer root");
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
-            .expect("secure replacement root");
-        let marker = root.join("must-remain");
-        fs::write(&marker, b"replacement").expect("seed replacement marker");
-
-        let (settlement, encoded) = sample_settlement();
-        let error = publisher
-            .publish_deal_settlement(&settlement, &encoded)
-            .expect_err("root replacement must fail before publication");
-        assert!(
-            error.to_string().contains("identity") || error.to_string().contains("changed"),
-            "unexpected root-replacement error: {error}"
-        );
-        assert_eq!(
-            fs::read(&marker).expect("replacement marker remains"),
-            b"replacement"
-        );
-        assert!(!root.join("settlements").exists());
-        assert!(!detached.join("settlements").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn filesystem_publisher_rejects_ancestor_replacement_and_symlink_without_writing_target() {
-        let temp = tempdir().expect("canonical tempdir");
-        let ancestor = temp.path().join("ancestor");
-        let root = ancestor.join("producer");
-        fs::create_dir_all(&root).expect("create producer root");
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
-            .expect("secure producer root");
-        let publisher = FilesystemGovernancePublisher::try_new(root.clone()).expect("publisher");
-        let detached = temp.path().join("ancestor.detached");
-        fs::rename(&ancestor, &detached).expect("detach pinned ancestor");
-        fs::create_dir(&ancestor).expect("create replacement ancestor");
-        std::os::unix::fs::symlink(detached.join("producer"), &root)
-            .expect("substitute producer root symlink");
-        let marker = detached.join("producer").join("must-remain");
-        fs::write(&marker, b"detached").expect("seed detached marker");
-
-        let (settlement, encoded) = sample_settlement();
-        let error = publisher
-            .publish_deal_settlement(&settlement, &encoded)
-            .expect_err("ancestor replacement must fail before publication");
-        assert!(
-            error.to_string().contains("identity")
-                || error.to_string().contains("changed")
-                || error.to_string().contains("real directory"),
-            "unexpected ancestor-replacement error: {error}"
-        );
-        assert_eq!(
-            fs::read(&marker).expect("detached marker remains"),
-            b"detached"
-        );
-        assert!(!detached.join("producer/settlements").exists());
-    }
-
-    #[test]
-    fn runtime_dag_signer_rejects_invalid_handle_and_oversized_identity() {
-        let peer_id = b"12D3KooWRuntimeDagPublisher".to_vec();
-        let signer = Arc::new(TestRuntimeDagSigner::new(
-            "pkcs11:governance-dag:primary",
-            &peer_id,
-            0x31,
-        ));
-        let public_key = signer.public_key();
-
-        validate_runtime_handle(
-            "pkcs11:prod/governance-dag.primary-v1_slot-a",
-            "governance runtime DAG signer",
-        )
-        .expect("canonical production runtime handle");
-        for handle in [
-            "contains whitespace",
-            "https://operator:secret@governance-signer",
-            "https://governance-signer/path?credential=secret",
-            "https://governance-signer/path#fragment",
-            "pkcs11:prod/%67overnance-signer",
-            "pkcs11:prod\\governance-signer",
-        ] {
-            let error = GovernanceRuntimeDagSigner::try_new(
-                handle.to_owned(),
-                peer_id.clone(),
-                public_key,
-                test_runtime_dag_signer_qualification(),
-                signer.clone(),
-            )
-            .expect_err("forbidden runtime-handle character must fail closed");
-            assert!(error.to_string().contains("canonical credential-free"));
-        }
-
-        let error = GovernanceRuntimeDagSigner::try_new(
-            signer.handle().to_owned(),
-            vec![0x41; GOVERNANCE_DAG_PUBLISHER_PEER_ID_MAX_BYTES_V1 + 1],
-            public_key,
-            test_runtime_dag_signer_qualification(),
-            signer,
-        )
-        .expect_err("oversized governance publisher identity must fail closed");
-        assert!(
-            error
-                .to_string()
-                .contains("publisher peer id exceeds 128 bytes")
-        );
-    }
-
-    #[test]
-    fn runtime_dag_signer_rejects_test_marked_stale_and_drifting_provider() {
-        let peer_id = b"12D3KooWRuntimeDagPublisher".to_vec();
-        let signer = Arc::new(TestRuntimeDagSigner::new(
-            "pkcs11:governance-dag:primary",
-            &peer_id,
-            0x31,
-        ));
-        let error = GovernanceRuntimeDagSigner::try_new(
-            "pkcs11:governance-dag:test".to_owned(),
-            peer_id.clone(),
-            signer.public_key(),
-            test_runtime_dag_signer_qualification(),
-            signer,
-        )
-        .expect_err("test-marked configured handle must fail closed");
-        assert!(error.to_string().contains("test-marked"));
-
-        let mut stale = TestRuntimeDagSigner::new("pkcs11:governance-dag:primary", &peer_id, 0x31);
-        stale.qualification_error = Some("hsm_token=must-never-escape".to_owned());
-        let stale = Arc::new(stale);
-        let error = GovernanceRuntimeDagSigner::try_new(
-            stale.handle().to_owned(),
-            peer_id.clone(),
-            stale.public_key(),
-            test_runtime_dag_signer_qualification(),
-            stale,
-        )
-        .expect_err("stale provider must fail startup qualification");
-        assert!(error.to_string().contains("stale"));
-        assert!(!error.to_string().contains("must-never-escape"));
-
-        let invalid = Arc::new(TestRuntimeDagSigner::new(
-            "pkcs11:governance-dag:primary",
-            &peer_id,
-            0x31,
-        ));
-        invalid.qualification_revision.store(0, Ordering::SeqCst);
-        let error = GovernanceRuntimeDagSigner::try_new(
-            invalid.handle().to_owned(),
-            peer_id.clone(),
-            invalid.public_key(),
-            test_runtime_dag_signer_qualification(),
-            invalid,
-        )
-        .expect_err("zero provider revision must fail startup qualification");
-        assert!(error.to_string().contains("invalid policy qualification"));
-
-        for expected_qualification in [
-            GovernanceDagRuntimeProviderQualificationV1::new(
-                2,
-                TEST_RUNTIME_DAG_SIGNER_POLICY_DIGEST,
-            ),
-            GovernanceDagRuntimeProviderQualificationV1::new(1, [0x72; 32]),
-        ] {
-            let substituted = Arc::new(TestRuntimeDagSigner::new(
-                "pkcs11:governance-dag:primary",
-                &peer_id,
-                0x31,
-            ));
-            let error = GovernanceRuntimeDagSigner::try_new(
-                substituted.handle().to_owned(),
-                peer_id.clone(),
-                substituted.public_key(),
-                expected_qualification,
-                substituted,
-            )
-            .expect_err("substituted configured qualification must fail startup");
-            assert!(
-                error
-                    .to_string()
-                    .contains("does not match configured revision and digest")
-            );
-        }
-
-        let drifting = Arc::new(TestRuntimeDagSigner::new(
-            "pkcs11:governance-dag:primary",
-            &peer_id,
-            0x31,
-        ));
-        drifting
-            .drift_on_second_qualification_read
-            .store(true, Ordering::SeqCst);
-        let error = GovernanceRuntimeDagSigner::try_new(
-            drifting.handle().to_owned(),
-            peer_id.clone(),
-            drifting.public_key(),
-            test_runtime_dag_signer_qualification(),
-            drifting,
-        )
-        .expect_err("qualification drift on the second startup read must fail closed");
-        assert!(
-            error
-                .to_string()
-                .contains("policy changed during startup qualification")
-        );
-
-        let signer = Arc::new(TestRuntimeDagSigner::new(
-            "pkcs11:governance-dag:primary",
-            &peer_id,
-            0x31,
-        ));
-        let wrapped = GovernanceRuntimeDagSigner::try_new(
-            signer.handle().to_owned(),
-            peer_id,
-            signer.public_key(),
-            test_runtime_dag_signer_qualification(),
-            signer.clone(),
-        )
-        .expect("qualify stable signer");
-        signer.qualification_revision.store(2, Ordering::SeqCst);
-        let error = wrapped
-            .sign(b"canonical governance payload")
-            .expect_err("provider policy drift must fail closed");
-        assert!(error.to_string().contains("policy changed"));
-
-        let signer = Arc::new(TestRuntimeDagSigner::new(
-            "pkcs11:governance-dag:primary",
-            b"12D3KooWRuntimeDagPublisher",
-            0x31,
-        ));
-        let wrapped = GovernanceRuntimeDagSigner::try_new(
-            signer.handle().to_owned(),
-            signer.publisher_peer_id().to_vec(),
-            signer.public_key(),
-            test_runtime_dag_signer_qualification(),
-            signer.clone(),
-        )
-        .expect("qualify stable signer");
-        signer.drift_during_sign.store(true, Ordering::SeqCst);
-        let error = wrapped
-            .sign(b"canonical governance payload")
-            .expect_err("provider policy drift during signing must discard the signature");
-        assert!(error.to_string().contains("policy changed"));
-    }
-
-    #[test]
-    fn runtime_dag_signer_rejects_handle_peer_and_public_key_mismatch() {
-        let peer_id = b"12D3KooWRuntimeDagPublisher".to_vec();
-        let signer = Arc::new(TestRuntimeDagSigner::new(
-            "pkcs11:governance-dag:primary",
-            &peer_id,
-            0x31,
-        ));
-        let public_key = signer.public_key();
-        let mismatched_public_key =
-            TestRuntimeDagSigner::new("pkcs11:governance-dag:primary", &peer_id, 0x32).public_key();
-
-        for (handle, peer, key, expected) in [
-            (
-                "pkcs11:governance-dag:other",
-                peer_id.clone(),
-                public_key,
-                "handle does not match",
-            ),
-            (
-                signer.handle(),
-                b"12D3KooWOtherPublisher".to_vec(),
-                public_key,
-                "publisher identity does not match",
-            ),
-            (
-                signer.handle(),
-                peer_id.clone(),
-                mismatched_public_key,
-                "public key does not match",
-            ),
-        ] {
-            let error = GovernanceRuntimeDagSigner::try_new(
-                handle.to_owned(),
-                peer,
-                key,
-                test_runtime_dag_signer_qualification(),
-                signer.clone(),
-            )
-            .expect_err("mismatched runtime signer must fail closed");
-            assert!(error.to_string().contains(expected), "{error}");
-        }
-    }
-
-    #[test]
-    fn runtime_dag_signer_rejects_malformed_and_weak_ed25519_keys() {
-        let peer_id = b"12D3KooWRuntimeDagPublisher".to_vec();
-        for (public_key, expected) in [
-            ([0xFF; 32], "not canonical Ed25519"),
-            (
-                {
-                    let mut identity = [0_u8; 32];
-                    identity[0] = 1;
-                    identity
-                },
-                "non-canonical or weak",
-            ),
-        ] {
-            let mut signer =
-                TestRuntimeDagSigner::new("pkcs11:governance-dag:primary", &peer_id, 0x31);
-            signer.public_key_override = Some(public_key);
-            let signer = Arc::new(signer);
-            let error = GovernanceRuntimeDagSigner::try_new(
-                signer.handle().to_owned(),
-                peer_id.clone(),
-                public_key,
-                test_runtime_dag_signer_qualification(),
-                signer,
-            )
-            .expect_err("malformed or weak Ed25519 key must fail during provider binding");
-            assert!(error.to_string().contains(expected), "{error}");
-        }
-    }
-
-    #[test]
-    fn runtime_dag_signer_redacts_provider_error_and_rejects_wrong_signature() {
-        let peer_id = b"12D3KooWRuntimeDagPublisher".to_vec();
-        let mut refusing =
-            TestRuntimeDagSigner::new("pkcs11:governance-dag:primary", &peer_id, 0x31);
-        refusing.refuse_with = Some("bearer=must-never-escape".to_owned());
-        let refusing = Arc::new(refusing);
-        let wrapped = GovernanceRuntimeDagSigner::try_new(
-            refusing.handle().to_owned(),
-            peer_id.clone(),
-            refusing.public_key(),
-            test_runtime_dag_signer_qualification(),
-            refusing,
-        )
-        .expect("bind refusing test provider");
-        let error = wrapped
-            .sign(b"canonical governance payload")
-            .expect_err("provider outage must fail closed");
-        assert!(error.to_string().contains("refused"));
-        assert!(!error.to_string().contains("must-never-escape"));
-
-        let mut corrupt =
-            TestRuntimeDagSigner::new("pkcs11:governance-dag:primary", &peer_id, 0x31);
-        corrupt.corrupt_signature = true;
-        let corrupt = Arc::new(corrupt);
-        let wrapped = GovernanceRuntimeDagSigner::try_new(
-            corrupt.handle().to_owned(),
-            peer_id,
-            corrupt.public_key(),
-            test_runtime_dag_signer_qualification(),
-            corrupt,
-        )
-        .expect("bind corrupt test provider");
-        let error = wrapped
-            .sign(b"canonical governance payload")
-            .expect_err("wrong signature must fail closed");
-        assert!(error.to_string().contains("another key or payload"));
-    }
-
-    #[test]
-    fn filesystem_publisher_serializes_concurrent_index_and_signed_head_updates() {
-        const PUBLICATION_COUNT: usize = 16;
-
-        let temp = tempdir().expect("tempdir");
-        let publisher = Arc::new(signed_runtime_publisher(temp.path()));
-        let (template, _) = sample_settlement();
-        let threads = (0..PUBLICATION_COUNT)
-            .map(|index| {
-                let publisher = Arc::clone(&publisher);
-                let mut settlement = template.clone();
-                let marker = u8::try_from(index + 1).expect("small publication count");
-                settlement.deal_id = [marker; 32];
-                settlement.ledger.deal_id = settlement.deal_id;
-                settlement.ledger.snapshot_id = settlement
-                    .ledger
-                    .derive_snapshot_id()
-                    .expect("reseal ledger snapshot");
-                settlement.settlement_id = settlement
-                    .derive_settlement_id()
-                    .expect("reseal settlement");
-                thread::spawn(move || {
-                    let encoded = norito::to_bytes(&settlement).expect("encode settlement");
-                    publisher
-                        .publish_deal_settlement(&settlement, &encoded)
-                        .expect("publish settlement concurrently");
-                })
-            })
-            .collect::<Vec<_>>();
-
-        for thread in threads {
-            thread.join().expect("publisher thread");
-        }
-
-        let publish_index: JsonValue = json::from_slice(
-            &fs::read(temp.path().join(GOVERNANCE_PUBLISH_INDEX_FILE))
-                .expect("publish index exists"),
-        )
-        .expect("publish index parses");
-        assert_eq!(
-            publish_index.get("entry_count").and_then(JsonValue::as_u64),
-            Some(PUBLICATION_COUNT as u64)
-        );
-        let entries = publish_index
-            .get("entries")
-            .and_then(JsonValue::as_array)
-            .expect("publish index entries");
-        assert_eq!(entries.len(), PUBLICATION_COUNT);
-        for (expected_position, entry) in entries.iter().enumerate() {
-            assert_eq!(
-                entry.get("position").and_then(JsonValue::as_u64),
-                Some(expected_position as u64)
-            );
-        }
-
-        let runtime_index = runtime_index(temp.path());
-        assert_eq!(
-            runtime_index.get("block_count").and_then(JsonValue::as_u64),
-            Some(PUBLICATION_COUNT as u64)
-        );
-        assert_eq!(
-            runtime_index
-                .get("blocks")
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(PUBLICATION_COUNT)
-        );
-    }
-
-    #[test]
-    fn filesystem_publisher_poisoned_transaction_lock_fails_before_writes() {
-        let temp = tempdir().expect("tempdir");
-        let publisher =
-            FilesystemGovernancePublisher::try_new(temp.path().to_path_buf()).expect("publisher");
-        let poisoned = catch_unwind(AssertUnwindSafe(|| {
-            let _guard = publisher
-                .publication_lock
-                .lock()
-                .expect("publication lock starts healthy");
-            panic!("poison publication transaction lock");
-        }));
-        assert!(poisoned.is_err());
-
-        let (settlement, encoded) = sample_settlement();
-        let error = publisher
-            .publish_deal_settlement(&settlement, &encoded)
-            .expect_err("poisoned publisher must fail closed");
-        assert!(error.to_string().contains("transaction lock is poisoned"));
-        assert!(
-            !temp.path().join("settlements").exists(),
-            "poison detection must happen before artifact writes"
-        );
-        assert!(
-            !temp.path().join(GOVERNANCE_PUBLISH_INDEX_FILE).exists(),
-            "poison detection must happen before index writes"
-        );
-    }
-
-    #[test]
-    fn filesystem_publisher_appends_signed_runtime_dag_for_supported_payloads() {
-        let temp = tempdir().expect("tempdir");
-        let publisher = signed_runtime_publisher(temp.path());
-        let (settlement, encoded) = sample_settlement();
-
-        publisher
-            .publish_deal_settlement(&settlement, &encoded)
-            .expect("publish settlement into runtime DAG");
-        publisher
-            .publish_deal_settlement(&settlement, &encoded)
-            .expect("duplicate publish is idempotent");
-        let index = runtime_index(temp.path());
-        assert_eq!(
-            index.get("block_count").and_then(JsonValue::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            index
-                .get("by_payload_kind")
-                .and_then(|value| value.get("deal_settlement"))
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(1)
-        );
-
-        let (snapshot, snapshot_encoded) = sample_reputation_snapshot();
-        publisher
-            .publish_reputation_snapshot(&snapshot, &snapshot_encoded)
-            .expect("publish reputation snapshot into runtime DAG");
-
-        let (finance_report, finance_encoded) = sample_appeal_finance_report();
-        publisher
-            .publish_appeal_finance_report(&finance_report, &finance_encoded)
-            .expect("publish appeal finance report into runtime DAG");
-
-        let (finance_rollup, rollup_encoded) = sample_appeal_finance_weekly_rollup();
-        publisher
-            .publish_appeal_finance_weekly_rollup(&finance_rollup, &rollup_encoded)
-            .expect("publish appeal finance weekly rollup into runtime DAG");
-
-        let (finance_receipt, receipt_encoded) = sample_appeal_finance_settlement_receipt();
-        publisher
-            .publish_appeal_finance_settlement_receipt(&finance_receipt, &receipt_encoded)
-            .expect("publish appeal finance settlement receipt into runtime DAG");
-
-        let (transparency_publication, transparency_encoded) =
-            sample_transparency_ledger_publication();
-        publisher
-            .publish_transparency_ledger_publication(
-                &transparency_publication,
-                &transparency_encoded,
-                None,
-            )
-            .expect("publish transparency ledger publication into runtime DAG");
-
-        let index = runtime_index(temp.path());
-        assert_eq!(
-            index.get("block_count").and_then(JsonValue::as_u64),
-            Some(6)
-        );
-        assert_eq!(
-            index
-                .get("by_payload_kind")
-                .and_then(|value| value.get("reputation_snapshot"))
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(1)
-        );
-        assert_eq!(
-            index
-                .get("by_payload_kind")
-                .and_then(|value| value.get("appeal_finance_report"))
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(1)
-        );
-        assert_eq!(
-            index
-                .get("by_payload_kind")
-                .and_then(|value| value.get("appeal_finance_weekly_rollup"))
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(1)
-        );
-        assert_eq!(
-            index
-                .get("by_payload_kind")
-                .and_then(|value| value.get("appeal_finance_settlement_receipt"))
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(1)
-        );
-        assert_eq!(
-            index
-                .get("by_payload_kind")
-                .and_then(|value| value.get("transparency_ledger_publication"))
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(1)
-        );
-
-        let head_bytes = fs::read(runtime_dag_head_path(temp.path())).expect("read runtime head");
-        let head: GovernanceDagHeadV1 =
-            norito::decode_from_bytes(&head_bytes).expect("decode runtime head");
-        let blocks = runtime_blocks_from_index(temp.path(), &index);
-        validate_governance_dag_head_against_chain_v1(&head, &blocks)
-            .expect("runtime head validates against signed blocks");
-        assert_eq!(blocks.len(), 6);
-        assert_eq!(blocks[0].sequence, 0);
-        assert_eq!(blocks[1].sequence, 1);
-        assert_eq!(blocks[2].sequence, 2);
-        assert_eq!(blocks[3].sequence, 3);
-        assert_eq!(blocks[4].sequence, 4);
-        assert_eq!(blocks[5].sequence, 5);
-        assert_eq!(blocks[1].prev_block_cid, Some(blocks[0].block_cid.clone()));
-        assert_eq!(blocks[2].prev_block_cid, Some(blocks[1].block_cid.clone()));
-        assert_eq!(blocks[3].prev_block_cid, Some(blocks[2].block_cid.clone()));
-        assert_eq!(blocks[4].prev_block_cid, Some(blocks[3].block_cid.clone()));
-        assert_eq!(blocks[5].prev_block_cid, Some(blocks[4].block_cid.clone()));
-        assert_eq!(
-            blocks[1].node.prev_cid,
-            Some(blocks[0].node.node_cid.clone())
-        );
-        assert_eq!(
-            blocks[2].node.prev_cid,
-            Some(blocks[1].node.node_cid.clone())
-        );
-        assert_eq!(
-            blocks[3].node.prev_cid,
-            Some(blocks[2].node.node_cid.clone())
-        );
-        assert_eq!(
-            blocks[4].node.prev_cid,
-            Some(blocks[3].node.node_cid.clone())
-        );
-        assert_eq!(
-            blocks[5].node.prev_cid,
-            Some(blocks[4].node.node_cid.clone())
-        );
-        match &blocks[0].node.payload {
-            GovernanceLogPayloadV1::DealSettlement(value) => {
-                assert_eq!(value.deal_id, settlement.deal_id);
-            }
-            other => panic!("unexpected first runtime DAG payload: {other:?}"),
-        }
-        match &blocks[1].node.payload {
-            GovernanceLogPayloadV1::SignedReputationSnapshot(value) => {
-                assert_eq!(value.snapshot.snapshot_id, snapshot.snapshot.snapshot_id);
-            }
-            other => panic!("unexpected second runtime DAG payload: {other:?}"),
-        }
-        match &blocks[2].node.payload {
-            GovernanceLogPayloadV1::AppealFinanceReport(value) => {
-                assert_eq!(value.report_id, finance_report.report_id);
-                assert_eq!(value.case_id, finance_report.case_id);
-            }
-            other => panic!("unexpected third runtime DAG payload: {other:?}"),
-        }
-        match &blocks[3].node.payload {
-            GovernanceLogPayloadV1::AppealFinanceWeeklyRollup(value) => {
-                assert_eq!(value.cycle, finance_rollup.cycle);
-                assert_eq!(value.report_count, finance_rollup.report_count);
-                assert_eq!(value.total_deposit_xor, finance_rollup.total_deposit_xor);
-            }
-            other => panic!("unexpected fourth runtime DAG payload: {other:?}"),
-        }
-        match &blocks[4].node.payload {
-            GovernanceLogPayloadV1::AppealFinanceSettlementReceipt(value) => {
-                assert_eq!(value.receipt_id, finance_receipt.receipt_id);
-                assert_eq!(value.tx_hash_hex, finance_receipt.tx_hash_hex);
-                assert_eq!(
-                    value.reconciliation_digest_hex,
-                    finance_receipt.reconciliation_digest_hex
-                );
-            }
-            other => panic!("unexpected fifth runtime DAG payload: {other:?}"),
-        }
-        match &blocks[5].node.payload {
-            GovernanceLogPayloadV1::ExternalPayload(value) => {
-                assert_eq!(value.payload_kind, "transparency_ledger_publication");
-                assert_eq!(
-                    value.payload_version,
-                    MODERATION_LEDGER_PUBLICATION_VERSION_V1
-                );
-                assert_eq!(
-                    value.encoded_blake3,
-                    *blake3::hash(&transparency_encoded).as_bytes()
-                );
-                assert_eq!(value.encoded_len, transparency_encoded.len() as u64);
-                assert_eq!(value.encoded_payload, transparency_encoded);
-                assert_eq!(
-                    value
-                        .metadata
-                        .iter()
-                        .map(|item| item.key.as_str())
-                        .collect::<Vec<_>>(),
-                    vec![
-                        "block_hash_hex",
-                        "cycle_id_hex",
-                        "entry_count",
-                        "entry_root_hex",
-                        "publication_hash_hex"
-                    ]
-                );
-            }
-            other => panic!("unexpected sixth runtime DAG payload: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn filesystem_publisher_keeps_full_history_and_signs_checkpoint_window_with_one_identity() {
-        let temp = tempdir().expect("tempdir");
-        let publisher = signed_runtime_publisher(temp.path());
-        let (template, _) = sample_settlement();
-
-        for marker in 1_u8..=GOVERNANCE_DAG_CHECKPOINT_WINDOW_BLOCKS_V1 as u8 {
-            let mut settlement = template.clone();
-            settlement.deal_id = [marker; 32];
-            settlement.ledger.deal_id = settlement.deal_id;
-            settlement.ledger.snapshot_id = settlement
-                .ledger
-                .derive_snapshot_id()
-                .expect("reseal ledger snapshot");
-            settlement.settlement_id = settlement
-                .derive_settlement_id()
-                .expect("reseal settlement");
-            let encoded = norito::to_bytes(&settlement).expect("encode settlement");
-            publisher
-                .publish_deal_settlement(&settlement, &encoded)
-                .expect("publish settlement into runtime DAG");
-        }
-
-        let head_bytes = fs::read(runtime_dag_head_path(temp.path())).expect("read runtime head");
-        let head_at_window: GovernanceDagHeadV1 =
-            norito::decode_from_bytes(&head_bytes).expect("decode runtime head");
-        assert_eq!(
-            head_at_window.block_count,
-            GOVERNANCE_DAG_CHECKPOINT_WINDOW_BLOCKS_V1 as u64
-        );
-        assert_eq!(head_at_window.checkpoint_cid, None);
-
-        let mut settlement = template;
-        settlement.deal_id = [0xFF; 32];
-        settlement.ledger.deal_id = settlement.deal_id;
-        settlement.ledger.snapshot_id = settlement
-            .ledger
-            .derive_snapshot_id()
-            .expect("reseal ledger snapshot");
-        settlement.settlement_id = settlement
-            .derive_settlement_id()
-            .expect("reseal settlement");
-        let encoded = norito::to_bytes(&settlement).expect("encode settlement");
-        publisher
-            .publish_deal_settlement(&settlement, &encoded)
-            .expect("publish first checkpointed settlement");
-
-        let index = runtime_index(temp.path());
-        let blocks = runtime_blocks_from_index(temp.path(), &index);
-        assert_eq!(
-            blocks.len(),
-            GOVERNANCE_DAG_CHECKPOINT_WINDOW_BLOCKS_V1 + 1,
-            "checkpointing must not truncate the root history"
-        );
-        assert_eq!(blocks[0].sequence, 0);
-        assert_eq!(blocks[0].prev_block_cid, None);
-        assert_eq!(blocks[0].node.prev_cid, None);
-        for (position, pair) in blocks.windows(2).enumerate() {
-            assert_eq!(pair[1].sequence, (position + 1) as u64);
-            assert_eq!(pair[1].prev_block_cid, Some(pair[0].block_cid.clone()));
-            assert_eq!(pair[1].node.prev_cid, Some(pair[0].node.node_cid.clone()));
-        }
-
-        let head_bytes = fs::read(runtime_dag_head_path(temp.path())).expect("read runtime head");
-        let head: GovernanceDagHeadV1 =
-            norito::decode_from_bytes(&head_bytes).expect("decode runtime head");
-        assert_eq!(head.block_count, blocks.len() as u64);
-        assert_eq!(head.checkpoint_cid, Some(blocks[1].block_cid.clone()));
-        validate_governance_dag_head_against_chain_v1(&head, &blocks)
-            .expect("full root chain validates against checkpointed head");
-        validate_governance_dag_head_against_chain_v1(
-            &head,
-            &blocks[blocks.len() - GOVERNANCE_DAG_CHECKPOINT_WINDOW_BLOCKS_V1..],
-        )
-        .expect("canonical checkpoint tail validates against checkpointed head");
-
-        let governed_public_key = &head.head_signature.public_key;
-        assert_eq!(
-            head.head_signature.algorithm,
-            GovernanceSignatureAlgorithm::Ed25519
-        );
-        for block in &blocks {
-            assert_eq!(block.publisher_peer_id, head.publisher_peer_id);
-            assert_eq!(block.node.publisher_peer_id, head.publisher_peer_id);
-            assert_eq!(
-                block.block_signature.algorithm,
-                GovernanceSignatureAlgorithm::Ed25519
-            );
-            assert_eq!(
-                block.node.publisher_signature.algorithm,
-                GovernanceSignatureAlgorithm::Ed25519
-            );
-            assert_eq!(&block.block_signature.public_key, governed_public_key);
-            assert_eq!(
-                &block.node.publisher_signature.public_key,
-                governed_public_key
-            );
-        }
-    }
-
-    #[test]
-    fn filesystem_publisher_writes_moderation_ballot_event_files_and_runtime_dag() {
-        let temp = tempdir().expect("tempdir");
-        let publisher = signed_runtime_publisher(temp.path());
-        let (event, encoded) = sample_moderation_ballot_event();
-
-        publisher
-            .publish_moderation_ballot_event(&event, &encoded)
-            .expect("publish moderation ballot event");
-
-        let ballot_dir = temp
-            .path()
-            .join("moderation")
-            .join("ballots")
-            .join("case-42")
-            .join("round-1");
-        let mut encoded_files = fs::read_dir(&ballot_dir)
-            .expect("read moderation ballot dir")
-            .map(|entry| entry.expect("dir entry").path())
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("to"))
-            .collect::<Vec<_>>();
-        encoded_files.sort();
-        assert_eq!(encoded_files.len(), 1);
-        let bytes = fs::read(&encoded_files[0]).expect("read moderation event payload");
-        assert_eq!(bytes, encoded);
-        let decoded: SoraFsModerationBallotGovernanceEventV1 =
-            norito::decode_from_bytes(&bytes).expect("decode moderation event payload");
-        assert_eq!(decoded, event);
-        assert!(encoded_files[0].with_extension("json").exists());
-
-        let index_bytes =
-            fs::read(temp.path().join(GOVERNANCE_PUBLISH_INDEX_FILE)).expect("publish index");
-        let index: JsonValue = json::from_slice(&index_bytes).expect("publish index json");
-        assert_eq!(
-            index
-                .get("by_payload_kind")
-                .and_then(|value| value.get("moderation_ballot_event"))
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(1)
-        );
-
-        let runtime_index = runtime_index(temp.path());
-        assert_eq!(
-            runtime_index
-                .get("by_payload_kind")
-                .and_then(|value| value.get("moderation_ballot_event"))
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(1)
-        );
-        let head_bytes = fs::read(runtime_dag_head_path(temp.path())).expect("read runtime head");
-        let head: GovernanceDagHeadV1 =
-            norito::decode_from_bytes(&head_bytes).expect("decode runtime head");
-        let blocks = runtime_blocks_from_index(temp.path(), &runtime_index);
-        validate_governance_dag_head_against_chain_v1(&head, &blocks)
-            .expect("runtime head validates against signed blocks");
-        assert_eq!(blocks.len(), 1);
-        match &blocks[0].node.payload {
-            GovernanceLogPayloadV1::ModerationBallotEvent(value) => {
-                assert_eq!(value.case_id, event.case_id);
-                assert_eq!(value.round_id, event.round_id);
-                assert_eq!(value.kind, event.kind);
-            }
-            other => panic!("unexpected runtime DAG payload: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn fused_privacy_publisher_retries_the_exact_request_idempotently() {
-        let provider = Arc::new(TestFencedTransparencyPublisher::new());
-        let publisher = qualified_test_fenced_publisher(Arc::clone(&provider));
-        let request = sample_fenced_request(7, None);
-
-        let first = publisher
-            .compare_and_append_privacy_classified(&request)
-            .expect("first fused append");
-        let retried = publisher
-            .compare_and_append_privacy_classified(&request)
-            .expect("idempotent fused retry");
-
-        assert_eq!(retried, first);
-        assert_eq!(provider.append_count(), 1);
-        assert_eq!(provider.head(), Some(first.included_head()));
-    }
-
-    #[test]
-    fn fused_privacy_target_deduplicates_same_lease_before_fencing() {
-        let provider = Arc::new(TestFencedTransparencyPublisher::new());
-        let publisher = qualified_test_fenced_publisher(Arc::clone(&provider));
-        let first_request = sample_fenced_request(7, None);
-        let first = publisher
-            .compare_and_append_privacy_classified(&first_request)
-            .expect("first fused append");
-        let (publication, encoded) = sample_privacy_publication();
-        let same_lease_authorization =
-            sample_privacy_authorization(&publication, &encoded, first_request.fencing_token());
-        let same_lease_request = FencedPrivacyPublicationRequestV1::try_new(
-            same_lease_authorization,
-            &publication,
-            encoded,
-            Some(first.included_head()),
-            first.included_head().fencing_floor(),
-        )
-        .expect("same-lease lookup request remains structurally valid");
-
-        let duplicate = publisher
-            .compare_and_append_privacy_classified(&same_lease_request)
-            .expect("stable scope lookup precedes stale-fence rejection");
-
-        assert_eq!(
-            duplicate.disposition(),
-            FencedPrivacyPublicationDispositionV1::AlreadyIncluded
-        );
-        assert_eq!(duplicate.included_head(), first.included_head());
-        assert_eq!(duplicate.readback_head(), first.readback_head());
-        assert_eq!(provider.append_count(), 1);
-    }
-
-    #[test]
-    fn fused_privacy_target_rejects_conflicting_release_evidence_for_scope() {
-        let provider = Arc::new(TestFencedTransparencyPublisher::new());
-        let publisher = qualified_test_fenced_publisher(Arc::clone(&provider));
-        let first_request = sample_fenced_request(7, None);
-        let first = publisher
-            .compare_and_append_privacy_classified(&first_request)
-            .expect("first fused append");
-        let conflicting_spec = SamplePrivacyReleaseSpec {
-            release_record_digest: [0xB8; 32],
-            ..SamplePrivacyReleaseSpec::primary()
-        };
-        let (publication, encoded) = sample_privacy_publication();
-        let conflicting_authorization =
-            sample_privacy_authorization_for(conflicting_spec, &publication, &encoded, 8, None);
-        let conflicting_request = FencedPrivacyPublicationRequestV1::try_new(
-            conflicting_authorization,
-            &publication,
-            encoded,
-            Some(first.included_head()),
-            first.included_head().fencing_floor(),
-        )
-        .expect("conflicting stable-scope request");
-
-        let error = publisher
-            .compare_and_append_privacy_classified(&conflicting_request)
-            .expect_err("one release scope cannot change its release evidence");
-
-        assert!(
-            error
-                .error
-                .to_string()
-                .contains("identity conflicts with an existing publication")
-        );
-        assert!(!error.may_have_appended);
-        assert_eq!(provider.append_count(), 1);
-        assert_eq!(provider.head(), Some(first.included_head()));
-    }
-
-    #[test]
-    fn fenced_head_reader_qualification_rejects_substitution_staleness_and_test_markers() {
-        let target = Arc::new(TestFencedTransparencyPublisher::new());
-
-        let substituted = Arc::new(TestFencedTransparencyHeadReader::with_handle(
-            Arc::clone(&target),
-            "https-pinned:governance:fenced-privacy-head-secondary",
-        ));
-        let substituted: Arc<dyn FencedTransparencyAuthoritativeHeadReaderV1> = substituted;
-        let error = QualifiedFencedTransparencyHeadReaderV1::try_new(
-            TEST_FENCED_HEAD_READER_HANDLE.to_owned(),
-            test_fenced_head_reader_qualification(),
-            substituted,
-        )
-        .expect_err("substituted reader identity must fail");
-        assert!(error.to_string().contains("does not match configuration"));
-
-        let stale = test_fenced_head_reader(Arc::clone(&target));
-        stale.set_revision(2);
-        let stale: Arc<dyn FencedTransparencyAuthoritativeHeadReaderV1> = stale;
-        let error = QualifiedFencedTransparencyHeadReaderV1::try_new(
-            TEST_FENCED_HEAD_READER_HANDLE.to_owned(),
-            test_fenced_head_reader_qualification(),
-            stale,
-        )
-        .expect_err("stale reader policy must fail");
-        assert!(error.to_string().contains("does not match configuration"));
-
-        let test_marked_handle = "https-pinned:governance:fenced-privacy-head-test";
-        let test_marked = Arc::new(TestFencedTransparencyHeadReader::with_handle(
-            target,
-            test_marked_handle,
-        ));
-        let test_marked: Arc<dyn FencedTransparencyAuthoritativeHeadReaderV1> = test_marked;
-        let error = QualifiedFencedTransparencyHeadReaderV1::try_new(
-            test_marked_handle.to_owned(),
-            test_fenced_head_reader_qualification(),
-            test_marked,
-        )
-        .expect_err("test-marked reader must fail");
-        assert!(error.to_string().contains("test-marked"));
-    }
-
-    #[test]
-    fn fused_writer_and_head_reader_require_one_exact_runtime_binding() {
-        let target = Arc::new(TestFencedTransparencyPublisher::new());
-        let writer = qualified_test_fenced_publisher(Arc::clone(&target));
-        let cases = [
-            (
-                "hsm:governance:fenced-privacy-secondary",
-                GovernanceDagRuntimeProviderQualificationV1::new(
-                    1,
-                    TEST_FENCED_PUBLISHER_POLICY_DIGEST,
-                ),
-            ),
-            (
-                TEST_FENCED_PUBLISHER_HANDLE,
-                GovernanceDagRuntimeProviderQualificationV1::new(
-                    2,
-                    TEST_FENCED_PUBLISHER_POLICY_DIGEST,
-                ),
-            ),
-            (
-                TEST_FENCED_PUBLISHER_HANDLE,
-                GovernanceDagRuntimeProviderQualificationV1::new(1, [0x74; 32]),
-            ),
-        ];
-
-        for (handle, qualification) in cases {
-            let reader = Arc::new(TestFencedTransparencyHeadReader::with_binding(
-                Arc::clone(&target),
-                handle,
-                qualification.revision,
-                qualification.policy_digest,
-            ));
-            let reader: Arc<dyn FencedTransparencyAuthoritativeHeadReaderV1> = reader;
-            let reader = QualifiedFencedTransparencyHeadReaderV1::try_new(
-                handle.to_owned(),
-                qualification,
-                reader,
-            )
-            .expect("independently qualify mismatched reader");
-            let error = ensure_fenced_privacy_runtime_bindings_match(&writer, &reader)
-                .expect_err("writer and reader binding mismatch must fail");
-            assert!(error.to_string().contains("one exact identity"));
-        }
-    }
-
-    #[test]
-    fn authenticated_head_bootstrap_rejects_read_failure_and_malformed_head_without_cache() {
-        let failed_root = tempdir().expect("failed root");
-        let failed_target = Arc::new(TestFencedTransparencyPublisher::new());
-        let failed_reader = test_fenced_head_reader(failed_target);
-        let qualified_failed_reader = qualified_test_fenced_head_reader(Arc::clone(&failed_reader));
-        failed_reader.set_fail_read(true);
-        let error = FilesystemGovernancePublisher::try_new(failed_root.path().to_path_buf())
-            .expect("failed publisher")
-            .with_qualified_fenced_privacy_head_reader(qualified_failed_reader)
-            .expect_err("failed authenticated read must abort bootstrap");
-        assert!(error.to_string().contains("failed authentication"));
-        assert!(!fenced_privacy_head_sync_path(failed_root.path()).exists());
-
-        let malformed_root = tempdir().expect("malformed root");
-        let malformed_target = Arc::new(TestFencedTransparencyPublisher::new());
-        let malformed_reader = test_fenced_head_reader(malformed_target);
-        malformed_reader.override_head(Some(FencedTransparencyTargetHeadV1 {
-            version: crate::FENCED_TRANSPARENCY_PUBLICATION_VERSION_V1,
-            generation: 0,
-            head_digest: [0xA1; 32],
-            fencing_floor: 1,
-        }));
-        let error = FilesystemGovernancePublisher::try_new(malformed_root.path().to_path_buf())
-            .expect("malformed publisher")
-            .with_qualified_fenced_privacy_head_reader(qualified_test_fenced_head_reader(
-                malformed_reader,
-            ))
-            .expect_err("malformed authoritative head must abort bootstrap");
-        assert!(error.to_string().contains("failed authentication"));
-        assert!(!fenced_privacy_head_sync_path(malformed_root.path()).exists());
-    }
-
-    #[test]
-    fn persisted_pending_and_head_sync_reject_qualified_target_rotation() {
-        let temp = tempdir().expect("tempdir");
-        let provider = Arc::new(TestFencedTransparencyPublisher::new());
-        let publisher = qualified_test_fenced_publisher(Arc::clone(&provider));
-        let reader =
-            qualified_test_fenced_head_reader(test_fenced_head_reader(Arc::clone(&provider)));
-        let (publication, encoded) = sample_privacy_publication();
-        let request = sample_fenced_request(7, None);
-        let mut pending = FencedPrivacyPendingRequestV1::from_request(&request, &publisher)
-            .expect("build pending request");
-        pending.target_handle = "hsm:governance:fenced-privacy-retired".to_owned();
-        write_fenced_privacy_pending_request(temp.path(), &pending)
-            .expect("persist old-target pending request");
-        let restored = read_fenced_privacy_pending_request(temp.path())
-            .expect("read pending request")
-            .expect("pending request exists");
-
-        let error = restored
-            .reconstruct_request(request.authorization(), &publication, &encoded, &publisher)
-            .expect_err("pending request must remain bound to its qualified target");
-        assert!(
-            error
-                .to_string()
-                .contains("belongs to a different qualified target")
-        );
-
-        let receipt = FencedPrivacyPublicationReceiptV1::from_verified_append(
-            &request,
-            TEST_FENCED_PUBLISHER_HANDLE,
-            test_fenced_publisher_qualification(),
-        )
-        .expect("build verified cache receipt");
-        let mut retired_cache = FencedPrivacyPublicationCacheV1::from_verified_receipt(
-            &request,
-            &receipt,
-            Some(receipt.included_head()),
-        )
-        .expect("build verified publication cache");
-        retired_cache.target_handle = "hsm:governance:fenced-privacy-retired".to_owned();
-        write_fenced_privacy_head_cache(temp.path(), &retired_cache)
-            .expect("persist retired target cache");
-        let error = synchronize_fenced_privacy_authoritative_head(temp.path(), &reader, None)
-            .expect_err("persisted publication cache must not rotate targets implicitly");
-        assert!(
-            error
-                .to_string()
-                .contains("publication cache belongs to a different qualified target")
-        );
-        fs::remove_file(fenced_privacy_head_cache_path(temp.path()))
-            .expect("remove retired cache before reader-binding check");
-
-        let retired_sync = FencedPrivacyAuthoritativeHeadSyncV1 {
-            version: GOVERNANCE_FENCED_PRIVACY_HEAD_SYNC_VERSION_V1,
-            reader_handle: "https-pinned:governance:fenced-privacy-retired".to_owned(),
-            reader_revision: 1,
-            reader_policy_digest: [0x73; 32],
-            authoritative_head: None,
-            ancestry_proof_digest: [0x74; 32],
-        };
-        write_fenced_privacy_head_sync(temp.path(), &retired_sync)
-            .expect("persist retired reader binding");
-        let error = synchronize_fenced_privacy_authoritative_head(temp.path(), &reader, None)
-            .expect_err("persisted reader binding must not rotate implicitly");
-        assert!(
-            error
-                .to_string()
-                .contains("belongs to a different qualified reader")
-        );
-        assert_eq!(provider.append_count(), 0);
-        assert!(provider.head().is_none());
-    }
-
-    #[test]
-    fn authenticated_head_sync_rejects_rollbacks_forks_and_stale_reader() {
-        let temp = tempdir().expect("tempdir");
-        let provider = Arc::new(TestFencedTransparencyPublisher::new());
-        let qualified_writer = qualified_test_fenced_publisher(Arc::clone(&provider));
-        let first_request = sample_fenced_request(7, None);
-        let first_receipt = qualified_writer
-            .compare_and_append_privacy_classified(&first_request)
-            .expect("seed first authoritative head");
-        let next_spec = SamplePrivacyReleaseSpec::next();
-        let (next_publication, next_encoded) = sample_privacy_publication_for(next_spec);
-        let next_authorization =
-            sample_privacy_authorization_for(next_spec, &next_publication, &next_encoded, 8, None);
-        let second_request = FencedPrivacyPublicationRequestV1::try_new(
-            next_authorization,
-            &next_publication,
-            next_encoded,
-            Some(first_receipt.included_head()),
-            first_receipt.included_head().fencing_floor(),
-        )
-        .expect("second distinct fenced privacy request");
-        let second_receipt = qualified_writer
-            .compare_and_append_privacy_classified(&second_request)
-            .expect("seed second authoritative head");
-        let authoritative_head = second_receipt.included_head();
-        let head_reader = test_fenced_head_reader(Arc::clone(&provider));
-        let publisher = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
-            .expect("publisher")
-            .with_qualified_fenced_privacy_publisher(qualified_writer)
-            .expect("attach fused publisher")
-            .with_qualified_fenced_privacy_head_reader(qualified_test_fenced_head_reader(
-                Arc::clone(&head_reader),
-            ))
-            .expect("bootstrap current authoritative head");
-        assert_eq!(
-            read_fenced_privacy_head_sync(temp.path())
-                .expect("read synchronized head")
-                .and_then(|sync| sync.authoritative_head),
-            Some(authoritative_head)
-        );
-        let (publication, encoded) = sample_privacy_publication();
-        let authorization = sample_privacy_authorization(&publication, &encoded, 9);
-
-        head_reader.override_head(Some(first_receipt.included_head()));
-        let error = publisher
-            .publish_transparency_ledger_publication(&publication, &encoded, Some(&authorization))
-            .expect_err("generation rollback must fail");
-        assert!(error.to_string().contains("failed authentication"));
-
-        head_reader.override_head(None);
-        let error = publisher
-            .publish_transparency_ledger_publication(&publication, &encoded, Some(&authorization))
-            .expect_err("genesis rollback must fail");
-        assert!(error.to_string().contains("failed authentication"));
-
-        head_reader.override_head(Some(
-            FencedTransparencyTargetHeadV1::try_new(
-                authoritative_head.generation(),
-                [0xA2; 32],
-                authoritative_head.fencing_floor(),
-            )
-            .expect("valid substituted head"),
-        ));
-        let error = publisher
-            .publish_transparency_ledger_publication(&publication, &encoded, Some(&authorization))
-            .expect_err("same-generation substitution must fail");
-        assert!(error.to_string().contains("failed authentication"));
-
-        head_reader.override_head(Some(
-            FencedTransparencyTargetHeadV1::try_new(
-                authoritative_head.generation() + 1,
-                [0xA3; 32],
-                authoritative_head.fencing_floor(),
-            )
-            .expect("structurally valid non-monotonic head"),
-        ));
-        let error = publisher
-            .publish_transparency_ledger_publication(&publication, &encoded, Some(&authorization))
-            .expect_err("unproven higher fork must fail");
-        assert!(error.to_string().contains("failed authentication"));
-
-        head_reader.override_head(Some(authoritative_head));
-        head_reader.set_revision(2);
-        let error = publisher
-            .publish_transparency_ledger_publication(&publication, &encoded, Some(&authorization))
-            .expect_err("stale reader qualification must fail");
-        assert!(error.to_string().contains("changed after qualification"));
-
-        assert_no_privacy_publication_side_effects(temp.path());
-        assert!(!fenced_privacy_pending_path(temp.path()).exists());
-        assert_eq!(
-            read_fenced_privacy_head_sync(temp.path())
-                .expect("read retained synchronized head")
-                .and_then(|sync| sync.authoritative_head),
-            Some(authoritative_head),
-            "rejected reads must not roll back the authenticated cache"
-        );
-    }
-
-    #[test]
-    fn authenticated_head_sync_rejects_publication_at_unrelated_valid_ancestor() {
-        let temp = tempdir().expect("tempdir");
-        let provider = Arc::new(TestFencedTransparencyPublisher::new());
-        let writer = qualified_test_fenced_publisher(Arc::clone(&provider));
-        let first_request = sample_fenced_request(7, None);
-        let first_receipt = writer
-            .compare_and_append_privacy_classified(&first_request)
-            .expect("seed first release");
-
-        let next_spec = SamplePrivacyReleaseSpec::next();
-        let (next_publication, next_encoded) = sample_privacy_publication_for(next_spec);
-        let next_authorization =
-            sample_privacy_authorization_for(next_spec, &next_publication, &next_encoded, 8, None);
-        let second_request = FencedPrivacyPublicationRequestV1::try_new(
-            next_authorization,
-            &next_publication,
-            next_encoded,
-            Some(first_receipt.included_head()),
-            first_receipt.included_head().fencing_floor(),
-        )
-        .expect("second release request");
-        let second_receipt = writer
-            .compare_and_append_privacy_classified(&second_request)
-            .expect("seed unrelated later release");
-
-        let (publication, encoded) = sample_privacy_publication();
-        let duplicate_authorization = sample_privacy_authorization(&publication, &encoded, 9);
-        let duplicate_request = FencedPrivacyPublicationRequestV1::try_new(
-            duplicate_authorization,
-            &publication,
-            encoded,
-            Some(second_receipt.included_head()),
-            second_receipt.included_head().fencing_floor(),
-        )
-        .expect("duplicate release lookup request");
-        let forged_receipt = FencedPrivacyPublicationReceiptV1::from_verified_existing(
-            &duplicate_request,
-            TEST_FENCED_PUBLISHER_HANDLE,
-            test_fenced_publisher_qualification(),
-            second_receipt.included_head(),
-            second_receipt.included_head(),
-        )
-        .expect("structurally valid receipt at an unrelated ancestor");
-        let reader =
-            qualified_test_fenced_head_reader(test_fenced_head_reader(Arc::clone(&provider)));
-
-        let error = synchronize_fenced_privacy_authoritative_head(
-            temp.path(),
-            &reader,
-            Some(&forged_receipt),
-        )
-        .expect_err("ancestry alone must not prove a different publication identity");
-
-        assert!(error.to_string().contains("failed authentication"));
-        assert!(!fenced_privacy_head_sync_path(temp.path()).exists());
-        assert_eq!(provider.append_count(), 2);
-        assert_ne!(
-            first_receipt.included_head(),
-            second_receipt.included_head()
-        );
-    }
-
-    #[test]
-    fn filesystem_privacy_publication_replays_cached_request_after_lease_rotation() {
-        let temp = tempdir().expect("tempdir");
-        let provider = Arc::new(TestFencedTransparencyPublisher::new());
-        let head_reader = test_fenced_head_reader(Arc::clone(&provider));
-        let publisher = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
-            .expect("publisher")
-            .with_qualified_fenced_privacy_publisher(qualified_test_fenced_publisher(Arc::clone(
-                &provider,
-            )))
-            .expect("attach fused publisher")
-            .with_qualified_fenced_privacy_head_reader(qualified_test_fenced_head_reader(
-                head_reader,
-            ))
-            .expect("attach authenticated head reader");
-        let (publication, encoded) = sample_privacy_publication();
-        let authorization = sample_privacy_authorization(&publication, &encoded, 8);
-        let rotated_authorization = sample_privacy_authorization(&publication, &encoded, 9);
-
-        publisher
-            .publish_transparency_ledger_publication(&publication, &encoded, Some(&authorization))
-            .expect("first filesystem publication");
-        let first_cache = read_fenced_privacy_head_cache(temp.path())
-            .expect("read first cache")
-            .expect("first cache exists");
-        publisher
-            .publish_transparency_ledger_publication(
-                &publication,
-                &encoded,
-                Some(&rotated_authorization),
-            )
-            .expect("filesystem exact retry after lease rotation");
-        let retry_cache = read_fenced_privacy_head_cache(temp.path())
-            .expect("read retry cache")
-            .expect("retry cache exists");
-
-        assert_eq!(retry_cache, first_cache);
-        assert_eq!(retry_cache.last_fencing_token, 8);
-        assert_eq!(retry_cache.authoritative_head.fencing_floor(), 8);
-        assert_eq!(provider.append_count(), 1);
-        assert_eq!(provider.head(), Some(retry_cache.authoritative_head));
-
-        let conflicting_spec = SamplePrivacyReleaseSpec {
-            release_record_digest: [0xB8; 32],
-            ..SamplePrivacyReleaseSpec::primary()
-        };
-        let conflicting_authorization =
-            sample_privacy_authorization_for(conflicting_spec, &publication, &encoded, 10, None);
-        let error = publisher
-            .publish_transparency_ledger_publication(
-                &publication,
-                &encoded,
-                Some(&conflicting_authorization),
-            )
-            .expect_err("cached payload must not mask conflicting release evidence");
-        assert!(
-            error
-                .to_string()
-                .contains("identity conflicts with an existing publication")
-        );
-        assert_eq!(provider.append_count(), 1);
-        assert!(!fenced_privacy_pending_path(temp.path()).exists());
-        assert_eq!(
-            read_fenced_privacy_head_cache(temp.path())
-                .expect("read cache after conflict")
-                .expect("cache survives conflict"),
-            first_cache
-        );
-    }
-
-    #[test]
-    fn filesystem_privacy_publication_without_fused_adapter_fails_before_side_effects() {
-        let temp = tempdir().expect("tempdir");
-        let publisher =
-            FilesystemGovernancePublisher::try_new(temp.path().to_path_buf()).expect("publisher");
-        let (publication, encoded) = sample_privacy_publication();
-        let authorization = sample_privacy_authorization(&publication, &encoded, 8);
-
-        let error = publisher
-            .publish_transparency_ledger_publication(&publication, &encoded, Some(&authorization))
-            .expect_err("privacy publication must require fused adapter");
-
-        assert!(
-            error
-                .to_string()
-                .contains("requires a qualified fused target publisher")
-        );
-        assert_no_privacy_publication_side_effects(temp.path());
-        assert!(!fenced_privacy_pending_path(temp.path()).exists());
-    }
-
-    #[test]
-    fn fresh_filesystem_root_without_authenticated_head_reader_fails_closed() {
-        let temp = tempdir().expect("tempdir");
-        let provider = Arc::new(TestFencedTransparencyPublisher::new());
-        let publisher = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
-            .expect("publisher")
-            .with_qualified_fenced_privacy_publisher(qualified_test_fenced_publisher(provider))
-            .expect("attach fused publisher");
-        let (publication, encoded) = sample_privacy_publication();
-        let authorization = sample_privacy_authorization(&publication, &encoded, 8);
-
-        let error = publisher
-            .publish_transparency_ledger_publication(&publication, &encoded, Some(&authorization))
-            .expect_err("fresh root must not infer authoritative genesis");
-
-        assert!(
-            error
-                .to_string()
-                .contains("requires a qualified authenticated authoritative-head reader")
-        );
-        assert_no_privacy_publication_side_effects(temp.path());
-        assert!(!fenced_privacy_head_sync_path(temp.path()).exists());
-        assert!(!fenced_privacy_pending_path(temp.path()).exists());
-    }
-
-    #[test]
-    fn filesystem_privacy_publication_rejects_substituted_receipt_before_side_effects() {
-        let temp = tempdir().expect("tempdir");
-        let provider = Arc::new(TestFencedTransparencyPublisher::new());
-        let head_reader = test_fenced_head_reader(Arc::clone(&provider));
-        provider.set_substitute_receipt(true);
-        let publisher = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
-            .expect("publisher")
-            .with_qualified_fenced_privacy_publisher(qualified_test_fenced_publisher(Arc::clone(
-                &provider,
-            )))
-            .expect("attach fused publisher")
-            .with_qualified_fenced_privacy_head_reader(qualified_test_fenced_head_reader(
-                head_reader,
-            ))
-            .expect("attach authenticated head reader");
-        let (publication, encoded) = sample_privacy_publication();
-        let authorization = sample_privacy_authorization(&publication, &encoded, 9);
-
-        let error = publisher
-            .publish_transparency_ledger_publication(&publication, &encoded, Some(&authorization))
-            .expect_err("substituted receipt must fail closed");
-
-        assert!(error.to_string().contains("publication receipt is invalid"));
-        assert_eq!(provider.append_count(), 1);
-        assert_no_privacy_publication_side_effects(temp.path());
-        assert!(
-            fenced_privacy_pending_path(temp.path()).exists(),
-            "ambiguous append must retain its exact pending request"
-        );
-
-        provider.set_substitute_receipt(false);
-        let rotated_authorization = sample_privacy_authorization(&publication, &encoded, 10);
-        publisher
-            .publish_transparency_ledger_publication(
-                &publication,
-                &encoded,
-                Some(&rotated_authorization),
-            )
-            .expect("recover exact request after malformed receipt");
-
-        assert_eq!(provider.append_count(), 1);
-        assert!(!fenced_privacy_pending_path(temp.path()).exists());
-        let cache = read_fenced_privacy_head_cache(temp.path())
-            .expect("read recovered cache")
-            .expect("recovered cache exists");
-        assert_eq!(cache.last_fencing_token, 9);
-        let index_bytes =
-            fs::read(temp.path().join(GOVERNANCE_PUBLISH_INDEX_FILE)).expect("publish index");
-        let index: JsonValue = json::from_slice(&index_bytes).expect("publish index json");
-        let labels = index
-            .get("entries")
-            .and_then(JsonValue::as_array)
-            .and_then(|entries| entries.first())
-            .and_then(JsonValue::as_object)
-            .and_then(|entry| entry.get("labels"))
-            .and_then(JsonValue::as_object)
-            .expect("recovered privacy labels");
-        assert_eq!(
-            labels
-                .get("leader_lease_fencing_token")
-                .and_then(JsonValue::as_u64),
-            Some(9)
-        );
-    }
-
-    #[test]
-    fn fresh_roots_deduplicate_release_across_leases_and_later_heads() {
-        let first_root = tempdir().expect("first tempdir");
-        let same_lease_root = tempdir().expect("same-lease tempdir");
-        let later_anchor_root = tempdir().expect("later-anchor tempdir");
-        let provider = Arc::new(TestFencedTransparencyPublisher::new());
-        let first_reader = test_fenced_head_reader(Arc::clone(&provider));
-        let same_lease_reader = test_fenced_head_reader(Arc::clone(&provider));
-        let first_publisher =
-            FilesystemGovernancePublisher::try_new(first_root.path().to_path_buf())
-                .expect("first publisher")
-                .with_qualified_fenced_privacy_publisher(qualified_test_fenced_publisher(
-                    Arc::clone(&provider),
-                ))
-                .expect("attach first fused publisher")
-                .with_qualified_fenced_privacy_head_reader(qualified_test_fenced_head_reader(
-                    first_reader,
-                ))
-                .expect("attach first authenticated head reader");
-        let same_lease_publisher =
-            FilesystemGovernancePublisher::try_new(same_lease_root.path().to_path_buf())
-                .expect("same-lease publisher")
-                .with_qualified_fenced_privacy_publisher(qualified_test_fenced_publisher(
-                    Arc::clone(&provider),
-                ))
-                .expect("attach same-lease fused publisher")
-                .with_qualified_fenced_privacy_head_reader(qualified_test_fenced_head_reader(
-                    same_lease_reader,
-                ))
-                .expect("attach same-lease authenticated head reader");
-        let (publication, encoded) = sample_privacy_publication();
-        let first_authorization = sample_privacy_authorization(&publication, &encoded, 10);
-        let same_lease_authorization = sample_privacy_authorization(&publication, &encoded, 10);
-        first_publisher
-            .publish_transparency_ledger_publication(
-                &publication,
-                &encoded,
-                Some(&first_authorization),
-            )
-            .expect("first root publishes from authenticated genesis");
-        let first_head = provider.head().expect("first authoritative head");
-        same_lease_publisher
-            .publish_transparency_ledger_publication(
-                &publication,
-                &encoded,
-                Some(&same_lease_authorization),
-            )
-            .expect("fresh root recognizes the same lease and stable release");
-
-        assert_eq!(provider.append_count(), 1);
-        assert_eq!(provider.head(), Some(first_head));
-        assert_eq!(
-            read_fenced_privacy_head_cache(first_root.path())
-                .expect("first cached head")
-                .map(|cache| cache.authoritative_head),
-            Some(first_head)
-        );
-        let same_lease_cache = read_fenced_privacy_head_cache(same_lease_root.path())
-            .expect("same-lease cached head")
-            .expect("same-lease cache exists");
-        assert_eq!(same_lease_cache.authoritative_head, first_head);
-        assert_eq!(same_lease_cache.last_included_head, first_head);
-        assert_eq!(
-            same_lease_cache.last_disposition,
-            FencedPrivacyPublicationDispositionV1::AlreadyIncluded
-        );
-        assert_eq!(same_lease_cache.last_fencing_token, 10);
-        same_lease_publisher
-            .publish_transparency_ledger_publication(
-                &publication,
-                &encoded,
-                Some(&same_lease_authorization),
-            )
-            .expect("same fresh root replays its already-included cache");
-        assert_eq!(provider.append_count(), 1);
-        assert_eq!(
-            read_fenced_privacy_head_cache(same_lease_root.path())
-                .expect("same-root retry cached head")
-                .expect("same-root retry cache exists")
-                .last_disposition,
-            FencedPrivacyPublicationDispositionV1::AlreadyIncluded
-        );
-
-        let next_spec = SamplePrivacyReleaseSpec::next();
-        let (next_publication, next_encoded) = sample_privacy_publication_for(next_spec);
-        let next_authorization =
-            sample_privacy_authorization_for(next_spec, &next_publication, &next_encoded, 11, None);
-        first_publisher
-            .publish_transparency_ledger_publication(
-                &next_publication,
-                &next_encoded,
-                Some(&next_authorization),
-            )
-            .expect("a genuinely distinct finalized release appends");
-        let advanced_head = provider.head().expect("advanced authoritative head");
-        assert_ne!(advanced_head, first_head);
-        assert_eq!(provider.append_count(), 2);
-
-        assert!(
-            !first_root
-                .path()
-                .join(GOVERNANCE_RUNTIME_DAG_INDEX_FILE)
-                .exists()
-        );
-        assert!(
-            !same_lease_root
-                .path()
-                .join(GOVERNANCE_RUNTIME_DAG_INDEX_FILE)
-                .exists()
-        );
-
-        let later_anchor_reader = test_fenced_head_reader(Arc::clone(&provider));
-        let later_anchor_publisher =
-            FilesystemGovernancePublisher::try_new(later_anchor_root.path().to_path_buf())
-                .expect("later-anchor publisher")
-                .with_qualified_fenced_privacy_publisher(qualified_test_fenced_publisher(
-                    Arc::clone(&provider),
-                ))
-                .expect("attach later-anchor fused publisher")
-                .with_qualified_fenced_privacy_head_reader(qualified_test_fenced_head_reader(
-                    later_anchor_reader,
-                ))
-                .expect("bootstrap authoritative head");
-        let advanced_block_hash = next_publication
-            .block
-            .block_hash()
-            .expect("advanced publication block hash");
-        let later_anchor_authorization = sample_privacy_authorization_for(
-            SamplePrivacyReleaseSpec::primary(),
-            &publication,
-            &encoded,
-            12,
-            Some(SampleFinalizedAnchorSpec {
-                sequence: next_spec.release_sequence,
-                release_id: next_publication.block.cycle_id,
-                record_digest: next_spec.release_record_digest,
-                latest_publication_block_hash: Some(advanced_block_hash),
-            }),
-        );
-        assert_eq!(
-            first_authorization.publication_idempotency_digest(),
-            later_anchor_authorization.publication_idempotency_digest(),
-            "later finalized-head advancement must not change the release identity"
-        );
-        later_anchor_publisher
-            .publish_transparency_ledger_publication(
-                &publication,
-                &encoded,
-                Some(&later_anchor_authorization),
-            )
-            .expect("fresh root recognizes a release under a later finalized anchor");
-
-        assert_eq!(provider.append_count(), 2);
-        assert_eq!(provider.head(), Some(advanced_head));
-        let later_cache = read_fenced_privacy_head_cache(later_anchor_root.path())
-            .expect("later-anchor cached head")
-            .expect("later-anchor cache exists");
-        assert_eq!(later_cache.authoritative_head, advanced_head);
-        assert_eq!(later_cache.last_included_head, first_head);
-        assert_eq!(
-            later_cache.last_disposition,
-            FencedPrivacyPublicationDispositionV1::AlreadyIncluded
-        );
-        assert!(!fenced_privacy_pending_path(later_anchor_root.path()).exists());
-    }
-
-    #[test]
-    fn newer_fencing_token_wins_while_paused_predecessor_has_zero_side_effects() {
-        let stale_root = tempdir().expect("stale tempdir");
-        let winner_root = tempdir().expect("winner tempdir");
-        let provider = Arc::new(TestFencedTransparencyPublisher::new());
-        let stale_reader = test_fenced_head_reader(Arc::clone(&provider));
-        let winner_reader = test_fenced_head_reader(Arc::clone(&provider));
-        provider.pause_fencing_token(20);
-        let stale_publisher =
-            FilesystemGovernancePublisher::try_new(stale_root.path().to_path_buf())
-                .expect("stale publisher")
-                .with_qualified_fenced_privacy_publisher(qualified_test_fenced_publisher(
-                    Arc::clone(&provider),
-                ))
-                .expect("attach stale fused publisher")
-                .with_qualified_fenced_privacy_head_reader(qualified_test_fenced_head_reader(
-                    stale_reader,
-                ))
-                .expect("attach stale authenticated head reader");
-        let winner_publisher =
-            FilesystemGovernancePublisher::try_new(winner_root.path().to_path_buf())
-                .expect("winner publisher")
-                .with_qualified_fenced_privacy_publisher(qualified_test_fenced_publisher(
-                    Arc::clone(&provider),
-                ))
-                .expect("attach winner fused publisher")
-                .with_qualified_fenced_privacy_head_reader(qualified_test_fenced_head_reader(
-                    winner_reader,
-                ))
-                .expect("attach winner authenticated head reader");
-        let (publication, encoded) = sample_privacy_publication();
-        let stale_authorization = sample_privacy_authorization(&publication, &encoded, 20);
-        let winner_spec = SamplePrivacyReleaseSpec::next();
-        let (winner_publication, winner_encoded) = sample_privacy_publication_for(winner_spec);
-        let winner_authorization = sample_privacy_authorization_for(
-            winner_spec,
-            &winner_publication,
-            &winner_encoded,
-            21,
-            None,
-        );
-        let stale_publication = publication.clone();
-        let stale_encoded = encoded.clone();
-        let stale = thread::spawn(move || {
-            stale_publisher.publish_transparency_ledger_publication(
-                &stale_publication,
-                &stale_encoded,
-                Some(&stale_authorization),
-            )
-        });
-        provider.wait_until_paused();
-
-        let winner_result = winner_publisher.publish_transparency_ledger_publication(
-            &winner_publication,
-            &winner_encoded,
-            Some(&winner_authorization),
-        );
-        provider.release_paused();
-        winner_result.expect("newer fencing token wins");
-        let stale_error = stale
-            .join()
-            .expect("stale publication thread")
-            .expect_err("paused stale token must fail");
-
-        assert!(stale_error.to_string().contains("fencing token is stale"));
-        assert_eq!(provider.append_count(), 1);
-        assert_no_privacy_publication_side_effects(stale_root.path());
-        assert!(!fenced_privacy_pending_path(stale_root.path()).exists());
-        assert_eq!(
-            read_fenced_privacy_head_cache(winner_root.path())
-                .expect("winner cached head")
-                .map(|cache| cache.authoritative_head),
-            provider.head()
-        );
-        assert!(
-            !winner_root
-                .path()
-                .join(GOVERNANCE_RUNTIME_DAG_INDEX_FILE)
-                .exists()
-        );
-    }
-
-    #[test]
-    fn filesystem_publisher_writes_transparency_ledger_publication_files_and_car_queue() {
-        let temp = tempdir().expect("tempdir");
-        let publisher =
-            FilesystemGovernancePublisher::try_new(temp.path().to_path_buf()).expect("publisher");
-        let (publication, encoded) = sample_transparency_ledger_publication();
-
-        publisher
-            .publish_transparency_ledger_publication(&publication, &encoded, None)
-            .expect("publish transparency ledger publication");
-
-        let publication_dir = temp
-            .path()
-            .join("transparency")
-            .join("ledger")
-            .join(hex::encode(publication.block.cycle_id));
-        let mut encoded_files = fs::read_dir(&publication_dir)
-            .expect("read transparency ledger dir")
-            .map(|entry| entry.expect("dir entry").path())
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("to"))
-            .collect::<Vec<_>>();
-        encoded_files.sort();
-        assert_eq!(encoded_files.len(), 1);
-        let bytes = fs::read(&encoded_files[0]).expect("read transparency ledger payload");
-        assert_eq!(bytes, encoded);
-        let decoded: ModerationLedgerCyclePublicationV1 =
-            norito::decode_from_bytes(&bytes).expect("decode transparency ledger publication");
-        assert_eq!(decoded, publication);
-        assert!(encoded_files[0].with_extension("json").exists());
-
-        let index_bytes =
-            fs::read(temp.path().join(GOVERNANCE_PUBLISH_INDEX_FILE)).expect("publish index");
-        let index: JsonValue = json::from_slice(&index_bytes).expect("publish index json");
-        assert_eq!(
-            index
-                .get("by_payload_kind")
-                .and_then(|value| value.get("transparency_ledger_publication"))
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(1)
-        );
-        let entry = index
-            .get("entries")
-            .and_then(JsonValue::as_array)
-            .and_then(|entries| entries.first())
-            .and_then(JsonValue::as_object)
-            .expect("publish index entry");
-        let labels = entry
-            .get("labels")
-            .and_then(JsonValue::as_object)
-            .expect("publish labels");
-        let expected_cycle_id = hex::encode(publication.block.cycle_id);
-        assert_eq!(
-            labels.get("cycle_id_hex").and_then(JsonValue::as_str),
-            Some(expected_cycle_id.as_str())
-        );
-        assert_eq!(
-            labels.get("entry_count").and_then(JsonValue::as_u64),
-            Some(u64::from(publication.block.entry_count))
-        );
-
-        let queue_bytes = fs::read(temp.path().join(GOVERNANCE_CAR_QUEUE_FILE)).expect("car queue");
-        let queue: JsonValue = json::from_slice(&queue_bytes).expect("car queue json");
-        assert_eq!(
-            queue
-                .get("by_payload_kind")
-                .and_then(|value| value.get("transparency_ledger_publication"))
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(1)
-        );
-        assert_eq!(
-            queue.get("assembled_count").and_then(JsonValue::as_u64),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn filesystem_publisher_writes_proof_token_issuance_files_and_car_queue() {
-        let temp = tempdir().expect("tempdir");
-        let publisher = signed_runtime_publisher(temp.path());
-        let (issuance, encoded) = sample_proof_token_issuance();
-
-        publisher
-            .publish_proof_token_issuance(&issuance, &encoded)
-            .expect("publish proof-token issuance");
-
-        let token_id_hex = hex::encode(issuance.token_id);
-        let issuance_dir = temp
-            .path()
-            .join("transparency")
-            .join("proof-tokens")
-            .join(&token_id_hex);
-        let mut encoded_files = fs::read_dir(&issuance_dir)
-            .expect("read proof-token issuance dir")
-            .map(|entry| entry.expect("dir entry").path())
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("to"))
-            .collect::<Vec<_>>();
-        encoded_files.sort();
-        assert_eq!(encoded_files.len(), 1);
-        let bytes = fs::read(&encoded_files[0]).expect("read proof-token issuance payload");
-        assert_eq!(bytes, encoded);
-        let decoded: ProofTokenIssuanceV1 =
-            norito::decode_from_bytes(&bytes).expect("decode proof-token issuance");
-        assert_eq!(decoded, issuance);
-
-        let json_path = encoded_files[0].with_extension("json");
-        assert!(json_path.exists());
-        let json_body = fs::read(&json_path).expect("read proof-token issuance json");
-        let json_value: JsonValue = json::from_slice(&json_body).expect("issuance json");
-        assert_eq!(
-            json_value
-                .get("metadata")
-                .and_then(|value| value.get("token_id_hex"))
-                .and_then(JsonValue::as_str),
-            Some(token_id_hex.as_str())
-        );
-
-        let index_bytes =
-            fs::read(temp.path().join(GOVERNANCE_PUBLISH_INDEX_FILE)).expect("publish index");
-        let index: JsonValue = json::from_slice(&index_bytes).expect("publish index json");
-        assert_eq!(
-            index
-                .get("by_payload_kind")
-                .and_then(|value| value.get("proof_token_issuance"))
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(1)
-        );
-        let entry = index
-            .get("entries")
-            .and_then(JsonValue::as_array)
-            .and_then(|entries| entries.first())
-            .and_then(JsonValue::as_object)
-            .expect("publish index entry");
-        let labels = entry
-            .get("labels")
-            .and_then(JsonValue::as_object)
-            .expect("publish labels");
-        assert_eq!(
-            labels.get("token_id_hex").and_then(JsonValue::as_str),
-            Some(token_id_hex.as_str())
-        );
-        assert_eq!(
-            labels.get("entry_count").and_then(JsonValue::as_u64),
-            Some(2)
-        );
-        assert_single_runtime_external(temp.path(), "proof_token_issuance", &encoded);
-
-        let queue_bytes = fs::read(temp.path().join(GOVERNANCE_CAR_QUEUE_FILE)).expect("car queue");
-        let queue: JsonValue = json::from_slice(&queue_bytes).expect("car queue json");
-        assert_eq!(
-            queue
-                .get("by_payload_kind")
-                .and_then(|value| value.get("proof_token_issuance"))
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(1)
-        );
-        assert_eq!(
-            queue.get("assembled_count").and_then(JsonValue::as_u64),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn filesystem_publisher_writes_appeal_finance_report_files_and_runtime_dag() {
-        let temp = tempdir().expect("tempdir");
-        let publisher = signed_runtime_publisher(temp.path());
-        let (report, encoded) = sample_appeal_finance_report();
-
-        publisher
-            .publish_appeal_finance_report(&report, &encoded)
-            .expect("publish appeal finance report");
-
-        let report_dir = temp.path().join("appeals").join("finance").join("case-42");
-        let mut encoded_files = fs::read_dir(&report_dir)
-            .expect("read appeal finance dir")
-            .map(|entry| entry.expect("dir entry").path())
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("to"))
-            .collect::<Vec<_>>();
-        encoded_files.sort();
-        assert_eq!(encoded_files.len(), 1);
-        let bytes = fs::read(&encoded_files[0]).expect("read appeal finance report payload");
-        assert_eq!(bytes, encoded);
-        let decoded: SoraFsAppealFinanceReportV1 =
-            norito::decode_from_bytes(&bytes).expect("decode appeal finance report");
-        assert_eq!(decoded, report);
-        assert!(encoded_files[0].with_extension("json").exists());
-
-        let index_bytes =
-            fs::read(temp.path().join(GOVERNANCE_PUBLISH_INDEX_FILE)).expect("publish index");
-        let index: JsonValue = json::from_slice(&index_bytes).expect("publish index json");
-        assert_eq!(
-            index
-                .get("by_payload_kind")
-                .and_then(|value| value.get("appeal_finance_report"))
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(1)
-        );
-
-        let runtime_index = runtime_index(temp.path());
-        assert_eq!(
-            runtime_index
-                .get("by_payload_kind")
-                .and_then(|value| value.get("appeal_finance_report"))
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(1)
-        );
-        let head_bytes = fs::read(runtime_dag_head_path(temp.path())).expect("read runtime head");
-        let head: GovernanceDagHeadV1 =
-            norito::decode_from_bytes(&head_bytes).expect("decode runtime head");
-        let blocks = runtime_blocks_from_index(temp.path(), &runtime_index);
-        validate_governance_dag_head_against_chain_v1(&head, &blocks)
-            .expect("runtime head validates against signed blocks");
-        assert_eq!(blocks.len(), 1);
-        match &blocks[0].node.payload {
-            GovernanceLogPayloadV1::AppealFinanceReport(value) => {
-                assert_eq!(value.report_id, report.report_id);
-                assert_eq!(value.case_id, report.case_id);
-                assert_eq!(value.outcome, report.outcome);
-            }
-            other => panic!("unexpected runtime DAG payload: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn filesystem_publisher_writes_appeal_finance_weekly_rollup_files_and_runtime_dag() {
-        let temp = tempdir().expect("tempdir");
-        let publisher = signed_runtime_publisher(temp.path());
-        let (rollup, encoded) = sample_appeal_finance_weekly_rollup();
-
-        publisher
-            .publish_appeal_finance_weekly_rollup(&rollup, &encoded)
-            .expect("publish appeal finance weekly rollup");
-
-        let rollup_dir = temp
-            .path()
-            .join("appeals")
-            .join("finance")
-            .join("weekly")
-            .join("2026-W26");
-        let mut encoded_files = fs::read_dir(&rollup_dir)
-            .expect("read appeal finance weekly rollup dir")
-            .map(|entry| entry.expect("dir entry").path())
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("to"))
-            .collect::<Vec<_>>();
-        encoded_files.sort();
-        assert_eq!(encoded_files.len(), 1);
-        let bytes = fs::read(&encoded_files[0]).expect("read appeal finance weekly rollup payload");
-        assert_eq!(bytes, encoded);
-        let decoded: SoraFsAppealFinanceWeeklyRollupV1 =
-            norito::decode_from_bytes(&bytes).expect("decode appeal finance weekly rollup");
-        assert_eq!(decoded, rollup);
-        let json_path = encoded_files[0].with_extension("json");
-        assert!(json_path.exists());
-        let json_body = fs::read(&json_path).expect("read appeal finance weekly rollup json");
-        let json_value: JsonValue = json::from_slice(&json_body).expect("weekly rollup json");
-        assert_eq!(
-            json_value
-                .get("metadata")
-                .and_then(|value| value.get("cycle"))
-                .and_then(JsonValue::as_str),
-            Some("2026-W26")
-        );
-
-        let index_bytes =
-            fs::read(temp.path().join(GOVERNANCE_PUBLISH_INDEX_FILE)).expect("publish index");
-        let index: JsonValue = json::from_slice(&index_bytes).expect("publish index json");
-        assert_eq!(
-            index
-                .get("by_payload_kind")
-                .and_then(|value| value.get("appeal_finance_weekly_rollup"))
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(1)
-        );
-
-        let runtime_index = runtime_index(temp.path());
-        assert_eq!(
-            runtime_index
-                .get("by_payload_kind")
-                .and_then(|value| value.get("appeal_finance_weekly_rollup"))
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(1)
-        );
-        let head_bytes = fs::read(runtime_dag_head_path(temp.path())).expect("read runtime head");
-        let head: GovernanceDagHeadV1 =
-            norito::decode_from_bytes(&head_bytes).expect("decode runtime head");
-        let blocks = runtime_blocks_from_index(temp.path(), &runtime_index);
-        validate_governance_dag_head_against_chain_v1(&head, &blocks)
-            .expect("runtime head validates against signed blocks");
-        assert_eq!(blocks.len(), 1);
-        match &blocks[0].node.payload {
-            GovernanceLogPayloadV1::AppealFinanceWeeklyRollup(value) => {
-                assert_eq!(value.cycle, rollup.cycle);
-                assert_eq!(value.report_count, rollup.report_count);
-                assert_eq!(value.total_deposit_xor, rollup.total_deposit_xor);
-            }
-            other => panic!("unexpected runtime DAG payload: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn appeal_finance_settlement_receipt_path_digest_binds_finalized_cursor() {
-        let temp = tempdir().expect("tempdir");
-        let publisher = signed_runtime_publisher(temp.path());
-        let (receipt, encoded) = sample_appeal_finance_settlement_receipt();
-        let digest_hex = blake3::hash(&encoded).to_hex().to_string();
-        let path = publisher.appeal_finance_settlement_receipt_path(&receipt, &digest_hex);
-
-        let mut changed_height = receipt.clone();
-        changed_height.finalized_block_height += 1;
-        let changed_height_encoded =
-            norito::to_bytes(&changed_height).expect("encode changed-height receipt");
-        let changed_height_digest_hex = blake3::hash(&changed_height_encoded).to_hex().to_string();
-        let changed_height_path = publisher
-            .appeal_finance_settlement_receipt_path(&changed_height, &changed_height_digest_hex);
-        assert_ne!(changed_height_digest_hex, digest_hex);
-        assert_ne!(changed_height_path, path);
-
-        let mut changed_hash = receipt;
-        changed_hash.finalized_block_hash[0] ^= 0x01;
-        let changed_hash_encoded =
-            norito::to_bytes(&changed_hash).expect("encode changed-hash receipt");
-        let changed_hash_digest_hex = blake3::hash(&changed_hash_encoded).to_hex().to_string();
-        let changed_hash_path = publisher
-            .appeal_finance_settlement_receipt_path(&changed_hash, &changed_hash_digest_hex);
-        assert_ne!(changed_hash_digest_hex, digest_hex);
-        assert_ne!(changed_hash_path, path);
-    }
-
-    #[test]
-    fn filesystem_publisher_writes_appeal_finance_settlement_receipt_files_and_runtime_dag() {
-        let temp = tempdir().expect("tempdir");
-        let publisher = signed_runtime_publisher(temp.path());
-        let (receipt, encoded) = sample_appeal_finance_settlement_receipt();
-
-        publisher
-            .publish_appeal_finance_settlement_receipt(&receipt, &encoded)
-            .expect("publish appeal finance settlement receipt");
-
-        let receipt_dir = temp
-            .path()
-            .join("appeals")
-            .join("finance")
-            .join("settlement-receipts")
-            .join("case-42");
-        let mut encoded_files = fs::read_dir(&receipt_dir)
-            .expect("read appeal finance settlement receipt dir")
-            .map(|entry| entry.expect("dir entry").path())
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("to"))
-            .collect::<Vec<_>>();
-        encoded_files.sort();
-        assert_eq!(encoded_files.len(), 1);
-        let bytes = fs::read(&encoded_files[0]).expect("read settlement receipt payload");
-        assert_eq!(bytes, encoded);
-        let decoded: SoraFsAppealFinanceSettlementReceiptV1 =
-            norito::decode_from_bytes(&bytes).expect("decode settlement receipt");
-        assert_eq!(decoded, receipt);
-        let json_path = encoded_files[0].with_extension("json");
-        assert!(json_path.exists());
-        let json_body = fs::read(&json_path).expect("read settlement receipt json");
-        let json_value: JsonValue = json::from_slice(&json_body).expect("receipt json");
-        let expected_policy_digest_hex = hex::encode(receipt.appeal_finance_policy_digest);
-        let expected_finalized_block_hash_hex = hex::encode(receipt.finalized_block_hash);
-        assert_eq!(
-            json_value
-                .get("metadata")
-                .and_then(|value| value.get("tx_hash_hex"))
-                .and_then(JsonValue::as_str),
-            Some(receipt.tx_hash_hex.as_str())
-        );
-        assert_eq!(
-            json_value
-                .get("metadata")
-                .and_then(|value| value.get("appeal_finance_policy_digest_hex"))
-                .and_then(JsonValue::as_str),
-            Some(expected_policy_digest_hex.as_str())
-        );
-        assert_eq!(
-            json_value
-                .get("metadata")
-                .and_then(|value| value.get("finalized_block_height"))
-                .and_then(JsonValue::as_u64),
-            Some(receipt.finalized_block_height)
-        );
-        assert_eq!(
-            json_value
-                .get("metadata")
-                .and_then(|value| value.get("finalized_block_hash_hex"))
-                .and_then(JsonValue::as_str),
-            Some(expected_finalized_block_hash_hex.as_str())
-        );
-
-        let index_bytes =
-            fs::read(temp.path().join(GOVERNANCE_PUBLISH_INDEX_FILE)).expect("publish index");
-        let index: JsonValue = json::from_slice(&index_bytes).expect("publish index json");
-        assert_eq!(
-            index
-                .get("by_payload_kind")
-                .and_then(|value| value.get("appeal_finance_settlement_receipt"))
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(1)
-        );
-        assert_eq!(
-            index
-                .get("entries")
-                .and_then(JsonValue::as_array)
-                .and_then(|entries| entries.first())
-                .and_then(|entry| entry.get("labels"))
-                .and_then(|labels| labels.get("appeal_finance_policy_digest_hex"))
-                .and_then(JsonValue::as_str),
-            Some(expected_policy_digest_hex.as_str())
-        );
-        assert_eq!(
-            index
-                .get("entries")
-                .and_then(JsonValue::as_array)
-                .and_then(|entries| entries.first())
-                .and_then(|entry| entry.get("labels"))
-                .and_then(|labels| labels.get("finalized_block_height"))
-                .and_then(JsonValue::as_u64),
-            Some(receipt.finalized_block_height)
-        );
-        assert_eq!(
-            index
-                .get("entries")
-                .and_then(JsonValue::as_array)
-                .and_then(|entries| entries.first())
-                .and_then(|entry| entry.get("labels"))
-                .and_then(|labels| labels.get("finalized_block_hash_hex"))
-                .and_then(JsonValue::as_str),
-            Some(expected_finalized_block_hash_hex.as_str())
-        );
-
-        let runtime_index = runtime_index(temp.path());
-        assert_eq!(
-            runtime_index
-                .get("by_payload_kind")
-                .and_then(|value| value.get("appeal_finance_settlement_receipt"))
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(1)
-        );
-        let head_bytes = fs::read(runtime_dag_head_path(temp.path())).expect("read runtime head");
-        let head: GovernanceDagHeadV1 =
-            norito::decode_from_bytes(&head_bytes).expect("decode runtime head");
-        let blocks = runtime_blocks_from_index(temp.path(), &runtime_index);
-        validate_governance_dag_head_against_chain_v1(&head, &blocks)
-            .expect("runtime head validates against signed blocks");
-        assert_eq!(blocks.len(), 1);
-        match &blocks[0].node.payload {
-            GovernanceLogPayloadV1::AppealFinanceSettlementReceipt(value) => {
-                assert_eq!(value.receipt_id, receipt.receipt_id);
-                assert_eq!(value.case_id, receipt.case_id);
-                assert_eq!(value.submitted_step, receipt.submitted_step);
-                assert_eq!(value.finalized_block_height, receipt.finalized_block_height);
-                assert_eq!(value.finalized_block_hash, receipt.finalized_block_hash);
-            }
-            other => panic!("unexpected runtime DAG payload: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn filesystem_publisher_rejects_malformed_runtime_dag_index() {
-        let temp = tempdir().expect("tempdir");
-        let publisher = signed_runtime_publisher(temp.path());
-        fs::write(
-            temp.path().join(GOVERNANCE_RUNTIME_DAG_INDEX_FILE),
-            br#"{"schema":"sorafs.governance_dag.wrong","blocks":[]}"#,
-        )
-        .expect("write bad runtime index");
-        let (settlement, encoded) = sample_settlement();
-
-        let err = publisher
-            .publish_deal_settlement(&settlement, &encoded)
-            .expect_err("malformed runtime DAG index must fail closed");
-        assert!(
-            err.to_string().contains("unsupported schema"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn filesystem_publisher_writes_settlement_files() {
-        let temp = tempdir().expect("tempdir");
-        let publisher = signed_runtime_publisher(temp.path());
-
-        let (settlement, encoded) = sample_settlement();
-
-        publisher
-            .publish_deal_settlement(&settlement, &encoded)
-            .expect("publish");
-
-        let deal_hex = settlement.deal_id.encode_hex::<String>();
-        let dir = temp.path().join("settlements").join(deal_hex);
-
-        let entries = fs::read_dir(&dir)
-            .expect("directory exists")
-            .map(|entry| entry.expect("dir entry").path())
-            .collect::<Vec<_>>();
-        assert_eq!(entries.len(), 4, "expected encoded + json + digests");
-
-        let mut encoded_paths = entries
-            .iter()
-            .filter(|path| path.extension().map(|ext| ext == "to").unwrap_or(false));
-        let encoded_path = encoded_paths.next().expect("encoded artefact present");
-        assert_eq!(
-            fs::read(encoded_path).expect("read encoded"),
-            encoded,
-            "encoded payload must match original bytes"
-        );
-
-        let json_path = entries
-            .iter()
-            .find(|path| path.extension().map(|ext| ext == "json").unwrap_or(false))
-            .expect("json artefact present");
-        let json_bytes = fs::read(json_path).expect("read json");
-        let value: JsonValue = norito::json::from_slice(&json_bytes).expect("json should parse");
-        let status = value
-            .get("metadata")
-            .and_then(|meta| meta.get("status"))
-            .and_then(JsonValue::as_str)
-            .expect("status");
-        assert_eq!(status, "completed");
-
-        let encoded_digest_path = entries
-            .iter()
-            .find(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .map(|name| name.ends_with("to.blake3"))
-                    .unwrap_or(false)
-            })
-            .expect("encoded digest present");
-        let encoded_digest = fs::read_to_string(encoded_digest_path).expect("read encoded digest");
-        let encoded_digest = encoded_digest.trim();
-        assert_eq!(encoded_digest, blake3::hash(&encoded).to_hex().as_str());
-
-        let json_digest_path = entries
-            .iter()
-            .find(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .map(|name| name.ends_with("json.blake3"))
-                    .unwrap_or(false)
-            })
-            .expect("json digest present");
-        let json_digest = fs::read_to_string(json_digest_path).expect("read json digest");
-        let json_digest = json_digest.trim();
-        assert_eq!(json_digest, blake3::hash(&json_bytes).to_hex().as_str());
-
-        let index_path = temp.path().join(GOVERNANCE_PUBLISH_INDEX_FILE);
-        let index_bytes = fs::read(&index_path).expect("read publish index");
-        let index: JsonValue = norito::json::from_slice(&index_bytes).expect("index json");
-        assert_eq!(
-            index.get("schema").and_then(JsonValue::as_str),
-            Some(GOVERNANCE_PUBLISH_INDEX_SCHEMA)
-        );
-        assert_eq!(
-            index.get("entry_count").and_then(JsonValue::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            index
-                .get("payload_kind_counts")
-                .and_then(JsonValue::as_object)
-                .and_then(|counts| counts.get("deal_settlement"))
-                .and_then(JsonValue::as_u64),
-            Some(1)
-        );
-        let digest_hex = blake3::hash(&encoded).to_hex().to_string();
-        let digest_positions = index
-            .get("by_encoded_blake3")
-            .and_then(JsonValue::as_object)
-            .and_then(|map| map.get(digest_hex.as_str()))
-            .and_then(JsonValue::as_array)
-            .expect("digest lookup");
-        assert_eq!(digest_positions.len(), 1);
-        assert_eq!(digest_positions[0].as_u64(), Some(0));
-        let kind_positions = index
-            .get("by_payload_kind")
-            .and_then(JsonValue::as_object)
-            .and_then(|map| map.get("deal_settlement"))
-            .and_then(JsonValue::as_array)
-            .expect("kind lookup");
-        assert_eq!(kind_positions[0].as_u64(), Some(0));
-        let entry = index
-            .get("entries")
-            .and_then(JsonValue::as_array)
-            .and_then(|entries| entries.first())
-            .and_then(JsonValue::as_object)
-            .expect("first index entry");
-        assert_eq!(
-            entry.get("payload_kind").and_then(JsonValue::as_str),
-            Some("deal_settlement")
-        );
-        assert_eq!(
-            entry.get("encoded_path").and_then(JsonValue::as_str),
-            Some(index_path_string(temp.path(), encoded_path).as_str())
-        );
-        assert_eq!(
-            entry
-                .get("labels")
-                .and_then(JsonValue::as_object)
-                .and_then(|labels| labels.get("status"))
-                .and_then(JsonValue::as_str),
-            Some("completed")
-        );
-        let index_digest_path = index_path.with_extension("json.blake3");
-        let index_digest = fs::read_to_string(index_digest_path).expect("read index digest");
-        assert_eq!(
-            index_digest.trim(),
-            blake3::hash(&index_bytes).to_hex().as_str()
-        );
-
-        let queue_path = temp.path().join(GOVERNANCE_CAR_QUEUE_FILE);
-        let queue_bytes = fs::read(&queue_path).expect("read CAR queue");
-        let queue: JsonValue = norito::json::from_slice(&queue_bytes).expect("queue json");
-        assert_eq!(
-            queue.get("schema").and_then(JsonValue::as_str),
-            Some(GOVERNANCE_CAR_QUEUE_SCHEMA)
-        );
-        assert_eq!(
-            queue.get("segment_count").and_then(JsonValue::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            queue.get("assembled_count").and_then(JsonValue::as_u64),
-            Some(1)
-        );
-        let queue_digest_path = queue_path.with_extension("json.blake3");
-        let queue_digest = fs::read_to_string(queue_digest_path).expect("read queue digest");
-        assert_eq!(
-            queue_digest.trim(),
-            blake3::hash(&queue_bytes).to_hex().as_str()
-        );
-        let segment = queue
-            .get("segments")
-            .and_then(JsonValue::as_array)
-            .and_then(|segments| segments.first())
-            .and_then(JsonValue::as_object)
-            .expect("first CAR segment");
-        assert_eq!(
-            segment.get("schema").and_then(JsonValue::as_str),
-            Some(GOVERNANCE_CAR_SEGMENT_SCHEMA)
-        );
-        assert_eq!(
-            segment.get("status").and_then(JsonValue::as_str),
-            Some("assembled")
-        );
-        assert_eq!(
-            segment
-                .get("source_publish_index_position")
-                .and_then(JsonValue::as_u64),
-            Some(0)
-        );
-        assert_eq!(
-            segment.get("encoded_blake3").and_then(JsonValue::as_str),
-            Some(digest_hex.as_str())
-        );
-        let car_path = resolve_index_path(
-            temp.path(),
-            segment
-                .get("car_path")
-                .and_then(JsonValue::as_str)
-                .expect("car path"),
-        )
-        .expect("resolve car path");
-        let car_bytes = fs::read(&car_path).expect("read CAR segment");
-        assert_eq!(
-            segment.get("car_size").and_then(JsonValue::as_u64),
-            Some(car_bytes.len() as u64)
-        );
-        assert_eq!(
-            segment
-                .get("car_archive_blake3")
-                .and_then(JsonValue::as_str),
-            Some(blake3::hash(&car_bytes).to_hex().as_str())
-        );
-        let car_digest =
-            fs::read_to_string(digest_sidecar_path_for(&car_path)).expect("read car sidecar");
-        assert_eq!(
-            car_digest.trim(),
-            blake3::hash(&car_bytes).to_hex().as_str()
-        );
-
-        let plan_path = resolve_index_path(
-            temp.path(),
-            segment
-                .get("plan_path")
-                .and_then(JsonValue::as_str)
-                .expect("plan path"),
-        )
-        .expect("resolve plan path");
-        let plan_bytes = fs::read(&plan_path).expect("read CAR plan");
-        let plan: JsonValue = norito::json::from_slice(&plan_bytes).expect("plan json");
-        assert_eq!(
-            plan.get("schema").and_then(JsonValue::as_str),
-            Some(GOVERNANCE_CAR_PLAN_SCHEMA)
-        );
-        assert_eq!(
-            plan.get("source_publish_index_position")
-                .and_then(JsonValue::as_u64),
-            Some(0)
-        );
-        assert_eq!(
-            plan.get("files")
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(4)
-        );
-        assert!(
-            plan.get("chunks")
-                .and_then(JsonValue::as_array)
-                .is_some_and(|chunks| !chunks.is_empty()),
-            "CAR plan should expose deterministic chunks"
-        );
-        let manifest_path = resolve_index_path(
-            temp.path(),
-            segment
-                .get("manifest_path")
-                .and_then(JsonValue::as_str)
-                .expect("manifest path"),
-        )
-        .expect("resolve segment manifest path");
-        let manifest_bytes = fs::read(&manifest_path).expect("read segment manifest");
-        let manifest: JsonValue =
-            norito::json::from_slice(&manifest_bytes).expect("segment manifest json");
-        assert_eq!(
-            manifest.get("schema").and_then(JsonValue::as_str),
-            Some(GOVERNANCE_CAR_SEGMENT_SCHEMA)
-        );
-
-        publisher
-            .publish_deal_settlement(&settlement, &encoded)
-            .expect("republish same settlement");
-        let index_bytes = fs::read(&index_path).expect("read republished index");
-        let index: JsonValue = norito::json::from_slice(&index_bytes).expect("index json");
-        assert_eq!(
-            index.get("entry_count").and_then(JsonValue::as_u64),
-            Some(1),
-            "republishing the same artifact must not duplicate the index entry"
-        );
-        let queue_bytes = fs::read(&queue_path).expect("read republished queue");
-        let queue: JsonValue = norito::json::from_slice(&queue_bytes).expect("queue json");
-        assert_eq!(
-            queue.get("segment_count").and_then(JsonValue::as_u64),
-            Some(1),
-            "republishing the same artifact must not duplicate the CAR queue segment"
-        );
-    }
-
-    #[test]
-    fn filesystem_publisher_settlement_json_preserves_exact_wide_quantities() {
-        let temp = tempdir().expect("tempdir");
-        let publisher =
-            FilesystemGovernancePublisher::try_new(temp.path().to_path_buf()).expect("publisher");
-        let (mut settlement, _) = sample_settlement();
-        let wide = xor("340282366920938463463374607431768211456");
-        let sub_micro = xor("0.0000001");
-        let applied = xor("0.00000004");
-        let client_debit = xor("0.00000006");
-        let slash = xor("0.000000001");
-        let satisfied_without_outstanding = applied
-            .checked_add(&client_debit)
-            .and_then(|amount| amount.checked_add(&slash))
-            .expect("fixture liability components");
-        let outstanding = wide
-            .checked_sub(&satisfied_without_outstanding)
-            .expect("wide liability exceeds fixture payments");
-        settlement.status = DealSettlementStatusV1::WindowSettled;
-        settlement.ledger.deal_end_epoch = settlement.ledger.window_end_epoch + 10;
-        settlement.ledger.provider_accrual = "0.0000001".parse().expect("sub-micro quantity");
-        settlement.ledger.client_liability = wide.clone();
-        settlement.ledger.micropayment_credit_generated = applied.clone();
-        settlement.ledger.micropayment_credit_applied = applied.clone();
-        settlement.ledger.micropayment_credit_carry = XorQuantity::zero();
-        settlement.ledger.client_debit = client_debit.clone();
-        settlement.ledger.outstanding_liability = outstanding;
-        settlement.ledger.bond_total = xor("1.000000002");
-        settlement.ledger.bond_locked = xor("1.000000001");
-        settlement.ledger.bond_slashed = slash.clone();
-        settlement.ledger.bond_released = XorQuantity::zero();
-        settlement.ledger.window_expected_charge = wide;
-        settlement.ledger.window_micropayment_generated = applied.clone();
-        settlement.ledger.window_micropayment_applied = applied;
-        settlement.ledger.window_client_debit = client_debit;
-        settlement.ledger.window_bond_slashed = slash;
-        settlement.ledger.window_bond_released = XorQuantity::zero();
-        settlement.audit_notes = Some("exact wide-quantity settlement fixture".to_owned());
-        assert_eq!(settlement.ledger.provider_accrual, sub_micro);
-        settlement.ledger.snapshot_id = settlement.ledger.derive_snapshot_id().expect("ledger id");
-        settlement.settlement_id = settlement.derive_settlement_id().expect("settlement id");
-        settlement
-            .validate_transition(None)
-            .expect("coherent exact settlement fixture");
-        let encoded = norito::to_bytes(&settlement).expect("encode canonical settlement");
-
-        publisher
-            .publish_deal_settlement(&settlement, &encoded)
-            .expect("publish exact settlement");
-
-        let dir = temp
-            .path()
-            .join("settlements")
-            .join(settlement.deal_id.encode_hex::<String>());
-        let json_path = fs::read_dir(dir)
-            .expect("settlement directory")
-            .map(|entry| entry.expect("dir entry").path())
-            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
-            .expect("settlement json");
-        let body = fs::read(json_path).expect("read settlement json");
-        let value: JsonValue = json::from_slice(&body).expect("parse settlement json");
-        let object = value
-            .get("settlement")
-            .and_then(JsonValue::as_object)
-            .expect("settlement object");
-        for (field, expected) in [
-            ("provider_accrual", "0.0000001"),
-            (
-                "client_liability",
-                "340282366920938463463374607431768211456",
-            ),
-            ("bond_locked", "1.000000001"),
-            ("bond_slashed", "0.000000001"),
-        ] {
-            assert_eq!(
-                object.get(field).and_then(JsonValue::as_str),
-                Some(expected),
-                "exact quantity field {field}"
-            );
-        }
-        for retired in [
-            "provider_accrual_micro",
-            "client_liability_micro",
-            "bond_locked_micro",
-            "bond_slashed_micro",
-        ] {
-            assert!(!object.contains_key(retired), "retired field {retired}");
-        }
-    }
-
-    #[test]
-    fn filesystem_publisher_rejects_malformed_car_queue() {
-        let temp = tempdir().expect("tempdir");
-        let publisher =
-            FilesystemGovernancePublisher::try_new(temp.path().to_path_buf()).expect("publisher");
-        let (settlement, encoded) = sample_settlement();
-        fs::write(
-            temp.path().join(GOVERNANCE_CAR_QUEUE_FILE),
-            br#"{"schema":"wrong","segments":[]}"#,
-        )
-        .expect("write malformed queue");
-
-        let err = publisher
-            .publish_deal_settlement(&settlement, &encoded)
-            .expect_err("malformed CAR queue must fail closed");
-        assert!(
-            err.to_string()
-                .contains("governance CAR queue uses an unsupported schema"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn atomic_temp_path_preserves_extensions_and_hides_file() {
-        let base = Path::new("/tmp/settlement/artifact.norito.to");
-        let tmp = temp_path_for_atomic(base, 42, 7);
-        let tmp_name = tmp
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("name");
-        assert!(
-            tmp_name.starts_with(".artifact.norito.to.tmp-42-7"),
-            "tmp name should keep extensions and add suffix, got {tmp_name}"
-        );
-        assert!(
-            tmp.as_os_str()
-                .to_string_lossy()
-                .ends_with(".norito.to.tmp-42-7"),
-            "tmp path should append to existing extensions"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn write_atomic_rejects_symlink_output() {
-        let dir = tempdir().expect("tempdir");
-        let temp_path = canonical_temp_path(&dir);
-        let root_guard =
-            GovernanceFilesystemRootGuard::capture_writer(&temp_path).expect("retain test root");
-        let target_path = temp_path.join("target.to");
-        fs::write(&target_path, b"unchanged\n").expect("write target");
-        let output_path = temp_path.join("governance.to");
-        std::os::unix::fs::symlink(&target_path, &output_path).expect("create symlink");
-
-        let err =
-            write_atomic(&root_guard, &output_path, b"replace").expect_err("reject symlink output");
-        let message = err.to_string();
-
-        assert!(
-            message.contains("regular file") || message.contains("reparse"),
-            "unexpected error: {message}"
-        );
-        assert_eq!(fs::read(&target_path).expect("read target"), b"unchanged\n");
-    }
-
-    #[test]
-    fn write_atomic_surfaces_post_rename_directory_sync_failure() {
-        let dir = tempdir().expect("tempdir");
-        let output_path = dir.path().join("governance.to");
-        let error = write_atomic_with_directory_sync(&output_path, b"committed", |_| {
-            Err(io::Error::other("injected directory sync failure"))
-        })
-        .expect_err("directory sync failure must be reported");
-
-        assert!(
-            error
-                .to_string()
-                .contains("injected directory sync failure")
-        );
-        assert_eq!(
-            fs::read(&output_path).expect("renamed output remains visible"),
-            b"committed",
-            "the caller must treat this as committed-unknown and retry idempotently"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn write_atomic_rejects_symlink_parent() {
-        let dir = tempdir().expect("tempdir");
-        let temp_path = canonical_temp_path(&dir);
-        let root_guard =
-            GovernanceFilesystemRootGuard::capture_writer(&temp_path).expect("retain test root");
-        let real_dir = temp_path.join("real");
-        fs::create_dir(&real_dir).expect("create real dir");
-        let linked_dir = temp_path.join("linked");
-        std::os::unix::fs::symlink(&real_dir, &linked_dir).expect("create symlink");
-        let output_path = linked_dir.join("governance.to");
-
-        let err =
-            write_atomic(&root_guard, &output_path, b"replace").expect_err("reject symlink parent");
-        let message = err.to_string();
-
-        assert!(
-            message.contains("directory")
-                || message.contains("symbolic")
-                || message.contains("reparse"),
-            "unexpected error: {message}"
-        );
-        assert!(
-            !real_dir.join("governance.to").exists(),
-            "symlink parent should not receive output"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn open_atomic_temp_file_rejects_preexisting_symlink() {
-        let dir = tempdir().expect("tempdir");
-        let temp_path = canonical_temp_path(&dir);
-        let target_path = temp_path.join("target.tmp");
-        fs::write(&target_path, b"unchanged\n").expect("write target");
-        let tmp_path = temp_path.join(".governance.to.tmp");
-        std::os::unix::fs::symlink(&target_path, &tmp_path).expect("create symlink");
-
-        let err = open_atomic_temp_file(&tmp_path).expect_err("reject temp symlink");
-        let message = err.to_string();
-
-        assert!(
-            message.contains("failed to create atomic temp"),
-            "unexpected error: {message}"
-        );
-        assert_eq!(fs::read(&target_path).expect("read target"), b"unchanged\n");
-    }
-
-    #[test]
-    fn filesystem_publisher_writes_gc_audit_files() {
-        let temp = tempdir().expect("tempdir");
-        let publisher = signed_runtime_publisher(temp.path());
-
-        let payload = GcAuditPayloadV1 {
-            version: GC_AUDIT_PAYLOAD_VERSION_V1,
-            manifest_digest: [0x33; 32],
-            provider_id: [0x44; 32],
-            evicted_at_unix: 1_700_000_333,
-            freed_bytes: 4_096,
-            reason: "retention_expired".into(),
-            blocked_reason: None,
-        };
-        let header = SorafsAuditHeaderV1 {
-            sequence: 7,
-            occurred_at_unix: payload.evicted_at_unix,
-            signer: GC_AUDIT_SIGNER_V1.into(),
-            payload_digest: gc_audit_payload_digest_v1(&payload).expect("audit digest"),
-        };
-        let event = GcAuditEventV1 {
-            version: GC_AUDIT_EVENT_VERSION_V1,
-            header,
-            payload,
-        };
-        let encoded = norito::to_bytes(&event).expect("encode GC audit event");
-
-        publisher
-            .publish_gc_audit_event(&event, &encoded)
-            .expect("publish gc audit");
-
-        let dir = temp.path().join("gc").join("audit");
-        let entries = fs::read_dir(&dir)
-            .expect("directory exists")
-            .map(|entry| entry.expect("dir entry").path())
-            .collect::<Vec<_>>();
-        assert_eq!(entries.len(), 4, "expected encoded + json + digests");
-
-        let json_path = entries
-            .iter()
-            .find(|path| path.extension().map(|ext| ext == "json").unwrap_or(false))
-            .expect("json artefact present");
-        let json_bytes = fs::read(json_path).expect("read json");
-        let value: JsonValue = norito::json::from_slice(&json_bytes).expect("json should parse");
-        let reason = value
-            .get("metadata")
-            .and_then(|meta| meta.get("reason"))
-            .and_then(JsonValue::as_str)
-            .expect("reason");
-        assert_eq!(reason, "retention_expired");
-        assert_single_runtime_external(temp.path(), "gc_audit", &encoded);
-    }
-
-    #[test]
-    fn filesystem_publisher_writes_reconciliation_report_files() {
-        let temp = tempdir().expect("tempdir");
-        let publisher = signed_runtime_publisher(temp.path());
-
-        let report = SorafsReconciliationReportV1 {
-            version: SORAFS_RECONCILIATION_REPORT_VERSION_V1,
-            provider_id: [0x55; 32],
-            generated_at_unix: 1_700_000_444,
-            repair_snapshot_hash: [0x01; 32],
-            retention_snapshot_hash: [0x02; 32],
-            gc_snapshot_hash: [0x03; 32],
-            repair_task_count: 2,
-            retention_manifest_count: 3,
-            gc_evictions_total: 4,
-            gc_freed_bytes_total: 5,
-            divergence_count: 1,
-            appeal_finance: None,
-        };
-        let encoded = norito::to_bytes(&report).expect("encode reconciliation report");
-
-        publisher
-            .publish_reconciliation_report(&report, &encoded)
-            .expect("publish reconciliation report");
-
-        let dir = temp.path().join("reconciliation");
-        let entries = fs::read_dir(&dir)
-            .expect("directory exists")
-            .map(|entry| entry.expect("dir entry").path())
-            .collect::<Vec<_>>();
-        assert_eq!(entries.len(), 4, "expected encoded + json + digests");
-
-        let json_path = entries
-            .iter()
-            .find(|path| path.extension().map(|ext| ext == "json").unwrap_or(false))
-            .expect("json artefact present");
-        let json_bytes = fs::read(json_path).expect("read json");
-        let value: JsonValue = norito::json::from_slice(&json_bytes).expect("json should parse");
-        let metadata = value
-            .get("metadata")
-            .and_then(JsonValue::as_object)
-            .expect("metadata");
-        let provider = metadata
-            .get("provider")
-            .and_then(JsonValue::as_str)
-            .expect("provider");
-        let divergence = metadata
-            .get("divergence_count")
-            .and_then(JsonValue::as_u64)
-            .expect("divergence_count");
-        assert_eq!(provider, hex::encode(report.provider_id));
-        assert_eq!(divergence, 1);
-        assert_single_runtime_external(temp.path(), "reconciliation", &encoded);
-    }
-
-    #[test]
-    fn filesystem_publisher_writes_reputation_snapshot_files() {
-        let temp = tempdir().expect("tempdir");
-        let publisher =
-            FilesystemGovernancePublisher::try_new(temp.path().to_path_buf()).expect("publisher");
-        let (snapshot, encoded) = sample_reputation_snapshot();
-
-        publisher
-            .publish_reputation_snapshot(&snapshot, &encoded)
-            .expect("publish reputation snapshot");
-
-        let snapshot_hex = hex::encode(snapshot.snapshot.snapshot_id);
-        let dir = temp
-            .path()
-            .join("reputation")
-            .join("snapshots")
-            .join(&snapshot_hex);
-        let entries = fs::read_dir(&dir)
-            .expect("snapshot directory exists")
-            .map(|entry| entry.expect("dir entry").path())
-            .collect::<Vec<_>>();
-        assert_eq!(entries.len(), 4, "expected encoded + json + digests");
-
-        let latest_to = temp.path().join("reputation").join("latest.to");
-        assert_eq!(
-            fs::read(&latest_to).expect("read latest reputation snapshot"),
-            encoded,
-            "latest pointer must contain canonical Norito bytes"
-        );
-
-        let latest_json = temp.path().join("reputation").join("latest.json");
-        let json_bytes = fs::read(latest_json).expect("read latest reputation json");
-        let value: JsonValue = norito::json::from_slice(&json_bytes).expect("json should parse");
-        let metadata = value
-            .get("metadata")
-            .and_then(JsonValue::as_object)
-            .expect("metadata");
-        assert_eq!(
-            metadata.get("snapshot_id_hex").and_then(JsonValue::as_str),
-            Some(snapshot_hex.as_str())
-        );
-        assert_eq!(
-            metadata.get("provider_count").and_then(JsonValue::as_u64),
-            Some(snapshot.snapshot.providers.len() as u64)
-        );
-    }
-}
+mod tests;

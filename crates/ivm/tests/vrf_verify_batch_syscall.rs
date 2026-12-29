@@ -1,9 +1,9 @@
 #![cfg(feature = "ivm_vrf_tests")]
 use ivm::{IVM, Memory, PointerType, host::DefaultHost};
 
-mod common;
+use crate::common;
 use blstrs::{G1Affine, G1Projective, G2Affine, G2Projective, Scalar};
-use common::assemble_syscalls;
+use common::{assemble_syscalls, make_raw_tlv as make_tlv};
 use group::{Curve, Group, prime::PrimeCurveAffine};
 use ivm::vrf::{VrfVerifyBatchRequest, VrfVerifyRequest};
 
@@ -22,18 +22,6 @@ fn hash_to_g1(msg: &[u8]) -> G1Affine {
 fn hash_to_g2(msg: &[u8]) -> G2Affine {
     const DST: &[u8] = b"BLS12381G2_XMD:SHA-256_SSWU_RO_IROHA_VRF_V1";
     G2Projective::hash_to_curve(msg, DST, &[]).to_affine()
-}
-
-fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
-    use iroha_crypto::Hash;
-    let mut out = Vec::with_capacity(7 + payload.len() + 32);
-    out.extend_from_slice(&type_id.to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = Hash::new(payload).into();
-    out.extend_from_slice(&h);
-    out
 }
 
 fn run_vrf_verify_batch(req: VrfVerifyBatchRequest) -> (u64, u64, u64) {

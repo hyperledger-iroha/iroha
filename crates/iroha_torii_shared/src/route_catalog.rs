@@ -954,9 +954,143 @@ fn validate_feature_name(
     }
 }
 
+const fn public_all_get(id: &'static str, path: &'static str) -> RouteDescriptor {
+    RouteDescriptor::new(
+        id,
+        HttpMethod::Get,
+        path,
+        ApiSurface::Public,
+        Listener::Torii,
+    )
+    .with_projections(RouteProjections::ALL)
+    .with_implicit_head(true)
+    .with_cors_options(true)
+}
+
+const fn public_all_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+    RouteDescriptor::new(
+        id,
+        HttpMethod::Post,
+        path,
+        ApiSurface::Public,
+        Listener::Torii,
+    )
+    .with_projections(RouteProjections::ALL)
+    .with_cors_options(true)
+}
+
+const fn public_documented_get(id: &'static str, path: &'static str) -> RouteDescriptor {
+    public_all_get(id, path).with_projections(RouteProjections::OPENAPI_AND_SDK)
+}
+
+const fn public_documented_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+    public_all_post(id, path).with_projections(RouteProjections::OPENAPI_AND_SDK)
+}
+
+const fn signed_public_documented_get(id: &'static str, path: &'static str) -> RouteDescriptor {
+    public_documented_get(id, path)
+        .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
+}
+
+const fn signed_public_documented_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+    public_documented_post(id, path)
+        .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
+}
+
+const fn app_api_all_get(id: &'static str, path: &'static str) -> RouteDescriptor {
+    public_all_get(id, path).with_feature_gate(FeatureGate::Feature("app_api"))
+}
+
+const fn app_api_all_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+    public_all_post(id, path).with_feature_gate(FeatureGate::Feature("app_api"))
+}
+
+const fn app_api_documented_get(id: &'static str, path: &'static str) -> RouteDescriptor {
+    public_documented_get(id, path).with_feature_gate(FeatureGate::Feature("app_api"))
+}
+
+const fn app_api_documented_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+    public_documented_post(id, path).with_feature_gate(FeatureGate::Feature("app_api"))
+}
+
+const fn app_api_signed_documented_get(id: &'static str, path: &'static str) -> RouteDescriptor {
+    signed_public_documented_get(id, path).with_feature_gate(FeatureGate::Feature("app_api"))
+}
+
+const fn app_api_signed_documented_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+    signed_public_documented_post(id, path).with_feature_gate(FeatureGate::Feature("app_api"))
+}
+
+const fn app_api_sdk_get(id: &'static str, path: &'static str) -> RouteDescriptor {
+    app_api_documented_get(id, path).with_projections(RouteProjections::SDK)
+}
+
+const fn app_api_sdk_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+    app_api_documented_post(id, path).with_projections(RouteProjections::SDK)
+}
+
+const fn app_api_protocol_get(id: &'static str, path: &'static str) -> RouteDescriptor {
+    RouteDescriptor::new(
+        id,
+        HttpMethod::Get,
+        path,
+        ApiSurface::Protocol,
+        Listener::Torii,
+    )
+    .with_authentication(AuthenticationPolicy::ProtocolHandshake)
+    .with_feature_gate(FeatureGate::Feature("app_api"))
+    .with_projections(RouteProjections::OPENAPI)
+    .with_path_policy(PathPolicy::ProtocolException {
+        reason: "streaming transport endpoint",
+    })
+    .with_implicit_head(true)
+}
+
+const fn app_api_unprojected_protocol_get(id: &'static str, path: &'static str) -> RouteDescriptor {
+    app_api_protocol_get(id, path).with_projections(RouteProjections::NONE)
+}
+
+const fn operator_documented_get(id: &'static str, path: &'static str) -> RouteDescriptor {
+    RouteDescriptor::new(
+        id,
+        HttpMethod::Get,
+        path,
+        ApiSurface::Operator,
+        Listener::Torii,
+    )
+    .with_authentication(AuthenticationPolicy::OperatorSignature)
+    .with_projections(RouteProjections::OPENAPI)
+    .with_implicit_head(true)
+}
+
+const fn operator_documented_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+    RouteDescriptor::new(
+        id,
+        HttpMethod::Post,
+        path,
+        ApiSurface::Operator,
+        Listener::Torii,
+    )
+    .with_authentication(AuthenticationPolicy::OperatorSignature)
+    .with_projections(RouteProjections::OPENAPI)
+}
+
+const fn app_api_operator_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+    operator_documented_post(id, path).with_feature_gate(FeatureGate::Feature("app_api"))
+}
+
 /// Final first-release offline route descriptors.
 pub mod offline {
-    use super::{ApiSurface, FeatureGate, HttpMethod, Listener, RouteDescriptor, RouteProjections};
+    use super::{FeatureGate, RouteDescriptor, public_documented_get, public_documented_post};
+
+    const fn offline_get(id: &'static str, path: &'static str) -> RouteDescriptor {
+        public_documented_get(id, path).with_feature_gate(FeatureGate::All(&["app_api", "offline"]))
+    }
+
+    const fn offline_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+        public_documented_post(id, path)
+            .with_feature_gate(FeatureGate::All(&["app_api", "offline"]))
+    }
 
     /// Fetch evaluated offline-payment readiness for an asset definition.
     pub const READINESS_PATH: &str = "/v1/offline/readiness";
@@ -970,62 +1104,16 @@ pub mod offline {
     pub const OPERATION_PATH: &str = "/v1/offline/operations/{operation_id}";
 
     /// Descriptor for offline-payment readiness evaluation.
-    pub const READINESS: RouteDescriptor = RouteDescriptor::new(
-        "offline.readiness",
-        HttpMethod::Get,
-        READINESS_PATH,
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_feature_gate(FeatureGate::All(&["app_api", "offline"]))
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    pub const READINESS: RouteDescriptor = offline_get("offline.readiness", READINESS_PATH);
     /// Descriptor for proof-bearing receiver-registration lineage resolution.
-    pub const RECIPIENT_LINEAGE: RouteDescriptor = RouteDescriptor::new(
-        "offline.receiver_lineage",
-        HttpMethod::Post,
-        RECIPIENT_LINEAGE_PATH,
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_feature_gate(FeatureGate::All(&["app_api", "offline"]))
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_cors_options(true);
+    pub const RECIPIENT_LINEAGE: RouteDescriptor =
+        offline_post("offline.receiver_lineage", RECIPIENT_LINEAGE_PATH);
     /// Descriptor for online-to-offline top-up submission.
-    pub const TOP_UP: RouteDescriptor = RouteDescriptor::new(
-        "offline.top_up",
-        HttpMethod::Post,
-        TOP_UP_PATH,
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_feature_gate(FeatureGate::All(&["app_api", "offline"]))
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_cors_options(true);
+    pub const TOP_UP: RouteDescriptor = offline_post("offline.top_up", TOP_UP_PATH);
     /// Descriptor for offline redemption submission.
-    pub const REDEEM: RouteDescriptor = RouteDescriptor::new(
-        "offline.redeem",
-        HttpMethod::Post,
-        REDEEM_PATH,
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_feature_gate(FeatureGate::All(&["app_api", "offline"]))
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_cors_options(true);
+    pub const REDEEM: RouteDescriptor = offline_post("offline.redeem", REDEEM_PATH);
     /// Descriptor for reading one offline operation.
-    pub const OPERATION: RouteDescriptor = RouteDescriptor::new(
-        "offline.operation",
-        HttpMethod::Get,
-        OPERATION_PATH,
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_feature_gate(FeatureGate::All(&["app_api", "offline"]))
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    pub const OPERATION: RouteDescriptor = offline_get("offline.operation", OPERATION_PATH);
 
     /// Canonical first-release offline API catalog.
     pub const ROUTES: &[RouteDescriptor] =
@@ -1034,23 +1122,7 @@ pub mod offline {
 
 /// Alias lookup, private evaluation, and recipient-resolution descriptors.
 pub mod aliases {
-    use super::{
-        ApiSurface, AuthenticationPolicy, FeatureGate, HttpMethod, Listener, RouteDescriptor,
-        RouteProjections,
-    };
-
-    const fn public_lookup(stable_route_id: &'static str, path: &'static str) -> RouteDescriptor {
-        RouteDescriptor::new(
-            stable_route_id,
-            HttpMethod::Post,
-            path,
-            ApiSurface::Public,
-            Listener::Torii,
-        )
-        .with_feature_gate(FeatureGate::Feature("app_api"))
-        .with_projections(RouteProjections::ALL)
-        .with_cors_options(true)
-    }
+    use super::{AuthenticationPolicy, RouteDescriptor, app_api_all_post as public_lookup};
 
     /// Resolve an account alias.
     pub const RESOLVE: RouteDescriptor = public_lookup("aliases.resolve", "/v1/aliases/resolve");
@@ -1193,149 +1265,74 @@ pub mod operator_authentication {
 pub mod core {
     use super::{
         ApiSurface, AuthenticationPolicy, FeatureGate, HttpMethod, Listener, PathPolicy,
-        RouteDescriptor, RouteProjections,
+        RouteDescriptor, RouteProjections, operator_documented_get, operator_documented_post,
+        public_all_get, public_documented_get, signed_public_documented_get,
+        signed_public_documented_post,
     };
 
+    const fn protocol_probe(
+        id: &'static str,
+        path: &'static str,
+        reason: &'static str,
+    ) -> RouteDescriptor {
+        RouteDescriptor::new(
+            id,
+            HttpMethod::Get,
+            path,
+            ApiSurface::Protocol,
+            Listener::Torii,
+        )
+        .with_authentication(AuthenticationPolicy::Unauthenticated)
+        .with_projections(RouteProjections::ALL)
+        .with_path_policy(PathPolicy::ProtocolException { reason })
+        .with_implicit_head(true)
+    }
+
     /// Node API/build information.
-    pub const API_VERSION: RouteDescriptor = RouteDescriptor::new(
-        "core.api_version",
-        HttpMethod::Get,
-        "/v1/api/version",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_projections(RouteProjections::ALL)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    pub const API_VERSION: RouteDescriptor = public_all_get("core.api_version", "/v1/api/version");
     /// Connected peers.
-    pub const PEERS: RouteDescriptor = RouteDescriptor::new(
-        "core.peers",
-        HttpMethod::Get,
-        "/v1/peers",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_projections(RouteProjections::ALL)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    pub const PEERS: RouteDescriptor = public_all_get("core.peers", "/v1/peers");
     /// Orchestrator-compatible liveness probe.
-    pub const HEALTH: RouteDescriptor = RouteDescriptor::new(
+    pub const HEALTH: RouteDescriptor = protocol_probe(
         "protocol.health",
-        HttpMethod::Get,
         "/health",
-        ApiSurface::Protocol,
-        Listener::Torii,
-    )
-    .with_authentication(AuthenticationPolicy::Unauthenticated)
-    .with_projections(RouteProjections::ALL)
-    .with_path_policy(PathPolicy::ProtocolException {
-        reason: "orchestrator health-probe convention",
-    })
-    .with_implicit_head(true);
+        "orchestrator health-probe convention",
+    );
     /// Process-only liveness probe. This does not imply protocol readiness.
-    pub const LIVEZ: RouteDescriptor = RouteDescriptor::new(
+    pub const LIVEZ: RouteDescriptor = protocol_probe(
         "protocol.livez",
-        HttpMethod::Get,
         "/livez",
-        ApiSurface::Protocol,
-        Listener::Torii,
-    )
-    .with_authentication(AuthenticationPolicy::Unauthenticated)
-    .with_projections(RouteProjections::ALL)
-    .with_path_policy(PathPolicy::ProtocolException {
-        reason: "orchestrator liveness-probe convention",
-    })
-    .with_implicit_head(true);
+        "orchestrator liveness-probe convention",
+    );
     /// Complete node readiness probe, including mandatory offline cash.
-    pub const READYZ: RouteDescriptor = RouteDescriptor::new(
+    pub const READYZ: RouteDescriptor = protocol_probe(
         "protocol.readyz",
-        HttpMethod::Get,
         "/readyz",
-        ApiSurface::Protocol,
-        Listener::Torii,
-    )
-    .with_authentication(AuthenticationPolicy::Unauthenticated)
-    .with_projections(RouteProjections::ALL)
-    .with_path_policy(PathPolicy::ProtocolException {
-        reason: "orchestrator readiness-probe convention",
-    })
-    .with_implicit_head(true);
+        "orchestrator readiness-probe convention",
+    );
     /// Read the effective node configuration.
-    pub const CONFIGURATION_GET: RouteDescriptor = RouteDescriptor::new(
-        "operator.configuration.read",
-        HttpMethod::Get,
-        "/v1/configuration",
-        ApiSurface::Operator,
-        Listener::Torii,
-    )
-    .with_authentication(AuthenticationPolicy::OperatorSignature)
-    .with_projections(RouteProjections::OPENAPI)
-    .with_implicit_head(true);
+    pub const CONFIGURATION_GET: RouteDescriptor =
+        operator_documented_get("operator.configuration.read", "/v1/configuration");
     /// Update mutable node configuration.
-    pub const CONFIGURATION_POST: RouteDescriptor = RouteDescriptor::new(
-        "operator.configuration.update",
-        HttpMethod::Post,
-        "/v1/configuration",
-        ApiSurface::Operator,
-        Listener::Torii,
-    )
-    .with_authentication(AuthenticationPolicy::OperatorSignature)
-    .with_projections(RouteProjections::OPENAPI);
+    pub const CONFIGURATION_POST: RouteDescriptor =
+        operator_documented_post("operator.configuration.update", "/v1/configuration");
     /// Read the current Nexus lane lifecycle commitment.
-    pub const NEXUS_LIFECYCLE_GET: RouteDescriptor = RouteDescriptor::new(
-        "nexus.lifecycle.read",
-        HttpMethod::Get,
-        "/v1/nexus/lifecycle",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    pub const NEXUS_LIFECYCLE_GET: RouteDescriptor =
+        public_documented_get("nexus.lifecycle.read", "/v1/nexus/lifecycle");
     /// Read newest ledger headers.
-    pub const LEDGER_HEADERS: RouteDescriptor = RouteDescriptor::new(
-        "ledger.headers",
-        HttpMethod::Get,
-        "/v1/ledger/headers",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    pub const LEDGER_HEADERS: RouteDescriptor =
+        public_documented_get("ledger.headers", "/v1/ledger/headers");
     /// Read a ledger execution-state root.
-    pub const LEDGER_STATE_ROOT: RouteDescriptor = RouteDescriptor::new(
-        "ledger.state_root",
-        HttpMethod::Get,
-        "/v1/ledger/state/{height}",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    pub const LEDGER_STATE_ROOT: RouteDescriptor =
+        public_documented_get("ledger.state_root", "/v1/ledger/state/{height}");
     /// Read a ledger execution-state proof.
-    pub const LEDGER_STATE_PROOF: RouteDescriptor = RouteDescriptor::new(
-        "ledger.state_proof",
-        HttpMethod::Get,
-        "/v1/ledger/state-proof/{height}",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    pub const LEDGER_STATE_PROOF: RouteDescriptor =
+        public_documented_get("ledger.state_proof", "/v1/ledger/state-proof/{height}");
     /// Read a transaction-entry proof from a block.
-    pub const LEDGER_BLOCK_PROOF: RouteDescriptor = RouteDescriptor::new(
+    pub const LEDGER_BLOCK_PROOF: RouteDescriptor = public_documented_get(
         "ledger.block_proof",
-        HttpMethod::Get,
         "/v1/ledger/block/{height}/proof/{entry_hash}",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    );
     /// Internal peer-to-peer Torii HTTP proxy.
     pub const INTERNAL_PROXY: RouteDescriptor = RouteDescriptor::new(
         "operator.internal_torii_proxy",
@@ -1347,73 +1344,23 @@ pub mod core {
     .with_feature_gate(FeatureGate::Any(&["p2p_ws", "connect"]))
     .with_authentication(AuthenticationPolicy::IdentityBoundSignature);
     /// Read the VPN client profile.
-    pub const VPN_PROFILE: RouteDescriptor = RouteDescriptor::new(
-        "vpn.profile",
-        HttpMethod::Get,
-        "/v1/vpn/profile",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    pub const VPN_PROFILE: RouteDescriptor =
+        public_documented_get("vpn.profile", "/v1/vpn/profile");
     /// Create a VPN price quote.
-    pub const VPN_QUOTE_CREATE: RouteDescriptor = RouteDescriptor::new(
-        "vpn.quote.create",
-        HttpMethod::Post,
-        "/v1/vpn/quotes",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_cors_options(true);
+    pub const VPN_QUOTE_CREATE: RouteDescriptor =
+        signed_public_documented_post("vpn.quote.create", "/v1/vpn/quotes");
     /// Create a VPN session.
-    pub const VPN_SESSION_CREATE: RouteDescriptor = RouteDescriptor::new(
-        "vpn.session.create",
-        HttpMethod::Post,
-        "/v1/vpn/sessions",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_cors_options(true);
+    pub const VPN_SESSION_CREATE: RouteDescriptor =
+        signed_public_documented_post("vpn.session.create", "/v1/vpn/sessions");
     /// List VPN settlement receipts.
-    pub const VPN_RECEIPTS: RouteDescriptor = RouteDescriptor::new(
-        "vpn.receipt.list",
-        HttpMethod::Get,
-        "/v1/vpn/receipts",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    pub const VPN_RECEIPTS: RouteDescriptor =
+        signed_public_documented_get("vpn.receipt.list", "/v1/vpn/receipts");
     /// Submit a VPN settlement receipt.
-    pub const VPN_RECEIPT_SUBMIT: RouteDescriptor = RouteDescriptor::new(
-        "vpn.receipt.submit",
-        HttpMethod::Post,
-        "/v1/vpn/receipts",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_cors_options(true);
+    pub const VPN_RECEIPT_SUBMIT: RouteDescriptor =
+        signed_public_documented_post("vpn.receipt.submit", "/v1/vpn/receipts");
     /// Read one VPN session.
-    pub const VPN_SESSION: RouteDescriptor = RouteDescriptor::new(
-        "vpn.session.read",
-        HttpMethod::Get,
-        "/v1/vpn/sessions/{session_id}",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    pub const VPN_SESSION: RouteDescriptor =
+        signed_public_documented_get("vpn.session.read", "/v1/vpn/sessions/{session_id}");
     /// Delete one VPN session.
     pub const VPN_SESSION_DELETE: RouteDescriptor = RouteDescriptor::new(
         "vpn.session.delete",
@@ -1426,27 +1373,10 @@ pub mod core {
     .with_projections(RouteProjections::OPENAPI_AND_SDK)
     .with_cors_options(true);
     /// Read the node's wall-clock sample.
-    pub const TIME_NOW: RouteDescriptor = RouteDescriptor::new(
-        "time.now",
-        HttpMethod::Get,
-        "/v1/time/now",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    pub const TIME_NOW: RouteDescriptor = public_documented_get("time.now", "/v1/time/now");
     /// Read time synchronization status.
-    pub const TIME_STATUS: RouteDescriptor = RouteDescriptor::new(
-        "time.status",
-        HttpMethod::Get,
-        "/v1/time/status",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    pub const TIME_STATUS: RouteDescriptor =
+        public_documented_get("time.status", "/v1/time/status");
 
     /// Core information routes registered by `add_core_info_routes`.
     pub const INFO_ROUTES: &[RouteDescriptor] = &[
@@ -1482,67 +1412,55 @@ pub mod diagnostic {
         RouteDescriptor, RouteMatch, RouteProjections,
     };
 
+    const fn diagnostic_get(
+        id: &'static str,
+        path: &'static str,
+        feature: &'static str,
+        reason: &'static str,
+    ) -> RouteDescriptor {
+        RouteDescriptor::new(
+            id,
+            HttpMethod::Get,
+            path,
+            ApiSurface::Diagnostic,
+            Listener::Torii,
+        )
+        .with_feature_gate(FeatureGate::Feature(feature))
+        .with_authentication(AuthenticationPolicy::Unauthenticated)
+        .with_projections(RouteProjections::OPENAPI)
+        .with_path_policy(PathPolicy::ProtocolException { reason })
+        .with_implicit_head(true)
+    }
+
     /// Root diagnostic status document.
-    pub const STATUS: RouteDescriptor = RouteDescriptor::new(
+    pub const STATUS: RouteDescriptor = diagnostic_get(
         "diagnostic.status",
-        HttpMethod::Get,
         "/status",
-        ApiSurface::Diagnostic,
-        Listener::Torii,
-    )
-    .with_feature_gate(FeatureGate::Feature("telemetry"))
-    .with_authentication(AuthenticationPolicy::Unauthenticated)
-    .with_projections(RouteProjections::OPENAPI)
-    .with_path_policy(PathPolicy::ProtocolException {
-        reason: "established infrastructure status endpoint",
-    })
-    .with_implicit_head(true);
+        "telemetry",
+        "established infrastructure status endpoint",
+    );
     /// Namespaced diagnostic status documents.
-    pub const STATUS_TAIL: RouteDescriptor = RouteDescriptor::new(
+    pub const STATUS_TAIL: RouteDescriptor = diagnostic_get(
         "diagnostic.status_namespace",
-        HttpMethod::Get,
         "/status/{*tail}",
-        ApiSurface::Diagnostic,
-        Listener::Torii,
+        "telemetry",
+        "status namespace is a reviewed diagnostic wildcard",
     )
-    .with_feature_gate(FeatureGate::Feature("telemetry"))
-    .with_authentication(AuthenticationPolicy::Unauthenticated)
-    .with_projections(RouteProjections::OPENAPI)
-    .with_route_match(RouteMatch::Wildcard)
-    .with_path_policy(PathPolicy::ProtocolException {
-        reason: "status namespace is a reviewed diagnostic wildcard",
-    })
-    .with_implicit_head(true);
+    .with_route_match(RouteMatch::Wildcard);
     /// Prometheus metrics exposition.
-    pub const METRICS: RouteDescriptor = RouteDescriptor::new(
+    pub const METRICS: RouteDescriptor = diagnostic_get(
         "diagnostic.metrics",
-        HttpMethod::Get,
         "/metrics",
-        ApiSurface::Diagnostic,
-        Listener::Torii,
-    )
-    .with_feature_gate(FeatureGate::Feature("telemetry"))
-    .with_authentication(AuthenticationPolicy::Unauthenticated)
-    .with_projections(RouteProjections::OPENAPI)
-    .with_path_policy(PathPolicy::ProtocolException {
-        reason: "Prometheus exposition convention",
-    })
-    .with_implicit_head(true);
+        "telemetry",
+        "Prometheus exposition convention",
+    );
     /// CPU profiling capture.
-    pub const PROFILE: RouteDescriptor = RouteDescriptor::new(
+    pub const PROFILE: RouteDescriptor = diagnostic_get(
         "diagnostic.cpu_profile",
-        HttpMethod::Get,
         "/debug/pprof/profile",
-        ApiSurface::Diagnostic,
-        Listener::Torii,
-    )
-    .with_feature_gate(FeatureGate::Feature("profiling"))
-    .with_authentication(AuthenticationPolicy::Unauthenticated)
-    .with_projections(RouteProjections::OPENAPI)
-    .with_path_policy(PathPolicy::ProtocolException {
-        reason: "pprof tooling convention",
-    })
-    .with_implicit_head(true);
+        "profiling",
+        "pprof tooling convention",
+    );
     /// Runtime schema document.
     pub const SCHEMA: RouteDescriptor = RouteDescriptor::new(
         "protocol.schema",
@@ -1602,137 +1520,52 @@ pub mod diagnostic {
 
 /// Transaction, query, proof, and pipeline routes.
 pub mod pipeline {
-    use super::{ApiSurface, FeatureGate, HttpMethod, Listener, RouteDescriptor, RouteProjections};
+    use super::{
+        RouteDescriptor, app_api_documented_get, public_all_post, public_documented_get,
+        public_documented_post,
+    };
 
     /// Submit one signed transaction.
-    pub const TRANSACTION: RouteDescriptor = RouteDescriptor::new(
-        "pipeline.transaction.submit",
-        HttpMethod::Post,
-        "/v1/pipeline/transactions",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_projections(RouteProjections::ALL)
-    .with_cors_options(true);
+    pub const TRANSACTION: RouteDescriptor =
+        public_all_post("pipeline.transaction.submit", "/v1/pipeline/transactions");
     /// Submit a transaction entrypoint envelope.
-    pub const TRANSACTION_ENTRYPOINT: RouteDescriptor = RouteDescriptor::new(
+    pub const TRANSACTION_ENTRYPOINT: RouteDescriptor = public_documented_post(
         "pipeline.transaction_entrypoint.submit",
-        HttpMethod::Post,
         "/v1/pipeline/transaction-entrypoints",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_cors_options(true);
+    );
     /// Submit a batch of signed transactions.
-    pub const TRANSACTIONS_BATCH: RouteDescriptor = RouteDescriptor::new(
+    pub const TRANSACTIONS_BATCH: RouteDescriptor = public_documented_post(
         "pipeline.transaction_batch.submit",
-        HttpMethod::Post,
         "/v1/pipeline/transactions/batch",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_cors_options(true);
+    );
     /// Execute a signed query.
-    pub const QUERY: RouteDescriptor = RouteDescriptor::new(
-        "query.execute",
-        HttpMethod::Post,
-        "/v1/query",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_projections(RouteProjections::ALL)
-    .with_cors_options(true);
+    pub const QUERY: RouteDescriptor = public_all_post("query.execute", "/v1/query");
     /// Read one proof record.
-    pub const PROOF: RouteDescriptor = RouteDescriptor::new(
-        "proof.read",
-        HttpMethod::Get,
-        "/v1/proofs/{id}",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_feature_gate(FeatureGate::Feature("app_api"))
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    pub const PROOF: RouteDescriptor = app_api_documented_get("proof.read", "/v1/proofs/{id}");
     /// Read proof-retention state.
-    pub const PROOF_RETENTION: RouteDescriptor = RouteDescriptor::new(
-        "proof.retention",
-        HttpMethod::Get,
-        "/v1/proofs/retention",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    pub const PROOF_RETENTION: RouteDescriptor =
+        public_documented_get("proof.retention", "/v1/proofs/retention");
     /// Read the status of a submitted pipeline transaction.
-    pub const TRANSACTION_STATUS: RouteDescriptor = RouteDescriptor::new(
+    pub const TRANSACTION_STATUS: RouteDescriptor = public_documented_get(
         "pipeline.transaction_status",
-        HttpMethod::Get,
         "/v1/pipeline/transactions/status",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    );
     /// Read pipeline admission readiness before submitting work.
-    pub const PREFLIGHT: RouteDescriptor = RouteDescriptor::new(
-        "pipeline.preflight",
-        HttpMethod::Get,
-        "/v1/pipeline/preflight",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    pub const PREFLIGHT: RouteDescriptor =
+        public_documented_get("pipeline.preflight", "/v1/pipeline/preflight");
     /// List trigger completion records.
-    pub const TRIGGER_COMPLETIONS: RouteDescriptor = RouteDescriptor::new(
-        "trigger.completion.list",
-        HttpMethod::Get,
-        "/v1/triggers/completed",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    pub const TRIGGER_COMPLETIONS: RouteDescriptor =
+        public_documented_get("trigger.completion.list", "/v1/triggers/completed");
     /// Read recovery information for one block height.
-    pub const RECOVERY: RouteDescriptor = RouteDescriptor::new(
-        "pipeline.recovery",
-        HttpMethod::Get,
-        "/v1/pipeline/recovery/{height}",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    pub const RECOVERY: RouteDescriptor =
+        public_documented_get("pipeline.recovery", "/v1/pipeline/recovery/{height}");
     /// Read `FastPQ` proofs associated with one recovery height.
-    pub const RECOVERY_FASTPQ_PROOFS: RouteDescriptor = RouteDescriptor::new(
+    pub const RECOVERY_FASTPQ_PROOFS: RouteDescriptor = public_documented_get(
         "pipeline.recovery_fastpq_proofs",
-        HttpMethod::Get,
         "/v1/pipeline/recovery/{height}/fastpq-proofs",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    );
     /// Read the effective public policy document.
-    pub const POLICY: RouteDescriptor = RouteDescriptor::new(
-        "policy.read",
-        HttpMethod::Get,
-        "/v1/policy",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_projections(RouteProjections::OPENAPI_AND_SDK)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    pub const POLICY: RouteDescriptor = public_documented_get("policy.read", "/v1/policy");
 
     /// Pipeline routes currently registered through the authoritative builder.
     pub const ROUTES: &[RouteDescriptor] = &[
@@ -1866,32 +1699,9 @@ pub mod iso20022 {
 
 /// Data-availability ingestion, proof-policy, commitment, and pin descriptors.
 pub mod data_availability {
-    use super::{ApiSurface, FeatureGate, HttpMethod, Listener, RouteDescriptor, RouteProjections};
-
-    const fn public_post(stable_route_id: &'static str, path: &'static str) -> RouteDescriptor {
-        RouteDescriptor::new(
-            stable_route_id,
-            HttpMethod::Post,
-            path,
-            ApiSurface::Public,
-            Listener::Torii,
-        )
-        .with_projections(RouteProjections::ALL)
-        .with_cors_options(true)
-    }
-
-    const fn public_get(stable_route_id: &'static str, path: &'static str) -> RouteDescriptor {
-        RouteDescriptor::new(
-            stable_route_id,
-            HttpMethod::Get,
-            path,
-            ApiSurface::Public,
-            Listener::Torii,
-        )
-        .with_projections(RouteProjections::ALL)
-        .with_implicit_head(true)
-        .with_cors_options(true)
-    }
+    use super::{
+        FeatureGate, RouteDescriptor, public_all_get as public_get, public_all_post as public_post,
+    };
 
     /// Ingest a data-availability blob and routing manifest.
     pub const INGEST: RouteDescriptor = public_post("data_availability.ingest", "/v1/da/ingest")
@@ -1956,34 +1766,7 @@ pub mod data_availability {
 
 /// Musubi package-registry and unsigned-instruction builder descriptors.
 pub mod musubi {
-    use super::{ApiSurface, FeatureGate, HttpMethod, Listener, RouteDescriptor, RouteProjections};
-
-    const fn app_get(stable_route_id: &'static str, path: &'static str) -> RouteDescriptor {
-        RouteDescriptor::new(
-            stable_route_id,
-            HttpMethod::Get,
-            path,
-            ApiSurface::Public,
-            Listener::Torii,
-        )
-        .with_feature_gate(FeatureGate::Feature("app_api"))
-        .with_projections(RouteProjections::ALL)
-        .with_implicit_head(true)
-        .with_cors_options(true)
-    }
-
-    const fn app_post(stable_route_id: &'static str, path: &'static str) -> RouteDescriptor {
-        RouteDescriptor::new(
-            stable_route_id,
-            HttpMethod::Post,
-            path,
-            ApiSurface::Public,
-            Listener::Torii,
-        )
-        .with_feature_gate(FeatureGate::Feature("app_api"))
-        .with_projections(RouteProjections::ALL)
-        .with_cors_options(true)
-    }
+    use super::{RouteDescriptor, app_api_all_get as app_get, app_api_all_post as app_post};
 
     /// Search package records.
     pub const PACKAGES: RouteDescriptor = app_get("musubi.package.search", "/v1/musubi/packages");
@@ -2034,9 +1817,17 @@ pub mod musubi {
 /// Protocol-native event and peer transports.
 pub mod streaming {
     use super::{
-        ApiSurface, AuthenticationPolicy, FeatureGate, HttpMethod, Listener, PathPolicy,
-        RouteDescriptor, RouteProjections,
+        ApiSurface, AuthenticationPolicy, HttpMethod, Listener, PathPolicy, RouteDescriptor,
+        RouteProjections, app_api_protocol_get,
     };
+
+    const fn application_stream(
+        id: &'static str,
+        path: &'static str,
+        reason: &'static str,
+    ) -> RouteDescriptor {
+        app_api_protocol_get(id, path).with_path_policy(PathPolicy::ProtocolException { reason })
+    }
 
     /// Peer-to-peer WebSocket upgrade endpoint.
     pub const P2P: RouteDescriptor = RouteDescriptor::new(
@@ -2053,65 +1844,29 @@ pub mod streaming {
     })
     .with_implicit_head(true);
     /// SSE event stream.
-    pub const EVENTS_SSE: RouteDescriptor = RouteDescriptor::new(
+    pub const EVENTS_SSE: RouteDescriptor = application_stream(
         "events.stream_sse",
-        HttpMethod::Get,
         "/v1/events/sse",
-        ApiSurface::Protocol,
-        Listener::Torii,
-    )
-    .with_feature_gate(FeatureGate::Feature("app_api"))
-    .with_authentication(AuthenticationPolicy::ProtocolHandshake)
-    .with_projections(RouteProjections::OPENAPI)
-    .with_path_policy(PathPolicy::ProtocolException {
-        reason: "SSE transport endpoint; stream contract is not an ordinary resource",
-    })
-    .with_implicit_head(true);
+        "SSE transport endpoint; stream contract is not an ordinary resource",
+    );
     /// Contract-event SSE stream.
-    pub const CONTRACT_EVENTS_SSE: RouteDescriptor = RouteDescriptor::new(
+    pub const CONTRACT_EVENTS_SSE: RouteDescriptor = application_stream(
         "contracts.events_stream_sse",
-        HttpMethod::Get,
         "/v1/contracts/events/sse",
-        ApiSurface::Protocol,
-        Listener::Torii,
-    )
-    .with_feature_gate(FeatureGate::Feature("app_api"))
-    .with_authentication(AuthenticationPolicy::ProtocolHandshake)
-    .with_projections(RouteProjections::OPENAPI)
-    .with_path_policy(PathPolicy::ProtocolException {
-        reason: "SSE transport endpoint; stream contract is not an ordinary resource",
-    })
-    .with_implicit_head(true);
+        "SSE transport endpoint; stream contract is not an ordinary resource",
+    );
     /// Event subscription WebSocket.
-    pub const SUBSCRIPTION_WS: RouteDescriptor = RouteDescriptor::new(
+    pub const SUBSCRIPTION_WS: RouteDescriptor = application_stream(
         "events.stream_websocket",
-        HttpMethod::Get,
         "/v1/events/ws",
-        ApiSurface::Protocol,
-        Listener::Torii,
-    )
-    .with_feature_gate(FeatureGate::Feature("app_api"))
-    .with_authentication(AuthenticationPolicy::ProtocolHandshake)
-    .with_projections(RouteProjections::OPENAPI)
-    .with_path_policy(PathPolicy::ProtocolException {
-        reason: "WebSocket transport endpoint",
-    })
-    .with_implicit_head(true);
+        "WebSocket transport endpoint",
+    );
     /// Block stream WebSocket.
-    pub const BLOCKS_WS: RouteDescriptor = RouteDescriptor::new(
+    pub const BLOCKS_WS: RouteDescriptor = application_stream(
         "blocks.stream_websocket",
-        HttpMethod::Get,
         "/v1/blocks/stream",
-        ApiSurface::Protocol,
-        Listener::Torii,
-    )
-    .with_feature_gate(FeatureGate::Feature("app_api"))
-    .with_authentication(AuthenticationPolicy::ProtocolHandshake)
-    .with_projections(RouteProjections::OPENAPI)
-    .with_path_policy(PathPolicy::ProtocolException {
-        reason: "WebSocket transport endpoint",
-    })
-    .with_implicit_head(true);
+        "WebSocket transport endpoint",
+    );
 
     /// Application streaming routes registered when `app_api` is compiled.
     pub const APP_ROUTES: &[RouteDescriptor] =
@@ -2214,7 +1969,7 @@ pub mod connect {
 pub mod telemetry {
     use super::{
         ApiSurface, AuthenticationPolicy, FeatureGate, HttpMethod, Listener, RouteDescriptor,
-        RouteProjections,
+        RouteProjections, app_api_all_get as app_get, app_api_all_post as app_post,
     };
 
     const fn telemetry_operator_get(id: &'static str, path: &'static str) -> RouteDescriptor {
@@ -2241,33 +1996,6 @@ pub mod telemetry {
         )
         .with_feature_gate(FeatureGate::Feature("telemetry"))
         .with_projections(RouteProjections::OPENAPI_AND_SDK)
-        .with_cors_options(true)
-    }
-
-    const fn app_get(id: &'static str, path: &'static str) -> RouteDescriptor {
-        RouteDescriptor::new(
-            id,
-            HttpMethod::Get,
-            path,
-            ApiSurface::Public,
-            Listener::Torii,
-        )
-        .with_feature_gate(FeatureGate::Feature("app_api"))
-        .with_projections(RouteProjections::ALL)
-        .with_implicit_head(true)
-        .with_cors_options(true)
-    }
-
-    const fn app_post(id: &'static str, path: &'static str) -> RouteDescriptor {
-        RouteDescriptor::new(
-            id,
-            HttpMethod::Post,
-            path,
-            ApiSurface::Public,
-            Listener::Torii,
-        )
-        .with_feature_gate(FeatureGate::Feature("app_api"))
-        .with_projections(RouteProjections::ALL)
         .with_cors_options(true)
     }
 
@@ -2317,21 +2045,8 @@ pub mod telemetry {
 pub mod sumeragi {
     use super::{
         ApiSurface, AuthenticationPolicy, FeatureGate, HttpMethod, Listener, PathPolicy,
-        RouteDescriptor, RouteProjections,
+        RouteDescriptor, RouteProjections, public_all_get as public_get,
     };
-
-    const fn public_get(id: &'static str, path: &'static str) -> RouteDescriptor {
-        RouteDescriptor::new(
-            id,
-            HttpMethod::Get,
-            path,
-            ApiSurface::Public,
-            Listener::Torii,
-        )
-        .with_projections(RouteProjections::ALL)
-        .with_implicit_head(true)
-        .with_cors_options(true)
-    }
 
     const fn public_sccp_get(id: &'static str, path: &'static str) -> RouteDescriptor {
         public_get(id, path).with_projections(RouteProjections::OPENAPI_AND_SDK)
@@ -2524,77 +2239,15 @@ pub mod sumeragi {
 pub mod runtime_governance {
     use super::{
         ApiSurface, AuthenticationPolicy, FeatureGate, HttpMethod, Listener, PathPolicy,
-        RouteDescriptor, RouteProjections,
+        RouteDescriptor, RouteProjections, app_api_documented_get as app_get,
+        app_api_documented_post as app_post, app_api_operator_post as app_operator_post,
+        app_api_signed_documented_get as app_signed_get, operator_documented_get as operator_get,
+        operator_documented_post as operator_post, public_documented_get as public_get,
+        public_documented_post as public_post,
     };
-
-    const fn public_get(id: &'static str, path: &'static str) -> RouteDescriptor {
-        RouteDescriptor::new(
-            id,
-            HttpMethod::Get,
-            path,
-            ApiSurface::Public,
-            Listener::Torii,
-        )
-        .with_projections(RouteProjections::OPENAPI_AND_SDK)
-        .with_implicit_head(true)
-        .with_cors_options(true)
-    }
-
-    const fn public_post(id: &'static str, path: &'static str) -> RouteDescriptor {
-        RouteDescriptor::new(
-            id,
-            HttpMethod::Post,
-            path,
-            ApiSurface::Public,
-            Listener::Torii,
-        )
-        .with_projections(RouteProjections::OPENAPI_AND_SDK)
-        .with_cors_options(true)
-    }
-
-    const fn app_get(id: &'static str, path: &'static str) -> RouteDescriptor {
-        public_get(id, path).with_feature_gate(FeatureGate::Feature("app_api"))
-    }
-
-    const fn app_signed_get(id: &'static str, path: &'static str) -> RouteDescriptor {
-        app_get(id, path).with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
-    }
-
-    const fn app_post(id: &'static str, path: &'static str) -> RouteDescriptor {
-        public_post(id, path).with_feature_gate(FeatureGate::Feature("app_api"))
-    }
-
-    const fn operator_get(id: &'static str, path: &'static str) -> RouteDescriptor {
-        RouteDescriptor::new(
-            id,
-            HttpMethod::Get,
-            path,
-            ApiSurface::Operator,
-            Listener::Torii,
-        )
-        .with_authentication(AuthenticationPolicy::OperatorSignature)
-        .with_projections(RouteProjections::OPENAPI)
-        .with_implicit_head(true)
-    }
-
-    const fn operator_post(id: &'static str, path: &'static str) -> RouteDescriptor {
-        RouteDescriptor::new(
-            id,
-            HttpMethod::Post,
-            path,
-            ApiSurface::Operator,
-            Listener::Torii,
-        )
-        .with_authentication(AuthenticationPolicy::OperatorSignature)
-        .with_projections(RouteProjections::OPENAPI)
-    }
 
     const fn app_operator_get(id: &'static str, path: &'static str) -> RouteDescriptor {
         operator_get(id, path).with_feature_gate(FeatureGate::Feature("app_api"))
-    }
-
-    const fn app_operator_post(id: &'static str, path: &'static str) -> RouteDescriptor {
-        operator_post(id, path).with_feature_gate(FeatureGate::Feature("app_api"))
     }
 
     /// Read registered zero-knowledge roots.
@@ -2916,70 +2569,14 @@ pub mod runtime_governance {
 pub mod sorafs {
     use super::{
         ApiSurface, AuthenticationPolicy, FeatureGate, HttpMethod, Listener, PathPolicy,
-        RouteDescriptor, RouteMatch, RouteProjections,
+        RouteDescriptor, RouteMatch, RouteProjections, app_api_documented_get as documented_get,
+        app_api_documented_post as documented_post,
+        app_api_signed_documented_get as authenticated_documented_get,
+        app_api_signed_documented_post as authenticated_documented_post,
     };
 
-    const fn public_get(
-        stable_route_id: &'static str,
-        path: &'static str,
-        projections: RouteProjections,
-    ) -> RouteDescriptor {
-        RouteDescriptor::new(
-            stable_route_id,
-            HttpMethod::Get,
-            path,
-            ApiSurface::Public,
-            Listener::Torii,
-        )
-        .with_feature_gate(FeatureGate::Feature("app_api"))
-        .with_projections(projections)
-        .with_implicit_head(true)
-        .with_cors_options(true)
-    }
-
-    const fn public_post(
-        stable_route_id: &'static str,
-        path: &'static str,
-        projections: RouteProjections,
-    ) -> RouteDescriptor {
-        RouteDescriptor::new(
-            stable_route_id,
-            HttpMethod::Post,
-            path,
-            ApiSurface::Public,
-            Listener::Torii,
-        )
-        .with_feature_gate(FeatureGate::Feature("app_api"))
-        .with_projections(projections)
-        .with_cors_options(true)
-    }
-
-    const fn documented_get(stable_route_id: &'static str, path: &'static str) -> RouteDescriptor {
-        public_get(stable_route_id, path, RouteProjections::OPENAPI_AND_SDK)
-    }
-
-    const fn documented_post(stable_route_id: &'static str, path: &'static str) -> RouteDescriptor {
-        public_post(stable_route_id, path, RouteProjections::OPENAPI_AND_SDK)
-    }
-
-    const fn authenticated_documented_get(
-        stable_route_id: &'static str,
-        path: &'static str,
-    ) -> RouteDescriptor {
-        documented_get(stable_route_id, path)
-            .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
-    }
-
-    const fn authenticated_documented_post(
-        stable_route_id: &'static str,
-        path: &'static str,
-    ) -> RouteDescriptor {
-        documented_post(stable_route_id, path)
-            .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
-    }
-
     const fn local_get(stable_route_id: &'static str, path: &'static str) -> RouteDescriptor {
-        public_get(stable_route_id, path, RouteProjections::NONE)
+        documented_get(stable_route_id, path).with_projections(RouteProjections::NONE)
     }
 
     const fn delegated_routing_get(
@@ -3149,11 +2746,11 @@ pub mod sorafs {
         "/v1/sorafs/transparency/explorer",
     );
     /// Read the browser-native transparency explorer UI.
-    pub const TRANSPARENCY_EXPLORER_UI: RouteDescriptor = public_get(
+    pub const TRANSPARENCY_EXPLORER_UI: RouteDescriptor = documented_get(
         "sorafs.transparency_explorer.ui",
         "/v1/sorafs/transparency/explorer/ui",
-        RouteProjections::OPENAPI,
-    );
+    )
+    .with_projections(RouteProjections::OPENAPI);
     /// Submit a typed transparency source entry.
     pub const TRANSPARENCY_SOURCE_ENTRY: RouteDescriptor = documented_post(
         "sorafs.transparency_source_entry.submit",
@@ -3324,11 +2921,9 @@ pub mod sorafs {
     pub const STORAGE_STATE: RouteDescriptor =
         documented_get("sorafs.storage_state.read", "/v1/sorafs/storage/state");
     /// Resolve a content identifier to stored manifest metadata.
-    pub const CID_LOOKUP: RouteDescriptor = public_get(
-        "sorafs.content_identifier.read",
-        "/v1/sorafs/cid/{cid}",
-        RouteProjections::SDK,
-    );
+    pub const CID_LOOKUP: RouteDescriptor =
+        documented_get("sorafs.content_identifier.read", "/v1/sorafs/cid/{cid}")
+            .with_projections(RouteProjections::SDK);
     /// Read one stored manifest.
     pub const STORAGE_MANIFEST: RouteDescriptor = documented_get(
         "sorafs.storage_manifest.read",
@@ -3570,23 +3165,12 @@ pub mod sorafs {
 /// Application-facing resource, explorer, webhook, and protocol routes.
 pub mod application_api {
     use super::{
-        ApiSurface, AuthenticationPolicy, FeatureGate, HttpMethod, Listener, PathPolicy,
-        RouteDescriptor, RouteMatch, RouteProjections,
+        ApiSurface, AuthenticationPolicy, FeatureGate, HttpMethod, Listener, RouteDescriptor,
+        RouteMatch, RouteProjections, app_api_documented_get as app_get,
+        app_api_documented_post as app_post, app_api_protocol_get as app_protocol_get,
+        app_api_sdk_get as app_sdk_get, app_api_sdk_post as app_sdk_post,
+        app_api_unprojected_protocol_get as app_unprojected_protocol_get,
     };
-
-    const fn app_get(id: &'static str, path: &'static str) -> RouteDescriptor {
-        RouteDescriptor::new(
-            id,
-            HttpMethod::Get,
-            path,
-            ApiSurface::Public,
-            Listener::Torii,
-        )
-        .with_feature_gate(FeatureGate::Feature("app_api"))
-        .with_projections(RouteProjections::OPENAPI_AND_SDK)
-        .with_implicit_head(true)
-        .with_cors_options(true)
-    }
 
     const fn internal_get(id: &'static str, path: &'static str) -> RouteDescriptor {
         RouteDescriptor::new(
@@ -3599,27 +3183,6 @@ pub mod application_api {
         .with_feature_gate(FeatureGate::Feature("app_api"))
         .with_projections(RouteProjections::NONE)
         .with_implicit_head(true)
-    }
-
-    const fn app_post(id: &'static str, path: &'static str) -> RouteDescriptor {
-        RouteDescriptor::new(
-            id,
-            HttpMethod::Post,
-            path,
-            ApiSurface::Public,
-            Listener::Torii,
-        )
-        .with_feature_gate(FeatureGate::Feature("app_api"))
-        .with_projections(RouteProjections::OPENAPI_AND_SDK)
-        .with_cors_options(true)
-    }
-
-    const fn app_sdk_get(id: &'static str, path: &'static str) -> RouteDescriptor {
-        app_get(id, path).with_projections(RouteProjections::SDK)
-    }
-
-    const fn app_sdk_post(id: &'static str, path: &'static str) -> RouteDescriptor {
-        app_post(id, path).with_projections(RouteProjections::SDK)
     }
 
     const fn onboarding_post(id: &'static str, path: &'static str) -> RouteDescriptor {
@@ -3673,27 +3236,6 @@ pub mod application_api {
         app_delete(id, path)
             .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
             .with_feature_gate(FeatureGate::All(&["app_api", "push"]))
-    }
-
-    const fn app_protocol_get(id: &'static str, path: &'static str) -> RouteDescriptor {
-        RouteDescriptor::new(
-            id,
-            HttpMethod::Get,
-            path,
-            ApiSurface::Protocol,
-            Listener::Torii,
-        )
-        .with_authentication(AuthenticationPolicy::ProtocolHandshake)
-        .with_feature_gate(FeatureGate::Feature("app_api"))
-        .with_projections(RouteProjections::OPENAPI)
-        .with_path_policy(PathPolicy::ProtocolException {
-            reason: "streaming transport endpoint",
-        })
-        .with_implicit_head(true)
-    }
-
-    const fn app_unprojected_protocol_get(id: &'static str, path: &'static str) -> RouteDescriptor {
-        app_protocol_get(id, path).with_projections(RouteProjections::NONE)
     }
 
     const fn telemetry_protocol_get(id: &'static str, path: &'static str) -> RouteDescriptor {
@@ -3931,44 +3473,13 @@ pub mod application_api {
 /// Contract execution, multisig, verification-key, and proof-service routes.
 pub mod contracts_and_verification_keys {
     use super::{
-        ApiSurface, AuthenticationPolicy, FeatureGate, HttpMethod, Listener, PathPolicy,
-        RouteDescriptor, RouteProjections,
+        AuthenticationPolicy, PathPolicy, RouteDescriptor, RouteProjections,
+        app_api_documented_get as app_get, app_api_documented_post as app_post,
+        app_api_operator_post as app_operator_post, app_api_sdk_get as app_sdk_get,
+        app_api_sdk_post as app_sdk_post, app_api_signed_documented_get as app_signed_get,
+        app_api_signed_documented_post as app_signed_post,
+        app_api_unprojected_protocol_get as app_unprojected_protocol_get,
     };
-
-    const fn app_get(id: &'static str, path: &'static str) -> RouteDescriptor {
-        RouteDescriptor::new(
-            id,
-            HttpMethod::Get,
-            path,
-            ApiSurface::Public,
-            Listener::Torii,
-        )
-        .with_feature_gate(FeatureGate::Feature("app_api"))
-        .with_projections(RouteProjections::OPENAPI_AND_SDK)
-        .with_implicit_head(true)
-        .with_cors_options(true)
-    }
-
-    const fn app_signed_get(id: &'static str, path: &'static str) -> RouteDescriptor {
-        app_get(id, path).with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
-    }
-
-    const fn app_post(id: &'static str, path: &'static str) -> RouteDescriptor {
-        RouteDescriptor::new(
-            id,
-            HttpMethod::Post,
-            path,
-            ApiSurface::Public,
-            Listener::Torii,
-        )
-        .with_feature_gate(FeatureGate::Feature("app_api"))
-        .with_projections(RouteProjections::OPENAPI_AND_SDK)
-        .with_cors_options(true)
-    }
-
-    const fn app_signed_post(id: &'static str, path: &'static str) -> RouteDescriptor {
-        app_post(id, path).with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
-    }
 
     const fn app_unprojected_get(id: &'static str, path: &'static str) -> RouteDescriptor {
         app_get(id, path)
@@ -3985,50 +3496,8 @@ pub mod contracts_and_verification_keys {
         })
     }
 
-    const fn app_sdk_get(id: &'static str, path: &'static str) -> RouteDescriptor {
-        app_get(id, path).with_projections(RouteProjections::SDK)
-    }
-
     const fn app_signed_sdk_get(id: &'static str, path: &'static str) -> RouteDescriptor {
         app_signed_get(id, path).with_projections(RouteProjections::SDK)
-    }
-
-    const fn app_sdk_post(id: &'static str, path: &'static str) -> RouteDescriptor {
-        app_post(id, path).with_projections(RouteProjections::SDK)
-    }
-
-    const fn app_operator_post(id: &'static str, path: &'static str) -> RouteDescriptor {
-        RouteDescriptor::new(
-            id,
-            HttpMethod::Post,
-            path,
-            ApiSurface::Operator,
-            Listener::Torii,
-        )
-        .with_authentication(AuthenticationPolicy::OperatorSignature)
-        .with_feature_gate(FeatureGate::Feature("app_api"))
-        .with_projections(RouteProjections::OPENAPI)
-    }
-
-    const fn app_protocol_get(id: &'static str, path: &'static str) -> RouteDescriptor {
-        RouteDescriptor::new(
-            id,
-            HttpMethod::Get,
-            path,
-            ApiSurface::Protocol,
-            Listener::Torii,
-        )
-        .with_authentication(AuthenticationPolicy::ProtocolHandshake)
-        .with_feature_gate(FeatureGate::Feature("app_api"))
-        .with_projections(RouteProjections::OPENAPI)
-        .with_path_policy(PathPolicy::ProtocolException {
-            reason: "streaming transport endpoint",
-        })
-        .with_implicit_head(true)
-    }
-
-    const fn app_unprojected_protocol_get(id: &'static str, path: &'static str) -> RouteDescriptor {
-        app_protocol_get(id, path).with_projections(RouteProjections::NONE)
     }
 
     macro_rules! declare_routes {
@@ -4196,60 +3665,53 @@ pub mod soracloud_gateway {
         RouteDescriptor, RouteMatch,
     };
 
+    const fn public_gateway(
+        id: &'static str,
+        path: &'static str,
+        route_match: RouteMatch,
+        reason: &'static str,
+    ) -> RouteDescriptor {
+        RouteDescriptor::new(
+            id,
+            HttpMethod::Any,
+            path,
+            ApiSurface::Protocol,
+            Listener::Torii,
+        )
+        .with_authentication(AuthenticationPolicy::Unauthenticated)
+        .with_feature_gate(FeatureGate::Feature("app_api"))
+        .with_route_match(route_match)
+        .with_path_policy(PathPolicy::ProtocolException { reason })
+    }
+
     /// Resolve a `SoraDNS` name to the root of its active public runtime.
-    pub const SORADNS_ROOT: RouteDescriptor = RouteDescriptor::new(
+    pub const SORADNS_ROOT: RouteDescriptor = public_gateway(
         "protocol.soracloud.soradns_root",
-        HttpMethod::Any,
         "/soradns/{fqdn}",
-        ApiSurface::Protocol,
-        Listener::Torii,
-    )
-    .with_authentication(AuthenticationPolicy::Unauthenticated)
-    .with_feature_gate(FeatureGate::Feature("app_api"))
-    .with_path_policy(PathPolicy::ProtocolException {
-        reason: "public SoraDNS virtual-host gateway",
-    });
+        RouteMatch::Exact,
+        "public SoraDNS virtual-host gateway",
+    );
     /// Forward a path under a `SoraDNS` public runtime.
-    pub const SORADNS_PATH: RouteDescriptor = RouteDescriptor::new(
+    pub const SORADNS_PATH: RouteDescriptor = public_gateway(
         "protocol.soracloud.soradns_path",
-        HttpMethod::Any,
         "/soradns/{fqdn}/{*path}",
-        ApiSurface::Protocol,
-        Listener::Torii,
-    )
-    .with_authentication(AuthenticationPolicy::Unauthenticated)
-    .with_feature_gate(FeatureGate::Feature("app_api"))
-    .with_route_match(RouteMatch::Wildcard)
-    .with_path_policy(PathPolicy::ProtocolException {
-        reason: "public SoraDNS virtual-host gateway wildcard",
-    });
+        RouteMatch::Wildcard,
+        "public SoraDNS virtual-host gateway wildcard",
+    );
     /// Forward the root path for a local `SoraCloud` public runtime.
-    pub const LOCAL_ROOT: RouteDescriptor = RouteDescriptor::new(
+    pub const LOCAL_ROOT: RouteDescriptor = public_gateway(
         "protocol.soracloud.local_root",
-        HttpMethod::Any,
         "/api",
-        ApiSurface::Protocol,
-        Listener::Torii,
-    )
-    .with_authentication(AuthenticationPolicy::Unauthenticated)
-    .with_feature_gate(FeatureGate::Feature("app_api"))
-    .with_path_policy(PathPolicy::ProtocolException {
-        reason: "public SoraCloud runtime gateway",
-    });
+        RouteMatch::Exact,
+        "public SoraCloud runtime gateway",
+    );
     /// Forward a path under a local `SoraCloud` public runtime.
-    pub const LOCAL_PATH: RouteDescriptor = RouteDescriptor::new(
+    pub const LOCAL_PATH: RouteDescriptor = public_gateway(
         "protocol.soracloud.local_path",
-        HttpMethod::Any,
         "/api/{*tail}",
-        ApiSurface::Protocol,
-        Listener::Torii,
-    )
-    .with_authentication(AuthenticationPolicy::Unauthenticated)
-    .with_feature_gate(FeatureGate::Feature("app_api"))
-    .with_route_match(RouteMatch::Wildcard)
-    .with_path_policy(PathPolicy::ProtocolException {
-        reason: "public SoraCloud runtime gateway wildcard",
-    });
+        RouteMatch::Wildcard,
+        "public SoraCloud runtime gateway wildcard",
+    );
 
     /// Canonical public-runtime gateway route set.
     pub const ROUTES: &[RouteDescriptor] = &[SORADNS_ROOT, SORADNS_PATH, LOCAL_ROOT, LOCAL_PATH];
@@ -4259,8 +3721,12 @@ pub mod soracloud_gateway {
 pub mod content_directory {
     use super::{
         ApiSurface, FeatureGate, HttpMethod, Listener, RouteDescriptor, RouteMatch,
-        RouteProjections,
+        RouteProjections, app_api_documented_get,
     };
+
+    const fn directory_get(id: &'static str, path: &'static str) -> RouteDescriptor {
+        app_api_documented_get(id, path).with_projections(RouteProjections::OPENAPI)
+    }
 
     /// Read one path from a registered content bundle.
     pub const CONTENT: RouteDescriptor = RouteDescriptor::new(
@@ -4276,677 +3742,78 @@ pub mod content_directory {
     .with_implicit_head(true)
     .with_cors_options(true);
     /// Read the latest signed `SoraDNS` directory snapshot.
-    pub const SORADNS_LATEST: RouteDescriptor = RouteDescriptor::new(
-        "soradns.directory.latest",
-        HttpMethod::Get,
-        "/v1/soradns/directory/latest",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_feature_gate(FeatureGate::Feature("app_api"))
-    .with_projections(RouteProjections::OPENAPI)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    pub const SORADNS_LATEST: RouteDescriptor =
+        directory_get("soradns.directory.latest", "/v1/soradns/directory/latest");
     /// Read the bounded `SoraDNS` directory event snapshot.
-    pub const SORADNS_EVENTS: RouteDescriptor = RouteDescriptor::new(
-        "soradns.directory.events",
-        HttpMethod::Get,
-        "/v1/soradns/directory/events",
-        ApiSurface::Public,
-        Listener::Torii,
-    )
-    .with_feature_gate(FeatureGate::Feature("app_api"))
-    .with_projections(RouteProjections::OPENAPI)
-    .with_implicit_head(true)
-    .with_cors_options(true);
+    pub const SORADNS_EVENTS: RouteDescriptor =
+        directory_get("soradns.directory.events", "/v1/soradns/directory/events");
 
     /// Canonical raw-content and directory route set.
     pub const ROUTES: &[RouteDescriptor] = &[CONTENT, SORADNS_LATEST, SORADNS_EVENTS];
 }
 
+const CATALOGED_ROUTE_GROUPS: &[&[RouteDescriptor]] = &[
+    aliases::ROUTES,
+    fees::ROUTES,
+    operator_authentication::ROUTES,
+    core::INFO_ROUTES,
+    core::TIME_ROUTES,
+    diagnostic::ROUTES,
+    pipeline::ROUTES,
+    iso20022::ROUTES,
+    data_availability::ROUTES,
+    musubi::ROUTES,
+    &[streaming::P2P],
+    streaming::APP_ROUTES,
+    mcp_transport::ROUTES,
+    connect::ROUTES,
+    telemetry::ROUTES,
+    sumeragi::ROUTES,
+    runtime_governance::ROUTES,
+    sorafs::ROUTES,
+    application_api::ROUTES,
+    contracts_and_verification_keys::ROUTES,
+    soracloud_gateway::ROUTES,
+    content_directory::ROUTES,
+    offline::ROUTES,
+];
+
+const fn cataloged_route_count() -> usize {
+    let mut count = 0;
+    let mut group_index = 0;
+    while group_index < CATALOGED_ROUTE_GROUPS.len() {
+        count += CATALOGED_ROUTE_GROUPS[group_index].len();
+        group_index += 1;
+    }
+    count
+}
+
+const CATALOGED_ROUTE_COUNT: usize = cataloged_route_count();
+
+const fn cataloged_route_array() -> [RouteDescriptor; CATALOGED_ROUTE_COUNT] {
+    let mut routes = [aliases::SETUP_PLAN; CATALOGED_ROUTE_COUNT];
+    let mut route_index = 0;
+    let mut group_index = 0;
+    while group_index < CATALOGED_ROUTE_GROUPS.len() {
+        let group = CATALOGED_ROUTE_GROUPS[group_index];
+        let mut group_route_index = 0;
+        while group_route_index < group.len() {
+            routes[route_index] = group[group_route_index];
+            route_index += 1;
+            group_route_index += 1;
+        }
+        group_index += 1;
+    }
+    routes
+}
+
+const CATALOGED_ROUTE_ARRAY: [RouteDescriptor; CATALOGED_ROUTE_COUNT] = cataloged_route_array();
+
 /// Canonical descriptors enforced by Torii's mounted-route registry.
 ///
 /// Router assembly fails when any enabled descriptor is missing or when a
 /// registration does not match this catalog exactly.
-pub const CATALOGED_ROUTES: &[RouteDescriptor] = &[
-    aliases::SETUP_PLAN,
-    aliases::LEASE_RENEW_PLAN,
-    aliases::AUTO_RENEW_PLAN,
-    aliases::RESOLVE,
-    aliases::RESOLVE_INDEX,
-    aliases::BY_ACCOUNT,
-    aliases::RETAIL_RECIPIENT_LOOKUP,
-    aliases::RETAIL_RECIPIENT_ROUTE,
-    aliases::ASSET_RESOLVE,
-    fees::QUOTE,
-    fees::SPONSOR_PROGRAM_BY_ID,
-    operator_authentication::REGISTRATION_OPTIONS,
-    operator_authentication::REGISTRATION_VERIFY,
-    operator_authentication::LOGIN_OPTIONS,
-    operator_authentication::LOGIN_VERIFY,
-    core::API_VERSION,
-    core::PEERS,
-    core::HEALTH,
-    core::LIVEZ,
-    core::READYZ,
-    core::CONFIGURATION_GET,
-    core::CONFIGURATION_POST,
-    core::NEXUS_LIFECYCLE_GET,
-    core::LEDGER_HEADERS,
-    core::LEDGER_STATE_ROOT,
-    core::LEDGER_STATE_PROOF,
-    core::LEDGER_BLOCK_PROOF,
-    core::INTERNAL_PROXY,
-    core::VPN_PROFILE,
-    core::VPN_QUOTE_CREATE,
-    core::VPN_SESSION_CREATE,
-    core::VPN_RECEIPTS,
-    core::VPN_RECEIPT_SUBMIT,
-    core::VPN_SESSION,
-    core::VPN_SESSION_DELETE,
-    core::TIME_NOW,
-    core::TIME_STATUS,
-    diagnostic::STATUS,
-    diagnostic::STATUS_TAIL,
-    diagnostic::METRICS,
-    diagnostic::PROFILE,
-    diagnostic::SCHEMA,
-    diagnostic::OPENAPI_JSON,
-    diagnostic::OPENAPI,
-    pipeline::TRANSACTION,
-    pipeline::TRANSACTION_ENTRYPOINT,
-    pipeline::TRANSACTIONS_BATCH,
-    pipeline::QUERY,
-    pipeline::PROOF,
-    pipeline::PROOF_RETENTION,
-    pipeline::TRANSACTION_STATUS,
-    pipeline::PREFLIGHT,
-    pipeline::TRIGGER_COMPLETIONS,
-    pipeline::RECOVERY,
-    pipeline::RECOVERY_FASTPQ_PROOFS,
-    pipeline::POLICY,
-    iso20022::PACS008_SUBMIT,
-    iso20022::PACS009_SUBMIT,
-    iso20022::PACS002_SUBMIT,
-    iso20022::PACS004_SUBMIT,
-    iso20022::CAMT056_SUBMIT,
-    iso20022::SESE023_SUBMIT,
-    iso20022::SESE024_SUBMIT,
-    iso20022::SESE025_SUBMIT,
-    iso20022::COLR012_SUBMIT,
-    iso20022::MESSAGE,
-    iso20022::AUDIT_MESSAGES,
-    iso20022::MESSAGE_PACS002,
-    iso20022::MESSAGE_PACS004,
-    iso20022::MESSAGE_CAMT029,
-    iso20022::MESSAGE_SESE024,
-    iso20022::MESSAGE_SESE025,
-    data_availability::INGEST,
-    data_availability::MANIFEST,
-    data_availability::PROOF_POLICIES,
-    data_availability::PROOF_POLICY_SNAPSHOT,
-    data_availability::COMMITMENTS,
-    data_availability::COMMITMENTS_PROVE,
-    data_availability::COMMITMENTS_VERIFY,
-    data_availability::PIN_INTENTS,
-    data_availability::PIN_INTENTS_PROVE,
-    data_availability::PIN_INTENTS_VERIFY,
-    musubi::PACKAGES,
-    musubi::RELEASE,
-    musubi::RELEASES,
-    musubi::VERSIONS,
-    musubi::ALIAS,
-    musubi::PUBLISH_RELEASE,
-    musubi::YANK_RELEASE,
-    musubi::SET_ALIAS,
-    musubi::ASSERT_RELEASE_EXISTS,
-    streaming::P2P,
-    streaming::EVENTS_SSE,
-    streaming::CONTRACT_EVENTS_SSE,
-    streaming::SUBSCRIPTION_WS,
-    streaming::BLOCKS_WS,
-    mcp_transport::CAPABILITIES,
-    mcp_transport::JSON_RPC,
-    connect::SESSION_CREATE,
-    connect::SESSION_DELETE,
-    connect::WEBSOCKET,
-    connect::STATUS,
-    telemetry::PACEMAKER,
-    telemetry::PHASES,
-    telemetry::DEBUG_AXT_CACHE,
-    telemetry::DEBUG_WITNESS,
-    telemetry::SORANET_PRIVACY_EVENT,
-    telemetry::SORANET_PRIVACY_SHARE,
-    telemetry::ASSET_HOLDERS,
-    telemetry::ASSET_HOLDERS_QUERY,
-    sumeragi::EVIDENCE_COUNT,
-    sumeragi::EVIDENCE_LIST,
-    sumeragi::SCCP_MESSAGE_PROOF,
-    sumeragi::SCCP_PROOF_REQUEST,
-    sumeragi::SCCP_MESSAGES_RECENT,
-    sumeragi::SCCP_CAPABILITIES,
-    sumeragi::SCCP_REGISTRY,
-    sumeragi::SCCP_SORA_OUTBOUND_MATERIAL,
-    sumeragi::VRF_PENALTIES,
-    sumeragi::VRF_EPOCH,
-    sumeragi::STATUS,
-    sumeragi::DIAGNOSTICS,
-    sumeragi::STATUS_SSE,
-    sumeragi::LEADER,
-    sumeragi::BLS_KEYS,
-    sumeragi::QC,
-    sumeragi::CHECKPOINTS,
-    sumeragi::COMMIT_CERTIFICATES,
-    sumeragi::BRIDGE_FINALITY,
-    sumeragi::BRIDGE_FINALITY_ATTESTATION,
-    sumeragi::BRIDGE_FINALITY_BUNDLE,
-    sumeragi::VALIDATOR_SETS,
-    sumeragi::VALIDATOR_SET_BY_HEIGHT,
-    sumeragi::CONSENSUS_KEYS,
-    sumeragi::KEY_LIFECYCLE,
-    sumeragi::TELEMETRY,
-    sumeragi::PARAMETERS,
-    sumeragi::COMMIT_QC,
-    sumeragi::EVIDENCE_SUBMIT,
-    sumeragi::VRF_COMMIT,
-    sumeragi::VRF_REVEAL,
-    runtime_governance::ZK_ROOTS,
-    runtime_governance::ZK_MERKLE_PATH,
-    runtime_governance::ZK_VOTE_TALLY,
-    runtime_governance::ZK_IVM_DERIVE,
-    runtime_governance::ZK_IVM_PROVE,
-    runtime_governance::ZK_IVM_PROVE_GET,
-    runtime_governance::ZK_IVM_PROVE_DELETE,
-    runtime_governance::ZK_VERIFY_BATCH,
-    runtime_governance::ZK_ATTACHMENTS_GET,
-    runtime_governance::ZK_ATTACHMENTS_POST,
-    runtime_governance::ZK_ATTACHMENT_GET,
-    runtime_governance::ZK_ATTACHMENT_DELETE,
-    runtime_governance::ZK_ATTACHMENTS_COUNT,
-    runtime_governance::RUNTIME_ABI_ACTIVE,
-    runtime_governance::RUNTIME_ABI_HASH,
-    runtime_governance::RUNTIME_METRICS,
-    runtime_governance::NODE_CAPABILITIES,
-    runtime_governance::PRIVACY_CAPABILITIES,
-    runtime_governance::NODE_PROJECTION_CHECKPOINT,
-    runtime_governance::NODE_PROJECTION_CHECKPOINT_PLAN,
-    runtime_governance::NODE_PROJECTION_CHECKPOINT_PUBLISH,
-    runtime_governance::NODE_PROJECTION_SHARD_CATALOG,
-    runtime_governance::NODE_PROJECTION_SHARD_EXPORT,
-    runtime_governance::RUNTIME_UPGRADES,
-    runtime_governance::RUNTIME_UPGRADE_PROPOSE,
-    runtime_governance::RUNTIME_UPGRADE_ACTIVATE,
-    runtime_governance::RUNTIME_UPGRADE_CANCEL,
-    runtime_governance::MINISTRY_AGENDA_DRAFT,
-    runtime_governance::MINISTRY_AGENDA_GET,
-    runtime_governance::GOV_PROPOSE_DEPLOY,
-    runtime_governance::GOV_PROPOSE_SCCP,
-    runtime_governance::GOV_CAPABILITIES,
-    runtime_governance::GOV_CITIZEN_DRAFT,
-    runtime_governance::VALIDATION_FEE_CURRENT_POLICY_PROOF,
-    runtime_governance::VALIDATION_FEE_PROPOSALS,
-    runtime_governance::VALIDATION_FEE_PROPOSAL_DETAIL,
-    runtime_governance::VALIDATION_FEE_PROPOSAL_DRAFT,
-    runtime_governance::VALIDATION_FEE_PLAIN_BALLOT_DRAFT,
-    runtime_governance::GOV_PROPOSAL_GET,
-    runtime_governance::GOV_LOCKS_GET,
-    runtime_governance::GOV_REFERENDUM_GET,
-    runtime_governance::GOV_TALLY_GET,
-    runtime_governance::GOV_BALLOT_ZK,
-    runtime_governance::GOV_BALLOT_ZK_V1,
-    runtime_governance::GOV_BALLOT_ZK_V1_PROOF,
-    runtime_governance::GOV_BALLOT_PLAIN,
-    runtime_governance::GOV_PARLIAMENT_BALLOT,
-    runtime_governance::GOV_FINALIZE,
-    runtime_governance::GOV_PROTECTED_POST,
-    runtime_governance::GOV_PROTECTED_GET,
-    runtime_governance::GOV_STREAM,
-    runtime_governance::GOV_UNLOCK_STATS,
-    runtime_governance::GOV_CONTRACT_GET,
-    runtime_governance::GOV_ENACT,
-    runtime_governance::GOV_COUNCIL_CURRENT,
-    runtime_governance::GOV_CITIZENS_COUNT,
-    runtime_governance::GOV_CITIZEN_STATUS,
-    sorafs::STORAGE_PEERS,
-    sorafs::PROVIDERS,
-    sorafs::PROVIDER_ADVERT,
-    sorafs::ROUTING_PROVIDERS,
-    sorafs::ROUTING_PEERS,
-    sorafs::CAPACITY_STATE,
-    sorafs::BILLING_STATUS,
-    sorafs::BILLING_STATEMENTS,
-    sorafs::BILLING_STATEMENT,
-    sorafs::BILLING_STATEMENT_ACKNOWLEDGEMENTS,
-    sorafs::BILLING_RECONCILIATION,
-    sorafs::HEDGING_EXPOSURE,
-    sorafs::HEDGING_INTENTS,
-    sorafs::GOVERNANCE_DAG_DASHBOARD,
-    sorafs::GOVERNANCE_DAG_HEAD,
-    sorafs::GOVERNANCE_DAG_BLOCK,
-    sorafs::GOVERNANCE_DAG_NODE,
-    sorafs::GOVERNANCE_DAG_PUBLISH_INDEX,
-    sorafs::GOVERNANCE_DAG_PUBLISH_DIGEST,
-    sorafs::GOVERNANCE_DAG_PUBLISH_KIND,
-    sorafs::TRANSPARENCY_CYCLES,
-    sorafs::TRANSPARENCY_CYCLE,
-    sorafs::TRANSPARENCY_CYCLE_ENTRY,
-    sorafs::TRANSPARENCY_EXPLORER,
-    sorafs::TRANSPARENCY_EXPLORER_UI,
-    sorafs::TRANSPARENCY_SOURCE_ENTRY,
-    sorafs::TRANSPARENCY_PRIVACY_SOURCE_EVENT,
-    sorafs::TRANSPARENCY_PRIVACY_PUBLISH_DUE,
-    sorafs::TRANSPARENCY_TOKENS,
-    sorafs::TRANSPARENCY_TOKEN_ISSUANCE,
-    sorafs::TRANSPARENCY_TOKEN_VERIFY,
-    sorafs::APPEAL_FINANCE_REPORTS_GET,
-    sorafs::APPEAL_FINANCE_REPORTS_POST,
-    sorafs::APPEAL_FINANCE_WEEKLY_ROLLUPS_GET,
-    sorafs::APPEAL_FINANCE_WEEKLY_ROLLUPS_POST,
-    sorafs::APPEAL_FINANCE_SETTLEMENT_RECEIPTS,
-    sorafs::GOVERNANCE_DAG_CAR_QUEUE,
-    sorafs::GOVERNANCE_DAG_CAR_QUEUE_DIGEST,
-    sorafs::GOVERNANCE_DAG_CAR_QUEUE_KIND,
-    sorafs::GOVERNANCE_DAG_CAR_QUEUE_ARCHIVE,
-    sorafs::GOVERNANCE_DAG_RUNTIME,
-    sorafs::GOVERNANCE_DAG_RUNTIME_HEAD,
-    sorafs::GOVERNANCE_DAG_RUNTIME_BLOCK,
-    sorafs::GOVERNANCE_DAG_RUNTIME_NODE,
-    sorafs::GOVERNANCE_DAG_RUNTIME_DIGEST,
-    sorafs::GOVERNANCE_DAG_RUNTIME_KIND,
-    sorafs::REPUTATION_LATEST_GET,
-    sorafs::REPUTATION_SNAPSHOT,
-    sorafs::REPUTATION_PROVIDER,
-    sorafs::REPUTATION_WEIGHTS,
-    sorafs::REPUTATION_EVENTS,
-    sorafs::REPUTATION_EVENTS_STREAM,
-    sorafs::REPUTATION_EVENTS_WEBSOCKET,
-    sorafs::PIN_REGISTRY,
-    sorafs::PIN_MANIFEST,
-    sorafs::PIN_REGISTER,
-    sorafs::ALIASES,
-    sorafs::REPLICATION,
-    sorafs::STORAGE_STATE,
-    sorafs::CID_LOOKUP,
-    sorafs::STORAGE_MANIFEST,
-    sorafs::STORAGE_PLAN,
-    sorafs::STORAGE_FETCH,
-    sorafs::STORAGE_TOKEN,
-    sorafs::STORAGE_CAR,
-    sorafs::STORAGE_CHUNK,
-    sorafs::PROOF_STREAM,
-    sorafs::PDP_CHALLENGE,
-    sorafs::PDP_NEXT,
-    sorafs::PDP_PROOF,
-    sorafs::PDP_STATUS,
-    sorafs::PDP_EXPORT,
-    sorafs::POP_ENROLLMENT,
-    sorafs::POP_ENROLLMENT_STATUS,
-    sorafs::POP_APPROVAL,
-    sorafs::POP_ISSUE,
-    sorafs::POP_REVOCATION,
-    sorafs::POP_REGISTRY_SUBMIT,
-    sorafs::POP_REGISTRY_RECONCILE,
-    sorafs::POP_REGISTRY_PROJECTION,
-    sorafs::POP_WALLET_DELIVERY,
-    sorafs::POP_WALLET_IMPORT,
-    sorafs::POP_WALLET_ACKNOWLEDGE,
-    sorafs::POP_WALLET_SYNCHRONIZE,
-    sorafs::POP_WALLET_PROVE,
-    sorafs::POP_VERIFY,
-    sorafs::SITE_MANIFEST,
-    sorafs::CID_ROOT,
-    sorafs::CID_PATH,
-    application_api::APP_API_BINDINGS_GET,
-    application_api::APP_API_CID_BY_CID_GET,
-    application_api::APP_API_CID_BY_CID_BY_PATH_GET,
-    application_api::APP_API_CID_BY_CID_BY_PATH_POST,
-    application_api::APP_API_ACTIVE_BY_PATH_GET,
-    application_api::APP_API_ACTIVE_BY_PATH_POST,
-    application_api::API_CID_BY_CID_GET,
-    application_api::API_CID_BY_CID_BY_PATH_GET,
-    application_api::API_CID_BY_CID_BY_PATH_POST,
-    application_api::ACCOUNTS_BY_ACCOUNT_ID_GET,
-    application_api::INTERNAL_ACCOUNTS_BY_ACCOUNT_ID_GET,
-    application_api::INTERNAL_ACCOUNTS_BY_ACCOUNT_ID_TRANSACTIONS_BY_ENTRYPOINT_HASH_GET,
-    application_api::INTERNAL_ACCOUNTS_BY_ACCOUNT_ID_ASSETS_BY_ASSET_DEFINITION_ID_GET,
-    application_api::ACCOUNTS_BY_ACCOUNT_ID_TRANSACTIONS_QUERY_POST,
-    application_api::TRANSACTIONS_HISTORY_GET,
-    application_api::CONTRACTS_ACTIVITY_GET,
-    application_api::CONTRACTS_EVENTS_GET,
-    application_api::CONTRACTS_ROLLUPS_SWAPS_FILLS_GET,
-    application_api::CONTRACTS_ROLLUPS_SWAPS_CANDLES_GET,
-    application_api::CONTRACTS_ROLLUPS_URANAI_MARKETS_HISTORY_GET,
-    application_api::CONTRACTS_ROLLUPS_TRADER_ACTIVITY_GET,
-    application_api::CONTRACTS_ROLLUPS_TRADER_ACCOUNT_GET,
-    application_api::CONTRACTS_ROLLUPS_INTENTS_GET,
-    application_api::CONTRACTS_ROLLUPS_VAULTS_POSITIONS_GET,
-    application_api::CONTRACTS_ROLLUPS_OPERATORS_STATUS_GET,
-    application_api::CONTRACTS_ROLLUPS_MARGIN_HEALTH_GET,
-    application_api::CONTRACTS_ROLLUPS_RWA_LOTS_GET,
-    application_api::CONTRACTS_ROLLUPS_DLMM_HOOKS_GET,
-    application_api::ACCOUNTS_BY_ACCOUNT_ID_ASSETS_GET,
-    application_api::ACCOUNTS_BY_ACCOUNT_ID_ASSETS_QUERY_POST,
-    application_api::ACCOUNTS_BY_ACCOUNT_ID_PERMISSIONS_GET,
-    application_api::ACCOUNTS_BY_ACCOUNT_ID_TRANSACTIONS_GET,
-    application_api::ACCOUNTS_BY_ACCOUNT_ID_HISTORY_GET,
-    application_api::PROOFS_QUERY_POST,
-    application_api::ZK_PROOF_TAGS_BY_BACKEND_BY_HASH_GET,
-    application_api::DOMAINS_GET,
-    application_api::DOMAINS_QUERY_POST,
-    application_api::ACCOUNTS_GET,
-    application_api::ACCOUNTS_QUERY_POST,
-    application_api::TRANSACTIONS_QUERY_POST,
-    application_api::TRANSACTIONS_VISIBLE_QUERY_POST,
-    application_api::ACCOUNTS_ONBOARD_PLAN_POST,
-    application_api::ACCOUNTS_ONBOARD_POST,
-    application_api::ACCOUNTS_ONBOARDING_READINESS_GET,
-    application_api::ACCOUNTS_FAUCET_PUZZLE_GET,
-    application_api::ACCOUNTS_FAUCET_POST,
-    application_api::ACCOUNTS_BY_ACCOUNT_ID_ALIASES_GET,
-    application_api::ACCOUNTS_BY_UAID_PORTFOLIO_GET,
-    application_api::NEXUS_PUBLIC_LANES_BY_LANE_ID_VALIDATORS_GET,
-    application_api::NEXUS_PUBLIC_LANES_BY_LANE_ID_STAKE_GET,
-    application_api::NEXUS_PUBLIC_LANES_BY_LANE_ID_REWARDS_PENDING_GET,
-    application_api::NEXUS_DATASPACES_ACCOUNTS_BY_LITERAL_SUMMARY_GET,
-    application_api::SPACE_DIRECTORY_UAIDS_BY_UAID_GET,
-    application_api::SPACE_DIRECTORY_UAIDS_BY_UAID_MANIFESTS_GET,
-    application_api::SPACE_DIRECTORY_MANIFESTS_POST,
-    application_api::SPACE_DIRECTORY_MANIFESTS_REVOKE_POST,
-    application_api::RAM_LFE_PROGRAM_POLICIES_GET,
-    application_api::RAM_LFE_PROGRAMS_BY_PROGRAM_ID_EXECUTE_POST,
-    application_api::RAM_LFE_RECEIPTS_VERIFY_POST,
-    application_api::IDENTIFIER_POLICIES_GET,
-    application_api::ACCOUNTS_BY_ACCOUNT_ID_IDENTIFIERS_CLAIM_RECEIPT_POST,
-    application_api::IDENTIFIERS_RECEIPTS_BY_RECEIPT_HASH_GET,
-    application_api::IDENTIFIERS_RESOLVE_POST,
-    application_api::REPO_AGREEMENTS_GET,
-    application_api::REPO_AGREEMENTS_QUERY_POST,
-    application_api::NOTIFY_DEVICES_POST,
-    application_api::NOTIFY_DEVICES_DELETE,
-    application_api::SNS_NAMES_BY_NAMESPACE_BY_LITERAL_GET,
-    application_api::SNS_POLICIES_BY_SUFFIX_ID_GET,
-    application_api::SORACLOUD_STATUS_GET,
-    application_api::SORACLOUD_SERVICES_BY_SERVICE_NAME_PUBLIC_DISCOVERY_GET,
-    application_api::SORACLOUD_SERVICES_BY_SERVICE_NAME_REVISIONS_BY_SERVICE_VERSION_PUBLIC_DISCOVERY_GET,
-    application_api::SORACLOUD_DEPLOY_POST,
-    application_api::SORACLOUD_UPGRADE_POST,
-    application_api::SORACLOUD_APPS_DEPLOY_POST,
-    application_api::SORACLOUD_APPS_UPGRADE_POST,
-    application_api::SORACLOUD_APPS_STATUS_GET,
-    application_api::SORACLOUD_APPS_BY_APP_NAME_STATUS_GET,
-    application_api::SORACLOUD_ROLLBACK_POST,
-    application_api::SORACLOUD_ROLLOUT_POST,
-    application_api::SORACLOUD_STATE_MUTATE_POST,
-    application_api::SORACLOUD_SERVICE_CONFIG_SET_POST,
-    application_api::SORACLOUD_SERVICE_CONFIG_DELETE_POST,
-    application_api::SORACLOUD_SERVICE_CONFIG_STATUS_GET,
-    application_api::SORACLOUD_SERVICE_SECRET_SET_POST,
-    application_api::SORACLOUD_SERVICE_SECRET_DELETE_POST,
-    application_api::SORACLOUD_SERVICE_SECRET_STATUS_GET,
-    application_api::SORACLOUD_FHE_JOB_RUN_POST,
-    application_api::SORACLOUD_DECRYPT_REQUEST_POST,
-    application_api::SORACLOUD_HEALTH_ACCESS_REQUEST_POST,
-    application_api::SORACLOUD_HEALTH_COMPLIANCE_REPORT_GET,
-    application_api::SORACLOUD_CIPHERTEXT_QUERY_POST,
-    application_api::SORACLOUD_TRAINING_JOB_START_POST,
-    application_api::SORACLOUD_TRAINING_JOB_CHECKPOINT_POST,
-    application_api::SORACLOUD_TRAINING_JOB_RETRY_POST,
-    application_api::SORACLOUD_TRAINING_JOB_STATUS_GET,
-    application_api::SORACLOUD_MODEL_WEIGHT_REGISTER_POST,
-    application_api::SORACLOUD_MODEL_WEIGHT_PROMOTE_POST,
-    application_api::SORACLOUD_MODEL_WEIGHT_ROLLBACK_POST,
-    application_api::SORACLOUD_MODEL_WEIGHT_STATUS_GET,
-    application_api::SORACLOUD_MODEL_ARTIFACT_REGISTER_POST,
-    application_api::SORACLOUD_MODEL_ARTIFACT_STATUS_GET,
-    application_api::SORACLOUD_MODEL_UPLOAD_REGISTER_POST,
-    application_api::SORACLOUD_MODEL_UPLOAD_ENCRYPTION_RECIPIENT_GET,
-    application_api::SORACLOUD_MODEL_UPLOAD_STATUS_GET,
-    application_api::SORACLOUD_MODEL_UPLOAD_PRIVATE_EXECUTE_POST,
-    application_api::SORACLOUD_MODEL_UPLOAD_PRIVATE_RECEIPTS_GET,
-    application_api::SORACLOUD_HF_DEPLOY_POST,
-    application_api::SORACLOUD_HF_STATUS_GET,
-    application_api::SORACLOUD_HF_LEASE_LEAVE_POST,
-    application_api::SORACLOUD_HF_LEASE_RENEW_POST,
-    application_api::SORACLOUD_MODEL_HOST_ADVERTISE_POST,
-    application_api::SORACLOUD_MODEL_HOST_HEARTBEAT_POST,
-    application_api::SORACLOUD_MODEL_HOST_WITHDRAW_POST,
-    application_api::SORACLOUD_MODEL_HOST_STATUS_GET,
-    application_api::SORACLOUD_AGENT_DEPLOY_POST,
-    application_api::SORACLOUD_AGENT_LEASE_RENEW_POST,
-    application_api::SORACLOUD_AGENT_RESTART_POST,
-    application_api::SORACLOUD_AGENT_STATUS_GET,
-    application_api::SORACLOUD_AGENT_WALLET_SPEND_POST,
-    application_api::SORACLOUD_AGENT_WALLET_APPROVE_POST,
-    application_api::SORACLOUD_AGENT_POLICY_REVOKE_POST,
-    application_api::SORACLOUD_AGENT_MESSAGE_SEND_POST,
-    application_api::SORACLOUD_AGENT_MESSAGE_ACK_POST,
-    application_api::SORACLOUD_AGENT_MAILBOX_STATUS_GET,
-    application_api::SORACLOUD_AGENT_AUTONOMY_ALLOW_POST,
-    application_api::SORACLOUD_AGENT_AUTONOMY_RUN_POST,
-    application_api::SORACLOUD_AGENT_AUTONOMY_RUN_FINALIZE_POST,
-    application_api::SORACLOUD_AGENT_AUTONOMY_STATUS_GET,
-    application_api::ASSETS_DEFINITIONS_GET,
-    application_api::ASSETS_DEFINITIONS_BY_ASSET_GET,
-    application_api::ASSETS_DEFINITIONS_QUERY_POST,
-    application_api::CONFIDENTIAL_ASSETS_BY_DEFINITION_ID_TRANSITIONS_GET,
-    application_api::CONFIDENTIAL_NOTES_GET,
-    application_api::CONFIDENTIAL_RELAY_SUBMIT_POST,
-    application_api::NFTS_GET,
-    application_api::NFTS_QUERY_POST,
-    application_api::RWAS_GET,
-    application_api::RWAS_QUERY_POST,
-    application_api::SUBSCRIPTIONS_PLANS_GET,
-    application_api::SUBSCRIPTIONS_PLANS_POST,
-    application_api::SUBSCRIPTIONS_GET,
-    application_api::SUBSCRIPTIONS_POST,
-    application_api::SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_GET,
-    application_api::SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_PAUSE_POST,
-    application_api::SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_RESUME_POST,
-    application_api::SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_CANCEL_POST,
-    application_api::SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_KEEP_POST,
-    application_api::SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_USAGE_POST,
-    application_api::SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_CHARGE_NOW_POST,
-    application_api::PARAMETERS_GET,
-    application_api::EXPLORER_ACCOUNTS_GET,
-    application_api::EXPLORER_DOMAINS_GET,
-    application_api::EXPLORER_ASSET_DEFINITIONS_GET,
-    application_api::EXPLORER_ASSETS_GET,
-    application_api::EXPLORER_NFTS_GET,
-    application_api::EXPLORER_RWAS_GET,
-    application_api::EXPLORER_BLOCKS_GET,
-    application_api::EXPLORER_HEALTH_GET,
-    application_api::EXPLORER_BLOCKS_STREAM_GET,
-    application_api::EXPLORER_TRANSACTIONS_GET,
-    application_api::EXPLORER_TRANSACTIONS_LATEST_GET,
-    application_api::EXPLORER_TRANSACTIONS_STREAM_GET,
-    application_api::EXPLORER_INSTRUCTIONS_GET,
-    application_api::EXPLORER_INSTRUCTIONS_LATEST_GET,
-    application_api::SORACLES_DEFI_ATTESTATIONS_LATEST_GET,
-    application_api::SORACLES_FEEDS_GET,
-    application_api::SORACLES_FEEDS_BY_FEED_ID_HISTORY_GET,
-    application_api::EXPLORER_METRICS_GET,
-    application_api::EXPLORER_INSTRUCTIONS_STREAM_GET,
-    application_api::TELEMETRY_PEERS_INFO_GET,
-    application_api::TELEMETRY_PROPAGATION_GET,
-    application_api::TELEMETRY_LIVE_GET,
-    application_api::EXPLORER_ACCOUNTS_BY_ACCOUNT_ID_GET,
-    application_api::EXPLORER_ACCOUNTS_BY_ACCOUNT_ID_QR_GET,
-    application_api::EXPLORER_DOMAINS_BY_DOMAIN_ID_GET,
-    application_api::EXPLORER_ASSET_DEFINITIONS_BY_DEFINITION_ID_GET,
-    application_api::EXPLORER_ASSET_DEFINITIONS_BY_DEFINITION_ID_ECONOMETRICS_GET,
-    application_api::EXPLORER_ASSET_DEFINITIONS_BY_DEFINITION_ID_SNAPSHOT_GET,
-    application_api::EXPLORER_ASSETS_BY_ASSET_ID_GET,
-    application_api::EXPLORER_NFTS_BY_NFT_ID_GET,
-    application_api::EXPLORER_RWAS_BY_RWA_ID_GET,
-    application_api::EXPLORER_BLOCKS_BY_IDENTIFIER_GET,
-    application_api::EXPLORER_TRANSACTIONS_BY_HASH_GET,
-    application_api::EXPLORER_INSTRUCTIONS_BY_HASH_BY_INDEX_GET,
-    application_api::EXPLORER_INSTRUCTIONS_BY_HASH_BY_INDEX_CONTRACT_VIEW_GET,
-    application_api::KAIGI_CALLS_BY_CALL_ID_GET,
-    application_api::KAIGI_CALLS_BY_CALL_ID_SIGNALS_GET,
-    application_api::KAIGI_CALLS_BY_CALL_ID_EVENTS_GET,
-    application_api::KAIGI_RELAYS_GET,
-    application_api::KAIGI_RELAYS_BY_RELAY_ID_GET,
-    application_api::KAIGI_RELAYS_HEALTH_GET,
-    application_api::KAIGI_RELAYS_EVENTS_GET,
-    application_api::WEBHOOKS_GET,
-    application_api::WEBHOOKS_POST,
-    application_api::WEBHOOKS_BY_ID_DELETE,
-    contracts_and_verification_keys::CONTRACTS_CODE_BYTES_BY_CODE_HASH_GET,
-    contracts_and_verification_keys::CONTRACTS_ALIASES_POST,
-    contracts_and_verification_keys::CONTRACTS_ALIASES_RESOLVE_POST,
-    contracts_and_verification_keys::CONTRACTS_DEPLOYMENT_STATE_POST,
-    contracts_and_verification_keys::ASSETS_TRANSFER_POST,
-    contracts_and_verification_keys::CONTRACTS_CALL_POST,
-    contracts_and_verification_keys::CONTRACTS_CALL_BATCH_PREPARE_POST,
-    contracts_and_verification_keys::CONTRACTS_CALL_SIMULATE_POST,
-    contracts_and_verification_keys::BRIDGE_PROOFS_SUBMIT_POST,
-    contracts_and_verification_keys::BRIDGE_MESSAGES_POST,
-    contracts_and_verification_keys::CONTRACTS_VIEW_POST,
-    contracts_and_verification_keys::CONTRACTS_VIEW_BATCH_POST,
-    contracts_and_verification_keys::CONTRACTS_CALL_MULTISIG_PROPOSE_POST,
-    contracts_and_verification_keys::CONTRACTS_CALL_MULTISIG_APPROVE_POST,
-    contracts_and_verification_keys::CONTRACTS_STATE_GET,
-    contracts_and_verification_keys::MINT_REQUESTS_GET,
-    contracts_and_verification_keys::MINT_REQUESTS_BY_REQUEST_ID_GET,
-    contracts_and_verification_keys::MULTISIG_PROPOSE_POST,
-    contracts_and_verification_keys::MULTISIG_APPROVE_POST,
-    contracts_and_verification_keys::MULTISIG_CANCEL_POST,
-    contracts_and_verification_keys::MULTISIG_SPEC_POST,
-    contracts_and_verification_keys::MULTISIG_PROPOSALS_QUERY_POST,
-    contracts_and_verification_keys::MULTISIG_PROPOSALS_RESOLVE_POST,
-    contracts_and_verification_keys::CONTROLS_ASSET_TRANSFER_QUERY_POST,
-    contracts_and_verification_keys::ZK_VK_REGISTER_POST,
-    contracts_and_verification_keys::ZK_VK_UPDATE_POST,
-    contracts_and_verification_keys::SORAFS_CAPACITY_DECLARE_POST,
-    contracts_and_verification_keys::SORAFS_CAPACITY_TELEMETRY_POST,
-    contracts_and_verification_keys::SORAFS_CAPACITY_POR_PROOF_POST,
-    contracts_and_verification_keys::SORAFS_CAPACITY_POR_VERDICT_POST,
-    contracts_and_verification_keys::SORAFS_POR_STATUS_GET,
-    contracts_and_verification_keys::SORAFS_POR_EXPORT_GET,
-    contracts_and_verification_keys::SORAFS_POR_INGESTION_BY_MANIFEST_DIGEST_HEX_GET,
-    contracts_and_verification_keys::SORAFS_POR_REPORT_BY_ISO_WEEK_GET,
-    contracts_and_verification_keys::SORAFS_POR_VRF_POST,
-    contracts_and_verification_keys::SORAFS_ORDERBOOK_ORDERS_POST,
-    contracts_and_verification_keys::SORAFS_ORDERBOOK_CANCEL_POST,
-    contracts_and_verification_keys::SORAFS_ORDERBOOK_RECEIPTS_POST,
-    contracts_and_verification_keys::SORAFS_ORDERBOOK_RECEIPTS_GET,
-    contracts_and_verification_keys::SORAFS_ORDERBOOK_BOOK_GET,
-    contracts_and_verification_keys::SORAFS_ORDERBOOK_TRADES_GET,
-    contracts_and_verification_keys::SORAFS_ORDERBOOK_CHANNELS_GET,
-    contracts_and_verification_keys::SORAFS_ORDERBOOK_EVENTS_GET,
-    contracts_and_verification_keys::SORAFS_ORDERBOOK_EVENTS_STREAM_GET,
-    contracts_and_verification_keys::SORAFS_ORDERBOOK_EVENTS_WS_GET,
-    contracts_and_verification_keys::SORAFS_RESERVE_POLICY_GET,
-    contracts_and_verification_keys::SORAFS_RESERVE_PROVIDERS_GET,
-    contracts_and_verification_keys::SORAFS_RESERVE_PROVIDERS_BY_PROVIDER_ID_HEX_GET,
-    contracts_and_verification_keys::SORAFS_RESERVE_TOP_UP_POST,
-    contracts_and_verification_keys::SORAFS_RESERVE_WITHDRAW_POST,
-    contracts_and_verification_keys::SORAFS_RESERVE_MOVEMENTS_GET,
-    contracts_and_verification_keys::SORAFS_RESERVE_MOVEMENTS_BY_MOVEMENT_ID_HEX_GET,
-    contracts_and_verification_keys::SORAFS_RESERVE_MOVEMENTS_BY_MOVEMENT_ID_HEX_DECISION_POST,
-    contracts_and_verification_keys::SORAFS_RESERVE_CREDIT_DRAW_POST,
-    contracts_and_verification_keys::SORAFS_RESERVE_CREDIT_REPAY_POST,
-    contracts_and_verification_keys::SORAFS_RESERVE_APPEALS_POST,
-    contracts_and_verification_keys::SORAFS_RESERVE_APPEALS_GET,
-    contracts_and_verification_keys::SORAFS_RESERVE_APPEALS_BY_APPEAL_ID_HEX_GET,
-    contracts_and_verification_keys::SORAFS_RESERVE_APPEALS_BY_APPEAL_ID_HEX_DECISION_POST,
-    contracts_and_verification_keys::SORAFS_RESERVE_EVENTS_GET,
-    contracts_and_verification_keys::SORAFS_RESERVE_EVENTS_STREAM_GET,
-    contracts_and_verification_keys::SORAFS_RESERVE_EVENTS_WS_GET,
-    contracts_and_verification_keys::SORAFS_GATEWAY_COMPLIANCE_FEEDS_BY_FEED_ID_GET,
-    contracts_and_verification_keys::SORAFS_GATEWAY_COMPLIANCE_STATUS_GET,
-    contracts_and_verification_keys::SORAFS_GATEWAY_COMPLIANCE_STAGE_POST,
-    contracts_and_verification_keys::SORAFS_GATEWAY_COMPLIANCE_ACKNOWLEDGE_POST,
-    contracts_and_verification_keys::SORAFS_GATEWAY_COMPLIANCE_PROMOTE_POST,
-    contracts_and_verification_keys::SORAFS_GATEWAY_COMPLIANCE_ROLLBACK_POST,
-    contracts_and_verification_keys::SORAFS_APPEALS_PRICING_CONFIG_GET,
-    contracts_and_verification_keys::SORAFS_APPEALS_PRICING_STATUS_GET,
-    contracts_and_verification_keys::SORAFS_APPEALS_PRICING_QUOTE_POST,
-    contracts_and_verification_keys::SORAFS_APPEALS_FINANCE_SETTLE_POST,
-    contracts_and_verification_keys::SORAFS_APPEALS_FINANCE_DISBURSE_POST,
-    contracts_and_verification_keys::SORAFS_APPEALS_FINANCE_DEPOSITS_POST,
-    contracts_and_verification_keys::SORAFS_APPEALS_FINANCE_DEPOSITS_CONFIRM_POST,
-    contracts_and_verification_keys::SORAFS_APPEALS_FINANCE_DEPOSITS_SETTLE_POST,
-    contracts_and_verification_keys::SORAFS_APPEALS_FINANCE_DEPOSITS_SUBMIT_SETTLEMENT_POST,
-    contracts_and_verification_keys::SORAFS_APPEALS_FINANCE_DEPOSITS_RECONCILE_POST,
-    contracts_and_verification_keys::SORAFS_APPEALS_FINANCE_DEPOSITS_BY_ESCROW_ID_HEX_GET,
-    contracts_and_verification_keys::SORAFS_MODERATION_BALLOTS_POST,
-    contracts_and_verification_keys::SORAFS_MODERATION_BALLOTS_GET,
-    contracts_and_verification_keys::SORAFS_MODERATION_BALLOTS_BY_CASE_ID_BY_ROUND_ID_GET,
-    contracts_and_verification_keys::SORAFS_MODERATION_BALLOTS_BY_CASE_ID_BY_ROUND_ID_NO_SHOW_PLAN_GET,
-    contracts_and_verification_keys::SORAFS_MODERATION_BALLOTS_ELIGIBILITY_POST,
-    contracts_and_verification_keys::SORAFS_MODERATION_BALLOTS_SORTITION_POST,
-    contracts_and_verification_keys::SORAFS_MODERATION_BALLOTS_ASSIGNMENTS_ACCEPT_POST,
-    contracts_and_verification_keys::SORAFS_MODERATION_BALLOTS_ACTIVATE_POST,
-    contracts_and_verification_keys::SORAFS_MODERATION_BALLOTS_COMMITS_POST,
-    contracts_and_verification_keys::SORAFS_MODERATION_BALLOTS_CHALLENGES_POST,
-    contracts_and_verification_keys::SORAFS_MODERATION_BALLOTS_CHALLENGES_RESOLVE_POST,
-    contracts_and_verification_keys::SORAFS_MODERATION_BALLOTS_REVEALS_POST,
-    contracts_and_verification_keys::SORAFS_MODERATION_BALLOTS_TALLY_POST,
-    contracts_and_verification_keys::SORAFS_MODERATION_BALLOTS_EVENTS_GET,
-    contracts_and_verification_keys::SORAFS_MODERATION_MODEL_REGISTRY_GET,
-    contracts_and_verification_keys::SORAFS_MODERATION_MODEL_REGISTRY_REPRO_MANIFESTS_POST,
-    contracts_and_verification_keys::SORAFS_MODERATION_MODEL_REGISTRY_CORPORA_POST,
-    contracts_and_verification_keys::SORAFS_MODERATION_SCREENING_RESULTS_POST,
-    contracts_and_verification_keys::SORAFS_MODERATION_SCREENING_RESULTS_GET,
-    contracts_and_verification_keys::SORAFS_MODERATION_QUARANTINE_GET,
-    contracts_and_verification_keys::SORAFS_MODERATION_QUARANTINE_BY_QUARANTINE_ID_HEX_REVIEW_POST,
-    contracts_and_verification_keys::SORAFS_MODERATION_QUARANTINE_BY_QUARANTINE_ID_HEX_RELEASE_POST,
-    contracts_and_verification_keys::SORAFS_MODERATION_QUARANTINE_BY_QUARANTINE_ID_HEX_APPEAL_HANDOFF_POST,
-    contracts_and_verification_keys::SORAFS_MODERATION_QUARANTINE_BY_QUARANTINE_ID_HEX_OPERATOR_PANEL_GET,
-    contracts_and_verification_keys::SORAFS_MODERATION_QUARANTINE_BY_QUARANTINE_ID_HEX_OBJECT_POST,
-    contracts_and_verification_keys::SORAFS_MODERATION_QUARANTINE_BY_QUARANTINE_ID_HEX_OBJECT_GET,
-    contracts_and_verification_keys::EVIDENCE_SESSION_CHALLENGE_POST,
-    contracts_and_verification_keys::EVIDENCE_SESSION_POST,
-    contracts_and_verification_keys::EVIDENCE_MANIFEST_BY_SESSION_ID_HEX_GET,
-    contracts_and_verification_keys::EVIDENCE_SEGMENT_BY_SESSION_ID_HEX_GET,
-    contracts_and_verification_keys::EVIDENCE_LOG_BY_SESSION_ID_HEX_POST,
-    contracts_and_verification_keys::EVIDENCE_AUDIT_GET,
-    contracts_and_verification_keys::EVIDENCE_STATUS_GET,
-    contracts_and_verification_keys::EVIDENCE_LEGAL_HOLD_POST,
-    contracts_and_verification_keys::EVIDENCE_LEGAL_HOLD_BY_HOLD_ID_HEX_RELEASE_POST,
-    contracts_and_verification_keys::EVIDENCE_RETENTION_GET,
-    contracts_and_verification_keys::EVIDENCE_RETENTION_POST,
-    contracts_and_verification_keys::EVIDENCE_ERASURE_POST,
-    contracts_and_verification_keys::EVIDENCE_VIEWER_GET,
-    contracts_and_verification_keys::EVIDENCE_VIEWER_CSS_GET,
-    contracts_and_verification_keys::EVIDENCE_VIEWER_JS_GET,
-    contracts_and_verification_keys::SORAFS_MODERATION_VIEWER_AUDIT_REPORTS_POST,
-    contracts_and_verification_keys::SORAFS_MODERATION_VIEWER_AUDIT_REPORTS_PUBLISH_DUE_POST,
-    contracts_and_verification_keys::SORAFS_AUDIT_REPAIR_REPORT_POST,
-    contracts_and_verification_keys::SORAFS_AUDIT_REPAIR_SLASH_POST,
-    contracts_and_verification_keys::SORAFS_AUDIT_REPAIR_CLAIM_POST,
-    contracts_and_verification_keys::SORAFS_AUDIT_REPAIR_HEARTBEAT_POST,
-    contracts_and_verification_keys::SORAFS_AUDIT_REPAIR_COMPLETE_POST,
-    contracts_and_verification_keys::SORAFS_AUDIT_REPAIR_FAIL_POST,
-    contracts_and_verification_keys::SORAFS_AUDIT_REPAIR_APPEAL_POST,
-    contracts_and_verification_keys::SORAFS_AUDIT_REPAIR_STATUS_GET,
-    contracts_and_verification_keys::SORAFS_AUDIT_REPAIR_TASKS_GET,
-    contracts_and_verification_keys::SORAFS_AUDIT_REPAIR_TASKS_BY_TICKET_ID_GET,
-    contracts_and_verification_keys::SORAFS_AUDIT_REPAIR_EVENTS_GET,
-    contracts_and_verification_keys::ZK_VK_BY_BACKEND_BY_NAME_GET,
-    contracts_and_verification_keys::ZK_VK_GET,
-    contracts_and_verification_keys::ZK_PROOFS_GET,
-    contracts_and_verification_keys::ZK_PROOFS_COUNT_GET,
-    contracts_and_verification_keys::ZK_PROOF_BY_BACKEND_BY_HASH_GET,
-    contracts_and_verification_keys::CONTRACTS_CODE_BY_CODE_HASH_GET,
-    contracts_and_verification_keys::CONTRACTS_CODE_BY_CODE_HASH_CONTRACT_VIEW_GET,
-    contracts_and_verification_keys::CONTRACTS_CODE_BY_CODE_HASH_VERIFIED_SOURCE_JOBS_POST,
-    contracts_and_verification_keys::CONTRACTS_CODE_BY_CODE_HASH_VERIFIED_SOURCE_JOBS_BY_JOB_ID_GET,
-    soracloud_gateway::SORADNS_ROOT,
-    soracloud_gateway::SORADNS_PATH,
-    soracloud_gateway::LOCAL_ROOT,
-    soracloud_gateway::LOCAL_PATH,
-    content_directory::CONTENT,
-    content_directory::SORADNS_LATEST,
-    content_directory::SORADNS_EVENTS,
-    offline::READINESS,
-    offline::RECIPIENT_LINEAGE,
-    offline::TOP_UP,
-    offline::REDEEM,
-    offline::OPERATION,
-];
+pub const CATALOGED_ROUTES: &[RouteDescriptor] = &CATALOGED_ROUTE_ARRAY;
 
 #[cfg(test)]
 mod tests {

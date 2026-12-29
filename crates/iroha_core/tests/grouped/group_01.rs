@@ -18,8 +18,6 @@ mod bridge_finality_proof;
 mod bridge_proofs;
 #[path = "../cache_policy.rs"]
 mod cache_policy;
-#[path = "../check_genesis_sig.rs"]
-mod check_genesis_sig;
 #[path = "../confidential_params_registry.rs"]
 mod confidential_params_registry;
 #[path = "../confidential_policy_gates.rs"]

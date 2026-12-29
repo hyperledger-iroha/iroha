@@ -1105,11 +1105,29 @@ pub(crate) mod taikai_ingest {
         }
     }
 
+    #[cfg(all(test, unix))]
+    fn path_is_symlink(path: &Path) -> bool {
+        fs::symlink_metadata(path)
+            .expect("inspect symlink")
+            .file_type()
+            .is_symlink()
+    }
+
     #[cfg(test)]
     mod temp_cleanup_tests {
         use tempfile::tempdir;
 
         use super::*;
+
+        fn seeded_artifact() -> (tempfile::TempDir, PathBuf, u64) {
+            let dir = tempdir().expect("tempdir");
+            let path = dir.path().join("taikai-artifact.norito");
+            fs::write(&path, b"old-artifact").expect("seed artifact");
+            let original_len = fs::symlink_metadata(&path)
+                .expect("inspect original artifact")
+                .len();
+            (dir, path, original_len)
+        }
 
         #[test]
         fn taikai_temp_artifact_cleanup_reports_unremovable_path() {
@@ -1209,12 +1227,7 @@ pub(crate) mod taikai_ingest {
 
         #[test]
         fn taikai_read_revalidation_rejects_length_change() {
-            let dir = tempdir().expect("tempdir");
-            let path = dir.path().join("taikai-artifact.norito");
-            fs::write(&path, b"old-artifact").expect("seed artifact");
-            let original_len = fs::symlink_metadata(&path)
-                .expect("inspect original artifact")
-                .len();
+            let (_dir, path, original_len) = seeded_artifact();
             fs::write(&path, b"replacement-artifact").expect("replace artifact");
 
             let err = revalidate_regular_taikai_read(
@@ -1237,12 +1250,7 @@ pub(crate) mod taikai_ingest {
         fn taikai_read_revalidation_rejects_symlink_replacement() {
             use std::os::unix::fs::symlink;
 
-            let dir = tempdir().expect("tempdir");
-            let path = dir.path().join("taikai-artifact.norito");
-            fs::write(&path, b"old-artifact").expect("seed artifact");
-            let original_len = fs::symlink_metadata(&path)
-                .expect("inspect original artifact")
-                .len();
+            let (dir, path, original_len) = seeded_artifact();
             let target = dir.path().join("artifact-target.norito");
             fs::write(&target, b"old-artifact").expect("write symlink target");
             fs::remove_file(&path).expect("remove original artifact");
@@ -1262,10 +1270,7 @@ pub(crate) mod taikai_ingest {
                 "unexpected error: {err}"
             );
             assert!(
-                fs::symlink_metadata(&path)
-                    .expect("inspect symlink")
-                    .file_type()
-                    .is_symlink(),
+                path_is_symlink(&path),
                 "failed revalidation should leave symlink visible"
             );
             assert!(target.exists(), "symlink target should not be removed");
@@ -1313,10 +1318,7 @@ pub(crate) mod taikai_ingest {
 
             assert_eq!(err.kind(), ErrorKind::InvalidData);
             assert!(
-                fs::symlink_metadata(&path)
-                    .expect("inspect symlink")
-                    .file_type()
-                    .is_symlink(),
+                path_is_symlink(&path),
                 "failed comparison should leave symlink visible"
             );
             assert!(target.exists(), "symlink target should not be removed");
@@ -1345,10 +1347,7 @@ pub(crate) mod taikai_ingest {
                 "failed idempotent comparison should still clean the temp artifact"
             );
             assert!(
-                fs::symlink_metadata(&target_path)
-                    .expect("inspect symlink")
-                    .file_type()
-                    .is_symlink(),
+                path_is_symlink(&target_path),
                 "failed install should leave existing symlink visible"
             );
             assert!(target.exists(), "symlink target should not be removed");
@@ -1370,10 +1369,7 @@ pub(crate) mod taikai_ingest {
 
             assert_eq!(err.kind(), ErrorKind::AlreadyExists);
             assert!(
-                fs::symlink_metadata(&request_path)
-                    .expect("inspect symlink")
-                    .file_type()
-                    .is_symlink(),
+                path_is_symlink(&request_path),
                 "failed validation should leave request symlink visible"
             );
             assert!(target.exists(), "symlink target should not be removed");
@@ -2245,6 +2241,19 @@ pub(crate) mod taikai_ingest {
     mod tests {
         use super::*;
 
+        async fn seeded_artifact() -> (tempfile::TempDir, PathBuf, u64) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("taikai-artifact.norito");
+            async_fs::write(&path, b"old-artifact")
+                .await
+                .expect("seed artifact");
+            let original_len = async_fs::symlink_metadata(&path)
+                .await
+                .expect("inspect original artifact")
+                .len();
+            (dir, path, original_len)
+        }
+
         #[test]
         fn encode_base32_lower_uses_lowercase_no_padding_alphabet() {
             assert_eq!(encode_base32_lower(b""), "");
@@ -2278,15 +2287,7 @@ pub(crate) mod taikai_ingest {
 
         #[tokio::test]
         async fn taikai_async_read_revalidation_rejects_length_change() {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let path = dir.path().join("taikai-artifact.norito");
-            async_fs::write(&path, b"old-artifact")
-                .await
-                .expect("seed artifact");
-            let original_len = async_fs::symlink_metadata(&path)
-                .await
-                .expect("inspect original artifact")
-                .len();
+            let (_dir, path, original_len) = seeded_artifact().await;
             async_fs::write(&path, b"replacement-artifact")
                 .await
                 .expect("replace artifact");
@@ -2311,15 +2312,7 @@ pub(crate) mod taikai_ingest {
         async fn taikai_async_read_revalidation_rejects_symlink_replacement() {
             use std::os::unix::fs::symlink;
 
-            let dir = tempfile::tempdir().expect("tempdir");
-            let path = dir.path().join("taikai-artifact.norito");
-            async_fs::write(&path, b"old-artifact")
-                .await
-                .expect("seed artifact");
-            let original_len = async_fs::symlink_metadata(&path)
-                .await
-                .expect("inspect original artifact")
-                .len();
+            let (dir, path, original_len) = seeded_artifact().await;
             let target = dir.path().join("artifact-target.norito");
             async_fs::write(&target, b"old-artifact")
                 .await
@@ -2343,10 +2336,7 @@ pub(crate) mod taikai_ingest {
                 "unexpected error: {err}"
             );
             assert!(
-                fs::symlink_metadata(&path)
-                    .expect("inspect symlink")
-                    .file_type()
-                    .is_symlink(),
+                path_is_symlink(&path),
                 "failed revalidation should leave symlink visible"
             );
             assert!(target.exists(), "symlink target should not be removed");

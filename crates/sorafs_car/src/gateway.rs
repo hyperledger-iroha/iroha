@@ -1912,7 +1912,7 @@ mod tests {
         assert!(header_value("invalid\nnonce").is_err());
         assert!(header_value("invalid\0nonce").is_err());
     }
-    use crate::{CarBuildPlan, ChunkFetchSpec, multi_fetch::FetchProvider};
+    use crate::CarBuildPlan;
 
     fn sample_payload(len: usize) -> Vec<u8> {
         (0..len).map(|idx| (idx % 251) as u8).collect()
@@ -2539,92 +2539,130 @@ mod tests {
         ));
     }
 
+    struct GatewayChunkTestFixture {
+        payload: Vec<u8>,
+        plan: CarBuildPlan,
+        manifest_id_hex: String,
+        chunker_handle: String,
+        token: StreamTokenV1,
+        token_b64: String,
+        path: String,
+    }
+
+    impl GatewayChunkTestFixture {
+        fn new(payload_len: usize, max_streams: u16) -> Self {
+            let payload = sample_payload(payload_len);
+            let plan = plan_for_payload(&payload);
+            let manifest_id_hex = manifest_id_from_payload(&payload);
+            let provider_id = provider_id_hex();
+            let chunker_handle = chunker_handle();
+            let token =
+                sample_stream_token(&manifest_id_hex, &provider_id, &chunker_handle, max_streams);
+            let token_b64 = encode_token_b64(&token);
+            let path = format!(
+                "/v1/sorafs/storage/chunk/{}/{}",
+                manifest_id_hex,
+                hex::encode(
+                    plan.try_chunk_fetch_specs().expect("valid CAR plan")[0]
+                        .digest
+                        .as_slice()
+                )
+            );
+            Self {
+                payload,
+                plan,
+                manifest_id_hex,
+                chunker_handle,
+                token,
+                token_b64,
+                path,
+            }
+        }
+
+        fn first_chunk_body(&self) -> Vec<u8> {
+            self.payload
+                [0..self.plan.try_chunk_fetch_specs().expect("valid CAR plan")[0].length as usize]
+                .to_vec()
+        }
+
+        fn engine(&self, response: HttpResponse) -> Arc<MockHttpEngine> {
+            let mut responses = HashMap::new();
+            responses.insert(self.path.clone(), response);
+            Arc::new(MockHttpEngine::new(responses))
+        }
+
+        fn config(&self) -> GatewayFetchConfig {
+            let mut config = gateway_config(&self.manifest_id_hex, &self.chunker_handle);
+            config.expected_manifest_cid_hex = Some(self.manifest_id_hex.clone());
+            config
+        }
+
+        fn provider_input(&self) -> GatewayProviderInput {
+            gateway_provider_input(&self.token)
+        }
+
+        fn context(
+            &self,
+            config: GatewayFetchConfig,
+            engine: Arc<MockHttpEngine>,
+        ) -> GatewayFetchContext {
+            GatewayFetchContext::build_with_engine(config, [self.provider_input()], engine)
+                .expect("context")
+        }
+
+        fn request(&self, context: &GatewayFetchContext) -> FetchRequest {
+            FetchRequest {
+                provider: Arc::new(context.providers()[0].clone()),
+                spec: self.plan.try_chunk_fetch_specs().expect("valid CAR plan")[0].clone(),
+                attempt: 1,
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn gateway_fetcher_serves_chunk_successfully() {
-        let payload = sample_payload(8 * 1024);
-        let plan = plan_for_payload(&payload);
-        let manifest_id_hex = manifest_id_from_payload(&payload);
-        let provider_id = provider_id_hex();
-        let chunker_handle = chunker_handle();
-        let manifest_cid_hex = manifest_id_hex.clone();
-        let token = sample_stream_token(&manifest_cid_hex, &provider_id, &chunker_handle, 4);
-        let token_b64 = encode_token_b64(&token);
-
-        let path = format!(
-            "/v1/sorafs/storage/chunk/{}/{}",
-            manifest_id_hex,
-            hex::encode(
-                plan.try_chunk_fetch_specs().expect("valid CAR plan")[0]
-                    .digest
-                    .as_slice()
-            )
-        );
-        let mut responses = HashMap::new();
-        responses.insert(
-            path.clone(),
-            HttpResponse {
-                status: StatusCode::OK,
-                headers: HeaderMap::new(),
-                body: payload
-                    [0..plan.try_chunk_fetch_specs().expect("valid CAR plan")[0].length as usize]
-                    .to_vec(),
-            },
-        );
-        let engine = Arc::new(MockHttpEngine::new(responses));
-
-        let config = GatewayFetchConfig {
-            manifest_id_hex: manifest_id_hex.clone(),
-            chunker_handle: chunker_handle.clone(),
-            manifest_envelope_b64: Some("ZW52ZWxvcGU=".to_string()),
-            client_id: Some("orchestrator".to_string()),
-            expected_manifest_cid_hex: Some(manifest_cid_hex),
-            blinded_cid_b64: None,
-            salt_epoch: None,
-            expected_cache_version: None,
-        };
-        let provider_input = GatewayProviderInput {
-            name: "alpha".to_string(),
-            provider_id_hex: provider_id.clone(),
-            gateway_public_key_hex: gateway_public_key_hex(),
-            base_url: "https://gateway.example/".to_string(),
-            stream_token_b64: token_b64.clone(),
-            privacy_events_url: None,
-        };
-
-        let context =
-            GatewayFetchContext::build_with_engine(config, [provider_input], engine.clone())
-                .expect("context");
+        let fixture = GatewayChunkTestFixture::new(8 * 1024, 4);
+        let engine = fixture.engine(HttpResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: fixture.first_chunk_body(),
+        });
+        let mut config = fixture.config();
+        config.manifest_envelope_b64 = Some("ZW52ZWxvcGU=".to_string());
+        config.client_id = Some("orchestrator".to_string());
+        let context = fixture.context(config, Arc::clone(&engine));
 
         let outcome = context
-            .execute_plan(&plan, FetchOptions::default())
+            .execute_plan(&fixture.plan, FetchOptions::default())
             .await
             .expect("fetch outcome");
         assert_eq!(
             outcome.chunks.len(),
-            plan.try_chunk_fetch_specs().expect("valid CAR plan").len()
+            fixture
+                .plan
+                .try_chunk_fetch_specs()
+                .expect("valid CAR plan")
+                .len()
         );
-        assert_eq!(
-            outcome.chunks[0],
-            payload[0..plan.try_chunk_fetch_specs().expect("valid CAR plan")[0].length as usize]
-        );
+        assert_eq!(outcome.chunks[0], fixture.first_chunk_body());
 
         let requests = engine.recorded();
         assert_eq!(requests.len(), 1);
         let request = &requests[0];
-        assert_eq!(request.path, path);
+        assert_eq!(request.path, fixture.path);
         assert_eq!(
             request
                 .headers
                 .get(HEADER_SORA_STREAM_TOKEN)
                 .and_then(|value| value.to_str().ok()),
-            Some(token_b64.as_str())
+            Some(fixture.token_b64.as_str())
         );
         assert_eq!(
             request
                 .headers
                 .get(HEADER_SORA_CHUNKER)
                 .and_then(|value| value.to_str().ok()),
-            Some(chunker_handle.as_str())
+            Some(fixture.chunker_handle.as_str())
         );
         assert!(request.headers.contains_key(HEADER_SORA_NONCE));
         assert_eq!(
@@ -2645,14 +2683,10 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_fetcher_rechecks_token_expiry_before_dispatch() {
-        let payload = sample_payload(1024);
-        let plan = plan_for_payload(&payload);
-        let manifest_id = manifest_id_from_payload(&payload);
-        let profile = chunker_handle();
-        let token = sample_stream_token(&manifest_id, &provider_id_hex(), &profile, 2);
+        let fixture = GatewayChunkTestFixture::new(1024, 2);
         let mut context = build_test_context(
-            gateway_config(&manifest_id, &profile),
-            [gateway_provider_input(&token)],
+            gateway_config(&fixture.manifest_id_hex, &fixture.chunker_handle),
+            [fixture.provider_input()],
         )
         .expect("context");
         let inner = Arc::get_mut(&mut context.fetcher.inner).expect("unique fetcher");
@@ -2663,11 +2697,7 @@ mod tests {
             .expect("clock after epoch")
             .as_secs();
 
-        let request = FetchRequest {
-            provider: Arc::new(context.providers()[0].clone()),
-            spec: plan.try_chunk_fetch_specs().expect("valid CAR plan")[0].clone(),
-            attempt: 1,
-        };
+        let request = fixture.request(&context);
         assert!(matches!(
             context.fetcher().fetch(request).await,
             Err(GatewayFetchError::ExpiredStreamToken { .. })
@@ -2676,62 +2706,20 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn gateway_fetcher_sets_blinded_headers() {
-        let payload = sample_payload(2048);
-        let plan = plan_for_payload(&payload);
-        let manifest_id_hex = manifest_id_from_payload(&payload);
-        let provider_id = provider_id_hex();
-        let chunker_handle = chunker_handle();
-        let token = sample_stream_token(&manifest_id_hex, &provider_id, &chunker_handle, 2);
-        let token_b64 = encode_token_b64(&token);
+        let fixture = GatewayChunkTestFixture::new(2048, 2);
         let blinded_b64 = URL_SAFE_NO_PAD.encode([0u8; 32]);
         let salt_epoch = 42u32;
-
-        let path = format!(
-            "/v1/sorafs/storage/chunk/{}/{}",
-            manifest_id_hex,
-            hex::encode(
-                plan.try_chunk_fetch_specs().expect("valid CAR plan")[0]
-                    .digest
-                    .as_slice()
-            )
-        );
-        let mut responses = HashMap::new();
-        responses.insert(
-            path.clone(),
-            HttpResponse {
-                status: StatusCode::OK,
-                headers: HeaderMap::new(),
-                body: payload
-                    [0..plan.try_chunk_fetch_specs().expect("valid CAR plan")[0].length as usize]
-                    .to_vec(),
-            },
-        );
-        let engine = Arc::new(MockHttpEngine::new(responses));
-
-        let config = GatewayFetchConfig {
-            manifest_id_hex: manifest_id_hex.clone(),
-            chunker_handle: chunker_handle.clone(),
-            manifest_envelope_b64: None,
-            client_id: None,
-            expected_manifest_cid_hex: Some(manifest_id_hex.clone()),
-            blinded_cid_b64: Some(blinded_b64.clone()),
-            salt_epoch: Some(salt_epoch),
-            expected_cache_version: None,
-        };
-        let provider_input = GatewayProviderInput {
-            name: "alpha".to_string(),
-            provider_id_hex: provider_id.clone(),
-            gateway_public_key_hex: gateway_public_key_hex(),
-            base_url: "https://gateway.example/".to_string(),
-            stream_token_b64: token_b64,
-            privacy_events_url: None,
-        };
-
-        let context =
-            GatewayFetchContext::build_with_engine(config, [provider_input], engine.clone())
-                .expect("context");
+        let engine = fixture.engine(HttpResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: fixture.first_chunk_body(),
+        });
+        let mut config = fixture.config();
+        config.blinded_cid_b64 = Some(blinded_b64.clone());
+        config.salt_epoch = Some(salt_epoch);
+        let context = fixture.context(config, Arc::clone(&engine));
         context
-            .execute_plan(&plan, FetchOptions::default())
+            .execute_plan(&fixture.plan, FetchOptions::default())
             .await
             .expect("fetch outcome");
 
@@ -2739,7 +2727,7 @@ mod tests {
         assert_eq!(requests.len(), 1);
         let request = &requests[0];
         let epoch_value = salt_epoch.to_string();
-        assert_eq!(request.path, path);
+        assert_eq!(request.path, fixture.path);
         assert_eq!(
             request
                 .headers
@@ -2767,66 +2755,20 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn gateway_fetcher_propagates_error_status() {
-        let payload = sample_payload(1024);
-        let plan = plan_for_payload(&payload);
-        let manifest_id_hex = manifest_id_from_payload(&payload);
-        let provider_id = provider_id_hex();
-        let chunker_handle = chunker_handle();
-        let token = sample_stream_token(&manifest_id_hex, &provider_id, &chunker_handle, 2);
-        let token_b64 = encode_token_b64(&token);
+        let fixture = GatewayChunkTestFixture::new(1024, 2);
+        let engine = fixture.engine(HttpResponse {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            headers: HeaderMap::new(),
+            body: br#"{"error":"stream_token_rate_limited"}"#.to_vec(),
+        });
+        let context = fixture.context(fixture.config(), Arc::clone(&engine));
+        let request = fixture.request(&context);
 
-        let path = format!(
-            "/v1/sorafs/storage/chunk/{}/{}",
-            manifest_id_hex,
-            hex::encode(
-                plan.try_chunk_fetch_specs().expect("valid CAR plan")[0]
-                    .digest
-                    .as_slice()
-            )
-        );
-        let mut responses = HashMap::new();
-        responses.insert(
-            path.clone(),
-            HttpResponse {
-                status: StatusCode::TOO_MANY_REQUESTS,
-                headers: HeaderMap::new(),
-                body: br#"{"error":"stream_token_rate_limited"}"#.to_vec(),
-            },
-        );
-        let engine = Arc::new(MockHttpEngine::new(responses));
-
-        let config = GatewayFetchConfig {
-            manifest_id_hex: manifest_id_hex.clone(),
-            chunker_handle: chunker_handle.clone(),
-            manifest_envelope_b64: None,
-            client_id: None,
-            expected_manifest_cid_hex: Some(manifest_id_hex.clone()),
-            blinded_cid_b64: None,
-            salt_epoch: None,
-            expected_cache_version: None,
-        };
-        let provider_input = GatewayProviderInput {
-            name: "alpha".to_string(),
-            provider_id_hex: provider_id.clone(),
-            gateway_public_key_hex: gateway_public_key_hex(),
-            base_url: "https://gateway.example/".to_string(),
-            stream_token_b64: token_b64.clone(),
-            privacy_events_url: None,
-        };
-        let context =
-            GatewayFetchContext::build_with_engine(config, [provider_input], engine.clone())
-                .expect("context");
-        let fetcher = context.fetcher();
-        let provider: FetchProvider = context.providers()[0].clone();
-        let spec: ChunkFetchSpec = plan.try_chunk_fetch_specs().expect("valid CAR plan")[0].clone();
-
-        let request = FetchRequest {
-            provider: Arc::new(provider),
-            spec,
-            attempt: 1,
-        };
-
-        let error = fetcher.fetch(request).await.expect_err("should fail");
+        let error = context
+            .fetcher()
+            .fetch(request)
+            .await
+            .expect_err("should fail");
         match error {
             GatewayFetchError::UnexpectedStatus { status, body, .. } => {
                 assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
@@ -2840,71 +2782,24 @@ mod tests {
 
         let recorded = engine.recorded();
         assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].path, path);
+        assert_eq!(recorded[0].path, fixture.path);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn gateway_fetcher_surfaces_policy_block_evidence() {
         const CATALOG_DIGEST_HEX: &str =
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let payload = sample_payload(2048);
-        let plan = plan_for_payload(&payload);
-        let manifest_id_hex = manifest_id_from_payload(&payload);
-        let provider_id = provider_id_hex();
-        let chunker_handle = chunker_handle();
-        let token = sample_stream_token(&manifest_id_hex, &provider_id, &chunker_handle, 2);
-        let token_b64 = encode_token_b64(&token);
-
-        let path = format!(
-            "/v1/sorafs/storage/chunk/{}/{}",
-            manifest_id_hex,
-            hex::encode(
-                plan.try_chunk_fetch_specs().expect("valid CAR plan")[0]
-                    .digest
-                    .as_slice()
+        let fixture = GatewayChunkTestFixture::new(2048, 2);
+        let engine = fixture.engine(HttpResponse {
+            status: StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+            headers: HeaderMap::new(),
+            body: format!(
+                r#"{{"error":"gateway_compliance_denied","source":"legal_safety_hold","catalog_digest_hex":"{CATALOG_DIGEST_HEX}"}}"#
             )
-        );
-        let mut responses = HashMap::new();
-        responses.insert(
-            path.clone(),
-            HttpResponse {
-                status: StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
-                headers: HeaderMap::new(),
-                body: format!(
-                    r#"{{"error":"gateway_compliance_denied","source":"legal_safety_hold","catalog_digest_hex":"{CATALOG_DIGEST_HEX}"}}"#
-                )
-                .into_bytes(),
-            },
-        );
-        let engine = Arc::new(MockHttpEngine::new(responses));
-
-        let config = GatewayFetchConfig {
-            manifest_id_hex: manifest_id_hex.clone(),
-            chunker_handle: chunker_handle.clone(),
-            manifest_envelope_b64: None,
-            client_id: None,
-            expected_manifest_cid_hex: Some(manifest_id_hex.clone()),
-            blinded_cid_b64: None,
-            salt_epoch: None,
-            expected_cache_version: None,
-        };
-        let provider_input = GatewayProviderInput {
-            name: "alpha".to_string(),
-            provider_id_hex: provider_id.clone(),
-            gateway_public_key_hex: gateway_public_key_hex(),
-            base_url: "https://gateway.example/".to_string(),
-            stream_token_b64: token_b64,
-            privacy_events_url: None,
-        };
-
-        let context =
-            GatewayFetchContext::build_with_engine(config, [provider_input], engine.clone())
-                .expect("context");
-        let request = FetchRequest {
-            provider: Arc::new(context.providers()[0].clone()),
-            spec: plan.try_chunk_fetch_specs().expect("valid CAR plan")[0].clone(),
-            attempt: 1,
-        };
+            .into_bytes(),
+        });
+        let context = fixture.context(fixture.config(), engine);
+        let request = fixture.request(&context);
 
         let error = context
             .fetcher()
@@ -2927,68 +2822,21 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn gateway_fetcher_rejects_cache_version_mismatch() {
-        let payload = sample_payload(512);
-        let plan = plan_for_payload(&payload);
-        let manifest_id_hex = manifest_id_from_payload(&payload);
-        let provider_id = provider_id_hex();
-        let chunker_handle = chunker_handle();
-        let token = sample_stream_token(&manifest_id_hex, &provider_id, &chunker_handle, 1);
-        let token_b64 = encode_token_b64(&token);
-
-        let path = format!(
-            "/v1/sorafs/storage/chunk/{}/{}",
-            manifest_id_hex,
-            hex::encode(
-                plan.try_chunk_fetch_specs().expect("valid CAR plan")[0]
-                    .digest
-                    .as_slice()
-            )
-        );
+        let fixture = GatewayChunkTestFixture::new(512, 1);
         let mut headers = HeaderMap::new();
         headers.insert(
             HeaderName::from_static(HEADER_SORA_CACHE_VERSION),
             HeaderValue::from_static("cache-v1"),
         );
-        let mut responses = HashMap::new();
-        responses.insert(
-            path.clone(),
-            HttpResponse {
-                status: StatusCode::OK,
-                headers,
-                body: payload
-                    [0..plan.try_chunk_fetch_specs().expect("valid CAR plan")[0].length as usize]
-                    .to_vec(),
-            },
-        );
-        let engine = Arc::new(MockHttpEngine::new(responses));
-
-        let config = GatewayFetchConfig {
-            manifest_id_hex: manifest_id_hex.clone(),
-            chunker_handle: chunker_handle.clone(),
-            manifest_envelope_b64: None,
-            client_id: None,
-            expected_manifest_cid_hex: Some(manifest_id_hex.clone()),
-            blinded_cid_b64: None,
-            salt_epoch: None,
-            expected_cache_version: Some("cache-v2".to_string()),
-        };
-        let provider_input = GatewayProviderInput {
-            name: "alpha".to_string(),
-            provider_id_hex: provider_id.clone(),
-            gateway_public_key_hex: gateway_public_key_hex(),
-            base_url: "https://gateway.example/".to_string(),
-            stream_token_b64: token_b64,
-            privacy_events_url: None,
-        };
-
-        let context =
-            GatewayFetchContext::build_with_engine(config, [provider_input], engine.clone())
-                .expect("context");
-        let request = FetchRequest {
-            provider: Arc::new(context.providers()[0].clone()),
-            spec: plan.try_chunk_fetch_specs().expect("valid CAR plan")[0].clone(),
-            attempt: 1,
-        };
+        let engine = fixture.engine(HttpResponse {
+            status: StatusCode::OK,
+            headers,
+            body: fixture.first_chunk_body(),
+        });
+        let mut config = fixture.config();
+        config.expected_cache_version = Some("cache-v2".to_string());
+        let context = fixture.context(config, Arc::clone(&engine));
+        let request = fixture.request(&context);
 
         let err = context
             .fetcher()
@@ -3011,75 +2859,31 @@ mod tests {
 
         let recorded = engine.recorded();
         assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].path, path);
+        assert_eq!(recorded[0].path, fixture.path);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn canonical_policy_denial_precedes_success_cache_validation() {
         const CATALOG_DIGEST_HEX: &str =
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let payload = sample_payload(1024);
-        let plan = plan_for_payload(&payload);
-        let manifest_id_hex = manifest_id_from_payload(&payload);
-        let provider_id = provider_id_hex();
-        let chunker_handle = chunker_handle();
-        let token = sample_stream_token(&manifest_id_hex, &provider_id, &chunker_handle, 1);
-        let token_b64 = encode_token_b64(&token);
-        let chunk_digest_hex = hex::encode(
-            plan.try_chunk_fetch_specs().expect("valid CAR plan")[0]
-                .digest
-                .as_slice(),
-        );
-
-        let path = format!(
-            "/v1/sorafs/storage/chunk/{}/{}",
-            manifest_id_hex, chunk_digest_hex
-        );
+        let fixture = GatewayChunkTestFixture::new(1024, 1);
         let mut headers = HeaderMap::new();
         headers.insert(
             HeaderName::from_static(HEADER_SORA_CACHE_VERSION),
             HeaderValue::from_static("stale-cache"),
         );
-        let mut responses = HashMap::new();
-        responses.insert(
-            path.clone(),
-            HttpResponse {
-                status: StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
-                headers,
-                body: format!(
-                    r#"{{"error":"gateway_compliance_denied","source":"baseline","catalog_digest_hex":"{CATALOG_DIGEST_HEX}"}}"#
-                )
-                .into_bytes(),
-            },
-        );
-        let engine = Arc::new(MockHttpEngine::new(responses));
-
-        let config = GatewayFetchConfig {
-            manifest_id_hex: manifest_id_hex.clone(),
-            chunker_handle: chunker_handle.clone(),
-            manifest_envelope_b64: None,
-            client_id: None,
-            expected_manifest_cid_hex: Some(manifest_id_hex.clone()),
-            blinded_cid_b64: None,
-            salt_epoch: None,
-            expected_cache_version: Some("expected-cache".to_string()),
-        };
-        let provider_input = GatewayProviderInput {
-            name: "alpha".to_string(),
-            provider_id_hex: provider_id.clone(),
-            gateway_public_key_hex: gateway_public_key_hex(),
-            base_url: "https://gateway.example/".to_string(),
-            stream_token_b64: token_b64,
-            privacy_events_url: None,
-        };
-
-        let context = GatewayFetchContext::build_with_engine(config, [provider_input], engine)
-            .expect("context");
-        let request = FetchRequest {
-            provider: Arc::new(context.providers()[0].clone()),
-            spec: plan.try_chunk_fetch_specs().expect("valid CAR plan")[0].clone(),
-            attempt: 1,
-        };
+        let engine = fixture.engine(HttpResponse {
+            status: StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+            headers,
+            body: format!(
+                r#"{{"error":"gateway_compliance_denied","source":"baseline","catalog_digest_hex":"{CATALOG_DIGEST_HEX}"}}"#
+            )
+            .into_bytes(),
+        });
+        let mut config = fixture.config();
+        config.expected_cache_version = Some("expected-cache".to_string());
+        let context = fixture.context(config, engine);
+        let request = fixture.request(&context);
 
         let err = context.fetcher().fetch(request).await.expect_err("blocked");
         match err {

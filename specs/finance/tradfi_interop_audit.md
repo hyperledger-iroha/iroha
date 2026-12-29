@@ -413,8 +413,9 @@ does not claim direct live SWIFT, Fedwire, SEPA, or CSD network connectivity.
   non-ASCII validator output before composing XSD preflight diagnostics,
   records manifest, schema, fixture, profile source-file, and embedded catalog
   JSON SHA-256 provenance, requires exactly one active Rust
-  `DEFAULT_PROFILES_JSON` raw-string declaration and ignores spoofed matches in
-  comments or unrelated strings, requires each checked-in XSD to carry canonical
+  `DEFAULT_PROFILES_JSON` raw-string or contained `include_str!` declaration and
+  ignores spoofed matches in comments or unrelated strings, requires each
+  checked-in XSD to carry canonical
   repository, commit, source path, SPDX license, and source SHA-256 provenance
   that matches the checked-in bytes, caps source repository URLs and source
   provenance paths at 2048 characters, requires lowercase canonical GitHub

@@ -1020,6 +1020,18 @@ pub(super) mod tests {
             .to_vec();
     }
 
+    fn historical_block(signer: &KeyPair) -> iroha_data_model::block::SignedBlock {
+        ValidBlock::new_dummy_and_modify_header(signer.private_key(), |header| {
+            header.set_height(NonZeroU64::new(1).expect("non-zero height"));
+            header.set_prev_block_hash(None);
+            header.set_view_change_index(4);
+            header.merkle_root = None;
+        })
+        .commit_unchecked()
+        .unpack(|_| {})
+        .into()
+    }
+
     /// Exact historical source and responses shared with worker rollover tests.
     pub(in crate::sumeragi) struct DurableHistoryFixture {
         /// Kura containing the canonical block and finality artifact.
@@ -1039,18 +1051,7 @@ pub(super) mod tests {
     /// Build exact Kura-backed historical responses for worker rollover tests.
     pub(in crate::sumeragi) fn durable_history_fixture() -> DurableHistoryFixture {
         let fixture = Fixture::new();
-        let committed = ValidBlock::new_dummy_and_modify_header(
-            fixture.old_validators[0].private_key(),
-            |header| {
-                header.set_height(NonZeroU64::new(1).expect("non-zero height"));
-                header.set_prev_block_hash(None);
-                header.set_view_change_index(4);
-                header.merkle_root = None;
-            },
-        )
-        .commit_unchecked()
-        .unpack(|_| {});
-        let mut executed_block: iroha_data_model::block::SignedBlock = committed.into();
+        let mut executed_block = historical_block(&fixture.old_validators[0]);
         executed_block
             .set_transaction_results(Vec::new(), &[], Vec::new())
             .expect("attach deterministic history-fixture results");
@@ -1726,18 +1727,7 @@ pub(super) mod tests {
     #[test]
     fn historical_body_uses_self_contained_kura_finality_without_context_store() {
         let fixture = Fixture::new();
-        let committed = ValidBlock::new_dummy_and_modify_header(
-            fixture.old_validators[0].private_key(),
-            |header| {
-                header.set_height(NonZeroU64::new(1).expect("non-zero height"));
-                header.set_prev_block_hash(None);
-                header.set_view_change_index(4);
-                header.merkle_root = None;
-            },
-        )
-        .commit_unchecked()
-        .unpack(|_| {});
-        let mut executed_block: iroha_data_model::block::SignedBlock = committed.into();
+        let mut executed_block = historical_block(&fixture.old_validators[0]);
         executed_block
             .set_transaction_results(Vec::new(), &[], Vec::new())
             .expect("attach an empty deterministic execution result");

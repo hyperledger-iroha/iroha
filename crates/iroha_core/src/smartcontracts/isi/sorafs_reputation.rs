@@ -2042,7 +2042,7 @@ mod tests {
         metadata::Metadata,
         permission::Permissions,
         sorafs::{
-            capacity::CapacityDeclarationRecord,
+            capacity::{CapacityDeclarationRecord, CapacityDisputeEvidence, CapacityDisputeId},
             reputation::{
                 PorTerminalOutcomeV1, PorTerminalStatusV1,
                 REPUTATION_JOURNAL_AUTHORITY_POLICY_VERSION_V1, ReputationJournalAuthorityPolicyV1,
@@ -2059,7 +2059,7 @@ mod tests {
     use crate::{
         kura::Kura,
         query::store::LiveQueryStore,
-        state::{State, World},
+        state::{State, StateBlock, World},
     };
 
     const TEST_NOW_MS: u64 = 1_700_000_000_000;
@@ -2084,6 +2084,109 @@ mod tests {
             token_recorder_authority: authority.clone(),
             max_source_age_ms: 24 * 60 * 60 * 1_000,
         }
+    }
+
+    fn test_policy_digest(
+        policy: &ReputationJournalAuthorityPolicyV1,
+        expectation: &str,
+    ) -> [u8; 32] {
+        policy.canonical_digest().expect(expectation)
+    }
+
+    fn successor_policy(
+        mut policy: ReputationJournalAuthorityPolicyV1,
+        predecessor_policy_digest: [u8; 32],
+    ) -> ReputationJournalAuthorityPolicyV1 {
+        policy.revision = 2;
+        policy.predecessor_policy_digest = Some(predecessor_policy_digest);
+        policy
+    }
+
+    fn test_header(height: u64, timestamp_ms: u64) -> BlockHeader {
+        BlockHeader::new(
+            height.try_into().expect("nonzero height"),
+            None,
+            None,
+            None,
+            timestamp_ms,
+            0,
+        )
+    }
+
+    fn test_block(state: &State, height: u64, timestamp_ms: u64) -> StateBlock<'_> {
+        state.block(test_header(height, timestamp_ms))
+    }
+
+    fn test_header_after_cursor(cursor: &ReputationJournalFinalizedCursorV1) -> BlockHeader {
+        test_header(cursor.height + 1, cursor.finalized_at_unix_ms + 1_000)
+    }
+
+    fn assert_query_conversion_contains(error: QueryExecutionFail, expected: &str) {
+        assert!(matches!(
+            error,
+            QueryExecutionFail::Conversion(ref message) if message.contains(expected)
+        ));
+    }
+
+    fn assert_journal_sequence(
+        transaction: &StateTransaction<'_, '_>,
+        read_expectation: &str,
+        expected: u64,
+    ) {
+        assert_eq!(
+            read_journal_head(transaction.world())
+                .expect(read_expectation)
+                .expect("journal head")
+                .last_sequence,
+            expected
+        );
+    }
+
+    fn query_transaction_source(
+        transaction: &StateTransaction<'_, '_>,
+        source_id: ReputationJournalSourceIdV1,
+        finalized_cursor: ReputationJournalFinalizedCursorV1,
+    ) -> Result<ReputationJournalFinalizedEventV1, QueryExecutionFail> {
+        FindSorafsReputationJournalEventBySourceId::new(source_id, Some(finalized_cursor))
+            .execute(transaction)
+    }
+
+    fn assert_source_absent(
+        state: &State,
+        source_id: ReputationJournalSourceIdV1,
+        finalized_cursor: Option<ReputationJournalFinalizedCursorV1>,
+    ) {
+        assert_eq!(
+            FindSorafsReputationJournalEventBySourceId::new(source_id, finalized_cursor)
+                .execute(&state.view()),
+            Err(QueryExecutionFail::Find(
+                FindError::SorafsReputationJournalEvent(source_id)
+            ))
+        );
+    }
+
+    fn forge_future_terminal(
+        transaction: &mut StateTransaction<'_, '_>,
+        finalized_cursor: &ReputationJournalFinalizedCursorV1,
+    ) {
+        let mut terminal = read_event(transaction.world(), 2)
+            .expect("read terminal event")
+            .expect("terminal event");
+        terminal.target_block_height = finalized_cursor.height + 1;
+        transaction.world.smart_contract_state.insert(
+            event_key(2),
+            encode_state(&terminal, "future terminal reputation event")
+                .expect("encode future terminal"),
+        );
+        let mut journal_head = read_journal_head(transaction.world())
+            .expect("read journal head")
+            .expect("journal head");
+        journal_head.last_target_block_height = terminal.target_block_height;
+        transaction.world.smart_contract_state.insert(
+            journal_head_key().clone(),
+            encode_state(&journal_head, "future reputation journal head")
+                .expect("encode future head"),
+        );
     }
 
     fn token_entry(
@@ -2157,6 +2260,35 @@ mod tests {
         .expect("canonical PoR reputation entry")
     }
 
+    fn pending_dispute_record(
+        provider_id: ProviderId,
+        dispute_id: CapacityDisputeId,
+        claim_digest: [u8; 32],
+        kind: u8,
+        reason: &str,
+        remedy: &str,
+        evidence_digest: [u8; 32],
+        opaque_byte: u8,
+    ) -> CapacityDisputeRecord {
+        CapacityDisputeRecord::new_pending(
+            dispute_id,
+            provider_id,
+            claim_digest,
+            None,
+            kind,
+            TEST_NOW_MS / 1_000,
+            reason.to_owned(),
+            Some(remedy.to_owned()),
+            CapacityDisputeEvidence {
+                digest: evidence_digest,
+                media_type: Some("application/norito".to_owned()),
+                uri: None,
+                size_bytes: Some(128),
+            },
+            vec![opaque_byte],
+        )
+    }
+
     fn state_with_reputation_accounts() -> (State, AccountId, AccountId, ProviderId) {
         let authority = account(&keypair(1));
         let other = account(&keypair(2));
@@ -2211,14 +2343,7 @@ mod tests {
         timestamp_ms: u64,
         operation: impl FnOnce(&mut StateTransaction<'_, '_>) -> Result<(), InstructionExecutionError>,
     ) -> Result<(), InstructionExecutionError> {
-        let header = BlockHeader::new(
-            height.try_into().expect("nonzero height"),
-            None,
-            None,
-            None,
-            timestamp_ms,
-            0,
-        );
+        let header = test_header(height, timestamp_ms);
         let mut block = state.block(header.clone());
         let mut transaction = block.transaction();
         operation(&mut transaction)?;
@@ -2253,9 +2378,7 @@ mod tests {
         );
         let (mut state, authority, _other, provider_id) = state_with_reputation_accounts();
         let recorder_policy = policy(&authority);
-        let policy_digest = recorder_policy
-            .canonical_digest()
-            .expect("recorder policy digest");
+        let policy_digest = test_policy_digest(&recorder_policy, "recorder policy digest");
         transact_test(&mut state, 1, TEST_NOW_MS, |transaction| {
             SetSorafsReputationJournalAuthorityPolicy::new(recorder_policy)
                 .execute(&authority, transaction)
@@ -2301,26 +2424,17 @@ mod tests {
     ) {
         let (mut state, authority, _other, provider_id) = state_with_reputation_accounts();
         let recorder_policy = policy(&authority);
-        let policy_digest = recorder_policy
-            .canonical_digest()
-            .expect("recorder policy digest");
-        let dispute_id = iroha_data_model::sorafs::capacity::CapacityDisputeId::new([0xB1; 32]);
-        let record = CapacityDisputeRecord::new_pending(
-            dispute_id,
+        let policy_digest = test_policy_digest(&recorder_policy, "recorder policy digest");
+        let dispute_id = CapacityDisputeId::new([0xB1; 32]);
+        let record = pending_dispute_record(
             provider_id,
+            dispute_id,
             [0xB2; 32],
-            None,
             2,
-            TEST_NOW_MS / 1_000,
-            "bounded source-query dispute".to_owned(),
-            Some("restore source lifecycle".to_owned()),
-            iroha_data_model::sorafs::capacity::CapacityDisputeEvidence {
-                digest: [0xB3; 32],
-                media_type: Some("application/norito".to_owned()),
-                uri: None,
-                size_bytes: Some(128),
-            },
-            vec![0xB4],
+            "bounded source-query dispute",
+            "restore source lifecycle",
+            [0xB3; 32],
+            0xB4,
         );
         transact_test(&mut state, 1, TEST_NOW_MS, |transaction| {
             SetSorafsReputationJournalAuthorityPolicy::new(recorder_policy)
@@ -2366,26 +2480,17 @@ mod tests {
     ) {
         let (mut state, authority, _other, provider_id) = state_with_reputation_accounts();
         let recorder_policy = policy(&authority);
-        let policy_digest = recorder_policy
-            .canonical_digest()
-            .expect("recorder policy digest");
-        let dispute_id = iroha_data_model::sorafs::capacity::CapacityDisputeId::new([0xC1; 32]);
-        let record = CapacityDisputeRecord::new_pending(
-            dispute_id,
+        let policy_digest = test_policy_digest(&recorder_policy, "recorder policy digest");
+        let dispute_id = CapacityDisputeId::new([0xC1; 32]);
+        let record = pending_dispute_record(
             provider_id,
+            dispute_id,
             [0xC2; 32],
-            None,
             3,
-            TEST_NOW_MS / 1_000,
-            "interleaved source-query dispute".to_owned(),
-            Some("prove source predecessor finality".to_owned()),
-            iroha_data_model::sorafs::capacity::CapacityDisputeEvidence {
-                digest: [0xC3; 32],
-                media_type: Some("application/norito".to_owned()),
-                uri: None,
-                size_bytes: Some(128),
-            },
-            vec![0xC4],
+            "interleaved source-query dispute",
+            "prove source predecessor finality",
+            [0xC3; 32],
+            0xC4,
         );
         transact_test(&mut state, 1, TEST_NOW_MS, |transaction| {
             SetSorafsReputationJournalAuthorityPolicy::new(recorder_policy)
@@ -2477,16 +2582,15 @@ mod tests {
 
     #[test]
     fn capacity_dispute_kind_mapping_is_closed() {
-        assert_eq!(
-            provider_dispute_kind(1).expect("known kind"),
-            ProviderDisputeKindV1::ReplicationShortfall
-        );
-        assert_eq!(
-            provider_dispute_kind(255).expect("known kind"),
-            ProviderDisputeKindV1::Other
-        );
-        assert!(provider_dispute_kind(0).is_err());
-        assert!(provider_dispute_kind(5).is_err());
+        for (kind, expected) in [
+            (1, ProviderDisputeKindV1::ReplicationShortfall),
+            (255, ProviderDisputeKindV1::Other),
+        ] {
+            assert_eq!(provider_dispute_kind(kind).expect("known kind"), expected);
+        }
+        for kind in [0, 5] {
+            assert!(provider_dispute_kind(kind).is_err());
+        }
     }
 
     #[test]
@@ -2547,15 +2651,7 @@ mod tests {
     fn source_query_returns_precise_absence_error() {
         let (state, _entry, finalized_cursor) = state_with_finalized_por_event();
         let absent_source = ReputationJournalSourceIdV1([0xE1; 32]);
-        let query =
-            FindSorafsReputationJournalEventBySourceId::new(absent_source, Some(finalized_cursor));
-
-        assert_eq!(
-            query.execute(&state.view()),
-            Err(QueryExecutionFail::Find(
-                FindError::SorafsReputationJournalEvent(absent_source)
-            ))
-        );
+        assert_source_absent(&state, absent_source, Some(finalized_cursor));
     }
 
     #[test]
@@ -2574,15 +2670,7 @@ mod tests {
     #[test]
     fn source_query_rejects_a_corrupt_source_index() {
         let (state, entry, finalized_cursor) = state_with_finalized_por_event();
-        let header = BlockHeader::new(
-            3_u64.try_into().expect("nonzero height"),
-            None,
-            None,
-            None,
-            TEST_NOW_MS + 2_000,
-            0,
-        );
-        let mut block = state.block(header);
+        let mut block = test_block(&state, 3, TEST_NOW_MS + 2_000);
         let mut transaction = block.transaction();
         let forged_source_head = ReputationJournalSourceHeadV1 {
             source_kind: entry.source_kind(),
@@ -2596,12 +2684,8 @@ mod tests {
                 .expect("encode forged source head"),
         );
 
-        let error = FindSorafsReputationJournalEventBySourceId::new(
-            entry.source_id,
-            Some(finalized_cursor),
-        )
-        .execute(&transaction)
-        .expect_err("corrupt source index must fail closed");
+        let error = query_transaction_source(&transaction, entry.source_id, finalized_cursor)
+            .expect_err("corrupt source index must fail closed");
         assert!(
             matches!(
                 error,
@@ -2618,14 +2702,7 @@ mod tests {
         transact_test(&mut state, 1, TEST_NOW_MS, |_transaction| Ok(()))
             .expect("commit empty finalized block");
         let absent_source = ReputationJournalSourceIdV1([0xE2; 32]);
-        let query = FindSorafsReputationJournalEventBySourceId::new(absent_source, None);
-
-        assert_eq!(
-            query.execute(&state.view()),
-            Err(QueryExecutionFail::Find(
-                FindError::SorafsReputationJournalEvent(absent_source)
-            ))
-        );
+        assert_source_absent(&state, absent_source, None);
     }
 
     #[test]
@@ -2646,15 +2723,7 @@ mod tests {
     #[test]
     fn source_query_validates_the_global_head_before_reporting_absence() {
         let (state, entry, finalized_cursor) = state_with_finalized_por_event();
-        let header = BlockHeader::new(
-            3_u64.try_into().expect("nonzero height"),
-            None,
-            None,
-            None,
-            TEST_NOW_MS + 2_000,
-            0,
-        );
-        let mut block = state.block(header);
+        let mut block = test_block(&state, 3, TEST_NOW_MS + 2_000);
         let mut transaction = block.transaction();
         transaction
             .world
@@ -2662,60 +2731,30 @@ mod tests {
             .remove(source_head_key(entry.source_id));
         let absent_source = ReputationJournalSourceIdV1([0xE3; 32]);
 
-        let error =
-            FindSorafsReputationJournalEventBySourceId::new(absent_source, Some(finalized_cursor))
-                .execute(&transaction)
-                .expect_err("corrupt journal must not report clean source absence");
-        assert!(matches!(
-            error,
-            QueryExecutionFail::Conversion(ref message)
-                if message.contains("missing its source head")
-        ));
+        let error = query_transaction_source(&transaction, absent_source, finalized_cursor)
+            .expect_err("corrupt journal must not report clean source absence");
+        assert_query_conversion_contains(error, "missing its source head");
     }
 
     #[test]
     fn source_query_rejects_a_missing_event_id_index() {
         let (state, entry, finalized_cursor) = state_with_finalized_por_event();
-        let header = BlockHeader::new(
-            3_u64.try_into().expect("nonzero height"),
-            None,
-            None,
-            None,
-            TEST_NOW_MS + 2_000,
-            0,
-        );
-        let mut block = state.block(header);
+        let mut block = test_block(&state, 3, TEST_NOW_MS + 2_000);
         let mut transaction = block.transaction();
         transaction
             .world
             .smart_contract_state
             .remove(event_id_key(entry.event_id));
 
-        let error = FindSorafsReputationJournalEventBySourceId::new(
-            entry.source_id,
-            Some(finalized_cursor),
-        )
-        .execute(&transaction)
-        .expect_err("missing event-id index must fail closed");
-        assert!(matches!(
-            error,
-            QueryExecutionFail::Conversion(ref message)
-                if message.contains("missing its event-id index")
-        ));
+        let error = query_transaction_source(&transaction, entry.source_id, finalized_cursor)
+            .expect_err("missing event-id index must fail closed");
+        assert_query_conversion_contains(error, "missing its event-id index");
     }
 
     #[test]
     fn source_query_rejects_an_event_recorded_after_finality() {
         let (state, entry, finalized_cursor) = state_with_finalized_por_event();
-        let header = BlockHeader::new(
-            3_u64.try_into().expect("nonzero height"),
-            None,
-            None,
-            None,
-            TEST_NOW_MS + 2_000,
-            0,
-        );
-        let mut block = state.block(header);
+        let mut block = test_block(&state, 3, TEST_NOW_MS + 2_000);
         let mut transaction = block.transaction();
         let mut record = read_event(transaction.world(), 1)
             .expect("read selected event")
@@ -2726,17 +2765,9 @@ mod tests {
             encode_state(&record, "future reputation event").expect("encode future event"),
         );
 
-        let error = FindSorafsReputationJournalEventBySourceId::new(
-            entry.source_id,
-            Some(finalized_cursor),
-        )
-        .execute(&transaction)
-        .expect_err("event timestamp after finality must fail");
-        assert!(matches!(
-            error,
-            QueryExecutionFail::Conversion(ref message)
-                if message.contains("timestamp lies after finalized time")
-        ));
+        let error = query_transaction_source(&transaction, entry.source_id, finalized_cursor)
+            .expect_err("event timestamp after finality must fail");
+        assert_query_conversion_contains(error, "timestamp lies after finalized time");
     }
 
     #[test]
@@ -2758,17 +2789,7 @@ mod tests {
         let (state, entries, finalized_cursor) =
             state_with_finalized_por_events(&[0x91, 0x92, 0x93, 0x94, 0x95]);
         let selected = &entries[1];
-        let header = BlockHeader::new(
-            (finalized_cursor.height + 1)
-                .try_into()
-                .expect("nonzero height"),
-            None,
-            None,
-            None,
-            finalized_cursor.finalized_at_unix_ms + 1_000,
-            0,
-        );
-        let mut block = state.block(header);
+        let mut block = state.block(test_header_after_cursor(&finalized_cursor));
         let mut transaction = block.transaction();
         let mut successor = read_event(transaction.world(), 3)
             .expect("read selected-event successor")
@@ -2780,17 +2801,9 @@ mod tests {
                 .expect("encode future selected-event successor"),
         );
 
-        let error = FindSorafsReputationJournalEventBySourceId::new(
-            selected.source_id,
-            Some(finalized_cursor),
-        )
-        .execute(&transaction)
-        .expect_err("selected successor beyond finality must fail");
-        assert!(matches!(
-            error,
-            QueryExecutionFail::Conversion(ref message)
-                if message.contains("targets non-finalized height")
-        ));
+        let error = query_transaction_source(&transaction, selected.source_id, finalized_cursor)
+            .expect_err("selected successor beyond finality must fail");
+        assert_query_conversion_contains(error, "targets non-finalized height");
     }
 
     #[test]
@@ -2798,17 +2811,7 @@ mod tests {
         let (state, entries, finalized_cursor) =
             state_with_finalized_por_events(&[0x91, 0x92, 0x93, 0x94, 0x95]);
         let selected = &entries[1];
-        let header = BlockHeader::new(
-            (finalized_cursor.height + 1)
-                .try_into()
-                .expect("nonzero height"),
-            None,
-            None,
-            None,
-            finalized_cursor.finalized_at_unix_ms + 1_000,
-            0,
-        );
-        let mut block = state.block(header);
+        let mut block = state.block(test_header_after_cursor(&finalized_cursor));
         let mut transaction = block.transaction();
         let mut successor = read_event(transaction.world(), 3)
             .expect("read selected-event successor")
@@ -2820,17 +2823,9 @@ mod tests {
                 .expect("encode late selected-event successor"),
         );
 
-        let error = FindSorafsReputationJournalEventBySourceId::new(
-            selected.source_id,
-            Some(finalized_cursor),
-        )
-        .execute(&transaction)
-        .expect_err("selected successor after finalized time must fail");
-        assert!(matches!(
-            error,
-            QueryExecutionFail::Conversion(ref message)
-                if message.contains("timestamp lies after finalized time")
-        ));
+        let error = query_transaction_source(&transaction, selected.source_id, finalized_cursor)
+            .expect_err("selected successor after finalized time must fail");
+        assert_query_conversion_contains(error, "timestamp lies after finalized time");
     }
 
     #[test]
@@ -2838,15 +2833,7 @@ mod tests {
         let (state, entries, finalized_cursor) =
             state_with_finalized_por_events(&[0x91, 0x92, 0x93]);
         let selected = &entries[1];
-        let header = BlockHeader::new(
-            5_u64.try_into().expect("nonzero height"),
-            None,
-            None,
-            None,
-            TEST_NOW_MS + 4_000,
-            0,
-        );
-        let mut block = state.block(header);
+        let mut block = test_block(&state, 5, TEST_NOW_MS + 4_000);
         let mut transaction = block.transaction();
         let mut record = read_event(transaction.world(), 2)
             .expect("read selected event")
@@ -2857,125 +2844,45 @@ mod tests {
             encode_state(&record, "misindexed reputation event").expect("encode misindexed event"),
         );
 
-        let error = FindSorafsReputationJournalEventBySourceId::new(
-            selected.source_id,
-            Some(finalized_cursor),
-        )
-        .execute(&transaction)
-        .expect_err("corrupt selected predecessor edge must fail");
-        assert!(matches!(
-            error,
-            QueryExecutionFail::Conversion(ref message)
-                if message.contains("block height or event index is not contiguous")
-        ));
+        let error = query_transaction_source(&transaction, selected.source_id, finalized_cursor)
+            .expect_err("corrupt selected predecessor edge must fail");
+        assert_query_conversion_contains(error, "block height or event index is not contiguous");
     }
 
     #[test]
     fn source_query_rejects_a_global_terminal_beyond_finality() {
         let (state, entries, finalized_cursor) = state_with_finalized_por_events(&[0x91, 0x92]);
         let selected = &entries[0];
-        let header = BlockHeader::new(
-            4_u64.try_into().expect("nonzero height"),
-            None,
-            None,
-            None,
-            TEST_NOW_MS + 3_000,
-            0,
-        );
-        let mut block = state.block(header);
+        let mut block = test_block(&state, 4, TEST_NOW_MS + 3_000);
         let mut transaction = block.transaction();
-        let mut terminal = read_event(transaction.world(), 2)
-            .expect("read terminal event")
-            .expect("terminal event");
-        terminal.target_block_height = finalized_cursor.height + 1;
-        transaction.world.smart_contract_state.insert(
-            event_key(2),
-            encode_state(&terminal, "future terminal reputation event")
-                .expect("encode future terminal"),
-        );
-        let mut journal_head = read_journal_head(transaction.world())
-            .expect("read journal head")
-            .expect("journal head");
-        journal_head.last_target_block_height = terminal.target_block_height;
-        transaction.world.smart_contract_state.insert(
-            journal_head_key().clone(),
-            encode_state(&journal_head, "future reputation journal head")
-                .expect("encode future head"),
-        );
+        forge_future_terminal(&mut transaction, &finalized_cursor);
 
-        let error = FindSorafsReputationJournalEventBySourceId::new(
-            selected.source_id,
-            Some(finalized_cursor),
-        )
-        .execute(&transaction)
-        .expect_err("future global terminal must fail closed");
-        assert!(matches!(
-            error,
-            QueryExecutionFail::Conversion(ref message)
-                if message.contains("targets non-finalized height")
-        ));
+        let error = query_transaction_source(&transaction, selected.source_id, finalized_cursor)
+            .expect_err("future global terminal must fail closed");
+        assert_query_conversion_contains(error, "targets non-finalized height");
     }
 
     #[test]
     fn absent_source_query_rejects_a_global_terminal_beyond_finality() {
         let (state, _entries, finalized_cursor) = state_with_finalized_por_events(&[0x91, 0x92]);
-        let header = BlockHeader::new(
-            4_u64.try_into().expect("nonzero height"),
-            None,
-            None,
-            None,
-            TEST_NOW_MS + 3_000,
-            0,
-        );
-        let mut block = state.block(header);
+        let mut block = test_block(&state, 4, TEST_NOW_MS + 3_000);
         let mut transaction = block.transaction();
-        let mut terminal = read_event(transaction.world(), 2)
-            .expect("read terminal event")
-            .expect("terminal event");
-        terminal.target_block_height = finalized_cursor.height + 1;
-        transaction.world.smart_contract_state.insert(
-            event_key(2),
-            encode_state(&terminal, "future terminal reputation event")
-                .expect("encode future terminal"),
-        );
-        let mut journal_head = read_journal_head(transaction.world())
-            .expect("read journal head")
-            .expect("journal head");
-        journal_head.last_target_block_height = terminal.target_block_height;
-        transaction.world.smart_contract_state.insert(
-            journal_head_key().clone(),
-            encode_state(&journal_head, "future reputation journal head")
-                .expect("encode future head"),
-        );
+        forge_future_terminal(&mut transaction, &finalized_cursor);
 
-        let error = FindSorafsReputationJournalEventBySourceId::new(
+        let error = query_transaction_source(
+            &transaction,
             ReputationJournalSourceIdV1([0xE4; 32]),
-            Some(finalized_cursor),
+            finalized_cursor,
         )
-        .execute(&transaction)
         .expect_err("future global terminal must preclude authoritative absence");
-        assert!(matches!(
-            error,
-            QueryExecutionFail::Conversion(ref message)
-                if message.contains("targets non-finalized height")
-        ));
+        assert_query_conversion_contains(error, "targets non-finalized height");
     }
 
     #[test]
     fn early_event_page_rejects_a_global_terminal_beyond_finality() {
         let (state, _entries, finalized_cursor) =
             state_with_finalized_por_events(&[0x91, 0x92, 0x93]);
-        let header = BlockHeader::new(
-            (finalized_cursor.height + 1)
-                .try_into()
-                .expect("nonzero height"),
-            None,
-            None,
-            None,
-            finalized_cursor.finalized_at_unix_ms + 1_000,
-            0,
-        );
-        let mut block = state.block(header);
+        let mut block = state.block(test_header_after_cursor(&finalized_cursor));
         let mut transaction = block.transaction();
         let mut terminal = read_event(transaction.world(), 3)
             .expect("read global terminal")
@@ -2998,28 +2905,14 @@ mod tests {
         let error = FindSorafsReputationJournalEvents::new(Some(finalized_cursor), None, 1)
             .execute(&transaction)
             .expect_err("early page must validate the global terminal height");
-        assert!(matches!(
-            error,
-            QueryExecutionFail::Conversion(ref message)
-                if message.contains("targets non-finalized height")
-        ));
+        assert_query_conversion_contains(error, "targets non-finalized height");
     }
 
     #[test]
     fn early_event_page_rejects_a_global_terminal_after_finalized_time() {
         let (state, _entries, finalized_cursor) =
             state_with_finalized_por_events(&[0x91, 0x92, 0x93]);
-        let header = BlockHeader::new(
-            (finalized_cursor.height + 1)
-                .try_into()
-                .expect("nonzero height"),
-            None,
-            None,
-            None,
-            finalized_cursor.finalized_at_unix_ms + 1_000,
-            0,
-        );
-        let mut block = state.block(header);
+        let mut block = state.block(test_header_after_cursor(&finalized_cursor));
         let mut transaction = block.transaction();
         let mut terminal = read_event(transaction.world(), 3)
             .expect("read global terminal")
@@ -3033,11 +2926,7 @@ mod tests {
         let error = FindSorafsReputationJournalEvents::new(Some(finalized_cursor), None, 1)
             .execute(&transaction)
             .expect_err("early page must validate the global terminal timestamp");
-        assert!(matches!(
-            error,
-            QueryExecutionFail::Conversion(ref message)
-                if message.contains("timestamp lies after finalized time")
-        ));
+        assert_query_conversion_contains(error, "timestamp lies after finalized time");
     }
 
     #[test]
@@ -3064,15 +2953,7 @@ mod tests {
     fn source_query_rejects_a_nonadjacent_future_dispute_predecessor() {
         let (state, resolved, finalized_cursor) =
             state_with_finalized_interleaved_resolved_dispute();
-        let header = BlockHeader::new(
-            4_u64.try_into().expect("nonzero height"),
-            None,
-            None,
-            None,
-            TEST_NOW_MS + 3_000,
-            0,
-        );
-        let mut block = state.block(header);
+        let mut block = test_block(&state, 4, TEST_NOW_MS + 3_000);
         let mut transaction = block.transaction();
         let mut opened = read_event(transaction.world(), 1)
             .expect("read interleaved opened dispute")
@@ -3084,12 +2965,8 @@ mod tests {
                 .expect("encode future interleaved dispute predecessor"),
         );
 
-        let error = FindSorafsReputationJournalEventBySourceId::new(
-            resolved.source_id,
-            Some(finalized_cursor),
-        )
-        .execute(&transaction)
-        .expect_err("future nonadjacent source predecessor must fail closed");
+        let error = query_transaction_source(&transaction, resolved.source_id, finalized_cursor)
+            .expect_err("future nonadjacent source predecessor must fail closed");
         assert!(matches!(
             error,
             QueryExecutionFail::Conversion(ref message)
@@ -3102,15 +2979,7 @@ mod tests {
     #[test]
     fn source_query_rejects_a_resolved_dispute_with_missing_predecessor() {
         let (state, _opened, resolved, finalized_cursor) = state_with_finalized_resolved_dispute();
-        let header = BlockHeader::new(
-            3_u64.try_into().expect("nonzero height"),
-            None,
-            None,
-            None,
-            TEST_NOW_MS + 2_000,
-            0,
-        );
-        let mut block = state.block(header);
+        let mut block = test_block(&state, 3, TEST_NOW_MS + 2_000);
         let mut transaction = block.transaction();
         let missing_predecessor = ReputationJournalEventIdV1([0xD1; 32]);
         let forged_entry = ReputationJournalEntryV1::try_new(
@@ -3131,27 +3000,15 @@ mod tests {
                 .contains("predecessor is missing its event-id index")
         );
 
-        let error = FindSorafsReputationJournalEventBySourceId::new(
-            resolved.source_id,
-            Some(finalized_cursor),
-        )
-        .execute(&transaction)
-        .expect_err("query must reject a missing dispute predecessor");
+        let error = query_transaction_source(&transaction, resolved.source_id, finalized_cursor)
+            .expect_err("query must reject a missing dispute predecessor");
         assert!(matches!(error, QueryExecutionFail::Conversion(_)));
     }
 
     #[test]
     fn source_query_rejects_substituted_dispute_revision_material() {
         let (state, opened, resolved, finalized_cursor) = state_with_finalized_resolved_dispute();
-        let header = BlockHeader::new(
-            3_u64.try_into().expect("nonzero height"),
-            None,
-            None,
-            None,
-            TEST_NOW_MS + 2_000,
-            0,
-        );
-        let mut block = state.block(header);
+        let mut block = test_block(&state, 3, TEST_NOW_MS + 2_000);
         let mut transaction = block.transaction();
         let mut substituted_payload = resolved.payload.clone();
         let ReputationJournalPayloadV1::ProviderDispute(dispute) = &mut substituted_payload else {
@@ -3176,27 +3033,15 @@ mod tests {
                 .contains("revision edge is missing or substituted")
         );
 
-        let error = FindSorafsReputationJournalEventBySourceId::new(
-            resolved.source_id,
-            Some(finalized_cursor),
-        )
-        .execute(&transaction)
-        .expect_err("query must reject substituted dispute lifecycle material");
+        let error = query_transaction_source(&transaction, resolved.source_id, finalized_cursor)
+            .expect_err("query must reject substituted dispute lifecycle material");
         assert!(matches!(error, QueryExecutionFail::Conversion(_)));
     }
 
     #[test]
     fn recorder_policy_rejects_history_beyond_the_v1_revision_bound() {
         let (state, authority, _other, _provider_id) = state_with_reputation_accounts();
-        let header = BlockHeader::new(
-            1_u64.try_into().expect("nonzero height"),
-            None,
-            None,
-            None,
-            TEST_NOW_MS,
-            0,
-        );
-        let mut block = state.block(header);
+        let mut block = test_block(&state, 1, TEST_NOW_MS);
         let mut transaction = block.transaction();
         let maximum_revision = u64::try_from(REPUTATION_JOURNAL_MAX_AUTHORITY_POLICY_REVISIONS_V1)
             .expect("V1 policy-history bound fits u64");
@@ -3221,17 +3066,13 @@ mod tests {
     #[test]
     fn source_time_policy_lookup_accepts_the_exact_v1_revision_bound() {
         let (state, authority, _other, _provider_id) = state_with_reputation_accounts();
-        let header = BlockHeader::new(
-            1_u64.try_into().expect("nonzero height"),
-            None,
-            None,
-            None,
+        let mut block = test_block(
+            &state,
+            1,
             TEST_NOW_MS
                 + u64::try_from(REPUTATION_JOURNAL_MAX_AUTHORITY_POLICY_REVISIONS_V1)
                     .expect("V1 policy-history bound fits u64"),
-            0,
         );
-        let mut block = state.block(header);
         let mut transaction = block.transaction();
         let mut predecessor_policy_digest = None;
         let mut first = None;
@@ -3279,18 +3120,10 @@ mod tests {
     #[test]
     fn recorder_policy_rotation_is_strict_and_historical_replay_is_idempotent() {
         let (state, authority, _other, _provider_id) = state_with_reputation_accounts();
-        let header = BlockHeader::new(
-            1_u64.try_into().expect("nonzero height"),
-            None,
-            None,
-            None,
-            TEST_NOW_MS,
-            0,
-        );
-        let mut block = state.block(header);
+        let mut block = test_block(&state, 1, TEST_NOW_MS);
         let mut transaction = block.transaction();
         let first = policy(&authority);
-        let first_digest = first.canonical_digest().expect("first policy digest");
+        let first_digest = test_policy_digest(&first, "first policy digest");
         SetSorafsReputationJournalAuthorityPolicy::new(first.clone())
             .execute(&authority, &mut transaction)
             .expect("activate first recorder policy");
@@ -3302,10 +3135,8 @@ mod tests {
         assert_eq!(first_record.activated_by, authority);
         assert_eq!(first_record.activated_at_unix_ms, TEST_NOW_MS);
 
-        let mut second = first.clone();
-        second.revision = 2;
-        second.predecessor_policy_digest = Some(first_digest);
-        let second_digest = second.canonical_digest().expect("second policy digest");
+        let second = successor_policy(first.clone(), first_digest);
+        let second_digest = test_policy_digest(&second, "second policy digest");
         SetSorafsReputationJournalAuthorityPolicy::new(second)
             .execute(&authority, &mut transaction)
             .expect("activate exact successor policy");
@@ -3350,7 +3181,7 @@ mod tests {
     fn por_append_uses_source_time_policy_across_rotation_and_replay() {
         let (mut state, authority, _other, provider_id) = state_with_reputation_accounts();
         let first = policy(&authority);
-        let first_digest = first.canonical_digest().expect("first policy digest");
+        let first_digest = test_policy_digest(&first, "first policy digest");
         transact_test(&mut state, 1, TEST_NOW_MS, |transaction| {
             SetSorafsReputationJournalAuthorityPolicy::new(first.clone())
                 .execute(&authority, transaction)
@@ -3364,12 +3195,8 @@ mod tests {
             0x61,
             TEST_NOW_MS + 100,
         );
-        let mut successor = first;
-        successor.revision = 2;
-        successor.predecessor_policy_digest = Some(first_digest);
-        let successor_digest = successor
-            .canonical_digest()
-            .expect("successor policy digest");
+        let successor = successor_policy(first, first_digest);
+        let successor_digest = test_policy_digest(&successor, "successor policy digest");
         transact_test(&mut state, 2, TEST_NOW_MS + 200, |transaction| {
             SetSorafsReputationJournalAuthorityPolicy::new(successor.clone())
                 .execute(&authority, transaction)
@@ -3452,16 +3279,8 @@ mod tests {
     #[test]
     fn journal_successor_rejects_gaps_reordering_and_bad_block_indexes() {
         let account = AccountId::new(iroha_crypto::KeyPair::random().public_key().clone());
-        let policy = iroha_data_model::sorafs::reputation::ReputationJournalAuthorityPolicyV1 {
-            version: 1,
-            revision: 1,
-            predecessor_policy_digest: None,
-            por_recorder_authority: account.clone(),
-            dispute_recorder_authority: account.clone(),
-            token_recorder_authority: account.clone(),
-            max_source_age_ms: 24 * 60 * 60 * 1_000,
-        };
-        let digest = policy.canonical_digest().expect("policy digest");
+        let policy = policy(&account);
+        let digest = test_policy_digest(&policy, "policy digest");
         let payload = ReputationJournalPayloadV1::StreamTokenValidation(
             iroha_data_model::sorafs::reputation::StreamTokenValidationOutcomeV1 {
                 binding: iroha_data_model::sorafs::reputation::StreamTokenValidationBindingV1 {
@@ -3514,18 +3333,10 @@ mod tests {
     #[test]
     fn governed_token_appends_are_contiguous_and_exact_replays_are_idempotent() {
         let (state, authority, other, provider_id) = state_with_reputation_accounts();
-        let header = BlockHeader::new(
-            1_u64.try_into().expect("nonzero height"),
-            None,
-            None,
-            None,
-            TEST_NOW_MS,
-            0,
-        );
-        let mut block = state.block(header);
+        let mut block = test_block(&state, 1, TEST_NOW_MS);
         let mut transaction = block.transaction();
         let initial_policy = policy(&authority);
-        let policy_digest = initial_policy.canonical_digest().expect("policy digest");
+        let policy_digest = test_policy_digest(&initial_policy, "policy digest");
         SetSorafsReputationJournalAuthorityPolicy::new(initial_policy)
             .execute(&authority, &mut transaction)
             .expect("activate policy");
@@ -3537,13 +3348,7 @@ mod tests {
         AppendSorafsStreamTokenReputationJournalEntry::new(first.clone())
             .execute(&authority, &mut transaction)
             .expect("exact replay is idempotent");
-        assert_eq!(
-            read_journal_head(transaction.world())
-                .expect("read journal head")
-                .expect("journal head")
-                .last_sequence,
-            1
-        );
+        assert_journal_sequence(&transaction, "read journal head", 1);
 
         let replay_error = AppendSorafsStreamTokenReputationJournalEntry::new(first.clone())
             .execute(&other, &mut transaction)
@@ -3603,17 +3408,9 @@ mod tests {
         AppendSorafsPorReputationJournalEntry::new(wrong_source_family)
             .execute(&authority, &mut transaction)
             .expect_err("PoR append must reject a stream-token source");
-        assert_eq!(
-            read_journal_head(transaction.world())
-                .expect("read journal head")
-                .expect("journal head")
-                .last_sequence,
-            2
-        );
+        assert_journal_sequence(&transaction, "read journal head", 2);
 
-        let mut rotated_policy = policy(&authority);
-        rotated_policy.revision = 2;
-        rotated_policy.predecessor_policy_digest = Some(policy_digest);
+        let rotated_policy = successor_policy(policy(&authority), policy_digest);
         SetSorafsReputationJournalAuthorityPolicy::new(rotated_policy)
             .execute(&authority, &mut transaction)
             .expect("rotate recorder policy");
@@ -3624,13 +3421,7 @@ mod tests {
         AppendSorafsStreamTokenReputationJournalEntry::new(stale_historical_entry)
             .execute(&authority, &mut transaction)
             .expect_err("new entries cannot use a superseded recorder policy");
-        assert_eq!(
-            read_journal_head(transaction.world())
-                .expect("read journal after policy rotation")
-                .expect("journal head")
-                .last_sequence,
-            2
-        );
+        assert_journal_sequence(&transaction, "read journal after policy rotation", 2);
 
         let forged_cross_source_head = ReputationJournalSourceHeadV1 {
             source_kind: ReputationJournalSourceKindV1::StreamToken,
@@ -3681,9 +3472,7 @@ mod tests {
         let (mut state, authority, _other, provider_id) = state_with_reputation_accounts();
         let mut journal_policy = policy(&authority);
         journal_policy.max_source_age_ms = 1_500;
-        let policy_digest = journal_policy
-            .canonical_digest()
-            .expect("canonical recorder policy");
+        let policy_digest = test_policy_digest(&journal_policy, "canonical recorder policy");
         transact_test(&mut state, 1, TEST_NOW_MS, |transaction| {
             SetSorafsReputationJournalAuthorityPolicy::new(journal_policy)
                 .execute(&authority, transaction)
@@ -3768,28 +3557,21 @@ mod tests {
     #[test]
     fn capacity_dispute_resolution_is_atomic_terminal_and_replay_safe() {
         let (mut state, authority, _other, provider_id) = state_with_reputation_accounts();
-        let policy = policy(&authority);
-        let policy_digest = policy.canonical_digest().expect("policy digest");
-        let dispute_id = iroha_data_model::sorafs::capacity::CapacityDisputeId::new([0x71; 32]);
-        let record = CapacityDisputeRecord::new_pending(
-            dispute_id,
+        let journal_policy = policy(&authority);
+        let policy_digest = test_policy_digest(&journal_policy, "policy digest");
+        let dispute_id = CapacityDisputeId::new([0x71; 32]);
+        let record = pending_dispute_record(
             provider_id,
+            dispute_id,
             [0x72; 32],
-            None,
             2,
-            TEST_NOW_MS / 1_000,
-            "governed uptime dispute".to_owned(),
-            Some("restore service".to_owned()),
-            iroha_data_model::sorafs::capacity::CapacityDisputeEvidence {
-                digest: [0x73; 32],
-                media_type: Some("application/norito".to_owned()),
-                uri: None,
-                size_bytes: Some(128),
-            },
-            vec![0x74],
+            "governed uptime dispute",
+            "restore service",
+            [0x73; 32],
+            0x74,
         );
         transact_test(&mut state, 1, TEST_NOW_MS, |transaction| {
-            SetSorafsReputationJournalAuthorityPolicy::new(policy)
+            SetSorafsReputationJournalAuthorityPolicy::new(journal_policy)
                 .execute(&authority, transaction)?;
             validate_capacity_dispute_opened_replay(transaction, &authority, &record)
                 .expect_err("an existing dispute without its opened journal must fail closed");
@@ -3851,25 +3633,9 @@ mod tests {
             assert!(second_page.next_after.is_none());
         }
 
-        let header = BlockHeader::new(
-            3_u64.try_into().expect("nonzero height"),
-            None,
-            None,
-            None,
-            TEST_NOW_MS + 2_000,
-            0,
-        );
-        let mut block = state.block(header);
+        let mut block = test_block(&state, 3, TEST_NOW_MS + 2_000);
         let mut transaction = block.transaction();
-        let rotated_policy = ReputationJournalAuthorityPolicyV1 {
-            version: REPUTATION_JOURNAL_AUTHORITY_POLICY_VERSION_V1,
-            revision: 2,
-            predecessor_policy_digest: Some(policy_digest),
-            por_recorder_authority: authority.clone(),
-            dispute_recorder_authority: authority.clone(),
-            token_recorder_authority: authority.clone(),
-            max_source_age_ms: 24 * 60 * 60 * 1_000,
-        };
+        let rotated_policy = successor_policy(policy(&authority), policy_digest);
         SetSorafsReputationJournalAuthorityPolicy::new(rotated_policy)
             .execute(&authority, &mut transaction)
             .expect("rotate dispute recorder policy before delayed replay");
@@ -3894,12 +3660,6 @@ mod tests {
         resolution
             .execute(&authority, &mut transaction)
             .expect("delayed exact resolution replay is idempotent");
-        assert_eq!(
-            read_journal_head(transaction.world())
-                .expect("read journal head")
-                .expect("journal head")
-                .last_sequence,
-            2
-        );
+        assert_journal_sequence(&transaction, "read journal head", 2);
     }
 }

@@ -4,6 +4,7 @@ name = "iroha_config"
 edition.workspace = true
 version.workspace = true
 authors.workspace = true
+autotests = false
 
 license.workspace = true
 
@@ -43,3 +44,11 @@ expect-test = { workspace = true }
 assertables = { workspace = true }
 iroha_crypto = { workspace = true, default-features = false, features = ["consensus", "gost"] }
 norito = { workspace = true, default-features = false, features = ["node-codec"] }
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[[test]]
+name = "fixtures"
+path = "tests/fixtures.rs"

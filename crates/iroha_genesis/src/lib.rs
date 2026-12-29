@@ -2774,6 +2774,25 @@ fn compute_consensus_fingerprint_v2(
         .map_err(|error| eyre!("invalid signed consensus parameters: {error}"))
 }
 
+fn npos_genesis_params(npos: &SumeragiNposParameters) -> NposGenesisParams {
+    NposGenesisParams {
+        epoch_length_blocks: npos.epoch_length_blocks(),
+        epoch_seed: npos.epoch_seed(),
+        vrf_commit_window_blocks: npos.vrf_commit_window_blocks(),
+        vrf_reveal_window_blocks: npos.vrf_reveal_window_blocks(),
+        max_validators: npos.max_validators(),
+        min_self_bond: npos.min_self_bond().clone(),
+        min_nomination_bond: npos.min_nomination_bond().clone(),
+        max_nominator_concentration_pct: npos.max_nominator_concentration_pct(),
+        seat_band_pct: npos.seat_band_pct(),
+        max_entity_correlation_pct: npos.max_entity_correlation_pct(),
+        finality_margin_blocks: npos.finality_margin_blocks(),
+        evidence_horizon_blocks: npos.evidence_horizon_blocks(),
+        activation_lag_blocks: npos.activation_lag_blocks(),
+        slashing_delay_blocks: npos.slashing_delay_blocks(),
+    }
+}
+
 impl RawGenesisTransaction {
     fn validate_mode_specific_consensus_parameters(&self) -> Result<()> {
         self.validate_structured_parameter_blocks()?;
@@ -3017,22 +3036,7 @@ impl RawGenesisTransaction {
                 return self;
             }
             (SumeragiConsensusMode::Npos, Some(npos)) => {
-                ConsensusGenesisModeParams::Npos(NposGenesisParams {
-                    epoch_length_blocks: npos.epoch_length_blocks(),
-                    epoch_seed: npos.epoch_seed(),
-                    vrf_commit_window_blocks: npos.vrf_commit_window_blocks(),
-                    vrf_reveal_window_blocks: npos.vrf_reveal_window_blocks(),
-                    max_validators: npos.max_validators(),
-                    min_self_bond: npos.min_self_bond().clone(),
-                    min_nomination_bond: npos.min_nomination_bond().clone(),
-                    max_nominator_concentration_pct: npos.max_nominator_concentration_pct(),
-                    seat_band_pct: npos.seat_band_pct(),
-                    max_entity_correlation_pct: npos.max_entity_correlation_pct(),
-                    finality_margin_blocks: npos.finality_margin_blocks(),
-                    evidence_horizon_blocks: npos.evidence_horizon_blocks(),
-                    activation_lag_blocks: npos.activation_lag_blocks(),
-                    slashing_delay_blocks: npos.slashing_delay_blocks(),
-                })
+                ConsensusGenesisModeParams::Npos(npos_genesis_params(&npos))
             }
         };
 
@@ -3236,7 +3240,7 @@ mod tests2 {
     use iroha_crypto::Algorithm;
     use iroha_data_model::{
         block::consensus::ConsensusGenesisParams, isi::SetParameter,
-        parameter::system::BlockParameter,
+        parameter::system::BlockParameter, transaction::Executable,
     };
     use iroha_version::codec::DecodeVersioned;
 
@@ -3250,6 +3254,135 @@ mod tests2 {
     fn manifest_v2_context_value() -> norito::json::Value {
         norito::json::value::to_value(&SumeragiV2GenesisContextParameters::recommended())
             .expect("serialize v2 genesis context")
+    }
+
+    fn manifest_fields_with_transaction(transaction: norito::json::Map) -> norito::json::Map {
+        let mut fields = norito::json::Map::new();
+        fields.insert(
+            "chain".to_string(),
+            norito::json::Value::String("test-chain".into()),
+        );
+        fields.insert("executor".to_string(), norito::json::Value::Null);
+        fields.insert(
+            "ivm_dir".to_string(),
+            norito::json::Value::String(".".into()),
+        );
+        fields.insert(
+            "transactions".to_string(),
+            norito::json::Value::Array(vec![norito::json::Value::Object(transaction)]),
+        );
+        fields
+    }
+
+    fn canonical_manifest_fields_with_transaction(
+        transaction: norito::json::Map,
+    ) -> norito::json::Map {
+        let mut fields = manifest_fields_with_transaction(transaction);
+        fields.insert(
+            "chain_discriminant".to_string(),
+            manifest_chain_discriminant_value(),
+        );
+        fields.insert(
+            "consensus_mode".to_string(),
+            norito::json::Value::String("Permissioned".into()),
+        );
+        fields.insert("sumeragi_v2".to_string(), manifest_v2_context_value());
+        fields
+    }
+
+    fn manifest_value_with_topology_entry(
+        topology_entry: norito::json::Value,
+    ) -> norito::json::Value {
+        let mut transaction = norito::json::Map::new();
+        transaction.insert(
+            "topology".to_string(),
+            norito::json::Value::Array(vec![topology_entry]),
+        );
+        norito::json::Value::Object(canonical_manifest_fields_with_transaction(transaction))
+    }
+
+    fn dump_set_parameter_batch(batch_index: usize, batch: &[InstructionBox]) {
+        eprintln!("BATCH {batch_index}");
+        for (instruction_index, instruction) in batch.iter().enumerate() {
+            if let Some(set_parameter) = instruction.as_any().downcast_ref::<SetParameter>() {
+                eprintln!("  {instruction_index}: {:?}", set_parameter.inner());
+            }
+        }
+    }
+
+    fn dump_parsed_set_parameter_order(label: &str, path: &str, batches: &[Vec<InstructionBox>]) {
+        eprintln!("{label}={path}");
+        for (batch_index, batch) in batches.iter().enumerate() {
+            dump_set_parameter_batch(batch_index, batch);
+        }
+    }
+
+    fn dump_signed_set_parameter_order(label: &str, path: &str, block: &SignedBlock) {
+        eprintln!("{label}={path}");
+        for (batch_index, transaction) in block.external_transactions().enumerate() {
+            let Executable::Instructions(batch) = transaction.instructions() else {
+                eprintln!("BATCH {batch_index} <non-instruction-executable>");
+                continue;
+            };
+            dump_set_parameter_batch(batch_index, batch);
+        }
+    }
+
+    fn debug_manifest_from_env() -> Result<(String, RawGenesisTransaction)> {
+        init_instruction_registry();
+        let path = std::env::var("IROHA_DEBUG_GENESIS_PATH")
+            .wrap_err("IROHA_DEBUG_GENESIS_PATH must point to a genesis manifest JSON")?;
+        let manifest = RawGenesisTransaction::from_path(&path)?;
+        Ok((path, manifest))
+    }
+
+    fn build_crypto_manifest(chain: &str, crypto: ManifestCrypto) -> Result<GenesisBlock> {
+        init_instruction_registry();
+        GenesisBuilder::new_without_executor(ChainId::from(chain), PathBuf::from("."))
+            .with_crypto(crypto)
+            .build_raw()
+            .build_and_sign(&checked_genesis_fixture_keypair())
+    }
+
+    fn raw_genesis_fixture(
+        chain: ChainId,
+        transactions: Vec<RawGenesisTx>,
+        consensus_mode: SumeragiConsensusMode,
+    ) -> RawGenesisTransaction {
+        RawGenesisTransaction {
+            chain,
+            chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
+            executor: None,
+            ivm_dir: IvmPath::default(),
+            transactions,
+            consensus_mode,
+            wire_protocol_version: CONSENSUS_PROTOCOL_VERSION,
+            consensus_fingerprint: None,
+            sumeragi_v2: SumeragiV2GenesisContextParameters::recommended(),
+            crypto: ManifestCrypto::default(),
+        }
+    }
+
+    fn signed_permissioned_genesis(chain: &str, transactions: Vec<RawGenesisTx>) -> GenesisBlock {
+        init_instruction_registry();
+        raw_genesis_fixture(
+            ChainId::from(chain),
+            transactions,
+            SumeragiConsensusMode::Permissioned,
+        )
+        .build_and_sign(&checked_genesis_fixture_keypair())
+        .expect("sign genesis")
+    }
+
+    fn parsed_handshake_payload(instruction: &InstructionBox) -> Option<norito::json::Value> {
+        let set_param = instruction.as_any().downcast_ref::<SetParameter>()?;
+        let Parameter::Custom(custom) = set_param.inner() else {
+            return None;
+        };
+        (custom.id() == &consensus_metadata::handshake_meta_id()).then(|| {
+            norito::json::parse_value(custom.payload().get())
+                .expect("handshake payload JSON must parse")
+        })
     }
 
     #[test]
@@ -3271,18 +3404,11 @@ mod tests2 {
     #[test]
     fn with_consensus_meta_adds_fields_and_stable_fingerprint() {
         let chain = ChainId::from("iroha:test:genesismeta");
-        let tx = RawGenesisTransaction {
-            chain: chain.clone(),
-            chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
-            executor: None,
-            ivm_dir: IvmPath::default(),
-            transactions: vec![RawGenesisTx::default()],
-            consensus_mode: SumeragiConsensusMode::Permissioned,
-            wire_protocol_version: CONSENSUS_PROTOCOL_VERSION,
-            consensus_fingerprint: None,
-            sumeragi_v2: SumeragiV2GenesisContextParameters::recommended(),
-            crypto: ManifestCrypto::default(),
-        };
+        let tx = raw_genesis_fixture(
+            chain.clone(),
+            vec![RawGenesisTx::default()],
+            SumeragiConsensusMode::Permissioned,
+        );
         let tx2 = tx.clone().with_consensus_meta();
         assert_eq!(tx2.consensus_mode, SumeragiConsensusMode::Permissioned);
         assert_eq!(tx2.wire_protocol_version, CONSENSUS_PROTOCOL_VERSION);
@@ -3302,13 +3428,7 @@ mod tests2 {
             .iter()
             .flat_map(|batch| batch.iter())
         {
-            if let Some(set_param) = instr.as_any().downcast_ref::<SetParameter>()
-                && let Parameter::Custom(custom) = set_param.inner()
-                && custom.id() == &consensus_metadata::handshake_meta_id()
-            {
-                let payload = custom.payload();
-                let parsed: norito::json::Value = norito::json::parse_value(payload.get())
-                    .expect("handshake payload JSON must parse");
+            if let Some(parsed) = parsed_handshake_payload(instr) {
                 assert!(
                     parsed.get("consensus_fingerprint").is_some(),
                     "handshake payload missing fingerprint"
@@ -3326,21 +3446,14 @@ mod tests2 {
         let mut params = Parameters::default();
         params.set_parameter(Parameter::Custom(npos.clone().into()));
 
-        let manifest = RawGenesisTransaction {
+        let manifest = raw_genesis_fixture(
             chain,
-            chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
-            executor: None,
-            ivm_dir: IvmPath::default(),
-            transactions: vec![RawGenesisTx {
+            vec![RawGenesisTx {
                 parameters: Some(params),
                 ..RawGenesisTx::default()
             }],
-            consensus_mode: SumeragiConsensusMode::Npos,
-            wire_protocol_version: CONSENSUS_PROTOCOL_VERSION,
-            consensus_fingerprint: None,
-            sumeragi_v2: SumeragiV2GenesisContextParameters::recommended(),
-            crypto: ManifestCrypto::default(),
-        }
+            SumeragiConsensusMode::Npos,
+        )
         .with_consensus_meta();
 
         assert_eq!(manifest.consensus_mode, SumeragiConsensusMode::Npos);
@@ -3364,13 +3477,7 @@ mod tests2 {
             .iter()
             .flat_map(|batch| batch.iter())
         {
-            if let Some(set_param) = instr.as_any().downcast_ref::<SetParameter>()
-                && let Parameter::Custom(custom) = set_param.inner()
-                && custom.id() == &consensus_metadata::handshake_meta_id()
-            {
-                let payload = custom.payload();
-                let parsed: norito::json::Value = norito::json::parse_value(payload.get())
-                    .expect("handshake payload JSON must parse");
+            if let Some(parsed) = parsed_handshake_payload(instr) {
                 assert_eq!(
                     parsed
                         .get("mode")
@@ -3395,19 +3502,9 @@ mod tests2 {
             ..RawGenesisTx::default()
         };
 
-        let manifest = RawGenesisTransaction {
-            chain: chain.clone(),
-            chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
-            executor: None,
-            ivm_dir: IvmPath::default(),
-            transactions: vec![tx],
-            consensus_mode: SumeragiConsensusMode::Permissioned,
-            wire_protocol_version: CONSENSUS_PROTOCOL_VERSION,
-            consensus_fingerprint: None,
-            sumeragi_v2: SumeragiV2GenesisContextParameters::recommended(),
-            crypto: ManifestCrypto::default(),
-        }
-        .with_consensus_meta();
+        let manifest =
+            raw_genesis_fixture(chain.clone(), vec![tx], SumeragiConsensusMode::Permissioned)
+                .with_consensus_meta();
 
         let params = manifest
             .effective_parameters()
@@ -3438,25 +3535,8 @@ mod tests2 {
 
     #[test]
     fn build_and_sign_uses_stable_internal_creation_times() {
-        init_instruction_registry();
-
-        let chain = ChainId::from("iroha:test:deterministic");
-        let manifest = RawGenesisTransaction {
-            chain,
-            chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
-            executor: None,
-            ivm_dir: IvmPath::default(),
-            transactions: vec![RawGenesisTx::default()],
-            consensus_mode: SumeragiConsensusMode::Permissioned,
-            wire_protocol_version: CONSENSUS_PROTOCOL_VERSION,
-            consensus_fingerprint: None,
-            sumeragi_v2: SumeragiV2GenesisContextParameters::recommended(),
-            crypto: ManifestCrypto::default(),
-        };
-
-        let keypair = checked_genesis_fixture_keypair();
-
-        let genesis = manifest.build_and_sign(&keypair).expect("sign genesis");
+        let genesis =
+            signed_permissioned_genesis("iroha:test:deterministic", vec![RawGenesisTx::default()]);
 
         let bytes_a = genesis.0.encode_wire().expect("encode canonical genesis");
         let bytes_b = genesis.0.encode_wire().expect("encode canonical genesis");
@@ -3489,24 +3569,10 @@ mod tests2 {
 
     #[test]
     fn build_and_sign_checked_genesis_transaction_signatures_verify() {
-        init_instruction_registry();
-
-        let chain = ChainId::from("iroha:test:checked-genesis-sign");
-        let manifest = RawGenesisTransaction {
-            chain,
-            chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
-            executor: None,
-            ivm_dir: IvmPath::default(),
-            transactions: vec![RawGenesisTx::default(), RawGenesisTx::default()],
-            consensus_mode: SumeragiConsensusMode::Permissioned,
-            wire_protocol_version: CONSENSUS_PROTOCOL_VERSION,
-            consensus_fingerprint: None,
-            sumeragi_v2: SumeragiV2GenesisContextParameters::recommended(),
-            crypto: ManifestCrypto::default(),
-        };
-        let keypair = checked_genesis_fixture_keypair();
-
-        let genesis = manifest.build_and_sign(&keypair).expect("sign genesis");
+        let genesis = signed_permissioned_genesis(
+            "iroha:test:checked-genesis-sign",
+            vec![RawGenesisTx::default(), RawGenesisTx::default()],
+        );
         let transactions: Vec<_> = genesis.0.external_transactions().collect();
         assert!(
             !transactions.is_empty(),
@@ -3585,24 +3651,8 @@ mod tests2 {
 
     #[test]
     fn build_and_sign_sets_confidential_digest() {
-        init_instruction_registry();
-
-        let chain = ChainId::from("iroha:test:confdigest");
-        let manifest = RawGenesisTransaction {
-            chain,
-            chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
-            executor: None,
-            ivm_dir: IvmPath::default(),
-            transactions: vec![RawGenesisTx::default()],
-            consensus_mode: SumeragiConsensusMode::Permissioned,
-            wire_protocol_version: CONSENSUS_PROTOCOL_VERSION,
-            consensus_fingerprint: None,
-            sumeragi_v2: SumeragiV2GenesisContextParameters::recommended(),
-            crypto: ManifestCrypto::default(),
-        };
-
-        let keypair = checked_genesis_fixture_keypair();
-        let genesis = manifest.build_and_sign(&keypair).expect("sign genesis");
+        let genesis =
+            signed_permissioned_genesis("iroha:test:confdigest", vec![RawGenesisTx::default()]);
 
         assert_eq!(
             genesis.0.header().confidential_features(),
@@ -3621,18 +3671,11 @@ mod tests2 {
         init_instruction_registry();
 
         let chain = ChainId::from("iroha:test:confpolicy");
-        let manifest = RawGenesisTransaction {
+        let manifest = raw_genesis_fixture(
             chain,
-            chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
-            executor: None,
-            ivm_dir: IvmPath::default(),
-            transactions: vec![RawGenesisTx::default()],
-            consensus_mode: SumeragiConsensusMode::Permissioned,
-            wire_protocol_version: CONSENSUS_PROTOCOL_VERSION,
-            consensus_fingerprint: None,
-            sumeragi_v2: SumeragiV2GenesisContextParameters::recommended(),
-            crypto: ManifestCrypto::default(),
-        };
+            vec![RawGenesisTx::default()],
+            SumeragiConsensusMode::Permissioned,
+        );
 
         let keypair = checked_genesis_fixture_keypair();
         let policy_hash = [0x42; 32];
@@ -3654,24 +3697,8 @@ mod tests2 {
 
     #[test]
     fn genesis_canonical_wire_roundtrip_preserves_digest() {
-        init_instruction_registry();
-
-        let chain = ChainId::from("iroha:test:wire-digest");
-        let manifest = RawGenesisTransaction {
-            chain,
-            chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
-            executor: None,
-            ivm_dir: IvmPath::default(),
-            transactions: vec![RawGenesisTx::default()],
-            consensus_mode: SumeragiConsensusMode::Permissioned,
-            wire_protocol_version: CONSENSUS_PROTOCOL_VERSION,
-            consensus_fingerprint: None,
-            sumeragi_v2: SumeragiV2GenesisContextParameters::recommended(),
-            crypto: ManifestCrypto::default(),
-        };
-
-        let keypair = checked_genesis_fixture_keypair();
-        let genesis = manifest.build_and_sign(&keypair).expect("sign genesis");
+        let genesis =
+            signed_permissioned_genesis("iroha:test:wire-digest", vec![RawGenesisTx::default()]);
 
         let wire = genesis.0.canonical_wire().expect("canonical wire encoding");
         let framed = wire.as_framed().to_vec();
@@ -3712,18 +3739,7 @@ mod tests2 {
             instructions: vec![override_instruction],
             ..RawGenesisTx::default()
         };
-        let manifest = RawGenesisTransaction {
-            chain,
-            chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
-            executor: None,
-            ivm_dir: IvmPath::default(),
-            transactions: vec![tx],
-            consensus_mode: SumeragiConsensusMode::Permissioned,
-            wire_protocol_version: CONSENSUS_PROTOCOL_VERSION,
-            consensus_fingerprint: None,
-            sumeragi_v2: SumeragiV2GenesisContextParameters::recommended(),
-            crypto: ManifestCrypto::default(),
-        };
+        let manifest = raw_genesis_fixture(chain, vec![tx], SumeragiConsensusMode::Permissioned);
 
         let effective = manifest
             .effective_parameters()
@@ -3763,18 +3779,11 @@ mod tests2 {
             ..RawGenesisTx::default()
         };
 
-        let manifest = RawGenesisTransaction {
+        let manifest = raw_genesis_fixture(
             chain,
-            chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
-            executor: None,
-            ivm_dir: IvmPath::default(),
-            transactions: vec![tx_manual, tx_defaults],
-            consensus_mode: SumeragiConsensusMode::Permissioned,
-            wire_protocol_version: CONSENSUS_PROTOCOL_VERSION,
-            consensus_fingerprint: None,
-            sumeragi_v2: SumeragiV2GenesisContextParameters::recommended(),
-            crypto: ManifestCrypto::default(),
-        };
+            vec![tx_manual, tx_defaults],
+            SumeragiConsensusMode::Permissioned,
+        );
 
         let effective = manifest
             .effective_parameters()
@@ -3795,12 +3804,9 @@ mod tests2 {
         let mut updated = base.clone();
         updated.set_parameter(Parameter::Sumeragi(SumeragiParameter::MaxClockDriftMs(333)));
 
-        let manifest = RawGenesisTransaction {
+        let manifest = raw_genesis_fixture(
             chain,
-            chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
-            executor: None,
-            ivm_dir: IvmPath::default(),
-            transactions: vec![
+            vec![
                 RawGenesisTx {
                     parameters: Some(base),
                     ..RawGenesisTx::default()
@@ -3811,12 +3817,8 @@ mod tests2 {
                     ..RawGenesisTx::default()
                 },
             ],
-            consensus_mode: SumeragiConsensusMode::Permissioned,
-            wire_protocol_version: CONSENSUS_PROTOCOL_VERSION,
-            consensus_fingerprint: None,
-            sumeragi_v2: SumeragiV2GenesisContextParameters::recommended(),
-            crypto: ManifestCrypto::default(),
-        };
+            SumeragiConsensusMode::Permissioned,
+        );
 
         let error = manifest
             .effective_parameters()
@@ -3850,26 +3852,10 @@ mod tests2 {
     #[test]
     #[ignore = "debug helper for inspecting parsed genesis instruction order"]
     fn debug_dump_set_parameter_order_for_manifest_path() -> Result<()> {
-        use std::env;
-
-        init_instruction_registry();
-
-        let path = env::var("IROHA_DEBUG_GENESIS_PATH")
-            .wrap_err("IROHA_DEBUG_GENESIS_PATH must point to a genesis manifest JSON")?;
-        let manifest = RawGenesisTransaction::from_path(&path)?;
+        let (path, manifest) = debug_manifest_from_env()?;
         let batches = manifest.parse()?;
 
-        eprintln!("manifest={path}");
-        for (batch_idx, batch) in batches.iter().enumerate() {
-            eprintln!("BATCH {batch_idx}");
-            for (instr_idx, instruction) in batch.iter().enumerate() {
-                let Some(set_parameter) = instruction.as_any().downcast_ref::<SetParameter>()
-                else {
-                    continue;
-                };
-                eprintln!("  {instr_idx}: {:?}", set_parameter.inner());
-            }
-        }
+        dump_parsed_set_parameter_order("manifest", &path, &batches);
 
         Ok(())
     }
@@ -3879,7 +3865,7 @@ mod tests2 {
     fn debug_dump_set_parameter_order_for_signed_genesis_path() -> Result<()> {
         use std::{env, fs};
 
-        use iroha_data_model::{block::decode_framed_signed_block, transaction::Executable};
+        use iroha_data_model::block::decode_framed_signed_block;
 
         init_instruction_registry();
 
@@ -3889,19 +3875,7 @@ mod tests2 {
         let block = decode_framed_signed_block(&bytes)
             .wrap_err_with(|| format!("decode signed genesis {path}"))?;
 
-        eprintln!("signed_genesis={path}");
-        for (batch_idx, tx) in block.external_transactions().enumerate() {
-            let Executable::Instructions(batch) = tx.instructions() else {
-                eprintln!("BATCH {batch_idx} <non-instruction-executable>");
-                continue;
-            };
-            eprintln!("BATCH {batch_idx}");
-            for (instr_idx, instruction) in batch.iter().enumerate() {
-                if let Some(set_parameter) = instruction.as_any().downcast_ref::<SetParameter>() {
-                    eprintln!("  {instr_idx}: {:?}", set_parameter.inner());
-                }
-            }
-        }
+        dump_signed_set_parameter_order("signed_genesis", &path, &block);
 
         Ok(())
     }
@@ -3909,30 +3883,10 @@ mod tests2 {
     #[test]
     #[ignore = "debug helper for inspecting build_and_sign instruction order before encoding"]
     fn debug_dump_set_parameter_order_for_built_manifest_path() -> Result<()> {
-        use std::env;
-
-        use iroha_data_model::transaction::Executable;
-
-        init_instruction_registry();
-
-        let path = env::var("IROHA_DEBUG_GENESIS_PATH")
-            .wrap_err("IROHA_DEBUG_GENESIS_PATH must point to a genesis manifest JSON")?;
-        let manifest = RawGenesisTransaction::from_path(&path)?;
+        let (path, manifest) = debug_manifest_from_env()?;
         let block = manifest.build_and_sign(&checked_genesis_fixture_keypair())?;
 
-        eprintln!("built_manifest={path}");
-        for (batch_idx, tx) in block.0.external_transactions().enumerate() {
-            let Executable::Instructions(batch) = tx.instructions() else {
-                eprintln!("BATCH {batch_idx} <non-instruction-executable>");
-                continue;
-            };
-            eprintln!("BATCH {batch_idx}");
-            for (instr_idx, instruction) in batch.iter().enumerate() {
-                if let Some(set_parameter) = instruction.as_any().downcast_ref::<SetParameter>() {
-                    eprintln!("  {instr_idx}: {:?}", set_parameter.inner());
-                }
-            }
-        }
+        dump_signed_set_parameter_order("built_manifest", &path, &block.0);
 
         Ok(())
     }
@@ -3940,32 +3894,14 @@ mod tests2 {
     #[test]
     #[ignore = "debug helper for inspecting build_and_sign instruction order after encode_wire roundtrip"]
     fn debug_dump_set_parameter_order_for_encoded_manifest_path() -> Result<()> {
-        use std::env;
+        use iroha_data_model::block::decode_framed_signed_block;
 
-        use iroha_data_model::{block::decode_framed_signed_block, transaction::Executable};
-
-        init_instruction_registry();
-
-        let path = env::var("IROHA_DEBUG_GENESIS_PATH")
-            .wrap_err("IROHA_DEBUG_GENESIS_PATH must point to a genesis manifest JSON")?;
-        let manifest = RawGenesisTransaction::from_path(&path)?;
+        let (path, manifest) = debug_manifest_from_env()?;
         let block = manifest.build_and_sign(&checked_genesis_fixture_keypair())?;
         let encoded = block.0.encode_wire()?;
         let decoded = decode_framed_signed_block(&encoded)?;
 
-        eprintln!("encoded_manifest={path}");
-        for (batch_idx, tx) in decoded.external_transactions().enumerate() {
-            let Executable::Instructions(batch) = tx.instructions() else {
-                eprintln!("BATCH {batch_idx} <non-instruction-executable>");
-                continue;
-            };
-            eprintln!("BATCH {batch_idx}");
-            for (instr_idx, instruction) in batch.iter().enumerate() {
-                if let Some(set_parameter) = instruction.as_any().downcast_ref::<SetParameter>() {
-                    eprintln!("  {instr_idx}: {:?}", set_parameter.inner());
-                }
-            }
-        }
+        dump_signed_set_parameter_order("encoded_manifest", &path, &decoded);
 
         Ok(())
     }
@@ -3983,31 +3919,8 @@ mod tests2 {
         let mut tx_map = norito::json::Map::new();
         tx_map.insert("instructions".to_string(), instructions);
 
-        let mut manifest_fields = norito::json::Map::new();
-        manifest_fields.insert(
-            "chain".to_string(),
-            norito::json::Value::String("test-chain".into()),
-        );
-        manifest_fields.insert(
-            "chain_discriminant".to_string(),
-            manifest_chain_discriminant_value(),
-        );
-        manifest_fields.insert("executor".to_string(), norito::json::Value::Null);
-        manifest_fields.insert(
-            "ivm_dir".to_string(),
-            norito::json::Value::String(".".into()),
-        );
-        manifest_fields.insert(
-            "consensus_mode".to_string(),
-            norito::json::Value::String("Permissioned".into()),
-        );
-        manifest_fields.insert("sumeragi_v2".to_string(), manifest_v2_context_value());
-        manifest_fields.insert(
-            "transactions".to_string(),
-            norito::json::Value::Array(vec![norito::json::Value::Object(tx_map)]),
-        );
-
-        let manifest = norito::json::Value::Object(manifest_fields);
+        let manifest =
+            norito::json::Value::Object(canonical_manifest_fields_with_transaction(tx_map));
         let err = RawGenesisTransaction::from_json_value(manifest)
             .expect_err("SetParameter inside instructions should be rejected");
         assert!(
@@ -4020,23 +3933,10 @@ mod tests2 {
     fn raw_genesis_requires_consensus_mode() {
         init_instruction_registry();
 
-        let mut manifest_fields = norito::json::Map::new();
-        manifest_fields.insert(
-            "chain".to_string(),
-            norito::json::Value::String("test-chain".into()),
-        );
+        let mut manifest_fields = manifest_fields_with_transaction(norito::json::Map::new());
         manifest_fields.insert(
             "chain_discriminant".to_string(),
             manifest_chain_discriminant_value(),
-        );
-        manifest_fields.insert("executor".to_string(), norito::json::Value::Null);
-        manifest_fields.insert(
-            "ivm_dir".to_string(),
-            norito::json::Value::String(".".into()),
-        );
-        manifest_fields.insert(
-            "transactions".to_string(),
-            norito::json::Value::Array(vec![norito::json::Value::Object(norito::json::Map::new())]),
         );
 
         let manifest = norito::json::Value::Object(manifest_fields);
@@ -4052,25 +3952,12 @@ mod tests2 {
     fn raw_genesis_requires_chain_discriminant() {
         init_instruction_registry();
 
-        let mut manifest_fields = norito::json::Map::new();
-        manifest_fields.insert(
-            "chain".to_string(),
-            norito::json::Value::String("test-chain".into()),
-        );
-        manifest_fields.insert("executor".to_string(), norito::json::Value::Null);
-        manifest_fields.insert(
-            "ivm_dir".to_string(),
-            norito::json::Value::String(".".into()),
-        );
+        let mut manifest_fields = manifest_fields_with_transaction(norito::json::Map::new());
         manifest_fields.insert(
             "consensus_mode".to_string(),
             norito::json::Value::String("Permissioned".into()),
         );
         manifest_fields.insert("sumeragi_v2".to_string(), manifest_v2_context_value());
-        manifest_fields.insert(
-            "transactions".to_string(),
-            norito::json::Value::Array(vec![norito::json::Value::Object(norito::json::Map::new())]),
-        );
 
         let manifest = norito::json::Value::Object(manifest_fields);
         let err = RawGenesisTransaction::from_json_value(manifest)
@@ -4114,37 +4001,7 @@ mod tests2 {
             norito::json::Value::Object(map)
         };
 
-        let mut tx_map = norito::json::Map::new();
-        tx_map.insert(
-            "topology".to_string(),
-            norito::json::Value::Array(vec![topo_entry]),
-        );
-
-        let mut manifest_fields = norito::json::Map::new();
-        manifest_fields.insert(
-            "chain".to_string(),
-            norito::json::Value::String("test-chain".into()),
-        );
-        manifest_fields.insert(
-            "chain_discriminant".to_string(),
-            manifest_chain_discriminant_value(),
-        );
-        manifest_fields.insert("executor".to_string(), norito::json::Value::Null);
-        manifest_fields.insert(
-            "ivm_dir".to_string(),
-            norito::json::Value::String(".".into()),
-        );
-        manifest_fields.insert(
-            "consensus_mode".to_string(),
-            norito::json::Value::String("Permissioned".into()),
-        );
-        manifest_fields.insert("sumeragi_v2".to_string(), manifest_v2_context_value());
-        manifest_fields.insert(
-            "transactions".to_string(),
-            norito::json::Value::Array(vec![norito::json::Value::Object(tx_map)]),
-        );
-
-        let manifest = norito::json::Value::Object(manifest_fields);
+        let manifest = manifest_value_with_topology_entry(topo_entry);
         let parsed =
             RawGenesisTransaction::from_json_value(manifest).expect("topology entry should parse");
         assert_eq!(parsed.transactions.len(), 1);
@@ -4183,37 +4040,7 @@ mod tests2 {
             norito::json::Value::Object(map)
         };
 
-        let mut tx_map = norito::json::Map::new();
-        tx_map.insert(
-            "topology".to_string(),
-            norito::json::Value::Array(vec![topo_entry]),
-        );
-
-        let mut manifest_fields = norito::json::Map::new();
-        manifest_fields.insert(
-            "chain".to_string(),
-            norito::json::Value::String("test-chain".into()),
-        );
-        manifest_fields.insert(
-            "chain_discriminant".to_string(),
-            manifest_chain_discriminant_value(),
-        );
-        manifest_fields.insert("executor".to_string(), norito::json::Value::Null);
-        manifest_fields.insert(
-            "ivm_dir".to_string(),
-            norito::json::Value::String(".".into()),
-        );
-        manifest_fields.insert(
-            "consensus_mode".to_string(),
-            norito::json::Value::String("Permissioned".into()),
-        );
-        manifest_fields.insert("sumeragi_v2".to_string(), manifest_v2_context_value());
-        manifest_fields.insert(
-            "transactions".to_string(),
-            norito::json::Value::Array(vec![norito::json::Value::Object(tx_map)]),
-        );
-
-        let manifest = norito::json::Value::Object(manifest_fields);
+        let manifest = manifest_value_with_topology_entry(topo_entry);
         let parsed = RawGenesisTransaction::from_json_value(manifest)
             .expect("topology entry without pop_hex should parse");
         assert_eq!(parsed.transactions.len(), 1);
@@ -4229,37 +4056,7 @@ mod tests2 {
         let peer = PeerId::new(checked_genesis_fixture_keypair().public_key().clone());
         let peer_value = norito::json::value::to_value(&peer).expect("serialize peer");
 
-        let mut tx_map = norito::json::Map::new();
-        tx_map.insert(
-            "topology".to_string(),
-            norito::json::Value::Array(vec![peer_value]),
-        );
-
-        let mut manifest_fields = norito::json::Map::new();
-        manifest_fields.insert(
-            "chain".to_string(),
-            norito::json::Value::String("test-chain".into()),
-        );
-        manifest_fields.insert(
-            "chain_discriminant".to_string(),
-            manifest_chain_discriminant_value(),
-        );
-        manifest_fields.insert("executor".to_string(), norito::json::Value::Null);
-        manifest_fields.insert(
-            "ivm_dir".to_string(),
-            norito::json::Value::String(".".into()),
-        );
-        manifest_fields.insert(
-            "consensus_mode".to_string(),
-            norito::json::Value::String("Permissioned".into()),
-        );
-        manifest_fields.insert("sumeragi_v2".to_string(), manifest_v2_context_value());
-        manifest_fields.insert(
-            "transactions".to_string(),
-            norito::json::Value::Array(vec![norito::json::Value::Object(tx_map)]),
-        );
-
-        let manifest = norito::json::Value::Object(manifest_fields);
+        let manifest = manifest_value_with_topology_entry(peer_value);
         let err = RawGenesisTransaction::from_json_value(manifest)
             .expect_err("peer-only topology entries should be rejected");
         assert!(
@@ -4326,18 +4123,11 @@ mod tests2 {
 
     #[test]
     fn raw_v2_genesis_requires_signed_context_parameters() {
-        let manifest = RawGenesisTransaction {
-            chain: ChainId::from("iroha:test:missing-v2-context"),
-            chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
-            executor: None,
-            ivm_dir: IvmPath::default(),
-            transactions: vec![RawGenesisTx::default()],
-            consensus_mode: SumeragiConsensusMode::Permissioned,
-            wire_protocol_version: CONSENSUS_PROTOCOL_VERSION,
-            consensus_fingerprint: None,
-            sumeragi_v2: SumeragiV2GenesisContextParameters::recommended(),
-            crypto: ManifestCrypto::default(),
-        };
+        let manifest = raw_genesis_fixture(
+            ChainId::from("iroha:test:missing-v2-context"),
+            vec![RawGenesisTx::default()],
+            SumeragiConsensusMode::Permissioned,
+        );
         let mut value = norito::json::value::to_value(&manifest).expect("serialize manifest");
         value
             .as_object_mut()
@@ -4416,18 +4206,11 @@ mod tests2 {
     fn normalize_exposes_instruction_batches() {
         init_instruction_registry();
 
-        let manifest = RawGenesisTransaction {
-            chain: ChainId::from("iroha:test:normalize"),
-            chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
-            executor: None,
-            ivm_dir: IvmPath::default(),
-            transactions: vec![RawGenesisTx::default()],
-            consensus_mode: SumeragiConsensusMode::Permissioned,
-            wire_protocol_version: CONSENSUS_PROTOCOL_VERSION,
-            consensus_fingerprint: None,
-            sumeragi_v2: SumeragiV2GenesisContextParameters::recommended(),
-            crypto: ManifestCrypto::default(),
-        };
+        let manifest = raw_genesis_fixture(
+            ChainId::from("iroha:test:normalize"),
+            vec![RawGenesisTx::default()],
+            SumeragiConsensusMode::Permissioned,
+        );
 
         let normalized = manifest.normalize().expect("normalize");
         assert!(
@@ -4464,22 +4247,7 @@ mod tests2 {
             let dm_params = ConsensusGenesisParams {
                 block_cadence_ms: params.sumeragi().block_cadence_ms(),
                 block_max_transactions: params.block().max_transactions(),
-                mode: ConsensusGenesisModeParams::Npos(NposGenesisParams {
-                    epoch_length_blocks: npos.epoch_length_blocks(),
-                    epoch_seed: npos.epoch_seed(),
-                    vrf_commit_window_blocks: npos.vrf_commit_window_blocks(),
-                    vrf_reveal_window_blocks: npos.vrf_reveal_window_blocks(),
-                    max_validators: npos.max_validators(),
-                    min_self_bond: npos.min_self_bond().clone(),
-                    min_nomination_bond: npos.min_nomination_bond().clone(),
-                    max_nominator_concentration_pct: npos.max_nominator_concentration_pct(),
-                    seat_band_pct: npos.seat_band_pct(),
-                    max_entity_correlation_pct: npos.max_entity_correlation_pct(),
-                    finality_margin_blocks: npos.finality_margin_blocks(),
-                    evidence_horizon_blocks: npos.evidence_horizon_blocks(),
-                    activation_lag_blocks: npos.activation_lag_blocks(),
-                    slashing_delay_blocks: npos.slashing_delay_blocks(),
-                }),
+                mode: ConsensusGenesisModeParams::Npos(npos_genesis_params(&npos)),
                 protocol_version: iroha_config::parameters::defaults::sumeragi::PROTOCOL_VERSION,
                 v2_context: tx.sumeragi_v2,
             };
@@ -4496,21 +4264,14 @@ mod tests2 {
             let npos = SumeragiNposParameters::default().with_epoch_seed([seed_byte; 32]);
             parameters.set_parameter(DataModelParameter::Custom(npos.into()));
 
-            RawGenesisTransaction {
+            raw_genesis_fixture(
                 chain,
-                chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
-                executor: None,
-                ivm_dir: IvmPath::default(),
-                transactions: vec![RawGenesisTx {
+                vec![RawGenesisTx {
                     parameters: Some(parameters),
                     ..RawGenesisTx::default()
                 }],
-                consensus_mode: SumeragiConsensusMode::Npos,
-                wire_protocol_version: CONSENSUS_PROTOCOL_VERSION,
-                consensus_fingerprint: None,
-                sumeragi_v2: SumeragiV2GenesisContextParameters::recommended(),
-                crypto: ManifestCrypto::default(),
-            }
+                SumeragiConsensusMode::Npos,
+            )
         }
 
         let chain = ChainId::from("iroha:test:nposmeta");
@@ -4545,21 +4306,14 @@ mod tests2 {
         let npos_defaults = SumeragiNposParameters::default();
         parameters.set_parameter(DataModelParameter::Custom(npos_defaults.into()));
 
-        let manifest = RawGenesisTransaction {
+        let manifest = raw_genesis_fixture(
             chain,
-            chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
-            executor: None,
-            ivm_dir: IvmPath::default(),
-            transactions: vec![RawGenesisTx {
+            vec![RawGenesisTx {
                 parameters: Some(parameters),
                 ..RawGenesisTx::default()
             }],
-            consensus_mode: SumeragiConsensusMode::Permissioned,
-            wire_protocol_version: CONSENSUS_PROTOCOL_VERSION,
-            consensus_fingerprint: None,
-            sumeragi_v2: SumeragiV2GenesisContextParameters::recommended(),
-            crypto: ManifestCrypto::default(),
-        };
+            SumeragiConsensusMode::Permissioned,
+        );
 
         let error = manifest
             .normalize()
@@ -4574,22 +4328,12 @@ mod tests2 {
 
     #[test]
     fn crypto_manifest_requires_ed25519() {
-        init_instruction_registry();
-
         let crypto = ManifestCrypto {
             allowed_signing: vec![Algorithm::Secp256k1],
             ..ManifestCrypto::default()
         };
 
-        let manifest = GenesisBuilder::new_without_executor(
-            ChainId::from("iroha:test:crypto-ed25519"),
-            PathBuf::from("."),
-        )
-        .with_crypto(crypto)
-        .build_raw();
-
-        let err = manifest
-            .build_and_sign(&checked_genesis_fixture_keypair())
+        let err = build_crypto_manifest("iroha:test:crypto-ed25519", crypto)
             .expect_err("manifest without ed25519 should be rejected");
         assert!(
             err.to_string().contains("allowed_signing"),
@@ -4600,22 +4344,12 @@ mod tests2 {
     #[cfg(feature = "sm")]
     #[test]
     fn crypto_manifest_requires_sm_defaults_when_sm2_allowed() {
-        init_instruction_registry();
-
         let crypto = ManifestCrypto {
             allowed_signing: vec![Algorithm::Ed25519, Algorithm::Sm2],
             ..ManifestCrypto::default()
         };
 
-        let manifest = GenesisBuilder::new_without_executor(
-            ChainId::from("iroha:test:crypto-sm"),
-            PathBuf::from("."),
-        )
-        .with_crypto(crypto)
-        .build_raw();
-
-        let err = manifest
-            .build_and_sign(&checked_genesis_fixture_keypair())
+        let err = build_crypto_manifest("iroha:test:crypto-sm", crypto)
             .expect_err("manifest missing SM defaults should be rejected");
         assert!(
             err.to_string().contains("default_hash"),
@@ -4626,44 +4360,24 @@ mod tests2 {
     #[cfg(feature = "sm")]
     #[test]
     fn crypto_manifest_accepts_valid_sm_configuration() {
-        init_instruction_registry();
-
         let crypto = ManifestCrypto {
             default_hash: "sm3-256".to_owned(),
             allowed_signing: vec![Algorithm::Ed25519, Algorithm::Sm2],
             ..ManifestCrypto::default()
         };
 
-        let manifest = GenesisBuilder::new_without_executor(
-            ChainId::from("iroha:test:crypto-sm-valid"),
-            PathBuf::from("."),
-        )
-        .with_crypto(crypto)
-        .build_raw();
-
-        manifest
-            .build_and_sign(&checked_genesis_fixture_keypair())
+        build_crypto_manifest("iroha:test:crypto-sm-valid", crypto)
             .expect("manifest with valid SM configuration should build");
     }
 
     #[test]
     fn crypto_manifest_rejects_sm3_hash_without_sm2() {
-        init_instruction_registry();
-
         let crypto = ManifestCrypto {
             default_hash: "sm3-256".to_owned(),
             ..ManifestCrypto::default()
         };
 
-        let manifest = GenesisBuilder::new_without_executor(
-            ChainId::from("iroha:test:crypto-sm3-without-sm2"),
-            PathBuf::from("."),
-        )
-        .with_crypto(crypto)
-        .build_raw();
-
-        let err = manifest
-            .build_and_sign(&checked_genesis_fixture_keypair())
+        let err = build_crypto_manifest("iroha:test:crypto-sm3-without-sm2", crypto)
             .expect_err("manifest using sm3 default hash without sm2 should be rejected");
         assert!(
             err.to_string().contains("default_hash"),
@@ -5787,6 +5501,168 @@ mod tests {
         (tmp_dir, builder)
     }
 
+    fn consensus_manifest(chain: ChainId) -> RawGenesisTransaction {
+        GenesisBuilder::new_without_executor(chain, ".")
+            .build_raw()
+            .with_consensus_meta()
+    }
+
+    fn consensus_fingerprint_string(manifest: &RawGenesisTransaction) -> String {
+        manifest
+            .consensus_fingerprint
+            .clone()
+            .expect("consensus fingerprint expected")
+            .to_string()
+    }
+
+    fn recomputed_consensus_fingerprint_string(manifest: &RawGenesisTransaction) -> String {
+        consensus_fingerprint_string(&manifest.clone().with_consensus_meta())
+    }
+
+    fn repository_root() -> PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn shipped_genesis_manifests() -> [PathBuf; 7] {
+        let repo_root = repository_root();
+        [
+            repo_root.join("defaults/genesis.json"),
+            repo_root.join("defaults/nexus/genesis.json"),
+            repo_root.join("defaults/kagami/iroha3-dev/genesis.json"),
+            repo_root.join("defaults/kagami/iroha3-nexus/genesis.json"),
+            repo_root.join("defaults/kagami/iroha3-taira/genesis.json"),
+            repo_root.join("configs/soranexus/nexus/genesis.json"),
+            repo_root.join("configs/soranexus/taira/genesis.json"),
+        ]
+    }
+
+    fn genesis_manifest_value(path: &Path) -> Result<norito::json::Value> {
+        let raw = std::fs::read_to_string(path)?;
+        Ok(norito::json::parse_value(&raw)?)
+    }
+
+    fn genesis_manifest_transactions<'a>(
+        value: &'a norito::json::Value,
+        path: &Path,
+    ) -> Result<&'a [norito::json::Value]> {
+        value
+            .get("transactions")
+            .and_then(norito::json::Value::as_array)
+            .map(Vec::as_slice)
+            .ok_or_else(|| eyre!("{} missing transactions array", path.display()))
+    }
+
+    fn consensus_handshake_parameter(
+        mode: &str,
+        wire_protocol_version: u32,
+        fingerprint: &str,
+    ) -> Parameter {
+        let mut payload = norito::json::Map::new();
+        payload.insert(
+            "mode".to_string(),
+            norito::json::Value::String(mode.to_string()),
+        );
+        payload.insert(
+            "wire_protocol_version".to_string(),
+            norito::json::to_value(&wire_protocol_version).expect("serialize protocol version"),
+        );
+        payload.insert(
+            "consensus_fingerprint".to_string(),
+            norito::json::Value::String(fingerprint.to_string()),
+        );
+        Parameter::Custom(CustomParameter::new(
+            consensus_metadata::handshake_meta_id(),
+            Json::from_norito_value_ref(&norito::json::Value::Object(payload))
+                .expect("construct handshake payload"),
+        ))
+    }
+
+    fn append_consensus_handshake_parameter(
+        manifest: &mut RawGenesisTransaction,
+        parameter: Parameter,
+    ) {
+        manifest
+            .transactions
+            .first_mut()
+            .expect("missing manifest transaction")
+            .instructions
+            .push(InstructionBox::from(SetParameter::new(parameter)));
+    }
+
+    fn set_consensus_handshake_parameter_block(
+        manifest: &mut RawGenesisTransaction,
+        parameter: Parameter,
+    ) {
+        let mut parameters = Parameters::default();
+        parameters.set_parameter(parameter);
+        manifest
+            .transactions
+            .first_mut()
+            .expect("missing manifest transaction")
+            .parameters = Some(parameters);
+    }
+
+    fn parsed_consensus_handshake_payloads(
+        manifest: RawGenesisTransaction,
+    ) -> Result<Vec<norito::json::Value>> {
+        Ok(manifest
+            .parse()?
+            .into_iter()
+            .flatten()
+            .filter_map(|instruction| {
+                let set_parameter = instruction.as_any().downcast_ref::<SetParameter>()?;
+                let Parameter::Custom(custom) = set_parameter.inner() else {
+                    return None;
+                };
+                if custom.id() != &consensus_metadata::handshake_meta_id() {
+                    return None;
+                }
+                custom
+                    .payload()
+                    .try_into_any_norito::<norito::json::Value>()
+                    .ok()
+            })
+            .collect())
+    }
+
+    fn parsed_consensus_handshake_fingerprints(
+        manifest: RawGenesisTransaction,
+    ) -> Result<Vec<String>> {
+        Ok(parsed_consensus_handshake_payloads(manifest)?
+            .into_iter()
+            .filter_map(|payload| {
+                payload
+                    .get("consensus_fingerprint")
+                    .and_then(norito::json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect())
+    }
+
+    fn assert_recomputed_consensus_handshake_payload(
+        mut payloads: Vec<norito::json::Value>,
+        expected_fingerprint: &str,
+    ) {
+        assert_eq!(payloads.len(), 1);
+        let payload = payloads.remove(0);
+        assert_eq!(
+            payload.get("mode").and_then(norito::json::Value::as_str),
+            Some("Permissioned")
+        );
+        assert_eq!(
+            payload
+                .get("wire_protocol_version")
+                .and_then(norito::json::Value::as_u64),
+            Some(u64::from(CONSENSUS_PROTOCOL_VERSION))
+        );
+        assert_eq!(
+            payload
+                .get("consensus_fingerprint")
+                .and_then(norito::json::Value::as_str),
+            Some(expected_fingerprint)
+        );
+    }
+
     #[test]
     fn parse_without_optional_fields() -> Result<()> {
         let tmp_dir = TempDir::new().unwrap();
@@ -5877,9 +5753,7 @@ mod tests {
     fn build_and_sign_refreshes_stale_consensus_fingerprint() -> Result<()> {
         init_instruction_registry();
         let chain = ChainId::from("iroha:test:refresh-consensus-fp");
-        let mut manifest = GenesisBuilder::new_without_executor(chain, ".")
-            .build_raw()
-            .with_consensus_meta();
+        let mut manifest = consensus_manifest(chain);
         let expected = manifest
             .clone()
             .with_consensus_meta()
@@ -5965,24 +5839,9 @@ mod tests {
     fn shipped_genesis_assets_have_non_blank_human_names() -> Result<()> {
         use iroha_data_model::asset::definition::validate_asset_name;
 
-        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let manifests = [
-            repo_root.join("defaults/genesis.json"),
-            repo_root.join("defaults/nexus/genesis.json"),
-            repo_root.join("defaults/kagami/iroha3-dev/genesis.json"),
-            repo_root.join("defaults/kagami/iroha3-nexus/genesis.json"),
-            repo_root.join("defaults/kagami/iroha3-taira/genesis.json"),
-            repo_root.join("configs/soranexus/nexus/genesis.json"),
-            repo_root.join("configs/soranexus/taira/genesis.json"),
-        ];
-
-        for manifest_path in manifests {
-            let raw = std::fs::read_to_string(&manifest_path)?;
-            let value = norito::json::parse_value(&raw)?;
-            let transactions = value
-                .get("transactions")
-                .and_then(norito::json::Value::as_array)
-                .ok_or_else(|| eyre!("{} missing transactions array", manifest_path.display()))?;
+        for manifest_path in shipped_genesis_manifests() {
+            let value = genesis_manifest_value(&manifest_path)?;
+            let transactions = genesis_manifest_transactions(&value, &manifest_path)?;
             for instruction in transactions
                 .iter()
                 .filter_map(|tx| tx.get("instructions"))
@@ -6024,7 +5883,7 @@ mod tests {
         const PUBLIC_TAIRA_XOR_ID: &str = "6TEAJqbb8oEPmLncoNiMRbLEK6tw";
         const PUBLIC_XOR_ALIAS: &str = "xor#universal";
 
-        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let repo_root = repository_root();
         let manifests = [
             (
                 repo_root.join("defaults/kagami/iroha3-taira/genesis.json"),
@@ -6039,12 +5898,8 @@ mod tests {
         ];
 
         for (manifest_path, requires_taira_xor_id) in manifests {
-            let raw = std::fs::read_to_string(&manifest_path)?;
-            let value = norito::json::parse_value(&raw)?;
-            let transactions = value
-                .get("transactions")
-                .and_then(norito::json::Value::as_array)
-                .ok_or_else(|| eyre!("{} missing transactions array", manifest_path.display()))?;
+            let value = genesis_manifest_value(&manifest_path)?;
+            let transactions = genesis_manifest_transactions(&value, &manifest_path)?;
             let mut registered_asset_ids = BTreeSet::new();
             let mut public_xor_binding = None;
             for instruction in transactions
@@ -6123,17 +5978,13 @@ mod tests {
         const SORA_XOR_ALIAS: &str = "xor#sora";
         const SORA_XOR_SCALE: u64 = 9;
 
-        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let repo_root = repository_root();
         for manifest_path in [
             repo_root.join("defaults/kagami/iroha3-taira/genesis.json"),
             repo_root.join("configs/soranexus/taira/genesis.json"),
         ] {
-            let raw = std::fs::read_to_string(&manifest_path)?;
-            let value = norito::json::parse_value(&raw)?;
-            let transactions = value
-                .get("transactions")
-                .and_then(norito::json::Value::as_array)
-                .ok_or_else(|| eyre!("{} missing transactions array", manifest_path.display()))?;
+            let value = genesis_manifest_value(&manifest_path)?;
+            let transactions = genesis_manifest_transactions(&value, &manifest_path)?;
             let mut sora_xor_registered = false;
             let mut sora_xor_scale = None;
             let mut sora_xor_binding = None;
@@ -6203,25 +6054,13 @@ mod tests {
 
     #[test]
     fn shipped_genesis_manifests_advertise_current_npos_crypto_caps() -> Result<()> {
-        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let manifests = [
-            repo_root.join("defaults/genesis.json"),
-            repo_root.join("defaults/nexus/genesis.json"),
-            repo_root.join("defaults/kagami/iroha3-dev/genesis.json"),
-            repo_root.join("defaults/kagami/iroha3-nexus/genesis.json"),
-            repo_root.join("defaults/kagami/iroha3-taira/genesis.json"),
-            repo_root.join("configs/soranexus/nexus/genesis.json"),
-            repo_root.join("configs/soranexus/taira/genesis.json"),
-        ];
-
         let bls_curve = iroha_data_model::account::curve::CurveId::try_from_algorithm(
             iroha_crypto::Algorithm::BlsNormal,
         )
         .expect("bls curve id");
 
-        for manifest_path in manifests {
-            let raw = std::fs::read_to_string(&manifest_path)?;
-            let value = norito::json::parse_value(&raw)?;
+        for manifest_path in shipped_genesis_manifests() {
+            let value = genesis_manifest_value(&manifest_path)?;
             let wire_protocol_version = value
                 .get("wire_protocol_version")
                 .and_then(norito::json::Value::as_u64)
@@ -6349,9 +6188,7 @@ mod tests {
     fn parse_injects_consensus_handshake_metadata() -> Result<()> {
         init_instruction_registry();
         let chain = ChainId::from("test-consensus-meta");
-        let manifest = GenesisBuilder::new_without_executor(chain, ".")
-            .build_raw()
-            .with_consensus_meta();
+        let manifest = consensus_manifest(chain);
         let batches = manifest.parse()?;
         let mut found = false;
         for instr in batches.into_iter().flatten() {
@@ -6371,63 +6208,12 @@ mod tests {
     fn parse_replaces_stale_consensus_handshake_metadata() -> Result<()> {
         init_instruction_registry();
         let chain = ChainId::from("test-consensus-meta-replace");
-        let expected_fingerprint = GenesisBuilder::new_without_executor(chain.clone(), ".")
-            .build_raw()
-            .with_consensus_meta()
-            .consensus_fingerprint
-            .expect("consensus fingerprint expected")
-            .to_string();
+        let expected_fingerprint = consensus_fingerprint_string(&consensus_manifest(chain.clone()));
+        let stale_param = consensus_handshake_parameter("Permissioned", 1, "0x0000bad");
+        let mut manifest = consensus_manifest(chain);
+        append_consensus_handshake_parameter(&mut manifest, stale_param);
 
-        let stale_param = Parameter::Custom(CustomParameter::new(
-            consensus_metadata::handshake_meta_id(),
-            Json::from_norito_value_ref(&norito::json::Value::Object({
-                let mut payload = norito::json::Map::new();
-                payload.insert(
-                    "mode".to_string(),
-                    norito::json::Value::String("Permissioned".to_string()),
-                );
-                payload.insert(
-                    "wire_protocol_version".to_string(),
-                    norito::json::to_value(&1u32).expect("serialize protocol version"),
-                );
-                payload.insert(
-                    "consensus_fingerprint".to_string(),
-                    norito::json::Value::String("0x0000bad".to_string()),
-                );
-                payload
-            }))
-            .expect("construct stale handshake payload"),
-        ));
-        let mut manifest = GenesisBuilder::new_without_executor(chain, ".")
-            .build_raw()
-            .with_consensus_meta();
-        manifest
-            .transactions
-            .first_mut()
-            .expect("missing manifest transaction")
-            .instructions
-            .push(InstructionBox::from(SetParameter::new(stale_param)));
-
-        let mut found = Vec::new();
-        for instr in manifest.parse()?.into_iter().flatten() {
-            if let Some(set_param) = instr.as_any().downcast_ref::<SetParameter>()
-                && let Parameter::Custom(custom) = set_param.inner()
-                && custom.id() == &consensus_metadata::handshake_meta_id()
-                && let Ok(payload) = custom
-                    .payload()
-                    .try_into_any_norito::<norito::json::Value>()
-            {
-                if let Some(fingerprint) =
-                    payload
-                        .get("consensus_fingerprint")
-                        .and_then(|value: &norito::json::Value| {
-                            value.as_str().map(std::string::ToString::to_string)
-                        })
-                {
-                    found.push(fingerprint);
-                }
-            }
-        }
+        let found = parsed_consensus_handshake_fingerprints(manifest)?;
         assert_eq!(found.len(), 1);
         assert_eq!(found[0], expected_fingerprint);
         Ok(())
@@ -6437,64 +6223,12 @@ mod tests {
     fn parse_replaces_stale_consensus_handshake_metadata_in_parameters() -> Result<()> {
         init_instruction_registry();
         let chain = ChainId::from("test-consensus-meta-replace-params");
-        let expected_fingerprint = GenesisBuilder::new_without_executor(chain.clone(), ".")
-            .build_raw()
-            .with_consensus_meta()
-            .consensus_fingerprint
-            .expect("consensus fingerprint expected")
-            .to_string();
+        let expected_fingerprint = consensus_fingerprint_string(&consensus_manifest(chain.clone()));
+        let stale_param = consensus_handshake_parameter("Permissioned", 1, "0x0000bad");
+        let mut manifest = consensus_manifest(chain);
+        set_consensus_handshake_parameter_block(&mut manifest, stale_param);
 
-        let stale_param = Parameter::Custom(CustomParameter::new(
-            consensus_metadata::handshake_meta_id(),
-            Json::from_norito_value_ref(&norito::json::Value::Object({
-                let mut payload = norito::json::Map::new();
-                payload.insert(
-                    "mode".to_string(),
-                    norito::json::Value::String("Permissioned".to_string()),
-                );
-                payload.insert(
-                    "wire_protocol_version".to_string(),
-                    norito::json::to_value(&1u32).expect("serialize protocol version"),
-                );
-                payload.insert(
-                    "consensus_fingerprint".to_string(),
-                    norito::json::Value::String("0x0000bad".to_string()),
-                );
-                payload
-            }))
-            .expect("construct stale handshake payload"),
-        ));
-        let mut manifest = GenesisBuilder::new_without_executor(chain, ".")
-            .build_raw()
-            .with_consensus_meta();
-        let mut parameters = Parameters::default();
-        parameters.set_parameter(stale_param);
-        manifest
-            .transactions
-            .first_mut()
-            .expect("missing manifest transaction")
-            .parameters = Some(parameters);
-
-        let mut found = Vec::new();
-        for instr in manifest.parse()?.into_iter().flatten() {
-            if let Some(set_param) = instr.as_any().downcast_ref::<SetParameter>()
-                && let Parameter::Custom(custom) = set_param.inner()
-                && custom.id() == &consensus_metadata::handshake_meta_id()
-                && let Ok(payload) = custom
-                    .payload()
-                    .try_into_any_norito::<norito::json::Value>()
-            {
-                if let Some(fingerprint) =
-                    payload
-                        .get("consensus_fingerprint")
-                        .and_then(|value: &norito::json::Value| {
-                            value.as_str().map(std::string::ToString::to_string)
-                        })
-                {
-                    found.push(fingerprint);
-                }
-            }
-        }
+        let found = parsed_consensus_handshake_fingerprints(manifest)?;
         assert_eq!(found.len(), 1);
         assert_eq!(found[0], expected_fingerprint);
         Ok(())
@@ -6503,75 +6237,16 @@ mod tests {
     #[test]
     fn parse_recomputes_explicit_consensus_handshake_metadata() -> Result<()> {
         init_instruction_registry();
-        let chain = ChainId::from("test-consensus-meta-preserve-valid");
-        let mut manifest = GenesisBuilder::new_without_executor(chain, ".")
-            .build_raw()
-            .with_consensus_meta();
+        let mut manifest = consensus_manifest(ChainId::from("test-consensus-meta-preserve-valid"));
         manifest.consensus_mode = SumeragiConsensusMode::Permissioned;
         manifest.wire_protocol_version = 7;
-        let expected_fingerprint = manifest
-            .clone()
-            .with_consensus_meta()
-            .consensus_fingerprint
-            .expect("consensus fingerprint expected")
-            .to_string();
-        let explicit_param = Parameter::Custom(CustomParameter::new(
-            consensus_metadata::handshake_meta_id(),
-            Json::from_norito_value_ref(&norito::json::Value::Object({
-                let mut payload = norito::json::Map::new();
-                payload.insert(
-                    "mode".to_string(),
-                    norito::json::Value::String("Permissioned".to_string()),
-                );
-                payload.insert(
-                    "wire_protocol_version".to_string(),
-                    norito::json::to_value(&7u32).expect("serialize protocol version"),
-                );
-                payload.insert(
-                    "consensus_fingerprint".to_string(),
-                    norito::json::Value::String(expected_fingerprint.clone()),
-                );
-                payload
-            }))
-            .expect("construct handshake payload"),
-        ));
-        manifest
-            .transactions
-            .first_mut()
-            .expect("missing manifest transaction")
-            .instructions
-            .push(InstructionBox::from(SetParameter::new(explicit_param)));
+        let expected_fingerprint = recomputed_consensus_fingerprint_string(&manifest);
+        let explicit_param =
+            consensus_handshake_parameter("Permissioned", 7, expected_fingerprint.as_str());
+        append_consensus_handshake_parameter(&mut manifest, explicit_param);
 
-        let mut found = Vec::new();
-        for instr in manifest.parse()?.into_iter().flatten() {
-            if let Some(set_param) = instr.as_any().downcast_ref::<SetParameter>()
-                && let Parameter::Custom(custom) = set_param.inner()
-                && custom.id() == &consensus_metadata::handshake_meta_id()
-                && let Ok(payload) = custom
-                    .payload()
-                    .try_into_any_norito::<norito::json::Value>()
-            {
-                found.push(payload);
-            }
-        }
-        assert_eq!(found.len(), 1);
-        let payload = found.remove(0);
-        assert_eq!(
-            payload.get("mode").and_then(norito::json::Value::as_str),
-            Some("Permissioned")
-        );
-        assert_eq!(
-            payload
-                .get("wire_protocol_version")
-                .and_then(norito::json::Value::as_u64),
-            Some(u64::from(CONSENSUS_PROTOCOL_VERSION))
-        );
-        assert_eq!(
-            payload
-                .get("consensus_fingerprint")
-                .and_then(norito::json::Value::as_str),
-            Some(expected_fingerprint.as_str())
-        );
+        let found = parsed_consensus_handshake_payloads(manifest)?;
+        assert_recomputed_consensus_handshake_payload(found, expected_fingerprint.as_str());
         Ok(())
     }
 
@@ -6580,55 +6255,14 @@ mod tests {
     {
         init_instruction_registry();
         let chain = ChainId::from("test-consensus-meta-preserve-external-fingerprint");
-        let mut manifest = GenesisBuilder::new_without_executor(chain, ".")
-            .build_raw()
-            .with_consensus_meta();
-        let expected_fingerprint = manifest
-            .consensus_fingerprint
-            .clone()
-            .expect("consensus fingerprint expected")
-            .to_string();
+        let mut manifest = consensus_manifest(chain);
+        let expected_fingerprint = consensus_fingerprint_string(&manifest);
         let external_fingerprint =
             "0x1111111111111111111111111111111111111111111111111111111111111111";
-        let explicit_param = Parameter::Custom(CustomParameter::new(
-            consensus_metadata::handshake_meta_id(),
-            Json::from_norito_value_ref(&norito::json::Value::Object({
-                let mut payload = norito::json::Map::new();
-                payload.insert(
-                    "mode".to_string(),
-                    norito::json::Value::String("Npos".to_string()),
-                );
-                payload.insert(
-                    "wire_protocol_version".to_string(),
-                    norito::json::to_value(&1u32).expect("serialize protocol version"),
-                );
-                payload.insert(
-                    "consensus_fingerprint".to_string(),
-                    norito::json::Value::String(external_fingerprint.to_string()),
-                );
-                payload
-            }))
-            .expect("construct handshake payload"),
-        ));
-        manifest
-            .transactions
-            .first_mut()
-            .expect("missing manifest transaction")
-            .instructions
-            .push(InstructionBox::from(SetParameter::new(explicit_param)));
+        let explicit_param = consensus_handshake_parameter("Npos", 1, external_fingerprint);
+        append_consensus_handshake_parameter(&mut manifest, explicit_param);
 
-        let mut found = Vec::new();
-        for instr in manifest.parse()?.into_iter().flatten() {
-            if let Some(set_param) = instr.as_any().downcast_ref::<SetParameter>()
-                && let Parameter::Custom(custom) = set_param.inner()
-                && custom.id() == &consensus_metadata::handshake_meta_id()
-                && let Ok(payload) = custom
-                    .payload()
-                    .try_into_any_norito::<norito::json::Value>()
-            {
-                found.push(payload);
-            }
-        }
+        let mut found = parsed_consensus_handshake_payloads(manifest)?;
         assert_eq!(found.len(), 1);
         let payload = found.remove(0);
         assert_eq!(
@@ -6649,76 +6283,17 @@ mod tests {
     #[test]
     fn parse_recomputes_explicit_consensus_handshake_metadata_in_parameters() -> Result<()> {
         init_instruction_registry();
-        let chain = ChainId::from("test-consensus-meta-preserve-valid-params");
-        let mut manifest = GenesisBuilder::new_without_executor(chain, ".")
-            .build_raw()
-            .with_consensus_meta();
+        let mut manifest =
+            consensus_manifest(ChainId::from("test-consensus-meta-preserve-valid-params"));
         manifest.consensus_mode = SumeragiConsensusMode::Permissioned;
         manifest.wire_protocol_version = 7;
-        let expected_fingerprint = manifest
-            .clone()
-            .with_consensus_meta()
-            .consensus_fingerprint
-            .expect("consensus fingerprint expected")
-            .to_string();
-        let explicit_param = Parameter::Custom(CustomParameter::new(
-            consensus_metadata::handshake_meta_id(),
-            Json::from_norito_value_ref(&norito::json::Value::Object({
-                let mut payload = norito::json::Map::new();
-                payload.insert(
-                    "mode".to_string(),
-                    norito::json::Value::String("Permissioned".to_string()),
-                );
-                payload.insert(
-                    "wire_protocol_version".to_string(),
-                    norito::json::to_value(&7u32).expect("serialize protocol version"),
-                );
-                payload.insert(
-                    "consensus_fingerprint".to_string(),
-                    norito::json::Value::String(expected_fingerprint.clone()),
-                );
-                payload
-            }))
-            .expect("construct handshake payload"),
-        ));
-        let mut parameters = Parameters::default();
-        parameters.set_parameter(explicit_param);
-        manifest
-            .transactions
-            .first_mut()
-            .expect("missing manifest transaction")
-            .parameters = Some(parameters);
+        let expected_fingerprint = recomputed_consensus_fingerprint_string(&manifest);
+        let explicit_param =
+            consensus_handshake_parameter("Permissioned", 7, expected_fingerprint.as_str());
+        set_consensus_handshake_parameter_block(&mut manifest, explicit_param);
 
-        let mut found = Vec::new();
-        for instr in manifest.parse()?.into_iter().flatten() {
-            if let Some(set_param) = instr.as_any().downcast_ref::<SetParameter>()
-                && let Parameter::Custom(custom) = set_param.inner()
-                && custom.id() == &consensus_metadata::handshake_meta_id()
-                && let Ok(payload) = custom
-                    .payload()
-                    .try_into_any_norito::<norito::json::Value>()
-            {
-                found.push(payload);
-            }
-        }
-        assert_eq!(found.len(), 1);
-        let payload = found.remove(0);
-        assert_eq!(
-            payload.get("mode").and_then(norito::json::Value::as_str),
-            Some("Permissioned")
-        );
-        assert_eq!(
-            payload
-                .get("wire_protocol_version")
-                .and_then(norito::json::Value::as_u64),
-            Some(u64::from(CONSENSUS_PROTOCOL_VERSION))
-        );
-        assert_eq!(
-            payload
-                .get("consensus_fingerprint")
-                .and_then(norito::json::Value::as_str),
-            Some(expected_fingerprint.as_str())
-        );
+        let found = parsed_consensus_handshake_payloads(manifest)?;
+        assert_recomputed_consensus_handshake_payload(found, expected_fingerprint.as_str());
         Ok(())
     }
 
@@ -6726,9 +6301,7 @@ mod tests {
     fn parse_injects_confidential_registry_root() -> Result<()> {
         init_instruction_registry();
         let chain = ChainId::from("test-confidential-meta");
-        let manifest = GenesisBuilder::new_without_executor(chain, ".")
-            .build_raw()
-            .with_consensus_meta();
+        let manifest = consensus_manifest(chain);
         let batches = manifest.parse()?;
         let mut found = false;
         for instr in batches.into_iter().flatten() {
@@ -6757,9 +6330,7 @@ mod tests {
     fn parse_injects_crypto_manifest_metadata() -> Result<()> {
         init_instruction_registry();
         let chain = ChainId::from("test-crypto-meta");
-        let manifest = GenesisBuilder::new_without_executor(chain, ".")
-            .build_raw()
-            .with_consensus_meta();
+        let manifest = consensus_manifest(chain);
         let expected_crypto = manifest.crypto().clone();
         let batches = manifest.parse()?;
         let mut found = None;

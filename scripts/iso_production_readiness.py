@@ -4131,8 +4131,8 @@ def _parse_timestamp(raw: str, label: str) -> dt.datetime:
         raise ReadinessError(f"{label} must include a timezone")
     if CANONICAL_TIMESTAMP_RE.fullmatch(raw) is None or raw.endswith("-00:00"):
         raise ReadinessError(f"{label} must use a canonical ISO 8601 timestamp")
-    parsed_utc = parsed.astimezone(dt.UTC)
-    if parsed_utc > dt.datetime.now(dt.UTC):
+    parsed_utc = parsed.astimezone(dt.timezone.utc)
+    if parsed_utc > dt.datetime.now(dt.timezone.utc):
         raise ReadinessError(f"{label} must not be in the future")
     return parsed_utc
 
@@ -4463,7 +4463,7 @@ def _block_if_stale(
     path: Path,
     blockers: list[dict[str, Any]],
 ) -> None:
-    cutoff = dt.datetime.now(dt.UTC) - dt.timedelta(days=max_age_days)
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=max_age_days)
     if timestamp < cutoff:
         _blocker(
             blockers,
@@ -4474,7 +4474,7 @@ def _block_if_stale(
 
 
 def _timestamp_is_stale_for_budget(timestamp: dt.datetime, *, max_age_days: int) -> bool:
-    cutoff = dt.datetime.now(dt.UTC) - dt.timedelta(days=max_age_days)
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=max_age_days)
     return timestamp < cutoff
 
 
@@ -10550,7 +10550,7 @@ def run(args: argparse.Namespace) -> int:
     )
     output: dict[str, Any] = {
         "version": READINESS_VERSION,
-        "checked_at": dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat(),
+        "checked_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
         "ok": not canonical_blockers,
         "blockers": canonical_blockers,
         "warnings": canonical_warnings,

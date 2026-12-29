@@ -2512,6 +2512,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "reference-api")]
     #[test]
     fn reference_production_verifier_emits_acceptance_only_with_governed_admission() {
         let fixture = fixture();

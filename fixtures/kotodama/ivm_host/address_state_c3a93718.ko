@@ -1,0 +1,18 @@
+
+            seiyaku AddressState {
+                state bytes Stored;
+
+                hajimari() {
+                    Stored = b"";
+                }
+
+                kotoage fn capture() -> int authorize("WriteState") {
+                    Stored = context::seiyaku_address();
+                    return 1;
+                }
+
+                view fn read() -> bytes {
+                    return Stored;
+                }
+            }
+        

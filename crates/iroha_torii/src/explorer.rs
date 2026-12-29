@@ -2016,7 +2016,7 @@ mod tests {
         transaction::{
             error::TransactionRejectionReason,
             executable::{ContractInvocation, Executable},
-            signed::{TransactionBuilder, TransactionResultInner},
+            signed::{SignedTransaction, TransactionBuilder, TransactionResultInner},
         },
         trigger::DataTriggerSequence,
     };
@@ -2025,6 +2025,43 @@ mod tests {
     use nonzero_ext::nonzero;
 
     use super::*;
+
+    fn asset_definition_id(name: &str) -> AssetDefinitionId {
+        iroha_data_model::asset::AssetDefinitionId::new(
+            DomainId::try_new("wonderland", "universal").unwrap(),
+            name.parse().unwrap(),
+        )
+    }
+
+    fn empty_transaction() -> SignedTransaction {
+        let chain: ChainId = "test-chain".parse().expect("valid chain id");
+        TransactionBuilder::new(
+            chain,
+            ALICE_ID.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions(iter::empty::<iroha_data_model::isi::InstructionBox>())
+        .sign(ALICE_KEYPAIR.private_key())
+    }
+
+    fn add_signatory_instruction() -> InstructionBox {
+        iroha_data_model::isi::AddSignatory::new(
+            ALICE_ID.clone(),
+            ALICE_KEYPAIR.public_key().clone(),
+        )
+        .into()
+    }
+
+    fn instruction_transaction(instruction: InstructionBox) -> SignedTransaction {
+        let chain: ChainId = "test-chain".parse().expect("chain id");
+        TransactionBuilder::new(
+            chain,
+            ALICE_ID.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions(core::iter::once(instruction))
+        .sign(ALICE_KEYPAIR.private_key())
+    }
 
     #[test]
     fn instruction_kind_filter_accepts_kagemusha_camelcase_and_snake_case() {
@@ -2158,10 +2195,7 @@ mod tests {
 
     #[test]
     fn asset_definition_dto_contains_metadata() {
-        let def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
+        let def_id = asset_definition_id("rose");
         let mut definition = {
             let __asset_definition_id = def_id.clone();
             iroha_data_model::asset::definition::AssetDefinition::numeric(
@@ -2189,10 +2223,7 @@ mod tests {
 
     #[test]
     fn asset_dto_formats_value() {
-        let def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
+        let def_id = asset_definition_id("rose");
         let asset_id = AssetId::new(def_id, ALICE_ID.clone());
         let value = Owned::new(Quantity::from(42u32));
         let entry = Ref::new(&asset_id, &value);
@@ -2228,14 +2259,7 @@ mod tests {
 
     #[test]
     fn block_dto_counts_rejections() {
-        let chain: ChainId = "test-chain".parse().expect("valid chain id");
-        let tx = TransactionBuilder::new(
-            chain,
-            ALICE_ID.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions(iter::empty::<iroha_data_model::isi::InstructionBox>())
-        .sign(ALICE_KEYPAIR.private_key());
+        let tx = empty_transaction();
         let header = BlockHeader::new(nonzero!(3_u64), None, None, None, 1_700_000_000_000, 0);
         let mut builder = BlockBuilder::new(header);
         builder.push_transaction(tx);
@@ -2359,14 +2383,7 @@ mod tests {
 
     #[test]
     fn transaction_summary_reflects_status() {
-        let chain: ChainId = "test-chain".parse().expect("valid chain id");
-        let tx = TransactionBuilder::new(
-            chain,
-            ALICE_ID.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions(iter::empty::<iroha_data_model::isi::InstructionBox>())
-        .sign(ALICE_KEYPAIR.private_key());
+        let tx = empty_transaction();
         let result = TransactionResult::new(Ok(DataTriggerSequence::default()));
         let dto = transaction_summary_dto(&tx, 5, &result);
         assert_eq!(dto.block, 5);
@@ -2434,14 +2451,7 @@ mod tests {
 
     #[test]
     fn transaction_detail_includes_repetition_error_context_in_message() {
-        let chain: ChainId = "test-chain".parse().expect("valid chain id");
-        let tx = TransactionBuilder::new(
-            chain,
-            ALICE_ID.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions(iter::empty::<iroha_data_model::isi::InstructionBox>())
-        .sign(ALICE_KEYPAIR.private_key());
+        let tx = empty_transaction();
         let rejection = TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(
             isi::error::InstructionExecutionError::Repetition(isi::error::RepetitionError {
                 instruction: isi::InstructionType::Register,
@@ -2521,10 +2531,7 @@ mod tests {
 
     #[test]
     fn accounts_page_filters_by_domain_and_definition() {
-        let def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
+        let def_id = asset_definition_id("rose");
         let mut aggregates = ExplorerAggregates::default();
         aggregates.account_counters.insert(
             ALICE_ID.clone(),
@@ -2590,54 +2597,30 @@ mod tests {
 
     #[test]
     fn assets_page_filters_by_owner_and_definition() {
-        let rose_def: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let lily_def: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "lily".parse().unwrap(),
-        );
+        let rose_def = asset_definition_id("rose");
+        let lily_def = asset_definition_id("lily");
         let alice_asset_id = AssetId::new(rose_def.clone(), ALICE_ID.clone());
         let bob_asset_id = AssetId::new(lily_def.clone(), BOB_ID.clone());
         let alice_value = Owned::new(Quantity::from(10u32));
         let bob_value = Owned::new(Quantity::from(5u32));
+        let assets = [
+            Ref::new(&alice_asset_id, &alice_value),
+            Ref::new(&bob_asset_id, &bob_value),
+        ];
 
-        let owned_page = assets_page(
-            vec![
-                Ref::new(&alice_asset_id, &alice_value),
-                Ref::new(&bob_asset_id, &bob_value),
-            ],
-            Some(&*ALICE_ID),
-            None,
-            None,
-            1,
-            10,
-        );
+        let owned_page = assets_page(assets.iter().cloned(), Some(&*ALICE_ID), None, None, 1, 10);
         assert_eq!(owned_page.items.len(), 1);
         assert_eq!(owned_page.items[0].id, alice_asset_id.to_string());
 
-        let definition_page = assets_page(
-            vec![
-                Ref::new(&alice_asset_id, &alice_value),
-                Ref::new(&bob_asset_id, &bob_value),
-            ],
-            None,
-            Some(&lily_def),
-            None,
-            1,
-            10,
-        );
+        let definition_page =
+            assets_page(assets.iter().cloned(), None, Some(&lily_def), None, 1, 10);
         assert_eq!(definition_page.items.len(), 1);
         assert_eq!(definition_page.items[0].id, bob_asset_id.to_string());
     }
 
     #[test]
     fn assets_page_filters_by_asset_id() {
-        let rose_def: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
+        let rose_def = asset_definition_id("rose");
         let alice_asset_id = AssetId::new(rose_def.clone(), ALICE_ID.clone());
         let bob_asset_id = AssetId::new(rose_def, BOB_ID.clone());
         let alice_value = Owned::new(Quantity::from(10u32));
@@ -2677,31 +2660,17 @@ mod tests {
             content: Metadata::default(),
             owned_by: BOB_ID.clone(),
         });
+        let nfts = [
+            Ref::new(&nft_alpha, &alpha_value),
+            Ref::new(&nft_beta, &beta_value),
+        ];
 
-        let owner_page = nfts_page(
-            vec![
-                Ref::new(&nft_alpha, &alpha_value),
-                Ref::new(&nft_beta, &beta_value),
-            ],
-            Some(&*ALICE_ID),
-            None,
-            1,
-            10,
-        );
+        let owner_page = nfts_page(nfts.iter().cloned(), Some(&*ALICE_ID), None, 1, 10);
         assert_eq!(owner_page.items.len(), 1);
         assert_eq!(owner_page.items[0].id, nft_alpha.to_string());
 
         let domain_filter = nft_beta.domain().clone();
-        let domain_page = nfts_page(
-            vec![
-                Ref::new(&nft_alpha, &alpha_value),
-                Ref::new(&nft_beta, &beta_value),
-            ],
-            None,
-            Some(&domain_filter),
-            1,
-            10,
-        );
+        let domain_page = nfts_page(nfts.iter().cloned(), None, Some(&domain_filter), 1, 10);
         assert_eq!(domain_page.items.len(), 1);
         assert_eq!(domain_page.items[0].id, nft_beta.to_string());
     }
@@ -2759,17 +2728,12 @@ mod tests {
             is_frozen: true,
             held_quantity: "2".parse().unwrap(),
         });
+        let rwas = [
+            Ref::new(&rwa_alpha, &alpha_value),
+            Ref::new(&rwa_beta, &beta_value),
+        ];
 
-        let owner_page = rwas_page(
-            vec![
-                Ref::new(&rwa_alpha, &alpha_value),
-                Ref::new(&rwa_beta, &beta_value),
-            ],
-            Some(&*ALICE_ID),
-            None,
-            1,
-            10,
-        );
+        let owner_page = rwas_page(rwas.iter().cloned(), Some(&*ALICE_ID), None, 1, 10);
         assert_eq!(owner_page.items.len(), 1);
         assert_eq!(owner_page.items[0].id, rwa_alpha.to_string());
         assert_eq!(owner_page.items[0].parents.len(), 1);
@@ -2780,16 +2744,7 @@ mod tests {
         assert_eq!(owner_page.items[0].parents[0].quantity, "4");
 
         let domain_filter = rwa_beta.domain().clone();
-        let domain_page = rwas_page(
-            vec![
-                Ref::new(&rwa_alpha, &alpha_value),
-                Ref::new(&rwa_beta, &beta_value),
-            ],
-            None,
-            Some(&domain_filter),
-            1,
-            10,
-        );
+        let domain_page = rwas_page(rwas.iter().cloned(), None, Some(&domain_filter), 1, 10);
         assert_eq!(domain_page.items.len(), 1);
         assert_eq!(domain_page.items[0].id, rwa_beta.to_string());
         assert_eq!(domain_page.items[0].held_quantity, "2");
@@ -2807,10 +2762,7 @@ mod tests {
             ExplorerInstructionKind::Register
         );
 
-        let asset_def: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
+        let asset_def = asset_definition_id("rose");
         let asset_id = AssetId::new(asset_def.clone(), ALICE_ID.clone());
         let transfer = Transfer::asset_quantity(asset_id, 1u32, BOB_ID.clone());
         let transfer_box: InstructionBox = transfer.into();
@@ -2822,11 +2774,7 @@ mod tests {
 
     #[test]
     fn fallback_structured_payload_uses_wire_variant_for_unmapped_isi() {
-        let instruction: InstructionBox = iroha_data_model::isi::AddSignatory::new(
-            ALICE_ID.clone(),
-            ALICE_KEYPAIR.public_key().clone(),
-        )
-        .into();
+        let instruction = add_signatory_instruction();
         let kind = instruction_kind(&instruction);
         assert_eq!(kind, ExplorerInstructionKind::Custom);
 
@@ -2856,22 +2804,11 @@ mod tests {
 
     #[test]
     fn instruction_dto_uses_wire_variant_for_unmapped_isi_kind() {
-        let instruction: InstructionBox = iroha_data_model::isi::AddSignatory::new(
-            ALICE_ID.clone(),
-            ALICE_KEYPAIR.public_key().clone(),
-        )
-        .into();
+        let instruction = add_signatory_instruction();
         let kind = instruction_kind(&instruction);
         assert_eq!(kind, ExplorerInstructionKind::Custom);
 
-        let chain: ChainId = "test-chain".parse().expect("chain id");
-        let tx = TransactionBuilder::new(
-            chain,
-            ALICE_ID.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions(core::iter::once(instruction.clone()))
-        .sign(ALICE_KEYPAIR.private_key());
+        let tx = instruction_transaction(instruction.clone());
         let result = TransactionResult::new(Ok(DataTriggerSequence::default()));
         let dto = instruction_dto_with_kind(&tx, 7, &result, &instruction, kind, 0);
         assert_eq!(dto.kind, "AddSignatory");
@@ -3009,14 +2946,7 @@ mod tests {
             DomainId::try_new("index_test", "universal").expect("domain id"),
         ));
         let instruction = InstructionBox::from(register);
-        let chain: ChainId = "test-chain".parse().expect("chain id");
-        let tx = TransactionBuilder::new(
-            chain,
-            ALICE_ID.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions(core::iter::once(instruction.clone()))
-        .sign(ALICE_KEYPAIR.private_key());
+        let tx = instruction_transaction(instruction.clone());
         let result = TransactionResult::new(Ok(DataTriggerSequence::default()));
         let dto = instruction_dto_with_kind(
             &tx,

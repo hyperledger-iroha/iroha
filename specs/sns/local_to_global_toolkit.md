@@ -103,14 +103,18 @@ already powers SDK heuristics. Each entry contains:
 ## 5. Alerting & dashboards recap
 
 - **Grafana (`address_ingest`)**
-  - Panels: Local-8 detections (5m), Local-12 collision rate (5m), invalid ratio, top contexts.
-  - Data sources: `torii_address_local8_total`, `torii_address_local8_domain_total`, `torii_address_collision_total`, `torii_address_collision_domain_total`, `torii_address_invalid_total`.
+  - Panels: Local-12 traffic and collision rates, invalid ratio, domain-kind mix,
+    and top contexts/reasons.
+  - Data sources: `torii_address_domain_total`,
+    `torii_address_collision_total`, `torii_address_collision_domain_total`,
+    and `torii_address_invalid_total`.
 - **Alertmanager**
-  - `AddressLocal8Resurgence` — pages on any Local-8 increment (treat as release blocker).
   - `AddressLocal12Collision` — pages when two Local-12 labels collide; pause manifest promotions until governance approves the fix.
+  - `AddressLocal12Traffic` — pages while production surfaces still receive
+    Local-12 selectors; migrate the offending client before rollout.
   - `AddressInvalidRatioSlo` — warns when invalid i105 submissions exceed the 0.1 % budget for ten minutes.
 
-Both alerts reference the address manifest runbook for escalation. Treat any
+These alerts reference the address manifest runbook for escalation. Treat any
 non-zero Local selector signal as a release blocker until remediation is shipped.
 
 ## 6. Evidence bundle checklist
@@ -118,7 +122,8 @@ non-zero Local selector signal as a release blocker until remediation is shipped
 Include the following in your Local → Global migration evidence:
 
 - `audit.json` + `normalized.txt` artefacts from the toolkit script.
-- Dashboard screenshot showing zero Local-8 usage and zero Local-12 collisions for ≥30 days.
+- Dashboard screenshot showing zero Local-12 traffic/collisions and a compliant
+  invalid-address ratio for ≥30 days.
 - Copy of the operator notification / release note snippet announcing the change.
 - Link to the change ticket where manifests/configs were updated.
 

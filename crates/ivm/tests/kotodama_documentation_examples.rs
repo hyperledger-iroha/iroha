@@ -5,7 +5,8 @@ use std::{
     str::FromStr,
 };
 
-use iroha_crypto::PublicKey;
+use crate::common;
+use common::account;
 use iroha_primitives::numeric::Quantity;
 use ivm::{
     IVM, KotodamaCompiler, VMError,
@@ -17,7 +18,6 @@ use ivm::{
     },
     syscalls,
 };
-mod common;
 
 fn repository_root() -> PathBuf {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -117,12 +117,6 @@ where
         .downcast_mut::<WsvHost>()
         .expect("documentation examples use WsvHost");
     check(host_ref);
-}
-
-fn account(domain: &str, public_key: &str) -> AccountId {
-    let _domain = iroha_data_model::DomainId::try_new(domain, "universal").expect("domain id");
-    let public_key: PublicKey = public_key.parse().expect("public key");
-    AccountId::new(public_key)
 }
 
 const ACCOUNT_A_LITERAL: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";

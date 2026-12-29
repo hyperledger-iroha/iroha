@@ -15,10 +15,15 @@ use soranet_relay::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
-#[test]
-fn vpn_adapter_records_ingress_and_egress() {
+fn vpn_metrics() -> Arc<Metrics> {
     let metrics = Arc::new(Metrics::new());
     metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    metrics
+}
+
+#[test]
+fn vpn_adapter_records_ingress_and_egress() {
+    let metrics = vpn_metrics();
     let session = VpnSession::from_parts(Arc::clone(&metrics));
     let overlay = VpnOverlay::from_config(Default::default());
     let adapter = VpnAdapter::new(session, overlay);
@@ -44,8 +49,7 @@ fn vpn_adapter_records_ingress_and_egress() {
 
 #[test]
 fn overlay_creates_adapter_and_increments_sessions() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let metrics = vpn_metrics();
     let overlay = VpnOverlay::from_config(VpnConfig {
         enabled: true,
         pacing_millis: 10,
@@ -75,8 +79,7 @@ fn overlay_creates_adapter_and_increments_sessions() {
 
 #[tokio::test]
 async fn overlay_creates_bridge_and_increments_sessions() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let metrics = vpn_metrics();
     let overlay = VpnOverlay::from_config(VpnConfig {
         enabled: true,
         ..Default::default()
@@ -113,8 +116,7 @@ async fn overlay_creates_bridge_and_increments_sessions() {
 
 #[test]
 fn adapter_parses_and_accounts_frames() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let metrics = vpn_metrics();
     let overlay = VpnOverlay::from_config(VpnConfig {
         enabled: true,
         padding_budget_ms: 5,
@@ -164,8 +166,7 @@ fn adapter_parses_and_accounts_frames() {
 
 #[tokio::test]
 async fn adapter_tracks_control_frames_separately() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let metrics = vpn_metrics();
     let overlay = VpnOverlay::from_config(Default::default());
     let adapter = overlay.start_adapter(Arc::clone(&metrics));
     let padding_budget_ms = overlay.config().padding_budget_ms;
@@ -241,8 +242,7 @@ async fn adapter_tracks_control_frames_separately() {
 
 #[test]
 fn adapter_counts_frame_only_hooks() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let metrics = vpn_metrics();
     let overlay = VpnOverlay::from_config(Default::default());
     let adapter = overlay.start_adapter(Arc::clone(&metrics));
 
@@ -269,8 +269,7 @@ fn adapter_counts_frame_only_hooks() {
 
 #[test]
 fn adapter_encodes_egress_cell() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let metrics = vpn_metrics();
     let overlay = VpnOverlay::from_config(Default::default());
     let adapter = overlay.start_adapter(Arc::clone(&metrics));
 
@@ -311,8 +310,7 @@ fn adapter_encodes_egress_cell() {
 
 #[test]
 fn session_can_emit_receipt_with_cover_bytes() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let metrics = vpn_metrics();
     let overlay = VpnOverlay::from_config(VpnConfig {
         enabled: true,
         padding_budget_ms: 5,
@@ -381,8 +379,7 @@ fn session_can_emit_receipt_with_cover_bytes() {
 
 #[test]
 fn adapter_emits_receipt() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let metrics = vpn_metrics();
     let overlay = VpnOverlay::from_config(VpnConfig {
         enabled: true,
         ..Default::default()
@@ -419,8 +416,7 @@ fn adapter_emits_receipt() {
 
 #[test]
 fn overlay_binds_session_receipt_metadata() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let metrics = vpn_metrics();
     let mut cfg = VpnConfig {
         enabled: true,
         exit_class: "high-security".to_string(),
@@ -439,8 +435,7 @@ fn overlay_binds_session_receipt_metadata() {
 
 #[test]
 fn adapter_encapsulates_data_cell() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let metrics = vpn_metrics();
     let overlay = VpnOverlay::from_config(Default::default());
     let adapter = overlay.start_adapter(Arc::clone(&metrics));
 
@@ -472,8 +467,7 @@ fn adapter_encapsulates_data_cell() {
 
 #[tokio::test]
 async fn adapter_stream_round_trip_records_metrics() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let metrics = vpn_metrics();
     let overlay = VpnOverlay::from_config(VpnConfig {
         enabled: true,
         ..VpnConfig::default()
@@ -527,8 +521,7 @@ async fn adapter_stream_round_trip_records_metrics() {
 
 #[tokio::test]
 async fn adapter_rejects_truncated_ingress_frame() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let metrics = vpn_metrics();
     let overlay = VpnOverlay::from_config(VpnConfig {
         enabled: true,
         ..VpnConfig::default()
@@ -576,8 +569,7 @@ async fn adapter_rejects_truncated_ingress_frame() {
 
 #[tokio::test]
 async fn adapter_sends_data_frames_with_accounting() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let metrics = vpn_metrics();
     let overlay = VpnOverlay::from_config(Default::default());
     let adapter = overlay.start_adapter(Arc::clone(&metrics));
     let flow = VpnFlowLabelV1::from_u32(9).expect("flow");
@@ -620,8 +612,7 @@ async fn adapter_sends_data_frames_with_accounting() {
 
 #[tokio::test]
 async fn adapter_paces_data_frames_and_cover() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let metrics = vpn_metrics();
     let overlay = VpnOverlay::from_config(VpnConfig {
         enabled: true,
         cover: VpnCoverTrafficConfig {
@@ -699,8 +690,7 @@ async fn adapter_paces_data_frames_and_cover() {
 
 #[tokio::test]
 async fn bridge_sends_data_without_cover() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let metrics = vpn_metrics();
     let overlay = VpnOverlay::from_config(VpnConfig {
         enabled: true,
         cover: VpnCoverTrafficConfig {
@@ -748,8 +738,7 @@ async fn bridge_sends_data_without_cover() {
 
 #[tokio::test]
 async fn bridge_injects_cover_when_enabled() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let metrics = vpn_metrics();
     let overlay = VpnOverlay::from_config(VpnConfig {
         enabled: true,
         cover: VpnCoverTrafficConfig {
@@ -820,8 +809,7 @@ async fn bridge_injects_cover_when_enabled() {
 
 #[tokio::test]
 async fn relay_metrics_cover_and_data_end_to_end() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let metrics = vpn_metrics();
     let overlay = VpnOverlay::from_config(VpnConfig {
         enabled: true,
         cover: VpnCoverTrafficConfig {
@@ -925,8 +913,7 @@ async fn relay_metrics_cover_and_data_end_to_end() {
 
 #[tokio::test]
 async fn bridge_fragments_large_payload() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let metrics = vpn_metrics();
     let overlay = VpnOverlay::from_config(VpnConfig {
         enabled: true,
         cover: VpnCoverTrafficConfig {
@@ -968,8 +955,7 @@ async fn bridge_fragments_large_payload() {
 
 #[tokio::test]
 async fn bridge_pumps_tun_to_vpn() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let metrics = vpn_metrics();
     let overlay = VpnOverlay::from_config(VpnConfig {
         enabled: true,
         cover: VpnCoverTrafficConfig {
@@ -1011,8 +997,7 @@ async fn bridge_pumps_tun_to_vpn() {
 
 #[tokio::test]
 async fn bridge_forwards_vpn_to_tun() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let metrics = vpn_metrics();
     let overlay = VpnOverlay::from_config(VpnConfig {
         enabled: true,
         ..Default::default()
@@ -1072,8 +1057,7 @@ async fn bridge_forwards_vpn_to_tun() {
 
 #[tokio::test]
 async fn bridge_drops_cover_frames_on_tun_forward() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let metrics = vpn_metrics();
     let overlay = VpnOverlay::from_config(VpnConfig {
         enabled: true,
         ..Default::default()
@@ -1136,10 +1120,8 @@ async fn bridge_drops_cover_frames_on_tun_forward() {
 
 #[tokio::test]
 async fn bridge_and_adapter_end_to_end_record_metrics() {
-    let entry_metrics = Arc::new(Metrics::new());
-    entry_metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-    let exit_metrics = Arc::new(Metrics::new());
-    exit_metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
+    let entry_metrics = vpn_metrics();
+    let exit_metrics = vpn_metrics();
 
     let make_cfg = || VpnConfig {
         enabled: true,

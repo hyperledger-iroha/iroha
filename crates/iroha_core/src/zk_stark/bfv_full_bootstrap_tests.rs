@@ -212,7 +212,7 @@
         let archive_bytes =
             iroha_crypto::bfv_full_bootstrap_release_audit_archive_bytes_v1(&archive_body)
                 .expect("sample external-review archive bytes");
-        iroha_crypto::bfv_full_bootstrap_release_audit_external_review_package_and_digest_v1(
+        let built = iroha_crypto::build_bfv_full_bootstrap_release_audit_package_v1(
             params,
             material,
             artifacts,
@@ -221,7 +221,8 @@
             "sora-zk-audit-wg-2026",
             reviewer_key_pair.private_key(),
         )
-        .expect("sample external-review full-bootstrap release audit package and digest")
+        .expect("sample external-review full-bootstrap release audit package and digest");
+        (built.package, built.digests.package_digest)
     }
 
     fn bfv_full_bootstrap_stark_test_prover_input_material_for_slot(

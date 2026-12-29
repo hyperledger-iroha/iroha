@@ -13,6 +13,7 @@ use fastpq_prover::{
     gadgets::transfer::attach_transfer_smt_witnesses, try_hash_bn254_poseidon_word_batches,
     try_submit_bn254_poseidon_word_batches,
 };
+pub use fastpq_prover::{ENTRY_HASH_METADATA_KEY, FASTPQ_CANONICAL_PARAMETER_SET};
 #[cfg(test)]
 use iroha_config::parameters::actual::FastpqExecutionMode;
 use iroha_config::parameters::actual::{Fastpq, FastpqPoseidonMode};
@@ -37,13 +38,8 @@ use thiserror::Error;
 const AUTHORITY_DIGEST_DOMAIN: &[u8] = b"iroha:fastpq:v1:authority|";
 const TX_SET_HASH_DOMAIN: &[u8] = b"fastpq:v1:tx_set";
 const PERMISSION_TABLE_NODE_DOMAIN: &[u8] = b"fastpq:v1:poseidon_node";
-/// Metadata key storing the originating entry hash for a batch.
-pub const ENTRY_HASH_METADATA_KEY: &str = "entry_hash";
 /// Metadata key storing the transcript count embedded in a batch.
 pub const TRANSCRIPT_COUNT_METADATA_KEY: &str = "transcript_count";
-
-/// Canonical FASTPQ parameter name used across the host and CLI helpers.
-pub const FASTPQ_CANONICAL_PARAMETER_SET: &str = "fastpq-lane-balanced";
 const DIGEST_FINALIZE_PARALLEL_THRESHOLD: usize = 32;
 const DIGEST_FINALIZE_GPU_THRESHOLD: usize = 64;
 const POSEIDON_DIGEST_WORDS_PER_TRANSCRIPT_HINT: usize = 24;
@@ -970,17 +966,8 @@ fn encode_numeric_le(value: &Quantity, target_scale: u32) -> Result<Vec<u8>, Tra
 pub fn batches_from_exec_witness(
     witness: &ExecWitness,
 ) -> Result<Vec<TransitionBatch>, TranscriptBatchError> {
-    if !witness.fastpq_batches.is_empty() {
-        return Ok(witness
-            .fastpq_batches
-            .iter()
-            .map(transition_batch_from_dto)
-            .collect());
-    }
-    if witness.fastpq_transcripts.is_empty() {
-        return Ok(Vec::new());
-    }
-    Err(TranscriptBatchError::MissingFastpqBatches)
+    fastpq_prover::batches_from_exec_witness(witness)
+        .map_err(|_| TranscriptBatchError::MissingFastpqBatches)
 }
 
 /// Convert transcript bundles into FASTPQ batches, preserving execution order.

@@ -51,8 +51,7 @@ use iroha_torii::{MaybeTelemetry, OnlinePeersProvider, Torii, json_entry, json_o
 use mv::storage::StorageReadOnly;
 use tower::ServiceExt as _;
 
-#[path = "fixtures.rs"]
-mod fixtures;
+use crate::fixtures;
 
 struct SubscriptionHarness {
     app: axum::Router,

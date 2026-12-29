@@ -974,6 +974,42 @@ mod tests {
         }
     }
 
+    fn unstarted_network_with_guard() -> (Network, SerialGuard) {
+        let guard = serial_guard();
+        let network = NetworkBuilder::new()
+            .with_auto_populated_trusted_peers()
+            .build();
+        (network, guard)
+    }
+
+    fn assert_serial_guard_held() {
+        let (limit, in_use) = network_permit_snapshot();
+        assert_eq!(limit, 1);
+        assert_eq!(in_use, 1);
+    }
+
+    fn assert_network_permits_released() {
+        let (_, in_use) = network_permit_snapshot();
+        assert_eq!(in_use, 0);
+    }
+
+    fn assert_trusted_peer_pops(network: &Network) {
+        let mut layers = network.config_layers();
+        let trusted = layers
+            .next()
+            .expect("trusted peers layer must be present")
+            .into_owned();
+        assert!(trusted.contains_key("trusted_peers"));
+        let pops = trusted
+            .get("trusted_peers_pop")
+            .and_then(TomlValue::as_array)
+            .expect("trusted_peers_pop array must be present");
+        assert!(
+            !pops.is_empty(),
+            "trusted_peers_pop should include at least one entry"
+        );
+    }
+
     #[test]
     fn detects_sandbox_messages() {
         assert!(is_sandbox_message("operation not permitted"));
@@ -1254,19 +1290,13 @@ mod tests {
         let _env_guard = lock_env_guard();
         let _build_guard = allow_reentrant_build_guard();
         let _override_guard = override_network_parallelism(Some(true), None);
-        let guard = serial_guard();
-        let network = NetworkBuilder::new()
-            .with_auto_populated_trusted_peers()
-            .build();
+        let (network, guard) = unstarted_network_with_guard();
         let serialized = SerializedNetwork::new(network, guard);
 
-        let (limit, in_use) = network_permit_snapshot();
-        assert_eq!(limit, 1);
-        assert_eq!(in_use, 1);
+        assert_serial_guard_held();
 
         drop(serialized);
-        let (_, in_use) = network_permit_snapshot();
-        assert_eq!(in_use, 0);
+        assert_network_permits_released();
     }
 
     #[test]
@@ -1290,19 +1320,13 @@ mod tests {
         let _env_guard = lock_env_guard();
         let _build_guard = allow_reentrant_build_guard();
         let _override_guard = override_network_parallelism(Some(true), None);
-        let guard = serial_guard();
-        let network = NetworkBuilder::new()
-            .with_auto_populated_trusted_peers()
-            .build();
+        let (network, guard) = unstarted_network_with_guard();
         let serialized = SerializedNetwork::new(network, guard);
 
-        let (limit, in_use) = network_permit_snapshot();
-        assert_eq!(limit, 1);
-        assert_eq!(in_use, 1);
+        assert_serial_guard_held();
 
         serialized.shutdown_blocking();
-        let (_, in_use) = network_permit_snapshot();
-        assert_eq!(in_use, 0);
+        assert_network_permits_released();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1313,19 +1337,13 @@ mod tests {
         let _env_guard = lock_env_guard();
         let _build_guard = allow_reentrant_build_guard();
         let _override_guard = override_network_parallelism(Some(true), None);
-        let guard = serial_guard();
-        let network = NetworkBuilder::new()
-            .with_auto_populated_trusted_peers()
-            .build();
+        let (network, guard) = unstarted_network_with_guard();
         let serialized = SerializedNetwork::new(network, guard);
 
-        let (limit, in_use) = network_permit_snapshot();
-        assert_eq!(limit, 1);
-        assert_eq!(in_use, 1);
+        assert_serial_guard_held();
 
         serialized.shutdown_and_release().await;
-        let (_, in_use) = network_permit_snapshot();
-        assert_eq!(in_use, 0);
+        assert_network_permits_released();
     }
 
     #[test]
@@ -1336,10 +1354,7 @@ mod tests {
         let _env_guard = lock_env_guard();
         let _build_guard = allow_reentrant_build_guard();
         let _override_guard = override_network_parallelism(Some(true), None);
-        let guard = serial_guard();
-        let network = NetworkBuilder::new()
-            .with_auto_populated_trusted_peers()
-            .build();
+        let (network, guard) = unstarted_network_with_guard();
         let rt = Runtime::new().expect("runtime");
         let serialized = SerializedNetwork::new_with_handle(network, guard, rt.handle().clone());
 
@@ -1528,20 +1543,7 @@ mod tests {
         let Some(network) = result else {
             panic!("expected a network to be built");
         };
-        let mut layers = network.config_layers();
-        let trusted = layers
-            .next()
-            .expect("trusted peers layer must be present")
-            .into_owned();
-        assert!(trusted.contains_key("trusted_peers"));
-        let pops = trusted
-            .get("trusted_peers_pop")
-            .and_then(TomlValue::as_array)
-            .expect("trusted_peers_pop array must be present");
-        assert!(
-            !pops.is_empty(),
-            "trusted_peers_pop should include at least one entry"
-        );
+        assert_trusted_peer_pops(&network);
     }
 
     #[test]
@@ -1558,20 +1560,7 @@ mod tests {
         let Some((network, _rt)) = result else {
             panic!("expected a network to be built");
         };
-        let mut layers = network.config_layers();
-        let trusted = layers
-            .next()
-            .expect("trusted peers layer must be present")
-            .into_owned();
-        assert!(trusted.contains_key("trusted_peers"));
-        let pops = trusted
-            .get("trusted_peers_pop")
-            .and_then(TomlValue::as_array)
-            .expect("trusted_peers_pop array must be present");
-        assert!(
-            !pops.is_empty(),
-            "trusted_peers_pop should include at least one entry"
-        );
+        assert_trusted_peer_pops(&network);
     }
 
     #[test]
@@ -1588,20 +1577,7 @@ mod tests {
         let Some((network, _rt)) = result else {
             return Ok(());
         };
-        let mut layers = network.config_layers();
-        let trusted = layers
-            .next()
-            .expect("trusted peers layer must be present")
-            .into_owned();
-        assert!(trusted.contains_key("trusted_peers"));
-        let pops = trusted
-            .get("trusted_peers_pop")
-            .and_then(TomlValue::as_array)
-            .expect("trusted_peers_pop array must be present");
-        assert!(
-            !pops.is_empty(),
-            "trusted_peers_pop should include at least one entry"
-        );
+        assert_trusted_peer_pops(&network);
         Ok(())
     }
 
@@ -1620,22 +1596,7 @@ mod tests {
         let Some(network) = result else {
             return Ok(());
         };
-        {
-            let mut layers = network.config_layers();
-            let trusted = layers
-                .next()
-                .expect("trusted peers layer must be present")
-                .into_owned();
-            assert!(trusted.contains_key("trusted_peers"));
-            let pops = trusted
-                .get("trusted_peers_pop")
-                .and_then(TomlValue::as_array)
-                .expect("trusted_peers_pop array must be present");
-            assert!(
-                !pops.is_empty(),
-                "trusted_peers_pop should include at least one entry"
-            );
-        }
+        assert_trusted_peer_pops(&network);
         network.shutdown().await;
         Ok(())
     }

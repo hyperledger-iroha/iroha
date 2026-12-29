@@ -478,6 +478,89 @@ mod tests {
         state_transaction.tx_call_hash = Some(Hash::prehashed([byte; Hash::LENGTH]));
     }
 
+    fn admission_policy(mode: AccountAdmissionMode) -> AccountAdmissionPolicy {
+        AccountAdmissionPolicy {
+            mode,
+            max_implicit_creations_per_tx: None,
+            max_implicit_creations_per_block: None,
+            implicit_creation_fee: None,
+            min_initial_amounts: BTreeMap::new(),
+            default_role_on_create: None,
+        }
+    }
+
+    fn test_domain_id() -> DomainId {
+        DomainId::try_new("wonderland", "universal").expect("domain id")
+    }
+
+    fn rose_asset_definition_id() -> AssetDefinitionId {
+        AssetDefinitionId::new(test_domain_id(), "rose".parse().unwrap())
+    }
+
+    fn test_block_header() -> BlockHeader {
+        BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0)
+    }
+
+    struct NumericAssetFixture {
+        world: World,
+        asset_definition_id: AssetDefinitionId,
+        alice_asset_id: AssetId,
+    }
+
+    fn numeric_asset_fixture(
+        asset_definition_id: AssetDefinitionId,
+        policy: AccountAdmissionPolicy,
+        alice_balance: Option<u32>,
+        additional_account: Option<AccountId>,
+    ) -> NumericAssetFixture {
+        let domain_id = test_domain_id();
+        let domain = open_domain(domain_id.clone(), policy);
+        let alice_account = build_account_in_domain(ALICE_ID.clone(), domain_id.clone(), &ALICE_ID);
+        let mut accounts = vec![alice_account];
+        if let Some(account_id) = additional_account {
+            accounts.push(build_account_in_domain(
+                account_id.clone(),
+                domain_id,
+                &account_id,
+            ));
+        }
+
+        let asset_definition = AssetDefinition::numeric(asset_definition_id.clone())
+            .with_name(asset_definition_id.name().to_string())
+            .build(&ALICE_ID);
+        let alice_asset_id = AssetId::new(asset_definition_id.clone(), ALICE_ID.clone());
+        let mut assets = Vec::new();
+        if let Some(balance) = alice_balance {
+            assets.push(Asset::new(alice_asset_id.clone(), Quantity::from(balance)));
+        }
+        let world = World::with_assets(
+            [domain],
+            accounts,
+            [asset_definition],
+            assets,
+            Vec::<Nft>::new(),
+        );
+
+        NumericAssetFixture {
+            world,
+            asset_definition_id,
+            alice_asset_id,
+        }
+    }
+
+    fn asset_quantity(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        asset_id: &AssetId,
+        expectation: &str,
+    ) -> Quantity {
+        state_transaction
+            .world
+            .asset_mut(asset_id)
+            .expect(expectation)
+            .clone()
+            .into_inner()
+    }
+
     #[test]
     fn implicit_admission_controller_checks_use_checked_algorithm_access() {
         let ed25519 = fixture_keypair(0x41, Algorithm::Ed25519);
@@ -520,37 +603,19 @@ mod tests {
 
     #[test]
     fn transfer_asset_creates_destination_account_in_open_domain() {
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let domain = open_domain(
-            domain_id.clone(),
-            AccountAdmissionPolicy {
-                mode: AccountAdmissionMode::ImplicitReceive,
-                max_implicit_creations_per_tx: None,
-                max_implicit_creations_per_block: None,
-                implicit_creation_fee: None,
-                min_initial_amounts: BTreeMap::new(),
-                default_role_on_create: None,
-            },
+        let NumericAssetFixture {
+            world,
+            asset_definition_id: asset_def_id,
+            alice_asset_id,
+        } = numeric_asset_fixture(
+            rose_asset_definition_id(),
+            admission_policy(AccountAdmissionMode::ImplicitReceive),
+            Some(100_u32),
+            None,
         );
-        let alice_account = build_account_in_domain(ALICE_ID.clone(), domain_id.clone(), &ALICE_ID);
-        let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let asset_def = {
-            let __asset_definition_id = asset_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        }
-        .build(&ALICE_ID);
-        let alice_asset_id = AssetId::new(asset_def_id.clone(), ALICE_ID.clone());
-        let alice_asset = Asset::new(alice_asset_id.clone(), Quantity::from(100_u32));
-
-        let world = World::with_assets([domain], [alice_account], [asset_def], [alice_asset], []);
         let state = test_state(world);
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut stx = block.transaction();
         seed_test_call_hash(&mut stx, 0xA1);
         let dest = random_account_id();
@@ -563,18 +628,8 @@ mod tests {
             .expect("destination account should be created");
 
         let dest_asset_id = AssetId::new(asset_def_id.clone(), dest.clone());
-        let alice_balance = stx
-            .world
-            .asset_mut(&alice_asset_id)
-            .expect("alice asset exists")
-            .clone()
-            .into_inner();
-        let dest_balance = stx
-            .world
-            .asset_mut(&dest_asset_id)
-            .expect("destination asset exists")
-            .clone()
-            .into_inner();
+        let alice_balance = asset_quantity(&mut stx, &alice_asset_id, "alice asset exists");
+        let dest_balance = asset_quantity(&mut stx, &dest_asset_id, "destination asset exists");
         assert_eq!(alice_balance, Quantity::from(90_u32));
         assert_eq!(dest_balance, Quantity::from(10_u32));
 
@@ -602,37 +657,19 @@ mod tests {
 
     #[test]
     fn transfer_asset_batch_creates_destination_account_in_open_domain() {
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let domain = open_domain(
-            domain_id.clone(),
-            AccountAdmissionPolicy {
-                mode: AccountAdmissionMode::ImplicitReceive,
-                max_implicit_creations_per_tx: None,
-                max_implicit_creations_per_block: None,
-                implicit_creation_fee: None,
-                min_initial_amounts: BTreeMap::new(),
-                default_role_on_create: None,
-            },
+        let NumericAssetFixture {
+            world,
+            asset_definition_id: asset_def_id,
+            alice_asset_id,
+        } = numeric_asset_fixture(
+            rose_asset_definition_id(),
+            admission_policy(AccountAdmissionMode::ImplicitReceive),
+            Some(100_u32),
+            None,
         );
-        let alice_account = build_account_in_domain(ALICE_ID.clone(), domain_id.clone(), &ALICE_ID);
-        let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let asset_def = {
-            let __asset_definition_id = asset_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        }
-        .build(&ALICE_ID);
-        let alice_asset_id = AssetId::new(asset_def_id.clone(), ALICE_ID.clone());
-        let alice_asset = Asset::new(alice_asset_id.clone(), Quantity::from(100_u32));
-
-        let world = World::with_assets([domain], [alice_account], [asset_def], [alice_asset], []);
         let state = test_state(world);
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut stx = block.transaction();
         seed_test_call_hash(&mut stx, 0xA2);
 
@@ -652,53 +689,27 @@ mod tests {
             .expect("destination account should be created");
 
         let dest_asset_id = AssetId::new(asset_def_id, dest);
-        let alice_balance = stx
-            .world
-            .asset_mut(&alice_asset_id)
-            .expect("alice asset exists")
-            .clone()
-            .into_inner();
-        let dest_balance = stx
-            .world
-            .asset_mut(&dest_asset_id)
-            .expect("destination asset exists")
-            .clone()
-            .into_inner();
+        let alice_balance = asset_quantity(&mut stx, &alice_asset_id, "alice asset exists");
+        let dest_balance = asset_quantity(&mut stx, &dest_asset_id, "destination asset exists");
         assert_eq!(alice_balance, Quantity::from(95_u32));
         assert_eq!(dest_balance, Quantity::from(5_u32));
     }
 
     #[test]
     fn mint_asset_creates_destination_account_in_open_domain() {
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let domain = open_domain(
-            domain_id.clone(),
-            AccountAdmissionPolicy {
-                mode: AccountAdmissionMode::ImplicitReceive,
-                max_implicit_creations_per_tx: None,
-                max_implicit_creations_per_block: None,
-                implicit_creation_fee: None,
-                min_initial_amounts: BTreeMap::new(),
-                default_role_on_create: None,
-            },
+        let NumericAssetFixture {
+            world,
+            asset_definition_id: asset_def_id,
+            ..
+        } = numeric_asset_fixture(
+            rose_asset_definition_id(),
+            admission_policy(AccountAdmissionMode::ImplicitReceive),
+            None,
+            None,
         );
-        let alice_account = build_account_in_domain(ALICE_ID.clone(), domain_id.clone(), &ALICE_ID);
-        let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let asset_def = {
-            let __asset_definition_id = asset_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        }
-        .build(&ALICE_ID);
-
-        let world = World::with([domain], [alice_account], [asset_def]);
         let state = test_state(world);
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut stx = block.transaction();
 
         let dest = random_account_id();
@@ -710,12 +721,7 @@ mod tests {
         stx.world
             .account(&dest)
             .expect("destination account should be created");
-        let dest_balance = stx
-            .world
-            .asset_mut(&dest_asset_id)
-            .expect("destination asset exists")
-            .clone()
-            .into_inner();
+        let dest_balance = asset_quantity(&mut stx, &dest_asset_id, "destination asset exists");
         assert_eq!(dest_balance, Quantity::from(7_u32));
 
         let events = &stx.world.internal_event_buf;
@@ -730,17 +736,10 @@ mod tests {
 
     #[test]
     fn transfer_nft_creates_destination_account_in_open_domain() {
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
+        let domain_id = test_domain_id();
         let domain = open_domain(
             domain_id.clone(),
-            AccountAdmissionPolicy {
-                mode: AccountAdmissionMode::ImplicitReceive,
-                max_implicit_creations_per_tx: None,
-                max_implicit_creations_per_block: None,
-                implicit_creation_fee: None,
-                min_initial_amounts: BTreeMap::new(),
-                default_role_on_create: None,
-            },
+            admission_policy(AccountAdmissionMode::ImplicitReceive),
         );
         let alice_account = build_account_in_domain(ALICE_ID.clone(), domain_id.clone(), &ALICE_ID);
         let nft_id: NftId = "n0$wonderland.universal".parse().expect("nft id");
@@ -749,8 +748,7 @@ mod tests {
         let world = World::with_assets([domain], [alice_account], [], [], [nft]);
         let state = test_state(world);
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut stx = block.transaction();
 
         let dest = random_account_id();
@@ -784,37 +782,19 @@ mod tests {
 
     #[test]
     fn transfer_asset_rejects_missing_destination_in_explicit_domain() {
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let domain = open_domain(
-            domain_id.clone(),
-            AccountAdmissionPolicy {
-                mode: AccountAdmissionMode::ExplicitOnly,
-                max_implicit_creations_per_tx: None,
-                max_implicit_creations_per_block: None,
-                implicit_creation_fee: None,
-                min_initial_amounts: BTreeMap::new(),
-                default_role_on_create: None,
-            },
+        let NumericAssetFixture {
+            world,
+            alice_asset_id,
+            ..
+        } = numeric_asset_fixture(
+            rose_asset_definition_id(),
+            admission_policy(AccountAdmissionMode::ExplicitOnly),
+            Some(100_u32),
+            None,
         );
-        let alice_account = build_account_in_domain(ALICE_ID.clone(), domain_id.clone(), &ALICE_ID);
-        let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let asset_def = {
-            let __asset_definition_id = asset_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        }
-        .build(&ALICE_ID);
-        let alice_asset_id = AssetId::new(asset_def_id.clone(), ALICE_ID.clone());
-        let alice_asset = Asset::new(alice_asset_id.clone(), Quantity::from(100_u32));
-
-        let world = World::with_assets([domain], [alice_account], [asset_def], [alice_asset], []);
         let state = test_state(world);
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut stx = block.transaction();
 
         let dest = random_account_id();
@@ -840,13 +820,10 @@ mod tests {
     fn chain_default_policy_disables_implicit_receive_without_domain_metadata() {
         use iroha_data_model::parameter::Parameters;
 
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
+        let domain_id = test_domain_id();
         let domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
         let alice_account = build_account_in_domain(ALICE_ID.clone(), domain_id.clone(), &ALICE_ID);
-        let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
+        let asset_def_id = rose_asset_definition_id();
         let asset_def = {
             let __asset_definition_id = asset_def_id.clone();
             AssetDefinition::numeric(__asset_definition_id.clone())
@@ -858,22 +835,14 @@ mod tests {
 
         let mut world =
             World::with_assets([domain], [alice_account], [asset_def], [alice_asset], []);
-        let policy = AccountAdmissionPolicy {
-            mode: AccountAdmissionMode::ExplicitOnly,
-            max_implicit_creations_per_tx: None,
-            max_implicit_creations_per_block: None,
-            implicit_creation_fee: None,
-            min_initial_amounts: BTreeMap::new(),
-            default_role_on_create: None,
-        };
+        let policy = admission_policy(AccountAdmissionMode::ExplicitOnly);
         let custom = policy.into_custom_parameter();
         let mut params = Parameters::default();
         params.custom.insert(custom.id.clone(), custom);
         world.parameters = mv::cell::Cell::new(params);
 
         let state = test_state(world);
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut stx = block.transaction();
 
         let dest = random_account_id();
@@ -898,35 +867,16 @@ mod tests {
 
     #[test]
     fn implicit_creation_cap_is_enforced_per_transaction() {
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let domain = open_domain(
-            domain_id.clone(),
-            AccountAdmissionPolicy {
-                mode: AccountAdmissionMode::ImplicitReceive,
-                max_implicit_creations_per_tx: Some(1),
-                max_implicit_creations_per_block: None,
-                implicit_creation_fee: None,
-                min_initial_amounts: BTreeMap::new(),
-                default_role_on_create: None,
-            },
-        );
-        let alice_account = build_account_in_domain(ALICE_ID.clone(), domain_id.clone(), &ALICE_ID);
-        let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let asset_def = {
-            let __asset_definition_id = asset_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        }
-        .build(&ALICE_ID);
-
-        let world = World::with([domain], [alice_account], [asset_def]);
+        let mut policy = admission_policy(AccountAdmissionMode::ImplicitReceive);
+        policy.max_implicit_creations_per_tx = Some(1);
+        let NumericAssetFixture {
+            world,
+            asset_definition_id: asset_def_id,
+            ..
+        } = numeric_asset_fixture(rose_asset_definition_id(), policy, None, None);
         let state = test_state(world);
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut stx = block.transaction();
 
         let dest1 = random_account_id();
@@ -957,35 +907,16 @@ mod tests {
 
     #[test]
     fn implicit_creation_cap_is_enforced_per_block_across_transactions() {
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let domain = open_domain(
-            domain_id.clone(),
-            AccountAdmissionPolicy {
-                mode: AccountAdmissionMode::ImplicitReceive,
-                max_implicit_creations_per_tx: None,
-                max_implicit_creations_per_block: Some(1),
-                implicit_creation_fee: None,
-                min_initial_amounts: BTreeMap::new(),
-                default_role_on_create: None,
-            },
-        );
-        let alice_account = build_account_in_domain(ALICE_ID.clone(), domain_id.clone(), &ALICE_ID);
-        let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let asset_def = {
-            let __asset_definition_id = asset_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        }
-        .build(&ALICE_ID);
-
-        let world = World::with([domain], [alice_account], [asset_def]);
+        let mut policy = admission_policy(AccountAdmissionMode::ImplicitReceive);
+        policy.max_implicit_creations_per_block = Some(1);
+        let NumericAssetFixture {
+            world,
+            asset_definition_id: asset_def_id,
+            ..
+        } = numeric_asset_fixture(rose_asset_definition_id(), policy, None, None);
         let state = test_state(world);
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
 
         let dest1 = random_account_id();
         let dest1_asset_id = AssetId::new(asset_def_id.clone(), dest1.clone());
@@ -1020,50 +951,22 @@ mod tests {
 
     #[test]
     fn implicit_creation_fee_is_enforced_and_charged() {
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
+        let asset_def_id = rose_asset_definition_id();
         let fee_sink = random_account_id();
-        let domain = open_domain(
-            domain_id.clone(),
-            AccountAdmissionPolicy {
-                mode: AccountAdmissionMode::ImplicitReceive,
-                max_implicit_creations_per_tx: None,
-                max_implicit_creations_per_block: None,
-                implicit_creation_fee: Some(ImplicitAccountCreationFee {
-                    asset_definition_id: asset_def_id.clone(),
-                    amount: Quantity::from(5_u32),
-                    destination: ImplicitAccountFeeDestination::Account(fee_sink.clone()),
-                }),
-                min_initial_amounts: BTreeMap::new(),
-                default_role_on_create: None,
-            },
-        );
-        let alice_account = build_account_in_domain(ALICE_ID.clone(), domain_id.clone(), &ALICE_ID);
-        let fee_sink_account =
-            build_account_in_domain(fee_sink.clone(), domain_id.clone(), &fee_sink);
-        let asset_def = {
-            let __asset_definition_id = asset_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        }
-        .build(&ALICE_ID);
-        let alice_asset_id = AssetId::new(asset_def_id.clone(), ALICE_ID.clone());
-        let alice_asset = Asset::new(alice_asset_id.clone(), Quantity::from(20_u32));
-
-        let world = World::with_assets(
-            [domain],
-            [alice_account, fee_sink_account],
-            [asset_def],
-            [alice_asset],
-            [],
-        );
+        let mut policy = admission_policy(AccountAdmissionMode::ImplicitReceive);
+        policy.implicit_creation_fee = Some(ImplicitAccountCreationFee {
+            asset_definition_id: asset_def_id.clone(),
+            amount: Quantity::from(5_u32),
+            destination: ImplicitAccountFeeDestination::Account(fee_sink.clone()),
+        });
+        let NumericAssetFixture {
+            world,
+            asset_definition_id: asset_def_id,
+            alice_asset_id,
+        } = numeric_asset_fixture(asset_def_id, policy, Some(20_u32), Some(fee_sink.clone()));
         let state = test_state(world);
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut stx = block.transaction();
 
         let dest = random_account_id();
@@ -1073,67 +976,32 @@ mod tests {
             .expect("mint should succeed with fee payment");
 
         stx.world.account(&dest).expect("destination exists");
-        let alice_balance = stx
-            .world
-            .asset_mut(&alice_asset_id)
-            .expect("alice asset exists")
-            .clone()
-            .into_inner();
+        let alice_balance = asset_quantity(&mut stx, &alice_asset_id, "alice asset exists");
         assert_eq!(alice_balance, Quantity::from(15_u32));
         let sink_asset_id = AssetId::new(asset_def_id.clone(), fee_sink.clone());
-        let sink_balance = stx
-            .world
-            .asset_mut(&sink_asset_id)
-            .expect("fee sink asset exists")
-            .clone()
-            .into_inner();
+        let sink_balance = asset_quantity(&mut stx, &sink_asset_id, "fee sink asset exists");
         assert_eq!(sink_balance, Quantity::from(5_u32));
-        let dest_balance = stx
-            .world
-            .asset_mut(&dest_asset_id)
-            .expect("destination asset exists")
-            .clone()
-            .into_inner();
+        let dest_balance = asset_quantity(&mut stx, &dest_asset_id, "destination asset exists");
         assert_eq!(dest_balance, Quantity::from(10_u32));
     }
 
     #[test]
     fn implicit_creation_fee_rejects_when_insufficient_balance() {
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let domain = open_domain(
-            domain_id.clone(),
-            AccountAdmissionPolicy {
-                mode: AccountAdmissionMode::ImplicitReceive,
-                max_implicit_creations_per_tx: None,
-                max_implicit_creations_per_block: None,
-                implicit_creation_fee: Some(ImplicitAccountCreationFee {
-                    asset_definition_id: asset_def_id.clone(),
-                    amount: Quantity::from(5_u32),
-                    destination: ImplicitAccountFeeDestination::Burn,
-                }),
-                min_initial_amounts: BTreeMap::new(),
-                default_role_on_create: None,
-            },
-        );
-        let alice_account = build_account_in_domain(ALICE_ID.clone(), domain_id.clone(), &ALICE_ID);
-        let asset_def = {
-            let __asset_definition_id = asset_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        }
-        .build(&ALICE_ID);
-        let alice_asset_id = AssetId::new(asset_def_id.clone(), ALICE_ID.clone());
-        let alice_asset = Asset::new(alice_asset_id.clone(), Quantity::from(3_u32));
-
-        let world = World::with_assets([domain], [alice_account], [asset_def], [alice_asset], []);
+        let asset_def_id = rose_asset_definition_id();
+        let mut policy = admission_policy(AccountAdmissionMode::ImplicitReceive);
+        policy.implicit_creation_fee = Some(ImplicitAccountCreationFee {
+            asset_definition_id: asset_def_id.clone(),
+            amount: Quantity::from(5_u32),
+            destination: ImplicitAccountFeeDestination::Burn,
+        });
+        let NumericAssetFixture {
+            world,
+            asset_definition_id: asset_def_id,
+            alice_asset_id,
+        } = numeric_asset_fixture(asset_def_id, policy, Some(3_u32), None);
         let state = test_state(world);
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut stx = block.transaction();
 
         let dest = random_account_id();
@@ -1154,48 +1022,25 @@ mod tests {
             stx.world.account(&dest).is_err(),
             "destination must not exist"
         );
-        let alice_balance = stx
-            .world
-            .asset_mut(&alice_asset_id)
-            .expect("alice asset exists")
-            .clone()
-            .into_inner();
+        let alice_balance = asset_quantity(&mut stx, &alice_asset_id, "alice asset exists");
         assert_eq!(alice_balance, Quantity::from(3_u32));
     }
 
     #[test]
     fn min_initial_amount_is_enforced() {
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
+        let asset_def_id = rose_asset_definition_id();
         let mut min_initial_amounts = BTreeMap::new();
         min_initial_amounts.insert(asset_def_id.clone(), Quantity::from(10_u32));
-        let domain = open_domain(
-            domain_id.clone(),
-            AccountAdmissionPolicy {
-                mode: AccountAdmissionMode::ImplicitReceive,
-                max_implicit_creations_per_tx: None,
-                max_implicit_creations_per_block: None,
-                implicit_creation_fee: None,
-                min_initial_amounts,
-                default_role_on_create: None,
-            },
-        );
-        let alice_account = build_account_in_domain(ALICE_ID.clone(), domain_id.clone(), &ALICE_ID);
-        let asset_def = {
-            let __asset_definition_id = asset_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        }
-        .build(&ALICE_ID);
-
-        let world = World::with([domain], [alice_account], [asset_def]);
+        let mut policy = admission_policy(AccountAdmissionMode::ImplicitReceive);
+        policy.min_initial_amounts = min_initial_amounts;
+        let NumericAssetFixture {
+            world,
+            asset_definition_id: asset_def_id,
+            ..
+        } = numeric_asset_fixture(asset_def_id, policy, None, None);
         let state = test_state(world);
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut stx = block.transaction();
 
         let dest = random_account_id();
@@ -1226,32 +1071,14 @@ mod tests {
 
     #[test]
     fn default_role_is_assigned_on_implicit_creation() {
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
         let role_id: RoleId = "baseline_user".parse().expect("role id");
-        let domain = open_domain(
-            domain_id.clone(),
-            AccountAdmissionPolicy {
-                mode: AccountAdmissionMode::ImplicitReceive,
-                max_implicit_creations_per_tx: None,
-                max_implicit_creations_per_block: None,
-                implicit_creation_fee: None,
-                min_initial_amounts: BTreeMap::new(),
-                default_role_on_create: Some(role_id.clone()),
-            },
-        );
-        let alice_account = build_account_in_domain(ALICE_ID.clone(), domain_id.clone(), &ALICE_ID);
-        let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let asset_def = {
-            let __asset_definition_id = asset_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        }
-        .build(&ALICE_ID);
-
-        let mut world = World::with([domain], [alice_account], [asset_def]);
+        let mut policy = admission_policy(AccountAdmissionMode::ImplicitReceive);
+        policy.default_role_on_create = Some(role_id.clone());
+        let NumericAssetFixture {
+            mut world,
+            asset_definition_id: asset_def_id,
+            ..
+        } = numeric_asset_fixture(rose_asset_definition_id(), policy, None, None);
         let role = iroha_data_model::role::Role {
             id: role_id.clone(),
             permissions: Permissions::new(),
@@ -1261,8 +1088,7 @@ mod tests {
 
         let state = test_state(world);
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut stx = block.transaction();
 
         let dest = random_account_id();
@@ -1309,24 +1135,15 @@ mod tests {
     fn default_role_missing_rejects_implicit_creation() {
         let domain_id: DomainId = DomainId::try_new("missing-role", "world").expect("domain id");
         let role_id: RoleId = "starter".parse().expect("role id");
-        let domain = open_domain(
-            domain_id.clone(),
-            AccountAdmissionPolicy {
-                mode: AccountAdmissionMode::ImplicitReceive,
-                max_implicit_creations_per_tx: None,
-                max_implicit_creations_per_block: None,
-                implicit_creation_fee: None,
-                min_initial_amounts: BTreeMap::new(),
-                default_role_on_create: Some(role_id.clone()),
-            },
-        );
+        let mut policy = admission_policy(AccountAdmissionMode::ImplicitReceive);
+        policy.default_role_on_create = Some(role_id.clone());
+        let domain = open_domain(domain_id.clone(), policy);
         let alice_account = build_account_in_domain(ALICE_ID.clone(), domain_id.clone(), &ALICE_ID);
 
         let world = World::with([domain], [alice_account], []);
         let state = test_state(world);
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(test_block_header());
         let mut stx = block.transaction();
 
         let dest = random_account_id();

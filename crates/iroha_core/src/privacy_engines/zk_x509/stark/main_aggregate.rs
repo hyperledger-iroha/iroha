@@ -819,14 +819,10 @@ impl ZkX509MainCompositionPhaseV1<'_> {
         let fri_masks =
             aggregate::build_fri_mask_oracles_v1(AGGREGATE_PARAMETERS_V1, &shared_layout, rng)
                 .map_err(map_aggregate_error_v1)?;
-        let fri_mask_roots = fri_masks
-            .iter()
-            .map(|mask| mask.tree.root())
-            .collect::<Vec<_>>();
-        aggregate::absorb_fri_mask_roots_v1(
+        let fri_mask_roots = aggregate::absorb_fri_mask_oracles_v1(
             &mut self.transcript,
             AGGREGATE_PARAMETERS_V1,
-            &fri_mask_roots,
+            &fri_masks,
         )
         .map_err(map_aggregate_error_v1)?;
         let deep_point = aggregate::derive_deep_point_v1(
@@ -936,7 +932,12 @@ impl ZkX509MainCompositionPhaseV1<'_> {
         let grinding_state = self.transcript.state();
         let grinding_nonce = grind_nonce_v1(&grinding_state, ZK_X509_GRINDING_BITS_V1)
             .map_err(map_transparent_error_v1)?;
-        absorb_grinding_nonce_v1(&mut self.transcript, grinding_nonce)?;
+        aggregate::absorb_grinding_nonce_v1(
+            &mut self.transcript,
+            GRINDING_NONCE_LABEL_V1,
+            grinding_nonce,
+        )
+        .map_err(map_aggregate_error_v1)?;
         let query_indices = query_indices_v1(&self.transcript, &self.layout)?;
         let query_skeleton = query_indices
             .iter()
@@ -3231,55 +3232,28 @@ pub(crate) fn verify_zk_x509_main_aggregate_stark_v1(
     .map_err(map_aggregate_error_v1)?;
     absorb_zk_x509_main_terminal_claims_v1(&mut transcript, envelope.claims)?;
     let alphas = derive_constraint_alphas_v1(&mut transcript, &layout)?;
-    aggregate::absorb_composition_roots_v1(
-        &mut transcript,
-        AGGREGATE_PARAMETERS_V1,
-        AGGREGATE_DOMAINS_V1,
-        &proof.aggregate.composition_roots,
-    )
-    .map_err(map_aggregate_error_v1)?;
-    aggregate::absorb_fri_mask_roots_v1(
-        &mut transcript,
-        AGGREGATE_PARAMETERS_V1,
-        &proof.aggregate.fri_mask_roots,
-    )
-    .map_err(map_aggregate_error_v1)?;
     let shared_layout = layout.as_shared()?;
-    let deep_point =
-        aggregate::derive_deep_point_v1(&mut transcript, AGGREGATE_PARAMETERS_V1, &shared_layout)
-            .map_err(map_aggregate_error_v1)?;
-    aggregate::absorb_deep_openings_v1(
+    let deep_point = aggregate::absorb_composition_mask_and_deep_v1(
         &mut transcript,
+        &proof.aggregate,
         &proof.deep,
         AGGREGATE_PARAMETERS_V1,
+        AGGREGATE_DOMAINS_V1,
         &shared_layout,
     )
     .map_err(map_aggregate_error_v1)?;
     let mixes = derive_fri_mixes_v1(&mut transcript, &layout)?;
     let deep_mixes = aggregate_deep_lane_mixes_v1(&mixes, &layout)?;
-    let (fri_betas, terminal_fields) = aggregate::verify_fri_commitments_v1(
+    // The shared tail performs `verify_grinding_nonce_v1` before
+    // `let expected_indices = query_indices_v1(...)` and opening verification.
+    let (fri_betas, terminal_fields, expected_indices) = aggregate::verify_fri_and_openings_v1(
         &proof.aggregate,
         AGGREGATE_PARAMETERS_V1,
         AGGREGATE_DOMAINS_V1,
         &shared_layout,
         &mut transcript,
-    )
-    .map_err(map_aggregate_error_v1)?;
-    let grinding_state = transcript.state();
-    verify_grinding_nonce_v1(
-        &grinding_state,
         ZK_X509_GRINDING_BITS_V1,
-        proof.aggregate.grinding_nonce,
-    )
-    .map_err(|_| ZkX509StarkErrorV1::TranscriptMismatch)?;
-    absorb_grinding_nonce_v1(&mut transcript, proof.aggregate.grinding_nonce)?;
-    let expected_indices = query_indices_v1(&transcript, &layout)?;
-    aggregate::verify_all_merkle_openings_v1(
-        &proof.aggregate,
-        AGGREGATE_PARAMETERS_V1,
-        AGGREGATE_DOMAINS_V1,
-        &shared_layout,
-        &expected_indices,
+        GRINDING_NONCE_LABEL_V1,
     )
     .map_err(map_aggregate_error_v1)?;
 

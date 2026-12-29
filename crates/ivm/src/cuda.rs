@@ -2754,6 +2754,93 @@ mod imp {
             func()
         }
 
+        fn sha256_initial_state() -> [u32; 8] {
+            [
+                0x6a09e667u32,
+                0xbb67ae85,
+                0x3c6ef372,
+                0xa54ff53a,
+                0x510e527f,
+                0x9b05688c,
+                0x1f83d9ab,
+                0x5be0cd19,
+            ]
+        }
+
+        fn sha256_abc_block() -> [u8; 64] {
+            let mut block = [0u8; 64];
+            block[0] = b'a';
+            block[1] = b'b';
+            block[2] = b'c';
+            block[3] = 0x80;
+            block[63] = 24;
+            block
+        }
+
+        fn sha256_leaf_blocks() -> [[u8; 64]; 2] {
+            let mut block_b = [0u8; 64];
+            block_b[0] = b'n';
+            block_b[1] = b'o';
+            block_b[2] = b'r';
+            block_b[3] = b'i';
+            block_b[4] = b't';
+            block_b[5] = b'o';
+            block_b[6] = 0x80;
+            block_b[63] = 48;
+            [sha256_abc_block(), block_b]
+        }
+
+        fn sha256_digest(state: &[u32; 8]) -> [u8; 32] {
+            let mut digest = [0u8; 32];
+            for (index, word) in state.iter().enumerate() {
+                digest[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+            }
+            digest
+        }
+
+        fn aes_state() -> [u8; 16] {
+            [
+                0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
+                0xdd, 0xee, 0xff,
+            ]
+        }
+
+        fn aes_round_key() -> [u8; 16] {
+            [
+                0x0f, 0x15, 0x71, 0xc9, 0x47, 0xd9, 0xe8, 0x59, 0x0c, 0xb7, 0xad, 0xd6, 0xaf, 0x7f,
+                0x67, 0x98,
+            ]
+        }
+
+        fn aes_states() -> [[u8; 16]; 2] {
+            [
+                aes_state(),
+                [
+                    0xffu8, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33,
+                    0x22, 0x11, 0x00,
+                ],
+            ]
+        }
+
+        fn aes_rounds_scalar(
+            states: &[[u8; 16]],
+            round_keys: &[[u8; 16]],
+            round: fn([u8; 16], [u8; 16]) -> [u8; 16],
+        ) -> Vec<[u8; 16]> {
+            states
+                .iter()
+                .copied()
+                .map(|state| round_keys.iter().copied().fold(state, round))
+                .collect()
+        }
+
+        fn wrapping_add_u32(lhs: &[u32], rhs: &[u32]) -> Vec<u32> {
+            lhs.iter()
+                .zip(rhs)
+                .map(|(&lhs, &rhs)| lhs.wrapping_add(rhs))
+                .collect()
+        }
+
         #[test]
         fn poseidon_kernel_reports_round_errors_without_disabling_backend() {
             let disabled_before = CUDA_DISABLED.load(Ordering::SeqCst);
@@ -3085,28 +3172,9 @@ mod imp {
                 return;
             }
 
-            let blocks = std::thread::spawn(|| {
-                let mut block_a = [0u8; 64];
-                block_a[0] = b'a';
-                block_a[1] = b'b';
-                block_a[2] = b'c';
-                block_a[3] = 0x80;
-                block_a[63] = 24;
-
-                let mut block_b = [0u8; 64];
-                block_b[0] = b'n';
-                block_b[1] = b'o';
-                block_b[2] = b'r';
-                block_b[3] = b'i';
-                block_b[4] = b't';
-                block_b[5] = b'o';
-                block_b[6] = 0x80;
-                block_b[63] = 48;
-
-                sha256_leaves_cuda(&[block_a, block_b])
-            })
-            .join()
-            .expect("worker thread must complete");
+            let blocks = std::thread::spawn(|| sha256_leaves_cuda(&sha256_leaf_blocks()))
+                .join()
+                .expect("worker thread must complete");
 
             assert!(
                 blocks.is_some(),
@@ -3144,11 +3212,7 @@ mod imp {
 
             let a32 = [0xffff_0000u32, 0x1234_5678, 0x0f0f_0f0f, 0xaaaa_5555];
             let b32 = [0x00ff_ff00u32, 0xf0f0_f0f0, 0x3333_cccc, 0x5555_aaaa];
-            let expected_add32: Vec<u32> = a32
-                .iter()
-                .zip(b32.iter())
-                .map(|(&lhs, &rhs)| lhs.wrapping_add(rhs))
-                .collect();
+            let expected_add32 = wrapping_add_u32(&a32, &b32);
             let expected_and: Vec<u32> = a32
                 .iter()
                 .zip(b32.iter())
@@ -3196,23 +3260,9 @@ mod imp {
                 return;
             }
 
-            let mut block = [0u8; 64];
-            block[0] = b'a';
-            block[1] = b'b';
-            block[2] = b'c';
-            block[3] = 0x80;
-            block[63] = 24;
+            let block = sha256_abc_block();
 
-            let mut scalar = [
-                0x6a09e667u32,
-                0xbb67ae85,
-                0x3c6ef372,
-                0xa54ff53a,
-                0x510e527f,
-                0x9b05688c,
-                0x1f83d9ab,
-                0x5be0cd19,
-            ];
+            let mut scalar = sha256_initial_state();
             let mut cuda = scalar;
             sha256_scalar_ref(&mut scalar, &block);
 
@@ -3284,14 +3334,8 @@ mod imp {
                 return;
             }
 
-            let state = [
-                0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
-                0xdd, 0xee, 0xff,
-            ];
-            let rk = [
-                0x0f, 0x15, 0x71, 0xc9, 0x47, 0xd9, 0xe8, 0x59, 0x0c, 0xb7, 0xad, 0xd6, 0xaf, 0x7f,
-                0x67, 0x98,
-            ];
+            let state = aes_state();
+            let rk = aes_round_key();
             let expected_enc = crate::aes::aesenc_impl(state, rk);
             let expected_dec = crate::aes::aesdec_impl(expected_enc, rk);
 
@@ -3306,43 +3350,13 @@ mod imp {
                 return;
             }
 
-            let mut block_a = [0u8; 64];
-            block_a[0] = b'a';
-            block_a[1] = b'b';
-            block_a[2] = b'c';
-            block_a[3] = 0x80;
-            block_a[63] = 24;
-
-            let mut block_b = [0u8; 64];
-            block_b[0] = b'n';
-            block_b[1] = b'o';
-            block_b[2] = b'r';
-            block_b[3] = b'i';
-            block_b[4] = b't';
-            block_b[5] = b'o';
-            block_b[6] = 0x80;
-            block_b[63] = 48;
-
-            let blocks = [block_a, block_b];
+            let blocks = sha256_leaf_blocks();
             let expected: Vec<[u8; 32]> = blocks
                 .iter()
                 .map(|block| {
-                    let mut state = [
-                        0x6a09e667u32,
-                        0xbb67ae85,
-                        0x3c6ef372,
-                        0xa54ff53a,
-                        0x510e527f,
-                        0x9b05688c,
-                        0x1f83d9ab,
-                        0x5be0cd19,
-                    ];
+                    let mut state = sha256_initial_state();
                     sha256_scalar_ref(&mut state, block);
-                    let mut digest = [0u8; 32];
-                    for (index, word) in state.iter().enumerate() {
-                        digest[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
-                    }
-                    digest
+                    sha256_digest(&state)
                 })
                 .collect();
 
@@ -3352,16 +3366,7 @@ mod imp {
         #[test]
         fn public_sha256_pairs_reduce_matches_scalar_when_cuda_available() {
             fn cpu_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-                let mut state = [
-                    0x6a09e667u32,
-                    0xbb67ae85,
-                    0x3c6ef372,
-                    0xa54ff53a,
-                    0x510e527f,
-                    0x9b05688c,
-                    0x1f83d9ab,
-                    0x5be0cd19,
-                ];
+                let mut state = sha256_initial_state();
                 let mut block = [0u8; 64];
                 block[..32].copy_from_slice(left);
                 block[32..].copy_from_slice(right);
@@ -3371,11 +3376,7 @@ mod imp {
                 pad[62] = 0x02;
                 pad[63] = 0x00;
                 sha256_scalar_ref(&mut state, &pad);
-                let mut out = [0u8; 32];
-                for (index, word) in state.iter().enumerate() {
-                    out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
-                }
-                out
+                sha256_digest(&state)
             }
 
             if !ensure_cuda_selftest() {
@@ -3409,20 +3410,8 @@ mod imp {
                 return;
             }
 
-            let states = [
-                [
-                    0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
-                    0xdd, 0xee, 0xff,
-                ],
-                [
-                    0xffu8, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33,
-                    0x22, 0x11, 0x00,
-                ],
-            ];
-            let rk = [
-                0x0f, 0x15, 0x71, 0xc9, 0x47, 0xd9, 0xe8, 0x59, 0x0c, 0xb7, 0xad, 0xd6, 0xaf, 0x7f,
-                0x67, 0x98,
-            ];
+            let states = aes_states();
+            let rk = aes_round_key();
             let expected_enc: Vec<[u8; 16]> = states
                 .iter()
                 .map(|&state| crate::aes::aesenc_impl(state, rk))
@@ -3443,21 +3432,9 @@ mod imp {
                 return;
             }
 
-            let states = [
-                [
-                    0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
-                    0xdd, 0xee, 0xff,
-                ],
-                [
-                    0xffu8, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33,
-                    0x22, 0x11, 0x00,
-                ],
-            ];
+            let states = aes_states();
             let round_keys = [
-                [
-                    0x0f, 0x15, 0x71, 0xc9, 0x47, 0xd9, 0xe8, 0x59, 0x0c, 0xb7, 0xad, 0xd6, 0xaf,
-                    0x7f, 0x67, 0x98,
-                ],
+                aes_round_key(),
                 [
                     0xa5, 0x40, 0x76, 0x28, 0x10, 0x4f, 0xdc, 0xe6, 0x43, 0xdd, 0x27, 0x0f, 0x6c,
                     0xa7, 0x63, 0x6f,
@@ -3467,26 +3444,8 @@ mod imp {
                     0x11, 0x64, 0x15,
                 ],
             ];
-            let expected_enc: Vec<[u8; 16]> = states
-                .iter()
-                .copied()
-                .map(|state| {
-                    round_keys
-                        .iter()
-                        .copied()
-                        .fold(state, crate::aes::aesenc_impl)
-                })
-                .collect();
-            let expected_dec: Vec<[u8; 16]> = states
-                .iter()
-                .copied()
-                .map(|state| {
-                    round_keys
-                        .iter()
-                        .copied()
-                        .fold(state, crate::aes::aesdec_impl)
-                })
-                .collect();
+            let expected_enc = aes_rounds_scalar(&states, &round_keys, crate::aes::aesenc_impl);
+            let expected_dec = aes_rounds_scalar(&states, &round_keys, crate::aes::aesdec_impl);
 
             assert_eq!(
                 aesenc_rounds_batch_cuda(&states, &round_keys),
@@ -3758,26 +3717,13 @@ mod imp {
 
             let a32 = [0x0102_0304u32, 0xffff_ffff, 0x1357_9bdf, 0x2468_ace0];
             let b32 = [0xf0e0_d0c0u32, 1, 0xaaaa_5555, 0x1111_2222];
-            let expected_add32: Vec<u32> = a32
-                .iter()
-                .zip(b32.iter())
-                .map(|(&lhs, &rhs)| lhs.wrapping_add(rhs))
-                .collect();
+            let expected_add32 = wrapping_add_u32(&a32, &b32);
 
             let mut block = [0u8; 64];
             block[..11].copy_from_slice(b"determinism");
             block[11] = 0x80;
             block[63] = 88;
-            let initial_sha = [
-                0x6a09e667u32,
-                0xbb67ae85,
-                0x3c6ef372,
-                0xa54ff53a,
-                0x510e527f,
-                0x9b05688c,
-                0x1f83d9ab,
-                0x5be0cd19,
-            ];
+            let initial_sha = sha256_initial_state();
             let mut expected_sha = initial_sha;
             sha256_scalar_ref(&mut expected_sha, &block);
 
@@ -3787,14 +3733,8 @@ mod imp {
             }
             crate::sha3::keccak_f1600(&mut keccak_expected);
 
-            let state = [
-                0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
-                0xdd, 0xee, 0xff,
-            ];
-            let rk = [
-                0x0f, 0x15, 0x71, 0xc9, 0x47, 0xd9, 0xe8, 0x59, 0x0c, 0xb7, 0xad, 0xd6, 0xaf, 0x7f,
-                0x67, 0x98,
-            ];
+            let state = aes_state();
+            let rk = aes_round_key();
             let expected_aes = crate::aes::aesenc_impl(state, rk);
 
             let bn_lhs = crate::bn254_vec::FieldElem::from_u64(0x0102_0304_0506_0708);

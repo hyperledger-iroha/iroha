@@ -53,26 +53,22 @@ name = "fft"
 harness = false
 
 [dependencies]
-itertools = "0.11"
+itertools = { version = "0.11", optional = true }
 backtrace = { version = "0.3", optional = true }
-crossbeam = "0.8"
-ff = "0.13"
-group = "0.13"
-pairing = "0.23"
-halo2curves = { package = "halo2curves-axiom", version = "0.7.0", default-features = false, features = [
-    "bits",
-    "bn256-table",
-    "derive_serde",
-] }
-rand = "0.8"
-rand_core = { version = "0.6", default-features = false }
-tracing = "0.1"
-blake2b_simd = "1"
-rustc-hash = "1.1"
-sha3 = "0.10"
+crossbeam = { version = "0.8", optional = true }
+ff = { version = "0.13", optional = true }
+group = { version = "0.13", optional = true }
+pairing = { version = "0.23", optional = true }
+halo2curves = { package = "halo2curves-axiom", version = "0.7.0", default-features = false }
+rand = { version = "0.8", optional = true }
+rand_core = { version = "0.6", default-features = false, optional = true }
+tracing = { version = "0.1", optional = true }
+blake2b_simd = { version = "1", optional = true }
+rustc-hash = { version = "1.1", optional = true }
+sha3 = { version = "0.10", optional = true }
 ark-std = { version = "0.3.0", features = ["print-trace"], optional = true }
-maybe-rayon = { version = "0.1.0", default-features = false }
-rayon = "1.10"
+maybe-rayon = { version = "0.1.0", default-features = false, optional = true }
+rayon = { version = "1.10", optional = true }
 
 # Developer tooling dependencies
 plotters = { version = "0.3.0", default-features = false, optional = true }
@@ -94,21 +90,41 @@ ark-std = { version = "0.3.0", features = ["print-trace"] }
 getrandom = { version = "0.2", features = ["js"] }
 
 [features]
-default = ["batch", "multicore", "circuit-params"]
-multicore = ["maybe-rayon/threads"]
-dev-graph = ["plotters", "tabbycat"]
+default = ["proof-system", "batch", "multicore", "circuit-params"]
+proof-system = [
+    "dep:blake2b_simd",
+    "dep:crossbeam",
+    "dep:ff",
+    "dep:group",
+    "dep:itertools",
+    "dep:maybe-rayon",
+    "dep:pairing",
+    "dep:rand",
+    "dep:rand_core",
+    "dep:rayon",
+    "dep:rustc-hash",
+    "dep:sha3",
+    "dep:tracing",
+    "halo2curves/bits",
+    "halo2curves/bn256-table",
+    "halo2curves/derive_serde",
+]
+multicore = ["proof-system", "maybe-rayon/threads"]
+dev-graph = ["proof-system", "plotters", "tabbycat"]
 test-dev-graph = [
+    "proof-system",
     "dev-graph",
     "plotters/bitmap_backend",
     "plotters/bitmap_encoder",
     "plotters/ttf",
 ]
-gadget-traces = ["backtrace"]
-# thread-safe-region = []
-sanity-checks = []
-batch = ["rand/getrandom"]
-profile = ["dep:ark-std"]
-circuit-params = []
+floor-planner-v1-legacy-pdqsort = ["proof-system", "dep:halo2_legacy_pdqsort"]
+gadget-traces = ["proof-system", "backtrace"]
+thread-safe-region = ["proof-system"]
+sanity-checks = ["proof-system"]
+batch = ["proof-system", "rand/getrandom"]
+profile = ["proof-system", "dep:ark-std"]
+circuit-params = ["proof-system"]
 # only for x86:
 asm = ["halo2curves/asm"]
 

@@ -1,5 +1,6 @@
 //! CoreHost JSON encode/decode and schema encode/decode helpers.
 
+use crate::common;
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
     nexus::DataSpaceId,
@@ -11,7 +12,6 @@ use ivm::{
     CoreHost, EmbeddedContractInterfaceV1, EmbeddedEntrypointDescriptor, EmbeddedStateDescriptor,
     EmbeddedStateType, IVM, PointerType, ProgramMetadata, encoding, instruction::wide, syscalls,
 };
-mod common;
 
 fn tlv(pty: PointerType, payload: &[u8]) -> Vec<u8> {
     let payload = common::payload_for_type(pty, payload);

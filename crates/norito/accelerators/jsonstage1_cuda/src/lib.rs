@@ -461,14 +461,99 @@ mod tests {
         bytes
     }
 
+    fn run_cpu_stage1(input: &[u8], capacity: usize) -> (i32, Vec<u32>, usize) {
+        let mut out = vec![0u32; capacity.max(1)];
+        let mut len = 0usize;
+        let rc = unsafe {
+            json_stage1_build_tape_cpu(
+                input.as_ptr(),
+                input.len(),
+                out.as_mut_ptr(),
+                capacity,
+                &mut len,
+            )
+        };
+        (rc, out, len)
+    }
+
+    fn run_cuda_stage1(input: &[u8], capacity: usize) -> Option<(i32, Vec<u32>, usize)> {
+        let mut out = vec![0u32; capacity.max(1)];
+        let mut len = 0usize;
+        let rc = unsafe {
+            json_stage1_build_tape(
+                input.as_ptr(),
+                input.len(),
+                out.as_mut_ptr(),
+                capacity,
+                &mut len,
+            )
+        };
+        if skip_if_unavailable(rc, "jsonstage1_cuda") {
+            None
+        } else {
+            Some((rc, out, len))
+        }
+    }
+
+    fn run_sequence_plan(
+        bytes: &[u8],
+        flags: u8,
+        layout: u32,
+        capacity: usize,
+        initial_span: NoritoSequenceSpan,
+        initial_used: usize,
+    ) -> Option<(i32, Vec<NoritoSequenceSpan>, usize, usize)> {
+        let mut spans = vec![initial_span; capacity];
+        let mut count = 0usize;
+        let mut used = initial_used;
+        let rc = unsafe {
+            norito_binary_sequence_plan(
+                bytes.as_ptr(),
+                bytes.len(),
+                flags,
+                layout,
+                spans.as_mut_ptr(),
+                spans.len(),
+                &mut count,
+                &mut used,
+            )
+        };
+        if skip_if_unavailable(rc, "jsonstage1_cuda sequence planner") {
+            None
+        } else {
+            Some((rc, spans, count, used))
+        }
+    }
+
+    fn assert_invalid_sequence_plan(
+        bytes: &[u8],
+        flags: u8,
+        layout: u32,
+        expected_count: usize,
+    ) -> Option<bool> {
+        let sentinel = NoritoSequenceSpan {
+            start: usize::MAX,
+            end: usize::MAX,
+        };
+        let Some((rc, spans, count, used)) =
+            run_sequence_plan(bytes, flags, layout, expected_count, sentinel, usize::MAX)
+        else {
+            return None;
+        };
+        assert_eq!(rc, RC_INVALID);
+        assert_eq!(count, expected_count);
+        assert_eq!(used, 0);
+        Some(
+            spans
+                .iter()
+                .all(|span| span.start == sentinel.start && span.end == sentinel.end),
+        )
+    }
+
     #[test]
     fn basic_offsets() {
         let s = b"{\"a\":1}";
-        let mut out = vec![0u32; 16];
-        let mut len = 0usize;
-        let rc = unsafe {
-            json_stage1_build_tape_cpu(s.as_ptr(), s.len(), out.as_mut_ptr(), out.len(), &mut len)
-        };
+        let (rc, mut out, len) = run_cpu_stage1(s, 16);
         assert_eq!(rc, 0);
         out.truncate(len);
         assert_eq!(out, vec![0, 1, 3, 4, 6]);
@@ -477,11 +562,7 @@ mod tests {
     #[test]
     fn escaped_quotes_keep_string_state_aligned() {
         let s = b"{\"a\":\"b\\\"c\"}";
-        let mut out = vec![0u32; 16];
-        let mut len = 0usize;
-        let rc = unsafe {
-            json_stage1_build_tape_cpu(s.as_ptr(), s.len(), out.as_mut_ptr(), out.len(), &mut len)
-        };
+        let (rc, mut out, len) = run_cpu_stage1(s, 16);
         assert_eq!(rc, 0);
         out.truncate(len);
         assert_eq!(out, vec![0, 1, 3, 4, 5, 10, 11]);
@@ -490,11 +571,7 @@ mod tests {
     #[test]
     fn even_backslashes_do_not_escape_quote() {
         let s = br#"{"a":"b\\" ,"c":1}"#;
-        let mut out = vec![0u32; 32];
-        let mut len = 0usize;
-        let rc = unsafe {
-            json_stage1_build_tape_cpu(s.as_ptr(), s.len(), out.as_mut_ptr(), out.len(), &mut len)
-        };
+        let (rc, mut out, len) = run_cpu_stage1(s, 32);
         assert_eq!(rc, 0);
         out.truncate(len);
         assert_eq!(out, vec![0, 1, 3, 4, 5, 9, 11, 12, 14, 15, 17]);
@@ -503,11 +580,7 @@ mod tests {
     #[test]
     fn backslashes_outside_strings_do_not_escape_quotes() {
         let s = br#"{\"a\":1}"#;
-        let mut out = vec![0u32; 16];
-        let mut len = 0usize;
-        let rc = unsafe {
-            json_stage1_build_tape_cpu(s.as_ptr(), s.len(), out.as_mut_ptr(), out.len(), &mut len)
-        };
+        let (rc, mut out, len) = run_cpu_stage1(s, 16);
         assert_eq!(rc, 0);
         out.truncate(len);
         assert_eq!(out, vec![0, 2]);
@@ -516,11 +589,7 @@ mod tests {
     #[test]
     fn capacity_errors_still_report_required_length() {
         let s = b"{\"a\":1}";
-        let mut out = [0u32; 2];
-        let mut len = 0usize;
-        let rc = unsafe {
-            json_stage1_build_tape_cpu(s.as_ptr(), s.len(), out.as_mut_ptr(), out.len(), &mut len)
-        };
+        let (rc, _out, len) = run_cpu_stage1(s, 2);
         assert_eq!(rc, 2);
         assert_eq!(len, 5);
     }
@@ -652,24 +721,16 @@ mod tests {
         }
         bytes.extend_from_slice(b"abcdef");
 
-        let mut spans = vec![NoritoSequenceSpan { start: 0, end: 0 }; 3];
-        let mut count = 0usize;
-        let mut used = 0usize;
-        let rc = unsafe {
-            norito_binary_sequence_plan(
-                bytes.as_ptr(),
-                bytes.len(),
-                0,
-                super::LAYOUT_FIXED_OFFSETS,
-                spans.as_mut_ptr(),
-                spans.len(),
-                &mut count,
-                &mut used,
-            )
-        };
-        if skip_if_unavailable(rc, "jsonstage1_cuda sequence planner") {
+        let Some((rc, mut spans, count, used)) = run_sequence_plan(
+            &bytes,
+            0,
+            super::LAYOUT_FIXED_OFFSETS,
+            3,
+            NoritoSequenceSpan { start: 0, end: 0 },
+            0,
+        ) else {
             return;
-        }
+        };
         assert_eq!(rc, super::RC_OK);
         spans.truncate(count);
         assert_eq!(spans[0].start, 40);
@@ -710,30 +771,19 @@ mod tests {
         }
         bytes.extend_from_slice(b"abcdef");
 
-        let mut spans = vec![
+        let Some((rc, spans, count, used)) = run_sequence_plan(
+            &bytes,
+            0,
+            super::LAYOUT_FIXED_OFFSETS,
+            2,
             NoritoSequenceSpan {
                 start: usize::MAX,
-                end: usize::MAX
-            };
-            2
-        ];
-        let mut count = 0usize;
-        let mut used = usize::MAX;
-        let rc = unsafe {
-            norito_binary_sequence_plan(
-                bytes.as_ptr(),
-                bytes.len(),
-                0,
-                super::LAYOUT_FIXED_OFFSETS,
-                spans.as_mut_ptr(),
-                spans.len(),
-                &mut count,
-                &mut used,
-            )
-        };
-        if skip_if_unavailable(rc, "jsonstage1_cuda sequence planner") {
+                end: usize::MAX,
+            },
+            usize::MAX,
+        ) else {
             return;
-        }
+        };
         assert_eq!(rc, RC_NO_SPACE);
         assert_eq!(count, 3);
         assert_eq!(used, 0);
@@ -754,24 +804,16 @@ mod tests {
         }
         bytes.extend_from_slice(b"abc");
 
-        let mut spans = vec![NoritoSequenceSpan { start: 0, end: 0 }; 2];
-        let mut count = 0usize;
-        let mut used = 0usize;
-        let rc = unsafe {
-            norito_binary_sequence_plan(
-                bytes.as_ptr(),
-                bytes.len(),
-                0,
-                super::LAYOUT_FIXED_OFFSETS,
-                spans.as_mut_ptr(),
-                spans.len(),
-                &mut count,
-                &mut used,
-            )
-        };
-        if skip_if_unavailable(rc, "jsonstage1_cuda sequence planner") {
+        let Some((rc, _spans, count, _used)) = run_sequence_plan(
+            &bytes,
+            0,
+            super::LAYOUT_FIXED_OFFSETS,
+            2,
+            NoritoSequenceSpan { start: 0, end: 0 },
+            0,
+        ) else {
             return;
-        }
+        };
         assert_eq!(rc, RC_INVALID);
         assert_eq!(count, 2);
     }
@@ -811,36 +853,13 @@ mod tests {
     #[test]
     fn cuda_sequence_plan_invalid_fixed_offsets_do_not_publish_partial_spans_when_available() {
         let bytes = fixed_offset_sequence(&[0, 1, 0, 2], b"ab");
-        let sentinel = NoritoSequenceSpan {
-            start: usize::MAX,
-            end: usize::MAX,
-        };
-        let mut spans = vec![sentinel; 3];
-        let mut count = 0usize;
-        let mut used = usize::MAX;
-
-        let rc = unsafe {
-            norito_binary_sequence_plan(
-                bytes.as_ptr(),
-                bytes.len(),
-                0,
-                super::LAYOUT_FIXED_OFFSETS,
-                spans.as_mut_ptr(),
-                spans.len(),
-                &mut count,
-                &mut used,
-            )
-        };
-        if skip_if_unavailable(rc, "jsonstage1_cuda sequence planner") {
+        let Some(unmodified) =
+            assert_invalid_sequence_plan(&bytes, 0, super::LAYOUT_FIXED_OFFSETS, 3)
+        else {
             return;
-        }
-        assert_eq!(rc, RC_INVALID);
-        assert_eq!(count, 3);
-        assert_eq!(used, 0);
+        };
         assert!(
-            spans
-                .iter()
-                .all(|span| span.start == sentinel.start && span.end == sentinel.end),
+            unmodified,
             "invalid fixed-offset plans must not expose partially written CUDA spans"
         );
     }
@@ -853,36 +872,13 @@ mod tests {
         bytes.push(b'a');
         bytes.extend_from_slice(&4u64.to_le_bytes());
         bytes.push(b'b');
-        let sentinel = NoritoSequenceSpan {
-            start: usize::MAX,
-            end: usize::MAX,
-        };
-        let mut spans = vec![sentinel; 2];
-        let mut count = 0usize;
-        let mut used = usize::MAX;
-
-        let rc = unsafe {
-            norito_binary_sequence_plan(
-                bytes.as_ptr(),
-                bytes.len(),
-                0,
-                super::LAYOUT_LENGTH_PREFIXED,
-                spans.as_mut_ptr(),
-                spans.len(),
-                &mut count,
-                &mut used,
-            )
-        };
-        if skip_if_unavailable(rc, "jsonstage1_cuda sequence planner") {
+        let Some(unmodified) =
+            assert_invalid_sequence_plan(&bytes, 0, super::LAYOUT_LENGTH_PREFIXED, 2)
+        else {
             return;
-        }
-        assert_eq!(rc, RC_INVALID);
-        assert_eq!(count, 2);
-        assert_eq!(used, 0);
+        };
         assert!(
-            spans
-                .iter()
-                .all(|span| span.start == sentinel.start && span.end == sentinel.end),
+            unmodified,
             "invalid length-prefixed plans must not expose partially written CUDA spans"
         );
     }
@@ -891,36 +887,16 @@ mod tests {
     fn cuda_sequence_plan_rejects_impossible_length_prefixed_count_when_available() {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&100u64.to_le_bytes());
-        let sentinel = NoritoSequenceSpan {
-            start: usize::MAX,
-            end: usize::MAX,
-        };
-        let mut spans = vec![sentinel; 100];
-        let mut count = 0usize;
-        let mut used = usize::MAX;
-
-        let rc = unsafe {
-            norito_binary_sequence_plan(
-                bytes.as_ptr(),
-                bytes.len(),
-                super::FLAG_COMPACT_LEN,
-                super::LAYOUT_LENGTH_PREFIXED,
-                spans.as_mut_ptr(),
-                spans.len(),
-                &mut count,
-                &mut used,
-            )
-        };
-        if skip_if_unavailable(rc, "jsonstage1_cuda sequence planner") {
+        let Some(unmodified) = assert_invalid_sequence_plan(
+            &bytes,
+            super::FLAG_COMPACT_LEN,
+            super::LAYOUT_LENGTH_PREFIXED,
+            100,
+        ) else {
             return;
-        }
-        assert_eq!(rc, RC_INVALID);
-        assert_eq!(count, 100);
-        assert_eq!(used, 0);
+        };
         assert!(
-            spans
-                .iter()
-                .all(|span| span.start == sentinel.start && span.end == sentinel.end),
+            unmodified,
             "impossible declared counts must fail before publishing CUDA spans"
         );
     }
@@ -929,11 +905,7 @@ mod tests {
     fn cpu_stage1_exact_capacity_writes_offsets() {
         let s = br#"{"exact":[1,2,3]}"#;
         let expected = reference_offsets(s);
-        let mut out = vec![0u32; expected.len()];
-        let mut len = 0usize;
-        let rc = unsafe {
-            json_stage1_build_tape_cpu(s.as_ptr(), s.len(), out.as_mut_ptr(), out.len(), &mut len)
-        };
+        let (rc, mut out, len) = run_cpu_stage1(s, expected.len());
         assert_eq!(rc, 0);
         out.truncate(len);
         assert_eq!(out, expected);
@@ -943,11 +915,7 @@ mod tests {
     fn cpu_stage1_zero_capacity_reports_required_length() {
         let s = br#"{"zero":[1,2,3]}"#;
         let expected = reference_offsets(s);
-        let mut out = [0u32; 1];
-        let mut len = 0usize;
-        let rc = unsafe {
-            json_stage1_build_tape_cpu(s.as_ptr(), s.len(), out.as_mut_ptr(), 0, &mut len)
-        };
+        let (rc, _out, len) = run_cpu_stage1(s, 0);
         assert_eq!(rc, 2);
         assert_eq!(len, expected.len());
     }
@@ -990,13 +958,9 @@ mod tests {
     fn cuda_stage1_zero_capacity_reports_required_len_when_available() {
         let s = br#"{"zero":[1,2,3],"quoted":"a\"b"}"#;
         let expected = reference_offsets(s);
-        let mut out = [0u32; 1];
-        let mut len = 0usize;
-        let rc =
-            unsafe { json_stage1_build_tape(s.as_ptr(), s.len(), out.as_mut_ptr(), 0, &mut len) };
-        if skip_if_unavailable(rc, "jsonstage1_cuda") {
+        let Some((rc, _out, len)) = run_cuda_stage1(s, 0) else {
             return;
-        }
+        };
         assert_eq!(rc, 2);
         assert_eq!(len, expected.len());
     }
@@ -1005,15 +969,9 @@ mod tests {
     fn cuda_stage1_matches_reference_when_available() {
         let s = br#"{"left":[1,2],"right":{"quoted":"a\"b"}}"#;
         let expected = reference_offsets(s);
-
-        let mut out = vec![0u32; expected.len() + 8];
-        let mut len = 0usize;
-        let rc = unsafe {
-            json_stage1_build_tape(s.as_ptr(), s.len(), out.as_mut_ptr(), out.len(), &mut len)
-        };
-        if skip_if_unavailable(rc, "jsonstage1_cuda") {
+        let Some((rc, mut out, len)) = run_cuda_stage1(s, expected.len() + 8) else {
             return;
-        }
+        };
         assert_eq!(rc, 0);
         out.truncate(len);
         assert_eq!(out, expected);
@@ -1023,14 +981,9 @@ mod tests {
     fn cuda_stage1_exact_capacity_matches_reference_when_available() {
         let s = br#"{"exact":[1,2,3],"quoted":"a\"b"}"#;
         let expected = reference_offsets(s);
-        let mut out = vec![0u32; expected.len()];
-        let mut len = 0usize;
-        let rc = unsafe {
-            json_stage1_build_tape(s.as_ptr(), s.len(), out.as_mut_ptr(), out.len(), &mut len)
-        };
-        if skip_if_unavailable(rc, "jsonstage1_cuda") {
+        let Some((rc, mut out, len)) = run_cuda_stage1(s, expected.len()) else {
             return;
-        }
+        };
         assert_eq!(rc, 0);
         out.truncate(len);
         assert_eq!(out, expected);
@@ -1069,20 +1022,9 @@ mod tests {
 
         for doc in docs {
             let expected = reference_offsets(&doc);
-            let mut out = vec![0u32; expected.len() + 16];
-            let mut len = 0usize;
-            let rc = unsafe {
-                json_stage1_build_tape(
-                    doc.as_ptr(),
-                    doc.len(),
-                    out.as_mut_ptr(),
-                    out.len(),
-                    &mut len,
-                )
-            };
-            if skip_if_unavailable(rc, "jsonstage1_cuda") {
+            let Some((rc, mut out, len)) = run_cuda_stage1(&doc, expected.len() + 16) else {
                 return;
-            }
+            };
             assert_eq!(rc, 0);
             out.truncate(len);
             assert_eq!(out, expected);
@@ -1093,14 +1035,9 @@ mod tests {
     fn cuda_stage1_capacity_reports_required_len_when_available() {
         let s = br#"{"capacity":[1,2,3],"quoted":"a\"b"}"#;
         let expected = reference_offsets(s);
-        let mut out = [0u32; 2];
-        let mut len = 0usize;
-        let rc = unsafe {
-            json_stage1_build_tape(s.as_ptr(), s.len(), out.as_mut_ptr(), out.len(), &mut len)
-        };
-        if skip_if_unavailable(rc, "jsonstage1_cuda") {
+        let Some((rc, _out, len)) = run_cuda_stage1(s, 2) else {
             return;
-        }
+        };
         assert_eq!(rc, 2);
         assert_eq!(len, expected.len());
     }

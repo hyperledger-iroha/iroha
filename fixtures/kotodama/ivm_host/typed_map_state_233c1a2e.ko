@@ -1,0 +1,11 @@
+
+            seiyaku TypedMapState {
+                state StateMap<int, bytes> BytesMap;
+                state StateMap<int, int> IntMap;
+
+                kotoage fn write() -> int authorize("WriteState") {
+                    BytesMap[1] = b"canonical";
+                    return 1;
+                }
+            }
+        

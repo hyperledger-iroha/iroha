@@ -19,7 +19,7 @@ use iroha_data_model::{
     Registrable,
     block::BlockHeader,
     domain::DomainId,
-    events::data::governance::GovernanceEvent,
+    events::data::{DataEvent, governance::GovernanceEvent},
     governance::types::{
         AbiVersion, ContractAbiHash, ContractCodeHash, DeployContractProposal, ParliamentBody,
         ProposalKind,
@@ -53,6 +53,7 @@ fn referendum_open_and_close_by_height() {
     let mut state = State::new_for_testing(world, kura, query_handle);
     let mut cfg = state.gov.clone();
     cfg.parliament_term_blocks = 100;
+    cfg.min_turnout = 1;
     state.set_gov(cfg);
 
     // Block H=1: create a proposed referendum with explicit [2,3] window.
@@ -209,16 +210,18 @@ fn referendum_open_and_close_by_height() {
     // Block H=4: closes at h_end + 1.
     let header4 = BlockHeader::new(nonzero!(4_u64), None, None, None, 0, 0);
     let mut sblock4 = state.block(header4);
-    let has_closed_event_at_h4 = sblock4.world.take_external_events().iter().any(|event| {
+    let events_at_h4 = sblock4.world.take_external_events();
+    let has_closed_event_at_h4 = events_at_h4.iter().any(|event| {
         matches!(
-            event,
-            iroha_data_model::events::EventBox::Data(payload)
-                if matches!(
-                    payload.as_ref(),
-                    iroha_data_model::events::data::DataEvent::Governance(
-                        GovernanceEvent::ReferendumClosed(_)
-                    )
-                )
+            event.as_data_event(),
+            Some(DataEvent::Governance(GovernanceEvent::ReferendumClosed(_)))
+        )
+    });
+    let has_rejected_event_at_h4 = events_at_h4.iter().any(|event| {
+        matches!(
+            event.as_data_event(),
+            Some(DataEvent::Governance(GovernanceEvent::ProposalRejected(rejected)))
+                if rejected.id == pid
         )
     });
     sblock4.commit().expect("commit block at H=4");
@@ -230,4 +233,5 @@ fn referendum_open_and_close_by_height() {
         .is_some_and(|record| record.status == GovernanceReferendumStatus::Closed);
     assert!(status_closed_at_h4);
     assert!(has_closed_event_at_h4 || status_closed_at_h4);
+    assert!(has_rejected_event_at_h4);
 }

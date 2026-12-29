@@ -1819,19 +1819,7 @@ mod tests {
 
     #[test]
     fn parse_dashboard_metadata_handles_basic_fields() {
-        let json = r#"{
-            "title": "SNS KPIs",
-            "uid": "sns-kpis",
-            "refresh": "1m",
-            "tags": ["sns", "governance"],
-            "time": {"from": "now-30d", "to": "now"},
-            "panels": [{"id":1}],
-            "templating": {
-                "list": [
-                    {"name": "suffix", "label": "Suffix", "current": {"text": "All"}}
-                ]
-            }
-        }"#;
+        let json = concat!(include_str!("fixtures/v1/sns-01.json"), r#"        }"#);
         let metadata = parse_dashboard_metadata(json.as_bytes()).expect("metadata");
         assert_eq!(metadata.title.as_deref(), Some("SNS KPIs"));
         assert_eq!(metadata.uid.as_deref(), Some("sns-kpis"));
@@ -1878,15 +1866,7 @@ mod tests {
         let workspace = workspace_root();
         let temp = tempdir_in(&workspace).expect("tempdir");
         let source = temp.path().join("sns_dashboard.json");
-        let dashboard_json = r#"{
-            "title": "SNS KPIs",
-            "uid": "sns-kpis",
-            "refresh": "1m",
-            "tags": ["sns", "governance"],
-            "time": {"from": "now-30d", "to": "now"},
-            "panels": [{"id":1}],
-            "templating": {"list": []}
-        }"#;
+        let dashboard_json = concat!(include_str!("fixtures/v1/sns-02.json"), r#"        }"#);
         fs::write(&source, dashboard_json).expect("write source");
         let artifact = temp
             .path()

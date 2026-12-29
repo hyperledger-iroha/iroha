@@ -51,14 +51,13 @@ whose statement contains both the six production claims and the indexed
 model-side invariant. A tautology such as `P => P` is rejected even if a
 strict TLAPS transcript is supplied for the substituted source.
 
-The four `nexus::lane_relay::tests` backpressure/ownership tests remain useful
-ordinary unit regressions, but they are not production-refinement evidence.
-`LaneRelayBroadcaster` currently has no non-test constructor or runtime call
-edge and no fairly scheduled production retry owner. Consequently those tests
-are excluded from the production liveness inventory; adding them to a release
-list cannot discharge any of the trace claims below. They may be reclassified
-only after the runtime path and its fairness/ownership mapping are themselves
-source-bound and proved.
+The zero-consumer producer-side lane-relay broadcaster and its four ordinary
+backpressure/ownership regressions have been retired. They had no non-test
+constructor, runtime call edge, or fairly scheduled production retry owner and
+therefore could not discharge any production trace claim. The first-release
+relay path instead derives envelopes from finalized blocks, durably registers
+their verified records, and admits those records through Sumeragi's live lane
+ingress.
 
 ## Canonical obligations and claims
 

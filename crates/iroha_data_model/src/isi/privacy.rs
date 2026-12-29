@@ -1000,6 +1000,7 @@ mod tests {
     use norito::core::DecodeFromSlice;
 
     use super::*;
+    use crate::isi::test_utils::assert_slice_roundtrip_named;
     use crate::{
         AssetDefinitionId, ChainId,
         account::AccountId,
@@ -1695,20 +1696,6 @@ mod tests {
         };
     }
 
-    fn assert_slice_roundtrip<T>(wire_id: &str, value: T)
-    where
-        T: Clone
-            + core::fmt::Debug
-            + PartialEq
-            + norito::codec::Encode
-            + for<'a> DecodeFromSlice<'a>,
-    {
-        let bytes = value.encode();
-        let (decoded, used) = T::decode_from_slice(&bytes).expect("decode");
-        assert_eq!(used, bytes.len());
-        assert_eq!(decoded, value, "{wire_id} direct slice roundtrip");
-    }
-
     fn assert_slice_rejects_malformed<T>(wire_id: &str, value: T)
     where
         T: norito::codec::Encode + for<'a> DecodeFromSlice<'a>,
@@ -1744,7 +1731,7 @@ mod tests {
         macro_rules! check {
             ($wire_id:expr, $value:expr) => {{
                 fixture_count += 1;
-                assert_slice_roundtrip($wire_id, $value);
+                assert_slice_roundtrip_named($wire_id, $value);
             }};
         }
         for_each_privacy_isi_fixture!(check);

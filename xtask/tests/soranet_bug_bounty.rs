@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::fs;
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use norito::json::{self, Value};
@@ -8,9 +8,7 @@ use tempfile::tempdir;
 fn bug_bounty_pack_is_emitted() {
     let temp = tempdir().expect("tempdir");
     let out_dir = temp.path().join("bounty");
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask crate resides in workspace root");
+    let workspace_root = super::workspace_parent().expect("xtask crate resides in workspace root");
     let fixture = workspace_root
         .join("fixtures")
         .join("soranet_bug_bounty")

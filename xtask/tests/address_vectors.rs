@@ -1,14 +1,9 @@
-use std::{fs, path::PathBuf};
+use std::fs;
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use tempfile::TempDir;
 
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
+use super::workspace_root;
 
 #[test]
 fn address_vectors_verify_defaults() {

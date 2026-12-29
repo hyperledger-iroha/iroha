@@ -392,12 +392,14 @@ available:
 cargo run -p iroha_data_model --example account_address_vectors > fixtures/account/address_vectors.json
 ```
 
-Rust unit tests in `crates/iroha_data_model/tests/account_address_vectors.rs`
-and `crates/iroha_torii/tests/account_address_vectors.rs`, together with the JS,
-Swift, and Android harnesses (`javascript/iroha_js/test/address.test.js`,
+The canonical Rust host verifier in
+`crates/iroha_data_model/tests/account_address_vectors.rs`, together with the
+JS, Swift, and Android harnesses (`javascript/iroha_js/test/address.test.js`,
 `IrohaSwift/Tests/IrohaSwiftTests/AccountAddressTests.swift`,
 `java/iroha_android/src/test/java/org/hyperledger/iroha/android/address/AccountAddressTests.java`),
-consume the same fixture to guarantee codec parity across SDKs and Torii admission.
+consume the same fixture to guarantee host and SDK codec parity. Actual Torii
+route admission remains covered separately by
+`crates/iroha_torii/tests/address_parsing.rs`.
 
 ### 3. Globally unique domains & normalization
 
@@ -528,17 +530,15 @@ the change so the audit trail is reconstructable offline.
 
 #### Alias/tombstone workflow & telemetry
 
-1. **Detect drift.** Use `torii_address_local8_total{endpoint}`,
-   `torii_address_local8_domain_total{endpoint,domain}`,
+1. **Detect drift.** Use
+   `torii_address_domain_total{endpoint,domain_kind="local12"}`,
    `torii_address_collision_total{endpoint,kind="local12_digest"}`,
    `torii_address_collision_domain_total{endpoint,domain}`,
-   `torii_address_domain_total{endpoint,domain_kind}`, and
    `torii_address_invalid_total{endpoint,reason}` (rendered in
    `dashboards/grafana/address_ingest.json`) to confirm Local submissions and
    Local-12 collisions stay at zero before proposing a tombstone. The
-   per-domain counters let owners prove that only dev/test domains emit Local‑8
-   traffic (and that Local‑12 collisions map to known staging domains) while
-   includes the **Domain Kind Mix (5m)** panel so SREs can graph how much
+   per-domain collision counter maps incidents to known staging domains, while
+   the **Domain Kind Mix (5m)** panel shows how much
    `domain_kind="local12"` traffic remains, and the `AddressLocal12Traffic`
    alert fires whenever production still sees Local-12 selectors despite the
    retirement gate.

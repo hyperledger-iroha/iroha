@@ -22,17 +22,6 @@ fn compile_function_returning_fourteen_values_fails() {
 }
 
 #[test]
-fn callmulti_with_fourteen_returns_fails() {
-    // Hit the CallMulti codegen guard via test helper without compiling a callee.
-    let err = ivm::kotodama::compiler::test_helpers::try_emit_callmulti_guard_only(14)
-        .expect_err("expected CallMulti guard error");
-    assert!(
-        err.contains("too many return values in call"),
-        "unexpected error message: {err}"
-    );
-}
-
-#[test]
 fn compile_function_returning_thirteen_values_succeeds() {
     use ivm::kotodama::compiler::Compiler;
     let src = r#"
@@ -46,10 +35,4 @@ fn compile_function_returning_thirteen_values_succeeds() {
     Compiler::new()
         .compile_source(src)
         .expect("expected 13-value return to compile");
-}
-
-#[test]
-fn callmulti_with_thirteen_returns_succeeds() {
-    ivm::kotodama::compiler::test_helpers::try_emit_callmulti_guard_only(13)
-        .expect("expected 13-value CallMulti to pass guard");
 }

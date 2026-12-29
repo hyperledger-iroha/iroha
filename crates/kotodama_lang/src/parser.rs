@@ -231,6 +231,17 @@ impl FunctionAttributes {
             && !self.is_test
             && self.test_fixture.is_none()
     }
+
+    fn into_modifiers(self, kind: FunctionKind) -> FunctionModifiers {
+        FunctionModifiers {
+            kind,
+            permission: None,
+            access_reads: self.reads,
+            access_writes: self.writes,
+            is_test: self.is_test,
+            test_fixture: self.test_fixture,
+        }
+    }
 }
 
 /// Parse a KOTODAMA source string into a [`Program`].
@@ -431,8 +442,6 @@ pub(crate) fn validate_nesting(
             .saturating_add(conditional_count)
             > budget.max_nesting()
         {
-            let start = source.line_column(token.range.start);
-            let end = source.line_column(token.range.end);
             return Err(DiagnosticBundle::single(Diagnostic::error(
                 "K0003",
                 DiagnosticPhase::Parse,
@@ -440,23 +449,29 @@ pub(crate) fn validate_nesting(
                     "source exceeds the {}-level syntactic nesting limit",
                     budget.max_nesting()
                 ),
-                Some(SourceSpan {
-                    package_identity: source.package_identity().map(str::to_owned),
-                    source: Some(source.name().to_owned()),
-                    start: SourcePosition {
-                        line: start.line,
-                        column: start.column,
-                    },
-                    end: SourcePosition {
-                        line: end.line,
-                        column: end.column,
-                    },
-                    byte_range: Some(token.range),
-                }),
+                Some(source_span(source, token.range)),
             )));
         }
     }
     Ok(())
+}
+
+fn source_span(source: &SourceFile, range: TextRange) -> SourceSpan {
+    let start = source.line_column(range.start);
+    let end = source.line_column(range.end);
+    SourceSpan {
+        package_identity: source.package_identity().map(str::to_owned),
+        source: Some(source.name().to_owned()),
+        start: SourcePosition {
+            line: start.line,
+            column: start.column,
+        },
+        end: SourcePosition {
+            line: end.line,
+            column: end.column,
+        },
+        byte_range: Some(range),
+    }
 }
 
 fn parse_diagnostic_bundle(source: &SourceFile, mut errors: Vec<ParseError>) -> DiagnosticBundle {
@@ -465,25 +480,11 @@ fn parse_diagnostic_bundle(source: &SourceFile, mut errors: Vec<ParseError>) -> 
     let mut diagnostics = errors
         .into_iter()
         .map(|error| {
-            let start = source.line_column(error.range.start);
-            let end = source.line_column(error.range.end);
             let mut diagnostic = Diagnostic::error(
                 error.code,
                 DiagnosticPhase::Parse,
                 error.message,
-                Some(SourceSpan {
-                    package_identity: source.package_identity().map(str::to_owned),
-                    source: Some(source.name().to_owned()),
-                    start: SourcePosition {
-                        line: start.line,
-                        column: start.column,
-                    },
-                    end: SourcePosition {
-                        line: end.line,
-                        column: end.column,
-                    },
-                    byte_range: Some(error.range),
-                }),
+                Some(source_span(source, error.range)),
             );
             if !error.snippet.is_empty() {
                 diagnostic.notes.push(error.snippet);
@@ -739,6 +740,11 @@ impl<'a> CstAstLowerer<'a> {
 
     fn source_expression_from(&mut self, start: u32, expression: Expr) -> Expr {
         let range = TextRange::new(start, self.previous_end(start));
+        self.source_expression_at(range, expression)
+    }
+
+    #[inline]
+    fn source_expression_at(&mut self, range: TextRange, expression: Expr) -> Expr {
         if expression
             .source()
             .is_some_and(|source| source.range == range)
@@ -887,6 +893,25 @@ impl<'a> CstAstLowerer<'a> {
         })
     }
 
+    fn reject_item_attributes(&self, attrs: &FunctionAttributes) -> ParseResult<()> {
+        if attrs.is_empty() {
+            Ok(())
+        } else {
+            Err(self.error(
+                self.tokens[self.pos].clone(),
+                "function attributes must precede a function",
+            ))
+        }
+    }
+
+    fn reject_in_module(&self, kind: SourceUnitKind, message: &str) -> ParseResult<()> {
+        if kind == SourceUnitKind::Module {
+            Err(self.error(self.tokens[self.pos].clone(), message))
+        } else {
+            Ok(())
+        }
+    }
+
     fn parse_source_unit(&mut self, kind: SourceUnitKind) -> ParseResult<(SourceUnit, Vec<Item>)> {
         let start = self.current_start();
         let syntax_unit = self.syntax_start(SyntaxKind::SourceUnit, start);
@@ -914,151 +939,67 @@ impl<'a> CstAstLowerer<'a> {
             let result = (|| -> ParseResult<()> {
                 let attrs = self.parse_function_attributes()?;
                 if self.peek(TokenKind::Struct) {
-                    if !attrs.is_empty() {
-                        return Err(self.error(
-                            self.tokens[self.pos].clone(),
-                            "function attributes must precede a function",
-                        ));
-                    }
+                    self.reject_item_attributes(&attrs)?;
                     items.push(self.parse_struct_def()?);
                 } else if self.peek(TokenKind::Error) {
-                    if !attrs.is_empty() {
-                        return Err(self.error(
-                            self.tokens[self.pos].clone(),
-                            "function attributes must precede a function",
-                        ));
-                    }
+                    self.reject_item_attributes(&attrs)?;
                     items.push(self.parse_error_enum_def()?);
                 } else if self.peek(TokenKind::Const) {
-                    if !attrs.is_empty() {
-                        return Err(self.error(
-                            self.tokens[self.pos].clone(),
-                            "function attributes must precede a function",
-                        ));
-                    }
+                    self.reject_item_attributes(&attrs)?;
                     items.push(self.parse_const_decl()?);
                 } else if self.peek(TokenKind::State) {
-                    if !attrs.is_empty() {
-                        return Err(self.error(
-                            self.tokens[self.pos].clone(),
-                            "function attributes must precede a function",
-                        ));
-                    }
-                    if kind == SourceUnitKind::Module {
-                        return Err(self.error(
-                            self.tokens[self.pos].clone(),
-                            "module units cannot declare durable state",
-                        ));
-                    }
+                    self.reject_item_attributes(&attrs)?;
+                    self.reject_in_module(kind, "module units cannot declare durable state")?;
                     items.push(self.parse_state_decl()?);
                 } else if self.peek(TokenKind::Trigger) {
-                    if !attrs.is_empty() {
-                        return Err(self.error(
-                            self.tokens[self.pos].clone(),
-                            "function attributes must precede a function",
-                        ));
-                    }
-                    if kind == SourceUnitKind::Module {
-                        return Err(self.error(
-                            self.tokens[self.pos].clone(),
-                            "module units cannot declare triggers",
-                        ));
-                    }
+                    self.reject_item_attributes(&attrs)?;
+                    self.reject_in_module(kind, "module units cannot declare triggers")?;
                     items.push(self.parse_trigger_decl()?);
                 } else if self.peek(TokenKind::Fn) {
                     self.bump();
                     items.push(self.parse_fn_loose(
                         None,
-                        FunctionModifiers {
-                            kind: FunctionKind::Private,
-                            permission: None,
-                            access_reads: attrs.reads,
-                            access_writes: attrs.writes,
-                            is_test: attrs.is_test,
-                            test_fixture: attrs.test_fixture,
-                        },
+                        attrs.into_modifiers(FunctionKind::Private),
                         declaration_start,
                     )?);
                 } else if self.peek(TokenKind::Kotoage) && self.peek_n(1, TokenKind::Fn) {
-                    if kind == SourceUnitKind::Module {
-                        return Err(self.error(
-                            self.tokens[self.pos].clone(),
-                            "module units cannot declare `kotoage`/`言挙げ` functions",
-                        ));
-                    }
+                    self.reject_in_module(
+                        kind,
+                        "module units cannot declare `kotoage`/`言挙げ` functions",
+                    )?;
                     self.bump(); // kotoage / 言挙げ
                     self.bump(); // fn
                     items.push(self.parse_fn_loose(
                         None,
-                        FunctionModifiers {
-                            kind: FunctionKind::Kotoage,
-                            permission: None,
-                            access_reads: attrs.reads,
-                            access_writes: attrs.writes,
-                            is_test: attrs.is_test,
-                            test_fixture: attrs.test_fixture,
-                        },
+                        attrs.into_modifiers(FunctionKind::Kotoage),
                         declaration_start,
                     )?);
                 } else if self.peek(TokenKind::View) && self.peek_n(1, TokenKind::Fn) {
-                    if kind == SourceUnitKind::Module {
-                        return Err(self.error(
-                            self.tokens[self.pos].clone(),
-                            "module units cannot declare `view fn` functions",
-                        ));
-                    }
+                    self.reject_in_module(kind, "module units cannot declare `view fn` functions")?;
                     self.bump(); // view
                     self.bump(); // fn
                     items.push(self.parse_fn_loose(
                         None,
-                        FunctionModifiers {
-                            kind: FunctionKind::View,
-                            permission: None,
-                            access_reads: attrs.reads,
-                            access_writes: attrs.writes,
-                            is_test: attrs.is_test,
-                            test_fixture: attrs.test_fixture,
-                        },
+                        attrs.into_modifiers(FunctionKind::View),
                         declaration_start,
                     )?);
                 } else if self.peek(TokenKind::Hajimari) {
-                    if kind == SourceUnitKind::Module {
-                        return Err(self.error(
-                            self.tokens[self.pos].clone(),
-                            "module units cannot declare `hajimari`/`始まり`",
-                        ));
-                    }
+                    self.reject_in_module(kind, "module units cannot declare `hajimari`/`始まり`")?;
                     self.bump();
                     items.push(self.parse_fn_loose(
                         Some(String::from("hajimari")),
-                        FunctionModifiers {
-                            kind: FunctionKind::Hajimari,
-                            permission: None,
-                            access_reads: attrs.reads,
-                            access_writes: attrs.writes,
-                            is_test: attrs.is_test,
-                            test_fixture: attrs.test_fixture,
-                        },
+                        attrs.into_modifiers(FunctionKind::Hajimari),
                         declaration_start,
                     )?);
                 } else if self.peek(TokenKind::Kaizen) {
-                    if kind == SourceUnitKind::Module {
-                        return Err(self.error(
-                            self.tokens[self.pos].clone(),
-                            "module units cannot declare a `kaizen`/`改善` hook",
-                        ));
-                    }
+                    self.reject_in_module(
+                        kind,
+                        "module units cannot declare a `kaizen`/`改善` hook",
+                    )?;
                     self.bump();
                     items.push(self.parse_fn_loose(
                         Some(String::from("kaizen")),
-                        FunctionModifiers {
-                            kind: FunctionKind::Kaizen,
-                            permission: None,
-                            access_reads: attrs.reads,
-                            access_writes: attrs.writes,
-                            is_test: attrs.is_test,
-                            test_fixture: attrs.test_fixture,
-                        },
+                        attrs.into_modifiers(FunctionKind::Kaizen),
                         declaration_start,
                     )?);
                 } else if self.peek_ident_n(0, "meta") {
@@ -1068,21 +1009,11 @@ impl<'a> CstAstLowerer<'a> {
                         "source-level `meta { ... }` is not supported; select execution capabilities and the cycle ceiling in compiler build configuration",
                     ));
                 } else if self.peek_ident_n(0, "fixture") {
-                    if !attrs.is_empty() {
-                        return Err(self.error(
-                            self.tokens[self.pos].clone(),
-                            "function attributes must precede a function",
-                        ));
-                    }
+                    self.reject_item_attributes(&attrs)?;
                     let fixture = self.parse_fixture_decl()?;
                     self.fixtures.push(fixture);
                 } else if self.peek_ident_n(0, "koto_test") {
-                    if !attrs.is_empty() {
-                        return Err(self.error(
-                            self.tokens[self.pos].clone(),
-                            "function attributes must precede a function",
-                        ));
-                    }
+                    self.reject_item_attributes(&attrs)?;
                     self.parse_test_target_decl()?;
                 } else if self.peek(TokenKind::Seiyaku) || self.peek(TokenKind::Module) {
                     let token = self.bump();
@@ -1552,17 +1483,7 @@ impl<'a> CstAstLowerer<'a> {
                 "read" => attrs.reads.append(&mut values),
                 "write" => attrs.writes.append(&mut values),
                 _ => {
-                    return Err(Box::new(ParseError {
-                        code: "K1001",
-                        message: format!("unknown access list `{key}`"),
-                        line: self.tokens[self.pos.saturating_sub(1)].line,
-                        column: self.tokens[self.pos.saturating_sub(1)].column,
-                        snippet: String::new(),
-                        range: self.tokens[self.pos.saturating_sub(1)].range,
-                        fix: None,
-                        expected: None,
-                        expected_owner: None,
-                    }));
+                    return Err(self.previous_error(format!("unknown access list `{key}`")));
                 }
             }
             parsed_any = true;
@@ -1571,17 +1492,9 @@ impl<'a> CstAstLowerer<'a> {
             }
         }
         if !parsed_any {
-            return Err(Box::new(ParseError {
-                code: "K1001",
-                message: "access attribute must include read/write entries".into(),
-                line: self.tokens[self.pos.saturating_sub(1)].line,
-                column: self.tokens[self.pos.saturating_sub(1)].column,
-                snippet: String::new(),
-                range: self.tokens[self.pos.saturating_sub(1)].range,
-                fix: None,
-                expected: None,
-                expected_owner: None,
-            }));
+            return Err(
+                self.previous_error("access attribute must include read/write entries".into())
+            );
         }
         self.expect(TokenKind::RParen)?;
         Ok(())
@@ -1599,32 +1512,15 @@ impl<'a> CstAstLowerer<'a> {
             match key.as_str() {
                 "fixture" => {
                     if attrs.test_fixture.is_some() {
-                        return Err(Box::new(ParseError {
-                            code: "K1001",
-                            message: "duplicate fixture binding in test attribute".into(),
-                            line: self.tokens[self.pos.saturating_sub(1)].line,
-                            column: self.tokens[self.pos.saturating_sub(1)].column,
-                            snippet: String::new(),
-                            range: self.tokens[self.pos.saturating_sub(1)].range,
-                            fix: None,
-                            expected: None,
-                            expected_owner: None,
-                        }));
+                        return Err(self
+                            .previous_error("duplicate fixture binding in test attribute".into()));
                     }
                     attrs.test_fixture = Some(self.expect_ident_or_string()?);
                 }
                 _ => {
-                    return Err(Box::new(ParseError {
-                        code: "K1001",
-                        message: format!("unknown test attribute option `{key}`"),
-                        line: self.tokens[self.pos.saturating_sub(1)].line,
-                        column: self.tokens[self.pos.saturating_sub(1)].column,
-                        snippet: String::new(),
-                        range: self.tokens[self.pos.saturating_sub(1)].range,
-                        fix: None,
-                        expected: None,
-                        expected_owner: None,
-                    }));
+                    return Err(
+                        self.previous_error(format!("unknown test attribute option `{key}`"))
+                    );
                 }
             }
             if self.peek(TokenKind::Comma) {
@@ -1911,30 +1807,12 @@ impl<'a> CstAstLowerer<'a> {
                     };
                     self.expect(TokenKind::RParen)?;
                     if !matches!(modifiers.kind, FunctionKind::Kotoage | FunctionKind::View) {
-                        return Err(Box::new(ParseError {
-                            code: "K1001",
-                            message: "`authorize(...)` is only valid on `kotoage`/`言挙げ` and `view fn` declarations".into(),
-                            line: self.tokens[self.pos.saturating_sub(1)].line,
-                            column: self.tokens[self.pos.saturating_sub(1)].column,
-                            snippet: String::new(),
-                            range: self.tokens[self.pos.saturating_sub(1)].range,
-                            fix: None,
-                            expected: None,
-                            expected_owner: None,
-                        }));
+                        return Err(self.previous_error(
+                            "`authorize(...)` is only valid on `kotoage`/`言挙げ` and `view fn` declarations".into(),
+                        ));
                     }
                     if modifiers.permission.is_some() {
-                        return Err(Box::new(ParseError {
-                            code: "K1001",
-                            message: "duplicate authorize modifier".into(),
-                            line: self.tokens[self.pos.saturating_sub(1)].line,
-                            column: self.tokens[self.pos.saturating_sub(1)].column,
-                            snippet: String::new(),
-                            range: self.tokens[self.pos.saturating_sub(1)].range,
-                            fix: None,
-                            expected: None,
-                            expected_owner: None,
-                        }));
+                        return Err(self.previous_error("duplicate authorize modifier".into()));
                     }
                     modifiers.permission = Some(perm);
                 } else {
@@ -2571,15 +2449,7 @@ impl<'a> CstAstLowerer<'a> {
         let start = self.current_start();
         let expression = self.parse_conditional()?;
         let end = self.previous_end(start);
-        let range = TextRange::new(start, end);
-        if expression
-            .source()
-            .is_some_and(|source| source.range == range)
-        {
-            Ok(expression)
-        } else {
-            Ok(self.source_expression(AstNodeKind::Expression, range, expression))
-        }
+        Ok(self.source_expression_at(TextRange::new(start, end), expression))
     }
 
     fn parse_expr_before_block(&mut self) -> ParseResult<Expr> {
@@ -2654,14 +2524,7 @@ impl<'a> CstAstLowerer<'a> {
             if self.peek(TokenKind::OrOr) {
                 self.bump();
                 let rhs = self.parse_logical_and()?;
-                expr = self.source_expression_from(
-                    start,
-                    Expr::Binary {
-                        op: BinaryOp::Or,
-                        left: Box::new(expr),
-                        right: Box::new(rhs),
-                    },
-                );
+                expr = self.binary_expression(start, BinaryOp::Or, expr, rhs);
             } else {
                 break;
             }
@@ -2676,14 +2539,7 @@ impl<'a> CstAstLowerer<'a> {
             if self.peek(TokenKind::AndAnd) {
                 self.bump();
                 let rhs = self.parse_comparison()?;
-                expr = self.source_expression_from(
-                    start,
-                    Expr::Binary {
-                        op: BinaryOp::And,
-                        left: Box::new(expr),
-                        right: Box::new(rhs),
-                    },
-                );
+                expr = self.binary_expression(start, BinaryOp::And, expr, rhs);
             } else {
                 break;
             }
@@ -2718,14 +2574,7 @@ impl<'a> CstAstLowerer<'a> {
             };
             if let Some(op) = op {
                 let rhs = self.parse_term()?;
-                expr = self.source_expression_from(
-                    start,
-                    Expr::Binary {
-                        op,
-                        left: Box::new(expr),
-                        right: Box::new(rhs),
-                    },
-                );
+                expr = self.binary_expression(start, op, expr, rhs);
             } else {
                 break;
             }
@@ -2748,14 +2597,7 @@ impl<'a> CstAstLowerer<'a> {
             };
             if let Some(op) = op {
                 let rhs = self.parse_factor()?;
-                expr = self.source_expression_from(
-                    start,
-                    Expr::Binary {
-                        op,
-                        left: Box::new(expr),
-                        right: Box::new(rhs),
-                    },
-                );
+                expr = self.binary_expression(start, op, expr, rhs);
             } else {
                 break;
             }
@@ -2781,19 +2623,24 @@ impl<'a> CstAstLowerer<'a> {
             };
             if let Some(op) = op {
                 let rhs = self.parse_unary()?;
-                expr = self.source_expression_from(
-                    start,
-                    Expr::Binary {
-                        op,
-                        left: Box::new(expr),
-                        right: Box::new(rhs),
-                    },
-                );
+                expr = self.binary_expression(start, op, expr, rhs);
             } else {
                 break;
             }
         }
         Ok(expr)
+    }
+
+    #[inline]
+    fn binary_expression(&mut self, start: u32, op: BinaryOp, left: Expr, right: Expr) -> Expr {
+        self.source_expression_from(
+            start,
+            Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+        )
     }
 
     fn parse_unary(&mut self) -> ParseResult<Expr> {
@@ -2814,17 +2661,8 @@ impl<'a> CstAstLowerer<'a> {
                     })?;
                     let expr =
                         self.source_expression_from(minus.range.start, bigint_literal_expr(value));
-                    let mut expr = self.parse_postfix(expr, minus.range.start)?;
-                    for (op, token) in prefixes.into_iter().rev() {
-                        expr = self.source_expression_from(
-                            token.range.start,
-                            Expr::Unary {
-                                op,
-                                expr: Box::new(expr),
-                            },
-                        );
-                    }
-                    return Ok(expr);
+                    let expr = self.parse_postfix(expr, minus.range.start)?;
+                    return Ok(self.apply_unary_prefixes(expr, prefixes));
                 }
                 if let Some(token) = self.tokens.get(self.pos).cloned()
                     && let TokenKind::DecimalLiteral(spelling) = token.kind.clone()
@@ -2841,17 +2679,8 @@ impl<'a> CstAstLowerer<'a> {
                         source: SourceRange::new(self.facts.source_map.source(), range),
                         expression: Box::new(Expr::DecimalLiteral(format!("-{spelling}"))),
                     };
-                    let mut expr = self.parse_postfix(expr, minus.range.start)?;
-                    for (op, token) in prefixes.into_iter().rev() {
-                        expr = self.source_expression_from(
-                            token.range.start,
-                            Expr::Unary {
-                                op,
-                                expr: Box::new(expr),
-                            },
-                        );
-                    }
-                    return Ok(expr);
+                    let expr = self.parse_postfix(expr, minus.range.start)?;
+                    return Ok(self.apply_unary_prefixes(expr, prefixes));
                 }
                 prefixes.push((UnaryOp::Neg, minus));
             } else if self.peek(TokenKind::Bang) {
@@ -2863,7 +2692,12 @@ impl<'a> CstAstLowerer<'a> {
 
         let postfix_start = self.current_start();
         let primary = self.parse_primary()?;
-        let mut expr = self.parse_postfix(primary, postfix_start)?;
+        let expr = self.parse_postfix(primary, postfix_start)?;
+        Ok(self.apply_unary_prefixes(expr, prefixes))
+    }
+
+    #[inline]
+    fn apply_unary_prefixes(&mut self, mut expr: Expr, prefixes: Vec<(UnaryOp, Token)>) -> Expr {
         for (op, token) in prefixes.into_iter().rev() {
             expr = self.source_expression_from(
                 token.range.start,
@@ -2873,7 +2707,7 @@ impl<'a> CstAstLowerer<'a> {
                 },
             );
         }
-        Ok(expr)
+        expr
     }
 
     fn parse_postfix(&mut self, mut expr: Expr, expression_start: u32) -> ParseResult<Expr> {
@@ -2972,23 +2806,7 @@ impl<'a> CstAstLowerer<'a> {
                     );
                 }
             } else if self.peek(TokenKind::LBracket) {
-                self.bump();
-                let idx = self.parse_expr()?;
-                self.expect(TokenKind::RBracket)?;
-                let range = TextRange::new(expression_start, self.previous_end(expression_start));
-                let node = self.facts.source_map.allocate_owned(
-                    AstNodeKind::IndexExpression,
-                    range,
-                    self.current_function,
-                );
-                expr = Expr::Source {
-                    node,
-                    source: SourceRange::new(self.facts.source_map.source(), range),
-                    expression: Box::new(Expr::Index {
-                        target: Box::new(expr),
-                        index: Box::new(idx),
-                    }),
-                };
+                expr = self.parse_index_expression(expr, expression_start)?;
             } else if self.peek(TokenKind::Question) && !self.question_starts_ternary() {
                 self.bump();
                 expr =
@@ -2998,6 +2816,27 @@ impl<'a> CstAstLowerer<'a> {
             }
         }
         Ok(expr)
+    }
+
+    #[inline]
+    fn parse_index_expression(&mut self, target: Expr, expression_start: u32) -> ParseResult<Expr> {
+        self.bump();
+        let index = self.parse_expr()?;
+        self.expect(TokenKind::RBracket)?;
+        let range = TextRange::new(expression_start, self.previous_end(expression_start));
+        let node = self.facts.source_map.allocate_owned(
+            AstNodeKind::IndexExpression,
+            range,
+            self.current_function,
+        );
+        Ok(Expr::Source {
+            node,
+            source: SourceRange::new(self.facts.source_map.source(), range),
+            expression: Box::new(Expr::Index {
+                target: Box::new(target),
+                index: Box::new(index),
+            }),
+        })
     }
 
     fn parse_primary(&mut self) -> ParseResult<Expr> {
@@ -3057,14 +2896,7 @@ impl<'a> CstAstLowerer<'a> {
             }
         };
         let range = TextRange::new(tok.range.start, self.previous_end(tok.range.end));
-        if expression
-            .source()
-            .is_some_and(|source| source.range == range)
-        {
-            Ok(expression)
-        } else {
-            Ok(self.source_expression(AstNodeKind::Expression, range, expression))
-        }
+        Ok(self.source_expression_at(range, expression))
     }
 
     fn parse_list_expression(&mut self, opening: Token) -> ParseResult<Expr> {
@@ -3142,24 +2974,11 @@ impl<'a> CstAstLowerer<'a> {
         if self.peek(TokenKind::RParen) {
             let opening = openings.last().expect("at least one opening parenthesis");
             let closing = self.bump();
-            let line_text = self
-                .source
-                .lines()
-                .nth(opening.line.saturating_sub(1))
-                .unwrap_or("");
-            let caret = " ".repeat(opening.column.saturating_sub(1)) + "^";
-            return Err(Box::new(ParseError {
-                code: "K1001",
-                message: "source-level unit value `()` is not part of Kotodama V1; omit a return value instead"
-                    .into(),
-                line: opening.line,
-                column: opening.column,
-                snippet: format!("{line_text}\n{caret}"),
-                range: TextRange::new(opening.range.start, closing.range.end),
-                fix: None,
-                expected: None,
-                expected_owner: None,
-            }));
+            return Err(self.spanned_error(
+                opening,
+                TextRange::new(opening.range.start, closing.range.end),
+                "source-level unit value `()` is not part of Kotodama V1; omit a return value instead".into(),
+            ));
         }
 
         let mut expression = self.parse_expr()?;
@@ -3861,24 +3680,11 @@ impl<'a> CstAstLowerer<'a> {
     }
 
     fn tuple_type_arity_error(&self, opening: &Token, closing: &Token) -> Box<ParseError> {
-        let line_text = self
-            .source
-            .lines()
-            .nth(opening.line.saturating_sub(1))
-            .unwrap_or("");
-        let caret = " ".repeat(opening.column.saturating_sub(1)) + "^";
-        Box::new(ParseError {
-            code: "K1001",
-            message: "tuple types require at least two elements; omit the return type for Unit"
-                .into(),
-            line: opening.line,
-            column: opening.column,
-            snippet: format!("{line_text}\n{caret}"),
-            range: TextRange::new(opening.range.start, closing.range.end),
-            fix: None,
-            expected: None,
-            expected_owner: None,
-        })
+        self.spanned_error(
+            opening,
+            TextRange::new(opening.range.start, closing.range.end),
+            "tuple types require at least two elements; omit the return type for Unit".into(),
+        )
     }
 
     fn try_parse_lvalue_expr(&mut self) -> ParseResult<Expr> {
@@ -3931,23 +3737,7 @@ impl<'a> CstAstLowerer<'a> {
                     }),
                 };
             } else if self.peek(TokenKind::LBracket) {
-                self.bump();
-                let idx = self.parse_expr()?;
-                self.expect(TokenKind::RBracket)?;
-                let range = TextRange::new(expression_start, self.previous_end(expression_start));
-                let node = self.facts.source_map.allocate_owned(
-                    AstNodeKind::IndexExpression,
-                    range,
-                    self.current_function,
-                );
-                expr = Expr::Source {
-                    node,
-                    source: SourceRange::new(self.facts.source_map.source(), range),
-                    expression: Box::new(Expr::Index {
-                        target: Box::new(expr),
-                        index: Box::new(idx),
-                    }),
-                };
+                expr = self.parse_index_expression(expr, expression_start)?;
             } else {
                 break;
             }
@@ -4049,14 +3839,7 @@ impl<'a> CstAstLowerer<'a> {
 
     fn expect(&mut self, kind: TokenKind) -> ParseResult<()> {
         let expected = expected_syntax_kind(&kind);
-        let tok = self.tokens.get(self.pos).cloned().unwrap_or_else(|| Token {
-            kind: TokenKind::EOF,
-            line: self.tokens.last().map_or(1, |token| token.line),
-            column: self.tokens.last().map_or(1, |token| token.column),
-            range: self.tokens.last().map_or(TextRange::empty(0), |token| {
-                TextRange::empty(token.range.end)
-            }),
-        });
+        let tok = self.token_or_eof(1);
         if tok.kind == kind {
             self.bump();
             Ok(())
@@ -4078,14 +3861,7 @@ impl<'a> CstAstLowerer<'a> {
             return Ok(());
         }
         if self.recover && insertion_is_unambiguous {
-            let token = self.tokens.get(self.pos).cloned().unwrap_or_else(|| Token {
-                kind: TokenKind::EOF,
-                line: self.tokens.last().map_or(1, |token| token.line),
-                column: self.tokens.last().map_or(1, |token| token.column),
-                range: self.tokens.last().map_or(TextRange::empty(0), |token| {
-                    TextRange::empty(token.range.end)
-                }),
-            });
+            let token = self.token_or_eof(1);
             let mut error = self.error(token, &format!("{kind:?}"));
             error.expected = expected_syntax_kind(&kind);
             error.expected_owner = self.syntax.current();
@@ -4093,6 +3869,23 @@ impl<'a> CstAstLowerer<'a> {
             return Ok(());
         }
         self.expect(kind)
+    }
+
+    fn token_or_eof(&self, fallback_position: usize) -> Token {
+        self.tokens.get(self.pos).cloned().unwrap_or_else(|| Token {
+            kind: TokenKind::EOF,
+            line: self
+                .tokens
+                .last()
+                .map_or(fallback_position, |token| token.line),
+            column: self
+                .tokens
+                .last()
+                .map_or(fallback_position, |token| token.column),
+            range: self.tokens.last().map_or(TextRange::empty(0), |token| {
+                TextRange::empty(token.range.end)
+            }),
+        })
     }
 
     fn number_to_usize(&self, token: &Token, value: &str, context: &str) -> ParseResult<usize> {
@@ -4104,19 +3897,37 @@ impl<'a> CstAstLowerer<'a> {
     }
 
     fn range_error(&self, token: &Token, message: String) -> Box<ParseError> {
+        self.spanned_error(token, token.range, message)
+    }
+
+    fn spanned_error(&self, token: &Token, range: TextRange, message: String) -> Box<ParseError> {
         let line_text = self
             .source
             .lines()
             .nth(token.line.saturating_sub(1))
             .unwrap_or("");
         let caret = " ".repeat(token.column.saturating_sub(1)) + "^";
+        Self::build_error(token, range, message, format!("{line_text}\n{caret}"))
+    }
+
+    fn previous_error(&self, message: String) -> Box<ParseError> {
+        let token = &self.tokens[self.pos.saturating_sub(1)];
+        Self::build_error(token, token.range, message, String::new())
+    }
+
+    fn build_error(
+        token: &Token,
+        range: TextRange,
+        message: String,
+        snippet: String,
+    ) -> Box<ParseError> {
         Box::new(ParseError {
             code: "K1001",
             message,
             line: token.line,
             column: token.column,
-            snippet: format!("{line_text}\n{caret}"),
-            range: token.range,
+            snippet,
+            range,
             fix: None,
             expected: None,
             expected_owner: None,
@@ -4360,14 +4171,7 @@ impl<'a> CstAstLowerer<'a> {
     }
 
     fn bump(&mut self) -> Token {
-        let tok = self.tokens.get(self.pos).cloned().unwrap_or(Token {
-            kind: TokenKind::EOF,
-            line: self.tokens.last().map_or(0, |t| t.line),
-            column: self.tokens.last().map_or(0, |t| t.column),
-            range: self.tokens.last().map_or(TextRange::empty(0), |token| {
-                TextRange::empty(token.range.end)
-            }),
-        });
+        let tok = self.token_or_eof(0);
         if self.pos < self.tokens.len() {
             self.pos += 1;
         }
@@ -4378,17 +4182,12 @@ impl<'a> CstAstLowerer<'a> {
         let line_text = self.source.lines().nth(token.line - 1).unwrap_or("");
         let caret = " ".repeat(token.column.saturating_sub(1)) + "^";
         let message = format!("expected {expected} but found {kind:?}", kind = token.kind);
-        Box::new(ParseError {
-            code: "K1001",
+        Self::build_error(
+            &token,
+            token.range,
             message,
-            line: token.line,
-            column: token.column,
-            snippet: format!("{line_text}\n{caret}"),
-            range: token.range,
-            fix: None,
-            expected: None,
-            expected_owner: None,
-        })
+            format!("{line_text}\n{caret}"),
+        )
     }
 
     fn coded_error(
@@ -4706,6 +4505,131 @@ mod tests {
         parse(&format!("module TestModule {{ {body} }}"))
     }
 
+    fn parse_error(source: &str, expected: &[&str]) {
+        let error = parse(source).expect_err("source must fail parsing");
+        assert_messages(&error, expected);
+    }
+
+    fn module_error(source: &str, expected: &[&str]) {
+        let error = parse_module(source).expect_err("module body must fail parsing");
+        assert_messages(&error, expected);
+    }
+
+    fn assert_messages(error: &str, expected: &[&str]) {
+        for message in expected {
+            assert!(error.contains(message), "unexpected error: {error}");
+        }
+    }
+
+    fn parse_errors(sources: &[&str], expected: &[&str]) {
+        for source in sources {
+            parse_error(source, expected);
+        }
+    }
+
+    fn module_errors(sources: &[&str], expected: &[&str]) {
+        for source in sources {
+            module_error(source, expected);
+        }
+    }
+
+    fn parse_all(sources: &[&str]) {
+        for source in sources {
+            parse(source).expect("source must parse");
+        }
+    }
+
+    fn module_program(source: &str, item_count: usize) -> Program {
+        let program = parse_module(source).expect("module body must parse");
+        assert_eq!(program.items.len(), item_count);
+        program
+    }
+
+    fn function(program: &Program, index: usize) -> &Function {
+        let Item::Function(function) = &program.items[index] else {
+            panic!("expected function item");
+        };
+        function
+    }
+
+    fn module_function(source: &str, index: usize) -> Function {
+        take_function(parse_module(source).expect("module body must parse"), index)
+    }
+
+    fn source_function(source: &str, index: usize) -> Function {
+        take_function(parse(source).expect("source must parse"), index)
+    }
+
+    fn take_function(program: Program, index: usize) -> Function {
+        let Some(Item::Function(function)) = program.items.into_iter().nth(index) else {
+            panic!("expected function item");
+        };
+        function
+    }
+
+    fn functions(program: &Program) -> Vec<&Function> {
+        program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Function(function) => Some(function),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn statement_expression(function: &Function, index: usize) -> &Expr {
+        let Statement::Expr(expression) = function.body.statements[index].kind() else {
+            panic!("expected expression statement");
+        };
+        expression
+    }
+
+    fn let_value(function: &Function, index: usize) -> &Expr {
+        let Statement::Let { value, .. } = function.body.statements[index].kind() else {
+            panic!("expected let statement");
+        };
+        value
+    }
+
+    fn tail(function: &Function) -> &Expr {
+        function.body.tail.as_deref().expect("function tail")
+    }
+
+    fn call_parts(expression: &Expr) -> (&str, &[Expr], Option<&[String]>, bool) {
+        let Expr::Call {
+            name,
+            args,
+            argument_names,
+            implicit_receiver,
+        } = expression.kind()
+        else {
+            panic!("expected call expression");
+        };
+        (name, args, argument_names.as_deref(), *implicit_receiver)
+    }
+
+    fn trigger(program: &Program) -> &TriggerDecl {
+        program
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Trigger(trigger) => Some(trigger),
+                _ => None,
+            })
+            .expect("trigger present")
+    }
+
+    fn trigger_source(body: &str) -> String {
+        format!(
+            "seiyaku C {{ kotoage fn run() authorize(\"Run\") {{}} trigger wake -> run {{ {body} }} }}"
+        )
+    }
+
+    fn trigger_program(body: &str) -> Program {
+        parse(&trigger_source(body)).expect("trigger declaration must parse")
+    }
+
     fn sample_account_literal() -> String {
         iroha_data_model::account::AccountId::new(
             "ed0120A98BAFB0663CE08D75EBD506FEC38A84E576A7C9B0897693ED4B04FD9EF2D18D"
@@ -4717,49 +4641,33 @@ mod tests {
 
     #[test]
     fn parse_return_statements() {
-        let src = "fn f() { return; return 1; }";
-        let prog = parse_module(src).unwrap();
-        assert_eq!(prog.items.len(), 1);
-        let f = match &prog.items[0] {
-            Item::Function(f) => f,
-            _ => panic!("expected function item"),
-        };
+        let prog = module_program("fn f() { return; return 1; }", 1);
+        let f = function(&prog, 0);
         assert_eq!(f.body.statements.len(), 2);
-        match f.body.statements[0].kind() {
-            Statement::Return(None) => {}
-            _ => panic!("no return;"),
-        }
-        match f.body.statements[1].kind() {
-            Statement::Return(Some(_)) => {}
-            _ => panic!("no return expr"),
-        }
+        assert!(matches!(
+            f.body.statements[0].kind(),
+            Statement::Return(None)
+        ));
+        assert!(matches!(
+            f.body.statements[1].kind(),
+            Statement::Return(Some(_))
+        ));
     }
 
     #[test]
     fn conditional_parser_preserves_nested_then_and_else_associativity() {
-        let program = parse_module("fn f() { return a ? b ? c : d : e ? f : g; }")
-            .expect("parse nested conditional");
-        let Item::Function(function) = &program.items[0] else {
-            panic!("expected function item");
-        };
+        let function = module_function("fn f() { return a ? b ? c : d : e ? f : g; }", 0);
         let Statement::Return(Some(expression)) = function.body.statements[0].kind() else {
             panic!("expected return expression");
         };
-        let Expr::Conditional {
-            then_expr,
-            else_expr,
-            ..
-        } = expression.kind()
-        else {
-            panic!("expected outer conditional return");
-        };
         assert!(
-            matches!(then_expr.kind(), Expr::Conditional { .. }),
-            "the nested then arm must bind to the outer conditional"
-        );
-        assert!(
-            matches!(else_expr.kind(), Expr::Conditional { .. }),
-            "the nested else arm must bind to the outer conditional"
+            matches!(
+                expression.kind(),
+                Expr::Conditional { then_expr, else_expr, .. }
+                    if matches!(then_expr.kind(), Expr::Conditional { .. })
+                        && matches!(else_expr.kind(), Expr::Conditional { .. })
+            ),
+            "the nested then and else arms must bind to the outer conditional"
         );
     }
 
@@ -4770,42 +4678,28 @@ mod tests {
         let Item::Struct(definition) = &program.items[0] else {
             panic!("expected struct item");
         };
-        let TypeExpr::Generic { base, args } = definition.fields[0].1.kind() else {
-            panic!("expected Result generic");
-        };
-        assert_eq!(base, "Result");
-        let TypeExpr::Generic {
-            base: option_base,
-            args: option_args,
-        } = args[0].kind()
-        else {
-            panic!("expected Option generic");
-        };
-        assert_eq!(option_base, "Option");
-        assert!(matches!(option_args[0].kind(), TypeExpr::Path(path) if path == "int"));
-        let TypeExpr::Tuple(elements) = args[1].kind() else {
-            panic!("expected tuple type");
-        };
-        assert!(matches!(elements[0].kind(), TypeExpr::Path(path) if path == "bool"));
-        assert!(matches!(elements[1].kind(), TypeExpr::Path(path) if path == "string"));
+        assert!(matches!(
+            definition.fields[0].1.kind(),
+            TypeExpr::Generic { base, args }
+                if base == "Result"
+                    && matches!(args[0].kind(), TypeExpr::Generic { base, args }
+                        if base == "Option"
+                            && matches!(args[0].kind(), TypeExpr::Path(path) if path == "int"))
+                    && matches!(args[1].kind(), TypeExpr::Tuple(elements)
+                        if matches!(elements[0].kind(), TypeExpr::Path(path) if path == "bool")
+                            && matches!(elements[1].kind(), TypeExpr::Path(path) if path == "string"))
+        ));
     }
 
     #[test]
     fn parses_list_literals_and_filtered_comprehensions() {
-        let program = parse_module(
+        let function = module_function(
             "fn lists() { let values = [1, 2,]; let doubled = [value * 2 for value in values if value > 0]; }",
-        )
-        .expect("parse bounded List forms");
-        let Item::Function(function) = &program.items[0] else {
-            panic!("expected function item");
-        };
-        let Statement::Let { value, .. } = function.body.statements[0].kind() else {
-            panic!("expected literal binding");
-        };
+            0,
+        );
+        let value = let_value(&function, 0);
         assert!(matches!(value.kind(), Expr::List(items) if items.len() == 2));
-        let Statement::Let { value, .. } = function.body.statements[1].kind() else {
-            panic!("expected comprehension binding");
-        };
+        let value = let_value(&function, 1);
         assert!(matches!(
             value.kind(),
             Expr::ListComprehension {
@@ -4818,13 +4712,10 @@ mod tests {
 
     #[test]
     fn canonical_public_parse_output_contains_no_provenance_wrappers() {
-        let program = parse_module(
+        let function = module_function(
             "fn clean(List<int, 4> values) -> bool { let copy = [item for item in values if true]; copy.contains(1) }",
-        )
-        .expect("parse representative source-backed tree");
-        let Item::Function(function) = &program.items[0] else {
-            panic!("expected function item")
-        };
+            0,
+        );
 
         let parameter_ty = function.params[0].ty.as_ref().expect("parameter type");
         assert!(parameter_ty.source().is_none());
@@ -4852,7 +4743,7 @@ mod tests {
         assert!(source.source().is_none());
         assert!(condition.source().is_none());
 
-        let tail = function.body.tail.as_deref().expect("call tail");
+        let tail = tail(&function);
         assert!(tail.source().is_none());
         let Expr::Call { args, .. } = tail else {
             panic!("method call")
@@ -4862,26 +4753,22 @@ mod tests {
 
     #[test]
     fn list_type_capacity_is_preserved_as_a_constant_argument() {
-        let program = parse_module("fn values(List<Option<int>, 64> input) {}").expect("List type");
-        let Item::Function(function) = &program.items[0] else {
-            panic!("expected function item");
-        };
+        let function = module_function("fn values(List<Option<int>, 64> input) {}", 0);
         let Some(parameter_type) = &function.params[0].ty else {
             panic!("expected parameter type");
         };
-        let TypeExpr::Generic { base, args } = parameter_type.kind() else {
-            panic!("expected generic List type");
-        };
-        assert_eq!(base, "List");
-        assert!(matches!(args[0].kind(), TypeExpr::Generic { base, .. } if base == "Option"));
-        assert!(matches!(args[1].kind(), TypeExpr::Const(64)));
+        assert!(matches!(
+            parameter_type.kind(),
+            TypeExpr::Generic { base, args }
+                if base == "List"
+                    && matches!(args[0].kind(), TypeExpr::Generic { base, .. } if base == "Option")
+                    && matches!(args[1].kind(), TypeExpr::Const(64))
+        ));
     }
 
     #[test]
     fn malformed_list_expression_reports_the_closing_delimiter() {
-        let error = parse_module("fn invalid() { let values = [1, 2; }")
-            .expect_err("unterminated List must fail");
-        assert!(error.contains("RBracket"), "{error}");
+        module_error("fn invalid() { let values = [1, 2; }", &["RBracket"]);
     }
 
     #[test]
@@ -4904,17 +4791,13 @@ mod tests {
                 "tuple types require at least two elements",
             ),
         ] {
-            let error = parse_module(body).expect_err("invalid Unit/tuple surface must fail");
-            assert!(error.contains(expected), "unexpected error: {error}");
+            module_error(body, &[expected]);
         }
 
-        let grouped = parse_module(
+        let grouped_function = module_function(
             "fn grouped() -> int { return (1); } fn pair((int, bool) value) -> (int, bool) { return (1, true); } fn omitted() { return; }",
-        )
-        .expect("grouping, real tuples, and omitted Unit returns remain valid");
-        let Item::Function(grouped_function) = &grouped.items[0] else {
-            panic!("expected grouped function")
-        };
+            0,
+        );
         assert!(matches!(
             grouped_function.body.statements[0].kind(),
             Statement::Return(Some(value)) if matches!(value.kind(), Expr::IntLiteral(value) if value == &BigInt::one())
@@ -4923,37 +4806,19 @@ mod tests {
 
     #[test]
     fn else_if_is_represented_as_a_nested_if_in_the_else_block() {
-        let program = parse_module(
+        let function = module_function(
             "fn classify(int value) -> int { if value < 0 { return -1; } else if value == 0 { return 0; } else { return 1; } }",
-        )
-        .expect("parse documented else-if chain");
-        let Item::Function(function) = &program.items[0] else {
-            panic!("expected function")
-        };
-        let Expr::If {
-            else_branch: Some(outer_else),
-            ..
-        } = function
-            .body
-            .tail
-            .as_deref()
-            .expect("divergent if tail")
-            .kind()
-        else {
-            panic!("expected outer divergent if tail with else")
-        };
-        let Expr::If {
-            else_branch: Some(inner_else),
-            ..
-        } = outer_else
-            .tail
-            .as_deref()
-            .expect("nested divergent if tail")
-            .kind()
-        else {
-            panic!("else-if must remain one nested divergent if expression")
-        };
-        assert_eq!(inner_else.statements.len(), 1);
+            0,
+        );
+        assert!(matches!(
+            tail(&function).kind(),
+            Expr::If { else_branch: Some(outer_else), .. }
+                if matches!(
+                    outer_else.tail.as_deref().map(Expr::kind),
+                    Some(Expr::If { else_branch: Some(inner_else), .. })
+                        if inner_else.statements.len() == 1
+                )
+        ));
     }
 
     #[test]
@@ -4984,7 +4849,7 @@ mod tests {
                 function.body.statements.is_empty(),
                 "{expected} tail must not be demoted to a statement"
             );
-            let tail = function.body.tail.as_deref().expect("control-flow tail");
+            let tail = tail(function);
             assert!(
                 matches!(
                     (expected, tail.kind()),
@@ -5007,25 +4872,21 @@ mod tests {
         )
         .expect("parse list ternary and propagation-index adjacency");
 
-        let Item::Function(choose) = &program.items[0] else {
-            panic!("expected choose function")
-        };
+        let choose = function(&program, 0);
         assert!(matches!(
-            choose.body.tail.as_deref().map(Expr::kind),
-            Some(Expr::Conditional {
+            tail(choose).kind(),
+            Expr::Conditional {
                 then_expr,
                 else_expr,
                 ..
-            }) if matches!(then_expr.kind(), Expr::List(_))
+            } if matches!(then_expr.kind(), Expr::List(_))
                 && matches!(else_expr.kind(), Expr::List(_))
         ));
 
-        let Item::Function(index) = &program.items[1] else {
-            panic!("expected index function")
-        };
+        let index = function(&program, 1);
         assert!(matches!(
-            index.body.tail.as_deref().map(Expr::kind),
-            Some(Expr::Index { target, .. })
+            tail(index).kind(),
+            Expr::Index { target, .. }
                 if matches!(target.kind(), Expr::Propagate(_))
         ));
     }
@@ -5049,28 +4910,21 @@ mod tests {
         )
         .expect("parse expression-oriented V1 control flow");
 
-        let functions = program
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Function(function) => Some(function),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let functions = functions(&program);
         assert!(matches!(
-            functions[0].body.tail.as_deref().map(Expr::kind),
-            Some(Expr::Ident(name)) if name == "value"
+            tail(functions[0]).kind(),
+            Expr::Ident(name) if name == "value"
         ));
         assert!(matches!(
-            functions[1].body.tail.as_deref().map(Expr::kind),
-            Some(Expr::If {
+            tail(functions[1]).kind(),
+            Expr::If {
                 else_branch: Some(_),
                 ..
-            })
+            }
         ));
         assert!(matches!(
-            functions[2].body.tail.as_deref().map(Expr::kind),
-            Some(Expr::Match { arms, .. }) if arms.len() == 2
+            tail(functions[2]).kind(),
+            Expr::Match { arms, .. } if arms.len() == 2
         ));
         assert_eq!(functions[3].body.statements.len(), 1);
         assert!(matches!(
@@ -5084,16 +4938,13 @@ mod tests {
 
     #[test]
     fn postfix_propagation_binds_tighter_than_ternary() {
-        let program = parse_module(
+        let function = module_function(
             "fn choose(bool condition, Option<int> maybe, int fallback) -> int { condition ? maybe? : fallback }",
-        )
-        .expect("parse ternary containing postfix propagation");
-        let Item::Function(function) = &program.items[0] else {
-            panic!("function item")
-        };
+            0,
+        );
         assert!(matches!(
-            function.body.tail.as_deref().map(Expr::kind),
-            Some(Expr::Conditional { then_expr, .. })
+            tail(&function).kind(),
+            Expr::Conditional { then_expr, .. }
                 if matches!(then_expr.kind(), Expr::Propagate(value)
                     if matches!(value.kind(), Expr::Ident(name) if name == "maybe"))
         ));
@@ -5111,7 +4962,7 @@ mod tests {
         )
         .expect("parse canonical active-only constructors");
         let tails = program.items.iter().filter_map(|item| match item {
-            Item::Function(function) => function.body.tail.as_deref().map(Expr::kind),
+            Item::Function(function) => Some(tail(function).kind()),
             _ => None,
         });
         assert!(matches!(
@@ -5131,17 +4982,13 @@ mod tests {
                 "Result::ok(1)",
             ),
         ] {
-            let error = parse_module(source).expect_err("legacy constructor must be rejected");
-            assert!(error.contains("E_LEGACY_SUM_CONSTRUCTOR"), "{error}");
-            assert!(error.contains(replacement), "{error}");
+            module_error(source, &["E_LEGACY_SUM_CONSTRUCTOR", replacement]);
         }
     }
 
     #[test]
     fn mutable_bindings_still_require_initializers() {
-        let error = parse_module("fn invalid() { var int value; }")
-            .expect_err("uninitialized locals are not part of V1");
-        assert!(error.contains("Equal"), "unexpected error: {error}");
+        module_error("fn invalid() { var int value; }", &["Equal"]);
     }
 
     #[test]
@@ -5171,25 +5018,20 @@ mod tests {
 
     #[test]
     fn parse_bools_and_logical_ops() {
-        let src = "fn g() { let x = true && !false; }";
-        let prog = parse_module(src).unwrap();
-        assert_eq!(prog.items.len(), 1);
+        module_program("fn g() { let x = true && !false; }", 1);
     }
 
     #[test]
     fn parse_assignment_and_break_continue() {
-        let src = "fn h() { var x = 0; x = 1; for i in range(10) { if i == 3 { break; } if i == 5 { continue; } } }";
-        let prog = parse_module(src).unwrap();
-        assert_eq!(prog.items.len(), 1);
+        module_program(
+            "fn h() { var x = 0; x = 1; for i in range(10) { if i == 3 { break; } if i == 5 { continue; } } }",
+            1,
+        );
     }
 
     #[test]
     fn parse_preserves_local_binding_mutability() {
-        let program = parse_module("fn f() { let fixed = 1; var int changing = 2; }")
-            .expect("parse let and var bindings");
-        let Item::Function(function) = &program.items[0] else {
-            panic!("expected function")
-        };
+        let function = module_function("fn f() { let fixed = 1; var int changing = 2; }", 0);
         assert!(matches!(
             function.body.statements[0].kind(),
             Statement::Let { mutable: false, .. }
@@ -5216,14 +5058,7 @@ mod tests {
         let prog = parse(src).unwrap();
         assert_eq!(prog.unit.kind, SourceUnitKind::Seiyaku);
         assert_eq!(prog.unit.name, "Payments");
-        let functions = prog
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Function(function) => Some(function),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let functions = functions(&prog);
         assert_eq!(functions.len(), 5);
         assert_eq!(functions[0].name, "hajimari");
         assert_eq!(functions[0].modifiers.kind, FunctionKind::Hajimari);
@@ -5244,10 +5079,7 @@ mod tests {
             "seiyaku Demo { kaizen() authorize(\"KaizenPermission\") {} }",
         ] {
             let error = parse(source).expect_err("lifecycle authorization is runtime-owned");
-            assert!(
-                error.contains("lifecycle authorization is runtime-defined"),
-                "unexpected error: {error}"
-            );
+            assert_messages(&error, &["lifecycle authorization is runtime-defined"]);
         }
     }
 
@@ -5262,7 +5094,7 @@ mod tests {
 
     #[test]
     fn parse_canonical_context_and_ledger_namespaces() {
-        let program = parse(
+        let function = source_function(
             r#"
             seiyaku Payments {
                 kotoage fn transfer(
@@ -5282,29 +5114,17 @@ mod tests {
                 }
             }
             "#,
-        )
-        .expect("parse canonical namespaces");
-        let Item::Function(function) = &program.items[0] else {
-            panic!("expected function")
-        };
-        let Statement::Let { value, .. } = function.body.statements[0].kind() else {
-            panic!("expected authority binding")
-        };
-        assert!(matches!(
-            value.kind(),
-            Expr::Call { name, .. } if name == "context::authority"
-        ));
-        let Statement::Expr(call) = function.body.statements[1].kind() else {
-            panic!("expected ledger call statement");
-        };
-        assert!(
-            matches!(call.kind(), Expr::Call { name, .. } if name == "ledger::asset::transfer")
+            0,
         );
+        let value = let_value(&function, 0);
+        assert_eq!(call_parts(value).0, "context::authority");
+        let call = statement_expression(&function, 1);
+        assert_eq!(call_parts(call).0, "ledger::asset::transfer");
     }
 
     #[test]
     fn keyword_tokens_are_admitted_only_in_required_namespace_positions() {
-        let program = parse(
+        let function = source_function(
             r#"
             seiyaku Controls {
                 kotoage fn update(Name path, Name trigger_id) authorize("Control") {
@@ -5313,26 +5133,12 @@ mod tests {
                 }
             }
             "#,
-        )
-        .expect("parse keyword-backed V1 namespaces");
-        let function = program
-            .items
-            .iter()
-            .find_map(|item| match item {
-                Item::Function(function) if function.name == "update" => Some(function),
-                _ => None,
-            })
-            .expect("update entrypoint");
-        let Statement::Expr(state_call) = function.body.statements[0].kind() else {
-            panic!("expected state call statement");
-        };
-        assert!(matches!(state_call.kind(), Expr::Call { name, .. } if name == "state::set"));
-        let Statement::Expr(trigger_call) = function.body.statements[1].kind() else {
-            panic!("expected trigger call statement");
-        };
-        assert!(
-            matches!(trigger_call.kind(), Expr::Call { name, .. } if name == "ledger::trigger::set_enabled")
+            0,
         );
+        let state_call = statement_expression(&function, 0);
+        assert_eq!(call_parts(state_call).0, "state::set");
+        let trigger_call = statement_expression(&function, 1);
+        assert_eq!(call_parts(trigger_call).0, "ledger::trigger::set_enabled");
 
         for binding in ["state", "trigger"] {
             let source = format!("seiyaku Reserved {{ fn bad() {{ let {binding} = 1; }} }}");
@@ -5344,71 +5150,71 @@ mod tests {
 
     #[test]
     fn english_declaration_spellings_are_rejected() {
-        for source in [
-            "contract Legacy {}",
-            "seiyaku Legacy { entry fn run() authorize(\"Run\") {} }",
-            "seiyaku Legacy { init() {} }",
-            "seiyaku Legacy { upgrade() {} }",
-            "seiyaku Legacy { kotoage fn run() permission(Admin) {} }",
-        ] {
-            parse(source).expect_err("English declaration spelling must be rejected");
-        }
+        parse_errors(
+            &[
+                "contract Legacy {}",
+                "seiyaku Legacy { entry fn run() authorize(\"Run\") {} }",
+                "seiyaku Legacy { init() {} }",
+                "seiyaku Legacy { upgrade() {} }",
+                "seiyaku Legacy { kotoage fn run() permission(Admin) {} }",
+            ],
+            &[],
+        );
     }
 
     #[test]
     fn branded_keywords_are_contextual_namespace_segments_only() {
-        for source in [
+        parse_all(&[
             "module M { fn f() { context::kotoage(); ledger::seiyaku::grant_kotoage(); test::invoke_kotoage(kotoage: \"run\", arguments: Json::parse(\"{}\")); } }",
             "module M { fn f() { context::言挙げ(); ledger::誓約::grant_kotoage(); test::invoke_kotoage(言挙げ: \"run\", arguments: Json::parse(\"{}\")); } }",
-        ] {
-            parse(source).expect("branded capability path must parse");
-        }
+        ]);
 
-        for source in [
-            "module M { fn f() { kotoage(); } }",
-            "module M { fn f() { seiyaku::grant_kotoage(); } }",
-            "module M { fn f() { let kotoage = 1; } }",
-            "module M { fn f() { let seiyaku = 1; } }",
-        ] {
-            parse(source).expect_err("branded declaration keyword must stay reserved");
-        }
+        parse_errors(
+            &[
+                "module M { fn f() { kotoage(); } }",
+                "module M { fn f() { seiyaku::grant_kotoage(); } }",
+                "module M { fn f() { let kotoage = 1; } }",
+                "module M { fn f() { let seiyaku = 1; } }",
+            ],
+            &[],
+        );
     }
 
     #[test]
     fn branded_japanese_declaration_keywords_are_first_class() {
-        for source in [
+        parse_all(&[
             "誓約 Demo {}",
             "seiyaku Demo { 始まり() {} }",
             "seiyaku Demo { 言挙げ fn run() authorize(\"Run\") {} }",
             "seiyaku Demo { 改善() {} }",
-        ] {
-            parse(source).expect("branded Japanese declaration syntax must parse");
-        }
+        ]);
     }
 
     #[test]
     fn exactly_one_named_source_unit_is_required() {
-        for source in [
-            "fn main() {}",
-            "seiyaku First {} seiyaku Second {}",
-            "module First {} module Second {}",
-        ] {
-            parse(source).expect_err("invalid source-unit cardinality must fail");
-        }
+        parse_errors(
+            &[
+                "fn main() {}",
+                "seiyaku First {} seiyaku Second {}",
+                "module First {} module Second {}",
+            ],
+            &[],
+        );
     }
 
     #[test]
     fn canonical_declaration_shapes_are_required() {
-        for source in [
-            "module M { fn f(value: int) {} }",
-            "module M { fn f(value) {} }",
-            "module M { const VALUE = 1; }",
-            "seiyaku C { state value: int; }",
-            "module M { struct Pair { value: int; } }",
-            "seiyaku C { kotoage fn f() authorize(Admin) {} }",
-        ] {
-            parse(source).expect_err("legacy declaration shape must fail");
-        }
+        parse_errors(
+            &[
+                "module M { fn f(value: int) {} }",
+                "module M { fn f(value) {} }",
+                "module M { const VALUE = 1; }",
+                "seiyaku C { state value: int; }",
+                "module M { struct Pair { value: int; } }",
+                "seiyaku C { kotoage fn f() authorize(Admin) {} }",
+            ],
+            &[],
+        );
     }
 
     #[test]
@@ -5426,9 +5232,7 @@ mod tests {
                 "`let int value = ...;`",
             ),
         ] {
-            let error = parse(source).expect_err("retired declaration order must fail closed");
-            assert!(error.contains("E_RETIRED_DECLARATION_ORDER"), "{error}");
-            assert!(error.contains(replacement), "{error}");
+            parse_error(source, &["E_RETIRED_DECLARATION_ORDER", replacement]);
         }
     }
 
@@ -5436,11 +5240,7 @@ mod tests {
     fn retired_numeric_type_spellings_are_rejected_with_replacements() {
         for legacy in crate::semantic::V1_RETIRED_NUMERIC_TYPE_NAMES {
             let source = format!("module Types {{ fn use_type({legacy} value) {{}} }}");
-            let error = parse(&source).expect_err("retired numeric type must fail closed");
-            assert!(
-                error.contains("E_RETIRED_NUMERIC_TYPE"),
-                "unexpected diagnostic for `{legacy}`: {error}"
-            );
+            parse_error(&source, &["E_RETIRED_NUMERIC_TYPE"]);
         }
     }
 
@@ -5461,11 +5261,7 @@ mod tests {
             "module M { fn f() { Amount::call(); } }",
             "module M { fn f() { let payload = json { Amount: 1 }; } }",
         ] {
-            let error = parse(source).expect_err("exact `Amount` identifier must fail closed");
-            assert!(
-                error.contains("E_FORBIDDEN_SOURCE_IDENTIFIER"),
-                "unexpected diagnostic for `{source}`: {error}"
-            );
+            parse_error(source, &["E_FORBIDDEN_SOURCE_IDENTIFIER"]);
         }
     }
 
@@ -5550,8 +5346,7 @@ mod tests {
             "module M { fn f() { let value = json::set_i64(json::object(), Name::parse(\"n\"), 1); } }",
             "module M { fn f() { let value = json::set_int(json::object(), Name::parse(\"n\"), 1); } }",
         ] {
-            let error = parse(source).expect_err("retired numeric helper must fail closed");
-            assert!(error.contains("E_RETIRED_NUMERIC_HELPER"), "{error}");
+            parse_error(source, &["E_RETIRED_NUMERIC_HELPER"]);
         }
     }
 
@@ -5566,34 +5361,26 @@ mod tests {
             "meta { abi_version: 1; }",
         ] {
             let source = format!("module Library {{ {body} }}");
-            parse(&source).expect_err("module must reject deployable item");
+            parse_error(&source, &[]);
         }
     }
 
     #[test]
     fn while_and_unbounded_for_forms_are_rejected() {
-        for body in [
-            "fn f() { while true {} }",
-            "fn f() { for let i = 0; i < 3; i = i + 1 {} }",
-            "fn f(int n) { for i in range(n) {} }",
-            "fn f(StateMap<int, int> values) { for (key, value) in values {} }",
-        ] {
-            parse_module(body).expect_err("unbounded loop form must fail");
-        }
+        module_errors(
+            &[
+                "fn f() { while true {} }",
+                "fn f() { for let i = 0; i < 3; i = i + 1 {} }",
+                "fn f(int n) { for i in range(n) {} }",
+                "fn f(StateMap<int, int> values) { for (key, value) in values {} }",
+            ],
+            &[],
+        );
     }
 
     #[test]
     fn parse_for_range_loop() {
-        let src = "fn f() { for x in range(6) { let y = x; } }";
-        let prog = parse_module(src).expect("parse failed");
-        let func = prog
-            .items
-            .iter()
-            .find_map(|it| match it {
-                Item::Function(f) => Some(f),
-                _ => None,
-            })
-            .expect("function present");
+        let func = module_function("fn f() { for x in range(6) { let y = x; } }", 0);
         assert!(!func.body.statements.is_empty());
     }
 
@@ -5610,19 +5397,19 @@ mod tests {
         ] {
             let source = format!("seiyaku C {{ meta {{ {body}; }} }}");
             let err = parse(&source).expect_err("source policy toggle must be rejected");
-            assert!(
-                err.contains("source-level `meta { ... }` is not supported")
-                    && err.contains("compiler build configuration"),
-                "unexpected error for {body}: {err}"
+            assert_messages(
+                &err,
+                &[
+                    "source-level `meta { ... }` is not supported",
+                    "compiler build configuration",
+                ],
             );
         }
     }
 
     #[test]
     fn parse_reports_unexpected_top_level_tokens() {
-        let src = "let orphan = 1;";
-        let err = parse(src).unwrap_err();
-        assert!(err.contains("exactly one"));
+        parse_error("let orphan = 1;", &["exactly one"]);
     }
 
     #[test]
@@ -5632,8 +5419,7 @@ mod tests {
             123
         }
         "#;
-        let err = parse(src).unwrap_err();
-        assert!(err.contains("source-unit item"));
+        parse_error(src, &["source-unit item"]);
     }
 
     #[test]
@@ -5643,15 +5429,7 @@ mod tests {
             kotoage fn foo() authorize("Admin") {}
         }
         "#;
-        let prog = parse(src).expect("parse modifiers");
-        let func = prog
-            .items
-            .into_iter()
-            .find_map(|item| match item {
-                Item::Function(f) => Some(f),
-                _ => None,
-            })
-            .expect("function present");
+        let func = source_function(src, 0);
         assert_eq!(func.name, "foo");
         assert_eq!(func.modifiers.kind, FunctionKind::Kotoage);
         assert_eq!(func.modifiers.permission.as_deref(), Some("Admin"));
@@ -5665,10 +5443,12 @@ mod tests {
             "seiyaku Demo { kotoage fn run() -> int { return 1; } }",
         ] {
             let error = parse(source).expect_err("kotoage without authorization must not parse");
-            assert!(error.contains("K1001"), "{error}");
-            assert!(
-                error.contains("requires `authorize(\"Permission\")` before its body"),
-                "{error}"
+            assert_messages(
+                &error,
+                &[
+                    "K1001",
+                    "requires `authorize(\"Permission\")` before its body",
+                ],
             );
             assert!(!error.contains("K2004"), "{error}");
         }
@@ -5681,29 +5461,15 @@ mod tests {
     fn retired_numeric_literal_suffixes_are_rejected() {
         for suffix in ["i64", "u128", "amt", "qty", "float", "money"] {
             let source = format!("fn main() {{ let value = 1{suffix}; }}");
-            let error = parse_module(&source).expect_err("numeric suffix must fail closed");
-            assert!(
-                error.contains("E_RETIRED_NUMERIC_SUFFIX"),
-                "unexpected diagnostic for `{suffix}`: {error}"
-            );
+            module_error(&source, &["E_RETIRED_NUMERIC_SUFFIX"]);
         }
     }
 
     #[test]
     fn adaptive_width_int_literal_is_allowed_without_a_suffix() {
         let src = "fn main() { let int x = 340282366920938463463374607431768211455; }";
-        let program = parse_module(src).expect("parse adaptive-width int literal");
-        let function = program
-            .items
-            .into_iter()
-            .find_map(|item| match item {
-                Item::Function(function) => Some(function),
-                _ => None,
-            })
-            .expect("function present");
-        let Statement::Let { value, .. } = function.body.statements[0].kind() else {
-            panic!("expected let statement");
-        };
+        let function = module_function(src, 0);
+        let value = let_value(&function, 0);
         assert!(matches!(
             value.kind(),
             Expr::IntLiteral(value) if value.to_string() == "340282366920938463463374607431768211455"
@@ -5712,37 +5478,16 @@ mod tests {
 
     #[test]
     fn decimal_literal_ast_retains_exact_source_spelling() {
-        let program = parse_module("fn main() { let decimal value = 1.250_0; }")
-            .expect("parse decimal literal");
-        let function = program
-            .items
-            .into_iter()
-            .find_map(|item| match item {
-                Item::Function(function) => Some(function),
-                _ => None,
-            })
-            .expect("function present");
-        let Statement::Let { value, .. } = function.body.statements[0].kind() else {
-            panic!("expected let statement");
-        };
+        let function = module_function("fn main() { let decimal value = 1.250_0; }", 0);
+        let value = let_value(&function, 0);
         assert!(matches!(value.kind(), Expr::DecimalLiteral(value) if value == "1.250_0"));
     }
 
     #[test]
     fn decimal_literals_follow_existing_expression_precedence() {
-        let program = parse_module("fn main() { let value = true ? 1.0 : 2.0 + 3.0 * 4.0; }")
-            .expect("parse decimal expression");
-        let function = program
-            .items
-            .into_iter()
-            .find_map(|item| match item {
-                Item::Function(function) => Some(function),
-                _ => None,
-            })
-            .expect("function present");
-        let Statement::Let { value, .. } = function.body.statements[0].kind() else {
-            panic!("expected let statement");
-        };
+        let function =
+            module_function("fn main() { let value = true ? 1.0 : 2.0 + 3.0 * 4.0; }", 0);
+        let value = let_value(&function, 0);
         let Expr::Conditional { else_expr, .. } = value.kind() else {
             panic!("expected conditional expression");
         };
@@ -5780,22 +5525,13 @@ mod tests {
 
     #[test]
     fn native_json_preserves_decoded_keys_and_exact_source_spelling() {
-        let program = parse_module(
+        let function = module_function(
             r#"fn build(string label) -> Json {
                 json { owner: label, "owner-alias": json [label] }
             }"#,
-        )
-        .expect("parse native JSON object and array");
-        let function = program
-            .items
-            .iter()
-            .find_map(|item| match item {
-                Item::Function(function) => Some(function),
-                _ => None,
-            })
-            .expect("function");
-        let Expr::JsonObject(entries) = function.body.tail.as_deref().expect("JSON tail").kind()
-        else {
+            0,
+        );
+        let Expr::JsonObject(entries) = tail(&function).kind() else {
             panic!("expected native JSON object");
         };
         assert_eq!(entries[0].key, "owner");
@@ -5807,33 +5543,15 @@ mod tests {
 
     #[test]
     fn named_calls_preserve_source_names_and_trailing_comma() {
-        let program = parse_module(
+        let main = module_function(
             "fn target(int first, string second) {} fn main() { target(second: \"two\", first: 1,); }",
-        )
-        .expect("parse named call");
-        let main = program
-            .items
-            .iter()
-            .find_map(|item| match item {
-                Item::Function(function) if function.name == "main" => Some(function),
-                _ => None,
-            })
-            .expect("main function");
-        let Statement::Expr(call) = main.body.statements[0].kind() else {
-            panic!("expected call statement");
-        };
-        let Expr::Call {
-            args,
-            argument_names,
-            implicit_receiver,
-            ..
-        } = call.kind()
-        else {
-            panic!("expected call expression");
-        };
+            1,
+        );
+        let call = statement_expression(&main, 0);
+        let (_, args, argument_names, implicit_receiver) = call_parts(call);
         assert_eq!(args.len(), 2);
         assert_eq!(
-            argument_names.as_deref(),
+            argument_names,
             Some(["second".to_owned(), "first".to_owned()].as_slice())
         );
         assert!(!implicit_receiver);
@@ -5841,69 +5559,32 @@ mod tests {
 
     #[test]
     fn method_named_arguments_exclude_the_implicit_receiver() {
-        let program =
-            parse_module("fn main(Json value, Name key) { let found = value.get_int(key: key); }")
-                .expect("parse named method call");
-        let function = program
-            .items
-            .iter()
-            .find_map(|item| match item {
-                Item::Function(function) => Some(function),
-                _ => None,
-            })
-            .expect("function");
-        let Statement::Let { value, .. } = function.body.statements[0].kind() else {
-            panic!("expected binding");
-        };
-        let Expr::Call {
-            args,
-            argument_names,
-            implicit_receiver,
-            ..
-        } = value.kind()
-        else {
-            panic!("expected method call");
-        };
-        assert_eq!(args.len(), 2);
-        assert_eq!(
-            argument_names.as_deref(),
-            Some(["key".to_owned()].as_slice())
+        let function = module_function(
+            "fn main(Json value, Name key) { let found = value.get_int(key: key); }",
+            0,
         );
+        let value = let_value(&function, 0);
+        let (_, args, argument_names, implicit_receiver) = call_parts(value);
+        assert_eq!(args.len(), 2);
+        assert_eq!(argument_names, Some(["key".to_owned()].as_slice()));
         assert!(implicit_receiver);
     }
 
     #[test]
     fn quantity_json_getter_uses_canonical_source_name_and_rejects_legacy_names() {
-        let program =
-            parse_module("fn main(Json value, Name key) { let found = value.get_quantity(key); }")
-                .expect("parse canonical quantity JSON getter");
-        let function = program
-            .items
-            .iter()
-            .find_map(|item| match item {
-                Item::Function(function) => Some(function),
-                _ => None,
-            })
-            .expect("function");
-        let Statement::Let { value, .. } = function.body.statements[0].kind() else {
-            panic!("expected quantity getter binding");
-        };
-        let Expr::Call {
-            name,
-            implicit_receiver,
-            ..
-        } = value.kind()
-        else {
-            panic!("expected quantity getter call");
-        };
+        let function = module_function(
+            "fn main(Json value, Name key) { let found = value.get_quantity(key); }",
+            0,
+        );
+        let value = let_value(&function, 0);
+        let (name, _, _, implicit_receiver) = call_parts(value);
         assert_eq!(name, "get_quantity");
         assert!(implicit_receiver);
 
         for legacy in ["get_amount", "get_numeric"] {
             let source =
                 format!("fn main(Json value, Name key) {{ let found = value.{legacy}(key); }}");
-            let error = parse_module(&source).expect_err("retired JSON getter must fail");
-            assert!(error.contains("E_LEGACY_JSON_GETTER"), "{error}");
+            module_error(&source, &["E_LEGACY_JSON_GETTER"]);
         }
     }
 
@@ -5923,8 +5604,7 @@ mod tests {
                 "E_DUPLICATE_NAMED_ARGUMENT",
             ),
         ] {
-            let error = parse_module(source).expect_err("invalid call style must fail");
-            assert!(error.contains(code), "unexpected error: {error}");
+            module_error(source, &[code]);
         }
     }
 
@@ -5986,21 +5666,11 @@ mod tests {
 
     #[test]
     fn named_struct_literals_support_shorthand_and_trailing_comma() {
-        let program = parse_module(
+        let function = module_function(
             "struct Transfer { int source, int destination, quantity amount } fn main(int source, int destination) { let value = Transfer { amount: 10, source, destination, }; }",
-        )
-        .expect("parse named struct literal");
-        let function = program
-            .items
-            .iter()
-            .find_map(|item| match item {
-                Item::Function(function) => Some(function),
-                _ => None,
-            })
-            .expect("function");
-        let Statement::Let { value, .. } = function.body.statements[0].kind() else {
-            panic!("expected binding");
-        };
+            1,
+        );
+        let value = let_value(&function, 0);
         let Expr::StructLiteral { name, fields } = value.kind() else {
             panic!("expected struct literal");
         };
@@ -6018,11 +5688,10 @@ mod tests {
 
     #[test]
     fn duplicate_struct_literal_fields_are_rejected() {
-        let error = parse_module(
+        module_error(
             "struct Pair { int first, int second } fn main() { let pair = Pair { first: 1, first: 2, second: 3 }; }",
-        )
-        .expect_err("duplicate field must fail");
-        assert!(error.contains("E_DUPLICATE_STRUCT_FIELD"), "{error}");
+            &["E_DUPLICATE_STRUCT_FIELD"],
+        );
     }
 
     #[test]
@@ -6054,9 +5723,10 @@ mod tests {
             "6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824503042048",
             "-6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824503042049",
         ] {
-            let error = parse_module(&format!("fn main() {{ let int value = {spelling}; }}"))
-                .expect_err("out-of-domain int literal must fail");
-            assert!(error.contains("E_INT_LITERAL_OVERFLOW"), "{error}");
+            module_error(
+                &format!("fn main() {{ let int value = {spelling}; }}"),
+                &["E_INT_LITERAL_OVERFLOW"],
+            );
         }
     }
 
@@ -6081,11 +5751,9 @@ mod tests {
             positive_neighbor_binary,
             negative_neighbor_binary,
         ] {
-            let error = parse_module(&format!("fn main() {{ let int value = {spelling}; }}"))
-                .expect_err("neighbor outside the signed domain must fail");
-            assert!(
-                error.contains("E_INT_LITERAL_OVERFLOW"),
-                "{spelling}: {error}"
+            module_error(
+                &format!("fn main() {{ let int value = {spelling}; }}"),
+                &["E_INT_LITERAL_OVERFLOW"],
             );
         }
     }
@@ -6097,11 +5765,7 @@ mod tests {
             r#"fn main() { let x = json!{ value: 1 }; }"#,
             r#"fn main() { let x = blob!("bytes"); }"#,
         ] {
-            let err = parse_module(src).expect_err("V1 source macro must be rejected");
-            assert!(
-                err.contains("macros are not part of Kotodama V1"),
-                "unexpected error: {err}"
-            );
+            module_error(src, &["macros are not part of Kotodama V1"]);
         }
     }
 
@@ -6113,9 +5777,10 @@ mod tests {
 
     #[test]
     fn bounded_collection_attribute_is_rejected() {
-        let src = "fn f(StateMap<int, int> m) { for (k, v) in m #[bounded(1)] { let z = k; } }";
-        let error = parse_module(src).expect_err("#[bounded] is not Kotodama V1 syntax");
-        assert!(error.contains("`.take(N)` or `.range(start, end)`"));
+        module_error(
+            "fn f(StateMap<int, int> m) { for (k, v) in m #[bounded(1)] { let z = k; } }",
+            &["`.take(N)` or `.range(start, end)`"],
+        );
     }
 
     #[test]
@@ -6124,59 +5789,30 @@ mod tests {
             let source = format!(
                 "fn f(StateMap<int, int> m) {{ for (k, v) in {iterator} {{ let z = k; }} }}"
             );
-            let error =
-                parse_module(&source).expect_err("a free call is not a StateMap bound source");
-            assert!(
-                error.contains(
-                    "StateMap iteration requires `.take(N)` or `.range(start, end)` with int literals"
-                ),
-                "{iterator}: {error}"
+            module_error(
+                &source,
+                &[
+                    "StateMap iteration requires `.take(N)` or `.range(start, end)` with int literals",
+                ],
             );
         }
     }
 
     #[test]
     fn parse_compound_assignment_keeps_rhs() {
-        let src = "fn f() { m[0] += 1; }";
-        let prog = parse_module(src).expect("parse compound assignment");
-        let func = prog
-            .items
-            .iter()
-            .find_map(|item| match item {
-                Item::Function(f) => Some(f),
-                _ => None,
-            })
-            .expect("function present");
+        let func = module_function("fn f() { m[0] += 1; }", 0);
         let stmt = func.body.statements.first().expect("statement present");
-        match stmt.kind() {
-            Statement::AssignExpr { op, value, .. } => {
-                assert_eq!(*op, AssignOp::Add);
-                assert!(matches!(value.kind(), Expr::IntLiteral(value) if value == &BigInt::one()));
-            }
-            other => panic!("expected compound assignment, got {other:?}"),
-        }
+        let Statement::AssignExpr { op, value, .. } = stmt.kind() else {
+            panic!("expected compound assignment");
+        };
+        assert_eq!(*op, AssignOp::Add);
+        assert!(matches!(value.kind(), Expr::IntLiteral(value) if value == &BigInt::one()));
     }
 
     #[test]
     fn parse_bytes_literal() {
-        let src = r#"fn main() { let b = b"ab"; }"#;
-        let prog = parse_module(src).expect("parse bytes literal");
-        let func = prog
-            .items
-            .iter()
-            .find_map(|item| match item {
-                Item::Function(f) => Some(f),
-                _ => None,
-            })
-            .expect("function present");
-        let stmt = func.body.statements.first().expect("statement present");
-        match stmt.kind() {
-            Statement::Let { value, .. } => match value.kind() {
-                Expr::Bytes(bytes) => assert_eq!(bytes, b"ab"),
-                other => panic!("expected bytes literal, got {other:?}"),
-            },
-            other => panic!("expected let statement, got {other:?}"),
-        }
+        let func = module_function(r#"fn main() { let b = b"ab"; }"#, 0);
+        assert!(matches!(let_value(&func, 0).kind(), Expr::Bytes(bytes) if bytes == b"ab"));
     }
 
     #[test]
@@ -6185,69 +5821,49 @@ mod tests {
         #[access(read="state:Foo", write=["state:Foo/1", "state:Foo/2"])]
         fn main() {}
         "#;
-        let err = parse_module(src).expect_err("manual access attributes should be rejected");
-        assert!(err.contains("access metadata is generated by the compiler"));
+        module_error(src, &["access metadata is generated by the compiler"]);
     }
 
     #[test]
     fn parse_rejects_state_parameter_annotations() {
-        let src = r#"
-        fn helper(state StateMap<Name, int> balances, Name key) {}
-        "#;
-        let err = parse_module(src).expect_err("state parameters must be rejected");
-        assert!(err.contains("state handles are not first-class parameters"));
+        for source in [
+            "fn helper(state int value) -> int { return value; }",
+            "fn helper(state StateMap<Name, int> balances, Name key) {}",
+        ] {
+            module_error(source, &["state handles are not first-class parameters"]);
+        }
     }
 
     #[test]
     fn parse_rejects_removed_free_map_helpers() {
-        let err = parse_module("fn f(StateMap<int, int> m) { let _x = get_or(m, 1, 7); }")
-            .expect_err("free get_or should be rejected");
-        assert!(
-            err.contains("map.get_or(key, default)"),
-            "unexpected error: {err}"
+        module_error(
+            "fn f(StateMap<int, int> m) { let _x = get_or(m, 1, 7); }",
+            &["map.get_or(key, default)"],
         );
     }
 
     #[test]
     fn state_map_get_method_preserves_call_form_for_resolution() {
-        let program = parse_module(
+        let function = module_function(
             "fn get(int value) -> int { return value; } \
              fn use_get(StateMap<int, int> map) { \
                  let optional = map.get(1); \
                  let ordinary = get(1); \
              }",
-        )
-        .expect("method and free calls should parse");
-        let Item::Function(function) = &program.items[1] else {
-            panic!("expected use_get function");
-        };
-        let Statement::Let {
-            value: method_call, ..
-        } = function.body.statements[0].kind()
-        else {
-            panic!("expected StateMap.get call");
-        };
-        let Expr::Call { name: method, .. } = method_call.kind() else {
-            panic!("expected StateMap.get call expression");
-        };
-        let Statement::Let {
-            value: free_call, ..
-        } = function.body.statements[1].kind()
-        else {
-            panic!("expected free get call");
-        };
-        let Expr::Call { name: free, .. } = free_call.kind() else {
-            panic!("expected free get call expression");
-        };
-        assert_eq!(method, STATE_MAP_GET_INTRINSIC);
-        assert_eq!(free, "get");
+            1,
+        );
+        let method_call = let_value(&function, 0);
+        let free_call = let_value(&function, 1);
+        assert_eq!(call_parts(method_call).0, STATE_MAP_GET_INTRINSIC);
+        assert_eq!(call_parts(free_call).0, "get");
     }
 
     #[test]
     fn parse_rejects_removed_free_json_helpers() {
-        let err = parse_module("fn f(Json ev) { let _x = get_int(ev, Name::parse(\"n\")); }")
-            .expect_err("free get_int should be rejected");
-        assert!(err.contains("json.get_int(key)"), "unexpected error: {err}");
+        module_error(
+            "fn f(Json ev) { let _x = get_int(ev, Name::parse(\"n\")); }",
+            &["json.get_int(key)"],
+        );
     }
 
     #[test]
@@ -6274,31 +5890,34 @@ mod tests {
 
     #[test]
     fn parse_rejects_removed_method_map_aliases() {
-        let err = parse_module("fn f(StateMap<int, int> m) { let _x = m.has(1); }")
-            .expect_err("method has should be rejected");
-        assert!(err.contains("map.contains(key)"), "unexpected error: {err}");
-
-        let err =
-            parse_module("fn f(StateMap<int, int> m) { let _x = m.get_or_insert_default(1, 7); }")
-                .expect_err("method get_or_insert_default should be rejected");
-        assert!(
-            err.contains("map.ensure(key, default)"),
-            "unexpected error: {err}"
-        );
+        for (source, replacement) in [
+            (
+                "fn f(StateMap<int, int> m) { let _x = m.has(1); }",
+                "map.contains(key)",
+            ),
+            (
+                "fn f(StateMap<int, int> m) { let _x = m.get_or_insert_default(1, 7); }",
+                "map.ensure(key, default)",
+            ),
+        ] {
+            module_error(source, &[replacement]);
+        }
     }
 
     #[test]
     fn parse_rejects_removed_method_path_and_json_aliases() {
-        let err = parse_module("fn f(Name base) { let _x = base.path_map_key(7); }")
-            .expect_err("method path_map_key should be rejected");
-        assert!(
-            err.contains("base.path(segment)"),
-            "unexpected error: {err}"
-        );
-
-        let err = parse_module("fn f(Json ev) { let _x = ev.json_get_int(Name::parse(\"n\")); }")
-            .expect_err("method json_get_int should be rejected");
-        assert!(err.contains("json.get_int(key)"), "unexpected error: {err}");
+        for (source, replacement) in [
+            (
+                "fn f(Name base) { let _x = base.path_map_key(7); }",
+                "base.path(segment)",
+            ),
+            (
+                "fn f(Json ev) { let _x = ev.json_get_int(Name::parse(\"n\")); }",
+                "json.get_int(key)",
+            ),
+        ] {
+            module_error(source, &[replacement]);
+        }
     }
 
     #[test]
@@ -6309,11 +5928,7 @@ mod tests {
             r#"module M { fn f(string value) { let _json = value.json(); } }"#,
             r#"module M { fn f(bytes value) { let _raw = value.norito_bytes(); } }"#,
         ] {
-            let error = parse(source).expect_err("constructor method alias must be rejected");
-            assert!(
-                error.contains("constructor method aliases were removed"),
-                "unexpected error: {error}"
-            );
+            parse_error(source, &["constructor method aliases were removed"]);
         }
     }
 
@@ -6322,39 +5937,17 @@ mod tests {
         for spelling in ["messages", "kotoba"] {
             let source =
                 format!(r#"module Localization {{ {spelling} {{ key: {{ en: "value" }} }} }}"#);
-            let error = parse(&source).expect_err("source localization tables must be rejected");
-            assert!(
-                error.contains("source-unit item"),
-                "unexpected diagnostic for {spelling}: {error}"
-            );
+            parse_error(&source, &["source-unit item"]);
         }
     }
 
     #[test]
     fn parse_trigger_decl() {
         let authority = sample_account_literal();
-        let src = format!(
-            r#"
-        seiyaku C {{
-            kotoage fn run() authorize("Run") {{}}
-            trigger wake -> run {{
-                on time pre_commit;
-                repeats 3;
-                authority "{authority}";
-                metadata {{ tag: "alpha"; count: 1; enabled: true; }}
-            }}
-        }}
-        "#
-        );
-        let prog = parse(&src).expect("parse trigger decl");
-        let trigger = prog
-            .items
-            .iter()
-            .find_map(|item| match item {
-                Item::Trigger(t) => Some(t),
-                _ => None,
-            })
-            .expect("trigger present");
+        let prog = trigger_program(&format!(
+            "on time pre_commit; repeats 3; authority \"{authority}\"; metadata {{ tag: \"alpha\"; count: 1; enabled: true; }}"
+        ));
+        let trigger = trigger(&prog);
         assert_eq!(trigger.name, "wake");
         assert_eq!(trigger.call.entrypoint, "run");
         assert!(matches!(trigger.filter, TriggerFilter::Time(_)));
@@ -6364,12 +5957,13 @@ mod tests {
 
     #[test]
     fn trigger_declarations_require_arrow_target_syntax() {
-        for source in [
-            "seiyaku Demo { register_trigger wake { on execute Name::parse(\"tick\"); } }",
-            "seiyaku Demo { trigger wake { call run; on execute Name::parse(\"tick\"); } }",
-        ] {
-            parse(source).expect_err("retired trigger declaration syntax must fail");
-        }
+        parse_errors(
+            &[
+                "seiyaku Demo { register_trigger wake { on execute Name::parse(\"tick\"); } }",
+                "seiyaku Demo { trigger wake { call run; on execute Name::parse(\"tick\"); } }",
+            ],
+            &[],
+        );
     }
 
     #[test]
@@ -6380,7 +5974,7 @@ mod tests {
 
     #[test]
     fn parse_trigger_decl_rejects_duplicate_control_fields() {
-        for (field, duplicate_line, expected) in [
+        for (_field, duplicate_line, expected) in [
             ("on", "on time pre_commit;", "duplicate `on` field"),
             ("repeats", "repeats 2;", "duplicate `repeats` field"),
             (
@@ -6389,21 +5983,11 @@ mod tests {
                 "duplicate `authority` field",
             ),
         ] {
-            let src = format!(
-                r#"
-            seiyaku C {{
-                kotoage fn run() authorize("Run") {{}}
-                trigger wake -> run {{
-                    on time pre_commit;
-                    repeats 1;
-                    authority "bob";
-                    {duplicate_line}
-                }}
-            }}
-            "#
-            );
-            let err = parse(&src).unwrap_err();
-            assert!(err.contains(expected), "{field}: unexpected error: {err}");
+            let err = parse(&trigger_source(&format!(
+                "on time pre_commit; repeats 1; authority \"bob\"; {duplicate_line}"
+            )))
+            .unwrap_err();
+            assert_messages(&err, &[expected]);
         }
     }
 
@@ -6413,41 +5997,18 @@ mod tests {
             ("-1", "repeats expects a non-negative integer literal"),
             ("4294967296", "repeats integer literal out of range"),
         ] {
-            let src = format!(
-                r#"
-            seiyaku C {{
-                kotoage fn run() authorize("Run") {{}}
-                trigger wake -> run {{
-                    on time pre_commit;
-                    repeats {repeats};
-                }}
-            }}
-            "#
-            );
-            let err = parse(&src).unwrap_err();
-            assert!(err.contains(expected), "unexpected error: {err}");
+            let err = parse(&trigger_source(&format!(
+                "on time pre_commit; repeats {repeats};"
+            )))
+            .unwrap_err();
+            assert_messages(&err, &[expected]);
         }
     }
 
     #[test]
     fn parse_trigger_decl_with_data_filter() {
-        let src = r#"
-        seiyaku C {
-            kotoage fn run() authorize("Run") {}
-            trigger wake -> run {
-                on data any;
-            }
-        }
-        "#;
-        let prog = parse(src).expect("parse trigger decl");
-        let trigger = prog
-            .items
-            .iter()
-            .find_map(|item| match item {
-                Item::Trigger(t) => Some(t),
-                _ => None,
-            })
-            .expect("trigger present");
+        let prog = trigger_program("on data any;");
+        let trigger = trigger(&prog);
         assert!(matches!(trigger.filter, TriggerFilter::Data(_)));
     }
 
@@ -6462,27 +6023,10 @@ mod tests {
     #[test]
     fn parse_trigger_decl_with_structured_data_filter() {
         let asset_definition = sample_asset_definition_literal();
-        let src = format!(
-            r#"
-        seiyaku C {{
-            kotoage fn run() authorize("Run") {{}}
-            trigger wake -> run {{
-                on data asset added {{
-                    asset_definition "{asset_definition}";
-                }}
-            }}
-        }}
-        "#
-        );
-        let prog = parse(&src).expect("parse trigger decl");
-        let trigger = prog
-            .items
-            .iter()
-            .find_map(|item| match item {
-                Item::Trigger(t) => Some(t),
-                _ => None,
-            })
-            .expect("trigger present");
+        let prog = trigger_program(&format!(
+            "on data asset added {{ asset_definition \"{asset_definition}\"; }}"
+        ));
+        let trigger = trigger(&prog);
         let TriggerFilter::Data(TriggerDataFilter::Structured(filter)) = &trigger.filter else {
             panic!("expected structured data filter");
         };
@@ -6500,16 +6044,10 @@ mod tests {
 
     #[test]
     fn parse_trigger_decl_rejects_nondeterministic_pipeline_filter() {
-        let src = r#"
-        seiyaku C {
-            kotoage fn run() authorize("Run") {}
-            trigger wake -> run {
-                on pipeline merge;
-            }
-        }
-        "#;
-        let err = parse(src).expect_err("parse should reject unsupported pipeline filter");
-        assert!(err.contains("transaction [approved]"));
+        parse_error(
+            &trigger_source("on pipeline merge;"),
+            &["transaction [approved]"],
+        );
     }
 
     #[test]
@@ -6538,14 +6076,7 @@ mod tests {
         assert_eq!(prog.fixtures[0].name, "seeded");
         assert_eq!(prog.fixtures[0].actions.len(), 2);
 
-        let func = prog
-            .items
-            .iter()
-            .find_map(|item| match item {
-                Item::Function(f) => Some(f),
-                _ => None,
-            })
-            .expect("function present");
+        let func = function(&prog, 0);
         assert!(func.modifiers.is_test);
         assert_eq!(func.modifiers.test_fixture.as_deref(), Some("seeded"));
     }
@@ -6578,7 +6109,6 @@ mod tests {
             fn smoke() {}
         }
         "#;
-        let error = parse(src).expect_err("unregistered Unicode attributes are invalid");
-        assert!(error.contains("non-ASCII"), "{error}");
+        parse_error(src, &["non-ASCII"]);
     }
 }

@@ -1,16 +1,8 @@
+use crate::common;
+use common::assemble_words;
 use ivm::{IVM, encoding, instruction};
-mod common;
-use common::assemble;
 
 const HALT_WORD: u32 = encoding::wide::encode_halt();
-
-fn assemble_words(words: &[u32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(words.len() * 4);
-    for &word in words {
-        bytes.extend_from_slice(&word.to_le_bytes());
-    }
-    assemble(&bytes)
-}
 
 #[test]
 fn test_shift_immediate_ops() {

@@ -1,0 +1,30 @@
+
+[sorafs.storage]
+enabled = true
+provider_id_hex = "{}"
+
+{native_signers}
+
+[sorafs.storage.provider_ingest_runtime]
+enabled = true
+authenticated_source_fetch_handle = "network.sorafs.authenticated-source.primary"
+authenticated_source_fetch_revision = 5
+authenticated_source_fetch_policy_digest_hex = "{}"
+completion_signer_resolver_handle = "hsm.sorafs.provider-completion.primary"
+completion_signer_resolver_revision = 6
+completion_signer_resolver_policy_digest_hex = "{}"
+completion_signer_handle = "pkcs11.sorafs.provider-completion.key-primary"
+completion_signer_adapter_revision = 3
+completion_signer_policy_id_hex = "{}"
+completion_signer_policy_revision = 1
+completion_signer_policy_digest_hex = "{}"
+completion_signer_algorithm = "ed25519"
+completion_signer_public_key_hex = "{}"
+checkpoint_store_handle = "sealed.sorafs.provider-ingest.primary"
+checkpoint_store_revision = 7
+checkpoint_store_policy_digest_hex = "{}"
+max_page_rows = 2
+max_pages_per_tick = 2
+
+[sorafs.storage.provider_ingest_runtime.finalized_archive]
+{archive_policy}

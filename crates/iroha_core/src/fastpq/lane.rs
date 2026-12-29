@@ -474,17 +474,13 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn lane_processes_transcripts_with_mock_engine() {
-        use tokio::time::{Instant, sleep};
-
-        let calls = Arc::new(std::sync::Mutex::new(0usize));
-        install_test_engine(Arc::new(MockEngine {
-            calls: Arc::clone(&calls),
-        }));
-        let cfg = Fastpq {
-            execution_mode: FastpqExecutionMode::Cpu,
-            poseidon_mode: FastpqPoseidonMode::Cpu,
+    fn fastpq_config(
+        execution_mode: FastpqExecutionMode,
+        poseidon_mode: FastpqPoseidonMode,
+    ) -> Fastpq {
+        Fastpq {
+            execution_mode,
+            poseidon_mode,
             proof_sidecar_queue_cap:
                 iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_QUEUE_CAP,
             proof_sidecar_max_bytes:
@@ -501,7 +497,18 @@ mod tests {
             metal_trace: iroha_config::parameters::defaults::zk::fastpq::METAL_TRACE,
             metal_debug_enum: iroha_config::parameters::defaults::zk::fastpq::METAL_DEBUG_ENUM,
             metal_debug_fused: iroha_config::parameters::defaults::zk::fastpq::METAL_DEBUG_FUSED,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn lane_processes_transcripts_with_mock_engine() {
+        use tokio::time::{Instant, sleep};
+
+        let calls = Arc::new(std::sync::Mutex::new(0usize));
+        install_test_engine(Arc::new(MockEngine {
+            calls: Arc::clone(&calls),
+        }));
+        let cfg = fastpq_config(FastpqExecutionMode::Cpu, FastpqPoseidonMode::Cpu);
         let (handle, _task) = {
             let _digest_lock = super::super::DIGEST_ACCELERATION_TEST_LOCK
                 .lock()
@@ -636,26 +643,7 @@ mod tests {
             .expect("digest acceleration test lock poisoned");
         let previous = crate::fastpq::poseidon_digest_acceleration_enabled();
         crate::fastpq::set_poseidon_digest_acceleration_enabled(false);
-        let cfg = Fastpq {
-            execution_mode: FastpqExecutionMode::Gpu,
-            poseidon_mode: FastpqPoseidonMode::Gpu,
-            proof_sidecar_queue_cap:
-                iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_QUEUE_CAP,
-            proof_sidecar_max_bytes:
-                iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_MAX_BYTES,
-            proof_sidecar_max_retries:
-                iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_MAX_RETRIES,
-            device_class: None,
-            chip_family: None,
-            gpu_kind: None,
-            metal_queue_fanout: None,
-            metal_queue_column_threshold: None,
-            metal_max_in_flight: None,
-            metal_threadgroup_width: None,
-            metal_trace: iroha_config::parameters::defaults::zk::fastpq::METAL_TRACE,
-            metal_debug_enum: iroha_config::parameters::defaults::zk::fastpq::METAL_DEBUG_ENUM,
-            metal_debug_fused: iroha_config::parameters::defaults::zk::fastpq::METAL_DEBUG_FUSED,
-        };
+        let cfg = fastpq_config(FastpqExecutionMode::Gpu, FastpqPoseidonMode::Gpu);
 
         let preflight = preflight_prover_modes_with_preflights(
             &cfg,

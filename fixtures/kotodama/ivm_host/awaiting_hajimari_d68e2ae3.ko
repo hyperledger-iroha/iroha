@@ -1,0 +1,8 @@
+
+seiyaku AwaitingHajimari {
+  hajimari() {}
+
+  view fn value() -> int {
+    return 42;
+  }
+}

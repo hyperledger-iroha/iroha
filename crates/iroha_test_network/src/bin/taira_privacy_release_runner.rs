@@ -478,7 +478,7 @@ struct LoadedInputsV1 {
 }
 
 #[derive(Clone)]
-struct GenerateOutputsV1 {
+struct ArtifactPathsV1 {
     command_manifest_norito: PathBuf,
     command_manifest_json: PathBuf,
     stage_artifacts_norito: PathBuf,
@@ -487,14 +487,31 @@ struct GenerateOutputsV1 {
     receipt_json: PathBuf,
 }
 
-#[derive(Clone)]
-struct VerifyArtifactsV1 {
-    command_manifest_norito: PathBuf,
-    command_manifest_json: PathBuf,
-    stage_artifacts_norito: PathBuf,
-    stage_artifacts_json: PathBuf,
-    receipt_norito: PathBuf,
-    receipt_json: PathBuf,
+type GenerateOutputsV1 = ArtifactPathsV1;
+type VerifyArtifactsV1 = ArtifactPathsV1;
+
+impl ArtifactPathsV1 {
+    fn parse(options: &BTreeMap<String, String>, names: &[&str; 6]) -> Result<Self, DynError> {
+        Ok(Self {
+            command_manifest_norito: path_option(options, names[0])?,
+            command_manifest_json: path_option(options, names[1])?,
+            stage_artifacts_norito: path_option(options, names[2])?,
+            stage_artifacts_json: path_option(options, names[3])?,
+            receipt_norito: path_option(options, names[4])?,
+            receipt_json: path_option(options, names[5])?,
+        })
+    }
+
+    fn paths(&self) -> Vec<PathBuf> {
+        vec![
+            self.command_manifest_norito.clone(),
+            self.command_manifest_json.clone(),
+            self.stage_artifacts_norito.clone(),
+            self.stage_artifacts_json.clone(),
+            self.receipt_norito.clone(),
+            self.receipt_json.clone(),
+        ]
+    }
 }
 
 #[derive(Clone)]
@@ -503,9 +520,7 @@ struct CaptureOptionsV1 {
     expectations_norito_out: PathBuf,
     expectations_json_out: PathBuf,
     x509_resource: resource_certificate::CaptureResourceOptionsV1,
-    max_elapsed_millis: u64,
-    max_peak_rss_bytes: u64,
-    max_address_space_bytes: u64,
+    ceilings: StageProcessCeilingsV1,
 }
 
 #[derive(Clone)]
@@ -514,14 +529,6 @@ struct CapturedFixtureValidationOptionsV1 {
     expectations_norito_path: PathBuf,
     expectations_json_path: PathBuf,
     x509_resource_paths: resource_certificate::ResourceInputPathsV1,
-}
-
-#[derive(Clone, Debug)]
-struct MeasuredStageV1 {
-    evidence: PrivacyReleaseStageEvidenceV1,
-    elapsed_millis: u64,
-    peak_rss_bytes: u64,
-    peak_address_space_bytes: u64,
 }
 
 fn main() {
@@ -544,27 +551,13 @@ fn real_main() -> Result<(), DynError> {
         "generate" => {
             let options = parse_options(&rest, &generate_option_names())?;
             let common = parse_common_inputs(&options)?;
-            let outputs = GenerateOutputsV1 {
-                command_manifest_norito: path_option(&options, "command-manifest-norito-out")?,
-                command_manifest_json: path_option(&options, "command-manifest-json-out")?,
-                stage_artifacts_norito: path_option(&options, "stage-artifacts-norito-out")?,
-                stage_artifacts_json: path_option(&options, "stage-artifacts-json-out")?,
-                receipt_norito: path_option(&options, "receipt-norito-out")?,
-                receipt_json: path_option(&options, "receipt-json-out")?,
-            };
+            let outputs = GenerateOutputsV1::parse(&options, &GENERATE_ARTIFACT_OPTION_NAMES_V1)?;
             generate(common, outputs)
         }
         "verify" => {
             let options = parse_options(&rest, &verify_option_names())?;
             let common = parse_common_inputs(&options)?;
-            let artifacts = VerifyArtifactsV1 {
-                command_manifest_norito: path_option(&options, "command-manifest-norito")?,
-                command_manifest_json: path_option(&options, "command-manifest-json")?,
-                stage_artifacts_norito: path_option(&options, "stage-artifacts-norito")?,
-                stage_artifacts_json: path_option(&options, "stage-artifacts-json")?,
-                receipt_norito: path_option(&options, "receipt-norito")?,
-                receipt_json: path_option(&options, "receipt-json")?,
-            };
+            let artifacts = VerifyArtifactsV1::parse(&options, &VERIFY_ARTIFACT_OPTION_NAMES_V1)?;
             verify(common, artifacts)
         }
         "capture-expectations" => {
@@ -574,12 +567,7 @@ fn real_main() -> Result<(), DynError> {
                 expectations_norito_out: path_option(&options, "expectations-norito-out")?,
                 expectations_json_out: path_option(&options, "expectations-json-out")?,
                 x509_resource: resource_certificate::CaptureResourceOptionsV1::parse(&options)?,
-                max_elapsed_millis: canonical_u64_option(&options, "elapsed-ceiling-ms")?,
-                max_peak_rss_bytes: canonical_u64_option(&options, "peak-rss-ceiling-bytes")?,
-                max_address_space_bytes: canonical_u64_option(
-                    &options,
-                    "address-space-ceiling-bytes",
-                )?,
+                ceilings: parse_stage_process_ceilings_v1(&options)?,
             };
             capture_expectations(capture)
         }
@@ -600,54 +588,59 @@ fn real_main() -> Result<(), DynError> {
     }
 }
 
+const COMMON_OPTION_NAMES_V1: [&str; 9] = [
+    "build-profile",
+    "source-sha256",
+    "exact12-matrix",
+    "expectations-norito",
+    "expectations-json",
+    "x509-resource-norito",
+    "x509-resource-json",
+    "cargo-lock",
+    "validator-binary",
+];
+const GENERATE_ARTIFACT_OPTION_NAMES_V1: [&str; 6] = [
+    "command-manifest-norito-out",
+    "command-manifest-json-out",
+    "stage-artifacts-norito-out",
+    "stage-artifacts-json-out",
+    "receipt-norito-out",
+    "receipt-json-out",
+];
+const VERIFY_ARTIFACT_OPTION_NAMES_V1: [&str; 6] = [
+    "command-manifest-norito",
+    "command-manifest-json",
+    "stage-artifacts-norito",
+    "stage-artifacts-json",
+    "receipt-norito",
+    "receipt-json",
+];
+const CAPTURED_FIXTURE_OPTION_NAMES_V1: [&str; 5] = [
+    "exact12-matrix",
+    "expectations-norito",
+    "expectations-json",
+    "x509-resource-norito",
+    "x509-resource-json",
+];
+
 fn common_option_names() -> Vec<&'static str> {
-    vec![
-        "build-profile",
-        "source-sha256",
-        "exact12-matrix",
-        "expectations-norito",
-        "expectations-json",
-        "x509-resource-norito",
-        "x509-resource-json",
-        "cargo-lock",
-        "validator-binary",
-    ]
+    COMMON_OPTION_NAMES_V1.to_vec()
 }
 
 fn generate_option_names() -> Vec<&'static str> {
     let mut names = common_option_names();
-    names.extend([
-        "command-manifest-norito-out",
-        "command-manifest-json-out",
-        "stage-artifacts-norito-out",
-        "stage-artifacts-json-out",
-        "receipt-norito-out",
-        "receipt-json-out",
-    ]);
+    names.extend(GENERATE_ARTIFACT_OPTION_NAMES_V1);
     names
 }
 
 fn verify_option_names() -> Vec<&'static str> {
     let mut names = common_option_names();
-    names.extend([
-        "command-manifest-norito",
-        "command-manifest-json",
-        "stage-artifacts-norito",
-        "stage-artifacts-json",
-        "receipt-norito",
-        "receipt-json",
-    ]);
+    names.extend(VERIFY_ARTIFACT_OPTION_NAMES_V1);
     names
 }
 
 fn captured_fixture_validation_option_names() -> Vec<&'static str> {
-    vec![
-        "exact12-matrix",
-        "expectations-norito",
-        "expectations-json",
-        "x509-resource-norito",
-        "x509-resource-json",
-    ]
+    CAPTURED_FIXTURE_OPTION_NAMES_V1.to_vec()
 }
 
 fn parse_options(
@@ -767,29 +760,81 @@ fn canonical_stage_result_fd_option(options: &BTreeMap<String, String>) -> Resul
     Ok(fd)
 }
 
+fn parse_stage_process_ceilings_v1(
+    options: &BTreeMap<String, String>,
+) -> Result<StageProcessCeilingsV1, DynError> {
+    Ok(StageProcessCeilingsV1 {
+        elapsed_millis: canonical_u64_option(options, "elapsed-ceiling-ms")?,
+        peak_rss_bytes: canonical_u64_option(options, "peak-rss-ceiling-bytes")?,
+        address_space_bytes: canonical_u64_option(options, "address-space-ceiling-bytes")?,
+    })
+}
+
+fn stage_artifacts_from_measured_v1(
+    measured: Vec<PrivacyReleaseMeasuredStageV1>,
+    stage_count: u16,
+) -> PrivacyReleaseStageArtifactsV1 {
+    PrivacyReleaseStageArtifactsV1 {
+        schema_version: ARTIFACT_SCHEMA_VERSION_V1,
+        stage_count,
+        stages: measured,
+    }
+}
+
+fn artifact_pair_digest_v1(norito: &[u8], json: &[u8]) -> PrivacyReleaseArtifactPairDigestV1 {
+    PrivacyReleaseArtifactPairDigestV1 {
+        norito_sha256: sha256_bytes(norito),
+        json_sha256: sha256_bytes(json),
+    }
+}
+
+fn build_receipt_v1(
+    loaded: &LoadedInputsV1,
+    command_norito: &[u8],
+    command_json: &[u8],
+    stages_norito: &[u8],
+    stages_json: &[u8],
+    fixed_stage_count: u16,
+) -> PrivacyReleaseReceiptV1 {
+    PrivacyReleaseReceiptV1 {
+        schema_version: ARTIFACT_SCHEMA_VERSION_V1,
+        build_profile: loaded.common.build_profile.clone(),
+        source_sha256: loaded.common.source_sha256,
+        exact12_matrix_sha256: loaded.exact12_sha256,
+        expectations: artifact_pair_digest_v1(
+            &loaded.expectations_norito_bytes,
+            &loaded.expectations_json_bytes,
+        ),
+        x509_resource: artifact_pair_digest_v1(
+            &loaded.x509_resource.norito_bytes,
+            &loaded.x509_resource.json_bytes,
+        ),
+        cargo_lock_sha256: loaded.cargo_lock_sha256,
+        validator_binary_sha256: loaded.validator_binary_sha256,
+        runner_binary_sha256: loaded.runner_binary_sha256,
+        command_manifest: artifact_pair_digest_v1(command_norito, command_json),
+        stage_artifacts: artifact_pair_digest_v1(stages_norito, stages_json),
+        fixed_stage_count,
+        all_native_stages_passed: true,
+        contains_witnesses: false,
+        contains_canonical_proof_artifacts: true,
+        isolation_policy_enforced: true,
+    }
+}
+
 fn generate(common: CommonInputsV1, outputs: GenerateOutputsV1) -> Result<(), DynError> {
     ensure_taira_release_platform()?;
-    let output_paths = generate_output_paths(&outputs);
+    let output_paths = outputs.paths();
     preflight_output_paths(&output_paths)?;
     let loaded = load_common_inputs(common, &output_paths)?;
     let measured = run_all_stages(&loaded.expectations, &loaded.runner)?;
     validate_measured_against_expectations(&measured, &loaded.expectations)?;
 
     let command_manifest = build_command_manifest(&loaded);
-    let stage_artifacts = PrivacyReleaseStageArtifactsV1 {
-        schema_version: ARTIFACT_SCHEMA_VERSION_V1,
-        stage_count: u16::try_from(PRIVACY_RELEASE_STAGE_COUNT_V1)
-            .expect("fixed release stage count fits u16"),
-        stages: measured
-            .into_iter()
-            .map(|stage| PrivacyReleaseMeasuredStageV1 {
-                evidence: stage.evidence,
-                elapsed_millis: stage.elapsed_millis,
-                peak_rss_bytes: stage.peak_rss_bytes,
-                peak_address_space_bytes: stage.peak_address_space_bytes,
-            })
-            .collect(),
-    };
+    let stage_artifacts = stage_artifacts_from_measured_v1(
+        measured,
+        u16::try_from(PRIVACY_RELEASE_STAGE_COUNT_V1).expect("fixed release stage count fits u16"),
+    );
     validate_stage_artifacts(&stage_artifacts, &loaded.expectations)?;
 
     let command_norito = canonical_norito_bytes(&command_manifest, "command manifest")?;
@@ -817,37 +862,14 @@ fn generate(common: CommonInputsV1, outputs: GenerateOutputsV1) -> Result<(), Dy
         "stage artifacts JSON",
     )?;
 
-    let receipt = PrivacyReleaseReceiptV1 {
-        schema_version: ARTIFACT_SCHEMA_VERSION_V1,
-        build_profile: loaded.common.build_profile.clone(),
-        source_sha256: loaded.common.source_sha256,
-        exact12_matrix_sha256: loaded.exact12_sha256,
-        expectations: PrivacyReleaseArtifactPairDigestV1 {
-            norito_sha256: sha256_bytes(&loaded.expectations_norito_bytes),
-            json_sha256: sha256_bytes(&loaded.expectations_json_bytes),
-        },
-        x509_resource: PrivacyReleaseArtifactPairDigestV1 {
-            norito_sha256: sha256_bytes(&loaded.x509_resource.norito_bytes),
-            json_sha256: sha256_bytes(&loaded.x509_resource.json_bytes),
-        },
-        cargo_lock_sha256: loaded.cargo_lock_sha256,
-        validator_binary_sha256: loaded.validator_binary_sha256,
-        runner_binary_sha256: loaded.runner_binary_sha256,
-        command_manifest: PrivacyReleaseArtifactPairDigestV1 {
-            norito_sha256: sha256_bytes(&command_norito),
-            json_sha256: sha256_bytes(&command_json),
-        },
-        stage_artifacts: PrivacyReleaseArtifactPairDigestV1 {
-            norito_sha256: sha256_bytes(&stages_norito),
-            json_sha256: sha256_bytes(&stages_json),
-        },
-        fixed_stage_count: u16::try_from(PRIVACY_RELEASE_STAGE_COUNT_V1)
-            .expect("fixed release stage count fits u16"),
-        all_native_stages_passed: true,
-        contains_witnesses: false,
-        contains_canonical_proof_artifacts: true,
-        isolation_policy_enforced: true,
-    };
+    let receipt = build_receipt_v1(
+        &loaded,
+        &command_norito,
+        &command_json,
+        &stages_norito,
+        &stages_json,
+        u16::try_from(PRIVACY_RELEASE_STAGE_COUNT_V1).expect("fixed release stage count fits u16"),
+    );
     let receipt_norito = canonical_norito_bytes(&receipt, "receipt")?;
     let receipt_json = canonical_json_bytes(&receipt, "receipt")?;
     enforce_encoded_size(
@@ -887,7 +909,7 @@ fn generate(common: CommonInputsV1, outputs: GenerateOutputsV1) -> Result<(), Dy
 
 fn verify(common: CommonInputsV1, artifacts: VerifyArtifactsV1) -> Result<(), DynError> {
     ensure_taira_release_platform()?;
-    let artifact_paths = verify_artifact_paths(&artifacts);
+    let artifact_paths = artifacts.paths();
     let loaded = load_common_inputs(common, &artifact_paths)?;
     let (command_manifest, command_norito, command_json) =
         load_typed_pair::<PrivacyReleaseCommandManifestV1>(
@@ -953,9 +975,9 @@ fn capture_expectations(options: CaptureOptionsV1) -> Result<(), DynError> {
     ensure_taira_release_platform()?;
     expectation_pins::require_capture_open_v1()?;
     validate_process_ceilings(
-        options.max_elapsed_millis,
-        options.max_peak_rss_bytes,
-        options.max_address_space_bytes,
+        options.ceilings.elapsed_millis,
+        options.ceilings.peak_rss_bytes,
+        options.ceilings.address_space_bytes,
     )?;
     let mut capture_outputs = vec![
         options.expectations_norito_out.clone(),
@@ -964,7 +986,7 @@ fn capture_expectations(options: CaptureOptionsV1) -> Result<(), DynError> {
     capture_outputs.extend(options.x509_resource.output_paths());
     preflight_output_paths(&capture_outputs)?;
     let exact12 = secure_read(&options.exact12_path, MAX_EXACT12_BYTES, "exact12 matrix")?;
-    validate_exact12_matrix(&exact12.bytes)?;
+    validate_exact12_matrix_structure(&exact12.bytes)?;
     let runner = prepare_immutable_runner()?;
     if exact12.identity == runner.source_identity {
         return Err("exact12 matrix aliases the release runner executable".into());
@@ -986,9 +1008,9 @@ fn capture_expectations(options: CaptureOptionsV1) -> Result<(), DynError> {
             } = coordinate;
             let ceilings = canonical_stage_process_ceilings_v1(
                 protocol_id,
-                options.max_elapsed_millis,
-                options.max_peak_rss_bytes,
-                options.max_address_space_bytes,
+                options.ceilings.elapsed_millis,
+                options.ceilings.peak_rss_bytes,
+                options.ceilings.address_space_bytes,
             )?;
             Ok(PrivacyReleaseExpectedStageV1 {
                 evidence: empty_expected_evidence(protocol_id, case_kind),
@@ -1074,7 +1096,7 @@ fn validate_captured_fixtures(options: CapturedFixtureValidationOptionsV1) -> Re
     reject_existing_inode_aliases(&all_paths)?;
 
     let exact12 = secure_read(&options.exact12_path, MAX_EXACT12_BYTES, "exact12 matrix")?;
-    validate_exact12_matrix(&exact12.bytes)?;
+    validate_exact12_matrix_structure(&exact12.bytes)?;
     let (expectations, expectations_norito, expectations_json) =
         expectation_pins::load_capture_pair_v1(
             &options.expectations_norito_path,
@@ -1138,7 +1160,7 @@ fn load_common_inputs(
     reject_existing_inode_aliases(&all_paths)?;
 
     let exact12 = secure_read(&common.exact12_path, MAX_EXACT12_BYTES, "exact12 matrix")?;
-    validate_exact12_matrix(&exact12.bytes)?;
+    validate_exact12_matrix_structure(&exact12.bytes)?;
     let (expectations, expectations_norito, expectations_json) =
         expectation_pins::load_pinned_pair_v1(
             &common.expectations_norito_path,
@@ -1274,7 +1296,7 @@ fn canonical_isolation_policy_v1() -> PrivacyReleaseIsolationPolicyV1 {
 fn run_all_stages(
     expectations: &PrivacyReleaseExpectationsV1,
     runner: &ImmutableRunnerV1,
-) -> Result<Vec<MeasuredStageV1>, DynError> {
+) -> Result<Vec<PrivacyReleaseMeasuredStageV1>, DynError> {
     validate_expectation_stage_coordinates_v1(expectations)?;
     reset_parent_sigchld_disposition_v1()?;
     let mut measured = Vec::with_capacity(PRIVACY_RELEASE_STAGE_COUNT_V1);
@@ -1299,7 +1321,7 @@ fn run_stage_child(
     elapsed_ceiling_millis: u64,
     peak_rss_ceiling_bytes: u64,
     address_space_ceiling_bytes: u64,
-) -> Result<MeasuredStageV1, DynError> {
+) -> Result<PrivacyReleaseMeasuredStageV1, DynError> {
     validate_stage_process_ceilings_v1(
         protocol_id,
         elapsed_ceiling_millis,
@@ -1502,7 +1524,7 @@ fn run_stage_child(
     {
         return Err("isolated child returned evidence for a different stage".into());
     }
-    Ok(MeasuredStageV1 {
+    Ok(PrivacyReleaseMeasuredStageV1 {
         evidence,
         elapsed_millis,
         peak_rss_bytes,
@@ -1514,11 +1536,7 @@ fn hidden_stage_process_ceilings_v1(
     protocol_id: PrivacyProtocolIdV1,
     options: &BTreeMap<String, String>,
 ) -> Result<StageProcessCeilingsV1, DynError> {
-    let ceilings = StageProcessCeilingsV1 {
-        elapsed_millis: canonical_u64_option(options, "elapsed-ceiling-ms")?,
-        peak_rss_bytes: canonical_u64_option(options, "peak-rss-ceiling-bytes")?,
-        address_space_bytes: canonical_u64_option(options, "address-space-ceiling-bytes")?,
-    };
+    let ceilings = parse_stage_process_ceilings_v1(options)?;
     validate_stage_process_ceilings_v1(
         protocol_id,
         ceilings.elapsed_millis,
@@ -3550,7 +3568,7 @@ fn validate_resource_facts(
 }
 
 fn validate_measured_against_expectations(
-    measured: &[MeasuredStageV1],
+    measured: &[PrivacyReleaseMeasuredStageV1],
     expectations: &PrivacyReleaseExpectationsV1,
 ) -> Result<(), DynError> {
     validate_expectations(expectations)?;
@@ -3665,37 +3683,14 @@ fn validate_receipt(
     stages_norito: &[u8],
     stages_json: &[u8],
 ) -> Result<(), DynError> {
-    let expected = PrivacyReleaseReceiptV1 {
-        schema_version: ARTIFACT_SCHEMA_VERSION_V1,
-        build_profile: loaded.common.build_profile.clone(),
-        source_sha256: loaded.common.source_sha256,
-        exact12_matrix_sha256: loaded.exact12_sha256,
-        expectations: PrivacyReleaseArtifactPairDigestV1 {
-            norito_sha256: sha256_bytes(&loaded.expectations_norito_bytes),
-            json_sha256: sha256_bytes(&loaded.expectations_json_bytes),
-        },
-        x509_resource: PrivacyReleaseArtifactPairDigestV1 {
-            norito_sha256: sha256_bytes(&loaded.x509_resource.norito_bytes),
-            json_sha256: sha256_bytes(&loaded.x509_resource.json_bytes),
-        },
-        cargo_lock_sha256: loaded.cargo_lock_sha256,
-        validator_binary_sha256: loaded.validator_binary_sha256,
-        runner_binary_sha256: loaded.runner_binary_sha256,
-        command_manifest: PrivacyReleaseArtifactPairDigestV1 {
-            norito_sha256: sha256_bytes(command_norito),
-            json_sha256: sha256_bytes(command_json),
-        },
-        stage_artifacts: PrivacyReleaseArtifactPairDigestV1 {
-            norito_sha256: sha256_bytes(stages_norito),
-            json_sha256: sha256_bytes(stages_json),
-        },
-        fixed_stage_count: u16::try_from(PRIVACY_RELEASE_STAGE_COUNT_V1)
-            .expect("fixed stage count fits u16"),
-        all_native_stages_passed: true,
-        contains_witnesses: false,
-        contains_canonical_proof_artifacts: true,
-        isolation_policy_enforced: true,
-    };
+    let expected = build_receipt_v1(
+        loaded,
+        command_norito,
+        command_json,
+        stages_norito,
+        stages_json,
+        u16::try_from(PRIVACY_RELEASE_STAGE_COUNT_V1).expect("fixed stage count fits u16"),
+    );
     if receipt != &expected {
         return Err(
             "receipt does not bind the current runner, validator, Cargo.lock, exact12 matrix, expectations, source, profile, and typed artifacts"
@@ -3703,10 +3698,6 @@ fn validate_receipt(
         );
     }
     Ok(())
-}
-
-fn validate_exact12_matrix(bytes: &[u8]) -> Result<(), DynError> {
-    validate_exact12_matrix_structure(bytes)
 }
 
 fn validate_exact12_matrix_structure(bytes: &[u8]) -> Result<(), DynError> {
@@ -4292,28 +4283,6 @@ fn file_identity(metadata: &Metadata) -> FileIdentityV1 {
         device: metadata.dev(),
         inode: metadata.ino(),
     }
-}
-
-fn generate_output_paths(outputs: &GenerateOutputsV1) -> Vec<PathBuf> {
-    vec![
-        outputs.command_manifest_norito.clone(),
-        outputs.command_manifest_json.clone(),
-        outputs.stage_artifacts_norito.clone(),
-        outputs.stage_artifacts_json.clone(),
-        outputs.receipt_norito.clone(),
-        outputs.receipt_json.clone(),
-    ]
-}
-
-fn verify_artifact_paths(artifacts: &VerifyArtifactsV1) -> Vec<PathBuf> {
-    vec![
-        artifacts.command_manifest_norito.clone(),
-        artifacts.command_manifest_json.clone(),
-        artifacts.stage_artifacts_norito.clone(),
-        artifacts.stage_artifacts_json.clone(),
-        artifacts.receipt_norito.clone(),
-        artifacts.receipt_json.clone(),
-    ]
 }
 
 fn preflight_output_paths(paths: &[PathBuf]) -> Result<(), DynError> {
@@ -5289,13 +5258,42 @@ mod tests {
         artifact.proof_sha256 = sha256_bytes(&artifact.canonical_proof_bytes);
     }
 
+    fn stage_index_v1(
+        protocol_id: PrivacyProtocolIdV1,
+        case_kind: PrivacyReleaseCaseKindV1,
+    ) -> usize {
+        usize::from(privacy_release_stage_ordinal_v1(protocol_id, case_kind))
+    }
+
+    fn proof_artifacts_v1(
+        expectations: &PrivacyReleaseExpectationsV1,
+        stage_index: usize,
+    ) -> &[PrivacyReleaseProofArtifactEvidenceV1] {
+        &expectations.stages[stage_index].evidence.proof_artifacts
+    }
+
+    fn proof_artifacts_mut_v1(
+        expectations: &mut PrivacyReleaseExpectationsV1,
+        stage_index: usize,
+    ) -> &mut Vec<PrivacyReleaseProofArtifactEvidenceV1> {
+        &mut expectations.stages[stage_index].evidence.proof_artifacts
+    }
+
+    fn proof_artifact_mut_v1(
+        expectations: &mut PrivacyReleaseExpectationsV1,
+        stage_index: usize,
+        artifact_index: usize,
+    ) -> &mut PrivacyReleaseProofArtifactEvidenceV1 {
+        &mut proof_artifacts_mut_v1(expectations, stage_index)[artifact_index]
+    }
+
     fn measured_from_expectations(
         expectations: &PrivacyReleaseExpectationsV1,
-    ) -> Vec<MeasuredStageV1> {
+    ) -> Vec<PrivacyReleaseMeasuredStageV1> {
         expectations
             .stages
             .iter()
-            .map(|stage| MeasuredStageV1 {
+            .map(|stage| PrivacyReleaseMeasuredStageV1 {
                 evidence: stage.evidence.clone(),
                 elapsed_millis: 1,
                 peak_rss_bytes: MIN_STAGE_PEAK_RSS_BYTES,
@@ -5334,6 +5332,149 @@ mod tests {
         (certificate, norito, json)
     }
 
+    #[derive(Clone, Copy)]
+    enum StageCeilingFieldV1 {
+        Elapsed,
+        PeakRss,
+        AddressSpace,
+    }
+
+    fn zk_x509_profile_ceilings_v1() -> StageProcessCeilingsV1 {
+        let profile =
+            privacy_release_process_profile_v1(PrivacyProtocolIdV1::IrohaZkX509StarkP256V0)
+                .expect("zk-X509 has one canonical process profile");
+        StageProcessCeilingsV1 {
+            elapsed_millis: profile.elapsed_ceiling_millis,
+            peak_rss_bytes: profile.peak_rss_ceiling_bytes,
+            address_space_bytes: profile.address_space_ceiling_bytes,
+        }
+    }
+
+    fn stage_ceiling_mutations_v1(
+        ceilings: StageProcessCeilingsV1,
+    ) -> [(StageCeilingFieldV1, u64); 6] {
+        [
+            (StageCeilingFieldV1::Elapsed, ceilings.elapsed_millis - 1),
+            (StageCeilingFieldV1::Elapsed, ceilings.elapsed_millis + 1),
+            (StageCeilingFieldV1::PeakRss, ceilings.peak_rss_bytes - 1),
+            (StageCeilingFieldV1::PeakRss, ceilings.peak_rss_bytes + 1),
+            (
+                StageCeilingFieldV1::AddressSpace,
+                ceilings.address_space_bytes - 1,
+            ),
+            (
+                StageCeilingFieldV1::AddressSpace,
+                ceilings.address_space_bytes + 1,
+            ),
+        ]
+    }
+
+    fn with_stage_ceiling_v1(
+        mut ceilings: StageProcessCeilingsV1,
+        field: StageCeilingFieldV1,
+        value: u64,
+    ) -> StageProcessCeilingsV1 {
+        match field {
+            StageCeilingFieldV1::Elapsed => ceilings.elapsed_millis = value,
+            StageCeilingFieldV1::PeakRss => ceilings.peak_rss_bytes = value,
+            StageCeilingFieldV1::AddressSpace => ceilings.address_space_bytes = value,
+        }
+        ceilings
+    }
+
+    fn stage_ceiling_options_v1(ceilings: StageProcessCeilingsV1) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (
+                "elapsed-ceiling-ms".to_owned(),
+                ceilings.elapsed_millis.to_string(),
+            ),
+            (
+                "peak-rss-ceiling-bytes".to_owned(),
+                ceilings.peak_rss_bytes.to_string(),
+            ),
+            (
+                "address-space-ceiling-bytes".to_owned(),
+                ceilings.address_space_bytes.to_string(),
+            ),
+        ])
+    }
+
+    fn replace_stage_ceiling_option_v1(
+        options: &mut BTreeMap<String, String>,
+        field: StageCeilingFieldV1,
+        value: u64,
+    ) {
+        let name = match field {
+            StageCeilingFieldV1::Elapsed => "elapsed-ceiling-ms",
+            StageCeilingFieldV1::PeakRss => "peak-rss-ceiling-bytes",
+            StageCeilingFieldV1::AddressSpace => "address-space-ceiling-bytes",
+        };
+        options.insert(name.to_owned(), value.to_string());
+    }
+
+    fn replace_expected_stage_ceiling_v1(
+        stage: &mut PrivacyReleaseExpectedStageV1,
+        field: StageCeilingFieldV1,
+        value: u64,
+    ) {
+        match field {
+            StageCeilingFieldV1::Elapsed => stage.max_elapsed_millis = value,
+            StageCeilingFieldV1::PeakRss => stage.max_peak_rss_bytes = value,
+            StageCeilingFieldV1::AddressSpace => stage.max_address_space_bytes = value,
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum StageChildWaitV1 {
+        Target,
+        Child,
+    }
+
+    fn wait_for_stage_child_v1(
+        child: &mut StageChildGuardV1,
+        wait: StageChildWaitV1,
+    ) -> WaitedStageChildV1 {
+        let started = Instant::now();
+        loop {
+            if let Some(waited) = child.try_wait4().expect("exact-PID wait4") {
+                return waited;
+            }
+            let within_timeout = started.elapsed() < Duration::from_secs(5);
+            match wait {
+                StageChildWaitV1::Target => {
+                    assert!(within_timeout, "bounded target child must exit")
+                }
+                StageChildWaitV1::Child => assert!(within_timeout, "bounded child must exit"),
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn spawn_isolated_fixture_v1(
+        program: &str,
+        arguments: &[&str],
+        process_group: bool,
+    ) -> std::io::Result<std::process::Child> {
+        let mut command = Command::new(program);
+        command
+            .args(arguments)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if process_group {
+            command.process_group(0);
+        }
+        command.spawn()
+    }
+
+    fn assert_last_os_error_v1(expected: libc::c_int) {
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(expected)
+        );
+    }
+
     #[test]
     fn capture_validation_binds_resource_certificate_to_exact_expectations() {
         let expectations = canonical_expectations_v1();
@@ -5357,10 +5498,10 @@ mod tests {
         );
 
         let mut substituted_kat = expectations;
-        let ordinal = usize::from(privacy_release_stage_ordinal_v1(
+        let ordinal = stage_index_v1(
             PrivacyProtocolIdV1::IrohaZkX509StarkP256V0,
             PrivacyReleaseCaseKindV1::PositiveCanonicalEndToEnd,
-        ));
+        );
         let artifact = &mut substituted_kat.stages[ordinal].evidence.proof_artifacts[0];
         artifact.canonical_proof_bytes.push(0xA5);
         refresh_artifact_hash(artifact);
@@ -5439,19 +5580,10 @@ mod tests {
             assert!(validate_measured_against_expectations(&malformed, &expectations).is_err());
         }
 
-        let artifacts = PrivacyReleaseStageArtifactsV1 {
-            schema_version: ARTIFACT_SCHEMA_VERSION_V1,
-            stage_count: u16::try_from(PRIVACY_RELEASE_STAGE_COUNT_V1).unwrap(),
-            stages: measured
-                .iter()
-                .map(|stage| PrivacyReleaseMeasuredStageV1 {
-                    evidence: stage.evidence.clone(),
-                    elapsed_millis: stage.elapsed_millis,
-                    peak_rss_bytes: stage.peak_rss_bytes,
-                    peak_address_space_bytes: stage.peak_address_space_bytes,
-                })
-                .collect(),
-        };
+        let artifacts = stage_artifacts_from_measured_v1(
+            measured.clone(),
+            u16::try_from(PRIVACY_RELEASE_STAGE_COUNT_V1).unwrap(),
+        );
         validate_stage_artifacts(&artifacts, &expectations)
             .expect("canonical persisted process peaks validate");
         let encoded = canonical_norito_bytes(&artifacts, "measured-stage VmPeak fixture").unwrap();
@@ -5484,33 +5616,32 @@ mod tests {
         let canonical = PRIVACY_RELEASE_STAGE_COORDINATES_V1.to_vec();
         assert!(validate_privacy_release_stage_coordinates_v1(&canonical));
 
-        let mut malformed = Vec::new();
-
         let mut omitted = canonical.clone();
         omitted.pop();
-        malformed.push(omitted);
 
         let mut duplicated = canonical.clone();
         duplicated[1] = duplicated[0];
-        malformed.push(duplicated);
 
         let mut reordered = canonical.clone();
         reordered.swap(0, 1);
-        malformed.push(reordered);
 
         let mut ordinal_drift = canonical.clone();
         ordinal_drift[0].stage_ordinal = 1;
-        malformed.push(ordinal_drift);
 
         let mut protocol_substitution = canonical.clone();
         protocol_substitution[0].protocol_id = PrivacyProtocolIdV1::AnonymousPgcKOutOfNV1;
-        malformed.push(protocol_substitution);
 
         let mut case_substitution = canonical;
         case_substitution[0].case_kind = PrivacyReleaseCaseKindV1::MaximumShapeResource;
-        malformed.push(case_substitution);
 
-        for coordinates in malformed {
+        for coordinates in [
+            omitted,
+            duplicated,
+            reordered,
+            ordinal_drift,
+            protocol_substitution,
+            case_substitution,
+        ] {
             assert!(!validate_privacy_release_stage_coordinates_v1(&coordinates));
         }
     }
@@ -5521,36 +5652,35 @@ mod tests {
         validate_expectation_stage_coordinates_v1(&canonical)
             .expect("canonical expectation schedule");
 
-        let mut malformed = Vec::new();
-
         let mut omitted = canonical.clone();
         omitted.stages.pop();
         omitted.stage_count -= 1;
-        malformed.push(omitted);
 
         let mut duplicated = canonical.clone();
         duplicated.stages[1] = duplicated.stages[0].clone();
-        malformed.push(duplicated);
 
         let mut reordered = canonical.clone();
         reordered.stages.swap(0, 1);
-        malformed.push(reordered);
 
         let mut ordinal_drift = canonical.clone();
         ordinal_drift.stages[0].evidence.stage_ordinal = 1;
-        malformed.push(ordinal_drift);
 
         let mut protocol_substitution = canonical.clone();
         protocol_substitution.stages[0].evidence.protocol_id =
             PrivacyProtocolIdV1::AnonymousPgcKOutOfNV1;
-        malformed.push(protocol_substitution);
 
         let mut case_substitution = canonical;
         case_substitution.stages[0].evidence.case_kind =
             PrivacyReleaseCaseKindV1::MaximumShapeResource;
-        malformed.push(case_substitution);
 
-        for expectations in malformed {
+        for expectations in [
+            omitted,
+            duplicated,
+            reordered,
+            ordinal_drift,
+            protocol_substitution,
+            case_substitution,
+        ] {
             assert!(validate_expectation_stage_coordinates_v1(&expectations).is_err());
         }
     }
@@ -5562,10 +5692,10 @@ mod tests {
         validate_measured_against_expectations(&measured, &expectations)
             .expect("canonical measured/expectation comparison");
 
-        let index = usize::from(privacy_release_stage_ordinal_v1(
+        let index = stage_index_v1(
             PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1,
             PrivacyReleaseCaseKindV1::PositiveCanonicalEndToEnd,
-        ));
+        );
         let resources = &mut expectations.stages[index].evidence.resources;
         resources.primary_units = resources
             .primary_units
@@ -5615,7 +5745,7 @@ mod tests {
     fn exact12_parser_accepts_only_the_closed_order_and_registry_digest() {
         let canonical = exact12_bytes();
         validate_exact12_matrix_structure(&canonical).expect("canonical exact12 structure");
-        validate_exact12_matrix(&canonical).expect("canonical exact12");
+        validate_exact12_matrix_structure(&canonical).expect("canonical exact12");
         let canonical_text = String::from_utf8(canonical.clone()).unwrap();
 
         let reordered = canonical_text.replacen(
@@ -5743,35 +5873,12 @@ mod tests {
 
     #[test]
     fn exact_pid_wait4_does_not_consume_an_unrelated_exited_child() {
-        let mut unrelated = Command::new("/bin/sh")
-            .args(["-c", "exit 9"])
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+        let mut unrelated = spawn_isolated_fixture_v1("/bin/sh", &["-c", "exit 9"], false)
             .expect("spawn unrelated wait fixture");
-        let target = Command::new("/bin/sh")
-            .args(["-c", "sleep 0.05; exit 7"])
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
+        let target = spawn_isolated_fixture_v1("/bin/sh", &["-c", "sleep 0.05; exit 7"], true)
             .expect("spawn exact-PID wait fixture");
         let mut target = StageChildGuardV1::new(target).expect("own exact child");
-        let started = Instant::now();
-        let waited = loop {
-            if let Some(waited) = target.try_wait4().expect("exact-PID wait4") {
-                break waited;
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(5),
-                "bounded target child must exit"
-            );
-            thread::sleep(Duration::from_millis(1));
-        };
+        let waited = wait_for_stage_child_v1(&mut target, StageChildWaitV1::Target);
         assert_eq!(waited.status.code(), Some(7));
         assert!(waited.peak_rss_bytes > 0);
         assert!(target.reaped);
@@ -5786,27 +5893,10 @@ mod tests {
 
     #[test]
     fn exact_pid_wait4_reports_complete_child_lifetime_and_reaps() {
-        let child = Command::new("/bin/sh")
-            .args(["-c", "exit 7"])
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
+        let child = spawn_isolated_fixture_v1("/bin/sh", &["-c", "exit 7"], true)
             .expect("spawn bounded wait4 fixture");
         let mut guard = StageChildGuardV1::new(child).expect("own exact child");
-        let started = Instant::now();
-        let waited = loop {
-            if let Some(waited) = guard.try_wait4().expect("exact-PID wait4") {
-                break waited;
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(5),
-                "bounded child must exit"
-            );
-            thread::sleep(Duration::from_millis(1));
-        };
+        let waited = wait_for_stage_child_v1(&mut guard, StageChildWaitV1::Child);
         assert_eq!(waited.status.code(), Some(7));
         assert!(waited.peak_rss_bytes > 0);
         assert!(guard.reaped);
@@ -5814,25 +5904,15 @@ mod tests {
 
     #[test]
     fn child_guard_drop_kills_and_reaps_on_early_error_paths() {
-        let child = Command::new("/bin/sleep")
-            .arg("30")
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .expect("spawn cleanup fixture");
+        let child =
+            spawn_isolated_fixture_v1("/bin/sleep", &["30"], true).expect("spawn cleanup fixture");
         let guard = StageChildGuardV1::new(child).expect("own cleanup fixture");
         let pid_raw = guard.pid_raw();
         drop(guard);
         // SAFETY: signal zero only probes the just-reaped PID.
         let observed = unsafe { libc::kill(pid_raw, 0) };
         assert_eq!(observed, -1);
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
-        );
+        assert_last_os_error_v1(libc::ESRCH);
     }
 
     #[cfg(target_os = "linux")]
@@ -5883,10 +5963,7 @@ mod tests {
         // fixture and must be rejected by the kernel.
         let written = unsafe { libc::pwrite(fd, [0xA5_u8].as_ptr().cast(), 1, 0 as libc::off_t) };
         assert_eq!(written, -1);
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::EPERM)
-        );
+        assert_last_os_error_v1(libc::EPERM);
     }
 
     #[test]
@@ -5968,16 +6045,12 @@ mod tests {
         ]);
         let parsed = parse_options(&valid, &stage_option_names()).expect("closed stage options");
         assert_eq!(
-            canonical_u64_option(&parsed, "elapsed-ceiling-ms").unwrap(),
-            60_000
-        );
-        assert_eq!(
-            canonical_u64_option(&parsed, "peak-rss-ceiling-bytes").unwrap(),
-            1_073_741_824
-        );
-        assert_eq!(
-            canonical_u64_option(&parsed, "address-space-ceiling-bytes").unwrap(),
-            4_294_967_296
+            parse_stage_process_ceilings_v1(&parsed).unwrap(),
+            StageProcessCeilingsV1 {
+                elapsed_millis: 60_000,
+                peak_rss_bytes: 1_073_741_824,
+                address_space_bytes: 4_294_967_296,
+            }
         );
         assert_eq!(canonical_raw_fd_option(&parsed, "out-fd").unwrap(), 9);
         assert!(canonical_stage_result_fd_option(&parsed).is_err());
@@ -5996,32 +6069,27 @@ mod tests {
         let zk_x509_profile =
             privacy_release_process_profile_v1(PrivacyProtocolIdV1::IrohaZkX509StarkP256V0)
                 .expect("zk-X509 has one canonical process profile");
-        assert_eq!(
-            checked_stage_cpu_limit_seconds_v1(1),
-            Some(MAX_STAGE_TASKS_V1 + 1)
-        );
-        assert_eq!(
-            checked_stage_cpu_limit_seconds_v1(1_000),
-            Some(MAX_STAGE_TASKS_V1 + 1)
-        );
-        assert_eq!(
-            checked_stage_cpu_limit_seconds_v1(1_001),
-            Some(2 * MAX_STAGE_TASKS_V1 + 1)
-        );
-        assert_eq!(
-            checked_stage_cpu_limit_seconds_v1(zk_x509_profile.elapsed_ceiling_millis),
-            Some(300 * MAX_STAGE_TASKS_V1 + 1)
-        );
-        assert_eq!(
-            checked_stage_cpu_limit_seconds_v1(MAX_STAGE_ELAPSED_MILLIS),
-            Some(MAX_STAGE_ELAPSED_MILLIS / 1_000 * MAX_STAGE_TASKS_V1 + 1)
-        );
-        assert_eq!(checked_stage_cpu_limit_seconds_v1(0), None);
-        assert_eq!(
-            checked_stage_cpu_limit_seconds_v1(MAX_STAGE_ELAPSED_MILLIS + 1),
-            None
-        );
-        assert_eq!(checked_stage_cpu_limit_seconds_v1(u64::MAX), None);
+        for (elapsed_millis, cpu_seconds) in [
+            (1, MAX_STAGE_TASKS_V1 + 1),
+            (1_000, MAX_STAGE_TASKS_V1 + 1),
+            (1_001, 2 * MAX_STAGE_TASKS_V1 + 1),
+            (
+                zk_x509_profile.elapsed_ceiling_millis,
+                300 * MAX_STAGE_TASKS_V1 + 1,
+            ),
+            (
+                MAX_STAGE_ELAPSED_MILLIS,
+                MAX_STAGE_ELAPSED_MILLIS / 1_000 * MAX_STAGE_TASKS_V1 + 1,
+            ),
+        ] {
+            assert_eq!(
+                checked_stage_cpu_limit_seconds_v1(elapsed_millis),
+                Some(cpu_seconds)
+            );
+        }
+        for elapsed_millis in [0, MAX_STAGE_ELAPSED_MILLIS + 1, u64::MAX] {
+            assert_eq!(checked_stage_cpu_limit_seconds_v1(elapsed_millis), None);
+        }
 
         let missing_hard_limits = os(&[
             "--protocol",
@@ -6041,11 +6109,10 @@ mod tests {
     #[test]
     fn zk_x509_process_profile_overrides_capture_and_requires_exact_child_values() {
         let protocol_id = PrivacyProtocolIdV1::IrohaZkX509StarkP256V0;
-        let profile = privacy_release_process_profile_v1(protocol_id)
-            .expect("zk-X509 has one canonical process profile");
-        assert_eq!(profile.elapsed_ceiling_millis, 300_000);
-        assert_eq!(profile.peak_rss_ceiling_bytes, 12_884_901_888);
-        assert_eq!(profile.address_space_ceiling_bytes, 34_359_738_368);
+        let profile = zk_x509_profile_ceilings_v1();
+        assert_eq!(profile.elapsed_millis, 300_000);
+        assert_eq!(profile.peak_rss_bytes, 12_884_901_888);
+        assert_eq!(profile.address_space_bytes, 34_359_738_368);
 
         for (generic_elapsed, generic_rss, generic_address_space) in [
             (
@@ -6054,14 +6121,14 @@ mod tests {
                 MAX_STAGE_ADDRESS_SPACE_BYTES,
             ),
             (
-                profile.elapsed_ceiling_millis - 1,
-                profile.peak_rss_ceiling_bytes - 1,
-                profile.address_space_ceiling_bytes - 1,
+                profile.elapsed_millis - 1,
+                profile.peak_rss_bytes - 1,
+                profile.address_space_bytes - 1,
             ),
             (
-                profile.elapsed_ceiling_millis + 1,
-                profile.peak_rss_ceiling_bytes + 1,
-                profile.address_space_ceiling_bytes + 1,
+                profile.elapsed_millis + 1,
+                profile.peak_rss_bytes + 1,
+                profile.address_space_bytes + 1,
             ),
         ] {
             let canonical = canonical_stage_process_ceilings_v1(
@@ -6071,61 +6138,24 @@ mod tests {
                 generic_address_space,
             )
             .expect("capture replaces all generic values with the exact zk-X509 profile");
-            assert_eq!(
-                canonical,
-                StageProcessCeilingsV1 {
-                    elapsed_millis: profile.elapsed_ceiling_millis,
-                    peak_rss_bytes: profile.peak_rss_ceiling_bytes,
-                    address_space_bytes: profile.address_space_ceiling_bytes,
-                }
-            );
+            assert_eq!(canonical, profile);
         }
 
         validate_stage_process_ceilings_v1(
             protocol_id,
-            profile.elapsed_ceiling_millis,
-            profile.peak_rss_ceiling_bytes,
-            profile.address_space_ceiling_bytes,
+            profile.elapsed_millis,
+            profile.peak_rss_bytes,
+            profile.address_space_bytes,
         )
         .expect("exact zk-X509 process profile");
-        for elapsed in [
-            profile.elapsed_ceiling_millis - 1,
-            profile.elapsed_ceiling_millis + 1,
-        ] {
+        for (field, value) in stage_ceiling_mutations_v1(profile) {
+            let mutation = with_stage_ceiling_v1(profile, field, value);
             assert!(
                 validate_stage_process_ceilings_v1(
                     protocol_id,
-                    elapsed,
-                    profile.peak_rss_ceiling_bytes,
-                    profile.address_space_ceiling_bytes,
-                )
-                .is_err()
-            );
-        }
-        for peak_rss in [
-            profile.peak_rss_ceiling_bytes - 1,
-            profile.peak_rss_ceiling_bytes + 1,
-        ] {
-            assert!(
-                validate_stage_process_ceilings_v1(
-                    protocol_id,
-                    profile.elapsed_ceiling_millis,
-                    peak_rss,
-                    profile.address_space_ceiling_bytes,
-                )
-                .is_err()
-            );
-        }
-        for address_space in [
-            profile.address_space_ceiling_bytes - 1,
-            profile.address_space_ceiling_bytes + 1,
-        ] {
-            assert!(
-                validate_stage_process_ceilings_v1(
-                    protocol_id,
-                    profile.elapsed_ceiling_millis,
-                    profile.peak_rss_ceiling_bytes,
-                    address_space,
+                    mutation.elapsed_millis,
+                    mutation.peak_rss_bytes,
+                    mutation.address_space_bytes,
                 )
                 .is_err()
             );
@@ -6152,57 +6182,17 @@ mod tests {
     #[test]
     fn hidden_stage_options_reject_both_directions_around_the_zk_x509_profile() {
         let protocol_id = PrivacyProtocolIdV1::IrohaZkX509StarkP256V0;
-        let profile = privacy_release_process_profile_v1(protocol_id)
-            .expect("zk-X509 has one canonical process profile");
-        let exact = BTreeMap::from([
-            (
-                "elapsed-ceiling-ms".to_owned(),
-                profile.elapsed_ceiling_millis.to_string(),
-            ),
-            (
-                "peak-rss-ceiling-bytes".to_owned(),
-                profile.peak_rss_ceiling_bytes.to_string(),
-            ),
-            (
-                "address-space-ceiling-bytes".to_owned(),
-                profile.address_space_ceiling_bytes.to_string(),
-            ),
-        ]);
+        let profile = zk_x509_profile_ceilings_v1();
+        let exact = stage_ceiling_options_v1(profile);
         assert_eq!(
             hidden_stage_process_ceilings_v1(protocol_id, &exact)
                 .expect("exact hidden-stage profile"),
-            StageProcessCeilingsV1 {
-                elapsed_millis: profile.elapsed_ceiling_millis,
-                peak_rss_bytes: profile.peak_rss_ceiling_bytes,
-                address_space_bytes: profile.address_space_ceiling_bytes,
-            }
+            profile
         );
 
-        for elapsed in [
-            profile.elapsed_ceiling_millis - 1,
-            profile.elapsed_ceiling_millis + 1,
-        ] {
+        for (field, value) in stage_ceiling_mutations_v1(profile) {
             let mut mutated = exact.clone();
-            mutated.insert("elapsed-ceiling-ms".to_owned(), elapsed.to_string());
-            assert!(hidden_stage_process_ceilings_v1(protocol_id, &mutated).is_err());
-        }
-        for peak_rss in [
-            profile.peak_rss_ceiling_bytes - 1,
-            profile.peak_rss_ceiling_bytes + 1,
-        ] {
-            let mut mutated = exact.clone();
-            mutated.insert("peak-rss-ceiling-bytes".to_owned(), peak_rss.to_string());
-            assert!(hidden_stage_process_ceilings_v1(protocol_id, &mutated).is_err());
-        }
-        for address_space in [
-            profile.address_space_ceiling_bytes - 1,
-            profile.address_space_ceiling_bytes + 1,
-        ] {
-            let mut mutated = exact.clone();
-            mutated.insert(
-                "address-space-ceiling-bytes".to_owned(),
-                address_space.to_string(),
-            );
+            replace_stage_ceiling_option_v1(&mut mutated, field, value);
             assert!(hidden_stage_process_ceilings_v1(protocol_id, &mutated).is_err());
         }
     }
@@ -6210,8 +6200,7 @@ mod tests {
     #[test]
     fn parent_stage_entry_rejects_both_directions_around_the_zk_x509_profile() {
         let protocol_id = PrivacyProtocolIdV1::IrohaZkX509StarkP256V0;
-        let profile = privacy_release_process_profile_v1(protocol_id)
-            .expect("zk-X509 has one canonical process profile");
+        let profile = zk_x509_profile_ceilings_v1();
         let runner = ImmutableRunnerV1 {
             executable: File::open("/dev/null").expect("open inert runner fixture"),
             source_path: PathBuf::from("/dev/null"),
@@ -6221,45 +6210,15 @@ mod tests {
             },
             sha256: [0; 32],
         };
-        for (elapsed, peak_rss, address_space) in [
-            (
-                profile.elapsed_ceiling_millis - 1,
-                profile.peak_rss_ceiling_bytes,
-                profile.address_space_ceiling_bytes,
-            ),
-            (
-                profile.elapsed_ceiling_millis + 1,
-                profile.peak_rss_ceiling_bytes,
-                profile.address_space_ceiling_bytes,
-            ),
-            (
-                profile.elapsed_ceiling_millis,
-                profile.peak_rss_ceiling_bytes - 1,
-                profile.address_space_ceiling_bytes,
-            ),
-            (
-                profile.elapsed_ceiling_millis,
-                profile.peak_rss_ceiling_bytes + 1,
-                profile.address_space_ceiling_bytes,
-            ),
-            (
-                profile.elapsed_ceiling_millis,
-                profile.peak_rss_ceiling_bytes,
-                profile.address_space_ceiling_bytes - 1,
-            ),
-            (
-                profile.elapsed_ceiling_millis,
-                profile.peak_rss_ceiling_bytes,
-                profile.address_space_ceiling_bytes + 1,
-            ),
-        ] {
+        for (field, value) in stage_ceiling_mutations_v1(profile) {
+            let mutation = with_stage_ceiling_v1(profile, field, value);
             let error = run_stage_child(
                 &runner,
                 protocol_id,
                 PrivacyReleaseCaseKindV1::PositiveCanonicalEndToEnd,
-                elapsed,
-                peak_rss,
-                address_space,
+                mutation.elapsed_millis,
+                mutation.peak_rss_bytes,
+                mutation.address_space_bytes,
             )
             .expect_err("parent must reject a noncanonical profile before spawning");
             assert!(
@@ -6273,67 +6232,40 @@ mod tests {
     #[test]
     fn expectations_require_exact_zk_x509_profile_for_each_of_its_four_stages() {
         let exact = canonical_expectations_v1();
-        let profile =
-            privacy_release_process_profile_v1(PrivacyProtocolIdV1::IrohaZkX509StarkP256V0)
-                .expect("zk-X509 has one canonical process profile");
+        let profile = zk_x509_profile_ceilings_v1();
         for case_kind in PrivacyReleaseCaseKindV1::ALL {
-            let index = usize::from(privacy_release_stage_ordinal_v1(
-                PrivacyProtocolIdV1::IrohaZkX509StarkP256V0,
-                case_kind,
-            ));
+            let index = stage_index_v1(PrivacyProtocolIdV1::IrohaZkX509StarkP256V0, case_kind);
             assert_eq!(
                 exact.stages[index].max_elapsed_millis,
-                profile.elapsed_ceiling_millis
+                profile.elapsed_millis
             );
             assert_eq!(
                 exact.stages[index].max_peak_rss_bytes,
-                profile.peak_rss_ceiling_bytes
+                profile.peak_rss_bytes
             );
             assert_eq!(
                 exact.stages[index].max_address_space_bytes,
-                profile.address_space_ceiling_bytes
+                profile.address_space_bytes
             );
         }
         validate_expectations(&exact).expect("all four exact zk-X509 process caps");
 
         for case_kind in PrivacyReleaseCaseKindV1::ALL {
-            let index = usize::from(privacy_release_stage_ordinal_v1(
-                PrivacyProtocolIdV1::IrohaZkX509StarkP256V0,
-                case_kind,
-            ));
-            for elapsed in [
-                profile.elapsed_ceiling_millis - 1,
-                profile.elapsed_ceiling_millis + 1,
-            ] {
+            let index = stage_index_v1(PrivacyProtocolIdV1::IrohaZkX509StarkP256V0, case_kind);
+            for (field, value) in stage_ceiling_mutations_v1(profile) {
                 let mut mutation = exact.clone();
-                mutation.stages[index].max_elapsed_millis = elapsed;
-                assert!(validate_expectations(&mutation).is_err());
-            }
-            for peak_rss in [
-                profile.peak_rss_ceiling_bytes - 1,
-                profile.peak_rss_ceiling_bytes + 1,
-            ] {
-                let mut mutation = exact.clone();
-                mutation.stages[index].max_peak_rss_bytes = peak_rss;
-                assert!(validate_expectations(&mutation).is_err());
-            }
-            for address_space in [
-                profile.address_space_ceiling_bytes - 1,
-                profile.address_space_ceiling_bytes + 1,
-            ] {
-                let mut mutation = exact.clone();
-                mutation.stages[index].max_address_space_bytes = address_space;
+                replace_expected_stage_ceiling_v1(&mut mutation.stages[index], field, value);
                 assert!(validate_expectations(&mutation).is_err());
             }
         }
 
-        let other_index = usize::from(privacy_release_stage_ordinal_v1(
+        let other_index = stage_index_v1(
             PrivacyProtocolIdV1::ZkAcePqAuthorizationV0,
             PrivacyReleaseCaseKindV1::PositiveCanonicalEndToEnd,
-        ));
+        );
         let mut other_protocol = exact;
-        other_protocol.stages[other_index].max_elapsed_millis = profile.elapsed_ceiling_millis + 1;
-        other_protocol.stages[other_index].max_peak_rss_bytes = profile.peak_rss_ceiling_bytes + 1;
+        other_protocol.stages[other_index].max_elapsed_millis = profile.elapsed_millis + 1;
+        other_protocol.stages[other_index].max_peak_rss_bytes = profile.peak_rss_bytes + 1;
         other_protocol.stages[other_index].max_address_space_bytes = MAX_STAGE_ADDRESS_SPACE_BYTES;
         validate_expectations(&other_protocol)
             .expect("zk-X509 hard caps do not silently change other protocols");
@@ -6552,10 +6484,7 @@ mod tests {
                 ))
             };
             assert_eq!(observed, -1);
-            assert_eq!(
-                std::io::Error::last_os_error().raw_os_error(),
-                Some(libc::EPERM)
-            );
+            assert_last_os_error_v1(libc::EPERM);
         }
         let joined = std::thread::spawn(|| 42_u8)
             .join()
@@ -6563,10 +6492,7 @@ mod tests {
         assert_eq!(joined, 42);
         // SAFETY: the filter rejects fork before any child can be created.
         assert_eq!(unsafe { libc::fork() }, -1);
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::EPERM)
-        );
+        assert_last_os_error_v1(libc::EPERM);
     }
 
     #[test]
@@ -6940,121 +6866,88 @@ mod tests {
 
     #[test]
     fn expectations_reject_every_malformed_ordered_proof_artifact_shape() {
-        let ordinary_index = usize::from(privacy_release_stage_ordinal_v1(
+        let ordinary_index = stage_index_v1(
             PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1,
             PrivacyReleaseCaseKindV1::PositiveCanonicalEndToEnd,
-        ));
-        let pgc_maximum_index = usize::from(privacy_release_stage_ordinal_v1(
+        );
+        let pgc_maximum_index = stage_index_v1(
             PrivacyProtocolIdV1::AnonymousPgcKOutOfNV1,
             PrivacyReleaseCaseKindV1::MaximumShapeResource,
-        ));
-        let zk_ams_maximum_index = usize::from(privacy_release_stage_ordinal_v1(
+        );
+        let zk_ams_maximum_index = stage_index_v1(
             PrivacyProtocolIdV1::IrohaZkAmsV1,
             PrivacyReleaseCaseKindV1::MaximumShapeResource,
-        ));
-        assert_eq!(
-            canonical_expectations_v1().stages[ordinary_index]
-                .evidence
-                .proof_artifacts
-                .len(),
-            1
         );
-        assert_eq!(
-            canonical_expectations_v1().stages[pgc_maximum_index]
-                .evidence
-                .proof_artifacts
-                .len(),
-            2
-        );
-        assert_eq!(
-            canonical_expectations_v1().stages[zk_ams_maximum_index]
-                .evidence
-                .proof_artifacts
-                .len(),
-            2
-        );
+        let canonical = canonical_expectations_v1();
+        for (stage_index, artifact_count) in [
+            (ordinary_index, 1),
+            (pgc_maximum_index, 2),
+            (zk_ams_maximum_index, 2),
+        ] {
+            assert_eq!(
+                proof_artifacts_v1(&canonical, stage_index).len(),
+                artifact_count
+            );
+        }
 
         let mut malformed = Vec::new();
 
-        let mut zero = canonical_expectations_v1();
-        zero.stages[ordinary_index].evidence.proof_artifacts.clear();
+        let mut zero = canonical.clone();
+        proof_artifacts_mut_v1(&mut zero, ordinary_index).clear();
         malformed.push(zero);
 
-        let mut extra = canonical_expectations_v1();
-        let mut extra_artifact = extra.stages[ordinary_index].evidence.proof_artifacts[0].clone();
+        let mut extra = canonical.clone();
+        let mut extra_artifact = proof_artifacts_v1(&extra, ordinary_index)[0].clone();
         extra_artifact.artifact_ordinal = 1;
-        extra.stages[ordinary_index]
-            .evidence
-            .proof_artifacts
-            .push(extra_artifact);
+        proof_artifacts_mut_v1(&mut extra, ordinary_index).push(extra_artifact);
         malformed.push(extra);
 
-        let mut missing_required = canonical_expectations_v1();
-        missing_required.stages[pgc_maximum_index]
-            .evidence
-            .proof_artifacts
-            .pop();
+        let mut missing_required = canonical.clone();
+        proof_artifacts_mut_v1(&mut missing_required, pgc_maximum_index).pop();
         malformed.push(missing_required);
 
-        let mut extra_required = canonical_expectations_v1();
-        let mut third = extra_required.stages[zk_ams_maximum_index]
-            .evidence
-            .proof_artifacts[1]
-            .clone();
+        let mut extra_required = canonical.clone();
+        let mut third = proof_artifacts_v1(&extra_required, zk_ams_maximum_index)[1].clone();
         third.artifact_ordinal = 2;
-        extra_required.stages[zk_ams_maximum_index]
-            .evidence
-            .proof_artifacts
-            .push(third);
+        proof_artifacts_mut_v1(&mut extra_required, zk_ams_maximum_index).push(third);
         malformed.push(extra_required);
 
-        let mut reordered = canonical_expectations_v1();
-        reordered.stages[pgc_maximum_index]
-            .evidence
-            .proof_artifacts
-            .swap(0, 1);
+        let mut reordered = canonical.clone();
+        proof_artifacts_mut_v1(&mut reordered, pgc_maximum_index).swap(0, 1);
         malformed.push(reordered);
 
-        let mut duplicate_ordinal = canonical_expectations_v1();
-        duplicate_ordinal.stages[pgc_maximum_index]
-            .evidence
-            .proof_artifacts[1]
-            .artifact_ordinal = 0;
+        let mut duplicate_ordinal = canonical.clone();
+        proof_artifact_mut_v1(&mut duplicate_ordinal, pgc_maximum_index, 1).artifact_ordinal = 0;
         malformed.push(duplicate_ordinal);
 
-        let mut non_contiguous = canonical_expectations_v1();
-        non_contiguous.stages[zk_ams_maximum_index]
-            .evidence
-            .proof_artifacts[1]
-            .artifact_ordinal = 2;
+        let mut non_contiguous = canonical.clone();
+        proof_artifact_mut_v1(&mut non_contiguous, zk_ams_maximum_index, 1).artifact_ordinal = 2;
         malformed.push(non_contiguous);
 
-        let mut zero_hash = canonical_expectations_v1();
-        zero_hash.stages[ordinary_index].evidence.proof_artifacts[0].proof_sha256 = [0; 32];
+        let mut zero_hash = canonical.clone();
+        proof_artifact_mut_v1(&mut zero_hash, ordinary_index, 0).proof_sha256 = [0; 32];
         malformed.push(zero_hash);
 
-        let mut zero_bytes = canonical_expectations_v1();
-        let artifact = &mut zero_bytes.stages[ordinary_index].evidence.proof_artifacts[0];
+        let mut zero_bytes = canonical.clone();
+        let artifact = proof_artifact_mut_v1(&mut zero_bytes, ordinary_index, 0);
         artifact.canonical_proof_bytes.clear();
         refresh_artifact_hash(artifact);
         malformed.push(zero_bytes);
 
-        let mut zero_ceiling = canonical_expectations_v1();
-        zero_ceiling.stages[ordinary_index].evidence.proof_artifacts[0].proof_bytes_ceiling = 0;
+        let mut zero_ceiling = canonical.clone();
+        proof_artifact_mut_v1(&mut zero_ceiling, ordinary_index, 0).proof_bytes_ceiling = 0;
         malformed.push(zero_ceiling);
 
-        let mut substituted_ceiling = canonical_expectations_v1();
-        let artifact = &mut substituted_ceiling.stages[ordinary_index]
-            .evidence
-            .proof_artifacts[0];
+        let mut substituted_ceiling = canonical.clone();
+        let artifact = proof_artifact_mut_v1(&mut substituted_ceiling, ordinary_index, 0);
         artifact.proof_bytes_ceiling = artifact
             .proof_bytes_ceiling
             .checked_sub(1)
             .expect("FCMP++ ceiling is nonzero");
         malformed.push(substituted_ceiling);
 
-        let mut over_ceiling = canonical_expectations_v1();
-        let artifact = &mut over_ceiling.stages[ordinary_index].evidence.proof_artifacts[0];
+        let mut over_ceiling = canonical.clone();
+        let artifact = proof_artifact_mut_v1(&mut over_ceiling, ordinary_index, 0);
         artifact.canonical_proof_bytes.resize(
             usize::try_from(artifact.proof_bytes_ceiling).expect("FCMP++ ceiling fits usize") + 1,
             0x5a,
@@ -7062,23 +6955,17 @@ mod tests {
         refresh_artifact_hash(artifact);
         malformed.push(over_ceiling);
 
-        let mut unbounded = canonical_expectations_v1();
-        unbounded.stages[ordinary_index].evidence.proof_artifacts[0].proof_bytes_ceiling =
+        let mut unbounded = canonical.clone();
+        proof_artifact_mut_v1(&mut unbounded, ordinary_index, 0).proof_bytes_ceiling =
             PRIVACY_RELEASE_MAX_PROOF_ARTIFACT_BYTES_V1 + 1;
         malformed.push(unbounded);
 
-        let mut hash_mismatch = canonical_expectations_v1();
-        hash_mismatch.stages[ordinary_index]
-            .evidence
-            .proof_artifacts[0]
-            .proof_sha256[0] ^= 1;
+        let mut hash_mismatch = canonical.clone();
+        proof_artifact_mut_v1(&mut hash_mismatch, ordinary_index, 0).proof_sha256[0] ^= 1;
         malformed.push(hash_mismatch);
 
-        let mut byte_mutation = canonical_expectations_v1();
-        byte_mutation.stages[ordinary_index]
-            .evidence
-            .proof_artifacts[0]
-            .canonical_proof_bytes[0] ^= 1;
+        let mut byte_mutation = canonical;
+        proof_artifact_mut_v1(&mut byte_mutation, ordinary_index, 0).canonical_proof_bytes[0] ^= 1;
         malformed.push(byte_mutation);
 
         for expectations in malformed {
@@ -7092,10 +6979,10 @@ mod tests {
         let mut measured = measured_from_expectations(&expectations);
         validate_measured_against_expectations(&measured, &expectations).unwrap();
 
-        let stage_index = usize::from(privacy_release_stage_ordinal_v1(
+        let stage_index = stage_index_v1(
             PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1,
             PrivacyReleaseCaseKindV1::PositiveCanonicalEndToEnd,
-        ));
+        );
         let artifact = &mut measured[stage_index].evidence.proof_artifacts[0];
         artifact.canonical_proof_bytes[0] ^= 1;
         refresh_artifact_hash(artifact);
@@ -7128,7 +7015,7 @@ mod tests {
         assert!(EXACT_X5S1_BYTES < PRIVACY_RELEASE_MAX_PROOF_ARTIFACT_BYTES_V1);
 
         for case_kind in PrivacyReleaseCaseKindV1::ALL {
-            let stage_index = usize::from(privacy_release_stage_ordinal_v1(protocol_id, case_kind));
+            let stage_index = stage_index_v1(protocol_id, case_kind);
             assert_eq!(
                 exact.stages[stage_index].evidence.proof_artifacts[0].proof_bytes_ceiling,
                 EXACT_X5S1_BYTES

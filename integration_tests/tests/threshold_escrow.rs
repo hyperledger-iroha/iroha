@@ -503,494 +503,358 @@ fn threshold_state_paths() -> [&'static str; 9] {
     ]
 }
 
+fn assert_state_values(
+    observed: &std::collections::BTreeMap<String, norito::json::Value>,
+    expected: &[(&str, norito::json::Value)],
+) {
+    for (path, value) in expected {
+        assert_eq!(
+            &observed[*path], value,
+            "unexpected contract state at {path}"
+        );
+    }
+}
+
+struct ThresholdEscrowFixture {
+    _network: sandbox::SerializedNetwork,
+    client: Client,
+    http: reqwest::Client,
+    asset_definition_id: AssetDefinitionId,
+    contract_address: iroha_data_model::smart_contract::ContractAddress,
+}
+
+impl ThresholdEscrowFixture {
+    async fn start(context: &str) -> Result<Option<Self>> {
+        let builder = NetworkBuilder::new()
+            .with_min_peers(4)
+            .with_block_cadence(Duration::from_secs(4))
+            .with_genesis_instruction(Grant::account_permission(
+                Permission::from(CanRegisterSmartContractCode),
+                ALICE_ID.clone(),
+            ))
+            .with_genesis_instruction(Grant::account_permission(
+                Permission::new("Admin".to_owned(), Json::new(())),
+                ALICE_ID.clone(),
+            ));
+        let Some(network) = sandbox::start_network_async_or_skip(builder, context).await? else {
+            return Ok(None);
+        };
+        network.ensure_blocks(1).await?;
+        let client = network.client();
+        let http = integration_tests::http::client();
+        let asset_definition_id = sample_asset_definition_id();
+        setup_ledger_for_sample(&client, &asset_definition_id, 20).await?;
+        let contract_address = deploy_threshold_escrow(&client, &http).await?;
+        Ok(Some(Self {
+            _network: network,
+            client,
+            http,
+            asset_definition_id,
+            contract_address,
+        }))
+    }
+
+    async fn call(
+        &self,
+        entrypoint: &str,
+        payload: Option<norito::json::Value>,
+        expected_status: &str,
+        stage: &str,
+    ) -> Result<()> {
+        self.call_as(
+            &ALICE_ID,
+            ALICE_KEYPAIR.private_key(),
+            entrypoint,
+            payload,
+            expected_status,
+            stage,
+        )
+        .await
+    }
+
+    async fn call_as(
+        &self,
+        authority: &AccountId,
+        private_key: &iroha_crypto::PrivateKey,
+        entrypoint: &str,
+        payload: Option<norito::json::Value>,
+        expected_status: &str,
+        stage: &str,
+    ) -> Result<()> {
+        call_contract_expect_status(
+            &self.client,
+            &self.http,
+            authority,
+            private_key,
+            &self.contract_address,
+            entrypoint,
+            payload,
+            expected_status,
+            stage,
+        )
+        .await
+    }
+
+    async fn state(
+        &self,
+        paths: &[&str],
+    ) -> Result<std::collections::BTreeMap<String, norito::json::Value>> {
+        contract_state_values(
+            &self.http,
+            &self.client.torii_url,
+            &self.contract_address,
+            paths,
+        )
+        .await
+    }
+
+    fn asset_value(&self, account: &AccountId) -> Result<Option<Quantity>> {
+        asset_value(
+            &self.client,
+            &AssetId::new(self.asset_definition_id.clone(), account.clone()),
+        )
+    }
+}
+
 #[tokio::test]
 async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
-    let register_permission: Permission = CanRegisterSmartContractCode.into();
-    let admin_permission = Permission::new("Admin".to_owned(), Json::new(()));
-    let builder = NetworkBuilder::new()
-        .with_min_peers(4)
-        .with_block_cadence(Duration::from_secs(4))
-        .with_genesis_instruction(Grant::account_permission(
-            register_permission,
-            ALICE_ID.clone(),
-        ))
-        .with_genesis_instruction(Grant::account_permission(
-            admin_permission,
-            ALICE_ID.clone(),
-        ));
-    let Some(network) = sandbox::start_network_async_or_skip(
-        builder,
-        stringify!(threshold_escrow_releases_when_fully_funded),
-    )
-    .await?
+    let Some(fixture) =
+        ThresholdEscrowFixture::start(stringify!(threshold_escrow_releases_when_fully_funded))
+            .await?
     else {
         return Ok(());
     };
+    fixture
+        .call(
+            "open_escrow",
+            Some(open_escrow_args(10)),
+            "Applied",
+            "open_escrow",
+        )
+        .await?;
 
-    network.ensure_blocks(1).await?;
-    let client = network.client();
-    let http = integration_tests::http::client();
-    let asset_definition_id = sample_asset_definition_id();
-    setup_ledger_for_sample(&client, &asset_definition_id, 20).await?;
-
-    let contract_address = deploy_threshold_escrow(&client, &http).await?;
-
-    call_contract_expect_status(
-        &client,
-        &http,
-        &ALICE_ID.clone(),
-        ALICE_KEYPAIR.private_key(),
-        &contract_address,
-        "open_escrow",
-        Some(open_escrow_args(10)),
-        "Applied",
-        "open_escrow",
-    )
-    .await?;
-
-    let opened_state = contract_state_values(
-        &http,
-        &client.torii_url,
-        &contract_address,
-        &threshold_state_paths(),
-    )
-    .await?;
-    assert_eq!(
-        opened_state["payer_account"],
-        norito::json::Value::from(ALICE_ID.to_string())
-    );
-    assert_eq!(
-        opened_state["recipient_account"],
-        norito::json::Value::from(CARPENTER_ID.to_string())
-    );
-    assert_eq!(
-        opened_state["escrow_account_id"],
-        norito::json::Value::from(BOB_ID.to_string())
-    );
-    assert_eq!(
-        opened_state["escrow_asset_definition"],
-        norito::json::Value::from(asset_definition_id.to_string())
-    );
-    assert_eq!(
-        opened_state["target_amount_value"],
-        norito::json::Value::from("10")
-    );
-    assert_eq!(
-        opened_state["funded_amount_value"],
-        norito::json::Value::from("0")
-    );
-    assert_eq!(opened_state["is_open"], norito::json::Value::from(true));
-    assert_eq!(
-        opened_state["is_released"],
-        norito::json::Value::from(false)
-    );
-    assert_eq!(
-        opened_state["is_refunded"],
-        norito::json::Value::from(false)
+    let opened_state = fixture.state(&threshold_state_paths()).await?;
+    assert_state_values(
+        &opened_state,
+        &[
+            ("payer_account", ALICE_ID.to_string().into()),
+            ("recipient_account", CARPENTER_ID.to_string().into()),
+            ("escrow_account_id", BOB_ID.to_string().into()),
+            (
+                "escrow_asset_definition",
+                fixture.asset_definition_id.to_string().into(),
+            ),
+            ("target_amount_value", "10".into()),
+            ("funded_amount_value", "0".into()),
+            ("is_open", true.into()),
+            ("is_released", false.into()),
+            ("is_refunded", false.into()),
+        ],
     );
 
-    call_contract_expect_status(
-        &client,
-        &http,
-        &ALICE_ID.clone(),
-        ALICE_KEYPAIR.private_key(),
-        &contract_address,
-        "deposit",
-        Some(amount_args(4)),
-        "Applied",
-        "deposit_partial",
-    )
-    .await?;
+    fixture
+        .call(
+            "deposit",
+            Some(amount_args(4)),
+            "Applied",
+            "deposit_partial",
+        )
+        .await?;
 
-    let alice_asset = AssetId::new(asset_definition_id.clone(), ALICE_ID.clone());
-    let recipient_asset = AssetId::new(asset_definition_id.clone(), CARPENTER_ID.clone());
-    let escrow_asset = AssetId::new(asset_definition_id.clone(), BOB_ID.clone());
     assert_eq!(
-        asset_value(&client, &alice_asset)?,
+        fixture.asset_value(&ALICE_ID)?,
         Some(Quantity::from(16_u32))
     );
-    assert_eq!(
-        asset_value(&client, &escrow_asset)?,
-        Some(Quantity::from(4_u32))
-    );
-    assert_eq!(asset_value(&client, &recipient_asset)?, None);
+    assert_eq!(fixture.asset_value(&BOB_ID)?, Some(Quantity::from(4_u32)));
+    assert_eq!(fixture.asset_value(&CARPENTER_ID)?, None);
 
-    let partial_state = contract_state_values(
-        &http,
-        &client.torii_url,
-        &contract_address,
-        &[
+    let partial_state = fixture
+        .state(&[
             "funded_amount_value",
             "is_open",
             "is_released",
             "is_refunded",
+        ])
+        .await?;
+    assert_state_values(
+        &partial_state,
+        &[
+            ("funded_amount_value", "4".into()),
+            ("is_open", true.into()),
+            ("is_released", false.into()),
+            ("is_refunded", false.into()),
         ],
-    )
-    .await?;
-    assert_eq!(
-        partial_state["funded_amount_value"],
-        norito::json::Value::from("4")
-    );
-    assert_eq!(partial_state["is_open"], norito::json::Value::from(true));
-    assert_eq!(
-        partial_state["is_released"],
-        norito::json::Value::from(false)
-    );
-    assert_eq!(
-        partial_state["is_refunded"],
-        norito::json::Value::from(false)
     );
 
-    call_contract_expect_status(
-        &client,
-        &http,
-        &BOB_ID.clone(),
-        BOB_KEYPAIR.private_key(),
-        &contract_address,
-        "deposit",
-        Some(amount_args(1)),
-        "Rejected",
-        "deposit_by_non_payer",
-    )
-    .await?;
+    fixture
+        .call_as(
+            &BOB_ID,
+            BOB_KEYPAIR.private_key(),
+            "deposit",
+            Some(amount_args(1)),
+            "Rejected",
+            "deposit_by_non_payer",
+        )
+        .await?;
+    fixture
+        .call(
+            "deposit",
+            Some(amount_args(7)),
+            "Rejected",
+            "deposit_over_target",
+        )
+        .await?;
+    fixture
+        .call("release_if_ready", None, "Rejected", "release_too_early")
+        .await?;
 
-    call_contract_expect_status(
-        &client,
-        &http,
-        &ALICE_ID.clone(),
-        ALICE_KEYPAIR.private_key(),
-        &contract_address,
-        "deposit",
-        Some(amount_args(7)),
-        "Rejected",
-        "deposit_over_target",
-    )
-    .await?;
-
-    call_contract_expect_status(
-        &client,
-        &http,
-        &ALICE_ID.clone(),
-        ALICE_KEYPAIR.private_key(),
-        &contract_address,
-        "release_if_ready",
-        None,
-        "Rejected",
-        "release_too_early",
-    )
-    .await?;
-
-    let early_release_state = contract_state_values(
-        &http,
-        &client.torii_url,
-        &contract_address,
-        &["funded_amount_value", "is_open", "is_released"],
-    )
-    .await?;
+    let early_release_state = fixture
+        .state(&["funded_amount_value", "is_open", "is_released"])
+        .await?;
     assert_eq!(
         early_release_state["funded_amount_value"],
         norito::json::Value::from("4")
     );
-    assert_eq!(
-        asset_value(&client, &escrow_asset)?,
-        Some(Quantity::from(4_u32))
-    );
-    assert_eq!(asset_value(&client, &recipient_asset)?, None);
+    assert_eq!(fixture.asset_value(&BOB_ID)?, Some(Quantity::from(4_u32)));
+    assert_eq!(fixture.asset_value(&CARPENTER_ID)?, None);
 
-    call_contract_expect_status(
-        &client,
-        &http,
-        &ALICE_ID.clone(),
-        ALICE_KEYPAIR.private_key(),
-        &contract_address,
-        "deposit",
-        Some(amount_args(6)),
-        "Applied",
-        "deposit_remainder",
-    )
-    .await?;
+    fixture
+        .call(
+            "deposit",
+            Some(amount_args(6)),
+            "Applied",
+            "deposit_remainder",
+        )
+        .await?;
 
-    let funded_state = contract_state_values(
-        &http,
-        &client.torii_url,
-        &contract_address,
-        &["funded_amount_value", "is_open"],
-    )
-    .await?;
-    assert_eq!(
-        funded_state["funded_amount_value"],
-        norito::json::Value::from("10")
-    );
-    assert_eq!(funded_state["is_open"], norito::json::Value::from(true));
-    assert_eq!(
-        asset_value(&client, &alice_asset)?,
-        Some(Quantity::from(10_u32))
-    );
-    assert_eq!(
-        asset_value(&client, &escrow_asset)?,
-        Some(Quantity::from(10_u32))
-    );
-
-    call_contract_expect_status(
-        &client,
-        &http,
-        &ALICE_ID.clone(),
-        ALICE_KEYPAIR.private_key(),
-        &contract_address,
-        "release_if_ready",
-        None,
-        "Applied",
-        "release_if_ready",
-    )
-    .await?;
-
-    let released_state = contract_state_values(
-        &http,
-        &client.torii_url,
-        &contract_address,
+    let funded_state = fixture.state(&["funded_amount_value", "is_open"]).await?;
+    assert_state_values(
+        &funded_state,
         &[
+            ("funded_amount_value", "10".into()),
+            ("is_open", true.into()),
+        ],
+    );
+    assert_eq!(
+        fixture.asset_value(&ALICE_ID)?,
+        Some(Quantity::from(10_u32))
+    );
+    assert_eq!(fixture.asset_value(&BOB_ID)?, Some(Quantity::from(10_u32)));
+
+    fixture
+        .call("release_if_ready", None, "Applied", "release_if_ready")
+        .await?;
+
+    let released_state = fixture
+        .state(&[
             "funded_amount_value",
             "is_open",
             "is_released",
             "is_refunded",
+        ])
+        .await?;
+    assert_state_values(
+        &released_state,
+        &[
+            ("funded_amount_value", "10".into()),
+            ("is_open", false.into()),
+            ("is_released", true.into()),
+            ("is_refunded", false.into()),
         ],
-    )
-    .await?;
-    assert_eq!(
-        released_state["funded_amount_value"],
-        norito::json::Value::from("10")
-    );
-    assert_eq!(released_state["is_open"], norito::json::Value::from(false));
-    assert_eq!(
-        released_state["is_released"],
-        norito::json::Value::from(true)
     );
     assert_eq!(
-        released_state["is_refunded"],
-        norito::json::Value::from(false)
-    );
-    assert_eq!(
-        asset_value(&client, &alice_asset)?,
+        fixture.asset_value(&ALICE_ID)?,
         Some(Quantity::from(10_u32))
     );
     assert_eq!(
-        asset_value(&client, &recipient_asset)?,
+        fixture.asset_value(&CARPENTER_ID)?,
         Some(Quantity::from(10_u32))
     );
-    assert_eq!(asset_value(&client, &escrow_asset)?, None);
+    assert_eq!(fixture.asset_value(&BOB_ID)?, None);
 
-    call_contract_expect_status(
-        &client,
-        &http,
-        &ALICE_ID.clone(),
-        ALICE_KEYPAIR.private_key(),
-        &contract_address,
-        "deposit",
-        Some(amount_args(1)),
-        "Rejected",
-        "deposit_after_release",
-    )
-    .await?;
-    call_contract_expect_status(
-        &client,
-        &http,
-        &ALICE_ID.clone(),
-        ALICE_KEYPAIR.private_key(),
-        &contract_address,
-        "release_if_ready",
-        None,
-        "Rejected",
-        "release_after_release",
-    )
-    .await?;
-    call_contract_expect_status(
-        &client,
-        &http,
-        &ALICE_ID.clone(),
-        ALICE_KEYPAIR.private_key(),
-        &contract_address,
-        "refund",
-        None,
-        "Rejected",
-        "refund_after_release",
-    )
-    .await?;
-    call_contract_expect_status(
-        &client,
-        &http,
-        &ALICE_ID.clone(),
-        ALICE_KEYPAIR.private_key(),
-        &contract_address,
-        "open_escrow",
-        Some(open_escrow_args(10)),
-        "Rejected",
-        "reopen_after_release",
-    )
-    .await?;
+    for (entrypoint, payload, stage) in [
+        ("deposit", Some(amount_args(1)), "deposit_after_release"),
+        ("release_if_ready", None, "release_after_release"),
+        ("refund", None, "refund_after_release"),
+        (
+            "open_escrow",
+            Some(open_escrow_args(10)),
+            "reopen_after_release",
+        ),
+    ] {
+        fixture.call(entrypoint, payload, "Rejected", stage).await?;
+    }
 
     Ok(())
 }
 
 #[tokio::test]
 async fn threshold_escrow_refunds_when_unresolved() -> Result<()> {
-    let register_permission: Permission = CanRegisterSmartContractCode.into();
-    let admin_permission = Permission::new("Admin".to_owned(), Json::new(()));
-    let builder = NetworkBuilder::new()
-        .with_min_peers(4)
-        .with_block_cadence(Duration::from_secs(4))
-        .with_genesis_instruction(Grant::account_permission(
-            register_permission,
-            ALICE_ID.clone(),
-        ))
-        .with_genesis_instruction(Grant::account_permission(
-            admin_permission,
-            ALICE_ID.clone(),
-        ));
-    let Some(network) = sandbox::start_network_async_or_skip(
-        builder,
-        stringify!(threshold_escrow_refunds_when_unresolved),
-    )
-    .await?
+    let Some(fixture) =
+        ThresholdEscrowFixture::start(stringify!(threshold_escrow_refunds_when_unresolved)).await?
     else {
         return Ok(());
     };
+    fixture
+        .call(
+            "open_escrow",
+            Some(open_escrow_args(9)),
+            "Applied",
+            "open_escrow",
+        )
+        .await?;
+    fixture
+        .call(
+            "deposit",
+            Some(amount_args(3)),
+            "Applied",
+            "deposit_partial",
+        )
+        .await?;
 
-    network.ensure_blocks(1).await?;
-    let client = network.client();
-    let http = integration_tests::http::client();
-    let asset_definition_id = sample_asset_definition_id();
-    setup_ledger_for_sample(&client, &asset_definition_id, 20).await?;
-
-    let contract_address = deploy_threshold_escrow(&client, &http).await?;
-
-    call_contract_expect_status(
-        &client,
-        &http,
-        &ALICE_ID.clone(),
-        ALICE_KEYPAIR.private_key(),
-        &contract_address,
-        "open_escrow",
-        Some(open_escrow_args(9)),
-        "Applied",
-        "open_escrow",
-    )
-    .await?;
-    call_contract_expect_status(
-        &client,
-        &http,
-        &ALICE_ID.clone(),
-        ALICE_KEYPAIR.private_key(),
-        &contract_address,
-        "deposit",
-        Some(amount_args(3)),
-        "Applied",
-        "deposit_partial",
-    )
-    .await?;
-
-    let alice_asset = AssetId::new(asset_definition_id.clone(), ALICE_ID.clone());
-    let escrow_asset = AssetId::new(asset_definition_id.clone(), BOB_ID.clone());
     assert_eq!(
-        asset_value(&client, &alice_asset)?,
+        fixture.asset_value(&ALICE_ID)?,
         Some(Quantity::from(17_u32))
     );
-    assert_eq!(
-        asset_value(&client, &escrow_asset)?,
-        Some(Quantity::from(3_u32))
-    );
+    assert_eq!(fixture.asset_value(&BOB_ID)?, Some(Quantity::from(3_u32)));
 
-    call_contract_expect_status(
-        &client,
-        &http,
-        &ALICE_ID.clone(),
-        ALICE_KEYPAIR.private_key(),
-        &contract_address,
-        "refund",
-        None,
-        "Applied",
-        "refund",
-    )
-    .await?;
+    fixture.call("refund", None, "Applied", "refund").await?;
 
-    let refunded_state = contract_state_values(
-        &http,
-        &client.torii_url,
-        &contract_address,
-        &[
+    let refunded_state = fixture
+        .state(&[
             "funded_amount_value",
             "is_open",
             "is_released",
             "is_refunded",
+        ])
+        .await?;
+    assert_state_values(
+        &refunded_state,
+        &[
+            ("funded_amount_value", "3".into()),
+            ("is_open", false.into()),
+            ("is_released", false.into()),
+            ("is_refunded", true.into()),
         ],
-    )
-    .await?;
-    assert_eq!(
-        refunded_state["funded_amount_value"],
-        norito::json::Value::from("3")
-    );
-    assert_eq!(refunded_state["is_open"], norito::json::Value::from(false));
-    assert_eq!(
-        refunded_state["is_released"],
-        norito::json::Value::from(false)
     );
     assert_eq!(
-        refunded_state["is_refunded"],
-        norito::json::Value::from(true)
-    );
-    assert_eq!(
-        asset_value(&client, &alice_asset)?,
+        fixture.asset_value(&ALICE_ID)?,
         Some(Quantity::from(20_u32))
     );
-    assert_eq!(asset_value(&client, &escrow_asset)?, None);
+    assert_eq!(fixture.asset_value(&BOB_ID)?, None);
 
-    call_contract_expect_status(
-        &client,
-        &http,
-        &ALICE_ID.clone(),
-        ALICE_KEYPAIR.private_key(),
-        &contract_address,
-        "deposit",
-        Some(amount_args(1)),
-        "Rejected",
-        "deposit_after_refund",
-    )
-    .await?;
-    call_contract_expect_status(
-        &client,
-        &http,
-        &ALICE_ID.clone(),
-        ALICE_KEYPAIR.private_key(),
-        &contract_address,
-        "release_if_ready",
-        None,
-        "Rejected",
-        "release_after_refund",
-    )
-    .await?;
-    call_contract_expect_status(
-        &client,
-        &http,
-        &ALICE_ID.clone(),
-        ALICE_KEYPAIR.private_key(),
-        &contract_address,
-        "refund",
-        None,
-        "Rejected",
-        "refund_after_refund",
-    )
-    .await?;
-    call_contract_expect_status(
-        &client,
-        &http,
-        &ALICE_ID.clone(),
-        ALICE_KEYPAIR.private_key(),
-        &contract_address,
-        "open_escrow",
-        Some(open_escrow_args(9)),
-        "Rejected",
-        "reopen_after_refund",
-    )
-    .await?;
+    for (entrypoint, payload, stage) in [
+        ("deposit", Some(amount_args(1)), "deposit_after_refund"),
+        ("release_if_ready", None, "release_after_refund"),
+        ("refund", None, "refund_after_refund"),
+        (
+            "open_escrow",
+            Some(open_escrow_args(9)),
+            "reopen_after_refund",
+        ),
+    ] {
+        fixture.call(entrypoint, payload, "Rejected", stage).await?;
+    }
 
     Ok(())
 }

@@ -44,7 +44,14 @@ fn genesis_roundtrip_decode() {
 #[test]
 fn genesis_transactions_are_unique() {
     init_instruction_registry();
-    let genesis = genesis_factory(Vec::new(), UniqueVec::new(), Vec::new());
+    let bls = checked_bls_fixture_keypair();
+    let peer = PeerId::new(bls.public_key().clone());
+    let topology = UniqueVec::from_iter([peer]);
+    let entry = iroha_genesis::GenesisTopologyEntry::new(
+        PeerId::new(bls.public_key().clone()),
+        iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
+    );
+    let genesis = genesis_factory(Vec::new(), topology, vec![entry]);
     let mut seen = HashSet::new();
     for tx in genesis.0.external_transactions() {
         let hash = tx.hash();

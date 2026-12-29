@@ -15,15 +15,56 @@ struct CommitmentFixture {
     commitment: LaneBlockCommitment,
 }
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
-        .to_path_buf()
+#[derive(Clone, Copy)]
+enum ReceiptTotal {
+    Local,
+    XorDue,
+    XorAfterHaircut,
+    XorVariance,
+}
+
+fn receipt_total(commitment: &LaneBlockCommitment, total: ReceiptTotal) -> Result<Quantity> {
+    commitment
+        .receipts
+        .iter()
+        .try_fold(Quantity::zero(), |sum, receipt| {
+            let amount = match total {
+                ReceiptTotal::Local => &receipt.local_amount,
+                ReceiptTotal::XorDue => &receipt.xor_due,
+                ReceiptTotal::XorAfterHaircut => &receipt.xor_after_haircut,
+                ReceiptTotal::XorVariance => &receipt.xor_variance,
+            };
+            sum.checked_add(amount)
+        })
+}
+
+fn ensure_receipt_total(fixture: &CommitmentFixture, total: ReceiptTotal) -> Result<()> {
+    let commitment = &fixture.commitment;
+    let (label, expected) = match total {
+        ReceiptTotal::Local => ("local totals", &commitment.total_local_amount),
+        ReceiptTotal::XorDue => ("xor_due totals", &commitment.total_xor_due),
+        ReceiptTotal::XorAfterHaircut => (
+            "xor_after_haircut totals",
+            &commitment.total_xor_after_haircut,
+        ),
+        ReceiptTotal::XorVariance => ("per-receipt variance", &commitment.total_xor_variance),
+    };
+    let actual = receipt_total(commitment, total)?;
+    ensure!(
+        &actual == expected,
+        "{label} mismatch for {} (expected {}, got {})",
+        fixture.name,
+        expected,
+        actual
+    );
+    Ok(())
 }
 
 fn lane_commitment_dir() -> PathBuf {
-    repo_root().join("fixtures/nexus/lane_commitments")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .join("fixtures/nexus/lane_commitments")
 }
 
 fn load_lane_commitments() -> Result<Vec<CommitmentFixture>> {
@@ -93,50 +134,9 @@ fn lane_commitment_json_matches_norito_payloads() -> Result<()> {
 #[allow(clippy::too_many_lines)] // fixture validation requires exhaustive assertions
 fn lane_commitment_receipt_totals_are_consistent() -> Result<()> {
     for fixture in load_lane_commitments()? {
-        let sum_local = fixture
-            .commitment
-            .receipts
-            .iter()
-            .try_fold(Quantity::zero(), |sum, receipt| {
-                sum.checked_add(&receipt.local_amount)
-            })?;
-        ensure!(
-            sum_local == fixture.commitment.total_local_amount,
-            "local totals mismatch for {} (expected {}, got {})",
-            fixture.name,
-            fixture.commitment.total_local_amount,
-            sum_local
-        );
-
-        let sum_due = fixture
-            .commitment
-            .receipts
-            .iter()
-            .try_fold(Quantity::zero(), |sum, receipt| {
-                sum.checked_add(&receipt.xor_due)
-            })?;
-        ensure!(
-            sum_due == fixture.commitment.total_xor_due,
-            "xor_due totals mismatch for {} (expected {}, got {})",
-            fixture.name,
-            fixture.commitment.total_xor_due,
-            sum_due
-        );
-
-        let sum_after_haircut = fixture
-            .commitment
-            .receipts
-            .iter()
-            .try_fold(Quantity::zero(), |sum, receipt| {
-                sum.checked_add(&receipt.xor_after_haircut)
-            })?;
-        ensure!(
-            sum_after_haircut == fixture.commitment.total_xor_after_haircut,
-            "xor_after_haircut totals mismatch for {} (expected {}, got {})",
-            fixture.name,
-            fixture.commitment.total_xor_after_haircut,
-            sum_after_haircut
-        );
+        ensure_receipt_total(&fixture, ReceiptTotal::Local)?;
+        ensure_receipt_total(&fixture, ReceiptTotal::XorDue)?;
+        ensure_receipt_total(&fixture, ReceiptTotal::XorAfterHaircut)?;
 
         ensure!(
             fixture.commitment.total_xor_due >= fixture.commitment.total_xor_after_haircut,
@@ -156,20 +156,7 @@ fn lane_commitment_receipt_totals_are_consistent() -> Result<()> {
             fixture.commitment.total_xor_variance,
             expected_variance
         );
-        let summed_variance = fixture
-            .commitment
-            .receipts
-            .iter()
-            .try_fold(Quantity::zero(), |sum, receipt| {
-                sum.checked_add(&receipt.xor_variance)
-            })?;
-        ensure!(
-            summed_variance == fixture.commitment.total_xor_variance,
-            "per-receipt variance mismatch for {} (expected {}, got {})",
-            fixture.name,
-            fixture.commitment.total_xor_variance,
-            summed_variance
-        );
+        ensure_receipt_total(&fixture, ReceiptTotal::XorVariance)?;
 
         let receipt_count = u64::try_from(fixture.commitment.receipts.len())
             .expect("receipt vector length fits in u64");

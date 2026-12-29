@@ -1,0 +1,6 @@
+globalThis.__soracloudSharedStateAdapter = {
+  get: () => null,
+  put: () => {},
+  delete: () => {},
+  entries: () => []
+};

@@ -849,6 +849,7 @@ mod tests {
         domain::{Domain, DomainId},
         events::data::prelude::{
             AccountEvent, DataEvent, DomainEvent, RepoAccountEvent, RepoAccountRole,
+            RepoAccountSettled,
         },
         isi::{InstructionBox, error::AssetTransferAdmissionError, repo::RepoInstructionBox},
         permission::Permission,
@@ -893,12 +894,27 @@ mod tests {
         ));
     }
 
-    fn setup_state() -> (State, RepoAgreementId, AssetDefinitionId, AssetDefinitionId) {
+    fn setup_state_fixture(
+        with_custodian: bool,
+    ) -> (
+        State,
+        RepoAgreementId,
+        AssetDefinitionId,
+        AssetDefinitionId,
+        Option<AccountId>,
+    ) {
+        if with_custodian {
+            crate::test_alias::ensure();
+        }
         let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
         let domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
 
         let alice_account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
         let bob_account = Account::new(BOB_ID.clone()).build(&ALICE_ID);
+        let custodian_id = with_custodian.then(checked_account_id);
+        let custodian_account = custodian_id
+            .as_ref()
+            .map(|id| Account::new(id.clone()).build(&ALICE_ID));
 
         let cash_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
             DomainId::try_new("wonderland", "universal").unwrap(),
@@ -931,9 +947,13 @@ mod tests {
             Quantity::from(1_500u32),
         );
 
+        let mut accounts = vec![alice_account, bob_account];
+        if let Some(custodian_account) = custodian_account {
+            accounts.push(custodian_account);
+        }
         let world = World::with_assets(
             [domain],
-            [alice_account, bob_account],
+            accounts,
             [cash_def, collateral_def],
             [bob_cash, alice_collateral],
             [],
@@ -944,6 +964,17 @@ mod tests {
         let state = State::new(world, kura, query);
         let agreement_id: RepoAgreementId = "daily_repo".parse().unwrap();
 
+        (
+            state,
+            agreement_id,
+            cash_def_id,
+            collateral_def_id,
+            custodian_id,
+        )
+    }
+
+    fn setup_state() -> (State, RepoAgreementId, AssetDefinitionId, AssetDefinitionId) {
+        let (state, agreement_id, cash_def_id, collateral_def_id, _) = setup_state_fixture(false);
         (state, agreement_id, cash_def_id, collateral_def_id)
     }
 
@@ -954,59 +985,11 @@ mod tests {
         AssetDefinitionId,
         AccountId,
     ) {
-        crate::test_alias::ensure();
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
-
-        let alice_account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
-        let bob_account = Account::new(BOB_ID.clone()).build(&ALICE_ID);
-        let custodian_id = checked_account_id();
-        let custodian_account = Account::new(custodian_id.clone()).build(&ALICE_ID);
-
-        let cash_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "usd".parse().unwrap(),
-        );
-        let collateral_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "bond".parse().unwrap(),
-        );
-
-        let cash_def = {
-            let __asset_definition_id = cash_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        }
-        .build(&ALICE_ID);
-        let collateral_def = {
-            let __asset_definition_id = collateral_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        }
-        .build(&ALICE_ID);
-
-        let bob_cash = Asset::new(
-            AssetId::new(cash_def_id.clone(), BOB_ID.clone()),
-            Quantity::from(2_000u32),
-        );
-        let alice_collateral = Asset::new(
-            AssetId::new(collateral_def_id.clone(), ALICE_ID.clone()),
-            Quantity::from(1_500u32),
-        );
-
-        let world = World::with_assets(
-            [domain],
-            [alice_account, bob_account, custodian_account],
-            [cash_def, collateral_def],
-            [bob_cash, alice_collateral],
-            [],
-        );
-
-        let kura = Kura::blank_kura_for_testing();
-        let query = LiveQueryStore::start_test();
-        let state = State::new(world, kura, query);
-        let agreement_id: RepoAgreementId = "daily_repo".parse().unwrap();
-
+        let (state, agreement_id, cash_def_id, collateral_def_id, custodian_id) =
+            setup_state_fixture(true);
+        let Some(custodian_id) = custodian_id else {
+            unreachable!();
+        };
         (
             state,
             agreement_id,
@@ -1040,6 +1023,29 @@ mod tests {
             ALICE_ID.clone(),
             BOB_ID.clone(),
             None,
+            RepoCashLeg {
+                asset_definition_id: cash_def_id.clone(),
+                quantity: Quantity::from(1_000u32),
+            },
+            RepoCollateralLeg::new(collateral_def_id.clone(), Quantity::from(1_100u32)),
+            250,
+            maturity_timestamp_ms,
+            RepoGovernance::with_defaults(1_500, 86_400),
+        )
+    }
+
+    fn repo_setup_instruction_with_custodian(
+        agreement_id: &RepoAgreementId,
+        cash_def_id: &AssetDefinitionId,
+        collateral_def_id: &AssetDefinitionId,
+        custodian_id: &AccountId,
+        maturity_timestamp_ms: u64,
+    ) -> RepoIsi {
+        RepoIsi::new(
+            agreement_id.clone(),
+            ALICE_ID.clone(),
+            BOB_ID.clone(),
+            Some(custodian_id.clone()),
             RepoCashLeg {
                 asset_definition_id: cash_def_id.clone(),
                 quantity: Quantity::from(1_000u32),
@@ -1116,11 +1122,163 @@ mod tests {
             .map_or_else(Quantity::zero, |asset| (**asset).clone())
     }
 
+    fn assert_repo_remains_unopened(
+        stx: &StateTransaction<'_, '_>,
+        agreement_id: &RepoAgreementId,
+        cash_source: &AssetId,
+        collateral_source: &AssetId,
+    ) {
+        assert_eq!(
+            repo_asset_balance(stx, cash_source),
+            Quantity::from(2_000_u32)
+        );
+        assert_eq!(
+            repo_asset_balance(stx, collateral_source),
+            Quantity::from(1_500_u32)
+        );
+        assert!(stx.world.repo_agreements.get(agreement_id).is_none());
+    }
+
+    fn repo_open_header(timestamp_ms: u64) -> BlockHeader {
+        BlockHeader::new(nonzero!(1_u64), None, None, None, timestamp_ms, 0)
+    }
+
+    fn repo_followup_header(timestamp_ms: u64) -> BlockHeader {
+        BlockHeader::new(nonzero!(2_u64), None, None, None, timestamp_ms, 0)
+    }
+
+    fn commit_repo_open(
+        state: &State,
+        instruction: RepoIsi,
+        timestamp_ms: u64,
+        execution_message: &str,
+        commit_message: &str,
+    ) {
+        let mut block = state.block(repo_open_header(timestamp_ms));
+        let mut stx = block.transaction();
+        execute_repo_with_consents(&mut stx, instruction).expect(execution_message);
+        stx.apply();
+        block.commit().expect(commit_message);
+    }
+
+    fn repo_agreement_snapshot(state: &State, agreement_id: &RepoAgreementId) -> RepoAgreement {
+        state
+            .view()
+            .world
+            .repo_agreements()
+            .get(agreement_id)
+            .cloned()
+            .expect("agreement snapshot")
+    }
+
+    fn seed_settlement_interest(
+        stx: &mut StateTransaction<'_, '_>,
+        stored_agreement: &RepoAgreement,
+        cash_def_id: &AssetDefinitionId,
+        settlement_ms: u64,
+        cash_spec_message: &str,
+    ) -> (Quantity, Quantity) {
+        let cash_spec = stx.numeric_spec_for(cash_def_id).expect(cash_spec_message);
+        let expected_cash = super::expected_cash_settlement(
+            stored_agreement.cash_leg().quantity(),
+            *stored_agreement.rate_bps(),
+            *stored_agreement.initiated_timestamp_ms(),
+            settlement_ms,
+            cash_spec,
+        )
+        .expect("interest calculation");
+        let interest_due = expected_cash
+            .checked_sub(stored_agreement.cash_leg().quantity())
+            .expect("interest non-negative");
+        if !interest_due.is_zero() {
+            stx.world
+                .deposit_numeric_asset(
+                    &AssetId::new(cash_def_id.clone(), ALICE_ID.clone()),
+                    &interest_due,
+                )
+                .expect("seed interest funds");
+        }
+        (expected_cash, interest_due)
+    }
+
+    fn settled_repo_events(
+        stx: &StateTransaction<'_, '_>,
+    ) -> (
+        RepoAccountSettled,
+        RepoAccountSettled,
+        Option<RepoAccountSettled>,
+    ) {
+        let mut initiator_event = None;
+        let mut counterparty_event = None;
+        let mut custodian_event = None;
+        for event in &stx.world.internal_event_buf {
+            if let DataEvent::Domain(DomainEvent::Account(AccountEvent::Repo(
+                RepoAccountEvent::Settled(payload),
+            ))) = event.as_ref()
+            {
+                match payload.role() {
+                    RepoAccountRole::Initiator => initiator_event = Some(payload.clone()),
+                    RepoAccountRole::Counterparty => counterparty_event = Some(payload.clone()),
+                    RepoAccountRole::Custodian => custodian_event = Some(payload.clone()),
+                }
+            }
+        }
+        (
+            initiator_event.expect("initiator should receive a repo settlement event"),
+            counterparty_event.expect("counterparty should receive a repo settlement event"),
+            custodian_event,
+        )
+    }
+
+    fn assert_two_party_settlement_events(
+        stx: &StateTransaction<'_, '_>,
+        agreement_id: &RepoAgreementId,
+        stored_agreement: &RepoAgreement,
+        expected_cash: &Quantity,
+        settlement_ms: u64,
+    ) {
+        let (initiator_event, counterparty_event, custodian_event) = settled_repo_events(stx);
+        assert_eq!(initiator_event.agreement_id(), agreement_id);
+        assert_eq!(initiator_event.account().clone(), ALICE_ID.clone());
+        assert_eq!(initiator_event.counterparty().clone(), BOB_ID.clone());
+        assert_eq!(initiator_event.cash_leg().quantity(), expected_cash);
+        assert_eq!(
+            initiator_event.collateral_leg().quantity(),
+            stored_agreement.collateral_leg().quantity()
+        );
+        assert_eq!(initiator_event.settled_timestamp_ms(), &settlement_ms);
+        assert_eq!(initiator_event.role(), &RepoAccountRole::Initiator);
+        assert_eq!(counterparty_event.agreement_id(), agreement_id);
+        assert_eq!(counterparty_event.account().clone(), BOB_ID.clone());
+        assert_eq!(counterparty_event.counterparty().clone(), ALICE_ID.clone());
+        assert_eq!(counterparty_event.cash_leg().quantity(), expected_cash);
+        assert_eq!(
+            counterparty_event.collateral_leg().quantity(),
+            stored_agreement.collateral_leg().quantity()
+        );
+        assert_eq!(counterparty_event.settled_timestamp_ms(), &settlement_ms);
+        assert_eq!(counterparty_event.role(), &RepoAccountRole::Counterparty);
+        assert!(
+            custodian_event.is_none(),
+            "custodian event unexpected for repo without custodian"
+        );
+    }
+
+    fn assert_committed_repo_inactive(state: &State, agreement_id: &RepoAgreementId) {
+        assert!(
+            state
+                .view()
+                .world
+                .repo_agreements()
+                .get(agreement_id)
+                .is_some_and(|agreement| !agreement.is_active())
+        );
+    }
+
     #[test]
     fn repo_open_requires_exact_consents_for_unchanged_terms() {
         let (state, agreement_id, cash_def_id, collateral_def_id) = setup_state();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(repo_open_header(0));
         let mut stx = block.transaction();
         let instruction = repo_setup_instruction(&agreement_id, &cash_def_id, &collateral_def_id);
         let bob_cash = AssetId::new(cash_def_id.clone(), BOB_ID.clone());
@@ -1131,15 +1289,7 @@ mod tests {
             .execute(&ALICE_ID, &mut stx)
             .expect_err("an initiator cannot debit a counterparty without exact consent");
         assert!(error.to_string().contains("exact consent"));
-        assert_eq!(
-            repo_asset_balance(&stx, &bob_cash),
-            Quantity::from(2_000_u32)
-        );
-        assert_eq!(
-            repo_asset_balance(&stx, &alice_collateral),
-            Quantity::from(1_500_u32)
-        );
-        assert!(stx.world.repo_agreements.get(&agreement_id).is_none());
+        assert_repo_remains_unopened(&stx, &agreement_id, &bob_cash, &alice_collateral);
 
         seed_repo_consents(&mut stx, &instruction);
         let mut changed_terms = instruction.clone();
@@ -1148,15 +1298,7 @@ mod tests {
             .execute(&ALICE_ID, &mut stx)
             .expect_err("changing any economic term requires new bilateral consent");
         assert!(error.to_string().contains("exact consent"));
-        assert_eq!(
-            repo_asset_balance(&stx, &bob_cash),
-            Quantity::from(2_000_u32)
-        );
-        assert_eq!(
-            repo_asset_balance(&stx, &alice_collateral),
-            Quantity::from(1_500_u32)
-        );
-        assert!(stx.world.repo_agreements.get(&agreement_id).is_none());
+        assert_repo_remains_unopened(&stx, &agreement_id, &bob_cash, &alice_collateral);
 
         instruction
             .execute(&ALICE_ID, &mut stx)
@@ -1166,8 +1308,7 @@ mod tests {
     #[test]
     fn repo_open_is_atomic_when_second_leg_cannot_settle() {
         let (state, agreement_id, cash_def_id, collateral_def_id) = setup_state();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(repo_open_header(0));
         let mut stx = block.transaction();
         let mut instruction =
             repo_setup_instruction(&agreement_id, &cash_def_id, &collateral_def_id);
@@ -1179,15 +1320,7 @@ mod tests {
         instruction
             .execute(&ALICE_ID, &mut stx)
             .expect_err("insufficient collateral must reject the entire pair");
-        assert_eq!(
-            repo_asset_balance(&stx, &bob_cash),
-            Quantity::from(2_000_u32)
-        );
-        assert_eq!(
-            repo_asset_balance(&stx, &alice_collateral),
-            Quantity::from(1_500_u32)
-        );
-        assert!(stx.world.repo_agreements.get(&agreement_id).is_none());
+        assert_repo_remains_unopened(&stx, &agreement_id, &bob_cash, &alice_collateral);
         assert!(
             stx.world.internal_event_buf.iter().all(|event| !matches!(
                 event.as_ref(),
@@ -1248,8 +1381,7 @@ mod tests {
             Kura::blank_kura_for_testing(),
             LiveQueryStore::start_test(),
         );
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(repo_open_header(0));
         let mut stx = block.transaction();
 
         let wrong_id: RepoAgreementId = "wrong_scope_repo".parse().expect("agreement id");
@@ -1273,16 +1405,8 @@ mod tests {
         wrong_instruction
             .execute(&ALICE_ID, &mut stx)
             .expect_err("an unfunded consent scope must not discover another balance");
-        assert_eq!(
-            repo_asset_balance(&stx, &bob_cash),
-            Quantity::from(2_000_u32)
-        );
-        assert_eq!(
-            repo_asset_balance(&stx, &alice_collateral),
-            Quantity::from(1_500_u32)
-        );
+        assert_repo_remains_unopened(&stx, &wrong_id, &bob_cash, &alice_collateral);
         assert_eq!(repo_asset_balance(&stx, &wrong_cash), Quantity::zero());
-        assert!(stx.world.repo_agreements.get(&wrong_id).is_none());
 
         let agreement_id: RepoAgreementId = "exact_scope_repo".parse().expect("agreement id");
         let instruction = repo_setup_instruction(&agreement_id, &cash_def_id, &collateral_def_id);
@@ -1324,8 +1448,7 @@ mod tests {
     #[test]
     fn repo_initiation_transfers_assets_and_records_agreement() {
         let (state, agreement_id, cash_def_id, collateral_def_id) = setup_state();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(repo_open_header(0));
         let mut stx = block.transaction();
 
         let repo_instruction =
@@ -1412,8 +1535,7 @@ mod tests {
     #[test]
     fn find_repo_agreements_uses_id_predicate_lookup() {
         let (state, agreement_id, cash_def_id, collateral_def_id) = setup_state();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(repo_open_header(0));
         let mut stx = block.transaction();
 
         execute_repo_with_consents(
@@ -1451,23 +1573,15 @@ mod tests {
     fn find_repo_agreements_uses_participant_indexes() {
         let (state, agreement_id, cash_def_id, collateral_def_id, custodian_id) =
             setup_state_with_custodian();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(repo_open_header(0));
         let mut stx = block.transaction();
 
-        let instruction = RepoIsi::new(
-            agreement_id.clone(),
-            ALICE_ID.clone(),
-            BOB_ID.clone(),
-            Some(custodian_id.clone()),
-            RepoCashLeg {
-                asset_definition_id: cash_def_id.clone(),
-                quantity: Quantity::from(1_000u32),
-            },
-            RepoCollateralLeg::new(collateral_def_id.clone(), Quantity::from(1_100u32)),
-            250,
+        let instruction = repo_setup_instruction_with_custodian(
+            &agreement_id,
+            &cash_def_id,
+            &collateral_def_id,
+            &custodian_id,
             1_704_000_000_000,
-            RepoGovernance::with_defaults(1_500, 86_400),
         );
         execute_repo_with_consents(&mut stx, instruction).expect("repo execution");
 
@@ -1523,8 +1637,7 @@ mod tests {
 
         drop(view);
 
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(repo_followup_header(0));
         let mut stx = block.transaction();
         stx.world.remove_repo_agreement_entry(&agreement_id);
         stx.apply();
@@ -1553,8 +1666,7 @@ mod tests {
     fn repo_agreement_candidates_intersect_participant_indexes() {
         let (state, target_id, cash_def_id, collateral_def_id, custodian_id) =
             setup_state_with_custodian();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(repo_open_header(0));
         let mut stx = block.transaction();
 
         let make_agreement =
@@ -1608,8 +1720,7 @@ mod tests {
     #[test]
     fn repo_instruction_box_executes_via_instruction_dispatch() {
         let (state, agreement_id, cash_def_id, collateral_def_id) = setup_state();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(repo_open_header(0));
         let mut stx = block.transaction();
 
         let repo_instruction =
@@ -1630,23 +1741,15 @@ mod tests {
     fn repo_initiation_with_custodian_routes_collateral() {
         let (state, agreement_id, cash_def_id, collateral_def_id, custodian_id) =
             setup_state_with_custodian();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(repo_open_header(0));
         let mut stx = block.transaction();
 
-        let repo_instruction = RepoIsi::new(
-            agreement_id.clone(),
-            ALICE_ID.clone(),
-            BOB_ID.clone(),
-            Some(custodian_id.clone()),
-            RepoCashLeg {
-                asset_definition_id: cash_def_id.clone(),
-                quantity: Quantity::from(1_000u32),
-            },
-            RepoCollateralLeg::new(collateral_def_id.clone(), Quantity::from(1_100u32)),
-            250,
+        let repo_instruction = repo_setup_instruction_with_custodian(
+            &agreement_id,
+            &cash_def_id,
+            &collateral_def_id,
+            &custodian_id,
             1_704_000_000_000,
-            RepoGovernance::with_defaults(1_500, 86_400),
         );
         execute_repo_with_consents(&mut stx, repo_instruction).expect("repo execution");
 
@@ -1694,26 +1797,20 @@ mod tests {
         let (state, agreement_id, cash_def_id, collateral_def_id) = setup_state();
         let initiation_ms = 1_704_000_000_000_u64;
         let maturity_ms = initiation_ms + super::MS_PER_DAY;
-        {
-            let header = BlockHeader::new(nonzero!(1_u64), None, None, None, initiation_ms, 0);
-            let mut block = state.block(header);
-            let mut stx = block.transaction();
-            execute_repo_with_consents(
-                &mut stx,
-                repo_setup_instruction_with_maturity(
-                    &agreement_id,
-                    &cash_def_id,
-                    &collateral_def_id,
-                    maturity_ms,
-                ),
-            )
-            .expect("repo opens");
-            stx.apply();
-            block.commit().expect("commit");
-        }
+        commit_repo_open(
+            &state,
+            repo_setup_instruction_with_maturity(
+                &agreement_id,
+                &cash_def_id,
+                &collateral_def_id,
+                maturity_ms,
+            ),
+            initiation_ms,
+            "repo opens",
+            "commit",
+        );
 
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, maturity_ms - 1, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(repo_followup_header(maturity_ms - 1));
         let mut stx = block.transaction();
         let alice_cash = AssetId::new(cash_def_id, ALICE_ID.clone());
         let bob_collateral = AssetId::new(collateral_def_id, BOB_ID.clone());
@@ -1737,8 +1834,7 @@ mod tests {
     #[test]
     fn repo_open_respects_counterparty_cash_freeze() {
         let (state, agreement_id, cash_def_id, collateral_def_id) = setup_state();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(repo_open_header(0));
         let mut stx = block.transaction();
         let instruction = repo_setup_instruction(&agreement_id, &cash_def_id, &collateral_def_id);
         seed_repo_consents(&mut stx, &instruction);
@@ -1760,15 +1856,7 @@ mod tests {
                 AssetTransferAdmissionError::OutgoingDisabled(_)
             )
         ));
-        assert_eq!(
-            repo_asset_balance(&stx, &bob_cash),
-            Quantity::from(2_000_u32)
-        );
-        assert_eq!(
-            repo_asset_balance(&stx, &alice_collateral),
-            Quantity::from(1_500_u32)
-        );
-        assert!(stx.world.repo_agreements.get(&agreement_id).is_none());
+        assert_repo_remains_unopened(&stx, &agreement_id, &bob_cash, &alice_collateral);
     }
 
     #[test]
@@ -1777,8 +1865,7 @@ mod tests {
         let initiation_ms = 1_704_000_000_000_u64;
         let maturity_ms = initiation_ms + super::MS_PER_DAY;
         {
-            let header = BlockHeader::new(nonzero!(1_u64), None, None, None, initiation_ms, 0);
-            let mut block = state.block(header);
+            let mut block = state.block(repo_open_header(initiation_ms));
             let mut stx = block.transaction();
             let mut instruction = repo_setup_instruction_with_maturity(
                 &agreement_id,
@@ -1792,8 +1879,7 @@ mod tests {
             block.commit().expect("commit");
         }
 
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, maturity_ms, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(repo_followup_header(maturity_ms));
         let mut stx = block.transaction();
         let mut control = AssetTransferControlRecord::new(collateral_def_id.clone());
         control.availability_revision = 1;
@@ -1829,51 +1915,25 @@ mod tests {
     fn reverse_repo_restores_assets_and_seals_agreement() {
         let (state, agreement_id, cash_def_id, collateral_def_id) = setup_state();
 
-        {
-            let initiation_ms: u64 = 1_704_000_000_000;
-            let header = BlockHeader::new(nonzero!(1_u64), None, None, None, initiation_ms, 0);
-            let mut block = state.block(header);
-            let mut stx = block.transaction();
-            let repo_instruction =
-                repo_setup_instruction(&agreement_id, &cash_def_id, &collateral_def_id);
-            execute_repo_with_consents(&mut stx, repo_instruction).expect("repo execute");
-            stx.apply();
-            block.commit().expect("commit");
-        }
+        commit_repo_open(
+            &state,
+            repo_setup_instruction(&agreement_id, &cash_def_id, &collateral_def_id),
+            1_704_000_000_000,
+            "repo execute",
+            "commit",
+        );
 
         let settlement_ms: u64 = 1_704_000_000_000 + super::MS_PER_DAY;
-        let stored_agreement = {
-            let view = state.view();
-            view.world
-                .repo_agreements()
-                .get(&agreement_id)
-                .cloned()
-                .expect("agreement snapshot")
-        };
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, settlement_ms, 0);
-        let mut block = state.block(header);
+        let stored_agreement = repo_agreement_snapshot(&state, &agreement_id);
+        let mut block = state.block(repo_followup_header(settlement_ms));
         let mut stx = block.transaction();
-        let cash_spec = stx
-            .numeric_spec_for(&cash_def_id)
-            .expect("cash spec for settlement");
-        let expected_cash = super::expected_cash_settlement(
-            stored_agreement.cash_leg().quantity(),
-            *stored_agreement.rate_bps(),
-            *stored_agreement.initiated_timestamp_ms(),
+        let (expected_cash, interest_due) = seed_settlement_interest(
+            &mut stx,
+            &stored_agreement,
+            &cash_def_id,
             settlement_ms,
-            cash_spec,
-        )
-        .expect("interest calculation");
-        let interest_due = expected_cash
-            .checked_sub(stored_agreement.cash_leg().quantity())
-            .expect("interest non-negative");
-
-        let alice_cash_id = AssetId::new(cash_def_id.clone(), ALICE_ID.clone());
-        if !interest_due.is_zero() {
-            stx.world
-                .deposit_numeric_asset(&alice_cash_id, &interest_due)
-                .expect("seed interest funds");
-        }
+            "cash spec for settlement",
+        );
 
         let reverse_instruction = ReverseRepoIsi::new(agreement_id.clone());
 
@@ -1881,48 +1941,12 @@ mod tests {
             .execute(&ALICE_ID, &mut stx)
             .expect("reverse repo execute");
 
-        let mut initiator_event = None;
-        let mut counterparty_event = None;
-        let mut custodian_event = None;
-        for event in &stx.world.internal_event_buf {
-            if let DataEvent::Domain(DomainEvent::Account(AccountEvent::Repo(
-                RepoAccountEvent::Settled(payload),
-            ))) = event.as_ref()
-            {
-                match payload.role() {
-                    RepoAccountRole::Initiator => initiator_event = Some(payload.clone()),
-                    RepoAccountRole::Counterparty => counterparty_event = Some(payload.clone()),
-                    RepoAccountRole::Custodian => custodian_event = Some(payload.clone()),
-                }
-            }
-        }
-        let initiator_event =
-            initiator_event.expect("initiator should receive a repo settlement event");
-        let counterparty_event =
-            counterparty_event.expect("counterparty should receive a repo settlement event");
-        assert_eq!(initiator_event.agreement_id(), &agreement_id);
-        assert_eq!(initiator_event.account().clone(), ALICE_ID.clone());
-        assert_eq!(initiator_event.counterparty().clone(), BOB_ID.clone());
-        assert_eq!(initiator_event.cash_leg().quantity(), &expected_cash);
-        assert_eq!(
-            initiator_event.collateral_leg().quantity(),
-            stored_agreement.collateral_leg().quantity()
-        );
-        assert_eq!(initiator_event.settled_timestamp_ms(), &settlement_ms);
-        assert_eq!(initiator_event.role(), &RepoAccountRole::Initiator);
-        assert_eq!(counterparty_event.agreement_id(), &agreement_id);
-        assert_eq!(counterparty_event.account().clone(), BOB_ID.clone());
-        assert_eq!(counterparty_event.counterparty().clone(), ALICE_ID.clone());
-        assert_eq!(counterparty_event.cash_leg().quantity(), &expected_cash);
-        assert_eq!(
-            counterparty_event.collateral_leg().quantity(),
-            stored_agreement.collateral_leg().quantity()
-        );
-        assert_eq!(counterparty_event.settled_timestamp_ms(), &settlement_ms);
-        assert_eq!(counterparty_event.role(), &RepoAccountRole::Counterparty);
-        assert!(
-            custodian_event.is_none(),
-            "custodian event unexpected for repo without custodian"
+        assert_two_party_settlement_events(
+            &stx,
+            &agreement_id,
+            &stored_agreement,
+            &expected_cash,
+            settlement_ms,
         );
 
         assert!(
@@ -1987,8 +2011,7 @@ mod tests {
         let maturity_ms = initiation_ms + MS_PER_DAY;
 
         {
-            let header = BlockHeader::new(nonzero!(1_u64), None, None, None, initiation_ms, 0);
-            let mut block = state.block(header);
+            let mut block = state.block(repo_open_header(initiation_ms));
             let mut stx = block.transaction();
             let mut instruction = repo_setup_instruction_with_maturity(
                 &agreement_id,
@@ -2010,8 +2033,7 @@ mod tests {
             block.commit().expect("commit open agreement");
         }
 
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, maturity_ms, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(repo_followup_header(maturity_ms));
         let mut stx = block.transaction();
         let outsider = checked_account_id();
         let outsider_error = ReverseRepoIsi::new(agreement_id.clone())
@@ -2056,57 +2078,30 @@ mod tests {
         let (state, agreement_id, cash_def_id, collateral_def_id) = setup_state();
 
         let initiation_ms: u64 = 1_704_500_000_000;
-        {
-            let header = BlockHeader::new(nonzero!(1_u64), None, None, None, initiation_ms, 0);
-            let mut block = state.block(header);
-            let mut stx = block.transaction();
-            execute_repo_with_consents(
-                &mut stx,
-                repo_setup_instruction_with_maturity(
-                    &agreement_id,
-                    &cash_def_id,
-                    &collateral_def_id,
-                    initiation_ms + super::MS_PER_DAY,
-                ),
-            )
-            .expect("repo execute");
-            stx.apply();
-            block.commit().expect("commit");
-        }
+        commit_repo_open(
+            &state,
+            repo_setup_instruction_with_maturity(
+                &agreement_id,
+                &cash_def_id,
+                &collateral_def_id,
+                initiation_ms + super::MS_PER_DAY,
+            ),
+            initiation_ms,
+            "repo execute",
+            "commit",
+        );
 
         let settlement_ms = initiation_ms + super::MS_PER_DAY;
-        let stored_agreement = {
-            let view = state.view();
-            view.world
-                .repo_agreements()
-                .get(&agreement_id)
-                .cloned()
-                .expect("agreement snapshot")
-        };
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, settlement_ms, 0);
-        let mut block = state.block(header);
+        let stored_agreement = repo_agreement_snapshot(&state, &agreement_id);
+        let mut block = state.block(repo_followup_header(settlement_ms));
         let mut stx = block.transaction();
-        let cash_spec = stx
-            .numeric_spec_for(&cash_def_id)
-            .expect("cash spec for settlement");
-        let expected_cash = super::expected_cash_settlement(
-            stored_agreement.cash_leg().quantity(),
-            *stored_agreement.rate_bps(),
-            *stored_agreement.initiated_timestamp_ms(),
+        let (expected_cash, interest_due) = seed_settlement_interest(
+            &mut stx,
+            &stored_agreement,
+            &cash_def_id,
             settlement_ms,
-            cash_spec,
-        )
-        .expect("interest calculation");
-        let interest_due = expected_cash
-            .checked_sub(stored_agreement.cash_leg().quantity())
-            .expect("interest non-negative");
-
-        let alice_cash_id = AssetId::new(cash_def_id.clone(), ALICE_ID.clone());
-        if !interest_due.is_zero() {
-            stx.world
-                .deposit_numeric_asset(&alice_cash_id, &interest_due)
-                .expect("seed interest funds");
-        }
+            "cash spec for settlement",
+        );
 
         // An unrelated balance cannot be selected by the ID-only settlement instruction.
         let extra_collateral = Quantity::from(50u32);
@@ -2121,48 +2116,12 @@ mod tests {
             .execute(&ALICE_ID, &mut stx)
             .expect("reverse repo execute");
 
-        let mut initiator_event = None;
-        let mut counterparty_event = None;
-        let mut custodian_event = None;
-        for event in &stx.world.internal_event_buf {
-            if let DataEvent::Domain(DomainEvent::Account(AccountEvent::Repo(
-                RepoAccountEvent::Settled(payload),
-            ))) = event.as_ref()
-            {
-                match payload.role() {
-                    RepoAccountRole::Initiator => initiator_event = Some(payload.clone()),
-                    RepoAccountRole::Counterparty => counterparty_event = Some(payload.clone()),
-                    RepoAccountRole::Custodian => custodian_event = Some(payload.clone()),
-                }
-            }
-        }
-        let initiator_event =
-            initiator_event.expect("initiator should receive a repo settlement event");
-        let counterparty_event =
-            counterparty_event.expect("counterparty should receive a repo settlement event");
-        assert_eq!(initiator_event.agreement_id(), &agreement_id);
-        assert_eq!(initiator_event.account().clone(), ALICE_ID.clone());
-        assert_eq!(initiator_event.counterparty().clone(), BOB_ID.clone());
-        assert_eq!(initiator_event.cash_leg().quantity(), &expected_cash);
-        assert_eq!(
-            initiator_event.collateral_leg().quantity(),
-            stored_agreement.collateral_leg().quantity()
-        );
-        assert_eq!(initiator_event.settled_timestamp_ms(), &settlement_ms);
-        assert_eq!(initiator_event.role(), &RepoAccountRole::Initiator);
-        assert_eq!(counterparty_event.agreement_id(), &agreement_id);
-        assert_eq!(counterparty_event.account().clone(), BOB_ID.clone());
-        assert_eq!(counterparty_event.counterparty().clone(), ALICE_ID.clone());
-        assert_eq!(counterparty_event.cash_leg().quantity(), &expected_cash);
-        assert_eq!(
-            counterparty_event.collateral_leg().quantity(),
-            stored_agreement.collateral_leg().quantity()
-        );
-        assert_eq!(counterparty_event.settled_timestamp_ms(), &settlement_ms);
-        assert_eq!(counterparty_event.role(), &RepoAccountRole::Counterparty);
-        assert!(
-            custodian_event.is_none(),
-            "custodian event unexpected for repo without custodian"
+        assert_two_party_settlement_events(
+            &stx,
+            &agreement_id,
+            &stored_agreement,
+            &expected_cash,
+            settlement_ms,
         );
 
         assert!(
@@ -2202,13 +2161,7 @@ mod tests {
         stx.apply();
         block.commit().expect("commit");
 
-        let view = state.view();
-        assert!(
-            view.world
-                .repo_agreements()
-                .get(&agreement_id)
-                .is_some_and(|agreement| !agreement.is_active())
-        );
+        assert_committed_repo_inactive(&state, &agreement_id);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2218,88 +2171,33 @@ mod tests {
             setup_state_with_custodian();
 
         let initiation_ms: u64 = 1_705_000_000_000;
-        {
-            let header = BlockHeader::new(nonzero!(1_u64), None, None, None, initiation_ms, 0);
-            let mut block = state.block(header);
-            let mut stx = block.transaction();
-            let instruction = RepoIsi::new(
-                agreement_id.clone(),
-                ALICE_ID.clone(),
-                BOB_ID.clone(),
-                Some(custodian_id.clone()),
-                RepoCashLeg {
-                    asset_definition_id: cash_def_id.clone(),
-                    quantity: Quantity::from(1_000u32),
-                },
-                RepoCollateralLeg::new(collateral_def_id.clone(), Quantity::from(1_100u32)),
-                250,
-                initiation_ms + super::MS_PER_DAY,
-                RepoGovernance::with_defaults(1_500, 86_400),
-            );
-            execute_repo_with_consents(&mut stx, instruction).expect("repo execute");
-            stx.apply();
-            block.commit().expect("commit");
-        }
+        let instruction = repo_setup_instruction_with_custodian(
+            &agreement_id,
+            &cash_def_id,
+            &collateral_def_id,
+            &custodian_id,
+            initiation_ms + super::MS_PER_DAY,
+        );
+        commit_repo_open(&state, instruction, initiation_ms, "repo execute", "commit");
 
         let settlement_ms = initiation_ms + super::MS_PER_DAY;
-        let stored_agreement = {
-            let view = state.view();
-            view.world
-                .repo_agreements()
-                .get(&agreement_id)
-                .cloned()
-                .expect("agreement snapshot")
-        };
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, settlement_ms, 0);
-        let mut block = state.block(header);
+        let stored_agreement = repo_agreement_snapshot(&state, &agreement_id);
+        let mut block = state.block(repo_followup_header(settlement_ms));
         let mut stx = block.transaction();
 
-        let cash_spec = stx
-            .numeric_spec_for(&cash_def_id)
-            .expect("cash spec for settlement");
-        let expected_cash = super::expected_cash_settlement(
-            stored_agreement.cash_leg().quantity(),
-            *stored_agreement.rate_bps(),
-            *stored_agreement.initiated_timestamp_ms(),
+        let (expected_cash, _) = seed_settlement_interest(
+            &mut stx,
+            &stored_agreement,
+            &cash_def_id,
             settlement_ms,
-            cash_spec,
-        )
-        .expect("interest calculation");
-        let interest_due = expected_cash
-            .checked_sub(stored_agreement.cash_leg().quantity())
-            .expect("interest non-negative");
-
-        let alice_cash_id = AssetId::new(cash_def_id.clone(), ALICE_ID.clone());
-        if !interest_due.is_zero() {
-            stx.world
-                .deposit_numeric_asset(&alice_cash_id, &interest_due)
-                .expect("seed interest funds");
-        }
+            "cash spec for settlement",
+        );
 
         ReverseRepoIsi::new(agreement_id.clone())
             .execute(&custodian_id, &mut stx)
             .expect("recorded custodian can trigger maturity settlement");
 
-        let mut initiator_event = None;
-        let mut counterparty_event = None;
-        let mut custodian_event = None;
-        for event in &stx.world.internal_event_buf {
-            if let DataEvent::Domain(DomainEvent::Account(AccountEvent::Repo(
-                RepoAccountEvent::Settled(payload),
-            ))) = event.as_ref()
-            {
-                match payload.role() {
-                    RepoAccountRole::Initiator => initiator_event = Some(payload.clone()),
-                    RepoAccountRole::Counterparty => counterparty_event = Some(payload.clone()),
-                    RepoAccountRole::Custodian => custodian_event = Some(payload.clone()),
-                }
-            }
-        }
-
-        let initiator_event =
-            initiator_event.expect("initiator should receive a repo settlement event");
-        let counterparty_event =
-            counterparty_event.expect("counterparty should receive a repo settlement event");
+        let (initiator_event, counterparty_event, custodian_event) = settled_repo_events(&stx);
         let custodian_event =
             custodian_event.expect("custodian should receive a repo settlement event");
 
@@ -2348,40 +2246,28 @@ mod tests {
         stx.apply();
         block.commit().expect("commit");
 
-        let view = state.view();
-        assert!(
-            view.world
-                .repo_agreements()
-                .get(&agreement_id)
-                .is_some_and(|agreement| !agreement.is_active())
-        );
+        assert_committed_repo_inactive(&state, &agreement_id);
     }
 
     #[test]
     fn repo_margin_call_updates_schedule_and_emits_events() {
         let (state, agreement_id, cash_def_id, collateral_def_id) = setup_state();
 
-        {
-            let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-            let mut block = state.block(header);
-            let mut stx = block.transaction();
-            execute_repo_with_consents(
-                &mut stx,
-                repo_setup_instruction_with_maturity(
-                    &agreement_id,
-                    &cash_def_id,
-                    &collateral_def_id,
-                    2 * super::MS_PER_DAY,
-                ),
-            )
-            .expect("repo execute");
-            stx.apply();
-            block.commit().expect("commit");
-        }
+        commit_repo_open(
+            &state,
+            repo_setup_instruction_with_maturity(
+                &agreement_id,
+                &cash_def_id,
+                &collateral_def_id,
+                2 * super::MS_PER_DAY,
+            ),
+            0,
+            "repo execute",
+            "commit",
+        );
 
         let margin_timestamp_ms = super::MS_PER_DAY;
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, margin_timestamp_ms, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(repo_followup_header(margin_timestamp_ms));
         let mut stx = block.transaction();
 
         RepoMarginCallIsi::new(agreement_id.clone())
@@ -2421,21 +2307,15 @@ mod tests {
     fn repo_margin_call_rejected_when_not_due() {
         let (state, agreement_id, cash_def_id, collateral_def_id) = setup_state();
 
-        {
-            let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-            let mut block = state.block(header);
-            let mut stx = block.transaction();
-            execute_repo_with_consents(
-                &mut stx,
-                repo_setup_instruction(&agreement_id, &cash_def_id, &collateral_def_id),
-            )
-            .expect("repo execute");
-            stx.apply();
-            block.commit().expect("commit");
-        }
+        commit_repo_open(
+            &state,
+            repo_setup_instruction(&agreement_id, &cash_def_id, &collateral_def_id),
+            0,
+            "repo execute",
+            "commit",
+        );
 
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, super::MS_PER_DAY / 2, 0);
-        let mut block = state.block(header);
+        let mut block = state.block(repo_followup_header(super::MS_PER_DAY / 2));
         let mut stx = block.transaction();
 
         let err = RepoMarginCallIsi::new(agreement_id.clone())
@@ -2618,23 +2498,18 @@ mod tests {
         ];
         let mut frames = Vec::new();
 
-        {
-            let header = BlockHeader::new(nonzero!(1_u64), None, None, None, BASE_TIMESTAMP_MS, 0);
-            let mut block = state.block(header);
-            let mut stx = block.transaction();
-            execute_repo_with_consents(
-                &mut stx,
-                repo_setup_instruction_with_maturity(
-                    &agreement_id,
-                    &cash_def_id,
-                    &collateral_def_id,
-                    BASE_TIMESTAMP_MS + (2 * super::MS_PER_DAY),
-                ),
-            )
-            .expect("repo execute");
-            stx.apply();
-            block.commit().expect("commit");
-        }
+        commit_repo_open(
+            &state,
+            repo_setup_instruction_with_maturity(
+                &agreement_id,
+                &cash_def_id,
+                &collateral_def_id,
+                BASE_TIMESTAMP_MS + (2 * super::MS_PER_DAY),
+            ),
+            BASE_TIMESTAMP_MS,
+            "repo execute",
+            "commit",
+        );
         frames.push(capture_proof_stage(
             &state,
             "repo_initiated",
@@ -2645,8 +2520,7 @@ mod tests {
 
         {
             let margin_timestamp = BASE_TIMESTAMP_MS + super::MS_PER_DAY;
-            let header = BlockHeader::new(nonzero!(2_u64), None, None, None, margin_timestamp, 0);
-            let mut block = state.block(header);
+            let mut block = state.block(repo_followup_header(margin_timestamp));
             let mut stx = block.transaction();
             RepoMarginCallIsi::new(agreement_id.clone())
                 .execute(&ALICE_ID, &mut stx)
@@ -2664,36 +2538,17 @@ mod tests {
 
         {
             let unwind_timestamp = BASE_TIMESTAMP_MS + (2 * super::MS_PER_DAY);
-            let stored_agreement = state
-                .view()
-                .world
-                .repo_agreements()
-                .get(&agreement_id)
-                .cloned()
-                .expect("agreement snapshot");
+            let stored_agreement = repo_agreement_snapshot(&state, &agreement_id);
             let header = BlockHeader::new(nonzero!(3_u64), None, None, None, unwind_timestamp, 0);
             let mut block = state.block(header);
             let mut stx = block.transaction();
-            let cash_spec = stx
-                .numeric_spec_for(&cash_def_id)
-                .expect("cash spec snapshot");
-            let expected_cash = super::expected_cash_settlement(
-                stored_agreement.cash_leg().quantity(),
-                *stored_agreement.rate_bps(),
-                *stored_agreement.initiated_timestamp_ms(),
+            seed_settlement_interest(
+                &mut stx,
+                &stored_agreement,
+                &cash_def_id,
                 unwind_timestamp,
-                cash_spec,
-            )
-            .expect("interest calculation");
-            let interest_due = expected_cash
-                .checked_sub(stored_agreement.cash_leg().quantity())
-                .expect("interest non-negative");
-            if !interest_due.is_zero() {
-                let alice_cash = AssetId::new(cash_def_id.clone(), ALICE_ID.clone());
-                stx.world
-                    .deposit_numeric_asset(&alice_cash, &interest_due)
-                    .expect("seed interest funds");
-            }
+                "cash spec snapshot",
+            );
 
             ReverseRepoIsi::new(agreement_id.clone())
                 .execute(&ALICE_ID, &mut stx)

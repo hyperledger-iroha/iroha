@@ -652,7 +652,7 @@ def build_summary(
     ]
     summary = {
         "version": PROBE_SUMMARY_VERSION,
-        "probed_at": dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat(),
+        "probed_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
         "ok": len(successful) == len(probes),
         "probe_count": len(probes),
         "successful_probe_count": len(successful),

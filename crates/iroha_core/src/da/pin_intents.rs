@@ -642,6 +642,25 @@ mod tests {
         )
     }
 
+    fn has_expected_duplicate_drop(drops: &[PinIntentDropReason], first: &DaPinIntent) -> bool {
+        drops.iter().any(|drop| {
+            matches!(
+                drop,
+                PinIntentDropReason::DuplicateIntent {
+                    lane,
+                    epoch,
+                    sequence,
+                    storage_ticket,
+                    replaced_manifest
+                } if *lane == first.lane_id.as_u32()
+                    && *epoch == first.epoch
+                    && *sequence == first.sequence
+                    && *storage_ticket == first.storage_ticket
+                    && *replaced_manifest == first.manifest_hash
+            )
+        })
+    }
+
     #[test]
     fn returns_none_for_missing_dir() {
         let missing = PathBuf::from("this-path-should-not-exist-da-pin-spool");
@@ -980,20 +999,7 @@ mod tests {
 
         assert_eq!(canonical.intents.len(), 1);
         assert_eq!(canonical.intents[0].manifest_hash, second.manifest_hash);
-        assert!(drops.iter().any(|drop| matches!(
-            drop,
-            PinIntentDropReason::DuplicateIntent {
-                lane,
-                epoch,
-                sequence,
-                storage_ticket,
-                replaced_manifest
-            } if *lane == first.lane_id.as_u32()
-                && *epoch == first.epoch
-                && *sequence == first.sequence
-                && *storage_ticket == first.storage_ticket
-                && *replaced_manifest == first.manifest_hash
-        )));
+        assert!(has_expected_duplicate_drop(&drops, &first));
     }
 
     #[test]
@@ -1011,19 +1017,6 @@ mod tests {
         assert_eq!(canonical.intents.len(), 1);
         assert_eq!(canonical.intents[0].storage_ticket, second.storage_ticket);
         assert_eq!(canonical.intents[0].manifest_hash, second.manifest_hash);
-        assert!(drops.iter().any(|drop| matches!(
-            drop,
-            PinIntentDropReason::DuplicateIntent {
-                lane,
-                epoch,
-                sequence,
-                storage_ticket,
-                replaced_manifest
-            } if *lane == first.lane_id.as_u32()
-                && *epoch == first.epoch
-                && *sequence == first.sequence
-                && *storage_ticket == first.storage_ticket
-                && *replaced_manifest == first.manifest_hash
-        )));
+        assert!(has_expected_duplicate_drop(&drops, &first));
     }
 }

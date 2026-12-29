@@ -1180,6 +1180,77 @@ mod tests {
             .expect("generate checked peers gossiper BLS fixture keypair")
     }
 
+    type TrustFixture = (KeyPair, KeyPair, Peer, Peer, PeerTrustInfo);
+    type ProcessedTrustFixture = (TrustGossipOutcome, TrustBook, Instant);
+
+    fn trust_fixture_from_keypairs(
+        sender: KeyPair,
+        reported: KeyPair,
+        addresses: [&str; 2],
+        trusted: bool,
+        score: i32,
+    ) -> TrustFixture {
+        let from_peer = Peer::new(
+            addresses[0].parse().expect("addr"),
+            sender.public_key().clone(),
+        );
+        let reported_peer = Peer::new(
+            addresses[1].parse().expect("addr"),
+            reported.public_key().clone(),
+        );
+        let info = PeerTrustInfo {
+            peer_id: reported_peer.id().clone(),
+            trusted,
+            score,
+        };
+        (sender, reported, from_peer, reported_peer, info)
+    }
+
+    fn ed25519_trust_fixture(
+        seeds: [&[u8]; 2],
+        addresses: [&str; 2],
+        trusted: bool,
+        score: i32,
+    ) -> TrustFixture {
+        let sender = checked_seed_keypair(seeds[0]);
+        let reported = checked_seed_keypair(seeds[1]);
+        trust_fixture_from_keypairs(sender, reported, addresses, trusted, score)
+    }
+
+    fn process_trust_fixture(
+        trust: Vec<SignedPeerTrust>,
+        from_peer: &Peer,
+        allow_public: bool,
+        topology_peer: Option<&PeerId>,
+        decay_millis: u64,
+        min_score: i32,
+    ) -> ProcessedTrustFixture {
+        let now = Instant::now();
+        let mut trust_book = TrustBook::new(
+            Duration::from_millis(decay_millis),
+            TrustPenalties {
+                bad_gossip: 4,
+                unknown_peer: 3,
+            },
+            min_score,
+        );
+        trust_book.seed([from_peer.id().clone()], now);
+        let current_topology = match topology_peer {
+            Some(peer_id) => BTreeSet::from([peer_id.clone()]),
+            None => BTreeSet::new(),
+        };
+        let outcome = process_trust_records(
+            trust,
+            from_peer,
+            allow_public,
+            &current_topology,
+            &BTreeSet::from([from_peer.id().clone()]),
+            &mut trust_book,
+            now,
+        );
+        (outcome, trust_book, now)
+    }
+
     #[test]
     fn peers_gossip_roundtrip() {
         // Use seeded keypairs to produce valid Ed25519 public keys deterministically.
@@ -1775,44 +1846,16 @@ mod tests {
 
     #[test]
     fn trust_gossip_penalizes_unknown_peer_in_permissioned_mode() {
-        let kp_sender = checked_seed_keypair(&[17, 18, 19, 20]);
-        let kp_unknown = checked_seed_keypair(&[21, 22, 23, 24]);
-        let from_peer = Peer::new(
-            "127.0.0.1:9000".parse().expect("addr"),
-            kp_sender.public_key().clone(),
+        let (kp_sender, _kp_unknown, from_peer, _unknown_peer, info) = ed25519_trust_fixture(
+            [&[17, 18, 19, 20], &[21, 22, 23, 24]],
+            ["127.0.0.1:9000", "127.0.0.1:9001"],
+            false,
+            1,
         );
-        let unknown_peer = Peer::new(
-            "127.0.0.1:9001".parse().expect("addr"),
-            kp_unknown.public_key().clone(),
-        );
-
-        let info = PeerTrustInfo {
-            peer_id: unknown_peer.id().clone(),
-            trusted: false,
-            score: 1,
-        };
         let signature = signed_trust_payload(&kp_sender, &info);
         let trust = vec![SignedPeerTrust { info, signature }];
-        let now = Instant::now();
-        let mut trust_book = TrustBook::new(
-            Duration::from_millis(0),
-            TrustPenalties {
-                bad_gossip: 4,
-                unknown_peer: 3,
-            },
-            -2,
-        );
-        trust_book.seed([from_peer.id().clone()], now);
-
-        let outcome = process_trust_records(
-            trust,
-            &from_peer,
-            false,
-            &BTreeSet::new(),
-            &BTreeSet::from([from_peer.id().clone()]),
-            &mut trust_book,
-            now,
-        );
+        let (outcome, mut trust_book, now) =
+            process_trust_fixture(trust, &from_peer, false, None, 0, -2);
 
         assert!(
             outcome.drop_sender,
@@ -1824,46 +1867,18 @@ mod tests {
 
     #[test]
     fn trust_gossip_penalizes_all_zero_signature_material() {
-        let kp_sender = checked_seed_keypair(&[17, 18, 19, 20]);
-        let kp_reported = checked_seed_keypair(&[21, 22, 23, 24]);
-        let from_peer = Peer::new(
-            "127.0.0.1:9000".parse().expect("addr"),
-            kp_sender.public_key().clone(),
+        let (_kp_sender, _kp_reported, from_peer, reported_peer, info) = ed25519_trust_fixture(
+            [&[17, 18, 19, 20], &[21, 22, 23, 24]],
+            ["127.0.0.1:9000", "127.0.0.1:9001"],
+            true,
+            1,
         );
-        let reported_peer = Peer::new(
-            "127.0.0.1:9001".parse().expect("addr"),
-            kp_reported.public_key().clone(),
-        );
-
-        let info = PeerTrustInfo {
-            peer_id: reported_peer.id().clone(),
-            trusted: true,
-            score: 1,
-        };
         let trust = vec![SignedPeerTrust {
             info,
             signature: vec![0_u8; 64],
         }];
-        let now = Instant::now();
-        let mut trust_book = TrustBook::new(
-            Duration::from_millis(0),
-            TrustPenalties {
-                bad_gossip: 4,
-                unknown_peer: 3,
-            },
-            -2,
-        );
-        trust_book.seed([from_peer.id().clone()], now);
-
-        let outcome = process_trust_records(
-            trust,
-            &from_peer,
-            false,
-            &BTreeSet::from([reported_peer.id().clone()]),
-            &BTreeSet::from([from_peer.id().clone()]),
-            &mut trust_book,
-            now,
-        );
+        let (outcome, mut trust_book, now) =
+            process_trust_fixture(trust, &from_peer, false, Some(reported_peer.id()), 0, -2);
 
         assert!(
             outcome.drop_sender,
@@ -1885,21 +1900,12 @@ mod tests {
             0xff, 0xff, 0xff, 0x7f,
         ];
 
-        let kp_sender = checked_seed_keypair(&[18, 19, 20, 21]);
-        let kp_reported = checked_seed_keypair(&[22, 23, 24, 25]);
-        let from_peer = Peer::new(
-            "127.0.0.1:9002".parse().expect("addr"),
-            kp_sender.public_key().clone(),
+        let (kp_sender, _kp_reported, from_peer, reported_peer, info) = ed25519_trust_fixture(
+            [&[18, 19, 20, 21], &[22, 23, 24, 25]],
+            ["127.0.0.1:9002", "127.0.0.1:9003"],
+            true,
+            1,
         );
-        let reported_peer = Peer::new(
-            "127.0.0.1:9003".parse().expect("addr"),
-            kp_reported.public_key().clone(),
-        );
-        let info = PeerTrustInfo {
-            peer_id: reported_peer.id().clone(),
-            trusted: true,
-            score: 1,
-        };
         let valid_signature = signed_trust_payload(&kp_sender, &info);
 
         for (label, replacement_r) in [
@@ -1912,26 +1918,8 @@ mod tests {
                 info: info.clone(),
                 signature: malformed_signature,
             }];
-            let now = Instant::now();
-            let mut trust_book = TrustBook::new(
-                Duration::from_millis(0),
-                TrustPenalties {
-                    bad_gossip: 4,
-                    unknown_peer: 3,
-                },
-                -2,
-            );
-            trust_book.seed([from_peer.id().clone()], now);
-
-            let outcome = process_trust_records(
-                trust,
-                &from_peer,
-                false,
-                &BTreeSet::from([reported_peer.id().clone()]),
-                &BTreeSet::from([from_peer.id().clone()]),
-                &mut trust_book,
-                now,
-            );
+            let (outcome, mut trust_book, now) =
+                process_trust_fixture(trust, &from_peer, false, Some(reported_peer.id()), 0, -2);
 
             assert!(
                 outcome.drop_sender,
@@ -1950,19 +1938,13 @@ mod tests {
         let kp_sender =
             checked_seed_keypair_with_algorithm(b"trust-gossip-mldsa-sender", Algorithm::MlDsa);
         let kp_reported = checked_seed_keypair(&[23, 24, 25, 26]);
-        let from_peer = Peer::new(
-            "127.0.0.1:9004".parse().expect("addr"),
-            kp_sender.public_key().clone(),
+        let (kp_sender, _kp_reported, from_peer, reported_peer, info) = trust_fixture_from_keypairs(
+            kp_sender,
+            kp_reported,
+            ["127.0.0.1:9004", "127.0.0.1:9005"],
+            true,
+            1,
         );
-        let reported_peer = Peer::new(
-            "127.0.0.1:9005".parse().expect("addr"),
-            kp_reported.public_key().clone(),
-        );
-        let info = PeerTrustInfo {
-            peer_id: reported_peer.id().clone(),
-            trusted: true,
-            score: 1,
-        };
         let valid_signature = signed_trust_payload(&kp_sender, &info);
         iroha_crypto::mldsa65_parse_signature(&valid_signature)
             .expect("valid trust-gossip ML-DSA signature parses");
@@ -1982,26 +1964,8 @@ mod tests {
                 info: info.clone(),
                 signature: replacement_signature,
             }];
-            let now = Instant::now();
-            let mut trust_book = TrustBook::new(
-                Duration::from_millis(0),
-                TrustPenalties {
-                    bad_gossip: 4,
-                    unknown_peer: 3,
-                },
-                -2,
-            );
-            trust_book.seed([from_peer.id().clone()], now);
-
-            let outcome = process_trust_records(
-                trust,
-                &from_peer,
-                false,
-                &BTreeSet::from([reported_peer.id().clone()]),
-                &BTreeSet::from([from_peer.id().clone()]),
-                &mut trust_book,
-                now,
-            );
+            let (outcome, mut trust_book, now) =
+                process_trust_fixture(trust, &from_peer, false, Some(reported_peer.id()), 0, -2);
 
             assert!(
                 outcome.drop_sender,
@@ -2017,44 +1981,16 @@ mod tests {
 
     #[test]
     fn unknown_peer_penalty_evicts_and_recovers_after_decay() {
-        let kp_sender = checked_seed_keypair(&[33, 34, 35, 36]);
-        let kp_unknown = checked_seed_keypair(&[37, 38, 39, 40]);
-        let from_peer = Peer::new(
-            "127.0.0.1:9200".parse().expect("addr"),
-            kp_sender.public_key().clone(),
+        let (kp_sender, _kp_unknown, from_peer, _unknown_peer, info) = ed25519_trust_fixture(
+            [&[33, 34, 35, 36], &[37, 38, 39, 40]],
+            ["127.0.0.1:9200", "127.0.0.1:9201"],
+            false,
+            1,
         );
-        let unknown_peer = Peer::new(
-            "127.0.0.1:9201".parse().expect("addr"),
-            kp_unknown.public_key().clone(),
-        );
-
-        let info = PeerTrustInfo {
-            peer_id: unknown_peer.id().clone(),
-            trusted: false,
-            score: 1,
-        };
         let signature = signed_trust_payload(&kp_sender, &info);
         let trust = vec![SignedPeerTrust { info, signature }];
-        let now = Instant::now();
-        let mut trust_book = TrustBook::new(
-            Duration::from_millis(100),
-            TrustPenalties {
-                bad_gossip: 4,
-                unknown_peer: 3,
-            },
-            -2,
-        );
-        trust_book.seed([from_peer.id().clone()], now);
-
-        let outcome = process_trust_records(
-            trust,
-            &from_peer,
-            false,
-            &BTreeSet::new(),
-            &BTreeSet::from([from_peer.id().clone()]),
-            &mut trust_book,
-            now,
-        );
+        let (outcome, mut trust_book, now) =
+            process_trust_fixture(trust, &from_peer, false, None, 100, -2);
 
         assert!(outcome.drop_sender);
         assert!(trust_book.should_drop(from_peer.id(), now));
@@ -2083,44 +2019,16 @@ mod tests {
 
     #[test]
     fn trust_gossip_allows_public_mode_without_penalty() {
-        let kp_sender = checked_seed_keypair(&[25, 26, 27, 28]);
-        let kp_unknown = checked_seed_keypair(&[29, 30, 31, 32]);
-        let from_peer = Peer::new(
-            "127.0.0.1:9100".parse().expect("addr"),
-            kp_sender.public_key().clone(),
+        let (kp_sender, _kp_unknown, from_peer, unknown_peer, info) = ed25519_trust_fixture(
+            [&[25, 26, 27, 28], &[29, 30, 31, 32]],
+            ["127.0.0.1:9100", "127.0.0.1:9101"],
+            true,
+            2,
         );
-        let unknown_peer = Peer::new(
-            "127.0.0.1:9101".parse().expect("addr"),
-            kp_unknown.public_key().clone(),
-        );
-
-        let info = PeerTrustInfo {
-            peer_id: unknown_peer.id().clone(),
-            trusted: true,
-            score: 2,
-        };
         let signature = signed_trust_payload(&kp_sender, &info);
         let trust = vec![SignedPeerTrust { info, signature }];
-        let now = Instant::now();
-        let mut trust_book = TrustBook::new(
-            Duration::from_millis(0),
-            TrustPenalties {
-                bad_gossip: 4,
-                unknown_peer: 3,
-            },
-            -4,
-        );
-        trust_book.seed([from_peer.id().clone()], now);
-
-        let outcome = process_trust_records(
-            trust,
-            &from_peer,
-            true,
-            &BTreeSet::new(),
-            &BTreeSet::from([from_peer.id().clone()]),
-            &mut trust_book,
-            now,
-        );
+        let (outcome, mut trust_book, now) =
+            process_trust_fixture(trust, &from_peer, true, None, 0, -4);
 
         assert!(!outcome.drop_sender);
         assert_eq!(outcome.newly_trusted.len(), 1);
@@ -2137,44 +2045,16 @@ mod tests {
 
     #[test]
     fn trust_gossip_allows_trusted_sender_to_introduce_peer() {
-        let kp_sender = checked_seed_keypair(&[41, 42, 43, 44]);
-        let kp_unknown = checked_seed_keypair(&[45, 46, 47, 48]);
-        let from_peer = Peer::new(
-            "127.0.0.1:9300".parse().expect("addr"),
-            kp_sender.public_key().clone(),
+        let (kp_sender, _kp_unknown, from_peer, unknown_peer, info) = ed25519_trust_fixture(
+            [&[41, 42, 43, 44], &[45, 46, 47, 48]],
+            ["127.0.0.1:9300", "127.0.0.1:9301"],
+            true,
+            1,
         );
-        let unknown_peer = Peer::new(
-            "127.0.0.1:9301".parse().expect("addr"),
-            kp_unknown.public_key().clone(),
-        );
-
-        let info = PeerTrustInfo {
-            peer_id: unknown_peer.id().clone(),
-            trusted: true,
-            score: 1,
-        };
         let signature = signed_trust_payload(&kp_sender, &info);
         let trust = vec![SignedPeerTrust { info, signature }];
-        let now = Instant::now();
-        let mut trust_book = TrustBook::new(
-            Duration::from_millis(0),
-            TrustPenalties {
-                bad_gossip: 4,
-                unknown_peer: 3,
-            },
-            -2,
-        );
-        trust_book.seed([from_peer.id().clone()], now);
-
-        let outcome = process_trust_records(
-            trust,
-            &from_peer,
-            false,
-            &BTreeSet::new(),
-            &BTreeSet::from([from_peer.id().clone()]),
-            &mut trust_book,
-            now,
-        );
+        let (outcome, mut trust_book, now) =
+            process_trust_fixture(trust, &from_peer, false, None, 0, -2);
 
         assert!(!outcome.drop_sender);
         assert!(

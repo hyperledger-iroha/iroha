@@ -1720,9 +1720,7 @@ mod tests {
     #[cfg(feature = "transparent_api")]
     use crate::ValidationFail;
     #[cfg(feature = "transparent_api")]
-    use crate::transaction::signed::TransactionResultInner;
-    #[cfg(feature = "transparent_api")]
-    use crate::trigger::DataTriggerSequence;
+    use crate::transaction::signed::{TransactionResult, TransactionResultInner};
     #[cfg(feature = "transparent_api")]
     use crate::trigger::TimeTriggerEntrypoint;
     use crate::{
@@ -1775,6 +1773,43 @@ mod tests {
         DaCommitmentBundle::new(vec![record])
     }
 
+    fn sample_da_pin_intent_bundle() -> DaPinIntentBundle {
+        DaPinIntentBundle::new(vec![DaPinIntent::new(
+            LaneId::new(7),
+            9,
+            11,
+            StorageTicketId::new([0xAB; 32]),
+            ManifestDigest::new([0xCD; 32]),
+        )])
+    }
+
+    fn hash_sensitive_header() -> BlockHeader {
+        BlockHeader {
+            height: NonZeroU64::new(123_456).unwrap(),
+            prev_block_hash: Some(HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
+                b"prev_block_hash",
+            ))),
+            merkle_root: Some(HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
+                b"merkle_root",
+            ))),
+            result_merkle_root: None,
+            da_proof_policies_hash: None,
+            da_commitments_hash: None,
+            da_pin_intents_hash: None,
+            prev_roster_evidence_hash: None,
+            npos_effects_hash: None,
+            execution_context_hash: None,
+            sccp_commitment_root: None,
+            creation_time_ms: 123_456_789_000,
+            view_change_index: 123,
+            confidential_features: None,
+        }
+    }
+
+    fn empty_header(height: u64) -> BlockHeader {
+        BlockHeader::new(NonZeroU64::new(height).unwrap(), None, None, None, 0, 0)
+    }
+
     fn checked_block_signature(
         index: u64,
         keypair: &KeyPair,
@@ -1787,10 +1822,8 @@ mod tests {
         )
     }
 
-    #[test]
-    fn block_payload_ordering_includes_execution_context() {
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
-        let payload = BlockPayload {
+    fn empty_block_payload(header: BlockHeader) -> BlockPayload {
+        BlockPayload {
             header,
             transactions: Vec::new(),
             external_entrypoints: Vec::new(),
@@ -1800,7 +1833,191 @@ mod tests {
             da_pin_intents: None,
             previous_roster_evidence: None,
             npos_consensus_effects: None,
-        };
+        }
+    }
+
+    fn empty_signed_block(header: BlockHeader) -> SignedBlock {
+        SignedBlock {
+            signatures: BTreeSet::new(),
+            payload: empty_block_payload(header),
+            result: None,
+        }
+    }
+
+    fn empty_signed_block_at_height(height: u64) -> SignedBlock {
+        empty_signed_block(empty_header(height))
+    }
+
+    fn transaction_fixture(
+        chain: ChainId,
+    ) -> (
+        KeyPair,
+        crate::account::AccountId,
+        crate::transaction::signed::SignedTransaction,
+    ) {
+        let keypair = checked_random_keypair();
+        let authority = crate::account::AccountId::new(keypair.public_key().clone());
+        let transaction = signed_transaction(&keypair, chain, authority.clone());
+        (keypair, authority, transaction)
+    }
+
+    fn signed_transaction(
+        keypair: &KeyPair,
+        chain: ChainId,
+        authority: crate::account::AccountId,
+    ) -> crate::transaction::signed::SignedTransaction {
+        TransactionBuilder::new(
+            chain,
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .sign(keypair.private_key())
+    }
+
+    fn empty_instruction_transaction(
+        keypair: &KeyPair,
+        chain: ChainId,
+        authority: crate::account::AccountId,
+    ) -> crate::transaction::signed::SignedTransaction {
+        TransactionBuilder::new(
+            chain,
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions(core::iter::empty::<crate::isi::InstructionBox>())
+        .sign(keypair.private_key())
+    }
+
+    fn genesis_signing_fixture(chain: &str) -> (KeyPair, ChainId, crate::account::AccountId) {
+        let keypair = checked_random_keypair();
+        let chain = chain.parse().expect("chain id must parse");
+        let _domain = crate::domain::DomainId::try_new("genesis", "universal").expect("domain id");
+        let authority = crate::account::AccountId::new(keypair.public_key().clone());
+        (keypair, chain, authority)
+    }
+
+    fn default_genesis_block(chain: &str) -> SignedBlock {
+        let chain = chain.parse().expect("chain id");
+        let _domain = crate::domain::DomainId::try_new("genesis", "universal").expect("domain id");
+        let (keypair, _, transaction) = transaction_fixture(chain);
+        SignedBlock::genesis(vec![transaction], keypair.private_key(), None, None)
+    }
+
+    fn presigned_block(
+        header: BlockHeader,
+        keypair: &KeyPair,
+        transactions: Vec<crate::transaction::signed::SignedTransaction>,
+    ) -> SignedBlock {
+        SignedBlock::presigned(
+            checked_block_signature(0, keypair, &header),
+            header,
+            transactions,
+        )
+    }
+
+    fn presigned_block_at_height(
+        height: u64,
+        keypair: &KeyPair,
+        transactions: Vec<crate::transaction::signed::SignedTransaction>,
+    ) -> SignedBlock {
+        presigned_block(empty_header(height), keypair, transactions)
+    }
+
+    fn empty_presigned_block(header: BlockHeader) -> SignedBlock {
+        let keypair = checked_random_keypair();
+        presigned_block(header, &keypair, Vec::new())
+    }
+
+    fn empty_presigned_block_at_height(height: u64) -> SignedBlock {
+        empty_presigned_block(empty_header(height))
+    }
+
+    struct TransparentFixture;
+
+    #[cfg(feature = "transparent_api")]
+    impl TransparentFixture {
+        fn successful_result() -> TransactionResultInner {
+            TransactionResultInner::Ok(crate::trigger::DataTriggerSequence::default())
+        }
+
+        fn successful_results(count: usize) -> Vec<TransactionResultInner> {
+            vec![Self::successful_result(); count]
+        }
+
+        fn result_root(
+            results: &[TransactionResultInner],
+        ) -> Option<HashOf<iroha_crypto::MerkleTree<TransactionResult>>> {
+            results
+                .iter()
+                .map(TransactionResult::hash_from_inner)
+                .collect::<iroha_crypto::MerkleTree<TransactionResult>>()
+                .root()
+        }
+
+        fn empty_time_trigger(
+            id: &str,
+            authority: crate::account::AccountId,
+        ) -> TimeTriggerEntrypoint {
+            TimeTriggerEntrypoint {
+                id: id.parse().expect("trigger id"),
+                instructions: crate::transaction::ExecutionStep(
+                    iroha_primitives::const_vec::ConstVec::new_empty(),
+                ),
+                authority,
+            }
+        }
+
+        fn zero_balance_transcripts(
+            from: crate::account::AccountId,
+            to: crate::account::AccountId,
+            asset_definition: crate::asset::id::AssetDefinitionId,
+            batch_byte: u8,
+            authority_byte: u8,
+        ) -> std::collections::BTreeMap<iroha_crypto::Hash, Vec<crate::fastpq::TransferTranscript>>
+        {
+            use iroha_primitives::numeric::Quantity;
+
+            let delta = crate::fastpq::TransferDeltaTranscript {
+                from_account: from,
+                to_account: to,
+                asset_definition,
+                amount: Quantity::zero(),
+                from_balance_before: Quantity::zero(),
+                from_balance_after: Quantity::zero(),
+                to_balance_before: Quantity::zero(),
+                to_balance_after: Quantity::zero(),
+                from_smt_witness: crate::fastpq::TransferSmtWitness::default(),
+                to_smt_witness: crate::fastpq::TransferSmtWitness::default(),
+            };
+            let batch_hash = Hash::prehashed([batch_byte; Hash::LENGTH]);
+            let transcript = crate::fastpq::TransferTranscript {
+                batch_hash,
+                deltas: vec![delta],
+                authority_digest: Hash::prehashed([authority_byte; Hash::LENGTH]),
+                poseidon_preimage_digest: None,
+            };
+            let mut transcripts = BTreeMap::new();
+            transcripts.insert(batch_hash, vec![transcript]);
+            transcripts
+        }
+
+        fn wonderland_transaction(
+            chain: &str,
+        ) -> (
+            KeyPair,
+            crate::account::AccountId,
+            crate::transaction::signed::SignedTransaction,
+        ) {
+            let chain = chain.parse().expect("chain id");
+            let _domain =
+                crate::domain::DomainId::try_new("wonderland", "universal").expect("domain id");
+            transaction_fixture(chain)
+        }
+    }
+
+    #[test]
+    fn block_payload_ordering_includes_execution_context() {
+        let payload = empty_block_payload(empty_header(1));
         let mut with_context = payload.clone();
         with_context.execution_context = Some(BlockExecutionContextBundle::new(vec![
             ExternalExecutionContext::new(
@@ -1818,22 +2035,7 @@ mod tests {
 
     #[test]
     fn signed_block_is_empty_without_entrypoints_or_artifacts() {
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
-        let block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-                npos_consensus_effects: None,
-            },
-            result: None,
-        };
+        let block = empty_signed_block_at_height(1);
 
         assert!(block.is_empty());
     }
@@ -1871,21 +2073,8 @@ mod tests {
         let execution_context = BlockExecutionContextBundle::new(Vec::new())
             .with_merge_entry(CertifiedMergeLedgerReference::new(&entry));
         let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, None, 1, 0);
-        let block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: Some(execution_context),
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-                npos_consensus_effects: None,
-            },
-            result: None,
-        };
+        let mut block = empty_signed_block(header);
+        block.payload.execution_context = Some(execution_context);
 
         assert!(!block.is_empty());
     }
@@ -1893,22 +2082,7 @@ mod tests {
     #[cfg(feature = "transparent_api")]
     #[test]
     fn signed_block_try_sign_adds_verifiable_signature() {
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
-        let mut block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-                npos_consensus_effects: None,
-            },
-            result: None,
-        };
+        let mut block = empty_signed_block_at_height(1);
         let key_pair = checked_random_keypair();
         let signatory_idx = 3;
 
@@ -1928,36 +2102,16 @@ mod tests {
 
     #[test]
     fn signed_block_wire_skips_runtime_transaction_caches() {
-        let key_pair = checked_random_keypair();
-        let authority = crate::account::AccountId::new(key_pair.public_key().clone());
         let chain: ChainId = "cache-test-chain".parse().expect("chain id");
-        let tx = TransactionBuilder::new(
-            chain,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(key_pair.private_key());
+        let (_key_pair, _, tx) = transaction_fixture(chain);
         let entrypoint = TransactionEntrypoint::from(tx.clone());
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
-
-        let mut block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: vec![tx.clone()],
-                external_entrypoints: vec![entrypoint.clone()],
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-                npos_consensus_effects: None,
-            },
-            result: Some(BlockResult {
-                external_entrypoints: vec![entrypoint.clone()],
-                ..BlockResult::default()
-            }),
-        };
+        let mut block = empty_signed_block_at_height(1);
+        block.payload.transactions = vec![tx.clone()];
+        block.payload.external_entrypoints = vec![entrypoint.clone()];
+        block.result = Some(BlockResult {
+            external_entrypoints: vec![entrypoint.clone()],
+            ..BlockResult::default()
+        });
         let encoded = block.encode_versioned();
 
         block.payload.transactions.clear();
@@ -2055,18 +2209,7 @@ mod tests {
     #[test]
     #[cfg(feature = "transparent_api")]
     fn presigned_with_payload_preserves_payload_and_signature() {
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
-        let payload = BlockPayload {
-            header,
-            transactions: Vec::new(),
-            external_entrypoints: Vec::new(),
-            execution_context: None,
-            da_commitments: None,
-            da_proof_policies: None,
-            da_pin_intents: None,
-            previous_roster_evidence: None,
-            npos_consensus_effects: None,
-        };
+        let payload = empty_block_payload(empty_header(1));
         let key_pair = checked_bls_keypair();
         let signature = checked_block_signature(0, &key_pair, &payload.header);
 
@@ -2080,7 +2223,7 @@ mod tests {
     #[test]
     #[cfg(feature = "transparent_api")]
     fn presigned_constructors_normalize_empty_da_bundles() {
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
+        let header = empty_header(1);
         let key_pair = checked_bls_keypair();
         let signature = checked_block_signature(0, &key_pair, &header);
 
@@ -2093,17 +2236,9 @@ mod tests {
         assert!(with_da.da_commitments().is_none());
         assert!(with_da.header().da_commitments_hash().is_none());
 
-        let payload = BlockPayload {
-            header,
-            transactions: Vec::new(),
-            external_entrypoints: Vec::new(),
-            execution_context: None,
-            da_commitments: Some(DaCommitmentBundle::default()),
-            da_proof_policies: None,
-            da_pin_intents: Some(DaPinIntentBundle::default()),
-            previous_roster_evidence: None,
-            npos_consensus_effects: None,
-        };
+        let mut payload = empty_block_payload(header);
+        payload.da_commitments = Some(DaCommitmentBundle::default());
+        payload.da_pin_intents = Some(DaPinIntentBundle::default());
         let with_payload = SignedBlock::presigned_with_payload(signature, payload);
         assert!(with_payload.da_commitments().is_none());
         assert!(with_payload.header().da_commitments_hash().is_none());
@@ -2114,27 +2249,10 @@ mod tests {
     #[test]
     #[cfg(feature = "transparent_api")]
     fn presigned_with_payload_does_not_hydrate_transactions_from_entrypoints() {
-        let key_pair = checked_random_keypair();
-        let authority = crate::account::AccountId::new(key_pair.public_key().clone());
         let chain: ChainId = "payload-cache-test-chain".parse().expect("chain id");
-        let tx = TransactionBuilder::new(
-            chain,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(key_pair.private_key());
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
-        let payload = BlockPayload {
-            header,
-            transactions: Vec::new(),
-            external_entrypoints: vec![TransactionEntrypoint::from(tx.clone())],
-            execution_context: None,
-            da_commitments: None,
-            da_proof_policies: None,
-            da_pin_intents: None,
-            previous_roster_evidence: None,
-            npos_consensus_effects: None,
-        };
+        let (key_pair, _, tx) = transaction_fixture(chain);
+        let mut payload = empty_block_payload(empty_header(1));
+        payload.external_entrypoints = vec![TransactionEntrypoint::from(tx.clone())];
         let signature = checked_block_signature(0, &key_pair, &payload.header);
 
         let block = SignedBlock::presigned_with_payload(signature, payload);
@@ -2146,27 +2264,10 @@ mod tests {
     #[test]
     #[cfg(feature = "transparent_api")]
     fn explicit_payload_hydration_populates_legacy_transaction_cache() {
-        let key_pair = checked_random_keypair();
-        let authority = crate::account::AccountId::new(key_pair.public_key().clone());
         let chain: ChainId = "payload-cache-test-chain".parse().expect("chain id");
-        let tx = TransactionBuilder::new(
-            chain,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(key_pair.private_key());
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
-        let mut payload = BlockPayload {
-            header,
-            transactions: Vec::new(),
-            external_entrypoints: vec![TransactionEntrypoint::from(tx.clone())],
-            execution_context: None,
-            da_commitments: None,
-            da_proof_policies: None,
-            da_pin_intents: None,
-            previous_roster_evidence: None,
-            npos_consensus_effects: None,
-        };
+        let (_, _, tx) = transaction_fixture(chain);
+        let mut payload = empty_block_payload(empty_header(1));
+        payload.external_entrypoints = vec![TransactionEntrypoint::from(tx.clone())];
 
         assert_eq!(
             payload.hydrate_legacy_transaction_cache_from_entrypoints(),
@@ -2177,7 +2278,6 @@ mod tests {
 
     #[test]
     fn signed_block_is_not_empty_with_time_triggers() {
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
         let authority = crate::account::AccountId::new(
             "ed0120EDF6D7B52C7032D03AEC696F2068BD53101528F3C7B6081BFF05A1662D7FC245"
                 .parse()
@@ -2216,43 +2316,15 @@ mod tests {
             axt_policy_snapshot: crate::nexus::AxtPolicySnapshot::default(),
         };
 
-        let block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-                npos_consensus_effects: None,
-            },
-            result: Some(result),
-        };
+        let mut block = empty_signed_block_at_height(1);
+        block.result = Some(result);
 
         assert!(!block.is_empty());
     }
 
     #[test]
     fn signed_block_is_not_empty_with_da_commitments() {
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
-        let mut block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-                npos_consensus_effects: None,
-            },
-            result: None,
-        };
+        let mut block = empty_signed_block_at_height(1);
 
         block.set_da_commitments(Some(sample_da_bundle()));
 
@@ -2261,32 +2333,9 @@ mod tests {
 
     #[test]
     fn signed_block_is_not_empty_with_da_pin_intents() {
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
-        let mut block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-                npos_consensus_effects: None,
-            },
-            result: None,
-        };
+        let mut block = empty_signed_block_at_height(1);
 
-        let intent = DaPinIntent::new(
-            LaneId::new(7),
-            9,
-            11,
-            StorageTicketId::new([0xAB; 32]),
-            ManifestDigest::new([0xCD; 32]),
-        );
-        let bundle = DaPinIntentBundle::new(vec![intent]);
-        block.set_da_pin_intents(Some(bundle));
+        block.set_da_pin_intents(Some(sample_da_pin_intent_bundle()));
 
         assert!(!block.is_empty());
     }
@@ -2299,26 +2348,7 @@ mod tests {
 
     #[test]
     fn result_merkle_root_does_not_affect_block_hash() {
-        let mut header = BlockHeader {
-            height: NonZeroU64::new(123_456).unwrap(),
-            prev_block_hash: Some(HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
-                b"prev_block_hash",
-            ))),
-            merkle_root: Some(HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
-                b"merkle_root",
-            ))),
-            result_merkle_root: None,
-            da_proof_policies_hash: None,
-            da_commitments_hash: None,
-            da_pin_intents_hash: None,
-            prev_roster_evidence_hash: None,
-            npos_effects_hash: None,
-            execution_context_hash: None,
-            sccp_commitment_root: None,
-            creation_time_ms: 123_456_789_000,
-            view_change_index: 123,
-            confidential_features: None,
-        };
+        let mut header = hash_sensitive_header();
         let hash0 = header.hash();
         header.result_merkle_root = Some(HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
             b"result_merkle_root",
@@ -2329,26 +2359,7 @@ mod tests {
 
     #[test]
     fn sccp_commitment_root_affects_block_hash() {
-        let mut header = BlockHeader {
-            height: NonZeroU64::new(123_456).unwrap(),
-            prev_block_hash: Some(HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
-                b"prev_block_hash",
-            ))),
-            merkle_root: Some(HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
-                b"merkle_root",
-            ))),
-            result_merkle_root: None,
-            da_proof_policies_hash: None,
-            da_commitments_hash: None,
-            da_pin_intents_hash: None,
-            prev_roster_evidence_hash: None,
-            npos_effects_hash: None,
-            execution_context_hash: None,
-            sccp_commitment_root: None,
-            creation_time_ms: 123_456_789_000,
-            view_change_index: 123,
-            confidential_features: None,
-        };
+        let mut header = hash_sensitive_header();
         let hash0 = header.hash();
         header.sccp_commitment_root = Some([0x42; 32]);
         let hash1 = header.hash();
@@ -2357,20 +2368,14 @@ mod tests {
 
     #[test]
     fn block_header_new_and_display() {
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
+        let header = empty_header(1);
         assert_eq!(header.to_string(), format!("{} (№1)", header.hash()));
     }
 
     #[test]
     fn adversarial_fixture_header_replacement_preserves_body() {
-        let keypair = checked_random_keypair();
-        let authority = crate::account::AccountId::new(keypair.public_key().clone());
-        let transaction = TransactionBuilder::new(
-            ChainId::from("header-replacement-test"),
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(keypair.private_key());
+        let (keypair, _, transaction) =
+            transaction_fixture(ChainId::from("header-replacement-test"));
         let mut block = SignedBlock::genesis(vec![transaction], keypair.private_key(), None, None);
         let original = block.header();
         let replacement = BlockHeader::new(
@@ -2390,14 +2395,8 @@ mod tests {
 
     #[test]
     fn adversarial_fixture_da_sidecar_replacement_preserves_noncanonical_empty_bundles() {
-        let keypair = checked_random_keypair();
-        let authority = crate::account::AccountId::new(keypair.public_key().clone());
-        let transaction = TransactionBuilder::new(
-            ChainId::from("da-sidecar-replacement-test"),
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(keypair.private_key());
+        let (keypair, _, transaction) =
+            transaction_fixture(ChainId::from("da-sidecar-replacement-test"));
         let mut block = SignedBlock::genesis(vec![transaction], keypair.private_key(), None, None);
 
         assert_eq!(
@@ -2421,21 +2420,7 @@ mod tests {
 
     #[test]
     fn genesis_defaults_confidential_digest() {
-        use crate::{
-            ChainId, account::AccountId, domain::DomainId, transaction::signed::TransactionBuilder,
-        };
-
-        let chain: ChainId = "genesis-default-conf-digest".parse().expect("chain id");
-        let keypair = checked_random_keypair();
-        let _domain: DomainId = DomainId::try_new("genesis", "universal").expect("domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-        let tx = TransactionBuilder::new(
-            chain,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(keypair.private_key());
-        let block = SignedBlock::genesis(vec![tx], keypair.private_key(), None, None);
+        let block = default_genesis_block("genesis-default-conf-digest");
         assert_eq!(
             block.header().confidential_features(),
             Some(crate::confidential::DEFAULT_CONFIDENTIAL_FEATURE_DIGEST)
@@ -2444,24 +2429,7 @@ mod tests {
 
     #[test]
     fn encode_versioned_prefixes_norito_payload() {
-        use nonzero_ext::nonzero;
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-                npos_consensus_effects: None,
-            },
-            result: None,
-        };
+        let block = empty_signed_block_at_height(1);
 
         let versioned = block.encode_versioned();
         assert!(!versioned.is_empty());
@@ -2484,7 +2452,7 @@ mod tests {
         let key_pair = checked_random_keypair();
         let authority = AccountId::new(key_pair.public_key().clone());
         let chain: ChainId = "test-chain".parse().expect("chain id");
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
+        let header = empty_header(1);
 
         let ordered = vec![
             crate::isi::InstructionBox::from(crate::isi::SetParameter::new(Parameter::Sumeragi(
@@ -2512,21 +2480,9 @@ mod tests {
         )
         .with_instructions(ordered.clone())
         .sign(key_pair.private_key());
-        let block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: vec![tx.clone()],
-                external_entrypoints: vec![TransactionEntrypoint::from(tx.clone())],
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-                npos_consensus_effects: None,
-            },
-            result: None,
-        };
+        let mut block = empty_signed_block(header);
+        block.payload.transactions = vec![tx.clone()];
+        block.payload.external_entrypoints = vec![TransactionEntrypoint::from(tx.clone())];
 
         let versioned = block.encode_versioned();
         let decoded_versioned =
@@ -2553,25 +2509,9 @@ mod tests {
 
     #[test]
     fn deframe_rejects_payload_exceeding_max_len() {
-        use nonzero_ext::nonzero;
         const LENGTH_OFFSET: usize = 1 + 4 + 1 + 1 + 16 + 1;
 
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-                npos_consensus_effects: None,
-            },
-            result: None,
-        };
+        let block = empty_signed_block_at_height(1);
 
         let versioned = block.encode_versioned();
         let mut framed =
@@ -2601,24 +2541,7 @@ mod tests {
 
     #[test]
     fn decode_versioned_signed_block_rejects_trailing_bytes() {
-        use nonzero_ext::nonzero;
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-                npos_consensus_effects: None,
-            },
-            result: None,
-        };
+        let block = empty_signed_block_at_height(1);
 
         let mut versioned = block.encode_versioned();
         versioned.push(0_u8);
@@ -2641,24 +2564,7 @@ mod tests {
 
     #[test]
     fn frame_deframe_versioned_bytes_roundtrip() {
-        use nonzero_ext::nonzero;
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-                npos_consensus_effects: None,
-            },
-            result: None,
-        };
+        let block = empty_signed_block_at_height(1);
 
         let versioned = block.encode_versioned();
         let framed = frame_versioned_signed_block_bytes(&versioned).expect("frame versioned block");
@@ -2678,24 +2584,7 @@ mod tests {
 
     #[test]
     fn canonical_wire_matches_framed_payload() {
-        use nonzero_ext::nonzero;
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-                npos_consensus_effects: None,
-            },
-            result: None,
-        };
+        let block = empty_signed_block_at_height(1);
 
         let versioned = block.encode_versioned();
         let canonical = block.canonical_wire().expect("canonical wire");
@@ -2713,21 +2602,13 @@ mod tests {
 
     #[test]
     fn canonical_wire_roundtrips_genesis_block() {
-        use crate::{
-            ChainId, account::AccountId, domain::DomainId, transaction::signed::TransactionBuilder,
-        };
+        use crate::{account::AccountId, domain::DomainId};
 
         let keypair = checked_random_keypair();
         let chain: ChainId = "genesis-canonical-wire".parse().expect("chain id");
         let _domain: DomainId = DomainId::try_new("genesis", "universal").expect("domain id");
         let authority = AccountId::new(keypair.public_key().clone());
-        let tx = TransactionBuilder::new(
-            chain,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions(core::iter::empty::<crate::isi::InstructionBox>())
-        .sign(keypair.private_key());
+        let tx = empty_instruction_transaction(&keypair, chain, authority);
         let block = SignedBlock::genesis(vec![tx], keypair.private_key(), None, None);
 
         let wire = block.canonical_wire().expect("canonical wire");
@@ -2746,24 +2627,7 @@ mod tests {
 
     #[test]
     fn set_da_commitments_updates_header_hash() {
-        use nonzero_ext::nonzero;
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-                npos_consensus_effects: None,
-            },
-            result: None,
-        };
+        let mut block = empty_signed_block_at_height(1);
 
         assert!(block.payload.header.da_commitments_hash().is_none());
 
@@ -2796,32 +2660,10 @@ mod tests {
 
     #[test]
     fn decode_versioned_signed_block_handles_genesis_like_payload() {
-        use crate::{
-            ChainId, account::AccountId, domain::DomainId, isi::InstructionBox,
-            transaction::signed::TransactionBuilder,
-        };
+        let (keypair, chain, authority) = genesis_signing_fixture("genesis-versioned-roundtrip");
 
-        let keypair = checked_random_keypair();
-        let chain: ChainId = "genesis-versioned-roundtrip"
-            .parse()
-            .expect("chain id must parse");
-        let _domain: DomainId = DomainId::try_new("genesis", "universal").expect("domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-
-        let tx1 = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions(core::iter::empty::<InstructionBox>())
-        .sign(keypair.private_key());
-        let tx2 = TransactionBuilder::new(
-            chain,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions(core::iter::empty::<InstructionBox>())
-        .sign(keypair.private_key());
+        let tx1 = empty_instruction_transaction(&keypair, chain.clone(), authority.clone());
+        let tx2 = empty_instruction_transaction(&keypair, chain, authority);
 
         let block = SignedBlock::genesis(vec![tx1, tx2], keypair.private_key(), None, None);
 
@@ -2842,24 +2684,7 @@ mod tests {
 
     #[test]
     fn decode_versioned_signed_block_accepts_framed_payload() {
-        use nonzero_ext::nonzero;
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-                npos_consensus_effects: None,
-            },
-            result: None,
-        };
+        let block = empty_signed_block_at_height(1);
 
         let versioned = block.encode_versioned();
         let framed =
@@ -2876,24 +2701,7 @@ mod tests {
 
     #[test]
     fn framed_signed_block_preserves_recorded_layout_flags() {
-        use nonzero_ext::nonzero;
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-                npos_consensus_effects: None,
-            },
-            result: None,
-        };
+        let block = empty_signed_block_at_height(1);
 
         let (payload, expected_flags) = norito::codec::encode_with_header_flags(&block);
         let mut versioned = Vec::with_capacity(1 + payload.len());
@@ -2908,24 +2716,7 @@ mod tests {
 
     #[test]
     fn signed_block_da_commitments_roundtrip() {
-        use nonzero_ext::nonzero;
-
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-                npos_consensus_effects: None,
-            },
-            result: None,
-        };
+        let mut block = empty_signed_block_at_height(2);
         let bundle = sample_da_bundle();
         assert!(block.da_commitments().is_none());
 
@@ -2944,24 +2735,7 @@ mod tests {
 
     #[test]
     fn set_da_pin_intents_updates_header_hash() {
-        use nonzero_ext::nonzero;
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-                npos_consensus_effects: None,
-            },
-            result: None,
-        };
+        let mut block = empty_signed_block_at_height(1);
 
         assert!(block.payload.header.da_pin_intents_hash().is_none());
 
@@ -2969,14 +2743,7 @@ mod tests {
         assert!(block.da_pin_intents().is_none());
         assert!(block.payload.header.da_pin_intents_hash().is_none());
 
-        let intent = DaPinIntent::new(
-            LaneId::new(7),
-            9,
-            11,
-            StorageTicketId::new([0xAB; 32]),
-            ManifestDigest::new([0xCD; 32]),
-        );
-        let bundle = DaPinIntentBundle::new(vec![intent]);
+        let bundle = sample_da_pin_intent_bundle();
         let expected = bundle
             .merkle_commitment()
             .expect("non-empty bundle must have a tree commitment");
@@ -3028,21 +2795,7 @@ mod tests {
         let expected_hash = HashOf::new(&evidence);
 
         let header = BlockHeader::new(nonzero!(2_u64), Some(previous_hash), None, None, 2, 0);
-        let mut block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-                npos_consensus_effects: None,
-            },
-            result: None,
-        };
+        let mut block = empty_signed_block(header);
 
         assert!(block.previous_roster_evidence().is_none());
         assert!(block.header().prev_roster_evidence_hash().is_none());
@@ -3070,24 +2823,8 @@ mod tests {
 
     #[test]
     fn genesis_can_embed_da_commitments() {
-        use crate::{
-            ChainId, account::AccountId, domain::DomainId, isi::InstructionBox,
-            transaction::signed::TransactionBuilder,
-        };
-
-        let keypair = checked_random_keypair();
-        let chain: ChainId = "genesis-da-commitments"
-            .parse()
-            .expect("chain id must parse");
-        let _domain: DomainId = DomainId::try_new("genesis", "universal").expect("domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-        let tx = TransactionBuilder::new(
-            chain,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions(core::iter::empty::<InstructionBox>())
-        .sign(keypair.private_key());
+        let (keypair, chain, authority) = genesis_signing_fixture("genesis-da-commitments");
+        let tx = empty_instruction_transaction(&keypair, chain, authority);
         let bundle = sample_da_bundle();
 
         let block = SignedBlock::genesis(
@@ -3112,29 +2849,10 @@ mod tests {
 
     #[test]
     fn genesis_can_override_da_proof_policies() {
-        use crate::{
-            ChainId,
-            account::AccountId,
-            da::commitment::{DaProofPolicy, DaProofPolicyBundle, DaProofScheme},
-            domain::DomainId,
-            isi::InstructionBox,
-            nexus::{DataSpaceId, LaneId},
-            transaction::signed::TransactionBuilder,
-        };
+        use crate::da::commitment::{DaProofPolicy, DaProofPolicyBundle, DaProofScheme};
 
-        let keypair = checked_random_keypair();
-        let chain: ChainId = "genesis-da-proof-policies"
-            .parse()
-            .expect("chain id must parse");
-        let _domain: DomainId = DomainId::try_new("genesis", "universal").expect("domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-        let tx = TransactionBuilder::new(
-            chain,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions(core::iter::empty::<InstructionBox>())
-        .sign(keypair.private_key());
+        let (keypair, chain, authority) = genesis_signing_fixture("genesis-da-proof-policies");
+        let tx = empty_instruction_transaction(&keypair, chain, authority);
         let bundle = DaProofPolicyBundle::new(vec![DaProofPolicy {
             lane_id: LaneId::SINGLE,
             dataspace_id: DataSpaceId::UNIVERSAL,
@@ -3158,24 +2876,18 @@ mod tests {
     #[test]
     fn try_genesis_with_da_proof_policies_matches_compatibility_signature_and_rejects_empty() {
         use crate::{
-            ChainId,
             account::AccountId,
             da::commitment::{DaProofPolicy, DaProofPolicyBundle, DaProofScheme},
-            isi::InstructionBox,
-            nexus::{DataSpaceId, LaneId},
-            transaction::signed::TransactionBuilder,
         };
 
         let keypair = KeyPair::try_from_seed(vec![0x53; 32], iroha_crypto::Algorithm::Ed25519)
             .expect("fixture seed derives Ed25519 keypair");
         let authority = AccountId::new(keypair.public_key().clone());
-        let tx = TransactionBuilder::new(
+        let tx = empty_instruction_transaction(
+            &keypair,
             ChainId::from("genesis-checked-signing"),
             authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions(core::iter::empty::<InstructionBox>())
-        .sign(keypair.private_key());
+        );
         let bundle = DaProofPolicyBundle::new(vec![DaProofPolicy {
             lane_id: LaneId::SINGLE,
             dataspace_id: DataSpaceId::UNIVERSAL,
@@ -3224,13 +2936,7 @@ mod tests {
     fn signed_block_has_results_only_after_assignment() {
         use crate::transaction::signed::TransactionEntrypoint;
 
-        let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, None, 0, 0);
-        let keypair = checked_random_keypair();
-        let mut block = SignedBlock::presigned(
-            checked_block_signature(0, &keypair, &header),
-            header,
-            Vec::new(),
-        );
+        let mut block = empty_presigned_block_at_height(2);
         assert!(!block.has_results(), "fresh blocks must not have results");
         assert!(block.is_resultless_proposal());
         let proposal = block.clone();
@@ -3290,27 +2996,14 @@ mod tests {
     #[cfg(feature = "transparent_api")]
     #[test]
     fn set_transaction_results_records_fastpq_transcripts() {
-        use std::{collections::BTreeMap, num::NonZeroU64};
-
-        use iroha_crypto::Hash;
-        use iroha_primitives::numeric::Quantity;
-
-        use crate::{
-            account::AccountId,
-            asset::id::AssetDefinitionId,
-            domain::DomainId,
-            fastpq::{TransferDeltaTranscript, TransferTranscript},
-        };
+        use crate::{account::AccountId, asset::id::AssetDefinitionId, domain::DomainId};
 
         fn fixture_account(_domain: &DomainId) -> AccountId {
             let keypair = checked_random_keypair();
             AccountId::new(keypair.public_key().clone())
         }
 
-        let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, None, 0, 0);
-        let keypair = checked_random_keypair();
-        let signature = checked_block_signature(0, &keypair, &header);
-        let mut block = SignedBlock::presigned(signature, header, Vec::new());
+        let mut block = empty_presigned_block_at_height(2);
 
         let domain: DomainId = DomainId::try_new("test", "universal").expect("domain id");
         let from = fixture_account(&domain);
@@ -3320,28 +3013,7 @@ mod tests {
             "xor".parse().unwrap(),
         );
 
-        let delta = TransferDeltaTranscript {
-            from_account: from,
-            to_account: to,
-            asset_definition: asset,
-            amount: Quantity::zero(),
-            from_balance_before: Quantity::zero(),
-            from_balance_after: Quantity::zero(),
-            to_balance_before: Quantity::zero(),
-            to_balance_after: Quantity::zero(),
-            from_smt_witness: crate::fastpq::TransferSmtWitness::default(),
-            to_smt_witness: crate::fastpq::TransferSmtWitness::default(),
-        };
-        let batch_hash = Hash::prehashed([0xAA; Hash::LENGTH]);
-        let transcript = TransferTranscript {
-            batch_hash,
-            deltas: vec![delta],
-            authority_digest: Hash::prehashed([0x11; Hash::LENGTH]),
-            poseidon_preimage_digest: None,
-        };
-
-        let mut transcripts = BTreeMap::new();
-        transcripts.insert(batch_hash, vec![transcript]);
+        let transcripts = TransparentFixture::zero_balance_transcripts(from, to, asset, 0xAA, 0x11);
 
         block
             .set_transaction_results_with_transcripts(
@@ -3360,21 +3032,16 @@ mod tests {
     #[cfg(feature = "transparent_api")]
     #[test]
     fn set_transaction_results_records_committed_fragment_count() {
-        use std::num::NonZeroU64;
-
         use crate::transaction::TransactionResultInner;
 
-        let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, None, 0, 0);
-        let keypair = checked_random_keypair();
-        let signature = checked_block_signature(0, &keypair, &header);
-        let mut block = SignedBlock::presigned(signature, header, Vec::new());
+        let mut block = empty_presigned_block_at_height(2);
 
         block
             .set_transaction_results_with_transcripts(
                 Vec::new(),
                 &[],
                 vec![
-                    TransactionResultInner::Ok(crate::trigger::DataTriggerSequence::default()),
+                    TransparentFixture::successful_result(),
                     TransactionResultInner::Err(
                         crate::transaction::error::TransactionRejectionReason::Validation(
                             crate::ValidationFail::NotPermitted("fixture".to_owned()),
@@ -3395,12 +3062,7 @@ mod tests {
     #[cfg(feature = "transparent_api")]
     #[test]
     fn set_transaction_results_rejects_noncanonical_snapshot_without_mutation() {
-        use std::num::NonZeroU64;
-
-        let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, None, 0, 0);
-        let keypair = checked_random_keypair();
-        let signature = checked_block_signature(0, &keypair, &header);
-        let mut block = SignedBlock::presigned(signature, header, Vec::new());
+        let mut block = empty_presigned_block_at_height(2);
         let binding = crate::nexus::AxtPolicyBinding {
             dsid: crate::nexus::DataSpaceId::new(1),
             policy: crate::nexus::AxtPolicyEntry {
@@ -3443,61 +3105,26 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn block_proofs_include_fastpq_transcripts() {
-        use std::{collections::BTreeMap, num::NonZeroU64};
+        use crate::{ChainId, asset::id::AssetDefinitionId, domain::DomainId};
 
-        use iroha_crypto::Hash;
-        use iroha_primitives::numeric::Quantity;
-
-        use crate::{
-            ChainId,
-            account::AccountId,
-            asset::id::AssetDefinitionId,
-            domain::DomainId,
-            fastpq::{TransferDeltaTranscript, TransferTranscript},
-            transaction::{TransactionResultInner, signed::TransactionBuilder},
-        };
-
-        let keypair = checked_random_keypair();
         let chain: ChainId = "chain".parse().expect("chain id");
         let _authority_domain: DomainId =
             DomainId::try_new("chain", "universal").expect("chain domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(keypair.private_key());
+        let (keypair, authority, tx) = transaction_fixture(chain);
         let entry_hash = tx.hash_as_entrypoint();
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
-        let signature = checked_block_signature(0, &keypair, &header);
-        let mut block = SignedBlock::presigned(signature, header, vec![tx]);
+        let mut block = presigned_block_at_height(1, &keypair, vec![tx]);
 
         let asset: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
             DomainId::try_new("chain", "universal").unwrap(),
             "xor".parse().unwrap(),
         );
-        let delta = TransferDeltaTranscript {
-            from_account: authority.clone(),
-            to_account: authority,
-            asset_definition: asset,
-            amount: Quantity::zero(),
-            from_balance_before: Quantity::zero(),
-            from_balance_after: Quantity::zero(),
-            to_balance_before: Quantity::zero(),
-            to_balance_after: Quantity::zero(),
-            from_smt_witness: crate::fastpq::TransferSmtWitness::default(),
-            to_smt_witness: crate::fastpq::TransferSmtWitness::default(),
-        };
-        let batch_hash = Hash::prehashed([0xBB; Hash::LENGTH]);
-        let transcript = TransferTranscript {
-            batch_hash,
-            deltas: vec![delta],
-            authority_digest: Hash::prehashed([0x22; Hash::LENGTH]),
-            poseidon_preimage_digest: None,
-        };
-        let mut transcripts = BTreeMap::new();
-        transcripts.insert(batch_hash, vec![transcript]);
+        let transcripts = TransparentFixture::zero_balance_transcripts(
+            authority.clone(),
+            authority,
+            asset,
+            0xBB,
+            0x22,
+        );
         let binding = crate::nexus::AxtBinding::new([0x11; 32]);
         let axt_envelope = crate::nexus::AxtEnvelopeRecord {
             binding,
@@ -3533,9 +3160,7 @@ mod tests {
             .set_transaction_results_with_transcripts(
                 Vec::new(),
                 &[entry_hash],
-                vec![TransactionResultInner::Ok(
-                    crate::trigger::DataTriggerSequence::default(),
-                )],
+                vec![TransparentFixture::successful_result()],
                 transcripts.clone(),
                 vec![axt_envelope.clone()],
                 policy_snapshot,
@@ -3562,38 +3187,11 @@ mod tests {
     #[cfg(feature = "transparent_api")]
     #[test]
     fn set_transaction_results_updates_merkle_roots_with_time_triggers() {
-        use std::num::NonZeroU64;
-
         use iroha_crypto::MerkleTree;
-        use iroha_primitives::const_vec::ConstVec;
 
-        use crate::{
-            ChainId,
-            account::AccountId,
-            domain::DomainId,
-            transaction::{
-                ExecutionStep,
-                signed::{TransactionBuilder, TransactionResult, TransactionResultInner},
-            },
-            trigger::{DataTriggerSequence, TimeTriggerEntrypoint},
-        };
-
-        let keypair = checked_random_keypair();
-        let chain: ChainId = "test-chain".parse().expect("chain id");
-        let _domain: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(keypair.private_key());
-        let time_trigger = TimeTriggerEntrypoint {
-            id: "housekeeping".parse().expect("trigger id"),
-            instructions: ExecutionStep(ConstVec::new_empty()),
-            authority: authority.clone(),
-        };
+        let (keypair, authority, tx) = TransparentFixture::wonderland_transaction("test-chain");
+        let time_trigger =
+            TransparentFixture::empty_time_trigger("housekeeping", authority.clone());
 
         let external_hash = tx.hash_as_entrypoint();
         let entry_hashes = vec![external_hash, time_trigger.hash_as_entrypoint()];
@@ -3604,19 +3202,10 @@ mod tests {
             .collect::<MerkleTree<_>>()
             .root();
 
-        let results_inner = vec![
-            TransactionResultInner::Ok(DataTriggerSequence::default()),
-            TransactionResultInner::Ok(DataTriggerSequence::default()),
-        ];
-        let expected_result_root = {
-            let hashes = results_inner.iter().map(TransactionResult::hash_from_inner);
-            let tree: MerkleTree<TransactionResult> = hashes.collect();
-            tree.root()
-        };
+        let results_inner = TransparentFixture::successful_results(2);
+        let expected_result_root = TransparentFixture::result_root(&results_inner);
 
-        let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, None, 0, 0);
-        let signature = checked_block_signature(0, &keypair, &header);
-        let mut block = SignedBlock::presigned(signature, header, vec![tx]);
+        let mut block = presigned_block_at_height(2, &keypair, vec![tx]);
 
         block
             .set_transaction_results(vec![time_trigger], &entry_hashes, results_inner)
@@ -3634,30 +3223,16 @@ mod tests {
     #[cfg(feature = "transparent_api")]
     #[test]
     fn set_transaction_results_rejects_too_short_external_hash_prefix() {
-        use std::num::NonZeroU64;
+        use crate::ChainId;
 
-        use crate::{
-            ChainId, account::AccountId, transaction::signed::TransactionBuilder,
-            trigger::DataTriggerSequence,
-        };
-
-        let keypair = checked_random_keypair();
-        let authority = AccountId::new(keypair.public_key().clone());
-        let tx = TransactionBuilder::new(
-            ChainId::from("set-results-too-short"),
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(keypair.private_key());
-        let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, None, 0, 0);
-        let signature = checked_block_signature(0, &keypair, &header);
-        let mut block = SignedBlock::presigned(signature, header, vec![tx]);
+        let (keypair, _, tx) = transaction_fixture(ChainId::from("set-results-too-short"));
+        let mut block = presigned_block_at_height(2, &keypair, vec![tx]);
 
         let err = block
             .set_transaction_results(
                 Vec::new(),
                 &[],
-                vec![TransactionResultInner::Ok(DataTriggerSequence::default())],
+                vec![TransparentFixture::successful_result()],
             )
             .expect_err("external entrypoint hash is required");
 
@@ -3673,25 +3248,11 @@ mod tests {
     #[cfg(feature = "transparent_api")]
     #[test]
     fn set_transaction_results_rejects_result_count_mismatch() {
-        use std::num::NonZeroU64;
+        use crate::ChainId;
 
-        use crate::{
-            ChainId,
-            account::AccountId,
-            transaction::signed::{TransactionBuilder, TransactionResultInner},
-            trigger::DataTriggerSequence,
-        };
-
-        let keypair = checked_random_keypair();
-        let authority = AccountId::new(keypair.public_key().clone());
-        let tx = TransactionBuilder::new(
-            ChainId::from("set-results-count"),
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(keypair.private_key());
+        let (keypair, _, tx) = transaction_fixture(ChainId::from("set-results-count"));
         let entry_hash = tx.hash_as_entrypoint();
-        let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, None, 0, 0);
+        let header = empty_header(2);
         let signature = checked_block_signature(0, &keypair, &header);
         let mut missing_result_block =
             SignedBlock::presigned(signature.clone(), header, vec![tx.clone()]);
@@ -3712,10 +3273,7 @@ mod tests {
             .set_transaction_results(
                 Vec::new(),
                 &[entry_hash],
-                vec![
-                    TransactionResultInner::Ok(DataTriggerSequence::default()),
-                    TransactionResultInner::Ok(DataTriggerSequence::default()),
-                ],
+                TransparentFixture::successful_results(2),
             )
             .expect_err("extra result without an entrypoint must be rejected");
         assert_eq!(
@@ -3730,34 +3288,20 @@ mod tests {
     #[cfg(feature = "transparent_api")]
     #[test]
     fn set_transaction_results_rejects_external_hash_mismatch() {
-        use std::num::NonZeroU64;
-
         use iroha_crypto::Hash;
 
-        use crate::{
-            ChainId, account::AccountId, transaction::signed::TransactionBuilder,
-            trigger::DataTriggerSequence,
-        };
+        use crate::ChainId;
 
-        let keypair = checked_random_keypair();
-        let authority = AccountId::new(keypair.public_key().clone());
-        let tx = TransactionBuilder::new(
-            ChainId::from("set-results-mismatch"),
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(keypair.private_key());
+        let (keypair, _, tx) = transaction_fixture(ChainId::from("set-results-mismatch"));
         let expected = tx.hash_as_entrypoint();
         let actual = HashOf::from_untyped_unchecked(Hash::prehashed([0xAB; Hash::LENGTH]));
-        let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, None, 0, 0);
-        let signature = checked_block_signature(0, &keypair, &header);
-        let mut block = SignedBlock::presigned(signature, header, vec![tx]);
+        let mut block = presigned_block_at_height(2, &keypair, vec![tx]);
 
         let err = block
             .set_transaction_results(
                 Vec::new(),
                 &[actual],
-                vec![TransactionResultInner::Ok(DataTriggerSequence::default())],
+                vec![TransparentFixture::successful_result()],
             )
             .expect_err("mismatched external entrypoint hash should be rejected");
 
@@ -3778,33 +3322,22 @@ mod tests {
 
         use iroha_crypto::{Hash, MerkleTree};
 
-        use crate::{
-            ChainId, account::AccountId, transaction::signed::TransactionBuilder,
-            trigger::DataTriggerSequence,
-        };
+        use crate::ChainId;
 
-        let keypair = checked_random_keypair();
-        let authority = AccountId::new(keypair.public_key().clone());
-        let tx = TransactionBuilder::new(
-            ChainId::from("set-results-header-mismatch"),
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(keypair.private_key());
+        let (keypair, _, tx) = transaction_fixture(ChainId::from("set-results-header-mismatch"));
         let entry_hash = tx.hash_as_entrypoint();
         let expected = MerkleTree::from_iter([entry_hash]).root();
         let actual = Some(HashOf::from_untyped_unchecked(Hash::prehashed(
             [0xCD; Hash::LENGTH],
         )));
         let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, actual, None, 0, 0);
-        let signature = checked_block_signature(0, &keypair, &header);
-        let mut block = SignedBlock::presigned(signature, header, vec![tx]);
+        let mut block = presigned_block(header, &keypair, vec![tx]);
 
         let err = block
             .set_transaction_results(
                 Vec::new(),
                 &[entry_hash],
-                vec![TransactionResultInner::Ok(DataTriggerSequence::default())],
+                vec![TransparentFixture::successful_result()],
             )
             .expect_err("existing header Merkle root mismatch should be rejected");
 
@@ -3817,34 +3350,13 @@ mod tests {
     #[cfg(feature = "transparent_api")]
     #[test]
     fn proofs_for_entry_hash_matches_merkle_roots() {
-        use std::num::NonZeroU64;
-
         use iroha_crypto::MerkleTree;
 
-        use crate::{
-            ChainId,
-            account::AccountId,
-            domain::DomainId,
-            transaction::signed::{TransactionBuilder, TransactionResultInner},
-        };
-
-        let keypair = checked_random_keypair();
-        let chain: ChainId = "proof-block".parse().expect("chain id");
-        let _domain: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(keypair.private_key());
+        let (keypair, _, tx) = TransparentFixture::wonderland_transaction("proof-block");
         let entry_hash = tx.hash_as_entrypoint();
 
         let entry_hashes = vec![entry_hash];
-        let results_inner = vec![TransactionResultInner::Ok(
-            crate::trigger::DataTriggerSequence::default(),
-        )];
+        let results_inner = vec![TransparentFixture::successful_result()];
 
         let expected_entry_root = entry_hashes
             .iter()
@@ -3852,15 +3364,10 @@ mod tests {
             .collect::<MerkleTree<_>>()
             .root()
             .expect("entry root");
-        let expected_result_root = {
-            let result_hashes = results_inner.iter().map(TransactionResult::hash_from_inner);
-            let tree: MerkleTree<TransactionResult> = result_hashes.collect();
-            tree.root().expect("result root")
-        };
+        let expected_result_root =
+            TransparentFixture::result_root(&results_inner).expect("result root");
 
-        let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, None, 0, 0);
-        let signature = checked_block_signature(0, &keypair, &header);
-        let mut block = SignedBlock::presigned(signature, header, vec![tx]);
+        let mut block = presigned_block_at_height(2, &keypair, vec![tx]);
         block
             .set_transaction_results(Vec::new(), &entry_hashes, results_inner)
             .expect("entrypoint hashes should match payload");
@@ -3893,53 +3400,20 @@ mod tests {
     #[cfg(feature = "transparent_api")]
     #[test]
     fn proofs_for_external_entry_with_time_trigger_use_consensus_root() {
-        use std::num::NonZeroU64;
+        use crate::ChainId;
 
-        use iroha_crypto::MerkleTree;
-        use iroha_primitives::const_vec::ConstVec;
-
-        use crate::{
-            ChainId,
-            account::AccountId,
-            transaction::{
-                ExecutionStep,
-                signed::{TransactionBuilder, TransactionResult, TransactionResultInner},
-            },
-            trigger::{DataTriggerSequence, TimeTriggerEntrypoint},
-        };
-
-        let keypair = checked_random_keypair();
         let chain: ChainId = "external-proof-block".parse().expect("chain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(keypair.private_key());
-        let time_trigger = TimeTriggerEntrypoint {
-            id: "cleanup".parse().expect("trigger id"),
-            instructions: ExecutionStep(ConstVec::new_empty()),
-            authority,
-        };
+        let (keypair, authority, tx) = transaction_fixture(chain);
+        let time_trigger = TransparentFixture::empty_time_trigger("cleanup", authority);
 
         let external_hash = tx.hash_as_entrypoint();
         let time_hash = time_trigger.hash_as_entrypoint();
         let entry_hashes = vec![external_hash, time_hash];
-        let results_inner = vec![
-            TransactionResultInner::Ok(DataTriggerSequence::default()),
-            TransactionResultInner::Ok(DataTriggerSequence::default()),
-        ];
-        let expected_result_root = {
-            let result_hashes = results_inner.iter().map(TransactionResult::hash_from_inner);
-            let tree: MerkleTree<TransactionResult> = result_hashes.collect();
-            tree.root().expect("result root")
-        };
+        let results_inner = TransparentFixture::successful_results(2);
+        let expected_result_root =
+            TransparentFixture::result_root(&results_inner).expect("result root");
 
-        let header = BlockHeader::new(NonZeroU64::new(4).unwrap(), None, None, None, 0, 0);
-        let signature = checked_block_signature(0, &keypair, &header);
-        let mut block = SignedBlock::presigned(signature, header, vec![tx]);
+        let mut block = presigned_block_at_height(4, &keypair, vec![tx]);
         block
             .set_transaction_results(vec![time_trigger], &entry_hashes, results_inner)
             .expect("entrypoint hashes should match payload");
@@ -3962,38 +3436,11 @@ mod tests {
     #[cfg(feature = "transparent_api")]
     #[test]
     fn proofs_for_time_trigger_use_extended_root() {
-        use std::num::NonZeroU64;
-
         use iroha_crypto::MerkleTree;
-        use iroha_primitives::const_vec::ConstVec;
 
-        use crate::{
-            ChainId,
-            account::AccountId,
-            domain::DomainId,
-            transaction::{
-                ExecutionStep,
-                signed::{TransactionBuilder, TransactionResult, TransactionResultInner},
-            },
-            trigger::{DataTriggerSequence, TimeTriggerEntrypoint},
-        };
-
-        let keypair = checked_random_keypair();
-        let chain: ChainId = "time-proof-block".parse().expect("chain id");
-        let _domain: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(keypair.private_key());
-        let time_trigger = TimeTriggerEntrypoint {
-            id: "cleanup".parse().expect("trigger id"),
-            instructions: ExecutionStep(ConstVec::new_empty()),
-            authority: authority.clone(),
-        };
+        let (keypair, authority, tx) =
+            TransparentFixture::wonderland_transaction("time-proof-block");
+        let time_trigger = TransparentFixture::empty_time_trigger("cleanup", authority.clone());
 
         let external_hash = tx.hash_as_entrypoint();
         let time_hash = time_trigger.hash_as_entrypoint();
@@ -4005,19 +3452,11 @@ mod tests {
             .root()
             .expect("full root");
 
-        let results_inner = vec![
-            TransactionResultInner::Ok(DataTriggerSequence::default()),
-            TransactionResultInner::Ok(DataTriggerSequence::default()),
-        ];
-        let expected_result_root = {
-            let result_hashes = results_inner.iter().map(TransactionResult::hash_from_inner);
-            let tree: MerkleTree<TransactionResult> = result_hashes.collect();
-            tree.root().expect("result root")
-        };
+        let results_inner = TransparentFixture::successful_results(2);
+        let expected_result_root =
+            TransparentFixture::result_root(&results_inner).expect("result root");
 
-        let header = BlockHeader::new(NonZeroU64::new(3).unwrap(), None, None, None, 0, 0);
-        let signature = checked_block_signature(0, &keypair, &header);
-        let mut block = SignedBlock::presigned(signature, header, vec![tx]);
+        let mut block = presigned_block_at_height(3, &keypair, vec![tx]);
         block
             .set_transaction_results(vec![time_trigger], &entry_hashes, results_inner)
             .expect("entrypoint hashes should match payload");
@@ -4047,40 +3486,17 @@ mod tests {
     #[cfg(feature = "transparent_api")]
     #[test]
     fn proofs_for_entry_hash_missing_returns_none() {
-        use std::num::NonZeroU64;
-
         use iroha_crypto::Hash;
 
-        use crate::{
-            ChainId,
-            account::AccountId,
-            domain::DomainId,
-            transaction::signed::{TransactionBuilder, TransactionResultInner},
-        };
-
-        let keypair = checked_random_keypair();
-        let chain: ChainId = "proof-miss".parse().expect("chain id");
-        let _domain: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-
-        let tx = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(keypair.private_key());
+        let (keypair, _, tx) = TransparentFixture::wonderland_transaction("proof-miss");
         let entry_hash = tx.hash_as_entrypoint();
 
-        let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, None, 0, 0);
-        let signature = checked_block_signature(0, &keypair, &header);
-        let mut block = SignedBlock::presigned(signature, header, vec![tx]);
+        let mut block = presigned_block_at_height(2, &keypair, vec![tx]);
         block
             .set_transaction_results(
                 Vec::new(),
                 &[entry_hash],
-                vec![TransactionResultInner::Ok(
-                    crate::trigger::DataTriggerSequence::default(),
-                )],
+                vec![TransparentFixture::successful_result()],
             )
             .expect("entrypoint hash should match payload");
 
@@ -4092,23 +3508,9 @@ mod tests {
 
     #[test]
     fn canonical_wire_and_deframe_preserve_layout_flags() {
-        use crate::{
-            ChainId, account::AccountId, block::deframe_versioned_signed_block_bytes,
-            domain::DomainId, transaction::signed::TransactionBuilder,
-        };
+        use crate::block::deframe_versioned_signed_block_bytes;
 
-        let keypair = checked_random_keypair();
-        let chain: ChainId = "test-chain".parse().expect("chain id");
-        let _domain_id: DomainId = DomainId::try_new("genesis", "universal").expect("domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-
-        let transaction = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(keypair.private_key());
-        let block = SignedBlock::genesis(vec![transaction], keypair.private_key(), None, None);
+        let block = default_genesis_block("test-chain");
 
         let wire = block.canonical_wire().expect("canonical wire");
         let header_index = 1 + norito::core::Header::SIZE - 1;
@@ -4129,22 +3531,7 @@ mod tests {
 
     #[test]
     fn framing_derives_flags_instead_of_reusing_tls_state() {
-        use crate::{
-            ChainId, account::AccountId, domain::DomainId, transaction::signed::TransactionBuilder,
-        };
-
-        let keypair = checked_random_keypair();
-        let chain: ChainId = "stale-flags".parse().expect("chain id");
-        let _domain_id: DomainId = DomainId::try_new("genesis", "universal").expect("domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-
-        let transaction = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(keypair.private_key());
-        let block = SignedBlock::genesis(vec![transaction], keypair.private_key(), None, None);
+        let block = default_genesis_block("stale-flags");
 
         let versioned = block.encode_versioned();
         let header_index = 1 + norito::core::Header::SIZE - 1;
@@ -4181,14 +3568,8 @@ mod tests {
     #[cfg(feature = "transparent_api")]
     #[test]
     fn update_transaction_result_incremental_matches_full_rebuild() {
-        use nonzero_ext::nonzero;
-
         // Prepare a small block with a few transactions and empty triggers.
-        let txs: Vec<crate::transaction::signed::SignedTransaction> = Vec::new();
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let keypair = checked_random_keypair();
-        let mut block =
-            SignedBlock::presigned(checked_block_signature(0, &keypair, &header), header, txs);
+        let mut block = empty_presigned_block_at_height(2);
 
         // Seed with 4 entrypoints (2 external hashes, 2 time triggers) and 4 results
         let tx_hashes: Vec<HashOf<TransactionEntrypoint>> = (0..4)
@@ -4200,13 +3581,13 @@ mod tests {
             })
             .collect();
         let results_inner: Vec<TransactionResultInner> = vec![
-            TransactionResultInner::Ok(DataTriggerSequence::default()),
+            TransparentFixture::successful_result(),
             TransactionResultInner::Err(
                 crate::transaction::error::TransactionRejectionReason::Validation(
                     ValidationFail::InternalError("bad_query".into()),
                 ),
             ),
-            TransactionResultInner::Ok(DataTriggerSequence::default()),
+            TransparentFixture::successful_result(),
             TransactionResultInner::Err(
                 crate::transaction::error::TransactionRejectionReason::Validation(
                     ValidationFail::NotPermitted("no".into()),
@@ -4224,7 +3605,7 @@ mod tests {
 
         // Update one result incrementally
         let idx = 1usize;
-        let new_inner = TransactionResultInner::Ok(DataTriggerSequence::default());
+        let new_inner = TransparentFixture::successful_result();
         assert!(block.update_transaction_result(idx, &new_inner));
         let root_after_inc = block.header().result_merkle_root;
 

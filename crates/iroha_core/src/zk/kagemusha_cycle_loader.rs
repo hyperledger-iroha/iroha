@@ -2311,6 +2311,25 @@ mod tests {
             .collect()
     }
 
+    fn assert_fp_satisfied(builder: &BaseCircuitBuilder<Fp>, expectation: &str) {
+        MockProver::run(builder.config_params.k as u32, builder, vec![])
+            .expect(expectation)
+            .assert_satisfied();
+    }
+
+    fn assert_fq_satisfied(builder: &BaseCircuitBuilder<Fq>, expectation: &str) {
+        MockProver::run(builder.config_params.k as u32, builder, vec![])
+            .expect(expectation)
+            .assert_satisfied();
+    }
+
+    fn fq_verification_fails(builder: &BaseCircuitBuilder<Fq>, expectation: &str) -> bool {
+        MockProver::run(builder.config_params.k as u32, builder, vec![])
+            .expect(expectation)
+            .verify()
+            .is_err()
+    }
+
     fn reciprocal_builder<C>(
         witness: &DeferredEquationWitness<C>,
         selectors: &[u64],
@@ -2508,22 +2527,15 @@ mod tests {
 
         for selector in [0, 1] {
             let builder = reciprocal_builder(&valid, &[selector]);
-            MockProver::run(builder.config_params.k as u32, &builder, vec![])
-                .expect("valid selector-gated residual prover")
-                .assert_satisfied();
+            assert_fq_satisfied(&builder, "valid selector-gated residual prover");
         }
 
         let disabled = reciprocal_builder(&invalid, &[0]);
-        MockProver::run(disabled.config_params.k as u32, &disabled, vec![])
-            .expect("disabled invalid residual prover")
-            .assert_satisfied();
+        assert_fq_satisfied(&disabled, "disabled invalid residual prover");
 
         let enabled = reciprocal_builder(&invalid, &[1]);
         assert!(
-            MockProver::run(enabled.config_params.k as u32, &enabled, vec![])
-                .expect("enabled invalid residual prover")
-                .verify()
-                .is_err(),
+            fq_verification_fails(&enabled, "enabled invalid residual prover"),
             "selector one must reject a non-identity deferred residual"
         );
     }
@@ -2537,25 +2549,13 @@ mod tests {
         };
 
         let disabled_invalid = reciprocal_builder(&invalid_then_valid, &[0, 1]);
-        MockProver::run(
-            disabled_invalid.config_params.k as u32,
-            &disabled_invalid,
-            vec![],
-        )
-        .expect("independently disabled residual prover")
-        .assert_satisfied();
+        assert_fq_satisfied(&disabled_invalid, "independently disabled residual prover");
 
         let enabled_invalid = reciprocal_builder(&invalid_then_valid, &[1, 1]);
-        assert!(
-            MockProver::run(
-                enabled_invalid.config_params.k as u32,
-                &enabled_invalid,
-                vec![],
-            )
-            .expect("independently enabled invalid residual prover")
-            .verify()
-            .is_err()
-        );
+        assert!(fq_verification_fails(
+            &enabled_invalid,
+            "independently enabled invalid residual prover"
+        ));
 
         let invalid_then_invalid = DeferredEquationWitness {
             sources: vec![generator],
@@ -2563,14 +2563,10 @@ mod tests {
         };
         let adjacent_enabled = reciprocal_builder(&invalid_then_invalid, &[0, 1]);
         assert!(
-            MockProver::run(
-                adjacent_enabled.config_params.k as u32,
+            fq_verification_fails(
                 &adjacent_enabled,
-                vec![],
-            )
-            .expect("adjacent enabled invalid residual prover")
-            .verify()
-            .is_err(),
+                "adjacent enabled invalid residual prover"
+            ),
             "disabling one equation must not disable its enabled neighbor"
         );
     }
@@ -2793,24 +2789,21 @@ mod tests {
             equations: vec![vec![(0, Fp::ZERO)]],
         };
         let eq_builder = reciprocal_builder(&eq_valid, &[1]);
-        MockProver::run(eq_builder.config_params.k as u32, &eq_builder, vec![])
-            .expect("Eq reciprocal residual mock prover")
-            .assert_satisfied();
+        assert_fq_satisfied(&eq_builder, "Eq reciprocal residual mock prover");
         let eq_invalid = DeferredEquationWitness {
             sources: vec![eq_generator],
             equations: vec![vec![(0, Fp::ONE)]],
         };
         let eq_disabled = reciprocal_builder(&eq_invalid, &[0]);
-        MockProver::run(eq_disabled.config_params.k as u32, &eq_disabled, vec![])
-            .expect("disabled invalid Eq reciprocal residual mock prover")
-            .assert_satisfied();
-        let eq_enabled = reciprocal_builder(&eq_invalid, &[1]);
-        assert!(
-            MockProver::run(eq_enabled.config_params.k as u32, &eq_enabled, vec![])
-                .expect("enabled invalid Eq reciprocal residual mock prover")
-                .verify()
-                .is_err()
+        assert_fq_satisfied(
+            &eq_disabled,
+            "disabled invalid Eq reciprocal residual mock prover",
         );
+        let eq_enabled = reciprocal_builder(&eq_invalid, &[1]);
+        assert!(fq_verification_fails(
+            &eq_enabled,
+            "enabled invalid Eq reciprocal residual mock prover"
+        ));
 
         let ep_generator = EpAffine::generator();
         let ep_valid = DeferredEquationWitness {
@@ -2864,8 +2857,14 @@ mod tests {
         check::<EpAffine>();
     }
 
-    #[test]
-    fn constant_sources_are_interned_but_equal_witness_sources_remain_distinct() {
+    enum DeferredEqScenario {
+        Interning,
+        Bytes,
+        LazyEncoding,
+        Selection(u64, EqAffine, EqAffine),
+    }
+
+    fn run_deferred_eq_scenario(scenario: DeferredEqScenario) {
         let mut builder = BaseCircuitBuilder::<Fp>::new(false)
             .use_k(TEST_K)
             .use_lookup_bits(TEST_K - 1);
@@ -2874,135 +2873,153 @@ mod tests {
         let scalar_integer = FpChip::<Fp, Fp>::new(&range, LIMB_BITS, LIMBS);
         let chip = DeferredScalarEccChip::<EqAffine>::new(&coordinate, &scalar_integer);
         let mut ctx = mem::take(builder.pool(0));
-        let generator = EqAffine::generator();
+        let prover_expectation = match scenario {
+            DeferredEqScenario::Interning => {
+                let generator = EqAffine::generator();
+                let first_constant = chip.assign_constant(&mut ctx, generator);
+                let second_constant = chip.assign_constant(&mut ctx, generator);
+                assert_eq!(first_constant.source_index, second_constant.source_index);
+                assert_eq!(chip.witness().sources.len(), 1);
 
-        let first_constant = chip.assign_constant(&mut ctx, generator);
-        let second_constant = chip.assign_constant(&mut ctx, generator);
-        assert_eq!(first_constant.source_index, second_constant.source_index);
-        assert_eq!(chip.witness().sources.len(), 1);
+                let first_witness = chip.assign_point(&mut ctx, generator);
+                let second_witness = chip.assign_point(&mut ctx, generator);
+                assert_ne!(first_witness.source_index, second_witness.source_index);
+                assert_eq!(chip.witness().sources.len(), 3);
+                "constant-source interning mock prover"
+            }
+            DeferredEqScenario::Bytes => {
+                let point = chip.assign_constant(&mut ctx, EqAffine::generator());
+                let encoded = chip
+                    .assigned_point_bytes(&mut ctx, &point)
+                    .expect("constant point has a canonical compressed encoding");
+                assert_eq!(
+                    assigned_preimage_bytes(&encoded),
+                    EqAffine::generator().to_bytes().as_ref()
+                );
+                assert!(
+                    chip.state.borrow().sources[0].transcript_encoding.is_none(),
+                    "canonical byte serialization must not construct Poseidon residues"
+                );
+                *builder.pool(0) = ctx;
+                assert_eq!(
+                    builder
+                        .lookup_manager()
+                        .iter()
+                        .map(|manager| manager.total_rows())
+                        .sum::<usize>(),
+                    144,
+                    "compressed coordinates serialize two canonical 32-byte integers"
+                );
+                builder.calculate_params(Some(9));
+                assert_fp_satisfied(&builder, "constant canonical-coordinate mock prover");
+                return;
+            }
+            DeferredEqScenario::LazyEncoding => {
+                let generator = chip.assign_point(&mut ctx, EqAffine::generator());
+                let doubled_value = (EqAffine::generator().to_curve()
+                    + EqAffine::generator().to_curve())
+                .to_affine();
+                let doubled = chip.assign_point(&mut ctx, doubled_value);
+                assert!(
+                    chip.state
+                        .borrow()
+                        .sources
+                        .iter()
+                        .all(|source| source.transcript_encoding.is_none()),
+                    "source assignment must not eagerly build cross-field residues"
+                );
 
-        let first_witness = chip.assign_point(&mut ctx, generator);
-        let second_witness = chip.assign_point(&mut ctx, generator);
-        assert_ne!(first_witness.source_index, second_witness.source_index);
-        assert_eq!(chip.witness().sources.len(), 3);
+                let first = chip
+                    .assign_derived_encoding(&mut ctx, &generator)
+                    .expect("generator transcript encoding");
+                assert!(
+                    chip.state.borrow().sources
+                        [generator.source_index.expect("assigned generator source")]
+                    .transcript_encoding
+                    .is_some()
+                );
+                assert!(
+                    chip.state.borrow().sources
+                        [doubled.source_index.expect("assigned doubled source")]
+                    .transcript_encoding
+                    .is_none(),
+                    "encoding one source must not materialize an equal-shaped neighbor"
+                );
+
+                let cells_after_first = ctx.main().advice.len();
+                let repeated = chip
+                    .assign_derived_encoding(&mut ctx, &generator)
+                    .expect("cached generator transcript encoding");
+                assert_eq!(
+                    first.map(|value| value.cell),
+                    repeated.map(|value| value.cell),
+                    "the cache must return the original constrained residue cells"
+                );
+                assert_eq!(
+                    ctx.main().advice.len(),
+                    cells_after_first,
+                    "re-encoding one source index must assign no additional cells"
+                );
+
+                let _ = chip
+                    .assign_derived_encoding(&mut ctx, &doubled)
+                    .expect("doubled transcript encoding");
+                assert!(
+                    chip.state
+                        .borrow()
+                        .sources
+                        .iter()
+                        .all(|source| source.transcript_encoding.is_some())
+                );
+                "lazy source-indexed transcript encoding mock prover"
+            }
+            DeferredEqScenario::Selection(selector_value, generator, doubled) => {
+                let when_true = chip.assign_point(&mut ctx, generator);
+                let when_false = chip.assign_point(&mut ctx, doubled);
+                let selector = ctx.main().load_witness(Fp::from(selector_value));
+                let selected = chip.select_point(&mut ctx, &when_true, &when_false, selector);
+                assert_eq!(
+                    selected.value,
+                    if selector_value == 1 {
+                        generator
+                    } else {
+                        doubled
+                    }
+                );
+
+                let witness = chip.witness();
+                assert_eq!(witness.equations.len(), 1);
+                for equation in &witness.equations {
+                    let residual = equation.iter().fold(
+                        EqAffine::identity().to_curve(),
+                        |residual, (source, coefficient)| {
+                            residual + witness.sources[*source].to_curve() * *coefficient
+                        },
+                    );
+                    assert!(bool::from(residual.is_identity()));
+                }
+                "symbolic selector mock prover"
+            }
+        };
 
         *builder.pool(0) = ctx;
         builder.calculate_params(Some(9));
-        MockProver::run(builder.config_params.k as u32, &builder, vec![])
-            .expect("constant-source interning mock prover")
-            .assert_satisfied();
+        assert_fp_satisfied(&builder, prover_expectation);
+    }
+
+    #[test]
+    fn constant_sources_are_interned_but_equal_witness_sources_remain_distinct() {
+        run_deferred_eq_scenario(DeferredEqScenario::Interning);
     }
 
     #[test]
     fn constant_source_byte_serialization_keeps_transcript_encoding_lazy() {
-        let mut builder = BaseCircuitBuilder::<Fp>::new(false)
-            .use_k(TEST_K)
-            .use_lookup_bits(TEST_K - 1);
-        let range = builder.range_chip();
-        let coordinate = FpChip::<Fp, Fq>::new(&range, LIMB_BITS, LIMBS);
-        let scalar_integer = FpChip::<Fp, Fp>::new(&range, LIMB_BITS, LIMBS);
-        let chip = DeferredScalarEccChip::<EqAffine>::new(&coordinate, &scalar_integer);
-        let mut ctx = mem::take(builder.pool(0));
-
-        let point = chip.assign_constant(&mut ctx, EqAffine::generator());
-        let encoded = chip
-            .assigned_point_bytes(&mut ctx, &point)
-            .expect("constant point has a canonical compressed encoding");
-        assert_eq!(
-            assigned_preimage_bytes(&encoded),
-            EqAffine::generator().to_bytes().as_ref()
-        );
-        assert!(
-            chip.state.borrow().sources[0].transcript_encoding.is_none(),
-            "canonical byte serialization must not construct Poseidon residues"
-        );
-
-        *builder.pool(0) = ctx;
-        assert_eq!(
-            builder
-                .lookup_manager()
-                .iter()
-                .map(|manager| manager.total_rows())
-                .sum::<usize>(),
-            144,
-            "compressed coordinates serialize two canonical 32-byte integers"
-        );
-        builder.calculate_params(Some(9));
-        MockProver::run(builder.config_params.k as u32, &builder, vec![])
-            .expect("constant canonical-coordinate mock prover")
-            .assert_satisfied();
+        run_deferred_eq_scenario(DeferredEqScenario::Bytes);
     }
 
     #[test]
     fn transcript_encoding_is_lazy_and_cached_by_source_index() {
-        let mut builder = BaseCircuitBuilder::<Fp>::new(false)
-            .use_k(TEST_K)
-            .use_lookup_bits(TEST_K - 1);
-        let range = builder.range_chip();
-        let coordinate = FpChip::<Fp, Fq>::new(&range, LIMB_BITS, LIMBS);
-        let scalar_integer = FpChip::<Fp, Fp>::new(&range, LIMB_BITS, LIMBS);
-        let chip = DeferredScalarEccChip::<EqAffine>::new(&coordinate, &scalar_integer);
-        let mut ctx = mem::take(builder.pool(0));
-
-        let generator = chip.assign_point(&mut ctx, EqAffine::generator());
-        let doubled_value =
-            (EqAffine::generator().to_curve() + EqAffine::generator().to_curve()).to_affine();
-        let doubled = chip.assign_point(&mut ctx, doubled_value);
-        assert!(
-            chip.state
-                .borrow()
-                .sources
-                .iter()
-                .all(|source| source.transcript_encoding.is_none()),
-            "source assignment must not eagerly build cross-field residues"
-        );
-
-        let first = chip
-            .assign_derived_encoding(&mut ctx, &generator)
-            .expect("generator transcript encoding");
-        assert!(
-            chip.state.borrow().sources[generator.source_index.expect("assigned generator source")]
-                .transcript_encoding
-                .is_some()
-        );
-        assert!(
-            chip.state.borrow().sources[doubled.source_index.expect("assigned doubled source")]
-                .transcript_encoding
-                .is_none(),
-            "encoding one source must not materialize an equal-shaped neighbor"
-        );
-
-        let cells_after_first = ctx.main().advice.len();
-        let repeated = chip
-            .assign_derived_encoding(&mut ctx, &generator)
-            .expect("cached generator transcript encoding");
-        assert_eq!(
-            first.map(|value| value.cell),
-            repeated.map(|value| value.cell),
-            "the cache must return the original constrained residue cells"
-        );
-        assert_eq!(
-            ctx.main().advice.len(),
-            cells_after_first,
-            "re-encoding one source index must assign no additional cells"
-        );
-
-        let _ = chip
-            .assign_derived_encoding(&mut ctx, &doubled)
-            .expect("doubled transcript encoding");
-        assert!(
-            chip.state
-                .borrow()
-                .sources
-                .iter()
-                .all(|source| source.transcript_encoding.is_some())
-        );
-
-        *builder.pool(0) = ctx;
-        builder.calculate_params(Some(9));
-        MockProver::run(builder.config_params.k as u32, &builder, vec![])
-            .expect("lazy source-indexed transcript encoding mock prover")
-            .assert_satisfied();
+        run_deferred_eq_scenario(DeferredEqScenario::LazyEncoding);
     }
 
     #[test]
@@ -3011,44 +3028,11 @@ mod tests {
         let doubled = (generator.to_curve() + generator.to_curve()).to_affine();
 
         for selector_value in [0, 1] {
-            let mut builder = BaseCircuitBuilder::<Fp>::new(false)
-                .use_k(TEST_K)
-                .use_lookup_bits(TEST_K - 1);
-            let range = builder.range_chip();
-            let coordinate = FpChip::<Fp, Fq>::new(&range, LIMB_BITS, LIMBS);
-            let scalar_integer = FpChip::<Fp, Fp>::new(&range, LIMB_BITS, LIMBS);
-            let chip = DeferredScalarEccChip::<EqAffine>::new(&coordinate, &scalar_integer);
-            let mut ctx = mem::take(builder.pool(0));
-            let when_true = chip.assign_point(&mut ctx, generator);
-            let when_false = chip.assign_point(&mut ctx, doubled);
-            let selector = ctx.main().load_witness(Fp::from(selector_value));
-            let selected = chip.select_point(&mut ctx, &when_true, &when_false, selector);
-            assert_eq!(
-                selected.value,
-                if selector_value == 1 {
-                    generator
-                } else {
-                    doubled
-                }
-            );
-
-            let witness = chip.witness();
-            assert_eq!(witness.equations.len(), 1);
-            for equation in &witness.equations {
-                let residual = equation.iter().fold(
-                    EqAffine::identity().to_curve(),
-                    |residual, (source, coefficient)| {
-                        residual + witness.sources[*source].to_curve() * *coefficient
-                    },
-                );
-                assert!(bool::from(residual.is_identity()));
-            }
-
-            *builder.pool(0) = ctx;
-            builder.calculate_params(Some(9));
-            MockProver::run(builder.config_params.k as u32, &builder, vec![])
-                .expect("symbolic selector mock prover")
-                .assert_satisfied();
+            run_deferred_eq_scenario(DeferredEqScenario::Selection(
+                selector_value,
+                generator,
+                doubled,
+            ));
         }
     }
 }

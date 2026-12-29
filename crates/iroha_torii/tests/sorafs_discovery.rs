@@ -18,7 +18,7 @@ use axum::{
     Router,
     body::Body,
     extract::connect_info::ConnectInfo,
-    http::{Request, StatusCode},
+    http::{HeaderMap, Request, StatusCode},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use ed25519_dalek::{Signer, SigningKey};
@@ -84,12 +84,12 @@ use sorafs_manifest::{
     AdvertEndpoint, AdvertValidationError, AvailabilityTier, CapabilityTlv, CapabilityType,
     CouncilSignature, DagCodecId, ENDPOINT_ATTESTATION_VERSION_V1, EndpointAdmissionV1,
     EndpointAttestationKind, EndpointAttestationV1, EndpointKind, EndpointMetadata,
-    EndpointMetadataKey, MANIFEST_DAG_CODEC, ManifestBuilder, ManifestV1,
-    PROVIDER_ADVERT_VERSION_V1, PathDiversityPolicy, PinPolicy, ProfileId,
-    ProviderAdmissionCouncilPolicy, ProviderAdmissionEnvelopeV1, ProviderAdmissionProposalV1,
-    ProviderAdvertBodyV1, ProviderAdvertV1, ProviderCapabilityRangeV1, QosHints, RendezvousTopic,
-    SignatureAlgorithm, StakePointer, StorageClass as ManifestStorageClass, StreamBudgetV1,
-    TransportHintV1, TransportProtocol, XorQuantity, compute_advert_body_digest,
+    EndpointMetadataKey, MANIFEST_DAG_CODEC, ManifestBuilder, PROVIDER_ADVERT_VERSION_V1,
+    PathDiversityPolicy, PinPolicy, ProfileId, ProviderAdmissionCouncilPolicy,
+    ProviderAdmissionEnvelopeV1, ProviderAdmissionProposalV1, ProviderAdvertBodyV1,
+    ProviderAdvertV1, ProviderCapabilityRangeV1, QosHints, RendezvousTopic, SignatureAlgorithm,
+    StakePointer, StorageClass as ManifestStorageClass, StreamBudgetV1, TransportHintV1,
+    TransportProtocol, XorQuantity, compute_advert_body_digest,
     compute_envelope_authorization_digest, compute_proposal_digest,
     pin_registry::{
         AliasBindingV1, AliasProofBundleV1, alias_merkle_root, alias_proof_signature_digest,
@@ -144,8 +144,11 @@ fn chunk_range_capability(span: u32, granularity: u32) -> CapabilityTlv {
     }
 }
 
-fn default_range_capability() -> CapabilityTlv {
-    chunk_range_capability(32, 1)
+fn torii_gateway_capability() -> CapabilityTlv {
+    CapabilityTlv {
+        cap_type: CapabilityType::ToriiGateway,
+        payload: Vec::new(),
+    }
 }
 
 fn soranet_pq_capability() -> CapabilityTlv {
@@ -168,6 +171,69 @@ struct ProviderFixture {
     envelope: ProviderAdmissionEnvelopeV1,
 }
 
+fn gateway_advert_fixture(
+    signing_key: &SigningKey,
+    provider_id: [u8; 32],
+    stake_pool_id: [u8; 32],
+    allow_unknown_capabilities: bool,
+) -> ProviderFixture {
+    make_signed_advert(
+        signing_key,
+        provider_id,
+        stake_pool_id,
+        vec![torii_gateway_capability()],
+        allow_unknown_capabilities,
+    )
+}
+
+fn gateway_range_advert_fixture(
+    signing_key: &SigningKey,
+    provider_id: [u8; 32],
+    stake_pool_id: [u8; 32],
+    span: u32,
+    granularity: u32,
+    allow_unknown_capabilities: bool,
+) -> ProviderFixture {
+    make_signed_advert(
+        signing_key,
+        provider_id,
+        stake_pool_id,
+        vec![
+            torii_gateway_capability(),
+            chunk_range_capability(span, granularity),
+        ],
+        allow_unknown_capabilities,
+    )
+}
+
+fn provider_cache(
+    fixture: &ProviderFixture,
+    known_capabilities: &[CapabilityType],
+) -> ProviderAdvertCache {
+    ProviderAdvertCache::new(
+        known_capabilities.iter().copied(),
+        admission_registry_from_fixtures(std::slice::from_ref(fixture)),
+    )
+}
+
+fn cache_current_range_advert(fixture: &ProviderFixture) -> (ProviderAdvertCache, [u8; 32]) {
+    let mut cache = provider_cache(
+        fixture,
+        &[
+            CapabilityType::ToriiGateway,
+            CapabilityType::ChunkRangeFetch,
+        ],
+    );
+    cache
+        .ingest(fixture.advert.clone(), ISSUED_AT + 31)
+        .expect("valid current advert must be cached");
+    let current_fingerprint = *cache
+        .record_by_provider(&fixture.advert.body.provider_id)
+        .expect("current advert cached")
+        .fingerprint();
+    (cache, current_fingerprint)
+}
+
 fn find_alias_entry<'a>(
     aliases: &'a [json::Value],
     namespace: &str,
@@ -185,28 +251,30 @@ fn find_alias_entry<'a>(
 }
 
 fn manifest_entries(response: &json::Value) -> &[json::Value] {
-    response
-        .get("manifests")
-        .and_then(json::Value::as_array)
+    json_array_field(response, "manifests")
         .unwrap_or_else(|| panic!("manifests array present; got {response:?}"))
+}
+
+fn json_string_field(value: &json::Value, field: &'static str) -> Option<&str> {
+    value.get(field).and_then(json::Value::as_str)
+}
+
+fn json_u64_field(value: &json::Value, field: &'static str) -> Option<u64> {
+    value.get(field).and_then(json::Value::as_u64)
+}
+
+fn json_bool_field(value: &json::Value, field: &'static str) -> Option<bool> {
+    value.get(field).and_then(json::Value::as_bool)
+}
+
+fn json_array_field(value: &json::Value, field: &'static str) -> Option<&Vec<json::Value>> {
+    value.get(field).and_then(json::Value::as_array)
 }
 
 #[test]
 fn torii_mesh_propagates_valid_advert() {
     let signing_key = SigningKey::from_bytes(&[7u8; 32]);
-    let fixture = make_signed_advert(
-        &signing_key,
-        [0x11; 32],
-        [0x21; 32],
-        vec![
-            CapabilityTlv {
-                cap_type: CapabilityType::ToriiGateway,
-                payload: Vec::new(),
-            },
-            default_range_capability(),
-        ],
-        false,
-    );
+    let fixture = gateway_range_advert_fixture(&signing_key, [0x11; 32], [0x21; 32], 32, 1, false);
 
     let registry = admission_registry_from_fixtures(std::slice::from_ref(&fixture));
 
@@ -260,19 +328,8 @@ fn torii_mesh_propagates_valid_advert() {
 #[test]
 fn soranet_mesh_filters_capabilities_over_shared_dht() {
     let signing_key = SigningKey::from_bytes(&[0xA1; 32]);
-    let mixed_fixture = make_signed_advert(
-        &signing_key,
-        [0x91; 32],
-        [0xB1; 32],
-        vec![
-            CapabilityTlv {
-                cap_type: CapabilityType::ToriiGateway,
-                payload: Vec::new(),
-            },
-            chunk_range_capability(16, 1),
-        ],
-        true,
-    );
+    let mixed_fixture =
+        gateway_range_advert_fixture(&signing_key, [0x91; 32], [0xB1; 32], 16, 1, true);
 
     let registry = admission_registry_from_fixtures(std::slice::from_ref(&mixed_fixture));
 
@@ -333,13 +390,7 @@ fn torii_mesh_enforces_grease_policy() {
         &signing_key,
         [0x55; 32],
         [0x65; 32],
-        vec![
-            CapabilityTlv {
-                cap_type: CapabilityType::ToriiGateway,
-                payload: Vec::new(),
-            },
-            grease_cap.clone(),
-        ],
+        vec![torii_gateway_capability(), grease_cap.clone()],
         true,
     );
 
@@ -347,13 +398,7 @@ fn torii_mesh_enforces_grease_policy() {
         &signing_key,
         [0x77; 32],
         [0x88; 32],
-        vec![
-            CapabilityTlv {
-                cap_type: CapabilityType::ToriiGateway,
-                payload: Vec::new(),
-            },
-            grease_cap,
-        ],
+        vec![torii_gateway_capability(), grease_cap],
         false,
     );
 
@@ -410,23 +455,13 @@ fn torii_mesh_enforces_grease_policy() {
 #[test]
 fn provider_cache_warns_when_chunk_range_missing() {
     let signing_key = SigningKey::from_bytes(&[0x90; 32]);
-    let missing_range_fixture = make_signed_advert(
-        &signing_key,
-        [0xAA; 32],
-        [0xBB; 32],
-        vec![CapabilityTlv {
-            cap_type: CapabilityType::ToriiGateway,
-            payload: Vec::new(),
-        }],
-        false,
-    );
-    let registry = admission_registry_from_fixtures(std::slice::from_ref(&missing_range_fixture));
-    let mut cache = ProviderAdvertCache::new(
-        [
+    let missing_range_fixture = gateway_advert_fixture(&signing_key, [0xAA; 32], [0xBB; 32], false);
+    let mut cache = provider_cache(
+        &missing_range_fixture,
+        &[
             CapabilityType::ToriiGateway,
             CapabilityType::ChunkRangeFetch,
         ],
-        registry,
     );
 
     let result = cache
@@ -457,26 +492,14 @@ fn provider_cache_warns_when_chunk_range_missing() {
 #[test]
 fn provider_cache_rejects_relaxed_signature_policy_even_when_signed() {
     let signing_key = SigningKey::from_bytes(&[0x91; 32]);
-    let modern_fixture = make_signed_advert(
-        &signing_key,
-        [0xAB; 32],
-        [0xBC; 32],
-        vec![
-            CapabilityTlv {
-                cap_type: CapabilityType::ToriiGateway,
-                payload: Vec::new(),
-            },
-            chunk_range_capability(8, 1),
-        ],
-        false,
-    );
-    let registry = admission_registry_from_fixtures(std::slice::from_ref(&modern_fixture));
-    let mut cache = ProviderAdvertCache::new(
-        [
+    let modern_fixture =
+        gateway_range_advert_fixture(&signing_key, [0xAB; 32], [0xBC; 32], 8, 1, false);
+    let mut cache = provider_cache(
+        &modern_fixture,
+        &[
             CapabilityType::ToriiGateway,
             CapabilityType::ChunkRangeFetch,
         ],
-        registry,
     );
 
     let mut advert = modern_fixture.advert.clone();
@@ -495,27 +518,14 @@ fn provider_cache_rejects_relaxed_signature_policy_even_when_signed() {
 #[test]
 fn provider_cache_rejects_soranet_transport_without_capability() {
     let signing_key = SigningKey::from_bytes(&[0x9A; 32]);
-    let fixture = make_signed_advert(
-        &signing_key,
-        [0xE1; 32],
-        [0xE2; 32],
-        vec![
-            CapabilityTlv {
-                cap_type: CapabilityType::ToriiGateway,
-                payload: Vec::new(),
-            },
-            chunk_range_capability(8, 1),
-        ],
-        false,
-    );
-    let registry = admission_registry_from_fixtures(std::slice::from_ref(&fixture));
-    let mut cache = ProviderAdvertCache::new(
-        [
+    let fixture = gateway_range_advert_fixture(&signing_key, [0xE1; 32], [0xE2; 32], 8, 1, false);
+    let mut cache = provider_cache(
+        &fixture,
+        &[
             CapabilityType::ToriiGateway,
             CapabilityType::ChunkRangeFetch,
             CapabilityType::SoraNetHybridPq,
         ],
-        registry,
     );
 
     let mut advert = fixture.advert.clone();
@@ -547,23 +557,19 @@ fn provider_cache_accepts_soranet_transport_with_capability() {
         [0xE3; 32],
         [0xE4; 32],
         vec![
-            CapabilityTlv {
-                cap_type: CapabilityType::ToriiGateway,
-                payload: Vec::new(),
-            },
+            torii_gateway_capability(),
             soranet_pq_capability(),
             chunk_range_capability(8, 1),
         ],
         false,
     );
-    let registry = admission_registry_from_fixtures(std::slice::from_ref(&fixture));
-    let mut cache = ProviderAdvertCache::new(
-        [
+    let mut cache = provider_cache(
+        &fixture,
+        &[
             CapabilityType::ToriiGateway,
             CapabilityType::ChunkRangeFetch,
             CapabilityType::SoraNetHybridPq,
         ],
-        registry,
     );
 
     let result = cache
@@ -598,34 +604,8 @@ fn provider_cache_accepts_soranet_transport_with_capability() {
 #[test]
 fn provider_cache_rejects_invalid_signature_when_strict() {
     let signing_key = SigningKey::from_bytes(&[0x92; 32]);
-    let fixture = make_signed_advert(
-        &signing_key,
-        [0xCD; 32],
-        [0xDE; 32],
-        vec![
-            CapabilityTlv {
-                cap_type: CapabilityType::ToriiGateway,
-                payload: Vec::new(),
-            },
-            chunk_range_capability(12, 1),
-        ],
-        false,
-    );
-    let registry = admission_registry_from_fixtures(std::slice::from_ref(&fixture));
-    let mut cache = ProviderAdvertCache::new(
-        [
-            CapabilityType::ToriiGateway,
-            CapabilityType::ChunkRangeFetch,
-        ],
-        registry,
-    );
-    cache
-        .ingest(fixture.advert.clone(), ISSUED_AT + 31)
-        .expect("valid current advert must be cached");
-    let current_fingerprint = *cache
-        .record_by_provider(&fixture.advert.body.provider_id)
-        .expect("current advert cached")
-        .fingerprint();
+    let fixture = gateway_range_advert_fixture(&signing_key, [0xCD; 32], [0xDE; 32], 12, 1, false);
+    let (mut cache, current_fingerprint) = cache_current_range_advert(&fixture);
 
     let mut advert = fixture.advert.clone();
     advert
@@ -653,26 +633,13 @@ fn provider_cache_rejects_invalid_signature_when_strict() {
 #[test]
 fn provider_cache_rejects_all_zero_signature_material_when_strict() {
     let signing_key = SigningKey::from_bytes(&[0x9A; 32]);
-    let fixture = make_signed_advert(
-        &signing_key,
-        [0xD1; 32],
-        [0xE2; 32],
-        vec![
-            CapabilityTlv {
-                cap_type: CapabilityType::ToriiGateway,
-                payload: Vec::new(),
-            },
-            chunk_range_capability(12, 1),
-        ],
-        false,
-    );
-    let registry = admission_registry_from_fixtures(std::slice::from_ref(&fixture));
-    let mut cache = ProviderAdvertCache::new(
-        [
+    let fixture = gateway_range_advert_fixture(&signing_key, [0xD1; 32], [0xE2; 32], 12, 1, false);
+    let mut cache = provider_cache(
+        &fixture,
+        &[
             CapabilityType::ToriiGateway,
             CapabilityType::ChunkRangeFetch,
         ],
-        registry,
     );
 
     let mut advert = fixture.advert.clone();
@@ -690,34 +657,8 @@ fn provider_cache_rejects_all_zero_signature_material_when_strict() {
 #[test]
 fn provider_cache_rejects_invalid_signature_with_relaxed_flag() {
     let signing_key = SigningKey::from_bytes(&[0x93; 32]);
-    let fixture = make_signed_advert(
-        &signing_key,
-        [0xEF; 32],
-        [0xF1; 32],
-        vec![
-            CapabilityTlv {
-                cap_type: CapabilityType::ToriiGateway,
-                payload: Vec::new(),
-            },
-            chunk_range_capability(14, 1),
-        ],
-        false,
-    );
-    let registry = admission_registry_from_fixtures(std::slice::from_ref(&fixture));
-    let mut cache = ProviderAdvertCache::new(
-        [
-            CapabilityType::ToriiGateway,
-            CapabilityType::ChunkRangeFetch,
-        ],
-        registry,
-    );
-    cache
-        .ingest(fixture.advert.clone(), ISSUED_AT + 31)
-        .expect("valid current advert must be cached");
-    let current_fingerprint = *cache
-        .record_by_provider(&fixture.advert.body.provider_id)
-        .expect("current advert cached")
-        .fingerprint();
+    let fixture = gateway_range_advert_fixture(&signing_key, [0xEF; 32], [0xF1; 32], 14, 1, false);
+    let (mut cache, current_fingerprint) = cache_current_range_advert(&fixture);
 
     let mut advert = fixture.advert.clone();
     advert.signature_strict = false;
@@ -741,26 +682,13 @@ fn provider_cache_rejects_invalid_signature_with_relaxed_flag() {
 #[test]
 fn provider_cache_prunes_expired_records() {
     let signing_key = SigningKey::from_bytes(&[0x94; 32]);
-    let fixture = make_signed_advert(
-        &signing_key,
-        [0xA1; 32],
-        [0xB2; 32],
-        vec![
-            CapabilityTlv {
-                cap_type: CapabilityType::ToriiGateway,
-                payload: Vec::new(),
-            },
-            chunk_range_capability(10, 2),
-        ],
-        false,
-    );
-    let registry = admission_registry_from_fixtures(std::slice::from_ref(&fixture));
-    let mut cache = ProviderAdvertCache::new(
-        [
+    let fixture = gateway_range_advert_fixture(&signing_key, [0xA1; 32], [0xB2; 32], 10, 2, false);
+    let mut cache = provider_cache(
+        &fixture,
+        &[
             CapabilityType::ToriiGateway,
             CapabilityType::ChunkRangeFetch,
         ],
-        registry,
     );
 
     let ingest_result = cache
@@ -783,16 +711,7 @@ fn provider_cache_prunes_expired_records() {
 #[test]
 fn torii_mesh_rejects_stale_and_duplicate_adverts() {
     let signing_key = SigningKey::from_bytes(&[9u8; 32]);
-    let fixture = make_signed_advert(
-        &signing_key,
-        [0x20; 32],
-        [0x30; 32],
-        vec![CapabilityTlv {
-            cap_type: CapabilityType::ToriiGateway,
-            payload: Vec::new(),
-        }],
-        false,
-    );
+    let fixture = gateway_advert_fixture(&signing_key, [0x20; 32], [0x30; 32], false);
 
     let registry = admission_registry_from_fixtures(std::slice::from_ref(&fixture));
 
@@ -833,18 +752,8 @@ fn torii_mesh_rejects_stale_and_duplicate_adverts() {
 #[test]
 fn provider_cache_rejects_non_monotonic_replacements_without_losing_current_record() {
     let signing_key = SigningKey::from_bytes(&[0x95; 32]);
-    let fixture = make_signed_advert(
-        &signing_key,
-        [0xA2; 32],
-        [0xB3; 32],
-        vec![CapabilityTlv {
-            cap_type: CapabilityType::ToriiGateway,
-            payload: Vec::new(),
-        }],
-        false,
-    );
-    let registry = admission_registry_from_fixtures(std::slice::from_ref(&fixture));
-    let mut cache = ProviderAdvertCache::new([CapabilityType::ToriiGateway], registry);
+    let fixture = gateway_advert_fixture(&signing_key, [0xA2; 32], [0xB3; 32], false);
+    let mut cache = provider_cache(&fixture, &[CapabilityType::ToriiGateway]);
 
     cache
         .ingest(fixture.advert.clone(), ISSUED_AT + 1)
@@ -906,18 +815,8 @@ fn provider_cache_rejects_non_monotonic_replacements_without_losing_current_reco
 #[test]
 fn provider_cache_retains_replay_high_water_after_short_lived_record_is_pruned() {
     let signing_key = SigningKey::from_bytes(&[0x97; 32]);
-    let fixture = make_signed_advert(
-        &signing_key,
-        [0xA4; 32],
-        [0xB5; 32],
-        vec![CapabilityTlv {
-            cap_type: CapabilityType::ToriiGateway,
-            payload: Vec::new(),
-        }],
-        false,
-    );
-    let registry = admission_registry_from_fixtures(std::slice::from_ref(&fixture));
-    let mut cache = ProviderAdvertCache::new([CapabilityType::ToriiGateway], registry);
+    let fixture = gateway_advert_fixture(&signing_key, [0xA4; 32], [0xB5; 32], false);
+    let mut cache = provider_cache(&fixture, &[CapabilityType::ToriiGateway]);
     cache
         .ingest(fixture.advert.clone(), ISSUED_AT + 1)
         .expect("initial long-lived advert stored");
@@ -953,16 +852,7 @@ fn provider_cache_retains_replay_high_water_after_short_lived_record_is_pruned()
 #[test]
 fn provider_cache_persists_replay_high_water_across_restart() {
     let signing_key = SigningKey::from_bytes(&[0x98; 32]);
-    let fixture = make_signed_advert(
-        &signing_key,
-        [0xA5; 32],
-        [0xB6; 32],
-        vec![CapabilityTlv {
-            cap_type: CapabilityType::ToriiGateway,
-            payload: Vec::new(),
-        }],
-        false,
-    );
+    let fixture = gateway_advert_fixture(&signing_key, [0xA5; 32], [0xB6; 32], false);
     let registry = admission_registry_from_fixtures(std::slice::from_ref(&fixture));
     let temp = tempdir().expect("temporary replay checkpoint directory");
     let checkpoint = temp.path().join("provider-advert-replay.to");
@@ -1045,16 +935,7 @@ fn provider_cache_persists_replay_high_water_across_restart() {
 #[test]
 fn provider_cache_corrupt_replay_checkpoint_fails_closed_on_restart() {
     let signing_key = SigningKey::from_bytes(&[0x99; 32]);
-    let fixture = make_signed_advert(
-        &signing_key,
-        [0xA6; 32],
-        [0xB7; 32],
-        vec![CapabilityTlv {
-            cap_type: CapabilityType::ToriiGateway,
-            payload: Vec::new(),
-        }],
-        false,
-    );
+    let fixture = gateway_advert_fixture(&signing_key, [0xA6; 32], [0xB7; 32], false);
     let registry = admission_registry_from_fixtures(std::slice::from_ref(&fixture));
     let temp = tempdir().expect("temporary replay checkpoint directory");
     let checkpoint = temp.path().join("provider-advert-replay.to");
@@ -1089,16 +970,7 @@ fn provider_cache_corrupt_replay_checkpoint_fails_closed_on_restart() {
 #[test]
 fn provider_cache_checkpoint_failure_rolls_back_memory_state() {
     let signing_key = SigningKey::from_bytes(&[0x9A; 32]);
-    let fixture = make_signed_advert(
-        &signing_key,
-        [0xA7; 32],
-        [0xB8; 32],
-        vec![CapabilityTlv {
-            cap_type: CapabilityType::ToriiGateway,
-            payload: Vec::new(),
-        }],
-        false,
-    );
+    let fixture = gateway_advert_fixture(&signing_key, [0xA7; 32], [0xB8; 32], false);
     let registry = admission_registry_from_fixtures(std::slice::from_ref(&fixture));
     let temp = tempdir().expect("temporary replay checkpoint directory");
     let checkpoint = temp.path().join("provider-advert-replay.to");
@@ -1131,18 +1003,8 @@ fn provider_cache_checkpoint_failure_rolls_back_memory_state() {
 #[test]
 fn provider_cache_rejects_tampered_expiry_and_future_issue_without_mutation() {
     let signing_key = SigningKey::from_bytes(&[0x96; 32]);
-    let fixture = make_signed_advert(
-        &signing_key,
-        [0xA3; 32],
-        [0xB4; 32],
-        vec![CapabilityTlv {
-            cap_type: CapabilityType::ToriiGateway,
-            payload: Vec::new(),
-        }],
-        false,
-    );
-    let registry = admission_registry_from_fixtures(std::slice::from_ref(&fixture));
-    let mut cache = ProviderAdvertCache::new([CapabilityType::ToriiGateway], registry);
+    let fixture = gateway_advert_fixture(&signing_key, [0xA3; 32], [0xB4; 32], false);
+    let mut cache = provider_cache(&fixture, &[CapabilityType::ToriiGateway]);
     cache
         .ingest(fixture.advert.clone(), ISSUED_AT + 1)
         .expect("initial advert stored");
@@ -1185,16 +1047,7 @@ fn provider_cache_rejects_tampered_expiry_and_future_issue_without_mutation() {
 #[test]
 fn torii_mesh_rejects_invalid_path_policy() {
     let signing_key = SigningKey::from_bytes(&[0xBA; 32]);
-    let fixture = make_signed_advert(
-        &signing_key,
-        [0x41; 32],
-        [0x51; 32],
-        vec![CapabilityTlv {
-            cap_type: CapabilityType::ToriiGateway,
-            payload: Vec::new(),
-        }],
-        false,
-    );
+    let fixture = gateway_advert_fixture(&signing_key, [0x41; 32], [0x51; 32], false);
     let mut advert = fixture.advert.clone();
     advert.body.path_policy.min_guard_weight = 0;
 
@@ -1740,6 +1593,36 @@ fn enable_storage_with_discovery_native_signers(cfg: &mut actual_cfg::Root) {
     );
 }
 
+fn discovery_enabled_config(admission_dir: &TempDir) -> actual_cfg::Root {
+    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
+    cfg.torii.sorafs_discovery.discovery_enabled = true;
+    cfg.torii.sorafs_discovery.admission =
+        Some(test_admission_config(admission_dir.path().to_path_buf()));
+    cfg
+}
+
+fn storage_enabled_config(storage_dir: &TempDir) -> actual_cfg::Root {
+    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
+    enable_storage_with_discovery_native_signers(&mut cfg);
+    cfg.torii.sorafs_storage.data_dir = storage_temp_data_dir(storage_dir);
+    cfg
+}
+
+fn enable_norito_rpc(cfg: &mut actual_cfg::Root) {
+    cfg.torii.transport.norito_rpc.enabled = true;
+    cfg.torii.transport.norito_rpc.stage = actual_cfg::NoritoRpcStage::Ga;
+}
+
+fn alias_storage_config(admission_dir: &TempDir, storage_dir: &TempDir) -> actual_cfg::Root {
+    let mut cfg = discovery_enabled_config(admission_dir);
+    enable_storage_with_discovery_native_signers(&mut cfg);
+    cfg.torii.sorafs_storage.max_parallel_fetches = 1;
+    cfg.torii.sorafs_storage.max_pins = 8;
+    cfg.torii.sorafs_storage.max_capacity_bytes = Bytes(1_048_576);
+    cfg.torii.sorafs_storage.data_dir = storage_temp_data_dir(storage_dir);
+    cfg
+}
+
 fn build_torii_harness(cfg: &actual_cfg::Root) -> ToriiHarness {
     let torii_data_dir = tempdir().expect("temporary Torii data directory");
     let mut cfg = cfg.clone();
@@ -1951,14 +1834,16 @@ fn manifest_request_authority_fixture_uses_checked_ed25519_key_generation() {
     assert_eq!(algorithm, iroha_crypto::Algorithm::Ed25519);
 }
 
-fn manifest_request_fixture<F>(
+enum ManifestShape {
+    Canonical,
+    InvalidChunker,
+}
+
+fn manifest_request_fixture(
     chain_id: &ChainId,
     submitted_epoch: u64,
-    tweak_manifest: F,
-) -> ManifestRequestFixture
-where
-    F: FnOnce(&mut ManifestV1),
-{
+    shape: ManifestShape,
+) -> ManifestRequestFixture {
     let descriptor = sorafs_manifest::chunker_registry::default_descriptor();
     let manifest_policy = PinPolicy {
         min_replicas: 3,
@@ -1977,7 +1862,9 @@ where
         .pin_policy(manifest_policy)
         .build()
         .expect("manifest must build");
-    tweak_manifest(&mut manifest);
+    if matches!(shape, ManifestShape::InvalidChunker) {
+        manifest.chunking.name = "bogus".into();
+    }
     let manifest_payload = manifest.encode().expect("encode canonical manifest");
     let manifest_digest = manifest.digest().expect("manifest digest");
     let manifest_digest_hex = hex::encode(manifest_digest.as_bytes());
@@ -2013,9 +1900,7 @@ fn assert_sorafs_pin_error(body: &[u8], expected_code: &str, expected_message: &
         Some(expected_code),
         "pin registration error must expose the stable code; got {envelope:?}"
     );
-    let message = envelope
-        .get("message")
-        .and_then(json::Value::as_str)
+    let message = json_string_field(&envelope, "message")
         .unwrap_or_else(|| panic!("pin registration error must include a message: {envelope:?}"));
     assert!(
         message.contains(expected_message),
@@ -2025,6 +1910,22 @@ fn assert_sorafs_pin_error(body: &[u8], expected_code: &str, expected_message: &
 
 fn create_manifest_setup(harness: &ToriiHarness, next_height: &mut u64) -> ManifestSetup {
     create_manifest_setup_with_seed(harness, next_height, 0xAB, None, None)
+}
+
+fn block_header_at(harness: &ToriiHarness, height: u64) -> BlockHeader {
+    let prev_hash = harness
+        .state
+        .view()
+        .latest_block()
+        .map(|block| block.hash());
+    BlockHeader::new(
+        NonZeroU64::new(height).expect("block height fits into NonZeroU64"),
+        prev_hash,
+        None,
+        None,
+        height,
+        0,
+    )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2086,19 +1987,7 @@ fn create_manifest_setup_with_seed(
     submit_transaction(harness, register_tx, next_height);
 
     if let Some(timestamp) = status_timestamp_unix {
-        let prev_hash = harness
-            .state
-            .view()
-            .latest_block()
-            .map(|block| block.hash());
-        let header = BlockHeader::new(
-            NonZeroU64::new(*next_height).expect("block height fits into NonZeroU64"),
-            prev_hash,
-            None,
-            None,
-            *next_height,
-            0,
-        );
+        let header = block_header_at(harness, *next_height);
         let mut block = harness.state.block(header);
         let mut tx = block.transaction();
         {
@@ -2192,19 +2081,7 @@ fn ensure_authority_registered(
     }
     drop(view);
 
-    let prev_hash = harness
-        .state
-        .view()
-        .latest_block()
-        .map(|block| block.hash());
-    let header = BlockHeader::new(
-        NonZeroU64::new(*next_height).expect("block height fits into NonZeroU64"),
-        prev_hash,
-        None,
-        None,
-        *next_height,
-        0,
-    );
+    let header = block_header_at(harness, *next_height);
     let mut block = harness.state.block(header);
     let mut tx = block.transaction();
 
@@ -2285,19 +2162,7 @@ fn attach_governance_revocation(
     effective_at_unix: u64,
     next_height: &mut u64,
 ) {
-    let prev_hash = harness
-        .state
-        .view()
-        .latest_block()
-        .map(|block| block.hash());
-    let header = BlockHeader::new(
-        NonZeroU64::new(*next_height).expect("block height fits into NonZeroU64"),
-        prev_hash,
-        None,
-        None,
-        *next_height,
-        0,
-    );
+    let header = block_header_at(harness, *next_height);
     let mut block = harness.state.block(header);
     let mut tx = block.transaction();
     {
@@ -2344,7 +2209,6 @@ fn attach_governance_revocation(
     *next_height += 1;
 }
 
-#[allow(clippy::too_many_arguments)]
 fn bind_alias_with_proof(
     harness: &ToriiHarness,
     setup: &ManifestSetup,
@@ -2352,16 +2216,14 @@ fn bind_alias_with_proof(
     alias_name: &str,
     generated_at_unix: u64,
     expires_at_unix: u64,
-    bound_epoch: u64,
-    expiry_epoch: u64,
     next_height: &mut u64,
 ) {
     let proof = encode_alias_proof_bytes(
         alias_namespace,
         alias_name,
         &setup.manifest_cid,
-        bound_epoch,
-        expiry_epoch,
+        setup.approved_epoch,
+        setup.retention_epoch,
         generated_at_unix,
         expires_at_unix,
     );
@@ -2374,8 +2236,8 @@ fn bind_alias_with_proof(
         binding.clone(),
         setup.manifest_digest,
         setup.authority.account.clone(),
-        bound_epoch,
-        expiry_epoch,
+        setup.approved_epoch,
+        setup.retention_epoch,
     );
 
     let prev_hash = harness
@@ -2414,6 +2276,63 @@ fn bind_alias_with_proof(
     block.commit().expect("commit alias binding block");
 }
 
+async fn get_route_response(app: Router, uri: &'static str) -> axum::response::Response {
+    app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .expect("router responds")
+}
+
+async fn alias_list_response(
+    harness: &ToriiHarness,
+    request_context: &'static str,
+    response_context: &'static str,
+) -> axum::response::Response {
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/sorafs/pin")
+        .header("accept", "application/json")
+        .body(Body::empty())
+        .expect(request_context);
+    harness
+        .app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect(response_context)
+}
+
+async fn response_body_bytes(
+    response: axum::response::Response,
+    context: &'static str,
+) -> axum::body::Bytes {
+    BodyExt::collect(response.into_body())
+        .await
+        .expect(context)
+        .to_bytes()
+}
+
+fn storage_harness_fixture(norito_rpc: bool) -> (TempDir, ToriiHarness) {
+    let temp_dir = tempdir().expect("storage temp dir");
+    let mut cfg = storage_enabled_config(&temp_dir);
+    if norito_rpc {
+        enable_norito_rpc(&mut cfg);
+    }
+    let harness = build_torii_harness(&cfg);
+    (temp_dir, harness)
+}
+
+fn alias_harness_fixture(zero_grace: bool) -> (TempDir, TempDir, ToriiHarness, u64) {
+    let admission_dir = tempdir().expect("admission dir");
+    let storage_dir = tempdir().expect("storage dir");
+    let mut cfg = alias_storage_config(&admission_dir, &storage_dir);
+    if zero_grace {
+        cfg.torii.sorafs_alias_cache.successor_grace = Duration::from_secs(0);
+        cfg.torii.sorafs_alias_cache.governance_grace = Duration::from_secs(0);
+    }
+    let harness = build_torii_harness(&cfg);
+    (admission_dir, storage_dir, harness, 1)
+}
+
 #[tokio::test]
 async fn sorafs_routes_disabled_when_cache_off() {
     let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
@@ -2421,17 +2340,7 @@ async fn sorafs_routes_disabled_when_cache_off() {
     cfg.torii.sorafs_discovery.admission = None;
 
     let harness = build_torii_harness(&cfg);
-    let app = harness.app.clone();
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/v1/sorafs/providers")
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .expect("router responds");
+    let response = get_route_response(harness.app.clone(), "/v1/sorafs/providers").await;
 
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
@@ -2461,43 +2370,19 @@ async fn sorafs_discovery_startup_rejects_empty_trust_set() {
 
 #[tokio::test]
 async fn sorafs_routes_enabled_with_admission_dir() {
-    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
     let temp = tempdir().expect("temp dir");
-    cfg.torii.sorafs_discovery.discovery_enabled = true;
-    cfg.torii.sorafs_discovery.admission = Some(test_admission_config(temp.path().to_path_buf()));
+    let cfg = discovery_enabled_config(&temp);
 
     let harness = build_torii_harness(&cfg);
-    let app = harness.app.clone();
-
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/v1/sorafs/providers")
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .expect("router responds");
+    let response = get_route_response(harness.app.clone(), "/v1/sorafs/providers").await;
 
     assert_eq!(response.status(), StatusCode::OK);
 
-    let body = BodyExt::collect(response.into_body())
-        .await
-        .expect("collect body")
-        .to_bytes();
+    let body = response_body_bytes(response, "collect body").await;
     let payload: json::Value = json::from_slice(&body).expect("valid JSON");
-    assert_eq!(
-        payload
-            .get("count")
-            .and_then(json::Value::as_u64)
-            .expect("count present"),
-        0
-    );
+    assert_eq!(json_u64_field(&payload, "count").expect("count present"), 0);
     assert!(
-        payload
-            .get("providers")
-            .and_then(json::Value::as_array)
+        json_array_field(&payload, "providers")
             .expect("providers array")
             .is_empty()
     );
@@ -2509,17 +2394,7 @@ async fn sorafs_capacity_route_disabled_when_storage_off() {
     cfg.torii.sorafs_storage.enabled = false;
 
     let harness = build_torii_harness(&cfg);
-    let app = harness.app.clone();
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/v1/sorafs/capacity/state")
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .expect("router responds");
+    let response = get_route_response(harness.app.clone(), "/v1/sorafs/capacity/state").await;
 
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
@@ -2560,56 +2435,28 @@ fn storage_enabled_discovery_harness_rejects_missing_explicit_native_signers() {
 
 #[tokio::test]
 async fn sorafs_capacity_route_enabled_when_storage_on() {
-    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    enable_storage_with_discovery_native_signers(&mut cfg);
-    let temp_dir = tempdir().expect("storage temp dir");
-    cfg.torii.sorafs_storage.data_dir = storage_temp_data_dir(&temp_dir);
-
-    let harness = build_torii_harness(&cfg);
-    let app = harness.app.clone();
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/v1/sorafs/capacity/state")
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .expect("router responds");
+    let (_temp_dir, harness) = storage_harness_fixture(false);
+    let response = get_route_response(harness.app.clone(), "/v1/sorafs/capacity/state").await;
 
     assert_eq!(response.status(), StatusCode::OK);
 
-    let body = BodyExt::collect(response.into_body())
-        .await
-        .expect("collect body")
-        .to_bytes();
+    let body = response_body_bytes(response, "collect body").await;
     let payload: json::Value = json::from_slice(&body).expect("valid JSON");
     assert_eq!(
-        payload
-            .get("declaration_count")
-            .and_then(json::Value::as_u64)
-            .expect("declaration_count present"),
+        json_u64_field(&payload, "declaration_count").expect("declaration_count present"),
         0
     );
     assert!(
-        payload
-            .get("declarations")
-            .and_then(json::Value::as_array)
+        json_array_field(&payload, "declarations")
             .expect("declarations array")
             .is_empty()
     );
     assert_eq!(
-        payload
-            .get("ledger_count")
-            .and_then(json::Value::as_u64)
-            .expect("ledger_count present"),
+        json_u64_field(&payload, "ledger_count").expect("ledger_count present"),
         0
     );
     assert!(
-        payload
-            .get("fee_ledger")
-            .and_then(json::Value::as_array)
+        json_array_field(&payload, "fee_ledger")
             .expect("fee_ledger array")
             .is_empty()
     );
@@ -2617,12 +2464,7 @@ async fn sorafs_capacity_route_enabled_when_storage_on() {
 
 #[tokio::test]
 async fn retired_storage_ingest_route_is_not_mounted() {
-    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    enable_storage_with_discovery_native_signers(&mut cfg);
-    let temp_dir = tempdir().expect("storage temp dir");
-    cfg.torii.sorafs_storage.data_dir = storage_temp_data_dir(&temp_dir);
-
-    let harness = build_torii_harness(&cfg);
+    let (_temp_dir, harness) = storage_harness_fixture(false);
     let response = harness
         .app
         .clone()
@@ -2652,10 +2494,7 @@ async fn retired_storage_ingest_route_is_not_mounted() {
         )
         .await
         .expect("storage state response");
-    let state_bytes = BodyExt::collect(state_response.into_body())
-        .await
-        .expect("collect storage state")
-        .to_bytes();
+    let state_bytes = response_body_bytes(state_response, "collect storage state").await;
     let state: StorageStateResponseDto =
         json::from_slice(&state_bytes).expect("decode storage state");
     assert_eq!(state.bytes_used, 0);
@@ -2678,32 +2517,100 @@ fn pin_register_http_request(body: Vec<u8>, content_type: &'static str) -> Reque
     request
 }
 
+async fn pin_register_response(
+    app: &Router,
+    body: Vec<u8>,
+    content_type: &'static str,
+) -> axum::response::Response {
+    app.clone()
+        .oneshot(pin_register_http_request(body, content_type))
+        .await
+        .expect("router responds")
+}
+
+struct ManifestRouteResponse {
+    status: StatusCode,
+    headers: HeaderMap,
+    body_bytes: axum::body::Bytes,
+}
+
+fn cache_control_header(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(CACHE_CONTROL)
+        .and_then(|value| value.to_str().ok())
+}
+
+fn proof_status_header(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("sora-proof-status")
+        .and_then(|value| value.to_str().ok())
+}
+
+fn warning_header(headers: &HeaderMap) -> Option<&str> {
+    headers.get(WARNING).and_then(|value| value.to_str().ok())
+}
+
+fn retry_after_header(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+}
+
+fn age_header(headers: &HeaderMap) -> u64 {
+    headers
+        .get(AGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .expect("age header present")
+}
+
+fn expect_manifest_route_status(
+    response: ManifestRouteResponse,
+    expected: StatusCode,
+) -> (HeaderMap, axum::body::Bytes) {
+    let body_text = String::from_utf8_lossy(&response.body_bytes);
+    assert_eq!(response.status, expected, "body={body_text}");
+    (response.headers, response.body_bytes)
+}
+
+async fn manifest_route_response(
+    harness: &ToriiHarness,
+    manifest_digest_hex: &str,
+) -> ManifestRouteResponse {
+    let request = Request::builder()
+        .method("GET")
+        .uri(format!("/v1/sorafs/pin/{manifest_digest_hex}"))
+        .header("x-sorafs-manifest-envelope", "dummy-envelope")
+        .body(Body::empty())
+        .expect("build request");
+    let response = harness
+        .app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("manifest response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body_bytes = response_body_bytes(response, "collect body").await;
+    ManifestRouteResponse {
+        status,
+        headers,
+        body_bytes,
+    }
+}
+
 #[tokio::test]
 async fn sorafs_pin_register_route_accepts_caller_signed_transaction() {
-    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    cfg.torii.transport.norito_rpc.enabled = true;
-    cfg.torii.transport.norito_rpc.stage = actual_cfg::NoritoRpcStage::Ga;
-    enable_storage_with_discovery_native_signers(&mut cfg);
-    let temp_dir = tempdir().expect("storage temp dir");
-    cfg.torii.sorafs_storage.data_dir = storage_temp_data_dir(&temp_dir);
-    let harness = build_torii_harness(&cfg);
-    let fixture = manifest_request_fixture(harness.chain_id.as_ref(), 7, |_| {});
+    let (_temp_dir, harness) = storage_harness_fixture(true);
+    let fixture = manifest_request_fixture(harness.chain_id.as_ref(), 7, ManifestShape::Canonical);
     let mut next_height = 1;
     ensure_authority_registered(&harness, &fixture.authority, &mut next_height);
 
     let submitted_hash = fixture.transaction.hash();
     let body = norito::json::to_vec(&fixture.transaction).expect("serialize signed transaction");
-    let response = harness
-        .app
-        .clone()
-        .oneshot(pin_register_http_request(body, "application/json"))
-        .await
-        .expect("router responds");
+    let response = pin_register_response(&harness.app, body, "application/json").await;
     let status = response.status();
-    let bytes = BodyExt::collect(response.into_body())
-        .await
-        .expect("collect response body")
-        .to_bytes();
+    let bytes = response_body_bytes(response, "collect response body").await;
     assert!(
         status == StatusCode::ACCEPTED,
         "pin register route failed: {status} body={}",
@@ -2711,19 +2618,14 @@ async fn sorafs_pin_register_route_accepts_caller_signed_transaction() {
     );
     let value: json::Value = json::from_slice(&bytes).expect("decode response");
     assert_eq!(
-        value
-            .get("manifest_digest_hex")
-            .and_then(json::Value::as_str),
+        json_string_field(&value, "manifest_digest_hex"),
         Some(fixture.manifest_digest_hex.as_str())
     );
     assert_eq!(
-        value.get("tx_hash_hex").and_then(json::Value::as_str),
+        json_string_field(&value, "tx_hash_hex"),
         Some(hex::encode(submitted_hash.as_ref()).as_str())
     );
-    assert_eq!(
-        value.get("status").and_then(json::Value::as_str),
-        Some("submitted")
-    );
+    assert_eq!(json_string_field(&value, "status"), Some("submitted"));
     assert_eq!(
         value.as_object().map(|object| object.len()),
         Some(3),
@@ -2747,31 +2649,19 @@ async fn sorafs_pin_register_route_accepts_caller_signed_transaction() {
 
 #[tokio::test]
 async fn sorafs_pin_register_route_accepts_versioned_norito_transaction() {
-    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    cfg.torii.transport.norito_rpc.enabled = true;
-    cfg.torii.transport.norito_rpc.stage = actual_cfg::NoritoRpcStage::Ga;
-    enable_storage_with_discovery_native_signers(&mut cfg);
-    let temp_dir = tempdir().expect("storage temp dir");
-    cfg.torii.sorafs_storage.data_dir = storage_temp_data_dir(&temp_dir);
-    let harness = build_torii_harness(&cfg);
-    let fixture = manifest_request_fixture(harness.chain_id.as_ref(), 8, |_| {});
+    let (_temp_dir, harness) = storage_harness_fixture(true);
+    let fixture = manifest_request_fixture(harness.chain_id.as_ref(), 8, ManifestShape::Canonical);
     let mut next_height = 1;
     ensure_authority_registered(&harness, &fixture.authority, &mut next_height);
 
-    let response = harness
-        .app
-        .clone()
-        .oneshot(pin_register_http_request(
-            fixture.transaction.encode_versioned(),
-            "application/x-norito",
-        ))
-        .await
-        .expect("router responds");
+    let response = pin_register_response(
+        &harness.app,
+        fixture.transaction.encode_versioned(),
+        "application/x-norito",
+    )
+    .await;
     let status = response.status();
-    let body = BodyExt::collect(response.into_body())
-        .await
-        .expect("collect body")
-        .to_bytes();
+    let body = response_body_bytes(response, "collect body").await;
     assert!(
         status == StatusCode::ACCEPTED,
         "pin register Norito transaction failed: {status} body={}",
@@ -2781,29 +2671,18 @@ async fn sorafs_pin_register_route_accepts_versioned_norito_transaction() {
 
 #[tokio::test]
 async fn sorafs_pin_register_validates_signed_manifest_bytes() {
-    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    enable_storage_with_discovery_native_signers(&mut cfg);
-    let temp_dir = tempdir().expect("storage temp dir");
-    cfg.torii.sorafs_storage.data_dir = storage_temp_data_dir(&temp_dir);
-    let harness = build_torii_harness(&cfg);
-    let fixture = manifest_request_fixture(harness.chain_id.as_ref(), 9, |manifest| {
-        manifest.chunking.name = "bogus".into();
-    });
+    let (_temp_dir, harness) = storage_harness_fixture(false);
+    let fixture =
+        manifest_request_fixture(harness.chain_id.as_ref(), 9, ManifestShape::InvalidChunker);
 
-    let response = harness
-        .app
-        .clone()
-        .oneshot(pin_register_http_request(
-            norito::json::to_vec(&fixture.transaction).expect("serialize signed transaction"),
-            "application/json",
-        ))
-        .await
-        .expect("router responds");
+    let response = pin_register_response(
+        &harness.app,
+        norito::json::to_vec(&fixture.transaction).expect("serialize signed transaction"),
+        "application/json",
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body = BodyExt::collect(response.into_body())
-        .await
-        .expect("collect body")
-        .to_bytes();
+    let body = response_body_bytes(response, "collect body").await;
     assert_sorafs_pin_error(
         &body,
         "sorafs_pin_manifest_payload_invalid",
@@ -2813,12 +2692,8 @@ async fn sorafs_pin_register_validates_signed_manifest_bytes() {
 
 #[tokio::test]
 async fn sorafs_pin_register_rejects_secret_bearing_legacy_body() {
-    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    enable_storage_with_discovery_native_signers(&mut cfg);
-    let temp_dir = tempdir().expect("storage temp dir");
-    cfg.torii.sorafs_storage.data_dir = storage_temp_data_dir(&temp_dir);
-    let harness = build_torii_harness(&cfg);
-    let fixture = manifest_request_fixture(harness.chain_id.as_ref(), 6, |_| {});
+    let (_temp_dir, harness) = storage_harness_fixture(false);
+    let fixture = manifest_request_fixture(harness.chain_id.as_ref(), 6, ManifestShape::Canonical);
     let legacy = norito::json!({
         "authority": (fixture.authority.account.to_string()),
         "private_key": "[redacted]",
@@ -2826,15 +2701,12 @@ async fn sorafs_pin_register_rejects_secret_bearing_legacy_body() {
         "submitted_epoch": 6_u64
     });
 
-    let response = harness
-        .app
-        .clone()
-        .oneshot(pin_register_http_request(
-            norito::json::to_vec(&legacy).expect("serialize retired body"),
-            "application/json",
-        ))
-        .await
-        .expect("router responds");
+    let response = pin_register_response(
+        &harness.app,
+        norito::json::to_vec(&legacy).expect("serialize retired body"),
+        "application/json",
+    )
+    .await;
     assert_eq!(
         response.status(),
         StatusCode::BAD_REQUEST,
@@ -2844,13 +2716,9 @@ async fn sorafs_pin_register_rejects_secret_bearing_legacy_body() {
 
 #[tokio::test]
 async fn sorafs_pin_register_rejects_wrong_shape_chain_and_signature() {
-    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    enable_storage_with_discovery_native_signers(&mut cfg);
-    let temp_dir = tempdir().expect("storage temp dir");
-    cfg.torii.sorafs_storage.data_dir = storage_temp_data_dir(&temp_dir);
-    let harness = build_torii_harness(&cfg);
+    let (_temp_dir, harness) = storage_harness_fixture(false);
 
-    let fixture = manifest_request_fixture(harness.chain_id.as_ref(), 6, |_| {});
+    let fixture = manifest_request_fixture(harness.chain_id.as_ref(), 6, ManifestShape::Canonical);
     let two_instructions = TransactionBuilder::new(
         harness.chain_id.as_ref().clone(),
         fixture.authority.account.clone(),
@@ -2861,20 +2729,14 @@ async fn sorafs_pin_register_rejects_wrong_shape_chain_and_signature() {
         RegisterPinManifest::new(fixture.manifest_payload.clone(), 6, None, None),
     ])
     .sign(&fixture.authority.private_key.0);
-    let response = harness
-        .app
-        .clone()
-        .oneshot(pin_register_http_request(
-            norito::json::to_vec(&two_instructions).expect("serialize two-instruction transaction"),
-            "application/json",
-        ))
-        .await
-        .expect("router responds");
+    let response = pin_register_response(
+        &harness.app,
+        norito::json::to_vec(&two_instructions).expect("serialize two-instruction transaction"),
+        "application/json",
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body = BodyExt::collect(response.into_body())
-        .await
-        .expect("collect shape error")
-        .to_bytes();
+    let body = response_body_bytes(response, "collect shape error").await;
     assert_sorafs_pin_error(
         &body,
         "sorafs_pin_transaction_instruction_count_invalid",
@@ -2882,60 +2744,40 @@ async fn sorafs_pin_register_rejects_wrong_shape_chain_and_signature() {
     );
 
     let wrong_chain: ChainId = "wrong-chain".parse().expect("chain id");
-    let wrong_chain_fixture = manifest_request_fixture(&wrong_chain, 6, |_| {});
-    let response = harness
-        .app
-        .clone()
-        .oneshot(pin_register_http_request(
-            norito::json::to_vec(&wrong_chain_fixture.transaction)
-                .expect("serialize wrong-chain transaction"),
-            "application/json",
-        ))
-        .await
-        .expect("router responds");
+    let wrong_chain_fixture = manifest_request_fixture(&wrong_chain, 6, ManifestShape::Canonical);
+    let response = pin_register_response(
+        &harness.app,
+        norito::json::to_vec(&wrong_chain_fixture.transaction)
+            .expect("serialize wrong-chain transaction"),
+        "application/json",
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
-    let fixture = manifest_request_fixture(harness.chain_id.as_ref(), 6, |_| {});
+    let fixture = manifest_request_fixture(harness.chain_id.as_ref(), 6, ManifestShape::Canonical);
     let tamper_key = checked_manifest_request_authority_fixture();
     let tampered = fixture
         .transaction
         .with_authority(dm::AccountId::new(tamper_key.public_key().clone()));
-    let response = harness
-        .app
-        .clone()
-        .oneshot(pin_register_http_request(
-            norito::json::to_vec(&tampered).expect("serialize tampered transaction"),
-            "application/json",
-        ))
-        .await
-        .expect("router responds");
+    let response = pin_register_response(
+        &harness.app,
+        norito::json::to_vec(&tampered).expect("serialize tampered transaction"),
+        "application/json",
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
 async fn sorafs_pin_register_rejects_invalid_encoded_bodies() {
-    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    cfg.torii.transport.norito_rpc.enabled = true;
-    cfg.torii.transport.norito_rpc.stage = actual_cfg::NoritoRpcStage::Ga;
-    enable_storage_with_discovery_native_signers(&mut cfg);
-    let temp_dir = tempdir().expect("storage temp dir");
-    cfg.torii.sorafs_storage.data_dir = storage_temp_data_dir(&temp_dir);
-    let app = build_torii_harness(&cfg).app;
+    let (_temp_dir, harness) = storage_harness_fixture(true);
+    let app = harness.app;
 
-    let invalid_json = app
-        .clone()
-        .oneshot(pin_register_http_request(b"{".to_vec(), "application/json"))
-        .await
-        .expect("router responds");
+    let invalid_json = pin_register_response(&app, b"{".to_vec(), "application/json").await;
     assert_eq!(invalid_json.status(), StatusCode::BAD_REQUEST);
 
-    let invalid_norito = app
-        .oneshot(pin_register_http_request(
-            vec![0xFF, 0x00, 0x01, 0x02],
-            "application/x-norito",
-        ))
-        .await
-        .expect("router responds");
+    let invalid_norito =
+        pin_register_response(&app, vec![0xFF, 0x00, 0x01, 0x02], "application/x-norito").await;
     assert_eq!(invalid_norito.status(), StatusCode::BAD_REQUEST);
 }
 
@@ -2946,20 +2788,7 @@ async fn sorafs_pin_manifest_returns_ok_with_fresh_alias_cache_headers() {
         eprintln!("skipping alias cache headers test (SORAFS_TORII_SKIP_INGEST_TESTS=1)");
         return;
     }
-    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    cfg.torii.sorafs_discovery.discovery_enabled = true;
-    let admission_dir = tempdir().expect("admission dir");
-    cfg.torii.sorafs_discovery.admission =
-        Some(test_admission_config(admission_dir.path().to_path_buf()));
-    enable_storage_with_discovery_native_signers(&mut cfg);
-    cfg.torii.sorafs_storage.max_parallel_fetches = 1;
-    cfg.torii.sorafs_storage.max_pins = 8;
-    cfg.torii.sorafs_storage.max_capacity_bytes = Bytes(1_048_576);
-    let storage_dir = tempdir().expect("storage dir");
-    cfg.torii.sorafs_storage.data_dir = storage_temp_data_dir(&storage_dir);
-
-    let harness = build_torii_harness(&cfg);
-    let mut next_height = 1;
+    let (_admission_dir, _storage_dir, harness, mut next_height) = alias_harness_fixture(false);
     let setup = create_manifest_setup(&harness, &mut next_height);
 
     let positive_ttl = harness.alias_policy.positive_ttl_secs();
@@ -2980,54 +2809,25 @@ async fn sorafs_pin_manifest_returns_ok_with_fresh_alias_cache_headers() {
         "sora",
         generated_at,
         expires_at,
-        setup.approved_epoch,
-        setup.retention_epoch,
         &mut next_height,
     );
 
-    let request = Request::builder()
-        .method("GET")
-        .uri(format!("/v1/sorafs/pin/{}", setup.manifest_digest_hex))
-        .header("x-sorafs-manifest-envelope", "dummy-envelope")
-        .body(Body::empty())
-        .expect("build request");
-    let response = harness
-        .app
-        .clone()
-        .oneshot(request)
-        .await
-        .expect("manifest response");
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body_bytes = BodyExt::collect(response.into_body())
-        .await
-        .expect("collect body")
-        .to_bytes();
-    let body_text = String::from_utf8_lossy(&body_bytes);
+    let response = manifest_route_response(&harness, &setup.manifest_digest_hex).await;
+    let (headers, body_bytes) = expect_manifest_route_status(response, StatusCode::OK);
 
-    assert_eq!(status, StatusCode::OK, "body={body_text}");
-
-    let cache_control = headers
-        .get(CACHE_CONTROL)
-        .and_then(|value| value.to_str().ok());
+    let cache_control = cache_control_header(&headers);
     let expected_cache = format!("max-age={positive_ttl}, stale-while-revalidate={refresh_window}");
     assert_eq!(cache_control, Some(expected_cache.as_str()));
 
-    let proof_status = headers
-        .get("sora-proof-status")
-        .and_then(|value| value.to_str().ok());
+    let proof_status = proof_status_header(&headers);
     assert_eq!(proof_status, Some("fresh"));
 
     assert!(
-        headers.get(WARNING).is_none(),
+        warning_header(&headers).is_none(),
         "fresh responses must not emit warning headers"
     );
 
-    let age = headers
-        .get(AGE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .expect("age header present");
+    let age = age_header(&headers);
     assert!(
         age >= fresh_age.saturating_sub(2),
         "age should reflect recent proof ({age} vs {fresh_age})"
@@ -3050,33 +2850,21 @@ async fn sorafs_pin_manifest_returns_ok_with_fresh_alias_cache_headers() {
     );
 
     let body: json::Value = json::from_slice(&body_bytes).expect("parse response body");
-    let aliases = body
-        .get("aliases")
-        .and_then(json::Value::as_array)
-        .expect("aliases array present");
+    let aliases = json_array_field(&body, "aliases").expect("aliases array present");
     let alias_entry = aliases.first().expect("alias entry present");
+    assert_eq!(json_string_field(alias_entry, "cache_state"), Some("fresh"));
     assert_eq!(
-        alias_entry.get("cache_state").and_then(json::Value::as_str),
-        Some("fresh")
-    );
-    assert_eq!(
-        alias_entry
-            .get("policy_positive_ttl_secs")
-            .and_then(json::Value::as_u64),
+        json_u64_field(alias_entry, "policy_positive_ttl_secs"),
         Some(positive_ttl)
     );
     let cache_eval = alias_entry
         .get("cache_evaluation")
         .expect("cache evaluation present");
-    let ttl_unix = cache_eval
-        .get("ttl_expires_at_unix")
-        .and_then(json::Value::as_u64)
-        .expect("ttl_expires_at_unix present");
+    let ttl_unix =
+        json_u64_field(cache_eval, "ttl_expires_at_unix").expect("ttl_expires_at_unix present");
     assert_eq!(ttl_unix, expires_at);
-    let ttl_iso = cache_eval
-        .get("ttl_expires_at")
-        .and_then(json::Value::as_str)
-        .expect("ttl_expires_at string present");
+    let ttl_iso =
+        json_string_field(cache_eval, "ttl_expires_at").expect("ttl_expires_at string present");
     let expected_ttl_iso = format_rfc3339(UNIX_EPOCH + Duration::from_secs(expires_at)).to_string();
     assert_eq!(ttl_iso, expected_ttl_iso);
     assert!(
@@ -3090,23 +2878,17 @@ async fn sorafs_pin_manifest_returns_ok_with_fresh_alias_cache_headers() {
         .get("lineage")
         .expect("manifest lineage present");
     assert_eq!(
-        lineage.get("head_hex").and_then(json::Value::as_str),
+        json_string_field(lineage, "head_hex"),
         Some(setup.manifest_digest_hex.as_str())
     );
-    assert_eq!(
-        lineage.get("is_head").and_then(json::Value::as_bool),
-        Some(true)
-    );
+    assert_eq!(json_bool_field(lineage, "is_head"), Some(true));
     assert!(
         lineage
             .get("superseded_by")
             .is_some_and(json::Value::is_null)
     );
     assert!(
-        manifest_entry
-            .get("governance_refs")
-            .and_then(json::Value::as_array)
-            .is_some_and(Vec::is_empty),
+        json_array_field(manifest_entry, "governance_refs").is_some_and(Vec::is_empty),
         "fresh manifest should not expose governance references"
     );
 }
@@ -3118,20 +2900,7 @@ async fn sorafs_pin_manifest_reports_refresh_window_alias_headers() {
         eprintln!("skipping alias refresh window test (SORAFS_TORII_SKIP_INGEST_TESTS=1)");
         return;
     }
-    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    cfg.torii.sorafs_discovery.discovery_enabled = true;
-    let admission_dir = tempdir().expect("admission dir");
-    cfg.torii.sorafs_discovery.admission =
-        Some(test_admission_config(admission_dir.path().to_path_buf()));
-    enable_storage_with_discovery_native_signers(&mut cfg);
-    cfg.torii.sorafs_storage.max_parallel_fetches = 1;
-    cfg.torii.sorafs_storage.max_pins = 8;
-    cfg.torii.sorafs_storage.max_capacity_bytes = Bytes(1_048_576);
-    let storage_dir = tempdir().expect("storage dir");
-    cfg.torii.sorafs_storage.data_dir = storage_temp_data_dir(&storage_dir);
-
-    let harness = build_torii_harness(&cfg);
-    let mut next_height = 1;
+    let (_admission_dir, _storage_dir, harness, mut next_height) = alias_harness_fixture(false);
     let setup = create_manifest_setup(&harness, &mut next_height);
 
     let positive_ttl = harness.alias_policy.positive_ttl_secs();
@@ -3160,58 +2929,26 @@ async fn sorafs_pin_manifest_reports_refresh_window_alias_headers() {
         "sora",
         generated_at,
         expires_at,
-        setup.approved_epoch,
-        setup.retention_epoch,
         &mut next_height,
     );
 
-    let request = Request::builder()
-        .method("GET")
-        .uri(format!("/v1/sorafs/pin/{}", setup.manifest_digest_hex))
-        .header("x-sorafs-manifest-envelope", "dummy-envelope")
-        .body(Body::empty())
-        .expect("build request");
-    let response = harness
-        .app
-        .clone()
-        .oneshot(request)
-        .await
-        .expect("manifest response");
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body_bytes = BodyExt::collect(response.into_body())
-        .await
-        .expect("collect body")
-        .to_bytes();
-    let body_text = String::from_utf8_lossy(&body_bytes);
+    let response = manifest_route_response(&harness, &setup.manifest_digest_hex).await;
+    let (headers, body_bytes) = expect_manifest_route_status(response, StatusCode::OK);
 
-    assert_eq!(status, StatusCode::OK, "body={body_text}");
-
-    let cache_control = headers
-        .get(CACHE_CONTROL)
-        .and_then(|value| value.to_str().ok());
+    let cache_control = cache_control_header(&headers);
     let expected_cache = format!("max-age={positive_ttl}, stale-while-revalidate={refresh_window}");
     assert_eq!(cache_control, Some(expected_cache.as_str()));
 
-    let proof_status = headers
-        .get("sora-proof-status")
-        .and_then(|value| value.to_str().ok());
+    let proof_status = proof_status_header(&headers);
     assert_eq!(proof_status, Some("refresh"));
 
-    let warning = headers
-        .get(WARNING)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
+    let warning = warning_header(&headers).unwrap_or_default();
     assert!(
         warning.contains("alias proof refresh in-flight"),
         "refresh-window responses must emit refresh warning (got {warning})"
     );
 
-    let age = headers
-        .get(AGE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .expect("age header present");
+    let age = age_header(&headers);
     let refresh_threshold = positive_ttl.saturating_sub(refresh_window);
     assert!(
         age >= refresh_threshold,
@@ -3228,19 +2965,14 @@ async fn sorafs_pin_manifest_reports_refresh_window_alias_headers() {
     assert_eq!(alias_label, Some("docs-refresh/sora"));
 
     let body: json::Value = json::from_slice(&body_bytes).expect("parse response body");
-    let aliases = body
-        .get("aliases")
-        .and_then(json::Value::as_array)
-        .expect("aliases array present");
+    let aliases = json_array_field(&body, "aliases").expect("aliases array present");
     let alias_entry = aliases.first().expect("alias entry present");
     assert_eq!(
-        alias_entry.get("cache_state").and_then(json::Value::as_str),
+        json_string_field(alias_entry, "cache_state"),
         Some("refresh")
     );
     assert_eq!(
-        alias_entry
-            .get("policy_refresh_window_secs")
-            .and_then(json::Value::as_u64),
+        json_u64_field(alias_entry, "policy_refresh_window_secs"),
         Some(refresh_window)
     );
 }
@@ -3252,20 +2984,7 @@ async fn sorafs_pin_manifest_returns_service_unavailable_for_stale_alias() {
         eprintln!("skipping stale alias test (SORAFS_TORII_SKIP_INGEST_TESTS=1)");
         return;
     }
-    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    cfg.torii.sorafs_discovery.discovery_enabled = true;
-    let admission_dir = tempdir().expect("admission dir");
-    cfg.torii.sorafs_discovery.admission =
-        Some(test_admission_config(admission_dir.path().to_path_buf()));
-    enable_storage_with_discovery_native_signers(&mut cfg);
-    cfg.torii.sorafs_storage.max_parallel_fetches = 1;
-    cfg.torii.sorafs_storage.max_pins = 8;
-    cfg.torii.sorafs_storage.max_capacity_bytes = Bytes(1_048_576);
-    let storage_dir = tempdir().expect("storage dir");
-    cfg.torii.sorafs_storage.data_dir = storage_temp_data_dir(&storage_dir);
-
-    let harness = build_torii_harness(&cfg);
-    let mut next_height = 1;
+    let (_admission_dir, _storage_dir, harness, mut next_height) = alias_harness_fixture(false);
     let setup = create_manifest_setup(&harness, &mut next_height);
 
     let positive_ttl = harness.alias_policy.positive_ttl_secs();
@@ -3281,101 +3000,52 @@ async fn sorafs_pin_manifest_returns_service_unavailable_for_stale_alias() {
         "sora",
         generated_at,
         expires_at,
-        setup.approved_epoch,
-        setup.retention_epoch,
         &mut next_height,
     );
 
-    let list_request = Request::builder()
-        .method("GET")
-        .uri("/v1/sorafs/pin")
-        .header("accept", "application/json")
-        .body(Body::empty())
-        .expect("build list request");
-    let list_response = harness
-        .app
-        .clone()
-        .oneshot(list_request)
-        .await
-        .expect("list response");
+    let list_response = alias_list_response(&harness, "build list request", "list response").await;
     println!("LIST STATUS {:?}", list_response.status());
-    let list_body = BodyExt::collect(list_response.into_body())
-        .await
-        .expect("collect list body")
-        .to_bytes();
+    let list_body = response_body_bytes(list_response, "collect list body").await;
     println!("LIST BODY {}", String::from_utf8_lossy(&list_body));
 
-    let request = Request::builder()
-        .method("GET")
-        .uri(format!("/v1/sorafs/pin/{}", setup.manifest_digest_hex))
-        .header("x-sorafs-manifest-envelope", "dummy-envelope")
-        .body(Body::empty())
-        .expect("build request");
-    let response = harness
-        .app
-        .clone()
-        .oneshot(request)
-        .await
-        .expect("manifest response");
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body_bytes = BodyExt::collect(response.into_body())
-        .await
-        .expect("collect body")
-        .to_bytes();
-    let body_text = String::from_utf8_lossy(&body_bytes);
+    let response = manifest_route_response(&harness, &setup.manifest_digest_hex).await;
+    let (headers, body_bytes) =
+        expect_manifest_route_status(response, StatusCode::SERVICE_UNAVAILABLE);
 
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body={body_text}");
-
-    let proof_status = headers
-        .get("sora-proof-status")
-        .and_then(|value| value.to_str().ok());
+    let proof_status = proof_status_header(&headers);
     assert_eq!(proof_status, Some("expired"));
 
-    let age = headers
-        .get(AGE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .expect("age header present");
+    let age = age_header(&headers);
     assert!(
         age >= positive_ttl,
         "age header should reflect stale proof (age={age}, ttl={positive_ttl})"
     );
 
     let retry_after_expected = refresh_window.to_string();
-    let retry_after = headers
-        .get(RETRY_AFTER)
-        .and_then(|value| value.to_str().ok());
+    let retry_after = retry_after_header(&headers);
     assert_eq!(retry_after, Some(retry_after_expected.as_str()));
 
-    let warning = headers
-        .get(WARNING)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
+    let warning = warning_header(&headers).unwrap_or_default();
     assert!(
         warning.contains("alias proof stale"),
         "warning header should mention stale proof: {warning}"
     );
 
-    let cache_control = headers
-        .get(CACHE_CONTROL)
-        .and_then(|value| value.to_str().ok());
+    let cache_control = cache_control_header(&headers);
     assert_eq!(cache_control, Some("no-store"));
 
     let body: json::Value = json::from_slice(&body_bytes).expect("parse response body");
     assert_eq!(
-        body.get("cache_state").and_then(json::Value::as_str),
+        json_string_field(&body, "cache_state"),
         Some("expired"),
         "manifest response should report expired alias cache_state"
     );
     assert_eq!(
-        body.get("error").and_then(json::Value::as_str),
+        json_string_field(&body, "error"),
         Some("alias proof stale; refresh required")
     );
     assert!(
-        body.get("proof_expires_in_seconds")
-            .and_then(json::Value::as_u64)
-            .is_some(),
+        json_u64_field(&body, "proof_expires_in_seconds").is_some(),
         "stale response should report remaining expiry window"
     );
 }
@@ -3386,20 +3056,7 @@ async fn sorafs_pin_manifest_returns_precondition_failed_for_expired_alias() {
         eprintln!("skipping expired alias test (SORAFS_TORII_SKIP_INGEST_TESTS=1)");
         return;
     }
-    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    cfg.torii.sorafs_discovery.discovery_enabled = true;
-    let admission_dir = tempdir().expect("admission dir");
-    cfg.torii.sorafs_discovery.admission =
-        Some(test_admission_config(admission_dir.path().to_path_buf()));
-    enable_storage_with_discovery_native_signers(&mut cfg);
-    cfg.torii.sorafs_storage.max_parallel_fetches = 1;
-    cfg.torii.sorafs_storage.max_pins = 8;
-    cfg.torii.sorafs_storage.max_capacity_bytes = Bytes(1_048_576);
-    let storage_dir = tempdir().expect("storage dir");
-    cfg.torii.sorafs_storage.data_dir = storage_temp_data_dir(&storage_dir);
-
-    let harness = build_torii_harness(&cfg);
-    let mut next_height = 1;
+    let (_admission_dir, _storage_dir, harness, mut next_height) = alias_harness_fixture(false);
     let setup = create_manifest_setup(&harness, &mut next_height);
 
     let hard_expiry = harness.alias_policy.hard_expiry_secs();
@@ -3414,73 +3071,42 @@ async fn sorafs_pin_manifest_returns_precondition_failed_for_expired_alias() {
         "sora",
         generated_at,
         expires_at,
-        setup.approved_epoch,
-        setup.retention_epoch,
         &mut next_height,
     );
 
-    let request = Request::builder()
-        .method("GET")
-        .uri(format!("/v1/sorafs/pin/{}", setup.manifest_digest_hex))
-        .header("x-sorafs-manifest-envelope", "dummy-envelope")
-        .body(Body::empty())
-        .expect("build request");
-    let response = harness
-        .app
-        .clone()
-        .oneshot(request)
-        .await
-        .expect("manifest response");
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body_bytes = BodyExt::collect(response.into_body())
-        .await
-        .expect("collect body")
-        .to_bytes();
-    let body_text = String::from_utf8_lossy(&body_bytes);
-
-    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "body={body_text}");
+    let response = manifest_route_response(&harness, &setup.manifest_digest_hex).await;
+    let (headers, body_bytes) =
+        expect_manifest_route_status(response, StatusCode::PRECONDITION_FAILED);
     assert!(
-        headers.get(RETRY_AFTER).is_none(),
+        retry_after_header(&headers).is_none(),
         "hard-expired responses must not include Retry-After"
     );
 
-    let proof_status = headers
-        .get("sora-proof-status")
-        .and_then(|value| value.to_str().ok());
+    let proof_status = proof_status_header(&headers);
     assert_eq!(proof_status, Some("hard-expired"));
 
-    let age = headers
-        .get(AGE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .expect("age header present");
+    let age = age_header(&headers);
     assert!(
         age >= hard_expiry,
         "age header should reflect hard-expired proof (age={age}, hard_expiry={hard_expiry})"
     );
 
-    let warning = headers
-        .get(WARNING)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
+    let warning = warning_header(&headers).unwrap_or_default();
     assert!(
         warning.contains("alias proof expired"),
         "warning header should mention expired proof: {warning}"
     );
 
-    let cache_control = headers
-        .get(CACHE_CONTROL)
-        .and_then(|value| value.to_str().ok());
+    let cache_control = cache_control_header(&headers);
     assert_eq!(cache_control, Some("no-store"));
 
     let body: json::Value = json::from_slice(&body_bytes).expect("parse response body");
     assert_eq!(
-        body.get("cache_state").and_then(json::Value::as_str),
+        json_string_field(&body, "cache_state"),
         Some("hard-expired")
     );
     assert_eq!(
-        body.get("error").and_then(json::Value::as_str),
+        json_string_field(&body, "error"),
         Some("alias proof expired; refresh required")
     );
     assert!(
@@ -3495,22 +3121,7 @@ async fn sorafs_pin_manifest_returns_gone_for_revoked_alias() {
         eprintln!("skipping revoked alias test (SORAFS_TORII_SKIP_INGEST_TESTS=1)");
         return;
     }
-    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    cfg.torii.sorafs_discovery.discovery_enabled = true;
-    let admission_dir = tempdir().expect("admission dir");
-    cfg.torii.sorafs_discovery.admission =
-        Some(test_admission_config(admission_dir.path().to_path_buf()));
-    enable_storage_with_discovery_native_signers(&mut cfg);
-    cfg.torii.sorafs_storage.max_parallel_fetches = 1;
-    cfg.torii.sorafs_storage.max_pins = 8;
-    cfg.torii.sorafs_storage.max_capacity_bytes = Bytes(1_048_576);
-    let storage_dir = tempdir().expect("storage dir");
-    cfg.torii.sorafs_storage.data_dir = storage_temp_data_dir(&storage_dir);
-    cfg.torii.sorafs_alias_cache.successor_grace = Duration::from_secs(0);
-    cfg.torii.sorafs_alias_cache.governance_grace = Duration::from_secs(0);
-
-    let harness = build_torii_harness(&cfg);
-    let mut next_height = 1;
+    let (_admission_dir, _storage_dir, harness, mut next_height) = alias_harness_fixture(true);
     let setup = create_manifest_setup(&harness, &mut next_height);
 
     let now = unix_now_secs();
@@ -3521,8 +3132,6 @@ async fn sorafs_pin_manifest_returns_gone_for_revoked_alias() {
         "gamma",
         now.saturating_sub(60),
         now + 900,
-        setup.approved_epoch,
-        setup.retention_epoch,
         &mut next_height,
     );
     next_height += 1;
@@ -3536,55 +3145,27 @@ async fn sorafs_pin_manifest_returns_gone_for_revoked_alias() {
         &mut next_height,
     );
 
-    let request = Request::builder()
-        .method("GET")
-        .uri(format!("/v1/sorafs/pin/{}", setup.manifest_digest_hex))
-        .header("x-sorafs-manifest-envelope", "dummy-envelope")
-        .body(Body::empty())
-        .expect("build request");
-    let response = harness
-        .app
-        .clone()
-        .oneshot(request)
-        .await
-        .expect("manifest response");
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body_bytes = BodyExt::collect(response.into_body())
-        .await
-        .expect("collect body")
-        .to_bytes();
-    let body_text = String::from_utf8_lossy(&body_bytes);
-
-    assert_eq!(status, StatusCode::GONE, "body={body_text}");
+    let response = manifest_route_response(&harness, &setup.manifest_digest_hex).await;
+    let (headers, body_bytes) = expect_manifest_route_status(response, StatusCode::GONE);
 
     let revocation_ttl = harness.alias_policy.revocation_ttl.as_secs();
     let expected_cache = format!("max-age={revocation_ttl}");
     assert_eq!(
-        headers
-            .get(CACHE_CONTROL)
-            .and_then(|value| value.to_str().ok()),
+        cache_control_header(&headers),
         Some(expected_cache.as_str())
     );
     let expected_retry = revocation_ttl.to_string();
-    assert_eq!(
-        headers
-            .get(RETRY_AFTER)
-            .and_then(|value| value.to_str().ok()),
-        Some(expected_retry.as_str())
-    );
-    let proof_status = headers
-        .get("sora-proof-status")
-        .and_then(|value| value.to_str().ok());
+    assert_eq!(retry_after_header(&headers), Some(expected_retry.as_str()));
+    let proof_status = proof_status_header(&headers);
     assert_eq!(proof_status, Some("governance-refused"));
 
     let body: json::Value = json::from_slice(&body_bytes).expect("parse response body");
     assert_eq!(
-        body.get("cache_state").and_then(json::Value::as_str),
+        json_string_field(&body, "cache_state"),
         Some("governance-refused")
     );
     assert_eq!(
-        body.get("error").and_then(json::Value::as_str),
+        json_string_field(&body, "error"),
         Some("alias proof revoked by governance")
     );
 }
@@ -3596,22 +3177,7 @@ async fn sorafs_alias_listing_reports_successor_refusal() {
         eprintln!("skipping successor refusal test (SORAFS_TORII_SKIP_INGEST_TESTS=1)");
         return;
     }
-    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    cfg.torii.sorafs_discovery.discovery_enabled = true;
-    let admission_dir = tempdir().expect("admission dir");
-    cfg.torii.sorafs_discovery.admission =
-        Some(test_admission_config(admission_dir.path().to_path_buf()));
-    enable_storage_with_discovery_native_signers(&mut cfg);
-    cfg.torii.sorafs_storage.max_parallel_fetches = 1;
-    cfg.torii.sorafs_storage.max_pins = 8;
-    cfg.torii.sorafs_storage.max_capacity_bytes = Bytes(1_048_576);
-    let storage_dir = tempdir().expect("storage dir");
-    cfg.torii.sorafs_storage.data_dir = storage_temp_data_dir(&storage_dir);
-    cfg.torii.sorafs_alias_cache.successor_grace = Duration::from_secs(0);
-    cfg.torii.sorafs_alias_cache.governance_grace = Duration::from_secs(0);
-
-    let harness = build_torii_harness(&cfg);
-    let mut next_height = 1;
+    let (_admission_dir, _storage_dir, harness, mut next_height) = alias_harness_fixture(true);
 
     let base = create_manifest_setup(&harness, &mut next_height);
     let successor_timestamp = unix_now_secs().saturating_sub(30);
@@ -3626,28 +3192,13 @@ async fn sorafs_alias_listing_reports_successor_refusal() {
         "alpha",
         now.saturating_sub(60),
         now + 900,
-        base.approved_epoch,
-        base.retention_epoch,
         &mut next_height,
     );
 
-    let list_request = Request::builder()
-        .method("GET")
-        .uri("/v1/sorafs/pin")
-        .header("accept", "application/json")
-        .body(Body::empty())
-        .expect("build alias list request");
-    let list_response = harness
-        .app
-        .clone()
-        .oneshot(list_request)
-        .await
-        .expect("alias list response");
+    let list_response =
+        alias_list_response(&harness, "build alias list request", "alias list response").await;
     let status = list_response.status();
-    let list_body = BodyExt::collect(list_response.into_body())
-        .await
-        .expect("collect alias list body")
-        .to_bytes();
+    let list_body = response_body_bytes(list_response, "collect alias list body").await;
     assert_eq!(status, StatusCode::OK);
     let list_json: json::Value = json::from_slice(&list_body).expect("parse alias list response");
     let manifests = manifest_entries(&list_json);
@@ -3725,23 +3276,10 @@ async fn sorafs_alias_listing_reports_successor_refusal() {
 }
 
 async fn fetch_alias_entry(harness: &ToriiHarness, alias_label: &str) -> json::Value {
-    let list_request = Request::builder()
-        .method("GET")
-        .uri("/v1/sorafs/pin")
-        .header("accept", "application/json")
-        .body(Body::empty())
-        .expect("build alias list request");
-    let list_response = harness
-        .app
-        .clone()
-        .oneshot(list_request)
-        .await
-        .expect("alias list response");
+    let list_response =
+        alias_list_response(harness, "build alias list request", "alias list response").await;
     assert_eq!(list_response.status(), StatusCode::OK);
-    let list_body = BodyExt::collect(list_response.into_body())
-        .await
-        .expect("collect alias list body")
-        .to_bytes();
+    let list_body = response_body_bytes(list_response, "collect alias list body").await;
     let list_json: json::Value = json::from_slice(&list_body).expect("parse alias list response");
     let manifests = manifest_entries(&list_json);
     let (namespace, name) = alias_label
@@ -3758,22 +3296,7 @@ async fn sorafs_alias_listing_reports_governance_revocation() {
         eprintln!("skipping governance revocation test (SORAFS_TORII_SKIP_INGEST_TESTS=1)");
         return;
     }
-    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    cfg.torii.sorafs_discovery.discovery_enabled = true;
-    let admission_dir = tempdir().expect("admission dir");
-    cfg.torii.sorafs_discovery.admission =
-        Some(test_admission_config(admission_dir.path().to_path_buf()));
-    enable_storage_with_discovery_native_signers(&mut cfg);
-    cfg.torii.sorafs_storage.max_parallel_fetches = 1;
-    cfg.torii.sorafs_storage.max_pins = 8;
-    cfg.torii.sorafs_storage.max_capacity_bytes = Bytes(1_048_576);
-    let storage_dir = tempdir().expect("storage dir");
-    cfg.torii.sorafs_storage.data_dir = storage_temp_data_dir(&storage_dir);
-    cfg.torii.sorafs_alias_cache.successor_grace = Duration::from_secs(0);
-    cfg.torii.sorafs_alias_cache.governance_grace = Duration::from_secs(0);
-
-    let harness = build_torii_harness(&cfg);
-    let mut next_height = 1;
+    let (_admission_dir, _storage_dir, harness, mut next_height) = alias_harness_fixture(true);
 
     let manifest = create_manifest_setup_with_seed(&harness, &mut next_height, 0xC1, None, None);
     let now = unix_now_secs();
@@ -3784,8 +3307,6 @@ async fn sorafs_alias_listing_reports_governance_revocation() {
         "beta",
         now.saturating_sub(60),
         now + 900,
-        manifest.approved_epoch,
-        manifest.retention_epoch,
         &mut next_height,
     );
     next_height += 1;
@@ -3820,24 +3341,18 @@ async fn sorafs_alias_listing_reports_governance_revocation() {
         .and_then(|value| value.get("governance"))
         .unwrap_or_else(|| panic!("governance evaluation present: {alias_entry:?}"));
     assert_eq!(
-        governance_eval
-            .get("revoked")
-            .and_then(json::Value::as_bool),
+        json_bool_field(governance_eval, "revoked"),
         Some(true),
         "governance_eval={governance_eval:?}"
     );
     let expected_effective =
         format_rfc3339(UNIX_EPOCH + Duration::from_secs(effective_at)).to_string();
     assert_eq!(
-        governance_eval
-            .get("effective_at")
-            .and_then(json::Value::as_str),
+        json_string_field(governance_eval, "effective_at"),
         Some(expected_effective.as_str())
     );
     assert_eq!(
-        governance_eval
-            .get("effective_at_unix")
-            .and_then(json::Value::as_u64),
+        json_u64_field(governance_eval, "effective_at_unix"),
         Some(effective_at)
     );
 }
@@ -3848,13 +3363,12 @@ fn disk_fixtures_detect_advert_key_mismatch() {
 
     for (advert_path, envelope_path) in fixtures {
         let fixture = fixture_from_disk(advert_path, envelope_path);
-        let registry = admission_registry_from_fixtures(std::slice::from_ref(&fixture));
-        let mut cache = ProviderAdvertCache::new(
-            [
+        let mut cache = provider_cache(
+            &fixture,
+            &[
                 CapabilityType::ToriiGateway,
                 CapabilityType::ChunkRangeFetch,
             ],
-            registry,
         );
 
         let now = fixture

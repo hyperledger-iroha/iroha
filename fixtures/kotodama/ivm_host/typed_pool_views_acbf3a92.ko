@@ -1,0 +1,23 @@
+
+seiyaku TypedPoolViews {
+  state AssetDefinitionId QuoteAsset;
+  state AccountId PoolAccount;
+
+  hajimari(AssetDefinitionId initial_quote_asset, AccountId initial_pool_account) {
+    QuoteAsset = initial_quote_asset;
+    PoolAccount = initial_pool_account;
+  }
+
+  kotoage fn bind(AssetDefinitionId bound_quote_asset, AccountId bound_pool_account) authorize("AssetOps") {
+    QuoteAsset = bound_quote_asset;
+    PoolAccount = bound_pool_account;
+  }
+
+  view fn quote_asset() -> AssetDefinitionId {
+    return QuoteAsset;
+  }
+
+  view fn pool_account() -> AccountId {
+    return PoolAccount;
+  }
+}

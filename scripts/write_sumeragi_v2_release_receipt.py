@@ -363,7 +363,7 @@ _CORRIDOR_SUMMARY_FIELDS = (
     "log",
     "command",
 )
-_PRODUCTION_TEST_COUNT = 813
+_PRODUCTION_TEST_COUNT = 809
 _G_UNIT_TEST_COUNT = 397
 _G_UNIT_GROUPS = (
     (
@@ -440,11 +440,6 @@ _PRODUCTION_MODULES = (
         "production-kura-lane-geometry",
         "kura::lane_geometry::tests",
         8,
-    ),
-    (
-        "production-lane-relay-exact-ownership",
-        "nexus::lane_relay::tests",
-        4,
     ),
     (
         "production-authoritative-ingress",

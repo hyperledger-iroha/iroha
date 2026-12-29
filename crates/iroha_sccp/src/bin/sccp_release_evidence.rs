@@ -3433,6 +3433,29 @@ mod tests {
             .expect("mutated release trust policy must retain the typed JSON shape")
     }
 
+    #[cfg(feature = "test-fixtures")]
+    const EVM_READBACK_VALID: &str = "exact EVM readback route configuration must be valid";
+    #[cfg(feature = "test-fixtures")]
+    const EVM_ROUTE_HASH: &str = "exact EVM destination route configuration must hash";
+    #[cfg(feature = "test-fixtures")]
+    const TRON_READBACK_VALID: &str = "exact TRON readback route configuration must be valid";
+    #[cfg(feature = "test-fixtures")]
+    const TRON_ROUTE_HASH: &str = "exact TRON destination route configuration must hash";
+
+    #[cfg(feature = "test-fixtures")]
+    fn exact_route_configuration_hash(route: &SccpGovernedRouteV1, context: &str) -> [u8; 32] {
+        route
+            .destination
+            .route_configuration_hash(
+                route.lane_id,
+                &route.route_id,
+                &route.asset_key,
+                route.revision,
+                route.settlement.payload_amount_scale,
+            )
+            .expect(context)
+    }
+
     #[test]
     fn full_release_trust_policy_json_path_rejects_diagnostic_circuit_forms() {
         let baseline = norito::json::from_str::<ReleaseTrustPolicyV1>(include_str!(
@@ -3488,16 +3511,7 @@ mod tests {
         deployment.verifier_code_hash = keccak256(&[0x60, 0x01]);
         deployment.route_code_hash = keccak256(&[0x60, 0x02]);
         route.destination = SccpDestinationDeploymentV1::Evm(deployment);
-        let route_configuration_hash = route
-            .destination
-            .route_configuration_hash(
-                route.lane_id,
-                &route.route_id,
-                &route.asset_key,
-                route.revision,
-                route.settlement.payload_amount_scale,
-            )
-            .expect("exact EVM readback route configuration must be valid");
+        let route_configuration_hash = exact_route_configuration_hash(&route, EVM_READBACK_VALID);
         let SccpSourceEmitterV1::Evm(emitter) = &mut route.source_identity.emitter else {
             panic!("exact EVM route fixture must contain an EVM source emitter")
         };
@@ -3524,16 +3538,7 @@ mod tests {
         let destination_binding_hash = route
             .destination_binding_hash()
             .expect("exact EVM destination binding must hash");
-        let route_configuration_hash = route
-            .destination
-            .route_configuration_hash(
-                route.lane_id,
-                &route.route_id,
-                &route.asset_key,
-                route.revision,
-                route.settlement.payload_amount_scale,
-            )
-            .expect("exact EVM destination route configuration must hash");
+        let route_configuration_hash = exact_route_configuration_hash(&route, EVM_ROUTE_HASH);
         let governed_route_configuration_hash = route
             .route_configuration_hash()
             .expect("exact governed EVM route configuration must hash");
@@ -3613,16 +3618,7 @@ mod tests {
         route.lane_id = lane;
         route.route_id = iroha_sccp::SCCP_TAIRA_TRON_XOR_ROUTE_ID_V1.to_owned();
         route.destination = SccpDestinationDeploymentV1::Tron(deployment);
-        let route_configuration_hash = route
-            .destination
-            .route_configuration_hash(
-                route.lane_id,
-                &route.route_id,
-                &route.asset_key,
-                route.revision,
-                route.settlement.payload_amount_scale,
-            )
-            .expect("exact TRON readback route configuration must be valid");
+        let route_configuration_hash = exact_route_configuration_hash(&route, TRON_READBACK_VALID);
         route.source_identity = SccpSourceIdentityV1 {
             lane,
             emitter: SccpSourceEmitterV1::Tron(SccpTronSourceEmitterV1 {
@@ -3649,16 +3645,7 @@ mod tests {
             .outbound_proof_policy
             .sora_finality_anchor_hash()
             .expect("exact TRON finality anchor must hash");
-        let route_configuration_hash = route
-            .destination
-            .route_configuration_hash(
-                route.lane_id,
-                &route.route_id,
-                &route.asset_key,
-                route.revision,
-                route.settlement.payload_amount_scale,
-            )
-            .expect("exact TRON destination route configuration must hash");
+        let route_configuration_hash = exact_route_configuration_hash(&route, TRON_ROUTE_HASH);
         let mut state = TronDestinationStateV1 {
             schema: "sccp-tron-destination-state-v1".to_owned(),
             profile: SccpNetworkV1::TronMainnet,

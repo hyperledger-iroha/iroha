@@ -86,28 +86,7 @@ fn load_consensus_sections(path: &Path) -> Result<Root, Box<dyn std::error::Erro
         Algorithm::Ed25519,
     )?;
     let mut projected = format!(
-        r#"{chain}
-{chain_discriminant}
-public_key = "{validator_public}"
-private_key = "{validator_private}"
-trusted_peers_pop = [
-  {{ public_key = "{validator_public}", pop_hex = "{validator_pop}" }}
-]
-
-[network]
-address = "addr:127.0.0.1:1337#8F78"
-public_address = "addr:127.0.0.1:1337#8F78"
-
-[torii]
-address = "addr:127.0.0.1:8080#8942"
-
-[genesis]
-public_key = "{genesis_public}"
-
-[streaming]
-identity_public_key = "{streaming_public}"
-identity_private_key = "{streaming_private}"
-"#,
+        include_str!("templates/v1/config.toml.in"),
         validator_public = validator.public_key(),
         validator_private = ExposedPrivateKey(validator.private_key().clone()),
         validator_pop = hex::encode(validator_pop),

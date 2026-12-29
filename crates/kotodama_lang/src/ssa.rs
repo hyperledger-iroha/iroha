@@ -3427,217 +3427,176 @@ mod tests {
         function
     }
 
-    fn branch_join_program() -> IrProgram {
-        IrProgram {
-            functions: vec![function(vec![
-                BasicBlock {
-                    label: Label(0),
-                    instrs: vec![Instr::Const {
-                        dest: Temp(0),
-                        value: 1,
-                    }],
-                    terminator: Terminator::Branch {
-                        cond: Temp(0),
-                        then_bb: Label(1),
-                        else_bb: Label(2),
-                    },
-                },
-                BasicBlock {
-                    label: Label(1),
-                    instrs: vec![Instr::Const {
-                        dest: Temp(1),
-                        value: 10,
-                    }],
-                    terminator: Terminator::Jump(Label(3)),
-                },
-                BasicBlock {
-                    label: Label(2),
-                    instrs: vec![Instr::Const {
-                        dest: Temp(1),
-                        value: 20,
-                    }],
-                    terminator: Terminator::Jump(Label(3)),
-                },
-                BasicBlock {
-                    label: Label(3),
-                    instrs: vec![Instr::Binary {
-                        dest: Temp(2),
-                        op: BinaryOp::Add,
-                        left: Temp(1),
-                        right: Temp(1),
-                    }],
-                    terminator: Terminator::Return(Some(Temp(2))),
-                },
-            ])],
+    fn ir_block(label: usize, instrs: Vec<Instr>, terminator: Terminator) -> BasicBlock {
+        BasicBlock {
+            label: Label(label),
+            instrs,
+            terminator,
         }
+    }
+
+    fn empty_ir_block(label: usize, terminator: Terminator) -> BasicBlock {
+        ir_block(label, Vec::new(), terminator)
+    }
+
+    fn single_instr_ir_block(
+        label: usize,
+        instruction: Instr,
+        terminator: Terminator,
+    ) -> BasicBlock {
+        ir_block(label, vec![instruction], terminator)
+    }
+
+    fn constant_branch_block(value: i64, then_label: usize, else_label: usize) -> BasicBlock {
+        single_instr_ir_block(
+            0,
+            Instr::Const {
+                dest: Temp(0),
+                value,
+            },
+            Terminator::Branch {
+                cond: Temp(0),
+                then_bb: Label(then_label),
+                else_bb: Label(else_label),
+            },
+        )
+    }
+
+    fn temp1_constant_jump_block(label: usize, value: i64, target: usize) -> BasicBlock {
+        single_instr_ir_block(
+            label,
+            Instr::Const {
+                dest: Temp(1),
+                value,
+            },
+            Terminator::Jump(Label(target)),
+        )
+    }
+
+    fn ir_program(functions: Vec<Function>) -> IrProgram {
+        IrProgram { functions }
+    }
+
+    fn test_ir_program(blocks: Vec<BasicBlock>) -> IrProgram {
+        ir_program(vec![function(blocks)])
+    }
+
+    fn single_block_ir_program(instrs: Vec<Instr>, terminator: Terminator) -> IrProgram {
+        test_ir_program(vec![ir_block(0, instrs, terminator)])
+    }
+
+    fn empty_function(name: &str) -> Function {
+        named_function(name, vec![empty_ir_block(0, Terminator::Return(None))])
+    }
+
+    fn branch_join_program() -> IrProgram {
+        test_ir_program(vec![
+            constant_branch_block(1, 1, 2),
+            temp1_constant_jump_block(1, 10, 3),
+            temp1_constant_jump_block(2, 20, 3),
+            single_instr_ir_block(
+                3,
+                Instr::Binary {
+                    dest: Temp(2),
+                    op: BinaryOp::Add,
+                    left: Temp(1),
+                    right: Temp(1),
+                },
+                Terminator::Return(Some(Temp(2))),
+            ),
+        ])
     }
 
     fn loop_join_program() -> IrProgram {
-        IrProgram {
-            functions: vec![function(vec![
-                BasicBlock {
-                    label: Label(0),
-                    instrs: vec![
-                        Instr::Const {
-                            dest: Temp(0),
-                            value: 0,
-                        },
-                        Instr::Const {
-                            dest: Temp(1),
-                            value: 1,
-                        },
-                        Instr::Const {
-                            dest: Temp(2),
-                            value: 3,
-                        },
-                    ],
-                    terminator: Terminator::Jump(Label(1)),
-                },
-                BasicBlock {
-                    label: Label(1),
-                    instrs: vec![Instr::Binary {
-                        dest: Temp(3),
-                        op: BinaryOp::Lt,
-                        left: Temp(0),
-                        right: Temp(2),
-                    }],
-                    terminator: Terminator::Branch {
-                        cond: Temp(3),
-                        then_bb: Label(2),
-                        else_bb: Label(3),
-                    },
-                },
-                BasicBlock {
-                    label: Label(2),
-                    instrs: vec![Instr::Binary {
+        test_ir_program(vec![
+            ir_block(
+                0,
+                vec![
+                    Instr::Const {
                         dest: Temp(0),
-                        op: BinaryOp::Add,
-                        left: Temp(0),
-                        right: Temp(1),
-                    }],
-                    terminator: Terminator::Jump(Label(1)),
+                        value: 0,
+                    },
+                    Instr::Const {
+                        dest: Temp(1),
+                        value: 1,
+                    },
+                    Instr::Const {
+                        dest: Temp(2),
+                        value: 3,
+                    },
+                ],
+                Terminator::Jump(Label(1)),
+            ),
+            single_instr_ir_block(
+                1,
+                Instr::Binary {
+                    dest: Temp(3),
+                    op: BinaryOp::Lt,
+                    left: Temp(0),
+                    right: Temp(2),
                 },
-                BasicBlock {
-                    label: Label(3),
-                    instrs: Vec::new(),
-                    terminator: Terminator::Return(Some(Temp(0))),
+                Terminator::Branch {
+                    cond: Temp(3),
+                    then_bb: Label(2),
+                    else_bb: Label(3),
                 },
-            ])],
-        }
+            ),
+            single_instr_ir_block(
+                2,
+                Instr::Binary {
+                    dest: Temp(0),
+                    op: BinaryOp::Add,
+                    left: Temp(0),
+                    right: Temp(1),
+                },
+                Terminator::Jump(Label(1)),
+            ),
+            empty_ir_block(3, Terminator::Return(Some(Temp(0)))),
+        ])
     }
 
     fn nested_join_program() -> IrProgram {
-        IrProgram {
-            functions: vec![function(vec![
-                BasicBlock {
-                    label: Label(0),
-                    instrs: vec![Instr::Const {
-                        dest: Temp(0),
-                        value: 1,
-                    }],
-                    terminator: Terminator::Branch {
-                        cond: Temp(0),
-                        then_bb: Label(1),
-                        else_bb: Label(2),
-                    },
+        test_ir_program(vec![
+            constant_branch_block(1, 1, 2),
+            single_instr_ir_block(
+                1,
+                Instr::Const {
+                    dest: Temp(3),
+                    value: 1,
                 },
-                BasicBlock {
-                    label: Label(1),
-                    instrs: vec![Instr::Const {
-                        dest: Temp(3),
-                        value: 1,
-                    }],
-                    terminator: Terminator::Branch {
-                        cond: Temp(3),
-                        then_bb: Label(3),
-                        else_bb: Label(4),
-                    },
+                Terminator::Branch {
+                    cond: Temp(3),
+                    then_bb: Label(3),
+                    else_bb: Label(4),
                 },
-                BasicBlock {
-                    label: Label(2),
-                    instrs: vec![Instr::Const {
-                        dest: Temp(1),
-                        value: 30,
-                    }],
-                    terminator: Terminator::Jump(Label(5)),
-                },
-                BasicBlock {
-                    label: Label(3),
-                    instrs: vec![Instr::Const {
-                        dest: Temp(1),
-                        value: 10,
-                    }],
-                    terminator: Terminator::Jump(Label(6)),
-                },
-                BasicBlock {
-                    label: Label(4),
-                    instrs: vec![Instr::Const {
-                        dest: Temp(1),
-                        value: 20,
-                    }],
-                    terminator: Terminator::Jump(Label(6)),
-                },
-                BasicBlock {
-                    label: Label(6),
-                    instrs: Vec::new(),
-                    terminator: Terminator::Jump(Label(5)),
-                },
-                BasicBlock {
-                    label: Label(5),
-                    instrs: Vec::new(),
-                    terminator: Terminator::Return(Some(Temp(1))),
-                },
-            ])],
-        }
+            ),
+            temp1_constant_jump_block(2, 30, 5),
+            temp1_constant_jump_block(3, 10, 6),
+            temp1_constant_jump_block(4, 20, 6),
+            empty_ir_block(6, Terminator::Jump(Label(5))),
+            empty_ir_block(5, Terminator::Return(Some(Temp(1)))),
+        ])
     }
 
     fn critical_edge_program() -> IrProgram {
-        IrProgram {
-            functions: vec![function(vec![
-                BasicBlock {
-                    label: Label(0),
-                    instrs: vec![Instr::Const {
-                        dest: Temp(0),
-                        value: 1,
-                    }],
-                    terminator: Terminator::Branch {
-                        cond: Temp(0),
-                        then_bb: Label(1),
-                        else_bb: Label(2),
-                    },
+        test_ir_program(vec![
+            constant_branch_block(1, 1, 2),
+            single_instr_ir_block(
+                1,
+                Instr::Const {
+                    dest: Temp(1),
+                    value: 10,
                 },
-                BasicBlock {
-                    label: Label(1),
-                    instrs: vec![Instr::Const {
-                        dest: Temp(1),
-                        value: 10,
-                    }],
-                    terminator: Terminator::Branch {
-                        cond: Temp(0),
-                        then_bb: Label(3),
-                        else_bb: Label(4),
-                    },
+                Terminator::Branch {
+                    cond: Temp(0),
+                    then_bb: Label(3),
+                    else_bb: Label(4),
                 },
-                BasicBlock {
-                    label: Label(2),
-                    instrs: vec![Instr::Const {
-                        dest: Temp(1),
-                        value: 20,
-                    }],
-                    terminator: Terminator::Jump(Label(3)),
-                },
-                BasicBlock {
-                    label: Label(3),
-                    instrs: Vec::new(),
-                    terminator: Terminator::Return(Some(Temp(1))),
-                },
-                BasicBlock {
-                    label: Label(4),
-                    instrs: Vec::new(),
-                    terminator: Terminator::Return(None),
-                },
-            ])],
-        }
+            ),
+            temp1_constant_jump_block(2, 20, 3),
+            empty_ir_block(3, Terminator::Return(Some(Temp(1)))),
+            empty_ir_block(4, Terminator::Return(None)),
+        ])
     }
 
     fn cyclic_loop_ssa_program() -> Program {
@@ -3738,46 +3697,25 @@ mod tests {
 
     #[test]
     fn branch_local_temporary_does_not_create_an_incomplete_phi() {
-        let raw = IrProgram {
-            functions: vec![function(vec![
-                BasicBlock {
-                    label: Label(0),
-                    instrs: vec![Instr::Const {
-                        dest: Temp(0),
-                        value: 1,
-                    }],
-                    terminator: Terminator::Branch {
-                        cond: Temp(0),
-                        then_bb: Label(1),
-                        else_bb: Label(2),
+        let raw = test_ir_program(vec![
+            constant_branch_block(1, 1, 2),
+            ir_block(
+                1,
+                vec![
+                    Instr::Const {
+                        dest: Temp(1),
+                        value: 7,
                     },
-                },
-                BasicBlock {
-                    label: Label(1),
-                    instrs: vec![
-                        Instr::Const {
-                            dest: Temp(1),
-                            value: 7,
-                        },
-                        Instr::Copy {
-                            dest: Temp(2),
-                            src: Temp(1),
-                        },
-                    ],
-                    terminator: Terminator::Jump(Label(3)),
-                },
-                BasicBlock {
-                    label: Label(2),
-                    instrs: Vec::new(),
-                    terminator: Terminator::Jump(Label(3)),
-                },
-                BasicBlock {
-                    label: Label(3),
-                    instrs: Vec::new(),
-                    terminator: Terminator::Return(None),
-                },
-            ])],
-        };
+                    Instr::Copy {
+                        dest: Temp(2),
+                        src: Temp(1),
+                    },
+                ],
+                Terminator::Jump(Label(3)),
+            ),
+            empty_ir_block(2, Terminator::Jump(Label(3))),
+            empty_ir_block(3, Terminator::Return(None)),
+        ]);
 
         let program = Program::from_ir(raw).expect("dead branch-local values need no Phi");
         program.verify().expect("verify pruned branch SSA");
@@ -3812,33 +3750,33 @@ mod tests {
     fn iterative_renaming_handles_a_deep_dominator_chain() {
         const BLOCKS: usize = 2_048;
         let blocks = (0..BLOCKS)
-            .map(|index| BasicBlock {
-                label: Label(index),
-                instrs: Vec::new(),
-                terminator: if index + 1 == BLOCKS {
-                    Terminator::Return(None)
-                } else {
-                    Terminator::Jump(Label(index + 1))
-                },
+            .map(|index| {
+                ir_block(
+                    index,
+                    Vec::new(),
+                    if index + 1 == BLOCKS {
+                        Terminator::Return(None)
+                    } else {
+                        Terminator::Jump(Label(index + 1))
+                    },
+                )
             })
             .collect();
-        let program = Program::from_ir(IrProgram {
-            functions: vec![function(blocks)],
-        })
-        .expect("deep bounded CFG must not recurse on the process stack");
+        let program = Program::from_ir(test_ir_program(blocks))
+            .expect("deep bounded CFG must not recurse on the process stack");
         assert_eq!(program.functions[0].blocks.len(), BLOCKS);
     }
 
     #[test]
     fn ssa_value_identity_exhaustion_is_a_stable_error() {
-        let blocks = vec![BasicBlock {
-            label: Label(0),
-            instrs: vec![Instr::Const {
+        let blocks = vec![single_instr_ir_block(
+            0,
+            Instr::Const {
                 dest: Temp(0),
                 value: 1,
-            }],
-            terminator: Terminator::Return(Some(Temp(0))),
-        }];
+            },
+            Terminator::Return(Some(Temp(0))),
+        )];
         let cfg = Cfg::new(
             Label(0),
             blocks.iter().map(|block| (block.label, &block.terminator)),
@@ -3875,27 +3813,10 @@ mod tests {
 
     #[test]
     fn entry_backedge_receives_a_deterministic_preheader() {
-        let raw = IrProgram {
-            functions: vec![function(vec![
-                BasicBlock {
-                    label: Label(0),
-                    instrs: vec![Instr::Const {
-                        dest: Temp(0),
-                        value: 1,
-                    }],
-                    terminator: Terminator::Branch {
-                        cond: Temp(0),
-                        then_bb: Label(0),
-                        else_bb: Label(1),
-                    },
-                },
-                BasicBlock {
-                    label: Label(1),
-                    instrs: Vec::new(),
-                    terminator: Terminator::Return(None),
-                },
-            ])],
-        };
+        let raw = test_ir_program(vec![
+            constant_branch_block(1, 0, 1),
+            empty_ir_block(1, Terminator::Return(None)),
+        ]);
         let lowered = Program::from_ir(raw)
             .expect("construct entry-loop SSA")
             .into_ir()
@@ -4056,18 +3977,15 @@ mod tests {
 
     #[test]
     fn construction_rejects_use_before_definition() {
-        let program = IrProgram {
-            functions: vec![function(vec![BasicBlock {
-                label: Label(0),
-                instrs: vec![Instr::Binary {
-                    dest: Temp(1),
-                    op: BinaryOp::Add,
-                    left: Temp(0),
-                    right: Temp(0),
-                }],
-                terminator: Terminator::Return(Some(Temp(1))),
-            }])],
-        };
+        let program = single_block_ir_program(
+            vec![Instr::Binary {
+                dest: Temp(1),
+                op: BinaryOp::Add,
+                left: Temp(0),
+                right: Temp(0),
+            }],
+            Terminator::Return(Some(Temp(1))),
+        );
         let error = Program::from_ir(program).expect_err("undefined use must fail");
         assert!(error.contains("function `test`"), "{error}");
         assert!(error.contains("used before definition"), "{error}");
@@ -4075,28 +3993,25 @@ mod tests {
 
     #[test]
     fn private_numeric_instructions_version_aliased_sources_before_destinations() {
-        let raw = IrProgram {
-            functions: vec![function(vec![BasicBlock {
-                label: Label(0),
-                instrs: vec![
-                    Instr::Const {
-                        dest: Temp(0),
-                        value: 7,
-                    },
-                    Instr::GetPrivateInput {
-                        dest: Temp(0),
-                        index: Temp(0),
-                        kind: ivm_abi::private_input::PrivateInputKindV1::Decimal,
-                    },
-                    Instr::PrivateNumericValcom {
-                        dest: Temp(0),
-                        value: Temp(0),
-                        blind: Temp(0),
-                    },
-                ],
-                terminator: Terminator::Return(Some(Temp(0))),
-            }])],
-        };
+        let raw = single_block_ir_program(
+            vec![
+                Instr::Const {
+                    dest: Temp(0),
+                    value: 7,
+                },
+                Instr::GetPrivateInput {
+                    dest: Temp(0),
+                    index: Temp(0),
+                    kind: ivm_abi::private_input::PrivateInputKindV1::Decimal,
+                },
+                Instr::PrivateNumericValcom {
+                    dest: Temp(0),
+                    value: Temp(0),
+                    blind: Temp(0),
+                },
+            ],
+            Terminator::Return(Some(Temp(0))),
+        );
 
         let program = Program::from_ir(raw).expect("construct aliased private-numeric SSA");
         program
@@ -4128,17 +4043,14 @@ mod tests {
 
     #[test]
     fn construction_rejects_malformed_private_numeric_uses() {
-        let private_input = IrProgram {
-            functions: vec![function(vec![BasicBlock {
-                label: Label(0),
-                instrs: vec![Instr::GetPrivateInput {
-                    dest: Temp(0),
-                    index: Temp(1),
-                    kind: ivm_abi::private_input::PrivateInputKindV1::Int,
-                }],
-                terminator: Terminator::Return(None),
-            }])],
-        };
+        let private_input = single_block_ir_program(
+            vec![Instr::GetPrivateInput {
+                dest: Temp(0),
+                index: Temp(1),
+                kind: ivm_abi::private_input::PrivateInputKindV1::Int,
+            }],
+            Terminator::Return(None),
+        );
         let private_input_error =
             Program::from_ir(private_input).expect_err("undefined private-input index must fail");
         assert!(
@@ -4146,23 +4058,20 @@ mod tests {
             "{private_input_error}"
         );
 
-        let private_commitment = IrProgram {
-            functions: vec![function(vec![BasicBlock {
-                label: Label(0),
-                instrs: vec![
-                    Instr::Const {
-                        dest: Temp(0),
-                        value: 1,
-                    },
-                    Instr::PrivateNumericValcom {
-                        dest: Temp(2),
-                        value: Temp(0),
-                        blind: Temp(1),
-                    },
-                ],
-                terminator: Terminator::Return(None),
-            }])],
-        };
+        let private_commitment = single_block_ir_program(
+            vec![
+                Instr::Const {
+                    dest: Temp(0),
+                    value: 1,
+                },
+                Instr::PrivateNumericValcom {
+                    dest: Temp(2),
+                    value: Temp(0),
+                    blind: Temp(1),
+                },
+            ],
+            Terminator::Return(None),
+        );
         let commitment_error = Program::from_ir(private_commitment)
             .expect_err("undefined private commitment blind must fail");
         assert!(
@@ -4173,32 +4082,29 @@ mod tests {
 
     #[test]
     fn deterministic_de_ssa_preserves_checked_effectful_operations_and_origin() {
-        let raw = IrProgram {
-            functions: vec![function(vec![BasicBlock {
-                label: Label(0),
-                instrs: vec![
-                    Instr::Const {
-                        dest: Temp(0),
-                        value: 8,
-                    },
-                    Instr::Const {
-                        dest: Temp(1),
-                        value: 2,
-                    },
-                    Instr::Binary {
-                        dest: Temp(2),
-                        op: BinaryOp::Div,
-                        left: Temp(0),
-                        right: Temp(1),
-                    },
-                    Instr::StateSet {
-                        path: Temp(0),
-                        value: Temp(2),
-                    },
-                ],
-                terminator: Terminator::Return(Some(Temp(2))),
-            }])],
-        };
+        let raw = single_block_ir_program(
+            vec![
+                Instr::Const {
+                    dest: Temp(0),
+                    value: 8,
+                },
+                Instr::Const {
+                    dest: Temp(1),
+                    value: 2,
+                },
+                Instr::Binary {
+                    dest: Temp(2),
+                    op: BinaryOp::Div,
+                    left: Temp(0),
+                    right: Temp(1),
+                },
+                Instr::StateSet {
+                    path: Temp(0),
+                    value: Temp(2),
+                },
+            ],
+            Terminator::Return(Some(Temp(2))),
+        );
         let before = format!("{raw:#?}");
         let ssa = Program::from_ir(raw).expect("construct effectful SSA");
         let first_ssa = format!("{ssa:#?}");
@@ -4208,52 +4114,30 @@ mod tests {
         assert_eq!(lowered.functions[0].location.line, 7);
         assert_eq!(lowered.functions[0].location.column, 11);
 
-        let second = Program::from_ir(IrProgram {
-            functions: lowered.functions,
-        })
-        .expect("reconstruct deterministic SSA");
+        let second =
+            Program::from_ir(ir_program(lowered.functions)).expect("reconstruct deterministic SSA");
         assert_eq!(format!("{second:#?}"), first_ssa);
     }
 
     #[test]
     fn sccp_materializes_a_constant_phi_from_two_executable_edges() {
-        let raw = IrProgram {
-            functions: vec![function(vec![
-                BasicBlock {
-                    label: Label(0),
-                    instrs: vec![Instr::LoadVar {
-                        dest: Temp(0),
-                        name: "condition".to_owned(),
-                    }],
-                    terminator: Terminator::Branch {
-                        cond: Temp(0),
-                        then_bb: Label(1),
-                        else_bb: Label(2),
-                    },
+        let raw = test_ir_program(vec![
+            single_instr_ir_block(
+                0,
+                Instr::LoadVar {
+                    dest: Temp(0),
+                    name: "condition".to_owned(),
                 },
-                BasicBlock {
-                    label: Label(1),
-                    instrs: vec![Instr::Const {
-                        dest: Temp(1),
-                        value: 37,
-                    }],
-                    terminator: Terminator::Jump(Label(3)),
+                Terminator::Branch {
+                    cond: Temp(0),
+                    then_bb: Label(1),
+                    else_bb: Label(2),
                 },
-                BasicBlock {
-                    label: Label(2),
-                    instrs: vec![Instr::Const {
-                        dest: Temp(1),
-                        value: 37,
-                    }],
-                    terminator: Terminator::Jump(Label(3)),
-                },
-                BasicBlock {
-                    label: Label(3),
-                    instrs: Vec::new(),
-                    terminator: Terminator::Return(Some(Temp(1))),
-                },
-            ])],
-        };
+            ),
+            temp1_constant_jump_block(1, 37, 3),
+            temp1_constant_jump_block(2, 37, 3),
+            empty_ir_block(3, Terminator::Return(Some(Temp(1)))),
+        ]);
         let mut program = Program::from_ir(raw).expect("construct same-constant Phi SSA");
         program
             .optimize_and_retain(&BTreeSet::from(["test".to_owned()]))
@@ -4272,43 +4156,26 @@ mod tests {
 
     #[test]
     fn branch_folding_prunes_inactive_phi_input_and_coalesces_the_join() {
-        let raw = IrProgram {
-            functions: vec![function(vec![
-                BasicBlock {
-                    label: Label(0),
-                    instrs: vec![Instr::Const {
-                        dest: Temp(0),
-                        value: 1,
-                    }],
-                    terminator: Terminator::Branch {
-                        cond: Temp(0),
-                        then_bb: Label(1),
-                        else_bb: Label(2),
-                    },
+        let raw = test_ir_program(vec![
+            constant_branch_block(1, 1, 2),
+            single_instr_ir_block(
+                1,
+                Instr::LoadVar {
+                    dest: Temp(1),
+                    name: "selected".to_owned(),
                 },
-                BasicBlock {
-                    label: Label(1),
-                    instrs: vec![Instr::LoadVar {
-                        dest: Temp(1),
-                        name: "selected".to_owned(),
-                    }],
-                    terminator: Terminator::Jump(Label(3)),
+                Terminator::Jump(Label(3)),
+            ),
+            single_instr_ir_block(
+                2,
+                Instr::LoadVar {
+                    dest: Temp(1),
+                    name: "inactive".to_owned(),
                 },
-                BasicBlock {
-                    label: Label(2),
-                    instrs: vec![Instr::LoadVar {
-                        dest: Temp(1),
-                        name: "inactive".to_owned(),
-                    }],
-                    terminator: Terminator::Jump(Label(3)),
-                },
-                BasicBlock {
-                    label: Label(3),
-                    instrs: Vec::new(),
-                    terminator: Terminator::Return(Some(Temp(1))),
-                },
-            ])],
-        };
+                Terminator::Jump(Label(3)),
+            ),
+            empty_ir_block(3, Terminator::Return(Some(Temp(1)))),
+        ]);
         let mut program = Program::from_ir(raw).expect("construct branch-dependent Phi SSA");
         program
             .optimize_and_retain(&BTreeSet::from(["test".to_owned()]))
@@ -4336,38 +4203,35 @@ mod tests {
 
     #[test]
     fn checked_overflow_and_division_by_zero_are_retained_when_dead() {
-        let raw = IrProgram {
-            functions: vec![function(vec![BasicBlock {
-                label: Label(0),
-                instrs: vec![
-                    Instr::Const {
-                        dest: Temp(0),
-                        value: i64::MAX,
-                    },
-                    Instr::Const {
-                        dest: Temp(1),
-                        value: 1,
-                    },
-                    Instr::Const {
-                        dest: Temp(2),
-                        value: 0,
-                    },
-                    Instr::Binary {
-                        dest: Temp(3),
-                        op: BinaryOp::Add,
-                        left: Temp(0),
-                        right: Temp(1),
-                    },
-                    Instr::Binary {
-                        dest: Temp(4),
-                        op: BinaryOp::Div,
-                        left: Temp(1),
-                        right: Temp(2),
-                    },
-                ],
-                terminator: Terminator::Return(None),
-            }])],
-        };
+        let raw = single_block_ir_program(
+            vec![
+                Instr::Const {
+                    dest: Temp(0),
+                    value: i64::MAX,
+                },
+                Instr::Const {
+                    dest: Temp(1),
+                    value: 1,
+                },
+                Instr::Const {
+                    dest: Temp(2),
+                    value: 0,
+                },
+                Instr::Binary {
+                    dest: Temp(3),
+                    op: BinaryOp::Add,
+                    left: Temp(0),
+                    right: Temp(1),
+                },
+                Instr::Binary {
+                    dest: Temp(4),
+                    op: BinaryOp::Div,
+                    left: Temp(1),
+                    right: Temp(2),
+                },
+            ],
+            Terminator::Return(None),
+        );
         let mut program = Program::from_ir(raw).expect("construct trapping SSA");
         program
             .optimize_and_retain(&BTreeSet::from(["test".to_owned()]))
@@ -4385,28 +4249,25 @@ mod tests {
 
     #[test]
     fn algebraic_identity_is_simplified_and_the_copy_is_coalesced() {
-        let raw = IrProgram {
-            functions: vec![function(vec![BasicBlock {
-                label: Label(0),
-                instrs: vec![
-                    Instr::LoadVar {
-                        dest: Temp(0),
-                        name: "value".to_owned(),
-                    },
-                    Instr::Const {
-                        dest: Temp(1),
-                        value: 1,
-                    },
-                    Instr::Binary {
-                        dest: Temp(2),
-                        op: BinaryOp::Mul,
-                        left: Temp(0),
-                        right: Temp(1),
-                    },
-                ],
-                terminator: Terminator::Return(Some(Temp(2))),
-            }])],
-        };
+        let raw = single_block_ir_program(
+            vec![
+                Instr::LoadVar {
+                    dest: Temp(0),
+                    name: "value".to_owned(),
+                },
+                Instr::Const {
+                    dest: Temp(1),
+                    value: 1,
+                },
+                Instr::Binary {
+                    dest: Temp(2),
+                    op: BinaryOp::Mul,
+                    left: Temp(0),
+                    right: Temp(1),
+                },
+            ],
+            Terminator::Return(Some(Temp(2))),
+        );
         let mut program = Program::from_ir(raw).expect("construct algebraic SSA");
         program
             .optimize_and_retain(&BTreeSet::from(["test".to_owned()]))
@@ -4424,26 +4285,23 @@ mod tests {
 
     #[test]
     fn effectful_state_write_is_retained_with_an_unused_result_graph() {
-        let raw = IrProgram {
-            functions: vec![function(vec![BasicBlock {
-                label: Label(0),
-                instrs: vec![
-                    Instr::Const {
-                        dest: Temp(0),
-                        value: 4,
-                    },
-                    Instr::Const {
-                        dest: Temp(1),
-                        value: 9,
-                    },
-                    Instr::StateSet {
-                        path: Temp(0),
-                        value: Temp(1),
-                    },
-                ],
-                terminator: Terminator::Return(None),
-            }])],
-        };
+        let raw = single_block_ir_program(
+            vec![
+                Instr::Const {
+                    dest: Temp(0),
+                    value: 4,
+                },
+                Instr::Const {
+                    dest: Temp(1),
+                    value: 9,
+                },
+                Instr::StateSet {
+                    path: Temp(0),
+                    value: Temp(1),
+                },
+            ],
+            Terminator::Return(None),
+        );
         let mut program = Program::from_ir(raw).expect("construct state-write SSA");
         program
             .optimize_and_retain(&BTreeSet::from(["test".to_owned()]))
@@ -4461,46 +4319,33 @@ mod tests {
         let root = named_function(
             "root",
             vec![
-                BasicBlock {
-                    label: Label(0),
-                    instrs: vec![Instr::Const {
+                single_instr_ir_block(
+                    0,
+                    Instr::Const {
                         dest: Temp(0),
                         value: 1,
-                    }],
-                    terminator: Terminator::Branch {
+                    },
+                    Terminator::Branch {
                         cond: Temp(0),
                         then_bb: Label(1),
                         else_bb: Label(2),
                     },
-                },
-                BasicBlock {
-                    label: Label(1),
-                    instrs: Vec::new(),
-                    terminator: Terminator::Return(None),
-                },
-                BasicBlock {
-                    label: Label(2),
-                    instrs: vec![Instr::Call {
+                ),
+                empty_ir_block(1, Terminator::Return(None)),
+                single_instr_ir_block(
+                    2,
+                    Instr::Call {
                         callee: "helper".to_owned(),
                         args: Vec::new(),
                         dest: None,
-                    }],
-                    terminator: Terminator::Return(None),
-                },
+                    },
+                    Terminator::Return(None),
+                ),
             ],
         );
-        let helper = named_function(
-            "helper",
-            vec![BasicBlock {
-                label: Label(0),
-                instrs: Vec::new(),
-                terminator: Terminator::Return(None),
-            }],
-        );
-        let mut program = Program::from_ir(IrProgram {
-            functions: vec![helper, root],
-        })
-        .expect("construct dead-call SSA");
+        let helper = empty_function("helper");
+        let mut program =
+            Program::from_ir(ir_program(vec![helper, root])).expect("construct dead-call SSA");
         program
             .optimize_and_retain(&BTreeSet::from(["root".to_owned()]))
             .expect("optimize dead-call graph");
@@ -4518,36 +4363,25 @@ mod tests {
     fn whole_program_ssa_dce_fails_closed_on_missing_and_unresolved_symbols() {
         let unresolved = named_function(
             "root",
-            vec![BasicBlock {
-                label: Label(0),
-                instrs: vec![Instr::Call {
+            vec![single_instr_ir_block(
+                0,
+                Instr::Call {
                     callee: "missing".to_owned(),
                     args: Vec::new(),
                     dest: None,
-                }],
-                terminator: Terminator::Return(None),
-            }],
+                },
+                Terminator::Return(None),
+            )],
         );
-        let mut program = Program::from_ir(IrProgram {
-            functions: vec![unresolved],
-        })
-        .expect("construct unresolved graph");
+        let mut program =
+            Program::from_ir(ir_program(vec![unresolved])).expect("construct unresolved graph");
         let error = program
             .optimize_and_retain(&BTreeSet::from(["root".to_owned()]))
             .expect_err("unresolved call must fail closed");
         assert!(error.contains("unresolved SSA callee `missing`"), "{error}");
 
-        let mut program = Program::from_ir(IrProgram {
-            functions: vec![named_function(
-                "root",
-                vec![BasicBlock {
-                    label: Label(0),
-                    instrs: Vec::new(),
-                    terminator: Terminator::Return(None),
-                }],
-            )],
-        })
-        .expect("construct missing-root graph");
+        let mut program = Program::from_ir(ir_program(vec![empty_function("root")]))
+            .expect("construct missing-root graph");
         let error = program
             .optimize_and_retain(&BTreeSet::from(["absent".to_owned()]))
             .expect_err("missing root must fail closed");
@@ -4556,24 +4390,10 @@ mod tests {
             "{error}"
         );
 
-        let make_empty = |name: &str| {
-            named_function(
-                name,
-                vec![BasicBlock {
-                    label: Label(0),
-                    instrs: Vec::new(),
-                    terminator: Terminator::Return(None),
-                }],
-            )
-        };
-        let mut first_program = Program::from_ir(IrProgram {
-            functions: vec![make_empty("first")],
-        })
-        .expect("construct first duplicate candidate");
-        let mut second_program = Program::from_ir(IrProgram {
-            functions: vec![make_empty("second")],
-        })
-        .expect("construct second duplicate candidate");
+        let mut first_program = Program::from_ir(ir_program(vec![empty_function("first")]))
+            .expect("construct first duplicate candidate");
+        let mut second_program = Program::from_ir(ir_program(vec![empty_function("second")]))
+            .expect("construct second duplicate candidate");
         let first = first_program.functions.remove(0);
         let mut second = second_program.functions.remove(0);
         second.name = "first".to_owned();

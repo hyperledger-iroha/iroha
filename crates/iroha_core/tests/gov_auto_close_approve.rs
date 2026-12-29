@@ -55,12 +55,12 @@ fn auto_close_emits_approved() {
     let world = World::with([domain], [alice_account, bob_account], []);
     let mut state = State::new_for_testing(world, kura, query_handle);
 
-    // Use default thresholds (1/2) and min_turnout=0
+    // Pin equality at the 3/4 threshold and keep min_turnout=0.
     let mut cfg = state.gov.clone();
     cfg.plain_voting_enabled = true;
     cfg.min_bond_amount = 0_u64.into();
-    cfg.approval_threshold_q_num = 1;
-    cfg.approval_threshold_q_den = 2;
+    cfg.approval_threshold_q_num = 3;
+    cfg.approval_threshold_q_den = 4;
     cfg.min_turnout = 0;
     cfg.min_enactment_delay = 1;
     cfg.window_span = 2;

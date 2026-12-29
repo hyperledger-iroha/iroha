@@ -41,6 +41,278 @@ fn new_account_in_domain(account_id: &AccountId, _domain: &str) -> Account {
     Account::new(account_id.clone()).build(account_id)
 }
 
+struct GasFixture {
+    state: State,
+    chain: ChainId,
+    payer: AccountId,
+    payer_keypair: iroha_crypto::KeyPair,
+    tech: AccountId,
+    asset_definition: AssetDefinitionId,
+    payer_asset: AssetId,
+    tech_asset: AssetId,
+    initial_balance: u128,
+    rate: u64,
+}
+
+struct SponsorGasFixture {
+    state: State,
+    chain: ChainId,
+    payer: AccountId,
+    payer_keypair: iroha_crypto::KeyPair,
+    sponsor: AccountId,
+    asset_definition: AssetDefinitionId,
+    payer_asset: AssetId,
+    sponsor_asset: AssetId,
+    custody_asset: AssetId,
+    tech_asset: AssetId,
+    initial_balance: u128,
+    rate: u64,
+}
+
+fn gas_fixture(
+    asset_name: &str,
+    initial_balance: u128,
+    rate: u64,
+    route: Option<DataSpaceId>,
+    chain: &str,
+    seed_tech_balance: bool,
+) -> GasFixture {
+    let (payer, payer_keypair) = gen_account_in("wonderland");
+    let (tech, _) = gen_account_in("ivm");
+    let payer_domain =
+        Domain::new(DomainId::try_new("wonderland", "universal").expect("payer domain"))
+            .build(&payer);
+    let tech_domain =
+        Domain::new(DomainId::try_new("ivm", "universal").expect("tech domain")).build(&tech);
+    let asset_definition = AssetDefinitionId::new(
+        DomainId::try_new("wonderland", "universal").expect("asset domain"),
+        asset_name.parse().expect("asset name"),
+    );
+    let definition = route.map_or_else(
+        || AssetDefinition::numeric(asset_definition.clone()),
+        |_| {
+            AssetDefinition::numeric(asset_definition.clone()).with_balance_scope_policy(
+                iroha_data_model::asset::AssetBalancePolicy::DataspaceRestricted,
+            )
+        },
+    );
+    let asset_id = |account: &AccountId| {
+        route.map_or_else(
+            || AssetId::of(asset_definition.clone(), account.clone()),
+            |dataspace| {
+                AssetId::with_scope(
+                    asset_definition.clone(),
+                    account.clone(),
+                    iroha_data_model::asset::AssetBalanceScope::Dataspace(dataspace),
+                )
+            },
+        )
+    };
+    let payer_asset = asset_id(&payer);
+    let tech_asset = asset_id(&tech);
+    let mut balances = vec![Asset::new(
+        payer_asset.clone(),
+        Quantity::from(initial_balance),
+    )];
+    if seed_tech_balance {
+        balances.push(Asset::new(tech_asset.clone(), Quantity::zero()));
+    }
+    let world = World::with_assets(
+        [payer_domain, tech_domain],
+        [
+            new_account_in_domain(&payer, "wonderland"),
+            new_account_in_domain(&tech, "ivm"),
+        ],
+        [definition.build(&payer)],
+        balances,
+        [],
+    );
+    let chain: ChainId = chain.parse().expect("test chain id");
+    let mut state = new_state(
+        world,
+        Kura::blank_kura_for_testing(),
+        query::store::LiveQueryStore::start_test(),
+        chain.clone(),
+    );
+    configure_gas_pipeline(&mut state, &tech, &asset_definition, rate);
+    GasFixture {
+        state,
+        chain,
+        payer,
+        payer_keypair,
+        tech,
+        asset_definition,
+        payer_asset,
+        tech_asset,
+        initial_balance,
+        rate,
+    }
+}
+
+fn sponsor_gas_fixture(chain: &str) -> SponsorGasFixture {
+    let (payer, payer_keypair) = gen_account_in("wonderland");
+    let (sponsor, _) = gen_account_in("wonderland");
+    let (custody, _) = gen_account_in("wonderland");
+    let (tech, _) = gen_account_in("ivm");
+    let payer_domain =
+        Domain::new(DomainId::try_new("wonderland", "universal").expect("payer domain"))
+            .build(&payer);
+    let tech_domain =
+        Domain::new(DomainId::try_new("ivm", "universal").expect("tech domain")).build(&tech);
+    let asset_definition = AssetDefinitionId::new(
+        DomainId::try_new("wonderland", "universal").expect("asset domain"),
+        "xor".parse().expect("asset name"),
+    );
+    let asset_id = |account: &AccountId| AssetId::of(asset_definition.clone(), account.clone());
+    let payer_asset = asset_id(&payer);
+    let sponsor_asset = asset_id(&sponsor);
+    let custody_asset = asset_id(&custody);
+    let tech_asset = asset_id(&tech);
+    let initial_balance = 100_000;
+    let rate = 10;
+    let world = World::with_assets(
+        [payer_domain, tech_domain],
+        [
+            new_account_in_domain(&payer, "wonderland"),
+            new_account_in_domain(&sponsor, "wonderland"),
+            new_account_in_domain(&custody, "wonderland"),
+            new_account_in_domain(&tech, "ivm"),
+        ],
+        [AssetDefinition::numeric(asset_definition.clone()).build(&payer)],
+        [
+            Asset::new(sponsor_asset.clone(), Quantity::from(initial_balance)),
+            Asset::new(payer_asset.clone(), Quantity::zero()),
+        ],
+        [],
+    );
+    let chain: ChainId = chain.parse().expect("test chain id");
+    let mut state = new_state(
+        world,
+        Kura::blank_kura_for_testing(),
+        query::store::LiveQueryStore::start_test(),
+        chain.clone(),
+    );
+    configure_gas_pipeline(&mut state, &tech, &asset_definition, rate);
+    {
+        let nexus = state.nexus.get_mut();
+        nexus.enabled = true;
+        nexus.fees.sponsor_vault_custody_account_id = custody.clone();
+    }
+    SponsorGasFixture {
+        state,
+        chain,
+        payer,
+        payer_keypair,
+        sponsor,
+        asset_definition,
+        payer_asset,
+        sponsor_asset,
+        custody_asset,
+        tech_asset,
+        initial_balance,
+        rate,
+    }
+}
+
+fn configure_gas_pipeline(
+    state: &mut State,
+    tech: &AccountId,
+    asset_definition: &AssetDefinitionId,
+    rate: u64,
+) {
+    let mut pipeline = state.pipeline.clone();
+    pipeline.gas.tech_account_id = tech.to_string();
+    pipeline.gas.accepted_assets = vec![asset_definition.to_string()];
+    pipeline.gas.units_per_gas = vec![iroha_config::parameters::actual::GasRate {
+        asset: asset_definition.to_string(),
+        units_per_gas: rate,
+        twap_local_per_xor: Numeric::one(),
+        liquidity: GasLiquidity::Tier2,
+        volatility: GasVolatility::Stable,
+    }];
+    state.set_pipeline(pipeline);
+}
+
+fn metadata_instruction(account: &AccountId) -> InstructionBox {
+    iroha_data_model::isi::SetKeyValue::account(
+        account.clone(),
+        "k".parse().expect("metadata key"),
+        iroha_primitives::json::Json::new("v"),
+    )
+    .into()
+}
+
+fn metered_native_executable(account: &AccountId) -> (InstructionBox, Executable, u64) {
+    let instruction = metadata_instruction(account);
+    let executable = Executable::from(core::iter::once(instruction.clone()));
+    let used = match &executable {
+        Executable::Instructions(instructions) => isi_gas::meter_instructions(instructions),
+        _ => unreachable!("native fixture must contain instructions"),
+    };
+    assert!(used > 0);
+    (instruction, executable, used)
+}
+
+fn authority_fee_payment(
+    asset_definition: &AssetDefinitionId,
+    capacity: u128,
+    gas_limit: Option<NonZeroU64>,
+) -> FeePaymentIntent {
+    FeePaymentIntent::authority(
+        vec![FeeChargeLimit::new(
+            FeeChargeKind::PipelineGas,
+            asset_definition.clone(),
+            Quantity::from(capacity),
+        )],
+        gas_limit,
+    )
+}
+
+fn signed_fee_transaction(
+    chain: &ChainId,
+    payer: &AccountId,
+    payer_keypair: &iroha_crypto::KeyPair,
+    executable: Executable,
+    fee_payment: FeePaymentIntent,
+) -> SignedTransaction {
+    TransactionBuilder::new(chain.clone(), payer.clone(), fee_payment)
+        .with_executable(executable)
+        .sign(payer_keypair.private_key())
+}
+
+fn numeric_asset_balance(
+    state_transaction: &iroha_core::state::StateTransaction<'_, '_>,
+    asset_id: &AssetId,
+) -> u128 {
+    state_transaction
+        .world
+        .assets()
+        .get(asset_id)
+        .expect("test asset exists")
+        .0
+        .as_numeric()
+        .try_mantissa_u128()
+        .expect("test asset balance fits u128")
+}
+
+fn numeric_asset_balance_or_zero(
+    state_transaction: &iroha_core::state::StateTransaction<'_, '_>,
+    asset_id: &AssetId,
+) -> u128 {
+    state_transaction
+        .world
+        .assets()
+        .get(asset_id)
+        .map(|asset| {
+            asset
+                .0
+                .as_numeric()
+                .try_mantissa_u128()
+                .expect("test asset balance fits u128")
+        })
+        .unwrap_or(0)
+}
+
 fn default_fee_sponsor_program_id(sponsor: &AccountId) -> FeeSponsorProgramId {
     FeeSponsorProgramId::new(
         sponsor.clone(),
@@ -123,294 +395,115 @@ fn provision_fee_sponsor_program(
     state_transaction.tx_call_hash = previous_call_hash;
 }
 
+fn assert_legacy_gas_limit_rejected(value: iroha_primitives::json::Json) {
+    let (payer, keypair) = gen_account_in("wonderland");
+    let mut metadata = Metadata::default();
+    metadata.insert("gas_limit".parse().expect("metadata key"), value);
+    let error = TransactionBuilder::new(
+        "test-chain".parse().expect("test chain id"),
+        payer.clone(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_executable(Executable::from(core::iter::once(metadata_instruction(
+        &payer,
+    ))))
+    .with_metadata(metadata)
+    .try_sign(keypair.private_key())
+    .expect_err("legacy gas_limit metadata must fail before signing");
+    assert_eq!(
+        error,
+        TransactionSignatureError::InvalidFeePaymentIntent(
+            "legacy transaction metadata key `gas_limit` is not supported".to_owned(),
+        )
+    );
+}
+
 #[test]
 fn non_vm_instructions_charge_fees() {
-    // 1) Minimal world: domains, accounts, asset definition, payer balance, tech account
-    let (alice_id, alice_kp) = gen_account_in("wonderland");
-    let (gas_id, _gas_kp) = gen_account_in("ivm");
-    let dom_w: Domain =
-        Domain::new(DomainId::try_new("wonderland", "universal").unwrap()).build(&alice_id);
-    let dom_i: Domain = Domain::new(DomainId::try_new("ivm", "universal").unwrap()).build(&gas_id);
-    let alice = new_account_in_domain(&alice_id, "wonderland");
-    let tech = new_account_in_domain(&gas_id, "ivm");
-    let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "xor".parse().unwrap(),
+    let fixture = gas_fixture("xor", 100_000, 10, None, "test-chain", false);
+    let (_, executable, minimum_used) = metered_native_executable(&fixture.payer);
+    let transaction = signed_fee_transaction(
+        &fixture.chain,
+        &fixture.payer,
+        &fixture.payer_keypair,
+        executable,
+        authority_fee_payment(
+            &fixture.asset_definition,
+            fixture.initial_balance,
+            NonZeroU64::new(1_000_000),
+        ),
     );
-    let ad: AssetDefinition = AssetDefinition::numeric(asset_def_id.clone()).build(&alice_id);
-    let payer_asset = AssetId::of(asset_def_id.clone(), alice_id.clone());
-    let init = 100_000u128;
-    let payer_balance = Asset::new(payer_asset.clone(), Quantity::from(init));
-    let world = World::with_assets([dom_w, dom_i], [alice, tech], [ad], [payer_balance], []);
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = query::store::LiveQueryStore::start_test();
-    let chain: ChainId = "test-chain".parse().unwrap();
-    let mut state = new_state(world, kura, query_handle, chain.clone());
-
-    // 2) Configure pipeline gas policy
-    let mut pipeline = state.pipeline.clone();
-    pipeline.gas.tech_account_id = gas_id.to_string();
-    pipeline.gas.accepted_assets = vec![asset_def_id.to_string()];
-    let rate: u64 = 10; // minimal units per one gas
-    pipeline.gas.units_per_gas = vec![iroha_config::parameters::actual::GasRate {
-        asset: asset_def_id.to_string(),
-        units_per_gas: rate,
-        twap_local_per_xor: Numeric::one(),
-        liquidity: GasLiquidity::Tier2,
-        volatility: GasVolatility::Stable,
-    }];
-    state.set_pipeline(pipeline);
-
-    // 3) Build a simple native ISI transaction (SetKeyValue<Account>)
-    let instruction: InstructionBox = iroha_data_model::isi::SetKeyValue::account(
-        alice_id.clone(),
-        "k".parse().unwrap(),
-        iroha_primitives::json::Json::new("v"),
-    )
-    .into();
-
-    let exec = Executable::from(core::iter::once(instruction.clone()));
-    let used = isi_gas::meter_instructions(match &exec {
-        Executable::Instructions(v) => v.as_ref(),
-        _ => unreachable!(),
-    });
-    assert!(used > 0);
-
-    let fee_payment = FeePaymentIntent::authority(
-        vec![FeeChargeLimit::new(
-            FeeChargeKind::PipelineGas,
-            asset_def_id.clone(),
-            Quantity::from(init),
-        )],
-        NonZeroU64::new(1_000_000),
-    );
-
-    let tx = iroha_data_model::transaction::TransactionBuilder::new(
-        chain,
-        alice_id.clone(),
-        fee_payment,
-    )
-    .with_executable(exec)
-    .sign(alice_kp.private_key());
-
-    // 4) Execute after genesis so the production fee exemption does not apply.
     let executor = Executor::default();
     let block_header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-    let mut block = state.block(block_header);
+    let mut block = fixture.state.block(block_header);
     let mut state_tx = block.transaction();
     let mut ivm_cache = iroha_core::smartcontracts::ivm::cache::IvmCache::new();
     executor
-        .execute_transaction(&mut state_tx, &alice_id, tx, &mut ivm_cache)
+        .execute_transaction(&mut state_tx, &fixture.payer, transaction, &mut ivm_cache)
         .expect("execution");
 
-    // Used gas is recorded for block-level accounting
-    assert!(state_tx.last_tx_gas_used >= used);
-
-    // Fee = used * rate (units_per_gas)
-    let fee = u128::from(state_tx.last_tx_gas_used) * u128::from(rate);
-
-    // Read balances and assert transfer took place
-    let payer_balance_after = state_tx
-        .world
-        .assets()
-        .get(&payer_asset)
-        .expect("payer asset exists")
-        .0
-        .as_numeric()
-        .try_mantissa_u128()
-        .unwrap();
-    let payee_balance_after = state_tx
-        .world
-        .assets()
-        .get(&AssetId::of(asset_def_id.clone(), gas_id.clone()))
-        .expect("tech account asset exists")
-        .0
-        .as_numeric()
-        .try_mantissa_u128()
-        .unwrap();
-
-    assert_eq!(payer_balance_after, init - fee);
-    assert_eq!(payee_balance_after, fee);
+    assert!(state_tx.last_tx_gas_used >= minimum_used);
+    let fee = u128::from(state_tx.last_tx_gas_used) * u128::from(fixture.rate);
+    assert_eq!(
+        numeric_asset_balance(&state_tx, &fixture.payer_asset),
+        fixture.initial_balance - fee
+    );
+    assert_eq!(numeric_asset_balance(&state_tx, &fixture.tech_asset), fee);
 }
 
 #[test]
 fn non_vm_instructions_charge_restricted_gas_asset_on_current_route() {
-    let (alice_id, alice_kp) = gen_account_in("wonderland");
-    let (gas_id, _gas_kp) = gen_account_in("ivm");
     let route = DataSpaceId::new(10);
-    let dom_w: Domain =
-        Domain::new(DomainId::try_new("wonderland", "universal").unwrap()).build(&alice_id);
-    let dom_i: Domain = Domain::new(DomainId::try_new("ivm", "universal").unwrap()).build(&gas_id);
-    let alice = new_account_in_domain(&alice_id, "wonderland");
-    let tech = new_account_in_domain(&gas_id, "ivm");
-    let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "routegas".parse().unwrap(),
+    let fixture = gas_fixture("routegas", 100_000, 10, Some(route), "test-chain", false);
+    let (_, executable, _) = metered_native_executable(&fixture.payer);
+    let transaction = signed_fee_transaction(
+        &fixture.chain,
+        &fixture.payer,
+        &fixture.payer_keypair,
+        executable,
+        authority_fee_payment(
+            &fixture.asset_definition,
+            fixture.initial_balance,
+            NonZeroU64::new(1_000_000),
+        ),
     );
-    let ad: AssetDefinition = AssetDefinition::numeric(asset_def_id.clone())
-        .with_balance_scope_policy(iroha_data_model::asset::AssetBalancePolicy::DataspaceRestricted)
-        .build(&alice_id);
-    let payer_asset = AssetId::with_scope(
-        asset_def_id.clone(),
-        alice_id.clone(),
-        iroha_data_model::asset::AssetBalanceScope::Dataspace(route),
-    );
-    let init = 100_000u128;
-    let payer_balance = Asset::new(payer_asset.clone(), Quantity::from(init));
-    let world = World::with_assets([dom_w, dom_i], [alice, tech], [ad], [payer_balance], []);
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = query::store::LiveQueryStore::start_test();
-    let chain: ChainId = "test-chain".parse().unwrap();
-    let mut state = new_state(world, kura, query_handle, chain.clone());
-
-    let mut pipeline = state.pipeline.clone();
-    pipeline.gas.tech_account_id = gas_id.to_string();
-    pipeline.gas.accepted_assets = vec![asset_def_id.to_string()];
-    let rate: u64 = 10;
-    pipeline.gas.units_per_gas = vec![iroha_config::parameters::actual::GasRate {
-        asset: asset_def_id.to_string(),
-        units_per_gas: rate,
-        twap_local_per_xor: Numeric::one(),
-        liquidity: GasLiquidity::Tier2,
-        volatility: GasVolatility::Stable,
-    }];
-    state.set_pipeline(pipeline);
-
-    let instruction: InstructionBox = iroha_data_model::isi::SetKeyValue::account(
-        alice_id.clone(),
-        "k".parse().unwrap(),
-        iroha_primitives::json::Json::new("v"),
-    )
-    .into();
-    let exec = Executable::from(core::iter::once(instruction.clone()));
-    let used = isi_gas::meter_instructions(match &exec {
-        Executable::Instructions(v) => v.as_ref(),
-        _ => unreachable!(),
-    });
-    assert!(used > 0);
-
-    let fee_payment = FeePaymentIntent::authority(
-        vec![FeeChargeLimit::new(
-            FeeChargeKind::PipelineGas,
-            asset_def_id.clone(),
-            Quantity::from(init),
-        )],
-        NonZeroU64::new(1_000_000),
-    );
-    let tx = iroha_data_model::transaction::TransactionBuilder::new(
-        chain,
-        alice_id.clone(),
-        fee_payment,
-    )
-    .with_executable(exec)
-    .sign(alice_kp.private_key());
-
     let executor = Executor::default();
     let block_header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-    let mut block = state.block(block_header);
+    let mut block = fixture.state.block(block_header);
     let mut state_tx = block.transaction();
     state_tx.current_dataspace_id = Some(route);
     let mut ivm_cache = iroha_core::smartcontracts::ivm::cache::IvmCache::new();
     executor
-        .execute_transaction(&mut state_tx, &alice_id, tx, &mut ivm_cache)
+        .execute_transaction(&mut state_tx, &fixture.payer, transaction, &mut ivm_cache)
         .expect("execution");
 
     assert_eq!(state_tx.current_dataspace_id, Some(route));
-    let fee = u128::from(state_tx.last_tx_gas_used) * u128::from(rate);
-    let payee_asset = AssetId::with_scope(
-        asset_def_id.clone(),
-        gas_id.clone(),
-        iroha_data_model::asset::AssetBalanceScope::Dataspace(route),
+    let fee = u128::from(state_tx.last_tx_gas_used) * u128::from(fixture.rate);
+    assert_eq!(
+        numeric_asset_balance(&state_tx, &fixture.payer_asset),
+        fixture.initial_balance - fee
     );
-    let payer_balance_after = state_tx
-        .world
-        .assets()
-        .get(&payer_asset)
-        .expect("payer route-scoped asset exists")
-        .0
-        .as_numeric()
-        .try_mantissa_u128()
-        .unwrap();
-    let payee_balance_after = state_tx
-        .world
-        .assets()
-        .get(&payee_asset)
-        .expect("tech account route-scoped asset exists")
-        .0
-        .as_numeric()
-        .try_mantissa_u128()
-        .unwrap();
-    assert_eq!(payer_balance_after, init - fee);
-    assert_eq!(payee_balance_after, fee);
+    assert_eq!(numeric_asset_balance(&state_tx, &fixture.tech_asset), fee);
 }
 
 #[test]
 fn non_vm_instructions_can_charge_gas_to_fee_sponsor() {
-    // 1) Minimal world: domains, accounts, asset definition, sponsor balance, custody, and tech account
-    let (alice_id, alice_kp) = gen_account_in("wonderland");
-    let (sponsor_id, _sponsor_kp) = gen_account_in("wonderland");
-    let (custody_id, _custody_kp) = gen_account_in("wonderland");
-    let (gas_id, _gas_kp) = gen_account_in("ivm");
-    let dom_w: Domain =
-        Domain::new(DomainId::try_new("wonderland", "universal").unwrap()).build(&alice_id);
-    let dom_i: Domain = Domain::new(DomainId::try_new("ivm", "universal").unwrap()).build(&gas_id);
-    let alice = new_account_in_domain(&alice_id, "wonderland");
-    let sponsor = new_account_in_domain(&sponsor_id, "wonderland");
-    let custody = new_account_in_domain(&custody_id, "wonderland");
-    let tech = new_account_in_domain(&gas_id, "ivm");
-    let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "xor".parse().unwrap(),
-    );
-    let ad: AssetDefinition = AssetDefinition::numeric(asset_def_id.clone()).build(&alice_id);
-    let payer_asset = AssetId::of(asset_def_id.clone(), alice_id.clone());
-    let sponsor_asset = AssetId::of(asset_def_id.clone(), sponsor_id.clone());
-    let custody_asset = AssetId::of(asset_def_id.clone(), custody_id.clone());
-    let init = 100_000u128;
-    let sponsor_balance = Asset::new(sponsor_asset.clone(), Quantity::from(init));
-    let payer_balance = Asset::new(payer_asset.clone(), Quantity::from(0_u64));
-    let world = World::with_assets(
-        [dom_w, dom_i],
-        [alice, sponsor, custody, tech],
-        [ad],
-        [sponsor_balance, payer_balance],
-        [],
-    );
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = query::store::LiveQueryStore::start_test();
-    let chain: ChainId = "test-chain".parse().unwrap();
-    let mut state = new_state(world, kura, query_handle, chain.clone());
-    state.nexus.get_mut().fees.sponsor_vault_custody_account_id = custody_id.clone();
+    let SponsorGasFixture {
+        state,
+        chain,
+        payer: alice_id,
+        payer_keypair: alice_kp,
+        sponsor: sponsor_id,
+        asset_definition: asset_def_id,
+        payer_asset,
+        sponsor_asset,
+        custody_asset,
+        tech_asset,
+        initial_balance: init,
+        rate,
+    } = sponsor_gas_fixture("test-chain");
 
-    // 2) Configure pipeline gas policy.
-    let mut pipeline = state.pipeline.clone();
-    pipeline.gas.tech_account_id = gas_id.to_string();
-    pipeline.gas.accepted_assets = vec![asset_def_id.to_string()];
-    let rate: u64 = 10; // minimal units per one gas
-    pipeline.gas.units_per_gas = vec![iroha_config::parameters::actual::GasRate {
-        asset: asset_def_id.to_string(),
-        units_per_gas: rate,
-        twap_local_per_xor: Numeric::one(),
-        liquidity: GasLiquidity::Tier2,
-        volatility: GasVolatility::Stable,
-    }];
-    state.set_pipeline(pipeline);
-    state.nexus.get_mut().enabled = true;
-
-    // 3) Build a simple native ISI transaction (SetKeyValue<Account>)
-    let instruction: InstructionBox = iroha_data_model::isi::SetKeyValue::account(
-        alice_id.clone(),
-        "k".parse().unwrap(),
-        iroha_primitives::json::Json::new("v"),
-    )
-    .into();
-
-    let exec = Executable::from(core::iter::once(instruction.clone()));
-    let used = isi_gas::meter_instructions(match &exec {
-        Executable::Instructions(v) => v.as_ref(),
-        _ => unreachable!(),
-    });
-    assert!(used > 0);
+    let (instruction, executable, used) = metered_native_executable(&alice_id);
 
     let program_id = default_fee_sponsor_program_id(&sponsor_id);
     let fee_payment = FeePaymentIntent::sponsor(
@@ -424,13 +517,7 @@ fn non_vm_instructions_can_charge_gas_to_fee_sponsor() {
         None,
     );
 
-    let tx = iroha_data_model::transaction::TransactionBuilder::new(
-        chain,
-        alice_id.clone(),
-        fee_payment,
-    )
-    .with_executable(exec)
-    .sign(alice_kp.private_key());
+    let tx = signed_fee_transaction(&chain, &alice_id, &alice_kp, executable, fee_payment);
 
     // 4) Execute after genesis and verify sponsored fee transfer.
     let executor = Executor::default();
@@ -462,39 +549,10 @@ fn non_vm_instructions_can_charge_gas_to_fee_sponsor() {
     let fee = u128::from(state_tx.last_tx_gas_used) * u128::from(rate);
 
     // Funding moved the allocation into protocol custody; charging moves only the fee to tech.
-    let payer_balance_after = state_tx
-        .world
-        .assets()
-        .get(&payer_asset)
-        .expect("payer asset exists")
-        .0
-        .as_numeric()
-        .try_mantissa_u128()
-        .unwrap();
-    let sponsor_balance_after = state_tx
-        .world
-        .assets()
-        .get(&sponsor_asset)
-        .map(|asset| asset.0.as_numeric().try_mantissa_u128().unwrap())
-        .unwrap_or(0);
-    let custody_balance_after = state_tx
-        .world
-        .assets()
-        .get(&custody_asset)
-        .expect("custody asset exists")
-        .0
-        .as_numeric()
-        .try_mantissa_u128()
-        .unwrap();
-    let payee_balance_after = state_tx
-        .world
-        .assets()
-        .get(&AssetId::of(asset_def_id.clone(), gas_id.clone()))
-        .expect("tech account asset exists")
-        .0
-        .as_numeric()
-        .try_mantissa_u128()
-        .unwrap();
+    let payer_balance_after = numeric_asset_balance(&state_tx, &payer_asset);
+    let sponsor_balance_after = numeric_asset_balance_or_zero(&state_tx, &sponsor_asset);
+    let custody_balance_after = numeric_asset_balance(&state_tx, &custody_asset);
+    let payee_balance_after = numeric_asset_balance(&state_tx, &tech_asset);
 
     assert_eq!(payer_balance_after, 0);
     assert_eq!(sponsor_balance_after, 0);
@@ -506,52 +564,22 @@ fn non_vm_instructions_can_charge_gas_to_fee_sponsor() {
 fn non_vm_instructions_can_charge_gas_to_fee_sponsor_via_overlay_pipeline() {
     use iroha_core::block::{BlockBuilder, ValidBlock};
 
-    let (alice_id, alice_kp) = gen_account_in("wonderland");
-    let (sponsor_id, _sponsor_kp) = gen_account_in("wonderland");
-    let (custody_id, _custody_kp) = gen_account_in("wonderland");
-    let (gas_id, _gas_kp) = gen_account_in("ivm");
-    let dom_w: Domain =
-        Domain::new(DomainId::try_new("wonderland", "universal").unwrap()).build(&alice_id);
-    let dom_i: Domain = Domain::new(DomainId::try_new("ivm", "universal").unwrap()).build(&gas_id);
-    let alice = new_account_in_domain(&alice_id, "wonderland");
-    let sponsor = new_account_in_domain(&sponsor_id, "wonderland");
-    let custody = new_account_in_domain(&custody_id, "wonderland");
-    let tech = new_account_in_domain(&gas_id, "ivm");
-    let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "xor".parse().unwrap(),
-    );
-    let ad: AssetDefinition = AssetDefinition::numeric(asset_def_id.clone()).build(&alice_id);
-    let payer_asset = AssetId::of(asset_def_id.clone(), alice_id.clone());
-    let sponsor_asset = AssetId::of(asset_def_id.clone(), sponsor_id.clone());
-    let custody_asset = AssetId::of(asset_def_id.clone(), custody_id.clone());
-    let tech_asset = AssetId::of(asset_def_id.clone(), gas_id.clone());
-    let init = 100_000u128;
-    let sponsor_balance = Asset::new(sponsor_asset.clone(), Quantity::from(init));
-    let payer_balance = Asset::new(payer_asset.clone(), Quantity::from(0_u64));
-    let world = World::with_assets(
-        [dom_w, dom_i],
-        [alice, sponsor, custody, tech],
-        [ad],
-        [sponsor_balance, payer_balance],
-        [],
-    );
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = query::store::LiveQueryStore::start_test();
-    let chain: ChainId = "00000000-0000-0000-0000-000000000000".parse().unwrap();
-    let mut state = new_state(world, kura, query_handle, chain.clone());
-    {
-        let nexus = state.nexus.get_mut();
-        nexus.enabled = true;
-        nexus.fees.sponsor_vault_custody_account_id = custody_id.clone();
-    }
+    let SponsorGasFixture {
+        mut state,
+        chain,
+        payer: alice_id,
+        payer_keypair: alice_kp,
+        sponsor: sponsor_id,
+        asset_definition: asset_def_id,
+        payer_asset,
+        sponsor_asset,
+        custody_asset,
+        tech_asset,
+        initial_balance: init,
+        rate: _,
+    } = sponsor_gas_fixture("00000000-0000-0000-0000-000000000000");
     let program_id = default_fee_sponsor_program_id(&sponsor_id);
-    let instruction: InstructionBox = iroha_data_model::isi::SetKeyValue::account(
-        alice_id.clone(),
-        "k".parse().unwrap(),
-        iroha_primitives::json::Json::new("v"),
-    )
-    .into();
+    let instruction = metadata_instruction(&alice_id);
 
     let setup_block = BlockBuilder::new(Vec::new())
         .chain(0, None)
@@ -605,17 +633,6 @@ fn non_vm_instructions_can_charge_gas_to_fee_sponsor_via_overlay_pipeline() {
         );
     }
 
-    let mut pipeline = state.pipeline.clone();
-    pipeline.gas.tech_account_id = gas_id.to_string();
-    pipeline.gas.accepted_assets = vec![asset_def_id.to_string()];
-    pipeline.gas.units_per_gas = vec![iroha_config::parameters::actual::GasRate {
-        asset: asset_def_id.to_string(),
-        units_per_gas: 10,
-        twap_local_per_xor: Numeric::one(),
-        liquidity: GasLiquidity::Tier2,
-        volatility: GasVolatility::Stable,
-    }];
-    state.set_pipeline(pipeline);
     state.nexus.get_mut().enabled = false;
 
     let fee_payment = FeePaymentIntent::sponsor(
@@ -628,13 +645,13 @@ fn non_vm_instructions_can_charge_gas_to_fee_sponsor_via_overlay_pipeline() {
         )],
         None,
     );
-    let tx = iroha_data_model::transaction::TransactionBuilder::new(
-        chain,
-        alice_id.clone(),
+    let tx = signed_fee_transaction(
+        &chain,
+        &alice_id,
+        &alice_kp,
+        Executable::from(core::iter::once(instruction)),
         fee_payment,
-    )
-    .with_executable(Executable::from(core::iter::once(instruction)))
-    .sign(alice_kp.private_key());
+    );
 
     let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
     // Build a height>1 block so genesis fee bypass never applies in this test.
@@ -655,30 +672,9 @@ fn non_vm_instructions_can_charge_gas_to_fee_sponsor_via_overlay_pipeline() {
     let inspect_header = BlockHeader::new(nonzero!(3_u64), None, None, None, 0, 0);
     let mut inspect_block = state.block(inspect_header);
     let inspect_tx = inspect_block.transaction();
-    let payer_balance_after = inspect_tx
-        .world
-        .assets()
-        .get(&payer_asset)
-        .expect("payer asset exists")
-        .0
-        .as_numeric()
-        .try_mantissa_u128()
-        .unwrap();
-    let sponsor_balance_after = inspect_tx
-        .world
-        .assets()
-        .get(&sponsor_asset)
-        .map(|asset| asset.0.as_numeric().try_mantissa_u128().unwrap())
-        .unwrap_or(0);
-    let custody_balance_after = inspect_tx
-        .world
-        .assets()
-        .get(&custody_asset)
-        .expect("custody asset exists")
-        .0
-        .as_numeric()
-        .try_mantissa_u128()
-        .unwrap();
+    let payer_balance_after = numeric_asset_balance(&inspect_tx, &payer_asset);
+    let sponsor_balance_after = numeric_asset_balance_or_zero(&inspect_tx, &sponsor_asset);
+    let custody_balance_after = numeric_asset_balance(&inspect_tx, &custody_asset);
     let account_after = inspect_tx
         .world
         .accounts()
@@ -694,12 +690,7 @@ fn non_vm_instructions_can_charge_gas_to_fee_sponsor_via_overlay_pipeline() {
     assert_eq!(payer_balance_after, 0);
     assert_eq!(sponsor_balance_after, 0);
     assert!(custody_balance_after < init);
-    let payee_balance_after = inspect_tx
-        .world
-        .assets()
-        .get(&tech_asset)
-        .map(|asset| asset.0.as_numeric().try_mantissa_u128().unwrap())
-        .unwrap_or(0);
+    let payee_balance_after = numeric_asset_balance_or_zero(&inspect_tx, &tech_asset);
     assert!(
         payee_balance_after > 0,
         "gas fee recipient must receive sponsored fee units"
@@ -710,46 +701,25 @@ fn non_vm_instructions_can_charge_gas_to_fee_sponsor_via_overlay_pipeline() {
 fn genesis_overlay_pipeline_transactions_remain_fee_free() {
     use iroha_core::block::{BlockBuilder, ValidBlock};
 
-    let (alice_id, alice_kp) = gen_account_in("wonderland");
-    let (gas_id, _gas_kp) = gen_account_in("ivm");
-    let dom_w: Domain =
-        Domain::new(DomainId::try_new("wonderland", "universal").unwrap()).build(&alice_id);
-    let dom_i: Domain = Domain::new(DomainId::try_new("ivm", "universal").unwrap()).build(&gas_id);
-    let alice = new_account_in_domain(&alice_id, "wonderland");
-    let tech = new_account_in_domain(&gas_id, "ivm");
-    let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "xor".parse().unwrap(),
+    let GasFixture {
+        mut state,
+        chain,
+        payer: alice_id,
+        payer_keypair: alice_kp,
+        tech: gas_id,
+        asset_definition: asset_def_id,
+        payer_asset,
+        tech_asset,
+        initial_balance: init,
+        rate: _,
+    } = gas_fixture(
+        "xor",
+        100_000,
+        10,
+        None,
+        "00000000-0000-0000-0000-000000000000",
+        true,
     );
-    let ad: AssetDefinition = AssetDefinition::numeric(asset_def_id.clone()).build(&alice_id);
-    let payer_asset = AssetId::of(asset_def_id.clone(), alice_id.clone());
-    let tech_asset = AssetId::of(asset_def_id.clone(), gas_id.clone());
-    let init = 100_000u128;
-    let payer_balance = Asset::new(payer_asset.clone(), Quantity::from(init));
-    let tech_balance = Asset::new(tech_asset.clone(), Quantity::from(0_u64));
-    let world = World::with_assets(
-        [dom_w, dom_i],
-        [alice, tech],
-        [ad],
-        [payer_balance, tech_balance],
-        [],
-    );
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = query::store::LiveQueryStore::start_test();
-    let chain: ChainId = "00000000-0000-0000-0000-000000000000".parse().unwrap();
-    let mut state = new_state(world, kura, query_handle, chain.clone());
-
-    let mut pipeline = state.pipeline.clone();
-    pipeline.gas.tech_account_id = gas_id.to_string();
-    pipeline.gas.accepted_assets = vec![asset_def_id.to_string()];
-    pipeline.gas.units_per_gas = vec![iroha_config::parameters::actual::GasRate {
-        asset: asset_def_id.to_string(),
-        units_per_gas: 10,
-        twap_local_per_xor: Numeric::one(),
-        liquidity: GasLiquidity::Tier2,
-        volatility: GasVolatility::Stable,
-    }];
-    state.set_pipeline(pipeline);
     {
         let nexus = state.nexus.get_mut();
         nexus.enabled = true;
@@ -761,17 +731,13 @@ fn genesis_overlay_pipeline_transactions_remain_fee_free() {
         nexus.fees.fee_sink_account_id = gas_id.to_string();
     }
 
-    let instruction: InstructionBox = iroha_data_model::isi::SetKeyValue::account(
-        alice_id.clone(),
-        "k".parse().unwrap(),
-        iroha_primitives::json::Json::new("v"),
-    )
-    .into();
-    let fee_payment = FeePaymentIntent::authority(Vec::new(), None);
-
-    let tx = TransactionBuilder::new(chain, alice_id.clone(), fee_payment)
-        .with_executable(Executable::from(core::iter::once(instruction)))
-        .sign(alice_kp.private_key());
+    let tx = signed_fee_transaction(
+        &chain,
+        &alice_id,
+        &alice_kp,
+        Executable::from(core::iter::once(metadata_instruction(&alice_id))),
+        FeePaymentIntent::authority(Vec::new(), None),
+    );
 
     let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
     let block = BlockBuilder::new(vec![accepted])
@@ -799,24 +765,8 @@ fn genesis_overlay_pipeline_transactions_remain_fee_free() {
             .is_some(),
         "overlay transaction must apply instruction effects"
     );
-    let payer_balance_after = inspect_tx
-        .world
-        .assets()
-        .get(&payer_asset)
-        .expect("payer asset exists")
-        .0
-        .as_numeric()
-        .try_mantissa_u128()
-        .unwrap();
-    let payee_balance_after = inspect_tx
-        .world
-        .assets()
-        .get(&tech_asset)
-        .expect("tech account asset exists")
-        .0
-        .as_numeric()
-        .try_mantissa_u128()
-        .unwrap();
+    let payer_balance_after = numeric_asset_balance(&inspect_tx, &payer_asset);
+    let payee_balance_after = numeric_asset_balance(&inspect_tx, &tech_asset);
     assert_eq!(payer_balance_after, init);
     assert_eq!(payee_balance_after, 0);
 }
@@ -883,41 +833,11 @@ fn non_vm_gas_limit_too_low_rejects() {
 
 #[test]
 fn ivm_syscall_charges_fees() {
-    let (alice_id, alice_kp) = gen_account_in("wonderland");
-    let (gas_id, _gas_kp) = gen_account_in("ivm");
-    let dom_w: Domain =
-        Domain::new(DomainId::try_new("wonderland", "universal").unwrap()).build(&alice_id);
-    let dom_i: Domain = Domain::new(DomainId::try_new("ivm", "universal").unwrap()).build(&gas_id);
-    let alice = new_account_in_domain(&alice_id, "wonderland");
-    let tech = new_account_in_domain(&gas_id, "ivm");
-    let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "xor".parse().unwrap(),
-    );
-    let ad: AssetDefinition = AssetDefinition::numeric(asset_def_id.clone()).build(&alice_id);
-    let payer_asset = AssetId::of(asset_def_id.clone(), alice_id.clone());
     let rate: u64 = 10;
     let gas_bound = 1_000_000_u64;
     let fee_capacity = u128::from(gas_bound) * u128::from(rate);
     let init = fee_capacity + 100;
-    let payer_balance = Asset::new(payer_asset.clone(), Quantity::from(init));
-    let world = World::with_assets([dom_w, dom_i], [alice, tech], [ad], [payer_balance], []);
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = query::store::LiveQueryStore::start_test();
-    let chain: ChainId = "test-chain".parse().unwrap();
-    let mut state = new_state(world, kura, query_handle, chain.clone());
-
-    let mut pipeline = state.pipeline.clone();
-    pipeline.gas.tech_account_id = gas_id.to_string();
-    pipeline.gas.accepted_assets = vec![asset_def_id.to_string()];
-    pipeline.gas.units_per_gas = vec![iroha_config::parameters::actual::GasRate {
-        asset: asset_def_id.to_string(),
-        units_per_gas: rate,
-        twap_local_per_xor: Numeric::one(),
-        liquidity: GasLiquidity::Tier2,
-        volatility: GasVolatility::Stable,
-    }];
-    state.set_pipeline(pipeline);
+    let fixture = gas_fixture("xor", init, rate, None, "test-chain", false);
 
     let scall = encoding::wide::encode_sys(
         instruction::wide::system::SCALL,
@@ -933,32 +853,27 @@ fn ivm_syscall_charges_fees() {
 
     let exec = Executable::Ivm(IvmBytecode::from_compiled(program));
 
-    let fee_payment = FeePaymentIntent::authority(
-        vec![FeeChargeLimit::new(
-            FeeChargeKind::PipelineGas,
-            asset_def_id.clone(),
-            Quantity::from(fee_capacity),
-        )],
-        NonZeroU64::new(gas_bound),
+    let tx = signed_fee_transaction(
+        &fixture.chain,
+        &fixture.payer,
+        &fixture.payer_keypair,
+        exec,
+        authority_fee_payment(
+            &fixture.asset_definition,
+            fee_capacity,
+            NonZeroU64::new(gas_bound),
+        ),
     );
-
-    let tx = iroha_data_model::transaction::TransactionBuilder::new(
-        chain,
-        alice_id.clone(),
-        fee_payment,
-    )
-    .with_executable(exec)
-    .sign(alice_kp.private_key());
 
     let executor = Executor::default();
     let block_header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-    let mut block = state.block(block_header);
+    let mut block = fixture.state.block(block_header);
     let mut state_tx = block.transaction();
     let contract_route = iroha_data_model::nexus::DataSpaceId::new(10);
     state_tx.current_dataspace_id = Some(contract_route);
     let mut ivm_cache = iroha_core::smartcontracts::ivm::cache::IvmCache::new();
     executor
-        .execute_transaction(&mut state_tx, &alice_id, tx, &mut ivm_cache)
+        .execute_transaction(&mut state_tx, &fixture.payer, tx, &mut ivm_cache)
         .expect("execution");
     assert_eq!(state_tx.current_dataspace_id, Some(contract_route));
 
@@ -969,137 +884,29 @@ fn ivm_syscall_charges_fees() {
     assert_eq!(state_tx.last_tx_gas_used, expected_debug_print_gas);
 
     let fee = u128::from(state_tx.last_tx_gas_used) * u128::from(rate);
-    let payer_balance_after = state_tx
-        .world
-        .assets()
-        .get(&payer_asset)
-        .expect("payer asset exists")
-        .0
-        .as_numeric()
-        .try_mantissa_u128()
-        .unwrap();
-    let payee_balance_after = state_tx
-        .world
-        .assets()
-        .get(&AssetId::of(asset_def_id.clone(), gas_id.clone()))
-        .expect("tech account asset exists")
-        .0
-        .as_numeric()
-        .try_mantissa_u128()
-        .unwrap();
+    let payer_balance_after = numeric_asset_balance(&state_tx, &fixture.payer_asset);
+    let payee_balance_after = numeric_asset_balance(&state_tx, &fixture.tech_asset);
     assert_eq!(payer_balance_after, init - fee);
     assert_eq!(payee_balance_after, fee);
 }
 
 #[test]
 fn legacy_gas_limit_metadata_string_is_rejected() {
-    let (alice_id, alice_kp) = gen_account_in("wonderland");
-    let instruction: InstructionBox = iroha_data_model::isi::SetKeyValue::account(
-        alice_id.clone(),
-        "k".parse().unwrap(),
-        iroha_primitives::json::Json::new("v"),
-    )
-    .into();
-    let exec = Executable::from(core::iter::once(instruction));
-
-    let mut md = Metadata::default();
-    md.insert(
-        "gas_limit".parse().unwrap(),
-        iroha_primitives::json::Json::new("not-a-number"),
-    );
-
-    let chain: ChainId = "test-chain".parse().unwrap();
-    let error = iroha_data_model::transaction::TransactionBuilder::new(
-        chain,
-        alice_id.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_executable(exec)
-    .with_metadata(md)
-    .try_sign(alice_kp.private_key())
-    .expect_err("legacy gas_limit metadata must fail before signing");
-    assert_eq!(
-        error,
-        TransactionSignatureError::InvalidFeePaymentIntent(
-            "legacy transaction metadata key `gas_limit` is not supported".to_owned(),
-        )
-    );
+    assert_legacy_gas_limit_rejected(iroha_primitives::json::Json::new("not-a-number"));
 }
 
 #[test]
 fn legacy_gas_limit_metadata_zero_is_rejected() {
-    let (alice_id, alice_kp) = gen_account_in("wonderland");
-    let instruction: InstructionBox = iroha_data_model::isi::SetKeyValue::account(
-        alice_id.clone(),
-        "k".parse().unwrap(),
-        iroha_primitives::json::Json::new("v"),
-    )
-    .into();
-    let exec = Executable::from(core::iter::once(instruction));
-
-    let mut md = Metadata::default();
-    md.insert(
-        "gas_limit".parse().unwrap(),
-        iroha_primitives::json::Json::new(0_u64),
-    );
-
-    let chain: ChainId = "test-chain".parse().unwrap();
-    let error = iroha_data_model::transaction::TransactionBuilder::new(
-        chain,
-        alice_id.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_executable(exec)
-    .with_metadata(md)
-    .try_sign(alice_kp.private_key())
-    .expect_err("legacy gas_limit metadata must fail before signing");
-    assert_eq!(
-        error,
-        TransactionSignatureError::InvalidFeePaymentIntent(
-            "legacy transaction metadata key `gas_limit` is not supported".to_owned(),
-        )
-    );
+    assert_legacy_gas_limit_rejected(iroha_primitives::json::Json::new(0_u64));
 }
 
 #[test]
 fn ivm_gas_fees_record_settlement_receipt() {
-    // 1) Minimal world: domains, accounts, asset definition, payer balance, tech account
-    let (alice_id, alice_kp) = gen_account_in("wonderland");
-    let (gas_id, _gas_kp) = gen_account_in("ivm");
-    let dom_w: Domain =
-        Domain::new(DomainId::try_new("wonderland", "universal").unwrap()).build(&alice_id);
-    let dom_i: Domain = Domain::new(DomainId::try_new("ivm", "universal").unwrap()).build(&gas_id);
-    let alice = new_account_in_domain(&alice_id, "wonderland");
-    let tech = new_account_in_domain(&gas_id, "ivm");
-    let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "xor".parse().unwrap(),
-    );
-    let ad: AssetDefinition = AssetDefinition::numeric(asset_def_id.clone()).build(&alice_id);
-    let payer_asset = AssetId::of(asset_def_id.clone(), alice_id.clone());
     let rate: u64 = 7;
     let gas_bound = 1_000_000_u64;
     let fee_capacity = u128::from(gas_bound) * u128::from(rate);
     let init = fee_capacity + 100;
-    let payer_balance = Asset::new(payer_asset.clone(), Quantity::from(init));
-    let world = World::with_assets([dom_w, dom_i], [alice, tech], [ad], [payer_balance], []);
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = query::store::LiveQueryStore::start_test();
-    let chain: ChainId = "test-chain".parse().unwrap();
-    let mut state = new_state(world, kura, query_handle, chain.clone());
-
-    // 2) Configure pipeline gas policy
-    let mut pipeline = state.pipeline.clone();
-    pipeline.gas.tech_account_id = gas_id.to_string();
-    pipeline.gas.accepted_assets = vec![asset_def_id.to_string()];
-    pipeline.gas.units_per_gas = vec![iroha_config::parameters::actual::GasRate {
-        asset: asset_def_id.to_string(),
-        units_per_gas: rate,
-        twap_local_per_xor: Numeric::one(),
-        liquidity: GasLiquidity::Tier2,
-        volatility: GasVolatility::Stable,
-    }];
-    state.set_pipeline(pipeline);
+    let fixture = gas_fixture("xor", init, rate, None, "test-chain", false);
 
     // 3) Build a minimal IVM program that consumes gas
     let mut code = Vec::new();
@@ -1116,32 +923,27 @@ fn ivm_gas_fees_record_settlement_receipt() {
     let mut program = meta.encode();
     program.extend_from_slice(&code);
 
-    let fee_payment = FeePaymentIntent::authority(
-        vec![FeeChargeLimit::new(
-            FeeChargeKind::PipelineGas,
-            asset_def_id.clone(),
-            Quantity::from(fee_capacity),
-        )],
-        NonZeroU64::new(gas_bound),
+    let tx = signed_fee_transaction(
+        &fixture.chain,
+        &fixture.payer,
+        &fixture.payer_keypair,
+        Executable::Ivm(IvmBytecode::from_compiled(program)),
+        authority_fee_payment(
+            &fixture.asset_definition,
+            fee_capacity,
+            NonZeroU64::new(gas_bound),
+        ),
     );
-
-    let tx = iroha_data_model::transaction::TransactionBuilder::new(
-        chain,
-        alice_id.clone(),
-        fee_payment,
-    )
-    .with_executable(Executable::Ivm(IvmBytecode::from_compiled(program)))
-    .sign(alice_kp.private_key());
     let tx_hash = tx.hash();
 
     // 4) Execute after genesis and verify settlement receipt is recorded.
     let executor = Executor::default();
     let block_header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-    let mut block = state.block(block_header);
+    let mut block = fixture.state.block(block_header);
     let mut state_tx = block.transaction();
     let mut ivm_cache = iroha_core::smartcontracts::ivm::cache::IvmCache::new();
     executor
-        .execute_transaction(&mut state_tx, &alice_id, tx, &mut ivm_cache)
+        .execute_transaction(&mut state_tx, &fixture.payer, tx, &mut ivm_cache)
         .expect("execution");
 
     assert!(state_tx.last_tx_gas_used > 0);
@@ -1151,84 +953,32 @@ fn ivm_gas_fees_record_settlement_receipt() {
     let record = receipts
         .remove(&tx_hash)
         .expect("settlement receipt recorded");
-    assert_eq!(record.asset_definition_id, asset_def_id);
+    assert_eq!(record.asset_definition_id, fixture.asset_definition);
     assert_eq!(record.local_amount, Quantity::from(fee));
 }
 
 #[test]
 fn rejected_tx_does_not_record_settlement_receipt_when_block_gas_limit_exceeded() {
-    let (alice_id, alice_kp) = gen_account_in("wonderland");
-    let (gas_id, _gas_kp) = gen_account_in("ivm");
-    let dom_w: Domain =
-        Domain::new(DomainId::try_new("wonderland", "universal").unwrap()).build(&alice_id);
-    let dom_i: Domain = Domain::new(DomainId::try_new("ivm", "universal").unwrap()).build(&gas_id);
-    let alice = new_account_in_domain(&alice_id, "wonderland");
-    let tech = new_account_in_domain(&gas_id, "ivm");
-    let asset_def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "xor".parse().unwrap(),
+    let fixture = gas_fixture("xor", 100_000, 10, None, "test-chain", false);
+    let (_, executable, used) = metered_native_executable(&fixture.payer);
+    let transaction = signed_fee_transaction(
+        &fixture.chain,
+        &fixture.payer,
+        &fixture.payer_keypair,
+        executable,
+        authority_fee_payment(
+            &fixture.asset_definition,
+            fixture.initial_balance,
+            NonZeroU64::new(1_000_000),
+        ),
     );
-    let ad: AssetDefinition = AssetDefinition::numeric(asset_def_id.clone()).build(&alice_id);
-
-    let instruction: InstructionBox = iroha_data_model::isi::SetKeyValue::account(
-        alice_id.clone(),
-        "k".parse().unwrap(),
-        iroha_primitives::json::Json::new("v"),
-    )
-    .into();
-    let exec = Executable::from(core::iter::once(instruction));
-    let used = isi_gas::meter_instructions(match &exec {
-        Executable::Instructions(v) => v.as_ref(),
-        _ => unreachable!(),
-    });
-    assert!(used > 0);
-
-    let rate: u64 = 10;
-    let fee = u128::from(used) * u128::from(rate);
-    let init = fee.saturating_add(100);
-    let payer_asset = AssetId::of(asset_def_id.clone(), alice_id.clone());
-    let payer_balance = Asset::new(payer_asset, Quantity::from(init));
-    let world = World::with_assets([dom_w, dom_i], [alice, tech], [ad], [payer_balance], []);
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = query::store::LiveQueryStore::start_test();
-    let chain: ChainId = "test-chain".parse().unwrap();
-    let mut state = new_state(world, kura, query_handle, chain.clone());
-
-    let mut pipeline = state.pipeline.clone();
-    pipeline.gas.tech_account_id = gas_id.to_string();
-    pipeline.gas.accepted_assets = vec![asset_def_id.to_string()];
-    pipeline.gas.units_per_gas = vec![iroha_config::parameters::actual::GasRate {
-        asset: asset_def_id.to_string(),
-        units_per_gas: rate,
-        twap_local_per_xor: Numeric::one(),
-        liquidity: GasLiquidity::Tier2,
-        volatility: GasVolatility::Stable,
-    }];
-    state.set_pipeline(pipeline);
-
-    let fee_payment = FeePaymentIntent::authority(
-        vec![FeeChargeLimit::new(
-            FeeChargeKind::PipelineGas,
-            asset_def_id.clone(),
-            Quantity::from(init),
-        )],
-        NonZeroU64::new(1_000_000),
-    );
-
-    let tx = iroha_data_model::transaction::TransactionBuilder::new(
-        chain,
-        alice_id.clone(),
-        fee_payment,
-    )
-    .with_executable(exec)
-    .sign(alice_kp.private_key());
 
     let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(block_header);
+    let mut block = fixture.state.block(block_header);
     block.gas_limit_per_block = used.saturating_sub(1);
 
     let mut ivm_cache = iroha_core::smartcontracts::ivm::cache::IvmCache::new();
-    let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
+    let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(transaction));
     let (_hash, res) = block.validate_transaction(accepted, &mut ivm_cache);
     assert!(matches!(
         res,

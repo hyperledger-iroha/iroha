@@ -1,0 +1,16 @@
+
+seiyaku StoredAccountView {
+  state AccountId Stored;
+
+  hajimari(AccountId account_id) {
+    Stored = account_id;
+  }
+
+  kotoage fn bind(AccountId account_id) authorize("AssetOps") {
+    Stored = account_id;
+  }
+
+  view fn stored() -> AccountId {
+    return Stored;
+  }
+}

@@ -135,6 +135,15 @@ pub(super) const PROVIDER_INGEST_SOURCE_STREAM_DOMAIN_V1: &[u8] =
 pub(super) const PROVIDER_INGEST_SOURCE_CHUNK_DOMAIN_V1: &[u8] =
     b"iroha.runtime-provider-broker.provider-ingest-source-chunk.v1";
 
+pub(super) fn scrub_bytes(bytes: &mut [u8]) {
+    bytes.fill(0);
+    let _ = std::hint::black_box(&*bytes);
+}
+
+pub(super) fn fmt_redacted(name: &str, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    formatter.debug_struct(name).finish_non_exhaustive()
+}
+
 pub(super) struct ScrubbedBytes {
     pub(super) bytes: Vec<u8>,
     pub(super) inbound_permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -218,8 +227,7 @@ impl Eq for ScrubbedBytes {}
 
 impl Drop for ScrubbedBytes {
     fn drop(&mut self) {
-        self.bytes.fill(0);
-        let _ = std::hint::black_box(&self.bytes);
+        scrub_bytes(&mut self.bytes);
     }
 }
 
@@ -241,8 +249,7 @@ impl std::ops::DerefMut for ScrubbedReadChunk {
 
 impl Drop for ScrubbedReadChunk {
     fn drop(&mut self) {
-        self.0.fill(0);
-        let _ = std::hint::black_box(&self.0);
+        scrub_bytes(&mut self.0);
     }
 }
 
@@ -267,8 +274,7 @@ impl fmt::Debug for BrokerFrameV1 {
 
 impl Drop for BrokerFrameV1 {
     fn drop(&mut self) {
-        self.body.fill(0);
-        let _ = std::hint::black_box(&self.body);
+        scrub_bytes(&mut self.body);
     }
 }
 

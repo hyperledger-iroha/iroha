@@ -1,0 +1,6 @@
+{{
+  "signatories": {{
+    "{account}": 1
+  }},
+  "quorum": 1,
+  "transaction_ttl_ms": 3600000

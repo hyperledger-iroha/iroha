@@ -1,0 +1,17 @@
+{
+          "schema_version": 1,
+          "guest_os": "DebianSlim",
+          "guest_images": {
+            "x86_64": {
+              "kernel_image_path": "/inrou/x86_64/vmlinux",
+              "rootfs_image_path": "/inrou/x86_64/rootfs.ext4",
+              "initrd_image_path": null
+            },
+            "aarch64": {
+              "kernel_image_path": "/inrou/aarch64/vmlinux",
+              "rootfs_image_path": "/inrou/aarch64/rootfs.ext4",
+              "initrd_image_path": null
+            }
+          },
+          "kernel_image_path": "/flat/vmlinux",
+          "rootfs_image_path": "/flat/rootfs.ext4"

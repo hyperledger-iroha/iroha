@@ -10,6 +10,46 @@ use crate::{
     codec::{encode_adaptive, encode_with_header_flags},
 };
 
+fn u64_frame_with_excess_padding() -> Vec<u8> {
+    let mut bytes = to_bytes::<u64>(&0x1122_3344_5566_7788).expect("encode header-framed payload");
+    let insert_at = Header::SIZE + payload_alignment_padding_for::<u64>();
+    bytes.insert(insert_at, 0); // extra padding beyond alignment
+    bytes.insert(insert_at, 0);
+    bytes
+}
+
+fn frame_string_payload(payload: &[u8], flags: u8) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut header = Header::new(
+        <String as NoritoSerialize>::schema_hash(),
+        payload.len() as u64,
+        crc64(payload),
+    );
+    header.flags |= flags;
+    header.write(&mut bytes).unwrap();
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+fn u64_exceeding_usize() -> Option<u64> {
+    u64::try_from((usize::MAX as u128).checked_add(1)?).ok()
+}
+
+fn assert_option_u32_roundtrip(value: Option<u32>) {
+    let decoded: Option<u32> = decode_from_bytes(&to_bytes(&value).unwrap()).unwrap();
+    assert_eq!(value, decoded);
+}
+
+fn assert_option_string_roundtrip(value: Option<String>) {
+    let decoded: Option<String> = decode_from_bytes(&to_bytes(&value).unwrap()).unwrap();
+    assert_eq!(value, decoded);
+}
+
+fn assert_result_string_roundtrip(value: Result<String, String>) {
+    let decoded: Result<String, String> = decode_from_bytes(&to_bytes(&value).unwrap()).unwrap();
+    assert_eq!(value, decoded);
+}
+
 #[test]
 fn encoder_sink_paths_produce_identical_bytes() {
     let value = 0xA1B2_C3D4_E5F6_0718_u64;
@@ -1253,36 +1293,21 @@ fn payload_without_padding_rejects_excess_prefix() {
 
 #[test]
 fn from_bytes_rejects_excess_padding() {
-    let value: u64 = 0x1122_3344_5566_7788;
-    let bytes = to_bytes(&value).expect("encode header-framed payload");
-    let insert_at = Header::SIZE + payload_alignment_padding_for::<u64>();
-    let mut mutated = Vec::with_capacity(bytes.len() + 2);
-    mutated.extend_from_slice(&bytes[..insert_at]);
-    mutated.extend_from_slice(&[0u8; 2]); // extra padding beyond alignment
-    mutated.extend_from_slice(&bytes[insert_at..]);
-
+    let mutated = u64_frame_with_excess_padding();
     let result = from_bytes::<u64>(&mutated);
     assert!(matches!(result, Err(Error::LengthMismatch)));
 }
 
 #[test]
 fn decode_from_bytes_rejects_excess_padding() {
-    let value: u64 = 0x1122_3344_5566_7788;
-    let bytes = to_bytes(&value).expect("encode header-framed payload");
-    let insert_at = Header::SIZE + payload_alignment_padding_for::<u64>();
-    let mut mutated = Vec::with_capacity(bytes.len() + 2);
-    mutated.extend_from_slice(&bytes[..insert_at]);
-    mutated.extend_from_slice(&[0u8; 2]); // extra padding beyond alignment
-    mutated.extend_from_slice(&bytes[insert_at..]);
-
+    let mutated = u64_frame_with_excess_padding();
     let result = crate::decode_from_bytes::<u64>(&mutated);
     assert!(matches!(result, Err(Error::LengthMismatch)));
 }
 
 #[test]
 fn from_bytes_rejects_trailing_bytes() {
-    let value: u64 = 0xCAFEBABE_DEADBEEF;
-    let mut bytes = to_bytes(&value).expect("encode header-framed payload");
+    let mut bytes = to_bytes::<u64>(&0xCAFEBABE_DEADBEEF).expect("encode header-framed payload");
     bytes.push(0);
 
     let result = from_bytes::<u64>(&bytes);
@@ -1292,8 +1317,7 @@ fn from_bytes_rejects_trailing_bytes() {
 #[test]
 fn from_bytes_rejects_invalid_flag_combo() {
     reset_decode_state();
-    let value: u64 = 0xABCD_EF01_2345_6789;
-    let mut bytes = to_bytes(&value).expect("encode header-framed payload");
+    let mut bytes = to_bytes::<u64>(&0xABCD_EF01_2345_6789).expect("encode header-framed payload");
     bytes[Header::SIZE - 1] = header_flags::FIELD_BITSET;
 
     let result = from_bytes::<u64>(&bytes);
@@ -1306,8 +1330,7 @@ fn from_bytes_rejects_invalid_flag_combo() {
 
 #[test]
 fn from_compressed_bytes_rejects_trailing_bytes() {
-    let value: u64 = 0x1111_2222_3333_4444;
-    let mut bytes = to_bytes(&value).expect("encode header-framed payload");
+    let mut bytes = to_bytes::<u64>(&0x1111_2222_3333_4444).expect("encode header-framed payload");
     bytes.push(0);
 
     let result = from_compressed_bytes::<u64>(&bytes);
@@ -1741,23 +1764,21 @@ fn collection_and_map_encoded_lengths_match_payloads() {
         assert_eq!(value.encoded_len_exact(), Some(bytes.len()));
     }
 
+    fn assert_collection_lengths() {
+        assert_lengths(&VecDeque::from([1_u16, 2, 3]));
+        assert_lengths(&LinkedList::from([4_u16, 5, 6]));
+        assert_lengths(&BinaryHeap::from([7_u16, 8, 9]));
+        assert_lengths(&BTreeSet::from([10_u16, 11, 12]));
+        assert_lengths(&HashSet::from([13_u16, 14, 15]));
+        assert_lengths(&BTreeMap::from([(1_u16, 2_u32), (3, 4)]));
+        assert_lengths(&HashMap::from([(5_u16, 6_u32), (7, 8)]));
+    }
+
     reset_decode_state();
-    assert_lengths(&VecDeque::from([1_u16, 2, 3]));
-    assert_lengths(&LinkedList::from([4_u16, 5, 6]));
-    assert_lengths(&BinaryHeap::from([7_u16, 8, 9]));
-    assert_lengths(&BTreeSet::from([10_u16, 11, 12]));
-    assert_lengths(&HashSet::from([13_u16, 14, 15]));
-    assert_lengths(&BTreeMap::from([(1_u16, 2_u32), (3, 4)]));
-    assert_lengths(&HashMap::from([(5_u16, 6_u32), (7, 8)]));
+    assert_collection_lengths();
 
     let _guard = DecodeFlagsGuard::enter(header_flags::PACKED_SEQ);
-    assert_lengths(&VecDeque::from([1_u16, 2, 3]));
-    assert_lengths(&LinkedList::from([4_u16, 5, 6]));
-    assert_lengths(&BinaryHeap::from([7_u16, 8, 9]));
-    assert_lengths(&BTreeSet::from([10_u16, 11, 12]));
-    assert_lengths(&HashSet::from([13_u16, 14, 15]));
-    assert_lengths(&BTreeMap::from([(1_u16, 2_u32), (3, 4)]));
-    assert_lengths(&HashMap::from([(5_u16, 6_u32), (7, 8)]));
+    assert_collection_lengths();
     reset_decode_state();
 }
 
@@ -1936,25 +1957,10 @@ fn arc_roundtrip() {
 
 #[test]
 fn option_roundtrip() {
-    let value = Some(5u32);
-    let bytes = to_bytes(&value).unwrap();
-    let decoded: Option<u32> = decode_from_bytes(&bytes).unwrap();
-    assert_eq!(value, decoded);
-
-    let none: Option<u32> = None;
-    let bytes = to_bytes(&none).unwrap();
-    let decoded: Option<u32> = decode_from_bytes(&bytes).unwrap();
-    assert_eq!(none, decoded);
-
-    let str_some: Option<String> = Some("abc".into());
-    let bytes = to_bytes(&str_some).unwrap();
-    let decoded: Option<String> = decode_from_bytes(&bytes).unwrap();
-    assert_eq!(str_some, decoded);
-
-    let str_none: Option<String> = None;
-    let bytes = to_bytes(&str_none).unwrap();
-    let decoded: Option<String> = decode_from_bytes(&bytes).unwrap();
-    assert_eq!(str_none, decoded);
+    assert_option_u32_roundtrip(Some(5u32));
+    assert_option_u32_roundtrip(None);
+    assert_option_string_roundtrip(Some("abc".into()));
+    assert_option_string_roundtrip(None);
 }
 
 #[test]
@@ -2104,15 +2110,8 @@ fn archived_cast_roundtrip() {
 
 #[test]
 fn result_string_roundtrip() {
-    let ok: Result<String, String> = Ok("ok".into());
-    let bytes = to_bytes(&ok).unwrap();
-    let decoded: Result<String, String> = decode_from_bytes(&bytes).unwrap();
-    assert_eq!(ok, decoded);
-
-    let err: Result<String, String> = Err("err".into());
-    let bytes = to_bytes(&err).unwrap();
-    let decoded: Result<String, String> = decode_from_bytes(&bytes).unwrap();
-    assert_eq!(err, decoded);
+    assert_result_string_roundtrip(Ok("ok".into()));
+    assert_result_string_roundtrip(Err("err".into()));
 }
 
 #[test]
@@ -2326,15 +2325,7 @@ fn header_driven_compact_len_string_decode() {
         payload.extend_from_slice(b"abc");
 
         // Compose header with COMPACT_LEN flag set
-        let mut bytes = Vec::new();
-        let mut header = Header::new(
-            <String as NoritoSerialize>::schema_hash(),
-            payload.len() as u64,
-            crc64(&payload),
-        );
-        header.flags |= header_flags::COMPACT_LEN;
-        header.write(&mut bytes).unwrap();
-        bytes.extend_from_slice(&payload);
+        let bytes = frame_string_payload(&payload, header_flags::COMPACT_LEN);
 
         let decoded: String = decode_from_bytes(&bytes).unwrap();
         assert_eq!(decoded, "abc");
@@ -2384,14 +2375,7 @@ fn header_driven_fixed_len_string_decode() {
     payload.extend_from_slice(b"abc");
 
     // Compose header without COMPACT_LEN flag
-    let mut bytes = Vec::new();
-    let header = Header::new(
-        <String as NoritoSerialize>::schema_hash(),
-        payload.len() as u64,
-        crc64(&payload),
-    );
-    header.write(&mut bytes).unwrap();
-    bytes.extend_from_slice(&payload);
+    let bytes = frame_string_payload(&payload, 0);
 
     let decoded: String = decode_from_bytes(&bytes).unwrap();
     assert_eq!(decoded, "abc");
@@ -2431,9 +2415,7 @@ fn strict_safe_read_len_and_decode_from_slice() {
 fn fixed_u64_length_respects_usize_limits() {
     reset_decode_state();
     let _guard = DecodeFlagsGuard::enter_with_hint(0, 0);
-    let overflow = (usize::MAX as u128)
-        .checked_add(1)
-        .and_then(|value| u64::try_from(value).ok());
+    let overflow = u64_exceeding_usize();
 
     if let Some(len) = overflow {
         let buf = len.to_le_bytes();
@@ -2460,9 +2442,7 @@ fn fixed_u64_length_respects_usize_limits() {
 fn owned_payload_len_respects_usize_limits() {
     reset_decode_state();
     let guard = DecodeFlagsGuard::enter_with_hint(0, 0);
-    let overflow = (usize::MAX as u128)
-        .checked_add(1)
-        .and_then(|value| u64::try_from(value).ok());
+    let overflow = u64_exceeding_usize();
 
     if let Some(len) = overflow {
         let mut buf = Vec::new();
@@ -2496,9 +2476,7 @@ fn decode_slice_usize_isize_respects_width() {
     assert_eq!(out, -9isize);
     assert_eq!(used, 8);
 
-    let overflow = (usize::MAX as u128)
-        .checked_add(1)
-        .and_then(|value| u64::try_from(value).ok());
+    let overflow = u64_exceeding_usize();
     if let Some(value) = overflow {
         let buf = value.to_le_bytes();
         let result = <usize as DecodeFromSlice>::decode_from_slice(&buf);

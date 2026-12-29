@@ -521,35 +521,8 @@ mod tests {
         fs::write(&src_path, bundle.to_cbor()).expect("write srcv2");
 
         let trustless_path = temp.path().join("trustless.toml");
-        fs::write(
-            &trustless_path,
-            r#"
-version = 1
-
-[merkle]
-chunk_window = 16
-max_parallel_streams = 4
-
-[kzg]
-trusted_setup = "/tmp/kzg.params"
-proof_cache = "/tmp/cache"
-max_gap_ms = 100
-
-[sdr]
-receipt_dir = "/tmp/sdr"
-max_lag_seconds = 8
-
-[pipeline]
-allow_hybrid_manifest = false
-reject_stale_cache_versions = true
-verify_cache_binding_header = true
-
-[logging]
-level = "info"
-emit_metrics = true
-"#,
-        )
-        .expect("trustless config");
+        fs::write(&trustless_path, include_str!("fixtures/v1/gateway-01.toml"))
+            .expect("trustless config");
 
         let outcome = run_gateway_pq_readiness(GatewayPqOptions {
             output_dir: out_dir.clone(),

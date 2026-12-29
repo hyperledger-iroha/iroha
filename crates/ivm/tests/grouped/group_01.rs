@@ -2,8 +2,12 @@
 
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 
-#[path = "../_debug_koto.rs"]
-mod _debug_koto;
+#[path = "../common.rs"]
+mod common;
+#[cfg(feature = "ivm_zk_tests")]
+#[path = "../poseidon_test_common.rs"]
+mod poseidon_test_common;
+
 #[path = "../abi_hash_table.rs"]
 mod abi_hash_table;
 #[path = "../abi_hash_versions.rs"]

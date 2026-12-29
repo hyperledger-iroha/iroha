@@ -1,0 +1,13 @@
+
+trusted_peers = [
+  "{base_pk}@127.0.0.1:1338",
+  "{other_pk}@127.0.0.1:1339",
+]
+
+[[trusted_peers_pop]]
+public_key = "{base_pk}"
+pop_hex = "{base_pop_hex}"
+
+[[trusted_peers_pop]]
+public_key = "{other_pk}"
+pop_hex = "{other_pop_hex}"

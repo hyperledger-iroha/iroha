@@ -1373,6 +1373,55 @@ mod tests {
 
     use super::*;
 
+    struct GenesisPeerFixture {
+        topology: UniqueVec<PeerId>,
+        entry: GenesisTopologyEntry,
+    }
+
+    fn genesis_peer_fixture() -> GenesisPeerFixture {
+        let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
+        let peer_id = PeerId::new(bls.public_key().clone());
+        GenesisPeerFixture {
+            topology: [peer_id.clone()].into_iter().collect(),
+            entry: GenesisTopologyEntry::new(
+                peer_id.clone(),
+                iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
+            ),
+        }
+    }
+
+    fn single_peer_genesis(extra_transactions: Vec<Vec<InstructionBox>>) -> GenesisBlock {
+        let fixture = genesis_peer_fixture();
+        genesis(extra_transactions, fixture.topology, vec![fixture.entry])
+    }
+
+    fn single_peer_unexecuted_genesis() -> (GenesisBlock, AccountId, Vec<PeerId>, KeyPair) {
+        init_instruction_registry();
+        let fixture = genesis_peer_fixture();
+        super::build_minimal_genesis_unexecuted(
+            Vec::new(),
+            fixture.topology,
+            vec![fixture.entry],
+            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
+        )
+    }
+
+    fn ensure_default_genesis_results(
+        block: &mut GenesisBlock,
+        genesis_account: &AccountId,
+        topology: &[PeerId],
+        genesis_key_pair: &KeyPair,
+    ) {
+        super::ensure_genesis_results(
+            block,
+            genesis_account,
+            topology,
+            genesis_key_pair,
+            None,
+            None,
+        );
+    }
+
     #[test]
     fn base_config_enables_confidential_verification() {
         let table = super::base_iroha_config();
@@ -1410,14 +1459,7 @@ mod tests {
 
     #[test]
     fn builds_signed_genesis_block() {
-        let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id].into_iter().collect();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
-        let block = genesis(Vec::new(), topology, vec![entry]);
+        let block = single_peer_genesis(Vec::new());
         assert!(block.0.signatures().next().is_some());
         assert!(
             block.0.has_results(),
@@ -1434,14 +1476,7 @@ mod tests {
         use iroha_core::block::check_genesis_block;
         use iroha_data_model::{asset::AssetDefinition, isi::Register};
 
-        let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id].into_iter().collect();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
-
+        let fixture = genesis_peer_fixture();
         let asset_definition_id: AssetDefinitionId = AssetDefinitionId::new(
             DomainId::try_new("wonderland", "universal").unwrap(),
             "genesis_extra".parse().unwrap(),
@@ -1450,7 +1485,7 @@ mod tests {
             AssetDefinition::numeric(asset_definition_id).with_name("Genesis Extra".to_owned()),
         ))];
 
-        let block = genesis(vec![instructions], topology, vec![entry]);
+        let block = genesis(vec![instructions], fixture.topology, vec![fixture.entry]);
         let genesis_account = AccountId::new(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone());
         check_genesis_block(
             &block.0,
@@ -1462,35 +1497,18 @@ mod tests {
 
     #[test]
     fn ensure_genesis_results_populates_when_preexecution_succeeds() {
-        init_instruction_registry();
-        let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id.clone()]
-            .into_iter()
-            .collect::<iroha_primitives::unique_vec::UniqueVec<_>>();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
         let (mut block, genesis_account, topology_vec, genesis_key_pair) =
-            super::build_minimal_genesis_unexecuted(
-                Vec::new(),
-                topology,
-                vec![entry],
-                SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
-            );
+            single_peer_unexecuted_genesis();
         assert_eq!(
             block.0.results().count(),
             0,
             "freshly built genesis block should lack transaction results"
         );
-        super::ensure_genesis_results(
+        ensure_default_genesis_results(
             &mut block,
             &genesis_account,
             &topology_vec,
             &genesis_key_pair,
-            None,
-            None,
         );
         assert!(
             block.0.has_results(),
@@ -1504,30 +1522,13 @@ mod tests {
 
     #[test]
     fn rebuild_block_with_results_preserves_committed_fragment_count() {
-        init_instruction_registry();
-        let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id.clone()]
-            .into_iter()
-            .collect::<iroha_primitives::unique_vec::UniqueVec<_>>();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
         let (mut block, genesis_account, topology_vec, genesis_key_pair) =
-            super::build_minimal_genesis_unexecuted(
-                Vec::new(),
-                topology,
-                vec![entry],
-                SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
-            );
-        super::ensure_genesis_results(
+            single_peer_unexecuted_genesis();
+        ensure_default_genesis_results(
             &mut block,
             &genesis_account,
             &topology_vec,
             &genesis_key_pair,
-            None,
-            None,
         );
         let preserved_count =
             u64::try_from(block.0.results().count()).expect("genesis result count fits u64") + 1;
@@ -1548,23 +1549,8 @@ mod tests {
 
     #[test]
     fn placeholder_block_advertises_unknown_committed_fragment_count() {
-        init_instruction_registry();
-        let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id.clone()]
-            .into_iter()
-            .collect::<iroha_primitives::unique_vec::UniqueVec<_>>();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
         let (block, _genesis_account, _topology_vec, genesis_key_pair) =
-            super::build_minimal_genesis_unexecuted(
-                Vec::new(),
-                topology,
-                vec![entry],
-                SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
-            );
+            single_peer_unexecuted_genesis();
 
         let placeholder = super::build_placeholder_block(&block.0, &genesis_key_pair);
 
@@ -1586,30 +1572,13 @@ mod tests {
 
     #[test]
     fn ensure_genesis_results_resigns_mutated_genesis_with_existing_results() {
-        init_instruction_registry();
-        let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id.clone()]
-            .into_iter()
-            .collect::<iroha_primitives::unique_vec::UniqueVec<_>>();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
         let (mut block, genesis_account, topology_vec, genesis_key_pair) =
-            super::build_minimal_genesis_unexecuted(
-                Vec::new(),
-                topology,
-                vec![entry],
-                SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
-            );
-        super::ensure_genesis_results(
+            single_peer_unexecuted_genesis();
+        ensure_default_genesis_results(
             &mut block,
             &genesis_account,
             &topology_vec,
             &genesis_key_pair,
-            None,
-            None,
         );
         assert!(
             block.0.has_results(),
@@ -1632,13 +1601,11 @@ mod tests {
             "mutating header should stale existing signature"
         );
 
-        super::ensure_genesis_results(
+        ensure_default_genesis_results(
             &mut block,
             &genesis_account,
             &topology_vec,
             &genesis_key_pair,
-            None,
-            None,
         );
 
         let signatures: Vec<_> = block.0.signatures().collect();
@@ -2006,7 +1973,7 @@ mod tests {
         let nexus = super::resolve_preexec_nexus_config(None, Some(&bundle))
             .expect("preexec should resolve proof policy overrides");
         let state = State::new_with_pre_genesis_nexus_for_testing(world, nexus, query_handle);
-        super::install_preexec_lane_manifests(&state)
+        super::install_preexec_lane_manifests(&state, None)
             .expect("preexec should install proof-policy-derived lane manifests");
 
         let view = state.view();
@@ -2083,14 +2050,7 @@ mod tests {
     fn genesis_registers_peers_with_pop() {
         use iroha_data_model::{isi::RegisterBox, transaction::Executable};
 
-        let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id.clone()].into_iter().collect();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
-        let block = genesis(Vec::new(), topology, vec![entry]);
+        let block = single_peer_genesis(Vec::new());
         let mut register_pop = 0;
         let mut hsm_bound = 0;
         for tx in block.0.transactions_vec() {
@@ -2259,14 +2219,7 @@ mod tests {
     fn genesis_grants_alice_bootstrap_management_permissions() {
         use iroha_data_model::{isi::GrantBox, transaction::Executable};
 
-        let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id].into_iter().collect();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
-        let block = genesis(Vec::new(), topology, vec![entry]);
+        let block = single_peer_genesis(Vec::new());
         let mut saw_soracloud_permission = false;
         let mut saw_parliament_permission = false;
         for tx in block.0.transactions_vec() {
@@ -2317,14 +2270,7 @@ mod tests {
     fn genesis_contains_upgrade_instruction() {
         use iroha_data_model::{isi::Upgrade, transaction::Executable};
 
-        let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id].into_iter().collect();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
-        let block = genesis(Vec::new(), topology, vec![entry]);
+        let block = single_peer_genesis(Vec::new());
         let first_tx = block.0.transactions_vec().first().unwrap();
         let Executable::Instructions(isi) = first_tx.instructions() else {
             panic!("expected instructions in first transaction");
@@ -2345,14 +2291,7 @@ mod tests {
 
     #[test]
     fn genesis_includes_confidential_digest() {
-        let bls = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let peer_id = PeerId::new(bls.public_key().clone());
-        let topology = [peer_id].into_iter().collect();
-        let entry = GenesisTopologyEntry::new(
-            PeerId::new(bls.public_key().clone()),
-            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
-        );
-        let block = genesis(Vec::new(), topology, vec![entry]);
+        let block = single_peer_genesis(Vec::new());
         assert!(
             block.0.header().confidential_features().is_some(),
             "genesis block must advertise confidential feature digest"

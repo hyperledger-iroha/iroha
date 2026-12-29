@@ -939,11 +939,39 @@ fn bootle_lantern_issuer_policy_is_canonical_bounded_and_rotates_monotonically()
     assert_bootle_lantern_policy_rotation_boundaries(&record);
 }
 
-fn assert_orchard_count_and_ciphertext_boundaries(limits: &PrivacyConsensusLimitsV1) {
-    let mut orchard = statement_for(PrivacyProtocolIdV1::OrchardHalo2ActionsV1);
-    let PrivacyStatementV1::OrchardHalo2ActionsV1(statement) = &mut orchard else {
+fn orchard_statement_mut(value: &mut PrivacyStatementV1) -> &mut OrchardHalo2ActionsStatementV1 {
+    let PrivacyStatementV1::OrchardHalo2ActionsV1(statement) = value else {
         unreachable!()
     };
+    statement
+}
+
+fn fcmp_statement_mut(value: &mut PrivacyStatementV1) -> &mut MoneroFcmpPlusPlusStatementV1 {
+    let PrivacyStatementV1::MoneroFcmpPlusPlusV1(statement) = value else {
+        unreachable!()
+    };
+    statement
+}
+
+fn ivm_private_statement_mut(
+    value: &mut PrivacyStatementV1,
+) -> &mut IrohaIvmPrivateNoteStarkStatementV1 {
+    let PrivacyStatementV1::IrohaIvmPrivateNoteStarkV1(statement) = value else {
+        unreachable!()
+    };
+    statement
+}
+
+fn pq_masp_statement_mut(value: &mut PrivacyStatementV1) -> &mut PqMaspStarkStatementV1 {
+    let PrivacyStatementV1::PqMaspStarkV0(statement) = value else {
+        unreachable!()
+    };
+    statement
+}
+
+fn assert_orchard_count_and_ciphertext_boundaries(limits: &PrivacyConsensusLimitsV1) {
+    let mut orchard = statement_for(PrivacyProtocolIdV1::OrchardHalo2ActionsV1);
+    let statement = orchard_statement_mut(&mut orchard);
     statement.actions.clear();
     assert!(matches!(
         orchard.validate(limits),
@@ -951,9 +979,7 @@ fn assert_orchard_count_and_ciphertext_boundaries(limits: &PrivacyConsensusLimit
     ));
 
     let mut orchard = statement_for(PrivacyProtocolIdV1::OrchardHalo2ActionsV1);
-    let PrivacyStatementV1::OrchardHalo2ActionsV1(statement) = &mut orchard else {
-        unreachable!()
-    };
+    let statement = orchard_statement_mut(&mut orchard);
     statement.actions = vec![
         orchard_action(110),
         orchard_action(120),
@@ -969,9 +995,7 @@ fn assert_orchard_count_and_ciphertext_boundaries(limits: &PrivacyConsensusLimit
         ORCHARD_ENCRYPTED_NOTE_BYTES_V1 + 1,
     ] {
         let mut orchard = statement_for(PrivacyProtocolIdV1::OrchardHalo2ActionsV1);
-        let PrivacyStatementV1::OrchardHalo2ActionsV1(statement) = &mut orchard else {
-            unreachable!()
-        };
+        let statement = orchard_statement_mut(&mut orchard);
         statement.actions[0]
             .encrypted_note
             .resize(malformed_len, 0xA5);
@@ -985,9 +1009,7 @@ fn assert_orchard_count_and_ciphertext_boundaries(limits: &PrivacyConsensusLimit
         ORCHARD_OUTGOING_CIPHERTEXT_BYTES_V1 + 1,
     ] {
         let mut orchard = statement_for(PrivacyProtocolIdV1::OrchardHalo2ActionsV1);
-        let PrivacyStatementV1::OrchardHalo2ActionsV1(statement) = &mut orchard else {
-            unreachable!()
-        };
+        let statement = orchard_statement_mut(&mut orchard);
         statement.actions[0]
             .outgoing_ciphertext
             .resize(malformed_len, 0xA5);
@@ -1005,9 +1027,7 @@ fn assert_orchard_count_and_ciphertext_boundaries(limits: &PrivacyConsensusLimit
 
 fn assert_orchard_uniqueness_and_balance_boundaries(limits: &PrivacyConsensusLimitsV1) {
     let mut orchard = statement_for(PrivacyProtocolIdV1::OrchardHalo2ActionsV1);
-    let PrivacyStatementV1::OrchardHalo2ActionsV1(statement) = &mut orchard else {
-        unreachable!()
-    };
+    let statement = orchard_statement_mut(&mut orchard);
     statement.actions.push(orchard_action(120));
     statement.actions[1].nullifier = statement.actions[0].nullifier;
     assert_eq!(
@@ -1016,9 +1036,7 @@ fn assert_orchard_uniqueness_and_balance_boundaries(limits: &PrivacyConsensusLim
     );
 
     let mut orchard = statement_for(PrivacyProtocolIdV1::OrchardHalo2ActionsV1);
-    let PrivacyStatementV1::OrchardHalo2ActionsV1(statement) = &mut orchard else {
-        unreachable!()
-    };
+    let statement = orchard_statement_mut(&mut orchard);
     statement.actions.push(orchard_action(120));
     statement.actions[1].note_commitment = statement.actions[0].note_commitment;
     assert_eq!(
@@ -1027,9 +1045,7 @@ fn assert_orchard_uniqueness_and_balance_boundaries(limits: &PrivacyConsensusLim
     );
 
     let mut orchard = statement_for(PrivacyProtocolIdV1::OrchardHalo2ActionsV1);
-    let PrivacyStatementV1::OrchardHalo2ActionsV1(statement) = &mut orchard else {
-        unreachable!()
-    };
+    let statement = orchard_statement_mut(&mut orchard);
     statement.value_balance = PrivacyValueBalanceV1 {
         direction: PrivacyValueBalanceDirectionV1::OutOfPool,
         amount: ORCHARD_MAX_VALUE_BALANCE_V1 + 1,
@@ -1045,9 +1061,7 @@ fn assert_orchard_uniqueness_and_balance_boundaries(limits: &PrivacyConsensusLim
     );
 
     let mut orchard = statement_for(PrivacyProtocolIdV1::OrchardHalo2ActionsV1);
-    let PrivacyStatementV1::OrchardHalo2ActionsV1(statement) = &mut orchard else {
-        unreachable!()
-    };
+    let statement = orchard_statement_mut(&mut orchard);
     statement.actions.push(orchard_action(120));
     statement.actions[0].nullifier = [0; 32];
     statement.actions[0].note_commitment = [0; 32];
@@ -1058,9 +1072,7 @@ fn assert_orchard_uniqueness_and_balance_boundaries(limits: &PrivacyConsensusLim
 
 fn assert_other_private_transfer_shape_boundaries(limits: &PrivacyConsensusLimitsV1) {
     let mut fcmp = statement_for(PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1);
-    let PrivacyStatementV1::MoneroFcmpPlusPlusV1(statement) = &mut fcmp else {
-        unreachable!()
-    };
+    let statement = fcmp_statement_mut(&mut fcmp);
     statement.inputs = vec![fcmp_input(121), fcmp_input(122), fcmp_input(123)];
     assert!(matches!(
         fcmp.validate(limits),
@@ -1071,9 +1083,7 @@ fn assert_other_private_transfer_shape_boundaries(limits: &PrivacyConsensusLimit
     ));
 
     let mut fcmp = statement_for(PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1);
-    let PrivacyStatementV1::MoneroFcmpPlusPlusV1(statement) = &mut fcmp else {
-        unreachable!()
-    };
+    let statement = fcmp_statement_mut(&mut fcmp);
     statement.output_set_root.layers = 0;
     assert!(matches!(
         fcmp.validate(&limits),
@@ -1083,9 +1093,7 @@ fn assert_other_private_transfer_shape_boundaries(limits: &PrivacyConsensusLimit
     ));
 
     let mut fcmp = statement_for(PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1);
-    let PrivacyStatementV1::MoneroFcmpPlusPlusV1(statement) = &mut fcmp else {
-        unreachable!()
-    };
+    let statement = fcmp_statement_mut(&mut fcmp);
     statement.inputs[0].rerandomization_commitment = [0; 32];
     assert_eq!(
         fcmp.validate(&limits),
@@ -1099,9 +1107,7 @@ fn assert_other_private_transfer_shape_boundaries(limits: &PrivacyConsensusLimit
 
     for duplicate_key_image in [true, false] {
         let mut fcmp = statement_for(PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1);
-        let PrivacyStatementV1::MoneroFcmpPlusPlusV1(statement) = &mut fcmp else {
-            unreachable!()
-        };
+        let statement = fcmp_statement_mut(&mut fcmp);
         statement.inputs.push(fcmp_input(141));
         if duplicate_key_image {
             statement.inputs[1].key_image = statement.inputs[0].key_image;
@@ -1119,9 +1125,7 @@ fn assert_other_private_transfer_shape_boundaries(limits: &PrivacyConsensusLimit
     }
 
     let mut fcmp = statement_for(PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1);
-    let PrivacyStatementV1::MoneroFcmpPlusPlusV1(statement) = &mut fcmp else {
-        unreachable!()
-    };
+    let statement = fcmp_statement_mut(&mut fcmp);
     statement.outputs[0].amount_commitment = [0; 32];
     assert_eq!(
         fcmp.validate(&limits),
@@ -1134,9 +1138,7 @@ fn assert_other_private_transfer_shape_boundaries(limits: &PrivacyConsensusLimit
     );
 
     let mut fcmp = statement_for(PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1);
-    let PrivacyStatementV1::MoneroFcmpPlusPlusV1(statement) = &mut fcmp else {
-        unreachable!()
-    };
+    let statement = fcmp_statement_mut(&mut fcmp);
     statement.outputs.push(statement.outputs[0]);
     statement
         .encrypted_outputs
@@ -1147,9 +1149,7 @@ fn assert_other_private_transfer_shape_boundaries(limits: &PrivacyConsensusLimit
     );
 
     let mut fcmp = statement_for(PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1);
-    let PrivacyStatementV1::MoneroFcmpPlusPlusV1(statement) = &mut fcmp else {
-        unreachable!()
-    };
+    let statement = fcmp_statement_mut(&mut fcmp);
     statement.encrypted_outputs[0].output_id = fcmp_output(222).output_id();
     assert_eq!(
         fcmp.validate(&limits),
@@ -1157,9 +1157,7 @@ fn assert_other_private_transfer_shape_boundaries(limits: &PrivacyConsensusLimit
     );
 
     let mut fcmp = statement_for(PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1);
-    let PrivacyStatementV1::MoneroFcmpPlusPlusV1(statement) = &mut fcmp else {
-        unreachable!()
-    };
+    let statement = fcmp_statement_mut(&mut fcmp);
     statement.encrypted_outputs.clear();
     assert_eq!(
         fcmp.validate(&limits),
@@ -1167,9 +1165,7 @@ fn assert_other_private_transfer_shape_boundaries(limits: &PrivacyConsensusLimit
     );
 
     let mut ivm = statement_for(PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1);
-    let PrivacyStatementV1::IrohaIvmPrivateNoteStarkV1(statement) = &mut ivm else {
-        unreachable!()
-    };
+    let statement = ivm_private_statement_mut(&mut ivm);
     statement.action_digest = PrivacyActionDigestV1::new([0; 32]);
     assert_eq!(
         ivm.validate(&limits),
@@ -1179,9 +1175,7 @@ fn assert_other_private_transfer_shape_boundaries(limits: &PrivacyConsensusLimit
     );
 
     let mut ivm = statement_for(PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1);
-    let PrivacyStatementV1::IrohaIvmPrivateNoteStarkV1(statement) = &mut ivm else {
-        unreachable!()
-    };
+    let statement = ivm_private_statement_mut(&mut ivm);
     statement.action_digest.0[0] ^= 1;
     assert_eq!(
         ivm.validate(&limits),
@@ -1189,9 +1183,7 @@ fn assert_other_private_transfer_shape_boundaries(limits: &PrivacyConsensusLimit
     );
 
     let mut ivm = statement_for(PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1);
-    let PrivacyStatementV1::IrohaIvmPrivateNoteStarkV1(statement) = &mut ivm else {
-        unreachable!()
-    };
+    let statement = ivm_private_statement_mut(&mut ivm);
     statement.execution_epoch += 1;
     statement.action_digest = statement
         .computed_action_digest()
@@ -1206,9 +1198,7 @@ fn assert_other_private_transfer_shape_boundaries(limits: &PrivacyConsensusLimit
     );
 
     let mut ivm = statement_for(PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1);
-    let PrivacyStatementV1::IrohaIvmPrivateNoteStarkV1(statement) = &mut ivm else {
-        unreachable!()
-    };
+    let statement = ivm_private_statement_mut(&mut ivm);
     statement.nullifiers = vec![nullifier(127), nullifier(128), nullifier(129)];
     statement.action_digest = statement
         .computed_action_digest()
@@ -1222,9 +1212,7 @@ fn assert_other_private_transfer_shape_boundaries(limits: &PrivacyConsensusLimit
     ));
 
     let mut pq = statement_for(PrivacyProtocolIdV1::PqMaspStarkV0);
-    let PrivacyStatementV1::PqMaspStarkV0(statement) = &mut pq else {
-        unreachable!()
-    };
+    let statement = pq_masp_statement_mut(&mut pq);
     statement.output_commitments = vec![commitment(130), commitment(131), commitment(132)];
     assert!(matches!(
         pq.validate(limits),
@@ -1235,9 +1223,7 @@ fn assert_other_private_transfer_shape_boundaries(limits: &PrivacyConsensusLimit
     ));
 
     let mut pq = statement_for(PrivacyProtocolIdV1::PqMaspStarkV0);
-    let PrivacyStatementV1::PqMaspStarkV0(statement) = &mut pq else {
-        unreachable!()
-    };
+    let statement = pq_masp_statement_mut(&mut pq);
     statement.authorization_epoch += 1;
     assert_eq!(
         pq.validate(&limits),
@@ -1249,9 +1235,7 @@ fn assert_other_private_transfer_shape_boundaries(limits: &PrivacyConsensusLimit
     );
 
     let mut malformed = statement_for(PrivacyProtocolIdV1::PqMaspStarkV0);
-    let PrivacyStatementV1::PqMaspStarkV0(statement) = &mut malformed else {
-        unreachable!()
-    };
+    let statement = pq_masp_statement_mut(&mut malformed);
     statement.encrypted_outputs[0].recipient = PrivacyRecipientIdV1::new([0; 32]);
     assert!(matches!(
         malformed.validate(limits),
@@ -1305,9 +1289,7 @@ fn private_ivm_encrypted_output_codec_is_exact_and_fail_closed() {
 
     for ciphertext in malformed {
         let mut ivm = statement_for(PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1);
-        let PrivacyStatementV1::IrohaIvmPrivateNoteStarkV1(statement) = &mut ivm else {
-            unreachable!()
-        };
+        let statement = ivm_private_statement_mut(&mut ivm);
         statement.encrypted_outputs[0].ciphertext = ciphertext;
         statement.action_digest = statement
             .computed_action_digest()

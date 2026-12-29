@@ -1,0 +1,10 @@
+#!/bin/sh
+case "$1" in
+  --version)
+    echo "{name} {build_line}"
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac

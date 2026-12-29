@@ -23,6 +23,42 @@ fn load_f64(atom: &AtomicU64) -> f64 {
     f64::from_bits(atom.load(Ordering::Relaxed))
 }
 
+enum ScalarMetricValue {
+    Integer(u64),
+    Float(f64),
+}
+
+struct ScalarMetric(&'static str, &'static str, &'static str, ScalarMetricValue);
+
+impl ScalarMetric {
+    const fn counter(name: &'static str, help: &'static str, value: u64) -> Self {
+        Self(name, help, "counter", ScalarMetricValue::Integer(value))
+    }
+
+    const fn gauge(name: &'static str, help: &'static str, value: u64) -> Self {
+        Self(name, help, "gauge", ScalarMetricValue::Integer(value))
+    }
+
+    const fn gauge_f64(name: &'static str, help: &'static str, value: f64) -> Self {
+        Self(name, help, "gauge", ScalarMetricValue::Float(value))
+    }
+}
+
+fn write_scalar_metrics(output: &mut String, labels: &str, metrics: &[ScalarMetric]) {
+    for metric in metrics {
+        let _ = writeln!(output, "# HELP {} {}", metric.0, metric.1);
+        let _ = writeln!(output, "# TYPE {} {}", metric.0, metric.2);
+        match &metric.3 {
+            ScalarMetricValue::Integer(value) => {
+                let _ = writeln!(output, "{}{{{labels}}} {value}", metric.0);
+            }
+            ScalarMetricValue::Float(value) => {
+                let _ = writeln!(output, "{}{{{labels}}} {value}", metric.0);
+            }
+        }
+    }
+}
+
 /// Key used for per-issuer token verification outcomes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TokenOutcomeKey {
@@ -715,64 +751,39 @@ impl Metrics {
             }};
         }
 
-        help_and_type!(
-            "# HELP soranet_handshake_success_total Total successful SoraNet relay handshakes.",
-            "# TYPE soranet_handshake_success_total counter"
-        );
-        metric_line!(
-            "soranet_handshake_success_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.success
-        );
-
-        help_and_type!(
-            "# HELP soranet_handshake_failure_total Total failed SoraNet relay handshakes.",
-            "# TYPE soranet_handshake_failure_total counter"
-        );
-        metric_line!(
-            "soranet_handshake_failure_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.failure
-        );
-
-        help_and_type!(
-            "# HELP soranet_handshake_throttled_total Handshake attempts throttled by cooldown.",
-            "# TYPE soranet_handshake_throttled_total counter"
-        );
-        metric_line!(
-            "soranet_handshake_throttled_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.throttled
-        );
-
-        help_and_type!(
-            "# HELP soranet_handshake_capacity_reject_total Handshake attempts rejected due to circuit limits.",
-            "# TYPE soranet_handshake_capacity_reject_total counter"
-        );
-        metric_line!(
-            "soranet_handshake_capacity_reject_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.capacity_reject
-        );
-
-        help_and_type!(
-            "# HELP soranet_constant_rate_active_neighbors Active constant-rate circuits permitted by the relay.",
-            "# TYPE soranet_constant_rate_active_neighbors gauge"
-        );
-        metric_line!(
-            "soranet_constant_rate_active_neighbors{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.constant_rate_active_neighbors
-        );
-        help_and_type!(
-            "# HELP soranet_constant_rate_queue_depth Tracked constant-rate handshake queue depth (active neighbors).",
-            "# TYPE soranet_constant_rate_queue_depth gauge"
-        );
-        metric_line!(
-            "soranet_constant_rate_queue_depth{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.constant_rate_queue_depth
-        );
+        let scalar_metrics = [
+            ScalarMetric::counter(
+                "soranet_handshake_success_total",
+                "Total successful SoraNet relay handshakes.",
+                snapshot.success,
+            ),
+            ScalarMetric::counter(
+                "soranet_handshake_failure_total",
+                "Total failed SoraNet relay handshakes.",
+                snapshot.failure,
+            ),
+            ScalarMetric::counter(
+                "soranet_handshake_throttled_total",
+                "Handshake attempts throttled by cooldown.",
+                snapshot.throttled,
+            ),
+            ScalarMetric::counter(
+                "soranet_handshake_capacity_reject_total",
+                "Handshake attempts rejected due to circuit limits.",
+                snapshot.capacity_reject,
+            ),
+            ScalarMetric::gauge(
+                "soranet_constant_rate_active_neighbors",
+                "Active constant-rate circuits permitted by the relay.",
+                snapshot.constant_rate_active_neighbors,
+            ),
+            ScalarMetric::gauge(
+                "soranet_constant_rate_queue_depth",
+                "Tracked constant-rate handshake queue depth (active neighbors).",
+                snapshot.constant_rate_queue_depth,
+            ),
+        ];
+        write_scalar_metrics(&mut output, labels, &scalar_metrics);
         help_and_type!(
             "# HELP soranet_constant_rate_queue_depth_class Constant-rate queue depth per traffic class.",
             "# TYPE soranet_constant_rate_queue_depth_class gauge"
@@ -792,87 +803,54 @@ impl Metrics {
             labels = labels,
             value = snapshot.constant_rate_queue_bulk
         );
-        help_and_type!(
-            "# HELP soranet_constant_rate_saturation_percent Saturation percentage relative to the constant-rate neighbor cap.",
-            "# TYPE soranet_constant_rate_saturation_percent gauge"
-        );
-        metric_line!(
-            "soranet_constant_rate_saturation_percent{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.constant_rate_saturation_percent
-        );
-        help_and_type!(
-            "# HELP soranet_constant_rate_dummy_lanes Dummy constant-rate lanes maintained by the relay.",
-            "# TYPE soranet_constant_rate_dummy_lanes gauge"
-        );
-        metric_line!(
-            "soranet_constant_rate_dummy_lanes{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.constant_rate_dummy_lanes
-        );
-        help_and_type!(
-            "# HELP soranet_constant_rate_dummy_ratio Ratio of dummy lanes relative to the neighbor cap.",
-            "# TYPE soranet_constant_rate_dummy_ratio gauge"
-        );
-        metric_line!(
-            "soranet_constant_rate_dummy_ratio{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.constant_rate_dummy_ratio
-        );
-        help_and_type!(
-            "# HELP soranet_constant_rate_slot_rate_hz Slot rate derived from the constant-rate tick interval.",
-            "# TYPE soranet_constant_rate_slot_rate_hz gauge"
-        );
-        metric_line!(
-            "soranet_constant_rate_slot_rate_hz{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.constant_rate_slot_rate_hz
-        );
-        help_and_type!(
-            "# HELP soranet_constant_rate_ceiling_hits_total Times the constant-rate neighbor cap auto-disabled due to saturation.",
-            "# TYPE soranet_constant_rate_ceiling_hits_total counter"
-        );
-        metric_line!(
-            "soranet_constant_rate_ceiling_hits_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.constant_rate_ceiling_hits
-        );
-        help_and_type!(
-            "# HELP soranet_constant_rate_low_dummy_events_total Times the constant-rate dummy ratio fell below the configured minimum.",
-            "# TYPE soranet_constant_rate_low_dummy_events_total counter"
-        );
-        metric_line!(
-            "soranet_constant_rate_low_dummy_events_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.constant_rate_low_dummy_events
-        );
-        help_and_type!(
-            "# HELP soranet_constant_rate_degraded Whether the constant-rate lane manager is running in degraded mode.",
-            "# TYPE soranet_constant_rate_degraded gauge"
-        );
-        metric_line!(
-            "soranet_constant_rate_degraded{{{labels}}} {value}",
-            labels = labels,
-            value = u64::from(snapshot.constant_rate_degraded)
-        );
-        help_and_type!(
-            "# HELP soranet_constant_rate_congestion_events_total Times the datagram buffer reported congestion before emitting a constant-rate cell.",
-            "# TYPE soranet_constant_rate_congestion_events_total counter"
-        );
-        metric_line!(
-            "soranet_constant_rate_congestion_events_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.constant_rate_congestion_events
-        );
-        help_and_type!(
-            "# HELP soranet_constant_rate_congestion_drops_total Queued constant-rate cells dropped after congestion signals.",
-            "# TYPE soranet_constant_rate_congestion_drops_total counter"
-        );
-        metric_line!(
-            "soranet_constant_rate_congestion_drops_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.constant_rate_congestion_drops
-        );
+        let scalar_metrics = [
+            ScalarMetric::gauge(
+                "soranet_constant_rate_saturation_percent",
+                "Saturation percentage relative to the constant-rate neighbor cap.",
+                snapshot.constant_rate_saturation_percent,
+            ),
+            ScalarMetric::gauge(
+                "soranet_constant_rate_dummy_lanes",
+                "Dummy constant-rate lanes maintained by the relay.",
+                snapshot.constant_rate_dummy_lanes,
+            ),
+            ScalarMetric::gauge_f64(
+                "soranet_constant_rate_dummy_ratio",
+                "Ratio of dummy lanes relative to the neighbor cap.",
+                snapshot.constant_rate_dummy_ratio,
+            ),
+            ScalarMetric::gauge_f64(
+                "soranet_constant_rate_slot_rate_hz",
+                "Slot rate derived from the constant-rate tick interval.",
+                snapshot.constant_rate_slot_rate_hz,
+            ),
+            ScalarMetric::counter(
+                "soranet_constant_rate_ceiling_hits_total",
+                "Times the constant-rate neighbor cap auto-disabled due to saturation.",
+                snapshot.constant_rate_ceiling_hits,
+            ),
+            ScalarMetric::counter(
+                "soranet_constant_rate_low_dummy_events_total",
+                "Times the constant-rate dummy ratio fell below the configured minimum.",
+                snapshot.constant_rate_low_dummy_events,
+            ),
+            ScalarMetric::gauge(
+                "soranet_constant_rate_degraded",
+                "Whether the constant-rate lane manager is running in degraded mode.",
+                u64::from(snapshot.constant_rate_degraded),
+            ),
+            ScalarMetric::counter(
+                "soranet_constant_rate_congestion_events_total",
+                "Times the datagram buffer reported congestion before emitting a constant-rate cell.",
+                snapshot.constant_rate_congestion_events,
+            ),
+            ScalarMetric::counter(
+                "soranet_constant_rate_congestion_drops_total",
+                "Queued constant-rate cells dropped after congestion signals.",
+                snapshot.constant_rate_congestion_drops,
+            ),
+        ];
+        write_scalar_metrics(&mut output, labels, &scalar_metrics);
 
         let vpn_session_label = snapshot
             .vpn_session_meter_label
@@ -902,336 +880,179 @@ impl Metrics {
             );
         }
         if snapshot.vpn_session_meter_label.is_some() && snapshot.vpn_byte_meter_label.is_some() {
-            help_and_type!(
-                "# HELP soranet_vpn_sessions_total VPN sessions observed by the relay.",
-                "# TYPE soranet_vpn_sessions_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_sessions_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_sessions
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_bytes_total VPN bytes observed by the relay.",
-                "# TYPE soranet_vpn_bytes_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_bytes_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_bytes
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_ingress_bytes_total VPN ingress bytes observed by the relay.",
-                "# TYPE soranet_vpn_ingress_bytes_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_ingress_bytes_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_ingress_bytes
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_egress_bytes_total VPN egress bytes observed by the relay.",
-                "# TYPE soranet_vpn_egress_bytes_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_egress_bytes_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_egress_bytes
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_data_bytes_total VPN data bytes observed by the relay.",
-                "# TYPE soranet_vpn_data_bytes_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_data_bytes_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_data_bytes
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_data_ingress_bytes_total VPN data ingress bytes observed by the relay.",
-                "# TYPE soranet_vpn_data_ingress_bytes_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_data_ingress_bytes_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_data_ingress_bytes
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_data_egress_bytes_total VPN data egress bytes observed by the relay.",
-                "# TYPE soranet_vpn_data_egress_bytes_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_data_egress_bytes_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_data_egress_bytes
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_cover_bytes_total VPN cover bytes observed by the relay.",
-                "# TYPE soranet_vpn_cover_bytes_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_cover_bytes_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_cover_bytes
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_cover_ingress_bytes_total VPN cover ingress bytes observed by the relay.",
-                "# TYPE soranet_vpn_cover_ingress_bytes_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_cover_ingress_bytes_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_cover_ingress_bytes
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_cover_egress_bytes_total VPN cover egress bytes observed by the relay.",
-                "# TYPE soranet_vpn_cover_egress_bytes_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_cover_egress_bytes_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_cover_egress_bytes
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_control_bytes_total VPN control-plane bytes observed by the relay.",
-                "# TYPE soranet_vpn_control_bytes_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_control_bytes_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_control_bytes
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_control_ingress_bytes_total VPN control-plane ingress bytes observed by the relay.",
-                "# TYPE soranet_vpn_control_ingress_bytes_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_control_ingress_bytes_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_control_ingress_bytes
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_control_egress_bytes_total VPN control-plane egress bytes observed by the relay.",
-                "# TYPE soranet_vpn_control_egress_bytes_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_control_egress_bytes_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_control_egress_bytes
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_frames_total VPN frames observed by the relay.",
-                "# TYPE soranet_vpn_frames_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_frames_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_frames
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_ingress_frames_total VPN ingress frames observed by the relay.",
-                "# TYPE soranet_vpn_ingress_frames_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_ingress_frames_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_ingress_frames
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_egress_frames_total VPN egress frames observed by the relay.",
-                "# TYPE soranet_vpn_egress_frames_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_egress_frames_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_egress_frames
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_data_frames_total VPN data frames observed by the relay.",
-                "# TYPE soranet_vpn_data_frames_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_data_frames_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_data_frames
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_data_ingress_frames_total VPN data ingress frames observed by the relay.",
-                "# TYPE soranet_vpn_data_ingress_frames_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_data_ingress_frames_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_data_ingress_frames
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_data_egress_frames_total VPN data egress frames observed by the relay.",
-                "# TYPE soranet_vpn_data_egress_frames_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_data_egress_frames_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_data_egress_frames
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_cover_frames_total VPN cover frames observed by the relay.",
-                "# TYPE soranet_vpn_cover_frames_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_cover_frames_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_cover_frames
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_cover_ingress_frames_total VPN cover ingress frames observed by the relay.",
-                "# TYPE soranet_vpn_cover_ingress_frames_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_cover_ingress_frames_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_cover_ingress_frames
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_cover_egress_frames_total VPN cover egress frames observed by the relay.",
-                "# TYPE soranet_vpn_cover_egress_frames_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_cover_egress_frames_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_cover_egress_frames
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_control_frames_total VPN control-plane frames observed by the relay.",
-                "# TYPE soranet_vpn_control_frames_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_control_frames_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_control_frames
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_control_ingress_frames_total VPN control-plane ingress frames observed by the relay.",
-                "# TYPE soranet_vpn_control_ingress_frames_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_control_ingress_frames_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_control_ingress_frames
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_control_egress_frames_total VPN control-plane egress frames observed by the relay.",
-                "# TYPE soranet_vpn_control_egress_frames_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_control_egress_frames_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_control_egress_frames
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_session_receipts_total VPN session receipts emitted by the relay.",
-                "# TYPE soranet_vpn_session_receipts_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_session_receipts_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_session_receipts
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_receipt_ingress_bytes_total VPN ingress bytes captured in receipts.",
-                "# TYPE soranet_vpn_receipt_ingress_bytes_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_receipt_ingress_bytes_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_receipt_ingress_bytes
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_receipt_egress_bytes_total VPN egress bytes captured in receipts.",
-                "# TYPE soranet_vpn_receipt_egress_bytes_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_receipt_egress_bytes_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_receipt_egress_bytes
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_receipt_cover_bytes_total VPN cover bytes captured in receipts.",
-                "# TYPE soranet_vpn_receipt_cover_bytes_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_receipt_cover_bytes_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_receipt_cover_bytes
-            );
-
-            help_and_type!(
-                "# HELP soranet_vpn_receipt_uptime_seconds_total VPN session uptime captured in receipts (seconds).",
-                "# TYPE soranet_vpn_receipt_uptime_seconds_total counter"
-            );
-            metric_line!(
-                "soranet_vpn_receipt_uptime_seconds_total{{{labels}}} {value}",
-                labels = vpn_labels,
-                value = snapshot.vpn_receipt_uptime_secs
-            );
+            let scalar_metrics = [
+                ScalarMetric::counter(
+                    "soranet_vpn_sessions_total",
+                    "VPN sessions observed by the relay.",
+                    snapshot.vpn_sessions,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_bytes_total",
+                    "VPN bytes observed by the relay.",
+                    snapshot.vpn_bytes,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_ingress_bytes_total",
+                    "VPN ingress bytes observed by the relay.",
+                    snapshot.vpn_ingress_bytes,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_egress_bytes_total",
+                    "VPN egress bytes observed by the relay.",
+                    snapshot.vpn_egress_bytes,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_data_bytes_total",
+                    "VPN data bytes observed by the relay.",
+                    snapshot.vpn_data_bytes,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_data_ingress_bytes_total",
+                    "VPN data ingress bytes observed by the relay.",
+                    snapshot.vpn_data_ingress_bytes,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_data_egress_bytes_total",
+                    "VPN data egress bytes observed by the relay.",
+                    snapshot.vpn_data_egress_bytes,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_cover_bytes_total",
+                    "VPN cover bytes observed by the relay.",
+                    snapshot.vpn_cover_bytes,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_cover_ingress_bytes_total",
+                    "VPN cover ingress bytes observed by the relay.",
+                    snapshot.vpn_cover_ingress_bytes,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_cover_egress_bytes_total",
+                    "VPN cover egress bytes observed by the relay.",
+                    snapshot.vpn_cover_egress_bytes,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_control_bytes_total",
+                    "VPN control-plane bytes observed by the relay.",
+                    snapshot.vpn_control_bytes,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_control_ingress_bytes_total",
+                    "VPN control-plane ingress bytes observed by the relay.",
+                    snapshot.vpn_control_ingress_bytes,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_control_egress_bytes_total",
+                    "VPN control-plane egress bytes observed by the relay.",
+                    snapshot.vpn_control_egress_bytes,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_frames_total",
+                    "VPN frames observed by the relay.",
+                    snapshot.vpn_frames,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_ingress_frames_total",
+                    "VPN ingress frames observed by the relay.",
+                    snapshot.vpn_ingress_frames,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_egress_frames_total",
+                    "VPN egress frames observed by the relay.",
+                    snapshot.vpn_egress_frames,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_data_frames_total",
+                    "VPN data frames observed by the relay.",
+                    snapshot.vpn_data_frames,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_data_ingress_frames_total",
+                    "VPN data ingress frames observed by the relay.",
+                    snapshot.vpn_data_ingress_frames,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_data_egress_frames_total",
+                    "VPN data egress frames observed by the relay.",
+                    snapshot.vpn_data_egress_frames,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_cover_frames_total",
+                    "VPN cover frames observed by the relay.",
+                    snapshot.vpn_cover_frames,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_cover_ingress_frames_total",
+                    "VPN cover ingress frames observed by the relay.",
+                    snapshot.vpn_cover_ingress_frames,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_cover_egress_frames_total",
+                    "VPN cover egress frames observed by the relay.",
+                    snapshot.vpn_cover_egress_frames,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_control_frames_total",
+                    "VPN control-plane frames observed by the relay.",
+                    snapshot.vpn_control_frames,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_control_ingress_frames_total",
+                    "VPN control-plane ingress frames observed by the relay.",
+                    snapshot.vpn_control_ingress_frames,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_control_egress_frames_total",
+                    "VPN control-plane egress frames observed by the relay.",
+                    snapshot.vpn_control_egress_frames,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_session_receipts_total",
+                    "VPN session receipts emitted by the relay.",
+                    snapshot.vpn_session_receipts,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_receipt_ingress_bytes_total",
+                    "VPN ingress bytes captured in receipts.",
+                    snapshot.vpn_receipt_ingress_bytes,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_receipt_egress_bytes_total",
+                    "VPN egress bytes captured in receipts.",
+                    snapshot.vpn_receipt_egress_bytes,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_receipt_cover_bytes_total",
+                    "VPN cover bytes captured in receipts.",
+                    snapshot.vpn_receipt_cover_bytes,
+                ),
+                ScalarMetric::counter(
+                    "soranet_vpn_receipt_uptime_seconds_total",
+                    "VPN session uptime captured in receipts (seconds).",
+                    snapshot.vpn_receipt_uptime_secs,
+                ),
+            ];
+            write_scalar_metrics(&mut output, vpn_labels.as_str(), &scalar_metrics);
         }
 
-        help_and_type!(
-            "# HELP soranet_padding_cells_sent_total Padding cells emitted by the relay.",
-            "# TYPE soranet_padding_cells_sent_total counter"
-        );
-        metric_line!(
-            "soranet_padding_cells_sent_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.padding_cells
-        );
-
-        help_and_type!(
-            "# HELP soranet_padding_bytes_sent_total Padding bytes emitted by the relay.",
-            "# TYPE soranet_padding_bytes_sent_total counter"
-        );
-        metric_line!(
-            "soranet_padding_bytes_sent_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.padding_bytes
-        );
-
-        help_and_type!(
-            "# HELP soranet_padding_cells_throttled_total Padding cells skipped due to the global padding budget.",
-            "# TYPE soranet_padding_cells_throttled_total counter"
-        );
-        metric_line!(
-            "soranet_padding_cells_throttled_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.padding_throttled
-        );
+        let scalar_metrics = [
+            ScalarMetric::counter(
+                "soranet_padding_cells_sent_total",
+                "Padding cells emitted by the relay.",
+                snapshot.padding_cells,
+            ),
+            ScalarMetric::counter(
+                "soranet_padding_bytes_sent_total",
+                "Padding bytes emitted by the relay.",
+                snapshot.padding_bytes,
+            ),
+            ScalarMetric::counter(
+                "soranet_padding_cells_throttled_total",
+                "Padding cells skipped due to the global padding budget.",
+                snapshot.padding_throttled,
+            ),
+        ];
+        write_scalar_metrics(&mut output, labels, &scalar_metrics);
 
         if !snapshot.token_outcomes.is_empty() {
             help_and_type!(
@@ -1254,95 +1075,54 @@ impl Metrics {
             }
         }
 
-        help_and_type!(
-            "# HELP soranet_handshake_pow_difficulty Current PoW difficulty required by the relay.",
-            "# TYPE soranet_handshake_pow_difficulty gauge"
-        );
-        metric_line!(
-            "soranet_handshake_pow_difficulty{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.pow_difficulty
-        );
-
-        help_and_type!(
-            "# HELP soranet_handshake_throttled_remote_quota_total Handshake attempts throttled by per-remote quotas.",
-            "# TYPE soranet_handshake_throttled_remote_quota_total counter"
-        );
-        metric_line!(
-            "soranet_handshake_throttled_remote_quota_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.throttled_remote_quota
-        );
-
-        help_and_type!(
-            "# HELP soranet_handshake_throttled_descriptor_quota_total Handshake attempts throttled by per-descriptor quotas.",
-            "# TYPE soranet_handshake_throttled_descriptor_quota_total counter"
-        );
-        metric_line!(
-            "soranet_handshake_throttled_descriptor_quota_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.throttled_descriptor_quota
-        );
-
-        help_and_type!(
-            "# HELP soranet_handshake_throttled_descriptor_replay_total Handshake attempts throttled by descriptor replay filter.",
-            "# TYPE soranet_handshake_throttled_descriptor_replay_total counter"
-        );
-        metric_line!(
-            "soranet_handshake_throttled_descriptor_replay_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.throttled_descriptor_replay
-        );
-
-        help_and_type!(
-            "# HELP soranet_handshake_throttled_cooldown_total Handshake attempts throttled by the congestion cooldown.",
-            "# TYPE soranet_handshake_throttled_cooldown_total counter"
-        );
-        metric_line!(
-            "soranet_handshake_throttled_cooldown_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.throttled_cooldown
-        );
-
-        help_and_type!(
-            "# HELP soranet_handshake_throttled_emergency_total Handshake attempts throttled by consensus emergency policy.",
-            "# TYPE soranet_handshake_throttled_emergency_total counter"
-        );
-        metric_line!(
-            "soranet_handshake_throttled_emergency_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.throttled_emergency
-        );
-
-        help_and_type!(
-            "# HELP soranet_abuse_remote_cooldowns Active remote cooldown entries enforced by the relay.",
-            "# TYPE soranet_abuse_remote_cooldowns gauge"
-        );
-        metric_line!(
-            "soranet_abuse_remote_cooldowns{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.active_remote_cooldowns
-        );
-
-        help_and_type!(
-            "# HELP soranet_abuse_descriptor_cooldowns Active descriptor cooldown entries enforced by the relay.",
-            "# TYPE soranet_abuse_descriptor_cooldowns gauge"
-        );
-        metric_line!(
-            "soranet_abuse_descriptor_cooldowns{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.active_descriptor_cooldowns
-        );
-
-        help_and_type!(
-            "# HELP soranet_proxy_policy_queue_depth Downgrade events queued for proxy remediation.",
-            "# TYPE soranet_proxy_policy_queue_depth gauge"
-        );
-        metric_line!(
-            "soranet_proxy_policy_queue_depth{{{labels}}} {value}",
-            labels = labels,
-            value = proxy_queue_depth
-        );
+        let scalar_metrics = [
+            ScalarMetric::gauge(
+                "soranet_handshake_pow_difficulty",
+                "Current PoW difficulty required by the relay.",
+                snapshot.pow_difficulty,
+            ),
+            ScalarMetric::counter(
+                "soranet_handshake_throttled_remote_quota_total",
+                "Handshake attempts throttled by per-remote quotas.",
+                snapshot.throttled_remote_quota,
+            ),
+            ScalarMetric::counter(
+                "soranet_handshake_throttled_descriptor_quota_total",
+                "Handshake attempts throttled by per-descriptor quotas.",
+                snapshot.throttled_descriptor_quota,
+            ),
+            ScalarMetric::counter(
+                "soranet_handshake_throttled_descriptor_replay_total",
+                "Handshake attempts throttled by descriptor replay filter.",
+                snapshot.throttled_descriptor_replay,
+            ),
+            ScalarMetric::counter(
+                "soranet_handshake_throttled_cooldown_total",
+                "Handshake attempts throttled by the congestion cooldown.",
+                snapshot.throttled_cooldown,
+            ),
+            ScalarMetric::counter(
+                "soranet_handshake_throttled_emergency_total",
+                "Handshake attempts throttled by consensus emergency policy.",
+                snapshot.throttled_emergency,
+            ),
+            ScalarMetric::gauge(
+                "soranet_abuse_remote_cooldowns",
+                "Active remote cooldown entries enforced by the relay.",
+                snapshot.active_remote_cooldowns,
+            ),
+            ScalarMetric::gauge(
+                "soranet_abuse_descriptor_cooldowns",
+                "Active descriptor cooldown entries enforced by the relay.",
+                snapshot.active_descriptor_cooldowns,
+            ),
+            ScalarMetric::gauge(
+                "soranet_proxy_policy_queue_depth",
+                "Downgrade events queued for proxy remediation.",
+                proxy_queue_depth,
+            ),
+        ];
+        write_scalar_metrics(&mut output, labels, &scalar_metrics);
 
         const HANDSHAKE_LABELS: [&str; 2] = ["nk2", "nk3"];
         help_and_type!(
@@ -1359,15 +1139,12 @@ impl Metrics {
             );
         }
 
-        help_and_type!(
-            "# HELP sn16_handshake_bytes_total Total bytes transferred during SoraNet handshakes.",
-            "# TYPE sn16_handshake_bytes_total counter"
-        );
-        metric_line!(
-            "sn16_handshake_bytes_total{{{labels}}} {bytes}",
-            labels = labels,
-            bytes = snapshot.handshake_bytes
-        );
+        let scalar_metrics = [ScalarMetric::counter(
+            "sn16_handshake_bytes_total",
+            "Total bytes transferred during SoraNet handshakes.",
+            snapshot.handshake_bytes,
+        )];
+        write_scalar_metrics(&mut output, labels, &scalar_metrics);
 
         help_and_type!(
             "# HELP sn16_puzzle_verify_seconds Duration of Argon2 ticket verification at the relay.",
@@ -1781,6 +1558,23 @@ mod tests {
         metrics.record_token_outcome("deadbeef", "cafebabe", "accepted");
 
         let rendered = metrics.render_prometheus(RelayMode::Middle, 2);
+        let mut help_order = String::new();
+        for line in rendered.lines() {
+            if line.starts_with("# HELP ") {
+                if !help_order.is_empty() {
+                    help_order.push(',');
+                }
+                help_order.push_str(
+                    line.split_ascii_whitespace()
+                        .nth(2)
+                        .expect("HELP line includes a metric name"),
+                );
+            }
+        }
+        assert_eq!(
+            help_order,
+            "soranet_handshake_success_total,soranet_handshake_failure_total,soranet_handshake_throttled_total,soranet_handshake_capacity_reject_total,soranet_constant_rate_active_neighbors,soranet_constant_rate_queue_depth,soranet_constant_rate_queue_depth_class,soranet_constant_rate_saturation_percent,soranet_constant_rate_dummy_lanes,soranet_constant_rate_dummy_ratio,soranet_constant_rate_slot_rate_hz,soranet_constant_rate_ceiling_hits_total,soranet_constant_rate_low_dummy_events_total,soranet_constant_rate_degraded,soranet_constant_rate_congestion_events_total,soranet_constant_rate_congestion_drops_total,soranet_vpn_runtime_status,soranet_vpn_sessions_total,soranet_vpn_bytes_total,soranet_vpn_ingress_bytes_total,soranet_vpn_egress_bytes_total,soranet_vpn_data_bytes_total,soranet_vpn_data_ingress_bytes_total,soranet_vpn_data_egress_bytes_total,soranet_vpn_cover_bytes_total,soranet_vpn_cover_ingress_bytes_total,soranet_vpn_cover_egress_bytes_total,soranet_vpn_control_bytes_total,soranet_vpn_control_ingress_bytes_total,soranet_vpn_control_egress_bytes_total,soranet_vpn_frames_total,soranet_vpn_ingress_frames_total,soranet_vpn_egress_frames_total,soranet_vpn_data_frames_total,soranet_vpn_data_ingress_frames_total,soranet_vpn_data_egress_frames_total,soranet_vpn_cover_frames_total,soranet_vpn_cover_ingress_frames_total,soranet_vpn_cover_egress_frames_total,soranet_vpn_control_frames_total,soranet_vpn_control_ingress_frames_total,soranet_vpn_control_egress_frames_total,soranet_vpn_session_receipts_total,soranet_vpn_receipt_ingress_bytes_total,soranet_vpn_receipt_egress_bytes_total,soranet_vpn_receipt_cover_bytes_total,soranet_vpn_receipt_uptime_seconds_total,soranet_padding_cells_sent_total,soranet_padding_bytes_sent_total,soranet_padding_cells_throttled_total,soranet_token_verify_total,soranet_handshake_pow_difficulty,soranet_handshake_throttled_remote_quota_total,soranet_handshake_throttled_descriptor_quota_total,soranet_handshake_throttled_descriptor_replay_total,soranet_handshake_throttled_cooldown_total,soranet_handshake_throttled_emergency_total,soranet_abuse_remote_cooldowns,soranet_abuse_descriptor_cooldowns,soranet_proxy_policy_queue_depth,sn16_handshake_mode_total,sn16_handshake_bytes_total,sn16_puzzle_verify_seconds,soranet_guard_descriptor_commit,soranet_guard_mlkem_public"
+        );
         let label_block =
             "mode=\"middle\",constant_rate_profile=\"core\",constant_rate_neighbors=\"8\"";
         assert!(rendered.contains(&format!(

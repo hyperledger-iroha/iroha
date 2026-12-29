@@ -1,0 +1,38 @@
+
+[sorafs.storage]
+enabled = true
+reputation_trust_policy_path = "{trust_policy_path}"
+
+[sorafs.storage.reputation_runtime]
+enabled = true
+state_dir = "{state_dir}"
+window_start_height = 10
+window_end_height = 20
+finalized_query_handle = "ledger.finalized.por-replay-primary"
+journal_checkpoint_provider_handle = "sealed.reputation.journal.por-replay-primary"
+journal_checkpoint_provider_revision = 1
+journal_checkpoint_provider_policy_digest_hex = "6060606060606060606060606060606060606060606060606060606060606060"
+journal_transaction_submitter_handle = "queue.reputation.por-replay-primary"
+journal_transaction_submitter_revision = 11
+journal_transaction_submitter_policy_digest_hex = "6161616161616161616161616161616161616161616161616161616161616161"
+threshold_signer_handle = "hsm.reputation.por-replay-primary"
+threshold_signer_revision = 12
+threshold_signer_policy_digest_hex = "6262626262626262626262626262626262626262626262626262626262626262"
+governance_dag_handle = "governance.dag.por-replay-primary"
+governance_dag_revision = 13
+governance_dag_policy_digest_hex = "6363636363636363636363636363636363636363636363636363636363636363"
+governance_publisher_peer_id = "12D3KooWPorReplayPrimary"
+governance_publisher_public_key_hex = "{publisher_public_key_hex}"
+
+[sorafs.storage.por_replay_archive]
+enabled = true
+handle = "{handle}"
+archive_id_hex = "{archive_id_hex}"
+revision = {revision}
+policy_digest_hex = "{policy_digest_hex}"
+signing_public_key_hex = "{signing_public_key_hex}"
+poll_interval_ms = {poll_interval_ms}
+max_records_per_tick = {max_records_per_tick}
+max_successor_receipts = 1024
+max_successor_proof_bytes = 1048576
+{native_signers}

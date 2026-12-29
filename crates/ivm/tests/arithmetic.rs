@@ -1,7 +1,7 @@
 //! Arithmetic instruction coverage and regression checks.
+use crate::common;
+use common::assemble_words;
 use ivm::{IVM, VMError, encoding, instruction};
-mod common;
-use common::assemble;
 
 const HALT_WORD: u32 = encoding::wide::encode_halt();
 
@@ -10,14 +10,6 @@ fn check_wide_add_opcode_is_valid() {
     assert!(instruction::wide::is_valid_opcode(
         instruction::wide::arithmetic::ADD
     ));
-}
-
-fn assemble_words(words: &[u32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(words.len() * 4);
-    for &word in words {
-        bytes.extend_from_slice(&word.to_le_bytes());
-    }
-    assemble(&bytes)
 }
 
 #[test]

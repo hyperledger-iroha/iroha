@@ -1,0 +1,5 @@
+{{
+  "resolver_id": "resolver.default",
+  "region": "global",
+  "bundle_sources": [{{"kind":"file","value":{{"path":"{}"}}}}],
+  "rad_sources": [{{"kind":"file","value":{{"path":"{}"}}}}]

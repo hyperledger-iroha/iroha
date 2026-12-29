@@ -121,11 +121,20 @@ fn verify_puzzle_ticket_requires_binding_and_consumes_once() {
         Err(HandshakeError::Pow(pow::Error::Replay))
     ));
 
-    let mismatched = [0x44u8; 32];
     let mismatched_replays = in_memory_ticket_replays(4);
     let mismatched_ticket =
         puzzle::mint_ticket(&params, &binding, Duration::from_secs(120), &mut rng)
             .expect("mint second ticket");
+    let mismatched = (0..=u8::MAX)
+        .map(|seed| [seed; 32])
+        .find(|candidate| {
+            let binding = PuzzleBinding::new(&descriptor, &relay_id, candidate);
+            matches!(
+                puzzle::verify(&mismatched_ticket, &binding, &params),
+                Err(puzzle::Error::InvalidSolution)
+            )
+        })
+        .expect("find a transcript that invalidates the ticket solution");
     let err = verify_puzzle_ticket_binding(
         &mismatched_ticket,
         &params,
@@ -159,7 +168,16 @@ fn verify_puzzle_ticket_rejects_wrong_relay_binding() {
     let binding = PuzzleBinding::new(&descriptor, &relay_id, &admission_transcript);
     let ticket = puzzle::mint_ticket(&params, &binding, Duration::from_secs(50), &mut rng)
         .expect("mint ticket with relay binding");
-    let mismatched_relay = vec![0x99; 32];
+    let mismatched_relay = (0..=u8::MAX)
+        .map(|seed| [seed; 32])
+        .find(|candidate| {
+            let binding = PuzzleBinding::new(&descriptor, candidate, &admission_transcript);
+            matches!(
+                puzzle::verify(&ticket, &binding, &params),
+                Err(puzzle::Error::InvalidSolution)
+            )
+        })
+        .expect("find a relay id that invalidates the ticket solution");
     let replays = in_memory_ticket_replays(4);
 
     let err = verify_puzzle_ticket_binding(

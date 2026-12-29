@@ -1474,6 +1474,36 @@ fn single_proof_artifact_v1(
     }]
 }
 
+fn corrupt_first_proof_byte_v1(
+    proof: &[u8],
+) -> Result<Vec<u8>, PrivacyReleaseEvidenceErrorClassV1> {
+    let mut corrupt = proof.to_vec();
+    let first = corrupt
+        .first_mut()
+        .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
+    *first ^= 0x80;
+    Ok(corrupt)
+}
+
+fn corrupt_middle_proof_byte_v1(
+    proof: &[u8],
+    mask: u8,
+) -> Result<Vec<u8>, PrivacyReleaseEvidenceErrorClassV1> {
+    let mut corrupt = proof.to_vec();
+    let middle = corrupt.len() / 2;
+    let byte = corrupt
+        .get_mut(middle)
+        .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
+    *byte ^= mask;
+    Ok(corrupt)
+}
+
+fn truncated_proof_v1(proof: &[u8]) -> Result<&[u8], PrivacyReleaseEvidenceErrorClassV1> {
+    proof
+        .get(..proof.len().saturating_sub(1))
+        .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)
+}
+
 fn ordered_public_statement_material_v1(
     protocol_id: PrivacyProtocolIdV1,
     statements: &[&[u8]],
@@ -1618,11 +1648,7 @@ fn run_zk_ace_stage_v1(
             )
         }
         PrivacyReleaseCaseKindV1::ProofCorruptionAndTruncation => {
-            let mut corrupt_header = proof.clone();
-            let first = corrupt_header
-                .first_mut()
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *first ^= 0x80;
+            let corrupt_header = corrupt_first_proof_byte_v1(&proof)?;
             if verify_zk_ace_privacy_v1(
                 &public_inputs,
                 &corrupt_header,
@@ -1633,12 +1659,7 @@ fn run_zk_ace_stage_v1(
                 return Err(PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted);
             }
 
-            let mut tampered = proof.clone();
-            let middle = tampered.len() / 2;
-            let middle_byte = tampered
-                .get_mut(middle)
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *middle_byte ^= 0x01;
+            let tampered = corrupt_middle_proof_byte_v1(&proof, 0x01)?;
             if verify_zk_ace_privacy_v1(
                 &public_inputs,
                 &tampered,
@@ -1649,9 +1670,7 @@ fn run_zk_ace_stage_v1(
                 return Err(PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted);
             }
 
-            let truncated = proof
-                .get(..proof.len().saturating_sub(1))
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
+            let truncated = truncated_proof_v1(&proof)?;
             if verify_zk_ace_privacy_v1(
                 &public_inputs,
                 truncated,
@@ -1854,11 +1873,7 @@ fn run_fcmp_plus_plus_stage_v1(
                 return Err(PrivacyReleaseEvidenceErrorClassV1::InvalidWitnessPathAccepted);
             }
 
-            let mut corrupt_header = proof.clone();
-            let first = corrupt_header
-                .first_mut()
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *first ^= 0x80;
+            let corrupt_header = corrupt_first_proof_byte_v1(&proof)?;
             if verify_fcmp_transaction_v1(
                 context_hash,
                 &corrupt_header,
@@ -1896,12 +1911,7 @@ fn run_fcmp_plus_plus_stage_v1(
                 return Err(PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted);
             }
 
-            let mut interior_tamper = proof.clone();
-            let interior = interior_tamper.len() / 2;
-            let interior_byte = interior_tamper
-                .get_mut(interior)
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *interior_byte ^= 0x80;
+            let interior_tamper = corrupt_middle_proof_byte_v1(&proof, 0x80)?;
             if verify_fcmp_transaction_v1(
                 context_hash,
                 &interior_tamper,
@@ -1914,9 +1924,7 @@ fn run_fcmp_plus_plus_stage_v1(
                 return Err(PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted);
             }
 
-            let truncated = proof
-                .get(..proof.len().saturating_sub(1))
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
+            let truncated = truncated_proof_v1(&proof)?;
             if verify_fcmp_transaction_v1(
                 context_hash,
                 truncated,
@@ -2282,26 +2290,15 @@ fn run_anonymous_pgc_stage_v1(
             )
         }
         PrivacyReleaseCaseKindV1::ProofCorruptionAndTruncation => {
-            let mut corrupt = proof_bytes.clone();
-            let first = corrupt
-                .first_mut()
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *first ^= 0x80;
+            let corrupt = corrupt_first_proof_byte_v1(&proof_bytes)?;
             if verify_payment_encoded(&statement, &corrupt).is_ok() {
                 return Err(PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted);
             }
-            let mut corrupt_interior = proof_bytes.clone();
-            let interior_index = corrupt_interior.len() / 2;
-            let interior = corrupt_interior
-                .get_mut(interior_index)
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *interior ^= 0x01;
+            let corrupt_interior = corrupt_middle_proof_byte_v1(&proof_bytes, 0x01)?;
             if verify_payment_encoded(&statement, &corrupt_interior).is_ok() {
                 return Err(PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted);
             }
-            let truncated = proof_bytes
-                .get(..proof_bytes.len().saturating_sub(1))
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
+            let truncated = truncated_proof_v1(&proof_bytes)?;
             if verify_payment_encoded(&statement, truncated).is_ok() {
                 return Err(PrivacyReleaseEvidenceErrorClassV1::ProofTruncationAccepted);
             }
@@ -2781,11 +2778,7 @@ fn run_bootle_lantern_stage_v1(
             )
         }
         PrivacyReleaseCaseKindV1::ProofCorruptionAndTruncation => {
-            let mut corrupt_header = proof_bytes.clone();
-            let first = corrupt_header
-                .first_mut()
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *first ^= 0x80;
+            let corrupt_header = corrupt_first_proof_byte_v1(&proof_bytes)?;
             if verify_bound_presentation_encoded_v1(
                 &statement,
                 &policy,
@@ -2797,12 +2790,7 @@ fn run_bootle_lantern_stage_v1(
             {
                 return Err(PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted);
             }
-            let mut corrupt_interior = proof_bytes.clone();
-            let interior_index = corrupt_interior.len() / 2;
-            let interior = corrupt_interior
-                .get_mut(interior_index)
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *interior ^= 0x01;
+            let corrupt_interior = corrupt_middle_proof_byte_v1(&proof_bytes, 0x01)?;
             if verify_bound_presentation_encoded_v1(
                 &statement,
                 &policy,
@@ -2814,9 +2802,7 @@ fn run_bootle_lantern_stage_v1(
             {
                 return Err(PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted);
             }
-            let truncated = proof_bytes
-                .get(..proof_bytes.len().saturating_sub(1))
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
+            let truncated = truncated_proof_v1(&proof_bytes)?;
             if verify_bound_presentation_encoded_v1(
                 &statement, &policy, [0x32; 32], truncated, proof_cap,
             )
@@ -3085,11 +3071,7 @@ fn run_zk_ams_stage_v1(
         }
         PrivacyReleaseCaseKindV1::ProofCorruptionAndTruncation => {
             let admission_binding = zk_ams_binding_v1(&admission.statement)?;
-            let mut corrupt_batch_header = admission.proof.clone();
-            let first = corrupt_batch_header
-                .first_mut()
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *first ^= 0x80;
+            let corrupt_batch_header = corrupt_first_proof_byte_v1(&admission.proof)?;
             if verify_zk_ams_batch_admission_v1(
                 &admission.statement,
                 &admission_binding,
@@ -3110,12 +3092,7 @@ fn run_zk_ams_stage_v1(
                 PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted,
             )?;
 
-            let mut corrupt_batch_interior = admission.proof.clone();
-            let interior_index = corrupt_batch_interior.len() / 2;
-            let interior = corrupt_batch_interior
-                .get_mut(interior_index)
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *interior ^= 0x01;
+            let corrupt_batch_interior = corrupt_middle_proof_byte_v1(&admission.proof, 0x01)?;
             if verify_zk_ams_batch_admission_v1(
                 &admission.statement,
                 &admission_binding,
@@ -3136,10 +3113,7 @@ fn run_zk_ams_stage_v1(
                 PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted,
             )?;
 
-            let truncated_batch = admission
-                .proof
-                .get(..admission.proof.len().saturating_sub(1))
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
+            let truncated_batch = truncated_proof_v1(&admission.proof)?;
             if verify_zk_ams_batch_admission_v1(
                 &admission.statement,
                 &admission_binding,
@@ -3250,11 +3224,7 @@ fn run_zk_ams_stage_v1(
                 PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted,
             )?;
 
-            let mut corrupt_provision_header = provision_proof_bytes.clone();
-            let first = corrupt_provision_header
-                .first_mut()
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *first ^= 0x80;
+            let corrupt_provision_header = corrupt_first_proof_byte_v1(&provision_proof_bytes)?;
             if verify_zk_ams_provision_statement_v1(&statement, &binding, &corrupt_provision_header)
                 .is_ok()
             {
@@ -3271,12 +3241,8 @@ fn run_zk_ams_stage_v1(
                 PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted,
             )?;
 
-            let mut corrupt_provision_interior = provision_proof_bytes.clone();
-            let interior_index = corrupt_provision_interior.len() / 2;
-            let interior = corrupt_provision_interior
-                .get_mut(interior_index)
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *interior ^= 0x01;
+            let corrupt_provision_interior =
+                corrupt_middle_proof_byte_v1(&provision_proof_bytes, 0x01)?;
             if verify_zk_ams_provision_statement_v1(
                 &statement,
                 &binding,
@@ -3297,9 +3263,7 @@ fn run_zk_ams_stage_v1(
                 PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted,
             )?;
 
-            let truncated_provision = provision_proof_bytes
-                .get(..provision_proof_bytes.len().saturating_sub(1))
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
+            let truncated_provision = truncated_proof_v1(&provision_proof_bytes)?;
             if verify_zk_ams_provision_statement_v1(&statement, &binding, truncated_provision)
                 .is_ok()
             {
@@ -4032,11 +3996,7 @@ fn run_jindo_stage_v1(
             )
         }
         PrivacyReleaseCaseKindV1::ProofCorruptionAndTruncation => {
-            let mut corrupt = proof_bytes.clone();
-            let first = corrupt
-                .first_mut()
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *first ^= 0x80;
+            let corrupt = corrupt_first_proof_byte_v1(&proof_bytes)?;
             if verify_batched_evaluation_v1(&statement, &corrupt, &binding, proof_ceiling).is_ok() {
                 return Err(PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted);
             }
@@ -4050,12 +4010,7 @@ fn run_jindo_stage_v1(
                 ),
                 PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted,
             )?;
-            let mut corrupt_interior = proof_bytes.clone();
-            let interior_index = corrupt_interior.len() / 2;
-            let interior = corrupt_interior
-                .get_mut(interior_index)
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *interior ^= 0x01;
+            let corrupt_interior = corrupt_middle_proof_byte_v1(&proof_bytes, 0x01)?;
             if verify_batched_evaluation_v1(&statement, &corrupt_interior, &binding, proof_ceiling)
                 .is_ok()
             {
@@ -4071,9 +4026,7 @@ fn run_jindo_stage_v1(
                 ),
                 PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted,
             )?;
-            let truncated = proof_bytes
-                .get(..proof_bytes.len().saturating_sub(1))
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
+            let truncated = truncated_proof_v1(&proof_bytes)?;
             if verify_batched_evaluation_v1(&statement, truncated, &binding, proof_ceiling).is_ok()
             {
                 return Err(PrivacyReleaseEvidenceErrorClassV1::ProofTruncationAccepted);
@@ -4493,26 +4446,15 @@ fn run_orchard_stage_v1(
             )
         }
         PrivacyReleaseCaseKindV1::ProofCorruptionAndTruncation => {
-            let mut corrupt = proof_bytes.clone();
-            let first = corrupt
-                .first_mut()
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *first ^= 0x80;
+            let corrupt = corrupt_first_proof_byte_v1(&proof_bytes)?;
             if verify_orchard_bundle_v1(&public, &corrupt, &consensus_limits).is_ok() {
                 return Err(PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted);
             }
-            let mut corrupt_interior = proof_bytes.clone();
-            let interior_index = corrupt_interior.len() / 2;
-            let interior = corrupt_interior
-                .get_mut(interior_index)
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *interior ^= 0x01;
+            let corrupt_interior = corrupt_middle_proof_byte_v1(&proof_bytes, 0x01)?;
             if verify_orchard_bundle_v1(&public, &corrupt_interior, &consensus_limits).is_ok() {
                 return Err(PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted);
             }
-            let truncated = proof_bytes
-                .get(..proof_bytes.len().saturating_sub(1))
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
+            let truncated = truncated_proof_v1(&proof_bytes)?;
             if verify_orchard_bundle_v1(&public, truncated, &consensus_limits).is_ok() {
                 return Err(PrivacyReleaseEvidenceErrorClassV1::ProofTruncationAccepted);
             }
@@ -4786,26 +4728,15 @@ fn run_verange_stage_v1(
             )
         }
         PrivacyReleaseCaseKindV1::ProofCorruptionAndTruncation => {
-            let mut corrupt = proof_bytes.clone();
-            let first = corrupt
-                .first_mut()
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *first ^= 0x80;
+            let corrupt = corrupt_first_proof_byte_v1(&proof_bytes)?;
             if verify_batch_encoded(&statement, &corrupt).is_ok() {
                 return Err(PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted);
             }
-            let mut corrupt_interior = proof_bytes.clone();
-            let interior_index = corrupt_interior.len() / 2;
-            let interior = corrupt_interior
-                .get_mut(interior_index)
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *interior ^= 0x01;
+            let corrupt_interior = corrupt_middle_proof_byte_v1(&proof_bytes, 0x01)?;
             if verify_batch_encoded(&statement, &corrupt_interior).is_ok() {
                 return Err(PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted);
             }
-            let truncated = proof_bytes
-                .get(..proof_bytes.len().saturating_sub(1))
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
+            let truncated = truncated_proof_v1(&proof_bytes)?;
             if verify_batch_encoded(&statement, truncated).is_ok() {
                 return Err(PrivacyReleaseEvidenceErrorClassV1::ProofTruncationAccepted);
             }

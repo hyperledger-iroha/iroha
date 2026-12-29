@@ -20,8 +20,8 @@ use iroha_crypto::blake2::{
 use iroha_crypto::soranet::pow::TicketRevocationStoreLimits;
 use iroha_crypto::soranet::{
     handshake::{
-        HarnessError, RuntimeParams, build_client_hello, client_handle_relay_hello,
-        process_client_hello, relay_finalize_handshake,
+        CapabilityWarning, HarnessError, RuntimeParams, SessionSecrets, build_client_hello,
+        client_handle_relay_hello, process_client_hello, relay_finalize_handshake,
     },
     pow::{
         self, ChallengeBinding as PowBinding, Parameters as PowParameters, SignedTicket,
@@ -30,6 +30,7 @@ use iroha_crypto::soranet::{
     puzzle::{self, ChallengeBinding as PuzzleBinding, Parameters as PuzzleParameters},
 };
 use iroha_data_model::peer::PeerId;
+use iroha_logger::{debug, error, warn};
 use message::*;
 use norito::{
     codec::{Decode, DecodeAll, Encode},
@@ -49,7 +50,6 @@ use tokio::{
 use crate::{
     ConsensusConfigCaps, ConsensusHandshakeCaps, ConsensusMode, Error, RelayRole, boilerplate::*,
 };
-// (keep fully-qualified uses inline; avoid unused import warnings)
 
 /// Max length of a handshake message in bytes excluding the length prefix.
 ///
@@ -130,20 +130,7 @@ static MALFORMED_PAYLOAD_FRAMES: AtomicU64 = AtomicU64::new(0);
 // Handshake latency histogram buckets (ms)
 const HN: usize = 12;
 static HANDSHAKE_BUCKETS_MS: [u64; HN] = [1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2000, 5000];
-static HANDSHAKE_BUCKET_COUNTS: [AtomicU64; HN] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+static HANDSHAKE_BUCKET_COUNTS: [AtomicU64; HN] = [const { AtomicU64::new(0) }; HN];
 static HANDSHAKE_MS_SUM: AtomicU64 = AtomicU64::new(0);
 static HANDSHAKE_MS_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -225,7 +212,7 @@ impl SoranetHandshakeConfig {
         let kem_id = match kem_id {
             1 | 2 => kem_id,
             other => {
-                iroha_logger::warn!(
+                warn!(
                     kem_id = other,
                     "unsupported ML-KEM identifier; defaulting to ML-KEM-768 (1)"
                 );
@@ -235,7 +222,7 @@ impl SoranetHandshakeConfig {
         let sig_id = match sig_id {
             1 => sig_id,
             other => {
-                iroha_logger::warn!(
+                warn!(
                     sig_id = other,
                     "unsupported signature suite; defaulting to Dilithium3 (1)"
                 );
@@ -291,7 +278,7 @@ impl SoranetHandshakeConfig {
             }
         };
         if let Some(error) = self.revocation_store_error.as_ref() {
-            iroha_logger::error!(
+            error!(
                 error = %error,
                 "soranet pow revocation store unavailable; rejecting ticket"
             );
@@ -303,14 +290,14 @@ impl SoranetHandshakeConfig {
         };
         let now = SystemTime::now();
         let mut guard = store.lock().map_err(|_| {
-            iroha_logger::error!("soranet pow revocation store lock poisoned");
+            error!("soranet pow revocation store lock poisoned");
             inc_revocation_metric("lock_poisoned");
             ChallengeVerifyError::RevocationStore("lock_poisoned".to_string())
         })?;
         pow::record_revocation(ticket, Some(&mut guard), now).map_err(|err| match err {
             pow::Error::Replay => ChallengeVerifyError::Replay,
             pow::Error::RevocationStore(message) => {
-                iroha_logger::warn!(error = %message, "soranet pow revocation store error");
+                warn!(error = %message, "soranet pow revocation store error");
                 inc_revocation_metric(&message);
                 ChallengeVerifyError::RevocationStore(message)
             }
@@ -381,7 +368,7 @@ impl SoranetHandshakeConfig {
     #[allow(dead_code)]
     pub(crate) fn purge_expired_revocations(&self) -> Result<usize, ChallengeVerifyError> {
         if let Some(error) = self.revocation_store_error.as_ref() {
-            iroha_logger::error!(
+            error!(
                 error = %error,
                 "soranet pow revocation store unavailable; purge skipped"
             );
@@ -391,11 +378,11 @@ impl SoranetHandshakeConfig {
             return Ok(0);
         };
         let mut guard = store.lock().map_err(|_| {
-            iroha_logger::error!("soranet pow revocation store lock poisoned");
+            error!("soranet pow revocation store lock poisoned");
             ChallengeVerifyError::RevocationStore("lock_poisoned".to_string())
         })?;
         guard.purge_expired(SystemTime::now()).map_err(|err| {
-            iroha_logger::error!(
+            error!(
                 error = %err,
                 "failed to purge soranet pow revocation store"
             );
@@ -531,7 +518,7 @@ impl SoranetHandshakeConfig {
             .map(|store| store.lock())
             .transpose()
             .map_err(|_| {
-                iroha_logger::error!("soranet pow revocation store lock poisoned");
+                error!("soranet pow revocation store lock poisoned");
                 ChallengeVerifyError::RevocationStore("lock_poisoned".to_string())
             })?;
         let binding = self.pow_binding(transcript_hash);
@@ -546,7 +533,7 @@ impl SoranetHandshakeConfig {
         .map_err(|err| match err {
             pow::Error::Replay => ChallengeVerifyError::Replay,
             pow::Error::RevocationStore(message) => {
-                iroha_logger::warn!(error = %message, "soranet pow revocation store error");
+                warn!(error = %message, "soranet pow revocation store error");
                 ChallengeVerifyError::RevocationStore(message)
             }
             other => ChallengeVerifyError::Pow(other),
@@ -657,6 +644,67 @@ async fn mint_handshake_challenge(
     .await
 }
 
+#[derive(Clone, Copy)]
+enum HandshakeDirection {
+    Outbound,
+    Inbound,
+}
+
+fn handshake_downgrade_error(
+    direction: HandshakeDirection,
+    warnings: Vec<CapabilityWarning>,
+    telemetry: Option<Vec<u8>>,
+) -> Error {
+    let warning_messages = warnings
+        .iter()
+        .map(|warning| warning.message.clone())
+        .collect::<Vec<_>>();
+    if let Some(payload) = telemetry {
+        warn!(
+            payload = %String::from_utf8_lossy(&payload),
+            "SoraNet handshake downgrade telemetry"
+        );
+    }
+    match direction {
+        HandshakeDirection::Outbound => warn!(
+            warnings = ?warning_messages,
+            "SoraNet handshake downgrade detected (outbound)"
+        ),
+        HandshakeDirection::Inbound => warn!(
+            warnings = ?warning_messages,
+            "SoraNet handshake downgrade detected (inbound)"
+        ),
+    }
+    let summary = if warning_messages.is_empty() {
+        "capability downgrade detected".to_string()
+    } else {
+        format!(
+            "capability downgrade detected: {}",
+            warning_messages.join("; ")
+        )
+    };
+    Error::HandshakeSoranet(summary)
+}
+
+fn log_handshake_secrets(secrets: &SessionSecrets) {
+    if !secrets.warnings.is_empty() {
+        warn!(
+            warnings = ?secrets
+                .warnings
+                .iter()
+                .map(|warning| warning.message.clone())
+                .collect::<Vec<_>>(),
+            "SoraNet handshake reported capability warnings"
+        );
+    }
+    if let Some(payload) = secrets.telemetry_payload.as_ref() {
+        debug!(
+            payload = %String::from_utf8_lossy(payload),
+            "SoraNet handshake telemetry"
+        );
+    }
+}
+
 #[cfg(test)]
 mod handshake_config_tests {
     use std::{fmt, num::NonZeroU32};
@@ -677,6 +725,76 @@ mod handshake_config_tests {
 
     fn substituted_admission_transcript() -> [u8; 32] {
         pow::derive_admission_transcript(b"soranet-test-client-hello-substituted")
+    }
+
+    fn handshake_config(
+        pow_params: PowParameters,
+        puzzle_params: Option<PuzzleParameters>,
+        ticket_ttl: Duration,
+        signed_ticket_public_key: Option<Vec<u8>>,
+        revocation_store: Option<Arc<Mutex<TicketRevocationStore>>>,
+    ) -> SoranetHandshakeConfig {
+        SoranetHandshakeConfig::new(
+            iroha_crypto::soranet::handshake::DEFAULT_DESCRIPTOR_COMMIT.to_vec(),
+            iroha_crypto::soranet::handshake::DEFAULT_CLIENT_CAPABILITIES.to_vec(),
+            iroha_crypto::soranet::handshake::DEFAULT_RELAY_CAPABILITIES.to_vec(),
+            true,
+            1,
+            1,
+            None,
+            true,
+            pow_params,
+            puzzle_params,
+            ticket_ttl,
+            signed_ticket_public_key,
+            revocation_store,
+            None,
+        )
+    }
+
+    fn signed_ticket(
+        config: &SoranetHandshakeConfig,
+        transcript: &[u8; 32],
+        seed: [u8; 32],
+        secret_key: &[u8],
+    ) -> Vec<u8> {
+        let ticket = pow::mint_ticket(
+            config.pow_params.as_ref(),
+            &config.pow_binding(transcript),
+            config.pow_ticket_ttl(),
+            &mut StdRng::from_seed(seed),
+        )
+        .expect("mint pow ticket");
+        SignedTicket::sign(
+            ticket,
+            &iroha_crypto::soranet::handshake::DEFAULT_DESCRIPTOR_COMMIT,
+            transcript,
+            secret_key,
+        )
+        .expect("sign ticket")
+        .encode()
+    }
+
+    fn stored_config(
+        pow_params: PowParameters,
+        ticket_ttl: Duration,
+        signed_ticket_public_key: Option<Vec<u8>>,
+        limits: TicketRevocationStoreLimits,
+        path: Option<&std::path::Path>,
+        expectation: &'static str,
+    ) -> SoranetHandshakeConfig {
+        let store = match path {
+            Some(path) => TicketRevocationStore::load(path, limits, SystemTime::now()),
+            None => TicketRevocationStore::in_memory(limits),
+        }
+        .expect(expectation);
+        handshake_config(
+            pow_params,
+            None,
+            ticket_ttl,
+            signed_ticket_public_key,
+            Some(Arc::new(Mutex::new(store))),
+        )
     }
 
     struct FailingTryRng;
@@ -789,19 +907,10 @@ mod handshake_config_tests {
             Duration::from_secs(900),
             Duration::from_secs(120),
         );
-        let config = SoranetHandshakeConfig::new(
-            iroha_crypto::soranet::handshake::DEFAULT_DESCRIPTOR_COMMIT.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_CLIENT_CAPABILITIES.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_RELAY_CAPABILITIES.to_vec(),
-            true,
-            1,
-            1,
-            None,
-            true,
+        let config = handshake_config(
             pow_params,
             Some(puzzle_params),
             Duration::from_secs(240),
-            None,
             None,
             None,
         );
@@ -862,22 +971,7 @@ mod handshake_config_tests {
     #[test]
     fn token_frame_emitted_when_configured() {
         let pow_params = PowParameters::new(5, Duration::from_secs(900), Duration::from_secs(120));
-        let mut config = SoranetHandshakeConfig::new(
-            iroha_crypto::soranet::handshake::DEFAULT_DESCRIPTOR_COMMIT.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_CLIENT_CAPABILITIES.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_RELAY_CAPABILITIES.to_vec(),
-            true,
-            1,
-            1,
-            None,
-            true,
-            pow_params,
-            None,
-            Duration::from_secs(240),
-            None,
-            None,
-            None,
-        );
+        let mut config = handshake_config(pow_params, None, Duration::from_secs(240), None, None);
 
         let mut encoded = b"SNTK\x01".to_vec();
         encoded.extend_from_slice(&[0xAA; 64]);
@@ -899,22 +993,7 @@ mod handshake_config_tests {
     #[test]
     fn mint_challenge_ticket_reports_rng_failure() {
         let pow_params = PowParameters::new(5, Duration::from_secs(900), Duration::from_secs(120));
-        let config = SoranetHandshakeConfig::new(
-            iroha_crypto::soranet::handshake::DEFAULT_DESCRIPTOR_COMMIT.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_CLIENT_CAPABILITIES.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_RELAY_CAPABILITIES.to_vec(),
-            true,
-            1,
-            1,
-            None,
-            true,
-            pow_params,
-            None,
-            Duration::from_secs(240),
-            None,
-            None,
-            None,
-        );
+        let config = handshake_config(pow_params, None, Duration::from_secs(240), None, None);
         let mut rng = FailingTryRng;
         let transcript = test_admission_transcript();
 
@@ -940,22 +1019,13 @@ mod handshake_config_tests {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("revocations.norito");
         let limits = TicketRevocationStoreLimits::new(4, Duration::from_secs(900)).expect("limits");
-        let store = TicketRevocationStore::load(&path, limits, SystemTime::now()).expect("store");
-        let config = SoranetHandshakeConfig::new(
-            iroha_crypto::soranet::handshake::DEFAULT_DESCRIPTOR_COMMIT.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_CLIENT_CAPABILITIES.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_RELAY_CAPABILITIES.to_vec(),
-            true,
-            1,
-            1,
-            None,
-            true,
+        let config = stored_config(
             pow_params,
-            None,
             Duration::from_secs(240),
             None,
-            Some(Arc::new(Mutex::new(store))),
-            None,
+            limits,
+            Some(&path),
+            "store",
         );
 
         let mut rng = StdRng::from_seed([0x21; 32]);
@@ -975,23 +1045,13 @@ mod handshake_config_tests {
         assert!(matches!(err, ChallengeVerifyError::Replay));
 
         drop(config);
-        let reloaded =
-            TicketRevocationStore::load(&path, limits, SystemTime::now()).expect("reload store");
-        let config_reloaded = SoranetHandshakeConfig::new(
-            iroha_crypto::soranet::handshake::DEFAULT_DESCRIPTOR_COMMIT.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_CLIENT_CAPABILITIES.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_RELAY_CAPABILITIES.to_vec(),
-            true,
-            1,
-            1,
-            None,
-            true,
+        let config_reloaded = stored_config(
             pow_params,
-            None,
             Duration::from_secs(240),
             None,
-            Some(Arc::new(Mutex::new(reloaded))),
-            None,
+            limits,
+            Some(&path),
+            "reload store",
         );
         let err = config_reloaded
             .verify_challenge_ticket(&ticket, &transcript)
@@ -1005,66 +1065,32 @@ mod handshake_config_tests {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("signed_revocations.norito");
         let limits = TicketRevocationStoreLimits::new(8, Duration::from_secs(900)).expect("limits");
-        let store = TicketRevocationStore::load(&path, limits, SystemTime::now()).expect("store");
         let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44).expect("keygen");
 
-        let config = SoranetHandshakeConfig::new(
-            iroha_crypto::soranet::handshake::DEFAULT_DESCRIPTOR_COMMIT.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_CLIENT_CAPABILITIES.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_RELAY_CAPABILITIES.to_vec(),
-            true,
-            1,
-            1,
-            None,
-            true,
+        let config = stored_config(
             pow_params,
-            None,
             Duration::from_secs(180),
             Some(keypair.public_key().to_vec()),
-            Some(Arc::new(Mutex::new(store))),
-            None,
+            limits,
+            Some(&path),
+            "store",
         );
 
-        let mut rng = StdRng::from_seed([0x27; 32]);
         let transcript = test_admission_transcript();
-        let ticket = pow::mint_ticket(
-            config.pow_params.as_ref(),
-            &config.pow_binding(&transcript),
-            config.pow_ticket_ttl(),
-            &mut rng,
-        )
-        .expect("mint pow ticket");
-        let signed = SignedTicket::sign(
-            ticket,
-            &iroha_crypto::soranet::handshake::DEFAULT_DESCRIPTOR_COMMIT,
-            &transcript,
-            keypair.secret_key(),
-        )
-        .expect("sign ticket");
-        let signed_bytes = signed.encode();
+        let signed_bytes = signed_ticket(&config, &transcript, [0x27; 32], keypair.secret_key());
 
         config
             .verify_challenge_ticket(&signed_bytes, &transcript)
             .expect("first verify signed ticket");
 
         drop(config);
-        let reloaded =
-            TicketRevocationStore::load(&path, limits, SystemTime::now()).expect("reload store");
-        let config_reloaded = SoranetHandshakeConfig::new(
-            iroha_crypto::soranet::handshake::DEFAULT_DESCRIPTOR_COMMIT.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_CLIENT_CAPABILITIES.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_RELAY_CAPABILITIES.to_vec(),
-            true,
-            1,
-            1,
-            None,
-            true,
+        let config_reloaded = stored_config(
             pow_params,
-            None,
             Duration::from_secs(180),
             Some(keypair.public_key().to_vec()),
-            Some(Arc::new(Mutex::new(reloaded))),
-            None,
+            limits,
+            Some(&path),
+            "reload store",
         );
         let err = config_reloaded
             .verify_challenge_ticket(&signed_bytes, &transcript)
@@ -1078,22 +1104,13 @@ mod handshake_config_tests {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("revocations.norito");
         let limits = TicketRevocationStoreLimits::new(1, Duration::from_secs(900)).expect("limits");
-        let store = TicketRevocationStore::load(&path, limits, SystemTime::now()).expect("store");
-        let config = SoranetHandshakeConfig::new(
-            iroha_crypto::soranet::handshake::DEFAULT_DESCRIPTOR_COMMIT.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_CLIENT_CAPABILITIES.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_RELAY_CAPABILITIES.to_vec(),
-            true,
-            1,
-            1,
-            None,
-            true,
+        let config = stored_config(
             pow_params,
-            None,
             Duration::from_secs(120),
             None,
-            Some(Arc::new(Mutex::new(store))),
-            None,
+            limits,
+            Some(&path),
+            "store",
         );
 
         let mut rng = StdRng::from_seed([0x31; 32]);
@@ -1143,22 +1160,13 @@ mod handshake_config_tests {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("revocations.norito");
         let limits = TicketRevocationStoreLimits::new(8, Duration::from_secs(10)).expect("limits");
-        let store = TicketRevocationStore::load(&path, limits, SystemTime::now()).expect("store");
-        let config = SoranetHandshakeConfig::new(
-            iroha_crypto::soranet::handshake::DEFAULT_DESCRIPTOR_COMMIT.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_CLIENT_CAPABILITIES.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_RELAY_CAPABILITIES.to_vec(),
-            true,
-            1,
-            1,
-            None,
-            true,
+        let config = stored_config(
             pow_params,
-            None,
             Duration::from_secs(120),
             None,
-            Some(Arc::new(Mutex::new(store))),
-            None,
+            limits,
+            Some(&path),
+            "store",
         );
 
         let mut rng = StdRng::from_seed([0x41; 32]);
@@ -1177,24 +1185,13 @@ mod handshake_config_tests {
     fn signed_ticket_invalid_signature_rejected() {
         let pow_params = PowParameters::new(1, Duration::from_secs(300), Duration::from_secs(60));
         let limits = TicketRevocationStoreLimits::new(8, Duration::from_secs(600)).expect("limits");
-        let store =
-            TicketRevocationStore::in_memory(limits).expect("revocation store should be available");
-
-        let config = SoranetHandshakeConfig::new(
-            iroha_crypto::soranet::handshake::DEFAULT_DESCRIPTOR_COMMIT.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_CLIENT_CAPABILITIES.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_RELAY_CAPABILITIES.to_vec(),
-            true,
-            1,
-            1,
-            None,
-            true,
+        let config = stored_config(
             pow_params,
-            None,
             Duration::from_secs(120),
             None,
-            Some(Arc::new(Mutex::new(store))),
+            limits,
             None,
+            "revocation store should be available",
         );
 
         let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44).expect("keygen");
@@ -1238,44 +1235,19 @@ mod handshake_config_tests {
     fn signed_ticket_with_config_key_accepts_once() {
         let pow_params = PowParameters::new(1, Duration::from_secs(300), Duration::from_secs(60));
         let limits = TicketRevocationStoreLimits::new(8, Duration::from_secs(900)).expect("limits");
-        let store =
-            TicketRevocationStore::in_memory(limits).expect("revocation store should be available");
         let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44).expect("keygen");
 
-        let config = SoranetHandshakeConfig::new(
-            iroha_crypto::soranet::handshake::DEFAULT_DESCRIPTOR_COMMIT.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_CLIENT_CAPABILITIES.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_RELAY_CAPABILITIES.to_vec(),
-            true,
-            1,
-            1,
-            None,
-            true,
+        let config = stored_config(
             pow_params,
-            None,
             Duration::from_secs(120),
             Some(keypair.public_key().to_vec()),
-            Some(Arc::new(Mutex::new(store))),
+            limits,
             None,
+            "revocation store should be available",
         );
 
-        let mut rng = StdRng::from_seed([0x55; 32]);
         let transcript = test_admission_transcript();
-        let ticket = pow::mint_ticket(
-            config.pow_params.as_ref(),
-            &config.pow_binding(&transcript),
-            config.pow_ticket_ttl(),
-            &mut rng,
-        )
-        .expect("mint pow ticket");
-        let signed = SignedTicket::sign(
-            ticket,
-            &iroha_crypto::soranet::handshake::DEFAULT_DESCRIPTOR_COMMIT,
-            &transcript,
-            keypair.secret_key(),
-        )
-        .expect("sign ticket");
-        let signed_bytes = signed.encode();
+        let signed_bytes = signed_ticket(&config, &transcript, [0x55; 32], keypair.secret_key());
 
         let admission = config
             .verify_challenge_ticket(&signed_bytes, &transcript)
@@ -1293,25 +1265,15 @@ mod handshake_config_tests {
     fn raw_ticket_rejected_with_signed_key_present() {
         let pow_params = PowParameters::new(1, Duration::from_secs(300), Duration::from_secs(60));
         let limits = TicketRevocationStoreLimits::new(4, Duration::from_secs(900)).expect("limits");
-        let store =
-            TicketRevocationStore::in_memory(limits).expect("revocation store should be available");
         let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44).expect("keygen");
 
-        let config = SoranetHandshakeConfig::new(
-            iroha_crypto::soranet::handshake::DEFAULT_DESCRIPTOR_COMMIT.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_CLIENT_CAPABILITIES.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_RELAY_CAPABILITIES.to_vec(),
-            true,
-            1,
-            1,
-            None,
-            true,
+        let config = stored_config(
             pow_params,
-            None,
             Duration::from_secs(120),
             Some(keypair.public_key().to_vec()),
-            Some(Arc::new(Mutex::new(store))),
+            limits,
             None,
+            "revocation store should be available",
         );
 
         let mut rng = StdRng::from_seed([0xA5; 32]);
@@ -1337,20 +1299,11 @@ mod handshake_config_tests {
     #[test]
     fn signed_challenge_ticket_rejects_client_hello_substitution_before_signature_work() {
         let pow_params = PowParameters::new(1, Duration::from_secs(300), Duration::from_secs(60));
-        let config = SoranetHandshakeConfig::new(
-            iroha_crypto::soranet::handshake::DEFAULT_DESCRIPTOR_COMMIT.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_CLIENT_CAPABILITIES.to_vec(),
-            iroha_crypto::soranet::handshake::DEFAULT_RELAY_CAPABILITIES.to_vec(),
-            true,
-            1,
-            1,
-            None,
-            true,
+        let config = handshake_config(
             pow_params,
             None,
             Duration::from_secs(120),
             Some(vec![0x77]),
-            None,
             None,
         );
         let transcript = test_admission_transcript();
@@ -2246,29 +2199,7 @@ impl AuthenticatedSourceGeometry {
         peer_id: &PeerId,
         bytes: usize,
     ) -> Option<Arc<SharedByteBudget>> {
-        let mut registry = self
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        registry.prune();
-        if let Some(owner) = registry
-            .inbound_progress_owners
-            .get(peer_id)
-            .and_then(Weak::upgrade)
-        {
-            return Some(owner);
-        }
-        let mut required = registry.live_and_protected_sources()?;
-        required.insert(peer_id.clone());
-        if required.len() > self.max_sources {
-            return None;
-        }
-        let owner = SharedByteBudget::new(bytes, 0)
-            .expect("non-zero inbound per-source progress reserve cannot overflow");
-        registry
-            .inbound_progress_owners
-            .insert(peer_id.clone(), Arc::downgrade(&owner));
-        Some(owner)
+        self.progress_owner(peer_id, bytes, true)
     }
 
     fn outbound_progress_owner(
@@ -2276,16 +2207,26 @@ impl AuthenticatedSourceGeometry {
         peer_id: &PeerId,
         bytes: usize,
     ) -> Option<Arc<SharedByteBudget>> {
+        self.progress_owner(peer_id, bytes, false)
+    }
+
+    fn progress_owner(
+        &self,
+        peer_id: &PeerId,
+        bytes: usize,
+        inbound: bool,
+    ) -> Option<Arc<SharedByteBudget>> {
         let mut registry = self
             .registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         registry.prune();
-        if let Some(owner) = registry
-            .outbound_progress_owners
-            .get(peer_id)
-            .and_then(Weak::upgrade)
-        {
+        let existing = if inbound {
+            registry.inbound_progress_owners.get(peer_id)
+        } else {
+            registry.outbound_progress_owners.get(peer_id)
+        };
+        if let Some(owner) = existing.and_then(Weak::upgrade) {
             return Some(owner);
         }
         let mut required = registry.live_and_protected_sources()?;
@@ -2293,11 +2234,17 @@ impl AuthenticatedSourceGeometry {
         if required.len() > self.max_sources {
             return None;
         }
-        let owner = SharedByteBudget::new(bytes, 0)
-            .expect("non-zero outbound per-source progress reserve cannot overflow");
-        registry
-            .outbound_progress_owners
-            .insert(peer_id.clone(), Arc::downgrade(&owner));
+        let owner = SharedByteBudget::new(bytes, 0).expect(if inbound {
+            "non-zero inbound per-source progress reserve cannot overflow"
+        } else {
+            "non-zero outbound per-source progress reserve cannot overflow"
+        });
+        let owners = if inbound {
+            &mut registry.inbound_progress_owners
+        } else {
+            &mut registry.outbound_progress_owners
+        };
+        owners.insert(peer_id.clone(), Arc::downgrade(&owner));
         Some(owner)
     }
 
@@ -3312,52 +3259,48 @@ mod shared_byte_budget_tests {
         assert!(budgets.high(&second_peer).is_some());
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn source_reservation_ignores_an_owner_too_small_for_the_request() {
-        let shared = SharedByteBudget::new(2, 0).expect("shared owner");
-        let peer_reserve = SharedByteBudget::new(1, 0).expect("peer reserve");
-        let held = shared
-            .try_reserve(2, false)
-            .expect("saturate the only owner large enough for the request");
+    async fn assert_source_reservation_waits(
+        shared_bytes: usize,
+        peer_bytes: usize,
+        saturate_shared: bool,
+    ) {
+        let shared = SharedByteBudget::new(shared_bytes, 0).expect("shared owner");
+        let peer_reserve = SharedByteBudget::new(peer_bytes, 0).expect("peer reserve");
+        let held = if saturate_shared {
+            shared.try_reserve(2, false)
+        } else {
+            peer_reserve.try_reserve(2, false)
+        }
+        .expect("saturate the only owner large enough for the request");
         let budget = InboundSourceByteBudget {
             shared: Arc::clone(&shared),
-            peer_reserve: Some(peer_reserve),
-            decode_scratch: SharedByteBudget::new(2, 0).expect("decode scratch owner"),
-        };
-
-        let mut waiting = Box::pin(budget.reserve(2));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), waiting.as_mut())
-                .await
-                .is_err(),
-            "an undersized peer reserve must not turn temporary shared saturation into rejection"
-        );
-        drop(held);
-        assert!(waiting.await.is_some());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn source_reservation_waits_on_peer_when_shared_owner_is_too_small() {
-        let shared = SharedByteBudget::new(1, 0).expect("shared owner");
-        let peer_reserve = SharedByteBudget::new(2, 0).expect("peer reserve");
-        let held = peer_reserve
-            .try_reserve(2, false)
-            .expect("saturate the only owner large enough for the request");
-        let budget = InboundSourceByteBudget {
-            shared,
             peer_reserve: Some(Arc::clone(&peer_reserve)),
             decode_scratch: SharedByteBudget::new(2, 0).expect("decode scratch owner"),
         };
 
         let mut waiting = Box::pin(budget.reserve(2));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), waiting.as_mut())
-                .await
-                .is_err(),
-            "an undersized shared owner must not turn temporary peer saturation into rejection"
-        );
+        let remains_pending = tokio::time::timeout(Duration::from_millis(10), waiting.as_mut())
+            .await
+            .is_err();
+        if saturate_shared {
+            assert!(
+                remains_pending,
+                "an undersized peer reserve must not turn temporary shared saturation into rejection"
+            );
+        } else {
+            assert!(
+                remains_pending,
+                "an undersized shared owner must not turn temporary peer saturation into rejection"
+            );
+        }
         drop(held);
         assert!(waiting.await.is_some());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn source_reservation_waits_on_the_only_owner_large_enough_for_the_request() {
+        assert_source_reservation_waits(2, 1, true).await;
+        assert_source_reservation_waits(1, 2, false).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3789,17 +3732,16 @@ pub mod handles {
             let plaintext_frame_bytes = match checked_data_message_wire_len(&msg) {
                 Ok(bytes) => bytes,
                 Err(error) => {
-                    iroha_logger::warn!(?topic, %error, "Failed to count outbound peer post");
+                    warn!(?topic, %error, "Failed to count outbound peer post");
                     return Err(RecoverPostError::Full(msg));
                 }
             };
             let Some(stream_wire_bytes) =
                 plaintext_frame_bytes.checked_add(self.frame_queue_overhead_bytes)
             else {
-                iroha_logger::warn!(
+                warn!(
                     ?topic,
-                    plaintext_frame_bytes,
-                    "Outbound peer post stream charge overflowed"
+                    plaintext_frame_bytes, "Outbound peer post stream charge overflowed"
                 );
                 return Err(RecoverPostError::Full(msg));
             };
@@ -3811,7 +3753,7 @@ pub mod handles {
                     .try_reserve(stream_wire_bytes, false)
             };
             let Some(byte_lease) = byte_lease else {
-                iroha_logger::warn!(
+                warn!(
                     ?topic,
                     ?priority,
                     progress,
@@ -3932,26 +3874,24 @@ pub mod handles {
         pub(crate) fn try_recv_any(&mut self) -> Result<T, tokio::sync::mpsc::error::TryRecvError> {
             use tokio::sync::mpsc::error::TryRecvError;
 
-            macro_rules! try_lane {
-                ($lane:expr) => {
-                    match $lane.try_recv() {
-                        Ok(message) => return Ok(message.into_inner()),
-                        Err(TryRecvError::Empty) => {}
-                        Err(error) => return Err(error),
-                    }
-                };
+            for lane in [
+                &mut self.hi_consensus_safety,
+                &mut self.hi_consensus,
+                &mut self.hi_consensus_payload,
+                &mut self.hi_consensus_chunk,
+                &mut self.hi_control,
+                &mut self.lo_block_sync,
+                &mut self.lo_tx_gossip,
+                &mut self.lo_peer_gossip,
+                &mut self.lo_health,
+                &mut self.lo_other,
+            ] {
+                match lane.try_recv() {
+                    Ok(message) => return Ok(message.into_inner()),
+                    Err(TryRecvError::Empty) => {}
+                    Err(error) => return Err(error),
+                }
             }
-
-            try_lane!(self.hi_consensus_safety);
-            try_lane!(self.hi_consensus);
-            try_lane!(self.hi_consensus_payload);
-            try_lane!(self.hi_consensus_chunk);
-            try_lane!(self.hi_control);
-            try_lane!(self.lo_block_sync);
-            try_lane!(self.lo_tx_gossip);
-            try_lane!(self.lo_peer_gossip);
-            try_lane!(self.lo_health);
-            try_lane!(self.lo_other);
             Err(TryRecvError::Empty)
         }
 
@@ -3962,28 +3902,24 @@ pub mod handles {
         ) -> Result<T, tokio::sync::mpsc::error::TryRecvError> {
             use tokio::sync::mpsc::error::TryRecvError;
 
-            macro_rules! try_lane {
-                ($lane:expr) => {
-                    match $lane.try_recv() {
-                        Ok(message) => {
-                            return Ok(message.into_inner_and_acknowledge_flush());
-                        }
-                        Err(TryRecvError::Empty) => {}
-                        Err(error) => return Err(error),
-                    }
-                };
+            for lane in [
+                &mut self.hi_consensus_safety,
+                &mut self.hi_consensus,
+                &mut self.hi_consensus_payload,
+                &mut self.hi_consensus_chunk,
+                &mut self.hi_control,
+                &mut self.lo_block_sync,
+                &mut self.lo_tx_gossip,
+                &mut self.lo_peer_gossip,
+                &mut self.lo_health,
+                &mut self.lo_other,
+            ] {
+                match lane.try_recv() {
+                    Ok(message) => return Ok(message.into_inner_and_acknowledge_flush()),
+                    Err(TryRecvError::Empty) => {}
+                    Err(error) => return Err(error),
+                }
             }
-
-            try_lane!(self.hi_consensus_safety);
-            try_lane!(self.hi_consensus);
-            try_lane!(self.hi_consensus_payload);
-            try_lane!(self.hi_consensus_chunk);
-            try_lane!(self.hi_control);
-            try_lane!(self.lo_block_sync);
-            try_lane!(self.lo_tx_gossip);
-            try_lane!(self.lo_peer_gossip);
-            try_lane!(self.lo_health);
-            try_lane!(self.lo_other);
             Err(TryRecvError::Empty)
         }
     }
@@ -4074,60 +4010,10 @@ pub mod handles {
             }
         }
 
-        #[derive(Clone, Debug, Decode, Encode)]
-        struct ConsensusChunkMsg;
-
-        impl<'a> norito::core::DecodeFromSlice<'a> for ConsensusChunkMsg {
-            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-                norito::core::decode_field_canonical::<Self>(bytes)
-            }
-        }
-
-        impl ClassifyTopic for ConsensusChunkMsg {
-            fn topic(&self) -> Topic {
-                Topic::ConsensusChunk
-            }
-        }
-
-        #[derive(Clone, Debug, Decode, Encode)]
-        struct ConsensusPayloadMsg;
-
-        impl<'a> norito::core::DecodeFromSlice<'a> for ConsensusPayloadMsg {
-            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-                norito::core::decode_field_canonical::<Self>(bytes)
-            }
-        }
-
-        impl ClassifyTopic for ConsensusPayloadMsg {
-            fn topic(&self) -> Topic {
-                Topic::ConsensusPayload
-            }
-        }
-
-        #[derive(Clone, Debug, Decode, Encode)]
-        struct PriorityMsg {
-            priority: Priority,
-        }
-
-        impl<'a> norito::core::DecodeFromSlice<'a> for PriorityMsg {
-            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-                norito::core::decode_field_canonical::<Self>(bytes)
-            }
-        }
-
-        impl ClassifyTopic for PriorityMsg {
-            fn topic(&self) -> Topic {
-                Topic::TxGossip
-            }
-
-            fn priority(&self) -> Priority {
-                self.priority
-            }
-        }
-
         #[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
         enum BudgetRouteMsg {
             Gossip,
+            Payload,
             Chunk,
             GeneralControl,
         }
@@ -4142,6 +4028,7 @@ pub mod handles {
             fn topic(&self) -> Topic {
                 match self {
                     Self::Gossip => Topic::TxGossip,
+                    Self::Payload => Topic::ConsensusPayload,
                     Self::Chunk => Topic::ConsensusChunk,
                     Self::GeneralControl => Topic::Control,
                 }
@@ -4150,6 +4037,77 @@ pub mod handles {
             fn priority(&self) -> Priority {
                 Priority::High
             }
+        }
+
+        #[derive(Clone, Copy)]
+        enum ExpectedQueue {
+            ConsensusPayload,
+            ConsensusChunk,
+            HighControl,
+        }
+
+        fn assert_routes_only_to(
+            message: BudgetRouteMsg,
+            expected: ExpectedQueue,
+            post_failure: &'static str,
+        ) {
+            let (handle, mut receivers) = test_peer_handle(1);
+            handle.post(message.clone()).expect(post_failure);
+
+            let expected_message = match expected {
+                ExpectedQueue::ConsensusPayload => receivers.hi_consensus_payload.try_recv(),
+                ExpectedQueue::ConsensusChunk => receivers.hi_consensus_chunk.try_recv(),
+                ExpectedQueue::HighControl => receivers.hi_control.try_recv(),
+            }
+            .map(RetainedPost::into_inner);
+            assert_eq!(expected_message, Ok(message));
+
+            assert!(matches!(
+                receivers.hi_consensus_safety.try_recv(),
+                Err(TryRecvError::Empty)
+            ));
+            assert!(matches!(
+                receivers.hi_consensus.try_recv(),
+                Err(TryRecvError::Empty)
+            ));
+            if !matches!(expected, ExpectedQueue::ConsensusPayload) {
+                assert!(matches!(
+                    receivers.hi_consensus_payload.try_recv(),
+                    Err(TryRecvError::Empty)
+                ));
+            }
+            if !matches!(expected, ExpectedQueue::ConsensusChunk) {
+                assert!(matches!(
+                    receivers.hi_consensus_chunk.try_recv(),
+                    Err(TryRecvError::Empty)
+                ));
+            }
+            if !matches!(expected, ExpectedQueue::HighControl) {
+                assert!(matches!(
+                    receivers.hi_control.try_recv(),
+                    Err(TryRecvError::Empty)
+                ));
+            }
+            assert!(matches!(
+                receivers.lo_block_sync.try_recv(),
+                Err(TryRecvError::Empty)
+            ));
+            assert!(matches!(
+                receivers.lo_tx_gossip.try_recv(),
+                Err(TryRecvError::Empty)
+            ));
+            assert!(matches!(
+                receivers.lo_peer_gossip.try_recv(),
+                Err(TryRecvError::Empty)
+            ));
+            assert!(matches!(
+                receivers.lo_health.try_recv(),
+                Err(TryRecvError::Empty)
+            ));
+            assert!(matches!(
+                receivers.lo_other.try_recv(),
+                Err(TryRecvError::Empty)
+            ));
         }
 
         #[test]
@@ -4171,246 +4129,26 @@ pub mod handles {
         }
 
         #[test]
-        fn consensus_chunk_routes_to_high_queue() {
-            let (hi_consensus_safety_tx, mut hi_consensus_safety_rx) = post_channel::channel(1);
-            let (hi_consensus_tx, mut hi_consensus_rx) = post_channel::channel(1);
-            let (hi_consensus_payload_tx, mut hi_consensus_payload_rx) = post_channel::channel(1);
-            let (hi_consensus_chunk_tx, mut hi_consensus_chunk_rx) = post_channel::channel(1);
-            let (hi_control_tx, mut hi_control_rx) = post_channel::channel(1);
-            let (lo_block_sync_tx, mut lo_block_sync_rx) = post_channel::channel(1);
-            let (lo_tx_gossip_tx, mut lo_tx_gossip_rx) = post_channel::channel(1);
-            let (lo_peer_gossip_tx, mut lo_peer_gossip_rx) = post_channel::channel(1);
-            let (lo_health_tx, mut lo_health_rx) = post_channel::channel(1);
-            let (lo_other_tx, mut lo_other_rx) = post_channel::channel(1);
-
-            let handle = PeerHandle {
-                senders: TopicSenders {
-                    hi_consensus_safety: hi_consensus_safety_tx,
-                    hi_consensus: hi_consensus_tx,
-                    hi_consensus_payload: hi_consensus_payload_tx,
-                    hi_consensus_chunk: hi_consensus_chunk_tx,
-                    hi_control: hi_control_tx,
-                    lo_block_sync: lo_block_sync_tx,
-                    lo_tx_gossip: lo_tx_gossip_tx,
-                    lo_peer_gossip: lo_peer_gossip_tx,
-                    lo_health: lo_health_tx,
-                    lo_other: lo_other_tx,
-                },
-                termination_sender: watch::channel(false).0,
-                high_post_byte_budget: OutboundHighByteBudget::shared_only(
-                    SharedByteBudget::new(OutboundFrameQueueLimits::default().high_max_bytes, 0)
-                        .expect("default test high post budget must fit"),
+        fn high_priority_topics_route_to_their_exact_peer_queues() {
+            for (message, expected, context) in [
+                (
+                    BudgetRouteMsg::Chunk,
+                    ExpectedQueue::ConsensusChunk,
+                    "consensus chunk post should succeed",
                 ),
-                low_post_byte_budget: SharedByteBudget::new(
-                    OutboundFrameQueueLimits::default().low_max_bytes,
-                    0,
-                )
-                .expect("default test low post budget must fit"),
-                frame_queue_overhead_bytes: crate::frame_queue_charge(0)
-                    .expect("default frame overhead must fit"),
-            };
-
-            handle
-                .post(ConsensusChunkMsg)
-                .expect("consensus chunk post should succeed");
-
-            assert!(matches!(
-                hi_consensus_chunk_rx
-                    .try_recv()
-                    .map(RetainedPost::into_inner),
-                Ok(ConsensusChunkMsg)
-            ));
-            assert!(matches!(
-                hi_consensus_safety_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                hi_consensus_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                hi_consensus_payload_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(hi_control_rx.try_recv(), Err(TryRecvError::Empty)));
-            assert!(matches!(
-                lo_block_sync_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                lo_tx_gossip_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                lo_peer_gossip_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(lo_health_rx.try_recv(), Err(TryRecvError::Empty)));
-            assert!(matches!(lo_other_rx.try_recv(), Err(TryRecvError::Empty)));
-        }
-
-        #[test]
-        fn consensus_payload_routes_to_dedicated_high_queue() {
-            let (hi_consensus_safety_tx, mut hi_consensus_safety_rx) = post_channel::channel(1);
-            let (hi_consensus_tx, mut hi_consensus_rx) = post_channel::channel(1);
-            let (hi_consensus_payload_tx, mut hi_consensus_payload_rx) = post_channel::channel(1);
-            let (hi_consensus_chunk_tx, mut hi_consensus_chunk_rx) = post_channel::channel(1);
-            let (hi_control_tx, mut hi_control_rx) = post_channel::channel(1);
-            let (lo_block_sync_tx, mut lo_block_sync_rx) = post_channel::channel(1);
-            let (lo_tx_gossip_tx, mut lo_tx_gossip_rx) = post_channel::channel(1);
-            let (lo_peer_gossip_tx, mut lo_peer_gossip_rx) = post_channel::channel(1);
-            let (lo_health_tx, mut lo_health_rx) = post_channel::channel(1);
-            let (lo_other_tx, mut lo_other_rx) = post_channel::channel(1);
-
-            let handle = PeerHandle {
-                senders: TopicSenders {
-                    hi_consensus_safety: hi_consensus_safety_tx,
-                    hi_consensus: hi_consensus_tx,
-                    hi_consensus_payload: hi_consensus_payload_tx,
-                    hi_consensus_chunk: hi_consensus_chunk_tx,
-                    hi_control: hi_control_tx,
-                    lo_block_sync: lo_block_sync_tx,
-                    lo_tx_gossip: lo_tx_gossip_tx,
-                    lo_peer_gossip: lo_peer_gossip_tx,
-                    lo_health: lo_health_tx,
-                    lo_other: lo_other_tx,
-                },
-                termination_sender: watch::channel(false).0,
-                high_post_byte_budget: OutboundHighByteBudget::shared_only(
-                    SharedByteBudget::new(OutboundFrameQueueLimits::default().high_max_bytes, 0)
-                        .expect("default test high post budget must fit"),
+                (
+                    BudgetRouteMsg::Payload,
+                    ExpectedQueue::ConsensusPayload,
+                    "consensus payload post should succeed",
                 ),
-                low_post_byte_budget: SharedByteBudget::new(
-                    OutboundFrameQueueLimits::default().low_max_bytes,
-                    0,
-                )
-                .expect("default test low post budget must fit"),
-                frame_queue_overhead_bytes: crate::frame_queue_charge(0)
-                    .expect("default frame overhead must fit"),
-            };
-
-            handle
-                .post(ConsensusPayloadMsg)
-                .expect("consensus payload post should succeed");
-
-            assert!(matches!(
-                hi_consensus_payload_rx
-                    .try_recv()
-                    .map(RetainedPost::into_inner),
-                Ok(ConsensusPayloadMsg)
-            ));
-            assert!(matches!(
-                hi_consensus_safety_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                hi_consensus_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                hi_consensus_chunk_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(hi_control_rx.try_recv(), Err(TryRecvError::Empty)));
-            assert!(matches!(
-                lo_block_sync_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                lo_tx_gossip_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                lo_peer_gossip_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(lo_health_rx.try_recv(), Err(TryRecvError::Empty)));
-            assert!(matches!(lo_other_rx.try_recv(), Err(TryRecvError::Empty)));
-        }
-
-        #[test]
-        fn high_priority_tx_gossip_routes_to_high_queue() {
-            let (hi_consensus_safety_tx, mut hi_consensus_safety_rx) = post_channel::channel(1);
-            let (hi_consensus_tx, mut hi_consensus_rx) = post_channel::channel(1);
-            let (hi_consensus_payload_tx, mut hi_consensus_payload_rx) = post_channel::channel(1);
-            let (hi_consensus_chunk_tx, mut hi_consensus_chunk_rx) = post_channel::channel(1);
-            let (hi_control_tx, mut hi_control_rx) = post_channel::channel(1);
-            let (lo_block_sync_tx, mut lo_block_sync_rx) = post_channel::channel(1);
-            let (lo_tx_gossip_tx, mut lo_tx_gossip_rx) = post_channel::channel(1);
-            let (lo_peer_gossip_tx, mut lo_peer_gossip_rx) = post_channel::channel(1);
-            let (lo_health_tx, mut lo_health_rx) = post_channel::channel(1);
-            let (lo_other_tx, mut lo_other_rx) = post_channel::channel(1);
-
-            let handle = PeerHandle {
-                senders: TopicSenders {
-                    hi_consensus_safety: hi_consensus_safety_tx,
-                    hi_consensus: hi_consensus_tx,
-                    hi_consensus_payload: hi_consensus_payload_tx,
-                    hi_consensus_chunk: hi_consensus_chunk_tx,
-                    hi_control: hi_control_tx,
-                    lo_block_sync: lo_block_sync_tx,
-                    lo_tx_gossip: lo_tx_gossip_tx,
-                    lo_peer_gossip: lo_peer_gossip_tx,
-                    lo_health: lo_health_tx,
-                    lo_other: lo_other_tx,
-                },
-                termination_sender: watch::channel(false).0,
-                high_post_byte_budget: OutboundHighByteBudget::shared_only(
-                    SharedByteBudget::new(OutboundFrameQueueLimits::default().high_max_bytes, 0)
-                        .expect("default test high post budget must fit"),
+                (
+                    BudgetRouteMsg::Gossip,
+                    ExpectedQueue::HighControl,
+                    "high-priority transaction gossip post should succeed",
                 ),
-                low_post_byte_budget: SharedByteBudget::new(
-                    OutboundFrameQueueLimits::default().low_max_bytes,
-                    0,
-                )
-                .expect("default test low post budget must fit"),
-                frame_queue_overhead_bytes: crate::frame_queue_charge(0)
-                    .expect("default frame overhead must fit"),
-            };
-
-            let msg = PriorityMsg {
-                priority: Priority::High,
-            };
-            handle
-                .post(msg)
-                .expect("high-priority transaction gossip post should succeed");
-
-            assert!(matches!(
-                hi_control_rx.try_recv().map(RetainedPost::into_inner),
-                Ok(PriorityMsg {
-                    priority: Priority::High
-                })
-            ));
-            assert!(matches!(
-                hi_consensus_safety_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                hi_consensus_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                hi_consensus_payload_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                hi_consensus_chunk_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                lo_block_sync_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                lo_tx_gossip_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                lo_peer_gossip_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(lo_health_rx.try_recv(), Err(TryRecvError::Empty)));
-            assert!(matches!(lo_other_rx.try_recv(), Err(TryRecvError::Empty)));
+            ] {
+                assert_routes_only_to(message, expected, context);
+            }
         }
 
         #[test]
@@ -4632,7 +4370,7 @@ mod run {
             let frame_len =
                 framed_message_len::<T>(plaintext, self.framed_schema, self.framed_padding)
                     .map_err(|reason| {
-                        iroha_logger::warn!(
+                        warn!(
                             reason = reason.as_str(),
                             "Failed to decode QUIC datagram payload frame"
                         );
@@ -4646,7 +4384,7 @@ mod run {
                     .map_err(|error| match error {
                         InboundDecodeError::TopicCap(violation) => {
                             crate::network::record_inbound_cap_violation(violation.topic);
-                            iroha_logger::warn!(
+                            warn!(
                                 topic = ?violation.topic,
                                 payload_bytes = violation.framed_len,
                                 cap = violation.cap,
@@ -4655,7 +4393,7 @@ mod run {
                             Error::InboundTopicCapExceeded
                         }
                         InboundDecodeError::Codec(error) => {
-                            iroha_logger::warn!(?error, "Failed to decode peer datagram payload");
+                            warn!(?error, "Failed to decode peer datagram payload");
                             Error::Format
                         }
                     })?;
@@ -4758,7 +4496,7 @@ mod run {
             let mut failures = Vec::new();
             for worker in self.0.drain(..) {
                 if let Err(error) = worker.await {
-                    iroha_logger::error!(
+                    error!(
                         ?error,
                         "Inbound peer dispatch worker did not terminate cleanly"
                     );
@@ -4854,7 +4592,7 @@ mod run {
                 if let Some(dispatch_workers) = dispatch_workers
                     && let Err(failures) = dispatch_workers.shutdown().await
                 {
-                    iroha_logger::error!(
+                    error!(
                         conn_id,
                         failures = failures.len(),
                         "Peer dispatch teardown failed closed after worker failure"
@@ -4867,7 +4605,7 @@ mod run {
                     delivery_drain.close_producer();
                 }
 
-                iroha_logger::debug!(conn_id, "Peer is terminated.");
+                debug!(conn_id, "Peer is terminated.");
                 if !notify_peer_terminated(
                     &service_message_sender,
                     Terminated { peer, conn_id },
@@ -4875,7 +4613,7 @@ mod run {
                 )
                 .await
                 {
-                    iroha_logger::warn!(
+                    warn!(
                         conn_id,
                         timeout = ?PEER_TERMINATION_NOTIFY_TIMEOUT,
                         "Network service queue did not accept peer termination notification before the bounded deadline"
@@ -4890,7 +4628,7 @@ mod run {
                 // The cleanup future contains no fallible application work. A
                 // JoinError here is therefore an invariant failure, and must be
                 // visible instead of silently converting into a leaked tenure.
-                iroha_logger::error!(
+                error!(
                     conn_id = self.conn_id,
                     ?error,
                     "Peer termination cleanup task did not terminate cleanly"
@@ -4921,7 +4659,7 @@ mod run {
             {
                 InboundDispatchAdmission::Admitted => {}
                 InboundDispatchAdmission::OverTopicCap { cap } => {
-                    iroha_logger::error!(
+                    error!(
                         peer = %pending.message.peer,
                         topic = ?pending.topic,
                         payload_bytes = pending.message.payload_bytes,
@@ -4931,7 +4669,7 @@ mod run {
                     continue;
                 }
                 InboundDispatchAdmission::ByteBudgetFull => {
-                    iroha_logger::error!(
+                    error!(
                         peer = %pending.message.peer,
                         topic = ?pending.topic,
                         payload_bytes = pending.message.payload_bytes,
@@ -5541,13 +5279,13 @@ mod run {
         let mut termination_guard =
             PeerTaskTerminationGuard::new(service_message_sender.clone(), conn_id);
 
-        iroha_logger::trace!("Peer created");
+        trace!("Peer created");
 
         // Insure proper termination from every execution path.
         async {
             // Try to do handshake process
             #[cfg(feature = "noise_handshake")]
-            iroha_logger::debug!("noise_handshake feature enabled: deriving session key via Noise XX");
+            debug!("noise_handshake feature enabled: deriving session key via Noise XX");
             let hs_start = Instant::now();
             let ready_peer = match tokio::time::timeout(idle_timeout, peer.handshake()).await {
                 Ok(Ok(ready)) => {
@@ -5556,7 +5294,7 @@ mod run {
                     ready
                 }
                 Ok(Err(error)) => {
-                    iroha_logger::warn!(?error, "Failure during handshake.");
+                    warn!(?error, "Failure during handshake.");
                     HANDSHAKE_FAILURES.fetch_add(1, Ordering::Relaxed);
                     match error {
                         Error::HandshakeBadPreface => { HSE_PREFACE.fetch_add(1, Ordering::Relaxed); },
@@ -5568,7 +5306,7 @@ mod run {
                     return;
                 },
                 Err(_) => {
-                    iroha_logger::warn!(timeout=?idle_timeout, "Other peer has been idle during handshake");
+                    warn!(timeout=?idle_timeout, "Other peer has been idle during handshake");
                     HANDSHAKE_FAILURES.fetch_add(1, Ordering::Relaxed);
                     HSE_TIMEOUT.fetch_add(1, Ordering::Relaxed);
                     return;
@@ -5616,14 +5354,14 @@ mod run {
             let (lo_other_tx, mut lo_other_rx) = post_channel::channel(post_capacity);
             let Some(inbound_high_source_budget) = inbound_frame_byte_budgets.high(peer_id.id())
             else {
-                iroha_logger::error!(
+                error!(
                     peer = %peer_id,
                     "Authenticated peer exceeds the configured inbound source-reserve bound"
                 );
                 return;
             };
             let Some(high_post_byte_budget) = outbound_post_byte_budgets.high(peer_id.id()) else {
-                iroha_logger::error!(
+                error!(
                     peer = %peer_id,
                     "Authenticated peer exceeds the configured outbound safety-reserve bound"
                 );
@@ -5667,21 +5405,21 @@ mod run {
                 .await
                 .is_err()
             {
-                iroha_logger::error!(
+                error!(
                     "Peer is ready, but network dropped connection sender."
                 );
                 return;
             }
             let Ok(peer_message_senders) = peer_message_receiver.await else {
                 // NOTE: this is not considered as error, because network might decide not to connect peer.
-                iroha_logger::debug!(
+                debug!(
                     "Network decide not to connect peer."
                 );
                 return;
             };
             let shared_outbound_high_budget = outbound_post_byte_budgets.shared_high();
 
-            iroha_logger::trace!("Peer connected");
+            trace!("Peer connected");
 
             // Reliable inbound lanes transfer byte ownership and wait for the
             // network actor independently. The peer I/O loop only enqueues an
@@ -5783,6 +5521,50 @@ mod run {
                 quic,
             );
 
+            let send_best_effort_datagram = |message: &T| -> Result<bool, Error> {
+                #[cfg(feature = "quic")]
+                {
+                    if !message.topic().is_best_effort() {
+                        return Ok(false);
+                    }
+                    let Some(sender) = datagram_sender.as_mut() else {
+                        return Ok(false);
+                    };
+                    match sender.try_send(message)? {
+                        DatagramSend::Sent { .. } => Ok(true),
+                        DatagramSend::Unsupported | DatagramSend::Disabled => {
+                            datagram_sender = None;
+                            Ok(false)
+                        }
+                        DatagramSend::TooLarge => Ok(false),
+                    }
+                }
+                #[cfg(not(feature = "quic"))]
+                {
+                    let _ = message;
+                    Ok(false)
+                }
+            };
+            let prepare_low_post = |
+                high: &mut MessageSender<E>,
+                low: &mut Option<MessageSender<E>>,
+                message: T,
+                ownership: OutboundPostOwnership,
+            | {
+                match low {
+                    Some(sender) => sender.prepare_owned_or_defer(
+                        &Message::Data(message),
+                        Priority::Low,
+                        ownership,
+                    ),
+                    None => high.prepare_owned_or_defer(
+                        &Message::Data(message),
+                        Priority::Low,
+                        ownership,
+                    ),
+                }
+            };
+
             let mut idle_interval = tokio::time::interval_at(Instant::now() + idle_timeout, idle_timeout);
             let mut ping_interval = tokio::time::interval_at(Instant::now() + idle_timeout / 2, idle_timeout / 2);
             idle_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -5806,9 +5588,208 @@ mod run {
             let mut malformed_payload_streak_low: u32 = 0;
             let mut termination_open = true;
 
+            enum ReadFailure {
+                Retry,
+                DisableLow,
+                Disconnect,
+            }
+            let mut classify_stream_read = |
+                result: Result<
+                    Option<(Message<T>, usize, InboundFrameRetention)>,
+                    Error,
+                >,
+                reader: &mut MessageReader<E, Message<T>>,
+                streak: &mut u32,
+                stream: &'static str,
+                low: bool,
+            | -> Result<(Message<T>, usize, InboundFrameRetention), ReadFailure> {
+                match result {
+                    Ok(Some(message)) => {
+                        *streak = 0;
+                        Ok(message)
+                    }
+                    Ok(None) => {
+                        debug!(stream, "Peer closed message stream");
+                        Err(if low {
+                            ReadFailure::DisableLow
+                        } else {
+                            ReadFailure::Disconnect
+                        })
+                    }
+                    Err(Error::InboundTopicCapExceeded) => {
+                        if let Some(violation) = reader.take_topic_cap_violation() {
+                            crate::network::record_inbound_cap_violation(violation.topic);
+                            warn!(
+                                peer = %peer_id,
+                                conn_id,
+                                stream,
+                                topic = ?violation.topic,
+                                payload_bytes = violation.framed_len,
+                                cap = violation.cap,
+                                "Disconnecting peer whose raw-classified frame exceeds its topic cap"
+                            );
+                        } else {
+                            error!(
+                                peer = %peer_id,
+                                conn_id,
+                                stream,
+                                "Inbound topic-cap rejection lost its diagnostic witness"
+                            );
+                        }
+                        Err(ReadFailure::Disconnect)
+                    }
+                    Err(Error::MalformedPayloadFrame) => {
+                        let disconnect = note_malformed_payload_frame(streak);
+                        let context = reader.take_malformed_payload_context();
+                        let malformed_reason = context.map_or("unknown", |ctx| ctx.reason.as_str());
+                        let encrypted_frame_bytes = context.map(|ctx| ctx.encrypted_frame_bytes);
+                        let decrypted_payload_bytes =
+                            context.and_then(|ctx| ctx.decrypted_payload_bytes);
+                        let decode_offset = context.map(|ctx| ctx.decode_offset);
+                        let remaining_bytes = context.map(|ctx| ctx.remaining_bytes);
+                        let decoded_messages = context.map(|ctx| ctx.decoded_messages);
+                        if let Some(suppressed) = malformed_payload_sampler
+                            .should_log(tokio::time::Duration::from_millis(500))
+                        {
+                            warn!(
+                                peer = %peer_id,
+                                conn_id,
+                                stream,
+                                malformed_payload_streak = *streak,
+                                threshold = MALFORMED_PAYLOAD_FRAME_THRESHOLD,
+                                malformed_reason,
+                                ?encrypted_frame_bytes,
+                                ?decrypted_payload_bytes,
+                                ?decode_offset,
+                                ?remaining_bytes,
+                                ?decoded_messages,
+                                suppressed,
+                                "Dropped malformed decrypted peer payload frame"
+                            );
+                        }
+                        if disconnect {
+                            error!(
+                                peer = %peer_id,
+                                conn_id,
+                                stream,
+                                malformed_payload_streak = *streak,
+                                "Disconnecting peer after consecutive malformed decrypted payload frames"
+                            );
+                            Err(ReadFailure::Disconnect)
+                        } else {
+                            Err(ReadFailure::Retry)
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(suppressed) = read_err_sampler
+                            .should_log(tokio::time::Duration::from_millis(500))
+                        {
+                            if low {
+                                debug!(
+                                    ?error,
+                                    suppressed,
+                                    stream,
+                                    "Error while reading message from peer"
+                                );
+                            } else {
+                                error!(
+                                    ?error,
+                                    suppressed,
+                                    stream,
+                                    "Error while reading message from peer"
+                                );
+                            }
+                        }
+                        Err(if low {
+                            ReadFailure::DisableLow
+                        } else {
+                            ReadFailure::Disconnect
+                        })
+                    }
+                }
+            };
+            let handle_inbound_message = |
+                message: Message<T>,
+                encoded_len: usize,
+                frame_retention: InboundFrameRetention,
+                sender: &mut MessageSender<E>,
+                stream: &'static str,
+            | -> bool {
+                match message {
+                    Message::Ping => {
+                        trace!(stream, "Received peer ping");
+                        if !sender.can_prepare(Priority::High, Some(HighBatchClass::Other)) {
+                            trace!(
+                                stream,
+                                "Skipping peer pong while its outbound pool is backpressured"
+                            );
+                            return true;
+                        }
+                        match sender.prepare_internal_or_defer(
+                            &Message::<T>::Pong,
+                            Priority::High,
+                            &shared_outbound_high_budget,
+                        ) {
+                            Ok(true) => true,
+                            Ok(false) => {
+                                trace!(
+                                    stream,
+                                    "Skipping peer pong while the process-wide outbound owner is full"
+                                );
+                                true
+                            }
+                            Err(error) => {
+                                error!(%error, stream, "Failed to encrypt message.");
+                                false
+                            }
+                        }
+                    }
+                    Message::Pong => {
+                        trace!(stream, "Received peer pong");
+                        true
+                    }
+                    Message::Data(payload) => {
+                        trace!(stream, "Received peer message");
+                        let topic = payload.topic();
+                        let inbound_priority = inbound_priority_from_message(&payload);
+                        let peer_message = PeerMessage::from_inbound_frame(
+                            peer_id.clone(),
+                            payload,
+                            encoded_len,
+                            conn_id,
+                            frame_retention,
+                        );
+                        let cap = peer_message_senders.topic_frame_caps.for_topic(topic);
+                        if encoded_len > cap {
+                            crate::network::record_inbound_cap_violation(topic);
+                            warn!(peer = %peer_id, conn_id, stream, ?topic, payload_bytes = encoded_len, cap, "Disconnecting peer whose frame exceeds its topic cap");
+                            return false;
+                        }
+                        let pending = PendingInbound {
+                            message: peer_message,
+                            topic,
+                            priority: inbound_priority,
+                        };
+                        let queued = match (topic, inbound_priority) {
+                            (Topic::ConsensusSafety, _) => inbound_safety_tx.send(pending),
+                            (Topic::Control, _) | (_, Priority::High) => {
+                                inbound_high_tx.send(pending)
+                            }
+                            (_, Priority::Low) => inbound_low_tx.send(pending),
+                        };
+                        if queued.is_err() {
+                            error!(stream, "Inbound dispatch worker terminated.");
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                }
+            };
+
             loop {
                 if *termination_receiver.borrow_and_update() {
-                    iroha_logger::debug!(
+                    debug!(
                         conn_id,
                         "Terminating peer connection on explicit lifecycle request"
                     );
@@ -5839,52 +5820,23 @@ mod run {
                 {
                     let (msg, post_byte_lease) = msg.into_parts();
                     direct_post_budget = direct_post_budget.saturating_sub(1);
-                    iroha_logger::trace!("Post message ({})", low_topic_label(topic));
-                    #[cfg(feature = "quic")]
-                    let sent_datagram = {
-                        let net_topic = msg.topic();
-                        if net_topic.is_best_effort() {
-                            if let Some(sender) = datagram_sender.as_mut() {
-                                match sender.try_send(&msg) {
-                                    Ok(DatagramSend::Sent { .. }) => true,
-                                    Ok(DatagramSend::Unsupported | DatagramSend::Disabled) => {
-                                        datagram_sender = None;
-                                        false
-                                    }
-                                    Ok(DatagramSend::TooLarge) => false,
-                                    Err(error) => {
-                                        iroha_logger::error!(
-                                            %error,
-                                            "Failed to send peer datagram."
-                                        );
-                                        break;
-                                    }
-                                }
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
+                    trace!("Post message ({})", low_topic_label(topic));
+                    let sent_datagram = match send_best_effort_datagram(&msg) {
+                        Ok(sent) => sent,
+                        Err(error) => {
+                            error!(%error, "Failed to send peer datagram.");
+                            break;
                         }
                     };
-                    #[cfg(not(feature = "quic"))]
-                    let sent_datagram = false;
                     if !sent_datagram {
-                        let prepared = if let Some(sender) = message_sender_low.as_mut() {
-                            sender.prepare_owned_or_defer(
-                                &Message::Data(msg),
-                                Priority::Low,
-                                post_byte_lease,
-                            )
-                        } else {
-                            message_sender_hi.prepare_owned_or_defer(
-                                &Message::Data(msg),
-                                Priority::Low,
-                                post_byte_lease,
-                            )
-                        };
+                        let prepared = prepare_low_post(
+                            &mut message_sender_hi,
+                            &mut message_sender_low,
+                            msg,
+                            post_byte_lease,
+                        );
                         if let Err(error) = prepared {
-                            iroha_logger::error!(%error, "Failed to encrypt message.");
+                            error!(%error, "Failed to encrypt message.");
                             break;
                         }
                     }
@@ -5933,7 +5885,7 @@ mod run {
                             break;
                         };
                         let (msg, post_byte_lease) = msg.into_parts();
-                        iroha_logger::trace!("Post message ({}/drain)", high_topic_label(topic));
+                        trace!("Post message ({}/drain)", high_topic_label(topic));
                         if let Err(error) =
                             message_sender_hi.prepare_owned_or_defer(
                                 &Message::Data(msg),
@@ -5941,7 +5893,7 @@ mod run {
                                 post_byte_lease,
                             )
                         {
-                            iroha_logger::error!(%error, "Failed to encrypt message.");
+                            error!(%error, "Failed to encrypt message.");
                             break;
                         }
                         direct_post_budget = direct_post_budget.saturating_sub(1);
@@ -5971,52 +5923,23 @@ mod run {
                             break;
                         };
                         let (m, post_byte_lease) = m.into_parts();
-                        iroha_logger::trace!("Post message ({}/drain)", low_topic_label(topic));
-                        #[cfg(feature = "quic")]
-                        let sent_datagram = {
-                            let net_topic = m.topic();
-                            if net_topic.is_best_effort() {
-                                if let Some(sender) = datagram_sender.as_mut() {
-                                    match sender.try_send(&m) {
-                                        Ok(DatagramSend::Sent { .. }) => true,
-                                        Ok(DatagramSend::Unsupported | DatagramSend::Disabled) => {
-                                            datagram_sender = None;
-                                            false
-                                        }
-                                        Ok(DatagramSend::TooLarge) => false,
-                                        Err(error) => {
-                                            iroha_logger::error!(
-                                                %error,
-                                                "Failed to send peer datagram."
-                                            );
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
+                        trace!("Post message ({}/drain)", low_topic_label(topic));
+                        let sent_datagram = match send_best_effort_datagram(&m) {
+                            Ok(sent) => sent,
+                            Err(error) => {
+                                error!(%error, "Failed to send peer datagram.");
+                                break;
                             }
                         };
-                        #[cfg(not(feature = "quic"))]
-                        let sent_datagram = false;
                         if !sent_datagram {
-                            let prepared = if let Some(sender) = message_sender_low.as_mut() {
-                                sender.prepare_owned_or_defer(
-                                    &Message::Data(m),
-                                    Priority::Low,
-                                    post_byte_lease,
-                                )
-                            } else {
-                                message_sender_hi.prepare_owned_or_defer(
-                                    &Message::Data(m),
-                                    Priority::Low,
-                                    post_byte_lease,
-                                )
-                            };
+                            let prepared = prepare_low_post(
+                                &mut message_sender_hi,
+                                &mut message_sender_low,
+                                m,
+                                post_byte_lease,
+                            );
                             if let Err(error) = prepared {
-                                iroha_logger::error!(%error, "Failed to encrypt message.");
+                                error!(%error, "Failed to encrypt message.");
                                 break;
                             }
                         }
@@ -6061,7 +5984,7 @@ mod run {
                     || low_outbound_can_yield
                     || outbound_ready)
                 {
-                    iroha_logger::trace!(
+                    trace!(
                         "Peer handle dropped and all per-topic outbound queues drained"
                     );
                     break;
@@ -6078,13 +6001,29 @@ mod run {
                     || (hi_availability_burst > 0
                         && hi_availability_burst < HI_AVAILABILITY_BURST_MAX);
                 let prefer_low_send_now = prefer_low_send;
+                let direct_safety_allowed = hi_consensus_safety_can_yield
+                    && safety_pool_open
+                    && (hi_safety_burst < HI_SAFETY_BURST_MAX || !non_safety_direct_pending);
+                let direct_control_allowed = hi_control_can_yield && high_pool_open;
+                let direct_consensus_allowed = hi_consensus_can_yield && high_pool_open;
+                let direct_payload_allowed =
+                    hi_consensus_payload_can_yield && high_pool_open && availability_direct_allowed;
+                let direct_chunk_allowed =
+                    hi_consensus_chunk_can_yield && high_pool_open && availability_direct_allowed;
+                let direct_high_allowed = direct_post_budget > 0
+                    && hi_budget > 0
+                    && (direct_safety_allowed
+                        || direct_control_allowed
+                        || direct_consensus_allowed
+                        || direct_payload_allowed
+                        || direct_chunk_allowed);
 
                 tokio::select! {
                     biased;
                     changed = termination_receiver.changed(), if termination_open => {
                         match changed {
                             Ok(()) if *termination_receiver.borrow_and_update() => {
-                                iroha_logger::debug!(
+                                debug!(
                                     conn_id,
                                     "Terminating peer connection on explicit lifecycle request"
                                 );
@@ -6101,7 +6040,7 @@ mod run {
                     }
                     // High-priority topics first (budgeted to avoid starvation).
                     _ = ping_interval.tick(), if high_pool_open => {
-                        iroha_logger::trace!(
+                        trace!(
                             ping_period=?ping_interval.period(),
                             "The connection has been idle, pinging to check if it's alive"
                         );
@@ -6111,55 +6050,41 @@ mod run {
                             &shared_outbound_high_budget,
                         ) {
                             Ok(true) => {}
-                            Ok(false) => iroha_logger::trace!(
+                            Ok(false) => trace!(
                                 "Skipping peer ping while the process-wide outbound owner is full"
                             ),
                             Err(error) => {
-                                iroha_logger::error!(%error, "Failed to encrypt message.");
+                                error!(%error, "Failed to encrypt message.");
                                 break;
                             }
                         }
                     }
                     _ = idle_interval.tick() => {
-                        iroha_logger::error!(
+                        error!(
                             timeout=?idle_interval.period(),
                             "Didn't receive anything from the peer within given timeout, abandoning this connection"
                         );
                         break;
                     }
-                    msg = hi_consensus_safety_rx.recv(), if direct_post_budget > 0
-                        && hi_budget > 0
-                        && hi_consensus_safety_can_yield
-                        && safety_pool_open
-                        && (hi_safety_burst < HI_SAFETY_BURST_MAX || !non_safety_direct_pending) => {
-                        if let Some(m) = msg {
-                            let (m, post_byte_lease) = m.into_parts();
-                            direct_post_budget = direct_post_budget.saturating_sub(1);
-                            note_high_topic_served(
-                                &mut hi_safety_burst,
-                                &mut hi_control_burst,
-                                &mut hi_consensus_burst,
-                                &mut hi_payload_burst,
-                                &mut hi_availability_burst,
-                                HighTopic::ConsensusSafety,
-                            );
-                            iroha_logger::trace!("Post message ({})", high_topic_label(HighTopic::ConsensusSafety));
-                            if let Err(error) = message_sender_hi.prepare_owned_or_defer(
-                                &Message::Data(m),
-                                Priority::High,
-                                post_byte_lease,
-                            ) {
-                                iroha_logger::error!(%error, "Failed to encrypt message.");
-                                break;
-                            }
-                            hi_budget = hi_budget.saturating_sub(1);
+                    direct = async {
+                        tokio::select! {
+                            biased;
+                            message = hi_consensus_safety_rx.recv(), if direct_safety_allowed =>
+                                (HighTopic::ConsensusSafety, message),
+                            message = hi_control_rx.recv(), if direct_control_allowed =>
+                                (HighTopic::Control, message),
+                            message = hi_consensus_rx.recv(), if direct_consensus_allowed =>
+                                (HighTopic::Consensus, message),
+                            message = hi_consensus_payload_rx.recv(), if direct_payload_allowed =>
+                                (HighTopic::ConsensusPayload, message),
+                            message = hi_consensus_chunk_rx.recv(), if direct_chunk_allowed =>
+                                (HighTopic::ConsensusChunk, message),
+                            else => unreachable!("guard requires an eligible high receiver"),
                         }
-                    }
-                    msg = hi_control_rx.recv(), if direct_post_budget > 0
-                        && hi_budget > 0 && hi_control_can_yield
-                        && high_pool_open => {
-                        if let Some(m) = msg {
-                            let (m, post_byte_lease) = m.into_parts();
+                    }, if direct_high_allowed => {
+                        let (topic, message) = direct;
+                        if let Some(message) = message {
+                            let (message, ownership) = message.into_parts();
                             direct_post_budget = direct_post_budget.saturating_sub(1);
                             note_high_topic_served(
                                 &mut hi_safety_burst,
@@ -6167,95 +6092,15 @@ mod run {
                                 &mut hi_consensus_burst,
                                 &mut hi_payload_burst,
                                 &mut hi_availability_burst,
-                                HighTopic::Control,
+                                topic,
                             );
-                            iroha_logger::trace!("Post message ({})", high_topic_label(HighTopic::Control));
+                            trace!("Post message ({})", high_topic_label(topic));
                             if let Err(error) = message_sender_hi.prepare_owned_or_defer(
-                                &Message::Data(m),
+                                &Message::Data(message),
                                 Priority::High,
-                                post_byte_lease,
+                                ownership,
                             ) {
-                                iroha_logger::error!(%error, "Failed to encrypt message.");
-                                break;
-                            }
-                            hi_budget = hi_budget.saturating_sub(1);
-                        }
-                    }
-                    msg = hi_consensus_rx.recv(), if direct_post_budget > 0
-                        && hi_budget > 0 && hi_consensus_can_yield
-                        && high_pool_open => {
-                        if let Some(m) = msg {
-                            let (m, post_byte_lease) = m.into_parts();
-                            direct_post_budget = direct_post_budget.saturating_sub(1);
-                            note_high_topic_served(
-                                &mut hi_safety_burst,
-                                &mut hi_control_burst,
-                                &mut hi_consensus_burst,
-                                &mut hi_payload_burst,
-                                &mut hi_availability_burst,
-                                HighTopic::Consensus,
-                            );
-                            iroha_logger::trace!("Post message ({})", high_topic_label(HighTopic::Consensus));
-                            if let Err(error) = message_sender_hi.prepare_owned_or_defer(
-                                &Message::Data(m),
-                                Priority::High,
-                                post_byte_lease,
-                            ) {
-                                iroha_logger::error!(%error, "Failed to encrypt message.");
-                                break;
-                            }
-                            hi_budget = hi_budget.saturating_sub(1);
-                        }
-                    }
-                    msg = hi_consensus_payload_rx.recv(), if direct_post_budget > 0
-                        && hi_budget > 0
-                        && hi_consensus_payload_can_yield && high_pool_open
-                        && availability_direct_allowed => {
-                        if let Some(m) = msg {
-                            let (m, post_byte_lease) = m.into_parts();
-                            direct_post_budget = direct_post_budget.saturating_sub(1);
-                            note_high_topic_served(
-                                &mut hi_safety_burst,
-                                &mut hi_control_burst,
-                                &mut hi_consensus_burst,
-                                &mut hi_payload_burst,
-                                &mut hi_availability_burst,
-                                HighTopic::ConsensusPayload,
-                            );
-                            iroha_logger::trace!("Post message ({})", high_topic_label(HighTopic::ConsensusPayload));
-                            if let Err(error) = message_sender_hi.prepare_owned_or_defer(
-                                &Message::Data(m),
-                                Priority::High,
-                                post_byte_lease,
-                            ) {
-                                iroha_logger::error!(%error, "Failed to encrypt message.");
-                                break;
-                            }
-                            hi_budget = hi_budget.saturating_sub(1);
-                        }
-                    }
-                    msg = hi_consensus_chunk_rx.recv(), if direct_post_budget > 0
-                        && hi_budget > 0
-                        && hi_consensus_chunk_can_yield && high_pool_open
-                        && availability_direct_allowed => {
-                        if let Some(m) = msg {
-                            let (m, post_byte_lease) = m.into_parts();
-                            direct_post_budget = direct_post_budget.saturating_sub(1);
-                            note_high_topic_served(
-                                &mut hi_safety_burst,
-                                &mut hi_control_burst,
-                                &mut hi_consensus_burst,
-                                &mut hi_payload_burst,
-                                &mut hi_availability_burst,
-                                HighTopic::ConsensusChunk,
-                            );
-                            iroha_logger::trace!("Post message ({})", high_topic_label(HighTopic::ConsensusChunk));
-                            if let Err(error) = message_sender_hi.prepare_owned_or_defer(
-                                &Message::Data(m),
-                                Priority::High,
-                                post_byte_lease,
-                            ) {
-                                iroha_logger::error!(%error, "Failed to encrypt message.");
+                                error!(%error, "Failed to encrypt message.");
                                 break;
                             }
                             hi_budget = hi_budget.saturating_sub(1);
@@ -6269,57 +6114,28 @@ mod run {
                         &mut lo_peer_gossip_rx,
                         &mut lo_health_rx,
                         &mut lo_other_rx,
-	                    ), if direct_post_budget > 0
-	                            && low_outbound_can_yield && low_pool_open => {
-	                        if let Some((topic, msg)) = low {
+                    ), if direct_post_budget > 0
+                        && low_outbound_can_yield && low_pool_open => {
+                        if let Some((topic, msg)) = low {
                                 let (msg, post_byte_lease) = msg.into_parts();
-	                                direct_post_budget = direct_post_budget.saturating_sub(1);
-	                            iroha_logger::trace!("Post message ({})", low_topic_label(topic));
-	                            #[cfg(feature = "quic")]
-	                            let sent_datagram = {
-	                                let net_topic = msg.topic();
-	                                if net_topic.is_best_effort() {
-	                                    if let Some(sender) = datagram_sender.as_mut() {
-	                                        match sender.try_send(&msg) {
-	                                            Ok(DatagramSend::Sent { .. }) => true,
-	                                            Ok(DatagramSend::Unsupported | DatagramSend::Disabled) => {
-	                                                datagram_sender = None;
-	                                                false
-	                                            }
-	                                            Ok(DatagramSend::TooLarge) => false,
-	                                            Err(error) => {
-	                                                iroha_logger::error!(
-	                                                    %error,
-	                                                    "Failed to send peer datagram."
-	                                                );
-	                                                break;
-	                                            }
-	                                        }
-	                                    } else {
-	                                        false
-	                                    }
-	                                } else {
-	                                    false
-	                                }
-	                            };
-	                            #[cfg(not(feature = "quic"))]
-	                            let sent_datagram = false;
-	                            if !sent_datagram {
-	                                let prepared = if let Some(sender) = message_sender_low.as_mut() {
-	                                    sender.prepare_owned_or_defer(
-                                            &Message::Data(msg),
-                                            Priority::Low,
-                                            post_byte_lease,
-                                        )
-	                                } else {
-	                                    message_sender_hi.prepare_owned_or_defer(
-                                            &Message::Data(msg),
-                                            Priority::Low,
-                                            post_byte_lease,
-                                        )
-	                                };
+                            direct_post_budget = direct_post_budget.saturating_sub(1);
+                            trace!("Post message ({})", low_topic_label(topic));
+                            let sent_datagram = match send_best_effort_datagram(&msg) {
+                                Ok(sent) => sent,
+                                Err(error) => {
+                                    error!(%error, "Failed to send peer datagram.");
+                                    break;
+                                }
+                            };
+                            if !sent_datagram {
+                                let prepared = prepare_low_post(
+                                    &mut message_sender_hi,
+                                    &mut message_sender_low,
+                                    msg,
+                                    post_byte_lease,
+                                );
                                 if let Err(error) = prepared {
-                                    iroha_logger::error!(%error, "Failed to encrypt message.");
+                                    error!(%error, "Failed to encrypt message.");
                                     break;
                                 }
                             }
@@ -6340,340 +6156,79 @@ mod run {
                             PeerStreamIo::Read(PeerStreamRead::High(msg)) => {
                                 prefer_inbound_io = false;
                                 prefer_low_read = true;
-                                let (message, encoded_len, frame_retention): (
-                                    Message<T>,
-                                    usize,
-                                    InboundFrameRetention,
-                                ) = match msg {
-                            Ok(Some((msg, encoded_len, frame_retention))) => {
-                                malformed_payload_streak_hi = 0;
-                                (msg, encoded_len, frame_retention)
-                            }
-                            Ok(None) => {
-                                iroha_logger::debug!("Peer send whole message and close connection");
-                                break;
-                            }
-                            Err(Error::InboundTopicCapExceeded) => {
-                                if let Some(violation) = message_reader.take_topic_cap_violation() {
-                                    crate::network::record_inbound_cap_violation(violation.topic);
-                                    iroha_logger::warn!(
-                                        peer = %peer_id,
-                                        conn_id,
-                                        topic = ?violation.topic,
-                                        payload_bytes = violation.framed_len,
-                                        cap = violation.cap,
-                                        "Disconnecting peer whose raw-classified frame exceeds its topic cap"
-                                    );
-                                } else {
-                                    iroha_logger::error!(
-                                        peer = %peer_id,
-                                        conn_id,
-                                        "Inbound topic-cap rejection lost its diagnostic witness"
-                                    );
-                                }
-                                break;
-                            }
-                            Err(Error::MalformedPayloadFrame) => {
-                                let disconnect =
-                                    note_malformed_payload_frame(&mut malformed_payload_streak_hi);
-                                let context = message_reader.take_malformed_payload_context();
-                                let malformed_reason =
-                                    context.map_or("unknown", |ctx| ctx.reason.as_str());
-                                let encrypted_frame_bytes =
-                                    context.map(|ctx| ctx.encrypted_frame_bytes);
-                                let decrypted_payload_bytes =
-                                    context.and_then(|ctx| ctx.decrypted_payload_bytes);
-                                let decode_offset = context.map(|ctx| ctx.decode_offset);
-                                let remaining_bytes = context.map(|ctx| ctx.remaining_bytes);
-                                let decoded_messages = context.map(|ctx| ctx.decoded_messages);
-                                if let Some(suppressed) = malformed_payload_sampler
-                                    .should_log(tokio::time::Duration::from_millis(500))
-                                {
-                                    iroha_logger::warn!(
-                                        peer = %peer_id,
-                                        conn_id,
-                                        stream = "high",
-                                        malformed_payload_streak = malformed_payload_streak_hi,
-                                        threshold = MALFORMED_PAYLOAD_FRAME_THRESHOLD,
-                                        malformed_reason,
-                                        ?encrypted_frame_bytes,
-                                        ?decrypted_payload_bytes,
-                                        ?decode_offset,
-                                        ?remaining_bytes,
-                                        ?decoded_messages,
-                                        suppressed,
-                                        "Dropped malformed decrypted peer payload frame"
-                                    );
-                                }
-                                if disconnect {
-                                    iroha_logger::error!(
-                                        peer = %peer_id,
-                                        conn_id,
-                                        stream = "high",
-                                        malformed_payload_streak = malformed_payload_streak_hi,
-                                        "Disconnecting peer after consecutive malformed decrypted payload frames"
-                                    );
+                                let decoded = classify_stream_read(
+                                    msg,
+                                    &mut message_reader,
+                                    &mut malformed_payload_streak_hi,
+                                    "high",
+                                    false,
+                                );
+                                let (message, encoded_len, frame_retention) = match decoded {
+                                    Ok(message) => message,
+                                    Err(ReadFailure::Retry) => {
+                                        idle_interval.reset();
+                                        ping_interval.reset();
+                                        continue;
+                                    }
+                                    Err(ReadFailure::DisableLow) => unreachable!("high stream"),
+                                    Err(ReadFailure::Disconnect) => break,
+                                };
+                                if !handle_inbound_message(
+                                    message,
+                                    encoded_len,
+                                    frame_retention,
+                                    &mut message_sender_hi,
+                                    "high",
+                                ) {
                                     break;
                                 }
                                 idle_interval.reset();
                                 ping_interval.reset();
-                                continue;
-                            }
-                            Err(error) => {
-                                if let Some(supp) = read_err_sampler.should_log(tokio::time::Duration::from_millis(500)) {
-                                    iroha_logger::error!(
-                                        ?error,
-                                        suppressed=supp,
-                                        "Error while reading message from peer."
-                                    );
-                                }
-                                break;
-                            }
-                        };
-                        match message {
-                            Message::Ping => {
-                                iroha_logger::trace!("Received peer ping");
-                                if message_sender_hi.can_prepare(
-                                    Priority::High,
-                                    Some(HighBatchClass::Other),
-                                ) {
-                                    match message_sender_hi.prepare_internal_or_defer(
-                                        &Message::<T>::Pong,
-                                        Priority::High,
-                                        &shared_outbound_high_budget,
-                                    ) {
-                                        Ok(true) => {}
-                                        Ok(false) => iroha_logger::trace!(
-                                            "Skipping peer pong while the process-wide outbound owner is full"
-                                        ),
-                                        Err(error) => {
-                                            iroha_logger::error!(%error, "Failed to encrypt message.");
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    iroha_logger::trace!(
-                                        "Skipping peer pong while its outbound pool is backpressured"
-                                    );
-                                }
-                            },
-                            Message::Pong => {
-                                iroha_logger::trace!("Received peer pong");
-                            }
-                            Message::Data(payload) => {
-                                iroha_logger::trace!("Received peer message");
-                                let topic = payload.topic();
-                                let inbound_priority = inbound_priority_from_message(&payload);
-                                let peer_message = PeerMessage::from_inbound_frame(
-                                    peer_id.clone(),
-                                    payload,
-                                    encoded_len,
-                                    conn_id,
-                                    frame_retention,
-                                );
-                                let cap = peer_message_senders.topic_frame_caps.for_topic(topic);
-                                if encoded_len > cap {
-                                    crate::network::record_inbound_cap_violation(topic);
-                                    iroha_logger::warn!(peer = %peer_id, conn_id, ?topic, payload_bytes = encoded_len, cap, "Disconnecting peer whose frame exceeds its topic cap");
-                                    break;
-                                }
-                                let pending = PendingInbound {
-                                    message: peer_message,
-                                    topic,
-                                    priority: inbound_priority,
-                                };
-                                let queued = match (topic, inbound_priority) {
-                                    (Topic::ConsensusSafety, _) => inbound_safety_tx.send(pending),
-                                    (Topic::Control, _) | (_, Priority::High) => {
-                                        inbound_high_tx.send(pending)
-                                    }
-                                    (_, Priority::Low) => inbound_low_tx.send(pending),
-                                };
-                                if queued.is_err() {
-                                    iroha_logger::error!("Inbound dispatch worker terminated.");
-                                    break;
-                                }
-                            }
-                        }
-                        // Reset idle and ping timeout as peer received message from another peer
-                        idle_interval.reset();
-                        ping_interval.reset();
                             }
                             PeerStreamIo::Read(PeerStreamRead::Low(msg)) => {
                                 prefer_inbound_io = false;
                                 prefer_low_read = false;
-                                let (message, encoded_len, frame_retention): (
-                                    Message<T>,
-                                    usize,
-                                    InboundFrameRetention,
-                                ) = match msg {
-                            Ok(Some((msg, encoded_len, frame_retention))) => {
-                                malformed_payload_streak_low = 0;
-                                (msg, encoded_len, frame_retention)
-                            }
-                            Ok(None) => {
-                                iroha_logger::debug!("Peer closed low-priority stream");
-                                message_reader_low = None;
-                                continue;
-                            }
-                            Err(Error::InboundTopicCapExceeded) => {
-                                let violation = message_reader_low
+                                let reader = message_reader_low
                                     .as_mut()
-                                    .and_then(MessageReader::take_topic_cap_violation);
-                                if let Some(violation) = violation {
-                                    crate::network::record_inbound_cap_violation(violation.topic);
-                                    iroha_logger::warn!(
-                                        peer = %peer_id,
-                                        conn_id,
-                                        topic = ?violation.topic,
-                                        payload_bytes = violation.framed_len,
-                                        cap = violation.cap,
-                                        "Disconnecting peer whose raw-classified frame exceeds its topic cap"
-                                    );
-                                } else {
-                                    iroha_logger::error!(
-                                        peer = %peer_id,
-                                        conn_id,
-                                        "Inbound topic-cap rejection lost its diagnostic witness"
-                                    );
-                                }
-                                break;
-                            }
-                            Err(Error::MalformedPayloadFrame) => {
-                                let disconnect =
-                                    note_malformed_payload_frame(&mut malformed_payload_streak_low);
-                                let context = message_reader_low
-                                    .as_mut()
-                                    .and_then(MessageReader::take_malformed_payload_context);
-                                let malformed_reason =
-                                    context.map_or("unknown", |ctx| ctx.reason.as_str());
-                                let encrypted_frame_bytes =
-                                    context.map(|ctx| ctx.encrypted_frame_bytes);
-                                let decrypted_payload_bytes =
-                                    context.and_then(|ctx| ctx.decrypted_payload_bytes);
-                                let decode_offset = context.map(|ctx| ctx.decode_offset);
-                                let remaining_bytes = context.map(|ctx| ctx.remaining_bytes);
-                                let decoded_messages = context.map(|ctx| ctx.decoded_messages);
-                                if let Some(suppressed) = malformed_payload_sampler
-                                    .should_log(tokio::time::Duration::from_millis(500))
-                                {
-                                    iroha_logger::warn!(
-                                        peer = %peer_id,
-                                        conn_id,
-                                        stream = "low",
-                                        malformed_payload_streak = malformed_payload_streak_low,
-                                        threshold = MALFORMED_PAYLOAD_FRAME_THRESHOLD,
-                                        malformed_reason,
-                                        ?encrypted_frame_bytes,
-                                        ?decrypted_payload_bytes,
-                                        ?decode_offset,
-                                        ?remaining_bytes,
-                                        ?decoded_messages,
-                                        suppressed,
-                                        "Dropped malformed decrypted peer payload frame"
-                                    );
-                                }
-                                if disconnect {
-                                    iroha_logger::error!(
-                                        peer = %peer_id,
-                                        conn_id,
-                                        stream = "low",
-                                        malformed_payload_streak = malformed_payload_streak_low,
-                                        "Disconnecting peer after consecutive malformed decrypted payload frames"
-                                    );
+                                    .expect("low result requires an active low reader");
+                                let decoded = classify_stream_read(
+                                    msg,
+                                    reader,
+                                    &mut malformed_payload_streak_low,
+                                    "low",
+                                    true,
+                                );
+                                let (message, encoded_len, frame_retention) = match decoded {
+                                    Ok(message) => message,
+                                    Err(ReadFailure::Retry) => {
+                                        idle_interval.reset();
+                                        ping_interval.reset();
+                                        continue;
+                                    }
+                                    Err(ReadFailure::DisableLow) => {
+                                        message_reader_low = None;
+                                        continue;
+                                    }
+                                    Err(ReadFailure::Disconnect) => break,
+                                };
+                                if !handle_inbound_message(
+                                    message,
+                                    encoded_len,
+                                    frame_retention,
+                                    &mut message_sender_hi,
+                                    "low",
+                                ) {
                                     break;
                                 }
                                 idle_interval.reset();
                                 ping_interval.reset();
-                                continue;
-                            }
-                            Err(error) => {
-                                if let Some(supp) = read_err_sampler.should_log(tokio::time::Duration::from_millis(500)) {
-                                    iroha_logger::debug!(
-                                        ?error,
-                                        suppressed=supp,
-                                        "Error while reading message from peer (low stream)."
-                                    );
-                                }
-                                message_reader_low = None;
-                                continue;
-                            }
-                        };
-                        match message {
-                            Message::Ping => {
-                                iroha_logger::trace!("Received peer ping (low stream)");
-                                if message_sender_hi.can_prepare(
-                                    Priority::High,
-                                    Some(HighBatchClass::Other),
-                                ) {
-                                    match message_sender_hi.prepare_internal_or_defer(
-                                        &Message::<T>::Pong,
-                                        Priority::High,
-                                        &shared_outbound_high_budget,
-                                    ) {
-                                        Ok(true) => {}
-                                        Ok(false) => iroha_logger::trace!(
-                                            "Skipping peer pong while the process-wide outbound owner is full"
-                                        ),
-                                        Err(error) => {
-                                            iroha_logger::error!(%error, "Failed to encrypt message.");
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    iroha_logger::trace!(
-                                        "Skipping peer pong while its outbound pool is backpressured"
-                                    );
-                                }
-                            },
-                            Message::Pong => {
-                                iroha_logger::trace!("Received peer pong (low stream)");
-                            }
-                            Message::Data(payload) => {
-                                iroha_logger::trace!("Received peer message (low stream)");
-                                let topic = payload.topic();
-                                let inbound_priority = inbound_priority_from_message(&payload);
-                                let peer_message = PeerMessage::from_inbound_frame(
-                                    peer_id.clone(),
-                                    payload,
-                                    encoded_len,
-                                    conn_id,
-                                    frame_retention,
-                                );
-                                let cap = peer_message_senders.topic_frame_caps.for_topic(topic);
-                                if encoded_len > cap {
-                                    crate::network::record_inbound_cap_violation(topic);
-                                    iroha_logger::warn!(peer = %peer_id, conn_id, ?topic, payload_bytes = encoded_len, cap, "Disconnecting peer whose frame exceeds its topic cap");
-                                    break;
-                                }
-                                let pending = PendingInbound {
-                                    message: peer_message,
-                                    topic,
-                                    priority: inbound_priority,
-                                };
-                                let queued = match (topic, inbound_priority) {
-                                    (Topic::ConsensusSafety, _) => inbound_safety_tx.send(pending),
-                                    (Topic::Control, _) | (_, Priority::High) => {
-                                        inbound_high_tx.send(pending)
-                                    }
-                                    (_, Priority::Low) => inbound_low_tx.send(pending),
-                                };
-                                if queued.is_err() {
-                                    iroha_logger::error!("Inbound dispatch worker terminated.");
-                                    break;
-                                }
-                            }
-                        }
-                        // Reset idle and ping timeout as peer received message from another peer
-                        idle_interval.reset();
-                        ping_interval.reset();
                             }
                             PeerStreamIo::Outbound { sent_low, result } => {
                                 if let Err(error) = result {
                                     if sent_low {
-                                        iroha_logger::error!(%error, "Failed to send message to peer (low stream); reconnecting rather than discarding accepted outbound work.");
+                                        error!(%error, "Failed to send message to peer (low stream); reconnecting rather than discarding accepted outbound work.");
                                     } else {
-                                        iroha_logger::error!(%error, "Failed to send message to peer (hi stream).");
+                                        error!(%error, "Failed to send message to peer (hi stream).");
                                     }
                                     break;
                                 }
@@ -6700,7 +6255,7 @@ mod run {
                             Ok((payload, encoded_len)) => {
                                 let topic = payload.topic();
                                 if !topic.is_best_effort() {
-                                    iroha_logger::debug!(
+                                    debug!(
                                         conn_id,
                                         ?topic,
                                         "Dropping non-best-effort payload received via QUIC datagram"
@@ -6743,7 +6298,7 @@ mod run {
                                     InboundDispatchAdmission::Admitted => {}
                                     InboundDispatchAdmission::OverTopicCap { cap } => {
                                         crate::network::record_inbound_cap_violation(topic);
-                                        iroha_logger::warn!(peer = %peer_id, conn_id, ?topic, payload_bytes = encoded_len, cap, "Disconnecting peer whose datagram exceeds its topic cap");
+                                        warn!(peer = %peer_id, conn_id, ?topic, payload_bytes = encoded_len, cap, "Disconnecting peer whose datagram exceeds its topic cap");
                                         break;
                                     }
                                     InboundDispatchAdmission::ByteBudgetFull => continue,
@@ -6753,7 +6308,7 @@ mod run {
                                         // Best-effort delivery: drop when the network can't keep up.
                                     }
                                     Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                                        iroha_logger::error!(
+                                        error!(
                                             "Network dropped peer message channel (datagram)."
                                         );
                                         break;
@@ -6763,7 +6318,7 @@ mod run {
                                 ping_interval.reset();
                             }
                             Err(Error::InboundTopicCapExceeded) => {
-                                iroha_logger::warn!(
+                                warn!(
                                     peer = %peer_id,
                                     conn_id,
                                     "Disconnecting peer whose raw-classified datagram exceeds its topic cap"
@@ -6771,14 +6326,14 @@ mod run {
                                 break;
                             }
                             Err(Error::Io(_)) => {
-                                iroha_logger::debug!(
+                                debug!(
                                     conn_id,
                                     "QUIC datagram receive failed; disabling datagram receiver"
                                 );
                                 datagram_receiver = None;
                             }
                             Err(error) => {
-                                iroha_logger::debug!(
+                                debug!(
                                     conn_id,
                                     %error,
                                     "Dropping malformed QUIC datagram payload"
@@ -6800,56 +6355,27 @@ mod run {
                         &mut lo_other_rx,
                     ) {
                         let (m, post_byte_lease) = m.into_parts();
-                        #[cfg(feature = "quic")]
-                        let sent_datagram = {
-                            let net_topic = m.topic();
-                            if net_topic.is_best_effort() {
-                                if let Some(sender) = datagram_sender.as_mut() {
-                                    match sender.try_send(&m) {
-                                        Ok(DatagramSend::Sent { .. }) => true,
-                                        Ok(DatagramSend::Unsupported | DatagramSend::Disabled) => {
-                                            datagram_sender = None;
-                                            false
-                                        }
-                                        Ok(DatagramSend::TooLarge) => false,
-                                        Err(error) => {
-                                            iroha_logger::error!(
-                                                %error,
-                                                "Failed to send peer datagram."
-                                            );
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
+                        let sent_datagram = match send_best_effort_datagram(&m) {
+                            Ok(sent) => sent,
+                            Err(error) => {
+                                error!(%error, "Failed to send peer datagram.");
+                                break;
                             }
                         };
-                        #[cfg(not(feature = "quic"))]
-                        let sent_datagram = false;
                         if !sent_datagram {
-                            let prepared = if let Some(sender) = message_sender_low.as_mut() {
-                                sender.prepare_owned_or_defer(
-                                    &Message::Data(m),
-                                    Priority::Low,
-                                    post_byte_lease,
-                                )
-                            } else {
-                                message_sender_hi.prepare_owned_or_defer(
-                                    &Message::Data(m),
-                                    Priority::Low,
-                                    post_byte_lease,
-                                )
-                            };
+                            let prepared = prepare_low_post(
+                                &mut message_sender_hi,
+                                &mut message_sender_low,
+                                m,
+                                post_byte_lease,
+                            );
                             if let Err(error) = prepared {
-                                iroha_logger::error!(%error, "Failed to encrypt message.");
+                                error!(%error, "Failed to encrypt message.");
                                 break;
                             }
                         }
                         hi_budget = HI_BUDGET_RESET;
-                        iroha_logger::trace!("Post message ({})", low_topic_label(topic));
+                        trace!("Post message ({})", low_topic_label(topic));
                     }
                 }
                 if drained_hi > 0 || drained_lo > 0 {
@@ -7193,7 +6719,7 @@ mod run {
                     {
                         Ok(limits) => limits,
                         Err(InboundDecodeError::Codec(error)) => {
-                            iroha_logger::warn!(
+                            warn!(
                                 ?error,
                                 decode_offset = offset,
                                 inner_frame_bytes = frame_len,
@@ -7240,7 +6766,7 @@ mod run {
                 let decoded = match decode_inbound_frame_with_limits::<M>(decode_frame, limits) {
                     Ok(decoded) => decoded,
                     Err(error) => {
-                        iroha_logger::warn!(
+                        warn!(
                             ?error,
                             decode_offset = offset,
                             inner_frame_bytes = frame_len,
@@ -8021,7 +7547,7 @@ mod run {
                         priority,
                         high_class,
                     });
-                    iroha_logger::trace!(
+                    trace!(
                         ?pool,
                         "Deferred outbound plaintext until encrypted-frame capacity is serviced"
                     );
@@ -9189,16 +8715,46 @@ mod run {
             }
         }
 
+        fn test_peer(address: &str, invalid_address: &'static str) -> Peer {
+            Peer::new(
+                address.parse().expect(invalid_address),
+                KeyPair::random().public_key().clone(),
+            )
+        }
+
+        struct DummyDispatchFixture {
+            senders: PeerMessageSenders<Dummy>,
+            safety_rx: mpsc::Receiver<PeerMessage<Dummy>>,
+            high_rx: mpsc::Receiver<PeerMessage<Dummy>>,
+            low_rx: mpsc::Receiver<PeerMessage<Dummy>>,
+        }
+
+        impl DummyDispatchFixture {
+            fn new(capacity: usize, dispatch_budgets: InboundDispatchByteBudgets) -> Self {
+                let (safety, safety_rx) = mpsc::channel(capacity);
+                let (high, high_rx) = mpsc::channel(capacity);
+                let (low, low_rx) = mpsc::channel(capacity);
+                Self {
+                    senders: PeerMessageSenders {
+                        safety,
+                        high,
+                        low,
+                        dispatch_budgets,
+                        source_credits: AuthenticatedSourceCredits::new(1),
+                        topic_frame_caps: crate::network::TopicFrameCaps::uniform(1),
+                        delivery_drain: Arc::new(InboundDeliveryDrain::new()),
+                    },
+                    safety_rx,
+                    high_rx,
+                    low_rx,
+                }
+            }
+        }
+
         #[test]
         fn authenticated_via_survives_clone_mapping_and_into_parts() {
-            let transport = Peer::new(
-                "127.0.0.1:17447".parse().expect("transport address"),
-                KeyPair::random().public_key().clone(),
-            );
-            let semantic_origin = Peer::new(
-                "127.0.0.1:17448".parse().expect("semantic origin address"),
-                KeyPair::random().public_key().clone(),
-            );
+            let transport = test_peer("127.0.0.1:17447", "transport address");
+            let semantic_origin = test_peer("127.0.0.1:17448", "semantic origin address");
             let authenticated_via = transport.id().clone();
             let message = PeerMessage::new(transport, Dummy, 1);
             let cloned = message.try_clone_retained().expect("synthetic clone");
@@ -9219,14 +8775,8 @@ mod run {
         async fn retention_guard_keeps_dispatch_bytes_and_source_credit_until_terminal_drop() {
             let source_budget = SharedByteBudget::new(1, 0).expect("source owner");
             let source_lease = source_budget.try_reserve(1, false).expect("source lease");
-            let transport = Peer::new(
-                "127.0.0.1:17451".parse().expect("transport address"),
-                KeyPair::random().public_key().clone(),
-            );
-            let semantic_origin = Peer::new(
-                "127.0.0.1:17452".parse().expect("semantic origin address"),
-                KeyPair::random().public_key().clone(),
-            );
+            let transport = test_peer("127.0.0.1:17451", "transport address");
+            let semantic_origin = test_peer("127.0.0.1:17452", "semantic origin address");
             let authenticated_via = transport.id().clone();
             let mut message = PeerMessage::from_inbound_frame(
                 transport,
@@ -9281,22 +8831,9 @@ mod run {
 
         #[tokio::test(flavor = "current_thread")]
         async fn consensus_lane_and_v2_topics_share_authenticated_high_source_credit() {
-            let (safety, _safety_rx) = mpsc::channel(1);
-            let (high, _high_rx) = mpsc::channel(1);
-            let (low, _low_rx) = mpsc::channel(1);
-            let senders = PeerMessageSenders {
-                safety,
-                high,
-                low,
-                dispatch_budgets: InboundDispatchByteBudgets::default(),
-                source_credits: AuthenticatedSourceCredits::new(1),
-                topic_frame_caps: crate::network::TopicFrameCaps::uniform(1),
-                delivery_drain: Arc::new(InboundDeliveryDrain::new()),
-            };
-            let peer = Peer::new(
-                "127.0.0.1:17455".parse().expect("peer address"),
-                KeyPair::random().public_key().clone(),
-            );
+            let fixture = DummyDispatchFixture::new(1, InboundDispatchByteBudgets::default());
+            let senders = &fixture.senders;
+            let peer = test_peer("127.0.0.1:17455", "peer address");
             let mut v2 = PeerMessage::new(peer.clone(), Dummy, 1);
             assert!(matches!(
                 senders
@@ -9338,10 +8875,7 @@ mod run {
         async fn dispatch_worker_shutdown_drains_reliable_replaced_connection_to_actor() {
             let source_budget = SharedByteBudget::new(1, 0).expect("source owner");
             let source_lease = source_budget.try_reserve(1, false).expect("source lease");
-            let peer = Peer::new(
-                "127.0.0.1:17449".parse().expect("peer address"),
-                KeyPair::random().public_key().clone(),
-            );
+            let peer = test_peer("127.0.0.1:17449", "peer address");
             let pending = PendingInbound {
                 message: PeerMessage::from_inbound_frame(
                     peer.clone(),
@@ -9449,10 +8983,7 @@ mod run {
         async fn peer_task_abort_drains_queued_worker_then_notifies_exact_connection_once() {
             let source_budget = SharedByteBudget::new(1, 0).expect("source owner");
             let source_lease = source_budget.try_reserve(1, false).expect("source lease");
-            let peer = Peer::new(
-                "127.0.0.1:17461".parse().expect("peer address"),
-                KeyPair::random().public_key().clone(),
-            );
+            let peer = test_peer("127.0.0.1:17461", "peer address");
             let conn_id = 61;
             let pending = PendingInbound {
                 message: PeerMessage::from_inbound_frame(
@@ -9585,10 +9116,7 @@ mod run {
 
         #[tokio::test(flavor = "current_thread")]
         async fn peer_task_panic_closes_delivery_producer_and_notifies_exact_connection_once() {
-            let peer = Peer::new(
-                "127.0.0.1:17462".parse().expect("peer address"),
-                KeyPair::random().public_key().clone(),
-            );
+            let peer = test_peer("127.0.0.1:17462", "peer address");
             let conn_id = 62;
             let delivery_drain = Arc::new(InboundDeliveryDrain::new());
             let task_peer = peer.clone();
@@ -9647,10 +9175,7 @@ mod run {
         async fn closed_dispatch_target_releases_source_and_dispatch_ownership() {
             let source_budget = SharedByteBudget::new(1, 0).expect("source owner");
             let source_lease = source_budget.try_reserve(1, false).expect("source lease");
-            let peer = Peer::new(
-                "127.0.0.1:17450".parse().expect("peer address"),
-                KeyPair::random().public_key().clone(),
-            );
+            let peer = test_peer("127.0.0.1:17450", "peer address");
             let pending = PendingInbound {
                 message: PeerMessage::from_inbound_frame(
                     peer,
@@ -9666,19 +9191,8 @@ mod run {
             let dispatch_budgets =
                 InboundDispatchByteBudgets::new(1, 1, 0).expect("dispatch owner geometry");
             let high_budget = Arc::clone(&dispatch_budgets.high);
-            let (safety, _safety_rx) = mpsc::channel(1);
-            let (high, high_rx) = mpsc::channel(1);
-            let (low, _low_rx) = mpsc::channel(1);
-            drop(high_rx);
-            let senders = PeerMessageSenders {
-                safety,
-                high,
-                low,
-                dispatch_budgets,
-                source_credits: AuthenticatedSourceCredits::new(1),
-                topic_frame_caps: crate::network::TopicFrameCaps::uniform(1),
-                delivery_drain: Arc::new(InboundDeliveryDrain::new()),
-            };
+            let fixture = DummyDispatchFixture::new(1, dispatch_budgets);
+            drop(fixture.high_rx);
             let (pending_tx, pending_rx) = mpsc::unbounded_channel();
             pending_tx
                 .send(pending)
@@ -9686,7 +9200,7 @@ mod run {
             drop(pending_tx);
             let worker = tokio::spawn(run_inbound_dispatch_lane(
                 pending_rx,
-                senders,
+                fixture.senders,
                 InboundDispatchLane::High,
             ));
 
@@ -9711,10 +9225,7 @@ mod run {
             let second_source = source_budget
                 .try_reserve(1, false)
                 .expect("second source lease");
-            let peer = Peer::new(
-                "127.0.0.1:17453".parse().expect("peer address"),
-                KeyPair::random().public_key().clone(),
-            );
+            let peer = test_peer("127.0.0.1:17453", "peer address");
             let pending = |connection_id, source| PendingInbound {
                 message: PeerMessage::from_inbound_frame(
                     peer.clone(),
@@ -9730,18 +9241,12 @@ mod run {
             let dispatch_budgets =
                 InboundDispatchByteBudgets::new(2, 1, 0).expect("dispatch owner geometry");
             let high_budget = Arc::clone(&dispatch_budgets.high);
-            let (safety, _safety_rx) = mpsc::channel(2);
-            let (high, mut high_rx) = mpsc::channel(2);
-            let (low, _low_rx) = mpsc::channel(2);
-            let senders = PeerMessageSenders {
-                safety,
-                high,
-                low,
-                dispatch_budgets,
-                source_credits: AuthenticatedSourceCredits::new(1),
-                topic_frame_caps: crate::network::TopicFrameCaps::uniform(1),
-                delivery_drain: Arc::new(InboundDeliveryDrain::new()),
-            };
+            let DummyDispatchFixture {
+                senders,
+                mut high_rx,
+                safety_rx: _safety_rx,
+                low_rx: _low_rx,
+            } = DummyDispatchFixture::new(2, dispatch_budgets);
             let (pending_tx, pending_rx) = mpsc::unbounded_channel();
             pending_tx
                 .send(pending(1, first_source))
@@ -9895,21 +9400,38 @@ mod run {
             }
         }
 
-        struct TestOutboundReceivers<T> {
+        struct TestOutboundReceivers {
             termination_receiver: watch::Receiver<bool>,
-            hi_consensus_safety: post_channel::Receiver<RetainedPost<T>>,
-            hi_consensus: post_channel::Receiver<RetainedPost<T>>,
-            hi_consensus_payload: post_channel::Receiver<RetainedPost<T>>,
-            hi_consensus_chunk: post_channel::Receiver<RetainedPost<T>>,
-            hi_control: post_channel::Receiver<RetainedPost<T>>,
-            lo_block_sync: post_channel::Receiver<RetainedPost<T>>,
-            lo_tx_gossip: post_channel::Receiver<RetainedPost<T>>,
-            lo_peer_gossip: post_channel::Receiver<RetainedPost<T>>,
-            lo_health: post_channel::Receiver<RetainedPost<T>>,
-            lo_other: post_channel::Receiver<RetainedPost<T>>,
+            hi_consensus_safety: post_channel::Receiver<RetainedPost<RoutedMsg>>,
+            hi_consensus: post_channel::Receiver<RetainedPost<RoutedMsg>>,
+            hi_consensus_payload: post_channel::Receiver<RetainedPost<RoutedMsg>>,
+            hi_consensus_chunk: post_channel::Receiver<RetainedPost<RoutedMsg>>,
+            hi_control: post_channel::Receiver<RetainedPost<RoutedMsg>>,
+            lo_block_sync: post_channel::Receiver<RetainedPost<RoutedMsg>>,
+            lo_tx_gossip: post_channel::Receiver<RetainedPost<RoutedMsg>>,
+            lo_peer_gossip: post_channel::Receiver<RetainedPost<RoutedMsg>>,
+            lo_health: post_channel::Receiver<RetainedPost<RoutedMsg>>,
+            lo_other: post_channel::Receiver<RetainedPost<RoutedMsg>>,
         }
 
-        impl<T> TestOutboundReceivers<T> {
+        type TestMailbox = (handles::PeerHandle<RoutedMsg>, TestOutboundReceivers);
+
+        impl TestOutboundReceivers {
+            fn lanes(&self) -> [&post_channel::Receiver<RetainedPost<RoutedMsg>>; 10] {
+                [
+                    &self.hi_consensus_safety,
+                    &self.hi_consensus,
+                    &self.hi_consensus_payload,
+                    &self.hi_consensus_chunk,
+                    &self.hi_control,
+                    &self.lo_block_sync,
+                    &self.lo_tx_gossip,
+                    &self.lo_peer_gossip,
+                    &self.lo_health,
+                    &self.lo_other,
+                ]
+            }
+
             async fn drop_on_explicit_termination(mut self) {
                 loop {
                     if *self.termination_receiver.borrow_and_update() {
@@ -9923,38 +9445,16 @@ mod run {
             }
 
             fn all_closed(&self) -> bool {
-                [
-                    &self.hi_consensus_safety,
-                    &self.hi_consensus,
-                    &self.hi_consensus_payload,
-                    &self.hi_consensus_chunk,
-                    &self.hi_control,
-                    &self.lo_block_sync,
-                    &self.lo_tx_gossip,
-                    &self.lo_peer_gossip,
-                    &self.lo_health,
-                    &self.lo_other,
-                ]
-                .into_iter()
-                .all(post_channel::Receiver::is_closed)
+                self.lanes()
+                    .into_iter()
+                    .all(post_channel::Receiver::is_closed)
             }
 
             fn can_yield(&self) -> bool {
-                any_outbound_receiver_can_yield([
-                    &self.hi_consensus_safety,
-                    &self.hi_consensus,
-                    &self.hi_consensus_payload,
-                    &self.hi_consensus_chunk,
-                    &self.hi_control,
-                    &self.lo_block_sync,
-                    &self.lo_tx_gossip,
-                    &self.lo_peer_gossip,
-                    &self.lo_health,
-                    &self.lo_other,
-                ])
+                any_outbound_receiver_can_yield(self.lanes())
             }
 
-            async fn drain_after_handle_drop(&mut self) -> Vec<T> {
+            async fn drain_after_handle_drop(&mut self) -> Vec<RoutedMsg> {
                 assert!(
                     self.all_closed(),
                     "test requires every sender to be dropped"
@@ -10026,26 +9526,24 @@ mod run {
             }
         }
 
-        fn test_outbound_mailbox<T: Pload>(
-            capacity: usize,
-        ) -> (handles::PeerHandle<T>, TestOutboundReceivers<T>) {
+        fn test_outbound_mailbox(capacity: usize) -> TestMailbox {
             test_outbound_mailbox_with_budgets(capacity, &OutboundPostByteBudgets::default())
         }
 
-        fn test_outbound_mailbox_with_budgets<T: Pload>(
+        fn test_outbound_mailbox_with_budgets(
             capacity: usize,
             budgets: &OutboundPostByteBudgets,
-        ) -> (handles::PeerHandle<T>, TestOutboundReceivers<T>) {
+        ) -> TestMailbox {
             let key_pair = iroha_crypto::KeyPair::random();
             let peer_id = PeerId::from(key_pair.public_key().clone());
             test_outbound_mailbox_for_peer(capacity, budgets, &peer_id)
         }
 
-        fn test_outbound_mailbox_for_peer<T: Pload>(
+        fn test_outbound_mailbox_for_peer(
             capacity: usize,
             budgets: &OutboundPostByteBudgets,
             peer_id: &PeerId,
-        ) -> (handles::PeerHandle<T>, TestOutboundReceivers<T>) {
+        ) -> TestMailbox {
             if budgets.source_geometry.protected_sources().is_none() {
                 assert!(
                     budgets
@@ -10109,27 +9607,20 @@ mod run {
             flushes: usize,
         }
 
-        struct TrackingWrite {
-            stats: Arc<Mutex<WriteStats>>,
-        }
-
-        struct CollectingWrite {
-            buffer: Arc<Mutex<Vec<u8>>>,
-        }
-
-        struct ZeroWrite;
-
-        struct PendingWrite;
-
-        struct PartialThenErrorWrite {
-            wrote_once: bool,
-        }
-
         struct PendingRead;
 
-        struct PendingFirstFlushWrite {
-            buffer: Arc<Mutex<Vec<u8>>>,
-            flushes: Arc<Mutex<usize>>,
+        enum TestWrite {
+            Tracking(Arc<Mutex<WriteStats>>),
+            Collecting(Arc<Mutex<Vec<u8>>>),
+            Zero,
+            Pending,
+            PartialThenError {
+                wrote_once: bool,
+            },
+            PendingFirstFlush {
+                buffer: Arc<Mutex<Vec<u8>>>,
+                flushes: Arc<Mutex<usize>>,
+            },
         }
 
         impl AsyncRead for PendingRead {
@@ -10142,162 +9633,65 @@ mod run {
             }
         }
 
-        impl AsyncWrite for TrackingWrite {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                buf: &[u8],
-            ) -> Poll<std::io::Result<usize>> {
-                let mut stats = self.stats.lock().expect("stats lock");
-                stats.writes = stats.writes.saturating_add(buf.len());
-                Poll::Ready(Ok(buf.len()))
-            }
-
-            fn poll_flush(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<std::io::Result<()>> {
-                let mut stats = self.stats.lock().expect("stats lock");
-                stats.flushes = stats.flushes.saturating_add(1);
-                Poll::Ready(Ok(()))
-            }
-
-            fn poll_shutdown(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<std::io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-        }
-
-        impl AsyncWrite for CollectingWrite {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                buf: &[u8],
-            ) -> Poll<std::io::Result<usize>> {
-                let mut buffer = self.buffer.lock().expect("buffer lock");
-                buffer.extend_from_slice(buf);
-                Poll::Ready(Ok(buf.len()))
-            }
-
-            fn poll_flush(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<std::io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-
-            fn poll_shutdown(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<std::io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-        }
-
-        impl AsyncWrite for ZeroWrite {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                _buf: &[u8],
-            ) -> Poll<std::io::Result<usize>> {
-                Poll::Ready(Ok(0))
-            }
-
-            fn poll_flush(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<std::io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-
-            fn poll_shutdown(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<std::io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-        }
-
-        impl AsyncWrite for PendingWrite {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                _buf: &[u8],
-            ) -> Poll<std::io::Result<usize>> {
-                Poll::Pending
-            }
-
-            fn poll_flush(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<std::io::Result<()>> {
-                Poll::Pending
-            }
-
-            fn poll_shutdown(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<std::io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-        }
-
-        impl AsyncWrite for PartialThenErrorWrite {
+        impl AsyncWrite for TestWrite {
             fn poll_write(
                 mut self: Pin<&mut Self>,
                 _cx: &mut Context<'_>,
                 buf: &[u8],
             ) -> Poll<std::io::Result<usize>> {
-                if self.wrote_once {
-                    return Poll::Ready(Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "injected write failure",
-                    )));
+                match &mut *self {
+                    Self::Tracking(stats) => {
+                        let mut stats = stats.lock().expect("stats lock");
+                        stats.writes = stats.writes.saturating_add(buf.len());
+                        Poll::Ready(Ok(buf.len()))
+                    }
+                    Self::Collecting(buffer) => {
+                        buffer.lock().expect("buffer lock").extend_from_slice(buf);
+                        Poll::Ready(Ok(buf.len()))
+                    }
+                    Self::Zero => Poll::Ready(Ok(0)),
+                    Self::Pending => Poll::Pending,
+                    Self::PartialThenError { wrote_once } => {
+                        if *wrote_once {
+                            Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "injected write failure",
+                            )))
+                        } else {
+                            *wrote_once = true;
+                            Poll::Ready(Ok((buf.len() / 2).max(1)))
+                        }
+                    }
+                    Self::PendingFirstFlush { buffer, .. } => {
+                        buffer.lock().expect("buffer lock").extend_from_slice(buf);
+                        Poll::Ready(Ok(buf.len()))
+                    }
                 }
-                self.wrote_once = true;
-                Poll::Ready(Ok((buf.len() / 2).max(1)))
             }
 
             fn poll_flush(
                 self: Pin<&mut Self>,
                 _cx: &mut Context<'_>,
             ) -> Poll<std::io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-
-            fn poll_shutdown(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<std::io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-        }
-
-        impl AsyncWrite for PendingFirstFlushWrite {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                buf: &[u8],
-            ) -> Poll<std::io::Result<usize>> {
-                self.buffer
-                    .lock()
-                    .expect("buffer lock")
-                    .extend_from_slice(buf);
-                Poll::Ready(Ok(buf.len()))
-            }
-
-            fn poll_flush(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<std::io::Result<()>> {
-                let mut flushes = self.flushes.lock().expect("flush count lock");
-                *flushes = flushes.saturating_add(1);
-                if *flushes == 1 {
-                    Poll::Pending
-                } else {
-                    Poll::Ready(Ok(()))
+                match &*self {
+                    Self::Tracking(stats) => {
+                        let mut stats = stats.lock().expect("stats lock");
+                        stats.flushes = stats.flushes.saturating_add(1);
+                        Poll::Ready(Ok(()))
+                    }
+                    Self::Pending => Poll::Pending,
+                    Self::PendingFirstFlush { flushes, .. } => {
+                        let mut flushes = flushes.lock().expect("flush count lock");
+                        *flushes = flushes.saturating_add(1);
+                        if *flushes == 1 {
+                            Poll::Pending
+                        } else {
+                            Poll::Ready(Ok(()))
+                        }
+                    }
+                    Self::Collecting(_) | Self::Zero | Self::PartialThenError { .. } => {
+                        Poll::Ready(Ok(()))
+                    }
                 }
             }
 
@@ -10317,14 +9711,371 @@ mod run {
             .expect("test routed message stream charge must fit")
         }
 
+        fn test_cryptographer(key_byte: u8) -> Cryptographer<ChaCha20Poly1305> {
+            Cryptographer::new_with_raw_key_bytes(&[key_byte; 32]).expect("valid key length")
+        }
+
+        fn test_write_sender(
+            key_byte: u8,
+            writer: TestWrite,
+            max_frame_bytes: usize,
+        ) -> MessageSender<ChaCha20Poly1305> {
+            MessageSender::new(
+                Box::new(writer),
+                test_cryptographer(key_byte),
+                max_frame_bytes,
+            )
+        }
+
+        fn tracking_sender(
+            key_byte: u8,
+            max_frame_bytes: usize,
+        ) -> (MessageSender<ChaCha20Poly1305>, Arc<Mutex<WriteStats>>) {
+            let stats = Arc::new(Mutex::new(WriteStats::default()));
+            let sender = test_write_sender(
+                key_byte,
+                TestWrite::Tracking(Arc::clone(&stats)),
+                max_frame_bytes,
+            );
+            (sender, stats)
+        }
+
+        fn sink_sender(key_byte: u8, max_frame_bytes: usize) -> MessageSender<ChaCha20Poly1305> {
+            test_write_sender(
+                key_byte,
+                TestWrite::Tracking(Arc::default()),
+                max_frame_bytes,
+            )
+        }
+
+        fn high_fairness_sequence(
+            key_byte: u8,
+            safety: bool,
+            burst: usize,
+            other_tag: u8,
+        ) -> Vec<HighBatchClass> {
+            let mut sender = sink_sender(key_byte, 1024);
+            for tag in 0..=burst {
+                let tag = u8::try_from(tag).expect("test tag fits in u8");
+                let message = if safety {
+                    RoutedMsg::ConsensusSafety(tag)
+                } else {
+                    RoutedMsg::Consensus(tag)
+                };
+                sender
+                    .prepare_message(&Message::Data(message), Priority::High)
+                    .expect(if safety {
+                        "queue safety frame"
+                    } else {
+                        "queue consensus frame"
+                    });
+                if !safety {
+                    sender.flush_plain_high().expect("flush consensus frame");
+                }
+            }
+            sender
+                .prepare_message(
+                    &Message::Data(RoutedMsg::TxGossip(other_tag)),
+                    Priority::High,
+                )
+                .expect("queue high other frame");
+            sender
+                .flush_plain_high()
+                .expect("flush high other plaintext");
+
+            let mut served = Vec::new();
+            while let Some(class) = sender.next_high_batch_class() {
+                sender
+                    .pop_high_frame(class)
+                    .expect("selected class must contain a frame");
+                sender.note_high_batch_sent(class);
+                served.push(class);
+            }
+            served
+        }
+
+        async fn send_all(sender: &mut MessageSender<ChaCha20Poly1305>, expectation: &'static str) {
+            while sender.ready() {
+                sender.send().await.expect(expectation);
+            }
+        }
+
+        fn collected_bytes(buffer: &Arc<Mutex<Vec<u8>>>) -> Bytes {
+            Bytes::from(buffer.lock().expect("buffer lock").clone())
+        }
+
+        fn collecting_sender(
+            key_byte: u8,
+            max_frame_bytes: usize,
+        ) -> (
+            MessageSender<ChaCha20Poly1305>,
+            Arc<Mutex<Vec<u8>>>,
+            Cryptographer<ChaCha20Poly1305>,
+        ) {
+            let buffer = Arc::new(Mutex::new(Vec::new()));
+            let cryptographer = test_cryptographer(key_byte);
+            let sender = MessageSender::new(
+                Box::new(TestWrite::Collecting(Arc::clone(&buffer))),
+                cryptographer.clone(),
+                max_frame_bytes,
+            );
+            (sender, buffer, cryptographer)
+        }
+
+        struct RoutedSenderFixture {
+            sender: MessageSender<ChaCha20Poly1305>,
+            buffer: Arc<Mutex<Vec<u8>>>,
+            reader_cryptographer: Cryptographer<ChaCha20Poly1305>,
+            max_frame_bytes: usize,
+        }
+
+        impl RoutedSenderFixture {
+            fn new(key_byte: u8, max_frame_bytes: usize) -> Self {
+                Self::with_limits(key_byte, max_frame_bytes, None)
+            }
+
+            fn with_queue_limits(
+                key_byte: u8,
+                max_frame_bytes: usize,
+                limits: OutboundFrameQueueLimits,
+            ) -> Self {
+                Self::with_limits(key_byte, max_frame_bytes, Some(limits))
+            }
+
+            fn with_limits(
+                key_byte: u8,
+                max_frame_bytes: usize,
+                limits: Option<OutboundFrameQueueLimits>,
+            ) -> Self {
+                let buffer = Arc::new(Mutex::new(Vec::new()));
+                let cryptographer = test_cryptographer(key_byte);
+                let writer = Box::new(TestWrite::Collecting(Arc::clone(&buffer)));
+                let sender = match limits {
+                    None => MessageSender::new(writer, cryptographer.clone(), max_frame_bytes),
+                    Some(limits) => MessageSender::with_limits(
+                        writer,
+                        cryptographer.clone(),
+                        max_frame_bytes,
+                        limits,
+                    ),
+                };
+                Self {
+                    sender,
+                    buffer,
+                    reader_cryptographer: cryptographer,
+                    max_frame_bytes,
+                }
+            }
+
+            async fn flush(&mut self, failure: &'static str) {
+                send_all(&mut self.sender, failure).await;
+            }
+
+            fn prepare(&mut self, message: RoutedMsg, priority: Priority) {
+                self.sender
+                    .prepare_message(&Message::Data(message), priority)
+                    .expect("prepare routed fixture message");
+            }
+
+            fn prepare_high(&mut self, message: RoutedMsg) {
+                self.prepare(message, Priority::High);
+            }
+
+            fn prepare_high_flushed(&mut self, message: RoutedMsg) {
+                self.prepare_high(message);
+                self.sender
+                    .flush_plain_high()
+                    .expect("flush routed fixture batch");
+            }
+
+            fn defer_high(&mut self, message: RoutedMsg) {
+                self.sender
+                    .prepare_or_defer(&Message::Data(message), Priority::High)
+                    .expect("defer routed fixture message");
+            }
+
+            fn encrypted_frame_count(&self) -> usize {
+                encrypted_wire_frame_count(&self.buffer.lock().expect("buffer lock"))
+            }
+
+            fn reader(&self) -> MessageReader<ChaCha20Poly1305, Message<RoutedMsg>> {
+                MessageReader::new(
+                    fake_read(collected_bytes(&self.buffer)),
+                    self.reader_cryptographer.clone(),
+                    self.max_frame_bytes,
+                )
+            }
+
+            async fn decode(self, failure: &'static str) -> Vec<Message<RoutedMsg>> {
+                let mut reader = self.reader();
+                let mut delivered = Vec::new();
+                while let Some((message, _, _)) = reader.read_message().await.expect(failure) {
+                    delivered.push(message);
+                }
+                delivered
+            }
+
+            async fn decode_data(self, failure: &'static str) -> Vec<RoutedMsg> {
+                self.decode(failure)
+                    .await
+                    .into_iter()
+                    .map(|message| match message {
+                        Message::Data(message) => message,
+                        other => panic!("expected data frame, got {other:?}"),
+                    })
+                    .collect()
+            }
+        }
+
+        struct HighQueueFixture {
+            safety_tx: post_channel::Sender<String>,
+            control_tx: post_channel::Sender<String>,
+            consensus_tx: post_channel::Sender<String>,
+            payload_tx: post_channel::Sender<String>,
+            chunk_tx: post_channel::Sender<String>,
+            safety_rx: post_channel::Receiver<String>,
+            control_rx: post_channel::Receiver<String>,
+            consensus_rx: post_channel::Receiver<String>,
+            payload_rx: post_channel::Receiver<String>,
+            chunk_rx: post_channel::Receiver<String>,
+            safety_burst: u8,
+            control_burst: u8,
+            consensus_burst: u8,
+            payload_burst: u8,
+            availability_burst: u8,
+        }
+
+        impl HighQueueFixture {
+            fn new(capacity: usize) -> Self {
+                let (safety_tx, safety_rx) = post_channel::channel(capacity);
+                let (control_tx, control_rx) = post_channel::channel(capacity);
+                let (consensus_tx, consensus_rx) = post_channel::channel(capacity);
+                let (payload_tx, payload_rx) = post_channel::channel(capacity);
+                let (chunk_tx, chunk_rx) = post_channel::channel(capacity);
+                Self {
+                    safety_tx,
+                    control_tx,
+                    consensus_tx,
+                    payload_tx,
+                    chunk_tx,
+                    safety_rx,
+                    control_rx,
+                    consensus_rx,
+                    payload_rx,
+                    chunk_rx,
+                    safety_burst: 0,
+                    control_burst: 0,
+                    consensus_burst: 0,
+                    payload_burst: 0,
+                    availability_burst: 0,
+                }
+            }
+
+            fn next(
+                &mut self,
+                safety_pool_open: bool,
+                high_pool_open: bool,
+            ) -> Option<(HighTopic, String)> {
+                try_recv_high_fair(
+                    &mut self.safety_burst,
+                    &mut self.control_burst,
+                    &mut self.consensus_burst,
+                    &mut self.payload_burst,
+                    &mut self.availability_burst,
+                    safety_pool_open,
+                    high_pool_open,
+                    &mut self.safety_rx,
+                    &mut self.control_rx,
+                    &mut self.consensus_rx,
+                    &mut self.payload_rx,
+                    &mut self.chunk_rx,
+                )
+            }
+
+            fn drain(&mut self) -> Vec<(HighTopic, String)> {
+                std::iter::from_fn(|| self.next(true, true)).collect()
+            }
+
+            async fn enqueue(&self, topic: HighTopic, message: String) {
+                let sender = match topic {
+                    HighTopic::ConsensusSafety => &self.safety_tx,
+                    HighTopic::Control => &self.control_tx,
+                    HighTopic::Consensus => &self.consensus_tx,
+                    HighTopic::ConsensusPayload => &self.payload_tx,
+                    HighTopic::ConsensusChunk => &self.chunk_tx,
+                };
+                sender.send(message).await.expect("queue high fixture item");
+            }
+        }
+
+        struct LowQueueFixture {
+            _block_tx: post_channel::Sender<&'static str>,
+            tx_tx: post_channel::Sender<&'static str>,
+            peer_tx: post_channel::Sender<&'static str>,
+            _health_tx: post_channel::Sender<&'static str>,
+            _other_tx: post_channel::Sender<&'static str>,
+            block_rx: post_channel::Receiver<&'static str>,
+            tx_rx: post_channel::Receiver<&'static str>,
+            peer_rx: post_channel::Receiver<&'static str>,
+            health_rx: post_channel::Receiver<&'static str>,
+            other_rx: post_channel::Receiver<&'static str>,
+            rank: u8,
+        }
+
+        impl LowQueueFixture {
+            fn new(capacity: usize) -> Self {
+                let (_block_tx, block_rx) = post_channel::channel(capacity);
+                let (tx_tx, tx_rx) = post_channel::channel(capacity);
+                let (peer_tx, peer_rx) = post_channel::channel(capacity);
+                let (_health_tx, health_rx) = post_channel::channel(capacity);
+                let (_other_tx, other_rx) = post_channel::channel(capacity);
+                Self {
+                    _block_tx,
+                    tx_tx,
+                    peer_tx,
+                    _health_tx,
+                    _other_tx,
+                    block_rx,
+                    tx_rx,
+                    peer_rx,
+                    health_rx,
+                    other_rx,
+                    rank: 0,
+                }
+            }
+
+            async fn recv(&mut self) -> Option<(LowTopic, &'static str)> {
+                recv_low_rr(
+                    &mut self.rank,
+                    &mut self.block_rx,
+                    &mut self.tx_rx,
+                    &mut self.peer_rx,
+                    &mut self.health_rx,
+                    &mut self.other_rx,
+                )
+                .await
+            }
+
+            fn after_high(&mut self, high_budget: &mut u8) -> Option<(LowTopic, &'static str)> {
+                maybe_take_low_after_hi(
+                    high_budget,
+                    &mut self.rank,
+                    &mut self.block_rx,
+                    &mut self.tx_rx,
+                    &mut self.peer_rx,
+                    &mut self.health_rx,
+                    &mut self.other_rx,
+                )
+            }
+        }
+
         #[tokio::test(flavor = "current_thread")]
         async fn connected_outbound_lease_spans_channel_queue_batch_and_flush() {
             let message = RoutedMsg::Consensus(7);
             let charge = routed_post_charge(&message);
             let budgets = OutboundPostByteBudgets::new(charge, charge, 0, 1)
                 .expect("test aggregate geometry must fit");
-            let (handle, mut receivers) =
-                test_outbound_mailbox_with_budgets::<RoutedMsg>(2, &budgets);
+            let (handle, mut receivers) = test_outbound_mailbox_with_budgets(2, &budgets);
 
             handle
                 .post(message)
@@ -10345,17 +10096,7 @@ mod run {
             let (message, lease) = retained.into_parts();
             assert_eq!(budgets.retained_high_total(), charge);
 
-            let stats = Arc::new(Mutex::new(WriteStats::default()));
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[71u8; 32])
-                    .expect("valid key length");
-            let mut sender = MessageSender::new(
-                Box::new(TrackingWrite {
-                    stats: Arc::clone(&stats),
-                }),
-                cryptographer,
-                1024,
-            );
+            let (mut sender, stats) = tracking_sender(71, 1024);
             sender
                 .prepare_owned_or_defer(&Message::Data(message), Priority::High, lease)
                 .expect("channel ownership must transfer into the encrypted sender");
@@ -10375,10 +10116,7 @@ mod run {
                 .high
                 .try_reserve(charge, false)
                 .expect("exact-boundary ordinary reservation must fit");
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[72u8; 32])
-                    .expect("valid key length");
-            let mut sender = MessageSender::new(Box::new(PendingWrite), cryptographer, 1024);
+            let mut sender = test_write_sender(72, TestWrite::Pending, 1024);
             sender
                 .prepare_owned_or_defer(&Message::Data(message), Priority::High, lease)
                 .expect("owned message must enter the sender");
@@ -10404,8 +10142,7 @@ mod run {
             let charge = routed_post_charge(&message);
             let budgets = OutboundPostByteBudgets::new(charge, charge, 0, 1)
                 .expect("test aggregate geometry must fit");
-            let (handle, mut receivers) =
-                test_outbound_mailbox_with_budgets::<RoutedMsg>(1, &budgets);
+            let (handle, mut receivers) = test_outbound_mailbox_with_budgets(1, &budgets);
             let mut flush = handle
                 .post_recover_with_flush_ack(message)
                 .unwrap_or_else(|error| {
@@ -10426,17 +10163,7 @@ mod run {
                 .await
                 .expect("admitted post remains in the consensus channel");
             let (message, ownership) = retained.into_parts();
-            let stats = Arc::new(Mutex::new(WriteStats::default()));
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[73u8; 32])
-                    .expect("valid key length");
-            let mut sender = MessageSender::new(
-                Box::new(TrackingWrite {
-                    stats: Arc::clone(&stats),
-                }),
-                cryptographer,
-                1024,
-            );
+            let (mut sender, stats) = tracking_sender(73, 1024);
             sender
                 .prepare_owned_or_defer(&Message::Data(message), Priority::High, ownership)
                 .expect("peer writer must accept retained ownership");
@@ -10462,14 +10189,8 @@ mod run {
                 .expect("test message must fit its exact owner");
             let (flush_sender, mut flush) = oneshot::channel();
             let ownership = OutboundPostOwnership::new(lease, Some(flush_sender));
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[74u8; 32])
-                    .expect("valid key length");
-            let mut sender = MessageSender::new(
-                Box::new(PartialThenErrorWrite { wrote_once: false }),
-                cryptographer,
-                1024,
-            );
+            let mut sender =
+                test_write_sender(74, TestWrite::PartialThenError { wrote_once: false }, 1024);
             sender
                 .prepare_owned_or_defer(&Message::Data(message), Priority::High, ownership)
                 .expect("owned message must enter the sender");
@@ -10505,9 +10226,9 @@ mod run {
             let key_pair = iroha_crypto::KeyPair::random();
             let peer_id = PeerId::from(key_pair.public_key().clone());
             let (original, mut original_receivers) =
-                test_outbound_mailbox_for_peer::<RoutedMsg>(1, &budgets, &peer_id);
+                test_outbound_mailbox_for_peer(1, &budgets, &peer_id);
             let (replacement, mut replacement_receivers) =
-                test_outbound_mailbox_for_peer::<RoutedMsg>(1, &budgets, &peer_id);
+                test_outbound_mailbox_for_peer(1, &budgets, &peer_id);
 
             // The actor retains the semantic item until its writer confirms a
             // flush. This clone is the exact retry it owns across replacement.
@@ -10528,15 +10249,12 @@ mod run {
             let (original_message, original_ownership) = retained.into_parts();
             let original_wire = Arc::new(Mutex::new(Vec::new()));
             let original_flushes = Arc::new(Mutex::new(0));
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[76u8; 32])
-                    .expect("valid key length");
-            let mut original_sender = MessageSender::new(
-                Box::new(PendingFirstFlushWrite {
+            let mut original_sender = test_write_sender(
+                76,
+                TestWrite::PendingFirstFlush {
                     buffer: Arc::clone(&original_wire),
                     flushes: Arc::clone(&original_flushes),
-                }),
-                cryptographer,
+                },
                 1024,
             );
             original_sender
@@ -10599,14 +10317,9 @@ mod run {
             let (replacement_message, replacement_ownership) = retained.into_parts();
             assert_eq!(replacement_message, RoutedMsg::Consensus(12));
             let replacement_wire = Arc::new(Mutex::new(Vec::new()));
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[77u8; 32])
-                    .expect("valid key length");
-            let mut replacement_sender = MessageSender::new(
-                Box::new(CollectingWrite {
-                    buffer: Arc::clone(&replacement_wire),
-                }),
-                cryptographer,
+            let mut replacement_sender = test_write_sender(
+                77,
+                TestWrite::Collecting(Arc::clone(&replacement_wire)),
                 1024,
             );
             replacement_sender
@@ -10654,15 +10367,12 @@ mod run {
             );
             let buffer = Arc::new(Mutex::new(Vec::new()));
             let flushes = Arc::new(Mutex::new(0));
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[75u8; 32])
-                    .expect("valid key length");
-            let mut sender = MessageSender::new(
-                Box::new(PendingFirstFlushWrite {
+            let mut sender = test_write_sender(
+                75,
+                TestWrite::PendingFirstFlush {
                     buffer: Arc::clone(&buffer),
                     flushes: Arc::clone(&flushes),
-                }),
-                cryptographer,
+                },
                 1024,
             );
             sender
@@ -10743,8 +10453,7 @@ mod run {
                 })
                 .collect::<Vec<_>>();
             for peer_id in &peer_ids {
-                let (handle, receiver) =
-                    test_outbound_mailbox_for_peer::<RoutedMsg>(2, &budgets, peer_id);
+                let (handle, receiver) = test_outbound_mailbox_for_peer(2, &budgets, peer_id);
                 handles.push(handle);
                 receivers.push(receiver);
             }
@@ -10782,7 +10491,7 @@ mod run {
             );
 
             let (replacement, _replacement_receivers) =
-                test_outbound_mailbox_for_peer::<RoutedMsg>(2, &budgets, &peer_ids[ORDINARY_PEERS]);
+                test_outbound_mailbox_for_peer(2, &budgets, &peer_ids[ORDINARY_PEERS]);
             assert_eq!(
                 replacement.post(high_other.clone()),
                 Err(handles::PostError::Full),
@@ -10912,14 +10621,7 @@ mod run {
 
         #[tokio::test(flavor = "current_thread")]
         async fn message_sender_flushes_after_send() {
-            let stats = Arc::new(Mutex::new(WriteStats::default()));
-            let writer = TrackingWrite {
-                stats: stats.clone(),
-            };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[1u8; 32])
-                    .expect("valid key length");
-            let mut sender = MessageSender::new(Box::new(writer), cryptographer, 1024);
+            let (mut sender, stats) = tracking_sender(1, 1024);
 
             sender
                 .prepare_message(&Message::Data(Dummy), Priority::High)
@@ -10935,10 +10637,7 @@ mod run {
 
         #[tokio::test(flavor = "current_thread")]
         async fn message_sender_rejects_zero_byte_write() {
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[31u8; 32])
-                    .expect("valid key length");
-            let mut sender = MessageSender::new(Box::new(ZeroWrite), cryptographer, 1024);
+            let mut sender = test_write_sender(31, TestWrite::Zero, 1024);
 
             sender
                 .prepare_message(&Message::Data(Dummy), Priority::High)
@@ -10952,14 +10651,8 @@ mod run {
 
         #[test]
         fn message_sender_rejects_high_frame_queue_overflow() {
-            let stats = Arc::new(Mutex::new(WriteStats::default()));
-            let writer = TrackingWrite { stats };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[19u8; 32])
-                    .expect("valid key length");
             let limits = OutboundFrameQueueLimits::new(1_048_576, 1_048_576, 1, 16);
-            let mut sender =
-                MessageSender::with_limits(Box::new(writer), cryptographer, 1024, limits);
+            let mut sender = RoutedSenderFixture::with_queue_limits(19, 1024, limits).sender;
 
             sender
                 .prepare_message(&Message::Data(RoutedMsg::Consensus(1)), Priority::High)
@@ -10983,111 +10676,59 @@ mod run {
 
         #[tokio::test(flavor = "current_thread")]
         async fn outbound_backpressure_defers_full_consensus_pool_without_loss() {
-            let buffer = Arc::new(Mutex::new(Vec::new()));
-            let writer = CollectingWrite {
-                buffer: Arc::clone(&buffer),
-            };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[41u8; 32])
-                    .expect("valid key length");
-            let reader_cryptographer = cryptographer.clone();
             let limits = OutboundFrameQueueLimits::new(1_048_576, 1_048_576, 1, 16);
-            let mut sender =
-                MessageSender::with_limits(Box::new(writer), cryptographer, 1024, limits);
+            let mut fixture = RoutedSenderFixture::with_queue_limits(41, 1024, limits);
 
-            sender
-                .prepare_or_defer(&Message::Data(RoutedMsg::Consensus(1)), Priority::High)
-                .expect("first consensus frame fits");
-            sender
-                .prepare_or_defer(&Message::Data(RoutedMsg::Consensus(2)), Priority::High)
-                .expect("second consensus frame transfers to bounded deferred ownership");
+            fixture.defer_high(RoutedMsg::Consensus(1));
+            fixture.defer_high(RoutedMsg::Consensus(2));
 
-            assert!(sender.deferred_high.is_some());
-            assert!(!sender.can_prepare(Priority::High, Some(HighBatchClass::Consensus)));
-            while sender.ready() {
-                sender.send().await.expect("service bounded backlog");
-            }
+            assert!(fixture.sender.deferred_high.is_some());
+            assert!(
+                !fixture
+                    .sender
+                    .can_prepare(Priority::High, Some(HighBatchClass::Consensus))
+            );
+            fixture.flush("service bounded backlog").await;
 
-            let data = {
-                let buffer = buffer.lock().expect("buffer lock");
-                Bytes::from(buffer.clone())
-            };
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead { data, pos: 0 });
-            let mut reader: MessageReader<ChaCha20Poly1305, Message<RoutedMsg>> =
-                MessageReader::new(read, reader_cryptographer, 1024);
-            let mut delivered = Vec::new();
-            while let Some((message, _, _)) = reader.read_message().await.expect("decode message") {
-                match message {
-                    Message::Data(RoutedMsg::Consensus(id)) => delivered.push(id),
-                    other => panic!("expected consensus message, got {other:?}"),
-                }
-            }
-            assert_eq!(delivered, vec![1, 2]);
+            assert_eq!(
+                fixture.decode_data("decode message").await,
+                [RoutedMsg::Consensus(1), RoutedMsg::Consensus(2)]
+            );
         }
 
         #[tokio::test(flavor = "current_thread")]
         async fn outbound_backpressure_preserves_consensus_safety_ownership_under_shared_cap() {
-            let buffer = Arc::new(Mutex::new(Vec::new()));
-            let writer = CollectingWrite {
-                buffer: Arc::clone(&buffer),
-            };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[42u8; 32])
-                    .expect("valid key length");
-            let reader_cryptographer = cryptographer.clone();
             let limits = OutboundFrameQueueLimits::new(1_048_576, 1_048_576, 1, 16);
-            let mut sender =
-                MessageSender::with_limits(Box::new(writer), cryptographer, 1024, limits);
+            let mut fixture = RoutedSenderFixture::with_queue_limits(42, 1024, limits);
 
-            sender
-                .prepare_or_defer(&Message::Data(RoutedMsg::Consensus(1)), Priority::High)
-                .expect("first ordinary consensus frame fills its pool");
-            sender
-                .prepare_or_defer(&Message::Data(RoutedMsg::TxGossip(7)), Priority::High)
-                .expect("retain a non-isolated ordinary plaintext batch");
-            sender
-                .prepare_or_defer(&Message::Data(RoutedMsg::Consensus(2)), Priority::High)
-                .expect("second ordinary consensus frame is deferred");
-            assert!(sender.deferred_high.is_some());
-            assert!(sender.can_prepare(Priority::High, Some(HighBatchClass::ConsensusSafety)));
-            sender
-                .prepare_or_defer(
-                    &Message::Data(RoutedMsg::ConsensusSafety(9)),
-                    Priority::High,
-                )
-                .expect("dedicated safety ownership remains admissible");
+            fixture.defer_high(RoutedMsg::Consensus(1));
+            fixture.defer_high(RoutedMsg::TxGossip(7));
+            fixture.defer_high(RoutedMsg::Consensus(2));
+            assert!(fixture.sender.deferred_high.is_some());
+            assert!(
+                fixture
+                    .sender
+                    .can_prepare(Priority::High, Some(HighBatchClass::ConsensusSafety))
+            );
+            fixture.defer_high(RoutedMsg::ConsensusSafety(9));
             assert_eq!(
-                sender.queue_high_consensus_safety.len(),
+                fixture.sender.queue_high_consensus_safety.len(),
                 0,
                 "the aggregate encrypted-frame cap must not double for safety"
             );
             assert!(
-                sender.deferred_safety.is_some(),
+                fixture.sender.deferred_safety.is_some(),
                 "safety retains its independent plaintext retry witness"
             );
-            assert_eq!(sender.queued_high_frames + sender.queued_safety_frames, 1);
-
-            while sender.ready() {
-                sender.send().await.expect("service bounded backlog");
-            }
-
-            let data = {
-                let buffer = buffer.lock().expect("buffer lock");
-                Bytes::from(buffer.clone())
-            };
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead { data, pos: 0 });
-            let mut reader: MessageReader<ChaCha20Poly1305, Message<RoutedMsg>> =
-                MessageReader::new(read, reader_cryptographer, 1024);
-            let mut delivered = Vec::new();
-            while let Some((message, _, _)) = reader.read_message().await.expect("decode message") {
-                match message {
-                    Message::Data(message) => delivered.push(message),
-                    other => panic!("expected data message, got {other:?}"),
-                }
-            }
             assert_eq!(
-                delivered,
-                vec![
+                fixture.sender.queued_high_frames + fixture.sender.queued_safety_frames,
+                1
+            );
+
+            fixture.flush("service bounded backlog").await;
+            assert_eq!(
+                fixture.decode_data("decode message").await,
+                [
                     RoutedMsg::Consensus(1),
                     RoutedMsg::ConsensusSafety(9),
                     RoutedMsg::TxGossip(7),
@@ -11098,66 +10739,31 @@ mod run {
 
         #[tokio::test(flavor = "current_thread")]
         async fn outbound_backpressure_drains_encrypted_before_plaintext_retry() {
-            let buffer = Arc::new(Mutex::new(Vec::new()));
-            let writer = CollectingWrite {
-                buffer: Arc::clone(&buffer),
-            };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[43u8; 32])
-                    .expect("valid key length");
-            let reader_cryptographer = cryptographer.clone();
             let limits = OutboundFrameQueueLimits::new(1_048_576, 1_048_576, 1, 16);
-            let mut sender =
-                MessageSender::with_limits(Box::new(writer), cryptographer, 1024, limits);
+            let mut fixture = RoutedSenderFixture::with_queue_limits(43, 1024, limits);
 
-            sender
-                .prepare_message(&Message::Data(RoutedMsg::Consensus(1)), Priority::High)
-                .expect("fill encrypted high pool");
-            sender
-                .prepare_message(&Message::Data(RoutedMsg::TxGossip(2)), Priority::High)
-                .expect("retain a later plaintext batch");
+            fixture.prepare_high(RoutedMsg::Consensus(1));
+            fixture.prepare_high(RoutedMsg::TxGossip(2));
 
-            while sender.ready() {
-                sender
-                    .send()
-                    .await
-                    .expect("queue pressure must drive writes, not disconnects");
-            }
-
-            let data = {
-                let buffer = buffer.lock().expect("buffer lock");
-                Bytes::from(buffer.clone())
-            };
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead { data, pos: 0 });
-            let mut reader: MessageReader<ChaCha20Poly1305, Message<RoutedMsg>> =
-                MessageReader::new(read, reader_cryptographer, 1024);
-            let mut delivered = Vec::new();
-            while let Some((message, _, _)) = reader.read_message().await.expect("decode message") {
-                match message {
-                    Message::Data(message) => delivered.push(message),
-                    other => panic!("expected data message, got {other:?}"),
-                }
-            }
+            fixture
+                .flush("queue pressure must drive writes, not disconnects")
+                .await;
             assert_eq!(
-                delivered,
-                vec![RoutedMsg::Consensus(1), RoutedMsg::TxGossip(2)]
+                fixture.decode_data("decode message").await,
+                [RoutedMsg::Consensus(1), RoutedMsg::TxGossip(2)]
             );
         }
 
         #[tokio::test(flavor = "current_thread")]
         async fn outbound_backpressure_polls_hi_while_preferred_low_writer_is_stalled() {
             let high_buffer = Arc::new(Mutex::new(Vec::new()));
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[45u8; 32])
-                    .expect("valid key length");
+            let cryptographer = test_cryptographer(45);
             let mut high = MessageSender::new(
-                Box::new(CollectingWrite {
-                    buffer: Arc::clone(&high_buffer),
-                }),
+                Box::new(TestWrite::Collecting(Arc::clone(&high_buffer))),
                 cryptographer.clone(),
                 1024,
             );
-            let mut low = MessageSender::new(Box::new(PendingWrite), cryptographer, 1024);
+            let mut low = MessageSender::new(Box::new(TestWrite::Pending), cryptographer, 1024);
             high.prepare_message(
                 &Message::Data(RoutedMsg::ConsensusSafety(1)),
                 Priority::High,
@@ -11185,33 +10791,13 @@ mod run {
 
         #[tokio::test(flavor = "current_thread")]
         async fn outbound_backpressure_io_arbiter_reads_when_preferred_write_is_stalled() {
-            let inbound_buffer = Arc::new(Mutex::new(Vec::new()));
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[47u8; 32])
-                    .expect("valid key length");
-            let mut remote_sender = MessageSender::new(
-                Box::new(CollectingWrite {
-                    buffer: Arc::clone(&inbound_buffer),
-                }),
-                cryptographer.clone(),
-                1024,
-            );
-            remote_sender
-                .prepare_message(
-                    &Message::Data(RoutedMsg::ConsensusSafety(9)),
-                    Priority::High,
-                )
-                .expect("queue remote safety frame");
-            while remote_sender.ready() {
-                remote_sender.send().await.expect("write remote frame");
-            }
-            let data = Bytes::from(inbound_buffer.lock().expect("buffer lock").clone());
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead { data, pos: 0 });
-            let mut high_reader: MessageReader<ChaCha20Poly1305, Message<RoutedMsg>> =
-                MessageReader::new(read, cryptographer.clone(), 1024);
+            let mut remote = RoutedSenderFixture::new(47, 1024);
+            remote.prepare_high(RoutedMsg::ConsensusSafety(9));
+            remote.flush("write remote frame").await;
+            let mut high_reader = remote.reader();
 
             let mut stalled_sender =
-                MessageSender::new(Box::new(PendingWrite), cryptographer, 1024);
+                MessageSender::new(Box::new(TestWrite::Pending), test_cryptographer(47), 1024);
             stalled_sender
                 .prepare_message(&Message::Data(RoutedMsg::Consensus(1)), Priority::High)
                 .expect("queue locally stalled frame");
@@ -11246,45 +10832,19 @@ mod run {
 
         #[tokio::test(flavor = "current_thread")]
         async fn outbound_backpressure_direct_post_burst_cannot_starve_stream_io() {
-            let inbound_buffer = Arc::new(Mutex::new(Vec::new()));
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[49u8; 32])
-                    .expect("valid key length");
-            let mut remote_sender = MessageSender::new(
-                Box::new(CollectingWrite {
-                    buffer: Arc::clone(&inbound_buffer),
-                }),
-                cryptographer.clone(),
-                1024,
-            );
-            remote_sender
-                .prepare_message(
-                    &Message::Data(RoutedMsg::ConsensusSafety(11)),
-                    Priority::High,
-                )
-                .expect("queue remote safety frame");
-            while remote_sender.ready() {
-                remote_sender.send().await.expect("write remote frame");
-            }
+            let mut remote = RoutedSenderFixture::new(49, 1024);
+            remote.prepare_high(RoutedMsg::ConsensusSafety(11));
+            remote.flush("write remote frame").await;
 
-            let data = Bytes::from(inbound_buffer.lock().expect("buffer lock").clone());
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead { data, pos: 0 });
-            let mut high_reader: MessageReader<ChaCha20Poly1305, Message<RoutedMsg>> =
-                MessageReader::new(read, cryptographer.clone(), 1024);
-            let mut idle_sender = MessageSender::new(
-                Box::new(CollectingWrite {
-                    buffer: Arc::new(Mutex::new(Vec::new())),
-                }),
-                cryptographer,
-                1024,
-            );
+            let mut high_reader = remote.reader();
+            let mut idle_sender = make_sender(1024);
 
             let mut direct_post_budget = DIRECT_POST_BURST_MAX;
             let mut direct_posts = 0u8;
             let selected = loop {
-                enum Turn<T> {
+                enum Turn {
                     DirectPost,
-                    Stream(PeerStreamIo<T>),
+                    Stream(PeerStreamIo<Message<RoutedMsg>>),
                     Reopen,
                 }
 
@@ -11335,16 +10895,12 @@ mod run {
 
         #[tokio::test(flavor = "current_thread")]
         async fn outbound_backpressure_exhausted_budget_reopens_before_ready_datagram() {
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[50u8; 32])
-                    .expect("valid key length");
+            let cryptographer = test_cryptographer(50);
             let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(PendingRead);
             let mut high_reader: MessageReader<ChaCha20Poly1305, Message<RoutedMsg>> =
                 MessageReader::new(read, cryptographer.clone(), 1024);
             let mut idle_sender = MessageSender::new(
-                Box::new(CollectingWrite {
-                    buffer: Arc::new(Mutex::new(Vec::new())),
-                }),
+                Box::new(TestWrite::Collecting(Arc::new(Mutex::new(Vec::new())))),
                 cryptographer,
                 1024,
             );
@@ -11400,20 +10956,14 @@ mod run {
         async fn outbound_backpressure_io_arbiter_alternates_ready_read_streams() {
             let high_buffer = Arc::new(Mutex::new(Vec::new()));
             let low_buffer = Arc::new(Mutex::new(Vec::new()));
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[48u8; 32])
-                    .expect("valid key length");
+            let cryptographer = test_cryptographer(48);
             let mut high_remote = MessageSender::new(
-                Box::new(CollectingWrite {
-                    buffer: Arc::clone(&high_buffer),
-                }),
+                Box::new(TestWrite::Collecting(Arc::clone(&high_buffer))),
                 cryptographer.clone(),
                 1024,
             );
             let mut low_remote = MessageSender::new(
-                Box::new(CollectingWrite {
-                    buffer: Arc::clone(&low_buffer),
-                }),
+                Box::new(TestWrite::Collecting(Arc::clone(&low_buffer))),
                 cryptographer.clone(),
                 1024,
             );
@@ -11433,22 +10983,16 @@ mod run {
                 low_remote.send().await.expect("write low frame");
             }
 
-            let high_read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead {
-                data: Bytes::from(high_buffer.lock().expect("buffer lock").clone()),
-                pos: 0,
-            });
-            let low_read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead {
-                data: Bytes::from(low_buffer.lock().expect("buffer lock").clone()),
-                pos: 0,
-            });
+            let high_read = fake_read(Bytes::from(
+                high_buffer.lock().expect("buffer lock").clone(),
+            ));
+            let low_read = fake_read(Bytes::from(low_buffer.lock().expect("buffer lock").clone()));
             let mut high_reader: MessageReader<ChaCha20Poly1305, Message<RoutedMsg>> =
                 MessageReader::new(high_read, cryptographer.clone(), 1024);
             let mut low_reader: MessageReader<ChaCha20Poly1305, Message<RoutedMsg>> =
                 MessageReader::new(low_read, cryptographer.clone(), 1024);
             let mut idle_sender = MessageSender::new(
-                Box::new(CollectingWrite {
-                    buffer: Arc::new(Mutex::new(Vec::new())),
-                }),
+                Box::new(TestWrite::Collecting(Arc::new(Mutex::new(Vec::new())))),
                 cryptographer,
                 1024,
             );
@@ -11496,15 +11040,12 @@ mod run {
         async fn outbound_backpressure_flush_cancellation_retains_batch_without_rewrite() {
             let buffer = Arc::new(Mutex::new(Vec::new()));
             let flushes = Arc::new(Mutex::new(0usize));
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[46u8; 32])
-                    .expect("valid key length");
-            let mut sender = MessageSender::new(
-                Box::new(PendingFirstFlushWrite {
+            let mut sender = test_write_sender(
+                46,
+                TestWrite::PendingFirstFlush {
                     buffer: Arc::clone(&buffer),
                     flushes: Arc::clone(&flushes),
-                }),
-                cryptographer,
+                },
                 1024,
             );
             sender
@@ -11532,14 +11073,8 @@ mod run {
 
         #[test]
         fn outbound_backpressure_rejects_frame_that_cannot_fit_empty_pool() {
-            let stats = Arc::new(Mutex::new(WriteStats::default()));
-            let writer = TrackingWrite { stats };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[44u8; 32])
-                    .expect("valid key length");
             let limits = OutboundFrameQueueLimits::new(1, 1, 1, 1);
-            let mut sender =
-                MessageSender::with_limits(Box::new(writer), cryptographer, 1024, limits);
+            let mut sender = RoutedSenderFixture::with_queue_limits(44, 1024, limits).sender;
 
             let error = sender
                 .prepare_or_defer(&Message::Data(RoutedMsg::Consensus(1)), Priority::High)
@@ -11623,9 +11158,7 @@ mod run {
             let charge = crate::frame_queue_charge(plaintext.len())
                 .expect("test stream-frame charge fits usize");
 
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[47u8; 32])
-                    .expect("valid key length");
+            let cryptographer = test_cryptographer(47);
             let limits = OutboundFrameQueueLimits::new(charge, charge, 1, 1);
             let mut sender = MessageSender::with_limits(
                 Box::new(tokio::io::sink()),
@@ -11638,9 +11171,7 @@ mod run {
                 .expect("one exactly charged frame fits an empty queue");
             assert_eq!(sender.queued_high_bytes, charge);
 
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[48u8; 32])
-                    .expect("valid key length");
+            let cryptographer = test_cryptographer(48);
             let limits = OutboundFrameQueueLimits::new(charge - 1, charge, 1, 1);
             let mut undersized = MessageSender::with_limits(
                 Box::new(tokio::io::sink()),
@@ -11660,14 +11191,8 @@ mod run {
 
         #[test]
         fn hostile_control_frames_cannot_consume_safety_deferred_ownership_or_double_cap() {
-            let stats = Arc::new(Mutex::new(WriteStats::default()));
-            let writer = TrackingWrite { stats };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[29u8; 32])
-                    .expect("valid key length");
             let limits = OutboundFrameQueueLimits::new(1_048_576, 1_048_576, 1, 16);
-            let mut sender =
-                MessageSender::with_limits(Box::new(writer), cryptographer, 1024, limits);
+            let mut sender = RoutedSenderFixture::with_queue_limits(29, 1024, limits).sender;
 
             sender
                 .prepare_message(&Message::Data(RoutedMsg::Control(1)), Priority::High)
@@ -11706,46 +11231,16 @@ mod run {
 
         #[test]
         fn encrypted_safety_burst_yields_to_high_other_frame() {
-            let stats = Arc::new(Mutex::new(WriteStats::default()));
-            let writer = TrackingWrite { stats };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[31u8; 32])
-                    .expect("valid key length");
-            let mut sender = MessageSender::new(Box::new(writer), cryptographer, 1024);
-
-            for tag in 0..=MessageSender::<ChaCha20Poly1305>::MAX_BATCH_SAFETY_BURST {
-                sender
-                    .prepare_message(
-                        &Message::Data(RoutedMsg::ConsensusSafety(
-                            u8::try_from(tag).expect("test tag fits in u8"),
-                        )),
-                        Priority::High,
-                    )
-                    .expect("queue safety frame");
-            }
-            sender
-                .prepare_message(&Message::Data(RoutedMsg::TxGossip(0xF0)), Priority::High)
-                .expect("queue high other frame");
-            sender
-                .flush_plain_high()
-                .expect("flush high other plaintext");
-
-            let mut served = Vec::new();
-            while let Some(class) = sender.next_high_batch_class() {
-                sender
-                    .pop_high_frame(class)
-                    .expect("selected class must contain a frame");
-                sender.note_high_batch_sent(class);
-                served.push(class);
-            }
+            let burst = MessageSender::<ChaCha20Poly1305>::MAX_BATCH_SAFETY_BURST;
+            let served = high_fairness_sequence(31, true, burst, 0xF0);
 
             assert_eq!(
-                &served[..MessageSender::<ChaCha20Poly1305>::MAX_BATCH_SAFETY_BURST],
+                &served[..burst],
                 &[HighBatchClass::ConsensusSafety;
                     MessageSender::<ChaCha20Poly1305>::MAX_BATCH_SAFETY_BURST]
             );
             assert_eq!(
-                served[MessageSender::<ChaCha20Poly1305>::MAX_BATCH_SAFETY_BURST],
+                served[burst],
                 HighBatchClass::Other,
                 "the bounded safety burst must give high other traffic a turn"
             );
@@ -11754,40 +11249,11 @@ mod run {
 
         #[test]
         fn sustained_consensus_frames_cannot_starve_high_other() {
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[32u8; 32])
-                    .expect("valid key length");
-            let mut sender = MessageSender::new(Box::new(tokio::io::sink()), cryptographer, 1024);
-
-            for tag in 0..=MessageSender::<ChaCha20Poly1305>::MAX_BATCH_NON_OTHER_BURST {
-                sender
-                    .prepare_message(
-                        &Message::Data(RoutedMsg::Consensus(
-                            u8::try_from(tag).expect("test tag fits in u8"),
-                        )),
-                        Priority::High,
-                    )
-                    .expect("queue consensus frame");
-                sender.flush_plain_high().expect("flush consensus frame");
-            }
-            sender
-                .prepare_message(&Message::Data(RoutedMsg::TxGossip(0xF1)), Priority::High)
-                .expect("queue high other frame");
-            sender
-                .flush_plain_high()
-                .expect("flush high other plaintext");
-
-            let mut served = Vec::new();
-            while let Some(class) = sender.next_high_batch_class() {
-                sender
-                    .pop_high_frame(class)
-                    .expect("selected class must contain a frame");
-                sender.note_high_batch_sent(class);
-                served.push(class);
-            }
+            let burst = MessageSender::<ChaCha20Poly1305>::MAX_BATCH_NON_OTHER_BURST;
+            let served = high_fairness_sequence(32, false, burst, 0xF1);
 
             assert_eq!(
-                served[MessageSender::<ChaCha20Poly1305>::MAX_BATCH_NON_OTHER_BURST],
+                served[burst],
                 HighBatchClass::Other,
                 "every admitted high class must have a finite service rank"
             );
@@ -11799,15 +11265,7 @@ mod run {
             const MAX_FRAME_BYTES: usize = 128 * 1024;
             const LARGE_PLAINTEXT_BYTES: usize = 70 * 1024;
 
-            let buffer = Arc::new(Mutex::new(Vec::new()));
-            let writer = CollectingWrite {
-                buffer: Arc::clone(&buffer),
-            };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[33u8; 32])
-                    .expect("valid key length");
-            let reader_cryptographer = cryptographer.clone();
-            let mut sender = MessageSender::new(Box::new(writer), cryptographer, MAX_FRAME_BYTES);
+            let (mut sender, buffer, reader_cryptographer) = collecting_sender(33, MAX_FRAME_BYTES);
 
             for marker in 1_u8..=5 {
                 sender
@@ -11821,15 +11279,10 @@ mod run {
                 .prepare_message(&Message::Data(Blob(vec![0xF0])), Priority::Low)
                 .expect("queue one low frame");
 
-            while sender.ready() {
-                sender.send().await.expect("send queued frame");
-            }
+            send_all(&mut sender, "send queued frame").await;
 
-            let data = {
-                let buffer = buffer.lock().expect("buffer lock");
-                Bytes::from(buffer.clone())
-            };
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead { data, pos: 0 });
+            let data = collected_bytes(&buffer);
+            let read = fake_read(data);
             let mut reader: MessageReader<ChaCha20Poly1305, Message<Blob>> =
                 MessageReader::new(read, reader_cryptographer, MAX_FRAME_BYTES);
             let mut delivered = Vec::new();
@@ -11848,41 +11301,22 @@ mod run {
         }
 
         #[tokio::test(flavor = "current_thread")]
-        async fn message_sender_reuses_frame_buffers() {
-            let stats = Arc::new(Mutex::new(WriteStats::default()));
-            let writer = TrackingWrite { stats };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[7u8; 32])
-                    .expect("valid key length");
-            let mut sender = MessageSender::new(Box::new(writer), cryptographer, 1024);
+        async fn message_sender_frame_pool_reuses_bounds_and_drops_buffers() {
+            let mut sender = sink_sender(7, 1024);
 
             sender
                 .prepare_message(&Message::Data(Dummy), Priority::High)
                 .expect("prepare first message");
-            while sender.ready() {
-                sender.send().await.expect("send");
-            }
+            send_all(&mut sender, "send").await;
             assert_eq!(sender.frame_pool.len(), 1, "expected one pooled frame");
 
             sender
                 .prepare_message(&Message::Data(Dummy), Priority::High)
                 .expect("prepare second message");
-            while sender.ready() {
-                sender.send().await.expect("send");
-            }
+            send_all(&mut sender, "send").await;
             assert_eq!(sender.frame_pool.len(), 1, "expected pooled frame reuse");
-        }
 
-        #[test]
-        fn message_sender_bounds_aggregate_frame_pool_capacity() {
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[7u8; 32])
-                    .expect("valid key length");
-            let mut sender = MessageSender::new(
-                Box::new(tokio::io::sink()),
-                cryptographer,
-                MAX_RETAINED_MESSAGE_BUFFER_CAP,
-            );
+            let mut sender = sink_sender(7, MAX_RETAINED_MESSAGE_BUFFER_CAP);
             let aggregate_cap = sender.retained_frame_buffer_cap();
             let candidate_capacity = aggregate_cap / 2 + 1;
 
@@ -11898,28 +11332,14 @@ mod run {
                 1,
                 "count-only pooling would retain many half-capacity frames"
             );
-        }
 
-        #[tokio::test(flavor = "current_thread")]
-        async fn message_sender_drops_oversized_idle_frame_buffers() {
-            let stats = Arc::new(Mutex::new(WriteStats::default()));
-            let writer = TrackingWrite { stats };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[8u8; 32])
-                    .expect("valid key length");
-            let mut sender = MessageSender::new(
-                Box::new(writer),
-                cryptographer,
-                MAX_RETAINED_MESSAGE_BUFFER_CAP * 2,
-            );
+            let mut sender = sink_sender(8, MAX_RETAINED_MESSAGE_BUFFER_CAP * 2);
             let payload = Blob(vec![3u8; MAX_RETAINED_MESSAGE_BUFFER_CAP + 64 * 1024]);
 
             sender
                 .prepare_message(&Message::Data(payload), Priority::High)
                 .expect("prepare oversized-but-valid message");
-            while sender.ready() {
-                sender.send().await.expect("send");
-            }
+            send_all(&mut sender, "send").await;
 
             assert!(
                 sender.frame_pool.is_empty(),
@@ -11941,15 +11361,7 @@ mod run {
 
         #[tokio::test(flavor = "current_thread")]
         async fn message_sender_prioritizes_high_frames() {
-            let buffer = Arc::new(Mutex::new(Vec::new()));
-            let writer = CollectingWrite {
-                buffer: Arc::clone(&buffer),
-            };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[9u8; 32])
-                    .expect("valid key length");
-            let reader_cryptographer = cryptographer.clone();
-            let mut sender = MessageSender::new(Box::new(writer), cryptographer, 1024);
+            let (mut sender, buffer, reader_cryptographer) = collecting_sender(9, 1024);
 
             let low = Blob(vec![1u8]);
             sender
@@ -11960,15 +11372,10 @@ mod run {
                 .prepare_message(&Message::Data(high), Priority::High)
                 .expect("prepare high message");
 
-            while sender.ready() {
-                sender.send().await.expect("send");
-            }
+            send_all(&mut sender, "send").await;
 
-            let data = {
-                let buffer = buffer.lock().expect("buffer lock");
-                Bytes::from(buffer.clone())
-            };
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead { data, pos: 0 });
+            let data = collected_bytes(&buffer);
+            let read = fake_read(data);
             let mut reader: MessageReader<ChaCha20Poly1305, Message<Blob>> =
                 MessageReader::new(read, reader_cryptographer, 1024);
 
@@ -11995,15 +11402,7 @@ mod run {
 
         #[tokio::test(flavor = "current_thread")]
         async fn message_sender_keeps_high_batch_class_after_cap_flush() {
-            let buffer = Arc::new(Mutex::new(Vec::new()));
-            let writer = CollectingWrite {
-                buffer: Arc::clone(&buffer),
-            };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[12u8; 32])
-                    .expect("valid key length");
-            let reader_cryptographer = cryptographer.clone();
-            let mut sender = MessageSender::new(Box::new(writer), cryptographer, 1024);
+            let (mut sender, buffer, reader_cryptographer) = collecting_sender(12, 1024);
 
             for _ in 0..=MessageSender::<ChaCha20Poly1305>::MAX_PLAINTEXT_MSGS_HI {
                 sender
@@ -12011,15 +11410,10 @@ mod run {
                     .expect("prepare high message");
             }
 
-            while sender.ready() {
-                sender.send().await.expect("send");
-            }
+            send_all(&mut sender, "send").await;
 
-            let data = {
-                let buffer = buffer.lock().expect("buffer lock");
-                Bytes::from(buffer.clone())
-            };
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead { data, pos: 0 });
+            let data = collected_bytes(&buffer);
+            let read = fake_read(data);
             let mut reader: MessageReader<ChaCha20Poly1305, Message<Dummy>> =
                 MessageReader::new(read, reader_cryptographer, 1024);
 
@@ -12040,405 +11434,197 @@ mod run {
         }
 
         #[tokio::test(flavor = "current_thread")]
-        async fn message_sender_schedules_safety_before_control_and_consensus_data() {
-            let buffer = Arc::new(Mutex::new(Vec::new()));
-            let writer = CollectingWrite {
-                buffer: Arc::clone(&buffer),
-            };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[10u8; 32])
-                    .expect("valid key length");
-            let reader_cryptographer = cryptographer.clone();
-            let mut sender = MessageSender::new(Box::new(writer), cryptographer, 1024);
-
-            for msg in [
-                RoutedMsg::ConsensusPayload(1),
-                RoutedMsg::ConsensusChunk(2),
-                RoutedMsg::Consensus(3),
-                RoutedMsg::Control(4),
-                RoutedMsg::ConsensusSafety(5),
-            ] {
-                sender
-                    .prepare_message(&Message::Data(msg), Priority::High)
-                    .expect("prepare routed message");
-                sender.flush_plain_high().expect("flush routed batch");
+        async fn routed_sender_ordering_isolation_and_fairness_scenarios() {
+            struct Scenario {
+                label: &'static str,
+                key: u8,
+                input: Vec<(RoutedMsg, Priority, bool)>,
+                expected: Vec<RoutedMsg>,
+                prefix_only: bool,
+                encrypted_frames: Option<usize>,
             }
 
-            while sender.ready() {
-                sender.send().await.expect("send");
-            }
-
-            let data = {
-                let buffer = buffer.lock().expect("buffer lock");
-                Bytes::from(buffer.clone())
+            let flushed = |messages: Vec<RoutedMsg>| {
+                messages
+                    .into_iter()
+                    .map(|message| (message, Priority::High, true))
+                    .collect()
             };
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead { data, pos: 0 });
-            let mut reader: MessageReader<ChaCha20Poly1305, Message<RoutedMsg>> =
-                MessageReader::new(read, reader_cryptographer, 1024);
+            let buffered = |messages: Vec<RoutedMsg>| {
+                messages
+                    .into_iter()
+                    .map(|message| (message, Priority::High, false))
+                    .collect()
+            };
+            let scenarios = [
+                Scenario {
+                    label: "safety before control and consensus data",
+                    key: 10,
+                    input: flushed(vec![
+                        RoutedMsg::ConsensusPayload(1),
+                        RoutedMsg::ConsensusChunk(2),
+                        RoutedMsg::Consensus(3),
+                        RoutedMsg::Control(4),
+                        RoutedMsg::ConsensusSafety(5),
+                    ]),
+                    expected: vec![
+                        RoutedMsg::ConsensusSafety(5),
+                        RoutedMsg::Control(4),
+                        RoutedMsg::Consensus(3),
+                        RoutedMsg::ConsensusPayload(1),
+                        RoutedMsg::ConsensusChunk(2),
+                    ],
+                    prefix_only: false,
+                    encrypted_frames: None,
+                },
+                Scenario {
+                    label: "payload and chunk frames stay isolated",
+                    key: 13,
+                    input: buffered(vec![
+                        RoutedMsg::ConsensusPayload(1),
+                        RoutedMsg::ConsensusPayload(2),
+                        RoutedMsg::ConsensusChunk(3),
+                    ]),
+                    expected: vec![
+                        RoutedMsg::ConsensusPayload(1),
+                        RoutedMsg::ConsensusChunk(3),
+                        RoutedMsg::ConsensusPayload(2),
+                    ],
+                    prefix_only: false,
+                    encrypted_frames: Some(3),
+                },
+                Scenario {
+                    label: "consensus frames stay isolated",
+                    key: 15,
+                    input: buffered(vec![RoutedMsg::Consensus(1), RoutedMsg::Consensus(2)]),
+                    expected: vec![RoutedMsg::Consensus(1), RoutedMsg::Consensus(2)],
+                    prefix_only: false,
+                    encrypted_frames: Some(2),
+                },
+                Scenario {
+                    label: "payload and chunk progress under consensus",
+                    key: 11,
+                    input: flushed(
+                        (1..=9)
+                            .map(RoutedMsg::Consensus)
+                            .chain([
+                                RoutedMsg::ConsensusPayload(10),
+                                RoutedMsg::ConsensusChunk(11),
+                            ])
+                            .collect(),
+                    ),
+                    expected: vec![
+                        RoutedMsg::Consensus(1),
+                        RoutedMsg::Consensus(2),
+                        RoutedMsg::Consensus(3),
+                        RoutedMsg::Consensus(4),
+                        RoutedMsg::ConsensusPayload(10),
+                        RoutedMsg::ConsensusChunk(11),
+                        RoutedMsg::Consensus(5),
+                        RoutedMsg::Consensus(6),
+                        RoutedMsg::Consensus(7),
+                        RoutedMsg::Consensus(8),
+                        RoutedMsg::Consensus(9),
+                    ],
+                    prefix_only: false,
+                    encrypted_frames: None,
+                },
+                Scenario {
+                    label: "chunks do not starve consensus",
+                    key: 16,
+                    input: flushed(
+                        (1..=4)
+                            .map(RoutedMsg::ConsensusChunk)
+                            .chain((1..=2).map(RoutedMsg::Consensus))
+                            .collect(),
+                    ),
+                    expected: vec![
+                        RoutedMsg::Consensus(1),
+                        RoutedMsg::Consensus(2),
+                        RoutedMsg::ConsensusChunk(1),
+                    ],
+                    prefix_only: true,
+                    encrypted_frames: None,
+                },
+                Scenario {
+                    label: "low wait remains bounded with availability repair pending",
+                    key: 14,
+                    input: (1..=4)
+                        .map(|id| (RoutedMsg::Consensus(id), Priority::High, true))
+                        .chain([
+                            (RoutedMsg::TxGossip(90), Priority::Low, false),
+                            (RoutedMsg::ConsensusPayload(10), Priority::High, false),
+                            (RoutedMsg::ConsensusChunk(11), Priority::High, false),
+                        ])
+                        .collect(),
+                    expected: vec![
+                        RoutedMsg::Consensus(1),
+                        RoutedMsg::Consensus(2),
+                        RoutedMsg::Consensus(3),
+                        RoutedMsg::Consensus(4),
+                        RoutedMsg::TxGossip(90),
+                        RoutedMsg::ConsensusPayload(10),
+                        RoutedMsg::ConsensusChunk(11),
+                    ],
+                    prefix_only: false,
+                    encrypted_frames: None,
+                },
+            ];
 
-            let mut delivered = Vec::new();
-            while let Some((msg, _, _)) = reader.read_message().await.expect("read message") {
-                match msg {
-                    Message::Data(msg) => delivered.push(msg),
-                    other => panic!("expected data frame, got {other:?}"),
+            for scenario in scenarios {
+                let mut fixture = RoutedSenderFixture::new(scenario.key, 1024);
+                for (message, priority, flush_after) in scenario.input {
+                    if flush_after {
+                        assert_eq!(priority, Priority::High, "{}", scenario.label);
+                        fixture.prepare_high_flushed(message);
+                    } else {
+                        fixture.prepare(message, priority);
+                    }
+                }
+                fixture.flush(scenario.label).await;
+                if let Some(expected) = scenario.encrypted_frames {
+                    assert_eq!(
+                        fixture.encrypted_frame_count(),
+                        expected,
+                        "{}",
+                        scenario.label
+                    );
+                }
+                let delivered = fixture.decode_data(scenario.label).await;
+                if scenario.prefix_only {
+                    assert_eq!(
+                        &delivered[..scenario.expected.len()],
+                        scenario.expected.as_slice(),
+                        "{}",
+                        scenario.label
+                    );
+                } else {
+                    assert_eq!(delivered, scenario.expected, "{}", scenario.label);
                 }
             }
-
-            assert_eq!(
-                delivered,
-                vec![
-                    RoutedMsg::ConsensusSafety(5),
-                    RoutedMsg::Control(4),
-                    RoutedMsg::Consensus(3),
-                    RoutedMsg::ConsensusPayload(1),
-                    RoutedMsg::ConsensusChunk(2),
-                ]
-            );
-        }
-
-        #[tokio::test(flavor = "current_thread")]
-        async fn message_sender_isolates_consensus_payload_and_chunk_encrypted_frames() {
-            let buffer = Arc::new(Mutex::new(Vec::new()));
-            let writer = CollectingWrite {
-                buffer: Arc::clone(&buffer),
-            };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[13u8; 32])
-                    .expect("valid key length");
-            let reader_cryptographer = cryptographer.clone();
-            let mut sender = MessageSender::new(Box::new(writer), cryptographer, 1024);
-
-            for msg in [
-                RoutedMsg::ConsensusPayload(1),
-                RoutedMsg::ConsensusPayload(2),
-                RoutedMsg::ConsensusChunk(3),
-            ] {
-                sender
-                    .prepare_message(&Message::Data(msg), Priority::High)
-                    .expect("prepare availability message");
-            }
-
-            while sender.ready() {
-                sender.send().await.expect("send");
-            }
-
-            let data = {
-                let buffer = buffer.lock().expect("buffer lock");
-                assert_eq!(
-                    encrypted_wire_frame_count(&buffer),
-                    3,
-                    "availability-repair messages should use one encrypted frame each"
-                );
-                Bytes::from(buffer.clone())
-            };
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead { data, pos: 0 });
-            let mut reader: MessageReader<ChaCha20Poly1305, Message<RoutedMsg>> =
-                MessageReader::new(read, reader_cryptographer, 1024);
-
-            let mut delivered = Vec::new();
-            while let Some((msg, _, _)) = reader.read_message().await.expect("read message") {
-                match msg {
-                    Message::Data(msg) => delivered.push(msg),
-                    other => panic!("expected data frame, got {other:?}"),
-                }
-            }
-
-            assert_eq!(
-                delivered,
-                vec![
-                    RoutedMsg::ConsensusPayload(1),
-                    RoutedMsg::ConsensusChunk(3),
-                    RoutedMsg::ConsensusPayload(2),
-                ]
-            );
-        }
-
-        #[tokio::test(flavor = "current_thread")]
-        async fn message_sender_isolates_consensus_encrypted_frames() {
-            let buffer = Arc::new(Mutex::new(Vec::new()));
-            let writer = CollectingWrite {
-                buffer: Arc::clone(&buffer),
-            };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[15u8; 32])
-                    .expect("valid key length");
-            let reader_cryptographer = cryptographer.clone();
-            let mut sender = MessageSender::new(Box::new(writer), cryptographer, 1024);
-
-            for msg in [RoutedMsg::Consensus(1), RoutedMsg::Consensus(2)] {
-                sender
-                    .prepare_message(&Message::Data(msg), Priority::High)
-                    .expect("prepare consensus message");
-            }
-
-            while sender.ready() {
-                sender.send().await.expect("send");
-            }
-
-            let data = {
-                let buffer = buffer.lock().expect("buffer lock");
-                assert_eq!(
-                    encrypted_wire_frame_count(&buffer),
-                    2,
-                    "consensus messages should use one encrypted frame each"
-                );
-                Bytes::from(buffer.clone())
-            };
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead { data, pos: 0 });
-            let mut reader: MessageReader<ChaCha20Poly1305, Message<RoutedMsg>> =
-                MessageReader::new(read, reader_cryptographer, 1024);
-
-            let mut delivered = Vec::new();
-            while let Some((msg, _, _)) = reader.read_message().await.expect("read message") {
-                match msg {
-                    Message::Data(msg) => delivered.push(msg),
-                    other => panic!("expected data frame, got {other:?}"),
-                }
-            }
-
-            assert_eq!(
-                delivered,
-                vec![RoutedMsg::Consensus(1), RoutedMsg::Consensus(2)]
-            );
-        }
-
-        #[tokio::test(flavor = "current_thread")]
-        async fn message_sender_high_lane_fairness_drains_payload_and_chunk_under_consensus() {
-            let buffer = Arc::new(Mutex::new(Vec::new()));
-            let writer = CollectingWrite {
-                buffer: Arc::clone(&buffer),
-            };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[11u8; 32])
-                    .expect("valid key length");
-            let reader_cryptographer = cryptographer.clone();
-            let mut sender = MessageSender::new(Box::new(writer), cryptographer, 1024);
-
-            for id in 1..=9 {
-                sender
-                    .prepare_message(&Message::Data(RoutedMsg::Consensus(id)), Priority::High)
-                    .expect("prepare consensus");
-                sender.flush_plain_high().expect("flush consensus");
-            }
-            sender
-                .prepare_message(
-                    &Message::Data(RoutedMsg::ConsensusPayload(10)),
-                    Priority::High,
-                )
-                .expect("prepare payload");
-            sender.flush_plain_high().expect("flush payload");
-            sender
-                .prepare_message(
-                    &Message::Data(RoutedMsg::ConsensusChunk(11)),
-                    Priority::High,
-                )
-                .expect("prepare chunk");
-            sender.flush_plain_high().expect("flush chunk");
-
-            while sender.ready() {
-                sender.send().await.expect("send");
-            }
-
-            let data = {
-                let buffer = buffer.lock().expect("buffer lock");
-                Bytes::from(buffer.clone())
-            };
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead { data, pos: 0 });
-            let mut reader: MessageReader<ChaCha20Poly1305, Message<RoutedMsg>> =
-                MessageReader::new(read, reader_cryptographer, 1024);
-
-            let mut delivered = Vec::new();
-            while let Some((msg, _, _)) = reader.read_message().await.expect("read message") {
-                match msg {
-                    Message::Data(msg) => delivered.push(msg),
-                    other => panic!("expected data frame, got {other:?}"),
-                }
-            }
-
-            assert_eq!(
-                delivered,
-                vec![
-                    RoutedMsg::Consensus(1),
-                    RoutedMsg::Consensus(2),
-                    RoutedMsg::Consensus(3),
-                    RoutedMsg::Consensus(4),
-                    RoutedMsg::ConsensusPayload(10),
-                    RoutedMsg::ConsensusChunk(11),
-                    RoutedMsg::Consensus(5),
-                    RoutedMsg::Consensus(6),
-                    RoutedMsg::Consensus(7),
-                    RoutedMsg::Consensus(8),
-                    RoutedMsg::Consensus(9),
-                ]
-            );
-        }
-
-        #[tokio::test(flavor = "current_thread")]
-        async fn message_sender_chunks_do_not_starve_consensus_frames() {
-            let buffer = Arc::new(Mutex::new(Vec::new()));
-            let writer = CollectingWrite {
-                buffer: Arc::clone(&buffer),
-            };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[16u8; 32])
-                    .expect("valid key length");
-            let reader_cryptographer = cryptographer.clone();
-            let mut sender = MessageSender::new(Box::new(writer), cryptographer, 1024);
-
-            for id in 1..=4 {
-                sender
-                    .prepare_message(
-                        &Message::Data(RoutedMsg::ConsensusChunk(id)),
-                        Priority::High,
-                    )
-                    .expect("prepare chunk");
-                sender.flush_plain_high().expect("flush chunk");
-            }
-            for id in 1..=2 {
-                sender
-                    .prepare_message(&Message::Data(RoutedMsg::Consensus(id)), Priority::High)
-                    .expect("prepare consensus");
-                sender.flush_plain_high().expect("flush consensus");
-            }
-
-            while sender.ready() {
-                sender.send().await.expect("send");
-            }
-
-            let data = {
-                let buffer = buffer.lock().expect("buffer lock");
-                Bytes::from(buffer.clone())
-            };
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead { data, pos: 0 });
-            let mut reader: MessageReader<ChaCha20Poly1305, Message<RoutedMsg>> =
-                MessageReader::new(read, reader_cryptographer, 1024);
-
-            let mut delivered = Vec::new();
-            while let Some((msg, _, _)) = reader.read_message().await.expect("read message") {
-                match msg {
-                    Message::Data(msg) => delivered.push(msg),
-                    other => panic!("expected data frame, got {other:?}"),
-                }
-            }
-
-            assert_eq!(
-                &delivered[..3],
-                [
-                    RoutedMsg::Consensus(1),
-                    RoutedMsg::Consensus(2),
-                    RoutedMsg::ConsensusChunk(1),
-                ]
-            );
-        }
-
-        #[tokio::test(flavor = "current_thread")]
-        async fn message_sender_bounds_low_wait_even_when_availability_repair_is_pending() {
-            let buffer = Arc::new(Mutex::new(Vec::new()));
-            let writer = CollectingWrite {
-                buffer: Arc::clone(&buffer),
-            };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[14u8; 32])
-                    .expect("valid key length");
-            let reader_cryptographer = cryptographer.clone();
-            let mut sender = MessageSender::new(Box::new(writer), cryptographer, 1024);
-
-            for id in 1..=4 {
-                sender
-                    .prepare_message(&Message::Data(RoutedMsg::Consensus(id)), Priority::High)
-                    .expect("prepare consensus");
-                sender.flush_plain_high().expect("flush consensus");
-            }
-            sender
-                .prepare_message(&Message::Data(RoutedMsg::TxGossip(90)), Priority::Low)
-                .expect("prepare low gossip");
-            sender
-                .prepare_message(
-                    &Message::Data(RoutedMsg::ConsensusPayload(10)),
-                    Priority::High,
-                )
-                .expect("prepare payload");
-            sender
-                .prepare_message(
-                    &Message::Data(RoutedMsg::ConsensusChunk(11)),
-                    Priority::High,
-                )
-                .expect("prepare chunk");
-
-            while sender.ready() {
-                sender.send().await.expect("send");
-            }
-
-            let data = {
-                let buffer = buffer.lock().expect("buffer lock");
-                Bytes::from(buffer.clone())
-            };
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead { data, pos: 0 });
-            let mut reader: MessageReader<ChaCha20Poly1305, Message<RoutedMsg>> =
-                MessageReader::new(read, reader_cryptographer, 1024);
-
-            let mut delivered = Vec::new();
-            while let Some((msg, _, _)) = reader.read_message().await.expect("read message") {
-                match msg {
-                    Message::Data(msg) => delivered.push(msg),
-                    other => panic!("expected data frame, got {other:?}"),
-                }
-            }
-
-            assert_eq!(
-                delivered,
-                vec![
-                    RoutedMsg::Consensus(1),
-                    RoutedMsg::Consensus(2),
-                    RoutedMsg::Consensus(3),
-                    RoutedMsg::Consensus(4),
-                    RoutedMsg::TxGossip(90),
-                    RoutedMsg::ConsensusPayload(10),
-                    RoutedMsg::ConsensusChunk(11),
-                ]
-            );
         }
 
         #[tokio::test(flavor = "current_thread")]
         async fn message_sender_restores_high_batch_class_after_msg_cap_flush() {
-            let buffer = Arc::new(Mutex::new(Vec::new()));
-            let writer = CollectingWrite {
-                buffer: Arc::clone(&buffer),
-            };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[12u8; 32])
-                    .expect("valid key length");
-            let reader_cryptographer = cryptographer.clone();
-            let mut sender = MessageSender::new(Box::new(writer), cryptographer, 1024);
+            let mut fixture = RoutedSenderFixture::new(12, 1024);
             let max_msgs_hi =
                 u8::try_from(MessageSender::<ChaCha20Poly1305>::MAX_PLAINTEXT_MSGS_HI)
                     .expect("high-priority plaintext cap fits in u8");
 
             for id in 1..=max_msgs_hi.saturating_add(1) {
-                sender
-                    .prepare_message(&Message::Data(RoutedMsg::Consensus(id)), Priority::High)
-                    .expect("prepare consensus");
+                fixture.prepare_high(RoutedMsg::Consensus(id));
             }
 
-            while sender.ready() {
-                sender.send().await.expect("send");
-            }
-
-            let data = {
-                let buffer = buffer.lock().expect("buffer lock");
-                Bytes::from(buffer.clone())
-            };
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead { data, pos: 0 });
-            let mut reader: MessageReader<ChaCha20Poly1305, Message<RoutedMsg>> =
-                MessageReader::new(read, reader_cryptographer, 1024);
-
-            let mut delivered = Vec::new();
-            while let Some((msg, _, _)) = reader.read_message().await.expect("read message") {
-                match msg {
-                    Message::Data(RoutedMsg::Consensus(id)) => delivered.push(id),
+            fixture.flush("send").await;
+            let delivered = fixture
+                .decode("read message")
+                .await
+                .into_iter()
+                .map(|message| match message {
+                    Message::Data(RoutedMsg::Consensus(id)) => id,
                     other => panic!("expected consensus frame, got {other:?}"),
-                }
-            }
+                })
+                .collect::<Vec<_>>();
 
             assert_eq!(
                 delivered,
@@ -12448,12 +11634,7 @@ mod run {
 
         #[tokio::test(flavor = "current_thread")]
         async fn message_sender_flushes_missing_high_class_as_other_without_panic() {
-            let stats = Arc::new(Mutex::new(WriteStats::default()));
-            let writer = TrackingWrite { stats };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[17u8; 32])
-                    .expect("valid key length");
-            let mut sender = MessageSender::new(Box::new(writer), cryptographer, 1024);
+            let mut sender = sink_sender(17, 1024);
 
             sender
                 .prepare_message(&Message::Data(Dummy), Priority::High)
@@ -12475,12 +11656,7 @@ mod run {
 
         #[test]
         fn message_sender_empty_selected_high_queues_return_none_without_panic() {
-            let stats = Arc::new(Mutex::new(WriteStats::default()));
-            let writer = TrackingWrite { stats };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[18u8; 32])
-                    .expect("valid key length");
-            let mut sender = MessageSender::new(Box::new(writer), cryptographer, 1024);
+            let mut sender = sink_sender(18, 1024);
 
             for class in [
                 HighBatchClass::ConsensusSafety,
@@ -12499,15 +11675,7 @@ mod run {
 
         #[tokio::test(flavor = "current_thread")]
         async fn message_reader_decodes_batched_encrypted_frame() {
-            let buffer = Arc::new(Mutex::new(Vec::new()));
-            let writer = CollectingWrite {
-                buffer: Arc::clone(&buffer),
-            };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[4u8; 32])
-                    .expect("valid key length");
-            let reader_cryptographer = cryptographer.clone();
-            let mut sender = MessageSender::new(Box::new(writer), cryptographer, 1024);
+            let (mut sender, buffer, reader_cryptographer) = collecting_sender(4, 1024);
 
             sender
                 .prepare_message(&Blob(vec![1u8]), Priority::Low)
@@ -12516,15 +11684,10 @@ mod run {
                 .prepare_message(&Blob(vec![2u8]), Priority::Low)
                 .expect("prepare second");
 
-            while sender.ready() {
-                sender.send().await.expect("send");
-            }
+            send_all(&mut sender, "send").await;
 
-            let data = {
-                let buffer = buffer.lock().expect("buffer lock");
-                Bytes::from(buffer.clone())
-            };
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead { data, pos: 0 });
+            let data = collected_bytes(&buffer);
+            let read = fake_read(data);
             let mut reader: MessageReader<ChaCha20Poly1305, Blob> =
                 MessageReader::new(read, reader_cryptographer, 1024);
 
@@ -12547,29 +11710,16 @@ mod run {
 
         #[tokio::test(flavor = "current_thread")]
         async fn message_reader_decodes_frame_under_stale_decode_flags() {
-            let buffer = Arc::new(Mutex::new(Vec::new()));
-            let writer = CollectingWrite {
-                buffer: Arc::clone(&buffer),
-            };
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[6u8; 32])
-                    .expect("valid key length");
-            let reader_cryptographer = cryptographer.clone();
-            let mut sender = MessageSender::new(Box::new(writer), cryptographer, 1024);
+            let (mut sender, buffer, reader_cryptographer) = collecting_sender(6, 1024);
 
             sender
                 .prepare_message(&Blob(vec![9u8]), Priority::Low)
                 .expect("prepare message");
 
-            while sender.ready() {
-                sender.send().await.expect("send");
-            }
+            send_all(&mut sender, "send").await;
 
-            let data = {
-                let buffer = buffer.lock().expect("buffer lock");
-                Bytes::from(buffer.clone())
-            };
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead { data, pos: 0 });
+            let data = collected_bytes(&buffer);
+            let read = fake_read(data);
             let mut reader: MessageReader<ChaCha20Poly1305, Blob> =
                 MessageReader::new(read, reader_cryptographer, 1024);
 
@@ -12692,77 +11842,31 @@ mod run {
 
         #[tokio::test(flavor = "current_thread")]
         async fn low_round_robin_serves_all_topics() {
-            let (_bs_tx, mut lo_block_sync_rx) = post_channel::channel(4);
-            let (tx_tx, mut lo_tx_gossip_rx) = post_channel::channel(4);
-            let (peer_tx, mut lo_peer_gossip_rx) = post_channel::channel(4);
-            let (_health_tx, mut lo_health_rx) = post_channel::channel(4);
-            let (_other_tx, mut lo_other_rx) = post_channel::channel(4);
+            let mut low = LowQueueFixture::new(4);
+            low.tx_tx.send("tx-1").await.unwrap();
+            low.tx_tx.send("tx-2").await.unwrap();
+            low.peer_tx.send("peer").await.unwrap();
 
-            tx_tx.send("tx-1").await.unwrap();
-            tx_tx.send("tx-2").await.unwrap();
-            peer_tx.send("peer").await.unwrap();
-            let mut low_rr = 0u8;
-
-            let first = recv_low_rr(
-                &mut low_rr,
-                &mut lo_block_sync_rx,
-                &mut lo_tx_gossip_rx,
-                &mut lo_peer_gossip_rx,
-                &mut lo_health_rx,
-                &mut lo_other_rx,
-            )
-            .await
-            .expect("first low message");
+            let first = low.recv().await.expect("first low message");
             assert_eq!(first.0, LowTopic::TxGossip);
-            assert_eq!(low_rr, 2);
+            assert_eq!(low.rank, 2);
 
-            let second = recv_low_rr(
-                &mut low_rr,
-                &mut lo_block_sync_rx,
-                &mut lo_tx_gossip_rx,
-                &mut lo_peer_gossip_rx,
-                &mut lo_health_rx,
-                &mut lo_other_rx,
-            )
-            .await
-            .expect("second low message");
+            let second = low.recv().await.expect("second low message");
             assert_eq!(second.0, LowTopic::PeerGossip);
-            assert_eq!(low_rr, 3);
+            assert_eq!(low.rank, 3);
 
-            let third = recv_low_rr(
-                &mut low_rr,
-                &mut lo_block_sync_rx,
-                &mut lo_tx_gossip_rx,
-                &mut lo_peer_gossip_rx,
-                &mut lo_health_rx,
-                &mut lo_other_rx,
-            )
-            .await
-            .expect("third low message");
+            let third = low.recv().await.expect("third low message");
             assert_eq!(third.0, LowTopic::TxGossip);
         }
 
         #[tokio::test(flavor = "current_thread")]
         async fn high_budget_exhaustion_services_low_message() {
-            let (_bs_tx, mut lo_block_sync_rx) = post_channel::channel(4);
-            let (tx_tx, mut lo_tx_gossip_rx) = post_channel::channel(4);
-            let (_peer_tx, mut lo_peer_gossip_rx) = post_channel::channel(4);
-            let (_health_tx, mut lo_health_rx) = post_channel::channel(4);
-            let (_other_tx, mut lo_other_rx) = post_channel::channel(4);
-
-            tx_tx.send("tx").await.unwrap();
+            let mut low = LowQueueFixture::new(4);
+            low.tx_tx.send("tx").await.unwrap();
             let mut hi_budget = 0u8;
-            let mut low_rr = 0u8;
-            let msg = maybe_take_low_after_hi(
-                &mut hi_budget,
-                &mut low_rr,
-                &mut lo_block_sync_rx,
-                &mut lo_tx_gossip_rx,
-                &mut lo_peer_gossip_rx,
-                &mut lo_health_rx,
-                &mut lo_other_rx,
-            )
-            .expect("expected low message");
+            let msg = low
+                .after_high(&mut hi_budget)
+                .expect("expected low message");
 
             assert_eq!(msg.0, LowTopic::TxGossip);
             assert_eq!(hi_budget, HI_BUDGET_RESET);
@@ -12770,23 +11874,9 @@ mod run {
 
         #[test]
         fn high_budget_unblocks_when_no_low_pending() {
-            let (_bs_tx, mut lo_block_sync_rx) = post_channel::channel::<Dummy>(4);
-            let (_tx_tx, mut lo_tx_gossip_rx) = post_channel::channel::<Dummy>(4);
-            let (_peer_tx, mut lo_peer_gossip_rx) = post_channel::channel::<Dummy>(4);
-            let (_health_tx, mut lo_health_rx) = post_channel::channel::<Dummy>(4);
-            let (_other_tx, mut lo_other_rx) = post_channel::channel::<Dummy>(4);
-
+            let mut low = LowQueueFixture::new(4);
             let mut hi_budget = 0u8;
-            let mut low_rr = 0u8;
-            let msg = maybe_take_low_after_hi(
-                &mut hi_budget,
-                &mut low_rr,
-                &mut lo_block_sync_rx,
-                &mut lo_tx_gossip_rx,
-                &mut lo_peer_gossip_rx,
-                &mut lo_health_rx,
-                &mut lo_other_rx,
-            );
+            let msg = low.after_high(&mut hi_budget);
 
             assert!(msg.is_none());
             assert_eq!(hi_budget, HI_BUDGET_FALLBACK);
@@ -12868,11 +11958,7 @@ mod run {
 
         #[tokio::test(flavor = "current_thread")]
         async fn safety_only_backlog_reopens_exhausted_high_budget() {
-            let (safety_tx, mut safety_rx) = post_channel::channel(48);
-            let (_control_tx, mut control_rx) = post_channel::channel::<String>(1);
-            let (_consensus_tx, mut consensus_rx) = post_channel::channel::<String>(1);
-            let (_payload_tx, mut payload_rx) = post_channel::channel::<String>(1);
-            let (_chunk_tx, mut chunk_rx) = post_channel::channel::<String>(1);
+            let mut high = HighQueueFixture::new(48);
             let (_bs_tx, mut lo_block_sync_rx) = post_channel::channel::<String>(1);
             let (_tx_tx, mut lo_tx_gossip_rx) = post_channel::channel::<String>(1);
             let (_peer_tx, mut lo_peer_gossip_rx) = post_channel::channel::<String>(1);
@@ -12880,7 +11966,7 @@ mod run {
             let (_other_tx, mut lo_other_rx) = post_channel::channel::<String>(1);
 
             for index in 0..40 {
-                safety_tx
+                high.safety_tx
                     .send(format!("safety-{index}"))
                     .await
                     .expect("queue safety backlog");
@@ -12888,11 +11974,6 @@ mod run {
 
             let mut hi_budget = HI_BUDGET_RESET;
             let mut low_rr = 0;
-            let mut safety_burst = 0;
-            let mut control_burst = 0;
-            let mut consensus_burst = 0;
-            let mut payload_burst = 0;
-            let mut availability_burst = 0;
             let mut served = Vec::new();
 
             while served.len() < 40 {
@@ -12912,21 +11993,9 @@ mod run {
                 let available_budget = hi_budget;
                 let mut drained = 0usize;
                 while drained < OUTBOUND_DRAIN_HI_MAX && hi_budget > 0 {
-                    let (topic, message) = try_recv_high_fair(
-                        &mut safety_burst,
-                        &mut control_burst,
-                        &mut consensus_burst,
-                        &mut payload_burst,
-                        &mut availability_burst,
-                        true,
-                        true,
-                        &mut safety_rx,
-                        &mut control_rx,
-                        &mut consensus_rx,
-                        &mut payload_rx,
-                        &mut chunk_rx,
-                    )
-                    .expect("safety backlog remains available");
+                    let (topic, message) = high
+                        .next(true, true)
+                        .expect("safety backlog remains available");
                     assert_eq!(topic, HighTopic::ConsensusSafety);
                     served.push(message);
                     hi_budget = hi_budget.saturating_sub(1);
@@ -12940,368 +12009,198 @@ mod run {
             }
 
             assert_eq!(served.len(), 40);
-            assert!(safety_rx.is_empty());
+            assert!(high.safety_rx.is_empty());
         }
 
         #[tokio::test(flavor = "current_thread")]
-        async fn high_lane_serves_consensus_before_availability_posts() {
-            let (control_tx, mut control_rx) = post_channel::channel(8);
-            let (_safety_tx, mut safety_rx) = post_channel::channel(8);
-            let (consensus_tx, mut consensus_rx) = post_channel::channel(8);
-            let (payload_tx, mut payload_rx) = post_channel::channel(8);
-            let (chunk_tx, mut chunk_rx) = post_channel::channel(8);
-            let _ = control_tx;
-
-            payload_tx.send("payload").await.expect("queue payload");
-            chunk_tx.send("chunk").await.expect("queue chunk");
-            consensus_tx
-                .send("consensus")
-                .await
-                .expect("queue consensus");
-
-            let mut consensus_burst = 0u8;
-            let mut payload_burst = 0u8;
-            let mut availability_burst = 0u8;
-            let mut control_burst = 0u8;
-            let mut safety_burst = 0u8;
-
-            let first = try_recv_high_fair(
-                &mut safety_burst,
-                &mut control_burst,
-                &mut consensus_burst,
-                &mut payload_burst,
-                &mut availability_burst,
-                true,
-                true,
-                &mut safety_rx,
-                &mut control_rx,
-                &mut consensus_rx,
-                &mut payload_rx,
-                &mut chunk_rx,
-            )
-            .expect("first high message");
-            let second = try_recv_high_fair(
-                &mut safety_burst,
-                &mut control_burst,
-                &mut consensus_burst,
-                &mut payload_burst,
-                &mut availability_burst,
-                true,
-                true,
-                &mut safety_rx,
-                &mut control_rx,
-                &mut consensus_rx,
-                &mut payload_rx,
-                &mut chunk_rx,
-            )
-            .expect("second high message");
-            let third = try_recv_high_fair(
-                &mut safety_burst,
-                &mut control_burst,
-                &mut consensus_burst,
-                &mut payload_burst,
-                &mut availability_burst,
-                true,
-                true,
-                &mut safety_rx,
-                &mut control_rx,
-                &mut consensus_rx,
-                &mut payload_rx,
-                &mut chunk_rx,
-            )
-            .expect("third high message");
-
-            assert_eq!(first, (HighTopic::Consensus, "consensus"));
-            assert_eq!(second, (HighTopic::ConsensusPayload, "payload"));
-            assert_eq!(third, (HighTopic::ConsensusChunk, "chunk"));
-        }
-
-        #[tokio::test(flavor = "current_thread")]
-        async fn high_lane_payload_and_chunk_progress_under_sustained_consensus() {
-            let (control_tx, mut control_rx) = post_channel::channel(16);
-            let (_safety_tx, mut safety_rx) = post_channel::channel(16);
-            let (consensus_tx, mut consensus_rx) = post_channel::channel(16);
-            let (payload_tx, mut payload_rx) = post_channel::channel(16);
-            let (chunk_tx, mut chunk_rx) = post_channel::channel(16);
-            let _ = control_tx;
-
-            for id in 1..=9 {
-                consensus_tx
-                    .send(format!("c{id}"))
-                    .await
-                    .expect("queue consensus");
-            }
-            payload_tx
-                .send(String::from("payload"))
-                .await
-                .expect("queue payload");
-            chunk_tx
-                .send(String::from("chunk"))
-                .await
-                .expect("queue chunk");
-
-            let mut consensus_burst = 0u8;
-            let mut payload_burst = 0u8;
-            let mut availability_burst = 0u8;
-            let mut control_burst = 0u8;
-            let mut safety_burst = 0u8;
-            let mut served = Vec::new();
-            while let Some(item) = try_recv_high_fair(
-                &mut safety_burst,
-                &mut control_burst,
-                &mut consensus_burst,
-                &mut payload_burst,
-                &mut availability_burst,
-                true,
-                true,
-                &mut safety_rx,
-                &mut control_rx,
-                &mut consensus_rx,
-                &mut payload_rx,
-                &mut chunk_rx,
-            ) {
-                served.push(item);
+        async fn high_lane_ordering_and_progress_scenarios() {
+            struct Scenario {
+                label: &'static str,
+                input: Vec<(HighTopic, String)>,
+                expected: Vec<(HighTopic, String)>,
+                prefix_only: bool,
             }
 
-            let expected = vec![
-                (HighTopic::Consensus, String::from("c1")),
-                (HighTopic::Consensus, String::from("c2")),
-                (HighTopic::Consensus, String::from("c3")),
-                (HighTopic::Consensus, String::from("c4")),
-                (HighTopic::ConsensusPayload, String::from("payload")),
-                (HighTopic::ConsensusChunk, String::from("chunk")),
-                (HighTopic::Consensus, String::from("c5")),
-                (HighTopic::Consensus, String::from("c6")),
-                (HighTopic::Consensus, String::from("c7")),
-                (HighTopic::Consensus, String::from("c8")),
-                (HighTopic::Consensus, String::from("c9")),
+            let consensus = |count| {
+                (1..=count)
+                    .map(|id| (HighTopic::Consensus, format!("c{id}")))
+                    .collect::<Vec<_>>()
+            };
+            let scenarios = [
+                Scenario {
+                    label: "consensus precedes availability posts",
+                    input: vec![
+                        (HighTopic::ConsensusPayload, "payload".into()),
+                        (HighTopic::ConsensusChunk, "chunk".into()),
+                        (HighTopic::Consensus, "consensus".into()),
+                    ],
+                    expected: vec![
+                        (HighTopic::Consensus, "consensus".into()),
+                        (HighTopic::ConsensusPayload, "payload".into()),
+                        (HighTopic::ConsensusChunk, "chunk".into()),
+                    ],
+                    prefix_only: false,
+                },
+                Scenario {
+                    label: "availability progresses under sustained consensus",
+                    input: consensus(9)
+                        .into_iter()
+                        .chain([
+                            (HighTopic::ConsensusPayload, "payload".into()),
+                            (HighTopic::ConsensusChunk, "chunk".into()),
+                        ])
+                        .collect(),
+                    expected: vec![
+                        (HighTopic::Consensus, "c1".into()),
+                        (HighTopic::Consensus, "c2".into()),
+                        (HighTopic::Consensus, "c3".into()),
+                        (HighTopic::Consensus, "c4".into()),
+                        (HighTopic::ConsensusPayload, "payload".into()),
+                        (HighTopic::ConsensusChunk, "chunk".into()),
+                        (HighTopic::Consensus, "c5".into()),
+                        (HighTopic::Consensus, "c6".into()),
+                        (HighTopic::Consensus, "c7".into()),
+                        (HighTopic::Consensus, "c8".into()),
+                        (HighTopic::Consensus, "c9".into()),
+                    ],
+                    prefix_only: false,
+                },
+                Scenario {
+                    label: "chunks do not starve consensus",
+                    input: (1..=4)
+                        .flat_map(|id| {
+                            [
+                                (HighTopic::Consensus, format!("c{id}")),
+                                (HighTopic::ConsensusChunk, format!("chunk{id}")),
+                            ]
+                        })
+                        .collect(),
+                    expected: vec![
+                        (HighTopic::Consensus, "c1".into()),
+                        (HighTopic::Consensus, "c2".into()),
+                        (HighTopic::Consensus, "c3".into()),
+                        (HighTopic::Consensus, "c4".into()),
+                        (HighTopic::ConsensusChunk, "chunk1".into()),
+                        (HighTopic::ConsensusChunk, "chunk2".into()),
+                    ],
+                    prefix_only: true,
+                },
+                Scenario {
+                    label: "control priority remains unchanged",
+                    input: vec![
+                        (HighTopic::ConsensusPayload, "payload".into()),
+                        (HighTopic::ConsensusChunk, "chunk".into()),
+                        (HighTopic::Consensus, "consensus".into()),
+                        (HighTopic::Control, "control".into()),
+                    ],
+                    expected: vec![(HighTopic::Control, "control".into())],
+                    prefix_only: true,
+                },
             ];
-            assert_eq!(served, expected);
-        }
 
-        #[tokio::test(flavor = "current_thread")]
-        async fn high_lane_chunks_do_not_starve_consensus_posts() {
-            let (control_tx, mut control_rx) = post_channel::channel(16);
-            let (_safety_tx, mut safety_rx) = post_channel::channel(16);
-            let (consensus_tx, mut consensus_rx) = post_channel::channel(16);
-            let (payload_tx, mut payload_rx) = post_channel::channel::<String>(16);
-            let (chunk_tx, mut chunk_rx) = post_channel::channel(16);
-            let _ = control_tx;
-            let _ = payload_tx;
-
-            for id in 1..=4 {
-                consensus_tx
-                    .send(format!("c{id}"))
-                    .await
-                    .expect("queue consensus");
-                chunk_tx
-                    .send(format!("chunk{id}"))
-                    .await
-                    .expect("queue chunk");
+            for scenario in scenarios {
+                let mut queues = HighQueueFixture::new(16);
+                for (topic, message) in scenario.input {
+                    queues.enqueue(topic, message).await;
+                }
+                let served = queues.drain();
+                if scenario.prefix_only {
+                    assert_eq!(
+                        &served[..scenario.expected.len()],
+                        scenario.expected.as_slice(),
+                        "{}",
+                        scenario.label
+                    );
+                } else {
+                    assert_eq!(&served, &scenario.expected, "{}", scenario.label);
+                }
+                if scenario.label == "chunks do not starve consensus" {
+                    assert!(served.contains(&(HighTopic::Consensus, "c2".into())));
+                }
             }
-
-            let mut consensus_burst = 0u8;
-            let mut payload_burst = 0u8;
-            let mut availability_burst = 0u8;
-            let mut control_burst = 0u8;
-            let mut safety_burst = 0u8;
-            let mut served = Vec::new();
-            while let Some(item) = try_recv_high_fair(
-                &mut safety_burst,
-                &mut control_burst,
-                &mut consensus_burst,
-                &mut payload_burst,
-                &mut availability_burst,
-                true,
-                true,
-                &mut safety_rx,
-                &mut control_rx,
-                &mut consensus_rx,
-                &mut payload_rx,
-                &mut chunk_rx,
-            ) {
-                served.push(item);
-            }
-
-            assert_eq!(
-                &served[..6],
-                [
-                    (HighTopic::Consensus, String::from("c1")),
-                    (HighTopic::Consensus, String::from("c2")),
-                    (HighTopic::Consensus, String::from("c3")),
-                    (HighTopic::Consensus, String::from("c4")),
-                    (HighTopic::ConsensusChunk, String::from("chunk1")),
-                    (HighTopic::ConsensusChunk, String::from("chunk2")),
-                ]
-            );
-            assert!(
-                served
-                    .iter()
-                    .any(|item| item == &(HighTopic::Consensus, String::from("c2")))
-            );
-        }
-
-        #[tokio::test(flavor = "current_thread")]
-        async fn high_lane_control_priority_remains_unchanged() {
-            let (control_tx, mut control_rx) = post_channel::channel(8);
-            let (_safety_tx, mut safety_rx) = post_channel::channel(8);
-            let (consensus_tx, mut consensus_rx) = post_channel::channel(8);
-            let (payload_tx, mut payload_rx) = post_channel::channel(8);
-            let (chunk_tx, mut chunk_rx) = post_channel::channel(8);
-
-            payload_tx.send("payload").await.expect("queue payload");
-            chunk_tx.send("chunk").await.expect("queue chunk");
-            consensus_tx
-                .send("consensus")
-                .await
-                .expect("queue consensus");
-            control_tx.send("control").await.expect("queue control");
-
-            let mut consensus_burst = 0u8;
-            let mut payload_burst = 0u8;
-            let mut availability_burst = 0u8;
-            let mut control_burst = 0u8;
-            let mut safety_burst = 0u8;
-            let first = try_recv_high_fair(
-                &mut safety_burst,
-                &mut control_burst,
-                &mut consensus_burst,
-                &mut payload_burst,
-                &mut availability_burst,
-                true,
-                true,
-                &mut safety_rx,
-                &mut control_rx,
-                &mut consensus_rx,
-                &mut payload_rx,
-                &mut chunk_rx,
-            )
-            .expect("first high message");
-
-            assert_eq!(first, (HighTopic::Control, "control"));
         }
 
         #[tokio::test(flavor = "current_thread")]
         async fn hostile_control_backlog_cannot_delay_consensus_safety() {
-            let (safety_tx, mut safety_rx) = post_channel::channel(16);
-            let (control_tx, mut control_rx) = post_channel::channel(16);
-            let (_consensus_tx, mut consensus_rx) = post_channel::channel::<String>(1);
-            let (_payload_tx, mut payload_rx) = post_channel::channel::<String>(1);
-            let (_chunk_tx, mut chunk_rx) = post_channel::channel::<String>(1);
+            let mut queues = HighQueueFixture::new(16);
 
             for id in 0..16 {
-                control_tx
+                queues
+                    .control_tx
                     .send(format!("hostile-control-{id}"))
                     .await
                     .expect("fill auxiliary control queue");
             }
-            safety_tx
+            queues
+                .safety_tx
                 .send(String::from("valid-vote"))
                 .await
                 .expect("safety queue remains independent");
 
-            let mut safety_burst = 0;
-            let mut control_burst = 0;
-            let mut consensus_burst = 0;
-            let mut payload_burst = 0;
-            let mut availability_burst = 0;
-            let first = try_recv_high_fair(
-                &mut safety_burst,
-                &mut control_burst,
-                &mut consensus_burst,
-                &mut payload_burst,
-                &mut availability_burst,
-                true,
-                true,
-                &mut safety_rx,
-                &mut control_rx,
-                &mut consensus_rx,
-                &mut payload_rx,
-                &mut chunk_rx,
-            )
-            .expect("one high message");
+            let first = queues.next(true, true).expect("one high message");
 
             assert_eq!(
                 first,
                 (HighTopic::ConsensusSafety, String::from("valid-vote"))
             );
-            assert_eq!(control_rx.len(), 16, "control flood must remain untouched");
+            assert_eq!(
+                queues.control_rx.len(),
+                16,
+                "control flood must remain untouched"
+            );
         }
 
         #[tokio::test(flavor = "current_thread")]
         async fn outbound_backpressure_scheduler_preserves_safety_lane() {
-            let (safety_tx, mut safety_rx) = post_channel::channel::<String>(2);
-            let (control_tx, mut control_rx) = post_channel::channel::<String>(2);
-            let (consensus_tx, mut consensus_rx) = post_channel::channel::<String>(2);
-            let (_payload_tx, mut payload_rx) = post_channel::channel::<String>(1);
-            let (_chunk_tx, mut chunk_rx) = post_channel::channel::<String>(1);
-            safety_tx
+            let mut queues = HighQueueFixture::new(2);
+            queues
+                .safety_tx
                 .send(String::from("safety"))
                 .await
                 .expect("queue safety");
-            control_tx
+            queues
+                .control_tx
                 .send(String::from("control"))
                 .await
                 .expect("queue control");
-            consensus_tx
+            queues
+                .consensus_tx
                 .send(String::from("consensus"))
                 .await
                 .expect("queue consensus");
 
-            let mut safety_burst = 0;
-            let mut control_burst = 0;
-            let mut consensus_burst = 0;
-            let mut payload_burst = 0;
-            let mut availability_burst = 0;
-            let first = try_recv_high_fair(
-                &mut safety_burst,
-                &mut control_burst,
-                &mut consensus_burst,
-                &mut payload_burst,
-                &mut availability_burst,
-                true,
-                false,
-                &mut safety_rx,
-                &mut control_rx,
-                &mut consensus_rx,
-                &mut payload_rx,
-                &mut chunk_rx,
-            )
-            .expect("open safety pool must remain serviceable");
+            let first = queues
+                .next(true, false)
+                .expect("open safety pool must remain serviceable");
 
             assert_eq!(first, (HighTopic::ConsensusSafety, String::from("safety")));
-            assert_eq!(control_rx.try_recv_now(), Some(String::from("control")));
-            assert_eq!(consensus_rx.try_recv_now(), Some(String::from("consensus")));
+            assert_eq!(
+                queues.control_rx.try_recv_now(),
+                Some(String::from("control"))
+            );
+            assert_eq!(
+                queues.consensus_rx.try_recv_now(),
+                Some(String::from("consensus"))
+            );
         }
 
         #[test]
         fn inbound_priority_marks_control_planes_high() {
-            assert_eq!(
-                super::inbound_priority_from_topic(crate::network::message::Topic::ConsensusSafety),
-                Priority::High
-            );
-            assert_eq!(
-                super::inbound_priority_from_topic(crate::network::message::Topic::Consensus),
-                Priority::High
-            );
-            assert_eq!(
-                super::inbound_priority_from_topic(
-                    crate::network::message::Topic::ConsensusPayload
-                ),
-                Priority::High
-            );
-            assert_eq!(
-                super::inbound_priority_from_topic(crate::network::message::Topic::Control),
-                Priority::High
-            );
-            assert_eq!(
-                super::inbound_priority_from_topic(crate::network::message::Topic::ConsensusChunk),
-                Priority::High
-            );
-            assert_eq!(
-                super::inbound_priority_from_topic(crate::network::message::Topic::TxGossip),
-                Priority::Low
-            );
+            use crate::network::message::Topic;
+            for (topic, expected) in [
+                (Topic::ConsensusSafety, Priority::High),
+                (Topic::Consensus, Priority::High),
+                (Topic::ConsensusPayload, Priority::High),
+                (Topic::Control, Priority::High),
+                (Topic::ConsensusChunk, Priority::High),
+                (Topic::TxGossip, Priority::Low),
+            ] {
+                assert_eq!(
+                    super::inbound_priority_from_topic(topic),
+                    expected,
+                    "{topic:?}"
+                );
+            }
         }
 
         fn framed_message<T: Encode>(value: &T) -> Vec<u8> {
@@ -13309,9 +12208,7 @@ mod run {
         }
 
         fn encrypted_frame(plaintext: &[u8], key_byte: u8) -> Vec<u8> {
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[key_byte; 32])
-                    .expect("valid key length");
+            let cryptographer = test_cryptographer(key_byte);
             let mut encrypted = Vec::new();
             let encrypted = cryptographer
                 .encrypt_into(plaintext, &mut encrypted)
@@ -13349,6 +12246,37 @@ mod run {
                 buf.put_slice(&remaining[..n]);
                 self.pos += n;
                 std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        fn fake_read(data: Bytes) -> Box<dyn AsyncRead + Send + Unpin> {
+            Box::new(FakeRead { data, pos: 0 })
+        }
+
+        fn blob_reader(
+            raw: Vec<u8>,
+            key_byte: u8,
+            max_frame_bytes: usize,
+        ) -> MessageReader<ChaCha20Poly1305, Message<Blob>> {
+            MessageReader::new(
+                fake_read(Bytes::from(raw)),
+                test_cryptographer(key_byte),
+                max_frame_bytes,
+            )
+        }
+
+        async fn read_blob(
+            reader: &mut MessageReader<ChaCha20Poly1305, Message<Blob>>,
+            context: &'static str,
+        ) -> (Vec<u8>, usize, InboundFrameRetention) {
+            let (message, encoded_len, retention) = reader
+                .read_message()
+                .await
+                .unwrap_or_else(|error| panic!("{context}: {error}"))
+                .unwrap_or_else(|| panic!("{context}: stream ended"));
+            match message {
+                Message::Data(Blob(payload)) => (payload, encoded_len, retention),
+                Message::Ping | Message::Pong => panic!("{context}: expected blob data"),
             }
         }
 
@@ -13400,15 +12328,10 @@ mod run {
             let wire = encrypted_frame(&plaintext, key_byte);
             let source_budget =
                 SharedByteBudget::new(wire.len(), 0).expect("test source owner geometry must fit");
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[key_byte; 32])
-                    .expect("valid key length");
+            let cryptographer = test_cryptographer(key_byte);
             let mut reader: MessageReader<ChaCha20Poly1305, Message<PredecodeGuardedBlob>> =
                 MessageReader::new_with_source_budget(
-                    Box::new(FakeRead {
-                        data: Bytes::from(wire.clone()),
-                        pos: 0,
-                    }),
+                    fake_read(Bytes::from(wire.clone())),
                     cryptographer,
                     wire.len(),
                     crate::network::TopicFrameCaps::uniform(small.len()),
@@ -13453,28 +12376,11 @@ mod run {
                 ]));
             }
             let raw = encrypted_frame(&plaintext, key_byte);
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead {
-                data: Bytes::from(raw),
-                pos: 0,
-            });
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[key_byte; 32])
-                    .expect("valid key length");
-            let mut reader: MessageReader<ChaCha20Poly1305, Message<Blob>> =
-                MessageReader::new(read, cryptographer, 64 * 1024);
+            let mut reader = blob_reader(raw, key_byte, 64 * 1024);
 
             for expected in 0..super::MAX_INNER_MESSAGES_PER_ENCRYPTED_FRAME {
-                let (message, _, _frame_retention) = reader
-                    .read_message()
-                    .await
-                    .expect("exact-cap frame remains valid")
-                    .expect("one decoded inner message");
-                match message {
-                    Message::Data(blob) => {
-                        assert_eq!(blob.0, vec![u8::try_from(expected).expect("fixture byte")])
-                    }
-                    other => panic!("expected data frame, got {other:?}"),
-                }
+                let (payload, _, _) = read_blob(&mut reader, "exact-cap frame remains valid").await;
+                assert_eq!(payload, [u8::try_from(expected).expect("fixture byte")]);
             }
             assert!(
                 reader
@@ -13502,28 +12408,11 @@ mod run {
                 plaintext.extend_from_slice(&frame);
             }
             let raw = encrypted_frame(&plaintext, key_byte);
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead {
-                data: Bytes::from(raw),
-                pos: 0,
-            });
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[key_byte; 32])
-                    .expect("valid key length");
-            let mut reader: MessageReader<ChaCha20Poly1305, Message<Blob>> =
-                MessageReader::new(read, cryptographer, 64 * 1024);
+            let mut reader = blob_reader(raw, key_byte, 64 * 1024);
 
             for expected in 0..super::MAX_INNER_MESSAGES_PER_ENCRYPTED_FRAME {
-                let (message, _, _frame_retention) = reader
-                    .read_message()
-                    .await
-                    .expect("messages before the cap are salvaged")
-                    .expect("one decoded inner message");
-                match message {
-                    Message::Data(blob) => {
-                        assert_eq!(blob.0, vec![u8::try_from(expected).expect("fixture byte")])
-                    }
-                    other => panic!("expected data frame, got {other:?}"),
-                }
+                let (payload, _, _) = read_blob(&mut reader, "messages before cap salvaged").await;
+                assert_eq!(payload, [u8::try_from(expected).expect("fixture byte")]);
             }
             let error = reader
                 .read_message()
@@ -13567,27 +12456,12 @@ mod run {
                 malformed_frame.len() - MessageReader::<ChaCha20Poly1305, Message<Blob>>::U32_SIZE;
             let mut raw = malformed_frame;
             raw.extend_from_slice(&encrypted_frame(&valid_plain, key_byte));
+            let mut reader = blob_reader(raw, key_byte, 1024);
 
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead {
-                data: Bytes::from(raw),
-                pos: 0,
-            });
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[key_byte; 32])
-                    .expect("valid key length");
-            let mut reader: MessageReader<ChaCha20Poly1305, Message<Blob>> =
-                MessageReader::new(read, cryptographer, 1024);
-
-            let (message, encoded_len, _frame_retention) = reader
-                .read_message()
-                .await
-                .expect("decoded messages before malformed inner frame should be delivered")
-                .expect("valid message should be salvaged");
+            let (payload, encoded_len, _) =
+                read_blob(&mut reader, "valid message should be salvaged").await;
             assert_eq!(encoded_len, blob_message_frame(&[1u8]).len());
-            match message {
-                Message::Data(blob) => assert_eq!(blob.0, vec![1u8]),
-                other => panic!("expected salvaged data frame, got {other:?}"),
-            }
+            assert_eq!(payload, [1]);
 
             let err = reader
                 .read_message()
@@ -13605,16 +12479,10 @@ mod run {
             assert_eq!(context.decrypted_payload_bytes, Some(malformed_plain.len()));
             assert_eq!(context.decoded_messages, 1);
 
-            let (message, encoded_len, _frame_retention) = reader
-                .read_message()
-                .await
-                .expect("read next frame")
-                .expect("valid frame should remain readable");
+            let (payload, encoded_len, _) =
+                read_blob(&mut reader, "valid frame should remain readable").await;
             assert_eq!(encoded_len, valid_plain.len());
-            match message {
-                Message::Data(blob) => assert_eq!(blob.0, vec![9u8]),
-                other => panic!("expected valid data frame, got {other:?}"),
-            }
+            assert_eq!(payload, [9]);
 
             let none = reader.read_message().await.expect("stream exhausted");
             assert!(none.is_none());
@@ -13633,16 +12501,7 @@ mod run {
             raw.extend_from_slice(&encrypted_frame(&valid_plain, key_byte));
             raw.extend_from_slice(&encrypted_frame(&second_bad, key_byte));
             raw.extend_from_slice(&encrypted_frame(&valid_plain, key_byte));
-
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead {
-                data: Bytes::from(raw),
-                pos: 0,
-            });
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[key_byte; 32])
-                    .expect("valid key length");
-            let mut reader: MessageReader<ChaCha20Poly1305, Message<Blob>> =
-                MessageReader::new(read, cryptographer, 1024);
+            let mut reader = blob_reader(raw, key_byte, 1024);
             let counter_before = super::super::malformed_payload_frame_count();
             let mut streak = 0u32;
 
@@ -13659,16 +12518,9 @@ mod run {
                 super::super::malformed_payload_frame_count() >= counter_before.saturating_add(1)
             );
 
-            let (message, _, _frame_retention) = reader
-                .read_message()
-                .await
-                .expect("valid frame after malformed one")
-                .expect("message after malformed one");
+            let (payload, _, _) = read_blob(&mut reader, "valid frame after malformed one").await;
             streak = 0;
-            match message {
-                Message::Data(blob) => assert_eq!(blob.0, vec![7u8, 8u8]),
-                other => panic!("expected valid data frame, got {other:?}"),
-            }
+            assert_eq!(payload, [7, 8]);
 
             let err = reader
                 .read_message()
@@ -13684,15 +12536,8 @@ mod run {
                 super::super::malformed_payload_frame_count() >= counter_before.saturating_add(2)
             );
 
-            let (message, _, _frame_retention) = reader
-                .read_message()
-                .await
-                .expect("reader should continue after second malformed frame")
-                .expect("final valid message");
-            match message {
-                Message::Data(blob) => assert_eq!(blob.0, vec![7u8, 8u8]),
-                other => panic!("expected valid data frame, got {other:?}"),
-            }
+            let (payload, _, _) = read_blob(&mut reader, "valid frame after second error").await;
+            assert_eq!(payload, [7, 8]);
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -13705,16 +12550,7 @@ mod run {
             for _ in 0..super::MALFORMED_PAYLOAD_FRAME_THRESHOLD {
                 raw.extend_from_slice(&encrypted_frame(&malformed_plain, key_byte));
             }
-
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead {
-                data: Bytes::from(raw),
-                pos: 0,
-            });
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[key_byte; 32])
-                    .expect("valid key length");
-            let mut reader: MessageReader<ChaCha20Poly1305, Message<Blob>> =
-                MessageReader::new(read, cryptographer, 1024);
+            let mut reader = blob_reader(raw, key_byte, 1024);
             let counter_before = super::super::malformed_payload_frame_count();
             let mut streak = 0u32;
 
@@ -13749,13 +12585,8 @@ mod run {
                 raw.extend_from_slice(&len.to_be_bytes());
                 raw.extend_from_slice(&[0u8; 16]);
             }
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead {
-                data: Bytes::from(raw),
-                pos: 0,
-            });
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[1u8; 32])
-                    .expect("valid key length");
+            let read = fake_read(Bytes::from(raw));
+            let cryptographer = test_cryptographer(1);
             let mut reader: MessageReader<ChaCha20Poly1305, Dummy> =
                 MessageReader::new(read, cryptographer, 1024);
 
@@ -13784,15 +12615,8 @@ mod run {
             let mut raw = Vec::with_capacity(4);
             let declared: u32 = 10_000; // arbitrary large
             raw.extend_from_slice(&declared.to_be_bytes());
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead {
-                data: Bytes::from(raw),
-                pos: 0,
-            });
-            let crypt =
-                super::cryptographer::Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(
-                    &[2u8; 32],
-                )
-                .expect("valid key length");
+            let read = fake_read(Bytes::from(raw));
+            let crypt = test_cryptographer(2);
             let mut mr: MessageReader<ChaCha20Poly1305, Dummy> =
                 MessageReader::new(read, crypt, 1024); // max_frame_bytes=1024
             let err = mr.read_message().await.err();
@@ -13802,11 +12626,7 @@ mod run {
         #[tokio::test(flavor = "current_thread")]
         async fn message_reader_reserves_capacity_for_declared_frame() {
             let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(tokio::io::empty());
-            let crypt =
-                super::cryptographer::Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(
-                    &[3u8; 32],
-                )
-                .expect("valid key length");
+            let crypt = test_cryptographer(3);
             let mut mr: MessageReader<ChaCha20Poly1305, Dummy> =
                 MessageReader::new(read, crypt, 8192);
             let declared: u32 = 4096;
@@ -13822,11 +12642,7 @@ mod run {
         #[tokio::test(flavor = "current_thread")]
         async fn message_reader_bounds_growth_for_maximal_runtime_declaration() {
             let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(tokio::io::empty());
-            let crypt =
-                super::cryptographer::Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(
-                    &[4u8; 32],
-                )
-                .expect("valid key length");
+            let crypt = test_cryptographer(4);
             let mut reader: MessageReader<ChaCha20Poly1305, Dummy> =
                 MessageReader::new(read, crypt, crate::MAX_ENCRYPTED_FRAME_BYTES);
             reader.buffer = bytes::BytesMut::with_capacity(core::mem::size_of::<u32>());
@@ -13875,9 +12691,7 @@ mod run {
         #[tokio::test(flavor = "current_thread")]
         async fn maximum_frame_uses_a_bounded_number_of_source_reservations() {
             let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(tokio::io::empty());
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[18_u8; 32])
-                    .expect("valid key length");
+            let cryptographer = test_cryptographer(18);
             let mut reader: MessageReader<ChaCha20Poly1305, Dummy> =
                 MessageReader::new(read, cryptographer, crate::MAX_ENCRYPTED_FRAME_BYTES);
             let declared = u32::try_from(crate::MAX_ENCRYPTED_FRAME_BYTES)
@@ -13990,9 +12804,7 @@ mod run {
             let budget =
                 SharedByteBudget::new(stalled_charge * STALLED_READERS + honest_wire.len(), 0)
                     .expect("bounded source budget");
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[key_byte; 32])
-                    .expect("valid key length");
+            let cryptographer = test_cryptographer(key_byte);
 
             let declared = u32::try_from(max_frame_bytes).expect("test cap fits prefix");
             let mut stalled = Vec::new();
@@ -14016,20 +12828,14 @@ mod run {
 
             let mut honest: MessageReader<ChaCha20Poly1305, Message<Blob>> =
                 MessageReader::new_with_budget(
-                    Box::new(FakeRead {
-                        data: Bytes::from(honest_wire),
-                        pos: 0,
-                    }),
+                    fake_read(Bytes::from(honest_wire)),
                     cryptographer,
                     max_frame_bytes,
                     Arc::clone(&budget),
                 );
-            let (message, _, honest_retention) = honest
-                .read_message()
-                .await
-                .expect("honest frame must not wait behind declared maximums")
-                .expect("honest decoded message");
-            assert!(matches!(message, Message::Data(Blob(bytes)) if bytes == [1, 2, 3]));
+            let (payload, _, honest_retention) =
+                read_blob(&mut honest, "honest frame behind declared maximums").await;
+            assert_eq!(payload, [1, 2, 3]);
 
             drop(honest_retention);
             drop(honest);
@@ -14050,16 +12856,11 @@ mod run {
                 .try_reserve(wire.len(), false)
                 .expect("saturate shared ordinary source owner");
             let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[key_byte; 32])
-                    .expect("valid key length");
+            let cryptographer = test_cryptographer(key_byte);
 
             let mut first: MessageReader<ChaCha20Poly1305, Message<Blob>> =
                 MessageReader::new_with_source_budget(
-                    Box::new(FakeRead {
-                        data: Bytes::from(wire.clone()),
-                        pos: 0,
-                    }),
+                    fake_read(Bytes::from(wire.clone())),
                     cryptographer.clone(),
                     wire.len(),
                     crate::network::TopicFrameCaps::uniform(usize::MAX),
@@ -14073,10 +12874,7 @@ mod run {
 
             let mut replacement: MessageReader<ChaCha20Poly1305, Message<Blob>> =
                 MessageReader::new_with_source_budget(
-                    Box::new(FakeRead {
-                        data: Bytes::from(wire),
-                        pos: 0,
-                    }),
+                    fake_read(Bytes::from(wire)),
                     cryptographer,
                     first.max_frame_bytes,
                     crate::network::TopicFrameCaps::uniform(usize::MAX),
@@ -14108,26 +12906,10 @@ mod run {
             let payload_len = MAX_RETAINED_MESSAGE_BUFFER_CAP + 64 * 1024;
             let plaintext = blob_message_frame(&vec![7u8; payload_len]);
             let raw = encrypted_frame(&plaintext, key_byte);
-            let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead {
-                data: Bytes::from(raw),
-                pos: 0,
-            });
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[key_byte; 32])
-                    .expect("valid key length");
-            let mut reader: MessageReader<ChaCha20Poly1305, Message<Blob>> =
-                MessageReader::new(read, cryptographer, MAX_RETAINED_MESSAGE_BUFFER_CAP * 2);
+            let mut reader = blob_reader(raw, key_byte, MAX_RETAINED_MESSAGE_BUFFER_CAP * 2);
 
-            let (message, _, _frame_retention) = reader
-                .read_message()
-                .await
-                .expect("read frame")
-                .expect("message");
-
-            match message {
-                Message::Data(Blob(payload)) => assert_eq!(payload.len(), payload_len),
-                Message::Ping | Message::Pong => panic!("expected blob data message"),
-            }
+            let (payload, _, _) = read_blob(&mut reader, "oversized-but-valid frame").await;
+            assert_eq!(payload.len(), payload_len);
             assert!(
                 reader.buffer.capacity()
                     <= retained_message_buffer_cap(reader.max_frame_bytes)
@@ -14155,8 +12937,7 @@ mod run {
 
         fn make_sender(max_frame_bytes: usize) -> MessageSender<ChaCha20Poly1305> {
             let writer: Box<dyn AsyncWrite + Send + Unpin> = Box::new(tokio::io::sink());
-            let crypt =
-                Cryptographer::new_with_raw_key_bytes(&[0u8; 32]).expect("valid key length");
+            let crypt = test_cryptographer(0);
             MessageSender::new(writer, crypt, max_frame_bytes)
         }
 
@@ -14189,14 +12970,14 @@ mod run {
             assert!(matches!(err, Error::FrameTooLarge));
         }
 
-        fn assert_large_payload_rejected(max_frame_bytes: usize) {
+        fn assert_large_payload_rejected(transport: &str, max_frame_bytes: usize) {
             let mut sender = make_sender(max_frame_bytes);
             let payload = Blob(vec![0u8; max_frame_bytes.saturating_add(128)]);
             let err = sender
                 .prepare_message(&payload, Priority::High)
                 .unwrap_err();
-            assert!(matches!(err, Error::FrameTooLarge));
-            assert!(!sender.ready(), "rejected frame should not queue data");
+            assert!(matches!(err, Error::FrameTooLarge), "{transport}");
+            assert!(!sender.ready(), "{transport}: rejected frame queued data");
         }
 
         #[test]
@@ -14215,36 +12996,24 @@ mod run {
         }
 
         #[test]
-        fn message_sender_allows_within_cap() {
+        fn message_sender_accepts_within_cap_and_rejects_oversized_transport_frames() {
             let mut sender = make_sender(512);
             let small = Blob(vec![0u8; 8]);
             sender
                 .prepare_message(&small, Priority::High)
                 .expect("small payload must be accepted");
             assert!(sender.ready(), "accepted frame should be queued");
-        }
 
-        #[test]
-        fn message_sender_rejects_oversized_frame_tcp() {
-            assert_large_payload_rejected(256);
-        }
-
-        #[cfg(feature = "p2p_tls")]
-        #[test]
-        fn message_sender_rejects_oversized_frame_tls() {
-            assert_large_payload_rejected(256);
-        }
-
-        #[cfg(feature = "quic")]
-        #[test]
-        fn message_sender_rejects_oversized_frame_quic() {
-            assert_large_payload_rejected(256);
-        }
-
-        #[cfg(feature = "p2p_ws")]
-        #[test]
-        fn message_sender_rejects_oversized_frame_ws() {
-            assert_large_payload_rejected(256);
+            let mut transports = vec!["tcp"];
+            #[cfg(feature = "p2p_tls")]
+            transports.push("tls");
+            #[cfg(feature = "quic")]
+            transports.push("quic");
+            #[cfg(feature = "p2p_ws")]
+            transports.push("websocket");
+            for transport in transports {
+                assert_large_payload_rejected(transport, 256);
+            }
         }
     }
 }
@@ -14451,7 +13220,7 @@ mod state {
                     caps.mode.tag(),
                     mode.tag()
                 );
-                iroha_logger::warn!(reason, "peer rejected due to consensus config mismatch");
+                warn!(reason, "peer rejected due to consensus config mismatch");
                 return Err(crate::Error::HandshakeConsensusMismatch { reason });
             }
             let Some(proto) = meta.proto_version else {
@@ -14464,7 +13233,7 @@ mod state {
                     "proto version mismatch (expected {}, got {})",
                     caps.proto_version, proto
                 );
-                iroha_logger::warn!(reason, "peer rejected due to consensus config mismatch");
+                warn!(reason, "peer rejected due to consensus config mismatch");
                 return Err(crate::Error::HandshakeConsensusMismatch { reason });
             }
             let Some(fp) = meta.consensus_fingerprint else {
@@ -14478,7 +13247,7 @@ mod state {
                     hex_bytes(&caps.consensus_fingerprint),
                     hex_bytes(&fp)
                 );
-                iroha_logger::warn!(reason, "peer rejected due to consensus config mismatch");
+                warn!(reason, "peer rejected due to consensus config mismatch");
                 return Err(crate::Error::HandshakeConsensusMismatch { reason });
             }
 
@@ -14489,7 +13258,7 @@ mod state {
                         reason: "missing consensus runtime config".to_string(),
                     })?;
             if let Some(reason) = consensus_config_mismatch(&caps.config, peer_config) {
-                iroha_logger::warn!(
+                warn!(
                     ?peer_config,
                     expected=?caps.config,
                     %reason,
@@ -14607,7 +13376,7 @@ mod state {
             }
             (Some(remote_enabled), false) => {
                 if remote_enabled != caps.sm_enabled {
-                    iroha_logger::warn!(
+                    warn!(
                         %remote_enabled,
                         local_enabled = %caps.sm_enabled,
                         addr = ?remote_addr,
@@ -14618,7 +13387,7 @@ mod state {
             (None, true) => return Err(crate::Error::HandshakeCryptoMismatch),
             (None, false) => {
                 if caps.sm_enabled {
-                    iroha_logger::warn!(
+                    warn!(
                         addr = ?remote_addr,
                         "Remote peer omitted SM helper capability flag; continuing due to permissive configuration"
                     );
@@ -14634,7 +13403,7 @@ mod state {
             }
             (Some(remote_preview), false) => {
                 if remote_preview != caps.sm_openssl_preview {
-                    iroha_logger::warn!(
+                    warn!(
                         %remote_preview,
                         local_preview = %caps.sm_openssl_preview,
                         addr = ?remote_addr,
@@ -14645,7 +13414,7 @@ mod state {
             (None, true) => return Err(crate::Error::HandshakeCryptoMismatch),
             (None, false) => {
                 if caps.sm_openssl_preview {
-                    iroha_logger::warn!(
+                    warn!(
                         addr = ?remote_addr,
                         "Remote peer omitted OpenSSL preview capability; continuing due to permissive configuration"
                     );
@@ -14816,6 +13585,21 @@ mod state {
                 quic_dialer,
             }: Self,
         ) -> Result<ConnectedTo, crate::Error> {
+            let complete = move |connection| ConnectedTo {
+                our_public_address,
+                expected_peer_id: peer_id,
+                key_pair,
+                connection,
+                chain_id,
+                consensus_caps,
+                confidential_caps,
+                crypto_caps,
+                soranet_handshake,
+                local_scion_supported,
+                trust_gossip,
+                relay_role,
+            };
+
             #[cfg(feature = "p2p_ws")]
             async fn dial_ws(
                 peer_addr: &iroha_primitives::addr::SocketAddr,
@@ -14942,7 +13726,7 @@ mod state {
                         Ok(Ok(conn)) => return Ok(conn),
                         Ok(Err(e)) => {
                             if tls_fallback_to_plain {
-                                iroha_logger::warn!(
+                                warn!(
                                     %e,
                                     addr=%peer_addr,
                                     "TLS dial failed; falling back to TCP"
@@ -14957,7 +13741,7 @@ mod state {
                                 "tls dial timeout",
                             );
                             if tls_fallback_to_plain {
-                                iroha_logger::warn!(
+                                warn!(
                                     addr=%peer_addr,
                                     timeout=?dial_timeout,
                                     "TLS dial timed out; falling back to TCP"
@@ -15044,7 +13828,7 @@ mod state {
                         let (send_low, recv_low) = match lo {
                             Ok(Ok((s, r))) => (Some(s), Some(r)),
                             Ok(Err(e)) => {
-                                iroha_logger::debug!(%e, addr=%target, "QUIC low-priority stream open failed; continuing with single stream");
+                                debug!(%e, addr=%target, "QUIC low-priority stream open failed; continuing with single stream");
                                 (None, None)
                             }
                             Err(_) => (None, None),
@@ -15124,20 +13908,7 @@ mod state {
                 )
                 .await
                 {
-                    return Ok(ConnectedTo {
-                        our_public_address,
-                        expected_peer_id: peer_id.clone(),
-                        key_pair,
-                        connection: conn,
-                        chain_id,
-                        consensus_caps,
-                        confidential_caps,
-                        crypto_caps,
-                        soranet_handshake,
-                        local_scion_supported,
-                        trust_gossip,
-                        relay_role,
-                    });
+                    return Ok(complete(conn));
                 }
             }
 
@@ -15147,23 +13918,10 @@ mod state {
                     match dial_quic_like(&peer_addr, dialer, dial_timeout, connection_id).await {
                         Ok(connection) => {
                             crate::network::inc_scion_outbound();
-                            return Ok(ConnectedTo {
-                                our_public_address,
-                                expected_peer_id: peer_id.clone(),
-                                key_pair,
-                                connection,
-                                chain_id,
-                                consensus_caps,
-                                confidential_caps,
-                                crypto_caps,
-                                soranet_handshake,
-                                local_scion_supported,
-                                trust_gossip,
-                                relay_role,
-                            });
+                            return Ok(complete(connection));
                         }
                         Err(err) => {
-                            iroha_logger::warn!(
+                            warn!(
                                 %err,
                                 peer=%peer_addr,
                                 "SCION-preferred dial failed; falling back to legacy dial strategy"
@@ -15199,7 +13957,7 @@ mod state {
                                 res = &mut quic_fut => match res {
                                     Ok(conn) => Ok(conn),
                                     Err(e) => {
-                                        iroha_logger::warn!(%e, addr=%peer_addr, "QUIC dial failed; falling back to TCP-like");
+                                        warn!(%e, addr=%peer_addr, "QUIC dial failed; falling back to TCP-like");
                                         tcp_fut.await
                                     }
                                 },
@@ -15211,7 +13969,7 @@ mod state {
                                             res = &mut quic_fut, if quic_err.is_none() => match res {
                                                 Ok(conn) => break Ok(conn),
                                                 Err(e) => {
-                                                    iroha_logger::debug!(%e, addr=%peer_addr, "QUIC dial failed while racing TCP-like");
+                                                    debug!(%e, addr=%peer_addr, "QUIC dial failed while racing TCP-like");
                                                     if let Err(err) = Self::record_raced_dial_error(
                                                         &mut quic_err,
                                                         tcp_err.is_some(),
@@ -15224,7 +13982,7 @@ mod state {
                                             res = &mut tcp_fut, if tcp_err.is_none() => match res {
                                                 Ok(conn) => break Ok(conn),
                                                 Err(e) => {
-                                                    iroha_logger::debug!(%e, addr=%peer_addr, "TCP-like dial failed while racing QUIC");
+                                                    debug!(%e, addr=%peer_addr, "TCP-like dial failed while racing QUIC");
                                                     if let Err(err) = Self::record_raced_dial_error(
                                                         &mut tcp_err,
                                                         quic_err.is_some(),
@@ -15276,20 +14034,7 @@ mod state {
                             )
                             .await
                             {
-                                return Ok(ConnectedTo {
-                                    our_public_address,
-                                    expected_peer_id: peer_id.clone(),
-                                    key_pair,
-                                    connection: conn,
-                                    chain_id,
-                                    consensus_caps,
-                                    confidential_caps,
-                                    crypto_caps,
-                                    soranet_handshake,
-                                    local_scion_supported,
-                                    trust_gossip,
-                                    relay_role,
-                                });
+                                return Ok(complete(conn));
                             }
                         }
                     }
@@ -15298,20 +14043,7 @@ mod state {
                     return Err(err);
                 }
             };
-            Ok(ConnectedTo {
-                our_public_address,
-                expected_peer_id: peer_id,
-                key_pair,
-                connection,
-                chain_id,
-                consensus_caps,
-                confidential_caps,
-                crypto_caps,
-                soranet_handshake,
-                local_scion_supported,
-                trust_gossip,
-                relay_role,
-            })
+            Ok(complete(connection))
         }
     }
 
@@ -15538,29 +14270,11 @@ mod state {
                     warnings,
                     telemetry,
                 }) => {
-                    let warning_messages = warnings
-                        .iter()
-                        .map(|w| w.message.clone())
-                        .collect::<Vec<_>>();
-                    if let Some(payload) = telemetry {
-                        iroha_logger::warn!(
-                            payload = %String::from_utf8_lossy(&payload),
-                            "SoraNet handshake downgrade telemetry"
-                        );
-                    }
-                    iroha_logger::warn!(
-                        warnings = ?warning_messages,
-                        "SoraNet handshake downgrade detected (outbound)"
-                    );
-                    let summary = if warning_messages.is_empty() {
-                        "capability downgrade detected".to_string()
-                    } else {
-                        format!(
-                            "capability downgrade detected: {}",
-                            warning_messages.join("; ")
-                        )
-                    };
-                    return Err(Error::HandshakeSoranet(summary));
+                    return Err(handshake_downgrade_error(
+                        HandshakeDirection::Outbound,
+                        warnings,
+                        telemetry,
+                    ));
                 }
                 Err(err) => return Err(Error::HandshakeSoranet(err.to_string())),
             };
@@ -15568,22 +14282,7 @@ mod state {
                 write_handshake_frame(&mut connection.write, &client_finish).await?;
             }
 
-            if !secrets.warnings.is_empty() {
-                iroha_logger::warn!(
-                    warnings = ?secrets
-                        .warnings
-                        .iter()
-                        .map(|w| w.message.clone())
-                        .collect::<Vec<_>>(),
-                    "SoraNet handshake reported capability warnings"
-                );
-            }
-            if let Some(payload) = secrets.telemetry_payload.as_ref() {
-                iroha_logger::debug!(
-                    payload = %String::from_utf8_lossy(payload),
-                    "SoraNet handshake telemetry"
-                );
-            }
+            log_handshake_secrets(&secrets);
 
             let cryptographer = {
                 #[cfg(feature = "noise_handshake")]
@@ -15681,29 +14380,11 @@ mod state {
                         warnings,
                         telemetry,
                     }) => {
-                        let warning_messages = warnings
-                            .iter()
-                            .map(|w| w.message.clone())
-                            .collect::<Vec<_>>();
-                        if let Some(payload) = telemetry {
-                            iroha_logger::warn!(
-                                payload = %String::from_utf8_lossy(&payload),
-                                "SoraNet handshake downgrade telemetry"
-                            );
-                        }
-                        iroha_logger::warn!(
-                            warnings = ?warning_messages,
-                            "SoraNet handshake downgrade detected (inbound)"
-                        );
-                        let summary = if warning_messages.is_empty() {
-                            "capability downgrade detected".to_string()
-                        } else {
-                            format!(
-                                "capability downgrade detected: {}",
-                                warning_messages.join("; ")
-                            )
-                        };
-                        return Err(Error::HandshakeSoranet(summary));
+                        return Err(handshake_downgrade_error(
+                            HandshakeDirection::Inbound,
+                            warnings,
+                            telemetry,
+                        ));
                     }
                     Err(err) => return Err(Error::HandshakeSoranet(err.to_string())),
                 };
@@ -15718,22 +14399,7 @@ mod state {
                     .map_err(|err| Error::HandshakeSoranet(err.to_string()))?
             };
 
-            if !secrets.warnings.is_empty() {
-                iroha_logger::warn!(
-                    warnings = ?secrets
-                        .warnings
-                        .iter()
-                        .map(|w| w.message.clone())
-                        .collect::<Vec<_>>(),
-                    "SoraNet handshake reported capability warnings"
-                );
-            }
-            if let Some(payload) = secrets.telemetry_payload.as_ref() {
-                iroha_logger::debug!(
-                    payload = %String::from_utf8_lossy(payload),
-                    "SoraNet handshake telemetry"
-                );
-            }
+            log_handshake_secrets(&secrets);
 
             let cryptographer = {
                 #[cfg(feature = "noise_handshake")]
@@ -15765,22 +14431,6 @@ mod state {
         }
     }
 
-    #[cfg(test)]
-    pub(super) struct SendKeyInit<E: Enc> {
-        pub(super) our_public_address: SocketAddr,
-        pub(super) expected_peer_id: Option<iroha_data_model::prelude::PeerId>,
-        pub(super) key_pair: KeyPair,
-        pub(super) connection: Connection,
-        pub(super) cryptographer: Cryptographer<E>,
-        pub(super) chain_id: iroha_data_model::ChainId,
-        pub(super) consensus_caps: Option<ConsensusHandshakeCaps>,
-        pub(super) confidential_caps: Option<crate::ConfidentialHandshakeCaps>,
-        pub(super) crypto_caps: Option<crate::CryptoHandshakeCaps>,
-        pub(super) relay_role: RelayRole,
-        pub(super) local_scion_supported: bool,
-        pub(super) trust_gossip: bool,
-    }
-
     /// Peer that needs to send key.
     pub(super) struct SendKey<E: Enc> {
         pub(super) our_public_address: SocketAddr,
@@ -15798,38 +14448,6 @@ mod state {
     }
 
     impl<E: Enc> SendKey<E> {
-        #[cfg(test)]
-        pub(super) fn new(init: SendKeyInit<E>) -> Self {
-            let SendKeyInit {
-                our_public_address,
-                expected_peer_id,
-                key_pair,
-                connection,
-                cryptographer,
-                chain_id,
-                consensus_caps,
-                confidential_caps,
-                crypto_caps,
-                relay_role,
-                local_scion_supported,
-                trust_gossip,
-            } = init;
-            Self {
-                our_public_address,
-                expected_peer_id,
-                key_pair,
-                connection,
-                cryptographer,
-                chain_id,
-                consensus_caps,
-                confidential_caps,
-                crypto_caps,
-                relay_role,
-                local_scion_supported,
-                trust_gossip,
-            }
-        }
-
         pub(super) async fn send_our_public_key(
             Self {
                 our_public_address,
@@ -16093,8 +14711,11 @@ mod tests {
     use norito::codec::{DecodeAll, Encode};
     use tokio::io::AsyncWrite;
 
-    use super::{Connection, SoranetHandshakeConfig, cryptographer::Cryptographer, state::*};
-    use crate::{ConfidentialHandshakeCaps, ConsensusConfigCaps, RelayRole};
+    use super::{
+        Connection, ConnectionId, PeerId, SoranetHandshakeConfig, TransportBinding,
+        cryptographer::Cryptographer, state::*,
+    };
+    use crate::{ConfidentialHandshakeCaps, ConsensusConfigCaps, ConsensusMode, RelayRole};
 
     fn sample_consensus_config_caps() -> ConsensusConfigCaps {
         ConsensusConfigCaps {
@@ -16105,39 +14726,32 @@ mod tests {
         }
     }
 
-    #[test]
-    fn consensus_config_mismatch_rejects_execution_policy_drift() {
-        let expected = sample_consensus_config_caps();
-        let mut got = expected;
-        got.execution_policy_hash[0] ^= 1;
-
-        let reason = consensus_config_mismatch(&expected, &got)
-            .expect("one-bit execution-policy drift must fail the handshake");
-        assert!(reason.starts_with("execution_policy_hash mismatch"));
+    fn test_cryptographer(key_byte: u8) -> Cryptographer<ChaCha20Poly1305> {
+        Cryptographer::new_with_raw_key_bytes(&[key_byte; 32]).expect("valid key length")
     }
 
     #[test]
-    fn consensus_config_mismatch_rejects_nexus_policy_digest_drift() {
+    fn consensus_config_mismatch_rejects_each_policy_digest_drift() {
         let expected = sample_consensus_config_caps();
-        let mut got = expected;
-        got.nexus_policy_digest[0] ^= 1;
-
-        let reason = consensus_config_mismatch(&expected, &got)
-            .expect("one-bit Nexus policy drift must fail the handshake");
-        assert!(reason.starts_with("nexus_policy_digest mismatch"));
-    }
-
-    #[test]
-    fn consensus_config_mismatch_rejects_ivm_gas_schedule_drift() {
-        let expected = sample_consensus_config_caps();
-        let mut got = expected;
-        got.ivm_gas_schedule_hash[0] ^= 1;
-
-        let reason = consensus_config_mismatch(&expected, &got)
-            .expect("one-bit IVM gas-schedule drift must fail the handshake");
-        assert!(reason.starts_with("ivm_gas_schedule_hash mismatch"));
-        assert!(reason.contains(&hex_bytes(&expected.ivm_gas_schedule_hash)));
-        assert!(reason.contains(&hex_bytes(&got.ivm_gas_schedule_hash)));
+        for (field, prefix) in [
+            (0, "execution_policy_hash mismatch"),
+            (1, "nexus_policy_digest mismatch"),
+            (2, "ivm_gas_schedule_hash mismatch"),
+        ] {
+            let mut got = expected;
+            match field {
+                0 => got.execution_policy_hash[0] ^= 1,
+                1 => got.nexus_policy_digest[0] ^= 1,
+                _ => got.ivm_gas_schedule_hash[0] ^= 1,
+            }
+            let reason = consensus_config_mismatch(&expected, &got)
+                .expect("one-bit consensus config drift must fail the handshake");
+            assert!(reason.starts_with(prefix));
+            if field == 2 {
+                assert!(reason.contains(&hex_bytes(&expected.ivm_gas_schedule_hash)));
+                assert!(reason.contains(&hex_bytes(&got.ivm_gas_schedule_hash)));
+            }
+        }
     }
 
     struct TrackingWrite {
@@ -16248,6 +14862,102 @@ mod tests {
         GetKey::read_their_public_key(get_key).await
     }
 
+    struct HandshakePairOptions {
+        address: SocketAddr,
+        key_pair: KeyPair,
+        key_byte: u8,
+        capacity: usize,
+        sender_id: ConnectionId,
+        receiver_id: ConnectionId,
+        sender_binding: Option<TransportBinding>,
+        receiver_binding: Option<TransportBinding>,
+        expected_peer_id: Option<PeerId>,
+        sender_chain_id: iroha_data_model::ChainId,
+        receiver_chain_id: iroha_data_model::ChainId,
+        sender_confidential_caps: Option<ConfidentialHandshakeCaps>,
+        receiver_confidential_caps: Option<ConfidentialHandshakeCaps>,
+    }
+
+    impl HandshakePairOptions {
+        fn new(address: &str, key_byte: u8) -> Self {
+            Self {
+                address: address.parse().expect("valid handshake address"),
+                key_pair: KeyPair::random(),
+                key_byte,
+                capacity: 256,
+                sender_id: 1,
+                receiver_id: 2,
+                sender_binding: None,
+                receiver_binding: None,
+                expected_peer_id: None,
+                sender_chain_id: iroha_data_model::ChainId::from("test-chain"),
+                receiver_chain_id: iroha_data_model::ChainId::from("test-chain"),
+                sender_confidential_caps: None,
+                receiver_confidential_caps: None,
+            }
+        }
+
+        fn build(self) -> (SendKey<ChaCha20Poly1305>, GetKey<ChaCha20Poly1305>) {
+            let cryptographer = test_cryptographer(self.key_byte);
+            let (stream_a, stream_b) = tokio::io::duplex(self.capacity);
+            let (sender_read, sender_write) = tokio::io::split(stream_a);
+            let (receiver_read, receiver_write) = tokio::io::split(stream_b);
+            let send_key = SendKey {
+                our_public_address: self.address,
+                expected_peer_id: None,
+                key_pair: self.key_pair,
+                connection: Connection::from_split_with_binding(
+                    self.sender_id,
+                    sender_read,
+                    sender_write,
+                    self.sender_binding,
+                ),
+                cryptographer: cryptographer.clone(),
+                chain_id: self.sender_chain_id,
+                consensus_caps: None,
+                confidential_caps: self.sender_confidential_caps,
+                crypto_caps: None,
+                relay_role: RelayRole::Disabled,
+                local_scion_supported: true,
+                trust_gossip: true,
+            };
+            let get_key = GetKey {
+                connection: Connection::from_split_with_binding(
+                    self.receiver_id,
+                    receiver_read,
+                    receiver_write,
+                    self.receiver_binding,
+                ),
+                expected_peer_id: self.expected_peer_id,
+                cryptographer,
+                chain_id: self.receiver_chain_id,
+                consensus_caps: None,
+                confidential_caps: self.receiver_confidential_caps,
+                crypto_caps: None,
+                relay_role: RelayRole::Disabled,
+                local_scion_supported: true,
+                trust_gossip: true,
+            };
+            (send_key, get_key)
+        }
+    }
+
+    async fn receive_handshake(
+        send_key: SendKey<ChaCha20Poly1305>,
+        get_key: GetKey<ChaCha20Poly1305>,
+    ) -> Result<Ready<ChaCha20Poly1305>, crate::Error> {
+        let sender = tokio::spawn(async move {
+            let _ = SendKey::send_our_public_key(send_key).await?;
+            Result::<(), crate::Error>::Ok(())
+        });
+        let result = GetKey::read_their_public_key(get_key).await;
+        sender
+            .await
+            .expect("sender task panicked")
+            .expect("sending handshake should succeed");
+        result
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn handshake_writes_flush_frames() {
         let mut writer = TrackingWrite::new();
@@ -16279,8 +14989,7 @@ mod tests {
 
     #[test]
     fn handshake_signature_payload_is_consistent_between_sides() {
-        let cryptographer = Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[0xA5; 32])
-            .expect("valid key length");
+        let cryptographer = test_cryptographer(0xA5);
 
         let addr: SocketAddr = "127.0.0.1:1337".parse().unwrap();
         let hello = unsigned_handshake_hello(&KeyPair::random(), addr);
@@ -16306,8 +15015,7 @@ mod tests {
     fn handshake_signature_payload_always_binds_chain_id() {
         let addr: SocketAddr = "127.0.0.1:1337".parse().unwrap();
         let hello = unsigned_handshake_hello(&KeyPair::random(), addr);
-        let cryptographer = Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[0x5A; 32])
-            .expect("valid key length");
+        let cryptographer = test_cryptographer(0x5A);
 
         let chain_a: iroha_data_model::ChainId =
             "00000000-0000-0000-0000-000000000001".parse().unwrap();
@@ -16326,8 +15034,7 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:1337".parse().unwrap();
         let hello = unsigned_handshake_hello(&KeyPair::random(), addr);
         let chain_id = iroha_data_model::ChainId::from("test-chain");
-        let cryptographer = Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[0x3C; 32])
-            .expect("valid key length");
+        let cryptographer = test_cryptographer(0x3C);
         let mut same_compact_prefix = cryptographer.clone();
         same_compact_prefix.session_binding[iroha_crypto::Hash::LENGTH - 1] ^= 1;
         assert_eq!(
@@ -16356,31 +15063,23 @@ mod tests {
 
     #[test]
     fn handshake_signature_payload_binds_all_advertised_capabilities() {
-        let cryptographer = Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[0x6D; 32])
-            .expect("valid key length");
+        let cryptographer = test_cryptographer(0x6D);
         let addr: SocketAddr = "127.0.0.1:1337".parse().unwrap();
         let mut hello = unsigned_handshake_hello(&KeyPair::random(), addr);
         hello.consensus.mode = Some(ConsensusMode::Permissioned);
         hello.confidential.enabled = Some(true);
         hello.crypto.sm_enabled = Some(false);
         let chain_id = iroha_data_model::ChainId::from("test-chain");
-        let expected = handshake_signature_payload::<ChaCha20Poly1305>(
-            &cryptographer,
-            &hello,
-            &chain_id,
-            None,
-        );
+        let payload = |hello| {
+            handshake_signature_payload::<ChaCha20Poly1305>(&cryptographer, hello, &chain_id, None)
+        };
+        let expected = payload(&hello);
 
         let mut changed = hello.clone();
         changed.relay = RelayRole::Hub;
         assert_ne!(
             expected,
-            handshake_signature_payload::<ChaCha20Poly1305>(
-                &cryptographer,
-                &changed,
-                &chain_id,
-                None,
-            ),
+            payload(&changed),
             "relay capability must be authenticated"
         );
 
@@ -16388,12 +15087,7 @@ mod tests {
         changed.consensus.mode = Some(ConsensusMode::Npos);
         assert_ne!(
             expected,
-            handshake_signature_payload::<ChaCha20Poly1305>(
-                &cryptographer,
-                &changed,
-                &chain_id,
-                None,
-            ),
+            payload(&changed),
             "consensus capabilities must be authenticated"
         );
 
@@ -16401,12 +15095,7 @@ mod tests {
         changed.confidential.enabled = Some(false);
         assert_ne!(
             expected,
-            handshake_signature_payload::<ChaCha20Poly1305>(
-                &cryptographer,
-                &changed,
-                &chain_id,
-                None,
-            ),
+            payload(&changed),
             "confidential capabilities must be authenticated"
         );
 
@@ -16414,25 +15103,15 @@ mod tests {
         changed.crypto.sm_enabled = Some(true);
         assert_ne!(
             expected,
-            handshake_signature_payload::<ChaCha20Poly1305>(
-                &cryptographer,
-                &changed,
-                &chain_id,
-                None,
-            ),
+            payload(&changed),
             "cryptographic capabilities must be authenticated"
         );
 
-        let mut changed = hello;
+        let mut changed = hello.clone();
         changed.trust.scion_supported = true;
         assert_ne!(
             expected,
-            handshake_signature_payload::<ChaCha20Poly1305>(
-                &cryptographer,
-                &changed,
-                &chain_id,
-                None,
-            ),
+            payload(&changed),
             "trust and transport capabilities must be authenticated"
         );
     }
@@ -16442,8 +15121,7 @@ mod tests {
         let key_pair = KeyPair::random();
         let addr: SocketAddr = "127.0.0.1:1337".parse().unwrap();
         let chain_id = iroha_data_model::ChainId::from("test-chain");
-        let cryptographer = Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[0x4E; 32])
-            .expect("valid key length");
+        let cryptographer = test_cryptographer(0x4E);
         let mut hello = unsigned_handshake_hello(&key_pair, addr);
         let payload = handshake_signature_payload::<ChaCha20Poly1305>(
             &cryptographer,
@@ -16469,53 +15147,15 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn handshake_rejects_peer_from_a_different_chain() {
-        let addr: SocketAddr = "127.0.0.1:1337".parse().unwrap();
-        let key_pair = KeyPair::random();
-        let cryptographer = Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[0x7C; 32])
-            .expect("valid key length");
-        let (stream_a, stream_b) = tokio::io::duplex(512);
-        let (sender_read, sender_write) = tokio::io::split(stream_a);
-        let (receiver_read, receiver_write) = tokio::io::split(stream_b);
-
-        let send_key = SendKey::<ChaCha20Poly1305>::new(SendKeyInit {
-            our_public_address: addr,
-            expected_peer_id: None,
-            key_pair,
-            connection: Connection::from_split(1, sender_read, sender_write),
-            cryptographer: cryptographer.clone(),
-            chain_id: iroha_data_model::ChainId::from("chain-a"),
-            consensus_caps: None,
-            confidential_caps: None,
-            crypto_caps: None,
-            relay_role: RelayRole::Disabled,
-            local_scion_supported: true,
-            trust_gossip: true,
-        });
-        let get_key = GetKey::<ChaCha20Poly1305> {
-            connection: Connection::from_split(2, receiver_read, receiver_write),
-            expected_peer_id: None,
-            cryptographer,
-            chain_id: iroha_data_model::ChainId::from("chain-b"),
-            consensus_caps: None,
-            confidential_caps: None,
-            crypto_caps: None,
-            relay_role: RelayRole::Disabled,
-            local_scion_supported: true,
-            trust_gossip: true,
-        };
-
-        let sender = tokio::spawn(async move {
-            let _ = SendKey::send_our_public_key(send_key).await?;
-            Result::<(), crate::Error>::Ok(())
-        });
-        let error = match GetKey::read_their_public_key(get_key).await {
+        let mut options = HandshakePairOptions::new("127.0.0.1:1337", 0x7C);
+        options.capacity = 512;
+        options.sender_chain_id = iroha_data_model::ChainId::from("chain-a");
+        options.receiver_chain_id = iroha_data_model::ChainId::from("chain-b");
+        let (send_key, get_key) = options.build();
+        let error = match receive_handshake(send_key, get_key).await {
             Ok(_) => panic!("a handshake signature from a different chain must be rejected"),
             Err(error) => error,
         };
-        sender
-            .await
-            .expect("sender task panicked")
-            .expect("sending handshake should succeed");
 
         assert!(
             matches!(error, crate::Error::Keys(_)),
@@ -16609,161 +15249,78 @@ mod tests {
         }
     }
 
-    async fn confidential_handshake_error(
-        sender_caps: ConfidentialHandshakeCaps,
-        receiver_caps: ConfidentialHandshakeCaps,
-    ) -> crate::Error {
-        confidential_handshake_error_with_caps(Some(sender_caps), Some(receiver_caps)).await
-    }
-
-    async fn confidential_handshake_error_with_caps(
+    async fn assert_confidential_handshake_mismatch(
+        case: &str,
         sender_caps: Option<ConfidentialHandshakeCaps>,
         receiver_caps: Option<ConfidentialHandshakeCaps>,
-    ) -> crate::Error {
-        let addr: SocketAddr = "127.0.0.1:1338".parse().unwrap();
-        let key_pair = KeyPair::random();
-        let cryptographer =
-            Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[12u8; 32]).unwrap();
-
-        let (stream_a, stream_b) = tokio::io::duplex(1024);
-        let (sender_read, sender_write) = tokio::io::split(stream_a);
-        let (receiver_read, receiver_write) = tokio::io::split(stream_b);
-
-        let send_key = SendKey::<ChaCha20Poly1305>::new(SendKeyInit {
-            our_public_address: addr.clone(),
-            expected_peer_id: None,
-            key_pair,
-            connection: Connection::from_split(21, sender_read, sender_write),
-            cryptographer: cryptographer.clone(),
-            chain_id: iroha_data_model::ChainId::from("test-chain"),
-            consensus_caps: None,
-            confidential_caps: sender_caps,
-            crypto_caps: None,
-            relay_role: RelayRole::Disabled,
-            local_scion_supported: true,
-            trust_gossip: true,
-        });
-
-        let get_key = GetKey::<ChaCha20Poly1305> {
-            connection: Connection::from_split(22, receiver_read, receiver_write),
-            expected_peer_id: None,
-            cryptographer,
-            chain_id: iroha_data_model::ChainId::from("test-chain"),
-            consensus_caps: None,
-            confidential_caps: receiver_caps,
-            crypto_caps: None,
-            relay_role: RelayRole::Disabled,
-            local_scion_supported: true,
-            trust_gossip: true,
+    ) {
+        let mut options = HandshakePairOptions::new("127.0.0.1:1338", 12);
+        options.capacity = 1024;
+        options.sender_id = 21;
+        options.receiver_id = 22;
+        options.sender_confidential_caps = sender_caps;
+        options.receiver_confidential_caps = receiver_caps;
+        let (send_key, get_key) = options.build();
+        let error = match receive_handshake(send_key, get_key).await {
+            Ok(_) => panic!("{case}: confidential capability mismatch must reject handshake"),
+            Err(error) => error,
         };
-
-        let sender = tokio::spawn(async move {
-            let _ = SendKey::send_our_public_key(send_key).await?;
-            Result::<(), crate::Error>::Ok(())
-        });
-
-        let err = match GetKey::read_their_public_key(get_key).await {
-            Ok(_) => panic!("confidential capability mismatch must reject handshake"),
-            Err(err) => err,
-        };
-        sender
-            .await
-            .expect("sender task panicked")
-            .expect("sending handshake should succeed");
-
-        err
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handshake_rejects_confidential_zk_policy_hash_mismatch() {
-        let err = confidential_handshake_error(
-            confidential_zk_caps(Some(confidential_feature_digest(Some(0xAA)))),
-            confidential_zk_caps(Some(confidential_feature_digest(Some(0xBB)))),
-        )
-        .await;
-
         assert!(
-            matches!(err, crate::Error::HandshakeConfidentialMismatch),
-            "expected confidential mismatch, got {err:?}"
+            matches!(error, crate::Error::HandshakeConfidentialMismatch),
+            "{case}: expected confidential mismatch, got {error:?}"
         );
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn handshake_rejects_missing_confidential_feature_digest_when_expected() {
-        let err = confidential_handshake_error(
-            confidential_zk_caps(None),
-            confidential_zk_caps(Some(confidential_feature_digest(Some(0xAA)))),
-        )
-        .await;
-
-        assert!(
-            matches!(err, crate::Error::HandshakeConfidentialMismatch),
-            "expected confidential mismatch, got {err:?}"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handshake_rejects_missing_confidential_meta_when_expected() {
-        let err = confidential_handshake_error_with_caps(
-            None,
-            Some(confidential_zk_caps(Some(confidential_feature_digest(
-                Some(0xAA),
-            )))),
-        )
-        .await;
-
-        assert!(
-            matches!(err, crate::Error::HandshakeConfidentialMismatch),
-            "expected confidential mismatch, got {err:?}"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handshake_rejects_missing_zk_policy_hash_when_expected() {
-        let err = confidential_handshake_error(
-            confidential_zk_caps(Some(confidential_feature_digest(None))),
-            confidential_zk_caps(Some(confidential_feature_digest(Some(0xAA)))),
-        )
-        .await;
-
-        assert!(
-            matches!(err, crate::Error::HandshakeConfidentialMismatch),
-            "expected confidential mismatch, got {err:?}"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handshake_rejects_missing_confidential_rules_version_when_expected() {
-        let err = confidential_handshake_error(
-            confidential_zk_caps(Some(confidential_feature_digest_with_rules(
+    async fn handshake_rejects_confidential_digest_metadata_mismatches() {
+        let expected = confidential_zk_caps(Some(confidential_feature_digest(Some(0xAA))));
+        for (case, sender_caps, receiver_caps) in [
+            (
+                "handshake_rejects_confidential_zk_policy_hash_mismatch",
+                Some(confidential_zk_caps(Some(confidential_feature_digest(
+                    Some(0xAA),
+                )))),
+                Some(confidential_zk_caps(Some(confidential_feature_digest(
+                    Some(0xBB),
+                )))),
+            ),
+            (
+                "handshake_rejects_missing_confidential_feature_digest_when_expected",
+                Some(confidential_zk_caps(None)),
+                Some(expected.clone()),
+            ),
+            (
+                "handshake_rejects_missing_confidential_meta_when_expected",
                 None,
-                Some(0xAA),
-            ))),
-            confidential_zk_caps(Some(confidential_feature_digest(Some(0xAA)))),
-        )
-        .await;
-
-        assert!(
-            matches!(err, crate::Error::HandshakeConfidentialMismatch),
-            "expected confidential mismatch, got {err:?}"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handshake_rejects_confidential_rules_version_mismatch() {
-        let err = confidential_handshake_error(
-            confidential_zk_caps(Some(confidential_feature_digest_with_rules(
-                Some(iroha_data_model::confidential::CONFIDENTIAL_RULES_VERSION + 1),
-                Some(0xAA),
-            ))),
-            confidential_zk_caps(Some(confidential_feature_digest(Some(0xAA)))),
-        )
-        .await;
-
-        assert!(
-            matches!(err, crate::Error::HandshakeConfidentialMismatch),
-            "expected confidential mismatch, got {err:?}"
-        );
+                Some(expected.clone()),
+            ),
+            (
+                "handshake_rejects_missing_zk_policy_hash_when_expected",
+                Some(confidential_zk_caps(Some(confidential_feature_digest(
+                    None,
+                )))),
+                Some(expected.clone()),
+            ),
+            (
+                "handshake_rejects_missing_confidential_rules_version_when_expected",
+                Some(confidential_zk_caps(Some(
+                    confidential_feature_digest_with_rules(None, Some(0xAA)),
+                ))),
+                Some(expected.clone()),
+            ),
+            (
+                "handshake_rejects_confidential_rules_version_mismatch",
+                Some(confidential_zk_caps(Some(
+                    confidential_feature_digest_with_rules(
+                        Some(iroha_data_model::confidential::CONFIDENTIAL_RULES_VERSION + 1),
+                        Some(0xAA),
+                    ),
+                ))),
+                Some(expected),
+            ),
+        ] {
+            assert_confidential_handshake_mismatch(case, sender_caps, receiver_caps).await;
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -16790,101 +15347,47 @@ mod tests {
                 confidential_feature_digest_full(None, Some(1), None, Some(1), Some(0xAA)),
             ),
         ] {
-            let err = confidential_handshake_error(
-                confidential_zk_caps(Some(sender_features)),
-                confidential_zk_caps(Some(receiver_features)),
+            assert_confidential_handshake_mismatch(
+                label,
+                Some(confidential_zk_caps(Some(sender_features))),
+                Some(confidential_zk_caps(Some(receiver_features))),
             )
             .await;
-
-            assert!(
-                matches!(err, crate::Error::HandshakeConfidentialMismatch),
-                "{label} should produce confidential mismatch, got {err:?}"
-            );
         }
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn handshake_rejects_confidential_assume_valid_mismatch() {
+    async fn handshake_rejects_confidential_flag_and_backend_mismatches() {
         let features = Some(confidential_feature_digest(Some(0xAA)));
-        let err = confidential_handshake_error(
-            confidential_zk_caps_with_flags(true, "halo2-ipa-pallas", features.clone()),
-            confidential_zk_caps_with_flags(false, "halo2-ipa-pallas", features),
-        )
-        .await;
-
-        assert!(
-            matches!(err, crate::Error::HandshakeConfidentialMismatch),
-            "expected confidential mismatch, got {err:?}"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handshake_rejects_confidential_enabled_mismatch() {
-        let features = Some(confidential_feature_digest(Some(0xAA)));
-        let err = confidential_handshake_error(
-            confidential_zk_caps_full(false, false, "halo2-ipa-pallas", features.clone()),
-            confidential_zk_caps_full(true, false, "halo2-ipa-pallas", features),
-        )
-        .await;
-
-        assert!(
-            matches!(err, crate::Error::HandshakeConfidentialMismatch),
-            "expected confidential mismatch, got {err:?}"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handshake_rejects_confidential_verifier_backend_mismatch() {
-        let features = Some(confidential_feature_digest(Some(0xAA)));
-        let err = confidential_handshake_error(
-            confidential_zk_caps_with_flags(false, "halo2-ipa-pallas-alt", features.clone()),
-            confidential_zk_caps_with_flags(false, "halo2-ipa-pallas", features),
-        )
-        .await;
-
-        assert!(
-            matches!(err, crate::Error::HandshakeConfidentialMismatch),
-            "expected confidential mismatch, got {err:?}"
-        );
+        for (case, sender_caps, receiver_caps) in [
+            (
+                "handshake_rejects_confidential_assume_valid_mismatch",
+                confidential_zk_caps_with_flags(true, "halo2-ipa-pallas", features.clone()),
+                confidential_zk_caps_with_flags(false, "halo2-ipa-pallas", features.clone()),
+            ),
+            (
+                "handshake_rejects_confidential_enabled_mismatch",
+                confidential_zk_caps_full(false, false, "halo2-ipa-pallas", features.clone()),
+                confidential_zk_caps_full(true, false, "halo2-ipa-pallas", features.clone()),
+            ),
+            (
+                "handshake_rejects_confidential_verifier_backend_mismatch",
+                confidential_zk_caps_with_flags(false, "halo2-ipa-pallas-alt", features.clone()),
+                confidential_zk_caps_with_flags(false, "halo2-ipa-pallas", features),
+            ),
+        ] {
+            assert_confidential_handshake_mismatch(case, Some(sender_caps), Some(receiver_caps))
+                .await;
+        }
     }
 
     #[test]
     fn untagged_handshake_is_rejected() {
-        let cryptographer =
-            Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[9u8; 32]).unwrap();
+        let cryptographer = test_cryptographer(9);
         let key_pair = KeyPair::random();
-        let (alg, pk_bytes) = key_pair
-            .public_key()
-            .try_to_bytes()
-            .expect("fixture public key must be valid");
         let addr: SocketAddr = "127.0.0.1:1337".parse().unwrap();
-        let hello = HandshakeHelloV1 {
-            algorithm: alg,
-            public_key: pk_bytes.to_vec(),
-            signature: vec![0u8; 64],
-            addr: addr.clone(),
-            relay: RelayRole::Disabled,
-            consensus: HandshakeConsensusMeta {
-                mode: None,
-                proto_version: None,
-                consensus_fingerprint: None,
-                config: None,
-            },
-            confidential: HandshakeConfidentialMeta {
-                enabled: None,
-                assume_valid: None,
-                verifier_backend: None,
-                features: None,
-            },
-            crypto: HandshakeCryptoMeta {
-                sm_enabled: None,
-                sm_openssl_preview: None,
-            },
-            trust: HandshakeTrustMeta {
-                trust_gossip: true,
-                scion_supported: false,
-            },
-        };
+        let mut hello = unsigned_handshake_hello(&key_pair, addr);
+        hello.signature = vec![0u8; 64];
 
         let raw = hello.encode();
         let encrypted = cryptographer.encrypt(&raw).expect("encrypt raw handshake");
@@ -16897,41 +15400,21 @@ mod tests {
 
     #[test]
     fn versioned_handshake_preserves_trust_flag() {
-        let cryptographer =
-            Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[11u8; 32]).unwrap();
+        let cryptographer = test_cryptographer(11);
         let key_pair = KeyPair::random();
-        let (alg, pk_bytes) = key_pair
-            .public_key()
-            .try_to_bytes()
-            .expect("fixture public key must be valid");
         let addr: SocketAddr = "127.0.0.1:1444".parse().unwrap();
-        let hello = HandshakeHelloV1 {
-            algorithm: alg,
-            public_key: pk_bytes.to_vec(),
-            signature: vec![1u8; 64],
-            addr: addr.clone(),
-            relay: RelayRole::Hub,
-            consensus: HandshakeConsensusMeta {
-                mode: Some(ConsensusMode::Permissioned),
-                proto_version: Some(1),
-                consensus_fingerprint: Some([7u8; 32]),
-                config: None,
-            },
-            confidential: HandshakeConfidentialMeta {
-                enabled: Some(true),
-                assume_valid: Some(false),
-                verifier_backend: Some("backend".to_string()),
-                features: None,
-            },
-            crypto: HandshakeCryptoMeta {
-                sm_enabled: Some(false),
-                sm_openssl_preview: Some(false),
-            },
-            trust: HandshakeTrustMeta {
-                trust_gossip: true,
-                scion_supported: true,
-            },
-        };
+        let mut hello = unsigned_handshake_hello(&key_pair, addr.clone());
+        hello.signature = vec![1u8; 64];
+        hello.relay = RelayRole::Hub;
+        hello.consensus.mode = Some(ConsensusMode::Permissioned);
+        hello.consensus.proto_version = Some(1);
+        hello.consensus.consensus_fingerprint = Some([7u8; 32]);
+        hello.confidential.enabled = Some(true);
+        hello.confidential.assume_valid = Some(false);
+        hello.confidential.verifier_backend = Some("backend".to_string());
+        hello.crypto.sm_enabled = Some(false);
+        hello.crypto.sm_openssl_preview = Some(false);
+        hello.trust.scion_supported = true;
 
         let encrypted =
             encode_handshake_message(&cryptographer, &hello).expect("encode v1 handshake");
@@ -16970,18 +15453,14 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:1337".parse().unwrap();
         let key_pair = KeyPair::random();
         let connection = Connection::from_split(7, tokio::io::empty(), tokio::io::sink());
-        let cryptographer =
-            super::cryptographer::Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(
-                &[42u8; 32],
-            )
-            .expect("valid key length");
+        let cryptographer = test_cryptographer(42);
         let caps = ConfidentialHandshakeCaps {
             enabled: true,
             assume_valid: false,
             verifier_backend: "halo2-ipa-".repeat(7000),
             features: None,
         };
-        let send_key = SendKey::<ChaCha20Poly1305>::new(SendKeyInit {
+        let send_key = SendKey::<ChaCha20Poly1305> {
             our_public_address: addr,
             expected_peer_id: None,
             key_pair,
@@ -16994,7 +15473,7 @@ mod tests {
             relay_role: RelayRole::Disabled,
             local_scion_supported: true,
             trust_gossip: true,
-        });
+        };
         let err = match SendKey::<ChaCha20Poly1305>::send_our_public_key(send_key).await {
             Ok(_) => panic!("expected HandshakeMessageTooLarge error"),
             Err(err) => err,
@@ -17007,55 +15486,10 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn handshake_v1_defaults_to_trust_gossip() {
-        let addr: SocketAddr = "127.0.0.1:1337".parse().unwrap();
-        let key_pair = KeyPair::random();
-        let cryptographer =
-            Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[7u8; 32]).unwrap();
-
-        let (stream_a, stream_b) = tokio::io::duplex(256);
-        let (sender_read, sender_write) = tokio::io::split(stream_a);
-        let (receiver_read, receiver_write) = tokio::io::split(stream_b);
-
-        let send_key = SendKey::<ChaCha20Poly1305>::new(SendKeyInit {
-            our_public_address: addr.clone(),
-            expected_peer_id: None,
-            key_pair,
-            connection: Connection::from_split(1, sender_read, sender_write),
-            cryptographer: cryptographer.clone(),
-            chain_id: iroha_data_model::ChainId::from("test-chain"),
-            consensus_caps: None,
-            confidential_caps: None,
-            crypto_caps: None,
-            relay_role: RelayRole::Disabled,
-            local_scion_supported: true,
-            trust_gossip: true,
-        });
-
-        let get_key = GetKey::<ChaCha20Poly1305> {
-            connection: Connection::from_split(2, receiver_read, receiver_write),
-            expected_peer_id: None,
-            cryptographer,
-            chain_id: iroha_data_model::ChainId::from("test-chain"),
-            consensus_caps: None,
-            confidential_caps: None,
-            crypto_caps: None,
-            relay_role: RelayRole::Disabled,
-            local_scion_supported: true,
-            trust_gossip: true,
-        };
-
-        let sender = tokio::spawn(async move {
-            let _ = SendKey::send_our_public_key(send_key).await?;
-            Result::<(), crate::Error>::Ok(())
-        });
-
-        let ready = GetKey::read_their_public_key(get_key)
+        let (send_key, get_key) = HandshakePairOptions::new("127.0.0.1:1337", 7).build();
+        let ready = receive_handshake(send_key, get_key)
             .await
             .expect("handshake should succeed");
-        sender
-            .await
-            .expect("sender task panicked")
-            .expect("sending handshake should succeed");
 
         assert!(ready.trust_gossip, "handshake should enable trust gossip");
         assert!(
@@ -17064,76 +15498,15 @@ mod tests {
         );
     }
 
-    async fn write_framed_handshake<W>(writer: &mut W, encoded: &[u8])
-    where
-        W: tokio::io::AsyncWrite + Unpin,
-    {
-        use tokio::io::AsyncWriteExt;
-
-        let len = u16::try_from(encoded.len()).expect("fixture handshake message length fits u16");
-        writer.write_u16(len).await.expect("write hello length");
-        writer.write_all(encoded).await.expect("write hello bytes");
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn handshake_rejects_all_zero_signature_material() {
         let addr: SocketAddr = "127.0.0.1:1443".parse().unwrap();
         let key_pair = KeyPair::random();
-        let (algorithm, public_key) = key_pair
-            .public_key()
-            .try_to_bytes()
-            .expect("fixture public key must be valid");
-        let cryptographer =
-            Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[13u8; 32]).unwrap();
-        let hello = HandshakeHelloV1 {
-            algorithm,
-            public_key: public_key.to_vec(),
-            signature: vec![0u8; 64],
-            addr,
-            relay: RelayRole::Disabled,
-            consensus: HandshakeConsensusMeta {
-                mode: None,
-                proto_version: None,
-                consensus_fingerprint: None,
-                config: None,
-            },
-            confidential: HandshakeConfidentialMeta {
-                enabled: None,
-                assume_valid: None,
-                verifier_backend: None,
-                features: None,
-            },
-            crypto: HandshakeCryptoMeta {
-                sm_enabled: None,
-                sm_openssl_preview: None,
-            },
-            trust: HandshakeTrustMeta {
-                trust_gossip: true,
-                scion_supported: false,
-            },
-        };
-        let encoded =
-            encode_handshake_message(&cryptographer, &hello).expect("encode crafted hello");
+        let cryptographer = test_cryptographer(13);
+        let mut hello = unsigned_handshake_hello(&key_pair, addr);
+        hello.signature = vec![0u8; 64];
 
-        let (stream_a, stream_b) = tokio::io::duplex(4096);
-        let (_sender_read, mut sender_write) = tokio::io::split(stream_a);
-        let (receiver_read, receiver_write) = tokio::io::split(stream_b);
-        write_framed_handshake(&mut sender_write, &encoded).await;
-
-        let get_key = GetKey::<ChaCha20Poly1305> {
-            connection: Connection::from_split(15, receiver_read, receiver_write),
-            expected_peer_id: None,
-            cryptographer,
-            chain_id: iroha_data_model::ChainId::from("test-chain"),
-            consensus_caps: None,
-            confidential_caps: None,
-            crypto_caps: None,
-            relay_role: RelayRole::Disabled,
-            local_scion_supported: true,
-            trust_gossip: true,
-        };
-
-        let err = match GetKey::read_their_public_key(get_key).await {
+        let err = match read_crafted_handshake_hello(hello, cryptographer).await {
             Ok(_) => panic!("all-zero handshake signature material must be rejected"),
             Err(err) => err,
         };
@@ -17161,8 +15534,7 @@ mod tests {
         ] {
             let addr: SocketAddr = "127.0.0.1:1443".parse().unwrap();
             let key_pair = KeyPair::random();
-            let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[13u8; 32]).unwrap();
+            let cryptographer = test_cryptographer(13);
             let chain_id = iroha_data_model::ChainId::from("test-chain");
             let mut hello = unsigned_handshake_hello(&key_pair, addr);
             let payload = handshake_signature_payload::<ChaCha20Poly1305>(
@@ -17177,28 +15549,8 @@ mod tests {
                 .to_vec();
             signature[..replacement_r.len()].copy_from_slice(&replacement_r);
             hello.signature = signature;
-            let encoded =
-                encode_handshake_message(&cryptographer, &hello).expect("encode crafted hello");
 
-            let (stream_a, stream_b) = tokio::io::duplex(4096);
-            let (_sender_read, mut sender_write) = tokio::io::split(stream_a);
-            let (receiver_read, receiver_write) = tokio::io::split(stream_b);
-            write_framed_handshake(&mut sender_write, &encoded).await;
-
-            let get_key = GetKey::<ChaCha20Poly1305> {
-                connection: Connection::from_split(15, receiver_read, receiver_write),
-                expected_peer_id: None,
-                cryptographer,
-                chain_id: iroha_data_model::ChainId::from("test-chain"),
-                consensus_caps: None,
-                confidential_caps: None,
-                crypto_caps: None,
-                relay_role: RelayRole::Disabled,
-                local_scion_supported: true,
-                trust_gossip: true,
-            };
-
-            let err = match GetKey::read_their_public_key(get_key).await {
+            let err = match read_crafted_handshake_hello(hello, cryptographer).await {
                 Ok(_) => panic!("{label} Ed25519 handshake signature R must be rejected"),
                 Err(err) => err,
             };
@@ -17217,8 +15569,7 @@ mod tests {
             Algorithm::MlDsa,
         )
         .expect("derive checked ML-DSA handshake fixture keypair");
-        let cryptographer =
-            Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[14u8; 32]).unwrap();
+        let cryptographer = test_cryptographer(14);
         let chain_id = iroha_data_model::ChainId::from("test-chain");
         let mut hello = unsigned_handshake_hello(&key_pair, addr);
         let payload = handshake_signature_payload::<ChaCha20Poly1305>(
@@ -17261,194 +15612,42 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn handshake_accepts_matching_transport_binding() {
-        let addr: SocketAddr = "127.0.0.1:1444".parse().unwrap();
-        let key_pair = KeyPair::random();
-        let cryptographer =
-            Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[9u8; 32]).unwrap();
-        let transport_binding = [0x5Au8; iroha_crypto::Hash::LENGTH];
-
-        let (stream_a, stream_b) = tokio::io::duplex(256);
-        let (sender_read, sender_write) = tokio::io::split(stream_a);
-        let (receiver_read, receiver_write) = tokio::io::split(stream_b);
-
-        let send_key = SendKey::<ChaCha20Poly1305>::new(SendKeyInit {
-            our_public_address: addr,
-            expected_peer_id: None,
-            key_pair,
-            connection: Connection::from_split_with_binding(
-                11,
-                sender_read,
-                sender_write,
-                Some(transport_binding),
-            ),
-            cryptographer: cryptographer.clone(),
-            chain_id: iroha_data_model::ChainId::from("test-chain"),
-            consensus_caps: None,
-            confidential_caps: None,
-            crypto_caps: None,
-            relay_role: RelayRole::Disabled,
-            local_scion_supported: true,
-            trust_gossip: true,
-        });
-
-        let get_key = GetKey::<ChaCha20Poly1305> {
-            connection: Connection::from_split_with_binding(
-                12,
-                receiver_read,
-                receiver_write,
-                Some(transport_binding),
-            ),
-            expected_peer_id: None,
-            cryptographer,
-            chain_id: iroha_data_model::ChainId::from("test-chain"),
-            consensus_caps: None,
-            confidential_caps: None,
-            crypto_caps: None,
-            relay_role: RelayRole::Disabled,
-            local_scion_supported: true,
-            trust_gossip: true,
-        };
-
-        let sender = tokio::spawn(async move {
-            let _ = SendKey::send_our_public_key(send_key).await?;
-            Result::<(), crate::Error>::Ok(())
-        });
-
-        let ready = GetKey::read_their_public_key(get_key)
-            .await
-            .expect("handshake should succeed with matching transport binding");
-        sender
-            .await
-            .expect("sender task panicked")
-            .expect("sending handshake should succeed");
-
-        assert_eq!(ready.connection.transport_binding, Some(transport_binding));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handshake_rejects_mismatched_transport_binding() {
-        let addr: SocketAddr = "127.0.0.1:1446".parse().unwrap();
-        let key_pair = KeyPair::random();
-        let cryptographer =
-            Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[10u8; 32]).unwrap();
-
-        let (stream_a, stream_b) = tokio::io::duplex(256);
-        let (sender_read, sender_write) = tokio::io::split(stream_a);
-        let (receiver_read, receiver_write) = tokio::io::split(stream_b);
-
-        let send_key = SendKey::<ChaCha20Poly1305>::new(SendKeyInit {
-            our_public_address: addr,
-            expected_peer_id: None,
-            key_pair,
-            connection: Connection::from_split_with_binding(
-                13,
-                sender_read,
-                sender_write,
-                Some([0x11u8; iroha_crypto::Hash::LENGTH]),
-            ),
-            cryptographer: cryptographer.clone(),
-            chain_id: iroha_data_model::ChainId::from("test-chain"),
-            consensus_caps: None,
-            confidential_caps: None,
-            crypto_caps: None,
-            relay_role: RelayRole::Disabled,
-            local_scion_supported: true,
-            trust_gossip: true,
-        });
-
-        let get_key = GetKey::<ChaCha20Poly1305> {
-            connection: Connection::from_split_with_binding(
-                14,
-                receiver_read,
-                receiver_write,
-                Some([0x22u8; iroha_crypto::Hash::LENGTH]),
-            ),
-            expected_peer_id: None,
-            cryptographer,
-            chain_id: iroha_data_model::ChainId::from("test-chain"),
-            consensus_caps: None,
-            confidential_caps: None,
-            crypto_caps: None,
-            relay_role: RelayRole::Disabled,
-            local_scion_supported: true,
-            trust_gossip: true,
-        };
-
-        let sender = tokio::spawn(async move {
-            let _ = SendKey::send_our_public_key(send_key).await?;
-            Result::<(), crate::Error>::Ok(())
-        });
-
-        let err = match GetKey::read_their_public_key(get_key).await {
-            Ok(_) => panic!("mismatched transport binding must be rejected"),
-            Err(err) => err,
-        };
-        sender
-            .await
-            .expect("sender task panicked")
-            .expect("sending handshake should succeed");
-
-        assert!(
-            matches!(err, crate::Error::Keys(_)),
-            "expected signature verification failure, got {err:?}"
-        );
+    async fn handshake_transport_binding_requires_an_exact_match() {
+        for (address, key, sender_id, receiver_id, sender_byte, receiver_byte) in [
+            ("127.0.0.1:1444", 9, 11, 12, 0x5A, 0x5A),
+            ("127.0.0.1:1446", 10, 13, 14, 0x11, 0x22),
+        ] {
+            let sender_binding = [sender_byte; iroha_crypto::Hash::LENGTH];
+            let receiver_binding = [receiver_byte; iroha_crypto::Hash::LENGTH];
+            let mut options = HandshakePairOptions::new(address, key);
+            options.sender_id = sender_id;
+            options.receiver_id = receiver_id;
+            options.sender_binding = Some(sender_binding);
+            options.receiver_binding = Some(receiver_binding);
+            let (send_key, get_key) = options.build();
+            match receive_handshake(send_key, get_key).await {
+                Ok(ready) if sender_byte == receiver_byte => {
+                    assert_eq!(ready.connection.transport_binding, Some(sender_binding));
+                }
+                Err(crate::Error::Keys(_)) if sender_byte != receiver_byte => {}
+                _ => panic!("unexpected transport-binding handshake result"),
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn outgoing_handshake_rejects_unexpected_peer_identity() {
-        let addr: SocketAddr = "127.0.0.1:1445".parse().unwrap();
-        let actual_key_pair = KeyPair::random();
         let expected_peer_id =
             iroha_data_model::prelude::PeerId::from(KeyPair::random().public_key().clone());
-        let cryptographer =
-            Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[8u8; 32]).unwrap();
-
-        let (stream_a, stream_b) = tokio::io::duplex(256);
-        let (sender_read, sender_write) = tokio::io::split(stream_a);
-        let (receiver_read, receiver_write) = tokio::io::split(stream_b);
-
-        let send_key = SendKey::<ChaCha20Poly1305>::new(SendKeyInit {
-            our_public_address: addr.clone(),
-            expected_peer_id: None,
-            key_pair: actual_key_pair,
-            connection: Connection::from_split(3, sender_read, sender_write),
-            cryptographer: cryptographer.clone(),
-            chain_id: iroha_data_model::ChainId::from("test-chain"),
-            consensus_caps: None,
-            confidential_caps: None,
-            crypto_caps: None,
-            relay_role: RelayRole::Disabled,
-            local_scion_supported: true,
-            trust_gossip: true,
-        });
-
-        let get_key = GetKey::<ChaCha20Poly1305> {
-            connection: Connection::from_split(4, receiver_read, receiver_write),
-            expected_peer_id: Some(expected_peer_id.clone()),
-            cryptographer,
-            chain_id: iroha_data_model::ChainId::from("test-chain"),
-            consensus_caps: None,
-            confidential_caps: None,
-            crypto_caps: None,
-            relay_role: RelayRole::Disabled,
-            local_scion_supported: true,
-            trust_gossip: true,
-        };
-
-        let sender = tokio::spawn(async move {
-            let _ = SendKey::send_our_public_key(send_key).await?;
-            Result::<(), crate::Error>::Ok(())
-        });
-
-        let err = match GetKey::read_their_public_key(get_key).await {
+        let mut options = HandshakePairOptions::new("127.0.0.1:1445", 8);
+        options.sender_id = 3;
+        options.receiver_id = 4;
+        options.expected_peer_id = Some(expected_peer_id.clone());
+        let (send_key, get_key) = options.build();
+        let err = match receive_handshake(send_key, get_key).await {
             Ok(_) => panic!("unexpected peer identity must be rejected"),
             Err(err) => err,
         };
-        sender
-            .await
-            .expect("sender task panicked")
-            .expect("sending handshake should succeed");
 
         match err {
             crate::Error::HandshakePeerMismatch { expected, found } => {

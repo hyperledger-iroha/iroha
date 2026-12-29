@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 
-use iroha_core::prelude::Hash;
+use iroha_crypto::Hash;
 
 /// Decision emitted after evaluating the compliance policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

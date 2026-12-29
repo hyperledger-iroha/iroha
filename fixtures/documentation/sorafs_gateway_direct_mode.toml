@@ -14,8 +14,8 @@ salt_schedule_dir = "/etc/sorafs/salts"
 [torii.sorafs_gateway.rate_limit]
 # Keep the rolling window conservative while operating outside SoraNet.
 max_requests = 120
-window = "60s"
-ban = "10m"
+window = { secs = 60, nanos = 0 }
+ban = { secs = 600, nanos = 0 }
 
 [torii.sorafs_gateway.direct_mode]
 provider_id_hex = "1111111111111111111111111111111111111111111111111111111111111111"

@@ -1,0 +1,3 @@
+include!("tests/part_001.rs");
+include!("tests/part_002.rs");
+include!("tests/part_003.rs");

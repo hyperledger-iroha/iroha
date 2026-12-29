@@ -2470,704 +2470,7 @@ pub fn global_sorafs_node_otel() -> Arc<SorafsNodeOtel> {
 }
 
 #[cfg(test)]
-mod tests {
-    use norito::{NoritoDeserialize, from_bytes, to_bytes};
-
-    use super::*;
-
-    fn find_metric_line<'a>(dump: &'a str, prefix: &str) -> &'a str {
-        dump.lines()
-            .find(|line| line.starts_with(prefix))
-            .unwrap_or_else(|| panic!("metric line starting with `{prefix}` not found"))
-    }
-
-    fn parse_metric_value(line: &str) -> f64 {
-        line.split_whitespace()
-            .last()
-            .unwrap_or_else(|| panic!("metric line `{line}` missing value"))
-            .parse::<f64>()
-            .unwrap_or_else(|err| panic!("invalid metric value `{line}`: {err}"))
-    }
-
-    fn sample_lane_teu_status() -> NexusLaneTeuStatus {
-        NexusLaneTeuStatus {
-            lane_id: 0,
-            capacity: 20,
-            committed: 10,
-            buckets: NexusLaneTeuBuckets::default(),
-            deferrals: NexusLaneTeuDeferrals::default(),
-            must_serve_truncations: 0,
-            trigger_level: 0,
-            starvation_bound_slots: 4,
-            block_height: 1,
-            finality_lag_slots: 0,
-            settlement_backlog_xor_micro: 0,
-            tx_vertices: 1,
-            tx_edges: 0,
-            overlay_count: 0,
-            overlay_instr_total: 0,
-            overlay_bytes_total: 0,
-            rbc_chunks: 0,
-            rbc_bytes_total: 0,
-            peak_layer_width: 0,
-            layer_count: 0,
-            avg_layer_width: 0,
-            median_layer_width: 0,
-            scheduler_utilization_pct: 0,
-            layer_width_buckets: SchedulerLayerWidthBuckets::default(),
-            detached_prepared: 0,
-            detached_merged: 0,
-            detached_fallback: 0,
-            quarantine_executed: 0,
-            manifest_required: false,
-            manifest_ready: false,
-            alias: String::new(),
-            dataspace_id: 0,
-            dataspace_alias: None,
-            visibility: None,
-            storage_profile: String::new(),
-            lane_type: None,
-            governance: None,
-            settlement: None,
-            scheduler_teu_capacity_override: None,
-            scheduler_starvation_bound_override: None,
-            manifest_path: None,
-            manifest_validators: Vec::new(),
-            manifest_quorum: None,
-            manifest_protected_namespaces: Vec::new(),
-            manifest_runtime_upgrade: None,
-        }
-    }
-
-    fn sample_dataspace_teu_status() -> NexusDataspaceTeuStatus {
-        NexusDataspaceTeuStatus {
-            lane_id: 0,
-            dataspace_id: 0,
-            fault_tolerance: 1,
-            backlog: 1,
-            age_slots: 0,
-            virtual_finish: 0,
-            tx_served: 0,
-            alias: String::new(),
-            description: None,
-        }
-    }
-
-    #[test]
-    fn dataspace_teu_status_roundtrips_fault_tolerance() {
-        let mut status = sample_dataspace_teu_status();
-        status.fault_tolerance = 2;
-
-        let bytes = to_bytes(&status).expect("serialize status");
-        let archived = from_bytes(&bytes).expect("deserialize status");
-        let decoded = NexusDataspaceTeuStatus::deserialize(archived);
-
-        assert_eq!(decoded.fault_tolerance, status.fault_tolerance);
-    }
-
-    #[test]
-    fn recent_rejected_transactions_prune_after_window() {
-        let metrics = Metrics::default();
-        metrics.record_rejected_transactions(2, 1_000);
-        metrics.record_rejected_transactions(3, 2_000);
-
-        assert_eq!(metrics.last_rejection_at_ms(), Some(2_000));
-        assert_eq!(metrics.txs_rejected_recent_5m(2_500), 5);
-        assert_eq!(metrics.txs_rejected_recent_5m(302_000), 3);
-        assert_eq!(metrics.txs_rejected_recent_5m(303_000), 0);
-    }
-
-    #[test]
-    fn da_receipt_metrics_retain_only_the_latest_epoch_per_lane() {
-        let metrics = Metrics::default();
-        metrics.record_da_receipt_outcome(7, 3, 5, "attacker-controlled", false);
-        metrics.set_da_receipt_cursor(7, 3, 5);
-        metrics.set_da_receipt_cursor(7, 3, 4);
-        metrics.set_da_receipt_cursor(7, 2, u64::MAX);
-        metrics.set_da_receipt_cursor(7, 4, 1);
-
-        let status = metrics.da_receipt_cursor_status();
-        assert_eq!(status.len(), 1);
-        assert_eq!(status[0].lane_id, 7);
-        assert_eq!(status[0].epoch, 4);
-        assert_eq!(status[0].highest_sequence, 1);
-        assert_eq!(
-            metrics
-                .torii_da_receipts_total
-                .with_label_values(&["unknown", "7"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .torii_da_receipt_epoch
-                .with_label_values(&["7"])
-                .get(),
-            4
-        );
-        assert_eq!(
-            metrics
-                .torii_da_receipt_highest_sequence
-                .with_label_values(&["7"])
-                .get(),
-            1
-        );
-        assert!(
-            metrics
-                .torii_da_receipts_total
-                .collect()
-                .iter()
-                .flat_map(prometheus::proto::MetricFamily::get_metric)
-                .flat_map(prometheus::proto::Metric::get_label)
-                .all(|label| label.name() != "epoch"),
-            "epoch must be a gauge value, never a Prometheus label"
-        );
-    }
-
-    #[test]
-    fn da_receipt_metric_lanes_are_capped_prunable_and_poison_tolerant() {
-        let metrics = Metrics::default();
-        for lane_id in 0..u32::try_from(MAX_ACTIVE_EXECUTION_LANES).expect("bound fits u32") {
-            metrics.set_da_receipt_cursor(lane_id, 1, 1);
-        }
-        metrics.set_da_receipt_cursor(u32::MAX, 1, 1);
-        assert_eq!(
-            metrics.da_receipt_cursor_status().len(),
-            MAX_ACTIVE_EXECUTION_LANES
-        );
-        assert!(
-            metrics
-                .da_receipt_cursor_status()
-                .iter()
-                .all(|cursor| cursor.lane_id != u32::MAX)
-        );
-
-        metrics.prune_da_receipt_lanes([7]);
-        assert!(
-            metrics
-                .da_receipt_cursor_status()
-                .iter()
-                .all(|cursor| cursor.lane_id != 7)
-        );
-        let dump = metrics.try_to_string().expect("metrics should encode");
-        assert!(
-            !dump.lines().any(|line| {
-                line.starts_with("torii_da_receipt") && line.contains("lane=\"7\"")
-            }),
-            "retired-lane receipt series must be removed"
-        );
-
-        let lanes = Arc::clone(&metrics.da_receipt_metric_lanes);
-        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = lanes.write().expect("lock should initially be healthy");
-            panic!("poison DA receipt metric state");
-        }));
-        assert!(poisoned.is_err());
-        metrics.set_da_receipt_cursor(7, 2, 3);
-        assert!(
-            metrics
-                .da_receipt_cursor_status()
-                .iter()
-                .any(|cursor| cursor.lane_id == 7
-                    && cursor.epoch == 2
-                    && cursor.highest_sequence == 3),
-            "metrics must recover the poisoned cache instead of panicking"
-        );
-    }
-
-    #[test]
-    fn status_strip_nexus_clears_lane_fields() {
-        let mut status = Status {
-            teu_lane_commit: vec![sample_lane_teu_status()],
-            teu_dataspace_backlog: vec![sample_dataspace_teu_status()],
-            dataspace_catalog: vec![NexusDataspaceCatalogStatus {
-                lane_id: 0,
-                lane_alias: "lane-x".into(),
-                dataspace_id: 0,
-                alias: "universal".into(),
-                visibility: "public".into(),
-                storage_profile: "full_replica".into(),
-                manifest_required: false,
-                manifest_ready: true,
-                sealed: false,
-                manifest_path: None,
-                protected_namespaces: Vec::new(),
-            }],
-            da_receipt_cursors: vec![DaReceiptCursorStatus {
-                lane_id: 0,
-                epoch: 1,
-                highest_sequence: 2,
-            }],
-            sumeragi: Some(SumeragiConsensusStatus {
-                lane_governance_sealed_total: 1,
-                lane_governance_sealed_aliases: vec!["lane-x".into()],
-                ..SumeragiConsensusStatus::default()
-            }),
-            ..Status::default()
-        };
-
-        status.strip_nexus();
-
-        assert!(status.teu_lane_commit.is_empty());
-        assert!(status.teu_dataspace_backlog.is_empty());
-        assert!(status.dataspace_catalog.is_empty());
-        assert!(status.da_receipt_cursors.is_empty());
-        let consensus = status.sumeragi.expect("consensus present");
-        assert_eq!(consensus.lane_governance_sealed_total, 0);
-        assert!(consensus.lane_governance_sealed_aliases.is_empty());
-    }
-
-    #[cfg(not(feature = "otel-exporter"))]
-    #[test]
-    fn sorafs_node_otel_new_and_record_sample_do_not_panic_without_exporter() {
-        let otel = SorafsNodeOtel::new();
-        otel.record_micropayment_sample(
-            "provider",
-            MicropaymentCreditSnapshot {
-                deterministic_charge: 10_u64.into(),
-                credit_generated: 5_u64.into(),
-                credit_applied: 4_u64.into(),
-                credit_carry: 1_u64.into(),
-                outstanding: 2_u64.into(),
-            },
-            MicropaymentTicketCounters {
-                processed: 3,
-                won: 1,
-                duplicate: 0,
-            },
-        );
-    }
-
-    #[test]
-    fn micropayment_credit_snapshot_norito_roundtrip_preserves_exact_quantities() {
-        let snapshot = MicropaymentCreditSnapshot {
-            deterministic_charge: "0.0000000001".parse().expect("canonical sub-nano quantity"),
-            credit_generated: "340282366920938463463374607431768211456"
-                .parse()
-                .expect("canonical quantity wider than u128"),
-            credit_applied: "1.25".parse().expect("canonical fractional quantity"),
-            credit_carry: 0_u64.into(),
-            outstanding: "0.000000000000000001"
-                .parse()
-                .expect("canonical exact quantity"),
-        };
-
-        let bytes = to_bytes(&snapshot).expect("encode exact micropayment snapshot");
-        let archived = from_bytes::<MicropaymentCreditSnapshot>(&bytes)
-            .expect("archive exact micropayment snapshot");
-        let decoded = MicropaymentCreditSnapshot::deserialize(archived);
-
-        assert_eq!(decoded, snapshot);
-    }
-
-    #[cfg(not(feature = "otel-exporter"))]
-    #[test]
-    fn sorafs_reconciliation_otel_new_and_record_do_not_panic_without_exporter() {
-        let otel = SorafsReconciliationOtel::new();
-        otel.record_run("success");
-        otel.record_divergence(2);
-    }
-
-    #[test]
-    fn records_fastpq_execution_mode_metrics() {
-        let metrics = Metrics::default();
-        metrics.record_fastpq_execution_mode("auto", "cpu", "none", "apple-m4", "m4", "integrated");
-        let value = metrics
-            .fastpq_execution_mode_total
-            .with_label_values(&["auto", "cpu", "none", "apple-m4", "m4", "integrated"])
-            .get();
-        assert_eq!(value, 1, "FASTPQ execution mode counter increments");
-    }
-
-    #[test]
-    fn records_fastpq_gpu_disable_and_parity_metrics() {
-        let metrics = Metrics::default();
-        metrics.inc_fastpq_gpu_disable(
-            "poseidon_merkle_pairs",
-            "cpu_parity_mismatch",
-            "apple-m4",
-            "m4",
-            "integrated",
-        );
-        metrics.inc_fastpq_gpu_parity_failure(
-            "poseidon_merkle_pairs",
-            "cpu_parity_mismatch",
-            "apple-m4",
-            "m4",
-            "integrated",
-        );
-        assert_eq!(
-            metrics
-                .fastpq_gpu_disable_total
-                .with_label_values(&[
-                    "poseidon_merkle_pairs",
-                    "cpu_parity_mismatch",
-                    "apple-m4",
-                    "m4",
-                    "integrated",
-                ])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .fastpq_gpu_parity_failure_total
-                .with_label_values(&[
-                    "poseidon_merkle_pairs",
-                    "cpu_parity_mismatch",
-                    "apple-m4",
-                    "m4",
-                    "integrated",
-                ])
-                .get(),
-            1
-        );
-    }
-
-    #[test]
-    fn records_fastpq_proof_sidecar_metrics() {
-        let metrics = Metrics::default();
-        metrics.set_fastpq_proof_sidecar_queue_depth(7);
-        metrics.inc_fastpq_proof_sidecar_event("enqueued");
-        assert_eq!(metrics.fastpq_proof_sidecar_queue_depth.get(), 7);
-        assert_eq!(
-            metrics
-                .fastpq_proof_sidecar_events_total
-                .with_label_values(&["enqueued"])
-                .get(),
-            1
-        );
-    }
-
-    #[test]
-    fn records_fastpq_metal_queue_metrics() {
-        let metrics = Metrics::default();
-        let lanes = [
-            FastpqMetalQueueLaneSample {
-                index: 0,
-                dispatch_count: 10,
-                max_in_flight: 2,
-                busy_ms: 25.0,
-                overlap_ms: 5.0,
-            },
-            FastpqMetalQueueLaneSample {
-                index: 1,
-                dispatch_count: 5,
-                max_in_flight: 1,
-                busy_ms: 10.0,
-                overlap_ms: 2.0,
-            },
-        ];
-        let sample = FastpqMetalQueueSample {
-            limit: 4,
-            max_in_flight: 3,
-            dispatch_count: 20,
-            window_ms: 50.0,
-            busy_ms: 30.0,
-            overlap_ms: 12.5,
-            lanes: &lanes,
-        };
-        metrics.record_fastpq_metal_queue_stats("apple-m4", "m4", "integrated", &sample);
-
-        let depth_limit = metrics
-            .fastpq_metal_queue_depth
-            .with_label_values(&["apple-m4", "m4", "integrated", "limit"])
-            .get();
-        assert!(
-            (depth_limit - 4.0).abs() < f64::EPSILON,
-            "depth limit recorded"
-        );
-        let window_seconds = metrics
-            .fastpq_metal_queue_depth
-            .with_label_values(&["apple-m4", "m4", "integrated", "window_seconds"])
-            .get();
-        assert!(
-            (window_seconds - 0.05).abs() < f64::EPSILON,
-            "window seconds recorded"
-        );
-        let busy_ratio = metrics
-            .fastpq_metal_queue_ratio
-            .with_label_values(&["apple-m4", "m4", "integrated", "global", "busy"])
-            .get();
-        assert!(
-            (busy_ratio - 0.6).abs() < 1e-9,
-            "global busy ratio derived from sample"
-        );
-        let lane_busy_ratio = metrics
-            .fastpq_metal_queue_ratio
-            .with_label_values(&["apple-m4", "m4", "integrated", "lane-0", "busy"])
-            .get();
-        assert!(
-            (lane_busy_ratio - 0.5).abs() < 1e-9,
-            "lane duty cycle recorded"
-        );
-    }
-
-    #[test]
-    fn records_fastpq_zero_fill_metrics() {
-        let metrics = Metrics::default();
-        metrics.record_fastpq_zero_fill("apple-m4", "m4", "integrated", 0.25, 32_000);
-
-        let duration = metrics
-            .fastpq_zero_fill_duration_ms
-            .with_label_values(&["apple-m4", "m4", "integrated"])
-            .get();
-        assert!((duration - 0.25).abs() < f64::EPSILON);
-        let bandwidth = metrics
-            .fastpq_zero_fill_bandwidth_gbps
-            .with_label_values(&["apple-m4", "m4", "integrated"])
-            .get();
-        // (32_000 bytes * 8 bits) / (0.25 ms * 1e6) = 1.024 Gbps
-        assert!((bandwidth - 1.024).abs() < 1e-6);
-    }
-
-    #[test]
-    fn scheduler_layer_width_buckets_norito_json_roundtrip() {
-        let values = [1, 2, 3, 4, 5, 6, 7, 8];
-        let buckets = SchedulerLayerWidthBuckets::from(values);
-        assert_eq!(buckets.as_slice(), &values);
-
-        let bytes = to_bytes(&buckets).expect("serialize buckets");
-        let archived =
-            from_bytes::<SchedulerLayerWidthBuckets>(&bytes).expect("archived buckets payload");
-        let decoded = norito::core::NoritoDeserialize::deserialize(archived);
-        assert_eq!(decoded.as_slice(), &values);
-
-        let json_bytes = norito::json::to_vec(&buckets).expect("JSON encode buckets");
-        let parsed: SchedulerLayerWidthBuckets =
-            norito::json::from_slice(&json_bytes).expect("JSON decode buckets");
-        assert_eq!(parsed.as_slice(), &values);
-        let json_repr = String::from_utf8(json_bytes).expect("utf8 json encoding");
-        assert!(
-            json_repr.contains('[') && json_repr.contains(']'),
-            "unexpected JSON payload: {json_repr}"
-        );
-    }
-
-    #[test]
-    fn scheduler_layer_width_buckets_from_slice_pads_and_truncates() {
-        let input = [42_u64, 7, 9];
-        let buckets = SchedulerLayerWidthBuckets::from_slice(&input);
-        let mut expected = [0_u64; 8];
-        expected[..input.len()].copy_from_slice(&input);
-        assert_eq!(buckets.as_slice(), &expected);
-
-        let long_input = [11_u64; 16];
-        let truncated = SchedulerLayerWidthBuckets::from_slice(&long_input);
-        assert!(truncated.as_slice().iter().all(|&value| value == 11));
-    }
-
-    #[test]
-    fn taikai_ingest_snapshot_tracks_latest_values() {
-        let metrics = Metrics::default();
-        metrics.observe_taikai_ingest_latency("cluster-a", "stream-main", 150);
-        metrics.observe_taikai_live_edge_drift("cluster-a", "stream-main", -37);
-        metrics.inc_taikai_ingest_error("cluster-a", "stream-main", "decode");
-
-        let snapshots = metrics.taikai_ingest_status();
-        assert_eq!(snapshots.len(), 1);
-        let snapshot = &snapshots[0];
-        assert_eq!(snapshot.cluster, "cluster-a");
-        assert_eq!(snapshot.stream, "stream-main");
-        assert_eq!(snapshot.last_latency_ms, Some(150));
-        assert_eq!(snapshot.last_live_edge_drift_ms, Some(-37));
-        assert_eq!(snapshot.error_counts.len(), 1);
-        assert_eq!(snapshot.error_counts[0].reason, "decode");
-        assert_eq!(snapshot.error_counts[0].total, 1);
-    }
-
-    #[test]
-    fn taikai_ingest_snapshot_prunes_oldest_streams() {
-        let metrics = Metrics::default();
-        for idx in 0..=TAIKAI_INGEST_SNAPSHOT_CAP {
-            let stream = format!("stream-{idx}");
-            metrics.observe_taikai_ingest_latency("cluster-a", &stream, 10);
-        }
-
-        let snapshots = metrics.taikai_ingest_status();
-        assert!(
-            snapshots.len() <= TAIKAI_INGEST_SNAPSHOT_CAP,
-            "expected snapshots to be bounded, found {} entries",
-            snapshots.len()
-        );
-        let newest = format!("stream-{TAIKAI_INGEST_SNAPSHOT_CAP}");
-        assert!(
-            snapshots.iter().any(|snapshot| snapshot.stream == newest),
-            "most recent stream should be retained"
-        );
-        assert!(
-            snapshots
-                .iter()
-                .all(|snapshot| snapshot.stream != "stream-0"),
-            "oldest stream should be evicted"
-        );
-    }
-
-    #[test]
-    fn taikai_ingest_error_reasons_are_capped() {
-        let metrics = Metrics::default();
-        for idx in 0..=TAIKAI_INGEST_ERROR_REASON_CAP {
-            metrics.inc_taikai_ingest_error("cluster-a", "stream-main", &format!("reason-{idx}"));
-        }
-        metrics.inc_taikai_ingest_error("cluster-a", "stream-main", "reason-new");
-
-        let snapshots = metrics.taikai_ingest_status();
-        let snapshot = snapshots
-            .iter()
-            .find(|entry| entry.stream == "stream-main")
-            .expect("stream-main present");
-        assert!(
-            snapshot.error_counts.len() <= TAIKAI_INGEST_ERROR_REASON_CAP,
-            "expected error reasons to be capped"
-        );
-        assert!(
-            snapshot
-                .error_counts
-                .iter()
-                .any(|entry| entry.reason == "reason-new"),
-            "newest reason should be inserted after eviction"
-        );
-        assert!(
-            snapshot
-                .error_counts
-                .iter()
-                .all(|entry| entry.reason != "reason-0"),
-            "oldest reason should be evicted to enforce the cap"
-        );
-    }
-
-    #[test]
-    fn taikai_ingest_drift_gauge_preserves_sign() {
-        let metrics = Metrics::default();
-        metrics.observe_taikai_live_edge_drift("cluster-a", "stream-main", -42);
-
-        let dump = metrics.try_to_string().expect("metrics text");
-        let line = find_metric_line(
-            &dump,
-            "taikai_ingest_live_edge_drift_signed_ms{cluster=\"cluster-a\"",
-        );
-        let value = parse_metric_value(line);
-        assert!(
-            (value + 42.0).abs() < 1e-6,
-            "expected signed drift gauge to retain negative value, got {value}"
-        );
-    }
-
-    #[test]
-    fn metrics_export_strips_lane_labels_when_nexus_disabled() {
-        let metrics = Metrics::default();
-        metrics.set_lane_block_height("lane-0", "global", 7);
-        metrics.txs.with_label_values(&["committed"]).inc();
-
-        let enabled = metrics
-            .try_to_string_with_nexus_gate(true)
-            .expect("metrics text");
-        assert!(
-            enabled.contains("nexus_lane_block_height"),
-            "lane metrics should be present when Nexus is enabled"
-        );
-
-        let filtered = metrics
-            .try_to_string_with_nexus_gate(false)
-            .expect("filtered metrics");
-        assert!(
-            !filtered.contains("nexus_lane_block_height"),
-            "lane metrics should be stripped when Nexus is disabled: {filtered}"
-        );
-        assert!(
-            filtered.contains("txs{type=\"committed\"}"),
-            "non-lane metrics must remain after filtering: {filtered}"
-        );
-    }
-
-    #[test]
-    fn taikai_alias_rotation_snapshot_tracks_latest_manifest() {
-        let metrics = Metrics::default();
-        metrics.record_taikai_alias_rotation(
-            "cluster-a",
-            "event-main",
-            "stream-main",
-            "sora",
-            "docs",
-            10,
-            20,
-            "deadbeef",
-        );
-        metrics.record_taikai_alias_rotation(
-            "cluster-a",
-            "event-main",
-            "stream-main",
-            "sora",
-            "docs",
-            10,
-            24,
-            "cafebabe",
-        );
-
-        let snapshots = metrics.taikai_alias_rotation_status();
-        assert_eq!(snapshots.len(), 1);
-        let snapshot = &snapshots[0];
-        assert_eq!(snapshot.cluster, "cluster-a");
-        assert_eq!(snapshot.event, "event-main");
-        assert_eq!(snapshot.stream, "stream-main");
-        assert_eq!(snapshot.alias_namespace, "sora");
-        assert_eq!(snapshot.alias_name, "docs");
-        assert_eq!(snapshot.window_start_sequence, 10);
-        assert_eq!(snapshot.window_end_sequence, 24);
-        assert_eq!(snapshot.manifest_digest_hex, "cafebabe");
-        assert_eq!(snapshot.rotations_total, 2);
-        assert!(snapshot.last_updated_unix > 0);
-
-        let dump = metrics.try_to_string().expect("metrics text");
-        let metric_line = find_metric_line(
-            &dump,
-            "taikai_trm_alias_rotations_total{alias_name=\"docs\",alias_namespace=\"sora\"",
-        );
-        assert!(
-            metric_line.contains("cluster=\"cluster-a\"")
-                && metric_line.contains("event=\"event-main\"")
-                && metric_line.contains("stream=\"stream-main\""),
-            "metric labels should include cluster/event/stream"
-        );
-        let observed = parse_metric_value(metric_line);
-        assert!(
-            (observed - 2.0).abs() < f64::EPSILON,
-            "expected counter to reflect total rotations"
-        );
-    }
-
-    #[test]
-    fn duplicate_metric_panic_flag_follows_override() {
-        let flag = duplicate_metrics_flag();
-        let previous = flag.load(Ordering::Relaxed);
-
-        set_duplicate_metrics_panic(true);
-        assert!(duplicate_metrics_should_panic());
-        set_duplicate_metrics_panic(false);
-        assert!(!duplicate_metrics_should_panic());
-
-        // Restore prior state to avoid leaking configuration between tests.
-        flag.store(previous, Ordering::Relaxed);
-    }
-
-    #[test]
-    fn metrics_default_registers_without_duplicate_metrics() {
-        struct DuplicateMetricsGuard(bool);
-
-        impl Drop for DuplicateMetricsGuard {
-            fn drop(&mut self) {
-                set_duplicate_metrics_panic(self.0);
-            }
-        }
-
-        let flag = duplicate_metrics_flag();
-        let previous = flag.load(Ordering::Relaxed);
-        set_duplicate_metrics_panic(true);
-        let _guard = DuplicateMetricsGuard(previous);
-
-        let _metrics = Metrics::default();
-    }
-}
+mod tests;
 
 #[cfg(feature = "otel-exporter")]
 fn install_otlp_metrics_exporter(
@@ -6705,6 +6008,273 @@ where
     }
 }
 
+const METRIC_METADATA_COUNT: usize = 868;
+const METRIC_METADATA_HEADER: &str = "# iroha-telemetry metric metadata v1\n";
+const METRIC_METADATA_SOURCE: &str = include_str!("metrics/metric_metadata.v1.tsv");
+const METRIC_METADATA_OFFSETS: [[u32; 2]; METRIC_METADATA_COUNT] = build_metric_metadata_offsets();
+
+const fn build_metric_metadata_offsets() -> [[u32; 2]; METRIC_METADATA_COUNT] {
+    let source = METRIC_METADATA_SOURCE.as_bytes();
+    let header = METRIC_METADATA_HEADER.as_bytes();
+    if source.len() > u32::MAX as usize || source.len() < header.len() {
+        panic!("invalid metric metadata asset length");
+    }
+
+    let mut cursor = 0;
+    while cursor < header.len() {
+        if source[cursor] != header[cursor] {
+            panic!("invalid metric metadata asset header");
+        }
+        cursor += 1;
+    }
+
+    let mut offsets = [[0_u32; 2]; METRIC_METADATA_COUNT];
+    let mut row = 0;
+    while row < METRIC_METADATA_COUNT {
+        let name_start = cursor;
+        while cursor < source.len() && source[cursor] != b'\t' {
+            if source[cursor] == b'\n' || source[cursor] == b'\r' || source[cursor] == 0 {
+                panic!("invalid metric metadata name");
+            }
+            cursor += 1;
+        }
+        if cursor == name_start || cursor == source.len() {
+            panic!("missing metric metadata name or separator");
+        }
+        let name_end = cursor;
+        cursor += 1;
+
+        let help_start = cursor;
+        while cursor < source.len() && source[cursor] != b'\n' {
+            if source[cursor] == b'\t' || source[cursor] == b'\r' || source[cursor] == 0 {
+                panic!("invalid metric metadata help");
+            }
+            cursor += 1;
+        }
+        if cursor == help_start || cursor == source.len() {
+            panic!("missing metric metadata help or terminator");
+        }
+
+        offsets[row] = [name_end as u32, cursor as u32];
+        cursor += 1;
+        row += 1;
+    }
+    if cursor != source.len() {
+        panic!("unexpected metric metadata rows");
+    }
+    offsets
+}
+
+fn metric_metadata_row(index: usize) -> (&'static str, &'static str) {
+    let [name_end, help_end] = METRIC_METADATA_OFFSETS[index];
+    let name_start = if index == 0 {
+        METRIC_METADATA_HEADER.len()
+    } else {
+        METRIC_METADATA_OFFSETS[index - 1][1] as usize + 1
+    };
+    let name_end = name_end as usize;
+    let help_end = help_end as usize;
+    (
+        &METRIC_METADATA_SOURCE[name_start..name_end],
+        &METRIC_METADATA_SOURCE[name_end + 1..help_end],
+    )
+}
+
+struct MetricMetadata {
+    offset: std::cell::Cell<usize>,
+}
+
+impl MetricMetadata {
+    const fn new() -> Self {
+        Self {
+            offset: std::cell::Cell::new(0),
+        }
+    }
+
+    fn next(&self) -> (&'static str, &'static str) {
+        let offset = self.offset.get();
+        if offset == METRIC_METADATA_COUNT {
+            panic!("metric metadata asset exhausted");
+        }
+        self.offset.set(offset + 1);
+        metric_metadata_row(offset)
+    }
+
+    fn assert_exhausted(&self) {
+        if self.offset.get() != METRIC_METADATA_COUNT {
+            panic!("metric metadata asset has unused rows");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn metric_metadata_asset_matches_legacy_order_and_content() {
+    const LEGACY_BLAKE3: [u8; 32] = [
+        0xca, 0x32, 0x5d, 0x39, 0x7d, 0xe1, 0x69, 0xdd, 0x5e, 0xb7, 0xb5, 0x19, 0xa3, 0xff, 0x2d,
+        0xbe, 0x33, 0xa5, 0x33, 0x87, 0x8e, 0x94, 0x6d, 0xf8, 0x70, 0x8b, 0x77, 0xcb, 0xe6, 0xe9,
+        0x9e, 0x32,
+    ];
+
+    let metadata = MetricMetadata::new();
+    let mut hasher = blake3::Hasher::new();
+    let mut row = 0;
+    while row < METRIC_METADATA_COUNT {
+        let (name, help) = metadata.next();
+        hasher.update(name.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(help.as_bytes());
+        hasher.update(&[0]);
+        row += 1;
+    }
+    metadata.assert_exhausted();
+    assert_eq!(hasher.finalize().as_bytes(), &LEGACY_BLAKE3);
+}
+
+fn int_counter(metadata: &MetricMetadata) -> IntCounter {
+    let (name, help) = metadata.next();
+    IntCounter::new(name, help).expect("Infallible")
+}
+
+fn int_gauge(metadata: &MetricMetadata) -> IntGauge {
+    let (name, help) = metadata.next();
+    IntGauge::new(name, help).expect("Infallible")
+}
+
+fn gauge(metadata: &MetricMetadata) -> Gauge {
+    let (name, help) = metadata.next();
+    Gauge::new(name, help).expect("Infallible")
+}
+
+fn u64_gauge(metadata: &MetricMetadata) -> GenericGauge<AtomicU64> {
+    let (name, help) = metadata.next();
+    GenericGauge::new(name, help).expect("Infallible")
+}
+
+fn int_counter_vec(metadata: &MetricMetadata, labels: &[&str]) -> IntCounterVec {
+    let (name, help) = metadata.next();
+    IntCounterVec::new(Opts::new(name, help), labels).expect("Infallible")
+}
+
+fn int_gauge_vec(metadata: &MetricMetadata, labels: &[&str]) -> IntGaugeVec {
+    let (name, help) = metadata.next();
+    IntGaugeVec::new(Opts::new(name, help), labels).expect("Infallible")
+}
+
+fn gauge_vec(metadata: &MetricMetadata, labels: &[&str]) -> GaugeVec {
+    let (name, help) = metadata.next();
+    GaugeVec::new(Opts::new(name, help), labels).expect("Infallible")
+}
+
+fn counter_vec(metadata: &MetricMetadata, labels: &[&str]) -> CounterVec {
+    let (name, help) = metadata.next();
+    CounterVec::new(Opts::new(name, help), labels).expect("Infallible")
+}
+
+fn u64_gauge_vec(metadata: &MetricMetadata, labels: &[&str]) -> GenericGaugeVec<AtomicU64> {
+    let (name, help) = metadata.next();
+    GenericGaugeVec::new(Opts::new(name, help), labels).expect("Infallible")
+}
+
+fn histogram_vec(metadata: &MetricMetadata, labels: &[&str]) -> HistogramVec {
+    let (name, help) = metadata.next();
+    HistogramVec::new(HistogramOpts::new(name, help), labels).expect("Infallible")
+}
+
+fn histogram(metadata: &MetricMetadata, buckets: Vec<f64>) -> Histogram {
+    let (name, help) = metadata.next();
+    Histogram::with_opts(HistogramOpts::new(name, help).buckets(buckets)).expect("Infallible")
+}
+
+fn histogram_vec_with_buckets(
+    metadata: &MetricMetadata,
+    buckets: Vec<f64>,
+    labels: &[&str],
+) -> HistogramVec {
+    let (name, help) = metadata.next();
+    HistogramVec::new(HistogramOpts::new(name, help).buckets(buckets), labels).expect("Infallible")
+}
+
+fn register_guarded<C: Collector + Clone + 'static>(registry: &Registry, metric: &C) {
+    if let Err(err) = registry.register(Box::new(metric.clone())) {
+        let is_duplicate = matches!(&err, prometheus::Error::AlreadyReg);
+        assert!(
+            !(duplicate_metrics_should_panic() && is_duplicate),
+            "Duplicate metric registration attempted: {err}"
+        );
+        assert!(is_duplicate, "Metric registration failed: {err}");
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "Duplicate metric registration attempted: {:?}: {err}",
+            metric.desc()
+        );
+    }
+}
+
+struct MetricFactory<'a> {
+    registry: &'a Registry,
+    metadata: &'a MetricMetadata,
+}
+
+impl<'a> MetricFactory<'a> {
+    fn new(registry: &'a Registry, metadata: &'a MetricMetadata) -> Self {
+        Self { registry, metadata }
+    }
+
+    fn registered<C: Collector + Clone + 'static>(&self, metric: C) -> C {
+        register_guarded(self.registry, &metric);
+        metric
+    }
+
+    fn counter(&self) -> IntCounter {
+        self.registered(int_counter(self.metadata))
+    }
+
+    fn signed_gauge(&self) -> IntGauge {
+        self.registered(int_gauge(self.metadata))
+    }
+
+    fn float_gauge(&self) -> Gauge {
+        self.registered(gauge(self.metadata))
+    }
+
+    fn gauge(&self) -> GenericGauge<AtomicU64> {
+        self.registered(u64_gauge(self.metadata))
+    }
+
+    fn counter_vec(&self, labels: &[&str]) -> IntCounterVec {
+        self.registered(int_counter_vec(self.metadata, labels))
+    }
+
+    fn signed_gauge_vec(&self, labels: &[&str]) -> IntGaugeVec {
+        self.registered(int_gauge_vec(self.metadata, labels))
+    }
+
+    fn float_gauge_vec(&self, labels: &[&str]) -> GaugeVec {
+        self.registered(gauge_vec(self.metadata, labels))
+    }
+
+    fn float_counter_vec(&self, labels: &[&str]) -> CounterVec {
+        self.registered(counter_vec(self.metadata, labels))
+    }
+
+    fn gauge_vec(&self, labels: &[&str]) -> GenericGaugeVec<AtomicU64> {
+        self.registered(u64_gauge_vec(self.metadata, labels))
+    }
+
+    fn histogram_vec(&self, labels: &[&str]) -> HistogramVec {
+        self.registered(histogram_vec(self.metadata, labels))
+    }
+
+    fn histogram(&self, buckets: Vec<f64>) -> Histogram {
+        self.registered(histogram(self.metadata, buckets))
+    }
+
+    fn bucket_histogram_vec(&self, buckets: Vec<f64>, labels: &[&str]) -> HistogramVec {
+        self.registered(histogram_vec_with_buckets(self.metadata, buckets, labels))
+    }
+}
+
 /// Prometheus metric registry plus cached status snapshots exposed by telemetry.
 pub struct Metrics {
     /// Total number of transactions
@@ -8499,129 +8069,45 @@ impl Default for Metrics {
         clippy::inconsistent_struct_constructor
     )]
     fn default() -> Self {
-        // Helper: guarded registration (panics on duplicates in debug, infallible in release)
-        fn register_guarded<C: Collector + Clone + 'static>(reg: &Registry, metric: &C) {
-            if let Err(err) = reg.register(Box::new(metric.clone())) {
-                let is_duplicate = matches!(&err, prometheus::Error::AlreadyReg);
-                assert!(
-                    !(duplicate_metrics_should_panic() && is_duplicate),
-                    "Duplicate metric registration attempted: {err}"
-                );
-                assert!(is_duplicate, "Metric registration failed: {err}");
-                #[cfg(debug_assertions)]
-                {
-                    eprintln!(
-                        "Duplicate metric registration attempted: {:?}: {err}",
-                        metric.desc()
-                    );
-                }
-            }
-        }
-        macro_rules! register {
-            ($reg:expr, $metric:expr)=> {
-                register_guarded(&$reg, &$metric);
-            };
-            ($reg:expr, $metric:expr,$($metrics:expr),+)=>{
-                register!($reg, $metric);
-                register!($reg, $($metrics),+);
-            }
-        }
-        // NOTE(telemetry): Metric registration below is guarded via `register_guarded`,
+        // NOTE(telemetry): Metric construction below is guarded via `MetricFactory`,
         // which panics in debug builds on duplicate/invalid metric names. This catches
         // collisions early during development and keeps release builds lean.
-        let txs = IntCounterVec::new(Opts::new("txs", "Transactions committed"), &["type"])
-            .expect("Infallible");
-        let isi = IntCounterVec::new(
-            Opts::new("isi", "Iroha special instructions handled by this peer"),
-            &["type", "success_status"],
-        )
-        .expect("Infallible");
-        let isi_times = HistogramVec::new(
-            HistogramOpts::new("isi_times", "Time to handle isi in this peer"),
-            &["type"],
-        )
-        .expect("Infallible");
-        let tx_amounts = Histogram::with_opts(
-            HistogramOpts::new(
-                "tx_amount",
-                "average amount involved in a transaction on this peer",
-            )
-            .buckets(
-                // Amounts can vary wildly.
-                // Capturing range
-                //   from -10^10 to 10^10
-                //   with the step of 2 decimal points (10 steps)
-                vec![
-                    -10_00_00_00_00.0,
-                    -10_00_00_00.0,
-                    -10_00_00.0,
-                    -10_00.0,
-                    -10.0,
-                    0.0,
-                    10.0,
-                    10_00.0,
-                    10_00_00.0,
-                    10_00_00_00.0,
-                    10_00_00_00_00.0,
-                ],
-            ),
-        )
-        .expect("Infallible");
-        let block_height =
-            IntCounter::new("block_height", "Current block height").expect("Infallible");
-        let block_height_non_empty = IntCounter::new(
-            "block_height_non_empty",
-            "Current count of non-empty blocks",
-        )
-        .expect("Infallible");
-        let last_commit_time_ms = GenericGauge::new(
-            "last_commit_time_ms",
-            "Time (since block creation) it took for the latest block to be committed by this peer",
-        )
-        .expect("Infallible");
-        let last_block_committed_at_ms = GenericGauge::new(
-            "last_block_committed_at_ms",
-            "Millisecond UNIX timestamp when this peer last processed a committed block",
-        )
-        .expect("Infallible");
-        let last_non_empty_block_committed_at_ms = GenericGauge::new(
-            "last_non_empty_block_committed_at_ms",
-            "Millisecond UNIX timestamp when this peer last processed a committed non-empty block",
-        )
-        .expect("Infallible");
-        let commit_time_ms = Histogram::with_opts(
-            HistogramOpts::new("commit_time_ms", "Average block commit time on this peer")
-                .buckets(prometheus::exponential_buckets(100.0, 4.0, 5).expect("inputs are valid")),
-        )
-        .expect("Infallible");
-        let slot_duration_ms = Histogram::with_opts(
-            HistogramOpts::new(
-                "iroha_slot_duration_ms",
-                "Slot duration distribution in milliseconds (NX-18 finality SLO).",
-            )
-            .buckets(vec![
-                250.0, 500.0, 750.0, 1_000.0, 1_250.0, 1_500.0, 2_000.0, 3_000.0,
-            ]),
-        )
-        .expect("Infallible");
-        let slot_duration_ms_latest = GenericGauge::new(
-            "iroha_slot_duration_ms_latest",
-            "Latest observed slot duration (ms) for NX-18 finality tracking.",
-        )
-        .expect("Infallible");
-        let da_quorum_ratio = Gauge::new(
-            "iroha_da_quorum_ratio",
-            "Rolling fraction of slots that satisfied the DA quorum (0-1).",
-        )
-        .expect("Infallible");
-        let sm_syscall_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_sm_syscall_total",
-                "SM helper syscalls observed (labels: kind, mode)",
-            ),
-            &["kind", "mode"],
-        )
-        .expect("Infallible");
+        let registry = Registry::new();
+        let d = MetricMetadata::new();
+        let m = MetricFactory::new(&registry, &d);
+        let txs = m.counter_vec(&["type"]);
+        let isi = m.counter_vec(&["type", "success_status"]);
+        let isi_times = m.histogram_vec(&["type"]);
+        let tx_amounts = m.histogram(
+            // Amounts can vary wildly. Capture -10^10 through 10^10 in ten
+            // two-decimal-point steps, plus zero.
+            vec![
+                -10_00_00_00_00.0,
+                -10_00_00_00.0,
+                -10_00_00.0,
+                -10_00.0,
+                -10.0,
+                0.0,
+                10.0,
+                10_00.0,
+                10_00_00.0,
+                10_00_00_00.0,
+                10_00_00_00_00.0,
+            ],
+        );
+        let block_height = m.counter();
+        let block_height_non_empty = m.counter();
+        let last_commit_time_ms = m.gauge();
+        let last_block_committed_at_ms = m.gauge();
+        let last_non_empty_block_committed_at_ms = m.gauge();
+        let commit_time_ms =
+            m.histogram(prometheus::exponential_buckets(100.0, 4.0, 5).expect("inputs are valid"));
+        let slot_duration_ms = m.histogram(vec![
+            250.0, 500.0, 750.0, 1_000.0, 1_250.0, 1_500.0, 2_000.0, 3_000.0,
+        ]);
+        let slot_duration_ms_latest = m.gauge();
+        let da_quorum_ratio = m.float_gauge();
+        let sm_syscall_total = m.counter_vec(&["kind", "mode"]);
         for (kind, mode) in [
             ("hash", "-"),
             ("verify", "-"),
@@ -8632,399 +8118,97 @@ impl Default for Metrics {
         ] {
             let _ = sm_syscall_total.with_label_values(&[kind, mode]);
         }
-        let sm_openssl_preview = GenericGauge::new(
-            "iroha_sm_openssl_preview",
-            "Whether the OpenSSL-backed SM preview helpers are enabled (0/1).",
-        )
-        .expect("Infallible");
-        let zk_halo2_enabled = GenericGauge::new(
-            "iroha_zk_halo2_enabled",
-            "Whether Halo2 verification is enabled for the host (0/1).",
-        )
-        .expect("Infallible");
-        let zk_halo2_curve_id = GenericGauge::new(
-            "iroha_zk_halo2_curve_id",
-            "Active Halo2 curve identifier (0=Pallas, 1=Pasta, 2=Goldilocks, 3=Bn254).",
-        )
-        .expect("Infallible");
-        let zk_halo2_backend_id = GenericGauge::new(
-            "iroha_zk_halo2_backend_id",
-            "Active Halo2 backend identifier (0=IPA, 1=Unsupported).",
-        )
-        .expect("Infallible");
-        let zk_halo2_max_k = GenericGauge::new(
-            "iroha_zk_halo2_max_k",
-            "Maximum supported Halo2 circuit exponent (k).",
-        )
-        .expect("Infallible");
-        let zk_halo2_verifier_budget_ms = GenericGauge::new(
-            "iroha_zk_halo2_verifier_budget_ms",
-            "Halo2 verifier soft budget in milliseconds.",
-        )
-        .expect("Infallible");
-        let zk_halo2_verifier_max_batch = GenericGauge::new(
-            "iroha_zk_halo2_verifier_max_batch",
-            "Maximum proofs allowed in a Halo2 batch verification.",
-        )
-        .expect("Infallible");
-        let zk_halo2_verifier_worker_threads = GenericGauge::new(
-            "iroha_zk_halo2_verifier_worker_threads",
-            "Number of worker threads serving ZK lane verification.",
-        )
-        .expect("Infallible");
-        let zk_halo2_verifier_queue_cap = GenericGauge::new(
-            "iroha_zk_halo2_verifier_queue_cap",
-            "Effective ZK lane queue capacity.",
-        )
-        .expect("Infallible");
-        let zk_lane_enqueue_wait_total = IntCounter::new(
-            "iroha_zk_lane_enqueue_wait_total",
-            "Count of ZK lane admissions that required a bounded wait.",
-        )
-        .expect("Infallible");
-        let zk_lane_enqueue_timeout_total = IntCounter::new(
-            "iroha_zk_lane_enqueue_timeout_total",
-            "Count of ZK lane admissions that timed out under saturation.",
-        )
-        .expect("Infallible");
-        let zk_lane_drop_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_zk_lane_drop_total",
-                "Terminal ZK lane drops grouped by reason.",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let zk_lane_retry_enqueued_total = IntCounter::new(
-            "iroha_zk_lane_retry_enqueued_total",
-            "Count of important tasks enqueued into the ZK lane retry ring.",
-        )
-        .expect("Infallible");
-        let zk_lane_retry_replayed_total = IntCounter::new(
-            "iroha_zk_lane_retry_replayed_total",
-            "Count of tasks replayed from the ZK lane retry ring.",
-        )
-        .expect("Infallible");
-        let zk_lane_retry_exhausted_total = IntCounter::new(
-            "iroha_zk_lane_retry_exhausted_total",
-            "Count of tasks dropped after exhausting ZK lane retry attempts.",
-        )
-        .expect("Infallible");
-        let zk_lane_pending_depth = GenericGauge::new(
-            "iroha_zk_lane_pending_depth",
-            "Current number of tasks buffered in ZK lane dispatch backlog.",
-        )
-        .expect("Infallible");
-        let zk_lane_retry_ring_depth = GenericGauge::new(
-            "iroha_zk_lane_retry_ring_depth",
-            "Current number of tasks buffered in the ZK lane retry ring.",
-        )
-        .expect("Infallible");
-        let zk_verifier_cache_events_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_zk_verifier_cache_events_total",
-                "Verifier cache events grouped by cache name and event (hit|miss|insert|evict).",
-            ),
-            &["cache", "event"],
-        )
-        .expect("Infallible");
-        let confidential_gas_base_verify = GenericGauge::new(
-            "iroha_confidential_gas_base_verify",
-            "Base gas charged when verifying a confidential proof.",
-        )
-        .expect("Infallible");
-        let confidential_gas_per_public_input = GenericGauge::new(
-            "iroha_confidential_gas_per_public_input",
-            "Gas multiplier per confidential proof public input.",
-        )
-        .expect("Infallible");
-        let confidential_gas_per_proof_byte = GenericGauge::new(
-            "iroha_confidential_gas_per_proof_byte",
-            "Gas multiplier per confidential proof byte.",
-        )
-        .expect("Infallible");
-        let confidential_gas_per_nullifier = GenericGauge::new(
-            "iroha_confidential_gas_per_nullifier",
-            "Gas multiplier per confidential nullifier.",
-        )
-        .expect("Infallible");
-        let confidential_gas_per_commitment = GenericGauge::new(
-            "iroha_confidential_gas_per_commitment",
-            "Gas multiplier per confidential commitment.",
-        )
-        .expect("Infallible");
-        let ivm_gas_schedule_hash_lo = GenericGauge::new(
-            "iroha_ivm_gas_schedule_hash_lo",
-            "Lower 64 bits of the canonical IVM gas schedule hash.",
-        )
-        .expect("Infallible");
-        let ivm_gas_schedule_hash_hi = GenericGauge::new(
-            "iroha_ivm_gas_schedule_hash_hi",
-            "Upper 64 bits of the canonical IVM gas schedule hash.",
-        )
-        .expect("Infallible");
-        let confidential_tree_commitments = GenericGaugeVec::new(
-            Opts::new(
-                "iroha_confidential_tree_commitments",
-                "Current number of confidential commitments per asset.",
-            ),
-            &["asset_id"],
-        )
-        .expect("Infallible");
-        let confidential_tree_depth = GenericGaugeVec::new(
-            Opts::new(
-                "iroha_confidential_tree_depth",
-                "Current Merkle depth for the confidential tree per asset.",
-            ),
-            &["asset_id"],
-        )
-        .expect("Infallible");
-        let confidential_root_history_entries = GenericGaugeVec::new(
-            Opts::new(
-                "iroha_confidential_root_history_entries",
-                "Root history entries retained for the confidential tree per asset.",
-            ),
-            &["asset_id"],
-        )
-        .expect("Infallible");
-        let confidential_frontier_checkpoints = GenericGaugeVec::new(
-            Opts::new(
-                "iroha_confidential_frontier_checkpoints",
-                "Frontier checkpoints tracked for the confidential tree per asset.",
-            ),
-            &["asset_id"],
-        )
-        .expect("Infallible");
-        let confidential_frontier_last_height = GenericGaugeVec::new(
-            Opts::new(
-                "iroha_confidential_frontier_last_checkpoint_height",
-                "Height of the most recent frontier checkpoint per asset.",
-            ),
-            &["asset_id"],
-        )
-        .expect("Infallible");
-        let confidential_frontier_last_commitments = GenericGaugeVec::new(
-            Opts::new(
-                "iroha_confidential_frontier_last_checkpoint_commitments",
-                "Commitment count captured at the latest frontier checkpoint per asset.",
-            ),
-            &["asset_id"],
-        )
-        .expect("Infallible");
-        let confidential_root_evictions_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_confidential_root_evictions_total",
-                "Confidential root history eviction counter per asset.",
-            ),
-            &["asset_id"],
-        )
-        .expect("Infallible");
-        let confidential_frontier_evictions_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_confidential_frontier_evictions_total",
-                "Confidential frontier eviction counter per asset.",
-            ),
-            &["asset_id"],
-        )
-        .expect("Infallible");
-        let oracle_price_local_per_xor = Gauge::new(
-            "iroha_oracle_price_local_per_xor",
-            "Latest oracle TWAP quoted as local tokens per XOR.",
-        )
-        .expect("Infallible");
-        let oracle_twap_window_seconds = GenericGauge::new(
-            "iroha_oracle_twap_window_seconds",
-            "TWAP window length used by the oracle in seconds.",
-        )
-        .expect("Infallible");
-        let oracle_haircut_basis_points = GenericGauge::new(
-            "iroha_oracle_haircut_basis_points",
-            "Effective haircut applied by the oracle (basis points).",
-        )
-        .expect("Infallible");
-        let oracle_staleness_seconds = Gauge::new(
-            "iroha_oracle_staleness_seconds",
-            "Oracle staleness in seconds at the time of the last settlement.",
-        )
-        .expect("Infallible");
-        let oracle_observations_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_oracle_observations_total",
-                "Number of oracle observations aggregated per feed slot.",
-            ),
+        let sm_openssl_preview = m.gauge();
+        let zk_halo2_enabled = m.gauge();
+        let zk_halo2_curve_id = m.gauge();
+        let zk_halo2_backend_id = m.gauge();
+        let zk_halo2_max_k = m.gauge();
+        let zk_halo2_verifier_budget_ms = m.gauge();
+        let zk_halo2_verifier_max_batch = m.gauge();
+        let zk_halo2_verifier_worker_threads = m.gauge();
+        let zk_halo2_verifier_queue_cap = m.gauge();
+        let zk_lane_enqueue_wait_total = m.counter();
+        let zk_lane_enqueue_timeout_total = m.counter();
+        let zk_lane_drop_total = m.counter_vec(&["reason"]);
+        let zk_lane_retry_enqueued_total = m.counter();
+        let zk_lane_retry_replayed_total = m.counter();
+        let zk_lane_retry_exhausted_total = m.counter();
+        let zk_lane_pending_depth = m.gauge();
+        let zk_lane_retry_ring_depth = m.gauge();
+        let zk_verifier_cache_events_total = m.counter_vec(&["cache", "event"]);
+        let confidential_gas_base_verify = m.gauge();
+        let confidential_gas_per_public_input = m.gauge();
+        let confidential_gas_per_proof_byte = m.gauge();
+        let confidential_gas_per_nullifier = m.gauge();
+        let confidential_gas_per_commitment = m.gauge();
+        let ivm_gas_schedule_hash_lo = m.gauge();
+        let ivm_gas_schedule_hash_hi = m.gauge();
+        let confidential_tree_commitments = m.gauge_vec(&["asset_id"]);
+        let confidential_tree_depth = m.gauge_vec(&["asset_id"]);
+        let confidential_root_history_entries = m.gauge_vec(&["asset_id"]);
+        let confidential_frontier_checkpoints = m.gauge_vec(&["asset_id"]);
+        let confidential_frontier_last_height = m.gauge_vec(&["asset_id"]);
+        let confidential_frontier_last_commitments = m.gauge_vec(&["asset_id"]);
+        let confidential_root_evictions_total = m.counter_vec(&["asset_id"]);
+        let confidential_frontier_evictions_total = m.counter_vec(&["asset_id"]);
+        let oracle_price_local_per_xor = m.float_gauge();
+        let oracle_twap_window_seconds = m.gauge();
+        let oracle_haircut_basis_points = m.gauge();
+        let oracle_staleness_seconds = m.float_gauge();
+        let oracle_observations_total = m.counter_vec(&["feed_id"]);
+        let oracle_aggregation_duration_ms = m.bucket_histogram_vec(
+            vec![1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0],
             &["feed_id"],
-        )
-        .expect("Infallible");
-        let oracle_aggregation_duration_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "iroha_oracle_aggregation_duration_ms",
-                "Oracle aggregation wall-clock duration in milliseconds.",
-            )
-            .buckets(vec![1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0]),
-            &["feed_id"],
-        )
-        .expect("Infallible");
-        let oracle_rewards_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_oracle_rewards_total",
-                "Total mantissa units rewarded to oracle providers per feed.",
-            ),
-            &["feed_id"],
-        )
-        .expect("Infallible");
-        let oracle_penalties_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_oracle_penalties_total",
-                "Total mantissa units slashed from oracle providers per feed.",
-            ),
-            &["feed_id"],
-        )
-        .expect("Infallible");
-        let oracle_feed_events_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_oracle_feed_events_total",
-                "Total oracle feed events aggregated per feed.",
-            ),
-            &["feed_id"],
-        )
-        .expect("Infallible");
-        let oracle_feed_events_with_evidence_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_oracle_feed_events_with_evidence_total",
-                "Oracle feed events that carried at least one evidence hash.",
-            ),
-            &["feed_id"],
-        )
-        .expect("Infallible");
-        let oracle_evidence_hashes_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_oracle_evidence_hashes_total",
-                "Total oracle evidence hashes attached to feed events per feed.",
-            ),
-            &["feed_id"],
-        )
-        .expect("Infallible");
+        );
+        let oracle_rewards_total = m.counter_vec(&["feed_id"]);
+        let oracle_penalties_total = m.counter_vec(&["feed_id"]);
+        let oracle_feed_events_total = m.counter_vec(&["feed_id"]);
+        let oracle_feed_events_with_evidence_total = m.counter_vec(&["feed_id"]);
+        let oracle_evidence_hashes_total = m.counter_vec(&["feed_id"]);
 
-        let fastpq_execution_mode_total = IntCounterVec::new(
-            Opts::new(
-                "fastpq_execution_mode_total",
-                "FASTPQ execution mode resolutions grouped by requested/resolved/backend and per-device labels.",
-            ),
-            &[
-                "requested",
-                "resolved",
-                "backend",
-                "device_class",
-                "chip_family",
-                "gpu_kind",
-            ],
-        )
-        .expect("Infallible");
-        let fastpq_poseidon_pipeline_total = IntCounterVec::new(
-            Opts::new(
-                "fastpq_poseidon_pipeline_total",
-                "FASTPQ Poseidon pipeline resolutions grouped by requested/resolved/path and per-device labels.",
-            ),
-            &[
-                "requested",
-                "resolved",
-                "path",
-                "device_class",
-                "chip_family",
-                "gpu_kind",
-            ],
-        )
-        .expect("Infallible");
-        let fastpq_gpu_disable_total = IntCounterVec::new(
-            Opts::new(
-                "fastpq_gpu_disable_total",
-                "FASTPQ GPU accelerator disable events grouped by accelerator/reason and per-device labels.",
-            ),
-            &[
-                "accelerator",
-                "reason",
-                "device_class",
-                "chip_family",
-                "gpu_kind",
-            ],
-        )
-        .expect("Infallible");
-        let fastpq_gpu_parity_failure_total = IntCounterVec::new(
-            Opts::new(
-                "fastpq_gpu_parity_failure_total",
-                "FASTPQ sampled GPU parity failures grouped by accelerator/reason and per-device labels.",
-            ),
-            &[
-                "accelerator",
-                "reason",
-                "device_class",
-                "chip_family",
-                "gpu_kind",
-            ],
-        )
-        .expect("Infallible");
-        let fastpq_proof_sidecar_queue_depth = GenericGauge::new(
-            "fastpq_proof_sidecar_queue_depth",
-            "FASTPQ proof sidecar queue depth.",
-        )
-        .expect("Infallible");
-        let fastpq_proof_sidecar_events_total = IntCounterVec::new(
-            Opts::new(
-                "fastpq_proof_sidecar_events_total",
-                "FASTPQ proof sidecar persistence events grouped by event.",
-            ),
-            &["event"],
-        )
-        .expect("Infallible");
-        let fastpq_metal_queue_ratio = GaugeVec::new(
-            Opts::new(
-                "fastpq_metal_queue_ratio",
-                "FASTPQ Metal queue duty-cycle ratios (labels: device_class, chip_family, gpu_kind, queue, metric=busy|overlap).",
-            ),
-            &["device_class", "chip_family", "gpu_kind", "queue", "metric"],
-        )
-        .expect("Infallible");
-        let fastpq_metal_queue_depth = GaugeVec::new(
-            Opts::new(
-                "fastpq_metal_queue_depth",
-                "FASTPQ Metal queue depth snapshot (labels: device_class, chip_family, gpu_kind, metric=limit|max_in_flight|dispatch_count|window_seconds).",
-            ),
-            &["device_class", "chip_family", "gpu_kind", "metric"],
-        )
-        .expect("Infallible");
-        let fastpq_zero_fill_duration_ms = GaugeVec::new(
-            Opts::new(
-                "fastpq_zero_fill_duration_ms",
-                "FASTPQ host zero-fill duration samples in milliseconds (labels: device_class, chip_family, gpu_kind).",
-            ),
-            &["device_class", "chip_family", "gpu_kind"],
-        )
-        .expect("Infallible");
-        let fastpq_zero_fill_bandwidth_gbps = GaugeVec::new(
-            Opts::new(
-                "fastpq_zero_fill_bandwidth_gbps",
-                "FASTPQ host zero-fill bandwidth derived from runtime telemetry (labels: device_class, chip_family, gpu_kind).",
-            ),
-            &["device_class", "chip_family", "gpu_kind"],
-        )
-        .expect("Infallible");
+        let fastpq_execution_mode_total = m.counter_vec(&[
+            "requested",
+            "resolved",
+            "backend",
+            "device_class",
+            "chip_family",
+            "gpu_kind",
+        ]);
+        let fastpq_poseidon_pipeline_total = m.counter_vec(&[
+            "requested",
+            "resolved",
+            "path",
+            "device_class",
+            "chip_family",
+            "gpu_kind",
+        ]);
+        let fastpq_gpu_disable_total = m.counter_vec(&[
+            "accelerator",
+            "reason",
+            "device_class",
+            "chip_family",
+            "gpu_kind",
+        ]);
+        let fastpq_gpu_parity_failure_total = m.counter_vec(&[
+            "accelerator",
+            "reason",
+            "device_class",
+            "chip_family",
+            "gpu_kind",
+        ]);
+        let fastpq_proof_sidecar_queue_depth = m.gauge();
+        let fastpq_proof_sidecar_events_total = m.counter_vec(&["event"]);
+        let fastpq_metal_queue_ratio =
+            m.float_gauge_vec(&["device_class", "chip_family", "gpu_kind", "queue", "metric"]);
+        let fastpq_metal_queue_depth =
+            m.float_gauge_vec(&["device_class", "chip_family", "gpu_kind", "metric"]);
+        let fastpq_zero_fill_duration_ms =
+            m.float_gauge_vec(&["device_class", "chip_family", "gpu_kind"]);
+        let fastpq_zero_fill_bandwidth_gbps =
+            m.float_gauge_vec(&["device_class", "chip_family", "gpu_kind"]);
 
-        let sm_syscall_failures_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_sm_syscall_failures_total",
-                "SM helper syscall failures (labels: kind, mode, reason)",
-            ),
-            &["kind", "mode", "reason"],
-        )
-        .expect("Infallible");
-        let settlement_events_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_settlement_events_total",
-                "Settlement events grouped by kind/outcome/reason",
-            ),
-            &["kind", "outcome", "reason"],
-        )
-        .expect("Infallible");
+        let sm_syscall_failures_total = m.counter_vec(&["kind", "mode", "reason"]);
+        let settlement_events_total = m.counter_vec(&["kind", "outcome", "reason"]);
         for kind in ["dvp", "pvp"] {
             let _ = settlement_events_total.with_label_values(&[kind, "success", "-"]);
             for reason in [
@@ -9039,14 +8223,7 @@ impl Default for Metrics {
                 let _ = settlement_events_total.with_label_values(&[kind, "failure", reason]);
             }
         }
-        let settlement_finality_events_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_settlement_finality_events_total",
-                "Settlement finality outcomes grouped by kind/outcome/final_state",
-            ),
-            &["kind", "outcome", "final_state"],
-        )
-        .expect("Infallible");
+        let settlement_finality_events_total = m.counter_vec(&["kind", "outcome", "final_state"]);
         for (kind, states) in [
             ("dvp", ["none", "delivery_only", "payment_only", "both"]),
             ("pvp", ["none", "primary_only", "counter_only", "both"]),
@@ -9058,14 +8235,7 @@ impl Default for Metrics {
                 }
             }
         }
-        let settlement_fx_window_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "iroha_settlement_fx_window_ms",
-                "PvP FX window observations (milliseconds between committed legs)",
-            ),
-            &["kind", "order", "atomicity"],
-        )
-        .expect("Infallible");
+        let settlement_fx_window_ms = m.histogram_vec(&["kind", "order", "atomicity"]);
         for kind in ["pvp"] {
             for order in ["delivery_then_payment", "payment_then_delivery"] {
                 for atomicity in ["all_or_nothing", "commit_first_leg", "commit_second_leg"] {
@@ -9073,100 +8243,25 @@ impl Default for Metrics {
                 }
             }
         }
-        let settlement_buffer_xor = GaugeVec::new(
-            Opts::new(
-                "iroha_settlement_buffer_xor",
-                "Per-lane/dataspace settlement buffer debits recorded in micro XOR.",
-            ),
-            &["lane_id", "dataspace_id"],
-        )
-        .expect("Infallible");
-        let settlement_buffer_capacity_xor = GaugeVec::new(
-            Opts::new(
-                "iroha_settlement_buffer_capacity_xor",
-                "Configured settlement buffer capacity in micro XOR per lane/dataspace.",
-            ),
-            &["lane_id", "dataspace_id"],
-        )
-        .expect("Infallible");
-        let settlement_buffer_status = GaugeVec::new(
-            Opts::new(
-                "iroha_settlement_buffer_status",
-                "Settlement buffer status code per lane/dataspace (0 = normal, 1 = alert, 2 = throttle, 3 = XOR-only, 4 = halt).",
-            ),
-            &["lane_id", "dataspace_id"],
-        )
-        .expect("Infallible");
-        let settlement_pnl_xor = GaugeVec::new(
-            Opts::new(
-                "iroha_settlement_pnl_xor",
-                "Per-lane/dataspace realised haircut variance recorded in micro XOR.",
-            ),
-            &["lane_id", "dataspace_id"],
-        )
-        .expect("Infallible");
-        let settlement_haircut_bp = GaugeVec::new(
-            Opts::new(
-                "iroha_settlement_haircut_bp",
-                "Effective haircut basis points applied per lane/dataspace for the latest block.",
-            ),
-            &["lane_id", "dataspace_id"],
-        )
-        .expect("Infallible");
-        let settlement_swapline_utilisation = GaugeVec::new(
-            Opts::new(
-                "iroha_settlement_swapline_utilisation",
-                "Swap-line utilisation snapshots (micro XOR) grouped by lane, dataspace, and liquidity profile.",
-            ),
-            &["lane_id", "dataspace_id", "profile"],
-        )
-        .expect("Infallible");
-        let settlement_conversion_total = IntCounterVec::new(
-            Opts::new(
-                "settlement_router_conversion_total",
-                "Settlement conversion counter grouped by lane, dataspace, and source token.",
-            ),
-            &["lane_id", "dataspace_id", "source_token"],
-        )
-        .expect("Infallible");
-        let settlement_haircut_total = CounterVec::new(
-            Opts::new(
-                "settlement_router_haircut_total",
-                "Cumulative settlement haircut totals (in XOR units) grouped by lane and dataspace.",
-            ),
-            &["lane_id", "dataspace_id"],
-        )
-        .expect("Infallible");
-        let subscription_billing_attempts_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_subscription_billing_attempts_total",
-                "Subscription billing attempts grouped by pricing kind.",
-            ),
-            &["pricing"],
-        )
-        .expect("Infallible");
-        let subscription_billing_outcomes_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_subscription_billing_outcomes_total",
-                "Subscription billing outcomes grouped by pricing kind and result.",
-            ),
-            &["pricing", "result"],
-        )
-        .expect("Infallible");
+        let settlement_buffer_xor = m.float_gauge_vec(&["lane_id", "dataspace_id"]);
+        let settlement_buffer_capacity_xor = m.float_gauge_vec(&["lane_id", "dataspace_id"]);
+        let settlement_buffer_status = m.float_gauge_vec(&["lane_id", "dataspace_id"]);
+        let settlement_pnl_xor = m.float_gauge_vec(&["lane_id", "dataspace_id"]);
+        let settlement_haircut_bp = m.float_gauge_vec(&["lane_id", "dataspace_id"]);
+        let settlement_swapline_utilisation =
+            m.float_gauge_vec(&["lane_id", "dataspace_id", "profile"]);
+        let settlement_conversion_total =
+            m.counter_vec(&["lane_id", "dataspace_id", "source_token"]);
+        let settlement_haircut_total = m.float_counter_vec(&["lane_id", "dataspace_id"]);
+        let subscription_billing_attempts_total = m.counter_vec(&["pricing"]);
+        let subscription_billing_outcomes_total = m.counter_vec(&["pricing", "result"]);
         for pricing in ["fixed", "usage"] {
             let _ = subscription_billing_attempts_total.with_label_values(&[pricing]);
             for result in ["paid", "failed", "suspended", "skipped"] {
                 let _ = subscription_billing_outcomes_total.with_label_values(&[pricing, result]);
             }
         }
-        let social_events_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_social_events_total",
-                "Viral incentive lifecycle events grouped by event kind",
-            ),
-            &["event"],
-        )
-        .expect("Infallible");
+        let social_events_total = m.counter_vec(&["event"]);
         for event in [
             "reward_paid",
             "escrow_created",
@@ -9175,44 +8270,13 @@ impl Default for Metrics {
         ] {
             let _ = social_events_total.with_label_values(&[event]);
         }
-        let social_budget_spent = Gauge::with_opts(Opts::new(
-            "iroha_social_budget_spent",
-            "Latest viral reward budget spend for the active day",
-        ))
-        .expect("Infallible");
-        let social_campaign_spent = Gauge::with_opts(Opts::new(
-            "iroha_social_campaign_spent",
-            "Cumulative viral promotion spend across the full campaign window",
-        ))
-        .expect("Infallible");
-        let social_campaign_cap = Gauge::with_opts(Opts::new(
-            "iroha_social_campaign_cap",
-            "Configured viral campaign cap (0 = unlimited)",
-        ))
-        .expect("Infallible");
-        let social_campaign_remaining = Gauge::with_opts(Opts::new(
-            "iroha_social_campaign_remaining",
-            "Remaining viral campaign budget (0 when cap is unlimited)",
-        ))
-        .expect("Infallible");
-        let social_campaign_active = Gauge::with_opts(Opts::new(
-            "iroha_social_campaign_active",
-            "Whether the viral promotion window is active (1 = active, 0 = inactive)",
-        ))
-        .expect("Infallible");
-        let social_halted = Gauge::with_opts(Opts::new(
-            "iroha_social_halted",
-            "Whether viral incentives are currently halted (1 = halted, 0 = flowing)",
-        ))
-        .expect("Infallible");
-        let social_rejections_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_social_rejections_total",
-                "Viral incentive rejections grouped by reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
+        let social_budget_spent = m.float_gauge();
+        let social_campaign_spent = m.float_gauge();
+        let social_campaign_cap = m.float_gauge();
+        let social_campaign_remaining = m.float_gauge();
+        let social_campaign_active = m.float_gauge();
+        let social_halted = m.float_gauge();
+        let social_rejections_total = m.counter_vec(&["reason"]);
         for reason in [
             "halted",
             "promo_window",
@@ -9232,452 +8296,101 @@ impl Default for Metrics {
         ] {
             let _ = social_rejections_total.with_label_values(&[reason]);
         }
-        let multisig_direct_sign_reject_total = IntCounter::new(
-            "multisig_direct_sign_reject_total",
-            "Transactions rejected for direct multisig signatures",
-        )
-        .expect("Infallible");
-        let social_open_escrows = GenericGauge::new(
-            "iroha_social_open_escrows",
-            "Open viral escrows currently tracked on-ledger",
-        )
-        .expect("Infallible");
-        let connected_peers = GenericGauge::new(
-            "connected_peers",
-            "Total number of currently connected peers",
-        )
-        .expect("Infallible");
-        let p2p_peer_churn_total = IntCounterVec::new(
-            Opts::new(
-                "p2p_peer_churn_total",
-                "Peer churn events observed by this node",
-            ),
-            &["event"],
-        )
-        .expect("Infallible");
+        let multisig_direct_sign_reject_total = m.counter();
+        let social_open_escrows = m.gauge();
+        let connected_peers = m.gauge();
+        let p2p_peer_churn_total = m.counter_vec(&["event"]);
         for event in ["connected", "disconnected"] {
             let _ = p2p_peer_churn_total.with_label_values(&[event]);
         }
-        let uptime_since_genesis_ms = GenericGauge::new(
-            "uptime_since_genesis_ms",
-            "Network up-time, from creation of the genesis block",
-        )
-        .expect("Infallible");
-        let domains = GenericGauge::new("domains", "Total number of domains").expect("Infallible");
-        let accounts = GenericGaugeVec::new(
-            Opts::new("accounts", "User accounts registered at this time"),
-            &["domain"],
-        )
-        .expect("Infallible");
-        let view_changes = GenericGauge::new(
-            "view_changes",
-            "Number of view changes in the current round",
-        )
-        .expect("Infallible");
-        let queue_size = GenericGauge::new(
-            "queue_size",
-            "Transactions tracked by the queue (queued + in-flight)",
-        )
-        .expect("Infallible");
-        let queue_queued =
-            GenericGauge::new("queue_queued", "Transactions still queued for selection")
-                .expect("Infallible");
-        let queue_inflight =
-            GenericGauge::new("queue_inflight", "Transactions in-flight after selection")
-                .expect("Infallible");
-        let kura_fsync_enabled = GenericGauge::new(
-            "kura_fsync_enabled",
-            "Kura fsync policy state (1=always, 2=batched).",
-        )
-        .expect("Infallible");
-        let kura_fsync_failures_total = IntCounterVec::new(
-            Opts::new(
-                "kura_fsync_failures_total",
-                "Kura fsync failures grouped by target (data/index/hashes).",
-            ),
-            &["target"],
-        )
-        .expect("Infallible");
+        let uptime_since_genesis_ms = m.gauge();
+        let domains = m.gauge();
+        let accounts = m.gauge_vec(&["domain"]);
+        let view_changes = m.gauge();
+        let queue_size = m.gauge();
+        let queue_queued = m.gauge();
+        let queue_inflight = m.gauge();
+        let kura_fsync_enabled = m.gauge();
+        let kura_fsync_failures_total = m.counter_vec(&["target"]);
         let kura_fsync_latency_buckets =
             prometheus::exponential_buckets(1.0, 2.0, 12).expect("valid fsync latency buckets");
-        let kura_fsync_latency_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "kura_fsync_latency_ms",
-                "Kura fsync latency (milliseconds) grouped by target.",
-            )
-            .buckets(kura_fsync_latency_buckets.clone()),
-            &["target"],
-        )
-        .expect("Infallible");
+        let kura_fsync_latency_ms =
+            m.bucket_histogram_vec(kura_fsync_latency_buckets.clone(), &["target"]);
         let amx_latency_buckets =
             prometheus::exponential_buckets(1.0, 2.0, 12).expect("valid AMX latency buckets");
-        let amx_prepare_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "iroha_amx_prepare_ms",
-                "AMX prepare phase latency in milliseconds grouped by lane id.",
-            )
-            .buckets(amx_latency_buckets.clone()),
-            &["lane"],
-        )
-        .expect("Infallible");
-        let amx_commit_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "iroha_amx_commit_ms",
-                "AMX commit/merge phase latency in milliseconds grouped by lane id.",
-            )
-            .buckets(amx_latency_buckets.clone()),
-            &["lane"],
-        )
-        .expect("Infallible");
-        let amx_abort_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_amx_abort_total",
-                "AMX abort counter grouped by lane id and abort stage.",
-            ),
-            &["lane", "stage"],
-        )
-        .expect("Infallible");
-        let axt_policy_reject_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_axt_policy_reject_total",
-                "AXT policy validation failures grouped by lane id and reason.",
-            ),
-            &["lane", "reason"],
-        )
-        .expect("Infallible");
-        let axt_policy_snapshot_version = GenericGauge::new(
-            "iroha_axt_policy_snapshot_version",
-            "Stable hash-derived version of the active AXT policy snapshot (u64 truncated).",
-        )
-        .expect("Infallible");
-        let axt_policy_snapshot_cache_events_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_axt_policy_snapshot_cache_events_total",
-                "AXT policy snapshot hydration events grouped by cache outcome.",
-            ),
-            &["event"],
-        )
-        .expect("Infallible");
-        let axt_proof_cache_events_total = IntCounterVec::new(
-            Opts::new(
-                "iroha_axt_proof_cache_events_total",
-                "Dataspace proof cache events grouped by event label.",
-            ),
-            &["event"],
-        )
-        .expect("Infallible");
-        let axt_proof_cache_state = IntGaugeVec::new(
-            Opts::new(
-                "iroha_axt_proof_cache_state",
-                "Dataspace proof cache state (value=expiry_slot_with_skew) grouped by dsid/status/manifest_root_hex/verified_slot.",
-            ),
-            &["dsid", "status", "manifest_root_hex", "verified_slot"],
-        )
-        .expect("Infallible");
-        let ivm_exec_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "iroha_ivm_exec_ms",
-                "IVM execution latency in milliseconds grouped by lane id.",
-            )
-            .buckets(amx_latency_buckets.clone()),
-            &["lane"],
-        )
-        .expect("Infallible");
-        let ivm_stack_bytes = GenericGaugeVec::new(
-            Opts::new(
-                "iroha_ivm_stack_bytes",
-                "Requested/applied stack sizes for scheduler/prover/guest (bytes).",
-            ),
-            &["kind", "state"],
-        )
-        .expect("Infallible");
-        let ivm_stack_clamped = GenericGaugeVec::new(
-            Opts::new(
-                "iroha_ivm_stack_clamped",
-                "Stack clamp flags for scheduler/prover/guest (0 = no clamp, 1 = clamped).",
-            ),
-            &["kind"],
-        )
-        .expect("Infallible");
-        let ivm_stack_gas_multiplier = GenericGauge::new(
-            "iroha_ivm_stack_gas_multiplier",
-            "Gas→stack multiplier currently in effect for guest stack limits.",
-        )
-        .expect("Infallible");
-        let ivm_stack_pool_fallback_total = IntCounter::new(
-            "iroha_ivm_stack_pool_fallback_total",
-            "Number of times a pre-existing global Rayon pool forced a stack-size fallback.",
-        )
-        .expect("Infallible");
-        let ivm_stack_budget_hit_total = IntCounter::new(
-            "iroha_ivm_stack_budget_hit_total",
-            "VM constructions that hit the guest stack budget clamp.",
-        )
-        .expect("Infallible");
-        let sumeragi_tx_queue_depth = GenericGauge::new(
-            "sumeragi_tx_queue_depth",
-            "Transactions currently queued as observed by consensus",
-        )
-        .expect("Infallible");
-        let sumeragi_tx_queue_capacity = GenericGauge::new(
-            "sumeragi_tx_queue_capacity",
-            "Transaction queue capacity observed by consensus",
-        )
-        .expect("Infallible");
-        let sumeragi_tx_queue_retained_bytes = GenericGauge::new(
-            "sumeragi_tx_queue_retained_bytes",
-            "Estimated retained transaction queue bytes observed by consensus",
-        )
-        .expect("Infallible");
-        let sumeragi_tx_queue_max_retained_bytes = GenericGauge::new(
-            "sumeragi_tx_queue_max_retained_bytes",
-            "Retained transaction queue byte budget observed by consensus",
-        )
-        .expect("Infallible");
-        let sumeragi_tx_queue_saturated = GenericGauge::new(
-            "sumeragi_tx_queue_saturated",
-            "Transaction queue saturation flag observed by consensus (0 = healthy, 1 = saturated)",
-        )
-        .expect("Infallible");
-        let sumeragi_tx_queue_saturated_by_count = GenericGauge::new(
-            "sumeragi_tx_queue_saturated_by_count",
-            "Transaction count saturation flag observed by consensus (0 = inactive, 1 = active)",
-        )
-        .expect("Infallible");
-        let sumeragi_tx_queue_saturated_by_bytes = GenericGauge::new(
-            "sumeragi_tx_queue_saturated_by_bytes",
-            "Retained-byte saturation flag observed by consensus (0 = inactive, 1 = active)",
-        )
-        .expect("Infallible");
-        let sumeragi_tx_queue_saturated_by_age = GenericGauge::new(
-            "sumeragi_tx_queue_saturated_by_age",
-            "Oldest-queued-age saturation flag observed by consensus (0 = inactive, 1 = active)",
-        )
-        .expect("Infallible");
-        let sumeragi_tx_queue_oldest_queued_age_ms = GenericGauge::new(
-            "sumeragi_tx_queue_oldest_queued_age_ms",
-            "Oldest queued transaction age in milliseconds observed by consensus",
-        )
-        .expect("Infallible");
-        let sumeragi_pending_blocks_total = GenericGauge::new(
-            "sumeragi_pending_blocks_total",
-            "Total pending blocks tracked by consensus",
-        )
-        .expect("Infallible");
-        let sumeragi_pending_blocks_blocking = GenericGauge::new(
-            "sumeragi_pending_blocks_blocking",
-            "Pending blocks currently gating proposals/view changes",
-        )
-        .expect("Infallible");
-        let sumeragi_commit_inflight_queue_depth = GenericGauge::new(
-            "sumeragi_commit_inflight_queue_depth",
-            "Commit inflight queue depth (inflight + queued commit work)",
-        )
-        .expect("Infallible");
+        let amx_prepare_ms = m.bucket_histogram_vec(amx_latency_buckets.clone(), &["lane"]);
+        let amx_commit_ms = m.bucket_histogram_vec(amx_latency_buckets.clone(), &["lane"]);
+        let amx_abort_total = m.counter_vec(&["lane", "stage"]);
+        let axt_policy_reject_total = m.counter_vec(&["lane", "reason"]);
+        let axt_policy_snapshot_version = m.gauge();
+        let axt_policy_snapshot_cache_events_total = m.counter_vec(&["event"]);
+        let axt_proof_cache_events_total = m.counter_vec(&["event"]);
+        let axt_proof_cache_state =
+            m.signed_gauge_vec(&["dsid", "status", "manifest_root_hex", "verified_slot"]);
+        let ivm_exec_ms = m.bucket_histogram_vec(amx_latency_buckets.clone(), &["lane"]);
+        let ivm_stack_bytes = m.gauge_vec(&["kind", "state"]);
+        let ivm_stack_clamped = m.gauge_vec(&["kind"]);
+        let ivm_stack_gas_multiplier = m.gauge();
+        let ivm_stack_pool_fallback_total = m.counter();
+        let ivm_stack_budget_hit_total = m.counter();
+        let sumeragi_tx_queue_depth = m.gauge();
+        let sumeragi_tx_queue_capacity = m.gauge();
+        let sumeragi_tx_queue_retained_bytes = m.gauge();
+        let sumeragi_tx_queue_max_retained_bytes = m.gauge();
+        let sumeragi_tx_queue_saturated = m.gauge();
+        let sumeragi_tx_queue_saturated_by_count = m.gauge();
+        let sumeragi_tx_queue_saturated_by_bytes = m.gauge();
+        let sumeragi_tx_queue_saturated_by_age = m.gauge();
+        let sumeragi_tx_queue_oldest_queued_age_ms = m.gauge();
+        let sumeragi_pending_blocks_total = m.gauge();
+        let sumeragi_pending_blocks_blocking = m.gauge();
+        let sumeragi_commit_inflight_queue_depth = m.gauge();
         let missing_block_dwell_buckets = vec![
             50.0, 100.0, 250.0, 500.0, 1_000.0, 2_500.0, 5_000.0, 10_000.0, 20_000.0, 60_000.0,
         ];
-        let sumeragi_missing_block_requests = GenericGauge::new(
-            "sumeragi_missing_block_requests",
-            "Outstanding missing-block requests observed locally",
-        )
-        .expect("Infallible");
-        let sumeragi_missing_block_oldest_ms = GenericGauge::new(
-            "sumeragi_missing_block_oldest_ms",
-            "Age in milliseconds of the oldest missing-block request",
-        )
-        .expect("Infallible");
-        let sumeragi_missing_block_retry_window_ms = GenericGauge::new(
-            "sumeragi_missing_block_retry_window_ms",
-            "Retry window for missing-block fetches in milliseconds",
-        )
-        .expect("Infallible");
-        let sumeragi_missing_block_dwell_ms = Histogram::with_opts(
-            HistogramOpts::new(
-                "sumeragi_missing_block_dwell_ms",
-                "Dwell time from first QC arrival until block payload observation (milliseconds)",
-            )
-            .buckets(missing_block_dwell_buckets),
-        )
-        .expect("Infallible");
-        let sumeragi_epoch_length_blocks = GenericGauge::new(
-            "sumeragi_epoch_length_blocks",
-            "Epoch length in blocks for NPoS scheduling (0 when not applicable)",
-        )
-        .expect("Infallible");
-        let sumeragi_epoch_commit_deadline_offset = GenericGauge::new(
-            "sumeragi_epoch_commit_deadline_offset",
-            "Commit window deadline offset from epoch start (blocks)",
-        )
-        .expect("Infallible");
-        let sumeragi_epoch_reveal_deadline_offset = GenericGauge::new(
-            "sumeragi_epoch_reveal_deadline_offset",
-            "Reveal window deadline offset from epoch start (blocks)",
-        )
-        .expect("Infallible");
-        let state_tiered_hot_entries = GenericGauge::new(
-            "state_tiered_hot_entries",
-            "Entries retained in the tiered-state hot tier after the latest snapshot",
-        )
-        .expect("Infallible");
-        let state_tiered_hot_bytes = GenericGauge::new(
-            "state_tiered_hot_bytes",
-            "Bytes retained in the tiered-state hot tier after the latest snapshot",
-        )
-        .expect("Infallible");
-        let state_tiered_cold_entries = GenericGauge::new(
-            "state_tiered_cold_entries",
-            "Entries spilled to the tiered-state cold tier after the latest snapshot",
-        )
-        .expect("Infallible");
-        let state_tiered_cold_bytes = GenericGauge::new(
-            "state_tiered_cold_bytes",
-            "Total bytes written to the tiered-state cold tier in the latest snapshot",
-        )
-        .expect("Infallible");
-        let state_tiered_cold_reused_entries = GenericGauge::new(
-            "state_tiered_cold_reused_entries",
-            "Cold entries reused without re-encoding in the latest tiered-state snapshot",
-        )
-        .expect("Infallible");
-        let state_tiered_cold_reused_bytes = GenericGauge::new(
-            "state_tiered_cold_reused_bytes",
-            "Total bytes reused from cold payloads in the latest tiered-state snapshot",
-        )
-        .expect("Infallible");
-        let state_tiered_hot_promotions = GenericGauge::new(
-            "state_tiered_hot_promotions",
-            "Entries promoted into the tiered-state hot tier in the latest snapshot",
-        )
-        .expect("Infallible");
-        let state_tiered_hot_demotions = GenericGauge::new(
-            "state_tiered_hot_demotions",
-            "Entries demoted into the tiered-state cold tier in the latest snapshot",
-        )
-        .expect("Infallible");
-        let state_tiered_hot_grace_overflow_keys = GenericGauge::new(
-            "state_tiered_hot_grace_overflow_keys",
-            "Hot-tier key budget overflow caused by grace retention in the latest snapshot",
-        )
-        .expect("Infallible");
-        let state_tiered_hot_grace_overflow_bytes = GenericGauge::new(
-            "state_tiered_hot_grace_overflow_bytes",
-            "Hot-tier byte budget overflow caused by grace retention in the latest snapshot",
-        )
-        .expect("Infallible");
-        let state_tiered_last_snapshot_index = GenericGauge::new(
-            "state_tiered_last_snapshot_index",
-            "Latest tiered-state snapshot index recorded by this peer",
-        )
-        .expect("Infallible");
-        let storage_budget_bytes_used = GenericGaugeVec::new(
-            Opts::new(
-                "storage_budget_bytes_used",
-                "Storage budget bytes used per component",
-            ),
-            &["component"],
-        )
-        .expect("Infallible");
-        let storage_budget_bytes_limit = GenericGaugeVec::new(
-            Opts::new(
-                "storage_budget_bytes_limit",
-                "Storage budget limit bytes per component",
-            ),
-            &["component"],
-        )
-        .expect("Infallible");
-        let storage_budget_exceeded_total = IntCounterVec::new(
-            Opts::new(
-                "storage_budget_exceeded_total",
-                "Storage budget exceed events per component",
-            ),
-            &["component"],
-        )
-        .expect("Infallible");
-        let storage_da_cache_total = IntCounterVec::new(
-            Opts::new(
-                "storage_da_cache_total",
-                "DA storage cache outcomes per component",
-            ),
-            &["component", "result"],
-        )
-        .expect("Infallible");
-        let storage_da_churn_bytes_total = IntCounterVec::new(
-            Opts::new(
-                "storage_da_churn_bytes_total",
-                "DA storage churn bytes per component and direction",
-            ),
-            &["component", "direction"],
-        )
-        .expect("Infallible");
-        let governance_proposals_status = GenericGaugeVec::new(
-            Opts::new(
-                "governance_proposals_status",
-                "Governance proposals grouped by status",
-            ),
-            &["status"],
-        )
-        .expect("Infallible");
+        let sumeragi_missing_block_requests = m.gauge();
+        let sumeragi_missing_block_oldest_ms = m.gauge();
+        let sumeragi_missing_block_retry_window_ms = m.gauge();
+        let sumeragi_missing_block_dwell_ms = m.histogram(missing_block_dwell_buckets);
+        let sumeragi_epoch_length_blocks = m.gauge();
+        let sumeragi_epoch_commit_deadline_offset = m.gauge();
+        let sumeragi_epoch_reveal_deadline_offset = m.gauge();
+        let state_tiered_hot_entries = m.gauge();
+        let state_tiered_hot_bytes = m.gauge();
+        let state_tiered_cold_entries = m.gauge();
+        let state_tiered_cold_bytes = m.gauge();
+        let state_tiered_cold_reused_entries = m.gauge();
+        let state_tiered_cold_reused_bytes = m.gauge();
+        let state_tiered_hot_promotions = m.gauge();
+        let state_tiered_hot_demotions = m.gauge();
+        let state_tiered_hot_grace_overflow_keys = m.gauge();
+        let state_tiered_hot_grace_overflow_bytes = m.gauge();
+        let state_tiered_last_snapshot_index = m.gauge();
+        let storage_budget_bytes_used = m.gauge_vec(&["component"]);
+        let storage_budget_bytes_limit = m.gauge_vec(&["component"]);
+        let storage_budget_exceeded_total = m.counter_vec(&["component"]);
+        let storage_da_cache_total = m.counter_vec(&["component", "result"]);
+        let storage_da_churn_bytes_total = m.counter_vec(&["component", "direction"]);
+        let governance_proposals_status = m.gauge_vec(&["status"]);
         for status in ["proposed", "approved", "rejected", "enacted"] {
             governance_proposals_status
                 .with_label_values(&[status])
                 .set(0);
         }
-        let governance_council_members = GenericGauge::new(
-            "governance_council_members",
-            "Latest persisted council member count",
-        )
-        .expect("Infallible");
-        let governance_council_alternates = GenericGauge::new(
-            "governance_council_alternates",
-            "Latest persisted council alternate count",
-        )
-        .expect("Infallible");
-        let governance_council_candidates = GenericGauge::new(
-            "governance_council_candidates",
-            "Total candidates considered in the latest council draw",
-        )
-        .expect("Infallible");
-        let governance_council_epoch = GenericGauge::new(
-            "governance_council_epoch",
-            "Epoch index for the latest persisted council draw",
-        )
-        .expect("Infallible");
-        let governance_citizens_total = GenericGauge::new(
-            "governance_citizens_total",
-            "Total registered citizens bonded for governance",
-        )
-        .expect("Infallible");
-        let governance_citizen_service_events_total = IntCounterVec::new(
-            Opts::new(
-                "governance_citizen_service_events_total",
-                "Citizen service discipline events grouped by outcome",
-            ),
-            &["event"],
-        )
-        .expect("Infallible");
+        let governance_council_members = m.gauge();
+        let governance_council_alternates = m.gauge();
+        let governance_council_candidates = m.gauge();
+        let governance_council_epoch = m.gauge();
+        let governance_citizens_total = m.gauge();
+        let governance_citizen_service_events_total = m.counter_vec(&["event"]);
         for event in ["decline", "no_show", "misconduct"] {
             let _ = governance_citizen_service_events_total.with_label_values(&[event]);
         }
-        let governance_protected_namespace_total = IntCounterVec::new(
-            Opts::new(
-                "governance_protected_namespace_total",
-                "Protected namespace enforcement outcomes",
-            ),
-            &["outcome"],
-        )
-        .expect("Infallible");
+        let governance_protected_namespace_total = m.counter_vec(&["outcome"]);
         for outcome in ["allowed", "rejected"] {
             let _ = governance_protected_namespace_total.with_label_values(&[outcome]);
         }
-        let governance_manifest_admission_total = IntCounterVec::new(
-            Opts::new(
-                "governance_manifest_admission_total",
-                "Governance manifest admission outcomes (allowed, rejected by reason)",
-            ),
-            &["result"],
-        )
-        .expect("Infallible");
+        let governance_manifest_admission_total = m.counter_vec(&["result"]);
         for result in [
             "allowed",
             "missing_manifest",
@@ -9688,49 +8401,21 @@ impl Default for Metrics {
         ] {
             let _ = governance_manifest_admission_total.with_label_values(&[result]);
         }
-        let governance_manifest_quorum_total = IntCounterVec::new(
-            Opts::new(
-                "governance_manifest_quorum_total",
-                "Manifest validator quorum enforcement outcomes",
-            ),
-            &["outcome"],
-        )
-        .expect("Infallible");
+        let governance_manifest_quorum_total = m.counter_vec(&["outcome"]);
         for outcome in ["satisfied", "rejected"] {
             let _ = governance_manifest_quorum_total.with_label_values(&[outcome]);
         }
-        let governance_manifest_hook_total = IntCounterVec::new(
-            Opts::new(
-                "governance_manifest_hook_total",
-                "Governance manifest hook enforcement outcomes",
-            ),
-            &["hook", "outcome"],
-        )
-        .expect("Infallible");
+        let governance_manifest_hook_total = m.counter_vec(&["hook", "outcome"]);
         for hook in ["runtime_upgrade"] {
             for outcome in ["allowed", "rejected"] {
                 let _ = governance_manifest_hook_total.with_label_values(&[hook, outcome]);
             }
         }
-        let governance_manifest_activations_total = IntCounterVec::new(
-            Opts::new(
-                "governance_manifest_activations_total",
-                "Manifest activation events emitted by governance enactment",
-            ),
-            &["event"],
-        )
-        .expect("Infallible");
+        let governance_manifest_activations_total = m.counter_vec(&["event"]);
         for event in ["manifest_inserted", "instance_bound"] {
             let _ = governance_manifest_activations_total.with_label_values(&[event]);
         }
-        let governance_bond_events_total = IntCounterVec::new(
-            Opts::new(
-                "governance_bond_events_total",
-                "Governance bond lifecycle events (lock_created|lock_extended|lock_unlocked)",
-            ),
-            &["event"],
-        )
-        .expect("Infallible");
+        let governance_bond_events_total = m.counter_vec(&["event"]);
         for event in ["lock_created", "lock_extended", "lock_unlocked"] {
             let _ = governance_bond_events_total.with_label_values(&[event]);
         }
@@ -9751,1796 +8436,385 @@ impl Default for Metrics {
         let recent_rejection_events =
             Mutex::new(VecDeque::with_capacity(REJECTION_RECENT_EVENT_CAP));
         let last_rejection_at_ms = StdAtomicU64::new(0);
-        let alias_usage_total = IntCounterVec::new(
-            Opts::new(
-                "alias_usage_total",
-                "Alias service events grouped by lane and event kind",
-            ),
-            &["lane", "event"],
-        )
-        .expect("Infallible");
-        let iso_reference_status = IntGaugeVec::new(
-            Opts::new(
-                "iso_reference_status",
-                "ISO bridge reference-data status (-1 failed, 0 missing, 1 loaded)",
-            ),
-            &["dataset"],
-        )
-        .expect("Infallible");
-        let iso_reference_age_seconds = IntGaugeVec::new(
-            Opts::new(
-                "iso_reference_age_seconds",
-                "ISO bridge reference-data age (seconds)",
-            ),
-            &["dataset"],
-        )
-        .expect("Infallible");
-        let iso_reference_records = IntGaugeVec::new(
-            Opts::new(
-                "iso_reference_records",
-                "ISO bridge reference-data record counts",
-            ),
-            &["dataset"],
-        )
-        .expect("Infallible");
-        let iso_reference_refresh_interval_secs = IntGaugeVec::new(
-            Opts::new(
-                "iso_reference_refresh_interval_secs",
-                "ISO bridge reference-data refresh interval (seconds)",
-            ),
-            &["dataset"],
-        )
-        .expect("Infallible");
+        let alias_usage_total = m.counter_vec(&["lane", "event"]);
+        let iso_reference_status = m.signed_gauge_vec(&["dataset"]);
+        let iso_reference_age_seconds = m.signed_gauge_vec(&["dataset"]);
+        let iso_reference_records = m.signed_gauge_vec(&["dataset"]);
+        let iso_reference_refresh_interval_secs = m.signed_gauge_vec(&["dataset"]);
         for dataset in ["isin_cusip", "bic_lei", "mic_directory"] {
             let _ = iso_reference_status.with_label_values(&[dataset]);
             let _ = iso_reference_age_seconds.with_label_values(&[dataset]);
             let _ = iso_reference_records.with_label_values(&[dataset]);
             let _ = iso_reference_refresh_interval_secs.with_label_values(&[dataset]);
         }
-        let fraud_psp_assessments_total = IntCounterVec::new(
-            Opts::new(
-                "fraud_psp_assessments_total",
-                "PSP fraud assessments accepted by the host",
-            ),
-            &["tenant", "band", "lane", "subnet"],
-        )
-        .expect("Infallible");
-        let fraud_psp_missing_assessment_total = IntCounterVec::new(
-            Opts::new(
-                "fraud_psp_missing_assessment_total",
-                "Transactions missing PSP fraud assessment metadata",
-            ),
-            &["tenant", "lane", "subnet", "cause"],
-        )
-        .expect("Infallible");
-        let fraud_psp_invalid_metadata_total = IntCounterVec::new(
-            Opts::new(
-                "fraud_psp_invalid_metadata_total",
-                "Invalid PSP fraud assessment metadata fields",
-            ),
-            &["tenant", "field", "lane", "subnet"],
-        )
-        .expect("Infallible");
-        let fraud_psp_attestation_total = IntCounterVec::new(
-            Opts::new(
-                "fraud_psp_attestation_total",
-                "Fraud assessment attestation verification outcomes",
-            ),
-            &["tenant", "engine", "lane", "subnet", "status"],
-        )
-        .expect("Infallible");
-        let fraud_psp_latency_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "fraud_psp_latency_ms",
-                "Latency reported by PSP fraud scoring (milliseconds)",
-            )
-            .buckets(prometheus::exponential_buckets(5.0, 1.8, 12).expect("inputs are valid")),
+        let fraud_psp_assessments_total = m.counter_vec(&["tenant", "band", "lane", "subnet"]);
+        let fraud_psp_missing_assessment_total =
+            m.counter_vec(&["tenant", "lane", "subnet", "cause"]);
+        let fraud_psp_invalid_metadata_total =
+            m.counter_vec(&["tenant", "field", "lane", "subnet"]);
+        let fraud_psp_attestation_total =
+            m.counter_vec(&["tenant", "engine", "lane", "subnet", "status"]);
+        let fraud_psp_latency_ms = m.bucket_histogram_vec(
+            prometheus::exponential_buckets(5.0, 1.8, 12).expect("inputs are valid"),
             &["tenant", "lane", "subnet"],
-        )
-        .expect("Infallible");
-        let fraud_psp_score_bps = HistogramVec::new(
-            HistogramOpts::new(
-                "fraud_psp_score_bps",
-                "Fraud risk score distribution (basis points)",
-            )
-            .buckets(prometheus::linear_buckets(0.0, 500.0, 21).expect("inputs are valid")),
+        );
+        let fraud_psp_score_bps = m.bucket_histogram_vec(
+            prometheus::linear_buckets(0.0, 500.0, 21).expect("inputs are valid"),
             &["tenant", "band", "lane", "subnet"],
-        )
-        .expect("Infallible");
-        let fraud_psp_outcome_mismatch_total = IntCounterVec::new(
-            Opts::new(
-                "fraud_psp_outcome_mismatch_total",
-                "Mismatch between PSP disposition and fraud scoring",
-            ),
-            &["tenant", "direction", "lane", "subnet"],
-        )
-        .expect("Infallible");
-        let streaming_hpke_rekeys_total = IntCounterVec::new(
-            Opts::new(
-                "streaming_hpke_rekeys_total",
-                "Streaming HPKE rekeys accepted grouped by suite",
-            ),
-            &["suite"],
-        )
-        .expect("Infallible");
+        );
+        let fraud_psp_outcome_mismatch_total =
+            m.counter_vec(&["tenant", "direction", "lane", "subnet"]);
+        let streaming_hpke_rekeys_total = m.counter_vec(&["suite"]);
         for suite in ["x25519", "kyber768"] {
             let _ = streaming_hpke_rekeys_total.with_label_values(&[suite]);
         }
-        let streaming_gck_rotations_total = IntCounter::new(
-            "streaming_gck_rotations_total",
-            "Streaming content key rotations processed",
-        )
-        .expect("Infallible");
-        let streaming_quic_datagrams_sent_total = IntCounter::new(
-            "streaming_quic_datagrams_sent_total",
-            "Streaming QUIC datagrams sent",
-        )
-        .expect("Infallible");
-        let streaming_quic_datagrams_dropped_total = IntCounter::new(
-            "streaming_quic_datagrams_dropped_total",
-            "Streaming QUIC datagrams dropped",
-        )
-        .expect("Infallible");
-        let streaming_fec_parity_current = GenericGaugeVec::new(
-            Opts::new(
-                "streaming_fec_parity_current",
-                "Streaming parity bucket occupancy (active sessions per bucket)",
-            ),
-            &["bucket"],
-        )
-        .expect("Infallible");
+        let streaming_gck_rotations_total = m.counter();
+        let streaming_quic_datagrams_sent_total = m.counter();
+        let streaming_quic_datagrams_dropped_total = m.counter();
+        let streaming_fec_parity_current = m.gauge_vec(&["bucket"]);
         for bucket in ["0", "1", "2", "3", "4", "ge5"] {
             streaming_fec_parity_current
                 .with_label_values(&[bucket])
                 .set(0);
         }
-        let streaming_feedback_timeout_total = IntCounter::new(
-            "streaming_feedback_timeout_total",
-            "Streaming feedback timeout events",
-        )
-        .expect("Infallible");
-        let streaming_soranet_provision_fail_total = IntCounter::new(
-            "streaming_soranet_provision_fail_total",
-            "Streaming SoraNet privacy-route provisioning failures",
-        )
-        .expect("Infallible");
-        let streaming_soranet_provision_queue_drop_total = IntCounterVec::new(
-            Opts::new(
-                "streaming_soranet_provision_queue_drop_total",
-                "Streaming SoraNet provisioning queue drops grouped by reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
+        let streaming_feedback_timeout_total = m.counter();
+        let streaming_soranet_provision_fail_total = m.counter();
+        let streaming_soranet_provision_queue_drop_total = m.counter_vec(&["reason"]);
         for reason in ["full", "disconnected"] {
             let _ = streaming_soranet_provision_queue_drop_total.with_label_values(&[reason]);
         }
-        let telemetry_redaction_total = IntCounterVec::new(
-            Opts::new(
-                "telemetry_redaction_total",
-                "Telemetry redaction events grouped by reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
+        let telemetry_redaction_total = m.counter_vec(&["reason"]);
         for reason in ["keyword", "explicit"] {
             let _ = telemetry_redaction_total.with_label_values(&[reason]);
         }
-        let telemetry_redaction_skipped_total = IntCounterVec::new(
-            Opts::new(
-                "telemetry_redaction_skipped_total",
-                "Telemetry redaction skips grouped by reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
+        let telemetry_redaction_skipped_total = m.counter_vec(&["reason"]);
         for reason in ["allowlist", "disabled", "unsupported"] {
             let _ = telemetry_redaction_skipped_total.with_label_values(&[reason]);
         }
-        let telemetry_truncation_total =
-            IntCounter::new("telemetry_truncation_total", "Telemetry field truncations")
-                .expect("Infallible");
-        let streaming_privacy_redaction_fail_total = IntCounter::new(
-            "streaming_privacy_redaction_fail_total",
-            "Streaming telemetry redaction failures",
-        )
-        .expect("Infallible");
-        let streaming_encode_latency_ms = Histogram::with_opts(
-            HistogramOpts::new(
-                "streaming_encode_latency_ms",
-                "Streaming encode latency in milliseconds",
-            )
-            .buckets(prometheus::exponential_buckets(1.0, 2.0, 10).expect("inputs are valid")),
-        )
-        .expect("Infallible");
-        let streaming_encode_audio_jitter_ms = Histogram::with_opts(
-            HistogramOpts::new(
-                "streaming_encode_audio_jitter_ms",
-                "Streaming audio jitter (EWMA) in milliseconds",
-            )
-            .buckets(prometheus::exponential_buckets(0.5, 2.0, 10).expect("inputs are valid")),
-        )
-        .expect("Infallible");
-        let streaming_encode_audio_max_jitter_ms = GenericGauge::new(
-            "streaming_encode_audio_max_jitter_ms",
-            "Streaming maximum audio jitter observed in milliseconds",
-        )
-        .expect("Infallible");
+        let telemetry_truncation_total = m.counter();
+        let streaming_privacy_redaction_fail_total = m.counter();
+        let streaming_encode_latency_ms =
+            m.histogram(prometheus::exponential_buckets(1.0, 2.0, 10).expect("inputs are valid"));
+        let streaming_encode_audio_jitter_ms =
+            m.histogram(prometheus::exponential_buckets(0.5, 2.0, 10).expect("inputs are valid"));
+        let streaming_encode_audio_max_jitter_ms = m.gauge();
         streaming_encode_audio_max_jitter_ms.set(0);
-        let streaming_encode_dropped_layers_total = IntCounter::new(
-            "streaming_encode_dropped_layers_total",
-            "Streaming encode dropped layers",
-        )
-        .expect("Infallible");
-        let streaming_decode_buffer_ms = Histogram::with_opts(
-            HistogramOpts::new(
-                "streaming_decode_buffer_ms",
-                "Streaming decode buffer depth in milliseconds",
-            )
-            .buckets(prometheus::exponential_buckets(10.0, 1.8, 10).expect("inputs are valid")),
-        )
-        .expect("Infallible");
-        let streaming_decode_dropped_frames_total = IntCounter::new(
-            "streaming_decode_dropped_frames_total",
-            "Streaming decode dropped frames",
-        )
-        .expect("Infallible");
-        let streaming_decode_max_queue_ms = Histogram::with_opts(
-            HistogramOpts::new(
-                "streaming_decode_max_queue_ms",
-                "Maximum streaming decode queue depth in milliseconds",
-            )
-            .buckets(prometheus::exponential_buckets(10.0, 1.8, 10).expect("inputs are valid")),
-        )
-        .expect("Infallible");
-        let streaming_decode_av_drift_ms = Histogram::with_opts(
-            HistogramOpts::new(
-                "streaming_decode_av_drift_ms",
-                "Streaming audio/video drift (absolute average, milliseconds)",
-            )
-            .buckets(prometheus::exponential_buckets(0.5, 2.0, 10).expect("inputs are valid")),
-        )
-        .expect("Infallible");
-        let streaming_decode_max_drift_ms = GenericGauge::new(
-            "streaming_decode_max_drift_ms",
-            "Streaming maximum audio/video drift observed in milliseconds",
-        )
-        .expect("Infallible");
+        let streaming_encode_dropped_layers_total = m.counter();
+        let streaming_decode_buffer_ms =
+            m.histogram(prometheus::exponential_buckets(10.0, 1.8, 10).expect("inputs are valid"));
+        let streaming_decode_dropped_frames_total = m.counter();
+        let streaming_decode_max_queue_ms =
+            m.histogram(prometheus::exponential_buckets(10.0, 1.8, 10).expect("inputs are valid"));
+        let streaming_decode_av_drift_ms =
+            m.histogram(prometheus::exponential_buckets(0.5, 2.0, 10).expect("inputs are valid"));
+        let streaming_decode_max_drift_ms = m.gauge();
         streaming_decode_max_drift_ms.set(0);
-        let streaming_audio_jitter_ms = Histogram::with_opts(
-            HistogramOpts::new(
-                "streaming_audio_jitter_ms",
-                "Viewer-reported audio jitter in milliseconds",
-            )
-            .buckets(prometheus::exponential_buckets(0.5, 2.0, 10).expect("inputs are valid")),
-        )
-        .expect("Infallible");
-        let streaming_audio_max_jitter_ms = GenericGauge::new(
-            "streaming_audio_max_jitter_ms",
-            "Viewer maximum audio jitter observed in milliseconds",
-        )
-        .expect("Infallible");
+        let streaming_audio_jitter_ms =
+            m.histogram(prometheus::exponential_buckets(0.5, 2.0, 10).expect("inputs are valid"));
+        let streaming_audio_max_jitter_ms = m.gauge();
         streaming_audio_max_jitter_ms.set(0);
-        let streaming_av_drift_ms = Histogram::with_opts(
-            HistogramOpts::new(
-                "streaming_av_drift_ms",
-                "Viewer-reported audio/video drift (absolute average, milliseconds)",
-            )
-            .buckets(prometheus::exponential_buckets(0.5, 2.0, 10).expect("inputs are valid")),
-        )
-        .expect("Infallible");
-        let streaming_av_max_drift_ms = GenericGauge::new(
-            "streaming_av_max_drift_ms",
-            "Viewer maximum audio/video drift observed in milliseconds",
-        )
-        .expect("Infallible");
+        let streaming_av_drift_ms =
+            m.histogram(prometheus::exponential_buckets(0.5, 2.0, 10).expect("inputs are valid"));
+        let streaming_av_max_drift_ms = m.gauge();
         streaming_av_max_drift_ms.set(0);
-        let streaming_av_drift_ewma_ms = IntGauge::new(
-            "streaming_av_drift_ewma_ms",
-            "Viewer-reported EWMA audio/video drift in milliseconds (signed)",
-        )
-        .expect("Infallible");
+        let streaming_av_drift_ewma_ms = m.signed_gauge();
         streaming_av_drift_ewma_ms.set(0);
-        let streaming_av_sync_window_ms = GenericGauge::new(
-            "streaming_av_sync_window_ms",
-            "Viewer sync diagnostics aggregation window in milliseconds",
-        )
-        .expect("Infallible");
+        let streaming_av_sync_window_ms = m.gauge();
         streaming_av_sync_window_ms.set(0);
-        let streaming_av_sync_violation_total = IntCounter::new(
-            "streaming_av_sync_violation_total",
-            "Viewer sync violations observed",
-        )
-        .expect("Infallible");
-        let streaming_network_rtt_ms = Histogram::with_opts(
-            HistogramOpts::new(
-                "streaming_network_rtt_ms",
-                "Streaming network RTT in milliseconds",
-            )
-            .buckets(prometheus::exponential_buckets(1.0, 1.8, 12).expect("inputs are valid")),
-        )
-        .expect("Infallible");
-        let streaming_network_loss_percent_x100 = Histogram::with_opts(
-            HistogramOpts::new(
-                "streaming_network_loss_percent_x100",
-                "Streaming network packet loss (basis points)",
-            )
-            .buckets(prometheus::linear_buckets(0.0, 50.0, 21).expect("inputs are valid")),
-        )
-        .expect("Infallible");
-        let streaming_network_fec_repairs_total = IntCounter::new(
-            "streaming_network_fec_repairs_total",
-            "Streaming network FEC repairs performed",
-        )
-        .expect("Infallible");
-        let streaming_network_fec_failures_total = IntCounter::new(
-            "streaming_network_fec_failures_total",
-            "Streaming network FEC failures encountered",
-        )
-        .expect("Infallible");
-        let streaming_network_datagram_reinjects_total = IntCounter::new(
-            "streaming_network_datagram_reinjects_total",
-            "Streaming network datagram reinjects issued",
-        )
-        .expect("Infallible");
-        let streaming_energy_encoder_mw = Histogram::with_opts(
-            HistogramOpts::new(
-                "streaming_energy_encoder_mw",
-                "Streaming encoder energy consumption (milliwatts)",
-            )
-            .buckets(prometheus::exponential_buckets(10.0, 1.8, 12).expect("inputs are valid")),
-        )
-        .expect("Infallible");
-        let streaming_energy_decoder_mw = Histogram::with_opts(
-            HistogramOpts::new(
-                "streaming_energy_decoder_mw",
-                "Streaming decoder energy consumption (milliwatts)",
-            )
-            .buckets(prometheus::exponential_buckets(10.0, 1.8, 12).expect("inputs are valid")),
-        )
-        .expect("Infallible");
-        let nexus_audit_outcome_total = IntCounterVec::new(
-            Opts::new(
-                "nexus_audit_outcome_total",
-                "Routed-trace audit outcomes grouped by trace identifier and status",
-            ),
-            &["trace_id", "status"],
-        )
-        .expect("Infallible");
-        let nexus_audit_outcome_last_timestamp = GenericGaugeVec::new(
-            Opts::new(
-                "nexus_audit_outcome_last_timestamp_seconds",
-                "Unix timestamp of the most recent routed-trace audit outcome per trace",
-            ),
-            &["trace_id"],
-        )
-        .expect("Infallible");
-        let nexus_space_directory_revision_total = IntCounterVec::new(
-            Opts::new(
-                "nexus_space_directory_revision_total",
-                "Space Directory manifest revisions observed per dataspace",
-            ),
-            &["dataspace", "dataspace_id"],
-        )
-        .expect("Infallible");
-        let nexus_space_directory_active_manifests = GenericGaugeVec::new(
-            Opts::new(
-                "nexus_space_directory_active_manifests",
-                "Active UAID capability manifests per dataspace/profile",
-            ),
-            &["dataspace", "dataspace_id", "profile"],
-        )
-        .expect("Infallible");
-        let nexus_space_directory_revocations_total = IntCounterVec::new(
-            Opts::new(
-                "nexus_space_directory_revocations_total",
-                "Capability manifest revocations grouped by dataspace and reason",
-            ),
-            &["dataspace", "dataspace_id", "reason"],
-        )
-        .expect("Infallible");
-        let kaigi_relay_registered_total = IntCounterVec::new(
-            Opts::new(
-                "kaigi_relay_registered_total",
-                "Kaigi relay registrations grouped by domain",
-            ),
+        let streaming_av_sync_violation_total = m.counter();
+        let streaming_network_rtt_ms =
+            m.histogram(prometheus::exponential_buckets(1.0, 1.8, 12).expect("inputs are valid"));
+        let streaming_network_loss_percent_x100 =
+            m.histogram(prometheus::linear_buckets(0.0, 50.0, 21).expect("inputs are valid"));
+        let streaming_network_fec_repairs_total = m.counter();
+        let streaming_network_fec_failures_total = m.counter();
+        let streaming_network_datagram_reinjects_total = m.counter();
+        let streaming_energy_encoder_mw =
+            m.histogram(prometheus::exponential_buckets(10.0, 1.8, 12).expect("inputs are valid"));
+        let streaming_energy_decoder_mw =
+            m.histogram(prometheus::exponential_buckets(10.0, 1.8, 12).expect("inputs are valid"));
+        let nexus_audit_outcome_total = m.counter_vec(&["trace_id", "status"]);
+        let nexus_audit_outcome_last_timestamp = m.gauge_vec(&["trace_id"]);
+        let nexus_space_directory_revision_total = m.counter_vec(&["dataspace", "dataspace_id"]);
+        let nexus_space_directory_active_manifests =
+            m.gauge_vec(&["dataspace", "dataspace_id", "profile"]);
+        let nexus_space_directory_revocations_total =
+            m.counter_vec(&["dataspace", "dataspace_id", "reason"]);
+        let kaigi_relay_registered_total = m.counter_vec(&["domain"]);
+        let kaigi_relay_registration_bandwidth = m.bucket_histogram_vec(
+            prometheus::linear_buckets(1.0, 1.0, 8).expect("inputs are valid"),
             &["domain"],
-        )
-        .expect("Infallible");
-        let kaigi_relay_registration_bandwidth = HistogramVec::new(
-            HistogramOpts::new(
-                "kaigi_relay_registration_bandwidth_class",
-                "Kaigi relay registration bandwidth class distribution",
-            )
-            .buckets(prometheus::linear_buckets(1.0, 1.0, 8).expect("inputs are valid")),
-            &["domain"],
-        )
-        .expect("Infallible");
-        let kaigi_relay_manifest_updates_total = IntCounterVec::new(
-            Opts::new(
-                "kaigi_relay_manifest_updates_total",
-                "Kaigi relay manifest updates grouped by domain and action",
-            ),
-            &["domain", "action"],
-        )
-        .expect("Infallible");
-        let kaigi_relay_manifest_hop_count = HistogramVec::new(
-            HistogramOpts::new(
-                "kaigi_relay_manifest_hop_count",
-                "Kaigi relay manifest hop-count distribution",
-            )
-            .buckets(prometheus::linear_buckets(0.0, 1.0, 9).expect("inputs are valid")),
-            &["domain"],
-        )
-        .expect("Infallible");
-        let kaigi_relay_failover_total = IntCounterVec::new(
-            Opts::new(
-                "kaigi_relay_failover_total",
-                "Kaigi relay failovers grouped by domain and call",
-            ),
-            &["domain", "call"],
-        )
-        .expect("Infallible");
-        let kaigi_relay_failover_hop_count = HistogramVec::new(
-            HistogramOpts::new(
-                "kaigi_relay_failover_hop_count",
-                "Kaigi relay failover hop-count distribution",
-            )
-            .buckets(prometheus::linear_buckets(0.0, 1.0, 9).expect("inputs are valid")),
-            &["domain"],
-        )
-        .expect("Infallible");
-        let kaigi_relay_health_reports_total = IntCounterVec::new(
-            Opts::new(
-                "kaigi_relay_health_reports_total",
-                "Kaigi relay health reports grouped by domain and status",
-            ),
-            &["domain", "status"],
-        )
-        .expect("Infallible");
-        let kaigi_relay_health_state = IntGaugeVec::new(
-            Opts::new(
-                "kaigi_relay_health_state",
-                "Kaigi relay health status (0=healthy,1=degraded,2=unavailable)",
-            ),
-            &["domain", "relay"],
-        )
-        .expect("Infallible");
-        let dropped_messages =
-            IntCounter::new("dropped_messages", "Sumeragi dropped messages").expect("Infallible");
-        let sumeragi_dropped_block_messages_total = IntCounter::new(
-            "sumeragi_dropped_block_messages_total",
-            "Dropped Sumeragi block messages due to full channel",
-        )
-        .expect("Infallible");
-        let sumeragi_dropped_control_messages_total = IntCounter::new(
-            "sumeragi_dropped_control_messages_total",
-            "Dropped Sumeragi control messages due to full channel",
-        )
-        .expect("Infallible");
-        let registry = Registry::new();
-        register_guarded(&registry, &streaming_hpke_rekeys_total);
-        register_guarded(&registry, &streaming_fec_parity_current);
-        register_guarded(&registry, &streaming_soranet_provision_queue_drop_total);
-        register_guarded(&registry, &streaming_encode_latency_ms);
-        register_guarded(&registry, &streaming_encode_audio_jitter_ms);
-        register_guarded(&registry, &streaming_encode_audio_max_jitter_ms);
-        register_guarded(&registry, &streaming_decode_buffer_ms);
-        register_guarded(&registry, &streaming_decode_max_queue_ms);
-        register_guarded(&registry, &streaming_decode_av_drift_ms);
-        register_guarded(&registry, &streaming_decode_max_drift_ms);
-        register_guarded(&registry, &streaming_audio_jitter_ms);
-        register_guarded(&registry, &streaming_audio_max_jitter_ms);
-        register_guarded(&registry, &streaming_av_drift_ms);
-        register_guarded(&registry, &streaming_av_max_drift_ms);
-        register_guarded(&registry, &streaming_av_drift_ewma_ms);
-        register_guarded(&registry, &streaming_av_sync_window_ms);
-        register_guarded(&registry, &streaming_av_sync_violation_total);
-        register_guarded(&registry, &streaming_network_rtt_ms);
-        register_guarded(&registry, &streaming_network_loss_percent_x100);
-        register_guarded(&registry, &streaming_energy_encoder_mw);
-        register_guarded(&registry, &streaming_energy_decoder_mw);
-        register_guarded(&registry, &nexus_audit_outcome_total);
-        register_guarded(&registry, &nexus_audit_outcome_last_timestamp);
-        register_guarded(&registry, &nexus_space_directory_revision_total);
-        register_guarded(&registry, &nexus_space_directory_active_manifests);
-        register_guarded(&registry, &nexus_space_directory_revocations_total);
-        register!(
-            registry,
-            streaming_gck_rotations_total,
-            streaming_quic_datagrams_sent_total,
-            streaming_quic_datagrams_dropped_total,
-            streaming_feedback_timeout_total,
-            streaming_soranet_provision_fail_total,
-            telemetry_redaction_total,
-            telemetry_redaction_skipped_total,
-            telemetry_truncation_total,
-            streaming_privacy_redaction_fail_total,
-            streaming_encode_dropped_layers_total,
-            streaming_decode_dropped_frames_total,
-            streaming_network_fec_repairs_total,
-            streaming_network_fec_failures_total,
-            streaming_network_datagram_reinjects_total
         );
-        let sumeragi_vrf_commits_emitted_total = IntCounter::new(
-            "sumeragi_vrf_commits_emitted_total",
-            "VRF commit messages broadcast by this validator",
-        )
-        .expect("Infallible");
-        let sumeragi_vrf_reveals_emitted_total = IntCounter::new(
-            "sumeragi_vrf_reveals_emitted_total",
-            "VRF reveal messages broadcast by this validator",
-        )
-        .expect("Infallible");
-        let sumeragi_vrf_reveals_late_total = IntCounter::new(
-            "sumeragi_vrf_reveals_late_total",
-            "VRF reveals accepted after the reveal window",
-        )
-        .expect("Infallible");
-        let sumeragi_vrf_non_reveal_penalties_total = IntCounter::new(
-            "sumeragi_vrf_non_reveal_penalties_total",
-            "VRF non-reveal penalties applied",
-        )
-        .expect("Infallible");
-        let sumeragi_vrf_non_reveal_by_signer = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_vrf_non_reveal_by_signer",
-                "VRF non-reveal penalties by signer index",
-            ),
-            &["idx"],
-        )
-        .expect("Infallible");
-        let sumeragi_vrf_no_participation_total = IntCounter::new(
-            "sumeragi_vrf_no_participation_total",
-            "VRF no-participation penalties applied",
-        )
-        .expect("Infallible");
-        let sumeragi_vrf_no_participation_by_signer = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_vrf_no_participation_by_signer",
-                "VRF no-participation penalties by signer index",
-            ),
-            &["idx"],
-        )
-        .expect("Infallible");
-        let sumeragi_vrf_rejects_total_by_reason = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_vrf_rejects_total_by_reason",
-                "VRF commit/reveal rejects by reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let p2p_dropped_posts = GenericGauge::new(
-            "p2p_dropped_posts",
-            "Number of p2p post messages dropped due to backpressure",
-        )
-        .expect("Infallible");
-        let p2p_dropped_broadcasts = GenericGauge::new(
-            "p2p_dropped_broadcasts",
-            "Number of p2p broadcast messages dropped due to backpressure",
-        )
-        .expect("Infallible");
-        let p2p_subscriber_queue_full_total = GenericGauge::new(
-            "p2p_subscriber_queue_full_total",
-            "Number of inbound messages dropped because subscriber queues were full",
-        )
-        .expect("Infallible");
-        let p2p_subscriber_queue_full_by_topic_total = GenericGaugeVec::new(
-            Opts::new(
-                "p2p_subscriber_queue_full_by_topic_total",
-                "Per-topic inbound drops caused by full subscriber queues",
-            ),
-            &["topic"],
-        )
-        .expect("Infallible");
-        let p2p_subscriber_unrouted_total = GenericGauge::new(
-            "p2p_subscriber_unrouted_total",
-            "Number of inbound messages dropped because no subscriber matches the topic",
-        )
-        .expect("Infallible");
-        let p2p_subscriber_unrouted_by_topic_total = GenericGaugeVec::new(
-            Opts::new(
-                "p2p_subscriber_unrouted_by_topic_total",
-                "Per-topic inbound drops caused by no matching subscriber",
-            ),
-            &["topic"],
-        )
-        .expect("Infallible");
-        let p2p_handshake_failures =
-            GenericGauge::new("p2p_handshake_failures", "Number of p2p handshake failures")
-                .expect("Infallible");
-        let p2p_low_post_throttled_total = GenericGauge::new(
-            "p2p_low_post_throttled_total",
-            "Number of low-priority post messages throttled",
-        )
-        .expect("Infallible");
-        let p2p_low_broadcast_throttled_total = GenericGauge::new(
-            "p2p_low_broadcast_throttled_total",
-            "Number of low-priority broadcast deliveries throttled",
-        )
-        .expect("Infallible");
-        let p2p_post_overflow_total = GenericGauge::new(
-            "p2p_post_overflow_total",
-            "Number of per-peer post channel overflows (bounded per-topic)",
-        )
-        .expect("Infallible");
-        let p2p_post_overflow_by_topic = GenericGaugeVec::new(
-            Opts::new(
-                "p2p_post_overflow_by_topic",
-                "Per-topic per-peer post channel overflows (bounded per-topic)",
-            ),
-            &["priority", "topic"],
-        )
-        .expect("Infallible");
-        let consensus_ingress_drop_total = IntCounterVec::new(
-            Opts::new(
-                "consensus_ingress_drop_total",
-                "Consensus ingress drops grouped by topic and reason",
-            ),
-            &["topic", "reason"],
-        )
-        .expect("Infallible");
-        let p2p_dns_refresh_total = GenericGauge::new(
-            "p2p_dns_refresh_total",
-            "Number of DNS interval-based refresh cycles performed",
-        )
-        .expect("Infallible");
-        let p2p_dns_ttl_refresh_total = GenericGauge::new(
-            "p2p_dns_ttl_refresh_total",
-            "Number of DNS TTL-based refresh cycles performed",
-        )
-        .expect("Infallible");
-        let p2p_dns_resolution_fail_total = GenericGauge::new(
-            "p2p_dns_resolution_fail_total",
-            "Number of DNS resolution/connection failures for hostname peers",
-        )
-        .expect("Infallible");
-        let p2p_dns_reconnect_success_total = GenericGauge::new(
-            "p2p_dns_reconnect_success_total",
-            "Number of DNS reconnect successes after refresh cycles",
-        )
-        .expect("Infallible");
-        let p2p_backoff_scheduled_total = GenericGauge::new(
-            "p2p_backoff_scheduled_total",
-            "Number of per-address connect backoffs scheduled",
-        )
-        .expect("Infallible");
-        let p2p_deferred_send_enqueued_total = GenericGauge::new(
-            "p2p_deferred_send_enqueued_total",
-            "Number of deferred outbound frames enqueued while peer sessions were unavailable",
-        )
-        .expect("Infallible");
-        let p2p_deferred_send_dropped_total = GenericGauge::new(
-            "p2p_deferred_send_dropped_total",
-            "Number of deferred outbound frames dropped (expiry, overflow, stale generation)",
-        )
-        .expect("Infallible");
-        let p2p_session_reconnect_total = GenericGauge::new(
-            "p2p_session_reconnect_total",
-            "Number of reconnect attempts triggered while deferring outbound frames",
-        )
-        .expect("Infallible");
-        let p2p_connect_retry_seconds = GenericGauge::new(
-            "p2p_connect_retry_seconds",
-            "Cumulative reconnect retry delay in seconds (rounded up from milliseconds)",
-        )
-        .expect("Infallible");
-        let p2p_accept_throttled_total = GenericGauge::new(
-            "p2p_accept_throttled_total",
-            "Number of incoming connections rejected by per-IP throttle",
-        )
-        .expect("Infallible");
-        let p2p_accept_bucket_evictions_total = GenericGauge::new(
-            "p2p_accept_bucket_evictions_total",
-            "Number of accept throttle bucket evictions (idle or capacity)",
-        )
-        .expect("Infallible");
-        let p2p_accept_buckets_current = GenericGauge::new(
-            "p2p_accept_buckets_current",
-            "Current number of active accept throttle buckets (prefix + per-IP)",
-        )
-        .expect("Infallible");
-        let p2p_accept_prefix_cache_total = GenericGaugeVec::new(
-            Opts::new(
-                "p2p_accept_prefix_cache_total",
-                "Prefix bucket cache hits/misses for accept throttle (label `result` = hit|miss)",
-            ),
-            &["result"],
-        )
-        .expect("Infallible");
-        let p2p_accept_throttle_decisions_total = GenericGaugeVec::new(
-            Opts::new(
-                "p2p_accept_throttle_decisions_total",
-                "Accept throttle decisions (label `scope` = prefix|ip, `decision` = allowed|throttled)",
-            ),
-            &["scope", "decision"],
-        )
-        .expect("Infallible");
-        let p2p_incoming_cap_reject_total = GenericGauge::new(
-            "p2p_incoming_cap_reject_total",
-            "Number of incoming connections rejected due to incoming cap",
-        )
-        .expect("Infallible");
-        let p2p_total_cap_reject_total = GenericGauge::new(
-            "p2p_total_cap_reject_total",
-            "Number of incoming connections rejected due to total cap",
-        )
-        .expect("Infallible");
-        let p2p_trust_score = IntGaugeVec::new(
-            Opts::new(
-                "p2p_trust_score",
-                "Per-peer trust score maintained by the gossip layer (decays toward zero)",
-            ),
-            &["peer_id"],
-        )
-        .expect("Infallible");
-        let p2p_trust_penalties_total = IntCounterVec::new(
-            Opts::new(
-                "p2p_trust_penalties_total",
-                "Applied trust penalties labeled by reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let p2p_trust_decay_ticks_total = IntCounterVec::new(
-            Opts::new(
-                "p2p_trust_decay_ticks_total",
-                "Half-life decay ticks applied to peer trust scores (label `peer_id`)",
-            ),
-            &["peer_id"],
-        )
-        .expect("Infallible");
-        let p2p_trust_gossip_skipped_total = IntCounterVec::new(
-            Opts::new(
-                "p2p_trust_gossip_skipped_total",
-                "Trust gossip frames skipped grouped by direction and reason",
-            ),
-            &["direction", "reason"],
-        )
-        .expect("Infallible");
+        let kaigi_relay_manifest_updates_total = m.counter_vec(&["domain", "action"]);
+        let kaigi_relay_manifest_hop_count = m.bucket_histogram_vec(
+            prometheus::linear_buckets(0.0, 1.0, 9).expect("inputs are valid"),
+            &["domain"],
+        );
+        let kaigi_relay_failover_total = m.counter_vec(&["domain", "call"]);
+        let kaigi_relay_failover_hop_count = m.bucket_histogram_vec(
+            prometheus::linear_buckets(0.0, 1.0, 9).expect("inputs are valid"),
+            &["domain"],
+        );
+        let kaigi_relay_health_reports_total = m.counter_vec(&["domain", "status"]);
+        let kaigi_relay_health_state = m.signed_gauge_vec(&["domain", "relay"]);
+        let dropped_messages = m.counter();
+        let sumeragi_dropped_block_messages_total = m.counter();
+        let sumeragi_dropped_control_messages_total = m.counter();
+        let sumeragi_vrf_commits_emitted_total = m.counter();
+        let sumeragi_vrf_reveals_emitted_total = m.counter();
+        let sumeragi_vrf_reveals_late_total = m.counter();
+        let sumeragi_vrf_non_reveal_penalties_total = m.counter();
+        let sumeragi_vrf_non_reveal_by_signer = m.counter_vec(&["idx"]);
+        let sumeragi_vrf_no_participation_total = m.counter();
+        let sumeragi_vrf_no_participation_by_signer = m.counter_vec(&["idx"]);
+        let sumeragi_vrf_rejects_total_by_reason = m.counter_vec(&["reason"]);
+        let p2p_dropped_posts = m.gauge();
+        let p2p_dropped_broadcasts = m.gauge();
+        let p2p_subscriber_queue_full_total = m.gauge();
+        let p2p_subscriber_queue_full_by_topic_total = m.gauge_vec(&["topic"]);
+        let p2p_subscriber_unrouted_total = m.gauge();
+        let p2p_subscriber_unrouted_by_topic_total = m.gauge_vec(&["topic"]);
+        let p2p_handshake_failures = m.gauge();
+        let p2p_low_post_throttled_total = m.gauge();
+        let p2p_low_broadcast_throttled_total = m.gauge();
+        let p2p_post_overflow_total = m.gauge();
+        let p2p_post_overflow_by_topic = m.gauge_vec(&["priority", "topic"]);
+        let consensus_ingress_drop_total = m.counter_vec(&["topic", "reason"]);
+        let p2p_dns_refresh_total = m.gauge();
+        let p2p_dns_ttl_refresh_total = m.gauge();
+        let p2p_dns_resolution_fail_total = m.gauge();
+        let p2p_dns_reconnect_success_total = m.gauge();
+        let p2p_backoff_scheduled_total = m.gauge();
+        let p2p_deferred_send_enqueued_total = m.gauge();
+        let p2p_deferred_send_dropped_total = m.gauge();
+        let p2p_session_reconnect_total = m.gauge();
+        let p2p_connect_retry_seconds = m.gauge();
+        let p2p_accept_throttled_total = m.gauge();
+        let p2p_accept_bucket_evictions_total = m.gauge();
+        let p2p_accept_buckets_current = m.gauge();
+        let p2p_accept_prefix_cache_total = m.gauge_vec(&["result"]);
+        let p2p_accept_throttle_decisions_total = m.gauge_vec(&["scope", "decision"]);
+        let p2p_incoming_cap_reject_total = m.gauge();
+        let p2p_total_cap_reject_total = m.gauge();
+        let p2p_trust_score = m.signed_gauge_vec(&["peer_id"]);
+        let p2p_trust_penalties_total = m.counter_vec(&["reason"]);
+        let p2p_trust_decay_ticks_total = m.counter_vec(&["peer_id"]);
+        let p2p_trust_gossip_skipped_total = m.counter_vec(&["direction", "reason"]);
         for direction in ["send", "recv"] {
             for reason in ["peer_capability_off", "local_capability_off"] {
                 let _ = p2p_trust_gossip_skipped_total.with_label_values(&[direction, reason]);
             }
         }
-        let p2p_ws_inbound_total = GenericGauge::new(
-            "p2p_ws_inbound_total",
-            "Accepted inbound WebSocket P2P connections",
-        )
-        .expect("Infallible");
-        let p2p_ws_outbound_total = GenericGauge::new(
-            "p2p_ws_outbound_total",
-            "Successful outbound WebSocket P2P connections",
-        )
-        .expect("Infallible");
-        let p2p_scion_inbound_total = GenericGauge::new(
-            "p2p_scion_inbound_total",
-            "Accepted inbound SCION P2P connections",
-        )
-        .expect("Infallible");
-        let p2p_scion_outbound_total = GenericGauge::new(
-            "p2p_scion_outbound_total",
-            "Successful outbound SCION P2P connections",
-        )
-        .expect("Infallible");
-        let tx_gossip_sent_total = IntCounterVec::new(
-            Opts::new(
-                "tx_gossip_sent_total",
-                "Transaction gossip batches sent grouped by plane and dataspace",
-            ),
-            &["plane", "dataspace"],
-        )
-        .expect("Infallible");
-        let tx_gossip_dropped_total = IntCounterVec::new(
-            Opts::new(
-                "tx_gossip_dropped_total",
-                "Transaction gossip batches dropped grouped by plane, dataspace, and reason",
-            ),
-            &["plane", "dataspace", "reason"],
-        )
-        .expect("Infallible");
-        let tx_gossip_targets = GenericGaugeVec::new(
-            Opts::new(
-                "tx_gossip_targets",
-                "Latest transaction gossip target count grouped by plane and dataspace",
-            ),
-            &["plane", "dataspace"],
-        )
-        .expect("Infallible");
-        let tx_gossip_fallback_total = IntCounterVec::new(
-            Opts::new(
-                "tx_gossip_fallback_total",
-                "Restricted transaction gossip fallback attempts grouped by plane, dataspace, and surface",
-            ),
-            &["plane", "dataspace", "surface"],
-        )
-        .expect("Infallible");
-        let tx_gossip_frame_cap_bytes = GenericGauge::new(
-            "tx_gossip_frame_cap_bytes",
-            "Configured maximum frame size for transaction gossip payloads (bytes)",
-        )
-        .expect("Infallible");
-        let tx_gossip_public_target_cap = GenericGauge::new(
-            "tx_gossip_public_target_cap",
-            "Configured cap on public transaction gossip targets (0 = broadcast)",
-        )
-        .expect("Infallible");
-        let tx_gossip_restricted_target_cap = GenericGauge::new(
-            "tx_gossip_restricted_target_cap",
-            "Configured cap on restricted transaction gossip targets (0 = commit topology)",
-        )
-        .expect("Infallible");
-        let tx_gossip_public_target_reshuffle_ms = GenericGauge::new(
-            "tx_gossip_public_target_reshuffle_ms",
-            "Public-plane target reshuffle interval in milliseconds",
-        )
-        .expect("Infallible");
-        let tx_gossip_restricted_target_reshuffle_ms = GenericGauge::new(
-            "tx_gossip_restricted_target_reshuffle_ms",
-            "Restricted-plane target reshuffle interval in milliseconds",
-        )
-        .expect("Infallible");
-        let tx_gossip_drop_unknown_dataspace = GenericGauge::new(
-            "tx_gossip_drop_unknown_dataspace",
-            "Whether transaction gossip drops unknown dataspaces (1 = drop, 0 = route via restricted plane)",
-        )
-        .expect("Infallible");
-        let tx_gossip_restricted_fallback = GenericGauge::new(
-            "tx_gossip_restricted_fallback",
-            "Restricted gossip fallback policy (0 = drop, 1 = public overlay)",
-        )
-        .expect("Infallible");
-        let tx_gossip_restricted_public_policy = GenericGauge::new(
-            "tx_gossip_restricted_public_policy",
-            "Policy for restricted gossip when only the public overlay is available (0 = refuse, 1 = forward)",
-        )
-        .expect("Infallible");
+        let p2p_ws_inbound_total = m.gauge();
+        let p2p_ws_outbound_total = m.gauge();
+        let p2p_scion_inbound_total = m.gauge();
+        let p2p_scion_outbound_total = m.gauge();
+        let tx_gossip_sent_total = m.counter_vec(&["plane", "dataspace"]);
+        let tx_gossip_dropped_total = m.counter_vec(&["plane", "dataspace", "reason"]);
+        let tx_gossip_targets = m.gauge_vec(&["plane", "dataspace"]);
+        let tx_gossip_fallback_total = m.counter_vec(&["plane", "dataspace", "surface"]);
+        let tx_gossip_frame_cap_bytes = m.gauge();
+        let tx_gossip_public_target_cap = m.gauge();
+        let tx_gossip_restricted_target_cap = m.gauge();
+        let tx_gossip_public_target_reshuffle_ms = m.gauge();
+        let tx_gossip_restricted_target_reshuffle_ms = m.gauge();
+        let tx_gossip_drop_unknown_dataspace = m.gauge();
+        let tx_gossip_restricted_fallback = m.gauge();
+        let tx_gossip_restricted_public_policy = m.gauge();
         let tx_gossip_status = Arc::new(RwLock::new(Vec::new()));
         let tx_gossip_caps = Arc::new(RwLock::new(TxGossipCaps::default()));
-        let sumeragi_new_view_receipts_by_hv = GenericGaugeVec::new(
-            Opts::new(
-                "sumeragi_new_view_receipts_by_hv",
-                "NEW_VIEW receipt counts labeled by (height, view)",
-            ),
-            &["height", "view"],
-        )
-        .expect("Infallible");
-        let sumeragi_post_to_peer_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_post_to_peer_total",
-                "Sumeragi post attempts to peers (collector routing; cumulative)",
-            ),
-            &["peer"],
-        )
-        .expect("Infallible");
-        let sumeragi_bg_post_enqueued_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_bg_post_enqueued_total",
-                "Sumeragi background-post enqueued tasks (cumulative)",
-            ),
+        let sumeragi_new_view_receipts_by_hv = m.gauge_vec(&["height", "view"]);
+        let sumeragi_post_to_peer_total = m.counter_vec(&["peer"]);
+        let sumeragi_bg_post_enqueued_total = m.counter_vec(&["kind"]);
+        let sumeragi_bg_post_overflow_total = m.counter_vec(&["kind"]);
+        let sumeragi_bg_post_drop_total = m.counter_vec(&["kind"]);
+        let sumeragi_bg_post_queue_depth = m.gauge();
+        let sumeragi_bg_post_queue_depth_by_peer = m.gauge_vec(&["peer"]);
+        let sumeragi_bg_post_age_ms = m.bucket_histogram_vec(
+            prometheus::exponential_buckets(1.0, 2.0, 12).expect("inputs are valid"),
             &["kind"],
-        )
-        .expect("Infallible");
-        let sumeragi_bg_post_overflow_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_bg_post_overflow_total",
-                "Sumeragi background-post queue full events (backpressure applied)",
-            ),
-            &["kind"],
-        )
-        .expect("Infallible");
-        let sumeragi_bg_post_drop_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_bg_post_drop_total",
-                "Sumeragi background-post drops when the worker queue is unavailable",
-            ),
-            &["kind"],
-        )
-        .expect("Infallible");
-        let sumeragi_bg_post_queue_depth = GenericGauge::new(
-            "sumeragi_bg_post_queue_depth",
-            "Sumeragi background-post queue depth (global)",
-        )
-        .expect("Infallible");
-        let sumeragi_bg_post_queue_depth_by_peer = GenericGaugeVec::new(
-            Opts::new(
-                "sumeragi_bg_post_queue_depth_by_peer",
-                "Sumeragi background-post queue depth by peer id",
-            ),
-            &["peer"],
-        )
-        .expect("Infallible");
-        let sumeragi_bg_post_age_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "sumeragi_bg_post_age_ms",
-                "Sumeragi background-post age in milliseconds by kind",
-            )
-            .buckets(prometheus::exponential_buckets(1.0, 2.0, 12).expect("inputs are valid")),
-            &["kind"],
-        )
-        .expect("Infallible");
-        let sumeragi_new_view_publish_total = IntCounter::new(
-            "sumeragi_new_view_publish_total",
-            "Sumeragi NEW_VIEW messages published (cumulative)",
-        )
-        .expect("Infallible");
-        let sumeragi_new_view_recv_total = IntCounter::new(
-            "sumeragi_new_view_recv_total",
-            "Sumeragi NEW_VIEW messages received and accepted (cumulative)",
-        )
-        .expect("Infallible");
-        let sumeragi_new_view_dropped_by_lock_total = IntCounter::new(
-            "sumeragi_new_view_dropped_by_lock_total",
-            "Sumeragi NEW_VIEW messages rejected because HighestQC is behind the locked QC",
-        )
-        .expect("Infallible");
-        let sumeragi_commit_conflict_detected_total = IntCounter::new(
-            "sumeragi_commit_conflict_detected_total",
-            "Sumeragi commit-conflict detections (cumulative)",
-        )
-        .expect("Infallible");
-        let sumeragi_missing_block_fetch_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_missing_block_fetch_total",
-                "Sumeragi missing-block fetch planning outcomes (requested|backoff|no_targets)",
-            ),
-            &["outcome"],
-        )
-        .expect("Infallible");
-        let sumeragi_missing_block_fetch_target_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_missing_block_fetch_target_total",
-                "Sumeragi missing-block fetch target kind (signers|topology|none)",
-            ),
-            &["target"],
-        )
-        .expect("Infallible");
-        let sumeragi_missing_block_fetch_dwell_ms = Histogram::with_opts(
-            HistogramOpts::new(
-                "sumeragi_missing_block_fetch_dwell_ms",
-                "Elapsed milliseconds between first-seen certificate and missing-block fetch request",
-            )
-            .buckets(prometheus::exponential_buckets(10.0, 2.0, 8).expect("inputs are valid")),
-        )
-        .expect("Infallible");
-        let sumeragi_missing_block_fetch_targets = Histogram::with_opts(
-            HistogramOpts::new(
-                "sumeragi_missing_block_fetch_targets",
-                "Target peers selected when requesting a missing block payload",
-            )
-            .buckets(prometheus::exponential_buckets(1.0, 2.0, 6).expect("inputs are valid")),
-        )
-        .expect("Infallible");
-        let blocksync_qc_quarantine_total = IntCounter::new(
-            "blocksync_qc_quarantine_total",
-            "Block-sync QCs quarantined while missing context is unresolved (cumulative)",
-        )
-        .expect("Infallible");
-        let blocksync_qc_revalidated_total = IntCounter::new(
-            "blocksync_qc_revalidated_total",
-            "Quarantined block-sync QCs revalidated successfully (cumulative)",
-        )
-        .expect("Infallible");
-        let blocksync_qc_final_drop_total = IntCounterVec::new(
-            Opts::new(
-                "blocksync_qc_final_drop_total",
-                "Block-sync QCs dropped permanently after bounded quarantine (labeled by reason)",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let qc_deferred_missing_payload_total = IntCounter::new(
-            "qc_deferred_missing_payload_total",
-            "QCs deferred because payload was not available locally (cumulative)",
-        )
-        .expect("Infallible");
-        let qc_deferred_resolved_total = IntCounter::new(
-            "qc_deferred_resolved_total",
-            "Deferred QCs resolved after payload arrival (cumulative)",
-        )
-        .expect("Infallible");
-        let qc_deferred_expired_total = IntCounter::new(
-            "qc_deferred_expired_total",
-            "Deferred QCs expired after bounded retries/escalation (cumulative)",
-        )
-        .expect("Infallible");
-        let consensus_empty_commit_topology_defer_total = IntCounter::new(
-            "consensus_empty_commit_topology_defer_total",
-            "Consensus deferrals caused by empty commit topology (cumulative)",
-        )
-        .expect("Infallible");
-        let consensus_empty_commit_topology_escalation_total = IntCounter::new(
-            "consensus_empty_commit_topology_escalation_total",
-            "Empty-topology recoveries escalated to forced view changes (cumulative)",
-        )
-        .expect("Infallible");
-        let consensus_recovery_state_transitions_total = IntCounterVec::new(
-            Opts::new(
-                "consensus_recovery_state_transitions_total",
-                "Consensus recovery state transitions (labeled by state)",
-            ),
-            &["state"],
-        )
-        .expect("Infallible");
-        let consensus_missing_block_height_escalation_total = IntCounter::new(
-            "consensus_missing_block_height_escalation_total",
-            "Height-scoped missing-block recoveries escalated via deterministic hard cap (cumulative)",
-        )
-        .expect("Infallible");
-        let consensus_sidecar_quarantine_total = IntCounter::new(
-            "consensus_sidecar_quarantine_total",
-            "Sidecar mismatches quarantined in fail-closed mode (cumulative)",
-        )
-        .expect("Infallible");
-        let consensus_sidecar_final_drop_total = IntCounter::new(
-            "consensus_sidecar_final_drop_total",
-            "Sidecar mismatch entries final-dropped after retry/TTL bounds (cumulative)",
-        )
-        .expect("Infallible");
-        let blocksync_range_pull_escalation_total = IntCounter::new(
-            "blocksync_range_pull_escalation_total",
-            "Block-sync range-pull escalations requested by recovery logic (cumulative)",
-        )
-        .expect("Infallible");
-        let blocksync_range_pull_success_total = IntCounter::new(
-            "blocksync_range_pull_success_total",
-            "Block-sync range-pull recoveries that succeeded (cumulative)",
-        )
-        .expect("Infallible");
-        let blocksync_range_pull_failure_total = IntCounter::new(
-            "blocksync_range_pull_failure_total",
-            "Block-sync range-pull recoveries that expired without progress (cumulative)",
-        )
-        .expect("Infallible");
-        let consensus_recovery_stuck_round_seconds = Histogram::with_opts(
-            HistogramOpts::new(
-                "consensus_recovery_stuck_round_seconds",
-                "Observed seconds spent in empty-topology/missing-dependency recovery rounds",
-            )
-            .buckets(prometheus::exponential_buckets(0.1, 2.0, 10).expect("inputs are valid")),
-        )
-        .expect("Infallible");
-        let sumeragi_da_gate_block_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_da_gate_block_total",
-                "Sumeragi commits gated by missing data-availability artifacts (missing_local_data|manifest_*)",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let sumeragi_da_gate_last_reason = GenericGauge::new(
-            "sumeragi_da_gate_last_reason",
-            "Sumeragi DA availability last reason code (0=none,1=missing_local_data,3=manifest_missing,4=manifest_hash_mismatch,5=manifest_read_failed,6=manifest_spool_scan)",
-        )
-        .expect("Infallible");
-        let sumeragi_da_gate_last_satisfied = GenericGauge::new(
-            "sumeragi_da_gate_last_satisfied",
-            "Sumeragi DA availability last satisfaction code (0=none,1=missing_data_recovered)",
-        )
-        .expect("Infallible");
-        let sumeragi_da_gate_satisfied_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_da_gate_satisfied_total",
-                "Sumeragi DA availability satisfactions (missing_data_recovered)",
-            ),
-            &["gate"],
-        )
-        .expect("Infallible");
-        let sumeragi_da_manifest_guard_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_da_manifest_guard_total",
-                "Sumeragi DA manifest guard outcomes (allowed|rejected by reason)",
-            ),
-            &["result", "reason"],
-        )
-        .expect("Infallible");
-        let sumeragi_da_manifest_cache_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_da_manifest_cache_total",
-                "Sumeragi DA manifest cache outcomes (hit|miss)",
-            ),
-            &["result"],
-        )
-        .expect("Infallible");
-        let sumeragi_da_spool_cache_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_da_spool_cache_total",
-                "Sumeragi DA spool cache outcomes (hit|miss by kind)",
-            ),
-            &["kind", "result"],
-        )
-        .expect("Infallible");
-        let sumeragi_da_pin_intent_spool_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_da_pin_intent_spool_total",
-                "Sumeragi DA pin intent spool handling outcomes (kept|dropped by reason)",
-            ),
-            &["result", "reason"],
-        )
-        .expect("Infallible");
+        );
+        let sumeragi_new_view_publish_total = m.counter();
+        let sumeragi_new_view_recv_total = m.counter();
+        let sumeragi_new_view_dropped_by_lock_total = m.counter();
+        let sumeragi_commit_conflict_detected_total = m.counter();
+        let sumeragi_missing_block_fetch_total = m.counter_vec(&["outcome"]);
+        let sumeragi_missing_block_fetch_target_total = m.counter_vec(&["target"]);
+        let sumeragi_missing_block_fetch_dwell_ms =
+            m.histogram(prometheus::exponential_buckets(10.0, 2.0, 8).expect("inputs are valid"));
+        let sumeragi_missing_block_fetch_targets =
+            m.histogram(prometheus::exponential_buckets(1.0, 2.0, 6).expect("inputs are valid"));
+        let blocksync_qc_quarantine_total = m.counter();
+        let blocksync_qc_revalidated_total = m.counter();
+        let blocksync_qc_final_drop_total = m.counter_vec(&["reason"]);
+        let qc_deferred_missing_payload_total = m.counter();
+        let qc_deferred_resolved_total = m.counter();
+        let qc_deferred_expired_total = m.counter();
+        let consensus_empty_commit_topology_defer_total = m.counter();
+        let consensus_empty_commit_topology_escalation_total = m.counter();
+        let consensus_recovery_state_transitions_total = m.counter_vec(&["state"]);
+        let consensus_missing_block_height_escalation_total = m.counter();
+        let consensus_sidecar_quarantine_total = m.counter();
+        let consensus_sidecar_final_drop_total = m.counter();
+        let blocksync_range_pull_escalation_total = m.counter();
+        let blocksync_range_pull_success_total = m.counter();
+        let blocksync_range_pull_failure_total = m.counter();
+        let consensus_recovery_stuck_round_seconds =
+            m.histogram(prometheus::exponential_buckets(0.1, 2.0, 10).expect("inputs are valid"));
+        let sumeragi_da_gate_block_total = m.counter_vec(&["reason"]);
+        let sumeragi_da_gate_last_reason = m.gauge();
+        let sumeragi_da_gate_last_satisfied = m.gauge();
+        let sumeragi_da_gate_satisfied_total = m.counter_vec(&["gate"]);
+        let sumeragi_da_manifest_guard_total = m.counter_vec(&["result", "reason"]);
+        let sumeragi_da_manifest_cache_total = m.counter_vec(&["result"]);
+        let sumeragi_da_spool_cache_total = m.counter_vec(&["kind", "result"]);
+        let sumeragi_da_pin_intent_spool_total = m.counter_vec(&["result", "reason"]);
         // RBC metrics
-        let sumeragi_rbc_sessions_active = GenericGauge::new(
-            "sumeragi_rbc_sessions_active",
-            "Sumeragi RBC active sessions (gauge)",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_sessions_pruned_total = IntCounter::new(
-            "sumeragi_rbc_sessions_pruned_total",
-            "Sumeragi RBC sessions pruned due to TTL",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_init_requests_total = IntCounter::new(
-            "sumeragi_rbc_init_requests_total",
-            "Sumeragi RBC targeted INIT repair requests sent",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_chunk_requests_total = IntCounter::new(
-            "sumeragi_rbc_chunk_requests_total",
-            "Sumeragi RBC targeted chunk repair requests sent",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_requested_chunks_total = IntCounter::new(
-            "sumeragi_rbc_requested_chunks_total",
-            "Sumeragi RBC encoded chunk indices requested via targeted repair",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_initial_chunk_targets_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_rbc_initial_chunk_targets_total",
-                "Sumeragi RBC initial chunk target outcomes by encoding and fanout policy",
-            ),
-            &["encoding", "fanout", "outcome"],
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_repair_fallback_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_rbc_repair_fallback_total",
-                "Sumeragi RBC targeted repair windows that fell back to broad rebroadcast (kind=init|chunk)",
-            ),
-            &["kind"],
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_ready_broadcasts_total = IntCounter::new(
-            "sumeragi_rbc_ready_broadcasts_total",
-            "Sumeragi RBC READY broadcasts sent",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_rebroadcast_skipped_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_rbc_rebroadcast_skipped_total",
-                "Sumeragi RBC rebroadcasts skipped (kind=payload|ready)",
-            ),
-            &["kind"],
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_deliver_broadcasts_total = IntCounter::new(
-            "sumeragi_rbc_deliver_broadcasts_total",
-            "Sumeragi RBC DELIVER broadcasts sent",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_payload_bytes_delivered_total = GenericGauge::new(
-            "sumeragi_rbc_payload_bytes_delivered_total",
-            "Sumeragi RBC payload bytes delivered and cached (cumulative)",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_reconstructed_stripes_total = IntCounter::new(
-            "sumeragi_rbc_reconstructed_stripes_total",
-            "Sumeragi RBC RS16 stripes reconstructed from parity",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_seed_latency_ms = Histogram::with_opts(
-            HistogramOpts::new(
-                "sumeragi_rbc_seed_latency_ms",
-                "Sumeragi RBC seed/preprocessing latency in milliseconds",
-            )
-            .buckets(vec![
-                0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1_000.0,
-            ]),
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_lane_tx_count = GenericGaugeVec::new(
-            Opts::new(
-                "sumeragi_rbc_lane_tx_count",
-                "Sumeragi RBC backlog transactions served per lane",
-            ),
-            &["lane_id"],
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_lane_total_chunks = GenericGaugeVec::new(
-            Opts::new(
-                "sumeragi_rbc_lane_total_chunks",
-                "Sumeragi RBC total chunks attributed to a lane",
-            ),
-            &["lane_id"],
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_lane_pending_chunks = GenericGaugeVec::new(
-            Opts::new(
-                "sumeragi_rbc_lane_pending_chunks",
-                "Sumeragi RBC pending chunks attributed to a lane",
-            ),
-            &["lane_id"],
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_lane_bytes_total = GenericGaugeVec::new(
-            Opts::new(
-                "sumeragi_rbc_lane_bytes_total",
-                "Sumeragi RBC payload bytes attributed to a lane",
-            ),
-            &["lane_id"],
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_dataspace_tx_count = GenericGaugeVec::new(
-            Opts::new(
-                "sumeragi_rbc_dataspace_tx_count",
-                "Sumeragi RBC backlog transactions served per dataspace",
-            ),
-            &["lane_id", "dataspace_id"],
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_dataspace_total_chunks = GenericGaugeVec::new(
-            Opts::new(
-                "sumeragi_rbc_dataspace_total_chunks",
-                "Sumeragi RBC total chunks attributed to a dataspace",
-            ),
-            &["lane_id", "dataspace_id"],
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_dataspace_pending_chunks = GenericGaugeVec::new(
-            Opts::new(
-                "sumeragi_rbc_dataspace_pending_chunks",
-                "Sumeragi RBC pending chunks attributed to a dataspace",
-            ),
-            &["lane_id", "dataspace_id"],
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_dataspace_bytes_total = GenericGaugeVec::new(
-            Opts::new(
-                "sumeragi_rbc_dataspace_bytes_total",
-                "Sumeragi RBC payload bytes attributed to a dataspace",
-            ),
-            &["lane_id", "dataspace_id"],
-        )
-        .expect("Infallible");
-        let sumeragi_da_votes_ingested_total = IntCounter::new(
-            "sumeragi_da_votes_ingested_total",
-            "Availability votes ingested by this validator (cumulative)",
-        )
-        .expect("Infallible");
-        let sumeragi_qc_assembly_latency_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "sumeragi_qc_assembly_latency_ms",
-                "Latency from first vote to QC assembly (ms) labeled by kind",
-            )
-            .buckets(vec![
+        let sumeragi_rbc_sessions_active = m.gauge();
+        let sumeragi_rbc_sessions_pruned_total = m.counter();
+        let sumeragi_rbc_init_requests_total = m.counter();
+        let sumeragi_rbc_chunk_requests_total = m.counter();
+        let sumeragi_rbc_requested_chunks_total = m.counter();
+        let sumeragi_rbc_initial_chunk_targets_total =
+            m.counter_vec(&["encoding", "fanout", "outcome"]);
+        let sumeragi_rbc_repair_fallback_total = m.counter_vec(&["kind"]);
+        let sumeragi_rbc_ready_broadcasts_total = m.counter();
+        let sumeragi_rbc_rebroadcast_skipped_total = m.counter_vec(&["kind"]);
+        let sumeragi_rbc_deliver_broadcasts_total = m.counter();
+        let sumeragi_rbc_payload_bytes_delivered_total = m.gauge();
+        let sumeragi_rbc_reconstructed_stripes_total = m.counter();
+        let sumeragi_rbc_seed_latency_ms = m.histogram(vec![
+            0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1_000.0,
+        ]);
+        let sumeragi_rbc_lane_tx_count = m.gauge_vec(&["lane_id"]);
+        let sumeragi_rbc_lane_total_chunks = m.gauge_vec(&["lane_id"]);
+        let sumeragi_rbc_lane_pending_chunks = m.gauge_vec(&["lane_id"]);
+        let sumeragi_rbc_lane_bytes_total = m.gauge_vec(&["lane_id"]);
+        let sumeragi_rbc_dataspace_tx_count = m.gauge_vec(&["lane_id", "dataspace_id"]);
+        let sumeragi_rbc_dataspace_total_chunks = m.gauge_vec(&["lane_id", "dataspace_id"]);
+        let sumeragi_rbc_dataspace_pending_chunks = m.gauge_vec(&["lane_id", "dataspace_id"]);
+        let sumeragi_rbc_dataspace_bytes_total = m.gauge_vec(&["lane_id", "dataspace_id"]);
+        let sumeragi_da_votes_ingested_total = m.counter();
+        let sumeragi_qc_assembly_latency_ms = m.bucket_histogram_vec(
+            vec![
                 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2000.0, 5000.0,
-            ]),
+            ],
             &["kind"],
-        )
-        .expect("Infallible");
-        let sumeragi_qc_last_latency_ms = GenericGaugeVec::new(
-            Opts::new(
-                "sumeragi_qc_last_latency_ms",
-                "Last observed QC assembly latency (ms) labeled by kind",
-            ),
-            &["kind"],
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_store_sessions = GenericGauge::new(
-            "sumeragi_rbc_store_sessions",
-            "Sumeragi RBC persisted store sessions (gauge)",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_store_bytes = GenericGauge::new(
-            "sumeragi_rbc_store_bytes",
-            "Sumeragi RBC persisted store payload bytes (gauge)",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_store_pressure = GenericGauge::new(
-            "sumeragi_rbc_store_pressure",
-            "Sumeragi RBC store pressure level (0=normal,1=soft,2=hard)",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_store_evictions_total = IntCounter::new(
-            "sumeragi_rbc_store_evictions_total",
-            "Sumeragi RBC persisted sessions evicted due to TTL or capacity limits",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_persist_drops_total = IntCounter::new(
-            "sumeragi_rbc_persist_drops_total",
-            "Sumeragi RBC persist requests dropped due to full async queue",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_status_persistence_disabled = GenericGauge::new(
-            "sumeragi_rbc_status_persistence_disabled",
-            "Sumeragi RBC status snapshot persistence unavailable due to init or fatal disk faults (0/1)",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_status_persist_failures_total = IntCounter::new(
-            "sumeragi_rbc_status_persist_failures_total",
-            "Sumeragi RBC status snapshot fatal persist failures",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_backpressure_deferrals_total = IntCounter::new(
-            "sumeragi_rbc_backpressure_deferrals_total",
-            "Sumeragi RBC proposal deferrals due to store back-pressure",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_deliver_defer_ready_total = IntCounter::new(
-            "sumeragi_rbc_deliver_defer_ready_total",
-            "Sumeragi RBC DELIVER deferrals waiting on READY quorum",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_deliver_defer_chunks_total = IntCounter::new(
-            "sumeragi_rbc_deliver_defer_chunks_total",
-            "Sumeragi RBC DELIVER deferrals waiting on missing chunks",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_da_reschedule_total = IntCounter::new(
-            "sumeragi_rbc_da_reschedule_total",
-            "Sumeragi RBC DA deadline reschedules triggered",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_da_reschedule_by_mode_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_rbc_da_reschedule_by_mode_total",
-                "Sumeragi RBC DA deadline reschedules triggered (labeled by consensus mode)",
-            ),
-            &["mode"],
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_abort_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_rbc_abort_total",
-                "Sumeragi pending blocks aborted due to missing/mismatched/invalid RBC payload (labeled by consensus mode)",
-            ),
-            &["mode"],
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_mismatch_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_rbc_mismatch_total",
-                "Sumeragi RBC payload mismatches attributed to peers (labeled by peer, kind)",
-            ),
-            &["peer", "kind"],
-        )
-        .expect("Infallible");
-        let sumeragi_kura_store_failures_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_kura_store_failures_total",
-                "Sumeragi kura persistence failures (outcome=retry|abort)",
-            ),
-            &["outcome"],
-        )
-        .expect("Infallible");
-        let sumeragi_kura_store_last_retry_attempt = GenericGauge::new(
-            "sumeragi_kura_store_last_retry_attempt",
-            "Most recent kura persistence retry attempt (gauge)",
-        )
-        .expect("Infallible");
-        let sumeragi_kura_store_last_retry_backoff_ms = GenericGauge::new(
-            "sumeragi_kura_store_last_retry_backoff_ms",
-            "Most recent kura persistence retry backoff in milliseconds (gauge)",
-        )
-        .expect("Infallible");
-        let sumeragi_pacemaker_backpressure_deferrals_total = IntCounter::new(
-            "sumeragi_pacemaker_backpressure_deferrals_total",
-            "Sumeragi pacemaker proposal deferrals due to transaction-queue back-pressure",
-        )
-        .expect("Infallible");
-        let sumeragi_pacemaker_backpressure_deferrals_by_reason_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_pacemaker_backpressure_deferrals_by_reason_total",
-                "Sumeragi pacemaker backpressure deferrals grouped by reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let sumeragi_pacemaker_backpressure_deferral_duration_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "sumeragi_pacemaker_backpressure_deferral_duration_ms",
-                "Sumeragi pacemaker backpressure deferral duration histogram (ms) grouped by reason",
-            )
-            .buckets(vec![
+        );
+        let sumeragi_qc_last_latency_ms = m.gauge_vec(&["kind"]);
+        let sumeragi_rbc_store_sessions = m.gauge();
+        let sumeragi_rbc_store_bytes = m.gauge();
+        let sumeragi_rbc_store_pressure = m.gauge();
+        let sumeragi_rbc_store_evictions_total = m.counter();
+        let sumeragi_rbc_persist_drops_total = m.counter();
+        let sumeragi_rbc_status_persistence_disabled = m.gauge();
+        let sumeragi_rbc_status_persist_failures_total = m.counter();
+        let sumeragi_rbc_backpressure_deferrals_total = m.counter();
+        let sumeragi_rbc_deliver_defer_ready_total = m.counter();
+        let sumeragi_rbc_deliver_defer_chunks_total = m.counter();
+        let sumeragi_rbc_da_reschedule_total = m.counter();
+        let sumeragi_rbc_da_reschedule_by_mode_total = m.counter_vec(&["mode"]);
+        let sumeragi_rbc_abort_total = m.counter_vec(&["mode"]);
+        let sumeragi_rbc_mismatch_total = m.counter_vec(&["peer", "kind"]);
+        let sumeragi_kura_store_failures_total = m.counter_vec(&["outcome"]);
+        let sumeragi_kura_store_last_retry_attempt = m.gauge();
+        let sumeragi_kura_store_last_retry_backoff_ms = m.gauge();
+        let sumeragi_pacemaker_backpressure_deferrals_total = m.counter();
+        let sumeragi_pacemaker_backpressure_deferrals_by_reason_total = m.counter_vec(&["reason"]);
+        let sumeragi_pacemaker_backpressure_deferral_duration_ms = m.bucket_histogram_vec(
+            vec![
                 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0,
                 20000.0,
-            ]),
+            ],
             &["reason"],
-        )
-        .expect("Infallible");
-        let sumeragi_pacemaker_backpressure_deferral_active = GenericGaugeVec::new(
-            Opts::new(
-                "sumeragi_pacemaker_backpressure_deferral_active",
-                "Sumeragi pacemaker backpressure deferral active state (0/1) grouped by reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let sumeragi_pacemaker_backpressure_deferral_age_ms = GenericGaugeVec::new(
-            Opts::new(
-                "sumeragi_pacemaker_backpressure_deferral_age_ms",
-                "Sumeragi pacemaker backpressure deferral age in milliseconds grouped by reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let sumeragi_pacemaker_eval_ms = Histogram::with_opts(
-            HistogramOpts::new(
-                "sumeragi_pacemaker_eval_ms",
-                "Sumeragi pacemaker evaluation duration histogram (ms)",
-            )
-            .buckets(vec![
-                1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0,
-            ]),
-        )
-        .expect("Infallible");
-        let sumeragi_pacemaker_propose_ms = Histogram::with_opts(
-            HistogramOpts::new(
-                "sumeragi_pacemaker_propose_ms",
-                "Sumeragi pacemaker proposal attempt duration histogram (ms)",
-            )
-            .buckets(vec![
-                1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0,
-            ]),
-        )
-        .expect("Infallible");
-        let sumeragi_commit_stage_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "sumeragi_commit_stage_ms",
-                "Sumeragi commit pipeline stage duration histogram (ms) labeled by stage",
-            )
-            .buckets(vec![
+        );
+        let sumeragi_pacemaker_backpressure_deferral_active = m.gauge_vec(&["reason"]);
+        let sumeragi_pacemaker_backpressure_deferral_age_ms = m.gauge_vec(&["reason"]);
+        let sumeragi_pacemaker_eval_ms = m.histogram(vec![
+            1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0,
+        ]);
+        let sumeragi_pacemaker_propose_ms = m.histogram(vec![
+            1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0,
+        ]);
+        let sumeragi_commit_stage_ms = m.bucket_histogram_vec(
+            vec![
                 1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2000.0, 5000.0,
                 10000.0, 20000.0,
-            ]),
+            ],
             &["stage"],
-        )
-        .expect("Infallible");
-        let state_commit_view_lock_wait_ms = Histogram::with_opts(
-            HistogramOpts::new(
-                "state_commit_view_lock_wait_ms",
-                "Legacy state commit view_lock wait duration histogram (ms)",
-            )
-            .buckets(vec![
-                1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0,
-                10000.0,
-            ]),
-        )
-        .expect("Infallible");
-        let state_commit_view_lock_hold_ms = Histogram::with_opts(
-            HistogramOpts::new(
-                "state_commit_view_lock_hold_ms",
-                "Legacy state commit view_lock hold duration histogram (ms)",
-            )
-            .buckets(vec![
-                1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0,
-                10000.0,
-            ]),
-        )
-        .expect("Infallible");
-        let state_commit_write_lock_wait_ms = Histogram::with_opts(
-            HistogramOpts::new(
-                "state_commit_write_lock_wait_ms",
-                "State commit state_write_lock wait duration histogram (ms)",
-            )
-            .buckets(vec![
-                1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0,
-                10000.0,
-            ]),
-        )
-        .expect("Infallible");
-        let state_commit_write_lock_hold_ms = Histogram::with_opts(
-            HistogramOpts::new(
-                "state_commit_write_lock_hold_ms",
-                "State commit state_write_lock hold duration histogram (ms)",
-            )
-            .buckets(vec![
-                1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0,
-                10000.0,
-            ]),
-        )
-        .expect("Infallible");
-        let sumeragi_commit_pipeline_tick_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_commit_pipeline_tick_total",
-                "Sumeragi commit pipeline executions triggered by the pacemaker tick loop",
-            ),
-            &["mode", "outcome"],
-        )
-        .expect("Infallible");
-        let sumeragi_prevote_timeout_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_prevote_timeout_total",
-                "Sumeragi prevote-quorum timeouts that triggered rebroadcast + view change",
-            ),
-            &["mode"],
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_backlog_chunks_total = GenericGauge::new(
-            "sumeragi_rbc_backlog_chunks_total",
-            "Total missing RBC chunks across active sessions",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_backlog_chunks_max = GenericGauge::new(
-            "sumeragi_rbc_backlog_chunks_max",
-            "Maximum missing RBC chunks within a single session",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_backlog_sessions_pending = GenericGauge::new(
-            "sumeragi_rbc_backlog_sessions_pending",
-            "Number of RBC sessions pending delivery",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_pending_sessions: GenericGauge<AtomicU64> = GenericGauge::new(
-            "sumeragi_rbc_pending_sessions",
-            "Pending RBC stashes awaiting INIT (count)",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_pending_chunks: GenericGauge<AtomicU64> = GenericGauge::new(
-            "sumeragi_rbc_pending_chunks",
-            "Pending RBC chunk frames buffered before INIT",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_pending_bytes: GenericGauge<AtomicU64> = GenericGauge::new(
-            "sumeragi_rbc_pending_bytes",
-            "Pending RBC payload/signature bytes buffered before INIT",
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_pending_drops_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_rbc_pending_drops_total",
-                "Pending RBC frames dropped before INIT (labeled by reason)",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_pending_dropped_bytes_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_rbc_pending_dropped_bytes_total",
-                "Pending RBC bytes dropped before INIT (labeled by reason)",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let sumeragi_rbc_pending_evicted_total = IntCounter::new(
-            "sumeragi_rbc_pending_evicted_total",
-            "Pending RBC stashes evicted due to TTL or stash cap (sessions)",
-        )
-        .expect("Infallible");
-        let sumeragi_membership_mismatch_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_membership_mismatch_total",
-                "Sumeragi consensus membership mismatches detected",
-            ),
-            &["peer", "height", "view"],
-        )
-        .expect("Infallible");
-        let sumeragi_membership_mismatch_active = GenericGaugeVec::new(
-            Opts::new(
-                "sumeragi_membership_mismatch_active",
-                "Peers currently flagged for consensus membership mismatches",
-            ),
-            &["peer"],
-        )
-        .expect("Infallible");
-        let sumeragi_highest_qc_height = GenericGauge::new(
-            "sumeragi_highest_qc_height",
-            "Sumeragi highest QC height (gauge)",
-        )
-        .expect("Infallible");
-        let sumeragi_locked_qc_height = GenericGauge::new(
-            "sumeragi_locked_qc_height",
-            "Sumeragi locked QC height (gauge)",
-        )
-        .expect("Infallible");
-        let sumeragi_locked_qc_view =
-            GenericGauge::new("sumeragi_locked_qc_view", "Sumeragi locked QC view (gauge)")
-                .expect("Infallible");
+        );
+        let state_commit_view_lock_wait_ms = m.histogram(vec![
+            1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0,
+        ]);
+        let state_commit_view_lock_hold_ms = m.histogram(vec![
+            1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0,
+        ]);
+        let state_commit_write_lock_wait_ms = m.histogram(vec![
+            1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0,
+        ]);
+        let state_commit_write_lock_hold_ms = m.histogram(vec![
+            1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0,
+        ]);
+        let sumeragi_commit_pipeline_tick_total = m.counter_vec(&["mode", "outcome"]);
+        let sumeragi_prevote_timeout_total = m.counter_vec(&["mode"]);
+        let sumeragi_rbc_backlog_chunks_total = m.gauge();
+        let sumeragi_rbc_backlog_chunks_max = m.gauge();
+        let sumeragi_rbc_backlog_sessions_pending = m.gauge();
+        let sumeragi_rbc_pending_sessions = m.gauge();
+        let sumeragi_rbc_pending_chunks = m.gauge();
+        let sumeragi_rbc_pending_bytes = m.gauge();
+        let sumeragi_rbc_pending_drops_total = m.counter_vec(&["reason"]);
+        let sumeragi_rbc_pending_dropped_bytes_total = m.counter_vec(&["reason"]);
+        let sumeragi_rbc_pending_evicted_total = m.counter();
+        let sumeragi_membership_mismatch_total = m.counter_vec(&["peer", "height", "view"]);
+        let sumeragi_membership_mismatch_active = m.gauge_vec(&["peer"]);
+        let sumeragi_highest_qc_height = m.gauge();
+        let sumeragi_locked_qc_height = m.gauge();
+        let sumeragi_locked_qc_view = m.gauge();
         // Sumeragi pacemaker gauges
-        let sumeragi_pacemaker_backoff_ms = GenericGauge::new(
-            "sumeragi_pacemaker_backoff_ms",
-            "Pacemaker current backoff window (ms) for view-change timeout",
-        )
-        .expect("Infallible");
-        let sumeragi_pacemaker_rtt_floor_ms = GenericGauge::new(
-            "sumeragi_pacemaker_rtt_floor_ms",
-            "Pacemaker RTT-based floor (ms) for backoff window",
-        )
-        .expect("Infallible");
-        let sumeragi_pacemaker_backoff_multiplier = GenericGauge::new(
-            "sumeragi_pacemaker_backoff_multiplier",
-            "Pacemaker backoff multiplier (dimensionless)",
-        )
-        .expect("Infallible");
-        let sumeragi_pacemaker_rtt_floor_multiplier = GenericGauge::new(
-            "sumeragi_pacemaker_rtt_floor_multiplier",
-            "Pacemaker RTT floor multiplier (dimensionless)",
-        )
-        .expect("Infallible");
-        let sumeragi_pacemaker_max_backoff_ms = GenericGauge::new(
-            "sumeragi_pacemaker_max_backoff_ms",
-            "Pacemaker maximum backoff cap (ms)",
-        )
-        .expect("Infallible");
-        let sumeragi_pacemaker_jitter_ms = GenericGauge::new(
-            "sumeragi_pacemaker_jitter_ms",
-            "Pacemaker jitter offset magnitude (ms) applied to window",
-        )
-        .expect("Infallible");
-        let sumeragi_pacemaker_jitter_frac_permille = GenericGauge::new(
-            "sumeragi_pacemaker_jitter_frac_permille",
-            "Pacemaker jitter band config (permille of window)",
-        )
-        .expect("Infallible");
-        let sumeragi_pacemaker_round_elapsed_ms = GenericGauge::new(
-            "sumeragi_pacemaker_round_elapsed_ms",
-            "Elapsed time in the current consensus round (ms)",
-        )
-        .expect("Infallible");
-        let sumeragi_pacemaker_view_timeout_target_ms = GenericGauge::new(
-            "sumeragi_pacemaker_view_timeout_target_ms",
-            "Current view timeout target window (ms) before backoff/jitter adjustments",
-        )
-        .expect("Infallible");
-        let sumeragi_pacemaker_view_timeout_remaining_ms = GenericGauge::new(
-            "sumeragi_pacemaker_view_timeout_remaining_ms",
-            "Remaining time until current view timeout elapses (ms)",
-        )
-        .expect("Infallible");
-        let sumeragi_phase_latency_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "sumeragi_phase_latency_ms",
-                "Sumeragi per-phase latency histogram (ms) labeled by phase",
-            )
-            .buckets(vec![
+        let sumeragi_pacemaker_backoff_ms = m.gauge();
+        let sumeragi_pacemaker_rtt_floor_ms = m.gauge();
+        let sumeragi_pacemaker_backoff_multiplier = m.gauge();
+        let sumeragi_pacemaker_rtt_floor_multiplier = m.gauge();
+        let sumeragi_pacemaker_max_backoff_ms = m.gauge();
+        let sumeragi_pacemaker_jitter_ms = m.gauge();
+        let sumeragi_pacemaker_jitter_frac_permille = m.gauge();
+        let sumeragi_pacemaker_round_elapsed_ms = m.gauge();
+        let sumeragi_pacemaker_view_timeout_target_ms = m.gauge();
+        let sumeragi_pacemaker_view_timeout_remaining_ms = m.gauge();
+        let sumeragi_phase_latency_ms = m.bucket_histogram_vec(
+            vec![
                 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2000.0, 5000.0,
-            ]),
+            ],
             &["phase"],
-        )
-        .expect("Infallible");
-        let sumeragi_phase_latency_ema_ms = GenericGaugeVec::new(
-            Opts::new(
-                "sumeragi_phase_latency_ema_ms",
-                "Sumeragi per-phase EMA latency (ms) labeled by phase",
-            ),
-            &["phase"],
-        )
-        .expect("Infallible");
-        let sumeragi_phase_total_ema_ms = GenericGauge::new(
-            "sumeragi_phase_total_ema_ms",
-            "Sumeragi aggregate pipeline EMA latency (ms) across pacemaker-controlled phases",
-        )
-        .expect("Infallible");
-        let p2p_queue_depth = GenericGaugeVec::new(
-            Opts::new(
-                "p2p_queue_depth",
-                "Network message queue depth by priority (High/Low)",
-            ),
-            &["priority"],
-        )
-        .expect("Infallible");
-        let p2p_queue_dropped_total = GenericGaugeVec::new(
-            Opts::new(
-                "p2p_queue_dropped_total",
-                "Network message queue drops by priority (High/Low) and kind (Post/Broadcast)",
-            ),
-            &["priority", "kind"],
-        )
-        .expect("Infallible");
-        let p2p_handshake_ms_bucket = GenericGaugeVec::new(
-            Opts::new(
-                "p2p_handshake_ms_bucket",
-                "P2P handshake latency histogram buckets (ms)",
-            ),
-            &["le"],
-        )
-        .expect("Infallible");
-        let p2p_handshake_ms_sum = GenericGauge::new(
-            "p2p_handshake_ms_sum",
-            "Sum of handshake latencies in milliseconds",
-        )
-        .expect("Infallible");
-        let p2p_handshake_ms_count =
-            GenericGauge::new("p2p_handshake_ms_count", "Count of observed handshakes")
-                .expect("Infallible");
-        let p2p_handshake_error_total = GenericGaugeVec::new(
-            Opts::new(
-                "p2p_handshake_error_total",
-                "Handshake error counts by kind",
-            ),
-            &["kind"],
-        )
-        .expect("Infallible");
-        let p2p_frame_cap_violations_total = GenericGaugeVec::new(
-            Opts::new(
-                "p2p_frame_cap_violations_total",
-                "Inbound per-topic frame-cap violations (dropped oversized messages)",
-            ),
-            &["topic"],
-        )
-        .expect("Infallible");
+        );
+        let sumeragi_phase_latency_ema_ms = m.gauge_vec(&["phase"]);
+        let sumeragi_phase_total_ema_ms = u64_gauge(&d);
+        // Register the dynamically labelled queue collector exactly once so tests can
+        // construct independent registries without duplicate collector panics.
+        let p2p_queue_depth = m.gauge_vec(&["priority"]);
+        let p2p_queue_dropped_total = m.gauge_vec(&["priority", "kind"]);
+        let p2p_handshake_ms_bucket = m.gauge_vec(&["le"]);
+        let p2p_handshake_ms_sum = m.gauge();
+        let p2p_handshake_ms_count = m.gauge();
+        let p2p_handshake_error_total = m.gauge_vec(&["kind"]);
+        let p2p_frame_cap_violations_total = m.gauge_vec(&["topic"]);
         // Runtime upgrade metrics
-        let runtime_upgrade_events_total = IntCounterVec::new(
-            Opts::new(
-                "runtime_upgrade_events_total",
-                "Runtime upgrade lifecycle events total labeled by kind",
-            ),
-            &["kind"],
-        )
-        .expect("Infallible");
-        let runtime_upgrade_provenance_rejections_total = IntCounterVec::new(
-            Opts::new(
-                "runtime_upgrade_provenance_rejections_total",
-                "Runtime upgrade provenance rejections total labeled by reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let runtime_abi_version =
-            GenericGauge::new("runtime_abi_version", "ABI version allowed by runtime")
-                .expect("Infallible");
+        let runtime_upgrade_events_total = m.counter_vec(&["kind"]);
+        let runtime_upgrade_provenance_rejections_total = m.counter_vec(&["reason"]);
+        let runtime_abi_version = m.gauge();
         // Sumeragi consensus counters/histogram
-        let sumeragi_tail_votes_total =
-            IntCounter::new("sumeragi_tail_votes_total", "Votes accepted at proxy tail")
-                .expect("Infallible");
-        let sumeragi_votes_sent_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_votes_sent_total",
-                "Consensus votes sent grouped by phase",
-            ),
-            &["phase"],
-        )
-        .expect("Infallible");
-        let sumeragi_votes_received_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_votes_received_total",
-                "Consensus votes received grouped by phase",
-            ),
-            &["phase"],
-        )
-        .expect("Infallible");
-        let sumeragi_qc_sent_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_qc_sent_total",
-                "Quorum certificates sent grouped by kind",
-            ),
-            &["kind"],
-        )
-        .expect("Infallible");
-        let sumeragi_qc_received_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_qc_received_total",
-                "Quorum certificates received grouped by kind",
-            ),
-            &["kind"],
-        )
-        .expect("Infallible");
-        let sumeragi_qc_validation_errors_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_qc_validation_errors_total",
-                "QC validation errors grouped by reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let sumeragi_qc_signer_counts = HistogramVec::new(
-            HistogramOpts::new(
-                "sumeragi_qc_signer_counts",
-                "QC signer tallies grouped by phase (prevote/precommit/available) and kind (present|counted)",
-            )
-            .buckets(prometheus::linear_buckets(0.0, 1.0, 64).expect("valid signer buckets")),
+        let sumeragi_tail_votes_total = m.counter();
+        let sumeragi_votes_sent_total = m.counter_vec(&["phase"]);
+        let sumeragi_votes_received_total = m.counter_vec(&["phase"]);
+        let sumeragi_qc_sent_total = m.counter_vec(&["kind"]);
+        let sumeragi_qc_received_total = m.counter_vec(&["kind"]);
+        let sumeragi_qc_validation_errors_total = m.counter_vec(&["reason"]);
+        let sumeragi_qc_signer_counts = m.bucket_histogram_vec(
+            prometheus::linear_buckets(0.0, 1.0, 64).expect("valid signer buckets"),
             &["phase", "kind"],
-        )
-        .expect("Infallible");
-        let sumeragi_invalid_signature_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_invalid_signature_total",
-                "Invalid signatures dropped grouped by message kind and throttle outcome",
-            ),
-            &["kind", "outcome"],
-        )
-        .expect("Infallible");
+        );
+        let sumeragi_invalid_signature_total = m.counter_vec(&["kind", "outcome"]);
         for label in ["prevote", "precommit", "available"] {
             let _ = sumeragi_votes_sent_total.with_label_values(&[label]);
             let _ = sumeragi_votes_received_total.with_label_values(&[label]);
@@ -11559,14 +8833,7 @@ impl Default for Metrics {
         ] {
             let _ = sumeragi_qc_validation_errors_total.with_label_values(&[label]);
         }
-        let sumeragi_validation_reject_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_validation_reject_total",
-                "Blocks rejected by validation gate before voting, grouped by reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
+        let sumeragi_validation_reject_total = m.counter_vec(&["reason"]);
         for label in [
             "stateless",
             "execution",
@@ -11576,34 +8843,11 @@ impl Default for Metrics {
         ] {
             let _ = sumeragi_validation_reject_total.with_label_values(&[label]);
         }
-        let sumeragi_validation_reject_last_reason = GenericGauge::new(
-            "sumeragi_validation_reject_last_reason",
-            "Sumeragi validation gate last reject reason code (0=none,1=stateless,2=execution,3=prev_hash,4=prev_height,5=topology)",
-        )
-        .expect("Infallible");
-        let sumeragi_validation_reject_last_height = GenericGauge::new(
-            "sumeragi_validation_reject_last_height",
-            "Sumeragi validation gate last reject block height (0 when unset)",
-        )
-        .expect("Infallible");
-        let sumeragi_validation_reject_last_view = GenericGauge::new(
-            "sumeragi_validation_reject_last_view",
-            "Sumeragi validation gate last reject block view (0 when unset)",
-        )
-        .expect("Infallible");
-        let sumeragi_validation_reject_last_timestamp_ms = GenericGauge::new(
-            "sumeragi_validation_reject_last_timestamp_ms",
-            "Sumeragi validation gate last reject timestamp in milliseconds since unix epoch (0 when unset)",
-        )
-        .expect("Infallible");
-        let sumeragi_block_sync_roster_source_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_block_sync_roster_source_total",
-                "Block-sync roster selection grouped by source",
-            ),
-            &["source"],
-        )
-        .expect("Infallible");
+        let sumeragi_validation_reject_last_reason = m.gauge();
+        let sumeragi_validation_reject_last_height = m.gauge();
+        let sumeragi_validation_reject_last_view = m.gauge();
+        let sumeragi_validation_reject_last_timestamp_ms = m.gauge();
+        let sumeragi_block_sync_roster_source_total = m.counter_vec(&["source"]);
         for label in [
             "commit_qc_hint",
             "commit_checkpoint_pair_hint",
@@ -11615,44 +8859,13 @@ impl Default for Metrics {
         ] {
             let _ = sumeragi_block_sync_roster_source_total.with_label_values(&[label]);
         }
-        let sumeragi_block_sync_roster_drop_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_block_sync_roster_drop_total",
-                "Block-sync drops grouped by roster validation reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
+        let sumeragi_block_sync_roster_drop_total = m.counter_vec(&["reason"]);
         let _ = sumeragi_block_sync_roster_drop_total.with_label_values(&["missing"]);
-        let sumeragi_block_sync_share_blocks_unsolicited_total = IntCounter::new(
-            "sumeragi_block_sync_share_blocks_unsolicited_total",
-            "Block-sync ShareBlocks dropped because no matching request was tracked",
-        )
-        .expect("Infallible");
-        let sumeragi_consensus_message_handling_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_consensus_message_handling_total",
-                "Consensus message drops/deferrals grouped by kind, outcome, and reason",
-            ),
-            &["kind", "outcome", "reason"],
-        )
-        .expect("Infallible");
-        let sumeragi_view_change_cause_total = IntCounterVec::new(
-            Opts::new(
-                "sumeragi_view_change_cause_total",
-                "View-change triggers grouped by cause",
-            ),
-            &["cause"],
-        )
-        .expect("Infallible");
-        let sumeragi_view_change_cause_last_timestamp_ms = GenericGaugeVec::new(
-            Opts::new(
-                "sumeragi_view_change_cause_last_timestamp_ms",
-                "Unix timestamp (ms) of the last view-change trigger grouped by cause",
-            ),
-            &["cause"],
-        )
-        .expect("Infallible");
+        let sumeragi_block_sync_share_blocks_unsolicited_total = m.counter();
+        let sumeragi_consensus_message_handling_total =
+            m.counter_vec(&["kind", "outcome", "reason"]);
+        let sumeragi_view_change_cause_total = m.counter_vec(&["cause"]);
+        let sumeragi_view_change_cause_last_timestamp_ms = m.gauge_vec(&["cause"]);
         for label in [
             "commit_failure",
             "quorum_timeout",
@@ -11676,1084 +8889,249 @@ impl Default for Metrics {
                 let _ = sumeragi_invalid_signature_total.with_label_values(&[kind, outcome]);
             }
         }
-        let sumeragi_widen_before_rotate_total = IntCounter::new(
-            "sumeragi_widen_before_rotate_total",
-            "Widen-before-rotate events",
-        )
-        .expect("Infallible");
-        let sumeragi_view_change_suggest_total = IntCounter::new(
-            "sumeragi_view_change_suggest_total",
-            "View-change suggestions emitted",
-        )
-        .expect("Infallible");
-        let sumeragi_view_change_install_total = IntCounter::new(
-            "sumeragi_view_change_install_total",
-            "View-change installs observed",
-        )
-        .expect("Infallible");
-        let sumeragi_proposal_gap_total = IntCounter::new(
-            "sumeragi_proposal_gap_total",
-            "View-change rotations after no proposal observed before cutoff",
-        )
-        .expect("Infallible");
-        let sumeragi_view_change_proof_total = GenericGaugeVec::new(
-            Opts::new(
-                "sumeragi_view_change_proof_total",
-                "View-change proof outcomes observed locally",
-            ),
-            &["outcome"],
-        )
-        .expect("Infallible");
+        let sumeragi_widen_before_rotate_total = m.counter();
+        let sumeragi_view_change_suggest_total = m.counter();
+        let sumeragi_view_change_install_total = m.counter();
+        let sumeragi_proposal_gap_total = m.counter();
+        let sumeragi_view_change_proof_total = m.gauge_vec(&["outcome"]);
         for label in ["accepted", "stale", "rejected"] {
             let _ = sumeragi_view_change_proof_total.with_label_values(&[label]);
         }
-        let sumeragi_wa_qc_assembled_total = IntCounter::new(
-            "sumeragi_wa_qc_assembled_total",
-            "Witness-availability QC assembled (cumulative)",
-        )
-        .expect("Infallible");
-        let sumeragi_cert_size = Histogram::with_opts(
-            HistogramOpts::new(
-                "sumeragi_cert_size",
-                "Certificate size (signatures) per committed block",
-            )
-            .buckets(prometheus::exponential_buckets(1.0, 1.8, 10).expect("valid")),
-        )
-        .expect("Infallible");
-        let sumeragi_commit_signatures_present = GenericGauge::<AtomicU64>::new(
-            "sumeragi_commit_signatures_present",
-            "Block signatures observed during commit validation (all roles)",
-        )
-        .expect("Infallible");
-        let sumeragi_commit_signatures_counted = GenericGauge::<AtomicU64>::new(
-            "sumeragi_commit_signatures_counted",
-            "Commit-quorum signatures counted toward the threshold",
-        )
-        .expect("Infallible");
-        let sumeragi_commit_signatures_set_b = GenericGauge::<AtomicU64>::new(
-            "sumeragi_commit_signatures_set_b",
-            "Set B validator signatures present during commit validation",
-        )
-        .expect("Infallible");
-        let sumeragi_commit_signatures_required = GenericGauge::<AtomicU64>::new(
-            "sumeragi_commit_signatures_required",
-            "Commit-quorum size required by the active topology",
-        )
-        .expect("Infallible");
-        let sumeragi_commit_qc_height = GenericGauge::<AtomicU64>::new(
-            "sumeragi_commit_qc_height",
-            "Latest commit certificate height (best-effort)",
-        )
-        .expect("Infallible");
-        let sumeragi_commit_qc_view = GenericGauge::<AtomicU64>::new(
-            "sumeragi_commit_qc_view",
-            "Latest commit certificate view (best-effort)",
-        )
-        .expect("Infallible");
-        let sumeragi_commit_qc_epoch = GenericGauge::<AtomicU64>::new(
-            "sumeragi_commit_qc_epoch",
-            "Latest commit certificate epoch (best-effort)",
-        )
-        .expect("Infallible");
-        let sumeragi_commit_qc_signatures_total = GenericGauge::<AtomicU64>::new(
-            "sumeragi_commit_qc_signatures_total",
-            "Signatures attached to the latest commit certificate",
-        )
-        .expect("Infallible");
-        let sumeragi_commit_qc_validator_set_len = GenericGauge::<AtomicU64>::new(
-            "sumeragi_commit_qc_validator_set_len",
-            "Validator-set size for the latest commit certificate",
-        )
-        .expect("Infallible");
-        let sumeragi_gossip_fallback_total = IntCounter::new(
-            "sumeragi_gossip_fallback_total",
-            "Gossip fallback broadcasts triggered after redundant collectors exhausted",
-        )
-        .expect("Infallible");
-        let sumeragi_block_created_dropped_by_lock_total = IntCounter::new(
-            "sumeragi_block_created_dropped_by_lock_total",
-            "BlockCreated messages dropped because they violate the locked QC gate",
-        )
-        .expect("Infallible");
-        let sumeragi_block_created_hint_mismatch_total = IntCounter::new(
-            "sumeragi_block_created_hint_mismatch_total",
-            "BlockCreated messages rejected due to hint mismatch (height/view/parent)",
-        )
-        .expect("Infallible");
-        let sumeragi_block_created_proposal_mismatch_total = IntCounter::new(
-            "sumeragi_block_created_proposal_mismatch_total",
-            "BlockCreated messages rejected due to proposal mismatch (header/payload)",
-        )
-        .expect("Infallible");
-        let lane_relay_invalid_total = IntCounterVec::new(
-            Opts::new(
-                "lane_relay_invalid_total",
-                "Lane relay envelopes rejected during validation (labeled by error kind)",
-            ),
-            &["error"],
-        )
-        .expect("Infallible");
-        let lane_relay_emergency_override_total = IntCounterVec::new(
-            Opts::new(
-                "lane_relay_emergency_override_total",
-                "Lane relay emergency validator override usage (labeled by lane, dataspace, outcome)",
-            ),
-            &["lane", "dataspace", "outcome"],
-        )
-        .expect("Infallible");
-        register!(
-            registry,
-            lane_relay_invalid_total,
-            lane_relay_emergency_override_total
-        );
+        let sumeragi_wa_qc_assembled_total = int_counter(&d);
+        let sumeragi_cert_size =
+            m.histogram(prometheus::exponential_buckets(1.0, 1.8, 10).expect("valid"));
+        let sumeragi_commit_signatures_present = m.gauge();
+        let sumeragi_commit_signatures_counted = m.gauge();
+        let sumeragi_commit_signatures_set_b = m.gauge();
+        let sumeragi_commit_signatures_required = m.gauge();
+        let sumeragi_commit_qc_height = m.gauge();
+        let sumeragi_commit_qc_view = m.gauge();
+        let sumeragi_commit_qc_epoch = m.gauge();
+        let sumeragi_commit_qc_signatures_total = m.gauge();
+        let sumeragi_commit_qc_validator_set_len = m.gauge();
+        let sumeragi_gossip_fallback_total = int_counter(&d);
+        let sumeragi_block_created_dropped_by_lock_total = int_counter(&d);
+        let sumeragi_block_created_hint_mismatch_total = int_counter(&d);
+        let sumeragi_block_created_proposal_mismatch_total = int_counter(&d);
+        let lane_relay_invalid_total = m.counter_vec(&["error"]);
+        let lane_relay_emergency_override_total = m.counter_vec(&["lane", "dataspace", "outcome"]);
+
         let sumeragi_prf_epoch_seed_hex: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
         let sumeragi_mode_tag: Arc<RwLock<String>> =
             Arc::new(RwLock::new(PERMISSIONED_TAG.to_string()));
         let halo2_status: Arc<RwLock<Halo2Status>> = Arc::new(RwLock::new(Halo2Status::default()));
-        let sumeragi_prf_height = GenericGauge::new(
-            "sumeragi_prf_height",
-            "Height associated with the PRF context",
-        )
-        .expect("Infallible");
-        let sumeragi_prf_view =
-            GenericGauge::new("sumeragi_prf_view", "View associated with the PRF context")
-                .expect("Infallible");
-        let sumeragi_membership_view_hash = GenericGauge::new(
-            "sumeragi_membership_view_hash",
-            "Deterministic membership view hash (truncated to u64)",
-        )
-        .expect("Infallible");
-        let sumeragi_membership_height = GenericGauge::new(
-            "sumeragi_membership_height",
-            "Height associated with the latest membership view hash snapshot",
-        )
-        .expect("Infallible");
-        let sumeragi_membership_view = GenericGauge::new(
-            "sumeragi_membership_view",
-            "View associated with the latest membership view hash snapshot",
-        )
-        .expect("Infallible");
-        let sumeragi_membership_epoch = GenericGauge::new(
-            "sumeragi_membership_epoch",
-            "Epoch associated with the latest membership view hash snapshot",
-        )
-        .expect("Infallible");
-        let sumeragi_leader_index =
-            GenericGauge::new("sumeragi_leader_index", "Current leader index").expect("Infallible");
-        let ivm_cache_hits = GenericGauge::new(
-            "ivm_cache_hits",
-            "IVM opcode pre-decode cache hits (cumulative)",
-        )
-        .expect("Infallible");
-        let ivm_cache_misses = GenericGauge::new(
-            "ivm_cache_misses",
-            "IVM opcode pre-decode cache misses (cumulative)",
-        )
-        .expect("Infallible");
-        let ivm_cache_evictions = GenericGauge::new(
-            "ivm_cache_evictions",
-            "IVM opcode pre-decode cache evictions (cumulative)",
-        )
-        .expect("Infallible");
-        let ivm_cache_decoded_streams = GenericGauge::new(
-            "ivm_cache_decoded_streams",
-            "IVM opcode pre-decode decoded streams (cumulative)",
-        )
-        .expect("Infallible");
-        let ivm_cache_decoded_ops_total = GenericGauge::new(
-            "ivm_cache_decoded_ops_total",
-            "IVM opcode pre-decode decoded operations (cumulative)",
-        )
-        .expect("Infallible");
-        let ivm_cache_decode_failures = GenericGauge::new(
-            "ivm_cache_decode_failures",
-            "IVM opcode pre-decode decode failures (cumulative)",
-        )
-        .expect("Infallible");
-        let ivm_cache_decode_time_ns_total = GenericGauge::new(
-            "ivm_cache_decode_time_ns_total",
-            "IVM opcode pre-decode total decode time in nanoseconds (cumulative)",
-        )
-        .expect("Infallible");
-        let ivm_register_max_index = Histogram::with_opts(
-            HistogramOpts::new(
-                "ivm_register_max_index",
-                "Maximum general-purpose register index touched per VM execution",
-            )
-            .buckets(vec![
-                16.0, 32.0, 48.0, 64.0, 96.0, 128.0, 160.0, 192.0, 224.0, 256.0, 320.0, 384.0,
-                448.0, 512.0,
-            ]),
-        )
-        .expect("Infallible");
-        let ivm_register_unique_count = Histogram::with_opts(
-            HistogramOpts::new(
-                "ivm_register_unique_count",
-                "Unique general-purpose registers touched per VM execution",
-            )
-            .buckets(vec![
-                8.0, 16.0, 24.0, 32.0, 64.0, 96.0, 128.0, 160.0, 192.0, 224.0, 256.0, 320.0, 384.0,
-                448.0, 512.0,
-            ]),
-        )
-        .expect("Infallible");
-        let merkle_root_gpu_total = IntCounter::new(
-            "merkle_root_gpu_total",
-            "Merkle root computations using GPU acceleration (cumulative)",
-        )
-        .expect("Infallible");
-        let merkle_root_cpu_total = IntCounter::new(
-            "merkle_root_cpu_total",
-            "Merkle root computations using CPU (cumulative)",
-        )
-        .expect("Infallible");
-        let ivm_memory_commit_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "ivm_memory_commit_ms",
-                "IVM memory commit duration in milliseconds by commit path",
-            )
-            .buckets(prometheus::exponential_buckets(0.1, 2.0, 16).expect("inputs are valid")),
+        let sumeragi_prf_height = u64_gauge(&d);
+        let sumeragi_prf_view = u64_gauge(&d);
+        let sumeragi_membership_view_hash = u64_gauge(&d);
+        let sumeragi_membership_height = u64_gauge(&d);
+        let sumeragi_membership_view = u64_gauge(&d);
+        let sumeragi_membership_epoch = u64_gauge(&d);
+        let sumeragi_leader_index = m.gauge();
+        let ivm_cache_hits = m.gauge();
+        let ivm_cache_misses = m.gauge();
+        let ivm_cache_evictions = m.gauge();
+        let ivm_cache_decoded_streams = m.gauge();
+        let ivm_cache_decoded_ops_total = m.gauge();
+        let ivm_cache_decode_failures = m.gauge();
+        let ivm_cache_decode_time_ns_total = m.gauge();
+        let ivm_register_max_index = m.histogram(vec![
+            16.0, 32.0, 48.0, 64.0, 96.0, 128.0, 160.0, 192.0, 224.0, 256.0, 320.0, 384.0, 448.0,
+            512.0,
+        ]);
+        let ivm_register_unique_count = m.histogram(vec![
+            8.0, 16.0, 24.0, 32.0, 64.0, 96.0, 128.0, 160.0, 192.0, 224.0, 256.0, 320.0, 384.0,
+            448.0, 512.0,
+        ]);
+        let merkle_root_gpu_total = m.counter();
+        let merkle_root_cpu_total = m.counter();
+        let ivm_memory_commit_ms = m.bucket_histogram_vec(
+            prometheus::exponential_buckets(0.1, 2.0, 16).expect("inputs are valid"),
             &["path"],
-        )
-        .expect("Infallible");
-        let ivm_memory_commit_dirty_chunks = HistogramVec::new(
-            HistogramOpts::new(
-                "ivm_memory_commit_dirty_chunks",
-                "IVM memory commit dirty chunk count by commit path",
-            )
-            .buckets(prometheus::exponential_buckets(1.0, 2.0, 20).expect("inputs are valid")),
+        );
+        let ivm_memory_commit_dirty_chunks = m.bucket_histogram_vec(
+            prometheus::exponential_buckets(1.0, 2.0, 20).expect("inputs are valid"),
             &["path"],
-        )
-        .expect("Infallible");
-        let ivm_merkle_rebuild_total =
-            IntCounter::new("ivm_merkle_rebuild_total", "IVM Merkle cache full rebuilds")
-                .expect("Infallible");
-        let ivm_merkle_incremental_leaf_updates_total = IntCounter::new(
-            "ivm_merkle_incremental_leaf_updates_total",
-            "IVM Merkle cache incremental leaf updates",
-        )
-        .expect("Infallible");
-        let pipeline_dag_vertices = GenericGauge::new(
-            "pipeline_dag_vertices",
-            "DAG vertices (transactions) in the latest validated block",
-        )
-        .expect("Infallible");
-        let pipeline_dag_edges = GenericGauge::new(
-            "pipeline_dag_edges",
-            "DAG edges (conflicts) in the latest validated block",
-        )
-        .expect("Infallible");
-        let pipeline_conflict_rate_bps = GenericGauge::new(
-            "pipeline_conflict_rate_bps",
-            "DAG conflict rate (basis points) for the latest validated block",
-        )
-        .expect("Infallible");
-        let pipeline_access_set_source_total = IntCounterVec::new(
-            Opts::new(
-                "pipeline_access_set_source_total",
-                "Cumulative access-set source counts used by the scheduler",
-            ),
-            &["source"],
-        )
-        .expect("Infallible");
-        let pipeline_comp_count = GenericGauge::new(
-            "pipeline_comp_count",
-            "Number of independent components (DSF partitions) in the latest validated block",
-        )
-        .expect("Infallible");
-        let pipeline_comp_max = GenericGauge::new(
-            "pipeline_comp_max",
-            "Size of the largest independent component in the latest validated block",
-        )
-        .expect("Infallible");
-        let pipeline_comp_hist_bucket = GenericGaugeVec::new(
-            Opts::new(
-                "pipeline_comp_hist_bucket",
-                "Component-size histogram buckets (component count per bucket)",
-            ),
-            &["le"],
-        )
-        .expect("Infallible");
-        let pipeline_peak_layer_width = GenericGauge::new(
-            "pipeline_peak_layer_width",
-            "Peak layer width (max txs in any layer) for the latest validated block",
-        )
-        .expect("Infallible");
-        let pipeline_layer_avg_width = GenericGauge::new(
-            "pipeline_layer_avg_width",
-            "Average layer width (rounded) for the latest validated block",
-        )
-        .expect("Infallible");
-        let pipeline_layer_median_width = GenericGauge::new(
-            "pipeline_layer_median_width",
-            "Median layer width for the latest validated block",
-        )
-        .expect("Infallible");
-        let nexus_lane_id_placeholder = GenericGauge::new(
-            "nexus_lane_id_placeholder",
-            "Latest Nexus lane identifier recorded for legacy lane-context gauges",
-        )
-        .expect("Infallible");
-        let nexus_dataspace_id_placeholder = GenericGauge::new(
-            "nexus_dataspace_id_placeholder",
-            "Latest Nexus dataspace identifier recorded for legacy lane-context gauges",
-        )
-        .expect("Infallible");
-        let nexus_config_diff_total = IntCounterVec::new(
-            Opts::new(
-                "nexus_config_diff_total",
-                "Cumulative count of Nexus config diffs applied, grouped by knob/profile",
-            ),
-            &["knob", "profile"],
-        )
-        .expect("Infallible");
-        let nexus_lane_configured_total = GenericGauge::new(
-            "nexus_lane_configured_total",
-            "Number of Nexus lane catalog entries configured on this node",
-        )
-        .expect("Infallible");
-        let nexus_lane_governance_sealed = GenericGaugeVec::new(
-            Opts::new(
-                "nexus_lane_governance_sealed",
-                "Per-lane governance seal status (1 = sealed, 0 = ready)",
-            ),
-            &["lane"],
-        )
-        .expect("Infallible");
-        let nexus_lane_governance_sealed_total = GenericGauge::new(
-            "nexus_lane_governance_sealed_total",
-            "Total number of lanes still sealed (missing manifest)",
-        )
-        .expect("Infallible");
-        let nexus_lane_lifecycle_applied_total = IntCounterVec::new(
-            Opts::new(
-                "nexus_lane_lifecycle_applied_total",
-                "Lifecycle plan applications grouped by outcome",
-            ),
-            &["result"],
-        )
-        .expect("Infallible");
+        );
+        let ivm_merkle_rebuild_total = m.counter();
+        let ivm_merkle_incremental_leaf_updates_total = m.counter();
+        let pipeline_dag_vertices = m.gauge();
+        let pipeline_dag_edges = m.gauge();
+        let pipeline_conflict_rate_bps = m.gauge();
+        let pipeline_access_set_source_total = m.counter_vec(&["source"]);
+        let pipeline_comp_count = u64_gauge(&d);
+        let pipeline_comp_max = u64_gauge(&d);
+        let pipeline_comp_hist_bucket = u64_gauge_vec(&d, &["le"]);
+        let pipeline_peak_layer_width = m.gauge();
+        let pipeline_layer_avg_width = m.gauge();
+        let pipeline_layer_median_width = m.gauge();
+        let nexus_lane_id_placeholder = m.gauge();
+        let nexus_dataspace_id_placeholder = m.gauge();
+        let nexus_config_diff_total = m.counter_vec(&["knob", "profile"]);
+        let nexus_lane_configured_total = m.gauge();
+        let nexus_lane_governance_sealed = m.gauge_vec(&["lane"]);
+        let nexus_lane_governance_sealed_total = m.gauge();
+        let nexus_lane_lifecycle_applied_total = m.counter_vec(&["result"]);
         let nexus_lane_governance_sealed_aliases = Arc::new(RwLock::new(Vec::new()));
-        let nexus_lane_block_height = GenericGaugeVec::new(
-            Opts::new(
-                "nexus_lane_block_height",
-                "Latest block height recorded per lane/dataspace pair",
-            ),
-            &["lane", "dataspace"],
-        )
-        .expect("Infallible");
-        let nexus_lane_finality_lag_slots = GenericGaugeVec::new(
-            Opts::new(
-                "nexus_lane_finality_lag_slots",
-                "Finality lag (in slots) between the global head height and each lane",
-            ),
-            &["lane", "dataspace"],
-        )
-        .expect("Infallible");
-        let nexus_lane_settlement_backlog_xor = GaugeVec::new(
-            Opts::new(
-                "nexus_lane_settlement_backlog_xor",
-                "Settlement backlog per lane/dataspace pair expressed in XOR",
-            ),
-            &["lane", "dataspace"],
-        )
-        .expect("Infallible");
-        let nexus_public_lane_validator_total = IntGaugeVec::new(
-            Opts::new(
-                "nexus_public_lane_validator_total",
-                "Public-lane validator counts grouped by lifecycle status",
-            ),
-            &["lane", "status"],
-        )
-        .expect("Infallible");
-        let nexus_public_lane_validator_activation_total = IntCounterVec::new(
-            Opts::new(
-                "nexus_public_lane_validator_activation_total",
-                "Public-lane validator activations grouped by lane",
-            ),
-            &["lane"],
-        )
-        .expect("Infallible");
-        let nexus_public_lane_validator_reject_total = IntCounterVec::new(
-            Opts::new(
-                "nexus_public_lane_validator_reject_total",
-                "Rejected public-lane validator registrations grouped by reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let nexus_public_lane_stake_bonded = GaugeVec::new(
-            Opts::new(
-                "nexus_public_lane_stake_bonded",
-                "Total bonded stake per public lane (Quantity rendered as float)",
-            ),
-            &["lane"],
-        )
-        .expect("Infallible");
-        let nexus_public_lane_unbond_pending = GaugeVec::new(
-            Opts::new(
-                "nexus_public_lane_unbond_pending",
-                "Pending unbond amount per public lane",
-            ),
-            &["lane"],
-        )
-        .expect("Infallible");
-        let nexus_public_lane_reward_total = GaugeVec::new(
-            Opts::new(
-                "nexus_public_lane_reward_total",
-                "Cumulative rewards recorded per public lane",
-            ),
-            &["lane"],
-        )
-        .expect("Infallible");
-        let nexus_public_lane_slash_total = IntCounterVec::new(
-            Opts::new(
-                "nexus_public_lane_slash_total",
-                "Slash events recorded per public lane",
-            ),
-            &["lane"],
-        )
-        .expect("Infallible");
-        let nexus_scheduler_lane_teu_capacity = GenericGaugeVec::new(
-            Opts::new(
-                "nexus_scheduler_lane_teu_capacity",
-                "Configured TEU capacity for the current slot per lane",
-            ),
-            &["lane"],
-        )
-        .expect("Infallible");
-        let nexus_scheduler_lane_teu_slot_committed = GenericGaugeVec::new(
-            Opts::new(
-                "nexus_scheduler_lane_teu_slot_committed",
-                "TEU committed in the current slot per lane",
-            ),
-            &["lane"],
-        )
-        .expect("Infallible");
-        let nexus_scheduler_lane_trigger_level = GenericGaugeVec::new(
-            Opts::new(
-                "nexus_scheduler_lane_trigger_level",
-                "Active circuit-breaker trigger level (0 = normal) per lane",
-            ),
-            &["lane"],
-        )
-        .expect("Infallible");
-        let nexus_scheduler_starvation_bound_slots = GenericGaugeVec::new(
-            Opts::new(
-                "nexus_scheduler_starvation_bound_slots",
-                "Starvation bound in slots per lane",
-            ),
-            &["lane"],
-        )
-        .expect("Infallible");
-        let nexus_scheduler_lane_teu_slot_breakdown = GenericGaugeVec::new(
-            Opts::new(
-                "nexus_scheduler_lane_teu_slot_breakdown",
-                "Committed TEU bucket breakdown per lane",
-            ),
-            &["lane", "bucket"],
-        )
-        .expect("Infallible");
-        let nexus_scheduler_lane_teu_deferral_total = IntCounterVec::new(
-            Opts::new(
-                "nexus_scheduler_lane_teu_deferral_total",
-                "Cumulative TEU deferrals by reason per lane",
-            ),
-            &["lane", "reason"],
-        )
-        .expect("Infallible");
-        let nexus_scheduler_lane_headroom_events_total = IntCounterVec::new(
-            Opts::new(
-                "nexus_scheduler_lane_headroom_events_total",
-                "Structured headroom telemetry events per lane",
-            ),
-            &["lane"],
-        )
-        .expect("Infallible");
-        let nexus_scheduler_must_serve_truncations_total = IntCounterVec::new(
-            Opts::new(
-                "nexus_scheduler_must_serve_truncations_total",
-                "Cumulative must-serve truncations per lane",
-            ),
-            &["lane"],
-        )
-        .expect("Infallible");
-        let nexus_scheduler_dataspace_teu_backlog = GenericGaugeVec::new(
-            Opts::new(
-                "nexus_scheduler_dataspace_teu_backlog",
-                "Pending TEU backlog per dataspace (labeled by lane)",
-            ),
-            &["lane", "dataspace"],
-        )
-        .expect("Infallible");
-        let nexus_scheduler_dataspace_age_slots = GenericGaugeVec::new(
-            Opts::new(
-                "nexus_scheduler_dataspace_age_slots",
-                "Slots since dataspace was last served (labeled by lane)",
-            ),
-            &["lane", "dataspace"],
-        )
-        .expect("Infallible");
-        let nexus_scheduler_dataspace_virtual_finish = GenericGaugeVec::new(
-            Opts::new(
-                "nexus_scheduler_dataspace_virtual_finish",
-                "SFQ virtual finish tag per dataspace (labeled by lane)",
-            ),
-            &["lane", "dataspace"],
-        )
-        .expect("Infallible");
+        let nexus_lane_block_height = m.gauge_vec(&["lane", "dataspace"]);
+        let nexus_lane_finality_lag_slots = m.gauge_vec(&["lane", "dataspace"]);
+        let nexus_lane_settlement_backlog_xor = m.float_gauge_vec(&["lane", "dataspace"]);
+        let nexus_public_lane_validator_total = m.signed_gauge_vec(&["lane", "status"]);
+        let nexus_public_lane_validator_activation_total = m.counter_vec(&["lane"]);
+        let nexus_public_lane_validator_reject_total = m.counter_vec(&["reason"]);
+        let nexus_public_lane_stake_bonded = m.float_gauge_vec(&["lane"]);
+        let nexus_public_lane_unbond_pending = m.float_gauge_vec(&["lane"]);
+        let nexus_public_lane_reward_total = m.float_gauge_vec(&["lane"]);
+        let nexus_public_lane_slash_total = m.counter_vec(&["lane"]);
+        let nexus_scheduler_lane_teu_capacity = m.gauge_vec(&["lane"]);
+        let nexus_scheduler_lane_teu_slot_committed = m.gauge_vec(&["lane"]);
+        let nexus_scheduler_lane_trigger_level = m.gauge_vec(&["lane"]);
+        let nexus_scheduler_starvation_bound_slots = m.gauge_vec(&["lane"]);
+        let nexus_scheduler_lane_teu_slot_breakdown = m.gauge_vec(&["lane", "bucket"]);
+        let nexus_scheduler_lane_teu_deferral_total = m.counter_vec(&["lane", "reason"]);
+        let nexus_scheduler_lane_headroom_events_total = m.counter_vec(&["lane"]);
+        let nexus_scheduler_must_serve_truncations_total = m.counter_vec(&["lane"]);
+        let nexus_scheduler_dataspace_teu_backlog = m.gauge_vec(&["lane", "dataspace"]);
+        let nexus_scheduler_dataspace_age_slots = m.gauge_vec(&["lane", "dataspace"]);
+        let nexus_scheduler_dataspace_virtual_finish = m.gauge_vec(&["lane", "dataspace"]);
         let nexus_scheduler_lane_teu_status =
             Arc::new(RwLock::new(BTreeMap::<u32, NexusLaneTeuStatus>::new()));
         let nexus_scheduler_dataspace_teu_status = Arc::new(RwLock::new(BTreeMap::<
             (u32, u64),
             NexusDataspaceTeuStatus,
         >::new()));
-        let pipeline_layer_count = GenericGauge::new(
-            "pipeline_layer_count",
-            "Number of scheduler layers in the latest validated block",
-        )
-        .expect("Infallible");
-        let pipeline_scheduler_utilization_pct = GenericGauge::new(
-            "pipeline_scheduler_utilization_pct",
-            "Average parallelism utilization in percent (0..100) for the latest validated block",
-        )
-        .expect("Infallible");
-        let pipeline_layer_width_hist_bucket = GenericGaugeVec::new(
-            Opts::new(
-                "pipeline_layer_width_hist_bucket",
-                "Layer-width histogram buckets (layer count per bucket)",
-            ),
-            &["le"],
-        )
-        .expect("Infallible");
-        let pipeline_overlay_count = GenericGauge::new(
-            "pipeline_overlay_count",
-            "Number of overlays built in the latest validated block",
-        )
-        .expect("Infallible");
-        let pipeline_overlay_instructions = GenericGauge::new(
-            "pipeline_overlay_instructions",
-            "Total instruction count across overlays in the latest validated block",
-        )
-        .expect("Infallible");
-        let pipeline_overlay_bytes = GenericGauge::new(
-            "pipeline_overlay_bytes",
-            "Total Norito-encoded byte size across overlays in the latest validated block",
-        )
-        .expect("Infallible");
-        let pipeline_quarantine_classified = GenericGauge::new(
-            "pipeline_quarantine_classified",
-            "Transactions classified into quarantine lane in the latest validated block",
-        )
-        .expect("Infallible");
-        let pipeline_quarantine_overflow = GenericGauge::new(
-            "pipeline_quarantine_overflow",
-            "Transactions rejected due to quarantine overflow in the latest validated block",
-        )
-        .expect("Infallible");
-        let pipeline_quarantine_executed = GenericGauge::new(
-            "pipeline_quarantine_executed",
-            "Transactions successfully executed in quarantine lane in the latest validated block",
-        )
-        .expect("Infallible");
-        let pipeline_stage_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "pipeline_stage_ms",
-                "Pipeline stage duration (milliseconds) by lane and stage",
-            )
-            .buckets(prometheus::exponential_buckets(1.0, 2.0, 12).expect("inputs are valid")),
+        let pipeline_layer_count = m.gauge();
+        let pipeline_scheduler_utilization_pct = m.gauge();
+        let pipeline_layer_width_hist_bucket = m.gauge_vec(&["le"]);
+        let pipeline_overlay_count = m.gauge();
+        let pipeline_overlay_instructions = m.gauge();
+        let pipeline_overlay_bytes = m.gauge();
+        let pipeline_quarantine_classified = m.gauge();
+        let pipeline_quarantine_overflow = m.gauge();
+        let pipeline_quarantine_executed = m.gauge();
+        let pipeline_stage_ms = m.bucket_histogram_vec(
+            prometheus::exponential_buckets(1.0, 2.0, 12).expect("inputs are valid"),
             &["lane", "stage"],
-        )
-        .expect("Infallible");
-        let pipeline_detached_prepared = GenericGauge::new(
-            "pipeline_detached_prepared",
-            "Detached pipeline: prepared tx deltas in the latest validated block",
-        )
-        .expect("Infallible");
-        let pipeline_detached_merged = GenericGauge::new(
-            "pipeline_detached_merged",
-            "Detached pipeline: successfully merged tx deltas in the latest validated block",
-        )
-        .expect("Infallible");
-        let pipeline_detached_fallback = GenericGauge::new(
-            "pipeline_detached_fallback",
-            "Detached pipeline: txs that fell back to direct apply in the latest validated block",
-        )
-        .expect("Infallible");
-        let pipeline_detached_fallback_reason = GenericGaugeVec::new(
-            Opts::new(
-                "pipeline_detached_fallback_reason",
-                "Detached pipeline: fallback count by reason in the latest validated block",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let merge_ledger_entries_total = IntCounter::new(
-            "merge_ledger_entries_total",
-            "Total merge-ledger entries appended on this node",
-        )
-        .expect("Infallible");
-        let merge_ledger_latest_epoch = GenericGauge::new(
-            "merge_ledger_latest_epoch",
-            "Latest merge-ledger epoch committed on this node",
-        )
-        .expect("Infallible");
+        );
+        let pipeline_detached_prepared = m.gauge();
+        let pipeline_detached_merged = m.gauge();
+        let pipeline_detached_fallback = m.gauge();
+        let pipeline_detached_fallback_reason = m.gauge_vec(&["reason"]);
+        let merge_ledger_entries_total = m.counter();
+        let merge_ledger_latest_epoch = m.gauge();
         let merge_ledger_latest_root_hex: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
 
         // Torii metrics (app-facing): record filter complexity, match counts,
         // scan latencies, and approximate stream sizes. Labeled by endpoint.
-        let torii_filter_depth = HistogramVec::new(
-            HistogramOpts::new(
-                "torii_filter_depth",
-                "Torii filter expression depth by endpoint",
-            )
-            .buckets(vec![1.0, 2.0, 3.0, 5.0, 8.0, 13.0]),
+        let torii_filter_depth =
+            m.bucket_histogram_vec(vec![1.0, 2.0, 3.0, 5.0, 8.0, 13.0], &["endpoint"]);
+        let torii_filter_match_count = m.bucket_histogram_vec(
+            prometheus::exponential_buckets(1.0, 2.0, 12).expect("inputs are valid"),
             &["endpoint"],
-        )
-        .expect("Infallible");
-        let torii_filter_match_count = HistogramVec::new(
-            HistogramOpts::new(
-                "torii_filter_match_count",
-                "Torii filter match count (items) by endpoint",
-            )
-            .buckets(prometheus::exponential_buckets(1.0, 2.0, 12).expect("inputs are valid")),
+        );
+        let torii_scan_ms = m.bucket_histogram_vec(
+            prometheus::exponential_buckets(0.5, 2.0, 14).expect("inputs are valid"),
             &["endpoint"],
-        )
-        .expect("Infallible");
-        let torii_scan_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "torii_scan_ms",
-                "Torii scan time in milliseconds by endpoint",
-            )
-            .buckets(prometheus::exponential_buckets(0.5, 2.0, 14).expect("inputs are valid")),
+        );
+        let torii_stream_rows = m.bucket_histogram_vec(
+            prometheus::exponential_buckets(1.0, 2.0, 16).expect("inputs are valid"),
             &["endpoint"],
-        )
-        .expect("Infallible");
-        let torii_stream_rows = HistogramVec::new(
-            HistogramOpts::new("torii_stream_rows", "Torii stream row count by endpoint")
-                .buckets(prometheus::exponential_buckets(1.0, 2.0, 16).expect("inputs are valid")),
-            &["endpoint"],
-        )
-        .expect("Infallible");
-        let torii_lane_admission_latency_seconds = HistogramVec::new(
-            HistogramOpts::new(
-                "torii_lane_admission_latency_seconds",
-                "Torii transaction admission latency (seconds) by lane and endpoint",
-            )
-            .buckets(prometheus::exponential_buckets(0.001, 2.0, 16).expect("inputs are valid")),
+        );
+        let torii_lane_admission_latency_seconds = m.bucket_histogram_vec(
+            prometheus::exponential_buckets(0.001, 2.0, 16).expect("inputs are valid"),
             &["lane_id", "endpoint"],
-        )
-        .expect("Infallible");
-        let torii_route_stage_latency_seconds = HistogramVec::new(
-            HistogramOpts::new(
-                "torii_route_stage_latency_seconds",
-                "Torii route-stage latency (seconds) by route kind, stage, and outcome",
-            )
-            .buckets(
-                prometheus::exponential_buckets(0.000_001, 2.0, 20).expect("inputs are valid"),
-            ),
+        );
+        let torii_route_stage_latency_seconds = m.bucket_histogram_vec(
+            prometheus::exponential_buckets(0.000_001, 2.0, 20).expect("inputs are valid"),
             &["route_kind", "stage", "outcome"],
-        )
-        .expect("Infallible");
-        let torii_attachment_reject_total = IntCounterVec::new(
-            Opts::new(
-                "torii_attachment_reject_total",
-                "Torii attachment rejects grouped by reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let torii_attachment_sanitize_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "torii_attachment_sanitize_ms",
-                "Torii attachment sanitization latency in milliseconds",
-            )
-            .buckets(prometheus::exponential_buckets(0.5, 2.0, 14).expect("inputs are valid")),
+        );
+        let torii_attachment_reject_total = m.counter_vec(&["reason"]);
+        let torii_attachment_sanitize_ms = m.bucket_histogram_vec(
+            prometheus::exponential_buckets(0.5, 2.0, 14).expect("inputs are valid"),
             &[],
-        )
-        .expect("Infallible");
-        let torii_zk_prover_attachment_bytes = HistogramVec::new(
-            HistogramOpts::new(
-                "torii_zk_prover_attachment_bytes",
-                "Background prover attachment size (bytes) grouped by status and content type",
-            )
-            .buckets(prometheus::exponential_buckets(256.0, 2.0, 12).expect("inputs are valid")),
+        );
+        let torii_zk_prover_attachment_bytes = m.bucket_histogram_vec(
+            prometheus::exponential_buckets(256.0, 2.0, 12).expect("inputs are valid"),
             &["status", "content_type"],
-        )
-        .expect("Infallible");
-        let torii_zk_prover_latency_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "torii_zk_prover_latency_ms",
-                "Background prover processing latency (milliseconds) grouped by status",
-            )
-            .buckets(prometheus::exponential_buckets(5.0, 2.0, 12).expect("inputs are valid")),
+        );
+        let torii_zk_prover_latency_ms = m.bucket_histogram_vec(
+            prometheus::exponential_buckets(5.0, 2.0, 12).expect("inputs are valid"),
             &["status"],
-        )
-        .expect("Infallible");
-        let torii_zk_prover_gc_total = IntCounter::new(
-            "torii_zk_prover_gc_total",
-            "Background prover reports deleted by TTL",
-        )
-        .expect("Infallible");
-        let torii_zk_prover_inflight = GenericGauge::new(
-            "torii_zk_prover_inflight",
-            "Background prover attachments currently being processed",
-        )
-        .expect("Infallible");
-        let torii_zk_prover_pending = GenericGauge::new(
-            "torii_zk_prover_pending",
-            "Background prover attachments pending processing",
-        )
-        .expect("Infallible");
-        let torii_zk_ivm_prove_inflight = GenericGauge::new(
-            "torii_zk_ivm_prove_inflight",
-            "Torii IVM prove helper jobs currently proving",
-        )
-        .expect("Infallible");
-        let torii_zk_ivm_prove_queued = GenericGauge::new(
-            "torii_zk_ivm_prove_queued",
-            "Torii IVM prove helper jobs queued (waiting for inflight slot)",
-        )
-        .expect("Infallible");
-        let torii_zk_prover_last_scan_bytes = GenericGauge::new(
-            "torii_zk_prover_last_scan_bytes",
-            "Background prover bytes processed during the most recent scan",
-        )
-        .expect("Infallible");
-        let torii_zk_prover_last_scan_ms = GenericGauge::new(
-            "torii_zk_prover_last_scan_ms",
-            "Background prover wall-clock duration (ms) of the most recent scan",
-        )
-        .expect("Infallible");
-        let torii_zk_prover_budget_exhausted_total = IntCounterVec::new(
-            Opts::new(
-                "torii_zk_prover_budget_exhausted_total",
-                "Background prover budget exhaustion events, labelled by reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
+        );
+        let torii_zk_prover_gc_total = m.counter();
+        let torii_zk_prover_inflight = m.gauge();
+        let torii_zk_prover_pending = m.gauge();
+        let torii_zk_ivm_prove_inflight = m.gauge();
+        let torii_zk_ivm_prove_queued = m.gauge();
+        let torii_zk_prover_last_scan_bytes = m.gauge();
+        let torii_zk_prover_last_scan_ms = m.gauge();
+        let torii_zk_prover_budget_exhausted_total = m.counter_vec(&["reason"]);
 
         // Snapshot-lane counters
-        let torii_query_snapshot_requests = IntCounterVec::new(
-            Opts::new(
-                "torii_query_snapshot_requests_total",
-                "Torii snapshot-lane query requests total by mode",
-            ),
+        let torii_query_snapshot_requests = int_counter_vec(&d, &["mode"]);
+        let torii_query_snapshot_first_batch_ms = histogram_vec_with_buckets(
+            &d,
+            prometheus::exponential_buckets(0.5, 2.0, 14).expect("inputs are valid"),
             &["mode"],
-        )
-        .expect("Infallible");
-        let torii_query_snapshot_first_batch_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "torii_query_snapshot_first_batch_ms",
-                "Torii snapshot-lane first-batch latency in milliseconds by mode",
-            )
-            .buckets(prometheus::exponential_buckets(0.5, 2.0, 14).expect("inputs are valid")),
+        );
+        let torii_query_snapshot_gas_consumed_units_total = int_counter_vec(&d, &["mode"]);
+        let query_snapshot_lane_first_batch_ms = histogram_vec_with_buckets(
+            &d,
+            prometheus::exponential_buckets(0.5, 2.0, 14).expect("inputs are valid"),
             &["mode"],
-        )
-        .expect("Infallible");
-        let torii_query_snapshot_gas_consumed_units_total = IntCounterVec::new(
-            Opts::new(
-                "torii_query_snapshot_gas_consumed_units_total",
-                "Torii snapshot-lane gas units consumed by mode",
-            ),
-            &["mode"],
-        )
-        .expect("Infallible");
-        let query_snapshot_lane_first_batch_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "query_snapshot_lane_first_batch_ms",
-                "Snapshot query lane first-batch latency in milliseconds by mode",
-            )
-            .buckets(prometheus::exponential_buckets(0.5, 2.0, 14).expect("inputs are valid")),
-            &["mode"],
-        )
-        .expect("Infallible");
-        let query_snapshot_lane_first_batch_items = HistogramVec::new(
-            HistogramOpts::new(
-                "query_snapshot_lane_first_batch_items",
-                "Snapshot query lane first-batch item count by mode",
-            )
-            .buckets(vec![
+        );
+        let query_snapshot_lane_first_batch_items = histogram_vec_with_buckets(
+            &d,
+            vec![
                 1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1_000.0,
-            ]),
+            ],
             &["mode"],
-        )
-        .expect("Infallible");
-        let query_snapshot_lane_remaining_items = GenericGaugeVec::new(
-            Opts::new(
-                "query_snapshot_lane_remaining_items",
-                "Snapshot query lane remaining items by mode",
-            ),
-            &["mode"],
-        )
-        .expect("Infallible");
-        let query_snapshot_lane_cursors_total = IntCounterVec::new(
-            Opts::new(
-                "query_snapshot_lane_cursors_total",
-                "Snapshot query lane cursors emitted by mode",
-            ),
-            &["mode"],
-        )
-        .expect("Infallible");
+        );
+        let query_snapshot_lane_remaining_items = u64_gauge_vec(&d, &["mode"]);
+        let query_snapshot_lane_cursors_total = int_counter_vec(&d, &["mode"]);
 
         // Torii Connect (Iroha Connect) metrics
-        let torii_connect_sessions_total = GenericGauge::new(
-            "torii_connect_sessions_total",
-            "Torii Connect total WS sessions",
-        )
-        .expect("Infallible");
-        let torii_connect_sessions_active = GenericGauge::new(
-            "torii_connect_sessions_active",
-            "Torii Connect active session objects",
-        )
-        .expect("Infallible");
-        let torii_pre_auth_reject_total = IntCounterVec::new(
-            Opts::new(
-                "torii_pre_auth_reject_total",
-                "Torii pre-auth rejected connections",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let torii_operator_auth_total = IntCounterVec::new(
-            Opts::new(
-                "torii_operator_auth_total",
-                "Torii operator auth events by action, result, and reason",
-            ),
-            &["action", "result", "reason"],
-        )
-        .expect("Infallible");
-        let torii_operator_auth_lockout_total = IntCounterVec::new(
-            Opts::new(
-                "torii_operator_auth_lockout_total",
-                "Torii operator auth lockouts by action and reason",
-            ),
-            &["action", "reason"],
-        )
-        .expect("Infallible");
-        let torii_signature_limit_total = IntCounter::new(
-            "torii_signature_limit_total",
-            "Transactions rejected during admission for exceeding the configured signature limit",
-        )
-        .expect("Infallible");
-        let torii_signature_limit_by_authority_total = IntCounterVec::new(
-            Opts::new(
-                "torii_signature_limit_by_authority_total",
-                "Transactions rejected during admission for exceeding the signature limit, labeled by authority type",
-            ),
-            &["authority"],
-        )
-        .expect("Infallible");
-        let torii_signature_limit_last_count = GenericGauge::new(
-            "torii_signature_limit_last_count",
-            "Last observed transaction signature count during signature-limit enforcement",
-        )
-        .expect("Infallible");
-        let torii_signature_limit_max = GenericGauge::new(
-            "torii_signature_limit_max",
-            "Configured transaction signature cap recorded during signature-limit enforcement",
-        )
-        .expect("Infallible");
-        let torii_nts_unhealthy_reject_total = IntCounter::new(
-            "torii_nts_unhealthy_reject_total",
-            "Transactions rejected during admission due to unhealthy network time service",
-        )
-        .expect("Infallible");
-        let torii_multisig_direct_sign_reject_total = IntCounter::new(
-            "torii_multisig_direct_sign_reject_total",
-            "Transactions rejected during admission for being signed directly by a multisig account",
-        )
-        .expect("Infallible");
-        let torii_sorafs_admission_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_admission_total",
-                "Torii SoraFS provider admission results by outcome and reason",
-            ),
-            &["result", "reason"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_capacity_telemetry_rejections_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_capacity_telemetry_rejections_total",
-                "Rejected SoraFS capacity telemetry windows grouped by provider and reason",
-            ),
-            &["provider", "reason"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_capacity_declared_gib = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_capacity_declared_gib",
-                "Declared SoraFS capacity (GiB) per provider",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_capacity_effective_gib = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_capacity_effective_gib",
-                "Effective SoraFS capacity (GiB) per provider",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_capacity_utilised_gib = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_capacity_utilised_gib",
-                "Utilised SoraFS capacity (GiB) per provider",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_capacity_outstanding_gib = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_capacity_outstanding_gib",
-                "Outstanding SoraFS capacity reservations (GiB) per provider",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_capacity_gibhours_total = GaugeVec::new(
-            Opts::new(
-                "torii_sorafs_capacity_gibhours_total",
-                "Accumulated SoraFS provider GiB-hours",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_egress_bytes = GaugeVec::new(
-            Opts::new(
-                "torii_sorafs_egress_bytes",
-                "SoraFS egress bytes reported per provider and source",
-            ),
-            &["provider", "source"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_egress_drift_ratio = GaugeVec::new(
-            Opts::new(
-                "torii_sorafs_egress_drift_ratio",
-                "Absolute SoraFS egress counter drift ratio against billing bytes per provider and source",
-            ),
-            &["provider", "source"],
-        )
-        .expect("Infallible");
-        let sorafs_governance_dag_publish_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_governance_dag_publish_total",
-                "SoraFS Governance DAG publication attempts grouped by payload kind, result, and sink",
-            ),
-            &["payload_kind", "result", "sink"],
-        )
-        .expect("Infallible");
-        let sorafs_governance_dag_published_bytes_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_governance_dag_published_bytes_total",
-                "SoraFS Governance DAG bytes successfully published grouped by payload kind and sink",
-            ),
-            &["payload_kind", "sink"],
-        )
-        .expect("Infallible");
-        let sorafs_governance_dag_last_publish_timestamp_seconds = GenericGaugeVec::new(
-            Opts::new(
-                "sorafs_governance_dag_last_publish_timestamp_seconds",
-                "Unix timestamp of the last successful SoraFS Governance DAG publication",
-            ),
-            &["payload_kind", "sink"],
-        )
-        .expect("Infallible");
-        let sorafs_governance_dag_backlog = GenericGaugeVec::new(
-            Opts::new(
-                "sorafs_governance_dag_backlog",
-                "SoraFS Governance DAG publication backlog grouped by sink",
-            ),
-            &["sink"],
-        )
-        .expect("Infallible");
-        let sorafs_governance_dag_head_age_seconds = GenericGaugeVec::new(
-            Opts::new(
-                "sorafs_governance_dag_head_age_seconds",
-                "SoraFS Governance DAG head age in seconds grouped by sink",
-            ),
-            &["sink"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_orderbook_finalized_events_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_orderbook_finalized_events_total",
-                "Committed SoraFS orderbook transitions grouped by event kind",
-            ),
-            &["event"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_orderbook_open_depth_gib = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_orderbook_open_depth_gib",
-                "Authoritative open SoraFS orderbook depth in GiB grouped by tier and side",
-            ),
-            &["tier", "side"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_orderbook_matcher_lag_seconds = GenericGauge::new(
-            "torii_sorafs_orderbook_matcher_lag_seconds",
-            "Lag in seconds between the latest authoritative book mutation and bounded matcher scan",
-        )
-        .expect("Infallible");
-        let torii_sorafs_orderbook_settlement_backlog = GenericGauge::new(
-            "torii_sorafs_orderbook_settlement_backlog",
-            "Authoritative count of open SoraFS orderbook settlement channels",
-        )
-        .expect("Infallible");
-        let torii_sorafs_orderbook_oldest_settlement_age_seconds = GenericGauge::new(
-            "torii_sorafs_orderbook_oldest_settlement_age_seconds",
-            "Age in seconds of the oldest authoritative open SoraFS orderbook channel",
-        )
-        .expect("Infallible");
-        let torii_sorafs_orderbook_escrow_runway_seconds = GenericGauge::new(
-            "torii_sorafs_orderbook_escrow_runway_seconds",
-            "Seconds until the earliest authoritative open SoraFS orderbook channel expires",
-        )
-        .expect("Infallible");
-        let torii_sorafs_orderbook_finalized_projection_ready = GenericGauge::new(
-            "torii_sorafs_orderbook_finalized_projection_ready",
-            "Whether the latest SoraFS orderbook telemetry projection is complete and finalized",
-        )
-        .expect("Infallible");
-        let torii_sorafs_orderbook_finalized_projection_height = GenericGauge::new(
-            "torii_sorafs_orderbook_finalized_projection_height",
-            "Finalized block height of the latest complete SoraFS orderbook telemetry projection",
-        )
-        .expect("Infallible");
-        let torii_sorafs_orderbook_finalized_projection_timestamp_seconds = GenericGauge::new(
-            "torii_sorafs_orderbook_finalized_projection_timestamp_seconds",
-            "Finalized block timestamp of the latest complete SoraFS orderbook telemetry projection",
-        )
-        .expect("Infallible");
-        let torii_sorafs_orderbook_finalized_projection_failures_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_orderbook_finalized_projection_failures_total",
-                "Fail-closed finalized SoraFS orderbook projection failures grouped by reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_orderbook_book_revision = GenericGauge::new(
-            "torii_sorafs_orderbook_book_revision",
-            "Authoritative SoraFS orderbook revision in the latest complete projection",
-        )
-        .expect("Infallible");
-        let torii_sorafs_orderbook_matcher_scan_book_revision = GenericGauge::new(
-            "torii_sorafs_orderbook_matcher_scan_book_revision",
-            "Latest exhaustively scanned authoritative SoraFS orderbook revision",
-        )
-        .expect("Infallible");
-        let torii_sorafs_orderbook_api_requests_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_orderbook_api_requests_total",
-                "SoraFS orderbook API requests grouped by closed route and outcome labels",
-            ),
-            &["route", "outcome"],
-        )
-        .expect("Infallible");
+        let torii_connect_sessions_total = m.gauge();
+        let torii_connect_sessions_active = m.gauge();
+        let torii_pre_auth_reject_total = m.counter_vec(&["reason"]);
+        let torii_operator_auth_total = m.counter_vec(&["action", "result", "reason"]);
+        let torii_operator_auth_lockout_total = m.counter_vec(&["action", "reason"]);
+        let torii_signature_limit_total = m.counter();
+        let torii_signature_limit_by_authority_total = m.counter_vec(&["authority"]);
+        let torii_signature_limit_last_count = m.gauge();
+        let torii_signature_limit_max = m.gauge();
+        let torii_nts_unhealthy_reject_total = m.counter();
+        let torii_multisig_direct_sign_reject_total = m.counter();
+        let torii_sorafs_admission_total = m.counter_vec(&["result", "reason"]);
+        let torii_sorafs_capacity_telemetry_rejections_total =
+            m.counter_vec(&["provider", "reason"]);
+        let torii_sorafs_capacity_declared_gib = m.gauge_vec(&["provider"]);
+        let torii_sorafs_capacity_effective_gib = m.gauge_vec(&["provider"]);
+        let torii_sorafs_capacity_utilised_gib = m.gauge_vec(&["provider"]);
+        let torii_sorafs_capacity_outstanding_gib = m.gauge_vec(&["provider"]);
+        let torii_sorafs_capacity_gibhours_total = m.float_gauge_vec(&["provider"]);
+        let torii_sorafs_egress_bytes = m.float_gauge_vec(&["provider", "source"]);
+        let torii_sorafs_egress_drift_ratio = m.float_gauge_vec(&["provider", "source"]);
+        let sorafs_governance_dag_publish_total =
+            m.counter_vec(&["payload_kind", "result", "sink"]);
+        let sorafs_governance_dag_published_bytes_total = m.counter_vec(&["payload_kind", "sink"]);
+        let sorafs_governance_dag_last_publish_timestamp_seconds =
+            u64_gauge_vec(&d, &["payload_kind", "sink"]);
+        let sorafs_governance_dag_backlog = m.gauge_vec(&["sink"]);
+        let sorafs_governance_dag_head_age_seconds = m.gauge_vec(&["sink"]);
+        let torii_sorafs_orderbook_finalized_events_total = m.counter_vec(&["event"]);
+        let torii_sorafs_orderbook_open_depth_gib = m.gauge_vec(&["tier", "side"]);
+        let torii_sorafs_orderbook_matcher_lag_seconds = m.gauge();
+        let torii_sorafs_orderbook_settlement_backlog = m.gauge();
+        let torii_sorafs_orderbook_oldest_settlement_age_seconds = u64_gauge(&d);
+        let torii_sorafs_orderbook_escrow_runway_seconds = m.gauge();
+        let torii_sorafs_orderbook_finalized_projection_ready = u64_gauge(&d);
+        let torii_sorafs_orderbook_finalized_projection_height = u64_gauge(&d);
+        let torii_sorafs_orderbook_finalized_projection_timestamp_seconds = u64_gauge(&d);
+        let torii_sorafs_orderbook_finalized_projection_failures_total =
+            int_counter_vec(&d, &["reason"]);
+        let torii_sorafs_orderbook_book_revision = m.gauge();
+        let torii_sorafs_orderbook_matcher_scan_book_revision = u64_gauge(&d);
+        let torii_sorafs_orderbook_api_requests_total = m.counter_vec(&["route", "outcome"]);
         for event in SORAFS_ORDERBOOK_EVENT_LABELS {
             let _ = torii_sorafs_orderbook_finalized_events_total.with_label_values(&[event]);
         }
@@ -12772,46 +9150,14 @@ impl Default for Metrics {
                     torii_sorafs_orderbook_api_requests_total.with_label_values(&[route, outcome]);
             }
         }
-        let torii_sorafs_gateway_compliance_requests_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_gateway_compliance_requests_total",
-                "SoraFS gateway compliance control requests grouped by closed operation and outcome labels",
-            ),
-            &["operation", "outcome"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_gateway_compliance_serving_decisions_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_gateway_compliance_serving_decisions_total",
-                "SoraFS gateway compliance serving decisions grouped by closed subject-kind, disposition, and decision-source labels",
-            ),
-            &["subject_kind", "disposition", "source"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_gateway_compliance_failures_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_gateway_compliance_failures_total",
-                "SoraFS gateway compliance failures grouped by closed surface and class labels",
-            ),
-            &["surface", "class"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_gateway_compliance_serving_catalog_sequence = GenericGauge::new(
-            "torii_sorafs_gateway_compliance_serving_catalog_sequence",
-            "Sequence of the verified SoraFS gateway compliance catalog used by the serving path",
-        )
-        .expect("Infallible");
-        let torii_sorafs_gateway_compliance_serving_catalog_valid_until_seconds =
-            GenericGauge::new(
-                "torii_sorafs_gateway_compliance_serving_catalog_valid_until_seconds",
-                "Expiry Unix second of the verified SoraFS gateway compliance catalog used by the serving path",
-            )
-            .expect("Infallible");
-        let torii_sorafs_gateway_compliance_ready = GenericGauge::new(
-            "torii_sorafs_gateway_compliance_ready",
-            "Whether a fresh verified SoraFS gateway compliance catalog is available to the serving path",
-        )
-        .expect("Infallible");
+        let torii_sorafs_gateway_compliance_requests_total =
+            m.counter_vec(&["operation", "outcome"]);
+        let torii_sorafs_gateway_compliance_serving_decisions_total =
+            int_counter_vec(&d, &["subject_kind", "disposition", "source"]);
+        let torii_sorafs_gateway_compliance_failures_total = m.counter_vec(&["surface", "class"]);
+        let torii_sorafs_gateway_compliance_serving_catalog_sequence = u64_gauge(&d);
+        let torii_sorafs_gateway_compliance_serving_catalog_valid_until_seconds = u64_gauge(&d);
+        let torii_sorafs_gateway_compliance_ready = m.gauge();
         for operation in SORAFS_GATEWAY_COMPLIANCE_OPERATION_LABELS {
             for outcome in SORAFS_GATEWAY_COMPLIANCE_REQUEST_OUTCOME_LABELS {
                 let _ = torii_sorafs_gateway_compliance_requests_total
@@ -12832,465 +9178,85 @@ impl Default for Metrics {
                     .with_label_values(&[surface, class]);
             }
         }
-        let torii_sorafs_hedging_xor_usd_reference_price_micro_usd = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_hedging_xor_usd_reference_price_micro_usd",
-                "SoraFS hedging XOR/USD reference price in micro-USD grouped by cluster",
-            ),
-            &["cluster"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_hedging_feed_lag_seconds = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_hedging_feed_lag_seconds",
-                "SoraFS hedging feed lag in seconds grouped by cluster and source",
-            ),
-            &["cluster", "source"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_hedging_feed_divergence_bps = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_hedging_feed_divergence_bps",
-                "SoraFS hedging feed divergence in basis points grouped by cluster and source",
-            ),
-            &["cluster", "source"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_hedging_exposure_drift_bps = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_hedging_exposure_drift_bps",
-                "SoraFS hedging exposure drift in basis points grouped by cluster and asset",
-            ),
-            &["cluster", "asset"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_billing_statement_generation_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_billing_statement_generation_total",
-                "SoraFS billing statement generation attempts grouped by cluster and account type",
-            ),
-            &["cluster", "account_type"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_billing_statement_failure_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_billing_statement_failure_total",
-                "SoraFS billing statement generation failures grouped by cluster and account type",
-            ),
-            &["cluster", "account_type"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_billing_statement_ack_backlog = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_billing_statement_ack_backlog",
-                "SoraFS billing statement acknowledgement backlog grouped by cluster",
-            ),
-            &["cluster"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_billing_escrow_runway_seconds = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_billing_escrow_runway_seconds",
-                "SoraFS billing escrow runway in seconds grouped by cluster and account type",
-            ),
-            &["cluster", "account_type"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_reserve_lifecycle_stage_providers = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_reserve_lifecycle_stage_providers",
-                "SoraFS reserve providers grouped by lifecycle stage",
-            ),
-            &["stage"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_reserve_credit_draw_micro_xor = GaugeVec::new(
-            Opts::new(
-                "torii_sorafs_reserve_credit_draw_micro_xor",
-                "SoraFS outstanding reserve credit principal in micro-XOR grouped by lifecycle stage",
-            ),
-            &["stage"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_reserve_credit_shortfall_micro_xor = GaugeVec::new(
-            Opts::new(
-                "torii_sorafs_reserve_credit_shortfall_micro_xor",
-                "SoraFS reserve credit shortfall in micro-XOR grouped by lifecycle stage",
-            ),
-            &["stage"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_reserve_accrued_interest_micro_xor = GaugeVec::new(
-            Opts::new(
-                "torii_sorafs_reserve_accrued_interest_micro_xor",
-                "SoraFS reserve accrued interest in micro-XOR grouped by lifecycle stage",
-            ),
-            &["stage"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_reserve_defaulted_providers = GenericGauge::new(
-            "torii_sorafs_reserve_defaulted_providers",
-            "SoraFS reserve providers currently in default",
-        )
-        .expect("Infallible");
-        let torii_sorafs_reserve_appeal_backlog = GenericGauge::new(
-            "torii_sorafs_reserve_appeal_backlog",
-            "Open SoraFS reserve appeals awaiting decision",
-        )
-        .expect("Infallible");
-        let torii_sorafs_reserve_custody_movements = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_reserve_custody_movements",
-                "SoraFS reserve movements grouped by custody status",
-            ),
-            &["status"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_reserve_chain_reconciled_movements = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_reserve_chain_reconciled_movements",
-                "SoraFS reserve movements reconciled with terminal chain custody evidence",
-            ),
-            &["status"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_reserve_finalized_projection_ready = GenericGauge::new(
-            "torii_sorafs_reserve_finalized_projection_ready",
-            "Whether the SoraFS reserve telemetry projection is caught up and reconciled at one finalized view",
-        )
-        .expect("Infallible");
-        let torii_sorafs_reserve_finalized_projection_height = GenericGauge::new(
-            "torii_sorafs_reserve_finalized_projection_height",
-            "Finalized block height represented by the latest complete SoraFS reserve telemetry projection",
-        )
-        .expect("Infallible");
-        let torii_sorafs_reserve_finalized_projection_failure_total = IntCounter::new(
-            "torii_sorafs_reserve_finalized_projection_failure_total",
-            "Failed SoraFS reserve finalized-projection refresh attempts",
-        )
-        .expect("Infallible");
-        let torii_sorafs_reserve_service_requests_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_reserve_service_requests_total",
-                "SoraFS reserve service requests grouped by route and result",
-            ),
-            &["route", "result"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_reserve_service_rate_limit_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_reserve_service_rate_limit_total",
-                "SoraFS reserve service rate-limit events grouped by route and reason",
-            ),
-            &["route", "reason"],
-        )
-        .expect("Infallible");
-        let sorafs_reputation_ingest_lag_seconds = GenericGauge::new(
-            "sorafs_reputation_ingest_lag_seconds",
-            "SoraFS reputation ingest lag observed when a snapshot is accepted",
-        )
-        .expect("Infallible");
-        let sorafs_reputation_snapshot_age_seconds = GenericGauge::new(
-            "sorafs_reputation_snapshot_age_seconds",
-            "SoraFS reputation snapshot age observed when a snapshot is accepted",
-        )
-        .expect("Infallible");
-        let sorafs_reputation_snapshot_generated_at_unix = GenericGauge::new(
-            "sorafs_reputation_snapshot_generated_at_unix",
-            "SoraFS reputation snapshot generation time as a Unix timestamp",
-        )
-        .expect("Infallible");
-        let sorafs_reputation_provider_count = GenericGauge::new(
-            "sorafs_reputation_provider_count",
-            "Provider count in the latest accepted SoraFS reputation snapshot",
-        )
-        .expect("Infallible");
-        let sorafs_reputation_low_score_providers = GenericGauge::new(
-            "sorafs_reputation_low_score_providers",
-            "Providers below the low-score threshold in the latest SoraFS reputation snapshot",
-        )
-        .expect("Infallible");
-        let sorafs_reputation_score = GaugeVec::new(
-            Opts::new(
-                "sorafs_reputation_score",
-                "SoraFS reputation provider score in basis points for the bounded top-N set",
-            ),
-            &["provider_id"],
-        )
-        .expect("Infallible");
-        let sorafs_reputation_threshold_crossings_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_reputation_threshold_crossings_total",
-                "SoraFS reputation low-score threshold crossings by level",
-            ),
-            &["level"],
-        )
-        .expect("Infallible");
-        let sorafs_reputation_runtime_live = GenericGauge::new(
-            "sorafs_reputation_runtime_live",
-            "Whether the committed SoraFS reputation runtime completed a successful poll",
-        )
-        .expect("Infallible");
-        let sorafs_reputation_runtime_ready = GenericGauge::new(
-            "sorafs_reputation_runtime_ready",
-            "Whether every required committed SoraFS reputation runtime path is ready",
-        )
-        .expect("Infallible");
-        let sorafs_reputation_runtime_dependencies_ready = GenericGauge::new(
-            "sorafs_reputation_runtime_dependencies_ready",
-            "Whether all identity-pinned external SoraFS reputation adapters are healthy",
-        )
-        .expect("Infallible");
-        let sorafs_reputation_journal_transaction_submitter_ready = GenericGauge::new(
-            "sorafs_reputation_journal_transaction_submitter_ready",
-            "Whether the native reputation-journal transaction submitter is healthy",
-        )
-        .expect("Infallible");
-        let sorafs_reputation_runtime_finalized_height = GenericGauge::new(
-            "sorafs_reputation_runtime_finalized_height",
-            "Latest finalized height represented by the committed SoraFS reputation runtime",
-        )
-        .expect("Infallible");
-        let sorafs_reputation_runtime_consecutive_failures = GenericGauge::new(
-            "sorafs_reputation_runtime_consecutive_failures",
-            "Consecutive failed committed SoraFS reputation reconciliation attempts",
-        )
-        .expect("Infallible");
-        let sorafs_reputation_runtime_material_acknowledged = GenericGauge::new(
-            "sorafs_reputation_runtime_material_acknowledged",
-            "Whether exact SoraFS reputation signing material has a durable acknowledgement",
-        )
-        .expect("Infallible");
-        let sorafs_reputation_runtime_provider_count = GenericGauge::new(
-            "sorafs_reputation_runtime_provider_count",
-            "Provider accumulators retained by the committed SoraFS reputation projector",
-        )
-        .expect("Infallible");
-        let sorafs_reputation_runtime_ticks_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_reputation_runtime_ticks_total",
-                "Supervised committed SoraFS reputation reconciliation ticks by result",
-            ),
-            &["result"],
-        )
-        .expect("Infallible");
-        let sorafs_hedging_billing_runtime_live = GenericGauge::new(
-            "sorafs_hedging_billing_runtime_live",
-            "Whether the committed SoraFS hedging/billing runtime completed a successful tick",
-        )
-        .expect("Infallible");
-        let sorafs_hedging_billing_runtime_ready = GenericGauge::new(
-            "sorafs_hedging_billing_runtime_ready",
-            "Whether every required committed SoraFS hedging/billing runtime path is ready",
-        )
-        .expect("Infallible");
-        let sorafs_hedging_billing_runtime_dependencies_ready = GenericGauge::new(
-            "sorafs_hedging_billing_runtime_dependencies_ready",
-            "Whether all identity-pinned SoraFS hedging/billing adapters are healthy",
-        )
-        .expect("Infallible");
-        let sorafs_hedging_billing_automatic_execution_enabled = GenericGauge::new(
-            "sorafs_hedging_billing_automatic_execution_enabled",
-            "Whether automatic SoraFS hedge execution is enabled (always zero in V1)",
-        )
-        .expect("Infallible");
-        let sorafs_hedging_billing_last_tick_fresh = GenericGauge::new(
-            "sorafs_hedging_billing_last_tick_fresh",
-            "Whether the most recent successful SoraFS hedging/billing runtime tick is fresh",
-        )
-        .expect("Infallible");
-        let sorafs_hedging_billing_finalized_projection_ready = GenericGauge::new(
-            "sorafs_hedging_billing_finalized_projection_ready",
-            "Whether the SoraFS billing projection is anchored to an admissibly recent finalized head",
-        )
-        .expect("Infallible");
-        let sorafs_hedging_billing_finalized_height = GenericGauge::new(
-            "sorafs_hedging_billing_finalized_height",
-            "Latest finalized height represented by the committed SoraFS billing projector",
-        )
-        .expect("Infallible");
-        let sorafs_hedging_billing_finalized_head_height = GenericGauge::new(
-            "sorafs_hedging_billing_finalized_head_height",
-            "Latest finalized ledger head observed by the SoraFS hedging/billing runtime",
-        )
-        .expect("Infallible");
-        let sorafs_hedging_billing_finalized_lag_blocks = GenericGauge::new(
-            "sorafs_hedging_billing_finalized_lag_blocks",
-            "Finalized blocks between the observed ledger head and SoraFS billing projection",
-        )
-        .expect("Infallible");
-        let sorafs_hedging_billing_next_event_sequence = GenericGauge::new(
-            "sorafs_hedging_billing_next_event_sequence",
-            "First finalized SoraFS billing journal sequence not yet projected",
-        )
-        .expect("Infallible");
-        let sorafs_hedging_billing_ready_for_signing = GenericGauge::new(
-            "sorafs_hedging_billing_ready_for_signing",
-            "SoraFS billing statements waiting for HSM/KMS signing",
-        )
-        .expect("Infallible");
-        let sorafs_hedging_billing_ready_for_publication = GenericGauge::new(
-            "sorafs_hedging_billing_ready_for_publication",
-            "Signed SoraFS billing statements waiting for immutable publication",
-        )
-        .expect("Infallible");
-        let sorafs_hedging_billing_publication_ambiguous = GenericGauge::new(
-            "sorafs_hedging_billing_publication_ambiguous",
-            "SoraFS billing publications awaiting authoritative reconciliation",
-        )
-        .expect("Infallible");
-        let sorafs_hedging_billing_published = GenericGauge::new(
-            "sorafs_hedging_billing_published",
-            "Published SoraFS billing statements waiting for acknowledgement",
-        )
-        .expect("Infallible");
-        let sorafs_hedging_billing_acknowledged = GenericGauge::new(
-            "sorafs_hedging_billing_acknowledged",
-            "Durably acknowledged SoraFS billing statements",
-        )
-        .expect("Infallible");
-        let sorafs_hedging_billing_dead_letter = GenericGauge::new(
-            "sorafs_hedging_billing_dead_letter",
-            "Terminal SoraFS billing statement delivery dead letters",
-        )
-        .expect("Infallible");
-        let sorafs_hedging_billing_hedge_intents = GenericGauge::new(
-            "sorafs_hedging_billing_hedge_intents",
-            "Generated SoraFS hedge intents retained without automatic execution",
-        )
-        .expect("Infallible");
-        let sorafs_hedging_billing_runtime_ticks_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_hedging_billing_runtime_ticks_total",
-                "Supervised committed SoraFS hedging/billing ticks by result",
-            ),
-            &["result"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_fee_projection_nanos = GaugeVec::new(
-            Opts::new(
-                "torii_sorafs_fee_projection_nanos",
-                "SoraFS fee projection (nano units) per provider",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_disputes_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_disputes_total",
-                "Total SoraFS capacity disputes submitted via Torii",
-            ),
-            &["result"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_orders_issued_total = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_orders_issued_total",
-                "SoraFS replication orders issued per provider",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_orders_completed_total = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_orders_completed_total",
-                "SoraFS replication orders completed per provider",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_orders_failed_total = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_orders_failed_total",
-                "SoraFS replication orders failed per provider",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_outstanding_orders = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_outstanding_orders",
-                "Outstanding SoraFS replication orders per provider",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_uptime_bps = IntGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_uptime_bps",
-                "SoraFS uptime success rate (basis points) per provider",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_por_bps = IntGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_por_bps",
-                "SoraFS PoR success rate (basis points) per provider",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_por_challenges_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_por_challenges_total",
-                "SoraFS PoR scheduler challenges grouped by result",
-            ),
-            &["result"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_por_forced_challenges_total = IntCounter::new(
-            "torii_sorafs_por_forced_challenges_total",
-            "SoraFS PoR forced challenges emitted by the scheduler",
-        )
-        .expect("Infallible");
-        let torii_sorafs_por_sampling_duplicates_total = IntCounter::new(
-            "torii_sorafs_por_sampling_duplicates_total",
-            "Duplicate SoraFS PoR samples emitted by the scheduler",
-        )
-        .expect("Infallible");
-        let torii_sorafs_por_ingest_backlog = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_por_ingest_backlog",
-                "SoraFS PoR ingestion backlog per manifest/provider pair",
-            ),
-            &["manifest", "provider"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_por_ingest_failures_total = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_por_ingest_failures_total",
-                "Total SoraFS PoR ingestion failures per manifest/provider pair",
-            ),
-            &["manifest", "provider"],
-        )
-        .expect("Infallible");
-        register_guarded(&registry, &torii_sorafs_admission_total);
-        register_guarded(&registry, &torii_sorafs_capacity_telemetry_rejections_total);
-        register_guarded(&registry, &torii_sorafs_capacity_declared_gib);
-        register_guarded(&registry, &torii_sorafs_capacity_effective_gib);
-        register_guarded(&registry, &torii_sorafs_capacity_utilised_gib);
-        register_guarded(&registry, &torii_sorafs_capacity_outstanding_gib);
-        register_guarded(&registry, &torii_sorafs_capacity_gibhours_total);
-        register_guarded(&registry, &torii_sorafs_egress_bytes);
-        register_guarded(&registry, &torii_sorafs_egress_drift_ratio);
-        register_guarded(&registry, &sorafs_governance_dag_publish_total);
-        register_guarded(&registry, &sorafs_governance_dag_published_bytes_total);
+        let torii_sorafs_hedging_xor_usd_reference_price_micro_usd =
+            u64_gauge_vec(&d, &["cluster"]);
+        let torii_sorafs_hedging_feed_lag_seconds = m.gauge_vec(&["cluster", "source"]);
+        let torii_sorafs_hedging_feed_divergence_bps = m.gauge_vec(&["cluster", "source"]);
+        let torii_sorafs_hedging_exposure_drift_bps = m.gauge_vec(&["cluster", "asset"]);
+        let torii_sorafs_billing_statement_generation_total =
+            m.counter_vec(&["cluster", "account_type"]);
+        let torii_sorafs_billing_statement_failure_total =
+            m.counter_vec(&["cluster", "account_type"]);
+        let torii_sorafs_billing_statement_ack_backlog = m.gauge_vec(&["cluster"]);
+        let torii_sorafs_billing_escrow_runway_seconds = m.gauge_vec(&["cluster", "account_type"]);
+        let torii_sorafs_reserve_lifecycle_stage_providers = m.gauge_vec(&["stage"]);
+        let torii_sorafs_reserve_credit_draw_micro_xor = m.float_gauge_vec(&["stage"]);
+        let torii_sorafs_reserve_credit_shortfall_micro_xor = m.float_gauge_vec(&["stage"]);
+        let torii_sorafs_reserve_accrued_interest_micro_xor = m.float_gauge_vec(&["stage"]);
+        let torii_sorafs_reserve_defaulted_providers = m.gauge();
+        let torii_sorafs_reserve_appeal_backlog = m.gauge();
+        let torii_sorafs_reserve_custody_movements = m.gauge_vec(&["status"]);
+        let torii_sorafs_reserve_chain_reconciled_movements = m.gauge_vec(&["status"]);
+        let torii_sorafs_reserve_finalized_projection_ready = m.gauge();
+        let torii_sorafs_reserve_finalized_projection_height = m.gauge();
+        let torii_sorafs_reserve_finalized_projection_failure_total = int_counter(&d);
+        let torii_sorafs_reserve_service_requests_total = m.counter_vec(&["route", "result"]);
+        let torii_sorafs_reserve_service_rate_limit_total = m.counter_vec(&["route", "reason"]);
+        let sorafs_reputation_ingest_lag_seconds = m.gauge();
+        let sorafs_reputation_snapshot_age_seconds = m.gauge();
+        let sorafs_reputation_snapshot_generated_at_unix = m.gauge();
+        let sorafs_reputation_provider_count = m.gauge();
+        let sorafs_reputation_low_score_providers = m.gauge();
+        let sorafs_reputation_score = m.float_gauge_vec(&["provider_id"]);
+        let sorafs_reputation_threshold_crossings_total = m.counter_vec(&["level"]);
+        let sorafs_reputation_runtime_live = m.gauge();
+        let sorafs_reputation_runtime_ready = m.gauge();
+        let sorafs_reputation_runtime_dependencies_ready = m.gauge();
+        let sorafs_reputation_journal_transaction_submitter_ready = u64_gauge(&d);
+        let sorafs_reputation_runtime_finalized_height = m.gauge();
+        let sorafs_reputation_runtime_consecutive_failures = m.gauge();
+        let sorafs_reputation_runtime_material_acknowledged = m.gauge();
+        let sorafs_reputation_runtime_provider_count = m.gauge();
+        let sorafs_reputation_runtime_ticks_total = m.counter_vec(&["result"]);
+        let sorafs_hedging_billing_runtime_live = m.gauge();
+        let sorafs_hedging_billing_runtime_ready = m.gauge();
+        let sorafs_hedging_billing_runtime_dependencies_ready = u64_gauge(&d);
+        let sorafs_hedging_billing_automatic_execution_enabled = u64_gauge(&d);
+        let sorafs_hedging_billing_last_tick_fresh = m.gauge();
+        let sorafs_hedging_billing_finalized_projection_ready = u64_gauge(&d);
+        let sorafs_hedging_billing_finalized_height = m.gauge();
+        let sorafs_hedging_billing_finalized_head_height = m.gauge();
+        let sorafs_hedging_billing_finalized_lag_blocks = m.gauge();
+        let sorafs_hedging_billing_next_event_sequence = m.gauge();
+        let sorafs_hedging_billing_ready_for_signing = m.gauge();
+        let sorafs_hedging_billing_ready_for_publication = m.gauge();
+        let sorafs_hedging_billing_publication_ambiguous = m.gauge();
+        let sorafs_hedging_billing_published = m.gauge();
+        let sorafs_hedging_billing_acknowledged = m.gauge();
+        let sorafs_hedging_billing_dead_letter = m.gauge();
+        let sorafs_hedging_billing_hedge_intents = m.gauge();
+        let sorafs_hedging_billing_runtime_ticks_total = m.counter_vec(&["result"]);
+        let torii_sorafs_fee_projection_nanos = m.float_gauge_vec(&["provider"]);
+        let torii_sorafs_disputes_total = m.counter_vec(&["result"]);
+        let torii_sorafs_orders_issued_total = m.gauge_vec(&["provider"]);
+        let torii_sorafs_orders_completed_total = m.gauge_vec(&["provider"]);
+        let torii_sorafs_orders_failed_total = m.gauge_vec(&["provider"]);
+        let torii_sorafs_outstanding_orders = m.gauge_vec(&["provider"]);
+        let torii_sorafs_uptime_bps = m.signed_gauge_vec(&["provider"]);
+        let torii_sorafs_por_bps = m.signed_gauge_vec(&["provider"]);
+        let torii_sorafs_por_challenges_total = m.counter_vec(&["result"]);
+        let torii_sorafs_por_forced_challenges_total = m.counter();
+        let torii_sorafs_por_sampling_duplicates_total = m.counter();
+        let torii_sorafs_por_ingest_backlog = m.gauge_vec(&["manifest", "provider"]);
+        let torii_sorafs_por_ingest_failures_total = m.gauge_vec(&["manifest", "provider"]);
         register_guarded(
             &registry,
             &sorafs_governance_dag_last_publish_timestamp_seconds,
         );
-        register_guarded(&registry, &sorafs_governance_dag_backlog);
-        register_guarded(&registry, &sorafs_governance_dag_head_age_seconds);
-        register_guarded(&registry, &torii_sorafs_orderbook_finalized_events_total);
-        register_guarded(&registry, &torii_sorafs_orderbook_open_depth_gib);
-        register_guarded(&registry, &torii_sorafs_orderbook_matcher_lag_seconds);
-        register_guarded(&registry, &torii_sorafs_orderbook_settlement_backlog);
         register_guarded(
             &registry,
             &torii_sorafs_orderbook_oldest_settlement_age_seconds,
         );
-        register_guarded(&registry, &torii_sorafs_orderbook_escrow_runway_seconds);
         register_guarded(
             &registry,
             &torii_sorafs_orderbook_finalized_projection_ready,
@@ -13307,18 +9273,14 @@ impl Default for Metrics {
             &registry,
             &torii_sorafs_orderbook_finalized_projection_failures_total,
         );
-        register_guarded(&registry, &torii_sorafs_orderbook_book_revision);
         register_guarded(
             &registry,
             &torii_sorafs_orderbook_matcher_scan_book_revision,
         );
-        register_guarded(&registry, &torii_sorafs_orderbook_api_requests_total);
-        register_guarded(&registry, &torii_sorafs_gateway_compliance_requests_total);
         register_guarded(
             &registry,
             &torii_sorafs_gateway_compliance_serving_decisions_total,
         );
-        register_guarded(&registry, &torii_sorafs_gateway_compliance_failures_total);
         register_guarded(
             &registry,
             &torii_sorafs_gateway_compliance_serving_catalog_sequence,
@@ -13327,55 +9289,18 @@ impl Default for Metrics {
             &registry,
             &torii_sorafs_gateway_compliance_serving_catalog_valid_until_seconds,
         );
-        register_guarded(&registry, &torii_sorafs_gateway_compliance_ready);
         register_guarded(
             &registry,
             &torii_sorafs_hedging_xor_usd_reference_price_micro_usd,
         );
-        register_guarded(&registry, &torii_sorafs_hedging_feed_lag_seconds);
-        register_guarded(&registry, &torii_sorafs_hedging_feed_divergence_bps);
-        register_guarded(&registry, &torii_sorafs_hedging_exposure_drift_bps);
-        register_guarded(&registry, &torii_sorafs_billing_statement_generation_total);
-        register_guarded(&registry, &torii_sorafs_billing_statement_failure_total);
-        register_guarded(&registry, &torii_sorafs_billing_statement_ack_backlog);
-        register_guarded(&registry, &torii_sorafs_billing_escrow_runway_seconds);
-        register_guarded(&registry, &torii_sorafs_reserve_lifecycle_stage_providers);
-        register_guarded(&registry, &torii_sorafs_reserve_credit_draw_micro_xor);
-        register_guarded(&registry, &torii_sorafs_reserve_credit_shortfall_micro_xor);
-        register_guarded(&registry, &torii_sorafs_reserve_accrued_interest_micro_xor);
-        register_guarded(&registry, &torii_sorafs_reserve_defaulted_providers);
-        register_guarded(&registry, &torii_sorafs_reserve_appeal_backlog);
-        register_guarded(&registry, &torii_sorafs_reserve_custody_movements);
-        register_guarded(&registry, &torii_sorafs_reserve_chain_reconciled_movements);
-        register_guarded(&registry, &torii_sorafs_reserve_finalized_projection_ready);
-        register_guarded(&registry, &torii_sorafs_reserve_finalized_projection_height);
         register_guarded(
             &registry,
             &torii_sorafs_reserve_finalized_projection_failure_total,
         );
-        register_guarded(&registry, &torii_sorafs_reserve_service_requests_total);
-        register_guarded(&registry, &torii_sorafs_reserve_service_rate_limit_total);
-        register_guarded(&registry, &sorafs_reputation_ingest_lag_seconds);
-        register_guarded(&registry, &sorafs_reputation_snapshot_age_seconds);
-        register_guarded(&registry, &sorafs_reputation_snapshot_generated_at_unix);
-        register_guarded(&registry, &sorafs_reputation_provider_count);
-        register_guarded(&registry, &sorafs_reputation_low_score_providers);
-        register_guarded(&registry, &sorafs_reputation_score);
-        register_guarded(&registry, &sorafs_reputation_threshold_crossings_total);
-        register_guarded(&registry, &sorafs_reputation_runtime_live);
-        register_guarded(&registry, &sorafs_reputation_runtime_ready);
-        register_guarded(&registry, &sorafs_reputation_runtime_dependencies_ready);
         register_guarded(
             &registry,
             &sorafs_reputation_journal_transaction_submitter_ready,
         );
-        register_guarded(&registry, &sorafs_reputation_runtime_finalized_height);
-        register_guarded(&registry, &sorafs_reputation_runtime_consecutive_failures);
-        register_guarded(&registry, &sorafs_reputation_runtime_material_acknowledged);
-        register_guarded(&registry, &sorafs_reputation_runtime_provider_count);
-        register_guarded(&registry, &sorafs_reputation_runtime_ticks_total);
-        register_guarded(&registry, &sorafs_hedging_billing_runtime_live);
-        register_guarded(&registry, &sorafs_hedging_billing_runtime_ready);
         register_guarded(
             &registry,
             &sorafs_hedging_billing_runtime_dependencies_ready,
@@ -13384,244 +9309,51 @@ impl Default for Metrics {
             &registry,
             &sorafs_hedging_billing_automatic_execution_enabled,
         );
-        register_guarded(&registry, &sorafs_hedging_billing_last_tick_fresh);
         register_guarded(
             &registry,
             &sorafs_hedging_billing_finalized_projection_ready,
         );
-        register_guarded(&registry, &sorafs_hedging_billing_finalized_height);
-        register_guarded(&registry, &sorafs_hedging_billing_finalized_head_height);
-        register_guarded(&registry, &sorafs_hedging_billing_finalized_lag_blocks);
-        register_guarded(&registry, &sorafs_hedging_billing_next_event_sequence);
-        register_guarded(&registry, &sorafs_hedging_billing_ready_for_signing);
-        register_guarded(&registry, &sorafs_hedging_billing_ready_for_publication);
-        register_guarded(&registry, &sorafs_hedging_billing_publication_ambiguous);
-        register_guarded(&registry, &sorafs_hedging_billing_published);
-        register_guarded(&registry, &sorafs_hedging_billing_acknowledged);
-        register_guarded(&registry, &sorafs_hedging_billing_dead_letter);
-        register_guarded(&registry, &sorafs_hedging_billing_hedge_intents);
-        register_guarded(&registry, &sorafs_hedging_billing_runtime_ticks_total);
-        register_guarded(&registry, &torii_sorafs_fee_projection_nanos);
-        register_guarded(&registry, &torii_sorafs_disputes_total);
-        register_guarded(&registry, &torii_sorafs_orders_issued_total);
-        register_guarded(&registry, &torii_sorafs_orders_completed_total);
-        register_guarded(&registry, &torii_sorafs_orders_failed_total);
-        register_guarded(&registry, &torii_sorafs_outstanding_orders);
-        register_guarded(&registry, &torii_sorafs_uptime_bps);
-        register_guarded(&registry, &torii_sorafs_por_bps);
-        register_guarded(&registry, &torii_sorafs_por_challenges_total);
-        register_guarded(&registry, &torii_sorafs_por_forced_challenges_total);
-        register_guarded(&registry, &torii_sorafs_por_sampling_duplicates_total);
-        register_guarded(&registry, &torii_sorafs_por_ingest_backlog);
-        register_guarded(&registry, &torii_sorafs_por_ingest_failures_total);
-        let torii_sorafs_repair_tasks_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_repair_tasks_total",
-                "SoraFS repair task transitions grouped by status",
-            ),
-            &["status"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_repair_latency_minutes = HistogramVec::new(
-            HistogramOpts::new(
-                "torii_sorafs_repair_latency_minutes",
-                "SoraFS repair lifecycle latency distribution (minutes)",
-            )
-            .buckets(vec![
-                1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 240.0, 480.0,
-            ]),
+        let torii_sorafs_repair_tasks_total = m.counter_vec(&["status"]);
+        let torii_sorafs_repair_latency_minutes = m.bucket_histogram_vec(
+            vec![1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 240.0, 480.0],
             &["outcome"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_repair_queue_depth = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_repair_queue_depth",
-                "SoraFS repair queue depth per provider",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_repair_backlog_oldest_age_seconds = GenericGauge::new(
-            "torii_sorafs_repair_backlog_oldest_age_seconds",
-            "Age of the oldest queued SoraFS repair task (seconds)",
-        )
-        .expect("Infallible");
-        let torii_sorafs_repair_lease_expired_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_repair_lease_expired_total",
-                "SoraFS repair lease expirations grouped by outcome",
-            ),
-            &["outcome"],
-        )
-        .expect("Infallible");
-        register_guarded(&registry, &torii_sorafs_repair_tasks_total);
-        register_guarded(&registry, &torii_sorafs_repair_latency_minutes);
-        register_guarded(&registry, &torii_sorafs_repair_queue_depth);
-        register_guarded(&registry, &torii_sorafs_repair_backlog_oldest_age_seconds);
-        register_guarded(&registry, &torii_sorafs_repair_lease_expired_total);
-        let torii_sorafs_slash_proposals_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_slash_proposals_total",
-                "SoraFS repair slash proposals grouped by outcome",
-            ),
-            &["outcome"],
-        )
-        .expect("Infallible");
-        register_guarded(&registry, &torii_sorafs_slash_proposals_total);
-        let torii_sorafs_reconciliation_runs_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_reconciliation_runs_total",
-                "SoraFS reconciliation runs grouped by result",
-            ),
-            &["result"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_reconciliation_divergence_count = GenericGauge::new(
-            "torii_sorafs_reconciliation_divergence_count",
-            "SoraFS reconciliation divergence count for the latest snapshot",
-        )
-        .expect("Infallible");
-        register_guarded(&registry, &torii_sorafs_reconciliation_runs_total);
-        register_guarded(&registry, &torii_sorafs_reconciliation_divergence_count);
-        let torii_sorafs_gc_runs_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_gc_runs_total",
-                "SoraFS GC runs grouped by result",
-            ),
-            &["result"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_gc_evictions_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_gc_evictions_total",
-                "SoraFS GC evictions grouped by reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_gc_bytes_freed_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_gc_bytes_freed_total",
-                "Total SoraFS GC bytes freed grouped by reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_gc_blocked_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_gc_blocked_total",
-                "SoraFS GC evictions blocked grouped by reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_gc_expired_manifests = GenericGauge::new(
-            "torii_sorafs_gc_expired_manifests",
-            "Expired manifests observed by SoraFS GC sweeps",
-        )
-        .expect("Infallible");
-        let torii_sorafs_gc_oldest_expired_age_seconds = GenericGauge::new(
-            "torii_sorafs_gc_oldest_expired_age_seconds",
-            "Age of the oldest expired manifest observed by SoraFS GC (seconds)",
-        )
-        .expect("Infallible");
-        let torii_sorafs_storage_bytes_used = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_storage_bytes_used",
-                "SoraFS storage bytes used per provider",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_storage_bytes_capacity = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_storage_bytes_capacity",
-                "SoraFS storage capacity bytes per provider",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let sorafs_provider_ingest_inflight = GenericGaugeVec::new(
-            Opts::new(
-                "sorafs_provider_ingest_inflight",
-                "Finalized-ledger SoraFS provider ingests holding storage-write admission",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_storage_fetch_inflight = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_storage_fetch_inflight",
-                "SoraFS fetch workers in flight per provider",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_storage_fetch_bytes_per_sec = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_storage_fetch_bytes_per_sec",
-                "SoraFS fetch throughput (bytes/sec) per provider",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_storage_por_inflight = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_storage_por_inflight",
-                "SoraFS PoR workers in flight per provider",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_storage_por_samples_success_total = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_storage_por_samples_success_total",
-                "SoraFS PoR samples marked successful per provider",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_storage_por_samples_failed_total = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_storage_por_samples_failed_total",
-                "SoraFS PoR samples marked failed per provider",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let sorafs_gateway_active = IntGaugeVec::new(
-            Opts::new(
-                "sorafs_gateway_active",
-                "Active SoraFS gateway requests grouped by canonical request dimensions",
-            ),
-            &["endpoint", "method", "variant", "chunker", "profile"],
-        )
-        .expect("Infallible");
-        let sorafs_gateway_responses_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_gateway_responses_total",
-                "Completed SoraFS gateway responses grouped by bounded outcome dimensions",
-            ),
-            &[
-                "endpoint",
-                "method",
-                "variant",
-                "chunker",
-                "profile",
-                "result",
-                "status",
-                "error_code",
-            ],
-        )
-        .expect("Infallible");
-        let sorafs_gateway_ttfb_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "sorafs_gateway_ttfb_ms",
-                "SoraFS gateway time to first byte in milliseconds",
-            )
-            .buckets(vec![
+        );
+        let torii_sorafs_repair_queue_depth = m.gauge_vec(&["provider"]);
+        let torii_sorafs_repair_backlog_oldest_age_seconds = m.gauge();
+        let torii_sorafs_repair_lease_expired_total = m.counter_vec(&["outcome"]);
+        let torii_sorafs_slash_proposals_total = m.counter_vec(&["outcome"]);
+        let torii_sorafs_reconciliation_runs_total = m.counter_vec(&["result"]);
+        let torii_sorafs_reconciliation_divergence_count = m.gauge();
+        let torii_sorafs_gc_runs_total = int_counter_vec(&d, &["result"]);
+        let torii_sorafs_gc_evictions_total = int_counter_vec(&d, &["reason"]);
+        let torii_sorafs_gc_bytes_freed_total = int_counter_vec(&d, &["reason"]);
+        let torii_sorafs_gc_blocked_total = int_counter_vec(&d, &["reason"]);
+        let torii_sorafs_gc_expired_manifests = u64_gauge(&d);
+        let torii_sorafs_gc_oldest_expired_age_seconds = u64_gauge(&d);
+        let torii_sorafs_storage_bytes_used = u64_gauge_vec(&d, &["provider"]);
+        let torii_sorafs_storage_bytes_capacity = u64_gauge_vec(&d, &["provider"]);
+        let sorafs_provider_ingest_inflight = u64_gauge_vec(&d, &["provider"]);
+        let torii_sorafs_storage_fetch_inflight = u64_gauge_vec(&d, &["provider"]);
+        let torii_sorafs_storage_fetch_bytes_per_sec = u64_gauge_vec(&d, &["provider"]);
+        let torii_sorafs_storage_por_inflight = u64_gauge_vec(&d, &["provider"]);
+        let torii_sorafs_storage_por_samples_success_total = u64_gauge_vec(&d, &["provider"]);
+        let torii_sorafs_storage_por_samples_failed_total = u64_gauge_vec(&d, &["provider"]);
+        let sorafs_gateway_active =
+            m.signed_gauge_vec(&["endpoint", "method", "variant", "chunker", "profile"]);
+        let sorafs_gateway_responses_total = m.counter_vec(&[
+            "endpoint",
+            "method",
+            "variant",
+            "chunker",
+            "profile",
+            "result",
+            "status",
+            "error_code",
+        ]);
+        let sorafs_gateway_ttfb_ms = m.bucket_histogram_vec(
+            vec![
                 5.0, 10.0, 25.0, 50.0, 100.0, 120.0, 200.0, 500.0, 1000.0, 2500.0, 5000.0,
-            ]),
+            ],
             &[
                 "endpoint",
                 "method",
@@ -13632,2100 +9364,311 @@ impl Default for Metrics {
                 "status",
                 "error_code",
             ],
-        )
-        .expect("Infallible");
-        let sorafs_gateway_proof_verifications_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_gateway_proof_verifications_total",
-                "SoraFS proof verification outcomes grouped by profile and bounded error code",
-            ),
-            &["profile_version", "result", "error_code"],
-        )
-        .expect("Infallible");
-        let sorafs_gateway_proof_duration_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "sorafs_gateway_proof_duration_ms",
-                "SoraFS proof verification duration in milliseconds",
-            )
-            .buckets(vec![
+        );
+        let sorafs_gateway_proof_verifications_total =
+            m.counter_vec(&["profile_version", "result", "error_code"]);
+        let sorafs_gateway_proof_duration_ms = m.bucket_histogram_vec(
+            vec![
                 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0,
-            ]),
+            ],
             &["profile_version", "result", "error_code"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_chunk_range_requests_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_chunk_range_requests_total",
-                "SoraFS chunk-range requests grouped by endpoint and status",
-            ),
-            &["endpoint", "status"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_chunk_range_bytes_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_chunk_range_bytes_total",
-                "Total bytes served by SoraFS chunk-range endpoints",
-            ),
-            &["endpoint"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_provider_range_capability_total = IntGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_provider_range_capability_total",
-                "Providers advertising SoraFS range capability grouped by feature",
-            ),
-            &["feature"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_routing_authority_cache_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_routing_authority_cache_total",
-                "SoraFS committed routing-authority cache events grouped by outcome",
-            ),
-            &["outcome"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_range_fetch_throttle_events_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_range_fetch_throttle_events_total",
-                "SoraFS range fetch throttle events grouped by reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_range_fetch_concurrency_current = IntGauge::with_opts(Opts::new(
-            "torii_sorafs_range_fetch_concurrency_current",
-            "Active SoraFS range fetch streams guarded by stream tokens",
-        ))
-        .expect("Infallible");
-        let torii_sorafs_proof_stream_inflight = IntGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_proof_stream_inflight",
-                "Active SoraFS proof streams grouped by proof kind",
-            ),
-            &["kind"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_proof_stream_events_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_proof_stream_events_total",
-                "SoraFS proof stream outcomes grouped by kind, result, and reason",
-            ),
-            &["kind", "result", "reason"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_proof_stream_latency_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "torii_sorafs_proof_stream_latency_ms",
-                "Latency in milliseconds for SoraFS proof stream items",
-            )
-            .buckets(vec![
+        );
+        let torii_sorafs_chunk_range_requests_total = m.counter_vec(&["endpoint", "status"]);
+        let torii_sorafs_chunk_range_bytes_total = m.counter_vec(&["endpoint"]);
+        let torii_sorafs_provider_range_capability_total = m.signed_gauge_vec(&["feature"]);
+        let torii_sorafs_routing_authority_cache_total = m.counter_vec(&["outcome"]);
+        let torii_sorafs_range_fetch_throttle_events_total = m.counter_vec(&["reason"]);
+        let torii_sorafs_range_fetch_concurrency_current = m.signed_gauge();
+        let torii_sorafs_proof_stream_inflight = m.signed_gauge_vec(&["kind"]);
+        let torii_sorafs_proof_stream_events_total = m.counter_vec(&["kind", "result", "reason"]);
+        let torii_sorafs_proof_stream_latency_ms = m.bucket_histogram_vec(
+            vec![
                 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0,
-            ]),
+            ],
             &["kind"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_proof_health_alerts_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_proof_health_alerts_total",
-                "Proof-health alerts grouped by provider, trigger, and penalty outcome",
-            ),
-            &["provider_id", "trigger", "penalty"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_proof_health_pdp_failures = IntGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_proof_health_pdp_failures",
-                "PDP failures recorded on the latest proof-health alert per provider",
-            ),
-            &["provider_id"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_proof_health_potr_breaches = IntGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_proof_health_potr_breaches",
-                "PoTR breaches recorded on the latest proof-health alert per provider",
-            ),
-            &["provider_id"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_proof_health_penalty_nano = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_proof_health_penalty_nano",
-                "Penalty amount applied (nano-XOR) on the latest proof-health alert per provider",
-            ),
-            &["provider_id"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_proof_health_window_end_epoch = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_proof_health_window_end_epoch",
-                "Telemetry window end epoch recorded on the latest proof-health alert per provider",
-            ),
-            &["provider_id"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_proof_health_cooldown = IntGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_proof_health_cooldown",
-                "Cooldown flag captured on the latest proof-health alert per provider (0 = inactive, 1 = active)",
-            ),
-            &["provider_id"],
-        )
-        .expect("Infallible");
-        register_guarded(&registry, &sorafs_gateway_active);
-        register_guarded(&registry, &sorafs_gateway_responses_total);
-        register_guarded(&registry, &sorafs_gateway_ttfb_ms);
-        register_guarded(&registry, &sorafs_gateway_proof_verifications_total);
-        register_guarded(&registry, &sorafs_gateway_proof_duration_ms);
-        register_guarded(&registry, &torii_sorafs_chunk_range_requests_total);
-        register_guarded(&registry, &torii_sorafs_chunk_range_bytes_total);
-        register_guarded(&registry, &torii_sorafs_provider_range_capability_total);
-        register_guarded(&registry, &torii_sorafs_routing_authority_cache_total);
-        register_guarded(&registry, &torii_sorafs_range_fetch_throttle_events_total);
-        register_guarded(&registry, &torii_sorafs_range_fetch_concurrency_current);
-        register_guarded(&registry, &torii_sorafs_proof_stream_inflight);
-        register_guarded(&registry, &torii_sorafs_proof_stream_events_total);
-        register_guarded(&registry, &torii_sorafs_proof_stream_latency_ms);
-        register_guarded(&registry, &torii_sorafs_proof_health_alerts_total);
-        register_guarded(&registry, &torii_sorafs_proof_health_pdp_failures);
-        register_guarded(&registry, &torii_sorafs_proof_health_potr_breaches);
-        register_guarded(&registry, &torii_sorafs_proof_health_penalty_nano);
-        register_guarded(&registry, &torii_sorafs_proof_health_window_end_epoch);
-        register_guarded(&registry, &torii_sorafs_proof_health_cooldown);
-        let torii_sorafs_gar_violations_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_gar_violations_total",
-                "GAR policy violations grouped by reason and detail",
-            ),
-            &["reason", "detail"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_gateway_refusals_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_gateway_refusals_total",
-                "Gateway refusals grouped by reason, profile, provider, and scope",
-            ),
-            &["reason", "profile", "provider_id", "scope"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_gateway_fixture_info = IntGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_gateway_fixture_info",
-                "Canonical SoraFS gateway fixture metadata (value = release timestamp)",
-            ),
-            &["version", "profile", "fixtures_digest"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_registry_manifests_total = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_registry_manifests_total",
-                "SoraFS pin registry manifests grouped by status",
-            ),
-            &["status"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_registry_aliases_total = GenericGauge::new(
-            "torii_sorafs_registry_aliases_total",
-            "Total manifest aliases recorded in the SoraFS pin registry",
-        )
-        .expect("Infallible");
-        let torii_sorafs_alias_cache_refresh_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_alias_cache_refresh_total",
-                "Alias cache refresh outcomes grouped by result and reason",
-            ),
-            &["result", "reason"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_alias_cache_age_seconds = Histogram::with_opts(
-            HistogramOpts::new(
-                "torii_sorafs_alias_cache_age_seconds",
-                "Observed age of alias proofs when served (seconds)",
-            )
-            .buckets(vec![
+        );
+        let torii_sorafs_proof_health_alerts_total =
+            m.counter_vec(&["provider_id", "trigger", "penalty"]);
+        let torii_sorafs_proof_health_pdp_failures = m.signed_gauge_vec(&["provider_id"]);
+        let torii_sorafs_proof_health_potr_breaches = m.signed_gauge_vec(&["provider_id"]);
+        let torii_sorafs_proof_health_penalty_nano = m.gauge_vec(&["provider_id"]);
+        let torii_sorafs_proof_health_window_end_epoch = m.gauge_vec(&["provider_id"]);
+        let torii_sorafs_proof_health_cooldown = m.signed_gauge_vec(&["provider_id"]);
+        let torii_sorafs_gar_violations_total = m.counter_vec(&["reason", "detail"]);
+        let torii_sorafs_gateway_refusals_total =
+            m.counter_vec(&["reason", "profile", "provider_id", "scope"]);
+        let torii_sorafs_gateway_fixture_info =
+            m.signed_gauge_vec(&["version", "profile", "fixtures_digest"]);
+        let torii_sorafs_registry_manifests_total = m.gauge_vec(&["status"]);
+        let torii_sorafs_registry_aliases_total = m.gauge();
+        let torii_sorafs_alias_cache_refresh_total = int_counter_vec(&d, &["result", "reason"]);
+        let torii_sorafs_alias_cache_age_seconds = histogram(
+            &d,
+            vec![
                 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1_200.0, 1_800.0, 3_600.0, 7_200.0,
-            ]),
-        )
-        .expect("Infallible");
-        let torii_sorafs_tls_cert_expiry_seconds = Gauge::with_opts(Opts::new(
-            "torii_sorafs_tls_cert_expiry_seconds",
-            "Seconds remaining until the active gateway TLS certificate expires",
-        ))
-        .expect("Infallible");
-        let torii_sorafs_tls_renewal_total = IntCounterVec::new(
-            Opts::new(
-                "torii_sorafs_tls_renewal_total",
-                "Gateway TLS renewal attempts grouped by outcome",
-            ),
-            &["result"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_tls_ech_enabled = IntGauge::with_opts(Opts::new(
-            "torii_sorafs_tls_ech_enabled",
-            "Whether ECH is enabled for the gateway (0 disabled, 1 enabled)",
-        ))
-        .expect("Infallible");
-        let torii_sorafs_gateway_fixture_version = IntGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_gateway_fixture_version",
-                "Active SoraFS gateway fixture version",
-            ),
-            &["version"],
-        )
-        .expect("Infallible");
-        register_guarded(&registry, &torii_sorafs_tls_cert_expiry_seconds);
-        register_guarded(&registry, &torii_sorafs_tls_renewal_total);
-        register_guarded(&registry, &torii_sorafs_tls_ech_enabled);
-        register_guarded(&registry, &torii_sorafs_gateway_fixture_version);
-        register_guarded(&registry, &torii_sorafs_gateway_fixture_info);
-        register_guarded(&registry, &torii_sorafs_gar_violations_total);
-        register_guarded(&registry, &torii_sorafs_gateway_refusals_total);
-        let torii_sorafs_registry_orders_total = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_registry_orders_total",
-                "SoraFS replication orders grouped by status",
-            ),
-            &["status"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_replication_sla_total = GenericGaugeVec::new(
-            Opts::new(
-                "torii_sorafs_replication_sla_total",
-                "SoraFS replication SLA outcomes (met, missed, pending)",
-            ),
-            &["outcome"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_replication_backlog_total = GenericGauge::new(
-            "torii_sorafs_replication_backlog_total",
-            "Outstanding SoraFS replication backlog (pending orders)",
-        )
-        .expect("Infallible");
-        let torii_sorafs_replication_completion_latency_epochs = GaugeVec::new(
-            Opts::new(
-                "torii_sorafs_replication_completion_latency_epochs",
-                "Completion latency aggregates for SoraFS replication orders (epochs)",
-            ),
-            &["stat"],
-        )
-        .expect("Infallible");
-        let torii_sorafs_replication_deadline_slack_epochs = GaugeVec::new(
-            Opts::new(
-                "torii_sorafs_replication_deadline_slack_epochs",
-                "Deadline slack aggregates for pending SoraFS replication orders (epochs)",
-            ),
-            &["stat"],
-        )
-        .expect("Infallible");
-        register_guarded(&registry, &torii_sorafs_registry_manifests_total);
-        register_guarded(&registry, &torii_sorafs_registry_aliases_total);
-        register_guarded(&registry, &torii_sorafs_registry_orders_total);
-        register_guarded(&registry, &torii_sorafs_replication_sla_total);
-        register_guarded(&registry, &torii_sorafs_replication_backlog_total);
+            ],
+        );
+        let torii_sorafs_tls_cert_expiry_seconds = m.float_gauge();
+        let torii_sorafs_tls_renewal_total = m.counter_vec(&["result"]);
+        let torii_sorafs_tls_ech_enabled = m.signed_gauge();
+        let torii_sorafs_gateway_fixture_version = m.signed_gauge_vec(&["version"]);
+        let torii_sorafs_registry_orders_total = m.gauge_vec(&["status"]);
+        let torii_sorafs_replication_sla_total = m.gauge_vec(&["outcome"]);
+        let torii_sorafs_replication_backlog_total = m.gauge();
+        let torii_sorafs_replication_completion_latency_epochs = gauge_vec(&d, &["stat"]);
+        let torii_sorafs_replication_deadline_slack_epochs = m.float_gauge_vec(&["stat"]);
         register_guarded(
             &registry,
             &torii_sorafs_replication_completion_latency_epochs,
         );
-        register_guarded(&registry, &torii_sorafs_replication_deadline_slack_epochs);
-        let soranet_privacy_circuit_events_total = IntCounterVec::new(
-            Opts::new(
-                "soranet_privacy_circuit_events_total",
-                "Aggregated SoraNet circuit outcomes keyed by relay mode and bucket start",
-            ),
-            &["mode", "bucket_start", "kind"],
-        )
-        .expect("Infallible");
-        let soranet_privacy_ingest_reject_total = IntCounterVec::new(
-            Opts::new(
-                "soranet_privacy_ingest_reject_total",
-                "Rejected SoraNet privacy ingest attempts grouped by endpoint/reason",
-            ),
-            &["endpoint", "reason"],
-        )
-        .expect("Infallible");
-        let soranet_privacy_pow_rejects_total = IntCounterVec::new(
-            Opts::new(
-                "soranet_privacy_pow_rejects_total",
-                "PoW validation failures grouped by relay mode, bucket start, and reason",
-            ),
-            &["mode", "bucket_start", "reason"],
-        )
-        .expect("Infallible");
-        let soranet_pow_revocation_store_total = IntCounterVec::new(
-            Opts::new(
-                "soranet_pow_revocation_store_total",
-                "SoraNet PoW revocation store fallbacks grouped by reason",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let soranet_privacy_throttles_total = IntCounterVec::new(
-            Opts::new(
-                "soranet_privacy_throttles_total",
-                "Aggregated SoraNet throttling events keyed by relay mode and bucket start",
-            ),
-            &["mode", "bucket_start", "scope"],
-        )
-        .expect("Infallible");
-        let soranet_privacy_verified_bytes_total = IntCounterVec::new(
-            Opts::new(
-                "soranet_privacy_verified_bytes_total",
-                "Aggregated verified byte totals emitted per relay mode and bucket start",
-            ),
-            &["mode", "bucket_start"],
-        )
-        .expect("Infallible");
-        let soranet_privacy_active_circuits_avg = GaugeVec::new(
-            Opts::new(
-                "soranet_privacy_active_circuits_avg",
-                "Average concurrent SoraNet circuits per bucket",
-            ),
-            &["mode", "bucket_start"],
-        )
-        .expect("Infallible");
-        let soranet_privacy_active_circuits_max = GaugeVec::new(
-            Opts::new(
-                "soranet_privacy_active_circuits_max",
-                "Maximum concurrent SoraNet circuits per bucket",
-            ),
-            &["mode", "bucket_start"],
-        )
-        .expect("Infallible");
-        let soranet_privacy_open_buckets = GaugeVec::new(
-            Opts::new(
-                "soranet_privacy_open_buckets",
-                "Open SoraNet privacy buckets still accumulating contributors",
-            ),
-            &["mode"],
-        )
-        .expect("Infallible");
-        let soranet_privacy_pending_collectors = GaugeVec::new(
-            Opts::new(
-                "soranet_privacy_pending_collectors",
-                "Pending SoraNet privacy collector share accumulators per mode",
-            ),
-            &["mode"],
-        )
-        .expect("Infallible");
-        let soranet_privacy_snapshot_suppressed = GaugeVec::new(
-            Opts::new(
-                "soranet_privacy_snapshot_suppressed",
-                "Suppressed SoraNet privacy buckets observed in the latest drain (per reason)",
-            ),
-            &["reason"],
-        )
-        .expect("Infallible");
-        let soranet_privacy_snapshot_suppressed_by_mode = GaugeVec::new(
-            Opts::new(
-                "soranet_privacy_snapshot_suppressed_by_mode",
-                "Suppressed SoraNet privacy buckets observed in the latest drain (per mode and reason)",
-            ),
-            &["mode", "reason"],
-        )
-        .expect("Infallible");
-        let soranet_privacy_snapshot_drained = IntGauge::new(
-            "soranet_privacy_snapshot_drained",
-            "Buckets drained during the latest privacy collector flush",
-        )
-        .expect("Infallible");
-        let soranet_privacy_snapshot_suppression_ratio = Gauge::new(
-            "soranet_privacy_snapshot_suppression_ratio",
-            "Ratio of suppressed to drained buckets observed in the latest privacy flush",
-        )
-        .expect("Infallible");
-        let soranet_privacy_evicted_buckets_total = IntCounter::new(
-            "soranet_privacy_evicted_buckets_total",
-            "Completed SoraNet privacy buckets evicted due to retention limits",
-        )
-        .expect("Infallible");
-        let soranet_privacy_bucket_suppressed = GaugeVec::new(
-            Opts::new(
-                "soranet_privacy_bucket_suppressed",
-                "Buckets withheld due to insufficient contributors",
-            ),
-            &["mode", "bucket_start"],
-        )
-        .expect("Infallible");
-        let soranet_privacy_suppression_total = IntCounterVec::new(
-            Opts::new(
-                "soranet_privacy_suppression_total",
-                "Suppressed bucket counts grouped by mode and reason",
-            ),
-            &["mode", "reason"],
-        )
-        .expect("Infallible");
-        let soranet_privacy_rtt_millis = GaugeVec::new(
-            Opts::new(
-                "soranet_privacy_rtt_millis",
-                "SoraNet RTT percentile estimates per bucket",
-            ),
-            &["mode", "bucket_start", "percentile"],
-        )
-        .expect("Infallible");
-        let soranet_privacy_gar_reports_total = IntCounterVec::new(
-            Opts::new(
-                "soranet_privacy_gar_reports_total",
-                "Aggregated SoraNet GAR abuse reports keyed by hashed category",
-            ),
-            &["mode", "bucket_start", "category_hash"],
-        )
-        .expect("Infallible");
-        let soranet_privacy_last_poll_unixtime = IntGauge::new(
-            "soranet_privacy_last_poll_unixtime",
-            "Unix timestamp of the last successful SoraNet privacy poll",
-        )
-        .expect("Infallible");
-        let soranet_privacy_poll_errors_total = IntCounterVec::new(
-            Opts::new(
-                "soranet_privacy_poll_errors_total",
-                "Privacy polling failures grouped by provider alias",
-            ),
-            &["provider"],
-        )
-        .expect("Infallible");
-        let soranet_privacy_collector_enabled = IntGauge::new(
-            "soranet_privacy_collector_enabled",
-            "Flag indicating whether the privacy collector is active (1) or disabled (0)",
-        )
-        .expect("Infallible");
-        let sorafs_orchestrator_active_fetches = IntGaugeVec::new(
-            Opts::new(
-                "sorafs_orchestrator_active_fetches",
-                "Active multi-source orchestrator fetches grouped by manifest and region",
-            ),
+        let soranet_privacy_circuit_events_total = m.counter_vec(&["mode", "bucket_start", "kind"]);
+        let soranet_privacy_ingest_reject_total = m.counter_vec(&["endpoint", "reason"]);
+        let soranet_privacy_pow_rejects_total = m.counter_vec(&["mode", "bucket_start", "reason"]);
+        let soranet_pow_revocation_store_total = m.counter_vec(&["reason"]);
+        let soranet_privacy_throttles_total = m.counter_vec(&["mode", "bucket_start", "scope"]);
+        let soranet_privacy_verified_bytes_total = m.counter_vec(&["mode", "bucket_start"]);
+        let soranet_privacy_active_circuits_avg = m.float_gauge_vec(&["mode", "bucket_start"]);
+        let soranet_privacy_active_circuits_max = m.float_gauge_vec(&["mode", "bucket_start"]);
+        let soranet_privacy_open_buckets = m.float_gauge_vec(&["mode"]);
+        let soranet_privacy_pending_collectors = m.float_gauge_vec(&["mode"]);
+        let soranet_privacy_snapshot_suppressed = m.float_gauge_vec(&["reason"]);
+        let soranet_privacy_snapshot_suppressed_by_mode = m.float_gauge_vec(&["mode", "reason"]);
+        let soranet_privacy_snapshot_drained = m.signed_gauge();
+        let soranet_privacy_snapshot_suppression_ratio = m.float_gauge();
+        let soranet_privacy_evicted_buckets_total = m.counter();
+        let soranet_privacy_bucket_suppressed = m.float_gauge_vec(&["mode", "bucket_start"]);
+        let soranet_privacy_suppression_total = m.counter_vec(&["mode", "reason"]);
+        let soranet_privacy_rtt_millis = m.float_gauge_vec(&["mode", "bucket_start", "percentile"]);
+        let soranet_privacy_gar_reports_total =
+            m.counter_vec(&["mode", "bucket_start", "category_hash"]);
+        let soranet_privacy_last_poll_unixtime = m.signed_gauge();
+        let soranet_privacy_poll_errors_total = m.counter_vec(&["provider"]);
+        let soranet_privacy_collector_enabled = m.signed_gauge();
+        let sorafs_orchestrator_active_fetches = m.signed_gauge_vec(&["manifest_id", "region"]);
+        let sorafs_orchestrator_fetch_duration_ms = m.bucket_histogram_vec(
+            prometheus::exponential_buckets(10.0, 1.8, 12).expect("valid buckets"),
             &["manifest_id", "region"],
-        )
-        .expect("Infallible");
-        let sorafs_orchestrator_fetch_duration_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "sorafs_orchestrator_fetch_duration_ms",
-                "Multi-source orchestrator fetch duration (milliseconds)",
-            )
-            .buckets(prometheus::exponential_buckets(10.0, 1.8, 12).expect("valid buckets")),
-            &["manifest_id", "region"],
-        )
-        .expect("Infallible");
-        let sorafs_orchestrator_fetch_failures_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_orchestrator_fetch_failures_total",
-                "Multi-source orchestrator fetch failures grouped by manifest, region, and reason",
-            ),
-            &["manifest_id", "region", "reason"],
-        )
-        .expect("Infallible");
-        let sorafs_orchestrator_retries_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_orchestrator_retries_total",
-                "Multi-source orchestrator retries grouped by manifest, provider, and reason",
-            ),
-            &["manifest_id", "provider_id", "reason"],
-        )
-        .expect("Infallible");
-        let sorafs_orchestrator_provider_failures_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_orchestrator_provider_failures_total",
-                "Multi-source orchestrator provider failures grouped by manifest, provider, and reason",
-            ),
-            &["manifest_id", "provider_id", "reason"],
-        )
-        .expect("Infallible");
-        let sorafs_orchestrator_chunk_latency_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "sorafs_orchestrator_chunk_latency_ms",
-                "Latency per chunk fetch served by the orchestrator (milliseconds)",
-            )
-            .buckets(prometheus::exponential_buckets(5.0, 1.7, 16).expect("valid buckets")),
+        );
+        let sorafs_orchestrator_fetch_failures_total =
+            m.counter_vec(&["manifest_id", "region", "reason"]);
+        let sorafs_orchestrator_retries_total =
+            m.counter_vec(&["manifest_id", "provider_id", "reason"]);
+        let sorafs_orchestrator_provider_failures_total =
+            m.counter_vec(&["manifest_id", "provider_id", "reason"]);
+        let sorafs_orchestrator_chunk_latency_ms = m.bucket_histogram_vec(
+            prometheus::exponential_buckets(5.0, 1.7, 16).expect("valid buckets"),
             &["manifest_id", "provider_id"],
-        )
-        .expect("Infallible");
-        let sorafs_orchestrator_bytes_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_orchestrator_bytes_total",
-                "Total bytes delivered by the orchestrator grouped by manifest and provider",
-            ),
-            &["manifest_id", "provider_id"],
-        )
-        .expect("Infallible");
-        let sorafs_orchestrator_stalls_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_orchestrator_stalls_total",
-                "Count of orchestrator chunks exceeding the configured latency cap",
-            ),
-            &["manifest_id", "provider_id"],
-        )
-        .expect("Infallible");
-        let sorafs_orchestrator_transport_events_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_orchestrator_transport_events_total",
-                "Transport events emitted by the orchestrator grouped by region, protocol, event, and reason",
-            ),
-            &["region", "protocol", "event", "reason"],
-        )
-        .expect("Infallible");
-        let sorafs_orchestrator_policy_events_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_orchestrator_policy_events_total",
-                "SoraFS anonymity policy outcomes grouped by region, stage, outcome, and reason",
-            ),
-            &["region", "stage", "outcome", "reason"],
-        )
-        .expect("Infallible");
-        let sorafs_orchestrator_pq_ratio = HistogramVec::new(
-            HistogramOpts::new(
-                "sorafs_orchestrator_pq_ratio",
-                "Distribution of PQ-capable relay selection ratios per region and stage",
-            )
-            .buckets(vec![0.0, 0.25, 0.5, 0.66, 0.75, 1.0]),
+        );
+        let sorafs_orchestrator_bytes_total = m.counter_vec(&["manifest_id", "provider_id"]);
+        let sorafs_orchestrator_stalls_total = m.counter_vec(&["manifest_id", "provider_id"]);
+        let sorafs_orchestrator_transport_events_total =
+            m.counter_vec(&["region", "protocol", "event", "reason"]);
+        let sorafs_orchestrator_policy_events_total =
+            m.counter_vec(&["region", "stage", "outcome", "reason"]);
+        let sorafs_orchestrator_pq_ratio =
+            m.bucket_histogram_vec(vec![0.0, 0.25, 0.5, 0.66, 0.75, 1.0], &["region", "stage"]);
+        let sorafs_orchestrator_pq_candidate_ratio =
+            m.bucket_histogram_vec(vec![0.0, 0.25, 0.5, 0.75, 1.0], &["region", "stage"]);
+        let sorafs_orchestrator_pq_deficit_ratio =
+            m.bucket_histogram_vec(vec![0.0, 0.1, 0.25, 0.5, 0.75, 1.0], &["region", "stage"]);
+        let sorafs_orchestrator_classical_ratio =
+            m.bucket_histogram_vec(vec![0.0, 0.25, 0.5, 0.75, 1.0], &["region", "stage"]);
+        let sorafs_orchestrator_classical_selected = m.bucket_histogram_vec(
+            vec![0.0, 1.0, 2.0, 3.0, 4.0, 8.0, 16.0],
             &["region", "stage"],
-        )
-        .expect("Infallible");
-        let sorafs_orchestrator_pq_candidate_ratio = HistogramVec::new(
-            HistogramOpts::new(
-                "sorafs_orchestrator_pq_candidate_ratio",
-                "Distribution of PQ-capable relay supply ratios per region and stage",
-            )
-            .buckets(vec![0.0, 0.25, 0.5, 0.75, 1.0]),
-            &["region", "stage"],
-        )
-        .expect("Infallible");
-        let sorafs_orchestrator_pq_deficit_ratio = HistogramVec::new(
-            HistogramOpts::new(
-                "sorafs_orchestrator_pq_deficit_ratio",
-                "Distribution of PQ policy shortfall ratios per region and stage",
-            )
-            .buckets(vec![0.0, 0.1, 0.25, 0.5, 0.75, 1.0]),
-            &["region", "stage"],
-        )
-        .expect("Infallible");
-        let sorafs_orchestrator_classical_ratio = HistogramVec::new(
-            HistogramOpts::new(
-                "sorafs_orchestrator_classical_ratio",
-                "Distribution of classical relay selection ratios per region and stage",
-            )
-            .buckets(vec![0.0, 0.25, 0.5, 0.75, 1.0]),
-            &["region", "stage"],
-        )
-        .expect("Infallible");
-        let sorafs_orchestrator_classical_selected = HistogramVec::new(
-            HistogramOpts::new(
-                "sorafs_orchestrator_classical_selected",
-                "Distribution of classical relay counts selected per region and stage",
-            )
-            .buckets(vec![0.0, 1.0, 2.0, 3.0, 4.0, 8.0, 16.0]),
-            &["region", "stage"],
-        )
-        .expect("Infallible");
-        let torii_da_rent_gib_months_total = IntCounterVec::new(
-            Opts::new(
-                "torii_da_rent_gib_months_total",
-                "Aggregate GiB-month usage quoted by DA ingest grouped by cluster and storage class",
-            ),
-            &["cluster", "storage_class"],
-        )
-        .expect("Infallible");
-        let torii_da_rent_base_micro_total = CounterVec::new(
-            Opts::new(
-                "torii_da_rent_base_micro_total",
-                "Aggregate base rent (micro XOR) quoted by DA ingest grouped by cluster and storage class",
-            ),
-            &["cluster", "storage_class"],
-        )
-        .expect("Infallible");
-        let torii_da_protocol_reserve_micro_total = CounterVec::new(
-            Opts::new(
-                "torii_da_protocol_reserve_micro_total",
-                "Aggregate protocol reserve (micro XOR) quoted by DA ingest grouped by cluster and storage class",
-            ),
-            &["cluster", "storage_class"],
-        )
-        .expect("Infallible");
-        let torii_da_provider_reward_micro_total = CounterVec::new(
-            Opts::new(
-                "torii_da_provider_reward_micro_total",
-                "Aggregate provider rewards (micro XOR) quoted by DA ingest grouped by cluster and storage class",
-            ),
-            &["cluster", "storage_class"],
-        )
-        .expect("Infallible");
-        let torii_da_pdp_bonus_micro_total = CounterVec::new(
-            Opts::new(
-                "torii_da_pdp_bonus_micro_total",
-                "Aggregate PDP bonuses (micro XOR) quoted by DA ingest grouped by cluster and storage class",
-            ),
-            &["cluster", "storage_class"],
-        )
-        .expect("Infallible");
-        let torii_da_potr_bonus_micro_total = CounterVec::new(
-            Opts::new(
-                "torii_da_potr_bonus_micro_total",
-                "Aggregate PoTR bonuses (micro XOR) quoted by DA ingest grouped by cluster and storage class",
-            ),
-            &["cluster", "storage_class"],
-        )
-        .expect("Infallible");
-        let torii_da_receipts_total = IntCounterVec::new(
-            Opts::new(
-                "torii_da_receipts_total",
-                "DA receipt ingest outcomes grouped by bounded outcome and lane labels",
-            ),
-            &["outcome", "lane"],
-        )
-        .expect("Infallible");
-        let torii_da_receipt_epoch = GenericGaugeVec::new(
-            Opts::new(
-                "torii_da_receipt_epoch",
-                "Current DA receipt epoch observed per lane",
-            ),
-            &["lane"],
-        )
-        .expect("Infallible");
-        let torii_da_receipt_highest_sequence = GenericGaugeVec::new(
-            Opts::new(
-                "torii_da_receipt_highest_sequence",
-                "Highest DA receipt sequence observed in the current epoch per lane",
-            ),
-            &["lane"],
-        )
-        .expect("Infallible");
-        let torii_da_chunking_seconds = Histogram::with_opts(
-            HistogramOpts::new(
-                "torii_da_chunking_seconds",
-                "DA chunking and erasure coding duration (seconds)",
-            )
-            .buckets(vec![
-                0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
-            ]),
-        )
-        .expect("Infallible");
-        let torii_da_spool_batches_total = IntCounterVec::new(
-            Opts::new(
-                "torii_da_spool_batches_total",
-                "DA spool worker batch outcomes",
-            ),
-            &["outcome"],
-        )
-        .expect("Infallible");
-        let torii_da_spool_artifacts_total = IntCounterVec::new(
-            Opts::new(
-                "torii_da_spool_artifacts_total",
-                "DA spool worker artifact outcomes by artifact kind",
-            ),
-            &["kind", "outcome"],
-        )
-        .expect("Infallible");
-        let torii_da_spool_queue_depth = GenericGauge::new(
-            "torii_da_spool_queue_depth",
-            "Current number of DA spool batches waiting for disk persistence",
-        )
-        .expect("Infallible");
-        let torii_da_spool_batch_write_ms = Histogram::with_opts(
-            HistogramOpts::new(
-                "torii_da_spool_batch_write_ms",
-                "DA spool worker batch disk-write duration in milliseconds",
-            )
-            .buckets(vec![
-                0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1_000.0,
-            ]),
-        )
-        .expect("Infallible");
-        let da_shard_cursor_events_total = IntCounterVec::new(
-            Opts::new(
-                "da_shard_cursor_events_total",
-                "DA shard cursor events grouped by outcome, lane, and shard",
-            ),
-            &["event", "lane", "shard"],
-        )
-        .expect("Infallible");
-        let da_shard_cursor_height = IntGaugeVec::new(
-            Opts::new(
-                "da_shard_cursor_height",
-                "Latest block height recorded per DA shard cursor entry",
-            ),
-            &["lane", "shard"],
-        )
-        .expect("Infallible");
-        let da_shard_cursor_lag_blocks = IntGaugeVec::new(
-            Opts::new(
-                "da_shard_cursor_lag_blocks",
-                "Lag in blocks between the validated height and the last DA shard cursor advance",
-            ),
-            &["lane", "shard"],
-        )
-        .expect("Infallible");
-        let taikai_ingest_segment_latency_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "taikai_ingest_segment_latency_ms",
-                "Encoder-to-ingest latency per Taikai stream (milliseconds)",
-            )
-            .buckets(vec![
+        );
+        let torii_da_rent_gib_months_total = m.counter_vec(&["cluster", "storage_class"]);
+        let torii_da_rent_base_micro_total = m.float_counter_vec(&["cluster", "storage_class"]);
+        let torii_da_protocol_reserve_micro_total =
+            m.float_counter_vec(&["cluster", "storage_class"]);
+        let torii_da_provider_reward_micro_total =
+            m.float_counter_vec(&["cluster", "storage_class"]);
+        let torii_da_pdp_bonus_micro_total = m.float_counter_vec(&["cluster", "storage_class"]);
+        let torii_da_potr_bonus_micro_total = m.float_counter_vec(&["cluster", "storage_class"]);
+        let torii_da_receipts_total = m.counter_vec(&["outcome", "lane"]);
+        let torii_da_receipt_epoch = m.gauge_vec(&["lane"]);
+        let torii_da_receipt_highest_sequence = m.gauge_vec(&["lane"]);
+        let torii_da_chunking_seconds = m.histogram(vec![
+            0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+        ]);
+        let torii_da_spool_batches_total = m.counter_vec(&["outcome"]);
+        let torii_da_spool_artifacts_total = m.counter_vec(&["kind", "outcome"]);
+        let torii_da_spool_queue_depth = m.gauge();
+        let torii_da_spool_batch_write_ms = m.histogram(vec![
+            0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1_000.0,
+        ]);
+        let da_shard_cursor_events_total = m.counter_vec(&["event", "lane", "shard"]);
+        let da_shard_cursor_height = m.signed_gauge_vec(&["lane", "shard"]);
+        let da_shard_cursor_lag_blocks = m.signed_gauge_vec(&["lane", "shard"]);
+        let taikai_ingest_segment_latency_ms = m.bucket_histogram_vec(
+            vec![
                 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1_000.0, 2_000.0, 4_000.0,
-            ]),
+            ],
             &["cluster", "stream"],
-        )
-        .expect("Infallible");
-        let taikai_ingest_live_edge_drift_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "taikai_ingest_live_edge_drift_ms",
-                "Absolute live-edge drift per Taikai stream (milliseconds)",
-            )
-            .buckets(vec![
+        );
+        let taikai_ingest_live_edge_drift_ms = m.bucket_histogram_vec(
+            vec![
                 50.0, 100.0, 250.0, 500.0, 1_000.0, 1_500.0, 2_000.0, 3_000.0,
-            ]),
-            &["cluster", "stream"],
-        )
-        .expect("Infallible");
-        let taikai_ingest_live_edge_drift_signed_ms = GaugeVec::new(
-            Opts::new(
-                "taikai_ingest_live_edge_drift_signed_ms",
-                "Signed live-edge drift per Taikai stream (milliseconds; negative = ahead)",
-            ),
-            &["cluster", "stream"],
-        )
-        .expect("Infallible");
-        let taikai_ingest_errors_total = IntCounterVec::new(
-            Opts::new(
-                "taikai_ingest_errors_total",
-                "Taikai ingest failures grouped by reason",
-            ),
-            &["cluster", "stream", "reason"],
-        )
-        .expect("Infallible");
-        let taikai_trm_alias_rotations_total = IntCounterVec::new(
-            Opts::new(
-                "taikai_trm_alias_rotations_total",
-                "Taikai routing manifest alias rotations grouped by cluster/event/stream/alias",
-            ),
-            &[
-                "cluster",
-                "event",
-                "stream",
-                "alias_namespace",
-                "alias_name",
             ],
-        )
-        .expect("Infallible");
-        let taikai_viewer_rebuffer_events_total = IntCounterVec::new(
-            Opts::new(
-                "taikai_viewer_rebuffer_events_total",
-                "Taikai viewer rebuffer events grouped by cluster and stream",
-            ),
             &["cluster", "stream"],
-        )
-        .expect("Infallible");
-        let taikai_viewer_playback_segments_total = IntCounterVec::new(
-            Opts::new(
-                "taikai_viewer_playback_segments_total",
-                "Taikai viewer playback segments grouped by cluster and stream",
-            ),
-            &["cluster", "stream"],
-        )
-        .expect("Infallible");
-        let taikai_viewer_cek_fetch_duration_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "taikai_viewer_cek_fetch_duration_ms",
-                "CEK fetch duration per cluster and lane (milliseconds)",
-            )
-            .buckets(vec![5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0]),
+        );
+        let taikai_ingest_live_edge_drift_signed_ms = m.float_gauge_vec(&["cluster", "stream"]);
+        let taikai_ingest_errors_total = m.counter_vec(&["cluster", "stream", "reason"]);
+        let taikai_trm_alias_rotations_total = m.counter_vec(&[
+            "cluster",
+            "event",
+            "stream",
+            "alias_namespace",
+            "alias_name",
+        ]);
+        let taikai_viewer_rebuffer_events_total = m.counter_vec(&["cluster", "stream"]);
+        let taikai_viewer_playback_segments_total = m.counter_vec(&["cluster", "stream"]);
+        let taikai_viewer_cek_fetch_duration_ms = m.bucket_histogram_vec(
+            vec![5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0],
             &["cluster", "lane"],
-        )
-        .expect("Infallible");
-        let taikai_viewer_pq_circuit_health = GaugeVec::new(
-            Opts::new(
-                "taikai_viewer_pq_circuit_health",
-                "PQ circuit health percentage per cluster",
-            ),
-            &["cluster"],
-        )
-        .expect("Infallible");
-        let taikai_viewer_cek_rotation_seconds_ago = GenericGaugeVec::new(
-            Opts::new(
-                "taikai_viewer_cek_rotation_seconds_ago",
-                "Seconds since last CEK rotation per lane",
-            ),
-            &["lane"],
-        )
-        .expect("Infallible");
-        let taikai_viewer_alerts_firing_total = IntCounterVec::new(
-            Opts::new(
-                "taikai_viewer_alerts_firing_total",
-                "Counts of Taikai viewer alerts firing grouped by cluster/alert name",
-            ),
-            &["cluster", "alertname"],
-        )
-        .expect("Infallible");
-        let sorafs_taikai_cache_query_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_taikai_cache_query_total",
-                "Taikai cache query outcomes grouped by result and tier",
-            ),
-            &["result", "tier"],
-        )
-        .expect("Infallible");
-        let sorafs_taikai_cache_insert_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_taikai_cache_insert_total",
-                "Taikai cache insert events grouped by tier",
-            ),
-            &["tier"],
-        )
-        .expect("Infallible");
-        let sorafs_taikai_cache_evictions_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_taikai_cache_evictions_total",
-                "Taikai cache evictions grouped by tier and reason",
-            ),
-            &["tier", "reason"],
-        )
-        .expect("Infallible");
-        let sorafs_taikai_cache_promotions_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_taikai_cache_promotions_total",
-                "Taikai cache promotions grouped by source and target tiers",
-            ),
-            &["from_tier", "to_tier"],
-        )
-        .expect("Infallible");
-        let sorafs_taikai_cache_bytes_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_taikai_cache_bytes_total",
-                "Bytes processed by the Taikai cache grouped by event and tier",
-            ),
-            &["event", "tier"],
-        )
-        .expect("Infallible");
-        let sorafs_taikai_qos_denied_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_taikai_qos_denied_total",
-                "Taikai QoS denials grouped by class",
-            ),
-            &["class"],
-        )
-        .expect("Infallible");
-        let sorafs_taikai_queue_events_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_taikai_queue_events_total",
-                "Taikai queue events grouped by event/class",
-            ),
-            &["event", "class"],
-        )
-        .expect("Infallible");
-        let sorafs_taikai_queue_depth = IntGaugeVec::new(
-            Opts::new(
-                "sorafs_taikai_queue_depth",
-                "Current Taikai queue depth grouped by state",
-            ),
-            &["state"],
-        )
-        .expect("Infallible");
-        let sorafs_taikai_shard_failovers_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_taikai_shard_failovers_total",
-                "Taikai shard failovers grouped by preferred and selected shard",
-            ),
-            &["preferred_shard", "selected_shard"],
-        )
-        .expect("Infallible");
-        let sorafs_taikai_shard_circuits_open = IntGaugeVec::new(
-            Opts::new(
-                "sorafs_taikai_shard_circuits_open",
-                "Open circuit breakers per Taikai shard in the Taikai pull queue",
-            ),
-            &["shard"],
-        )
-        .expect("Infallible");
-        let sorafs_orchestrator_brownouts_total = IntCounterVec::new(
-            Opts::new(
-                "sorafs_orchestrator_brownouts_total",
-                "Anonymity policy brownout events grouped by region, stage, and reason",
-            ),
-            &["region", "stage", "reason"],
-        )
-        .expect("Infallible");
-        let soranet_reward_base_payout_nanos = GenericGauge::new(
-            "soranet_reward_base_payout_nanos",
-            "Configured SoraNet base payout (nano XOR) applied per epoch",
-        )
-        .expect("Infallible");
+        );
+        let taikai_viewer_pq_circuit_health = m.float_gauge_vec(&["cluster"]);
+        let taikai_viewer_cek_rotation_seconds_ago = m.gauge_vec(&["lane"]);
+        let taikai_viewer_alerts_firing_total = m.counter_vec(&["cluster", "alertname"]);
+        let sorafs_taikai_cache_query_total = m.counter_vec(&["result", "tier"]);
+        let sorafs_taikai_cache_insert_total = m.counter_vec(&["tier"]);
+        let sorafs_taikai_cache_evictions_total = m.counter_vec(&["tier", "reason"]);
+        let sorafs_taikai_cache_promotions_total = m.counter_vec(&["from_tier", "to_tier"]);
+        let sorafs_taikai_cache_bytes_total = m.counter_vec(&["event", "tier"]);
+        let sorafs_taikai_qos_denied_total = m.counter_vec(&["class"]);
+        let sorafs_taikai_queue_events_total = m.counter_vec(&["event", "class"]);
+        let sorafs_taikai_queue_depth = m.signed_gauge_vec(&["state"]);
+        let sorafs_taikai_shard_failovers_total =
+            m.counter_vec(&["preferred_shard", "selected_shard"]);
+        let sorafs_taikai_shard_circuits_open = m.signed_gauge_vec(&["shard"]);
+        let sorafs_orchestrator_brownouts_total = m.counter_vec(&["region", "stage", "reason"]);
+        let soranet_reward_base_payout_nanos = m.gauge();
         soranet_reward_base_payout_nanos.set(0);
-        let soranet_reward_events_total = IntCounterVec::new(
-            Opts::new(
-                "soranet_reward_events_total",
-                "SoraNet relay reward events grouped by relay and result",
-            ),
-            &["relay", "result"],
-        )
-        .expect("Infallible");
-        let soranet_reward_payout_nanos_total = IntCounterVec::new(
-            Opts::new(
-                "soranet_reward_payout_nanos_total",
-                "Aggregated SoraNet payout volume (nano XOR) grouped by relay and result",
-            ),
-            &["relay", "result"],
-        )
-        .expect("Infallible");
-        let soranet_reward_skips_total = IntCounterVec::new(
-            Opts::new(
-                "soranet_reward_skips_total",
-                "SoraNet relay reward skips grouped by relay and reason",
-            ),
-            &["relay", "reason"],
-        )
-        .expect("Infallible");
-        let soranet_reward_adjustment_nanos_total = IntCounterVec::new(
-            Opts::new(
-                "soranet_reward_adjustment_nanos_total",
-                "Aggregated SoraNet dispute adjustments (nano XOR) grouped by relay and kind",
-            ),
-            &["relay", "kind"],
-        )
-        .expect("Infallible");
-        let soranet_reward_disputes_total = IntCounterVec::new(
-            Opts::new(
-                "soranet_reward_disputes_total",
-                "SoraNet reward dispute lifecycle counters grouped by action",
-            ),
-            &["action"],
-        )
-        .expect("Infallible");
-        register!(
-            registry,
-            soranet_privacy_ingest_reject_total,
-            soranet_privacy_circuit_events_total,
-            soranet_privacy_pow_rejects_total,
-            soranet_pow_revocation_store_total,
-            soranet_privacy_throttles_total,
-            soranet_privacy_verified_bytes_total,
-            soranet_privacy_evicted_buckets_total,
-            soranet_privacy_suppression_total,
-            soranet_privacy_gar_reports_total,
-            soranet_privacy_poll_errors_total
+        let soranet_reward_events_total = m.counter_vec(&["relay", "result"]);
+        let soranet_reward_payout_nanos_total = m.counter_vec(&["relay", "result"]);
+        let soranet_reward_skips_total = m.counter_vec(&["relay", "reason"]);
+        let soranet_reward_adjustment_nanos_total = m.counter_vec(&["relay", "kind"]);
+        let soranet_reward_disputes_total = m.counter_vec(&["action"]);
+
+        let torii_http_requests_total = m.counter_vec(&[
+            "route_id",
+            "route_template",
+            "surface",
+            "representation",
+            "error_code",
+            "content_type",
+            "method",
+            "status",
+        ]);
+        let torii_http_request_duration_seconds = m.bucket_histogram_vec(
+            prometheus::exponential_buckets(0.005, 2.0, 13).expect("inputs are valid"),
+            &[
+                "route_id",
+                "route_template",
+                "surface",
+                "representation",
+                "content_type",
+                "method",
+            ],
         );
-        register_guarded(&registry, &soranet_privacy_last_poll_unixtime);
-        register_guarded(&registry, &soranet_privacy_active_circuits_avg);
-        register_guarded(&registry, &soranet_privacy_active_circuits_max);
-        register_guarded(&registry, &soranet_privacy_open_buckets);
-        register_guarded(&registry, &soranet_privacy_pending_collectors);
-        register_guarded(&registry, &soranet_privacy_snapshot_suppressed);
-        register_guarded(&registry, &soranet_privacy_snapshot_suppressed_by_mode);
-        register_guarded(&registry, &soranet_privacy_snapshot_drained);
-        register_guarded(&registry, &soranet_privacy_snapshot_suppression_ratio);
-        register_guarded(&registry, &soranet_privacy_bucket_suppressed);
-        register_guarded(&registry, &soranet_privacy_rtt_millis);
-        register_guarded(&registry, &soranet_privacy_collector_enabled);
-        register_guarded(&registry, &sorafs_orchestrator_active_fetches);
-        register_guarded(&registry, &sorafs_orchestrator_fetch_duration_ms);
-        register_guarded(&registry, &sorafs_orchestrator_fetch_failures_total);
-        register_guarded(&registry, &sorafs_orchestrator_retries_total);
-        register_guarded(&registry, &sorafs_orchestrator_provider_failures_total);
-        register_guarded(&registry, &sorafs_orchestrator_chunk_latency_ms);
-        register_guarded(&registry, &sorafs_orchestrator_bytes_total);
-        register_guarded(&registry, &sorafs_orchestrator_stalls_total);
-        register_guarded(&registry, &sorafs_orchestrator_transport_events_total);
-        register_guarded(&registry, &sorafs_orchestrator_policy_events_total);
-        register_guarded(&registry, &sorafs_orchestrator_pq_ratio);
-        register_guarded(&registry, &sorafs_orchestrator_pq_candidate_ratio);
-        register_guarded(&registry, &sorafs_orchestrator_pq_deficit_ratio);
-        register_guarded(&registry, &sorafs_orchestrator_classical_ratio);
-        register_guarded(&registry, &sorafs_orchestrator_classical_selected);
-        register_guarded(&registry, &torii_da_rent_gib_months_total);
-        register_guarded(&registry, &torii_da_rent_base_micro_total);
-        register_guarded(&registry, &torii_da_protocol_reserve_micro_total);
-        register_guarded(&registry, &torii_da_provider_reward_micro_total);
-        register_guarded(&registry, &torii_da_pdp_bonus_micro_total);
-        register_guarded(&registry, &torii_da_potr_bonus_micro_total);
-        register_guarded(&registry, &torii_da_receipts_total);
-        register_guarded(&registry, &torii_da_receipt_epoch);
-        register_guarded(&registry, &torii_da_receipt_highest_sequence);
-        register_guarded(&registry, &torii_da_chunking_seconds);
-        register_guarded(&registry, &torii_da_spool_batches_total);
-        register_guarded(&registry, &torii_da_spool_artifacts_total);
-        register_guarded(&registry, &torii_da_spool_queue_depth);
-        register_guarded(&registry, &torii_da_spool_batch_write_ms);
-        register_guarded(&registry, &da_shard_cursor_events_total);
-        register_guarded(&registry, &da_shard_cursor_height);
-        register_guarded(&registry, &da_shard_cursor_lag_blocks);
-        register!(
-            registry,
-            subscription_billing_attempts_total,
-            subscription_billing_outcomes_total,
-            social_events_total,
-            social_budget_spent,
-            social_campaign_spent,
-            social_campaign_cap,
-            social_campaign_remaining,
-            social_campaign_active,
-            social_halted,
-            social_rejections_total,
-            multisig_direct_sign_reject_total,
-            social_open_escrows
+        let torii_http_request_bytes_total = m.counter_vec(&[
+            "route_id",
+            "route_template",
+            "surface",
+            "representation",
+            "content_type",
+            "method",
+        ]);
+        let torii_http_response_bytes_total = m.counter_vec(&[
+            "route_id",
+            "route_template",
+            "surface",
+            "representation",
+            "error_code",
+            "content_type",
+            "method",
+            "status",
+        ]);
+        let torii_api_token_hits_total = m.counter_vec(&["endpoint", "token_state"]);
+        let torii_content_requests_total = m.counter_vec(&["outcome"]);
+        let torii_content_request_duration_seconds = m.bucket_histogram_vec(
+            prometheus::exponential_buckets(0.005, 2.0, 13).expect("inputs are valid"),
+            &["outcome"],
         );
-        register_guarded(&registry, &taikai_ingest_segment_latency_ms);
-        register_guarded(&registry, &taikai_ingest_live_edge_drift_ms);
-        register_guarded(&registry, &taikai_ingest_live_edge_drift_signed_ms);
-        register_guarded(&registry, &taikai_ingest_errors_total);
-        register_guarded(&registry, &taikai_trm_alias_rotations_total);
-        register_guarded(&registry, &taikai_viewer_rebuffer_events_total);
-        register_guarded(&registry, &taikai_viewer_playback_segments_total);
-        register_guarded(&registry, &taikai_viewer_cek_fetch_duration_ms);
-        register_guarded(&registry, &taikai_viewer_pq_circuit_health);
-        register_guarded(&registry, &taikai_viewer_cek_rotation_seconds_ago);
-        register_guarded(&registry, &taikai_viewer_alerts_firing_total);
-        register_guarded(&registry, &sorafs_taikai_cache_query_total);
-        register_guarded(&registry, &sorafs_taikai_cache_insert_total);
-        register_guarded(&registry, &sorafs_taikai_cache_evictions_total);
-        register_guarded(&registry, &sorafs_taikai_cache_promotions_total);
-        register_guarded(&registry, &sorafs_taikai_cache_bytes_total);
-        register_guarded(&registry, &sorafs_taikai_qos_denied_total);
-        register_guarded(&registry, &sorafs_taikai_queue_events_total);
-        register_guarded(&registry, &sorafs_taikai_queue_depth);
-        register_guarded(&registry, &sorafs_taikai_shard_failovers_total);
-        register_guarded(&registry, &sorafs_taikai_shard_circuits_open);
-        register_guarded(&registry, &sorafs_orchestrator_brownouts_total);
-        register_guarded(&registry, &soranet_reward_base_payout_nanos);
-        register_guarded(&registry, &soranet_reward_events_total);
-        register_guarded(&registry, &soranet_reward_payout_nanos_total);
-        register_guarded(&registry, &soranet_reward_skips_total);
-        register_guarded(&registry, &soranet_reward_adjustment_nanos_total);
-        register_guarded(&registry, &soranet_reward_disputes_total);
-        let torii_http_requests_total = IntCounterVec::new(
-            Opts::new(
-                "torii_http_requests_total",
-                "Torii HTTP requests grouped by stable route metadata, representation, method, and outcome",
-            ),
-            &[
-                "route_id",
-                "route_template",
-                "surface",
-                "representation",
-                "error_code",
-                "content_type",
-                "method",
-                "status",
-            ],
-        )
-        .expect("Infallible");
-        let torii_http_request_duration_seconds = HistogramVec::new(
-            HistogramOpts::new(
-                "torii_http_request_duration_seconds",
-                "Torii HTTP request latency (seconds) grouped by stable route metadata and representation",
-            )
-            .buckets(prometheus::exponential_buckets(0.005, 2.0, 13).expect("inputs are valid")),
-            &[
-                "route_id",
-                "route_template",
-                "surface",
-                "representation",
-                "content_type",
-                "method",
-            ],
-        )
-        .expect("Infallible");
-        let torii_http_request_bytes_total = IntCounterVec::new(
-            Opts::new(
-                "torii_http_request_bytes_total",
-                "Torii HTTP request payload size (bytes) grouped by stable route metadata and representation",
-            ),
-            &[
-                "route_id",
-                "route_template",
-                "surface",
-                "representation",
-                "content_type",
-                "method",
-            ],
-        )
-        .expect("Infallible");
-        let torii_http_response_bytes_total = IntCounterVec::new(
-            Opts::new(
-                "torii_http_response_bytes_total",
-                "Torii HTTP response payload size (bytes) grouped by stable route metadata, representation, method, and outcome",
-            ),
-            &[
-                "route_id",
-                "route_template",
-                "surface",
-                "representation",
-                "error_code",
-                "content_type",
-                "method",
-                "status",
-            ],
-        )
-        .expect("Infallible");
-        let torii_api_token_hits_total = IntCounterVec::new(
-            Opts::new(
-                "torii_api_token_hits_total",
-                "Torii API-token-gated endpoint hits grouped by endpoint and bounded token state",
-            ),
-            &["endpoint", "token_state"],
-        )
-        .expect("Infallible");
-        let torii_content_requests_total = IntCounterVec::new(
-            Opts::new(
-                "torii_content_requests_total",
-                "Content gateway requests grouped by outcome",
-            ),
-            &["outcome"],
-        )
-        .expect("Infallible");
-        let torii_content_request_duration_seconds = HistogramVec::new(
-            HistogramOpts::new(
-                "torii_content_request_duration_seconds",
-                "Content gateway latency (seconds) grouped by outcome",
-            )
-            .buckets(prometheus::exponential_buckets(0.005, 2.0, 13).expect("inputs are valid")),
-            &["outcome"],
-        )
-        .expect("Infallible");
-        let torii_content_response_bytes_total = IntCounterVec::new(
-            Opts::new(
-                "torii_content_response_bytes_total",
-                "Content gateway response payload size (bytes) grouped by outcome",
-            ),
-            &["outcome"],
-        )
-        .expect("Infallible");
-        let torii_proof_requests_total = IntCounterVec::new(
-            Opts::new(
-                "torii_proof_requests_total",
-                "Proof endpoint requests grouped by endpoint and outcome",
-            ),
+        let torii_content_response_bytes_total = m.counter_vec(&["outcome"]);
+        let torii_proof_requests_total = m.counter_vec(&["endpoint", "outcome"]);
+        let torii_proof_request_duration_seconds = m.bucket_histogram_vec(
+            prometheus::exponential_buckets(0.001, 2.0, 12).expect("inputs are valid"),
             &["endpoint", "outcome"],
-        )
-        .expect("Infallible");
-        let torii_proof_request_duration_seconds = HistogramVec::new(
-            HistogramOpts::new(
-                "torii_proof_request_duration_seconds",
-                "Proof endpoint latency (seconds) grouped by endpoint and outcome",
-            )
-            .buckets(prometheus::exponential_buckets(0.001, 2.0, 12).expect("inputs are valid")),
-            &["endpoint", "outcome"],
-        )
-        .expect("Infallible");
-        let torii_proof_response_bytes_total = IntCounterVec::new(
-            Opts::new(
-                "torii_proof_response_bytes_total",
-                "Proof endpoint response payload size (bytes) grouped by endpoint and outcome",
-            ),
-            &["endpoint", "outcome"],
-        )
-        .expect("Infallible");
-        let torii_proof_cache_hits_total = IntCounterVec::new(
-            Opts::new(
-                "torii_proof_cache_hits_total",
-                "Proof endpoint cache hits grouped by endpoint",
-            ),
-            &["endpoint"],
-        )
-        .expect("Infallible");
-        let torii_request_duration_seconds = HistogramVec::new(
-            HistogramOpts::new(
-                "torii_request_duration_seconds",
-                "Torii request latency (seconds) grouped by connection scheme",
-            )
-            .buckets(prometheus::exponential_buckets(0.005, 2.0, 13).expect("inputs are valid")),
+        );
+        let torii_proof_response_bytes_total = m.counter_vec(&["endpoint", "outcome"]);
+        let torii_proof_cache_hits_total = m.counter_vec(&["endpoint"]);
+        let torii_request_duration_seconds = m.bucket_histogram_vec(
+            prometheus::exponential_buckets(0.005, 2.0, 13).expect("inputs are valid"),
             &["scheme"],
-        )
-        .expect("Infallible");
-        let torii_request_failures_total = IntCounterVec::new(
-            Opts::new(
-                "torii_request_failures_total",
-                "Torii request failures grouped by connection scheme and status code",
-            ),
-            &["scheme", "code"],
-        )
-        .expect("Infallible");
-        let torii_explorer_requests_total = IntCounterVec::new(
-            Opts::new(
-                "torii_explorer_requests_total",
-                "Explorer endpoint requests grouped by endpoint and outcome",
-            ),
+        );
+        let torii_request_failures_total = m.counter_vec(&["scheme", "code"]);
+        let torii_explorer_requests_total = m.counter_vec(&["endpoint", "outcome"]);
+        let torii_explorer_request_duration_seconds = m.bucket_histogram_vec(
+            prometheus::exponential_buckets(0.001, 2.0, 14).expect("inputs are valid"),
             &["endpoint", "outcome"],
-        )
-        .expect("Infallible");
-        let torii_explorer_request_duration_seconds = HistogramVec::new(
-            HistogramOpts::new(
-                "torii_explorer_request_duration_seconds",
-                "Explorer endpoint latency (seconds) grouped by endpoint and outcome",
-            )
-            .buckets(prometheus::exponential_buckets(0.001, 2.0, 14).expect("inputs are valid")),
-            &["endpoint", "outcome"],
-        )
-        .expect("Infallible");
-        let torii_norito_rpc_gate_total = IntCounterVec::new(
-            Opts::new(
-                "torii_norito_rpc_gate_total",
-                "Torii Norito-RPC gate decisions grouped by rollout stage and outcome",
-            ),
-            &["stage", "outcome"],
-        )
-        .expect("Infallible");
-        let torii_address_invalid_total = IntCounterVec::new(
-            Opts::new(
-                "torii_address_invalid_total",
-                "Torii account identifier rejects grouped by endpoint and reason",
-            ),
-            &["endpoint", "reason"],
-        )
-        .expect("Infallible");
-        let torii_address_domain_total = IntCounterVec::new(
-            Opts::new(
-                "torii_address_domain_total",
-                "Torii account domain kinds grouped by endpoint and selector type",
-            ),
-            &["endpoint", "domain_kind"],
-        )
-        .expect("Infallible");
-        let torii_address_collision_total = IntCounterVec::new(
-            Opts::new(
-                "torii_address_collision_total",
-                "Torii Local-12 selector collisions grouped by endpoint and kind",
-            ),
-            &["endpoint", "kind"],
-        )
-        .expect("Infallible");
-        let torii_address_collision_domain_total = IntCounterVec::new(
-            Opts::new(
-                "torii_address_collision_domain_total",
-                "Torii Local-12 selector collisions grouped by endpoint and domain label",
-            ),
-            &["endpoint", "domain"],
-        )
-        .expect("Infallible");
-        let torii_account_literal_total = IntCounterVec::new(
-            Opts::new(
-                "torii_account_literal_total",
-                "Torii account literal selections grouped by endpoint and format",
-            ),
-            &["endpoint", "format"],
-        )
-        .expect("Infallible");
-        let torii_norito_decode_failures_total = IntCounterVec::new(
-            Opts::new(
-                "torii_norito_decode_failures_total",
-                "Torii Norito RPC decode failures grouped by payload kind and reason",
-            ),
-            &["payload_kind", "reason"],
-        )
-        .expect("Infallible");
-        register_guarded(&registry, &torii_http_requests_total);
-        register_guarded(&registry, &torii_http_request_duration_seconds);
-        register_guarded(&registry, &torii_http_request_bytes_total);
-        register_guarded(&registry, &torii_http_response_bytes_total);
-        register_guarded(&registry, &torii_api_token_hits_total);
-        register_guarded(&registry, &torii_content_requests_total);
-        register_guarded(&registry, &torii_content_request_duration_seconds);
-        register_guarded(&registry, &torii_content_response_bytes_total);
-        register_guarded(&registry, &torii_proof_requests_total);
-        register_guarded(&registry, &torii_proof_request_duration_seconds);
-        register_guarded(&registry, &torii_proof_response_bytes_total);
-        register_guarded(&registry, &torii_proof_cache_hits_total);
-        register_guarded(&registry, &torii_request_duration_seconds);
-        register_guarded(&registry, &torii_request_failures_total);
-        register_guarded(&registry, &torii_explorer_requests_total);
-        register_guarded(&registry, &torii_explorer_request_duration_seconds);
-        register_guarded(&registry, &torii_norito_rpc_gate_total);
-        register_guarded(&registry, &torii_address_invalid_total);
-        register_guarded(&registry, &torii_address_domain_total);
-        register_guarded(&registry, &torii_address_collision_total);
-        register_guarded(&registry, &torii_address_collision_domain_total);
-        register_guarded(&registry, &torii_account_literal_total);
-        register_guarded(&registry, &torii_norito_decode_failures_total);
-        register_guarded(&registry, &torii_connect_sessions_total);
-        register_guarded(&registry, &torii_connect_sessions_active);
-        register_guarded(&registry, &torii_pre_auth_reject_total);
-        register_guarded(&registry, &torii_operator_auth_total);
-        register_guarded(&registry, &torii_operator_auth_lockout_total);
-        register_guarded(&registry, &torii_signature_limit_total);
-        register_guarded(&registry, &torii_signature_limit_by_authority_total);
-        register_guarded(&registry, &torii_signature_limit_last_count);
-        register_guarded(&registry, &torii_signature_limit_max);
-        register_guarded(&registry, &torii_nts_unhealthy_reject_total);
-        register_guarded(&registry, &torii_multisig_direct_sign_reject_total);
-        let torii_proof_throttled_total = IntCounterVec::new(
-            Opts::new(
-                "torii_proof_throttled_total",
-                "Torii proof endpoints throttled by rate limiter",
-            ),
-            &["endpoint"],
-        )
-        .expect("Infallible");
-        let torii_contract_throttled_total = IntCounterVec::new(
-            Opts::new(
-                "torii_contract_throttled_total",
-                "Torii contract endpoints throttled by rate limiter",
-            ),
-            &["endpoint"],
-        )
-        .expect("Infallible");
-        let torii_contract_errors_total = IntCounterVec::new(
-            Opts::new(
-                "torii_contract_errors_total",
-                "Torii contract endpoints returning errors",
-            ),
-            &["endpoint"],
-        )
-        .expect("Infallible");
-        let sns_registrar_status_total = IntCounterVec::new(
-            Opts::new(
-                "sns_registrar_status_total",
-                "SNS registrar operation outcomes grouped by result and suffix",
-            ),
-            &["result", "suffix"],
-        )
-        .expect("Infallible");
-        register_guarded(&registry, &torii_proof_throttled_total);
-        register_guarded(&registry, &torii_contract_throttled_total);
-        register_guarded(&registry, &torii_contract_errors_total);
-        register_guarded(&registry, &sns_registrar_status_total);
-        let torii_active_connections_total = GenericGaugeVec::new(
-            Opts::new(
-                "torii_active_connections_total",
-                "Torii active connections by scheme",
-            ),
-            &["scheme"],
-        )
-        .expect("Infallible");
-        let torii_connect_buffered_sessions = GenericGauge::new(
-            "torii_connect_buffered_sessions",
-            "Torii Connect sessions with buffered frames",
-        )
-        .expect("Infallible");
-        let torii_connect_total_buffer_bytes = GenericGauge::new(
-            "torii_connect_total_buffer_bytes",
-            "Torii Connect total buffered bytes across sessions",
-        )
-        .expect("Infallible");
-        let torii_connect_dedupe_size = GenericGauge::new(
-            "torii_connect_dedupe_size",
-            "Torii Connect dedupe cache size",
-        )
-        .expect("Infallible");
-        let torii_connect_per_ip_sessions = GenericGaugeVec::new(
-            Opts::new(
-                "torii_connect_per_ip_sessions",
-                "Torii Connect per-IP session counts (gauge)",
-            ),
-            &["ip"],
-        )
-        .expect("Infallible");
-        let zk_verify_latency_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "zk_verify_latency_ms",
-                "Proof verification latency (milliseconds) grouped by backend and status",
-            )
-            .buckets(prometheus::exponential_buckets(1.0, 2.0, 15).expect("inputs are valid")),
+        );
+        let torii_norito_rpc_gate_total = m.counter_vec(&["stage", "outcome"]);
+        let torii_address_invalid_total = m.counter_vec(&["endpoint", "reason"]);
+        let torii_address_domain_total = m.counter_vec(&["endpoint", "domain_kind"]);
+        let torii_address_collision_total = m.counter_vec(&["endpoint", "kind"]);
+        let torii_address_collision_domain_total = m.counter_vec(&["endpoint", "domain"]);
+        let torii_account_literal_total = m.counter_vec(&["endpoint", "format"]);
+        let torii_norito_decode_failures_total = m.counter_vec(&["payload_kind", "reason"]);
+        let torii_proof_throttled_total = m.counter_vec(&["endpoint"]);
+        let torii_contract_throttled_total = m.counter_vec(&["endpoint"]);
+        let torii_contract_errors_total = m.counter_vec(&["endpoint"]);
+        let sns_registrar_status_total = m.counter_vec(&["result", "suffix"]);
+        let torii_active_connections_total = u64_gauge_vec(&d, &["scheme"]);
+        let torii_connect_buffered_sessions = u64_gauge(&d);
+        let torii_connect_total_buffer_bytes = u64_gauge(&d);
+        let torii_connect_dedupe_size = u64_gauge(&d);
+        let torii_connect_per_ip_sessions = u64_gauge_vec(&d, &["ip"]);
+        let zk_verify_latency_ms = histogram_vec_with_buckets(
+            &d,
+            prometheus::exponential_buckets(1.0, 2.0, 15).expect("inputs are valid"),
             &["backend", "status"],
-        )
-        .expect("Infallible");
-        let zk_verify_proof_bytes = HistogramVec::new(
-            HistogramOpts::new(
-                "zk_verify_proof_bytes",
-                "Proof payload size (bytes) grouped by backend and status",
-            )
-            .buckets(prometheus::exponential_buckets(256.0, 2.0, 12).expect("inputs are valid")),
+        );
+        let zk_verify_proof_bytes = histogram_vec_with_buckets(
+            &d,
+            prometheus::exponential_buckets(256.0, 2.0, 12).expect("inputs are valid"),
             &["backend", "status"],
-        )
-        .expect("Infallible");
+        );
 
         // Block-level gas and fees (latest block)
-        let block_gas_used = GenericGauge::new(
-            "block_gas_used",
-            "Total gas used by the latest validated block",
-        )
-        .expect("Infallible");
-        let confidential_gas_tx_used = GenericGauge::new(
-            "iroha_confidential_gas_tx_used",
-            "Confidential gas used by the most recent transaction",
-        )
-        .expect("Infallible");
-        let confidential_gas_block_used = GenericGauge::new(
-            "iroha_confidential_gas_block_used",
-            "Confidential gas used by transactions in the current block",
-        )
-        .expect("Infallible");
-        let confidential_gas_total = IntCounter::new(
-            "iroha_confidential_gas_total",
-            "Total confidential gas consumed since the node started",
-        )
-        .expect("Infallible");
-        let block_fee_total_units = GenericGauge::new(
-            "block_fee_total_units",
-            "Total fee units charged in the latest validated block",
-        )
-        .expect("Infallible");
-        let block_fee_total_scale = GenericGauge::new(
-            "block_fee_total_scale",
-            "Scale for block_fee_total_units so the exact latest-block fee amount can be reconstructed",
-        )
-        .expect("Infallible");
+        let block_gas_used = m.gauge();
+        let confidential_gas_tx_used = m.gauge();
+        let confidential_gas_block_used = m.gauge();
+        let confidential_gas_total = m.counter();
+        let block_fee_total_units = m.gauge();
+        let block_fee_total_scale = m.gauge();
 
         // Network Time Service (basic gauges)
-        let nts_offset_ms = IntGauge::new(
-            "nts_offset_ms",
-            "Network time offset vs local system time (ms, signed)",
-        )
-        .expect("Infallible");
-        let nts_confidence_ms = GenericGauge::new(
-            "nts_confidence_ms",
-            "Network time confidence bound (MAD) in ms",
-        )
-        .expect("Infallible");
-        let nts_peers_sampled = GenericGauge::new(
-            "nts_peers_sampled",
-            "Number of peers contributing NTS samples",
-        )
-        .expect("Infallible");
-        let nts_samples_used = GenericGauge::new(
-            "nts_samples_used",
-            "Number of samples used in NTS aggregation after filtering",
-        )
-        .expect("Infallible");
-        let nts_healthy = IntGauge::new(
-            "nts_healthy",
-            "NTS health status (1 = healthy, 0 = unhealthy)",
-        )
-        .expect("Infallible");
-        let nts_fallback = IntGauge::new(
-            "nts_fallback",
-            "NTS fallback indicator (1 = local time fallback, 0 = network time)",
-        )
-        .expect("Infallible");
-        let nts_min_samples_ok = IntGauge::new(
-            "nts_min_samples_ok",
-            "NTS minimum-sample health check (1 = ok, 0 = fail)",
-        )
-        .expect("Infallible");
-        let nts_offset_ok = IntGauge::new(
-            "nts_offset_ok",
-            "NTS offset bound health check (1 = ok, 0 = fail)",
-        )
-        .expect("Infallible");
-        let nts_confidence_ok = IntGauge::new(
-            "nts_confidence_ok",
-            "NTS confidence bound health check (1 = ok, 0 = fail)",
-        )
-        .expect("Infallible");
-        let nts_rtt_ms_bucket = GenericGaugeVec::new(
-            Opts::new(
-                "nts_rtt_ms_bucket",
-                "NTS RTT histogram bucket counts labeled by le (ms)",
-            ),
-            &["le"],
-        )
-        .expect("Infallible");
-        let nts_rtt_ms_sum =
-            GenericGauge::new("nts_rtt_ms_sum", "NTS RTT histogram sum of milliseconds")
-                .expect("Infallible");
-        let nts_rtt_ms_count = GenericGauge::new(
-            "nts_rtt_ms_count",
-            "NTS RTT histogram count of observations",
-        )
-        .expect("Infallible");
-        register!(
-            registry,
-            nts_offset_ms,
-            nts_confidence_ms,
-            nts_peers_sampled,
-            nts_samples_used,
-            nts_healthy,
-            nts_fallback,
-            nts_min_samples_ok,
-            nts_offset_ok,
-            nts_confidence_ok,
-            nts_rtt_ms_bucket,
-            nts_rtt_ms_sum,
-            nts_rtt_ms_count
-        );
+        let nts_offset_ms = m.signed_gauge();
+        let nts_confidence_ms = m.gauge();
+        let nts_peers_sampled = m.gauge();
+        let nts_samples_used = m.gauge();
+        let nts_healthy = m.signed_gauge();
+        let nts_fallback = m.signed_gauge();
+        let nts_min_samples_ok = m.signed_gauge();
+        let nts_offset_ok = m.signed_gauge();
+        let nts_confidence_ok = m.signed_gauge();
+        let nts_rtt_ms_bucket = m.gauge_vec(&["le"]);
+        let nts_rtt_ms_sum = m.gauge();
+        let nts_rtt_ms_count = m.gauge();
 
         // BLS signature verification counters per latest block
-        let pipeline_sig_bls_agg_same = GenericGauge::new(
-            "pipeline_sig_bls_agg_same",
-            "BLS signature micro-batches verified via aggregate (same-message) in latest block",
-        )
-        .expect("Infallible");
-        let pipeline_sig_bls_agg_multi = GenericGauge::new(
-            "pipeline_sig_bls_agg_multi",
-            "BLS signature micro-batches verified via aggregate (multi-message) in latest block",
-        )
-        .expect("Infallible");
-        let pipeline_sig_bls_deterministic = GenericGauge::new(
-            "pipeline_sig_bls_deterministic",
-            "BLS signature micro-batches verified via deterministic per-signature path in latest block",
-        )
-        .expect("Infallible");
-        let pipeline_sig_bls_agg_same_total = IntCounterVec::new(
-            Opts::new(
-                "pipeline_sig_bls_agg_same_total",
-                "Cumulative BLS same-message aggregate verification attempts labeled by lane and result",
-            ),
-            &["lane", "result"],
-        )
-        .expect("Infallible");
-        let pipeline_sig_bls_agg_multi_total = IntCounterVec::new(
-            Opts::new(
-                "pipeline_sig_bls_agg_multi_total",
-                "Cumulative BLS multi-message aggregate verification attempts labeled by lane and result",
-            ),
-            &["lane", "result"],
-        )
-        .expect("Infallible");
-
-        register!(
-            registry,
-            txs,
-            tx_amounts,
-            block_height,
-            block_height_non_empty,
-            last_commit_time_ms,
-            last_block_committed_at_ms,
-            last_non_empty_block_committed_at_ms,
-            commit_time_ms,
-            slot_duration_ms,
-            slot_duration_ms_latest,
-            da_quorum_ratio,
-            connected_peers,
-            p2p_peer_churn_total,
-            uptime_since_genesis_ms,
-            domains,
-            accounts,
-            isi,
-            isi_times,
-            view_changes,
-            queue_size,
-            queue_queued,
-            queue_inflight,
-            kura_fsync_enabled,
-            kura_fsync_failures_total,
-            kura_fsync_latency_ms,
-            sm_syscall_total,
-            sm_syscall_failures_total,
-            sm_openssl_preview,
-            zk_halo2_enabled,
-            zk_halo2_curve_id,
-            zk_halo2_backend_id,
-            zk_halo2_max_k,
-            zk_halo2_verifier_budget_ms,
-            zk_halo2_verifier_max_batch,
-            zk_halo2_verifier_worker_threads,
-            zk_halo2_verifier_queue_cap,
-            zk_lane_enqueue_wait_total,
-            zk_lane_enqueue_timeout_total,
-            zk_lane_drop_total,
-            zk_lane_retry_enqueued_total,
-            zk_lane_retry_replayed_total,
-            zk_lane_retry_exhausted_total,
-            zk_lane_pending_depth,
-            zk_lane_retry_ring_depth,
-            zk_verifier_cache_events_total,
-            axt_proof_cache_events_total,
-            axt_proof_cache_state,
-            confidential_gas_base_verify,
-            confidential_gas_per_public_input,
-            confidential_gas_per_proof_byte,
-            confidential_gas_per_nullifier,
-            confidential_gas_per_commitment,
-            ivm_gas_schedule_hash_lo,
-            ivm_gas_schedule_hash_hi,
-            confidential_tree_commitments,
-            confidential_tree_depth,
-            confidential_root_history_entries,
-            confidential_frontier_checkpoints,
-            confidential_frontier_last_height,
-            confidential_frontier_last_commitments,
-            confidential_root_evictions_total,
-            confidential_frontier_evictions_total,
-            oracle_price_local_per_xor,
-            oracle_twap_window_seconds,
-            oracle_haircut_basis_points,
-            oracle_staleness_seconds,
-            oracle_observations_total,
-            oracle_aggregation_duration_ms,
-            oracle_rewards_total,
-            oracle_penalties_total,
-            oracle_feed_events_total,
-            oracle_feed_events_with_evidence_total,
-            oracle_evidence_hashes_total,
-            fastpq_execution_mode_total,
-            fastpq_poseidon_pipeline_total,
-            fastpq_gpu_disable_total,
-            fastpq_gpu_parity_failure_total,
-            fastpq_proof_sidecar_queue_depth,
-            fastpq_proof_sidecar_events_total,
-            fastpq_metal_queue_ratio,
-            fastpq_metal_queue_depth,
-            fastpq_zero_fill_duration_ms,
-            fastpq_zero_fill_bandwidth_gbps,
-            settlement_events_total,
-            settlement_finality_events_total,
-            settlement_fx_window_ms,
-            settlement_buffer_xor,
-            settlement_buffer_capacity_xor,
-            settlement_buffer_status,
-            settlement_pnl_xor,
-            settlement_haircut_bp,
-            settlement_swapline_utilisation,
-            settlement_conversion_total,
-            settlement_haircut_total,
-            sumeragi_tx_queue_depth,
-            sumeragi_tx_queue_capacity,
-            sumeragi_tx_queue_retained_bytes,
-            sumeragi_tx_queue_max_retained_bytes,
-            sumeragi_tx_queue_saturated,
-            sumeragi_tx_queue_saturated_by_count,
-            sumeragi_tx_queue_saturated_by_bytes,
-            sumeragi_tx_queue_saturated_by_age,
-            sumeragi_tx_queue_oldest_queued_age_ms,
-            sumeragi_pending_blocks_total,
-            sumeragi_pending_blocks_blocking,
-            sumeragi_commit_inflight_queue_depth,
-            sumeragi_missing_block_requests,
-            sumeragi_missing_block_oldest_ms,
-            sumeragi_missing_block_retry_window_ms,
-            sumeragi_missing_block_dwell_ms,
-            sumeragi_epoch_length_blocks,
-            sumeragi_epoch_commit_deadline_offset,
-            sumeragi_epoch_reveal_deadline_offset,
-            state_tiered_hot_entries,
-            state_tiered_hot_bytes,
-            state_tiered_cold_entries,
-            state_tiered_cold_bytes,
-            state_tiered_cold_reused_entries,
-            state_tiered_cold_reused_bytes,
-            state_tiered_hot_promotions,
-            state_tiered_hot_demotions,
-            state_tiered_hot_grace_overflow_keys,
-            state_tiered_hot_grace_overflow_bytes,
-            state_tiered_last_snapshot_index,
-            storage_budget_bytes_used,
-            storage_budget_bytes_limit,
-            storage_budget_exceeded_total,
-            storage_da_cache_total,
-            storage_da_churn_bytes_total,
-            alias_usage_total,
-            iso_reference_status,
-            iso_reference_age_seconds,
-            iso_reference_records,
-            iso_reference_refresh_interval_secs,
-            fraud_psp_assessments_total,
-            fraud_psp_missing_assessment_total,
-            fraud_psp_invalid_metadata_total,
-            fraud_psp_attestation_total,
-            fraud_psp_latency_ms,
-            fraud_psp_score_bps,
-            fraud_psp_outcome_mismatch_total,
-            dropped_messages,
-            sumeragi_dropped_block_messages_total,
-            sumeragi_dropped_control_messages_total,
-            sumeragi_vrf_commits_emitted_total,
-            sumeragi_vrf_reveals_emitted_total,
-            sumeragi_vrf_reveals_late_total,
-            sumeragi_vrf_non_reveal_penalties_total,
-            sumeragi_vrf_non_reveal_by_signer,
-            sumeragi_vrf_no_participation_total,
-            sumeragi_vrf_no_participation_by_signer,
-            sumeragi_vrf_rejects_total_by_reason,
-            p2p_dropped_posts,
-            p2p_dropped_broadcasts,
-            p2p_subscriber_queue_full_total,
-            p2p_subscriber_queue_full_by_topic_total,
-            p2p_subscriber_unrouted_total,
-            p2p_subscriber_unrouted_by_topic_total,
-            p2p_handshake_failures,
-            p2p_low_post_throttled_total,
-            p2p_low_broadcast_throttled_total,
-            p2p_post_overflow_total,
-            consensus_ingress_drop_total,
-            p2p_dns_refresh_total,
-            p2p_dns_ttl_refresh_total,
-            p2p_dns_resolution_fail_total,
-            p2p_dns_reconnect_success_total,
-            p2p_backoff_scheduled_total,
-            p2p_deferred_send_enqueued_total,
-            p2p_deferred_send_dropped_total,
-            p2p_session_reconnect_total,
-            p2p_connect_retry_seconds,
-            p2p_accept_throttled_total,
-            p2p_accept_bucket_evictions_total,
-            p2p_accept_buckets_current,
-            p2p_accept_prefix_cache_total,
-            p2p_accept_throttle_decisions_total,
-            p2p_incoming_cap_reject_total,
-            p2p_total_cap_reject_total,
-            p2p_trust_score,
-            p2p_trust_penalties_total,
-            p2p_trust_decay_ticks_total,
-            p2p_trust_gossip_skipped_total,
-            tx_gossip_sent_total,
-            tx_gossip_dropped_total,
-            tx_gossip_targets,
-            tx_gossip_fallback_total,
-            tx_gossip_frame_cap_bytes,
-            tx_gossip_public_target_cap,
-            tx_gossip_restricted_target_cap,
-            tx_gossip_public_target_reshuffle_ms,
-            tx_gossip_restricted_target_reshuffle_ms,
-            tx_gossip_drop_unknown_dataspace,
-            tx_gossip_restricted_fallback,
-            tx_gossip_restricted_public_policy,
-            p2p_ws_inbound_total,
-            p2p_ws_outbound_total,
-            p2p_scion_inbound_total,
-            p2p_scion_outbound_total,
-            p2p_queue_depth,
-            p2p_queue_dropped_total,
-            p2p_handshake_ms_bucket,
-            p2p_handshake_ms_sum,
-            p2p_handshake_ms_count,
-            p2p_handshake_error_total,
-            p2p_post_overflow_by_topic,
-            p2p_frame_cap_violations_total,
-            runtime_upgrade_events_total,
-            runtime_upgrade_provenance_rejections_total,
-            runtime_abi_version,
-            sumeragi_tail_votes_total,
-            sumeragi_votes_sent_total,
-            sumeragi_votes_received_total,
-            sumeragi_qc_sent_total,
-            sumeragi_qc_received_total,
-            sumeragi_qc_validation_errors_total,
-            sumeragi_validation_reject_total,
-            sumeragi_validation_reject_last_reason,
-            sumeragi_validation_reject_last_height,
-            sumeragi_validation_reject_last_view,
-            sumeragi_validation_reject_last_timestamp_ms,
-            sumeragi_block_sync_roster_source_total,
-            sumeragi_block_sync_roster_drop_total,
-            sumeragi_block_sync_share_blocks_unsolicited_total,
-            sumeragi_consensus_message_handling_total,
-            sumeragi_view_change_cause_total,
-            sumeragi_view_change_cause_last_timestamp_ms,
-            sumeragi_qc_signer_counts,
-            sumeragi_invalid_signature_total,
-            sumeragi_widen_before_rotate_total,
-            sumeragi_view_change_suggest_total,
-            sumeragi_view_change_install_total,
-            sumeragi_proposal_gap_total,
-            sumeragi_view_change_proof_total,
-            sumeragi_cert_size,
-            sumeragi_commit_signatures_present,
-            sumeragi_commit_signatures_counted,
-            sumeragi_commit_signatures_set_b,
-            sumeragi_commit_signatures_required,
-            sumeragi_commit_qc_height,
-            sumeragi_commit_qc_view,
-            sumeragi_commit_qc_epoch,
-            sumeragi_commit_qc_signatures_total,
-            sumeragi_commit_qc_validator_set_len,
-            sumeragi_leader_index,
-            sumeragi_highest_qc_height,
-            sumeragi_locked_qc_height,
-            sumeragi_locked_qc_view,
-            sumeragi_new_view_receipts_by_hv,
-            sumeragi_new_view_publish_total,
-            sumeragi_new_view_recv_total,
-            sumeragi_new_view_dropped_by_lock_total,
-            sumeragi_commit_conflict_detected_total,
-            sumeragi_missing_block_fetch_total,
-            sumeragi_missing_block_fetch_target_total,
-            sumeragi_missing_block_fetch_dwell_ms,
-            sumeragi_missing_block_fetch_targets,
-            blocksync_qc_quarantine_total,
-            blocksync_qc_revalidated_total,
-            blocksync_qc_final_drop_total,
-            qc_deferred_missing_payload_total,
-            qc_deferred_resolved_total,
-            qc_deferred_expired_total,
-            consensus_empty_commit_topology_defer_total,
-            consensus_empty_commit_topology_escalation_total,
-            consensus_recovery_state_transitions_total,
-            consensus_missing_block_height_escalation_total,
-            consensus_sidecar_quarantine_total,
-            consensus_sidecar_final_drop_total,
-            blocksync_range_pull_escalation_total,
-            blocksync_range_pull_success_total,
-            blocksync_range_pull_failure_total,
-            consensus_recovery_stuck_round_seconds,
-            sumeragi_da_gate_block_total,
-            sumeragi_da_gate_last_reason,
-            sumeragi_da_gate_last_satisfied,
-            sumeragi_da_gate_satisfied_total,
-            sumeragi_da_manifest_guard_total,
-            sumeragi_da_manifest_cache_total,
-            sumeragi_da_spool_cache_total,
-            sumeragi_da_pin_intent_spool_total,
-            sumeragi_post_to_peer_total,
-            sumeragi_bg_post_enqueued_total,
-            sumeragi_bg_post_overflow_total,
-            sumeragi_bg_post_drop_total,
-            sumeragi_bg_post_queue_depth,
-            sumeragi_bg_post_queue_depth_by_peer,
-            sumeragi_bg_post_age_ms,
-            // Per-peer queue depth gauge carries dynamic labels; registering once prevents
-            // duplicate collector panics when tests construct multiple registries.
-            ivm_cache_hits,
-            ivm_cache_misses,
-            ivm_cache_evictions,
-            ivm_cache_decoded_streams,
-            ivm_cache_decoded_ops_total,
-            ivm_cache_decode_failures,
-            ivm_cache_decode_time_ns_total,
-            ivm_register_max_index,
-            ivm_register_unique_count,
-            merkle_root_gpu_total,
-            merkle_root_cpu_total,
-            ivm_memory_commit_ms,
-            ivm_memory_commit_dirty_chunks,
-            ivm_merkle_rebuild_total,
-            ivm_merkle_incremental_leaf_updates_total,
-            pipeline_dag_vertices,
-            pipeline_dag_edges,
-            pipeline_conflict_rate_bps,
-            pipeline_access_set_source_total,
-            pipeline_overlay_count,
-            pipeline_overlay_instructions
-        );
-        register!(
-            registry,
-            kaigi_relay_registered_total,
-            kaigi_relay_registration_bandwidth,
-            kaigi_relay_manifest_updates_total,
-            kaigi_relay_manifest_hop_count,
-            kaigi_relay_failover_total,
-            kaigi_relay_failover_hop_count,
-            kaigi_relay_health_reports_total,
-            kaigi_relay_health_state
-        );
-        register!(registry, pipeline_overlay_bytes);
-        register!(
-            registry,
-            pipeline_peak_layer_width,
-            pipeline_layer_avg_width,
-            pipeline_layer_median_width,
-            nexus_config_diff_total,
-            nexus_lane_configured_total,
-            nexus_lane_id_placeholder,
-            nexus_dataspace_id_placeholder,
-            nexus_lane_governance_sealed,
-            nexus_lane_governance_sealed_total,
-            nexus_lane_lifecycle_applied_total,
-            nexus_lane_block_height,
-            nexus_lane_finality_lag_slots,
-            nexus_scheduler_lane_teu_capacity,
-            nexus_scheduler_lane_teu_slot_committed,
-            nexus_scheduler_lane_trigger_level,
-            nexus_scheduler_starvation_bound_slots,
-            pipeline_layer_count,
-            pipeline_scheduler_utilization_pct,
-            pipeline_layer_width_hist_bucket
-        );
-        register!(
-            registry,
-            nexus_scheduler_lane_teu_slot_breakdown,
-            nexus_scheduler_lane_teu_deferral_total,
-            nexus_scheduler_lane_headroom_events_total,
-            nexus_scheduler_must_serve_truncations_total,
-            nexus_lane_settlement_backlog_xor,
-            nexus_public_lane_validator_total,
-            nexus_public_lane_validator_activation_total,
-            nexus_public_lane_validator_reject_total,
-            nexus_public_lane_stake_bonded,
-            nexus_public_lane_unbond_pending,
-            nexus_public_lane_reward_total,
-            nexus_public_lane_slash_total,
-            nexus_scheduler_dataspace_teu_backlog,
-            nexus_scheduler_dataspace_age_slots,
-            nexus_scheduler_dataspace_virtual_finish
-        );
-        register!(registry, pipeline_quarantine_classified);
-        register!(registry, pipeline_quarantine_overflow);
-        register!(registry, pipeline_quarantine_executed);
-        register!(registry, pipeline_stage_ms);
-        register!(registry, amx_prepare_ms);
-        register!(registry, amx_commit_ms);
-        register!(registry, amx_abort_total);
-        register!(
-            registry,
-            axt_policy_reject_total,
-            axt_policy_snapshot_version,
-            axt_policy_snapshot_cache_events_total
-        );
-        register!(
-            registry,
-            ivm_exec_ms,
-            ivm_stack_bytes,
-            ivm_stack_clamped,
-            ivm_stack_gas_multiplier,
-            ivm_stack_pool_fallback_total,
-            ivm_stack_budget_hit_total
-        );
-        register!(
-            registry,
-            pipeline_detached_prepared,
-            pipeline_detached_merged,
-            pipeline_detached_fallback,
-            pipeline_detached_fallback_reason
-        );
-        register!(
-            registry,
-            merge_ledger_entries_total,
-            merge_ledger_latest_epoch
-        );
-        // RBC metrics registration
-        register!(registry, sumeragi_rbc_sessions_active);
-        register!(
-            registry,
-            sumeragi_rbc_sessions_pruned_total,
-            sumeragi_rbc_init_requests_total,
-            sumeragi_rbc_chunk_requests_total,
-            sumeragi_rbc_requested_chunks_total,
-            sumeragi_rbc_initial_chunk_targets_total,
-            sumeragi_rbc_repair_fallback_total,
-            sumeragi_rbc_ready_broadcasts_total,
-            sumeragi_rbc_rebroadcast_skipped_total,
-            sumeragi_rbc_deliver_broadcasts_total,
-            sumeragi_da_votes_ingested_total
-        );
-        register!(
-            registry,
-            sumeragi_rbc_payload_bytes_delivered_total,
-            sumeragi_rbc_reconstructed_stripes_total,
-            sumeragi_rbc_seed_latency_ms,
-            sumeragi_rbc_lane_tx_count,
-            sumeragi_rbc_lane_total_chunks,
-            sumeragi_rbc_lane_pending_chunks,
-            sumeragi_rbc_lane_bytes_total
-        );
-        register!(
-            registry,
-            sumeragi_rbc_dataspace_tx_count,
-            sumeragi_rbc_dataspace_total_chunks,
-            sumeragi_rbc_dataspace_pending_chunks,
-            sumeragi_rbc_dataspace_bytes_total,
-            sumeragi_qc_assembly_latency_ms,
-            sumeragi_qc_last_latency_ms
-        );
-        register!(
-            registry,
-            sumeragi_rbc_store_sessions,
-            sumeragi_rbc_store_bytes,
-            sumeragi_rbc_store_pressure,
-            sumeragi_rbc_store_evictions_total,
-            sumeragi_rbc_persist_drops_total,
-            sumeragi_rbc_status_persistence_disabled,
-            sumeragi_rbc_status_persist_failures_total
-        );
-        register!(
-            registry,
-            sumeragi_rbc_backpressure_deferrals_total,
-            sumeragi_rbc_deliver_defer_ready_total,
-            sumeragi_rbc_deliver_defer_chunks_total,
-            sumeragi_rbc_da_reschedule_total,
-            sumeragi_rbc_da_reschedule_by_mode_total,
-            sumeragi_rbc_abort_total,
-            sumeragi_rbc_mismatch_total,
-            sumeragi_kura_store_failures_total,
-            sumeragi_kura_store_last_retry_attempt,
-            sumeragi_kura_store_last_retry_backoff_ms,
-            sumeragi_pacemaker_backpressure_deferrals_total,
-            sumeragi_pacemaker_backpressure_deferrals_by_reason_total,
-            sumeragi_pacemaker_backpressure_deferral_duration_ms,
-            sumeragi_pacemaker_backpressure_deferral_active,
-            sumeragi_pacemaker_backpressure_deferral_age_ms,
-            sumeragi_pacemaker_eval_ms,
-            sumeragi_pacemaker_propose_ms,
-            sumeragi_pacemaker_backoff_ms,
-            sumeragi_pacemaker_rtt_floor_ms,
-            sumeragi_pacemaker_backoff_multiplier,
-            sumeragi_pacemaker_rtt_floor_multiplier,
-            sumeragi_pacemaker_max_backoff_ms,
-            sumeragi_pacemaker_jitter_ms,
-            sumeragi_pacemaker_jitter_frac_permille,
-            sumeragi_pacemaker_round_elapsed_ms,
-            sumeragi_pacemaker_view_timeout_target_ms,
-            sumeragi_pacemaker_view_timeout_remaining_ms,
-            sumeragi_commit_stage_ms,
-            state_commit_view_lock_wait_ms,
-            state_commit_view_lock_hold_ms,
-            state_commit_write_lock_wait_ms,
-            state_commit_write_lock_hold_ms,
-            sumeragi_commit_pipeline_tick_total,
-            sumeragi_prevote_timeout_total,
-            sumeragi_rbc_backlog_chunks_total,
-            sumeragi_rbc_backlog_chunks_max,
-            sumeragi_rbc_backlog_sessions_pending,
-            sumeragi_rbc_pending_sessions,
-            sumeragi_rbc_pending_chunks,
-            sumeragi_rbc_pending_bytes,
-            sumeragi_rbc_pending_drops_total,
-            sumeragi_rbc_pending_dropped_bytes_total,
-            sumeragi_rbc_pending_evicted_total
-        );
-        register!(
-            registry,
-            sumeragi_membership_mismatch_total,
-            sumeragi_membership_mismatch_active
-        );
-        register!(
-            registry,
-            pipeline_sig_bls_agg_same,
-            pipeline_sig_bls_agg_multi,
-            pipeline_sig_bls_deterministic,
-            pipeline_sig_bls_agg_same_total,
-            pipeline_sig_bls_agg_multi_total
-        );
-        register!(registry, block_gas_used);
-        register!(
-            registry,
-            confidential_gas_tx_used,
-            confidential_gas_block_used
-        );
-        register!(registry, confidential_gas_total);
-        register!(registry, block_fee_total_units);
-        register!(registry, block_fee_total_scale);
-        register!(
-            registry,
-            torii_filter_depth,
-            torii_filter_match_count,
-            torii_scan_ms,
-            torii_stream_rows,
-            torii_lane_admission_latency_seconds,
-            torii_route_stage_latency_seconds,
-            torii_attachment_reject_total,
-            torii_attachment_sanitize_ms
-        );
-        register!(
-            registry,
-            torii_zk_prover_attachment_bytes,
-            torii_zk_prover_latency_ms,
-            torii_zk_prover_gc_total,
-            torii_zk_prover_inflight,
-            torii_zk_prover_pending,
-            torii_zk_ivm_prove_inflight,
-            torii_zk_ivm_prove_queued,
-            torii_zk_prover_last_scan_bytes,
-            torii_zk_prover_last_scan_ms,
-            torii_zk_prover_budget_exhausted_total
-        );
-        register!(
-            registry,
-            governance_proposals_status,
-            governance_council_members,
-            governance_council_alternates,
-            governance_council_candidates,
-            governance_council_epoch,
-            governance_citizens_total,
-            governance_citizen_service_events_total,
-            governance_protected_namespace_total,
-            governance_manifest_admission_total,
-            governance_manifest_quorum_total,
-            governance_manifest_hook_total,
-            governance_manifest_activations_total,
-            governance_bond_events_total
-        );
-        register_guarded(&registry, &sumeragi_phase_latency_ms);
-        register_guarded(&registry, &sumeragi_phase_latency_ema_ms);
+        let pipeline_sig_bls_agg_same = m.gauge();
+        let pipeline_sig_bls_agg_multi = m.gauge();
+        let pipeline_sig_bls_deterministic = m.gauge();
+        let pipeline_sig_bls_agg_same_total = m.counter_vec(&["lane", "result"]);
+        let pipeline_sig_bls_agg_multi_total = m.counter_vec(&["lane", "result"]);
+        d.assert_exhausted();
         let metrics = Self {
             txs,
             block_height,
@@ -16740,18 +10683,16 @@ pub struct SorafsReserveFinalizedProjection {
 }
 
 impl Metrics {
+    fn lock_exposition(lock: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+        lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn lock_sorafs_orderbook_projection_exposition(&self) -> std::sync::MutexGuard<'_, ()> {
-        match self.sorafs_orderbook_projection_exposition_lock.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+        Self::lock_exposition(&self.sorafs_orderbook_projection_exposition_lock)
     }
 
     fn lock_sorafs_gateway_compliance_exposition(&self) -> std::sync::MutexGuard<'_, ()> {
-        match self.sorafs_gateway_compliance_exposition_lock.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+        Self::lock_exposition(&self.sorafs_gateway_compliance_exposition_lock)
     }
 
     fn prune_recent_rejection_events(events: &mut VecDeque<(u64, u64)>, now_ms: u64) {
@@ -18216,40 +12157,36 @@ impl Metrics {
             .inc();
     }
 
-    /// Record a SoraFS reserve service request outcome.
-    pub fn record_sorafs_reserve_service_request(&self, route: &str, result: &str) {
-        let route = match route {
+    fn sorafs_reserve_route(route: &str) -> &str {
+        match route {
             "top_up" | "withdrawal" | "movement_decision" | "credit_draw" | "credit_repay"
             | "appeal" | "appeal_decision" | "policy" | "providers" | "provider" | "movements"
             | "movement" | "appeals" | "appeal_detail" | "events" | "events_stream"
             | "events_ws" => route,
             _ => "unknown",
-        };
+        }
+    }
+
+    /// Record a SoraFS reserve service request outcome.
+    pub fn record_sorafs_reserve_service_request(&self, route: &str, result: &str) {
         let result = match result {
             "accepted" | "ok" | "bad_request" | "unauthorized" | "forbidden" | "not_found"
             | "conflict" | "too_many_requests" | "unavailable" | "error" => result,
             _ => "unknown",
         };
         self.torii_sorafs_reserve_service_requests_total
-            .with_label_values(&[route, result])
+            .with_label_values(&[Self::sorafs_reserve_route(route), result])
             .inc();
     }
 
     /// Increment a SoraFS reserve service rate-limit counter.
     pub fn inc_sorafs_reserve_service_rate_limit(&self, route: &str, reason: &str) {
-        let route = match route {
-            "top_up" | "withdrawal" | "movement_decision" | "credit_draw" | "credit_repay"
-            | "appeal" | "appeal_decision" | "policy" | "providers" | "provider" | "movements"
-            | "movement" | "appeals" | "appeal_detail" | "events" | "events_stream"
-            | "events_ws" => route,
-            _ => "unknown",
-        };
         let reason = match reason {
             "quota" | "concurrency" | "authentication" | "ingress" => reason,
             _ => "unknown",
         };
         self.torii_sorafs_reserve_service_rate_limit_total
-            .with_label_values(&[route, reason])
+            .with_label_values(&[Self::sorafs_reserve_route(route), reason])
             .inc();
     }
 

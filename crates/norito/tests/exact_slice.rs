@@ -8,13 +8,17 @@ struct ExactPayload {
     count: u32,
 }
 
-#[test]
-fn decode_exact_from_slice_roundtrips() {
-    let payload = ExactPayload {
+fn exact_payload() -> ExactPayload {
+    ExactPayload {
         label: "chain-payload".to_owned(),
         data: vec![1, 2, 3, 5, 8, 13],
         count: 6,
-    };
+    }
+}
+
+#[test]
+fn decode_exact_from_slice_roundtrips() {
+    let payload = exact_payload();
     let bytes = norito::codec::encode_adaptive(&payload);
 
     let decoded =
@@ -25,11 +29,7 @@ fn decode_exact_from_slice_roundtrips() {
 
 #[test]
 fn decode_exact_from_slice_rejects_trailing_bytes() {
-    let payload = ExactPayload {
-        label: "chain-payload".to_owned(),
-        data: vec![1, 2, 3, 5, 8, 13],
-        count: 6,
-    };
+    let payload = exact_payload();
     let mut bytes = norito::codec::encode_adaptive(&payload);
     bytes.push(0);
 

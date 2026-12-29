@@ -344,31 +344,41 @@ mod tests {
         metadata::Metadata,
     };
 
+    fn fixture_domain_id(name: &str) -> DomainId {
+        DomainId::try_new(name, "universal").expect("valid domain id")
+    }
+
     fn checked_random_keypair() -> KeyPair {
         KeyPair::try_random().expect("generate checked data-model verification fixture keypair")
     }
 
-    #[test]
-    fn valid_snapshot_passes_formal_verification() {
-        let domain_id: DomainId =
-            DomainId::try_new("wonderland", "universal").expect("valid domain id");
-        let keypair = checked_random_keypair();
-        let account_id = AccountId::new(keypair.public_key().clone());
-
-        let domain = Domain {
-            id: domain_id.clone(),
+    fn sample_domain(id: &DomainId, owned_by: &AccountId) -> Domain {
+        Domain {
+            id: id.clone(),
             logo: None,
             metadata: Metadata::default(),
-            owned_by: account_id.clone(),
-        };
+            owned_by: owned_by.clone(),
+        }
+    }
 
-        let account = Account {
-            id: account_id.clone(),
+    fn sample_account(id: &AccountId) -> Account {
+        Account {
+            id: id.clone(),
             metadata: Metadata::default(),
             label: None,
             uaid: None,
             opaque_ids: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn valid_snapshot_passes_formal_verification() {
+        let domain_id: DomainId = fixture_domain_id("wonderland");
+        let keypair = checked_random_keypair();
+        let account_id = AccountId::new(keypair.public_key().clone());
+
+        let domain = sample_domain(&domain_id, &account_id);
+        let account = sample_account(&account_id);
 
         let definition_id =
             AssetDefinitionId::new(domain_id.clone(), "rose".parse().expect("valid asset name"));
@@ -412,28 +422,15 @@ mod tests {
 
     #[test]
     fn snapshot_with_inconsistencies_reports_violations() {
-        let domain_id: DomainId =
-            DomainId::try_new("wonderland", "universal").expect("valid domain id");
+        let domain_id: DomainId = fixture_domain_id("wonderland");
         let missing_owner_key = checked_random_keypair();
         let missing_owner = AccountId::new(missing_owner_key.public_key().clone());
-        let domain = Domain {
-            id: domain_id.clone(),
-            logo: None,
-            metadata: Metadata::default(),
-            owned_by: missing_owner.clone(),
-        };
+        let domain = sample_domain(&domain_id, &missing_owner);
 
-        let _foreign_domain: DomainId =
-            DomainId::try_new("elsewhere", "universal").expect("valid domain id");
+        let _foreign_domain: DomainId = fixture_domain_id("elsewhere");
         let account_key = checked_random_keypair();
         let account_id = AccountId::new(account_key.public_key().clone());
-        let account = Account {
-            id: account_id.clone(),
-            metadata: Metadata::default(),
-            label: None,
-            uaid: None,
-            opaque_ids: Vec::new(),
-        };
+        let account = sample_account(&account_id);
 
         let definition_id =
             AssetDefinitionId::new(domain_id.clone(), "rose".parse().expect("valid asset name"));
@@ -485,43 +482,19 @@ mod tests {
 
     #[test]
     fn cross_domain_owners_are_allowed_when_references_exist() {
-        let business_domain: DomainId =
-            DomainId::try_new("business", "universal").expect("valid domain id");
-        let owner_domain: DomainId =
-            DomainId::try_new("owners", "universal").expect("valid domain id");
+        let business_domain: DomainId = fixture_domain_id("business");
+        let owner_domain: DomainId = fixture_domain_id("owners");
 
         let owner_keypair = checked_random_keypair();
         let owner_account_id = AccountId::new(owner_keypair.public_key().clone());
-        let owner_domain_record = Domain {
-            id: owner_domain.clone(),
-            logo: None,
-            metadata: Metadata::default(),
-            owned_by: owner_account_id.clone(),
-        };
+        let owner_domain_record = sample_domain(&owner_domain, &owner_account_id);
 
         let business_keypair = checked_random_keypair();
         let business_account_id = AccountId::new(business_keypair.public_key().clone());
-        let business_domain_record = Domain {
-            id: business_domain.clone(),
-            logo: None,
-            metadata: Metadata::default(),
-            owned_by: owner_account_id.clone(),
-        };
+        let business_domain_record = sample_domain(&business_domain, &owner_account_id);
 
-        let owner_account = Account {
-            id: owner_account_id.clone(),
-            metadata: Metadata::default(),
-            label: None,
-            uaid: None,
-            opaque_ids: Vec::new(),
-        };
-        let business_account = Account {
-            id: business_account_id.clone(),
-            metadata: Metadata::default(),
-            label: None,
-            uaid: None,
-            opaque_ids: Vec::new(),
-        };
+        let owner_account = sample_account(&owner_account_id);
+        let business_account = sample_account(&business_account_id);
 
         let definition_id =
             AssetDefinitionId::new(business_domain.clone(), "equity".parse().expect("name"));

@@ -1,6 +1,6 @@
-use ivm::{IVM, VMError, VmTrapKind, encoding, instruction, kotodama::wide};
-mod common;
+use crate::common;
 use common::{assemble, assemble_zk};
+use ivm::{IVM, VMError, VmTrapKind, encoding, instruction, kotodama::wide};
 
 const HALT: [u8; 4] = encoding::wide::encode_halt().to_le_bytes();
 

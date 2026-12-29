@@ -35,8 +35,7 @@ use prometheus::core::Collector;
 use tower::ServiceExt as _;
 use urlencoding::encode;
 
-#[path = "fixtures.rs"]
-mod fixtures;
+use crate::fixtures;
 
 const ACCOUNT_SIGNATORY: &str =
     "ed0120EDF6D7B52C7032D03AEC696F2068BD53101528F3C7B6081BFF05A1662D7FC245";
@@ -74,28 +73,295 @@ fn encode_query_value(value: &str) -> String {
     encode(value).into_owned()
 }
 
-#[tokio::test]
-async fn transactions_endpoint_accepts_encoded_account_segments() {
-    let app = test_router();
-    for segment in accepted_account_segments() {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/v1/accounts/{segment}/transactions"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                resp.status(),
-                StatusCode::OK | StatusCode::TOO_MANY_REQUESTS
+enum TestRequest {
+    Get(String),
+    PostJson { uri: String, body: Vec<u8> },
+}
+
+impl TestRequest {
+    fn get(uri: String) -> Self {
+        Self::Get(uri)
+    }
+
+    fn post_json(uri: String, body: Vec<u8>) -> Self {
+        Self::PostJson { uri, body }
+    }
+
+    fn post_empty_query(uri: String) -> Self {
+        Self::post_json(uri, EMPTY_QUERY_ENVELOPE.as_bytes().to_vec())
+    }
+
+    async fn send(self, app: &Router) -> axum::response::Response {
+        let request = match self {
+            Self::Get(uri) => Request::builder().uri(uri).body(Body::empty()).unwrap(),
+            Self::PostJson { uri, body } => Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        };
+        app.clone().oneshot(request).await.unwrap()
+    }
+}
+
+fn invalid_reason(literal: &str, expectation: &str) -> &'static str {
+    AccountId::parse_encoded(literal)
+        .expect_err(expectation)
+        .reason()
+}
+
+async fn assert_invalid_metric(
+    app: &Router,
+    metrics: &Metrics,
+    request: TestRequest,
+    context: &str,
+    reason: &str,
+    counter_expectation: Option<&str>,
+) {
+    let counter = metrics
+        .torii_address_invalid_total
+        .with_label_values(&[context, reason]);
+    let before = counter.get();
+    let response = request.send(app).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    if let Some(expectation) = counter_expectation {
+        assert_eq!(counter.get(), before + 1, "{expectation}");
+    } else {
+        assert_eq!(counter.get(), before + 1);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AcceptedEndpoint {
+    Transactions,
+    TransactionsQuery,
+    Assets,
+    AssetsQuery,
+    Permissions,
+    ExplorerDomains,
+    ExplorerAccount,
+    RepoAgreements,
+    KaigiRelay,
+    NexusStake,
+}
+
+#[derive(Clone, Copy)]
+enum AcceptedSegments {
+    Canonical,
+    DefaultDomain,
+}
+
+struct AcceptedEndpointCase {
+    name: &'static str,
+    endpoint: AcceptedEndpoint,
+    segments: AcceptedSegments,
+}
+
+impl AcceptedEndpoint {
+    fn request(self, literal: &str) -> TestRequest {
+        match self {
+            Self::Transactions => TestRequest::get(format!("/v1/accounts/{literal}/transactions")),
+            Self::TransactionsQuery => {
+                TestRequest::post_empty_query(format!("/v1/accounts/{literal}/transactions/query"))
+            }
+            Self::Assets => TestRequest::get(format!("/v1/accounts/{literal}/assets?limit=1")),
+            Self::AssetsQuery => {
+                TestRequest::post_empty_query(format!("/v1/accounts/{literal}/assets/query"))
+            }
+            Self::Permissions => {
+                TestRequest::get(format!("/v1/accounts/{literal}/permissions?limit=1"))
+            }
+            Self::ExplorerDomains => {
+                TestRequest::get(format!("/v1/explorer/domains?limit=1&owned_by={literal}"))
+            }
+            Self::ExplorerAccount => TestRequest::get(format!("/v1/explorer/accounts/{literal}")),
+            Self::RepoAgreements => TestRequest::post_json(
+                "/v1/repo/agreements/query".to_owned(),
+                query_envelope_with_account_filter("initiator", literal),
             ),
-            "unexpected status {} for segment {segment}",
-            resp.status()
-        );
+            Self::KaigiRelay => TestRequest::get(format!("/v1/kaigi/relays/{literal}")),
+            Self::NexusStake => {
+                let encoded = encode_query_value(literal);
+                TestRequest::get(format!(
+                    "/v1/nexus/public-lanes/0/stake?validator={encoded}"
+                ))
+            }
+        }
+    }
+
+    fn accepts(self, status: StatusCode) -> bool {
+        match self {
+            Self::KaigiRelay => {
+                matches!(
+                    status,
+                    StatusCode::NOT_FOUND | StatusCode::TOO_MANY_REQUESTS
+                )
+            }
+            _ => matches!(status, StatusCode::OK | StatusCode::TOO_MANY_REQUESTS),
+        }
+    }
+
+    fn failure_message(
+        self,
+        segments: AcceptedSegments,
+        literal: &str,
+        status: StatusCode,
+    ) -> String {
+        match (self, segments) {
+            (Self::Transactions, AcceptedSegments::Canonical) => {
+                format!("unexpected status {status} for segment {literal}")
+            }
+            (Self::Transactions, AcceptedSegments::DefaultDomain) => {
+                format!("unexpected status {status} for default-domain segment {literal}")
+            }
+            (Self::TransactionsQuery, AcceptedSegments::Canonical) => {
+                format!("unexpected status {status} for transactions/query segment {literal}")
+            }
+            (Self::TransactionsQuery, AcceptedSegments::DefaultDomain) => format!(
+                "unexpected status {status} for default-domain transactions/query segment {literal}"
+            ),
+            (Self::Assets, AcceptedSegments::Canonical) => {
+                format!("unexpected status {status} for assets segment {literal}")
+            }
+            (Self::Assets, AcceptedSegments::DefaultDomain) => {
+                format!("unexpected status {status} for default-domain assets segment {literal}")
+            }
+            (Self::AssetsQuery, AcceptedSegments::Canonical) => {
+                format!("unexpected status {status} for assets/query segment {literal}")
+            }
+            (Self::Permissions, AcceptedSegments::Canonical) => {
+                format!("unexpected status {status} for permissions segment {literal}")
+            }
+            (Self::Permissions, AcceptedSegments::DefaultDomain) => format!(
+                "unexpected status {status} for default-domain permissions segment {literal}"
+            ),
+            (Self::ExplorerDomains, AcceptedSegments::Canonical) => format!(
+                "unexpected status {status} for explorer domains owned_by literal {literal}"
+            ),
+            (Self::ExplorerAccount, AcceptedSegments::Canonical) => {
+                format!("unexpected status {status} for explorer accounts literal {literal}")
+            }
+            (Self::RepoAgreements, AcceptedSegments::Canonical) => {
+                format!("unexpected status {status} for initiator literal {literal}")
+            }
+            (Self::RepoAgreements, AcceptedSegments::DefaultDomain) => {
+                format!("unexpected status {status} for default-domain initiator literal {literal}")
+            }
+            (Self::KaigiRelay, AcceptedSegments::Canonical) => {
+                format!("expected kaigi relay detail to accept literal {literal}, got {status}")
+            }
+            (Self::NexusStake, AcceptedSegments::Canonical) => {
+                format!("unexpected status {status} for validator literal {literal}")
+            }
+            (Self::NexusStake, AcceptedSegments::DefaultDomain) => {
+                format!("unexpected status {status} for default-domain validator literal {literal}")
+            }
+            _ => unreachable!("endpoint matrix contains only supported segment combinations"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn accepted_endpoint_matrix() {
+    for case in [
+        AcceptedEndpointCase {
+            name: "transactions_endpoint_accepts_encoded_account_segments",
+            endpoint: AcceptedEndpoint::Transactions,
+            segments: AcceptedSegments::Canonical,
+        },
+        AcceptedEndpointCase {
+            name: "transactions_endpoint_accepts_default_domain_without_suffix",
+            endpoint: AcceptedEndpoint::Transactions,
+            segments: AcceptedSegments::DefaultDomain,
+        },
+        AcceptedEndpointCase {
+            name: "transactions_query_accepts_default_domain_without_suffix",
+            endpoint: AcceptedEndpoint::TransactionsQuery,
+            segments: AcceptedSegments::DefaultDomain,
+        },
+        AcceptedEndpointCase {
+            name: "transactions_query_endpoint_accepts_encoded_account_segments",
+            endpoint: AcceptedEndpoint::TransactionsQuery,
+            segments: AcceptedSegments::Canonical,
+        },
+        AcceptedEndpointCase {
+            name: "assets_endpoint_accepts_encoded_account_segments",
+            endpoint: AcceptedEndpoint::Assets,
+            segments: AcceptedSegments::Canonical,
+        },
+        AcceptedEndpointCase {
+            name: "assets_endpoint_accepts_default_domain_without_suffix",
+            endpoint: AcceptedEndpoint::Assets,
+            segments: AcceptedSegments::DefaultDomain,
+        },
+        AcceptedEndpointCase {
+            name: "assets_query_endpoint_accepts_encoded_account_segments",
+            endpoint: AcceptedEndpoint::AssetsQuery,
+            segments: AcceptedSegments::Canonical,
+        },
+        AcceptedEndpointCase {
+            name: "permissions_endpoint_accepts_encoded_account_segments",
+            endpoint: AcceptedEndpoint::Permissions,
+            segments: AcceptedSegments::Canonical,
+        },
+        AcceptedEndpointCase {
+            name: "permissions_endpoint_accepts_default_domain_without_suffix",
+            endpoint: AcceptedEndpoint::Permissions,
+            segments: AcceptedSegments::DefaultDomain,
+        },
+        AcceptedEndpointCase {
+            name: "explorer_domains_query_accepts_encoded_account_params",
+            endpoint: AcceptedEndpoint::ExplorerDomains,
+            segments: AcceptedSegments::Canonical,
+        },
+        AcceptedEndpointCase {
+            name: "explorer_account_detail_accepts_encoded_account_segments",
+            endpoint: AcceptedEndpoint::ExplorerAccount,
+            segments: AcceptedSegments::Canonical,
+        },
+        AcceptedEndpointCase {
+            name: "repo_agreements_query_filter_accepts_encoded_literals",
+            endpoint: AcceptedEndpoint::RepoAgreements,
+            segments: AcceptedSegments::Canonical,
+        },
+        AcceptedEndpointCase {
+            name: "repo_agreements_query_filter_accepts_default_domain_literals",
+            endpoint: AcceptedEndpoint::RepoAgreements,
+            segments: AcceptedSegments::DefaultDomain,
+        },
+        AcceptedEndpointCase {
+            name: "kaigi_relay_detail_accepts_encoded_segments",
+            endpoint: AcceptedEndpoint::KaigiRelay,
+            segments: AcceptedSegments::Canonical,
+        },
+        AcceptedEndpointCase {
+            name: "nexus_public_lane_stake_accepts_validator_literals",
+            endpoint: AcceptedEndpoint::NexusStake,
+            segments: AcceptedSegments::Canonical,
+        },
+        AcceptedEndpointCase {
+            name: "nexus_public_lane_stake_accepts_default_domain_validator_literals",
+            endpoint: AcceptedEndpoint::NexusStake,
+            segments: AcceptedSegments::DefaultDomain,
+        },
+    ] {
+        let _case_name = case.name;
+        let app = test_router();
+        let literals = match case.segments {
+            AcceptedSegments::Canonical => accepted_account_segments(),
+            AcceptedSegments::DefaultDomain => accepted_default_domain_segments(),
+        };
+        for literal in literals {
+            let response = case.endpoint.request(&literal).send(&app).await;
+            let status = response.status();
+            assert!(
+                case.endpoint.accepts(status),
+                "{}",
+                case.endpoint
+                    .failure_message(case.segments, &literal, status)
+            );
+        }
     }
 }
 
@@ -103,214 +369,67 @@ async fn transactions_endpoint_accepts_encoded_account_segments() {
 async fn transactions_endpoint_rejects_invalid_account_segment() {
     let app = test_router();
     let literal = "not-an-i105@banka.dataspace";
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("/v1/accounts/{literal}/transactions"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = TestRequest::get(format!("/v1/accounts/{literal}/transactions"))
+        .send(&app)
+        .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
-async fn transactions_endpoint_accepts_default_domain_without_suffix() {
-    let app = test_router();
-    for segment in accepted_default_domain_segments() {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/v1/accounts/{segment}/transactions"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                resp.status(),
-                StatusCode::OK | StatusCode::TOO_MANY_REQUESTS
-            ),
-            "unexpected status {} for default-domain segment {segment}",
-            resp.status()
-        );
-    }
-}
-
-#[tokio::test]
-async fn transactions_query_accepts_default_domain_without_suffix() {
-    let app = test_router();
-    for segment in accepted_default_domain_segments() {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/v1/accounts/{segment}/transactions/query"))
-                    .header(axum::http::header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(EMPTY_QUERY_ENVELOPE))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                resp.status(),
-                StatusCode::OK | StatusCode::TOO_MANY_REQUESTS
-            ),
-            "unexpected status {} for default-domain transactions/query segment {segment}",
-            resp.status()
-        );
-    }
 }
 
 #[tokio::test]
 async fn transactions_endpoint_rejects_public_key_segments() {
     let (app, metrics) = test_router_with_metrics();
     let literal = format!("{ACCOUNT_SIGNATORY}@banka.dataspace");
-    let reason = AccountId::parse_encoded(&literal)
-        .expect_err("public-key literal must fail to parse")
-        .reason();
-    let counter = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[ACCOUNTS_TRANSACTIONS_CTX, reason]);
-    let before = counter.get();
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("/v1/accounts/{literal}/transactions"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        counter.get(),
-        before + 1,
-        "public-key segments must increment invalid counter"
-    );
+    let reason = invalid_reason(&literal, "public-key literal must fail to parse");
+    assert_invalid_metric(
+        &app,
+        &metrics,
+        TestRequest::get(format!("/v1/accounts/{literal}/transactions")),
+        ACCOUNTS_TRANSACTIONS_CTX,
+        reason,
+        Some("public-key segments must increment invalid counter"),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn invalid_account_segments_increment_metric() {
     let (app, metrics) = test_router_with_metrics();
     let literal = "sorabaddigest";
-    let reason = AccountId::parse_encoded(literal)
-        .expect_err("literal must fail to parse")
-        .reason();
-    let before = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[ACCOUNTS_TRANSACTIONS_CTX, reason])
-        .get();
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("/v1/accounts/{literal}/transactions"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-
-    let after = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[ACCOUNTS_TRANSACTIONS_CTX, reason])
-        .get();
-    assert_eq!(
-        after,
-        before + 1,
-        "torii_address_invalid_total delta mismatch"
-    );
+    let reason = invalid_reason(literal, "literal must fail to parse");
+    assert_invalid_metric(
+        &app,
+        &metrics,
+        TestRequest::get(format!("/v1/accounts/{literal}/transactions")),
+        ACCOUNTS_TRANSACTIONS_CTX,
+        reason,
+        Some("torii_address_invalid_total delta mismatch"),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn local8_segments_increment_invalid_metric() {
     let (app, metrics) = test_router_with_metrics();
     let literal = "sn1short";
-    let reason = AccountId::parse_encoded(literal)
-        .expect_err("short Local-8 literal must fail to parse")
-        .reason();
-    let before_invalid = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[ACCOUNTS_TRANSACTIONS_CTX, reason])
-        .get();
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("/v1/accounts/{literal}/transactions"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-
-    let after_invalid = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[ACCOUNTS_TRANSACTIONS_CTX, reason])
-        .get();
-    assert_eq!(
-        after_invalid,
-        before_invalid + 1,
-        "torii_address_invalid_total delta mismatch for Local-8"
-    );
-}
-
-#[tokio::test]
-async fn transactions_query_endpoint_accepts_encoded_account_segments() {
-    let app = test_router();
-    for segment in accepted_account_segments() {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/v1/accounts/{segment}/transactions/query"))
-                    .header(axum::http::header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(EMPTY_QUERY_ENVELOPE))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                resp.status(),
-                StatusCode::OK | StatusCode::TOO_MANY_REQUESTS
-            ),
-            "unexpected status {} for transactions/query segment {segment}",
-            resp.status()
-        );
-    }
+    let reason = invalid_reason(literal, "short Local-8 literal must fail to parse");
+    assert_invalid_metric(
+        &app,
+        &metrics,
+        TestRequest::get(format!("/v1/accounts/{literal}/transactions")),
+        ACCOUNTS_TRANSACTIONS_CTX,
+        reason,
+        Some("torii_address_invalid_total delta mismatch for Local-8"),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn transactions_query_endpoint_rejects_invalid_account_segment() {
     let app = test_router();
     let literal = "sorainvalid";
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/v1/accounts/{literal}/transactions/query"))
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(Body::from(EMPTY_QUERY_ENVELOPE))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = TestRequest::post_empty_query(format!("/v1/accounts/{literal}/transactions/query"))
+        .send(&app)
+        .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
@@ -318,37 +437,16 @@ async fn transactions_query_endpoint_rejects_invalid_account_segment() {
 async fn transactions_query_invalid_segments_increment_metric() {
     let (app, metrics) = test_router_with_metrics();
     let literal = "sorabaddigest";
-    let reason = AccountId::parse_encoded(literal)
-        .expect_err("literal must fail to parse")
-        .reason();
-    let before = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[ACCOUNTS_TRANSACTIONS_QUERY_CTX, reason])
-        .get();
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/v1/accounts/{literal}/transactions/query"))
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(Body::from(EMPTY_QUERY_ENVELOPE))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-
-    let after = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[ACCOUNTS_TRANSACTIONS_QUERY_CTX, reason])
-        .get();
-    assert_eq!(
-        after,
-        before + 1,
-        "torii_address_invalid_total delta mismatch for transactions/query"
-    );
+    let reason = invalid_reason(literal, "literal must fail to parse");
+    assert_invalid_metric(
+        &app,
+        &metrics,
+        TestRequest::post_empty_query(format!("/v1/accounts/{literal}/transactions/query")),
+        ACCOUNTS_TRANSACTIONS_QUERY_CTX,
+        reason,
+        Some("torii_address_invalid_total delta mismatch for transactions/query"),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -356,61 +454,34 @@ async fn transactions_query_rejects_checksum_mismatch() {
     let (app, metrics) = test_router_with_metrics();
     let bad_literal = tampered_tx_query_literal();
     let reason = AccountAddressErrorCode::ChecksumMismatch.as_str();
-    let counter = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[ACCOUNTS_TRANSACTIONS_QUERY_CTX, reason]);
-    let before = counter.get();
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/v1/accounts/{bad_literal}/transactions/query"))
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(Body::from(EMPTY_QUERY_ENVELOPE))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        counter.get(),
-        before + 1,
-        "checksum mismatches should increment invalid counter"
-    );
+    assert_invalid_metric(
+        &app,
+        &metrics,
+        TestRequest::post_empty_query(format!("/v1/accounts/{bad_literal}/transactions/query")),
+        ACCOUNTS_TRANSACTIONS_QUERY_CTX,
+        reason,
+        Some("checksum mismatches should increment invalid counter"),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn transactions_query_placeholder_literal_rejected_without_shim() {
     let (app, metrics) = test_router_with_metrics();
     let literal = "ignored@banka.dataspace";
-    let reason = AccountId::parse_encoded(literal)
-        .expect_err("placeholder literal should fail checksum validation")
-        .reason();
-    let counter = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[ACCOUNTS_TRANSACTIONS_QUERY_CTX, reason]);
-    let before = counter.get();
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/v1/accounts/{literal}/transactions/query"))
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(Body::from(EMPTY_QUERY_ENVELOPE))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        counter.get(),
-        before + 1,
-        "placeholder literal should be treated as invalid"
+    let reason = invalid_reason(
+        literal,
+        "placeholder literal should fail checksum validation",
     );
+    assert_invalid_metric(
+        &app,
+        &metrics,
+        TestRequest::post_empty_query(format!("/v1/accounts/{literal}/transactions/query")),
+        ACCOUNTS_TRANSACTIONS_QUERY_CTX,
+        reason,
+        Some("placeholder literal should be treated as invalid"),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -421,18 +492,12 @@ async fn transactions_query_valid_literals_do_not_bump_invalid_metrics() {
     let before = counter_total(&metrics.torii_address_invalid_total);
 
     for segment in [fixtures::TX_QUERY_ACCOUNT.canonical.clone()] {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/v1/accounts/{segment}/transactions/query"))
-                    .header(axum::http::header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(envelope.clone()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = TestRequest::post_json(
+            format!("/v1/accounts/{segment}/transactions/query"),
+            envelope.clone(),
+        )
+        .send(&app)
+        .await;
         assert!(
             matches!(
                 resp.status(),
@@ -454,98 +519,25 @@ async fn transactions_query_valid_literals_do_not_bump_invalid_metrics() {
 async fn transactions_query_endpoint_rejects_public_key_segment() {
     let (app, metrics) = test_router_with_metrics();
     let literal = format!("{ACCOUNT_SIGNATORY}@banka.dataspace");
-    let reason = AccountId::parse_encoded(&literal)
-        .expect_err("public-key literal must fail to parse")
-        .reason();
-    let counter = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[ACCOUNTS_TRANSACTIONS_QUERY_CTX, reason]);
-    let before = counter.get();
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/v1/accounts/{literal}/transactions/query"))
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(Body::from(EMPTY_QUERY_ENVELOPE))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        counter.get(),
-        before + 1,
-        "public-key transactions/query segment must increment invalid counter"
-    );
-}
-
-#[tokio::test]
-async fn assets_endpoint_accepts_encoded_account_segments() {
-    let app = test_router();
-    for segment in accepted_account_segments() {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/v1/accounts/{segment}/assets?limit=1"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                resp.status(),
-                StatusCode::OK | StatusCode::TOO_MANY_REQUESTS
-            ),
-            "unexpected status {} for assets segment {segment}",
-            resp.status()
-        );
-    }
-}
-
-#[tokio::test]
-async fn assets_endpoint_accepts_default_domain_without_suffix() {
-    let app = test_router();
-    for segment in accepted_default_domain_segments() {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/v1/accounts/{segment}/assets?limit=1"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                resp.status(),
-                StatusCode::OK | StatusCode::TOO_MANY_REQUESTS
-            ),
-            "unexpected status {} for default-domain assets segment {segment}",
-            resp.status()
-        );
-    }
+    let reason = invalid_reason(&literal, "public-key literal must fail to parse");
+    assert_invalid_metric(
+        &app,
+        &metrics,
+        TestRequest::post_empty_query(format!("/v1/accounts/{literal}/transactions/query")),
+        ACCOUNTS_TRANSACTIONS_QUERY_CTX,
+        reason,
+        Some("public-key transactions/query segment must increment invalid counter"),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn assets_endpoint_rejects_invalid_segment() {
     let app = test_router();
     let literal = "sorainvalid";
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("/v1/accounts/{literal}/assets?limit=1"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = TestRequest::get(format!("/v1/accounts/{literal}/assets?limit=1"))
+        .send(&app)
+        .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
@@ -553,384 +545,121 @@ async fn assets_endpoint_rejects_invalid_segment() {
 async fn assets_endpoint_invalid_segments_increment_metric() {
     let (app, metrics) = test_router_with_metrics();
     let literal = "sorabaddigest";
-    let reason = AccountId::parse_encoded(literal)
-        .expect_err("literal must fail to parse")
-        .reason();
-    let before = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[ACCOUNTS_ASSETS_CTX, reason])
-        .get();
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("/v1/accounts/{literal}/assets?limit=1"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-
-    let after = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[ACCOUNTS_ASSETS_CTX, reason])
-        .get();
-    assert_eq!(
-        after,
-        before + 1,
-        "torii_address_invalid_total delta mismatch for assets endpoint"
-    );
+    let reason = invalid_reason(literal, "literal must fail to parse");
+    assert_invalid_metric(
+        &app,
+        &metrics,
+        TestRequest::get(format!("/v1/accounts/{literal}/assets?limit=1")),
+        ACCOUNTS_ASSETS_CTX,
+        reason,
+        Some("torii_address_invalid_total delta mismatch for assets endpoint"),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn assets_endpoint_rejects_public_key_segments() {
     let (app, metrics) = test_router_with_metrics();
     let literal = format!("{ACCOUNT_SIGNATORY}@banka.dataspace");
-    let reason = AccountId::parse_encoded(&literal)
-        .expect_err("public-key literal must fail to parse")
-        .reason();
-    let counter = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[ACCOUNTS_ASSETS_CTX, reason]);
-    let before = counter.get();
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("/v1/accounts/{literal}/assets?limit=1"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        counter.get(),
-        before + 1,
-        "public-key asset segments must increment invalid counter"
-    );
-}
-
-#[tokio::test]
-async fn assets_query_endpoint_accepts_encoded_account_segments() {
-    let app = test_router();
-    for segment in accepted_account_segments() {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/v1/accounts/{segment}/assets/query"))
-                    .header(axum::http::header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(EMPTY_QUERY_ENVELOPE))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                resp.status(),
-                StatusCode::OK | StatusCode::TOO_MANY_REQUESTS
-            ),
-            "unexpected status {} for assets/query segment {segment}",
-            resp.status()
-        );
-    }
+    let reason = invalid_reason(&literal, "public-key literal must fail to parse");
+    assert_invalid_metric(
+        &app,
+        &metrics,
+        TestRequest::get(format!("/v1/accounts/{literal}/assets?limit=1")),
+        ACCOUNTS_ASSETS_CTX,
+        reason,
+        Some("public-key asset segments must increment invalid counter"),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn assets_query_endpoint_invalid_segments_increment_metric() {
     let (app, metrics) = test_router_with_metrics();
     let literal = "sorabaddigest";
-    let reason = AccountId::parse_encoded(literal)
-        .expect_err("literal must fail to parse")
-        .reason();
-    let before = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[ACCOUNTS_ASSETS_QUERY_CTX, reason])
-        .get();
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/v1/accounts/{literal}/assets/query"))
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(Body::from(EMPTY_QUERY_ENVELOPE))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-
-    let after = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[ACCOUNTS_ASSETS_QUERY_CTX, reason])
-        .get();
-    assert_eq!(
-        after,
-        before + 1,
-        "torii_address_invalid_total delta mismatch for assets/query"
-    );
+    let reason = invalid_reason(literal, "literal must fail to parse");
+    assert_invalid_metric(
+        &app,
+        &metrics,
+        TestRequest::post_empty_query(format!("/v1/accounts/{literal}/assets/query")),
+        ACCOUNTS_ASSETS_QUERY_CTX,
+        reason,
+        Some("torii_address_invalid_total delta mismatch for assets/query"),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn assets_query_endpoint_rejects_public_key_segments() {
     let (app, metrics) = test_router_with_metrics();
     let literal = format!("{ACCOUNT_SIGNATORY}@banka.dataspace");
-    let reason = AccountId::parse_encoded(&literal)
-        .expect_err("public-key literal must fail to parse")
-        .reason();
-    let counter = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[ACCOUNTS_ASSETS_QUERY_CTX, reason]);
-    let before = counter.get();
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/v1/accounts/{literal}/assets/query"))
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(Body::from(EMPTY_QUERY_ENVELOPE))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        counter.get(),
-        before + 1,
-        "public-key assets/query segments must increment invalid counter"
-    );
-}
-
-#[tokio::test]
-async fn permissions_endpoint_accepts_encoded_account_segments() {
-    let app = test_router();
-    for segment in accepted_account_segments() {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/v1/accounts/{segment}/permissions?limit=1"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                resp.status(),
-                StatusCode::OK | StatusCode::TOO_MANY_REQUESTS
-            ),
-            "unexpected status {} for permissions segment {segment}",
-            resp.status()
-        );
-    }
-}
-
-#[tokio::test]
-async fn permissions_endpoint_accepts_default_domain_without_suffix() {
-    let app = test_router();
-    for segment in accepted_default_domain_segments() {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/v1/accounts/{segment}/permissions?limit=1"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                resp.status(),
-                StatusCode::OK | StatusCode::TOO_MANY_REQUESTS
-            ),
-            "unexpected status {} for default-domain permissions segment {segment}",
-            resp.status()
-        );
-    }
+    let reason = invalid_reason(&literal, "public-key literal must fail to parse");
+    assert_invalid_metric(
+        &app,
+        &metrics,
+        TestRequest::post_empty_query(format!("/v1/accounts/{literal}/assets/query")),
+        ACCOUNTS_ASSETS_QUERY_CTX,
+        reason,
+        Some("public-key assets/query segments must increment invalid counter"),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn permissions_endpoint_invalid_segments_increment_metric() {
     let (app, metrics) = test_router_with_metrics();
     let literal = "sorabaddigest";
-    let reason = AccountId::parse_encoded(literal)
-        .expect_err("literal must fail to parse")
-        .reason();
-    let before = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[ACCOUNTS_PERMISSIONS_CTX, reason])
-        .get();
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("/v1/accounts/{literal}/permissions?limit=1"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-
-    let after = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[ACCOUNTS_PERMISSIONS_CTX, reason])
-        .get();
-    assert_eq!(
-        after,
-        before + 1,
-        "torii_address_invalid_total delta mismatch for permissions endpoint"
-    );
-}
-
-#[tokio::test]
-async fn explorer_domains_query_accepts_encoded_account_params() {
-    let app = test_router();
-    for literal in accepted_account_segments() {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/v1/explorer/domains?limit=1&owned_by={literal}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                resp.status(),
-                StatusCode::OK | StatusCode::TOO_MANY_REQUESTS
-            ),
-            "unexpected status {} for explorer domains owned_by literal {literal}",
-            resp.status()
-        );
-    }
+    let reason = invalid_reason(literal, "literal must fail to parse");
+    assert_invalid_metric(
+        &app,
+        &metrics,
+        TestRequest::get(format!("/v1/accounts/{literal}/permissions?limit=1")),
+        ACCOUNTS_PERMISSIONS_CTX,
+        reason,
+        Some("torii_address_invalid_total delta mismatch for permissions endpoint"),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn explorer_domains_query_invalid_account_param_records_metric() {
     let (app, metrics) = test_router_with_metrics();
     let literal = "sorainvalid";
-    let reason = AccountId::parse_encoded(literal)
-        .expect_err("literal must fail to parse")
-        .reason();
-    let context = "/v1/explorer/domains?owned_by";
-    let before = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[context, reason])
-        .get();
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("/v1/explorer/domains?limit=1&owned_by={literal}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-
-    let after = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[context, reason])
-        .get();
-    assert_eq!(
-        after,
-        before + 1,
-        "torii_address_invalid_total delta mismatch for explorer domains query"
-    );
-}
-
-#[tokio::test]
-async fn explorer_account_detail_accepts_encoded_account_segments() {
-    let app = test_router();
-    for literal in accepted_account_segments() {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/v1/explorer/accounts/{literal}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                resp.status(),
-                StatusCode::OK | StatusCode::TOO_MANY_REQUESTS
-            ),
-            "unexpected status {} for explorer accounts literal {literal}",
-            resp.status()
-        );
-    }
+    let reason = invalid_reason(literal, "literal must fail to parse");
+    assert_invalid_metric(
+        &app,
+        &metrics,
+        TestRequest::get(format!("/v1/explorer/domains?limit=1&owned_by={literal}")),
+        "/v1/explorer/domains?owned_by",
+        reason,
+        Some("torii_address_invalid_total delta mismatch for explorer domains query"),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn explorer_account_detail_invalid_segments_increment_metric() {
     let (app, metrics) = test_router_with_metrics();
     let literal = "sorainvalid";
-    let reason = AccountId::parse_encoded(literal)
-        .expect_err("literal must fail to parse")
-        .reason();
-    let context = "/v1/explorer/accounts/{account_id}";
-    let before = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[context, reason])
-        .get();
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("/v1/explorer/accounts/{literal}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-
-    let after = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[context, reason])
-        .get();
-    assert_eq!(
-        after,
-        before + 1,
-        "torii_address_invalid_total delta mismatch for explorer account detail"
-    );
+    let reason = invalid_reason(literal, "literal must fail to parse");
+    assert_invalid_metric(
+        &app,
+        &metrics,
+        TestRequest::get(format!("/v1/explorer/accounts/{literal}")),
+        "/v1/explorer/accounts/{account_id}",
+        reason,
+        Some("torii_address_invalid_total delta mismatch for explorer account detail"),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn explorer_account_qr_returns_svg_literal() {
     let app = test_router();
     let (canonical, _) = account_segments();
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("/v1/explorer/accounts/{canonical}/qr"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = TestRequest::get(format!("/v1/explorer/accounts/{canonical}/qr"))
+        .send(&app)
+        .await;
     if resp.status() == StatusCode::TOO_MANY_REQUESTS {
         return;
     }
@@ -958,166 +687,46 @@ async fn explorer_account_qr_returns_svg_literal() {
 }
 
 #[tokio::test]
-async fn repo_agreements_query_filter_accepts_encoded_literals() {
-    let app = test_router();
-    for literal in accepted_account_segments() {
-        let body = query_envelope_with_account_filter("initiator", &literal);
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/repo/agreements/query")
-                    .header(axum::http::header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(body.clone()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                resp.status(),
-                StatusCode::OK | StatusCode::TOO_MANY_REQUESTS
-            ),
-            "unexpected status {} for initiator literal {literal}",
-            resp.status()
-        );
-    }
-}
-
-#[tokio::test]
-async fn repo_agreements_query_filter_accepts_default_domain_literals() {
-    let app = test_router();
-    for literal in accepted_default_domain_segments() {
-        let body = query_envelope_with_account_filter("initiator", &literal);
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/repo/agreements/query")
-                    .header(axum::http::header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(body.clone()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                resp.status(),
-                StatusCode::OK | StatusCode::TOO_MANY_REQUESTS
-            ),
-            "unexpected status {} for default-domain initiator literal {literal}",
-            resp.status()
-        );
-    }
-}
-
-#[tokio::test]
 async fn repo_agreements_query_filter_rejects_invalid_literal() {
     let (app, metrics) = test_router_with_metrics();
     let literal = "sorabaddigest";
-    let reason = AccountId::parse_encoded(literal)
-        .expect_err("literal must fail")
-        .reason();
-    let counter = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[REPO_AGREEMENTS_ENDPOINT, reason]);
-    let before = counter.get();
+    let reason = invalid_reason(literal, "literal must fail");
     let body = query_envelope_with_account_filter("initiator", literal);
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/repo/agreements/query")
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        counter.get(),
-        before + 1,
-        "invalid repo filter literal should increment torii_address_invalid_total"
-    );
+    assert_invalid_metric(
+        &app,
+        &metrics,
+        TestRequest::post_json("/v1/repo/agreements/query".to_owned(), body),
+        REPO_AGREEMENTS_ENDPOINT,
+        reason,
+        Some("invalid repo filter literal should increment torii_address_invalid_total"),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn repo_agreements_query_filter_rejects_local8_literal() {
     let (app, metrics) = test_router_with_metrics();
     let literal = "sn1short";
-    let reason = AccountId::parse_encoded(literal)
-        .expect_err("literal must fail")
-        .reason();
-    let invalid_counter = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[REPO_AGREEMENTS_ENDPOINT, reason]);
-    let invalid_before = invalid_counter.get();
+    let reason = invalid_reason(literal, "literal must fail");
     let body = query_envelope_with_account_filter("initiator", literal);
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/repo/agreements/query")
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        invalid_counter.get(),
-        invalid_before + 1,
-        "invalid repo filter literal should increment torii_address_invalid_total"
-    );
-}
-
-#[tokio::test]
-async fn kaigi_relay_detail_accepts_encoded_segments() {
-    let app = test_router();
-    for literal in accepted_account_segments() {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/v1/kaigi/relays/{literal}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                resp.status(),
-                StatusCode::NOT_FOUND | StatusCode::TOO_MANY_REQUESTS
-            ),
-            "expected kaigi relay detail to accept literal {literal}, got {}",
-            resp.status()
-        );
-    }
+    assert_invalid_metric(
+        &app,
+        &metrics,
+        TestRequest::post_json("/v1/repo/agreements/query".to_owned(), body),
+        REPO_AGREEMENTS_ENDPOINT,
+        reason,
+        Some("invalid repo filter literal should increment torii_address_invalid_total"),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn kaigi_relay_detail_rejects_invalid_segment() {
     let app = test_router();
     let literal = "sorainvalid";
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("/v1/kaigi/relays/{literal}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = TestRequest::get(format!("/v1/kaigi/relays/{literal}"))
+        .send(&app)
+        .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
@@ -1125,127 +734,44 @@ async fn kaigi_relay_detail_rejects_invalid_segment() {
 async fn kaigi_relay_detail_invalid_segment_increments_metric() {
     let (app, metrics) = test_router_with_metrics();
     let literal = "sorainvalid";
-    let reason = AccountId::parse_encoded(literal)
-        .expect_err("literal must fail to parse")
-        .reason();
-    let counter = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[KAIGI_RELAY_DETAIL_CTX, reason]);
-    let before = counter.get();
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("/v1/kaigi/relays/{literal}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(counter.get(), before + 1);
+    let reason = invalid_reason(literal, "literal must fail to parse");
+    assert_invalid_metric(
+        &app,
+        &metrics,
+        TestRequest::get(format!("/v1/kaigi/relays/{literal}")),
+        KAIGI_RELAY_DETAIL_CTX,
+        reason,
+        None,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn kaigi_relay_detail_local8_segment_increments_invalid_metric() {
     let (app, metrics) = test_router_with_metrics();
     let literal = "sn1short";
-    let reason = AccountId::parse_encoded(literal)
-        .expect_err("literal must fail to parse")
-        .reason();
-    let invalid_counter = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[KAIGI_RELAY_DETAIL_CTX, reason]);
-    let invalid_before = invalid_counter.get();
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("/v1/kaigi/relays/{literal}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(invalid_counter.get(), invalid_before + 1);
-}
-
-#[tokio::test]
-async fn nexus_public_lane_stake_accepts_validator_literals() {
-    let app = test_router();
-    for literal in accepted_account_segments() {
-        let encoded = encode_query_value(&literal);
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!(
-                        "/v1/nexus/public-lanes/0/stake?validator={encoded}"
-                    ))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                resp.status(),
-                StatusCode::OK | StatusCode::TOO_MANY_REQUESTS
-            ),
-            "unexpected status {} for validator literal {literal}",
-            resp.status()
-        );
-    }
+    let reason = invalid_reason(literal, "literal must fail to parse");
+    assert_invalid_metric(
+        &app,
+        &metrics,
+        TestRequest::get(format!("/v1/kaigi/relays/{literal}")),
+        KAIGI_RELAY_DETAIL_CTX,
+        reason,
+        None,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn nexus_public_lane_stake_rejects_invalid_validator_literal() {
     let app = test_router();
     let literal = "sorainvalid";
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!(
-                    "/v1/nexus/public-lanes/0/stake?validator={literal}"
-                ))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = TestRequest::get(format!(
+        "/v1/nexus/public-lanes/0/stake?validator={literal}"
+    ))
+    .send(&app)
+    .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
-async fn nexus_public_lane_stake_accepts_default_domain_validator_literals() {
-    let app = test_router();
-    for literal in accepted_default_domain_segments() {
-        let encoded = encode_query_value(&literal);
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!(
-                        "/v1/nexus/public-lanes/0/stake?validator={encoded}"
-                    ))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                resp.status(),
-                StatusCode::OK | StatusCode::TOO_MANY_REQUESTS
-            ),
-            "unexpected status {} for default-domain validator literal {literal}",
-            resp.status()
-        );
-    }
 }
 
 #[tokio::test]
@@ -1253,32 +779,18 @@ async fn nexus_public_lane_stake_rejects_public_key_validator() {
     let (app, metrics) = test_router_with_metrics();
     let literal = format!("{ACCOUNT_SIGNATORY}@banka.dataspace");
     let encoded = encode_query_value(&literal);
-    let reason = AccountId::parse_encoded(&literal)
-        .expect_err("public-key literal must fail to parse")
-        .reason();
-    let counter = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[NEXUS_PUBLIC_LANE_STAKE_CTX, reason]);
-    let before = counter.get();
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!(
-                    "/v1/nexus/public-lanes/0/stake?validator={encoded}"
-                ))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        counter.get(),
-        before + 1,
-        "public-key validator literals must increment invalid counter"
-    );
+    let reason = invalid_reason(&literal, "public-key literal must fail to parse");
+    assert_invalid_metric(
+        &app,
+        &metrics,
+        TestRequest::get(format!(
+            "/v1/nexus/public-lanes/0/stake?validator={encoded}"
+        )),
+        NEXUS_PUBLIC_LANE_STAKE_CTX,
+        reason,
+        Some("public-key validator literals must increment invalid counter"),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1286,28 +798,18 @@ async fn nexus_public_lane_stake_invalid_literal_increments_metric() {
     let (app, metrics) = test_router_with_metrics();
     let literal = "sorainvalid";
     let encoded = encode_query_value(literal);
-    let reason = AccountId::parse_encoded(literal)
-        .expect_err("literal must fail")
-        .reason();
-    let counter = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[NEXUS_PUBLIC_LANE_STAKE_CTX, reason]);
-    let before = counter.get();
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!(
-                    "/v1/nexus/public-lanes/0/stake?validator={encoded}"
-                ))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(counter.get(), before + 1);
+    let reason = invalid_reason(literal, "literal must fail");
+    assert_invalid_metric(
+        &app,
+        &metrics,
+        TestRequest::get(format!(
+            "/v1/nexus/public-lanes/0/stake?validator={encoded}"
+        )),
+        NEXUS_PUBLIC_LANE_STAKE_CTX,
+        reason,
+        None,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1315,28 +817,18 @@ async fn nexus_public_lane_stake_local8_literal_increments_invalid_metric() {
     let (app, metrics) = test_router_with_metrics();
     let literal = "sn1short";
     let encoded = encode_query_value(literal);
-    let reason = AccountId::parse_encoded(literal)
-        .expect_err("literal must fail")
-        .reason();
-    let invalid_counter = metrics
-        .torii_address_invalid_total
-        .with_label_values(&[NEXUS_PUBLIC_LANE_STAKE_CTX, reason]);
-    let invalid_before = invalid_counter.get();
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!(
-                    "/v1/nexus/public-lanes/0/stake?validator={encoded}"
-                ))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(invalid_counter.get(), invalid_before + 1);
+    let reason = invalid_reason(literal, "literal must fail");
+    assert_invalid_metric(
+        &app,
+        &metrics,
+        TestRequest::get(format!(
+            "/v1/nexus/public-lanes/0/stake?validator={encoded}"
+        )),
+        NEXUS_PUBLIC_LANE_STAKE_CTX,
+        reason,
+        None,
+    )
+    .await;
 }
 
 fn test_router() -> Router {

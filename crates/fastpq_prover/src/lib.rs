@@ -13,6 +13,11 @@
 #![deny(missing_docs)]
 #![allow(unexpected_cfgs)]
 
+/// Metadata key storing the originating entry hash for a transition batch.
+pub const ENTRY_HASH_METADATA_KEY: &str = "entry_hash";
+/// Canonical FASTPQ parameter set used by maintained node and tooling flows.
+pub const FASTPQ_CANONICAL_PARAMETER_SET: &str = "fastpq-lane-balanced";
+
 mod axt_binding;
 mod backend;
 mod batch;
@@ -99,6 +104,101 @@ pub use trace::{
     merkle_root, merkle_root_with_first_level, set_poseidon_gpu_event_observer,
     set_poseidon_pipeline_observer,
 };
+
+/// An execution witness carried transcripts without the transition batches required for replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("FASTPQ transcripts are present without prebuilt transition batches")]
+pub struct MissingWitnessBatches;
+
+/// Decode the prebuilt FASTPQ transition batches carried by an execution witness.
+///
+/// # Errors
+///
+/// Returns [`MissingWitnessBatches`] when transcripts are present without their canonical batches.
+pub fn batches_from_exec_witness(
+    witness: &iroha_data_model::block::consensus::ExecWitness,
+) -> std::result::Result<Vec<TransitionBatch>, MissingWitnessBatches> {
+    if !witness.fastpq_batches.is_empty() {
+        return Ok(witness
+            .fastpq_batches
+            .iter()
+            .map(transition_batch_from_model)
+            .collect());
+    }
+    if witness.fastpq_transcripts.is_empty() {
+        return Ok(Vec::new());
+    }
+    Err(MissingWitnessBatches)
+}
+
+#[cfg(test)]
+mod witness_tests {
+    use std::collections::BTreeMap;
+
+    use iroha_crypto::Hash;
+    use iroha_data_model::{
+        block::consensus::ExecWitness,
+        fastpq::{FastpqPublicInputs, FastpqTransitionBatch, TransferTranscriptBundle},
+    };
+
+    use super::*;
+
+    #[test]
+    fn empty_witness_has_no_batches() {
+        assert_eq!(
+            batches_from_exec_witness(&ExecWitness::default()),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn transcript_without_prebuilt_batch_is_rejected() {
+        let witness = ExecWitness {
+            fastpq_transcripts: vec![TransferTranscriptBundle {
+                entry_hash: Hash::prehashed([1; Hash::LENGTH]),
+                transcripts: Vec::new(),
+            }],
+            ..ExecWitness::default()
+        };
+
+        assert_eq!(
+            batches_from_exec_witness(&witness),
+            Err(MissingWitnessBatches)
+        );
+    }
+
+    #[test]
+    fn prebuilt_batches_are_decoded_in_order() {
+        let first = FastpqTransitionBatch {
+            parameter: "first".to_owned(),
+            public_inputs: FastpqPublicInputs {
+                dsid: [1; 16],
+                slot: 2,
+                old_root: [3; 32],
+                new_root: [4; 32],
+                perm_root: [5; 32],
+                tx_set_hash: [6; 32],
+            },
+            transitions: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        let mut second = first.clone();
+        second.parameter = "second".to_owned();
+        let witness = ExecWitness {
+            fastpq_batches: vec![first, second],
+            ..ExecWitness::default()
+        };
+
+        let decoded = batches_from_exec_witness(&witness).expect("prebuilt batches decode");
+        assert_eq!(
+            decoded
+                .iter()
+                .map(|batch| batch.parameter.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+    }
+}
 #[cfg(feature = "fastpq-gpu")]
 pub use trace::{
     PoseidonPipelineStats, enable_poseidon_pipeline_stats, take_poseidon_pipeline_stats,

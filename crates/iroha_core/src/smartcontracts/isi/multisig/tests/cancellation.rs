@@ -4,60 +4,31 @@ use super::*;
 
 #[test]
 fn multisig_cancel_requires_quorum_and_prunes_target_proposal() {
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_with_chain(
-        World::new(),
-        kura,
-        query_handle,
-        ChainId::from("multisig-cancel-prunes-target"),
-    );
-    let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(block_header);
+    let state = blank_multisig_state("multisig-cancel-prunes-target");
+    let mut block = test_block(&state, 1, 0);
     let mut state_transaction = block.transaction();
     let domain_id: iroha_data_model::domain::DomainId =
         DomainId::try_new("cancel", "universal").unwrap();
 
-    let owner_key = checked_keypair();
-    let owner_id = new_account_id(&owner_key);
-    register_domain_with_name_lease(
-        &mut state_transaction,
-        &owner_id,
-        &domain_id,
-        "domain registration",
-    );
-    register_account_in_domain(
-        &mut state_transaction,
-        &owner_id,
-        &domain_id,
-        &owner_id,
-        "register owner",
-    );
+    let (_, owner_id) = register_domain_owner(&mut state_transaction, &domain_id);
 
-    let signer1_key = checked_keypair();
-    let signer1_id = new_account_id(&signer1_key);
-    register_account_in_domain(
+    let (_, signer1_id) = register_random_signer(
         &mut state_transaction,
         &owner_id,
         &domain_id,
-        &signer1_id,
         "register signer1",
     );
-    let signer2_key = checked_keypair();
-    let signer2_id = new_account_id(&signer2_key);
-    register_account_in_domain(
+    let (_, signer2_id) = register_random_signer(
         &mut state_transaction,
         &owner_id,
         &domain_id,
-        &signer2_id,
         "register signer2",
     );
 
-    let spec = MultisigSpec {
-        signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-        quorum: NonZeroU16::new(2).unwrap(),
-        transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-    };
+    let spec = test_multisig_spec(
+        BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
+        2,
+    );
     let multisig_id = register_multisig_account(
         &mut state_transaction,
         &owner_id,

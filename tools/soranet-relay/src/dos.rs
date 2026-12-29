@@ -1150,6 +1150,24 @@ mod tests {
         Parameters::new(8, Duration::from_secs(600), Duration::from_secs(30))
     }
 
+    fn entry_controls(
+        base: Parameters,
+        pow_cfg: &PowConfig,
+        puzzle: Option<puzzle::Parameters>,
+        token_policy: Option<TokenPolicySource>,
+        metrics: Arc<Metrics>,
+    ) -> DoSControls {
+        DoSControls::new(
+            base,
+            pow_cfg,
+            puzzle,
+            token_policy,
+            metrics,
+            RelayMode::Entry,
+        )
+        .expect("dos controls")
+    }
+
     #[test]
     fn rate_limiter_throttles_after_burst() {
         let params = RateLimitParams::new(Duration::from_secs(1), 2, Duration::from_secs(2), 16);
@@ -1262,15 +1280,7 @@ mod tests {
         };
         pow_cfg.apply_defaults().expect("pow defaults");
         let base = Parameters::new(6, Duration::from_secs(60), Duration::from_secs(30));
-        let controls = DoSControls::new(
-            base,
-            &pow_cfg,
-            None,
-            None,
-            Arc::clone(&metrics),
-            RelayMode::Entry,
-        )
-        .expect("dos controls");
+        let controls = entry_controls(base, &pow_cfg, None, None, Arc::clone(&metrics));
         let remote: SocketAddr = "127.0.0.1:2000".parse().expect("remote addr");
 
         controls.begin(remote, None).expect("first attempt allowed");
@@ -1299,15 +1309,7 @@ mod tests {
         };
         pow_cfg.apply_defaults().expect("pow defaults");
         let base = Parameters::new(6, Duration::from_secs(60), Duration::from_secs(30));
-        let controls = DoSControls::new(
-            base,
-            &pow_cfg,
-            None,
-            None,
-            Arc::clone(&metrics),
-            RelayMode::Entry,
-        )
-        .expect("dos controls");
+        let controls = entry_controls(base, &pow_cfg, None, None, Arc::clone(&metrics));
         let remote: SocketAddr = "127.0.0.2:2000".parse().expect("remote addr");
         let descriptor = [0xAB; 32];
 
@@ -1339,15 +1341,7 @@ mod tests {
         };
         pow_cfg.apply_defaults().expect("pow defaults");
         let base = Parameters::new(6, Duration::from_secs(60), Duration::from_secs(30));
-        let controls = DoSControls::new(
-            base,
-            &pow_cfg,
-            None,
-            None,
-            Arc::clone(&metrics),
-            RelayMode::Entry,
-        )
-        .expect("dos controls");
+        let controls = entry_controls(base, &pow_cfg, None, None, Arc::clone(&metrics));
         let remote: SocketAddr = "127.0.0.3:3030".parse().expect("remote addr");
 
         let throttle = controls
@@ -1376,15 +1370,7 @@ mod tests {
         pow_cfg.apply_defaults().expect("pow defaults");
         let filter_ttl = pow_cfg.replay_filter().ttl();
         let base = Parameters::new(6, Duration::from_secs(60), Duration::from_secs(30));
-        let controls = DoSControls::new(
-            base,
-            &pow_cfg,
-            None,
-            None,
-            Arc::clone(&metrics),
-            RelayMode::Entry,
-        )
-        .expect("dos controls");
+        let controls = entry_controls(base, &pow_cfg, None, None, Arc::clone(&metrics));
         let remote: SocketAddr = "127.0.0.4:4040".parse().expect("remote addr");
 
         controls
@@ -1454,15 +1440,7 @@ mod tests {
             .puzzle_parameters(&base)
             .expect("parameters")
             .expect("enabled puzzle");
-        let controls = DoSControls::new(
-            base,
-            &pow_cfg,
-            Some(puzzle),
-            None,
-            metrics,
-            RelayMode::Entry,
-        )
-        .expect("dos controls");
+        let controls = entry_controls(base, &pow_cfg, Some(puzzle), None, metrics);
         let params = controls
             .current_puzzle_parameters()
             .expect("puzzle params present");
@@ -1500,15 +1478,13 @@ mod tests {
             .expect("token policy enabled");
 
         let metrics = Arc::new(Metrics::new());
-        let controls = DoSControls::new(
+        let controls = entry_controls(
             base,
             &pow_cfg,
             None,
             Some(token_policy),
             Arc::clone(&metrics),
-            RelayMode::Entry,
-        )
-        .expect("dos controls");
+        );
 
         let relay_id = [0xAB; 32];
         let transcript_hash = [0xCD; 32];
@@ -1586,15 +1562,13 @@ mod tests {
             .expect("token policy result")
             .expect("token policy enabled");
         let metrics = Arc::new(Metrics::new());
-        let controls = DoSControls::new(
+        let controls = entry_controls(
             base,
             &pow_cfg,
             None,
             Some(token_policy),
             Arc::clone(&metrics),
-            RelayMode::Entry,
-        )
-        .expect("dos controls");
+        );
 
         let err = controls
             .verify_token(
@@ -1658,15 +1632,13 @@ mod tests {
             .expect("token policy result")
             .expect("token policy enabled");
         let metrics = Arc::new(Metrics::new());
-        let controls = DoSControls::new(
+        let controls = entry_controls(
             base,
             &pow_cfg,
             None,
             Some(token_policy),
             Arc::clone(&metrics),
-            RelayMode::Entry,
-        )
-        .expect("dos controls");
+        );
 
         let now = issued + Duration::from_secs(5);
         controls

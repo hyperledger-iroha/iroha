@@ -1594,12 +1594,67 @@ fn validate_request(request: &ClientRequest) -> Result<(), RamLfeError> {
 mod tests {
     use crate::{
         BfvEvaluationKeyBundle, BfvIdentifierCiphertext, BfvIdentifierPublicParameters,
-        BfvParameters, bootstrap_key_from_seed, decrypt, derive_identifier_key_material_from_seed,
-        encrypt_identifier_from_seed, keygen_from_seed, ram_lfe_bfv_parameters_v1,
-        rotation_key_from_seed,
+        BfvParameters, BfvRelinearizationKey, BfvSecretKey, bootstrap_key_from_seed, decrypt,
+        derive_identifier_key_material_from_seed, encrypt_identifier_from_seed, keygen_from_seed,
+        ram_lfe_bfv_parameters_v1, rotation_key_from_seed,
     };
 
     use super::*;
+
+    fn bfv_test_key_material(
+        max_input_bytes: u16,
+        secret: &[u8],
+        associated_data: &[u8],
+    ) -> (
+        BfvParameters,
+        BfvIdentifierPublicParameters,
+        BfvSecretKey,
+        BfvRelinearizationKey,
+    ) {
+        let params = ram_lfe_bfv_parameters_v1();
+        let (public_parameters, secret_key, relinearization_key) =
+            derive_identifier_key_material_from_seed(
+                &params,
+                max_input_bytes,
+                secret,
+                associated_data,
+            )
+            .expect("derive BFV public parameters");
+        (params, public_parameters, secret_key, relinearization_key)
+    }
+
+    fn evaluation_keys(relinearization_key: BfvRelinearizationKey) -> BfvEvaluationKeyBundle {
+        BfvEvaluationKeyBundle {
+            relinearization_key,
+            rotation_keys: Vec::new(),
+            galois_keys: Vec::new(),
+            bootstrap_key: None,
+        }
+    }
+
+    fn signed_programmed_parameters(
+        public_parameters: BfvIdentifierPublicParameters,
+        relinearization_key: BfvRelinearizationKey,
+        program: &HiddenRamFheProgram,
+    ) -> BfvProgrammedPublicParameters {
+        try_bfv_programmed_public_parameters_with_program(
+            public_parameters,
+            evaluation_keys(relinearization_key),
+            program,
+            RamLfeVerificationMode::Signed,
+            None,
+        )
+        .expect("build programmed BFV public parameters")
+    }
+
+    fn hidden_program(instructions: Vec<HiddenRamFheInstruction>) -> HiddenRamFheProgram {
+        HiddenRamFheProgram {
+            version: 1,
+            register_count: BFV_PROGRAM_REGISTER_COUNT_U16,
+            memory_lane_count: BFV_PROGRAM_STATE_WIDTH_U16,
+            instructions,
+        }
+    }
 
     #[test]
     fn policy_commitment_roundtrip_evaluates() {
@@ -1741,11 +1796,8 @@ mod tests {
     #[test]
     fn bfv_affine_policy_commitment_roundtrip_evaluates() {
         let secret = b"resolver-secret";
-        let params = ram_lfe_bfv_parameters_v1();
         let associated_data = b"phone#retail";
-        let (public_parameters, _, _) =
-            derive_identifier_key_material_from_seed(&params, 63, secret, associated_data)
-                .expect("derive BFV public parameters");
+        let (_, public_parameters, _, _) = bfv_test_key_material(63, secret, associated_data);
         let commitment = bfv_affine_policy_commitment(
             secret,
             norito::to_bytes(&public_parameters).expect("encode public parameters"),
@@ -1772,11 +1824,8 @@ mod tests {
     #[test]
     fn secret_affine_circuit_maps_byte_inputs_to_bytes() {
         let secret = b"resolver-secret";
-        let params = ram_lfe_bfv_parameters_v1();
         let associated_data = b"phone#retail";
-        let (public_parameters, _, _) =
-            derive_identifier_key_material_from_seed(&params, 63, secret, associated_data)
-                .expect("derive BFV public parameters");
+        let (params, public_parameters, _, _) = bfv_test_key_material(63, secret, associated_data);
         let commitment = bfv_affine_policy_commitment(
             secret,
             norito::to_bytes(&public_parameters).expect("encode public parameters"),
@@ -1810,20 +1859,14 @@ mod tests {
     #[test]
     fn bfv_programmed_policy_commitment_roundtrip_evaluates() {
         let secret = b"resolver-secret";
-        let params = ram_lfe_bfv_parameters_v1();
         let associated_data = b"phone#retail";
-        let (public_parameters, _, relinearization_key) =
-            derive_identifier_key_material_from_seed(&params, 63, secret, associated_data)
-                .expect("derive BFV public parameters");
-        let evaluation_keys = BfvEvaluationKeyBundle {
-            relinearization_key,
-            rotation_keys: Vec::new(),
-            galois_keys: Vec::new(),
-            bootstrap_key: None,
-        };
-        let programmed =
-            try_bfv_programmed_public_parameters(public_parameters.clone(), evaluation_keys)
-                .expect("build programmed BFV public parameters");
+        let (_, public_parameters, _, relinearization_key) =
+            bfv_test_key_material(63, secret, associated_data);
+        let programmed = try_bfv_programmed_public_parameters(
+            public_parameters.clone(),
+            evaluation_keys(relinearization_key),
+        )
+        .expect("build programmed BFV public parameters");
         let commitment = bfv_programmed_policy_commitment(
             secret,
             &norito::to_bytes(&programmed).expect("encode public parameters"),
@@ -1850,41 +1893,23 @@ mod tests {
     #[test]
     fn bfv_programmed_runtime_uses_registered_rns_exact_arithmetic() {
         let secret = b"resolver-secret-rns-runtime";
-        let params = ram_lfe_bfv_parameters_v1();
         let associated_data = b"rns-runtime";
-        let program = HiddenRamFheProgram {
-            version: 1,
-            register_count: BFV_PROGRAM_REGISTER_COUNT_U16,
-            memory_lane_count: BFV_PROGRAM_STATE_WIDTH_U16,
-            instructions: vec![
-                HiddenRamFheInstruction::LoadInput(0, 1),
-                HiddenRamFheInstruction::LoadInput(1, 2),
-                HiddenRamFheInstruction::Add(2, 0, 1),
-                HiddenRamFheInstruction::Mul(3, 0, 1),
-                HiddenRamFheInstruction::LoadInput(0, 3),
-                HiddenRamFheInstruction::SelectEqZero(1, 0, 2, 3),
-                HiddenRamFheInstruction::Output(2),
-                HiddenRamFheInstruction::Output(3),
-                HiddenRamFheInstruction::Output(1),
-            ],
-        };
+        let program = hidden_program(vec![
+            HiddenRamFheInstruction::LoadInput(0, 1),
+            HiddenRamFheInstruction::LoadInput(1, 2),
+            HiddenRamFheInstruction::Add(2, 0, 1),
+            HiddenRamFheInstruction::Mul(3, 0, 1),
+            HiddenRamFheInstruction::LoadInput(0, 3),
+            HiddenRamFheInstruction::SelectEqZero(1, 0, 2, 3),
+            HiddenRamFheInstruction::Output(2),
+            HiddenRamFheInstruction::Output(3),
+            HiddenRamFheInstruction::Output(1),
+        ]);
         validate_hidden_ram_fhe_program(&program).expect("custom RNS program validates");
-        let (public_parameters, secret_key, relinearization_key) =
-            derive_identifier_key_material_from_seed(&params, 63, secret, associated_data)
-                .expect("derive BFV public parameters");
-        let programmed = try_bfv_programmed_public_parameters_with_program(
-            public_parameters.clone(),
-            BfvEvaluationKeyBundle {
-                relinearization_key,
-                rotation_keys: Vec::new(),
-                galois_keys: Vec::new(),
-                bootstrap_key: None,
-            },
-            &program,
-            RamLfeVerificationMode::Signed,
-            None,
-        )
-        .expect("build programmed BFV public parameters");
+        let (params, public_parameters, secret_key, relinearization_key) =
+            bfv_test_key_material(63, secret, associated_data);
+        let programmed =
+            signed_programmed_parameters(public_parameters.clone(), relinearization_key, &program);
         let commitment = bfv_programmed_policy_commitment_with_program(
             secret,
             &norito::to_bytes(&programmed).expect("encode public parameters"),
@@ -1939,12 +1964,7 @@ mod tests {
             public_key,
             max_input_bytes: 63,
         };
-        let evaluation_keys = BfvEvaluationKeyBundle {
-            relinearization_key,
-            rotation_keys: Vec::new(),
-            galois_keys: Vec::new(),
-            bootstrap_key: None,
-        };
+        let evaluation_keys = evaluation_keys(relinearization_key);
 
         let err = try_bfv_programmed_public_parameters(public_parameters, evaluation_keys)
             .expect_err("programmed BFV constructor must reject unregistered profiles");
@@ -1954,29 +1974,17 @@ mod tests {
     #[test]
     fn try_bfv_programmed_public_parameters_rejects_program_inputs_beyond_envelope() {
         let secret = b"resolver-secret-program-input-bounds";
-        let params = ram_lfe_bfv_parameters_v1();
         let associated_data = b"program-input-bounds";
-        let program = HiddenRamFheProgram {
-            version: 1,
-            register_count: BFV_PROGRAM_REGISTER_COUNT_U16,
-            memory_lane_count: BFV_PROGRAM_STATE_WIDTH_U16,
-            instructions: vec![
-                HiddenRamFheInstruction::LoadInput(0, 2),
-                HiddenRamFheInstruction::Output(0),
-            ],
-        };
+        let program = hidden_program(vec![
+            HiddenRamFheInstruction::LoadInput(0, 2),
+            HiddenRamFheInstruction::Output(0),
+        ]);
         validate_hidden_ram_fhe_program(&program).expect("profile-wide program shape validates");
-        let (public_parameters, _, relinearization_key) =
-            derive_identifier_key_material_from_seed(&params, 1, secret, associated_data)
-                .expect("derive BFV public parameters");
+        let (_, public_parameters, _, relinearization_key) =
+            bfv_test_key_material(1, secret, associated_data);
         let err = try_bfv_programmed_public_parameters_with_program(
             public_parameters,
-            BfvEvaluationKeyBundle {
-                relinearization_key,
-                rotation_keys: Vec::new(),
-                galois_keys: Vec::new(),
-                bootstrap_key: None,
-            },
+            evaluation_keys(relinearization_key),
             &program,
             RamLfeVerificationMode::Signed,
             None,
@@ -1988,28 +1996,16 @@ mod tests {
     #[test]
     fn try_bfv_programmed_public_parameters_rejects_noncanonical_plaintext_immediate() {
         let secret = b"resolver-secret-program-immediate";
-        let params = ram_lfe_bfv_parameters_v1();
         let associated_data = b"program-immediate";
-        let program = HiddenRamFheProgram {
-            version: 1,
-            register_count: BFV_PROGRAM_REGISTER_COUNT_U16,
-            memory_lane_count: BFV_PROGRAM_STATE_WIDTH_U16,
-            instructions: vec![
-                HiddenRamFheInstruction::LoadConst(0, RAM_LFE_BFV_PLAINTEXT_MODULUS),
-                HiddenRamFheInstruction::Output(0),
-            ],
-        };
-        let (public_parameters, _, relinearization_key) =
-            derive_identifier_key_material_from_seed(&params, 1, secret, associated_data)
-                .expect("derive BFV public parameters");
+        let program = hidden_program(vec![
+            HiddenRamFheInstruction::LoadConst(0, RAM_LFE_BFV_PLAINTEXT_MODULUS),
+            HiddenRamFheInstruction::Output(0),
+        ]);
+        let (_, public_parameters, _, relinearization_key) =
+            bfv_test_key_material(1, secret, associated_data);
         let err = try_bfv_programmed_public_parameters_with_program(
             public_parameters,
-            BfvEvaluationKeyBundle {
-                relinearization_key,
-                rotation_keys: Vec::new(),
-                galois_keys: Vec::new(),
-                bootstrap_key: None,
-            },
+            evaluation_keys(relinearization_key),
             &program,
             RamLfeVerificationMode::Signed,
             None,
@@ -2024,27 +2020,15 @@ mod tests {
     #[test]
     fn programmed_policy_commitment_rejects_program_inputs_beyond_encoded_envelope() {
         let secret = b"resolver-secret-program-input-policy";
-        let params = ram_lfe_bfv_parameters_v1();
         let associated_data = b"program-input-policy";
-        let program = HiddenRamFheProgram {
-            version: 1,
-            register_count: BFV_PROGRAM_REGISTER_COUNT_U16,
-            memory_lane_count: BFV_PROGRAM_STATE_WIDTH_U16,
-            instructions: vec![
-                HiddenRamFheInstruction::LoadInput(0, 2),
-                HiddenRamFheInstruction::Output(0),
-            ],
-        };
+        let program = hidden_program(vec![
+            HiddenRamFheInstruction::LoadInput(0, 2),
+            HiddenRamFheInstruction::Output(0),
+        ]);
         validate_hidden_ram_fhe_program(&program).expect("profile-wide program shape validates");
-        let (public_parameters, _, relinearization_key) =
-            derive_identifier_key_material_from_seed(&params, 1, secret, associated_data)
-                .expect("derive BFV public parameters");
-        let evaluation_keys = BfvEvaluationKeyBundle {
-            relinearization_key,
-            rotation_keys: Vec::new(),
-            galois_keys: Vec::new(),
-            bootstrap_key: None,
-        };
+        let (_, public_parameters, _, relinearization_key) =
+            bfv_test_key_material(1, secret, associated_data);
+        let evaluation_keys = evaluation_keys(relinearization_key);
         let programmed = BfvProgrammedPublicParameters {
             hidden_program_digest: program.digest().expect("program digest"),
             parameter_digest: registered_bfv_parameter_digest(&public_parameters.parameters)
@@ -2068,25 +2052,12 @@ mod tests {
     #[test]
     fn decode_bfv_programmed_public_parameters_rejects_envelope_capacity_above_profile() {
         let secret = b"resolver-secret-program-capacity";
-        let params = ram_lfe_bfv_parameters_v1();
         let associated_data = b"program-capacity";
         let program = default_bfv_programmed_hidden_program();
-        let (public_parameters, _, relinearization_key) =
-            derive_identifier_key_material_from_seed(&params, 63, secret, associated_data)
-                .expect("derive BFV public parameters");
-        let mut programmed = try_bfv_programmed_public_parameters_with_program(
-            public_parameters,
-            BfvEvaluationKeyBundle {
-                relinearization_key,
-                rotation_keys: Vec::new(),
-                galois_keys: Vec::new(),
-                bootstrap_key: None,
-            },
-            &program,
-            RamLfeVerificationMode::Signed,
-            None,
-        )
-        .expect("build programmed BFV public parameters");
+        let (_, public_parameters, _, relinearization_key) =
+            bfv_test_key_material(63, secret, associated_data);
+        let mut programmed =
+            signed_programmed_parameters(public_parameters, relinearization_key, &program);
         programmed.encryption.max_input_bytes = BFV_PROGRAM_IDENTIFIER_SLOT_COUNT_U16;
         let encoded = norito::to_bytes(&programmed).expect("encode oversized profile");
 
@@ -2108,12 +2079,7 @@ mod tests {
             instructions.push(HiddenRamFheInstruction::Mul(0, 0, 1));
         }
         instructions.push(HiddenRamFheInstruction::Output(0));
-        let program = HiddenRamFheProgram {
-            version: 1,
-            register_count: BFV_PROGRAM_REGISTER_COUNT_U16,
-            memory_lane_count: BFV_PROGRAM_STATE_WIDTH_U16,
-            instructions,
-        };
+        let program = hidden_program(instructions);
 
         let err = validate_hidden_ram_fhe_program(&program)
             .expect_err("chained multiplications must exceed the profile depth budget");
@@ -2153,15 +2119,10 @@ mod tests {
 
     #[test]
     fn hidden_program_validation_rejects_static_index_overflow() {
-        let program = HiddenRamFheProgram {
-            version: 1,
-            register_count: BFV_PROGRAM_REGISTER_COUNT_U16,
-            memory_lane_count: BFV_PROGRAM_STATE_WIDTH_U16,
-            instructions: vec![
-                HiddenRamFheInstruction::LoadInput(0, BFV_PROGRAM_IDENTIFIER_SLOT_COUNT_U16),
-                HiddenRamFheInstruction::Output(0),
-            ],
-        };
+        let program = hidden_program(vec![
+            HiddenRamFheInstruction::LoadInput(0, BFV_PROGRAM_IDENTIFIER_SLOT_COUNT_U16),
+            HiddenRamFheInstruction::Output(0),
+        ]);
 
         let err = validate_hidden_ram_fhe_program(&program)
             .expect_err("out-of-range input slot must be rejected before execution");
@@ -2170,15 +2131,10 @@ mod tests {
 
     #[test]
     fn hidden_program_validation_rejects_static_memory_lane_overflow() {
-        let program = HiddenRamFheProgram {
-            version: 1,
-            register_count: BFV_PROGRAM_REGISTER_COUNT_U16,
-            memory_lane_count: BFV_PROGRAM_STATE_WIDTH_U16,
-            instructions: vec![
-                HiddenRamFheInstruction::LoadState(0, BFV_PROGRAM_STATE_WIDTH_U16),
-                HiddenRamFheInstruction::Output(0),
-            ],
-        };
+        let program = hidden_program(vec![
+            HiddenRamFheInstruction::LoadState(0, BFV_PROGRAM_STATE_WIDTH_U16),
+            HiddenRamFheInstruction::Output(0),
+        ]);
 
         let err = validate_hidden_ram_fhe_program(&program)
             .expect_err("out-of-range memory lane must be rejected before execution");
@@ -2187,15 +2143,10 @@ mod tests {
 
     #[test]
     fn hidden_program_validation_rejects_static_register_overflow() {
-        let program = HiddenRamFheProgram {
-            version: 1,
-            register_count: BFV_PROGRAM_REGISTER_COUNT_U16,
-            memory_lane_count: BFV_PROGRAM_STATE_WIDTH_U16,
-            instructions: vec![
-                HiddenRamFheInstruction::LoadConst(BFV_PROGRAM_REGISTER_COUNT_U16, 1),
-                HiddenRamFheInstruction::Output(0),
-            ],
-        };
+        let program = hidden_program(vec![
+            HiddenRamFheInstruction::LoadConst(BFV_PROGRAM_REGISTER_COUNT_U16, 1),
+            HiddenRamFheInstruction::Output(0),
+        ]);
 
         let err = validate_hidden_ram_fhe_program(&program)
             .expect_err("out-of-range register must be rejected before execution");
@@ -2210,12 +2161,7 @@ mod tests {
             HiddenRamFheInstruction::SubPlain(0, 0, u64::MAX),
             HiddenRamFheInstruction::MulPlain(0, 0, RAM_LFE_BFV_PLAINTEXT_MODULUS + 1),
         ] {
-            let program = HiddenRamFheProgram {
-                version: 1,
-                register_count: BFV_PROGRAM_REGISTER_COUNT_U16,
-                memory_lane_count: BFV_PROGRAM_STATE_WIDTH_U16,
-                instructions: vec![instruction, HiddenRamFheInstruction::Output(0)],
-            };
+            let program = hidden_program(vec![instruction, HiddenRamFheInstruction::Output(0)]);
 
             let err = validate_hidden_ram_fhe_program(&program)
                 .expect_err("noncanonical plaintext immediate must be rejected before execution");
@@ -2232,12 +2178,7 @@ mod tests {
         instructions.extend(
             (0..=BFV_PROGRAM_IDENTIFIER_SLOT_COUNT).map(|_| HiddenRamFheInstruction::Output(0)),
         );
-        let program = HiddenRamFheProgram {
-            version: 1,
-            register_count: BFV_PROGRAM_REGISTER_COUNT_U16,
-            memory_lane_count: BFV_PROGRAM_STATE_WIDTH_U16,
-            instructions,
-        };
+        let program = hidden_program(instructions);
 
         let err = validate_hidden_ram_fhe_program(&program)
             .expect_err("programs cannot emit more output slots than the profile admits");
@@ -2246,15 +2187,10 @@ mod tests {
 
     #[test]
     fn hidden_program_validation_rejects_oversized_instruction_tape() {
-        let program = HiddenRamFheProgram {
-            version: 1,
-            register_count: BFV_PROGRAM_REGISTER_COUNT_U16,
-            memory_lane_count: BFV_PROGRAM_STATE_WIDTH_U16,
-            instructions: vec![
-                HiddenRamFheInstruction::LoadConst(0, 1);
-                BFV_PROGRAM_MAX_INSTRUCTIONS + 1
-            ],
-        };
+        let program = hidden_program(vec![
+            HiddenRamFheInstruction::LoadConst(0, 1);
+            BFV_PROGRAM_MAX_INSTRUCTIONS + 1
+        ]);
 
         let err = validate_hidden_ram_fhe_program(&program)
             .expect_err("oversized instruction tapes must be rejected before execution");
@@ -2300,22 +2236,9 @@ mod tests {
                 },
                 "memory_lane_count",
             ),
+            (hidden_program(Vec::new()), "instruction tape"),
             (
-                HiddenRamFheProgram {
-                    version: 1,
-                    register_count: BFV_PROGRAM_REGISTER_COUNT_U16,
-                    memory_lane_count: BFV_PROGRAM_STATE_WIDTH_U16,
-                    instructions: Vec::new(),
-                },
-                "instruction tape",
-            ),
-            (
-                HiddenRamFheProgram {
-                    version: 1,
-                    register_count: BFV_PROGRAM_REGISTER_COUNT_U16,
-                    memory_lane_count: BFV_PROGRAM_STATE_WIDTH_U16,
-                    instructions: vec![HiddenRamFheInstruction::LoadConst(0, 1)],
-                },
+                hidden_program(vec![HiddenRamFheInstruction::LoadConst(0, 1)]),
                 "at least one output",
             ),
         ];
@@ -2333,25 +2256,12 @@ mod tests {
     #[test]
     fn programmed_public_parameters_reject_tampered_digests() {
         let secret = b"resolver-secret";
-        let params = ram_lfe_bfv_parameters_v1();
         let associated_data = b"phone#retail";
         let program = default_bfv_programmed_hidden_program();
-        let (public_parameters, _, relinearization_key) =
-            derive_identifier_key_material_from_seed(&params, 63, secret, associated_data)
-                .expect("derive BFV public parameters");
-        let programmed = try_bfv_programmed_public_parameters_with_program(
-            public_parameters,
-            BfvEvaluationKeyBundle {
-                relinearization_key,
-                rotation_keys: Vec::new(),
-                galois_keys: Vec::new(),
-                bootstrap_key: None,
-            },
-            &program,
-            RamLfeVerificationMode::Signed,
-            None,
-        )
-        .expect("build programmed BFV public parameters");
+        let (_, public_parameters, _, relinearization_key) =
+            bfv_test_key_material(63, secret, associated_data);
+        let programmed =
+            signed_programmed_parameters(public_parameters, relinearization_key, &program);
 
         let mut wrong_parameter_digest = programmed.clone();
         wrong_parameter_digest.parameter_digest = Hash::new(b"wrong-parameters");
@@ -2393,25 +2303,12 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn programmed_public_parameters_reject_profile_and_verifier_metadata_abuse() {
         let secret = b"resolver-secret";
-        let params = ram_lfe_bfv_parameters_v1();
         let associated_data = b"phone#retail";
         let program = default_bfv_programmed_hidden_program();
-        let (public_parameters, _, relinearization_key) =
-            derive_identifier_key_material_from_seed(&params, 63, secret, associated_data)
-                .expect("derive BFV public parameters");
-        let programmed = try_bfv_programmed_public_parameters_with_program(
-            public_parameters,
-            BfvEvaluationKeyBundle {
-                relinearization_key,
-                rotation_keys: Vec::new(),
-                galois_keys: Vec::new(),
-                bootstrap_key: None,
-            },
-            &program,
-            RamLfeVerificationMode::Signed,
-            None,
-        )
-        .expect("build programmed BFV public parameters");
+        let (_, public_parameters, _, relinearization_key) =
+            bfv_test_key_material(63, secret, associated_data);
+        let programmed =
+            signed_programmed_parameters(public_parameters, relinearization_key, &program);
         let verifier = RamLfeProofVerifierMetadata {
             proof_backend: "halo2/ram-lfe-v1".to_owned(),
             circuit_id: "ram-lfe-test".to_owned(),
@@ -2534,25 +2431,12 @@ mod tests {
     #[test]
     fn programmed_public_parameters_reject_unused_refresh_keys() {
         let secret = b"resolver-secret";
-        let params = ram_lfe_bfv_parameters_v1();
         let associated_data = b"phone#retail";
         let program = default_bfv_programmed_hidden_program();
-        let (public_parameters, secret_key, relinearization_key) =
-            derive_identifier_key_material_from_seed(&params, 63, secret, associated_data)
-                .expect("derive BFV public parameters");
-        let programmed = try_bfv_programmed_public_parameters_with_program(
-            public_parameters.clone(),
-            BfvEvaluationKeyBundle {
-                relinearization_key,
-                rotation_keys: Vec::new(),
-                galois_keys: Vec::new(),
-                bootstrap_key: None,
-            },
-            &program,
-            RamLfeVerificationMode::Signed,
-            None,
-        )
-        .expect("build programmed BFV public parameters");
+        let (params, public_parameters, secret_key, relinearization_key) =
+            bfv_test_key_material(63, secret, associated_data);
+        let programmed =
+            signed_programmed_parameters(public_parameters.clone(), relinearization_key, &program);
 
         let mut with_rotation = programmed.clone();
         with_rotation.evaluation_keys.rotation_keys.push(
@@ -2618,25 +2502,12 @@ mod tests {
     #[test]
     fn programmed_evaluation_rejects_truncated_ciphertext_envelope() {
         let secret = b"resolver-secret";
-        let params = ram_lfe_bfv_parameters_v1();
         let associated_data = b"phone#retail";
         let program = default_bfv_programmed_hidden_program();
-        let (public_parameters, _, relinearization_key) =
-            derive_identifier_key_material_from_seed(&params, 63, secret, associated_data)
-                .expect("derive BFV public parameters");
-        let programmed = try_bfv_programmed_public_parameters_with_program(
-            public_parameters.clone(),
-            BfvEvaluationKeyBundle {
-                relinearization_key,
-                rotation_keys: Vec::new(),
-                galois_keys: Vec::new(),
-                bootstrap_key: None,
-            },
-            &program,
-            RamLfeVerificationMode::Signed,
-            None,
-        )
-        .expect("build programmed BFV public parameters");
+        let (_, public_parameters, _, relinearization_key) =
+            bfv_test_key_material(63, secret, associated_data);
+        let programmed =
+            signed_programmed_parameters(public_parameters.clone(), relinearization_key, &program);
         let commitment = bfv_programmed_policy_commitment_with_program(
             secret,
             &norito::to_bytes(&programmed).expect("encode public parameters"),
@@ -2664,37 +2535,19 @@ mod tests {
     #[test]
     fn select_eq_zero_truth_table_covers_all_byte_values() {
         let secret = b"resolver-secret";
-        let params = ram_lfe_bfv_parameters_v1();
         let associated_data = b"phone#retail";
-        let program = HiddenRamFheProgram {
-            version: 1,
-            register_count: BFV_PROGRAM_REGISTER_COUNT_U16,
-            memory_lane_count: BFV_PROGRAM_STATE_WIDTH_U16,
-            instructions: vec![
-                HiddenRamFheInstruction::LoadInput(0, 1),
-                HiddenRamFheInstruction::LoadConst(1, 42),
-                HiddenRamFheInstruction::LoadConst(2, 7),
-                HiddenRamFheInstruction::SelectEqZero(3, 0, 1, 2),
-                HiddenRamFheInstruction::Output(3),
-            ],
-        };
+        let program = hidden_program(vec![
+            HiddenRamFheInstruction::LoadInput(0, 1),
+            HiddenRamFheInstruction::LoadConst(1, 42),
+            HiddenRamFheInstruction::LoadConst(2, 7),
+            HiddenRamFheInstruction::SelectEqZero(3, 0, 1, 2),
+            HiddenRamFheInstruction::Output(3),
+        ]);
         validate_hidden_ram_fhe_program(&program).expect("select program validates");
-        let (public_parameters, secret_key, relinearization_key) =
-            derive_identifier_key_material_from_seed(&params, 1, secret, associated_data)
-                .expect("derive BFV public parameters");
-        let programmed = try_bfv_programmed_public_parameters_with_program(
-            public_parameters.clone(),
-            BfvEvaluationKeyBundle {
-                relinearization_key,
-                rotation_keys: Vec::new(),
-                galois_keys: Vec::new(),
-                bootstrap_key: None,
-            },
-            &program,
-            RamLfeVerificationMode::Signed,
-            None,
-        )
-        .expect("build programmed BFV public parameters");
+        let (params, public_parameters, secret_key, relinearization_key) =
+            bfv_test_key_material(1, secret, associated_data);
+        let programmed =
+            signed_programmed_parameters(public_parameters.clone(), relinearization_key, &program);
         let commitment = bfv_programmed_policy_commitment_with_program(
             secret,
             &norito::to_bytes(&programmed).expect("encode public parameters"),
@@ -2734,11 +2587,8 @@ mod tests {
     #[test]
     fn bfv_programmed_public_parameters_reject_legacy_payload() {
         let secret = b"resolver-secret";
-        let params = ram_lfe_bfv_parameters_v1();
         let associated_data = b"phone#retail";
-        let (public_parameters, _, _) =
-            derive_identifier_key_material_from_seed(&params, 63, secret, associated_data)
-                .expect("derive BFV public parameters");
+        let (_, public_parameters, _, _) = bfv_test_key_material(63, secret, associated_data);
         let legacy_bytes = norito::to_bytes(&public_parameters).expect("encode legacy parameters");
         decode_bfv_programmed_public_parameters(&legacy_bytes)
             .expect_err("legacy raw BFV payloads are not accepted in the first release");
@@ -2747,16 +2597,9 @@ mod tests {
     #[test]
     fn bfv_programmed_public_parameters_reject_debug_proof_backends() {
         let secret = b"resolver-secret";
-        let params = ram_lfe_bfv_parameters_v1();
-        let (public_parameters, _, relinearization_key) =
-            derive_identifier_key_material_from_seed(&params, 63, secret, b"phone#retail")
-                .expect("derive BFV public parameters");
-        let evaluation_keys = BfvEvaluationKeyBundle {
-            relinearization_key,
-            rotation_keys: Vec::new(),
-            galois_keys: Vec::new(),
-            bootstrap_key: None,
-        };
+        let (_, public_parameters, _, relinearization_key) =
+            bfv_test_key_material(63, secret, b"phone#retail");
+        let evaluation_keys = evaluation_keys(relinearization_key);
         let debug_verifier = RamLfeProofVerifierMetadata {
             proof_backend: "debug/ok".to_owned(),
             circuit_id: "ram-lfe-test".to_owned(),
@@ -2788,17 +2631,10 @@ mod tests {
     #[test]
     fn bfv_programmed_policy_commitment_changes_with_input() {
         let secret = b"resolver-secret";
-        let params = ram_lfe_bfv_parameters_v1();
         let associated_data = b"phone#retail";
-        let (public_parameters, _, relinearization_key) =
-            derive_identifier_key_material_from_seed(&params, 63, secret, associated_data)
-                .expect("derive BFV public parameters");
-        let evaluation_keys = BfvEvaluationKeyBundle {
-            relinearization_key,
-            rotation_keys: Vec::new(),
-            galois_keys: Vec::new(),
-            bootstrap_key: None,
-        };
+        let (_, public_parameters, _, relinearization_key) =
+            bfv_test_key_material(63, secret, associated_data);
+        let evaluation_keys = evaluation_keys(relinearization_key);
         let programmed =
             try_bfv_programmed_public_parameters(public_parameters.clone(), evaluation_keys)
                 .expect("build programmed BFV public parameters");

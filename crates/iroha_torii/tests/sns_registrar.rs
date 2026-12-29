@@ -31,8 +31,7 @@ use norito::codec::Encode as _;
 use tokio::sync::broadcast;
 use tower::util::ServiceExt as _;
 
-#[path = "fixtures.rs"]
-mod torii_fixtures;
+use crate::fixtures as torii_fixtures;
 
 #[cfg(feature = "telemetry")]
 type TestMetrics = Arc<iroha_telemetry::metrics::Metrics>;

@@ -35,8 +35,8 @@ Trigger this runbook whenever one or more of the following occurs:
    (see `crates/iroha_torii/src/utils.rs:439`), especially when impact spans
    multiple endpoints or dataspace contexts.
 
-If the incident is scoped to Local‑8 or Local‑12 digest collisions, refer to
-the `AddressLocal8Resurgence` or `AddressLocal12Collision` playbooks; otherwise
+If the incident is scoped to Local‑12 traffic or digest collisions, refer to
+the `AddressLocal12Traffic` or `AddressLocal12Collision` playbooks; otherwise
 follow the steps below.
 
 ## 2. Observability & evidence checklist

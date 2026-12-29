@@ -54,14 +54,19 @@ Four fast, read-only checks keep structural debt from returning:
 - `python3 scripts/check_source_file_budget.py` caps new production and test
   source files and applies an exact no-growth ratchet to legacy files that are
   still above the limit. Intentional splits should lower
-  `ci/source_file_budget.json`; unexplained growth must not refresh it.
+  `ci/source_file_budget.json`; unexplained growth must not refresh it. The same
+  file records an aggregate first-party Rust ratchet (vendored Rust is
+  excluded), progress toward the hard completion ceiling, and the lower working
+  target. Any net reduction must refresh the current aggregate ceiling, while
+  `--write-baseline` refuses to turn aggregate growth into a new baseline.
 - `python3 scripts/check_cargo_feature_hygiene.py` rejects workspace-wide
   feature injection and implicit default-feature ownership across every
   workspace member. Capability bundles belong to the crate or binary that
   consumes them.
-- `python3 scripts/check_workspace_target_inventory.py` keeps ordinary
-  workspace builds limited to the first-release shipping executables. Fixture
-  generators, probes, benchmarks, and evidence tools require explicit opt-in.
+- `python3 scripts/check_workspace_target_inventory.py` separately pins the
+  three binaries selected by plain `cargo build` and the wider shipping set
+  selected by `cargo build --workspace`. Fixture generators, probes,
+  benchmarks, and evidence tools require explicit opt-in.
 - `python3 scripts/check_generated_artifacts.py` validates
   `generated-files.toml`, requires reproducible ownership for checked-in
   generated source, and rejects tracked build, cache, package, and `dist`

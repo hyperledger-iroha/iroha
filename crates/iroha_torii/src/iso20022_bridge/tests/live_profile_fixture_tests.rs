@@ -16,14 +16,7 @@ fn official_mdr_xsd_fixtures_cover_live_rail_profiles() {
             "swift.cbprplus.02",
             OFFICIAL_XSD_PACS008_001_08,
             "FIToFICstmrCdtTrf",
-            live_pacs008_xml(
-                "SWIFT-MDR-XSD-1",
-                "pacs.008.001.08",
-                "swift.cbprplus.02",
-                "USD",
-                "10.00",
-                "123e4567-e89b-12d3-a456-426614174400",
-            ),
+            swift_live_pacs008_xml("SWIFT-MDR-XSD-1", "123e4567-e89b-12d3-a456-426614174400"),
         ),
         (
             "swift-cbpr-plus",
@@ -97,14 +90,7 @@ fn official_mdr_xsd_fixtures_cover_live_rail_profiles() {
             "fedwire.funds.01",
             OFFICIAL_XSD_PACS008_001_08,
             "FIToFICstmrCdtTrf",
-            live_pacs008_xml(
-                "FEDWIRE-MDR-XSD-1",
-                "pacs.008.001.08",
-                "fedwire.funds.01",
-                "USD",
-                "10.00",
-                "123e4567-e89b-12d3-a456-426614174401",
-            ),
+            fedwire_pacs008_xml("FEDWIRE-MDR-XSD-1", "123e4567-e89b-12d3-a456-426614174401"),
         ),
         (
             "fedwire-funds",
@@ -324,12 +310,8 @@ fn official_mdr_xsd_fixture_rejects_document_root_drift() {
     let pacs009_root =
         xsd_document_payload_root(OFFICIAL_XSD_PACS009_001_08).expect("pacs.009 XSD root fixture");
     assert_eq!(pacs009_root, "FICdtTrf");
-    let payload = live_pacs008_xml(
+    let payload = swift_live_pacs008_xml(
         "SWIFT-MDR-XSD-DRIFT",
-        "pacs.008.001.08",
-        "swift.cbprplus.02",
-        "USD",
-        "10.00",
         "123e4567-e89b-12d3-a456-426614174450",
     )
     .replace("FIToFICstmrCdtTrf", &pacs009_root);

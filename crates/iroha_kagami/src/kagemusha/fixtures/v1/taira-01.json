@@ -1,0 +1,25 @@
+{
+                "transactions": [{
+                    "instructions": [
+                        {
+                            "Register": {
+                                "AssetDefinition": {
+                                    "id": "7ZepsJTHCVLKsrFFNZGSRGZgvBhv",
+                                    "name": "sbd",
+                                    "metadata": {
+                                        "currency_code": "SBD",
+                                        "display_code": "e-SBD",
+                                        "display_name": "Digital Solomon Islands Dollar"
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "SetAssetDefinitionAlias": {
+                                "alias": "sbd#cbsi",
+                                "asset_definition_id": "7ZepsJTHCVLKsrFFNZGSRGZgvBhv",
+                                "lease_expiry_ms": null
+                            }
+                        }
+                    ]
+                }]

@@ -2,7 +2,7 @@
 
 use ivm::{CoreHost, IVM, kotodama::compiler::Compiler as KotodamaCompiler};
 
-mod common;
+use crate::common;
 
 fn run_program(source: &str) -> IVM {
     let code = KotodamaCompiler::new()

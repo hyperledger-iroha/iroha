@@ -1,0 +1,13 @@
+
+seiyaku Callee {
+  state int counter;
+
+  hajimari() {
+    counter = 0;
+  }
+
+  kotoage fn write_then_return() -> int authorize("AssetOps") {
+    counter = 9;
+    return 1000000;
+  }
+}

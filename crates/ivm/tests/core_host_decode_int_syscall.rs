@@ -1,18 +1,8 @@
 //! CoreHost: decode Norito-framed i64 from NoritoBytes via SYSCALL_DECODE_INT.
 
+use crate::common;
+use common::make_raw_pointer_tlv as make_tlv;
 use ivm::{CoreHost, IVM, PointerType, encoding, syscalls};
-mod common;
-
-fn make_tlv(pty: PointerType, payload: &[u8]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(7 + payload.len() + 32);
-    v.extend_from_slice(&(pty as u16).to_be_bytes());
-    v.push(1);
-    v.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    v.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = iroha_crypto::Hash::new(payload).into();
-    v.extend_from_slice(&h);
-    v
-}
 
 #[test]
 fn core_host_decode_int_roundtrip() {

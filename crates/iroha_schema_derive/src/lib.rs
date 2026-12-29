@@ -7,10 +7,11 @@
 
 mod trait_bounds;
 
-mod emitter_ext;
 mod rename;
 
 use darling::{FromAttributes, FromDeriveInput, FromField, FromMeta, FromVariant, ast::Style};
+#[path = "../../iroha_derive_primitives/src/emitter_ext.rs"]
+mod emitter_ext;
 use emitter_ext::EmitterExt;
 use manyhow::{Emitter, Result, ToTokensError, emit, manyhow};
 use proc_macro2::{Span, TokenStream};

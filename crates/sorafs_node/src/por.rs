@@ -3686,22 +3686,63 @@ mod tests {
         PorMerkleTree::try_from_payload(&payload, &chunks).expect("canonical test PoR tree")
     }
 
+    fn accept_challenge_and_proof(
+        tracker: &PorTracker,
+        challenge: &PorChallengeV1,
+        proof: &PorProofV1,
+    ) {
+        tracker.record_challenge(challenge).unwrap();
+        tracker.record_proof(proof, &sample_provider_key()).unwrap();
+    }
+
+    fn accept_proof(tracker: &PorTracker, proof: &PorProofV1) {
+        tracker.record_proof(proof, &sample_provider_key()).unwrap();
+    }
+
+    fn accept_verdict(tracker: &PorTracker, verdict: &AuditVerdictV1) {
+        tracker
+            .record_verdict(verdict, &sample_auditor_keys(), 1)
+            .unwrap();
+    }
+
+    fn accept_verdict_with_reputation(
+        tracker: &PorTracker,
+        verdict: &AuditVerdictV1,
+    ) -> PorReputationTerminalWorkV1 {
+        tracker
+            .record_verdict_with(verdict, &sample_auditor_keys(), 1, |_| {
+                panic!("success must not invoke repair handoff")
+            })
+            .unwrap()
+            .reputation_work
+    }
+
+    fn signed_failure_without_proof(
+        challenge: &PorChallengeV1,
+        initial_proof_digest: [u8; 32],
+        reason: &str,
+    ) -> AuditVerdictV1 {
+        let mut verdict = sample_verdict(challenge, initial_proof_digest);
+        verdict.outcome = AuditOutcomeV1::Failed;
+        verdict.proof_digest = None;
+        verdict.decided_at = challenge.deadline_at;
+        verdict.failure_reason = Some(reason.to_owned());
+        resign_sample_verdict(&mut verdict);
+        verdict
+    }
+
     #[test]
     fn determine_sample_plan_matches_spec_tiers() {
-        let edge = determine_sample_plan(5 * GIB, 1);
-        assert_eq!(edge.tier, SAMPLE_TIER_EDGE);
-        assert_eq!(edge.small_target, 64);
-        assert_eq!(edge.large_target, 0);
-
-        let standard = determine_sample_plan(50 * GIB, 1);
-        assert_eq!(standard.tier, SAMPLE_TIER_STANDARD);
-        assert_eq!(standard.small_target, 96);
-        assert_eq!(standard.large_target, 32);
-
-        let archival = determine_sample_plan(200 * GIB, 1);
-        assert_eq!(archival.tier, SAMPLE_TIER_ARCHIVAL);
-        assert_eq!(archival.small_target, 0);
-        assert_eq!(archival.large_target, 256);
+        for (content_len, tier, small_target, large_target) in [
+            (5 * GIB, SAMPLE_TIER_EDGE, 64, 0),
+            (50 * GIB, SAMPLE_TIER_STANDARD, 96, 32),
+            (200 * GIB, SAMPLE_TIER_ARCHIVAL, 0, 256),
+        ] {
+            let plan = determine_sample_plan(content_len, 1);
+            assert_eq!(plan.tier, tier);
+            assert_eq!(plan.small_target, small_target);
+            assert_eq!(plan.large_target, large_target);
+        }
     }
 
     #[test]
@@ -3757,36 +3798,21 @@ mod tests {
     #[test]
     fn sample_leaf_indices_respects_targets() {
         let seed = [0xAB; 32];
-
-        let edge_tree = build_mock_tree(128, 0);
-        let edge_plan = SamplePlan {
-            tier: SAMPLE_TIER_EDGE,
-            small_target: 64,
-            large_target: 0,
-        };
-        let edge_selection = sample_leaf_indices(&edge_tree, seed, edge_plan).unwrap();
-        assert_eq!(edge_selection.indices.len(), 64);
-        assert_eq!(edge_selection.duplicate_count, 0);
-
-        let standard_tree = build_mock_tree(200, 64);
-        let standard_plan = SamplePlan {
-            tier: SAMPLE_TIER_STANDARD,
-            small_target: 96,
-            large_target: 32,
-        };
-        let standard_selection = sample_leaf_indices(&standard_tree, seed, standard_plan).unwrap();
-        assert_eq!(standard_selection.indices.len(), 128);
-        assert_eq!(standard_selection.duplicate_count, 0);
-
-        let archival_tree = build_mock_tree(0, 512);
-        let archival_plan = SamplePlan {
-            tier: SAMPLE_TIER_ARCHIVAL,
-            small_target: 0,
-            large_target: 256,
-        };
-        let archival_selection = sample_leaf_indices(&archival_tree, seed, archival_plan).unwrap();
-        assert_eq!(archival_selection.indices.len(), 256);
-        assert_eq!(archival_selection.duplicate_count, 0);
+        for (small_count, large_count, tier, small_target, large_target, expected_len) in [
+            (128, 0, SAMPLE_TIER_EDGE, 64, 0, 64),
+            (200, 64, SAMPLE_TIER_STANDARD, 96, 32, 128),
+            (0, 512, SAMPLE_TIER_ARCHIVAL, 0, 256, 256),
+        ] {
+            let tree = build_mock_tree(small_count, large_count);
+            let plan = SamplePlan {
+                tier,
+                small_target,
+                large_target,
+            };
+            let selection = sample_leaf_indices(&tree, seed, plan).unwrap();
+            assert_eq!(selection.indices.len(), expected_len);
+            assert_eq!(selection.duplicate_count, 0);
+        }
     }
 
     #[test]
@@ -3796,9 +3822,7 @@ mod tests {
         tracker.record_challenge(&challenge).unwrap();
         let proof = sample_proof(&challenge);
         let digest = proof.proof_digest();
-        tracker
-            .record_proof(&proof, &sample_provider_key())
-            .unwrap();
+        accept_proof(&tracker, &proof);
         let verdict = sample_verdict(&challenge, digest);
         let stats = tracker
             .record_verdict(&verdict, &sample_auditor_keys(), 1)
@@ -3825,9 +3849,7 @@ mod tests {
             let mut proof = sample_proof(&challenge);
             proof.submitted_at = 1_700_000_300;
             resign_sample_proof(&mut proof);
-            tracker
-                .record_proof(&proof, &sample_provider_key())
-                .unwrap();
+            accept_proof(&tracker, &proof);
             let mut verdict = sample_verdict(&challenge, proof.proof_digest());
             verdict.outcome = if index == 0 {
                 AuditOutcomeV1::Success
@@ -3865,9 +3887,7 @@ mod tests {
         let proof_challenge = sample_challenge();
         proof_tracker.record_challenge(&proof_challenge).unwrap();
         let proof = sample_proof(&proof_challenge);
-        proof_tracker
-            .record_proof(&proof, &sample_provider_key())
-            .unwrap();
+        accept_proof(&proof_tracker, &proof);
         let mut invalid = sample_verdict(&proof_challenge, proof.proof_digest());
         invalid.outcome = AuditOutcomeV1::Failed;
         invalid.failure_reason = Some("Merkle verification failed".to_owned());
@@ -3894,12 +3914,8 @@ mod tests {
         deadline_tracker
             .record_challenge(&deadline_challenge)
             .unwrap();
-        let mut expired = sample_verdict(&deadline_challenge, [0xA5; 32]);
-        expired.outcome = AuditOutcomeV1::Failed;
-        expired.proof_digest = None;
-        expired.decided_at = deadline_challenge.deadline_at;
-        expired.failure_reason = Some("deadline elapsed".to_owned());
-        resign_sample_verdict(&mut expired);
+        let expired =
+            signed_failure_without_proof(&deadline_challenge, [0xA5; 32], "deadline elapsed");
         let expired_transition = deadline_tracker
             .record_verdict_with(&expired, &sample_auditor_keys(), 1, |intent| {
                 Ok(intent.repair_task_id())
@@ -3956,12 +3972,8 @@ mod tests {
         timestamp_tracker
             .record_challenge(&timestamp_challenge)
             .unwrap();
-        let mut timestamp_verdict = sample_verdict(&timestamp_challenge, [0xA5; 32]);
-        timestamp_verdict.outcome = AuditOutcomeV1::Failed;
-        timestamp_verdict.proof_digest = None;
-        timestamp_verdict.decided_at = timestamp_challenge.deadline_at;
-        timestamp_verdict.failure_reason = Some("deadline elapsed".to_owned());
-        resign_sample_verdict(&mut timestamp_verdict);
+        let timestamp_verdict =
+            signed_failure_without_proof(&timestamp_challenge, [0xA5; 32], "deadline elapsed");
         assert!(matches!(
             timestamp_tracker.record_verdict_with(
                 &timestamp_verdict,
@@ -3979,9 +3991,7 @@ mod tests {
             .record_challenge(&latency_challenge)
             .unwrap();
         let proof = sample_proof(&latency_challenge);
-        latency_tracker
-            .record_proof(&proof, &sample_provider_key())
-            .unwrap();
+        accept_proof(&latency_tracker, &proof);
         let mut latency_verdict = sample_verdict(&latency_challenge, proof.proof_digest());
         latency_verdict.decided_at = proof.submitted_at + u64::from(u32::MAX) / 1_000 + 1;
         resign_sample_verdict(&mut latency_verdict);
@@ -3999,12 +4009,7 @@ mod tests {
         let sequence_tracker = PorTracker::default();
         let sequence_challenge = sample_challenge();
         let sequence_proof = sample_proof(&sequence_challenge);
-        sequence_tracker
-            .record_challenge(&sequence_challenge)
-            .unwrap();
-        sequence_tracker
-            .record_proof(&sequence_proof, &sample_provider_key())
-            .unwrap();
+        accept_challenge_and_proof(&sequence_tracker, &sequence_challenge, &sequence_proof);
         sequence_tracker
             .inner
             .write()
@@ -4091,13 +4096,8 @@ mod tests {
         let challenge = sample_challenge();
         let proof = sample_proof(&challenge);
         let verdict = sample_verdict(&challenge, proof.proof_digest());
-        tracker.record_challenge(&challenge).unwrap();
-        tracker
-            .record_proof(&proof, &sample_provider_key())
-            .unwrap();
-        tracker
-            .record_verdict(&verdict, &sample_auditor_keys(), 1)
-            .unwrap();
+        accept_challenge_and_proof(&tracker, &challenge, &proof);
+        accept_verdict(&tracker, &verdict);
 
         tracker
             .record_challenge(&challenge)
@@ -4117,16 +4117,8 @@ mod tests {
         let first_challenge = sample_challenge();
         let first_proof = sample_proof(&first_challenge);
         let first_verdict = sample_verdict(&first_challenge, first_proof.proof_digest());
-        tracker.record_challenge(&first_challenge).unwrap();
-        tracker
-            .record_proof(&first_proof, &sample_provider_key())
-            .unwrap();
-        let first = tracker
-            .record_verdict_with(&first_verdict, &sample_auditor_keys(), 1, |_| {
-                panic!("success must not invoke repair handoff")
-            })
-            .unwrap()
-            .reputation_work;
+        accept_challenge_and_proof(&tracker, &first_challenge, &first_proof);
+        let first = accept_verdict_with_reputation(&tracker, &first_verdict);
 
         let replay = tracker
             .record_verdict_with(&first_verdict, &sample_auditor_keys(), 1, |_| {
@@ -4140,16 +4132,8 @@ mod tests {
         let second_challenge = next_challenge(&first_challenge, 1);
         let second_proof = sample_proof(&second_challenge);
         let second_verdict = sample_verdict(&second_challenge, second_proof.proof_digest());
-        tracker.record_challenge(&second_challenge).unwrap();
-        tracker
-            .record_proof(&second_proof, &sample_provider_key())
-            .unwrap();
-        let second = tracker
-            .record_verdict_with(&second_verdict, &sample_auditor_keys(), 1, |_| {
-                panic!("success must not invoke repair handoff")
-            })
-            .unwrap()
-            .reputation_work;
+        accept_challenge_and_proof(&tracker, &second_challenge, &second_proof);
+        let second = accept_verdict_with_reputation(&tracker, &second_verdict);
         assert_eq!(first.sequence, 1);
         assert_eq!(second.sequence, 2);
         assert_eq!(
@@ -4212,38 +4196,22 @@ mod tests {
         let source = PorTracker::default();
         let first_challenge = sample_challenge();
         let first_proof = sample_proof(&first_challenge);
-        source.record_challenge(&first_challenge).unwrap();
-        source
-            .record_proof(&first_proof, &sample_provider_key())
-            .unwrap();
-        let first = source
-            .record_verdict_with(
-                &sample_verdict(&first_challenge, first_proof.proof_digest()),
-                &sample_auditor_keys(),
-                1,
-                |_| panic!("success must not invoke repair handoff"),
-            )
-            .unwrap()
-            .reputation_work;
+        accept_challenge_and_proof(&source, &first_challenge, &first_proof);
+        let first = accept_verdict_with_reputation(
+            &source,
+            &sample_verdict(&first_challenge, first_proof.proof_digest()),
+        );
         source
             .acknowledge_reputation_terminal(first.sequence, first.work_digest)
             .unwrap();
 
         let second_challenge = next_challenge(&first_challenge, 1);
         let second_proof = sample_proof(&second_challenge);
-        source.record_challenge(&second_challenge).unwrap();
-        source
-            .record_proof(&second_proof, &sample_provider_key())
-            .unwrap();
-        let second = source
-            .record_verdict_with(
-                &sample_verdict(&second_challenge, second_proof.proof_digest()),
-                &sample_auditor_keys(),
-                1,
-                |_| panic!("success must not invoke repair handoff"),
-            )
-            .unwrap()
-            .reputation_work;
+        accept_challenge_and_proof(&source, &second_challenge, &second_proof);
+        let second = accept_verdict_with_reputation(
+            &source,
+            &sample_verdict(&second_challenge, second_proof.proof_digest()),
+        );
         let checkpoint = source.checkpoint();
         let canonical = norito::to_bytes(&checkpoint).expect("encode source checkpoint");
 
@@ -4280,21 +4248,11 @@ mod tests {
         ));
 
         let proof = sample_proof(&first);
-        tracker
-            .record_proof(&proof, &sample_provider_key())
-            .unwrap();
-        tracker
-            .record_verdict(
-                &sample_verdict(&first, proof.proof_digest()),
-                &sample_auditor_keys(),
-                1,
-            )
-            .unwrap();
+        accept_proof(&tracker, &proof);
+        accept_verdict(&tracker, &sample_verdict(&first, proof.proof_digest()));
         tracker.record_challenge(&second).unwrap();
         let proof = sample_proof(&second);
-        tracker
-            .record_proof(&proof, &sample_provider_key())
-            .unwrap();
+        accept_proof(&tracker, &proof);
         assert!(matches!(
             tracker.record_verdict(
                 &sample_verdict(&second, proof.proof_digest()),
@@ -4330,23 +4288,14 @@ mod tests {
         let source = PorTracker::with_entry_limit(4);
         let finalized = sample_challenge();
         let finalized_proof = sample_proof(&finalized);
-        source.record_challenge(&finalized).unwrap();
-        source
-            .record_proof(&finalized_proof, &sample_provider_key())
-            .unwrap();
-        source
-            .record_verdict(
-                &sample_verdict(&finalized, finalized_proof.proof_digest()),
-                &sample_auditor_keys(),
-                1,
-            )
-            .unwrap();
+        accept_challenge_and_proof(&source, &finalized, &finalized_proof);
+        accept_verdict(
+            &source,
+            &sample_verdict(&finalized, finalized_proof.proof_digest()),
+        );
         let pending = next_challenge(&finalized, 1);
         let pending_proof = sample_proof(&pending);
-        source.record_challenge(&pending).unwrap();
-        source
-            .record_proof(&pending_proof, &sample_provider_key())
-            .unwrap();
+        accept_challenge_and_proof(&source, &pending, &pending_proof);
 
         let checkpoint = source.checkpoint();
         let encoded = norito::to_bytes(&checkpoint).unwrap();
@@ -4376,15 +4325,8 @@ mod tests {
         let source = PorTracker::default();
         let challenge = sample_challenge();
         let proof = sample_proof(&challenge);
-        source.record_challenge(&challenge).unwrap();
-        source.record_proof(&proof, &sample_provider_key()).unwrap();
-        source
-            .record_verdict(
-                &sample_verdict(&challenge, proof.proof_digest()),
-                &sample_auditor_keys(),
-                1,
-            )
-            .unwrap();
+        accept_challenge_and_proof(&source, &challenge, &proof);
+        accept_verdict(&source, &sample_verdict(&challenge, proof.proof_digest()));
 
         let mut checkpoint = source.checkpoint();
         checkpoint.finalized[0].verdict.auditor_signatures[0].signature[0] ^= 1;
@@ -4400,15 +4342,8 @@ mod tests {
         let source = PorTracker::default();
         let challenge = sample_challenge();
         let proof = sample_proof(&challenge);
-        source.record_challenge(&challenge).unwrap();
-        source.record_proof(&proof, &sample_provider_key()).unwrap();
-        source
-            .record_verdict(
-                &sample_verdict(&challenge, proof.proof_digest()),
-                &sample_auditor_keys(),
-                1,
-            )
-            .unwrap();
+        accept_challenge_and_proof(&source, &challenge, &proof);
+        accept_verdict(&source, &sample_verdict(&challenge, proof.proof_digest()));
         let work = source
             .next_reputation_terminal_work()
             .unwrap()
@@ -4451,13 +4386,8 @@ mod tests {
         let challenge = sample_challenge();
         let proof = sample_proof(&challenge);
         let verdict = sample_verdict(&challenge, proof.proof_digest());
-        tracker.record_challenge(&challenge).unwrap();
-        tracker
-            .record_proof(&proof, &sample_provider_key())
-            .unwrap();
-        tracker
-            .record_verdict(&verdict, &sample_auditor_keys(), 1)
-            .unwrap();
+        accept_challenge_and_proof(&tracker, &challenge, &proof);
+        accept_verdict(&tracker, &verdict);
         let work = tracker
             .next_reputation_terminal_work()
             .unwrap()
@@ -4601,13 +4531,8 @@ mod tests {
         let challenge = sample_challenge();
         let proof = sample_proof(&challenge);
         let verdict = sample_verdict(&challenge, proof.proof_digest());
-        tracker.record_challenge(&challenge).unwrap();
-        tracker
-            .record_proof(&proof, &sample_provider_key())
-            .unwrap();
-        tracker
-            .record_verdict(&verdict, &sample_auditor_keys(), 1)
-            .unwrap();
+        accept_challenge_and_proof(&tracker, &challenge, &proof);
+        accept_verdict(&tracker, &verdict);
         let work = tracker
             .next_reputation_terminal_work()
             .unwrap()
@@ -4680,19 +4605,11 @@ mod tests {
         let tracker = PorTracker::with_entry_limit(1);
         let challenge = sample_challenge();
         let proof = sample_proof(&challenge);
-        tracker.record_challenge(&challenge).unwrap();
-        tracker
-            .record_proof(&proof, &sample_provider_key())
-            .unwrap();
-        let work = tracker
-            .record_verdict_with(
-                &sample_verdict(&challenge, proof.proof_digest()),
-                &sample_auditor_keys(),
-                1,
-                |_| panic!("success must not invoke repair handoff"),
-            )
-            .unwrap()
-            .reputation_work;
+        accept_challenge_and_proof(&tracker, &challenge, &proof);
+        let work = accept_verdict_with_reputation(
+            &tracker,
+            &sample_verdict(&challenge, proof.proof_digest()),
+        );
         tracker
             .acknowledge_reputation_terminal(work.sequence, work.work_digest)
             .unwrap();
@@ -4737,35 +4654,19 @@ mod tests {
         let tracker = PorTracker::with_entry_limit(2);
         let first_challenge = sample_challenge();
         let first_proof = sample_proof(&first_challenge);
-        tracker.record_challenge(&first_challenge).unwrap();
-        tracker
-            .record_proof(&first_proof, &sample_provider_key())
-            .unwrap();
-        let first_work = tracker
-            .record_verdict_with(
-                &sample_verdict(&first_challenge, first_proof.proof_digest()),
-                &sample_auditor_keys(),
-                1,
-                |_| panic!("success must not invoke repair handoff"),
-            )
-            .unwrap()
-            .reputation_work;
+        accept_challenge_and_proof(&tracker, &first_challenge, &first_proof);
+        let first_work = accept_verdict_with_reputation(
+            &tracker,
+            &sample_verdict(&first_challenge, first_proof.proof_digest()),
+        );
 
         let second_challenge = next_challenge(&first_challenge, 1);
         let second_proof = sample_proof(&second_challenge);
-        tracker.record_challenge(&second_challenge).unwrap();
-        tracker
-            .record_proof(&second_proof, &sample_provider_key())
-            .unwrap();
-        let second_work = tracker
-            .record_verdict_with(
-                &sample_verdict(&second_challenge, second_proof.proof_digest()),
-                &sample_auditor_keys(),
-                1,
-                |_| panic!("success must not invoke repair handoff"),
-            )
-            .unwrap()
-            .reputation_work;
+        accept_challenge_and_proof(&tracker, &second_challenge, &second_proof);
+        let second_work = accept_verdict_with_reputation(
+            &tracker,
+            &sample_verdict(&second_challenge, second_proof.proof_digest()),
+        );
         tracker
             .acknowledge_reputation_terminal(first_work.sequence, first_work.work_digest)
             .unwrap();
@@ -5056,12 +4957,7 @@ mod tests {
         challenge.sample_count = 1;
         challenge.sample_indices = vec![0];
         tracker.record_challenge(&challenge).unwrap();
-        let mut verdict = sample_verdict(&challenge, [1; 32]);
-        verdict.proof_digest = None;
-        verdict.outcome = AuditOutcomeV1::Failed;
-        verdict.failure_reason = Some("timeout".to_string());
-        verdict.decided_at = challenge.deadline_at;
-        resign_sample_verdict(&mut verdict);
+        let verdict = signed_failure_without_proof(&challenge, [1; 32], "timeout");
         let stats = tracker
             .record_verdict(&verdict, &sample_auditor_keys(), 1)
             .unwrap();
@@ -5083,10 +4979,7 @@ mod tests {
             let tracker = PorTracker::default();
             let challenge = next_challenge(&sample_challenge(), index as u64);
             let proof = sample_proof(&challenge);
-            tracker.record_challenge(&challenge).unwrap();
-            tracker
-                .record_proof(&proof, &sample_provider_key())
-                .unwrap();
+            accept_challenge_and_proof(&tracker, &challenge, &proof);
             let mut verdict = sample_verdict(&challenge, proof.proof_digest());
             verdict.outcome = outcome;
             verdict.failure_reason = (outcome == AuditOutcomeV1::Repaired)
@@ -5156,10 +5049,7 @@ mod tests {
         let tracker = PorTracker::default();
         let challenge = sample_challenge();
         let proof = sample_proof(&challenge);
-        tracker.record_challenge(&challenge).unwrap();
-        tracker
-            .record_proof(&proof, &sample_provider_key())
-            .unwrap();
+        accept_challenge_and_proof(&tracker, &challenge, &proof);
         let valid = sample_verdict(&challenge, proof.proof_digest());
 
         for mutation in 0..5 {
@@ -5271,10 +5161,7 @@ mod tests {
         let tracker = PorTracker::default();
         let challenge = sample_challenge();
         let proof = sample_proof(&challenge);
-        tracker.record_challenge(&challenge).unwrap();
-        tracker
-            .record_proof(&proof, &sample_provider_key())
-            .unwrap();
+        accept_challenge_and_proof(&tracker, &challenge, &proof);
         let mut verdict = sample_verdict(&challenge, proof.proof_digest());
         verdict.outcome = AuditOutcomeV1::Failed;
         verdict.failure_reason = Some("proof verification failed".to_owned());
@@ -5306,12 +5193,8 @@ mod tests {
         let tracker = PorTracker::default();
         let challenge = sample_challenge();
         tracker.record_challenge(&challenge).unwrap();
-        let mut verdict = sample_verdict(&challenge, [0x11; 32]);
-        verdict.outcome = AuditOutcomeV1::Failed;
-        verdict.proof_digest = None;
-        verdict.decided_at = challenge.deadline_at;
-        verdict.failure_reason = Some("provider missed the challenge".to_owned());
-        resign_sample_verdict(&mut verdict);
+        let verdict =
+            signed_failure_without_proof(&challenge, [0x11; 32], "provider missed the challenge");
         let handoff_calls = AtomicUsize::new(0);
 
         let first = tracker
@@ -5347,12 +5230,8 @@ mod tests {
         let tracker = PorTracker::default();
         let challenge = sample_challenge();
         tracker.record_challenge(&challenge).unwrap();
-        let mut verdict = sample_verdict(&challenge, [0x11; 32]);
-        verdict.outcome = AuditOutcomeV1::Failed;
-        verdict.proof_digest = None;
-        verdict.decided_at = challenge.deadline_at;
-        verdict.failure_reason = Some("provider missed the challenge".to_owned());
-        resign_sample_verdict(&mut verdict);
+        let verdict =
+            signed_failure_without_proof(&challenge, [0x11; 32], "provider missed the challenge");
 
         assert!(matches!(
             tracker.record_verdict_with(&verdict, &sample_auditor_keys(), 1, |_| Ok([0xFF; 32])),

@@ -576,7 +576,9 @@ enum TranscriptBindingV1 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ProofTranscriptCoreV1 {
+/// Shared immutable proof-transcript state exposed as the two public transcript
+/// wrappers' dereference target.
+pub struct ProofTranscriptCoreV1 {
     binding: TranscriptBindingV1,
     matrix_seed: MatrixSeedV1,
     relation_digest: [u8; 32],
@@ -1096,6 +1098,7 @@ pub(crate) fn derive_presentation_challenge_v1(
     derive_presentation_challenge_from_components_v1(binding, &[pre_challenge_commitments])
 }
 
+#[cfg(test)]
 fn derive_presentation_challenge_from_components_v1(
     binding: PresentationChallengeBindingV1,
     pre_challenge_commitment_components: &[&[u8]],

@@ -1,0 +1,60 @@
+{
+  "schema": "sorafs.governance_dag.runtime_signed_index.v1",
+  "source": "filesystem",
+  "root": "__GOVERNANCE_ROOT__",
+  "generated_at": 1800000800,
+  "publisher_peer_id": "runtime-peer-a",
+  "publisher_peer_id_hex": "72756e74696d652d706565722d61",
+  "publisher_public_key_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+  "head_block_cid_hex": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+  "head_path": "runtime-dag/head.to",
+  "block_count": 2,
+  "by_encoded_blake3": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": [
+      0
+    ],
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": [
+      1
+    ]
+  },
+  "by_payload_kind": {
+    "deal_settlement": [
+      0
+    ],
+    "reputation_snapshot": [
+      1
+    ]
+  },
+  "blocks": [
+    {
+      "position": 0,
+      "sequence": 0,
+      "payload_kind": "deal_settlement",
+      "encoded_blake3": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "encoded_len": 128,
+      "encoded_path": "settlements/deal-a/00000000000000000001.to",
+      "json_path": "settlements/deal-a/00000000000000000001.json",
+      "node_cid_hex": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "prev_node_cid_hex": null,
+      "block_cid_hex": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "prev_block_cid_hex": null,
+      "block_path": "runtime-dag/blocks/00000000000000000000_cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.to",
+      "published_at_unix": 1800000700
+    },
+    {
+      "position": 1,
+      "sequence": 1,
+      "payload_kind": "reputation_snapshot",
+      "encoded_blake3": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "encoded_len": 256,
+      "encoded_path": "reputation/snapshots/snapshot-a.to",
+      "json_path": "reputation/snapshots/snapshot-a.json",
+      "node_cid_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "prev_node_cid_hex": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "block_cid_hex": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "prev_block_cid_hex": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "block_path": "runtime-dag/blocks/00000000000000000001_dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.to",
+      "published_at_unix": 1800000701
+    }
+  ]
+}

@@ -640,57 +640,7 @@ mod tests {
 
     #[test]
     fn parses_operations_and_totals() {
-        let json = r#"
-        {
-            "rows": 20000,
-            "padded_rows": 32768,
-            "column_count": 16,
-            "trace_log2": 15,
-            "lde_log2": 18,
-            "execution_mode": "gpu",
-            "gpu_backend": "metal",
-            "operations": [
-                {
-                    "operation": "fft",
-                    "columns": 16,
-                    "input_len": 32768,
-                    "cpu": {"mean_ms": 110.0},
-                    "gpu": {"mean_ms": 130.0},
-                    "speedup": {"ratio": 0.85, "delta_ms": -20.0}
-                },
-                {
-                    "operation": "lde",
-                    "columns": 16,
-                    "input_len": 262144,
-                    "cpu": {"mean_ms": 1750.0},
-                    "gpu": {"mean_ms": 1570.0},
-                    "speedup": {"ratio": 1.11, "delta_ms": 180.0},
-                    "zero_fill": {"bytes": 33554432, "ms": {"mean_ms": 0.31}}
-                }
-            ],
-            "metal_dispatch_queue": {
-                "limit": 8,
-                "dispatch_count": 32,
-                "max_in_flight": 4,
-                "busy_ms": 1200.0,
-                "overlap_ms": 600.0,
-                "window_ms": 2000.0,
-                "queues": [
-                    {"index": 0, "dispatch_count": 16, "max_in_flight": 2, "busy_ms": 500.0, "overlap_ms": 100.0}
-                ]
-            },
-            "column_staging": {
-                "batches": 32,
-                "flatten_ms": 420.0,
-                "wait_ms": 180.0,
-                "wait_ratio": 0.3
-            },
-            "poseidon_microbench": {
-                "default": {"mode": "default", "columns": 64, "states": 262144, "mean_ms": 457.0},
-                "scalar_lane": {"mode": "scalar", "columns": 64, "states": 262144, "mean_ms": 462.0},
-                "speedup_vs_scalar": 1.01
-            }
-        }"#;
+        let json = concat!(include_str!("fixtures/v1/metal-01.json"), r#"        }"#);
         let value: Value = json::from_str(json).expect("parse sample JSON");
         let summary =
             ProfileSummary::from_value("sample.json".to_owned(), &value).expect("summary");

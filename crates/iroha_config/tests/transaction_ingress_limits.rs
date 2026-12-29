@@ -24,13 +24,14 @@ fn parse_actual_config(inline_toml: &str) -> Result<ActualConfig, String> {
 #[test]
 fn transaction_ingress_limits_have_nonzero_production_defaults() {
     let config = parse_actual_config("").expect("default transaction-ingress config should parse");
+    let ingress = &config.torii.transaction_ingress;
 
     assert_eq!(
-        config.torii.transaction_ingress.max_concurrent_compute_jobs,
+        ingress.max_concurrent_compute_jobs,
         defaults::torii::TRANSACTION_INGRESS_MAX_CONCURRENT_COMPUTE_JOBS
     );
     assert_eq!(
-        config.torii.transaction_ingress.max_batch_transactions,
+        ingress.max_batch_transactions,
         defaults::torii::TRANSACTION_INGRESS_MAX_BATCH_TRANSACTIONS
     );
 }
@@ -45,23 +46,10 @@ max_batch_transactions = 17
 ",
     )
     .expect("nonzero transaction-ingress limits should parse");
+    let ingress = &config.torii.transaction_ingress;
 
-    assert_eq!(
-        config
-            .torii
-            .transaction_ingress
-            .max_concurrent_compute_jobs
-            .get(),
-        3
-    );
-    assert_eq!(
-        config
-            .torii
-            .transaction_ingress
-            .max_batch_transactions
-            .get(),
-        17
-    );
+    assert_eq!(ingress.max_concurrent_compute_jobs.get(), 3);
+    assert_eq!(ingress.max_batch_transactions.get(), 17);
 }
 
 #[test]

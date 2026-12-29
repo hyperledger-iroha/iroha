@@ -1,0 +1,6 @@
+
+seiyaku Callee {
+  view fn quote(quantity other_amount, quantity min_out) -> quantity {
+    return other_amount;
+  }
+}

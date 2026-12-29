@@ -22,6 +22,7 @@ use iroha::{
     config::{AnonymityPolicy, Config, default_connect_queue_root},
     data_model::{
         ChainId,
+        account::AccountId,
         confidential::ConfidentialEncryptedPayload,
         domain::DomainId,
         prelude::{
@@ -43,7 +44,10 @@ use iroha_core::{
 };
 use iroha_data_model::{
     confidential::ConfidentialStatus,
-    isi::verifying_keys,
+    isi::{
+        verifying_keys,
+        zk::{RegisterZkAsset, Shield, Unshield, ZkAssetMode, ZkTransfer},
+    },
     proof::{ProofAttachment, VerifyingKeyId, VerifyingKeyRecord},
     zk::BackendTag,
 };
@@ -470,6 +474,17 @@ fn localnet_lifecycle_source_peer_id(index: usize, peer_id: &str) -> String {
     format!("peer-{index}@production-localnet:{peer_id}")
 }
 
+fn localnet_lifecycle_unit_recorder(root: PathBuf) -> LocalnetLifecycleArtifactRecorder {
+    LocalnetLifecycleArtifactRecorder {
+        root: Some(root),
+        run_id: "production-4-peer-localnet-unit".to_owned(),
+        chain_id: "kagemusha-production-localnet-unit".to_owned(),
+        peer_ids: (0..4)
+            .map(|index| format!("peer-{index}@production-localnet"))
+            .collect(),
+    }
+}
+
 fn validate_localnet_lifecycle_release_chain_id(chain_id: &str) -> Result<()> {
     let lower = chain_id.to_ascii_lowercase();
     let has_forbidden_marker = [
@@ -577,6 +592,151 @@ fn live_halo2_attachment(seed: [u8; 32]) -> ProofAttachment {
         proof_box,
         live_halo2_verifying_key_id(),
     )
+}
+
+fn wonderland_asset(name: &str) -> AssetDefinitionId {
+    AssetDefinitionId::new(
+        DomainId::try_new("wonderland", "universal").expect("fixture domain"),
+        name.parse().expect("fixture asset name"),
+    )
+}
+
+fn register_numeric_asset(asset_definition: &AssetDefinitionId) -> InstructionBox {
+    let id = asset_definition.clone();
+    Register::asset_definition(
+        AssetDefinition::numeric(id.clone()).with_name(id.name().to_string()),
+    )
+    .into()
+}
+
+fn mint_asset(
+    asset_definition: &AssetDefinitionId,
+    account: &AccountId,
+    amount: u64,
+) -> InstructionBox {
+    Mint::asset_quantity(
+        amount,
+        AssetId::new(asset_definition.clone(), account.clone()),
+    )
+    .into()
+}
+
+fn register_zk_asset(
+    asset_definition: &AssetDefinitionId,
+    mode: ZkAssetMode,
+    allow_shield: bool,
+    allow_unshield: bool,
+) -> InstructionBox {
+    RegisterZkAsset::new(
+        asset_definition.clone(),
+        mode,
+        allow_shield,
+        allow_unshield,
+        None,
+        None,
+        None,
+    )
+    .into()
+}
+
+fn hybrid_asset_setup(
+    asset_definition: &AssetDefinitionId,
+    owner: &AccountId,
+    mint: u64,
+    allow_shield: bool,
+    allow_unshield: bool,
+) -> Vec<InstructionBox> {
+    vec![
+        register_numeric_asset(asset_definition),
+        mint_asset(asset_definition, owner, mint),
+        register_zk_asset(
+            asset_definition,
+            ZkAssetMode::Hybrid,
+            allow_shield,
+            allow_unshield,
+        ),
+    ]
+}
+
+fn zknative_asset_setup(asset_definition: &AssetDefinitionId) -> Vec<InstructionBox> {
+    vec![
+        register_numeric_asset(asset_definition),
+        register_zk_asset(asset_definition, ZkAssetMode::ZkNative, false, false),
+    ]
+}
+
+fn shield_asset(
+    asset_definition: &AssetDefinitionId,
+    account: &AccountId,
+    amount: u128,
+    commitment: [u8; 32],
+) -> InstructionBox {
+    Shield::new(
+        asset_definition.clone(),
+        account.clone(),
+        amount,
+        commitment,
+        live_encrypted_payload(commitment),
+    )
+    .into()
+}
+
+fn live_zk_transfer(asset_definition: &AssetDefinitionId, commitment: [u8; 32]) -> InstructionBox {
+    zk_transfer_instruction(
+        asset_definition,
+        commitment,
+        live_halo2_attachment(commitment),
+    )
+}
+
+fn zk_transfer_instruction(
+    asset_definition: &AssetDefinitionId,
+    commitment: [u8; 32],
+    attachment: ProofAttachment,
+) -> InstructionBox {
+    ZkTransfer::new(
+        asset_definition.clone(),
+        Vec::new(),
+        vec![commitment],
+        attachment,
+        None,
+    )
+    .into()
+}
+
+fn live_unshield(
+    asset_definition: &AssetDefinitionId,
+    account: &AccountId,
+    amount: u128,
+    nullifier: [u8; 32],
+) -> InstructionBox {
+    unshield_instruction(
+        asset_definition,
+        account,
+        amount,
+        nullifier,
+        live_halo2_attachment(nullifier),
+        None,
+    )
+}
+
+fn unshield_instruction(
+    asset_definition: &AssetDefinitionId,
+    account: &AccountId,
+    amount: u128,
+    nullifier: [u8; 32],
+    attachment: ProofAttachment,
+    root_hint: Option<[u8; 32]>,
+) -> InstructionBox {
+    Unshield::new(
+        asset_definition.clone(),
+        account.clone(),
+        amount,
+        vec![nullifier],
+        attachment,
+        root_hint,
+    )
+    .into()
 }
 
 fn attachment_with_corrupted_proof(seed: [u8; 32]) -> ProofAttachment {
@@ -945,6 +1105,22 @@ fn quantity_balance_any(clients: &[Client], id: AssetId) -> Result<Quantity> {
         .unwrap_or_else(|| eyre!("no client available for balance query")))
 }
 
+fn assert_quantity_balance_any(
+    clients: &[Client],
+    asset_definition: &AssetDefinitionId,
+    account: &AccountId,
+    expected: u32,
+) -> Result<()> {
+    assert_eq!(
+        quantity_balance_any(
+            clients,
+            AssetId::new(asset_definition.clone(), account.clone()),
+        )?,
+        Quantity::from(expected),
+    );
+    Ok(())
+}
+
 async fn wait_for_quantity_balance(
     client: &Client,
     id: AssetId,
@@ -1215,6 +1391,51 @@ fn accepted_or_expected_rejection(
     }
 }
 
+fn single_instruction_transaction(
+    client: &Client,
+    instruction: InstructionBox,
+) -> SignedTransaction {
+    client.build_transaction_from_items(
+        vec![instruction],
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        iroha_data_model::metadata::Metadata::default(),
+    )
+}
+
+async fn rejected_instruction_reaches_live_peer(
+    network: &sandbox::SerializedNetwork,
+    tx_builder_client: &Client,
+    peer_clients: &[Client],
+    non_empty_target: &mut u64,
+    instruction: InstructionBox,
+    label: &str,
+    expected_error_terms: &[&str],
+) -> Result<bool> {
+    let denied_tx = single_instruction_transaction(tx_builder_client, instruction);
+    let denied_outcome = accepted_or_expected_rejection(
+        submit_transaction_on_any_peer(
+            peer_clients,
+            &denied_tx,
+            &format!("{label} unexpectedly accepted"),
+        ),
+        |text| expected_error_terms.iter().any(|term| text.contains(term)),
+        &format!("expected {label} rejection, got"),
+    );
+
+    if denied_outcome.was_accepted() {
+        submit_and_wait_non_empty_block(
+            network,
+            tx_builder_client,
+            peer_clients,
+            vec![Log::new(Level::INFO, format!("post rejected {label} barrier")).into()],
+            non_empty_target,
+            &format!("post rejected {label} barrier failed"),
+        )
+        .await?;
+    }
+    Ok(denied_outcome.reached_live_peer())
+}
+
 async fn submit_and_wait_non_empty_block(
     network: &sandbox::SerializedNetwork,
     tx_builder_client: &Client,
@@ -1438,11 +1659,124 @@ async fn wait_for_torii_ready_quorum(
     }
 }
 
-struct ConfidentialLocalnetCtx {
+type ConfidentialLocalnetCtx = (sandbox::SerializedNetwork, Client, Vec<Client>, u64);
+
+struct ConfidentialRejectionFixture {
     network: sandbox::SerializedNetwork,
     tx_builder_client: Client,
     peer_clients: Vec<Client>,
     non_empty_target: u64,
+    source: AccountId,
+    asset_def: AssetDefinitionId,
+}
+
+impl ConfidentialRejectionFixture {
+    async fn start(test_name: &str, asset_name: &str) -> Result<Option<Self>> {
+        let Some((network, tx_builder_client, peer_clients, non_empty_target)) =
+            start_confidential_localnet(test_name).await?
+        else {
+            return Ok(None);
+        };
+        let source = tx_builder_client.account.clone();
+        Ok(Some(Self {
+            network,
+            tx_builder_client,
+            peer_clients,
+            non_empty_target,
+            source,
+            asset_def: wonderland_asset(asset_name),
+        }))
+    }
+
+    async fn submit(&mut self, instructions: Vec<InstructionBox>, context: &str) -> Result<()> {
+        submit_and_wait_non_empty_block(
+            &self.network,
+            &self.tx_builder_client,
+            &self.peer_clients,
+            instructions,
+            &mut self.non_empty_target,
+            context,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn prepare_hybrid(
+        &mut self,
+        mint: u64,
+        allow_shield: bool,
+        allow_unshield: bool,
+        context: &str,
+    ) -> Result<()> {
+        let instructions = hybrid_asset_setup(
+            &self.asset_def,
+            &self.source,
+            mint,
+            allow_shield,
+            allow_unshield,
+        );
+        self.submit(instructions, context).await
+    }
+
+    async fn prepare_numeric(&mut self, mint: u64, context: &str) -> Result<()> {
+        let instructions = vec![
+            register_numeric_asset(&self.asset_def),
+            mint_asset(&self.asset_def, &self.source, mint),
+        ];
+        self.submit(instructions, context).await
+    }
+
+    async fn shield(&mut self, amount: u128, commitment: [u8; 32], context: &str) -> Result<()> {
+        let instruction = shield_asset(&self.asset_def, &self.source, amount, commitment);
+        self.submit(vec![instruction], context).await
+    }
+
+    async fn rejects(
+        &mut self,
+        instruction: InstructionBox,
+        label: &str,
+        expected_error_terms: &[&str],
+    ) -> Result<bool> {
+        rejected_instruction_reaches_live_peer(
+            &self.network,
+            &self.tx_builder_client,
+            &self.peer_clients,
+            &mut self.non_empty_target,
+            instruction,
+            label,
+            expected_error_terms,
+        )
+        .await
+    }
+
+    fn assert_balance(&self, expected: u32) -> Result<()> {
+        assert_quantity_balance_any(&self.peer_clients, &self.asset_def, &self.source, expected)
+    }
+
+    fn balance_quorum(&self) -> usize {
+        self.peer_clients.len().saturating_sub(1).max(1)
+    }
+
+    async fn wait_balance(&self, expected: u32, context: &str) -> Result<()> {
+        wait_for_quantity_balance(
+            &self.tx_builder_client,
+            AssetId::new(self.asset_def.clone(), self.source.clone()),
+            Quantity::from(expected),
+            context,
+        )
+        .await
+    }
+
+    async fn wait_balance_quorum(&self, expected: u32, context: &str) -> Result<()> {
+        wait_for_quantity_balance_quorum(
+            &self.peer_clients,
+            AssetId::new(self.asset_def.clone(), self.source.clone()),
+            Quantity::from(expected),
+            self.balance_quorum(),
+            context,
+        )
+        .await
+    }
 }
 
 async fn start_confidential_localnet(test_name: &str) -> Result<Option<ConfidentialLocalnetCtx>> {
@@ -1514,12 +1848,7 @@ async fn start_confidential_localnet(test_name: &str) -> Result<Option<Confident
         )
         .await?;
 
-        return Ok(Some(ConfidentialLocalnetCtx {
-            network,
-            tx_builder_client,
-            peer_clients,
-            non_empty_target: 1_u64,
-        }));
+        return Ok(Some((network, tx_builder_client, peer_clients, 1_u64)));
     }
 
     Err(eyre!(
@@ -1529,15 +1858,11 @@ async fn start_confidential_localnet(test_name: &str) -> Result<Option<Confident
 
 #[tokio::test]
 async fn confidential_public_and_shielded_three_hop_localnet() -> Result<()> {
-    let Some(ConfidentialLocalnetCtx {
-        network,
-        tx_builder_client,
-        peer_clients,
-        mut non_empty_target,
-    }) = start_confidential_localnet(stringify!(
-        confidential_public_and_shielded_three_hop_localnet
-    ))
-    .await?
+    let Some((network, tx_builder_client, peer_clients, mut non_empty_target)) =
+        start_confidential_localnet(stringify!(
+            confidential_public_and_shielded_three_hop_localnet
+        ))
+        .await?
     else {
         return Ok(());
     };
@@ -1545,58 +1870,16 @@ async fn confidential_public_and_shielded_three_hop_localnet() -> Result<()> {
     let source = tx_builder_client.account.clone();
     let recipient = BOB_ID.clone();
 
-    let public_asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "zkpublichop".parse().unwrap(),
-    );
-    let shielded_asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "zkshieldhop".parse().unwrap(),
-    );
+    let public_asset_def = wonderland_asset("zkpublichop");
+    let shielded_asset_def = wonderland_asset("zkshieldhop");
 
     let setup_instructions: Vec<InstructionBox> = vec![
-        Register::asset_definition({
-            let __asset_definition_id = public_asset_def.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        })
-        .into(),
-        Register::asset_definition({
-            let __asset_definition_id = shielded_asset_def.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        })
-        .into(),
-        Mint::asset_quantity(
-            1_000_u64,
-            AssetId::new(public_asset_def.clone(), source.clone()),
-        )
-        .into(),
-        Mint::asset_quantity(
-            700_u64,
-            AssetId::new(shielded_asset_def.clone(), source.clone()),
-        )
-        .into(),
-        iroha_data_model::isi::zk::RegisterZkAsset::new(
-            public_asset_def.clone(),
-            iroha_data_model::isi::zk::ZkAssetMode::Hybrid,
-            true,
-            true,
-            None,
-            None,
-            None,
-        )
-        .into(),
-        iroha_data_model::isi::zk::RegisterZkAsset::new(
-            shielded_asset_def.clone(),
-            iroha_data_model::isi::zk::ZkAssetMode::Hybrid,
-            true,
-            true,
-            None,
-            None,
-            None,
-        )
-        .into(),
+        register_numeric_asset(&public_asset_def),
+        register_numeric_asset(&shielded_asset_def),
+        mint_asset(&public_asset_def, &source, 1_000_u64),
+        mint_asset(&shielded_asset_def, &source, 700_u64),
+        register_zk_asset(&public_asset_def, ZkAssetMode::Hybrid, true, true),
+        register_zk_asset(&shielded_asset_def, ZkAssetMode::Hybrid, true, true),
     ];
 
     submit_and_wait_non_empty_block(
@@ -1614,16 +1897,12 @@ async fn confidential_public_and_shielded_three_hop_localnet() -> Result<()> {
         &network,
         &tx_builder_client,
         &peer_clients,
-        vec![
-            iroha_data_model::isi::zk::Shield::new(
-                public_asset_def.clone(),
-                source.clone(),
-                600_u128,
-                marker(1),
-                live_encrypted_payload(marker(1)),
-            )
-            .into(),
-        ],
+        vec![shield_asset(
+            &public_asset_def,
+            &source,
+            600_u128,
+            marker(1),
+        )],
         &mut non_empty_target,
         "public-origin shield failed",
     )
@@ -1634,16 +1913,10 @@ async fn confidential_public_and_shielded_three_hop_localnet() -> Result<()> {
             &network,
             &tx_builder_client,
             &peer_clients,
-            vec![
-                iroha_data_model::isi::zk::ZkTransfer::new(
-                    public_asset_def.clone(),
-                    Vec::new(),
-                    vec![marker(output_commitment)],
-                    live_halo2_attachment(marker(output_commitment)),
-                    None,
-                )
-                .into(),
-            ],
+            vec![live_zk_transfer(
+                &public_asset_def,
+                marker(output_commitment),
+            )],
             &mut non_empty_target,
             "public-origin 3-hop shielded transfer failed",
         )
@@ -1655,16 +1928,10 @@ async fn confidential_public_and_shielded_three_hop_localnet() -> Result<()> {
             &network,
             &tx_builder_client,
             &peer_clients,
-            vec![
-                iroha_data_model::isi::zk::ZkTransfer::new(
-                    public_asset_def.clone(),
-                    Vec::new(),
-                    vec![marker(output_commitment)],
-                    live_halo2_attachment(marker(output_commitment)),
-                    None,
-                )
-                .into(),
-            ],
+            vec![live_zk_transfer(
+                &public_asset_def,
+                marker(output_commitment),
+            )],
             &mut non_empty_target,
             "public-origin second 3-hop shielded transfer failed",
         )
@@ -1675,17 +1942,12 @@ async fn confidential_public_and_shielded_three_hop_localnet() -> Result<()> {
         &network,
         &tx_builder_client,
         &peer_clients,
-        vec![
-            iroha_data_model::isi::zk::Unshield::new(
-                public_asset_def.clone(),
-                source.clone(),
-                250_u128,
-                vec![marker(31)],
-                live_halo2_attachment(marker(31)),
-                None,
-            )
-            .into(),
-        ],
+        vec![live_unshield(
+            &public_asset_def,
+            &source,
+            250_u128,
+            marker(31),
+        )],
         &mut non_empty_target,
         "public-origin unshield failed",
     )
@@ -1713,16 +1975,12 @@ async fn confidential_public_and_shielded_three_hop_localnet() -> Result<()> {
         &network,
         &tx_builder_client,
         &peer_clients,
-        vec![
-            iroha_data_model::isi::zk::Shield::new(
-                shielded_asset_def.clone(),
-                source.clone(),
-                500_u128,
-                marker(2),
-                live_encrypted_payload(marker(2)),
-            )
-            .into(),
-        ],
+        vec![shield_asset(
+            &shielded_asset_def,
+            &source,
+            500_u128,
+            marker(2),
+        )],
         &mut non_empty_target,
         "shielded-asset shield failed",
     )
@@ -1733,38 +1991,19 @@ async fn confidential_public_and_shielded_three_hop_localnet() -> Result<()> {
             &network,
             &tx_builder_client,
             &peer_clients,
-            vec![
-                iroha_data_model::isi::zk::ZkTransfer::new(
-                    shielded_asset_def.clone(),
-                    Vec::new(),
-                    vec![marker(output_commitment)],
-                    live_halo2_attachment(marker(output_commitment)),
-                    None,
-                )
-                .into(),
-            ],
+            vec![live_zk_transfer(
+                &shielded_asset_def,
+                marker(output_commitment),
+            )],
             &mut non_empty_target,
             "shielded-asset 3-hop transfer failed",
         )
         .await?;
     }
 
-    let source_public = quantity_balance_any(
-        &peer_clients,
-        AssetId::new(public_asset_def.clone(), source.clone()),
-    )?;
-    let recipient_public = quantity_balance_any(
-        &peer_clients,
-        AssetId::new(public_asset_def, recipient.clone()),
-    )?;
-    let source_shielded_public = quantity_balance_any(
-        &peer_clients,
-        AssetId::new(shielded_asset_def, source.clone()),
-    )?;
-
-    assert_eq!(source_public, Quantity::from(400_u32));
-    assert_eq!(recipient_public, Quantity::from(250_u32));
-    assert_eq!(source_shielded_public, Quantity::from(200_u32));
+    assert_quantity_balance_any(&peer_clients, &public_asset_def, &source, 400)?;
+    assert_quantity_balance_any(&peer_clients, &public_asset_def, &recipient, 250)?;
+    assert_quantity_balance_any(&peer_clients, &shielded_asset_def, &source, 200)?;
 
     Ok(())
 }
@@ -1772,49 +2011,24 @@ async fn confidential_public_and_shielded_three_hop_localnet() -> Result<()> {
 #[tokio::test]
 async fn confidential_public_two_three_hop_sequences_allow_multiple_unshields_localnet()
 -> Result<()> {
-    let Some(ConfidentialLocalnetCtx {
-        network,
-        tx_builder_client,
-        peer_clients,
-        mut non_empty_target,
-    }) = start_confidential_localnet(stringify!(
-        confidential_public_two_three_hop_sequences_allow_multiple_unshields_localnet
-    ))
-    .await?
+    let Some((network, tx_builder_client, peer_clients, mut non_empty_target)) =
+        start_confidential_localnet(stringify!(
+            confidential_public_two_three_hop_sequences_allow_multiple_unshields_localnet
+        ))
+        .await?
     else {
         return Ok(());
     };
 
     let source = tx_builder_client.account.clone();
     let recipient = BOB_ID.clone();
-    let asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "zkpublicdoubleunshield".parse().unwrap(),
-    );
+    let asset_def = wonderland_asset("zkpublicdoubleunshield");
 
     submit_and_wait_non_empty_block(
         &network,
         &tx_builder_client,
         &peer_clients,
-        vec![
-            Register::asset_definition({
-                let __asset_definition_id = asset_def.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .into(),
-            Mint::asset_quantity(900_u64, AssetId::new(asset_def.clone(), source.clone())).into(),
-            iroha_data_model::isi::zk::RegisterZkAsset::new(
-                asset_def.clone(),
-                iroha_data_model::isi::zk::ZkAssetMode::Hybrid,
-                true,
-                true,
-                None,
-                None,
-                None,
-            )
-            .into(),
-        ],
+        hybrid_asset_setup(&asset_def, &source, 900, true, true),
         &mut non_empty_target,
         "prepare public double-unshield flow",
     )
@@ -1824,16 +2038,7 @@ async fn confidential_public_two_three_hop_sequences_allow_multiple_unshields_lo
         &network,
         &tx_builder_client,
         &peer_clients,
-        vec![
-            iroha_data_model::isi::zk::Shield::new(
-                asset_def.clone(),
-                source.clone(),
-                600_u128,
-                marker(61),
-                live_encrypted_payload(marker(61)),
-            )
-            .into(),
-        ],
+        vec![shield_asset(&asset_def, &source, 600_u128, marker(61))],
         &mut non_empty_target,
         "double-unshield flow shield failed",
     )
@@ -1844,16 +2049,7 @@ async fn confidential_public_two_three_hop_sequences_allow_multiple_unshields_lo
             &network,
             &tx_builder_client,
             &peer_clients,
-            vec![
-                iroha_data_model::isi::zk::ZkTransfer::new(
-                    asset_def.clone(),
-                    Vec::new(),
-                    vec![marker(output_commitment)],
-                    live_halo2_attachment(marker(output_commitment)),
-                    None,
-                )
-                .into(),
-            ],
+            vec![live_zk_transfer(&asset_def, marker(output_commitment))],
             &mut non_empty_target,
             "double-unshield flow first 3-hop transfer failed",
         )
@@ -1865,16 +2061,7 @@ async fn confidential_public_two_three_hop_sequences_allow_multiple_unshields_lo
             &network,
             &tx_builder_client,
             &peer_clients,
-            vec![
-                iroha_data_model::isi::zk::ZkTransfer::new(
-                    asset_def.clone(),
-                    Vec::new(),
-                    vec![marker(output_commitment)],
-                    live_halo2_attachment(marker(output_commitment)),
-                    None,
-                )
-                .into(),
-            ],
+            vec![live_zk_transfer(&asset_def, marker(output_commitment))],
             &mut non_empty_target,
             "double-unshield flow second 3-hop transfer failed",
         )
@@ -1886,17 +2073,12 @@ async fn confidential_public_two_three_hop_sequences_allow_multiple_unshields_lo
             &network,
             &tx_builder_client,
             &peer_clients,
-            vec![
-                iroha_data_model::isi::zk::Unshield::new(
-                    asset_def.clone(),
-                    source.clone(),
-                    amount,
-                    vec![marker(nullifier)],
-                    live_halo2_attachment(marker(nullifier)),
-                    None,
-                )
-                .into(),
-            ],
+            vec![live_unshield(
+                &asset_def,
+                &source,
+                amount,
+                marker(nullifier),
+            )],
             &mut non_empty_target,
             "double-unshield flow unshield failed",
         )
@@ -1940,75 +2122,38 @@ async fn confidential_public_two_three_hop_sequences_allow_multiple_unshields_lo
 
 #[tokio::test]
 async fn confidential_shielded_asset_three_hop_localnet() -> Result<()> {
-    let Some(ConfidentialLocalnetCtx {
-        network,
-        tx_builder_client,
-        peer_clients,
-        mut non_empty_target,
-    }) = start_confidential_localnet(stringify!(confidential_shielded_asset_three_hop_localnet))
-        .await?
+    let Some((network, tx_builder_client, peer_clients, mut non_empty_target)) =
+        start_confidential_localnet(stringify!(confidential_shielded_asset_three_hop_localnet))
+            .await?
     else {
         return Ok(());
     };
 
     let source = tx_builder_client.account.clone();
-    let shielded_asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "zkshieldedthreehop".parse().unwrap(),
-    );
+    let shielded_asset_def = wonderland_asset("zkshieldedthreehop");
 
     submit_and_wait_non_empty_block(
         &network,
         &tx_builder_client,
         &peer_clients,
-        vec![
-            Register::asset_definition({
-                let __asset_definition_id = shielded_asset_def.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .into(),
-            Mint::asset_quantity(
-                700_u64,
-                AssetId::new(shielded_asset_def.clone(), source.clone()),
-            )
-            .into(),
-            iroha_data_model::isi::zk::RegisterZkAsset::new(
-                shielded_asset_def.clone(),
-                iroha_data_model::isi::zk::ZkAssetMode::Hybrid,
-                true,
-                true,
-                None,
-                None,
-                None,
-            )
-            .into(),
-        ],
+        hybrid_asset_setup(&shielded_asset_def, &source, 700, true, true),
         &mut non_empty_target,
         "prepare dedicated shielded-asset flow",
     )
     .await?;
 
-    let before_shield = quantity_balance_any(
-        &peer_clients,
-        AssetId::new(shielded_asset_def.clone(), source.clone()),
-    )?;
-    assert_eq!(before_shield, Quantity::from(700_u32));
+    assert_quantity_balance_any(&peer_clients, &shielded_asset_def, &source, 700)?;
 
     submit_and_wait_non_empty_block(
         &network,
         &tx_builder_client,
         &peer_clients,
-        vec![
-            iroha_data_model::isi::zk::Shield::new(
-                shielded_asset_def.clone(),
-                source.clone(),
-                500_u128,
-                marker(71),
-                live_encrypted_payload(marker(71)),
-            )
-            .into(),
-        ],
+        vec![shield_asset(
+            &shielded_asset_def,
+            &source,
+            500_u128,
+            marker(71),
+        )],
         &mut non_empty_target,
         "dedicated shielded-asset shield failed",
     )
@@ -2019,74 +2164,41 @@ async fn confidential_shielded_asset_three_hop_localnet() -> Result<()> {
             &network,
             &tx_builder_client,
             &peer_clients,
-            vec![
-                iroha_data_model::isi::zk::ZkTransfer::new(
-                    shielded_asset_def.clone(),
-                    Vec::new(),
-                    vec![marker(output_commitment)],
-                    live_halo2_attachment(marker(output_commitment)),
-                    None,
-                )
-                .into(),
-            ],
+            vec![live_zk_transfer(
+                &shielded_asset_def,
+                marker(output_commitment),
+            )],
             &mut non_empty_target,
             "dedicated shielded-asset 3-hop transfer failed",
         )
         .await?;
     }
 
-    let after_three_hops =
-        quantity_balance_any(&peer_clients, AssetId::new(shielded_asset_def, source))?;
-    assert_eq!(after_three_hops, Quantity::from(200_u32));
+    assert_quantity_balance_any(&peer_clients, &shielded_asset_def, &source, 200)?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn confidential_shielded_asset_three_hop_then_unshield_and_transfer_localnet() -> Result<()> {
-    let Some(ConfidentialLocalnetCtx {
-        network,
-        tx_builder_client,
-        peer_clients,
-        mut non_empty_target,
-    }) = start_confidential_localnet(stringify!(
-        confidential_shielded_asset_three_hop_then_unshield_and_transfer_localnet
-    ))
-    .await?
+    let Some((network, tx_builder_client, peer_clients, mut non_empty_target)) =
+        start_confidential_localnet(stringify!(
+            confidential_shielded_asset_three_hop_then_unshield_and_transfer_localnet
+        ))
+        .await?
     else {
         return Ok(());
     };
 
     let source = tx_builder_client.account.clone();
     let recipient = BOB_ID.clone();
-    let asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "zkshieldedunshieldflow".parse().unwrap(),
-    );
+    let asset_def = wonderland_asset("zkshieldedunshieldflow");
 
     submit_and_wait_non_empty_block(
         &network,
         &tx_builder_client,
         &peer_clients,
-        vec![
-            Register::asset_definition({
-                let __asset_definition_id = asset_def.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .into(),
-            Mint::asset_quantity(800_u64, AssetId::new(asset_def.clone(), source.clone())).into(),
-            iroha_data_model::isi::zk::RegisterZkAsset::new(
-                asset_def.clone(),
-                iroha_data_model::isi::zk::ZkAssetMode::Hybrid,
-                true,
-                true,
-                None,
-                None,
-                None,
-            )
-            .into(),
-        ],
+        hybrid_asset_setup(&asset_def, &source, 800, true, true),
         &mut non_empty_target,
         "prepare shielded-asset unshield flow",
     )
@@ -2096,16 +2208,7 @@ async fn confidential_shielded_asset_three_hop_then_unshield_and_transfer_localn
         &network,
         &tx_builder_client,
         &peer_clients,
-        vec![
-            iroha_data_model::isi::zk::Shield::new(
-                asset_def.clone(),
-                source.clone(),
-                500_u128,
-                marker(91),
-                live_encrypted_payload(marker(91)),
-            )
-            .into(),
-        ],
+        vec![shield_asset(&asset_def, &source, 500_u128, marker(91))],
         &mut non_empty_target,
         "shielded-asset unshield flow shield failed",
     )
@@ -2116,16 +2219,7 @@ async fn confidential_shielded_asset_three_hop_then_unshield_and_transfer_localn
             &network,
             &tx_builder_client,
             &peer_clients,
-            vec![
-                iroha_data_model::isi::zk::ZkTransfer::new(
-                    asset_def.clone(),
-                    Vec::new(),
-                    vec![marker(output_commitment)],
-                    live_halo2_attachment(marker(output_commitment)),
-                    None,
-                )
-                .into(),
-            ],
+            vec![live_zk_transfer(&asset_def, marker(output_commitment))],
             &mut non_empty_target,
             "shielded-asset unshield flow 3-hop transfer failed",
         )
@@ -2136,17 +2230,7 @@ async fn confidential_shielded_asset_three_hop_then_unshield_and_transfer_localn
         &network,
         &tx_builder_client,
         &peer_clients,
-        vec![
-            iroha_data_model::isi::zk::Unshield::new(
-                asset_def.clone(),
-                source.clone(),
-                220_u128,
-                vec![marker(95)],
-                live_halo2_attachment(marker(95)),
-                None,
-            )
-            .into(),
-        ],
+        vec![live_unshield(&asset_def, &source, 220_u128, marker(95))],
         &mut non_empty_target,
         "shielded-asset unshield flow unshield failed",
     )
@@ -2189,25 +2273,18 @@ async fn confidential_shielded_asset_three_hop_then_unshield_and_transfer_localn
 
 #[tokio::test]
 async fn confidential_dual_restart_stress_mid_flow_localnet() -> Result<()> {
-    let Some(ConfidentialLocalnetCtx {
-        network,
-        tx_builder_client,
-        peer_clients,
-        mut non_empty_target,
-    }) = start_confidential_localnet(stringify!(
-        confidential_dual_restart_stress_mid_flow_localnet
-    ))
-    .await?
+    let Some((network, tx_builder_client, peer_clients, mut non_empty_target)) =
+        start_confidential_localnet(stringify!(
+            confidential_dual_restart_stress_mid_flow_localnet
+        ))
+        .await?
     else {
         return Ok(());
     };
 
     let source = tx_builder_client.account.clone();
     let recipient = BOB_ID.clone();
-    let asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "zkrestartstress".parse().unwrap(),
-    );
+    let asset_def = wonderland_asset("zkrestartstress");
     let recorder = LocalnetLifecycleArtifactRecorder::from_env(
         &network,
         stringify!(confidential_dual_restart_stress_mid_flow_localnet),
@@ -2217,25 +2294,7 @@ async fn confidential_dual_restart_stress_mid_flow_localnet() -> Result<()> {
         &network,
         &tx_builder_client,
         &peer_clients,
-        vec![
-            Register::asset_definition({
-                let __asset_definition_id = asset_def.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .into(),
-            Mint::asset_quantity(1_100_u64, AssetId::new(asset_def.clone(), source.clone())).into(),
-            iroha_data_model::isi::zk::RegisterZkAsset::new(
-                asset_def.clone(),
-                iroha_data_model::isi::zk::ZkAssetMode::Hybrid,
-                true,
-                true,
-                None,
-                None,
-                None,
-            )
-            .into(),
-        ],
+        hybrid_asset_setup(&asset_def, &source, 1_100, true, true),
         &mut non_empty_target,
         "prepare dual-restart stress flow",
     )
@@ -2265,16 +2324,7 @@ async fn confidential_dual_restart_stress_mid_flow_localnet() -> Result<()> {
         &network,
         &tx_builder_client,
         &peer_clients,
-        vec![
-            iroha_data_model::isi::zk::Shield::new(
-                asset_def.clone(),
-                source.clone(),
-                700_u128,
-                marker(131),
-                live_encrypted_payload(marker(131)),
-            )
-            .into(),
-        ],
+        vec![shield_asset(&asset_def, &source, 700_u128, marker(131))],
         &mut non_empty_target,
         "dual-restart stress shield failed",
     )
@@ -2292,16 +2342,7 @@ async fn confidential_dual_restart_stress_mid_flow_localnet() -> Result<()> {
             &network,
             &tx_builder_client,
             &peer_clients,
-            vec![
-                iroha_data_model::isi::zk::ZkTransfer::new(
-                    asset_def.clone(),
-                    Vec::new(),
-                    vec![marker(output_commitment)],
-                    live_halo2_attachment(marker(output_commitment)),
-                    None,
-                )
-                .into(),
-            ],
+            vec![live_zk_transfer(&asset_def, marker(output_commitment))],
             &mut non_empty_target,
             "dual-restart stress first 3-hop transfer failed",
         )
@@ -2361,16 +2402,7 @@ async fn confidential_dual_restart_stress_mid_flow_localnet() -> Result<()> {
             &network,
             &tx_builder_client,
             &stable_submitters,
-            vec![
-                iroha_data_model::isi::zk::ZkTransfer::new(
-                    asset_def.clone(),
-                    Vec::new(),
-                    vec![marker(output_commitment)],
-                    live_halo2_attachment(marker(output_commitment)),
-                    None,
-                )
-                .into(),
-            ],
+            vec![live_zk_transfer(&asset_def, marker(output_commitment))],
             &mut non_empty_target,
             "dual-restart stress second 3-hop transfer failed",
         )
@@ -2403,17 +2435,7 @@ async fn confidential_dual_restart_stress_mid_flow_localnet() -> Result<()> {
         &network,
         &tx_builder_client,
         &stable_submitters,
-        vec![
-            iroha_data_model::isi::zk::Unshield::new(
-                asset_def.clone(),
-                source.clone(),
-                300_u128,
-                vec![marker(138)],
-                live_halo2_attachment(marker(138)),
-                None,
-            )
-            .into(),
-        ],
+        vec![live_unshield(&asset_def, &source, 300_u128, marker(138))],
         &mut non_empty_target,
         "dual-restart stress unshield failed",
     )
@@ -2468,49 +2490,24 @@ async fn confidential_dual_restart_stress_mid_flow_localnet() -> Result<()> {
 
 #[tokio::test]
 async fn confidential_combined_peer_downtime_and_timeout_pressure_localnet() -> Result<()> {
-    let Some(ConfidentialLocalnetCtx {
-        network,
-        tx_builder_client,
-        mut peer_clients,
-        mut non_empty_target,
-    }) = start_confidential_localnet(stringify!(
-        confidential_combined_peer_downtime_and_timeout_pressure_localnet
-    ))
-    .await?
+    let Some((network, tx_builder_client, mut peer_clients, mut non_empty_target)) =
+        start_confidential_localnet(stringify!(
+            confidential_combined_peer_downtime_and_timeout_pressure_localnet
+        ))
+        .await?
     else {
         return Ok(());
     };
 
     let source = tx_builder_client.account.clone();
     let recipient = BOB_ID.clone();
-    let asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "zkfaultpressure".parse().unwrap(),
-    );
+    let asset_def = wonderland_asset("zkfaultpressure");
 
     submit_and_wait_non_empty_block(
         &network,
         &tx_builder_client,
         &peer_clients,
-        vec![
-            Register::asset_definition({
-                let __asset_definition_id = asset_def.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .into(),
-            Mint::asset_quantity(900_u64, AssetId::new(asset_def.clone(), source.clone())).into(),
-            iroha_data_model::isi::zk::RegisterZkAsset::new(
-                asset_def.clone(),
-                iroha_data_model::isi::zk::ZkAssetMode::Hybrid,
-                true,
-                true,
-                None,
-                None,
-                None,
-            )
-            .into(),
-        ],
+        hybrid_asset_setup(&asset_def, &source, 900, true, true),
         &mut non_empty_target,
         "prepare combined downtime+timeout flow",
     )
@@ -2522,16 +2519,7 @@ async fn confidential_combined_peer_downtime_and_timeout_pressure_localnet() -> 
         &network,
         &tx_builder_client,
         &pressure_submitters,
-        vec![
-            iroha_data_model::isi::zk::Shield::new(
-                asset_def.clone(),
-                source.clone(),
-                500_u128,
-                marker(151),
-                live_encrypted_payload(marker(151)),
-            )
-            .into(),
-        ],
+        vec![shield_asset(&asset_def, &source, 500_u128, marker(151))],
         &mut non_empty_target,
         "combined downtime+timeout shield failed",
     )
@@ -2539,48 +2527,19 @@ async fn confidential_combined_peer_downtime_and_timeout_pressure_localnet() -> 
 
     let downtime_operations: Vec<(InstructionBox, &'static str)> = vec![
         (
-            iroha_data_model::isi::zk::ZkTransfer::new(
-                asset_def.clone(),
-                Vec::new(),
-                vec![marker(152)],
-                live_halo2_attachment(marker(152)),
-                None,
-            )
-            .into(),
+            live_zk_transfer(&asset_def, marker(152)),
             "combined downtime+timeout 3-hop transfer failed",
         ),
         (
-            iroha_data_model::isi::zk::ZkTransfer::new(
-                asset_def.clone(),
-                Vec::new(),
-                vec![marker(153)],
-                live_halo2_attachment(marker(153)),
-                None,
-            )
-            .into(),
+            live_zk_transfer(&asset_def, marker(153)),
             "combined downtime+timeout 3-hop transfer failed",
         ),
         (
-            iroha_data_model::isi::zk::ZkTransfer::new(
-                asset_def.clone(),
-                Vec::new(),
-                vec![marker(154)],
-                live_halo2_attachment(marker(154)),
-                None,
-            )
-            .into(),
+            live_zk_transfer(&asset_def, marker(154)),
             "combined downtime+timeout 3-hop transfer failed",
         ),
         (
-            iroha_data_model::isi::zk::Unshield::new(
-                asset_def.clone(),
-                source.clone(),
-                220_u128,
-                vec![marker(155)],
-                live_halo2_attachment(marker(155)),
-                None,
-            )
-            .into(),
+            live_unshield(&asset_def, &source, 220_u128, marker(155)),
             "combined downtime+timeout unshield failed",
         ),
     ];
@@ -2673,440 +2632,158 @@ async fn confidential_combined_peer_downtime_and_timeout_pressure_localnet() -> 
     Ok(())
 }
 
-#[tokio::test]
-async fn confidential_unshield_rejects_corrupted_proof_bytes_localnet() -> Result<()> {
-    let Some(ConfidentialLocalnetCtx {
-        network,
-        tx_builder_client,
-        peer_clients,
-        mut non_empty_target,
-    }) = start_confidential_localnet(stringify!(
-        confidential_unshield_rejects_corrupted_proof_bytes_localnet
-    ))
-    .await?
-    else {
-        return Ok(());
-    };
+#[derive(Clone, Copy)]
+enum RejectedUnshieldArtifact {
+    CorruptedProof,
+    CorruptedVerifyingKey,
+    WrongStatement,
+}
 
-    let source = tx_builder_client.account.clone();
-    let asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "zkbadproofbytes".parse().unwrap(),
-    );
-
-    submit_and_wait_non_empty_block(
-        &network,
-        &tx_builder_client,
-        &peer_clients,
-        vec![
-            Register::asset_definition({
-                let __asset_definition_id = asset_def.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .into(),
-            Mint::asset_quantity(400_u64, AssetId::new(asset_def.clone(), source.clone())).into(),
-            iroha_data_model::isi::zk::RegisterZkAsset::new(
-                asset_def.clone(),
-                iroha_data_model::isi::zk::ZkAssetMode::Hybrid,
-                true,
-                true,
-                None,
-                None,
-                None,
-            )
-            .into(),
-        ],
-        &mut non_empty_target,
-        "prepare corrupted-proof-bytes reject flow",
-    )
-    .await?;
-
-    submit_and_wait_non_empty_block(
-        &network,
-        &tx_builder_client,
-        &peer_clients,
-        vec![
-            iroha_data_model::isi::zk::Shield::new(
-                asset_def.clone(),
-                source.clone(),
-                250_u128,
-                marker(161),
-                live_encrypted_payload(marker(161)),
-            )
-            .into(),
-        ],
-        &mut non_empty_target,
-        "shield before corrupted-proof-bytes unshield failed",
-    )
-    .await?;
-
-    let denied_tx = tx_builder_client.build_transaction_from_items(
-        vec![InstructionBox::from(
-            iroha_data_model::isi::zk::Unshield::new(
-                asset_def.clone(),
-                source.clone(),
-                100_u128,
-                vec![marker(162)],
-                attachment_with_corrupted_proof(marker(163)),
-                None,
-            ),
-        )],
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        iroha_data_model::metadata::Metadata::default(),
-    );
-
-    let submit_result = submit_transaction_on_any_peer(
-        &peer_clients,
-        &denied_tx,
-        "corrupted-proof-bytes unshield unexpectedly accepted",
-    );
-    let denied_outcome = accepted_or_expected_rejection(
-        submit_result,
-        |text| {
-            text.contains("proof")
-                || text.contains("verify")
-                || text.contains("invalid")
-                || text.contains("envelope")
-        },
-        "expected corrupted-proof rejection, got",
-    );
-
-    if denied_outcome.was_accepted() {
-        submit_and_wait_non_empty_block(
-            &network,
-            &tx_builder_client,
-            &peer_clients,
-            vec![
-                Log::new(
-                    Level::INFO,
-                    "post corrupted-proof-bytes rejected unshield barrier".to_owned(),
-                )
-                .into(),
-            ],
-            &mut non_empty_target,
-            "post corrupted-proof-bytes barrier failed",
-        )
-        .await?;
-    }
-    if !denied_outcome.reached_live_peer() {
-        return Ok(());
+impl RejectedUnshieldArtifact {
+    fn attachment(self, seed: u8) -> ProofAttachment {
+        match self {
+            Self::CorruptedProof => attachment_with_corrupted_proof(marker(seed)),
+            Self::CorruptedVerifyingKey => attachment_with_corrupted_vk(marker(seed)),
+            Self::WrongStatement => live_halo2_attachment(marker(seed)),
+        }
     }
 
-    wait_for_quantity_balance(
-        &tx_builder_client,
-        AssetId::new(asset_def, source),
-        Quantity::from(150_u32),
-        "wait balance after corrupted-proof-bytes rejection",
-    )
-    .await?;
+    fn root_hint(self) -> Option<[u8; 32]> {
+        matches!(self, Self::WrongStatement).then(|| marker(199))
+    }
 
-    Ok(())
+    fn rejection_terms(self) -> &'static [&'static str] {
+        match self {
+            Self::CorruptedProof => &["proof", "verify", "invalid", "envelope"],
+            Self::CorruptedVerifyingKey => &["vk", "key", "verify", "invalid"],
+            Self::WrongStatement => &["root", "statement", "stale", "invalid"],
+        }
+    }
+}
+
+struct RejectedUnshieldCase {
+    label: &'static str,
+    asset_name: &'static str,
+    shield_marker: u8,
+    nullifier_marker: u8,
+    attachment_marker: u8,
+    artifact: RejectedUnshieldArtifact,
 }
 
 #[tokio::test]
-async fn confidential_unshield_rejects_corrupted_vk_bytes_localnet() -> Result<()> {
-    let Some(ConfidentialLocalnetCtx {
-        network,
-        tx_builder_client,
-        peer_clients,
-        mut non_empty_target,
-    }) = start_confidential_localnet(stringify!(
-        confidential_unshield_rejects_corrupted_vk_bytes_localnet
-    ))
-    .await?
-    else {
-        return Ok(());
-    };
-
-    let source = tx_builder_client.account.clone();
-    let asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "zkbadvkbytes".parse().unwrap(),
-    );
-
-    submit_and_wait_non_empty_block(
-        &network,
-        &tx_builder_client,
-        &peer_clients,
-        vec![
-            Register::asset_definition({
-                let __asset_definition_id = asset_def.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .into(),
-            Mint::asset_quantity(400_u64, AssetId::new(asset_def.clone(), source.clone())).into(),
-            iroha_data_model::isi::zk::RegisterZkAsset::new(
-                asset_def.clone(),
-                iroha_data_model::isi::zk::ZkAssetMode::Hybrid,
-                true,
-                true,
-                None,
-                None,
-                None,
-            )
-            .into(),
-        ],
-        &mut non_empty_target,
-        "prepare corrupted-vk-bytes reject flow",
-    )
-    .await?;
-
-    submit_and_wait_non_empty_block(
-        &network,
-        &tx_builder_client,
-        &peer_clients,
-        vec![
-            iroha_data_model::isi::zk::Shield::new(
-                asset_def.clone(),
-                source.clone(),
-                250_u128,
-                marker(171),
-                live_encrypted_payload(marker(171)),
-            )
-            .into(),
-        ],
-        &mut non_empty_target,
-        "shield before corrupted-vk-bytes unshield failed",
-    )
-    .await?;
-
-    let denied_tx = tx_builder_client.build_transaction_from_items(
-        vec![InstructionBox::from(
-            iroha_data_model::isi::zk::Unshield::new(
-                asset_def.clone(),
-                source.clone(),
-                100_u128,
-                vec![marker(172)],
-                attachment_with_corrupted_vk(marker(173)),
-                None,
-            ),
-        )],
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        iroha_data_model::metadata::Metadata::default(),
-    );
-
-    let submit_result = submit_transaction_on_any_peer(
-        &peer_clients,
-        &denied_tx,
-        "corrupted-vk-bytes unshield unexpectedly accepted",
-    );
-    let denied_outcome = accepted_or_expected_rejection(
-        submit_result,
-        |text| {
-            text.contains("vk")
-                || text.contains("key")
-                || text.contains("verify")
-                || text.contains("invalid")
-        },
-        "expected corrupted-vk rejection, got",
-    );
-
-    if denied_outcome.was_accepted() {
-        submit_and_wait_non_empty_block(
-            &network,
-            &tx_builder_client,
-            &peer_clients,
-            vec![
-                Log::new(
-                    Level::INFO,
-                    "post corrupted-vk-bytes rejected unshield barrier".to_owned(),
-                )
-                .into(),
-            ],
-            &mut non_empty_target,
-            "post corrupted-vk-bytes barrier failed",
-        )
-        .await?;
-    }
-    if !denied_outcome.reached_live_peer() {
-        return Ok(());
-    }
-
-    wait_for_quantity_balance(
-        &tx_builder_client,
-        AssetId::new(asset_def, source),
-        Quantity::from(150_u32),
-        "wait balance after corrupted-vk-bytes rejection",
-    )
-    .await?;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn confidential_unshield_rejects_wrong_statement_hint_localnet() -> Result<()> {
-    let Some(ConfidentialLocalnetCtx {
-        network,
-        tx_builder_client,
-        peer_clients,
-        mut non_empty_target,
-    }) = start_confidential_localnet(stringify!(
-        confidential_unshield_rejects_wrong_statement_hint_localnet
-    ))
-    .await?
-    else {
-        return Ok(());
-    };
-
-    let source = tx_builder_client.account.clone();
-    let asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "zkwrongstatement".parse().unwrap(),
-    );
-
-    submit_and_wait_non_empty_block(
-        &network,
-        &tx_builder_client,
-        &peer_clients,
-        vec![
-            Register::asset_definition({
-                let __asset_definition_id = asset_def.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .into(),
-            Mint::asset_quantity(400_u64, AssetId::new(asset_def.clone(), source.clone())).into(),
-            iroha_data_model::isi::zk::RegisterZkAsset::new(
-                asset_def.clone(),
-                iroha_data_model::isi::zk::ZkAssetMode::Hybrid,
-                true,
-                true,
-                None,
-                None,
-                None,
-            )
-            .into(),
-        ],
-        &mut non_empty_target,
-        "prepare wrong-statement reject flow",
-    )
-    .await?;
-
-    submit_and_wait_non_empty_block(
-        &network,
-        &tx_builder_client,
-        &peer_clients,
-        vec![
-            iroha_data_model::isi::zk::Shield::new(
-                asset_def.clone(),
-                source.clone(),
-                250_u128,
-                marker(181),
-                live_encrypted_payload(marker(181)),
-            )
-            .into(),
-        ],
-        &mut non_empty_target,
-        "shield before wrong-statement unshield failed",
-    )
-    .await?;
-
-    let denied_tx = tx_builder_client.build_transaction_from_items(
-        vec![InstructionBox::from(
-            iroha_data_model::isi::zk::Unshield::new(
-                asset_def.clone(),
-                source.clone(),
-                100_u128,
-                vec![marker(182)],
-                live_halo2_attachment(marker(183)),
-                Some(marker(199)),
-            ),
-        )],
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        iroha_data_model::metadata::Metadata::default(),
-    );
-
-    let submit_result = submit_transaction_on_any_peer(
-        &peer_clients,
-        &denied_tx,
-        "wrong-statement unshield unexpectedly accepted",
-    );
-    let denied_outcome = accepted_or_expected_rejection(
-        submit_result,
-        |text| {
-            text.contains("root")
-                || text.contains("statement")
-                || text.contains("stale")
-                || text.contains("invalid")
-        },
-        "expected wrong-statement rejection, got",
-    );
-
-    if denied_outcome.was_accepted() {
-        submit_and_wait_non_empty_block(
-            &network,
-            &tx_builder_client,
-            &peer_clients,
-            vec![
-                Log::new(
-                    Level::INFO,
-                    "post wrong-statement rejected unshield barrier".to_owned(),
-                )
-                .into(),
-            ],
-            &mut non_empty_target,
-            "post wrong-statement barrier failed",
-        )
-        .await?;
-    }
-    if !denied_outcome.reached_live_peer() {
-        return Ok(());
-    }
-
-    wait_for_quantity_balance(
-        &tx_builder_client,
-        AssetId::new(asset_def, source),
-        Quantity::from(150_u32),
-        "wait balance after wrong-statement rejection",
-    )
-    .await?;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn confidential_zknative_asset_three_hop_localnet() -> Result<()> {
-    let Some(ConfidentialLocalnetCtx {
-        network,
-        tx_builder_client,
-        peer_clients,
-        mut non_empty_target,
-    }) = start_confidential_localnet(stringify!(confidential_zknative_asset_three_hop_localnet))
+async fn confidential_unshield_rejects_malformed_artifacts_localnet() -> Result<()> {
+    let Some((network, tx_builder_client, peer_clients, mut non_empty_target)) =
+        start_confidential_localnet(stringify!(
+            confidential_unshield_rejects_malformed_artifacts_localnet
+        ))
         .await?
     else {
         return Ok(());
     };
 
     let source = tx_builder_client.account.clone();
-    let zknative_asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "zkzknativethreehop".parse().unwrap(),
-    );
+    for case in [
+        RejectedUnshieldCase {
+            label: "corrupted-proof-bytes",
+            asset_name: "zkbadproofbytes",
+            shield_marker: 161,
+            nullifier_marker: 162,
+            attachment_marker: 163,
+            artifact: RejectedUnshieldArtifact::CorruptedProof,
+        },
+        RejectedUnshieldCase {
+            label: "corrupted-vk-bytes",
+            asset_name: "zkbadvkbytes",
+            shield_marker: 171,
+            nullifier_marker: 172,
+            attachment_marker: 173,
+            artifact: RejectedUnshieldArtifact::CorruptedVerifyingKey,
+        },
+        RejectedUnshieldCase {
+            label: "wrong-statement",
+            asset_name: "zkwrongstatement",
+            shield_marker: 181,
+            nullifier_marker: 182,
+            attachment_marker: 183,
+            artifact: RejectedUnshieldArtifact::WrongStatement,
+        },
+    ] {
+        let asset_def = wonderland_asset(case.asset_name);
+        submit_and_wait_non_empty_block(
+            &network,
+            &tx_builder_client,
+            &peer_clients,
+            hybrid_asset_setup(&asset_def, &source, 400, true, true),
+            &mut non_empty_target,
+            &format!("prepare {} reject flow", case.label),
+        )
+        .await?;
+
+        submit_and_wait_non_empty_block(
+            &network,
+            &tx_builder_client,
+            &peer_clients,
+            vec![shield_asset(
+                &asset_def,
+                &source,
+                250_u128,
+                marker(case.shield_marker),
+            )],
+            &mut non_empty_target,
+            &format!("shield before {} unshield failed", case.label),
+        )
+        .await?;
+
+        if !rejected_instruction_reaches_live_peer(
+            &network,
+            &tx_builder_client,
+            &peer_clients,
+            &mut non_empty_target,
+            unshield_instruction(
+                &asset_def,
+                &source,
+                100_u128,
+                marker(case.nullifier_marker),
+                case.artifact.attachment(case.attachment_marker),
+                case.artifact.root_hint(),
+            ),
+            &format!("{} unshield", case.label),
+            case.artifact.rejection_terms(),
+        )
+        .await?
+        {
+            return Ok(());
+        }
+
+        wait_for_quantity_balance(
+            &tx_builder_client,
+            AssetId::new(asset_def, source.clone()),
+            Quantity::from(150_u32),
+            &format!("wait balance after {} rejection", case.label),
+        )
+        .await?;
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn confidential_zknative_asset_three_hop_localnet() -> Result<()> {
+    let Some((network, tx_builder_client, peer_clients, mut non_empty_target)) =
+        start_confidential_localnet(stringify!(confidential_zknative_asset_three_hop_localnet))
+            .await?
+    else {
+        return Ok(());
+    };
+
+    let source = tx_builder_client.account.clone();
+    let zknative_asset_def = wonderland_asset("zkzknativethreehop");
 
     submit_and_wait_non_empty_block(
         &network,
         &tx_builder_client,
         &peer_clients,
-        vec![
-            Register::asset_definition({
-                let __asset_definition_id = zknative_asset_def.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .into(),
-            iroha_data_model::isi::zk::RegisterZkAsset::new(
-                zknative_asset_def.clone(),
-                iroha_data_model::isi::zk::ZkAssetMode::ZkNative,
-                false,
-                false,
-                None,
-                None,
-                None,
-            )
-            .into(),
-        ],
+        zknative_asset_setup(&zknative_asset_def),
         &mut non_empty_target,
         "prepare zknative shielded-only asset",
     )
@@ -3117,16 +2794,10 @@ async fn confidential_zknative_asset_three_hop_localnet() -> Result<()> {
             &network,
             &tx_builder_client,
             &peer_clients,
-            vec![
-                iroha_data_model::isi::zk::ZkTransfer::new(
-                    zknative_asset_def.clone(),
-                    Vec::new(),
-                    vec![marker(output_commitment)],
-                    live_halo2_attachment(marker(output_commitment)),
-                    None,
-                )
-                .into(),
-            ],
+            vec![live_zk_transfer(
+                &zknative_asset_def,
+                marker(output_commitment),
+            )],
             &mut non_empty_target,
             "zknative shielded-asset 3-hop transfer failed",
         )
@@ -3145,47 +2816,23 @@ async fn confidential_zknative_asset_three_hop_localnet() -> Result<()> {
 
 #[tokio::test]
 async fn confidential_zknative_transparent_mint_creates_public_balance_localnet() -> Result<()> {
-    let Some(ConfidentialLocalnetCtx {
-        network,
-        tx_builder_client,
-        peer_clients,
-        mut non_empty_target,
-    }) = start_confidential_localnet(stringify!(
-        confidential_zknative_transparent_mint_creates_public_balance_localnet
-    ))
-    .await?
+    let Some((network, tx_builder_client, peer_clients, mut non_empty_target)) =
+        start_confidential_localnet(stringify!(
+            confidential_zknative_transparent_mint_creates_public_balance_localnet
+        ))
+        .await?
     else {
         return Ok(());
     };
 
     let source = tx_builder_client.account.clone();
-    let asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "zkzknativemintok".parse().unwrap(),
-    );
+    let asset_def = wonderland_asset("zkzknativemintok");
 
     submit_and_wait_non_empty_block(
         &network,
         &tx_builder_client,
         &peer_clients,
-        vec![
-            Register::asset_definition({
-                let __asset_definition_id = asset_def.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .into(),
-            iroha_data_model::isi::zk::RegisterZkAsset::new(
-                asset_def.clone(),
-                iroha_data_model::isi::zk::ZkAssetMode::ZkNative,
-                false,
-                false,
-                None,
-                None,
-                None,
-            )
-            .into(),
-        ],
+        zknative_asset_setup(&asset_def),
         &mut non_empty_target,
         "prepare zknative transparent-mint asset",
     )
@@ -3195,7 +2842,7 @@ async fn confidential_zknative_transparent_mint_creates_public_balance_localnet(
         &network,
         &tx_builder_client,
         &peer_clients,
-        vec![Mint::asset_quantity(10_u64, AssetId::new(asset_def.clone(), source.clone())).into()],
+        vec![mint_asset(&asset_def, &source, 10_u64)],
         &mut non_empty_target,
         "zknative transparent mint failed",
     )
@@ -3216,48 +2863,24 @@ async fn confidential_zknative_transparent_mint_creates_public_balance_localnet(
 
 #[tokio::test]
 async fn confidential_zknative_transparent_transfer_after_mint_rejected_localnet() -> Result<()> {
-    let Some(ConfidentialLocalnetCtx {
-        network,
-        tx_builder_client,
-        peer_clients,
-        mut non_empty_target,
-    }) = start_confidential_localnet(stringify!(
-        confidential_zknative_transparent_transfer_after_mint_rejected_localnet
-    ))
-    .await?
+    let Some((network, tx_builder_client, peer_clients, mut non_empty_target)) =
+        start_confidential_localnet(stringify!(
+            confidential_zknative_transparent_transfer_after_mint_rejected_localnet
+        ))
+        .await?
     else {
         return Ok(());
     };
 
     let source = tx_builder_client.account.clone();
     let recipient = BOB_ID.clone();
-    let asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "zkzknativetransferok".parse().unwrap(),
-    );
+    let asset_def = wonderland_asset("zkzknativetransferok");
 
     submit_and_wait_non_empty_block(
         &network,
         &tx_builder_client,
         &peer_clients,
-        vec![
-            Register::asset_definition({
-                let __asset_definition_id = asset_def.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .into(),
-            iroha_data_model::isi::zk::RegisterZkAsset::new(
-                asset_def.clone(),
-                iroha_data_model::isi::zk::ZkAssetMode::ZkNative,
-                false,
-                false,
-                None,
-                None,
-                None,
-            )
-            .into(),
-        ],
+        zknative_asset_setup(&asset_def),
         &mut non_empty_target,
         "prepare zknative transparent-transfer asset",
     )
@@ -3267,7 +2890,7 @@ async fn confidential_zknative_transparent_transfer_after_mint_rejected_localnet
         &network,
         &tx_builder_client,
         &peer_clients,
-        vec![Mint::asset_quantity(25_u64, AssetId::new(asset_def.clone(), source.clone())).into()],
+        vec![mint_asset(&asset_def, &source, 25_u64)],
         &mut non_empty_target,
         "zknative transparent mint before transfer failed",
     )
@@ -3283,48 +2906,22 @@ async fn confidential_zknative_transparent_transfer_after_mint_rejected_localnet
     )
     .await?;
 
-    let denied_transfer_tx = tx_builder_client.build_transaction_from_items(
-        vec![InstructionBox::from(Transfer::asset_quantity(
+    if !rejected_instruction_reaches_live_peer(
+        &network,
+        &tx_builder_client,
+        &peer_clients,
+        &mut non_empty_target,
+        Transfer::asset_quantity(
             AssetId::new(asset_def.clone(), source.clone()),
             10_u64,
             recipient.clone(),
-        ))],
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        iroha_data_model::metadata::Metadata::default(),
-    );
-    let submit_result = submit_transaction_on_any_peer(
-        &peer_clients,
-        &denied_transfer_tx,
-        "zknative transparent transfer unexpectedly accepted",
-    );
-    let denied_outcome = accepted_or_expected_rejection(
-        submit_result,
-        |text| {
-            text.contains("transparent transfer")
-                || text.contains("shielded")
-                || text.contains("not permitted")
-        },
-        "expected transparent transfer rejection for zknative mode, got",
-    );
-
-    if denied_outcome.was_accepted() {
-        submit_and_wait_non_empty_block(
-            &network,
-            &tx_builder_client,
-            &peer_clients,
-            vec![
-                Log::new(
-                    Level::INFO,
-                    "post denied zknative transparent transfer barrier".to_owned(),
-                )
-                .into(),
-            ],
-            &mut non_empty_target,
-            "post denied zknative transparent transfer barrier failed",
         )
-        .await?;
-    }
-    if !denied_outcome.reached_live_peer() {
+        .into(),
+        "zknative transparent transfer",
+        &["transparent transfer", "shielded", "not permitted"],
+    )
+    .await?
+    {
         return Ok(());
     }
 
@@ -3351,981 +2948,345 @@ async fn confidential_zknative_transparent_transfer_after_mint_rejected_localnet
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn confidential_unshield_rejected_when_disabled() -> Result<()> {
-    let Some(ConfidentialLocalnetCtx {
-        network,
-        tx_builder_client,
-        peer_clients,
-        mut non_empty_target,
-    }) = start_confidential_localnet(stringify!(confidential_unshield_rejected_when_disabled))
-        .await?
+    let Some(mut fixture) = ConfidentialRejectionFixture::start(
+        stringify!(confidential_unshield_rejected_when_disabled),
+        "zkunshielddeny",
+    )
+    .await?
     else {
         return Ok(());
     };
-
-    let source = tx_builder_client.account.clone();
-
-    let asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "zkunshielddeny".parse().unwrap(),
-    );
-
-    submit_and_wait_non_empty_block(
-        &network,
-        &tx_builder_client,
-        &peer_clients,
-        vec![
-            Register::asset_definition({
-                let __asset_definition_id = asset_def.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .into(),
-            Mint::asset_quantity(300_u64, AssetId::new(asset_def.clone(), source.clone())).into(),
-            iroha_data_model::isi::zk::RegisterZkAsset::new(
-                asset_def.clone(),
-                iroha_data_model::isi::zk::ZkAssetMode::Hybrid,
-                true,
-                false,
-                None,
-                None,
-                None,
-            )
-            .into(),
-        ],
-        &mut non_empty_target,
-        "prepare unshield-disabled zk asset",
-    )
-    .await?;
-
-    submit_and_wait_non_empty_block(
-        &network,
-        &tx_builder_client,
-        &peer_clients,
-        vec![
-            iroha_data_model::isi::zk::Shield::new(
-                asset_def.clone(),
-                source.clone(),
-                200_u128,
-                marker(9),
-                live_encrypted_payload(marker(9)),
-            )
-            .into(),
-        ],
-        &mut non_empty_target,
-        "shield before disabled unshield failed",
-    )
-    .await?;
-
-    let quorum = peer_clients.len().saturating_sub(1).max(1);
-    wait_for_quantity_balance_quorum(
-        &peer_clients,
-        AssetId::new(asset_def.clone(), source.clone()),
-        Quantity::from(100_u32),
-        quorum,
-        "wait source balance after shield before disabled unshield",
-    )
-    .await?;
-
-    let denied_unshield_tx = tx_builder_client.build_transaction_from_items(
-        vec![InstructionBox::from(
-            iroha_data_model::isi::zk::Unshield::new(
-                asset_def.clone(),
-                source.clone(),
-                100_u128,
-                vec![marker(9)],
-                live_halo2_attachment(marker(109)),
-                None,
-            ),
-        )],
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        iroha_data_model::metadata::Metadata::default(),
-    );
-
-    let submit_result = submit_transaction_on_any_peer(
-        &peer_clients,
-        &denied_unshield_tx,
-        "disabled unshield unexpectedly accepted",
-    );
-    let denied_outcome = accepted_or_expected_rejection(
-        submit_result,
-        |text| text.contains("unshield") || text.contains("disabled") || text.contains("forbidden"),
-        "expected unshield-disabled rejection, got",
-    );
-
-    if denied_outcome.was_accepted() {
-        submit_and_wait_non_empty_block(
-            &network,
-            &tx_builder_client,
-            &peer_clients,
-            vec![Log::new(Level::INFO, "post denied unshield barrier".to_owned()).into()],
-            &mut non_empty_target,
-            "post denied unshield barrier failed",
+    fixture
+        .prepare_hybrid(300, true, false, "prepare unshield-disabled zk asset")
+        .await?;
+    fixture
+        .shield(200, marker(9), "shield before disabled unshield failed")
+        .await?;
+    fixture
+        .wait_balance_quorum(
+            100,
+            "wait source balance after shield before disabled unshield",
         )
         .await?;
-    }
-    if !denied_outcome.reached_live_peer() {
+
+    let instruction = unshield_instruction(
+        &fixture.asset_def,
+        &fixture.source,
+        100,
+        marker(9),
+        live_halo2_attachment(marker(109)),
+        None,
+    );
+    if !fixture
+        .rejects(
+            instruction,
+            "disabled unshield",
+            &["unshield", "disabled", "forbidden"],
+        )
+        .await?
+    {
         return Ok(());
     }
-
-    wait_for_quantity_balance_quorum(
-        &peer_clients,
-        AssetId::new(asset_def, source),
-        Quantity::from(100_u32),
-        quorum,
-        "wait source balance after denied unshield",
-    )
-    .await?;
+    fixture
+        .wait_balance_quorum(100, "wait source balance after denied unshield")
+        .await?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn confidential_shield_rejected_when_disabled() -> Result<()> {
-    let Some(ConfidentialLocalnetCtx {
-        network,
-        tx_builder_client,
-        peer_clients,
-        mut non_empty_target,
-    }) =
-        start_confidential_localnet(stringify!(confidential_shield_rejected_when_disabled)).await?
+    let Some(mut fixture) = ConfidentialRejectionFixture::start(
+        stringify!(confidential_shield_rejected_when_disabled),
+        "zkshielddeny",
+    )
+    .await?
     else {
         return Ok(());
     };
-
-    let source = tx_builder_client.account.clone();
-
-    let asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "zkshielddeny".parse().unwrap(),
-    );
-
-    submit_and_wait_non_empty_block(
-        &network,
-        &tx_builder_client,
-        &peer_clients,
-        vec![
-            Register::asset_definition({
-                let __asset_definition_id = asset_def.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .into(),
-            Mint::asset_quantity(300_u64, AssetId::new(asset_def.clone(), source.clone())).into(),
-            iroha_data_model::isi::zk::RegisterZkAsset::new(
-                asset_def.clone(),
-                iroha_data_model::isi::zk::ZkAssetMode::Hybrid,
-                false,
-                true,
-                None,
-                None,
-                None,
-            )
-            .into(),
-        ],
-        &mut non_empty_target,
-        "prepare shield-disabled zk asset",
-    )
-    .await?;
-
-    let before_balance = quantity_balance_any(
-        &peer_clients,
-        AssetId::new(asset_def.clone(), source.clone()),
-    )?;
-    assert_eq!(before_balance, Quantity::from(300_u32));
-
-    let denied_shield_tx = tx_builder_client.build_transaction_from_items(
-        vec![InstructionBox::from(
-            iroha_data_model::isi::zk::Shield::new(
-                asset_def.clone(),
-                source.clone(),
-                200_u128,
-                marker(7),
-                live_encrypted_payload(marker(7)),
-            ),
-        )],
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        iroha_data_model::metadata::Metadata::default(),
-    );
-
-    let submit_result = submit_transaction_on_any_peer(
-        &peer_clients,
-        &denied_shield_tx,
-        "disabled shield unexpectedly accepted",
-    );
-    let denied_outcome = accepted_or_expected_rejection(
-        submit_result,
-        |text| text.contains("shield") || text.contains("disabled") || text.contains("forbidden"),
-        "expected shield-disabled rejection, got",
-    );
-
-    if denied_outcome.was_accepted() {
-        submit_and_wait_non_empty_block(
-            &network,
-            &tx_builder_client,
-            &peer_clients,
-            vec![Log::new(Level::INFO, "post denied shield barrier".to_owned()).into()],
-            &mut non_empty_target,
-            "post denied shield barrier failed",
-        )
+    fixture
+        .prepare_hybrid(300, false, true, "prepare shield-disabled zk asset")
         .await?;
-    }
-    if !denied_outcome.reached_live_peer() {
+    fixture.assert_balance(300)?;
+    let instruction = shield_asset(&fixture.asset_def, &fixture.source, 200, marker(7));
+    if !fixture
+        .rejects(
+            instruction,
+            "disabled shield",
+            &["shield", "disabled", "forbidden"],
+        )
+        .await?
+    {
         return Ok(());
     }
-
-    let after_balance = quantity_balance_any(&peer_clients, AssetId::new(asset_def, source))?;
-    assert_eq!(after_balance, Quantity::from(300_u32));
+    fixture.assert_balance(300)?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn confidential_shield_rejected_without_zk_registration() -> Result<()> {
-    let Some(ConfidentialLocalnetCtx {
-        network,
-        tx_builder_client,
-        peer_clients,
-        mut non_empty_target,
-    }) = start_confidential_localnet(stringify!(
-        confidential_shield_rejected_without_zk_registration
-    ))
+    let Some(mut fixture) = ConfidentialRejectionFixture::start(
+        stringify!(confidential_shield_rejected_without_zk_registration),
+        "zknotregistered",
+    )
     .await?
     else {
         return Ok(());
     };
-
-    let source = tx_builder_client.account.clone();
-
-    let asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "zknotregistered".parse().unwrap(),
-    );
-
-    submit_and_wait_non_empty_block(
-        &network,
-        &tx_builder_client,
-        &peer_clients,
-        vec![
-            Register::asset_definition({
-                let __asset_definition_id = asset_def.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .into(),
-            Mint::asset_quantity(300_u64, AssetId::new(asset_def.clone(), source.clone())).into(),
-        ],
-        &mut non_empty_target,
-        "prepare non-zk asset for rejected shield",
-    )
-    .await?;
-
-    let before_balance = quantity_balance_any(
-        &peer_clients,
-        AssetId::new(asset_def.clone(), source.clone()),
-    )?;
-    assert_eq!(before_balance, Quantity::from(300_u32));
-
-    let denied_shield_tx = tx_builder_client.build_transaction_from_items(
-        vec![InstructionBox::from(
-            iroha_data_model::isi::zk::Shield::new(
-                asset_def.clone(),
-                source.clone(),
-                200_u128,
-                marker(11),
-                live_encrypted_payload(marker(11)),
-            ),
-        )],
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        iroha_data_model::metadata::Metadata::default(),
-    );
-
-    let submit_result = submit_transaction_on_any_peer(
-        &peer_clients,
-        &denied_shield_tx,
-        "shield without zk registration unexpectedly accepted",
-    );
-    let denied_outcome = accepted_or_expected_rejection(
-        submit_result,
-        |text| text.contains("shield") || text.contains("policy") || text.contains("permitted"),
-        "expected policy rejection for non-zk shield, got",
-    );
-
-    if denied_outcome.was_accepted() {
-        submit_and_wait_non_empty_block(
-            &network,
-            &tx_builder_client,
-            &peer_clients,
-            vec![
-                Log::new(
-                    Level::INFO,
-                    "post denied shield without registration barrier".to_owned(),
-                )
-                .into(),
-            ],
-            &mut non_empty_target,
-            "post denied shield without registration barrier failed",
-        )
+    fixture
+        .prepare_numeric(300, "prepare non-zk asset for rejected shield")
         .await?;
-    }
-    if !denied_outcome.reached_live_peer() {
+    fixture.assert_balance(300)?;
+    let instruction = shield_asset(&fixture.asset_def, &fixture.source, 200, marker(11));
+    if !fixture
+        .rejects(
+            instruction,
+            "shield without zk registration",
+            &["shield", "policy", "permitted"],
+        )
+        .await?
+    {
         return Ok(());
     }
-
-    let after_balance = quantity_balance_any(&peer_clients, AssetId::new(asset_def, source))?;
-    assert_eq!(after_balance, Quantity::from(300_u32));
+    fixture.assert_balance(300)?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn confidential_unshield_rejected_with_stale_root_hint() -> Result<()> {
-    let Some(ConfidentialLocalnetCtx {
-        network,
-        tx_builder_client,
-        peer_clients,
-        mut non_empty_target,
-    }) = start_confidential_localnet(stringify!(
-        confidential_unshield_rejected_with_stale_root_hint
-    ))
+    let Some(mut fixture) = ConfidentialRejectionFixture::start(
+        stringify!(confidential_unshield_rejected_with_stale_root_hint),
+        "zkstaleroot",
+    )
     .await?
     else {
         return Ok(());
     };
-
-    let source = tx_builder_client.account.clone();
-
-    let asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "zkstaleroot".parse().unwrap(),
-    );
-
-    submit_and_wait_non_empty_block(
-        &network,
-        &tx_builder_client,
-        &peer_clients,
-        vec![
-            Register::asset_definition({
-                let __asset_definition_id = asset_def.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .into(),
-            Mint::asset_quantity(400_u64, AssetId::new(asset_def.clone(), source.clone())).into(),
-            iroha_data_model::isi::zk::RegisterZkAsset::new(
-                asset_def.clone(),
-                iroha_data_model::isi::zk::ZkAssetMode::Hybrid,
-                true,
-                true,
-                None,
-                None,
-                None,
-            )
-            .into(),
-        ],
-        &mut non_empty_target,
-        "prepare stale-root zk asset",
-    )
-    .await?;
-
-    submit_and_wait_non_empty_block(
-        &network,
-        &tx_builder_client,
-        &peer_clients,
-        vec![
-            iroha_data_model::isi::zk::Shield::new(
-                asset_def.clone(),
-                source.clone(),
-                250_u128,
-                marker(41),
-                live_encrypted_payload(marker(41)),
-            )
-            .into(),
-        ],
-        &mut non_empty_target,
-        "shield before stale-root unshield failed",
-    )
-    .await?;
-
-    wait_for_quantity_balance(
-        &tx_builder_client,
-        AssetId::new(asset_def.clone(), source.clone()),
-        Quantity::from(150_u32),
-        "wait stale-root precondition after shield",
-    )
-    .await?;
-
-    let stale_root_unshield_tx = tx_builder_client.build_transaction_from_items(
-        vec![InstructionBox::from(
-            iroha_data_model::isi::zk::Unshield::new(
-                asset_def.clone(),
-                source.clone(),
-                100_u128,
-                vec![marker(42)],
-                live_halo2_attachment(marker(142)),
-                Some(marker(77)),
-            ),
-        )],
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        iroha_data_model::metadata::Metadata::default(),
-    );
-
-    let submit_result = submit_transaction_on_any_peer(
-        &peer_clients,
-        &stale_root_unshield_tx,
-        "stale-root unshield unexpectedly accepted",
-    );
-    let denied_outcome = accepted_or_expected_rejection(
-        submit_result,
-        |text| text.contains("root") || text.contains("stale") || text.contains("unknown"),
-        "expected stale-root rejection signal, got",
-    );
-
-    if denied_outcome.was_accepted() {
-        submit_and_wait_non_empty_block(
-            &network,
-            &tx_builder_client,
-            &peer_clients,
-            vec![Log::new(Level::INFO, "post stale-root unshield barrier".to_owned()).into()],
-            &mut non_empty_target,
-            "post stale-root unshield barrier failed",
-        )
+    fixture
+        .prepare_hybrid(400, true, true, "prepare stale-root zk asset")
         .await?;
-    }
-    if !denied_outcome.reached_live_peer() {
+    fixture
+        .shield(250, marker(41), "shield before stale-root unshield failed")
+        .await?;
+    fixture
+        .wait_balance(150, "wait stale-root precondition after shield")
+        .await?;
+
+    let instruction = unshield_instruction(
+        &fixture.asset_def,
+        &fixture.source,
+        100,
+        marker(42),
+        live_halo2_attachment(marker(142)),
+        Some(marker(77)),
+    );
+    if !fixture
+        .rejects(
+            instruction,
+            "stale-root unshield",
+            &["root", "stale", "unknown"],
+        )
+        .await?
+    {
         return Ok(());
     }
-
-    wait_for_quantity_balance(
-        &tx_builder_client,
-        AssetId::new(asset_def, source),
-        Quantity::from(150_u32),
-        "wait stale-root balance after denied unshield",
-    )
-    .await?;
+    fixture
+        .wait_balance(150, "wait stale-root balance after denied unshield")
+        .await?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn confidential_unshield_rejected_without_zk_registration() -> Result<()> {
-    let Some(ConfidentialLocalnetCtx {
-        network,
-        tx_builder_client,
-        peer_clients,
-        mut non_empty_target,
-    }) = start_confidential_localnet(stringify!(
-        confidential_unshield_rejected_without_zk_registration
-    ))
+    let Some(mut fixture) = ConfidentialRejectionFixture::start(
+        stringify!(confidential_unshield_rejected_without_zk_registration),
+        "zkunshieldnotregistered",
+    )
     .await?
     else {
         return Ok(());
     };
-
-    let source = tx_builder_client.account.clone();
-
-    let asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "zkunshieldnotregistered".parse().unwrap(),
-    );
-
-    submit_and_wait_non_empty_block(
-        &network,
-        &tx_builder_client,
-        &peer_clients,
-        vec![
-            Register::asset_definition({
-                let __asset_definition_id = asset_def.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .into(),
-            Mint::asset_quantity(300_u64, AssetId::new(asset_def.clone(), source.clone())).into(),
-        ],
-        &mut non_empty_target,
-        "prepare non-zk asset for rejected unshield",
-    )
-    .await?;
-
-    let before_balance = quantity_balance_any(
-        &peer_clients,
-        AssetId::new(asset_def.clone(), source.clone()),
-    )?;
-    assert_eq!(before_balance, Quantity::from(300_u32));
-
-    let denied_unshield_tx = tx_builder_client.build_transaction_from_items(
-        vec![InstructionBox::from(
-            iroha_data_model::isi::zk::Unshield::new(
-                asset_def.clone(),
-                source.clone(),
-                100_u128,
-                vec![marker(12)],
-                live_halo2_attachment(marker(112)),
-                None,
-            ),
-        )],
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        iroha_data_model::metadata::Metadata::default(),
-    );
-
-    let submit_result = submit_transaction_on_any_peer(
-        &peer_clients,
-        &denied_unshield_tx,
-        "unshield without zk registration unexpectedly accepted",
-    );
-    let denied_outcome = accepted_or_expected_rejection(
-        submit_result,
-        |text| text.contains("unshield") || text.contains("policy") || text.contains("permitted"),
-        "expected policy rejection for non-zk unshield, got",
-    );
-
-    if denied_outcome.was_accepted() {
-        submit_and_wait_non_empty_block(
-            &network,
-            &tx_builder_client,
-            &peer_clients,
-            vec![
-                Log::new(
-                    Level::INFO,
-                    "post denied unshield without registration barrier".to_owned(),
-                )
-                .into(),
-            ],
-            &mut non_empty_target,
-            "post denied unshield without registration barrier failed",
-        )
+    fixture
+        .prepare_numeric(300, "prepare non-zk asset for rejected unshield")
         .await?;
-    }
-    if !denied_outcome.reached_live_peer() {
+    fixture.assert_balance(300)?;
+    let instruction = unshield_instruction(
+        &fixture.asset_def,
+        &fixture.source,
+        100,
+        marker(12),
+        live_halo2_attachment(marker(112)),
+        None,
+    );
+    if !fixture
+        .rejects(
+            instruction,
+            "unshield without zk registration",
+            &["unshield", "policy", "permitted"],
+        )
+        .await?
+    {
         return Ok(());
     }
-
-    let after_balance = quantity_balance_any(&peer_clients, AssetId::new(asset_def, source))?;
-    assert_eq!(after_balance, Quantity::from(300_u32));
+    fixture.assert_balance(300)?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn confidential_unshield_duplicate_nullifier_rejected() -> Result<()> {
-    let Some(ConfidentialLocalnetCtx {
-        network,
-        tx_builder_client,
-        peer_clients,
-        mut non_empty_target,
-    }) = start_confidential_localnet(stringify!(
-        confidential_unshield_duplicate_nullifier_rejected
-    ))
+    let Some(mut fixture) = ConfidentialRejectionFixture::start(
+        stringify!(confidential_unshield_duplicate_nullifier_rejected),
+        "zkdupnullifier",
+    )
     .await?
     else {
         return Ok(());
     };
-
-    let source = tx_builder_client.account.clone();
-
-    let asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "zkdupnullifier".parse().unwrap(),
-    );
-
-    submit_and_wait_non_empty_block(
-        &network,
-        &tx_builder_client,
-        &peer_clients,
-        vec![
-            Register::asset_definition({
-                let __asset_definition_id = asset_def.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .into(),
-            Mint::asset_quantity(500_u64, AssetId::new(asset_def.clone(), source.clone())).into(),
-            iroha_data_model::isi::zk::RegisterZkAsset::new(
-                asset_def.clone(),
-                iroha_data_model::isi::zk::ZkAssetMode::Hybrid,
-                true,
-                true,
-                None,
-                None,
-                None,
-            )
-            .into(),
-        ],
-        &mut non_empty_target,
-        "prepare duplicate-nullifier zk asset",
-    )
-    .await?;
-
-    submit_and_wait_non_empty_block(
-        &network,
-        &tx_builder_client,
-        &peer_clients,
-        vec![
-            iroha_data_model::isi::zk::Shield::new(
-                asset_def.clone(),
-                source.clone(),
-                300_u128,
-                marker(91),
-                live_encrypted_payload(marker(91)),
-            )
-            .into(),
-        ],
-        &mut non_empty_target,
-        "shield before duplicate-nullifier unshield failed",
-    )
-    .await?;
-
-    submit_and_wait_non_empty_block(
-        &network,
-        &tx_builder_client,
-        &peer_clients,
-        vec![
-            iroha_data_model::isi::zk::Unshield::new(
-                asset_def.clone(),
-                source.clone(),
-                120_u128,
-                vec![marker(61)],
-                live_halo2_attachment(marker(161)),
-                None,
-            )
-            .into(),
-        ],
-        &mut non_empty_target,
-        "first unshield before duplicate-nullifier check failed",
-    )
-    .await?;
-
-    let balance_quorum = peer_clients.len().saturating_sub(1).max(1);
-    wait_for_quantity_balance_quorum(
-        &peer_clients,
-        AssetId::new(asset_def.clone(), source.clone()),
-        Quantity::from(320_u32),
-        balance_quorum,
-        "wait balance after first unshield in duplicate-nullifier scenario",
-    )
-    .await?;
-
-    let duplicate_unshield_tx = tx_builder_client.build_transaction_from_items(
-        vec![InstructionBox::from(
-            iroha_data_model::isi::zk::Unshield::new(
-                asset_def.clone(),
-                source.clone(),
-                80_u128,
-                vec![marker(61)],
-                live_halo2_attachment(marker(162)),
-                None,
-            ),
-        )],
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        iroha_data_model::metadata::Metadata::default(),
-    );
-
-    let submit_result = submit_transaction_on_any_peer(
-        &peer_clients,
-        &duplicate_unshield_tx,
-        "duplicate-nullifier unshield unexpectedly accepted",
-    );
-    let denied_outcome = accepted_or_expected_rejection(
-        submit_result,
-        |text| text.contains("duplicate") || text.contains("nullifier"),
-        "expected duplicate-nullifier rejection signal, got",
-    );
-
-    if denied_outcome.was_accepted() {
-        submit_and_wait_non_empty_block(
-            &network,
-            &tx_builder_client,
-            &peer_clients,
-            vec![
-                Log::new(
-                    Level::INFO,
-                    "post duplicate-nullifier unshield barrier".to_owned(),
-                )
-                .into(),
-            ],
-            &mut non_empty_target,
-            "post duplicate-nullifier unshield barrier failed",
+    fixture
+        .prepare_hybrid(500, true, true, "prepare duplicate-nullifier zk asset")
+        .await?;
+    fixture
+        .shield(
+            300,
+            marker(91),
+            "shield before duplicate-nullifier unshield failed",
         )
         .await?;
-    }
-    if !denied_outcome.reached_live_peer() {
+    let first_unshield = unshield_instruction(
+        &fixture.asset_def,
+        &fixture.source,
+        120_u128,
+        marker(61),
+        live_halo2_attachment(marker(161)),
+        None,
+    );
+    fixture
+        .submit(
+            vec![first_unshield],
+            "first unshield before duplicate-nullifier check failed",
+        )
+        .await?;
+    fixture
+        .wait_balance_quorum(
+            320,
+            "wait balance after first unshield in duplicate-nullifier scenario",
+        )
+        .await?;
+
+    let duplicate = unshield_instruction(
+        &fixture.asset_def,
+        &fixture.source,
+        80_u128,
+        marker(61),
+        live_halo2_attachment(marker(162)),
+        None,
+    );
+    if !fixture
+        .rejects(
+            duplicate,
+            "duplicate-nullifier unshield",
+            &["duplicate", "nullifier"],
+        )
+        .await?
+    {
         return Ok(());
     }
-
-    wait_for_quantity_balance_quorum(
-        &peer_clients,
-        AssetId::new(asset_def, source),
-        Quantity::from(320_u32),
-        balance_quorum,
-        "wait balance after duplicate-nullifier attempt",
-    )
-    .await?;
+    fixture
+        .wait_balance_quorum(320, "wait balance after duplicate-nullifier attempt")
+        .await?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn confidential_shield_and_unshield_rejected_in_transparent_only_mode() -> Result<()> {
-    let Some(ConfidentialLocalnetCtx {
-        network,
-        tx_builder_client,
-        peer_clients,
-        mut non_empty_target,
-    }) = start_confidential_localnet(stringify!(
-        confidential_shield_and_unshield_rejected_in_transparent_only_mode
-    ))
+    let Some(mut fixture) = ConfidentialRejectionFixture::start(
+        stringify!(confidential_shield_and_unshield_rejected_in_transparent_only_mode),
+        "zktransparentonly",
+    )
     .await?
     else {
         return Ok(());
     };
-
-    let source = tx_builder_client.account.clone();
-    let asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "zktransparentonly".parse().unwrap(),
-    );
-
-    submit_and_wait_non_empty_block(
-        &network,
-        &tx_builder_client,
-        &peer_clients,
-        vec![
-            Register::asset_definition({
-                let __asset_definition_id = asset_def.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .into(),
-            Mint::asset_quantity(300_u64, AssetId::new(asset_def.clone(), source.clone())).into(),
-            iroha_data_model::isi::zk::RegisterZkAsset::new(
-                asset_def.clone(),
-                iroha_data_model::isi::zk::ZkAssetMode::Hybrid,
-                false,
-                false,
-                None,
-                None,
-                None,
-            )
-            .into(),
-        ],
-        &mut non_empty_target,
-        "prepare transparent-only confidential policy asset",
-    )
-    .await?;
-
-    let initial_balance = quantity_balance_any(
-        &peer_clients,
-        AssetId::new(asset_def.clone(), source.clone()),
-    )?;
-    assert_eq!(initial_balance, Quantity::from(300_u32));
-
-    let denied_shield_tx = tx_builder_client.build_transaction_from_items(
-        vec![InstructionBox::from(
-            iroha_data_model::isi::zk::Shield::new(
-                asset_def.clone(),
-                source.clone(),
-                200_u128,
-                marker(15),
-                live_encrypted_payload(marker(15)),
-            ),
-        )],
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        iroha_data_model::metadata::Metadata::default(),
-    );
-    let shield_result = submit_transaction_on_any_peer(
-        &peer_clients,
-        &denied_shield_tx,
-        "transparent-only shield unexpectedly accepted",
-    );
-    let denied_outcome = accepted_or_expected_rejection(
-        shield_result,
-        |text| text.contains("policy") || text.contains("permitted"),
-        "expected transparent-only shield policy rejection, got",
-    );
-
-    if denied_outcome.was_accepted() {
-        submit_and_wait_non_empty_block(
-            &network,
-            &tx_builder_client,
-            &peer_clients,
-            vec![
-                Log::new(
-                    Level::INFO,
-                    "post transparent-only denied shield barrier".to_owned(),
-                )
-                .into(),
-            ],
-            &mut non_empty_target,
-            "post transparent-only denied shield barrier failed",
+    fixture
+        .prepare_hybrid(
+            300,
+            false,
+            false,
+            "prepare transparent-only confidential policy asset",
         )
         .await?;
-    }
-    if !denied_outcome.reached_live_peer() {
+    fixture.assert_balance(300)?;
+    let shield = shield_asset(&fixture.asset_def, &fixture.source, 200, marker(15));
+    if !fixture
+        .rejects(shield, "transparent-only shield", &["policy", "permitted"])
+        .await?
+    {
         return Ok(());
     }
-
-    let after_denied_shield = quantity_balance_any(
-        &peer_clients,
-        AssetId::new(asset_def.clone(), source.clone()),
-    )?;
-    assert_eq!(after_denied_shield, Quantity::from(300_u32));
-
-    let denied_unshield_tx = tx_builder_client.build_transaction_from_items(
-        vec![InstructionBox::from(
-            iroha_data_model::isi::zk::Unshield::new(
-                asset_def.clone(),
-                source.clone(),
-                100_u128,
-                vec![marker(16)],
-                live_halo2_attachment(marker(116)),
-                None,
-            ),
-        )],
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        iroha_data_model::metadata::Metadata::default(),
+    fixture.assert_balance(300)?;
+    let unshield = unshield_instruction(
+        &fixture.asset_def,
+        &fixture.source,
+        100,
+        marker(16),
+        live_halo2_attachment(marker(116)),
+        None,
     );
-    let unshield_result = submit_transaction_on_any_peer(
-        &peer_clients,
-        &denied_unshield_tx,
-        "transparent-only unshield unexpectedly accepted",
-    );
-    let denied_outcome = accepted_or_expected_rejection(
-        unshield_result,
-        |text| text.contains("policy") || text.contains("permitted"),
-        "expected transparent-only unshield policy rejection, got",
-    );
-
-    if denied_outcome.was_accepted() {
-        submit_and_wait_non_empty_block(
-            &network,
-            &tx_builder_client,
-            &peer_clients,
-            vec![
-                Log::new(
-                    Level::INFO,
-                    "post transparent-only denied unshield barrier".to_owned(),
-                )
-                .into(),
-            ],
-            &mut non_empty_target,
-            "post transparent-only denied unshield barrier failed",
+    if !fixture
+        .rejects(
+            unshield,
+            "transparent-only unshield",
+            &["policy", "permitted"],
         )
-        .await?;
-    }
-    if !denied_outcome.reached_live_peer() {
+        .await?
+    {
         return Ok(());
     }
-
-    let after_denied_unshield =
-        quantity_balance_any(&peer_clients, AssetId::new(asset_def, source))?;
-    assert_eq!(after_denied_unshield, Quantity::from(300_u32));
+    fixture.assert_balance(300)?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn confidential_transfer_rejected_in_transparent_only_mode() -> Result<()> {
-    let Some(ConfidentialLocalnetCtx {
-        network,
-        tx_builder_client,
-        peer_clients,
-        mut non_empty_target,
-    }) = start_confidential_localnet(stringify!(
-        confidential_transfer_rejected_in_transparent_only_mode
-    ))
+    let Some(mut fixture) = ConfidentialRejectionFixture::start(
+        stringify!(confidential_transfer_rejected_in_transparent_only_mode),
+        "zktransfertransparentonly",
+    )
     .await?
     else {
         return Ok(());
     };
-
-    let source = tx_builder_client.account.clone();
-    let asset_def: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "zktransfertransparentonly".parse().unwrap(),
-    );
-
-    submit_and_wait_non_empty_block(
-        &network,
-        &tx_builder_client,
-        &peer_clients,
-        vec![
-            Register::asset_definition({
-                let __asset_definition_id = asset_def.clone();
-                AssetDefinition::numeric(__asset_definition_id.clone())
-                    .with_name(__asset_definition_id.name().to_string())
-            })
-            .into(),
-            Mint::asset_quantity(300_u64, AssetId::new(asset_def.clone(), source.clone())).into(),
-            iroha_data_model::isi::zk::RegisterZkAsset::new(
-                asset_def.clone(),
-                iroha_data_model::isi::zk::ZkAssetMode::Hybrid,
-                false,
-                false,
-                None,
-                None,
-                None,
-            )
-            .into(),
-        ],
-        &mut non_empty_target,
-        "prepare transparent-only zk-transfer policy asset",
-    )
-    .await?;
-
-    let before_balance = quantity_balance_any(
-        &peer_clients,
-        AssetId::new(asset_def.clone(), source.clone()),
-    )?;
-    assert_eq!(before_balance, Quantity::from(300_u32));
-
-    let denied_transfer_tx = tx_builder_client.build_transaction_from_items(
-        vec![InstructionBox::from(
-            iroha_data_model::isi::zk::ZkTransfer::new(
-                asset_def.clone(),
-                Vec::new(),
-                vec![marker(33)],
-                live_halo2_attachment(marker(133)),
-                None,
-            ),
-        )],
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        iroha_data_model::metadata::Metadata::default(),
-    );
-
-    let transfer_result = submit_transaction_on_any_peer(
-        &peer_clients,
-        &denied_transfer_tx,
-        "transparent-only transfer unexpectedly accepted",
-    );
-    let denied_outcome = accepted_or_expected_rejection(
-        transfer_result,
-        |text| text.contains("transfer") || text.contains("policy") || text.contains("permitted"),
-        "expected transparent-only transfer policy rejection, got",
-    );
-
-    if denied_outcome.was_accepted() {
-        submit_and_wait_non_empty_block(
-            &network,
-            &tx_builder_client,
-            &peer_clients,
-            vec![
-                Log::new(
-                    Level::INFO,
-                    "post transparent-only denied transfer barrier".to_owned(),
-                )
-                .into(),
-            ],
-            &mut non_empty_target,
-            "post transparent-only denied transfer barrier failed",
+    fixture
+        .prepare_hybrid(
+            300,
+            false,
+            false,
+            "prepare transparent-only zk-transfer policy asset",
         )
         .await?;
-    }
-    if !denied_outcome.reached_live_peer() {
+    fixture.assert_balance(300)?;
+    let transfer = zk_transfer_instruction(
+        &fixture.asset_def,
+        marker(33),
+        live_halo2_attachment(marker(133)),
+    );
+    if !fixture
+        .rejects(
+            transfer,
+            "transparent-only transfer",
+            &["transfer", "policy", "permitted"],
+        )
+        .await?
+    {
         return Ok(());
     }
-
-    let after_denied_transfer =
-        quantity_balance_any(&peer_clients, AssetId::new(asset_def, source))?;
-    assert_eq!(after_denied_transfer, Quantity::from(300_u32));
+    fixture.assert_balance(300)?;
 
     Ok(())
 }
@@ -4743,17 +3704,7 @@ fn localnet_lifecycle_source_peer_id_binds_actual_peer_material() {
 #[test]
 fn localnet_lifecycle_recorder_writes_norito_json_source_artifact() {
     let root = unique_temp_dir("kagemusha-localnet-lifecycle-recorder");
-    let recorder = LocalnetLifecycleArtifactRecorder {
-        root: Some(root.clone()),
-        run_id: "production-4-peer-localnet-unit".to_owned(),
-        chain_id: "kagemusha-production-localnet-unit".to_owned(),
-        peer_ids: vec![
-            "peer-0@production-localnet".to_owned(),
-            "peer-1@production-localnet".to_owned(),
-            "peer-2@production-localnet".to_owned(),
-            "peer-3@production-localnet".to_owned(),
-        ],
-    };
+    let recorder = localnet_lifecycle_unit_recorder(root.clone());
 
     recorder
         .record_tx("lifecycle_shield_tx_artifact", "unit shield", "abc123", 7)
@@ -4849,17 +3800,7 @@ fn localnet_lifecycle_recorder_rejects_unsafe_source_dirs_before_write() {
     ];
 
     for root in cases {
-        let recorder = LocalnetLifecycleArtifactRecorder {
-            root: Some(root.clone()),
-            run_id: "production-4-peer-localnet-unit".to_owned(),
-            chain_id: "kagemusha-production-localnet-unit".to_owned(),
-            peer_ids: vec![
-                "peer-0@production-localnet".to_owned(),
-                "peer-1@production-localnet".to_owned(),
-                "peer-2@production-localnet".to_owned(),
-                "peer-3@production-localnet".to_owned(),
-            ],
-        };
+        let recorder = localnet_lifecycle_unit_recorder(root.clone());
 
         let err = recorder
             .record_tx("lifecycle_shield_tx_artifact", "unit shield", "abc123", 7)
@@ -4887,17 +3828,7 @@ fn localnet_lifecycle_recorder_rejects_symlink_source_dir_before_write() {
     let link_root = base.join("link");
     fs::create_dir_all(&real_root).expect("create real source root");
     std::os::unix::fs::symlink(&real_root, &link_root).expect("create source root symlink");
-    let recorder = LocalnetLifecycleArtifactRecorder {
-        root: Some(link_root.clone()),
-        run_id: "production-4-peer-localnet-unit".to_owned(),
-        chain_id: "kagemusha-production-localnet-unit".to_owned(),
-        peer_ids: vec![
-            "peer-0@production-localnet".to_owned(),
-            "peer-1@production-localnet".to_owned(),
-            "peer-2@production-localnet".to_owned(),
-            "peer-3@production-localnet".to_owned(),
-        ],
-    };
+    let recorder = localnet_lifecycle_unit_recorder(link_root.clone());
 
     let err = recorder
         .record_tx("lifecycle_shield_tx_artifact", "unit shield", "abc123", 7)

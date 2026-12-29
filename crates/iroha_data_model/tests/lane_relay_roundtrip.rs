@@ -4,15 +4,9 @@ use std::num::NonZeroU64;
 
 use iroha_crypto::{Hash, HashOf, KeyPair};
 use iroha_data_model::{
-    block::{
-        BlockHeader,
-        consensus::{
-            CertPhase, LaneBlockCommitment, LaneSettlementReceipt, PERMISSIONED_TAG, Qc,
-            QcAggregate,
-        },
-    },
+    block::{BlockHeader, consensus::*},
     da::commitment,
-    nexus::{DataSpaceId, LaneId, LaneRelayEnvelope, LaneRelayError, compute_settlement_hash},
+    nexus::*,
     peer::PeerId,
 };
 use norito::core::NoritoDeserialize;

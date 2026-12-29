@@ -161,53 +161,25 @@ async fn submit_entrypoint_maybe_rejected(
     entrypoint: TransactionEntrypoint,
     timeout: Duration,
 ) -> Result<EntrypointSubmitOutcome> {
-    let entrypoint_hash = entrypoint.hash();
-    let body = encode_versioned_entrypoint(&entrypoint);
     let deadline = Instant::now() + timeout;
     loop {
-        let response = http
-            .post(
-                client
-                    .torii_url
-                    .join("/v1/pipeline/transaction-entrypoints")?,
-            )
-            .header("content-type", "application/x-norito")
-            .body(body.clone())
-            .send()
-            .await?;
-        let status = response.status();
-        let header_hash = response
-            .headers()
-            .get("x-iroha-transaction-hash")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let response_body = response.text().await.unwrap_or_default();
-        if status == reqwest::StatusCode::ACCEPTED {
-            assert_eq!(
-                header_hash.as_deref(),
-                Some(entrypoint_hash.to_string().as_str()),
-                "Torii should return the submitted entrypoint hash"
-            );
-            return Ok(EntrypointSubmitOutcome::Accepted(entrypoint_hash));
-        }
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            && is_retryable_queue_pressure(&response_body)
+        let outcome = send_entrypoint_once(http, client, &entrypoint).await?;
+        if let EntrypointSubmitOutcome::Rejected { status, body } = &outcome
+            && *status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            && is_retryable_queue_pressure(body)
             && Instant::now() < deadline
         {
             sleep(Duration::from_secs(1)).await;
-            continue;
+        } else {
+            return Ok(outcome);
         }
-        return Ok(EntrypointSubmitOutcome::Rejected {
-            status,
-            body: response_body,
-        });
     }
 }
 
-async fn submit_entrypoint_once_maybe_rejected(
+async fn send_entrypoint_once(
     http: &reqwest::Client,
     client: &Client,
-    entrypoint: TransactionEntrypoint,
+    entrypoint: &TransactionEntrypoint,
 ) -> Result<EntrypointSubmitOutcome> {
     let entrypoint_hash = entrypoint.hash();
     let response = http
@@ -217,7 +189,7 @@ async fn submit_entrypoint_once_maybe_rejected(
                 .join("/v1/pipeline/transaction-entrypoints")?,
         )
         .header("content-type", "application/x-norito")
-        .body(encode_versioned_entrypoint(&entrypoint))
+        .body(encode_versioned_entrypoint(entrypoint))
         .send()
         .await?;
     let status = response.status();
@@ -226,19 +198,25 @@ async fn submit_entrypoint_once_maybe_rejected(
         .get("x-iroha-transaction-hash")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let response_body = response.text().await.unwrap_or_default();
+    let body = response.text().await.unwrap_or_default();
     if status == reqwest::StatusCode::ACCEPTED {
         assert_eq!(
             header_hash.as_deref(),
             Some(entrypoint_hash.to_string().as_str()),
             "Torii should return the submitted entrypoint hash"
         );
-        return Ok(EntrypointSubmitOutcome::Accepted(entrypoint_hash));
+        Ok(EntrypointSubmitOutcome::Accepted(entrypoint_hash))
+    } else {
+        Ok(EntrypointSubmitOutcome::Rejected { status, body })
     }
-    Ok(EntrypointSubmitOutcome::Rejected {
-        status,
-        body: response_body,
-    })
+}
+
+async fn submit_entrypoint_once_maybe_rejected(
+    http: &reqwest::Client,
+    client: &Client,
+    entrypoint: TransactionEntrypoint,
+) -> Result<EntrypointSubmitOutcome> {
+    send_entrypoint_once(http, client, &entrypoint).await
 }
 
 async fn submit_entrypoints_round_robin(
@@ -521,35 +499,14 @@ async fn sealed_commitment_reveal_gossips_and_explorer_lookup_uses_entrypoint_ha
     let reveal_after_height = starting_height + 2;
     let reveal_deadline_height = starting_height + 100;
     let marker = "sealed_reveal_marker".parse::<Name>()?;
-    let inner_tx = TransactionBuilder::new(
-        client.chain.clone(),
-        client.account.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([SetKeyValue::account(
-        client.account.clone(),
-        marker,
-        Json::new("revealed"),
-    )])
-    .sign(client.key_pair.private_key());
     let salt = [0xC3; 32];
-    let commitment_hash = compute_sealed_transaction_commitment(
-        &client.chain,
-        &inner_tx,
+    let (_, commitment_entrypoint, reveal_entrypoint) = sealed_entrypoints_for_instructions(
+        &client,
+        vec![SetKeyValue::account(client.account.clone(), marker, Json::new("revealed")).into()],
         salt,
-        reveal_deadline_height,
-    );
-    let commitment_payload = SealedTransactionCommitmentPayload::new(
-        client.chain.clone(),
-        client.account.clone(),
-        commitment_hash,
         reveal_after_height,
         reveal_deadline_height,
-        None,
     );
-    let commitment =
-        SignedSealedTransactionCommitment::sign(commitment_payload, client.key_pair.private_key());
-    let commitment_entrypoint = TransactionEntrypoint::SealedCommitment(commitment);
     let commitment_entrypoint_hash = submit_entrypoint(
         &http,
         &client,
@@ -566,8 +523,6 @@ async fn sealed_commitment_reveal_gossips_and_explorer_lookup_uses_entrypoint_ha
 
     advance_to_height(&network, reveal_after_height).await?;
 
-    let reveal = SealedTransactionReveal::new(commitment_hash, inner_tx, salt);
-    let reveal_entrypoint = TransactionEntrypoint::SealedReveal(reveal);
     let reveal_entrypoint_hash =
         submit_entrypoint(&http, &client, reveal_entrypoint, network.sync_timeout()).await?;
     wait_for_entrypoint_applied(

@@ -766,6 +766,15 @@ fn sha256_oneblock32(input: &[u8]) -> [u8; 32] {
 mod tests {
     use super::*;
 
+    fn assert_cached_root_matches(tree: &ByteMerkleTree, data: &[u8]) {
+        assert!(tree.has_cached_tree());
+        let expected = MerkleTree::<[u8; 32]>::from_byte_chunks(data, 32)
+            .expect("canonical tree")
+            .root()
+            .expect("root");
+        assert_eq!(tree.root_hash(), expected);
+    }
+
     #[test]
     fn sha256_oneblock32_matches_sha2() {
         for &len in &[0usize, 1, 7, 16, 31, 32] {
@@ -799,8 +808,7 @@ mod tests {
     #[test]
     fn recompute_all_leaves_accel_small_tree_returns_false() {
         let data = b"small";
-        let chunk = 32;
-        let tree = ByteMerkleTree::from_bytes(data, chunk);
+        let tree = ByteMerkleTree::from_bytes(data, 32);
         // Below GPU threshold; must return false (no acceleration used)
         assert!(!tree.recompute_all_leaves_accel(data));
     }
@@ -881,13 +889,7 @@ mod tests {
         data[32..64].fill(0xAA);
         data[96..128].fill(0x55);
         tree.update_leaves_from_bytes_parallel(&data, &[3, 1, 1]);
-        assert!(tree.has_cached_tree());
-
-        let expected = MerkleTree::<[u8; 32]>::from_byte_chunks(&data, 32)
-            .expect("canonical tree")
-            .root()
-            .expect("root");
-        assert_eq!(tree.root_hash(), expected);
+        assert_cached_root_matches(&tree, &data);
         let (_, updates_after) = merkle_update_counters();
         assert!(
             updates_after >= updates_before.saturating_add(2),
@@ -904,11 +906,6 @@ mod tests {
 
         data[64..96].fill(0x11);
         cloned.update_leaves_from_bytes_parallel(&data, &[2]);
-        assert!(cloned.has_cached_tree());
-        let expected = MerkleTree::<[u8; 32]>::from_byte_chunks(&data, 32)
-            .expect("canonical tree")
-            .root()
-            .expect("root");
-        assert_eq!(cloned.root_hash(), expected);
+        assert_cached_root_matches(&cloned, &data);
     }
 }

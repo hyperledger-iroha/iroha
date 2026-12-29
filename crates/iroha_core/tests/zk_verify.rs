@@ -16,6 +16,7 @@ use iroha_data_model::{
     confidential::ConfidentialStatus,
     isi::error::{InstructionExecutionError, InvalidParameterError},
     prelude::*,
+    proof::{ProofAttachment, ProofAttachmentList, ProofBox, VerifyingKeyId, VerifyingKeyRecord},
     zk::BackendTag,
 };
 use iroha_test_samples::ALICE_ID;
@@ -63,12 +64,11 @@ const PRODUCTION_CLAIM_ATTACHMENT_BACKENDS: &[&str] = &[
 ];
 
 fn build_vk_record(
-    _name: &str,
     vk_box: iroha_data_model::proof::VerifyingKeyBox,
     schema_hash: [u8; 32],
-) -> iroha_data_model::proof::VerifyingKeyRecord {
+) -> VerifyingKeyRecord {
     let commitment = iroha_core::zk::hash_vk(&vk_box);
-    let mut record = iroha_data_model::proof::VerifyingKeyRecord::new_with_owner(
+    let mut record = VerifyingKeyRecord::new_with_owner(
         1,
         TINY_ADD_CIRCUIT_ID,
         None,
@@ -87,7 +87,7 @@ fn build_vk_record(
 
 fn signed_empty_tx_with_attachments(
     chain: &ChainId,
-    attachments: iroha_data_model::proof::ProofAttachmentList,
+    attachments: ProofAttachmentList,
 ) -> SignedTransaction {
     TransactionBuilder::new(
         chain.clone(),
@@ -101,10 +101,8 @@ fn signed_empty_tx_with_attachments(
     .sign(iroha_test_samples::ALICE_KEYPAIR.private_key())
 }
 
-fn bounded_proof_attachments(
-    attachments: Vec<iroha_data_model::proof::ProofAttachment>,
-) -> iroha_data_model::proof::ProofAttachmentList {
-    iroha_data_model::proof::ProofAttachmentList::try_from(attachments)
+fn bounded_proof_attachments(attachments: Vec<ProofAttachment>) -> ProofAttachmentList {
+    ProofAttachmentList::try_from(attachments)
         .expect("test attachment set is a valid bounded proof list")
 }
 
@@ -122,74 +120,118 @@ fn grant_vk_management(
         .expect("grant vk management");
 }
 
+fn test_state() -> State {
+    State::new_for_testing(
+        test_world::world_with_test_accounts(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    )
+}
+
+fn test_header() -> iroha_data_model::block::BlockHeader {
+    iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0)
+}
+
+fn fixture_registration(
+    name: &str,
+    status: ConfidentialStatus,
+) -> (VerifyingKeyId, VerifyingKeyRecord, FixtureEnvelope) {
+    let fixture = bound_halo2_fixture();
+    let vk_box = fixture.vk_box("halo2/ipa").expect("fixture verifying key");
+    let mut record = build_vk_record(vk_box, fixture.schema_hash);
+    record.status = status;
+    (VerifyingKeyId::new("halo2/ipa", name), record, fixture)
+}
+
+fn active_fixture_registration(
+    name: &str,
+) -> (VerifyingKeyId, VerifyingKeyRecord, FixtureEnvelope) {
+    fixture_registration(name, ConfidentialStatus::Active)
+}
+
+fn register_vk_record(
+    exec: &Executor,
+    stx: &mut iroha_core::state::StateTransaction<'_, '_>,
+    id: VerifyingKeyId,
+    record: VerifyingKeyRecord,
+) {
+    grant_vk_management(exec, stx, &ALICE_ID);
+    let instruction: InstructionBox =
+        iroha_data_model::isi::verifying_keys::RegisterVerifyingKey { id, record }.into();
+    exec.execute_instruction(stx, &ALICE_ID, instruction)
+        .expect("register verifying key");
+}
+
+fn preverify_error(
+    attachment: ProofAttachment,
+    registration: Option<(VerifyingKeyId, VerifyingKeyRecord)>,
+    expectation: &str,
+) -> ValidationFail {
+    let state = test_state();
+    let mut block = state.block(test_header());
+    let exec = Executor::default();
+    if let Some((id, record)) = registration {
+        let mut stx = block.transaction();
+        register_vk_record(&exec, &mut stx, id, record);
+        stx.apply();
+    }
+    let tx = signed_empty_tx_with_attachments(
+        &state.chain_id,
+        bounded_proof_attachments(vec![attachment]),
+    );
+    let mut stx = block.transaction();
+    exec.execute_transaction(
+        &mut stx,
+        &ALICE_ID,
+        tx,
+        &mut iroha_core::smartcontracts::ivm::cache::IvmCache::new(),
+    )
+    .expect_err(expectation)
+}
+
+fn verifyproof_error(
+    attachment: ProofAttachment,
+    registration: Option<(VerifyingKeyId, VerifyingKeyRecord)>,
+    expectation: &str,
+) -> ValidationFail {
+    let state = test_state();
+    let mut block = state.block(test_header());
+    let mut stx = block.transaction();
+    let exec = Executor::default();
+    if let Some((id, record)) = registration {
+        register_vk_record(&exec, &mut stx, id, record);
+    }
+    let verify: InstructionBox = iroha_data_model::isi::zk::VerifyProof::new(attachment).into();
+    exec.execute_instruction(&mut stx, &ALICE_ID, verify)
+        .expect_err(expectation)
+}
+
 #[test]
 fn duplicate_proof_in_same_block_is_rejected() {
-    // Minimal node state and block context
-    let world = test_world::world_with_test_accounts();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query_handle);
-
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
+    let state = test_state();
+    let mut block = state.block(test_header());
     let mut ivm_cache = iroha_core::smartcontracts::ivm::cache::IvmCache::new();
-
-    // Build a transaction with proofs carrying a single inline attachment and no instructions
     let authority = ALICE_ID.clone();
-    let private_key = iroha_test_samples::ALICE_KEYPAIR.private_key().clone();
-
-    let fixture = bound_halo2_fixture();
-    let vk_id = iroha_data_model::proof::VerifyingKeyId::new("halo2/ipa", "vk_preverify");
-    let vk_box = fixture.vk_box("halo2/ipa").expect("fixture verifying key");
-    let vk_record = build_vk_record("vk_preverify", vk_box, fixture.schema_hash);
+    let (vk_id, record, fixture) = active_fixture_registration("vk_preverify");
     let exec = Executor::default();
     {
         let mut reg_stx = block.transaction();
-        let reg_vk: InstructionBox = iroha_data_model::isi::verifying_keys::RegisterVerifyingKey {
-            id: vk_id.clone(),
-            record: vk_record,
-        }
-        .into();
-        grant_vk_management(&exec, &mut reg_stx, &authority);
-        exec.execute_instruction(&mut reg_stx, &authority, reg_vk)
-            .expect("register vk");
+        register_vk_record(&exec, &mut reg_stx, vk_id.clone(), record);
         reg_stx.apply();
     }
-    let attachments = bounded_proof_attachments(vec![
-        iroha_data_model::proof::ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            fixture.proof_box("halo2/ipa"),
-            vk_id,
-        ),
-    ]);
-
-    let tx1: SignedTransaction = TransactionBuilder::new(
-        state.chain_id.clone(),
-        authority.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_executable(Executable::Instructions(
-        Vec::<InstructionBox>::new().into(),
-    ))
-    .with_attachments(attachments.clone())
-    .sign(&private_key);
+    let attachments = bounded_proof_attachments(vec![ProofAttachment::new_ref(
+        "halo2/ipa".into(),
+        fixture.proof_box("halo2/ipa"),
+        vk_id,
+    )]);
+    let tx1 = signed_empty_tx_with_attachments(&state.chain_id, attachments.clone());
 
     let mut stx1 = block.transaction();
     exec.execute_transaction(&mut stx1, &authority, tx1, &mut ivm_cache)
         .expect("first tx should pass pre-verify");
     drop(stx1);
 
-    // Second identical transaction in the same block should hit dedup
-    let tx2: SignedTransaction = TransactionBuilder::new(
-        state.chain_id.clone(),
-        authority.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_executable(Executable::Instructions(
-        Vec::<InstructionBox>::new().into(),
-    ))
-    .with_attachments(attachments)
-    .sign(&private_key);
+    let tx2 = signed_empty_tx_with_attachments(&state.chain_id, attachments);
 
     let mut stx2 = block.transaction();
     let err = exec
@@ -205,37 +247,18 @@ fn duplicate_proof_in_same_block_is_rejected() {
 
 #[test]
 fn verifyproof_isi_records_proof() {
-    let world = test_world::world_with_test_accounts();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query_handle);
+    let state = test_state();
 
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
+    let mut block = state.block(test_header());
     let mut stx = block.transaction();
     let exec = Executor::default();
 
-    // Register a verifying key record
-    let vk_id = iroha_data_model::proof::VerifyingKeyId::new("halo2/ipa", "vk_main");
-    let fixture = bound_halo2_fixture();
-    let vk_box = fixture.vk_box("halo2/ipa").expect("fixture verifying key");
-    let vk_rec = build_vk_record("vk_main", vk_box, fixture.schema_hash);
-    let reg_vk: InstructionBox = iroha_data_model::isi::verifying_keys::RegisterVerifyingKey {
-        id: vk_id.clone(),
-        record: vk_rec,
-    }
-    .into();
-    grant_vk_management(&exec, &mut stx, &ALICE_ID.clone());
-    exec.execute_instruction(&mut stx, &ALICE_ID.clone(), reg_vk)
-        .expect("register vk");
+    let (vk_id, record, fixture) = active_fixture_registration("vk_main");
+    register_vk_record(&exec, &mut stx, vk_id.clone(), record);
 
     // Verify a proof using VK reference
     let proof_box = fixture.proof_box("halo2/ipa");
-    let attachment = iroha_data_model::proof::ProofAttachment::new_ref(
-        "halo2/ipa".into(),
-        proof_box.clone(),
-        vk_id.clone(),
-    );
+    let attachment = ProofAttachment::new_ref("halo2/ipa".into(), proof_box.clone(), vk_id.clone());
     let verify: InstructionBox = iroha_data_model::isi::zk::VerifyProof::new(attachment).into();
     exec.execute_instruction(&mut stx, &ALICE_ID.clone(), verify)
         .expect("verify proof");
@@ -250,10 +273,7 @@ fn verifyproof_isi_records_proof() {
 
 #[test]
 fn verifyproof_rejects_when_exceeding_size_cap() {
-    let world = test_world::world_with_test_accounts();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let mut state = State::new_for_testing(world, kura, query_handle);
+    let mut state = test_state();
 
     let mut zk_cfg = state.zk.clone();
     zk_cfg.max_proof_size_bytes = 3;
@@ -261,25 +281,14 @@ fn verifyproof_rejects_when_exceeding_size_cap() {
         .set_zk(zk_cfg)
         .expect("empty SCCP outbox accepts verifier test configuration");
 
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
+    let mut block = state.block(test_header());
     let mut stx = block.transaction();
     let exec = Executor::default();
 
-    let vk_id = iroha_data_model::proof::VerifyingKeyId::new("halo2/ipa", "vk_main");
-    let fixture = bound_halo2_fixture();
-    let vk_box = fixture.vk_box("halo2/ipa").expect("fixture verifying key");
-    let vk_rec = build_vk_record("vk_main", vk_box, fixture.schema_hash);
-    let reg_vk: InstructionBox = iroha_data_model::isi::verifying_keys::RegisterVerifyingKey {
-        id: vk_id.clone(),
-        record: vk_rec,
-    }
-    .into();
-    grant_vk_management(&exec, &mut stx, &ALICE_ID.clone());
-    exec.execute_instruction(&mut stx, &ALICE_ID.clone(), reg_vk)
-        .expect("register vk");
+    let (vk_id, record, fixture) = active_fixture_registration("vk_main");
+    register_vk_record(&exec, &mut stx, vk_id.clone(), record);
 
-    let attachment = iroha_data_model::proof::ProofAttachment::new_ref(
+    let attachment = ProofAttachment::new_ref(
         "halo2/ipa".into(),
         fixture.proof_box("halo2/ipa"),
         vk_id.clone(),
@@ -298,10 +307,7 @@ fn verifyproof_rejects_when_exceeding_size_cap() {
 
 #[test]
 fn verifyproof_rejects_when_block_cap_hit() {
-    let world = test_world::world_with_test_accounts();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let mut state = State::new_for_testing(world, kura, query_handle);
+    let mut state = test_state();
 
     let mut zk_cfg = state.zk.clone();
     zk_cfg.max_confidential_ops_per_block = 1;
@@ -313,25 +319,14 @@ fn verifyproof_rejects_when_block_cap_hit() {
         .set_zk(zk_cfg)
         .expect("empty SCCP outbox accepts verifier test configuration");
 
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
+    let mut block = state.block(test_header());
     let mut stx = block.transaction();
     let exec = Executor::default();
 
-    let vk_id = iroha_data_model::proof::VerifyingKeyId::new("halo2/ipa", "vk_main");
-    let fixture1 = bound_halo2_fixture();
-    let vk_box = fixture1.vk_box("halo2/ipa").expect("fixture verifying key");
-    let vk_rec = build_vk_record("vk_main", vk_box, fixture1.schema_hash);
-    let reg_vk: InstructionBox = iroha_data_model::isi::verifying_keys::RegisterVerifyingKey {
-        id: vk_id.clone(),
-        record: vk_rec,
-    }
-    .into();
-    grant_vk_management(&exec, &mut stx, &ALICE_ID.clone());
-    exec.execute_instruction(&mut stx, &ALICE_ID.clone(), reg_vk)
-        .expect("register vk");
+    let (vk_id, record, fixture1) = active_fixture_registration("vk_main");
+    register_vk_record(&exec, &mut stx, vk_id.clone(), record);
 
-    let attachment = iroha_data_model::proof::ProofAttachment::new_ref(
+    let attachment = ProofAttachment::new_ref(
         "halo2/ipa".into(),
         fixture1.proof_box("halo2/ipa"),
         vk_id.clone(),
@@ -341,7 +336,7 @@ fn verifyproof_rejects_when_block_cap_hit() {
         .expect("first verify should succeed");
 
     let fixture2 = bound_halo2_fixture();
-    let attachment2 = iroha_data_model::proof::ProofAttachment::new_ref(
+    let attachment2 = ProofAttachment::new_ref(
         "halo2/ipa".into(),
         fixture2.proof_box("halo2/ipa"),
         vk_id.clone(),
@@ -360,106 +355,50 @@ fn verifyproof_rejects_when_block_cap_hit() {
 
 #[test]
 fn preverify_rejects_missing_vk_reference() {
-    let world = test_world::world_with_test_accounts();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query_handle);
-
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
-    let mut ivm_cache = iroha_core::smartcontracts::ivm::cache::IvmCache::new();
-    let exec = Executor::default();
-
-    // Build tx with attachment referencing a non-existent VK id
-    let authority = ALICE_ID.clone();
-    let private_key = iroha_test_samples::ALICE_KEYPAIR.private_key().clone();
-    let vk_id = iroha_data_model::proof::VerifyingKeyId::new("halo2/ipa", "vk_missing");
     let fixture = bound_halo2_fixture();
-    let attachments = bounded_proof_attachments(vec![
-        iroha_data_model::proof::ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            fixture.proof_box("halo2/ipa"),
-            vk_id,
-        ),
-    ]);
-    let tx: SignedTransaction = TransactionBuilder::new(
-        state.chain_id.clone(),
-        authority.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_executable(Executable::Instructions(
-        Vec::<InstructionBox>::new().into(),
-    ))
-    .with_attachments(attachments)
-    .sign(&private_key);
-
-    let mut stx = block.transaction();
-    let err = exec
-        .execute_transaction(&mut stx, &authority, tx, &mut ivm_cache)
-        .expect_err("missing vk_ref should be rejected");
-    assert!(matches!(err, ValidationFail::NotPermitted(msg) if msg.contains("verifying key")));
+    let attachment = ProofAttachment::new_ref(
+        "halo2/ipa".into(),
+        fixture.proof_box("halo2/ipa"),
+        VerifyingKeyId::new("halo2/ipa", "vk_missing"),
+    );
+    let error = preverify_error(attachment, None, "missing vk_ref should be rejected");
+    assert!(
+        matches!(error, ValidationFail::NotPermitted(message) if message.contains("verifying key"))
+    );
 }
 
 #[test]
 fn preverify_rejects_proof_backend_mismatch_before_lookup() {
-    let world = test_world::world_with_test_accounts();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query_handle);
-
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
-    let mut ivm_cache = iroha_core::smartcontracts::ivm::cache::IvmCache::new();
-    let exec = Executor::default();
-
-    let attachment = iroha_data_model::proof::ProofAttachment::new_ref(
+    let attachment = ProofAttachment::new_ref(
         "halo2/ipa".into(),
-        iroha_data_model::proof::ProofBox::new("stark/fri".into(), vec![1, 2, 3]),
-        iroha_data_model::proof::VerifyingKeyId::new("halo2/ipa", "vk_mismatch"),
+        ProofBox::new("stark/fri".into(), vec![1, 2, 3]),
+        VerifyingKeyId::new("halo2/ipa", "vk_mismatch"),
     );
-    let tx = signed_empty_tx_with_attachments(
-        &state.chain_id,
-        bounded_proof_attachments(vec![attachment]),
+    let error = preverify_error(
+        attachment,
+        None,
+        "proof backend mismatch should be rejected before registry lookup",
     );
-
-    let mut stx = block.transaction();
-    let err = exec
-        .execute_transaction(&mut stx, &ALICE_ID.clone(), tx, &mut ivm_cache)
-        .expect_err("proof backend mismatch should be rejected before registry lookup");
     assert!(
-        matches!(err, ValidationFail::NotPermitted(msg) if msg == "malformed proof attachment: proof.backend must match attachment backend")
+        matches!(error, ValidationFail::NotPermitted(message) if message == "malformed proof attachment: proof.backend must match attachment backend")
     );
 }
 
 #[test]
 fn preverify_rejects_vk_ref_backend_mismatch_before_lookup() {
-    let world = test_world::world_with_test_accounts();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query_handle);
-
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
-    let mut ivm_cache = iroha_core::smartcontracts::ivm::cache::IvmCache::new();
-    let exec = Executor::default();
-
     let fixture = bound_halo2_fixture();
-    let attachment = iroha_data_model::proof::ProofAttachment::new_ref(
+    let attachment = ProofAttachment::new_ref(
         "halo2/ipa".into(),
         fixture.proof_box("halo2/ipa"),
-        iroha_data_model::proof::VerifyingKeyId::new("stark/fri", "vk_mismatch"),
+        VerifyingKeyId::new("stark/fri", "vk_mismatch"),
     );
-    let tx = signed_empty_tx_with_attachments(
-        &state.chain_id,
-        bounded_proof_attachments(vec![attachment]),
+    let error = preverify_error(
+        attachment,
+        None,
+        "vk_ref backend mismatch should be rejected before registry lookup",
     );
-
-    let mut stx = block.transaction();
-    let err = exec
-        .execute_transaction(&mut stx, &ALICE_ID.clone(), tx, &mut ivm_cache)
-        .expect_err("vk_ref backend mismatch should be rejected before registry lookup");
     assert!(
-        matches!(err, ValidationFail::NotPermitted(msg) if msg == "malformed proof attachment: vk_ref.backend must match attachment backend")
+        matches!(error, ValidationFail::NotPermitted(message) if message == "malformed proof attachment: vk_ref.backend must match attachment backend")
     );
 }
 
@@ -470,37 +409,19 @@ fn preverify_rejects_protocol_names_as_backend_labels_before_lookup() {
         .copied()
         .enumerate()
     {
-        let world = test_world::world_with_test_accounts();
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_for_testing(world, kura, query_handle);
-
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut ivm_cache = iroha_core::smartcontracts::ivm::cache::IvmCache::new();
-        let exec = Executor::default();
-
-        let attachment = iroha_data_model::proof::ProofAttachment::new_ref(
+        let attachment = ProofAttachment::new_ref(
             backend.into(),
-            iroha_data_model::proof::ProofBox::new(backend.into(), vec![idx as u8, 2, 3]),
-            iroha_data_model::proof::VerifyingKeyId::new(
-                backend,
-                format!("vk_unsupported_protocol_attachment_{idx}"),
-            ),
+            ProofBox::new(backend.into(), vec![idx as u8, 2, 3]),
+            VerifyingKeyId::new(backend, format!("vk_unsupported_protocol_attachment_{idx}")),
         );
-        let tx = signed_empty_tx_with_attachments(
-            &state.chain_id,
-            bounded_proof_attachments(vec![attachment]),
+        let error = preverify_error(
+            attachment,
+            None,
+            "protocol name must fail as a generic backend before registry lookup",
         );
-
-        let mut stx = block.transaction();
-        let err = exec
-            .execute_transaction(&mut stx, &ALICE_ID.clone(), tx, &mut ivm_cache)
-            .expect_err("protocol name must fail as a generic backend before registry lookup");
         assert!(
-            matches!(&err, ValidationFail::NotPermitted(msg) if msg.contains("unsupported proof backends")),
-            "unexpected preverify error for {backend}: {err:?}"
+            matches!(&error, ValidationFail::NotPermitted(message) if message.contains("unsupported proof backends")),
+            "unexpected preverify error for {backend}: {error:?}"
         );
     }
 }
@@ -512,150 +433,78 @@ fn preverify_rejects_production_claim_backend_labels_before_lookup() {
         .copied()
         .enumerate()
     {
-        let world = test_world::world_with_test_accounts();
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_for_testing(world, kura, query_handle);
-
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut ivm_cache = iroha_core::smartcontracts::ivm::cache::IvmCache::new();
-        let exec = Executor::default();
-
-        let attachment = iroha_data_model::proof::ProofAttachment::new_ref(
+        let attachment = ProofAttachment::new_ref(
             backend.into(),
-            iroha_data_model::proof::ProofBox::new(backend.into(), vec![idx as u8, 2, 3]),
-            iroha_data_model::proof::VerifyingKeyId::new(
-                backend,
-                format!("vk_production_claim_attachment_{idx}"),
-            ),
+            ProofBox::new(backend.into(), vec![idx as u8, 2, 3]),
+            VerifyingKeyId::new(backend, format!("vk_production_claim_attachment_{idx}")),
         );
-        let tx = signed_empty_tx_with_attachments(
-            &state.chain_id,
-            bounded_proof_attachments(vec![attachment]),
+        let error = preverify_error(
+            attachment,
+            None,
+            "production-claim attachment backend must fail before registry lookup",
         );
-
-        let mut stx = block.transaction();
-        let err = exec
-            .execute_transaction(&mut stx, &ALICE_ID.clone(), tx, &mut ivm_cache)
-            .expect_err("production-claim attachment backend must fail before registry lookup");
         assert!(
-            matches!(&err, ValidationFail::NotPermitted(msg) if msg.contains("production-claim proof backends")),
-            "unexpected preverify error for {backend}: {err:?}"
+            matches!(&error, ValidationFail::NotPermitted(message) if message.contains("production-claim proof backends")),
+            "unexpected preverify error for {backend}: {error:?}"
         );
     }
 }
 
 #[test]
 fn preverify_rejects_commitment_only_missing_vk_reference() {
-    let world = test_world::world_with_test_accounts();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query_handle);
-
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
-    let mut ivm_cache = iroha_core::smartcontracts::ivm::cache::IvmCache::new();
-    let exec = Executor::default();
-
     let fixture = bound_halo2_fixture();
-    let mut attachment = iroha_data_model::proof::ProofAttachment::new_ref(
+    let mut attachment = ProofAttachment::new_ref(
         "halo2/ipa".into(),
         fixture.proof_box("halo2/ipa"),
-        iroha_data_model::proof::VerifyingKeyId::new("halo2/ipa", "missing_but_committed"),
+        VerifyingKeyId::new("halo2/ipa", "missing_but_committed"),
     );
     attachment.vk_commitment = Some([0xAB; 32]);
-    let tx = signed_empty_tx_with_attachments(
-        &state.chain_id,
-        bounded_proof_attachments(vec![attachment]),
+    let error = preverify_error(
+        attachment,
+        None,
+        "vk_commitment must not bypass the registry reference requirement",
     );
-
-    let mut stx = block.transaction();
-    let err = exec
-        .execute_transaction(&mut stx, &ALICE_ID.clone(), tx, &mut ivm_cache)
-        .expect_err("vk_commitment must not bypass the registry reference requirement");
     assert!(
-        matches!(err, ValidationFail::NotPermitted(msg) if msg.contains("verifying key inactive"))
+        matches!(error, ValidationFail::NotPermitted(message) if message.contains("verifying key inactive"))
     );
 }
 
 #[test]
 fn preverify_rejects_inactive_registered_vk_even_with_matching_commitment() {
-    let world = test_world::world_with_test_accounts();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query_handle);
-
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
-    let mut ivm_cache = iroha_core::smartcontracts::ivm::cache::IvmCache::new();
-    let exec = Executor::default();
-    let authority = ALICE_ID.clone();
-
-    let vk_id = iroha_data_model::proof::VerifyingKeyId::new("halo2/ipa", "vk_proposed");
-    let fixture = bound_halo2_fixture();
-    let vk_box = fixture.vk_box("halo2/ipa").expect("fixture verifying key");
-    let mut vk_record = build_vk_record("vk_proposed", vk_box, fixture.schema_hash);
-    vk_record.status = ConfidentialStatus::Proposed;
-    let expected_commitment = vk_record.commitment;
-    {
-        let mut reg_stx = block.transaction();
-        let reg_vk: InstructionBox = iroha_data_model::isi::verifying_keys::RegisterVerifyingKey {
-            id: vk_id.clone(),
-            record: vk_record,
-        }
-        .into();
-        grant_vk_management(&exec, &mut reg_stx, &authority);
-        exec.execute_instruction(&mut reg_stx, &authority, reg_vk)
-            .expect("register proposed vk");
-        reg_stx.apply();
-    }
-
-    let mut attachment = iroha_data_model::proof::ProofAttachment::new_ref(
+    let (vk_id, record, fixture) =
+        fixture_registration("vk_proposed", ConfidentialStatus::Proposed);
+    let expected_commitment = record.commitment;
+    let mut attachment = ProofAttachment::new_ref(
         "halo2/ipa".into(),
         fixture.proof_box("halo2/ipa"),
-        vk_id,
+        vk_id.clone(),
     );
     attachment.vk_commitment = Some(expected_commitment);
-    let tx = signed_empty_tx_with_attachments(
-        &state.chain_id,
-        bounded_proof_attachments(vec![attachment]),
+    let error = preverify_error(
+        attachment,
+        Some((vk_id, record)),
+        "inactive registered vk must not preverify",
     );
-
-    let mut stx = block.transaction();
-    let err = exec
-        .execute_transaction(&mut stx, &authority, tx, &mut ivm_cache)
-        .expect_err("inactive registered vk must not preverify");
     assert!(
-        matches!(err, ValidationFail::NotPermitted(msg) if msg.contains("verifying key inactive"))
+        matches!(error, ValidationFail::NotPermitted(message) if message.contains("verifying key inactive"))
     );
 }
 
 #[test]
 fn verifyproof_requires_registered_verifying_key() {
-    let world = test_world::world_with_test_accounts();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query_handle);
-
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
-    let mut stx = block.transaction();
-    let exec = Executor::default();
-
     let fixture = bound_halo2_fixture();
-    let attachment = iroha_data_model::proof::ProofAttachment::new_ref(
+    let attachment = ProofAttachment::new_ref(
         "halo2/ipa".into(),
         fixture.proof_box("halo2/ipa"),
-        iroha_data_model::proof::VerifyingKeyId::new("halo2/ipa", "missing_vk"),
+        VerifyingKeyId::new("halo2/ipa", "missing_vk"),
     );
-    let verify: InstructionBox = iroha_data_model::isi::zk::VerifyProof::new(attachment).into();
-    let err = exec
-        .execute_instruction(&mut stx, &ALICE_ID.clone(), verify)
-        .expect_err("verifyproof should require a registered verifying key");
+    let error = verifyproof_error(
+        attachment,
+        None,
+        "verifyproof should require a registered verifying key",
+    );
     assert!(
-        format!("{err:?}").contains(
+        format!("{error:?}").contains(
             "proof must reference a registered verifying key reference; inline verifying keys are not supported"
         )
     );
@@ -663,185 +512,99 @@ fn verifyproof_requires_registered_verifying_key() {
 
 #[test]
 fn verifyproof_rejects_proof_backend_mismatch_before_lookup() {
-    let world = test_world::world_with_test_accounts();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query_handle);
-
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
-    let mut stx = block.transaction();
-    let exec = Executor::default();
-
-    let attachment = iroha_data_model::proof::ProofAttachment::new_ref(
+    let attachment = ProofAttachment::new_ref(
         "halo2/ipa".into(),
-        iroha_data_model::proof::ProofBox::new("stark/fri".into(), vec![1, 2, 3]),
-        iroha_data_model::proof::VerifyingKeyId::new("halo2/ipa", "vk_not_consulted"),
+        ProofBox::new("stark/fri".into(), vec![1, 2, 3]),
+        VerifyingKeyId::new("halo2/ipa", "vk_not_consulted"),
     );
-    let verify: InstructionBox = iroha_data_model::isi::zk::VerifyProof::new(attachment).into();
-    let err = exec
-        .execute_instruction(&mut stx, &ALICE_ID.clone(), verify)
-        .expect_err("proof backend mismatch must fail before registry lookup");
-    assert!(format!("{err:?}").contains("proof backend mismatch"));
+    let error = verifyproof_error(
+        attachment,
+        None,
+        "proof backend mismatch must fail before registry lookup",
+    );
+    assert!(format!("{error:?}").contains("proof backend mismatch"));
 }
 
 #[test]
 fn verifyproof_rejects_vk_ref_backend_mismatch_before_lookup() {
-    let world = test_world::world_with_test_accounts();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query_handle);
-
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
-    let mut stx = block.transaction();
-    let exec = Executor::default();
-
     let fixture = bound_halo2_fixture();
-    let attachment = iroha_data_model::proof::ProofAttachment::new_ref(
+    let attachment = ProofAttachment::new_ref(
         "halo2/ipa".into(),
         fixture.proof_box("halo2/ipa"),
-        iroha_data_model::proof::VerifyingKeyId::new("stark/fri", "vk_not_consulted"),
+        VerifyingKeyId::new("stark/fri", "vk_not_consulted"),
     );
-    let verify: InstructionBox = iroha_data_model::isi::zk::VerifyProof::new(attachment).into();
-    let err = exec
-        .execute_instruction(&mut stx, &ALICE_ID.clone(), verify)
-        .expect_err("vk_ref backend mismatch must fail before registry lookup");
-    assert!(format!("{err:?}").contains("verifying key backend mismatch"));
+    let error = verifyproof_error(
+        attachment,
+        None,
+        "vk_ref backend mismatch must fail before registry lookup",
+    );
+    assert!(format!("{error:?}").contains("verifying key backend mismatch"));
 }
 
 #[test]
 fn verifyproof_rejects_unsupported_backend_before_lookup() {
-    let world = test_world::world_with_test_accounts();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query_handle);
-
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
-    let mut stx = block.transaction();
-    let exec = Executor::default();
-
-    let attachment = iroha_data_model::proof::ProofAttachment::new_ref(
-        "halo2/unknown-native-v1".into(),
-        iroha_data_model::proof::ProofBox::new("halo2/unknown-native-v1".into(), vec![1, 2, 3]),
-        iroha_data_model::proof::VerifyingKeyId::new("halo2/unknown-native-v1", "vk_missing"),
+    let backend = "halo2/unknown-native-v1";
+    let attachment = ProofAttachment::new_ref(
+        backend.into(),
+        ProofBox::new(backend.into(), vec![1, 2, 3]),
+        VerifyingKeyId::new(backend, "vk_missing"),
     );
-    let verify: InstructionBox = iroha_data_model::isi::zk::VerifyProof::new(attachment).into();
-    let err = exec
-        .execute_instruction(&mut stx, &ALICE_ID.clone(), verify)
-        .expect_err("unsupported proof backend must fail before registry lookup");
-    assert!(format!("{err:?}").contains("unsupported proof backends"));
+    let error = verifyproof_error(
+        attachment,
+        None,
+        "unsupported proof backend must fail before registry lookup",
+    );
+    assert!(format!("{error:?}").contains("unsupported proof backends"));
 }
 
 #[test]
 fn verifyproof_rejects_inactive_registered_verifying_key() {
-    let world = test_world::world_with_test_accounts();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query_handle);
-
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
-    let mut stx = block.transaction();
-    let exec = Executor::default();
-
-    let vk_id = iroha_data_model::proof::VerifyingKeyId::new("halo2/ipa", "vk_inactive");
-    let fixture = bound_halo2_fixture();
-    let vk_box = fixture.vk_box("halo2/ipa").expect("fixture verifying key");
-    let mut vk_rec = build_vk_record("vk_inactive", vk_box, fixture.schema_hash);
-    vk_rec.status = ConfidentialStatus::Proposed;
-    let reg_vk: InstructionBox = iroha_data_model::isi::verifying_keys::RegisterVerifyingKey {
-        id: vk_id.clone(),
-        record: vk_rec,
-    }
-    .into();
-    grant_vk_management(&exec, &mut stx, &ALICE_ID.clone());
-    exec.execute_instruction(&mut stx, &ALICE_ID.clone(), reg_vk)
-        .expect("register inactive vk");
-
-    let attachment = iroha_data_model::proof::ProofAttachment::new_ref(
+    let (vk_id, record, fixture) =
+        fixture_registration("vk_inactive", ConfidentialStatus::Proposed);
+    let attachment = ProofAttachment::new_ref(
         "halo2/ipa".into(),
         fixture.proof_box("halo2/ipa"),
-        vk_id,
+        vk_id.clone(),
     );
-    let verify: InstructionBox = iroha_data_model::isi::zk::VerifyProof::new(attachment).into();
-    let err = exec
-        .execute_instruction(&mut stx, &ALICE_ID.clone(), verify)
-        .expect_err("verifyproof must reject inactive verifying keys");
-    assert!(format!("{err:?}").contains("verifying key is not active"));
+    let error = verifyproof_error(
+        attachment,
+        Some((vk_id, record)),
+        "verifyproof must reject inactive verifying keys",
+    );
+    assert!(format!("{error:?}").contains("verifying key is not active"));
 }
 
 #[test]
 fn verifyproof_rejects_envelope_vk_hash_mismatch() {
-    let world = test_world::world_with_test_accounts();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query_handle);
-
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
-    let mut stx = block.transaction();
-    let exec = Executor::default();
-
-    let vk_id = iroha_data_model::proof::VerifyingKeyId::new("halo2/ipa", "vk_tamper_hash");
-    let fixture = bound_halo2_fixture();
-    let vk_box = fixture.vk_box("halo2/ipa").expect("fixture verifying key");
-    let vk_rec = build_vk_record("vk_tamper_hash", vk_box, fixture.schema_hash);
-    let reg_vk: InstructionBox = iroha_data_model::isi::verifying_keys::RegisterVerifyingKey {
-        id: vk_id.clone(),
-        record: vk_rec,
-    }
-    .into();
-    grant_vk_management(&exec, &mut stx, &ALICE_ID.clone());
-    exec.execute_instruction(&mut stx, &ALICE_ID.clone(), reg_vk)
-        .expect("register vk");
-
+    let (vk_id, record, fixture) =
+        fixture_registration("vk_tamper_hash", ConfidentialStatus::Active);
     let mut proof_box = fixture.proof_box("halo2/ipa");
     let mut envelope: iroha_data_model::zk::OpenVerifyEnvelope =
         norito::decode_from_bytes(&proof_box.bytes).expect("decode OpenVerifyEnvelope");
     envelope.vk_hash[0] ^= 0x80;
     proof_box.bytes = norito::to_bytes(&envelope).expect("encode tampered OpenVerifyEnvelope");
-
-    let attachment =
-        iroha_data_model::proof::ProofAttachment::new_ref("halo2/ipa".into(), proof_box, vk_id);
-    let verify: InstructionBox = iroha_data_model::isi::zk::VerifyProof::new(attachment).into();
-    let err = exec
-        .execute_instruction(&mut stx, &ALICE_ID.clone(), verify)
-        .expect_err("tampered envelope vk_hash must not verify");
-    assert!(format!("{err:?}").contains("verifying key commitment mismatch"));
+    let attachment = ProofAttachment::new_ref("halo2/ipa".into(), proof_box, vk_id.clone());
+    let error = verifyproof_error(
+        attachment,
+        Some((vk_id, record)),
+        "tampered envelope vk_hash must not verify",
+    );
+    assert!(format!("{error:?}").contains("verifying key commitment mismatch"));
 }
 
 #[test]
 fn verifyproof_rejects_duplicate_proof_record() {
-    let world = test_world::world_with_test_accounts();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query_handle);
+    let state = test_state();
 
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
+    let mut block = state.block(test_header());
     let mut stx = block.transaction();
     let exec = Executor::default();
 
-    let vk_id = iroha_data_model::proof::VerifyingKeyId::new("halo2/ipa", "vk_duplicate");
-    let fixture = bound_halo2_fixture();
-    let vk_box = fixture.vk_box("halo2/ipa").expect("fixture verifying key");
-    let vk_rec = build_vk_record("vk_duplicate", vk_box, fixture.schema_hash);
-    let reg_vk: InstructionBox = iroha_data_model::isi::verifying_keys::RegisterVerifyingKey {
-        id: vk_id.clone(),
-        record: vk_rec,
-    }
-    .into();
-    grant_vk_management(&exec, &mut stx, &ALICE_ID.clone());
-    exec.execute_instruction(&mut stx, &ALICE_ID.clone(), reg_vk)
-        .expect("register vk");
+    let (vk_id, record, fixture) = active_fixture_registration("vk_duplicate");
+    register_vk_record(&exec, &mut stx, vk_id.clone(), record);
 
-    let attachment = iroha_data_model::proof::ProofAttachment::new_ref(
-        "halo2/ipa".into(),
-        fixture.proof_box("halo2/ipa"),
-        vk_id,
-    );
+    let attachment =
+        ProofAttachment::new_ref("halo2/ipa".into(), fixture.proof_box("halo2/ipa"), vk_id);
     let first: InstructionBox =
         iroha_data_model::isi::zk::VerifyProof::new(attachment.clone()).into();
     exec.execute_instruction(&mut stx, &ALICE_ID.clone(), first)
@@ -856,144 +619,50 @@ fn verifyproof_rejects_duplicate_proof_record() {
 
 #[test]
 fn preverify_rejects_empty_proof_as_malformed() {
-    let world = test_world::world_with_test_accounts();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query_handle);
-
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
-    let mut ivm_cache = iroha_core::smartcontracts::ivm::cache::IvmCache::new();
-    let exec = Executor::default();
-
-    let authority = ALICE_ID.clone();
-    let private_key = iroha_test_samples::ALICE_KEYPAIR.private_key().clone();
-
-    let vk_id = iroha_data_model::proof::VerifyingKeyId::new("halo2/ipa", "vk_empty_proof");
-    let fixture = bound_halo2_fixture();
-    let vk_box = fixture.vk_box("halo2/ipa").expect("fixture verifying key");
-    let vk_record = build_vk_record("vk_empty_proof", vk_box, fixture.schema_hash);
-    {
-        let mut reg_stx = block.transaction();
-        let reg_vk: InstructionBox = iroha_data_model::isi::verifying_keys::RegisterVerifyingKey {
-            id: vk_id.clone(),
-            record: vk_record,
-        }
-        .into();
-        grant_vk_management(&exec, &mut reg_stx, &authority);
-        exec.execute_instruction(&mut reg_stx, &authority, reg_vk)
-            .expect("register vk");
-        reg_stx.apply();
-    }
-    let attachments = bounded_proof_attachments(vec![
-        iroha_data_model::proof::ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            iroha_data_model::proof::ProofBox::new("halo2/ipa".into(), vec![]),
-            vk_id,
-        ),
-    ]);
-
-    let tx: SignedTransaction = TransactionBuilder::new(
-        state.chain_id.clone(),
-        authority.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_executable(Executable::Instructions(
-        Vec::<InstructionBox>::new().into(),
-    ))
-    .with_attachments(attachments)
-    .sign(&private_key);
-
-    let mut stx = block.transaction();
-    let err = exec
-        .execute_transaction(&mut stx, &authority, tx, &mut ivm_cache)
-        .expect_err("empty proof should be rejected as malformed");
-    assert!(matches!(err, ValidationFail::NotPermitted(msg) if msg.contains("malformed proof")));
+    let (vk_id, record, _) = fixture_registration("vk_empty_proof", ConfidentialStatus::Active);
+    let attachment = ProofAttachment::new_ref(
+        "halo2/ipa".into(),
+        ProofBox::new("halo2/ipa".into(), Vec::new()),
+        vk_id.clone(),
+    );
+    let error = preverify_error(
+        attachment,
+        Some((vk_id, record)),
+        "empty proof should be rejected as malformed",
+    );
+    assert!(
+        matches!(error, ValidationFail::NotPermitted(message) if message.contains("malformed proof"))
+    );
 }
 
 #[test]
 fn preverify_rejects_proof_too_big() {
-    let world = test_world::world_with_test_accounts();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query_handle);
-
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
-    let mut ivm_cache = iroha_core::smartcontracts::ivm::cache::IvmCache::new();
-    let exec = Executor::default();
-
-    let authority = ALICE_ID.clone();
-    let private_key = iroha_test_samples::ALICE_KEYPAIR.private_key().clone();
-
-    // Build a proof larger than the current preverify cap (1 MiB)
-    let big = vec![0u8; 1_200_000];
-    let vk_id = iroha_data_model::proof::VerifyingKeyId::new("halo2/ipa", "vk_big_proof");
-    let fixture = bound_halo2_fixture();
-    let vk_box = fixture.vk_box("halo2/ipa").expect("fixture verifying key");
-    let vk_record = build_vk_record("vk_big_proof", vk_box, fixture.schema_hash);
-    {
-        let mut reg_stx = block.transaction();
-        let reg_vk: InstructionBox = iroha_data_model::isi::verifying_keys::RegisterVerifyingKey {
-            id: vk_id.clone(),
-            record: vk_record,
-        }
-        .into();
-        grant_vk_management(&exec, &mut reg_stx, &authority);
-        exec.execute_instruction(&mut reg_stx, &authority, reg_vk)
-            .expect("register vk");
-        reg_stx.apply();
-    }
-    let attachments = bounded_proof_attachments(vec![
-        iroha_data_model::proof::ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            iroha_data_model::proof::ProofBox::new("halo2/ipa".into(), big),
-            vk_id,
-        ),
-    ]);
-
-    let tx: SignedTransaction = TransactionBuilder::new(
-        state.chain_id.clone(),
-        authority.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_executable(Executable::Instructions(
-        Vec::<InstructionBox>::new().into(),
-    ))
-    .with_attachments(attachments)
-    .sign(&private_key);
-
-    let mut stx = block.transaction();
-    let err = exec
-        .execute_transaction(&mut stx, &authority, tx, &mut ivm_cache)
-        .expect_err("oversized proof should be rejected");
-    assert!(matches!(err, ValidationFail::NotPermitted(msg) if msg.contains("proof too big")));
+    let (vk_id, record, _) = fixture_registration("vk_big_proof", ConfidentialStatus::Active);
+    let attachment = ProofAttachment::new_ref(
+        "halo2/ipa".into(),
+        ProofBox::new("halo2/ipa".into(), vec![0_u8; 1_200_000]),
+        vk_id.clone(),
+    );
+    let error = preverify_error(
+        attachment,
+        Some((vk_id, record)),
+        "oversized proof should be rejected",
+    );
+    assert!(
+        matches!(error, ValidationFail::NotPermitted(message) if message.contains("proof too big"))
+    );
 }
 
 #[test]
 fn verifyproof_records_rejected_malformed_halo2_envelope() {
-    let world = test_world::world_with_test_accounts();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query_handle);
+    let state = test_state();
 
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
+    let mut block = state.block(test_header());
     let mut stx = block.transaction();
     let exec = Executor::default();
 
-    let vk_id = iroha_data_model::proof::VerifyingKeyId::new("halo2/ipa", "vk_bad_proof");
-    let fixture = bound_halo2_fixture();
-    let vk_box = fixture.vk_box("halo2/ipa").expect("fixture verifying key");
-    let vk_record = build_vk_record("vk_bad_proof", vk_box, fixture.schema_hash);
-    let reg_vk: InstructionBox = iroha_data_model::isi::verifying_keys::RegisterVerifyingKey {
-        id: vk_id.clone(),
-        record: vk_record,
-    }
-    .into();
-    grant_vk_management(&exec, &mut stx, &ALICE_ID.clone());
-    exec.execute_instruction(&mut stx, &ALICE_ID.clone(), reg_vk)
-        .expect("register vk");
+    let (vk_id, record, fixture) = active_fixture_registration("vk_bad_proof");
+    register_vk_record(&exec, &mut stx, vk_id.clone(), record);
 
     let mut proof_box = fixture.proof_box("halo2/ipa");
     let mut envelope: iroha_data_model::zk::OpenVerifyEnvelope =
@@ -1002,8 +671,7 @@ fn verifyproof_records_rejected_malformed_halo2_envelope() {
     proof_box.bytes = norito::to_bytes(&envelope).expect("encode tampered OpenVerifyEnvelope");
 
     // Registered VK reference and malformed proof on a supported backend should record rejection.
-    let attachment =
-        iroha_data_model::proof::ProofAttachment::new_ref("halo2/ipa".into(), proof_box, vk_id);
+    let attachment = ProofAttachment::new_ref("halo2/ipa".into(), proof_box, vk_id);
     let verify: InstructionBox =
         iroha_data_model::isi::zk::VerifyProof::new(attachment.clone()).into();
     exec.execute_instruction(&mut stx, &ALICE_ID.clone(), verify)

@@ -2093,7 +2093,45 @@ mod tests {
         }
     }
 
+    fn runtime_config(
+        state_dir: PathBuf,
+        chain_id: &str,
+    ) -> (
+        ChainId,
+        Arc<ReputationSnapshotTrustPolicyV1>,
+        SorafsReputationRuntime,
+    ) {
+        let chain_id = chain_id
+            .parse::<ChainId>()
+            .expect("static chain id must be canonical");
+        let trust_policy = trust_policy();
+        let config = config(state_dir, &chain_id, trust_policy.as_ref());
+        (chain_id, trust_policy, config)
+    }
+
+    fn retention_authority()
+    -> iroha_config::parameters::actual::SorafsReputationFinalizedArchiveRetentionAuthority {
+        iroha_config::parameters::actual::SorafsReputationFinalizedArchiveRetentionAuthority {
+            handle: "sealed.reputation.archive.primary".to_owned(),
+            revision: 7,
+            policy_digest: [0xA7; 32],
+        }
+    }
+
     fn dependencies(
+        config: &SorafsReputationRuntime,
+        chain_id: &ChainId,
+        trust_policy: &ReputationSnapshotTrustPolicyV1,
+    ) -> ReputationRuntimeDependenciesV1 {
+        dependencies_for_query(
+            config,
+            chain_id,
+            trust_policy,
+            &config.finalized_query_handle,
+        )
+    }
+
+    fn dependencies_for_query(
         config: &SorafsReputationRuntime,
         chain_id: &ChainId,
         trust_policy: &ReputationSnapshotTrustPolicyV1,
@@ -2210,10 +2248,92 @@ mod tests {
         (dependencies, calls)
     }
 
-    fn por_terminal(marker: u8) -> PorTerminalOutcomeV1 {
+    fn replacement_query(
+        dependencies: &ReputationRuntimeDependenciesV1,
+        handle: &str,
+        ready: bool,
+        malformed_bootstrap_continuation: bool,
+    ) -> Arc<UnavailableQuery> {
+        Arc::new(UnavailableQuery {
+            handle: handle.to_owned(),
+            ready,
+            qualification: dependencies
+                .finalized_query
+                .qualification()
+                .expect("query qualification"),
+            malformed_bootstrap_continuation,
+            external_calls: None,
+        })
+    }
+
+    #[derive(Clone, Copy)]
+    enum MissingRuntimeAdapter {
+        FinalizedQuery,
+        JournalCheckpoint,
+        JournalSubmitter,
+        ThresholdSigner,
+        GovernanceDag,
+    }
+
+    fn require_without(
+        complete: &ReputationRuntimeDependenciesV1,
+        missing: MissingRuntimeAdapter,
+    ) -> Result<ReputationRuntimeDependenciesV1> {
+        let mut finalized_query = Some(Arc::clone(&complete.finalized_query));
+        let mut journal_checkpoint_provider =
+            Some(Arc::clone(&complete.journal_checkpoint_provider));
+        let mut journal_transaction_submitter =
+            Some(Arc::clone(&complete.journal_transaction_submitter));
+        let mut threshold_signer = Some(Arc::clone(&complete.threshold_signer));
+        let mut governance_dag = Some(Arc::clone(&complete.governance_dag));
+        match missing {
+            MissingRuntimeAdapter::FinalizedQuery => finalized_query = None,
+            MissingRuntimeAdapter::JournalCheckpoint => journal_checkpoint_provider = None,
+            MissingRuntimeAdapter::JournalSubmitter => journal_transaction_submitter = None,
+            MissingRuntimeAdapter::ThresholdSigner => threshold_signer = None,
+            MissingRuntimeAdapter::GovernanceDag => governance_dag = None,
+        }
+        ReputationRuntimeDependenciesV1::require(
+            finalized_query,
+            journal_checkpoint_provider,
+            journal_transaction_submitter,
+            threshold_signer,
+            governance_dag,
+            None,
+        )
+    }
+
+    fn assemble_default(
+        config: &SorafsReputationRuntime,
+        chain_id: &ChainId,
+        trust_policy: &ReputationSnapshotTrustPolicyV1,
+    ) -> Result<ReputationRuntimeHandleV1> {
+        assemble(
+            config,
+            chain_id,
+            trust_policy,
+            dependencies(config, chain_id, trust_policy),
+        )
+    }
+
+    fn journal_producer(
+        handle: &ReputationRuntimeHandleV1,
+    ) -> sorafs_node::reputation::runtime::ReputationJournalProducerStatusV1 {
+        handle
+            .active()
+            .expect("active runtime")
+            .runtime
+            .status()
+            .expect("runtime status")
+            .journal_delivery
+            .expect("journal delivery")
+            .producer
+    }
+
+    fn por_terminal(challenge: u8, manifest: u8, proof: u8) -> PorTerminalOutcomeV1 {
         PorTerminalOutcomeV1 {
-            challenge_id: [marker; 32],
-            manifest_digest: [marker.wrapping_add(1); 32],
+            challenge_id: [challenge; 32],
+            manifest_digest: [manifest; 32],
             epoch_id: 7,
             drand_round: 11,
             forced: false,
@@ -2223,7 +2343,7 @@ mod tests {
             deadline_at_unix_ms: 1_800_000_001_000,
             responded_at_unix_ms: Some(1_800_000_000_500),
             decided_at_unix_ms: 1_800_000_001_500,
-            proof_digest: Some([marker.wrapping_add(2); 32]),
+            proof_digest: Some([proof; 32]),
             repair_task_id: None,
             verifier_latency_ms: Some(1_000),
             status: PorTerminalStatusV1::Verified,
@@ -2233,20 +2353,12 @@ mod tests {
     #[tokio::test]
     async fn deferred_start_is_nonblocking_and_fail_closed_before_activation() {
         let temp = TempDir::new().expect("tempdir");
-        let chain_id = ChainId::from("reputation-runtime-deferred");
-        let trust_policy = trust_policy();
-        let mut config = config(
+        let (chain_id, trust_policy, mut config) = runtime_config(
             temp.path().join("deferred-state"),
-            &chain_id,
-            trust_policy.as_ref(),
+            "reputation-runtime-deferred",
         );
         config.poll_interval = Duration::from_millis(100);
-        let dependencies = dependencies(
-            &config,
-            &chain_id,
-            trust_policy.as_ref(),
-            &config.finalized_query_handle,
-        );
+        let dependencies = dependencies(&config, &chain_id, trust_policy.as_ref());
         let shutdown = ShutdownSignal::new();
         let activation_probe: ReputationRuntimeActivationProbeV1 = Arc::new(|| Ok(false));
         let (handle, _child) = start_deferred(
@@ -2279,22 +2391,14 @@ mod tests {
     #[test]
     fn daemon_owned_query_qualification_matches_worker_policy() {
         let temp = TempDir::new().expect("tempdir");
-        let chain_id = ChainId::from("reputation-runtime-test");
-        let trust_policy = trust_policy();
-        let config = config(
+        let (chain_id, trust_policy, config) = runtime_config(
             temp.path().join("qualification-state"),
-            &chain_id,
-            trust_policy.as_ref(),
+            "reputation-runtime-test",
         );
-        let expected = dependencies(
-            &config,
-            &chain_id,
-            trust_policy.as_ref(),
-            &config.finalized_query_handle,
-        )
-        .finalized_query
-        .qualification()
-        .expect("fixture query qualification");
+        let expected = dependencies(&config, &chain_id, trust_policy.as_ref())
+            .finalized_query
+            .qualification()
+            .expect("fixture query qualification");
 
         let actual = finalized_query_qualification_v1(&config, &chain_id, trust_policy.as_ref())
             .expect("derive daemon-owned query qualification");
@@ -2305,25 +2409,12 @@ mod tests {
     #[test]
     fn native_outcome_trait_is_object_safe_and_exactly_idempotent() {
         let temp = TempDir::new().expect("tempdir");
-        let chain_id = ChainId::from("reputation-runtime-native-admission");
-        let trust_policy = trust_policy();
-        let config = config(
+        let (chain_id, trust_policy, config) = runtime_config(
             temp.path().join("native-admission-state"),
-            &chain_id,
-            trust_policy.as_ref(),
+            "reputation-runtime-native-admission",
         );
-        let handle = assemble(
-            &config,
-            &chain_id,
-            trust_policy.as_ref(),
-            dependencies(
-                &config,
-                &chain_id,
-                trust_policy.as_ref(),
-                &config.finalized_query_handle,
-            ),
-        )
-        .expect("assemble native admission runtime");
+        let handle = assemble_default(&config, &chain_id, trust_policy.as_ref())
+            .expect("assemble native admission runtime");
         assert_eq!(
             handle.activation_state(),
             Ok(sorafs_node::reputation::runtime::ReputationNativeOutcomeAdmissionStateV1::Active)
@@ -2401,23 +2492,7 @@ mod tests {
                 .expect("activation-boundary callback"),
             sorafs_node::reputation::runtime::ReputationJournalEnqueueOutcomeV1::Inserted { .. }
         ));
-        let terminal = PorTerminalOutcomeV1 {
-            challenge_id: [0x31; 32],
-            manifest_digest: [0x32; 32],
-            epoch_id: 7,
-            drand_round: 11,
-            forced: false,
-            sample_count: 4,
-            failed_samples: 0,
-            issued_at_unix_ms: 1_800_000_000_000,
-            deadline_at_unix_ms: 1_800_000_001_000,
-            responded_at_unix_ms: Some(1_800_000_000_500),
-            decided_at_unix_ms: 1_800_000_001_500,
-            proof_digest: Some([0x33; 32]),
-            repair_task_id: None,
-            verifier_latency_ms: Some(1_000),
-            status: PorTerminalStatusV1::Verified,
-        };
+        let terminal = por_terminal(0x31, 0x32, 0x33);
         let inserted = admission
             .record_por_terminal(ProviderId::new([0x34; 32]), terminal)
             .expect("durably insert native PoR terminal");
@@ -2440,19 +2515,11 @@ mod tests {
     #[test]
     fn native_admission_revalidates_bindings_before_and_after_durable_enqueue() {
         let temp = TempDir::new().expect("tempdir");
-        let chain_id = ChainId::from("reputation-runtime-native-binding");
-        let trust_policy = trust_policy();
-        let config = config(
+        let (chain_id, trust_policy, config) = runtime_config(
             temp.path().join("native-admission-binding-state"),
-            &chain_id,
-            trust_policy.as_ref(),
+            "reputation-runtime-native-binding",
         );
-        let mut runtime_dependencies = dependencies(
-            &config,
-            &chain_id,
-            trust_policy.as_ref(),
-            &config.finalized_query_handle,
-        );
+        let mut runtime_dependencies = dependencies(&config, &chain_id, trust_policy.as_ref());
         let signer = Arc::new(DriftingThresholdSigner {
             handle: config.threshold_signer_handle.clone(),
             qualification: runtime_dependencies
@@ -2472,23 +2539,7 @@ mod tests {
         .expect("assemble native admission runtime");
         let admission: &dyn ReputationNativeOutcomeAdmissionApiV1 = &handle;
 
-        let terminal = PorTerminalOutcomeV1 {
-            challenge_id: [0x61; 32],
-            manifest_digest: [0x62; 32],
-            epoch_id: 7,
-            drand_round: 11,
-            forced: false,
-            sample_count: 4,
-            failed_samples: 0,
-            issued_at_unix_ms: 1_800_000_000_000,
-            deadline_at_unix_ms: 1_800_000_001_000,
-            responded_at_unix_ms: Some(1_800_000_000_500),
-            decided_at_unix_ms: 1_800_000_001_500,
-            proof_digest: Some([0x63; 32]),
-            repair_task_id: None,
-            verifier_latency_ms: Some(1_000),
-            status: PorTerminalStatusV1::Verified,
-        };
+        let terminal = por_terminal(0x61, 0x62, 0x63);
         signer.arm_after(1);
         assert!(matches!(
             admission.record_por_terminal(ProviderId::new([0x64; 32]), terminal),
@@ -2506,26 +2557,12 @@ mod tests {
     #[test]
     fn native_admission_rejects_stale_retention_before_mutation() {
         let temp = TempDir::new().expect("tempdir");
-        let chain_id = ChainId::from("reputation-runtime-native-retention-stale");
-        let trust_policy = trust_policy();
-        let mut config = config(
+        let (chain_id, trust_policy, mut config) = runtime_config(
             temp.path().join("native-admission-retention-stale-state"),
-            &chain_id,
-            trust_policy.as_ref(),
+            "reputation-runtime-native-retention-stale",
         );
-        config.finalized_archive_retention_authority = Some(
-            iroha_config::parameters::actual::SorafsReputationFinalizedArchiveRetentionAuthority {
-                handle: "sealed.reputation.archive.primary".to_owned(),
-                revision: 7,
-                policy_digest: [0xA7; 32],
-            },
-        );
-        let mut runtime_dependencies = dependencies(
-            &config,
-            &chain_id,
-            trust_policy.as_ref(),
-            &config.finalized_query_handle,
-        );
+        config.finalized_archive_retention_authority = Some(retention_authority());
+        let mut runtime_dependencies = dependencies(&config, &chain_id, trust_policy.as_ref());
         let retention = Arc::new(CountingRetentionControl::new(true));
         runtime_dependencies.retention_control = Some(retention.clone());
         let handle = assemble(
@@ -2535,15 +2572,7 @@ mod tests {
             runtime_dependencies,
         )
         .expect("assemble retention-bound native admission runtime");
-        let producer_before = handle
-            .active()
-            .expect("active runtime")
-            .runtime
-            .status()
-            .expect("runtime status")
-            .journal_delivery
-            .expect("journal delivery")
-            .producer;
+        let producer_before = journal_producer(&handle);
 
         retention.ready.store(false, Ordering::Release);
         assert_eq!(
@@ -2551,19 +2580,14 @@ mod tests {
             Err(ReputationRuntimeError::RuntimeBindingChanged)
         );
         assert_eq!(
-            handle.record_por_terminal(ProviderId::new([0x71; 32]), por_terminal(0x72)),
+            handle.record_por_terminal(
+                ProviderId::new([0x71; 32]),
+                por_terminal(0x72, 0x72_u8.wrapping_add(1), 0x72_u8.wrapping_add(2)),
+            ),
             Err(ReputationRuntimeError::RuntimeBindingChanged)
         );
 
-        let producer_after = handle
-            .active()
-            .expect("active runtime")
-            .runtime
-            .status()
-            .expect("runtime status")
-            .journal_delivery
-            .expect("journal delivery")
-            .producer;
+        let producer_after = journal_producer(&handle);
         assert_eq!(
             producer_after, producer_before,
             "a stale pre-enqueue retention binding must not mutate the durable outbox"
@@ -2573,26 +2597,12 @@ mod tests {
     #[test]
     fn native_admission_replays_after_post_enqueue_retention_drift() {
         let temp = TempDir::new().expect("tempdir");
-        let chain_id = ChainId::from("reputation-runtime-native-retention-drift");
-        let trust_policy = trust_policy();
-        let mut config = config(
+        let (chain_id, trust_policy, mut config) = runtime_config(
             temp.path().join("native-admission-retention-drift-state"),
-            &chain_id,
-            trust_policy.as_ref(),
+            "reputation-runtime-native-retention-drift",
         );
-        config.finalized_archive_retention_authority = Some(
-            iroha_config::parameters::actual::SorafsReputationFinalizedArchiveRetentionAuthority {
-                handle: "sealed.reputation.archive.primary".to_owned(),
-                revision: 7,
-                policy_digest: [0xA7; 32],
-            },
-        );
-        let mut runtime_dependencies = dependencies(
-            &config,
-            &chain_id,
-            trust_policy.as_ref(),
-            &config.finalized_query_handle,
-        );
+        config.finalized_archive_retention_authority = Some(retention_authority());
+        let mut runtime_dependencies = dependencies(&config, &chain_id, trust_policy.as_ref());
         let retention = Arc::new(DriftingRetentionControl::new());
         runtime_dependencies.retention_control = Some(retention.clone());
         let handle = assemble(
@@ -2603,22 +2613,14 @@ mod tests {
         )
         .expect("assemble drifting-retention native admission runtime");
         let provider_id = ProviderId::new([0x73; 32]);
-        let terminal = por_terminal(0x74);
+        let terminal = por_terminal(0x74, 0x74_u8.wrapping_add(1), 0x74_u8.wrapping_add(2));
 
         retention.arm_after(1);
         assert_eq!(
             handle.record_por_terminal(provider_id, terminal),
             Err(ReputationRuntimeError::RuntimeBindingChanged)
         );
-        let producer_after_drift = handle
-            .active()
-            .expect("active runtime")
-            .runtime
-            .status()
-            .expect("runtime status")
-            .journal_delivery
-            .expect("journal delivery")
-            .producer;
+        let producer_after_drift = journal_producer(&handle);
         assert_eq!(
             producer_after_drift.ready, 1,
             "post-enqueue drift must retain the one durable admission"
@@ -2766,13 +2768,7 @@ mod tests {
         for (case, mutate, expected_error) in cases {
             let state_dir = temp.path().join(case);
             let mut config = config(state_dir.clone(), &chain_id, trust_policy.as_ref());
-            config.finalized_archive_retention_authority = Some(
-                iroha_config::parameters::actual::SorafsReputationFinalizedArchiveRetentionAuthority {
-                    handle: "sealed.reputation.archive.primary".to_owned(),
-                    revision: 7,
-                    policy_digest: [0xA7; 32],
-                },
-            );
+            config.finalized_archive_retention_authority = Some(retention_authority());
             let (dependencies, calls) =
                 counting_dependencies(&config, &chain_id, trust_policy.as_ref());
             mutate(&mut config);
@@ -2792,10 +2788,9 @@ mod tests {
     #[test]
     fn assembly_rejects_adapter_identity_substitution_before_external_calls() {
         let temp = TempDir::new().expect("tempdir");
-        let chain_id = ChainId::from("reputation-runtime-test");
-        let trust_policy = trust_policy();
-        let config = config(temp.path().to_path_buf(), &chain_id, trust_policy.as_ref());
-        let dependencies = dependencies(
+        let (chain_id, trust_policy, config) =
+            runtime_config(temp.path().to_path_buf(), "reputation-runtime-test");
+        let dependencies = dependencies_for_query(
             &config,
             &chain_id,
             trust_policy.as_ref(),
@@ -2808,26 +2803,12 @@ mod tests {
 
     #[test]
     fn configured_retention_control_is_required_invoked_and_fail_closed() {
-        let chain_id = ChainId::from("reputation-retention-runtime-test");
-        let trust_policy = trust_policy();
-        let mut config = config(
+        let (chain_id, trust_policy, mut config) = runtime_config(
             PathBuf::from("/var/lib/iroha/reputation"),
-            &chain_id,
-            trust_policy.as_ref(),
+            "reputation-retention-runtime-test",
         );
-        config.finalized_archive_retention_authority = Some(
-            iroha_config::parameters::actual::SorafsReputationFinalizedArchiveRetentionAuthority {
-                handle: "sealed.reputation.archive.primary".to_owned(),
-                revision: 7,
-                policy_digest: [0xA7; 32],
-            },
-        );
-        let mut dependencies = dependencies(
-            &config,
-            &chain_id,
-            trust_policy.as_ref(),
-            &config.finalized_query_handle,
-        );
+        config.finalized_archive_retention_authority = Some(retention_authority());
+        let mut dependencies = dependencies(&config, &chain_id, trust_policy.as_ref());
         assert!(
             validate_retention_control(&config, &dependencies).is_err(),
             "configured retention must not start without its controller"
@@ -2856,100 +2837,31 @@ mod tests {
 
     #[test]
     fn startup_rejects_each_missing_runtime_adapter() {
-        let chain_id = ChainId::from("reputation-runtime-test");
-        let trust_policy = trust_policy();
-        let config = config(
+        let (chain_id, trust_policy, config) = runtime_config(
             PathBuf::from("/var/lib/iroha/reputation"),
-            &chain_id,
-            trust_policy.as_ref(),
+            "reputation-runtime-test",
         );
-        let complete = dependencies(
-            &config,
-            &chain_id,
-            trust_policy.as_ref(),
-            "ledger.finalized.primary",
-        );
-        assert!(
-            ReputationRuntimeDependenciesV1::require(
-                None,
-                Some(Arc::clone(&complete.journal_checkpoint_provider)),
-                Some(Arc::clone(&complete.journal_transaction_submitter)),
-                Some(Arc::clone(&complete.threshold_signer)),
-                Some(Arc::clone(&complete.governance_dag)),
-                None,
-            )
-            .is_err()
-        );
-        assert!(
-            ReputationRuntimeDependenciesV1::require(
-                Some(Arc::clone(&complete.finalized_query)),
-                None,
-                Some(Arc::clone(&complete.journal_transaction_submitter)),
-                Some(Arc::clone(&complete.threshold_signer)),
-                Some(Arc::clone(&complete.governance_dag)),
-                None,
-            )
-            .is_err()
-        );
-        assert!(
-            ReputationRuntimeDependenciesV1::require(
-                Some(Arc::clone(&complete.finalized_query)),
-                Some(Arc::clone(&complete.journal_checkpoint_provider)),
-                None,
-                Some(Arc::clone(&complete.threshold_signer)),
-                Some(Arc::clone(&complete.governance_dag)),
-                None,
-            )
-            .is_err()
-        );
-        assert!(
-            ReputationRuntimeDependenciesV1::require(
-                Some(Arc::clone(&complete.finalized_query)),
-                Some(Arc::clone(&complete.journal_checkpoint_provider)),
-                Some(Arc::clone(&complete.journal_transaction_submitter)),
-                None,
-                Some(Arc::clone(&complete.governance_dag)),
-                None,
-            )
-            .is_err()
-        );
-        assert!(
-            ReputationRuntimeDependenciesV1::require(
-                Some(Arc::clone(&complete.finalized_query)),
-                Some(Arc::clone(&complete.journal_checkpoint_provider)),
-                Some(Arc::clone(&complete.journal_transaction_submitter)),
-                Some(Arc::clone(&complete.threshold_signer)),
-                None,
-                None,
-            )
-            .is_err()
-        );
+        let complete = dependencies(&config, &chain_id, trust_policy.as_ref());
+        for missing in [
+            MissingRuntimeAdapter::FinalizedQuery,
+            MissingRuntimeAdapter::JournalCheckpoint,
+            MissingRuntimeAdapter::JournalSubmitter,
+            MissingRuntimeAdapter::ThresholdSigner,
+            MissingRuntimeAdapter::GovernanceDag,
+        ] {
+            assert!(require_without(&complete, missing).is_err());
+        }
     }
 
     #[test]
     fn assembly_rejects_unready_adapter_before_state_open() {
         let temp = TempDir::new().expect("tempdir");
         let state_dir = temp.path().join("must-not-exist");
-        let chain_id = ChainId::from("reputation-runtime-test");
-        let trust_policy = trust_policy();
-        let config = config(state_dir.clone(), &chain_id, trust_policy.as_ref());
-        let mut dependencies = dependencies(
-            &config,
-            &chain_id,
-            trust_policy.as_ref(),
-            "ledger.finalized.primary",
-        );
-        let query_qualification = dependencies
-            .finalized_query
-            .qualification()
-            .expect("query qualification");
-        dependencies.finalized_query = Arc::new(UnavailableQuery {
-            handle: "ledger.finalized.primary".to_owned(),
-            ready: false,
-            qualification: query_qualification,
-            malformed_bootstrap_continuation: false,
-            external_calls: None,
-        });
+        let (chain_id, trust_policy, config) =
+            runtime_config(state_dir.clone(), "reputation-runtime-test");
+        let mut dependencies = dependencies(&config, &chain_id, trust_policy.as_ref());
+        dependencies.finalized_query =
+            replacement_query(&dependencies, "ledger.finalized.primary", false, false);
 
         let error = assemble(&config, &chain_id, trust_policy.as_ref(), dependencies)
             .expect_err("unready query adapter must fail startup");
@@ -2965,26 +2877,11 @@ mod tests {
     fn assembly_rejects_malformed_bootstrap_view_before_state_open() {
         let temp = TempDir::new().expect("tempdir");
         let state_dir = temp.path().join("malformed-bootstrap-must-not-exist");
-        let chain_id = ChainId::from("reputation-runtime-test");
-        let trust_policy = trust_policy();
-        let config = config(state_dir.clone(), &chain_id, trust_policy.as_ref());
-        let mut dependencies = dependencies(
-            &config,
-            &chain_id,
-            trust_policy.as_ref(),
-            "ledger.finalized.primary",
-        );
-        let query_qualification = dependencies
-            .finalized_query
-            .qualification()
-            .expect("query qualification");
-        dependencies.finalized_query = Arc::new(UnavailableQuery {
-            handle: "ledger.finalized.primary".to_owned(),
-            ready: true,
-            qualification: query_qualification,
-            malformed_bootstrap_continuation: true,
-            external_calls: None,
-        });
+        let (chain_id, trust_policy, config) =
+            runtime_config(state_dir.clone(), "reputation-runtime-test");
+        let mut dependencies = dependencies(&config, &chain_id, trust_policy.as_ref());
+        dependencies.finalized_query =
+            replacement_query(&dependencies, "ledger.finalized.primary", true, true);
 
         let error = assemble(&config, &chain_id, trust_policy.as_ref(), dependencies)
             .expect_err("malformed exact bootstrap view must fail startup");
@@ -3000,15 +2897,9 @@ mod tests {
     fn assembly_rejects_same_key_different_governance_peer_before_state_open() {
         let temp = TempDir::new().expect("tempdir");
         let state_dir = temp.path().join("substituted-dag-peer-must-not-exist");
-        let chain_id = ChainId::from("reputation-runtime-test");
-        let trust_policy = trust_policy();
-        let config = config(state_dir.clone(), &chain_id, trust_policy.as_ref());
-        let mut dependencies = dependencies(
-            &config,
-            &chain_id,
-            trust_policy.as_ref(),
-            "ledger.finalized.primary",
-        );
+        let (chain_id, trust_policy, config) =
+            runtime_config(state_dir.clone(), "reputation-runtime-test");
+        let mut dependencies = dependencies(&config, &chain_id, trust_policy.as_ref());
         dependencies.governance_dag = Arc::new(PendingGovernanceDag {
             handle: config.governance_dag_handle.clone(),
             qualification: ReputationRuntimeProviderQualificationV1::new(
@@ -3035,21 +2926,11 @@ mod tests {
     #[test]
     fn assembly_rejects_policy_mismatched_and_test_marked_providers_before_state_open() {
         let temp = TempDir::new().expect("tempdir");
-        let chain_id = ChainId::from("reputation-runtime-test");
-        let trust_policy = trust_policy();
-
         let mismatched_state_dir = temp.path().join("mismatched-must-not-exist");
-        let mismatched_config = config(
-            mismatched_state_dir.clone(),
-            &chain_id,
-            trust_policy.as_ref(),
-        );
-        let mut mismatched_dependencies = dependencies(
-            &mismatched_config,
-            &chain_id,
-            trust_policy.as_ref(),
-            "ledger.finalized.primary",
-        );
+        let (chain_id, trust_policy, mismatched_config) =
+            runtime_config(mismatched_state_dir.clone(), "reputation-runtime-test");
+        let mut mismatched_dependencies =
+            dependencies(&mismatched_config, &chain_id, trust_policy.as_ref());
         mismatched_dependencies.threshold_signer = Arc::new(PendingThresholdSigner {
             handle: mismatched_config.threshold_signer_handle.clone(),
             qualification: ReputationRuntimeProviderQualificationV1::new(
@@ -3077,23 +2958,14 @@ mod tests {
             &chain_id,
             trust_policy.as_ref(),
         );
-        let mut test_marked_dependencies = dependencies(
-            &test_marked_config,
-            &chain_id,
-            trust_policy.as_ref(),
-            "ledger.finalized.primary",
+        let mut test_marked_dependencies =
+            dependencies(&test_marked_config, &chain_id, trust_policy.as_ref());
+        test_marked_dependencies.finalized_query = replacement_query(
+            &test_marked_dependencies,
+            "test:ledger-finalized",
+            true,
+            false,
         );
-        let query_qualification = test_marked_dependencies
-            .finalized_query
-            .qualification()
-            .expect("query qualification");
-        test_marked_dependencies.finalized_query = Arc::new(UnavailableQuery {
-            handle: "test:ledger-finalized".to_owned(),
-            ready: true,
-            qualification: query_qualification,
-            malformed_bootstrap_continuation: false,
-            external_calls: None,
-        });
         let _ = assemble(
             &test_marked_config,
             &chain_id,
@@ -3110,21 +2982,10 @@ mod tests {
     #[test]
     fn checkpoint_runtime_reopens_without_claiming_journal_readiness() {
         let temp = TempDir::new().expect("tempdir");
-        let chain_id = ChainId::from("reputation-runtime-test");
-        let trust_policy = trust_policy();
-        let config = config(temp.path().to_path_buf(), &chain_id, trust_policy.as_ref());
-        let first = assemble(
-            &config,
-            &chain_id,
-            trust_policy.as_ref(),
-            dependencies(
-                &config,
-                &chain_id,
-                trust_policy.as_ref(),
-                "ledger.finalized.primary",
-            ),
-        )
-        .expect("first assembly");
+        let (chain_id, trust_policy, config) =
+            runtime_config(temp.path().to_path_buf(), "reputation-runtime-test");
+        let first =
+            assemble_default(&config, &chain_id, trust_policy.as_ref()).expect("first assembly");
         let first_status = first.status().expect("first status");
         let external_dependencies_ready = first_status.liveness.external_dependencies_healthy;
         let last_tick_fresh = first_status.liveness.last_tick_fresh;
@@ -3150,18 +3011,8 @@ mod tests {
         );
         drop(first);
 
-        let restarted = assemble(
-            &config,
-            &chain_id,
-            trust_policy.as_ref(),
-            dependencies(
-                &config,
-                &chain_id,
-                trust_policy.as_ref(),
-                "ledger.finalized.primary",
-            ),
-        )
-        .expect("restart assembly");
+        let restarted =
+            assemble_default(&config, &chain_id, trust_policy.as_ref()).expect("restart assembly");
         let restarted_status = restarted.status().expect("restart status");
         assert_eq!(restarted_status.ingest.latest_finalized, None);
         assert!(!restarted_status.ready);

@@ -586,6 +586,86 @@ mod tests {
     use super::*;
     use iroha_genesis::GenesisBuilder;
 
+    fn fixture_manifest(chain_id: &str) -> RawGenesisTransaction {
+        GenesisBuilder::new_without_executor(
+            chain_id.parse().expect("chain id"),
+            PathBuf::from("."),
+        )
+        .build_raw()
+        .with_chain_discriminant(369)
+    }
+
+    fn relay_spec_fixture(public_key_error: &str) -> RelaySpec {
+        RelaySpec {
+            public_key: PublicKey::from_str(
+                "ea0130B99B89AD5D2F51D17AB69D32BC3A44C2CC5FF65E28590022B972148AD4DF00712FEC4EFF5BC6B3AEF33ABCF18F5CAD5B",
+            )
+            .expect(public_key_error),
+            hpke_public_key_b64: "K4NiAXqV5L1V3aD+/9NItPlFhEtm3qD4Q4K/1M8jewQ=".to_string(),
+            bandwidth_class: 3,
+        }
+    }
+
+    fn bootstrap_authority_fixture(fee_amount: u64) -> BootstrapAuthority {
+        BootstrapAuthority {
+            account_id: AccountId::parse_encoded(
+                "testuﾛ1NrpｽﾓaMﾒﾌNhziﾙZfvWn9ﾙﾘvFqxｾmUﾓﾏ2ﾊｷﾍhqzｾ71P2D3",
+            )
+            .map(ParsedAccountId::into_account_id)
+            .expect("bootstrap account"),
+            linked_domain: DomainId::try_new("nexus", "universal").expect("domain"),
+            fee_asset_id: AssetDefinitionId::from_str("5PeSrQmLNwwKtruJvDZrbrm9RuMw")
+                .expect("asset id"),
+            fee_amount,
+        }
+    }
+
+    fn seeded_bootstrap_manifest(
+        manifest: RawGenesisTransaction,
+        bootstrap: &BootstrapAuthority,
+        fee_amount: u64,
+    ) -> (RawGenesisTransaction, AssetId) {
+        let manage_soracloud = Permission::new("CanManageSoracloud".into(), Json::new(()));
+        let manage_alias: Permission = CanManageAccountAlias {
+            scope: AccountAliasPermissionScope::Dataspace(DataSpaceId::UNIVERSAL),
+        }
+        .into();
+        let publish_manifest: Permission = CanPublishSpaceDirectoryManifest {
+            dataspace: DataSpaceId::UNIVERSAL,
+        }
+        .into();
+        let authority_fee_asset =
+            AssetId::new(bootstrap.fee_asset_id.clone(), bootstrap.account_id.clone());
+
+        let seeded = manifest
+            .into_builder()
+            .next_transaction()
+            .append_instruction(Register::domain(Domain::new(
+                bootstrap.linked_domain.clone(),
+            )))
+            .append_instruction(Register::account(Account::new(
+                bootstrap.account_id.clone(),
+            )))
+            .append_instruction(Mint::asset_quantity(
+                fee_amount,
+                authority_fee_asset.clone(),
+            ))
+            .append_instruction(Grant::account_permission(
+                manage_soracloud,
+                bootstrap.account_id.clone(),
+            ))
+            .append_instruction(Grant::account_permission(
+                manage_alias,
+                bootstrap.account_id.clone(),
+            ))
+            .append_instruction(Grant::account_permission(
+                publish_manifest,
+                bootstrap.account_id.clone(),
+            ))
+            .build_raw();
+        (seeded, authority_fee_asset)
+    }
+
     #[test]
     fn relay_spec_parses_expected_fields() {
         let raw = "ea0130B99B89AD5D2F51D17AB69D32BC3A44C2CC5FF65E28590022B972148AD4DF00712FEC4EFF5BC6B3AEF33ABCF18F5CAD5B:K4NiAXqV5L1V3aD+/9NItPlFhEtm3qD4Q4K/1M8jewQ=:3";
@@ -630,22 +710,9 @@ mod tests {
 
     #[test]
     fn manifest_chain_discriminant_scopes_overlay_account_literals() {
-        let manifest = GenesisBuilder::new_without_executor(
-            "iroha:test:kaigi-taira".parse().expect("chain id"),
-            PathBuf::from("."),
-        )
-        .build_raw()
-        .with_chain_discriminant(369);
+        let manifest = fixture_manifest("iroha:test:kaigi-taira");
         let _chain_discriminant = ChainDiscriminantGuard::enter(manifest.chain_discriminant());
-        let public_key = PublicKey::from_str(
-            "ea0130B99B89AD5D2F51D17AB69D32BC3A44C2CC5FF65E28590022B972148AD4DF00712FEC4EFF5BC6B3AEF33ABCF18F5CAD5B",
-        )
-        .expect("public key");
-        let relay = relay_registration(&RelaySpec {
-            public_key,
-            hpke_public_key_b64: "K4NiAXqV5L1V3aD+/9NItPlFhEtm3qD4Q4K/1M8jewQ=".to_string(),
-            bandwidth_class: 3,
-        });
+        let relay = relay_registration(&relay_spec_fixture("public key"));
         let value = Json::try_new(relay).expect("serialize relay registration");
         assert!(
             value.get().contains("test"),
@@ -656,12 +723,7 @@ mod tests {
 
     #[test]
     fn kaigi_overlay_registers_missing_relay_domain_before_metadata() {
-        let manifest = GenesisBuilder::new_without_executor(
-            "iroha:test:kaigi-relay-domain".parse().expect("chain id"),
-            PathBuf::from("."),
-        )
-        .build_raw()
-        .with_chain_discriminant(369);
+        let manifest = fixture_manifest("iroha:test:kaigi-relay-domain");
         let _chain_discriminant = ChainDiscriminantGuard::enter(manifest.chain_discriminant());
         let relay_domain = DomainId::try_new("nexus", "universal").expect("relay domain");
         let call_id = KaigiId::new(
@@ -674,14 +736,7 @@ mod tests {
             )
             .expect("host public key"),
         );
-        let relay_specs = vec![RelaySpec {
-            public_key: PublicKey::from_str(
-                "ea0130B99B89AD5D2F51D17AB69D32BC3A44C2CC5FF65E28590022B972148AD4DF00712FEC4EFF5BC6B3AEF33ABCF18F5CAD5B",
-            )
-            .expect("relay public key"),
-            hpke_public_key_b64: "K4NiAXqV5L1V3aD+/9NItPlFhEtm3qD4Q4K/1M8jewQ=".to_string(),
-            bandwidth_class: 3,
-        }];
+        let relay_specs = vec![relay_spec_fixture("relay public key")];
 
         let overlaid = append_kaigi_overlay(
             manifest,
@@ -719,24 +774,9 @@ mod tests {
 
     #[test]
     fn bootstrap_authority_overlay_keeps_canonical_taira_literals() {
-        let manifest = GenesisBuilder::new_without_executor(
-            "iroha:test:bootstrap-taira".parse().expect("chain id"),
-            PathBuf::from("."),
-        )
-        .build_raw()
-        .with_chain_discriminant(369);
+        let manifest = fixture_manifest("iroha:test:bootstrap-taira");
         let _chain_discriminant = ChainDiscriminantGuard::enter(manifest.chain_discriminant());
-        let bootstrap = BootstrapAuthority {
-            account_id: AccountId::parse_encoded(
-                "testuﾛ1NrpｽﾓaMﾒﾌNhziﾙZfvWn9ﾙﾘvFqxｾmUﾓﾏ2ﾊｷﾍhqzｾ71P2D3",
-            )
-            .map(ParsedAccountId::into_account_id)
-            .expect("bootstrap account"),
-            linked_domain: DomainId::try_new("nexus", "universal").expect("domain"),
-            fee_asset_id: AssetDefinitionId::from_str("5PeSrQmLNwwKtruJvDZrbrm9RuMw")
-                .expect("asset id"),
-            fee_amount: 25_000,
-        };
+        let bootstrap = bootstrap_authority_fixture(25_000);
 
         let overlaid = append_bootstrap_authority_overlay(manifest, &bootstrap);
         assert_eq!(
@@ -753,62 +793,10 @@ mod tests {
 
     #[test]
     fn bootstrap_authority_overlay_skips_existing_bootstrap_seed() {
-        let manifest = GenesisBuilder::new_without_executor(
-            "iroha:test:bootstrap-taira".parse().expect("chain id"),
-            PathBuf::from("."),
-        )
-        .build_raw()
-        .with_chain_discriminant(369);
+        let manifest = fixture_manifest("iroha:test:bootstrap-taira");
         let _chain_discriminant = ChainDiscriminantGuard::enter(manifest.chain_discriminant());
-        let bootstrap = BootstrapAuthority {
-            account_id: AccountId::parse_encoded(
-                "testuﾛ1NrpｽﾓaMﾒﾌNhziﾙZfvWn9ﾙﾘvFqxｾmUﾓﾏ2ﾊｷﾍhqzｾ71P2D3",
-            )
-            .map(ParsedAccountId::into_account_id)
-            .expect("bootstrap account"),
-            linked_domain: DomainId::try_new("nexus", "universal").expect("domain"),
-            fee_asset_id: AssetDefinitionId::from_str("5PeSrQmLNwwKtruJvDZrbrm9RuMw")
-                .expect("asset id"),
-            fee_amount: 25_000,
-        };
-        let manage_soracloud = Permission::new("CanManageSoracloud".into(), Json::new(()));
-        let manage_alias: Permission = CanManageAccountAlias {
-            scope: AccountAliasPermissionScope::Dataspace(DataSpaceId::UNIVERSAL),
-        }
-        .into();
-        let publish_manifest: Permission = CanPublishSpaceDirectoryManifest {
-            dataspace: DataSpaceId::UNIVERSAL,
-        }
-        .into();
-        let authority_fee_asset =
-            AssetId::new(bootstrap.fee_asset_id.clone(), bootstrap.account_id.clone());
-
-        let seeded = manifest
-            .into_builder()
-            .next_transaction()
-            .append_instruction(Register::domain(Domain::new(
-                bootstrap.linked_domain.clone(),
-            )))
-            .append_instruction(Register::account(Account::new(
-                bootstrap.account_id.clone(),
-            )))
-            .append_instruction(Mint::asset_quantity(
-                bootstrap.fee_amount,
-                authority_fee_asset,
-            ))
-            .append_instruction(Grant::account_permission(
-                manage_soracloud,
-                bootstrap.account_id.clone(),
-            ))
-            .append_instruction(Grant::account_permission(
-                manage_alias,
-                bootstrap.account_id.clone(),
-            ))
-            .append_instruction(Grant::account_permission(
-                publish_manifest,
-                bootstrap.account_id.clone(),
-            ))
-            .build_raw();
+        let bootstrap = bootstrap_authority_fixture(25_000);
+        let (seeded, _) = seeded_bootstrap_manifest(manifest, &bootstrap, bootstrap.fee_amount);
         let seeded_instruction_count = seeded.instructions().count();
 
         let overlaid = append_bootstrap_authority_overlay(seeded, &bootstrap);
@@ -821,62 +809,11 @@ mod tests {
 
     #[test]
     fn bootstrap_authority_overlay_tops_up_existing_low_funding() {
-        let manifest = GenesisBuilder::new_without_executor(
-            "iroha:test:bootstrap-taira".parse().expect("chain id"),
-            PathBuf::from("."),
-        )
-        .build_raw()
-        .with_chain_discriminant(369);
+        let manifest = fixture_manifest("iroha:test:bootstrap-taira");
         let _chain_discriminant = ChainDiscriminantGuard::enter(manifest.chain_discriminant());
-        let bootstrap = BootstrapAuthority {
-            account_id: AccountId::parse_encoded(
-                "testuﾛ1NrpｽﾓaMﾒﾌNhziﾙZfvWn9ﾙﾘvFqxｾmUﾓﾏ2ﾊｷﾍhqzｾ71P2D3",
-            )
-            .map(ParsedAccountId::into_account_id)
-            .expect("bootstrap account"),
-            linked_domain: DomainId::try_new("nexus", "universal").expect("domain"),
-            fee_asset_id: AssetDefinitionId::from_str("5PeSrQmLNwwKtruJvDZrbrm9RuMw")
-                .expect("asset id"),
-            fee_amount: 1_000_000,
-        };
-        let manage_soracloud = Permission::new("CanManageSoracloud".into(), Json::new(()));
-        let manage_alias: Permission = CanManageAccountAlias {
-            scope: AccountAliasPermissionScope::Dataspace(DataSpaceId::UNIVERSAL),
-        }
-        .into();
-        let publish_manifest: Permission = CanPublishSpaceDirectoryManifest {
-            dataspace: DataSpaceId::UNIVERSAL,
-        }
-        .into();
-        let authority_fee_asset =
-            AssetId::new(bootstrap.fee_asset_id.clone(), bootstrap.account_id.clone());
-
-        let seeded = manifest
-            .into_builder()
-            .next_transaction()
-            .append_instruction(Register::domain(Domain::new(
-                bootstrap.linked_domain.clone(),
-            )))
-            .append_instruction(Register::account(Account::new(
-                bootstrap.account_id.clone(),
-            )))
-            .append_instruction(Mint::asset_quantity(
-                25_000_u64,
-                authority_fee_asset.clone(),
-            ))
-            .append_instruction(Grant::account_permission(
-                manage_soracloud,
-                bootstrap.account_id.clone(),
-            ))
-            .append_instruction(Grant::account_permission(
-                manage_alias,
-                bootstrap.account_id.clone(),
-            ))
-            .append_instruction(Grant::account_permission(
-                publish_manifest,
-                bootstrap.account_id.clone(),
-            ))
-            .build_raw();
+        let bootstrap = bootstrap_authority_fixture(1_000_000);
+        let (seeded, authority_fee_asset) =
+            seeded_bootstrap_manifest(manifest, &bootstrap, 25_000_u64);
         let seeded_instruction_count = seeded.instructions().count();
 
         let overlaid = append_bootstrap_authority_overlay(seeded, &bootstrap);
@@ -931,8 +868,8 @@ mod tests {
 
         let sandbox = tempfile::tempdir().expect("create signer custody sandbox");
         let path = sandbox.path().join("genesis.private_key");
-        let expected =
-            KeyPair::try_from_seed([23_u8; 32], Algorithm::default()).expect("derive signer");
+        let expected = KeyPair::try_from_seed([23_u8; 32].to_vec(), Algorithm::default())
+            .expect("derive signer");
         let exposed = ExposedPrivateKey(expected.private_key().clone());
         let mut file = OpenOptions::new()
             .write(true)

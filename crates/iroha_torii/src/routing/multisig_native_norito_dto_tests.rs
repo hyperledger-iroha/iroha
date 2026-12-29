@@ -1,0 +1,83 @@
+use super::{
+    IrohaJson, MultisigAccountSelectorDto, MultisigContractCallProposeDto, MultisigProposeDto,
+};
+use iroha_data_model::{account::AccountId, smart_contract::ContractAlias};
+use norito::NoritoSerialize;
+fn bare_payload_with_flags<T: NoritoSerialize>(value: &T, flags: u8, flags_hint: u8) -> Vec<u8> {
+    let _guard = norito::core::DecodeFlagsGuard::enter_with_hint(flags, flags_hint);
+    let _sequential = norito::core::SequentialOverrideGuard::enter();
+    let mut payload = Vec::new();
+    norito::core::serialize_to_buffer(value, &mut payload).unwrap();
+    payload
+}
+#[test]
+fn multisig_contract_call_propose_native_norito_flattens_selector() {
+    let signer = AccountId::new(
+        super::checked_routing_fixture_keypair(
+            0x73,
+            iroha_crypto::Algorithm::Ed25519,
+            "derive native Norito multisig DTO fixture signer key",
+        )
+        .public_key()
+        .clone(),
+    );
+    let request = MultisigContractCallProposeDto {
+        selector: MultisigAccountSelectorDto {
+            multisig_account_id: None,
+            multisig_account_alias: Some("cbdc@hbl.sbp".to_owned()),
+        },
+        signer_account_id: signer.clone(),
+        public_key_hex: None,
+        signature_b64: None,
+        creation_time_ms: Some(1_700_000_000_234),
+        contract_address: None,
+        contract_alias: Some("apps_mint_request::sbp".parse::<ContractAlias>().unwrap()),
+        entrypoint: "create_mint_request".to_owned(),
+        payload: Some(IrohaJson::new(norito::json::Value::from(111_u64))),
+        fee_payment: iroha_data_model::transaction::FeePaymentIntent::authority(
+            Vec::new(),
+            std::num::NonZeroU64::new(10_000),
+        ),
+    };
+    let bytes = norito::to_bytes(&request).unwrap();
+    let view = norito::core::from_bytes_view(&bytes).unwrap();
+    let selector_payload =
+        bare_payload_with_flags(&request.selector, view.flags(), view.flags_hint());
+    assert_eq!(
+        view.as_bytes().get(..selector_payload.len()),
+        Some(selector_payload.as_slice())
+    );
+    let decoded: MultisigContractCallProposeDto = norito::decode_from_bytes(&bytes).unwrap();
+    assert_eq!(decoded.signer_account_id, signer);
+    assert_eq!(
+        decoded.selector.multisig_account_alias.as_deref(),
+        Some("cbdc@hbl.sbp")
+    );
+    assert_eq!(decoded.entrypoint, "create_mint_request");
+    let payload = decoded.payload.unwrap();
+    let payload: norito::json::Value = payload.try_into_any_norito().unwrap();
+    assert_eq!(payload.as_u64(), Some(111));
+    assert_eq!(
+        decoded
+            .fee_payment
+            .gas_limit()
+            .map(std::num::NonZeroU64::get),
+        Some(10_000)
+    );
+}
+#[test]
+fn retired_multisig_sponsor_metadata_native_fixture_is_rejected() {
+    let bytes = hex::decode(
+            "4e525430000055d4aca04764986b7830e36cc7b2bfb9003403000000000000c451acc6dd15a8f70251014f000000004a210000000000000001000111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101004f000000004a21000000000000000100011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110100010001000a0108d2040000000000001301111073706f6e736f7240706f622e6362736910010e0d515220696e766f696365203432d8040200000000000000a6020f0e69726f68612e7472616e7366657294020c010000000000004e5254300000a4174c78d6341f8f98fc2adae8ed67b900e400000000000000e600289487e97fb60202000000de0180014f000000004a21000000000000000100011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101112001c30173013b0134014101180147011401b601f40144018f016a0108019a01380e01000000090800000000000000000b05010000000504000000004f000000004a2100000000000000010001220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122a6020f0e69726f68612e7472616e7366657294020c010000000000004e5254300000a4174c78d6341f8f98fc2adae8ed67b900e4000000000000005a9e96352b9536ab0202000000de0180014f000000004a21000000000000000100011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101112001c30173013b0134014101180147011401b601f40144018f016a0108019a01380e01000000090800000000000000000b05010000000a04020000004f000000004a2100000000000000010001330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133",
+        )
+        .unwrap();
+    norito::decode_from_bytes::<MultisigProposeDto>(&bytes).unwrap_err();
+}
+#[test]
+fn retired_multisig_account_sponsor_metadata_native_fixture_is_rejected() {
+    let bytes = hex::decode(
+            "4e525430000055d4aca04764986b7830e36cc7b2bfb9004302000000000000af7359993510158c02640162010000005d01010201005701000000000000004e4a210000000000000001000111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011102010001004f000000004a210000000000000001000122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201220122012201000b01090864656164626565660701050463326c6e0a010873658e10940100001301111073706f6e736f7240706f622e6362736910010e0d515220696e766f696365203432c4020100000000000000ba020f0e69726f68612e7472616e73666572a80220010000000000004e5254300000a4174c78d6341f8f98fc2adae8ed67b900f800000000000000a25f939a2d0a8f7e0202000000f201930162010000005d01010201005701000000000000004e4a21000000000000000100011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110111011101110201002001be01f5013c011c01cd0117014901e1018001df01ba01d60151019b01fd01660e01000000090801000000000000000c0602000000f40104020000004f000000004a2100000000000000010001330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133013301330133",
+        )
+        .unwrap();
+    norito::decode_from_bytes::<MultisigProposeDto>(&bytes).unwrap_err();
+}

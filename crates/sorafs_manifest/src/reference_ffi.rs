@@ -1898,6 +1898,89 @@ mod tests {
         json::from_slice(&bytes).expect("parse FFI outcome JSON")
     }
 
+    fn fixture(path: &str, expect_message: &str) -> Vec<u8> {
+        fs::read(workspace_fixture("fixtures/sorafs_manifest").join(path)).expect(expect_message)
+    }
+
+    fn assert_outcome(outcome: &Value, status: &str, code: &str) {
+        assert_outcome_status(outcome, status);
+        assert_outcome_code(outcome, code);
+    }
+
+    fn assert_outcome_status(outcome: &Value, status: &str) {
+        assert_eq!(outcome.get("status").and_then(Value::as_str), Some(status));
+    }
+
+    fn assert_outcome_code(outcome: &Value, code: &str) {
+        assert_eq!(outcome.get("code").and_then(Value::as_str), Some(code));
+    }
+
+    fn assert_ffi_argument_error(outcome: &Value) {
+        assert_outcome(outcome, "Error", SFS_FFI_ARGUMENT);
+    }
+
+    fn assert_context_field(outcome: &Value, key: &str, value: &str) {
+        assert!(
+            outcome
+                .get("context")
+                .and_then(Value::as_array)
+                .is_some_and(|fields| fields.iter().any(|field| {
+                    field.get("key").and_then(Value::as_str) == Some(key)
+                        && field.get("value").and_then(Value::as_str) == Some(value)
+                })),
+            "{outcome:?}"
+        );
+    }
+
+    fn bundle_payload(kind: u32, bytes: &[u8], label: &[u8]) -> SorafsReferenceFfiBundlePayload {
+        SorafsReferenceFfiBundlePayload {
+            kind,
+            bytes_ptr: bytes.as_ptr(),
+            bytes_len: bytes.len(),
+            label_ptr: label.as_ptr(),
+            label_len: label.len(),
+        }
+    }
+
+    type SingleFn =
+        unsafe extern "C" fn(*const u8, usize, *const u8, usize, u64) -> SorafsReferenceFfiBuffer;
+
+    type KindFn = unsafe extern "C" fn(
+        u32,
+        *const u8,
+        usize,
+        *const u8,
+        usize,
+        u64,
+    ) -> SorafsReferenceFfiBuffer;
+
+    fn single(validator: SingleFn, bytes: &[u8], label: &[u8], generated_at: u64) -> Value {
+        // SAFETY: both slices remain live throughout the synchronous FFI call.
+        outcome_from_buffer(unsafe {
+            validator(
+                bytes.as_ptr(),
+                bytes.len(),
+                label.as_ptr(),
+                label.len(),
+                generated_at,
+            )
+        })
+    }
+
+    fn kind(validator: KindFn, kind: u32, bytes: &[u8], label: &[u8], generated_at: u64) -> Value {
+        // SAFETY: both slices remain live throughout the synchronous FFI call.
+        outcome_from_buffer(unsafe {
+            validator(
+                kind,
+                bytes.as_ptr(),
+                bytes.len(),
+                label.as_ptr(),
+                label.len(),
+                generated_at,
+            )
+        })
+    }
+
     #[test]
     fn ffi_buffer_from_bytes_handles_spare_capacity() {
         let mut bytes = Vec::with_capacity(64);
@@ -2050,10 +2133,7 @@ mod tests {
 
     #[test]
     fn ffi_provider_advert_validator_returns_json_outcome() {
-        let bytes = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/provider_admission/advert_v1.to",
-        ))
-        .expect("read advert fixture");
+        let bytes = fixture("provider_admission/advert_v1.to", "read advert fixture");
         let label = b"advert.to";
 
         // SAFETY: the pointers reference live test vectors for the duration of the call.
@@ -2068,23 +2148,19 @@ mod tests {
             )
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-OK-000")
-        );
+        assert_outcome(&outcome, "Ok", "SFS-OK-000");
     }
 
     #[test]
     fn ffi_provider_admission_renewal_validator_returns_json_outcome() {
-        let envelope = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/provider_admission/envelope_v1.to",
-        ))
-        .expect("read admission envelope fixture");
-        let renewal = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/provider_admission/renewal_v1.to",
-        ))
-        .expect("read admission renewal fixture");
+        let envelope = fixture(
+            "provider_admission/envelope_v1.to",
+            "read admission envelope fixture",
+        );
+        let renewal = fixture(
+            "provider_admission/renewal_v1.to",
+            "read admission renewal fixture",
+        );
         let envelope_label = b"envelope.to";
         let renewal_label = b"renewal.to";
 
@@ -2103,23 +2179,19 @@ mod tests {
             )
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-OK-000")
-        );
+        assert_outcome(&outcome, "Ok", "SFS-OK-000");
     }
 
     #[test]
     fn ffi_provider_admission_revocation_validator_returns_json_outcome() {
-        let envelope = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/provider_admission/envelope_v1.to",
-        ))
-        .expect("read admission envelope fixture");
-        let revocation = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/provider_admission/revocation_v1.to",
-        ))
-        .expect("read admission revocation fixture");
+        let envelope = fixture(
+            "provider_admission/envelope_v1.to",
+            "read admission envelope fixture",
+        );
+        let revocation = fixture(
+            "provider_admission/revocation_v1.to",
+            "read admission revocation fixture",
+        );
         let envelope_label = b"envelope.to";
         let revocation_label = b"revocation.to";
 
@@ -2138,19 +2210,12 @@ mod tests {
             )
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-OK-000")
-        );
+        assert_outcome(&outcome, "Ok", "SFS-OK-000");
     }
 
     #[test]
     fn ffi_governance_validator_checks_expected_cid() {
-        let bytes = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/governance/node_v1.to",
-        ))
-        .expect("read governance fixture");
+        let bytes = fixture("governance/node_v1.to", "read governance fixture");
         let label = b"governance.to";
         let cid = b"bafywronggovernancenode";
 
@@ -2167,19 +2232,12 @@ mod tests {
             )
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-GOV-003")
-        );
+        assert_outcome(&outcome, "Error", "SFS-GOV-003");
     }
 
     #[test]
     fn ffi_governance_validator_accepts_matching_expected_cid() {
-        let bytes = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/governance/node_v1.to",
-        ))
-        .expect("read governance fixture");
+        let bytes = fixture("governance/node_v1.to", "read governance fixture");
         let node: GovernanceLogNodeV1 =
             norito::decode_from_bytes(&bytes).expect("decode governance fixture");
         let label = b"governance.to";
@@ -2197,19 +2255,12 @@ mod tests {
             )
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-OK-000")
-        );
+        assert_outcome(&outcome, "Ok", "SFS-OK-000");
     }
 
     #[test]
     fn ffi_governance_validator_rejects_missing_expected_cid() {
-        let bytes = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/governance/node_v1.to",
-        ))
-        .expect("read governance fixture");
+        let bytes = fixture("governance/node_v1.to", "read governance fixture");
         let label = b"governance.to";
 
         // SAFETY: non-null pointers reference live test vectors; the null CID pointer has
@@ -2226,11 +2277,7 @@ mod tests {
             )
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some(SFS_FFI_ARGUMENT)
-        );
+        assert_ffi_argument_error(&outcome);
         assert!(
             outcome
                 .get("message")
@@ -2257,10 +2304,7 @@ mod tests {
                 125,
             )
         });
-        assert_eq!(
-            node_outcome.get("code").and_then(Value::as_str),
-            Some(SFS_FFI_ARGUMENT)
-        );
+        assert_outcome_code(&node_outcome, SFS_FFI_ARGUMENT);
 
         // SAFETY: same as above for the optional block CID.
         let block_outcome = outcome_from_buffer(unsafe {
@@ -2274,10 +2318,7 @@ mod tests {
                 126,
             )
         });
-        assert_eq!(
-            block_outcome.get("code").and_then(Value::as_str),
-            Some(SFS_FFI_ARGUMENT)
-        );
+        assert_outcome_code(&block_outcome, SFS_FFI_ARGUMENT);
     }
 
     #[test]
@@ -2298,11 +2339,7 @@ mod tests {
             )
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-NORITO-001")
-        );
+        assert_outcome(&outcome, "Error", "SFS-NORITO-001");
         assert_eq!(
             outcome.get("generated_at").and_then(Value::as_u64),
             Some(126)
@@ -2344,11 +2381,7 @@ mod tests {
             )
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-NORITO-001")
-        );
+        assert_outcome(&outcome, "Error", "SFS-NORITO-001");
         let inputs = outcome
             .get("inputs")
             .and_then(Value::as_array)
@@ -2382,11 +2415,7 @@ mod tests {
             )
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some(SFS_FFI_ARGUMENT)
-        );
+        assert_ffi_argument_error(&outcome);
     }
 
     #[test]
@@ -2416,29 +2445,17 @@ mod tests {
             )
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some(SFS_FFI_ARGUMENT)
-        );
-        assert!(
-            outcome
-                .get("context")
-                .and_then(Value::as_array)
-                .is_some_and(|fields| fields.iter().any(|field| {
-                    field.get("key").and_then(Value::as_str) == Some("reason")
-                        && field.get("value").and_then(Value::as_str)
-                            == Some("descriptor pointer is not correctly aligned")
-                }))
+        assert_ffi_argument_error(&outcome);
+        assert_context_field(
+            &outcome,
+            "reason",
+            "descriptor pointer is not correctly aligned",
         );
     }
 
     #[test]
     fn ffi_signed_replication_order_validator_returns_json_outcome() {
-        let order_bytes = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/replication_order/order_v1.to",
-        ))
-        .expect("read order fixture");
+        let order_bytes = fixture("replication_order/order_v1.to", "read order fixture");
         let order: ReplicationOrderV1 =
             norito::decode_from_bytes(&order_bytes).expect("decode order fixture");
         let signing_key = SigningKey::from_bytes(&[0xA7; 32]);
@@ -2458,48 +2475,32 @@ mod tests {
         let bytes = norito::to_bytes(&signed_order).expect("encode signed order");
         let label = b"signed-order.to";
 
-        // SAFETY: the pointers reference live test vectors for the duration of the call.
-        let outcome = outcome_from_buffer(unsafe {
-            sorafs_reference_validate_signed_replication_order_json(
-                bytes.as_ptr(),
-                bytes.len(),
-                label.as_ptr(),
-                label.len(),
-                123,
-            )
-        });
-
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-OK-000")
+        let outcome = single(
+            sorafs_reference_validate_signed_replication_order_json,
+            &bytes,
+            label,
+            123,
         );
+
+        assert_outcome(&outcome, "Ok", "SFS-OK-000");
     }
 
     #[test]
     fn ffi_appeal_finance_cancel_asset_lock_validator_returns_json_outcome() {
-        let bytes = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/appeal_finance/cancel_asset_lock_v1.to",
-        ))
-        .expect("read canonical CancelAssetLock fixture");
+        let bytes = fixture(
+            "appeal_finance/cancel_asset_lock_v1.to",
+            "read canonical CancelAssetLock fixture",
+        );
         let label = b"cancel_asset_lock_v1.to";
 
-        // SAFETY: the pointers reference live test vectors for the duration of the call.
-        let outcome = outcome_from_buffer(unsafe {
-            sorafs_reference_validate_appeal_finance_cancel_asset_lock_json(
-                bytes.as_ptr(),
-                bytes.len(),
-                label.as_ptr(),
-                label.len(),
-                123,
-            )
-        });
-
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-OK-000")
+        let outcome = single(
+            sorafs_reference_validate_appeal_finance_cancel_asset_lock_json,
+            &bytes,
+            label,
+            123,
         );
+
+        assert_outcome(&outcome, "Ok", "SFS-OK-000");
     }
 
     #[test]
@@ -2508,50 +2509,34 @@ mod tests {
         let bytes = norito::to_bytes(&receipt).expect("encode settlement receipt");
         let label = b"settlement-receipt.to";
 
-        // SAFETY: the pointers reference live test vectors for the duration of the call.
-        let outcome = outcome_from_buffer(unsafe {
-            sorafs_reference_validate_orderbook_json(
-                SORAFS_REFERENCE_ORDERBOOK_KIND_SETTLEMENT_RECEIPT,
-                bytes.as_ptr(),
-                bytes.len(),
-                label.as_ptr(),
-                label.len(),
-                123,
-            )
-        });
-
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-OK-000")
+        let outcome = kind(
+            sorafs_reference_validate_orderbook_json,
+            SORAFS_REFERENCE_ORDERBOOK_KIND_SETTLEMENT_RECEIPT,
+            &bytes,
+            label,
+            123,
         );
+
+        assert_outcome(&outcome, "Ok", "SFS-OK-000");
     }
 
     #[test]
     fn ffi_orderbook_validator_rejects_bad_signature_fixture() {
-        let payload = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/orderbook/negative/order_request_bad_signature_v1.to",
-        ))
-        .expect("read bad-signature order request fixture");
+        let payload = fixture(
+            "orderbook/negative/order_request_bad_signature_v1.to",
+            "read bad-signature order request fixture",
+        );
         let label = b"order_request_bad_signature_v1.to";
 
-        // SAFETY: the pointers reference live test vectors for the duration of the call.
-        let outcome = outcome_from_buffer(unsafe {
-            sorafs_reference_validate_orderbook_json(
-                SORAFS_REFERENCE_ORDERBOOK_KIND_ORDER_REQUEST,
-                payload.as_ptr(),
-                payload.len(),
-                label.as_ptr(),
-                label.len(),
-                123,
-            )
-        });
-
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-SIG-007")
+        let outcome = kind(
+            sorafs_reference_validate_orderbook_json,
+            SORAFS_REFERENCE_ORDERBOOK_KIND_ORDER_REQUEST,
+            &payload,
+            label,
+            123,
         );
+
+        assert_outcome(&outcome, "Error", "SFS-SIG-007");
         assert_eq!(
             outcome.get("category").and_then(Value::as_str),
             Some("signature")
@@ -2576,23 +2561,15 @@ mod tests {
         let bytes = b"retired runtime snapshot";
         let label = b"orderbook-runtime-snapshot.to";
 
-        // SAFETY: the pointers reference live test arrays for the duration of the call.
-        let outcome = outcome_from_buffer(unsafe {
-            sorafs_reference_validate_orderbook_json(
-                6,
-                bytes.as_ptr(),
-                bytes.len(),
-                label.as_ptr(),
-                label.len(),
-                123,
-            )
-        });
-
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-FFI-001")
+        let outcome = kind(
+            sorafs_reference_validate_orderbook_json,
+            6,
+            bytes,
+            label,
+            123,
         );
+
+        assert_ffi_argument_error(&outcome);
     }
 
     #[test]
@@ -2604,23 +2581,15 @@ mod tests {
         let bytes = norito::to_bytes(&credential).expect("encode PoP credential");
         let label = b"pop-credential.to";
 
-        // SAFETY: the pointers reference live test vectors for the duration of the call.
-        let outcome = outcome_from_buffer(unsafe {
-            sorafs_reference_validate_pop_json(
-                SORAFS_REFERENCE_POP_KIND_CREDENTIAL,
-                bytes.as_ptr(),
-                bytes.len(),
-                label.as_ptr(),
-                label.len(),
-                123,
-            )
-        });
-
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-OK-000")
+        let outcome = kind(
+            sorafs_reference_validate_pop_json,
+            SORAFS_REFERENCE_POP_KIND_CREDENTIAL,
+            &bytes,
+            label,
+            123,
         );
+
+        assert_outcome(&outcome, "Ok", "SFS-OK-000");
     }
 
     #[test]
@@ -2629,23 +2598,15 @@ mod tests {
         let bytes = norito::to_bytes(&statement).expect("encode billing statement");
         let label = b"billing-statement.to";
 
-        // SAFETY: the pointers reference live test vectors for the duration of the call.
-        let outcome = outcome_from_buffer(unsafe {
-            sorafs_reference_validate_hedging_json(
-                SORAFS_REFERENCE_HEDGING_KIND_BILLING_STATEMENT,
-                bytes.as_ptr(),
-                bytes.len(),
-                label.as_ptr(),
-                label.len(),
-                123,
-            )
-        });
-
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-OK-000")
+        let outcome = kind(
+            sorafs_reference_validate_hedging_json,
+            SORAFS_REFERENCE_HEDGING_KIND_BILLING_STATEMENT,
+            &bytes,
+            label,
+            123,
         );
+
+        assert_outcome(&outcome, "Ok", "SFS-OK-000");
     }
 
     #[test]
@@ -2664,60 +2625,33 @@ mod tests {
             )
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-FFI-001")
-        );
+        assert_ffi_argument_error(&outcome);
     }
 
     #[test]
     fn ffi_pdp_validator_returns_json_outcome() {
-        let commitment = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/pdp/commitment_v1.to",
-        ))
-        .expect("read PDP commitment fixture");
-        let challenge = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/pdp/challenge_v1.to",
-        ))
-        .expect("read PDP challenge fixture");
-        let proof = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/pdp/proof_v1.to",
-        ))
-        .expect("read PDP proof fixture");
+        let commitment = fixture("pdp/commitment_v1.to", "read PDP commitment fixture");
+        let challenge = fixture("pdp/challenge_v1.to", "read PDP challenge fixture");
+        let proof = fixture("pdp/proof_v1.to", "read PDP proof fixture");
         let commitment_label = b"commitment.to";
         let challenge_label = b"challenge.to";
         let proof_label = b"proof.to";
 
-        // SAFETY: the pointers reference live test vectors for the duration of the call.
-        let commitment_outcome = outcome_from_buffer(unsafe {
-            sorafs_reference_validate_pdp_commitment_json(
-                commitment.as_ptr(),
-                commitment.len(),
-                commitment_label.as_ptr(),
-                commitment_label.len(),
-                123,
-            )
-        });
-        assert_eq!(
-            commitment_outcome.get("status").and_then(Value::as_str),
-            Some("Ok")
+        let commitment_outcome = single(
+            sorafs_reference_validate_pdp_commitment_json,
+            &commitment,
+            commitment_label,
+            123,
         );
+        assert_outcome_status(&commitment_outcome, "Ok");
 
-        // SAFETY: the pointers reference live test vectors for the duration of the call.
-        let challenge_outcome = outcome_from_buffer(unsafe {
-            sorafs_reference_validate_pdp_challenge_json(
-                challenge.as_ptr(),
-                challenge.len(),
-                challenge_label.as_ptr(),
-                challenge_label.len(),
-                123,
-            )
-        });
-        assert_eq!(
-            challenge_outcome.get("status").and_then(Value::as_str),
-            Some("Ok")
+        let challenge_outcome = single(
+            sorafs_reference_validate_pdp_challenge_json,
+            &challenge,
+            challenge_label,
+            123,
         );
+        assert_outcome_status(&challenge_outcome, "Ok");
 
         // SAFETY: the pointers reference live test vectors for the duration of the call.
         let commitment_challenge_outcome = outcome_from_buffer(unsafe {
@@ -2733,12 +2667,7 @@ mod tests {
                 123,
             )
         });
-        assert_eq!(
-            commitment_challenge_outcome
-                .get("status")
-                .and_then(Value::as_str),
-            Some("Ok")
-        );
+        assert_outcome_status(&commitment_challenge_outcome, "Ok");
 
         // SAFETY: the pointers reference live test vectors for the duration of the call.
         let challenge_proof_outcome = outcome_from_buffer(unsafe {
@@ -2754,12 +2683,7 @@ mod tests {
                 123,
             )
         });
-        assert_eq!(
-            challenge_proof_outcome
-                .get("status")
-                .and_then(Value::as_str),
-            Some("Ok")
-        );
+        assert_outcome_status(&challenge_proof_outcome, "Ok");
 
         // SAFETY: the pointers reference live test vectors for the duration of the call.
         let outcome = outcome_from_buffer(unsafe {
@@ -2780,21 +2704,8 @@ mod tests {
             )
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-PDP-DIAG-000")
-        );
-        assert!(
-            outcome
-                .get("context")
-                .and_then(Value::as_array)
-                .is_some_and(|fields| fields.iter().any(|field| {
-                    field.get("key").and_then(Value::as_str) == Some("production_acceptance")
-                        && field.get("value").and_then(Value::as_str) == Some("false")
-                })),
-            "{outcome:?}"
-        );
+        assert_outcome(&outcome, "Ok", "SFS-PDP-DIAG-000");
+        assert_context_field(&outcome, "production_acceptance", "false");
         let inputs = outcome
             .get("inputs")
             .and_then(Value::as_array)
@@ -2809,28 +2720,15 @@ mod tests {
 
     #[test]
     fn ffi_pdp_proof_validator_rejects_negative_fixture() {
-        let proof = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/pdp/negative/missing_signature_proof_v1.to",
-        ))
-        .expect("read negative PDP proof fixture");
+        let proof = fixture(
+            "pdp/negative/missing_signature_proof_v1.to",
+            "read negative PDP proof fixture",
+        );
         let label = b"missing-signature-proof.to";
 
-        // SAFETY: the pointers reference live test vectors for the duration of the call.
-        let outcome = outcome_from_buffer(unsafe {
-            sorafs_reference_validate_pdp_proof_json(
-                proof.as_ptr(),
-                proof.len(),
-                label.as_ptr(),
-                label.len(),
-                123,
-            )
-        });
+        let outcome = single(sorafs_reference_validate_pdp_proof_json, &proof, label, 123);
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-SIG-008")
-        );
+        assert_outcome(&outcome, "Error", "SFS-SIG-008");
         assert_eq!(
             outcome.get("category").and_then(Value::as_str),
             Some("signature")
@@ -2839,31 +2737,17 @@ mod tests {
 
     #[test]
     fn ffi_bundle_validator_accepts_order_and_proof() {
-        let order = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/replication_order/order_v1.to",
-        ))
-        .expect("read order fixture");
-        let proof = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/por/proof_v1.to",
-        ))
-        .expect("read proof fixture");
+        let order = fixture("replication_order/order_v1.to", "read order fixture");
+        let proof = fixture("por/proof_v1.to", "read proof fixture");
         let order_label = b"order.to";
         let proof_label = b"proof.to";
         let payloads = [
-            SorafsReferenceFfiBundlePayload {
-                kind: SORAFS_REFERENCE_BUNDLE_KIND_REPLICATION_ORDER,
-                bytes_ptr: order.as_ptr(),
-                bytes_len: order.len(),
-                label_ptr: order_label.as_ptr(),
-                label_len: order_label.len(),
-            },
-            SorafsReferenceFfiBundlePayload {
-                kind: SORAFS_REFERENCE_BUNDLE_KIND_POR_PROOF,
-                bytes_ptr: proof.as_ptr(),
-                bytes_len: proof.len(),
-                label_ptr: proof_label.as_ptr(),
-                label_len: proof_label.len(),
-            },
+            bundle_payload(
+                SORAFS_REFERENCE_BUNDLE_KIND_REPLICATION_ORDER,
+                &order,
+                order_label,
+            ),
+            bundle_payload(SORAFS_REFERENCE_BUNDLE_KIND_POR_PROOF, &proof, proof_label),
         ];
 
         // SAFETY: payload descriptors point at live fixture bytes and labels.
@@ -2871,64 +2755,36 @@ mod tests {
             sorafs_reference_validate_bundle_json(payloads.as_ptr(), payloads.len(), 120, 123)
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-OK-000")
-        );
+        assert_outcome(&outcome, "Ok", "SFS-OK-000");
     }
 
     #[test]
     fn ffi_bundle_validator_accepts_pdp_payloads() {
-        let order = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/replication_order/order_v1.to",
-        ))
-        .expect("read order fixture");
-        let commitment = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/pdp/commitment_v1.to",
-        ))
-        .expect("read PDP commitment fixture");
-        let challenge = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/pdp/challenge_v1.to",
-        ))
-        .expect("read PDP challenge fixture");
-        let proof = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/pdp/proof_v1.to",
-        ))
-        .expect("read PDP proof fixture");
+        let order = fixture("replication_order/order_v1.to", "read order fixture");
+        let commitment = fixture("pdp/commitment_v1.to", "read PDP commitment fixture");
+        let challenge = fixture("pdp/challenge_v1.to", "read PDP challenge fixture");
+        let proof = fixture("pdp/proof_v1.to", "read PDP proof fixture");
         let order_label = b"order.to";
         let commitment_label = b"pdp/commitment_v1.to";
         let challenge_label = b"pdp/challenge_v1.to";
         let proof_label = b"pdp/proof_v1.to";
         let payloads = [
-            SorafsReferenceFfiBundlePayload {
-                kind: SORAFS_REFERENCE_BUNDLE_KIND_REPLICATION_ORDER,
-                bytes_ptr: order.as_ptr(),
-                bytes_len: order.len(),
-                label_ptr: order_label.as_ptr(),
-                label_len: order_label.len(),
-            },
-            SorafsReferenceFfiBundlePayload {
-                kind: SORAFS_REFERENCE_BUNDLE_KIND_PDP_COMMITMENT,
-                bytes_ptr: commitment.as_ptr(),
-                bytes_len: commitment.len(),
-                label_ptr: commitment_label.as_ptr(),
-                label_len: commitment_label.len(),
-            },
-            SorafsReferenceFfiBundlePayload {
-                kind: SORAFS_REFERENCE_BUNDLE_KIND_PDP_CHALLENGE,
-                bytes_ptr: challenge.as_ptr(),
-                bytes_len: challenge.len(),
-                label_ptr: challenge_label.as_ptr(),
-                label_len: challenge_label.len(),
-            },
-            SorafsReferenceFfiBundlePayload {
-                kind: SORAFS_REFERENCE_BUNDLE_KIND_PDP_PROOF,
-                bytes_ptr: proof.as_ptr(),
-                bytes_len: proof.len(),
-                label_ptr: proof_label.as_ptr(),
-                label_len: proof_label.len(),
-            },
+            bundle_payload(
+                SORAFS_REFERENCE_BUNDLE_KIND_REPLICATION_ORDER,
+                &order,
+                order_label,
+            ),
+            bundle_payload(
+                SORAFS_REFERENCE_BUNDLE_KIND_PDP_COMMITMENT,
+                &commitment,
+                commitment_label,
+            ),
+            bundle_payload(
+                SORAFS_REFERENCE_BUNDLE_KIND_PDP_CHALLENGE,
+                &challenge,
+                challenge_label,
+            ),
+            bundle_payload(SORAFS_REFERENCE_BUNDLE_KIND_PDP_PROOF, &proof, proof_label),
         ];
 
         // SAFETY: payload descriptors point at live fixture bytes and labels.
@@ -2936,62 +2792,33 @@ mod tests {
             sorafs_reference_validate_bundle_json(payloads.as_ptr(), payloads.len(), 120, 123)
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-PDP-DIAG-000")
-        );
-        assert!(
-            outcome
-                .get("context")
-                .and_then(Value::as_array)
-                .is_some_and(|fields| fields.iter().any(|field| {
-                    field.get("key").and_then(Value::as_str) == Some("production_acceptance")
-                        && field.get("value").and_then(Value::as_str) == Some("false")
-                })),
-            "{outcome:?}"
-        );
+        assert_outcome(&outcome, "Ok", "SFS-PDP-DIAG-000");
+        assert_context_field(&outcome, "production_acceptance", "false");
     }
 
     #[test]
     fn ffi_bundle_validator_accepts_orderbook_payloads() {
-        let order = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/replication_order/order_v1.to",
-        ))
-        .expect("read order fixture");
-        let proof = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/por/proof_v1.to",
-        ))
-        .expect("read proof fixture");
-        let receipt = fs::read(workspace_fixture(
-            "fixtures/sorafs_manifest/orderbook/settlement_receipt_v1.to",
-        ))
-        .expect("read orderbook receipt fixture");
+        let order = fixture("replication_order/order_v1.to", "read order fixture");
+        let proof = fixture("por/proof_v1.to", "read proof fixture");
+        let receipt = fixture(
+            "orderbook/settlement_receipt_v1.to",
+            "read orderbook receipt fixture",
+        );
         let order_label = b"order.to";
         let proof_label = b"proof.to";
         let receipt_label = b"orderbook/settlement_receipt_v1.to";
         let payloads = [
-            SorafsReferenceFfiBundlePayload {
-                kind: SORAFS_REFERENCE_BUNDLE_KIND_REPLICATION_ORDER,
-                bytes_ptr: order.as_ptr(),
-                bytes_len: order.len(),
-                label_ptr: order_label.as_ptr(),
-                label_len: order_label.len(),
-            },
-            SorafsReferenceFfiBundlePayload {
-                kind: SORAFS_REFERENCE_BUNDLE_KIND_POR_PROOF,
-                bytes_ptr: proof.as_ptr(),
-                bytes_len: proof.len(),
-                label_ptr: proof_label.as_ptr(),
-                label_len: proof_label.len(),
-            },
-            SorafsReferenceFfiBundlePayload {
-                kind: SORAFS_REFERENCE_BUNDLE_KIND_ORDERBOOK_SETTLEMENT_RECEIPT,
-                bytes_ptr: receipt.as_ptr(),
-                bytes_len: receipt.len(),
-                label_ptr: receipt_label.as_ptr(),
-                label_len: receipt_label.len(),
-            },
+            bundle_payload(
+                SORAFS_REFERENCE_BUNDLE_KIND_REPLICATION_ORDER,
+                &order,
+                order_label,
+            ),
+            bundle_payload(SORAFS_REFERENCE_BUNDLE_KIND_POR_PROOF, &proof, proof_label),
+            bundle_payload(
+                SORAFS_REFERENCE_BUNDLE_KIND_ORDERBOOK_SETTLEMENT_RECEIPT,
+                &receipt,
+                receipt_label,
+            ),
         ];
 
         // SAFETY: payload descriptors point at live fixture bytes and labels.
@@ -2999,11 +2826,7 @@ mod tests {
             sorafs_reference_validate_bundle_json(payloads.as_ptr(), payloads.len(), 120, 123)
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-OK-000")
-        );
+        assert_outcome(&outcome, "Ok", "SFS-OK-000");
     }
 
     #[test]
@@ -3019,11 +2842,7 @@ mod tests {
             )
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-FFI-001")
-        );
+        assert_ffi_argument_error(&outcome);
     }
 
     #[test]
@@ -3072,11 +2891,7 @@ mod tests {
             )
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-FFI-001")
-        );
+        assert_ffi_argument_error(&outcome);
     }
 
     #[test]
@@ -3095,11 +2910,7 @@ mod tests {
             )
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-FFI-001")
-        );
+        assert_ffi_argument_error(&outcome);
     }
 
     #[test]
@@ -3115,11 +2926,7 @@ mod tests {
             )
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-FFI-001")
-        );
+        assert_ffi_argument_error(&outcome);
         assert!(
             outcome
                 .get("context")
@@ -3141,21 +2948,13 @@ mod tests {
         let labels: [&[u8]; 2] = [&[0xFF], b"forged\nlabel.to"];
 
         for label in labels {
-            // SAFETY: both pointers reference live test bytes for the duration of the call.
-            let outcome = outcome_from_buffer(unsafe {
-                sorafs_reference_validate_replication_order_json(
-                    bytes.as_ptr(),
-                    bytes.len(),
-                    label.as_ptr(),
-                    label.len(),
-                    123,
-                )
-            });
-            assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-            assert_eq!(
-                outcome.get("code").and_then(Value::as_str),
-                Some("SFS-FFI-001")
+            let outcome = single(
+                sorafs_reference_validate_replication_order_json,
+                bytes,
+                label,
+                123,
             );
+            assert_ffi_argument_error(&outcome);
         }
     }
 
@@ -3173,11 +2972,7 @@ mod tests {
             )
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-FFI-001")
-        );
+        assert_ffi_argument_error(&outcome);
     }
 
     #[test]
@@ -3192,11 +2987,7 @@ mod tests {
             )
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-FFI-001")
-        );
+        assert_ffi_argument_error(&outcome);
     }
 
     #[test]
@@ -3215,11 +3006,7 @@ mod tests {
             sorafs_reference_validate_bundle_json(&descriptor, 1, 123, 456)
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-FFI-001")
-        );
+        assert_ffi_argument_error(&outcome);
     }
 
     #[test]
@@ -3235,10 +3022,6 @@ mod tests {
             sorafs_reference_validate_bundle_json(misaligned, 1, 123, 456)
         });
 
-        assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-        assert_eq!(
-            outcome.get("code").and_then(Value::as_str),
-            Some("SFS-FFI-001")
-        );
+        assert_ffi_argument_error(&outcome);
     }
 }

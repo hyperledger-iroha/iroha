@@ -2,6 +2,14 @@
 
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 
+#[path = "../common.rs"]
+mod common;
+#[cfg(feature = "zk-halo2-ipa-poseidon")]
+#[path = "../poseidon_test_common.rs"]
+mod poseidon_test_common;
+#[path = "../sha256_test_common.rs"]
+mod sha256_test_common;
+
 #[path = "../poseidon_bridge.rs"]
 mod poseidon_bridge;
 #[path = "../poseidon_circuit.rs"]

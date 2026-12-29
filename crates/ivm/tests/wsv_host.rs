@@ -13,19 +13,8 @@ use ivm::{
     syscalls,
 };
 
-mod common;
-use common::assemble_syscalls;
-
-fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(7 + payload.len() + 32);
-    out.extend_from_slice(&type_id.to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = Hash::new(payload).into();
-    out.extend_from_slice(&h);
-    out
-}
+use crate::common;
+use common::{assemble_syscalls, make_quantity_tlv, make_raw_tlv as make_tlv, test_account};
 
 fn unwrap_some_word(vm: &IVM) -> u64 {
     let layout = ivm::sum::SumLayoutV1::option(1).expect("Option layout");
@@ -36,17 +25,9 @@ fn unwrap_some_word(vm: &IVM) -> u64 {
     words[0]
 }
 
-fn make_quantity_tlv(amount: impl Into<Quantity>) -> Vec<u8> {
-    ivm::numeric_tlv::encode_quantity(&amount.into()).expect("encode quantity pointer envelope")
-}
-
 fn make_dataspace_tlv(dataspace: DataSpaceId) -> Vec<u8> {
     let buf = norito::to_bytes(&dataspace).expect("encode DataSpaceId into Norito");
     make_tlv(PointerType::DataSpaceId as u16, &buf)
-}
-
-fn test_account(_domain: DomainId, public_key: PublicKey) -> AccountId {
-    AccountId::new(public_key)
 }
 
 #[test]

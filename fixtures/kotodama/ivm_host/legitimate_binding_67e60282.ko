@@ -1,0 +1,10 @@
+
+seiyaku LegitimateBinding {
+  kotoage fn execute() -> int authorize("CanExecuteContract") {
+    return 1;
+  }
+
+  view fn inspect() -> int authorize("CanInspectContract") {
+    return 2;
+  }
+}

@@ -436,6 +436,17 @@ fn ballot_rejection(reason: &str) -> JsonBody<BallotSubmitResponse> {
     })
 }
 
+fn ballot_success(
+    instruction: iroha_data_model::isi::InstructionBox,
+) -> JsonBody<BallotSubmitResponse> {
+    JsonBody(BallotSubmitResponse {
+        ok: true,
+        accepted: true,
+        reason: Some("build transaction skeleton".to_string()),
+        tx_instructions: vec![tx_instr_from_box(instruction)],
+    })
+}
+
 fn lock_hints_incomplete(owner: bool, amount: bool, duration: bool) -> bool {
     let any = owner || amount || duration;
     any && !(owner && amount && duration)
@@ -645,12 +656,7 @@ pub async fn handle_gov_ballot_zk_v1(
         .unwrap_or(0)
         == 0
     {
-        return Ok(JsonBody(BallotSubmitResponse {
-            ok: false,
-            accepted: false,
-            reason: Some("invalid proof envelope".to_string()),
-            tx_instructions: Vec::new(),
-        }));
+        return Ok(ballot_rejection("invalid proof envelope"));
     }
     ensure_chain_id_matches(chain_id.as_ref(), &body.chain_id)?;
     let _authority_id = parse_authority_literal(
@@ -715,13 +721,7 @@ pub async fn handle_gov_ballot_zk_v1(
         proof_b64: body.envelope_b64,
         public_inputs_json,
     };
-    let tx_instructions = vec![tx_instr_from_box(instr.into())];
-    Ok(JsonBody(BallotSubmitResponse {
-        ok: true,
-        accepted: true,
-        reason: Some("build transaction skeleton".to_string()),
-        tx_instructions,
-    }))
+    Ok(ballot_success(instr.into()))
 }
 
 /// POST /v1/gov/ballots/zk-v1/ballot-proof — accept BallotProof JSON and build instruction skeleton.
@@ -741,12 +741,7 @@ pub async fn handle_gov_ballot_zk_v1_ballotproof(
         return Ok(ballot_rejection(&reason));
     }
     if body.ballot.envelope_bytes.is_empty() {
-        return Ok(JsonBody(BallotSubmitResponse {
-            ok: false,
-            accepted: false,
-            reason: Some("invalid proof envelope".to_string()),
-            tx_instructions: Vec::new(),
-        }));
+        return Ok(ballot_rejection("invalid proof envelope"));
     }
     ensure_chain_id_matches(chain_id.as_ref(), &body.chain_id)?;
     let _authority_id = parse_authority_literal(
@@ -807,13 +802,7 @@ pub async fn handle_gov_ballot_zk_v1_ballotproof(
         proof_b64,
         public_inputs_json,
     };
-    let tx_instructions = vec![tx_instr_from_box(instr.into())];
-    Ok(JsonBody(BallotSubmitResponse {
-        ok: true,
-        accepted: true,
-        reason: Some("build transaction skeleton".to_string()),
-        tx_instructions,
-    }))
+    Ok(ballot_success(instr.into()))
 }
 
 /// A single council member (account id string)
@@ -2488,12 +2477,7 @@ pub async fn handle_gov_ballot_zk(
         .unwrap_or(0)
         == 0
     {
-        return Ok(JsonBody(BallotSubmitResponse {
-            ok: false,
-            accepted: false,
-            reason: Some("invalid proof".to_string()),
-            tx_instructions: Vec::new(),
-        }));
+        return Ok(ballot_rejection("invalid proof"));
     }
     let ZkBallotDto {
         authority,
@@ -2538,13 +2522,7 @@ pub async fn handle_gov_ballot_zk(
         proof_b64,
         public_inputs_json: norito::json::to_json(&public_inputs).unwrap_or_else(|_| "{}".into()),
     };
-    let tx_instructions = vec![tx_instr_from_box(instr.into())];
-    Ok(JsonBody(BallotSubmitResponse {
-        ok: true,
-        accepted: true,
-        reason: Some("build transaction skeleton".to_string()),
-        tx_instructions,
-    }))
+    Ok(ballot_success(instr.into()))
 }
 
 /// POST /v1/gov/ballot/plain — accept a plain quadratic ballot and build an instruction skeleton.
@@ -2616,13 +2594,7 @@ pub async fn handle_gov_ballot_plain_with_policy(
             _ => 2,
         },
     };
-    let tx_instructions = vec![tx_instr_from_box(instr.into())];
-    Ok(JsonBody(BallotSubmitResponse {
-        ok: true,
-        accepted: true,
-        reason: Some("build transaction skeleton".to_string()),
-        tx_instructions,
-    }))
+    Ok(ballot_success(instr.into()))
 }
 
 /// POST /v1/gov/parliament/ballots — draft an equal Parliament stage ballot.
@@ -2651,13 +2623,7 @@ pub async fn handle_gov_parliament_ballot(
         proposal_id,
         decision: body.decision,
     };
-    let tx_instructions = vec![tx_instr_from_box(instr.into())];
-    Ok(JsonBody(BallotSubmitResponse {
-        ok: true,
-        accepted: true,
-        reason: Some("build transaction skeleton".to_string()),
-        tx_instructions,
-    }))
+    Ok(ballot_success(instr.into()))
 }
 
 /// GET /v1/gov/council/current — fetch the latest persisted council membership.
@@ -2733,7 +2699,10 @@ mod tests {
         asset::{Asset, AssetDefinition, AssetDefinitionId, AssetId},
         block::BlockHeader,
         domain::{Domain, DomainId},
-        isi::{InstructionBox, governance::RegisterCitizen},
+        isi::{
+            InstructionBox,
+            governance::{BallotProof, RegisterCitizen},
+        },
         name::Name,
         permission::Permission,
         smart_contract::manifest::ContractManifest,
@@ -2784,10 +2753,164 @@ mod tests {
             .replacen("sora", "ｓｏｒａ", 1)
     }
 
+    fn plain_ballot_dto(chain_id: &ChainId, authority: &str, owner: &str) -> PlainBallotDto {
+        let body = crate::json_object(vec![
+            crate::json_entry("authority", authority.to_owned()),
+            crate::json_entry("chain_id", chain_id.as_str().to_string()),
+            crate::json_entry("referendum_id", "r1"),
+            crate::json_entry("owner", owner.to_owned()),
+            crate::json_entry("amount", "100"),
+            crate::json_entry("duration_blocks", "600"),
+            crate::json_entry("direction", "Aye"),
+        ]);
+        norito::json::from_str(&norito::json::to_json(&body).unwrap()).unwrap()
+    }
+
+    fn assert_ballot_draft(body: &BallotSubmitResponse) {
+        assert!(body.ok);
+        assert!(body.accepted);
+        assert_eq!(body.tx_instructions.len(), 1);
+    }
+
+    fn assert_ballot_rejection(body: &BallotSubmitResponse, reason: &str) {
+        assert!(!body.ok);
+        assert!(!body.accepted);
+        assert_eq!(body.reason.as_deref(), Some(reason));
+    }
+
+    async fn call_zk_ballot(public: norito::json::Value) -> BallotSubmitResponse {
+        let (state, _queue, chain_id) = mk_basic_context();
+        handle_gov_ballot_zk(
+            chain_id.clone(),
+            state,
+            MaybeTelemetry::disabled(),
+            NoritoJson(ZkBallotDto {
+                authority: ACCOUNT_AUTHORITY.to_string(),
+                chain_id: chain_id.as_str().to_string(),
+                election_id: "e1".to_string(),
+                proof_b64: base64::engine::general_purpose::STANDARD.encode(b"proof"),
+                public: Some(public),
+            }),
+        )
+        .await
+        .expect("handler ok")
+        .0
+    }
+
+    fn zk_v1_dto(chain_id: &ChainId) -> ZkBallotV1Dto {
+        ZkBallotV1Dto {
+            authority: ACCOUNT_AUTHORITY.to_string(),
+            chain_id: chain_id.as_str().to_string(),
+            election_id: "ref-1".to_string(),
+            backend: "halo2/ipa".to_string(),
+            envelope_b64: base64::engine::general_purpose::STANDARD.encode(&[1_u8, 2, 3, 4]),
+            root_hint: None,
+            owner: None,
+            amount: None,
+            duration_blocks: None,
+            direction: None,
+            nullifier: None,
+        }
+    }
+
+    fn ballot_proof() -> BallotProof {
+        BallotProof {
+            backend: "halo2/ipa".into(),
+            envelope_bytes: vec![1_u8, 2, 3, 4],
+            root_hint: None,
+            owner: None,
+            nullifier: None,
+            amount: None,
+            duration_blocks: None,
+            direction: None,
+        }
+    }
+
+    fn zk_v1_ballotproof_dto(chain_id: &ChainId, ballot: BallotProof) -> ZkBallotV1BallotProofDto {
+        ZkBallotV1BallotProofDto {
+            authority: ACCOUNT_AUTHORITY.to_string(),
+            chain_id: chain_id.as_str().to_string(),
+            election_id: "ref-1".to_string(),
+            ballot,
+        }
+    }
+
+    fn zk_v1_raw(dto: &ZkBallotV1Dto) -> Bytes {
+        Bytes::from(norito::json::to_vec(&norito::json::to_value(dto).unwrap()).unwrap())
+    }
+
+    fn zk_v1_ballotproof_raw(dto: &ZkBallotV1BallotProofDto) -> Bytes {
+        Bytes::from(norito::json::to_vec(&norito::json::to_value(dto).unwrap()).unwrap())
+    }
+
+    async fn call_zk_v1(
+        state: Arc<State>,
+        chain_id: Arc<ChainId>,
+        dto: ZkBallotV1Dto,
+        raw: Option<Bytes>,
+    ) -> BallotSubmitResponse {
+        let raw = raw.unwrap_or_else(|| zk_v1_raw(&dto));
+        handle_gov_ballot_zk_v1(
+            chain_id,
+            state,
+            MaybeTelemetry::disabled(),
+            crate::NoritoJsonWithBytes { value: dto, raw },
+        )
+        .await
+        .expect("handler ok")
+        .0
+    }
+
+    async fn call_zk_v1_ballotproof(
+        state: Arc<State>,
+        chain_id: Arc<ChainId>,
+        dto: ZkBallotV1BallotProofDto,
+        raw: Option<Bytes>,
+    ) -> BallotSubmitResponse {
+        let raw = raw.unwrap_or_else(|| zk_v1_ballotproof_raw(&dto));
+        handle_gov_ballot_zk_v1_ballotproof(
+            chain_id,
+            state,
+            MaybeTelemetry::disabled(),
+            crate::NoritoJsonWithBytes { value: dto, raw },
+        )
+        .await
+        .expect("handler ok")
+        .0
+    }
+
+    async fn assert_successful_ballot_http(response: axum::response::Response) {
+        use http_body_util::BodyExt as _;
+
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            value.get("ok").and_then(norito::json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            value.get("accepted").and_then(norito::json::Value::as_bool),
+            Some(true)
+        );
+        assert!(
+            value
+                .get("tx_instructions")
+                .and_then(|instructions| instructions.as_array())
+                .is_some()
+        );
+    }
+
+    fn empty_test_state() -> State {
+        State::new_for_testing(
+            World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        )
+    }
+
     fn mk_basic_context() -> (Arc<State>, Arc<Queue>, Arc<ChainId>) {
-        let kura = Kura::blank_kura_for_testing();
-        let query = LiveQueryStore::start_test();
-        let state = Arc::new(State::new_for_testing(World::default(), kura, query));
+        let state = Arc::new(empty_test_state());
         let events = tokio::sync::broadcast::channel(1).0;
         let queue = Arc::new(Queue::from_config(
             iroha_config::parameters::actual::Queue::default(),
@@ -2795,6 +2918,62 @@ mod tests {
         ));
         let chain_id: ChainId = "chain".parse().expect("chain id");
         (state, queue, Arc::new(chain_id))
+    }
+
+    fn governance_lock(
+        owner: AccountId,
+        amount: Quantity,
+        expiry_height: u64,
+        direction: u8,
+        duration_blocks: u64,
+    ) -> GovernanceLockRecord {
+        GovernanceLockRecord {
+            owner,
+            amount,
+            slashed: Quantity::zero(),
+            expiry_height,
+            direction,
+            duration_blocks,
+            custody: None,
+        }
+    }
+
+    fn commit_plain_referendum(
+        state: &State,
+        referendum_id: &str,
+        h_end: u64,
+        locks: Vec<GovernanceLockRecord>,
+        proposal: Option<([u8; 32], GovernanceProposalRecord)>,
+    ) {
+        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
+        let mut block = state.block(header);
+        let mut tx = block.transaction();
+        if let Some((proposal_id, proposal)) = proposal {
+            tx.world
+                .governance_proposals_mut()
+                .insert(proposal_id, proposal);
+        }
+        tx.world.governance_referenda_mut().insert(
+            referendum_id.to_owned(),
+            GovernanceReferendumRecord {
+                h_start: 1,
+                h_end,
+                status: GovernanceReferendumStatus::Open,
+                mode: GovernanceReferendumMode::Plain,
+            },
+        );
+        if !locks.is_empty() {
+            let mut records = GovernanceLocksForReferendum::default();
+            for lock in locks {
+                records.locks.insert(lock.owner.clone(), lock);
+            }
+            tx.world
+                .governance_locks_mut()
+                .insert(referendum_id.to_owned(), records);
+        }
+        tx.apply();
+        let iroha_core::state::StateBlock { world, .. } = block;
+        world.commit();
     }
 
     fn bind_account_alias_for_test(state: &Arc<State>, account_id: &AccountId, alias: &str) {
@@ -3010,6 +3189,34 @@ mod tests {
             .expect("contract address")
     }
 
+    fn governed_contract_address(
+        harness: &GovHarness,
+        nonce: u64,
+        expect_message: &str,
+    ) -> iroha_data_model::smart_contract::ContractAddress {
+        iroha_data_model::smart_contract::ContractAddress::derive(
+            iroha_data_model::account::address::chain_discriminant(),
+            &harness.authority,
+            nonce,
+            iroha_data_model::nexus::DataSpaceId::UNIVERSAL,
+        )
+        .expect(expect_message)
+    }
+
+    fn deploy_dto(code_hash: String, abi_hash: String) -> ProposeDeployContractDto {
+        ProposeDeployContractDto {
+            contract_address: Some(sample_contract_address()),
+            contract_alias: None,
+            abi_version: "1".to_string(),
+            code_hash,
+            abi_hash,
+            window: None,
+            mode: None,
+            limits: None,
+            manifest_provenance: None,
+        }
+    }
+
     fn install_governed_contract_for_test(
         harness: &GovHarness,
     ) -> (
@@ -3033,13 +3240,7 @@ seiyaku GovernedReadFixture {
             verified.manifest.signature_payload()
         );
         let signed_manifest = manifest.signed(&harness.authority_keypair);
-        let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
-            iroha_data_model::account::address::chain_discriminant(),
-            &harness.authority,
-            91,
-            iroha_data_model::nexus::DataSpaceId::UNIVERSAL,
-        )
-        .expect("governed contract address");
+        let contract_address = governed_contract_address(harness, 91, "governed contract address");
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut block = harness.state.block(header);
         let mut transaction = block.transaction();
@@ -3113,17 +3314,40 @@ seiyaku GovernedReadFixture {
         }
     }
 
+    async fn draft_agenda(
+        harness: &GovHarness,
+        proposal: AgendaProposalV1,
+        expect_message: &str,
+    ) -> MinistryAgendaProposalDraftOutcome {
+        handle_ministry_agenda_proposal_draft(
+            harness.chain_id.clone(),
+            harness.state.clone(),
+            MaybeTelemetry::disabled(),
+            NoritoJson(MinistryAgendaProposalDraftDto {
+                proposal,
+                authority: harness.authority.to_string(),
+            }),
+        )
+        .await
+        .expect(expect_message)
+    }
+
+    fn expect_agenda_draft(
+        outcome: MinistryAgendaProposalDraftOutcome,
+    ) -> MinistryAgendaProposalDraftResponse {
+        let MinistryAgendaProposalDraftOutcome::Draft(body) = outcome else {
+            panic!("expected successful draft");
+        };
+        body
+    }
+
     fn decode_tx_instruction(instr: &TxInstr) -> iroha_data_model::isi::InstructionBox {
         let bytes = hex::decode(&instr.payload_hex).expect("instruction payload hex");
         iroha_data_model::isi::decode_instruction_from_pair(&instr.wire_id, &bytes)
             .expect("instruction payload decode")
     }
 
-    fn queue_instruction_skeleton(harness: &GovHarness, tx_instructions: &[TxInstr]) {
-        let instructions = tx_instructions
-            .iter()
-            .map(decode_tx_instruction)
-            .collect::<Vec<_>>();
+    fn queue_instructions(harness: &GovHarness, instructions: Vec<InstructionBox>) {
         let tx = iroha_data_model::transaction::signed::TransactionBuilder::new(
             (*harness.chain_id).clone(),
             harness.authority.clone(),
@@ -3144,6 +3368,48 @@ seiyaku GovernedReadFixture {
             .queue
             .push(accepted, harness.state.view())
             .expect("push governance instruction skeleton");
+    }
+
+    fn queue_instruction_skeleton(harness: &GovHarness, tx_instructions: &[TxInstr]) {
+        queue_instructions(
+            harness,
+            tx_instructions.iter().map(decode_tx_instruction).collect(),
+        );
+    }
+
+    fn apply_one_queued_instruction(harness: &GovHarness, height: u64) {
+        assert_eq!(
+            crate::test_utils::apply_queued_in_one_block(
+                &harness.state,
+                &harness.queue,
+                harness.chain_id.as_ref(),
+                height,
+            ),
+            1
+        );
+    }
+
+    fn commit_agenda_draft(harness: &GovHarness, body: &MinistryAgendaProposalDraftResponse) {
+        queue_instruction_skeleton(harness, &body.tx_instructions);
+        apply_one_queued_instruction(harness, 1);
+    }
+
+    fn proposal_id_array(proposal_id: &str) -> [u8; 32] {
+        let bytes = hex::decode(proposal_id).expect("proposal id hex");
+        let mut id = [0; 32];
+        id.copy_from_slice(&bytes);
+        id
+    }
+
+    fn decode_signable_payload(
+        encoded: &str,
+    ) -> iroha_data_model::transaction::signed::TransactionPayload {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded.as_bytes())
+            .expect("decode signable payload");
+        let _guard = norito::core::PayloadCtxGuard::enter(&bytes);
+        let mut cursor = std::io::Cursor::new(bytes.as_slice());
+        norito::codec::Decode::decode(&mut cursor).expect("decode transaction payload")
     }
 
     fn apply_queued_block_allow_errors(
@@ -3193,37 +3459,24 @@ seiyaku GovernedReadFixture {
         errors
     }
 
-    #[tokio::test]
-    async fn citizen_status_reports_registered_record() {
-        let harness = mk_governance_harness(false);
-        let instruction = InstructionBox::from(RegisterCitizen {
-            owner: harness.authority.clone(),
-            amount: Quantity::zero(),
-        });
-        let tx = iroha_data_model::transaction::signed::TransactionBuilder::new(
-            (*harness.chain_id).clone(),
-            harness.authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([instruction])
-        .sign(harness.authority_keypair.private_key());
-        let params = harness.state.view().world().parameters().clone();
-        let accepted = iroha_core::tx::AcceptedTransaction::accept(
-            tx,
-            harness.chain_id.as_ref(),
-            params.sumeragi().max_clock_drift(),
-            params.transaction(),
-            harness.state.crypto().as_ref(),
-        )
-        .expect("accepted register citizen transaction");
-        harness
-            .queue
-            .push(accepted, harness.state.view())
-            .expect("push register citizen transaction");
+    fn register_test_citizen(harness: &GovHarness) {
+        queue_instructions(
+            harness,
+            vec![InstructionBox::from(RegisterCitizen {
+                owner: harness.authority.clone(),
+                amount: Quantity::zero(),
+            })],
+        );
         assert_eq!(
             apply_queued_block_allow_errors(&harness.state, &harness.queue, 1),
             vec![false]
         );
+    }
+
+    #[tokio::test]
+    async fn citizen_status_reports_registered_record() {
+        let harness = mk_governance_harness(false);
+        register_test_citizen(&harness);
 
         let response = handle_gov_citizen_status(
             harness.state.clone(),
@@ -3252,34 +3505,7 @@ seiyaku GovernedReadFixture {
             "0"
         );
 
-        let instruction = InstructionBox::from(RegisterCitizen {
-            owner: harness.authority.clone(),
-            amount: Quantity::zero(),
-        });
-        let tx = iroha_data_model::transaction::signed::TransactionBuilder::new(
-            (*harness.chain_id).clone(),
-            harness.authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([instruction])
-        .sign(harness.authority_keypair.private_key());
-        let params = harness.state.view().world().parameters().clone();
-        let accepted = iroha_core::tx::AcceptedTransaction::accept(
-            tx,
-            harness.chain_id.as_ref(),
-            params.sumeragi().max_clock_drift(),
-            params.transaction(),
-            harness.state.crypto().as_ref(),
-        )
-        .expect("accepted register citizen transaction");
-        harness
-            .queue
-            .push(accepted, harness.state.view())
-            .expect("push register citizen transaction");
-        assert_eq!(
-            apply_queued_block_allow_errors(&harness.state, &harness.queue, 1),
-            vec![false]
-        );
+        register_test_citizen(&harness);
 
         let response = handle_gov_citizen_count(harness.state.clone())
             .await
@@ -3293,15 +3519,12 @@ seiyaku GovernedReadFixture {
     fn serde_shapes_compile() {
         let canonical_abi = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
         let req = ProposeDeployContractDto {
-            contract_address: Some(sample_contract_address()),
-            contract_alias: None,
-            abi_version: "1".to_string(),
-            code_hash: "0x".to_string() + &"aa".repeat(32),
-            abi_hash: format!("0x{}", hex::encode(canonical_abi)),
             window: Some(AtWindowDto { lower: 1, upper: 2 }),
-            mode: None,
             limits: Some(crate::json_object(vec![("max_pages", 64u64)])),
-            manifest_provenance: None,
+            ..deploy_dto(
+                "0x".to_string() + &"aa".repeat(32),
+                format!("0x{}", hex::encode(canonical_abi)),
+            )
         };
         let s = norito::json::to_json(&req).unwrap();
         let _: ProposeDeployContractDto = norito::json::from_str(&s).unwrap();
@@ -3378,14 +3601,7 @@ seiyaku GovernedReadFixture {
         let signable_payload = response
             .signable_transaction_b64
             .expect("authority should produce a signable transaction payload");
-        let tx_bytes = base64::engine::general_purpose::STANDARD
-            .decode(signable_payload.as_bytes())
-            .expect("decode signable payload");
-        let payload: iroha_data_model::transaction::signed::TransactionPayload = {
-            let _guard = norito::core::PayloadCtxGuard::enter(&tx_bytes);
-            let mut cursor = std::io::Cursor::new(tx_bytes.as_slice());
-            norito::codec::Decode::decode(&mut cursor).expect("decode transaction payload")
-        };
+        let payload = decode_signable_payload(&signable_payload);
         assert_eq!(payload.authority, harness.authority);
         assert_eq!(payload.instructions.instruction_count(), 1);
     }
@@ -3414,18 +3630,13 @@ seiyaku GovernedReadFixture {
         let canonical_abi = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
         let abi_hash_input = format!("0x{}", hex::encode(canonical_abi));
         let dto = ProposeDeployContractDto {
-            contract_address: Some(sample_contract_address()),
-            contract_alias: None,
-            abi_version: "1".to_string(),
-            code_hash: code_hash_input.clone(),
-            abi_hash: abi_hash_input.clone(),
             window: Some(AtWindowDto {
                 lower: 10,
                 upper: 20,
             }),
             mode: Some("Zk".to_string()),
             limits: Some(norito::json::Value::Object(norito::json::Map::new())),
-            manifest_provenance: None,
+            ..deploy_dto(code_hash_input.clone(), abi_hash_input.clone())
         };
         let (code_hex, code_bytes) = super::canonical_hex32(&code_hash_input, "code_hash").unwrap();
         let (abi_hex, abi_bytes) = super::canonical_hex32(&abi_hash_input, "abi_hash").unwrap();
@@ -3622,15 +3833,12 @@ seiyaku GovernedReadFixture {
         let (state, _queue, _chain_id) = mk_basic_context();
         let canonical_abi = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
         let dto = ProposeDeployContractDto {
-            contract_address: Some(sample_contract_address()),
-            contract_alias: None,
-            abi_version: "1".to_string(),
-            code_hash: format!("{}", "11".repeat(32)),
-            abi_hash: format!("{}", hex::encode(canonical_abi)),
-            window: None,
             mode: Some("quadratic".to_string()),
             limits: Some(norito::json::Value::Object(norito::json::Map::new())),
-            manifest_provenance: None,
+            ..deploy_dto(
+                format!("{}", "11".repeat(32)),
+                format!("{}", hex::encode(canonical_abi)),
+            )
         };
         let err = handle_gov_propose_deploy(state, NoritoJson(dto))
             .await
@@ -3642,15 +3850,11 @@ seiyaku GovernedReadFixture {
     async fn propose_deploy_rejects_mismatched_abi_hash() {
         let (state, _queue, _chain_id) = mk_basic_context();
         let dto = ProposeDeployContractDto {
-            contract_address: Some(sample_contract_address()),
-            contract_alias: None,
-            abi_version: "1".to_string(),
-            code_hash: format!("{}", "11".repeat(32)),
-            abi_hash: format!("{}", "22".repeat(32)),
-            window: None,
-            mode: None,
             limits: Some(norito::json::Value::Object(norito::json::Map::new())),
-            manifest_provenance: None,
+            ..deploy_dto(
+                format!("{}", "11".repeat(32)),
+                format!("{}", "22".repeat(32)),
+            )
         };
         let err = handle_gov_propose_deploy(state, NoritoJson(dto))
             .await
@@ -3662,34 +3866,13 @@ seiyaku GovernedReadFixture {
     async fn ministry_agenda_draft_returns_instruction_skeleton_and_signable_payload() {
         let harness = mk_governance_harness(true);
         let proposal = sample_agenda_proposal("AC-2026-241");
-        let response = handle_ministry_agenda_proposal_draft(
-            harness.chain_id.clone(),
-            harness.state.clone(),
-            MaybeTelemetry::disabled(),
-            NoritoJson(MinistryAgendaProposalDraftDto {
-                proposal: proposal.clone(),
-                authority: harness.authority.to_string(),
-            }),
-        )
-        .await
-        .expect("draft ok");
-
-        let MinistryAgendaProposalDraftOutcome::Draft(body) = response else {
-            panic!("expected successful draft");
-        };
+        let body = expect_agenda_draft(draft_agenda(&harness, proposal.clone(), "draft ok").await);
         assert!(body.ok);
         assert_eq!(body.agenda_proposal_id, proposal.proposal_id);
         assert_eq!(body.authority, harness.authority.to_string());
         assert_eq!(body.tx_instructions.len(), 1);
 
-        let tx_bytes = base64::engine::general_purpose::STANDARD
-            .decode(body.signable_transaction_b64.as_bytes())
-            .expect("decode signable payload");
-        let payload: iroha_data_model::transaction::signed::TransactionPayload = {
-            let _guard = norito::core::PayloadCtxGuard::enter(&tx_bytes);
-            let mut cursor = std::io::Cursor::new(tx_bytes.as_slice());
-            norito::codec::Decode::decode(&mut cursor).expect("decode transaction payload")
-        };
+        let payload = decode_signable_payload(&body.signable_transaction_b64);
         assert_eq!(payload.authority, harness.authority);
         assert_eq!(payload.instructions.instruction_count(), 1);
     }
@@ -3709,28 +3892,8 @@ seiyaku GovernedReadFixture {
         assert!(!missing.found);
         assert!(missing.record.is_none());
 
-        let draft = handle_ministry_agenda_proposal_draft(
-            harness.chain_id.clone(),
-            harness.state.clone(),
-            MaybeTelemetry::disabled(),
-            NoritoJson(MinistryAgendaProposalDraftDto {
-                proposal: proposal.clone(),
-                authority: harness.authority.to_string(),
-            }),
-        )
-        .await
-        .expect("draft ok");
-        let MinistryAgendaProposalDraftOutcome::Draft(body) = draft else {
-            panic!("expected successful draft");
-        };
-        queue_instruction_skeleton(&harness, &body.tx_instructions);
-        let applied = crate::test_utils::apply_queued_in_one_block(
-            &harness.state,
-            &harness.queue,
-            harness.chain_id.as_ref(),
-            1,
-        );
-        assert_eq!(applied, 1);
+        let body = expect_agenda_draft(draft_agenda(&harness, proposal.clone(), "draft ok").await);
+        commit_agenda_draft(&harness, &body);
 
         let persisted = handle_ministry_agenda_proposal_get(
             harness.state.clone(),
@@ -3751,40 +3914,10 @@ seiyaku GovernedReadFixture {
     async fn ministry_agenda_draft_preflights_duplicate_proposal_ids() {
         let harness = mk_governance_harness(true);
         let proposal = sample_agenda_proposal("AC-2026-243");
-        let draft = handle_ministry_agenda_proposal_draft(
-            harness.chain_id.clone(),
-            harness.state.clone(),
-            MaybeTelemetry::disabled(),
-            NoritoJson(MinistryAgendaProposalDraftDto {
-                proposal: proposal.clone(),
-                authority: harness.authority.to_string(),
-            }),
-        )
-        .await
-        .expect("draft ok");
-        let MinistryAgendaProposalDraftOutcome::Draft(body) = draft else {
-            panic!("expected successful draft");
-        };
-        queue_instruction_skeleton(&harness, &body.tx_instructions);
-        let applied = crate::test_utils::apply_queued_in_one_block(
-            &harness.state,
-            &harness.queue,
-            harness.chain_id.as_ref(),
-            1,
-        );
-        assert_eq!(applied, 1);
+        let body = expect_agenda_draft(draft_agenda(&harness, proposal.clone(), "draft ok").await);
+        commit_agenda_draft(&harness, &body);
 
-        let duplicate = handle_ministry_agenda_proposal_draft(
-            harness.chain_id.clone(),
-            harness.state.clone(),
-            MaybeTelemetry::disabled(),
-            NoritoJson(MinistryAgendaProposalDraftDto {
-                proposal,
-                authority: harness.authority.to_string(),
-            }),
-        )
-        .await
-        .expect("duplicate preflight ok");
+        let duplicate = draft_agenda(&harness, proposal, "duplicate preflight ok").await;
         let MinistryAgendaProposalDraftOutcome::Duplicate(body) = duplicate else {
             panic!("expected duplicate summary");
         };
@@ -3801,19 +3934,8 @@ seiyaku GovernedReadFixture {
     async fn ballot_plain_builds_instruction_skeleton() {
         let (state, _queue, chain_id) = mk_basic_context();
         let canonical = canonical_literal(ACCOUNT_AUTHORITY);
-        let chain_id_str = chain_id.as_str().to_string();
         // Build DTO via JSON to ensure serde shape is satisfied
-        let body = crate::json_object(vec![
-            crate::json_entry("authority", canonical.clone()),
-            crate::json_entry("chain_id", chain_id_str),
-            crate::json_entry("referendum_id", "r1"),
-            crate::json_entry("owner", canonical.clone()),
-            crate::json_entry("amount", "100"),
-            crate::json_entry("duration_blocks", "600"),
-            crate::json_entry("direction", "Aye"),
-        ]);
-        let parsed: PlainBallotDto =
-            norito::json::from_str(&norito::json::to_json(&body).unwrap()).unwrap();
+        let parsed = plain_ballot_dto(&chain_id, &canonical, &canonical);
         let res = handle_gov_ballot_plain_with_policy(
             chain_id,
             state,
@@ -3823,9 +3945,7 @@ seiyaku GovernedReadFixture {
         .await
         .expect("handler ok");
         let body = res.0;
-        assert!(body.ok);
-        assert!(body.accepted);
-        assert!(body.tx_instructions.len() == 1);
+        assert_ballot_draft(&body);
     }
 
     #[tokio::test]
@@ -3835,18 +3955,7 @@ seiyaku GovernedReadFixture {
             .expect("account parses")
             .into_account_id();
         bind_account_alias_for_test(&state, &authority, "ballot@universal");
-        let chain_id_str = chain_id.as_str().to_string();
-        let body = crate::json_object(vec![
-            crate::json_entry("authority", "ballot@universal"),
-            crate::json_entry("chain_id", chain_id_str),
-            crate::json_entry("referendum_id", "r1"),
-            crate::json_entry("owner", "ballot@universal"),
-            crate::json_entry("amount", "100"),
-            crate::json_entry("duration_blocks", "600"),
-            crate::json_entry("direction", "Aye"),
-        ]);
-        let parsed: PlainBallotDto =
-            norito::json::from_str(&norito::json::to_json(&body).unwrap()).unwrap();
+        let parsed = plain_ballot_dto(&chain_id, "ballot@universal", "ballot@universal");
         let res = handle_gov_ballot_plain_with_policy(
             chain_id,
             state,
@@ -3855,9 +3964,7 @@ seiyaku GovernedReadFixture {
         )
         .await
         .expect("handler ok");
-        assert!(res.0.ok);
-        assert!(res.0.accepted);
-        assert_eq!(res.0.tx_instructions.len(), 1);
+        assert_ballot_draft(&res.0);
     }
 
     #[tokio::test]
@@ -3865,18 +3972,7 @@ seiyaku GovernedReadFixture {
         let (state, _queue, chain_id) = mk_basic_context();
         let canonical_authority = canonical_literal(ACCOUNT_AUTHORITY);
         let canonical_owner = canonical_literal(ACCOUNT_OWNER_ALT);
-        let chain_id_str = chain_id.as_str().to_string();
-        let body = crate::json_object(vec![
-            crate::json_entry("authority", canonical_authority),
-            crate::json_entry("chain_id", chain_id_str),
-            crate::json_entry("referendum_id", "r1"),
-            crate::json_entry("owner", canonical_owner),
-            crate::json_entry("amount", "100"),
-            crate::json_entry("duration_blocks", "600"),
-            crate::json_entry("direction", "Aye"),
-        ]);
-        let parsed: PlainBallotDto =
-            norito::json::from_str(&norito::json::to_json(&body).unwrap()).unwrap();
+        let parsed = plain_ballot_dto(&chain_id, &canonical_authority, &canonical_owner);
         let err = handle_gov_ballot_plain_with_policy(
             chain_id,
             state,
@@ -3892,18 +3988,7 @@ seiyaku GovernedReadFixture {
     #[tokio::test]
     async fn ballot_plain_accepts_raw_public_key_literals() {
         let (state, _queue, chain_id) = mk_basic_context();
-        let chain_id_str = chain_id.as_str().to_string();
-        let body = crate::json_object(vec![
-            crate::json_entry("authority", ACCOUNT_AUTHORITY),
-            crate::json_entry("chain_id", chain_id_str),
-            crate::json_entry("referendum_id", "r1"),
-            crate::json_entry("owner", ACCOUNT_AUTHORITY),
-            crate::json_entry("amount", "100"),
-            crate::json_entry("duration_blocks", "600"),
-            crate::json_entry("direction", "Aye"),
-        ]);
-        let parsed: PlainBallotDto =
-            norito::json::from_str(&norito::json::to_json(&body).unwrap()).unwrap();
+        let parsed = plain_ballot_dto(&chain_id, ACCOUNT_AUTHORITY, ACCOUNT_AUTHORITY);
         handle_gov_ballot_plain_with_policy(
             chain_id,
             state,
@@ -3916,87 +4001,33 @@ seiyaku GovernedReadFixture {
 
     #[tokio::test]
     async fn ballot_zk_builds_instruction_skeleton() {
-        let (state, _queue, chain_id) = mk_basic_context();
-        let chain_id_str = chain_id.as_str().to_string();
-        // minimal non-empty proof bytes
-        let proof_b64 = base64::engine::general_purpose::STANDARD.encode(b"proof");
-        let dto = ZkBallotDto {
-            authority: ACCOUNT_AUTHORITY.to_string(),
-            chain_id: chain_id_str,
-            election_id: "e1".to_string(),
-            proof_b64,
-            public: Some(norito::json::Value::Object(norito::json::Map::new())),
-        };
-        let res =
-            handle_gov_ballot_zk(chain_id, state, MaybeTelemetry::disabled(), NoritoJson(dto))
-                .await
-                .expect("handler ok");
-        let body = res.0;
-        assert!(body.ok);
-        assert!(body.accepted);
-        assert_eq!(body.tx_instructions.len(), 1);
+        // Minimal non-empty proof bytes are supplied by the shared fixture.
+        let body = call_zk_ballot(norito::json::Value::Object(norito::json::Map::new())).await;
+        assert_ballot_draft(&body);
     }
 
     #[tokio::test]
     async fn ballot_zk_rejects_non_object_public_inputs() {
-        let (state, _queue, chain_id) = mk_basic_context();
-        let chain_id_str = chain_id.as_str().to_string();
-        let proof_b64 = base64::engine::general_purpose::STANDARD.encode(b"proof");
-        let dto = ZkBallotDto {
-            authority: ACCOUNT_AUTHORITY.to_string(),
-            chain_id: chain_id_str,
-            election_id: "e1".to_string(),
-            proof_b64,
-            public: Some(norito::json::Value::String("oops".to_string())),
-        };
-        let res =
-            handle_gov_ballot_zk(chain_id, state, MaybeTelemetry::disabled(), NoritoJson(dto))
-                .await
-                .expect("handler ok");
-        let body = res.0;
-        assert!(!body.ok);
-        assert!(!body.accepted);
-        assert_eq!(
-            body.reason.as_deref(),
-            Some("public inputs must be a JSON object")
-        );
+        let body = call_zk_ballot(norito::json::Value::String("oops".to_string())).await;
+        assert_ballot_rejection(&body, "public inputs must be a JSON object");
     }
 
     #[tokio::test]
     async fn ballot_zk_rejects_partial_lock_hints() {
-        let (state, _queue, chain_id) = mk_basic_context();
-        let chain_id_str = chain_id.as_str().to_string();
-        let proof_b64 = base64::engine::general_purpose::STANDARD.encode(b"proof");
         let mut map = norito::json::Map::new();
         map.insert(
             "owner".to_string(),
             norito::json::Value::from(ACCOUNT_AUTHORITY.to_string()),
         );
-        let dto = ZkBallotDto {
-            authority: ACCOUNT_AUTHORITY.to_string(),
-            chain_id: chain_id_str,
-            election_id: "e1".to_string(),
-            proof_b64,
-            public: Some(norito::json::Value::Object(map)),
-        };
-        let res =
-            handle_gov_ballot_zk(chain_id, state, MaybeTelemetry::disabled(), NoritoJson(dto))
-                .await
-                .expect("handler ok");
-        let body = res.0;
-        assert!(!body.ok);
-        assert!(!body.accepted);
-        assert_eq!(
-            body.reason.as_deref(),
-            Some("lock hints must include owner, amount, duration_blocks")
+        let body = call_zk_ballot(norito::json::Value::Object(map)).await;
+        assert_ballot_rejection(
+            &body,
+            "lock hints must include owner, amount, duration_blocks",
         );
     }
 
     #[tokio::test]
     async fn ballot_zk_rejects_noncanonical_owner_hint() {
-        let (state, _queue, chain_id) = mk_basic_context();
-        let chain_id_str = chain_id.as_str().to_string();
-        let proof_b64 = base64::engine::general_purpose::STANDARD.encode(b"proof");
         let owner = noncanonical_literal(ACCOUNT_AUTHORITY);
         let mut map = norito::json::Map::new();
         map.insert("owner".to_string(), norito::json::Value::from(owner));
@@ -4005,53 +4036,21 @@ seiyaku GovernedReadFixture {
             "duration_blocks".to_string(),
             norito::json::Value::from(64u64),
         );
-        let dto = ZkBallotDto {
-            authority: ACCOUNT_AUTHORITY.to_string(),
-            chain_id: chain_id_str,
-            election_id: "e1".to_string(),
-            proof_b64,
-            public: Some(norito::json::Value::Object(map)),
-        };
-        let res =
-            handle_gov_ballot_zk(chain_id, state, MaybeTelemetry::disabled(), NoritoJson(dto))
-                .await
-                .expect("handler ok");
-        let body = res.0;
-        assert!(!body.ok);
-        assert!(!body.accepted);
-        assert_eq!(
-            body.reason.as_deref(),
-            Some("owner must use canonical I105 account id form")
-        );
+        let body = call_zk_ballot(norito::json::Value::Object(map)).await;
+        assert_ballot_rejection(&body, "owner must use canonical I105 account id form");
     }
 
     #[tokio::test]
     async fn ballot_zk_rejects_deprecated_public_inputs() {
-        let (state, _queue, chain_id) = mk_basic_context();
-        let chain_id_str = chain_id.as_str().to_string();
-        let proof_b64 = base64::engine::general_purpose::STANDARD.encode(b"proof");
         let mut map = norito::json::Map::new();
         map.insert(
             "rootHint".to_string(),
             norito::json::Value::from("aa".repeat(32)),
         );
-        let dto = ZkBallotDto {
-            authority: ACCOUNT_AUTHORITY.to_string(),
-            chain_id: chain_id_str,
-            election_id: "e1".to_string(),
-            proof_b64,
-            public: Some(norito::json::Value::Object(map)),
-        };
-        let res =
-            handle_gov_ballot_zk(chain_id, state, MaybeTelemetry::disabled(), NoritoJson(dto))
-                .await
-                .expect("handler ok");
-        let body = res.0;
-        assert!(!body.ok);
-        assert!(!body.accepted);
-        assert_eq!(
-            body.reason.as_deref(),
-            Some("public inputs must use root_hint (unsupported key rootHint)")
+        let body = call_zk_ballot(norito::json::Value::Object(map)).await;
+        assert_ballot_rejection(
+            &body,
+            "public inputs must use root_hint (unsupported key rootHint)",
         );
     }
 
@@ -4142,53 +4141,20 @@ seiyaku GovernedReadFixture {
 
     #[tokio::test]
     async fn gov_get_tally_applies_conviction_factor() {
-        let kura = Kura::blank_kura_for_testing();
-        let query = LiveQueryStore::start_test();
-        let mut state = State::new_for_testing(World::default(), kura, query);
+        let mut state = empty_test_state();
         let mut cfg = state.gov.clone();
         cfg.conviction_step_blocks = 2;
         cfg.max_conviction = 4;
         state.set_gov(cfg);
 
         let rid = "rid-tally-conviction".to_string();
-        let header = BlockHeader::new(
-            core::num::NonZeroU64::new(1).unwrap(),
+        commit_plain_referendum(
+            &state,
+            &rid,
+            10,
+            vec![governance_lock(ALICE_ID.clone(), 9_u64.into(), 100, 0, 4)],
             None,
-            None,
-            None,
-            0,
-            0,
         );
-        {
-            let mut sblock = state.block(header);
-            let mut stx = sblock.transaction();
-            stx.world.governance_referenda_mut().insert(
-                rid.clone(),
-                GovernanceReferendumRecord {
-                    h_start: 1,
-                    h_end: 10,
-                    status: GovernanceReferendumStatus::Open,
-                    mode: GovernanceReferendumMode::Plain,
-                },
-            );
-            let mut locks = GovernanceLocksForReferendum::default();
-            locks.locks.insert(
-                ALICE_ID.clone(),
-                GovernanceLockRecord {
-                    owner: ALICE_ID.clone(),
-                    amount: 9_u64.into(),
-                    slashed: Quantity::zero(),
-                    expiry_height: 100,
-                    direction: 0,
-                    duration_blocks: 4,
-                    custody: None,
-                },
-            );
-            stx.world.governance_locks_mut().insert(rid.clone(), locks);
-            stx.apply();
-            let iroha_core::state::StateBlock { world, .. } = sblock;
-            world.commit();
-        }
 
         let res = handle_gov_get_tally(Arc::new(state), axum::extract::Path(rid))
             .await
@@ -4206,9 +4172,7 @@ seiyaku GovernedReadFixture {
 
     #[tokio::test]
     async fn gov_get_tally_rejects_missing_referendum() {
-        let kura = Kura::blank_kura_for_testing();
-        let query = LiveQueryStore::start_test();
-        let state = State::new_for_testing(World::default(), kura, query);
+        let state = empty_test_state();
 
         let err = handle_gov_get_tally(
             Arc::new(state),
@@ -4227,41 +4191,15 @@ seiyaku GovernedReadFixture {
 
     #[tokio::test]
     async fn gov_get_tally_rejects_invalid_plain_direction() {
-        let kura = Kura::blank_kura_for_testing();
-        let query = LiveQueryStore::start_test();
-        let state = State::new_for_testing(World::default(), kura, query);
+        let state = empty_test_state();
         let rid = "rid-tally-invalid-direction".to_string();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        {
-            let mut block = state.block(header);
-            let mut tx = block.transaction();
-            tx.world.governance_referenda_mut().insert(
-                rid.clone(),
-                GovernanceReferendumRecord {
-                    h_start: 1,
-                    h_end: 10,
-                    status: GovernanceReferendumStatus::Open,
-                    mode: GovernanceReferendumMode::Plain,
-                },
-            );
-            let mut locks = GovernanceLocksForReferendum::default();
-            locks.locks.insert(
-                ALICE_ID.clone(),
-                GovernanceLockRecord {
-                    owner: ALICE_ID.clone(),
-                    amount: 9_u64.into(),
-                    slashed: Quantity::zero(),
-                    expiry_height: 100,
-                    direction: 3,
-                    duration_blocks: 4,
-                    custody: None,
-                },
-            );
-            tx.world.governance_locks_mut().insert(rid.clone(), locks);
-            tx.apply();
-            let iroha_core::state::StateBlock { world, .. } = block;
-            world.commit();
-        }
+        commit_plain_referendum(
+            &state,
+            &rid,
+            10,
+            vec![governance_lock(ALICE_ID.clone(), 9_u64.into(), 100, 3, 4)],
+            None,
+        );
 
         let err = handle_gov_get_tally(Arc::new(state), axum::extract::Path(rid))
             .await
@@ -4275,9 +4213,7 @@ seiyaku GovernedReadFixture {
 
     #[tokio::test]
     async fn gov_get_tally_directs_validation_fee_referenda_to_typed_endpoint() {
-        let kura = Kura::blank_kura_for_testing();
-        let query = LiveQueryStore::start_test();
-        let state = State::new_for_testing(World::default(), kura, query);
+        let state = empty_test_state();
         let plain_electorate_rules = validation_fee_plain_electorate_rules(&state.gov);
         let kind = iroha_data_model::governance::types::ProposalKind::ValidationFeePolicy(
             iroha_data_model::governance::types::ValidationFeePolicyProposal {
@@ -4305,11 +4241,12 @@ seiyaku GovernedReadFixture {
         );
         let proposal_id = kind.fingerprint();
         let rid = hex::encode(proposal_id);
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        {
-            let mut block = state.block(header);
-            let mut tx = block.transaction();
-            tx.world.governance_proposals_mut().insert(
+        commit_plain_referendum(
+            &state,
+            &rid,
+            10,
+            Vec::new(),
+            Some((
                 proposal_id,
                 GovernanceProposalRecord {
                     proposer: ALICE_ID.clone(),
@@ -4321,20 +4258,8 @@ seiyaku GovernedReadFixture {
                     finalization_evidence: None,
                     enacted_at_height: None,
                 },
-            );
-            tx.world.governance_referenda_mut().insert(
-                rid.clone(),
-                GovernanceReferendumRecord {
-                    h_start: 1,
-                    h_end: 10,
-                    status: GovernanceReferendumStatus::Open,
-                    mode: GovernanceReferendumMode::Plain,
-                },
-            );
-            tx.apply();
-            let iroha_core::state::StateBlock { world, .. } = block;
-            world.commit();
-        }
+            )),
+        );
 
         let err = handle_gov_get_tally(Arc::new(state), axum::extract::Path(rid.clone()))
             .await
@@ -4348,9 +4273,7 @@ seiyaku GovernedReadFixture {
 
     #[tokio::test]
     async fn gov_get_tally_rejects_accumulator_overflow() {
-        let kura = Kura::blank_kura_for_testing();
-        let query = LiveQueryStore::start_test();
-        let mut state = State::new_for_testing(World::default(), kura, query);
+        let mut state = empty_test_state();
         let mut cfg = state.gov.clone();
         cfg.conviction_step_blocks = 1;
         cfg.max_conviction = u64::MAX;
@@ -4360,39 +4283,22 @@ seiyaku GovernedReadFixture {
         let other = AccountId::parse_encoded(ACCOUNT_OWNER_ALT)
             .expect("alternate account id")
             .into_account_id();
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        {
-            let mut block = state.block(header);
-            let mut tx = block.transaction();
-            tx.world.governance_referenda_mut().insert(
-                rid.clone(),
-                GovernanceReferendumRecord {
-                    h_start: 1,
-                    h_end: u64::MAX,
-                    status: GovernanceReferendumStatus::Open,
-                    mode: GovernanceReferendumMode::Plain,
-                },
-            );
-            let mut locks = GovernanceLocksForReferendum::default();
-            for owner in [ALICE_ID.clone(), other] {
-                locks.locks.insert(
-                    owner.clone(),
-                    GovernanceLockRecord {
-                        owner,
-                        amount: Quantity::from(u128::MAX),
-                        slashed: Quantity::zero(),
-                        expiry_height: u64::MAX,
-                        direction: 0,
-                        duration_blocks: u64::MAX - 1,
-                        custody: None,
-                    },
-                );
-            }
-            tx.world.governance_locks_mut().insert(rid.clone(), locks);
-            tx.apply();
-            let iroha_core::state::StateBlock { world, .. } = block;
-            world.commit();
-        }
+        commit_plain_referendum(
+            &state,
+            &rid,
+            u64::MAX,
+            vec![
+                governance_lock(
+                    ALICE_ID.clone(),
+                    Quantity::from(u128::MAX),
+                    u64::MAX,
+                    0,
+                    u64::MAX - 1,
+                ),
+                governance_lock(other, Quantity::from(u128::MAX), u64::MAX, 0, u64::MAX - 1),
+            ],
+            None,
+        );
 
         let err = handle_gov_get_tally(Arc::new(state), axum::extract::Path(rid))
             .await
@@ -4480,13 +4386,7 @@ seiyaku GovernedReadFixture {
     #[tokio::test]
     async fn governed_contract_read_serializes_exact_inactive_shape() {
         let harness = mk_governance_harness(true);
-        let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
-            iroha_data_model::account::address::chain_discriminant(),
-            &harness.authority,
-            92,
-            iroha_data_model::nexus::DataSpaceId::UNIVERSAL,
-        )
-        .expect("inactive contract address");
+        let contract_address = governed_contract_address(&harness, 92, "inactive contract address");
         let response = handle_gov_contract_get(
             harness.state,
             axum::extract::Path(contract_address.to_string()),
@@ -4570,13 +4470,8 @@ seiyaku GovernedReadFixture {
     #[tokio::test]
     async fn governed_contract_read_rejects_incomplete_active_state() {
         let harness = mk_governance_harness(true);
-        let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
-            iroha_data_model::account::address::chain_discriminant(),
-            &harness.authority,
-            93,
-            iroha_data_model::nexus::DataSpaceId::UNIVERSAL,
-        )
-        .expect("incomplete contract address");
+        let contract_address =
+            governed_contract_address(&harness, 93, "incomplete contract address");
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut block = harness.state.block(header);
         let mut transaction = block.transaction();
@@ -4673,14 +4568,12 @@ seiyaku GovernanceFlowFixture {
 
         let propose = ProposeDeployContractDto {
             contract_address: Some(contract_address.clone()),
-            contract_alias: None,
-            abi_version: "1".to_string(),
-            code_hash: format!("0x{}", hex::encode(code_hash_bytes)),
-            abi_hash: format!("0x{}", hex::encode(abi_hash_bytes)),
-            window: None,
             mode: Some("Plain".to_string()),
-            limits: None,
             manifest_provenance: Some(manifest_provenance),
+            ..deploy_dto(
+                format!("0x{}", hex::encode(code_hash_bytes)),
+                format!("0x{}", hex::encode(abi_hash_bytes)),
+            )
         };
         let res = handle_gov_propose_deploy(harness.state.clone(), NoritoJson(propose))
             .await
@@ -4688,18 +4581,10 @@ seiyaku GovernanceFlowFixture {
         let proposal_id = res.0.proposal_id.clone();
         queue_instruction_skeleton(&harness, &res.0.tx_instructions);
         let mut height = 1_u64;
-        let applied = crate::test_utils::apply_queued_in_one_block(
-            &harness.state,
-            &harness.queue,
-            harness.chain_id.as_ref(),
-            height,
-        );
-        assert_eq!(applied, 1);
+        apply_one_queued_instruction(&harness, height);
         height += 1;
 
-        let pid_bytes = hex::decode(&proposal_id).expect("proposal id hex");
-        let mut pid_arr = [0u8; 32];
-        pid_arr.copy_from_slice(&pid_bytes);
+        let pid_arr = proposal_id_array(&proposal_id);
         {
             let view = harness.state.view();
             let proposal = view
@@ -4762,13 +4647,7 @@ seiyaku GovernanceFlowFixture {
         .await
         .expect("ballot ok");
         queue_instruction_skeleton(&harness, &ballot.0.tx_instructions);
-        let applied = crate::test_utils::apply_queued_in_one_block(
-            &harness.state,
-            &harness.queue,
-            harness.chain_id.as_ref(),
-            height,
-        );
-        assert_eq!(applied, 1);
+        apply_one_queued_instruction(&harness, height);
         height += 1;
 
         let locks = harness
@@ -4833,13 +4712,7 @@ seiyaku GovernanceFlowFixture {
             .await
             .expect("enact ok");
         queue_instruction_skeleton(&harness, &enact.0.tx_instructions);
-        let applied = crate::test_utils::apply_queued_in_one_block(
-            &harness.state,
-            &harness.queue,
-            harness.chain_id.as_ref(),
-            height,
-        );
-        assert_eq!(applied, 1);
+        apply_one_queued_instruction(&harness, height);
 
         let view = harness.state.view();
         let code_hash = iroha_crypto::Hash::prehashed(code_hash_bytes);
@@ -4868,15 +4741,12 @@ seiyaku GovernanceFlowFixture {
         let manifest_provenance =
             mk_manifest_provenance(&harness.authority_keypair, code_hash_bytes, abi_hash_bytes);
         let propose = ProposeDeployContractDto {
-            contract_address: Some(sample_contract_address()),
-            contract_alias: None,
-            abi_version: "1".to_string(),
-            code_hash: format!("0x{}", hex::encode(code_hash_bytes)),
-            abi_hash: format!("0x{}", hex::encode(abi_hash_bytes)),
-            window: None,
             mode: Some("Plain".to_string()),
-            limits: None,
             manifest_provenance: Some(manifest_provenance),
+            ..deploy_dto(
+                format!("0x{}", hex::encode(code_hash_bytes)),
+                format!("0x{}", hex::encode(abi_hash_bytes)),
+            )
         };
         let res = handle_gov_propose_deploy(harness.state.clone(), NoritoJson(propose))
             .await
@@ -4885,9 +4755,7 @@ seiyaku GovernanceFlowFixture {
         queue_instruction_skeleton(&harness, &res.0.tx_instructions);
         let errors = apply_queued_block_allow_errors(&harness.state, &harness.queue, 1);
         assert_eq!(errors, vec![true]);
-        let pid_bytes = hex::decode(&proposal_id).expect("proposal id hex");
-        let mut pid_arr = [0u8; 32];
-        pid_arr.copy_from_slice(&pid_bytes);
+        let pid_arr = proposal_id_array(&proposal_id);
         assert!(
             harness
                 .state
@@ -4903,11 +4771,9 @@ seiyaku GovernanceFlowFixture {
     #[tokio::test]
     async fn ballot_zk_v1_builds_instruction_skeleton() {
         use axum::{Router, routing::post};
-        use http_body_util::BodyExt as _;
         use tower::ServiceExt as _;
 
         let (state, _queue, chain_id) = mk_basic_context();
-        let chain_id_str = chain_id.as_str().to_string();
         // Route for zk-v1
         let app =
             Router::new().route(
@@ -4927,17 +4793,13 @@ seiyaku GovernanceFlowFixture {
         // Build DTO
         let owner = canonical_literal(ACCOUNT_AUTHORITY);
         let dto = super::ZkBallotV1Dto {
-            authority: ACCOUNT_AUTHORITY.to_string(),
-            chain_id: chain_id_str,
-            election_id: "ref-1".to_string(),
-            backend: "halo2/ipa".to_string(),
-            envelope_b64: base64::engine::general_purpose::STANDARD.encode(&[1u8, 2, 3, 4]),
             root_hint: Some(hex::encode([0u8; 32])),
             owner: Some(owner),
             amount: Some(100_u64.into()),
             duration_blocks: Some(200),
             direction: Some("Aye".to_string()),
             nullifier: Some(hex::encode([0x11u8; 32])),
+            ..zk_v1_dto(&chain_id)
         };
         let req = http::Request::builder()
             .method("POST")
@@ -4948,93 +4810,27 @@ seiyaku GovernanceFlowFixture {
             ))
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let b = resp.into_body().collect().await.unwrap().to_bytes();
-        let v: norito::json::Value = norito::json::from_slice(&b).unwrap();
-        assert_eq!(
-            v.get("ok").and_then(norito::json::Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            v.get("accepted").and_then(norito::json::Value::as_bool),
-            Some(true)
-        );
-        assert!(
-            v.get("tx_instructions")
-                .and_then(|x| x.as_array())
-                .is_some()
-        );
+        assert_successful_ballot_http(resp).await;
     }
 
     #[tokio::test]
     async fn ballot_zk_v1_rejects_invalid_root_hint() {
         let (state, _queue, chain_id) = mk_basic_context();
-        let chain_id_str = chain_id.as_str().to_string();
-        let dto = super::ZkBallotV1Dto {
-            authority: ACCOUNT_AUTHORITY.to_string(),
-            chain_id: chain_id_str,
-            election_id: "ref-1".to_string(),
-            backend: "halo2/ipa".to_string(),
-            envelope_b64: base64::engine::general_purpose::STANDARD.encode(&[1u8, 2, 3, 4]),
-            root_hint: Some("invalid".to_string()),
-            owner: None,
-            amount: None,
-            duration_blocks: None,
-            direction: None,
-            nullifier: None,
-        };
-        let raw =
-            Bytes::from(norito::json::to_vec(&norito::json::to_value(&dto).unwrap()).unwrap());
-        let res = super::handle_gov_ballot_zk_v1(
-            chain_id,
-            state,
-            MaybeTelemetry::disabled(),
-            crate::NoritoJsonWithBytes { value: dto, raw },
-        )
-        .await
-        .expect("handler ok");
-        let body = res.0;
-        assert!(!body.ok);
-        assert!(!body.accepted);
-        assert_eq!(
-            body.reason.as_deref(),
-            Some("root_hint must be 32-byte hex")
-        );
+        let mut dto = zk_v1_dto(&chain_id);
+        dto.root_hint = Some("invalid".to_string());
+        let body = call_zk_v1(state, chain_id, dto, None).await;
+        assert_ballot_rejection(&body, "root_hint must be 32-byte hex");
     }
 
     #[tokio::test]
     async fn ballot_zk_v1_rejects_partial_lock_hints() {
         let (state, _queue, chain_id) = mk_basic_context();
-        let chain_id_str = chain_id.as_str().to_string();
-        let dto = super::ZkBallotV1Dto {
-            authority: ACCOUNT_AUTHORITY.to_string(),
-            chain_id: chain_id_str,
-            election_id: "ref-1".to_string(),
-            backend: "halo2/ipa".to_string(),
-            envelope_b64: base64::engine::general_purpose::STANDARD.encode(&[1u8, 2, 3, 4]),
-            root_hint: None,
-            owner: Some(ACCOUNT_AUTHORITY.to_string()),
-            amount: None,
-            duration_blocks: None,
-            direction: None,
-            nullifier: None,
-        };
-        let raw =
-            Bytes::from(norito::json::to_vec(&norito::json::to_value(&dto).unwrap()).unwrap());
-        let res = super::handle_gov_ballot_zk_v1(
-            chain_id,
-            state,
-            MaybeTelemetry::disabled(),
-            crate::NoritoJsonWithBytes { value: dto, raw },
-        )
-        .await
-        .expect("handler ok");
-        let body = res.0;
-        assert!(!body.ok);
-        assert!(!body.accepted);
-        assert_eq!(
-            body.reason.as_deref(),
-            Some("lock hints must include owner, amount, duration_blocks")
+        let mut dto = zk_v1_dto(&chain_id);
+        dto.owner = Some(ACCOUNT_AUTHORITY.to_string());
+        let body = call_zk_v1(state, chain_id, dto, None).await;
+        assert_ballot_rejection(
+            &body,
+            "lock hints must include owner, amount, duration_blocks",
         );
     }
 
@@ -5042,21 +4838,10 @@ seiyaku GovernanceFlowFixture {
     async fn ballot_zk_v1_rejects_alias_keys_in_raw_json() {
         let (state, _queue, chain_id) = mk_basic_context();
         let chain_id_str = chain_id.as_str().to_string();
-        let envelope_b64 = base64::engine::general_purpose::STANDARD.encode(&[1u8, 2, 3, 4]);
         let root_hint = hex::encode([0u8; 32]);
-        let dto = super::ZkBallotV1Dto {
-            authority: ACCOUNT_AUTHORITY.to_string(),
-            chain_id: chain_id_str.clone(),
-            election_id: "ref-1".to_string(),
-            backend: "halo2/ipa".to_string(),
-            envelope_b64: envelope_b64.clone(),
-            root_hint: Some(root_hint.clone()),
-            owner: None,
-            amount: None,
-            duration_blocks: None,
-            direction: None,
-            nullifier: None,
-        };
+        let mut dto = zk_v1_dto(&chain_id);
+        dto.root_hint = Some(root_hint.clone());
+        let envelope_b64 = dto.envelope_b64.clone();
         let root_hint_alias = root_hint.clone();
         let raw = Bytes::from(
             norito::json::to_vec(&norito::json!({
@@ -5070,69 +4855,31 @@ seiyaku GovernanceFlowFixture {
             }))
             .unwrap(),
         );
-        let res = super::handle_gov_ballot_zk_v1(
-            chain_id,
-            state,
-            MaybeTelemetry::disabled(),
-            crate::NoritoJsonWithBytes { value: dto, raw },
-        )
-        .await
-        .expect("handler ok");
-        let body = res.0;
-        assert!(!body.ok);
-        assert!(!body.accepted);
-        assert_eq!(
-            body.reason.as_deref(),
-            Some("public inputs must use root_hint (unsupported key rootHintHex)")
+        let body = call_zk_v1(state, chain_id, dto, Some(raw)).await;
+        assert_ballot_rejection(
+            &body,
+            "public inputs must use root_hint (unsupported key rootHintHex)",
         );
     }
 
     #[tokio::test]
     async fn ballot_zk_v1_rejects_noncanonical_owner_hint() {
         let (state, _queue, chain_id) = mk_basic_context();
-        let chain_id_str = chain_id.as_str().to_string();
         let owner = noncanonical_literal(ACCOUNT_AUTHORITY);
-        let dto = super::ZkBallotV1Dto {
-            authority: ACCOUNT_AUTHORITY.to_string(),
-            chain_id: chain_id_str,
-            election_id: "ref-1".to_string(),
-            backend: "halo2/ipa".to_string(),
-            envelope_b64: base64::engine::general_purpose::STANDARD.encode(&[1u8, 2, 3, 4]),
-            root_hint: None,
-            owner: Some(owner),
-            amount: Some(100_u64.into()),
-            duration_blocks: Some(200),
-            direction: None,
-            nullifier: None,
-        };
-        let raw =
-            Bytes::from(norito::json::to_vec(&norito::json::to_value(&dto).unwrap()).unwrap());
-        let res = super::handle_gov_ballot_zk_v1(
-            chain_id,
-            state,
-            MaybeTelemetry::disabled(),
-            crate::NoritoJsonWithBytes { value: dto, raw },
-        )
-        .await
-        .expect("handler ok");
-        let body = res.0;
-        assert!(!body.ok);
-        assert!(!body.accepted);
-        assert_eq!(
-            body.reason.as_deref(),
-            Some("owner must use canonical I105 account id form")
-        );
+        let mut dto = zk_v1_dto(&chain_id);
+        dto.owner = Some(owner);
+        dto.amount = Some(100_u64.into());
+        dto.duration_blocks = Some(200);
+        let body = call_zk_v1(state, chain_id, dto, None).await;
+        assert_ballot_rejection(&body, "owner must use canonical I105 account id form");
     }
 
     #[tokio::test]
     async fn ballot_zk_v1_ballotproof_builds_instruction_skeleton() {
         use axum::{Router, routing::post};
-        use http_body_util::BodyExt as _;
-        use iroha_data_model::isi::governance::BallotProof;
         use tower::ServiceExt as _;
 
         let (state, _queue, chain_id) = mk_basic_context();
-        let chain_id_str = chain_id.as_str().to_string();
         // Route for zk-v1/ballot-proof
         let app = Router::new().route(
             "/v1/gov/ballots/zk-v1/ballot-proof",
@@ -5152,8 +4899,6 @@ seiyaku GovernanceFlowFixture {
         // Build DTO
         let owner = canonical_literal(ACCOUNT_AUTHORITY);
         let ballot = BallotProof {
-            backend: "halo2/ipa".into(),
-            envelope_bytes: vec![1u8, 2, 3, 4],
             root_hint: Some([0xAA; 32]),
             owner: Some(
                 AccountId::parse_encoded(&owner)
@@ -5164,13 +4909,9 @@ seiyaku GovernanceFlowFixture {
             amount: Some(200_u64.into()),
             duration_blocks: Some(256),
             direction: Some("Nay".to_string()),
+            ..ballot_proof()
         };
-        let dto = super::ZkBallotV1BallotProofDto {
-            authority: ACCOUNT_AUTHORITY.to_string(),
-            chain_id: chain_id_str,
-            election_id: "ref-1".to_string(),
-            ballot,
-        };
+        let dto = zk_v1_ballotproof_dto(&chain_id, ballot);
         let req = http::Request::builder()
             .method("POST")
             .uri("/v1/gov/ballots/zk-v1/ballot-proof")
@@ -5180,48 +4921,20 @@ seiyaku GovernanceFlowFixture {
             ))
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), http::StatusCode::OK);
-        let b = resp.into_body().collect().await.unwrap().to_bytes();
-        let v: norito::json::Value = norito::json::from_slice(&b).unwrap();
-        assert_eq!(
-            v.get("ok").and_then(norito::json::Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            v.get("accepted").and_then(norito::json::Value::as_bool),
-            Some(true)
-        );
-        assert!(
-            v.get("tx_instructions")
-                .and_then(|x| x.as_array())
-                .is_some()
-        );
+        assert_successful_ballot_http(resp).await;
     }
 
     #[tokio::test]
     async fn ballot_zk_v1_ballotproof_rejects_alias_keys_in_raw_json() {
-        use iroha_data_model::isi::governance::BallotProof;
-
         let (state, _queue, chain_id) = mk_basic_context();
         let chain_id_str = chain_id.as_str().to_string();
         let envelope_b64 = base64::engine::general_purpose::STANDARD.encode(&[1u8, 2, 3, 4]);
         let root_hint = hex::encode([0xAAu8; 32]);
         let ballot = BallotProof {
-            backend: "halo2/ipa".into(),
-            envelope_bytes: vec![1u8, 2, 3, 4],
             root_hint: Some([0xAAu8; 32]),
-            owner: None,
-            nullifier: None,
-            amount: None,
-            duration_blocks: None,
-            direction: None,
+            ..ballot_proof()
         };
-        let dto = super::ZkBallotV1BallotProofDto {
-            authority: ACCOUNT_AUTHORITY.to_string(),
-            chain_id: chain_id_str.clone(),
-            election_id: "ref-1".to_string(),
-            ballot,
-        };
+        let dto = zk_v1_ballotproof_dto(&chain_id, ballot);
         let root_hint_alias = root_hint.clone();
         let raw = Bytes::from(
             norito::json::to_vec(&norito::json!({
@@ -5237,52 +4950,31 @@ seiyaku GovernanceFlowFixture {
             }))
             .unwrap(),
         );
-        let res = super::handle_gov_ballot_zk_v1_ballotproof(
-            chain_id,
-            state,
-            MaybeTelemetry::disabled(),
-            crate::NoritoJsonWithBytes { value: dto, raw },
-        )
-        .await
-        .expect("handler ok");
-        let body = res.0;
-        assert!(!body.ok);
-        assert!(!body.accepted);
-        assert_eq!(
-            body.reason.as_deref(),
-            Some("public inputs must use root_hint (unsupported key rootHintHex)")
+        let body = call_zk_v1_ballotproof(state, chain_id, dto, Some(raw)).await;
+        assert_ballot_rejection(
+            &body,
+            "public inputs must use root_hint (unsupported key rootHintHex)",
         );
     }
 
     #[tokio::test]
     async fn ballot_zk_v1_ballotproof_rejects_noncanonical_owner_hint_in_raw_json() {
-        use iroha_data_model::isi::governance::BallotProof;
-
         let (state, _queue, chain_id) = mk_basic_context();
         let chain_id_str = chain_id.as_str().to_string();
         let envelope_b64 = base64::engine::general_purpose::STANDARD.encode(&[1u8, 2, 3, 4]);
         let owner_canonical = canonical_literal(ACCOUNT_AUTHORITY);
         let owner_noncanonical = noncanonical_literal(ACCOUNT_AUTHORITY);
         let ballot = BallotProof {
-            backend: "halo2/ipa".into(),
-            envelope_bytes: vec![1u8, 2, 3, 4],
-            root_hint: None,
             owner: Some(
                 AccountId::parse_encoded(&owner_canonical)
                     .expect("valid account id")
                     .into_account_id(),
             ),
-            nullifier: None,
             amount: Some(200_u64.into()),
             duration_blocks: Some(256),
-            direction: None,
+            ..ballot_proof()
         };
-        let dto = super::ZkBallotV1BallotProofDto {
-            authority: ACCOUNT_AUTHORITY.to_string(),
-            chain_id: chain_id_str.clone(),
-            election_id: "ref-1".to_string(),
-            ballot,
-        };
+        let dto = zk_v1_ballotproof_dto(&chain_id, ballot);
         let raw = Bytes::from(
             norito::json::to_vec(&norito::json!({
                 "authority": ACCOUNT_AUTHORITY,
@@ -5298,65 +4990,26 @@ seiyaku GovernanceFlowFixture {
             }))
             .unwrap(),
         );
-        let res = super::handle_gov_ballot_zk_v1_ballotproof(
-            chain_id,
-            state,
-            MaybeTelemetry::disabled(),
-            crate::NoritoJsonWithBytes { value: dto, raw },
-        )
-        .await
-        .expect("handler ok");
-        let body = res.0;
-        assert!(!body.ok);
-        assert!(!body.accepted);
-        assert_eq!(
-            body.reason.as_deref(),
-            Some("owner must use canonical I105 account id form")
-        );
+        let body = call_zk_v1_ballotproof(state, chain_id, dto, Some(raw)).await;
+        assert_ballot_rejection(&body, "owner must use canonical I105 account id form");
     }
 
     #[tokio::test]
     async fn ballot_zk_v1_ballotproof_rejects_partial_lock_hints() {
-        use iroha_data_model::isi::governance::BallotProof;
-
         let (state, _queue, chain_id) = mk_basic_context();
-        let chain_id_str = chain_id.as_str().to_string();
         let ballot = BallotProof {
-            backend: "halo2/ipa".into(),
-            envelope_bytes: vec![1u8, 2, 3, 4],
-            root_hint: None,
             owner: Some(
                 AccountId::parse_encoded(ACCOUNT_AUTHORITY)
                     .expect("valid account id")
                     .into_account_id(),
             ),
-            nullifier: None,
-            amount: None,
-            duration_blocks: None,
-            direction: None,
+            ..ballot_proof()
         };
-        let dto = super::ZkBallotV1BallotProofDto {
-            authority: ACCOUNT_AUTHORITY.to_string(),
-            chain_id: chain_id_str,
-            election_id: "ref-1".to_string(),
-            ballot,
-        };
-        let raw =
-            Bytes::from(norito::json::to_vec(&norito::json::to_value(&dto).unwrap()).unwrap());
-        let res = super::handle_gov_ballot_zk_v1_ballotproof(
-            chain_id,
-            state,
-            MaybeTelemetry::disabled(),
-            crate::NoritoJsonWithBytes { value: dto, raw },
-        )
-        .await
-        .expect("handler ok");
-        let body = res.0;
-        assert!(!body.ok);
-        assert!(!body.accepted);
-        assert_eq!(
-            body.reason.as_deref(),
-            Some("lock hints must include owner, amount, duration_blocks")
+        let dto = zk_v1_ballotproof_dto(&chain_id, ballot);
+        let body = call_zk_v1_ballotproof(state, chain_id, dto, None).await;
+        assert_ballot_rejection(
+            &body,
+            "lock hints must include owner, amount, duration_blocks",
         );
     }
 }

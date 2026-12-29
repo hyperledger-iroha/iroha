@@ -15,7 +15,10 @@ use iroha_config::parameters::actual::{GovernanceCatalog, GovernanceModule, Lane
 use iroha_core::governance::manifest::{GovernanceGuardReason, LaneManifestRegistry};
 use iroha_crypto::{Hash, HashOf, LaneCommitmentId};
 use iroha_data_model::{
-    block::consensus::{LaneBlockCommitment, PERMISSIONED_TAG},
+    block::{
+        BlockHeader,
+        consensus::{LaneBlockCommitment, PERMISSIONED_TAG},
+    },
     consensus::{CertPhase, Qc, QcAggregate, VALIDATOR_SET_HASH_VERSION_V1},
     nexus::{
         DataSpaceId, LaneCatalog, LaneConfig, LaneId, LanePrivacyProof, LaneRelayEnvelope,
@@ -50,6 +53,85 @@ fn sample_commit_qc(header: &iroha_data_model::block::BlockHeader) -> Qc {
             bls_aggregate_signature: vec![0x01; 48],
         },
     }
+}
+
+fn settlement(
+    block_height: u64,
+    lane_id: u32,
+    dataspace_id: u64,
+    tx_count: u64,
+    totals: [&str; 4],
+) -> LaneBlockCommitment {
+    LaneBlockCommitment {
+        block_height,
+        lane_id: LaneId::new(lane_id),
+        lane_incarnation: Hash::new(b"lane-block-commitment-incarnation"),
+        dataspace_id: DataSpaceId::new(dataspace_id),
+        tx_count,
+        total_local_amount: totals[0].parse().expect("valid settlement quantity"),
+        total_xor_due: totals[1].parse().expect("valid settlement quantity"),
+        total_xor_after_haircut: totals[2].parse().expect("valid settlement quantity"),
+        total_xor_variance: totals[3].parse().expect("valid settlement quantity"),
+        swap_metadata: None,
+        receipts: Vec::new(),
+        nexus_fee_receipts: Vec::new(),
+        native_amx_receipts: Vec::new(),
+    }
+}
+
+fn header(height: u64, creation_time_ms: u64) -> BlockHeader {
+    BlockHeader::new(
+        NonZeroU64::new(height).expect("height"),
+        None,
+        None,
+        None,
+        creation_time_ms,
+        0,
+    )
+}
+
+fn quorum_proof(
+    lane_id: u32,
+    dataspace_id: u64,
+    block_height: u64,
+    creation_time_ms: u64,
+    tx_count: u64,
+    totals: [&str; 4],
+    signer_bitmap: &[u8],
+    signature_byte: u8,
+) -> nexus::CrossLaneTransferProof {
+    let header = header(block_height, creation_time_ms);
+    let mut qc = sample_commit_qc(&header);
+    qc.aggregate.signers_bitmap = signer_bitmap.to_vec();
+    qc.aggregate.bls_aggregate_signature = vec![signature_byte; 48];
+    nexus::CrossLaneTransferBuilder::new(
+        header,
+        Some(qc),
+        None,
+        settlement(block_height, lane_id, dataspace_id, tx_count, totals),
+    )
+    .build()
+    .expect("proof")
+}
+
+fn relay_envelope(
+    lane_id: u32,
+    dataspace_id: u64,
+    block_height: u64,
+    creation_time_ms: u64,
+    tx_count: u64,
+    totals: [&str; 4],
+) -> LaneRelayEnvelope {
+    nexus::CrossLaneTransferBuilder::new(
+        header(block_height, creation_time_ms),
+        None,
+        None,
+        settlement(block_height, lane_id, dataspace_id, tx_count, totals),
+    )
+    .build()
+    .expect("valid second envelope")
+    .envelope()
+    .clone()
 }
 
 #[test]
@@ -132,7 +214,7 @@ fn lane_privacy_proof_attachment_roundtrips() -> Result<()> {
     let decoded: ProofAttachmentList = norito_core::NoritoDeserialize::deserialize(archived);
     assert_eq!(decoded, list);
     let decoded_privacy = decoded
-        .0
+        .as_slice()
         .first()
         .and_then(|entry| entry.lane_privacy.clone())
         .expect("lane privacy attachment present");
@@ -144,23 +226,13 @@ fn lane_privacy_proof_attachment_roundtrips() -> Result<()> {
 #[allow(clippy::unnecessary_wraps)]
 fn lane_relay_envelope_must_have_consistent_qc() -> Result<()> {
     let height = NonZeroU64::new(7).expect("nonzero");
-    let lane_id = LaneId::new(3);
-    let dataspace_id = iroha_data_model::nexus::DataSpaceId::new(2);
-    let settlement = LaneBlockCommitment {
-        block_height: height.get(),
-        lane_id,
-        lane_incarnation: iroha_crypto::Hash::new(b"lane-block-commitment-incarnation"),
-        dataspace_id,
-        tx_count: 1,
-        total_local_amount: "0.00001".parse().expect("valid settlement quantity"),
-        total_xor_due: "0.000005".parse().expect("valid settlement quantity"),
-        total_xor_after_haircut: "0.000004".parse().expect("valid settlement quantity"),
-        total_xor_variance: "0.000001".parse().expect("valid settlement quantity"),
-        swap_metadata: None,
-        receipts: Vec::new(),
-        nexus_fee_receipts: Vec::new(),
-        native_amx_receipts: Vec::new(),
-    };
+    let settlement = settlement(
+        height.get(),
+        3,
+        2,
+        1,
+        ["0.00001", "0.000005", "0.000004", "0.000001"],
+    );
     let mut header =
         iroha_data_model::block::BlockHeader::new(height, None, None, None, 1_700_000_000_000, 0);
     let da_hash = Hash::new([0xAA, 0xBB, 0xCC, 0xDD]);
@@ -215,31 +287,8 @@ fn lane_relay_envelope_must_have_consistent_qc() -> Result<()> {
 #[test]
 #[allow(clippy::unnecessary_wraps)]
 fn cross_lane_builder_accepts_independent_lane_local_settlement_height() -> Result<()> {
-    let lane_id = LaneId::new(20);
-    let dataspace_id = DataSpaceId::new(12);
-    let header = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(10).expect("height"),
-        None,
-        None,
-        None,
-        1_700_000_100_000,
-        0,
-    );
-    let settlement = LaneBlockCommitment {
-        block_height: 9,
-        lane_id,
-        lane_incarnation: iroha_crypto::Hash::new(b"lane-block-commitment-incarnation"),
-        dataspace_id,
-        tx_count: 1,
-        total_local_amount: "0.00005".parse().expect("valid settlement quantity"),
-        total_xor_due: "0.00003".parse().expect("valid settlement quantity"),
-        total_xor_after_haircut: "0.000028".parse().expect("valid settlement quantity"),
-        total_xor_variance: "0.000002".parse().expect("valid settlement quantity"),
-        swap_metadata: None,
-        receipts: Vec::new(),
-        nexus_fee_receipts: Vec::new(),
-        native_amx_receipts: Vec::new(),
-    };
+    let header = header(10, 1_700_000_100_000);
+    let settlement = settlement(9, 20, 12, 1, ["0.00005", "0.00003", "0.000028", "0.000002"]);
 
     let proof = nexus::CrossLaneTransferBuilder::new(header, None, None, settlement)
         .build()
@@ -255,31 +304,14 @@ fn cross_lane_builder_accepts_independent_lane_local_settlement_height() -> Resu
 #[test]
 #[allow(clippy::unnecessary_wraps)]
 fn cross_lane_builder_rejects_da_hash_mismatch_at_construction() -> Result<()> {
-    let lane_id = LaneId::new(21);
-    let dataspace_id = DataSpaceId::new(13);
-    let settlement = LaneBlockCommitment {
-        block_height: 11,
-        lane_id,
-        lane_incarnation: iroha_crypto::Hash::new(b"lane-block-commitment-incarnation"),
-        dataspace_id,
-        tx_count: 2,
-        total_local_amount: "0.00006".parse().expect("valid settlement quantity"),
-        total_xor_due: "0.00004".parse().expect("valid settlement quantity"),
-        total_xor_after_haircut: "0.000036".parse().expect("valid settlement quantity"),
-        total_xor_variance: "0.000004".parse().expect("valid settlement quantity"),
-        swap_metadata: None,
-        receipts: Vec::new(),
-        nexus_fee_receipts: Vec::new(),
-        native_amx_receipts: Vec::new(),
-    };
-    let mut header = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(11).expect("height"),
-        None,
-        None,
-        None,
-        1_700_000_110_000,
-        0,
+    let settlement = settlement(
+        11,
+        21,
+        13,
+        2,
+        ["0.00006", "0.00004", "0.000036", "0.000004"],
     );
+    let mut header = header(11, 1_700_000_110_000);
     let header_da_hash = HashOf::from_untyped_unchecked(Hash::new([0x31, 0x41, 0x59, 0x26]));
     header.set_da_commitments_hash(Some(header_da_hash));
     let mismatched_da_hash = Some(HashOf::from_untyped_unchecked(Hash::new([
@@ -299,31 +331,8 @@ fn cross_lane_builder_rejects_da_hash_mismatch_at_construction() -> Result<()> {
 #[test]
 #[allow(clippy::unnecessary_wraps)]
 fn duplicate_lane_relay_envelopes_are_rejected() -> Result<()> {
-    let lane_id = LaneId::new(9);
-    let dataspace_id = iroha_data_model::nexus::DataSpaceId::new(5);
-    let settlement = LaneBlockCommitment {
-        block_height: 12,
-        lane_id,
-        lane_incarnation: iroha_crypto::Hash::new(b"lane-block-commitment-incarnation"),
-        dataspace_id,
-        tx_count: 0,
-        total_local_amount: "0".parse().expect("valid settlement quantity"),
-        total_xor_due: "0".parse().expect("valid settlement quantity"),
-        total_xor_after_haircut: "0".parse().expect("valid settlement quantity"),
-        total_xor_variance: "0".parse().expect("valid settlement quantity"),
-        swap_metadata: None,
-        receipts: Vec::new(),
-        nexus_fee_receipts: Vec::new(),
-        native_amx_receipts: Vec::new(),
-    };
-    let header = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(12).expect("height"),
-        None,
-        None,
-        None,
-        1_700_000_010_000,
-        0,
-    );
+    let settlement = settlement(12, 9, 5, 0, ["0", "0", "0", "0"]);
+    let header = header(12, 1_700_000_010_000);
     let proof = nexus::CrossLaneTransferBuilder::new(header, None, None, settlement)
         .build()
         .expect("builder should succeed");
@@ -354,31 +363,8 @@ fn duplicate_lane_relay_envelopes_are_rejected() -> Result<()> {
 #[test]
 #[allow(clippy::unnecessary_wraps)]
 fn lane_relay_envelope_rejects_settlement_tampering() -> Result<()> {
-    let lane_id = LaneId::new(4);
-    let dataspace_id = iroha_data_model::nexus::DataSpaceId::new(8);
-    let settlement = LaneBlockCommitment {
-        block_height: 3,
-        lane_id,
-        lane_incarnation: iroha_crypto::Hash::new(b"lane-block-commitment-incarnation"),
-        dataspace_id,
-        tx_count: 1,
-        total_local_amount: "0.00005".parse().expect("valid settlement quantity"),
-        total_xor_due: "0.000025".parse().expect("valid settlement quantity"),
-        total_xor_after_haircut: "0.00002".parse().expect("valid settlement quantity"),
-        total_xor_variance: "0.000005".parse().expect("valid settlement quantity"),
-        swap_metadata: None,
-        receipts: Vec::new(),
-        nexus_fee_receipts: Vec::new(),
-        native_amx_receipts: Vec::new(),
-    };
-    let header = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(3).expect("height"),
-        None,
-        None,
-        None,
-        1_700_000_020_000,
-        0,
-    );
+    let settlement = settlement(3, 4, 8, 1, ["0.00005", "0.000025", "0.00002", "0.000005"]);
+    let header = header(3, 1_700_000_020_000);
     let proof = nexus::CrossLaneTransferBuilder::new(header, None, None, settlement)
         .build()
         .expect("builder should succeed");
@@ -456,37 +442,17 @@ fn lane_relay_envelope_rejects_da_commitment_tamper() {
 
 #[test]
 fn lane_relay_quorum_rejects_out_of_range_signer() {
-    let lane_id = LaneId::new(13);
-    let dataspace_id = DataSpaceId::new(6);
-    let settlement = LaneBlockCommitment {
-        block_height: 5,
-        lane_id,
-        lane_incarnation: iroha_crypto::Hash::new(b"lane-block-commitment-incarnation"),
-        dataspace_id,
-        tx_count: 2,
-        total_local_amount: "0.000015".parse().expect("valid settlement quantity"),
-        total_xor_due: "0.00001".parse().expect("valid settlement quantity"),
-        total_xor_after_haircut: "0.000009".parse().expect("valid settlement quantity"),
-        total_xor_variance: "0.000001".parse().expect("valid settlement quantity"),
-        swap_metadata: None,
-        receipts: Vec::new(),
-        nexus_fee_receipts: Vec::new(),
-        native_amx_receipts: Vec::new(),
-    };
-    let header = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(5).expect("height"),
-        None,
-        None,
-        None,
+    // Bit 5 is set, exceeding the five-validator context.
+    let proof = quorum_proof(
+        13,
+        6,
+        5,
         1_700_000_040_000,
-        0,
+        2,
+        ["0.000015", "0.00001", "0.000009", "0.000001"],
+        &[0b0010_0000],
+        0x11,
     );
-    let mut qc = sample_commit_qc(&header);
-    qc.aggregate.signers_bitmap = vec![0b0010_0000]; // bit 5 set -> exceeds 5 validators
-    qc.aggregate.bls_aggregate_signature = vec![0x11; 48];
-    let proof = nexus::CrossLaneTransferBuilder::new(header, Some(qc), None, settlement)
-        .build()
-        .expect("proof");
     let quorum = nexus::LaneRelayQuorumContext::new(5, 3).expect("quorum context");
 
     let err = proof
@@ -500,37 +466,16 @@ fn lane_relay_quorum_rejects_out_of_range_signer() {
 
 #[test]
 fn lane_relay_quorum_rejects_zero_signature() {
-    let lane_id = LaneId::new(15);
-    let dataspace_id = DataSpaceId::new(7);
-    let settlement = LaneBlockCommitment {
-        block_height: 6,
-        lane_id,
-        lane_incarnation: iroha_crypto::Hash::new(b"lane-block-commitment-incarnation"),
-        dataspace_id,
-        tx_count: 1,
-        total_local_amount: "0.00002".parse().expect("valid settlement quantity"),
-        total_xor_due: "0.000012".parse().expect("valid settlement quantity"),
-        total_xor_after_haircut: "0.00001".parse().expect("valid settlement quantity"),
-        total_xor_variance: "0.000002".parse().expect("valid settlement quantity"),
-        swap_metadata: None,
-        receipts: Vec::new(),
-        nexus_fee_receipts: Vec::new(),
-        native_amx_receipts: Vec::new(),
-    };
-    let header = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(6).expect("height"),
-        None,
-        None,
-        None,
+    let proof = quorum_proof(
+        15,
+        7,
+        6,
         1_700_000_050_000,
+        1,
+        ["0.00002", "0.000012", "0.00001", "0.000002"],
+        &[0b0000_0011],
         0,
     );
-    let mut qc = sample_commit_qc(&header);
-    qc.aggregate.signers_bitmap = vec![0b0000_0011];
-    qc.aggregate.bls_aggregate_signature = vec![0; 48];
-    let proof = nexus::CrossLaneTransferBuilder::new(header, Some(qc), None, settlement)
-        .build()
-        .expect("proof");
     let quorum = nexus::LaneRelayQuorumContext::new(4, 2).expect("quorum context");
 
     let err = proof
@@ -544,37 +489,16 @@ fn lane_relay_quorum_rejects_zero_signature() {
 
 #[test]
 fn lane_relay_quorum_requires_quorum_bitmap() {
-    let lane_id = LaneId::new(17);
-    let dataspace_id = DataSpaceId::new(8);
-    let settlement = LaneBlockCommitment {
-        block_height: 7,
-        lane_id,
-        lane_incarnation: iroha_crypto::Hash::new(b"lane-block-commitment-incarnation"),
-        dataspace_id,
-        tx_count: 3,
-        total_local_amount: "0.00003".parse().expect("valid settlement quantity"),
-        total_xor_due: "0.000018".parse().expect("valid settlement quantity"),
-        total_xor_after_haircut: "0.000016".parse().expect("valid settlement quantity"),
-        total_xor_variance: "0.000002".parse().expect("valid settlement quantity"),
-        swap_metadata: None,
-        receipts: Vec::new(),
-        nexus_fee_receipts: Vec::new(),
-        native_amx_receipts: Vec::new(),
-    };
-    let header = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(7).expect("height"),
-        None,
-        None,
-        None,
+    let proof = quorum_proof(
+        17,
+        8,
+        7,
         1_700_000_060_000,
-        0,
+        3,
+        ["0.00003", "0.000018", "0.000016", "0.000002"],
+        &[0b0000_0010],
+        0x22,
     );
-    let mut qc = sample_commit_qc(&header);
-    qc.aggregate.signers_bitmap = vec![0b0000_0010]; // single signer
-    qc.aggregate.bls_aggregate_signature = vec![0x22; 48];
-    let proof = nexus::CrossLaneTransferBuilder::new(header, Some(qc), None, settlement)
-        .build()
-        .expect("proof");
     let quorum = nexus::LaneRelayQuorumContext::new(5, 3).expect("quorum context");
 
     let err = proof
@@ -588,37 +512,16 @@ fn lane_relay_quorum_requires_quorum_bitmap() {
 
 #[test]
 fn lane_relay_quorum_accepts_exact_min_quorum() {
-    let lane_id = LaneId::new(19);
-    let dataspace_id = DataSpaceId::new(11);
-    let settlement = LaneBlockCommitment {
-        block_height: 9,
-        lane_id,
-        lane_incarnation: iroha_crypto::Hash::new(b"lane-block-commitment-incarnation"),
-        dataspace_id,
-        tx_count: 1,
-        total_local_amount: "0.000012".parse().expect("valid settlement quantity"),
-        total_xor_due: "0.000008".parse().expect("valid settlement quantity"),
-        total_xor_after_haircut: "0.000007".parse().expect("valid settlement quantity"),
-        total_xor_variance: "0.000001".parse().expect("valid settlement quantity"),
-        swap_metadata: None,
-        receipts: Vec::new(),
-        nexus_fee_receipts: Vec::new(),
-        native_amx_receipts: Vec::new(),
-    };
-    let header = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(9).expect("height"),
-        None,
-        None,
-        None,
+    let proof = quorum_proof(
+        19,
+        11,
+        9,
         1_700_000_065_000,
-        0,
+        1,
+        ["0.000012", "0.000008", "0.000007", "0.000001"],
+        &[0b0000_0111],
+        0x66,
     );
-    let mut qc = sample_commit_qc(&header);
-    qc.aggregate.signers_bitmap = vec![0b0000_0111];
-    qc.aggregate.bls_aggregate_signature = vec![0x66; 48];
-    let proof = nexus::CrossLaneTransferBuilder::new(header, Some(qc), None, settlement)
-        .build()
-        .expect("proof");
     let quorum = nexus::LaneRelayQuorumContext::new(5, 3).expect("quorum context");
 
     proof
@@ -628,37 +531,16 @@ fn lane_relay_quorum_accepts_exact_min_quorum() {
 
 #[test]
 fn lane_relay_quorum_rejects_signer_bitmap_length_mismatch() {
-    let lane_id = LaneId::new(18);
-    let dataspace_id = DataSpaceId::new(10);
-    let settlement = LaneBlockCommitment {
-        block_height: 8,
-        lane_id,
-        lane_incarnation: iroha_crypto::Hash::new(b"lane-block-commitment-incarnation"),
-        dataspace_id,
-        tx_count: 1,
-        total_local_amount: "0.000011".parse().expect("valid settlement quantity"),
-        total_xor_due: "0.000007".parse().expect("valid settlement quantity"),
-        total_xor_after_haircut: "0.000006".parse().expect("valid settlement quantity"),
-        total_xor_variance: "0.000001".parse().expect("valid settlement quantity"),
-        swap_metadata: None,
-        receipts: Vec::new(),
-        nexus_fee_receipts: Vec::new(),
-        native_amx_receipts: Vec::new(),
-    };
-    let header = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(8).expect("height"),
-        None,
-        None,
-        None,
+    let proof = quorum_proof(
+        18,
+        10,
+        8,
         1_700_000_070_000,
-        0,
+        1,
+        ["0.000011", "0.000007", "0.000006", "0.000001"],
+        &[0b0000_0011, 0b0000_0001],
+        0x55,
     );
-    let mut qc = sample_commit_qc(&header);
-    qc.aggregate.signers_bitmap = vec![0b0000_0011, 0b0000_0001];
-    qc.aggregate.bls_aggregate_signature = vec![0x55; 48];
-    let proof = nexus::CrossLaneTransferBuilder::new(header, Some(qc), None, settlement)
-        .build()
-        .expect("proof");
     let quorum = nexus::LaneRelayQuorumContext::new(4, 2).expect("quorum context");
 
     let err = proof
@@ -676,34 +558,14 @@ fn lane_relay_quorum_rejects_signer_bitmap_length_mismatch() {
 #[test]
 fn verify_lane_relay_envelopes_allows_distinct_lanes_on_same_height() {
     let first = sample_relay_envelope();
-    let settlement = LaneBlockCommitment {
-        block_height: first.block_height,
-        lane_id: LaneId::new(first.lane_id.as_u32() + 1),
-        lane_incarnation: iroha_crypto::Hash::new(b"lane-block-commitment-incarnation"),
-        dataspace_id: DataSpaceId::new(first.dataspace_id.as_u64() + 1),
-        tx_count: 1,
-        total_local_amount: "0.000009".parse().expect("valid settlement quantity"),
-        total_xor_due: "0.000005".parse().expect("valid settlement quantity"),
-        total_xor_after_haircut: "0.000004".parse().expect("valid settlement quantity"),
-        total_xor_variance: "0.000001".parse().expect("valid settlement quantity"),
-        swap_metadata: None,
-        receipts: Vec::new(),
-        nexus_fee_receipts: Vec::new(),
-        native_amx_receipts: Vec::new(),
-    };
-    let header = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(first.block_height).expect("height"),
-        None,
-        None,
-        None,
+    let second = relay_envelope(
+        first.lane_id.as_u32() + 1,
+        first.dataspace_id.as_u64() + 1,
+        first.block_height,
         1_700_000_080_000,
-        0,
+        1,
+        ["0.000009", "0.000005", "0.000004", "0.000001"],
     );
-    let second = nexus::CrossLaneTransferBuilder::new(header, None, None, settlement)
-        .build()
-        .expect("valid second envelope")
-        .envelope()
-        .clone();
 
     nexus::verify_lane_relay_envelopes(&[first, second])
         .expect("distinct lane tuples must not be treated as duplicates");
@@ -712,34 +574,14 @@ fn verify_lane_relay_envelopes_allows_distinct_lanes_on_same_height() {
 #[test]
 fn verify_lane_relay_envelopes_allows_distinct_lanes_on_same_dataspace_and_height() {
     let first = sample_relay_envelope();
-    let settlement = LaneBlockCommitment {
-        block_height: first.block_height,
-        lane_id: LaneId::new(first.lane_id.as_u32() + 2),
-        lane_incarnation: iroha_crypto::Hash::new(b"lane-block-commitment-incarnation"),
-        dataspace_id: first.dataspace_id,
-        tx_count: 2,
-        total_local_amount: "0.000016".parse().expect("valid settlement quantity"),
-        total_xor_due: "0.000009".parse().expect("valid settlement quantity"),
-        total_xor_after_haircut: "0.000008".parse().expect("valid settlement quantity"),
-        total_xor_variance: "0.000001".parse().expect("valid settlement quantity"),
-        swap_metadata: None,
-        receipts: Vec::new(),
-        nexus_fee_receipts: Vec::new(),
-        native_amx_receipts: Vec::new(),
-    };
-    let header = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(first.block_height).expect("height"),
-        None,
-        None,
-        None,
+    let second = relay_envelope(
+        first.lane_id.as_u32() + 2,
+        first.dataspace_id.as_u64(),
+        first.block_height,
         1_700_000_082_000,
-        0,
+        2,
+        ["0.000016", "0.000009", "0.000008", "0.000001"],
     );
-    let second = nexus::CrossLaneTransferBuilder::new(header, None, None, settlement)
-        .build()
-        .expect("valid second envelope")
-        .envelope()
-        .clone();
 
     nexus::verify_lane_relay_envelopes(&[first, second])
         .expect("distinct lanes on same dataspace/height must not be duplicates");
@@ -748,34 +590,14 @@ fn verify_lane_relay_envelopes_allows_distinct_lanes_on_same_dataspace_and_heigh
 #[test]
 fn verify_lane_relay_envelopes_allows_distinct_dataspaces_on_same_lane_and_height() {
     let first = sample_relay_envelope();
-    let settlement = LaneBlockCommitment {
-        block_height: first.block_height,
-        lane_id: first.lane_id,
-        lane_incarnation: iroha_crypto::Hash::new(b"lane-block-commitment-incarnation"),
-        dataspace_id: DataSpaceId::new(first.dataspace_id.as_u64() + 1),
-        tx_count: 1,
-        total_local_amount: "0.000013".parse().expect("valid settlement quantity"),
-        total_xor_due: "0.000008".parse().expect("valid settlement quantity"),
-        total_xor_after_haircut: "0.000007".parse().expect("valid settlement quantity"),
-        total_xor_variance: "0.000001".parse().expect("valid settlement quantity"),
-        swap_metadata: None,
-        receipts: Vec::new(),
-        nexus_fee_receipts: Vec::new(),
-        native_amx_receipts: Vec::new(),
-    };
-    let header = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(first.block_height).expect("height"),
-        None,
-        None,
-        None,
+    let second = relay_envelope(
+        first.lane_id.as_u32(),
+        first.dataspace_id.as_u64() + 1,
+        first.block_height,
         1_700_000_085_000,
-        0,
+        1,
+        ["0.000013", "0.000008", "0.000007", "0.000001"],
     );
-    let second = nexus::CrossLaneTransferBuilder::new(header, None, None, settlement)
-        .build()
-        .expect("valid second envelope")
-        .envelope()
-        .clone();
 
     nexus::verify_lane_relay_envelopes(&[first, second])
         .expect("distinct dataspaces on the same lane/height must not be duplicates");
@@ -785,34 +607,14 @@ fn verify_lane_relay_envelopes_allows_distinct_dataspaces_on_same_lane_and_heigh
 fn verify_lane_relay_envelopes_allows_same_lane_across_heights() {
     let first = sample_relay_envelope();
     let next_height = first.block_height + 1;
-    let settlement = LaneBlockCommitment {
-        block_height: next_height,
-        lane_id: first.lane_id,
-        lane_incarnation: iroha_crypto::Hash::new(b"lane-block-commitment-incarnation"),
-        dataspace_id: first.dataspace_id,
-        tx_count: 3,
-        total_local_amount: "0.000014".parse().expect("valid settlement quantity"),
-        total_xor_due: "0.000009".parse().expect("valid settlement quantity"),
-        total_xor_after_haircut: "0.000008".parse().expect("valid settlement quantity"),
-        total_xor_variance: "0.000001".parse().expect("valid settlement quantity"),
-        swap_metadata: None,
-        receipts: Vec::new(),
-        nexus_fee_receipts: Vec::new(),
-        native_amx_receipts: Vec::new(),
-    };
-    let header = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(next_height).expect("height"),
-        None,
-        None,
-        None,
+    let second = relay_envelope(
+        first.lane_id.as_u32(),
+        first.dataspace_id.as_u64(),
+        next_height,
         1_700_000_090_000,
-        0,
+        3,
+        ["0.000014", "0.000009", "0.000008", "0.000001"],
     );
-    let second = nexus::CrossLaneTransferBuilder::new(header, None, None, settlement)
-        .build()
-        .expect("valid second envelope")
-        .envelope()
-        .clone();
 
     nexus::verify_lane_relay_envelopes(&[first, second])
         .expect("same lane should be accepted when block heights differ");
@@ -963,31 +765,8 @@ fn write_manifest(dir: &Path, alias: &str, include_privacy: bool) -> Result<()> 
 }
 
 fn sample_relay_envelope() -> LaneRelayEnvelope {
-    let lane_id = LaneId::new(12);
-    let dataspace_id = DataSpaceId::new(9);
-    let settlement = LaneBlockCommitment {
-        block_height: 4,
-        lane_id,
-        lane_incarnation: iroha_crypto::Hash::new(b"lane-block-commitment-incarnation"),
-        dataspace_id,
-        tx_count: 2,
-        total_local_amount: "0.000075".parse().expect("valid settlement quantity"),
-        total_xor_due: "0.000025".parse().expect("valid settlement quantity"),
-        total_xor_after_haircut: "0.00002".parse().expect("valid settlement quantity"),
-        total_xor_variance: "0.000005".parse().expect("valid settlement quantity"),
-        swap_metadata: None,
-        receipts: Vec::new(),
-        nexus_fee_receipts: Vec::new(),
-        native_amx_receipts: Vec::new(),
-    };
-    let mut header = iroha_data_model::block::BlockHeader::new(
-        NonZeroU64::new(4).expect("height"),
-        None,
-        None,
-        None,
-        1_700_000_030_000,
-        0,
-    );
+    let settlement = settlement(4, 12, 9, 2, ["0.000075", "0.000025", "0.00002", "0.000005"]);
+    let mut header = header(4, 1_700_000_030_000);
     let da_hash = HashOf::from_untyped_unchecked(Hash::new([0x22, 0x33, 0x44, 0x55]));
     header.set_da_commitments_hash(Some(da_hash));
 
@@ -999,31 +778,18 @@ fn sample_relay_envelope() -> LaneRelayEnvelope {
 }
 
 fn relay_error_code(err: &nexus::CrossLaneProofError) -> &'static str {
-    match err {
-        nexus::CrossLaneProofError::Relay(LaneRelayError::SettlementDataspaceMismatch) => {
-            "settlement_dataspace_mismatch"
-        }
-        nexus::CrossLaneProofError::Relay(LaneRelayError::SettlementBlockHeightMismatch) => {
-            "settlement_block_height_mismatch"
-        }
-        nexus::CrossLaneProofError::Relay(LaneRelayError::BlockHeightMismatch) => {
-            "block_height_mismatch"
-        }
-        nexus::CrossLaneProofError::Relay(LaneRelayError::InvalidSignerIndex { .. }) => {
-            "invalid_signer_index"
-        }
-        nexus::CrossLaneProofError::Relay(LaneRelayError::InsufficientQuorum { .. }) => {
-            "insufficient_quorum"
-        }
-        nexus::CrossLaneProofError::Relay(LaneRelayError::AggregateSignatureInvalid) => {
-            "aggregate_signature_invalid"
-        }
-        nexus::CrossLaneProofError::Relay(LaneRelayError::DaCommitmentHashMismatch) => {
-            "da_commitment_hash_mismatch"
-        }
-        nexus::CrossLaneProofError::Relay(LaneRelayError::SettlementLaneMismatch) => {
-            "settlement_lane_mismatch"
-        }
+    let nexus::CrossLaneProofError::Relay(error) = err else {
+        return "unexpected";
+    };
+    match error {
+        LaneRelayError::SettlementDataspaceMismatch => "settlement_dataspace_mismatch",
+        LaneRelayError::SettlementBlockHeightMismatch => "settlement_block_height_mismatch",
+        LaneRelayError::BlockHeightMismatch => "block_height_mismatch",
+        LaneRelayError::InvalidSignerIndex { .. } => "invalid_signer_index",
+        LaneRelayError::InsufficientQuorum { .. } => "insufficient_quorum",
+        LaneRelayError::AggregateSignatureInvalid => "aggregate_signature_invalid",
+        LaneRelayError::DaCommitmentHashMismatch => "da_commitment_hash_mismatch",
+        LaneRelayError::SettlementLaneMismatch => "settlement_lane_mismatch",
         _ => "unexpected",
     }
 }

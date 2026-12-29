@@ -15,7 +15,7 @@ Integration Map”). It assumes the multi-source orchestrator described in
 
 - **Feature / rollout name:** SNNet-5 — SoraNet transport default (SF-6c multi-source orchestrator GA).
 - **Owner / DRI:** Networking TL (SoraNet) + Developer Experience TL (SF-6) with SRE duty officer covering Alertmanager.
-- **Change window:** Align with the SNNet-10 stage-gate window for “Public Beta → Mainnet Default” (`specs/soranet/snnet10_stage_gate_template.md`).
+- **Change window:** Align with the current SoraNet PQ rollout schedule and governance gate (`specs/soranet/pq_rollout_plan.md`).
 - **Rollback window:** First 60 minutes after the default-on flip or a governance-mandated downgrade; extend only with Networking TL approval.
 - **Critical dependencies:** `sorafs_orchestrator` release ≥ the commit referenced in `status.md`, the reviewed client-side `/etc/iroha/sorafs/orchestrator.json` deployed to every affected workload, guard directory snapshot signed via `soranet-directory`, puzzle service health (SNNet-6a), and governance approval minutes. The JSON file is passed explicitly to the client and is not an `iroha_config` or Torii namespace.
 - **Related tickets / RFCs:** SF-6c adoption checklist, SNNet-5 rollouts, SNNet-5a direct-mode fallback pack (`specs/sorafs/direct_mode_pack.md`), PQ ratchet drill log (`specs/soranet/pq_ratchet_runbook.md`), CI helper `ci/check_sorafs_orchestrator_adoption.sh`.

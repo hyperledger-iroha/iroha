@@ -18,6 +18,68 @@ use iroha_primitives::{
 use ivm::{PointerType, numeric_tlv};
 use norito::json::{Map, Value};
 
+const CASE_CATALOG_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/numeric_v1_case_catalog.json"
+);
+
+#[derive(norito::JsonDeserialize)]
+struct NumericCaseCatalog {
+    version: u32,
+    valid: Vec<ValidCase>,
+    invalid: Vec<InvalidCase>,
+    text: Vec<TextCase>,
+    invalid_text: Vec<InvalidTextCase>,
+}
+
+#[derive(norito::JsonDeserialize)]
+struct ValidCase {
+    id: String,
+    kind: String,
+}
+
+#[derive(norito::JsonDeserialize)]
+struct InvalidCase {
+    id: String,
+    input: String,
+    decode_as: String,
+    expected: String,
+}
+
+#[derive(norito::JsonDeserialize)]
+struct TextCase {
+    id: String,
+    kind: String,
+}
+
+#[derive(norito::JsonDeserialize)]
+struct InvalidTextCase {
+    id: String,
+    kind: String,
+    input_source: String,
+    input: Value,
+    expected: String,
+}
+
+fn case_catalog() -> NumericCaseCatalog {
+    let source = fs::read_to_string(CASE_CATALOG_PATH).expect("read numeric V1 case catalog");
+    let catalog =
+        norito::json::from_str(&source).expect("parse numeric V1 case catalog with Norito JSON");
+    validate_case_catalog(&catalog);
+    catalog
+}
+
+fn validate_case_catalog(catalog: &NumericCaseCatalog) {
+    assert_eq!(
+        catalog.version, 1,
+        "unsupported numeric case catalog version"
+    );
+    assert_eq!(catalog.valid.len(), 18, "numeric valid-case count");
+    assert_eq!(catalog.invalid.len(), 28, "numeric invalid-case count");
+    assert_eq!(catalog.text.len(), 2, "numeric text-case count");
+    assert_eq!(catalog.invalid_text.len(), 35, "numeric invalid-text count");
+}
+
 fn object(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
     let mut map = Map::new();
     for (key, value) in entries {
@@ -27,8 +89,8 @@ fn object(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
 }
 
 fn valid(
-    id: &'static str,
-    kind: &'static str,
+    id: &str,
+    kind: &str,
     canonical: String,
     mantissa: String,
     scale: Option<u32>,
@@ -36,8 +98,8 @@ fn valid(
     envelope: Vec<u8>,
 ) -> Value {
     object([
-        ("id", Value::from(id)),
-        ("kind", Value::from(kind)),
+        ("id", Value::from(id.to_owned())),
+        ("kind", Value::from(kind.to_owned())),
         ("canonical", Value::from(canonical)),
         ("mantissa", Value::from(mantissa)),
         ("scale", scale.map_or(Value::Null, Value::from)),
@@ -50,37 +112,26 @@ fn valid(
     ])
 }
 
-fn invalid(
-    id: &'static str,
-    input: &'static str,
-    decode_as: &'static str,
-    expected: &'static str,
-    bytes: Vec<u8>,
-) -> Value {
+fn invalid(id: &str, input: &str, decode_as: &str, expected: &str, bytes: Vec<u8>) -> Value {
     object([
-        ("id", Value::from(id)),
-        ("input", Value::from(input)),
-        ("decode_as", Value::from(decode_as)),
-        ("expected", Value::from(expected)),
+        ("id", Value::from(id.to_owned())),
+        ("input", Value::from(input.to_owned())),
+        ("decode_as", Value::from(decode_as.to_owned())),
+        ("expected", Value::from(expected.to_owned())),
         ("hex", Value::from(hex::encode(bytes))),
     ])
 }
 
-fn invalid_text(
-    id: &'static str,
-    kind: &'static str,
-    input: Value,
-    expected: &'static str,
-) -> Value {
+fn invalid_text(id: &str, kind: &str, input: Value, expected: &str) -> Value {
     object([
-        ("id", Value::from(id)),
-        ("kind", Value::from(kind)),
+        ("id", Value::from(id.to_owned())),
+        ("kind", Value::from(kind.to_owned())),
         ("input", input),
-        ("expected", Value::from(expected)),
+        ("expected", Value::from(expected.to_owned())),
     ])
 }
 
-fn int_vector(id: &'static str, value: BigInt) -> Value {
+fn int_vector(id: &str, value: BigInt) -> Value {
     let frame = IntValueV1::try_new(value.clone())
         .expect("bounded fixture integer")
         .encode_frame()
@@ -97,7 +148,7 @@ fn int_vector(id: &'static str, value: BigInt) -> Value {
     )
 }
 
-fn decimal_vector(id: &'static str, value: Numeric) -> Value {
+fn decimal_vector(id: &str, value: Numeric) -> Value {
     value.validate_decimal().expect("canonical fixture decimal");
     let frame = DecimalValueV1::from_canonical_numeric(value.clone())
         .expect("canonical decimal")
@@ -115,7 +166,7 @@ fn decimal_vector(id: &'static str, value: Numeric) -> Value {
     )
 }
 
-fn quantity_vector(id: &'static str, value: Quantity) -> Value {
+fn quantity_vector(id: &str, value: Quantity) -> Value {
     let frame = QuantityValueV1::new(value.clone())
         .encode_frame()
         .expect("fixture quantity frame");
@@ -216,8 +267,52 @@ fn increment_unsigned_decimal(source: &str) -> String {
     String::from_utf8(digits).expect("decimal digits are UTF-8")
 }
 
+fn valid_case(case: &ValidCase, minimum: &BigInt, maximum: &BigInt) -> Value {
+    match (case.id.as_str(), case.kind.as_str()) {
+        ("int_zero", "int") => int_vector(&case.id, BigInt::zero()),
+        ("int_127", "int") => int_vector(&case.id, BigInt::from_i128(127)),
+        ("int_128", "int") => int_vector(&case.id, BigInt::from_i128(128)),
+        ("int_neg_128", "int") => int_vector(&case.id, BigInt::from_i128(-128)),
+        ("int_neg_129", "int") => int_vector(&case.id, BigInt::from_i128(-129)),
+        ("int_2_pow_63_minus_1", "int") => {
+            int_vector(&case.id, BigInt::from_i128(i128::from(i64::MAX)))
+        }
+        ("int_2_pow_63", "int") => int_vector(&case.id, BigInt::from_i128(1_i128 << 63)),
+        ("int_min", "int") => int_vector(&case.id, minimum.clone()),
+        ("int_max", "int") => int_vector(&case.id, maximum.clone()),
+        ("decimal_zero", "decimal") => decimal_vector(&case.id, Numeric::new(0, 0)),
+        ("decimal_min", "decimal") => decimal_vector(&case.id, Numeric::new(minimum.clone(), 0)),
+        ("decimal_max", "decimal") => decimal_vector(&case.id, Numeric::new(maximum.clone(), 0)),
+        ("decimal_neg_1_25", "decimal") => decimal_vector(&case.id, Numeric::new(-125, 2)),
+        ("decimal_scale_28", "decimal") => {
+            decimal_vector(&case.id, Numeric::new(BigInt::one(), 28))
+        }
+        ("quantity_zero", "quantity") => {
+            quantity_vector(&case.id, "0".parse().expect("zero quantity"))
+        }
+        ("quantity_1_25", "quantity") => {
+            quantity_vector(&case.id, "1.25".parse().expect("quantity"))
+        }
+        ("quantity_max", "quantity") => quantity_vector(
+            &case.id,
+            Quantity::from_canonical_numeric(Numeric::new(maximum.clone(), 0))
+                .expect("maximum is a quantity"),
+        ),
+        ("quantity_scale_28", "quantity") => quantity_vector(
+            &case.id,
+            Quantity::from_canonical_numeric(Numeric::new(BigInt::one(), 28))
+                .expect("positive scale-28 value is a quantity"),
+        ),
+        _ => panic!(
+            "unknown numeric V1 valid case `{}` of kind `{}`",
+            case.id, case.kind
+        ),
+    }
+}
+
 /// Render the deterministic shared JSON fixture.
 pub fn render_fixture() -> String {
+    let catalog = case_catalog();
     let (minimum, maximum) = signed_endpoints();
     let positive_overflow_text = increment_unsigned_decimal(&maximum.to_string());
     let negative_overflow_text = format!(
@@ -230,37 +325,11 @@ pub fn render_fixture() -> String {
         )
     );
     let scale_29_text = format!("0.{}1", "0".repeat(28));
-    let valid_values = vec![
-        int_vector("int_zero", BigInt::zero()),
-        int_vector("int_127", BigInt::from_i128(127)),
-        int_vector("int_128", BigInt::from_i128(128)),
-        int_vector("int_neg_128", BigInt::from_i128(-128)),
-        int_vector("int_neg_129", BigInt::from_i128(-129)),
-        int_vector(
-            "int_2_pow_63_minus_1",
-            BigInt::from_i128(i128::from(i64::MAX)),
-        ),
-        int_vector("int_2_pow_63", BigInt::from_i128(1_i128 << 63)),
-        int_vector("int_min", minimum.clone()),
-        int_vector("int_max", maximum.clone()),
-        decimal_vector("decimal_zero", Numeric::new(0, 0)),
-        decimal_vector("decimal_min", Numeric::new(minimum.clone(), 0)),
-        decimal_vector("decimal_max", Numeric::new(maximum.clone(), 0)),
-        decimal_vector("decimal_neg_1_25", Numeric::new(-125, 2)),
-        decimal_vector("decimal_scale_28", Numeric::new(BigInt::one(), 28)),
-        quantity_vector("quantity_zero", "0".parse().expect("zero quantity")),
-        quantity_vector("quantity_1_25", "1.25".parse().expect("quantity")),
-        quantity_vector(
-            "quantity_max",
-            Quantity::from_canonical_numeric(Numeric::new(maximum.clone(), 0))
-                .expect("maximum is a quantity"),
-        ),
-        quantity_vector(
-            "quantity_scale_28",
-            Quantity::from_canonical_numeric(Numeric::new(BigInt::one(), 28))
-                .expect("positive scale-28 value is a quantity"),
-        ),
-    ];
+    let valid_values = catalog
+        .valid
+        .iter()
+        .map(|case| valid_case(case, &minimum, &maximum))
+        .collect();
 
     let redundant_zero_frame = frame(INT_SCHEMA_HASH_V1, &body(&[0], None));
     let redundant_positive_frame = frame(INT_SCHEMA_HASH_V1, &body(&[1, 0], None));
@@ -327,204 +396,61 @@ pub fn render_fixture() -> String {
     );
     envelope_length_mismatch[3..7].copy_from_slice(&(declared_frame_length - 1).to_be_bytes());
 
-    let invalid_values = vec![
-        invalid(
-            "redundant_zero",
-            "frame",
-            "int",
-            "noncanonical_mantissa",
-            redundant_zero_frame,
-        ),
-        invalid(
-            "redundant_positive_sign",
-            "frame",
-            "int",
-            "noncanonical_mantissa",
-            redundant_positive_frame,
-        ),
-        invalid(
-            "redundant_negative_sign",
-            "frame",
-            "int",
-            "noncanonical_mantissa",
-            redundant_negative_frame,
-        ),
-        invalid(
-            "decimal_zero_nonzero_scale",
-            "frame",
-            "decimal",
-            "noncanonical_decimal",
-            decimal_zero_scale_frame,
-        ),
-        invalid(
-            "decimal_removable_zero",
-            "frame",
-            "decimal",
-            "noncanonical_decimal",
-            decimal_trailing_zero_frame,
-        ),
-        invalid(
-            "decimal_scale_29",
-            "frame",
-            "decimal",
-            "invalid_scale",
-            decimal_scale_29_frame,
-        ),
-        invalid(
-            "negative_quantity",
-            "frame",
-            "quantity",
-            "negative_quantity",
-            negative_quantity_frame,
-        ),
-        invalid(
-            "quantity_zero_nonzero_scale",
-            "frame",
-            "quantity",
-            "noncanonical_decimal",
-            quantity_zero_scale_frame,
-        ),
-        invalid(
-            "quantity_removable_zero",
-            "frame",
-            "quantity",
-            "noncanonical_decimal",
-            quantity_trailing_zero_frame,
-        ),
-        invalid(
-            "positive_mantissa_overflow",
-            "frame",
-            "int",
-            "frame_too_large",
-            positive_overflow_frame,
-        ),
-        invalid(
-            "negative_mantissa_overflow",
-            "frame",
-            "int",
-            "frame_too_large",
-            negative_overflow_frame,
-        ),
-        invalid(
-            "frame_too_short",
-            "frame",
-            "int",
-            "frame_too_short",
-            frame_too_short,
-        ),
-        invalid(
-            "invalid_frame_header",
-            "frame",
-            "int",
-            "invalid_header",
-            invalid_header_frame,
-        ),
-        invalid(
-            "declared_frame_length_mismatch",
-            "frame",
-            "int",
-            "length_mismatch",
-            frame_length_mismatch,
-        ),
-        invalid(
-            "numeric_body_length_mismatch",
-            "frame",
-            "int",
-            "length_mismatch",
-            body_length_mismatch,
-        ),
-        invalid(
-            "wrong_frame_schema",
-            "frame",
-            "int",
-            "schema_mismatch",
-            wrong_schema_frame,
-        ),
-        invalid(
-            "compressed_frame",
-            "frame",
-            "int",
-            "compression_not_allowed",
-            compressed_frame,
-        ),
-        invalid(
-            "layout_flags_frame",
-            "frame",
-            "int",
-            "layout_flags_not_allowed",
-            layout_flags_frame,
-        ),
-        invalid(
-            "bad_frame_checksum",
-            "frame",
-            "int",
-            "checksum_mismatch",
-            bad_crc_frame,
-        ),
-        invalid(
-            "bad_payload_hash",
-            "envelope",
-            "int",
-            "payload_hash_mismatch",
-            bad_hash_envelope,
-        ),
-        invalid(
-            "cross_type_envelope",
-            "envelope",
-            "decimal",
-            "wrong_type",
-            canonical_int_envelope.clone(),
-        ),
-        invalid(
-            "unassigned_pointer_type",
-            "envelope",
-            "int",
-            "unknown_type",
-            envelope(0x0013, 2, &canonical_int_frame),
-        ),
-        invalid(
-            "known_nonnumeric_pointer_precedes_version",
-            "envelope",
-            "int",
-            "wrong_type",
-            envelope(PointerType::AccountId as u16, 2, &canonical_int_frame),
-        ),
-        invalid(
-            "unknown_pointer_type",
-            "envelope",
-            "int",
-            "unknown_type",
-            envelope(0xffff, 1, &canonical_int_frame),
-        ),
-        invalid(
-            "envelope_version_2",
-            "envelope",
-            "int",
-            "invalid_envelope_version",
-            envelope(PointerType::Int as u16, 2, &canonical_int_frame),
-        ),
-        invalid(
-            "oversized_declared_frame",
-            "envelope",
-            "int",
-            "oversized_length",
-            oversized_envelope,
-        ),
-        invalid(
-            "truncated_envelope",
-            "envelope",
-            "int",
-            "truncated_envelope",
-            canonical_int_envelope[..6].to_vec(),
-        ),
-        invalid(
-            "envelope_length_mismatch",
-            "envelope",
-            "int",
-            "truncated_envelope",
-            envelope_length_mismatch,
-        ),
-    ];
+    let invalid_values = catalog
+        .invalid
+        .iter()
+        .map(|case| {
+            assert!(
+                matches!(case.input.as_str(), "frame" | "envelope"),
+                "unknown invalid input kind"
+            );
+            assert!(
+                matches!(case.decode_as.as_str(), "int" | "decimal" | "quantity"),
+                "unknown invalid decode kind"
+            );
+            assert!(!case.expected.is_empty(), "empty invalid outcome");
+            let bytes = match case.id.as_str() {
+                "redundant_zero" => redundant_zero_frame.clone(),
+                "redundant_positive_sign" => redundant_positive_frame.clone(),
+                "redundant_negative_sign" => redundant_negative_frame.clone(),
+                "decimal_zero_nonzero_scale" => decimal_zero_scale_frame.clone(),
+                "decimal_removable_zero" => decimal_trailing_zero_frame.clone(),
+                "decimal_scale_29" => decimal_scale_29_frame.clone(),
+                "negative_quantity" => negative_quantity_frame.clone(),
+                "quantity_zero_nonzero_scale" => quantity_zero_scale_frame.clone(),
+                "quantity_removable_zero" => quantity_trailing_zero_frame.clone(),
+                "positive_mantissa_overflow" => positive_overflow_frame.clone(),
+                "negative_mantissa_overflow" => negative_overflow_frame.clone(),
+                "frame_too_short" => frame_too_short.clone(),
+                "invalid_frame_header" => invalid_header_frame.clone(),
+                "declared_frame_length_mismatch" => frame_length_mismatch.clone(),
+                "numeric_body_length_mismatch" => body_length_mismatch.clone(),
+                "wrong_frame_schema" => wrong_schema_frame.clone(),
+                "compressed_frame" => compressed_frame.clone(),
+                "layout_flags_frame" => layout_flags_frame.clone(),
+                "bad_frame_checksum" => bad_crc_frame.clone(),
+                "bad_payload_hash" => bad_hash_envelope.clone(),
+                "cross_type_envelope" => canonical_int_envelope.clone(),
+                "unassigned_pointer_type" => envelope(0x0013, 2, &canonical_int_frame),
+                "known_nonnumeric_pointer_precedes_version" => {
+                    envelope(PointerType::AccountId as u16, 2, &canonical_int_frame)
+                }
+                "unknown_pointer_type" => envelope(0xffff, 1, &canonical_int_frame),
+                "envelope_version_2" => envelope(PointerType::Int as u16, 2, &canonical_int_frame),
+                "oversized_declared_frame" => oversized_envelope.clone(),
+                "truncated_envelope" => canonical_int_envelope[..6].to_vec(),
+                "envelope_length_mismatch" => envelope_length_mismatch.clone(),
+                other => panic!("unknown numeric V1 invalid case `{other}`"),
+            };
+            invalid(
+                &case.id,
+                &case.input,
+                &case.decode_as,
+                &case.expected,
+                bytes,
+            )
+        })
+        .collect();
 
     let removable_scale_input = format!("1.{}", "0".repeat(29));
     let removable_scale_value = removable_scale_input
@@ -533,205 +459,50 @@ pub fn render_fixture() -> String {
     let removable_quantity_value = removable_scale_input
         .parse::<Quantity>()
         .expect("quantity normalization precedes scale validation");
-    let text_values = vec![
-        object([
-            ("id", Value::from("decimal_removable_scale_29")),
-            ("kind", Value::from("decimal")),
-            ("input", Value::from(removable_scale_input.clone())),
-            ("canonical", Value::from(removable_scale_value.to_string())),
-        ]),
-        object([
-            ("id", Value::from("quantity_removable_scale_29")),
-            ("kind", Value::from("quantity")),
-            ("input", Value::from(removable_scale_input)),
-            (
-                "canonical",
-                Value::from(removable_quantity_value.to_string()),
+    let text_values = catalog
+        .text
+        .iter()
+        .map(|case| match (case.id.as_str(), case.kind.as_str()) {
+            ("decimal_removable_scale_29", "decimal") => object([
+                ("id", Value::from(case.id.clone())),
+                ("kind", Value::from(case.kind.clone())),
+                ("input", Value::from(removable_scale_input.clone())),
+                ("canonical", Value::from(removable_scale_value.to_string())),
+            ]),
+            ("quantity_removable_scale_29", "quantity") => object([
+                ("id", Value::from(case.id.clone())),
+                ("kind", Value::from(case.kind.clone())),
+                ("input", Value::from(removable_scale_input.clone())),
+                (
+                    "canonical",
+                    Value::from(removable_quantity_value.to_string()),
+                ),
+            ]),
+            _ => panic!(
+                "unknown numeric V1 text case `{}` of kind `{}`",
+                case.id, case.kind
             ),
-        ]),
-    ];
-    let invalid_text_values = vec![
-        invalid_text("int_json_number", "int", Value::from(1_u64), "invalid_text"),
-        invalid_text("int_json_boolean", "int", Value::from(true), "invalid_text"),
-        invalid_text("int_leading_zero", "int", Value::from("01"), "invalid_text"),
-        invalid_text("int_plus_sign", "int", Value::from("+1"), "invalid_text"),
-        invalid_text("int_whitespace", "int", Value::from(" 1"), "invalid_text"),
-        invalid_text("int_exponent", "int", Value::from("1e0"), "invalid_text"),
-        invalid_text(
-            "int_negative_zero",
-            "int",
-            Value::from("-0"),
-            "invalid_text",
-        ),
-        invalid_text(
-            "int_positive_overflow",
-            "int",
-            Value::from(positive_overflow_text.clone()),
-            "mantissa_overflow",
-        ),
-        invalid_text(
-            "int_negative_overflow",
-            "int",
-            Value::from(negative_overflow_text.clone()),
-            "mantissa_overflow",
-        ),
-        invalid_text(
-            "decimal_json_number",
-            "decimal",
-            Value::from(1_u64),
-            "invalid_text",
-        ),
-        invalid_text(
-            "decimal_json_boolean",
-            "decimal",
-            Value::from(true),
-            "invalid_text",
-        ),
-        invalid_text(
-            "decimal_leading_zero",
-            "decimal",
-            Value::from("01"),
-            "invalid_text",
-        ),
-        invalid_text(
-            "decimal_plus_sign",
-            "decimal",
-            Value::from("+1"),
-            "invalid_text",
-        ),
-        invalid_text(
-            "decimal_negative_zero",
-            "decimal",
-            Value::from("-0"),
-            "invalid_text",
-        ),
-        invalid_text(
-            "decimal_missing_fraction",
-            "decimal",
-            Value::from("1."),
-            "invalid_text",
-        ),
-        invalid_text(
-            "decimal_exponent",
-            "decimal",
-            Value::from("1e0"),
-            "invalid_text",
-        ),
-        invalid_text(
-            "decimal_whitespace",
-            "decimal",
-            Value::from(" 1"),
-            "invalid_text",
-        ),
-        invalid_text(
-            "decimal_trailing_fractional_zero",
-            "decimal",
-            Value::from("1.0"),
-            "invalid_text",
-        ),
-        invalid_text(
-            "decimal_zero_fraction",
-            "decimal",
-            Value::from("0.0"),
-            "invalid_text",
-        ),
-        invalid_text(
-            "decimal_scale_29",
-            "decimal",
-            Value::from(scale_29_text.clone()),
-            "invalid_scale",
-        ),
-        invalid_text(
-            "decimal_mantissa_overflow",
-            "decimal",
-            Value::from(positive_overflow_text.clone()),
-            "mantissa_overflow",
-        ),
-        invalid_text(
-            "decimal_negative_mantissa_overflow",
-            "decimal",
-            Value::from(negative_overflow_text),
-            "mantissa_overflow",
-        ),
-        invalid_text(
-            "quantity_json_number",
-            "quantity",
-            Value::from(1_u64),
-            "invalid_text",
-        ),
-        invalid_text(
-            "quantity_json_boolean",
-            "quantity",
-            Value::from(true),
-            "invalid_text",
-        ),
-        invalid_text(
-            "quantity_leading_zero",
-            "quantity",
-            Value::from("01"),
-            "invalid_text",
-        ),
-        invalid_text(
-            "quantity_plus_sign",
-            "quantity",
-            Value::from("+1"),
-            "invalid_text",
-        ),
-        invalid_text(
-            "quantity_whitespace",
-            "quantity",
-            Value::from(" 1"),
-            "invalid_text",
-        ),
-        invalid_text(
-            "quantity_negative_zero",
-            "quantity",
-            Value::from("-0"),
-            "invalid_text",
-        ),
-        invalid_text(
-            "quantity_trailing_fractional_zero",
-            "quantity",
-            Value::from("1.0"),
-            "invalid_text",
-        ),
-        invalid_text(
-            "quantity_zero_fraction",
-            "quantity",
-            Value::from("0.0"),
-            "invalid_text",
-        ),
-        invalid_text(
-            "quantity_scale_29",
-            "quantity",
-            Value::from(scale_29_text),
-            "invalid_scale",
-        ),
-        invalid_text(
-            "quantity_mantissa_overflow",
-            "quantity",
-            Value::from(positive_overflow_text),
-            "mantissa_overflow",
-        ),
-        invalid_text(
-            "quantity_exponent",
-            "quantity",
-            Value::from("1e0"),
-            "invalid_text",
-        ),
-        invalid_text(
-            "quantity_not_a_number",
-            "quantity",
-            Value::from("NaN"),
-            "invalid_text",
-        ),
-        invalid_text(
-            "quantity_negative",
-            "quantity",
-            Value::from("-1"),
-            "negative_quantity",
-        ),
-    ];
+        })
+        .collect();
+    let invalid_text_values = catalog
+        .invalid_text
+        .iter()
+        .map(|case| {
+            assert!(
+                matches!(case.kind.as_str(), "int" | "decimal" | "quantity"),
+                "unknown invalid-text kind"
+            );
+            assert!(!case.expected.is_empty(), "empty invalid-text outcome");
+            let input = match case.input_source.as_str() {
+                "literal" => case.input.clone(),
+                "positive_overflow" => Value::from(positive_overflow_text.clone()),
+                "negative_overflow" => Value::from(negative_overflow_text.clone()),
+                "scale_29" => Value::from(scale_29_text.clone()),
+                other => panic!("unknown numeric V1 text input source `{other}`"),
+            };
+            invalid_text(&case.id, &case.kind, input, &case.expected)
+        })
+        .collect();
 
     let document = object([
         ("format", Value::from("iroha.numeric.v1")),

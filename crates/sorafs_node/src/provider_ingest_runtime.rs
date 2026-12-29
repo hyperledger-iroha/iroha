@@ -2805,6 +2805,7 @@ mod tests {
 
     const LOCAL_PROVIDER: [u8; 32] = [0x11; 32];
     const SOURCE_PROVIDER: [u8; 32] = [0x22; 32];
+    const SECONDARY_SOURCE_PROVIDER: [u8; 32] = [0x33; 32];
 
     fn account(seed: u8) -> AccountId {
         let key = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).expect("key");
@@ -2994,6 +2995,15 @@ mod tests {
         }
     }
 
+    fn advance_page_to_height_nine(page: &mut ProviderIngestFinalizedAssignmentPageV1) {
+        page.finalized_cursor = cursor(9);
+        page.finalized_block_time_ms = 9_000;
+        page.rows[0].pin.finalized_cursor = PinManifestFinalizedCursorV1 {
+            height: 9,
+            block_hash: cursor(9).block_hash,
+        };
+    }
+
     fn outbox_policy() -> ProviderIngestOutboxPolicyV1 {
         ProviderIngestOutboxPolicyV1 {
             max_active_entries: 32,
@@ -3163,6 +3173,62 @@ mod tests {
         })
     }
 
+    #[derive(Clone, Copy)]
+    enum TestSourceMode {
+        FetchUnavailable,
+        NotReady,
+        ContentRejected,
+        Success(u8),
+        IdentityDrift(u8),
+    }
+
+    fn standard_provider_source(
+        provider_id: [u8; 32],
+        mode: TestSourceMode,
+        calls: &Arc<Mutex<Vec<[u8; 32]>>>,
+    ) -> Arc<TestProviderSource> {
+        let runtime_handle = if provider_id == SOURCE_PROVIDER {
+            "https-pinned:provider-a"
+        } else {
+            "https-pinned:provider-b"
+        };
+        let readiness = if matches!(mode, TestSourceMode::NotReady) {
+            Err(ProviderIngestSourceFetchErrorV1::Unavailable)
+        } else {
+            Ok(())
+        };
+        let (result, drift_after_fetch) = match mode {
+            TestSourceMode::FetchUnavailable | TestSourceMode::NotReady => {
+                (Err(ProviderIngestSourceFetchErrorV1::Unavailable), false)
+            }
+            TestSourceMode::ContentRejected => (
+                Err(ProviderIngestSourceFetchErrorV1::ContentRejected),
+                false,
+            ),
+            TestSourceMode::Success(byte) => (Ok(vec![byte]), false),
+            TestSourceMode::IdentityDrift(byte) => (Ok(vec![byte]), true),
+        };
+        test_provider_source(
+            provider_id,
+            runtime_handle,
+            readiness,
+            result,
+            drift_after_fetch,
+            Arc::clone(calls),
+        )
+    }
+
+    fn standard_source_pair(
+        first: TestSourceMode,
+        second: TestSourceMode,
+        calls: &Arc<Mutex<Vec<[u8; 32]>>>,
+    ) -> (Arc<TestProviderSource>, Arc<TestProviderSource>) {
+        (
+            standard_provider_source(SOURCE_PROVIDER, first, calls),
+            standard_provider_source(SECONDARY_SOURCE_PROVIDER, second, calls),
+        )
+    }
+
     fn test_source_binding(
         provider_id: [u8; 32],
         runtime_handle: impl Into<String>,
@@ -3215,6 +3281,10 @@ mod tests {
         }
     }
 
+    fn canonical_source_request() -> ProviderIngestSourceRequestV1 {
+        test_source_request(vec![SOURCE_PROVIDER, SECONDARY_SOURCE_PROVIDER])
+    }
+
     #[test]
     fn authenticated_source_qualification_rejects_unsupported_or_zero_pins() {
         let valid = ProviderIngestSourceQualificationV1::new(1, [0x22; 32]);
@@ -3244,14 +3314,8 @@ mod tests {
     #[test]
     fn authenticated_source_pool_rejects_incomplete_duplicate_and_test_marked_inventory() {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let source_a = test_provider_source(
-            [0x22; 32],
-            "https-pinned:provider-a",
-            Ok(()),
-            Err(ProviderIngestSourceFetchErrorV1::Unavailable),
-            false,
-            Arc::clone(&calls),
-        );
+        let source_a =
+            standard_provider_source(SOURCE_PROVIDER, TestSourceMode::FetchUnavailable, &calls);
         assert_eq!(
             test_source_pool(vec![Arc::clone(&source_a)]).unwrap_err(),
             ProviderIngestAuthenticatedSourcePoolErrorV1::InvalidSourceCount
@@ -3313,21 +3377,10 @@ mod tests {
     #[test]
     fn authenticated_source_pool_requires_independent_valid_qualification_pins() {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let source_a = test_provider_source(
-            [0x22; 32],
-            "https-pinned:provider-a",
-            Ok(()),
-            Err(ProviderIngestSourceFetchErrorV1::Unavailable),
-            false,
-            Arc::clone(&calls),
-        );
-        let source_b = test_provider_source(
-            [0x33; 32],
-            "https-pinned:provider-b",
-            Ok(()),
-            Err(ProviderIngestSourceFetchErrorV1::Unavailable),
-            false,
-            calls,
+        let (source_a, source_b) = standard_source_pair(
+            TestSourceMode::FetchUnavailable,
+            TestSourceMode::FetchUnavailable,
+            &calls,
         );
 
         for invalid_pool_qualification in [
@@ -3399,21 +3452,10 @@ mod tests {
     #[test]
     fn authenticated_source_pool_rejects_qualification_drift_at_readiness() {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let source_a = test_provider_source(
-            [0x22; 32],
-            "https-pinned:provider-a",
-            Ok(()),
-            Err(ProviderIngestSourceFetchErrorV1::Unavailable),
-            false,
-            Arc::clone(&calls),
-        );
-        let source_b = test_provider_source(
-            [0x33; 32],
-            "https-pinned:provider-b",
-            Ok(()),
-            Err(ProviderIngestSourceFetchErrorV1::Unavailable),
-            false,
-            Arc::clone(&calls),
+        let (source_a, source_b) = standard_source_pair(
+            TestSourceMode::FetchUnavailable,
+            TestSourceMode::FetchUnavailable,
+            &calls,
         );
         let pool = test_source_pool(vec![Arc::clone(&source_a), source_b]).unwrap();
         *source_a.qualification.lock().unwrap() =
@@ -3429,21 +3471,10 @@ mod tests {
     #[test]
     fn authenticated_source_pool_is_ready_when_one_qualified_source_is_available() {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let source_a = test_provider_source(
-            [0x22; 32],
-            "https-pinned:provider-a",
-            Err(ProviderIngestSourceFetchErrorV1::Unavailable),
-            Err(ProviderIngestSourceFetchErrorV1::Unavailable),
-            false,
-            Arc::clone(&calls),
-        );
-        let source_b = test_provider_source(
-            [0x33; 32],
-            "https-pinned:provider-b",
-            Ok(()),
-            Err(ProviderIngestSourceFetchErrorV1::Unavailable),
-            false,
-            calls,
+        let (source_a, source_b) = standard_source_pair(
+            TestSourceMode::NotReady,
+            TestSourceMode::FetchUnavailable,
+            &calls,
         );
         let pool = test_source_pool(vec![source_a, source_b]).unwrap();
 
@@ -3453,21 +3484,10 @@ mod tests {
     #[tokio::test]
     async fn authenticated_source_pool_fails_over_in_canonical_provider_order() {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let source_a = test_provider_source(
-            [0x22; 32],
-            "https-pinned:provider-a",
-            Ok(()),
-            Err(ProviderIngestSourceFetchErrorV1::Unavailable),
-            false,
-            Arc::clone(&calls),
-        );
-        let source_b = test_provider_source(
-            [0x33; 32],
-            "https-pinned:provider-b",
-            Ok(()),
-            Ok(vec![0xA5]),
-            false,
-            Arc::clone(&calls),
+        let (source_a, source_b) = standard_source_pair(
+            TestSourceMode::FetchUnavailable,
+            TestSourceMode::Success(0xA5),
+            &calls,
         );
         let pool = test_source_pool(vec![source_a, source_b]).unwrap();
 
@@ -3475,40 +3495,21 @@ mod tests {
         assert_eq!(pool.source_provider_ids(), &[[0x22; 32], [0x33; 32]]);
         assert_eq!(pool.max_sources_per_fetch(), 4);
         assert!(pool.check_readiness().is_ok());
-        assert_eq!(
-            pool.fetch(test_source_request(vec![[0x22; 32], [0x33; 32]]))
-                .await,
-            Ok(vec![0xA5])
-        );
+        assert_eq!(pool.fetch(canonical_source_request()).await, Ok(vec![0xA5]));
         assert_eq!(*calls.lock().unwrap(), vec![[0x22; 32], [0x33; 32]]);
     }
 
     #[tokio::test]
     async fn authenticated_source_pool_fails_over_after_content_rejection() {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let source_a = test_provider_source(
-            [0x22; 32],
-            "https-pinned:provider-a",
-            Ok(()),
-            Err(ProviderIngestSourceFetchErrorV1::ContentRejected),
-            false,
-            Arc::clone(&calls),
-        );
-        let source_b = test_provider_source(
-            [0x33; 32],
-            "https-pinned:provider-b",
-            Ok(()),
-            Ok(vec![0xA5]),
-            false,
-            Arc::clone(&calls),
+        let (source_a, source_b) = standard_source_pair(
+            TestSourceMode::ContentRejected,
+            TestSourceMode::Success(0xA5),
+            &calls,
         );
         let pool = test_source_pool(vec![source_a, source_b]).unwrap();
 
-        assert_eq!(
-            pool.fetch(test_source_request(vec![[0x22; 32], [0x33; 32]]))
-                .await,
-            Ok(vec![0xA5])
-        );
+        assert_eq!(pool.fetch(canonical_source_request()).await, Ok(vec![0xA5]));
         assert_eq!(*calls.lock().unwrap(), vec![[0x22; 32], [0x33; 32]]);
     }
 
@@ -3520,21 +3521,10 @@ mod tests {
             vec![LOCAL_PROVIDER, [0x22; 32]],
         ] {
             let calls = Arc::new(Mutex::new(Vec::new()));
-            let source_a = test_provider_source(
-                [0x22; 32],
-                "https-pinned:provider-a",
-                Ok(()),
-                Err(ProviderIngestSourceFetchErrorV1::Unavailable),
-                false,
-                Arc::clone(&calls),
-            );
-            let source_b = test_provider_source(
-                [0x33; 32],
-                "https-pinned:provider-b",
-                Ok(()),
-                Err(ProviderIngestSourceFetchErrorV1::Unavailable),
-                false,
-                Arc::clone(&calls),
+            let (source_a, source_b) = standard_source_pair(
+                TestSourceMode::FetchUnavailable,
+                TestSourceMode::FetchUnavailable,
+                &calls,
             );
             let pool = test_source_pool(vec![source_a, source_b]).unwrap();
 
@@ -3549,27 +3539,15 @@ mod tests {
     #[tokio::test]
     async fn authenticated_source_pool_does_not_mask_identity_drift_with_later_success() {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let source_a = test_provider_source(
-            [0x22; 32],
-            "https-pinned:provider-a",
-            Ok(()),
-            Ok(vec![0xA5]),
-            true,
-            Arc::clone(&calls),
-        );
-        let source_b = test_provider_source(
-            [0x33; 32],
-            "https-pinned:provider-b",
-            Ok(()),
-            Ok(vec![0xB6]),
-            false,
-            Arc::clone(&calls),
+        let (source_a, source_b) = standard_source_pair(
+            TestSourceMode::IdentityDrift(0xA5),
+            TestSourceMode::Success(0xB6),
+            &calls,
         );
         let pool = test_source_pool(vec![source_a, source_b]).unwrap();
 
         assert_eq!(
-            pool.fetch(test_source_request(vec![[0x22; 32], [0x33; 32]]))
-                .await,
+            pool.fetch(canonical_source_request()).await,
             Err(ProviderIngestSourceFetchErrorV1::Rejected)
         );
         assert_eq!(*calls.lock().unwrap(), vec![[0x22; 32]]);
@@ -3578,29 +3556,17 @@ mod tests {
     #[tokio::test]
     async fn authenticated_source_pool_does_not_mask_qualification_drift_with_later_success() {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let source_a = test_provider_source(
-            [0x22; 32],
-            "https-pinned:provider-a",
-            Ok(()),
-            Ok(vec![0xA5]),
-            false,
-            Arc::clone(&calls),
+        let (source_a, source_b) = standard_source_pair(
+            TestSourceMode::Success(0xA5),
+            TestSourceMode::Success(0xB6),
+            &calls,
         );
         *source_a.qualification_after_fetch.lock().unwrap() =
             Some(ProviderIngestSourceQualificationV1::new(2, [0x22; 32]));
-        let source_b = test_provider_source(
-            [0x33; 32],
-            "https-pinned:provider-b",
-            Ok(()),
-            Ok(vec![0xB6]),
-            false,
-            Arc::clone(&calls),
-        );
         let pool = test_source_pool(vec![source_a, source_b]).unwrap();
 
         assert_eq!(
-            pool.fetch(test_source_request(vec![[0x22; 32], [0x33; 32]]))
-                .await,
+            pool.fetch(canonical_source_request()).await,
             Err(ProviderIngestSourceFetchErrorV1::Rejected)
         );
         assert_eq!(*calls.lock().unwrap(), vec![[0x22; 32]]);
@@ -3881,19 +3847,48 @@ mod tests {
         TestClock,
     >;
 
+    #[derive(Clone, Copy)]
+    enum TestRuntimeCase {
+        Existing,
+        Missing,
+        ContentRejected,
+        SourceRejected,
+        Ambiguous,
+        SlowFetch,
+        WrongSigner,
+    }
+
     fn test_runtime(
         row: ProviderIngestFinalizedAssignmentV1,
-        existing: bool,
-        fetch_result: Result<Vec<u8>, ProviderIngestSourceFetchErrorV1>,
-        fetch_delay_ms: u64,
-        disposition: ProviderIngestIngressDispositionV1,
-        wrong_signer: bool,
+        case: TestRuntimeCase,
     ) -> (
         TestRuntime,
         Arc<TestLedger>,
         Arc<TestFetch>,
         Arc<TestIngress>,
     ) {
+        let existing = matches!(
+            case,
+            TestRuntimeCase::Existing | TestRuntimeCase::Ambiguous | TestRuntimeCase::WrongSigner
+        );
+        let fetch_result = match case {
+            TestRuntimeCase::ContentRejected => {
+                Err(ProviderIngestSourceFetchErrorV1::ContentRejected)
+            }
+            TestRuntimeCase::SourceRejected => Err(ProviderIngestSourceFetchErrorV1::Rejected),
+            _ => Ok(vec![0xA5]),
+        };
+        let fetch_delay_ms = if matches!(case, TestRuntimeCase::SlowFetch) {
+            45
+        } else {
+            0
+        };
+        let disposition = if matches!(case, TestRuntimeCase::Ambiguous) {
+            ProviderIngestIngressDispositionV1::Ambiguous
+        } else {
+            ProviderIngestIngressDispositionV1::Submitted
+        };
+        let wrong_signer = matches!(case, TestRuntimeCase::WrongSigner);
         let page = fixture_page(row.clone());
         let finalized_cursor = page.finalized_cursor;
         let ledger = Arc::new(TestLedger {
@@ -3943,6 +3938,35 @@ mod tests {
         )
         .expect("runtime");
         (runtime, ledger, fetch, ingress)
+    }
+
+    fn restart_runtime(runtime: &TestRuntime) -> TestRuntime {
+        ProviderIngestRuntimeV1::new(
+            runtime.provider_id,
+            runtime.chain_id.clone(),
+            runtime.claim_owner,
+            runtime.policy,
+            runtime.outbox.clone(),
+            runtime.ledger.clone(),
+            runtime.fetch.clone(),
+            runtime.storage.clone(),
+            runtime.payload_builder.clone(),
+            runtime.signer_resolver.clone(),
+            runtime.ingress.clone(),
+            runtime.clock.clone(),
+        )
+        .expect("restart runtime")
+    }
+
+    fn assert_submitted_after_observation(runtime: &TestRuntime, ingress: &TestIngress) {
+        assert_eq!(ingress.observe_calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            runtime.outbox.status(ingress.job_id).unwrap().state,
+            ProviderIngestDeliveryStateV1::LocalStored {
+                completion: ProviderIngestCompletionStateV1::Submitted { .. },
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -4025,33 +4049,12 @@ mod tests {
     #[tokio::test]
     async fn runtime_recovers_durable_finalized_high_water_before_scanning() {
         let row = fixture_row(0x2F);
-        let (runtime, _, _, _) = test_runtime(
-            row,
-            true,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (runtime, _, _, _) = test_runtime(row, TestRuntimeCase::Existing);
         runtime
             .outbox
             .observe_finalized_snapshot(cursor(9), 9_000)
             .expect("persist later cursor");
-        let mut restarted = ProviderIngestRuntimeV1::new(
-            runtime.provider_id,
-            runtime.chain_id.clone(),
-            runtime.claim_owner,
-            runtime.policy,
-            runtime.outbox.clone(),
-            runtime.ledger.clone(),
-            runtime.fetch.clone(),
-            runtime.storage.clone(),
-            runtime.payload_builder.clone(),
-            runtime.signer_resolver.clone(),
-            runtime.ingress.clone(),
-            runtime.clock.clone(),
-        )
-        .expect("restart runtime");
+        let mut restarted = restart_runtime(&runtime);
         assert_eq!(restarted.last_finalized_cursor, Some(cursor(9)));
         assert!(matches!(
             restarted.tick().await,
@@ -4066,34 +4069,13 @@ mod tests {
     #[tokio::test]
     async fn finalized_block_time_equivocation_is_rejected_after_restart() {
         let row = fixture_row(0x44);
-        let (runtime, ledger, _, _) = test_runtime(
-            row,
-            true,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (runtime, ledger, _, _) = test_runtime(row, TestRuntimeCase::Existing);
         runtime
             .outbox
             .observe_finalized_snapshot(cursor(8), 8_000)
             .expect("persist finalized snapshot");
         ledger.page.lock().unwrap().finalized_block_time_ms = 8_001;
-        let mut restarted = ProviderIngestRuntimeV1::new(
-            runtime.provider_id,
-            runtime.chain_id.clone(),
-            runtime.claim_owner,
-            runtime.policy,
-            runtime.outbox.clone(),
-            runtime.ledger.clone(),
-            runtime.fetch.clone(),
-            runtime.storage.clone(),
-            runtime.payload_builder.clone(),
-            runtime.signer_resolver.clone(),
-            runtime.ingress.clone(),
-            runtime.clock.clone(),
-        )
-        .expect("restart runtime");
+        let mut restarted = restart_runtime(&runtime);
         assert!(matches!(
             restarted.tick().await,
             Err(ProviderIngestRuntimeErrorV1::Outbox(
@@ -4109,14 +4091,7 @@ mod tests {
     #[tokio::test]
     async fn local_existing_path_skips_network_and_preflights_before_ambiguity() {
         let row = fixture_row(0x32);
-        let (mut runtime, _, fetch, ingress) = test_runtime(
-            row,
-            true,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (mut runtime, _, fetch, ingress) = test_runtime(row, TestRuntimeCase::Existing);
         let outcome = runtime.tick().await.expect("tick");
         assert_eq!(outcome.manifests_stored, 1);
         assert_eq!(outcome.completions_signed, 1);
@@ -4138,14 +4113,7 @@ mod tests {
     #[tokio::test]
     async fn corrupt_authenticated_source_is_retryable_not_a_permanent_dead_letter() {
         let row = fixture_row(0x33);
-        let (mut runtime, _, fetch, ingress) = test_runtime(
-            row,
-            false,
-            Err(ProviderIngestSourceFetchErrorV1::ContentRejected),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (mut runtime, _, fetch, ingress) = test_runtime(row, TestRuntimeCase::ContentRejected);
         runtime.tick().await.expect("tick");
         assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
         assert!(matches!(
@@ -4160,14 +4128,7 @@ mod tests {
     #[tokio::test]
     async fn authenticated_source_binding_rejection_is_terminal_for_the_tick() {
         let row = fixture_row(0x34);
-        let (mut runtime, _, fetch, ingress) = test_runtime(
-            row,
-            false,
-            Err(ProviderIngestSourceFetchErrorV1::Rejected),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (mut runtime, _, fetch, ingress) = test_runtime(row, TestRuntimeCase::SourceRejected);
 
         assert!(matches!(
             runtime.tick().await,
@@ -4187,14 +4148,8 @@ mod tests {
     async fn ineligible_early_source_does_not_consume_fair_work_budget() {
         let first = fixture_row(0x10);
         let second = fixture_row(0x20);
-        let (mut runtime, ledger, fetch, _) = test_runtime(
-            first.clone(),
-            false,
-            Err(ProviderIngestSourceFetchErrorV1::ContentRejected),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (mut runtime, ledger, fetch, _) =
+            test_runtime(first.clone(), TestRuntimeCase::ContentRejected);
         ledger.page.lock().unwrap().rows = vec![first.clone(), second.clone()];
         let first_authorization =
             validate_assignment(&first, cursor(8), LOCAL_PROVIDER, runtime_policy())
@@ -4244,14 +4199,7 @@ mod tests {
     #[tokio::test]
     async fn slow_fetch_renews_the_source_lease_until_atomic_storage_finishes() {
         let row = fixture_row(0x34);
-        let (mut runtime, _, fetch, ingress) = test_runtime(
-            row,
-            false,
-            Ok(vec![0xA5]),
-            45,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (mut runtime, _, fetch, ingress) = test_runtime(row, TestRuntimeCase::SlowFetch);
         runtime.tick().await.expect("renewed tick");
         assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
         assert!(matches!(
@@ -4263,14 +4211,7 @@ mod tests {
     #[tokio::test]
     async fn semantic_completion_from_another_replica_wins_over_ambiguous_local_hash() {
         let row = fixture_row(0x35);
-        let (mut runtime, ledger, _, ingress) = test_runtime(
-            row,
-            true,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Ambiguous,
-            false,
-        );
+        let (mut runtime, ledger, _, ingress) = test_runtime(row, TestRuntimeCase::Ambiguous);
         runtime.tick().await.expect("first tick");
         assert!(matches!(
             runtime.outbox.status(ingress.job_id).unwrap().state,
@@ -4282,12 +4223,7 @@ mod tests {
 
         {
             let mut page = ledger.page.lock().unwrap();
-            page.finalized_cursor = cursor(9);
-            page.finalized_block_time_ms = 9_000;
-            page.rows[0].pin.finalized_cursor = PinManifestFinalizedCursorV1 {
-                height: 9,
-                block_hash: cursor(9).block_hash,
-            };
+            advance_page_to_height_nine(&mut page);
             page.rows[0]
                 .order
                 .provider_completions
@@ -4333,14 +4269,7 @@ mod tests {
             block_hash: cursor(9).block_hash,
         };
         completed.completion_epoch = Some(9);
-        let (mut runtime, _, fetch, ingress) = test_runtime(
-            completed,
-            false,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (mut runtime, _, fetch, ingress) = test_runtime(completed, TestRuntimeCase::Missing);
         for seed in 0x40_u8..=0x5F {
             let pending = fixture_row(seed);
             let authorization =
@@ -4376,14 +4305,7 @@ mod tests {
     #[tokio::test]
     async fn preflight_rejection_resigns_without_entering_ambiguous_state() {
         let row = fixture_row(0x39);
-        let (mut runtime, _, _, ingress) = test_runtime(
-            row,
-            true,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (mut runtime, _, _, ingress) = test_runtime(row, TestRuntimeCase::Existing);
         *ingress.prepare_error.lock().unwrap() =
             Some(ProviderIngestIngressPrepareErrorV1::Rejected);
         runtime.tick().await.expect("preflight rejection");
@@ -4403,14 +4325,8 @@ mod tests {
     #[tokio::test]
     async fn payload_and_preflight_failures_are_durably_backed_off() {
         let payload_row = fixture_row(0x3B);
-        let (mut payload_runtime, _, _, payload_ingress) = test_runtime(
-            payload_row,
-            true,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (mut payload_runtime, _, _, payload_ingress) =
+            test_runtime(payload_row, TestRuntimeCase::Existing);
         payload_runtime.tick().await.expect("payload failure tick");
         assert!(matches!(
             payload_runtime
@@ -4443,14 +4359,8 @@ mod tests {
         ));
 
         let ingress_row = fixture_row(0x3C);
-        let (mut ingress_runtime, _, _, ingress) = test_runtime(
-            ingress_row,
-            true,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (mut ingress_runtime, _, _, ingress) =
+            test_runtime(ingress_row, TestRuntimeCase::Existing);
         *ingress.prepare_error.lock().unwrap() =
             Some(ProviderIngestIngressPrepareErrorV1::Unavailable);
         ingress_runtime.tick().await.expect("ingress unavailable");
@@ -4477,25 +4387,13 @@ mod tests {
     #[tokio::test]
     async fn ambiguous_unknown_retries_only_after_a_later_finalized_cursor() {
         let row = fixture_row(0x3A);
-        let (mut runtime, ledger, _, ingress) = test_runtime(
-            row,
-            true,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Ambiguous,
-            false,
-        );
+        let (mut runtime, ledger, _, ingress) = test_runtime(row, TestRuntimeCase::Ambiguous);
         runtime.tick().await.expect("ambiguous submit");
         *ingress.observation.lock().unwrap() = ProviderIngestTransactionObservationV1::Unknown;
 
         {
             let mut page = ledger.page.lock().unwrap();
-            page.finalized_cursor = cursor(9);
-            page.finalized_block_time_ms = 9_000;
-            page.rows[0].pin.finalized_cursor = PinManifestFinalizedCursorV1 {
-                height: 9,
-                block_hash: cursor(9).block_hash,
-            };
+            advance_page_to_height_nine(&mut page);
             page.rows[0].completion_epoch = Some(9);
         }
 
@@ -4515,26 +4413,14 @@ mod tests {
     #[tokio::test]
     async fn committed_hash_outcome_never_substitutes_for_semantic_completion() {
         let row = fixture_row(0x3D);
-        let (mut runtime, ledger, _, ingress) = test_runtime(
-            row,
-            true,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (mut runtime, ledger, _, ingress) = test_runtime(row, TestRuntimeCase::Existing);
         runtime.tick().await.expect("submitted transaction");
 
         *ingress.observation.lock().unwrap() =
             ProviderIngestTransactionObservationV1::CommittedSuccess;
         {
             let mut page = ledger.page.lock().unwrap();
-            page.finalized_cursor = cursor(9);
-            page.finalized_block_time_ms = 9_000;
-            page.rows[0].pin.finalized_cursor = PinManifestFinalizedCursorV1 {
-                height: 9,
-                block_hash: cursor(9).block_hash,
-            };
+            advance_page_to_height_nine(&mut page);
             page.rows[0].completion_epoch = Some(9);
         }
 
@@ -4569,26 +4455,14 @@ mod tests {
     #[tokio::test]
     async fn owner_rotation_reconciles_exposed_transaction_before_authority_change() {
         let row = fixture_row(0x3F);
-        let (mut runtime, ledger, _, ingress) = test_runtime(
-            row,
-            true,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (mut runtime, ledger, _, ingress) = test_runtime(row, TestRuntimeCase::Existing);
         runtime.tick().await.expect("submitted transaction");
 
         *ingress.observation.lock().unwrap() =
             ProviderIngestTransactionObservationV1::CommittedSuccess;
         {
             let mut page = ledger.page.lock().unwrap();
-            page.finalized_cursor = cursor(9);
-            page.finalized_block_time_ms = 9_000;
-            page.rows[0].pin.finalized_cursor = PinManifestFinalizedCursorV1 {
-                height: 9,
-                block_hash: cursor(9).block_hash,
-            };
+            advance_page_to_height_nine(&mut page);
             page.rows[0].provider_owner = Some(account(9));
             page.rows[0].completion_authority = Some(ProviderIngestCompletionAuthorityV1::new(
                 account(9),
@@ -4598,27 +4472,13 @@ mod tests {
         }
 
         runtime.tick().await.expect("owner rotation");
-        assert_eq!(ingress.observe_calls.load(Ordering::SeqCst), 1);
-        assert!(matches!(
-            runtime.outbox.status(ingress.job_id).unwrap().state,
-            ProviderIngestDeliveryStateV1::LocalStored {
-                completion: ProviderIngestCompletionStateV1::Submitted { .. },
-                ..
-            }
-        ));
+        assert_submitted_after_observation(&runtime, &ingress);
     }
 
     #[tokio::test]
     async fn signer_policy_rotation_reconciles_exposed_transaction_before_authority_change() {
         let row = fixture_row(0x41);
-        let (mut runtime, ledger, _, ingress) = test_runtime(
-            row,
-            true,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (mut runtime, ledger, _, ingress) = test_runtime(row, TestRuntimeCase::Existing);
         runtime.tick().await.expect("submitted transaction");
 
         *ingress.observation.lock().unwrap() =
@@ -4629,76 +4489,38 @@ mod tests {
             .store(2, Ordering::SeqCst);
         {
             let mut page = ledger.page.lock().unwrap();
-            page.finalized_cursor = cursor(9);
-            page.finalized_block_time_ms = 9_000;
-            page.rows[0].pin.finalized_cursor = PinManifestFinalizedCursorV1 {
-                height: 9,
-                block_hash: cursor(9).block_hash,
-            };
+            advance_page_to_height_nine(&mut page);
             page.rows[0].completion_epoch = Some(9);
         }
 
         runtime.tick().await.expect("signer policy rotation");
-        assert_eq!(ingress.observe_calls.load(Ordering::SeqCst), 1);
-        assert!(matches!(
-            runtime.outbox.status(ingress.job_id).unwrap().state,
-            ProviderIngestDeliveryStateV1::LocalStored {
-                completion: ProviderIngestCompletionStateV1::Submitted { .. },
-                ..
-            }
-        ));
+        assert_submitted_after_observation(&runtime, &ingress);
     }
 
     #[tokio::test]
     async fn owner_removal_reconciles_exposed_transaction_before_authority_change() {
         let row = fixture_row(0x40);
-        let (mut runtime, ledger, _, ingress) = test_runtime(
-            row,
-            true,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (mut runtime, ledger, _, ingress) = test_runtime(row, TestRuntimeCase::Existing);
         runtime.tick().await.expect("submitted transaction");
 
         *ingress.observation.lock().unwrap() =
             ProviderIngestTransactionObservationV1::CommittedSuccess;
         {
             let mut page = ledger.page.lock().unwrap();
-            page.finalized_cursor = cursor(9);
-            page.finalized_block_time_ms = 9_000;
-            page.rows[0].pin.finalized_cursor = PinManifestFinalizedCursorV1 {
-                height: 9,
-                block_hash: cursor(9).block_hash,
-            };
+            advance_page_to_height_nine(&mut page);
             page.rows[0].provider_owner = None;
             page.rows[0].completion_authority = None;
             page.rows[0].completion_epoch = None;
         }
 
         runtime.tick().await.expect("owner removal");
-        assert_eq!(ingress.observe_calls.load(Ordering::SeqCst), 1);
-        assert!(matches!(
-            runtime.outbox.status(ingress.job_id).unwrap().state,
-            ProviderIngestDeliveryStateV1::LocalStored {
-                completion: ProviderIngestCompletionStateV1::Submitted { .. },
-                ..
-            }
-        ));
+        assert_submitted_after_observation(&runtime, &ingress);
     }
 
     #[tokio::test]
     async fn owner_rotation_invalidates_never_exposed_signed_bytes_without_preflight() {
         let row = fixture_row(0x42);
-        let (mut runtime, ledger, _, ingress) = test_runtime(
-            row,
-            true,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (mut runtime, ledger, _, ingress) = test_runtime(row, TestRuntimeCase::Existing);
         *ingress.prepare_error.lock().unwrap() =
             Some(ProviderIngestIngressPrepareErrorV1::Unavailable);
         let first = runtime
@@ -4720,12 +4542,7 @@ mod tests {
 
         {
             let mut page = ledger.page.lock().unwrap();
-            page.finalized_cursor = cursor(9);
-            page.finalized_block_time_ms = 9_000;
-            page.rows[0].pin.finalized_cursor = PinManifestFinalizedCursorV1 {
-                height: 9,
-                block_hash: cursor(9).block_hash,
-            };
+            advance_page_to_height_nine(&mut page);
             page.rows[0].provider_owner = Some(account(9));
             page.rows[0].completion_authority = Some(ProviderIngestCompletionAuthorityV1::new(
                 account(9),
@@ -4752,14 +4569,7 @@ mod tests {
     #[tokio::test]
     async fn signer_policy_rotation_invalidates_never_exposed_signed_bytes_without_preflight() {
         let row = fixture_row(0x43);
-        let (mut runtime, ledger, _, ingress) = test_runtime(
-            row,
-            true,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (mut runtime, ledger, _, ingress) = test_runtime(row, TestRuntimeCase::Existing);
         *ingress.prepare_error.lock().unwrap() =
             Some(ProviderIngestIngressPrepareErrorV1::Unavailable);
         runtime
@@ -4772,12 +4582,7 @@ mod tests {
             .store(2, Ordering::SeqCst);
         {
             let mut page = ledger.page.lock().unwrap();
-            page.finalized_cursor = cursor(9);
-            page.finalized_block_time_ms = 9_000;
-            page.rows[0].pin.finalized_cursor = PinManifestFinalizedCursorV1 {
-                height: 9,
-                block_hash: cursor(9).block_hash,
-            };
+            advance_page_to_height_nine(&mut page);
             page.rows[0].completion_epoch = Some(9);
         }
 
@@ -4802,14 +4607,7 @@ mod tests {
     #[tokio::test]
     async fn policy_rotation_after_durable_begin_never_reaches_ingress_exposure() {
         let row = fixture_row(0x44);
-        let (mut runtime, _, _, ingress) = test_runtime(
-            row,
-            true,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (mut runtime, _, _, ingress) = test_runtime(row, TestRuntimeCase::Existing);
         *ingress.prepare_error.lock().unwrap() =
             Some(ProviderIngestIngressPrepareErrorV1::Unavailable);
         let first = runtime
@@ -4870,14 +4668,7 @@ mod tests {
     #[tokio::test]
     async fn mutating_storage_soft_timeout_awaits_late_success_without_retry() {
         let row = fixture_row(0x3E);
-        let (mut runtime, _, fetch, ingress) = test_runtime(
-            row,
-            false,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (mut runtime, _, fetch, ingress) = test_runtime(row, TestRuntimeCase::Missing);
 
         let outcome = runtime.tick().await.expect("late atomic store");
         assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
@@ -4891,14 +4682,7 @@ mod tests {
     #[tokio::test]
     async fn wrong_owner_signer_is_released_and_fails_the_supervised_runtime() {
         let row = fixture_row(0x36);
-        let (mut runtime, _, _, ingress) = test_runtime(
-            row,
-            true,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            true,
-        );
+        let (mut runtime, _, _, ingress) = test_runtime(row, TestRuntimeCase::WrongSigner);
         assert!(matches!(
             runtime.tick().await,
             Err(ProviderIngestRuntimeErrorV1::SignerProtocolViolation)
@@ -4922,14 +4706,7 @@ mod tests {
             .unwrap()
             .authorization;
         row.order.status = ReplicationOrderStatus::Expired(8);
-        let (mut runtime, _, fetch, ingress) = test_runtime(
-            row,
-            false,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (mut runtime, _, fetch, ingress) = test_runtime(row, TestRuntimeCase::Missing);
         assert_eq!(authorization.job_id(), ingress.job_id);
         runtime.tick().await.expect("expiry tick");
         assert_eq!(fetch.calls.load(Ordering::SeqCst), 0);
@@ -4950,14 +4727,7 @@ mod tests {
             validate_assignment(&second, cursor(8), LOCAL_PROVIDER, runtime_policy())
                 .expect("second assignment")
                 .authorization;
-        let (mut runtime, ledger, fetch, _) = test_runtime(
-            first.clone(),
-            false,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (mut runtime, ledger, fetch, _) = test_runtime(first.clone(), TestRuntimeCase::Missing);
         ledger.page.lock().unwrap().rows = vec![first, second];
         let shutdown_requested = AtomicBool::new(false);
 
@@ -4982,14 +4752,7 @@ mod tests {
     #[tokio::test]
     async fn pre_signalled_shutdown_returns_without_detaching_work() {
         let row = fixture_row(0x38);
-        let (runtime, _, _, _) = test_runtime(
-            row,
-            true,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-        );
+        let (runtime, _, _, _) = test_runtime(row, TestRuntimeCase::Existing);
         let (sender, receiver) = watch::channel(true);
         runtime.run(receiver).await.expect("clean shutdown");
         drop(sender);

@@ -16,10 +16,6 @@ use nonzero_ext::nonzero;
 
 const VM_GAS_LIMIT: u64 = 10_000_000;
 
-fn with_core_host<R>(vm: &mut IVM, f: impl FnOnce(&mut CoreHost) -> R) -> R {
-    CoreHost::with_host(vm, f)
-}
-
 fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(7 + payload.len() + 32);
     v.extend_from_slice(&type_id.to_be_bytes());
@@ -46,24 +42,25 @@ fn store_tlv(vm: &mut IVM, cursor: &mut u64, tlv: &[u8]) -> u64 {
         .expect("write TLV into INPUT")
 }
 
-#[test]
-fn unshield_without_verify_is_rejected() {
-    // Minimal state
-    let world = iroha_core::state::World::new();
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query);
+fn missing_verify_rejection(
+    instruction_box: iroha_data_model::isi::InstructionBox,
+    halo2_enabled: bool,
+    encode_context: &str,
+    apply_context: &str,
+) -> iroha_data_model::ValidationFail {
+    let state = State::new_for_testing(
+        iroha_core::state::World::new(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
     let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(header);
-    let mut stx = block.transaction();
-
-    // Authority and host
-    let authority: AccountId = ALICE_ID.clone();
+    let mut transaction = block.transaction();
+    let authority = ALICE_ID.clone();
     let mut vm = IVM::new(VM_GAS_LIMIT);
     let mut host = CoreHost::with_accounts(authority.clone(), Arc::new(vec![authority.clone()]));
-    // Set any halo2 config (not used directly in this test but ensures host is configured)
     host.set_halo2_config(&iroha_config::parameters::actual::Halo2 {
-        enabled: false,
+        enabled: halo2_enabled,
         curve: iroha_config::parameters::actual::ZkCurve::Pallas,
         backend: iroha_config::parameters::actual::Halo2Backend::Ipa,
         max_k: 16,
@@ -73,6 +70,32 @@ fn unshield_without_verify_is_rejected() {
     });
     vm.set_host(host);
 
+    let bytes = norito::to_bytes(&instruction_box).expect(encode_context);
+    let tlv = make_tlv(PointerType::NoritoBytes as u16, &bytes);
+    let mut cursor = 0;
+    let pointer = store_tlv(&mut vm, &mut cursor, &tlv);
+    vm.set_register(10, pointer);
+    let mut program = ProgramMetadata::default().encode();
+    program.extend_from_slice(
+        &encoding::wide::encode_sys(
+            instruction::wide::system::SCALL,
+            u8::try_from(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION)
+                .expect("syscall id fits in u8"),
+        )
+        .to_le_bytes(),
+    );
+    program.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
+    vm.load_program(&program).unwrap();
+    vm.run().unwrap();
+    CoreHost::with_host(&mut vm, |host| {
+        host.apply_queued(&mut transaction, &authority)
+    })
+    .expect_err(apply_context)
+}
+
+#[test]
+fn unshield_without_verify_is_rejected() {
+    let authority: AccountId = ALICE_ID.clone();
     // Build a Norito-encoded Unshield instruction and pass via the vendor syscall bridge.
     let asset: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
         DomainId::try_new("wonderland", "universal").unwrap(),
@@ -87,27 +110,12 @@ fn unshield_without_verify_is_rejected() {
         proof: small_proof_attachment(),
         root_hint: None,
     };
-    let bytes = norito::to_bytes(&iroha_data_model::isi::InstructionBox::from(unshield))
-        .expect("encode Unshield InstructionBox to Norito");
-    let tlv = make_tlv(PointerType::NoritoBytes as u16, &bytes);
-    let mut cursor = 0;
-    let ptr = store_tlv(&mut vm, &mut cursor, &tlv);
-    vm.set_register(10, ptr);
-
-    // Program: SCALL SMARTCONTRACT_EXECUTE_INSTRUCTION; HALT
-    let mut code = Vec::new();
-    let scall = instruction::wide::system::SCALL;
-    let sys = u8::try_from(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION).unwrap();
-    code.extend_from_slice(&encoding::wide::encode_sys(scall, sys).to_le_bytes());
-    code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    let mut prog = ProgramMetadata::default().encode();
-    prog.extend_from_slice(&code);
-    vm.load_program(&prog).unwrap();
-
-    // Run and then attempt to apply queued ISIs; expect rejection due to missing verify
-    vm.run().unwrap();
-    let err = with_core_host(&mut vm, |host| host.apply_queued(&mut stx, &authority))
-        .expect_err("unshield must be gated by verify");
+    let err = missing_verify_rejection(
+        unshield.into(),
+        false,
+        "encode Unshield InstructionBox to Norito",
+        "unshield must be gated by verify",
+    );
     match err {
         iroha_data_model::ValidationFail::NotPermitted(msg) => {
             assert!(
@@ -121,29 +129,6 @@ fn unshield_without_verify_is_rejected() {
 
 #[test]
 fn zktransfer_without_verify_is_rejected() {
-    // Minimal state
-    let world = iroha_core::state::World::new();
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query);
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
-    let mut stx = block.transaction();
-
-    let authority: AccountId = ALICE_ID.clone();
-    let mut vm = IVM::new(VM_GAS_LIMIT);
-    let mut host = CoreHost::with_accounts(authority.clone(), Arc::new(vec![authority.clone()]));
-    host.set_halo2_config(&iroha_config::parameters::actual::Halo2 {
-        enabled: true,
-        curve: iroha_config::parameters::actual::ZkCurve::Pallas,
-        backend: iroha_config::parameters::actual::Halo2Backend::Ipa,
-        max_k: 16,
-        verifier_budget_ms: 50,
-        verifier_max_batch: 4,
-        ..Default::default()
-    });
-    vm.set_host(host);
-
     // Build ZkTransfer instruction
     let asset: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
         DomainId::try_new("wonderland", "universal").unwrap(),
@@ -156,26 +141,12 @@ fn zktransfer_without_verify_is_rejected() {
         proof: small_proof_attachment(),
         root_hint: None,
     };
-    let bytes = norito::to_bytes(&iroha_data_model::isi::InstructionBox::from(zkt))
-        .expect("encode ZkTransfer InstructionBox to Norito");
-    let tlv = make_tlv(PointerType::NoritoBytes as u16, &bytes);
-    let mut cursor = 0;
-    let ptr = store_tlv(&mut vm, &mut cursor, &tlv);
-    vm.set_register(10, ptr);
-
-    // Program: SCALL SMARTCONTRACT_EXECUTE_INSTRUCTION; HALT
-    let mut code = Vec::new();
-    let scall = instruction::wide::system::SCALL;
-    let sys = u8::try_from(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION).unwrap();
-    code.extend_from_slice(&encoding::wide::encode_sys(scall, sys).to_le_bytes());
-    code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    let mut prog = ProgramMetadata::default().encode();
-    prog.extend_from_slice(&code);
-    vm.load_program(&prog).unwrap();
-
-    vm.run().unwrap();
-    let err = with_core_host(&mut vm, |host| host.apply_queued(&mut stx, &authority))
-        .expect_err("zktranfer must be gated by verify");
+    let err = missing_verify_rejection(
+        zkt.into(),
+        true,
+        "encode ZkTransfer InstructionBox to Norito",
+        "zktranfer must be gated by verify",
+    );
     match err {
         iroha_data_model::ValidationFail::NotPermitted(msg) => {
             assert!(msg.contains("missing ZK_VERIFY_TRANSFER"));
@@ -186,29 +157,6 @@ fn zktransfer_without_verify_is_rejected() {
 
 #[test]
 fn submit_ballot_without_verify_is_rejected() {
-    // Minimal state
-    let world = iroha_core::state::World::new();
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query);
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
-    let mut stx = block.transaction();
-
-    let authority: AccountId = ALICE_ID.clone();
-    let mut vm = IVM::new(VM_GAS_LIMIT);
-    let mut host = CoreHost::with_accounts(authority.clone(), Arc::new(vec![authority.clone()]));
-    host.set_halo2_config(&iroha_config::parameters::actual::Halo2 {
-        enabled: true,
-        curve: iroha_config::parameters::actual::ZkCurve::Pallas,
-        backend: iroha_config::parameters::actual::Halo2Backend::Ipa,
-        max_k: 16,
-        verifier_budget_ms: 50,
-        verifier_max_batch: 4,
-        ..Default::default()
-    });
-    vm.set_host(host);
-
     // Build SubmitBallot instruction
     let sb = iroha_data_model::isi::zk::SubmitBallot {
         election_id: "election1".to_string(),
@@ -216,26 +164,12 @@ fn submit_ballot_without_verify_is_rejected() {
         ballot_proof: small_proof_attachment(),
         nullifier: [1u8; 32],
     };
-    let bytes = norito::to_bytes(&iroha_data_model::isi::InstructionBox::from(sb))
-        .expect("encode SubmitBallot InstructionBox to Norito");
-    let tlv = make_tlv(PointerType::NoritoBytes as u16, &bytes);
-    let mut cursor = 0;
-    let ptr = store_tlv(&mut vm, &mut cursor, &tlv);
-    vm.set_register(10, ptr);
-
-    // Program: SCALL SMARTCONTRACT_EXECUTE_INSTRUCTION; HALT
-    let mut code = Vec::new();
-    let scall = instruction::wide::system::SCALL;
-    let sys = u8::try_from(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION).unwrap();
-    code.extend_from_slice(&encoding::wide::encode_sys(scall, sys).to_le_bytes());
-    code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    let mut prog = ProgramMetadata::default().encode();
-    prog.extend_from_slice(&code);
-    vm.load_program(&prog).unwrap();
-
-    vm.run().unwrap();
-    let err = with_core_host(&mut vm, |host| host.apply_queued(&mut stx, &authority))
-        .expect_err("SubmitBallot must be gated by verify");
+    let err = missing_verify_rejection(
+        sb.into(),
+        true,
+        "encode SubmitBallot InstructionBox to Norito",
+        "SubmitBallot must be gated by verify",
+    );
     match err {
         iroha_data_model::ValidationFail::NotPermitted(msg) => {
             assert!(msg.contains("missing ZK_VOTE_VERIFY_BALLOT"));
@@ -246,60 +180,18 @@ fn submit_ballot_without_verify_is_rejected() {
 
 #[test]
 fn finalize_election_without_verify_is_rejected() {
-    // Minimal state
-    let world = iroha_core::state::World::new();
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query);
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
-    let mut stx = block.transaction();
-
-    let authority: AccountId = ALICE_ID.clone();
-    let mut vm = IVM::new(VM_GAS_LIMIT);
-    let mut host = CoreHost::with_accounts(authority.clone(), Arc::new(vec![authority.clone()]));
-    host.set_halo2_config(&iroha_config::parameters::actual::Halo2 {
-        enabled: true,
-        curve: iroha_config::parameters::actual::ZkCurve::Pallas,
-        backend: iroha_config::parameters::actual::Halo2Backend::Ipa,
-        max_k: 16,
-        verifier_budget_ms: 50,
-        verifier_max_batch: 4,
-        ..Default::default()
-    });
-    vm.set_host(host);
-
     // Build FinalizeElection instruction
     let fin = iroha_data_model::isi::zk::FinalizeElection {
         election_id: "election1".to_string(),
         tally: vec![1, 0, 0],
         tally_proof: small_proof_attachment(),
     };
-    let bytes = norito::to_bytes(&iroha_data_model::isi::InstructionBox::from(fin))
-        .expect("encode FinalizeElection InstructionBox to Norito");
-    let tlv = make_tlv(PointerType::NoritoBytes as u16, &bytes);
-    let mut cursor = 0;
-    let ptr = store_tlv(&mut vm, &mut cursor, &tlv);
-    vm.set_register(10, ptr);
-
-    // Program: SCALL SMARTCONTRACT_EXECUTE_INSTRUCTION; HALT
-    let mut code = Vec::new();
-    code.extend_from_slice(
-        &encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION)
-                .expect("syscall id fits in u8"),
-        )
-        .to_le_bytes(),
+    let err = missing_verify_rejection(
+        fin.into(),
+        true,
+        "encode FinalizeElection InstructionBox to Norito",
+        "FinalizeElection must be gated by verify",
     );
-    code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    let mut prog = ProgramMetadata::default().encode();
-    prog.extend_from_slice(&code);
-    vm.load_program(&prog).unwrap();
-
-    vm.run().unwrap();
-    let err = with_core_host(&mut vm, |host| host.apply_queued(&mut stx, &authority))
-        .expect_err("FinalizeElection must be gated by verify");
     match err {
         iroha_data_model::ValidationFail::NotPermitted(msg) => {
             assert!(msg.contains("missing ZK_VOTE_VERIFY_TALLY"));

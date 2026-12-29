@@ -2,155 +2,73 @@ fn validate_operation_payload(
     request: &OperationRequestV1,
     session_chain_id: Option<&str>,
 ) -> Result<(), BrokerError> {
-    let moderation_quarantine_slot =
-        IrohaRuntimeProviderSlotV1::ModerationQuarantineKeyWrapper.wire_id();
-    let moderation_transaction_signer_slot =
-        IrohaRuntimeProviderSlotV1::ModerationTransactionSigner.wire_id();
-    let moderation_settlement_handoff_slot =
-        IrohaRuntimeProviderSlotV1::ModerationSettlementHandoff.wire_id();
-    let moderation_publication_handoff_slot =
-        IrohaRuntimeProviderSlotV1::ModerationPublicationHandoff.wire_id();
-    let moderation_panel_notification_slot =
-        IrohaRuntimeProviderSlotV1::ModerationPanelNotification.wire_id();
-    let privacy_cycle_prf_slot = IrohaRuntimeProviderSlotV1::PrivacyCyclePrfProvider.wire_id();
-    let privacy_release_anchor_slot = IrohaRuntimeProviderSlotV1::PrivacyReleaseAnchor.wire_id();
-    let transparency_leader_lease_slot =
-        IrohaRuntimeProviderSlotV1::TransparencyLeaderLease.wire_id();
-    let fenced_privacy_publisher_slot =
-        IrohaRuntimeProviderSlotV1::FencedPrivacyPublisher.wire_id();
-    let fenced_privacy_head_reader_slot =
-        IrohaRuntimeProviderSlotV1::FencedPrivacyHeadReader.wire_id();
-    let signer_slot = IrohaRuntimeProviderSlotV1::GovernanceDagSigner.wire_id();
-    let ipfs_auth_slot = IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator.wire_id();
-    let head_auth_slot = IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator.wire_id();
-    let checkpoint_slot = IrohaRuntimeProviderSlotV1::GovernanceDagCheckpointStore.wire_id();
-    let stream_token_slot = IrohaRuntimeProviderSlotV1::StreamTokenSigner.wire_id();
-    let stream_token_gateway_admission_slot =
-        IrohaRuntimeProviderSlotV1::StreamTokenGatewayAdmission.wire_id();
-    let appeal_signer_slot = IrohaRuntimeProviderSlotV1::AppealFinanceTransactionSigner.wire_id();
-    let appeal_checkpoint_slot = IrohaRuntimeProviderSlotV1::AppealFinanceCheckpoint.wire_id();
-    let potr_gateway_slot = IrohaRuntimeProviderSlotV1::PotrGatewaySigner.wire_id();
-    let potr_provider_slot = IrohaRuntimeProviderSlotV1::PotrProviderSigner.wire_id();
-    let gateway_acme_slot = IrohaRuntimeProviderSlotV1::GatewayAcmeClient.wire_id();
-    let gateway_compliance_slot =
-        IrohaRuntimeProviderSlotV1::GatewayComplianceFeedTransport.wire_id();
-    let pop_registry_slot = IrohaRuntimeProviderSlotV1::PopCredentialProviderRegistry.wire_id();
-    let por_replay_archive_slot = IrohaRuntimeProviderSlotV1::PorFinalizedReplayArchive.wire_id();
-    let provider_ingest_resolver_slot =
-        IrohaRuntimeProviderSlotV1::ProviderIngestCompletionSignerResolver.wire_id();
-    let provider_ingest_source_slot =
-        IrohaRuntimeProviderSlotV1::ProviderIngestAuthenticatedSource.wire_id();
-    let provider_ingest_signer_slot =
-        IrohaRuntimeProviderSlotV1::ProviderIngestCompletionSigner.wire_id();
-    let provider_ingest_checkpoint_slot =
-        IrohaRuntimeProviderSlotV1::ProviderIngestCheckpointStore.wire_id();
-    let provider_ingest_retention_slot =
-        IrohaRuntimeProviderSlotV1::ProviderIngestRetentionAuthority.wire_id();
-    let reputation_retention_slot =
-        IrohaRuntimeProviderSlotV1::ReputationFinalizedArchiveRetentionAuthority.wire_id();
-    let reputation_journal_slot =
-        IrohaRuntimeProviderSlotV1::ReputationJournalTransactionSubmitter.wire_id();
-    let reputation_threshold_slot = IrohaRuntimeProviderSlotV1::ReputationThresholdSigner.wire_id();
-    let reputation_governance_slot = IrohaRuntimeProviderSlotV1::ReputationGovernanceDag.wire_id();
-    let reputation_checkpoint_slot =
-        IrohaRuntimeProviderSlotV1::ReputationJournalCheckpoint.wire_id();
-    let billing_finalized_query_slot = IrohaRuntimeProviderSlotV1::BillingFinalizedQuery.wire_id();
-    let billing_journal_verifier_slot =
-        IrohaRuntimeProviderSlotV1::BillingJournalVerifier.wire_id();
-    let billing_statement_signer_slot =
-        IrohaRuntimeProviderSlotV1::BillingStatementSigner.wire_id();
-    let billing_statement_publisher_slot =
-        IrohaRuntimeProviderSlotV1::BillingStatementPublisher.wire_id();
-    let billing_acknowledgement_authority_slot =
-        IrohaRuntimeProviderSlotV1::BillingAcknowledgementAuthority.wire_id();
-    let billing_epoch_witness_store_slot =
-        IrohaRuntimeProviderSlotV1::BillingEpochWitnessStore.wire_id();
-    let evidence_webauthn_slot = IrohaRuntimeProviderSlotV1::EvidenceViewerWebAuthn.wire_id();
-    let evidence_grants_slot = IrohaRuntimeProviderSlotV1::EvidenceViewerGrantAuthority.wire_id();
-    let evidence_receipt_signer_slot =
-        IrohaRuntimeProviderSlotV1::EvidenceViewerReceiptSigner.wire_id();
-    let evidence_erasure_slot = IrohaRuntimeProviderSlotV1::EvidenceViewerErasure.wire_id();
-    let evidence_checkpoint_slot =
-        IrohaRuntimeProviderSlotV1::EvidenceViewerCheckpointStore.wire_id();
-    let moderation_checkpoint_slot =
-        IrohaRuntimeProviderSlotV1::ModerationCheckpointStore.wire_id();
-    let evidence_archive_slot =
-        IrohaRuntimeProviderSlotV1::EvidenceViewerCompactionArchive.wire_id();
-    let evidence_transparency_publisher_slot =
-        IrohaRuntimeProviderSlotV1::EvidenceViewerTransparencyPublisher.wire_id();
-    let soracloud_runtime_signer_slot =
-        IrohaRuntimeProviderSlotV1::SoracloudRuntimeMutationSigner.wire_id();
-    let soracloud_hf_credential_slot =
-        IrohaRuntimeProviderSlotV1::SoracloudHfInferenceCredentialProvider.wire_id();
     match (request.binding.slot, request.operation) {
-        (slot, OPERATION_QUALIFY_V1)
-            if slot == moderation_quarantine_slot
-                || slot == privacy_cycle_prf_slot
-                || slot == privacy_release_anchor_slot
-                || slot == transparency_leader_lease_slot
-                || slot == fenced_privacy_publisher_slot
-                || slot == fenced_privacy_head_reader_slot
-                || slot == signer_slot
-                || slot == ipfs_auth_slot
-                || slot == head_auth_slot
-                || slot == checkpoint_slot
-                || slot == stream_token_slot
-                || slot == appeal_signer_slot
-                || slot == appeal_checkpoint_slot
-                || slot == potr_gateway_slot
-                || slot == potr_provider_slot
-                || slot == gateway_acme_slot
-                || slot == gateway_compliance_slot
-                || slot == pop_registry_slot
-                || slot == por_replay_archive_slot
-                || slot == moderation_transaction_signer_slot
-                || slot == moderation_settlement_handoff_slot
-                || slot == moderation_publication_handoff_slot
-                || slot == moderation_panel_notification_slot
-                || slot == reputation_journal_slot
-                || slot == reputation_threshold_slot
-                || slot == reputation_governance_slot
-                || slot == reputation_checkpoint_slot
-                || slot == billing_finalized_query_slot
-                || slot == billing_journal_verifier_slot
-                || slot == billing_statement_signer_slot
-                || slot == billing_statement_publisher_slot
-                || slot == billing_acknowledgement_authority_slot
-                || slot == billing_epoch_witness_store_slot
-                || slot == soracloud_runtime_signer_slot
-                || slot == soracloud_hf_credential_slot
-                || native_transaction_signer_role_for_slot(slot).is_some() =>
-        {
+        (
+            MODERATION_QUARANTINE_SLOT
+            | PRIVACY_CYCLE_PRF_SLOT
+            | PRIVACY_RELEASE_ANCHOR_SLOT
+            | TRANSPARENCY_LEADER_LEASE_SLOT
+            | FENCED_PRIVACY_PUBLISHER_SLOT
+            | FENCED_PRIVACY_HEAD_READER_SLOT
+            | GOVERNANCE_SIGNER_SLOT
+            | GOVERNANCE_IPFS_AUTH_SLOT
+            | GOVERNANCE_HEAD_AUTH_SLOT
+            | GOVERNANCE_CHECKPOINT_SLOT
+            | STREAM_TOKEN_SLOT
+            | APPEAL_SIGNER_SLOT
+            | APPEAL_CHECKPOINT_SLOT
+            | POTR_GATEWAY_SLOT
+            | POTR_PROVIDER_SLOT
+            | GATEWAY_ACME_SLOT
+            | GATEWAY_COMPLIANCE_SLOT
+            | POP_REGISTRY_SLOT
+            | POR_REPLAY_ARCHIVE_SLOT
+            | MODERATION_TRANSACTION_SIGNER_SLOT
+            | MODERATION_SETTLEMENT_HANDOFF_SLOT
+            | MODERATION_PUBLICATION_HANDOFF_SLOT
+            | MODERATION_PANEL_NOTIFICATION_SLOT
+            | REPUTATION_JOURNAL_SLOT
+            | REPUTATION_THRESHOLD_SLOT
+            | REPUTATION_GOVERNANCE_SLOT
+            | REPUTATION_CHECKPOINT_SLOT
+            | BILLING_FINALIZED_QUERY_SLOT
+            | BILLING_JOURNAL_VERIFIER_SLOT
+            | BILLING_STATEMENT_SIGNER_SLOT
+            | BILLING_STATEMENT_PUBLISHER_SLOT
+            | BILLING_ACKNOWLEDGEMENT_AUTHORITY_SLOT
+            | BILLING_EPOCH_WITNESS_STORE_SLOT
+            | SORACLOUD_RUNTIME_SIGNER_SLOT
+            | SORACLOUD_HF_CREDENTIAL_SLOT
+            | PROOF_OUTCOME_SIGNER_SLOT
+            | REPAIR_SIGNER_SLOT
+            | RESERVE_SIGNER_SLOT
+            | ORDERBOOK_SIGNER_SLOT,
+            OPERATION_QUALIFY_V1,
+        ) => {
             decode_canonical::<()>(&request.payload, MAX_OPERATION_FRAME_BYTES_V1)?;
         }
-        (slot, OPERATION_PRIVACY_CYCLE_PRF_DERIVE_V1) if slot == privacy_cycle_prf_slot => {
+        (PRIVACY_CYCLE_PRF_SLOT, OPERATION_PRIVACY_CYCLE_PRF_DERIVE_V1) => {
             decode_canonical::<PrivacyCyclePrfRequestWireV1>(
                 &request.payload,
                 MAX_TRANSPARENCY_PRF_FRAME_BYTES_V1,
             )?
             .to_request()?;
         }
-        (slot, OPERATION_PRIVACY_RELEASE_ANCHOR_FINALIZED_HEAD_V1)
-            if slot == privacy_release_anchor_slot =>
-        {
+        (PRIVACY_RELEASE_ANCHOR_SLOT, OPERATION_PRIVACY_RELEASE_ANCHOR_FINALIZED_HEAD_V1) => {
             let finalized = decode_canonical::<PrivacyReleaseAnchorFinalizedHeadRequestWireV1>(
                 &request.payload,
                 MAX_PRIVACY_RELEASE_ANCHOR_FRAME_BYTES_V1,
             )?;
             validate_privacy_release_anchor_query(finalized)?;
         }
-        (slot, OPERATION_PRIVACY_RELEASE_ANCHOR_COMPARE_AND_SET_V1)
-            if slot == privacy_release_anchor_slot =>
-        {
+        (PRIVACY_RELEASE_ANCHOR_SLOT, OPERATION_PRIVACY_RELEASE_ANCHOR_COMPARE_AND_SET_V1) => {
             let compare = decode_canonical::<PrivacyReleaseAnchorCompareAndSetRequestWireV1>(
                 &request.payload,
                 MAX_PRIVACY_RELEASE_ANCHOR_FRAME_BYTES_V1,
             )?;
             validate_privacy_release_anchor_compare_and_set(&compare)?;
         }
-        (slot, OPERATION_TRANSPARENCY_LEADER_LEASE_ACQUIRE_V1)
-            if slot == transparency_leader_lease_slot =>
-        {
+        (TRANSPARENCY_LEADER_LEASE_SLOT, OPERATION_TRANSPARENCY_LEADER_LEASE_ACQUIRE_V1) => {
             let configured = transparency_runtime_binding_from_wire(&request.binding)?;
             let acquire = decode_canonical::<TransparencyLeaderLeaseAcquireRequestWireV1>(
                 &request.payload,
@@ -158,9 +76,7 @@ fn validate_operation_payload(
             )?;
             validate_transparency_leader_lease_acquire(&acquire, &configured)?;
         }
-        (slot, OPERATION_TRANSPARENCY_LEADER_LEASE_RENEW_V1)
-            if slot == transparency_leader_lease_slot =>
-        {
+        (TRANSPARENCY_LEADER_LEASE_SLOT, OPERATION_TRANSPARENCY_LEADER_LEASE_RENEW_V1) => {
             let configured = transparency_runtime_binding_from_wire(&request.binding)?;
             let renew = decode_canonical::<TransparencyLeaderLeaseRenewRequestWireV1>(
                 &request.payload,
@@ -168,9 +84,7 @@ fn validate_operation_payload(
             )?;
             validate_transparency_leader_lease_renew(&renew, &configured)?;
         }
-        (slot, OPERATION_TRANSPARENCY_LEADER_LEASE_RELEASE_V1)
-            if slot == transparency_leader_lease_slot =>
-        {
+        (TRANSPARENCY_LEADER_LEASE_SLOT, OPERATION_TRANSPARENCY_LEADER_LEASE_RELEASE_V1) => {
             let configured = transparency_runtime_binding_from_wire(&request.binding)?;
             let release = decode_canonical::<TransparencyLeaderLeaseReleaseRequestWireV1>(
                 &request.payload,
@@ -178,84 +92,71 @@ fn validate_operation_payload(
             )?;
             validate_transparency_leader_lease_release(&release, &configured)?;
         }
-        (slot, OPERATION_FENCED_PRIVACY_COMPARE_AND_APPEND_V1)
-            if slot == fenced_privacy_publisher_slot =>
-        {
+        (FENCED_PRIVACY_PUBLISHER_SLOT, OPERATION_FENCED_PRIVACY_COMPARE_AND_APPEND_V1) => {
             decode_canonical::<FencedPrivacyPublicationRequestWireV1>(
                 &request.payload,
                 MAX_FENCED_PRIVACY_PUBLICATION_FRAME_BYTES_V1,
             )?
             .to_request()?;
         }
-        (slot, OPERATION_FENCED_PRIVACY_READ_HEAD_WITH_ANCESTRY_V1)
-            if slot == fenced_privacy_head_reader_slot =>
-        {
+        (FENCED_PRIVACY_HEAD_READER_SLOT, OPERATION_FENCED_PRIVACY_READ_HEAD_WITH_ANCESTRY_V1) => {
             decode_canonical::<FencedPrivacyHeadReadRequestWireV1>(
                 &request.payload,
                 MAX_FENCED_PRIVACY_HEAD_FRAME_BYTES_V1,
             )?
             .to_required_evidence()?;
         }
-        (slot, OPERATION_NATIVE_TRANSACTION_SIGN_V1)
-            if slot == moderation_transaction_signer_slot =>
-        {
+        (MODERATION_TRANSACTION_SIGNER_SLOT, OPERATION_NATIVE_TRANSACTION_SIGN_V1) => {
             decode_native_transaction_payload(&request.payload)?;
         }
-        (slot, OPERATION_MODERATION_HANDOFF_DELIVER_ONCE_V1)
-            if slot == moderation_settlement_handoff_slot
-                || slot == moderation_publication_handoff_slot =>
-        {
+        (
+            slot @ (MODERATION_SETTLEMENT_HANDOFF_SLOT | MODERATION_PUBLICATION_HANDOFF_SLOT),
+            OPERATION_MODERATION_HANDOFF_DELIVER_ONCE_V1,
+        ) => {
             let handoff = decode_canonical::<ModerationDurableHandoffRequestWireV1>(
                 &request.payload,
                 MAX_MODERATION_HANDOFF_FRAME_BYTES_V1,
             )?;
             validate_moderation_handoff_request(&handoff, slot)?;
         }
-        (slot, OPERATION_MODERATION_PANEL_NOTIFICATION_DELIVER_ONCE_V1)
-            if slot == moderation_panel_notification_slot =>
-        {
+        (
+            MODERATION_PANEL_NOTIFICATION_SLOT,
+            OPERATION_MODERATION_PANEL_NOTIFICATION_DELIVER_ONCE_V1,
+        ) => {
             let notification = decode_canonical::<ModerationDurablePanelNotificationRequestWireV1>(
                 &request.payload,
                 MAX_MODERATION_PANEL_NOTIFICATION_FRAME_BYTES_V1,
             )?;
             validate_moderation_panel_notification_request(&notification)?;
         }
-        (slot, OPERATION_REPUTATION_JOURNAL_SUPPORTS_AUTHORITY_V1)
-            if slot == reputation_journal_slot =>
-        {
+        (REPUTATION_JOURNAL_SLOT, OPERATION_REPUTATION_JOURNAL_SUPPORTS_AUTHORITY_V1) => {
             decode_canonical::<ReputationJournalSupportsAuthorityRequestWireV1>(
                 &request.payload,
                 MAX_REPUTATION_RUNTIME_FRAME_BYTES_V1,
             )?;
         }
-        (slot, OPERATION_REPUTATION_JOURNAL_SUBMIT_V1) if slot == reputation_journal_slot => {
+        (REPUTATION_JOURNAL_SLOT, OPERATION_REPUTATION_JOURNAL_SUBMIT_V1) => {
             let wire = decode_canonical::<ReputationJournalTransactionRequestWireV1>(
                 &request.payload,
                 MAX_REPUTATION_RUNTIME_FRAME_BYTES_V1,
             )?;
             reputation_journal_request_from_wire(wire)?;
         }
-        (slot, OPERATION_REPUTATION_THRESHOLD_RECONCILE_V1)
-            if slot == reputation_threshold_slot =>
-        {
+        (REPUTATION_THRESHOLD_SLOT, OPERATION_REPUTATION_THRESHOLD_RECONCILE_V1) => {
             let wire = decode_canonical::<ReputationThresholdSigningRequestWireV1>(
                 &request.payload,
                 MAX_REPUTATION_RUNTIME_FRAME_BYTES_V1,
             )?;
             reputation_threshold_request_from_wire(wire)?;
         }
-        (slot, OPERATION_REPUTATION_GOVERNANCE_RECONCILE_V1)
-            if slot == reputation_governance_slot =>
-        {
+        (REPUTATION_GOVERNANCE_SLOT, OPERATION_REPUTATION_GOVERNANCE_RECONCILE_V1) => {
             let wire = decode_canonical::<ReputationGovernanceDagPublicationRequestWireV1>(
                 &request.payload,
                 MAX_REPUTATION_RUNTIME_FRAME_BYTES_V1,
             )?;
             reputation_governance_request_from_wire(wire)?;
         }
-        (slot, OPERATION_REPUTATION_JOURNAL_CHECKPOINT_LOAD_V1)
-            if slot == reputation_checkpoint_slot =>
-        {
+        (REPUTATION_CHECKPOINT_SLOT, OPERATION_REPUTATION_JOURNAL_CHECKPOINT_LOAD_V1) => {
             let version = decode_canonical::<u8>(
                 &request.payload,
                 MAX_REPUTATION_JOURNAL_CHECKPOINT_FRAME_BYTES_V1,
@@ -264,9 +165,10 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_REPUTATION_JOURNAL_CHECKPOINT_COMPARE_AND_SWAP_V1)
-            if slot == reputation_checkpoint_slot =>
-        {
+        (
+            REPUTATION_CHECKPOINT_SLOT,
+            OPERATION_REPUTATION_JOURNAL_CHECKPOINT_COMPARE_AND_SWAP_V1,
+        ) => {
             let compare = decode_canonical::<ReputationJournalCheckpointCompareAndSwapRequestWireV1>(
                 &request.payload,
                 MAX_REPUTATION_JOURNAL_CHECKPOINT_FRAME_BYTES_V1,
@@ -286,32 +188,34 @@ fn validate_operation_payload(
                     )
                     .map_err(|_| BrokerError::Rejected)?;
         }
-        (slot, OPERATION_BILLING_IDENTITY_V1)
-            if slot == billing_finalized_query_slot
-                || slot == billing_journal_verifier_slot
-                || slot == billing_statement_signer_slot
-                || slot == billing_statement_publisher_slot
-                || slot == billing_acknowledgement_authority_slot =>
-        {
+        (
+            BILLING_FINALIZED_QUERY_SLOT
+            | BILLING_JOURNAL_VERIFIER_SLOT
+            | BILLING_STATEMENT_SIGNER_SLOT
+            | BILLING_STATEMENT_PUBLISHER_SLOT
+            | BILLING_ACKNOWLEDGEMENT_AUTHORITY_SLOT,
+            OPERATION_BILLING_IDENTITY_V1,
+        ) => {
             decode_canonical::<()>(&request.payload, MAX_BILLING_CONTROL_FRAME_BYTES_V1)?;
         }
-        (slot, OPERATION_BILLING_READINESS_V1)
-            if slot == billing_finalized_query_slot
-                || slot == billing_journal_verifier_slot
-                || slot == billing_statement_signer_slot
-                || slot == billing_statement_publisher_slot
-                || slot == billing_acknowledgement_authority_slot
-                || slot == billing_epoch_witness_store_slot =>
-        {
+        (
+            BILLING_FINALIZED_QUERY_SLOT
+            | BILLING_JOURNAL_VERIFIER_SLOT
+            | BILLING_STATEMENT_SIGNER_SLOT
+            | BILLING_STATEMENT_PUBLISHER_SLOT
+            | BILLING_ACKNOWLEDGEMENT_AUTHORITY_SLOT
+            | BILLING_EPOCH_WITNESS_STORE_SLOT,
+            OPERATION_BILLING_READINESS_V1,
+        ) => {
             decode_canonical::<()>(&request.payload, MAX_BILLING_CONTROL_FRAME_BYTES_V1)?;
         }
-        (slot, OPERATION_BILLING_QUERY_CAPABILITIES_V1)
-        | (slot, OPERATION_BILLING_FINALIZED_HEAD_V1)
-            if slot == billing_finalized_query_slot =>
-        {
+        (
+            BILLING_FINALIZED_QUERY_SLOT,
+            OPERATION_BILLING_QUERY_CAPABILITIES_V1 | OPERATION_BILLING_FINALIZED_HEAD_V1,
+        ) => {
             decode_canonical::<()>(&request.payload, MAX_BILLING_CONTROL_FRAME_BYTES_V1)?;
         }
-        (slot, OPERATION_BILLING_QUERY_PAGE_V1) if slot == billing_finalized_query_slot => {
+        (BILLING_FINALIZED_QUERY_SLOT, OPERATION_BILLING_QUERY_PAGE_V1) => {
             let query = decode_canonical::<BillingQueryPageRequestWireV1>(
                 &request.payload,
                 MAX_BILLING_RUNTIME_FRAME_BYTES_V1,
@@ -324,7 +228,7 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_BILLING_QUERY_PERIOD_CLOSE_V1) if slot == billing_finalized_query_slot => {
+        (BILLING_FINALIZED_QUERY_SLOT, OPERATION_BILLING_QUERY_PERIOD_CLOSE_V1) => {
             let query = decode_canonical::<BillingQueryPeriodCloseRequestWireV1>(
                 &request.payload,
                 MAX_BILLING_RUNTIME_FRAME_BYTES_V1,
@@ -334,7 +238,7 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_BILLING_VERIFY_PAGE_V1) if slot == billing_journal_verifier_slot => {
+        (BILLING_JOURNAL_VERIFIER_SLOT, OPERATION_BILLING_VERIFY_PAGE_V1) => {
             let verify = decode_canonical::<BillingVerifyPageRequestWireV1>(
                 &request.payload,
                 MAX_BILLING_RUNTIME_FRAME_BYTES_V1,
@@ -348,9 +252,7 @@ fn validate_operation_payload(
                 validate_billing_journal_commitment(previous)?;
             }
         }
-        (slot, OPERATION_BILLING_VERIFY_PERIOD_CLOSE_V1)
-            if slot == billing_journal_verifier_slot =>
-        {
+        (BILLING_JOURNAL_VERIFIER_SLOT, OPERATION_BILLING_VERIFY_PERIOD_CLOSE_V1) => {
             let verify = decode_canonical::<BillingVerifyPeriodCloseRequestWireV1>(
                 &request.payload,
                 MAX_BILLING_RUNTIME_FRAME_BYTES_V1,
@@ -361,9 +263,7 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_BILLING_VERIFY_EPOCH_TRANSITION_V1)
-            if slot == billing_journal_verifier_slot =>
-        {
+        (BILLING_JOURNAL_VERIFIER_SLOT, OPERATION_BILLING_VERIFY_EPOCH_TRANSITION_V1) => {
             let verify = decode_canonical::<BillingVerifyEpochTransitionRequestWireV1>(
                 &request.payload,
                 MAX_BILLING_RUNTIME_FRAME_BYTES_V1,
@@ -379,9 +279,7 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_BILLING_SIGN_STATEMENT_DIGEST_V1)
-            if slot == billing_statement_signer_slot =>
-        {
+        (BILLING_STATEMENT_SIGNER_SLOT, OPERATION_BILLING_SIGN_STATEMENT_DIGEST_V1) => {
             let sign = decode_canonical::<BillingSignDigestRequestWireV1>(
                 &request.payload,
                 MAX_BILLING_CONTROL_FRAME_BYTES_V1,
@@ -390,49 +288,42 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_BILLING_PUBLISH_STATEMENT_V1)
-            if slot == billing_statement_publisher_slot =>
-        {
+        (BILLING_STATEMENT_PUBLISHER_SLOT, OPERATION_BILLING_PUBLISH_STATEMENT_V1) => {
             let publish = decode_canonical::<BillingPublishStatementRequestWireV1>(
                 &request.payload,
                 MAX_BILLING_RUNTIME_FRAME_BYTES_V1,
             )?;
             validate_billing_publish_request(&publish)?;
         }
-        (slot, OPERATION_BILLING_LOOKUP_PUBLICATION_V1)
-            if slot == billing_statement_publisher_slot =>
-        {
+        (BILLING_STATEMENT_PUBLISHER_SLOT, OPERATION_BILLING_LOOKUP_PUBLICATION_V1) => {
             let lookup = decode_canonical::<BillingLookupRequestWireV1>(
                 &request.payload,
                 MAX_BILLING_CONTROL_FRAME_BYTES_V1,
             )?;
             validate_billing_record_id(lookup.record_id)?;
         }
-        (slot, OPERATION_BILLING_VERIFY_ACKNOWLEDGEMENT_V1)
-        | (slot, OPERATION_BILLING_RECORD_ACKNOWLEDGEMENT_V1)
-            if slot == billing_acknowledgement_authority_slot =>
-        {
+        (
+            BILLING_ACKNOWLEDGEMENT_AUTHORITY_SLOT,
+            OPERATION_BILLING_VERIFY_ACKNOWLEDGEMENT_V1
+            | OPERATION_BILLING_RECORD_ACKNOWLEDGEMENT_V1,
+        ) => {
             let acknowledgement = decode_canonical::<BillingAcknowledgementRequestWireV1>(
                 &request.payload,
                 MAX_BILLING_RUNTIME_FRAME_BYTES_V1,
             )?;
             validate_billing_acknowledgement_request(&acknowledgement)?;
         }
-        (slot, OPERATION_BILLING_LOOKUP_ACKNOWLEDGEMENT_V1)
-            if slot == billing_acknowledgement_authority_slot =>
-        {
+        (BILLING_ACKNOWLEDGEMENT_AUTHORITY_SLOT, OPERATION_BILLING_LOOKUP_ACKNOWLEDGEMENT_V1) => {
             let lookup = decode_canonical::<BillingLookupRequestWireV1>(
                 &request.payload,
                 MAX_BILLING_CONTROL_FRAME_BYTES_V1,
             )?;
             validate_billing_record_id(lookup.record_id)?;
         }
-        (slot, OPERATION_BILLING_LOAD_LATEST_EPOCH_V1)
-            if slot == billing_epoch_witness_store_slot =>
-        {
+        (BILLING_EPOCH_WITNESS_STORE_SLOT, OPERATION_BILLING_LOAD_LATEST_EPOCH_V1) => {
             decode_canonical::<()>(&request.payload, MAX_BILLING_CONTROL_FRAME_BYTES_V1)?;
         }
-        (slot, OPERATION_BILLING_LOAD_EPOCH_V1) if slot == billing_epoch_witness_store_slot => {
+        (BILLING_EPOCH_WITNESS_STORE_SLOT, OPERATION_BILLING_LOAD_EPOCH_V1) => {
             let load = decode_canonical::<BillingLoadEpochRequestWireV1>(
                 &request.payload,
                 MAX_BILLING_CONTROL_FRAME_BYTES_V1,
@@ -441,9 +332,7 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_BILLING_COMPARE_AND_SWAP_EPOCH_V1)
-            if slot == billing_epoch_witness_store_slot =>
-        {
+        (BILLING_EPOCH_WITNESS_STORE_SLOT, OPERATION_BILLING_COMPARE_AND_SWAP_EPOCH_V1) => {
             let compare = decode_canonical::<BillingCompareAndSwapEpochRequestWireV1>(
                 &request.payload,
                 MAX_BILLING_RUNTIME_FRAME_BYTES_V1,
@@ -458,23 +347,27 @@ fn validate_operation_payload(
                 )
                 .map_err(|_| BrokerError::Rejected)?;
         }
-        (slot, OPERATION_NATIVE_TRANSACTION_SIGN_V1)
-            if native_transaction_signer_role_for_slot(slot).is_some() =>
-        {
+        (
+            PROOF_OUTCOME_SIGNER_SLOT
+            | REPAIR_SIGNER_SLOT
+            | RESERVE_SIGNER_SLOT
+            | ORDERBOOK_SIGNER_SLOT,
+            OPERATION_NATIVE_TRANSACTION_SIGN_V1,
+        ) => {
             let expected = native_transaction_signer_binding_from_wire(&request.binding)?;
             let payload = decode_native_transaction_payload(&request.payload)?;
             if payload.authority() != expected.authority() {
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_NATIVE_TRANSACTION_SIGN_V1) if slot == soracloud_runtime_signer_slot => {
+        (SORACLOUD_RUNTIME_SIGNER_SLOT, OPERATION_NATIVE_TRANSACTION_SIGN_V1) => {
             let expected = soracloud_runtime_signer_binding_from_wire(&request.binding)?;
             let payload = decode_native_transaction_payload(&request.payload)?;
             if payload.authority() != expected.authority() {
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_SORACLOUD_PROVENANCE_SIGN_V1) if slot == soracloud_runtime_signer_slot => {
+        (SORACLOUD_RUNTIME_SIGNER_SLOT, OPERATION_SORACLOUD_PROVENANCE_SIGN_V1) => {
             let sign = decode_canonical::<SoracloudProvenanceSignRequestWireV1>(
                 &request.payload,
                 MAX_NATIVE_TRANSACTION_FRAME_BYTES_V1,
@@ -495,9 +388,7 @@ fn validate_operation_payload(
             )
             .map_err(|_| BrokerError::Rejected)?;
         }
-        (slot, OPERATION_SORACLOUD_HF_AUTHENTICATED_INFERENCE_V1)
-            if slot == soracloud_hf_credential_slot =>
-        {
+        (SORACLOUD_HF_CREDENTIAL_SLOT, OPERATION_SORACLOUD_HF_AUTHENTICATED_INFERENCE_V1) => {
             let mut wire = decode_canonical::<SoracloudHfAuthenticatedInferenceRequestWireV1>(
                 &request.payload,
                 MAX_SORACLOUD_HF_INFERENCE_FRAME_BYTES_V1,
@@ -511,16 +402,14 @@ fn validate_operation_payload(
             )
             .map_err(|_| BrokerError::Rejected)?;
         }
-        (slot, OPERATION_STREAM_TOKEN_SIGN_V1) if slot == stream_token_slot => {
+        (STREAM_TOKEN_SLOT, OPERATION_STREAM_TOKEN_SIGN_V1) => {
             let signing = decode_canonical::<SignRequestWireV1>(
                 &request.payload,
                 MAX_STREAM_TOKEN_FRAME_BYTES_V1,
             )?;
             validate_stream_token_signing_payload(&signing.payload)?;
         }
-        (slot, OPERATION_STREAM_TOKEN_GATEWAY_ADMIT_V1)
-            if slot == stream_token_gateway_admission_slot =>
-        {
+        (STREAM_TOKEN_GATEWAY_ADMISSION_SLOT, OPERATION_STREAM_TOKEN_GATEWAY_ADMIT_V1) => {
             let admission = decode_canonical::<
                 iroha_torii::sorafs::StreamTokenGatewayAdmissionRequestV1,
             >(&request.payload, MAX_BROKER_UNARY_FRAME_BYTES_V1)?;
@@ -531,9 +420,7 @@ fn validate_operation_payload(
                 _ => BrokerError::BindingMismatch,
             })?;
         }
-        (slot, OPERATION_STREAM_TOKEN_GATEWAY_PENDING_V1)
-            if slot == stream_token_gateway_admission_slot =>
-        {
+        (STREAM_TOKEN_GATEWAY_ADMISSION_SLOT, OPERATION_STREAM_TOKEN_GATEWAY_PENDING_V1) => {
             let max_items =
                 decode_canonical::<u32>(&request.payload, MAX_BROKER_UNARY_FRAME_BYTES_V1)?;
             let configured = request
@@ -544,10 +431,11 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_STREAM_TOKEN_GATEWAY_ACKNOWLEDGE_V1)
-        | (slot, OPERATION_STREAM_TOKEN_GATEWAY_RELEASE_LEASE_V1)
-            if slot == stream_token_gateway_admission_slot =>
-        {
+        (
+            STREAM_TOKEN_GATEWAY_ADMISSION_SLOT,
+            OPERATION_STREAM_TOKEN_GATEWAY_ACKNOWLEDGE_V1
+            | OPERATION_STREAM_TOKEN_GATEWAY_RELEASE_LEASE_V1,
+        ) => {
             let record = decode_canonical::<
                 iroha_torii::sorafs::StreamTokenGatewayAdmissionRecordV1,
             >(&request.payload, MAX_BROKER_UNARY_FRAME_BYTES_V1)?;
@@ -565,7 +453,7 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_APPEAL_FINANCE_TRANSACTION_SIGN_V1) if slot == appeal_signer_slot => {
+        (APPEAL_SIGNER_SLOT, OPERATION_APPEAL_FINANCE_TRANSACTION_SIGN_V1) => {
             let exact = request
                 .binding
                 .appeal_finance_signer_binding
@@ -579,19 +467,17 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_APPEAL_FINANCE_CHECKPOINT_SIGN_V1) if slot == appeal_checkpoint_slot => {
+        (APPEAL_CHECKPOINT_SLOT, OPERATION_APPEAL_FINANCE_CHECKPOINT_SIGN_V1) => {
             let digest =
                 decode_canonical::<[u8; 32]>(&request.payload, MAX_STREAM_TOKEN_FRAME_BYTES_V1)?;
             if digest == [0; 32] {
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_APPEAL_FINANCE_CHECKPOINT_LOAD_V1) if slot == appeal_checkpoint_slot => {
+        (APPEAL_CHECKPOINT_SLOT, OPERATION_APPEAL_FINANCE_CHECKPOINT_LOAD_V1) => {
             decode_canonical::<()>(&request.payload, MAX_STREAM_TOKEN_FRAME_BYTES_V1)?;
         }
-        (slot, OPERATION_APPEAL_FINANCE_CHECKPOINT_COMPARE_AND_SWAP_V1)
-            if slot == appeal_checkpoint_slot =>
-        {
+        (APPEAL_CHECKPOINT_SLOT, OPERATION_APPEAL_FINANCE_CHECKPOINT_COMPARE_AND_SWAP_V1) => {
             let compare = decode_canonical::<AppealFinanceCheckpointCompareAndSwapWireV1>(
                 &request.payload,
                 MAX_APPEAL_FINANCE_CHECKPOINT_FRAME_BYTES_V1,
@@ -608,9 +494,7 @@ fn validate_operation_payload(
                 .validate(checkpoint_max)
                 .map_err(|_| BrokerError::Rejected)?;
         }
-        (slot, OPERATION_POTR_SIGN_V1)
-            if slot == potr_gateway_slot || slot == potr_provider_slot =>
-        {
+        (slot @ (POTR_GATEWAY_SLOT | POTR_PROVIDER_SLOT), OPERATION_POTR_SIGN_V1) => {
             let signing = decode_canonical::<PotrSignRequestWireV1>(
                 &request.payload,
                 MAX_POTR_FRAME_BYTES_V1,
@@ -631,7 +515,7 @@ fn validate_operation_payload(
                 &signing.payload,
                 runtime.baseline_admission_policy.provider_id,
             )?;
-            if slot == potr_gateway_slot {
+            if slot == POTR_GATEWAY_SLOT {
                 if signing.expected_public_key.as_slice() != runtime.gateway_public_key.as_slice() {
                     return Err(BrokerError::BindingMismatch);
                 }
@@ -644,28 +528,28 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_GATEWAY_ACME_ORDER_CERTIFICATE_V1) if slot == gateway_acme_slot => {
+        (GATEWAY_ACME_SLOT, OPERATION_GATEWAY_ACME_ORDER_CERTIFICATE_V1) => {
             let order = decode_canonical::<GatewayAcmeOrderRequestWireV1>(
                 &request.payload,
                 MAX_GATEWAY_ACME_FRAME_BYTES_V1,
             )?;
             validate_gateway_acme_order(&order)?;
         }
-        (slot, OPERATION_GATEWAY_COMPLIANCE_RESOLVE_V1) if slot == gateway_compliance_slot => {
+        (GATEWAY_COMPLIANCE_SLOT, OPERATION_GATEWAY_COMPLIANCE_RESOLVE_V1) => {
             let resolve = decode_canonical::<GatewayComplianceResolveRequestWireV1>(
                 &request.payload,
                 128 * 1024,
             )?;
             validate_gateway_compliance_resolve_request(&resolve)?;
         }
-        (slot, OPERATION_GATEWAY_COMPLIANCE_FETCH_V1) if slot == gateway_compliance_slot => {
+        (GATEWAY_COMPLIANCE_SLOT, OPERATION_GATEWAY_COMPLIANCE_FETCH_V1) => {
             let fetch = decode_canonical::<GatewayComplianceFetchRequestWireV1>(
                 &request.payload,
                 MAX_GATEWAY_COMPLIANCE_FRAME_BYTES_V1,
             )?;
             validate_gateway_compliance_fetch_request(&fetch)?;
         }
-        (slot, OPERATION_POP_RUNTIME_RESOLVE_V1) if slot == pop_registry_slot => {
+        (POP_REGISTRY_SLOT, OPERATION_POP_RUNTIME_RESOLVE_V1) => {
             let exact = decode_canonical::<PopCredentialRuntimeBindingWireV1>(
                 &request.payload,
                 MAX_POP_RUNTIME_FRAME_BYTES_V1,
@@ -675,7 +559,7 @@ fn validate_operation_payload(
             }
             pop_runtime_bindings_from_wire(&request.binding)?;
         }
-        (slot, OPERATION_POP_ISSUER_SIGN_V1) if slot == pop_registry_slot => {
+        (POP_REGISTRY_SLOT, OPERATION_POP_ISSUER_SIGN_V1) => {
             let sign = decode_canonical::<PopIssuerSignRequestWireV1>(
                 &request.payload,
                 MAX_POP_RUNTIME_FRAME_BYTES_V1,
@@ -684,14 +568,14 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_POP_AUTHENTICATE_V1) if slot == pop_registry_slot => {
+        (POP_REGISTRY_SLOT, OPERATION_POP_AUTHENTICATE_V1) => {
             let authenticate = decode_canonical::<PopAuthenticateRequestWireV1>(
                 &request.payload,
                 MAX_POP_RUNTIME_FRAME_BYTES_V1,
             )?;
             validate_pop_authenticate_request(&authenticate)?;
         }
-        (slot, OPERATION_POP_REGISTRY_SUBMIT_V1) if slot == pop_registry_slot => {
+        (POP_REGISTRY_SLOT, OPERATION_POP_REGISTRY_SUBMIT_V1) => {
             let submit = decode_canonical::<PopRegistrySubmitRequestWireV1>(
                 &request.payload,
                 MAX_POP_REGISTRY_OPERATION_BYTES_V1,
@@ -704,7 +588,7 @@ fn validate_operation_payload(
                 .validate()
                 .map_err(|_| BrokerError::Rejected)?;
         }
-        (slot, OPERATION_POP_REGISTRY_NEXT_V1) if slot == pop_registry_slot => {
+        (POP_REGISTRY_SLOT, OPERATION_POP_REGISTRY_NEXT_V1) => {
             let next = decode_canonical::<PopRegistryNextRequestWireV1>(
                 &request.payload,
                 MAX_POP_RUNTIME_FRAME_BYTES_V1,
@@ -713,7 +597,7 @@ fn validate_operation_payload(
                 validate_pop_cursor(cursor)?;
             }
         }
-        (slot, OPERATION_POP_ISSUANCE_DRAFT_V1) if slot == pop_registry_slot => {
+        (POP_REGISTRY_SLOT, OPERATION_POP_ISSUANCE_DRAFT_V1) => {
             let draft = decode_canonical::<PopIssuanceDraftRequestWireV1>(
                 &request.payload,
                 MAX_POP_RUNTIME_FRAME_BYTES_V1,
@@ -722,7 +606,7 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_POP_WALLET_WRAP_DEK_V1) if slot == pop_registry_slot => {
+        (POP_REGISTRY_SLOT, OPERATION_POP_WALLET_WRAP_DEK_V1) => {
             let wrap = decode_canonical::<PopWalletWrapDekRequestWireV1>(
                 &request.payload,
                 MAX_POP_RUNTIME_FRAME_BYTES_V1,
@@ -731,7 +615,7 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_POP_WALLET_UNWRAP_DEK_V1) if slot == pop_registry_slot => {
+        (POP_REGISTRY_SLOT, OPERATION_POP_WALLET_UNWRAP_DEK_V1) => {
             let unwrap = decode_canonical::<PopWalletUnwrapDekRequestWireV1>(
                 &request.payload,
                 MAX_POP_RUNTIME_FRAME_BYTES_V1,
@@ -749,7 +633,7 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_POP_WALLET_WITNESS_V1) if slot == pop_registry_slot => {
+        (POP_REGISTRY_SLOT, OPERATION_POP_WALLET_WITNESS_V1) => {
             let witness = decode_canonical::<PopWalletWitnessRequestWireV1>(
                 &request.payload,
                 MAX_POP_PROJECTION_BYTES_V1,
@@ -764,44 +648,41 @@ fn validate_operation_payload(
                 .ok_or(BrokerError::BindingMismatch)?;
             validate_pop_projection(&witness.projection, exact)?;
         }
-        (slot, OPERATION_POP_FINALIZED_TIME_V1) if slot == pop_registry_slot => {
+        (POP_REGISTRY_SLOT, OPERATION_POP_FINALIZED_TIME_V1) => {
             decode_canonical::<()>(&request.payload, MAX_POP_RUNTIME_FRAME_BYTES_V1)?;
         }
-        (slot, OPERATION_POR_REPLAY_ARCHIVE_READINESS_V1)
-        | (slot, OPERATION_POR_REPLAY_ARCHIVE_CURRENT_HEAD_V1)
-            if slot == por_replay_archive_slot =>
-        {
+        (
+            POR_REPLAY_ARCHIVE_SLOT,
+            OPERATION_POR_REPLAY_ARCHIVE_READINESS_V1
+            | OPERATION_POR_REPLAY_ARCHIVE_CURRENT_HEAD_V1,
+        ) => {
             decode_canonical::<()>(
                 &request.payload,
                 MAX_POR_REPLAY_ARCHIVE_CONTROL_FRAME_BYTES_V1,
             )?;
         }
-        (slot, OPERATION_POR_REPLAY_ARCHIVE_APPEND_V1) if slot == por_replay_archive_slot => {
+        (POR_REPLAY_ARCHIVE_SLOT, OPERATION_POR_REPLAY_ARCHIVE_APPEND_V1) => {
             let append = decode_canonical::<PorReplayArchiveAppendRequestWireV1>(
                 &request.payload,
                 MAX_POR_REPLAY_ARCHIVE_FRAME_BYTES_V1,
             )?;
             validate_por_replay_archive_append_request(&append)?;
         }
-        (slot, OPERATION_POR_REPLAY_ARCHIVE_LOOKUP_V1) if slot == por_replay_archive_slot => {
+        (POR_REPLAY_ARCHIVE_SLOT, OPERATION_POR_REPLAY_ARCHIVE_LOOKUP_V1) => {
             let lookup = decode_canonical::<PorReplayArchiveLookupRequestWireV1>(
                 &request.payload,
                 MAX_POR_REPLAY_ARCHIVE_CONTROL_FRAME_BYTES_V1,
             )?;
             validate_por_replay_archive_lookup_request(&lookup, &request.binding)?;
         }
-        (slot, OPERATION_MODERATION_QUARANTINE_WRAP_DEK_V1)
-            if slot == moderation_quarantine_slot =>
-        {
+        (MODERATION_QUARANTINE_SLOT, OPERATION_MODERATION_QUARANTINE_WRAP_DEK_V1) => {
             let wrap = decode_canonical::<ModerationQuarantineWrapDekRequestWireV1>(
                 &request.payload,
                 MAX_MODERATION_QUARANTINE_OPERATION_BYTES_V1,
             )?;
             validate_moderation_quarantine_context_and_dek(wrap.context_digest, wrap.dek)?;
         }
-        (slot, OPERATION_MODERATION_QUARANTINE_UNWRAP_DEK_V1)
-            if slot == moderation_quarantine_slot =>
-        {
+        (MODERATION_QUARANTINE_SLOT, OPERATION_MODERATION_QUARANTINE_UNWRAP_DEK_V1) => {
             let unwrap = decode_nested_canonical::<ModerationQuarantineUnwrapDekRequestWireV1>(
                 &request.payload,
                 MAX_MODERATION_QUARANTINE_OPERATION_BYTES_V1,
@@ -812,39 +693,37 @@ fn validate_operation_payload(
             }
             validate_moderation_quarantine_wrapped_dek(&unwrap.wrapped_dek)?;
         }
-        (slot, OPERATION_QUALIFY_V1)
-            if slot == provider_ingest_resolver_slot
-                || slot == provider_ingest_checkpoint_slot
-                || slot == provider_ingest_source_slot
-                || slot == provider_ingest_retention_slot
-                || slot == reputation_retention_slot =>
-        {
+        (
+            PROVIDER_RESOLVER_SLOT
+            | PROVIDER_CHECKPOINT_SLOT
+            | PROVIDER_SOURCE_SLOT
+            | PROVIDER_RETENTION_SLOT
+            | REPUTATION_RETENTION_SLOT,
+            OPERATION_QUALIFY_V1,
+        ) => {
             decode_canonical::<()>(&request.payload, MAX_OPERATION_FRAME_BYTES_V1)?;
         }
-        (slot, OPERATION_PROVIDER_INGEST_SOURCE_READINESS_V1)
-            if slot == provider_ingest_source_slot =>
-        {
+        (PROVIDER_SOURCE_SLOT, OPERATION_PROVIDER_INGEST_SOURCE_READINESS_V1) => {
             decode_canonical::<()>(&request.payload, MAX_OPERATION_FRAME_BYTES_V1)?;
         }
-        (slot, OPERATION_PROVIDER_INGEST_SOURCE_FETCH_V1)
-            if slot == provider_ingest_source_slot =>
-        {
+        (PROVIDER_SOURCE_SLOT, OPERATION_PROVIDER_INGEST_SOURCE_FETCH_V1) => {
             let fetch = decode_canonical::<ProviderIngestSourceFetchRequestWireV1>(
                 &request.payload,
                 MAX_PROVIDER_INGEST_SOURCE_REQUEST_BYTES_V1,
             )?;
             validate_source_fetch_request(&fetch, &request.binding, None)?;
         }
-        (slot, OPERATION_SIGN_V1) if slot == signer_slot => {
+        (GOVERNANCE_SIGNER_SLOT, OPERATION_SIGN_V1) => {
             let signing = decode_canonical::<SignRequestWireV1>(
                 &request.payload,
                 MAX_OPERATION_FRAME_BYTES_V1,
             )?;
             validate_signing_payload_len(signing.payload.len())?;
         }
-        (slot, OPERATION_GOVERNANCE_REQUEST_AUTHENTICATE_V1)
-            if slot == ipfs_auth_slot || slot == head_auth_slot =>
-        {
+        (
+            slot @ (GOVERNANCE_IPFS_AUTH_SLOT | GOVERNANCE_HEAD_AUTH_SLOT),
+            OPERATION_GOVERNANCE_REQUEST_AUTHENTICATE_V1,
+        ) => {
             let wire = decode_canonical::<GovernanceRequestAuthRequestWireV1>(
                 &request.payload,
                 MAX_GOVERNANCE_REQUEST_AUTH_FRAME_BYTES_V1,
@@ -854,7 +733,7 @@ fn validate_operation_payload(
                 .governance_request_auth_max_body_bytes
                 .ok_or(BrokerError::BindingMismatch)?;
             let descriptor = governance_request_auth_from_wire(&wire, max_body_bytes)?;
-            let expected_scope = if slot == ipfs_auth_slot {
+            let expected_scope = if slot == GOVERNANCE_IPFS_AUTH_SLOT {
                 sorafs_node::GovernanceDagAuthenticationScope::Ipfs
             } else {
                 sorafs_node::GovernanceDagAuthenticationScope::SignedHead
@@ -863,14 +742,14 @@ fn validate_operation_payload(
                 return Err(BrokerError::BindingMismatch);
             }
         }
-        (slot, OPERATION_SEALED_LOAD_V1) if slot == checkpoint_slot => {
+        (GOVERNANCE_CHECKPOINT_SLOT, OPERATION_SEALED_LOAD_V1) => {
             let load = decode_canonical::<SealedLoadRequestWireV1>(
                 &request.payload,
                 MAX_OPERATION_FRAME_BYTES_V1,
             )?;
             sealed_slot_from_wire(load.slot)?;
         }
-        (slot, OPERATION_SEALED_COMPARE_AND_SWAP_V1) if slot == checkpoint_slot => {
+        (GOVERNANCE_CHECKPOINT_SLOT, OPERATION_SEALED_COMPARE_AND_SWAP_V1) => {
             let compare_and_swap = decode_canonical::<SealedCompareAndSwapRequestWireV1>(
                 &request.payload,
                 MAX_OPERATION_FRAME_BYTES_V1,
@@ -886,7 +765,7 @@ fn validate_operation_payload(
                 &compare_and_swap.next.payload,
             )?;
         }
-        (slot, OPERATION_SEALED_DELETE_V1) if slot == checkpoint_slot => {
+        (GOVERNANCE_CHECKPOINT_SLOT, OPERATION_SEALED_DELETE_V1) => {
             let delete = decode_canonical::<SealedDeleteRequestWireV1>(
                 &request.payload,
                 MAX_OPERATION_FRAME_BYTES_V1,
@@ -896,14 +775,10 @@ fn validate_operation_payload(
                 delete.expected_revision,
             )?;
         }
-        (slot, OPERATION_PROVIDER_INGEST_RESOLVER_READINESS_V1)
-            if slot == provider_ingest_resolver_slot =>
-        {
+        (PROVIDER_RESOLVER_SLOT, OPERATION_PROVIDER_INGEST_RESOLVER_READINESS_V1) => {
             decode_canonical::<()>(&request.payload, MAX_OPERATION_FRAME_BYTES_V1)?;
         }
-        (slot, OPERATION_PROVIDER_INGEST_RESOLVE_SIGNER_V1)
-            if slot == provider_ingest_resolver_slot =>
-        {
+        (PROVIDER_RESOLVER_SLOT, OPERATION_PROVIDER_INGEST_RESOLVE_SIGNER_V1) => {
             let resolve = decode_canonical::<ProviderIngestResolveSignerRequestWireV1>(
                 &request.payload,
                 MAX_OPERATION_FRAME_BYTES_V1,
@@ -918,16 +793,14 @@ fn validate_operation_payload(
                 return Err(BrokerError::BindingMismatch);
             }
         }
-        (slot, OPERATION_PROVIDER_INGEST_SIGN_V1) if slot == provider_ingest_signer_slot => {
+        (PROVIDER_SIGNER_SLOT, OPERATION_PROVIDER_INGEST_SIGN_V1) => {
             let (context, _expected, payload) = decode_provider_ingest_sign_operation(request)?;
             ensure_provider_ingest_completion_payload_context(&payload, &context)?;
             if let Some(expected_chain_id) = session_chain_id {
                 ensure_transaction_session_chain(&payload, expected_chain_id)?;
             }
         }
-        (slot, OPERATION_PROVIDER_INGEST_CHECKPOINT_LOAD_V1)
-            if slot == provider_ingest_checkpoint_slot =>
-        {
+        (PROVIDER_CHECKPOINT_SLOT, OPERATION_PROVIDER_INGEST_CHECKPOINT_LOAD_V1) => {
             let version = decode_canonical::<u8>(
                 &request.payload,
                 MAX_PROVIDER_INGEST_CHECKPOINT_FRAME_BYTES_V1,
@@ -936,9 +809,7 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_PROVIDER_INGEST_CHECKPOINT_COMPARE_AND_SWAP_V1)
-            if slot == provider_ingest_checkpoint_slot =>
-        {
+        (PROVIDER_CHECKPOINT_SLOT, OPERATION_PROVIDER_INGEST_CHECKPOINT_COMPARE_AND_SWAP_V1) => {
             let compare = decode_canonical::<ProviderIngestCheckpointCompareAndSwapRequestWireV1>(
                 &request.payload,
                 MAX_OPERATION_FRAME_BYTES_V1,
@@ -959,18 +830,14 @@ fn validate_operation_payload(
             )
             .map_err(|_| BrokerError::Rejected)?;
         }
-        (slot, OPERATION_PROVIDER_INGEST_RETENTION_LOAD_V1)
-            if slot == provider_ingest_retention_slot =>
-        {
+        (PROVIDER_RETENTION_SLOT, OPERATION_PROVIDER_INGEST_RETENTION_LOAD_V1) => {
             let load = decode_canonical::<ProviderIngestRetentionLoadRequestWireV1>(
                 &request.payload,
                 MAX_OPERATION_FRAME_BYTES_V1,
             )?;
             validate_provider_ingest_chain_id(&load.chain_id)?;
         }
-        (slot, OPERATION_PROVIDER_INGEST_RETENTION_COMPARE_AND_SWAP_V1)
-            if slot == provider_ingest_retention_slot =>
-        {
+        (PROVIDER_RETENTION_SLOT, OPERATION_PROVIDER_INGEST_RETENTION_COMPARE_AND_SWAP_V1) => {
             let compare = decode_canonical::<ProviderIngestRetentionCompareAndSwapRequestWireV1>(
                 &request.payload,
                 MAX_OPERATION_FRAME_BYTES_V1,
@@ -997,16 +864,14 @@ fn validate_operation_payload(
                 return Err(BrokerError::BindingMismatch);
             }
         }
-        (slot, OPERATION_REPUTATION_RETENTION_LOAD_V1) if slot == reputation_retention_slot => {
+        (REPUTATION_RETENTION_SLOT, OPERATION_REPUTATION_RETENTION_LOAD_V1) => {
             let load = decode_canonical::<ReputationRetentionLoadRequestWireV1>(
                 &request.payload,
                 MAX_REPUTATION_RETENTION_FRAME_BYTES_V1,
             )?;
             validate_provider_ingest_chain_id(&load.chain_id)?;
         }
-        (slot, OPERATION_REPUTATION_RETENTION_COMPARE_AND_SWAP_V1)
-            if slot == reputation_retention_slot =>
-        {
+        (REPUTATION_RETENTION_SLOT, OPERATION_REPUTATION_RETENTION_COMPARE_AND_SWAP_V1) => {
             let compare = decode_canonical::<ReputationRetentionCompareAndSwapRequestWireV1>(
                 &request.payload,
                 MAX_REPUTATION_RETENTION_FRAME_BYTES_V1,
@@ -1036,19 +901,20 @@ fn validate_operation_payload(
                 return Err(BrokerError::BindingMismatch);
             }
         }
-        (slot, OPERATION_QUALIFY_V1)
-            if slot == evidence_webauthn_slot
-                || slot == evidence_grants_slot
-                || slot == evidence_receipt_signer_slot
-                || slot == evidence_erasure_slot
-                || slot == evidence_checkpoint_slot
-                || slot == moderation_checkpoint_slot
-                || slot == evidence_archive_slot
-                || slot == evidence_transparency_publisher_slot =>
-        {
+        (
+            EVIDENCE_WEBAUTHN_SLOT
+            | EVIDENCE_GRANTS_SLOT
+            | EVIDENCE_RECEIPT_SIGNER_SLOT
+            | EVIDENCE_ERASURE_SLOT
+            | EVIDENCE_CHECKPOINT_SLOT
+            | MODERATION_CHECKPOINT_SLOT
+            | EVIDENCE_ARCHIVE_SLOT
+            | EVIDENCE_TRANSPARENCY_PUBLISHER_SLOT,
+            OPERATION_QUALIFY_V1,
+        ) => {
             decode_canonical::<()>(&request.payload, MAX_EVIDENCE_VIEWER_CONTROL_BYTES_V1)?;
         }
-        (slot, OPERATION_EVIDENCE_VIEWER_ISSUE_CHALLENGE_V1) if slot == evidence_webauthn_slot => {
+        (EVIDENCE_WEBAUTHN_SLOT, OPERATION_EVIDENCE_VIEWER_ISSUE_CHALLENGE_V1) => {
             let issue = decode_canonical::<EvidenceViewerIssueChallengeRequestWireV1>(
                 &request.payload,
                 MAX_EVIDENCE_VIEWER_CONTROL_BYTES_V1,
@@ -1069,9 +935,7 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_EVIDENCE_VIEWER_VERIFY_AND_CONSUME_V1)
-            if slot == evidence_webauthn_slot =>
-        {
+        (EVIDENCE_WEBAUTHN_SLOT, OPERATION_EVIDENCE_VIEWER_VERIFY_AND_CONSUME_V1) => {
             let verify = decode_canonical::<EvidenceViewerVerifyAndConsumeRequestWireV1>(
                 &request.payload,
                 MAX_EVIDENCE_VIEWER_CONTROL_BYTES_V1,
@@ -1093,14 +957,14 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_EVIDENCE_VIEWER_GRANT_ISSUE_V1) if slot == evidence_grants_slot => {
+        (EVIDENCE_GRANTS_SLOT, OPERATION_EVIDENCE_VIEWER_GRANT_ISSUE_V1) => {
             let issue = decode_canonical::<EvidenceViewerGrantIssueRequestWireV1>(
                 &request.payload,
                 MAX_EVIDENCE_VIEWER_CLAIMS_BYTES_V1,
             )?;
             validate_evidence_viewer_grant_claims(&issue.claims, &request.binding)?;
         }
-        (slot, OPERATION_EVIDENCE_VIEWER_GRANT_VERIFY_V1) if slot == evidence_grants_slot => {
+        (EVIDENCE_GRANTS_SLOT, OPERATION_EVIDENCE_VIEWER_GRANT_VERIFY_V1) => {
             let verify = decode_canonical::<EvidenceViewerGrantVerifyRequestWireV1>(
                 &request.payload,
                 MAX_EVIDENCE_VIEWER_CONTROL_BYTES_V1,
@@ -1113,7 +977,7 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_EVIDENCE_VIEWER_GRANT_REVOKE_V1) if slot == evidence_grants_slot => {
+        (EVIDENCE_GRANTS_SLOT, OPERATION_EVIDENCE_VIEWER_GRANT_REVOKE_V1) => {
             let revoke = decode_canonical::<EvidenceViewerGrantRevokeRequestWireV1>(
                 &request.payload,
                 MAX_EVIDENCE_VIEWER_CONTROL_BYTES_V1,
@@ -1122,9 +986,7 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_EVIDENCE_VIEWER_RECEIPT_SIGN_V1)
-            if slot == evidence_receipt_signer_slot =>
-        {
+        (EVIDENCE_RECEIPT_SIGNER_SLOT, OPERATION_EVIDENCE_VIEWER_RECEIPT_SIGN_V1) => {
             let sign = decode_canonical::<SignRequestWireV1>(
                 &request.payload,
                 MAX_EVIDENCE_VIEWER_CONTROL_BYTES_V1,
@@ -1135,7 +997,7 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_EVIDENCE_VIEWER_ERASE_V1) if slot == evidence_erasure_slot => {
+        (EVIDENCE_ERASURE_SLOT, OPERATION_EVIDENCE_VIEWER_ERASE_V1) => {
             let erase = decode_canonical::<EvidenceViewerEraseRequestWireV1>(
                 &request.payload,
                 MAX_EVIDENCE_VIEWER_CONTROL_BYTES_V1,
@@ -1148,14 +1010,10 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_EVIDENCE_VIEWER_CHECKPOINT_LOAD_V1)
-            if slot == evidence_checkpoint_slot =>
-        {
+        (EVIDENCE_CHECKPOINT_SLOT, OPERATION_EVIDENCE_VIEWER_CHECKPOINT_LOAD_V1) => {
             decode_canonical::<()>(&request.payload, MAX_EVIDENCE_VIEWER_CONTROL_BYTES_V1)?;
         }
-        (slot, OPERATION_EVIDENCE_VIEWER_CHECKPOINT_COMPARE_AND_SWAP_V1)
-            if slot == evidence_checkpoint_slot =>
-        {
+        (EVIDENCE_CHECKPOINT_SLOT, OPERATION_EVIDENCE_VIEWER_CHECKPOINT_COMPARE_AND_SWAP_V1) => {
             let compare = decode_canonical::<EvidenceViewerCheckpointCompareAndSwapRequestWireV1>(
                 &request.payload,
                 MAX_EVIDENCE_VIEWER_BULK_FRAME_BYTES_V1,
@@ -1165,12 +1023,10 @@ fn validate_operation_payload(
             }
             decode_evidence_viewer_checkpoint_record(&compare.next_record, &request.binding)?;
         }
-        (slot, OPERATION_MODERATION_CHECKPOINT_LOAD_V1) if slot == moderation_checkpoint_slot => {
+        (MODERATION_CHECKPOINT_SLOT, OPERATION_MODERATION_CHECKPOINT_LOAD_V1) => {
             decode_canonical::<()>(&request.payload, MAX_EVIDENCE_VIEWER_CONTROL_BYTES_V1)?;
         }
-        (slot, OPERATION_MODERATION_CHECKPOINT_COMPARE_AND_SWAP_V1)
-            if slot == moderation_checkpoint_slot =>
-        {
+        (MODERATION_CHECKPOINT_SLOT, OPERATION_MODERATION_CHECKPOINT_COMPARE_AND_SWAP_V1) => {
             let compare = decode_canonical::<EvidenceViewerCheckpointCompareAndSwapRequestWireV1>(
                 &request.payload,
                 MAX_EVIDENCE_VIEWER_BULK_FRAME_BYTES_V1,
@@ -1180,7 +1036,7 @@ fn validate_operation_payload(
             }
             decode_moderation_checkpoint_record(&compare.next_record, &request.binding)?;
         }
-        (slot, OPERATION_EVIDENCE_VIEWER_ARCHIVE_INSTALL_V1) if slot == evidence_archive_slot => {
+        (EVIDENCE_ARCHIVE_SLOT, OPERATION_EVIDENCE_VIEWER_ARCHIVE_INSTALL_V1) => {
             let install = decode_canonical::<EvidenceViewerArchiveInstallRequestWireV1>(
                 &request.payload,
                 MAX_EVIDENCE_VIEWER_BULK_FRAME_BYTES_V1,
@@ -1200,7 +1056,7 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_EVIDENCE_VIEWER_ARCHIVE_READ_V1) if slot == evidence_archive_slot => {
+        (EVIDENCE_ARCHIVE_SLOT, OPERATION_EVIDENCE_VIEWER_ARCHIVE_READ_V1) => {
             let read = decode_canonical::<EvidenceViewerArchiveReadRequestWireV1>(
                 &request.payload,
                 MAX_EVIDENCE_VIEWER_CONTROL_BYTES_V1,
@@ -1209,14 +1065,13 @@ fn validate_operation_payload(
                 return Err(BrokerError::Rejected);
             }
         }
-        (slot, OPERATION_EVIDENCE_VIEWER_TRANSPARENCY_LOAD_V1)
-            if slot == evidence_transparency_publisher_slot =>
-        {
+        (EVIDENCE_TRANSPARENCY_PUBLISHER_SLOT, OPERATION_EVIDENCE_VIEWER_TRANSPARENCY_LOAD_V1) => {
             decode_canonical::<()>(&request.payload, MAX_EVIDENCE_VIEWER_CONTROL_BYTES_V1)?;
         }
-        (slot, OPERATION_EVIDENCE_VIEWER_TRANSPARENCY_COMPARE_AND_PUBLISH_V1)
-            if slot == evidence_transparency_publisher_slot =>
-        {
+        (
+            EVIDENCE_TRANSPARENCY_PUBLISHER_SLOT,
+            OPERATION_EVIDENCE_VIEWER_TRANSPARENCY_COMPARE_AND_PUBLISH_V1,
+        ) => {
             let body = decode_canonical::<
                     sorafs_node::evidence_viewer::transparency_producer::
                         EvidenceViewerTransparencyHeadBodyV1,

@@ -1149,10 +1149,10 @@ Subsequent source reconciliation and exact-ingress lifecycle, restart,
 provenance, and invalid-QC quarantine regressions bind one actor-global
 logical owner across its physical retries.
 Seven physical-cut, adapter-capability, aggregate-rebase, and ineligible-driver
-regressions bring the current source-bound inventory to 813 exact tests across
-39 modules and 82 pre-network legs.
+regressions bring the current source-bound inventory to 809 exact tests across
+38 modules and 81 pre-network legs.
 Its canonical module/test TSV inventory SHA-256 is
-`708e0ed0221056b20b9d9f03f1ea8cd07225b0c84c39ad18dd25402e090fb30f`.
+`5a41c612386f5fd46245296c52c04fa1cf5480f71fc0524cc070465637a15f1d`.
 Nine of those legs execute the separate 397-test G-UNIT focus inventory. Its
 canonical source-derived inventory contains 398 TSV lines and has SHA-256
 `69306f32aa225e45c9f3374966884a4d0f47c7320eb8ea516f1b39543182bbf8`.
@@ -1389,7 +1389,7 @@ authenticated-non-validator, and two-anonymous owners (`4N+2H+2` total)
 capacity-negative boundary and the exact
 PrepareQC count-and-power quorum regressions. Its four integration tests run
 together under their module filter; the complete pre-network corridor now has
-82 legs, including separate exact status and atomic lane-certificate decode
+81 legs, including separate exact status and atomic lane-certificate decode
 contracts, nine G-UNIT execution-receipt legs, the source-attested Native AMX
 fixture check, two `iroha_config` geometry modules, the two new `iroha_p2p`
 geometry modules, the shared-byte-budget module, the daemon genesis module,
@@ -1400,7 +1400,7 @@ data-model module legs. Immediately before completion publication, the runner
 also revalidates the source-bound localnet binary bundle. The data-model modules are
 discovered and executed against `iroha_data_model`; they cannot fall through to
 the `iroha_core` runner.
-The current 813-test inventory is a mechanically checked
+The current 809-test inventory is a mechanically checked
 source contract, not execution evidence; the
 complete inventory must still run as one clean committed, detached,
 source-sealed release leg before it becomes release evidence.
@@ -1585,8 +1585,8 @@ and real-network execution before it reduces release debt:
 bash scripts/run_sumeragi_v2_release_gates.sh --pr
 ```
 
-Before those longer scenarios, the PR gate inventories 813 exact production
-liveness tests and executes all 39 owning Rust modules serially. The release
+Before those longer scenarios, the PR gate inventories 809 exact production
+liveness tests and executes all 38 owning Rust modules serially. The release
 profile additionally records nine G-UNIT legs executing a separate 397-test
 focus inventory. The
 inventory includes the reducer exact-lock and adapter consumer-epoch
@@ -2000,8 +2000,8 @@ without terminal validation it cannot publish external completion.
 
 On success, the runner publishes exactly
 `release-runner/output/release/RELEASE_COMPLETED.json` beneath the bootstrap
-evidence directory. That receipt binds the 82 pre-network corridor legs and
-their exact 813-test production inventory, the separate 397-test G-UNIT
+evidence directory. That receipt binds the 81 pre-network corridor legs and
+their exact 809-test production inventory, the separate 397-test G-UNIT
 inventory, semantic test names/counts, commands, logs, source-bound localnet
 binary attestation, and resolved tool identities; the formal completion, pinned harness lock, formal
 toolchain, proof ledger/evidence/log; all 160 matrix logs; the chaos

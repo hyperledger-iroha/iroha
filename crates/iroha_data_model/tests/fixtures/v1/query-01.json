@@ -1,0 +1,16 @@
+{
+            "iterable": {
+                "type": "FindDomains",
+                "params": {
+                    "limit": 5,
+                    "offset": 1,
+                    "fetch_size": 10,
+                    "sort_by_metadata_key": "ui.order",
+                    "order": "Desc"
+                },
+                "predicate": {
+                    "equals": [
+                        {"field": "authority", "value": "__AUTHORITY__"}
+                    ]
+                }
+            }

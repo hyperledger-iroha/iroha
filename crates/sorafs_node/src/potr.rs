@@ -2295,6 +2295,22 @@ mod tests {
         sign_potr_receipt_v1(receipt, gateway_key, provider_key).expect("sign receipt")
     }
 
+    fn open_test_tracker(dir: &TempDir, context: &str) -> PotrTracker {
+        PotrTracker::open(dir.path(), 8, POTR_TRACKER_DEFAULT_CHECKPOINT_MAX_BYTES_V1)
+            .expect(context)
+    }
+
+    fn stored_receipt_status(
+        tracker: &PotrTracker,
+        receipt_digest: &[u8; 32],
+        context: &str,
+    ) -> PotrReceiptStatusV1 {
+        tracker
+            .status(receipt_digest)
+            .expect("status")
+            .expect(context)
+    }
+
     #[test]
     fn final_signed_receipt_is_atomic_restart_safe_and_idempotent() {
         let (admission, gateway_key, provider_key) = governed_fixture();
@@ -2310,9 +2326,7 @@ mod tests {
         let digest = receipt.signed_receipt_digest().expect("signed digest");
         let dir = TempDir::new().expect("state dir");
         let repair = RecordingRepair::default();
-        let tracker =
-            PotrTracker::open(dir.path(), 8, POTR_TRACKER_DEFAULT_CHECKPOINT_MAX_BYTES_V1)
-                .expect("open tracker");
+        let tracker = open_test_tracker(&dir, "open tracker");
         assert!(matches!(
             tracker
                 .record_receipt(
@@ -2339,9 +2353,7 @@ mod tests {
         ));
         drop(tracker);
 
-        let restored =
-            PotrTracker::open(dir.path(), 8, POTR_TRACKER_DEFAULT_CHECKPOINT_MAX_BYTES_V1)
-                .expect("restore tracker");
+        let restored = open_test_tracker(&dir, "restore tracker");
         assert_eq!(
             restored
                 .status(&digest)
@@ -2428,9 +2440,7 @@ mod tests {
         let receipt_digest = receipt.signed_receipt_digest().expect("receipt digest");
         let dir = TempDir::new().expect("state dir");
         let failing = RecordingRepair::proof_failing(1);
-        let tracker =
-            PotrTracker::open(dir.path(), 8, POTR_TRACKER_DEFAULT_CHECKPOINT_MAX_BYTES_V1)
-                .expect("tracker");
+        let tracker = open_test_tracker(&dir, "tracker");
         assert!(matches!(
             tracker.record_receipt(
                 receipt,
@@ -2441,17 +2451,12 @@ mod tests {
             ),
             Err(PotrTrackerError::ProofOutcomeHandoff(_))
         ));
-        let persisted = tracker
-            .status(&receipt_digest)
-            .expect("status")
-            .expect("persisted receipt");
+        let persisted = stored_receipt_status(&tracker, &receipt_digest, "persisted receipt");
         assert_eq!(persisted.proof_outcome_receipt_digest, None);
         assert_eq!(persisted.repair_receipt_digest, None);
         drop(tracker);
 
-        let restored =
-            PotrTracker::open(dir.path(), 8, POTR_TRACKER_DEFAULT_CHECKPOINT_MAX_BYTES_V1)
-                .expect("restore");
+        let restored = open_test_tracker(&dir, "restore");
         assert_eq!(
             restored
                 .admission_policy_floor(admission.provider_id())
@@ -2467,10 +2472,7 @@ mod tests {
             1
         );
         assert!(
-            restored
-                .status(&receipt_digest)
-                .expect("status")
-                .expect("persisted receipt")
+            stored_receipt_status(&restored, &receipt_digest, "persisted receipt")
                 .proof_outcome_receipt_digest
                 .is_some()
         );
@@ -2511,10 +2513,8 @@ mod tests {
             ),
             Err(PotrTrackerError::ProofOutcomeAcknowledgementMismatch)
         ));
-        let pending_success = tracker
-            .status(&success_digest)
-            .expect("status")
-            .expect("receipt remains durable");
+        let pending_success =
+            stored_receipt_status(&tracker, &success_digest, "receipt remains durable");
         assert_eq!(pending_success.proof_outcome_receipt_digest, None);
         assert_eq!(pending_success.repair_receipt_digest, None);
 
@@ -2526,10 +2526,7 @@ mod tests {
             1
         );
         assert_eq!(
-            tracker
-                .status(&success_digest)
-                .expect("status")
-                .expect("completed receipt")
+            stored_receipt_status(&tracker, &success_digest, "completed receipt")
                 .proof_outcome_receipt_digest,
             Some(
                 potr_proof_outcome_operation_id_v1(
@@ -2562,10 +2559,8 @@ mod tests {
             ),
             Err(PotrTrackerError::RepairAcknowledgementMismatch)
         ));
-        let pending_missed = tracker
-            .status(&missed_digest)
-            .expect("status")
-            .expect("receipt remains durable");
+        let pending_missed =
+            stored_receipt_status(&tracker, &missed_digest, "receipt remains durable");
         assert!(pending_missed.proof_outcome_receipt_digest.is_some());
         assert_eq!(pending_missed.repair_receipt_digest, None);
 
@@ -2576,10 +2571,7 @@ mod tests {
             1
         );
         assert_eq!(
-            tracker
-                .status(&missed_digest)
-                .expect("status")
-                .expect("completed receipt")
+            stored_receipt_status(&tracker, &missed_digest, "completed receipt")
                 .repair_receipt_digest,
             Some(sorafs_repair_task_id_v1(missed_digest))
         );
@@ -2600,9 +2592,7 @@ mod tests {
         let receipt_digest = receipt.signed_receipt_digest().expect("receipt digest");
         let dir = TempDir::new().expect("state dir");
         let failing = RecordingRepair::failing(1);
-        let tracker =
-            PotrTracker::open(dir.path(), 8, POTR_TRACKER_DEFAULT_CHECKPOINT_MAX_BYTES_V1)
-                .expect("tracker");
+        let tracker = open_test_tracker(&dir, "tracker");
         assert!(matches!(
             tracker.record_receipt(
                 receipt,
@@ -2614,18 +2604,13 @@ mod tests {
             Err(PotrTrackerError::RepairHandoff(_))
         ));
         assert_eq!(
-            tracker
-                .status(&receipt_digest)
-                .expect("status")
-                .expect("persisted receipt")
+            stored_receipt_status(&tracker, &receipt_digest, "persisted receipt")
                 .repair_receipt_digest,
             None
         );
         drop(tracker);
 
-        let restored =
-            PotrTracker::open(dir.path(), 8, POTR_TRACKER_DEFAULT_CHECKPOINT_MAX_BYTES_V1)
-                .expect("restore");
+        let restored = open_test_tracker(&dir, "restore");
         let repair = RecordingRepair::default();
         assert_eq!(
             restored
@@ -2747,9 +2732,7 @@ mod tests {
         );
         let dir = TempDir::new().expect("state dir");
         let repair = RecordingRepair::default();
-        let tracker =
-            PotrTracker::open(dir.path(), 8, POTR_TRACKER_DEFAULT_CHECKPOINT_MAX_BYTES_V1)
-                .expect("tracker");
+        let tracker = open_test_tracker(&dir, "tracker");
         tracker
             .record_receipt(
                 first.clone(),
@@ -2770,9 +2753,7 @@ mod tests {
             .expect("rotated policy receipt");
         drop(tracker);
 
-        let restored =
-            PotrTracker::open(dir.path(), 8, POTR_TRACKER_DEFAULT_CHECKPOINT_MAX_BYTES_V1)
-                .expect("restore");
+        let restored = open_test_tracker(&dir, "restore");
         assert_eq!(
             restored
                 .admission_policy_floor(admission.provider_id())
@@ -2871,6 +2852,16 @@ mod tests {
         ensure_private_state_directory(path).expect("create private PoTR state directory");
     }
 
+    fn checkpoint_store_fixture() -> (TempDir, PotrCheckpointStore) {
+        let directory = TempDir::new().expect("temporary directory");
+        let store = PotrCheckpointStore::new(
+            directory.path(),
+            POTR_TRACKER_DEFAULT_CHECKPOINT_MAX_BYTES_V1,
+        )
+        .expect("PoTR checkpoint store");
+        (directory, store)
+    }
+
     fn assert_distinct_potr_directory_identities() {
         let outer = TempDir::new().expect("temporary directory");
         let first = outer.path().join("first");
@@ -2884,12 +2875,7 @@ mod tests {
     }
 
     fn assert_hardlinked_potr_checkpoint_is_rejected() {
-        let directory = TempDir::new().expect("temporary directory");
-        let store = PotrCheckpointStore::new(
-            directory.path(),
-            POTR_TRACKER_DEFAULT_CHECKPOINT_MAX_BYTES_V1,
-        )
-        .expect("PoTR checkpoint store");
+        let (directory, store) = checkpoint_store_fixture();
         let outside = directory.path().join("outside.to");
         fs::write(&outside, b"outside").expect("outside file");
         #[cfg(unix)]
@@ -2955,12 +2941,7 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn potr_checkpoint_store_replaces_existing_destination() {
-        let directory = TempDir::new().expect("temporary directory");
-        let store = PotrCheckpointStore::new(
-            directory.path(),
-            POTR_TRACKER_DEFAULT_CHECKPOINT_MAX_BYTES_V1,
-        )
-        .expect("PoTR checkpoint store");
+        let (_directory, store) = checkpoint_store_fixture();
         let first = store
             .commit(&empty_checkpoint(1), None)
             .expect("first PoTR checkpoint");
@@ -2979,12 +2960,7 @@ mod tests {
     fn unix_potr_checkpoint_open_rejects_symlink_and_hardlink_targets() {
         use std::os::unix::fs::symlink;
 
-        let symlink_directory = TempDir::new().expect("temporary directory");
-        let store = PotrCheckpointStore::new(
-            symlink_directory.path(),
-            POTR_TRACKER_DEFAULT_CHECKPOINT_MAX_BYTES_V1,
-        )
-        .expect("PoTR checkpoint store");
+        let (symlink_directory, store) = checkpoint_store_fixture();
         let outside = symlink_directory.path().join("outside.to");
         fs::write(&outside, b"outside").expect("outside file");
         symlink(&outside, &store.checkpoint_path).expect("checkpoint symlink");

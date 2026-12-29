@@ -2128,15 +2128,7 @@ mod tests {
     #[test]
     fn parse_red_team_report_extracts_metadata() {
         let report = NamedTempFile::new().expect("temp report");
-        let body = r#"
-- **Drill ID:** 20261012-operation-test
-- **Date & window:** 2026-10-12 10:00Z – 12:00Z
-- **Scenario class:** smuggling
-- **Operators:** Alice Example, Bob Beta
-- **Dashboards frozen from commit:** deadbeefcafebabe1234
-- **Evidence bundle:** artifacts/ministry/red-team/2026-10/operation-test/
-- **SoraFS CID (optional):** bafybeicid123
-"#;
+        let body = include_str!("fixtures/v1/ministry-01.md");
         std::fs::write(report.path(), body).expect("write report");
 
         let scenario = super::parse_red_team_report(report.path()).expect("parse report");

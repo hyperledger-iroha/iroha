@@ -1,0 +1,6 @@
+
+seiyaku OpaqueInstructionSubmission {
+  kotoage fn submit(bytes record_instruction) authorize("AssetTransferRole") {
+    execute_instruction(record_instruction);
+  }
+}

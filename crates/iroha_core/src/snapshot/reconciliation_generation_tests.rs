@@ -1,4 +1,82 @@
 
+    fn snapshot_store_fixture() -> (tempfile::TempDir, PathBuf) {
+        let tmp_root = tempdir().unwrap();
+        let store_dir = tmp_root.path().join("snapshot");
+        (tmp_root, store_dir)
+    }
+
+    fn snapshot_signing_fixture() -> (tempfile::TempDir, PathBuf, KeyPair) {
+        let (tmp_root, store_dir) = snapshot_store_fixture();
+        let key_pair = checked_random_snapshot_keypair();
+        (tmp_root, store_dir, key_pair)
+    }
+
+    fn snapshot_fixture() -> (tempfile::TempDir, PathBuf, State, KeyPair) {
+        let (tmp_root, store_dir) = snapshot_store_fixture();
+        let state = state_factory();
+        let key_pair = checked_random_snapshot_keypair();
+        (tmp_root, store_dir, state, key_pair)
+    }
+
+    fn written_snapshot_fixture() -> (tempfile::TempDir, PathBuf, State, KeyPair) {
+        let (tmp_root, store_dir, state, key_pair) = snapshot_fixture();
+        try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).unwrap();
+        (tmp_root, store_dir, state, key_pair)
+    }
+
+    fn read_test_snapshot(
+        store_dir: &Path,
+        state: &State,
+        key_pair: &KeyPair,
+    ) -> Result<State, TryReadError> {
+        try_read_snapshot(
+            store_dir,
+            &Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test,
+            BlockCount(state.view().height()),
+            TEST_CHUNK_SIZE,
+            key_pair.public_key(),
+            &state.chain_id,
+            &crate::state::default_zk_config(),
+            #[cfg(feature = "telemetry")]
+            StateTelemetry::default(),
+        )
+    }
+
+    fn snapshot_read_error(store_dir: &Path, state: &State, key_pair: &KeyPair) -> TryReadError {
+        let Err(error) = read_test_snapshot(store_dir, state, key_pair) else {
+            panic!("should not be ok")
+        };
+        error
+    }
+
+    fn store_two_log_blocks(
+        state: &mut State,
+        kura: &Arc<Kura>,
+    ) -> (Arc<SignedBlock>, Arc<SignedBlock>) {
+        let block1 = signed_block_after_transaction(accepted_log_transaction("first"), None);
+        store_block_and_mark_state_height(state, kura, Arc::clone(&block1));
+        let block2 = signed_block_after_transaction(
+            accepted_log_transaction("second"),
+            Some(block1.as_ref()),
+        );
+        store_block_and_mark_state_height(state, kura, Arc::clone(&block2));
+        (block1, block2)
+    }
+
+    fn store_three_log_blocks(
+        state: &mut State,
+        kura: &Arc<Kura>,
+    ) -> (Arc<SignedBlock>, Arc<SignedBlock>, Arc<SignedBlock>) {
+        let (block1, block2) = store_two_log_blocks(state, kura);
+        let block3 = signed_block_after_transaction(
+            accepted_log_transaction("third"),
+            Some(block2.as_ref()),
+        );
+        store_block_and_mark_state_height(state, kura, Arc::clone(&block3));
+        (block1, block2, block3)
+    }
+
     #[self::test]
     async fn ordinary_snapshot_hash_reconcile_rejects_ahead_suffix_without_mutation() {
         let tmp_root = tempdir().unwrap();
@@ -272,18 +350,7 @@
     async fn snapshot_hash_reconcile_rejects_non_latest_mismatch() {
         let kura = Kura::blank_kura_for_testing();
         let mut state = state_factory_with_kura(Arc::clone(&kura));
-        let block1 = signed_block_after_transaction(accepted_log_transaction("first"), None);
-        store_block_and_mark_state_height(&mut state, &kura, Arc::clone(&block1));
-        let block2 = signed_block_after_transaction(
-            accepted_log_transaction("second"),
-            Some(block1.as_ref()),
-        );
-        store_block_and_mark_state_height(&mut state, &kura, Arc::clone(&block2));
-        let block3 = signed_block_after_transaction(
-            accepted_log_transaction("third"),
-            Some(block2.as_ref()),
-        );
-        store_block_and_mark_state_height(&mut state, &kura, Arc::clone(&block3));
+        let _blocks = store_three_log_blocks(&mut state, &kura);
 
         let mut snapshot_hashes = state.committed_block_hashes_snapshot();
         snapshot_hashes[1] =
@@ -302,13 +369,7 @@
     async fn snapshot_hash_reconcile_rejects_latest_mismatch_without_mutation() {
         let kura = Kura::blank_kura_for_testing();
         let mut state = state_factory_with_kura(Arc::clone(&kura));
-        let block1 = signed_block_after_transaction(accepted_log_transaction("first"), None);
-        store_block_and_mark_state_height(&mut state, &kura, Arc::clone(&block1));
-        let block2 = signed_block_after_transaction(
-            accepted_log_transaction("second"),
-            Some(block1.as_ref()),
-        );
-        store_block_and_mark_state_height(&mut state, &kura, Arc::clone(&block2));
+        let (_block1, block2) = store_two_log_blocks(&mut state, &kura);
 
         let mut snapshot_hashes = state.committed_block_hashes_snapshot();
         snapshot_hashes[1] =
@@ -342,18 +403,7 @@
     async fn audited_snapshot_hash_reconcile_rejects_every_divergent_existing_hash() {
         let kura = Kura::blank_kura_for_testing();
         let mut state = state_factory_with_kura(Arc::clone(&kura));
-        let block1 = signed_block_after_transaction(accepted_log_transaction("first"), None);
-        store_block_and_mark_state_height(&mut state, &kura, Arc::clone(&block1));
-        let block2 = signed_block_after_transaction(
-            accepted_log_transaction("second"),
-            Some(block1.as_ref()),
-        );
-        store_block_and_mark_state_height(&mut state, &kura, Arc::clone(&block2));
-        let block3 = signed_block_after_transaction(
-            accepted_log_transaction("third"),
-            Some(block2.as_ref()),
-        );
-        store_block_and_mark_state_height(&mut state, &kura, Arc::clone(&block3));
+        let _blocks = store_three_log_blocks(&mut state, &kura);
 
         let mut snapshot_hashes = state.committed_block_hashes_snapshot();
         snapshot_hashes[1] =
@@ -372,10 +422,7 @@
 
     #[self::test]
     async fn snapshot_read_succeeds_without_selector_bootstrap() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
+        let (_tmp_root, store_dir, state, key_pair) = snapshot_fixture();
         let expected_chain_id = state.chain_id.clone();
 
         try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).unwrap();
@@ -397,12 +444,7 @@
 
     #[self::test]
     async fn snapshot_generation_shape_is_exact_and_idempotent() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
-
-        try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).unwrap();
+        let (_tmp_root, store_dir, state, key_pair) = written_snapshot_fixture();
         assert_canonical_snapshot_generation(&store_dir);
         let pointer_before = std::fs::read(store_dir.join(SNAPSHOT_CURRENT_FILE_NAME)).unwrap();
         let generation_before = current_generation_name(&store_dir);
@@ -427,12 +469,7 @@
 
     #[self::test]
     async fn snapshot_reader_rejects_every_noncanonical_current_pointer() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
-
-        try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).unwrap();
+        let (_tmp_root, store_dir, _state, _key_pair) = written_snapshot_fixture();
         let pointer_path = store_dir.join(SNAPSHOT_CURRENT_FILE_NAME);
         let canonical = std::fs::read(&pointer_path).unwrap();
         let canonical_text = std::str::from_utf8(&canonical).unwrap();
@@ -477,12 +514,7 @@
 
     #[self::test]
     async fn bound_generation_rejects_pointer_and_artifact_substitution() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
-
-        try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).unwrap();
+        let (_tmp_root, store_dir, _state, _key_pair) = written_snapshot_fixture();
         let payload_limit =
             u64::try_from(iroha_config::parameters::defaults::snapshot::MAX_PAYLOAD_BYTES.get())
                 .expect("snapshot payload limit fits u64");
@@ -511,10 +543,7 @@
 
     #[self::test]
     async fn bound_generation_rejects_same_byte_directory_substitution() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
+        let (_tmp_root, store_dir, state, key_pair) = snapshot_fixture();
         try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).unwrap();
 
         let payload_limit =
@@ -576,10 +605,7 @@
 
     #[self::test]
     async fn conflicting_immutable_generation_cannot_publish_current_pointer() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
+        let (_tmp_root, store_dir, state, key_pair) = snapshot_fixture();
         let payload = exact_snapshot_payload_bytes(&state);
         let digest = hex::encode(Sha256::digest(&payload));
         let conflicting_dir = store_dir.join(SNAPSHOT_GENERATIONS_DIR_NAME).join(&digest);
@@ -603,10 +629,7 @@
 
     #[self::test]
     async fn snapshot_write_reuses_the_exact_immutable_generation() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
+        let (_tmp_root, store_dir, state, key_pair) = snapshot_fixture();
 
         try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE)
             .expect("initial snapshot write");
@@ -622,10 +645,7 @@
 
     #[self::test]
     async fn snapshot_writer_enforces_the_reader_payload_limit_before_publication() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
+        let (_tmp_root, store_dir, state, key_pair) = snapshot_fixture();
         let payload_len = exact_snapshot_payload_bytes(&state).len();
         let exact_limit = NonZeroUsize::new(payload_len).expect("snapshot payload is non-empty");
 
@@ -666,9 +686,7 @@
 
     #[self::test]
     async fn snapshot_generation_gc_retains_current_and_previous_only() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let key_pair = checked_random_snapshot_keypair();
+        let (_tmp_root, store_dir, key_pair) = snapshot_signing_fixture();
         let first = b"first complete generation";
         let second = b"second complete generation";
         let third = b"third complete generation";
@@ -700,9 +718,7 @@
 
     #[self::test]
     async fn idempotent_gc_fails_closed_when_rollback_chronology_is_ambiguous() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let key_pair = checked_random_snapshot_keypair();
+        let (_tmp_root, store_dir, key_pair) = snapshot_signing_fixture();
         let current_bytes = b"current generation";
         write_snapshot_bundle_from_bytes(&store_dir, current_bytes, &key_pair);
         let current_name = current_generation_name(&store_dir);
@@ -737,9 +753,7 @@
 
     #[self::test]
     async fn generation_gc_entry_limit_is_enforced_while_enumerating() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let key_pair = checked_random_snapshot_keypair();
+        let (_tmp_root, store_dir, key_pair) = snapshot_signing_fixture();
         let current_bytes = b"bounded GC old current generation";
         let next_bytes = b"bounded GC new current generation";
         write_snapshot_bundle_from_bytes(&store_dir, current_bytes, &key_pair);
@@ -852,9 +866,7 @@
 
     #[self::test]
     async fn snapshot_generation_gc_cleans_safe_orphans_but_preserves_malicious_trees() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let key_pair = checked_random_snapshot_keypair();
+        let (_tmp_root, store_dir, key_pair) = snapshot_signing_fixture();
         write_snapshot_bundle_from_bytes(&store_dir, b"canonical generation", &key_pair);
         let generations_dir = store_dir.join(SNAPSHOT_GENERATIONS_DIR_NAME);
 
@@ -920,9 +932,7 @@
 
     #[self::test]
     async fn pointer_switch_does_not_invalidate_a_pinned_immutable_generation() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let key_pair = checked_random_snapshot_keypair();
+        let (_tmp_root, store_dir, key_pair) = snapshot_signing_fixture();
         write_snapshot_bundle_from_bytes(&store_dir, b"selected generation", &key_pair);
         let payload_limit = u64::try_from(defaults::snapshot::MAX_PAYLOAD_BYTES.get()).unwrap();
         let selected =
@@ -937,9 +947,7 @@
 
     #[self::test]
     async fn cannot_find_snapshot_on_read_is_not_found() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let key_pair = checked_random_snapshot_keypair();
+        let (_tmp_root, store_dir, key_pair) = snapshot_signing_fixture();
         let chain_id = ChainId::from(TEST_CHAIN_ID);
 
         let Err(error) = try_read_snapshot(
@@ -990,12 +998,7 @@
 
     #[self::test]
     async fn checksum_mismatch_rejected() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
-
-        try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).unwrap();
+        let (_tmp_root, store_dir, state, key_pair) = written_snapshot_fixture();
         // Corrupt the digest without touching the snapshot bytes.
         std::fs::write(
             current_generation_artifact(&store_dir, SNAPSHOT_DIGEST_FILE_NAME),
@@ -1003,20 +1006,7 @@
         )
         .unwrap();
 
-        let Err(error) = try_read_snapshot(
-            &store_dir,
-            &Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test,
-            BlockCount(state.view().height()),
-            TEST_CHUNK_SIZE,
-            key_pair.public_key(),
-            &state.chain_id,
-            &crate::state::default_zk_config(),
-            #[cfg(feature = "telemetry")]
-            StateTelemetry::default(),
-        ) else {
-            panic!("should not be ok")
-        };
+        let error = snapshot_read_error(&store_dir, &state, &key_pair);
 
         assert!(matches!(
             error,
@@ -1026,10 +1016,7 @@
 
     #[self::test]
     async fn chain_id_mismatch_rejected() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
+        let (_tmp_root, store_dir, state, key_pair) = snapshot_fixture();
         let expected_chain_id = ChainId::from("other-chain");
 
         try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).unwrap();
@@ -1054,10 +1041,7 @@
 
     #[self::test]
     async fn snapshot_write_rejects_state_ahead_of_kura() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
+        let (_tmp_root, store_dir, state, key_pair) = snapshot_fixture();
         let hash = HashOf::<BlockHeader>::from_untyped_unchecked(Hash::prehashed([0x11; 32]));
 
         {
@@ -1081,32 +1065,14 @@
 
     #[self::test]
     async fn missing_checksum_rejected() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
-
-        try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).unwrap();
+        let (_tmp_root, store_dir, state, key_pair) = written_snapshot_fixture();
         std::fs::remove_file(current_generation_artifact(
             &store_dir,
             SNAPSHOT_DIGEST_FILE_NAME,
         ))
         .unwrap();
 
-        let Err(error) = try_read_snapshot(
-            &store_dir,
-            &Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test,
-            BlockCount(state.view().height()),
-            TEST_CHUNK_SIZE,
-            key_pair.public_key(),
-            &state.chain_id,
-            &crate::state::default_zk_config(),
-            #[cfg(feature = "telemetry")]
-            StateTelemetry::default(),
-        ) else {
-            panic!("should not be ok")
-        };
+        let error = snapshot_read_error(&store_dir, &state, &key_pair);
 
         assert!(matches!(
             error,
@@ -1116,32 +1082,14 @@
 
     #[self::test]
     async fn missing_merkle_rejected() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
-
-        try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).unwrap();
+        let (_tmp_root, store_dir, state, key_pair) = written_snapshot_fixture();
         std::fs::remove_file(current_generation_artifact(
             &store_dir,
             SNAPSHOT_MERKLE_FILE_NAME,
         ))
         .unwrap();
 
-        let Err(error) = try_read_snapshot(
-            &store_dir,
-            &Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test,
-            BlockCount(state.view().height()),
-            TEST_CHUNK_SIZE,
-            key_pair.public_key(),
-            &state.chain_id,
-            &crate::state::default_zk_config(),
-            #[cfg(feature = "telemetry")]
-            StateTelemetry::default(),
-        ) else {
-            panic!("should not be ok")
-        };
+        let error = snapshot_read_error(&store_dir, &state, &key_pair);
 
         assert!(matches!(
             error,
@@ -1151,12 +1099,7 @@
 
     #[self::test]
     async fn merkle_root_mismatch_rejected() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
-
-        try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).unwrap();
+        let (_tmp_root, store_dir, state, key_pair) = written_snapshot_fixture();
         let merkle_path = current_generation_artifact(&store_dir, SNAPSHOT_MERKLE_FILE_NAME);
         let mut metadata =
             SnapshotMerkleMetadata::from_path(&merkle_path, u64::MAX).expect("metadata");
@@ -1164,32 +1107,14 @@
         let mut merkle_file = File::create(&merkle_path).expect("merkle file");
         json::to_writer(&mut merkle_file, &metadata).expect("write merkle");
 
-        let Err(error) = try_read_snapshot(
-            &store_dir,
-            &Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test,
-            BlockCount(state.view().height()),
-            TEST_CHUNK_SIZE,
-            key_pair.public_key(),
-            &state.chain_id,
-            &crate::state::default_zk_config(),
-            #[cfg(feature = "telemetry")]
-            StateTelemetry::default(),
-        ) else {
-            panic!("should not be ok")
-        };
+        let error = snapshot_read_error(&store_dir, &state, &key_pair);
 
         assert!(matches!(error, TryReadError::MerkleMismatch { .. }));
     }
 
     #[self::test]
     async fn merkle_leaf_count_mismatch_rejected() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
-
-        try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).unwrap();
+        let (_tmp_root, store_dir, state, key_pair) = written_snapshot_fixture();
         let merkle_path = current_generation_artifact(&store_dir, SNAPSHOT_MERKLE_FILE_NAME);
         let mut metadata =
             SnapshotMerkleMetadata::from_path(&merkle_path, u64::MAX).expect("metadata");
@@ -1200,32 +1125,14 @@
         let mut merkle_file = File::create(&merkle_path).expect("merkle file");
         json::to_writer(&mut merkle_file, &metadata).expect("write merkle");
 
-        let Err(error) = try_read_snapshot(
-            &store_dir,
-            &Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test,
-            BlockCount(state.view().height()),
-            TEST_CHUNK_SIZE,
-            key_pair.public_key(),
-            &state.chain_id,
-            &crate::state::default_zk_config(),
-            #[cfg(feature = "telemetry")]
-            StateTelemetry::default(),
-        ) else {
-            panic!("should not be ok")
-        };
+        let error = snapshot_read_error(&store_dir, &state, &key_pair);
 
         assert!(matches!(error, TryReadError::MerkleMetadataMalformed(_)));
     }
 
     #[self::test]
     async fn merkle_chunk_size_mismatch_rejected() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
-
-        try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).unwrap();
+        let (_tmp_root, store_dir, state, key_pair) = written_snapshot_fixture();
         let merkle_path = current_generation_artifact(&store_dir, SNAPSHOT_MERKLE_FILE_NAME);
         let mut metadata =
             SnapshotMerkleMetadata::from_path(&merkle_path, u64::MAX).expect("metadata");
@@ -1233,20 +1140,7 @@
         let mut merkle_file = File::create(&merkle_path).expect("merkle file");
         json::to_writer(&mut merkle_file, &metadata).expect("write merkle");
 
-        let Err(error) = try_read_snapshot(
-            &store_dir,
-            &Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test,
-            BlockCount(state.view().height()),
-            TEST_CHUNK_SIZE,
-            key_pair.public_key(),
-            &state.chain_id,
-            &crate::state::default_zk_config(),
-            #[cfg(feature = "telemetry")]
-            StateTelemetry::default(),
-        ) else {
-            panic!("should not be ok")
-        };
+        let error = snapshot_read_error(&store_dir, &state, &key_pair);
 
         assert!(matches!(
             error,
@@ -1256,12 +1150,7 @@
 
     #[self::test]
     async fn merkle_metadata_rejects_numeric_string_fields() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
-
-        try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).unwrap();
+        let (_tmp_root, store_dir, _state, _key_pair) = written_snapshot_fixture();
 
         let merkle_path = current_generation_artifact(&store_dir, SNAPSHOT_MERKLE_FILE_NAME);
         let mut value: norito::json::Value =
@@ -1290,12 +1179,7 @@
 
     #[self::test]
     async fn merkle_chunk_proof_verifies() {
-        let tmp_root = tempdir().unwrap();
-        let store_dir = tmp_root.path().join("snapshot");
-        let state = state_factory();
-        let key_pair = checked_random_snapshot_keypair();
-
-        try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).unwrap();
+        let (_tmp_root, store_dir, _state, _key_pair) = written_snapshot_fixture();
         let metadata = SnapshotMerkleMetadata::from_path(
             &current_generation_artifact(&store_dir, SNAPSHOT_MERKLE_FILE_NAME),
             u64::MAX,
@@ -1328,14 +1212,7 @@
         let kura = Kura::blank_kura_for_testing();
         let mut state = state_factory_with_kura(Arc::clone(&kura));
         let key_pair = checked_random_snapshot_keypair();
-
-        let block1 = signed_block_after_transaction(accepted_log_transaction("first"), None);
-        store_block_and_mark_state_height(&mut state, &kura, Arc::clone(&block1));
-        let block2 = signed_block_after_transaction(
-            accepted_log_transaction("second"),
-            Some(block1.as_ref()),
-        );
-        store_block_and_mark_state_height(&mut state, &kura, Arc::clone(&block2));
+        let (block1, block2) = store_two_log_blocks(&mut state, &kura);
         store_complete_snapshot_commit_evidence_for_blocks(&state, &kura, &[block1, block2]);
 
         try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).unwrap();
@@ -1364,14 +1241,7 @@
         let kura = Kura::blank_kura_for_testing();
         let mut state = state_factory_with_kura(Arc::clone(&kura));
         let key_pair = checked_random_snapshot_keypair();
-
-        let block1 = signed_block_after_transaction(accepted_log_transaction("first"), None);
-        store_block_and_mark_state_height(&mut state, &kura, Arc::clone(&block1));
-        let block2 = signed_block_after_transaction(
-            accepted_log_transaction("second"),
-            Some(block1.as_ref()),
-        );
-        store_block_and_mark_state_height(&mut state, &kura, Arc::clone(&block2));
+        let (block1, block2) = store_two_log_blocks(&mut state, &kura);
         let canonical_tip = block2.hash();
         store_complete_snapshot_commit_evidence_for_blocks(
             &state,

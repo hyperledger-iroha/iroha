@@ -54,6 +54,7 @@ ffi_export = ["iroha_ffi", "iroha_primitives/ffi_export", "iroha_crypto/ffi_expo
 transparent_api = ["iroha_data_model_derive/transparent_api"]
 # Enable fault injection to simulate malicious data tampering during testing.
 fault_injection = []
+# Compatibility name retained for downstream manifests; the optimized DSL is unconditional.
 fast_dsl = []
 trybuild-tests = ["dep:trybuild"]
 bench = []
@@ -62,7 +63,7 @@ ids_projection = []
 governance = []
 pqc = ["iroha_crypto/pqc", "sorafs_manifest/pqc"]
 
-## The lightweight query DSL is now the default and unconditional.
+## The optimized query DSL is the only implementation and is unconditional.
 
 [dependencies]
 iroha_data_model_derive = { path = "../iroha_data_model_derive" }
@@ -74,7 +75,7 @@ error-stack = { workspace = true }
 iroha_version = { workspace = true, features = ["derive"] }
 iroha_schema = { workspace = true }
 iroha_ffi = { workspace = true, optional = true }
-iroha_zkp_halo2 = { workspace = true }
+iroha_zkp_halo2 = { path = "../iroha_zkp_halo2", default-features = false, features = ["protocol-primitives"] }
 hex = { workspace = true }
 sha2 = { version = "0.10.9", default-features = false, features = ["std"] }
 
@@ -124,10 +125,6 @@ harness = false
 
 [[bench]]
 name = "decode_registry"
-harness = false
-
-[[bench]]
-name = "enum_vs_trait"
 harness = false
 
 [[bench]]

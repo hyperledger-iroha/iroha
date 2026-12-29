@@ -27,8 +27,7 @@ use iroha_data_model::{
 use iroha_primitives::{json::Json, time::TimeSource};
 use tower::ServiceExt;
 
-#[path = "fixtures.rs"]
-mod fixtures;
+use crate::fixtures;
 
 const NORITO_MIME_TYPE: &str = "application/x-norito";
 const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";

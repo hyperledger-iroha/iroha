@@ -1,7 +1,7 @@
 //! Regression coverage for the permanently retired decimal-i64 map-key helper.
 
+use crate::common;
 use ivm::{CoreHost, IVM, VMError, encoding, syscalls};
-mod common;
 
 #[test]
 fn decimal_i64_map_key_helper_is_not_part_of_abi_v1() {

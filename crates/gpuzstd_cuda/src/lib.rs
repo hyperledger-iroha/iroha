@@ -334,6 +334,18 @@ mod tests {
         }
     }
 
+    fn gpu_compress_if_available(payload: &[u8], level: i32) -> Option<Vec<u8>> {
+        match try_gpu_compress_level(payload, level) {
+            Ok(bytes) => Some(bytes),
+            Err(rc) => {
+                if skip_if_unavailable(rc) {
+                    return None;
+                }
+                panic!("gpu compress failed: {rc}");
+            }
+        }
+    }
+
     fn assert_payload_eq(actual: &[u8], expected: &[u8], context: &str) {
         if actual == expected {
             return;
@@ -545,14 +557,8 @@ mod tests {
     #[test]
     fn gpu_compress_accepts_exact_output_capacity_when_available() {
         let payload = b"gpuzstd exact compression capacity gpuzstd exact compression capacity";
-        let encoded = match try_gpu_compress(payload) {
-            Ok(bytes) => bytes,
-            Err(rc) => {
-                if skip_if_unavailable(rc) {
-                    return;
-                }
-                panic!("gpu compress failed: {rc}");
-            }
+        let Some(encoded) = gpu_compress_if_available(payload, 1) else {
+            return;
         };
 
         let mut exact = vec![0u8; encoded.len()];
@@ -585,14 +591,8 @@ mod tests {
     #[test]
     fn gpu_compress_roundtrips_when_cuda_is_available() {
         let payload = b"gpuzstd cuda roundtrip gpuzstd cuda roundtrip";
-        let compressed = match try_gpu_compress(payload) {
-            Ok(bytes) => bytes,
-            Err(rc) => {
-                if skip_if_unavailable(rc) {
-                    return;
-                }
-                panic!("gpu compress failed: {rc}");
-            }
+        let Some(compressed) = gpu_compress_if_available(payload, 1) else {
+            return;
         };
         let decoded = zstd::decode_all(Cursor::new(&compressed)).expect("cpu decode");
         assert_eq!(decoded, payload);
@@ -679,23 +679,11 @@ mod tests {
             .into_iter()
             .chain([random_1.as_slice(), random_2.as_slice()])
         {
-            let compressed_a = match try_gpu_compress(payload) {
-                Ok(bytes) => bytes,
-                Err(rc) => {
-                    if skip_if_unavailable(rc) {
-                        return;
-                    }
-                    panic!("gpu compress failed: {rc}");
-                }
+            let Some(compressed_a) = gpu_compress_if_available(payload, 1) else {
+                return;
             };
-            let compressed_b = match try_gpu_compress(payload) {
-                Ok(bytes) => bytes,
-                Err(rc) => {
-                    if skip_if_unavailable(rc) {
-                        return;
-                    }
-                    panic!("gpu compress failed: {rc}");
-                }
+            let Some(compressed_b) = gpu_compress_if_available(payload, 1) else {
+                return;
             };
             assert_eq!(compressed_a, compressed_b);
 
@@ -727,14 +715,8 @@ mod tests {
             ("repeated", repeated),
             ("randomish", randomish),
         ] {
-            let compressed_a = match try_gpu_compress_level(&payload, 3) {
-                Ok(bytes) => bytes,
-                Err(rc) => {
-                    if skip_if_unavailable(rc) {
-                        return;
-                    }
-                    panic!("gpu compress failed: {rc}");
-                }
+            let Some(compressed_a) = gpu_compress_if_available(&payload, 3) else {
+                return;
             };
             let compressed_b = try_gpu_compress_level(&payload, 3).expect("second gpu encode");
             assert_eq!(

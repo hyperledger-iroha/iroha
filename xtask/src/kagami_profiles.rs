@@ -453,60 +453,26 @@ fn render_config(
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-            format!(
-                r#"
-[gov]
-citizenship_escrow_account = "{citizenship_escrow_account}"
-bond_escrow_account = "{bond_escrow_account}"
-slash_receiver_account = "{slash_receiver_account}"
-viral_incentive_pool_account = "{slash_receiver_account}"
-viral_escrow_account = "{slash_receiver_account}"
-
-[gov.sorafs_telemetry]
-submitters = [{telemetry_submitters}]
-"#,
-            )
+            format!(include_str!("templates/v1/governance-overrides.toml.in"),)
         });
     let torii_max_content_len = format_toml_integer_u64(DEFAULT_TORII_MAX_CONTENT_LEN);
     let sorafs_site_bindings = if spec.slug == "iroha3-taira" {
-        r#"
-[sorafs.gateway.site_bindings]
-path = "/config/sorafs_sites.json"
-max_bytes = 1048576
-max_sites = 1024
-"#
+        include_str!("templates/v1/sorafs-site-bindings.toml")
     } else {
         ""
     };
     let taira_nexus_overrides = if spec.slug == "iroha3-taira" {
-        r#"
-[nexus.fees]
-fee_asset_id = "xor#universal"
-
-[nexus.staking]
-stake_asset_id = "xor#universal"
-"#
+        include_str!("templates/v1/taira-nexus-overrides.toml")
     } else {
         ""
     };
     let taira_mcp_overrides = if spec.slug == "iroha3-taira" {
-        r#"
-[torii.mcp]
-enabled = true
-profile = "writer"
-expose_operator_routes = false
-allow_tool_prefixes = ["iroha."]
-"#
+        include_str!("templates/v1/taira-mcp-overrides.toml")
     } else {
         ""
     };
     let taira_offline_overrides = if spec.slug == "iroha3-taira" {
-        r#"
-[settlement.offline]
-enabled = true
-escrow_required = true
-escrow_accounts = {}
-"#
+        include_str!("templates/v1/taira-offline-overrides.toml")
     } else {
         ""
     };
@@ -528,54 +494,7 @@ escrow_accounts = {}
         SocketAddr::Ipv4(SocketAddrV4::from(([127, 0, 0, 1], p2p_port))).to_literal();
     let torii_address = SocketAddr::Ipv4(SocketAddrV4::from(([0, 0, 0, 0], 8080))).to_literal();
     format!(
-        r#"# Sample config for {slug} (generated via cargo xtask kagami-profiles)
-chain = "{chain}"
-{chain_discriminant}public_key = "{node_pk}"
-private_key = "{node_sk}"
-
-trusted_peers = [
-{trusted_peers}
-]
-trusted_peers_pop = [
-{trusted_peers_pop}
-]
-
-[sumeragi]
-protocol_version = 4
-role = "validator"
-
-[sumeragi.block]
-max_transactions = {max_transactions}
-max_payload_bytes = {max_payload_bytes}
-proposal_queue_scan_multiplier = 4
-
-[sumeragi.da]
-enabled = true
-
-[network]
-address = "{network_address}"
-public_address = "{network_public_address}"
-
-[torii]
-address = "{torii_address}"
-max_content_len = {torii_max_content_len}
-{taira_mcp_overrides}
-
-[streaming]
-identity_public_key = "{stream_pub}"
-identity_private_key = "{stream_priv}"
-{sorafs_site_bindings}
-
-[nexus]
-enabled = true
-lane_count = 3
-{taira_nexus_overrides}
-{governance_overrides}
-{taira_offline_overrides}
-
-[genesis]
-public_key = "{genesis_pk}"
-"#,
+        include_str!("templates/v1/node-config.toml.in"),
         slug = spec.slug,
         chain = spec.chain_id,
         chain_discriminant = chain_discriminant,
@@ -608,18 +527,7 @@ fn render_docker_compose(spec: &ProfileSpec, peers: &[PeerMaterial]) -> String {
         ""
     };
     format!(
-        r#"version: "3.9"
-services:
-  iroha-{slug}:
-    image: hyperledger/iroha:latest
-    command: ["irohad", "--sora", "--config", "/config/config.toml", "--genesis", "/config/genesis.json"]
-    volumes:
-      - ./config.toml:/config/config.toml:ro
-      - ./genesis.json:/config/genesis.json:ro{site_bindings_volume}
-    ports:
-      - "8080:8080"
-      - "{p2p}:{p2p}"
-"#,
+        include_str!("templates/v1/docker-compose.yml.in"),
         slug = spec.slug,
         p2p = node.address.split(':').next_back().unwrap_or("1337"),
         site_bindings_volume = site_bindings_volume,
@@ -662,24 +570,7 @@ fn render_readme(
     };
 
     format!(
-        r#"# {slug} sample bundle
-
-- chain id: {chain}
-{chain_discriminant_line}
-- {vrf_line}
-- genesis public key: {genesis_pk}
-- peers:
-{peer_rows}
-
-Files:
-- genesis.json — generated with `kagami genesis generate --profile {profile}`, patched with deterministic topology+PoPs, and rebound to the exact staged Nexus/AMX context through `kagami genesis sign`
-- verify.txt — stdout from `kagami verify --profile {profile} --genesis genesis.json`
-- config.toml — minimal Nexus config matching the topology (ports 8080/1337)
-{site_bindings_file}- docker-compose.yml — single-node snippet mounting the config/genesis
-
-Regenerate:
-- cargo xtask kagami-profiles --profile {profile}
-"#,
+        include_str!("templates/v1/readme.md.in"),
         slug = spec.slug,
         chain = spec.chain_id,
         chain_discriminant_line = chain_discriminant_line,
@@ -831,16 +722,10 @@ mod tests {
     use super::*;
 
     fn stub_genesis() -> RawGenesisTransaction {
-        json::from_str(
-            r#"{
-            "chain": "stub",
-            "chain_discriminant": 753,
-            "executor": null,
-            "ivm_dir": ".",
-            "consensus_mode": "Npos",
-            "transactions": [ {} ]
-        }"#,
-        )
+        json::from_str(concat!(
+            include_str!("fixtures/v1/kagami-01.json"),
+            r#"        }"#
+        ))
         .expect("stub genesis parses")
     }
 

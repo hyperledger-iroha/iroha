@@ -1618,7 +1618,7 @@ fn ensure_verifier_backend_registry_label_v1<'a>(backend: &'a str, field: &str) 
     if backend.is_empty() {
         eyre::bail!("{field} must be non-empty");
     }
-    if !iroha_core::zk::is_verifier_backend_registry_label_v1(backend) {
+    if !iroha_data_model::zk::is_verifier_backend_registry_label_v1(backend) {
         eyre::bail!("{field} uses unsupported verifier-registry label `{backend}`");
     }
     Ok(backend)
@@ -2539,7 +2539,7 @@ fn parse_commitment_hex(value: &str) -> Result<[u8; 32]> {
 }
 
 fn vk_backend_tag_from_label(label: &str) -> Result<iroha::data_model::zk::BackendTag> {
-    iroha_core::zk::verifier_backend_registry_tag_v1(label)
+    iroha_data_model::zk::verifier_backend_registry_tag_v1(label)
         .ok_or_else(|| eyre::eyre!("unsupported generic OpenVerify backend `{label}`"))
 }
 

@@ -440,20 +440,7 @@ mod tests {
     ) -> Result<(), Box<dyn Error>> {
         fs::create_dir_all(dir)?;
         let manifest_body = format!(
-            r#"{{
-    "version": 1,
-    "sequence": {sequence},
-    "generated_ms": {timestamp},
-    "ttl_hours": 24,
-    "previous_digest": "{previous_digest}",
-    "entries": [
-        {{
-            "type": "local_alias",
-            "domain": "wonderland",
-            "selector": {{ "kind": "local", "digest_hex": "0123456789abcdef01234567" }}
-        }}
-    ]
-}}"#,
+            concat!(include_str!("fixtures/v1/address-01.json.in"), r#"}}"#),
             timestamp = 1_726_000_000_000_u64
         );
         fs::write(dir.join("manifest.json"), manifest_body)?;

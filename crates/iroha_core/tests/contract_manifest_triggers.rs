@@ -172,6 +172,47 @@ fn assert_contract_trigger_metadata(
     assert_eq!(metadata.get(&user_name), Some(&Json::from(user_value)));
 }
 
+fn kotoage_entrypoint(
+    name: &str,
+    permission: &str,
+    triggers: Vec<TriggerDescriptor>,
+) -> EntrypointDescriptor {
+    EntrypointDescriptor {
+        name: name.to_owned(),
+        kind: EntryPointKind::Kotoage,
+        params: Vec::new(),
+        argument_schema: None,
+        return_type: None,
+        return_schema: None,
+        permission: Some(permission.to_owned()),
+        read_keys: Vec::new(),
+        write_keys: Vec::new(),
+        access_hints_complete: None,
+        access_hints_skipped: Vec::new(),
+        triggers,
+    }
+}
+
+fn time_trigger_descriptor(
+    id: &str,
+    authority: Option<AccountId>,
+    metadata: Metadata,
+    namespace: Option<&str>,
+    entrypoint: &str,
+) -> TriggerDescriptor {
+    TriggerDescriptor {
+        id: id.parse().expect("trigger id"),
+        repeats: Repeats::Indefinitely,
+        filter: EventFilterBox::Time(TimeEventFilter(ExecutionTime::PreCommit)),
+        authority,
+        metadata,
+        callback: TriggerCallback {
+            namespace: namespace.map(str::to_owned),
+            entrypoint: entrypoint.to_owned(),
+        },
+    }
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn activate_registers_manifest_triggers_and_deactivate_removes() {
@@ -196,31 +237,8 @@ fn activate_registers_manifest_triggers_and_deactivate_removes() {
     let trigger_id: TriggerId = "wake".parse().expect("trigger id");
     let mut descriptor_metadata = Metadata::default();
     descriptor_metadata.insert("tag".parse::<Name>().expect("tag key"), Json::from("alpha"));
-    let trigger = TriggerDescriptor {
-        id: trigger_id.clone(),
-        repeats: Repeats::Indefinitely,
-        filter: EventFilterBox::Time(TimeEventFilter(ExecutionTime::PreCommit)),
-        authority: None,
-        metadata: descriptor_metadata,
-        callback: TriggerCallback {
-            namespace: None,
-            entrypoint: "run".to_string(),
-        },
-    };
-    let entrypoint = EntrypointDescriptor {
-        name: "run".to_string(),
-        kind: EntryPointKind::Kotoage,
-        params: Vec::new(),
-        argument_schema: None,
-        return_type: None,
-        return_schema: None,
-        permission: Some("CanEnactGovernance".to_owned()),
-        read_keys: Vec::new(),
-        write_keys: Vec::new(),
-        access_hints_complete: None,
-        access_hints_skipped: Vec::new(),
-        triggers: vec![trigger],
-    };
+    let trigger = time_trigger_descriptor("wake", None, descriptor_metadata, None, "run");
+    let entrypoint = kotoage_entrypoint("run", "CanEnactGovernance", vec![trigger]);
     let (program, manifest) = contract_artifact(vec![entrypoint]);
     let code_hash = manifest.code_hash.expect("manifest code hash");
 
@@ -277,36 +295,15 @@ fn activate_registers_manifest_triggers_and_deactivate_removes() {
         &contract_address.subject_id(),
         "a manifest trigger without an explicit authority must execute as the immutable non-signable contract subject, not the activation signer"
     );
-    let metadata = &action.metadata;
-    let key_address: Name = "contract_address".parse().expect("contract address key");
-    let key_entrypoint: Name = "contract_entrypoint".parse().expect("entrypoint key");
-    let key_code: Name = "contract_code_hash".parse().expect("code hash key");
-    let key_trigger: Name = "contract_trigger_id".parse().expect("trigger id key");
-    assert_eq!(
-        metadata.get(&key_address),
-        Some(&Json::from(contract_address.to_string().as_str()))
+    assert_contract_trigger_metadata(
+        &action.metadata,
+        &contract_address,
+        "run",
+        code_hash,
+        &trigger_id,
+        "tag",
+        "alpha",
     );
-    assert!(
-        metadata
-            .get(
-                &"contract_namespace"
-                    .parse::<Name>()
-                    .expect("legacy namespace key")
-            )
-            .is_none()
-    );
-    assert!(
-        metadata
-            .get(&"contract_id".parse::<Name>().expect("legacy contract key"))
-            .is_none()
-    );
-    assert_eq!(metadata.get(&key_entrypoint), Some(&Json::from("run")));
-    let code_hash_json = Json::from(code_hash.to_string().as_str());
-    assert_eq!(metadata.get(&key_code), Some(&code_hash_json));
-    let trigger_id_json = Json::from(trigger_id.to_string().as_str());
-    assert_eq!(metadata.get(&key_trigger), Some(&trigger_id_json));
-    let tag_key: Name = "tag".parse().expect("tag key");
-    assert_eq!(metadata.get(&tag_key), Some(&Json::from("alpha")));
 
     DeactivateContractInstance {
         contract_address: contract_address.clone(),
@@ -343,31 +340,14 @@ fn activate_rejects_manifest_trigger_with_unauthorized_foreign_authority() {
         .expect("register the non-signable contract-subject account");
 
     let trigger_id: TriggerId = "foreign_wake".parse().expect("trigger id");
-    let trigger = TriggerDescriptor {
-        id: trigger_id.clone(),
-        repeats: Repeats::Indefinitely,
-        filter: EventFilterBox::Time(TimeEventFilter(ExecutionTime::PreCommit)),
-        authority: Some(foreign.clone()),
-        metadata: Metadata::default(),
-        callback: TriggerCallback {
-            namespace: None,
-            entrypoint: "run".to_owned(),
-        },
-    };
-    let entrypoint = EntrypointDescriptor {
-        name: "run".to_owned(),
-        kind: EntryPointKind::Kotoage,
-        params: Vec::new(),
-        argument_schema: None,
-        return_type: None,
-        return_schema: None,
-        permission: Some("ExecuteForeignAuthorityProbe".to_owned()),
-        read_keys: Vec::new(),
-        write_keys: Vec::new(),
-        access_hints_complete: None,
-        access_hints_skipped: Vec::new(),
-        triggers: vec![trigger],
-    };
+    let trigger = time_trigger_descriptor(
+        "foreign_wake",
+        Some(foreign.clone()),
+        Metadata::default(),
+        None,
+        "run",
+    );
+    let entrypoint = kotoage_entrypoint("run", "ExecuteForeignAuthorityProbe", vec![trigger]);
     let (program, manifest) = contract_artifact(vec![entrypoint]);
     let code_hash = manifest.code_hash.expect("manifest code hash");
     RegisterSmartContractBytes {
@@ -472,20 +452,11 @@ fn activate_registers_manifest_data_and_pipeline_triggers_and_deactivate_removes
         },
     };
 
-    let entrypoint = EntrypointDescriptor {
-        name: "run".to_string(),
-        kind: EntryPointKind::Kotoage,
-        params: Vec::new(),
-        argument_schema: None,
-        return_type: None,
-        return_schema: None,
-        permission: Some("CanEnactGovernance".to_owned()),
-        read_keys: Vec::new(),
-        write_keys: Vec::new(),
-        access_hints_complete: None,
-        access_hints_skipped: Vec::new(),
-        triggers: vec![data_trigger, pipeline_trigger],
-    };
+    let entrypoint = kotoage_entrypoint(
+        "run",
+        "CanEnactGovernance",
+        vec![data_trigger, pipeline_trigger],
+    );
     let (program, manifest) = contract_artifact(vec![entrypoint]);
     let code_hash = manifest.code_hash.expect("manifest code hash");
 
@@ -614,20 +585,7 @@ fn activate_registers_cross_contract_manifest_trigger_callback() {
         .execute(&authority, &mut stx)
         .expect("grant universal-dataspace account-alias management");
 
-    let target_entrypoint = EntrypointDescriptor {
-        name: "run".to_string(),
-        kind: EntryPointKind::Kotoage,
-        params: Vec::new(),
-        argument_schema: None,
-        return_type: None,
-        return_schema: None,
-        permission: Some("CanEnactGovernance".to_owned()),
-        read_keys: Vec::new(),
-        write_keys: Vec::new(),
-        access_hints_complete: None,
-        access_hints_skipped: Vec::new(),
-        triggers: Vec::new(),
-    };
+    let target_entrypoint = kotoage_entrypoint("run", "CanEnactGovernance", Vec::new());
     let (target_program, target_manifest) = contract_artifact(vec![target_entrypoint]);
     let target_code_hash = target_manifest.code_hash.expect("target code hash");
     RegisterSmartContractBytes {
@@ -659,31 +617,8 @@ fn activate_registers_cross_contract_manifest_trigger_callback() {
         "tag".parse::<Name>().expect("tag key"),
         Json::from("remote"),
     );
-    let trigger = TriggerDescriptor {
-        id: trigger_id.clone(),
-        repeats: Repeats::Indefinitely,
-        filter: EventFilterBox::Time(TimeEventFilter(ExecutionTime::PreCommit)),
-        authority: None,
-        metadata: descriptor_metadata,
-        callback: TriggerCallback {
-            namespace: Some("callee".to_string()),
-            entrypoint: "run".to_string(),
-        },
-    };
-    let source_entrypoint = EntrypointDescriptor {
-        name: "arm".to_string(),
-        kind: EntryPointKind::Kotoage,
-        params: Vec::new(),
-        argument_schema: None,
-        return_type: None,
-        return_schema: None,
-        permission: Some("CanEnactGovernance".to_owned()),
-        read_keys: Vec::new(),
-        write_keys: Vec::new(),
-        access_hints_complete: None,
-        access_hints_skipped: Vec::new(),
-        triggers: vec![trigger],
-    };
+    let trigger = time_trigger_descriptor("wake", None, descriptor_metadata, Some("callee"), "run");
+    let source_entrypoint = kotoage_entrypoint("arm", "CanEnactGovernance", vec![trigger]);
     let (source_program, source_manifest) = contract_artifact(vec![source_entrypoint]);
     let source_code_hash = source_manifest.code_hash.expect("source code hash");
     RegisterSmartContractBytes {
@@ -765,31 +700,9 @@ fn activate_rejects_unresolved_cross_contract_manifest_trigger_callback() {
         .execute(&authority, &mut stx)
         .expect("grant CanEnactGovernance");
 
-    let trigger = TriggerDescriptor {
-        id: "wake".parse().expect("trigger id"),
-        repeats: Repeats::Indefinitely,
-        filter: EventFilterBox::Time(TimeEventFilter(ExecutionTime::PreCommit)),
-        authority: None,
-        metadata: Metadata::default(),
-        callback: TriggerCallback {
-            namespace: Some("missing".to_string()),
-            entrypoint: "run".to_string(),
-        },
-    };
-    let source_entrypoint = EntrypointDescriptor {
-        name: "arm".to_string(),
-        kind: EntryPointKind::Kotoage,
-        params: Vec::new(),
-        argument_schema: None,
-        return_type: None,
-        return_schema: None,
-        permission: Some("CanEnactGovernance".to_owned()),
-        read_keys: Vec::new(),
-        write_keys: Vec::new(),
-        access_hints_complete: None,
-        access_hints_skipped: Vec::new(),
-        triggers: vec![trigger],
-    };
+    let trigger =
+        time_trigger_descriptor("wake", None, Metadata::default(), Some("missing"), "run");
+    let source_entrypoint = kotoage_entrypoint("arm", "CanEnactGovernance", vec![trigger]);
     let (source_program, source_manifest) = contract_artifact(vec![source_entrypoint]);
     let source_code_hash = source_manifest.code_hash.expect("source code hash");
     RegisterSmartContractBytes {

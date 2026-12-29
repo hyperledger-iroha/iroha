@@ -5211,6 +5211,27 @@ mod tests {
         }
     }
 
+    fn verify_test_screening(
+        idempotency_key: [u8; 32],
+        evidence: ModerationAuthenticatedScreeningEvidenceV1,
+        manifest: &ModerationReproManifestV1,
+        policy: &ModerationTrustPolicyV1,
+        governance_trust_anchors: &BTreeSet<PublicKey>,
+    ) -> Result<ModerationVerifiedScreeningAdmissionV1, ModerationScreeningAuthenticationError>
+    {
+        verify_authenticated_moderation_screening_v1(
+            ModerationAuthenticatedScreeningRequestV1 {
+                idempotency_key,
+                evidence,
+            },
+            manifest,
+            policy,
+            governance_trust_anchors,
+            1,
+            SCREENING_AUTH_NOW,
+        )
+    }
+
     #[derive(Debug)]
     struct TestQuarantineKeyWrapper {
         provider_handle: String,
@@ -5220,6 +5241,18 @@ mod tests {
         >,
         key_id: String,
         wrapping_key: [u8; 32],
+    }
+
+    impl TestQuarantineKeyWrapper {
+        fn nonce(&self, context_digest: [u8; 32]) -> [u8; 12] {
+            let mut hasher = blake3::Hasher::new_keyed(&self.wrapping_key);
+            hasher.update(b"sorafs.moderation.test-key-wrapper.nonce.v1");
+            hasher.update(self.key_id.as_bytes());
+            hasher.update(&context_digest);
+            let mut nonce = [0; 12];
+            nonce.copy_from_slice(&hasher.finalize().as_bytes()[..12]);
+            nonce
+        }
     }
 
     impl ModerationQuarantineKeyWrapper for TestQuarantineKeyWrapper {
@@ -5245,18 +5278,13 @@ mod tests {
             context_digest: [u8; 32],
             dek: &[u8; 32],
         ) -> Result<Vec<u8>, ModerationQuarantineKeyOperationErrorV1> {
-            let mut nonce_hasher = blake3::Hasher::new_keyed(&self.wrapping_key);
-            nonce_hasher.update(b"sorafs.moderation.test-key-wrapper.nonce.v1");
-            nonce_hasher.update(self.key_id.as_bytes());
-            nonce_hasher.update(&context_digest);
-            let digest = nonce_hasher.finalize();
-            let nonce = &digest.as_bytes()[..12];
+            let nonce = self.nonce(context_digest);
             SymmetricEncryptor::<ChaCha20Poly1305>::new_with_key(self.wrapping_key)
                 .map_err(|error| {
                     ModerationQuarantineKeyOperationErrorV1::Rejected
                         .after_scrubbing_provider_diagnostic(error.to_string())
                 })?
-                .encrypt(nonce, context_digest.as_slice(), dek.as_slice())
+                .encrypt(nonce.as_slice(), context_digest.as_slice(), dek.as_slice())
                 .map_err(|error| {
                     ModerationQuarantineKeyOperationErrorV1::Rejected
                         .after_scrubbing_provider_diagnostic(error.to_string())
@@ -5272,18 +5300,13 @@ mod tests {
             if key_id != self.key_id {
                 return Err(ModerationQuarantineKeyOperationErrorV1::StaleOrRevoked);
             }
-            let mut nonce_hasher = blake3::Hasher::new_keyed(&self.wrapping_key);
-            nonce_hasher.update(b"sorafs.moderation.test-key-wrapper.nonce.v1");
-            nonce_hasher.update(self.key_id.as_bytes());
-            nonce_hasher.update(&context_digest);
-            let digest = nonce_hasher.finalize();
-            let nonce = &digest.as_bytes()[..12];
+            let nonce = self.nonce(context_digest);
             let plaintext = SymmetricEncryptor::<ChaCha20Poly1305>::new_with_key(self.wrapping_key)
                 .map_err(|error| {
                     ModerationQuarantineKeyOperationErrorV1::Rejected
                         .after_scrubbing_provider_diagnostic(error.to_string())
                 })?
-                .decrypt(nonce, context_digest.as_slice(), wrapped_dek)
+                .decrypt(nonce.as_slice(), context_digest.as_slice(), wrapped_dek)
                 .map_err(|error| {
                     ModerationQuarantineKeyOperationErrorV1::Rejected
                         .after_scrubbing_provider_diagnostic(error.to_string())
@@ -5328,109 +5351,145 @@ mod tests {
         .expect("valid test quarantine-key provider binding")
     }
 
+    fn q_input(
+        quarantine_id: [u8; 16],
+        payload: Vec<u8>,
+        captured_at_unix: u64,
+        content_type: Option<&str>,
+    ) -> ModerationQuarantineObjectInput {
+        ModerationQuarantineObjectInput {
+            quarantine_id,
+            payload,
+            captured_at_unix,
+            content_type: content_type.map(str::to_owned),
+            notes: None,
+        }
+    }
+
+    fn q_bytes(
+        id: [u8; 16],
+        bytes: &[u8],
+        captured: u64,
+        content_type: Option<&str>,
+    ) -> ModerationQuarantineObjectInput {
+        q_input(id, bytes.to_vec(), captured, content_type)
+    }
+
+    fn sealed_object(
+        input: ModerationQuarantineObjectInput,
+        binding: &ModerationQuarantineKeyProviderBindingV1,
+        wrapper: &TestQuarantineKeyWrapper,
+        seal_context: &str,
+        decode_context: &str,
+    ) -> (
+        ModerationQuarantineObjectRecord,
+        ModerationQuarantineObjectEnvelopeV1,
+    ) {
+        let (record, bytes) =
+            seal_moderation_quarantine_object(input, binding, wrapper).expect(seal_context);
+        let envelope = norito::decode_from_bytes(&bytes).expect(decode_context);
+        (record, envelope)
+    }
+
+    fn assert_provider_diagnostic_redacted(rendered: [String; 2]) {
+        for rendered in rendered {
+            assert!(!rendered.contains(SECRET_PROVIDER_ERROR_SENTINEL));
+            assert!(!rendered.contains("PIN"));
+        }
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum QualificationDriftTrigger {
         Wrap,
         Unwrap,
     }
 
+    const SECRET_PROVIDER_ERROR_SENTINEL: &str = "SECRET-PKCS11-PIN-DO-NOT-EMIT";
+
     #[derive(Debug)]
-    struct DriftingQuarantineKeyWrapper {
-        inner: TestQuarantineKeyWrapper,
-        trigger: QualificationDriftTrigger,
-        qualification: std::sync::Mutex<ModerationQuarantineKeyProviderQualificationV1>,
+    enum AdversarialQuarantineKeyWrapper {
+        QualificationDrift {
+            inner: TestQuarantineKeyWrapper,
+            trigger: QualificationDriftTrigger,
+            qualification: std::sync::Mutex<ModerationQuarantineKeyProviderQualificationV1>,
+        },
+        ActiveKeyIdDrift {
+            original: TestQuarantineKeyWrapper,
+            replacement: TestQuarantineKeyWrapper,
+            use_replacement: std::sync::atomic::AtomicBool,
+        },
+        RedactedFailure,
+        FailureThenStale {
+            qualification_calls: std::sync::atomic::AtomicU64,
+            failure: ModerationQuarantineKeyOperationErrorV1,
+        },
     }
 
-    impl DriftingQuarantineKeyWrapper {
-        fn new(inner: TestQuarantineKeyWrapper, trigger: QualificationDriftTrigger) -> Self {
+    impl AdversarialQuarantineKeyWrapper {
+        fn qualification_drift(
+            inner: TestQuarantineKeyWrapper,
+            trigger: QualificationDriftTrigger,
+        ) -> Self {
             let qualification = inner
                 .qualification
                 .expect("drift wrapper requires an initially qualified provider");
-            Self {
+            Self::QualificationDrift {
                 inner,
                 trigger,
                 qualification: std::sync::Mutex::new(qualification),
             }
         }
 
-        fn drift_qualification(&self) {
-            let mut qualification = self.qualification.lock().expect("test qualification lock");
-            *qualification = ModerationQuarantineKeyProviderQualificationV1::new(
-                qualification.revision() + 1,
-                qualification.policy_digest(),
-            );
-        }
-    }
-
-    impl ModerationQuarantineKeyWrapper for DriftingQuarantineKeyWrapper {
-        fn provider_handle(&self) -> &str {
-            self.inner.provider_handle()
-        }
-
-        fn qualification(
-            &self,
-        ) -> Result<
-            ModerationQuarantineKeyProviderQualificationV1,
-            ModerationQuarantineKeyProviderReadinessErrorV1,
-        > {
-            self.qualification
-                .lock()
-                .map(|qualification| *qualification)
-                .map_err(|_| ModerationQuarantineKeyProviderReadinessErrorV1::Rejected)
-        }
-
-        fn active_key_id(&self) -> &str {
-            self.inner.active_key_id()
-        }
-
-        fn wrap_dek(
-            &self,
-            context_digest: [u8; 32],
-            dek: &[u8; 32],
-        ) -> Result<Vec<u8>, ModerationQuarantineKeyOperationErrorV1> {
-            let output = self.inner.wrap_dek(context_digest, dek);
-            if self.trigger == QualificationDriftTrigger::Wrap {
-                self.drift_qualification();
-            }
-            output
-        }
-
-        fn unwrap_dek(
-            &self,
-            key_id: &str,
-            context_digest: [u8; 32],
-            wrapped_dek: &[u8],
-        ) -> Result<[u8; 32], ModerationQuarantineKeyOperationErrorV1> {
-            let output = self.inner.unwrap_dek(key_id, context_digest, wrapped_dek);
-            if self.trigger == QualificationDriftTrigger::Unwrap {
-                self.drift_qualification();
-            }
-            output
-        }
-    }
-
-    #[derive(Debug)]
-    struct ActiveKeyIdDriftQuarantineKeyWrapper {
-        original: TestQuarantineKeyWrapper,
-        replacement: TestQuarantineKeyWrapper,
-        use_replacement: std::sync::atomic::AtomicBool,
-    }
-
-    impl ActiveKeyIdDriftQuarantineKeyWrapper {
-        fn new(original: TestQuarantineKeyWrapper, replacement: TestQuarantineKeyWrapper) -> Self {
+        fn active_key_id_drift(
+            original: TestQuarantineKeyWrapper,
+            replacement: TestQuarantineKeyWrapper,
+        ) -> Self {
             assert_eq!(original.provider_handle, replacement.provider_handle);
             assert_eq!(original.qualification, replacement.qualification);
-            Self {
+            Self::ActiveKeyIdDrift {
                 original,
                 replacement,
                 use_replacement: std::sync::atomic::AtomicBool::new(false),
             }
         }
+
+        fn failure_then_stale(failure: ModerationQuarantineKeyOperationErrorV1) -> Self {
+            Self::FailureThenStale {
+                qualification_calls: std::sync::atomic::AtomicU64::new(0),
+                failure,
+            }
+        }
+
+        fn drift_qualification(
+            qualification: &std::sync::Mutex<ModerationQuarantineKeyProviderQualificationV1>,
+        ) {
+            let mut qualification = qualification.lock().expect("test qualification lock");
+            *qualification = ModerationQuarantineKeyProviderQualificationV1::new(
+                qualification.revision() + 1,
+                qualification.policy_digest(),
+            );
+        }
+
+        fn qualification_call_count(&self) -> Option<u64> {
+            match self {
+                Self::FailureThenStale {
+                    qualification_calls,
+                    ..
+                } => Some(qualification_calls.load(std::sync::atomic::Ordering::SeqCst)),
+                _ => None,
+            }
+        }
     }
 
-    impl ModerationQuarantineKeyWrapper for ActiveKeyIdDriftQuarantineKeyWrapper {
+    impl ModerationQuarantineKeyWrapper for AdversarialQuarantineKeyWrapper {
         fn provider_handle(&self) -> &str {
-            self.original.provider_handle()
+            match self {
+                Self::QualificationDrift { inner, .. } => inner.provider_handle(),
+                Self::ActiveKeyIdDrift { original, .. } => original.provider_handle(),
+                Self::RedactedFailure | Self::FailureThenStale { .. } => {
+                    TEST_QUARANTINE_KEY_PROVIDER_HANDLE
+                }
+            }
         }
 
         fn qualification(
@@ -5439,17 +5498,42 @@ mod tests {
             ModerationQuarantineKeyProviderQualificationV1,
             ModerationQuarantineKeyProviderReadinessErrorV1,
         > {
-            self.original.qualification()
+            match self {
+                Self::QualificationDrift { qualification, .. } => qualification
+                    .lock()
+                    .map(|qualification| *qualification)
+                    .map_err(|_| ModerationQuarantineKeyProviderReadinessErrorV1::Rejected),
+                Self::ActiveKeyIdDrift { original, .. } => original.qualification(),
+                Self::RedactedFailure => Ok(TEST_QUARANTINE_KEY_PROVIDER_QUALIFICATION),
+                Self::FailureThenStale {
+                    qualification_calls,
+                    ..
+                } => {
+                    if qualification_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        Ok(TEST_QUARANTINE_KEY_PROVIDER_QUALIFICATION)
+                    } else {
+                        Err(ModerationQuarantineKeyProviderReadinessErrorV1::Rejected)
+                    }
+                }
+            }
         }
 
         fn active_key_id(&self) -> &str {
-            if self
-                .use_replacement
-                .load(std::sync::atomic::Ordering::SeqCst)
-            {
-                self.replacement.active_key_id()
-            } else {
-                self.original.active_key_id()
+            match self {
+                Self::QualificationDrift { inner, .. } => inner.active_key_id(),
+                Self::ActiveKeyIdDrift {
+                    original,
+                    replacement,
+                    use_replacement,
+                } => {
+                    if use_replacement.load(std::sync::atomic::Ordering::SeqCst) {
+                        replacement.active_key_id()
+                    } else {
+                        original.active_key_id()
+                    }
+                }
+                Self::RedactedFailure => "pkcs11:test/redacted-provider-error",
+                Self::FailureThenStale { .. } => "pkcs11:test/failure-before-requalification",
             }
         }
 
@@ -5458,9 +5542,32 @@ mod tests {
             context_digest: [u8; 32],
             dek: &[u8; 32],
         ) -> Result<Vec<u8>, ModerationQuarantineKeyOperationErrorV1> {
-            self.use_replacement
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            self.replacement.wrap_dek(context_digest, dek)
+            match self {
+                Self::QualificationDrift {
+                    inner,
+                    trigger,
+                    qualification,
+                } => {
+                    let output = inner.wrap_dek(context_digest, dek);
+                    if *trigger == QualificationDriftTrigger::Wrap {
+                        Self::drift_qualification(qualification);
+                    }
+                    output
+                }
+                Self::ActiveKeyIdDrift {
+                    replacement,
+                    use_replacement,
+                    ..
+                } => {
+                    use_replacement.store(true, std::sync::atomic::Ordering::SeqCst);
+                    replacement.wrap_dek(context_digest, dek)
+                }
+                Self::RedactedFailure => Err(ModerationQuarantineKeyOperationErrorV1::Ambiguous
+                    .after_scrubbing_provider_diagnostic(
+                        SECRET_PROVIDER_ERROR_SENTINEL.to_owned(),
+                    )),
+                Self::FailureThenStale { failure, .. } => Err(*failure),
+            }
         }
 
         fn unwrap_dek(
@@ -5469,115 +5576,35 @@ mod tests {
             context_digest: [u8; 32],
             wrapped_dek: &[u8],
         ) -> Result<[u8; 32], ModerationQuarantineKeyOperationErrorV1> {
-            if key_id == self.original.active_key_id() {
-                self.original
-                    .unwrap_dek(key_id, context_digest, wrapped_dek)
-            } else {
-                self.replacement
-                    .unwrap_dek(key_id, context_digest, wrapped_dek)
+            match self {
+                Self::QualificationDrift {
+                    inner,
+                    trigger,
+                    qualification,
+                } => {
+                    let output = inner.unwrap_dek(key_id, context_digest, wrapped_dek);
+                    if *trigger == QualificationDriftTrigger::Unwrap {
+                        Self::drift_qualification(qualification);
+                    }
+                    output
+                }
+                Self::ActiveKeyIdDrift {
+                    original,
+                    replacement,
+                    ..
+                } => {
+                    if key_id == original.active_key_id() {
+                        original.unwrap_dek(key_id, context_digest, wrapped_dek)
+                    } else {
+                        replacement.unwrap_dek(key_id, context_digest, wrapped_dek)
+                    }
+                }
+                Self::RedactedFailure => Err(ModerationQuarantineKeyOperationErrorV1::Rejected
+                    .after_scrubbing_provider_diagnostic(
+                        SECRET_PROVIDER_ERROR_SENTINEL.to_owned(),
+                    )),
+                Self::FailureThenStale { failure, .. } => Err(*failure),
             }
-        }
-    }
-
-    const SECRET_PROVIDER_ERROR_SENTINEL: &str = "SECRET-PKCS11-PIN-DO-NOT-EMIT";
-
-    #[derive(Debug)]
-    struct FailingQuarantineKeyWrapper;
-
-    impl ModerationQuarantineKeyWrapper for FailingQuarantineKeyWrapper {
-        fn provider_handle(&self) -> &str {
-            TEST_QUARANTINE_KEY_PROVIDER_HANDLE
-        }
-
-        fn qualification(
-            &self,
-        ) -> Result<
-            ModerationQuarantineKeyProviderQualificationV1,
-            ModerationQuarantineKeyProviderReadinessErrorV1,
-        > {
-            Ok(TEST_QUARANTINE_KEY_PROVIDER_QUALIFICATION)
-        }
-
-        fn active_key_id(&self) -> &str {
-            "pkcs11:test/redacted-provider-error"
-        }
-
-        fn wrap_dek(
-            &self,
-            _context_digest: [u8; 32],
-            _dek: &[u8; 32],
-        ) -> Result<Vec<u8>, ModerationQuarantineKeyOperationErrorV1> {
-            Err(ModerationQuarantineKeyOperationErrorV1::Ambiguous
-                .after_scrubbing_provider_diagnostic(SECRET_PROVIDER_ERROR_SENTINEL.to_owned()))
-        }
-
-        fn unwrap_dek(
-            &self,
-            _key_id: &str,
-            _context_digest: [u8; 32],
-            _wrapped_dek: &[u8],
-        ) -> Result<[u8; 32], ModerationQuarantineKeyOperationErrorV1> {
-            Err(ModerationQuarantineKeyOperationErrorV1::Rejected
-                .after_scrubbing_provider_diagnostic(SECRET_PROVIDER_ERROR_SENTINEL.to_owned()))
-        }
-    }
-
-    #[derive(Debug)]
-    struct FailingOperationThenStaleWrapper {
-        qualification_calls: std::sync::atomic::AtomicU64,
-        failure: ModerationQuarantineKeyOperationErrorV1,
-    }
-
-    impl FailingOperationThenStaleWrapper {
-        fn new(failure: ModerationQuarantineKeyOperationErrorV1) -> Self {
-            Self {
-                qualification_calls: std::sync::atomic::AtomicU64::new(0),
-                failure,
-            }
-        }
-    }
-
-    impl ModerationQuarantineKeyWrapper for FailingOperationThenStaleWrapper {
-        fn provider_handle(&self) -> &str {
-            TEST_QUARANTINE_KEY_PROVIDER_HANDLE
-        }
-
-        fn qualification(
-            &self,
-        ) -> Result<
-            ModerationQuarantineKeyProviderQualificationV1,
-            ModerationQuarantineKeyProviderReadinessErrorV1,
-        > {
-            if self
-                .qualification_calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                == 0
-            {
-                Ok(TEST_QUARANTINE_KEY_PROVIDER_QUALIFICATION)
-            } else {
-                Err(ModerationQuarantineKeyProviderReadinessErrorV1::Rejected)
-            }
-        }
-
-        fn active_key_id(&self) -> &str {
-            "pkcs11:test/failure-before-requalification"
-        }
-
-        fn wrap_dek(
-            &self,
-            _context_digest: [u8; 32],
-            _dek: &[u8; 32],
-        ) -> Result<Vec<u8>, ModerationQuarantineKeyOperationErrorV1> {
-            Err(self.failure)
-        }
-
-        fn unwrap_dek(
-            &self,
-            _key_id: &str,
-            _context_digest: [u8; 32],
-            _wrapped_dek: &[u8],
-        ) -> Result<[u8; 32], ModerationQuarantineKeyOperationErrorV1> {
-            Err(self.failure)
         }
     }
 
@@ -5606,19 +5633,11 @@ mod tests {
     fn quarantine_object_record(seed: u8) -> ModerationQuarantineObjectRecord {
         let wrapper = test_key_wrapper(0x7B, "pkcs11:test/quarantine");
         let binding = test_key_provider_binding();
-        seal_moderation_quarantine_object(
-            ModerationQuarantineObjectInput {
-                quarantine_id: [seed; 16],
-                payload: vec![seed; 32],
-                captured_at_unix: 1_800_000_100 + u64::from(seed),
-                content_type: None,
-                notes: None,
-            },
-            &binding,
-            &wrapper,
-        )
-        .expect("seal quarantine object")
-        .0
+        let captured = 1_800_000_100 + u64::from(seed);
+        let input = q_bytes([seed; 16], &[seed; 32], captured, None);
+        seal_moderation_quarantine_object(input, &binding, &wrapper)
+            .expect("seal quarantine object")
+            .0
     }
 
     fn evidence_session_input(
@@ -5673,16 +5692,12 @@ mod tests {
             authenticated_screening_result(&manifest, &policy, &runner, 6_000, "cid:screened");
         let expected_digest = signed.body.evidence_digest;
 
-        let verified = verify_authenticated_moderation_screening_v1(
-            ModerationAuthenticatedScreeningRequestV1 {
-                idempotency_key: [0x91; 32],
-                evidence: ModerationAuthenticatedScreeningEvidenceV1::Signed(signed.clone()),
-            },
+        let verified = verify_test_screening(
+            [0x91; 32],
+            ModerationAuthenticatedScreeningEvidenceV1::Signed(signed.clone()),
             &manifest,
             &policy,
             &anchors,
-            1,
-            SCREENING_AUTH_NOW,
         )
         .expect("authenticate signed result");
         assert_eq!(verified.authority_digest, expected_digest);
@@ -5695,38 +5710,28 @@ mod tests {
         let mut tampered = signed;
         tampered.body.subject_digest[0] ^= 1;
         assert!(matches!(
-            verify_authenticated_moderation_screening_v1(
-                ModerationAuthenticatedScreeningRequestV1 {
-                    idempotency_key: [0x92; 32],
-                    evidence: ModerationAuthenticatedScreeningEvidenceV1::Signed(tampered),
-                },
+            verify_test_screening(
+                [0x92; 32],
+                ModerationAuthenticatedScreeningEvidenceV1::Signed(tampered),
                 &manifest,
                 &policy,
                 &anchors,
-                1,
-                SCREENING_AUTH_NOW,
             ),
             Err(ModerationScreeningAuthenticationError::InvalidSignedResult { .. })
         ));
         assert!(matches!(
-            verify_authenticated_moderation_screening_v1(
-                ModerationAuthenticatedScreeningRequestV1 {
-                    idempotency_key: [0; 32],
-                    evidence: ModerationAuthenticatedScreeningEvidenceV1::Signed(
-                        authenticated_screening_result(
-                            &manifest,
-                            &policy,
-                            &runner,
-                            6_000,
-                            "cid:screened",
-                        ),
-                    ),
-                },
+            verify_test_screening(
+                [0; 32],
+                ModerationAuthenticatedScreeningEvidenceV1::Signed(authenticated_screening_result(
+                    &manifest,
+                    &policy,
+                    &runner,
+                    6_000,
+                    "cid:screened",
+                ),),
                 &manifest,
                 &policy,
                 &anchors,
-                1,
-                SCREENING_AUTH_NOW,
             ),
             Err(ModerationScreeningAuthenticationError::MissingIdempotencyKey)
         ));
@@ -5748,16 +5753,12 @@ mod tests {
             authenticated_screening_result(&manifest, &policy, &runner_b, 8_700, "cid:committee");
 
         assert!(matches!(
-            verify_authenticated_moderation_screening_v1(
-                ModerationAuthenticatedScreeningRequestV1 {
-                    idempotency_key: [0x93; 32],
-                    evidence: ModerationAuthenticatedScreeningEvidenceV1::Signed(result_a.clone()),
-                },
+            verify_test_screening(
+                [0x93; 32],
+                ModerationAuthenticatedScreeningEvidenceV1::Signed(result_a.clone()),
                 &manifest,
                 &policy,
                 &anchors,
-                1,
-                SCREENING_AUTH_NOW,
             ),
             Err(ModerationScreeningAuthenticationError::CommitteeRequired { required: 2 })
         ));
@@ -5771,19 +5772,15 @@ mod tests {
             SCREENING_AUTH_NOW,
         )
         .expect("build authenticated aggregate");
-        let verified = verify_authenticated_moderation_screening_v1(
-            ModerationAuthenticatedScreeningRequestV1 {
-                idempotency_key: [0x94; 32],
-                evidence: ModerationAuthenticatedScreeningEvidenceV1::Committee {
-                    aggregate: aggregate.clone(),
-                    signed_results: vec![result_a.clone(), result_b],
-                },
+        let verified = verify_test_screening(
+            [0x94; 32],
+            ModerationAuthenticatedScreeningEvidenceV1::Committee {
+                aggregate: aggregate.clone(),
+                signed_results: vec![result_a.clone(), result_b],
             },
             &manifest,
             &policy,
             &anchors,
-            1,
-            SCREENING_AUTH_NOW,
         )
         .expect("authenticate exact committee aggregate");
         assert_eq!(verified.authority_digest, aggregate.aggregate_digest);
@@ -5794,19 +5791,15 @@ mod tests {
         );
 
         assert!(matches!(
-            verify_authenticated_moderation_screening_v1(
-                ModerationAuthenticatedScreeningRequestV1 {
-                    idempotency_key: [0x95; 32],
-                    evidence: ModerationAuthenticatedScreeningEvidenceV1::Committee {
-                        aggregate,
-                        signed_results: vec![result_a.clone(), result_a],
-                    },
+            verify_test_screening(
+                [0x95; 32],
+                ModerationAuthenticatedScreeningEvidenceV1::Committee {
+                    aggregate,
+                    signed_results: vec![result_a.clone(), result_a],
                 },
                 &manifest,
                 &policy,
                 &anchors,
-                1,
-                SCREENING_AUTH_NOW,
             ),
             Err(ModerationScreeningAuthenticationError::InvalidCommittee { .. })
         ));
@@ -5822,16 +5815,12 @@ mod tests {
         let anchors = BTreeSet::from([governance_key.public_key().clone()]);
         let signed =
             authenticated_screening_result(&manifest, &policy, &runner, 6_700, "cid:durable");
-        let verified = verify_authenticated_moderation_screening_v1(
-            ModerationAuthenticatedScreeningRequestV1 {
-                idempotency_key: [0xA1; 32],
-                evidence: ModerationAuthenticatedScreeningEvidenceV1::Signed(signed),
-            },
+        let verified = verify_test_screening(
+            [0xA1; 32],
+            ModerationAuthenticatedScreeningEvidenceV1::Signed(signed),
             &manifest,
             &policy,
             &anchors,
-            1,
-            SCREENING_AUTH_NOW,
         )
         .expect("authenticate signed result");
 
@@ -6038,41 +6027,28 @@ mod tests {
     #[test]
     fn moderation_quarantine_wrap_and_unwrap_discard_outputs_on_provider_drift() {
         let binding = test_key_provider_binding();
-        let wrapping = DriftingQuarantineKeyWrapper::new(
+        let wrapping = AdversarialQuarantineKeyWrapper::qualification_drift(
             test_key_wrapper(0x84, "kms:test/drifting-wrap"),
             QualificationDriftTrigger::Wrap,
         );
+        let payload = b"provider output must remain held";
+        let input = q_bytes([0x84; 16], payload, 1_800_000_484, None);
         assert_eq!(
-            seal_moderation_quarantine_object(
-                ModerationQuarantineObjectInput {
-                    quarantine_id: [0x84; 16],
-                    payload: b"provider output must remain held".to_vec(),
-                    captured_at_unix: 1_800_000_484,
-                    content_type: None,
-                    notes: None,
-                },
-                &binding,
-                &wrapping,
-            ),
+            seal_moderation_quarantine_object(input, &binding, &wrapping),
             Err(ModerationQuarantineObjectError::KeyWrapperUnqualified)
         );
 
         let stable = test_key_wrapper(0x85, "kms:test/drifting-unwrap");
-        let (record, bytes) = seal_moderation_quarantine_object(
-            ModerationQuarantineObjectInput {
-                quarantine_id: [0x85; 16],
-                payload: b"recovered plaintext must never escape".to_vec(),
-                captured_at_unix: 1_800_000_485,
-                content_type: None,
-                notes: None,
-            },
+        let payload = b"recovered plaintext must never escape";
+        let input = q_bytes([0x85; 16], payload, 1_800_000_485, None);
+        let (record, envelope) = sealed_object(
+            input,
             &binding,
             &stable,
-        )
-        .expect("seal drift fixture with stable provider");
-        let envelope: ModerationQuarantineObjectEnvelopeV1 =
-            norito::decode_from_bytes(&bytes).expect("decode drift fixture");
-        let unwrapping = DriftingQuarantineKeyWrapper::new(
+            "seal drift fixture with stable provider",
+            "decode drift fixture",
+        );
+        let unwrapping = AdversarialQuarantineKeyWrapper::qualification_drift(
             test_key_wrapper(0x85, "kms:test/drifting-unwrap"),
             QualificationDriftTrigger::Unwrap,
         );
@@ -6085,19 +6061,14 @@ mod tests {
     #[test]
     fn moderation_quarantine_discards_wrap_output_when_active_key_changes() {
         let binding = test_key_provider_binding();
-        let seal_wrapper = ActiveKeyIdDriftQuarantineKeyWrapper::new(
+        let seal_wrapper = AdversarialQuarantineKeyWrapper::active_key_id_drift(
             test_key_wrapper(0x88, "kms:test/active-key-v1"),
             test_key_wrapper(0x89, "kms:test/active-key-v2"),
         );
+        let payload = b"active key must remain stable across wrapping";
         assert_eq!(
             seal_moderation_quarantine_object(
-                ModerationQuarantineObjectInput {
-                    quarantine_id: [0x88; 16],
-                    payload: b"active key must remain stable across wrapping".to_vec(),
-                    captured_at_unix: 1_800_000_488,
-                    content_type: None,
-                    notes: None,
-                },
+                q_bytes([0x88; 16], payload, 1_800_000_488, None),
                 &binding,
                 &seal_wrapper,
             ),
@@ -6105,21 +6076,15 @@ mod tests {
         );
 
         let current_wrapper = test_key_wrapper(0x8A, "kms:test/rewrap-active-current");
-        let (record, bytes) = seal_moderation_quarantine_object(
-            ModerationQuarantineObjectInput {
-                quarantine_id: [0x8A; 16],
-                payload: b"replacement active key must remain stable".to_vec(),
-                captured_at_unix: 1_800_000_490,
-                content_type: None,
-                notes: None,
-            },
+        let payload = b"replacement active key must remain stable";
+        let (record, envelope) = sealed_object(
+            q_bytes([0x8A; 16], payload, 1_800_000_490, None),
             &binding,
             &current_wrapper,
-        )
-        .expect("seal active-key rewrap fixture");
-        let envelope: ModerationQuarantineObjectEnvelopeV1 =
-            norito::decode_from_bytes(&bytes).expect("decode active-key rewrap fixture");
-        let replacement_wrapper = ActiveKeyIdDriftQuarantineKeyWrapper::new(
+            "seal active-key rewrap fixture",
+            "decode active-key rewrap fixture",
+        );
+        let replacement_wrapper = AdversarialQuarantineKeyWrapper::active_key_id_drift(
             test_key_wrapper(0x8B, "kms:test/rewrap-active-v1"),
             test_key_wrapper(0x8C, "kms:test/rewrap-active-v2"),
         );
@@ -6140,20 +6105,14 @@ mod tests {
     fn moderation_quarantine_rewrap_checks_current_and_replacement_provider_drift_independently() {
         let current_binding = test_key_provider_binding();
         let current_wrapper = test_key_wrapper(0x86, "kms:test/rewrap-current");
-        let (record, bytes) = seal_moderation_quarantine_object(
-            ModerationQuarantineObjectInput {
-                quarantine_id: [0x86; 16],
-                payload: b"independent rewrap provider bindings".to_vec(),
-                captured_at_unix: 1_800_000_486,
-                content_type: None,
-                notes: None,
-            },
+        let payload = b"independent rewrap provider bindings";
+        let (record, envelope) = sealed_object(
+            q_bytes([0x86; 16], payload, 1_800_000_486, None),
             &current_binding,
             &current_wrapper,
-        )
-        .expect("seal independent rewrap fixture");
-        let envelope: ModerationQuarantineObjectEnvelopeV1 =
-            norito::decode_from_bytes(&bytes).expect("decode independent rewrap fixture");
+            "seal independent rewrap fixture",
+            "decode independent rewrap fixture",
+        );
 
         let replacement_qualification =
             ModerationQuarantineKeyProviderQualificationV1::new(9, [0xD9; 32]);
@@ -6169,7 +6128,7 @@ mod tests {
             Ok(replacement_qualification),
         );
 
-        let drifting_current = DriftingQuarantineKeyWrapper::new(
+        let drifting_current = AdversarialQuarantineKeyWrapper::qualification_drift(
             test_key_wrapper(0x86, "kms:test/rewrap-current"),
             QualificationDriftTrigger::Unwrap,
         );
@@ -6185,7 +6144,7 @@ mod tests {
             Err(ModerationQuarantineObjectError::KeyWrapperUnqualified)
         );
 
-        let drifting_replacement = DriftingQuarantineKeyWrapper::new(
+        let drifting_replacement = AdversarialQuarantineKeyWrapper::qualification_drift(
             test_key_wrapper_for_provider(
                 0x87,
                 "kms:test/rewrap-replacement",
@@ -6212,19 +6171,18 @@ mod tests {
         let wrapper = test_key_wrapper(0x7B, "pkcs11:test/quarantine");
         let binding = test_key_provider_binding();
         let payload = b"quarantine payload bytes".to_vec();
-        let input = ModerationQuarantineObjectInput {
-            quarantine_id: [0x42; 16],
-            payload: payload.clone(),
-            captured_at_unix: 1_700_000_001,
-            content_type: Some("application/octet-stream".to_owned()),
-            notes: None,
-        };
-
-        let (record, envelope_bytes) =
-            seal_moderation_quarantine_object(input, &binding, &wrapper).expect("seal object");
-        let envelope =
-            norito::decode_from_bytes::<ModerationQuarantineObjectEnvelopeV1>(&envelope_bytes)
-                .expect("decode envelope");
+        let (record, envelope) = sealed_object(
+            q_input(
+                [0x42; 16],
+                payload.clone(),
+                1_700_000_001,
+                Some("application/octet-stream"),
+            ),
+            &binding,
+            &wrapper,
+            "seal object",
+            "decode envelope",
+        );
         let expected_object_id = moderation_quarantine_object_id(
             &quarantine_immutable_metadata_from_envelope(&envelope)
                 .expect("rebuild immutable metadata"),
@@ -6263,10 +6221,7 @@ mod tests {
             let failure = failure
                 .after_scrubbing_provider_diagnostic(SECRET_PROVIDER_ERROR_SENTINEL.to_owned());
             assert_eq!(failure.to_string(), expected_display);
-            for rendered in [failure.to_string(), format!("{failure:?}")] {
-                assert!(!rendered.contains(SECRET_PROVIDER_ERROR_SENTINEL));
-                assert!(!rendered.contains("PIN"));
-            }
+            assert_provider_diagnostic_redacted([failure.to_string(), format!("{failure:?}")]);
             assert!(matches!(
                 ModerationQuarantineObjectError::key_operation_failure(
                     "kms:production/moderation/quarantine".to_owned(),
@@ -6283,17 +6238,11 @@ mod tests {
     #[test]
     fn key_operation_failure_is_not_masked_by_post_call_requalification() {
         let binding = test_key_provider_binding();
-        let wrap_failure = FailingOperationThenStaleWrapper::new(
+        let wrap_failure = AdversarialQuarantineKeyWrapper::failure_then_stale(
             ModerationQuarantineKeyOperationErrorV1::Ambiguous,
         );
         let error = seal_moderation_quarantine_object(
-            ModerationQuarantineObjectInput {
-                quarantine_id: [0x4F; 16],
-                payload: b"operation-error-ordering".to_vec(),
-                captured_at_unix: 1_800_000_499,
-                content_type: None,
-                notes: None,
-            },
+            q_bytes([0x4F; 16], b"operation-error-ordering", 1_800_000_499, None),
             &binding,
             &wrap_failure,
         )
@@ -6305,29 +6254,17 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(
-            wrap_failure
-                .qualification_calls
-                .load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
+        assert_eq!(wrap_failure.qualification_call_count(), Some(1));
 
         let working_wrapper = test_key_wrapper(0x6F, "kms:test/error-ordering-source");
-        let (record, bytes) = seal_moderation_quarantine_object(
-            ModerationQuarantineObjectInput {
-                quarantine_id: [0x4E; 16],
-                payload: b"operation-error-ordering".to_vec(),
-                captured_at_unix: 1_800_000_498,
-                content_type: None,
-                notes: None,
-            },
+        let (record, envelope) = sealed_object(
+            q_bytes([0x4E; 16], b"operation-error-ordering", 1_800_000_498, None),
             &binding,
             &working_wrapper,
-        )
-        .expect("seal ordering fixture");
-        let envelope: ModerationQuarantineObjectEnvelopeV1 =
-            norito::decode_from_bytes(&bytes).expect("decode ordering fixture");
-        let unwrap_failure = FailingOperationThenStaleWrapper::new(
+            "seal ordering fixture",
+            "decode ordering fixture",
+        );
+        let unwrap_failure = AdversarialQuarantineKeyWrapper::failure_then_stale(
             ModerationQuarantineKeyOperationErrorV1::Unavailable,
         );
         let error =
@@ -6340,12 +6277,7 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(
-            unwrap_failure
-                .qualification_calls
-                .load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
+        assert_eq!(unwrap_failure.qualification_call_count(), Some(1));
     }
 
     #[test]
@@ -6377,26 +6309,19 @@ mod tests {
             .expect_err("plaintext notes must fail closed");
         assert!(!error.to_string().contains(secret_notes));
 
-        let error = normalize_moderation_quarantine_object_input(ModerationQuarantineObjectInput {
-            quarantine_id: [0x50; 16],
-            payload: secret_payload.to_vec(),
-            captured_at_unix: 1_800_000_500,
-            content_type: Some(secret_content_type.to_owned()),
-            notes: None,
-        })
-        .expect_err("non-canonical or private content type must fail closed");
+        let content_type = Some(secret_content_type);
+        let input = q_bytes([0x50; 16], secret_payload, 1_800_000_500, content_type);
+        let error = normalize_moderation_quarantine_object_input(input)
+            .expect_err("non-canonical or private content type must fail closed");
         assert!(!error.to_string().contains(secret_content_type));
 
+        let content_type = Some("application/octet-stream");
+        let captured = 1_800_000_500;
+        let input = q_bytes([0x50; 16], secret_payload, captured, content_type);
         let error = seal_moderation_quarantine_object(
-            ModerationQuarantineObjectInput {
-                quarantine_id: [0x50; 16],
-                payload: secret_payload.to_vec(),
-                captured_at_unix: 1_800_000_500,
-                content_type: Some("application/octet-stream".to_owned()),
-                notes: None,
-            },
+            input,
             &binding,
-            &FailingQuarantineKeyWrapper,
+            &AdversarialQuarantineKeyWrapper::RedactedFailure,
         )
         .expect_err("provider failure must fail closed");
         assert!(matches!(
@@ -6406,31 +6331,21 @@ mod tests {
                 ..
             }
         ));
-        for rendered in [error.to_string(), format!("{error:?}")] {
-            assert!(!rendered.contains(SECRET_PROVIDER_ERROR_SENTINEL));
-            assert!(!rendered.contains("PIN"));
-        }
+        assert_provider_diagnostic_redacted([error.to_string(), format!("{error:?}")]);
 
         let working_wrapper = test_key_wrapper(0x70, "pkcs11:test/redaction-source");
-        let (record, bytes) = seal_moderation_quarantine_object(
-            ModerationQuarantineObjectInput {
-                quarantine_id: [0x51; 16],
-                payload: secret_payload.to_vec(),
-                captured_at_unix: 1_800_000_500,
-                content_type: None,
-                notes: None,
-            },
+        let (record, envelope) = sealed_object(
+            q_bytes([0x51; 16], secret_payload, 1_800_000_500, None),
             &binding,
             &working_wrapper,
-        )
-        .expect("seal provider-redaction fixture");
-        let envelope: ModerationQuarantineObjectEnvelopeV1 =
-            norito::decode_from_bytes(&bytes).expect("decode provider-redaction fixture");
+            "seal provider-redaction fixture",
+            "decode provider-redaction fixture",
+        );
         let error = open_moderation_quarantine_object(
             &envelope,
             &record,
             &binding,
-            &FailingQuarantineKeyWrapper,
+            &AdversarialQuarantineKeyWrapper::RedactedFailure,
         )
         .expect_err("unwrap provider failure must fail closed");
         assert!(matches!(
@@ -6440,10 +6355,7 @@ mod tests {
                 ..
             }
         ));
-        for rendered in [error.to_string(), format!("{error:?}")] {
-            assert!(!rendered.contains(SECRET_PROVIDER_ERROR_SENTINEL));
-            assert!(!rendered.contains("PIN"));
-        }
+        assert_provider_diagnostic_redacted([error.to_string(), format!("{error:?}")]);
     }
 
     #[test]
@@ -6456,20 +6368,15 @@ mod tests {
         let payload = (0..payload_len)
             .map(|index| u8::try_from(index % 251).expect("modulo fits u8"))
             .collect::<Vec<_>>();
-        let (record, bytes) = seal_moderation_quarantine_object(
-            ModerationQuarantineObjectInput {
-                quarantine_id: [0x52; 16],
-                payload: payload.clone(),
-                captured_at_unix: 1_800_000_501,
-                content_type: Some("application/octet-stream".to_owned()),
-                notes: None,
-            },
+        let content_type = Some("application/octet-stream");
+        let input = q_input([0x52; 16], payload.clone(), 1_800_000_501, content_type);
+        let (record, envelope) = sealed_object(
+            input,
             &binding,
             &wrapper,
-        )
-        .expect("seal chunked object");
-        let envelope: ModerationQuarantineObjectEnvelopeV1 =
-            norito::decode_from_bytes(&bytes).expect("decode chunked envelope");
+            "seal chunked object",
+            "decode chunked envelope",
+        );
         assert_eq!(envelope.chunks.len(), 3);
         let nonces = envelope
             .chunks
@@ -6527,18 +6434,16 @@ mod tests {
         let wrapper = test_key_wrapper(0x72, "kms:test/active");
         let wrong_wrapper = test_key_wrapper(0x73, "kms:test/active");
         let binding = test_key_provider_binding();
-        let input = |quarantine_id| ModerationQuarantineObjectInput {
-            quarantine_id,
-            payload: vec![0xA5; 96],
-            captured_at_unix: 1_800_000_502,
-            content_type: Some("application/octet-stream".to_owned()),
-            notes: None,
-        };
-        let (record, bytes) =
-            seal_moderation_quarantine_object(input([0x61; 16]), &binding, &wrapper)
-                .expect("seal object");
-        let envelope: ModerationQuarantineObjectEnvelopeV1 =
-            norito::decode_from_bytes(&bytes).expect("decode envelope");
+        let content_type = Some("application/octet-stream");
+        let input =
+            |quarantine_id| q_bytes(quarantine_id, &[0xA5; 96], 1_800_000_502, content_type);
+        let (record, envelope) = sealed_object(
+            input([0x61; 16]),
+            &binding,
+            &wrapper,
+            "seal object",
+            "decode envelope",
+        );
 
         assert!(matches!(
             open_moderation_quarantine_object(&envelope, &record, &binding, &wrong_wrapper),
@@ -6576,11 +6481,13 @@ mod tests {
                 | Err(ModerationQuarantineObjectError::AuthenticationFailed { .. })
         ));
 
-        let (second_record, second_bytes) =
-            seal_moderation_quarantine_object(input([0x62; 16]), &binding, &wrapper)
-                .expect("seal second object");
-        let mut second: ModerationQuarantineObjectEnvelopeV1 =
-            norito::decode_from_bytes(&second_bytes).expect("decode second envelope");
+        let (second_record, mut second) = sealed_object(
+            input([0x62; 16]),
+            &binding,
+            &wrapper,
+            "seal second object",
+            "decode second envelope",
+        );
         second.wrapped_dek = envelope.wrapped_dek;
         assert!(matches!(
             open_moderation_quarantine_object(&second, &second_record, &binding, &wrapper),
@@ -6595,20 +6502,13 @@ mod tests {
         let replacement_wrapper = test_key_wrapper(0x75, "pkcs11:test/key-v2");
         let binding = test_key_provider_binding();
         let payload = vec![0xC3; 70_000];
-        let (record, bytes) = seal_moderation_quarantine_object(
-            ModerationQuarantineObjectInput {
-                quarantine_id: [0x63; 16],
-                payload: payload.clone(),
-                captured_at_unix: 1_800_000_503,
-                content_type: None,
-                notes: None,
-            },
+        let (record, envelope) = sealed_object(
+            q_input([0x63; 16], payload.clone(), 1_800_000_503, None),
             &binding,
             &original_wrapper,
-        )
-        .expect("seal object");
-        let envelope: ModerationQuarantineObjectEnvelopeV1 =
-            norito::decode_from_bytes(&bytes).expect("decode envelope");
+            "seal object",
+            "decode envelope",
+        );
         let (replacement_record, replacement_bytes) = rewrap_moderation_quarantine_object(
             &envelope,
             &record,

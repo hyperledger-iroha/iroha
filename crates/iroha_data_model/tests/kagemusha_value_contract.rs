@@ -6,15 +6,7 @@ use iroha_data_model::{
     account::AccountId,
     asset::AssetDefinitionId,
     domain::DomainId,
-    offline::{
-        KAGEMUSHA_RECURSIVE_SPEND_MAX_PEER_HOPS_V2, KagemushaRecursiveSpendArtifactBindingV4,
-        KagemushaRecursiveSpendBranchClaimV2, KagemushaRecursiveSpendBranchV2,
-        KagemushaRecursiveSpendInputBranchV2, KagemushaRecursiveSpendRedemptionIntentV4,
-        KagemushaRecursiveSpendSplitIntentV4, KagemushaRecursiveSpendStateBoundaryV2,
-        KagemushaRecursiveSpendTopUpAnchorRefV2, KagemushaScaledAmountV2,
-        KagemushaSpendableNoteDescriptorV2, KagemushaUnshieldPublicInputsBindingV2,
-        KagemushaValidationError, kagemusha_confidential_amount_encoding_v2,
-    },
+    offline::*,
     prelude::{Numeric, Quantity},
 };
 

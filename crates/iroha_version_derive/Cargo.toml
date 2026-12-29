@@ -4,6 +4,7 @@ name = "iroha_version_derive"
 edition.workspace = true
 version.workspace = true
 authors.workspace = true
+autotests = false
 
 license.workspace = true
 
@@ -28,6 +29,10 @@ trybuild = { workspace = true, optional = true }
 norito = { workspace = true, default-features = false, features = ["base-codec"] }
 iroha_version = { workspace = true, features = ["derive", "json"] }
 iroha_macro = { workspace = true }
+
+[[test]]
+name = "codec"
+path = "tests/codec.rs"
 
 [[test]]
 name = "ui"

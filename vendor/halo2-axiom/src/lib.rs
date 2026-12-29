@@ -13,15 +13,25 @@
 // #![deny(missing_docs)]
 // #![deny(unsafe_code)]
 
-pub mod arithmetic;
-pub mod circuit;
 pub use halo2curves;
+#[cfg(feature = "proof-system")]
+pub mod arithmetic;
+#[cfg(feature = "proof-system")]
+pub mod circuit;
+#[cfg(feature = "proof-system")]
 pub mod fft;
+#[cfg(feature = "proof-system")]
 mod multicore;
+#[cfg(feature = "proof-system")]
 pub mod plonk;
+#[cfg(feature = "proof-system")]
 pub mod poly;
+#[cfg(feature = "proof-system")]
 pub mod transcript;
 
+#[cfg(feature = "proof-system")]
 pub mod dev;
+#[cfg(feature = "proof-system")]
 mod helpers;
+#[cfg(feature = "proof-system")]
 pub use helpers::{SerdeCurveAffine, SerdeFormat, SerdePrimeField, release_allocator_slack};

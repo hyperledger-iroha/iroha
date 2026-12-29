@@ -165,15 +165,15 @@ fn parse_hex_32(hex_str: &str) -> Result<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fmt::{self, Display};
+    use std::fmt;
 
+    use crate::{CliOutputFormat, test_context::TestContext};
     use iroha::{
         config::Config,
         crypto::{Algorithm, KeyPair},
-        data_model::{metadata::Metadata, prelude::*},
+        data_model::prelude::*,
     };
-    use iroha_i18n::{Bundle, Language, Localizer};
-    use norito::json::{self, JsonSerialize};
+    use norito::json;
     use rand::rand_core::{TryCryptoRng, TryRngCore};
     use url::Url;
 
@@ -222,47 +222,33 @@ mod tests {
         assert!(object.contains_key("nullifier_key_b64"));
     }
 
-    struct TestContext {
-        cfg: Config,
-        printed: Vec<norito::json::Value>,
-        lines: Vec<String>,
-        i18n: Localizer,
-    }
-
     fn fixture_key_pair(seed: u8) -> KeyPair {
         KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
             .expect("fixture seed must derive a valid keypair")
     }
 
-    impl TestContext {
-        fn new() -> Self {
-            let key_pair = fixture_key_pair(0xA5);
-            let account_id = AccountId::new(key_pair.public_key().clone());
-            let cfg = Config {
-                chain: ChainId::from("00000000-0000-0000-0000-000000000000"),
-                account: account_id,
-                account_chain_discriminant:
-                    iroha_config::parameters::defaults::common::chain_discriminant(),
-                key_pair,
-                basic_auth: None,
-                torii_api_url: Url::parse("http://127.0.0.1/").unwrap(),
-                torii_request_timeout: iroha::config::DEFAULT_TORII_REQUEST_TIMEOUT,
-                transaction_ttl: iroha::config::DEFAULT_TRANSACTION_TIME_TO_LIVE,
-                transaction_status_timeout: iroha::config::DEFAULT_TRANSACTION_STATUS_TIMEOUT,
-                transaction_add_nonce: iroha::config::DEFAULT_TRANSACTION_NONCE,
-                connect_queue_root: iroha::config::default_connect_queue_root(),
-                soracloud_http_witness_file: None,
-                sorafs_alias_cache: crate::config_utils::default_alias_cache_policy(),
-                sorafs_anonymity_policy: crate::config_utils::default_anonymity_policy(),
-                sorafs_rollout_phase: crate::config_utils::default_rollout_phase(),
-            };
-            Self {
-                cfg,
-                printed: Vec::new(),
-                lines: Vec::new(),
-                i18n: Localizer::new(Bundle::Cli, Language::English),
-            }
-        }
+    fn test_context() -> TestContext {
+        let key_pair = fixture_key_pair(0xA5);
+        let account_id = AccountId::new(key_pair.public_key().clone());
+        let config = Config {
+            chain: ChainId::from("00000000-0000-0000-0000-000000000000"),
+            account: account_id,
+            account_chain_discriminant:
+                iroha_config::parameters::defaults::common::chain_discriminant(),
+            key_pair,
+            basic_auth: None,
+            torii_api_url: Url::parse("http://127.0.0.1/").unwrap(),
+            torii_request_timeout: iroha::config::DEFAULT_TORII_REQUEST_TIMEOUT,
+            transaction_ttl: iroha::config::DEFAULT_TRANSACTION_TIME_TO_LIVE,
+            transaction_status_timeout: iroha::config::DEFAULT_TRANSACTION_STATUS_TIMEOUT,
+            transaction_add_nonce: iroha::config::DEFAULT_TRANSACTION_NONCE,
+            connect_queue_root: iroha::config::default_connect_queue_root(),
+            soracloud_http_witness_file: None,
+            sorafs_alias_cache: crate::config_utils::default_alias_cache_policy(),
+            sorafs_anonymity_policy: crate::config_utils::default_anonymity_policy(),
+            sorafs_rollout_phase: crate::config_utils::default_rollout_phase(),
+        };
+        TestContext::with_config(CliOutputFormat::Json, config).with_compact_json()
     }
 
     #[test]
@@ -274,41 +260,6 @@ mod tests {
         );
     }
 
-    impl RunContext for TestContext {
-        fn config(&self) -> &Config {
-            &self.cfg
-        }
-
-        fn transaction_metadata(&self) -> Option<&Metadata> {
-            None
-        }
-
-        fn input_instructions(&self) -> bool {
-            false
-        }
-
-        fn output_instructions(&self) -> bool {
-            false
-        }
-
-        fn i18n(&self) -> &Localizer {
-            &self.i18n
-        }
-
-        fn print_data<T>(&mut self, data: &T) -> Result<()>
-        where
-            T: JsonSerialize + ?Sized,
-        {
-            self.printed.push(norito::json::to_value(data)?);
-            Ok(())
-        }
-
-        fn println(&mut self, data: impl Display) -> Result<()> {
-            self.lines.push(data.to_string());
-            Ok(())
-        }
-    }
-
     #[test]
     fn create_keys_with_seed_outputs_expected_hex() {
         let seed_hex = "11".repeat(32);
@@ -317,10 +268,10 @@ mod tests {
             output: None,
             quiet: false,
         };
-        let mut ctx = TestContext::new();
+        let mut ctx = test_context();
         args.run(&mut ctx).expect("run command");
         assert_eq!(ctx.printed.len(), 1);
-        let value = ctx.printed.pop().unwrap();
+        let value: json::Value = json::from_str(&ctx.printed.pop().unwrap()).unwrap();
         let object = value.as_object().expect("object");
         assert_eq!(
             object
@@ -346,13 +297,12 @@ mod tests {
             output: None,
             quiet: false,
         };
-        let mut ctx = TestContext::new();
+        let mut ctx = test_context();
 
         let err = args.run(&mut ctx).expect_err("invalid seed should fail");
 
         assert!(format!("{err}").contains("expected 32 bytes"));
         assert!(ctx.printed.is_empty());
-        assert!(ctx.lines.is_empty());
     }
 
     #[test]

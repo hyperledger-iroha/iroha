@@ -1,0 +1,19 @@
+[Unit]
+Description=Soracloud Inrou service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+PermissionsStartOnly=true
+Type=simple
+User=inrou
+Group=inrou
+Restart=always
+RestartSec=2
+StandardOutput=journal+console
+StandardError=journal+console
+ExecStartPre=/usr/local/bin/inrou-prepare.sh
+ExecStart=/usr/local/bin/inrou-launch.sh
+
+[Install]
+WantedBy=multi-user.target

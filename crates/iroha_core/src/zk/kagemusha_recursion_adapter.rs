@@ -38,8 +38,8 @@ use iroha_data_model::offline::{
     KAGEMUSHA_STEP_CIRCUIT_MINIMUM_K_V4, KAGEMUSHA_STEP_CIRCUIT_MINIMUM_UNUSABLE_ROWS_V4,
     KAGEMUSHA_STEP_PROOF_ABSOLUTE_MAX_BYTES_V4, KAGEMUSHA_STEP_PROOF_RELEASE_BYTES_V4,
     KagemushaAuthenticatedReleaseV4, KagemushaPastaCycleArtifactKindV4,
-    KagemushaPastaCycleParityV1, KagemushaRecursiveSpendArtifactManifestV4,
-    KagemushaRecursiveSpendPublicStatementV4,
+    KagemushaPastaCycleParityV1, KagemushaPastaCycleProofProfileV4,
+    KagemushaRecursiveSpendArtifactManifestV4, KagemushaRecursiveSpendPublicStatementV4,
 };
 pub use iroha_data_model::offline::{KagemushaPastaPublicLayoutV4, KagemushaStepCircuitParamsV4};
 use norito::codec::{Decode, Encode};
@@ -921,6 +921,21 @@ fn kagemusha_break_point_max_rows_v5(
         .ok_or_else(|| "Kagemusha V5 breakpoint domain has no usable rows".to_owned())
 }
 
+fn validate_kagemusha_break_point_phase_v5(
+    phase: usize,
+    point_count: usize,
+    advice_columns: u32,
+) -> Result<(), String> {
+    let maximum_break_points = usize::try_from(advice_columns)
+        .map_err(|_| "Kagemusha V5 advice-column count does not fit usize".to_owned())?
+        .saturating_sub(1);
+    (point_count <= maximum_break_points)
+        .then_some(())
+        .ok_or_else(|| {
+            format!("Kagemusha V5 phase {phase} has more breakpoints than advice-column boundaries")
+        })
+}
+
 /// Convert Halo2's per-column row offsets into a canonical, strictly
 /// increasing cumulative wire representation.
 fn kagemusha_break_points_to_wire_v5(
@@ -937,14 +952,7 @@ fn kagemusha_break_points_to_wire_v5(
         .zip(&params.num_advice_per_phase)
         .enumerate()
     {
-        let maximum_break_points = usize::try_from(*advice_columns)
-            .map_err(|_| "Kagemusha V5 advice-column count does not fit usize".to_owned())?
-            .saturating_sub(1);
-        if points.len() > maximum_break_points {
-            return Err(format!(
-                "Kagemusha V5 phase {phase} has more breakpoints than advice-column boundaries"
-            ));
-        }
+        validate_kagemusha_break_point_phase_v5(phase, points.len(), *advice_columns)?;
         let mut cumulative = 0_usize;
         let mut encoded = Vec::with_capacity(points.len());
         for point in points {
@@ -1006,14 +1014,7 @@ fn kagemusha_break_points_from_wire_v5(
         .zip(&params.num_advice_per_phase)
         .enumerate()
         .map(|(phase, (points, advice_columns))| {
-            let maximum_break_points = usize::try_from(*advice_columns)
-                .map_err(|_| "Kagemusha V5 advice-column count does not fit usize".to_owned())?
-                .saturating_sub(1);
-            if points.len() > maximum_break_points {
-                return Err(format!(
-                    "Kagemusha V5 phase {phase} has more breakpoints than advice-column boundaries"
-                ));
-            }
+            validate_kagemusha_break_point_phase_v5(phase, points.len(), *advice_columns)?;
             let mut previous = 0_usize;
             points
                 .iter()
@@ -1154,9 +1155,7 @@ impl KagemushaStepBootstrapV4 {
         {
             return Err("Kagemusha V4 bootstrap header mismatch".to_owned());
         }
-        if require_break_points {
-            kagemusha_break_points_from_wire_v5(&self.circuit_break_points, params)?;
-        } else if !self.circuit_break_points.is_empty() {
+        if require_break_points || !self.circuit_break_points.is_empty() {
             kagemusha_break_points_from_wire_v5(&self.circuit_break_points, params)?;
         }
         self.branch_merge_fold.validate_fixed_transcript(params.k)?;
@@ -2317,7 +2316,6 @@ impl KagemushaSemanticBoundaryV4 {
             || self.manifest_sha256 == [0; 8]
             || parent_count > KAGEMUSHA_PASTA_PARENT_SLOTS_V1
             || initializing != (parent_count == 0)
-            || (!initializing && parent_count == 0)
             || self
                 .parent_states
                 .iter()
@@ -2788,6 +2786,70 @@ impl KagemushaCompactPublicInputsV5 {
         }
         Ok(cells.into_iter().map(F::from_u128).collect())
     }
+}
+
+#[derive(Clone, Copy)]
+struct KagemushaReleaseIdentityChunksV5 {
+    manifest: [u128; 2],
+    step_eq_protocol: [u128; 2],
+    step_ep_protocol: [u128; 2],
+}
+
+fn kagemusha_release_identity_chunks_v5(
+    manifest: [u32; 8],
+    step_eq_protocol: [u32; 8],
+    step_ep_protocol: [u32; 8],
+) -> KagemushaReleaseIdentityChunksV5 {
+    KagemushaReleaseIdentityChunksV5 {
+        manifest: kagemusha_u32_words_to_u128_chunks_v5(&manifest),
+        step_eq_protocol: kagemusha_u32_words_to_u128_chunks_v5(&step_eq_protocol),
+        step_ep_protocol: kagemusha_u32_words_to_u128_chunks_v5(&step_ep_protocol),
+    }
+}
+
+fn validate_kagemusha_release_identity_v5(
+    public_inputs: &KagemushaCompactPublicInputsV5,
+    expected: KagemushaReleaseIdentityChunksV5,
+    error: &'static str,
+) -> Result<(), String> {
+    if public_inputs.common_header[KAGEMUSHA_COMPACT_MANIFEST_SHA256_OFFSET_V5
+        ..KAGEMUSHA_COMPACT_MANIFEST_SHA256_OFFSET_V5 + 2]
+        != expected.manifest
+        || public_inputs.common_header[KAGEMUSHA_COMPACT_STEP_EQ_PROTOCOL_SHA256_OFFSET_V5
+            ..KAGEMUSHA_COMPACT_STEP_EQ_PROTOCOL_SHA256_OFFSET_V5 + 2]
+            != expected.step_eq_protocol
+        || public_inputs.common_header[KAGEMUSHA_COMPACT_STEP_EP_PROTOCOL_SHA256_OFFSET_V5
+            ..KAGEMUSHA_COMPACT_STEP_EP_PROTOCOL_SHA256_OFFSET_V5 + 2]
+            != expected.step_ep_protocol
+    {
+        return Err(error.to_owned());
+    }
+    Ok(())
+}
+
+fn kagemusha_release_profiles_v4(
+    manifest: &KagemushaRecursiveSpendArtifactManifestV4,
+) -> Result<
+    (
+        &KagemushaPastaCycleProofProfileV4,
+        &KagemushaPastaCycleProofProfileV4,
+    ),
+    String,
+> {
+    let step_eq = manifest
+        .profiles
+        .first()
+        .ok_or_else(|| "Kagemusha V4 Eq release profile is absent".to_owned())?;
+    let step_ep = manifest
+        .profiles
+        .get(1)
+        .ok_or_else(|| "Kagemusha V4 Ep release profile is absent".to_owned())?;
+    if step_eq.parity != KagemushaPastaCycleParityV1::StepEq
+        || step_ep.parity != KagemushaPastaCycleParityV1::StepEp
+    {
+        return Err("Kagemusha V4 release profile order mismatch".to_owned());
+    }
+    Ok((step_eq, step_ep))
 }
 
 /// Backend-native V4 Eq/Ep pair encoded inside the public opaque proof box.
@@ -3885,33 +3947,27 @@ fn validate_kagemusha_processed_pk_encoding_v4(
 ) -> Result<(), String> {
     let mut cursor = KagemushaStructuralCursorV4::new(bytes, role);
     validate_kagemusha_processed_vk_prefix_v4(&mut cursor, shape)?;
-    validate_kagemusha_processed_polynomial_v4(&mut cursor, shape, "l0 polynomial")?;
-    validate_kagemusha_processed_polynomial_v4(&mut cursor, shape, "l_last polynomial")?;
-    validate_kagemusha_processed_polynomial_v4(&mut cursor, shape, "l_active_row polynomial")?;
-    validate_kagemusha_processed_polynomial_vec_v4(
-        &mut cursor,
-        shape,
-        shape.fixed_polynomials,
-        "fixed-value polynomials",
-    )?;
-    validate_kagemusha_processed_polynomial_vec_v4(
-        &mut cursor,
-        shape,
-        shape.fixed_polynomials,
-        "fixed coefficient polynomials",
-    )?;
-    validate_kagemusha_processed_polynomial_vec_v4(
-        &mut cursor,
-        shape,
-        shape.permutation_polynomials,
-        "permutation Lagrange polynomials",
-    )?;
-    validate_kagemusha_processed_polynomial_vec_v4(
-        &mut cursor,
-        shape,
-        shape.permutation_polynomials,
-        "permutation coefficient polynomials",
-    )?;
+    for field in [
+        "l0 polynomial",
+        "l_last polynomial",
+        "l_active_row polynomial",
+    ] {
+        validate_kagemusha_processed_polynomial_v4(&mut cursor, shape, field)?;
+    }
+    for (expected_count, field) in [
+        (shape.fixed_polynomials, "fixed-value polynomials"),
+        (shape.fixed_polynomials, "fixed coefficient polynomials"),
+        (
+            shape.permutation_polynomials,
+            "permutation Lagrange polynomials",
+        ),
+        (
+            shape.permutation_polynomials,
+            "permutation coefficient polynomials",
+        ),
+    ] {
+        validate_kagemusha_processed_polynomial_vec_v4(&mut cursor, shape, expected_count, field)?;
+    }
     cursor.finish()
 }
 
@@ -4556,6 +4612,13 @@ mod source_parser_preflight_tests {
         bytes
     }
 
+    fn vk_preflight_rejected(bytes: &[u8], role: &'static str) -> bool {
+        let mut cursor = Cursor::new(bytes);
+        let mut scanner = KagemushaWireScannerV4::new(&mut cursor, role);
+        preflight_kagemusha_processed_vk_v4(&mut scanner, shape(), Some(bytes.len() as u64))
+            .is_err()
+    }
+
     #[test]
     fn verifier_key_preflight_rejects_malformed_k_count_and_length() {
         let valid = uncompressed_vk_bytes();
@@ -4575,39 +4638,18 @@ mod source_parser_preflight_tests {
 
         let mut bad_k = valid.clone();
         bad_k[1..5].copy_from_slice(&31_u32.to_le_bytes());
-        let mut cursor = Cursor::new(bad_k.as_slice());
-        let mut scanner = KagemushaWireScannerV4::new(&mut cursor, "bad-k VK");
-        assert!(
-            preflight_kagemusha_processed_vk_v4(&mut scanner, shape(), Some(bad_k.len() as u64),)
-                .is_err()
-        );
+        assert!(vk_preflight_rejected(&bad_k, "bad-k VK"));
 
         let mut bad_count = valid.clone();
         bad_count[6..10].copy_from_slice(&u32::MAX.to_le_bytes());
-        let mut cursor = Cursor::new(bad_count.as_slice());
-        let mut scanner = KagemushaWireScannerV4::new(&mut cursor, "bad-count VK");
         assert!(
-            preflight_kagemusha_processed_vk_v4(
-                &mut scanner,
-                shape(),
-                Some(bad_count.len() as u64),
-            )
-            .is_err(),
+            vk_preflight_rejected(&bad_count, "bad-count VK"),
             "attacker count must fail before any count-sized allocation"
         );
 
         let mut trailing = valid.clone();
         trailing.push(0);
-        let mut cursor = Cursor::new(trailing.as_slice());
-        let mut scanner = KagemushaWireScannerV4::new(&mut cursor, "trailing VK");
-        assert!(
-            preflight_kagemusha_processed_vk_v4(
-                &mut scanner,
-                shape(),
-                Some(trailing.len() as u64),
-            )
-            .is_err()
-        );
+        assert!(vk_preflight_rejected(&trailing, "trailing VK"));
     }
 
     #[test]
@@ -5447,6 +5489,98 @@ pub(crate) struct KagemushaPastaCycleRuntimeContextV5 {
     max_pair_bytes: u32,
 }
 
+fn validate_kagemusha_pair_binding_v4(
+    pair: &KagemushaPastaCycleProofPairV4,
+    expected_statement: &KagemushaRecursiveSpendPublicStatementV4,
+    expected_operation: &KagemushaStepOperationVectorV4,
+    expected_statement_digest: [u32; 8],
+    expected_state: &[u32],
+    expected_proof_step_count: u32,
+    expected_manifest_sha256: [u32; 8],
+) -> Result<(), String> {
+    expected_operation.validate_terminal_statement_v4(expected_statement)?;
+    let expected_statement_chunks =
+        kagemusha_u32_words_to_u128_chunks_v5(&expected_statement_digest);
+    let expected_operation_chunks = kagemusha_poseidon_commitment_chunks_v5(
+        KAGEMUSHA_COMPACT_OPERATION_COMMITMENT_DOMAIN_V5,
+        &expected_operation.limbs,
+    );
+    let expected_state_chunks = kagemusha_poseidon_commitment_chunks_v5(
+        KAGEMUSHA_COMPACT_STATE_COMMITMENT_DOMAIN_V5,
+        expected_state,
+    );
+    let expected_manifest_chunks = kagemusha_u32_words_to_u128_chunks_v5(&expected_manifest_sha256);
+    if pair.proof_step_count != expected_proof_step_count
+        || pair.public_inputs.common_header[KAGEMUSHA_COMPACT_STATEMENT_DIGEST_OFFSET_V5
+            ..KAGEMUSHA_COMPACT_STATEMENT_DIGEST_OFFSET_V5 + 2]
+            != expected_statement_chunks
+        || pair.public_inputs.common_header[KAGEMUSHA_COMPACT_OPERATION_COMMITMENT_OFFSET_V5
+            ..KAGEMUSHA_COMPACT_OPERATION_COMMITMENT_OFFSET_V5 + 2]
+            != expected_operation_chunks
+        || pair.public_inputs.common_header[KAGEMUSHA_COMPACT_RESULT_STATE_COMMITMENT_OFFSET_V5
+            ..KAGEMUSHA_COMPACT_RESULT_STATE_COMMITMENT_OFFSET_V5 + 2]
+            != expected_state_chunks
+        || pair.public_inputs.common_header[KAGEMUSHA_COMPACT_MANIFEST_SHA256_OFFSET_V5
+            ..KAGEMUSHA_COMPACT_MANIFEST_SHA256_OFFSET_V5 + 2]
+            != expected_manifest_chunks
+    {
+        return Err(
+            "Kagemusha V4 proof pair does not match the canonical public statement".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_kagemusha_output_frontier_v4(
+    public_inputs: &KagemushaPastaCyclePublicInputsV4,
+    output_membership: &super::kagemusha_v2::KagemushaOutputMembershipWitnessV4,
+) -> Result<(), String> {
+    let result_frontier = public_inputs
+        .result_state
+        .get(super::kagemusha_v2::S_NEXT_ZERO_LEAF_INDEX)
+        .copied()
+        .ok_or_else(|| "Kagemusha V4 result state omits its frontier".to_owned())?;
+    if result_frontier != output_membership.dummy_leaf_index {
+        return Err("Kagemusha V4 result state/frontier witness mismatch".to_owned());
+    }
+    let expected_parent_frontier = match output_membership.operation {
+        super::kagemusha_v2::KagemushaOutputMembershipOperationV4::Init => None,
+        super::kagemusha_v2::KagemushaOutputMembershipOperationV4::Split => output_membership
+            .recipient
+            .as_ref()
+            .map(|leaf| leaf.leaf_index),
+        super::kagemusha_v2::KagemushaOutputMembershipOperationV4::RedemptionChange => {
+            output_membership
+                .change
+                .as_ref()
+                .map(|leaf| leaf.leaf_index)
+        }
+    };
+    match expected_parent_frontier {
+        None if public_inputs.parent_count == 0 => Ok(()),
+        Some(expected) if public_inputs.parent_count > 0 => {
+            for parent in public_inputs
+                .parent_states
+                .iter()
+                .take(public_inputs.parent_count as usize)
+            {
+                if parent
+                    .get(super::kagemusha_v2::S_NEXT_ZERO_LEAF_INDEX)
+                    .copied()
+                    != Some(expected)
+                {
+                    return Err(
+                        "Kagemusha V4 output insertion does not start at the parent frontier"
+                            .to_owned(),
+                    );
+                }
+            }
+            Ok(())
+        }
+        _ => Err("Kagemusha V4 membership/parent profile mismatch".to_owned()),
+    }
+}
+
 pub(crate) struct KagemushaPastaCycleTerminalVerifierV4 {
     context: std::sync::Arc<KagemushaPastaCycleRuntimeContextV5>,
     step_eq_verifying_key:
@@ -5525,21 +5659,7 @@ impl KagemushaPastaCycleTerminalVerifierV4 {
             KagemushaPastaCycleArtifactKindV4,
         ) -> Result<P, String>,
     {
-        let step_eq = manifest
-            .profiles
-            .first()
-            .ok_or_else(|| "Kagemusha V4 Eq release profile is absent".to_owned())?
-            .clone();
-        let step_ep = manifest
-            .profiles
-            .get(1)
-            .ok_or_else(|| "Kagemusha V4 Ep release profile is absent".to_owned())?
-            .clone();
-        if step_eq.parity != KagemushaPastaCycleParityV1::StepEq
-            || step_ep.parity != KagemushaPastaCycleParityV1::StepEp
-        {
-            return Err("Kagemusha V4 release profile order mismatch".to_owned());
-        }
+        let (step_eq, step_ep) = kagemusha_release_profiles_v4(manifest)?;
         let step_eq_params = with_kagemusha_artifact_payload_v4(
             &mut load,
             KagemushaPastaCycleParityV1::StepEq,
@@ -5657,37 +5777,15 @@ impl KagemushaPastaCycleTerminalVerifierV4 {
             &self.step_ep_circuit_params,
             self.max_pair_bytes,
         )?;
-        expected_operation.validate_terminal_statement_v4(expected_statement)?;
-        let expected_statement_chunks =
-            kagemusha_u32_words_to_u128_chunks_v5(&expected_statement_digest);
-        let expected_operation_chunks = kagemusha_poseidon_commitment_chunks_v5(
-            KAGEMUSHA_COMPACT_OPERATION_COMMITMENT_DOMAIN_V5,
-            &expected_operation.limbs,
-        );
-        let expected_state_chunks = kagemusha_poseidon_commitment_chunks_v5(
-            KAGEMUSHA_COMPACT_STATE_COMMITMENT_DOMAIN_V5,
+        validate_kagemusha_pair_binding_v4(
+            &pair,
+            expected_statement,
+            expected_operation,
+            expected_statement_digest,
             expected_state,
-        );
-        let expected_manifest_chunks =
-            kagemusha_u32_words_to_u128_chunks_v5(&expected_manifest_sha256);
-        if pair.proof_step_count != expected_proof_step_count
-            || pair.public_inputs.common_header[KAGEMUSHA_COMPACT_STATEMENT_DIGEST_OFFSET_V5
-                ..KAGEMUSHA_COMPACT_STATEMENT_DIGEST_OFFSET_V5 + 2]
-                != expected_statement_chunks
-            || pair.public_inputs.common_header[KAGEMUSHA_COMPACT_OPERATION_COMMITMENT_OFFSET_V5
-                ..KAGEMUSHA_COMPACT_OPERATION_COMMITMENT_OFFSET_V5 + 2]
-                != expected_operation_chunks
-            || pair.public_inputs.common_header[KAGEMUSHA_COMPACT_RESULT_STATE_COMMITMENT_OFFSET_V5
-                ..KAGEMUSHA_COMPACT_RESULT_STATE_COMMITMENT_OFFSET_V5 + 2]
-                != expected_state_chunks
-            || pair.public_inputs.common_header[KAGEMUSHA_COMPACT_MANIFEST_SHA256_OFFSET_V5
-                ..KAGEMUSHA_COMPACT_MANIFEST_SHA256_OFFSET_V5 + 2]
-                != expected_manifest_chunks
-        {
-            return Err(
-                "Kagemusha V4 proof pair does not match the canonical public statement".to_owned(),
-            );
-        }
+            expected_proof_step_count,
+            expected_manifest_sha256,
+        )?;
         self.verify_pair(&pair)
     }
 
@@ -6713,21 +6811,7 @@ impl KagemushaPastaCycleProverV4 {
             binding.validate_payload(&payload, parity, kind)?;
             Ok(payload)
         };
-        let step_eq = manifest
-            .profiles
-            .first()
-            .ok_or_else(|| "Kagemusha V4 Eq release profile is absent".to_owned())?
-            .clone();
-        let step_ep = manifest
-            .profiles
-            .get(1)
-            .ok_or_else(|| "Kagemusha V4 Ep release profile is absent".to_owned())?
-            .clone();
-        if step_eq.parity != KagemushaPastaCycleParityV1::StepEq
-            || step_ep.parity != KagemushaPastaCycleParityV1::StepEp
-        {
-            return Err("Kagemusha V4 release profile order mismatch".to_owned());
-        }
+        let (step_eq, step_ep) = kagemusha_release_profiles_v4(manifest)?;
         let step_eq_params = with_kagemusha_artifact_payload_v4(
             &mut bound_load,
             KagemushaPastaCycleParityV1::StepEq,
@@ -6998,9 +7082,11 @@ impl KagemushaPastaCycleProverV4 {
             kagemusha_sha256_public_words(self.step_eq_compiled_protocol_sha256);
         let ep_protocol_words =
             kagemusha_sha256_public_words(self.step_ep_compiled_protocol_sha256);
-        let manifest_chunks = kagemusha_u32_words_to_u128_chunks_v5(&manifest_words);
-        let eq_protocol_chunks = kagemusha_u32_words_to_u128_chunks_v5(&eq_protocol_words);
-        let ep_protocol_chunks = kagemusha_u32_words_to_u128_chunks_v5(&ep_protocol_words);
+        let release_identity = kagemusha_release_identity_chunks_v5(
+            manifest_words,
+            eq_protocol_words,
+            ep_protocol_words,
+        );
         let step_eq_terminal_verifying_key = parse_kagemusha_eq_vk_v4(
             &self.step_eq_verifying_key_bytes,
             self.step_eq_circuit_params.clone(),
@@ -7018,23 +7104,11 @@ impl KagemushaPastaCycleProverV4 {
                 &self.step_ep_circuit_params,
                 self.max_pair_bytes,
             )?;
-            if pair.public_inputs.common_header[KAGEMUSHA_COMPACT_MANIFEST_SHA256_OFFSET_V5
-                ..KAGEMUSHA_COMPACT_MANIFEST_SHA256_OFFSET_V5 + 2]
-                != manifest_chunks
-                || pair.public_inputs.common_header
-                    [KAGEMUSHA_COMPACT_STEP_EQ_PROTOCOL_SHA256_OFFSET_V5
-                        ..KAGEMUSHA_COMPACT_STEP_EQ_PROTOCOL_SHA256_OFFSET_V5 + 2]
-                    != eq_protocol_chunks
-                || pair.public_inputs.common_header
-                    [KAGEMUSHA_COMPACT_STEP_EP_PROTOCOL_SHA256_OFFSET_V5
-                        ..KAGEMUSHA_COMPACT_STEP_EP_PROTOCOL_SHA256_OFFSET_V5 + 2]
-                    != ep_protocol_chunks
-            {
-                return Err(
-                    "Kagemusha V4 parent pair belongs to a different authenticated release"
-                        .to_owned(),
-                );
-            }
+            validate_kagemusha_release_identity_v5(
+                &pair.public_inputs,
+                release_identity,
+                "Kagemusha V4 parent pair belongs to a different authenticated release",
+            )?;
             let (eq_lineage, ep_lineage) = terminal_verify_proof_pair_lineage_v4(
                 &self.step_eq_params,
                 &step_eq_terminal_verifying_key,
@@ -7235,49 +7309,7 @@ impl KagemushaPastaCycleProverV4 {
                 parent_pair_bytes,
                 parent_state_openings,
             )?;
-        let result_frontier = public_inputs
-            .result_state
-            .get(super::kagemusha_v2::S_NEXT_ZERO_LEAF_INDEX)
-            .copied()
-            .ok_or_else(|| "Kagemusha V4 result state omits its frontier".to_owned())?;
-        if result_frontier != output_membership.dummy_leaf_index {
-            return Err("Kagemusha V4 result state/frontier witness mismatch".to_owned());
-        }
-        let expected_parent_frontier = match output_membership.operation {
-            super::kagemusha_v2::KagemushaOutputMembershipOperationV4::Init => None,
-            super::kagemusha_v2::KagemushaOutputMembershipOperationV4::Split => output_membership
-                .recipient
-                .as_ref()
-                .map(|leaf| leaf.leaf_index),
-            super::kagemusha_v2::KagemushaOutputMembershipOperationV4::RedemptionChange => {
-                output_membership
-                    .change
-                    .as_ref()
-                    .map(|leaf| leaf.leaf_index)
-            }
-        };
-        match expected_parent_frontier {
-            None if public_inputs.parent_count == 0 => {}
-            Some(expected) if public_inputs.parent_count > 0 => {
-                for parent in public_inputs
-                    .parent_states
-                    .iter()
-                    .take(public_inputs.parent_count as usize)
-                {
-                    if parent
-                        .get(super::kagemusha_v2::S_NEXT_ZERO_LEAF_INDEX)
-                        .copied()
-                        != Some(expected)
-                    {
-                        return Err(
-                            "Kagemusha V4 output insertion does not start at the parent frontier"
-                                .to_owned(),
-                        );
-                    }
-                }
-            }
-            _ => return Err("Kagemusha V4 membership/parent profile mismatch".to_owned()),
-        }
+        validate_kagemusha_output_frontier_v4(&public_inputs, output_membership)?;
         let witness = KagemushaStepWitnessV4 {
             public_inputs: &public_inputs,
             proof_step_count,
@@ -7791,32 +7823,20 @@ impl KagemushaPastaCycleSourceBackedVerifierV4 {
             self.source.step_ep().circuit_params(),
             self.max_pair_bytes,
         )?;
-        let manifest_chunks =
-            kagemusha_u32_words_to_u128_chunks_v5(&kagemusha_exact_u32_public_limbs(
-                self.source.authenticated_release().manifest_sha256(),
-            ));
-        let eq_protocol_chunks =
-            kagemusha_u32_words_to_u128_chunks_v5(&kagemusha_sha256_public_words(
+        let release_identity = kagemusha_release_identity_chunks_v5(
+            kagemusha_exact_u32_public_limbs(self.source.authenticated_release().manifest_sha256()),
+            kagemusha_sha256_public_words(
                 self.source.step_eq().compiled_protocol_identity_sha256(),
-            ));
-        let ep_protocol_chunks =
-            kagemusha_u32_words_to_u128_chunks_v5(&kagemusha_sha256_public_words(
+            ),
+            kagemusha_sha256_public_words(
                 self.source.step_ep().compiled_protocol_identity_sha256(),
-            ));
-        if pair.public_inputs.common_header[KAGEMUSHA_COMPACT_MANIFEST_SHA256_OFFSET_V5
-            ..KAGEMUSHA_COMPACT_MANIFEST_SHA256_OFFSET_V5 + 2]
-            != manifest_chunks
-            || pair.public_inputs.common_header[KAGEMUSHA_COMPACT_STEP_EQ_PROTOCOL_SHA256_OFFSET_V5
-                ..KAGEMUSHA_COMPACT_STEP_EQ_PROTOCOL_SHA256_OFFSET_V5 + 2]
-                != eq_protocol_chunks
-            || pair.public_inputs.common_header[KAGEMUSHA_COMPACT_STEP_EP_PROTOCOL_SHA256_OFFSET_V5
-                ..KAGEMUSHA_COMPACT_STEP_EP_PROTOCOL_SHA256_OFFSET_V5 + 2]
-                != ep_protocol_chunks
-        {
-            return Err(
-                "Kagemusha V4 pair selects different qualified protocol identities".to_owned(),
-            );
-        }
+            ),
+        );
+        validate_kagemusha_release_identity_v5(
+            &pair.public_inputs,
+            release_identity,
+            "Kagemusha V4 pair selects different qualified protocol identities",
+        )?;
         {
             let _eq_residency = residency.enter(KagemushaPastaCycleParityV1::StepEq)?;
             let eq = load_kagemusha_source_eq_verifier_material_v4(&self.source)?;
@@ -7842,37 +7862,15 @@ impl KagemushaPastaCycleSourceBackedVerifierV4 {
     ) -> Result<(), String> {
         let _permit = lock_kagemusha_source_runtime_heavy_v4();
         let pair = self.decode_pair(bytes)?;
-        expected_operation.validate_terminal_statement_v4(expected_statement)?;
-        let expected_statement_chunks =
-            kagemusha_u32_words_to_u128_chunks_v5(&expected_statement_digest);
-        let expected_operation_chunks = kagemusha_poseidon_commitment_chunks_v5(
-            KAGEMUSHA_COMPACT_OPERATION_COMMITMENT_DOMAIN_V5,
-            &expected_operation.limbs,
-        );
-        let expected_state_chunks = kagemusha_poseidon_commitment_chunks_v5(
-            KAGEMUSHA_COMPACT_STATE_COMMITMENT_DOMAIN_V5,
+        validate_kagemusha_pair_binding_v4(
+            &pair,
+            expected_statement,
+            expected_operation,
+            expected_statement_digest,
             expected_state,
-        );
-        let expected_manifest_chunks =
-            kagemusha_u32_words_to_u128_chunks_v5(&expected_manifest_sha256);
-        if pair.proof_step_count != expected_proof_step_count
-            || pair.public_inputs.common_header[KAGEMUSHA_COMPACT_STATEMENT_DIGEST_OFFSET_V5
-                ..KAGEMUSHA_COMPACT_STATEMENT_DIGEST_OFFSET_V5 + 2]
-                != expected_statement_chunks
-            || pair.public_inputs.common_header[KAGEMUSHA_COMPACT_OPERATION_COMMITMENT_OFFSET_V5
-                ..KAGEMUSHA_COMPACT_OPERATION_COMMITMENT_OFFSET_V5 + 2]
-                != expected_operation_chunks
-            || pair.public_inputs.common_header[KAGEMUSHA_COMPACT_RESULT_STATE_COMMITMENT_OFFSET_V5
-                ..KAGEMUSHA_COMPACT_RESULT_STATE_COMMITMENT_OFFSET_V5 + 2]
-                != expected_state_chunks
-            || pair.public_inputs.common_header[KAGEMUSHA_COMPACT_MANIFEST_SHA256_OFFSET_V5
-                ..KAGEMUSHA_COMPACT_MANIFEST_SHA256_OFFSET_V5 + 2]
-                != expected_manifest_chunks
-        {
-            return Err(
-                "Kagemusha V4 proof pair does not match the canonical public statement".to_owned(),
-            );
-        }
+            expected_proof_step_count,
+            expected_manifest_sha256,
+        )?;
         self.verify_pair(&pair)
     }
 
@@ -8158,14 +8156,10 @@ impl KagemushaPastaCycleSourceBackedProverV4 {
         if parent_pair_bytes.len() > KAGEMUSHA_PASTA_PARENT_SLOTS_V1 {
             return Err("Kagemusha V4 operation consumes more than two parents".to_owned());
         }
-        let manifest_chunks = kagemusha_u32_words_to_u128_chunks_v5(
-            &kagemusha_exact_u32_public_limbs(self.manifest_sha256),
-        );
-        let eq_protocol_chunks = kagemusha_u32_words_to_u128_chunks_v5(
-            &kagemusha_sha256_public_words(self.step_eq_compiled_protocol_sha256()),
-        );
-        let ep_protocol_chunks = kagemusha_u32_words_to_u128_chunks_v5(
-            &kagemusha_sha256_public_words(self.step_ep_compiled_protocol_sha256()),
+        let release_identity = kagemusha_release_identity_chunks_v5(
+            kagemusha_exact_u32_public_limbs(self.manifest_sha256),
+            kagemusha_sha256_public_words(self.step_eq_compiled_protocol_sha256()),
+            kagemusha_sha256_public_words(self.step_ep_compiled_protocol_sha256()),
         );
         parent_pair_bytes
             .iter()
@@ -8176,23 +8170,11 @@ impl KagemushaPastaCycleSourceBackedProverV4 {
                     self.source.step_ep().circuit_params(),
                     self.max_pair_bytes,
                 )?;
-                if pair.public_inputs.common_header[KAGEMUSHA_COMPACT_MANIFEST_SHA256_OFFSET_V5
-                    ..KAGEMUSHA_COMPACT_MANIFEST_SHA256_OFFSET_V5 + 2]
-                    != manifest_chunks
-                    || pair.public_inputs.common_header
-                        [KAGEMUSHA_COMPACT_STEP_EQ_PROTOCOL_SHA256_OFFSET_V5
-                            ..KAGEMUSHA_COMPACT_STEP_EQ_PROTOCOL_SHA256_OFFSET_V5 + 2]
-                        != eq_protocol_chunks
-                    || pair.public_inputs.common_header
-                        [KAGEMUSHA_COMPACT_STEP_EP_PROTOCOL_SHA256_OFFSET_V5
-                            ..KAGEMUSHA_COMPACT_STEP_EP_PROTOCOL_SHA256_OFFSET_V5 + 2]
-                        != ep_protocol_chunks
-                {
-                    return Err(
-                        "Kagemusha V4 parent pair belongs to a different authenticated release"
-                            .to_owned(),
-                    );
-                }
+                validate_kagemusha_release_identity_v5(
+                    &pair.public_inputs,
+                    release_identity,
+                    "Kagemusha V4 parent pair belongs to a different authenticated release",
+                )?;
                 Ok(pair)
             })
             .collect()
@@ -8442,56 +8424,6 @@ impl KagemushaPastaCycleSourceBackedProverV4 {
         })
     }
 
-    fn validate_output_frontier_v4(
-        public_inputs: &KagemushaPastaCyclePublicInputsV4,
-        output_membership: &super::kagemusha_v2::KagemushaOutputMembershipWitnessV4,
-    ) -> Result<(), String> {
-        let result_frontier = public_inputs
-            .result_state
-            .get(super::kagemusha_v2::S_NEXT_ZERO_LEAF_INDEX)
-            .copied()
-            .ok_or_else(|| "Kagemusha V4 result state omits its frontier".to_owned())?;
-        if result_frontier != output_membership.dummy_leaf_index {
-            return Err("Kagemusha V4 result state/frontier witness mismatch".to_owned());
-        }
-        let expected_parent_frontier = match output_membership.operation {
-            super::kagemusha_v2::KagemushaOutputMembershipOperationV4::Init => None,
-            super::kagemusha_v2::KagemushaOutputMembershipOperationV4::Split => output_membership
-                .recipient
-                .as_ref()
-                .map(|leaf| leaf.leaf_index),
-            super::kagemusha_v2::KagemushaOutputMembershipOperationV4::RedemptionChange => {
-                output_membership
-                    .change
-                    .as_ref()
-                    .map(|leaf| leaf.leaf_index)
-            }
-        };
-        match expected_parent_frontier {
-            None if public_inputs.parent_count == 0 => Ok(()),
-            Some(expected) if public_inputs.parent_count > 0 => {
-                for parent in public_inputs
-                    .parent_states
-                    .iter()
-                    .take(public_inputs.parent_count as usize)
-                {
-                    if parent
-                        .get(super::kagemusha_v2::S_NEXT_ZERO_LEAF_INDEX)
-                        .copied()
-                        != Some(expected)
-                    {
-                        return Err(
-                            "Kagemusha V4 output insertion does not start at the parent frontier"
-                                .to_owned(),
-                        );
-                    }
-                }
-                Ok(())
-            }
-            _ => Err("Kagemusha V4 membership/parent profile mismatch".to_owned()),
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prove_operation_encoded_v4(
         &self,
@@ -8511,7 +8443,7 @@ impl KagemushaPastaCycleSourceBackedProverV4 {
             parent_state_openings,
             &residency,
         )?;
-        Self::validate_output_frontier_v4(&public_inputs, output_membership)?;
+        validate_kagemusha_output_frontier_v4(&public_inputs, output_membership)?;
 
         let ep_reciprocal_output =
             collect_kagemusha_scalar_audits_v4::<halo2_proofs::halo2curves::pasta::EpAffine>(
@@ -8521,6 +8453,16 @@ impl KagemushaPastaCycleSourceBackedProverV4 {
                 &prepared.step_ep,
                 KagemushaPastaCycleParityV1::StepEp,
             )?;
+        let witness = KagemushaStepWitnessV4 {
+            public_inputs: &public_inputs,
+            proof_step_count,
+            secure,
+            output_membership,
+            step_eq_recursion: &prepared.step_eq,
+            step_ep_recursion: &prepared.step_ep,
+            step_eq_bootstrap: Some(&prepared.step_eq_bootstrap),
+            step_ep_bootstrap: Some(&prepared.step_ep_bootstrap),
+        };
 
         let (step_eq_proof_bytes, step_eq_accumulation_proof, eq_reciprocal_output) = {
             let _eq_residency = residency.enter(KagemushaPastaCycleParityV1::StepEq)?;
@@ -8533,16 +8475,6 @@ impl KagemushaPastaCycleSourceBackedProverV4 {
                 &self.source,
                 &prepared.step_eq_bootstrap.circuit_break_points,
             )?;
-            let witness = KagemushaStepWitnessV4 {
-                public_inputs: &public_inputs,
-                proof_step_count,
-                secure,
-                output_membership,
-                step_eq_recursion: &prepared.step_eq,
-                step_ep_recursion: &prepared.step_ep,
-                step_eq_bootstrap: Some(&prepared.step_eq_bootstrap),
-                step_ep_bootstrap: Some(&prepared.step_ep_bootstrap),
-            };
             let (circuit, reciprocal_output) = build_kagemusha_step_eq_circuit_sequential_v4(
                 &witness,
                 circuit_params.clone(),
@@ -8606,16 +8538,6 @@ impl KagemushaPastaCycleSourceBackedProverV4 {
                 &self.source,
                 &prepared.step_ep_bootstrap.circuit_break_points,
             )?;
-            let witness = KagemushaStepWitnessV4 {
-                public_inputs: &public_inputs,
-                proof_step_count,
-                secure,
-                output_membership,
-                step_eq_recursion: &prepared.step_eq,
-                step_ep_recursion: &prepared.step_ep,
-                step_eq_bootstrap: Some(&prepared.step_eq_bootstrap),
-                step_ep_bootstrap: Some(&prepared.step_ep_bootstrap),
-            };
             let (circuit, _) = build_kagemusha_step_ep_circuit_sequential_v4(
                 &witness,
                 self.source.step_eq().circuit_params(),
@@ -11984,8 +11906,16 @@ where
         KAGEMUSHA_POSEIDON_FULL_ROUNDS,
         KAGEMUSHA_POSEIDON_PARTIAL_ROUNDS,
     >;
-    let columns = instances.iter().map(Vec::as_slice).collect::<Vec<_>>();
-    let proofs_instances: [&[&[Fp]]; 1] = [columns.as_slice()];
+    let single_column;
+    let multiple_columns;
+    let columns = if let [column] = instances {
+        single_column = [column.as_slice()];
+        single_column.as_slice()
+    } else {
+        multiple_columns = instances.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        multiple_columns.as_slice()
+    };
+    let proofs_instances: [&[&[Fp]]; 1] = [columns];
     let mut transcript = Transcript::new::<KAGEMUSHA_POSEIDON_SECURE_MDS>(Vec::new());
     let verifying_key = create_proof_consuming::<
         IPACommitmentScheme<EqAffine>,
@@ -12066,8 +11996,16 @@ where
         KAGEMUSHA_POSEIDON_FULL_ROUNDS,
         KAGEMUSHA_POSEIDON_PARTIAL_ROUNDS,
     >;
-    let columns = instances.iter().map(Vec::as_slice).collect::<Vec<_>>();
-    let proofs_instances: [&[&[Fq]]; 1] = [columns.as_slice()];
+    let single_column;
+    let multiple_columns;
+    let columns = if let [column] = instances {
+        single_column = [column.as_slice()];
+        single_column.as_slice()
+    } else {
+        multiple_columns = instances.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        multiple_columns.as_slice()
+    };
+    let proofs_instances: [&[&[Fq]]; 1] = [columns];
     let mut transcript = Transcript::new::<KAGEMUSHA_POSEIDON_SECURE_MDS>(Vec::new());
     let verifying_key = create_proof_consuming::<
         IPACommitmentScheme<EpAffine>,
@@ -14660,72 +14598,19 @@ pub(crate) fn prove_step_eq_v4(
     ),
     String,
 > {
-    use halo2_proofs::{
-        halo2curves::{group::GroupEncoding as _, pasta::EqAffine},
-        plonk::{create_proof_consuming, verify_proof},
-        poly::{commitment::Params as _, ipa::commitment::IPACommitmentScheme},
-    };
-    use rand_core_06::OsRng;
-    use snark_verifier::{
-        loader::native::NativeLoader,
-        system::halo2::transcript::halo2::{ChallengeScalar, PoseidonTranscript},
-    };
+    use halo2_proofs::poly::commitment::Params as _;
 
     public_inputs.validate(proof_step_count, circuit_params)?;
     if params.k() != circuit_params.k || circuit.params != *circuit_params {
         return Err("Kagemusha V4 StepEq proving configuration mismatch".to_owned());
     }
-    type Transcript<S> = PoseidonTranscript<
-        EqAffine,
-        NativeLoader,
-        S,
-        KAGEMUSHA_POSEIDON_WIDTH,
-        KAGEMUSHA_POSEIDON_RATE,
-        KAGEMUSHA_POSEIDON_FULL_ROUNDS,
-        KAGEMUSHA_POSEIDON_PARTIAL_ROUNDS,
-    >;
     let column = public_inputs.instance_column::<Fp>(
         proof_step_count,
         circuit_params,
         KagemushaPastaCycleParityV1::StepEq,
     )?;
-    let columns: [&[Fp]; 1] = [&column];
-    let proofs_instances: [&[&[Fp]]; 1] = [&columns];
-    let mut transcript = Transcript::new::<KAGEMUSHA_POSEIDON_SECURE_MDS>(Vec::new());
-    let verifying_key = create_proof_consuming::<
-        IPACommitmentScheme<EqAffine>,
-        KagemushaDirectInstanceProverIpa<'_, EqAffine>,
-        ChallengeScalar<EqAffine>,
-        _,
-        _,
-        _,
-    >(
-        params,
-        proving_key,
-        circuit,
-        &proofs_instances,
-        OsRng,
-        &mut transcript,
-    )
-    .map_err(|error| format!("failed to create Kagemusha V4 Eq proof: {error}"))?;
-    let mut proof = transcript.finalize();
-    let mut verification_transcript =
-        Transcript::new::<KAGEMUSHA_POSEIDON_SECURE_MDS>(proof.as_slice());
-    let folded_generator = verify_proof::<
-        IPACommitmentScheme<EqAffine>,
-        KagemushaDirectInstanceVerifierIpa<'_, EqAffine>,
-        ChallengeScalar<EqAffine>,
-        _,
-        _,
-    >(
-        params,
-        &verifying_key,
-        KagemushaDirectInstanceSingleStrategy::from_params(params),
-        &proofs_instances,
-        &mut verification_transcript,
-    )
-    .map_err(|error| format!("failed to derive Kagemusha V4 Eq generator: {error}"))?;
-    proof.extend_from_slice(folded_generator.to_bytes().as_ref());
+    let (proof, verifying_key) =
+        create_augmented_eq_proof_v4(params, proving_key, circuit, &[column])?;
     let max_proof_bytes = usize::try_from(circuit_params.max_parent_proof_bytes)
         .map_err(|_| "Kagemusha V4 Eq proof bound does not fit usize".to_owned())?;
     if proof.is_empty() || proof.len() > max_proof_bytes {
@@ -14759,72 +14644,19 @@ pub(crate) fn prove_step_ep_v4(
     ),
     String,
 > {
-    use halo2_proofs::{
-        halo2curves::{group::GroupEncoding as _, pasta::EpAffine},
-        plonk::{create_proof_consuming, verify_proof},
-        poly::{commitment::Params as _, ipa::commitment::IPACommitmentScheme},
-    };
-    use rand_core_06::OsRng;
-    use snark_verifier::{
-        loader::native::NativeLoader,
-        system::halo2::transcript::halo2::{ChallengeScalar, PoseidonTranscript},
-    };
+    use halo2_proofs::poly::commitment::Params as _;
 
     public_inputs.validate(proof_step_count, circuit_params)?;
     if params.k() != circuit_params.k || circuit.params != *circuit_params {
         return Err("Kagemusha V4 StepEp proving configuration mismatch".to_owned());
     }
-    type Transcript<S> = PoseidonTranscript<
-        EpAffine,
-        NativeLoader,
-        S,
-        KAGEMUSHA_POSEIDON_WIDTH,
-        KAGEMUSHA_POSEIDON_RATE,
-        KAGEMUSHA_POSEIDON_FULL_ROUNDS,
-        KAGEMUSHA_POSEIDON_PARTIAL_ROUNDS,
-    >;
     let column = public_inputs.instance_column::<Fq>(
         proof_step_count,
         circuit_params,
         KagemushaPastaCycleParityV1::StepEp,
     )?;
-    let columns: [&[Fq]; 1] = [&column];
-    let proofs_instances: [&[&[Fq]]; 1] = [&columns];
-    let mut transcript = Transcript::new::<KAGEMUSHA_POSEIDON_SECURE_MDS>(Vec::new());
-    let verifying_key = create_proof_consuming::<
-        IPACommitmentScheme<EpAffine>,
-        KagemushaDirectInstanceProverIpa<'_, EpAffine>,
-        ChallengeScalar<EpAffine>,
-        _,
-        _,
-        _,
-    >(
-        params,
-        proving_key,
-        circuit,
-        &proofs_instances,
-        OsRng,
-        &mut transcript,
-    )
-    .map_err(|error| format!("failed to create Kagemusha V4 Ep proof: {error}"))?;
-    let mut proof = transcript.finalize();
-    let mut verification_transcript =
-        Transcript::new::<KAGEMUSHA_POSEIDON_SECURE_MDS>(proof.as_slice());
-    let folded_generator = verify_proof::<
-        IPACommitmentScheme<EpAffine>,
-        KagemushaDirectInstanceVerifierIpa<'_, EpAffine>,
-        ChallengeScalar<EpAffine>,
-        _,
-        _,
-    >(
-        params,
-        &verifying_key,
-        KagemushaDirectInstanceSingleStrategy::from_params(params),
-        &proofs_instances,
-        &mut verification_transcript,
-    )
-    .map_err(|error| format!("failed to derive Kagemusha V4 Ep generator: {error}"))?;
-    proof.extend_from_slice(folded_generator.to_bytes().as_ref());
+    let (proof, verifying_key) =
+        create_augmented_ep_proof_v4(params, proving_key, circuit, &[column])?;
     let max_proof_bytes = usize::try_from(circuit_params.max_parent_proof_bytes)
         .map_err(|_| "Kagemusha V4 Ep proof bound does not fit usize".to_owned())?;
     if proof.is_empty() || proof.len() > max_proof_bytes {

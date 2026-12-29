@@ -1,0 +1,5 @@
+
+seiyaku PreparedArguments {
+  kotoage fn invoke(int count, Name label) authorize("Invoke") {
+  }
+}

@@ -1405,6 +1405,27 @@ mod tests {
         }
     }
 
+    fn single_dsid_descriptor(dsid: DataSpaceId) -> AxtDescriptor {
+        AxtDescriptor {
+            dsids: vec![dsid],
+            touches: vec![AxtTouchSpec {
+                dsid,
+                read: vec!["orders".into()],
+                write: vec!["ledger".into()],
+            }],
+        }
+    }
+
+    fn state_with_touch(dsid: DataSpaceId, touch_context: &str) -> (HostAxtState, [u8; 32]) {
+        let descriptor = single_dsid_descriptor(dsid);
+        let binding = compute_binding(&descriptor).expect("binding");
+        let mut state = HostAxtState::new(descriptor, binding);
+        state
+            .record_touch(dsid, sample_touch_manifest())
+            .expect(touch_context);
+        (state, binding)
+    }
+
     #[test]
     fn touch_manifest_rejects_empty_whitespace_duplicate_and_unsorted_keys() {
         assert_eq!(validate_touch_manifest(&sample_touch_manifest()), Ok(()));
@@ -1591,6 +1612,38 @@ mod tests {
         }
     }
 
+    fn handle_usage(
+        handle: AssetHandle,
+        dsid: DataSpaceId,
+        amount: u128,
+        proof: Option<ProofBlob>,
+    ) -> HandleUsage {
+        HandleUsage {
+            handle,
+            intent: sample_intent(dsid, Some(amount)),
+            proof,
+            amount: quantity(amount),
+            amount_commitment: None,
+        }
+    }
+
+    fn proof_blob(payload: u8) -> Option<ProofBlob> {
+        Some(ProofBlob {
+            payload: vec![payload],
+            expiry_slot: None,
+        })
+    }
+
+    fn sample_policy_entry() -> ModelAxtPolicyEntry {
+        ModelAxtPolicyEntry {
+            manifest_root: [0xAB; 32],
+            target_lane: LaneId::new(0),
+            min_handle_era: 1,
+            min_sub_nonce: 1,
+            current_slot: 10,
+        }
+    }
+
     #[test]
     fn remote_spend_intent_rejects_empty_whitespace_and_zero_values() {
         let dsid = DataSpaceId::new(7);
@@ -1637,6 +1690,39 @@ mod tests {
         }
     }
 
+    fn preflight_envelope(
+        dsid: DataSpaceId,
+        manifest_root: [u8; 32],
+        fastpq_binding: iroha_data_model::nexus::AxtFastpqBinding,
+    ) -> AxtProofEnvelope {
+        AxtProofEnvelope {
+            dsid,
+            manifest_root,
+            da_commitment: None,
+            proof: vec![0x01, 0x02],
+            fastpq_binding: Some(fastpq_binding),
+            committed_amount: None,
+            amount_commitment: None,
+        }
+    }
+
+    fn binding_mut(
+        envelope: &mut AxtProofEnvelope,
+    ) -> &mut iroha_data_model::nexus::AxtFastpqBinding {
+        envelope.fastpq_binding.as_mut().expect("binding")
+    }
+
+    fn assert_preflight_denied(
+        envelope: &AxtProofEnvelope,
+        dsid: DataSpaceId,
+        manifest_root: [u8; 32],
+    ) {
+        assert!(matches!(
+            preflight_fastpq_v1_proof_envelope_for_manifest(envelope, dsid, manifest_root),
+            Err(VMError::PermissionDenied)
+        ));
+    }
+
     fn proof_with_amount(
         dsid: DataSpaceId,
         committed_amount: Option<u128>,
@@ -1676,89 +1762,33 @@ mod tests {
     fn preflight_fastpq_v1_proof_envelope_rejects_mislabeled_binding() {
         let dsid = DataSpaceId::new(90);
         let manifest_root = [0xAB; 32];
-        let mut envelope = AxtProofEnvelope {
-            dsid,
-            manifest_root,
-            da_commitment: None,
-            proof: vec![0x01, 0x02],
-            fastpq_binding: Some(sample_fastpq_binding(dsid)),
-            committed_amount: None,
-            amount_commitment: None,
-        };
+        let mut envelope = preflight_envelope(dsid, manifest_root, sample_fastpq_binding(dsid));
         preflight_fastpq_v1_proof_envelope_for_manifest(&envelope, dsid, manifest_root)
             .expect("valid FastPQ V1 envelope preflight");
 
-        envelope
-            .fastpq_binding
-            .as_mut()
-            .expect("binding")
-            .verifier_id = "synthetic".to_string();
-        assert!(matches!(
-            preflight_fastpq_v1_proof_envelope_for_manifest(&envelope, dsid, manifest_root),
-            Err(VMError::PermissionDenied)
-        ));
+        binding_mut(&mut envelope).verifier_id = "synthetic".to_string();
+        assert_preflight_denied(&envelope, dsid, manifest_root);
 
-        envelope
-            .fastpq_binding
-            .as_mut()
-            .expect("binding")
-            .verifier_id = "fastpq".to_string();
-        envelope
-            .fastpq_binding
-            .as_mut()
-            .expect("binding")
-            .verifier_version = "v2".to_string();
-        assert!(matches!(
-            preflight_fastpq_v1_proof_envelope_for_manifest(&envelope, dsid, manifest_root),
-            Err(VMError::PermissionDenied)
-        ));
+        binding_mut(&mut envelope).verifier_id = "fastpq".to_string();
+        binding_mut(&mut envelope).verifier_version = "v2".to_string();
+        assert_preflight_denied(&envelope, dsid, manifest_root);
     }
 
     #[test]
     fn preflight_fastpq_v1_proof_envelope_rejects_synthetic_binding() {
         let dsid = DataSpaceId::new(91);
         let manifest_root = [0xAC; 32];
-        let mut envelope = AxtProofEnvelope {
-            dsid,
-            manifest_root,
-            da_commitment: None,
-            proof: vec![0x01, 0x02],
-            fastpq_binding: Some(sample_fastpq_binding(dsid)),
-            committed_amount: None,
-            amount_commitment: None,
-        };
-        envelope
-            .fastpq_binding
-            .as_mut()
-            .expect("binding")
-            .claim_digest = String::new();
-        assert!(matches!(
-            preflight_fastpq_v1_proof_envelope_for_manifest(&envelope, dsid, manifest_root),
-            Err(VMError::PermissionDenied)
-        ));
+        let mut envelope = preflight_envelope(dsid, manifest_root, sample_fastpq_binding(dsid));
+        binding_mut(&mut envelope).claim_digest = String::new();
+        assert_preflight_denied(&envelope, dsid, manifest_root);
 
         envelope.fastpq_binding = Some(sample_fastpq_binding(dsid));
-        envelope
-            .fastpq_binding
-            .as_mut()
-            .expect("binding")
-            .claim_type = "synthetic".to_string();
-        assert!(matches!(
-            preflight_fastpq_v1_proof_envelope_for_manifest(&envelope, dsid, manifest_root),
-            Err(VMError::PermissionDenied)
-        ));
+        binding_mut(&mut envelope).claim_type = "synthetic".to_string();
+        assert_preflight_denied(&envelope, dsid, manifest_root);
 
         envelope.fastpq_binding = Some(sample_fastpq_binding(dsid));
-        envelope
-            .fastpq_binding
-            .as_mut()
-            .expect("binding")
-            .target_dsids
-            .clear();
-        assert!(matches!(
-            preflight_fastpq_v1_proof_envelope_for_manifest(&envelope, dsid, manifest_root),
-            Err(VMError::PermissionDenied)
-        ));
+        binding_mut(&mut envelope).target_dsids.clear();
+        assert_preflight_denied(&envelope, dsid, manifest_root);
     }
 
     #[test]
@@ -1773,19 +1803,8 @@ mod tests {
         untrimmed_corridor.corridor.push(' ');
 
         for binding in [uppercase_digest, unordered_targets, untrimmed_corridor] {
-            let envelope = AxtProofEnvelope {
-                dsid,
-                manifest_root,
-                da_commitment: None,
-                proof: vec![0x01, 0x02],
-                fastpq_binding: Some(binding),
-                committed_amount: None,
-                amount_commitment: None,
-            };
-            assert_eq!(
-                preflight_fastpq_v1_proof_envelope_for_manifest(&envelope, dsid, manifest_root),
-                Err(VMError::PermissionDenied)
-            );
+            let envelope = preflight_envelope(dsid, manifest_root, binding);
+            assert_preflight_denied(&envelope, dsid, manifest_root);
         }
     }
 
@@ -1988,14 +2007,7 @@ mod tests {
     #[test]
     fn try_from_usage_redacts_hidden_amount() {
         let dsid = DataSpaceId::new(93);
-        let descriptor = AxtDescriptor {
-            dsids: vec![dsid],
-            touches: vec![AxtTouchSpec {
-                dsid,
-                read: vec!["orders".into()],
-                write: vec!["ledger".into()],
-            }],
-        };
+        let descriptor = single_dsid_descriptor(dsid);
         let binding = compute_binding(&descriptor).expect("binding");
         let intent = sample_intent(dsid, None);
         let proof = proof_with_amount(dsid, Some(5), None);
@@ -2015,13 +2027,7 @@ mod tests {
     #[test]
     fn snapshot_policy_rejects_excess_skew_request() {
         let dsid = DataSpaceId::new(8);
-        let entry = ModelAxtPolicyEntry {
-            manifest_root: [0xAB; 32],
-            target_lane: LaneId::new(0),
-            min_handle_era: 1,
-            min_sub_nonce: 1,
-            current_slot: 10,
-        };
+        let entry = sample_policy_entry();
         let entries = vec![iroha_data_model::nexus::AxtPolicyBinding {
             dsid,
             policy: entry,
@@ -2044,14 +2050,7 @@ mod tests {
         handle.handle_era = entry.min_handle_era;
         handle.sub_nonce = entry.min_sub_nonce;
         handle.max_clock_skew_ms = Some(6);
-        let intent = sample_intent(dsid, Some(1));
-        let usage = HandleUsage {
-            handle,
-            intent,
-            proof: None,
-            amount: quantity(1),
-            amount_commitment: None,
-        };
+        let usage = handle_usage(handle, dsid, 1, None);
 
         assert!(matches!(
             policy.allow_handle(&usage),
@@ -2062,13 +2061,7 @@ mod tests {
     #[test]
     fn snapshot_policy_rejects_noncanonical_snapshot_without_panicking() {
         let dsid = DataSpaceId::new(8);
-        let entry = ModelAxtPolicyEntry {
-            manifest_root: [0xAB; 32],
-            target_lane: LaneId::new(0),
-            min_handle_era: 1,
-            min_sub_nonce: 1,
-            current_slot: 10,
-        };
+        let entry = sample_policy_entry();
         let snapshot = ModelAxtPolicySnapshot {
             version: 1,
             entries: vec![iroha_data_model::nexus::AxtPolicyBinding {
@@ -2086,44 +2079,17 @@ mod tests {
     #[test]
     fn commit_rejects_cumulative_budget_overspend() {
         let dsid = DataSpaceId::new(5);
-        let descriptor = AxtDescriptor {
-            dsids: vec![dsid],
-            touches: vec![AxtTouchSpec {
-                dsid,
-                read: vec!["orders".into()],
-                write: vec!["ledger".into()],
-            }],
-        };
-        let binding = compute_binding(&descriptor).expect("binding");
-        let mut state = HostAxtState::new(descriptor, binding);
-        state
-            .record_touch(dsid, sample_touch_manifest())
-            .expect("touch matches descriptor");
+        let (mut state, binding) = state_with_touch(dsid, "touch matches descriptor");
 
         let mut handle = sample_handle(dsid, binding, 100, None);
-        let proof = Some(ProofBlob {
-            payload: vec![1],
-            expiry_slot: None,
-        });
+        let proof = proof_blob(1);
 
         state
-            .record_handle(HandleUsage {
-                handle: handle.clone(),
-                intent: sample_intent(dsid, Some(60)),
-                proof: proof.clone(),
-                amount: quantity(60),
-                amount_commitment: None,
-            })
+            .record_handle(handle_usage(handle.clone(), dsid, 60, proof.clone()))
             .expect("first usage within budget");
         handle.sub_nonce = handle.sub_nonce.saturating_add(1);
         state
-            .record_handle(HandleUsage {
-                handle,
-                intent: sample_intent(dsid, Some(50)),
-                proof,
-                amount: quantity(50),
-                amount_commitment: None,
-            })
+            .record_handle(handle_usage(handle, dsid, 50, proof))
             .expect("second usage tracked");
 
         assert!(matches!(
@@ -2135,44 +2101,17 @@ mod tests {
     #[test]
     fn commit_rejects_budget_overspend_across_sub_nonces() {
         let dsid = DataSpaceId::new(6);
-        let descriptor = AxtDescriptor {
-            dsids: vec![dsid],
-            touches: vec![AxtTouchSpec {
-                dsid,
-                read: vec!["orders".into()],
-                write: vec!["ledger".into()],
-            }],
-        };
-        let binding = compute_binding(&descriptor).expect("binding");
-        let mut state = HostAxtState::new(descriptor, binding);
-        state
-            .record_touch(dsid, sample_touch_manifest())
-            .expect("touch matches descriptor");
+        let (mut state, binding) = state_with_touch(dsid, "touch matches descriptor");
 
         let mut handle = sample_handle(dsid, binding, 100, None);
-        let proof = Some(ProofBlob {
-            payload: vec![9],
-            expiry_slot: None,
-        });
+        let proof = proof_blob(9);
 
         state
-            .record_handle(HandleUsage {
-                handle: handle.clone(),
-                intent: sample_intent(dsid, Some(60)),
-                proof: proof.clone(),
-                amount: quantity(60),
-                amount_commitment: None,
-            })
+            .record_handle(handle_usage(handle.clone(), dsid, 60, proof.clone()))
             .expect("first usage within budget");
         handle.sub_nonce = handle.sub_nonce.saturating_add(1);
         state
-            .record_handle(HandleUsage {
-                handle,
-                intent: sample_intent(dsid, Some(60)),
-                proof,
-                amount: quantity(60),
-                amount_commitment: None,
-            })
+            .record_handle(handle_usage(handle, dsid, 60, proof))
             .expect("second usage recorded for different sub-nonce");
 
         assert!(matches!(
@@ -2184,44 +2123,17 @@ mod tests {
     #[test]
     fn commit_rejects_per_use_overspend_per_dataspace() {
         let dsid = DataSpaceId::new(7);
-        let descriptor = AxtDescriptor {
-            dsids: vec![dsid],
-            touches: vec![AxtTouchSpec {
-                dsid,
-                read: vec!["orders".into()],
-                write: vec!["ledger".into()],
-            }],
-        };
-        let binding = compute_binding(&descriptor).expect("binding");
-        let mut state = HostAxtState::new(descriptor, binding);
-        state
-            .record_touch(dsid, sample_touch_manifest())
-            .expect("touch matches descriptor");
+        let (mut state, binding) = state_with_touch(dsid, "touch matches descriptor");
 
         let mut handle = sample_handle(dsid, binding, 200, Some(70));
-        let proof = Some(ProofBlob {
-            payload: vec![2],
-            expiry_slot: None,
-        });
+        let proof = proof_blob(2);
 
         state
-            .record_handle(HandleUsage {
-                handle: handle.clone(),
-                intent: sample_intent(dsid, Some(50)),
-                proof: proof.clone(),
-                amount: quantity(50),
-                amount_commitment: None,
-            })
+            .record_handle(handle_usage(handle.clone(), dsid, 50, proof.clone()))
             .expect("first usage within budget");
         handle.sub_nonce = handle.sub_nonce.saturating_add(1);
         state
-            .record_handle(HandleUsage {
-                handle,
-                intent: sample_intent(dsid, Some(50)),
-                proof,
-                amount: quantity(50),
-                amount_commitment: None,
-            })
+            .record_handle(handle_usage(handle, dsid, 50, proof))
             .expect("second usage within budget");
 
         assert!(matches!(
@@ -2233,29 +2145,10 @@ mod tests {
     #[test]
     fn record_handle_rejects_replay_same_sub_nonce() {
         let dsid = DataSpaceId::new(8);
-        let descriptor = AxtDescriptor {
-            dsids: vec![dsid],
-            touches: vec![AxtTouchSpec {
-                dsid,
-                read: vec!["orders".into()],
-                write: vec!["ledger".into()],
-            }],
-        };
-        let binding = compute_binding(&descriptor).expect("binding");
-        let mut state = HostAxtState::new(descriptor, binding);
-        state
-            .record_touch(dsid, sample_touch_manifest())
-            .expect("touch recorded");
+        let (mut state, binding) = state_with_touch(dsid, "touch recorded");
 
         let handle = sample_handle(dsid, binding, 50, None);
-        let intent = sample_intent(dsid, Some(10));
-        let usage = HandleUsage {
-            handle,
-            intent,
-            proof: None,
-            amount: quantity(10),
-            amount_commitment: None,
-        };
+        let usage = handle_usage(handle, dsid, 10, None);
 
         state
             .record_handle(usage.clone())
@@ -2269,46 +2162,19 @@ mod tests {
     #[test]
     fn record_handle_allows_out_of_order_sub_nonce() {
         let dsid = DataSpaceId::new(11);
-        let descriptor = AxtDescriptor {
-            dsids: vec![dsid],
-            touches: vec![AxtTouchSpec {
-                dsid,
-                read: vec!["orders".into()],
-                write: vec!["ledger".into()],
-            }],
-        };
-        let binding = compute_binding(&descriptor).expect("binding");
-        let mut state = HostAxtState::new(descriptor, binding);
-        state
-            .record_touch(dsid, sample_touch_manifest())
-            .expect("touch recorded");
+        let (mut state, binding) = state_with_touch(dsid, "touch recorded");
 
         let mut handle_high = sample_handle(dsid, binding, 100, None);
         handle_high.sub_nonce = 2;
         let mut handle_low = handle_high.clone();
         handle_low.sub_nonce = 1;
 
-        let proof = Some(ProofBlob {
-            payload: vec![1],
-            expiry_slot: None,
-        });
+        let proof = proof_blob(1);
         state
-            .record_handle(HandleUsage {
-                handle: handle_high,
-                intent: sample_intent(dsid, Some(10)),
-                proof: proof.clone(),
-                amount: quantity(10),
-                amount_commitment: None,
-            })
+            .record_handle(handle_usage(handle_high, dsid, 10, proof.clone()))
             .expect("first usage accepted");
         state
-            .record_handle(HandleUsage {
-                handle: handle_low,
-                intent: sample_intent(dsid, Some(10)),
-                proof,
-                amount: quantity(10),
-                amount_commitment: None,
-            })
+            .record_handle(handle_usage(handle_low, dsid, 10, proof))
             .expect("second usage accepted");
 
         assert!(matches!(state.validate_commit(), Ok(())));
@@ -2348,27 +2214,12 @@ mod tests {
         handle_b.target_lane = LaneId::new(2);
         handle_b.sub_nonce = handle_a.sub_nonce;
 
-        let proof = Some(ProofBlob {
-            payload: vec![1],
-            expiry_slot: None,
-        });
+        let proof = proof_blob(1);
         state
-            .record_handle(HandleUsage {
-                handle: handle_a,
-                intent: sample_intent(ds_a, Some(10)),
-                proof: proof.clone(),
-                amount: quantity(10),
-                amount_commitment: None,
-            })
+            .record_handle(handle_usage(handle_a, ds_a, 10, proof.clone()))
             .expect("first usage accepted");
         state
-            .record_handle(HandleUsage {
-                handle: handle_b,
-                intent: sample_intent(ds_b, Some(10)),
-                proof,
-                amount: quantity(10),
-                amount_commitment: None,
-            })
+            .record_handle(handle_usage(handle_b, ds_b, 10, proof))
             .expect("second usage accepted for different lane");
 
         assert!(matches!(state.validate_commit(), Ok(())));
@@ -2377,19 +2228,7 @@ mod tests {
     #[test]
     fn record_handle_rejects_zero_era_or_sub_nonce() {
         let dsid = DataSpaceId::new(10);
-        let descriptor = AxtDescriptor {
-            dsids: vec![dsid],
-            touches: vec![AxtTouchSpec {
-                dsid,
-                read: vec!["orders".into()],
-                write: vec!["ledger".into()],
-            }],
-        };
-        let binding = compute_binding(&descriptor).expect("binding");
-        let mut state = HostAxtState::new(descriptor, binding);
-        state
-            .record_touch(dsid, sample_touch_manifest())
-            .expect("touch recorded");
+        let (mut state, binding) = state_with_touch(dsid, "touch recorded");
 
         let base_handle = sample_handle(dsid, binding, 50, None);
         let intent = sample_intent(dsid, Some(10));
@@ -2424,28 +2263,10 @@ mod tests {
     #[test]
     fn record_handle_populates_handle_fragments() {
         let dsid = DataSpaceId::new(7);
-        let descriptor = AxtDescriptor {
-            dsids: vec![dsid],
-            touches: vec![AxtTouchSpec {
-                dsid,
-                read: vec!["orders".into()],
-                write: vec!["ledger".into()],
-            }],
-        };
-        let binding = compute_binding(&descriptor).expect("binding");
-        let mut state = HostAxtState::new(descriptor, binding);
-        state
-            .record_touch(dsid, sample_touch_manifest())
-            .expect("touch matches descriptor");
+        let (mut state, binding) = state_with_touch(dsid, "touch matches descriptor");
 
         let handle = sample_handle(dsid, binding, 10, None);
-        let usage = HandleUsage {
-            handle,
-            intent: sample_intent(dsid, Some(5)),
-            proof: None,
-            amount: quantity(5),
-            amount_commitment: None,
-        };
+        let usage = handle_usage(handle, dsid, 5, None);
         state.record_handle(usage).expect("handle usage recorded");
 
         let fragment = state
@@ -2460,19 +2281,7 @@ mod tests {
     #[test]
     fn record_proof_rejects_expired_slot() {
         let dsid = DataSpaceId::new(8);
-        let descriptor = AxtDescriptor {
-            dsids: vec![dsid],
-            touches: vec![AxtTouchSpec {
-                dsid,
-                read: vec!["orders".into()],
-                write: vec!["ledger".into()],
-            }],
-        };
-        let binding = compute_binding(&descriptor).expect("binding");
-        let mut state = HostAxtState::new(descriptor, binding);
-        state
-            .record_touch(dsid, sample_touch_manifest())
-            .expect("touch recorded");
+        let (mut state, _binding) = state_with_touch(dsid, "touch recorded");
 
         let proof = ProofBlob {
             payload: vec![0xA5],
@@ -2487,19 +2296,7 @@ mod tests {
     #[test]
     fn commit_rejects_proof_expiry_before_handle_expiry() {
         let dsid = DataSpaceId::new(9);
-        let descriptor = AxtDescriptor {
-            dsids: vec![dsid],
-            touches: vec![AxtTouchSpec {
-                dsid,
-                read: vec!["orders".into()],
-                write: vec!["ledger".into()],
-            }],
-        };
-        let binding = compute_binding(&descriptor).expect("binding");
-        let mut state = HostAxtState::new(descriptor, binding);
-        state
-            .record_touch(dsid, sample_touch_manifest())
-            .expect("touch recorded");
+        let (mut state, binding) = state_with_touch(dsid, "touch recorded");
         state
             .record_proof(
                 dsid,
@@ -2513,16 +2310,15 @@ mod tests {
 
         let handle = sample_handle(dsid, binding, 100, None);
         state
-            .record_handle(HandleUsage {
-                handle: AssetHandle {
+            .record_handle(handle_usage(
+                AssetHandle {
                     expiry_slot: 60,
                     ..handle
                 },
-                intent: sample_intent(dsid, Some(10)),
-                proof: None,
-                amount: quantity(10),
-                amount_commitment: None,
-            })
+                dsid,
+                10,
+                None,
+            ))
             .expect("handle recorded");
 
         assert!(matches!(
@@ -2534,33 +2330,12 @@ mod tests {
     #[test]
     fn commit_rejects_replayed_sub_nonce_for_same_binding() {
         let dsid = DataSpaceId::new(12);
-        let descriptor = AxtDescriptor {
-            dsids: vec![dsid],
-            touches: vec![AxtTouchSpec {
-                dsid,
-                read: vec!["orders".into()],
-                write: vec!["ledger".into()],
-            }],
-        };
-        let binding = compute_binding(&descriptor).expect("binding");
-        let mut state = HostAxtState::new(descriptor, binding);
-        state
-            .record_touch(dsid, sample_touch_manifest())
-            .expect("touch recorded");
+        let (mut state, binding) = state_with_touch(dsid, "touch recorded");
 
         let handle = sample_handle(dsid, binding, 200, Some(200));
-        let proof = Some(ProofBlob {
-            payload: vec![0xA5],
-            expiry_slot: None,
-        });
+        let proof = proof_blob(0xA5);
 
-        let usage = HandleUsage {
-            handle: handle.clone(),
-            intent: sample_intent(dsid, Some(25)),
-            proof: proof.clone(),
-            amount: quantity(25),
-            amount_commitment: None,
-        };
+        let usage = handle_usage(handle.clone(), dsid, 25, proof.clone());
         state
             .record_handle(usage.clone())
             .expect("first usage recorded");

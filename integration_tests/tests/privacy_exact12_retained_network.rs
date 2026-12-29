@@ -5,10 +5,12 @@
 //! engines: ZK-ACE, Anonymous PGC, VeRange, Bootle/Lantern, FCMP++, and the
 //! private-IVM note protocol.
 
-use std::{
-    num::{NonZeroU32, NonZeroU64},
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+#[path = "common/privacy_exact12_network.rs"]
+mod privacy_exact12_network;
+
+use privacy_exact12_network::*;
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eyre::{Result, WrapErr as _, ensure, eyre};
 use integration_tests::sandbox;
@@ -16,12 +18,9 @@ use iroha::{
     client::Client,
     data_model::{
         Level,
-        account::Account,
-        asset::AssetDefinition,
         block::consensus_v2::BlockSubject,
-        domain::Domain,
         isi::{
-            Grant, InstructionBox, Log, Mint, Register, SetParameter,
+            Grant, InstructionBox, Log, Mint, Register,
             privacy::{
                 BootstrapPrivacyPgcAccountsV1, BootstrapPrivacyProofManagedPoolV1,
                 RegisterPrivacyBootleLanternIssuerPolicyV1, RegisterPrivacyProtocolActivationV1,
@@ -29,31 +28,24 @@ use iroha::{
                 SubmitPrivacyProofV1,
             },
         },
-        metadata::Metadata,
-        parameter::{Parameter, TransactionParameter},
         permission::Permission,
         prelude::{
-            AccountId, AssetDefinitionId, AssetId, DomainId, FindAssets, Identifiable, Name,
-            Quantity, QueryBuilderExt,
+            AccountId, AssetDefinitionId, AssetId, DomainId, Name, Quantity, QueryBuilderExt,
         },
         privacy::{
-            PrivacyActiveLifecycleV1, PrivacyCapabilityRowV1, PrivacyCapabilitySnapshotV1,
-            PrivacyCompiledProfileResultV1, PrivacyCompiledProfileSnapshotV1,
-            PrivacyConsensusLimitsV1, PrivacyPolicyIdV1, PrivacyPoolIdV1,
-            PrivacyProposedLifecycleV1, PrivacyProtocolActivationRecordV1, PrivacyProtocolIdV1,
-            PrivacyProtocolLifecycleV1, PrivacyStatementDigestV1,
+            PrivacyCompiledProfileSnapshotV1, PrivacyConsensusLimitsV1, PrivacyPolicyIdV1,
+            PrivacyPoolIdV1, PrivacyProtocolActivationRecordV1, PrivacyProtocolIdV1,
+            PrivacyStatementDigestV1,
         },
         query::{block::prelude::FindBlocks, transaction::prelude::FindTransactions},
-        transaction::{
-            FeePaymentIntent, SignedTransaction, TransactionBuilder, TransactionEntrypoint,
-        },
+        transaction::{SignedTransaction, TransactionBuilder, TransactionEntrypoint},
     },
 };
 use iroha_core::{
     privacy::PRIVACY_MIN_ACTIVATION_DELAY_BLOCKS_V1,
     privacy_profiles::{CompiledPrivacyProfileV1, compiled_privacy_profile_v1},
     privacy_release_evidence::{
-        PrivacyReleaseTransactionContextV1, build_privacy_release_anonymous_pgc_network_action_v1,
+        build_privacy_release_anonymous_pgc_network_action_v1,
         build_privacy_release_bootle_lantern_network_action_v1,
         build_privacy_release_fcmp_network_action_v1,
         build_privacy_release_ivm_private_note_network_action_v1,
@@ -62,7 +54,7 @@ use iroha_core::{
     },
 };
 use iroha_executor_data_model::permission::governance::CanEnactGovernance;
-use iroha_test_network::{NetworkBuilder, init_instruction_registry};
+use iroha_test_network::init_instruction_registry;
 use iroha_test_samples::{ALICE_ID, gen_account_in};
 use tokio::time::{Instant, sleep, timeout};
 
@@ -81,291 +73,8 @@ const PROTOCOLS: [PrivacyProtocolIdV1; 6] = [
     IVM_PROTOCOL,
 ];
 
-const SUBMISSION_TIMEOUT: Duration = Duration::from_secs(180);
 const PROVER_TIMEOUT: Duration = Duration::from_secs(1_800);
-const PEER_CONVERGENCE_TIMEOUT: Duration = Duration::from_secs(180);
 const RESTART_TIMEOUT: Duration = Duration::from_secs(120);
-const ACTIVATION_ADVANCE_TIMEOUT: Duration = Duration::from_secs(240);
-const TEST_BLOCK_CADENCE: Duration = Duration::from_millis(100);
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
-const ACTION_TTL: Duration = Duration::from_secs(7_200);
-const TRANSACTION_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
-const TORII_CONTENT_BUDGET_BYTES: i64 = 128 * 1024 * 1024;
-const NETWORK_FRAME_BUDGET_BYTES: i64 = 128 * 1024 * 1024;
-
-#[derive(Clone, Copy)]
-struct ProtocolExpectationV1 {
-    protocol: PrivacyProtocolIdV1,
-    compiled: PrivacyCompiledProfileSnapshotV1,
-    activation: Option<PrivacyProtocolActivationRecordV1>,
-}
-
-fn bounded_client(mut client: Client) -> Client {
-    client.transaction_status_timeout = SUBMISSION_TIMEOUT;
-    client.torii_request_timeout = Duration::from_secs(45);
-    client
-}
-
-fn no_fee() -> FeePaymentIntent {
-    FeePaymentIntent::authority(Vec::new(), None)
-}
-
-fn error_chain_contains(error: &eyre::Report, needle: &str) -> bool {
-    let needle = needle.to_ascii_lowercase();
-    error
-        .chain()
-        .any(|cause| cause.to_string().to_ascii_lowercase().contains(&needle))
-}
-
-fn error_chain_contains_any(error: &eyre::Report, needles: &[&str]) -> bool {
-    needles
-        .iter()
-        .any(|needle| error_chain_contains(error, needle))
-}
-
-fn is_exact_transaction_replay(error: &eyre::Report) -> bool {
-    error_chain_contains_any(
-        error,
-        &[
-            "prtry:already_committed",
-            "prtry:already_enqueued",
-            "already_committed",
-            "already_enqueued",
-            "transaction already committed",
-            "transaction already present in the queue",
-        ],
-    )
-}
-
-fn protocol_row(
-    snapshot: &PrivacyCapabilitySnapshotV1,
-    protocol: PrivacyProtocolIdV1,
-) -> Result<PrivacyCapabilityRowV1> {
-    snapshot
-        .protocols
-        .iter()
-        .copied()
-        .find(|row| row.protocol_id == protocol)
-        .ok_or_else(|| eyre!("canonical capability snapshot omitted {protocol:?}"))
-}
-
-fn assert_protocol_expectations(
-    snapshot: &PrivacyCapabilitySnapshotV1,
-    expectations: &[ProtocolExpectationV1],
-    context: &str,
-) -> Result<()> {
-    snapshot
-        .validate()
-        .wrap_err_with(|| format!("{context}: invalid capability snapshot"))?;
-    for expected in expectations {
-        let row = protocol_row(snapshot, expected.protocol)?;
-        ensure!(
-            row.compiled_profile == PrivacyCompiledProfileResultV1::Available(expected.compiled),
-            "{context}: {:?} compiled profile drifted: {:?}",
-            expected.protocol,
-            row.compiled_profile
-        );
-        ensure!(
-            row.activation == expected.activation,
-            "{context}: {:?} lifecycle mismatch: expected {:?}, got {:?}",
-            expected.protocol,
-            expected.activation,
-            row.activation
-        );
-    }
-    Ok(())
-}
-
-async fn wait_for_all_peer_protocols(
-    network: &sandbox::SerializedNetwork,
-    minimum_height: u64,
-    expectations: &[ProtocolExpectationV1],
-    context: &str,
-) -> Result<Vec<PrivacyCapabilitySnapshotV1>> {
-    let deadline = Instant::now() + PEER_CONVERGENCE_TIMEOUT;
-    let mut last_observed = Vec::new();
-    loop {
-        let mut snapshots = Vec::with_capacity(network.peers().len());
-        last_observed.clear();
-        for (index, peer) in network.peers().iter().enumerate() {
-            let client = bounded_client(peer.client());
-            match client.get_privacy_capabilities() {
-                Ok(snapshot) if snapshot.committed_height >= minimum_height => {
-                    match assert_protocol_expectations(&snapshot, expectations, context) {
-                        Ok(()) => {
-                            snapshots.push(snapshot);
-                            last_observed.push(format!("peer {index}: exact rows"));
-                        }
-                        Err(error) => last_observed.push(format!(
-                            "peer {index}: height={}, row mismatch: {error}",
-                            snapshot.committed_height
-                        )),
-                    }
-                }
-                Ok(snapshot) => last_observed.push(format!(
-                    "peer {index}: height={} below {minimum_height}",
-                    snapshot.committed_height
-                )),
-                Err(error) => last_observed.push(format!("peer {index}: query failed: {error}")),
-            }
-        }
-        if snapshots.len() == network.peers().len() {
-            return Ok(snapshots);
-        }
-        if Instant::now() >= deadline {
-            return Err(eyre!(
-                "{context}: peers did not converge within {PEER_CONVERGENCE_TIMEOUT:?}; {}",
-                last_observed.join("; ")
-            ));
-        }
-        sleep(POLL_INTERVAL).await;
-    }
-}
-
-fn canonical_genesis_hash(client: &Client) -> Result<[u8; 32]> {
-    let blocks = client
-        .query(FindBlocks)
-        .execute_all()
-        .wrap_err("query committed blocks for canonical genesis binding")?;
-    let genesis = blocks
-        .iter()
-        .filter(|block| block.header().prev_block_hash().is_none())
-        .collect::<Vec<_>>();
-    ensure!(
-        genesis.len() == 1,
-        "FindBlocks must contain exactly one canonical genesis block, got {}",
-        genesis.len()
-    );
-    let hash = *genesis[0].header().hash().as_ref();
-    ensure!(hash != [0; 32], "canonical genesis hash must be nonzero");
-    Ok(hash)
-}
-
-fn next_incoming_height(client: &Client) -> Result<u64> {
-    client
-        .get_privacy_capabilities()
-        .wrap_err("query committed height before governed transaction")?
-        .committed_height
-        .checked_add(1)
-        .ok_or_else(|| eyre!("incoming privacy height overflowed"))
-}
-
-fn proposed_activation(
-    compiled: CompiledPrivacyProfileV1,
-    proposed_at_height: u64,
-    activate_at_height: u64,
-) -> PrivacyProtocolActivationRecordV1 {
-    compiled.activation_record(PrivacyProtocolLifecycleV1::Proposed(
-        PrivacyProposedLifecycleV1 {
-            proposed_at_height,
-            activate_at_height,
-        },
-    ))
-}
-
-fn active_activation(
-    compiled: CompiledPrivacyProfileV1,
-    proposed_at_height: u64,
-    activated_at_height: u64,
-) -> PrivacyProtocolActivationRecordV1 {
-    compiled.activation_record(PrivacyProtocolLifecycleV1::Active(
-        PrivacyActiveLifecycleV1 {
-            proposed_at_height,
-            activated_at_height,
-            state_since_height: activated_at_height,
-        },
-    ))
-}
-
-async fn submit_instructions(
-    client: &Client,
-    instructions: Vec<InstructionBox>,
-    context: &str,
-) -> Result<iroha_crypto::HashOf<SignedTransaction>> {
-    let client = client.clone();
-    timeout(
-        SUBMISSION_TIMEOUT,
-        tokio::task::spawn_blocking(move || client.submit_all_blocking(instructions, no_fee())),
-    )
-    .await
-    .map_err(|_| eyre!("{context}: submission exceeded {SUBMISSION_TIMEOUT:?}"))?
-    .map_err(|error| eyre!("{context}: submission task failed: {error}"))?
-    .wrap_err_with(|| context.to_owned())
-}
-
-async fn submit_signed_transaction(
-    client: &Client,
-    transaction: &SignedTransaction,
-    context: &str,
-) -> Result<iroha_crypto::HashOf<SignedTransaction>> {
-    let client = client.clone();
-    let transaction = transaction.clone();
-    timeout(
-        SUBMISSION_TIMEOUT,
-        tokio::task::spawn_blocking(move || client.submit_transaction_blocking(&transaction)),
-    )
-    .await
-    .map_err(|_| eyre!("{context}: signed transaction exceeded {SUBMISSION_TIMEOUT:?}"))?
-    .map_err(|error| eyre!("{context}: submission task failed: {error}"))?
-    .wrap_err_with(|| context.to_owned())
-}
-
-async fn advance_to_exact_height(client: &Client, target_height: u64) -> Result<()> {
-    let start = client
-        .get_privacy_capabilities()
-        .wrap_err("query height before deterministic activation advance")?
-        .committed_height;
-    ensure!(
-        start <= target_height,
-        "cannot advance backwards from height {start} to {target_height}"
-    );
-    for incoming_height in start.saturating_add(1)..=target_height {
-        submit_instructions(
-            client,
-            vec![
-                Log::new(
-                    Level::INFO,
-                    format!("retained exact-12 activation advance {incoming_height}"),
-                )
-                .into(),
-            ],
-            "advance retained exact-12 activation height",
-        )
-        .await?;
-    }
-    let observed = client
-        .get_privacy_capabilities()
-        .wrap_err("query height after deterministic activation advance")?
-        .committed_height;
-    ensure!(
-        observed == target_height,
-        "activation advance landed at {observed}, expected {target_height}"
-    );
-    Ok(())
-}
-
-fn exact_transaction_result(
-    client: &Client,
-    transaction: &SignedTransaction,
-) -> Result<Option<bool>> {
-    let expected_hash = transaction.hash_as_entrypoint();
-    let expected_entrypoint = TransactionEntrypoint::External(transaction.clone());
-    let transactions = client
-        .query(FindTransactions::new())
-        .execute_all()
-        .wrap_err("query finalized transactions")?;
-    let Some(committed) = transactions
-        .iter()
-        .find(|committed| committed.entrypoint_hash() == &expected_hash)
-    else {
-        return Ok(None);
-    };
-    ensure!(
-        committed.entrypoint() == &expected_entrypoint,
-        "entrypoint hash matched different transaction bytes"
-    );
-    Ok(Some(committed.result().0.is_ok()))
-}
 
 fn exact_transaction_block_subject(
     client: &Client,
@@ -412,97 +121,6 @@ fn exact_transaction_block_subject(
             .wrap_err_with(|| format!("{context}: hash canonical proposal wire"))?,
     };
     Ok((header.height().get(), subject))
-}
-
-async fn wait_for_transaction_result_on_peers(
-    clients: &[Client],
-    transaction: &SignedTransaction,
-    expected_success: bool,
-    context: &str,
-) -> Result<()> {
-    let deadline = Instant::now() + PEER_CONVERGENCE_TIMEOUT;
-    let mut last_observed = Vec::new();
-    loop {
-        let mut matching = 0_usize;
-        last_observed.clear();
-        for (index, client) in clients.iter().enumerate() {
-            match exact_transaction_result(client, transaction) {
-                Ok(Some(success)) if success == expected_success => {
-                    matching += 1;
-                    last_observed.push(format!("peer {index}: expected result visible"));
-                }
-                Ok(Some(success)) => last_observed.push(format!(
-                    "peer {index}: result success={success}, expected {expected_success}"
-                )),
-                Ok(None) => last_observed.push(format!("peer {index}: transaction absent")),
-                Err(error) => last_observed.push(format!("peer {index}: {error}")),
-            }
-        }
-        if matching == clients.len() {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(eyre!(
-                "{context}: transaction result did not converge within \
-                 {PEER_CONVERGENCE_TIMEOUT:?}; {}",
-                last_observed.join("; ")
-            ));
-        }
-        sleep(POLL_INTERVAL).await;
-    }
-}
-
-fn asset_quantities(client: &Client, asset_ids: &[AssetId]) -> Result<Vec<Option<Quantity>>> {
-    let assets = client
-        .query(FindAssets::new())
-        .execute_all()
-        .wrap_err("query exact asset snapshot")?;
-    Ok(asset_ids
-        .iter()
-        .map(|asset_id| {
-            assets
-                .iter()
-                .find(|asset| asset.id() == asset_id)
-                .map(|asset| asset.value().clone())
-        })
-        .collect())
-}
-
-async fn wait_for_asset_quantities(
-    clients: &[Client],
-    asset_ids: &[AssetId],
-    expected: &[Option<Quantity>],
-    context: &str,
-) -> Result<()> {
-    let deadline = Instant::now() + PEER_CONVERGENCE_TIMEOUT;
-    let mut last_observed = Vec::new();
-    loop {
-        let mut matching = 0_usize;
-        last_observed.clear();
-        for (index, client) in clients.iter().enumerate() {
-            match asset_quantities(client, asset_ids) {
-                Ok(observed) if observed == expected => {
-                    matching += 1;
-                    last_observed.push(format!("peer {index}: {observed:?}"));
-                }
-                Ok(observed) => last_observed.push(format!(
-                    "peer {index}: observed {observed:?}, expected {expected:?}"
-                )),
-                Err(error) => last_observed.push(format!("peer {index}: {error}")),
-            }
-        }
-        if matching == clients.len() {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(eyre!(
-                "{context}: asset state did not converge within \
-                 {PEER_CONVERGENCE_TIMEOUT:?}; {}",
-                last_observed.join("; ")
-            ));
-        }
-        sleep(POLL_INTERVAL).await;
-    }
 }
 
 fn resign_replaced_envelope(
@@ -724,24 +342,6 @@ async fn wait_for_exact_v2_commit_subject(
     }
 }
 
-fn action_context(
-    client: &Client,
-    genesis_hash: [u8; 32],
-    creation_time: Duration,
-    nonce: u32,
-) -> PrivacyReleaseTransactionContextV1 {
-    PrivacyReleaseTransactionContextV1 {
-        chain_id: client.chain.clone(),
-        authority: client.account.clone(),
-        creation_time,
-        time_to_live: Some(ACTION_TTL),
-        nonce: NonZeroU32::new(nonce),
-        fee_payment: no_fee(),
-        metadata: Metadata::default(),
-        genesis_hash,
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn canonical_retained_exact12_actions_survive_four_peer_adversarial_replay_and_restart()
 -> Result<()> {
@@ -759,64 +359,18 @@ async fn canonical_retained_exact12_actions_survive_four_peer_adversarial_replay
     let ivm_asset = AssetDefinitionId::new(privacy_domain.clone(), "ivm_note".parse::<Name>()?);
     let zk_asset_at_alice = AssetId::new(zk_asset.clone(), ALICE_ID.clone());
     let zk_asset_at_reserve = AssetId::new(zk_asset.clone(), reserve_account.clone());
-    let transaction_budget =
-        NonZeroU64::new(TRANSACTION_BUDGET_BYTES).expect("fixed transaction budget is nonzero");
-
-    let builder = NetworkBuilder::new()
-        .with_peers(4)
-        .with_auto_populated_trusted_peers()
-        .with_block_cadence(TEST_BLOCK_CADENCE)
-        .with_permissioned_consensus()
-        .with_config_layer(|layer| {
-            layer
-                .write(["torii", "max_content_len"], TORII_CONTENT_BUDGET_BYTES)
-                .write(["network", "max_frame_bytes"], NETWORK_FRAME_BUDGET_BYTES)
-                .write(
-                    ["network", "max_frame_bytes_consensus"],
-                    NETWORK_FRAME_BUDGET_BYTES,
-                )
-                .write(
-                    ["network", "max_frame_bytes_control"],
-                    NETWORK_FRAME_BUDGET_BYTES,
-                )
-                .write(
-                    ["network", "max_frame_bytes_block_sync"],
-                    NETWORK_FRAME_BUDGET_BYTES,
-                )
-                .write(
-                    ["network", "max_frame_bytes_other"],
-                    NETWORK_FRAME_BUDGET_BYTES,
-                )
-                .write(
-                    ["network", "max_frame_bytes_tx_gossip"],
-                    NETWORK_FRAME_BUDGET_BYTES,
-                );
-        })
-        .with_genesis_instruction(SetParameter::new(Parameter::Transaction(
-            TransactionParameter::MaxTxBytes(transaction_budget),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Transaction(
-            TransactionParameter::MaxDecompressedBytes(transaction_budget),
-        )))
-        .with_genesis_instruction(Register::domain(Domain::new(privacy_domain.clone())))
-        .with_genesis_instruction(Register::account(Account::new(reserve_account.clone())))
-        .with_genesis_instruction(Register::asset_definition(
-            AssetDefinition::numeric(zk_asset.clone()).with_name(zk_asset.name().to_string()),
-        ))
-        .with_genesis_instruction(Register::asset_definition(
-            AssetDefinition::numeric(pgc_asset.clone()).with_name(pgc_asset.name().to_string()),
-        ))
-        .with_genesis_instruction(Register::asset_definition(
-            AssetDefinition::numeric(verange_asset.clone())
-                .with_name(verange_asset.name().to_string()),
-        ))
-        .with_genesis_instruction(Register::asset_definition(
-            AssetDefinition::numeric(fcmp_asset.clone()).with_name(fcmp_asset.name().to_string()),
-        ))
-        .with_genesis_instruction(Register::asset_definition(
-            AssetDefinition::numeric(ivm_asset.clone()).with_name(ivm_asset.name().to_string()),
-        ))
-        .with_genesis_instruction(Mint::asset_quantity(100_u32, zk_asset_at_alice.clone()));
+    let builder = exact12_network_builder(
+        &privacy_domain,
+        &reserve_account,
+        &[
+            zk_asset.clone(),
+            pgc_asset.clone(),
+            verange_asset.clone(),
+            fcmp_asset.clone(),
+            ivm_asset.clone(),
+        ],
+        &zk_asset_at_alice,
+    );
     let Some(network) = sandbox::start_network_async_or_skip(builder, context).await? else {
         return Ok(());
     };
@@ -893,6 +447,7 @@ async fn canonical_retained_exact12_actions_survive_four_peer_adversarial_replay
             &network,
             registration_height,
             &proposed_expectations,
+            ExactRowsObservation::WithoutHeight,
             "exact proposed retained exact-12 lifecycles",
         )
         .await?;
@@ -1192,7 +747,12 @@ async fn canonical_retained_exact12_actions_survive_four_peer_adversarial_replay
             .ok_or_else(|| eyre!("activation height lacks a pre-activation predecessor"))?;
         timeout(
             ACTIVATION_ADVANCE_TIMEOUT,
-            advance_to_exact_height(&client, advance_target),
+            advance_to_exact_height(
+                &client,
+                advance_target,
+                "retained exact-12 activation advance",
+                "advance retained exact-12 activation height",
+            ),
         )
         .await
         .map_err(|_| {
@@ -1256,6 +816,7 @@ async fn canonical_retained_exact12_actions_survive_four_peer_adversarial_replay
             &network,
             activation_height,
             &active_expectations,
+            ExactRowsObservation::WithoutHeight,
             "exact active retained exact-12 lifecycles",
         )
         .await?;
@@ -1647,6 +1208,7 @@ async fn canonical_retained_exact12_actions_survive_four_peer_adversarial_replay
             &network,
             canonical_height,
             &active_expectations,
+            ExactRowsObservation::WithoutHeight,
             "post-restart active retained exact-12 lifecycles",
         )
         .await?;

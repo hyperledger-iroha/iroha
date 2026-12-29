@@ -1357,6 +1357,66 @@ mod tests {
         BridgeFinalityAttestationV1 { body, signature }
     }
 
+    fn powered_roster(
+        powers: &[u64],
+        pop_context: &str,
+    ) -> (Vec<KeyPair>, Vec<wire::ValidatorPower>, Vec<Vec<u8>>) {
+        let mut keys = powers
+            .iter()
+            .map(|_| checked_bls_keypair())
+            .collect::<Vec<_>>();
+        keys.sort_by(|left, right| {
+            PeerId::new(left.public_key().clone()).cmp(&PeerId::new(right.public_key().clone()))
+        });
+        let roster = keys
+            .iter()
+            .zip(powers)
+            .map(|(key, power)| wire::ValidatorPower {
+                validator: PeerId::new(key.public_key().clone()),
+                power: *power,
+            })
+            .collect::<Vec<_>>();
+        let pops = keys
+            .iter()
+            .map(|key| iroha_crypto::bls_normal_pop_prove(key.private_key()).expect(pop_context))
+            .collect();
+        (keys, roster, pops)
+    }
+
+    fn transparent_proof(
+        start_height: u64,
+        end_height: u64,
+        verifier_manifest_hash: [u8; 32],
+        proof_system: &str,
+        proof_bytes: Vec<u8>,
+        recursion_depth: Option<u32>,
+    ) -> BridgeProof {
+        BridgeProof {
+            range: BridgeProofRange {
+                start_height,
+                end_height,
+            },
+            payload: BridgeProofPayload::TransparentZk(BridgeTransparentProof {
+                verifier_manifest_hash,
+                proof: ProofBox::new(proof_system.into(), proof_bytes),
+                recursion_depth,
+            }),
+        }
+    }
+
+    fn bridge_receipt(dest_tx: Option<[u8; 32]>) -> BridgeReceipt {
+        BridgeReceipt {
+            lane: LaneId::from(1),
+            direction: b"mint".to_vec(),
+            source_tx: [0x11; 32],
+            dest_tx,
+            proof_hash: [0x33; 32],
+            amount: 42_u64.into(),
+            asset_id: b"wBTC#btc".to_vec(),
+            recipient: b"alice@main".to_vec(),
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "the self-contained fixture builds one cryptographically coherent v2 artifact"
@@ -1369,32 +1429,11 @@ mod tests {
     ) -> V2Fixture {
         use crate::block::consensus_v2::{
             BlockSubject, ConsensusMode, ConsensusRound, DataAvailabilityLayout, DualQuorum,
-            GlobalPhase, HeightContext, PROTOCOL_VERSION, PayloadEncoding, QuorumCertificate,
-            ValidatorPower, Vote,
+            GlobalPhase, HeightContext, PROTOCOL_VERSION, PayloadEncoding, QuorumCertificate, Vote,
         };
 
-        let mut keys = powers
-            .iter()
-            .map(|_| checked_bls_keypair())
-            .collect::<Vec<_>>();
-        keys.sort_by(|left, right| {
-            PeerId::new(left.public_key().clone()).cmp(&PeerId::new(right.public_key().clone()))
-        });
-        let roster = keys
-            .iter()
-            .zip(powers)
-            .map(|(key, power)| ValidatorPower {
-                validator: PeerId::new(key.public_key().clone()),
-                power: *power,
-            })
-            .collect::<Vec<_>>();
-        let validator_set_pops = keys
-            .iter()
-            .map(|key| {
-                iroha_crypto::bls_normal_pop_prove(key.private_key())
-                    .expect("derive validator proof of possession")
-            })
-            .collect::<Vec<_>>();
+        let (keys, roster, validator_set_pops) =
+            powered_roster(powers, "derive validator proof of possession");
         let mut header = crate::block::BlockHeader::new(
             NonZeroU64::new(1).expect("non-zero height"),
             None,
@@ -1413,28 +1452,8 @@ mod tests {
             ),
         ));
         let (next_epoch_snapshot, successor_keys) = if boundary {
-            let mut next_keys = powers
-                .iter()
-                .map(|_| checked_bls_keypair())
-                .collect::<Vec<_>>();
-            next_keys.sort_by(|left, right| {
-                PeerId::new(left.public_key().clone()).cmp(&PeerId::new(right.public_key().clone()))
-            });
-            let next_roster = next_keys
-                .iter()
-                .zip(powers)
-                .map(|(key, power)| ValidatorPower {
-                    validator: PeerId::new(key.public_key().clone()),
-                    power: *power,
-                })
-                .collect::<Vec<_>>();
-            let next_pops = next_keys
-                .iter()
-                .map(|key| {
-                    iroha_crypto::bls_normal_pop_prove(key.private_key())
-                        .expect("derive next-epoch validator proof of possession")
-                })
-                .collect();
+            let (next_keys, next_roster, next_pops) =
+                powered_roster(powers, "derive next-epoch validator proof of possession");
             (
                 Some(
                     crate::block::consensus_v2::finality::FinalizedNextEpochSnapshot {
@@ -1745,17 +1764,14 @@ mod tests {
         };
         assert_eq!(ics.backend_label(), "bridge/ics23");
 
-        let transparent = BridgeProof {
-            range: BridgeProofRange {
-                start_height: 2,
-                end_height: 3,
-            },
-            payload: BridgeProofPayload::TransparentZk(BridgeTransparentProof {
-                verifier_manifest_hash: [0x22; 32],
-                proof: ProofBox::new("halo2/mock".into(), vec![0xDE, 0xAD, 0xBE, 0xEF]),
-                recursion_depth: Some(2),
-            }),
-        };
+        let transparent = transparent_proof(
+            2,
+            3,
+            [0x22; 32],
+            "halo2/mock",
+            vec![0xDE, 0xAD, 0xBE, 0xEF],
+            Some(2),
+        );
         assert_eq!(transparent.backend_label(), "bridge/halo2/mock");
 
         let native = BridgeProof {
@@ -1801,17 +1817,7 @@ mod tests {
     fn bridge_proof_binding_preserves_commitment_role() {
         let manifest_hash = [0x31; 32];
         let route_hash = [0x41; 32];
-        let transparent = BridgeProof {
-            range: BridgeProofRange {
-                start_height: 1,
-                end_height: 1,
-            },
-            payload: BridgeProofPayload::TransparentZk(BridgeTransparentProof {
-                verifier_manifest_hash: manifest_hash,
-                proof: ProofBox::new("halo2/mock".into(), vec![1]),
-                recursion_depth: None,
-            }),
-        };
+        let transparent = transparent_proof(1, 1, manifest_hash, "halo2/mock", vec![1], None);
         let native = BridgeProof {
             range: BridgeProofRange {
                 start_height: 2,
@@ -2092,16 +2098,7 @@ mod tests {
 
     #[test]
     fn receipt_roundtrip() {
-        let r = BridgeReceipt {
-            lane: LaneId::from(1),
-            direction: b"mint".to_vec(),
-            source_tx: [0x11; 32],
-            dest_tx: Some([0x22; 32]),
-            proof_hash: [0x33; 32],
-            amount: 42_u64.into(),
-            asset_id: b"wBTC#btc".to_vec(),
-            recipient: b"alice@main".to_vec(),
-        };
+        let r = bridge_receipt(Some([0x22; 32]));
         let buf = r.encode();
         let dec = BridgeReceipt::decode_all(&mut &buf[..]).expect("decode");
         assert_eq!(r, dec);
@@ -2141,16 +2138,7 @@ mod tests {
     #[cfg(feature = "json")]
     #[test]
     fn bridge_receipt_json_rejects_unknown_fields() {
-        let receipt = BridgeReceipt {
-            lane: LaneId::from(1),
-            direction: b"mint".to_vec(),
-            source_tx: [0x11; 32],
-            dest_tx: None,
-            proof_hash: [0x33; 32],
-            amount: 42_u64.into(),
-            asset_id: b"wBTC#btc".to_vec(),
-            recipient: b"alice@main".to_vec(),
-        };
+        let receipt = bridge_receipt(None);
         let canonical = norito::json::to_json(&receipt).expect("serialize bridge receipt JSON");
         assert_eq!(
             norito::json::from_json::<BridgeReceipt>(&canonical)
@@ -2309,17 +2297,7 @@ mod tests {
             pinned: bool,
         }
 
-        let proof = BridgeProof {
-            range: BridgeProofRange {
-                start_height: 5,
-                end_height: 6,
-            },
-            payload: BridgeProofPayload::TransparentZk(BridgeTransparentProof {
-                verifier_manifest_hash: [0x51; 32],
-                proof: ProofBox::new("stark/mock".into(), vec![7, 8, 9]),
-                recursion_depth: Some(3),
-            }),
-        };
+        let proof = transparent_proof(5, 6, [0x51; 32], "stark/mock", vec![7, 8, 9], Some(3));
         let canonical = proof.encode();
         assert_eq!(
             BridgeProof::decode_all(&mut canonical.as_slice())
@@ -2361,17 +2339,7 @@ mod tests {
 
     #[test]
     fn bridge_proof_transparent_zk_roundtrip() {
-        let proof = BridgeProof {
-            range: BridgeProofRange {
-                start_height: 8,
-                end_height: 8,
-            },
-            payload: BridgeProofPayload::TransparentZk(BridgeTransparentProof {
-                verifier_manifest_hash: [0x61; 32],
-                proof: ProofBox::new("stark/mock".into(), vec![9, 8, 7, 6]),
-                recursion_depth: Some(1),
-            }),
-        };
+        let proof = transparent_proof(8, 8, [0x61; 32], "stark/mock", vec![9, 8, 7, 6], Some(1));
         let buf = proof.encode();
         let dec = BridgeProof::decode_all(&mut &buf[..]).expect("decode");
         assert_eq!(proof, dec);
@@ -2379,17 +2347,7 @@ mod tests {
 
     #[test]
     fn bridge_proof_record_roundtrip() {
-        let proof = BridgeProof {
-            range: BridgeProofRange {
-                start_height: 3,
-                end_height: 4,
-            },
-            payload: BridgeProofPayload::TransparentZk(BridgeTransparentProof {
-                verifier_manifest_hash: [0x71; 32],
-                proof: ProofBox::new("groth16/mock".into(), vec![1, 2, 3, 4]),
-                recursion_depth: None,
-            }),
-        };
+        let proof = transparent_proof(3, 4, [0x71; 32], "groth16/mock", vec![1, 2, 3, 4], None);
         let record = BridgeProofRecord {
             proof,
             commitment: [0x81; 32],

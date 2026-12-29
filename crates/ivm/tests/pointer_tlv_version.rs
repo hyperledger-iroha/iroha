@@ -1,6 +1,6 @@
 use ivm::{self, Memory, PointerType};
 
-mod common;
+use crate::common;
 
 fn build_tlv_with_version(ty: PointerType, ver: u8, payload: &[u8]) -> Vec<u8> {
     let payload = common::payload_for_type(ty, payload);

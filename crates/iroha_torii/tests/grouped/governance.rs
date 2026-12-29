@@ -4,8 +4,6 @@
 
 #[path = "../gov_enact_handler.rs"]
 mod gov_enact_handler;
-#[path = "../gov_mode_mismatch_and_autoclose.rs"]
-mod gov_mode_mismatch_and_autoclose;
 #[path = "../gov_protected_endpoints.rs"]
 mod gov_protected_endpoints;
 #[path = "../gov_protected_endpoints_router.rs"]

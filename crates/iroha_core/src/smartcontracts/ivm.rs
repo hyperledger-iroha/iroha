@@ -713,19 +713,10 @@ mod tests {
     #[test]
     fn declared_contract_abort_maps_to_manifest_authenticated_rejection() {
         let artifact = ivm::kotodama::compiler::Compiler::new()
-            .compile_source(
-                r#"
-                seiyaku LiquidityPolicy {
-                    error enum LiquidityError {
-                        BelowMinimum = 18,
-                    }
-
-                    kotoage fn reject() authorize("Test") {
-                        require(false, LiquidityError::BelowMinimum);
-                    }
-                }
-                "#,
-            )
+            .compile_source(concat!(
+                include_str!("fixtures/v1/ivm-01.ko"),
+                r#"                "#
+            ))
             .expect("compile contract rejection fixture");
         let mut vm = ivm::IVM::new(u64::MAX);
         vm.load_program(&artifact)

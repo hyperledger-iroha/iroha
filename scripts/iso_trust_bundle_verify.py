@@ -1770,8 +1770,8 @@ def _parse_timestamp(value: Any, label: str) -> dt.datetime:
         raise TrustBundleError(f"{label} must include a timezone")
     if CANONICAL_TIMESTAMP_RE.fullmatch(value) is None or value.endswith("-00:00"):
         raise TrustBundleError(f"{label} must use a canonical ISO 8601 timestamp")
-    parsed_utc = parsed.astimezone(dt.UTC)
-    now = dt.datetime.now(dt.UTC)
+    parsed_utc = parsed.astimezone(dt.timezone.utc)
+    now = dt.datetime.now(dt.timezone.utc)
     if parsed_utc > now + dt.timedelta(minutes=5):
         raise TrustBundleError(f"{label} must not be in the future")
     return parsed_utc
@@ -1925,7 +1925,7 @@ def _source_retrieved_at(source: dict[str, Any]) -> dt.datetime:
 
 def _summary_source_is_stale(source: dict[str, Any], max_source_age_days: int) -> bool:
     retrieved_at = _source_retrieved_at(source)
-    return retrieved_at < dt.datetime.now(dt.UTC) - dt.timedelta(days=max_source_age_days)
+    return retrieved_at < dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=max_source_age_days)
 
 
 def _profile_json_emittable(args: argparse.Namespace, summaries: list[dict[str, Any]]) -> bool:
@@ -2475,7 +2475,7 @@ def run(args: argparse.Namespace) -> int:
     )
     output: dict[str, Any] = {
         "version": TRUST_SUMMARY_VERSION,
-        "verified_at": dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat(),
+        "verified_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
         "ok": ok,
         "verified_bundles": len(summaries),
         "allow_record_only": args.allow_record_only,

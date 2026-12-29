@@ -614,9 +614,7 @@ impl fmt::Display for PrivacyNativeActionErrorV1 {
 
 impl std::error::Error for PrivacyNativeActionErrorV1 {}
 
-/// Complete signed result returned by every native builder.
-pub struct SignedPrivacyActionV1 {
-    signed_transaction: SignedTransaction,
+struct PrivacyActionSummaryV1 {
     protocol_id: PrivacyProtocolIdV1,
     transaction_hash: [u8; 32],
     transaction_intent_digest: [u8; 32],
@@ -626,33 +624,49 @@ pub struct SignedPrivacyActionV1 {
     proof_bytes: u32,
     encoded_proof_envelope_bytes: u32,
     adaptive_signed_transaction_bytes: u32,
+}
+
+fn fmt_privacy_action_summary_v1(
+    formatter: &mut fmt::Formatter<'_>,
+    name: &'static str,
+    summary: &PrivacyActionSummaryV1,
+    versioned_signed_transaction_bytes: Option<u32>,
+) -> fmt::Result {
+    let mut debug = formatter.debug_struct(name);
+    let s = summary;
+    let encoded = &s.encoded_proof_envelope_bytes;
+    let adaptive = &s.adaptive_signed_transaction_bytes;
+    debug
+        .field("protocol_id", &s.protocol_id)
+        .field("transaction_hash", &s.transaction_hash)
+        .field("transaction_intent_digest", &s.transaction_intent_digest)
+        .field("statement_digest", &s.statement_digest)
+        .field("proof_envelope_hash", &s.proof_envelope_hash)
+        .field("statement_bytes", &s.statement_bytes)
+        .field("proof_bytes", &s.proof_bytes)
+        .field("encoded_proof_envelope_bytes", encoded)
+        .field("adaptive_signed_transaction_bytes", adaptive);
+    if let Some(bytes) = versioned_signed_transaction_bytes {
+        debug.field("versioned_signed_transaction_bytes", &bytes);
+    }
+    debug.finish_non_exhaustive()
+}
+
+/// Complete signed result returned by every native builder.
+pub struct SignedPrivacyActionV1 {
+    signed_transaction: SignedTransaction,
+    summary: PrivacyActionSummaryV1,
     versioned_signed_transaction_bytes: u32,
 }
 
 impl fmt::Debug for SignedPrivacyActionV1 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("SignedPrivacyActionV1")
-            .field("protocol_id", &self.protocol_id)
-            .field("transaction_hash", &self.transaction_hash)
-            .field("transaction_intent_digest", &self.transaction_intent_digest)
-            .field("statement_digest", &self.statement_digest)
-            .field("proof_envelope_hash", &self.proof_envelope_hash)
-            .field("statement_bytes", &self.statement_bytes)
-            .field("proof_bytes", &self.proof_bytes)
-            .field(
-                "encoded_proof_envelope_bytes",
-                &self.encoded_proof_envelope_bytes,
-            )
-            .field(
-                "adaptive_signed_transaction_bytes",
-                &self.adaptive_signed_transaction_bytes,
-            )
-            .field(
-                "versioned_signed_transaction_bytes",
-                &self.versioned_signed_transaction_bytes,
-            )
-            .finish_non_exhaustive()
+        fmt_privacy_action_summary_v1(
+            formatter,
+            "SignedPrivacyActionV1",
+            &self.summary,
+            Some(self.versioned_signed_transaction_bytes),
+        )
     }
 }
 
@@ -683,55 +697,55 @@ impl SignedPrivacyActionV1 {
     /// Exact first-release protocol.
     #[must_use]
     pub const fn protocol_id(&self) -> PrivacyProtocolIdV1 {
-        self.protocol_id
+        self.summary.protocol_id
     }
 
     /// Canonical transaction hash.
     #[must_use]
     pub const fn transaction_hash(&self) -> [u8; 32] {
-        self.transaction_hash
+        self.summary.transaction_hash
     }
 
     /// Canonical transaction-intent digest.
     #[must_use]
     pub const fn transaction_intent_digest(&self) -> [u8; 32] {
-        self.transaction_intent_digest
+        self.summary.transaction_intent_digest
     }
 
     /// Canonical typed-statement digest.
     #[must_use]
     pub const fn statement_digest(&self) -> [u8; 32] {
-        self.statement_digest
+        self.summary.statement_digest
     }
 
     /// Hash of the exact encoded proof envelope.
     #[must_use]
     pub const fn proof_envelope_hash(&self) -> [u8; 32] {
-        self.proof_envelope_hash
+        self.summary.proof_envelope_hash
     }
 
     /// Canonical statement byte count.
     #[must_use]
     pub const fn statement_bytes(&self) -> u32 {
-        self.statement_bytes
+        self.summary.statement_bytes
     }
 
     /// Native proof byte count.
     #[must_use]
     pub const fn proof_bytes(&self) -> u32 {
-        self.proof_bytes
+        self.summary.proof_bytes
     }
 
     /// Canonical proof-envelope byte count.
     #[must_use]
     pub const fn encoded_proof_envelope_bytes(&self) -> u32 {
-        self.encoded_proof_envelope_bytes
+        self.summary.encoded_proof_envelope_bytes
     }
 
     /// Adaptive signed-transaction byte count.
     #[must_use]
     pub const fn adaptive_signed_transaction_bytes(&self) -> u32 {
-        self.adaptive_signed_transaction_bytes
+        self.summary.adaptive_signed_transaction_bytes
     }
 
     /// Versioned signed-transaction response byte count.
@@ -743,38 +757,13 @@ impl SignedPrivacyActionV1 {
 
 /// Authenticated public inspection of one signed native action.
 pub struct InspectedPrivacyActionV1 {
-    protocol_id: PrivacyProtocolIdV1,
-    transaction_hash: [u8; 32],
-    transaction_intent_digest: [u8; 32],
-    statement_digest: [u8; 32],
-    proof_envelope_hash: [u8; 32],
-    statement_bytes: u32,
-    proof_bytes: u32,
-    encoded_proof_envelope_bytes: u32,
-    adaptive_signed_transaction_bytes: u32,
+    summary: PrivacyActionSummaryV1,
     statement: PrivacyStatementV1,
 }
 
 impl fmt::Debug for InspectedPrivacyActionV1 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("InspectedPrivacyActionV1")
-            .field("protocol_id", &self.protocol_id)
-            .field("transaction_hash", &self.transaction_hash)
-            .field("transaction_intent_digest", &self.transaction_intent_digest)
-            .field("statement_digest", &self.statement_digest)
-            .field("proof_envelope_hash", &self.proof_envelope_hash)
-            .field("statement_bytes", &self.statement_bytes)
-            .field("proof_bytes", &self.proof_bytes)
-            .field(
-                "encoded_proof_envelope_bytes",
-                &self.encoded_proof_envelope_bytes,
-            )
-            .field(
-                "adaptive_signed_transaction_bytes",
-                &self.adaptive_signed_transaction_bytes,
-            )
-            .finish_non_exhaustive()
+        fmt_privacy_action_summary_v1(formatter, "InspectedPrivacyActionV1", &self.summary, None)
     }
 }
 
@@ -782,7 +771,7 @@ impl InspectedPrivacyActionV1 {
     /// Exact protocol authenticated by signature, intent, statement, and proof shape.
     #[must_use]
     pub const fn protocol_id(&self) -> PrivacyProtocolIdV1 {
-        self.protocol_id
+        self.summary.protocol_id
     }
 
     /// Borrow the authenticated typed public statement.
@@ -794,49 +783,49 @@ impl InspectedPrivacyActionV1 {
     /// Canonical transaction hash.
     #[must_use]
     pub const fn transaction_hash(&self) -> [u8; 32] {
-        self.transaction_hash
+        self.summary.transaction_hash
     }
 
     /// Canonical transaction-intent digest.
     #[must_use]
     pub const fn transaction_intent_digest(&self) -> [u8; 32] {
-        self.transaction_intent_digest
+        self.summary.transaction_intent_digest
     }
 
     /// Canonical typed-statement digest.
     #[must_use]
     pub const fn statement_digest(&self) -> [u8; 32] {
-        self.statement_digest
+        self.summary.statement_digest
     }
 
     /// Hash of the canonical proof envelope.
     #[must_use]
     pub const fn proof_envelope_hash(&self) -> [u8; 32] {
-        self.proof_envelope_hash
+        self.summary.proof_envelope_hash
     }
 
     /// Canonical statement byte count.
     #[must_use]
     pub const fn statement_bytes(&self) -> u32 {
-        self.statement_bytes
+        self.summary.statement_bytes
     }
 
     /// Native proof byte count.
     #[must_use]
     pub const fn proof_bytes(&self) -> u32 {
-        self.proof_bytes
+        self.summary.proof_bytes
     }
 
     /// Canonical envelope byte count.
     #[must_use]
     pub const fn encoded_proof_envelope_bytes(&self) -> u32 {
-        self.encoded_proof_envelope_bytes
+        self.summary.encoded_proof_envelope_bytes
     }
 
     /// Adaptive signed-transaction byte count.
     #[must_use]
     pub const fn adaptive_signed_transaction_bytes(&self) -> u32 {
-        self.adaptive_signed_transaction_bytes
+        self.summary.adaptive_signed_transaction_bytes
     }
 }
 
@@ -1025,16 +1014,18 @@ fn finalize(
     let versioned_signed_transaction_bytes = u32::try_from(versioned.len())
         .map_err(|_| PrivacyNativeActionErrorV1::at("versioned-transaction-length"))?;
     Ok(SignedPrivacyActionV1 {
-        transaction_hash: *signed_transaction.hash().as_ref(),
+        summary: PrivacyActionSummaryV1 {
+            protocol_id: profile.protocol_id,
+            transaction_hash: *signed_transaction.hash().as_ref(),
+            transaction_intent_digest: *intent.as_bytes(),
+            statement_digest: *statement_digest.as_bytes(),
+            proof_envelope_hash,
+            statement_bytes,
+            proof_bytes,
+            encoded_proof_envelope_bytes,
+            adaptive_signed_transaction_bytes,
+        },
         signed_transaction,
-        protocol_id: profile.protocol_id,
-        transaction_intent_digest: *intent.as_bytes(),
-        statement_digest: *statement_digest.as_bytes(),
-        proof_envelope_hash,
-        statement_bytes,
-        proof_bytes,
-        encoded_proof_envelope_bytes,
-        adaptive_signed_transaction_bytes,
         versioned_signed_transaction_bytes,
     })
 }
@@ -1075,15 +1066,7 @@ fn wrap_canonical_signed_transaction_v1(
         ));
     }
     Ok(SignedPrivacyActionV1 {
-        protocol_id: inspected.protocol_id,
-        transaction_hash: inspected.transaction_hash,
-        transaction_intent_digest: inspected.transaction_intent_digest,
-        statement_digest: inspected.statement_digest,
-        proof_envelope_hash: inspected.proof_envelope_hash,
-        statement_bytes: inspected.statement_bytes,
-        proof_bytes: inspected.proof_bytes,
-        encoded_proof_envelope_bytes: inspected.encoded_proof_envelope_bytes,
-        adaptive_signed_transaction_bytes: inspected.adaptive_signed_transaction_bytes,
+        summary: inspected.summary,
         versioned_signed_transaction_bytes: u32::try_from(versioned.len())
             .map_err(|_| PrivacyNativeActionErrorV1::at("versioned-transaction-length"))?,
         signed_transaction,
@@ -2436,21 +2419,23 @@ fn inspect_signed(
     let envelope_encoding = norito::to_bytes(envelope)
         .map_err(|_| PrivacyNativeActionErrorV1::at("inspect-envelope-encoding"))?;
     Ok(InspectedPrivacyActionV1 {
-        protocol_id: expected_protocol,
-        transaction_hash: *signed.hash().as_ref(),
-        transaction_intent_digest: *intent.as_bytes(),
-        statement_digest: *envelope.statement_digest.as_bytes(),
-        proof_envelope_hash: *Hash::new(&envelope_encoding).as_ref(),
-        statement_bytes: u32::try_from(statement_encoding.len())
-            .map_err(|_| PrivacyNativeActionErrorV1::at("inspect-statement-length"))?,
-        proof_bytes: u32::try_from(envelope.proof.bytes().as_bytes().len())
-            .map_err(|_| PrivacyNativeActionErrorV1::at("inspect-proof-length"))?,
-        encoded_proof_envelope_bytes: u32::try_from(envelope_encoding.len())
-            .map_err(|_| PrivacyNativeActionErrorV1::at("inspect-envelope-length"))?,
-        adaptive_signed_transaction_bytes: u32::try_from(
-            norito::codec::encode_adaptive(signed).len(),
-        )
-        .map_err(|_| PrivacyNativeActionErrorV1::at("inspect-transaction-length"))?,
+        summary: PrivacyActionSummaryV1 {
+            protocol_id: expected_protocol,
+            transaction_hash: *signed.hash().as_ref(),
+            transaction_intent_digest: *intent.as_bytes(),
+            statement_digest: *envelope.statement_digest.as_bytes(),
+            proof_envelope_hash: *Hash::new(&envelope_encoding).as_ref(),
+            statement_bytes: u32::try_from(statement_encoding.len())
+                .map_err(|_| PrivacyNativeActionErrorV1::at("inspect-statement-length"))?,
+            proof_bytes: u32::try_from(envelope.proof.bytes().as_bytes().len())
+                .map_err(|_| PrivacyNativeActionErrorV1::at("inspect-proof-length"))?,
+            encoded_proof_envelope_bytes: u32::try_from(envelope_encoding.len())
+                .map_err(|_| PrivacyNativeActionErrorV1::at("inspect-envelope-length"))?,
+            adaptive_signed_transaction_bytes: u32::try_from(
+                norito::codec::encode_adaptive(signed).len(),
+            )
+            .map_err(|_| PrivacyNativeActionErrorV1::at("inspect-transaction-length"))?,
+        },
         statement: envelope.statement.clone(),
     })
 }
@@ -2818,6 +2803,16 @@ mod tests {
         ZkX509CredentialProofBytesV1::try_new(encoded).expect("bounded X509 test proof")
     }
 
+    fn x509_action_request(
+        statement: IrohaZkX509StarkP256StatementV1,
+        encoded_proof: Vec<u8>,
+    ) -> ZkX509IdentityPresentationActionRequestV1 {
+        ZkX509IdentityPresentationActionRequestV1 {
+            statement,
+            proof: bounded_x509_test_proof(encoded_proof),
+        }
+    }
+
     #[test]
     fn retained_capability_table_is_the_exact_reviewed_twelve() {
         let expected = [
@@ -3102,10 +3097,7 @@ mod tests {
         assert_eq!(
             build_signed_zk_x509_identity_presentation_action_v1(
                 context.clone(),
-                ZkX509IdentityPresentationActionRequestV1 {
-                    statement: statement.clone(),
-                    proof: bounded_x509_test_proof(proof.clone()),
-                },
+                x509_action_request(statement.clone(), proof.clone()),
                 genesis,
                 &signing_key(),
             )
@@ -3117,10 +3109,7 @@ mod tests {
             .expect("candidate test fixture passes transaction preflight");
         let signed = build_signed_zk_x509_identity_presentation_action_after_preflight_v1(
             context.clone(),
-            ZkX509IdentityPresentationActionRequestV1 {
-                statement: statement.clone(),
-                proof: bounded_x509_test_proof(proof.clone()),
-            },
+            x509_action_request(statement.clone(), proof.clone()),
             genesis,
             &signing_key(),
             candidate_profile,
@@ -3170,10 +3159,7 @@ mod tests {
         assert_eq!(
             build_signed_zk_x509_identity_presentation_action_after_preflight_v1(
                 context.clone(),
-                ZkX509IdentityPresentationActionRequestV1 {
-                    statement: already_bound,
-                    proof: bounded_x509_test_proof(proof.clone()),
-                },
+                x509_action_request(already_bound, proof.clone()),
                 genesis,
                 &signing_key(),
                 candidate_profile,
@@ -3188,10 +3174,7 @@ mod tests {
         assert_eq!(
             build_signed_zk_x509_identity_presentation_action_after_preflight_v1(
                 context.clone(),
-                ZkX509IdentityPresentationActionRequestV1 {
-                    statement: wrong_wallet,
-                    proof: bounded_x509_test_proof(proof.clone()),
-                },
+                x509_action_request(wrong_wallet, proof.clone()),
                 genesis,
                 &signing_key(),
                 candidate_profile,
@@ -3203,10 +3186,7 @@ mod tests {
         assert_eq!(
             build_signed_zk_x509_identity_presentation_action_v1(
                 context.clone(),
-                ZkX509IdentityPresentationActionRequestV1 {
-                    statement: statement.clone(),
-                    proof: bounded_x509_test_proof(proof.clone()),
-                },
+                x509_action_request(statement.clone(), proof.clone()),
                 genesis,
                 &foreign_signing_key(),
             )
@@ -3225,10 +3205,7 @@ mod tests {
             assert_eq!(
                 build_signed_zk_x509_identity_presentation_action_after_preflight_v1(
                     context.clone(),
-                    ZkX509IdentityPresentationActionRequestV1 {
-                        statement: statement.clone(),
-                        proof: bounded_x509_test_proof(malformed),
-                    },
+                    x509_action_request(statement.clone(), malformed),
                     genesis,
                     &signing_key(),
                     candidate_profile,

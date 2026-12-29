@@ -1,0 +1,20 @@
+{
+              "schema_version": 1,
+              "guest_os": {
+                "guest_os": "DebianSlim",
+                "value": null
+              },
+              "guest_images": {
+                "x86_64": {
+                  "kernel_image_path": "/inrou/x86_64/vmlinux",
+                  "rootfs_image_path": "/inrou/x86_64/rootfs.ext4",
+                  "initrd_image_path": null
+                },
+                "aarch64": {
+                  "kernel_image_path": "/inrou/aarch64/vmlinux",
+                  "rootfs_image_path": "/inrou/aarch64/rootfs.ext4",
+                  "initrd_image_path": null
+                }
+              },
+              "bootstrap_user_data_path": null,
+              "ssh_authorized_keys": ["ssh-ed25519 test-key fixture"]

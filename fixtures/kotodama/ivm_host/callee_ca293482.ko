@@ -1,0 +1,15 @@
+
+seiyaku Callee {
+  state int backlog;
+  state int safe_mode;
+
+  hajimari() {
+    backlog = 0;
+    safe_mode = 0;
+  }
+
+  kotoage fn report(int backlog_value, int safe_mode_value) authorize("AssetOps") {
+    backlog = backlog_value;
+    safe_mode = safe_mode_value;
+  }
+}

@@ -2,6 +2,11 @@
 
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 
+#[path = "../acceleration_test_common.rs"]
+mod acceleration_test_common;
+#[path = "../common.rs"]
+mod common;
+
 #[path = "../control_flow_circuit.rs"]
 mod control_flow_circuit;
 #[path = "../control_flows.rs"]
@@ -46,10 +51,6 @@ mod cuda_sha256;
 mod cuda_source_contract;
 #[path = "../debug_contains.rs"]
 mod debug_contains;
-#[path = "../debug_mul.rs"]
-mod debug_mul;
-#[path = "../debug_submitballot.rs"]
-mod debug_submitballot;
 #[path = "../decoder.rs"]
 mod decoder;
 #[path = "../decoder_alignment.rs"]

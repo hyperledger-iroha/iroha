@@ -12,28 +12,44 @@ name = "iroha_zkp_halo2"
 path = "src/lib.rs"
 
 [dependencies]
-tiny-keccak = { workspace = true }
-thiserror = { workspace = true, default-features = false }
-norito = { workspace = true, default-features = false, features = ["base-codec"] }
+tiny-keccak = { workspace = true, optional = true }
+thiserror = { workspace = true, default-features = false, optional = true }
+norito = { workspace = true, default-features = false, features = ["base-codec"], optional = true }
 iroha_schema = { workspace = true, optional = true }
-halo2curves = { workspace = true }
-hex = { workspace = true, features = ["alloc"] }
+halo2curves = { workspace = true, optional = true }
+hex = { workspace = true, features = ["alloc"], optional = true }
 rayon = { workspace = true, optional = true }
-once_cell = { workspace = true }
-parking_lot = { workspace = true }
-poseidon-primitives = "0.2.0"
+once_cell = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true }
+poseidon-primitives = { version = "0.2.0", optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
 hex-literal = { workspace = true }
 
 [features]
-default = []
-bench = []
+default = ["full"]
+# Canonical protocol helpers used by wire/data-model crates. This deliberately
+# excludes IPA proving, verification, transcript, parameter, and key material.
+protocol-primitives = [
+    "dep:halo2curves",
+    "dep:once_cell",
+    "dep:poseidon-primitives",
+]
+# Preserve the historical complete crate surface for runtime/prover consumers.
+full = [
+    "protocol-primitives",
+    "dep:hex",
+    "dep:norito",
+    "dep:parking_lot",
+    "dep:thiserror",
+    "dep:tiny-keccak",
+]
+bench = ["full"]
 # Mirror Norito derive cfgs so the derive macro can see destination-crate features
-schema-structural = ["dep:iroha_schema", "norito/schema-structural"]
-parallel = ["dep:rayon"]
-goldilocks_backend = []
+schema-structural = ["full", "dep:iroha_schema", "norito/schema-structural"]
+parallel = ["full", "dep:rayon"]
+goldilocks_backend = ["full"]
 
 [[bench]]
 name = "bench_ipa"

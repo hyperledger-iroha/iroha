@@ -643,6 +643,71 @@ mod tests {
         checked_keypair().public_key().clone()
     }
 
+    fn config_update(level: Level) -> ConfigUpdateDTO {
+        ConfigUpdateDTO {
+            logger: LoggerDTO {
+                level,
+                filter: None,
+            },
+            network_acl: None,
+            network: None,
+            soranet_handshake: None,
+            transport: None,
+            compute_pricing: None,
+        }
+    }
+
+    fn handshake_update() -> SoranetHandshakeUpdate {
+        SoranetHandshakeUpdate {
+            descriptor_commit_hex: None,
+            client_capabilities_hex: None,
+            relay_capabilities_hex: None,
+            kem_id: None,
+            sig_id: None,
+            resume_hash_hex: None,
+            pow: None,
+        }
+    }
+
+    fn pow_update() -> SoranetHandshakePowUpdate {
+        SoranetHandshakePowUpdate {
+            required: None,
+            difficulty: None,
+            max_future_skew_secs: None,
+            min_ticket_ttl_secs: None,
+            ticket_ttl_secs: None,
+            signed_ticket_public_key_hex: None,
+            puzzle: None,
+        }
+    }
+
+    fn actor_fixture() -> (
+        Actor,
+        watch::Receiver<LoggerConfig>,
+        watch::Receiver<NetworkAcl>,
+        watch::Receiver<ActualSoranetHandshake>,
+    ) {
+        let config = test_config();
+        let (logger_update, logger_rx) = watch::channel(config.logger.clone());
+        let (network_acl_update, network_acl_rx) =
+            watch::channel(Actor::snapshot_network_acl(&config));
+        let (soranet_handshake_update, handshake_rx) =
+            watch::channel(config.network.soranet_handshake.clone());
+        let (_, handle) = mpsc::channel(DEFAULT_CHANNEL_SIZE);
+        (
+            Actor {
+                handle,
+                state: config,
+                logger_update,
+                network_acl_update,
+                soranet_handshake_update,
+            },
+            logger_rx,
+            network_acl_rx,
+            handshake_rx,
+        )
+    }
+
     #[test]
     fn checked_keypair_preserves_default_algorithm() {
         assert_eq!(checked_keypair().algorithm(), Algorithm::default());
@@ -1827,19 +1892,11 @@ mod tests {
             .await
             .expect_err("Watcher should not be active initially");
 
-        kiso.update_with_dto(ConfigUpdateDTO {
-            logger: LoggerDTO {
-                level: NEW_LOG_LEVEL,
-                filter: Some("trace,trace,trace".parse().unwrap()),
-            },
-            network_acl: None,
-            network: None,
-            soranet_handshake: None,
-            transport: None,
-            compute_pricing: None,
-        })
-        .await
-        .expect("Update should work fine");
+        let mut update = config_update(NEW_LOG_LEVEL);
+        update.logger.filter = Some("trace,trace,trace".parse().unwrap());
+        kiso.update_with_dto(update)
+            .await
+            .expect("Update should work fine");
 
         let () = tokio::time::timeout(Duration::from_millis(WATCH_LAG_MILLIS), recv.changed())
             .await
@@ -1873,19 +1930,9 @@ mod tests {
         let expected_gas = config.confidential.gas;
         let (kiso, _) = KisoHandle::start(config);
 
-        kiso.update_with_dto(ConfigUpdateDTO {
-            logger: LoggerDTO {
-                level: iroha_logger::Level::DEBUG,
-                filter: None,
-            },
-            network_acl: None,
-            network: None,
-            soranet_handshake: None,
-            transport: None,
-            compute_pricing: None,
-        })
-        .await
-        .expect("update should succeed");
+        kiso.update_with_dto(config_update(Level::DEBUG))
+            .await
+            .expect("update should succeed");
 
         let dto = kiso.get_dto().await.expect("fetch updated dto");
         assert_eq!(dto.confidential_gas.proof_base, expected_gas.proof_base);
@@ -1949,10 +1996,6 @@ mod tests {
 
         let replacement_key = checked_public_key();
         kiso.update_with_dto(ConfigUpdateDTO {
-            logger: LoggerDTO {
-                level: Level::INFO,
-                filter: None,
-            },
             network_acl: Some(NetworkAcl {
                 allowlist_only: Some(false),
                 allow_keys: Some(vec![replacement_key.clone()]),
@@ -1960,10 +2003,7 @@ mod tests {
                 allow_cidrs: None,
                 deny_cidrs: None,
             }),
-            network: None,
-            soranet_handshake: None,
-            transport: None,
-            compute_pricing: None,
+            ..config_update(Level::INFO)
         })
         .await
         .expect("update should succeed");
@@ -1983,10 +2023,6 @@ mod tests {
         assert_eq!(updated.deny_cidrs.clone().unwrap(), initial_deny_cidrs);
 
         kiso.update_with_dto(ConfigUpdateDTO {
-            logger: LoggerDTO {
-                level: Level::INFO,
-                filter: None,
-            },
             network_acl: Some(NetworkAcl {
                 allowlist_only: None,
                 allow_keys: Some(Vec::new()),
@@ -1994,10 +2030,7 @@ mod tests {
                 allow_cidrs: Some(Vec::new()),
                 deny_cidrs: Some(Vec::new()),
             }),
-            network: None,
-            soranet_handshake: None,
-            transport: None,
-            compute_pricing: None,
+            ..config_update(Level::INFO)
         })
         .await
         .expect("clearing update should succeed");
@@ -2031,16 +2064,8 @@ mod tests {
             .expect("subscribe handshake watcher");
 
         kiso.update_with_dto(ConfigUpdateDTO {
-            logger: LoggerDTO {
-                level: Level::INFO,
-                filter: None,
-            },
-            network_acl: None,
-            network: None,
             soranet_handshake: Some(SoranetHandshakeUpdate {
                 descriptor_commit_hex: Some(descriptor_hex.clone()),
-                client_capabilities_hex: None,
-                relay_capabilities_hex: None,
                 kem_id: Some(3),
                 sig_id: Some(7),
                 resume_hash_hex: Some(ResumeHashDirective::Set(resume_hex.clone())),
@@ -2058,9 +2083,9 @@ mod tests {
                         lanes: Some(2),
                     }),
                 }),
+                ..handshake_update()
             }),
-            transport: None,
-            compute_pricing: None,
+            ..config_update(Level::INFO)
         })
         .await
         .expect("handshake update should succeed");
@@ -2110,23 +2135,11 @@ mod tests {
 
         // Clear resume hash without touching other fields.
         kiso.update_with_dto(ConfigUpdateDTO {
-            logger: LoggerDTO {
-                level: Level::INFO,
-                filter: None,
-            },
-            network_acl: None,
-            network: None,
             soranet_handshake: Some(SoranetHandshakeUpdate {
-                descriptor_commit_hex: None,
-                client_capabilities_hex: None,
-                relay_capabilities_hex: None,
-                kem_id: None,
-                sig_id: None,
                 resume_hash_hex: Some(ResumeHashDirective::Clear),
-                pow: None,
+                ..handshake_update()
             }),
-            transport: None,
-            compute_pricing: None,
+            ..config_update(Level::INFO)
         })
         .await
         .expect("resume hash clear should succeed");
@@ -2145,31 +2158,14 @@ mod tests {
 
         let err = kiso
             .update_with_dto(ConfigUpdateDTO {
-                logger: LoggerDTO {
-                    level: Level::INFO,
-                    filter: None,
-                },
-                network_acl: None,
-                network: None,
                 soranet_handshake: Some(SoranetHandshakeUpdate {
-                    descriptor_commit_hex: None,
-                    client_capabilities_hex: None,
-                    relay_capabilities_hex: None,
-                    kem_id: None,
-                    sig_id: None,
-                    resume_hash_hex: None,
                     pow: Some(SoranetHandshakePowUpdate {
                         required: Some(false),
-                        difficulty: None,
-                        max_future_skew_secs: None,
-                        min_ticket_ttl_secs: None,
-                        ticket_ttl_secs: None,
-                        signed_ticket_public_key_hex: None,
-                        puzzle: None,
+                        ..pow_update()
                     }),
+                    ..handshake_update()
                 }),
-                transport: None,
-                compute_pricing: None,
+                ..config_update(Level::INFO)
             })
             .await
             .expect_err("PoW disable should be rejected");
@@ -2180,36 +2176,19 @@ mod tests {
 
         let err = kiso
             .update_with_dto(ConfigUpdateDTO {
-                logger: LoggerDTO {
-                    level: Level::INFO,
-                    filter: None,
-                },
-                network_acl: None,
-                network: None,
                 soranet_handshake: Some(SoranetHandshakeUpdate {
-                    descriptor_commit_hex: None,
-                    client_capabilities_hex: None,
-                    relay_capabilities_hex: None,
-                    kem_id: None,
-                    sig_id: None,
-                    resume_hash_hex: None,
                     pow: Some(SoranetHandshakePowUpdate {
-                        required: None,
-                        difficulty: None,
-                        max_future_skew_secs: None,
-                        min_ticket_ttl_secs: None,
-                        ticket_ttl_secs: None,
-                        signed_ticket_public_key_hex: None,
                         puzzle: Some(SoranetHandshakePuzzleUpdate {
                             enabled: Some(false),
                             memory_kib: None,
                             time_cost: None,
                             lanes: None,
                         }),
+                        ..pow_update()
                     }),
+                    ..handshake_update()
                 }),
-                transport: None,
-                compute_pricing: None,
+                ..config_update(Level::INFO)
             })
             .await
             .expect_err("puzzle disable should be rejected");
@@ -2236,34 +2215,22 @@ mod tests {
             max_future_skew_secs: Some(30),
             min_ticket_ttl_secs: Some(15),
             ticket_ttl_secs: Some(45),
-            signed_ticket_public_key_hex: None,
             puzzle: Some(SoranetHandshakePuzzleUpdate {
                 enabled: Some(true),
                 memory_kib: Some(32 * 1024),
                 time_cost: Some(1),
                 lanes: Some(2),
             }),
+            ..pow_update()
         };
 
         // Apply the update before any watchers are subscribed.
         kiso.update_with_dto(ConfigUpdateDTO {
-            logger: LoggerDTO {
-                level: Level::INFO,
-                filter: None,
-            },
-            network_acl: None,
-            network: None,
             soranet_handshake: Some(SoranetHandshakeUpdate {
-                descriptor_commit_hex: None,
-                client_capabilities_hex: None,
-                relay_capabilities_hex: None,
-                kem_id: None,
-                sig_id: None,
-                resume_hash_hex: None,
                 pow: Some(updated_pow),
+                ..handshake_update()
             }),
-            transport: None,
-            compute_pricing: None,
+            ..config_update(Level::INFO)
         })
         .await
         .expect("handshake update should succeed without subscribers");
@@ -2286,19 +2253,12 @@ mod tests {
 
         let err = kiso
             .update_with_dto(ConfigUpdateDTO {
-                logger: LoggerDTO {
-                    level: Level::INFO,
-                    filter: None,
-                },
-                network_acl: None,
                 network: Some(NetworkUpdate {
                     lane_profile: None,
                     require_sm_handshake_match: Some(false),
                     require_sm_openssl_preview_match: Some(false),
                 }),
-                soranet_handshake: None,
-                transport: None,
-                compute_pricing: None,
+                ..config_update(Level::INFO)
             })
             .await
             .expect_err("SM policy relaxation should be rejected");
@@ -2310,19 +2270,12 @@ mod tests {
 
         let err = kiso
             .update_with_dto(ConfigUpdateDTO {
-                logger: LoggerDTO {
-                    level: Level::INFO,
-                    filter: None,
-                },
-                network_acl: None,
                 network: Some(NetworkUpdate {
                     lane_profile: None,
                     require_sm_handshake_match: None,
                     require_sm_openssl_preview_match: Some(false),
                 }),
-                soranet_handshake: None,
-                transport: None,
-                compute_pricing: None,
+                ..config_update(Level::INFO)
             })
             .await
             .expect_err("SM OpenSSL preview relaxation should be rejected");
@@ -2339,18 +2292,7 @@ mod tests {
 
     #[test]
     fn config_update_is_atomic_on_handshake_error() {
-        let config = test_config();
-        let (logger_tx, logger_rx) = watch::channel(config.logger.clone());
-        let (network_acl_tx, network_acl_rx) = watch::channel(Actor::snapshot_network_acl(&config));
-        let (handshake_tx, handshake_rx) = watch::channel(config.network.soranet_handshake.clone());
-        let (_, handle_rx) = mpsc::channel(DEFAULT_CHANNEL_SIZE);
-        let mut actor = Actor {
-            handle: handle_rx,
-            state: config,
-            logger_update: logger_tx,
-            network_acl_update: network_acl_tx,
-            soranet_handshake_update: handshake_tx,
-        };
+        let (mut actor, logger_rx, network_acl_rx, handshake_rx) = actor_fixture();
 
         let initial_logger_level = actor.state.logger.level;
         let initial_allowlist_only = actor.state.network.allowlist_only;
@@ -2371,10 +2313,6 @@ mod tests {
         let replacement_key = checked_public_key();
         let err = actor
             .apply_config_update(ConfigUpdateDTO {
-                logger: LoggerDTO {
-                    level: Level::DEBUG,
-                    filter: None,
-                },
                 network_acl: Some(NetworkAcl {
                     allowlist_only: Some(!initial_allowlist_only),
                     allow_keys: Some(vec![replacement_key]),
@@ -2382,18 +2320,14 @@ mod tests {
                     allow_cidrs: None,
                     deny_cidrs: None,
                 }),
-                network: None,
                 soranet_handshake: Some(SoranetHandshakeUpdate {
                     descriptor_commit_hex: Some("0102".to_string()),
                     client_capabilities_hex: Some("zz".to_string()),
-                    relay_capabilities_hex: None,
                     kem_id: Some(initial_kem_id.saturating_add(1)),
                     sig_id: Some(initial_sig_id.saturating_add(1)),
-                    resume_hash_hex: None,
-                    pow: None,
+                    ..handshake_update()
                 }),
-                transport: None,
-                compute_pricing: None,
+                ..config_update(Level::DEBUG)
             })
             .expect_err("handshake validation should fail");
         assert!(
@@ -2446,18 +2380,7 @@ mod tests {
 
     #[test]
     fn config_update_is_atomic_on_transport_error() {
-        let config = test_config();
-        let (logger_tx, logger_rx) = watch::channel(config.logger.clone());
-        let (network_acl_tx, network_acl_rx) = watch::channel(Actor::snapshot_network_acl(&config));
-        let (handshake_tx, handshake_rx) = watch::channel(config.network.soranet_handshake.clone());
-        let (_, handle_rx) = mpsc::channel(DEFAULT_CHANNEL_SIZE);
-        let mut actor = Actor {
-            handle: handle_rx,
-            state: config,
-            logger_update: logger_tx,
-            network_acl_update: network_acl_tx,
-            soranet_handshake_update: handshake_tx,
-        };
+        let (mut actor, logger_rx, network_acl_rx, handshake_rx) = actor_fixture();
 
         let initial_logger_level = actor.state.logger.level;
         let initial_allowlist_only = actor.state.network.allowlist_only;
@@ -2475,10 +2398,6 @@ mod tests {
 
         let err = actor
             .apply_config_update(ConfigUpdateDTO {
-                logger: LoggerDTO {
-                    level: Level::WARN,
-                    filter: None,
-                },
                 network_acl: Some(NetworkAcl {
                     allowlist_only: Some(!initial_allowlist_only),
                     allow_keys: Some(vec![checked_public_key()]),
@@ -2486,8 +2405,6 @@ mod tests {
                     allow_cidrs: None,
                     deny_cidrs: None,
                 }),
-                network: None,
-                soranet_handshake: None,
                 transport: Some(TransportUpdate {
                     norito_rpc: Some(iroha_config::client_api::NoritoRpcUpdate {
                         enabled: Some(!initial_transport_enabled),
@@ -2496,7 +2413,7 @@ mod tests {
                         stage: Some("not-a-stage".to_string()),
                     }),
                 }),
-                compute_pricing: None,
+                ..config_update(Level::WARN)
             })
             .expect_err("transport validation should fail");
         assert!(
@@ -2539,18 +2456,7 @@ mod tests {
 
     #[test]
     fn compute_pricing_updates_enforce_delta_bounds() {
-        let config = test_config();
-        let (logger_tx, _) = watch::channel(config.logger.clone());
-        let (network_acl_tx, _) = watch::channel(Actor::snapshot_network_acl(&config));
-        let (handshake_tx, _) = watch::channel(config.network.soranet_handshake.clone());
-        let (_, handle_rx) = mpsc::channel(DEFAULT_CHANNEL_SIZE);
-        let mut actor = Actor {
-            handle: handle_rx,
-            state: config,
-            logger_update: logger_tx,
-            network_acl_update: network_acl_tx,
-            soranet_handshake_update: handshake_tx,
-        };
+        let (mut actor, ..) = actor_fixture();
 
         let family = defaults::compute::default_price_family();
         let mut invalid = actor
@@ -2565,18 +2471,11 @@ mod tests {
 
         let err = actor
             .apply_config_update(ConfigUpdateDTO {
-                logger: LoggerDTO {
-                    level: Level::INFO,
-                    filter: None,
-                },
-                network_acl: None,
-                network: None,
-                soranet_handshake: None,
-                transport: None,
                 compute_pricing: Some(ComputePricingUpdate {
                     price_families: [(family.clone(), invalid)].into_iter().collect(),
                     default_price_family: None,
                 }),
+                ..config_update(Level::INFO)
             })
             .expect_err("delta beyond bounds should be rejected");
         assert!(matches!(err, Error::Validation(msg) if msg.contains("delta")));
@@ -2597,18 +2496,11 @@ mod tests {
 
         actor
             .apply_config_update(ConfigUpdateDTO {
-                logger: LoggerDTO {
-                    level: Level::INFO,
-                    filter: None,
-                },
-                network_acl: None,
-                network: None,
-                soranet_handshake: None,
-                transport: None,
                 compute_pricing: Some(ComputePricingUpdate {
                     price_families: [(family.clone(), ok.clone())].into_iter().collect(),
                     default_price_family: None,
                 }),
+                ..config_update(Level::INFO)
             })
             .expect("delta within bounds should apply");
         assert_eq!(actor.state.compute.price_families.get(&family), Some(&ok));

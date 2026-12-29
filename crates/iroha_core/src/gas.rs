@@ -524,18 +524,41 @@ pub fn confidential_gas_cost(instr: &InstructionBox) -> u64 {
 #[cfg(test)]
 mod tests {
     use iroha_config::parameters::actual as cfg;
-    use iroha_data_model::prelude::*;
+    use iroha_data_model::{prelude::*, proof::VerifyingKeyId};
     use iroha_primitives::json::Json;
     use iroha_test_samples::gen_account_in;
 
     use super::*;
     use crate::{
-        kura::Kura, query::store::LiveQueryStore, state::State,
-        zk::test_utils::halo2_fixture_envelope,
+        kura::Kura,
+        query::store::LiveQueryStore,
+        state::State,
+        zk::test_utils::{FixtureEnvelope, halo2_fixture_envelope},
     };
 
     fn sample_account() -> AccountId {
         gen_account_in("wonderland").0
+    }
+
+    fn shield_asset_definition() -> AssetDefinitionId {
+        iroha_data_model::asset::AssetDefinitionId::new(
+            DomainId::try_new("domain", "universal").unwrap(),
+            "shield".parse().unwrap(),
+        )
+    }
+
+    fn proof_gas_fixture(
+        circuit_id: &'static str,
+        verifying_key_name: &'static str,
+    ) -> (FixtureEnvelope, ProofAttachment) {
+        let fixture = halo2_fixture_envelope(circuit_id, [0u8; 32]);
+        let proof_box = fixture.proof_box("halo2/ipa");
+        let attachment = ProofAttachment::new_ref(
+            proof_box.backend.clone(),
+            proof_box,
+            VerifyingKeyId::new("halo2/ipa", verifying_key_name),
+        );
+        (fixture, attachment)
     }
 
     #[test]
@@ -708,17 +731,12 @@ mod tests {
     #[test]
     fn shield_gas_charges_commitment() {
         let _gas_lock = super::lock_confidential_gas_for_tests();
-        use iroha_data_model::{
-            confidential::ConfidentialEncryptedPayload, isi::zk::Shield, prelude::AssetDefinitionId,
-        };
+        use iroha_data_model::{confidential::ConfidentialEncryptedPayload, isi::zk::Shield};
         use iroha_test_samples::ALICE_ID;
 
         crate::test_alias::ensure();
         super::configure_confidential_gas(super::ConfidentialGasSchedule::default());
-        let asset: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("domain", "universal").unwrap(),
-            "shield".parse().unwrap(),
-        );
+        let asset = shield_asset_definition();
         let account = ALICE_ID.clone();
         let shield = Shield::new(
             asset,
@@ -736,17 +754,11 @@ mod tests {
     #[test]
     fn verify_proof_gas_matches_schedule() {
         let _gas_lock = super::lock_confidential_gas_for_tests();
-        use iroha_data_model::{isi::zk::VerifyProof, proof::VerifyingKeyId};
+        use iroha_data_model::isi::zk::VerifyProof;
 
         let schedule = super::ConfidentialGasSchedule::default();
         super::configure_confidential_gas(schedule);
-        let fixture = halo2_fixture_envelope("halo2/ipa:gas-meter", [0u8; 32]);
-        let proof_box = fixture.proof_box("halo2/ipa");
-        let attachment = ProofAttachment::new_ref(
-            proof_box.backend.clone(),
-            proof_box,
-            VerifyingKeyId::new("halo2/ipa", "vk-gas"),
-        );
+        let (fixture, attachment) = proof_gas_fixture("halo2/ipa:gas-meter", "vk-gas");
         let proof_bytes = attachment.proof.bytes.len() as u64;
         let public_inputs = (fixture.public_inputs.len() / super::FIELD_ELEMENT_BYTES) as u64;
         let instruction: InstructionBox = VerifyProof::new(attachment).into();
@@ -761,8 +773,6 @@ mod tests {
 
     #[test]
     fn proof_public_input_gas_rejects_alternate_norito_layout() {
-        use iroha_data_model::proof::VerifyingKeyId;
-
         let fixture = halo2_fixture_envelope("halo2/ipa:canonical-gas-meter", [0u8; 32]);
         let envelope = norito::decode_canonical::<OpenVerifyEnvelope>(&fixture.proof_bytes)
             .expect("fixture proof envelope is canonical");
@@ -805,25 +815,14 @@ mod tests {
     #[test]
     fn zk_transfer_gas_accounts_for_nullifiers_and_commitments() {
         let _gas_lock = super::lock_confidential_gas_for_tests();
-        use iroha_data_model::{
-            isi::zk::ZkTransfer, prelude::AssetDefinitionId, proof::VerifyingKeyId,
-        };
+        use iroha_data_model::isi::zk::ZkTransfer;
 
         let schedule = super::ConfidentialGasSchedule::default();
         super::configure_confidential_gas(schedule);
-        let fixture = halo2_fixture_envelope("halo2/ipa:transfer-gas", [0u8; 32]);
-        let proof_box = fixture.proof_box("halo2/ipa");
-        let attachment = ProofAttachment::new_ref(
-            proof_box.backend.clone(),
-            proof_box,
-            VerifyingKeyId::new("halo2/ipa", "vk-transfer"),
-        );
+        let (fixture, attachment) = proof_gas_fixture("halo2/ipa:transfer-gas", "vk-transfer");
         let proof_bytes = attachment.proof.bytes.len() as u64;
         let public_inputs = (fixture.public_inputs.len() / super::FIELD_ELEMENT_BYTES) as u64;
-        let asset: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("domain", "universal").unwrap(),
-            "shield".parse().unwrap(),
-        );
+        let asset = shield_asset_definition();
         let transfer = ZkTransfer::new(
             asset,
             vec![[0xAA; 32], [0xBB; 32]],
@@ -855,22 +854,12 @@ mod tests {
                 },
                 zk::ZkTransfer,
             },
-            prelude::AssetDefinitionId,
-            proof::VerifyingKeyId,
         };
 
         super::configure_confidential_gas(super::ConfidentialGasSchedule::default());
-        let fixture = halo2_fixture_envelope("halo2/ipa:anonymous-escrow-gas", [0u8; 32]);
-        let proof_box = fixture.proof_box("halo2/ipa");
-        let attachment = ProofAttachment::new_ref(
-            proof_box.backend.clone(),
-            proof_box,
-            VerifyingKeyId::new("halo2/ipa", "vk-anonymous-escrow"),
-        );
-        let asset: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("domain", "universal").unwrap(),
-            "shield".parse().unwrap(),
-        );
+        let (_fixture, attachment) =
+            proof_gas_fixture("halo2/ipa:anonymous-escrow-gas", "vk-anonymous-escrow");
+        let asset = shield_asset_definition();
         let root_hint = Some([0xFE; 32]);
 
         let assert_same_as_transfer =
@@ -957,10 +946,7 @@ mod tests {
     #[test]
     fn state_configured_gas_schedule_updates_metering() {
         let _gas_lock = super::lock_confidential_gas_for_tests();
-        use iroha_data_model::{
-            isi::zk::{VerifyProof, ZkTransfer},
-            proof::VerifyingKeyId,
-        };
+        use iroha_data_model::isi::zk::{VerifyProof, ZkTransfer};
 
         configure_confidential_gas(ConfidentialGasSchedule::default());
 
@@ -981,13 +967,7 @@ mod tests {
             .set_zk(zk_cfg.clone())
             .expect("empty SCCP outbox accepts gas test configuration");
 
-        let fixture = halo2_fixture_envelope("halo2/ipa:transfer-gas", [0u8; 32]);
-        let proof_box = fixture.proof_box("halo2/ipa");
-        let attachment = iroha_data_model::proof::ProofAttachment::new_ref(
-            proof_box.backend.clone(),
-            proof_box,
-            VerifyingKeyId::new("halo2/ipa", "vk-config-gas"),
-        );
+        let (_fixture, attachment) = proof_gas_fixture("halo2/ipa:transfer-gas", "vk-config-gas");
         let proof_bytes = attachment.proof.bytes.len() as u64;
         let public_inputs =
             halo2_public_input_count(&attachment).expect("fixture exposes halo2 public inputs");
@@ -1021,10 +1001,7 @@ mod tests {
             + zk_cfg.gas.per_proof_byte.saturating_mul(proof_bytes);
         assert_eq!(verify_gas, expected_verify);
 
-        let asset: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("domain", "universal").unwrap(),
-            "shield".parse().unwrap(),
-        );
+        let asset = shield_asset_definition();
         let nullifiers = vec![[0xAA; 32], [0xBB; 32]];
         let commitments = vec![[0xCC; 32], [0xDD; 32]];
         let transfer_instr: InstructionBox = ZkTransfer::new(

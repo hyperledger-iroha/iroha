@@ -1,0 +1,16 @@
+
+seiyaku CompilerFixture {
+
+fn main() {
+  let _bytes = crypto::zk::build_unshield(
+    asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"),
+    destination: context::authority(),
+    amount: 1,
+    inputs: b"00",
+    backend: "halo2",
+    proof: 1,
+    verification_key: b"vk",
+  );
+}
+
+}

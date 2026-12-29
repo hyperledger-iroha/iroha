@@ -1,6 +1,6 @@
-use ivm::{IVM, encoding};
-mod common;
+use crate::common;
 use common::assemble_zk;
+use ivm::{IVM, encoding};
 
 #[test]
 fn test_register_trace_length() {

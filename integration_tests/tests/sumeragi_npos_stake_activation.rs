@@ -409,6 +409,55 @@ fn stake_genesis_post_topology_transactions(
     vec![bootstrap_tx, validator_tx]
 }
 
+fn stake_network_builder(profile: StakeActivationProfile) -> NetworkBuilder {
+    let gas_account = ALICE_ID.to_string();
+    let mut npos = SumeragiNposParameters::default();
+    npos.epoch_length_blocks = EPOCH_LEN;
+    npos.vrf_commit_window_blocks = 2;
+    npos.vrf_reveal_window_blocks = 4;
+    npos.min_self_bond = MIN_SELF_BOND.into();
+    npos.finality_margin_blocks = FINALITY_MARGIN;
+    if matches!(profile, StakeActivationProfile::EntityCorrelationCap) {
+        npos.max_entity_correlation_pct = 50;
+    }
+    NetworkBuilder::new()
+        .with_min_peers(4)
+        .with_auto_populated_trusted_peers()
+        .with_npos_consensus()
+        .with_genesis_instruction(SetParameter::new(Parameter::Custom(
+            npos.into_custom_parameter(),
+        )))
+        .with_config_layer(move |layer| {
+            layer
+                .write(["nexus", "enabled"], true)
+                .write(
+                    ["nexus", "fees", "fee_asset_id"],
+                    nexus_fee_asset_id_literal(),
+                )
+                .write(
+                    ["nexus", "staking", "stake_asset_id"],
+                    stake_asset_id_literal(),
+                )
+                .write(
+                    ["nexus", "staking", "stake_escrow_account_id"],
+                    gas_account.clone(),
+                )
+                .write(
+                    ["nexus", "staking", "slash_sink_account_id"],
+                    gas_account.clone(),
+                );
+        })
+        .without_npos_genesis_bootstrap()
+        .with_genesis_block(move |topology, topology_entries| {
+            genesis_factory_with_post_topology(
+                Vec::new(),
+                stake_genesis_post_topology_transactions(topology.as_ref(), profile),
+                topology,
+                topology_entries,
+            )
+        })
+}
+
 async fn advance_to_height(
     network: &sandbox::SerializedNetwork,
     client: &Client,
@@ -620,54 +669,7 @@ fn should_submit_height_progress_tick(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn npos_election_filters_stake_and_applies_after_margin() -> eyre::Result<()> {
     init_instruction_registry();
-    let gas_account_str = ALICE_ID.to_string();
-    let mut npos = SumeragiNposParameters::default();
-    npos.epoch_length_blocks = EPOCH_LEN;
-    npos.vrf_commit_window_blocks = 2;
-    npos.vrf_reveal_window_blocks = 4;
-    npos.min_self_bond = MIN_SELF_BOND.into();
-    npos.finality_margin_blocks = FINALITY_MARGIN;
-
-    let builder = NetworkBuilder::new()
-        .with_min_peers(4)
-        .with_auto_populated_trusted_peers()
-        .with_npos_consensus()
-        .with_genesis_instruction(SetParameter::new(Parameter::Custom(
-            npos.into_custom_parameter(),
-        )))
-        .with_config_layer(|layer| {
-            layer
-                .write(["nexus", "enabled"], true)
-                .write(
-                    ["nexus", "fees", "fee_asset_id"],
-                    nexus_fee_asset_id_literal(),
-                )
-                .write(
-                    ["nexus", "staking", "stake_asset_id"],
-                    stake_asset_id_literal(),
-                )
-                .write(
-                    ["nexus", "staking", "stake_escrow_account_id"],
-                    gas_account_str.clone(),
-                )
-                .write(
-                    ["nexus", "staking", "slash_sink_account_id"],
-                    gas_account_str.clone(),
-                );
-        })
-        .without_npos_genesis_bootstrap()
-        .with_genesis_block(|topology, topology_entries| {
-            let post_topology = stake_genesis_post_topology_transactions(
-                topology.as_ref(),
-                StakeActivationProfile::MinStakeFilter,
-            );
-            genesis_factory_with_post_topology(
-                Vec::new(),
-                post_topology,
-                topology,
-                topology_entries,
-            )
-        });
+    let builder = stake_network_builder(StakeActivationProfile::MinStakeFilter);
 
     let Some(network) = sandbox::start_network_async_or_skip(
         builder,
@@ -794,55 +796,7 @@ async fn collector_peer_ids(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn npos_entity_correlation_limits_validator_set() -> eyre::Result<()> {
     init_instruction_registry();
-    let gas_account_str = ALICE_ID.to_string();
-    let mut npos = SumeragiNposParameters::default();
-    npos.epoch_length_blocks = EPOCH_LEN;
-    npos.vrf_commit_window_blocks = 2;
-    npos.vrf_reveal_window_blocks = 4;
-    npos.min_self_bond = MIN_SELF_BOND.into();
-    npos.max_entity_correlation_pct = 50;
-    npos.finality_margin_blocks = FINALITY_MARGIN;
-
-    let builder = NetworkBuilder::new()
-        .with_min_peers(4)
-        .with_auto_populated_trusted_peers()
-        .with_npos_consensus()
-        .with_genesis_instruction(SetParameter::new(Parameter::Custom(
-            npos.into_custom_parameter(),
-        )))
-        .with_config_layer(|layer| {
-            layer
-                .write(["nexus", "enabled"], true)
-                .write(
-                    ["nexus", "fees", "fee_asset_id"],
-                    nexus_fee_asset_id_literal(),
-                )
-                .write(
-                    ["nexus", "staking", "stake_asset_id"],
-                    stake_asset_id_literal(),
-                )
-                .write(
-                    ["nexus", "staking", "stake_escrow_account_id"],
-                    gas_account_str.clone(),
-                )
-                .write(
-                    ["nexus", "staking", "slash_sink_account_id"],
-                    gas_account_str.clone(),
-                );
-        })
-        .without_npos_genesis_bootstrap()
-        .with_genesis_block(|topology, topology_entries| {
-            let post_topology = stake_genesis_post_topology_transactions(
-                topology.as_ref(),
-                StakeActivationProfile::EntityCorrelationCap,
-            );
-            genesis_factory_with_post_topology(
-                Vec::new(),
-                post_topology,
-                topology,
-                topology_entries,
-            )
-        });
+    let builder = stake_network_builder(StakeActivationProfile::EntityCorrelationCap);
 
     let Some(network) = sandbox::start_network_async_or_skip(
         builder,

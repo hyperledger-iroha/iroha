@@ -3,6 +3,7 @@
 use manyhow::{Emitter, emit, manyhow};
 use proc_macro2::TokenStream;
 
+#[path = "../../iroha_derive_primitives/src/emitter_ext.rs"]
 mod emitter_ext;
 use crate::emitter_ext::EmitterExt;
 mod entrypoint;

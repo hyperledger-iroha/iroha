@@ -1,9 +1,13 @@
 //! Shared helper utilities for procedural macro crates.
 
 pub mod emitter;
+mod emitter_ext;
+#[cfg(test)]
+mod emitter_ext_tests;
 pub mod repr;
 
 pub use emitter::Emitter;
+pub use emitter_ext::EmitterExt;
 pub use repr::{Repr, ReprAlignment, ReprKind, ReprPrimitive};
 
 /// Extension trait for [`darling::Error`] that attaches multiple spans.

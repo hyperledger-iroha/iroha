@@ -1,0 +1,6 @@
+#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "iroha-stub iroha3"
+  exit 0
+fi
+exit 1

@@ -1967,6 +1967,35 @@ mod temp_artifact_tests {
         receipt
     }
 
+    fn empty_test_cursor_store(dir: &tempfile::TempDir) -> Arc<ReplayCursorStore> {
+        Arc::new(ReplayCursorStore::empty(dir.path().join("cursors")).expect("cursor store"))
+    }
+
+    fn open_test_receipt_log(
+        dir: &tempfile::TempDir,
+        cursor_store: Arc<ReplayCursorStore>,
+        signer: &KeyPair,
+    ) -> DaReceiptLog {
+        DaReceiptLog::open(
+            dir.path().join("receipts"),
+            cursor_store,
+            signer.public_key().clone(),
+        )
+        .expect("receipt log")
+    }
+
+    fn assert_temp_cleanup_failure(err: &std::io::Error, tmp_path: &Path) {
+        assert!(
+            err.to_string()
+                .contains("failed to remove DA temp artifact"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            tmp_path.is_dir(),
+            "failed cleanup should leave temp path visible for operator repair"
+        );
+    }
+
     #[test]
     fn unsigned_receipt_bytes_use_checked_nonzero_placeholder_signature() {
         let signer = checked_random_keypair("receipt placeholder");
@@ -1984,15 +2013,9 @@ mod temp_artifact_tests {
     #[test]
     fn da_receipt_log_rejects_malformed_ed25519_signature_r() {
         let dir = tempdir().expect("tempdir");
-        let cursor_store =
-            Arc::new(ReplayCursorStore::empty(dir.path().join("cursors")).expect("cursor store"));
+        let cursor_store = empty_test_cursor_store(&dir);
         let signer = checked_ed25519_keypair("DA receipt malformed signature fixture");
-        let log = DaReceiptLog::open(
-            dir.path().join("receipts"),
-            cursor_store,
-            signer.public_key().clone(),
-        )
-        .expect("receipt log");
+        let log = open_test_receipt_log(&dir, cursor_store, &signer);
         let lane_epoch = LaneEpoch::new(LaneId::new(8), 13);
         let receipt = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 0xB2);
 
@@ -2019,15 +2042,9 @@ mod temp_artifact_tests {
     #[test]
     fn da_receipt_log_rejects_malformed_mldsa_signature_lengths() {
         let dir = tempdir().expect("tempdir");
-        let cursor_store =
-            Arc::new(ReplayCursorStore::empty(dir.path().join("cursors")).expect("cursor store"));
+        let cursor_store = empty_test_cursor_store(&dir);
         let signer = checked_mldsa_keypair("DA receipt malformed ML-DSA signature fixture");
-        let log = DaReceiptLog::open(
-            dir.path().join("receipts"),
-            cursor_store,
-            signer.public_key().clone(),
-        )
-        .expect("receipt log");
+        let log = open_test_receipt_log(&dir, cursor_store, &signer);
         let lane_epoch = LaneEpoch::new(LaneId::new(9), 14);
         let receipt = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 0xB3);
 
@@ -2064,16 +2081,7 @@ mod temp_artifact_tests {
         fs::create_dir(&tmp_path).expect("block temp cleanup");
 
         let err = remove_temp_artifact(&tmp_path).expect_err("directory cleanup should fail");
-
-        assert!(
-            err.to_string()
-                .contains("failed to remove DA temp artifact"),
-            "unexpected error: {err}"
-        );
-        assert!(
-            tmp_path.is_dir(),
-            "failed cleanup should leave temp path visible for operator repair"
-        );
+        assert_temp_cleanup_failure(&err, &tmp_path);
     }
 
     #[test]
@@ -2163,16 +2171,7 @@ mod temp_artifact_tests {
         let err =
             install_artifact_without_overwrite(&tmp_path, &target_path, b"expected", "DA artifact")
                 .expect_err("directory temp artifact should fail cleanup");
-
-        assert!(
-            err.to_string()
-                .contains("failed to remove DA temp artifact"),
-            "unexpected error: {err}"
-        );
-        assert!(
-            tmp_path.is_dir(),
-            "failed cleanup should leave temp path visible for operator repair"
-        );
+        assert_temp_cleanup_failure(&err, &tmp_path);
         assert!(
             !target_path.exists(),
             "failed hard-link install must not create the target artifact"
@@ -2202,15 +2201,9 @@ mod temp_artifact_tests {
     #[test]
     fn da_receipt_log_remains_usable_after_caught_action_panic() {
         let dir = tempdir().expect("tempdir");
-        let cursor_store =
-            Arc::new(ReplayCursorStore::empty(dir.path().join("cursors")).expect("cursor store"));
+        let cursor_store = empty_test_cursor_store(&dir);
         let signer = checked_random_keypair("DA receipt log poison fixture");
-        let log = DaReceiptLog::open(
-            dir.path().join("receipts"),
-            cursor_store,
-            signer.public_key().clone(),
-        )
-        .expect("receipt log");
+        let log = open_test_receipt_log(&dir, cursor_store, &signer);
         let lane_epoch = LaneEpoch::new(LaneId::new(4), 10);
         panic_while_holding_receipt_log(&log);
 

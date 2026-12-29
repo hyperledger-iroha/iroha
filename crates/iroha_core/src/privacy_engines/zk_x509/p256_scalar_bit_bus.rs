@@ -2072,6 +2072,42 @@ mod tests {
         })
     }
 
+    fn trace_with_windows_v1(
+        fixture: &FixtureV1,
+        windows: &[P256WindowTraceV1],
+    ) -> Result<P256ScalarBitBusTraceV1, P256ScalarBitBusErrorV1> {
+        build_zk_x509_p256_scalar_bit_bus_trace_v1(
+            &fixture.sources,
+            windows,
+            &fixture.arithmetic,
+            fixture.challenges,
+        )
+    }
+
+    fn trace_with_sources_v1(
+        fixture: &FixtureV1,
+        sources: &[P256ScalarBitSourceV1],
+    ) -> Result<P256ScalarBitBusTraceV1, P256ScalarBitBusErrorV1> {
+        build_zk_x509_p256_scalar_bit_bus_trace_v1(
+            sources,
+            &fixture.windows,
+            &fixture.arithmetic,
+            fixture.challenges,
+        )
+    }
+
+    fn validate_attacked_trace_v1(
+        fixture: &FixtureV1,
+        attacked: &P256ScalarBitBusTraceV1,
+    ) -> Result<(), P256ScalarBitBusErrorV1> {
+        attacked.validate_v1(
+            &fixture.sources,
+            &fixture.windows,
+            &fixture.arithmetic,
+            fixture.challenges,
+        )
+    }
+
     #[test]
     fn phased_source_matches_legacy_base_aux_fixed_and_terminals() {
         let fixture = fixture_v1();
@@ -2709,60 +2745,35 @@ mod tests {
         let mut windows = fixture.windows.clone();
         windows.pop();
         assert!(matches!(
-            build_zk_x509_p256_scalar_bit_bus_trace_v1(
-                &fixture.sources,
-                &windows,
-                &fixture.arithmetic,
-                fixture.challenges
-            ),
+            trace_with_windows_v1(fixture, &windows),
             Err(P256ScalarBitBusErrorV1::Topology)
         ));
 
         let mut windows = fixture.windows.clone();
         windows.push(fixture.windows[0].clone());
         assert!(matches!(
-            build_zk_x509_p256_scalar_bit_bus_trace_v1(
-                &fixture.sources,
-                &windows,
-                &fixture.arithmetic,
-                fixture.challenges
-            ),
+            trace_with_windows_v1(fixture, &windows),
             Err(P256ScalarBitBusErrorV1::Topology)
         ));
 
         let mut windows = fixture.windows.clone();
         windows[1] = windows[0].clone();
         assert!(matches!(
-            build_zk_x509_p256_scalar_bit_bus_trace_v1(
-                &fixture.sources,
-                &windows,
-                &fixture.arithmetic,
-                fixture.challenges
-            ),
+            trace_with_windows_v1(fixture, &windows),
             Err(P256ScalarBitBusErrorV1::Topology)
         ));
 
         let mut windows = fixture.windows.clone();
         windows.swap(31, 32);
         assert!(matches!(
-            build_zk_x509_p256_scalar_bit_bus_trace_v1(
-                &fixture.sources,
-                &windows,
-                &fixture.arithmetic,
-                fixture.challenges
-            ),
+            trace_with_windows_v1(fixture, &windows),
             Err(P256ScalarBitBusErrorV1::Topology)
         ));
 
         let mut windows = fixture.windows.clone();
         windows.swap(63, 64);
         assert!(matches!(
-            build_zk_x509_p256_scalar_bit_bus_trace_v1(
-                &fixture.sources,
-                &windows,
-                &fixture.arithmetic,
-                fixture.challenges
-            ),
+            trace_with_windows_v1(fixture, &windows),
             Err(P256ScalarBitBusErrorV1::Topology)
         ));
     }
@@ -2771,48 +2782,28 @@ mod tests {
     fn source_operations_are_exact_ordered_distinct_scalar_field_results() {
         let fixture = fixture_v1();
         assert!(matches!(
-            build_zk_x509_p256_scalar_bit_bus_trace_v1(
-                &fixture.sources[..1],
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges
-            ),
+            trace_with_sources_v1(fixture, &fixture.sources[..1]),
             Err(P256ScalarBitBusErrorV1::Topology)
         ));
 
         let mut sources = fixture.sources;
         sources.swap(0, 1);
         assert!(matches!(
-            build_zk_x509_p256_scalar_bit_bus_trace_v1(
-                &sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges
-            ),
+            trace_with_sources_v1(fixture, &sources),
             Err(P256ScalarBitBusErrorV1::Topology)
         ));
 
         let mut sources = fixture.sources;
         sources[1].c_operation = sources[0].c_operation;
         assert!(matches!(
-            build_zk_x509_p256_scalar_bit_bus_trace_v1(
-                &sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges
-            ),
+            trace_with_sources_v1(fixture, &sources),
             Err(P256ScalarBitBusErrorV1::Topology)
         ));
 
         let mut sources = fixture.sources;
         sources[1].c_operation = u32::MAX;
         assert!(matches!(
-            build_zk_x509_p256_scalar_bit_bus_trace_v1(
-                &sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges
-            ),
+            trace_with_sources_v1(fixture, &sources),
             Err(P256ScalarBitBusErrorV1::Topology)
         ));
 
@@ -2845,12 +2836,7 @@ mod tests {
         windows[0] = build_p256_window_trace_v1(P256WindowScalarV1::U1, 0, table_v1(), bits)
             .expect("internally valid but inconsistent window");
         assert!(matches!(
-            build_zk_x509_p256_scalar_bit_bus_trace_v1(
-                &fixture.sources,
-                &windows,
-                &fixture.arithmetic,
-                fixture.challenges
-            ),
+            trace_with_windows_v1(fixture, &windows),
             Err(P256ScalarBitBusErrorV1::Equality)
         ));
     }
@@ -2866,12 +2852,7 @@ mod tests {
             flip_bit_v1(attacked.rows[row_index].arithmetic_bits[slot]);
         rebuild_products_v1(&mut attacked, fixture.challenges);
         assert_eq!(
-            attacked.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
+            validate_attacked_trace_v1(fixture, &attacked),
             Err(P256ScalarBitBusErrorV1::ArithmeticSource)
         );
 
@@ -2880,12 +2861,7 @@ mod tests {
             flip_bit_v1(attacked.rows[row_index].window_bits[slot]);
         rebuild_products_v1(&mut attacked, fixture.challenges);
         assert_eq!(
-            attacked.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
+            validate_attacked_trace_v1(fixture, &attacked),
             Err(P256ScalarBitBusErrorV1::WindowSource)
         );
 
@@ -2895,12 +2871,7 @@ mod tests {
         attacked.rows[row_index].window_bits[slot] = flipped;
         rebuild_products_v1(&mut attacked, fixture.challenges);
         assert_eq!(
-            attacked.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
+            validate_attacked_trace_v1(fixture, &attacked),
             Err(P256ScalarBitBusErrorV1::ArithmeticSource)
         );
     }
@@ -2917,48 +2888,28 @@ mod tests {
         };
         rebuild_products_v1(&mut attacked, fixture.challenges);
         assert_eq!(
-            attacked.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
+            validate_attacked_trace_v1(fixture, &attacked),
             Err(P256ScalarBitBusErrorV1::Topology)
         );
 
         let mut attacked = fixture.trace.clone();
         attacked.rows.swap(0, 1);
         assert_eq!(
-            attacked.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
+            validate_attacked_trace_v1(fixture, &attacked),
             Err(P256ScalarBitBusErrorV1::Topology)
         );
 
         let mut attacked = fixture.trace.clone();
         attacked.rows.pop();
         assert_eq!(
-            attacked.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
+            validate_attacked_trace_v1(fixture, &attacked),
             Err(P256ScalarBitBusErrorV1::Topology)
         );
 
         let mut attacked = fixture.trace.clone();
         attacked.rows.push(fixture.trace.rows[0]);
         assert_eq!(
-            attacked.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
+            validate_attacked_trace_v1(fixture, &attacked),
             Err(P256ScalarBitBusErrorV1::Topology)
         );
 
@@ -2969,12 +2920,7 @@ mod tests {
         attacked.rows[last].window_bits[padding] = F::ONE;
         rebuild_products_v1(&mut attacked, fixture.challenges);
         assert_eq!(
-            attacked.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
+            validate_attacked_trace_v1(fixture, &attacked),
             Err(P256ScalarBitBusErrorV1::Range)
         );
 
@@ -2986,24 +2932,14 @@ mod tests {
         };
         rebuild_products_v1(&mut attacked, fixture.challenges);
         assert_eq!(
-            attacked.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
+            validate_attacked_trace_v1(fixture, &attacked),
             Err(P256ScalarBitBusErrorV1::Topology)
         );
 
         let mut attacked = fixture.trace.clone();
         attacked.rows[7].arithmetic_products[2][1] = F(u64::MAX);
         assert_eq!(
-            attacked.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
+            validate_attacked_trace_v1(fixture, &attacked),
             Err(P256ScalarBitBusErrorV1::Range)
         );
     }

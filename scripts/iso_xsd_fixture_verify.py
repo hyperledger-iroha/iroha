@@ -175,6 +175,11 @@ PROFILE_CATALOG_RE = re.compile(
     r':\s*&str\s*=\s*r(?P<hashes>#*)"(?P<body>.*?)"(?P=hashes)\s*;',
     re.M | re.S,
 )
+PROFILE_CATALOG_INCLUDE_RE = re.compile(
+    r'^[ \t]*(?:pub(?:\s*\([^\)\n]*\))?\s+)?const\s+DEFAULT_PROFILES_JSON\s*'
+    r':\s*&str\s*=\s*include_str!\("(?P<path>[^"\r\n]+)"\)\s*;',
+    re.M,
+)
 RESTRICTED_SCHEMA_TEXT_MARKERS = (
     "may only be redistributed upon agreement",
     "no right, or right to authorise others",
@@ -1502,20 +1507,24 @@ def _profile_catalog_match(
     path: Path,
     *,
     display_label: str | None = None,
-) -> re.Match[str]:
+) -> tuple[str, re.Match[str]]:
     label = display_label or str(path)
     matches = [
-        match
-        for match in PROFILE_CATALOG_RE.finditer(text)
+        (kind, match)
+        for kind, pattern in (
+            ("inline", PROFILE_CATALOG_RE),
+            ("include", PROFILE_CATALOG_INCLUDE_RE),
+        )
+        for match in pattern.finditer(text)
         if not _rust_offset_is_ignored_span(text, match.start())
     ]
     if not matches:
         raise FixtureManifestError(
-            f"{label} does not contain DEFAULT_PROFILES_JSON raw string"
+            f"{label} does not contain DEFAULT_PROFILES_JSON raw string or include_str! asset"
         )
     if len(matches) > 1:
         raise FixtureManifestError(
-            f"{label} must contain exactly one DEFAULT_PROFILES_JSON raw string"
+            f"{label} must contain exactly one DEFAULT_PROFILES_JSON declaration"
         )
     return matches[0]
 
@@ -1535,8 +1544,28 @@ def _load_profile_catalog(
         text = raw.decode("utf-8")
     except UnicodeDecodeError as error:
         raise FixtureManifestError(f"{label} is not valid UTF-8") from error
-    match = _profile_catalog_match(text, path, display_label=label)
-    catalog_json = match.group("body")
+    kind, match = _profile_catalog_match(text, path, display_label=label)
+    if kind == "inline":
+        catalog_json = match.group("body")
+    else:
+        include_path = _validate_relative_path(
+            match.group("path"),
+            path.parent,
+            path.parent,
+            f"{label} include",
+            allow_parent_segments=False,
+        )
+        catalog_raw = _read_regular_file(
+            include_path,
+            max_bytes=MAX_PROFILE_CATALOG_BYTES,
+            display_label=f"{label} include",
+        )
+        try:
+            catalog_json = catalog_raw.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise FixtureManifestError(
+                f"{label} DEFAULT_PROFILES_JSON is not valid UTF-8"
+            ) from error
     try:
         catalog = json.loads(
             catalog_json,
@@ -4006,7 +4035,7 @@ def verify_manifest(
     summary: dict[str, Any] = {
         "version": SUMMARY_VERSION,
         "ok": ok,
-        "verified_at": dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat(),
+        "verified_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
         "manifest": str(path),
         "manifest_sha256": sha256_hex(manifest_bytes),
         "verified_schemas": len(schemas),
@@ -4139,7 +4168,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help=(
-            "Optional Rust profile catalog file containing DEFAULT_PROFILES_JSON "
+            "Optional Rust profile catalog file containing or including "
+            "DEFAULT_PROFILES_JSON "
             f"(default catalog: {DEFAULT_PROFILE_CATALOG})."
         ),
     )

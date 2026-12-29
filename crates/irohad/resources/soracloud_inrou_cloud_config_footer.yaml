@@ -1,0 +1,5 @@
+runcmd:
+  - mkdir -p /var/lib/soracloud/service /var/lib/soracloud/materialization
+  - chown -R inrou:inrou /var/lib/soracloud/service /var/lib/soracloud/materialization
+  - systemctl daemon-reload
+  - systemctl enable --now inrou-app.service

@@ -4278,6 +4278,15 @@ mod tests {
 
     use super::*;
 
+    const NESTED_DER: [u8; 12] = [
+        0x30, 0x0a, 0x31, 0x04, 0x05, 0x00, 0x05, 0x00, 0x02, 0x02, 0x00, 0x80,
+    ];
+    const ORDERED_SET_DER: [u8; 6] = [0x31, 0x04, 0x05, 0x00, 0x05, 0x00];
+    const EVALUATOR_TERMINALS: ZkX509DerStarkTerminalClaimsV1 = ZkX509DerStarkTerminalClaimsV1 {
+        input_byte: [F(31), F(37), F(41), F(43)],
+        node: [F(47), F(53), F(59), F(61)],
+    };
+
     fn challenges() -> ZkX509DerStarkChallengesV1 {
         ZkX509DerStarkChallengesV1 {
             tuple: core::array::from_fn(|lane| {
@@ -4311,6 +4320,17 @@ mod tests {
         fixed: &[F; ZK_X509_DER_STARK_FIXED_WIDTH_V1],
     ) -> [F; ZK_X509_DER_STARK_AUX_WIDTH_V1] {
         try_low_degree_aux(base, fixed).expect("low-degree auxiliaries")
+    }
+
+    fn nested_stack_pop_row(base: &ZkX509DerStarkBaseV1, expectation: &str) -> usize {
+        base.rows
+            .iter()
+            .position(|row| {
+                pack_bits_v1(&row[BASE_PHASE_BITS..BASE_PHASE_BITS + 3]) == F(PHASE_BOUNDARY as u64)
+                    && row[BASE_CONSTRUCTED] == F::ONE
+                    && pack_bits_v1(&row[BASE_DEPTH_BITS..BASE_DEPTH_BITS + 5]) != F::ONE
+            })
+            .expect(expectation)
     }
 
     fn transcript_with_base_root(root: [u8; 32]) -> TransparentTranscriptV1 {
@@ -4539,9 +4559,8 @@ mod tests {
     #[test]
     fn canonical_documents_compile_to_exact_streaming_and_set_rows() {
         let sequence = [0x30, 0x03, 0x02, 0x01, 0x01];
-        let ordered_set = [0x31, 0x04, 0x05, 0x00, 0x05, 0x00];
-        let base =
-            build_zk_x509_der_stark_base_v1(&[&sequence, &ordered_set]).expect("numeric DER base");
+        let base = build_zk_x509_der_stark_base_v1(&[&sequence, &ORDERED_SET_DER])
+            .expect("numeric DER base");
         assert_eq!(base.private_shape.document_lengths, vec![5, 6]);
         assert!(base.private_shape.parser_rows > 11);
         assert_eq!(base.private_shape.comparator_rows, 2);
@@ -4674,27 +4693,20 @@ mod tests {
         mutate_byte(&mut next, 0x7f);
         assert!(rejects_pair(first_content, current, next));
 
-        let boolean = [0x01, 0x01, 0xff];
-        let base = build_zk_x509_der_stark_base_v1(&[&boolean]).expect("boolean");
-        let content = base
-            .rows
-            .iter()
-            .position(|row| row[BASE_PRIMITIVE_FIRST] == F::ONE)
-            .expect("content");
-        current = base.rows[content];
-        mutate_byte(&mut current, 0x01);
-        assert!(rejects_pair(content, current, base.rows[content + 1]));
-
-        let oid = [0x06, 0x01, 0x2a];
-        let base = build_zk_x509_der_stark_base_v1(&[&oid]).expect("oid");
-        let content = base
-            .rows
-            .iter()
-            .position(|row| row[BASE_PRIMITIVE_FIRST] == F::ONE)
-            .expect("content");
-        current = base.rows[content];
-        mutate_byte(&mut current, 0x80);
-        assert!(rejects_pair(content, current, base.rows[content + 1]));
+        for (document, label, replacement) in [
+            ([0x01, 0x01, 0xff], "boolean", 0x01),
+            ([0x06, 0x01, 0x2a], "oid", 0x80),
+        ] {
+            let base = build_zk_x509_der_stark_base_v1(&[&document]).expect(label);
+            let content = base
+                .rows
+                .iter()
+                .position(|row| row[BASE_PRIMITIVE_FIRST] == F::ONE)
+                .expect("content");
+            current = base.rows[content];
+            mutate_byte(&mut current, replacement);
+            assert!(rejects_pair(content, current, base.rows[content + 1]));
+        }
 
         let bit_string = [0x03, 0x02, 0x01, 0x80];
         let base = build_zk_x509_der_stark_base_v1(&[&bit_string]).expect("bit string");
@@ -4718,10 +4730,7 @@ mod tests {
 
     #[test]
     fn every_canonical_streaming_and_set_row_satisfies_numeric_base_air() {
-        let nested = [
-            0x30, 0x0a, 0x31, 0x04, 0x05, 0x00, 0x05, 0x00, 0x02, 0x02, 0x00, 0x80,
-        ];
-        let base = build_zk_x509_der_stark_base_v1(&[&nested]).expect("numeric DER base");
+        let base = build_zk_x509_der_stark_base_v1(&[&NESTED_DER]).expect("numeric DER base");
         let schedule = compile_zk_x509_der_stark_fixed_schedule_v1(ZkX509DerStarkShapeV1)
             .expect("fixed schedule");
         for index in 0..base.rows.len() {
@@ -4871,10 +4880,7 @@ mod tests {
 
     #[test]
     fn every_active_base_cell_is_algebraically_observed() {
-        let nested = [
-            0x30, 0x0a, 0x31, 0x04, 0x05, 0x00, 0x05, 0x00, 0x02, 0x02, 0x00, 0x80,
-        ];
-        let base = build_zk_x509_der_stark_base_v1(&[&nested]).expect("numeric DER base");
+        let base = build_zk_x509_der_stark_base_v1(&[&NESTED_DER]).expect("numeric DER base");
         let schedule = compile_zk_x509_der_stark_fixed_schedule_v1(ZkX509DerStarkShapeV1)
             .expect("fixed schedule");
         for row_index in 0..base.rows.len() {
@@ -4950,11 +4956,8 @@ mod tests {
 
     #[test]
     fn complete_numeric_trace_closes_stack_set_document_and_byte_buses() {
-        let nested = [
-            0x30, 0x0a, 0x31, 0x04, 0x05, 0x00, 0x05, 0x00, 0x02, 0x02, 0x00, 0x80,
-        ];
         let challenges = challenges();
-        let base = build_zk_x509_der_stark_base_v1(&[&nested]).expect("base");
+        let base = build_zk_x509_der_stark_base_v1(&[&NESTED_DER]).expect("base");
         let trace = build_zk_x509_der_stark_trace_v1(base, challenges).expect("complete DER trace");
         let schedule = compile_zk_x509_der_stark_fixed_schedule_v1(ZkX509DerStarkShapeV1)
             .expect("fixed schedule");
@@ -5053,9 +5056,8 @@ mod tests {
 
     #[test]
     fn native_column_streaming_is_an_exact_transpose_at_all_boundaries() {
-        let ordered_set = [0x31, 0x04, 0x05, 0x00, 0x05, 0x00];
         let challenges = challenges();
-        let base = build_zk_x509_der_stark_base_v1(&[&ordered_set]).expect("base");
+        let base = build_zk_x509_der_stark_base_v1(&[&ORDERED_SET_DER]).expect("base");
         let trace = build_zk_x509_der_stark_trace_v1(base, challenges).expect("complete DER trace");
         let schedule = compile_zk_x509_der_stark_fixed_schedule_v1(ZkX509DerStarkShapeV1)
             .expect("fixed schedule");
@@ -5134,11 +5136,8 @@ mod tests {
 
     #[test]
     fn every_auxiliary_cell_and_post_commitment_base_cell_is_observed() {
-        let nested = [
-            0x30, 0x0a, 0x31, 0x04, 0x05, 0x00, 0x05, 0x00, 0x02, 0x02, 0x00, 0x80,
-        ];
         let challenges = challenges();
-        let base = build_zk_x509_der_stark_base_v1(&[&nested]).expect("base");
+        let base = build_zk_x509_der_stark_base_v1(&[&NESTED_DER]).expect("base");
         let trace = build_zk_x509_der_stark_trace_v1(base, challenges).expect("complete DER trace");
         let schedule = compile_zk_x509_der_stark_fixed_schedule_v1(ZkX509DerStarkShapeV1)
             .expect("fixed schedule");
@@ -5147,28 +5146,32 @@ mod tests {
                 .expect("public");
         let terminal_claims =
             zk_x509_der_stark_terminal_claims_v1(&trace).expect("terminal claims");
-        let fixed = schedule.fixed_row(0).expect("fixed");
-        let next_fixed = schedule.fixed_row(1).expect("next fixed");
-        let next = trace.base.rows[1];
-        let next_aux = trace.aux_rows[1];
+        let rejects_changed_row =
+            |index: usize,
+             current: [F; ZK_X509_DER_STARK_BASE_WIDTH_V1],
+             current_aux: [F; ZK_X509_DER_STARK_AUX_WIDTH_V1]| {
+                let next_index = index + 1;
+                evaluate_zk_x509_der_stark_residues_v1(
+                    &current,
+                    &trace.base.rows[next_index],
+                    &current_aux,
+                    &trace.aux_rows[next_index],
+                    &schedule.fixed_row(index).expect("fixed"),
+                    &schedule.fixed_row(next_index).expect("next fixed"),
+                    challenges,
+                    public,
+                    terminal_claims,
+                )
+                .expect("numeric residues")
+                .iter()
+                .any(|residue| *residue != F::ZERO)
+            };
 
         for column in 0..ZK_X509_DER_STARK_AUX_WIDTH_V1 {
             let mut changed = trace.aux_rows[0];
             changed[column] = changed[column].add(F(7));
-            let residues = evaluate_zk_x509_der_stark_residues_v1(
-                &trace.base.rows[0],
-                &next,
-                &changed,
-                &next_aux,
-                &fixed,
-                &next_fixed,
-                challenges,
-                public,
-                terminal_claims,
-            )
-            .expect("numeric residues");
             assert!(
-                residues.iter().any(|residue| *residue != F::ZERO),
+                rejects_changed_row(0, trace.base.rows[0], changed),
                 "auxiliary column {column} is not observed"
             );
         }
@@ -5181,60 +5184,27 @@ mod tests {
             .expect("queried byte row");
         let mut changed = trace.base.rows[byte_row];
         changed[BASE_BYTE_LOOKUP_MULTIPLICITY] = changed[BASE_BYTE_LOOKUP_MULTIPLICITY].add(F::ONE);
-        let next_index = byte_row + 1;
-        let fixed = schedule.fixed_row(byte_row).expect("fixed");
-        let next_fixed = schedule.fixed_row(next_index).expect("next fixed");
-        let residues = evaluate_zk_x509_der_stark_residues_v1(
-            &changed,
-            &trace.base.rows[next_index],
-            &trace.aux_rows[byte_row],
-            &trace.aux_rows[next_index],
-            &fixed,
-            &next_fixed,
-            challenges,
-            public,
-            terminal_claims,
-        )
-        .expect("numeric residues");
-        assert!(residues.iter().any(|residue| *residue != F::ZERO));
+        assert!(rejects_changed_row(
+            byte_row,
+            changed,
+            trace.aux_rows[byte_row]
+        ));
 
-        let stack_pop_row = trace
-            .base
-            .rows
-            .iter()
-            .position(|row| {
-                pack_bits_v1(&row[BASE_PHASE_BITS..BASE_PHASE_BITS + 3]) == F(PHASE_BOUNDARY as u64)
-                    && row[BASE_CONSTRUCTED] == F::ONE
-                    && pack_bits_v1(&row[BASE_DEPTH_BITS..BASE_DEPTH_BITS + 5]) != F::ONE
-            })
-            .expect("nested stack pop");
+        let stack_pop_row = nested_stack_pop_row(&trace.base, "nested stack pop");
         let mut changed = trace.base.rows[stack_pop_row];
         changed[BASE_PAYLOAD + 5] = changed[BASE_PAYLOAD + 5].add(F::ONE);
-        let next_index = stack_pop_row + 1;
-        let fixed = schedule.fixed_row(stack_pop_row).expect("fixed");
-        let next_fixed = schedule.fixed_row(next_index).expect("next fixed");
-        let residues = evaluate_zk_x509_der_stark_residues_v1(
-            &changed,
-            &trace.base.rows[next_index],
-            &trace.aux_rows[stack_pop_row],
-            &trace.aux_rows[next_index],
-            &fixed,
-            &next_fixed,
-            challenges,
-            public,
-            terminal_claims,
-        )
-        .expect("numeric residues");
-        assert!(residues.iter().any(|residue| *residue != F::ZERO));
+        assert!(rejects_changed_row(
+            stack_pop_row,
+            changed,
+            trace.aux_rows[stack_pop_row]
+        ));
     }
 
     #[test]
     fn adversarial_bus_challenge_shape_and_terminal_mutations_fail_closed() {
-        let nested = [
-            0x30, 0x0a, 0x31, 0x04, 0x05, 0x00, 0x05, 0x00, 0x02, 0x02, 0x00, 0x80,
-        ];
         let canonical_challenges = challenges();
-        let canonical_base = build_zk_x509_der_stark_base_v1(&[&nested]).expect("canonical base");
+        let canonical_base =
+            build_zk_x509_der_stark_base_v1(&[&NESTED_DER]).expect("canonical base");
 
         let mut invalid_challenges = canonical_challenges;
         invalid_challenges.tuple[0][0] = F::ZERO;
@@ -5321,15 +5291,7 @@ mod tests {
         );
 
         let mut changed = canonical_base.clone();
-        let stack_pop = changed
-            .rows
-            .iter()
-            .position(|row| {
-                pack_bits_v1(&row[BASE_PHASE_BITS..BASE_PHASE_BITS + 3]) == F(PHASE_BOUNDARY as u64)
-                    && row[BASE_CONSTRUCTED] == F::ONE
-                    && pack_bits_v1(&row[BASE_DEPTH_BITS..BASE_DEPTH_BITS + 5]) != F::ONE
-            })
-            .expect("nested pop");
+        let stack_pop = nested_stack_pop_row(&changed, "nested pop");
         changed.rows[stack_pop][BASE_PAYLOAD + 5] =
             changed.rows[stack_pop][BASE_PAYLOAD + 5].add(F::ONE);
         assert!(
@@ -5396,10 +5358,7 @@ mod tests {
     fn complete_evaluator_has_witness_independent_residue_shape() {
         let challenges = challenges();
         let public = ZkX509DerStarkPublicTerminalsV1;
-        let terminal_claims = ZkX509DerStarkTerminalClaimsV1 {
-            input_byte: [F(31), F(37), F(41), F(43)],
-            node: [F(47), F(53), F(59), F(61)],
-        };
+        let terminal_claims = EVALUATOR_TERMINALS;
         let mut state = 0x8b8b_8b8b_1234_5678_u64;
         let mut sample = || {
             state = state
@@ -5486,10 +5445,7 @@ mod tests {
         const SAMPLE_COUNT: usize = 21;
         let challenges = challenges();
         let public = ZkX509DerStarkPublicTerminalsV1;
-        let terminal_claims = ZkX509DerStarkTerminalClaimsV1 {
-            input_byte: [F(31), F(37), F(41), F(43)],
-            node: [F(47), F(53), F(59), F(61)],
-        };
+        let terminal_claims = EVALUATOR_TERMINALS;
         let mut maximum_degrees = vec![0_usize; ZK_X509_DER_STARK_CONSTRAINT_COUNT_V1];
         // Independent affine directions make cancellation of a nonzero
         // leading homogeneous term fail closed across the complete evaluator,
@@ -5546,11 +5502,8 @@ mod tests {
                 .windows(b"pending".len())
                 .any(|window| window == b"pending")
         );
-        let nested = [
-            0x30, 0x0a, 0x31, 0x04, 0x05, 0x00, 0x05, 0x00, 0x02, 0x02, 0x00, 0x80,
-        ];
         let challenges = challenges();
-        let base = build_zk_x509_der_stark_base_v1(&[&nested]).expect("base");
+        let base = build_zk_x509_der_stark_base_v1(&[&NESTED_DER]).expect("base");
         let trace = build_zk_x509_der_stark_trace_v1(base, challenges).expect("trace");
         let terminals = zk_x509_der_stark_terminals_v1(&trace).expect("terminals");
         assert_eq!(descriptor, ZK_X509_DER_STARK_AIR_DESCRIPTOR_SHA256_V1);

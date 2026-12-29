@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use iroha_crypto::{Hash, PublicKey};
+use crate::common::account_from_public_key as account;
+use crate::common::make_raw_pointer_tlv as make_tlv;
 use iroha_data_model::{
     isi::{InstructionBox, zk as dm_zk},
     proof::{ProofAttachment, ProofBox, VerifyingKeyId},
@@ -15,22 +16,6 @@ use ivm::{
     syscalls,
 };
 use ivm_abi::codec::encode_canonical_norito;
-
-fn make_tlv(pointer_type: PointerType, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(7 + payload.len() + Hash::LENGTH);
-    out.extend_from_slice(&(pointer_type as u16).to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload);
-    let hash: [u8; 32] = Hash::new(payload).into();
-    out.extend_from_slice(&hash);
-    out
-}
-
-fn account(public_key: &str) -> AccountId {
-    let public_key: PublicKey = public_key.parse().expect("public key");
-    AccountId::new(public_key)
-}
 
 fn setup_asset(name: &str) -> (AccountId, AssetDefinitionId, MockWorldStateView) {
     let caller = account("ed012059C8A4DA1EBB5380F74ABA51F502714652FDCCE9611FAFB9904E4A3C4D382774");

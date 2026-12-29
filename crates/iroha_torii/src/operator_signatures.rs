@@ -959,6 +959,24 @@ mod tests {
         .expect("valid operator-signature test config")
     }
 
+    fn operator_signatures_for_allowed_key(key_pair: &KeyPair) -> OperatorSignatures {
+        let cfg = ToriiOperatorSignatures {
+            enabled: true,
+            allow_node_key: false,
+            allowed_public_keys: vec![key_pair.public_key().clone()],
+            max_clock_skew: Duration::from_secs(60),
+            nonce_ttl: Duration::from_secs(300),
+            replay_cache_capacity: NonZeroUsize::new(64).unwrap(),
+        };
+        OperatorSignatures::new(
+            cfg,
+            checked_ed25519_keypair().public_key().clone(),
+            1024,
+            crate::routing::MaybeTelemetry::disabled(),
+        )
+        .expect("valid operator-signature test config")
+    }
+
     #[test]
     fn unauthorized_operator_errors_advertise_the_signature_scheme() {
         let response =
@@ -1051,21 +1069,7 @@ mod tests {
     #[test]
     fn operator_signatures_rejects_replay() {
         let key_pair = checked_ed25519_keypair();
-        let cfg = ToriiOperatorSignatures {
-            enabled: true,
-            allow_node_key: true,
-            allowed_public_keys: Vec::new(),
-            max_clock_skew: Duration::from_secs(60),
-            nonce_ttl: Duration::from_secs(300),
-            replay_cache_capacity: NonZeroUsize::new(64).unwrap(),
-        };
-        let auth = OperatorSignatures::new(
-            cfg,
-            key_pair.public_key().clone(),
-            1024,
-            crate::routing::MaybeTelemetry::disabled(),
-        )
-        .expect("valid operator-signature test config");
+        let auth = operator_signatures_with_capacity(&key_pair, 64);
         let uri: crate::Uri = "/v1/configuration".parse().unwrap();
         let body = b"{}";
         let ts = OperatorSignatures::now_unix_ms();
@@ -1601,21 +1605,7 @@ mod tests {
     #[test]
     fn operator_signatures_accepts_valid_signature() {
         let key_pair = checked_ed25519_keypair();
-        let cfg = ToriiOperatorSignatures {
-            enabled: true,
-            allow_node_key: false,
-            allowed_public_keys: vec![key_pair.public_key().clone()],
-            max_clock_skew: Duration::from_secs(60),
-            nonce_ttl: Duration::from_secs(300),
-            replay_cache_capacity: NonZeroUsize::new(64).unwrap(),
-        };
-        let auth = OperatorSignatures::new(
-            cfg,
-            checked_ed25519_keypair().public_key().clone(),
-            1024,
-            crate::routing::MaybeTelemetry::disabled(),
-        )
-        .expect("valid operator-signature test config");
+        let auth = operator_signatures_for_allowed_key(&key_pair);
 
         let uri: crate::Uri = "/v1/configuration?b=2&a=1".parse().unwrap();
         let body = b"{\"foo\":1}";
@@ -1629,21 +1619,7 @@ mod tests {
     #[test]
     fn operator_signatures_accepts_valid_mldsa_signature() {
         let key_pair = checked_mldsa_keypair();
-        let cfg = ToriiOperatorSignatures {
-            enabled: true,
-            allow_node_key: false,
-            allowed_public_keys: vec![key_pair.public_key().clone()],
-            max_clock_skew: Duration::from_secs(60),
-            nonce_ttl: Duration::from_secs(300),
-            replay_cache_capacity: NonZeroUsize::new(64).unwrap(),
-        };
-        let auth = OperatorSignatures::new(
-            cfg,
-            checked_ed25519_keypair().public_key().clone(),
-            1024,
-            crate::routing::MaybeTelemetry::disabled(),
-        )
-        .expect("valid operator-signature test config");
+        let auth = operator_signatures_for_allowed_key(&key_pair);
 
         let uri: crate::Uri = "/v1/configuration?b=2&a=1".parse().unwrap();
         let body = b"{\"foo\":1}";
@@ -1657,21 +1633,7 @@ mod tests {
     #[test]
     fn operator_signatures_reject_all_zero_signature_header() {
         let key_pair = checked_ed25519_keypair();
-        let cfg = ToriiOperatorSignatures {
-            enabled: true,
-            allow_node_key: false,
-            allowed_public_keys: vec![key_pair.public_key().clone()],
-            max_clock_skew: Duration::from_secs(60),
-            nonce_ttl: Duration::from_secs(300),
-            replay_cache_capacity: NonZeroUsize::new(64).unwrap(),
-        };
-        let auth = OperatorSignatures::new(
-            cfg,
-            checked_ed25519_keypair().public_key().clone(),
-            1024,
-            crate::routing::MaybeTelemetry::disabled(),
-        )
-        .expect("valid operator-signature test config");
+        let auth = operator_signatures_for_allowed_key(&key_pair);
         let uri: crate::Uri = "/v1/configuration?b=2&a=1".parse().unwrap();
         let body = b"{\"foo\":1}";
         let mut headers = signed_request_headers(&key_pair, &crate::Method::POST, &uri, body)
@@ -1694,21 +1656,7 @@ mod tests {
     #[test]
     fn operator_signatures_reject_malformed_ed25519_signature_r_before_backend() {
         let key_pair = checked_ed25519_keypair();
-        let cfg = ToriiOperatorSignatures {
-            enabled: true,
-            allow_node_key: false,
-            allowed_public_keys: vec![key_pair.public_key().clone()],
-            max_clock_skew: Duration::from_secs(60),
-            nonce_ttl: Duration::from_secs(300),
-            replay_cache_capacity: NonZeroUsize::new(64).unwrap(),
-        };
-        let auth = OperatorSignatures::new(
-            cfg,
-            checked_ed25519_keypair().public_key().clone(),
-            1024,
-            crate::routing::MaybeTelemetry::disabled(),
-        )
-        .expect("valid operator-signature test config");
+        let auth = operator_signatures_for_allowed_key(&key_pair);
         let uri: crate::Uri = "/v1/configuration?b=2&a=1".parse().unwrap();
         let body = b"{\"foo\":1}";
 
@@ -1749,21 +1697,7 @@ mod tests {
     #[test]
     fn operator_signatures_reject_malformed_mldsa_signature_lengths() {
         let key_pair = checked_mldsa_keypair();
-        let cfg = ToriiOperatorSignatures {
-            enabled: true,
-            allow_node_key: false,
-            allowed_public_keys: vec![key_pair.public_key().clone()],
-            max_clock_skew: Duration::from_secs(60),
-            nonce_ttl: Duration::from_secs(300),
-            replay_cache_capacity: NonZeroUsize::new(64).unwrap(),
-        };
-        let auth = OperatorSignatures::new(
-            cfg,
-            checked_ed25519_keypair().public_key().clone(),
-            1024,
-            crate::routing::MaybeTelemetry::disabled(),
-        )
-        .expect("valid operator-signature test config");
+        let auth = operator_signatures_for_allowed_key(&key_pair);
         let uri: crate::Uri = "/v1/configuration?b=2&a=1".parse().unwrap();
         let body = b"{\"foo\":1}";
 
@@ -1809,21 +1743,7 @@ mod tests {
     #[test]
     fn signed_request_headers_authorize_successfully() {
         let key_pair = checked_ed25519_keypair();
-        let cfg = ToriiOperatorSignatures {
-            enabled: true,
-            allow_node_key: true,
-            allowed_public_keys: Vec::new(),
-            max_clock_skew: Duration::from_secs(60),
-            nonce_ttl: Duration::from_secs(300),
-            replay_cache_capacity: NonZeroUsize::new(64).unwrap(),
-        };
-        let auth = OperatorSignatures::new(
-            cfg,
-            key_pair.public_key().clone(),
-            1024,
-            crate::routing::MaybeTelemetry::disabled(),
-        )
-        .expect("valid operator-signature test config");
+        let auth = operator_signatures_with_capacity(&key_pair, 64);
         let uri: crate::Uri = iroha_torii_shared::uri::CONFIGURATION.parse().unwrap();
         let headers = signed_request_headers(&key_pair, &crate::Method::GET, &uri, &[])
             .expect("operator signature headers");

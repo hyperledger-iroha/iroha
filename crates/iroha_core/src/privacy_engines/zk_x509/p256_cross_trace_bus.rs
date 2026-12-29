@@ -195,9 +195,11 @@ pub(crate) enum P256CrossTraceEndpointV1 {
     /// Window, reduction, result-x, or low-s source cell.
     External,
     /// Arithmetic `c`-bit endpoint reserved for scalar-bit source binding.
+    #[cfg(test)]
     ScalarArithmetic,
     /// Canonical per-window bit endpoint reserved for scalar-bit source
     /// binding.
+    #[cfg(test)]
     ScalarWindow,
 }
 
@@ -206,7 +208,9 @@ impl P256CrossTraceEndpointV1 {
         match self {
             Self::Writer => F(1),
             Self::External => F(2),
+            #[cfg(test)]
             Self::ScalarArithmetic => F(3),
+            #[cfg(test)]
             Self::ScalarWindow => F(4),
         }
     }

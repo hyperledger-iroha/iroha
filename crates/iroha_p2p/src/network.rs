@@ -517,62 +517,62 @@ static LOW_THROTTLED_BROADCASTS: AtomicU64 = AtomicU64::new(0);
 static TRUST_GOSSIP_SKIPPED_CAP_OFF: AtomicU64 = AtomicU64::new(0);
 /// Count of inbound messages dropped because subscriber queues are full.
 static SUBSCRIBER_QUEUE_FULL: AtomicU64 = AtomicU64::new(0);
-static SUBSCRIBER_QUEUE_FULL_CONSENSUS_SAFETY: AtomicU64 = AtomicU64::new(0);
-static SUBSCRIBER_QUEUE_FULL_CONSENSUS: AtomicU64 = AtomicU64::new(0);
-static SUBSCRIBER_QUEUE_FULL_CONSENSUS_CHUNK: AtomicU64 = AtomicU64::new(0);
-static SUBSCRIBER_QUEUE_FULL_CONTROL: AtomicU64 = AtomicU64::new(0);
-static SUBSCRIBER_QUEUE_FULL_BLOCK_SYNC: AtomicU64 = AtomicU64::new(0);
-static SUBSCRIBER_QUEUE_FULL_TX_GOSSIP: AtomicU64 = AtomicU64::new(0);
-static SUBSCRIBER_QUEUE_FULL_PEER_GOSSIP: AtomicU64 = AtomicU64::new(0);
-static SUBSCRIBER_QUEUE_FULL_HEALTH: AtomicU64 = AtomicU64::new(0);
-static SUBSCRIBER_QUEUE_FULL_OTHER: AtomicU64 = AtomicU64::new(0);
 /// Count of inbound frames dropped because no subscriber matches the topic.
 static SUBSCRIBER_UNROUTED: AtomicU64 = AtomicU64::new(0);
-static SUBSCRIBER_UNROUTED_CONSENSUS_SAFETY: AtomicU64 = AtomicU64::new(0);
-static SUBSCRIBER_UNROUTED_CONSENSUS: AtomicU64 = AtomicU64::new(0);
-static SUBSCRIBER_UNROUTED_CONSENSUS_CHUNK: AtomicU64 = AtomicU64::new(0);
-static SUBSCRIBER_UNROUTED_CONTROL: AtomicU64 = AtomicU64::new(0);
-static SUBSCRIBER_UNROUTED_BLOCK_SYNC: AtomicU64 = AtomicU64::new(0);
-static SUBSCRIBER_UNROUTED_TX_GOSSIP: AtomicU64 = AtomicU64::new(0);
-static SUBSCRIBER_UNROUTED_PEER_GOSSIP: AtomicU64 = AtomicU64::new(0);
-static SUBSCRIBER_UNROUTED_HEALTH: AtomicU64 = AtomicU64::new(0);
-static SUBSCRIBER_UNROUTED_OTHER: AtomicU64 = AtomicU64::new(0);
 /// Count of per-peer post channel overflows (bounded per-topic channels).
 static POST_OVERFLOWS: AtomicU64 = AtomicU64::new(0);
-/// Per-topic frame cap violations
-static CAP_VIOL_CONSENSUS: AtomicU64 = AtomicU64::new(0);
-static CAP_VIOL_CONSENSUS_SAFETY: AtomicU64 = AtomicU64::new(0);
-static CAP_VIOL_CONTROL: AtomicU64 = AtomicU64::new(0);
-static CAP_VIOL_BLOCK_SYNC: AtomicU64 = AtomicU64::new(0);
-static CAP_VIOL_TX_GOSSIP: AtomicU64 = AtomicU64::new(0);
-static CAP_VIOL_PEER_GOSSIP: AtomicU64 = AtomicU64::new(0);
-static CAP_VIOL_HEALTH: AtomicU64 = AtomicU64::new(0);
-static CAP_VIOL_OTHER: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_CONSENSUS: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_CONSENSUS_SAFETY: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_CONTROL: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_BLOCK_SYNC: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_TX_GOSSIP: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_PEER_GOSSIP: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_HEALTH: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_OTHER: AtomicU64 = AtomicU64::new(0);
-// Per-priority breakdown (High/Low) per topic
-static POST_OVERFLOWS_HI_CONSENSUS: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_HI_CONSENSUS_SAFETY: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_HI_CONTROL: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_HI_BLOCK_SYNC: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_HI_TX_GOSSIP: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_HI_PEER_GOSSIP: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_HI_HEALTH: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_HI_OTHER: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_LO_CONSENSUS: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_LO_CONSENSUS_SAFETY: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_LO_CONTROL: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_LO_BLOCK_SYNC: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_LO_TX_GOSSIP: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_LO_PEER_GOSSIP: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_LO_HEALTH: AtomicU64 = AtomicU64::new(0);
-static POST_OVERFLOWS_LO_OTHER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum TopicMetric {
+    ConsensusSafety,
+    Consensus,
+    ConsensusChunk,
+    Control,
+    BlockSync,
+    TxGossip,
+    PeerGossip,
+    Health,
+    Other,
+}
+
+const TOPIC_METRIC_COUNT: usize = 9;
+type TopicCounters = [AtomicU64; TOPIC_METRIC_COUNT];
+static SUBSCRIBER_QUEUE_FULL_BY_TOPIC: TopicCounters =
+    [const { AtomicU64::new(0) }; TOPIC_METRIC_COUNT];
+static SUBSCRIBER_UNROUTED_BY_TOPIC: TopicCounters =
+    [const { AtomicU64::new(0) }; TOPIC_METRIC_COUNT];
+static CAP_VIOLATIONS_BY_TOPIC: TopicCounters = [const { AtomicU64::new(0) }; TOPIC_METRIC_COUNT];
+static POST_OVERFLOWS_BY_TOPIC: TopicCounters = [const { AtomicU64::new(0) }; TOPIC_METRIC_COUNT];
+static POST_OVERFLOWS_HIGH_BY_TOPIC: TopicCounters =
+    [const { AtomicU64::new(0) }; TOPIC_METRIC_COUNT];
+static POST_OVERFLOWS_LOW_BY_TOPIC: TopicCounters =
+    [const { AtomicU64::new(0) }; TOPIC_METRIC_COUNT];
+
+fn subscriber_topic_metric(topic: message::Topic) -> TopicMetric {
+    match topic {
+        message::Topic::ConsensusSafety => TopicMetric::ConsensusSafety,
+        message::Topic::Consensus | message::Topic::ConsensusPayload => TopicMetric::Consensus,
+        message::Topic::ConsensusChunk => TopicMetric::ConsensusChunk,
+        message::Topic::Control => TopicMetric::Control,
+        message::Topic::BlockSync => TopicMetric::BlockSync,
+        message::Topic::TxGossip | message::Topic::TxGossipRestricted => TopicMetric::TxGossip,
+        message::Topic::PeerGossip | message::Topic::TrustGossip => TopicMetric::PeerGossip,
+        message::Topic::Health => TopicMetric::Health,
+        message::Topic::Other => TopicMetric::Other,
+    }
+}
+
+fn transport_topic_metric(topic: message::Topic) -> TopicMetric {
+    match topic {
+        message::Topic::ConsensusChunk | message::Topic::BlockSync => TopicMetric::BlockSync,
+        other => subscriber_topic_metric(other),
+    }
+}
+
+fn topic_counter(counters: &TopicCounters, metric: TopicMetric) -> &AtomicU64 {
+    &counters[metric as usize]
+}
 
 // Jittered exponential backoff for reconnect attempts.
 const BACKOFF_INITIAL: Duration = Duration::from_millis(100);
@@ -726,11 +726,6 @@ impl<T: Encode> RelayMessage<T> {
         let mut forwarded = self.clone();
         forwarded.ttl = ttl;
         forwarded
-    }
-
-    #[allow(dead_code)]
-    fn decremented_ttl(&self) -> Option<u8> {
-        self.ttl.checked_sub(1)
     }
 }
 
@@ -1345,15 +1340,7 @@ impl<T: Pload + message::ClassifyTopic> DeferredPeerFrameQueue<T> {
             dropped = dropped.saturating_add(Self::prune_expired(entries, now, self.ttl));
             !entries.is_empty()
         });
-        self.safety_burst_by_peer.retain(|peer_id, _| {
-            self.by_peer.contains_key(peer_id) || self.safety_by_peer.contains_key(peer_id)
-        });
-        self.retry_peers.retain(|peer_id| {
-            self.by_peer.contains_key(peer_id) || self.safety_by_peer.contains_key(peer_id)
-        });
-        self.retry_members.retain(|peer_id| {
-            self.by_peer.contains_key(peer_id) || self.safety_by_peer.contains_key(peer_id)
-        });
+        self.retain_live_scheduling_metadata();
         dropped
     }
 
@@ -2097,6 +2084,55 @@ pub struct NetworkReplyRouteTestFixture {
 
 #[cfg(any(test, feature = "test-fixtures"))]
 impl NetworkReplyRouteTestFixture {
+    fn owns_valid_route(&self, route: &NetworkReplyRoute) -> bool {
+        Arc::ptr_eq(&self.owner, &route.tenure.owner) && route.validate_delivery_binding().is_ok()
+    }
+
+    fn take_connection_id(&mut self) -> ConnectionId {
+        let connection_id = self.next_connection_id;
+        self.next_connection_id = connection_id
+            .checked_add(1)
+            .expect("test reply-route connection id cannot wrap");
+        connection_id
+    }
+
+    fn take_connection(&mut self) -> (ConnectionId, u128) {
+        let connection_id = self.take_connection_id();
+        let connection_ordinal = self.next_connection_ordinal;
+        self.next_connection_ordinal = connection_ordinal
+            .checked_add(1)
+            .expect("test reply-route connection ordinal cannot wrap");
+        (connection_id, connection_ordinal)
+    }
+
+    fn take_delivery_ordinal(&mut self) -> u128 {
+        let delivery_ordinal = self.next_delivery_ordinal;
+        self.next_delivery_ordinal = delivery_ordinal
+            .checked_add(1)
+            .expect("test reply-route delivery ordinal cannot wrap");
+        delivery_ordinal
+    }
+
+    fn tenure(
+        &self,
+        delivery_peer: PeerId,
+        connection_id: ConnectionId,
+        connection_ordinal: u128,
+    ) -> Arc<ReliableReplyRouteTenure> {
+        Arc::new(ReliableReplyRouteTenure {
+            owner: Arc::clone(&self.owner),
+            _source_credits: crate::peer::message::AuthenticatedSourceCredits::new(1),
+            delivery_peer,
+            connection_id,
+            connection_ordinal,
+            source_capacity: self.source_capacity,
+            delivery_active: AtomicBool::new(true),
+            reply_writable: AtomicBool::new(true),
+            delivery_drain: InboundDeliveryDrain::completed_for_test(),
+            termination_seen: AtomicBool::new(false),
+        })
+    }
+
     /// Create an isolated actor authority whose routes are delivered through
     /// `delivery_peer`.
     #[must_use]
@@ -2143,32 +2179,11 @@ impl NetworkReplyRouteTestFixture {
         semantic_target: PeerId,
         delivery_peer: PeerId,
     ) -> NetworkReplyRoute {
-        let connection_id = self.next_connection_id;
-        self.next_connection_id = connection_id
-            .checked_add(1)
-            .expect("test reply-route connection id cannot wrap");
-        let connection_ordinal = self.next_connection_ordinal;
-        self.next_connection_ordinal = connection_ordinal
-            .checked_add(1)
-            .expect("test reply-route connection ordinal cannot wrap");
-        let delivery_ordinal = self.next_delivery_ordinal;
-        self.next_delivery_ordinal = delivery_ordinal
-            .checked_add(1)
-            .expect("test reply-route delivery ordinal cannot wrap");
+        let (connection_id, connection_ordinal) = self.take_connection();
+        let delivery_ordinal = self.take_delivery_ordinal();
         NetworkReplyRoute::new(
             semantic_target,
-            Arc::new(ReliableReplyRouteTenure {
-                owner: Arc::clone(&self.owner),
-                _source_credits: crate::peer::message::AuthenticatedSourceCredits::new(1),
-                delivery_peer,
-                connection_id,
-                connection_ordinal,
-                source_capacity: self.source_capacity,
-                delivery_active: AtomicBool::new(true),
-                reply_writable: AtomicBool::new(true),
-                delivery_drain: InboundDeliveryDrain::completed_for_test(),
-                termination_seen: AtomicBool::new(false),
-            }),
+            self.tenure(delivery_peer, connection_id, connection_ordinal),
             delivery_ordinal,
         )
     }
@@ -2180,19 +2195,13 @@ impl NetworkReplyRouteTestFixture {
     /// actor-global delivery ordinal.
     #[must_use]
     pub fn redeliver(&mut self, prior: &NetworkReplyRoute) -> Option<NetworkReplyRoute> {
-        if !Arc::ptr_eq(&self.owner, &prior.tenure.owner)
-            || prior.validate_delivery_binding().is_err()
-        {
+        if !self.owns_valid_route(prior) {
             return None;
         }
-        let delivery_ordinal = self.next_delivery_ordinal;
-        self.next_delivery_ordinal = delivery_ordinal
-            .checked_add(1)
-            .expect("test reply-route delivery ordinal cannot wrap");
         Some(NetworkReplyRoute::new(
             prior.semantic_target.clone(),
             Arc::clone(&prior.tenure),
-            delivery_ordinal,
+            self.take_delivery_ordinal(),
         ))
     }
 
@@ -2209,31 +2218,11 @@ impl NetworkReplyRouteTestFixture {
         semantic_target: PeerId,
         delivery_peer: PeerId,
     ) -> Option<NetworkReplyRoute> {
-        if !Arc::ptr_eq(&self.owner, &prior.tenure.owner)
-            || prior.validate_delivery_binding().is_err()
-        {
+        if !self.owns_valid_route(prior) {
             return None;
         }
-        let connection_id = self.next_connection_id;
-        self.next_connection_id = connection_id
-            .checked_add(1)
-            .expect("test reply-route connection id cannot wrap");
-        let connection_ordinal = self.next_connection_ordinal;
-        self.next_connection_ordinal = connection_ordinal
-            .checked_add(1)
-            .expect("test reply-route connection ordinal cannot wrap");
-        let tenure = Arc::new(ReliableReplyRouteTenure {
-            owner: Arc::clone(&self.owner),
-            _source_credits: crate::peer::message::AuthenticatedSourceCredits::new(1),
-            delivery_peer,
-            connection_id,
-            connection_ordinal,
-            source_capacity: self.source_capacity,
-            delivery_active: AtomicBool::new(true),
-            reply_writable: AtomicBool::new(true),
-            delivery_drain: InboundDeliveryDrain::completed_for_test(),
-            termination_seen: AtomicBool::new(false),
-        });
+        let (connection_id, connection_ordinal) = self.take_connection();
+        let tenure = self.tenure(delivery_peer, connection_id, connection_ordinal);
         Some(NetworkReplyRoute {
             semantic_target,
             tenure,
@@ -2255,31 +2244,16 @@ impl NetworkReplyRouteTestFixture {
         semantic_target: PeerId,
         delivery_peer: PeerId,
     ) -> Option<NetworkReplyRoute> {
-        if !Arc::ptr_eq(&self.owner, &prior.tenure.owner)
-            || prior.validate_delivery_binding().is_err()
-        {
+        if !self.owns_valid_route(prior) {
             return None;
         }
-        let connection_id = self.next_connection_id;
-        self.next_connection_id = connection_id
-            .checked_add(1)
-            .expect("test reply-route connection id cannot wrap");
-        let delivery_ordinal = self.next_delivery_ordinal;
-        self.next_delivery_ordinal = delivery_ordinal
-            .checked_add(1)
-            .expect("test reply-route delivery ordinal cannot wrap");
-        let tenure = Arc::new(ReliableReplyRouteTenure {
-            owner: Arc::clone(&self.owner),
-            _source_credits: crate::peer::message::AuthenticatedSourceCredits::new(1),
+        let connection_id = self.take_connection_id();
+        let delivery_ordinal = self.take_delivery_ordinal();
+        let tenure = self.tenure(
             delivery_peer,
             connection_id,
-            connection_ordinal: prior.tenure.connection_ordinal,
-            source_capacity: self.source_capacity,
-            delivery_active: AtomicBool::new(true),
-            reply_writable: AtomicBool::new(true),
-            delivery_drain: InboundDeliveryDrain::completed_for_test(),
-            termination_seen: AtomicBool::new(false),
-        });
+            prior.tenure.connection_ordinal,
+        );
         Some(NetworkReplyRoute::new(
             semantic_target,
             tenure,
@@ -2800,6 +2774,35 @@ struct NetworkReplyRoutesMergeTransition {
 }
 
 impl NetworkReplyRoutesMergeTransition {
+    fn new(
+        left: NetworkReplyRoutes,
+        right: NetworkReplyRoutes,
+        merged: &NetworkReplyRoutes,
+    ) -> Self {
+        let transition = Self {
+            left,
+            right,
+            merged: merged.clone(),
+        };
+        debug_assert!(transition.left.has_valid_container_shape());
+        debug_assert!(transition.right.has_valid_container_shape());
+        debug_assert!(transition.merged.has_valid_container_shape());
+        transition
+    }
+
+    fn fmt_named(
+        &self,
+        formatter: &mut core::fmt::Formatter<'_>,
+        name: &'static str,
+    ) -> core::fmt::Result {
+        formatter
+            .debug_struct(name)
+            .field("left_attempts", &self.left.attempts.len())
+            .field("right_attempts", &self.right.attempts.len())
+            .field("merged_attempts", &self.merged.attempts.len())
+            .finish_non_exhaustive()
+    }
+
     fn into_output(
         self,
         left: &NetworkReplyRoutes,
@@ -2825,12 +2828,8 @@ pub struct NetworkReplyRoutesStrictMergeReceipt {
 
 impl core::fmt::Debug for NetworkReplyRoutesStrictMergeReceipt {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter
-            .debug_struct("NetworkReplyRoutesStrictMergeReceipt")
-            .field("left_attempts", &self.transition.left.attempts.len())
-            .field("right_attempts", &self.transition.right.attempts.len())
-            .field("merged_attempts", &self.transition.merged.attempts.len())
-            .finish_non_exhaustive()
+        self.transition
+            .fmt_named(formatter, "NetworkReplyRoutesStrictMergeReceipt")
     }
 }
 
@@ -2856,12 +2855,8 @@ pub struct NetworkReplyRoutesObservedMergeReceipt {
 
 impl core::fmt::Debug for NetworkReplyRoutesObservedMergeReceipt {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter
-            .debug_struct("NetworkReplyRoutesObservedMergeReceipt")
-            .field("left_attempts", &self.transition.left.attempts.len())
-            .field("right_attempts", &self.transition.right.attempts.len())
-            .field("merged_attempts", &self.transition.merged.attempts.len())
-            .finish_non_exhaustive()
+        self.transition
+            .fmt_named(formatter, "NetworkReplyRoutesObservedMergeReceipt")
     }
 }
 
@@ -3113,18 +3108,9 @@ impl NetworkReplyRoutes {
         for route in candidate.iter().cloned() {
             merged.attach(route)?;
         }
-        let receipt = NetworkReplyRoutesStrictMergeReceipt {
-            transition: NetworkReplyRoutesMergeTransition {
-                left,
-                right,
-                merged: merged.clone(),
-            },
-        };
-        debug_assert!(receipt.transition.left.has_valid_container_shape());
-        debug_assert!(receipt.transition.right.has_valid_container_shape());
-        debug_assert!(receipt.transition.merged.has_valid_container_shape());
+        let transition = NetworkReplyRoutesMergeTransition::new(left, right, &merged);
         *self = merged;
-        Ok(receipt)
+        Ok(NetworkReplyRoutesStrictMergeReceipt { transition })
     }
 
     /// Reconcile an independently observed route history atomically.
@@ -3189,18 +3175,9 @@ impl NetworkReplyRoutes {
             }
         }
         merged.retain_active();
-        let receipt = NetworkReplyRoutesObservedMergeReceipt {
-            transition: NetworkReplyRoutesMergeTransition {
-                left,
-                right,
-                merged: merged.clone(),
-            },
-        };
-        debug_assert!(receipt.transition.left.has_valid_container_shape());
-        debug_assert!(receipt.transition.right.has_valid_container_shape());
-        debug_assert!(receipt.transition.merged.has_valid_container_shape());
+        let transition = NetworkReplyRoutesMergeTransition::new(left, right, &merged);
         *self = merged;
-        Ok(receipt)
+        Ok(NetworkReplyRoutesObservedMergeReceipt { transition })
     }
 
     fn same_exact_history(&self, other: &Self) -> bool {
@@ -3279,6 +3256,47 @@ impl NetworkReplyRoutes {
             && histories_do_not_collide
     }
 
+    fn collision_error(
+        first: &BTreeMap<NetworkReplySourceKey, NetworkReplyRoute>,
+        second: Option<&BTreeMap<NetworkReplySourceKey, NetworkReplyRoute>>,
+        route: &NetworkReplyRoute,
+    ) -> Option<NetworkReplyRouteError> {
+        let delivery_collision = |routes: &BTreeMap<NetworkReplySourceKey, NetworkReplyRoute>| {
+            routes
+                .values()
+                .any(|prior| prior.equal_ordinal_different_tenure(route))
+        };
+        if delivery_collision(first) || second.is_some_and(delivery_collision) {
+            return Some(NetworkReplyRouteError::EqualOrdinalDifferentTenure);
+        }
+        let connection_collision = |routes: &BTreeMap<NetworkReplySourceKey, NetworkReplyRoute>| {
+            routes
+                .values()
+                .any(|prior| prior.equal_connection_ordinal_different_tenure(route))
+        };
+        (connection_collision(first) || second.is_some_and(connection_collision))
+            .then_some(NetworkReplyRouteError::EqualConnectionOrdinalDifferentTenure)
+    }
+
+    fn candidate_collision_error(
+        history: &[(&NetworkReplySourceKey, &NetworkReplyRoute)],
+    ) -> Option<NetworkReplyRouteError> {
+        let any_collision = |collision: fn(&NetworkReplyRoute, &NetworkReplyRoute) -> bool| {
+            history.iter().enumerate().any(|(index, (_, route))| {
+                history[index + 1..]
+                    .iter()
+                    .any(|(_, other)| collision(route, other))
+            })
+        };
+        if any_collision(NetworkReplyRoute::equal_ordinal_different_tenure) {
+            Some(NetworkReplyRouteError::EqualOrdinalDifferentTenure)
+        } else if any_collision(NetworkReplyRoute::equal_connection_ordinal_different_tenure) {
+            Some(NetworkReplyRouteError::EqualConnectionOrdinalDifferentTenure)
+        } else {
+            None
+        }
+    }
+
     fn preflight_merge(&self, candidate: &Self) -> Result<(), NetworkReplyRouteError> {
         for route in self
             .attempts
@@ -3314,53 +3332,14 @@ impl NetworkReplyRoutes {
             if self.semantic_target != route.semantic_target {
                 return Err(NetworkReplyRouteError::Retargeted);
             }
-            if self
-                .attempts
-                .values()
-                .chain(self.retired_attempts.values())
-                .any(|prior| {
-                    prior.equal_ordinal_different_tenure(route)
-                        || prior.equal_connection_ordinal_different_tenure(route)
-                })
+            if let Some(error) =
+                Self::collision_error(&self.attempts, Some(&self.retired_attempts), route)
             {
-                return Err(
-                    if self
-                        .attempts
-                        .values()
-                        .chain(self.retired_attempts.values())
-                        .any(|prior| prior.equal_ordinal_different_tenure(route))
-                    {
-                        NetworkReplyRouteError::EqualOrdinalDifferentTenure
-                    } else {
-                        NetworkReplyRouteError::EqualConnectionOrdinalDifferentTenure
-                    },
-                );
+                return Err(error);
             }
         }
-        if candidate_history
-            .iter()
-            .enumerate()
-            .any(|(index, (_, route))| {
-                candidate_history[index + 1..].iter().any(|(_, other)| {
-                    route.equal_ordinal_different_tenure(other)
-                        || route.equal_connection_ordinal_different_tenure(other)
-                })
-            })
-        {
-            let delivery_collision =
-                candidate_history
-                    .iter()
-                    .enumerate()
-                    .any(|(index, (_, route))| {
-                        candidate_history[index + 1..]
-                            .iter()
-                            .any(|(_, other)| route.equal_ordinal_different_tenure(other))
-                    });
-            return Err(if delivery_collision {
-                NetworkReplyRouteError::EqualOrdinalDifferentTenure
-            } else {
-                NetworkReplyRouteError::EqualConnectionOrdinalDifferentTenure
-            });
+        if let Some(error) = Self::candidate_collision_error(&candidate_history) {
+            return Err(error);
         }
         Ok(())
     }
@@ -3376,21 +3355,8 @@ impl NetworkReplyRoutes {
         if self.semantic_target != route.semantic_target {
             return Err(NetworkReplyRouteError::Retargeted);
         }
-        if self.attempts.values().any(|prior| {
-            prior.equal_ordinal_different_tenure(&route)
-                || prior.equal_connection_ordinal_different_tenure(&route)
-        }) {
-            return Err(
-                if self
-                    .attempts
-                    .values()
-                    .any(|prior| prior.equal_ordinal_different_tenure(&route))
-                {
-                    NetworkReplyRouteError::EqualOrdinalDifferentTenure
-                } else {
-                    NetworkReplyRouteError::EqualConnectionOrdinalDifferentTenure
-                },
-            );
+        if let Some(error) = Self::collision_error(&self.attempts, None, &route) {
+            return Err(error);
         }
         let source = route.source_key();
         if let Some(prior) = self.attempts.get(&source) {
@@ -3418,21 +3384,8 @@ impl NetworkReplyRoutes {
         &self,
         route: &NetworkReplyRoute,
     ) -> Result<(), NetworkReplyRouteError> {
-        if self.retired_attempts.values().any(|retired| {
-            retired.equal_ordinal_different_tenure(route)
-                || retired.equal_connection_ordinal_different_tenure(route)
-        }) {
-            return Err(
-                if self
-                    .retired_attempts
-                    .values()
-                    .any(|retired| retired.equal_ordinal_different_tenure(route))
-                {
-                    NetworkReplyRouteError::EqualOrdinalDifferentTenure
-                } else {
-                    NetworkReplyRouteError::EqualConnectionOrdinalDifferentTenure
-                },
-            );
+        if let Some(error) = Self::collision_error(&self.retired_attempts, None, route) {
+            return Err(error);
         }
         if let Some(retired) = self.retired_attempts.get(&route.source_key()) {
             match route.source_update_from(retired)? {
@@ -3460,27 +3413,10 @@ impl NetworkReplyRoutes {
         if self.source_capacity != retired.tenure.source_capacity {
             return Err(NetworkReplyRouteError::ForeignOwner);
         }
-        if self
-            .attempts
-            .values()
-            .chain(self.retired_attempts.values())
-            .any(|current| {
-                current.equal_ordinal_different_tenure(&retired)
-                    || current.equal_connection_ordinal_different_tenure(&retired)
-            })
+        if let Some(error) =
+            Self::collision_error(&self.attempts, Some(&self.retired_attempts), &retired)
         {
-            return Err(
-                if self
-                    .attempts
-                    .values()
-                    .chain(self.retired_attempts.values())
-                    .any(|current| current.equal_ordinal_different_tenure(&retired))
-                {
-                    NetworkReplyRouteError::EqualOrdinalDifferentTenure
-                } else {
-                    NetworkReplyRouteError::EqualConnectionOrdinalDifferentTenure
-                },
-            );
+            return Err(error);
         }
         let source = retired.source_key();
         let retires_live_attempt = self
@@ -3759,6 +3695,23 @@ struct NetworkActorProgressState {
     ticket_drop_cancellations: usize,
 }
 
+impl NetworkActorProgressState {
+    #[inline]
+    fn owns_same_broadcast(
+        &self,
+        source: &ActorProgressSource,
+        shape: ProgressTicketShape,
+    ) -> bool {
+        shape.broadcast
+            && shape.authority.is_some()
+            && self.retained_by_source.get(source).is_some_and(|retained| {
+                retained.broadcast
+                    && retained.request_digest == shape.request_digest
+                    && retained.authority == shape.authority
+            })
+    }
+}
+
 /// Per-source service position owned by a caller retrying progress admission.
 ///
 /// The ticket contains no payload, but carries a digest binding it to the
@@ -3910,6 +3863,66 @@ impl Drop for NetworkActorAdmissionTicket {
     }
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
+struct NetworkReplyProgressTestInput {
+    stream_wire_bytes: usize,
+    shape: ProgressTicketShape,
+    source: ActorProgressSource,
+    authority: ProgressDeliveryAuthority,
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
+fn reply_progress_test_input<T>(
+    post: &Post<T>,
+    route: &NetworkReplyRoute,
+    reply_writer_timeout_attempt: u8,
+) -> NetworkReplyProgressTestInput
+where
+    T: Pload + message::ClassifyTopic,
+{
+    assert_eq!(
+        &post.peer_id,
+        route.semantic_target(),
+        "test reply post must retain the route's semantic target"
+    );
+    let topic = post.data.topic();
+    let subscriber_route = post.data.subscriber_route();
+    assert!(
+        is_reliable_progress_route(topic, subscriber_route),
+        "test reply post must use a reliable-progress route"
+    );
+    let mut canonical_post = post.clone();
+    canonical_post.priority =
+        canonical_outbound_priority(topic, subscriber_route, canonical_post.priority);
+    // Test fixtures have no local peer/encryptor context from which to
+    // reproduce the production stream charge, so retain a deterministic
+    // positive budget from the same canonical payload serialization used by
+    // actor admission.
+    let stream_wire_bytes = ncore::encoded_payload_len(&canonical_post.data)
+        .expect("test reply payload must have a canonical Norito encoding")
+        .max(1);
+    let canonical = NetworkMessage::Post(canonical_post);
+    let class = ActorProgressClass::for_route(topic, subscriber_route)
+        .expect("reliable test reply route must have an actor class");
+    let authority = ProgressDeliveryAuthority::Reply(route.clone());
+    NetworkReplyProgressTestInput {
+        stream_wire_bytes,
+        shape: ProgressTicketShape {
+            topic,
+            stream_wire_bytes,
+            broadcast: false,
+            reply_writer_timeout_attempt: Some(reply_writer_timeout_attempt),
+            request_digest: progress_ticket_request_digest(&canonical),
+            authority: Some(authority.identity()),
+        },
+        source: ActorProgressSource {
+            target: Some(route.tenure.delivery_peer.clone()),
+            class,
+        },
+        authority,
+    }
+}
+
 /// Test-only owner of a genuine actor-admission waiter and its cancellation witness.
 ///
 /// This fixture is absent unless tests or the `test-fixtures` feature are
@@ -3949,39 +3962,12 @@ impl NetworkActorAdmissionTicketTestFixture {
             route.is_reply_writable(),
             "test reply route must accept admission"
         );
-        assert_eq!(
-            &post.peer_id,
-            route.semantic_target(),
-            "test reply post must retain the route's semantic target"
-        );
-        let topic = post.data.topic();
-        let subscriber_route = post.data.subscriber_route();
-        assert!(
-            is_reliable_progress_route(topic, subscriber_route),
-            "test reply post must use a reliable-progress route"
-        );
-        let mut canonical_post = post.clone();
-        canonical_post.priority =
-            canonical_outbound_priority(topic, subscriber_route, canonical_post.priority);
-        let stream_wire_bytes = ncore::encoded_payload_len(&canonical_post.data)
-            .expect("test reply payload must have a canonical Norito encoding")
-            .max(1);
-        let canonical = NetworkMessage::Post(canonical_post);
-        let class = ActorProgressClass::for_route(topic, subscriber_route)
-            .expect("reliable test reply route must have an actor class");
-        let authority = ProgressDeliveryAuthority::Reply(route.clone());
-        let shape = ProgressTicketShape {
-            topic,
+        let NetworkReplyProgressTestInput {
             stream_wire_bytes,
-            broadcast: false,
-            reply_writer_timeout_attempt: Some(reply_writer_timeout_attempt),
-            request_digest: progress_ticket_request_digest(&canonical),
-            authority: Some(authority.identity()),
-        };
-        let source = ActorProgressSource {
-            target: Some(route.tenure.delivery_peer.clone()),
-            class,
-        };
+            shape,
+            source,
+            authority,
+        } = reply_progress_test_input(post, route, reply_writer_timeout_attempt);
         let fixture = Self {
             budget: NetworkActorProgressBudget::new(stream_wire_bytes, 1, 1)
                 .expect("test actor admission geometry must fit"),
@@ -4549,49 +4535,20 @@ impl NetworkReplyFlushAckTestFixture {
         T: Pload + message::ClassifyTopic,
     {
         assert!(route.is_active(), "test reply route must remain active");
-        assert_eq!(
-            &post.peer_id,
-            route.semantic_target(),
-            "test reply post must retain the route's semantic target"
-        );
-        let topic = post.data.topic();
-        let subscriber_route = post.data.subscriber_route();
-        assert!(
-            is_reliable_progress_route(topic, subscriber_route),
-            "test reply post must use a reliable-progress route"
-        );
-        let mut canonical_post = post.clone();
-        canonical_post.priority =
-            canonical_outbound_priority(topic, subscriber_route, canonical_post.priority);
-        // The fixture has no local peer/encryptor context from which to reproduce
-        // the production stream charge, so retain a deterministic positive budget
-        // from the same canonical payload serialization used by actor admission.
-        let stream_wire_bytes = ncore::encoded_payload_len(&canonical_post.data)
-            .expect("test reply payload must have a canonical Norito encoding")
-            .max(1);
-        let canonical = NetworkMessage::Post(canonical_post);
-        let class = ActorProgressClass::for_route(topic, subscriber_route)
-            .expect("reliable test reply route must have an actor class");
+        let NetworkReplyProgressTestInput {
+            stream_wire_bytes,
+            shape,
+            source,
+            authority,
+        } = reply_progress_test_input(post, route, reply_writer_timeout_attempt);
         let ticket = NetworkActorAdmittedTicketIdentity {
             budget: NetworkActorProgressBudget::new(stream_wire_bytes, 1, 1)
                 .expect("test flush identity geometry must be valid"),
             id: 0,
             rank: 1,
-            shape: ProgressTicketShape {
-                topic,
-                stream_wire_bytes,
-                broadcast: false,
-                reply_writer_timeout_attempt: Some(reply_writer_timeout_attempt),
-                request_digest: progress_ticket_request_digest(&canonical),
-                authority: Some(ProgressAuthorityIdentity::Reply(
-                    route.tenure.connection_ordinal,
-                )),
-            },
-            source: ActorProgressSource {
-                target: Some(route.tenure.delivery_peer.clone()),
-                class,
-            },
-            authority: ProgressDeliveryAuthority::Reply(route.clone()),
+            shape,
+            source,
+            authority,
         };
         let identity = NetworkReplyFlushIdentity::from_admitted_ticket(ticket)
             .expect("test completion must retain reply authority");
@@ -4869,34 +4826,14 @@ impl NetworkActorProgressBudget {
                 drop(ticket);
                 return ProgressLeaseAttempt::InvalidTicket;
             }
-            if shape.broadcast
-                && shape.authority.is_some()
-                && state
-                    .retained_by_source
-                    .get(&source)
-                    .is_some_and(|retained| {
-                        retained.broadcast
-                            && retained.request_digest == shape.request_digest
-                            && retained.authority == shape.authority
-                    })
-            {
+            if state.owns_same_broadcast(&source, shape) {
                 drop(state);
                 drop(ticket);
                 return ProgressLeaseAttempt::SameRequestAlreadyOwned;
             }
             ticket
         } else {
-            if shape.broadcast
-                && shape.authority.is_some()
-                && state
-                    .retained_by_source
-                    .get(&source)
-                    .is_some_and(|retained| {
-                        retained.broadcast
-                            && retained.request_digest == shape.request_digest
-                            && retained.authority == shape.authority
-                    })
-            {
+            if state.owns_same_broadcast(&source, shape) {
                 return ProgressLeaseAttempt::SameRequestAlreadyOwned;
             }
             // Bound every source independently so several local producers can
@@ -5751,7 +5688,6 @@ pub(crate) struct TopicFrameCaps {
 }
 
 impl TopicFrameCaps {
-    #[cfg(test)]
     pub(crate) const fn uniform(bytes: usize) -> Self {
         Self {
             consensus: bytes,
@@ -5934,39 +5870,44 @@ pub fn subscriber_queue_full_count() -> u64 {
 }
 /// Returns the number of subscriber-queue drops for authoritative consensus safety traffic.
 pub fn subscriber_queue_full_consensus_safety_count() -> u64 {
-    SUBSCRIBER_QUEUE_FULL_CONSENSUS_SAFETY.load(Ordering::Relaxed)
+    topic_counter(
+        &SUBSCRIBER_QUEUE_FULL_BY_TOPIC,
+        TopicMetric::ConsensusSafety,
+    )
+    .load(Ordering::Relaxed)
 }
 /// Returns the number of subscriber-queue drops for topic Consensus.
 pub fn subscriber_queue_full_consensus_count() -> u64 {
-    SUBSCRIBER_QUEUE_FULL_CONSENSUS.load(Ordering::Relaxed)
+    topic_counter(&SUBSCRIBER_QUEUE_FULL_BY_TOPIC, TopicMetric::Consensus).load(Ordering::Relaxed)
 }
 /// Returns the number of subscriber-queue drops for topic `ConsensusChunk`.
 pub fn subscriber_queue_full_consensus_chunk_count() -> u64 {
-    SUBSCRIBER_QUEUE_FULL_CONSENSUS_CHUNK.load(Ordering::Relaxed)
+    topic_counter(&SUBSCRIBER_QUEUE_FULL_BY_TOPIC, TopicMetric::ConsensusChunk)
+        .load(Ordering::Relaxed)
 }
 /// Returns the number of subscriber-queue drops for topic Control.
 pub fn subscriber_queue_full_control_count() -> u64 {
-    SUBSCRIBER_QUEUE_FULL_CONTROL.load(Ordering::Relaxed)
+    topic_counter(&SUBSCRIBER_QUEUE_FULL_BY_TOPIC, TopicMetric::Control).load(Ordering::Relaxed)
 }
 /// Returns the number of subscriber-queue drops for topic `BlockSync`.
 pub fn subscriber_queue_full_block_sync_count() -> u64 {
-    SUBSCRIBER_QUEUE_FULL_BLOCK_SYNC.load(Ordering::Relaxed)
+    topic_counter(&SUBSCRIBER_QUEUE_FULL_BY_TOPIC, TopicMetric::BlockSync).load(Ordering::Relaxed)
 }
 /// Returns the number of subscriber-queue drops for topic `TxGossip`.
 pub fn subscriber_queue_full_tx_gossip_count() -> u64 {
-    SUBSCRIBER_QUEUE_FULL_TX_GOSSIP.load(Ordering::Relaxed)
+    topic_counter(&SUBSCRIBER_QUEUE_FULL_BY_TOPIC, TopicMetric::TxGossip).load(Ordering::Relaxed)
 }
 /// Returns the number of subscriber-queue drops for topic `PeerGossip`.
 pub fn subscriber_queue_full_peer_gossip_count() -> u64 {
-    SUBSCRIBER_QUEUE_FULL_PEER_GOSSIP.load(Ordering::Relaxed)
+    topic_counter(&SUBSCRIBER_QUEUE_FULL_BY_TOPIC, TopicMetric::PeerGossip).load(Ordering::Relaxed)
 }
 /// Returns the number of subscriber-queue drops for topic Health.
 pub fn subscriber_queue_full_health_count() -> u64 {
-    SUBSCRIBER_QUEUE_FULL_HEALTH.load(Ordering::Relaxed)
+    topic_counter(&SUBSCRIBER_QUEUE_FULL_BY_TOPIC, TopicMetric::Health).load(Ordering::Relaxed)
 }
 /// Returns the number of subscriber-queue drops for topic Other.
 pub fn subscriber_queue_full_other_count() -> u64 {
-    SUBSCRIBER_QUEUE_FULL_OTHER.load(Ordering::Relaxed)
+    topic_counter(&SUBSCRIBER_QUEUE_FULL_BY_TOPIC, TopicMetric::Other).load(Ordering::Relaxed)
 }
 
 /// Returns the number of inbound messages dropped due to no matching subscriber.
@@ -5975,39 +5916,41 @@ pub fn subscriber_unrouted_count() -> u64 {
 }
 /// Returns the number of unrouted authoritative consensus safety messages.
 pub fn subscriber_unrouted_consensus_safety_count() -> u64 {
-    SUBSCRIBER_UNROUTED_CONSENSUS_SAFETY.load(Ordering::Relaxed)
+    topic_counter(&SUBSCRIBER_UNROUTED_BY_TOPIC, TopicMetric::ConsensusSafety)
+        .load(Ordering::Relaxed)
 }
 /// Returns the number of unrouted inbound messages for topic Consensus.
 pub fn subscriber_unrouted_consensus_count() -> u64 {
-    SUBSCRIBER_UNROUTED_CONSENSUS.load(Ordering::Relaxed)
+    topic_counter(&SUBSCRIBER_UNROUTED_BY_TOPIC, TopicMetric::Consensus).load(Ordering::Relaxed)
 }
 /// Returns the number of unrouted inbound messages for topic `ConsensusChunk`.
 pub fn subscriber_unrouted_consensus_chunk_count() -> u64 {
-    SUBSCRIBER_UNROUTED_CONSENSUS_CHUNK.load(Ordering::Relaxed)
+    topic_counter(&SUBSCRIBER_UNROUTED_BY_TOPIC, TopicMetric::ConsensusChunk)
+        .load(Ordering::Relaxed)
 }
 /// Returns the number of unrouted inbound messages for topic Control.
 pub fn subscriber_unrouted_control_count() -> u64 {
-    SUBSCRIBER_UNROUTED_CONTROL.load(Ordering::Relaxed)
+    topic_counter(&SUBSCRIBER_UNROUTED_BY_TOPIC, TopicMetric::Control).load(Ordering::Relaxed)
 }
 /// Returns the number of unrouted inbound messages for topic `BlockSync`.
 pub fn subscriber_unrouted_block_sync_count() -> u64 {
-    SUBSCRIBER_UNROUTED_BLOCK_SYNC.load(Ordering::Relaxed)
+    topic_counter(&SUBSCRIBER_UNROUTED_BY_TOPIC, TopicMetric::BlockSync).load(Ordering::Relaxed)
 }
 /// Returns the number of unrouted inbound messages for topic `TxGossip`.
 pub fn subscriber_unrouted_tx_gossip_count() -> u64 {
-    SUBSCRIBER_UNROUTED_TX_GOSSIP.load(Ordering::Relaxed)
+    topic_counter(&SUBSCRIBER_UNROUTED_BY_TOPIC, TopicMetric::TxGossip).load(Ordering::Relaxed)
 }
 /// Returns the number of unrouted inbound messages for topic `PeerGossip`.
 pub fn subscriber_unrouted_peer_gossip_count() -> u64 {
-    SUBSCRIBER_UNROUTED_PEER_GOSSIP.load(Ordering::Relaxed)
+    topic_counter(&SUBSCRIBER_UNROUTED_BY_TOPIC, TopicMetric::PeerGossip).load(Ordering::Relaxed)
 }
 /// Returns the number of unrouted inbound messages for topic Health.
 pub fn subscriber_unrouted_health_count() -> u64 {
-    SUBSCRIBER_UNROUTED_HEALTH.load(Ordering::Relaxed)
+    topic_counter(&SUBSCRIBER_UNROUTED_BY_TOPIC, TopicMetric::Health).load(Ordering::Relaxed)
 }
 /// Returns the number of unrouted inbound messages for topic Other.
 pub fn subscriber_unrouted_other_count() -> u64 {
-    SUBSCRIBER_UNROUTED_OTHER.load(Ordering::Relaxed)
+    topic_counter(&SUBSCRIBER_UNROUTED_BY_TOPIC, TopicMetric::Other).load(Ordering::Relaxed)
 }
 
 /// Testing helper: increment bounded queue drop counters directly.
@@ -6253,69 +6196,21 @@ pub(crate) fn is_reliable_progress_route(
 
 fn inc_subscriber_queue_full_for(topic: message::Topic) -> u64 {
     let total = SUBSCRIBER_QUEUE_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-    match topic {
-        message::Topic::ConsensusSafety => {
-            SUBSCRIBER_QUEUE_FULL_CONSENSUS_SAFETY.fetch_add(1, Ordering::Relaxed);
-        }
-        message::Topic::Consensus | message::Topic::ConsensusPayload => {
-            SUBSCRIBER_QUEUE_FULL_CONSENSUS.fetch_add(1, Ordering::Relaxed);
-        }
-        message::Topic::ConsensusChunk => {
-            SUBSCRIBER_QUEUE_FULL_CONSENSUS_CHUNK.fetch_add(1, Ordering::Relaxed);
-        }
-        message::Topic::Control => {
-            SUBSCRIBER_QUEUE_FULL_CONTROL.fetch_add(1, Ordering::Relaxed);
-        }
-        message::Topic::BlockSync => {
-            SUBSCRIBER_QUEUE_FULL_BLOCK_SYNC.fetch_add(1, Ordering::Relaxed);
-        }
-        message::Topic::TxGossip | message::Topic::TxGossipRestricted => {
-            SUBSCRIBER_QUEUE_FULL_TX_GOSSIP.fetch_add(1, Ordering::Relaxed);
-        }
-        message::Topic::PeerGossip | message::Topic::TrustGossip => {
-            SUBSCRIBER_QUEUE_FULL_PEER_GOSSIP.fetch_add(1, Ordering::Relaxed);
-        }
-        message::Topic::Health => {
-            SUBSCRIBER_QUEUE_FULL_HEALTH.fetch_add(1, Ordering::Relaxed);
-        }
-        message::Topic::Other => {
-            SUBSCRIBER_QUEUE_FULL_OTHER.fetch_add(1, Ordering::Relaxed);
-        }
-    }
+    topic_counter(
+        &SUBSCRIBER_QUEUE_FULL_BY_TOPIC,
+        subscriber_topic_metric(topic),
+    )
+    .fetch_add(1, Ordering::Relaxed);
     total
 }
 
 fn inc_subscriber_unrouted_for(topic: message::Topic) -> u64 {
     let total = SUBSCRIBER_UNROUTED.fetch_add(1, Ordering::Relaxed) + 1;
-    match topic {
-        message::Topic::ConsensusSafety => {
-            SUBSCRIBER_UNROUTED_CONSENSUS_SAFETY.fetch_add(1, Ordering::Relaxed);
-        }
-        message::Topic::Consensus | message::Topic::ConsensusPayload => {
-            SUBSCRIBER_UNROUTED_CONSENSUS.fetch_add(1, Ordering::Relaxed);
-        }
-        message::Topic::ConsensusChunk => {
-            SUBSCRIBER_UNROUTED_CONSENSUS_CHUNK.fetch_add(1, Ordering::Relaxed);
-        }
-        message::Topic::Control => {
-            SUBSCRIBER_UNROUTED_CONTROL.fetch_add(1, Ordering::Relaxed);
-        }
-        message::Topic::BlockSync => {
-            SUBSCRIBER_UNROUTED_BLOCK_SYNC.fetch_add(1, Ordering::Relaxed);
-        }
-        message::Topic::TxGossip | message::Topic::TxGossipRestricted => {
-            SUBSCRIBER_UNROUTED_TX_GOSSIP.fetch_add(1, Ordering::Relaxed);
-        }
-        message::Topic::PeerGossip | message::Topic::TrustGossip => {
-            SUBSCRIBER_UNROUTED_PEER_GOSSIP.fetch_add(1, Ordering::Relaxed);
-        }
-        message::Topic::Health => {
-            SUBSCRIBER_UNROUTED_HEALTH.fetch_add(1, Ordering::Relaxed);
-        }
-        message::Topic::Other => {
-            SUBSCRIBER_UNROUTED_OTHER.fetch_add(1, Ordering::Relaxed);
-        }
-    }
+    topic_counter(
+        &SUBSCRIBER_UNROUTED_BY_TOPIC,
+        subscriber_topic_metric(topic),
+    )
+    .fetch_add(1, Ordering::Relaxed);
     total
 }
 
@@ -6341,224 +6236,154 @@ fn inc_trust_gossip_skipped(direction: &'static str, reason: &'static str) {
 }
 
 fn inc_post_overflow_for(topic: message::Topic) {
-    match topic {
-        message::Topic::ConsensusSafety => {
-            POST_OVERFLOWS_CONSENSUS_SAFETY.fetch_add(1, Ordering::Relaxed)
-        }
-        message::Topic::Consensus | message::Topic::ConsensusPayload => {
-            POST_OVERFLOWS_CONSENSUS.fetch_add(1, Ordering::Relaxed)
-        }
-        message::Topic::ConsensusChunk | message::Topic::BlockSync => {
-            POST_OVERFLOWS_BLOCK_SYNC.fetch_add(1, Ordering::Relaxed)
-        }
-        message::Topic::Control => POST_OVERFLOWS_CONTROL.fetch_add(1, Ordering::Relaxed),
-        message::Topic::TxGossip | message::Topic::TxGossipRestricted => {
-            POST_OVERFLOWS_TX_GOSSIP.fetch_add(1, Ordering::Relaxed)
-        }
-        message::Topic::PeerGossip | message::Topic::TrustGossip => {
-            POST_OVERFLOWS_PEER_GOSSIP.fetch_add(1, Ordering::Relaxed)
-        }
-        message::Topic::Health => POST_OVERFLOWS_HEALTH.fetch_add(1, Ordering::Relaxed),
-        message::Topic::Other => POST_OVERFLOWS_OTHER.fetch_add(1, Ordering::Relaxed),
-    };
+    topic_counter(&POST_OVERFLOWS_BY_TOPIC, transport_topic_metric(topic))
+        .fetch_add(1, Ordering::Relaxed);
 }
 
 fn inc_post_overflow_for_prio(topic: message::Topic, high: bool) {
-    match (high, topic) {
-        (true, message::Topic::ConsensusSafety) => {
-            POST_OVERFLOWS_HI_CONSENSUS_SAFETY.fetch_add(1, Ordering::Relaxed)
-        }
-        (true, message::Topic::Consensus | message::Topic::ConsensusPayload) => {
-            POST_OVERFLOWS_HI_CONSENSUS.fetch_add(1, Ordering::Relaxed)
-        }
-        (true, message::Topic::ConsensusChunk | message::Topic::BlockSync) => {
-            POST_OVERFLOWS_HI_BLOCK_SYNC.fetch_add(1, Ordering::Relaxed)
-        }
-        (true, message::Topic::Control) => {
-            POST_OVERFLOWS_HI_CONTROL.fetch_add(1, Ordering::Relaxed)
-        }
-        (true, message::Topic::TxGossip | message::Topic::TxGossipRestricted) => {
-            POST_OVERFLOWS_HI_TX_GOSSIP.fetch_add(1, Ordering::Relaxed)
-        }
-        (true, message::Topic::PeerGossip | message::Topic::TrustGossip) => {
-            POST_OVERFLOWS_HI_PEER_GOSSIP.fetch_add(1, Ordering::Relaxed)
-        }
-        (true, message::Topic::Health) => POST_OVERFLOWS_HI_HEALTH.fetch_add(1, Ordering::Relaxed),
-        (true, message::Topic::Other) => POST_OVERFLOWS_HI_OTHER.fetch_add(1, Ordering::Relaxed),
-        (false, message::Topic::ConsensusSafety) => {
-            POST_OVERFLOWS_LO_CONSENSUS_SAFETY.fetch_add(1, Ordering::Relaxed)
-        }
-        (false, message::Topic::Consensus | message::Topic::ConsensusPayload) => {
-            POST_OVERFLOWS_LO_CONSENSUS.fetch_add(1, Ordering::Relaxed)
-        }
-        (false, message::Topic::ConsensusChunk | message::Topic::BlockSync) => {
-            POST_OVERFLOWS_LO_BLOCK_SYNC.fetch_add(1, Ordering::Relaxed)
-        }
-        (false, message::Topic::Control) => {
-            POST_OVERFLOWS_LO_CONTROL.fetch_add(1, Ordering::Relaxed)
-        }
-        (false, message::Topic::TxGossip | message::Topic::TxGossipRestricted) => {
-            POST_OVERFLOWS_LO_TX_GOSSIP.fetch_add(1, Ordering::Relaxed)
-        }
-        (false, message::Topic::PeerGossip | message::Topic::TrustGossip) => {
-            POST_OVERFLOWS_LO_PEER_GOSSIP.fetch_add(1, Ordering::Relaxed)
-        }
-        (false, message::Topic::Health) => POST_OVERFLOWS_LO_HEALTH.fetch_add(1, Ordering::Relaxed),
-        (false, message::Topic::Other) => POST_OVERFLOWS_LO_OTHER.fetch_add(1, Ordering::Relaxed),
+    let counters = if high {
+        &POST_OVERFLOWS_HIGH_BY_TOPIC
+    } else {
+        &POST_OVERFLOWS_LOW_BY_TOPIC
     };
+    topic_counter(counters, transport_topic_metric(topic)).fetch_add(1, Ordering::Relaxed);
 }
 
 /// Count of post channel overflows for topic Consensus.
 pub fn post_overflow_consensus_count() -> u64 {
-    POST_OVERFLOWS_CONSENSUS.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_BY_TOPIC, TopicMetric::Consensus).load(Ordering::Relaxed)
 }
 /// Count of post channel overflows for authoritative consensus safety traffic.
 pub fn post_overflow_consensus_safety_count() -> u64 {
-    POST_OVERFLOWS_CONSENSUS_SAFETY.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_BY_TOPIC, TopicMetric::ConsensusSafety).load(Ordering::Relaxed)
 }
 /// Count of post channel overflows for topic Control.
 pub fn post_overflow_control_count() -> u64 {
-    POST_OVERFLOWS_CONTROL.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_BY_TOPIC, TopicMetric::Control).load(Ordering::Relaxed)
 }
 /// Count of post channel overflows for topic `BlockSync`.
 pub fn post_overflow_block_sync_count() -> u64 {
-    POST_OVERFLOWS_BLOCK_SYNC.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_BY_TOPIC, TopicMetric::BlockSync).load(Ordering::Relaxed)
 }
 /// Count of post channel overflows for topic `TxGossip`.
 pub fn post_overflow_tx_gossip_count() -> u64 {
-    POST_OVERFLOWS_TX_GOSSIP.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_BY_TOPIC, TopicMetric::TxGossip).load(Ordering::Relaxed)
 }
 /// Count of post channel overflows for topic `PeerGossip`.
 pub fn post_overflow_peer_gossip_count() -> u64 {
-    POST_OVERFLOWS_PEER_GOSSIP.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_BY_TOPIC, TopicMetric::PeerGossip).load(Ordering::Relaxed)
 }
 /// Count of post channel overflows for topic Health.
 pub fn post_overflow_health_count() -> u64 {
-    POST_OVERFLOWS_HEALTH.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_BY_TOPIC, TopicMetric::Health).load(Ordering::Relaxed)
 }
 /// Count of post channel overflows for topic Other.
 pub fn post_overflow_other_count() -> u64 {
-    POST_OVERFLOWS_OTHER.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_BY_TOPIC, TopicMetric::Other).load(Ordering::Relaxed)
 }
 
 pub(crate) fn record_inbound_cap_violation(topic: message::Topic) {
-    match topic {
-        message::Topic::ConsensusSafety => {
-            CAP_VIOL_CONSENSUS_SAFETY.fetch_add(1, Ordering::Relaxed)
-        }
-        message::Topic::Consensus | message::Topic::ConsensusPayload => {
-            CAP_VIOL_CONSENSUS.fetch_add(1, Ordering::Relaxed)
-        }
-        message::Topic::ConsensusChunk | message::Topic::BlockSync => {
-            CAP_VIOL_BLOCK_SYNC.fetch_add(1, Ordering::Relaxed)
-        }
-        message::Topic::Control => CAP_VIOL_CONTROL.fetch_add(1, Ordering::Relaxed),
-        message::Topic::TxGossip | message::Topic::TxGossipRestricted => {
-            CAP_VIOL_TX_GOSSIP.fetch_add(1, Ordering::Relaxed)
-        }
-        message::Topic::PeerGossip | message::Topic::TrustGossip => {
-            CAP_VIOL_PEER_GOSSIP.fetch_add(1, Ordering::Relaxed)
-        }
-        message::Topic::Health => CAP_VIOL_HEALTH.fetch_add(1, Ordering::Relaxed),
-        message::Topic::Other => CAP_VIOL_OTHER.fetch_add(1, Ordering::Relaxed),
-    };
+    topic_counter(&CAP_VIOLATIONS_BY_TOPIC, transport_topic_metric(topic))
+        .fetch_add(1, Ordering::Relaxed);
 }
 
 /// Total number of dropped inbound messages exceeding the Consensus topic cap.
 pub fn cap_violations_consensus() -> u64 {
-    CAP_VIOL_CONSENSUS.load(Ordering::Relaxed)
+    topic_counter(&CAP_VIOLATIONS_BY_TOPIC, TopicMetric::Consensus).load(Ordering::Relaxed)
 }
 /// Total number of safety messages exceeding the authoritative consensus cap.
 pub fn cap_violations_consensus_safety() -> u64 {
-    CAP_VIOL_CONSENSUS_SAFETY.load(Ordering::Relaxed)
+    topic_counter(&CAP_VIOLATIONS_BY_TOPIC, TopicMetric::ConsensusSafety).load(Ordering::Relaxed)
 }
 /// Total number of dropped inbound messages exceeding the Control topic cap.
 pub fn cap_violations_control() -> u64 {
-    CAP_VIOL_CONTROL.load(Ordering::Relaxed)
+    topic_counter(&CAP_VIOLATIONS_BY_TOPIC, TopicMetric::Control).load(Ordering::Relaxed)
 }
 /// Total number of dropped inbound messages exceeding the `BlockSync` topic cap.
 pub fn cap_violations_block_sync() -> u64 {
-    CAP_VIOL_BLOCK_SYNC.load(Ordering::Relaxed)
+    topic_counter(&CAP_VIOLATIONS_BY_TOPIC, TopicMetric::BlockSync).load(Ordering::Relaxed)
 }
 /// Total number of dropped inbound messages exceeding the `TxGossip` topic cap.
 pub fn cap_violations_tx_gossip() -> u64 {
-    CAP_VIOL_TX_GOSSIP.load(Ordering::Relaxed)
+    topic_counter(&CAP_VIOLATIONS_BY_TOPIC, TopicMetric::TxGossip).load(Ordering::Relaxed)
 }
 /// Total number of dropped inbound messages exceeding the `PeerGossip` topic cap.
 pub fn cap_violations_peer_gossip() -> u64 {
-    CAP_VIOL_PEER_GOSSIP.load(Ordering::Relaxed)
+    topic_counter(&CAP_VIOLATIONS_BY_TOPIC, TopicMetric::PeerGossip).load(Ordering::Relaxed)
 }
 /// Total number of dropped inbound messages exceeding the Health topic cap.
 pub fn cap_violations_health() -> u64 {
-    CAP_VIOL_HEALTH.load(Ordering::Relaxed)
+    topic_counter(&CAP_VIOLATIONS_BY_TOPIC, TopicMetric::Health).load(Ordering::Relaxed)
 }
 /// Total number of dropped inbound messages exceeding the Other topic cap.
 pub fn cap_violations_other() -> u64 {
-    CAP_VIOL_OTHER.load(Ordering::Relaxed)
+    topic_counter(&CAP_VIOLATIONS_BY_TOPIC, TopicMetric::Other).load(Ordering::Relaxed)
 }
 /// Count of High-priority post overflows for topic Consensus.
 pub fn post_overflow_consensus_high_count() -> u64 {
-    POST_OVERFLOWS_HI_CONSENSUS.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_HIGH_BY_TOPIC, TopicMetric::Consensus).load(Ordering::Relaxed)
 }
 /// Count of high-priority post overflows for authoritative consensus safety traffic.
 pub fn post_overflow_consensus_safety_high_count() -> u64 {
-    POST_OVERFLOWS_HI_CONSENSUS_SAFETY.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_HIGH_BY_TOPIC, TopicMetric::ConsensusSafety)
+        .load(Ordering::Relaxed)
 }
 /// Count of High-priority post overflows for topic Control.
 pub fn post_overflow_control_high_count() -> u64 {
-    POST_OVERFLOWS_HI_CONTROL.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_HIGH_BY_TOPIC, TopicMetric::Control).load(Ordering::Relaxed)
 }
 /// Count of High-priority post overflows for topic `BlockSync`.
 pub fn post_overflow_block_sync_high_count() -> u64 {
-    POST_OVERFLOWS_HI_BLOCK_SYNC.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_HIGH_BY_TOPIC, TopicMetric::BlockSync).load(Ordering::Relaxed)
 }
 /// Count of High-priority post overflows for topic `TxGossip`.
 pub fn post_overflow_tx_gossip_high_count() -> u64 {
-    POST_OVERFLOWS_HI_TX_GOSSIP.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_HIGH_BY_TOPIC, TopicMetric::TxGossip).load(Ordering::Relaxed)
 }
 /// Count of High-priority post overflows for topic `PeerGossip`.
 pub fn post_overflow_peer_gossip_high_count() -> u64 {
-    POST_OVERFLOWS_HI_PEER_GOSSIP.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_HIGH_BY_TOPIC, TopicMetric::PeerGossip).load(Ordering::Relaxed)
 }
 /// Count of High-priority post overflows for topic Health.
 pub fn post_overflow_health_high_count() -> u64 {
-    POST_OVERFLOWS_HI_HEALTH.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_HIGH_BY_TOPIC, TopicMetric::Health).load(Ordering::Relaxed)
 }
 /// Count of High-priority post overflows for topic Other.
 pub fn post_overflow_other_high_count() -> u64 {
-    POST_OVERFLOWS_HI_OTHER.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_HIGH_BY_TOPIC, TopicMetric::Other).load(Ordering::Relaxed)
 }
 /// Count of Low-priority post overflows for topic Consensus.
 pub fn post_overflow_consensus_low_count() -> u64 {
-    POST_OVERFLOWS_LO_CONSENSUS.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_LOW_BY_TOPIC, TopicMetric::Consensus).load(Ordering::Relaxed)
 }
 /// Count of low-priority post overflows for authoritative consensus safety traffic.
 pub fn post_overflow_consensus_safety_low_count() -> u64 {
-    POST_OVERFLOWS_LO_CONSENSUS_SAFETY.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_LOW_BY_TOPIC, TopicMetric::ConsensusSafety)
+        .load(Ordering::Relaxed)
 }
 /// Count of Low-priority post overflows for topic Control.
 pub fn post_overflow_control_low_count() -> u64 {
-    POST_OVERFLOWS_LO_CONTROL.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_LOW_BY_TOPIC, TopicMetric::Control).load(Ordering::Relaxed)
 }
 /// Count of Low-priority post overflows for topic `BlockSync`.
 pub fn post_overflow_block_sync_low_count() -> u64 {
-    POST_OVERFLOWS_LO_BLOCK_SYNC.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_LOW_BY_TOPIC, TopicMetric::BlockSync).load(Ordering::Relaxed)
 }
 /// Count of Low-priority post overflows for topic `TxGossip`.
 pub fn post_overflow_tx_gossip_low_count() -> u64 {
-    POST_OVERFLOWS_LO_TX_GOSSIP.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_LOW_BY_TOPIC, TopicMetric::TxGossip).load(Ordering::Relaxed)
 }
 /// Count of Low-priority post overflows for topic `PeerGossip`.
 pub fn post_overflow_peer_gossip_low_count() -> u64 {
-    POST_OVERFLOWS_LO_PEER_GOSSIP.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_LOW_BY_TOPIC, TopicMetric::PeerGossip).load(Ordering::Relaxed)
 }
 /// Count of Low-priority post overflows for topic Health.
 pub fn post_overflow_health_low_count() -> u64 {
-    POST_OVERFLOWS_LO_HEALTH.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_LOW_BY_TOPIC, TopicMetric::Health).load(Ordering::Relaxed)
 }
 /// Count of Low-priority post overflows for topic Other.
 pub fn post_overflow_other_low_count() -> u64 {
-    POST_OVERFLOWS_LO_OTHER.load(Ordering::Relaxed)
+    topic_counter(&POST_OVERFLOWS_LOW_BY_TOPIC, TopicMetric::Other).load(Ordering::Relaxed)
 }
 
 /// Testing helper: increment per-topic/per-priority overflow counters directly.
@@ -6631,20 +6456,9 @@ impl TokenBucket {
         self.allow_at(tokio::time::Instant::now())
     }
 
+    #[inline]
     fn allow_at(&mut self, now: tokio::time::Instant) -> bool {
-        let elapsed = now
-            .saturating_duration_since(self.last_refill)
-            .as_secs_f64();
-        self.last_refill = now;
-        self.tokens = elapsed
-            .mul_add(self.rate_per_sec, self.tokens)
-            .min(self.burst);
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
+        self.allow_n_at(1.0, now)
     }
 
     /// Allow consuming an arbitrary amount from the bucket.
@@ -6653,6 +6467,7 @@ impl TokenBucket {
     }
 
     /// Allow consuming an arbitrary amount from the bucket at a specific instant.
+    #[inline]
     fn allow_n_at(&mut self, amount: f64, now: tokio::time::Instant) -> bool {
         let elapsed = now
             .saturating_duration_since(self.last_refill)
@@ -7321,6 +7136,13 @@ fn invalid_transport_geometry(message: impl Into<String>) -> Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into()).into()
 }
 
+fn validate_transport_requirements(requirements: &[(bool, &'static str)]) -> Result<(), Error> {
+    requirements
+        .iter()
+        .find_map(|&(invalid, message)| invalid.then_some(message))
+        .map_or(Ok(()), |message| Err(invalid_transport_geometry(message)))
+}
+
 #[derive(Debug)]
 struct AbortOnDropTask {
     handle: Option<tokio::task::JoinHandle<()>>,
@@ -7623,33 +7445,27 @@ fn validate_transport_queue_geometry<E: Enc>(
         }
     }
 
-    let max_topic_charge = topic_caps
-        .all()
-        .into_iter()
-        .map(|cap| crate::frame_queue_charge_for::<E>(cap).ok_or(Error::FrameTooLarge))
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .max()
-        .unwrap_or(0);
+    let max_queue_charge = |caps: &[usize]| {
+        caps.iter().try_fold(0, |maximum, &cap| {
+            crate::frame_queue_charge_for::<E>(cap)
+                .map(|charge| maximum.max(charge))
+                .ok_or(Error::FrameTooLarge)
+        })
+    };
+    let max_topic_charge = max_queue_charge(&topic_caps.all())?;
     if high_max_bytes < max_topic_charge {
         return Err(invalid_transport_geometry(format!(
             "network.p2p_outbound_frame_queue_max_high_bytes ({high_max_bytes}) cannot retain one maximum eligible topic frame ({max_topic_charge} stream bytes)"
         )));
     }
 
-    let max_low_topic_charge = [
+    let max_low_topic_charge = max_queue_charge(&[
         topic_caps.block_sync,
         topic_caps.tx_gossip,
         topic_caps.peer_gossip,
         topic_caps.health,
         topic_caps.other,
-    ]
-    .into_iter()
-    .map(|cap| crate::frame_queue_charge_for::<E>(cap).ok_or(Error::FrameTooLarge))
-    .collect::<Result<Vec<_>, _>>()?
-    .into_iter()
-    .max()
-    .unwrap_or(0);
+    ])?;
     if low_max_bytes < max_low_topic_charge {
         return Err(invalid_transport_geometry(format!(
             "network.p2p_outbound_frame_queue_max_low_bytes ({low_max_bytes}) cannot retain one maximum eligible low-topic frame ({max_low_topic_charge} stream bytes)"
@@ -7710,22 +7526,14 @@ fn network_actor_byte_budget(
     safety_reserve_bytes: usize,
 ) -> Result<Arc<NetworkActorByteBudget>, Error> {
     if ordinary_high_bytes < safety_reserve_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "network.p2p_outbound_frame_queue_max_high_bytes ({ordinary_high_bytes}) cannot retain one maximum control/safety frame ({safety_reserve_bytes} encrypted stream bytes)"
-            ),
-        )
-        .into());
+        return Err(invalid_transport_geometry(format!(
+            "network.p2p_outbound_frame_queue_max_high_bytes ({ordinary_high_bytes}) cannot retain one maximum control/safety frame ({safety_reserve_bytes} encrypted stream bytes)"
+        )));
     }
     NetworkActorByteBudget::new(ordinary_high_bytes, safety_reserve_bytes).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "network actor aggregate byte capacity overflows: ordinary high budget {ordinary_high_bytes} plus safety reserve {safety_reserve_bytes}"
-            ),
-        )
-        .into()
+        invalid_transport_geometry(format!(
+            "network actor aggregate byte capacity overflows: ordinary high budget {ordinary_high_bytes} plus safety reserve {safety_reserve_bytes}"
+        ))
     })
 }
 
@@ -7831,15 +7639,7 @@ impl<T: Pload + message::ClassifyTopic, E: Enc + Sync> NetworkBaseHandle<T, E> {
                 .expect("zero-reserve low test budget must fit"),
             self_id: PeerId::from(KeyPair::random().public_key().clone()),
             relay_ttl: 0,
-            topic_frame_caps: TopicFrameCaps {
-                consensus: usize::MAX,
-                control: usize::MAX,
-                block_sync: usize::MAX,
-                tx_gossip: usize::MAX,
-                peer_gossip: usize::MAX,
-                health: usize::MAX,
-                other: usize::MAX,
-            },
+            topic_frame_caps: TopicFrameCaps::uniform(usize::MAX),
             subscriber_queue_cap: core::num::NonZeroUsize::new(1).expect("nonzero"),
             _encryptor: core::marker::PhantomData::<E>,
         }
@@ -8105,91 +7905,61 @@ impl<T: Pload + message::ClassifyTopic, E: Enc + Sync> NetworkBaseHandle<T, E> {
             .as_deref()
             .is_some_and(|proxy| proxy.trim_start().starts_with("https://"));
 
-        if p2p_proxy_required {
-            if p2p_proxy.is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "network.p2p_proxy_required=true but network.p2p_proxy is not set",
-                )
-                .into());
-            }
-            if !p2p_no_proxy.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "network.p2p_proxy_required=true is incompatible with network.p2p_no_proxy; remove no-proxy exemptions to enforce the proxy",
-                )
-                .into());
-            }
+        let proxy_pin_present = p2p_proxy_tls_pinned_cert_der_base64
+            .as_deref()
+            .is_some_and(|raw| !raw.trim().is_empty());
+        validate_transport_requirements(&[
+            (
+                p2p_proxy_required && p2p_proxy.is_none(),
+                "network.p2p_proxy_required=true but network.p2p_proxy is not set",
+            ),
+            (
+                p2p_proxy_required && !p2p_no_proxy.is_empty(),
+                "network.p2p_proxy_required=true is incompatible with network.p2p_no_proxy; remove no-proxy exemptions to enforce the proxy",
+            ),
             // QUIC uses UDP and bypasses the TCP proxy dialer entirely.
-            if cfg!(feature = "quic") && quic_enabled {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "network.p2p_proxy_required=true is incompatible with network.quic_enabled=true (QUIC bypasses the proxy); set network.quic_enabled=false",
-                )
-                .into());
-            }
-        }
+            (
+                p2p_proxy_required && cfg!(feature = "quic") && quic_enabled,
+                "network.p2p_proxy_required=true is incompatible with network.quic_enabled=true (QUIC bypasses the proxy); set network.quic_enabled=false",
+            ),
+            (
+                proxy_is_https && !cfg!(feature = "p2p_tls"),
+                "network.p2p_proxy uses https:// but this build was compiled without iroha_p2p/p2p_tls",
+            ),
+            (
+                proxy_is_https && p2p_proxy_tls_verify && !proxy_pin_present,
+                "network.p2p_proxy_tls_verify=true requires network.p2p_proxy_tls_pinned_cert_der_base64 to be set when using an https:// proxy",
+            ),
+        ])?;
 
-        if proxy_is_https {
-            if !cfg!(feature = "p2p_tls") {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "network.p2p_proxy uses https:// but this build was compiled without iroha_p2p/p2p_tls",
-                )
-                .into());
-            }
-            if p2p_proxy_tls_verify {
-                let pin_present = p2p_proxy_tls_pinned_cert_der_base64
-                    .as_deref()
-                    .is_some_and(|raw| !raw.trim().is_empty());
-                if !pin_present {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "network.p2p_proxy_tls_verify=true requires network.p2p_proxy_tls_pinned_cert_der_base64 to be set when using an https:// proxy",
-                    )
-                    .into());
-                }
-            }
-        }
-
+        validate_transport_requirements(&[
+            (
+                tls_inbound_only && !tls_enabled,
+                "network.tls_inbound_only=true requires network.tls_enabled=true",
+            ),
+            (
+                tls_inbound_only && !cfg!(feature = "p2p_tls"),
+                "network.tls_inbound_only=true requires a build with iroha_p2p/p2p_tls",
+            ),
+        ])?;
         if tls_inbound_only {
-            if !tls_enabled {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "network.tls_inbound_only=true requires network.tls_enabled=true",
-                )
-                .into());
-            }
-            if !cfg!(feature = "p2p_tls") {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "network.tls_inbound_only=true requires a build with iroha_p2p/p2p_tls",
-                )
-                .into());
-            }
             // Ensure peers can still dial us by requiring the advertised port to match the TLS bind port.
             let tls_port = tls_listen_address
                 .as_ref()
                 .map_or_else(|| listen_addr.value().port(), |addr| addr.value().port());
             if tls_port != public_address.value().port() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "network.tls_inbound_only=true binds inbound TLS on port {tls_port}, but network.public_address advertises port {}; set public_address to the TLS port",
-                        public_address.value().port()
-                    ),
-                )
-                .into());
+                return Err(invalid_transport_geometry(format!(
+                    "network.tls_inbound_only=true binds inbound TLS on port {tls_port}, but network.public_address advertises port {}; set public_address to the TLS port",
+                    public_address.value().port()
+                )));
             }
         }
 
         if tls_enabled && !cfg!(feature = "p2p_tls") {
             if !tls_fallback_to_plain {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
+                return Err(invalid_transport_geometry(
                     "network.tls_enabled=true with tls_fallback_to_plain=false requires a build with iroha_p2p/p2p_tls",
-                )
-                .into());
+                ));
             }
             if tls_listen_address.is_some() {
                 iroha_logger::warn!(
@@ -8561,13 +8331,7 @@ impl<T: Pload + message::ClassifyTopic, E: Enc + Sync> NetworkBaseHandle<T, E> {
             inbound_dispatch_byte_budgets,
             authenticated_source_credit_capacity,
             max_frame_bytes,
-            cap_consensus: max_frame_bytes_consensus,
-            cap_control: max_frame_bytes_control,
-            cap_block_sync: max_frame_bytes_block_sync,
-            cap_tx_gossip: max_frame_bytes_tx_gossip,
-            cap_peer_gossip: max_frame_bytes_peer_gossip,
-            cap_health: max_frame_bytes_health,
-            cap_other: max_frame_bytes_other,
+            topic_frame_caps,
             dns_refresh_interval,
             dns_refresh_ttl,
             dns_last_refresh: HashMap::new(),
@@ -8910,6 +8674,70 @@ impl<T: Pload + message::ClassifyTopic, E: Enc + Sync> NetworkBaseHandle<T, E> {
             return None;
         };
         Some(AdmittedNetworkMessage::new(message, byte_lease))
+    }
+
+    fn submit_best_effort_actor_message(
+        &self,
+        message: NetworkMessage<T>,
+        topic: message::Topic,
+        priority: Priority,
+        broadcast: bool,
+    ) {
+        use tokio::sync::mpsc::error::TrySendError;
+
+        if matches!(priority, Priority::Low) {
+            let Some(message) = self.admit_low_actor_message(message, topic) else {
+                record_network_actor_queue_drop(priority, broadcast);
+                return;
+            };
+            match self.network_message_low_sender.try_send(message) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    iroha_logger::warn!(
+                        ?priority,
+                        ?topic,
+                        broadcast,
+                        "Network message queue is full, dropping message"
+                    );
+                    record_network_actor_queue_drop(priority, broadcast);
+                }
+                Err(TrySendError::Closed(_)) => {
+                    iroha_logger::debug!(broadcast, "Network actor is closed, dropping message");
+                }
+            }
+            return;
+        }
+
+        let Some(message) = self.admit_high_actor_message(message, topic, false) else {
+            record_network_actor_queue_drop(priority, broadcast);
+            return;
+        };
+        let sender = &self.network_message_high_sender;
+        match sender.try_send(message) {
+            Ok(()) => {}
+            Err(TrySendError::Full(message)) => {
+                if defer_high_priority_network_message(
+                    sender.clone(),
+                    message,
+                    broadcast,
+                    topic,
+                    &self.network_message_high_deferred_permits,
+                )
+                .is_err()
+                {
+                    iroha_logger::warn!(
+                        ?priority,
+                        ?topic,
+                        broadcast,
+                        "Network message queue is full, dropping message"
+                    );
+                    record_network_actor_queue_drop(priority, broadcast);
+                }
+            }
+            Err(TrySendError::Closed(_)) => {
+                iroha_logger::debug!(broadcast, "Network actor is closed, dropping message");
+            }
+        }
     }
 
     fn submit_progress_message_to_source(
@@ -9608,8 +9436,6 @@ impl<T: Pload + message::ClassifyTopic, E: Enc + Sync> NetworkBaseHandle<T, E> {
     #[track_caller]
     #[allow(clippy::needless_pass_by_value)]
     pub fn post(&self, msg: Post<T>) {
-        use tokio::sync::mpsc::error::TrySendError;
-
         let topic = msg.data.topic();
         let route = msg.data.subscriber_route();
         let priority = canonical_outbound_priority(topic, route, msg.priority);
@@ -9625,59 +9451,7 @@ impl<T: Pload + message::ClassifyTopic, E: Enc + Sync> NetworkBaseHandle<T, E> {
             return;
         }
         let message = NetworkMessage::Post(msg);
-        if matches!(priority, Priority::Low) {
-            let Some(message) = self.admit_low_actor_message(message, topic) else {
-                record_network_actor_queue_drop(priority, false);
-                return;
-            };
-            if let Err(e) = self.network_message_low_sender.try_send(message) {
-                match e {
-                    TrySendError::Full(_) => {
-                        iroha_logger::warn!(
-                            ?priority,
-                            ?topic,
-                            "Network message queue is full, dropping post"
-                        );
-                        record_network_actor_queue_drop(priority, false);
-                    }
-                    TrySendError::Closed(_) => {
-                        iroha_logger::debug!("Network actor is closed, dropping post");
-                    }
-                }
-            }
-            return;
-        }
-        let Some(message) = self.admit_high_actor_message(message, topic, false) else {
-            record_network_actor_queue_drop(priority, false);
-            return;
-        };
-        let sender = &self.network_message_high_sender;
-        if let Err(e) = sender.try_send(message) {
-            match e {
-                TrySendError::Full(message) => {
-                    if defer_high_priority_network_message(
-                        sender.clone(),
-                        message,
-                        false,
-                        topic,
-                        &self.network_message_high_deferred_permits,
-                    )
-                    .is_ok()
-                    {
-                        return;
-                    }
-                    iroha_logger::warn!(
-                        ?priority,
-                        ?topic,
-                        "Network message queue is full, dropping post"
-                    );
-                    record_network_actor_queue_drop(priority, false);
-                }
-                TrySendError::Closed(_) => {
-                    iroha_logger::debug!("Network actor is closed, dropping post");
-                }
-            }
-        }
+        self.submit_best_effort_actor_message(message, topic, priority, false);
     }
 
     /// Send a best-effort [`Broadcast<T>`] message on the network actor.
@@ -9687,8 +9461,6 @@ impl<T: Pload + message::ClassifyTopic, E: Enc + Sync> NetworkBaseHandle<T, E> {
     #[track_caller]
     #[allow(clippy::needless_pass_by_value)]
     pub fn broadcast(&self, msg: Broadcast<T>) {
-        use tokio::sync::mpsc::error::TrySendError;
-
         let topic = msg.data.topic();
         let route = msg.data.subscriber_route();
         let priority = canonical_outbound_priority(topic, route, msg.priority);
@@ -9704,59 +9476,7 @@ impl<T: Pload + message::ClassifyTopic, E: Enc + Sync> NetworkBaseHandle<T, E> {
             return;
         }
         let message = NetworkMessage::Broadcast(msg);
-        if matches!(priority, Priority::Low) {
-            let Some(message) = self.admit_low_actor_message(message, topic) else {
-                record_network_actor_queue_drop(priority, true);
-                return;
-            };
-            if let Err(e) = self.network_message_low_sender.try_send(message) {
-                match e {
-                    TrySendError::Full(_) => {
-                        iroha_logger::warn!(
-                            ?priority,
-                            ?topic,
-                            "Network message queue is full, dropping broadcast"
-                        );
-                        record_network_actor_queue_drop(priority, true);
-                    }
-                    TrySendError::Closed(_) => {
-                        iroha_logger::debug!("Network actor is closed, dropping broadcast");
-                    }
-                }
-            }
-            return;
-        }
-        let Some(message) = self.admit_high_actor_message(message, topic, false) else {
-            record_network_actor_queue_drop(priority, true);
-            return;
-        };
-        let sender = &self.network_message_high_sender;
-        if let Err(e) = sender.try_send(message) {
-            match e {
-                TrySendError::Full(message) => {
-                    if defer_high_priority_network_message(
-                        sender.clone(),
-                        message,
-                        true,
-                        topic,
-                        &self.network_message_high_deferred_permits,
-                    )
-                    .is_ok()
-                    {
-                        return;
-                    }
-                    iroha_logger::warn!(
-                        ?priority,
-                        ?topic,
-                        "Network message queue is full, dropping broadcast"
-                    );
-                    record_network_actor_queue_drop(priority, true);
-                }
-                TrySendError::Closed(_) => {
-                    iroha_logger::debug!("Network actor is closed, dropping broadcast");
-                }
-            }
-        }
+        self.submit_best_effort_actor_message(message, topic, priority, true);
     }
 
     /// Send [`UpdateTopology`] message on network actor.
@@ -10023,15 +9743,7 @@ mod handle_update_tests {
     }
 
     fn test_topic_frame_caps() -> TopicFrameCaps {
-        TopicFrameCaps {
-            consensus: usize::MAX,
-            control: usize::MAX,
-            block_sync: usize::MAX,
-            tx_gossip: usize::MAX,
-            peer_gossip: usize::MAX,
-            health: usize::MAX,
-            other: usize::MAX,
-        }
+        TopicFrameCaps::uniform(usize::MAX)
     }
 
     #[test]
@@ -10764,7 +10476,8 @@ mod handle_update_tests {
         );
     }
 
-    struct ControlUpdateReceivers {
+    struct TestHandleReceivers<T: Pload> {
+        subscriber: mpsc::Receiver<Subscriber<T>>,
         topology: ControlUpdateReceiver<message::UpdateTopology>,
         peers: ControlUpdateReceiver<message::UpdatePeers>,
         peer_capabilities: ControlUpdateReceiver<message::UpdatePeerCapabilities>,
@@ -10772,13 +10485,17 @@ mod handle_update_tests {
         acl: ControlUpdateReceiver<message::UpdateAcl>,
         handshake: ControlUpdateReceiver<message::UpdateHandshake>,
         consensus_caps: ControlUpdateReceiver<ConsensusCapsSnapshot>,
+        network_high: net_channel::Receiver<AdmittedNetworkMessage<T>>,
+        network_safety: net_channel::Receiver<AdmittedNetworkMessage<T>>,
+        network_progress: net_channel::Receiver<AdmittedNetworkMessage<T>>,
+        network_low: net_channel::Receiver<AdmittedNetworkMessage<T>>,
     }
 
-    fn handle_with_control_update_receivers() -> (
-        NetworkBaseHandle<Dummy, ChaCha20Poly1305>,
-        ControlUpdateReceivers,
+    fn test_handle_with_receivers<T: Pload>() -> (
+        NetworkBaseHandle<T, ChaCha20Poly1305>,
+        TestHandleReceivers<T>,
     ) {
-        let (subscribe_tx, _subscribe_rx) = mpsc::channel::<Subscriber<Dummy>>(1);
+        let (subscribe_tx, subscribe_rx) = mpsc::channel::<Subscriber<T>>(1);
         let (update_topology_tx, update_topology_rx) = control_update_channel();
         let (update_peers_tx, update_peers_rx) = control_update_channel();
         let (update_peer_capabilities_tx, update_peer_capabilities_rx) = control_update_channel();
@@ -10787,15 +10504,12 @@ mod handle_update_tests {
         let (update_handshake_tx, update_handshake_rx) = control_update_channel();
         let (update_consensus_caps_tx, update_consensus_caps_rx) = consensus_caps_update_channel();
         let (service_message_tx, _service_message_rx) =
-            mpsc::channel::<ServiceMessage<WireMessage<Dummy>>>(1);
-        let (network_message_high_sender, _network_message_high_rx) =
+            mpsc::channel::<ServiceMessage<WireMessage<T>>>(1);
+        let (network_message_high_sender, network_high) = net_channel::channel_with_capacity(1);
+        let (network_message_safety_sender, network_safety) = net_channel::channel_with_capacity(1);
+        let (network_message_progress_sender, network_progress) =
             net_channel::channel_with_capacity(1);
-        let (network_message_safety_sender, _network_message_safety_rx) =
-            net_channel::channel_with_capacity(1);
-        let (network_message_progress_sender, _network_message_progress_rx) =
-            net_channel::channel_with_capacity(1);
-        let (network_message_low_sender, _network_message_low_rx) =
-            net_channel::channel_with_capacity(1);
+        let (network_message_low_sender, network_low) = net_channel::channel_with_capacity(1);
         let (_online_peers_tx, online_peers_receiver) = watch::channel(HashSet::new());
         let (_online_peer_capabilities_tx, online_peer_capabilities_receiver) =
             watch::channel(HashMap::new());
@@ -10835,7 +10549,8 @@ mod handle_update_tests {
                 subscriber_queue_cap: core::num::NonZeroUsize::new(1).expect("nonzero"),
                 _encryptor: core::marker::PhantomData,
             },
-            ControlUpdateReceivers {
+            TestHandleReceivers {
+                subscriber: subscribe_rx,
                 topology: update_topology_rx,
                 peers: update_peers_rx,
                 peer_capabilities: update_peer_capabilities_rx,
@@ -10843,8 +10558,19 @@ mod handle_update_tests {
                 acl: update_acl_rx,
                 handshake: update_handshake_rx,
                 consensus_caps: update_consensus_caps_rx,
+                network_high,
+                network_safety,
+                network_progress,
+                network_low,
             },
         )
+    }
+
+    fn handle_with_control_update_receivers() -> (
+        NetworkBaseHandle<Dummy, ChaCha20Poly1305>,
+        TestHandleReceivers<Dummy>,
+    ) {
+        test_handle_with_receivers()
     }
 
     fn closed_handle() -> NetworkBaseHandle<Dummy, ChaCha20Poly1305> {
@@ -10878,75 +10604,13 @@ mod handle_update_tests {
         net_channel::Receiver<AdmittedNetworkMessage<T>>,
         net_channel::Receiver<AdmittedNetworkMessage<T>>,
     ) {
-        let (subscribe_tx, _subscribe_rx) = mpsc::channel::<Subscriber<T>>(1);
-        let (update_topology_tx, update_topology_rx) = control_update_channel();
-        let (update_peers_tx, update_peers_rx) = control_update_channel();
-        let (update_peer_capabilities_tx, update_peer_capabilities_rx) = control_update_channel();
-        let (update_trusted_tx, update_trusted_rx) = control_update_channel();
-        let (update_acl_tx, update_acl_rx) = control_update_channel();
-        let (update_handshake_tx, update_handshake_rx) = control_update_channel();
-        let (update_consensus_caps_tx, update_consensus_caps_rx) = consensus_caps_update_channel();
-        let (service_message_tx, _service_message_rx) =
-            mpsc::channel::<ServiceMessage<WireMessage<T>>>(1);
-        let (network_message_high_sender, network_message_high_rx) =
-            net_channel::channel_with_capacity(1);
-        let (network_message_safety_sender, network_message_safety_rx) =
-            net_channel::channel_with_capacity(1);
-        let (network_message_progress_sender, network_message_progress_rx) =
-            net_channel::channel_with_capacity(1);
-        let (network_message_low_sender, network_message_low_rx) =
-            net_channel::channel_with_capacity(1);
-        let (_online_peers_tx, online_peers_receiver) = watch::channel(HashSet::new());
-        let (_online_peer_capabilities_tx, online_peer_capabilities_receiver) =
-            watch::channel(HashMap::new());
-
-        drop(update_topology_rx);
-        drop(update_peers_rx);
-        drop(update_peer_capabilities_rx);
-        drop(update_trusted_rx);
-        drop(update_acl_rx);
-        drop(update_handshake_rx);
-        drop(update_consensus_caps_rx);
-
-        let handle = NetworkBaseHandle {
-            subscribe_to_peers_messages_sender: subscribe_tx,
-            online_peers_receiver,
-            online_peer_capabilities_receiver,
-            reliable_broadcast_topology: Arc::new(Mutex::new(ReliableProgressTopology::empty())),
-            reliable_direct_topology: Arc::new(Mutex::new(ReliableProgressTopology::empty())),
-            reply_route_owner: Arc::new(()),
-            reply_route_source_capacity: 8,
-            update_topology_sender: update_topology_tx,
-            update_peers_sender: update_peers_tx,
-            update_peer_capabilities_sender: update_peer_capabilities_tx,
-            update_trusted_peers_sender: update_trusted_tx,
-            update_acl_sender: update_acl_tx,
-            update_handshake_sender: update_handshake_tx,
-            update_consensus_caps_sender: update_consensus_caps_tx,
-            service_message_sender: service_message_tx,
-            network_message_high_sender,
-            network_message_safety_sender,
-            network_message_progress_sender,
-            network_message_low_sender,
-            network_message_high_deferred_permits: Arc::new(Semaphore::new(1)),
-            network_message_safety_deferred_permits: Arc::new(Semaphore::new(1)),
-            network_message_progress_deferred_permits: Arc::new(Semaphore::new(1)),
-            network_actor_byte_budget: test_network_actor_byte_budget(),
-            network_actor_progress_budget: test_network_actor_progress_budget(),
-            network_actor_low_byte_budget: test_network_actor_byte_budget(),
-            self_id: PeerId::from(KeyPair::random().public_key().clone()),
-            relay_ttl: 0,
-            topic_frame_caps: test_topic_frame_caps(),
-            subscriber_queue_cap: core::num::NonZeroUsize::new(1).expect("nonzero"),
-            _encryptor: core::marker::PhantomData,
-        };
-
+        let (handle, receivers) = test_handle_with_receivers();
         (
             handle,
-            network_message_safety_rx,
-            network_message_progress_rx,
-            network_message_high_rx,
-            network_message_low_rx,
+            receivers.network_safety,
+            receivers.network_progress,
+            receivers.network_high,
+            receivers.network_low,
         )
     }
 
@@ -10965,69 +10629,8 @@ mod handle_update_tests {
         NetworkBaseHandle<Dummy, ChaCha20Poly1305>,
         mpsc::Receiver<Subscriber<Dummy>>,
     ) {
-        let (subscribe_tx, subscribe_rx) = mpsc::channel::<Subscriber<Dummy>>(1);
-        let (update_topology_tx, update_topology_rx) = control_update_channel();
-        let (update_peers_tx, update_peers_rx) = control_update_channel();
-        let (update_peer_capabilities_tx, update_peer_capabilities_rx) = control_update_channel();
-        let (update_trusted_tx, update_trusted_rx) = control_update_channel();
-        let (update_acl_tx, update_acl_rx) = control_update_channel();
-        let (update_handshake_tx, update_handshake_rx) = control_update_channel();
-        let (update_consensus_caps_tx, update_consensus_caps_rx) = consensus_caps_update_channel();
-        let (service_message_tx, _service_message_rx) =
-            mpsc::channel::<ServiceMessage<WireMessage<Dummy>>>(1);
-        let (network_message_high_sender, _network_message_high_rx) =
-            net_channel::channel_with_capacity(1);
-        let (network_message_low_sender, _network_message_low_rx) =
-            net_channel::channel_with_capacity(1);
-        let (_online_peers_tx, online_peers_receiver) = watch::channel(HashSet::new());
-        let (_online_peer_capabilities_tx, online_peer_capabilities_receiver) =
-            watch::channel(HashMap::new());
-
-        drop(update_topology_rx);
-        drop(update_peers_rx);
-        drop(update_peer_capabilities_rx);
-        drop(update_trusted_rx);
-        drop(update_acl_rx);
-        drop(update_handshake_rx);
-        drop(update_consensus_caps_rx);
-
-        (
-            NetworkBaseHandle {
-                subscribe_to_peers_messages_sender: subscribe_tx,
-                online_peers_receiver,
-                online_peer_capabilities_receiver,
-                reliable_broadcast_topology: Arc::new(
-                    Mutex::new(ReliableProgressTopology::empty()),
-                ),
-                reliable_direct_topology: Arc::new(Mutex::new(ReliableProgressTopology::empty())),
-                reply_route_owner: Arc::new(()),
-                reply_route_source_capacity: 8,
-                update_topology_sender: update_topology_tx,
-                update_peers_sender: update_peers_tx,
-                update_peer_capabilities_sender: update_peer_capabilities_tx,
-                update_trusted_peers_sender: update_trusted_tx,
-                update_acl_sender: update_acl_tx,
-                update_handshake_sender: update_handshake_tx,
-                update_consensus_caps_sender: update_consensus_caps_tx,
-                service_message_sender: service_message_tx,
-                network_message_high_sender,
-                network_message_safety_sender: net_channel::channel_with_capacity(1).0,
-                network_message_progress_sender: net_channel::channel_with_capacity(1).0,
-                network_message_low_sender,
-                network_message_high_deferred_permits: Arc::new(Semaphore::new(1)),
-                network_message_safety_deferred_permits: Arc::new(Semaphore::new(1)),
-                network_message_progress_deferred_permits: Arc::new(Semaphore::new(1)),
-                network_actor_byte_budget: test_network_actor_byte_budget(),
-                network_actor_progress_budget: test_network_actor_progress_budget(),
-                network_actor_low_byte_budget: test_network_actor_byte_budget(),
-                self_id: PeerId::from(KeyPair::random().public_key().clone()),
-                relay_ttl: 0,
-                topic_frame_caps: test_topic_frame_caps(),
-                subscriber_queue_cap: core::num::NonZeroUsize::new(1).expect("nonzero"),
-                _encryptor: core::marker::PhantomData,
-            },
-            subscribe_rx,
-        )
+        let (handle, receivers) = handle_with_control_update_receivers();
+        (handle, receivers.subscriber)
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -12455,12 +12058,20 @@ mod accept_stream_tests {
 
     impl_decode_from_slice_via_codec!(Dummy);
 
-    #[derive(Clone, Debug, Decode, Encode)]
-    struct DummyConsensus;
+    #[derive(Clone, Copy, Debug, Decode, Encode)]
+    enum CapMessage {
+        Consensus,
+        ConsensusPayload,
+        ConsensusChunk,
+    }
 
-    impl message::ClassifyTopic for DummyConsensus {
+    impl message::ClassifyTopic for CapMessage {
         fn topic(&self) -> message::Topic {
-            message::Topic::Consensus
+            match self {
+                Self::Consensus => message::Topic::Consensus,
+                Self::ConsensusPayload => message::Topic::ConsensusPayload,
+                Self::ConsensusChunk => message::Topic::ConsensusChunk,
+            }
         }
 
         fn progress_reconstruction(&self) -> message::ProgressReconstruction {
@@ -12468,37 +12079,7 @@ mod accept_stream_tests {
         }
     }
 
-    impl_decode_from_slice_via_codec!(DummyConsensus);
-
-    #[derive(Clone, Debug, Decode, Encode)]
-    struct DummyConsensusPayload;
-
-    impl message::ClassifyTopic for DummyConsensusPayload {
-        fn topic(&self) -> message::Topic {
-            message::Topic::ConsensusPayload
-        }
-
-        fn progress_reconstruction(&self) -> message::ProgressReconstruction {
-            message::ProgressReconstruction::Retransmit
-        }
-    }
-
-    impl_decode_from_slice_via_codec!(DummyConsensusPayload);
-
-    #[derive(Clone, Debug, Decode, Encode)]
-    struct DummyConsensusChunk;
-
-    impl message::ClassifyTopic for DummyConsensusChunk {
-        fn topic(&self) -> message::Topic {
-            message::Topic::ConsensusChunk
-        }
-
-        fn progress_reconstruction(&self) -> message::ProgressReconstruction {
-            message::ProgressReconstruction::Retransmit
-        }
-    }
-
-    impl_decode_from_slice_via_codec!(DummyConsensusChunk);
+    impl_decode_from_slice_via_codec!(CapMessage);
 
     #[cfg(any(feature = "p2p_tls", feature = "quic"))]
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -12701,6 +12282,313 @@ mod accept_stream_tests {
         }
     }
 
+    struct CapNetworkFixture {
+        network: NetworkBase<CapMessage, ChaCha20Poly1305>,
+        listener: std::net::TcpListener,
+        address: std::net::SocketAddr,
+    }
+
+    fn cap_network_fixture(
+        max_frame_bytes: usize,
+        topic_caps: TopicFrameCaps,
+    ) -> Option<CapNetworkFixture> {
+        let key_pair = KeyPair::random();
+        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return None,
+            Err(error) => panic!("listener bind failed: {error:?}"),
+        };
+        let address = listener.local_addr().expect("read test listener address");
+        let listener_clone = listener.try_clone().expect("clone test listener");
+        listener_clone
+            .set_nonblocking(true)
+            .expect("make test listener nonblocking");
+        let actor_listener = match TcpListener::from_std(listener_clone) {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return None,
+            Err(error) => panic!("tcp listener from_std failed: {error:?}"),
+        };
+
+        let (_subscribe_tx, subscribe_rx) = mpsc::channel::<Subscriber<CapMessage>>(1);
+        let (_update_topology_tx, update_topology_receiver) = control_update_channel();
+        let (_update_peers_tx, update_peers_receiver) = control_update_channel();
+        let (_update_capabilities_tx, update_peer_capabilities_receiver) = control_update_channel();
+        let (_update_trusted_tx, update_trusted_peers_receiver) = control_update_channel();
+        let (_update_acl_tx, update_acl_receiver) = control_update_channel();
+        let (_update_handshake_tx, update_handshake_receiver) = control_update_channel();
+        let (_update_consensus_caps_tx, update_consensus_caps_receiver) =
+            consensus_caps_update_channel();
+        let (peer_message_high_sender, peer_message_high_receiver) =
+            mpsc::channel::<PeerMessage<WireMessage<CapMessage>>>(1);
+        let (peer_message_low_sender, peer_message_low_receiver) =
+            mpsc::channel::<PeerMessage<WireMessage<CapMessage>>>(1);
+        let (service_message_sender, service_message_receiver) =
+            mpsc::channel::<ServiceMessage<WireMessage<CapMessage>>>(4);
+        let (_, network_message_high_receiver) = net_channel::channel_with_capacity(1);
+        let (_, network_message_low_receiver) = net_channel::channel_with_capacity(1);
+        let (online_peers_sender, _) = watch::channel(HashSet::new());
+        let (online_peer_capabilities_sender, _) =
+            watch::channel::<message::OnlinePeerCapabilities>(HashMap::new());
+        let self_id = PeerId::from(key_pair.public_key().clone());
+
+        let network = NetworkBase {
+            listen_addr: address.into(),
+            listener_tasks: Vec::new(),
+            peer_tasks: Vec::new(),
+            public_address: address.into(),
+            relay_role: RelayRole::Disabled,
+            relay_mode: RelayMode::Disabled,
+            relay_hub_addresses: Vec::new(),
+            relay_hub_peer: None,
+            relay_trusted_peers: HashSet::new(),
+            relay_ttl: DEFAULT_RELAY_TTL,
+            trust_gossip_config: true,
+            trust_gossip: true,
+            debug_packet_loss_inbound_percent: 0,
+            debug_packet_loss_outbound_percent: 0,
+            debug_packet_loss_inbound_counter: 0,
+            debug_packet_loss_outbound_counter: 0,
+            self_id,
+            address_book: HashMap::new(),
+            peer_reputations: PeerReputationBook::default(),
+            soranet_handshake: Arc::new(SoranetHandshakeConfig::defaults()),
+            peers: HashMap::new(),
+            connecting_peers: HashMap::new(),
+            outbound_connections: HashSet::new(),
+            listener: actor_listener,
+            key_pair,
+            subscribers_to_peers_messages: Vec::new(),
+            unrouted_reliable_deliveries: VecDeque::new(),
+            subscribe_to_peers_messages_receiver: subscribe_rx,
+            online_peers_sender,
+            online_peer_capabilities_sender,
+            reliable_broadcast_topology: Arc::new(Mutex::new(ReliableProgressTopology::empty())),
+            reliable_direct_topology: Arc::new(Mutex::new(ReliableProgressTopology::empty())),
+            reply_route_owner: Arc::new(()),
+            reply_route_tenures: HashMap::new(),
+            next_reply_connection_ordinal: 0,
+            next_reply_delivery_ordinal: 0,
+            pending_reply_source_authority: PendingReplySourceAuthority::default(),
+            pending_configured_hub_source: None,
+            network_actor_progress_budget: test_network_actor_progress_budget(),
+            update_topology_receiver,
+            update_peers_receiver,
+            update_peer_capabilities_receiver,
+            update_trusted_peers_receiver,
+            update_acl_receiver,
+            network_message_high_receiver,
+            network_message_safety_receiver: net_channel::channel_with_capacity(1).1,
+            network_message_progress_receiver: net_channel::channel_with_capacity(1).1,
+            network_message_low_receiver,
+            peer_message_high_receiver,
+            peer_message_safety_receiver: mpsc::channel(1).1,
+            peer_message_low_receiver,
+            peer_message_high_sender,
+            peer_message_safety_sender: mpsc::channel(1).0,
+            peer_message_low_sender,
+            service_message_receiver,
+            service_message_sender,
+            update_handshake_receiver,
+            update_consensus_caps_receiver,
+            current_conn_id: 0,
+            requested_topology: HashSet::new(),
+            current_topology: HashSet::new(),
+            current_peers_addresses: Vec::new(),
+            idle_timeout: Duration::from_millis(50),
+            reply_writer_flush_timeout:
+                iroha_config::parameters::defaults::network::REPLY_WRITER_FLUSH_TIMEOUT,
+            dial_timeout: iroha_config::parameters::defaults::network::DIAL_TIMEOUT,
+            tcp_nodelay: true,
+            tcp_keepalive: None,
+            connect_startup_delay_until: tokio::time::Instant::now(),
+            chain_id: ChainId::from("test-chain"),
+            consensus_caps: None,
+            consensus_reconnect_generation: ReconnectGeneration::default(),
+            confidential_caps: None,
+            crypto_caps: None,
+            peer_capabilities: HashMap::new(),
+            post_queue_cap: 4,
+            outbound_frame_queue_limits: OutboundFrameQueueLimits::default(),
+            outbound_post_byte_budgets: OutboundPostByteBudgets::default(),
+            inbound_frame_byte_budgets: crate::peer::InboundFrameByteBudgets::default(),
+            inbound_dispatch_byte_budgets: crate::peer::InboundDispatchByteBudgets::default(),
+            authenticated_source_credit_capacity: 1,
+            dns_refresh_interval: None,
+            dns_refresh_ttl: None,
+            dns_last_refresh: HashMap::new(),
+            dns_pending_refresh: HashSet::new(),
+            quic_enabled: false,
+            quic_datagrams_enabled: false,
+            quic_datagram_max_payload_bytes: 0,
+            quic_dialer: None,
+            local_scion_supported: false,
+            tls_enabled: false,
+            tls_fallback_to_plain: false,
+            prefer_ws_fallback: false,
+            proxy_policy: crate::transport::ProxyPolicy::disabled(),
+            proxy_tls_verify: true,
+            proxy_tls_pinned_cert_der: None,
+            allowlist_only: false,
+            allow_keys: HashSet::new(),
+            deny_keys: HashSet::new(),
+            allow_nets: Vec::new(),
+            deny_nets: Vec::new(),
+            retry_backoff: HashMap::new(),
+            pending_connects: Vec::new(),
+            deferred_send_queue: DeferredPeerFrameQueue::new(
+                iroha_config::parameters::defaults::network::DEFERRED_SEND_MAX_PER_PEER,
+                iroha_config::parameters::defaults::network::DEFERRED_SEND_MAX_BYTES_PER_PEER,
+                Duration::from_millis(
+                    iroha_config::parameters::defaults::network::DEFERRED_SEND_TTL_MS,
+                ),
+            ),
+            happy_eyeballs_stagger: Duration::from_millis(10),
+            topology_update_interval:
+                iroha_config::parameters::defaults::network::PEER_GOSSIP_PERIOD,
+            addr_ipv6_first: false,
+            last_active: HashMap::new(),
+            incoming_pending: HashSet::new(),
+            incoming_active: HashSet::new(),
+            terminating_connections: HashSet::new(),
+            max_incoming: None,
+            max_total_connections: None,
+            accept_params: AcceptThrottleParams::new(
+                None,
+                None,
+                iroha_config::parameters::defaults::network::ACCEPT_PREFIX_V4_BITS,
+                iroha_config::parameters::defaults::network::ACCEPT_PREFIX_V6_BITS,
+                None,
+                None,
+                iroha_config::parameters::defaults::network::MAX_ACCEPT_BUCKETS.get(),
+                iroha_config::parameters::defaults::network::ACCEPT_BUCKET_IDLE,
+            ),
+            accept_prefix_buckets: HashMap::new(),
+            accept_ip_buckets: HashMap::new(),
+            sampler_high_queue_warn: LogSampler::new(),
+            sampler_low_queue_warn: LogSampler::new(),
+            sampler_accept_err: LogSampler::new(),
+            low_rate_per_sec: None,
+            low_burst: None,
+            low_buckets: HashMap::new(),
+            low_bytes_per_sec: None,
+            low_bytes_burst: None,
+            low_bytes_buckets: HashMap::new(),
+            max_frame_bytes,
+            topic_frame_caps: topic_caps,
+            disconnect_on_post_overflow: false,
+            _encryptor: core::marker::PhantomData,
+        };
+
+        Some(CapNetworkFixture {
+            network,
+            listener,
+            address,
+        })
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum InvalidStartupScenario {
+        FrameCap,
+        DeferredTotal,
+        ProxyMissing,
+        ProxyExemptions,
+        HttpsProxyWithoutPin,
+        #[cfg(not(feature = "p2p_tls"))]
+        TlsOutboundWithoutFeature,
+        #[cfg(not(feature = "p2p_tls"))]
+        TlsInboundWithoutFeature,
+        #[cfg(feature = "quic")]
+        RequiredProxyWithQuic,
+    }
+
+    impl InvalidStartupScenario {
+        fn configure(self, config: &mut NetCfg) {
+            match self {
+                Self::FrameCap => config.max_frame_bytes = crate::MAX_ENCRYPTED_FRAME_BYTES + 1,
+                Self::DeferredTotal => config.deferred_send_max_bytes_total = 1,
+                Self::ProxyMissing => config.p2p_proxy_required = true,
+                Self::ProxyExemptions => {
+                    config.p2p_proxy_required = true;
+                    config.p2p_proxy = Some("http://proxy.invalid:8080".to_owned());
+                    config.p2p_no_proxy = vec!["localhost".to_owned()];
+                }
+                Self::HttpsProxyWithoutPin => {
+                    config.p2p_proxy = Some("https://proxy.invalid:443".to_owned());
+                    config.p2p_proxy_tls_verify = true;
+                    config.p2p_proxy_tls_pinned_cert_der_base64 = None;
+                }
+                #[cfg(not(feature = "p2p_tls"))]
+                Self::TlsOutboundWithoutFeature => {
+                    config.tls_enabled = true;
+                    config.tls_fallback_to_plain = false;
+                }
+                #[cfg(not(feature = "p2p_tls"))]
+                Self::TlsInboundWithoutFeature => {
+                    config.tls_enabled = true;
+                    config.tls_inbound_only = true;
+                }
+                #[cfg(feature = "quic")]
+                Self::RequiredProxyWithQuic => {
+                    config.p2p_proxy_required = true;
+                    config.p2p_proxy = Some("http://proxy.invalid:8080".to_owned());
+                    config.quic_enabled = true;
+                }
+            }
+        }
+    }
+
+    async fn start_dummy(
+        config: NetCfg,
+        shutdown: iroha_futures::supervisor::ShutdownSignal,
+    ) -> Result<
+        (
+            NetworkBaseHandle<Dummy, ChaCha20Poly1305>,
+            iroha_futures::supervisor::Child,
+        ),
+        Error,
+    > {
+        NetworkBaseHandle::start(
+            KeyPair::random(),
+            config,
+            ChainId::from("test-chain"),
+            None,
+            None,
+            shutdown,
+        )
+        .await
+    }
+
+    async fn start_dummy_or_skip(
+        config: NetCfg,
+        shutdown: ShutdownSignal,
+    ) -> Option<(NetworkBaseHandle<Dummy, ChaCha20Poly1305>, Child)> {
+        match start_dummy(config, shutdown).await {
+            Ok(started) => Some(started),
+            Err(Error::Io(_) | Error::BindListener { .. }) => None,
+            Err(error) => panic!("network start: {error:?}"),
+        }
+    }
+
+    async fn wait_for_spawn(
+        baseline: usize,
+        path: SpawnPath,
+        max_frame_bytes: usize,
+        attempts: usize,
+        delay: Duration,
+    ) -> bool {
+        for _ in 0..attempts {
+            if snapshot()
+                .iter()
+                .skip(baseline)
+                .any(|record| *record == (path, max_frame_bytes))
+            {
+                return true;
+            }
+            tokio::time::sleep(delay).await;
+        }
+        false
+    }
+
     #[test]
     fn encrypted_frame_cap_accepts_exact_runtime_limit_and_rejects_next_byte() {
         assert!(
@@ -12881,66 +12769,42 @@ mod accept_stream_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn start_rejects_frame_cap_above_runtime_limit_before_binding() {
-        let mut cfg = base_cfg();
-        cfg.max_frame_bytes = crate::MAX_ENCRYPTED_FRAME_BYTES + 1;
-
-        let started = super::NetworkBaseHandle::<Dummy, ChaCha20Poly1305>::start(
-            KeyPair::random(),
-            cfg,
-            ChainId::from("test-chain"),
-            None,
-            None,
-            iroha_futures::supervisor::ShutdownSignal::new(),
-        )
-        .await;
-
-        assert!(matches!(started, Err(Error::FrameTooLarge)));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn start_rejects_deferred_total_below_dual_progress_geometry_before_binding() {
-        let mut cfg = base_cfg();
-        cfg.deferred_send_max_bytes_total = 1;
-
-        let started = super::NetworkBaseHandle::<Dummy, ChaCha20Poly1305>::start(
-            KeyPair::random(),
-            cfg,
-            ChainId::from("test-chain"),
-            None,
-            None,
-            iroha_futures::supervisor::ShutdownSignal::new(),
-        )
-        .await;
-
-        assert!(
-            matches!(started, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput),
-            "invalid deferred aggregate geometry must fail before listener binding"
-        );
+    async fn invalid_startup_scenarios_fail_before_binding() {
+        let scenarios = [
+            InvalidStartupScenario::FrameCap,
+            InvalidStartupScenario::DeferredTotal,
+            InvalidStartupScenario::ProxyMissing,
+            InvalidStartupScenario::ProxyExemptions,
+            InvalidStartupScenario::HttpsProxyWithoutPin,
+            #[cfg(not(feature = "p2p_tls"))]
+            InvalidStartupScenario::TlsOutboundWithoutFeature,
+            #[cfg(not(feature = "p2p_tls"))]
+            InvalidStartupScenario::TlsInboundWithoutFeature,
+            #[cfg(feature = "quic")]
+            InvalidStartupScenario::RequiredProxyWithQuic,
+        ];
+        for scenario in scenarios {
+            let mut config = base_cfg();
+            scenario.configure(&mut config);
+            let result = start_dummy(config, ShutdownSignal::new()).await;
+            if matches!(scenario, InvalidStartupScenario::FrameCap) {
+                assert!(matches!(result, Err(Error::FrameTooLarge)), "{scenario:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(Error::Io(error)) if error.kind() == io::ErrorKind::InvalidInput),
+                    "{scenario:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn accept_stream_denied_by_incoming_cap() {
-        let key_pair = KeyPair::random();
         let mut cfg = base_cfg();
         cfg.max_incoming = core::num::NonZeroUsize::new(1);
-        let shutdown = iroha_futures::supervisor::ShutdownSignal::new();
-        let started = super::NetworkBaseHandle::<Dummy, ChaCha20Poly1305>::start(
-            key_pair,
-            cfg,
-            ChainId::from("test-chain"),
-            None,
-            None,
-            shutdown.clone(),
-        )
-        .await;
-        let (handle, _child) = match started {
-            Ok(ok) => ok,
-            Err(Error::Io(_) | Error::BindListener { .. }) => {
-                // Likely running in a sandbox that forbids sockets; skip.
-                return;
-            }
-            Err(e) => panic!("network start: {e:?}"),
+        let shutdown = ShutdownSignal::new();
+        let Some((handle, _child)) = start_dummy_or_skip(cfg, shutdown.clone()).await else {
+            return;
         };
 
         let (a, _b) = tokio::io::duplex(64);
@@ -12967,209 +12831,28 @@ mod accept_stream_tests {
         shutdown.send();
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn start_rejects_proxy_required_without_proxy() {
-        let key_pair = KeyPair::random();
-        let mut cfg = base_cfg();
-        cfg.p2p_proxy_required = true;
-        cfg.p2p_proxy = None;
-
-        let shutdown = iroha_futures::supervisor::ShutdownSignal::new();
-        let started = super::NetworkBaseHandle::<Dummy, ChaCha20Poly1305>::start(
-            key_pair,
-            cfg,
-            ChainId::from("test-chain"),
-            None,
-            None,
-            shutdown,
-        )
-        .await;
-
-        assert!(matches!(
-            started,
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
-        ));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn start_rejects_proxy_required_with_no_proxy_exemptions() {
-        let key_pair = KeyPair::random();
-        let mut cfg = base_cfg();
-        cfg.p2p_proxy_required = true;
-        cfg.p2p_proxy = Some("http://proxy.invalid:8080".to_string());
-        cfg.p2p_no_proxy = vec!["localhost".to_string()];
-
-        let shutdown = iroha_futures::supervisor::ShutdownSignal::new();
-        let started = super::NetworkBaseHandle::<Dummy, ChaCha20Poly1305>::start(
-            key_pair,
-            cfg,
-            ChainId::from("test-chain"),
-            None,
-            None,
-            shutdown,
-        )
-        .await;
-
-        assert!(matches!(
-            started,
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
-        ));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn start_rejects_https_proxy_without_pin_when_verify_enabled() {
-        let key_pair = KeyPair::random();
-        let mut cfg = base_cfg();
-        cfg.p2p_proxy = Some("https://proxy.invalid:443".to_string());
-        cfg.p2p_proxy_tls_verify = true;
-        cfg.p2p_proxy_tls_pinned_cert_der_base64 = None;
-
-        let shutdown = iroha_futures::supervisor::ShutdownSignal::new();
-        let started = super::NetworkBaseHandle::<Dummy, ChaCha20Poly1305>::start(
-            key_pair,
-            cfg,
-            ChainId::from("test-chain"),
-            None,
-            None,
-            shutdown,
-        )
-        .await;
-
-        assert!(matches!(
-            started,
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
-        ));
-    }
-
-    #[cfg(not(feature = "p2p_tls"))]
-    #[tokio::test(flavor = "current_thread")]
-    async fn start_rejects_tls_without_feature_when_tls_only_outbound() {
-        let key_pair = KeyPair::random();
-        let mut cfg = base_cfg();
-        cfg.tls_enabled = true;
-        cfg.tls_fallback_to_plain = false;
-
-        let shutdown = iroha_futures::supervisor::ShutdownSignal::new();
-        let started = super::NetworkBaseHandle::<Dummy, ChaCha20Poly1305>::start(
-            key_pair,
-            cfg,
-            ChainId::from("test-chain"),
-            None,
-            None,
-            shutdown,
-        )
-        .await;
-
-        assert!(matches!(
-            started,
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
-        ));
-    }
-
-    #[cfg(not(feature = "p2p_tls"))]
-    #[tokio::test(flavor = "current_thread")]
-    async fn start_rejects_tls_inbound_only_without_feature() {
-        let key_pair = KeyPair::random();
-        let mut cfg = base_cfg();
-        cfg.tls_enabled = true;
-        cfg.tls_inbound_only = true;
-
-        let shutdown = iroha_futures::supervisor::ShutdownSignal::new();
-        let started = super::NetworkBaseHandle::<Dummy, ChaCha20Poly1305>::start(
-            key_pair,
-            cfg,
-            ChainId::from("test-chain"),
-            None,
-            None,
-            shutdown,
-        )
-        .await;
-
-        assert!(matches!(
-            started,
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
-        ));
-    }
-
     #[cfg(feature = "p2p_tls")]
     #[tokio::test(flavor = "current_thread")]
     async fn start_accepts_tls_inbound_only_with_tls_feature() {
-        let key_pair = KeyPair::random();
         let mut cfg = base_cfg();
         cfg.tls_enabled = true;
         cfg.tls_inbound_only = true;
 
-        let shutdown = iroha_futures::supervisor::ShutdownSignal::new();
-        let started = super::NetworkBaseHandle::<Dummy, ChaCha20Poly1305>::start(
-            key_pair,
-            cfg,
-            ChainId::from("test-chain"),
-            None,
-            None,
-            shutdown.clone(),
-        )
-        .await;
-
-        let (_handle, _child) = match started {
-            Ok(ok) => ok,
-            Err(Error::Io(_) | Error::BindListener { .. }) => {
-                // Likely running in a sandbox that forbids sockets; skip.
-                return;
-            }
-            Err(e) => panic!("network start: {e:?}"),
+        let shutdown = ShutdownSignal::new();
+        let Some((_handle, _child)) = start_dummy_or_skip(cfg, shutdown.clone()).await else {
+            return;
         };
 
         shutdown.send();
     }
 
-    #[cfg(feature = "quic")]
-    #[tokio::test(flavor = "current_thread")]
-    async fn start_rejects_proxy_required_with_quic_enabled() {
-        let key_pair = KeyPair::random();
-        let mut cfg = base_cfg();
-        cfg.p2p_proxy_required = true;
-        cfg.p2p_proxy = Some("http://proxy.invalid:8080".to_string());
-        cfg.quic_enabled = true;
-
-        let shutdown = iroha_futures::supervisor::ShutdownSignal::new();
-        let started = super::NetworkBaseHandle::<Dummy, ChaCha20Poly1305>::start(
-            key_pair,
-            cfg,
-            ChainId::from("test-chain"),
-            None,
-            None,
-            shutdown,
-        )
-        .await;
-
-        assert!(matches!(
-            started,
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
-        ));
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn accept_stream_allows_basic() {
-        let key_pair = KeyPair::random();
         let mut cfg = base_cfg();
         cfg.max_incoming = core::num::NonZeroUsize::new(1);
-        let shutdown = iroha_futures::supervisor::ShutdownSignal::new();
-        let started = super::NetworkBaseHandle::<Dummy, ChaCha20Poly1305>::start(
-            key_pair,
-            cfg,
-            ChainId::from("test-chain"),
-            None,
-            None,
-            shutdown.clone(),
-        )
-        .await;
-        let (handle, _child) = match started {
-            Ok(ok) => ok,
-            Err(Error::Io(_) | Error::BindListener { .. }) => {
-                // Likely running in a sandbox that forbids sockets; skip.
-                return;
-            }
-            Err(e) => panic!("network start: {e:?}"),
+        let shutdown = ShutdownSignal::new();
+        let Some((handle, _child)) = start_dummy_or_skip(cfg, shutdown.clone()).await else {
+            return;
         };
 
         let (a, _b) = tokio::io::duplex(64);
@@ -13191,25 +12874,11 @@ mod accept_stream_tests {
 
         let baseline = snapshot().len();
 
-        let key_pair = KeyPair::random();
         let mut cfg = base_cfg();
         cfg.max_frame_bytes = 37_777;
-        let shutdown = iroha_futures::supervisor::ShutdownSignal::new();
-        let started = super::NetworkBaseHandle::<Dummy, ChaCha20Poly1305>::start(
-            key_pair,
-            cfg,
-            ChainId::from("test-chain"),
-            None,
-            None,
-            shutdown.clone(),
-        )
-        .await;
-        let (handle, _child) = match started {
-            Ok(ok) => ok,
-            Err(Error::Io(_) | Error::BindListener { .. }) => {
-                return;
-            }
-            Err(e) => panic!("network start: {e:?}"),
+        let shutdown = ShutdownSignal::new();
+        let Some((handle, _child)) = start_dummy_or_skip(cfg, shutdown.clone()).await else {
+            return;
         };
 
         let peer_key = KeyPair::random();
@@ -13220,19 +12889,14 @@ mod accept_stream_tests {
         topology.insert(peer_id);
         handle.update_topology(UpdateTopology(topology));
 
-        let mut observed = false;
-        for _ in 0..10 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let records = snapshot();
-            if records
-                .iter()
-                .skip(baseline)
-                .any(|(path, cap)| *path == SpawnPath::Connecting && *cap == 37_777)
-            {
-                observed = true;
-                break;
-            }
-        }
+        let observed = wait_for_spawn(
+            baseline,
+            SpawnPath::Connecting,
+            37_777,
+            10,
+            Duration::from_millis(100),
+        )
+        .await;
 
         shutdown.send();
         assert!(
@@ -13325,18 +12989,14 @@ mod accept_stream_tests {
             return;
         }
 
-        let mut observed = false;
-        for _ in 0..20 {
-            if snapshot()
-                .iter()
-                .skip(baseline)
-                .any(|(path, cap)| *path == SpawnPath::ConnectedFrom && *cap == max_frame_bytes)
-            {
-                observed = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let observed = wait_for_spawn(
+            baseline,
+            SpawnPath::ConnectedFrom,
+            max_frame_bytes,
+            20,
+            Duration::from_millis(50),
+        )
+        .await;
 
         assert!(
             observed,
@@ -13350,26 +13010,12 @@ mod accept_stream_tests {
 
         let baseline = snapshot().len();
 
-        let key_pair = KeyPair::random();
         let mut cfg = base_cfg();
         cfg.max_incoming = core::num::NonZeroUsize::new(2);
         cfg.max_frame_bytes = 48_888;
-        let shutdown = iroha_futures::supervisor::ShutdownSignal::new();
-        let started = super::NetworkBaseHandle::<Dummy, ChaCha20Poly1305>::start(
-            key_pair,
-            cfg,
-            ChainId::from("test-chain"),
-            None,
-            None,
-            shutdown.clone(),
-        )
-        .await;
-        let (handle, _child) = match started {
-            Ok(ok) => ok,
-            Err(Error::Io(_) | Error::BindListener { .. }) => {
-                return;
-            }
-            Err(e) => panic!("network start: {e:?}"),
+        let shutdown = ShutdownSignal::new();
+        let Some((handle, _child)) = start_dummy_or_skip(cfg, shutdown.clone()).await else {
+            return;
         };
 
         let (inbound, _peer) = tokio::io::duplex(128);
@@ -13384,19 +13030,14 @@ mod accept_stream_tests {
             "connection should be accepted for propagation test"
         );
 
-        let mut observed = false;
-        for _ in 0..10 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let records = snapshot();
-            if records
-                .iter()
-                .skip(baseline)
-                .any(|(path, cap)| *path == SpawnPath::ConnectedFrom && *cap == 48_888)
-            {
-                observed = true;
-                break;
-            }
-        }
+        let observed = wait_for_spawn(
+            baseline,
+            SpawnPath::ConnectedFrom,
+            48_888,
+            10,
+            Duration::from_millis(100),
+        )
+        .await;
 
         shutdown.send();
         assert!(
@@ -13409,20 +13050,10 @@ mod accept_stream_tests {
     async fn start_provides_bind_listener_context_on_failure() {
         use iroha_primitives::addr::socket_addr;
 
-        let key_pair = KeyPair::random();
         let mut cfg = base_cfg();
         cfg.address = iroha_config_base::WithOrigin::inline(socket_addr!(127.0.0.1:1));
         cfg.public_address = iroha_config_base::WithOrigin::inline(socket_addr!(127.0.0.1:1));
-        let shutdown = iroha_futures::supervisor::ShutdownSignal::new();
-        let result = super::NetworkBaseHandle::<Dummy, ChaCha20Poly1305>::start(
-            key_pair,
-            cfg,
-            ChainId::from("test-chain"),
-            None,
-            None,
-            shutdown,
-        )
-        .await;
+        let result = start_dummy(cfg, ShutdownSignal::new()).await;
 
         match result {
             Err(Error::BindListener {
@@ -13451,201 +13082,14 @@ mod accept_stream_tests {
     #[allow(clippy::too_many_lines)]
     async fn accept_new_peer_propagates_frame_cap() {
         let baseline = snapshot().len();
-
-        let key_pair = KeyPair::random();
         let max_frame_bytes = 59_999usize;
-
-        let std_listener = match std::net::TcpListener::bind("127.0.0.1:0") {
-            Ok(listener) => listener,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
-            Err(e) => panic!("listener bind failed: {e:?}"),
-        };
-        let listen_addr_std = std_listener.local_addr().unwrap();
-        let listener_clone = std_listener.try_clone().unwrap();
-        listener_clone.set_nonblocking(true).unwrap();
-        let listener = match TcpListener::from_std(listener_clone) {
-            Ok(listener) => listener,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
-            Err(e) => panic!("tcp listener from_std failed: {e:?}"),
-        };
-
-        let (_subscribe_tx, subscribe_rx) = mpsc::channel::<super::Subscriber<Dummy>>(1);
-        let (_update_topology_tx, update_topology_rx) = super::control_update_channel();
-        let (_update_peers_tx, update_peers_rx) = super::control_update_channel();
-        let (_update_trusted_tx, update_trusted_peers_receiver) = super::control_update_channel();
-        let (_update_acl_tx, update_acl_rx) = super::control_update_channel();
-        #[allow(unused_variables)]
-        let (_update_handshake_tx, update_handshake_rx) = super::control_update_channel();
-        let (_update_consensus_caps_tx, update_consensus_caps_receiver) =
-            super::consensus_caps_update_channel();
-        let (peer_message_hi_tx, peer_message_hi_rx) =
-            mpsc::channel::<super::PeerMessage<WireMessage<Dummy>>>(1);
-        let (peer_message_lo_tx, peer_message_lo_rx) =
-            mpsc::channel::<super::PeerMessage<WireMessage<Dummy>>>(1);
-        let (service_message_tx, service_message_rx) =
-            mpsc::channel::<super::ServiceMessage<WireMessage<Dummy>>>(4);
-        let (_hi_tx, network_message_high_rx) = super::net_channel::channel_with_capacity(1);
-        let (_lo_tx, network_message_low_rx) = super::net_channel::channel_with_capacity(1);
-        let (online_peers_tx, _online_peers_rx) = watch::channel(HashSet::new());
-        let (online_peer_capabilities_tx, _online_peer_capabilities_rx) =
-            watch::channel::<super::message::OnlinePeerCapabilities>(HashMap::new());
-        let (_update_peer_capabilities_tx, update_peer_capabilities_receiver) =
-            super::control_update_channel();
-
-        let soranet = Arc::new(SoranetHandshakeConfig::defaults());
-
-        let mut network = super::NetworkBase::<Dummy, ChaCha20Poly1305> {
-            listen_addr: listen_addr_std.into(),
-            listener_tasks: Vec::new(),
-            peer_tasks: Vec::new(),
-            public_address: listen_addr_std.into(),
-            relay_role: RelayRole::Disabled,
-            relay_mode: iroha_config::parameters::actual::RelayMode::Disabled,
-            relay_hub_addresses: Vec::new(),
-            relay_hub_peer: None,
-            relay_trusted_peers: HashSet::new(),
-            relay_ttl: DEFAULT_RELAY_TTL,
-            trust_gossip_config: true,
-            trust_gossip: true,
-            debug_packet_loss_inbound_percent: 0,
-            debug_packet_loss_outbound_percent: 0,
-            debug_packet_loss_inbound_counter: 0,
-            debug_packet_loss_outbound_counter: 0,
-            self_id: PeerId::from(key_pair.public_key().clone()),
-            address_book: HashMap::new(),
-            peer_reputations: PeerReputationBook::default(),
-            soranet_handshake: soranet.clone(),
-            peers: HashMap::new(),
-            connecting_peers: HashMap::new(),
-            outbound_connections: HashSet::new(),
-            listener,
-            key_pair,
-            subscribers_to_peers_messages: Vec::new(),
-            unrouted_reliable_deliveries: VecDeque::new(),
-            subscribe_to_peers_messages_receiver: subscribe_rx,
-            online_peers_sender: online_peers_tx,
-            online_peer_capabilities_sender: online_peer_capabilities_tx,
-            reliable_broadcast_topology: Arc::new(Mutex::new(ReliableProgressTopology::empty())),
-            reliable_direct_topology: Arc::new(Mutex::new(ReliableProgressTopology::empty())),
-            reply_route_owner: Arc::new(()),
-            reply_route_tenures: HashMap::new(),
-            next_reply_connection_ordinal: 0,
-            next_reply_delivery_ordinal: 0,
-            pending_reply_source_authority: PendingReplySourceAuthority::default(),
-            pending_configured_hub_source: None,
-            network_actor_progress_budget: test_network_actor_progress_budget(),
-            update_topology_receiver: update_topology_rx,
-            update_peers_receiver: update_peers_rx,
-            update_peer_capabilities_receiver,
-            update_trusted_peers_receiver,
-            update_acl_receiver: update_acl_rx,
-            network_message_high_receiver: network_message_high_rx,
-            network_message_safety_receiver: super::net_channel::channel_with_capacity(1).1,
-            network_message_progress_receiver: super::net_channel::channel_with_capacity(1).1,
-            network_message_low_receiver: network_message_low_rx,
-            peer_message_high_receiver: peer_message_hi_rx,
-            peer_message_safety_receiver: mpsc::channel(1).1,
-            peer_message_low_receiver: peer_message_lo_rx,
-            peer_message_high_sender: peer_message_hi_tx,
-            peer_message_safety_sender: mpsc::channel(1).0,
-            peer_message_low_sender: peer_message_lo_tx,
-            service_message_receiver: service_message_rx,
-            service_message_sender: service_message_tx,
-            update_handshake_receiver: update_handshake_rx,
-            update_consensus_caps_receiver,
-            current_conn_id: 0,
-            requested_topology: HashSet::new(),
-            current_topology: HashSet::new(),
-            current_peers_addresses: Vec::new(),
-            chain_id: ChainId::from("test-chain"),
-            consensus_caps: None,
-            consensus_reconnect_generation: ReconnectGeneration::default(),
-            confidential_caps: None,
-            crypto_caps: None,
-            peer_capabilities: HashMap::new(),
-            post_queue_cap: 4,
-            outbound_frame_queue_limits: OutboundFrameQueueLimits::default(),
-            outbound_post_byte_budgets: OutboundPostByteBudgets::default(),
-            inbound_frame_byte_budgets: crate::peer::InboundFrameByteBudgets::default(),
-            inbound_dispatch_byte_budgets: crate::peer::InboundDispatchByteBudgets::default(),
-            authenticated_source_credit_capacity: 1,
-            dns_refresh_interval: None,
-            dns_refresh_ttl: None,
-            dns_last_refresh: HashMap::new(),
-            dns_pending_refresh: HashSet::new(),
-            quic_enabled: false,
-            quic_datagrams_enabled: false,
-            quic_datagram_max_payload_bytes: 0,
-            quic_dialer: None,
-            local_scion_supported: false,
-            tls_enabled: false,
-            tls_fallback_to_plain: false,
-            prefer_ws_fallback: false,
-            proxy_policy: crate::transport::ProxyPolicy::disabled(),
-            proxy_tls_verify: true,
-            proxy_tls_pinned_cert_der: None,
-            allowlist_only: false,
-            allow_keys: HashSet::new(),
-            deny_keys: HashSet::new(),
-            allow_nets: Vec::new(),
-            deny_nets: Vec::new(),
-            idle_timeout: Duration::from_millis(50),
-            reply_writer_flush_timeout:
-                iroha_config::parameters::defaults::network::REPLY_WRITER_FLUSH_TIMEOUT,
-            dial_timeout: iroha_config::parameters::defaults::network::DIAL_TIMEOUT,
-            tcp_nodelay: true,
-            tcp_keepalive: None,
-            connect_startup_delay_until: tokio::time::Instant::now(),
-            retry_backoff: HashMap::new(),
-            pending_connects: Vec::new(),
-            deferred_send_queue: DeferredPeerFrameQueue::new(
-                iroha_config::parameters::defaults::network::DEFERRED_SEND_MAX_PER_PEER,
-                iroha_config::parameters::defaults::network::DEFERRED_SEND_MAX_BYTES_PER_PEER,
-                Duration::from_millis(
-                    iroha_config::parameters::defaults::network::DEFERRED_SEND_TTL_MS,
-                ),
-            ),
-            happy_eyeballs_stagger: Duration::from_millis(10),
-            topology_update_interval:
-                iroha_config::parameters::defaults::network::PEER_GOSSIP_PERIOD,
-            addr_ipv6_first: false,
-            last_active: HashMap::new(),
-            incoming_pending: HashSet::new(),
-            incoming_active: HashSet::new(),
-            terminating_connections: HashSet::new(),
-            max_incoming: None,
-            max_total_connections: None,
-            accept_params: AcceptThrottleParams::new(
-                None,
-                None,
-                iroha_config::parameters::defaults::network::ACCEPT_PREFIX_V4_BITS,
-                iroha_config::parameters::defaults::network::ACCEPT_PREFIX_V6_BITS,
-                None,
-                None,
-                iroha_config::parameters::defaults::network::MAX_ACCEPT_BUCKETS.get(),
-                iroha_config::parameters::defaults::network::ACCEPT_BUCKET_IDLE,
-            ),
-            accept_prefix_buckets: HashMap::new(),
-            accept_ip_buckets: HashMap::new(),
-            sampler_high_queue_warn: LogSampler::new(),
-            sampler_low_queue_warn: LogSampler::new(),
-            sampler_accept_err: LogSampler::new(),
-            low_rate_per_sec: None,
-            low_burst: None,
-            low_buckets: HashMap::new(),
-            low_bytes_per_sec: None,
-            low_bytes_burst: None,
-            low_bytes_buckets: HashMap::new(),
-            max_frame_bytes,
-            cap_consensus: max_frame_bytes,
-            cap_control: max_frame_bytes,
-            cap_block_sync: max_frame_bytes,
-            cap_tx_gossip: max_frame_bytes,
-            cap_peer_gossip: max_frame_bytes,
-            cap_health: max_frame_bytes,
-            cap_other: max_frame_bytes,
-            disconnect_on_post_overflow: false,
-            _encryptor: core::marker::PhantomData,
+        let Some(CapNetworkFixture {
+            mut network,
+            listener: std_listener,
+            address: listen_addr_std,
+        }) = cap_network_fixture(max_frame_bytes, TopicFrameCaps::uniform(max_frame_bytes))
+        else {
+            return;
         };
 
         let connect_addr = listen_addr_std;
@@ -13682,18 +13126,14 @@ mod accept_stream_tests {
             Err(payload) => std::panic::resume_unwind(payload),
         }
 
-        let mut observed = false;
-        for _ in 0..10 {
-            if snapshot()
-                .iter()
-                .skip(baseline)
-                .any(|(path, cap)| *path == SpawnPath::ConnectedFrom && *cap == max_frame_bytes)
-            {
-                observed = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let observed = wait_for_spawn(
+            baseline,
+            SpawnPath::ConnectedFrom,
+            max_frame_bytes,
+            10,
+            Duration::from_millis(20),
+        )
+        .await;
 
         assert!(
             observed,
@@ -13812,18 +13252,14 @@ mod accept_stream_tests {
             return;
         }
 
-        let mut observed = false;
-        for _ in 0..20 {
-            if snapshot()
-                .iter()
-                .skip(baseline)
-                .any(|(path, cap)| *path == SpawnPath::ConnectedFrom && *cap == max_frame_bytes)
-            {
-                observed = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let observed = wait_for_spawn(
+            baseline,
+            SpawnPath::ConnectedFrom,
+            max_frame_bytes,
+            20,
+            Duration::from_millis(50),
+        )
+        .await;
 
         connection.close(0u32.into(), b"done");
         endpoint.close(0u32.into(), b"done");
@@ -13834,489 +13270,85 @@ mod accept_stream_tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    #[allow(clippy::too_many_lines)]
-    async fn peer_message_over_cap_increments_violation_counter() {
-        use crate::network::cap_violations_consensus;
-        let _guard = cap_violation_test_guard();
-
-        let key_pair = KeyPair::random();
-
-        let std_listener = match std::net::TcpListener::bind("127.0.0.1:0") {
-            Ok(listener) => listener,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
-            Err(e) => panic!("listener bind failed: {e:?}"),
-        };
-        let listen_addr_std = std_listener.local_addr().unwrap();
-        let listener_clone = std_listener.try_clone().unwrap();
-        listener_clone.set_nonblocking(true).unwrap();
-        let listener = match TcpListener::from_std(listener_clone) {
-            Ok(listener) => listener,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
-            Err(e) => panic!("tcp stream from_std failed: {e:?}"),
-        };
-
-        let (_subscribe_tx, subscribe_rx): (mpsc::Sender<super::Subscriber<DummyConsensus>>, _) =
-            mpsc::channel(1);
-        let (_update_topology_tx, update_topology_rx) = super::control_update_channel();
-        let (_update_peers_tx, update_peers_rx) = super::control_update_channel();
-        let (_update_trusted_tx, update_trusted_peers_receiver) = super::control_update_channel();
-        let (_update_acl_tx, update_acl_rx) = super::control_update_channel();
-        let (_update_handshake_tx, update_handshake_rx) = super::control_update_channel();
-        let (_update_consensus_caps_tx, update_consensus_caps_receiver) =
-            super::consensus_caps_update_channel();
-        let (peer_message_hi_tx, peer_message_hi_rx) =
-            mpsc::channel::<super::PeerMessage<WireMessage<DummyConsensus>>>(1);
-        let (peer_message_lo_tx, peer_message_lo_rx) =
-            mpsc::channel::<super::PeerMessage<WireMessage<DummyConsensus>>>(1);
-        let (service_message_tx, service_message_rx) =
-            mpsc::channel::<super::ServiceMessage<WireMessage<DummyConsensus>>>(4);
-        let (_hi_tx, network_message_high_rx) = super::net_channel::channel_with_capacity(1);
-        let (_lo_tx, network_message_low_rx) = super::net_channel::channel_with_capacity(1);
-        let (online_peers_tx, _online_peers_rx) = watch::channel(HashSet::new());
-        let (online_peer_capabilities_tx, _online_peer_capabilities_rx) =
-            watch::channel::<super::message::OnlinePeerCapabilities>(HashMap::new());
-        let (_update_peer_capabilities_tx, update_peer_capabilities_receiver) =
-            super::control_update_channel();
-
-        let soranet = Arc::new(SoranetHandshakeConfig::defaults());
-
-        let mut network = super::NetworkBase::<DummyConsensus, ChaCha20Poly1305> {
-            listen_addr: listen_addr_std.into(),
-            listener_tasks: Vec::new(),
-            peer_tasks: Vec::new(),
-            public_address: listen_addr_std.into(),
-            relay_role: RelayRole::Disabled,
-            relay_mode: iroha_config::parameters::actual::RelayMode::Disabled,
-            relay_hub_addresses: Vec::new(),
-            relay_hub_peer: None,
-            relay_trusted_peers: HashSet::new(),
-            relay_ttl: DEFAULT_RELAY_TTL,
-            trust_gossip_config: true,
-            trust_gossip: true,
-            debug_packet_loss_inbound_percent: 0,
-            debug_packet_loss_outbound_percent: 0,
-            debug_packet_loss_inbound_counter: 0,
-            debug_packet_loss_outbound_counter: 0,
-            self_id: PeerId::from(key_pair.public_key().clone()),
-            address_book: HashMap::new(),
-            peer_reputations: PeerReputationBook::default(),
-            soranet_handshake: soranet.clone(),
-            peers: HashMap::new(),
-            connecting_peers: HashMap::new(),
-            outbound_connections: HashSet::new(),
-            listener,
-            key_pair: key_pair.clone(),
-            subscribers_to_peers_messages: Vec::new(),
-            unrouted_reliable_deliveries: VecDeque::new(),
-            subscribe_to_peers_messages_receiver: subscribe_rx,
-            online_peers_sender: online_peers_tx,
-            online_peer_capabilities_sender: online_peer_capabilities_tx,
-            reliable_broadcast_topology: Arc::new(Mutex::new(
-                super::ReliableProgressTopology::empty(),
-            )),
-            reliable_direct_topology: Arc::new(
-                Mutex::new(super::ReliableProgressTopology::empty()),
-            ),
-            reply_route_owner: Arc::new(()),
-            reply_route_tenures: HashMap::new(),
-            next_reply_connection_ordinal: 0,
-            next_reply_delivery_ordinal: 0,
-            pending_reply_source_authority: PendingReplySourceAuthority::default(),
-            pending_configured_hub_source: None,
-            network_actor_progress_budget: test_network_actor_progress_budget(),
-            update_topology_receiver: update_topology_rx,
-            update_peers_receiver: update_peers_rx,
-            update_peer_capabilities_receiver,
-            update_trusted_peers_receiver,
-            update_acl_receiver: update_acl_rx,
-            network_message_high_receiver: network_message_high_rx,
-            network_message_safety_receiver: super::net_channel::channel_with_capacity(1).1,
-            network_message_progress_receiver: super::net_channel::channel_with_capacity(1).1,
-            network_message_low_receiver: network_message_low_rx,
-            peer_message_high_receiver: peer_message_hi_rx,
-            peer_message_safety_receiver: mpsc::channel(1).1,
-            peer_message_low_receiver: peer_message_lo_rx,
-            peer_message_high_sender: peer_message_hi_tx,
-            peer_message_safety_sender: mpsc::channel(1).0,
-            peer_message_low_sender: peer_message_lo_tx,
-            service_message_receiver: service_message_rx,
-            service_message_sender: service_message_tx,
-            update_handshake_receiver: update_handshake_rx,
-            update_consensus_caps_receiver,
-            current_conn_id: 0,
-            requested_topology: HashSet::new(),
-            current_topology: HashSet::new(),
-            current_peers_addresses: Vec::new(),
-            idle_timeout: Duration::from_millis(50),
-            reply_writer_flush_timeout:
-                iroha_config::parameters::defaults::network::REPLY_WRITER_FLUSH_TIMEOUT,
-            dial_timeout: iroha_config::parameters::defaults::network::DIAL_TIMEOUT,
-            tcp_nodelay: true,
-            tcp_keepalive: None,
-            connect_startup_delay_until: tokio::time::Instant::now(),
-            chain_id: ChainId::from("test-chain"),
-            consensus_caps: None,
-            consensus_reconnect_generation: ReconnectGeneration::default(),
-            confidential_caps: None,
-            crypto_caps: None,
-            peer_capabilities: HashMap::new(),
-            post_queue_cap: 4,
-            outbound_frame_queue_limits: OutboundFrameQueueLimits::default(),
-            outbound_post_byte_budgets: OutboundPostByteBudgets::default(),
-            inbound_frame_byte_budgets: crate::peer::InboundFrameByteBudgets::default(),
-            inbound_dispatch_byte_budgets: crate::peer::InboundDispatchByteBudgets::default(),
-            authenticated_source_credit_capacity: 1,
-            dns_refresh_interval: None,
-            dns_refresh_ttl: None,
-            dns_last_refresh: HashMap::new(),
-            dns_pending_refresh: HashSet::new(),
-            quic_enabled: false,
-            quic_datagrams_enabled: false,
-            quic_datagram_max_payload_bytes: 0,
-            quic_dialer: None,
-            local_scion_supported: false,
-            tls_enabled: false,
-            tls_fallback_to_plain: false,
-            prefer_ws_fallback: false,
-            proxy_policy: crate::transport::ProxyPolicy::disabled(),
-            proxy_tls_verify: true,
-            proxy_tls_pinned_cert_der: None,
-            allowlist_only: false,
-            allow_keys: HashSet::new(),
-            deny_keys: HashSet::new(),
-            allow_nets: Vec::new(),
-            deny_nets: Vec::new(),
-            retry_backoff: HashMap::new(),
-            pending_connects: Vec::new(),
-            deferred_send_queue: DeferredPeerFrameQueue::new(
-                iroha_config::parameters::defaults::network::DEFERRED_SEND_MAX_PER_PEER,
-                iroha_config::parameters::defaults::network::DEFERRED_SEND_MAX_BYTES_PER_PEER,
-                Duration::from_millis(
-                    iroha_config::parameters::defaults::network::DEFERRED_SEND_TTL_MS,
-                ),
-            ),
-            happy_eyeballs_stagger: Duration::from_millis(10),
-            topology_update_interval:
-                iroha_config::parameters::defaults::network::PEER_GOSSIP_PERIOD,
-            addr_ipv6_first: false,
-            last_active: HashMap::new(),
-            incoming_pending: HashSet::new(),
-            incoming_active: HashSet::new(),
-            terminating_connections: HashSet::new(),
-            max_incoming: None,
-            max_total_connections: None,
-            accept_params: AcceptThrottleParams::new(
-                None,
-                None,
-                iroha_config::parameters::defaults::network::ACCEPT_PREFIX_V4_BITS,
-                iroha_config::parameters::defaults::network::ACCEPT_PREFIX_V6_BITS,
-                None,
-                None,
-                iroha_config::parameters::defaults::network::MAX_ACCEPT_BUCKETS.get(),
-                iroha_config::parameters::defaults::network::ACCEPT_BUCKET_IDLE,
-            ),
-            accept_prefix_buckets: HashMap::new(),
-            accept_ip_buckets: HashMap::new(),
-            sampler_high_queue_warn: LogSampler::new(),
-            sampler_low_queue_warn: LogSampler::new(),
-            sampler_accept_err: LogSampler::new(),
-            low_rate_per_sec: None,
-            low_burst: None,
-            low_buckets: HashMap::new(),
-            low_bytes_per_sec: None,
-            low_bytes_burst: None,
-            low_bytes_buckets: HashMap::new(),
-            max_frame_bytes: 4096,
-            cap_consensus: 128,
-            cap_control: 128,
-            cap_block_sync: 128,
-            cap_tx_gossip: 128,
-            cap_peer_gossip: 128,
-            cap_health: 128,
-            cap_other: 128,
-            disconnect_on_post_overflow: false,
-            _encryptor: core::marker::PhantomData,
-        };
-
-        let before = cap_violations_consensus();
-
-        let peer = Peer::new(
-            listen_addr_std.into(),
-            PeerId::from(key_pair.public_key().clone()),
-        );
-        let oversized = super::PeerMessage::new(
-            peer.clone(),
-            RelayMessage::new(
-                peer.id().clone(),
-                RelayTarget::Direct(network.self_id.clone()),
-                DEFAULT_RELAY_TTL,
-                Priority::High,
-                DummyConsensus,
-            ),
-            512,
-        );
-
-        network.peer_message(oversized).await;
-
-        let after = cap_violations_consensus();
-        assert!(
-            after >= before + 1,
-            "expected cap violation counter to increase"
-        );
-        assert!(
-            !network.retry_backoff.contains_key(peer.id()),
-            "a synthetic/inbound identity must not create outbound retry state"
-        );
+    #[derive(Clone, Copy)]
+    enum CapViolationCounter {
+        Consensus,
+        BlockSync,
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    #[allow(clippy::too_many_lines)]
-    async fn peer_message_consensus_payload_uses_block_sync_cap() {
-        use crate::network::cap_violations_consensus;
+    impl CapViolationCounter {
+        fn current(self) -> u64 {
+            match self {
+                Self::Consensus => cap_violations_consensus(),
+                Self::BlockSync => cap_violations_block_sync(),
+            }
+        }
+    }
+
+    struct PeerMessageCapCase {
+        message: CapMessage,
+        counter: CapViolationCounter,
+        within_cap_wire_len: Option<usize>,
+        oversized_wire_len: usize,
+        violation_message: &'static str,
+    }
+
+    async fn assert_peer_message_cap(case: PeerMessageCapCase) {
         let _guard = cap_violation_test_guard();
-
-        let key_pair = KeyPair::random();
-
-        let std_listener = match std::net::TcpListener::bind("127.0.0.1:0") {
-            Ok(listener) => listener,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
-            Err(e) => panic!("listener bind failed: {e:?}"),
-        };
-        let listen_addr_std = std_listener.local_addr().unwrap();
-        let listener_clone = std_listener.try_clone().unwrap();
-        listener_clone.set_nonblocking(true).unwrap();
-        let listener = match TcpListener::from_std(listener_clone) {
-            Ok(listener) => listener,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
-            Err(e) => panic!("tcp stream from_std failed: {e:?}"),
+        let mut topic_caps = TopicFrameCaps::uniform(128);
+        if !matches!(case.message, CapMessage::Consensus) {
+            topic_caps.block_sync = 512;
+        }
+        let Some(CapNetworkFixture {
+            mut network,
+            address,
+            ..
+        }) = cap_network_fixture(4096, topic_caps)
+        else {
+            return;
         };
 
-        let (_subscribe_tx, subscribe_rx): (
-            mpsc::Sender<super::Subscriber<DummyConsensusPayload>>,
-            _,
-        ) = mpsc::channel(1);
-        let (_update_topology_tx, update_topology_rx) = super::control_update_channel();
-        let (_update_peers_tx, update_peers_rx) = super::control_update_channel();
-        let (_update_trusted_tx, update_trusted_peers_receiver) = super::control_update_channel();
-        let (_update_acl_tx, update_acl_rx) = super::control_update_channel();
-        let (_update_handshake_tx, update_handshake_rx) = super::control_update_channel();
-        let (_update_consensus_caps_tx, update_consensus_caps_receiver) =
-            super::consensus_caps_update_channel();
-        let (peer_message_hi_tx, peer_message_hi_rx) =
-            mpsc::channel::<super::PeerMessage<WireMessage<DummyConsensusPayload>>>(1);
-        let (peer_message_lo_tx, peer_message_lo_rx) =
-            mpsc::channel::<super::PeerMessage<WireMessage<DummyConsensusPayload>>>(1);
-        let (service_message_tx, service_message_rx) =
-            mpsc::channel::<super::ServiceMessage<WireMessage<DummyConsensusPayload>>>(4);
-        let (_hi_tx, network_message_high_rx) = super::net_channel::channel_with_capacity(1);
-        let (_lo_tx, network_message_low_rx) = super::net_channel::channel_with_capacity(1);
-        let (online_peers_tx, _online_peers_rx) = watch::channel(HashSet::new());
-        let (online_peer_capabilities_tx, _online_peer_capabilities_rx) =
-            watch::channel::<super::message::OnlinePeerCapabilities>(HashMap::new());
-        let (_update_peer_capabilities_tx, update_peer_capabilities_receiver) =
-            super::control_update_channel();
+        let before = case.counter.current();
+        let peer = Peer::new(address.into(), network.self_id.clone());
 
-        let soranet = Arc::new(SoranetHandshakeConfig::defaults());
-
-        let mut network = super::NetworkBase::<DummyConsensusPayload, ChaCha20Poly1305> {
-            listen_addr: listen_addr_std.into(),
-            listener_tasks: Vec::new(),
-            peer_tasks: Vec::new(),
-            public_address: listen_addr_std.into(),
-            relay_role: RelayRole::Disabled,
-            relay_mode: iroha_config::parameters::actual::RelayMode::Disabled,
-            relay_hub_addresses: Vec::new(),
-            relay_hub_peer: None,
-            relay_trusted_peers: HashSet::new(),
-            relay_ttl: DEFAULT_RELAY_TTL,
-            trust_gossip_config: true,
-            trust_gossip: true,
-            self_id: PeerId::from(key_pair.public_key().clone()),
-            address_book: HashMap::new(),
-            peer_reputations: PeerReputationBook::default(),
-            soranet_handshake: soranet.clone(),
-            peers: HashMap::new(),
-            connecting_peers: HashMap::new(),
-            outbound_connections: HashSet::new(),
-            listener,
-            key_pair: key_pair.clone(),
-            subscribers_to_peers_messages: Vec::new(),
-            unrouted_reliable_deliveries: VecDeque::new(),
-            subscribe_to_peers_messages_receiver: subscribe_rx,
-            online_peers_sender: online_peers_tx,
-            online_peer_capabilities_sender: online_peer_capabilities_tx,
-            reliable_broadcast_topology: Arc::new(Mutex::new(
-                super::ReliableProgressTopology::empty(),
-            )),
-            reliable_direct_topology: Arc::new(
-                Mutex::new(super::ReliableProgressTopology::empty()),
-            ),
-            reply_route_owner: Arc::new(()),
-            reply_route_tenures: HashMap::new(),
-            next_reply_connection_ordinal: 0,
-            next_reply_delivery_ordinal: 0,
-            pending_reply_source_authority: PendingReplySourceAuthority::default(),
-            pending_configured_hub_source: None,
-            network_actor_progress_budget: test_network_actor_progress_budget(),
-            update_topology_receiver: update_topology_rx,
-            update_peers_receiver: update_peers_rx,
-            update_peer_capabilities_receiver,
-            update_trusted_peers_receiver,
-            update_acl_receiver: update_acl_rx,
-            network_message_high_receiver: network_message_high_rx,
-            network_message_safety_receiver: super::net_channel::channel_with_capacity(1).1,
-            network_message_progress_receiver: super::net_channel::channel_with_capacity(1).1,
-            network_message_low_receiver: network_message_low_rx,
-            peer_message_high_receiver: peer_message_hi_rx,
-            peer_message_safety_receiver: mpsc::channel(1).1,
-            peer_message_low_receiver: peer_message_lo_rx,
-            peer_message_high_sender: peer_message_hi_tx,
-            peer_message_safety_sender: mpsc::channel(1).0,
-            peer_message_low_sender: peer_message_lo_tx,
-            service_message_receiver: service_message_rx,
-            service_message_sender: service_message_tx,
-            update_handshake_receiver: update_handshake_rx,
-            update_consensus_caps_receiver,
-            current_conn_id: 0,
-            requested_topology: HashSet::new(),
-            current_topology: HashSet::new(),
-            current_peers_addresses: Vec::new(),
-            idle_timeout: Duration::from_millis(50),
-            reply_writer_flush_timeout:
-                iroha_config::parameters::defaults::network::REPLY_WRITER_FLUSH_TIMEOUT,
-            dial_timeout: iroha_config::parameters::defaults::network::DIAL_TIMEOUT,
-            tcp_nodelay: true,
-            tcp_keepalive: None,
-            connect_startup_delay_until: tokio::time::Instant::now(),
-            chain_id: ChainId::from("test-chain"),
-            consensus_caps: None,
-            consensus_reconnect_generation: ReconnectGeneration::default(),
-            confidential_caps: None,
-            crypto_caps: None,
-            peer_capabilities: HashMap::new(),
-            post_queue_cap: 4,
-            outbound_frame_queue_limits: OutboundFrameQueueLimits::default(),
-            outbound_post_byte_budgets: OutboundPostByteBudgets::default(),
-            inbound_frame_byte_budgets: crate::peer::InboundFrameByteBudgets::default(),
-            inbound_dispatch_byte_budgets: crate::peer::InboundDispatchByteBudgets::default(),
-            authenticated_source_credit_capacity: 1,
-            debug_packet_loss_outbound_percent: 0,
-            debug_packet_loss_outbound_counter: 0,
-            debug_packet_loss_inbound_percent: 0,
-            debug_packet_loss_inbound_counter: 0,
-            dns_refresh_interval: None,
-            dns_refresh_ttl: None,
-            dns_last_refresh: HashMap::new(),
-            dns_pending_refresh: HashSet::new(),
-            quic_enabled: false,
-            quic_datagrams_enabled: false,
-            quic_datagram_max_payload_bytes: 0,
-            quic_dialer: None,
-            local_scion_supported: false,
-            tls_enabled: false,
-            tls_fallback_to_plain: false,
-            prefer_ws_fallback: false,
-            proxy_policy: crate::transport::ProxyPolicy::disabled(),
-            proxy_tls_verify: true,
-            proxy_tls_pinned_cert_der: None,
-            allowlist_only: false,
-            allow_keys: HashSet::new(),
-            deny_keys: HashSet::new(),
-            allow_nets: Vec::new(),
-            deny_nets: Vec::new(),
-            retry_backoff: HashMap::new(),
-            pending_connects: Vec::new(),
-            deferred_send_queue: DeferredPeerFrameQueue::new(
-                iroha_config::parameters::defaults::network::DEFERRED_SEND_MAX_PER_PEER,
-                iroha_config::parameters::defaults::network::DEFERRED_SEND_MAX_BYTES_PER_PEER,
-                Duration::from_millis(
-                    iroha_config::parameters::defaults::network::DEFERRED_SEND_TTL_MS,
+        let after_within = if let Some(wire_len) = case.within_cap_wire_len {
+            let within_cap = PeerMessage::new(
+                peer.clone(),
+                RelayMessage::new(
+                    peer.id().clone(),
+                    RelayTarget::Direct(network.self_id.clone()),
+                    DEFAULT_RELAY_TTL,
+                    Priority::High,
+                    case.message,
                 ),
-            ),
-            happy_eyeballs_stagger: Duration::from_millis(10),
-            topology_update_interval:
-                iroha_config::parameters::defaults::network::PEER_GOSSIP_PERIOD,
-            addr_ipv6_first: false,
-            last_active: HashMap::new(),
-            incoming_pending: HashSet::new(),
-            incoming_active: HashSet::new(),
-            terminating_connections: HashSet::new(),
-            max_incoming: None,
-            max_total_connections: None,
-            accept_params: AcceptThrottleParams::new(
-                None,
-                None,
-                iroha_config::parameters::defaults::network::ACCEPT_PREFIX_V4_BITS,
-                iroha_config::parameters::defaults::network::ACCEPT_PREFIX_V6_BITS,
-                None,
-                None,
-                iroha_config::parameters::defaults::network::MAX_ACCEPT_BUCKETS.get(),
-                iroha_config::parameters::defaults::network::ACCEPT_BUCKET_IDLE,
-            ),
-            accept_prefix_buckets: HashMap::new(),
-            accept_ip_buckets: HashMap::new(),
-            sampler_high_queue_warn: LogSampler::new(),
-            sampler_low_queue_warn: LogSampler::new(),
-            sampler_accept_err: LogSampler::new(),
-            low_rate_per_sec: None,
-            low_burst: None,
-            low_buckets: HashMap::new(),
-            low_bytes_per_sec: None,
-            low_bytes_burst: None,
-            low_bytes_buckets: HashMap::new(),
-            max_frame_bytes: 4096,
-            cap_consensus: 128,
-            cap_control: 128,
-            cap_block_sync: 512,
-            cap_tx_gossip: 128,
-            cap_peer_gossip: 128,
-            cap_health: 128,
-            cap_other: 128,
-            disconnect_on_post_overflow: false,
-            _encryptor: core::marker::PhantomData,
+                wire_len,
+            );
+            network.peer_message(within_cap).await;
+            let after = case.counter.current();
+            assert!(after >= before, "cap violation counter should not decrease");
+            after
+        } else {
+            before
         };
 
-        let before = cap_violations_consensus();
-
-        let peer = Peer::new(
-            listen_addr_std.into(),
-            PeerId::from(key_pair.public_key().clone()),
-        );
-        let within_block_sync_cap = super::PeerMessage::new(
+        let oversized = PeerMessage::new(
             peer.clone(),
             RelayMessage::new(
                 peer.id().clone(),
                 RelayTarget::Direct(network.self_id.clone()),
                 DEFAULT_RELAY_TTL,
                 Priority::High,
-                DummyConsensusPayload,
+                case.message,
             ),
-            256,
-        );
-        network.peer_message(within_block_sync_cap).await;
-        let after_within = cap_violations_consensus();
-        assert!(
-            after_within >= before,
-            "cap violation counter should not decrease"
-        );
-
-        let oversized = super::PeerMessage::new(
-            peer.clone(),
-            RelayMessage::new(
-                peer.id().clone(),
-                RelayTarget::Direct(network.self_id.clone()),
-                DEFAULT_RELAY_TTL,
-                Priority::High,
-                DummyConsensusPayload,
-            ),
-            1024,
+            case.oversized_wire_len,
         );
         network.peer_message(oversized).await;
-        let after_oversized = cap_violations_consensus();
+
+        let after_oversized = case.counter.current();
         assert!(
             after_oversized >= after_within + 1,
-            "oversized consensus payload should be dropped"
+            "{}",
+            case.violation_message
         );
         assert!(
             !network.retry_backoff.contains_key(peer.id()),
@@ -14325,285 +13357,32 @@ mod accept_stream_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[allow(clippy::too_many_lines)]
-    async fn peer_message_consensus_chunk_uses_block_sync_cap() {
-        use crate::network::cap_violations_block_sync;
-        let _guard = cap_violation_test_guard();
-
-        let key_pair = KeyPair::random();
-
-        let std_listener = match std::net::TcpListener::bind("127.0.0.1:0") {
-            Ok(listener) => listener,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
-            Err(e) => panic!("listener bind failed: {e:?}"),
-        };
-        let listen_addr_std = std_listener.local_addr().unwrap();
-        let listener_clone = std_listener.try_clone().unwrap();
-        listener_clone.set_nonblocking(true).unwrap();
-        let listener = match TcpListener::from_std(listener_clone) {
-            Ok(listener) => listener,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
-            Err(e) => panic!("tcp stream from_std failed: {e:?}"),
-        };
-
-        let (_subscribe_tx, subscribe_rx): (
-            mpsc::Sender<super::Subscriber<DummyConsensusChunk>>,
-            _,
-        ) = mpsc::channel(1);
-        let (_update_topology_tx, update_topology_rx) = super::control_update_channel();
-        let (_update_peers_tx, update_peers_rx) = super::control_update_channel();
-        let (_update_trusted_tx, update_trusted_peers_receiver) = super::control_update_channel();
-        let (_update_acl_tx, update_acl_rx) = super::control_update_channel();
-        let (_update_handshake_tx, update_handshake_rx) = super::control_update_channel();
-        let (_update_consensus_caps_tx, update_consensus_caps_receiver) =
-            super::consensus_caps_update_channel();
-        let (peer_message_hi_tx, peer_message_hi_rx) =
-            mpsc::channel::<super::PeerMessage<WireMessage<DummyConsensusChunk>>>(1);
-        let (peer_message_lo_tx, peer_message_lo_rx) =
-            mpsc::channel::<super::PeerMessage<WireMessage<DummyConsensusChunk>>>(1);
-        let (service_message_tx, service_message_rx) =
-            mpsc::channel::<super::ServiceMessage<WireMessage<DummyConsensusChunk>>>(4);
-        let (_hi_tx, network_message_high_rx) = super::net_channel::channel_with_capacity(1);
-        let (_lo_tx, network_message_low_rx) = super::net_channel::channel_with_capacity(1);
-        let (online_peers_tx, _online_peers_rx) = watch::channel(HashSet::new());
-        let (online_peer_capabilities_tx, _online_peer_capabilities_rx) =
-            watch::channel::<super::message::OnlinePeerCapabilities>(HashMap::new());
-        let (_update_peer_capabilities_tx, update_peer_capabilities_receiver) =
-            super::control_update_channel();
-
-        let soranet = Arc::new(SoranetHandshakeConfig::defaults());
-
-        let mut network = super::NetworkBase::<DummyConsensusChunk, ChaCha20Poly1305> {
-            listen_addr: listen_addr_std.into(),
-            listener_tasks: Vec::new(),
-            peer_tasks: Vec::new(),
-            public_address: listen_addr_std.into(),
-            relay_role: RelayRole::Disabled,
-            relay_mode: iroha_config::parameters::actual::RelayMode::Disabled,
-            relay_hub_addresses: Vec::new(),
-            relay_hub_peer: None,
-            relay_trusted_peers: HashSet::new(),
-            relay_ttl: DEFAULT_RELAY_TTL,
-            trust_gossip_config: true,
-            trust_gossip: true,
-            self_id: PeerId::from(key_pair.public_key().clone()),
-            address_book: HashMap::new(),
-            peer_reputations: PeerReputationBook::default(),
-            soranet_handshake: soranet.clone(),
-            peers: HashMap::new(),
-            connecting_peers: HashMap::new(),
-            outbound_connections: HashSet::new(),
-            listener,
-            key_pair: key_pair.clone(),
-            subscribers_to_peers_messages: Vec::new(),
-            unrouted_reliable_deliveries: VecDeque::new(),
-            subscribe_to_peers_messages_receiver: subscribe_rx,
-            online_peers_sender: online_peers_tx,
-            online_peer_capabilities_sender: online_peer_capabilities_tx,
-            reliable_broadcast_topology: Arc::new(Mutex::new(
-                super::ReliableProgressTopology::empty(),
-            )),
-            reliable_direct_topology: Arc::new(
-                Mutex::new(super::ReliableProgressTopology::empty()),
-            ),
-            reply_route_owner: Arc::new(()),
-            reply_route_tenures: HashMap::new(),
-            next_reply_connection_ordinal: 0,
-            next_reply_delivery_ordinal: 0,
-            pending_reply_source_authority: PendingReplySourceAuthority::default(),
-            pending_configured_hub_source: None,
-            network_actor_progress_budget: test_network_actor_progress_budget(),
-            update_topology_receiver: update_topology_rx,
-            update_peers_receiver: update_peers_rx,
-            update_peer_capabilities_receiver,
-            update_trusted_peers_receiver,
-            update_acl_receiver: update_acl_rx,
-            network_message_high_receiver: network_message_high_rx,
-            network_message_safety_receiver: super::net_channel::channel_with_capacity(1).1,
-            network_message_progress_receiver: super::net_channel::channel_with_capacity(1).1,
-            network_message_low_receiver: network_message_low_rx,
-            peer_message_high_receiver: peer_message_hi_rx,
-            peer_message_safety_receiver: mpsc::channel(1).1,
-            peer_message_low_receiver: peer_message_lo_rx,
-            peer_message_high_sender: peer_message_hi_tx,
-            peer_message_safety_sender: mpsc::channel(1).0,
-            peer_message_low_sender: peer_message_lo_tx,
-            service_message_receiver: service_message_rx,
-            service_message_sender: service_message_tx,
-            update_handshake_receiver: update_handshake_rx,
-            update_consensus_caps_receiver,
-            current_conn_id: 0,
-            requested_topology: HashSet::new(),
-            current_topology: HashSet::new(),
-            current_peers_addresses: Vec::new(),
-            idle_timeout: Duration::from_millis(50),
-            reply_writer_flush_timeout:
-                iroha_config::parameters::defaults::network::REPLY_WRITER_FLUSH_TIMEOUT,
-            dial_timeout: iroha_config::parameters::defaults::network::DIAL_TIMEOUT,
-            tcp_nodelay: true,
-            tcp_keepalive: None,
-            connect_startup_delay_until: tokio::time::Instant::now(),
-            chain_id: ChainId::from("test-chain"),
-            consensus_caps: None,
-            consensus_reconnect_generation: ReconnectGeneration::default(),
-            confidential_caps: None,
-            crypto_caps: None,
-            peer_capabilities: HashMap::new(),
-            post_queue_cap: 4,
-            outbound_frame_queue_limits: OutboundFrameQueueLimits::default(),
-            outbound_post_byte_budgets: OutboundPostByteBudgets::default(),
-            inbound_frame_byte_budgets: crate::peer::InboundFrameByteBudgets::default(),
-            inbound_dispatch_byte_budgets: crate::peer::InboundDispatchByteBudgets::default(),
-            authenticated_source_credit_capacity: 1,
-            debug_packet_loss_outbound_percent: 0,
-            debug_packet_loss_outbound_counter: 0,
-            debug_packet_loss_inbound_percent: 0,
-            debug_packet_loss_inbound_counter: 0,
-            dns_refresh_interval: None,
-            dns_refresh_ttl: None,
-            dns_last_refresh: HashMap::new(),
-            dns_pending_refresh: HashSet::new(),
-            quic_enabled: false,
-            quic_datagrams_enabled: false,
-            quic_datagram_max_payload_bytes: 0,
-            quic_dialer: None,
-            local_scion_supported: false,
-            tls_enabled: false,
-            tls_fallback_to_plain: false,
-            prefer_ws_fallback: false,
-            proxy_policy: crate::transport::ProxyPolicy::disabled(),
-            proxy_tls_verify: true,
-            proxy_tls_pinned_cert_der: None,
-            allowlist_only: false,
-            allow_keys: HashSet::new(),
-            deny_keys: HashSet::new(),
-            allow_nets: Vec::new(),
-            deny_nets: Vec::new(),
-            retry_backoff: HashMap::new(),
-            pending_connects: Vec::new(),
-            deferred_send_queue: DeferredPeerFrameQueue::new(
-                iroha_config::parameters::defaults::network::DEFERRED_SEND_MAX_PER_PEER,
-                iroha_config::parameters::defaults::network::DEFERRED_SEND_MAX_BYTES_PER_PEER,
-                Duration::from_millis(
-                    iroha_config::parameters::defaults::network::DEFERRED_SEND_TTL_MS,
-                ),
-            ),
-            happy_eyeballs_stagger: Duration::from_millis(10),
-            topology_update_interval:
-                iroha_config::parameters::defaults::network::PEER_GOSSIP_PERIOD,
-            addr_ipv6_first: false,
-            last_active: HashMap::new(),
-            incoming_pending: HashSet::new(),
-            incoming_active: HashSet::new(),
-            terminating_connections: HashSet::new(),
-            max_incoming: None,
-            max_total_connections: None,
-            accept_params: AcceptThrottleParams::new(
-                None,
-                None,
-                iroha_config::parameters::defaults::network::ACCEPT_PREFIX_V4_BITS,
-                iroha_config::parameters::defaults::network::ACCEPT_PREFIX_V6_BITS,
-                None,
-                None,
-                iroha_config::parameters::defaults::network::MAX_ACCEPT_BUCKETS.get(),
-                iroha_config::parameters::defaults::network::ACCEPT_BUCKET_IDLE,
-            ),
-            accept_prefix_buckets: HashMap::new(),
-            accept_ip_buckets: HashMap::new(),
-            sampler_high_queue_warn: LogSampler::new(),
-            sampler_low_queue_warn: LogSampler::new(),
-            sampler_accept_err: LogSampler::new(),
-            low_rate_per_sec: None,
-            low_burst: None,
-            low_buckets: HashMap::new(),
-            low_bytes_per_sec: None,
-            low_bytes_burst: None,
-            low_bytes_buckets: HashMap::new(),
-            max_frame_bytes: 4096,
-            cap_consensus: 128,
-            cap_control: 128,
-            cap_block_sync: 512,
-            cap_tx_gossip: 128,
-            cap_peer_gossip: 128,
-            cap_health: 128,
-            cap_other: 128,
-            disconnect_on_post_overflow: false,
-            _encryptor: core::marker::PhantomData,
-        };
-
-        let before = cap_violations_block_sync();
-
-        let peer = Peer::new(
-            listen_addr_std.into(),
-            PeerId::from(key_pair.public_key().clone()),
-        );
-        let within_block_sync_cap = super::PeerMessage::new(
-            peer.clone(),
-            RelayMessage::new(
-                peer.id().clone(),
-                RelayTarget::Direct(network.self_id.clone()),
-                DEFAULT_RELAY_TTL,
-                Priority::High,
-                DummyConsensusChunk,
-            ),
-            256,
-        );
-        network.peer_message(within_block_sync_cap).await;
-        let after_within = cap_violations_block_sync();
-        assert!(
-            after_within >= before,
-            "cap violation counter should not decrease"
-        );
-
-        let oversized = super::PeerMessage::new(
-            peer.clone(),
-            RelayMessage::new(
-                peer.id().clone(),
-                RelayTarget::Direct(network.self_id.clone()),
-                DEFAULT_RELAY_TTL,
-                Priority::High,
-                DummyConsensusChunk,
-            ),
-            1024,
-        );
-        network.peer_message(oversized).await;
-        let after_oversized = cap_violations_block_sync();
-        assert!(
-            after_oversized >= after_within + 1,
-            "oversized consensus chunk should be dropped"
-        );
-        assert!(
-            !network.retry_backoff.contains_key(peer.id()),
-            "a synthetic/inbound identity must not create outbound retry state"
-        );
-    }
-
-    #[test]
-    fn overflow_counters_high_low_per_topic() {
-        use super::message::Topic::*;
-        // Capture base totals
-        let base_total = super::post_overflow_count();
-        let base_hi_cons = super::post_overflow_consensus_high_count();
-        let base_lo_cons = super::post_overflow_consensus_low_count();
-        // Simulate two overflows: one High/Consensus, one Low/Consensus
-        super::POST_OVERFLOWS.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
-        super::inc_post_overflow_for(Consensus);
-        super::inc_post_overflow_for_prio(Consensus, true);
-        super::inc_post_overflow_for(Consensus);
-        super::inc_post_overflow_for_prio(Consensus, false);
-
-        assert!(
-            super::post_overflow_count() >= base_total + 2,
-            "global overflow counter should reflect at least this test's increments"
-        );
-        assert!(
-            super::post_overflow_consensus_high_count() >= base_hi_cons + 1,
-            "high-priority consensus overflow counter should reflect this test's increment"
-        );
-        assert!(
-            super::post_overflow_consensus_low_count() >= base_lo_cons + 1,
-            "low-priority consensus overflow counter should reflect this test's increment"
-        );
+    async fn peer_message_topic_cap_scenarios() {
+        for case in [
+            PeerMessageCapCase {
+                message: CapMessage::Consensus,
+                counter: CapViolationCounter::Consensus,
+                within_cap_wire_len: None,
+                oversized_wire_len: 512,
+                violation_message: "expected consensus cap violation counter to increase",
+            },
+            PeerMessageCapCase {
+                message: CapMessage::ConsensusPayload,
+                counter: CapViolationCounter::Consensus,
+                within_cap_wire_len: Some(256),
+                oversized_wire_len: 1024,
+                violation_message: "oversized consensus payload should be dropped",
+            },
+            PeerMessageCapCase {
+                message: CapMessage::ConsensusChunk,
+                counter: CapViolationCounter::BlockSync,
+                within_cap_wire_len: Some(256),
+                oversized_wire_len: 1024,
+                violation_message: "oversized consensus chunk should be dropped",
+            },
+        ] {
+            assert_peer_message_cap(case).await;
+        }
     }
 
     #[test]
@@ -14614,24 +13393,30 @@ mod accept_stream_tests {
 
         // Snapshot bases
         let base_total = super::post_overflow_count();
-        let b_hi = (
-            super::post_overflow_consensus_high_count(),
-            super::post_overflow_control_high_count(),
-            super::post_overflow_block_sync_high_count(),
-            super::post_overflow_tx_gossip_high_count(),
-            super::post_overflow_peer_gossip_high_count(),
-            super::post_overflow_health_high_count(),
-            super::post_overflow_other_high_count(),
-        );
-        let b_lo = (
-            super::post_overflow_consensus_low_count(),
-            super::post_overflow_control_low_count(),
-            super::post_overflow_block_sync_low_count(),
-            super::post_overflow_tx_gossip_low_count(),
-            super::post_overflow_peer_gossip_low_count(),
-            super::post_overflow_health_low_count(),
-            super::post_overflow_other_low_count(),
-        );
+        let counts = |high| {
+            if high {
+                [
+                    post_overflow_consensus_high_count(),
+                    post_overflow_control_high_count(),
+                    post_overflow_block_sync_high_count(),
+                    post_overflow_tx_gossip_high_count(),
+                    post_overflow_peer_gossip_high_count(),
+                    post_overflow_health_high_count(),
+                    post_overflow_other_high_count(),
+                ]
+            } else {
+                [
+                    post_overflow_consensus_low_count(),
+                    post_overflow_control_low_count(),
+                    post_overflow_block_sync_low_count(),
+                    post_overflow_tx_gossip_low_count(),
+                    post_overflow_peer_gossip_low_count(),
+                    post_overflow_health_low_count(),
+                    post_overflow_other_low_count(),
+                ]
+            }
+        };
+        let (before_high, before_low) = (counts(true), counts(false));
 
         let topics = [
             Consensus,
@@ -14659,42 +13444,13 @@ mod accept_stream_tests {
         // Assert total grew by at least 16 (allowing for concurrent increments in other tests)
         assert!(super::post_overflow_count() >= base_total + 16);
 
-        // Read back highs and lows
-        let a_hi = (
-            super::post_overflow_consensus_high_count(),
-            super::post_overflow_control_high_count(),
-            super::post_overflow_block_sync_high_count(),
-            super::post_overflow_tx_gossip_high_count(),
-            super::post_overflow_peer_gossip_high_count(),
-            super::post_overflow_health_high_count(),
-            super::post_overflow_other_high_count(),
-        );
-        let a_lo = (
-            super::post_overflow_consensus_low_count(),
-            super::post_overflow_control_low_count(),
-            super::post_overflow_block_sync_low_count(),
-            super::post_overflow_tx_gossip_low_count(),
-            super::post_overflow_peer_gossip_low_count(),
-            super::post_overflow_health_low_count(),
-            super::post_overflow_other_low_count(),
-        );
-
-        // Each topic should have increased by at least 1 in both High and Low buckets
-        assert!(a_hi.0 > b_hi.0);
-        assert!(a_hi.1 > b_hi.1);
-        assert!(a_hi.2 > b_hi.2);
-        assert!(a_hi.3 > b_hi.3);
-        assert!(a_hi.4 > b_hi.4);
-        assert!(a_hi.5 > b_hi.5);
-        assert!(a_hi.6 > b_hi.6);
-
-        assert!(a_lo.0 > b_lo.0);
-        assert!(a_lo.1 > b_lo.1);
-        assert!(a_lo.2 > b_lo.2);
-        assert!(a_lo.3 > b_lo.3);
-        assert!(a_lo.4 > b_lo.4);
-        assert!(a_lo.5 > b_lo.5);
-        assert!(a_lo.6 > b_lo.6);
+        for (lane, before) in [("high", before_high), ("low", before_low)] {
+            for (index, (after, before)) in
+                counts(lane == "high").into_iter().zip(before).enumerate()
+            {
+                assert!(after > before, "{lane} overflow counter {index}");
+            }
+        }
     }
 }
 
@@ -15550,14 +14306,8 @@ struct NetworkBase<T: Pload, E: Enc> {
     low_bytes_buckets: HashMap<PeerId, TokenBucket>,
     /// Maximum allowed frame size (bytes)
     max_frame_bytes: usize,
-    /// Per-topic frame caps
-    cap_consensus: usize,
-    cap_control: usize,
-    cap_block_sync: usize,
-    cap_tx_gossip: usize,
-    cap_peer_gossip: usize,
-    cap_health: usize,
-    cap_other: usize,
+    /// Per-topic frame caps.
+    topic_frame_caps: TopicFrameCaps,
     /// Whether to disconnect on per-peer post overflow (bounded channels)
     disconnect_on_post_overflow: bool,
     /// Encryptor used by the network
@@ -15598,6 +14348,32 @@ impl<T: Pload + message::ClassifyTopic, E: Enc> NetworkBase<T, E> {
         Ok(())
     }
 
+    fn spawn_inbound_peer(&mut self, connection: Connection) {
+        let task = connected_from::<WireMessage<T>, E>(
+            self.public_address.clone(),
+            self.key_pair.clone(),
+            connection,
+            self.service_message_sender.clone(),
+            self.idle_timeout,
+            self.chain_id.clone(),
+            self.consensus_caps.clone(),
+            self.confidential_caps.clone(),
+            self.crypto_caps.clone(),
+            self.soranet_handshake.clone(),
+            self.local_scion_supported,
+            self.post_queue_cap,
+            self.outbound_frame_queue_limits,
+            self.outbound_post_byte_budgets.clone(),
+            self.inbound_frame_byte_budgets.clone(),
+            self.relay_role,
+            self.trust_gossip,
+            self.max_frame_bytes,
+            self.quic_datagrams_enabled,
+            self.quic_datagram_max_payload_bytes,
+        );
+        self.peer_tasks.push(AbortOnDropTask::new(task));
+    }
+
     fn handle_service_message(&mut self, service_message: ServiceMessage<WireMessage<T>>) {
         match service_message {
             ServiceMessage::Terminated(terminated) => {
@@ -15615,21 +14391,7 @@ impl<T: Pload + message::ClassifyTopic, E: Enc> NetworkBase<T, E> {
                 reply,
             } => {
                 // Apply the same caps and per-IP throttle as the TCP accept path.
-                let allow = if self.exceeds_caps() {
-                    TOTAL_CAP_REJECTS.fetch_add(1, Ordering::Relaxed);
-                    iroha_logger::warn!(addr=%remote_addr, "Dropping unauthenticated connection due to total connections cap");
-                    false
-                } else if self.exceeds_incoming_cap() {
-                    INCOMING_CAP_REJECTS.fetch_add(1, Ordering::Relaxed);
-                    iroha_logger::warn!(addr=%remote_addr, "Dropping unauthenticated connection due to max_incoming cap");
-                    false
-                } else if !self.allow_ip(remote_addr.ip()) {
-                    ACCEPT_THROTTLED.fetch_add(1, Ordering::Relaxed);
-                    iroha_logger::debug!(addr=%remote_addr, "Dropping QUIC connection due to per-IP throttle");
-                    false
-                } else {
-                    true
-                };
+                let allow = self.allow_inbound(remote_addr);
                 if allow {
                     self.incoming_pending.insert(conn_id);
                 }
@@ -15659,30 +14421,7 @@ impl<T: Pload + message::ClassifyTopic, E: Enc> NetworkBase<T, E> {
                 // Spawn a peer task for the provided stream halves. The
                 // pending reservation remains charged until its exact peer
                 // connection instance reports Connected or Terminated.
-                let service_message_sender = self.service_message_sender.clone();
-                let task = connected_from::<WireMessage<T>, E>(
-                    self.public_address.clone(),
-                    self.key_pair.clone(),
-                    Connection::from_split(conn_id, read, write),
-                    service_message_sender,
-                    self.idle_timeout,
-                    self.chain_id.clone(),
-                    self.consensus_caps.clone(),
-                    self.confidential_caps.clone(),
-                    self.crypto_caps.clone(),
-                    self.soranet_handshake.clone(),
-                    self.local_scion_supported,
-                    self.post_queue_cap,
-                    self.outbound_frame_queue_limits,
-                    self.outbound_post_byte_budgets.clone(),
-                    self.inbound_frame_byte_budgets.clone(),
-                    self.relay_role,
-                    self.trust_gossip,
-                    self.max_frame_bytes,
-                    self.quic_datagrams_enabled,
-                    self.quic_datagram_max_payload_bytes,
-                );
-                self.peer_tasks.push(AbortOnDropTask::new(task));
+                self.spawn_inbound_peer(Connection::from_split(conn_id, read, write));
             }
         }
     }
@@ -16374,20 +15113,7 @@ impl<T: Pload + message::ClassifyTopic, E: Enc> NetworkBase<T, E> {
                         Ok((stream, addr)) => {
                             iroha_logger::debug!(from_addr = %addr, "Accepted connection");
                             // Apply caps and per-IP throttle before spawning the peer task
-                            let remote_ip = addr.ip();
-                            if self.exceeds_caps() {
-                                TOTAL_CAP_REJECTS.fetch_add(1, Ordering::Relaxed);
-                                iroha_logger::warn!(%addr, "Dropping unauthenticated incoming connection due to total connections cap");
-                                continue;
-                            }
-                            if self.exceeds_incoming_cap() {
-                                INCOMING_CAP_REJECTS.fetch_add(1, Ordering::Relaxed);
-                                iroha_logger::warn!(%addr, "Dropping unauthenticated incoming connection due to max_incoming cap");
-                                continue;
-                            }
-                            if !self.allow_ip(remote_ip) {
-                                ACCEPT_THROTTLED.fetch_add(1, Ordering::Relaxed);
-                                iroha_logger::debug!(%addr, "Dropping incoming connection due to per‑IP throttle");
+                            if !self.allow_inbound(addr) {
                                 continue;
                             }
                             let conn_id = self.get_conn_id();
@@ -16518,30 +15244,7 @@ impl<T: Pload + message::ClassifyTopic, E: Enc> NetworkBase<T, E> {
     fn accept_new_peer(&mut self, stream: TcpStream, conn_id: ConnectionId) {
         // Apply configured TCP socket options (best-effort)
         crate::transport::apply_tcp_socket_options(&stream, self.tcp_nodelay, self.tcp_keepalive);
-        let service_message_sender = self.service_message_sender.clone();
-        let task = connected_from::<WireMessage<T>, E>(
-            self.public_address.clone(),
-            self.key_pair.clone(),
-            Connection::new(conn_id, stream),
-            service_message_sender,
-            self.idle_timeout,
-            self.chain_id.clone(),
-            self.consensus_caps.clone(),
-            self.confidential_caps.clone(),
-            self.crypto_caps.clone(),
-            self.soranet_handshake.clone(),
-            self.local_scion_supported,
-            self.post_queue_cap,
-            self.outbound_frame_queue_limits,
-            self.outbound_post_byte_budgets.clone(),
-            self.inbound_frame_byte_budgets.clone(),
-            self.relay_role,
-            self.trust_gossip,
-            self.max_frame_bytes,
-            self.quic_datagrams_enabled,
-            self.quic_datagram_max_payload_bytes,
-        );
-        self.peer_tasks.push(AbortOnDropTask::new(task));
+        self.spawn_inbound_peer(Connection::new(conn_id, stream));
     }
 
     fn accept_staged_reply_source_authority(
@@ -17333,18 +16036,8 @@ impl<T: Pload + message::ClassifyTopic, E: Enc> NetworkBase<T, E> {
                         peer=%peer,
                         "Peer channel closed while flushing deferred frames; retaining unsent frame"
                     );
-                    if let Some(ref_peer) = self.peers.remove(peer_id) {
-                        ref_peer.handle.request_termination();
-                        self.mark_connection_terminating(conn_id);
-                        self.peer_reputations.record_disconnected(peer_id);
-                    }
-                    Self::remove_online_peer(
-                        &self.online_peers_sender,
-                        &self.online_peer_capabilities_sender,
-                        peer_id,
-                    );
-                    self.last_active.remove(peer_id);
-                    self.clear_low_buckets(peer_id);
+                    let retired = self.retire_peer_writer(peer_id, Some(conn_id), false);
+                    debug_assert!(retired.is_some());
                     for deferred in &mut queued {
                         deferred.bound_connection_id = None;
                     }
@@ -17475,28 +16168,7 @@ impl<T: Pload + message::ClassifyTopic, E: Enc> NetworkBase<T, E> {
                         closed,
                         "Reliable peer writer unavailable; retaining actor ownership"
                     );
-                    if self
-                        .peers
-                        .get(peer_id)
-                        .is_some_and(|current| current.conn_id == conn_id)
-                    {
-                        let removed = self
-                            .peers
-                            .remove(peer_id)
-                            .expect("checked peer connection must still exist");
-                        removed.handle.request_termination();
-                        self.deferred_send_queue
-                            .release_retired_tenure_binding(peer_id, conn_id);
-                        self.mark_connection_terminating(conn_id);
-                        self.peer_reputations.record_disconnected(peer_id);
-                        Self::remove_online_peer(
-                            &self.online_peers_sender,
-                            &self.online_peer_capabilities_sender,
-                            peer_id,
-                        );
-                        self.last_active.remove(peer_id);
-                        self.clear_low_buckets(peer_id);
-                    }
+                    self.retire_peer_writer(peer_id, Some(conn_id), true);
                     let _ = self.trigger_reconnect_for_peer(peer_id);
                 }
                 ReliableWriterAttempt::Retry
@@ -17680,20 +16352,8 @@ impl<T: Pload + message::ClassifyTopic, E: Enc> NetworkBase<T, E> {
             }
         };
         if outcome.is_some() {
-            if let Some(ref_peer) = self.peers.remove(peer_id) {
-                ref_peer.handle.request_termination();
-                self.deferred_send_queue
-                    .release_retired_tenure_binding(peer_id, conn_id);
-                self.mark_connection_terminating(conn_id);
-                self.peer_reputations.record_disconnected(peer_id);
-            }
-            Self::remove_online_peer(
-                &self.online_peers_sender,
-                &self.online_peer_capabilities_sender,
-                peer_id,
-            );
-            self.last_active.remove(peer_id);
-            self.clear_low_buckets(peer_id);
+            let retired = self.retire_peer_writer(peer_id, Some(conn_id), true);
+            debug_assert!(retired.is_some());
             return self.defer_missing_session_frame(
                 peer_id,
                 retry_frame,
@@ -18052,25 +16712,43 @@ impl<T: Pload + message::ClassifyTopic, E: Enc> NetworkBase<T, E> {
             .cancel_reply_route(&tenure)
     }
 
-    fn disconnect_peer(&mut self, peer_id: &PeerId) {
-        let peer = match self.peers.remove(peer_id) {
-            Some(peer) => peer,
-            _ => return iroha_logger::warn!(?peer_id, "Not found peer to disconnect"),
-        };
-        iroha_logger::debug!(listen_addr = %self.listen_addr, %peer.conn_id, "Disconnecting peer");
-
+    fn retire_peer_writer(
+        &mut self,
+        peer_id: &PeerId,
+        expected_connection: Option<ConnectionId>,
+        release_deferred_binding: bool,
+    ) -> Option<RefPeer<WireMessage<T>>> {
+        if expected_connection.is_some_and(|expected| {
+            self.peers
+                .get(peer_id)
+                .is_none_or(|current| current.conn_id != expected)
+        }) {
+            return None;
+        }
+        let peer = self.peers.remove(peer_id)?;
         peer.handle.request_termination();
-        self.deferred_send_queue
-            .release_retired_tenure_binding(peer_id, peer.conn_id);
+        if release_deferred_binding {
+            self.deferred_send_queue
+                .release_retired_tenure_binding(peer_id, peer.conn_id);
+        }
         self.mark_connection_terminating(peer.conn_id);
         self.peer_reputations.record_disconnected(peer_id);
-        self.last_active.remove(peer_id);
         Self::remove_online_peer(
             &self.online_peers_sender,
             &self.online_peer_capabilities_sender,
             peer_id,
         );
+        self.last_active.remove(peer_id);
         self.clear_low_buckets(peer_id);
+        Some(peer)
+    }
+
+    fn disconnect_peer(&mut self, peer_id: &PeerId) {
+        let peer = match self.retire_peer_writer(peer_id, None, true) {
+            Some(peer) => peer,
+            _ => return iroha_logger::warn!(?peer_id, "Not found peer to disconnect"),
+        };
+        iroha_logger::debug!(listen_addr = %self.listen_addr, %peer.conn_id, "Disconnecting peer");
         if !self.current_topology.contains(peer_id) {
             let deferred_dropped = self.deferred_send_queue.remove_peer(peer_id);
             if deferred_dropped > 0 {
@@ -18321,15 +16999,7 @@ impl<T: Pload + message::ClassifyTopic, E: Enc> NetworkBase<T, E> {
                 low: self.peer_message_low_sender.clone(),
                 dispatch_budgets: self.inbound_dispatch_byte_budgets.clone(),
                 source_credits,
-                topic_frame_caps: TopicFrameCaps {
-                    consensus: self.cap_consensus,
-                    control: self.cap_control,
-                    block_sync: self.cap_block_sync,
-                    tx_gossip: self.cap_tx_gossip,
-                    peer_gossip: self.cap_peer_gossip,
-                    health: self.cap_health,
-                    other: self.cap_other,
-                },
+                topic_frame_caps: self.topic_frame_caps,
                 delivery_drain: Arc::clone(&delivery_drain),
             })
             .is_err()
@@ -18891,35 +17561,11 @@ impl<T: Pload + message::ClassifyTopic, E: Enc> NetworkBase<T, E> {
                 return;
             }
         }
-        let cap = match topic {
-            message::Topic::ConsensusSafety | message::Topic::Control => self.cap_control,
-            message::Topic::Consensus => self.cap_consensus,
-            // Payload-heavy consensus frames share the block-sync cap.
-            message::Topic::ConsensusPayload
-            | message::Topic::ConsensusChunk
-            | message::Topic::BlockSync => self.cap_block_sync,
-            message::Topic::TxGossip | message::Topic::TxGossipRestricted => self.cap_tx_gossip,
-            message::Topic::PeerGossip | message::Topic::TrustGossip => self.cap_peer_gossip,
-            message::Topic::Health => self.cap_health,
-            message::Topic::Other => self.cap_other,
-        };
+        let cap = self.topic_frame_caps.for_topic(topic);
         if size_bytes > cap {
             iroha_logger::warn!(peer=%msg.peer, topic=?topic, size=size_bytes, cap=cap, "Dropping inbound message exceeding topic cap");
             record_inbound_cap_violation(topic);
-            if let Some(ref_peer) = self.peers.remove(&peer_id) {
-                ref_peer.handle.request_termination();
-                self.deferred_send_queue
-                    .release_retired_tenure_binding(&peer_id, ref_peer.conn_id);
-                self.mark_connection_terminating(ref_peer.conn_id);
-                self.peer_reputations.record_disconnected(&peer_id);
-                Self::remove_online_peer(
-                    &self.online_peers_sender,
-                    &self.online_peer_capabilities_sender,
-                    &peer_id,
-                );
-                self.last_active.remove(&peer_id);
-                self.clear_low_buckets(&peer_id);
-            } else {
+            if self.retire_peer_writer(&peer_id, None, true).is_none() {
                 self.last_active.remove(&peer_id);
                 self.clear_low_buckets(&peer_id);
             }
@@ -19446,6 +18092,25 @@ impl<T: Pload + message::ClassifyTopic, E: Enc> NetworkBase<T, E> {
         incoming >= max_in
     }
 
+    fn allow_inbound(&mut self, remote: std::net::SocketAddr) -> bool {
+        if self.exceeds_caps() {
+            TOTAL_CAP_REJECTS.fetch_add(1, Ordering::Relaxed);
+            iroha_logger::warn!(addr=%remote, "Dropping unauthenticated connection due to total connections cap");
+            return false;
+        }
+        if self.exceeds_incoming_cap() {
+            INCOMING_CAP_REJECTS.fetch_add(1, Ordering::Relaxed);
+            iroha_logger::warn!(addr=%remote, "Dropping unauthenticated connection due to max_incoming cap");
+            return false;
+        }
+        if !self.allow_ip(remote.ip()) {
+            ACCEPT_THROTTLED.fetch_add(1, Ordering::Relaxed);
+            iroha_logger::debug!(addr=%remote, "Dropping connection due to per-IP throttle");
+            return false;
+        }
+        true
+    }
+
     /// Check and update per-IP accept throttle.
     fn allow_ip(&mut self, ip: std::net::IpAddr) -> bool {
         allow_ip_with_policy(
@@ -19533,11201 +18198,7 @@ fn bounded_hash_jitter_ms(material: &str, upper_ms: u64) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::{BTreeSet, HashSet};
-    use std::sync::{Mutex, OnceLock};
-
-    use iroha_crypto::{KeyPair, encryption::ChaCha20Poly1305};
-    use iroha_primitives::addr::socket_addr;
-    use norito::codec::DecodeAll;
-    use rand::{SeedableRng, rngs::StdRng};
-    use soranet_pq::generate_mldsa_keypair_from_os as generate_mldsa_keypair;
-    use tokio::sync::mpsc::error::TryRecvError;
-
-    use super::handle_update_tests::handle_with_network_receivers;
-    use super::*;
-
-    #[derive(Clone, Debug, Decode, Encode)]
-    struct DummyMsg;
-
-    #[derive(Clone, Debug, Decode, Encode)]
-    struct TamperableMsg {
-        tag: u8,
-    }
-
-    impl message::ClassifyTopic for DummyMsg {
-        fn progress_reconstruction(&self) -> message::ProgressReconstruction {
-            message::ProgressReconstruction::Retransmit
-        }
-    }
-    impl message::ClassifyTopic for Vec<u8> {}
-
-    #[derive(Clone, Copy, Debug, Decode, Encode, PartialEq, Eq)]
-    struct SafetyMsg(u8);
-
-    impl message::ClassifyTopic for SafetyMsg {
-        fn topic(&self) -> message::Topic {
-            message::Topic::ConsensusSafety
-        }
-
-        fn progress_reconstruction(&self) -> message::ProgressReconstruction {
-            message::ProgressReconstruction::Retransmit
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, Decode, Encode)]
-    struct TrustGossipMsg;
-
-    impl message::ClassifyTopic for TrustGossipMsg {
-        fn topic(&self) -> message::Topic {
-            message::Topic::TrustGossip
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, Decode, Encode)]
-    struct PeerGossipMsg;
-
-    impl message::ClassifyTopic for PeerGossipMsg {
-        fn topic(&self) -> message::Topic {
-            message::Topic::PeerGossip
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, Decode, Encode)]
-    enum TopicMsg {
-        Trust,
-        Peer,
-    }
-
-    impl message::ClassifyTopic for TopicMsg {
-        fn topic(&self) -> message::Topic {
-            match self {
-                Self::Trust => message::Topic::TrustGossip,
-                Self::Peer => message::Topic::PeerGossip,
-            }
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, Decode, Encode, PartialEq, Eq)]
-    enum RouteMsg {
-        Control,
-        Lane,
-    }
-
-    impl message::ClassifyTopic for RouteMsg {
-        fn topic(&self) -> message::Topic {
-            match self {
-                Self::Control => message::Topic::Control,
-                Self::Lane => message::Topic::Consensus,
-            }
-        }
-
-        fn progress_reconstruction(&self) -> message::ProgressReconstruction {
-            match self {
-                Self::Lane => message::ProgressReconstruction::Retransmit,
-                Self::Control => message::ProgressReconstruction::Exact,
-            }
-        }
-    }
-
-    #[test]
-    fn reliable_progress_class_matches_actor_reservations_exactly() {
-        use message::{SubscriberRoute as Route, Topic};
-
-        for (topic, route, expected) in [
-            (
-                Topic::ConsensusSafety,
-                Route::General,
-                Some(ReliableProgressClass::Safety),
-            ),
-            (
-                Topic::Consensus,
-                Route::General,
-                Some(ReliableProgressClass::Lane),
-            ),
-            (
-                Topic::ConsensusPayload,
-                Route::General,
-                Some(ReliableProgressClass::Bulk),
-            ),
-            (
-                Topic::ConsensusChunk,
-                Route::General,
-                Some(ReliableProgressClass::Bulk),
-            ),
-            (
-                Topic::BlockSync,
-                Route::General,
-                Some(ReliableProgressClass::Bulk),
-            ),
-            (Topic::Control, Route::General, None),
-            (Topic::Health, Route::General, None),
-            (Topic::Other, Route::General, None),
-        ] {
-            assert_eq!(reliable_progress_class(topic, route), expected);
-            assert_eq!(is_reliable_progress_route(topic, route), expected.is_some());
-            assert_eq!(
-                ActorProgressClass::for_route(topic, route),
-                expected.map(|class| match class {
-                    ReliableProgressClass::Safety => ActorProgressClass::Safety,
-                    ReliableProgressClass::Lane => ActorProgressClass::Lane,
-                    ReliableProgressClass::Bulk => ActorProgressClass::Bulk,
-                })
-            );
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, Decode, Encode, PartialEq, Eq)]
-    enum DeferredProgressMsg {
-        Safety(u8),
-        BlockSync(u8),
-        Lane(u8),
-        Chunk(u8),
-    }
-
-    impl message::ClassifyTopic for DeferredProgressMsg {
-        fn topic(&self) -> message::Topic {
-            match self {
-                Self::Safety(_) => message::Topic::ConsensusSafety,
-                Self::BlockSync(_) => message::Topic::BlockSync,
-                Self::Lane(_) => message::Topic::Consensus,
-                Self::Chunk(_) => message::Topic::ConsensusChunk,
-            }
-        }
-
-        fn progress_reconstruction(&self) -> message::ProgressReconstruction {
-            message::ProgressReconstruction::Retransmit
-        }
-    }
-
-    macro_rules! impl_decode_from_slice_via_codec {
-        ($($ty:ty),+ $(,)?) => {
-            $(
-                impl<'a> norito::core::DecodeFromSlice<'a> for $ty {
-                    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-                        let mut slice = bytes;
-                        let value = <Self as DecodeAll>::decode_all(&mut slice).map_err(|error| {
-                            norito::core::Error::Message(format!("codec decode error: {error}"))
-                        })?;
-                        Ok((value, bytes.len() - slice.len()))
-                    }
-                }
-            )+
-        };
-    }
-
-    impl_decode_from_slice_via_codec!(
-        DummyMsg,
-        SafetyMsg,
-        TrustGossipMsg,
-        PeerGossipMsg,
-        TopicMsg,
-        RouteMsg,
-        DeferredProgressMsg
-    );
-
-    fn admitted_test_network_message<T>(message: NetworkMessage<T>) -> AdmittedNetworkMessage<T> {
-        let budget = NetworkActorByteBudget::new(1, 0).expect("test actor budget");
-        let lease = budget
-            .try_reserve(1, false)
-            .expect("fresh test actor budget must admit one byte");
-        AdmittedNetworkMessage::new(message, lease)
-    }
-
-    #[test]
-    fn connect_attempt_jitter_is_stable_and_bounded() {
-        let self_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let addr = socket_addr!(127.0.0.1:34567);
-        let upper_ms = 25;
-
-        let jitter = connect_attempt_jitter_ms(
-            &self_id,
-            &peer_id,
-            &addr,
-            3,
-            Duration::from_millis(50),
-            upper_ms,
-        );
-
-        assert_eq!(
-            jitter,
-            connect_attempt_jitter_ms(
-                &self_id,
-                &peer_id,
-                &addr,
-                3,
-                Duration::from_millis(50),
-                upper_ms,
-            )
-        );
-        assert!(jitter <= upper_ms);
-        assert_eq!(
-            connect_attempt_jitter_ms(&self_id, &peer_id, &addr, 3, Duration::from_millis(50), 0,),
-            0
-        );
-    }
-
-    #[test]
-    fn reconnect_backoff_jitter_is_stable_and_bounded() {
-        let self_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let addr = socket_addr!(127.0.0.1:45678);
-        let upper_ms = 250;
-
-        let jitter = reconnect_backoff_jitter_ms(
-            &self_id,
-            &peer_id,
-            &addr,
-            Duration::from_millis(100),
-            Duration::from_millis(200),
-            upper_ms,
-        );
-
-        assert_eq!(
-            jitter,
-            reconnect_backoff_jitter_ms(
-                &self_id,
-                &peer_id,
-                &addr,
-                Duration::from_millis(100),
-                Duration::from_millis(200),
-                upper_ms,
-            )
-        );
-        assert!(jitter <= upper_ms);
-        assert_eq!(
-            reconnect_backoff_jitter_ms(
-                &self_id,
-                &peer_id,
-                &addr,
-                Duration::from_millis(100),
-                Duration::from_millis(200),
-                0,
-            ),
-            0
-        );
-    }
-
-    #[test]
-    fn trust_gossip_allowed_blocks_when_disabled() {
-        assert!(trust_gossip_allowed(
-            message::Topic::PeerGossip,
-            /*trust_gossip=*/ false
-        ));
-        assert!(trust_gossip_allowed(
-            message::Topic::PeerGossip,
-            /*trust_gossip=*/ true
-        ));
-        assert!(trust_gossip_allowed(
-            message::Topic::TrustGossip,
-            /*trust_gossip=*/ true
-        ));
-        assert!(!trust_gossip_allowed(
-            message::Topic::TrustGossip,
-            /*trust_gossip=*/ false
-        ));
-    }
-
-    #[test]
-    fn subscriber_filter_routes_topics() {
-        let Some(mut network) = bare_network_with::<TopicMsg>() else {
-            return;
-        };
-        let (trust_tx, mut trust_rx) = mpsc::channel(1);
-        let (peer_tx, mut peer_rx) = mpsc::channel(1);
-
-        network.subscribe_to_peers_messages(Subscriber::new(
-            trust_tx,
-            SubscriberFilter::topics([message::Topic::TrustGossip]),
-            1,
-        ));
-        network.subscribe_to_peers_messages(Subscriber::new(
-            peer_tx,
-            SubscriberFilter::topics([message::Topic::PeerGossip]),
-            1,
-        ));
-
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:202),
-            KeyPair::random().public_key().clone(),
-        );
-
-        network.dispatch_to_subscribers(PeerMessage::new(peer.clone(), TopicMsg::Trust, 1));
-        assert!(matches!(trust_rx.try_recv(), Ok(msg) if matches!(msg.payload, TopicMsg::Trust)));
-        assert!(matches!(peer_rx.try_recv(), Err(TryRecvError::Empty)));
-
-        network.dispatch_to_subscribers(PeerMessage::new(peer, TopicMsg::Peer, 1));
-        assert!(matches!(peer_rx.try_recv(), Ok(msg) if matches!(msg.payload, TopicMsg::Peer)));
-        assert!(matches!(trust_rx.try_recv(), Err(TryRecvError::Empty)));
-    }
-
-    #[test]
-    fn peer_message_channel_honors_capacity() {
-        let cap = core::num::NonZeroUsize::new(2).expect("nonzero");
-        let (tx, _rx) = peer_message_channel::<DummyMsg>(cap);
-
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:0),
-            KeyPair::random().public_key().clone(),
-        );
-        let origin = PeerId::from(KeyPair::random().public_key().clone());
-        let payload = RelayMessage::new(
-            origin,
-            RelayTarget::Broadcast,
-            DEFAULT_RELAY_TTL,
-            Priority::High,
-            DummyMsg,
-        );
-        let msg = PeerMessage::new(peer, payload, 1);
-
-        assert!(
-            tx.try_send(msg.try_clone_retained().expect("synthetic clone"))
-                .is_ok()
-        );
-        assert!(
-            tx.try_send(msg.try_clone_retained().expect("synthetic clone"))
-                .is_ok()
-        );
-        assert!(matches!(
-            tx.try_send(msg),
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_))
-        ));
-    }
-
-    #[test]
-    fn reply_route_survives_peer_message_clone_mapping_and_split() {
-        let owner = Arc::new(());
-        let transport = Peer::new(
-            socket_addr!(127.0.0.1:12001),
-            KeyPair::random().public_key().clone(),
-        );
-        let semantic_origin = Peer::new(
-            socket_addr!(127.0.0.1:12002),
-            KeyPair::random().public_key().clone(),
-        );
-        let tenure = test_reply_tenure(&owner, transport.id().clone(), 17, 3);
-        let route = NetworkReplyRoute::new(semantic_origin.id().clone(), tenure, 9);
-        let mut message = PeerMessage::new_for_connection(transport.clone(), DummyMsg, 19, 17);
-        message.set_reply_route(route.clone());
-
-        let cloned = message
-            .try_clone_retained()
-            .expect("an unretained authenticated test message can be cloned");
-        let cloned_route = cloned
-            .reply_route()
-            .expect("subscriber clone preserves the exact reply route");
-        assert!(cloned_route.same_tenure(&route));
-        assert!(cloned_route.same_delivery(&route));
-        assert_eq!(cloned_route.source_key(), route.source_key());
-
-        let mapped = message.map_payload(semantic_origin.clone(), |DummyMsg| DummyMsg);
-        let (mapped_peer, authenticated_via, DummyMsg, payload_bytes, mapped_route, guard) =
-            mapped.into_parts_with_reply_route();
-        assert_eq!(mapped_peer.id(), semantic_origin.id());
-        assert_eq!(&authenticated_via, transport.id());
-        assert_eq!(guard.authenticated_via(), transport.id());
-        assert_eq!(payload_bytes, 19);
-        let mapped_route = mapped_route.expect("payload mapping and split preserve the route");
-        assert!(mapped_route.is_authenticated_via(transport.id()));
-        assert!(!mapped_route.is_authenticated_via(semantic_origin.id()));
-        assert!(mapped_route.same_delivery(&route));
-        assert_eq!(mapped_route.source_key(), route.source_key());
-
-        let mut released = PeerMessage::new(semantic_origin.clone(), DummyMsg, 19);
-        released
-            .reattach_reply_route(mapped_route.clone())
-            .expect("bounded release restores the opaque live route");
-        assert_eq!(released.authenticated_via(), transport.id());
-        mapped_route.tenure.cancel();
-        let mut stale_release = PeerMessage::new(semantic_origin, DummyMsg, 19);
-        assert!(
-            stale_release.reattach_reply_route(mapped_route).is_err(),
-            "a retired transport tenure cannot cross a local hold/release boundary"
-        );
-
-        let synthetic = PeerMessage::new(transport, DummyMsg, 1);
-        assert!(synthetic.reply_route().is_none());
-    }
-
-    #[test]
-    fn peer_message_rehydration_rejects_second_reply_route_without_retargeting() {
-        let owner = Arc::new(());
-        let transport_a = Peer::new(
-            socket_addr!(127.0.0.1:12003),
-            KeyPair::random().public_key().clone(),
-        );
-        let transport_b = Peer::new(
-            socket_addr!(127.0.0.1:12004),
-            KeyPair::random().public_key().clone(),
-        );
-        let semantic_origin = Peer::new(
-            socket_addr!(127.0.0.1:12005),
-            KeyPair::random().public_key().clone(),
-        );
-        let original = NetworkReplyRoute::new(
-            semantic_origin.id().clone(),
-            test_reply_tenure(&owner, transport_a.id().clone(), 31, 7),
-            41,
-        );
-        let candidate = NetworkReplyRoute::new(
-            semantic_origin.id().clone(),
-            test_reply_tenure(&owner, transport_b.id().clone(), 32, 8),
-            42,
-        );
-        let mut released = PeerMessage::new(semantic_origin, DummyMsg, 23);
-        released
-            .reattach_reply_route(original.clone())
-            .expect("first bounded rehydration attaches the exact capability");
-
-        let returned = released
-            .reattach_reply_route(candidate.clone())
-            .expect_err("rehydration cannot overwrite an attached capability");
-        let retained = released
-            .reply_route()
-            .expect("failed replacement preserves the original capability");
-        assert!(retained.same_delivery(&original));
-        assert!(retained.same_tenure(&original));
-        assert_eq!(released.authenticated_via(), transport_a.id());
-        assert!(returned.same_delivery(&candidate));
-        assert!(returned.same_tenure(&candidate));
-        assert!(returned.is_authenticated_via(transport_b.id()));
-        assert!(!returned.same_delivery(retained));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn peer_message_mints_actor_global_delivery_ordinals_across_connection_tenures() {
-        let Some(mut network) = bare_network_with::<SafetyMsg>() else {
-            return;
-        };
-        let (subscriber_tx, mut subscriber_rx) = mpsc::channel(2);
-        network.subscribe_to_peers_messages(Subscriber::new(
-            subscriber_tx,
-            SubscriberFilter::All,
-            2,
-        ));
-
-        let source_key_pair = KeyPair::random();
-        let source = Peer::new(
-            socket_addr!(127.0.0.1:12003),
-            source_key_pair.public_key().clone(),
-        );
-        let retired_connection = 501;
-        let current_connection = 502;
-        let (current_handle, _current_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<SafetyMsg>>(1);
-        insert_ref_peer(
-            &mut network,
-            source.id().clone(),
-            source.address().clone(),
-            current_connection,
-            current_handle,
-            true,
-        );
-        let retired_tenure = test_reply_tenure(
-            &network.reply_route_owner,
-            source.id().clone(),
-            retired_connection,
-            2,
-        );
-        let current_tenure = test_reply_tenure(
-            &network.reply_route_owner,
-            source.id().clone(),
-            current_connection,
-            3,
-        );
-        assert!(
-            network
-                .reply_route_tenures
-                .insert(retired_connection, retired_tenure)
-                .is_none()
-        );
-        assert!(
-            network
-                .reply_route_tenures
-                .insert(current_connection, current_tenure)
-                .is_none()
-        );
-        network.next_reply_delivery_ordinal = 40;
-        let local_target = network.self_id.clone();
-
-        network
-            .peer_message(PeerMessage::new_for_connection(
-                source.clone(),
-                RelayMessage::new_signed(
-                    &source_key_pair,
-                    RelayTarget::Direct(local_target.clone()),
-                    DEFAULT_RELAY_TTL,
-                    Priority::High,
-                    SafetyMsg(1),
-                ),
-                1,
-                retired_connection,
-            ))
-            .await;
-        let retired_delivery = subscriber_rx
-            .try_recv()
-            .expect("draining authenticated tenure reaches its subscriber");
-        let retired_route = retired_delivery
-            .reply_route()
-            .expect("draining authenticated tenure receives a reply capability")
-            .clone();
-
-        network
-            .peer_message(PeerMessage::new_for_connection(
-                source.clone(),
-                RelayMessage::new_signed(
-                    &source_key_pair,
-                    RelayTarget::Direct(local_target),
-                    DEFAULT_RELAY_TTL,
-                    Priority::High,
-                    SafetyMsg(2),
-                ),
-                1,
-                current_connection,
-            ))
-            .await;
-        let current_delivery = subscriber_rx
-            .try_recv()
-            .expect("current authenticated tenure reaches its subscriber");
-        let current_route = current_delivery
-            .reply_route()
-            .expect("current authenticated tenure receives a reply capability")
-            .clone();
-
-        assert_eq!(retired_route.delivery_ordinal, 40);
-        assert_eq!(current_route.delivery_ordinal, 41);
-        assert_eq!(network.next_reply_delivery_ordinal, 42);
-        assert_eq!(retired_route.tenure.connection_ordinal, 2);
-        assert_eq!(current_route.tenure.connection_ordinal, 3);
-        assert!(!retired_route.same_tenure(&current_route));
-        assert_eq!(retired_route.source_key(), current_route.source_key());
-    }
-
-    #[test]
-    fn reply_source_key_groups_relay_origins_and_orders_actor_instances() {
-        let owner = Arc::new(());
-        let other_owner = Arc::new(());
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let other_delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let origin_a = PeerId::from(KeyPair::random().public_key().clone());
-        let origin_b = PeerId::from(KeyPair::random().public_key().clone());
-        let shared_tenure = test_reply_tenure(&owner, delivery_peer.clone(), 21, 7);
-        let route_a = NetworkReplyRoute::new(origin_a, Arc::clone(&shared_tenure), 0);
-        let route_b = NetworkReplyRoute::new(origin_b, shared_tenure, 1);
-        let other_source = NetworkReplyRoute::new(
-            route_a.semantic_target().clone(),
-            test_reply_tenure(&owner, other_delivery_peer, 22, 8),
-            2,
-        );
-        let other_actor = NetworkReplyRoute::new(
-            route_a.semantic_target().clone(),
-            test_reply_tenure(&other_owner, delivery_peer, 23, 0),
-            0,
-        );
-
-        assert_eq!(
-            route_a.source_key(),
-            route_b.source_key(),
-            "many semantic origins behind one authenticated hub share fairness"
-        );
-        assert!(
-            route_a.same_tenure(&route_b),
-            "one relay tenure may authenticate several semantic origins"
-        );
-        assert_ne!(route_a.source_key(), other_source.source_key());
-        assert_ne!(route_a.source_key(), other_actor.source_key());
-
-        let hash_keys = HashSet::from([
-            route_a.source_key(),
-            route_b.source_key(),
-            other_source.source_key(),
-            other_actor.source_key(),
-        ]);
-        let tree_keys = BTreeSet::from([
-            route_a.source_key(),
-            route_b.source_key(),
-            other_source.source_key(),
-            other_actor.source_key(),
-        ]);
-        assert_eq!(hash_keys.len(), 3);
-        assert_eq!(tree_keys.len(), 3);
-        assert_eq!(
-            format!("{:?}", route_a.source_key()),
-            "NetworkReplySourceKey(..)",
-            "debug output must not reveal actor or connection internals"
-        );
-    }
-
-    #[test]
-    fn reply_route_source_updates_are_ordinal_monotonic_and_target_scoped() {
-        let owner = Arc::new(());
-        let other_owner = Arc::new(());
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let other_target = PeerId::from(KeyPair::random().public_key().clone());
-        let prior = NetworkReplyRoute::new(
-            semantic_target.clone(),
-            test_reply_tenure(&owner, delivery_peer.clone(), 30, 10),
-            10,
-        );
-        let reconnect = NetworkReplyRoute::new(
-            semantic_target.clone(),
-            test_reply_tenure(&owner, delivery_peer.clone(), 31, 11),
-            11,
-        );
-        let delayed_prior_delivery =
-            NetworkReplyRoute::new(semantic_target.clone(), Arc::clone(&prior.tenure), 13);
-        let equal_connection_ordinal_different_tenure = NetworkReplyRoute::new(
-            semantic_target.clone(),
-            test_reply_tenure(&owner, delivery_peer.clone(), 36, 11),
-            14,
-        );
-        let equal_but_distinct = NetworkReplyRoute::new(
-            semantic_target.clone(),
-            test_reply_tenure(&owner, delivery_peer.clone(), 32, 12),
-            10,
-        );
-        let retargeted = NetworkReplyRoute::new(
-            other_target,
-            test_reply_tenure(&owner, delivery_peer.clone(), 33, 12),
-            12,
-        );
-        let different_source = NetworkReplyRoute::new(
-            prior.semantic_target.clone(),
-            test_reply_tenure(
-                &owner,
-                PeerId::from(KeyPair::random().public_key().clone()),
-                34,
-                12,
-            ),
-            12,
-        );
-        let foreign = NetworkReplyRoute::new(
-            semantic_target,
-            test_reply_tenure(&other_owner, delivery_peer, 35, 12),
-            12,
-        );
-
-        assert_eq!(
-            prior.clone().source_update_from(&prior),
-            Ok(NetworkReplyRouteSourceUpdate::Exact)
-        );
-        assert!(prior.same_tenure(&prior.clone()));
-        assert!(!reconnect.same_tenure(&prior));
-        assert_eq!(
-            reconnect.source_update_from(&prior),
-            Ok(NetworkReplyRouteSourceUpdate::Reconnected)
-        );
-        assert_eq!(
-            prior.source_update_from(&reconnect),
-            Err(NetworkReplyRouteError::Stale)
-        );
-        assert_eq!(
-            delayed_prior_delivery.source_update_from(&reconnect),
-            Err(NetworkReplyRouteError::Stale),
-            "a larger delivery ordinal cannot roll connection tenure backward"
-        );
-        assert_eq!(
-            reconnect.source_update_from(&delayed_prior_delivery),
-            Err(NetworkReplyRouteError::Stale),
-            "reconnect freshness requires both actor-global ordinals to advance"
-        );
-        assert_eq!(
-            equal_connection_ordinal_different_tenure.source_update_from(&reconnect),
-            Err(NetworkReplyRouteError::EqualConnectionOrdinalDifferentTenure),
-            "one actor-global connection ordinal cannot name two tenures"
-        );
-        assert_eq!(
-            equal_but_distinct.source_update_from(&prior),
-            Err(NetworkReplyRouteError::EqualOrdinalDifferentTenure)
-        );
-        assert_eq!(
-            retargeted.source_update_from(&prior),
-            Err(NetworkReplyRouteError::Retargeted)
-        );
-        assert_eq!(
-            different_source.source_update_from(&prior),
-            Err(NetworkReplyRouteError::DifferentSource)
-        );
-        assert_eq!(
-            foreign.source_update_from(&prior),
-            Err(NetworkReplyRouteError::ForeignOwner)
-        );
-
-        reconnect.tenure.cancel();
-        assert_eq!(
-            reconnect.source_update_from(&prior),
-            Err(NetworkReplyRouteError::Inactive)
-        );
-    }
-
-    #[test]
-    fn dependent_test_fixture_mints_opaque_tenures_and_delivery_ordinals() {
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let other_target = PeerId::from(KeyPair::random().public_key().clone());
-        let mut fixture = NetworkReplyRouteTestFixture::new(delivery_peer);
-        let prior = fixture.mint(semantic_target.clone());
-        let exact_clone = prior.clone();
-        let later = fixture
-            .redeliver(&prior)
-            .expect("mint a later delivery on the same tenure");
-        let reconnected = fixture.mint(semantic_target);
-        let retargeted = fixture.mint(other_target);
-
-        assert!(prior.is_active());
-        assert_eq!(
-            prior.process_local_identity_hash(),
-            exact_clone.process_local_identity_hash(),
-            "an exact clone retains the immutable delivery identity"
-        );
-        assert_ne!(
-            prior.process_local_identity_hash(),
-            later.process_local_identity_hash(),
-            "a same-tenure redelivery receives another actor-global ordinal"
-        );
-        assert_ne!(
-            later.process_local_identity_hash(),
-            reconnected.process_local_identity_hash(),
-            "a reconnect receives another immutable delivery identity"
-        );
-        let prior_identity = prior.process_local_identity_hash();
-        assert_eq!(
-            reconnected.source_update_from(&prior),
-            Ok(NetworkReplyRouteSourceUpdate::Reconnected)
-        );
-        assert_eq!(reconnected.source_key(), prior.source_key());
-        assert_eq!(
-            reconnected.source_key().process_local_identity_hash(),
-            prior.source_key().process_local_identity_hash(),
-            "a reconnect under one actor owner preserves the source projection"
-        );
-        assert_eq!(
-            retargeted.source_update_from(&reconnected),
-            Err(NetworkReplyRouteError::Retargeted)
-        );
-        assert!(fixture.mark_reply_unwritable_while_delivery_active(&prior));
-        assert!(prior.is_active());
-        assert!(
-            !prior.is_reply_writable(),
-            "draining test fixture preserves delivery authority but closes its writer"
-        );
-        assert!(fixture.retire(&prior));
-        assert!(!prior.is_active());
-        assert_eq!(
-            prior.process_local_identity_hash(),
-            prior_identity,
-            "retirement cannot rewrite immutable delivery identity"
-        );
-
-        let foreign_delivery = PeerId::from(KeyPair::random().public_key().clone());
-        let mut foreign_fixture = NetworkReplyRouteTestFixture::new(foreign_delivery);
-        let foreign = foreign_fixture.mint(reconnected.semantic_target().clone());
-        assert!(!fixture.mark_reply_unwritable_while_delivery_active(&foreign));
-        assert!(!fixture.retire(&foreign));
-        assert!(foreign.is_active());
-        let mut same_peer_foreign_fixture =
-            NetworkReplyRouteTestFixture::new(prior.authenticated_via().clone());
-        let same_peer_foreign = same_peer_foreign_fixture.mint(prior.semantic_target().clone());
-        assert_ne!(
-            prior.source_key(),
-            same_peer_foreign.source_key(),
-            "two actor owners must not alias even for the same authenticated peer"
-        );
-        assert_ne!(
-            prior.source_key().process_local_identity_hash(),
-            same_peer_foreign.source_key().process_local_identity_hash(),
-            "the fixed-width source projection must retain opaque actor ownership"
-        );
-    }
-
-    #[test]
-    fn cancelled_newer_hub_cannot_erase_older_independent_route_attempt() {
-        let owner = Arc::new(());
-        let older_hub = PeerId::from(KeyPair::random().public_key().clone());
-        let newer_hub = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let older = NetworkReplyRoute::new(
-            semantic_target.clone(),
-            test_reply_tenure(&owner, older_hub, 40, 20),
-            20,
-        );
-        let newer = NetworkReplyRoute::new(
-            semantic_target,
-            test_reply_tenure(&owner, newer_hub, 41, 21),
-            21,
-        );
-
-        assert_ne!(older.source_key(), newer.source_key());
-        let mut routes = NetworkReplyRoutes::try_from_route(older.clone()).expect("older route");
-        routes
-            .merge(&NetworkReplyRoutes::try_from_route(newer.clone()).expect("newer route"))
-            .expect("alternate hub owns an independent attempt");
-        assert_eq!(routes.len(), 2);
-        newer.tenure.cancel();
-        assert!(routes.iter().any(|route| route.same_delivery(&older)));
-        assert!(older.is_active());
-    }
-
-    #[test]
-    fn dependent_fixture_models_bounded_actor_global_multi_hub_ownership() {
-        let older_hub = PeerId::from(KeyPair::random().public_key().clone());
-        let newer_hub = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let mut fixture = NetworkReplyRouteTestFixture::new(older_hub.clone());
-        let older = fixture.mint_via(semantic_target.clone(), older_hub);
-        let newer = fixture.mint_via(semantic_target, newer_hub);
-
-        let mut set = NetworkReplyRoutes::try_from_route(older.clone()).expect("older route");
-        set.merge(&NetworkReplyRoutes::try_from_route(newer.clone()).expect("newer route"))
-            .expect("alternate hub route");
-        assert_eq!(set.len(), 2);
-        assert!(fixture.retire(&newer));
-        assert!(set.iter().any(|route| route.same_delivery(&older)));
-        assert!(older.is_active());
-    }
-
-    #[test]
-    fn reply_route_pruning_retains_equal_ordinal_tenure_tombstone() {
-        let hub = PeerId::from(KeyPair::random().public_key().clone());
-        let target = PeerId::from(KeyPair::random().public_key().clone());
-        let mut fixture = NetworkReplyRouteTestFixture::with_source_capacity(hub.clone(), 2);
-        let retired = fixture.mint_via(target.clone(), hub.clone());
-        let mut routes =
-            NetworkReplyRoutes::try_from_route(retired.clone()).expect("initial live route");
-        let before_pruning = routes.clone();
-        let mut forged_live_omission = before_pruning.clone();
-        assert!(forged_live_omission.remove_completed_source(&retired.source_key()));
-        let mut no_op_snapshot = before_pruning.clone();
-        let (retained_count, no_op_receipt) = no_op_snapshot.retain_active_with_receipt();
-        assert_eq!(retained_count, 1);
-        assert!(
-            no_op_receipt.into_output(&forged_live_omission).is_none(),
-            "a receipt cannot be consumed against a caller-invented input omission"
-        );
-        let mut no_op_snapshot = before_pruning.clone();
-        let (_, no_op_receipt) = no_op_snapshot.retain_active_with_receipt();
-        let exact_no_op = no_op_receipt
-            .into_output(&before_pruning)
-            .expect("the receipt returns its operation-owned no-op output");
-        assert!(
-            exact_no_op.has_same_exact_history(&before_pruning),
-            "the no-op snapshot retains every exact live delivery"
-        );
-
-        let (retained_count, prune_receipt) =
-            routes.retain_active_with_receipt_after_snapshot(|| assert!(fixture.retire(&retired)));
-        assert_eq!(
-            retained_count, 1,
-            "a route retiring after the snapshot must remain for the next bounded pass"
-        );
-        routes = prune_receipt
-            .into_output(&before_pruning)
-            .expect("consume the exact first-snapshot receipt");
-        assert!(!retired.is_active());
-        assert!(routes.iter().any(|route| route.same_delivery(&retired)));
-        assert!(
-            routes.retired_attempts.is_empty(),
-            "the first pass must neither remove nor tombstone an unsnapshotted retirement"
-        );
-        let before_second_pruning = routes.clone();
-        let (retained_count, prune_receipt) = routes.retain_active_with_receipt();
-        assert_eq!(retained_count, 0);
-        routes = prune_receipt
-            .into_output(&before_second_pruning)
-            .expect("consume the exact second-snapshot receipt");
-        assert!(
-            routes
-                .retired_attempts
-                .get(&retired.source_key())
-                .is_some_and(|route| route.same_delivery(&retired)),
-            "the next pass must remove and tombstone the exact retired delivery"
-        );
-        let collision = fixture
-            .forge_equal_ordinal_different_tenure(&retired, target.clone(), hub.clone())
-            .expect("forge an active capability with the retired delivery ordinal");
-        assert!(matches!(
-            NetworkReplyRoutes::try_from_route(collision),
-            Err(NetworkReplyRouteError::EqualOrdinalDifferentTenure)
-        ));
-        assert!(routes.is_empty());
-
-        let reconnected = fixture.mint_via(target, hub);
-        routes
-            .merge(
-                &NetworkReplyRoutes::try_from_route(reconnected.clone())
-                    .expect("later reconnect route"),
-            )
-            .expect("a genuinely later delivery remains admissible");
-        assert!(routes.iter().any(|route| route.same_delivery(&reconnected)));
-    }
-
-    #[test]
-    fn delayed_superseded_tenure_cannot_replace_or_tombstone_newer_same_source_writer() {
-        let hub = PeerId::from(KeyPair::random().public_key().clone());
-        let target = PeerId::from(KeyPair::random().public_key().clone());
-        let mut fixture = NetworkReplyRouteTestFixture::with_source_capacity(hub.clone(), 1);
-        let old_route = fixture.mint_via(target.clone(), hub.clone());
-        let current_route = fixture.mint_via(target.clone(), hub);
-        let delayed_old_route = fixture
-            .redeliver(&old_route)
-            .expect("old tenure can deliver after the replacement was observed");
-        assert!(delayed_old_route.delivery_ordinal > current_route.delivery_ordinal);
-        assert!(
-            delayed_old_route.tenure.connection_ordinal < current_route.tenure.connection_ordinal
-        );
-
-        let current = NetworkReplyRoutes::try_from_route(current_route.clone())
-            .expect("current writer route set");
-        let delayed = NetworkReplyRoutes::try_from_route(delayed_old_route.clone())
-            .expect("delayed old-tenure observation");
-
-        let mut strict_live = current.clone();
-        assert_eq!(
-            strict_live.merge(&delayed),
-            Err(NetworkReplyRouteError::Stale),
-            "strict attachment rejects a superseded tenure even at a larger delivery ordinal"
-        );
-        assert!(
-            strict_live
-                .iter()
-                .any(|route| route.same_delivery(&current_route))
-        );
-
-        let mut observed_live = current.clone();
-        observed_live
-            .merge_observed(&delayed)
-            .expect("observed stale delivery is a source-local no-op");
-        assert!(observed_live.has_same_exact_history(&current));
-
-        assert!(fixture.retire(&old_route));
-        let mut delayed_tombstone = delayed;
-        assert_eq!(delayed_tombstone.retain_active(), 0);
-        assert!(
-            delayed_tombstone
-                .retired_attempts
-                .get(&delayed_old_route.source_key())
-                .is_some_and(|route| route.same_delivery(&delayed_old_route))
-        );
-
-        let mut strict_tombstone = current.clone();
-        strict_tombstone
-            .merge(&delayed_tombstone)
-            .expect("a stale tombstone preserves collision history without retiring the writer");
-        assert!(
-            strict_tombstone
-                .iter()
-                .any(|route| route.same_delivery(&current_route)),
-            "a lower-tenure tombstone must not erase the responsive replacement writer"
-        );
-        assert!(strict_tombstone.has_valid_container_shape());
-
-        let mut observed_tombstone = current;
-        observed_tombstone
-            .merge_observed(&delayed_tombstone)
-            .expect("observed tombstone uses the same joint tenure/delivery ordering");
-        assert!(
-            observed_tombstone
-                .iter()
-                .any(|route| route.same_delivery(&current_route))
-        );
-        assert!(observed_tombstone.has_valid_container_shape());
-        assert!(strict_tombstone.has_same_exact_history(&observed_tombstone));
-    }
-
-    #[test]
-    fn reply_route_binding_rejects_evicted_tombstone_collision() {
-        let hub_a = PeerId::from(KeyPair::random().public_key().clone());
-        let hub_b = PeerId::from(KeyPair::random().public_key().clone());
-        let hub_c = PeerId::from(KeyPair::random().public_key().clone());
-        let target = PeerId::from(KeyPair::random().public_key().clone());
-        let mut fixture = NetworkReplyRouteTestFixture::with_source_capacity(hub_a.clone(), 2);
-        let route_a = fixture.mint_via(target.clone(), hub_a.clone());
-        let source_a = route_a.source_key();
-        let mut history =
-            NetworkReplyRoutes::try_from_route(route_a.clone()).expect("source A route");
-
-        assert!(fixture.retire(&route_a));
-        assert_eq!(history.retain_active(), 0);
-        let route_b = fixture.mint_via(target.clone(), hub_b);
-        history
-            .merge(&NetworkReplyRoutes::try_from_route(route_b.clone()).expect("source B route"))
-            .expect("source B follows retired source A");
-        assert!(fixture.retire(&route_b));
-        assert_eq!(history.retain_active(), 0);
-        let route_c = fixture.mint_via(target.clone(), hub_c);
-        history
-            .merge(&NetworkReplyRoutes::try_from_route(route_c.clone()).expect("source C route"))
-            .expect("source C follows retired source B");
-        assert!(fixture.retire(&route_c));
-        assert_eq!(history.retain_active(), 0);
-        assert_eq!(history.retired_attempts.len(), 2);
-        assert!(
-            !history.retired_attempts.contains_key(&source_a),
-            "capacity-two A/B/C churn must evict the oldest source-A tombstone"
-        );
-
-        let collision = fixture
-            .forge_equal_ordinal_different_tenure(&route_a, target, hub_a)
-            .expect("forge tenure substitution after source-A history eviction");
-        assert!(route_a.equal_ordinal_different_tenure(&collision));
-        assert!(!collision.is_active());
-        assert!(matches!(
-            NetworkReplyRoutes::try_from_route(collision.clone()),
-            Err(NetworkReplyRouteError::EqualOrdinalDifferentTenure)
-        ));
-
-        let collision_source = collision.source_key();
-        let unchecked_candidate = NetworkReplyRoutes {
-            semantic_target: history.semantic_target.clone(),
-            owner: Arc::clone(&history.owner),
-            source_capacity: history.source_capacity,
-            attempts: BTreeMap::from([(collision_source, collision)]),
-            retired_attempts: BTreeMap::new(),
-        };
-        assert!(matches!(
-            history.merge(&unchecked_candidate),
-            Err(NetworkReplyRouteError::EqualOrdinalDifferentTenure)
-        ));
-        assert!(history.is_empty());
-    }
-
-    #[test]
-    fn reply_route_set_isolates_sources_preserves_cursors_and_prunes_retired_capacity() {
-        let hub_a = PeerId::from(KeyPair::random().public_key().clone());
-        let hub_b = PeerId::from(KeyPair::random().public_key().clone());
-        let hub_c = PeerId::from(KeyPair::random().public_key().clone());
-        let target = PeerId::from(KeyPair::random().public_key().clone());
-        let mut fixture = NetworkReplyRouteTestFixture::with_source_capacity(hub_a.clone(), 2);
-        let route_a = fixture.mint_via(target.clone(), hub_a.clone());
-        let route_b = fixture.mint_via(target.clone(), hub_b.clone());
-        let route_c = fixture.mint_via(target.clone(), hub_c);
-        let mut routes =
-            NetworkReplyRoutes::try_from_route(route_a.clone()).expect("first source route");
-
-        routes
-            .merge(&NetworkReplyRoutes::try_from_route(route_a.clone()).expect("exact duplicate"))
-            .expect("an exact duplicate must not consume another source slot");
-        assert_eq!(routes.len(), 1);
-
-        let later_a = fixture
-            .redeliver(&route_a)
-            .expect("same-tenure later delivery");
-        routes
-            .merge(&NetworkReplyRoutes::try_from_route(later_a.clone()).expect("later A"))
-            .expect("later delivery updates only source A");
-        assert_eq!(routes.len(), 1);
-        assert!(routes.iter().any(|route| route.same_delivery(&later_a)));
-        assert!(matches!(
-            routes.merge(
-                &NetworkReplyRoutes::try_from_route(route_a.clone()).expect("stale live route")
-            ),
-            Err(NetworkReplyRouteError::Stale)
-        ));
-
-        assert!(fixture.retire(&route_a));
-        let equal_ordinal_different_tenure = fixture
-            .forge_equal_ordinal_different_tenure(&later_a, target.clone(), hub_a.clone())
-            .expect("adversarial fixture reuses an opaque delivery ordinal");
-        assert!(later_a.equal_ordinal_different_tenure(&equal_ordinal_different_tenure));
-        assert!(matches!(
-            NetworkReplyRoutes::try_from_route(equal_ordinal_different_tenure.clone()),
-            Err(NetworkReplyRouteError::EqualOrdinalDifferentTenure)
-        ));
-        assert_eq!(routes.len(), 1);
-        assert!(routes.iter().any(|route| route.same_delivery(&later_a)));
-
-        let reconnected_a = fixture.mint_via(target.clone(), hub_a);
-        routes
-            .merge(
-                &NetworkReplyRoutes::try_from_route(reconnected_a.clone())
-                    .expect("reconnected source A"),
-            )
-            .expect("a reconnect updates only its authenticated source");
-        assert_eq!(routes.len(), 1);
-        assert!(
-            routes
-                .iter()
-                .any(|route| route.same_delivery(&reconnected_a))
-        );
-
-        routes
-            .merge(&NetworkReplyRoutes::try_from_route(route_b.clone()).expect("source B"))
-            .expect("alternate source starts an independent attempt");
-        assert_eq!(routes.len(), 2);
-        assert!(matches!(
-            routes.merge(&NetworkReplyRoutes::try_from_route(route_c.clone()).expect("source C")),
-            Err(NetworkReplyRouteError::Capacity)
-        ));
-
-        assert!(fixture.retire(&route_b));
-        assert_eq!(
-            routes.retain_active(),
-            1,
-            "owned maintenance prunes only the retired source tenure"
-        );
-        routes
-            .merge(&NetworkReplyRoutes::try_from_route(route_c.clone()).expect("source C"))
-            .expect("retired source capacity is released before adding C");
-        assert_eq!(routes.len(), 2);
-        assert!(
-            routes
-                .iter()
-                .any(|route| route.same_delivery(&reconnected_a))
-        );
-        assert!(routes.iter().any(|route| route.same_delivery(&route_c)));
-
-        let later_reconnected_a = fixture
-            .redeliver(&reconnected_a)
-            .expect("same-tenure source A redelivery");
-        let foreign_hub = PeerId::from(KeyPair::random().public_key().clone());
-        let mut foreign_fixture = NetworkReplyRouteTestFixture::new(foreign_hub);
-        let foreign = foreign_fixture.mint(target.clone());
-        let mut invalid = NetworkReplyRoutes::try_from_route(later_reconnected_a.clone())
-            .expect("valid member of adversarial candidate");
-        assert!(
-            invalid
-                .attempts
-                .insert(foreign.source_key(), foreign.clone())
-                .is_none()
-        );
-        assert!(matches!(
-            routes.merge(&invalid),
-            Err(NetworkReplyRouteError::ForeignOwner)
-        ));
-        assert_eq!(routes.len(), 2);
-        assert!(
-            routes
-                .iter()
-                .any(|route| route.same_delivery(&reconnected_a))
-        );
-        assert!(routes.iter().any(|route| route.same_delivery(&route_c)));
-        assert!(
-            !routes
-                .iter()
-                .any(|route| route.same_delivery(&later_reconnected_a)),
-            "an invalid multi-member merge must be atomic"
-        );
-
-        routes
-            .merge(
-                &NetworkReplyRoutes::try_from_route(later_reconnected_a.clone())
-                    .expect("later source A delivery"),
-            )
-            .expect("install later source A before observed-history merge");
-        assert!(fixture.retire(&route_c));
-        assert_eq!(routes.retain_active(), 1);
-        let fresh_b = fixture.mint_via(target.clone(), hub_b);
-        let mut mixed_observation = NetworkReplyRoutes::try_from_route(reconnected_a.clone())
-            .expect("stale source A observation remains independently live");
-        assert!(
-            mixed_observation
-                .attempts
-                .insert(fresh_b.source_key(), fresh_b.clone())
-                .is_none()
-        );
-        assert!(
-            mixed_observation
-                .retired_attempts
-                .insert(route_a.source_key(), route_a.clone())
-                .is_none()
-        );
-        routes
-            .merge_observed(&mixed_observation)
-            .expect("stale or inactive A history must not poison fresh sibling B");
-        assert_eq!(routes.len(), 2);
-        assert!(
-            routes
-                .iter()
-                .any(|route| route.same_delivery(&later_reconnected_a))
-        );
-        assert!(routes.iter().any(|route| route.same_delivery(&fresh_b)));
-        assert!(
-            !routes
-                .iter()
-                .any(|route| route.same_delivery(&reconnected_a)),
-            "observed merging must not roll source A back"
-        );
-
-        let capacity_route = fixture.mint_via(
-            target.clone(),
-            PeerId::from(KeyPair::random().public_key().clone()),
-        );
-        assert!(matches!(
-            routes.merge_observed(
-                &NetworkReplyRoutes::try_from_route(capacity_route.clone())
-                    .expect("third observed source")
-            ),
-            Err(NetworkReplyRouteError::Capacity)
-        ));
-        assert!(
-            !routes
-                .iter()
-                .any(|route| route.same_delivery(&capacity_route)),
-            "observed capacity failure must be atomic"
-        );
-
-        let newer_a = fixture
-            .redeliver(&later_reconnected_a)
-            .expect("newer source A delivery");
-        let mut foreign_observation = NetworkReplyRoutes::try_from_route(newer_a.clone())
-            .expect("valid member before foreign observed member");
-        assert!(
-            foreign_observation
-                .attempts
-                .insert(foreign.source_key(), foreign)
-                .is_none()
-        );
-        assert!(matches!(
-            routes.merge_observed(&foreign_observation),
-            Err(NetworkReplyRouteError::ForeignOwner)
-        ));
-        assert!(
-            !routes.iter().any(|route| route.same_delivery(&newer_a)),
-            "foreign observed member must reject every sibling atomically"
-        );
-
-        let collision = fixture
-            .forge_equal_ordinal_different_tenure(
-                &later_reconnected_a,
-                target,
-                reconnected_a.authenticated_via().clone(),
-            )
-            .expect("forge inactive collision for observed-history preflight");
-        collision.tenure.cancel();
-        let later_b = fixture
-            .redeliver(&fresh_b)
-            .expect("later source B delivery");
-        let mut collision_observation = NetworkReplyRoutes::try_from_route(later_b.clone())
-            .expect("valid member before inactive collision tombstone");
-        assert!(
-            collision_observation
-                .retired_attempts
-                .insert(collision.source_key(), collision)
-                .is_none()
-        );
-        assert!(matches!(
-            routes.merge_observed(&collision_observation),
-            Err(NetworkReplyRouteError::EqualOrdinalDifferentTenure)
-        ));
-        assert!(
-            !routes.iter().any(|route| route.same_delivery(&later_b)),
-            "inactive collision history must reject every sibling atomically"
-        );
-
-        let retired_newer_b = fixture
-            .redeliver(&fresh_b)
-            .expect("newer source B observation later retires live B");
-        let mut retirement_observation =
-            NetworkReplyRoutes::try_from_route(later_reconnected_a.clone())
-                .expect("source A keeps the observed set nonempty");
-        assert!(
-            retirement_observation
-                .attempts
-                .insert(capacity_route.source_key(), capacity_route.clone())
-                .is_none()
-        );
-        assert!(
-            retirement_observation
-                .retired_attempts
-                .insert(retired_newer_b.source_key(), retired_newer_b)
-                .is_none()
-        );
-        let mut strict_reconciliation = routes.clone();
-        strict_reconciliation
-            .merge(&retirement_observation)
-            .expect("strict history merge must release tombstone capacity first");
-        assert!(
-            strict_reconciliation
-                .iter()
-                .any(|route| route.same_delivery(&capacity_route))
-        );
-        assert!(
-            !strict_reconciliation
-                .iter()
-                .any(|route| route.same_delivery(&fresh_b))
-        );
-        routes
-            .merge_observed(&retirement_observation)
-            .expect("tombstone capacity release must precede a fresh sibling");
-        assert_eq!(routes.len(), 2);
-        assert!(
-            routes
-                .iter()
-                .any(|route| route.same_delivery(&later_reconnected_a))
-        );
-        assert!(
-            !routes.iter().any(|route| route.same_delivery(&fresh_b)),
-            "a later retired observation must prevent dispatch on stale live B"
-        );
-        assert!(
-            routes
-                .iter()
-                .any(|route| route.same_delivery(&capacity_route)),
-            "fresh sibling must consume capacity released by the tombstone"
-        );
-    }
-
-    #[test]
-    fn route_cancelled_between_preflight_and_admission_retires_without_queue_ownership() {
-        let (handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let tenure = test_reply_tenure(&handle.reply_route_owner, delivery_peer, 35, 13);
-        let route = NetworkReplyRoute::new(semantic_target.clone(), Arc::clone(&tenure), 13);
-        assert!(
-            route.is_active(),
-            "preflight observes the live request tenure"
-        );
-
-        tenure.cancel();
-        assert!(matches!(
-            handle.post_reply_recoverable(
-                Post {
-                    data: DeferredProgressMsg::Lane(7),
-                    peer_id: semantic_target,
-                    priority: Priority::High,
-                },
-                &route,
-                None,
-            ),
-            Err(NetworkActorAdmissionError::Rejected {
-                reason: NetworkActorAdmissionRejection::InactiveReplyRoute,
-                ..
-            })
-        ));
-        assert!(
-            progress_rx.try_recv().is_err(),
-            "the canceled occurrence must not consume actor queue or byte ownership"
-        );
-    }
-
-    #[test]
-    fn reply_actor_admission_does_not_complete_writer_flush_ack() {
-        let (handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let tenure = test_reply_tenure(&handle.reply_route_owner, delivery_peer, 36, 14);
-        let route = NetworkReplyRoute::new(semantic_target.clone(), tenure, 14);
-
-        let mut completion = handle
-            .post_reply_recoverable_with_flush_ack(
-                Post {
-                    data: DeferredProgressMsg::Lane(8),
-                    peer_id: semantic_target,
-                    priority: Priority::High,
-                },
-                &route,
-                None,
-            )
-            .expect("live reply route admits one actor item")
-            .expect("new actor admission returns one completion");
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Pending);
-
-        let admitted = progress_rx
-            .try_recv()
-            .expect("reply crossed actor admission");
-        assert_eq!(
-            completion.poll(),
-            NetworkReplyFlushAckStatus::Pending,
-            "actor admission is not peer-writer completion"
-        );
-        drop(admitted);
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Closed);
-        assert_eq!(
-            completion.poll(),
-            NetworkReplyFlushAckStatus::Closed,
-            "closed completion is terminal"
-        );
-    }
-
-    #[test]
-    fn reply_timeout_attempt_is_retained_by_actor_admission_ticket() {
-        let (handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let tenure = test_reply_tenure(&handle.reply_route_owner, delivery_peer, 45, 25);
-        let route = NetworkReplyRoute::new(semantic_target.clone(), tenure, 25);
-        let post = |marker| Post {
-            data: DeferredProgressMsg::Lane(marker),
-            peer_id: semantic_target.clone(),
-            priority: Priority::High,
-        };
-
-        let _first_completion = handle
-            .post_reply_recoverable_with_flush_ack_at_attempt(post(90), &route, None, 0)
-            .expect("first reply occupies the source lane")
-            .expect("first reply owns one completion");
-        let first_actor_item = progress_rx.try_recv().expect("first reply actor item");
-        let (second, second_ticket) = match handle.post_reply_recoverable_with_flush_ack_at_attempt(
-            post(91),
-            &route,
-            None,
-            2,
-        ) {
-            Err(NetworkActorAdmissionError::Backpressured {
-                message,
-                ticket: Some(ticket),
-                rank: 1,
-            }) => (message, ticket),
-            other => panic!("second reply must retain its adaptive-attempt ticket: {other:?}"),
-        };
-        drop(first_actor_item);
-
-        let second_completion = handle
-            .post_reply_recoverable_with_flush_ack_at_attempt(
-                second,
-                &route,
-                Some(second_ticket),
-                2,
-            )
-            .expect("the unchanged adaptive attempt keeps its actor ticket")
-            .expect("the retried reply owns one completion");
-        assert_eq!(
-            second_completion.identity().reply_writer_timeout_attempt(),
-            2,
-            "actor admission must retain the requested timeout generation in its completion identity"
-        );
-        let second_actor_item = progress_rx.try_recv().expect("second reply actor item");
-
-        let (third, third_ticket) = match handle.post_reply_recoverable_with_flush_ack_at_attempt(
-            post(92),
-            &route,
-            None,
-            4,
-        ) {
-            Err(NetworkActorAdmissionError::Backpressured {
-                message,
-                ticket: Some(ticket),
-                rank: 1,
-            }) => (message, ticket),
-            other => panic!("third reply must retain its adaptive-attempt ticket: {other:?}"),
-        };
-        assert!(matches!(
-            handle.post_reply_recoverable_with_flush_ack_at_attempt(
-                third,
-                &route,
-                Some(third_ticket),
-                5,
-            ),
-            Err(NetworkActorAdmissionError::Rejected {
-                reason: NetworkActorAdmissionRejection::InvalidTicket,
-                ..
-            })
-        ));
-        drop(second_actor_item);
-        assert_eq!(handle.network_actor_progress_budget.retained(), 0);
-    }
-
-    #[test]
-    fn reply_flush_identity_binds_ticket_tenure_source_payload_and_delivery_occurrence() {
-        let (handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        let authenticated_source_a = PeerId::from(KeyPair::random().public_key().clone());
-        let authenticated_source_b = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let tenure_a = test_reply_tenure(
-            &handle.reply_route_owner,
-            authenticated_source_a.clone(),
-            51,
-            31,
-        );
-        let first_route =
-            NetworkReplyRoute::new(semantic_target.clone(), Arc::clone(&tenure_a), 70);
-        let later_route =
-            NetworkReplyRoute::new(semantic_target.clone(), Arc::clone(&tenure_a), 71);
-        let reconnected_route = NetworkReplyRoute::new(
-            semantic_target.clone(),
-            test_reply_tenure(
-                &handle.reply_route_owner,
-                authenticated_source_a.clone(),
-                52,
-                32,
-            ),
-            72,
-        );
-        let other_source_route = NetworkReplyRoute::new(
-            semantic_target.clone(),
-            test_reply_tenure(
-                &handle.reply_route_owner,
-                authenticated_source_b.clone(),
-                53,
-                33,
-            ),
-            73,
-        );
-        let first = handle
-            .post_reply_recoverable_with_flush_ack(
-                Post {
-                    data: DeferredProgressMsg::Lane(80),
-                    peer_id: semantic_target.clone(),
-                    priority: Priority::Low,
-                },
-                &first_route,
-                None,
-            )
-            .expect("first reply identity fixture must cross actor admission")
-            .expect("first reply occurrence must mint one flush identity");
-        let first_actor_item = progress_rx
-            .try_recv()
-            .expect("first identity fixture must retain the admitted actor item");
-        let (later_post, later_ticket) = match handle.post_reply_recoverable_with_flush_ack(
-            Post {
-                data: DeferredProgressMsg::Lane(80),
-                peer_id: semantic_target.clone(),
-                priority: Priority::Low,
-            },
-            &first_route,
-            None,
-        ) {
-            Err(NetworkActorAdmissionError::Backpressured {
-                message,
-                ticket: Some(ticket),
-                rank: 1,
-            }) => (message, ticket),
-            other => panic!("same-source reply must retain its rank-one ticket: {other:?}"),
-        };
-        drop(first_actor_item);
-        let later = handle
-            .post_reply_recoverable_with_flush_ack(later_post, &later_route, Some(later_ticket))
-            .expect("same-tenure later delivery must retain the exact admission ticket")
-            .expect("later delivery must mint one distinct flush occurrence");
-        drop(
-            progress_rx
-                .try_recv()
-                .expect("later delivery must retain the admitted actor item"),
-        );
-
-        let mut admit = |route: &NetworkReplyRoute, marker: u8| {
-            let completion = handle
-                .post_reply_recoverable_with_flush_ack(
-                    Post {
-                        data: DeferredProgressMsg::Lane(marker),
-                        peer_id: semantic_target.clone(),
-                        priority: Priority::Low,
-                    },
-                    route,
-                    None,
-                )
-                .expect("live reply identity fixture must cross actor admission")
-                .expect("a fresh reply occurrence must mint one flush identity");
-            drop(
-                progress_rx
-                    .try_recv()
-                    .expect("identity fixture must retain the admitted actor item"),
-            );
-            completion
-        };
-
-        let reconnected = admit(&reconnected_route, 80);
-        let other_source = admit(&other_source_route, 80);
-        let other_payload = admit(
-            &NetworkReplyRoute::new(semantic_target.clone(), Arc::clone(&tenure_a), 74),
-            81,
-        );
-        let first_identity = first.identity();
-        let later_identity = later.identity();
-
-        assert_eq!(first_identity.semantic_target(), &semantic_target);
-        assert_eq!(
-            first_identity.authenticated_source_peer(),
-            &authenticated_source_a
-        );
-        assert!(first_identity.is_authenticated_via(&authenticated_source_a));
-        assert_eq!(first_identity.connection_tenure_ordinal(), 31);
-        assert_eq!(first_identity.delivery_ordinal(), 70);
-        assert_eq!(later_identity.delivery_ordinal(), 71);
-        assert_eq!(first_identity.ticket_rank(), 1);
-        assert_eq!(first_identity.ticket_topic(), message::Topic::Consensus);
-        assert!(first_identity.ticket_stream_wire_bytes() > 0);
-        assert!(first_identity.is_bound_to_tenure(&first_route));
-        assert!(first_identity.is_bound_to_delivery(&first_route));
-        assert!(first_identity.is_bound_to_tenure(&later_route));
-        assert!(!first_identity.is_bound_to_delivery(&later_route));
-        assert!(!first_identity.is_bound_to_tenure(&reconnected_route));
-        assert!(!first_identity.is_bound_to_tenure(&other_source_route));
-        assert!(first_identity.is_bound_to_canonical_reply(&Post {
-            data: DeferredProgressMsg::Lane(80),
-            peer_id: semantic_target.clone(),
-            priority: Priority::Low,
-        }));
-        assert!(!first_identity.is_bound_to_canonical_reply(&Post {
-            data: DeferredProgressMsg::Lane(81),
-            peer_id: semantic_target.clone(),
-            priority: Priority::Low,
-        }));
-
-        assert_eq!(first_identity.ticket_id(), later_identity.ticket_id());
-        assert_eq!(
-            first_identity.canonical_request_digest(),
-            later_identity.canonical_request_digest()
-        );
-        assert!(first_identity.same_ticket_identity(later_identity));
-        assert!(later_identity.same_ticket_identity(first_identity));
-        assert!(!first_identity.same_delivery_occurrence(later_identity));
-        assert_eq!(first_identity.source_key(), later_identity.source_key());
-        assert_eq!(
-            first_identity.source_key().process_local_identity_hash(),
-            later_identity.source_key().process_local_identity_hash(),
-            "later deliveries retain one opaque authenticated-source owner"
-        );
-        assert_ne!(
-            first_identity.process_local_route_identity_hash(),
-            later_identity.process_local_route_identity_hash(),
-            "later deliveries must retain distinct exact-route identities"
-        );
-        assert_eq!(
-            first_identity.source_key(),
-            reconnected.identity().source_key(),
-            "a reconnect keeps source fairness identity while changing ticket tenure"
-        );
-        assert_eq!(
-            first_identity.source_key().process_local_identity_hash(),
-            reconnected
-                .identity()
-                .source_key()
-                .process_local_identity_hash(),
-            "a reconnect preserves the process-local source projection"
-        );
-        assert_ne!(
-            first_identity.process_local_route_identity_hash(),
-            reconnected.identity().process_local_route_identity_hash(),
-            "a reconnect replaces the exact admitted route projection"
-        );
-        assert!(!first_identity.same_ticket_identity(reconnected.identity()));
-        assert!(!first_identity.same_ticket_identity(other_source.identity()));
-        assert!(!first_identity.same_ticket_identity(other_payload.identity()));
-
-        let mut foreign_budget_only = first_identity.clone();
-        foreign_budget_only.ticket.budget = NetworkActorProgressBudget::new(1, 1, 1)
-            .expect("foreign identity budget geometry must be valid");
-        assert!(foreign_budget_only.is_bound_to_delivery(&first_route));
-        assert_eq!(first_identity.ticket_id(), foreign_budget_only.ticket_id());
-        assert_eq!(
-            first_identity.canonical_request_digest(),
-            foreign_budget_only.canonical_request_digest()
-        );
-        assert!(
-            !first_identity.same_ticket_identity(&foreign_budget_only),
-            "equal ticket facts under another opaque budget owner must not alias"
-        );
-        assert_ne!(
-            first_identity.process_local_writer_occurrence_identity_hash(),
-            foreign_budget_only.process_local_writer_occurrence_identity_hash(),
-            "the writer occurrence must retain the opaque ticket-budget owner"
-        );
-
-        let (
-            foreign_handle,
-            _foreign_safety_rx,
-            mut foreign_progress_rx,
-            _foreign_high_rx,
-            _foreign_low_rx,
-        ) = handle_with_network_receivers::<DeferredProgressMsg>();
-        let foreign_route = NetworkReplyRoute::new(
-            semantic_target.clone(),
-            test_reply_tenure(
-                &foreign_handle.reply_route_owner,
-                authenticated_source_a,
-                51,
-                31,
-            ),
-            70,
-        );
-        let foreign = foreign_handle
-            .post_reply_recoverable_with_flush_ack(
-                Post {
-                    data: DeferredProgressMsg::Lane(80),
-                    peer_id: semantic_target,
-                    priority: Priority::Low,
-                },
-                &foreign_route,
-                None,
-            )
-            .expect("foreign actor admits its own exact reply")
-            .expect("foreign actor mints its own flush identity");
-        drop(
-            foreign_progress_rx
-                .try_recv()
-                .expect("foreign actor retains its admitted reply"),
-        );
-        assert_eq!(first_identity.ticket_id(), foreign.identity().ticket_id());
-        assert_eq!(
-            first_identity.ticket_topic(),
-            foreign.identity().ticket_topic()
-        );
-        assert_eq!(
-            first_identity.ticket_stream_wire_bytes(),
-            foreign.identity().ticket_stream_wire_bytes()
-        );
-        assert_eq!(
-            first_identity.canonical_request_digest(),
-            foreign.identity().canonical_request_digest()
-        );
-        assert!(!first_identity.same_ticket_identity(foreign.identity()));
-        assert!(!first_identity.same_delivery_occurrence(foreign.identity()));
-        assert_ne!(first_identity.source_key(), foreign.identity().source_key());
-        assert_ne!(
-            first_identity.source_key().process_local_identity_hash(),
-            foreign
-                .identity()
-                .source_key()
-                .process_local_identity_hash(),
-            "the source projection must reject the same peer under another actor owner"
-        );
-        assert_ne!(
-            first_identity.process_local_route_identity_hash(),
-            foreign.identity().process_local_route_identity_hash(),
-            "the exact route projection must reject another actor owner"
-        );
-
-        let cloned_first_identity = first_identity.clone();
-        let rebuilt_first_identity =
-            NetworkReplyFlushIdentity::from_admitted_ticket(first_identity.ticket.clone())
-                .expect("the same admitted ticket can reproduce only its field projection");
-        assert!(
-            first_identity.same_delivery_occurrence(&rebuilt_first_identity),
-            "ticket and delivery fields alone intentionally ignore completion-claim identity"
-        );
-        assert!(first_identity.same_writer_flush_occurrence(&cloned_first_identity));
-        assert!(
-            !first_identity.same_writer_flush_occurrence(&rebuilt_first_identity),
-            "an independently allocated claim is not the actor's exact writer completion"
-        );
-        assert_eq!(
-            first_identity.process_local_route_identity_hash(),
-            rebuilt_first_identity.process_local_route_identity_hash(),
-            "rebuilding from the same ticket preserves only the route projection"
-        );
-        assert_eq!(
-            first_identity.process_local_writer_occurrence_identity_hash(),
-            cloned_first_identity.process_local_writer_occurrence_identity_hash(),
-            "exact clones share one writer-occurrence projection"
-        );
-        assert_ne!(
-            first_identity.process_local_writer_occurrence_identity_hash(),
-            rebuilt_first_identity.process_local_writer_occurrence_identity_hash(),
-            "an independently rebuilt completion must not alias the actor's claim"
-        );
-        assert!(first_identity.claim_writer_flush_once());
-        assert!(
-            !cloned_first_identity.claim_writer_flush_once(),
-            "a cloned exact completion cannot mint a second writer-flush claim"
-        );
-    }
-
-    #[test]
-    fn reply_flush_ack_cancellation_between_precheck_and_budget_lock_returns_none() {
-        let (handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let tenure = test_reply_tenure(&handle.reply_route_owner, delivery_peer, 38, 16);
-        let route = NetworkReplyRoute::new(semantic_target.clone(), Arc::clone(&tenure), 16);
-
-        let completion = handle
-            .post_reply_recoverable_with_flush_ack_inner(
-                Post {
-                    data: DeferredProgressMsg::Lane(10),
-                    peer_id: semantic_target,
-                    priority: Priority::High,
-                },
-                &route,
-                None,
-                0,
-                || tenure.cancel(),
-            )
-            .expect("a raced retirement preserves the existing no-op admission behavior");
-        assert!(completion.is_none());
-        assert!(!route.is_active());
-        assert!(
-            progress_rx.try_recv().is_err(),
-            "cancelled occurrence transfers no actor item"
-        );
-        assert_eq!(handle.network_actor_progress_budget.retained(), 0);
-    }
-
-    #[test]
-    fn reply_wrapper_exposes_delivery_active_unwritable_no_ownership() {
-        let (handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let tenure = test_reply_tenure(&handle.reply_route_owner, delivery_peer, 39, 17);
-        let route = NetworkReplyRoute::new(semantic_target.clone(), Arc::clone(&tenure), 17);
-        tenure.mark_draining();
-
-        assert_eq!(
-            handle
-                .post_reply_recoverable(
-                    Post {
-                        data: DeferredProgressMsg::Lane(11),
-                        peer_id: semantic_target,
-                        priority: Priority::High,
-                    },
-                    &route,
-                    None,
-                )
-                .expect("draining reply writer is an explicit no-ownership outcome"),
-            NetworkReplyAdmissionOutcome::ReplyWriterUnavailable,
-        );
-        assert!(route.is_active());
-        assert!(!route.is_reply_writable());
-        assert!(progress_rx.try_recv().is_err());
-        assert_eq!(handle.network_actor_progress_budget.retained(), 0);
-    }
-
-    #[test]
-    fn retired_reply_tenure_closes_flush_ack_without_false_completion() {
-        let (handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let tenure = test_reply_tenure(&handle.reply_route_owner, delivery_peer, 37, 15);
-        let route = NetworkReplyRoute::new(semantic_target.clone(), Arc::clone(&tenure), 15);
-        let mut completion = handle
-            .post_reply_recoverable_with_flush_ack(
-                Post {
-                    data: DeferredProgressMsg::Lane(9),
-                    peer_id: semantic_target,
-                    priority: Priority::High,
-                },
-                &route,
-                None,
-            )
-            .expect("live reply route admits one actor item")
-            .expect("new actor admission returns one completion");
-        let admitted = progress_rx.try_recv().expect("reply actor item");
-        let mut pending = ReliableActorPending::new(1);
-        pending.push_back(admitted);
-
-        tenure.cancel();
-        assert_eq!(pending.release_cancelled_targets(), 1);
-        assert_eq!(pending.len(), 0);
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Closed);
-        assert_ne!(completion.poll(), NetworkReplyFlushAckStatus::Flushed);
-    }
-
-    #[test]
-    fn reply_flush_test_fixture_distinguishes_success_timeout_and_close() {
-        let (mut flushed_control, mut flushed) = NetworkReplyFlushAckTestFixture::new();
-        let flushed_identity = flushed.identity().clone();
-        assert_eq!(flushed.poll(), NetworkReplyFlushAckStatus::Pending);
-        assert!(flushed_control.flush());
-        assert!(!flushed_control.flush());
-        assert_eq!(flushed.poll(), NetworkReplyFlushAckStatus::Flushed);
-        assert_eq!(flushed.poll(), NetworkReplyFlushAckStatus::Flushed);
-        assert!(
-            flushed_identity.same_delivery_occurrence(flushed.identity()),
-            "terminal polling must not mutate the immutable completion identity"
-        );
-
-        let (mut closed_control, mut closed) = NetworkReplyFlushAckTestFixture::new();
-        let closed_identity = closed.identity().clone();
-        assert_eq!(closed.poll(), NetworkReplyFlushAckStatus::Pending);
-        assert!(closed_control.close());
-        assert!(!closed_control.close());
-        assert_eq!(closed.poll(), NetworkReplyFlushAckStatus::Closed);
-        assert_eq!(closed.poll(), NetworkReplyFlushAckStatus::Closed);
-        assert!(closed_identity.same_delivery_occurrence(closed.identity()));
-
-        let (mut timeout_control, mut timed_out) = NetworkReplyFlushAckTestFixture::new();
-        let timeout_identity = timed_out.identity().clone();
-        assert_eq!(timed_out.poll(), NetworkReplyFlushAckStatus::Pending);
-        assert!(timeout_control.timeout());
-        assert!(!timeout_control.timeout());
-        assert_eq!(timed_out.poll(), NetworkReplyFlushAckStatus::TimedOut);
-        assert_eq!(timed_out.poll(), NetworkReplyFlushAckStatus::TimedOut);
-        assert!(timeout_identity.same_delivery_occurrence(timed_out.identity()));
-    }
-
-    #[test]
-    fn reply_flush_test_fixture_binds_exact_canonical_post_and_opaque_actor() {
-        let authenticated_source = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let mut routes = NetworkReplyRouteTestFixture::new(authenticated_source.clone());
-        let route = routes.mint(semantic_target.clone());
-        let post = Post {
-            data: DeferredProgressMsg::Lane(91),
-            peer_id: semantic_target,
-            priority: Priority::Low,
-        };
-        let (mut first_control, first) = NetworkReplyFlushAckTestFixture::for_reply(&post, &route);
-        let (mut second_control, second) =
-            NetworkReplyFlushAckTestFixture::for_reply(&post, &route);
-
-        assert!(first.identity().is_bound_to_canonical_reply(&post));
-        assert!(first.identity().is_bound_to_delivery(&route));
-        assert!(first.identity().is_authenticated_via(&authenticated_source));
-        assert!(first.identity().ticket_rank() >= 1);
-        assert_eq!(first.identity().reply_writer_timeout_attempt(), 0);
-        assert_eq!(
-            first.identity().ticket_stream_wire_bytes(),
-            ncore::encoded_payload_len(&post.data)
-                .expect("test reply payload must have a canonical Norito encoding")
-                .max(1)
-        );
-        assert!(
-            !first.identity().same_ticket_identity(second.identity()),
-            "separate synthetic actors cannot alias an opaque ticket"
-        );
-        assert!(first_control.flush());
-        assert!(second_control.close());
-    }
-
-    #[test]
-    fn reply_flush_identity_requires_and_exposes_timeout_attempt() {
-        let authenticated_source = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let mut routes = NetworkReplyRouteTestFixture::new(authenticated_source);
-        let route = routes.mint(semantic_target.clone());
-        let post = Post {
-            data: DeferredProgressMsg::Lane(92),
-            peer_id: semantic_target,
-            priority: Priority::High,
-        };
-        let (_control, completion) =
-            NetworkReplyFlushAckTestFixture::for_reply_at_attempt(&post, &route, 7);
-        assert_eq!(completion.identity().reply_writer_timeout_attempt(), 7);
-
-        let mut missing_attempt_ticket = completion.identity().ticket.clone();
-        missing_attempt_ticket.shape.reply_writer_timeout_attempt = None;
-        assert!(
-            NetworkReplyFlushIdentity::from_admitted_ticket(missing_attempt_ticket).is_none(),
-            "reply flush identity construction must reject a missing timeout generation"
-        );
-
-        let mut broadcast_ticket = completion.identity().ticket.clone();
-        broadcast_ticket.shape.broadcast = true;
-        assert!(
-            NetworkReplyFlushIdentity::from_admitted_ticket(broadcast_ticket).is_none(),
-            "reply flush identity construction must reject a broadcast-shaped ticket"
-        );
-
-        let mut wrong_authority_ticket = completion.identity().ticket.clone();
-        wrong_authority_ticket.shape.authority = Some(ProgressAuthorityIdentity::Reply(
-            completion
-                .identity()
-                .connection_tenure_ordinal()
-                .wrapping_add(1),
-        ));
-        assert!(
-            NetworkReplyFlushIdentity::from_admitted_ticket(wrong_authority_ticket).is_none(),
-            "reply flush identity construction must reject the wrong shape authority"
-        );
-
-        let mut wrong_source_ticket = completion.identity().ticket.clone();
-        wrong_source_ticket.source.target =
-            Some(PeerId::from(KeyPair::random().public_key().clone()));
-        assert!(
-            NetworkReplyFlushIdentity::from_admitted_ticket(wrong_source_ticket).is_none(),
-            "reply flush identity construction must reject the wrong authenticated source"
-        );
-    }
-
-    #[test]
-    fn reply_admission_rejects_retargeting_foreign_handles_and_wrong_tickets() {
-        let (handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        let (
-            foreign_handle,
-            _foreign_safety_rx,
-            _foreign_progress_rx,
-            _foreign_high_rx,
-            _foreign_low_rx,
-        ) = handle_with_network_receivers::<DeferredProgressMsg>();
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let origin_a = PeerId::from(KeyPair::random().public_key().clone());
-        let origin_b = PeerId::from(KeyPair::random().public_key().clone());
-        let tenure = test_reply_tenure(&handle.reply_route_owner, delivery_peer.clone(), 40, 20);
-        let route_a = NetworkReplyRoute::new(origin_a.clone(), Arc::clone(&tenure), 20);
-        let route_b = NetworkReplyRoute::new(origin_b.clone(), tenure, 21);
-        let equal_ordinal_different_tenure_b = NetworkReplyRoute::new(
-            origin_b.clone(),
-            test_reply_tenure(&handle.reply_route_owner, delivery_peer.clone(), 42, 20),
-            22,
-        );
-        let reconnected_b = NetworkReplyRoute::new(
-            origin_b.clone(),
-            test_reply_tenure(&handle.reply_route_owner, delivery_peer, 41, 21),
-            23,
-        );
-        let post = |peer_id, marker| Post {
-            data: DeferredProgressMsg::Lane(marker),
-            peer_id,
-            priority: Priority::High,
-        };
-
-        assert!(matches!(
-            handle.post_reply_recoverable(post(origin_b.clone(), 0), &route_a, None),
-            Err(NetworkActorAdmissionError::Rejected {
-                reason: NetworkActorAdmissionRejection::InvalidTicket,
-                ..
-            })
-        ));
-        assert!(matches!(
-            foreign_handle.post_reply_recoverable(post(origin_a.clone(), 1), &route_a, None),
-            Err(NetworkActorAdmissionError::Rejected {
-                reason: NetworkActorAdmissionRejection::InvalidTicket,
-                ..
-            })
-        ));
-
-        handle
-            .post_reply_recoverable(post(origin_a, 2), &route_a, None)
-            .expect("first relayed origin owns the authenticated source lane");
-        let ticket = match handle.post_reply_recoverable(post(origin_b.clone(), 3), &route_b, None)
-        {
-            Err(NetworkActorAdmissionError::Backpressured {
-                ticket: Some(ticket),
-                rank: 1,
-                ..
-            }) => ticket,
-            other => panic!("second origin behind one hub must wait at rank one: {other:?}"),
-        };
-        assert_eq!(route_a.source_key(), route_b.source_key());
-        assert!(matches!(
-            handle.post_reply_recoverable(
-                post(origin_b.clone(), 3),
-                &equal_ordinal_different_tenure_b,
-                Some(ticket),
-            ),
-            Err(NetworkActorAdmissionError::Rejected {
-                reason: NetworkActorAdmissionRejection::InvalidTicket,
-                ..
-            })
-        ));
-
-        let reconnect_ticket =
-            match handle.post_reply_recoverable(post(origin_b.clone(), 3), &route_b, None) {
-                Err(NetworkActorAdmissionError::Backpressured {
-                    ticket: Some(ticket),
-                    rank: 1,
-                    ..
-                }) => ticket,
-                other => panic!("same source must regain rank one after collision: {other:?}"),
-            };
-        assert!(matches!(
-            handle.post_reply_recoverable(
-                post(origin_b.clone(), 3),
-                &reconnected_b,
-                Some(reconnect_ticket),
-            ),
-            Err(NetworkActorAdmissionError::Rejected {
-                reason: NetworkActorAdmissionRejection::InvalidTicket,
-                ..
-            })
-        ));
-
-        let request_ticket =
-            match handle.post_reply_recoverable(post(origin_b.clone(), 4), &route_b, None) {
-                Err(NetworkActorAdmissionError::Backpressured {
-                    ticket: Some(ticket),
-                    rank: 1,
-                    ..
-                }) => ticket,
-                other => panic!("same source remains fairly queued: {other:?}"),
-            };
-        assert!(matches!(
-            handle.post_reply_recoverable(post(origin_b, 5), &route_b, Some(request_ticket)),
-            Err(NetworkActorAdmissionError::Rejected {
-                reason: NetworkActorAdmissionRejection::InvalidTicket,
-                ..
-            })
-        ));
-        drop(
-            progress_rx
-                .try_recv()
-                .expect("first reply remains actor-owned"),
-        );
-    }
-
-    #[test]
-    fn subscribe_with_filter_returns_error_when_closed() {
-        let handle = NetworkBaseHandle::<DummyMsg, ChaCha20Poly1305>::closed_for_tests();
-        let (tx, _rx) = mpsc::channel(1);
-        assert!(
-            handle
-                .subscribe_to_peers_messages_with_filter(tx, SubscriberFilter::All)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn runtime_from_handshake_accepts_signed_ticket_with_configured_key() {
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44).expect("keygen");
-        let mut handshake = ActualSoranetHandshake::default();
-        handshake.pow.required = true;
-        handshake.pow.difficulty = 1;
-        handshake.pow.puzzle = None;
-        handshake.pow.signed_ticket_public_key = Some(keypair.public_key().to_vec());
-
-        let config = runtime_from_handshake(handshake).expect("runtime");
-
-        let mut rng = StdRng::seed_from_u64(7);
-        let transcript = iroha_crypto::soranet::pow::derive_admission_transcript(
-            b"network-runtime-test-client-hello",
-        );
-        let minted = config
-            .mint_challenge_ticket(&transcript, &mut rng)
-            .expect("mint ticket")
-            .expect("ticket bytes");
-        let ticket_bytes = minted.ticket.expect("ticket bytes present");
-        let ticket =
-            iroha_crypto::soranet::pow::Ticket::parse(&ticket_bytes).expect("parse minted ticket");
-
-        let signed = iroha_crypto::soranet::pow::SignedTicket::sign(
-            ticket,
-            &iroha_crypto::soranet::handshake::DEFAULT_DESCRIPTOR_COMMIT,
-            &transcript,
-            keypair.secret_key(),
-        )
-        .expect("sign ticket");
-
-        let admission = config
-            .verify_challenge_ticket(&signed.encode(), &transcript)
-            .expect("verify signed ticket")
-            .expect("admission");
-        assert_eq!(admission.pow.difficulty(), 1);
-    }
-
-    fn default_accept_params() -> AcceptThrottleParams {
-        AcceptThrottleParams::new(
-            None,
-            None,
-            iroha_config::parameters::defaults::network::ACCEPT_PREFIX_V4_BITS,
-            iroha_config::parameters::defaults::network::ACCEPT_PREFIX_V6_BITS,
-            None,
-            None,
-            iroha_config::parameters::defaults::network::MAX_ACCEPT_BUCKETS.get(),
-            iroha_config::parameters::defaults::network::ACCEPT_BUCKET_IDLE,
-        )
-    }
-
-    fn accept_params_with(
-        max_buckets: usize,
-        bucket_idle: Duration,
-        prefix_rate: Option<f64>,
-        ip_rate: Option<f64>,
-    ) -> AcceptThrottleParams {
-        AcceptThrottleParams::new(
-            prefix_rate,
-            None,
-            iroha_config::parameters::defaults::network::ACCEPT_PREFIX_V4_BITS,
-            iroha_config::parameters::defaults::network::ACCEPT_PREFIX_V6_BITS,
-            ip_rate,
-            None,
-            max_buckets,
-            bucket_idle,
-        )
-    }
-
-    fn enter_test_runtime() -> Option<tokio::runtime::EnterGuard<'static>> {
-        static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-        if tokio::runtime::Handle::try_current().is_ok() {
-            return None;
-        }
-        let rt = RUNTIME.get_or_init(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_io()
-                .enable_time()
-                .build()
-                .expect("test runtime should build")
-        });
-        Some(rt.enter())
-    }
-
-    fn trust_gossip_test_guard() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .expect("trust gossip test lock poisoned")
-    }
-
-    fn queue_depth_test_guard() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .expect("queue depth test lock poisoned")
-    }
-
-    fn deferred_send_test_guard() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .expect("deferred send test lock poisoned")
-    }
-
-    fn dummy_relay_frame(
-        origin: PeerId,
-        target: &PeerId,
-        priority: Priority,
-    ) -> WireMessage<DummyMsg> {
-        relay_frame(origin, target, priority, DummyMsg)
-    }
-
-    fn relay_frame<T: Pload>(
-        origin: PeerId,
-        target: &PeerId,
-        priority: Priority,
-        payload: T,
-    ) -> WireMessage<T> {
-        RelayMessage::new(
-            origin,
-            RelayTarget::Direct(target.clone()),
-            DEFAULT_RELAY_TTL,
-            priority,
-            payload,
-        )
-    }
-
-    fn insert_ref_peer<T: Pload>(
-        network: &mut NetworkBase<T, ChaCha20Poly1305>,
-        peer_id: PeerId,
-        peer_addr: SocketAddr,
-        conn_id: ConnectionId,
-        handle: PeerHandle<WireMessage<T>>,
-        trust_gossip: bool,
-    ) {
-        network.peers.insert(
-            peer_id,
-            RefPeer {
-                handle,
-                conn_id,
-                p2p_addr: peer_addr,
-                disambiguator: 0,
-                relay_role: RelayRole::Disabled,
-                trust_gossip,
-            },
-        );
-    }
-
-    fn insert_dummy_ref_peer(
-        network: &mut NetworkBase<DummyMsg, ChaCha20Poly1305>,
-        peer_id: PeerId,
-        peer_addr: SocketAddr,
-        conn_id: ConnectionId,
-        handle: PeerHandle<WireMessage<DummyMsg>>,
-    ) {
-        insert_ref_peer(network, peer_id, peer_addr, conn_id, handle, true);
-    }
-
-    fn test_reply_tenure(
-        owner: &Arc<()>,
-        delivery_peer: PeerId,
-        connection_id: ConnectionId,
-        connection_ordinal: u128,
-    ) -> Arc<ReliableReplyRouteTenure> {
-        Arc::new(ReliableReplyRouteTenure {
-            owner: Arc::clone(owner),
-            _source_credits: crate::peer::message::AuthenticatedSourceCredits::new(1),
-            delivery_peer,
-            connection_id,
-            connection_ordinal,
-            source_capacity: 8,
-            delivery_active: AtomicBool::new(true),
-            reply_writable: AtomicBool::new(true),
-            delivery_drain: InboundDeliveryDrain::completed_for_test(),
-            termination_seen: AtomicBool::new(false),
-        })
-    }
-
-    fn replace_test_authenticated_source_geometry(
-        network: &mut NetworkBase<DummyMsg, ChaCha20Poly1305>,
-        max_sources: usize,
-        protected_sources: Option<HashSet<PeerId>>,
-    ) {
-        let geometry = crate::peer::AuthenticatedSourceGeometry::new(max_sources);
-        network.inbound_frame_byte_budgets =
-            crate::peer::InboundFrameByteBudgets::new_with_source_geometry(
-                4,
-                4,
-                4,
-                geometry.clone(),
-            )
-            .expect("test inbound source geometry");
-        network.outbound_post_byte_budgets =
-            crate::peer::OutboundPostByteBudgets::new_with_source_geometry(4, 4, 4, geometry)
-                .expect("test outbound source geometry");
-        network.max_total_connections = Some(max_sources);
-        if let Some(protected_sources) = protected_sources {
-            assert!(
-                network
-                    .inbound_frame_byte_budgets
-                    .install_protected_sources(protected_sources)
-            );
-        }
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn bare_network() -> Option<NetworkBase<DummyMsg, ChaCha20Poly1305>> {
-        bare_network_with::<DummyMsg>()
-    }
-
-    fn bare_network_with<T: Pload + message::ClassifyTopic>()
-    -> Option<NetworkBase<T, ChaCha20Poly1305>> {
-        let _guard = enter_test_runtime();
-        let key_pair = KeyPair::random();
-        let std_listener = match std::net::TcpListener::bind("127.0.0.1:0") {
-            Ok(listener) => listener,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return None,
-            Err(e) => panic!("listener bind failed: {e:?}"),
-        };
-        let listen_addr_std = std_listener.local_addr().unwrap();
-        let listener_clone = std_listener.try_clone().unwrap();
-        listener_clone.set_nonblocking(true).unwrap();
-        let listener = match TcpListener::from_std(listener_clone) {
-            Ok(listener) => listener,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return None,
-            Err(e) => panic!("tcp listener from_std failed: {e:?}"),
-        };
-
-        let (_subscribe_tx, subscribe_rx) = mpsc::channel::<Subscriber<T>>(1);
-        let (_update_topology_tx, update_topology_rx) = control_update_channel();
-        let (_update_peers_tx, update_peers_rx) = control_update_channel();
-        let (_update_trusted_tx, update_trusted_peers_receiver) = control_update_channel();
-        let (_update_acl_tx, update_acl_rx) = control_update_channel();
-        let (_update_handshake_tx, update_handshake_rx) = control_update_channel();
-        let (_update_consensus_caps_tx, update_consensus_caps_receiver) =
-            consensus_caps_update_channel();
-        let (peer_message_hi_tx, peer_message_hi_rx) =
-            mpsc::channel::<PeerMessage<WireMessage<T>>>(1);
-        let (peer_message_lo_tx, peer_message_lo_rx) =
-            mpsc::channel::<PeerMessage<WireMessage<T>>>(1);
-        let (service_message_tx, service_message_rx) =
-            mpsc::channel::<ServiceMessage<WireMessage<T>>>(4);
-        let (_network_hi_tx, network_message_high_rx) = net_channel::channel_with_capacity(1);
-        let (_network_lo_tx, network_message_low_rx) = net_channel::channel_with_capacity(1);
-        let (online_peers_tx, _online_peers_rx) = watch::channel(HashSet::new());
-        let (online_peer_capabilities_tx, _online_peer_capabilities_rx) =
-            watch::channel(HashMap::new());
-        let (_update_peer_capabilities_tx, update_peer_capabilities_receiver) =
-            control_update_channel();
-
-        let soranet = Arc::new(SoranetHandshakeConfig::defaults());
-
-        Some(NetworkBase {
-            listen_addr: listen_addr_std.into(),
-            listener_tasks: Vec::new(),
-            peer_tasks: Vec::new(),
-            public_address: listen_addr_std.into(),
-            relay_role: RelayRole::Disabled,
-            relay_mode: iroha_config::parameters::actual::RelayMode::Disabled,
-            relay_hub_addresses: Vec::new(),
-            relay_hub_peer: None,
-            relay_trusted_peers: HashSet::new(),
-            relay_ttl: DEFAULT_RELAY_TTL,
-            trust_gossip_config: true,
-            trust_gossip: true,
-            self_id: PeerId::from(key_pair.public_key().clone()),
-            address_book: HashMap::new(),
-            peer_reputations: PeerReputationBook::default(),
-            soranet_handshake: soranet,
-            peers: HashMap::new(),
-            connecting_peers: HashMap::new(),
-            outbound_connections: HashSet::new(),
-            listener,
-            key_pair,
-            subscribers_to_peers_messages: Vec::new(),
-            unrouted_reliable_deliveries: VecDeque::new(),
-            subscribe_to_peers_messages_receiver: subscribe_rx,
-            online_peers_sender: online_peers_tx,
-            online_peer_capabilities_sender: online_peer_capabilities_tx,
-            reliable_broadcast_topology: Arc::new(Mutex::new(ReliableProgressTopology::empty())),
-            reliable_direct_topology: Arc::new(Mutex::new(ReliableProgressTopology::empty())),
-            reply_route_owner: Arc::new(()),
-            reply_route_tenures: HashMap::new(),
-            next_reply_connection_ordinal: 0,
-            next_reply_delivery_ordinal: 0,
-            pending_reply_source_authority: PendingReplySourceAuthority::default(),
-            pending_configured_hub_source: None,
-            network_actor_progress_budget: test_network_actor_progress_budget(),
-            update_topology_receiver: update_topology_rx,
-            update_peers_receiver: update_peers_rx,
-            update_peer_capabilities_receiver,
-            update_trusted_peers_receiver,
-            update_acl_receiver: update_acl_rx,
-            update_handshake_receiver: update_handshake_rx,
-            update_consensus_caps_receiver,
-            network_message_high_receiver: network_message_high_rx,
-            network_message_safety_receiver: super::net_channel::channel_with_capacity(1).1,
-            network_message_progress_receiver: super::net_channel::channel_with_capacity(1).1,
-            network_message_low_receiver: network_message_low_rx,
-            peer_message_high_receiver: peer_message_hi_rx,
-            peer_message_safety_receiver: mpsc::channel(1).1,
-            peer_message_low_receiver: peer_message_lo_rx,
-            peer_message_high_sender: peer_message_hi_tx,
-            peer_message_safety_sender: mpsc::channel(1).0,
-            peer_message_low_sender: peer_message_lo_tx,
-            service_message_receiver: service_message_rx,
-            service_message_sender: service_message_tx,
-            current_conn_id: 0,
-            requested_topology: HashSet::new(),
-            current_topology: HashSet::new(),
-            current_peers_addresses: Vec::new(),
-            chain_id: ChainId::from("test-chain"),
-            consensus_caps: None,
-            consensus_reconnect_generation: ReconnectGeneration::default(),
-            confidential_caps: None,
-            crypto_caps: None,
-            peer_capabilities: HashMap::new(),
-            post_queue_cap: 4,
-            outbound_frame_queue_limits: OutboundFrameQueueLimits::default(),
-            outbound_post_byte_budgets: OutboundPostByteBudgets::default(),
-            inbound_frame_byte_budgets: crate::peer::InboundFrameByteBudgets::default(),
-            inbound_dispatch_byte_budgets: crate::peer::InboundDispatchByteBudgets::default(),
-            authenticated_source_credit_capacity: 1,
-            debug_packet_loss_outbound_percent: 0,
-            debug_packet_loss_outbound_counter: 0,
-            debug_packet_loss_inbound_percent: 0,
-            debug_packet_loss_inbound_counter: 0,
-            dns_refresh_interval: None,
-            dns_refresh_ttl: None,
-            dns_last_refresh: HashMap::new(),
-            topology_update_interval:
-                iroha_config::parameters::defaults::network::PEER_GOSSIP_PERIOD,
-            dns_pending_refresh: HashSet::new(),
-            idle_timeout: Duration::from_millis(50),
-            reply_writer_flush_timeout:
-                iroha_config::parameters::defaults::network::REPLY_WRITER_FLUSH_TIMEOUT,
-            dial_timeout: iroha_config::parameters::defaults::network::DIAL_TIMEOUT,
-            tcp_nodelay: true,
-            tcp_keepalive: None,
-            connect_startup_delay_until: tokio::time::Instant::now(),
-            quic_enabled: false,
-            quic_datagrams_enabled: false,
-            quic_datagram_max_payload_bytes: 0,
-            quic_dialer: None,
-            local_scion_supported: false,
-            tls_enabled: false,
-            tls_fallback_to_plain: false,
-            prefer_ws_fallback: false,
-            proxy_policy: crate::transport::ProxyPolicy::disabled(),
-            proxy_tls_verify: true,
-            proxy_tls_pinned_cert_der: None,
-            allowlist_only: false,
-            allow_keys: HashSet::new(),
-            deny_keys: HashSet::new(),
-            allow_nets: Vec::new(),
-            deny_nets: Vec::new(),
-            retry_backoff: HashMap::new(),
-            pending_connects: Vec::new(),
-            deferred_send_queue: DeferredPeerFrameQueue::new(
-                iroha_config::parameters::defaults::network::DEFERRED_SEND_MAX_PER_PEER,
-                iroha_config::parameters::defaults::network::DEFERRED_SEND_MAX_BYTES_PER_PEER,
-                Duration::from_millis(
-                    iroha_config::parameters::defaults::network::DEFERRED_SEND_TTL_MS,
-                ),
-            ),
-            happy_eyeballs_stagger: Duration::from_millis(10),
-            addr_ipv6_first: false,
-            last_active: HashMap::new(),
-            incoming_pending: HashSet::new(),
-            incoming_active: HashSet::new(),
-            terminating_connections: HashSet::new(),
-            max_incoming: None,
-            max_total_connections: None,
-            accept_params: AcceptThrottleParams::new(
-                None,
-                None,
-                iroha_config::parameters::defaults::network::ACCEPT_PREFIX_V4_BITS,
-                iroha_config::parameters::defaults::network::ACCEPT_PREFIX_V6_BITS,
-                None,
-                None,
-                iroha_config::parameters::defaults::network::MAX_ACCEPT_BUCKETS.get(),
-                iroha_config::parameters::defaults::network::ACCEPT_BUCKET_IDLE,
-            ),
-            accept_prefix_buckets: HashMap::new(),
-            accept_ip_buckets: HashMap::new(),
-            sampler_high_queue_warn: LogSampler::new(),
-            sampler_low_queue_warn: LogSampler::new(),
-            sampler_accept_err: LogSampler::new(),
-            low_rate_per_sec: None,
-            low_burst: None,
-            low_buckets: HashMap::new(),
-            low_bytes_per_sec: None,
-            low_bytes_burst: None,
-            low_bytes_buckets: HashMap::new(),
-            max_frame_bytes: 1024,
-            cap_consensus: 1024,
-            cap_control: 1024,
-            cap_block_sync: 1024,
-            cap_tx_gossip: 1024,
-            cap_peer_gossip: 1024,
-            cap_health: 1024,
-            cap_other: 1024,
-            disconnect_on_post_overflow: false,
-            _encryptor: core::marker::PhantomData,
-        })
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn safety_flood_cannot_starve_service_work_or_shutdown() {
-        let Some(mut network) = bare_network_with::<SafetyMsg>() else {
-            return;
-        };
-        let (subscriber_tx, subscriber_rx) = mpsc::channel(1);
-        network.subscribe_to_peers_messages_receiver = subscriber_rx;
-        let (high_tx, high_rx) = net_channel::channel_with_capacity(1);
-        network.network_message_high_receiver = high_rx;
-        let (low_tx, low_rx) = net_channel::channel_with_capacity(1);
-        network.network_message_low_receiver = low_rx;
-        let (safety_tx, safety_rx) = net_channel::channel_with_capacity(128);
-        network.network_message_safety_receiver = safety_rx;
-        let service_tx = network.service_message_sender.clone();
-        // This white-box stress bypasses source admission to keep the safety
-        // receiver continuously ready. Use a direct target because reliable
-        // broadcasts may enter the actor only after targetized admission has
-        // attached its exact topology-membership source.
-        let flood_target = PeerId::from(KeyPair::random().public_key().clone());
-        for _ in 0..128 {
-            safety_tx
-                .try_send(admitted_test_network_message(NetworkMessage::Post(Post {
-                    data: SafetyMsg(0),
-                    peer_id: flood_target.clone(),
-                    priority: Priority::High,
-                })))
-                .expect("safety flood prefill should fit");
-        }
-
-        let shutdown = ShutdownSignal::new();
-        let actor = tokio::spawn(network.run(shutdown.clone()));
-        let flood_tx = safety_tx.clone();
-        let flood_target = flood_target.clone();
-        let flood = tokio::spawn(async move {
-            loop {
-                if flood_tx
-                    .send(admitted_test_network_message(NetworkMessage::Post(Post {
-                        data: SafetyMsg(0),
-                        peer_id: flood_target.clone(),
-                        priority: Priority::High,
-                    })))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        service_tx
-            .send(ServiceMessage::InboundAsk {
-                conn_id: 900,
-                remote_addr: "127.0.0.1:39000".parse().expect("valid loopback address"),
-                reply: reply_tx,
-            })
-            .await
-            .expect("service work should enter its bounded queue");
-
-        assert!(
-            tokio::time::timeout(Duration::from_secs(1), reply_rx)
-                .await
-                .expect("safety flood must not starve service work")
-                .expect("network actor must answer inbound admission"),
-            "loopback admission should be allowed by the default test policy"
-        );
-        shutdown.send();
-        tokio::time::timeout(Duration::from_secs(1), actor)
-            .await
-            .expect("safety flood must not starve shutdown")
-            .expect("network actor must exit cleanly");
-        flood
-            .await
-            .expect("flood task must exit after actor shutdown");
-        drop((subscriber_tx, high_tx, low_tx, safety_tx));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn continuously_ready_topology_updates_do_not_starve_shutdown() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        let (subscriber_guard, subscriber_receiver) = mpsc::channel(1);
-        network.subscribe_to_peers_messages_receiver = subscriber_receiver;
-        let (network_high_guard, network_high_receiver) = net_channel::channel_with_capacity(1);
-        network.network_message_high_receiver = network_high_receiver;
-        let (network_low_guard, network_low_receiver) = net_channel::channel_with_capacity(1);
-        network.network_message_low_receiver = network_low_receiver;
-        let (topology_sender, topology_receiver) = control_update_channel();
-        network.update_topology_receiver = topology_receiver;
-
-        let shutdown = ShutdownSignal::new();
-        let mut actor = tokio::spawn(network.run(shutdown.clone()));
-        let flooding = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let flood_flag = Arc::clone(&flooding);
-        let (started_sender, started_receiver) = tokio::sync::oneshot::channel();
-        let flood = std::thread::spawn(move || {
-            send_control_update(
-                &topology_sender,
-                "topology",
-                message::UpdateTopology(HashSet::new()),
-            );
-            let _ = started_sender.send(());
-            while flood_flag.load(Ordering::Acquire) {
-                send_control_update(
-                    &topology_sender,
-                    "topology",
-                    message::UpdateTopology(HashSet::new()),
-                );
-            }
-        });
-        tokio::time::timeout(Duration::from_secs(1), started_receiver)
-            .await
-            .expect("topology flood must start")
-            .expect("topology flood task must stay alive");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(
-            !actor.is_finished(),
-            "network actor exited before shutdown was requested"
-        );
-
-        shutdown.send();
-        let stopped_while_flooding = tokio::time::timeout(Duration::from_secs(5), &mut actor).await;
-        flooding.store(false, Ordering::Release);
-        flood.join().expect("topology flood thread must not panic");
-        drop(subscriber_guard);
-        drop(network_high_guard);
-        drop(network_low_guard);
-
-        if let Ok(actor_result) = stopped_while_flooding {
-            actor_result.expect("network actor must not panic");
-        } else {
-            tokio::time::timeout(Duration::from_secs(1), actor)
-                .await
-                .expect("network actor must stop after the flood ends")
-                .expect("network actor must not panic");
-            panic!("a continuously ready topology slot starved network shutdown");
-        }
-    }
-
-    #[test]
-    fn service_messages_are_pre_drained_ahead_of_saturated_high_queue() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        let (high_sender, high_receiver) =
-            net_channel::channel_with_capacity(NETWORK_HIGH_ACTOR_DRAIN_SATURATED);
-        network.network_message_high_receiver = high_receiver;
-        for _ in 0..NETWORK_HIGH_ACTOR_DRAIN_SATURATED {
-            high_sender
-                .try_send(admitted_test_network_message(NetworkMessage::Broadcast(
-                    Broadcast {
-                        data: DummyMsg,
-                        priority: Priority::High,
-                    },
-                )))
-                .expect("high-priority saturation fixture must fit its queue");
-        }
-
-        let conn_id = 42;
-        let (reply_sender, mut reply_receiver) = tokio::sync::oneshot::channel();
-        network
-            .service_message_sender
-            .try_send(ServiceMessage::InboundAsk {
-                conn_id,
-                remote_addr: "127.0.0.1:12345".parse().expect("valid test address"),
-                reply: reply_sender,
-            })
-            .expect("service fixture must fit its queue");
-
-        assert_eq!(network.drain_service_messages(SERVICE_MESSAGE_BUDGET), 1);
-        assert!(
-            reply_receiver
-                .try_recv()
-                .expect("admission reply must be produced before bulk work")
-        );
-        assert!(network.incoming_pending.contains(&conn_id));
-        assert_eq!(
-            network.network_message_high_receiver.len(),
-            NETWORK_HIGH_ACTOR_DRAIN_SATURATED,
-            "service pre-drain must run before any saturated high-queue batch"
-        );
-    }
-
-    #[test]
-    fn authenticated_rejection_releases_pending_connection_capacity() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        let conn_id = 73;
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:12073),
-            KeyPair::random().public_key().clone(),
-        );
-        network.max_total_connections = Some(1);
-        network.incoming_pending.insert(conn_id);
-        assert!(
-            network.exceeds_caps(),
-            "pending handshake must consume the cap"
-        );
-
-        network.peer_terminated(Terminated {
-            peer: Some(peer),
-            conn_id,
-        });
-
-        assert!(
-            !network.incoming_pending.contains(&conn_id),
-            "an authenticated connection rejected before activation must not leak its pending slot"
-        );
-        assert!(
-            !network.exceeds_caps(),
-            "the released pending slot must be available to a later connection"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn duplicate_configured_termination_does_not_advance_backoff_or_metrics() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:12093),
-            KeyPair::random().public_key().clone(),
-        );
-        let conn_id = 93;
-        network
-            .current_peers_addresses
-            .push((peer.id().clone(), peer.address().clone()));
-        let delivery_drain = Arc::new(InboundDeliveryDrain::new());
-        let tenure = Arc::new(ReliableReplyRouteTenure {
-            owner: Arc::clone(&network.reply_route_owner),
-            _source_credits: crate::peer::message::AuthenticatedSourceCredits::new(1),
-            delivery_peer: peer.id().clone(),
-            connection_id: conn_id,
-            connection_ordinal: 0,
-            source_capacity: 8,
-            delivery_active: AtomicBool::new(true),
-            reply_writable: AtomicBool::new(true),
-            delivery_drain: Arc::clone(&delivery_drain),
-            termination_seen: AtomicBool::new(false),
-        });
-        network
-            .reply_route_tenures
-            .insert(conn_id, Arc::clone(&tenure));
-
-        network.peer_terminated(Terminated {
-            peer: Some(peer.clone()),
-            conn_id,
-        });
-        assert!(tenure.termination_seen.load(Ordering::Acquire));
-        let key = peer.address().to_string();
-        let first_schedule = network
-            .retry_backoff
-            .get(peer.id())
-            .and_then(|by_address| by_address.get(&key))
-            .cloned()
-            .expect("configured dial target receives one reconnect schedule");
-
-        network.peer_terminated(Terminated {
-            peer: Some(peer.clone()),
-            conn_id,
-        });
-        let after_duplicate = network
-            .retry_backoff
-            .get(peer.id())
-            .and_then(|by_address| by_address.get(&key))
-            .cloned()
-            .expect("the original reconnect schedule remains installed");
-        assert_eq!(
-            after_duplicate, first_schedule,
-            "a duplicate configured-target notice must not invoke the scheduler again; that same scheduler call owns both backoff advancement and metrics"
-        );
-        assert!(
-            network.reply_route_tenures.contains_key(&conn_id),
-            "duplicate rejection is exercised while receiver ownership keeps the terminated tenure present"
-        );
-
-        delivery_drain.close_producer();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                if network.drain_service_messages(SERVICE_MESSAGE_BUDGET) > 0 {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("producer close must release the synthetic draining tenure");
-        assert!(!network.reply_route_tenures.contains_key(&conn_id));
-    }
-
-    #[test]
-    fn cancelled_inbound_ask_reply_rolls_back_the_reserved_slot() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        let conn_id = 731;
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        drop(receiver);
-
-        network.handle_service_message(ServiceMessage::InboundAsk {
-            conn_id,
-            remote_addr: "127.0.0.1:12731".parse().expect("remote address"),
-            reply,
-        });
-
-        assert!(
-            !network.incoming_pending.contains(&conn_id),
-            "a requester cancelled at the admission boundary must not leak capacity"
-        );
-    }
-
-    #[test]
-    fn stale_inbound_cancellation_is_idempotent_and_never_deaccounts_active_state() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        let active_conn_id = 732;
-        network.incoming_active.insert(active_conn_id);
-
-        network.handle_service_message(ServiceMessage::InboundCancelled(active_conn_id));
-        network.handle_service_message(ServiceMessage::InboundCancelled(active_conn_id));
-
-        assert!(network.incoming_active.contains(&active_conn_id));
-        assert!(!network.incoming_pending.contains(&active_conn_id));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn inbound_cancellation_retries_after_bounded_service_backpressure() {
-        let (sender, mut receiver) = mpsc::channel::<ServiceMessage<WireMessage<DummyMsg>>>(1);
-        sender
-            .try_send(ServiceMessage::InboundCancelled(1))
-            .expect("fill the bounded service queue");
-
-        let guard = InboundReservationGuard::new(733, sender);
-        drop(guard);
-        assert!(matches!(
-            receiver.recv().await,
-            Some(ServiceMessage::InboundCancelled(1))
-        ));
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(1), receiver.recv()).await,
-            Ok(Some(ServiceMessage::InboundCancelled(733)))
-        ));
-    }
-
-    #[test]
-    fn unauthenticated_cap_churn_cannot_displace_a_live_peer() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        network.max_total_connections = Some(1);
-        let live_conn_id = 734;
-        let live_peer = Peer::new(
-            socket_addr!(127.0.0.1:12734),
-            KeyPair::random().public_key().clone(),
-        );
-        let (live_handle, _live_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        insert_dummy_ref_peer(
-            &mut network,
-            live_peer.id().clone(),
-            live_peer.address().clone(),
-            live_conn_id,
-            live_handle,
-        );
-
-        for offset in 0_u64..16 {
-            let (reply, mut receiver) = tokio::sync::oneshot::channel();
-            network.handle_service_message(ServiceMessage::InboundAsk {
-                conn_id: 800 + offset,
-                remote_addr: format!("127.0.0.1:{}", 12800 + offset)
-                    .parse()
-                    .expect("remote address"),
-                reply,
-            });
-            assert!(!receiver.try_recv().expect("admission response"));
-        }
-
-        assert_eq!(network.peers.len(), 1);
-        assert_eq!(
-            network
-                .peers
-                .get(live_peer.id())
-                .expect("the admitted peer must remain connected")
-                .conn_id,
-            live_conn_id
-        );
-        assert!(network.terminating_connections.is_empty());
-        assert!(network.incoming_pending.is_empty());
-    }
-
-    #[test]
-    fn disconnected_connection_keeps_its_slot_until_matching_termination() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        network.max_total_connections = Some(1);
-        let old_conn_id = 74;
-        let new_conn_id = 75;
-        let old_peer = Peer::new(
-            socket_addr!(127.0.0.1:12074),
-            KeyPair::random().public_key().clone(),
-        );
-        let (old_handle, old_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        insert_dummy_ref_peer(
-            &mut network,
-            old_peer.id().clone(),
-            old_peer.address().clone(),
-            old_conn_id,
-            old_handle,
-        );
-        network.peer_reputations.record_connected(old_peer.id());
-
-        network.disconnect_peer(old_peer.id());
-        assert!(network.peers.is_empty());
-        assert!(network.terminating_connections.contains(&old_conn_id));
-        assert!(
-            old_receivers.termination_requested(),
-            "disconnect must explicitly cancel a writer that may be pinned by a non-reader"
-        );
-        assert_eq!(
-            network.peer_reputations.score(old_peer.id()),
-            0,
-            "proactive disconnect must balance the accepted-generation reputation"
-        );
-        assert!(
-            network.exceeds_caps(),
-            "disconnect must not recycle a source-owner slot before actor teardown"
-        );
-
-        let (rejected_tx, mut rejected_rx) = tokio::sync::oneshot::channel();
-        network.handle_service_message(ServiceMessage::InboundAsk {
-            conn_id: new_conn_id,
-            remote_addr: "127.0.0.1:12075".parse().expect("remote address"),
-            reply: rejected_tx,
-        });
-        assert!(!rejected_rx.try_recv().expect("admission response"));
-        assert!(!network.incoming_pending.contains(&new_conn_id));
-
-        network.peer_terminated(Terminated {
-            peer: Some(old_peer.clone()),
-            conn_id: old_conn_id,
-        });
-        // A duplicate/stale notice must not consume or release another slot.
-        network.peer_terminated(Terminated {
-            peer: Some(old_peer),
-            conn_id: old_conn_id,
-        });
-        assert!(network.terminating_connections.is_empty());
-        assert!(!network.exceeds_caps());
-
-        let (accepted_tx, mut accepted_rx) = tokio::sync::oneshot::channel();
-        network.handle_service_message(ServiceMessage::InboundAsk {
-            conn_id: new_conn_id,
-            remote_addr: "127.0.0.1:12075".parse().expect("remote address"),
-            reply: accepted_tx,
-        });
-        assert!(accepted_rx.try_recv().expect("admission response"));
-        assert!(network.incoming_pending.contains(&new_conn_id));
-    }
-
-    #[test]
-    fn replacement_connection_tracks_predecessor_until_termination() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        network.max_total_connections = Some(2);
-        let old_conn_id = 76;
-        let new_conn_id = 77;
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:12076),
-            KeyPair::random().public_key().clone(),
-        );
-        replace_test_authenticated_source_geometry(
-            &mut network,
-            2,
-            Some(HashSet::from([peer.id().clone()])),
-        );
-        network.current_topology.insert(peer.id().clone());
-        let (old_handle, old_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        insert_dummy_ref_peer(
-            &mut network,
-            peer.id().clone(),
-            peer.address().clone(),
-            old_conn_id,
-            old_handle,
-        );
-        network.peer_reputations.record_connected(peer.id());
-        network.incoming_active.insert(old_conn_id);
-        network.outbound_connections.insert(old_conn_id);
-        network.incoming_pending.insert(new_conn_id);
-        let semantic_origin = PeerId::from(KeyPair::random().public_key().clone());
-        let old_reply_tenure = test_reply_tenure(
-            &network.reply_route_owner,
-            peer.id().clone(),
-            old_conn_id,
-            0,
-        );
-        assert!(
-            network
-                .reply_route_tenures
-                .insert(old_conn_id, Arc::clone(&old_reply_tenure))
-                .is_none()
-        );
-        network.next_reply_connection_ordinal = 1;
-        network.next_reply_delivery_ordinal = 1;
-        let old_reply_route = NetworkReplyRoute::new(semantic_origin.clone(), old_reply_tenure, 0);
-        let old_reply_authority = ProgressDeliveryAuthority::Reply(old_reply_route.clone());
-        let old_reply_source = ActorProgressSource {
-            target: Some(peer.id().clone()),
-            class: ActorProgressClass::Lane,
-        };
-        let retained_shape = ProgressTicketShape {
-            topic: message::Topic::Consensus,
-            stream_wire_bytes: 1,
-            broadcast: false,
-            reply_writer_timeout_attempt: Some(0),
-            request_digest: Hash::new(b"old-reply-retained"),
-            authority: Some(old_reply_authority.identity()),
-        };
-        let ProgressLeaseAttempt::Ready {
-            lease: old_reply_lease,
-            ticket: mut retained_ticket,
-        } = network
-            .network_actor_progress_budget
-            .try_reserve_for_source(
-                1,
-                retained_shape,
-                old_reply_source.clone(),
-                Some(&old_reply_authority),
-                None,
-            )
-        else {
-            panic!("old reply fixture must retain its source lane");
-        };
-        retained_ticket.commit();
-        let waiting_shape = ProgressTicketShape {
-            request_digest: Hash::new(b"old-reply-waiter"),
-            ..retained_shape
-        };
-        let ProgressLeaseAttempt::Waiting {
-            ticket: Some(old_reply_waiter),
-            rank: 1,
-        } = network
-            .network_actor_progress_budget
-            .try_reserve_for_source(
-                1,
-                waiting_shape,
-                old_reply_source,
-                Some(&old_reply_authority),
-                None,
-            )
-        else {
-            panic!("old reply fixture must retain one exact waiter");
-        };
-        let deferred = dummy_relay_frame(network.self_id.clone(), peer.id(), Priority::High);
-        let deferred_outcome = network.deferred_send_queue.enqueue(
-            peer.id().clone(),
-            deferred,
-            message::Topic::Other,
-            Some(old_conn_id),
-            tokio::time::Instant::now(),
-        );
-        assert!(deferred_outcome.enqueued);
-
-        let (new_handle, mut new_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        let (peer_message_sender, _peer_message_receiver) = tokio::sync::oneshot::channel();
-        network.peer_connected(Connected {
-            peer: peer.clone(),
-            connection_id: new_conn_id,
-            ready_peer_handle: new_handle,
-            peer_message_sender,
-            delivery_drain: InboundDeliveryDrain::completed_for_test(),
-            disambiguator: 1,
-            relay_role: RelayRole::Disabled,
-            scion_supported: false,
-            trust_gossip: true,
-        });
-
-        assert_eq!(network.peers[peer.id()].conn_id, new_conn_id);
-        let new_reply_tenure = Arc::clone(
-            network
-                .reply_route_tenures
-                .get(&new_conn_id)
-                .expect("replacement installs its exact reply tenure"),
-        );
-        let new_reply_route = NetworkReplyRoute::new(
-            semantic_origin,
-            new_reply_tenure,
-            network.next_reply_delivery_ordinal,
-        );
-        assert!(
-            old_reply_route.is_active(),
-            "replacement keeps authenticated local deliveries valid until termination drains"
-        );
-        assert!(
-            !old_reply_route.is_reply_writable(),
-            "replacement closes the predecessor writer immediately"
-        );
-        assert_eq!(
-            old_reply_waiter.rank(),
-            None,
-            "replacement cancellation removes caller-held old-tenure ranks"
-        );
-        assert!(new_reply_route.is_active());
-        assert_eq!(
-            new_reply_route.source_update_from(&old_reply_route),
-            Ok(NetworkReplyRouteSourceUpdate::Reconnected)
-        );
-        assert_eq!(new_reply_route.source_key(), old_reply_route.source_key());
-        assert!(network.terminating_connections.contains(&old_conn_id));
-        assert!(
-            old_receivers.termination_requested(),
-            "the replaced connection must release any blocked writer and its progress lease"
-        );
-        assert!(
-            !new_receivers.termination_requested(),
-            "replacement must not inherit its predecessor's cancellation"
-        );
-        assert!(
-            new_receivers.try_recv_any().is_ok(),
-            "peer-owned deferred progress must remain queued on the replacement connection"
-        );
-        assert_eq!(
-            network.peer_reputations.score(peer.id()),
-            1,
-            "replacement must exchange, rather than accumulate, one live-connection score"
-        );
-        assert!(!network.incoming_active.contains(&old_conn_id));
-        assert!(network.incoming_active.contains(&new_conn_id));
-        assert!(network.exceeds_caps());
-
-        network.peer_terminated(Terminated {
-            peer: Some(peer.clone()),
-            conn_id: old_conn_id,
-        });
-        assert!(!old_reply_route.is_active());
-        assert!(network.terminating_connections.is_empty());
-        assert_eq!(
-            network.peers[peer.id()].conn_id,
-            new_conn_id,
-            "stale predecessor termination must not remove the replacement"
-        );
-        assert!(
-            new_reply_route.is_active(),
-            "stale connection termination must not cancel the replacement tenure's reply route"
-        );
-        assert!(
-            network
-                .reply_route_tenures
-                .get(&new_conn_id)
-                .is_some_and(|tenure| Arc::ptr_eq(tenure, &new_reply_route.tenure))
-        );
-        assert!(
-            network.retry_backoff.is_empty(),
-            "a retired outbound connection must not reintroduce backoff while its replacement is live"
-        );
-        assert!(!network.exceeds_caps());
-
-        network.peer_terminated(Terminated {
-            peer: Some(peer.clone()),
-            conn_id: new_conn_id,
-        });
-        assert!(network.peers.is_empty());
-        assert!(network.terminating_connections.is_empty());
-        assert!(network.incoming_active.is_empty());
-        assert!(
-            !new_reply_route.is_active(),
-            "replacement-connection termination cancels its exact reply route"
-        );
-        assert!(!network.reply_route_tenures.contains_key(&new_conn_id));
-        assert_eq!(network.peer_reputations.score(peer.id()), 0);
-        drop((old_reply_waiter, old_reply_lease));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn reply_route_tenure_retires_only_after_final_receiver_guard_drops() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:12087),
-            KeyPair::random().public_key().clone(),
-        );
-        network.max_total_connections = Some(2);
-        // `peer_connected` acquires dispatch and reply-route ownership from
-        // the protected authenticated-source geometry before publishing the
-        // producer handles. Install the same frozen source set production
-        // derives from topology before admitting this synthetic connection.
-        replace_test_authenticated_source_geometry(
-            &mut network,
-            2,
-            Some(HashSet::from([peer.id().clone()])),
-        );
-        network.current_topology.insert(peer.id().clone());
-        let old_conn_id = 87;
-        let new_conn_id = 88;
-        let old_delivery_drain = Arc::new(InboundDeliveryDrain::new());
-        network.incoming_pending.insert(old_conn_id);
-        let (old_handle, old_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        let (old_sender_tx, mut old_sender_rx) = tokio::sync::oneshot::channel();
-        network.peer_connected(Connected {
-            peer: peer.clone(),
-            connection_id: old_conn_id,
-            ready_peer_handle: old_handle,
-            peer_message_sender: old_sender_tx,
-            delivery_drain: Arc::clone(&old_delivery_drain),
-            disambiguator: 0,
-            relay_role: RelayRole::Disabled,
-            scion_supported: false,
-            trust_gossip: true,
-        });
-        let old_senders = old_sender_rx
-            .try_recv()
-            .expect("authenticated connection receives its dispatch owners");
-        let old_tenure = Arc::clone(
-            network
-                .reply_route_tenures
-                .get(&old_conn_id)
-                .expect("accepted connection installs its reply tenure"),
-        );
-        let old_route = NetworkReplyRoute::new(peer.id().clone(), old_tenure, 0);
-        let frame = dummy_relay_frame(peer.id().clone(), peer.id(), Priority::High);
-        let mut delivered = PeerMessage::new_for_connection(peer.clone(), frame, 1, old_conn_id);
-        assert!(
-            old_senders
-                .transfer_before_send_for_test(
-                    &mut delivered,
-                    message::Topic::Other,
-                    Priority::High,
-                )
-                .await
-        );
-        delivered.set_reply_route(old_route.clone());
-        let (_origin, _authenticated_via, _payload, _bytes, retained_route, receiver_guard) =
-            delivered.into_parts_with_reply_route();
-        let retained_route = retained_route.expect("final consumer preserves its exact route");
-
-        network.incoming_pending.insert(new_conn_id);
-        let (new_handle, _new_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        let (new_sender_tx, _new_sender_rx) = tokio::sync::oneshot::channel();
-        network.peer_connected(Connected {
-            peer: peer.clone(),
-            connection_id: new_conn_id,
-            ready_peer_handle: new_handle,
-            peer_message_sender: new_sender_tx,
-            delivery_drain: InboundDeliveryDrain::completed_for_test(),
-            disambiguator: 1,
-            relay_role: RelayRole::Disabled,
-            scion_supported: false,
-            trust_gossip: true,
-        });
-        assert!(old_receivers.termination_requested());
-        assert!(retained_route.is_active());
-        assert!(!retained_route.is_reply_writable());
-
-        drop(old_senders);
-        old_delivery_drain.close_producer();
-        network.peer_terminated(Terminated {
-            peer: Some(peer.clone()),
-            conn_id: old_conn_id,
-        });
-        assert!(retained_route.is_active());
-        assert!(!retained_route.is_reply_writable());
-        assert!(network.reply_route_tenures.contains_key(&old_conn_id));
-        assert!(network.terminating_connections.contains(&old_conn_id));
-        assert_eq!(network.drain_service_messages(SERVICE_MESSAGE_BUDGET), 0);
-
-        drop(receiver_guard);
-        let drained = tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                let drained = network.drain_service_messages(SERVICE_MESSAGE_BUDGET);
-                if drained > 0 {
-                    break drained;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("final receiver release must publish the delivery-drain fence");
-        assert_eq!(drained, 1);
-        assert!(!retained_route.is_active());
-        assert!(!network.reply_route_tenures.contains_key(&old_conn_id));
-        assert!(!network.terminating_connections.contains(&old_conn_id));
-        assert_eq!(network.drain_service_messages(SERVICE_MESSAGE_BUDGET), 0);
-        assert_eq!(network.peers[peer.id()].conn_id, new_conn_id);
-    }
-
-    #[test]
-    fn network_actor_drop_retires_routes_and_only_its_waiters() {
-        let Some(mut first_actor) = bare_network() else {
-            return;
-        };
-        let Some(mut independent_actor) = bare_network() else {
-            return;
-        };
-        let prepare_waiter = |actor: &mut NetworkBase<DummyMsg, ChaCha20Poly1305>,
-                              connection_id: ConnectionId,
-                              connection_ordinal: u128,
-                              label: &'static [u8]| {
-            let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-            let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-            let tenure = test_reply_tenure(
-                &actor.reply_route_owner,
-                delivery_peer.clone(),
-                connection_id,
-                connection_ordinal,
-            );
-            assert!(
-                actor
-                    .reply_route_tenures
-                    .insert(connection_id, Arc::clone(&tenure))
-                    .is_none()
-            );
-            let route = NetworkReplyRoute::new(semantic_target, tenure, connection_ordinal);
-            let authority = ProgressDeliveryAuthority::Reply(route.clone());
-            let source = ActorProgressSource {
-                target: Some(delivery_peer),
-                class: ActorProgressClass::Lane,
-            };
-            let retained_shape = ProgressTicketShape {
-                topic: message::Topic::Consensus,
-                stream_wire_bytes: 1,
-                broadcast: false,
-                reply_writer_timeout_attempt: Some(0),
-                request_digest: Hash::new_from_chunks(&[label, b"retained"]),
-                authority: Some(authority.identity()),
-            };
-            let ProgressLeaseAttempt::Ready {
-                lease,
-                ticket: mut retained_ticket,
-            } = actor.network_actor_progress_budget.try_reserve_for_source(
-                1,
-                retained_shape,
-                source.clone(),
-                Some(&authority),
-                None,
-            )
-            else {
-                panic!("reply teardown fixture must retain its source lane");
-            };
-            retained_ticket.commit();
-            let waiting_shape = ProgressTicketShape {
-                request_digest: Hash::new_from_chunks(&[label, b"waiting"]),
-                ..retained_shape
-            };
-            let ProgressLeaseAttempt::Waiting {
-                ticket: Some(waiter),
-                rank: 1,
-            } = actor.network_actor_progress_budget.try_reserve_for_source(
-                1,
-                waiting_shape,
-                source,
-                Some(&authority),
-                None,
-            )
-            else {
-                panic!("reply teardown fixture must retain one exact waiter");
-            };
-            (route, lease, waiter)
-        };
-
-        let (first_route, _first_lease, first_waiter) =
-            prepare_waiter(&mut first_actor, 901, 41, b"first actor");
-        let (independent_route, _independent_lease, independent_waiter) =
-            prepare_waiter(&mut independent_actor, 901, 41, b"independent actor");
-        assert!(first_route.is_active());
-        assert!(independent_route.is_active());
-        assert_eq!(first_waiter.rank(), Some(1));
-        assert_eq!(independent_waiter.rank(), Some(1));
-
-        drop(first_actor);
-        assert!(
-            !first_route.is_active(),
-            "actor drop must revoke every externally retained route tenure"
-        );
-        assert_eq!(
-            first_waiter.rank(),
-            None,
-            "actor drop must remove every waiter authorized by its retired tenures"
-        );
-        assert!(
-            independent_route.is_active(),
-            "another actor's source tenure must not inherit teardown"
-        );
-        assert_eq!(
-            independent_waiter.rank(),
-            Some(1),
-            "another actor's source waiter must keep its independent rank"
-        );
-
-        drop(independent_actor);
-        assert!(!independent_route.is_active());
-        assert_eq!(independent_waiter.rank(), None);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn reconnecting_peer_cannot_multiply_retained_source_credits() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        network.authenticated_source_credit_capacity = 1;
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:12077),
-            KeyPair::random().public_key().clone(),
-        );
-        replace_test_authenticated_source_geometry(
-            &mut network,
-            2,
-            Some(HashSet::from([peer.id().clone()])),
-        );
-        network.current_topology.insert(peer.id().clone());
-
-        let old_conn_id = 177;
-        network.incoming_pending.insert(old_conn_id);
-        let (old_handle, old_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        let (old_sender_tx, mut old_sender_rx) = tokio::sync::oneshot::channel();
-        let old_delivery_drain = Arc::new(InboundDeliveryDrain::new());
-        network.peer_connected(Connected {
-            peer: peer.clone(),
-            connection_id: old_conn_id,
-            ready_peer_handle: old_handle,
-            peer_message_sender: old_sender_tx,
-            delivery_drain: Arc::clone(&old_delivery_drain),
-            disambiguator: 0,
-            relay_role: RelayRole::Disabled,
-            scion_supported: false,
-            trust_gossip: true,
-        });
-        let old_senders = old_sender_rx
-            .try_recv()
-            .expect("first authenticated connection receives its dispatch owners");
-        let mut retained_old_message = PeerMessage::new(
-            peer.clone(),
-            dummy_relay_frame(network.self_id.clone(), peer.id(), Priority::High),
-            1,
-        );
-        assert!(
-            old_senders
-                .transfer_before_send_for_test(
-                    &mut retained_old_message,
-                    message::Topic::Other,
-                    Priority::High,
-                )
-                .await
-        );
-        let (_peer, _authenticated_via, _payload, _bytes, retained_old_guard) =
-            retained_old_message.into_parts();
-        // Model transport teardown after the admitted message has already
-        // crossed into an application backlog. The terminal retention guard is
-        // now the only strong reference which can preserve the PeerId owner.
-        drop(old_senders);
-        old_delivery_drain.close_producer();
-
-        let new_conn_id = 178;
-        network.incoming_pending.insert(new_conn_id);
-        let (new_handle, _new_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        let (new_sender_tx, mut new_sender_rx) = tokio::sync::oneshot::channel();
-        let new_delivery_drain = Arc::new(InboundDeliveryDrain::new());
-        network.peer_connected(Connected {
-            peer: peer.clone(),
-            connection_id: new_conn_id,
-            ready_peer_handle: new_handle,
-            peer_message_sender: new_sender_tx,
-            delivery_drain: new_delivery_drain,
-            disambiguator: 1,
-            relay_role: RelayRole::Disabled,
-            scion_supported: false,
-            trust_gossip: true,
-        });
-        assert!(
-            old_receivers.termination_requested(),
-            "replacement must tear down the predecessor connection"
-        );
-        let new_senders = new_sender_rx
-            .try_recv()
-            .expect("replacement receives the PeerId-keyed dispatch owner");
-        let mut replacement_message = PeerMessage::new(
-            peer.clone(),
-            dummy_relay_frame(network.self_id.clone(), peer.id(), Priority::High),
-            1,
-        );
-        assert!(
-            !new_senders
-                .transfer_before_send_for_test(
-                    &mut replacement_message,
-                    message::Topic::Other,
-                    Priority::High,
-                )
-                .await,
-            "a reconnect must not mint another high-lane count share while old work remains"
-        );
-
-        drop(retained_old_guard);
-        assert!(
-            new_senders
-                .transfer_before_send_for_test(
-                    &mut replacement_message,
-                    message::Topic::Other,
-                    Priority::High,
-                )
-                .await,
-            "the replacement advances as soon as the prior connection's terminal guard drops"
-        );
-    }
-
-    #[test]
-    fn rejected_authenticated_connection_is_cancelled_and_remains_cap_accounted() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        let conn_id = 78;
-        let peer_key_pair = KeyPair::random();
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:12078),
-            peer_key_pair.public_key().clone(),
-        );
-        network.max_total_connections = Some(1);
-        network.incoming_pending.insert(conn_id);
-        let (handle, receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        let (peer_message_sender, mut peer_message_receiver) = tokio::sync::oneshot::channel();
-
-        // An empty permissioned topology rejects an untrusted authenticated observer.
-        network.peer_connected(Connected {
-            peer: peer.clone(),
-            connection_id: conn_id,
-            ready_peer_handle: handle,
-            peer_message_sender,
-            delivery_drain: InboundDeliveryDrain::completed_for_test(),
-            disambiguator: 0,
-            relay_role: RelayRole::Disabled,
-            scion_supported: false,
-            trust_gossip: true,
-        });
-
-        assert!(network.peers.is_empty());
-        assert!(!network.incoming_pending.contains(&conn_id));
-        assert!(!network.incoming_active.contains(&conn_id));
-        assert!(network.terminating_connections.contains(&conn_id));
-        assert!(network.exceeds_caps());
-        assert!(receivers.termination_requested());
-        assert_eq!(network.peer_reputations.score(peer.id()), 0);
-        assert!(matches!(
-            peer_message_receiver.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
-
-        network.peer_terminated(Terminated {
-            peer: Some(peer.clone()),
-            conn_id,
-        });
-        assert!(network.terminating_connections.is_empty());
-        assert!(!network.exceeds_caps());
-        assert!(
-            network.retry_backoff.is_empty(),
-            "rejected inbound identity churn must not accumulate redial state"
-        );
-        assert_eq!(network.peer_reputations.score(peer.id()), 0);
-    }
-
-    #[test]
-    fn public_observer_is_rejected_before_source_authority_and_admitted_after_explicit_empty() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        replace_test_authenticated_source_geometry(&mut network, 1, None);
-        network.consensus_caps = Some(crate::ConsensusHandshakeCaps {
-            mode: crate::ConsensusMode::Npos,
-            proto_version: 1,
-            consensus_fingerprint: [0; 32],
-            config: crate::ConsensusConfigCaps {
-                execution_policy_hash: [0; 32],
-                nexus_policy_digest: [0; 32],
-                v2_config_fingerprint: [0; 32],
-                ivm_gas_schedule_hash: [0; 32],
-            },
-        });
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:12081),
-            KeyPair::random().public_key().clone(),
-        );
-
-        let first_conn_id = 81;
-        network.incoming_pending.insert(first_conn_id);
-        let (first_handle, first_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        let (first_sender, mut first_receiver) = tokio::sync::oneshot::channel();
-        network.peer_connected(Connected {
-            peer: peer.clone(),
-            connection_id: first_conn_id,
-            ready_peer_handle: first_handle,
-            peer_message_sender: first_sender,
-            delivery_drain: InboundDeliveryDrain::completed_for_test(),
-            disambiguator: 0,
-            relay_role: RelayRole::Disabled,
-            scion_supported: false,
-            trust_gossip: true,
-        });
-        assert!(first_receivers.termination_requested());
-        assert!(matches!(
-            first_receiver.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
-        assert!(!network.peers.contains_key(peer.id()));
-        network.peer_terminated(Terminated {
-            peer: Some(peer.clone()),
-            conn_id: first_conn_id,
-        });
-
-        assert!(
-            network
-                .inbound_frame_byte_budgets
-                .install_protected_sources(HashSet::new())
-        );
-        let second_conn_id = 82;
-        network.incoming_pending.insert(second_conn_id);
-        let (second_handle, second_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        let (second_sender, mut second_receiver) = tokio::sync::oneshot::channel();
-        network.peer_connected(Connected {
-            peer: peer.clone(),
-            connection_id: second_conn_id,
-            ready_peer_handle: second_handle,
-            peer_message_sender: second_sender,
-            delivery_drain: InboundDeliveryDrain::completed_for_test(),
-            disambiguator: 1,
-            relay_role: RelayRole::Disabled,
-            scion_supported: false,
-            trust_gossip: true,
-        });
-        assert!(second_receiver.try_recv().is_ok());
-        assert!(!second_receivers.termination_requested());
-        assert_eq!(network.peers[peer.id()].conn_id, second_conn_id);
-    }
-
-    #[test]
-    fn failed_authenticated_handoff_never_installs_a_zombie_peer() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        let conn_id = 79;
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:12079),
-            KeyPair::random().public_key().clone(),
-        );
-        replace_test_authenticated_source_geometry(
-            &mut network,
-            2,
-            Some(HashSet::from([peer.id().clone()])),
-        );
-        network.current_topology.insert(peer.id().clone());
-        network.incoming_pending.insert(conn_id);
-        let (handle, receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        let (peer_message_sender, peer_message_receiver) = tokio::sync::oneshot::channel();
-        drop(peer_message_receiver);
-
-        network.peer_connected(Connected {
-            peer: peer.clone(),
-            connection_id: conn_id,
-            ready_peer_handle: handle,
-            peer_message_sender,
-            delivery_drain: InboundDeliveryDrain::completed_for_test(),
-            disambiguator: 0,
-            relay_role: RelayRole::Disabled,
-            scion_supported: false,
-            trust_gossip: true,
-        });
-
-        assert!(!network.peers.contains_key(peer.id()));
-        assert!(!network.incoming_pending.contains(&conn_id));
-        assert!(!network.incoming_active.contains(&conn_id));
-        assert!(network.terminating_connections.contains(&conn_id));
-        assert!(receivers.termination_requested());
-        assert_eq!(network.peer_reputations.score(peer.id()), 0);
-        assert!(!network.last_active.contains_key(peer.id()));
-        assert!(!network.address_book.contains_key(peer.id()));
-        assert!(!network.peer_capabilities.contains_key(peer.id()));
-    }
-
-    #[test]
-    fn configured_assist_hub_connection_cannot_overflow_reliable_geometry() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        network.relay_mode = iroha_config::parameters::actual::RelayMode::Assist;
-        let validator = PeerId::from(KeyPair::random().public_key().clone());
-        replace_test_authenticated_source_geometry(
-            &mut network,
-            1,
-            Some(HashSet::from([validator.clone()])),
-        );
-        network.requested_topology.insert(validator.clone());
-        network.current_topology.insert(validator.clone());
-        let hub = Peer::new(
-            socket_addr!(127.0.0.1:12093),
-            KeyPair::random().public_key().clone(),
-        );
-        network.relay_hub_addresses.push(hub.address().clone());
-        network.relay_trusted_peers.insert(hub.id().clone());
-        network
-            .peer_reputations
-            .set_trusted(&HashSet::from([hub.id().clone()]));
-        let conn_id = 2_093;
-        network.incoming_pending.insert(conn_id);
-        let (handle, receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        let (peer_message_sender, mut peer_message_receiver) = tokio::sync::oneshot::channel();
-
-        network.peer_connected(Connected {
-            peer: hub.clone(),
-            connection_id: conn_id,
-            ready_peer_handle: handle,
-            peer_message_sender,
-            delivery_drain: InboundDeliveryDrain::completed_for_test(),
-            disambiguator: 0,
-            relay_role: RelayRole::Hub,
-            scion_supported: false,
-            trust_gossip: true,
-        });
-
-        assert!(matches!(
-            peer_message_receiver.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
-        assert!(receivers.termination_requested());
-        assert!(network.terminating_connections.contains(&conn_id));
-        assert!(!network.peers.contains_key(hub.id()));
-        assert_eq!(network.current_topology, HashSet::from([validator]));
-        assert!(
-            network.relay_hub_peer.is_none(),
-            "over-capacity hub admission must leave the prior assist selection unchanged"
-        );
-    }
-
-    #[test]
-    fn rejected_inbound_identity_churn_leaves_no_retry_or_session_state() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        replace_test_authenticated_source_geometry(&mut network, 1, Some(HashSet::new()));
-
-        for offset in 0_u16..128 {
-            let conn_id = 1_000 + u64::from(offset);
-            let peer = Peer::new(
-                format!("127.0.0.1:{}", 20_000 + offset)
-                    .parse()
-                    .expect("churn address"),
-                KeyPair::random().public_key().clone(),
-            );
-            network.incoming_pending.insert(conn_id);
-            let (handle, receivers) =
-                crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-            let (peer_message_sender, _peer_message_receiver) = tokio::sync::oneshot::channel();
-
-            network.peer_connected(Connected {
-                peer: peer.clone(),
-                connection_id: conn_id,
-                ready_peer_handle: handle,
-                peer_message_sender,
-                delivery_drain: InboundDeliveryDrain::completed_for_test(),
-                disambiguator: 0,
-                relay_role: RelayRole::Disabled,
-                scion_supported: false,
-                trust_gossip: true,
-            });
-            assert!(receivers.termination_requested());
-            network.peer_terminated(Terminated {
-                peer: Some(peer),
-                conn_id,
-            });
-        }
-
-        assert!(network.peers.is_empty());
-        assert!(network.connecting_peers.is_empty());
-        assert!(network.outbound_connections.is_empty());
-        assert!(network.incoming_pending.is_empty());
-        assert!(network.incoming_active.is_empty());
-        assert!(network.terminating_connections.is_empty());
-        assert!(network.retry_backoff.is_empty());
-        assert!(network.peer_reputations.inner.is_empty());
-        assert!(network.last_active.is_empty());
-        assert!(network.address_book.is_empty());
-        assert!(network.peer_capabilities.is_empty());
-        assert!(network.current_topology.is_empty());
-    }
-
-    #[test]
-    fn accepted_public_observer_churn_does_not_expand_consensus_or_metadata_state() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        replace_test_authenticated_source_geometry(&mut network, 1, Some(HashSet::new()));
-        network.consensus_caps = Some(crate::ConsensusHandshakeCaps {
-            mode: crate::ConsensusMode::Npos,
-            proto_version: 1,
-            consensus_fingerprint: [0; 32],
-            config: crate::ConsensusConfigCaps {
-                execution_policy_hash: [0; 32],
-                nexus_policy_digest: [0; 32],
-                v2_config_fingerprint: [0; 32],
-                ivm_gas_schedule_hash: [0; 32],
-            },
-        });
-
-        for offset in 0_u16..128 {
-            let conn_id = 2_000 + u64::from(offset);
-            let peer = Peer::new(
-                format!("127.0.0.1:{}", 22_000 + offset)
-                    .parse()
-                    .expect("churn address"),
-                KeyPair::random().public_key().clone(),
-            );
-            network.incoming_pending.insert(conn_id);
-            let (handle, receivers) =
-                crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-            let (peer_message_sender, peer_message_receiver) = tokio::sync::oneshot::channel();
-
-            network.peer_connected(Connected {
-                peer: peer.clone(),
-                connection_id: conn_id,
-                ready_peer_handle: handle,
-                peer_message_sender,
-                delivery_drain: InboundDeliveryDrain::completed_for_test(),
-                disambiguator: 0,
-                relay_role: RelayRole::Disabled,
-                scion_supported: false,
-                trust_gossip: true,
-            });
-            assert!(network.peers.contains_key(peer.id()));
-            assert!(!receivers.termination_requested());
-            assert!(network.current_topology.is_empty());
-            assert!(network.address_book.is_empty());
-            assert!(network.peer_capabilities.is_empty());
-
-            network.peer_terminated(Terminated {
-                peer: Some(peer),
-                conn_id,
-            });
-            drop(peer_message_receiver);
-            assert!(network.peers.is_empty());
-            assert!(network.incoming_pending.is_empty());
-            assert!(network.incoming_active.is_empty());
-            assert!(network.retry_backoff.is_empty());
-            assert!(network.peer_reputations.inner.is_empty());
-        }
-
-        assert!(network.current_topology.is_empty());
-        assert!(network.address_book.is_empty());
-        assert!(network.peer_capabilities.is_empty());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn superseded_connection_cannot_deliver_an_already_queued_message() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        let peer_key_pair = KeyPair::random();
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:12078),
-            peer_key_pair.public_key().clone(),
-        );
-        let current_conn_id = 78;
-        let stale_conn_id = 77;
-        let (handle, _receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        insert_dummy_ref_peer(
-            &mut network,
-            peer.id().clone(),
-            peer.address().clone(),
-            current_conn_id,
-            handle,
-        );
-
-        let relay = || {
-            RelayMessage::new_signed(
-                &peer_key_pair,
-                RelayTarget::Broadcast,
-                DEFAULT_RELAY_TTL,
-                Priority::Low,
-                DummyMsg,
-            )
-        };
-        network
-            .peer_message(PeerMessage::new_for_connection(
-                peer.clone(),
-                relay(),
-                1,
-                stale_conn_id,
-            ))
-            .await;
-        assert!(
-            !network.last_active.contains_key(peer.id()),
-            "a queued predecessor message must be dropped before it mutates peer state"
-        );
-
-        network
-            .peer_message(PeerMessage::new_for_connection(
-                peer.clone(),
-                relay(),
-                1,
-                current_conn_id,
-            ))
-            .await;
-        assert!(
-            network.last_active.contains_key(peer.id()),
-            "the exact current authenticated tenure must remain serviceable"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn accepted_draining_connection_delivers_reliable_progress_after_replacement() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let peer_key_pair = KeyPair::random();
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:12079),
-            peer_key_pair.public_key().clone(),
-        );
-        let current_conn_id = 80;
-        let draining_conn_id = 79;
-        let (handle, _receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        insert_ref_peer(
-            &mut network,
-            peer.id().clone(),
-            peer.address().clone(),
-            current_conn_id,
-            handle,
-            true,
-        );
-        let relay = RelayMessage::new_signed(
-            &peer_key_pair,
-            RelayTarget::Broadcast,
-            DEFAULT_RELAY_TTL,
-            Priority::High,
-            DeferredProgressMsg::Lane(9),
-        );
-
-        network
-            .peer_message(PeerMessage::new_for_connection(
-                peer.clone(),
-                relay,
-                1,
-                draining_conn_id,
-            ))
-            .await;
-        assert!(
-            network.last_active.contains_key(peer.id()),
-            "authenticated progress queued before replacement must survive the connection change"
-        );
-    }
-
-    fn trust_skip_count(direction: &str, reason: &str) -> u64 {
-        #[cfg(feature = "telemetry")]
-        {
-            iroha_telemetry::metrics::global_or_default()
-                .p2p_trust_gossip_skipped_total
-                .get_metric_with_label_values(&[direction, reason])
-                .map(|counter| counter.get())
-                .unwrap_or(0)
-        }
-        #[cfg(not(feature = "telemetry"))]
-        {
-            let _ = (direction, reason);
-            trust_gossip_skipped_capability_off_count()
-        }
-    }
-
-    #[test]
-    fn debug_packet_loss_dropper_respects_configured_percent() {
-        let mut counter = 0;
-        assert!(!debug_packet_loss_should_drop(0, &mut counter));
-        assert_eq!(counter, 0, "disabled loss should not advance the counter");
-
-        let mut counter = 0;
-        let dropped = (0..100)
-            .filter(|_| debug_packet_loss_should_drop(75, &mut counter))
-            .count();
-        assert_eq!(dropped, 75);
-        assert_eq!(counter, 100);
-
-        let mut counter = 0;
-        assert!((0..8).all(|_| debug_packet_loss_should_drop(100, &mut counter)));
-        assert_eq!(counter, 8);
-    }
-
-    #[test]
-    fn ip_bucket_v4_groups_by_24() {
-        let k1 = ip_bucket_key(IpAddr::from([192, 168, 1, 10]), 24, 64);
-        let k2 = ip_bucket_key(IpAddr::from([192, 168, 1, 200]), 24, 64);
-        let k3 = ip_bucket_key(IpAddr::from([192, 168, 2, 1]), 24, 64);
-        assert_eq!(k1, k2);
-        assert_ne!(k1, k3);
-    }
-
-    #[test]
-    fn token_bucket_allows_burst_then_throttles() {
-        let mut tb = TokenBucket::new(10.0, 3.0);
-        // Allow immediately up to burst
-        assert!(tb.allow());
-        assert!(tb.allow());
-        assert!(tb.allow());
-        // Next one should be throttled without time passing
-        assert!(!tb.allow());
-    }
-
-    #[test]
-    fn topology_update_interval_uses_configured_period() {
-        let Some(network) = bare_network() else {
-            return;
-        };
-        assert_eq!(
-            network.topology_update_interval,
-            iroha_config::parameters::defaults::network::PEER_GOSSIP_PERIOD
-        );
-    }
-
-    #[test]
-    fn topology_tick_interval_ignores_env_override() {
-        let configured = Duration::from_millis(500);
-        assert_eq!(topology_tick_interval(configured), configured);
-    }
-
-    #[test]
-    fn connect_startup_delay_clamps_when_before_deadline() {
-        let now = tokio::time::Instant::now();
-        let delay_until = now + Duration::from_secs(5);
-        let when = now + Duration::from_secs(1);
-        assert_eq!(apply_connect_startup_delay(when, delay_until), delay_until);
-    }
-
-    #[test]
-    fn update_topology_respects_startup_delay() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let addr = socket_addr!(127.0.0.1:34567);
-        let delay_until = tokio::time::Instant::now() + Duration::from_secs(5);
-        network.connect_startup_delay_until = delay_until;
-        network.current_topology.insert(peer_id.clone());
-        network.current_peers_addresses.push((peer_id, addr));
-
-        network.update_topology();
-
-        assert!(
-            !network.pending_connects.is_empty(),
-            "pending connects should be scheduled for new topology peers"
-        );
-        assert!(
-            network
-                .pending_connects
-                .iter()
-                .all(|(when, _)| *when >= delay_until),
-            "scheduled connect attempts must honor startup delay"
-        );
-    }
-
-    #[test]
-    fn trusted_observers_survive_topology_updates() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let trusted_id = PeerId::from(KeyPair::random().public_key().clone());
-        let mut trusted = HashSet::new();
-        trusted.insert(trusted_id.clone());
-        network.peer_reputations.set_trusted(&trusted);
-
-        network.set_current_topology(UpdateTopology([peer_id.clone()].into_iter().collect()));
-
-        assert!(
-            network.current_topology.contains(&peer_id),
-            "topology should retain peers from update"
-        );
-        assert!(
-            network.current_topology.contains(&trusted_id),
-            "trusted observers should remain connected across topology updates"
-        );
-    }
-
-    #[test]
-    fn topology_larger_than_reliable_target_geometry_is_rejected_atomically() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        network.max_total_connections = Some(2);
-        network.relay_mode = iroha_config::parameters::actual::RelayMode::Assist;
-        let retained = PeerId::from(KeyPair::random().public_key().clone());
-        let retained_hub = PeerId::from(KeyPair::random().public_key().clone());
-        network.current_topology.insert(retained.clone());
-        network.relay_hub_peer = Some(retained_hub.clone());
-        let oversized: HashSet<_> = (0..3)
-            .map(|_| PeerId::from(KeyPair::random().public_key().clone()))
-            .collect();
-
-        network.set_current_topology(UpdateTopology(oversized));
-
-        assert_eq!(network.current_topology, HashSet::from([retained]));
-        assert_eq!(
-            network.relay_hub_peer,
-            Some(retained_hub),
-            "a rejected topology snapshot must not partially clear assist state"
-        );
-        assert_eq!(network.reliable_actor_target_capacity(), 2);
-    }
-
-    #[test]
-    fn blocked_a_to_b_drains_old_route_and_suppresses_obsolete_reconnect() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        let old_source = Peer::new(
-            socket_addr!(127.0.0.1:12101),
-            KeyPair::random().public_key().clone(),
-        );
-        let desired_source = PeerId::from(KeyPair::random().public_key().clone());
-        replace_test_authenticated_source_geometry(
-            &mut network,
-            1,
-            Some(HashSet::from([old_source.id().clone()])),
-        );
-        network.requested_topology = HashSet::from([old_source.id().clone()]);
-        network.current_topology = network.requested_topology.clone();
-        network
-            .current_peers_addresses
-            .push((old_source.id().clone(), old_source.address().clone()));
-        network
-            .pending_connects
-            .push((tokio::time::Instant::now(), old_source.clone()));
-        network.retry_backoff.insert(
-            old_source.id().clone(),
-            HashMap::from([(
-                old_source.address().to_string(),
-                (tokio::time::Instant::now(), Duration::from_secs(1)),
-            )]),
-        );
-
-        let old_conn_id = 3_101;
-        let (old_handle, old_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        insert_dummy_ref_peer(
-            &mut network,
-            old_source.id().clone(),
-            old_source.address().clone(),
-            old_conn_id,
-            old_handle,
-        );
-        network.outbound_connections.insert(old_conn_id);
-        let old_credits = network
-            .inbound_frame_byte_budgets
-            .source_credits(old_source.id(), 1)
-            .expect("old source count owner");
-        let old_tenure = Arc::new(ReliableReplyRouteTenure {
-            owner: Arc::clone(&network.reply_route_owner),
-            _source_credits: old_credits,
-            delivery_peer: old_source.id().clone(),
-            connection_id: old_conn_id,
-            connection_ordinal: 0,
-            source_capacity: 1,
-            delivery_active: AtomicBool::new(true),
-            reply_writable: AtomicBool::new(true),
-            delivery_drain: InboundDeliveryDrain::completed_for_test(),
-            termination_seen: AtomicBool::new(false),
-        });
-        network
-            .reply_route_tenures
-            .insert(old_conn_id, Arc::clone(&old_tenure));
-        let retained_route = NetworkReplyRoute::new(
-            PeerId::from(KeyPair::random().public_key().clone()),
-            old_tenure,
-            0,
-        );
-
-        network.set_current_topology(UpdateTopology(HashSet::from([desired_source.clone()])));
-
-        assert!(!network.pending_reply_source_authority.is_empty());
-        assert_eq!(
-            network.requested_topology,
-            HashSet::from([old_source.id().clone()])
-        );
-        assert_eq!(
-            network.inbound_frame_byte_budgets.protected_sources(),
-            Some(HashSet::from([desired_source.clone()]))
-        );
-        assert!(
-            !network
-                .inbound_frame_byte_budgets
-                .protected_source_geometry_fits()
-        );
-        assert!(old_receivers.termination_requested());
-        assert!(!network.peers.contains_key(old_source.id()));
-        assert!(network.pending_connects.is_empty());
-        assert!(!network.retry_backoff.contains_key(old_source.id()));
-        assert!(
-            network
-                .inbound_frame_byte_budgets
-                .source_credits(&desired_source, 1)
-                .is_none(),
-            "B cannot publish while A's retained route still owns the only source slot"
-        );
-
-        // `request_termination` is only the writer-side signal. Model the
-        // peer task's exact terminal notice as well so the actor can retire
-        // its tenure while the independently retained route keeps A's source
-        // owner charged until the final local capability is dropped.
-        network.peer_terminated(Terminated {
-            peer: Some(old_source.clone()),
-            conn_id: old_conn_id,
-        });
-        assert!(!retained_route.is_active());
-        assert!(!network.reply_route_tenures.contains_key(&old_conn_id));
-
-        let reconnect_conn_id = 3_102;
-        network.outbound_connections.insert(reconnect_conn_id);
-        let (reconnect_handle, reconnect_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        let (reconnect_sender, mut reconnect_receiver) = tokio::sync::oneshot::channel();
-        network.peer_connected(Connected {
-            peer: old_source.clone(),
-            connection_id: reconnect_conn_id,
-            ready_peer_handle: reconnect_handle,
-            peer_message_sender: reconnect_sender,
-            delivery_drain: InboundDeliveryDrain::completed_for_test(),
-            disambiguator: 1,
-            relay_role: RelayRole::Disabled,
-            scion_supported: false,
-            trust_gossip: true,
-        });
-        assert!(reconnect_receivers.termination_requested());
-        assert!(matches!(
-            reconnect_receiver.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
-        network.peer_terminated(Terminated {
-            peer: Some(old_source.clone()),
-            conn_id: reconnect_conn_id,
-        });
-        assert!(
-            !network.retry_backoff.contains_key(old_source.id()),
-            "the obsolete outbound attempt cannot recreate A's redial state"
-        );
-
-        drop(retained_route);
-        assert!(network.retry_pending_reply_source_authority());
-        assert!(network.pending_reply_source_authority.is_empty());
-        assert_eq!(
-            network.requested_topology,
-            HashSet::from([desired_source.clone()])
-        );
-        assert!(network.current_topology.contains(&desired_source));
-        assert!(
-            network
-                .inbound_frame_byte_budgets
-                .protected_source_geometry_fits()
-        );
-    }
-
-    #[test]
-    fn a_to_b_to_a_source_authority_commits_only_newest_snapshot() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        let source_a = PeerId::from(KeyPair::random().public_key().clone());
-        let source_b = PeerId::from(KeyPair::random().public_key().clone());
-        replace_test_authenticated_source_geometry(
-            &mut network,
-            1,
-            Some(HashSet::from([source_a.clone()])),
-        );
-        network.requested_topology = HashSet::from([source_a.clone()]);
-        network.current_topology = network.requested_topology.clone();
-        let retained_a = network
-            .inbound_frame_byte_budgets
-            .source_credits(&source_a, 1)
-            .expect("A owns the sole source slot");
-
-        network.set_current_topology(UpdateTopology(HashSet::from([source_b.clone()])));
-        assert!(!network.pending_reply_source_authority.is_empty());
-        assert_eq!(
-            network.inbound_frame_byte_budgets.protected_sources(),
-            Some(HashSet::from([source_b.clone()]))
-        );
-
-        network.set_current_topology(UpdateTopology(HashSet::from([source_a.clone()])));
-        assert!(network.pending_reply_source_authority.is_empty());
-        assert_eq!(
-            network.requested_topology,
-            HashSet::from([source_a.clone()])
-        );
-        assert_eq!(network.current_topology, HashSet::from([source_a.clone()]));
-        assert_eq!(
-            network.inbound_frame_byte_budgets.protected_sources(),
-            Some(HashSet::from([source_a]))
-        );
-        assert!(
-            network
-                .inbound_frame_byte_budgets
-                .protected_source_geometry_fits()
-        );
-        drop(retained_a);
-    }
-
-    #[test]
-    fn impossible_source_authority_snapshot_preserves_last_valid_projection() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        let retained = PeerId::from(KeyPair::random().public_key().clone());
-        let overflow_a = PeerId::from(KeyPair::random().public_key().clone());
-        let overflow_b = PeerId::from(KeyPair::random().public_key().clone());
-        replace_test_authenticated_source_geometry(
-            &mut network,
-            1,
-            Some(HashSet::from([retained.clone()])),
-        );
-        network.requested_topology = HashSet::from([retained.clone()]);
-        network.current_topology = network.requested_topology.clone();
-
-        network.set_current_topology(UpdateTopology(HashSet::from([overflow_a, overflow_b])));
-
-        assert!(network.pending_reply_source_authority.is_empty());
-        assert_eq!(
-            network.requested_topology,
-            HashSet::from([retained.clone()])
-        );
-        assert_eq!(network.current_topology, HashSet::from([retained.clone()]));
-        assert_eq!(
-            network.inbound_frame_byte_budgets.protected_sources(),
-            Some(HashSet::from([retained]))
-        );
-    }
-
-    #[test]
-    fn assist_hub_refresh_above_reliable_geometry_is_rejected_atomically() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        network.max_total_connections = Some(1);
-        network.relay_mode = iroha_config::parameters::actual::RelayMode::Assist;
-        let validator = PeerId::from(KeyPair::random().public_key().clone());
-        let hub = PeerId::from(KeyPair::random().public_key().clone());
-        let hub_addr = socket_addr!(127.0.0.1:12092);
-        network.current_topology.insert(validator.clone());
-        network.relay_hub_addresses.push(hub_addr.clone());
-        network
-            .current_peers_addresses
-            .push((hub.clone(), hub_addr));
-        network.relay_trusted_peers.insert(hub);
-
-        network.update_topology();
-
-        assert_eq!(network.current_topology, HashSet::from([validator]));
-        assert!(
-            network.relay_hub_peer.is_none(),
-            "a rejected assist refresh must not install only the hub half of the transition"
-        );
-    }
-
-    #[test]
-    fn configured_hub_handoff_waits_for_retained_old_source_and_commits_on_reconnect() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        network.relay_mode = iroha_config::parameters::actual::RelayMode::Spoke;
-        let hub_a = Peer::new(
-            socket_addr!(127.0.0.1:12111),
-            KeyPair::random().public_key().clone(),
-        );
-        let hub_b = Peer::new(
-            socket_addr!(127.0.0.1:12112),
-            KeyPair::random().public_key().clone(),
-        );
-        replace_test_authenticated_source_geometry(
-            &mut network,
-            1,
-            Some(HashSet::from([hub_a.id().clone()])),
-        );
-        network.relay_trusted_peers = HashSet::from([hub_a.id().clone(), hub_b.id().clone()]);
-        network.relay_hub_peer = Some(hub_a.id().clone());
-        network.current_topology = HashSet::from([hub_a.id().clone()]);
-        network
-            .current_peers_addresses
-            .push((hub_b.id().clone(), hub_b.address().clone()));
-
-        let hub_a_conn_id = 3_111;
-        let (hub_a_handle, _hub_a_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        insert_dummy_ref_peer(
-            &mut network,
-            hub_a.id().clone(),
-            hub_a.address().clone(),
-            hub_a_conn_id,
-            hub_a_handle,
-        );
-        network
-            .peers
-            .get_mut(hub_a.id())
-            .expect("hub A peer")
-            .relay_role = RelayRole::Hub;
-        network.outbound_connections.insert(hub_a_conn_id);
-        let hub_a_credits = network
-            .inbound_frame_byte_budgets
-            .source_credits(hub_a.id(), 1)
-            .expect("hub A source owner");
-        let hub_a_tenure = Arc::new(ReliableReplyRouteTenure {
-            owner: Arc::clone(&network.reply_route_owner),
-            _source_credits: hub_a_credits,
-            delivery_peer: hub_a.id().clone(),
-            connection_id: hub_a_conn_id,
-            connection_ordinal: 0,
-            source_capacity: 1,
-            delivery_active: AtomicBool::new(true),
-            reply_writable: AtomicBool::new(true),
-            delivery_drain: InboundDeliveryDrain::completed_for_test(),
-            termination_seen: AtomicBool::new(false),
-        });
-        network
-            .reply_route_tenures
-            .insert(hub_a_conn_id, Arc::clone(&hub_a_tenure));
-        let retained_hub_a_route = NetworkReplyRoute::new(
-            PeerId::from(KeyPair::random().public_key().clone()),
-            hub_a_tenure,
-            0,
-        );
-        network.peer_terminated(Terminated {
-            peer: Some(hub_a.clone()),
-            conn_id: hub_a_conn_id,
-        });
-        assert!(network.retry_backoff.contains_key(hub_a.id()));
-        assert!(!network.peers.contains_key(hub_a.id()));
-        assert!(network.is_configured_hub_peer(&hub_b, RelayRole::Hub));
-
-        let first_b_conn_id = 3_112;
-        network.incoming_pending.insert(first_b_conn_id);
-        let (first_b_handle, first_b_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        let (first_b_sender, mut first_b_receiver) = tokio::sync::oneshot::channel();
-        network.peer_connected(Connected {
-            peer: hub_b.clone(),
-            connection_id: first_b_conn_id,
-            ready_peer_handle: first_b_handle,
-            peer_message_sender: first_b_sender,
-            delivery_drain: InboundDeliveryDrain::completed_for_test(),
-            disambiguator: 0,
-            relay_role: RelayRole::Hub,
-            scion_supported: false,
-            trust_gossip: true,
-        });
-        assert!(first_b_receivers.termination_requested());
-        assert!(matches!(
-            first_b_receiver.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
-        assert_eq!(
-            network.pending_configured_hub_source,
-            Some(hub_b.id().clone())
-        );
-        assert_eq!(
-            network.inbound_frame_byte_budgets.protected_sources(),
-            Some(HashSet::from([hub_b.id().clone()]))
-        );
-        assert!(
-            !network
-                .inbound_frame_byte_budgets
-                .protected_source_geometry_fits()
-        );
-        assert!(
-            !network.retry_backoff.contains_key(hub_a.id()),
-            "staging B retires the stale A redial state"
-        );
-        network.peer_terminated(Terminated {
-            peer: Some(hub_b.clone()),
-            conn_id: first_b_conn_id,
-        });
-        assert!(network.retry_backoff.contains_key(hub_b.id()));
-
-        let replayed_a_conn_id = 3_114;
-        network.incoming_pending.insert(replayed_a_conn_id);
-        let (replayed_a_handle, replayed_a_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        let (replayed_a_sender, mut replayed_a_receiver) = tokio::sync::oneshot::channel();
-        network.peer_connected(Connected {
-            peer: hub_a.clone(),
-            connection_id: replayed_a_conn_id,
-            ready_peer_handle: replayed_a_handle,
-            peer_message_sender: replayed_a_sender,
-            delivery_drain: InboundDeliveryDrain::completed_for_test(),
-            disambiguator: 1,
-            relay_role: RelayRole::Hub,
-            scion_supported: false,
-            trust_gossip: true,
-        });
-        assert!(replayed_a_receivers.termination_requested());
-        assert!(matches!(
-            replayed_a_receiver.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
-        assert_eq!(
-            network.pending_configured_hub_source,
-            Some(hub_b.id().clone())
-        );
-        assert_eq!(
-            network.inbound_frame_byte_budgets.protected_sources(),
-            Some(HashSet::from([hub_b.id().clone()]))
-        );
-        assert!(!network.peers.contains_key(hub_a.id()));
-        network.peer_terminated(Terminated {
-            peer: Some(hub_a.clone()),
-            conn_id: replayed_a_conn_id,
-        });
-        assert!(
-            !network.retry_backoff.contains_key(hub_a.id()),
-            "an obsolete authenticated A replay cannot recreate A's redial state"
-        );
-
-        drop(retained_hub_a_route);
-        assert!(
-            network
-                .inbound_frame_byte_budgets
-                .protected_source_geometry_fits()
-        );
-
-        let second_b_conn_id = 3_113;
-        network.incoming_pending.insert(second_b_conn_id);
-        let (second_b_handle, second_b_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        let (second_b_sender, mut second_b_receiver) = tokio::sync::oneshot::channel();
-        network.peer_connected(Connected {
-            peer: hub_b.clone(),
-            connection_id: second_b_conn_id,
-            ready_peer_handle: second_b_handle,
-            peer_message_sender: second_b_sender,
-            delivery_drain: InboundDeliveryDrain::completed_for_test(),
-            disambiguator: 1,
-            relay_role: RelayRole::Hub,
-            scion_supported: false,
-            trust_gossip: true,
-        });
-        assert!(second_b_receiver.try_recv().is_ok());
-        assert!(!second_b_receivers.termination_requested());
-        assert_eq!(network.pending_configured_hub_source, None);
-        assert_eq!(network.relay_hub_peer, Some(hub_b.id().clone()));
-        assert_eq!(
-            network.current_topology,
-            HashSet::from([hub_b.id().clone()])
-        );
-        assert_eq!(network.peers[hub_b.id()].conn_id, second_b_conn_id);
-        assert!(
-            network
-                .inbound_frame_byte_budgets
-                .protected_source_geometry_fits()
-        );
-    }
-
-    #[test]
-    fn peer_capability_snapshot_replaces_prior_state() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        let omitted_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let retained_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let outside_topology = PeerId::from(KeyPair::random().public_key().clone());
-        let self_id = network.self_id.clone();
-        network.current_topology = HashSet::from([omitted_peer.clone(), retained_peer.clone()]);
-        network.peer_capabilities.insert(
-            omitted_peer.clone(),
-            message::PeerTransportCapabilities {
-                scion_supported: true,
-            },
-        );
-        network.peer_capabilities.insert(
-            retained_peer.clone(),
-            message::PeerTransportCapabilities {
-                scion_supported: false,
-            },
-        );
-
-        network.set_peer_capabilities(message::UpdatePeerCapabilities(vec![
-            (
-                retained_peer.clone(),
-                message::PeerTransportCapabilities {
-                    scion_supported: true,
-                },
-            ),
-            (
-                outside_topology.clone(),
-                message::PeerTransportCapabilities {
-                    scion_supported: true,
-                },
-            ),
-            (
-                self_id,
-                message::PeerTransportCapabilities {
-                    scion_supported: true,
-                },
-            ),
-        ]));
-
-        assert_eq!(
-            network.peer_capabilities,
-            HashMap::from([
-                (
-                    retained_peer,
-                    message::PeerTransportCapabilities {
-                        scion_supported: true,
-                    },
-                ),
-                (
-                    outside_topology.clone(),
-                    message::PeerTransportCapabilities {
-                        scion_supported: true,
-                    },
-                ),
-            ])
-        );
-        assert!(!network.peer_capabilities.contains_key(&omitted_peer));
-        assert!(network.peer_capabilities.contains_key(&outside_topology));
-
-        network.set_peer_capabilities(message::UpdatePeerCapabilities(Vec::new()));
-        assert!(network.peer_capabilities.is_empty());
-    }
-
-    #[test]
-    fn peer_capability_snapshot_is_independent_of_topology_order() {
-        let Some(mut caps_first) = bare_network() else {
-            return;
-        };
-        let Some(mut topology_first) = bare_network() else {
-            return;
-        };
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let capabilities = message::PeerTransportCapabilities {
-            scion_supported: true,
-        };
-        let caps_update = || message::UpdatePeerCapabilities(vec![(peer_id.clone(), capabilities)]);
-        let topology_update = || message::UpdateTopology(HashSet::from([peer_id.clone()]));
-
-        caps_first.set_peer_capabilities(caps_update());
-        caps_first.set_current_topology(topology_update());
-
-        topology_first.set_current_topology(topology_update());
-        topology_first.set_peer_capabilities(caps_update());
-
-        let expected = HashMap::from([(peer_id.clone(), capabilities)]);
-        assert_eq!(caps_first.peer_capabilities, expected);
-        assert_eq!(topology_first.peer_capabilities, expected);
-
-        caps_first.set_current_topology(message::UpdateTopology(HashSet::new()));
-        assert_eq!(
-            caps_first.peer_capabilities, expected,
-            "an independently ordered topology snapshot must not erase the latest capability snapshot"
-        );
-    }
-
-    #[test]
-    fn empty_topology_does_not_add_trusted_observers() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        let trusted_id = PeerId::from(KeyPair::random().public_key().clone());
-        let mut trusted = HashSet::new();
-        trusted.insert(trusted_id);
-        network.peer_reputations.set_trusted(&trusted);
-
-        network.set_current_topology(UpdateTopology(HashSet::new()));
-
-        assert!(
-            network.current_topology.is_empty(),
-            "empty topology updates should remain empty even with trusted observers"
-        );
-    }
-
-    #[test]
-    fn process_pending_connects_respects_startup_delay() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let addr = socket_addr!(127.0.0.1:45678);
-        let delay_until = tokio::time::Instant::now() + Duration::from_secs(5);
-        network.connect_startup_delay_until = delay_until;
-        network.current_topology.insert(peer_id.clone());
-        network
-            .pending_connects
-            .push((tokio::time::Instant::now(), Peer::new(addr, peer_id)));
-
-        network.process_pending_connects();
-
-        assert!(
-            network.connecting_peers.is_empty(),
-            "startup delay should prevent immediate dial attempts"
-        );
-        assert_eq!(
-            network.pending_connects.len(),
-            1,
-            "connect attempt should be rescheduled"
-        );
-        assert!(
-            network.pending_connects[0].0 >= delay_until,
-            "rescheduled connect should honor startup delay"
-        );
-    }
-
-    #[test]
-    fn process_pending_connects_never_exceeds_the_total_inflight_cap() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        network.max_total_connections = Some(1);
-        let occupied = Peer::new(
-            socket_addr!(127.0.0.1:45679),
-            PeerId::from(KeyPair::random().public_key().clone()),
-        );
-        network.connecting_peers.insert(91, occupied);
-
-        let due = Peer::new(
-            socket_addr!(127.0.0.1:45680),
-            PeerId::from(KeyPair::random().public_key().clone()),
-        );
-        network.current_topology.insert(due.id().clone());
-        network
-            .pending_connects
-            .push((tokio::time::Instant::now(), due.clone()));
-
-        network.process_pending_connects();
-
-        assert_eq!(
-            network.connecting_peers.len(),
-            1,
-            "a due outbound dial must not create a second in-flight connection"
-        );
-        assert!(
-            network.pending_connects.iter().any(|(_, pending)| {
-                pending.id() == due.id() && pending.address() == due.address()
-            }),
-            "the capped dial must remain fairly scheduled for a later free slot"
-        );
-    }
-
-    #[test]
-    fn immediate_reconnect_respects_the_total_inflight_cap_and_stays_scheduled() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        network.max_total_connections = Some(1);
-        let occupied = Peer::new(
-            socket_addr!(127.0.0.1:45681),
-            PeerId::from(KeyPair::random().public_key().clone()),
-        );
-        network.connecting_peers.insert(92, occupied);
-
-        let target_id = PeerId::from(KeyPair::random().public_key().clone());
-        let target_addr = socket_addr!(127.0.0.1:45682);
-        network.current_topology.insert(target_id.clone());
-        network
-            .current_peers_addresses
-            .push((target_id.clone(), target_addr.clone()));
-
-        assert!(network.trigger_reconnect_for_peer(&target_id));
-        assert_eq!(
-            network.connecting_peers.len(),
-            1,
-            "a missing-session reconnect must not bypass the total cap"
-        );
-        assert!(network.is_scheduled(&target_id, &target_addr));
-    }
-
-    #[test]
-    fn deferred_queue_preserves_order_and_connection_bindings() {
-        let _guard = deferred_send_test_guard();
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let now = tokio::time::Instant::now();
-        let mut queue =
-            DeferredPeerFrameQueue::<DummyMsg>::new(8, usize::MAX, Duration::from_secs(1));
-
-        let frame_one = RelayMessage::new(
-            peer_id.clone(),
-            RelayTarget::Direct(peer_id.clone()),
-            DEFAULT_RELAY_TTL,
-            Priority::Low,
-            DummyMsg,
-        );
-        let frame_two = RelayMessage::new(
-            peer_id.clone(),
-            RelayTarget::Direct(peer_id.clone()),
-            DEFAULT_RELAY_TTL,
-            Priority::High,
-            DummyMsg,
-        );
-        let frame_three = RelayMessage::new(
-            peer_id.clone(),
-            RelayTarget::Direct(peer_id.clone()),
-            DEFAULT_RELAY_TTL,
-            Priority::Low,
-            DummyMsg,
-        );
-
-        let outcome_one = queue.enqueue(
-            peer_id.clone(),
-            frame_one,
-            message::Topic::Other,
-            Some(11),
-            now,
-        );
-        let outcome_two = queue.enqueue(
-            peer_id.clone(),
-            frame_two,
-            message::Topic::Other,
-            Some(12),
-            now + Duration::from_millis(1),
-        );
-        let outcome_three = queue.enqueue(
-            peer_id.clone(),
-            frame_three,
-            message::Topic::Other,
-            None,
-            now + Duration::from_millis(2),
-        );
-        let accepted = DeferredEnqueueOutcome {
-            expired: 0,
-            overflow: 0,
-            enqueued: true,
-        };
-        assert_eq!(outcome_one, accepted);
-        assert_eq!(outcome_two, accepted);
-        assert_eq!(outcome_three, accepted);
-
-        let (queued, expired) = queue.take_peer(&peer_id, now + Duration::from_millis(3));
-        assert_eq!(expired, 0);
-        let observed_connection_bindings: Vec<Option<ConnectionId>> = queued
-            .iter()
-            .map(|entry| entry.bound_connection_id)
-            .collect();
-        assert_eq!(observed_connection_bindings, vec![Some(11), Some(12), None]);
-    }
-
-    #[test]
-    fn deferred_wire_counting_distinguishes_exact_maximum_from_failure() {
-        assert_eq!(
-            admitted_deferred_wire_bytes(Ok(usize::MAX), usize::MAX),
-            Some(usize::MAX),
-            "an exact representable maximum is not an error sentinel"
-        );
-        assert_eq!(
-            admitted_deferred_wire_bytes(Err(ncore::Error::LengthMismatch), usize::MAX),
-            None,
-            "counting failure must be rejected even at maximum configuration"
-        );
-        assert_eq!(
-            admitted_deferred_wire_bytes(Ok(usize::MAX), usize::MAX - 1),
-            None,
-            "a successfully counted oversized frame is rejected"
-        );
-    }
-
-    #[test]
-    fn deferred_progress_never_displaces_safety_and_still_preserves_fifo_rank() {
-        let _guard = deferred_send_test_guard();
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let now = tokio::time::Instant::now();
-        let mut queue =
-            DeferredPeerFrameQueue::<RouteMsg>::new(1, usize::MAX, Duration::from_secs(1));
-        let frame = || {
-            RelayMessage::new(
-                peer_id.clone(),
-                RelayTarget::Direct(peer_id.clone()),
-                DEFAULT_RELAY_TTL,
-                Priority::High,
-                RouteMsg::Lane,
-            )
-        };
-
-        let _ = queue.enqueue(
-            peer_id.clone(),
-            frame(),
-            message::Topic::ConsensusSafety,
-            Some(100),
-            now,
-        );
-        for connection_id in 1..=8 {
-            let outcome = queue.enqueue(
-                peer_id.clone(),
-                frame(),
-                message::Topic::Consensus,
-                Some(connection_id),
-                now + Duration::from_millis(connection_id),
-            );
-            assert_eq!(
-                outcome.enqueued, false,
-                "ordinary progress must never discard an already admitted safety witness"
-            );
-        }
-
-        let (queued, expired) = queue.take_peer(&peer_id, now + Duration::from_millis(20));
-        assert_eq!(expired, 0);
-        let observed: Vec<_> = queued
-            .iter()
-            .map(|entry| entry.bound_connection_id)
-            .collect();
-        assert_eq!(observed, vec![Some(100)]);
-
-        for connection_id in 1..=8 {
-            let outcome = queue.enqueue(
-                peer_id.clone(),
-                frame(),
-                message::Topic::Consensus,
-                Some(connection_id),
-                now + Duration::from_millis(20 + connection_id),
-            );
-            assert_eq!(
-                outcome.enqueued,
-                connection_id == 1,
-                "later progress cannot evict its admitted FIFO predecessor"
-            );
-        }
-        assert_eq!(queue.by_peer[&peer_id].len(), 1);
-        assert_eq!(
-            queue.by_peer[&peer_id]
-                .front()
-                .map(|entry| entry.bound_connection_id),
-            Some(Some(1))
-        );
-    }
-
-    #[test]
-    fn deferred_bulk_flood_reserves_lane_and_safety_count_slots() {
-        let _guard = deferred_send_test_guard();
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let now = tokio::time::Instant::now();
-        let mut queue =
-            DeferredPeerFrameQueue::<RouteMsg>::new(6, usize::MAX, Duration::from_secs(1));
-        let frame = || {
-            RelayMessage::new(
-                peer_id.clone(),
-                RelayTarget::Direct(peer_id.clone()),
-                DEFAULT_RELAY_TTL,
-                Priority::High,
-                RouteMsg::Lane,
-            )
-        };
-
-        let admitted_bulk = (0..64)
-            .filter(|connection_id| {
-                queue
-                    .enqueue(
-                        peer_id.clone(),
-                        frame(),
-                        message::Topic::ConsensusChunk,
-                        Some(*connection_id),
-                        now + Duration::from_millis(*connection_id),
-                    )
-                    .enqueued
-            })
-            .count();
-        assert_eq!(admitted_bulk, 4);
-        assert!(
-            queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame(),
-                    message::Topic::Consensus,
-                    Some(100),
-                    now + Duration::from_millis(100),
-                )
-                .enqueued,
-            "bulk progress must leave an isolated lane slot"
-        );
-        assert!(
-            queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame(),
-                    message::Topic::ConsensusSafety,
-                    Some(101),
-                    now + Duration::from_millis(101),
-                )
-                .enqueued,
-            "bulk progress must leave an isolated safety slot"
-        );
-    }
-
-    #[test]
-    fn deferred_safety_cannot_borrow_the_ordinary_progress_reserve() {
-        let _guard = deferred_send_test_guard();
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let now = tokio::time::Instant::now();
-        let frame = || {
-            RelayMessage::new(
-                peer_id.clone(),
-                RelayTarget::Direct(peer_id.clone()),
-                DEFAULT_RELAY_TTL,
-                Priority::High,
-                DummyMsg,
-            )
-        };
-        let wire_bytes = crate::peer::checked_data_message_wire_len(&frame())
-            .expect("test frame wire length must be representable");
-        let total_bytes = wire_bytes
-            .checked_mul(2)
-            .expect("two test frames must fit in usize");
-        let mut queue = DeferredPeerFrameQueue::<DummyMsg>::new_with_total(
-            4,
-            usize::MAX,
-            total_bytes,
-            wire_bytes,
-            0,
-            Duration::from_secs(1),
-        )
-        .expect("test deferred geometry must be valid");
-
-        assert!(
-            queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame(),
-                    message::Topic::ConsensusSafety,
-                    Some(1),
-                    now + Duration::from_millis(1),
-                )
-                .enqueued
-        );
-        assert!(
-            !queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame(),
-                    message::Topic::ConsensusSafety,
-                    Some(2),
-                    now + Duration::from_millis(2),
-                )
-                .enqueued,
-            "safety must not borrow the disjoint ordinary progress reserve"
-        );
-
-        let progress = queue.enqueue(
-            peer_id.clone(),
-            frame(),
-            message::Topic::BlockSync,
-            Some(3),
-            now + Duration::from_millis(3),
-        );
-        assert!(progress.enqueued);
-        assert_eq!(progress.overflow, 0);
-        assert_eq!(queue.safety_by_peer[&peer_id].len(), 1);
-        assert_eq!(queue.by_peer[&peer_id].len(), 1);
-        assert_eq!(
-            queue.safety_by_peer[&peer_id]
-                .front()
-                .map(|entry| entry.bound_connection_id),
-            Some(Some(1)),
-            "the admitted safety witness must coexist with ordinary progress"
-        );
-        assert_eq!(
-            queue.by_peer[&peer_id]
-                .front()
-                .map(|entry| entry.bound_connection_id),
-            Some(Some(3))
-        );
-    }
-
-    #[test]
-    fn deferred_consensus_safety_displaces_only_non_progress_ordinary_work() {
-        let _guard = deferred_send_test_guard();
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let now = tokio::time::Instant::now();
-        let mut queue =
-            DeferredPeerFrameQueue::<DummyMsg>::new(1, usize::MAX, Duration::from_secs(1));
-        let frame = || {
-            RelayMessage::new(
-                peer_id.clone(),
-                RelayTarget::Direct(peer_id.clone()),
-                DEFAULT_RELAY_TTL,
-                Priority::Low,
-                DummyMsg,
-            )
-        };
-
-        assert!(
-            queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame(),
-                    message::Topic::Other,
-                    Some(1),
-                    now,
-                )
-                .enqueued
-        );
-        let safety = queue.enqueue(
-            peer_id.clone(),
-            frame(),
-            message::Topic::ConsensusSafety,
-            Some(2),
-            now + Duration::from_millis(1),
-        );
-        assert!(safety.enqueued);
-        assert_eq!(safety.overflow, 1);
-        assert!(!queue.by_peer.contains_key(&peer_id));
-        assert_eq!(queue.safety_by_peer[&peer_id].len(), 1);
-
-        let (queued, expired) = queue.take_peer(&peer_id, now + Duration::from_millis(2));
-        assert_eq!(expired, 0);
-        assert_eq!(
-            queued
-                .iter()
-                .map(|entry| entry.bound_connection_id)
-                .collect::<Vec<_>>(),
-            vec![Some(2)]
-        );
-    }
-
-    #[test]
-    fn deferred_high_gossip_cannot_evict_a_safety_witness() {
-        let _guard = deferred_send_test_guard();
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let now = tokio::time::Instant::now();
-        let mut queue =
-            DeferredPeerFrameQueue::<DummyMsg>::new(1, usize::MAX, Duration::from_secs(1));
-        let frame = || {
-            RelayMessage::new(
-                peer_id.clone(),
-                RelayTarget::Direct(peer_id.clone()),
-                DEFAULT_RELAY_TTL,
-                Priority::High,
-                DummyMsg,
-            )
-        };
-
-        assert!(
-            queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame(),
-                    message::Topic::ConsensusSafety,
-                    Some(1),
-                    now,
-                )
-                .enqueued
-        );
-        assert!(
-            !queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame(),
-                    message::Topic::TxGossip,
-                    Some(2),
-                    now + Duration::from_millis(1),
-                )
-                .enqueued,
-            "caller-selected priority must not turn gossip into protected progress"
-        );
-        assert_eq!(
-            queue.safety_by_peer[&peer_id]
-                .front()
-                .map(|entry| entry.bound_connection_id),
-            Some(Some(1))
-        );
-    }
-
-    #[test]
-    fn deferred_safety_service_rank_is_bounded_before_ordinary_progress() {
-        let _guard = deferred_send_test_guard();
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let now = tokio::time::Instant::now();
-        let mut queue =
-            DeferredPeerFrameQueue::<DummyMsg>::new(16, usize::MAX, Duration::from_secs(1));
-        let frame = |priority| {
-            RelayMessage::new(
-                peer_id.clone(),
-                RelayTarget::Direct(peer_id.clone()),
-                DEFAULT_RELAY_TTL,
-                priority,
-                DummyMsg,
-            )
-        };
-
-        for generation in 1..=8 {
-            assert!(
-                queue
-                    .enqueue(
-                        peer_id.clone(),
-                        frame(Priority::High),
-                        message::Topic::ConsensusSafety,
-                        Some(generation),
-                        now + Duration::from_millis(generation),
-                    )
-                    .enqueued
-            );
-        }
-        assert!(
-            queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame(Priority::High),
-                    message::Topic::BlockSync,
-                    Some(99),
-                    now + Duration::from_millis(9),
-                )
-                .enqueued
-        );
-
-        let (mut ordered, expired) = queue.take_peer(&peer_id, now + Duration::from_millis(10));
-        assert_eq!(expired, 0);
-        assert_eq!(
-            ordered[DEFERRED_SAFETY_BURST_MAX as usize].bound_connection_id,
-            Some(99)
-        );
-
-        // Persisting the exact debt across a backpressured flush makes the
-        // ordinary witness first on the next attempt; a new safety arrival
-        // cannot reset its rank.
-        for _ in 0..DEFERRED_SAFETY_BURST_MAX {
-            let served = ordered.pop_front().expect("bounded safety predecessor");
-            assert!(matches!(served.topic, message::Topic::ConsensusSafety));
-            queue.note_served(&peer_id, message::Topic::ConsensusSafety);
-        }
-        queue.restore_peer(peer_id.clone(), ordered);
-        let (ordered_again, _) = queue.take_peer(&peer_id, now + Duration::from_millis(11));
-        assert_eq!(
-            ordered_again
-                .front()
-                .and_then(|entry| entry.bound_connection_id),
-            Some(99)
-        );
-    }
-
-    #[test]
-    fn topology_removal_cancels_every_deferred_owner_for_removed_peer() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        let retained_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let removed_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let origin = network.self_id.clone();
-        let frame_for = |peer_id: &PeerId| {
-            RelayMessage::new(
-                origin.clone(),
-                RelayTarget::Direct(peer_id.clone()),
-                DEFAULT_RELAY_TTL,
-                Priority::High,
-                DummyMsg,
-            )
-        };
-        let now = tokio::time::Instant::now();
-        let _ = network.deferred_send_queue.enqueue(
-            retained_peer.clone(),
-            frame_for(&retained_peer),
-            message::Topic::Other,
-            None,
-            now,
-        );
-        let _ = network.deferred_send_queue.enqueue(
-            removed_peer.clone(),
-            frame_for(&removed_peer),
-            message::Topic::Other,
-            None,
-            now,
-        );
-        let _ = network.deferred_send_queue.enqueue(
-            removed_peer.clone(),
-            frame_for(&removed_peer),
-            message::Topic::ConsensusSafety,
-            None,
-            now,
-        );
-
-        network.set_current_topology(UpdateTopology(HashSet::from([retained_peer.clone()])));
-
-        assert!(
-            network
-                .deferred_send_queue
-                .by_peer
-                .contains_key(&retained_peer)
-        );
-        assert!(
-            !network
-                .deferred_send_queue
-                .by_peer
-                .contains_key(&removed_peer)
-        );
-        assert!(
-            !network
-                .deferred_send_queue
-                .safety_by_peer
-                .contains_key(&removed_peer),
-            "explicit topology removal is the cancellation witness for progress owned by that target"
-        );
-        let retained_bytes = DeferredPeerFrameQueue::retained_wire_bytes(
-            &network.deferred_send_queue.by_peer[&retained_peer],
-        )
-        .expect("retained topology queue bytes");
-        let aggregate = &network.deferred_send_queue.aggregate_budget;
-        assert_eq!(aggregate.retained_total(), retained_bytes);
-        assert_eq!(aggregate.retained_ordinary(), retained_bytes);
-    }
-
-    #[test]
-    fn deferred_queue_ttl_and_cap_drop_oldest_deterministically() {
-        let _guard = deferred_send_test_guard();
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let now = tokio::time::Instant::now();
-        let mut queue =
-            DeferredPeerFrameQueue::<DummyMsg>::new(2, usize::MAX, Duration::from_millis(5));
-
-        let mk_frame = || {
-            RelayMessage::new(
-                peer_id.clone(),
-                RelayTarget::Direct(peer_id.clone()),
-                DEFAULT_RELAY_TTL,
-                Priority::Low,
-                DummyMsg,
-            )
-        };
-
-        let outcome_one = queue.enqueue(
-            peer_id.clone(),
-            mk_frame(),
-            message::Topic::Other,
-            Some(1),
-            now,
-        );
-        let outcome_two = queue.enqueue(
-            peer_id.clone(),
-            mk_frame(),
-            message::Topic::Other,
-            Some(2),
-            now + Duration::from_millis(1),
-        );
-        let outcome_three = queue.enqueue(
-            peer_id.clone(),
-            mk_frame(),
-            message::Topic::Other,
-            Some(3),
-            now + Duration::from_millis(2),
-        );
-        assert_eq!(outcome_one.overflow, 0);
-        assert_eq!(outcome_two.overflow, 0);
-        assert_eq!(
-            outcome_three.overflow, 1,
-            "queue cap should evict oldest entry"
-        );
-
-        let (queued_before_ttl, expired_before_ttl) =
-            queue.take_peer(&peer_id, now + Duration::from_millis(3));
-        assert_eq!(expired_before_ttl, 0);
-        let kept_connection_bindings: Vec<Option<ConnectionId>> = queued_before_ttl
-            .iter()
-            .map(|entry| entry.bound_connection_id)
-            .collect();
-        assert_eq!(kept_connection_bindings, vec![Some(2), Some(3)]);
-
-        let mut ttl_queue =
-            DeferredPeerFrameQueue::<DummyMsg>::new(2, usize::MAX, Duration::from_millis(5));
-        let _ = ttl_queue.enqueue(
-            peer_id.clone(),
-            mk_frame(),
-            message::Topic::Other,
-            Some(9),
-            now,
-        );
-        let (queued_after_ttl, expired_after_ttl) =
-            ttl_queue.take_peer(&peer_id, now + Duration::from_millis(20));
-        assert_eq!(queued_after_ttl.len(), 0);
-        assert_eq!(
-            expired_after_ttl, 1,
-            "expired entries should be dropped on flush"
-        );
-    }
-
-    #[test]
-    fn deferred_progress_survives_ttl_but_explicit_peer_removal_cancels_it() {
-        let _guard = deferred_send_test_guard();
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let now = tokio::time::Instant::now();
-        let mut queue =
-            DeferredPeerFrameQueue::<RouteMsg>::new(3, usize::MAX, Duration::from_millis(5));
-        let frame = RelayMessage::new(
-            peer_id.clone(),
-            RelayTarget::Direct(peer_id.clone()),
-            DEFAULT_RELAY_TTL,
-            Priority::High,
-            RouteMsg::Lane,
-        );
-        assert!(
-            queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame,
-                    message::Topic::Consensus,
-                    Some(7),
-                    now,
-                )
-                .enqueued
-        );
-
-        let (retained, expired) = queue.take_peer(&peer_id, now + Duration::from_secs(60));
-        assert_eq!(expired, 0);
-        assert_eq!(retained.len(), 1);
-        assert_eq!(
-            retained.front().and_then(|entry| entry.bound_connection_id),
-            Some(7)
-        );
-        queue.restore_peer(peer_id.clone(), retained);
-        assert_eq!(queue.remove_peer(&peer_id), 1);
-        let (cancelled, expired) = queue.take_peer(&peer_id, now + Duration::from_secs(61));
-        assert_eq!(expired, 0);
-        assert!(cancelled.is_empty());
-    }
-
-    #[test]
-    fn deferred_queue_byte_cap_drops_oldest_and_rejects_oversized_newest() {
-        let _guard = deferred_send_test_guard();
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let now = tokio::time::Instant::now();
-        let mk_frame = |body_len: usize| {
-            RelayMessage::new(
-                peer_id.clone(),
-                RelayTarget::Direct(peer_id.clone()),
-                DEFAULT_RELAY_TTL,
-                Priority::Low,
-                vec![7; body_len],
-            )
-        };
-
-        let sample_frame = mk_frame(32);
-        let sample_bytes =
-            crate::frame_queue_charge(crate::peer::data_message_wire_len(&sample_frame))
-                .expect("deferred fixture stream charge");
-        let mut queue = DeferredPeerFrameQueue::<Vec<u8>>::new(
-            8,
-            sample_bytes.saturating_mul(2),
-            Duration::from_secs(1),
-        );
-
-        let outcome_one = queue.enqueue(
-            peer_id.clone(),
-            sample_frame,
-            message::Topic::Other,
-            Some(1),
-            now,
-        );
-        let outcome_two = queue.enqueue(
-            peer_id.clone(),
-            mk_frame(32),
-            message::Topic::Other,
-            Some(2),
-            now + Duration::from_millis(1),
-        );
-        let outcome_three = queue.enqueue(
-            peer_id.clone(),
-            mk_frame(32),
-            message::Topic::Other,
-            Some(3),
-            now + Duration::from_millis(2),
-        );
-        assert_eq!(outcome_one.overflow, 0);
-        assert_eq!(outcome_two.overflow, 0);
-        assert_eq!(
-            outcome_three.overflow, 1,
-            "byte cap should evict the oldest queued frame"
-        );
-
-        let (queued, expired) = queue.take_peer(&peer_id, now + Duration::from_millis(3));
-        assert_eq!(expired, 0);
-        let kept_connection_bindings: Vec<Option<ConnectionId>> = queued
-            .iter()
-            .map(|entry| entry.bound_connection_id)
-            .collect();
-        assert_eq!(kept_connection_bindings, vec![Some(2), Some(3)]);
-        assert!(
-            DeferredPeerFrameQueue::retained_wire_bytes(&queued)
-                .is_some_and(|retained| retained <= sample_bytes.saturating_mul(2)),
-            "retained bytes should stay within the configured cap"
-        );
-
-        let mut oversized_queue =
-            DeferredPeerFrameQueue::<Vec<u8>>::new(8, sample_bytes, Duration::from_secs(1));
-        let _ = oversized_queue.enqueue(
-            peer_id.clone(),
-            mk_frame(32),
-            message::Topic::Other,
-            Some(7),
-            now,
-        );
-        let large_frame = mk_frame(1024);
-        let large_bytes =
-            crate::frame_queue_charge(crate::peer::data_message_wire_len(&large_frame))
-                .expect("large deferred fixture stream charge");
-        assert!(
-            large_bytes > sample_bytes,
-            "test must exercise a single frame larger than the byte cap"
-        );
-        let oversized_outcome = oversized_queue.enqueue(
-            peer_id.clone(),
-            large_frame,
-            message::Topic::Other,
-            Some(8),
-            now + Duration::from_millis(1),
-        );
-        assert_eq!(
-            oversized_outcome,
-            DeferredEnqueueOutcome {
-                expired: 0,
-                overflow: 1,
-                enqueued: false,
-            },
-            "a frame larger than the byte cap must be rejected"
-        );
-        let (oversized_queued, oversized_expired) =
-            oversized_queue.take_peer(&peer_id, now + Duration::from_millis(2));
-        assert_eq!(oversized_expired, 0);
-        assert_eq!(oversized_queued.len(), 1);
-        assert_eq!(oversized_queued[0].bound_connection_id, Some(7));
-        assert!(oversized_queued[0].wire_bytes <= sample_bytes);
-
-        let fresh_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let fresh_outcome = oversized_queue.enqueue(
-            fresh_peer.clone(),
-            mk_frame(1024),
-            message::Topic::ConsensusSafety,
-            None,
-            now + Duration::from_millis(3),
-        );
-        assert!(!fresh_outcome.enqueued);
-        assert!(
-            !oversized_queue.safety_by_peer.contains_key(&fresh_peer),
-            "rejecting an oversized safety frame must not allocate peer queue state"
-        );
-    }
-
-    #[test]
-    fn deferred_safety_and_progress_share_one_exact_peer_cap_without_eviction() {
-        let _guard = deferred_send_test_guard();
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let now = tokio::time::Instant::now();
-        let frame = || {
-            RelayMessage::new(
-                peer_id.clone(),
-                RelayTarget::Direct(peer_id.clone()),
-                DEFAULT_RELAY_TTL,
-                Priority::High,
-                DummyMsg,
-            )
-        };
-        let frame_bytes = crate::frame_queue_charge(
-            crate::peer::checked_data_message_wire_len(&frame())
-                .expect("count deferred-frame fixture"),
-        )
-        .expect("deferred fixture stream charge");
-        let byte_cap = frame_bytes.checked_mul(2).expect("small fixture cap");
-        let mut queue =
-            DeferredPeerFrameQueue::<DummyMsg>::new(8, byte_cap, Duration::from_secs(1));
-
-        assert!(
-            queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame(),
-                    message::Topic::ConsensusSafety,
-                    Some(1),
-                    now,
-                )
-                .enqueued
-        );
-        assert!(
-            queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame(),
-                    message::Topic::BlockSync,
-                    Some(2),
-                    now + Duration::from_millis(1),
-                )
-                .enqueued
-        );
-        let replacement = queue.enqueue(
-            peer_id.clone(),
-            frame(),
-            message::Topic::BlockSync,
-            Some(3),
-            now + Duration::from_millis(2),
-        );
-        assert!(!replacement.enqueued);
-        assert_eq!(replacement.overflow, 1);
-        assert_eq!(queue.safety_by_peer[&peer_id].len(), 1);
-        assert_eq!(queue.by_peer[&peer_id].len(), 1);
-
-        let safety_replacement = queue.enqueue(
-            peer_id.clone(),
-            frame(),
-            message::Topic::ConsensusSafety,
-            Some(4),
-            now + Duration::from_millis(3),
-        );
-        assert!(!safety_replacement.enqueued);
-        assert_eq!(safety_replacement.overflow, 1);
-        assert_eq!(queue.by_peer[&peer_id].len(), 1);
-        assert_eq!(queue.safety_by_peer[&peer_id].len(), 1);
-
-        let (queued, expired) = queue.take_peer(&peer_id, now + Duration::from_millis(4));
-        assert_eq!(expired, 0);
-        assert_eq!(
-            DeferredPeerFrameQueue::retained_wire_bytes(&queued),
-            Some(byte_cap)
-        );
-        assert_eq!(
-            queued
-                .iter()
-                .map(|entry| entry.bound_connection_id)
-                .collect::<Vec<_>>(),
-            vec![Some(1), Some(2)]
-        );
-    }
-
-    #[test]
-    fn deferred_total_cap_rejects_cross_peer_ordinary_overflow_without_eviction() {
-        let _guard = deferred_send_test_guard();
-        let peers: Vec<_> = (0..3)
-            .map(|_| PeerId::from(KeyPair::random().public_key().clone()))
-            .collect();
-        let origin = PeerId::from(KeyPair::random().public_key().clone());
-        let target = peers[0].clone();
-        let frame = || {
-            RelayMessage::new(
-                origin.clone(),
-                RelayTarget::Direct(target.clone()),
-                DEFAULT_RELAY_TTL,
-                Priority::Low,
-                DummyMsg,
-            )
-        };
-        let frame_bytes = crate::frame_queue_charge(
-            crate::peer::checked_data_message_wire_len(&frame()).expect("count deferred fixture"),
-        )
-        .expect("deferred stream charge");
-        let total = frame_bytes.checked_mul(2).expect("small fixture total");
-        let mut queue = DeferredPeerFrameQueue::<DummyMsg>::new_with_total(
-            8,
-            usize::MAX,
-            total,
-            0,
-            crate::frame_queue_charge(0).expect("default frame overhead"),
-            Duration::from_secs(1),
-        )
-        .expect("valid aggregate deferred geometry");
-        let now = tokio::time::Instant::now();
-
-        for (index, peer) in peers[..2].iter().enumerate() {
-            let outcome = queue.enqueue(
-                peer.clone(),
-                frame(),
-                message::Topic::Other,
-                Some(u64::try_from(index).expect("small index")),
-                now + Duration::from_millis(u64::try_from(index).expect("small index")),
-            );
-            assert!(outcome.enqueued);
-            assert_eq!(outcome.overflow, 0);
-        }
-
-        let overflow = queue.enqueue(
-            peers[2].clone(),
-            frame(),
-            message::Topic::Other,
-            Some(2),
-            now + Duration::from_millis(2),
-        );
-        assert_eq!(
-            overflow,
-            DeferredEnqueueOutcome {
-                expired: 0,
-                overflow: 1,
-                enqueued: false,
-            }
-        );
-
-        assert!(queue.by_peer.contains_key(&peers[0]));
-        assert!(queue.by_peer.contains_key(&peers[1]));
-        assert!(!queue.by_peer.contains_key(&peers[2]));
-        assert_eq!(queue.aggregate_budget.retained_total(), total);
-        assert_eq!(queue.aggregate_budget.retained_ordinary(), total);
-    }
-
-    #[test]
-    fn deferred_total_safety_reserve_is_additive_and_disjoint_from_progress() {
-        let _guard = deferred_send_test_guard();
-        let peers: Vec<_> = (0..7)
-            .map(|_| PeerId::from(KeyPair::random().public_key().clone()))
-            .collect();
-        let origin = PeerId::from(KeyPair::random().public_key().clone());
-        let target = peers[0].clone();
-        let frame = || {
-            RelayMessage::new(
-                origin.clone(),
-                RelayTarget::Direct(target.clone()),
-                DEFAULT_RELAY_TTL,
-                Priority::High,
-                DummyMsg,
-            )
-        };
-        let frame_bytes = crate::frame_queue_charge(
-            crate::peer::checked_data_message_wire_len(&frame()).expect("count deferred fixture"),
-        )
-        .expect("deferred stream charge");
-        let total = frame_bytes.checked_mul(3).expect("small fixture total");
-        let mut queue = DeferredPeerFrameQueue::<DummyMsg>::new_with_total(
-            8,
-            usize::MAX,
-            total,
-            frame_bytes,
-            crate::frame_queue_charge(0).expect("default frame overhead"),
-            Duration::from_secs(1),
-        )
-        .expect("valid aggregate deferred geometry");
-        let now = tokio::time::Instant::now();
-        let enqueue = |queue: &mut DeferredPeerFrameQueue<DummyMsg>,
-                       peer_index: usize,
-                       topic: message::Topic| {
-            queue.enqueue(
-                peers[peer_index].clone(),
-                frame(),
-                topic,
-                Some(u64::try_from(peer_index).expect("small peer index")),
-                now + Duration::from_millis(u64::try_from(peer_index).expect("small peer index")),
-            )
-        };
-
-        assert!(enqueue(&mut queue, 0, message::Topic::BlockSync).enqueued);
-        assert!(enqueue(&mut queue, 1, message::Topic::BlockSync).enqueued);
-        let third_ordinary = enqueue(&mut queue, 2, message::Topic::BlockSync);
-        assert!(!third_ordinary.enqueued);
-        assert_eq!(third_ordinary.overflow, 1);
-        assert!(queue.by_peer.contains_key(&peers[0]));
-        assert!(queue.by_peer.contains_key(&peers[1]));
-        assert!(!queue.by_peer.contains_key(&peers[2]));
-
-        assert!(
-            enqueue(&mut queue, 3, message::Topic::ConsensusSafety).enqueued,
-            "safety must use the additive reserve without evicting ordinary ownership"
-        );
-        let second_safety = enqueue(&mut queue, 4, message::Topic::ConsensusSafety);
-        assert!(!second_safety.enqueued);
-        assert_eq!(second_safety.overflow, 1);
-        assert!(queue.by_peer.contains_key(&peers[0]));
-        assert!(queue.by_peer.contains_key(&peers[1]));
-        assert!(
-            queue.safety_by_peer.contains_key(&peers[3]),
-            "new safety work must not discard an already admitted safety witness"
-        );
-        for peer in &peers[4..=6] {
-            assert!(!queue.safety_by_peer.contains_key(peer));
-        }
-        assert_eq!(queue.aggregate_budget.retained_total(), total);
-        assert_eq!(queue.aggregate_budget.retained_ordinary(), frame_bytes * 2);
-    }
-
-    #[test]
-    fn deferred_aggregate_lease_survives_take_restore_and_releases_on_ttl() {
-        let _guard = deferred_send_test_guard();
-        let peer = PeerId::from(KeyPair::random().public_key().clone());
-        let frame = RelayMessage::new(
-            peer.clone(),
-            RelayTarget::Direct(peer.clone()),
-            DEFAULT_RELAY_TTL,
-            Priority::Low,
-            DummyMsg,
-        );
-        let frame_bytes = crate::frame_queue_charge(
-            crate::peer::checked_data_message_wire_len(&frame).expect("count deferred fixture"),
-        )
-        .expect("deferred stream charge");
-        let mut queue = DeferredPeerFrameQueue::<DummyMsg>::new_with_total(
-            8,
-            usize::MAX,
-            frame_bytes,
-            0,
-            crate::frame_queue_charge(0).expect("default frame overhead"),
-            Duration::from_millis(5),
-        )
-        .expect("valid aggregate deferred geometry");
-        let now = tokio::time::Instant::now();
-        assert!(
-            queue
-                .enqueue(peer.clone(), frame, message::Topic::Other, Some(7), now,)
-                .enqueued
-        );
-        assert_eq!(queue.aggregate_budget.retained_total(), frame_bytes);
-
-        let (taken, expired) = queue.take_peer(&peer, now + Duration::from_millis(1));
-        assert_eq!(expired, 0);
-        assert_eq!(queue.aggregate_budget.retained_total(), frame_bytes);
-        queue.restore_peer(peer.clone(), taken);
-        assert_eq!(queue.aggregate_budget.retained_total(), frame_bytes);
-
-        let (expired_entries, expired) = queue.take_peer(&peer, now + Duration::from_millis(20));
-        assert!(expired_entries.is_empty());
-        assert_eq!(expired, 1);
-        assert_eq!(queue.aggregate_budget.retained_total(), 0);
-    }
-
-    #[test]
-    fn missing_session_defers_frame_and_schedules_reconnect() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45679);
-        network.current_topology.insert(peer_id.clone());
-        network
-            .current_peers_addresses
-            .push((peer_id.clone(), peer_addr.clone()));
-
-        let now = tokio::time::Instant::now();
-        network.retry_backoff.insert(
-            peer_id.clone(),
-            HashMap::from([(
-                peer_addr.to_string(),
-                (now + Duration::from_secs(1), Duration::from_millis(25)),
-            )]),
-        );
-
-        let deferred_before = deferred_send_enqueued_count();
-        let reconnect_before = session_reconnect_total();
-
-        let frame = RelayMessage::new(
-            network.self_id.clone(),
-            RelayTarget::Direct(peer_id.clone()),
-            DEFAULT_RELAY_TTL,
-            Priority::Low,
-            DummyMsg,
-        );
-        assert!(
-            network.send_frame_to_peer(&peer_id, frame, message::Topic::Other),
-            "frame should be deferred when peer session is missing"
-        );
-        assert_eq!(
-            network
-                .deferred_send_queue
-                .by_peer
-                .get(&peer_id)
-                .map(VecDeque::len),
-            Some(1),
-            "missing-session send should enqueue exactly one deferred frame"
-        );
-        assert!(
-            !network.pending_connects.is_empty() || !network.connecting_peers.is_empty(),
-            "missing-session defer should schedule reconnect work"
-        );
-        assert!(
-            deferred_send_enqueued_count() >= deferred_before.saturating_add(1),
-            "deferred send counter should increment"
-        );
-        assert!(
-            session_reconnect_total() >= reconnect_before.saturating_add(1),
-            "reconnect counter should increment"
-        );
-    }
-
-    #[test]
-    fn unknown_peer_cannot_allocate_deferred_queue_state() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let frame = RelayMessage::new(
-            network.self_id.clone(),
-            RelayTarget::Direct(peer_id.clone()),
-            DEFAULT_RELAY_TTL,
-            Priority::Low,
-            DummyMsg,
-        );
-
-        assert!(
-            !network.send_frame_to_peer(&peer_id, frame, message::Topic::Other),
-            "a target outside the admitted topology must be rejected"
-        );
-        assert!(!network.deferred_send_queue.by_peer.contains_key(&peer_id));
-        assert!(
-            !network
-                .deferred_send_queue
-                .safety_by_peer
-                .contains_key(&peer_id)
-        );
-    }
-
-    #[test]
-    fn outside_topology_retransmit_is_not_misreported_as_delivered() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let frame = RelayMessage::new(
-            network.self_id.clone(),
-            RelayTarget::Direct(peer_id.clone()),
-            DEFAULT_RELAY_TTL,
-            Priority::High,
-            DeferredProgressMsg::Lane(1),
-        );
-
-        assert!(!network.send_frame_to_peer(&peer_id, frame, message::Topic::Consensus));
-        assert!(!network.deferred_send_queue.by_peer.contains_key(&peer_id));
-    }
-
-    #[test]
-    fn missing_session_retains_unbound_consensus_frame_and_schedules_reconnect() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45681);
-        network.current_topology.insert(peer_id.clone());
-        network
-            .current_peers_addresses
-            .push((peer_id.clone(), peer_addr.clone()));
-        let now = tokio::time::Instant::now();
-        network.retry_backoff.insert(
-            peer_id.clone(),
-            HashMap::from([(
-                peer_addr.to_string(),
-                (now + Duration::from_secs(1), Duration::from_millis(25)),
-            )]),
-        );
-
-        let deferred_before = deferred_send_enqueued_count();
-        let reconnect_before = session_reconnect_total();
-
-        let frame = RelayMessage::new(
-            network.self_id.clone(),
-            RelayTarget::Direct(peer_id.clone()),
-            DEFAULT_RELAY_TTL,
-            Priority::High,
-            DummyMsg,
-        );
-        assert!(
-            network.send_frame_to_peer(&peer_id, frame, message::Topic::Consensus),
-            "bounded admission should retain missing-session consensus progress"
-        );
-        let entries = network
-            .deferred_send_queue
-            .by_peer
-            .get(&peer_id)
-            .expect("missing-session consensus progress should be retained");
-        assert_eq!(entries.len(), 1);
-        assert_eq!(
-            entries.front().and_then(|entry| entry.bound_connection_id),
-            None
-        );
-        assert_eq!(
-            deferred_send_enqueued_count(),
-            deferred_before.saturating_add(1),
-            "retaining consensus progress should increment the deferred-send counter"
-        );
-        assert!(
-            session_reconnect_total() >= reconnect_before.saturating_add(1),
-            "missing-session consensus sends should schedule reconnect work"
-        );
-    }
-
-    #[test]
-    fn missing_session_defers_consensus_but_not_control() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network_with::<RouteMsg>() else {
-            return;
-        };
-
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45697);
-        network.current_topology.insert(peer_id.clone());
-        network
-            .current_peers_addresses
-            .push((peer_id.clone(), peer_addr.clone()));
-        let now = tokio::time::Instant::now();
-        network.retry_backoff.insert(
-            peer_id.clone(),
-            HashMap::from([(
-                peer_addr.to_string(),
-                (now + Duration::from_secs(1), Duration::from_millis(25)),
-            )]),
-        );
-
-        let lane = RelayMessage::new(
-            network.self_id.clone(),
-            RelayTarget::Direct(peer_id.clone()),
-            DEFAULT_RELAY_TTL,
-            Priority::High,
-            RouteMsg::Lane,
-        );
-        assert!(
-            network.send_frame_to_peer(&peer_id, lane, message::Topic::Consensus),
-            "consensus traffic is reliable progress"
-        );
-
-        let control = RelayMessage::new(
-            network.self_id.clone(),
-            RelayTarget::Direct(peer_id.clone()),
-            DEFAULT_RELAY_TTL,
-            Priority::High,
-            RouteMsg::Control,
-        );
-        assert!(
-            !network.send_frame_to_peer(&peer_id, control, message::Topic::Control),
-            "general control must stay lossy when no authenticated session exists"
-        );
-        let entries = network
-            .deferred_send_queue
-            .by_peer
-            .get(&peer_id)
-            .expect("consensus frame should remain retained");
-        assert_eq!(entries.len(), 1);
-        assert!(matches!(
-            entries.front().map(|entry| entry.frame.payload),
-            Some(RouteMsg::Lane)
-        ));
-    }
-
-    #[test]
-    fn actor_progress_bypasses_full_deferred_owner_and_waits_for_writer_flush() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        network.deferred_send_queue =
-            DeferredPeerFrameQueue::new(1, usize::MAX, Duration::from_secs(60));
-
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45698);
-        network.current_topology.insert(peer_id.clone());
-        network
-            .current_peers_addresses
-            .push((peer_id.clone(), peer_addr.clone()));
-        let (handle, mut receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        insert_ref_peer(
-            &mut network,
-            peer_id.clone(),
-            peer_addr.clone(),
-            106,
-            handle,
-            true,
-        );
-        let now = tokio::time::Instant::now();
-        network.retry_backoff.insert(
-            peer_id.clone(),
-            HashMap::from([(
-                peer_addr.to_string(),
-                (now + Duration::from_secs(1), Duration::from_millis(25)),
-            )]),
-        );
-        let occupied = RelayMessage::new(
-            network.self_id.clone(),
-            RelayTarget::Direct(peer_id.clone()),
-            DEFAULT_RELAY_TTL,
-            Priority::High,
-            DeferredProgressMsg::Chunk(1),
-        );
-        assert!(
-            network
-                .deferred_send_queue
-                .enqueue(
-                    peer_id.clone(),
-                    occupied,
-                    message::Topic::ConsensusChunk,
-                    None,
-                    now,
-                )
-                .enqueued
-        );
-
-        let actor_budget = NetworkActorByteBudget::new(1, 0).expect("test actor owner");
-        let actor_lease = actor_budget
-            .try_reserve(1, false)
-            .expect("reserve exact actor owner");
-        let admitted = AdmittedNetworkMessage::new(
-            NetworkMessage::Post(Post {
-                data: DeferredProgressMsg::Lane(99),
-                peer_id: peer_id.clone(),
-                priority: Priority::High,
-            }),
-            actor_lease,
-        );
-
-        let retained = network
-            .dispatch_reliable_actor_message(admitted)
-            .expect_err("peer mailbox admission must not retire actor ownership");
-        assert_eq!(actor_budget.retained().total, 1);
-        assert_eq!(
-            network
-                .deferred_send_queue
-                .by_peer
-                .get(&peer_id)
-                .map_or(0, VecDeque::len),
-            1,
-            "actor-owned progress must not duplicate itself into deferred ownership"
-        );
-        assert_eq!(
-            receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("synthetic writer must receive actor-owned progress")
-                .payload,
-            DeferredProgressMsg::Lane(99)
-        );
-
-        assert!(
-            network.dispatch_reliable_actor_message(retained).is_ok(),
-            "only a successful writer flush may retire actor ownership"
-        );
-        assert_eq!(actor_budget.retained().total, 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn reply_flush_ack_completes_only_after_peer_writer_flush() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        network.reply_writer_flush_timeout = Duration::from_millis(10);
-        let (mut handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        handle.reply_route_owner = Arc::clone(&network.reply_route_owner);
-
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45718);
-        let connection_id = 138;
-        let (peer_handle, mut peer_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        insert_ref_peer(
-            &mut network,
-            delivery_peer.clone(),
-            peer_addr,
-            connection_id,
-            peer_handle,
-            true,
-        );
-        let tenure =
-            test_reply_tenure(&network.reply_route_owner, delivery_peer, connection_id, 32);
-        assert!(
-            network
-                .reply_route_tenures
-                .insert(connection_id, Arc::clone(&tenure))
-                .is_none()
-        );
-        let route = NetworkReplyRoute::new(semantic_target.clone(), tenure, 47);
-        let mut completion = handle
-            .post_reply_recoverable_with_flush_ack(
-                Post {
-                    data: DeferredProgressMsg::Lane(77),
-                    peer_id: semantic_target,
-                    priority: Priority::High,
-                },
-                &route,
-                None,
-            )
-            .expect("reply enters actor ownership")
-            .expect("new reply admission returns one completion");
-        let admitted = progress_rx.try_recv().expect("admitted reply actor item");
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Pending);
-
-        let retained = network
-            .dispatch_reliable_actor_message(admitted)
-            .expect_err("peer-writer admission alone cannot complete the reply");
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Pending);
-        tokio::time::advance(network.reply_writer_flush_timeout).await;
-        assert_eq!(
-            peer_receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("peer writer receives and flushes the exact reply")
-                .payload,
-            DeferredProgressMsg::Lane(77)
-        );
-        assert_eq!(
-            completion.poll(),
-            NetworkReplyFlushAckStatus::Pending,
-            "only the network actor may publish its observed writer flush"
-        );
-
-        assert!(
-            network.dispatch_reliable_actor_message(retained).is_ok(),
-            "a ready flush acknowledgement must win at the exact deadline"
-        );
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Flushed);
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Flushed);
-        assert!(route.is_reply_writable());
-        assert!(!peer_receivers.termination_requested());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn ready_exact_reply_flush_wins_route_retirement() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let (mut handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        handle.reply_route_owner = Arc::clone(&network.reply_route_owner);
-
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let connection_id = 145;
-        let (peer_handle, mut peer_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        insert_ref_peer(
-            &mut network,
-            delivery_peer.clone(),
-            socket_addr!(127.0.0.1:45725),
-            connection_id,
-            peer_handle,
-            true,
-        );
-        let tenure =
-            test_reply_tenure(&network.reply_route_owner, delivery_peer, connection_id, 37);
-        assert!(
-            network
-                .reply_route_tenures
-                .insert(connection_id, Arc::clone(&tenure))
-                .is_none()
-        );
-        let route = NetworkReplyRoute::new(semantic_target.clone(), Arc::clone(&tenure), 52);
-        let mut completion = handle
-            .post_reply_recoverable_with_flush_ack(
-                Post {
-                    data: DeferredProgressMsg::Lane(82),
-                    peer_id: semantic_target,
-                    priority: Priority::High,
-                },
-                &route,
-                None,
-            )
-            .expect("reply enters actor ownership")
-            .expect("new reply admission returns one completion");
-        let admitted = progress_rx.try_recv().expect("admitted reply actor item");
-        let retained = network
-            .dispatch_reliable_actor_message(admitted)
-            .expect_err("peer-writer admission awaits completion");
-        assert_eq!(
-            peer_receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("old writer publishes the exact full-flush witness")
-                .payload,
-            DeferredProgressMsg::Lane(82)
-        );
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Pending);
-
-        tenure.cancel();
-        assert!(!route.is_active());
-        assert!(
-            network.dispatch_reliable_actor_message(retained).is_ok(),
-            "an already-published exact flush must win route retirement"
-        );
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Flushed);
-        assert_eq!(handle.network_actor_progress_budget.retained(), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn ready_exact_reply_flush_wins_connection_replacement() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        network.reply_writer_flush_timeout = Duration::from_millis(10);
-        let (mut handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        handle.reply_route_owner = Arc::clone(&network.reply_route_owner);
-
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let old_connection_id = 146;
-        let replacement_connection_id = 147;
-        let (old_handle, mut old_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        insert_ref_peer(
-            &mut network,
-            delivery_peer.clone(),
-            socket_addr!(127.0.0.1:45726),
-            old_connection_id,
-            old_handle,
-            true,
-        );
-        let tenure = test_reply_tenure(
-            &network.reply_route_owner,
-            delivery_peer.clone(),
-            old_connection_id,
-            38,
-        );
-        assert!(
-            network
-                .reply_route_tenures
-                .insert(old_connection_id, Arc::clone(&tenure))
-                .is_none()
-        );
-        let route = NetworkReplyRoute::new(semantic_target.clone(), tenure, 53);
-        let mut completion = handle
-            .post_reply_recoverable_with_flush_ack(
-                Post {
-                    data: DeferredProgressMsg::Lane(83),
-                    peer_id: semantic_target,
-                    priority: Priority::High,
-                },
-                &route,
-                None,
-            )
-            .expect("reply enters actor ownership")
-            .expect("new reply admission returns one completion");
-        let admitted = progress_rx.try_recv().expect("admitted reply actor item");
-        let retained = network
-            .dispatch_reliable_actor_message(admitted)
-            .expect_err("old peer writer owns the exact occurrence");
-        assert_eq!(
-            old_receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("old writer publishes the exact full-flush witness")
-                .payload,
-            DeferredProgressMsg::Lane(83)
-        );
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Pending);
-
-        let (replacement_handle, replacement_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        insert_ref_peer(
-            &mut network,
-            delivery_peer.clone(),
-            socket_addr!(127.0.0.1:45727),
-            replacement_connection_id,
-            replacement_handle,
-            true,
-        );
-        tokio::time::advance(network.reply_writer_flush_timeout).await;
-        assert!(
-            network.dispatch_reliable_actor_message(retained).is_ok(),
-            "an already-published exact flush must win replacement and deadline observation"
-        );
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Flushed);
-        assert_eq!(
-            network
-                .peers
-                .get(&delivery_peer)
-                .expect("replacement remains current")
-                .conn_id,
-            replacement_connection_id
-        );
-
-        assert!(
-            !network.expire_reply_writer_occurrence(&route, old_connection_id),
-            "an obsolete timeout cannot terminate the replacement after flush"
-        );
-        assert!(!replacement_receivers.termination_requested());
-        assert!(
-            !network
-                .terminating_connections
-                .contains(&replacement_connection_id)
-        );
-        assert_eq!(handle.network_actor_progress_budget.retained(), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn terminal_fence_observes_deadline_flush_published_after_initial_poll() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        network.reply_writer_flush_timeout = Duration::from_millis(10);
-        let (mut handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        handle.reply_route_owner = Arc::clone(&network.reply_route_owner);
-
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let connection_id = 152;
-        let (peer_handle, mut peer_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        insert_ref_peer(
-            &mut network,
-            delivery_peer.clone(),
-            socket_addr!(127.0.0.1:45730),
-            connection_id,
-            peer_handle,
-            true,
-        );
-        let tenure =
-            test_reply_tenure(&network.reply_route_owner, delivery_peer, connection_id, 40);
-        assert!(
-            network
-                .reply_route_tenures
-                .insert(connection_id, Arc::clone(&tenure))
-                .is_none()
-        );
-        let route = NetworkReplyRoute::new(semantic_target.clone(), tenure, 55);
-        let mut completion = handle
-            .post_reply_recoverable_with_flush_ack(
-                Post {
-                    data: DeferredProgressMsg::Lane(85),
-                    peer_id: semantic_target,
-                    priority: Priority::High,
-                },
-                &route,
-                None,
-            )
-            .expect("reply enters actor ownership")
-            .expect("new reply admission returns one completion");
-        let admitted = progress_rx.try_recv().expect("admitted reply actor item");
-        let retained = network
-            .dispatch_reliable_actor_message(admitted)
-            .expect_err("peer-writer admission awaits completion");
-
-        tokio::time::advance(network.reply_writer_flush_timeout).await;
-        assert!(
-            network
-                .dispatch_reliable_actor_message_inner(retained, || {
-                    assert_eq!(
-                        peer_receivers
-                            .try_recv_any_and_acknowledge_flush()
-                            .expect("writer publishes after the optimistic poll")
-                            .payload,
-                        DeferredProgressMsg::Lane(85)
-                    );
-                })
-                .is_ok(),
-            "the terminal fence must observe a deadline-gap flush"
-        );
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Flushed);
-        assert!(route.is_reply_writable());
-        assert!(!peer_receivers.termination_requested());
-        assert!(!network.terminating_connections.contains(&connection_id));
-        assert_eq!(handle.network_actor_progress_budget.retained(), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn terminal_fence_observes_replacement_flush_published_after_initial_poll() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let (mut handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        handle.reply_route_owner = Arc::clone(&network.reply_route_owner);
-
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let old_connection_id = 153;
-        let replacement_connection_id = 154;
-        let (old_handle, mut old_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        insert_ref_peer(
-            &mut network,
-            delivery_peer.clone(),
-            socket_addr!(127.0.0.1:45731),
-            old_connection_id,
-            old_handle,
-            true,
-        );
-        let tenure = test_reply_tenure(
-            &network.reply_route_owner,
-            delivery_peer.clone(),
-            old_connection_id,
-            41,
-        );
-        assert!(
-            network
-                .reply_route_tenures
-                .insert(old_connection_id, Arc::clone(&tenure))
-                .is_none()
-        );
-        let route = NetworkReplyRoute::new(semantic_target.clone(), tenure, 56);
-        let mut completion = handle
-            .post_reply_recoverable_with_flush_ack(
-                Post {
-                    data: DeferredProgressMsg::Lane(86),
-                    peer_id: semantic_target,
-                    priority: Priority::High,
-                },
-                &route,
-                None,
-            )
-            .expect("reply enters actor ownership")
-            .expect("new reply admission returns one completion");
-        let admitted = progress_rx.try_recv().expect("admitted reply actor item");
-        let retained = network
-            .dispatch_reliable_actor_message(admitted)
-            .expect_err("old peer writer owns the exact occurrence");
-
-        let (replacement_handle, replacement_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        insert_ref_peer(
-            &mut network,
-            delivery_peer.clone(),
-            socket_addr!(127.0.0.1:45732),
-            replacement_connection_id,
-            replacement_handle,
-            true,
-        );
-        assert!(
-            network
-                .dispatch_reliable_actor_message_inner(retained, || {
-                    assert_eq!(
-                        old_receivers
-                            .try_recv_consensus_and_acknowledge_flush()
-                            .expect("old writer publishes after the optimistic poll")
-                            .payload,
-                        DeferredProgressMsg::Lane(86)
-                    );
-                })
-                .is_ok(),
-            "the terminal fence must observe a replacement-gap flush"
-        );
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Flushed);
-        assert!(route.is_reply_writable());
-        assert_eq!(
-            network
-                .peers
-                .get(&delivery_peer)
-                .expect("replacement remains current")
-                .conn_id,
-            replacement_connection_id
-        );
-        assert!(!old_receivers.termination_requested());
-        assert!(!replacement_receivers.termination_requested());
-        assert!(
-            !network
-                .terminating_connections
-                .contains(&replacement_connection_id)
-        );
-        assert_eq!(handle.network_actor_progress_budget.retained(), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn terminal_fence_observes_inactive_route_flush_published_after_initial_poll() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let (mut handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        handle.reply_route_owner = Arc::clone(&network.reply_route_owner);
-
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let connection_id = 155;
-        let (peer_handle, mut peer_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        insert_ref_peer(
-            &mut network,
-            delivery_peer.clone(),
-            socket_addr!(127.0.0.1:45733),
-            connection_id,
-            peer_handle,
-            true,
-        );
-        let tenure =
-            test_reply_tenure(&network.reply_route_owner, delivery_peer, connection_id, 42);
-        assert!(
-            network
-                .reply_route_tenures
-                .insert(connection_id, Arc::clone(&tenure))
-                .is_none()
-        );
-        let route = NetworkReplyRoute::new(semantic_target.clone(), Arc::clone(&tenure), 57);
-        let mut completion = handle
-            .post_reply_recoverable_with_flush_ack(
-                Post {
-                    data: DeferredProgressMsg::Lane(87),
-                    peer_id: semantic_target,
-                    priority: Priority::High,
-                },
-                &route,
-                None,
-            )
-            .expect("reply enters actor ownership")
-            .expect("new reply admission returns one completion");
-        let admitted = progress_rx.try_recv().expect("admitted reply actor item");
-        let retained = network
-            .dispatch_reliable_actor_message(admitted)
-            .expect_err("peer-writer admission awaits completion");
-
-        tenure.cancel();
-        assert!(!route.is_active());
-        assert!(
-            network
-                .dispatch_reliable_actor_message_inner(retained, || {
-                    assert_eq!(
-                        peer_receivers
-                            .try_recv_any_and_acknowledge_flush()
-                            .expect("writer publishes after the optimistic poll")
-                            .payload,
-                        DeferredProgressMsg::Lane(87)
-                    );
-                })
-                .is_ok(),
-            "the terminal fence must observe an inactive-route-gap flush"
-        );
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Flushed);
-        assert!(!peer_receivers.termination_requested());
-        assert!(!network.terminating_connections.contains(&connection_id));
-        assert_eq!(handle.network_actor_progress_budget.retained(), 0);
-    }
-
-    #[test]
-    fn terminal_fence_observes_send_before_close_and_rejects_send_after_close() {
-        let exact_target = PeerId::from(KeyPair::random().public_key().clone());
-        let (ready_sender, ready_receiver) = tokio::sync::oneshot::channel();
-        let mut ready = HashMap::from([(
-            exact_target.clone(),
-            PendingWriterFlush {
-                receiver: ready_receiver,
-            },
-        )]);
-        assert!(ready_sender.send(()).is_ok());
-        assert!(exact_reply_flush_wins_terminal_fence(
-            &mut ready,
-            Some(&exact_target)
-        ));
-        assert!(ready.is_empty());
-
-        let (late_sender, late_receiver) = tokio::sync::oneshot::channel();
-        let mut late = HashMap::from([(
-            exact_target.clone(),
-            PendingWriterFlush {
-                receiver: late_receiver,
-            },
-        )]);
-        assert!(!exact_reply_flush_wins_terminal_fence(
-            &mut late,
-            Some(&exact_target)
-        ));
-        assert!(late.is_empty());
-        assert!(
-            late_sender.send(()).is_err(),
-            "a writer which loses the terminal close cannot publish success"
-        );
-
-        let (topology_sender, topology_receiver) = tokio::sync::oneshot::channel();
-        let mut topology = HashMap::from([(
-            exact_target.clone(),
-            PendingWriterFlush {
-                receiver: topology_receiver,
-            },
-        )]);
-        assert!(!exact_reply_flush_wins_terminal_fence(&mut topology, None));
-        assert_eq!(topology.len(), 1);
-        assert!(
-            topology_sender.send(()).is_ok(),
-            "topology traffic must not enter the exact-reply terminal fence"
-        );
-        assert!(matches!(
-            topology
-                .get_mut(&exact_target)
-                .expect("topology receiver remains owned")
-                .receiver
-                .try_recv(),
-            Ok(())
-        ));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn cancelled_pending_exact_reply_observes_ready_flush_before_release() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let (mut handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        handle.reply_route_owner = Arc::clone(&network.reply_route_owner);
-
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let connection_id = 156;
-        let (peer_handle, mut peer_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        insert_ref_peer(
-            &mut network,
-            delivery_peer.clone(),
-            socket_addr!(127.0.0.1:45734),
-            connection_id,
-            peer_handle,
-            true,
-        );
-        let tenure =
-            test_reply_tenure(&network.reply_route_owner, delivery_peer, connection_id, 43);
-        assert!(
-            network
-                .reply_route_tenures
-                .insert(connection_id, Arc::clone(&tenure))
-                .is_none()
-        );
-        let route = NetworkReplyRoute::new(semantic_target.clone(), Arc::clone(&tenure), 58);
-        let mut completion = handle
-            .post_reply_recoverable_with_flush_ack(
-                Post {
-                    data: DeferredProgressMsg::Lane(88),
-                    peer_id: semantic_target,
-                    priority: Priority::High,
-                },
-                &route,
-                None,
-            )
-            .expect("reply enters actor ownership")
-            .expect("new reply admission returns one completion");
-        let admitted = progress_rx.try_recv().expect("admitted reply actor item");
-        let retained = network
-            .dispatch_reliable_actor_message(admitted)
-            .expect_err("peer-writer admission awaits completion");
-        let mut pending = ReliableActorPending::new(4);
-        pending.push_back(retained);
-
-        tenure.cancel();
-        assert!(!route.is_active());
-        assert_eq!(
-            peer_receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("writer publishes while the cancelled item is queued")
-                .payload,
-            DeferredProgressMsg::Lane(88)
-        );
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Pending);
-        assert_eq!(pending.release_cancelled_targets(), 1);
-        assert_eq!(pending.len(), 0);
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Flushed);
-        assert!(!peer_receivers.termination_requested());
-        assert_eq!(handle.network_actor_progress_budget.retained(), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn pending_queue_drop_observes_ready_exact_flush_before_shutdown_close() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let (mut handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        handle.reply_route_owner = Arc::clone(&network.reply_route_owner);
-
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let connection_id = 157;
-        let (peer_handle, mut peer_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        insert_ref_peer(
-            &mut network,
-            delivery_peer.clone(),
-            socket_addr!(127.0.0.1:45735),
-            connection_id,
-            peer_handle,
-            true,
-        );
-        let tenure =
-            test_reply_tenure(&network.reply_route_owner, delivery_peer, connection_id, 44);
-        assert!(
-            network
-                .reply_route_tenures
-                .insert(connection_id, Arc::clone(&tenure))
-                .is_none()
-        );
-        let route = NetworkReplyRoute::new(semantic_target.clone(), tenure, 59);
-        let mut completion = handle
-            .post_reply_recoverable_with_flush_ack(
-                Post {
-                    data: DeferredProgressMsg::Lane(89),
-                    peer_id: semantic_target,
-                    priority: Priority::High,
-                },
-                &route,
-                None,
-            )
-            .expect("reply enters actor ownership")
-            .expect("new reply admission returns one completion");
-        let admitted = progress_rx.try_recv().expect("admitted reply actor item");
-        let retained = network
-            .dispatch_reliable_actor_message(admitted)
-            .expect_err("peer-writer admission awaits completion");
-        let mut pending = ReliableActorPending::new(4);
-        pending.push_back(retained);
-
-        assert_eq!(
-            peer_receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("writer publishes while the shutdown-owned item is queued")
-                .payload,
-            DeferredProgressMsg::Lane(89)
-        );
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Pending);
-        drop(pending);
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Flushed);
-        assert!(route.is_reply_writable());
-        assert!(!peer_receivers.termination_requested());
-        assert_eq!(handle.network_actor_progress_budget.retained(), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn nonready_exact_reply_ack_cannot_keep_stale_route_alive() {
-        for close_old_writer in [false, true] {
-            let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-                return;
-            };
-            let (mut handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-                handle_with_network_receivers::<DeferredProgressMsg>();
-            handle.reply_route_owner = Arc::clone(&network.reply_route_owner);
-
-            let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-            let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-            let old_connection_id = if close_old_writer { 149 } else { 148 };
-            let replacement_connection_id = if close_old_writer { 151 } else { 150 };
-            let (old_handle, old_receivers) =
-                crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-            insert_ref_peer(
-                &mut network,
-                delivery_peer.clone(),
-                socket_addr!(127.0.0.1:45728),
-                old_connection_id,
-                old_handle,
-                true,
-            );
-            let tenure = test_reply_tenure(
-                &network.reply_route_owner,
-                delivery_peer.clone(),
-                old_connection_id,
-                39,
-            );
-            assert!(
-                network
-                    .reply_route_tenures
-                    .insert(old_connection_id, Arc::clone(&tenure))
-                    .is_none()
-            );
-            let route = NetworkReplyRoute::new(semantic_target.clone(), tenure, 54);
-            let mut completion = handle
-                .post_reply_recoverable_with_flush_ack(
-                    Post {
-                        data: DeferredProgressMsg::Lane(84),
-                        peer_id: semantic_target,
-                        priority: Priority::High,
-                    },
-                    &route,
-                    None,
-                )
-                .expect("reply enters actor ownership")
-                .expect("new reply admission returns one completion");
-            let admitted = progress_rx.try_recv().expect("admitted reply actor item");
-            let retained = network
-                .dispatch_reliable_actor_message(admitted)
-                .expect_err("old peer writer owns the unflushed occurrence");
-            assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Pending);
-            let old_receivers = if close_old_writer {
-                drop(old_receivers);
-                None
-            } else {
-                Some(old_receivers)
-            };
-
-            let (replacement_handle, replacement_receivers) =
-                crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-            insert_ref_peer(
-                &mut network,
-                delivery_peer.clone(),
-                socket_addr!(127.0.0.1:45729),
-                replacement_connection_id,
-                replacement_handle,
-                true,
-            );
-            assert!(
-                network.dispatch_reliable_actor_message(retained).is_ok(),
-                "an empty or closed acknowledgement cannot retain a stale exact route"
-            );
-            assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Closed);
-            assert!(!route.is_reply_writable());
-            assert_eq!(
-                network
-                    .peers
-                    .get(&delivery_peer)
-                    .expect("replacement remains current")
-                    .conn_id,
-                replacement_connection_id
-            );
-            assert!(!replacement_receivers.termination_requested());
-            assert!(
-                !network
-                    .terminating_connections
-                    .contains(&replacement_connection_id)
-            );
-            assert_eq!(handle.network_actor_progress_budget.retained(), 0);
-            drop(old_receivers);
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn expired_exact_deadline_beats_closed_peer_writer_receiver() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        network.reply_writer_flush_timeout = Duration::from_millis(10);
-        let (mut handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        handle.reply_route_owner = Arc::clone(&network.reply_route_owner);
-
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let connection_id = 143;
-        let (peer_handle, peer_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        insert_ref_peer(
-            &mut network,
-            delivery_peer.clone(),
-            socket_addr!(127.0.0.1:45723),
-            connection_id,
-            peer_handle,
-            true,
-        );
-        let tenure =
-            test_reply_tenure(&network.reply_route_owner, delivery_peer, connection_id, 35);
-        network
-            .reply_route_tenures
-            .insert(connection_id, Arc::clone(&tenure));
-        let route = NetworkReplyRoute::new(semantic_target.clone(), tenure, 50);
-        let mut completion = handle
-            .post_reply_recoverable_with_flush_ack(
-                Post {
-                    data: DeferredProgressMsg::Lane(80),
-                    peer_id: semantic_target,
-                    priority: Priority::High,
-                },
-                &route,
-                None,
-            )
-            .expect("reply enters actor ownership")
-            .expect("new reply admission returns one completion");
-        let admitted = progress_rx.try_recv().expect("admitted reply actor item");
-        let retained = network
-            .dispatch_reliable_actor_message(admitted)
-            .expect_err("peer-writer admission awaits completion");
-
-        tokio::time::advance(network.reply_writer_flush_timeout).await;
-        drop(peer_receivers);
-        assert!(
-            network.dispatch_reliable_actor_message(retained).is_ok(),
-            "an expired occurrence must not evade timeout via a closed writer receiver"
-        );
-        assert_eq!(
-            completion.poll(),
-            NetworkReplyFlushAckStatus::TimedOut,
-            "only a published successful flush may win at the deadline"
-        );
-        assert!(!route.is_reply_writable());
-        assert_eq!(handle.network_actor_progress_budget.retained(), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn adaptive_reply_attempt_flushes_between_base_and_doubled_deadline() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let base = Duration::from_millis(10);
-        network.reply_writer_flush_timeout = base;
-        let (mut handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        handle.reply_route_owner = Arc::clone(&network.reply_route_owner);
-
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let connection_id = 144;
-        let (peer_handle, mut peer_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        insert_ref_peer(
-            &mut network,
-            delivery_peer.clone(),
-            socket_addr!(127.0.0.1:45724),
-            connection_id,
-            peer_handle,
-            true,
-        );
-        let tenure =
-            test_reply_tenure(&network.reply_route_owner, delivery_peer, connection_id, 36);
-        assert!(
-            network
-                .reply_route_tenures
-                .insert(connection_id, Arc::clone(&tenure))
-                .is_none()
-        );
-        let route = NetworkReplyRoute::new(semantic_target.clone(), tenure, 51);
-        let mut completion = handle
-            .post_reply_recoverable_with_flush_ack_at_attempt(
-                Post {
-                    data: DeferredProgressMsg::Lane(81),
-                    peer_id: semantic_target,
-                    priority: Priority::High,
-                },
-                &route,
-                None,
-                1,
-            )
-            .expect("adaptive retry enters actor ownership")
-            .expect("adaptive retry returns one completion");
-        let admitted = progress_rx
-            .try_recv()
-            .expect("admitted adaptive reply actor item");
-        let retained = network
-            .dispatch_reliable_actor_message(admitted)
-            .expect_err("writer admission awaits its flush");
-
-        tokio::time::advance(Duration::from_millis(15)).await;
-        let retained = network
-            .dispatch_reliable_actor_message(retained)
-            .expect_err("attempt one owns twice the base timeout");
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Pending);
-        assert!(route.is_reply_writable());
-        assert_eq!(
-            peer_receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("writer flushes between base and doubled deadline")
-                .payload,
-            DeferredProgressMsg::Lane(81)
-        );
-        assert!(network.dispatch_reliable_actor_message(retained).is_ok());
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Flushed);
-        assert_eq!(handle.network_actor_progress_budget.retained(), 0);
-    }
-
-    #[test]
-    fn adaptive_reply_timeout_scaling_handles_extreme_duration_without_panicking() {
-        assert_eq!(
-            scaled_reply_writer_flush_timeout(Duration::from_millis(1), 32),
-            Duration::from_millis(1_u64 << 32),
-            "u8 attempts must not saturate merely because a u32 multiplier cannot encode them"
-        );
-        assert_eq!(
-            scaled_reply_writer_flush_timeout(Duration::MAX, 1),
-            Duration::MAX
-        );
-        assert_eq!(
-            scaled_reply_writer_flush_timeout(Duration::from_millis(u64::MAX), u8::MAX),
-            Duration::MAX
-        );
-        let now = tokio::time::Instant::now();
-        let deadline = ExactReplyWriterDeadline {
-            admitted_at: now,
-            timeout: scaled_reply_writer_flush_timeout(Duration::MAX, u8::MAX),
-        };
-        assert!(!deadline.expired_at(now));
-    }
-
-    // TODO: Add a four-peer authenticated socket test whose Byzantine peer
-    // keeps the inbound idle timer alive with valid frames while never reading
-    // its outbound stream; assert this actor deadline still drains only that
-    // connection and preserves sibling progress.
-    #[tokio::test(start_paused = true)]
-    async fn full_exact_writer_queue_times_out_closes_route_and_releases_actor_budget() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        network.reply_writer_flush_timeout = Duration::from_millis(10);
-        network.disconnect_on_post_overflow = false;
-        let (mut handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        handle.reply_route_owner = Arc::clone(&network.reply_route_owner);
-
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45719);
-        let connection_id = 139;
-        let (peer_handle, peer_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        peer_handle
-            .post(RelayMessage::new(
-                network.self_id.clone(),
-                RelayTarget::Direct(semantic_target.clone()),
-                DEFAULT_RELAY_TTL,
-                Priority::High,
-                DeferredProgressMsg::Lane(1),
-            ))
-            .expect("prefill the cap-one peer-writer queue");
-        insert_ref_peer(
-            &mut network,
-            delivery_peer.clone(),
-            peer_addr,
-            connection_id,
-            peer_handle,
-            true,
-        );
-        let tenure =
-            test_reply_tenure(&network.reply_route_owner, delivery_peer, connection_id, 33);
-        assert!(
-            network
-                .reply_route_tenures
-                .insert(connection_id, Arc::clone(&tenure))
-                .is_none()
-        );
-        let route = NetworkReplyRoute::new(semantic_target.clone(), tenure, 48);
-        let mut completion = handle
-            .post_reply_recoverable_with_flush_ack(
-                Post {
-                    data: DeferredProgressMsg::Lane(78),
-                    peer_id: semantic_target,
-                    priority: Priority::High,
-                },
-                &route,
-                None,
-            )
-            .expect("reply enters actor ownership")
-            .expect("new reply admission returns one completion");
-        assert!(
-            handle.network_actor_progress_budget.retained() > 0,
-            "actor admission must retain the exact reply bytes"
-        );
-        let admitted = progress_rx.try_recv().expect("admitted reply actor item");
-        let retained = network
-            .dispatch_reliable_actor_message(admitted)
-            .expect_err("a full peer-writer queue retains actor ownership");
-
-        tokio::time::advance(Duration::from_millis(9)).await;
-        let retained = network
-            .dispatch_reliable_actor_message(retained)
-            .expect_err("retry polling must not reset or prematurely expire the deadline");
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Pending);
-        assert!(route.is_reply_writable());
-        assert!(!peer_receivers.termination_requested());
-
-        tokio::time::advance(Duration::from_millis(1)).await;
-        assert!(
-            network.dispatch_reliable_actor_message(retained).is_ok(),
-            "expired occurrence must release the actor owner"
-        );
-        assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::TimedOut);
-        assert_eq!(
-            completion.poll(),
-            NetworkReplyFlushAckStatus::TimedOut,
-            "timeout completion must remain terminal and never become flushed"
-        );
-        assert!(
-            route.is_active(),
-            "delivery authority drains separately from writer authority"
-        );
-        assert!(!route.is_reply_writable());
-        assert!(peer_receivers.termination_requested());
-        assert!(network.terminating_connections.contains(&connection_id));
-        assert_eq!(handle.network_actor_progress_budget.retained(), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn topology_writer_full_retry_does_not_acquire_exact_reply_deadline() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        network.reply_writer_flush_timeout = Duration::from_millis(10);
-        network.disconnect_on_post_overflow = false;
-        let (handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let _ = handle
-            .reliable_direct_topology
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reconcile(&HashSet::from([peer_id.clone()]), &handle.self_id);
-        let peer_addr = socket_addr!(127.0.0.1:45722);
-        let connection_id = 142;
-        let (peer_handle, mut peer_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        peer_handle
-            .post(RelayMessage::new(
-                network.self_id.clone(),
-                RelayTarget::Direct(peer_id.clone()),
-                DEFAULT_RELAY_TTL,
-                Priority::High,
-                DeferredProgressMsg::Lane(1),
-            ))
-            .expect("prefill the topology peer-writer queue");
-        insert_ref_peer(
-            &mut network,
-            peer_id.clone(),
-            peer_addr,
-            connection_id,
-            peer_handle,
-            true,
-        );
-
-        handle
-            .post_recoverable(
-                Post {
-                    data: DeferredProgressMsg::Lane(79),
-                    peer_id,
-                    priority: Priority::High,
-                },
-                None,
-            )
-            .expect("topology-authorized progress enters actor ownership");
-        let admitted = progress_rx
-            .try_recv()
-            .expect("topology-authorized actor item");
-        let retained = network
-            .dispatch_reliable_actor_message(admitted)
-            .expect_err("full topology writer retains actor ownership");
-
-        tokio::time::advance(Duration::from_secs(1)).await;
-        let retained = network
-            .dispatch_reliable_actor_message(retained)
-            .expect_err("topology retry remains independent of reply timeout");
-        assert!(!peer_receivers.termination_requested());
-        assert!(handle.network_actor_progress_budget.retained() > 0);
-
-        assert_eq!(
-            peer_receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("drain the prefilled topology writer slot")
-                .payload,
-            DeferredProgressMsg::Lane(1)
-        );
-        let retained = network
-            .dispatch_reliable_actor_message(retained)
-            .expect_err("writer admission still awaits its flush");
-        assert_eq!(
-            peer_receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("flush the topology actor occurrence")
-                .payload,
-            DeferredProgressMsg::Lane(79)
-        );
-        assert!(network.dispatch_reliable_actor_message(retained).is_ok());
-        assert_eq!(handle.network_actor_progress_budget.retained(), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn stale_reply_writer_deadline_does_not_terminate_replacement() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let old_connection_id = 140;
-        let replacement_connection_id = 141;
-        let tenure = test_reply_tenure(
-            &network.reply_route_owner,
-            delivery_peer.clone(),
-            old_connection_id,
-            34,
-        );
-        assert!(
-            network
-                .reply_route_tenures
-                .insert(old_connection_id, Arc::clone(&tenure))
-                .is_none()
-        );
-        let route = NetworkReplyRoute::new(semantic_target, tenure, 49);
-        let (replacement_handle, replacement_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        insert_ref_peer(
-            &mut network,
-            delivery_peer.clone(),
-            socket_addr!(127.0.0.1:45720),
-            replacement_connection_id,
-            replacement_handle,
-            true,
-        );
-
-        assert!(
-            !network.expire_reply_writer_occurrence(&route, old_connection_id),
-            "a stale timeout must not remove a replacement connection"
-        );
-        assert!(!route.is_reply_writable());
-        assert_eq!(
-            network
-                .peers
-                .get(&delivery_peer)
-                .expect("replacement remains current")
-                .conn_id,
-            replacement_connection_id
-        );
-        assert!(!replacement_receivers.termination_requested());
-        assert!(
-            !network
-                .terminating_connections
-                .contains(&replacement_connection_id)
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn reply_writer_deadline_retirement_is_idempotent() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let delivery_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
-        let connection_id = 142;
-        let tenure = test_reply_tenure(
-            &network.reply_route_owner,
-            delivery_peer.clone(),
-            connection_id,
-            35,
-        );
-        assert!(
-            network
-                .reply_route_tenures
-                .insert(connection_id, Arc::clone(&tenure))
-                .is_none()
-        );
-        let route = NetworkReplyRoute::new(semantic_target, tenure, 50);
-        let (peer_handle, peer_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        insert_ref_peer(
-            &mut network,
-            delivery_peer.clone(),
-            socket_addr!(127.0.0.1:45721),
-            connection_id,
-            peer_handle,
-            true,
-        );
-
-        assert!(network.expire_reply_writer_occurrence(&route, connection_id));
-        let terminating_after_first = network.terminating_connections.len();
-        let pending_connects_after_first = network.pending_connects.len();
-        assert!(
-            !network.expire_reply_writer_occurrence(&route, connection_id),
-            "the same timeout cannot cancel its connection twice"
-        );
-        assert_eq!(
-            network.terminating_connections.len(),
-            terminating_after_first
-        );
-        assert_eq!(network.pending_connects.len(), pending_connects_after_first);
-        assert!(peer_receivers.termination_requested());
-        assert!(!route.is_reply_writable());
-        assert!(!network.peers.contains_key(&delivery_peer));
-    }
-
-    #[test]
-    fn actor_progress_lease_survives_topology_transition() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45699);
-        let actor_budget = NetworkActorByteBudget::new(1, 0).expect("test actor owner");
-        let actor_lease = actor_budget
-            .try_reserve(1, false)
-            .expect("reserve exact actor owner");
-        let admitted = AdmittedNetworkMessage::new(
-            NetworkMessage::Post(Post {
-                data: DeferredProgressMsg::Lane(7),
-                peer_id: peer_id.clone(),
-                priority: Priority::High,
-            }),
-            actor_lease,
-        );
-
-        let retained = network
-            .dispatch_reliable_actor_message(admitted)
-            .expect_err("a target outside topology has no downstream owner");
-        assert_eq!(actor_budget.retained().total, 1);
-        assert!(!network.deferred_send_queue.by_peer.contains_key(&peer_id));
-
-        network.current_topology.insert(peer_id.clone());
-        network
-            .current_peers_addresses
-            .push((peer_id.clone(), peer_addr.clone()));
-        let now = tokio::time::Instant::now();
-        network.retry_backoff.insert(
-            peer_id.clone(),
-            HashMap::from([(
-                peer_addr.to_string(),
-                (now + Duration::from_secs(1), Duration::from_millis(25)),
-            )]),
-        );
-        let retained = network
-            .dispatch_reliable_actor_message(retained)
-            .expect_err("topology alone is not a peer-writer flush");
-        assert_eq!(actor_budget.retained().total, 1);
-        assert!(!network.deferred_send_queue.by_peer.contains_key(&peer_id));
-
-        let (handle, mut receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        insert_ref_peer(&mut network, peer_id.clone(), peer_addr, 107, handle, true);
-        let retained = network
-            .dispatch_reliable_actor_message(retained)
-            .expect_err("writer admission must retain the actor lease until flush");
-        assert_eq!(
-            receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("replacement writer connection receives the retained intent")
-                .payload,
-            DeferredProgressMsg::Lane(7)
-        );
-        assert!(network.dispatch_reliable_actor_message(retained).is_ok());
-        assert_eq!(actor_budget.retained().total, 0);
-    }
-
-    #[test]
-    fn actor_progress_retries_exactly_once_on_peer_writer_replacement() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45706);
-        network.current_topology.insert(peer_id.clone());
-        network
-            .current_peers_addresses
-            .push((peer_id.clone(), peer_addr.clone()));
-        let (old_handle, old_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        insert_ref_peer(
-            &mut network,
-            peer_id.clone(),
-            peer_addr.clone(),
-            109,
-            old_handle,
-            true,
-        );
-
-        let actor_budget = NetworkActorByteBudget::new(1, 0).expect("test actor owner");
-        let admitted = AdmittedNetworkMessage::new(
-            NetworkMessage::Post(Post {
-                data: DeferredProgressMsg::Lane(17),
-                peer_id: peer_id.clone(),
-                priority: Priority::High,
-            }),
-            actor_budget
-                .try_reserve(1, false)
-                .expect("reserve exact actor owner"),
-        );
-        let retained = network
-            .dispatch_reliable_actor_message(admitted)
-            .expect_err("old writer has not flushed");
-
-        let old = network
-            .peers
-            .remove(&peer_id)
-            .expect("old generation must be present");
-        old.handle.request_termination();
-        drop(old_receivers);
-        let (new_handle, mut new_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        insert_ref_peer(&mut network, peer_id, peer_addr, 110, new_handle, true);
-
-        let retained = network
-            .dispatch_reliable_actor_message(retained)
-            .expect_err("closed old acknowledgement must retry on the replacement writer");
-        assert_eq!(
-            new_receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("replacement writer receives exactly one retry")
-                .payload,
-            DeferredProgressMsg::Lane(17)
-        );
-        assert!(matches!(
-            new_receivers.try_recv_any(),
-            Err(TryRecvError::Empty)
-        ));
-        assert!(network.dispatch_reliable_actor_message(retained).is_ok());
-        assert_eq!(actor_budget.retained().total, 0);
-    }
-
-    #[test]
-    fn actor_progress_retry_round_robin_bypasses_partitioned_target() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let blocked_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let live_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let live_addr = socket_addr!(127.0.0.1:45700);
-        let (handle, mut receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(2);
-        insert_ref_peer(
-            &mut network,
-            live_peer.clone(),
-            live_addr,
-            101,
-            handle,
-            true,
-        );
-
-        let actor_budget = NetworkActorByteBudget::new(2, 0).expect("test actor owner");
-        let mut pending = ReliableActorPending::new(2);
-        for (peer_id, tag) in [(blocked_peer, 1), (live_peer, 2)] {
-            let actor_lease = actor_budget
-                .try_reserve(1, false)
-                .expect("reserve exact actor owner");
-            pending.push_back(AdmittedNetworkMessage::new(
-                NetworkMessage::Post(Post {
-                    data: DeferredProgressMsg::Lane(tag),
-                    peer_id,
-                    priority: Priority::High,
-                }),
-                actor_lease,
-            ));
-        }
-
-        assert_eq!(
-            network.retry_reliable_actor_messages(&mut pending, 2),
-            0,
-            "mailbox admission is not yet a writer flush"
-        );
-        assert_eq!(pending.len(), 2);
-        assert_eq!(actor_budget.retained().total, 2);
-        let delivered = receivers
-            .try_recv_any_and_acknowledge_flush()
-            .expect("responsive peer writer receives the retained progress frame");
-        assert_eq!(delivered.payload, DeferredProgressMsg::Lane(2));
-        assert_eq!(
-            network.retry_reliable_actor_messages(&mut pending, 2),
-            1,
-            "the responsive writer flush must complete behind a partitioned source"
-        );
-        assert_eq!(pending.len(), 1);
-        assert_eq!(actor_budget.retained().total, 1);
-    }
-
-    #[test]
-    fn cap_one_blocked_source_cannot_prevent_live_source_service() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let blocked_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let live_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let (handle, mut receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        insert_ref_peer(
-            &mut network,
-            live_peer.clone(),
-            socket_addr!(127.0.0.1:45704),
-            105,
-            handle,
-            true,
-        );
-
-        let budget =
-            NetworkActorProgressBudget::new(1, 2, 2).expect("two one-item source lanes must fit");
-        let shape = ProgressTicketShape {
-            topic: message::Topic::Consensus,
-            stream_wire_bytes: 1,
-            broadcast: false,
-            reply_writer_timeout_attempt: None,
-            request_digest: Hash::new(b"blocked-live-source"),
-            authority: None,
-        };
-        let blocked_source = ActorProgressSource {
-            target: Some(blocked_peer.clone()),
-            class: ActorProgressClass::Lane,
-        };
-        let live_source = ActorProgressSource {
-            target: Some(live_peer.clone()),
-            class: ActorProgressClass::Lane,
-        };
-        let ProgressLeaseAttempt::Ready {
-            lease: blocked_lease,
-            ticket: mut blocked_admission,
-        } = budget.try_reserve_for_source(1, shape, blocked_source.clone(), None, None)
-        else {
-            panic!("first blocked-source item must own its single slot");
-        };
-        blocked_admission.commit();
-        let ProgressLeaseAttempt::Waiting {
-            ticket: Some(_blocked_retry_ticket),
-            rank: 1,
-        } = budget.try_reserve_for_source(1, shape, blocked_source, None, None)
-        else {
-            panic!("second blocked-source item must stay recoverably with its caller");
-        };
-        let ProgressLeaseAttempt::Ready {
-            lease: live_lease,
-            ticket: mut live_admission,
-        } = budget.try_reserve_for_source(1, shape, live_source, None, None)
-        else {
-            panic!("a distinct responsive source must retain independent admission");
-        };
-        live_admission.commit();
-
-        let mut pending = ReliableActorPending::new(2);
-        pending.push_back(AdmittedNetworkMessage::new(
-            NetworkMessage::Post(Post {
-                data: DeferredProgressMsg::Lane(1),
-                peer_id: blocked_peer,
-                priority: Priority::High,
-            }),
-            blocked_lease,
-        ));
-        assert_eq!(network.retry_reliable_actor_messages(&mut pending, 1), 0);
-        pending.push_back(AdmittedNetworkMessage::new(
-            NetworkMessage::Post(Post {
-                data: DeferredProgressMsg::Lane(2),
-                peer_id: live_peer,
-                priority: Priority::High,
-            }),
-            live_lease,
-        ));
-
-        assert_eq!(
-            network.retry_reliable_actor_messages(&mut pending, 2),
-            0,
-            "one retained retry is serviced before the live source receives the next RR rank, but writer admission is not completion"
-        );
-        assert_eq!(pending.len(), 2);
-        assert_eq!(
-            receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("responsive source must reach the peer queue")
-                .payload,
-            DeferredProgressMsg::Lane(2)
-        );
-        assert_eq!(network.retry_reliable_actor_messages(&mut pending, 2), 1);
-        assert_eq!(pending.len(), 1);
-    }
-
-    #[test]
-    fn actor_progress_lease_survives_debug_packet_loss_until_delivery_retries() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45701);
-        let (handle, mut receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(2);
-        insert_ref_peer(&mut network, peer_id.clone(), peer_addr, 102, handle, true);
-        network.debug_packet_loss_outbound_percent = 100;
-
-        let actor_budget = NetworkActorByteBudget::new(1, 0).expect("test actor owner");
-        let actor_lease = actor_budget
-            .try_reserve(1, false)
-            .expect("reserve exact actor owner");
-        let admitted = AdmittedNetworkMessage::new(
-            NetworkMessage::Post(Post {
-                data: DeferredProgressMsg::Lane(9),
-                peer_id,
-                priority: Priority::High,
-            }),
-            actor_lease,
-        );
-
-        let retained = network
-            .dispatch_reliable_actor_message(admitted)
-            .expect_err("synthetic loss must not acknowledge reliable ownership transfer");
-        assert_eq!(actor_budget.retained().total, 1);
-        assert!(matches!(receivers.try_recv_any(), Err(TryRecvError::Empty)));
-
-        network.debug_packet_loss_outbound_percent = 0;
-        let retained = network
-            .dispatch_reliable_actor_message(retained)
-            .expect_err("writer admission still awaits a flush acknowledgement");
-        assert_eq!(actor_budget.retained().total, 1);
-        assert_eq!(
-            receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("peer writer owns the retried progress frame")
-                .payload,
-            DeferredProgressMsg::Lane(9)
-        );
-        assert!(network.dispatch_reliable_actor_message(retained).is_ok());
-        assert_eq!(actor_budget.retained().total, 0);
-    }
-
-    #[test]
-    fn actor_broadcast_retry_targets_only_failed_peers() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let blocked_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let live_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let live_addr = socket_addr!(127.0.0.1:45702);
-        let (handle, mut receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(4);
-        insert_ref_peer(
-            &mut network,
-            live_peer.clone(),
-            live_addr,
-            103,
-            handle,
-            true,
-        );
-        network.current_topology = HashSet::from([blocked_peer.clone(), live_peer]);
-        network.deferred_send_queue =
-            DeferredPeerFrameQueue::new(1, usize::MAX, Duration::from_secs(60));
-        assert!(
-            network
-                .deferred_send_queue
-                .enqueue(
-                    blocked_peer.clone(),
-                    RelayMessage::new(
-                        network.self_id.clone(),
-                        RelayTarget::Direct(blocked_peer.clone()),
-                        DEFAULT_RELAY_TTL,
-                        Priority::High,
-                        DeferredProgressMsg::Lane(1),
-                    ),
-                    message::Topic::Consensus,
-                    None,
-                    tokio::time::Instant::now(),
-                )
-                .enqueued
-        );
-
-        let actor_budget = NetworkActorByteBudget::new(1, 0).expect("test actor owner");
-        let admitted = AdmittedNetworkMessage::new(
-            NetworkMessage::Broadcast(Broadcast {
-                data: DeferredProgressMsg::Lane(2),
-                priority: Priority::High,
-            }),
-            actor_budget
-                .try_reserve(1, false)
-                .expect("reserve exact actor owner"),
-        );
-        let retained = network
-            .dispatch_reliable_actor_message(admitted)
-            .expect_err("the saturated target must remain in the broadcast cursor");
-        assert_eq!(
-            receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("the live peer writer receives the first fanout attempt")
-                .payload,
-            DeferredProgressMsg::Lane(2)
-        );
-
-        let (prefilled, _) = network
-            .deferred_send_queue
-            .take_peer(&blocked_peer, tokio::time::Instant::now());
-        drop(prefilled);
-        let (blocked_handle, mut blocked_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        insert_ref_peer(
-            &mut network,
-            blocked_peer.clone(),
-            socket_addr!(127.0.0.1:45705),
-            108,
-            blocked_handle,
-            true,
-        );
-        let retained = network
-            .dispatch_reliable_actor_message(retained)
-            .expect_err("new target writer admission still awaits its flush");
-        assert!(matches!(receivers.try_recv_any(), Err(TryRecvError::Empty)));
-        assert_eq!(
-            blocked_receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("only the previously unavailable target receives the retry")
-                .payload,
-            DeferredProgressMsg::Lane(2)
-        );
-        assert!(network.dispatch_reliable_actor_message(retained).is_ok());
-        assert_eq!(actor_budget.retained().total, 0);
-        assert_eq!(
-            network
-                .deferred_send_queue
-                .by_peer
-                .get(&blocked_peer)
-                .map_or(0, VecDeque::len),
-            0,
-            "actor-owned retry must never duplicate into the deferred queue"
-        );
-    }
-
-    #[test]
-    fn distinct_broadcast_residual_is_target_isolated_and_its_rank_decreases() {
-        let (handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        let blocked_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let live_peer = PeerId::from(KeyPair::random().public_key().clone());
-        let _ = handle
-            .reliable_broadcast_topology
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reconcile(
-                &HashSet::from([blocked_peer.clone(), live_peer.clone()]),
-                &handle.self_id,
-            );
-
-        let direct = NetworkMessage::Post(Post {
-            data: DeferredProgressMsg::Lane(99),
-            peer_id: blocked_peer.clone(),
-            priority: Priority::High,
-        });
-        let direct_bytes = handle
-            .outbound_actor_wire_bytes_recoverable(&direct, message::Topic::Consensus)
-            .expect("count direct fixture");
-        let direct_source =
-            ActorProgressSource::for_message(&direct).expect("direct target source");
-        let ProgressLeaseAttempt::Ready {
-            lease: direct_lease,
-            ticket: mut direct_admission,
-        } = handle.network_actor_progress_budget.try_reserve_for_source(
-            direct_bytes,
-            ProgressTicketShape {
-                topic: message::Topic::Consensus,
-                stream_wire_bytes: direct_bytes,
-                broadcast: false,
-                reply_writer_timeout_attempt: None,
-                request_digest: progress_ticket_request_digest(&direct),
-                authority: None,
-            },
-            direct_source,
-            None,
-            None,
-        )
-        else {
-            panic!("direct fixture must occupy only the blocked target lane");
-        };
-        direct_admission.commit();
-
-        let broadcast = |tag| Broadcast {
-            data: DeferredProgressMsg::Lane(tag),
-            priority: Priority::High,
-        };
-        let (first_ticket, first_rank) = match handle.broadcast_recoverable(broadcast(1), None) {
-            Err(NetworkBroadcastAdmissionError::Backpressured {
-                message,
-                ticket,
-                rank,
-            }) => {
-                assert_eq!(message.data, DeferredProgressMsg::Lane(1));
-                (ticket, rank)
-            }
-            _ => panic!("only the blocked target copy must remain with the caller"),
-        };
-        assert_eq!(first_rank, 1);
-        assert_eq!(first_ticket.pending_targets(), 1);
-        let first_live = progress_rx
-            .try_recv()
-            .expect("responsive target receives the first broadcast");
-        assert_eq!(
-            first_live
-                .progress_source()
-                .and_then(|source| source.target.as_ref()),
-            Some(&live_peer)
-        );
-        drop(first_live);
-
-        let (second_ticket, second_rank) = match handle.broadcast_recoverable(broadcast(2), None) {
-            Err(NetworkBroadcastAdmissionError::Backpressured {
-                message,
-                ticket,
-                rank,
-            }) => {
-                assert_eq!(message.data, DeferredProgressMsg::Lane(2));
-                (ticket, rank)
-            }
-            _ => panic!("later blocked copy must remain independently exact"),
-        };
-        assert_eq!(second_rank, 2);
-        let second_live = progress_rx
-            .try_recv()
-            .expect("blocked target must not prevent later responsive fanout");
-        assert_eq!(
-            second_live
-                .progress_source()
-                .and_then(|source| source.target.as_ref()),
-            Some(&live_peer)
-        );
-        drop(second_live);
-
-        drop(direct_lease);
-        handle
-            .broadcast_recoverable(broadcast(1), Some(first_ticket))
-            .expect("first target ticket acquires the released lane");
-        let first_blocked = progress_rx
-            .try_recv()
-            .expect("first blocked target copy reaches actor ownership");
-        let second_ticket = match handle.broadcast_recoverable(broadcast(2), Some(second_ticket)) {
-            Err(NetworkBroadcastAdmissionError::Backpressured {
-                ticket, rank: 1, ..
-            }) => ticket,
-            _ => panic!("committing the predecessor must decrease the next rank"),
-        };
-        drop(first_blocked);
-        handle
-            .broadcast_recoverable(broadcast(2), Some(second_ticket))
-            .expect("second exact target copy eventually acquires the lane");
-        assert!(progress_rx.try_recv().is_ok());
-    }
-
-    #[test]
-    fn exact_broadcast_retry_coalesces_but_distinct_and_direct_requests_do_not() {
-        let (handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        let target = PeerId::from(KeyPair::random().public_key().clone());
-        let _ = handle
-            .reliable_broadcast_topology
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reconcile(&HashSet::from([target.clone()]), &handle.self_id);
-        let broadcast = |tag| Broadcast {
-            data: DeferredProgressMsg::Lane(tag),
-            priority: Priority::High,
-        };
-
-        handle
-            .broadcast_recoverable(broadcast(1), None)
-            .expect("first targetized broadcast owns the lane");
-        let first = progress_rx.try_recv().expect("first exact actor child");
-        handle
-            .broadcast_recoverable(broadcast(1), None)
-            .expect("identical canonical retry shares the existing owner");
-        assert!(matches!(
-            progress_rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        let distinct_ticket = match handle.broadcast_recoverable(broadcast(2), None) {
-            Err(NetworkBroadcastAdmissionError::Backpressured {
-                ticket, rank: 1, ..
-            }) => ticket,
-            _ => panic!("distinct digest must retain independent target ownership"),
-        };
-        assert!(matches!(
-            handle.post_recoverable(
-                Post {
-                    data: DeferredProgressMsg::Lane(1),
-                    peer_id: target,
-                    priority: Priority::High,
-                },
-                None,
-            ),
-            Err(NetworkActorAdmissionError::Backpressured { .. })
-        ));
-        drop(first);
-        handle
-            .broadcast_recoverable(broadcast(2), Some(distinct_ticket))
-            .expect("distinct copy crosses only after the exact owner retires");
-        assert!(progress_rx.try_recv().is_ok());
-    }
-
-    #[test]
-    fn removed_membership_cancels_only_old_broadcast_debt_across_readd() {
-        let (handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        let target = PeerId::from(KeyPair::random().public_key().clone());
-        let topology = HashSet::from([target.clone()]);
-        let _ = handle
-            .reliable_broadcast_topology
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reconcile(&topology, &handle.self_id);
-        let _ = handle
-            .reliable_direct_topology
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reconcile(&topology, &handle.self_id);
-
-        let direct = NetworkMessage::Post(Post {
-            data: DeferredProgressMsg::Lane(7),
-            peer_id: target.clone(),
-            priority: Priority::High,
-        });
-        let direct_bytes = handle
-            .outbound_actor_wire_bytes_recoverable(&direct, message::Topic::Consensus)
-            .expect("count direct fixture");
-        let direct_source =
-            ActorProgressSource::for_message(&direct).expect("direct target source");
-        let ProgressLeaseAttempt::Ready {
-            lease: direct_lease,
-            ticket: mut direct_admission,
-        } = handle.network_actor_progress_budget.try_reserve_for_source(
-            direct_bytes,
-            ProgressTicketShape {
-                topic: message::Topic::Consensus,
-                stream_wire_bytes: direct_bytes,
-                broadcast: false,
-                reply_writer_timeout_attempt: None,
-                request_digest: progress_ticket_request_digest(&direct),
-                authority: None,
-            },
-            direct_source,
-            None,
-            None,
-        )
-        else {
-            panic!("direct post must own the target lane across topology changes");
-        };
-        direct_admission.commit();
-
-        let message = Broadcast {
-            data: DeferredProgressMsg::Lane(8),
-            priority: Priority::High,
-        };
-        let old_ticket = match handle.broadcast_recoverable(message.clone(), None) {
-            Err(NetworkBroadcastAdmissionError::Backpressured { ticket, .. }) => ticket,
-            _ => panic!("old membership copy must remain with its caller"),
-        };
-        let old_generation = old_ticket
-            .targets
-            .front()
-            .expect("old target debt")
-            .membership
-            .generation;
-        let added = PeerId::from(KeyPair::random().public_key().clone());
-        let expanded = HashSet::from([target.clone(), added.clone()]);
-        let _ = handle
-            .reliable_broadcast_topology
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reconcile(&expanded, &handle.self_id);
-        let old_ticket = match handle.broadcast_recoverable(message.clone(), Some(old_ticket)) {
-            Err(NetworkBroadcastAdmissionError::Backpressured { ticket, .. }) => ticket,
-            _ => panic!("an old target snapshot must not acquire an added membership"),
-        };
-        assert!(matches!(
-            progress_rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        let added_residual = match handle.broadcast_recoverable(
-            Broadcast {
-                data: DeferredProgressMsg::Lane(9),
-                priority: Priority::High,
-            },
-            None,
-        ) {
-            Err(NetworkBroadcastAdmissionError::Backpressured { ticket, .. }) => ticket,
-            _ => panic!("fresh fanout must retain only the still-blocked original target"),
-        };
-        let added_child = progress_rx
-            .try_recv()
-            .expect("fresh fanout includes the newly accepted membership");
-        assert_eq!(
-            added_child
-                .progress_source()
-                .and_then(|source| source.target.as_ref()),
-            Some(&added)
-        );
-        drop((added_child, added_residual));
-        let removed = {
-            let mut shared = handle
-                .reliable_broadcast_topology
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let removed = shared.reconcile(&HashSet::new(), &handle.self_id);
-            assert_eq!(removed.len(), 2);
-            assert!(shared.reconcile(&topology, &handle.self_id).is_empty());
-            removed
-        };
-        for membership in &removed {
-            handle
-                .network_actor_progress_budget
-                .cancel_membership(membership, true);
-        }
-        // Do not retry or drop `old_ticket`: topology reconciliation itself
-        // must remove its old-generation rank. Once the unrelated direct
-        // owner retires, a new direct request must not wait behind the
-        // abandoned producer.
-        drop(direct_lease);
-        handle
-            .post_recoverable(
-                Post {
-                    data: DeferredProgressMsg::Lane(10),
-                    peer_id: target.clone(),
-                    priority: Priority::High,
-                },
-                None,
-            )
-            .expect("removed broadcast tenure cannot block a fresh direct owner");
-        let fresh_direct = progress_rx
-            .try_recv()
-            .expect("fresh direct owner crosses after the old tenure is cancelled");
-        let new_ticket = match handle.broadcast_recoverable(message.clone(), None) {
-            Err(NetworkBroadcastAdmissionError::Backpressured { ticket, .. }) => ticket,
-            _ => panic!("re-addition creates a new tenure behind the direct post"),
-        };
-        let new_generation = new_ticket
-            .targets
-            .front()
-            .expect("new target debt")
-            .membership
-            .generation;
-        assert_ne!(old_generation, new_generation);
-        drop(fresh_direct);
-        handle
-            .broadcast_recoverable(message.clone(), Some(new_ticket))
-            .expect("new membership copy crosses after the shared lane releases");
-        let new_child = progress_rx
-            .try_recv()
-            .expect("new membership child enters actor ownership");
-
-        // Ticket ids may reset when the removed waiter was the last one. A
-        // delayed old retry/drop must match its complete old shape and cannot
-        // cancel the newly admitted generation, even if the numeric id was
-        // reused.
-        handle
-            .broadcast_recoverable(message, Some(old_ticket))
-            .expect("delayed removed-tenure retry is an exact cancellation no-op");
-        assert!(matches!(
-            progress_rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        drop(new_child);
-    }
-
-    #[test]
-    fn cancelled_target_child_with_pending_flush_ack_releases_exactly_once() {
-        let (handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        let target = PeerId::from(KeyPair::random().public_key().clone());
-        let _ = handle
-            .reliable_broadcast_topology
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reconcile(&HashSet::from([target.clone()]), &handle.self_id);
-        handle
-            .broadcast_recoverable(
-                Broadcast {
-                    data: DeferredProgressMsg::Lane(3),
-                    priority: Priority::High,
-                },
-                None,
-            )
-            .expect("target child enters actor ownership");
-        let mut child = progress_rx.try_recv().expect("targetized actor child");
-        let Some(ProgressDeliveryAuthority::Topology(membership)) =
-            child.progress_authority.as_ref()
-        else {
-            panic!("broadcast child carries exact topology authority");
-        };
-        let membership = Arc::clone(membership);
-        let (ack_sender, ack_receiver) = tokio::sync::oneshot::channel();
-        child.pending_flush_acks.insert(
-            target.clone(),
-            PendingWriterFlush {
-                receiver: ack_receiver,
-            },
-        );
-
-        let ordinary_budget = NetworkActorByteBudget::new(1, 0).expect("direct fixture owner");
-        let direct = AdmittedNetworkMessage::new(
-            NetworkMessage::Post(Post {
-                data: DeferredProgressMsg::Lane(4),
-                peer_id: target,
-                priority: Priority::High,
-            }),
-            ordinary_budget
-                .try_reserve(1, false)
-                .expect("direct fixture byte owner"),
-        );
-        let mut pending = ReliableActorPending::new(2);
-        pending.push_back(child);
-        pending.push_back(direct);
-        membership.cancel();
-        assert_eq!(pending.release_cancelled_targets(), 1);
-        assert_eq!(pending.len(), 1, "direct post remains exact");
-        assert!(ack_sender.send(()).is_err());
-        assert_eq!(handle.network_actor_progress_budget.retained(), 0);
-    }
-
-    #[test]
-    fn requested_topology_is_not_authority_and_closed_fanout_returns_all_targets() {
-        let (handle, _safety_rx, _progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        let requested = PeerId::from(KeyPair::random().public_key().clone());
-        handle.update_topology(UpdateTopology(HashSet::from([requested])));
-        let empty_ticket = match handle.broadcast_recoverable(
-            Broadcast {
-                data: DeferredProgressMsg::Lane(1),
-                priority: Priority::High,
-            },
-            None,
-        ) {
-            Err(NetworkBroadcastAdmissionError::Backpressured {
-                ticket:
-                    NetworkBroadcastAdmissionTicket {
-                        needs_topology_snapshot: true,
-                        ..
-                    },
-                ..
-            }) => match handle.broadcast_recoverable(
-                Broadcast {
-                    data: DeferredProgressMsg::Lane(1),
-                    priority: Priority::High,
-                },
-                None,
-            ) {
-                Err(NetworkBroadcastAdmissionError::Backpressured { ticket, .. }) => ticket,
-                _ => panic!("empty accepted topology must stay caller-owned"),
-            },
-            _ => panic!("a requested topology is not actor-accepted authority"),
-        };
-        assert!(empty_ticket.awaiting_topology_snapshot());
-        assert_eq!(
-            empty_ticket.pending_targets(),
-            0,
-            "no target count is invented before actor topology acceptance"
-        );
-        let (other_handle, _safety_rx, _progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        assert!(matches!(
-            other_handle.broadcast_recoverable(
-                Broadcast {
-                    data: DeferredProgressMsg::Lane(1),
-                    priority: Priority::High,
-                },
-                Some(empty_ticket),
-            ),
-            Err(NetworkBroadcastAdmissionError::Rejected {
-                reason: NetworkActorAdmissionRejection::InvalidTicket,
-                ..
-            })
-        ));
-        let original_state = handle
-            .network_actor_progress_budget
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(original_state.waiter_count, 0);
-        assert_eq!(original_state.retained_items, 0);
-        drop(original_state);
-
-        let (closed_empty_handle, _safety_rx, closed_empty_progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        let closed_empty_message = Broadcast {
-            data: DeferredProgressMsg::Lane(2),
-            priority: Priority::High,
-        };
-        let closed_empty_ticket =
-            match closed_empty_handle.broadcast_recoverable(closed_empty_message.clone(), None) {
-                Err(NetworkBroadcastAdmissionError::Backpressured { ticket, .. }) => ticket,
-                _ => panic!("empty accepted topology must retain one unsnapshotted fanout"),
-            };
-        drop(closed_empty_progress_rx);
-        match closed_empty_handle
-            .broadcast_recoverable(closed_empty_message, Some(closed_empty_ticket))
-        {
-            Err(NetworkBroadcastAdmissionError::Closed { ticket, .. }) => {
-                assert!(ticket.awaiting_topology_snapshot());
-                assert_eq!(ticket.pending_targets(), 0);
-            }
-            _ => panic!("closed empty-topology actor must not report perpetual pressure"),
-        }
-
-        let (closed_owned_handle, _safety_rx, mut closed_owned_progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        let closed_owned_target = PeerId::from(KeyPair::random().public_key().clone());
-        let _ = closed_owned_handle
-            .reliable_broadcast_topology
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reconcile(
-                &HashSet::from([closed_owned_target]),
-                &closed_owned_handle.self_id,
-            );
-        let closed_owned_message = Broadcast {
-            data: DeferredProgressMsg::Lane(3),
-            priority: Priority::High,
-        };
-        closed_owned_handle
-            .broadcast_recoverable(closed_owned_message.clone(), None)
-            .expect("first exact broadcast enters actor ownership");
-        let closed_owned_child = closed_owned_progress_rx
-            .try_recv()
-            .expect("exact target child remains live for the close race");
-        drop(closed_owned_progress_rx);
-        assert!(matches!(
-            closed_owned_handle.broadcast_recoverable(closed_owned_message, None),
-            Err(NetworkBroadcastAdmissionError::Closed { .. })
-        ));
-        drop(closed_owned_child);
-
-        let target = PeerId::from(KeyPair::random().public_key().clone());
-        let _ = handle
-            .reliable_broadcast_topology
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reconcile(&HashSet::from([target.clone()]), &handle.self_id);
-        let direct = NetworkMessage::Post(Post {
-            data: DeferredProgressMsg::Lane(11),
-            peer_id: target,
-            priority: Priority::High,
-        });
-        let direct_bytes = handle
-            .outbound_actor_wire_bytes_recoverable(&direct, message::Topic::Consensus)
-            .expect("count direct fixture");
-        let direct_source =
-            ActorProgressSource::for_message(&direct).expect("direct target source");
-        let ProgressLeaseAttempt::Ready {
-            lease: direct_lease,
-            ticket: mut direct_admission,
-        } = handle.network_actor_progress_budget.try_reserve_for_source(
-            direct_bytes,
-            ProgressTicketShape {
-                topic: message::Topic::Consensus,
-                stream_wire_bytes: direct_bytes,
-                broadcast: false,
-                reply_writer_timeout_attempt: None,
-                request_digest: progress_ticket_request_digest(&direct),
-                authority: None,
-            },
-            direct_source,
-            None,
-            None,
-        )
-        else {
-            panic!("direct fixture must occupy the target lane");
-        };
-        direct_admission.commit();
-        let nonempty_ticket = match handle.broadcast_recoverable(
-            Broadcast {
-                data: DeferredProgressMsg::Lane(12),
-                priority: Priority::High,
-            },
-            None,
-        ) {
-            Err(NetworkBroadcastAdmissionError::Backpressured { ticket, .. }) => ticket,
-            _ => panic!("blocked target must return an aggregate with one live waiter"),
-        };
-        assert_eq!(nonempty_ticket.pending_targets(), 1);
-        assert!(matches!(
-            other_handle.broadcast_recoverable(
-                Broadcast {
-                    data: DeferredProgressMsg::Lane(12),
-                    priority: Priority::High,
-                },
-                Some(nonempty_ticket),
-            ),
-            Err(NetworkBroadcastAdmissionError::Rejected {
-                reason: NetworkActorAdmissionRejection::InvalidTicket,
-                ..
-            })
-        ));
-        let original_state = handle
-            .network_actor_progress_budget
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(original_state.waiter_count, 0);
-        assert_eq!(
-            original_state.retained_items, 1,
-            "invalid aggregate cleanup must leave the direct owner intact"
-        );
-        drop(original_state);
-        drop(direct_lease);
-        assert_eq!(handle.network_actor_progress_budget.retained(), 0);
-
-        let (handle, _safety_rx, progress_rx, _high_rx, _low_rx) =
-            handle_with_network_receivers::<DeferredProgressMsg>();
-        let peers: HashSet<_> = (0..3)
-            .map(|_| PeerId::from(KeyPair::random().public_key().clone()))
-            .collect();
-        let _ = handle
-            .reliable_broadcast_topology
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reconcile(&peers, &handle.self_id);
-        drop(progress_rx);
-        match handle.broadcast_recoverable(
-            Broadcast {
-                data: DeferredProgressMsg::Lane(5),
-                priority: Priority::High,
-            },
-            None,
-        ) {
-            Err(NetworkBroadcastAdmissionError::Closed { ticket, .. }) => {
-                assert_eq!(ticket.pending_targets(), 3);
-            }
-            _ => panic!("closed actor must return every exact target copy"),
-        }
-    }
-    #[test]
-    fn reliable_broadcast_snapshot_excludes_connected_observers() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let validator = PeerId::from(KeyPair::random().public_key().clone());
-        let observer = PeerId::from(KeyPair::random().public_key().clone());
-        let (observer_handle, _observer_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(2);
-        insert_ref_peer(
-            &mut network,
-            observer.clone(),
-            socket_addr!(127.0.0.1:45703),
-            104,
-            observer_handle,
-            true,
-        );
-        network.current_topology.insert(validator.clone());
-
-        assert_eq!(
-            network.reliable_broadcast_targets(),
-            Some(VecDeque::from([validator])),
-            "an arbitrary authenticated observer is not part of the protocol fanout snapshot"
-        );
-        assert!(!network.current_topology.contains(&observer));
-    }
-
-    #[test]
-    fn flush_deferred_frames_sends_unbound_entries_to_current_session() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45682);
-        let (handle, mut receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(4);
-        insert_dummy_ref_peer(&mut network, peer_id.clone(), peer_addr, 7, handle);
-
-        let frame = dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High);
-        let _ = network.deferred_send_queue.enqueue(
-            peer_id.clone(),
-            frame,
-            message::Topic::Other,
-            None,
-            tokio::time::Instant::now(),
-        );
-
-        assert!(matches!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::Flushed
-        ));
-        assert!(
-            !network.deferred_send_queue.by_peer.contains_key(&peer_id),
-            "successful flush should remove the peer queue"
-        );
-        let received = receivers
-            .try_recv_high_control()
-            .expect("unbound frame should be sent to the current peer session");
-        assert_eq!(received.origin, network.self_id);
-        match received.target {
-            RelayTarget::Direct(target) => assert_eq!(target, peer_id),
-            RelayTarget::Broadcast => panic!("expected direct relay target"),
-        }
-    }
-
-    #[test]
-    fn flush_deferred_frames_drops_stale_connection_binding_without_posting() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45683);
-        let (handle, mut receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(4);
-        insert_dummy_ref_peer(&mut network, peer_id.clone(), peer_addr, 8, handle);
-
-        let frame = dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High);
-        let _ = network.deferred_send_queue.enqueue(
-            peer_id.clone(),
-            frame,
-            message::Topic::Other,
-            Some(7),
-            tokio::time::Instant::now(),
-        );
-
-        assert!(matches!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::Flushed
-        ));
-        assert!(matches!(receivers.try_recv_any(), Err(TryRecvError::Empty)));
-        assert!(
-            !network.deferred_send_queue.by_peer.contains_key(&peer_id),
-            "stale entries should be dropped instead of restored"
-        );
-    }
-
-    #[test]
-    fn flush_deferred_frames_rebinds_reliable_stale_connection() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let (handle, mut receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(2);
-        insert_ref_peer(
-            &mut network,
-            peer_id.clone(),
-            socket_addr!(127.0.0.1:45685),
-            8,
-            handle,
-            true,
-        );
-        assert!(
-            network
-                .deferred_send_queue
-                .enqueue(
-                    peer_id.clone(),
-                    RelayMessage::new(
-                        network.self_id.clone(),
-                        RelayTarget::Direct(peer_id.clone()),
-                        DEFAULT_RELAY_TTL,
-                        Priority::High,
-                        DeferredProgressMsg::Lane(7),
-                    ),
-                    message::Topic::Consensus,
-                    Some(7),
-                    tokio::time::Instant::now(),
-                )
-                .enqueued
-        );
-
-        assert!(matches!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::Flushed
-        ));
-        assert_eq!(
-            receivers
-                .try_recv_any()
-                .expect("reliable frame bound to the old connection must reach the replacement")
-                .payload,
-            DeferredProgressMsg::Lane(7)
-        );
-    }
-
-    #[test]
-    fn flush_deferred_frames_restores_remaining_entries_on_backpressure() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45684);
-        let (handle, _receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        handle
-            .post(dummy_relay_frame(
-                network.self_id.clone(),
-                &peer_id,
-                Priority::High,
-            ))
-            .expect("test peer queue prefill should succeed");
-        insert_dummy_ref_peer(&mut network, peer_id.clone(), peer_addr, 9, handle);
-
-        let now = tokio::time::Instant::now();
-        let _ = network.deferred_send_queue.enqueue(
-            peer_id.clone(),
-            dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High),
-            message::Topic::Other,
-            None,
-            now,
-        );
-        let _ = network.deferred_send_queue.enqueue(
-            peer_id.clone(),
-            dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High),
-            message::Topic::Other,
-            None,
-            now + Duration::from_millis(1),
-        );
-
-        assert!(matches!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::Backpressured(9)
-        ));
-        let entries = network
-            .deferred_send_queue
-            .by_peer
-            .get(&peer_id)
-            .expect("backpressure should keep deferred entries for retry");
-        let priorities: Vec<Priority> = entries.iter().map(|entry| entry.frame.priority).collect();
-        let connection_bindings: Vec<Option<ConnectionId>> = entries
-            .iter()
-            .map(|entry| entry.bound_connection_id)
-            .collect();
-        assert_eq!(priorities, vec![Priority::High, Priority::High]);
-        assert_eq!(connection_bindings, vec![None, None]);
-    }
-
-    #[test]
-    fn full_safety_lane_cannot_block_deferred_block_sync_progress() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45695);
-        let (handle, mut receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
-        handle
-            .post(relay_frame(
-                network.self_id.clone(),
-                &peer_id,
-                Priority::High,
-                DeferredProgressMsg::Safety(0),
-            ))
-            .expect("test safety lane prefill should succeed");
-        insert_ref_peer(&mut network, peer_id.clone(), peer_addr, 10, handle, true);
-
-        let now = tokio::time::Instant::now();
-        assert!(
-            network
-                .deferred_send_queue
-                .enqueue(
-                    peer_id.clone(),
-                    relay_frame(
-                        network.self_id.clone(),
-                        &peer_id,
-                        Priority::High,
-                        DeferredProgressMsg::Safety(1),
-                    ),
-                    message::Topic::ConsensusSafety,
-                    None,
-                    now,
-                )
-                .enqueued
-        );
-        assert!(
-            network
-                .deferred_send_queue
-                .enqueue(
-                    peer_id.clone(),
-                    relay_frame(
-                        network.self_id.clone(),
-                        &peer_id,
-                        Priority::High,
-                        DeferredProgressMsg::BlockSync(2),
-                    ),
-                    message::Topic::BlockSync,
-                    None,
-                    now + Duration::from_millis(1),
-                )
-                .enqueued
-        );
-
-        assert_eq!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::Backpressured(10)
-        );
-        assert!(matches!(
-            receivers.try_recv_high_control(),
-            Ok(RelayMessage {
-                payload: DeferredProgressMsg::BlockSync(2),
-                ..
-            })
-        ));
-        assert!(
-            !network.deferred_send_queue.by_peer.contains_key(&peer_id),
-            "the successfully posted progress witness must leave the deferred queue"
-        );
-        assert_eq!(
-            network
-                .deferred_send_queue
-                .safety_by_peer
-                .get(&peer_id)
-                .map(VecDeque::len),
-            Some(1),
-            "the blocked safety frame must retain exact ownership"
-        );
-
-        assert!(matches!(
-            receivers.try_recv_consensus_safety(),
-            Ok(RelayMessage {
-                payload: DeferredProgressMsg::Safety(0),
-                ..
-            })
-        ));
-        assert_eq!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::Flushed
-        );
-        assert!(matches!(
-            receivers.try_recv_consensus_safety(),
-            Ok(RelayMessage {
-                payload: DeferredProgressMsg::Safety(1),
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn live_session_backpressure_defers_retry_with_current_connection() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45685);
-        let (handle, _receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        handle
-            .post(dummy_relay_frame(
-                network.self_id.clone(),
-                &peer_id,
-                Priority::High,
-            ))
-            .expect("test peer queue prefill should succeed");
-        insert_dummy_ref_peer(&mut network, peer_id.clone(), peer_addr, 55, handle);
-
-        assert!(
-            network.send_frame_to_peer(
-                &peer_id,
-                dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High),
-                message::Topic::Other,
-            ),
-            "full live peer queue should defer the retry"
-        );
-
-        let connection_binding = network
-            .deferred_send_queue
-            .by_peer
-            .get(&peer_id)
-            .and_then(|entries| entries.back())
-            .map(|entry| entry.bound_connection_id);
-        assert_eq!(
-            connection_binding,
-            Some(Some(55)),
-            "live-session retry must remain tied to the connection that backpressured"
-        );
-    }
-
-    #[test]
-    fn deferred_retry_tick_resumes_after_capacity_opens_without_a_new_send() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45696);
-        let (handle, mut receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        handle
-            .post(dummy_relay_frame(
-                network.self_id.clone(),
-                &peer_id,
-                Priority::High,
-            ))
-            .expect("test peer queue prefill should succeed");
-        insert_dummy_ref_peer(&mut network, peer_id.clone(), peer_addr, 56, handle);
-
-        assert!(network.send_frame_to_peer(
-            &peer_id,
-            dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High),
-            message::Topic::Other,
-        ));
-        assert!(network.deferred_send_queue.retry_members.contains(&peer_id));
-        let _prefill = receivers
-            .try_recv_high_control()
-            .expect("draining the peer lane should open capacity");
-
-        network.retry_deferred_frames();
-
-        assert!(
-            receivers.try_recv_high_control().is_ok(),
-            "the retry clock must deliver retained work without another outbound post"
-        );
-        assert!(!network.deferred_send_queue.by_peer.contains_key(&peer_id));
-        assert!(!network.deferred_send_queue.retry_members.contains(&peer_id));
-    }
-
-    #[test]
-    fn flush_deferred_frames_expires_entries_before_posting() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        network.deferred_send_queue = DeferredPeerFrameQueue::new(4, usize::MAX, Duration::ZERO);
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45689);
-        let (handle, mut receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(4);
-        insert_dummy_ref_peer(&mut network, peer_id.clone(), peer_addr, 91, handle);
-        let dropped_before = deferred_send_dropped_count();
-        let _ = network.deferred_send_queue.enqueue(
-            peer_id.clone(),
-            dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High),
-            message::Topic::Other,
-            None,
-            tokio::time::Instant::now(),
-        );
-
-        assert!(matches!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::Flushed
-        ));
-        assert!(matches!(receivers.try_recv_any(), Err(TryRecvError::Empty)));
-        assert!(
-            !network.deferred_send_queue.by_peer.contains_key(&peer_id),
-            "expired deferred entries should be removed during flush"
-        );
-        assert!(
-            deferred_send_dropped_count() >= dropped_before.saturating_add(1),
-            "expired flush should increment the deferred-drop counter"
-        );
-    }
-
-    #[test]
-    fn send_frame_to_peer_flushes_queued_frame_before_current_frame() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45690);
-        let (handle, mut receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(4);
-        insert_dummy_ref_peer(&mut network, peer_id.clone(), peer_addr, 92, handle);
-        let _ = network.deferred_send_queue.enqueue(
-            peer_id.clone(),
-            dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::Low),
-            message::Topic::Other,
-            None,
-            tokio::time::Instant::now(),
-        );
-
-        assert!(
-            network.send_frame_to_peer(
-                &peer_id,
-                dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High),
-                message::Topic::Other,
-            ),
-            "current frame should be posted after queued frames flush"
-        );
-        assert!(
-            !network.deferred_send_queue.by_peer.contains_key(&peer_id),
-            "successful send should leave no deferred queue"
-        );
-        let first = receivers
-            .try_recv_other()
-            .expect("queued frame should be posted first");
-        let second = receivers
-            .try_recv_high_control()
-            .expect("current frame should be posted after queued frame");
-        assert!(matches!(first.priority, Priority::Low));
-        assert!(matches!(second.priority, Priority::High));
-        assert!(matches!(receivers.try_recv_any(), Err(TryRecvError::Empty)));
-    }
-
-    #[test]
-    fn send_frame_to_peer_defers_current_frame_when_deferred_flush_backpressures() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45691);
-        let (handle, _receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        handle
-            .post(dummy_relay_frame(
-                network.self_id.clone(),
-                &peer_id,
-                Priority::High,
-            ))
-            .expect("test peer queue prefill should succeed");
-        insert_dummy_ref_peer(&mut network, peer_id.clone(), peer_addr, 93, handle);
-
-        let now = tokio::time::Instant::now();
-        let _ = network.deferred_send_queue.enqueue(
-            peer_id.clone(),
-            dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::Low),
-            message::Topic::Other,
-            None,
-            now,
-        );
-        let _ = network.deferred_send_queue.enqueue(
-            peer_id.clone(),
-            dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::Low),
-            message::Topic::Other,
-            None,
-            now + Duration::from_millis(1),
-        );
-
-        assert!(
-            network.send_frame_to_peer(
-                &peer_id,
-                dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High),
-                message::Topic::Other,
-            ),
-            "current frame should be deferred when deferred flush hits backpressure"
-        );
-        let entries = network
-            .deferred_send_queue
-            .by_peer
-            .get(&peer_id)
-            .expect("backpressure should keep deferred entries for retry");
-        let connection_bindings: Vec<Option<ConnectionId>> = entries
-            .iter()
-            .map(|entry| entry.bound_connection_id)
-            .collect();
-        let priorities: Vec<Priority> = entries.iter().map(|entry| entry.frame.priority).collect();
-        assert_eq!(connection_bindings, vec![None, Some(93)]);
-        assert_eq!(priorities, vec![Priority::Low, Priority::High]);
-    }
-
-    #[test]
-    fn send_frame_to_peer_defers_current_frame_after_deferred_flush_closes_session() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45692);
-        let (handle, receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(4);
-        drop(receivers);
-        insert_dummy_ref_peer(&mut network, peer_id.clone(), peer_addr.clone(), 94, handle);
-        network.current_topology.insert(peer_id.clone());
-        network
-            .current_peers_addresses
-            .push((peer_id.clone(), peer_addr.clone()));
-        network.retry_backoff.insert(
-            peer_id.clone(),
-            HashMap::from([(
-                peer_addr.to_string(),
-                (
-                    tokio::time::Instant::now() + Duration::from_secs(1),
-                    Duration::from_millis(25),
-                ),
-            )]),
-        );
-        let _ = network.deferred_send_queue.enqueue(
-            peer_id.clone(),
-            dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::Low),
-            message::Topic::Other,
-            Some(94),
-            tokio::time::Instant::now(),
-        );
-
-        assert!(
-            network.send_frame_to_peer(
-                &peer_id,
-                dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High),
-                message::Topic::Other,
-            ),
-            "current frame should be deferred after flush removes a closed session"
-        );
-        assert!(
-            !network.peers.contains_key(&peer_id),
-            "closed deferred flush should remove the peer"
-        );
-        let entries = network
-            .deferred_send_queue
-            .by_peer
-            .get(&peer_id)
-            .expect("both unsent frames should be queued for the next session");
-        assert_eq!(entries.len(), 2);
-        assert!(
-            entries
-                .iter()
-                .all(|entry| entry.bound_connection_id.is_none())
-        );
-        assert_eq!(
-            entries
-                .iter()
-                .map(|entry| entry.frame.priority)
-                .collect::<Vec<_>>(),
-            vec![Priority::Low, Priority::High]
-        );
-        assert!(
-            !network.pending_connects.is_empty(),
-            "closed-session flush should schedule reconnect work"
-        );
-    }
-
-    #[test]
-    fn flush_deferred_frames_restores_all_entries_when_peer_missing() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let now = tokio::time::Instant::now();
-        let _ = network.deferred_send_queue.enqueue(
-            peer_id.clone(),
-            dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::Low),
-            message::Topic::Other,
-            None,
-            now,
-        );
-        let _ = network.deferred_send_queue.enqueue(
-            peer_id.clone(),
-            dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High),
-            message::Topic::Other,
-            Some(77),
-            now + Duration::from_millis(1),
-        );
-
-        assert!(matches!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::PeerMissing
-        ));
-        let connection_bindings: Vec<Option<ConnectionId>> = network
-            .deferred_send_queue
-            .by_peer
-            .get(&peer_id)
-            .expect("peer-missing flush should restore queued frames")
-            .iter()
-            .map(|entry| entry.bound_connection_id)
-            .collect();
-        assert_eq!(
-            connection_bindings,
-            vec![None, Some(77)],
-            "unposted frames should stay queued in their original order"
-        );
-    }
-
-    #[test]
-    fn flush_deferred_frames_closed_session_restores_remaining_unbound() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45686);
-        let (handle, receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(4);
-        drop(receivers);
-        insert_dummy_ref_peer(&mut network, peer_id.clone(), peer_addr, 88, handle);
-        network.incoming_active.insert(88);
-        network
-            .last_active
-            .insert(peer_id.clone(), tokio::time::Instant::now());
-
-        let now = tokio::time::Instant::now();
-        let _ = network.deferred_send_queue.enqueue(
-            peer_id.clone(),
-            dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::Low),
-            message::Topic::Other,
-            Some(88),
-            now,
-        );
-        let _ = network.deferred_send_queue.enqueue(
-            peer_id.clone(),
-            dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High),
-            message::Topic::Other,
-            Some(88),
-            now + Duration::from_millis(1),
-        );
-
-        assert!(matches!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::PeerMissing
-        ));
-        assert!(
-            !network.peers.contains_key(&peer_id),
-            "closed peer handle should remove the peer"
-        );
-        assert!(
-            !network.incoming_active.contains(&88),
-            "closed peer handle should clear incoming activity"
-        );
-        assert!(
-            !network.last_active.contains_key(&peer_id),
-            "closed peer handle should clear last-active state"
-        );
-        let entries = network
-            .deferred_send_queue
-            .by_peer
-            .get(&peer_id)
-            .expect("all unsent deferred frames should be restored for a future session");
-        assert_eq!(entries.len(), 2);
-        assert!(
-            entries
-                .iter()
-                .all(|entry| entry.bound_connection_id.is_none()),
-            "all unsent entries must be unbound after the old session is removed"
-        );
-    }
-
-    #[test]
-    fn live_session_closed_defers_retry_unbound_and_removes_peer() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45687);
-        let (handle, receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(4);
-        drop(receivers);
-        insert_dummy_ref_peer(&mut network, peer_id.clone(), peer_addr.clone(), 89, handle);
-        network.current_topology.insert(peer_id.clone());
-        network
-            .current_peers_addresses
-            .push((peer_id.clone(), peer_addr.clone()));
-        network.retry_backoff.insert(
-            peer_id.clone(),
-            HashMap::from([(
-                peer_addr.to_string(),
-                (
-                    tokio::time::Instant::now() + Duration::from_secs(1),
-                    Duration::from_millis(25),
-                ),
-            )]),
-        );
-
-        assert!(
-            network.send_frame_to_peer(
-                &peer_id,
-                dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High),
-                message::Topic::Other,
-            ),
-            "closed live peer should defer the retry for a future session"
-        );
-        assert!(
-            !network.peers.contains_key(&peer_id),
-            "closed peer handle should remove the live peer"
-        );
-        assert_eq!(
-            network
-                .deferred_send_queue
-                .by_peer
-                .get(&peer_id)
-                .and_then(|entries| entries.front())
-                .map(|entry| entry.bound_connection_id),
-            Some(None),
-            "retry should not be tied to the closed transport tenure"
-        );
-        assert!(
-            !network.pending_connects.is_empty(),
-            "closed live peer should schedule reconnect work when it remains in topology"
-        );
-    }
-
-    #[test]
-    fn flush_deferred_frames_skips_trust_gossip_when_peer_capability_disabled() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network_with::<TopicMsg>() else {
-            return;
-        };
-
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45688);
-        let (handle, receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<TopicMsg>>(4);
-        drop(receivers);
-        insert_ref_peer(&mut network, peer_id.clone(), peer_addr, 90, handle, false);
-        let skipped_before = trust_gossip_skipped_capability_off_count();
-        let _ = network.deferred_send_queue.enqueue(
-            peer_id.clone(),
-            relay_frame(
-                network.self_id.clone(),
-                &peer_id,
-                Priority::Low,
-                TopicMsg::Trust,
-            ),
-            message::Topic::TrustGossip,
-            None,
-            tokio::time::Instant::now(),
-        );
-
-        assert!(matches!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::Flushed
-        ));
-        assert!(
-            !network.deferred_send_queue.by_peer.contains_key(&peer_id),
-            "capability-skipped frames should not be restored"
-        );
-        assert!(
-            network.peers.contains_key(&peer_id),
-            "capability skip should not drop an otherwise live peer"
-        );
-        assert!(
-            trust_gossip_skipped_capability_off_count() >= skipped_before.saturating_add(1),
-            "capability skip metric should increment"
-        );
-    }
-
-    #[test]
-    fn flush_deferred_frames_skips_trust_gossip_when_local_capability_disabled() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network_with::<TopicMsg>() else {
-            return;
-        };
-
-        network.trust_gossip = false;
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45693);
-        let (handle, mut receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<TopicMsg>>(4);
-        insert_ref_peer(&mut network, peer_id.clone(), peer_addr, 95, handle, true);
-        let skipped_before = trust_gossip_skipped_capability_off_count();
-        let _ = network.deferred_send_queue.enqueue(
-            peer_id.clone(),
-            relay_frame(
-                network.self_id.clone(),
-                &peer_id,
-                Priority::Low,
-                TopicMsg::Trust,
-            ),
-            message::Topic::TrustGossip,
-            None,
-            tokio::time::Instant::now(),
-        );
-
-        assert!(matches!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::Flushed
-        ));
-        assert!(
-            !network.deferred_send_queue.by_peer.contains_key(&peer_id),
-            "locally skipped trust-gossip frames should not be restored"
-        );
-        assert!(matches!(receivers.try_recv_any(), Err(TryRecvError::Empty)));
-        assert!(
-            trust_gossip_skipped_capability_off_count() >= skipped_before.saturating_add(1),
-            "local capability skip metric should increment"
-        );
-    }
-
-    #[test]
-    fn live_session_skips_trust_gossip_when_peer_capability_disabled() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network_with::<TopicMsg>() else {
-            return;
-        };
-
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45694);
-        let (handle, mut receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<TopicMsg>>(4);
-        insert_ref_peer(&mut network, peer_id.clone(), peer_addr, 96, handle, false);
-        let skipped_before = trust_gossip_skipped_capability_off_count();
-
-        assert!(
-            !network.send_frame_to_peer(
-                &peer_id,
-                relay_frame(
-                    network.self_id.clone(),
-                    &peer_id,
-                    Priority::High,
-                    TopicMsg::Trust,
-                ),
-                message::Topic::TrustGossip,
-            ),
-            "live trust-gossip send should be skipped when peer lacks capability"
-        );
-        assert!(
-            !network.deferred_send_queue.by_peer.contains_key(&peer_id),
-            "capability skip should not defer the live frame"
-        );
-        assert!(matches!(receivers.try_recv_any(), Err(TryRecvError::Empty)));
-        assert!(
-            network.peers.contains_key(&peer_id),
-            "capability skip should keep the live peer"
-        );
-        assert!(
-            trust_gossip_skipped_capability_off_count() >= skipped_before.saturating_add(1),
-            "live capability skip metric should increment"
-        );
-    }
-
-    #[test]
-    fn live_session_post_overflow_disconnect_policy_defers_unbound() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        network.disconnect_on_post_overflow = true;
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45695);
-        let (handle, _receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        handle
-            .post(dummy_relay_frame(
-                network.self_id.clone(),
-                &peer_id,
-                Priority::High,
-            ))
-            .expect("test peer queue prefill should succeed");
-        insert_dummy_ref_peer(&mut network, peer_id.clone(), peer_addr.clone(), 97, handle);
-        network.current_topology.insert(peer_id.clone());
-        network
-            .current_peers_addresses
-            .push((peer_id.clone(), peer_addr.clone()));
-        network.retry_backoff.insert(
-            peer_id.clone(),
-            HashMap::from([(
-                peer_addr.to_string(),
-                (
-                    tokio::time::Instant::now() + Duration::from_secs(1),
-                    Duration::from_millis(25),
-                ),
-            )]),
-        );
-        let overflows_before = post_overflow_count();
-
-        assert!(
-            network.send_frame_to_peer(
-                &peer_id,
-                dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High),
-                message::Topic::Other,
-            ),
-            "overflow disconnect policy should defer the retry for a future session"
-        );
-        assert!(
-            !network.peers.contains_key(&peer_id),
-            "overflow disconnect policy should remove the peer"
-        );
-        assert_eq!(
-            network
-                .deferred_send_queue
-                .by_peer
-                .get(&peer_id)
-                .and_then(|entries| entries.front())
-                .map(|entry| entry.bound_connection_id),
-            Some(None),
-            "retry after overflow disconnect should not keep the old connection binding"
-        );
-        assert!(
-            !network.pending_connects.is_empty(),
-            "overflow disconnect should schedule reconnect work"
-        );
-        assert!(
-            post_overflow_count() >= overflows_before.saturating_add(1),
-            "overflow counter should increment"
-        );
-    }
-
-    #[test]
-    fn send_frame_to_self_is_not_deferred() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        let self_id = network.self_id.clone();
-        assert!(
-            !network.send_frame_to_peer(
-                &self_id,
-                dummy_relay_frame(network.self_id.clone(), &self_id, Priority::Low),
-                message::Topic::Other,
-            ),
-            "self-directed direct frames should not be sent"
-        );
-        assert!(
-            !network.deferred_send_queue.by_peer.contains_key(&self_id),
-            "self-directed direct frames should not be deferred"
-        );
-    }
-
-    #[test]
-    fn post_routes_unconnected_target_through_live_hub() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        network.relay_mode = iroha_config::parameters::actual::RelayMode::Spoke;
-        let hub_id = PeerId::from(KeyPair::random().public_key().clone());
-        let hub_addr = socket_addr!(127.0.0.1:45696);
-        let target_id = PeerId::from(KeyPair::random().public_key().clone());
-        let (hub_handle, mut hub_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(4);
-        insert_dummy_ref_peer(
-            &mut network,
-            hub_id.clone(),
-            hub_addr.clone(),
-            98,
-            hub_handle,
-        );
-        network.relay_hub_addresses.push(hub_addr.clone());
-        network
-            .current_peers_addresses
-            .push((hub_id.clone(), hub_addr));
-        network.relay_trusted_peers.insert(hub_id.clone());
-        network.current_topology.insert(hub_id.clone());
-        network
-            .peers
-            .get_mut(&hub_id)
-            .expect("connected relay hub")
-            .relay_role = RelayRole::Hub;
-        network.relay_hub_peer = Some(hub_id);
-
-        network.post(Post {
-            data: DummyMsg,
-            peer_id: target_id.clone(),
-            priority: Priority::High,
-        });
-
-        let received = hub_receivers
-            .try_recv_high_control()
-            .expect("unconnected target should be routed through the hub");
-        assert_eq!(received.origin, network.self_id);
-        assert!(matches!(received.priority, Priority::High));
-        match received.target {
-            RelayTarget::Direct(target) => assert_eq!(target, target_id),
-            RelayTarget::Broadcast => panic!("expected direct relay target"),
-        }
-        assert!(
-            !network.deferred_send_queue.by_peer.contains_key(&target_id),
-            "hub-routed post should not also defer against the unconnected target"
-        );
-    }
-
-    #[test]
-    fn post_prefers_connected_target_over_hub_route() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        network.relay_mode = iroha_config::parameters::actual::RelayMode::Spoke;
-        let hub_id = PeerId::from(KeyPair::random().public_key().clone());
-        let hub_addr = socket_addr!(127.0.0.1:45697);
-        let target_id = PeerId::from(KeyPair::random().public_key().clone());
-        let target_addr = socket_addr!(127.0.0.1:45698);
-        let (hub_handle, mut hub_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(4);
-        let (target_handle, mut target_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(4);
-        insert_dummy_ref_peer(
-            &mut network,
-            hub_id.clone(),
-            hub_addr.clone(),
-            99,
-            hub_handle,
-        );
-        insert_dummy_ref_peer(
-            &mut network,
-            target_id.clone(),
-            target_addr,
-            100,
-            target_handle,
-        );
-        network.relay_hub_addresses.push(hub_addr.clone());
-        network
-            .current_peers_addresses
-            .push((hub_id.clone(), hub_addr));
-        network.current_topology.insert(hub_id);
-
-        network.post(Post {
-            data: DummyMsg,
-            peer_id: target_id.clone(),
-            priority: Priority::Low,
-        });
-
-        let received = target_receivers
-            .try_recv_other()
-            .expect("connected target should receive the direct post");
-        match received.target {
-            RelayTarget::Direct(target) => assert_eq!(target, target_id),
-            RelayTarget::Broadcast => panic!("expected direct relay target"),
-        }
-        assert!(matches!(
-            hub_receivers.try_recv_other(),
-            Err(TryRecvError::Empty)
-        ));
-    }
-
-    #[test]
-    fn broadcast_sends_broadcast_frame_to_all_connected_peers() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        let peer_one = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_two = PeerId::from(KeyPair::random().public_key().clone());
-        let (handle_one, mut receivers_one) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(4);
-        let (handle_two, mut receivers_two) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(4);
-        insert_dummy_ref_peer(
-            &mut network,
-            peer_one,
-            socket_addr!(127.0.0.1:45699),
-            101,
-            handle_one,
-        );
-        insert_dummy_ref_peer(
-            &mut network,
-            peer_two,
-            socket_addr!(127.0.0.1:45700),
-            102,
-            handle_two,
-        );
-
-        network.broadcast(Broadcast {
-            data: DummyMsg,
-            priority: Priority::High,
-        });
-
-        for received in [
-            receivers_one
-                .try_recv_high_control()
-                .expect("first peer should receive broadcast"),
-            receivers_two
-                .try_recv_high_control()
-                .expect("second peer should receive broadcast"),
-        ] {
-            assert_eq!(received.origin, network.self_id);
-            assert!(matches!(received.priority, Priority::High));
-            assert!(matches!(received.target, RelayTarget::Broadcast));
-        }
-    }
-
-    #[test]
-    fn forward_broadcast_skips_incoming_peer_and_forwards_to_others() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        let incoming_peer = Peer::new(
-            socket_addr!(127.0.0.1:45701),
-            KeyPair::random().public_key().clone(),
-        );
-        let other_id = PeerId::from(KeyPair::random().public_key().clone());
-        let (incoming_handle, mut incoming_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(4);
-        let (other_handle, mut other_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(4);
-        insert_dummy_ref_peer(
-            &mut network,
-            incoming_peer.id().clone(),
-            incoming_peer.address().clone(),
-            103,
-            incoming_handle,
-        );
-        insert_dummy_ref_peer(
-            &mut network,
-            other_id,
-            socket_addr!(127.0.0.1:45702),
-            104,
-            other_handle,
-        );
-        let origin_key_pair = KeyPair::random();
-        let origin = PeerId::from(origin_key_pair.public_key().clone());
-        let relay = RelayMessage::new_signed(
-            &origin_key_pair,
-            RelayTarget::Broadcast,
-            DEFAULT_RELAY_TTL,
-            Priority::Low,
-            DummyMsg,
-        );
-
-        network.forward_broadcast(
-            &incoming_peer,
-            &relay,
-            DEFAULT_RELAY_TTL - 1,
-            message::Topic::Other,
-        );
-
-        assert!(matches!(
-            incoming_receivers.try_recv_other(),
-            Err(TryRecvError::Empty)
-        ));
-        let received = other_receivers
-            .try_recv_other()
-            .expect("broadcast should be forwarded to peers other than the sender");
-        assert_eq!(received.origin, origin);
-        assert!(matches!(received.target, RelayTarget::Broadcast));
-        assert_eq!(received.ttl, DEFAULT_RELAY_TTL - 1);
-        received
-            .verify_origin_signature()
-            .expect("TTL-only forwarding must preserve the origin signature");
-    }
-
-    #[test]
-    fn forward_direct_drops_frame_targeted_at_sender() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        let incoming_peer = Peer::new(
-            socket_addr!(127.0.0.1:45703),
-            KeyPair::random().public_key().clone(),
-        );
-        let (handle, mut receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(4);
-        insert_dummy_ref_peer(
-            &mut network,
-            incoming_peer.id().clone(),
-            incoming_peer.address().clone(),
-            105,
-            handle,
-        );
-        let origin_key_pair = KeyPair::random();
-        let relay = RelayMessage::new_signed(
-            &origin_key_pair,
-            RelayTarget::Direct(incoming_peer.id().clone()),
-            DEFAULT_RELAY_TTL,
-            Priority::High,
-            DummyMsg,
-        );
-
-        network.forward_direct(
-            &incoming_peer,
-            &relay,
-            incoming_peer.id(),
-            DEFAULT_RELAY_TTL - 1,
-            message::Topic::Other,
-        );
-
-        assert!(matches!(receivers.try_recv_any(), Err(TryRecvError::Empty)));
-    }
-
-    #[test]
-    fn relay_hub_selection_requires_trusted_peer_when_allowlist_present() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        network.relay_mode = iroha_config::parameters::actual::RelayMode::Spoke;
-
-        let hub_addr = socket_addr!(127.0.0.1:45704);
-        let hub_id = PeerId::from(KeyPair::random().public_key().clone());
-        let trusted_other = PeerId::from(KeyPair::random().public_key().clone());
-        let target = PeerId::from(KeyPair::random().public_key().clone());
-        network.relay_hub_addresses.push(hub_addr.clone());
-        network
-            .current_peers_addresses
-            .push((hub_id.clone(), hub_addr));
-        network.current_topology.insert(hub_id);
-        network.relay_trusted_peers.insert(trusted_other);
-
-        assert_eq!(
-            network.relay_route_for_unconnected_post_target(&target),
-            None,
-            "configured hubs outside the trusted relay set should not be selected"
-        );
-        assert!(
-            network.relay_hub_peer.is_none(),
-            "untrusted configured hub should leave no selected relay hub"
-        );
-    }
-
-    #[test]
-    fn relay_hub_selection_clears_when_mode_disabled() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        network.relay_mode = iroha_config::parameters::actual::RelayMode::Spoke;
-
-        let hub_addr = socket_addr!(127.0.0.1:45705);
-        let hub_id = PeerId::from(KeyPair::random().public_key().clone());
-        network.relay_hub_addresses.push(hub_addr.clone());
-        network.relay_trusted_peers.insert(hub_id.clone());
-        let (handle, _receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        insert_dummy_ref_peer(&mut network, hub_id.clone(), hub_addr, 45705, handle);
-        network
-            .peers
-            .get_mut(&hub_id)
-            .expect("authenticated hub peer")
-            .relay_role = RelayRole::Hub;
-        network.relay_hub_peer = Some(hub_id.clone());
-
-        assert_eq!(network.ensure_hub_peer(), Some(hub_id));
-        network.relay_mode = iroha_config::parameters::actual::RelayMode::Disabled;
-
-        assert_eq!(network.ensure_hub_peer(), None);
-        assert!(
-            network.relay_hub_peer.is_none(),
-            "relay hub selection should be cleared outside relay modes"
-        );
-    }
-
-    #[test]
-    fn spoke_startup_dials_only_trusted_hub_and_selects_after_authenticated_hub_role() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        network.relay_mode = iroha_config::parameters::actual::RelayMode::Spoke;
-        replace_test_authenticated_source_geometry(&mut network, 1, Some(HashSet::new()));
-
-        let hub = Peer::new(
-            socket_addr!(127.0.0.1:45707),
-            KeyPair::random().public_key().clone(),
-        );
-        let arbitrary = Peer::new(
-            socket_addr!(127.0.0.1:45708),
-            KeyPair::random().public_key().clone(),
-        );
-        network.relay_hub_addresses.push(hub.address().clone());
-
-        network.set_current_peers_addresses(UpdatePeers(vec![
-            (hub.id().clone(), hub.address().clone()),
-            (arbitrary.id().clone(), arbitrary.address().clone()),
-        ]));
-
-        assert!(network.relay_hub_peer.is_none());
-        assert!(network.current_topology.is_empty());
-        assert!(
-            network
-                .pending_connects
-                .iter()
-                .any(|(_, candidate)| candidate == &hub),
-            "address resolution should schedule the configured trusted hub"
-        );
-        assert!(
-            network
-                .pending_connects
-                .iter()
-                .all(|(_, candidate)| candidate.id() != arbitrary.id()),
-            "spoke startup must not dial an arbitrary resolved peer"
-        );
-        assert_eq!(
-            network.inbound_frame_byte_budgets.protected_sources(),
-            Some(HashSet::new())
-        );
-
-        let arbitrary_conn_id = 45_708;
-        network.incoming_pending.insert(arbitrary_conn_id);
-        let (arbitrary_handle, arbitrary_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        let (arbitrary_sender, mut arbitrary_receiver) = tokio::sync::oneshot::channel();
-        network.peer_connected(Connected {
-            peer: arbitrary.clone(),
-            connection_id: arbitrary_conn_id,
-            ready_peer_handle: arbitrary_handle,
-            peer_message_sender: arbitrary_sender,
-            delivery_drain: InboundDeliveryDrain::completed_for_test(),
-            disambiguator: 0,
-            relay_role: RelayRole::Hub,
-            scion_supported: false,
-            trust_gossip: true,
-        });
-        assert!(arbitrary_receivers.termination_requested());
-        assert!(matches!(
-            arbitrary_receiver.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
-        assert!(!network.peers.contains_key(arbitrary.id()));
-        assert_eq!(
-            network.inbound_frame_byte_budgets.protected_sources(),
-            Some(HashSet::new())
-        );
-
-        let wrong_role_conn_id = 45_709;
-        network.incoming_pending.insert(wrong_role_conn_id);
-        let (wrong_role_handle, wrong_role_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        let (wrong_role_sender, mut wrong_role_receiver) = tokio::sync::oneshot::channel();
-        network.peer_connected(Connected {
-            peer: hub.clone(),
-            connection_id: wrong_role_conn_id,
-            ready_peer_handle: wrong_role_handle,
-            peer_message_sender: wrong_role_sender,
-            delivery_drain: InboundDeliveryDrain::completed_for_test(),
-            disambiguator: 0,
-            relay_role: RelayRole::Spoke,
-            scion_supported: false,
-            trust_gossip: true,
-        });
-        assert!(wrong_role_receivers.termination_requested());
-        assert!(matches!(
-            wrong_role_receiver.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
-        assert!(network.relay_hub_peer.is_none());
-
-        let hub_conn_id = 45_710;
-        network.incoming_pending.insert(hub_conn_id);
-        let (hub_handle, hub_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-        let (hub_sender, mut hub_receiver) = tokio::sync::oneshot::channel();
-        network.peer_connected(Connected {
-            peer: hub.clone(),
-            connection_id: hub_conn_id,
-            ready_peer_handle: hub_handle,
-            peer_message_sender: hub_sender,
-            delivery_drain: InboundDeliveryDrain::completed_for_test(),
-            disambiguator: 1,
-            relay_role: RelayRole::Hub,
-            scion_supported: false,
-            trust_gossip: true,
-        });
-
-        assert!(hub_receiver.try_recv().is_ok());
-        assert!(!hub_receivers.termination_requested());
-        assert_eq!(network.relay_hub_peer, Some(hub.id().clone()));
-        assert_eq!(network.current_topology, HashSet::from([hub.id().clone()]));
-        assert_eq!(
-            network.inbound_frame_byte_budgets.protected_sources(),
-            Some(HashSet::from([hub.id().clone()]))
-        );
-    }
-
-    #[test]
-    fn configured_hub_detection_prefers_trusted_peer_allowlist() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        let trusted_peer = Peer::new(
-            socket_addr!(127.0.0.1:45706),
-            KeyPair::random().public_key().clone(),
-        );
-        let untrusted_peer = Peer::new(
-            socket_addr!(127.0.0.1:45706),
-            KeyPair::random().public_key().clone(),
-        );
-        network
-            .relay_trusted_peers
-            .insert(trusted_peer.id().clone());
-
-        assert!(network.is_configured_hub_peer(&trusted_peer, RelayRole::Hub));
-        assert!(
-            !network.is_configured_hub_peer(&untrusted_peer, RelayRole::Hub),
-            "trusted relay allowlist should override address-only hub matching"
-        );
-        assert!(
-            !network.is_configured_hub_peer(&trusted_peer, RelayRole::Spoke),
-            "non-hub relay roles should not be treated as configured hubs"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn peer_message_hub_forwards_direct_frame_with_decremented_ttl() {
-        let Some(mut network) = bare_network_with::<DummyMsg>() else {
-            return;
-        };
-        network.relay_role = RelayRole::Hub;
-
-        let incoming_key_pair = KeyPair::random();
-        let incoming_peer = Peer::new(
-            socket_addr!(127.0.0.1:45707),
-            incoming_key_pair.public_key().clone(),
-        );
-        let target_id = PeerId::from(KeyPair::random().public_key().clone());
-        let (target_handle, mut target_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(4);
-        insert_dummy_ref_peer(
-            &mut network,
-            target_id.clone(),
-            socket_addr!(127.0.0.1:45708),
-            106,
-            target_handle,
-        );
-
-        network
-            .peer_message(PeerMessage::new(
-                incoming_peer.clone(),
-                RelayMessage::new_signed(
-                    &incoming_key_pair,
-                    RelayTarget::Direct(target_id.clone()),
-                    3,
-                    Priority::High,
-                    DummyMsg,
-                ),
-                1,
-            ))
-            .await;
-
-        let forwarded = target_receivers
-            .try_recv_high_control()
-            .expect("hub should forward direct relay frame to target");
-        assert_eq!(forwarded.origin, *incoming_peer.id());
-        assert_eq!(forwarded.ttl, 2);
-        assert!(matches!(forwarded.priority, Priority::High));
-        match forwarded.target {
-            RelayTarget::Direct(target) => assert_eq!(target, target_id),
-            RelayTarget::Broadcast => panic!("expected direct relay target"),
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn peer_message_hub_drops_expired_direct_frame_for_remote_target() {
-        let Some(mut network) = bare_network_with::<DummyMsg>() else {
-            return;
-        };
-        network.relay_role = RelayRole::Hub;
-
-        let incoming_key_pair = KeyPair::random();
-        let incoming_peer = Peer::new(
-            socket_addr!(127.0.0.1:45709),
-            incoming_key_pair.public_key().clone(),
-        );
-        let target_id = PeerId::from(KeyPair::random().public_key().clone());
-        let (target_handle, mut target_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(4);
-        insert_dummy_ref_peer(
-            &mut network,
-            target_id.clone(),
-            socket_addr!(127.0.0.1:45710),
-            107,
-            target_handle,
-        );
-
-        network
-            .peer_message(PeerMessage::new(
-                incoming_peer.clone(),
-                RelayMessage::new_signed(
-                    &incoming_key_pair,
-                    RelayTarget::Direct(target_id),
-                    0,
-                    Priority::Low,
-                    DummyMsg,
-                ),
-                1,
-            ))
-            .await;
-
-        assert!(matches!(
-            target_receivers.try_recv_other(),
-            Err(TryRecvError::Empty)
-        ));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn peer_message_hub_broadcast_forwards_and_delivers_locally() {
-        let Some(mut network) = bare_network_with::<DummyMsg>() else {
-            return;
-        };
-        network.relay_role = RelayRole::Hub;
-
-        let incoming_key_pair = KeyPair::random();
-        let incoming_peer = Peer::new(
-            socket_addr!(127.0.0.1:45711),
-            incoming_key_pair.public_key().clone(),
-        );
-        let other_id = PeerId::from(KeyPair::random().public_key().clone());
-        let (other_handle, mut other_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(4);
-        insert_dummy_ref_peer(
-            &mut network,
-            other_id,
-            socket_addr!(127.0.0.1:45712),
-            108,
-            other_handle,
-        );
-        let (subscriber_tx, mut subscriber_rx) = mpsc::channel(1);
-        network.subscribe_to_peers_messages(Subscriber::new(
-            subscriber_tx,
-            SubscriberFilter::All,
-            1,
-        ));
-
-        network
-            .peer_message(PeerMessage::new(
-                incoming_peer.clone(),
-                RelayMessage::new_signed(
-                    &incoming_key_pair,
-                    RelayTarget::Broadcast,
-                    2,
-                    Priority::Low,
-                    DummyMsg,
-                ),
-                1,
-            ))
-            .await;
-
-        let forwarded = other_receivers
-            .try_recv_other()
-            .expect("hub should forward broadcast relay frame");
-        assert_eq!(forwarded.origin, *incoming_peer.id());
-        assert_eq!(forwarded.ttl, 1);
-        assert!(matches!(forwarded.target, RelayTarget::Broadcast));
-
-        let delivered = subscriber_rx
-            .try_recv()
-            .expect("hub should deliver broadcast locally");
-        assert_eq!(delivered.peer.id(), incoming_peer.id());
-    }
-
-    #[test]
-    fn missing_session_consensus_burst_is_bounded_and_coalesces_reconnect() {
-        let _guard = deferred_send_test_guard();
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let peer_addr = socket_addr!(127.0.0.1:45680);
-        network.current_topology.insert(peer_id.clone());
-        network
-            .current_peers_addresses
-            .push((peer_id.clone(), peer_addr.clone()));
-
-        let now = tokio::time::Instant::now();
-        network.retry_backoff.insert(
-            peer_id.clone(),
-            HashMap::from([(
-                peer_addr.to_string(),
-                (now + Duration::from_secs(2), Duration::from_millis(50)),
-            )]),
-        );
-
-        let reconnect_before = session_reconnect_total();
-        let capacity = network.deferred_send_queue.max_per_peer;
-        let lane_capacity = network.deferred_send_queue.progress_count_capacity(
-            &peer_id,
-            message::Topic::Consensus,
-            message::SubscriberRoute::General,
-        );
-        assert_eq!(
-            lane_capacity,
-            capacity
-                .checked_sub(2)
-                .expect("deferred geometry reserves safety and bulk slots"),
-            "a lane flood must leave one exact service rank for safety and bulk progress"
-        );
-        let attempts = capacity.saturating_add(8);
-        let mut accepted = 0usize;
-        let mut rejected = 0usize;
-        for _ in 0..attempts {
-            let frame = RelayMessage::new(
-                network.self_id.clone(),
-                RelayTarget::Direct(peer_id.clone()),
-                DEFAULT_RELAY_TTL,
-                Priority::High,
-                DummyMsg,
-            );
-            if network.send_frame_to_peer(&peer_id, frame, message::Topic::Consensus) {
-                accepted = accepted.saturating_add(1);
-            } else {
-                rejected = rejected.saturating_add(1);
-            }
-        }
-
-        assert_eq!(
-            accepted, lane_capacity,
-            "bounded lane admission must stop at its exact class-isolated capacity"
-        );
-        assert_eq!(
-            rejected,
-            attempts.saturating_sub(lane_capacity),
-            "every lane attempt beyond its reserved share must report failure"
-        );
-        {
-            let entries = network.deferred_send_queue.by_peer.get(&peer_id).expect(
-                "accepted progress frames should remain source-owned by the deferred queue",
-            );
-            assert_eq!(entries.len(), lane_capacity);
-            assert!(
-                entries
-                    .iter()
-                    .all(|entry| entry.bound_connection_id.is_none())
-            );
-        }
-
-        for topic in [message::Topic::BlockSync, message::Topic::ConsensusSafety] {
-            let frame = RelayMessage::new(
-                network.self_id.clone(),
-                RelayTarget::Direct(peer_id.clone()),
-                DEFAULT_RELAY_TTL,
-                Priority::High,
-                DummyMsg,
-            );
-            assert!(
-                network.send_frame_to_peer(&peer_id, frame, topic),
-                "the count ranks reserved from the lane flood must admit {topic:?}"
-            );
-        }
-        let (retained, _, safety_retained, _) = network
-            .deferred_send_queue
-            .peer_retained(&peer_id)
-            .expect("class-isolated progress entries remain accounted");
-        assert_eq!(retained, capacity);
-        assert_eq!(safety_retained, 1);
-        assert_eq!(
-            network.deferred_send_queue.by_peer[&peer_id].len(),
-            capacity.saturating_sub(1)
-        );
-        assert!(
-            network.deferred_send_queue.by_peer[&peer_id]
-                .iter()
-                .chain(network.deferred_send_queue.safety_by_peer[&peer_id].iter())
-                .all(|entry| entry.bound_connection_id.is_none())
-        );
-
-        let overflow = RelayMessage::new(
-            network.self_id.clone(),
-            RelayTarget::Direct(peer_id.clone()),
-            DEFAULT_RELAY_TTL,
-            Priority::High,
-            DummyMsg,
-        );
-        assert!(
-            !network.send_frame_to_peer(&peer_id, overflow, message::Topic::Consensus),
-            "no progress class may exceed the full aggregate count owner"
-        );
-        assert_eq!(
-            network
-                .deferred_send_queue
-                .peer_retained(&peer_id)
-                .map(|(retained, _, _, _)| retained),
-            Some(capacity),
-            "overflow must preserve every previously admitted progress witness"
-        );
-        assert!(
-            network.pending_connects.len() <= 1,
-            "consensus burst should not schedule duplicate reconnect attempts"
-        );
-        assert!(
-            network
-                .connecting_peers
-                .values()
-                .filter(|peer| peer.id() == &peer_id)
-                .count()
-                <= 1,
-            "consensus burst should not spawn duplicate active reconnects"
-        );
-        assert_eq!(
-            session_reconnect_total(),
-            reconnect_before.saturating_add(1),
-            "consensus burst should trigger one reconnect per unsatisfied peer session"
-        );
-    }
-
-    #[test]
-    fn allowlist_only_does_not_gate_ip_without_cidr_allowlist() {
-        let ip = IpAddr::from([10, 0, 0, 1]);
-        let mut prefix = HashMap::new();
-        let mut ip_buckets = HashMap::new();
-        assert!(
-            allow_ip_with_policy(
-                &[],
-                &[],
-                true,
-                default_accept_params(),
-                &mut prefix,
-                &mut ip_buckets,
-                ip
-            ),
-            "allowlist-only toggle must not block IPs when no CIDR allowlist is configured"
-        );
-    }
-
-    #[test]
-    fn cidr_allowlist_enforced_when_present() {
-        let ip = IpAddr::from([10, 0, 0, 1]);
-        let other = IpAddr::from([10, 0, 1, 1]);
-        let allow = parse_cidrs(&vec!["10.0.0.0/24".to_string()]);
-        let mut prefix = HashMap::new();
-        let mut ip_buckets = HashMap::new();
-        assert!(
-            allow_ip_with_policy(
-                &allow,
-                &[],
-                false,
-                default_accept_params(),
-                &mut prefix,
-                &mut ip_buckets,
-                ip
-            ),
-            "IP inside allowlist CIDR should be accepted"
-        );
-        assert!(
-            !allow_ip_with_policy(
-                &allow,
-                &[],
-                false,
-                default_accept_params(),
-                &mut prefix,
-                &mut ip_buckets,
-                other
-            ),
-            "IP outside allowlist CIDR should be rejected"
-        );
-    }
-
-    #[test]
-    fn ipv6_cidr_byte_boundary_is_respected() {
-        let allow = parse_cidrs(&vec!["2001:db8::/64".to_string()]);
-        let inside: IpAddr = "2001:db8::1".parse().expect("valid IPv6");
-        let outside: IpAddr = "2001:db8:0:1::1".parse().expect("valid IPv6");
-        let mut prefix = HashMap::new();
-        let mut ip_buckets = HashMap::new();
-
-        assert!(
-            allow_ip_with_policy(
-                &allow,
-                &[],
-                false,
-                default_accept_params(),
-                &mut prefix,
-                &mut ip_buckets,
-                inside
-            ),
-            "IPv6 address inside the /64 should be accepted"
-        );
-        assert!(
-            !allow_ip_with_policy(
-                &allow,
-                &[],
-                false,
-                default_accept_params(),
-                &mut prefix,
-                &mut ip_buckets,
-                outside
-            ),
-            "IPv6 address outside the /64 should be rejected"
-        );
-    }
-
-    #[test]
-    fn prefix_bucket_throttles_before_per_ip() {
-        let mut prefix = HashMap::new();
-        let mut ip_buckets = HashMap::new();
-        let params = accept_params_with(8, Duration::from_secs(1), Some(1.0), Some(5.0));
-
-        assert!(
-            allow_ip_with_policy(
-                &[],
-                &[],
-                false,
-                params,
-                &mut prefix,
-                &mut ip_buckets,
-                IpAddr::from([192, 168, 10, 1])
-            ),
-            "first connection in prefix should pass"
-        );
-        assert!(
-            !allow_ip_with_policy(
-                &[],
-                &[],
-                false,
-                params,
-                &mut prefix,
-                &mut ip_buckets,
-                IpAddr::from([192, 168, 10, 2])
-            ),
-            "second connection in prefix should be throttled by prefix bucket before per-IP bucket"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn accept_idle_buckets_are_evicted() {
-        let mut prefix = HashMap::new();
-        let mut ip_buckets = HashMap::new();
-        let params = accept_params_with(4, Duration::from_millis(5), Some(10.0), Some(10.0));
-        let ip_a = IpAddr::from([10, 0, 0, 1]);
-        let ip_b = IpAddr::from([10, 0, 1, 1]);
-
-        assert!(allow_ip_with_policy(
-            &[],
-            &[],
-            false,
-            params,
-            &mut prefix,
-            &mut ip_buckets,
-            ip_a
-        ));
-        assert_eq!(prefix.len(), 1);
-        tokio::time::advance(Duration::from_millis(10)).await;
-        assert!(allow_ip_with_policy(
-            &[],
-            &[],
-            false,
-            params,
-            &mut prefix,
-            &mut ip_buckets,
-            ip_b
-        ));
-        assert!(
-            prefix.len() <= 1 && ip_buckets.len() <= 1,
-            "idle buckets should be evicted before inserting new ones"
-        );
-    }
-
-    #[test]
-    fn allowlist_bypasses_throttle_state() {
-        let allow = parse_cidrs(&vec!["10.1.0.0/24".to_string()]);
-        let ip = IpAddr::from([10, 1, 0, 9]);
-        let mut prefix = HashMap::new();
-        let mut ip_buckets = HashMap::new();
-        let params = accept_params_with(1, Duration::from_secs(30), Some(1.0), Some(1.0));
-
-        assert!(allow_ip_with_policy(
-            &allow,
-            &[],
-            false,
-            params,
-            &mut prefix,
-            &mut ip_buckets,
-            ip
-        ));
-        assert!(
-            prefix.is_empty() && ip_buckets.is_empty(),
-            "allowlisted IPs should bypass throttle buckets entirely"
-        );
-    }
-
-    #[test]
-    fn accept_bucket_cap_enforced_under_churn() {
-        let mut prefix = HashMap::new();
-        let mut ip_buckets = HashMap::new();
-        let params = accept_params_with(1, Duration::from_secs(60), None, Some(5.0));
-        let evicted_before = accept_bucket_evictions_count();
-
-        for octet in 1..20 {
-            let _ = allow_ip_with_policy(
-                &[],
-                &[],
-                false,
-                params,
-                &mut prefix,
-                &mut ip_buckets,
-                IpAddr::from([172, 16, 0, octet]),
-            );
-        }
-
-        assert!(
-            prefix.len() <= 1 && ip_buckets.len() <= 1,
-            "bucket map must stay within configured cap"
-        );
-        assert!(
-            accept_bucket_evictions_count() > evicted_before,
-            "evictions counter should increase when cap forces churn"
-        );
-    }
-
-    #[test]
-    fn trust_gossip_send_skips_when_disabled() {
-        let _guard = trust_gossip_test_guard();
-        let Some(mut network) = bare_network_with::<TrustGossipMsg>() else {
-            return;
-        };
-        network.trust_gossip = false;
-
-        let before = trust_skip_count("send", "local_capability_off");
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        network.post(Post {
-            data: TrustGossipMsg,
-            peer_id: peer_id.clone(),
-            priority: Priority::Low,
-        });
-        network.broadcast(Broadcast {
-            data: TrustGossipMsg,
-            priority: Priority::Low,
-        });
-
-        let after = trust_skip_count("send", "local_capability_off");
-        assert!(
-            after >= before + 2,
-            "post + broadcast should both be skipped when trust gossip is disabled (before={before}, after={after})"
-        );
-    }
-
-    #[test]
-    fn peer_gossip_not_counted_as_trust_skip() {
-        let _guard = trust_gossip_test_guard();
-        let Some(mut network) = bare_network_with::<PeerGossipMsg>() else {
-            return;
-        };
-        network.trust_gossip = false;
-
-        let before = trust_skip_count("send", "local_capability_off");
-        network.broadcast(Broadcast {
-            data: PeerGossipMsg,
-            priority: Priority::Low,
-        });
-        let after = trust_skip_count("send", "local_capability_off");
-
-        assert_eq!(
-            before, after,
-            "peer gossip should not bump trust-gossip skip counters"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn trust_gossip_recv_skips_when_local_capability_disabled() {
-        let _guard = trust_gossip_test_guard();
-        let Some(mut network) = bare_network_with::<TrustGossipMsg>() else {
-            return;
-        };
-        network.trust_gossip = false;
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:200),
-            KeyPair::random().public_key().clone(),
-        );
-        let payload = RelayMessage::new(
-            peer.id().clone(),
-            RelayTarget::Direct(network.self_id.clone()),
-            DEFAULT_RELAY_TTL,
-            Priority::Low,
-            TrustGossipMsg,
-        );
-        let msg = PeerMessage::new(peer, payload, 1);
-        let before = trust_skip_count("recv", "local_capability_off");
-        network.peer_message(msg).await;
-        let after = trust_skip_count("recv", "local_capability_off");
-
-        assert_eq!(
-            after,
-            before + 1,
-            "local trust-gossip disablement should drop inbound frames"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn trust_gossip_recv_skips_when_peer_lacks_capability() {
-        let _guard = trust_gossip_test_guard();
-        let Some(mut network) = bare_network_with::<TrustGossipMsg>() else {
-            return;
-        };
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:201),
-            KeyPair::random().public_key().clone(),
-        );
-        let payload = RelayMessage::new(
-            peer.id().clone(),
-            RelayTarget::Direct(network.self_id.clone()),
-            DEFAULT_RELAY_TTL,
-            Priority::Low,
-            TrustGossipMsg,
-        );
-        let msg = PeerMessage::new(peer, payload, 1);
-        let before = trust_skip_count("recv", "peer_capability_off");
-        network.peer_message(msg).await;
-        let after = trust_skip_count("recv", "peer_capability_off");
-
-        assert_eq!(
-            after,
-            before + 1,
-            "trust gossip from peers without negotiated support should be rejected"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn peer_message_drops_mismatched_origin_without_hub() {
-        let Some(mut network) = bare_network_with::<DummyMsg>() else {
-            return;
-        };
-        let (tx, mut rx) = mpsc::channel(1);
-        network.subscribe_to_peers_messages(Subscriber::new(tx, SubscriberFilter::All, 1));
-        let incoming_peer = Peer::new(
-            socket_addr!(127.0.0.1:202),
-            KeyPair::random().public_key().clone(),
-        );
-        let origin = PeerId::from(KeyPair::random().public_key().clone());
-        let payload = RelayMessage::new(
-            origin,
-            RelayTarget::Direct(network.self_id.clone()),
-            DEFAULT_RELAY_TTL,
-            Priority::Low,
-            DummyMsg,
-        );
-        let msg = PeerMessage::new(incoming_peer, payload, 1);
-
-        network.peer_message(msg).await;
-
-        assert!(
-            matches!(rx.try_recv(), Err(TryRecvError::Empty)),
-            "mismatched origin should be dropped when not relaying from the hub"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn peer_message_accepts_origin_signed_multi_hop_frame_from_selected_hub() {
-        let Some(mut network) = bare_network_with::<DummyMsg>() else {
-            return;
-        };
-        network.relay_mode = iroha_config::parameters::actual::RelayMode::Spoke;
-        let hub_key_pair = KeyPair::random();
-        let hub_peer = Peer::new(
-            socket_addr!(127.0.0.1:203),
-            hub_key_pair.public_key().clone(),
-        );
-        network.relay_hub_peer = Some(hub_peer.id().clone());
-        let (tx, mut rx) = mpsc::channel(1);
-        network.subscribe_to_peers_messages(Subscriber::new(tx, SubscriberFilter::All, 1));
-        let origin_key_pair = KeyPair::random();
-        let origin = PeerId::from(origin_key_pair.public_key().clone());
-        let payload = RelayMessage::new_signed(
-            &origin_key_pair,
-            RelayTarget::Direct(network.self_id.clone()),
-            DEFAULT_RELAY_TTL,
-            Priority::Low,
-            DummyMsg,
-        )
-        .forwarded_with_ttl(DEFAULT_RELAY_TTL - 1);
-        let msg = PeerMessage::new(hub_peer, payload, 1);
-
-        network.peer_message(msg).await;
-
-        let received = rx.try_recv().expect("expected relay message");
-        assert_eq!(
-            received.peer.id(),
-            &origin,
-            "origin should be preserved when relaying through the hub"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn peer_message_rejects_hub_rewritten_semantic_origin() {
-        let Some(mut network) = bare_network_with::<DummyMsg>() else {
-            return;
-        };
-        network.relay_mode = iroha_config::parameters::actual::RelayMode::Spoke;
-        let hub_key_pair = KeyPair::random();
-        let hub_peer = Peer::new(
-            socket_addr!(127.0.0.1:203),
-            hub_key_pair.public_key().clone(),
-        );
-        network.relay_hub_peer = Some(hub_peer.id().clone());
-        let (tx, mut rx) = mpsc::channel(1);
-        network.subscribe_to_peers_messages(Subscriber::new(tx, SubscriberFilter::All, 1));
-        let mut forged = RelayMessage::new_signed(
-            &hub_key_pair,
-            RelayTarget::Direct(network.self_id.clone()),
-            DEFAULT_RELAY_TTL,
-            Priority::Low,
-            DummyMsg,
-        );
-        forged.origin = PeerId::from(KeyPair::random().public_key().clone());
-
-        network
-            .peer_message(PeerMessage::new(hub_peer, forged, 1))
-            .await;
-
-        assert!(
-            matches!(rx.try_recv(), Err(TryRecvError::Empty)),
-            "a selected hub must not acquire semantic-origin signing authority"
-        );
-    }
-
-    #[test]
-    fn relay_origin_signature_binds_payload_target_and_priority_but_not_ttl() {
-        let origin_key_pair = KeyPair::random();
-        let target = PeerId::from(KeyPair::random().public_key().clone());
-        let frame = RelayMessage::new_signed(
-            &origin_key_pair,
-            RelayTarget::Direct(target),
-            DEFAULT_RELAY_TTL,
-            Priority::High,
-            TamperableMsg { tag: 7 },
-        );
-        frame
-            .verify_origin_signature()
-            .expect("fresh origin signature must verify");
-
-        let forwarded = frame.forwarded_with_ttl(DEFAULT_RELAY_TTL - 1);
-        forwarded
-            .verify_origin_signature()
-            .expect("TTL is mutable hop metadata outside the origin signature");
-
-        let mut payload_tampered = frame.clone();
-        payload_tampered.payload.tag = 8;
-        assert!(payload_tampered.verify_origin_signature().is_err());
-
-        let mut target_tampered = frame.clone();
-        target_tampered.target = RelayTarget::Broadcast;
-        assert!(target_tampered.verify_origin_signature().is_err());
-
-        let mut priority_tampered = frame;
-        priority_tampered.priority = Priority::Low;
-        assert!(priority_tampered.verify_origin_signature().is_err());
-    }
-
-    #[test]
-    fn relay_routes_unconnected_spoke_posts_via_configured_hub() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        network.relay_mode = iroha_config::parameters::actual::RelayMode::Spoke;
-
-        let hub_addr = socket_addr!(127.0.0.1:204);
-        let hub_id = PeerId::from(KeyPair::random().public_key().clone());
-        let target = PeerId::from(KeyPair::random().public_key().clone());
-        let (hub_handle, _hub_receivers) =
-            crate::peer::handles::test_peer_handle::<WireMessage<DummyMsg>>(1);
-
-        network.relay_hub_addresses.push(hub_addr.clone());
-        network
-            .current_peers_addresses
-            .push((hub_id.clone(), hub_addr.clone()));
-        network.relay_trusted_peers.insert(hub_id.clone());
-        network.current_topology.insert(hub_id.clone());
-        insert_dummy_ref_peer(&mut network, hub_id.clone(), hub_addr, 20_400, hub_handle);
-        network
-            .peers
-            .get_mut(&hub_id)
-            .expect("authenticated relay hub")
-            .relay_role = RelayRole::Hub;
-        network.relay_hub_peer = Some(hub_id.clone());
-
-        assert_eq!(
-            network.relay_route_for_unconnected_post_target(&target),
-            Some(hub_id),
-            "spoke mode should route unknown direct targets through the selected hub"
-        );
-    }
-
-    #[test]
-    fn relay_keeps_direct_hub_posts_out_of_hub_reroute() {
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        network.relay_mode = iroha_config::parameters::actual::RelayMode::Spoke;
-
-        let hub_addr = socket_addr!(127.0.0.1:205);
-        let hub_id = PeerId::from(KeyPair::random().public_key().clone());
-
-        network.relay_hub_addresses.push(hub_addr.clone());
-        network
-            .current_peers_addresses
-            .push((hub_id.clone(), hub_addr));
-        network.current_topology.insert(hub_id.clone());
-
-        assert_eq!(
-            network.relay_route_for_unconnected_post_target(&hub_id),
-            None,
-            "posts addressed to the hub itself should stay on the direct path"
-        );
-    }
-
-    #[test]
-    fn clear_low_buckets_removes_entries() {
-        let peer_id = PeerId::from(KeyPair::random().public_key().clone());
-        let mut low = HashMap::new();
-        let mut low_bytes = HashMap::new();
-        low.insert(peer_id.clone(), TokenBucket::new(1.0, 1.0));
-        low_bytes.insert(peer_id.clone(), TokenBucket::new(1.0, 1.0));
-
-        // Exercise the helper without requiring a full network instance.
-        let Some(mut network) = bare_network() else {
-            return;
-        };
-        network.low_buckets = low;
-        network.low_bytes_buckets = low_bytes;
-        network.clear_low_buckets(&peer_id);
-
-        assert!(
-            !network.low_buckets.contains_key(&peer_id),
-            "per-peer token bucket should be removed"
-        );
-        assert!(
-            !network.low_bytes_buckets.contains_key(&peer_id),
-            "per-peer byte bucket should be removed"
-        );
-    }
-
-    #[test]
-    fn reliable_subscriber_is_single_consumer_under_clone_budget_pressure() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let (first_tx, mut first_rx) = mpsc::channel(1);
-        let (overlap_tx, mut overlap_rx) = mpsc::channel(1);
-        network.subscribe_to_peers_messages(Subscriber::new(first_tx, SubscriberFilter::All, 1));
-        network.subscribe_to_peers_messages(Subscriber::new(overlap_tx, SubscriberFilter::All, 1));
-        assert_eq!(
-            network.subscribers_to_peers_messages.len(),
-            1,
-            "overlapping reliable filters must never create a fan-out clone obligation"
-        );
-
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:2122),
-            KeyPair::random().public_key().clone(),
-        );
-        let budget = SharedByteBudget::new(1, 0).expect("one-copy dispatch budget");
-        let msg = PeerMessage::new_dispatch_retained_for_test(
-            peer,
-            DeferredProgressMsg::Lane(41),
-            1,
-            Arc::clone(&budget),
-        );
-        assert_eq!(budget.retained_total(), 1);
-        assert!(
-            msg.try_clone_retained().is_none(),
-            "the adversarial fixture leaves no bytes for a second retained copy"
-        );
-        network.dispatch_to_subscribers(msg);
-
-        let received = first_rx
-            .try_recv()
-            .expect("the first reliable owner receives the exact original");
-        assert_eq!(received.payload, DeferredProgressMsg::Lane(41));
-        assert!(matches!(
-            overlap_rx.try_recv(),
-            Err(TryRecvError::Disconnected)
-        ));
-        assert_eq!(budget.retained_total(), 1);
-        drop(received);
-        assert_eq!(budget.retained_total(), 0);
-    }
-
-    #[test]
-    fn reliable_delivery_waits_for_its_route_subscriber() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:2126),
-            KeyPair::random().public_key().clone(),
-        );
-
-        network.dispatch_to_subscribers(PeerMessage::new(
-            peer,
-            DeferredProgressMsg::BlockSync(17),
-            1,
-        ));
-        assert_eq!(network.unrouted_reliable_deliveries.len(), 1);
-
-        let (tx, mut rx) = mpsc::channel(1);
-        network.subscribe_to_peers_messages(Subscriber::new(tx, SubscriberFilter::All, 1));
-
-        assert_eq!(
-            rx.try_recv().expect("retained route delivery").payload,
-            DeferredProgressMsg::BlockSync(17)
-        );
-        assert!(network.unrouted_reliable_deliveries.is_empty());
-        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-    }
-
-    #[test]
-    fn closed_reliable_subscriber_transfers_actor_pending_backlog_to_replacement() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:2127),
-            KeyPair::random().public_key().clone(),
-        );
-        let (first_tx, first_rx) = mpsc::channel(1);
-        first_tx
-            .try_send(PeerMessage::new(
-                peer.clone(),
-                DeferredProgressMsg::BlockSync(0),
-                1,
-            ))
-            .expect("prefill first subscriber channel");
-        // Tag 0 already crossed the actor/subscriber ownership boundary. This
-        // regression covers only the actor-side pending suffix; consumer ACK
-        // tracking for an item inside a closed subscriber channel remains a
-        // separate durable-retransmission obligation.
-        network.subscribe_to_peers_messages(Subscriber::new(first_tx, SubscriberFilter::All, 1));
-        for tag in 1..=2 {
-            network.dispatch_to_subscribers(PeerMessage::new(
-                peer.clone(),
-                DeferredProgressMsg::BlockSync(tag),
-                1,
-            ));
-        }
-        assert_eq!(
-            network.subscribers_to_peers_messages[0].progress_pending_len,
-            2
-        );
-
-        drop(first_rx);
-        let (replacement_tx, mut replacement_rx) = mpsc::channel(2);
-        network.subscribe_to_peers_messages(Subscriber::new(
-            replacement_tx,
-            SubscriberFilter::All,
-            2,
-        ));
-
-        for tag in 1..=2 {
-            assert_eq!(
-                replacement_rx
-                    .try_recv()
-                    .expect("replacement receives exact retained suffix")
-                    .payload,
-                DeferredProgressMsg::BlockSync(tag)
-            );
-        }
-        assert!(matches!(
-            replacement_rx.try_recv(),
-            Err(TryRecvError::Empty)
-        ));
-        assert!(network.unrouted_reliable_deliveries.is_empty());
-        assert_eq!(network.subscribers_to_peers_messages.len(), 1);
-    }
-
-    #[test]
-    fn dispatch_to_subscribers_keeps_subscriber_on_full_channel() {
-        let Some(mut network) = bare_network_with::<DummyMsg>() else {
-            return;
-        };
-        let (tx, mut rx) = mpsc::channel(1);
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:2121),
-            KeyPair::random().public_key().clone(),
-        );
-        let msg = PeerMessage::new(peer, DummyMsg, 1);
-        tx.try_send(msg.try_clone_retained().expect("synthetic clone"))
-            .expect("fill channel");
-        network
-            .subscribers_to_peers_messages
-            .push(Subscriber::new(tx, SubscriberFilter::All, 1));
-
-        network.dispatch_to_subscribers(msg);
-
-        assert_eq!(
-            network.subscribers_to_peers_messages.len(),
-            1,
-            "subscriber should be retained when queue is full"
-        );
-        let first = rx.try_recv().expect("expected buffered message");
-        let PeerMessage {
-            payload: DummyMsg, ..
-        } = first;
-        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-    }
-
-    #[test]
-    fn progress_subscriber_full_retains_consensus_but_control_stays_lossy() {
-        let Some(mut network) = bare_network_with::<RouteMsg>() else {
-            return;
-        };
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:2122),
-            KeyPair::random().public_key().clone(),
-        );
-        network.current_topology.insert(peer.id().clone());
-        let (tx, mut rx) = mpsc::channel(1);
-        tx.try_send(PeerMessage::new(peer.clone(), RouteMsg::Control, 1))
-            .expect("prefill subscriber channel");
-        network.subscribe_to_peers_messages(Subscriber::new(tx, SubscriberFilter::All, 2));
-
-        network.dispatch_to_subscribers(PeerMessage::new(peer.clone(), RouteMsg::Lane, 1));
-        network.dispatch_to_subscribers(PeerMessage::new(peer.clone(), RouteMsg::Control, 1));
-        assert_eq!(
-            network.subscribers_to_peers_messages[0].progress_pending_len, 1,
-            "only consensus progress may occupy the bounded progress backlog"
-        );
-
-        assert_eq!(
-            rx.try_recv().expect("prefilled delivery").payload,
-            RouteMsg::Control
-        );
-        network.flush_safety_subscribers();
-        assert_eq!(
-            rx.try_recv().expect("retained consensus progress").payload,
-            RouteMsg::Lane
-        );
-        assert_eq!(
-            network.subscribers_to_peers_messages[0].progress_pending_len,
-            0
-        );
-        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-    }
-
-    #[test]
-    fn progress_subscriber_backlog_preserves_fifo_against_fresh_arrivals() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:2123),
-            KeyPair::random().public_key().clone(),
-        );
-        network.current_topology.insert(peer.id().clone());
-        let (tx, mut rx) = mpsc::channel(1);
-        tx.try_send(PeerMessage::new(
-            peer.clone(),
-            DeferredProgressMsg::BlockSync(0),
-            1,
-        ))
-        .expect("prefill subscriber channel");
-        network.subscribe_to_peers_messages(Subscriber::new(tx, SubscriberFilter::All, 4));
-
-        for tag in 1..=2 {
-            network.dispatch_to_subscribers(PeerMessage::new(
-                peer.clone(),
-                DeferredProgressMsg::BlockSync(tag),
-                1,
-            ));
-        }
-        assert_eq!(
-            network.subscribers_to_peers_messages[0].progress_pending_len,
-            2
-        );
-        assert_eq!(
-            rx.try_recv().expect("prefilled delivery").payload,
-            DeferredProgressMsg::BlockSync(0)
-        );
-        network.flush_safety_subscribers();
-        assert_eq!(
-            rx.try_recv().expect("oldest retained progress").payload,
-            DeferredProgressMsg::BlockSync(1)
-        );
-
-        network.dispatch_to_subscribers(PeerMessage::new(
-            peer,
-            DeferredProgressMsg::BlockSync(3),
-            1,
-        ));
-        network.flush_safety_subscribers();
-        assert_eq!(
-            rx.try_recv().expect("second retained progress").payload,
-            DeferredProgressMsg::BlockSync(2),
-            "fresh progress must not barge ahead of the retained FIFO predecessor"
-        );
-        network.flush_safety_subscribers();
-        assert_eq!(
-            rx.try_recv()
-                .expect("fresh progress eventually follows")
-                .payload,
-            DeferredProgressMsg::BlockSync(3)
-        );
-    }
-
-    #[test]
-    fn reliable_subscriber_backlog_survives_topology_rotation() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let old_validator = Peer::new(
-            socket_addr!(127.0.0.1:2125),
-            KeyPair::random().public_key().clone(),
-        );
-        network.current_topology.insert(old_validator.id().clone());
-        let (tx, mut rx) = mpsc::channel(1);
-        tx.try_send(PeerMessage::new(
-            old_validator.clone(),
-            DeferredProgressMsg::BlockSync(0),
-            1,
-        ))
-        .expect("prefill subscriber channel");
-        network.subscribe_to_peers_messages(Subscriber::new(tx, SubscriberFilter::All, 1));
-        network.dispatch_to_subscribers(PeerMessage::new(
-            old_validator,
-            DeferredProgressMsg::Lane(7),
-            1,
-        ));
-
-        network.current_topology.clear();
-        network.flush_safety_subscribers();
-        assert_eq!(
-            network.subscribers_to_peers_messages[0].progress_pending_len, 1,
-            "topology rotation must not orphan an already admitted reliable delivery"
-        );
-        assert_eq!(
-            rx.try_recv().expect("prefilled item remains first").payload,
-            DeferredProgressMsg::BlockSync(0)
-        );
-        network.flush_safety_subscribers();
-        assert_eq!(
-            rx.try_recv()
-                .expect("old-round progress survives the topology change")
-                .payload,
-            DeferredProgressMsg::Lane(7)
-        );
-    }
-
-    #[test]
-    fn progress_subscriber_chunk_flood_preserves_lane_capacity_and_service() {
-        let Some(mut network) = bare_network_with::<DeferredProgressMsg>() else {
-            return;
-        };
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:2124),
-            KeyPair::random().public_key().clone(),
-        );
-        network.current_topology.insert(peer.id().clone());
-        let (tx, mut rx) = mpsc::channel(1);
-        tx.try_send(PeerMessage::new(
-            peer.clone(),
-            DeferredProgressMsg::BlockSync(0),
-            1,
-        ))
-        .expect("prefill subscriber channel");
-        network.subscribe_to_peers_messages(Subscriber::new(tx, SubscriberFilter::All, 64));
-
-        for tag in 1..=64 {
-            network.dispatch_to_subscribers(PeerMessage::new(
-                peer.clone(),
-                DeferredProgressMsg::Chunk(tag),
-                1,
-            ));
-        }
-        network.dispatch_to_subscribers(PeerMessage::new(peer, DeferredProgressMsg::Lane(99), 1));
-        assert_eq!(
-            network.subscribers_to_peers_messages[0].progress_pending_len, 65,
-            "all byte-admitted bulk work and the independent lane witness must remain retained"
-        );
-
-        assert_eq!(
-            rx.try_recv().expect("prefilled delivery").payload,
-            DeferredProgressMsg::BlockSync(0)
-        );
-        network.flush_safety_subscribers();
-        assert_eq!(
-            rx.try_recv()
-                .expect("bulk queue gets its existing turn")
-                .payload,
-            DeferredProgressMsg::Chunk(1)
-        );
-        network.flush_safety_subscribers();
-        assert_eq!(
-            rx.try_recv()
-                .expect("lane queue receives the next fair turn")
-                .payload,
-            DeferredProgressMsg::Lane(99),
-            "a chunk flood must not starve a consensus-lane progress witness"
-        );
-    }
-
-    #[test]
-    fn byzantine_safety_flood_cannot_starve_another_peers_subscriber_message() {
-        let Some(mut network) = bare_network_with::<SafetyMsg>() else {
-            return;
-        };
-        let attacker = Peer::new(
-            socket_addr!(127.0.0.1:2201),
-            KeyPair::random().public_key().clone(),
-        );
-        let honest = Peer::new(
-            socket_addr!(127.0.0.1:2202),
-            KeyPair::random().public_key().clone(),
-        );
-        network.current_topology = HashSet::from([attacker.id().clone(), honest.id().clone()]);
-        let (tx, mut rx) = mpsc::channel(1);
-        tx.try_send(PeerMessage::new(attacker.clone(), SafetyMsg(0), 1))
-            .expect("prefill safety subscriber channel");
-        network.subscribe_to_peers_messages(Subscriber::new(
-            tx,
-            SubscriberFilter::topics([message::Topic::ConsensusSafety]),
-            2,
-        ));
-
-        let relayed_origin = Peer::new(
-            socket_addr!(127.0.0.1:2203),
-            KeyPair::random().public_key().clone(),
-        );
-        for tag in 1..=8 {
-            network.dispatch_to_subscribers_from(
-                PeerMessage::new(relayed_origin.clone(), SafetyMsg(tag), 1),
-                attacker.id().clone(),
-            );
-        }
-        network.dispatch_to_subscribers(PeerMessage::new(honest.clone(), SafetyMsg(99), 1));
-
-        assert_eq!(
-            rx.try_recv().expect("prefilled message").payload,
-            SafetyMsg(0)
-        );
-        network.flush_safety_subscribers();
-        assert_eq!(
-            rx.try_recv()
-                .expect("attacker's byte-bounded backlog turn")
-                .payload,
-            SafetyMsg(1)
-        );
-        network.flush_safety_subscribers();
-        let delivered = rx.try_recv().expect("honest peer must retain its turn");
-        assert_eq!(delivered.peer.id(), honest.id());
-        assert_eq!(delivered.payload, SafetyMsg(99));
-        assert_eq!(
-            network.subscribers_to_peers_messages[0].safety_pending_len, 7,
-            "the retained attacker suffix remains byte-owned after the honest source gets service"
-        );
-    }
-
-    #[test]
-    fn dispatch_to_subscribers_tracks_unmatched_topics() {
-        let Some(mut network) = bare_network_with::<TopicMsg>() else {
-            return;
-        };
-        let (tx, mut rx) = mpsc::channel(1);
-        network.subscribe_to_peers_messages(Subscriber::new(
-            tx,
-            SubscriberFilter::topics([message::Topic::TrustGossip]),
-            1,
-        ));
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:303),
-            KeyPair::random().public_key().clone(),
-        );
-
-        let before = subscriber_unrouted_count();
-        network.dispatch_to_subscribers(PeerMessage::new(peer, TopicMsg::Peer, 1));
-        let after = subscriber_unrouted_count();
-
-        assert!(
-            after >= before + 1,
-            "unmatched topics should increment the unrouted counter"
-        );
-        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-    }
-
-    #[test]
-    fn subscriber_queue_full_counts_increment_by_topic() {
-        let before_total = subscriber_queue_full_count();
-        let before_safety = subscriber_queue_full_consensus_safety_count();
-        let before_consensus = subscriber_queue_full_consensus_count();
-        let before_chunks = subscriber_queue_full_consensus_chunk_count();
-        inc_subscriber_queue_full_for_test(message::Topic::ConsensusSafety, 1);
-        inc_subscriber_queue_full_for_test(message::Topic::Consensus, 2);
-        inc_subscriber_queue_full_for_test(message::Topic::ConsensusChunk, 1);
-        let after_total = subscriber_queue_full_count();
-        let after_safety = subscriber_queue_full_consensus_safety_count();
-        let after_consensus = subscriber_queue_full_consensus_count();
-        let after_chunks = subscriber_queue_full_consensus_chunk_count();
-
-        assert!(
-            after_total >= before_total + 4,
-            "queue-full counter should increase by at least the increment"
-        );
-        assert!(
-            after_safety >= before_safety + 1,
-            "safety drops must not be merged into ordinary consensus metrics"
-        );
-        assert!(
-            after_consensus >= before_consensus + 2,
-            "queue-full per-topic counter should track consensus drops"
-        );
-        assert!(
-            after_chunks >= before_chunks + 1,
-            "queue-full per-topic counter should track consensus chunk drops"
-        );
-    }
-
-    #[test]
-    fn subscriber_unrouted_counts_increment_by_topic() {
-        let before = subscriber_unrouted_count();
-        let before_safety = subscriber_unrouted_consensus_safety_count();
-        let before_peer = subscriber_unrouted_peer_gossip_count();
-        let before_chunks = subscriber_unrouted_consensus_chunk_count();
-        inc_subscriber_unrouted_for_test(message::Topic::ConsensusSafety, 1);
-        inc_subscriber_unrouted_for_test(message::Topic::TrustGossip, 3);
-        inc_subscriber_unrouted_for_test(message::Topic::ConsensusChunk, 1);
-        let after = subscriber_unrouted_count();
-        let after_safety = subscriber_unrouted_consensus_safety_count();
-        let after_peer = subscriber_unrouted_peer_gossip_count();
-        let after_chunks = subscriber_unrouted_consensus_chunk_count();
-
-        assert!(
-            after >= before + 5,
-            "increment helper should increase subscriber unrouted count"
-        );
-        assert!(
-            after_safety >= before_safety + 1,
-            "unrouted safety traffic must have a distinct counter"
-        );
-        assert!(
-            after_peer >= before_peer + 3,
-            "trust-gossip should be grouped under peer gossip counters"
-        );
-        assert!(
-            after_chunks >= before_chunks + 1,
-            "consensus chunk drops should be tracked separately"
-        );
-    }
-
-    #[test]
-    fn network_queue_depth_tracks_updates() {
-        let _guard = queue_depth_test_guard();
-        set_network_safety_queue_depth_for_test(0);
-        set_network_queue_depth_for_test(true, 0);
-        set_network_queue_depth_for_test(false, 0);
-        set_network_safety_queue_depth_for_test(3);
-        set_network_queue_depth_for_test(true, 12);
-        set_network_queue_depth_for_test(false, 7);
-
-        assert_eq!(network_queue_depth_safety(), 3);
-        assert_eq!(network_queue_depth_high(), 12);
-        assert_eq!(network_queue_depth_low(), 7);
-    }
-
-    #[test]
-    fn pending_connects_drop_outside_topology() {
-        let mut network = match bare_network() {
-            Some(net) => net,
-            None => return,
-        };
-
-        let peer = Peer::new(
-            socket_addr!(127.0.0.1:9),
-            PeerId::from(KeyPair::random().public_key().clone()),
-        );
-        network
-            .pending_connects
-            .push((tokio::time::Instant::now(), peer));
-
-        network.process_pending_connects();
-
-        assert!(
-            network.pending_connects.is_empty(),
-            "pending connects for peers outside topology should be dropped"
-        );
-        assert!(
-            network.connecting_peers.is_empty(),
-            "connect should not be attempted for peers outside topology"
-        );
-    }
-}
+mod tests;
 
 pub mod message {
     //! Module for network messages

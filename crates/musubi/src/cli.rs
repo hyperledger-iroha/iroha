@@ -3370,6 +3370,104 @@ mod tests {
         source::TextRange,
     };
 
+    const MATH_MANIFEST: &str =
+        "[package]\nnamespace = \"std.universal\"\nname = \"math\"\nversion = \"1.2.3\"\n";
+    const MATH_SOURCE: &str = "module Math { fn add() {} }\n";
+
+    fn math_source_fixture() -> tempfile::TempDir {
+        let source = tempfile::tempdir().expect("source tempdir");
+        fs::write(source.path().join("Musubi.toml"), MATH_MANIFEST).expect("manifest");
+        fs::create_dir(source.path().join("src")).expect("src dir");
+        fs::write(source.path().join("src/lib.ko"), MATH_SOURCE).expect("source");
+        source
+    }
+
+    fn sorafs_fixture(source: &Path) -> (SourceArchiveStats, SorafsBuildSummary) {
+        let manifest = read_manifest(&source.join("Musubi.toml")).expect("manifest");
+        let archive = hash_source_tree(source).expect("archive hash");
+        let sorafs = build_sorafs_source_manifest(&manifest, source, None, None, None, archive)
+            .expect("sorafs manifest");
+        (archive, sorafs)
+    }
+
+    fn math_dependency_manifest() -> MusubiManifest {
+        parse_manifest(
+            r#"
+            [package]
+            namespace = "dex.universal"
+            name = "swap-core"
+            version = "1.2.3"
+
+            [dependencies]
+            math = "std.universal/math@1.0.0"
+            "#,
+        )
+        .expect("parse manifest")
+    }
+
+    fn locked_package(
+        alias: &str,
+        package: &str,
+        export: &str,
+        archive: Option<MusubiArchiveRef>,
+        source_plan: Option<MusubiSourceArchivePlan>,
+    ) -> LockedPackage {
+        LockedPackage {
+            alias: alias.parse().unwrap(),
+            package: package.parse().unwrap(),
+            version_req: "^1.0.0".parse().unwrap(),
+            archive,
+            source_plan,
+            cache_path: None,
+            exports: vec![export.parse().unwrap()],
+            dependencies: Vec::new(),
+            direct: true,
+            resolved: true,
+        }
+    }
+
+    fn locked_math_sorafs_package(
+        archive: SourceArchiveStats,
+        digest: ManifestDigest,
+        source_plan: MusubiSourceArchivePlan,
+    ) -> LockedPackage {
+        locked_package(
+            "math",
+            "std.universal/math@1.2.3",
+            "add",
+            Some(MusubiArchiveRef::new(
+                digest,
+                archive.archive_hash_blake3_256,
+                archive.source_bytes,
+                archive.source_file_count,
+            )),
+            Some(source_plan),
+        )
+    }
+
+    fn gateway_args(base_url: &str, privacy_events_url: Option<&str>) -> GatewayFetchArgs {
+        GatewayFetchArgs {
+            gateway_provider: vec![GatewayProviderSpec {
+                name: "gw".into(),
+                provider_id_hex: "11".repeat(32),
+                gateway_public_key_hex: "22".repeat(32),
+                base_url: base_url.into(),
+                stream_token_b64: "token".into(),
+                privacy_events_url: privacy_events_url.map(str::to_owned),
+                package: None,
+                manifest_id_hex: None,
+            }],
+            ..GatewayFetchArgs::default()
+        }
+    }
+
+    fn assert_cached_math(cache: &Path, package: &LockedPackage) {
+        let fetched = fs::read_to_string(cache_source_path(cache, package).join("src/lib.ko"))
+            .expect("read fetched");
+        assert_eq!(fetched, MATH_SOURCE);
+        verify_cached_package(cache, package).expect("verify cache");
+    }
+
     #[test]
     fn mutation_fee_payment_requires_explicit_consistent_payer() {
         let authority = ClientArgs {
@@ -3552,18 +3650,7 @@ mod tests {
 
     #[test]
     fn dependency_alias_validation_rejects_builtin_namespaces() {
-        let manifest = parse_manifest(
-            r#"
-            [package]
-            namespace = "dex.universal"
-            name = "swap-core"
-            version = "1.2.3"
-
-            [dependencies]
-            math = "std.universal/math@1.0.0"
-            "#,
-        )
-        .expect("parse manifest");
+        let manifest = math_dependency_manifest();
 
         let error = validate_dependency_aliases(&manifest)
             .expect_err("builtin namespace aliases must fail before linking");
@@ -3576,18 +3663,7 @@ mod tests {
 
     #[test]
     fn lockfile_marks_registry_resolution_as_pending() {
-        let manifest = parse_manifest(
-            r#"
-            [package]
-            namespace = "dex.universal"
-            name = "swap-core"
-            version = "1.2.3"
-
-            [dependencies]
-            math = "std.universal/math@1.0.0"
-            "#,
-        )
-        .expect("parse manifest");
+        let manifest = math_dependency_manifest();
         let rendered = render_lockfile(&MusubiLockfile::from_manifest(&manifest)).expect("render");
 
         assert!(rendered.contains("version = 3"));
@@ -3715,36 +3791,20 @@ mod tests {
 
     #[test]
     fn cache_imported_source_verifies_against_lockfile_archive() {
-        let source = tempfile::tempdir().expect("source tempdir");
-        fs::write(
-            source.path().join("Musubi.toml"),
-            "[package]\nnamespace = \"std.universal\"\nname = \"math\"\nversion = \"1.2.3\"\n",
-        )
-        .expect("manifest");
-        fs::create_dir(source.path().join("src")).expect("src dir");
-        fs::write(
-            source.path().join("src/lib.ko"),
-            "module Math { fn add() {} }\n",
-        )
-        .expect("source");
+        let source = math_source_fixture();
         let stats = hash_source_tree(source.path()).expect("source hash");
-        let package = LockedPackage {
-            alias: "math".parse().unwrap(),
-            package: "std.universal/math@1.2.3".parse().unwrap(),
-            version_req: "^1.0.0".parse().unwrap(),
-            archive: Some(MusubiArchiveRef::new(
+        let package = locked_package(
+            "math",
+            "std.universal/math@1.2.3",
+            "add",
+            Some(MusubiArchiveRef::new(
                 ManifestDigest::new([7; 32]),
                 stats.archive_hash_blake3_256,
                 stats.source_bytes,
                 stats.source_file_count,
             )),
-            source_plan: None,
-            cache_path: None,
-            exports: vec!["add".parse().unwrap()],
-            dependencies: Vec::new(),
-            direct: true,
-            resolved: true,
-        };
+            None,
+        );
         let cache = tempfile::tempdir().expect("cache tempdir");
         let destination = cache_source_path(cache.path(), &package);
 
@@ -3754,29 +3814,14 @@ mod tests {
 
     #[test]
     fn sorafs_plan_uses_same_source_file_set_as_archive_hash() {
-        let source = tempfile::tempdir().expect("source tempdir");
-        fs::write(
-            source.path().join("Musubi.toml"),
-            "[package]\nnamespace = \"std.universal\"\nname = \"math\"\nversion = \"1.2.3\"\n",
-        )
-        .expect("manifest");
-        fs::create_dir(source.path().join("src")).expect("src dir");
-        fs::write(
-            source.path().join("src/lib.ko"),
-            "module Math { fn add() {} }\n",
-        )
-        .expect("source");
+        let source = math_source_fixture();
         fs::write(source.path().join(DEFAULT_LOCKFILE), "ignored").expect("lockfile");
         fs::create_dir_all(source.path().join(".musubi/cache")).expect("musubi cache");
         fs::write(source.path().join(".musubi/cache/generated.ko"), "ignored").expect("generated");
         fs::create_dir(source.path().join("target")).expect("target dir");
         fs::write(source.path().join("target/build.ko"), "ignored").expect("target");
 
-        let manifest = read_manifest(&source.path().join("Musubi.toml")).expect("manifest");
-        let archive = hash_source_tree(source.path()).expect("archive hash");
-        let sorafs =
-            build_sorafs_source_manifest(&manifest, source.path(), None, None, None, archive)
-                .expect("sorafs manifest");
+        let (archive, sorafs) = sorafs_fixture(source.path());
 
         assert_eq!(
             sorafs.source_plan.files.len(),
@@ -3788,41 +3833,9 @@ mod tests {
 
     #[test]
     fn cache_fetch_reconstructs_source_from_verified_payload() {
-        let source = tempfile::tempdir().expect("source tempdir");
-        fs::write(
-            source.path().join("Musubi.toml"),
-            "[package]\nnamespace = \"std.universal\"\nname = \"math\"\nversion = \"1.2.3\"\n",
-        )
-        .expect("manifest");
-        fs::create_dir(source.path().join("src")).expect("src dir");
-        fs::write(
-            source.path().join("src/lib.ko"),
-            "module Math { fn add() {} }\n",
-        )
-        .expect("source");
-
-        let manifest = read_manifest(&source.path().join("Musubi.toml")).expect("manifest");
-        let archive_stats = hash_source_tree(source.path()).expect("archive hash");
-        let sorafs =
-            build_sorafs_source_manifest(&manifest, source.path(), None, None, None, archive_stats)
-                .expect("sorafs manifest");
-        let package = LockedPackage {
-            alias: "math".parse().unwrap(),
-            package: "std.universal/math@1.2.3".parse().unwrap(),
-            version_req: "^1.0.0".parse().unwrap(),
-            archive: Some(MusubiArchiveRef::new(
-                sorafs.digest,
-                archive_stats.archive_hash_blake3_256,
-                archive_stats.source_bytes,
-                archive_stats.source_file_count,
-            )),
-            source_plan: Some(sorafs.source_plan),
-            cache_path: None,
-            exports: vec!["add".parse().unwrap()],
-            dependencies: Vec::new(),
-            direct: true,
-            resolved: true,
-        };
+        let source = math_source_fixture();
+        let (archive_stats, sorafs) = sorafs_fixture(source.path());
+        let package = locked_math_sorafs_package(archive_stats, sorafs.digest, sorafs.source_plan);
         let cache = tempfile::tempdir().expect("cache tempdir");
         let provider_payload = source.path().join("provider.payload");
         fs::write(&provider_payload, sorafs.payload).expect("provider payload");
@@ -3830,11 +3843,7 @@ mod tests {
         fetch_locked_package_source(&package, cache.path(), &[provider_payload], false)
             .expect("fetch source");
 
-        let fetched =
-            fs::read_to_string(cache_source_path(cache.path(), &package).join("src/lib.ko"))
-                .expect("read fetched");
-        assert_eq!(fetched, "module Math { fn add() {} }\n");
-        verify_cached_package(cache.path(), &package).expect("verify cache");
+        assert_cached_math(cache.path(), &package);
     }
 
     #[test]
@@ -3868,19 +3877,7 @@ mod tests {
 
     #[test]
     fn gateway_provider_rejects_public_http_url() {
-        let gateway = GatewayFetchArgs {
-            gateway_provider: vec![GatewayProviderSpec {
-                name: "gw".into(),
-                provider_id_hex: "11".repeat(32),
-                gateway_public_key_hex: "22".repeat(32),
-                base_url: "http://gw.example".into(),
-                stream_token_b64: "token".into(),
-                privacy_events_url: None,
-                package: None,
-                manifest_id_hex: None,
-            }],
-            ..GatewayFetchArgs::default()
-        };
+        let gateway = gateway_args("http://gw.example", None);
 
         let err = validate_source_fetch_inputs(&[], &gateway).expect_err("http rejected");
 
@@ -3889,38 +3886,20 @@ mod tests {
 
     #[test]
     fn gateway_provider_accepts_https_url() {
-        let gateway = GatewayFetchArgs {
-            gateway_provider: vec![GatewayProviderSpec {
-                name: "gw".into(),
-                provider_id_hex: "11".repeat(32),
-                gateway_public_key_hex: "22".repeat(32),
-                base_url: "https://gw.example".into(),
-                stream_token_b64: "token".into(),
-                privacy_events_url: Some("https://privacy.example/privacy/events".into()),
-                package: None,
-                manifest_id_hex: None,
-            }],
-            ..GatewayFetchArgs::default()
-        };
+        let gateway = gateway_args(
+            "https://gw.example",
+            Some("https://privacy.example/privacy/events"),
+        );
 
         validate_source_fetch_inputs(&[], &gateway).expect("https accepted");
     }
 
     #[test]
     fn gateway_provider_rejects_local_http_without_a_bypass() {
-        let gateway = GatewayFetchArgs {
-            gateway_provider: vec![GatewayProviderSpec {
-                name: "gw".into(),
-                provider_id_hex: "11".repeat(32),
-                gateway_public_key_hex: "22".repeat(32),
-                base_url: "http://127.0.0.1:8080".into(),
-                stream_token_b64: "token".into(),
-                privacy_events_url: Some("http://[::1]:8081/privacy/events".into()),
-                package: None,
-                manifest_id_hex: None,
-            }],
-            ..GatewayFetchArgs::default()
-        };
+        let gateway = gateway_args(
+            "http://127.0.0.1:8080",
+            Some("http://[::1]:8081/privacy/events"),
+        );
 
         let err = validate_source_fetch_inputs(&[], &gateway).expect_err("localhost http denied");
         assert!(err.to_string().contains("must use https"));
@@ -3928,24 +3907,8 @@ mod tests {
 
     #[test]
     fn source_archive_plan_reconstructs_gateway_car_plan() {
-        let source = tempfile::tempdir().expect("source tempdir");
-        fs::write(
-            source.path().join("Musubi.toml"),
-            "[package]\nnamespace = \"std.universal\"\nname = \"math\"\nversion = \"1.2.3\"\n",
-        )
-        .expect("manifest");
-        fs::create_dir(source.path().join("src")).expect("src dir");
-        fs::write(
-            source.path().join("src/lib.ko"),
-            "module Math { fn add() {} }\n",
-        )
-        .expect("source");
-
-        let manifest = read_manifest(&source.path().join("Musubi.toml")).expect("manifest");
-        let archive = hash_source_tree(source.path()).expect("archive hash");
-        let sorafs =
-            build_sorafs_source_manifest(&manifest, source.path(), None, None, None, archive)
-                .expect("sorafs manifest");
+        let source = math_source_fixture();
+        let (_, sorafs) = sorafs_fixture(source.path());
 
         let plan = car_plan_from_source_archive_plan(&sorafs.source_plan).expect("car plan");
 
@@ -3997,60 +3960,18 @@ mod tests {
             }
         }
 
-        let source = tempfile::tempdir().expect("source tempdir");
-        fs::write(
-            source.path().join("Musubi.toml"),
-            "[package]\nnamespace = \"std.universal\"\nname = \"math\"\nversion = \"1.2.3\"\n",
-        )
-        .expect("manifest");
-        fs::create_dir(source.path().join("src")).expect("src dir");
-        fs::write(
-            source.path().join("src/lib.ko"),
-            "module Math { fn add() {} }\n",
-        )
-        .expect("source");
-
-        let manifest = read_manifest(&source.path().join("Musubi.toml")).expect("manifest");
-        let archive_stats = hash_source_tree(source.path()).expect("archive hash");
-        let sorafs =
-            build_sorafs_source_manifest(&manifest, source.path(), None, None, None, archive_stats)
-                .expect("sorafs manifest");
+        let source = math_source_fixture();
+        let (archive_stats, sorafs) = sorafs_fixture(source.path());
         let manifest_id_hex = hex::encode(sorafs.digest.as_bytes());
-        let package = LockedPackage {
-            alias: "math".parse().unwrap(),
-            package: "std.universal/math@1.2.3".parse().unwrap(),
-            version_req: "^1.0.0".parse().unwrap(),
-            archive: Some(MusubiArchiveRef::new(
-                sorafs.digest,
-                archive_stats.archive_hash_blake3_256,
-                archive_stats.source_bytes,
-                archive_stats.source_file_count,
-            )),
-            source_plan: Some(sorafs.source_plan),
-            cache_path: None,
-            exports: vec!["add".parse().unwrap()],
-            dependencies: Vec::new(),
-            direct: true,
-            resolved: true,
-        };
+        let package = locked_math_sorafs_package(archive_stats, sorafs.digest, sorafs.source_plan);
         let scoreboard_path = source.path().join("scoreboard.json");
-        let gateway = GatewayFetchArgs {
-            gateway_provider: vec![GatewayProviderSpec {
-                name: "gw".into(),
-                provider_id_hex: "11".repeat(32),
-                gateway_public_key_hex: "22".repeat(32),
-                base_url: "https://gw.example".into(),
-                stream_token_b64: "token".into(),
-                privacy_events_url: None,
-                package: Some("math".into()),
-                manifest_id_hex: None,
-            }],
-            gateway_client_id: Some("musubi-tests".into()),
-            gateway_retry_budget: Some(2),
-            gateway_max_peers: Some(1),
-            gateway_telemetry_region: Some("test-region".into()),
-            gateway_scoreboard_out: Some(scoreboard_path.clone()),
-        };
+        let mut gateway = gateway_args("https://gw.example", None);
+        gateway.gateway_provider[0].package = Some("math".into());
+        gateway.gateway_client_id = Some("musubi-tests".into());
+        gateway.gateway_retry_budget = Some(2);
+        gateway.gateway_max_peers = Some(1);
+        gateway.gateway_telemetry_region = Some("test-region".into());
+        gateway.gateway_scoreboard_out = Some(scoreboard_path.clone());
         let runner = StaticGatewayRunner {
             manifest_id_hex,
             payload: sorafs.payload,
@@ -4070,28 +3991,12 @@ mod tests {
         )
         .expect("gateway fetch source");
 
-        let fetched =
-            fs::read_to_string(cache_source_path(cache.path(), &package).join("src/lib.ko"))
-                .expect("read fetched");
-        assert_eq!(fetched, "module Math { fn add() {} }\n");
-        verify_cached_package(cache.path(), &package).expect("verify cache");
+        assert_cached_math(cache.path(), &package);
     }
 
     #[test]
     fn provider_payload_and_gateway_provider_cannot_be_mixed() {
-        let gateway = GatewayFetchArgs {
-            gateway_provider: vec![GatewayProviderSpec {
-                name: "gw".into(),
-                provider_id_hex: "11".repeat(32),
-                gateway_public_key_hex: "22".repeat(32),
-                base_url: "https://gw.example".into(),
-                stream_token_b64: "token".into(),
-                privacy_events_url: None,
-                package: None,
-                manifest_id_hex: None,
-            }],
-            ..GatewayFetchArgs::default()
-        };
+        let gateway = gateway_args("https://gw.example", None);
         let payloads = vec![PathBuf::from("provider.payload")];
 
         let err = validate_source_fetch_inputs(&payloads, &gateway).expect_err("mix rejected");
@@ -4102,44 +4007,10 @@ mod tests {
     #[test]
     fn install_fetch_rejects_unscoped_gateway_for_multiple_missing_packages() {
         let cache = tempfile::tempdir().expect("cache tempdir");
-        let package_a = LockedPackage {
-            alias: "math".parse().unwrap(),
-            package: "std.universal/math@1.2.3".parse().unwrap(),
-            version_req: "^1.0.0".parse().unwrap(),
-            archive: None,
-            source_plan: None,
-            cache_path: None,
-            exports: vec!["add".parse().unwrap()],
-            dependencies: Vec::new(),
-            direct: true,
-            resolved: true,
-        };
-        let package_b = LockedPackage {
-            alias: "util".parse().unwrap(),
-            package: "std.universal/util@1.2.3".parse().unwrap(),
-            version_req: "^1.0.0".parse().unwrap(),
-            archive: None,
-            source_plan: None,
-            cache_path: None,
-            exports: vec!["id".parse().unwrap()],
-            dependencies: Vec::new(),
-            direct: true,
-            resolved: true,
-        };
+        let package_a = locked_package("math", "std.universal/math@1.2.3", "add", None, None);
+        let package_b = locked_package("util", "std.universal/util@1.2.3", "id", None, None);
         let lockfile = MusubiLockfile::new(vec![package_a, package_b]);
-        let gateway = GatewayFetchArgs {
-            gateway_provider: vec![GatewayProviderSpec {
-                name: "gw".into(),
-                provider_id_hex: "11".repeat(32),
-                gateway_public_key_hex: "22".repeat(32),
-                base_url: "https://gw.example".into(),
-                stream_token_b64: "token".into(),
-                privacy_events_url: None,
-                package: None,
-                manifest_id_hex: None,
-            }],
-            ..GatewayFetchArgs::default()
-        };
+        let gateway = gateway_args("https://gw.example", None);
 
         let err = validate_gateway_scope_for_lockfile(&lockfile, cache.path(), &gateway)
             .expect_err("ambiguous provider rejected");

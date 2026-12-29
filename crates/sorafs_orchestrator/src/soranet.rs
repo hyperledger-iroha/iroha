@@ -2868,46 +2868,63 @@ mod tests {
         descriptor
     }
 
-    fn middle_descriptor(id_byte: u8, weight: u32, pq: bool, priority: u8) -> RelayDescriptor {
-        let mut descriptor = RelayDescriptor {
+    fn expired_certificate_directory(bundle: RelayCertificateBundleV2) -> RelayDirectory {
+        let mut descriptor = entry_descriptor(
+            bundle.certificate.relay_id[0],
+            bundle.certificate.guard_weight,
+            vec![Endpoint::new("soranet://expired-cert", 0)],
+        );
+        descriptor.relay_id = bundle.certificate.relay_id;
+        descriptor.bandwidth_bytes_per_sec = bundle.certificate.bandwidth_bytes_per_sec;
+        descriptor.reputation_weight = bundle.certificate.reputation_weight;
+        descriptor.roles = RelayRoles::new(true, false, false);
+        descriptor.certificate = Some(bundle);
+        RelayDirectory::new(vec![descriptor])
+    }
+
+    fn path_descriptor(
+        id_byte: u8,
+        weight: u32,
+        priority: u8,
+        roles: RelayRoles,
+        endpoint: String,
+        pq_kem_public: Option<Vec<u8>>,
+    ) -> RelayDescriptor {
+        RelayDescriptor {
             relay_id: relay_id(id_byte),
             guard_weight: weight,
             bandwidth_bytes_per_sec: 0,
             reputation_weight: 0,
-            roles: RelayRoles::new(false, true, false),
-            endpoints: vec![Endpoint::new(
-                format!("soranet://middle-{id_byte:02x}"),
-                priority,
-            )],
-            pq_kem_public: None,
+            roles,
+            endpoints: vec![Endpoint::new(endpoint, priority)],
+            pq_kem_public,
             certificate: None,
             path_metadata: PathMetadata::default(),
-        };
-        if pq {
-            descriptor.pq_kem_public = Some(vec![0xBA; 4]);
         }
-        descriptor
+    }
+
+    fn middle_descriptor(id_byte: u8, weight: u32, pq: bool, priority: u8) -> RelayDescriptor {
+        let pq_kem_public = if pq { Some(vec![0xBA; 4]) } else { None };
+        path_descriptor(
+            id_byte,
+            weight,
+            priority,
+            RelayRoles::new(false, true, false),
+            format!("soranet://middle-{id_byte:02x}"),
+            pq_kem_public,
+        )
     }
 
     fn exit_descriptor(id_byte: u8, weight: u32, pq: bool, priority: u8) -> RelayDescriptor {
-        let mut descriptor = RelayDescriptor {
-            relay_id: relay_id(id_byte),
-            guard_weight: weight,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            roles: RelayRoles::new(false, false, true),
-            endpoints: vec![Endpoint::new(
-                format!("soranet://exit-{id_byte:02x}"),
-                priority,
-            )],
-            pq_kem_public: None,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        };
-        if pq {
-            descriptor.pq_kem_public = Some(vec![0xCD; 4]);
-        }
-        descriptor
+        let pq_kem_public = if pq { Some(vec![0xCD; 4]) } else { None };
+        path_descriptor(
+            id_byte,
+            weight,
+            priority,
+            RelayRoles::new(false, false, true),
+            format!("soranet://exit-{id_byte:02x}"),
+            pq_kem_public,
+        )
     }
 
     fn asset_definition(name: &str) -> AssetDefinitionId {
@@ -2941,6 +2958,20 @@ mod tests {
         }
     }
 
+    fn bond_ledger(entry: RelayBondLedgerEntryV1) -> BTreeMap<RelayId, RelayBondLedgerEntryV1> {
+        let mut ledger = BTreeMap::new();
+        ledger.insert(entry.relay_id, entry);
+        ledger
+    }
+
+    fn exit_directory(id_byte: u8) -> RelayDirectory {
+        RelayDirectory::new(vec![entry_descriptor(
+            id_byte,
+            10,
+            vec![Endpoint::new("soranet://exit", 0)],
+        )])
+    }
+
     fn guard_record(id_byte: u8, pinned_at_unix: u64, endpoint: &str) -> GuardRecord {
         GuardRecord {
             relay_id: relay_id(id_byte),
@@ -2961,17 +2992,9 @@ mod tests {
         endpoint: &str,
         pq_bytes: Option<Vec<u8>>,
     ) -> GuardRecord {
-        GuardRecord {
-            relay_id: relay_id(id_byte),
-            pinned_at_unix,
-            endpoint: Endpoint::new(endpoint.to_string(), 0),
-            guard_weight: 100,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            pq_kem_public: pq_bytes,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        }
+        let mut record = guard_record(id_byte, pinned_at_unix, endpoint);
+        record.pq_kem_public = pq_bytes;
+        record
     }
 
     #[test]
@@ -3010,17 +3033,7 @@ mod tests {
             build_directory_snapshot(CertificateValidationPhase::Phase3RequireDual, [0xDD; 32]);
         bundle.certificate.valid_after = 0;
         bundle.certificate.valid_until = 40;
-        let directory = RelayDirectory::new(vec![RelayDescriptor {
-            relay_id: bundle.certificate.relay_id,
-            guard_weight: bundle.certificate.guard_weight,
-            bandwidth_bytes_per_sec: bundle.certificate.bandwidth_bytes_per_sec,
-            reputation_weight: bundle.certificate.reputation_weight,
-            roles: RelayRoles::new(true, false, false),
-            endpoints: vec![Endpoint::new("soranet://expired-cert", 0)],
-            pq_kem_public: None,
-            certificate: Some(bundle),
-            path_metadata: PathMetadata::default(),
-        }]);
+        let directory = expired_certificate_directory(bundle);
         let selector = GuardSelector::new(NonZeroUsize::new(1).expect("non-zero"));
         let guards = selector.select(&directory, None, 100, AnonymityPolicy::GuardPq);
         assert_eq!(guards.guards().len(), 1);
@@ -3036,28 +3049,15 @@ mod tests {
         bundle.certificate.valid_after = 0;
         bundle.certificate.valid_until = 40;
         let relay_id = bundle.certificate.relay_id;
-        let directory = RelayDirectory::new(vec![RelayDescriptor {
-            relay_id,
-            guard_weight: bundle.certificate.guard_weight,
-            bandwidth_bytes_per_sec: bundle.certificate.bandwidth_bytes_per_sec,
-            reputation_weight: bundle.certificate.reputation_weight,
-            roles: RelayRoles::new(true, false, false),
-            endpoints: vec![Endpoint::new("soranet://expired-cert", 0)],
-            pq_kem_public: None,
-            certificate: Some(bundle),
-            path_metadata: PathMetadata::default(),
-        }]);
-        let existing = GuardSet::new(vec![GuardRecord {
-            relay_id,
-            pinned_at_unix: 10,
-            endpoint: Endpoint::new("soranet://expired-cert", 0),
-            guard_weight: 100,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            pq_kem_public: Some(vec![0xAB; 4]),
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        }]);
+        let directory = expired_certificate_directory(bundle);
+        let mut stale = guard_record_with_pq(
+            relay_id[0],
+            10,
+            "soranet://expired-cert",
+            Some(vec![0xAB; 4]),
+        );
+        stale.relay_id = relay_id;
+        let existing = GuardSet::new(vec![stale]);
 
         let selector = GuardSelector::new(NonZeroUsize::new(1).expect("non-zero"));
         let guards = selector.select(&directory, Some(&existing), 100, AnonymityPolicy::GuardPq);
@@ -3071,17 +3071,17 @@ mod tests {
     fn guard_set_persists_certificate_bundle() {
         let (_, bundle) =
             build_directory_snapshot(CertificateValidationPhase::Phase3RequireDual, [0xCC; 32]);
-        let guard = GuardRecord {
-            relay_id: bundle.certificate.relay_id,
-            pinned_at_unix: 321,
-            endpoint: Endpoint::new("soranet://bundle-guard", 0),
-            guard_weight: bundle.certificate.guard_weight,
-            bandwidth_bytes_per_sec: bundle.certificate.bandwidth_bytes_per_sec,
-            reputation_weight: bundle.certificate.reputation_weight,
-            pq_kem_public: Some(bundle.certificate.pq_kem_public.clone()),
-            certificate: Some(bundle.clone()),
-            path_metadata: PathMetadata::default(),
-        };
+        let mut guard = guard_record_with_pq(
+            bundle.certificate.relay_id[0],
+            321,
+            "soranet://bundle-guard",
+            Some(bundle.certificate.pq_kem_public.clone()),
+        );
+        guard.relay_id = bundle.certificate.relay_id;
+        guard.guard_weight = bundle.certificate.guard_weight;
+        guard.bandwidth_bytes_per_sec = bundle.certificate.bandwidth_bytes_per_sec;
+        guard.reputation_weight = bundle.certificate.reputation_weight;
+        guard.certificate = Some(bundle.clone());
         let set = GuardSet::new(vec![guard]);
         let encoded = set.encode().expect("encode guard set");
         let decoded = GuardSet::decode(&encoded).expect("decode guard set");
@@ -3171,17 +3171,7 @@ mod tests {
     fn exit_bond_policy_demotes_missing_bond() {
         let asset = asset_definition("xor");
         let policy = bond_policy("100", &asset);
-        let mut directory = RelayDirectory::new(vec![RelayDescriptor {
-            relay_id: relay_id(0xAA),
-            guard_weight: 10,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            roles: RelayRoles::new(true, true, true),
-            endpoints: vec![Endpoint::new("soranet://exit", 0)],
-            pq_kem_public: None,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        }]);
+        let mut directory = exit_directory(0xAA);
         let ledger: BTreeMap<RelayId, RelayBondLedgerEntryV1> = BTreeMap::new();
 
         let demotions = directory.enforce_exit_bond_policy(&policy, ledger.iter());
@@ -3197,20 +3187,8 @@ mod tests {
         let asset = asset_definition("xor");
         let policy = bond_policy("100", &asset);
         let entry = bond_entry(relay_id(0xBB), "150", &asset, false);
-        let mut ledger = BTreeMap::new();
-        ledger.insert(entry.relay_id, entry);
-
-        let mut directory = RelayDirectory::new(vec![RelayDescriptor {
-            relay_id: relay_id(0xBB),
-            guard_weight: 10,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            roles: RelayRoles::new(true, true, true),
-            endpoints: vec![Endpoint::new("soranet://exit", 0)],
-            pq_kem_public: None,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        }]);
+        let ledger = bond_ledger(entry);
+        let mut directory = exit_directory(0xBB);
 
         let demotions = directory.enforce_exit_bond_policy(&policy, ledger.iter());
 
@@ -3227,20 +3205,8 @@ mod tests {
         let asset = asset_definition("xor");
         let policy = bond_policy("100", &asset);
         let entry = bond_entry(relay_id(0xCC), "80", &asset, true);
-        let mut ledger = BTreeMap::new();
-        ledger.insert(entry.relay_id, entry);
-
-        let mut directory = RelayDirectory::new(vec![RelayDescriptor {
-            relay_id: relay_id(0xCC),
-            guard_weight: 10,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            roles: RelayRoles::new(true, true, true),
-            endpoints: vec![Endpoint::new("soranet://exit", 0)],
-            pq_kem_public: None,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        }]);
+        let ledger = bond_ledger(entry);
+        let mut directory = exit_directory(0xCC);
 
         let demotions = directory.enforce_exit_bond_policy(&policy, ledger.iter());
 
@@ -3255,20 +3221,8 @@ mod tests {
         let other = asset_definition("usd");
         let policy = bond_policy("100", &asset);
         let entry = bond_entry(relay_id(0xDD), "200", &other, true);
-        let mut ledger = BTreeMap::new();
-        ledger.insert(entry.relay_id, entry);
-
-        let mut directory = RelayDirectory::new(vec![RelayDescriptor {
-            relay_id: relay_id(0xDD),
-            guard_weight: 10,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            roles: RelayRoles::new(true, true, true),
-            endpoints: vec![Endpoint::new("soranet://exit", 0)],
-            pq_kem_public: None,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        }]);
+        let ledger = bond_ledger(entry);
+        let mut directory = exit_directory(0xDD);
 
         let demotions = directory.enforce_exit_bond_policy(&policy, ledger.iter());
 
@@ -3282,20 +3236,8 @@ mod tests {
         let asset = asset_definition("xor");
         let policy = bond_policy("100", &asset);
         let entry = bond_entry(relay_id(0xEE), "250", &asset, true);
-        let mut ledger = BTreeMap::new();
-        ledger.insert(entry.relay_id, entry);
-
-        let mut directory = RelayDirectory::new(vec![RelayDescriptor {
-            relay_id: relay_id(0xEE),
-            guard_weight: 10,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            roles: RelayRoles::new(true, true, true),
-            endpoints: vec![Endpoint::new("soranet://exit", 0)],
-            pq_kem_public: None,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        }]);
+        let ledger = bond_ledger(entry);
+        let mut directory = exit_directory(0xEE);
 
         let demotions = directory.enforce_exit_bond_policy(&policy, ledger.iter());
 
@@ -3333,17 +3275,14 @@ mod tests {
 
         let middle = middle_descriptor(0x02, 80, false, 0);
 
-        let exit = RelayDescriptor {
-            relay_id: relay_id(0x03),
-            guard_weight: 80,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            roles: RelayRoles::new(false, false, true),
-            endpoints: vec![Endpoint::new("soranet://exit", 0)],
-            pq_kem_public: None,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        };
+        let exit = path_descriptor(
+            0x03,
+            80,
+            0,
+            RelayRoles::new(false, false, true),
+            "soranet://exit".to_owned(),
+            None,
+        );
 
         let directory = RelayDirectory::new(vec![entry, middle, exit]);
         let mut guard = guard_record(0x01, 0, "soranet://entry");
@@ -3713,17 +3652,10 @@ mod tests {
             entry_descriptor(0x02, 50, vec![Endpoint::new("soranet://guard-2", 0)]),
         ]);
 
-        let existing = GuardSet::new(vec![GuardRecord {
-            relay_id: relay_id(0x01),
-            pinned_at_unix: 10,
-            endpoint: Endpoint::new("soranet://guard-1-old", 5),
-            guard_weight: 10,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            pq_kem_public: None,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        }]);
+        let mut existing_guard = guard_record(0x01, 10, "soranet://guard-1-old");
+        existing_guard.endpoint.priority = 5;
+        existing_guard.guard_weight = 10;
+        let existing = GuardSet::new(vec![existing_guard]);
 
         let retention = GuardRetention::new(NonZeroU64::new(100).expect("non-zero"));
         let selector =
@@ -3745,30 +3677,11 @@ mod tests {
             entry_descriptor(0x11, 60, vec![Endpoint::new("soranet://fresh-2", 0)]),
         ]);
 
-        let existing = GuardSet::new(vec![
-            GuardRecord {
-                relay_id: relay_id(0x01),
-                pinned_at_unix: 0,
-                endpoint: Endpoint::new("soranet://stale", 0),
-                guard_weight: 5,
-                bandwidth_bytes_per_sec: 0,
-                reputation_weight: 0,
-                pq_kem_public: None,
-                certificate: None,
-                path_metadata: PathMetadata::default(),
-            },
-            GuardRecord {
-                relay_id: relay_id(0x02),
-                pinned_at_unix: 5,
-                endpoint: Endpoint::new("soranet://missing", 0),
-                guard_weight: 5,
-                bandwidth_bytes_per_sec: 0,
-                reputation_weight: 0,
-                pq_kem_public: None,
-                certificate: None,
-                path_metadata: PathMetadata::default(),
-            },
-        ]);
+        let mut stale = guard_record(0x01, 0, "soranet://stale");
+        stale.guard_weight = 5;
+        let mut missing = guard_record(0x02, 5, "soranet://missing");
+        missing.guard_weight = 5;
+        let existing = GuardSet::new(vec![stale, missing]);
 
         let retention = GuardRetention::new(NonZeroU64::new(10).expect("non-zero"));
         let selector =
@@ -3809,17 +3722,7 @@ mod tests {
             ),
         ]);
 
-        let existing = GuardSet::new(vec![GuardRecord {
-            relay_id: relay_id(0x02),
-            pinned_at_unix: 0,
-            endpoint: Endpoint::new("soranet://classical-old", 0),
-            guard_weight: 100,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            pq_kem_public: None,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        }]);
+        let existing = GuardSet::new(vec![guard_record(0x02, 0, "soranet://classical-old")]);
 
         let selector = GuardSelector::new(NonZeroUsize::new(1).expect("non-zero"));
         let guards = selector.select(&directory, Some(&existing), 10, AnonymityPolicy::GuardPq);
@@ -3864,30 +3767,17 @@ mod tests {
 
     #[test]
     fn guard_set_persistence_roundtrip() {
-        let guards = GuardSet::new(vec![
-            GuardRecord {
-                relay_id: relay_id(0xAA),
-                pinned_at_unix: 42,
-                endpoint: Endpoint::new("soranet://persist-1", 0),
-                guard_weight: 90,
-                bandwidth_bytes_per_sec: 0,
-                reputation_weight: 0,
-                pq_kem_public: Some(vec![0xAA, 0xBB, 0xCC]),
-                certificate: None,
-                path_metadata: PathMetadata::default(),
-            },
-            GuardRecord {
-                relay_id: relay_id(0xBB),
-                pinned_at_unix: 84,
-                endpoint: Endpoint::new("soranet://persist-2", 2),
-                guard_weight: 80,
-                bandwidth_bytes_per_sec: 0,
-                reputation_weight: 0,
-                pq_kem_public: None,
-                certificate: None,
-                path_metadata: PathMetadata::default(),
-            },
-        ]);
+        let mut first = guard_record_with_pq(
+            0xAA,
+            42,
+            "soranet://persist-1",
+            Some(vec![0xAA, 0xBB, 0xCC]),
+        );
+        first.guard_weight = 90;
+        let mut second = guard_record(0xBB, 84, "soranet://persist-2");
+        second.endpoint.priority = 2;
+        second.guard_weight = 80;
+        let guards = GuardSet::new(vec![first, second]);
 
         let bytes = guards.encode().expect("encode guard set");
         let decoded = GuardSet::decode(&bytes).expect("decode guard set");
@@ -3912,28 +3802,11 @@ mod tests {
 
     #[test]
     fn circuit_manager_builds_circuits_per_guard() {
-        let guard_a = GuardRecord {
-            relay_id: relay_id(0x01),
-            pinned_at_unix: 100,
-            endpoint: Endpoint::new("soranet://guard-a", 0),
-            guard_weight: 120,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            pq_kem_public: Some(vec![0xAA]),
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        };
-        let guard_b = GuardRecord {
-            relay_id: relay_id(0x02),
-            pinned_at_unix: 200,
-            endpoint: Endpoint::new("soranet://guard-b", 1),
-            guard_weight: 110,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            pq_kem_public: Some(vec![0xAA]),
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        };
+        let mut guard_a = guard_record_with_pq(0x01, 100, "soranet://guard-a", Some(vec![0xAA]));
+        guard_a.guard_weight = 120;
+        let mut guard_b = guard_record_with_pq(0x02, 200, "soranet://guard-b", Some(vec![0xAA]));
+        guard_b.endpoint.priority = 1;
+        guard_b.guard_weight = 110;
         let guard_set = GuardSet::new(vec![guard_a.clone(), guard_b.clone()]);
 
         let directory = RelayDirectory::new(vec![
@@ -3958,17 +3831,8 @@ mod tests {
 
     #[test]
     fn circuit_manager_rotates_on_ttl() {
-        let guard = GuardRecord {
-            relay_id: relay_id(0x03),
-            pinned_at_unix: 50,
-            endpoint: Endpoint::new("soranet://guard-rot", 0),
-            guard_weight: 115,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            pq_kem_public: Some(vec![0xAA]),
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        };
+        let mut guard = guard_record_with_pq(0x03, 50, "soranet://guard-rot", Some(vec![0xAA]));
+        guard.guard_weight = 115;
         let guard_set = GuardSet::new(vec![guard.clone()]);
 
         let directory = RelayDirectory::new(vec![
@@ -4024,28 +3888,10 @@ mod tests {
 
     #[test]
     fn circuit_manager_teardown_all_records_manual_shutdown() {
-        let guard_a = GuardRecord {
-            relay_id: relay_id(0x05),
-            pinned_at_unix: 120,
-            endpoint: Endpoint::new("soranet://guard-a", 0),
-            guard_weight: 105,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            pq_kem_public: Some(vec![0xAA]),
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        };
-        let guard_b = GuardRecord {
-            relay_id: relay_id(0x06),
-            pinned_at_unix: 180,
-            endpoint: Endpoint::new("soranet://guard-b", 0),
-            guard_weight: 95,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            pq_kem_public: None,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        };
+        let mut guard_a = guard_record_with_pq(0x05, 120, "soranet://guard-a", Some(vec![0xAA]));
+        guard_a.guard_weight = 105;
+        let mut guard_b = guard_record(0x06, 180, "soranet://guard-b");
+        guard_b.guard_weight = 95;
         let guard_set = GuardSet::new(vec![guard_a.clone(), guard_b.clone()]);
 
         let directory = RelayDirectory::new(vec![
@@ -4106,17 +3952,8 @@ mod tests {
 
     #[test]
     fn circuit_manager_soak_maintains_latency_stability() {
-        let guard = GuardRecord {
-            relay_id: relay_id(0x04),
-            pinned_at_unix: 75,
-            endpoint: Endpoint::new("soranet://guard-soak", 0),
-            guard_weight: 102,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            pq_kem_public: Some(vec![0xAA]),
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        };
+        let mut guard = guard_record_with_pq(0x04, 75, "soranet://guard-soak", Some(vec![0xAA]));
+        guard.guard_weight = 102;
         let guard_set = GuardSet::new(vec![guard.clone()]);
 
         let directory = RelayDirectory::new(vec![
@@ -4248,17 +4085,11 @@ mod tests {
     #[test]
     fn path_hints_enrich_directory_metadata() {
         let relay_id = relay_id(0xEF);
-        let mut directory = RelayDirectory::new(vec![RelayDescriptor {
-            relay_id,
-            guard_weight: 100,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            roles: RelayRoles::new(true, true, true),
-            endpoints: vec![Endpoint::new("soranet://hinted", 0)],
-            pq_kem_public: None,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        }]);
+        let mut directory = RelayDirectory::new(vec![entry_descriptor(
+            0xEF,
+            100,
+            vec![Endpoint::new("soranet://hinted", 0)],
+        )]);
         let hint = RelayPathHint {
             relay_id,
             avg_rtt_ms: Some(22),
@@ -4280,53 +4111,32 @@ mod tests {
 
     #[test]
     fn selector_prioritises_validator_and_asn_diversity() {
-        let validator = RelayDescriptor {
-            relay_id: relay_id(0x01),
-            guard_weight: 160,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            roles: RelayRoles::new(true, true, true),
-            endpoints: vec![Endpoint::new("soranet://validator", 0)],
-            pq_kem_public: Some(vec![0xAA]),
-            certificate: None,
-            path_metadata: PathMetadata {
-                avg_rtt_ms: Some(25),
-                region: Some("us-east".to_string()),
-                asn: Some(64_512),
-                validator_lane: true,
-            },
+        let mut validator =
+            entry_descriptor(0x01, 160, vec![Endpoint::new("soranet://validator", 0)]);
+        validator.pq_kem_public = Some(vec![0xAA]);
+        validator.path_metadata = PathMetadata {
+            avg_rtt_ms: Some(25),
+            region: Some("us-east".to_string()),
+            asn: Some(64_512),
+            validator_lane: true,
         };
-        let same_asn = RelayDescriptor {
-            relay_id: relay_id(0x02),
-            guard_weight: 170,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            roles: RelayRoles::new(true, true, true),
-            endpoints: vec![Endpoint::new("soranet://classic-fast", 0)],
-            pq_kem_public: Some(vec![0xBB]),
-            certificate: None,
-            path_metadata: PathMetadata {
-                avg_rtt_ms: Some(10),
-                region: Some("us-east".to_string()),
-                asn: Some(64_512),
-                validator_lane: false,
-            },
+        let mut same_asn =
+            entry_descriptor(0x02, 170, vec![Endpoint::new("soranet://classic-fast", 0)]);
+        same_asn.pq_kem_public = Some(vec![0xBB]);
+        same_asn.path_metadata = PathMetadata {
+            avg_rtt_ms: Some(10),
+            region: Some("us-east".to_string()),
+            asn: Some(64_512),
+            validator_lane: false,
         };
-        let diverse_asn = RelayDescriptor {
-            relay_id: relay_id(0x03),
-            guard_weight: 150,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            roles: RelayRoles::new(true, true, true),
-            endpoints: vec![Endpoint::new("soranet://diverse", 0)],
-            pq_kem_public: Some(vec![0xCC]),
-            certificate: None,
-            path_metadata: PathMetadata {
-                avg_rtt_ms: Some(12),
-                region: Some("us-west".to_string()),
-                asn: Some(64_570),
-                validator_lane: false,
-            },
+        let mut diverse_asn =
+            entry_descriptor(0x03, 150, vec![Endpoint::new("soranet://diverse", 0)]);
+        diverse_asn.pq_kem_public = Some(vec![0xCC]);
+        diverse_asn.path_metadata = PathMetadata {
+            avg_rtt_ms: Some(12),
+            region: Some("us-west".to_string()),
+            asn: Some(64_570),
+            validator_lane: false,
         };
 
         let directory = RelayDirectory::new(vec![validator, same_asn, diverse_asn]);

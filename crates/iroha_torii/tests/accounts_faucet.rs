@@ -25,14 +25,13 @@ use iroha_data_model::{
     peer::PeerId,
     prelude::{Account, AssetDefinition, Domain, InstructionBox, Mint},
 };
-use iroha_torii::{Torii, json_entry, json_object};
+use iroha_torii::{json_entry, json_object};
 use mv::storage::StorageReadOnly;
 use scrypt::{Params as ScryptParams, scrypt as derive_scrypt};
 use sha2::{Digest as _, Sha256};
 use tower::ServiceExt as _;
 
-#[path = "fixtures.rs"]
-mod fixtures;
+use crate::fixtures;
 
 struct FaucetTestContext {
     app: axum::Router,
@@ -238,66 +237,19 @@ fn build_faucet_test_context_with_registration(
     let queue_cfg = iroha_config::parameters::actual::Queue::default();
     let events_sender: iroha_core::EventsSender = tokio::sync::broadcast::channel(1).0;
     let queue = Arc::new(Queue::from_config(queue_cfg, events_sender));
-    let (peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
-    let _ = peers_tx;
-
-    #[cfg(feature = "telemetry")]
-    let telemetry = {
-        use iroha_core::telemetry as core_telemetry;
-        let metrics = fixtures::shared_metrics();
-        let (_mh, ts) =
-            iroha_primitives::time::TimeSource::new_mock(core::time::Duration::default());
-        core_telemetry::start(
-            metrics,
-            state.clone(),
-            kura.clone(),
-            queue.clone(),
-            peers_rx.clone(),
-            local_peer_id,
-            ts,
-            false,
-        )
-        .0
-    };
-
-    let da_receipt_signer = cfg.common.key_pair.clone();
-    let torii = {
-        #[cfg(feature = "telemetry")]
-        {
-            Torii::new(
-                chain_id.clone(),
-                kiso,
-                cfg.torii.clone(),
-                queue.clone(),
-                tokio::sync::broadcast::channel(1).0,
-                LiveQueryStore::start_test(),
-                kura,
-                state.clone(),
-                da_receipt_signer.clone(),
-                iroha_torii::OnlinePeersProvider::new(peers_rx),
-                telemetry,
-                true,
-            )
-        }
-        #[cfg(not(feature = "telemetry"))]
-        {
-            Torii::new(
-                chain_id.clone(),
-                kiso,
-                cfg.torii.clone(),
-                queue.clone(),
-                tokio::sync::broadcast::channel(1).0,
-                LiveQueryStore::start_test(),
-                kura,
-                state.clone(),
-                da_receipt_signer,
-                iroha_torii::OnlinePeersProvider::new(peers_rx),
-            )
-        }
-    };
+    let (app, _child) = fixtures::app_with_started_runtime(
+        &cfg,
+        chain_id.clone(),
+        kiso,
+        _child,
+        state.clone(),
+        kura,
+        queue.clone(),
+        fixtures::TestTelemetry::Enabled,
+    );
 
     FaucetTestContext {
-        app: torii.api_router_for_tests(),
+        app,
         state,
         queue,
         chain_id,
@@ -418,58 +370,67 @@ fn solve_faucet_pow(
     unreachable!("u64 nonce space exhausted");
 }
 
-#[tokio::test]
-async fn accounts_faucet_transfers_starter_balance_to_empty_account() {
-    let FaucetTestContext {
-        app,
-        state,
-        queue,
-        chain_id,
-        asset_definition_id,
-        authority_id,
-        user_id,
-        pow_difficulty_bits,
-        pow_scrypt_log_n,
-        pow_scrypt_r,
-        pow_scrypt_p,
-        ..
-    } = build_faucet_test_context(false);
-
-    let scrypt_params = faucet_pow_scrypt_params(pow_scrypt_log_n, pow_scrypt_r, pow_scrypt_p);
-    let (pow_anchor_height, pow_nonce_hex) =
-        solve_faucet_pow(&state, &user_id, pow_difficulty_bits, &scrypt_params);
+async fn submit_faucet_claim(
+    context: &FaucetTestContext,
+    account_id: &AccountId,
+    difficulty_bits: u8,
+) {
+    let params = faucet_pow_scrypt_params(
+        context.pow_scrypt_log_n,
+        context.pow_scrypt_r,
+        context.pow_scrypt_p,
+    );
+    let (anchor_height, nonce_hex) =
+        solve_faucet_pow(&context.state, account_id, difficulty_bits, &params);
     let body = json_object(vec![
-        json_entry("account_id", user_id.to_string()),
-        json_entry("pow_anchor_height", pow_anchor_height),
-        json_entry("pow_nonce_hex", pow_nonce_hex),
+        json_entry("account_id", account_id.to_string()),
+        json_entry("pow_anchor_height", anchor_height),
+        json_entry("pow_nonce_hex", nonce_hex),
     ]);
     let body = norito::json::to_json(&body).expect("serialize faucet request");
-    let resp = app
+    let response = context
+        .app
         .clone()
         .oneshot(faucet_post_request(body))
         .await
         .expect("faucet response");
-    let _resp = expect_status(resp, StatusCode::ACCEPTED).await;
+    let _response = expect_status(response, StatusCode::ACCEPTED).await;
+}
 
-    let expected_height = u64::try_from(state.view().height())
+async fn submit_and_apply_faucet_claim(
+    context: &FaucetTestContext,
+    account_id: &AccountId,
+    difficulty_bits: u8,
+) {
+    submit_faucet_claim(context, account_id, difficulty_bits).await;
+    let expected_height = u64::try_from(context.state.view().height())
         .unwrap_or(0)
         .saturating_add(1);
     let applied = iroha_torii::test_utils::apply_queued_in_one_block(
-        &state,
-        &queue,
-        &chain_id,
+        &context.state,
+        &context.queue,
+        &context.chain_id,
         expected_height,
     );
     assert!(applied > 0);
+}
 
-    let view = state.view();
-    let user_asset_id = AssetId::new(asset_definition_id.clone(), user_id.clone());
+#[tokio::test]
+async fn accounts_faucet_transfers_starter_balance_to_empty_account() {
+    let context = build_faucet_test_context(false);
+    submit_and_apply_faucet_claim(&context, &context.user_id, context.pow_difficulty_bits).await;
+
+    let view = context.state.view();
+    let user_asset_id = AssetId::new(context.asset_definition_id.clone(), context.user_id.clone());
     let user_asset = view
         .world()
         .asset(&user_asset_id)
         .expect("user faucet asset");
     assert_eq!(user_asset.value().as_ref().to_string(), "25000");
-    let authority_asset_id = AssetId::new(asset_definition_id, authority_id);
+    let authority_asset_id = AssetId::new(
+        context.asset_definition_id.clone(),
+        context.authority_id.clone(),
+    );
     let authority_asset = view
         .world()
         .asset(&authority_asset_id)
@@ -479,53 +440,15 @@ async fn accounts_faucet_transfers_starter_balance_to_empty_account() {
 
 #[tokio::test]
 async fn accounts_faucet_registers_missing_account_before_transfer() {
-    let FaucetTestContext {
-        app,
-        state,
-        queue,
-        chain_id,
-        asset_definition_id,
-        user_id,
-        pow_difficulty_bits,
-        pow_scrypt_log_n,
-        pow_scrypt_r,
-        pow_scrypt_p,
-        ..
-    } = build_faucet_test_context_with_registration(false, None, false);
+    let context = build_faucet_test_context_with_registration(false, None, false);
+    submit_and_apply_faucet_claim(&context, &context.user_id, context.pow_difficulty_bits).await;
 
-    let scrypt_params = faucet_pow_scrypt_params(pow_scrypt_log_n, pow_scrypt_r, pow_scrypt_p);
-    let (pow_anchor_height, pow_nonce_hex) =
-        solve_faucet_pow(&state, &user_id, pow_difficulty_bits, &scrypt_params);
-    let body = json_object(vec![
-        json_entry("account_id", user_id.to_string()),
-        json_entry("pow_anchor_height", pow_anchor_height),
-        json_entry("pow_nonce_hex", pow_nonce_hex),
-    ]);
-    let body = norito::json::to_json(&body).expect("serialize faucet request");
-    let resp = app
-        .clone()
-        .oneshot(faucet_post_request(body))
-        .await
-        .expect("faucet response");
-    let _resp = expect_status(resp, StatusCode::ACCEPTED).await;
-
-    let expected_height = u64::try_from(state.view().height())
-        .unwrap_or(0)
-        .saturating_add(1);
-    let applied = iroha_torii::test_utils::apply_queued_in_one_block(
-        &state,
-        &queue,
-        &chain_id,
-        expected_height,
-    );
-    assert!(applied > 0);
-
-    let view = state.view();
+    let view = context.state.view();
     assert!(
-        view.world().account(&user_id).is_ok(),
+        view.world().account(&context.user_id).is_ok(),
         "user account should exist"
     );
-    let user_asset_id = AssetId::new(asset_definition_id, user_id.clone());
+    let user_asset_id = AssetId::new(context.asset_definition_id.clone(), context.user_id.clone());
     let user_asset = view
         .world()
         .asset(&user_asset_id)
@@ -535,56 +458,20 @@ async fn accounts_faucet_registers_missing_account_before_transfer() {
 
 #[tokio::test]
 async fn accounts_faucet_adds_amount_to_prefunded_accounts() {
-    let FaucetTestContext {
-        app,
-        state,
-        queue,
-        chain_id,
-        asset_definition_id,
-        authority_id,
-        user_id,
-        pow_difficulty_bits,
-        pow_scrypt_log_n,
-        pow_scrypt_r,
-        pow_scrypt_p,
-        ..
-    } = build_faucet_test_context(true);
+    let context = build_faucet_test_context(true);
+    submit_and_apply_faucet_claim(&context, &context.user_id, context.pow_difficulty_bits).await;
 
-    let scrypt_params = faucet_pow_scrypt_params(pow_scrypt_log_n, pow_scrypt_r, pow_scrypt_p);
-    let (pow_anchor_height, pow_nonce_hex) =
-        solve_faucet_pow(&state, &user_id, pow_difficulty_bits, &scrypt_params);
-    let body = json_object(vec![
-        json_entry("account_id", user_id.to_string()),
-        json_entry("pow_anchor_height", pow_anchor_height),
-        json_entry("pow_nonce_hex", pow_nonce_hex),
-    ]);
-    let body = norito::json::to_json(&body).expect("serialize faucet request");
-    let resp = app
-        .clone()
-        .oneshot(faucet_post_request(body))
-        .await
-        .expect("faucet response");
-    let _resp = expect_status(resp, StatusCode::ACCEPTED).await;
-
-    let expected_height = u64::try_from(state.view().height())
-        .unwrap_or(0)
-        .saturating_add(1);
-    let applied = iroha_torii::test_utils::apply_queued_in_one_block(
-        &state,
-        &queue,
-        &chain_id,
-        expected_height,
-    );
-    assert!(applied > 0);
-
-    let view = state.view();
-    let user_asset_id = AssetId::new(asset_definition_id.clone(), user_id.clone());
+    let view = context.state.view();
+    let user_asset_id = AssetId::new(context.asset_definition_id.clone(), context.user_id.clone());
     let user_asset = view
         .world()
         .asset(&user_asset_id)
         .expect("user faucet asset");
     assert_eq!(user_asset.value().as_ref().to_string(), "25001");
-    let authority_asset_id = AssetId::new(asset_definition_id, authority_id);
+    let authority_asset_id = AssetId::new(
+        context.asset_definition_id.clone(),
+        context.authority_id.clone(),
+    );
     let authority_asset = view
         .world()
         .asset(&authority_asset_id)
@@ -594,59 +481,29 @@ async fn accounts_faucet_adds_amount_to_prefunded_accounts() {
 
 #[tokio::test]
 async fn accounts_faucet_allows_repeated_claims_for_same_account() {
-    let FaucetTestContext {
-        app,
-        state,
-        queue,
-        chain_id,
-        asset_definition_id,
-        authority_id,
-        user_id,
-        pow_difficulty_bits,
-        pow_scrypt_log_n,
-        pow_scrypt_r,
-        pow_scrypt_p,
-        ..
-    } = build_faucet_test_context(false);
-
-    let scrypt_params = faucet_pow_scrypt_params(pow_scrypt_log_n, pow_scrypt_r, pow_scrypt_p);
+    let context = build_faucet_test_context(false);
     for expected_extra_bits in [0_u8, 1] {
-        let difficulty_bits = pow_difficulty_bits.saturating_add(expected_extra_bits);
-        let (pow_anchor_height, pow_nonce_hex) =
-            solve_faucet_pow(&state, &user_id, difficulty_bits, &scrypt_params);
-        let body = json_object(vec![
-            json_entry("account_id", user_id.to_string()),
-            json_entry("pow_anchor_height", pow_anchor_height),
-            json_entry("pow_nonce_hex", pow_nonce_hex),
-        ]);
-        let body = norito::json::to_json(&body).expect("serialize faucet request");
-        let resp = app
-            .clone()
-            .oneshot(faucet_post_request(body))
-            .await
-            .expect("faucet response");
-        let _resp = expect_status(resp, StatusCode::ACCEPTED).await;
-
-        let expected_height = u64::try_from(state.view().height())
-            .unwrap_or(0)
-            .saturating_add(1);
-        let applied = iroha_torii::test_utils::apply_queued_in_one_block(
-            &state,
-            &queue,
-            &chain_id,
-            expected_height,
-        );
-        assert!(applied > 0);
+        submit_and_apply_faucet_claim(
+            &context,
+            &context.user_id,
+            context
+                .pow_difficulty_bits
+                .saturating_add(expected_extra_bits),
+        )
+        .await;
     }
 
-    let view = state.view();
-    let user_asset_id = AssetId::new(asset_definition_id.clone(), user_id.clone());
+    let view = context.state.view();
+    let user_asset_id = AssetId::new(context.asset_definition_id.clone(), context.user_id.clone());
     let user_asset = view
         .world()
         .asset(&user_asset_id)
         .expect("user faucet asset");
     assert_eq!(user_asset.value().as_ref().to_string(), "50000");
-    let authority_asset_id = AssetId::new(asset_definition_id, authority_id);
+    let authority_asset_id = AssetId::new(
+        context.asset_definition_id.clone(),
+        context.authority_id.clone(),
+    );
     let authority_balance = view
         .world()
         .asset(&authority_asset_id)
@@ -657,56 +514,20 @@ async fn accounts_faucet_allows_repeated_claims_for_same_account() {
 
 #[tokio::test]
 async fn accounts_faucet_accepts_alias_selector_config() {
-    let FaucetTestContext {
-        app,
-        state,
-        queue,
-        chain_id,
-        asset_definition_id,
-        authority_id,
-        user_id,
-        pow_difficulty_bits,
-        pow_scrypt_log_n,
-        pow_scrypt_r,
-        pow_scrypt_p,
-        ..
-    } = build_faucet_test_context_with_selector(false, Some("xor#universal"));
+    let context = build_faucet_test_context_with_selector(false, Some("xor#universal"));
+    submit_and_apply_faucet_claim(&context, &context.user_id, context.pow_difficulty_bits).await;
 
-    let scrypt_params = faucet_pow_scrypt_params(pow_scrypt_log_n, pow_scrypt_r, pow_scrypt_p);
-    let (pow_anchor_height, pow_nonce_hex) =
-        solve_faucet_pow(&state, &user_id, pow_difficulty_bits, &scrypt_params);
-    let body = json_object(vec![
-        json_entry("account_id", user_id.to_string()),
-        json_entry("pow_anchor_height", pow_anchor_height),
-        json_entry("pow_nonce_hex", pow_nonce_hex),
-    ]);
-    let body = norito::json::to_json(&body).expect("serialize faucet request");
-    let resp = app
-        .clone()
-        .oneshot(faucet_post_request(body))
-        .await
-        .expect("faucet response");
-    let _resp = expect_status(resp, StatusCode::ACCEPTED).await;
-
-    let expected_height = u64::try_from(state.view().height())
-        .unwrap_or(0)
-        .saturating_add(1);
-    let applied = iroha_torii::test_utils::apply_queued_in_one_block(
-        &state,
-        &queue,
-        &chain_id,
-        expected_height,
-    );
-    assert!(applied > 0);
-
-    let view = state.view();
-    let user_asset_id = AssetId::new(asset_definition_id.clone(), user_id.clone());
+    let view = context.state.view();
+    let user_asset_id = AssetId::new(context.asset_definition_id.clone(), context.user_id.clone());
     let user_asset = view
         .world()
         .asset(&user_asset_id)
         .expect("user faucet asset");
     assert_eq!(user_asset.value().as_ref().to_string(), "25000");
-    let authority_asset_id = AssetId::new(asset_definition_id, authority_id);
+    let authority_asset_id = AssetId::new(
+        context.asset_definition_id.clone(),
+        context.authority_id.clone(),
+    );
     let authority_asset = view
         .world()
         .asset(&authority_asset_id)
@@ -808,36 +629,16 @@ async fn accounts_faucet_rejects_missing_pow_when_required() {
 
 #[tokio::test]
 async fn accounts_faucet_puzzle_raises_difficulty_after_recent_claim() {
-    let FaucetTestContext {
-        app,
-        state,
-        queue,
-        other_user_id,
-        pow_difficulty_bits,
-        pow_scrypt_log_n,
-        pow_scrypt_r,
-        pow_scrypt_p,
-        ..
-    } = build_faucet_test_context(false);
+    let context = build_faucet_test_context(false);
+    submit_faucet_claim(
+        &context,
+        &context.other_user_id,
+        context.pow_difficulty_bits,
+    )
+    .await;
 
-    let scrypt_params = faucet_pow_scrypt_params(pow_scrypt_log_n, pow_scrypt_r, pow_scrypt_p);
-    let (pow_anchor_height, pow_nonce_hex) =
-        solve_faucet_pow(&state, &other_user_id, pow_difficulty_bits, &scrypt_params);
-    let initial_claim_body = json_object(vec![
-        json_entry("account_id", other_user_id.to_string()),
-        json_entry("pow_anchor_height", pow_anchor_height),
-        json_entry("pow_nonce_hex", pow_nonce_hex),
-    ]);
-    let initial_claim_body =
-        norito::json::to_json(&initial_claim_body).expect("serialize initial faucet request");
-    let resp = app
-        .clone()
-        .oneshot(faucet_post_request(initial_claim_body))
-        .await
-        .expect("initial faucet response");
-    let _resp = expect_status(resp, StatusCode::ACCEPTED).await;
-
-    let resp = app
+    let resp = context
+        .app
         .clone()
         .oneshot(
             Request::builder()
@@ -860,17 +661,17 @@ async fn accounts_faucet_puzzle_raises_difficulty_after_recent_claim() {
         object
             .get("difficulty_bits")
             .and_then(norito::json::Value::as_u64),
-        Some(u64::from(pow_difficulty_bits.saturating_add(1)))
+        Some(u64::from(context.pow_difficulty_bits.saturating_add(1)))
     );
     assert_eq!(
         object
             .get("anchor_height")
             .and_then(norito::json::Value::as_u64),
-        Some(u64::try_from(state.committed_height()).expect("height fits"))
+        Some(u64::try_from(context.state.committed_height()).expect("height fits"))
     );
     let queued = {
-        let state_view = state.view();
-        queue.all_transactions(&state_view).count()
+        let state_view = context.state.view();
+        context.queue.all_transactions(&state_view).count()
     };
     assert!(queued > 0);
 }

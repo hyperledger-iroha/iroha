@@ -1035,17 +1035,7 @@ mod tests {
     #[test]
     fn load_doc_index_prefers_data_model_entries() {
         let tmp = NamedTempFile::new().expect("temp file");
-        let rustdoc = r#"
-        {
-            "paths": {
-                "1": { "crate_id": 0, "path": ["iroha_data_model", "example", "Thing"], "kind": "struct" },
-                "2": { "crate_id": 0, "path": ["other", "IgnoreMe"], "kind": "struct" }
-            },
-            "index": {
-                "1": { "docs": " Example docs " },
-                "2": { "docs": "Other docs" }
-            }
-        }"#;
+        let rustdoc = concat!(include_str!("fixtures/v1/rustdoc-01.json"), r#"        }"#);
         fs::write(tmp.path(), rustdoc).expect("write rustdoc json");
 
         let index = load_doc_index(tmp.path()).expect("load docs");

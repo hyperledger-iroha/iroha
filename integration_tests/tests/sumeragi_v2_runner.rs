@@ -10,7 +10,7 @@ use eyre::{Result, WrapErr, ensure, eyre};
 use futures_util::future::try_join_all;
 use integration_tests::sandbox;
 use iroha::{
-    client::Client,
+    client::{Client, Status},
     crypto::{Algorithm, Hash, HashOf, KeyPair},
     data_model::{
         Identifiable, Level,
@@ -71,6 +71,29 @@ const SIGNED_OBSERVER_COUNT: usize = 5;
 const OBSERVER_SLOW_READ_CHUNK_BYTES: usize = 1_024;
 const OBSERVER_SLOW_READ_DELAY: Duration = Duration::from_millis(2);
 const OBSERVER_PRESSURE_PAYLOAD_BYTES: usize = 512 * 1024;
+
+fn four_validator_network_builder() -> NetworkBuilder {
+    NetworkBuilder::new()
+        .with_peers(VALIDATOR_COUNT)
+        .with_auto_populated_trusted_peers()
+}
+
+fn minimum_committed_height(statuses: &[Status]) -> u64 {
+    statuses
+        .iter()
+        .map(|status| status.blocks)
+        .min()
+        .unwrap_or_default()
+}
+
+fn next_non_empty_height(statuses: &[Status]) -> u64 {
+    statuses
+        .iter()
+        .map(|status| status.blocks_non_empty)
+        .max()
+        .unwrap_or_default()
+        .saturating_add(1)
+}
 
 #[derive(Clone, Debug)]
 struct V2StatusSnapshot {
@@ -359,6 +382,17 @@ fn validate_applied_successor_witness(
     Ok(())
 }
 
+fn validate_applied_successor_set(
+    snapshots: &[V2StatusSnapshot],
+    minimum_committed_height: u64,
+) -> Result<()> {
+    validate_v2_status_set(snapshots, VALIDATOR_COUNT)?;
+    for snapshot in snapshots {
+        validate_applied_successor_witness(snapshot, minimum_committed_height)?;
+    }
+    Ok(())
+}
+
 fn classify_locked_reproposal_prepare_qc_split<'a>(
     qcs: &[&'a PrepareQcSnapshot],
     height: u64,
@@ -575,55 +609,11 @@ fn held_prepare_vote_subject(
         })
 }
 
-fn held_prepare_certificate_sequences(
+fn held_certificate_sequences(
     ack: &ConsensusMessageControlAck,
     height: u64,
     view: u64,
-    allowed_senders: &BTreeSet<PeerId>,
-    expected_subject: &BlockSubject,
-    expected_execution_commitment: &ExecutionCommitment,
-    expected_signers: &[ValidatorIndex],
-    required: usize,
-) -> Option<Vec<u64>> {
-    let mut sources_by_digest = BTreeMap::<Hash, BTreeMap<PeerId, u64>>::new();
-    for message in &ack.held {
-        if message.height != Some(height)
-            || message.view != Some(view)
-            || message.kind != ConsensusMessageControlKind::PrepareCertificate
-            || message.sender != message.authenticated_via
-            || !allowed_senders.contains(&message.sender)
-            || message.subject.as_ref() != Some(expected_subject)
-            || message.execution_commitment.as_ref() != Some(expected_execution_commitment)
-            || message.block_hash.as_ref() != Some(&expected_subject.block_hash)
-            || message.signer.is_some()
-            || message.certificate_signers != expected_signers
-        {
-            continue;
-        }
-        sources_by_digest
-            .entry(message.envelope_digest)
-            .or_default()
-            .entry(message.sender.clone())
-            .or_insert(message.sequence);
-    }
-    sources_by_digest.into_values().find_map(|sources| {
-        if sources.len() < required {
-            return None;
-        }
-        let mut sequences = sources.into_values().take(required).collect::<Vec<_>>();
-        if sequences.len() == required {
-            sequences.sort_unstable();
-            Some(sequences)
-        } else {
-            None
-        }
-    })
-}
-
-fn held_timeout_certificate_sequences(
-    ack: &ConsensusMessageControlAck,
-    height: u64,
-    view: u64,
+    kind: ConsensusMessageControlKind,
     allowed_senders: &BTreeSet<PeerId>,
     expected_subject: Option<&BlockSubject>,
     expected_execution_commitment: Option<&ExecutionCommitment>,
@@ -635,7 +625,7 @@ fn held_timeout_certificate_sequences(
     for message in &ack.held {
         if message.height != Some(height)
             || message.view != Some(view)
-            || message.kind != ConsensusMessageControlKind::TimeoutCertificate
+            || message.kind != kind
             || message.sender != message.authenticated_via
             || !allowed_senders.contains(&message.sender)
             || message.subject.as_ref() != expected_subject
@@ -929,6 +919,39 @@ mod prepare_qc_split_tests {
             min_signers: 3,
             total_power: 4,
         }
+    }
+
+    fn has_exact_locked_progress(
+        liveness: &SumeragiV2LivenessStatus,
+        locked: &QuorumCertificateRef,
+        last_committed_height: u64,
+        last_commit_qc: Option<&SumeragiV2CommitQcStatus>,
+    ) -> bool {
+        locked_commit_has_exact_progress_witness(
+            liveness,
+            locked,
+            HEIGHT,
+            SECOND_VIEW,
+            last_committed_height,
+            last_commit_qc,
+        )
+    }
+
+    fn has_uncommitted_locked_progress(
+        liveness: &SumeragiV2LivenessStatus,
+        locked: &QuorumCertificateRef,
+    ) -> bool {
+        has_exact_locked_progress(liveness, locked, HEIGHT - 1, None)
+    }
+
+    fn assert_not_minimal_prepare_quorum(
+        candidate: &SumeragiV2VoteQuorumStatus,
+        context: &SumeragiV2HeightContextStatus,
+        expected: &QuorumCertificateRef,
+    ) {
+        assert!(!is_minimal_exact_prepare_quorum(
+            candidate, context, expected
+        ));
     }
 
     fn peer_ids() -> Vec<PeerId> {
@@ -1235,18 +1258,20 @@ mod prepare_qc_split_tests {
             second_certificate,
             conflicting_certificate,
         ]);
+        let prepare_certificate_senders = BTreeSet::from([
+            peer_ids[0].clone(),
+            peer_ids[1].clone(),
+            peer_ids[2].clone(),
+        ]);
         assert_eq!(
-            held_prepare_certificate_sequences(
+            held_certificate_sequences(
                 &certificate_ack,
                 HEIGHT,
                 FIRST_VIEW,
-                &BTreeSet::from([
-                    peer_ids[0].clone(),
-                    peer_ids[1].clone(),
-                    peer_ids[2].clone(),
-                ]),
-                &first_vote.subject,
-                &first_vote.execution_commitment,
+                ConsensusMessageControlKind::PrepareCertificate,
+                &prepare_certificate_senders,
+                Some(&first_vote.subject),
+                Some(&first_vote.execution_commitment),
                 &certificate_signers,
                 2,
             ),
@@ -1254,17 +1279,14 @@ mod prepare_qc_split_tests {
             "one canonical PrepareQC rebroadcast by two authenticated sources is two retained source attempts"
         );
         assert!(
-            held_prepare_certificate_sequences(
+            held_certificate_sequences(
                 &certificate_ack,
                 HEIGHT,
                 FIRST_VIEW,
-                &BTreeSet::from([
-                    peer_ids[0].clone(),
-                    peer_ids[1].clone(),
-                    peer_ids[2].clone(),
-                ]),
-                &first_vote.subject,
-                &first_vote.execution_commitment,
+                ConsensusMessageControlKind::PrepareCertificate,
+                &prepare_certificate_senders,
+                Some(&first_vote.subject),
+                Some(&first_vote.execution_commitment),
                 &certificate_signers,
                 3,
             )
@@ -1286,13 +1308,14 @@ mod prepare_qc_split_tests {
             held_timeout_certificate(15, peer_ids[0].clone(), None, certificate_signers.clone());
         timeout_certificate_retry.envelope_digest = timeout_certificate_digest;
         assert!(
-            held_timeout_certificate_sequences(
+            held_certificate_sequences(
                 &ack(vec![
                     first_timeout_certificate.clone(),
                     timeout_certificate_retry,
                 ]),
                 HEIGHT,
                 FIRST_VIEW,
+                ConsensusMessageControlKind::TimeoutCertificate,
                 &BTreeSet::from([peer_ids[0].clone()]),
                 None,
                 None,
@@ -1315,17 +1338,19 @@ mod prepare_qc_split_tests {
             third_timeout_certificate,
             held_timeout_certificate(14, peer_ids[3].clone(), None, certificate_signers.clone()),
         ]);
+        let timeout_certificate_senders = BTreeSet::from([
+            peer_ids[0].clone(),
+            peer_ids[1].clone(),
+            peer_ids[2].clone(),
+            peer_ids[3].clone(),
+        ]);
         assert_eq!(
-            held_timeout_certificate_sequences(
+            held_certificate_sequences(
                 &timeout_certificate_ack,
                 HEIGHT,
                 FIRST_VIEW,
-                &BTreeSet::from([
-                    peer_ids[0].clone(),
-                    peer_ids[1].clone(),
-                    peer_ids[2].clone(),
-                    peer_ids[3].clone(),
-                ]),
+                ConsensusMessageControlKind::TimeoutCertificate,
+                &timeout_certificate_senders,
                 None,
                 None,
                 &certificate_signers,
@@ -1335,16 +1360,12 @@ mod prepare_qc_split_tests {
             "one canonical TimeoutCertificate rebroadcast by three authenticated sources is three retained source attempts"
         );
         assert!(
-            held_timeout_certificate_sequences(
+            held_certificate_sequences(
                 &timeout_certificate_ack,
                 HEIGHT,
                 FIRST_VIEW,
-                &BTreeSet::from([
-                    peer_ids[0].clone(),
-                    peer_ids[1].clone(),
-                    peer_ids[2].clone(),
-                    peer_ids[3].clone(),
-                ]),
+                ConsensusMessageControlKind::TimeoutCertificate,
+                &timeout_certificate_senders,
                 None,
                 None,
                 &certificate_signers,
@@ -1354,10 +1375,11 @@ mod prepare_qc_split_tests {
             "different TimeoutCertificate digests cannot be combined into one source set"
         );
         assert_eq!(
-            held_timeout_certificate_sequences(
+            held_certificate_sequences(
                 &timeout_certificate_ack,
                 HEIGHT,
                 FIRST_VIEW,
+                ConsensusMessageControlKind::TimeoutCertificate,
                 &BTreeSet::from([peer_ids[1].clone()]),
                 Some(&first_vote.subject),
                 Some(&first_vote.execution_commitment),
@@ -1403,58 +1425,31 @@ mod prepare_qc_split_tests {
 
         let mut count_short = valid;
         count_short.signer_count = 2;
-        assert!(!is_minimal_exact_prepare_quorum(
-            &count_short,
-            &context,
-            &expected
-        ));
+        assert_not_minimal_prepare_quorum(&count_short, &context, &expected);
 
         let mut power_short = valid;
         power_short.signed_power = 2;
-        assert!(!is_minimal_exact_prepare_quorum(
-            &power_short,
-            &context,
-            &expected
-        ));
+        assert_not_minimal_prepare_quorum(&power_short, &context, &expected);
 
         let mut over_delivered = valid;
         over_delivered.signer_count = 4;
         over_delivered.signed_power = 4;
-        assert!(!is_minimal_exact_prepare_quorum(
-            &over_delivered,
-            &context,
-            &expected
-        ));
+        assert_not_minimal_prepare_quorum(&over_delivered, &context, &expected);
 
         let mut wrong_subject = valid;
         wrong_subject.subject = snapshot(FIRST_VIEW, 0x41, 0x50).reference.subject;
-        assert!(!is_minimal_exact_prepare_quorum(
-            &wrong_subject,
-            &context,
-            &expected
-        ));
+        assert_not_minimal_prepare_quorum(&wrong_subject, &context, &expected);
 
         let mut wrong_total = valid;
         wrong_total.total_power = 3;
-        assert!(!is_minimal_exact_prepare_quorum(
-            &wrong_total,
-            &context,
-            &expected
-        ));
+        assert_not_minimal_prepare_quorum(&wrong_total, &context, &expected);
     }
 
     #[test]
     fn locked_commit_progress_witness_rejects_inexact_or_empty_ownership() {
         let locked = snapshot(FIRST_VIEW, 0x40, 0x50).reference;
         let empty = SumeragiV2LivenessStatus::default();
-        assert!(!locked_commit_has_exact_progress_witness(
-            &empty,
-            &locked,
-            HEIGHT,
-            SECOND_VIEW,
-            HEIGHT - 1,
-            None,
-        ));
+        assert!(!has_uncommitted_locked_progress(&empty, &locked));
 
         let outbound = |kind, reference: QuorumCertificateRef| SumeragiV2OutboundIntentStatus {
             kind,
@@ -1468,40 +1463,22 @@ mod prepare_qc_split_tests {
         wrong_kind
             .outbound_intents
             .push(outbound(SumeragiV2OutboundIntentKind::PrepareVote, locked));
-        assert!(!locked_commit_has_exact_progress_witness(
-            &wrong_kind,
-            &locked,
-            HEIGHT,
-            SECOND_VIEW,
-            HEIGHT - 1,
-            None,
-        ));
+        assert!(!has_uncommitted_locked_progress(&wrong_kind, &locked));
 
         let mut wrong_round = empty.clone();
         wrong_round.outbound_intents.push(outbound(
             SumeragiV2OutboundIntentKind::CommitVote,
             snapshot(SECOND_VIEW, 0x40, 0x50).reference,
         ));
-        assert!(!locked_commit_has_exact_progress_witness(
-            &wrong_round,
-            &locked,
-            HEIGHT,
-            SECOND_VIEW,
-            HEIGHT - 1,
-            None,
-        ));
+        assert!(!has_uncommitted_locked_progress(&wrong_round, &locked));
 
         let mut wrong_origin = outbound(SumeragiV2OutboundIntentKind::CommitVote, locked);
         wrong_origin.proposal_round = Some(snapshot(SECOND_VIEW, 0x40, 0x50).reference.round);
         let mut wrong_origin_status = empty.clone();
         wrong_origin_status.outbound_intents.push(wrong_origin);
-        assert!(!locked_commit_has_exact_progress_witness(
+        assert!(!has_uncommitted_locked_progress(
             &wrong_origin_status,
-            &locked,
-            HEIGHT,
-            SECOND_VIEW,
-            HEIGHT - 1,
-            None,
+            &locked
         ));
 
         let mut wrong_subject = empty.clone();
@@ -1509,28 +1486,14 @@ mod prepare_qc_split_tests {
             SumeragiV2OutboundIntentKind::CommitVote,
             snapshot(FIRST_VIEW, 0x41, 0x50).reference,
         ));
-        assert!(!locked_commit_has_exact_progress_witness(
-            &wrong_subject,
-            &locked,
-            HEIGHT,
-            SECOND_VIEW,
-            HEIGHT - 1,
-            None,
-        ));
+        assert!(!has_uncommitted_locked_progress(&wrong_subject, &locked));
 
         let mut empty_pool = empty.clone();
         let mut no_signers = quorum(locked);
         no_signers.signer_count = 0;
         no_signers.signed_power = 0;
         empty_pool.commit_quorums.push(no_signers);
-        assert!(!locked_commit_has_exact_progress_witness(
-            &empty_pool,
-            &locked,
-            HEIGHT,
-            SECOND_VIEW,
-            HEIGHT - 1,
-            None,
-        ));
+        assert!(!has_uncommitted_locked_progress(&empty_pool, &locked));
     }
 
     #[test]
@@ -1548,39 +1511,18 @@ mod prepare_qc_split_tests {
                 execution_commitment: Some(locked.execution_commitment),
                 stage: SumeragiV2OutboundIntentStage::PendingSignature,
             });
-        assert!(locked_commit_has_exact_progress_witness(
-            &outbound,
-            &locked,
-            HEIGHT,
-            SECOND_VIEW,
-            HEIGHT - 1,
-            None,
-        ));
+        assert!(has_uncommitted_locked_progress(&outbound, &locked));
 
         let mut pooled = SumeragiV2LivenessStatus::default();
         let mut one_vote = quorum(locked);
         one_vote.signer_count = 1;
         one_vote.signed_power = 1;
         pooled.commit_quorums.push(one_vote);
-        assert!(locked_commit_has_exact_progress_witness(
-            &pooled,
-            &locked,
-            HEIGHT,
-            SECOND_VIEW,
-            HEIGHT - 1,
-            None,
-        ));
+        assert!(has_uncommitted_locked_progress(&pooled, &locked));
 
         let mut later_finality = outbound.clone();
         later_finality.outbound_intents[0].round.view = SECOND_VIEW;
-        assert!(locked_commit_has_exact_progress_witness(
-            &later_finality,
-            &locked,
-            HEIGHT,
-            SECOND_VIEW,
-            HEIGHT - 1,
-            None,
-        ));
+        assert!(has_uncommitted_locked_progress(&later_finality, &locked));
 
         let exact_timeout = SumeragiV2OutboundIntentStatus {
             kind: SumeragiV2OutboundIntentKind::TimeoutVote,
@@ -1596,34 +1538,13 @@ mod prepare_qc_split_tests {
         };
         let mut timed_out = SumeragiV2LivenessStatus::default();
         timed_out.outbound_intents.push(exact_timeout.clone());
-        assert!(locked_commit_has_exact_progress_witness(
-            &timed_out,
-            &locked,
-            HEIGHT,
-            SECOND_VIEW,
-            HEIGHT - 1,
-            None,
-        ));
+        assert!(has_uncommitted_locked_progress(&timed_out, &locked));
         timed_out.outbound_intents[0].stage = SumeragiV2OutboundIntentStage::PendingPersistence;
-        assert!(!locked_commit_has_exact_progress_witness(
-            &timed_out,
-            &locked,
-            HEIGHT,
-            SECOND_VIEW,
-            HEIGHT - 1,
-            None,
-        ));
+        assert!(!has_uncommitted_locked_progress(&timed_out, &locked));
         timed_out.outbound_intents[0] = exact_timeout;
         timed_out.outbound_intents[0].round.context_id =
             HeightContextId(hash_of::<HeightContext>(0x11));
-        assert!(!locked_commit_has_exact_progress_witness(
-            &timed_out,
-            &locked,
-            HEIGHT,
-            SECOND_VIEW,
-            HEIGHT - 1,
-            None,
-        ));
+        assert!(!has_uncommitted_locked_progress(&timed_out, &locked));
 
         let decision = SumeragiV2CommitQcStatus {
             certificate: QuorumCertificateRef {
@@ -1636,19 +1557,15 @@ mod prepare_qc_split_tests {
             signed_power: 3,
             total_power: 4,
         };
-        assert!(locked_commit_has_exact_progress_witness(
+        assert!(has_exact_locked_progress(
             &SumeragiV2LivenessStatus::default(),
             &locked,
-            HEIGHT,
-            SECOND_VIEW,
             HEIGHT,
             Some(&decision),
         ));
-        assert!(!locked_commit_has_exact_progress_witness(
+        assert!(!has_exact_locked_progress(
             &SumeragiV2LivenessStatus::default(),
             &locked,
-            HEIGHT,
-            SECOND_VIEW,
             HEIGHT - 1,
             Some(&decision),
         ));
@@ -1832,9 +1749,7 @@ mod prepare_qc_split_tests {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn authoritative_v2_genesis_commits_on_every_validator() -> Result<()> {
     init_instruction_registry();
-    let builder = NetworkBuilder::new()
-        .with_peers(VALIDATOR_COUNT)
-        .with_auto_populated_trusted_peers()
+    let builder = four_validator_network_builder()
         .with_base_seed(stringify!(
             authoritative_v2_genesis_commits_on_every_validator
         ))
@@ -1858,11 +1773,7 @@ async fn authoritative_v2_genesis_commits_on_every_validator() -> Result<()> {
             normal.iter().all(|status| status.blocks >= 1),
             "fresh genesis must commit on every validator: {normal:?}"
         );
-        let committed_floor = normal
-            .iter()
-            .map(|status| status.blocks)
-            .min()
-            .unwrap_or_default();
+        let committed_floor = minimum_committed_height(&normal);
         let v2 =
             wait_for_common_awaiting_v2_round(&peers, committed_floor, STATUS_TIMEOUT).await?;
         validate_v2_status_set(&v2, VALIDATOR_COUNT)?;
@@ -1890,9 +1801,7 @@ async fn authoritative_v2_genesis_commits_on_every_validator() -> Result<()> {
 async fn signed_observer_slow_reader_pressure_recovers_exact_successor() -> Result<()> {
     init_instruction_registry();
 
-    let builder = NetworkBuilder::new()
-        .with_peers(VALIDATOR_COUNT)
-        .with_auto_populated_trusted_peers()
+    let builder = four_validator_network_builder()
         .with_base_seed(stringify!(
             signed_observer_slow_reader_pressure_recovers_exact_successor
         ))
@@ -1954,26 +1863,12 @@ async fn signed_observer_slow_reader_pressure_recovers_exact_successor() -> Resu
             "signed observers entered the validator topology: validators={validator_ids:?}, observers={observer_ids:?}, topology={topology_ids:?}"
         );
 
-        try_join_all(validators.iter().zip(&expected_rules).map(|(peer, expected)| async move {
-            let ack = peer
-                .consensus_message_control()
-                .ok_or_else(|| eyre!("{} lacks receiver-local control", peer.mnemonic()))?
-                .wait_until_ready(Duration::from_secs(20))
-                .await?;
-            ensure!(
-                ack.revision == 1
-                    && ack.rules.as_slice() == expected.as_slice()
-                    && ack.queue_capacity == LOCKED_REPROPOSAL_QUEUE_CAPACITY
-                    && !ack.fatal
-                    && ack.overflowed == 0,
-                "{} did not install its exact bounded view-zero control schedule: revision={}, queue_capacity={}, rules_match={}",
-                peer.mnemonic(),
-                ack.revision,
-                ack.queue_capacity,
-                ack.rules.as_slice() == expected.as_slice(),
-            );
-            Ok::<(), eyre::Report>(())
-        }))
+        wait_for_exact_control_rules(
+            &validators,
+            &expected_rules,
+            LOCKED_REPROPOSAL_QUEUE_CAPACITY,
+            Duration::from_secs(20),
+        )
         .await?;
 
         let initial = wait_for_v2_status_condition(
@@ -2092,10 +1987,7 @@ async fn signed_observer_slow_reader_pressure_recovers_exact_successor() -> Resu
             STATUS_TIMEOUT,
         )
         .await?;
-        validate_v2_status_set(&recovered, VALIDATOR_COUNT)?;
-        for snapshot in &recovered {
-            validate_applied_successor_witness(snapshot, LOCKED_REPROPOSAL_HEIGHT)?;
-        }
+        validate_applied_successor_set(&recovered, LOCKED_REPROPOSAL_HEIGHT)?;
 
         let proof = fetch_bridge_finality_proof(&validators[0], LOCKED_REPROPOSAL_HEIGHT).await?;
         verify_bridge_finality_proof(&proof, &network.chain_id())
@@ -2224,9 +2116,7 @@ async fn signed_observer_slow_reader_pressure_recovers_exact_successor() -> Resu
 async fn authoritative_v2_finalizes_through_validator_restart() -> Result<()> {
     init_instruction_registry();
 
-    let builder = NetworkBuilder::new()
-        .with_peers(VALIDATOR_COUNT)
-        .with_auto_populated_trusted_peers()
+    let builder = four_validator_network_builder()
         .with_block_cadence(RESTART_BLOCK_CADENCE)
         .with_sync_timeout(Duration::from_secs(180));
     let context = stringify!(authoritative_v2_finalizes_through_validator_restart);
@@ -2261,11 +2151,7 @@ async fn authoritative_v2_finalizes_through_validator_restart() -> Result<()> {
             initial_statuses.iter().all(|status| status.blocks >= 1),
             "fresh genesis must be committed by every validator: {initial_statuses:?}"
         );
-        let initial_committed_floor = initial_statuses
-            .iter()
-            .map(|status| status.blocks)
-            .min()
-            .unwrap_or_default();
+        let initial_committed_floor = minimum_committed_height(&initial_statuses);
         let initial_v2 =
             wait_for_common_awaiting_v2_round(&all_peers, initial_committed_floor, STATUS_TIMEOUT)
                 .await?;
@@ -2284,12 +2170,7 @@ async fn authoritative_v2_finalizes_through_validator_restart() -> Result<()> {
         )
         .await?;
 
-        let first_target_non_empty = initial_statuses
-            .iter()
-            .map(|status| status.blocks_non_empty)
-            .max()
-            .unwrap_or_default()
-            .saturating_add(1);
+        let first_target_non_empty = next_non_empty_height(&initial_statuses);
         submit_account(network.client(), before_restart_account.clone()).await?;
         network
             .ensure_blocks_with(|height| height.non_empty >= first_target_non_empty)
@@ -2308,11 +2189,7 @@ async fn authoritative_v2_finalizes_through_validator_restart() -> Result<()> {
             STATUS_TIMEOUT,
         )
         .await?;
-        let pre_restart_floor = pre_restart_statuses
-            .iter()
-            .map(|status| status.blocks)
-            .min()
-            .unwrap_or_default();
+        let pre_restart_floor = minimum_committed_height(&pre_restart_statuses);
         ensure!(
             pre_restart_floor > initial_committed_floor,
             "the pre-restart transaction must advance committed height (initial={initial_committed_floor}, current={pre_restart_floor})"
@@ -2320,10 +2197,7 @@ async fn authoritative_v2_finalizes_through_validator_restart() -> Result<()> {
         let pre_restart_v2 =
             wait_for_common_awaiting_v2_round(&all_peers, pre_restart_floor, STATUS_TIMEOUT)
                 .await?;
-        validate_v2_status_set(&pre_restart_v2, VALIDATOR_COUNT)?;
-        for snapshot in &pre_restart_v2 {
-            validate_applied_successor_witness(snapshot, pre_restart_floor)?;
-        }
+        validate_applied_successor_set(&pre_restart_v2, pre_restart_floor)?;
 
         let config_layers = network
             .config_layers()
@@ -2346,12 +2220,7 @@ async fn authoritative_v2_finalizes_through_validator_restart() -> Result<()> {
         );
 
         let outage_baseline = normal_statuses(&remaining_peers).await?;
-        let outage_target_non_empty = outage_baseline
-            .iter()
-            .map(|status| status.blocks_non_empty)
-            .max()
-            .unwrap_or_default()
-            .saturating_add(1);
+        let outage_target_non_empty = next_non_empty_height(&outage_baseline);
         submit_account(network.client(), during_outage_account.clone()).await?;
         network
             .ensure_blocks_with(|height| height.non_empty >= outage_target_non_empty)
@@ -2370,11 +2239,7 @@ async fn authoritative_v2_finalizes_through_validator_restart() -> Result<()> {
             STATUS_TIMEOUT,
         )
         .await?;
-        let outage_floor = outage_statuses
-            .iter()
-            .map(|status| status.blocks)
-            .min()
-            .unwrap_or_default();
+        let outage_floor = minimum_committed_height(&outage_statuses);
         ensure!(
             outage_floor > pre_restart_floor,
             "the online quorum must advance height during the outage (before={pre_restart_floor}, during={outage_floor})"
@@ -2385,10 +2250,7 @@ async fn authoritative_v2_finalizes_through_validator_restart() -> Result<()> {
             STATUS_TIMEOUT,
         )
         .await?;
-        validate_v2_status_set(&outage_v2, VALIDATOR_COUNT)?;
-        for snapshot in &outage_v2 {
-            validate_applied_successor_witness(snapshot, outage_floor)?;
-        }
+        validate_applied_successor_set(&outage_v2, outage_floor)?;
 
         restart_peer
             .start_checked(config_layers.iter().cloned(), None)
@@ -2410,28 +2272,16 @@ async fn authoritative_v2_finalizes_through_validator_restart() -> Result<()> {
 
         let recovered_statuses =
             wait_for_normal_statuses(&all_peers, outage_floor, STATUS_TIMEOUT).await?;
-        let recovered_floor = recovered_statuses
-            .iter()
-            .map(|status| status.blocks)
-            .min()
-            .unwrap_or_default();
+        let recovered_floor = minimum_committed_height(&recovered_statuses);
         let recovered_v2 =
             wait_for_common_awaiting_v2_round(&all_peers, recovered_floor, STATUS_TIMEOUT).await?;
-        validate_v2_status_set(&recovered_v2, VALIDATOR_COUNT)?;
-        for snapshot in &recovered_v2 {
-            validate_applied_successor_witness(snapshot, recovered_floor)?;
-        }
+        validate_applied_successor_set(&recovered_v2, recovered_floor)?;
         ensure!(
             recovered_v2[restart_index].node_fingerprint == restart_node_fingerprint,
             "a restarted validator must retain its v2 node identity"
         );
 
-        let post_restart_target_non_empty = recovered_statuses
-            .iter()
-            .map(|status| status.blocks_non_empty)
-            .max()
-            .unwrap_or_default()
-            .saturating_add(1);
+        let post_restart_target_non_empty = next_non_empty_height(&recovered_statuses);
         submit_account(network.client(), after_restart_account.clone()).await?;
         network
             .ensure_blocks_with(|height| height.non_empty >= post_restart_target_non_empty)
@@ -2454,21 +2304,14 @@ async fn authoritative_v2_finalizes_through_validator_restart() -> Result<()> {
             STATUS_TIMEOUT,
         )
         .await?;
-        let final_floor = final_statuses
-            .iter()
-            .map(|status| status.blocks)
-            .min()
-            .unwrap_or_default();
+        let final_floor = minimum_committed_height(&final_statuses);
         ensure!(
             final_floor > recovered_floor,
             "finalization must continue after restart (recovered={recovered_floor}, final={final_floor})"
         );
         let final_v2 =
             wait_for_common_awaiting_v2_round(&all_peers, final_floor, STATUS_TIMEOUT).await?;
-        validate_v2_status_set(&final_v2, VALIDATOR_COUNT)?;
-        for snapshot in &final_v2 {
-            validate_applied_successor_witness(snapshot, final_floor)?;
-        }
+        validate_applied_successor_set(&final_v2, final_floor)?;
         for (before, after) in initial_v2.iter().zip(&final_v2) {
             ensure!(
                 before.node_fingerprint == after.node_fingerprint,
@@ -2503,9 +2346,7 @@ async fn taira_npos_leader_timeout_commits_within_rotation_bound() -> Result<()>
 
     // Taira's one-second cadence is signed into genesis. The v2 round timeout
     // is derived from that immutable cadence by the protocol.
-    let builder = NetworkBuilder::new()
-        .with_peers(VALIDATOR_COUNT)
-        .with_auto_populated_trusted_peers()
+    let builder = four_validator_network_builder()
         .with_npos_genesis_bootstrap(SumeragiNposParameters::default().min_self_bond().clone())
         .with_block_cadence(TAIRA_BLOCK_CADENCE)
         .with_sync_timeout(Duration::from_secs(180));
@@ -2540,12 +2381,7 @@ async fn taira_npos_leader_timeout_commits_within_rotation_bound() -> Result<()>
         // which makes the leader outage deterministic rather than a race with
         // an already disseminated proposal.
         let initial = normal_statuses(&all_peers).await?;
-        let seed_target_non_empty = initial
-            .iter()
-            .map(|status| status.blocks_non_empty)
-            .max()
-            .unwrap_or_default()
-            .saturating_add(1);
+        let seed_target_non_empty = next_non_empty_height(&initial);
         submit_account(network.client(), seed_account.clone()).await?;
         network
             .ensure_blocks_with(|height| height.non_empty >= seed_target_non_empty)
@@ -2553,11 +2389,7 @@ async fn taira_npos_leader_timeout_commits_within_rotation_bound() -> Result<()>
             .wrap_err("Taira NPoS seed transaction did not finalize")?;
 
         let seeded = normal_statuses(&all_peers).await?;
-        let seeded_floor = seeded
-            .iter()
-            .map(|status| status.blocks)
-            .min()
-            .unwrap_or_default();
+        let seeded_floor = minimum_committed_height(&seeded);
         let outage_round = wait_for_common_awaiting_v2_round(
             &all_peers,
             seeded_floor,
@@ -2590,12 +2422,7 @@ async fn taira_npos_leader_timeout_commits_within_rotation_bound() -> Result<()>
         );
 
         let outage_baseline = normal_statuses(&remaining_peers).await?;
-        let outage_target_non_empty = outage_baseline
-            .iter()
-            .map(|status| status.blocks_non_empty)
-            .max()
-            .unwrap_or_default()
-            .saturating_add(1);
+        let outage_target_non_empty = next_non_empty_height(&outage_baseline);
         submit_account(remaining_peers[0].client(), outage_account.clone()).await?;
 
         let recovery_started = Instant::now();
@@ -2661,10 +2488,7 @@ async fn taira_npos_leader_timeout_commits_within_rotation_bound() -> Result<()>
 
         let recovered =
             wait_for_common_awaiting_v2_round(&all_peers, target_height, STATUS_TIMEOUT).await?;
-        validate_v2_status_set(&recovered, VALIDATOR_COUNT)?;
-        for snapshot in &recovered {
-            validate_applied_successor_witness(snapshot, target_height)?;
-        }
+        validate_applied_successor_set(&recovered, target_height)?;
         ensure!(
             recovered[leader_peer_index].node_fingerprint == leader_node_fingerprint,
             "the restarted Taira leader changed its v2 node fingerprint"
@@ -2691,9 +2515,7 @@ async fn real_network_same_subject_locked_reproposal_converges_after_ordered_quo
     init_instruction_registry();
 
     const CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
-    let builder = NetworkBuilder::new()
-        .with_peers(VALIDATOR_COUNT)
-        .with_auto_populated_trusted_peers()
+    let builder = four_validator_network_builder()
         .with_npos_genesis_bootstrap(SumeragiNposParameters::default().min_self_bond().clone())
         .with_block_cadence(Duration::from_secs(2))
         .with_initial_consensus_message_control_rules(
@@ -2721,31 +2543,12 @@ async fn real_network_same_subject_locked_reproposal_converges_after_ordered_quo
             .enumerate()
             .map(|(receiver_index, _)| locked_reproposal_receiver_rules(receiver_index, &peer_ids))
             .collect::<Vec<_>>();
-        try_join_all(peers.iter().zip(&expected_rules).map(|(peer, expected)| async move {
-            let ack = peer
-                .consensus_message_control()
-                .ok_or_else(|| eyre!("{} lacks the requested controller", peer.mnemonic()))?
-                .wait_until_ready(CONTROL_TIMEOUT)
-                .await
-                .wrap_err_with(|| format!("wait for {} staged controller startup", peer.mnemonic()))?;
-            ensure!(
-                ack.revision == 1
-                    && ack.rules.as_slice() == expected.as_slice()
-                    && ack.queue_capacity == LOCKED_REPROPOSAL_QUEUE_CAPACITY,
-                "{} did not acknowledge its exact pre-Sumeragi receiver rules: revision={}, queue_capacity={}, rules_match={}",
-                peer.mnemonic(),
-                ack.revision,
-                ack.queue_capacity,
-                ack.rules.as_slice() == expected.as_slice(),
-            );
-            ensure!(!ack.fatal, "{} controller failed closed", peer.mnemonic());
-            ensure!(
-                ack.overflowed == 0,
-                "{} hold queue overflowed before scenario submission",
-                peer.mnemonic()
-            );
-            Ok::<(), eyre::Report>(())
-        }))
+        wait_for_exact_control_rules(
+            &peers,
+            &expected_rules,
+            LOCKED_REPROPOSAL_QUEUE_CAPACITY,
+            CONTROL_TIMEOUT,
+        )
         .await?;
 
         let target_height = LOCKED_REPROPOSAL_HEIGHT;
@@ -2882,29 +2685,16 @@ async fn real_network_same_subject_locked_reproposal_converges_after_ordered_quo
                 .zip(&expected_rules[2..])
                 .zip(&prepare_releases)
                 .map(|((peer, expected), release)| async move {
-                    let ack = peer
-                        .consensus_message_control()
-                        .expect("controlled peer")
-                        .apply(
-                            expected,
-                            release,
-                            LOCKED_REPROPOSAL_QUEUE_CAPACITY,
-                            CONTROL_TIMEOUT,
-                        )
-                        .await
-                        .wrap_err_with(|| {
-                            format!("release captured Prepare traffic to {}", peer.mnemonic())
-                        })?;
-                    ensure!(
-                        ack.rules.as_slice() == expected.as_slice()
-                            && ack.delivered.as_slice() == release.as_slice(),
-                        "{} did not retain its partition rules while delivering the exact captured Prepare sequence: delivered={:?}, expected={release:?}",
-                        peer.mnemonic(),
-                        ack.delivered,
-                    );
-                    ensure!(!ack.fatal, "{} controller failed closed", peer.mnemonic());
-                    ensure!(ack.overflowed == 0, "{} hold queue overflowed", peer.mnemonic());
-                    Ok::<(), eyre::Report>(())
+                    release_exact_control_sequences(
+                        peer,
+                        expected,
+                        release,
+                        "captured Prepare traffic",
+                        LOCKED_REPROPOSAL_QUEUE_CAPACITY,
+                        CONTROL_TIMEOUT,
+                    )
+                    .await
+                    .map(|_| ())
                 }),
         )
         .await?;
@@ -2951,29 +2741,15 @@ async fn real_network_same_subject_locked_reproposal_converges_after_ordered_quo
                 .zip(&expected_rules)
                 .zip(&commit_releases)
                 .map(|((peer, expected), release)| async move {
-                    let ack = peer
-                        .consensus_message_control()
-                        .expect("controlled peer")
-                        .apply(
-                            expected,
-                            release,
-                            LOCKED_REPROPOSAL_QUEUE_CAPACITY,
-                            CONTROL_TIMEOUT,
-                        )
-                        .await
-                        .wrap_err_with(|| {
-                            format!("release captured Commit traffic to {}", peer.mnemonic())
-                        })?;
-                    ensure!(
-                        ack.rules.as_slice() == expected.as_slice()
-                            && ack.delivered.as_slice() == release.as_slice(),
-                        "{} did not retain its partition rules while delivering the exact captured Commit sequence: delivered={:?}, expected={release:?}",
-                        peer.mnemonic(),
-                        ack.delivered,
-                    );
-                    ensure!(!ack.fatal, "{} controller failed closed", peer.mnemonic());
-                    ensure!(ack.overflowed == 0, "{} hold queue overflowed", peer.mnemonic());
-                    Ok::<_, eyre::Report>(ack)
+                    release_exact_control_sequences(
+                        peer,
+                        expected,
+                        release,
+                        "captured Commit traffic",
+                        LOCKED_REPROPOSAL_QUEUE_CAPACITY,
+                        CONTROL_TIMEOUT,
+                    )
+                    .await
                 }),
         )
         .await?;
@@ -3067,10 +2843,7 @@ async fn real_network_same_subject_locked_reproposal_converges_after_ordered_quo
             wait_for_common_awaiting_v2_round(&peers, target_height, STATUS_TIMEOUT)
                 .await
                 .wrap_err("re-proposed locked body did not activate one common successor height")?;
-        validate_v2_status_set(&final_statuses, VALIDATOR_COUNT)?;
-        for snapshot in &final_statuses {
-            validate_applied_successor_witness(snapshot, target_height)?;
-        }
+        validate_applied_successor_set(&final_statuses, target_height)?;
         Ok(())
     }
     .await;
@@ -3102,9 +2875,7 @@ async fn real_network_distinct_subject_prepare_qcs_converge_after_causal_release
     init_instruction_registry();
 
     const CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
-    let builder = NetworkBuilder::new()
-        .with_peers(VALIDATOR_COUNT)
-        .with_auto_populated_trusted_peers()
+    let builder = four_validator_network_builder()
         .with_npos_genesis_bootstrap(SumeragiNposParameters::default().min_self_bond().clone())
         .with_base_seed(stringify!(
             real_network_distinct_subject_prepare_qcs_converge_after_causal_release
@@ -3137,24 +2908,12 @@ async fn real_network_distinct_subject_prepare_qcs_converge_after_causal_release
                 distinct_prepare_qc_receiver_rules(receiver_index, &peer_ids)
             })
             .collect::<Vec<_>>();
-        try_join_all(peers.iter().zip(&expected_rules).map(|(peer, expected)| async move {
-            let ack = peer
-                .consensus_message_control()
-                .ok_or_else(|| eyre!("{} lacks the requested controller", peer.mnemonic()))?
-                .wait_until_ready(CONTROL_TIMEOUT)
-                .await
-                .wrap_err_with(|| format!("wait for {} staged controller", peer.mnemonic()))?;
-            ensure!(
-                ack.revision == 1
-                    && ack.rules.as_slice() == expected.as_slice()
-                    && ack.queue_capacity == DISTINCT_PREPARE_QC_QUEUE_CAPACITY
-                    && !ack.fatal
-                    && ack.overflowed == 0,
-                "{} did not acknowledge the exact distinct-subject freeze rules",
-                peer.mnemonic()
-            );
-            Ok::<(), eyre::Report>(())
-        }))
+        wait_for_exact_control_rules(
+            &peers,
+            &expected_rules,
+            DISTINCT_PREPARE_QC_QUEUE_CAPACITY,
+            CONTROL_TIMEOUT,
+        )
         .await?;
 
         let height = LOCKED_REPROPOSAL_HEIGHT;
@@ -3280,6 +3039,7 @@ async fn real_network_distinct_subject_prepare_qcs_converge_after_causal_release
             &expected_rules[first_lock_index],
             &first_prepare.sequences,
             "view-zero Prepare votes",
+            DISTINCT_PREPARE_QC_QUEUE_CAPACITY,
             CONTROL_TIMEOUT,
         )
         .await?;
@@ -3361,13 +3121,14 @@ async fn real_network_distinct_subject_prepare_qcs_converge_after_causal_release
             "the authenticated view-zero PrepareQC broadcast from its sole receiver",
             STATUS_TIMEOUT,
             |ack| {
-                held_prepare_certificate_sequences(
+                held_certificate_sequences(
                     ack,
                     height,
                     first_view,
+                    ConsensusMessageControlKind::PrepareCertificate,
                     &first_certificate_sender,
-                    &first_subject,
-                    &first_execution_commitment,
+                    Some(&first_subject),
+                    Some(&first_execution_commitment),
                     &first_qc_signers,
                     1,
                 )
@@ -3451,6 +3212,7 @@ async fn real_network_distinct_subject_prepare_qcs_converge_after_causal_release
                         rules,
                         &release.sequences,
                         "view-zero Timeout votes",
+                        DISTINCT_PREPARE_QC_QUEUE_CAPACITY,
                         CONTROL_TIMEOUT,
                     )
                     .await
@@ -3513,10 +3275,11 @@ async fn real_network_distinct_subject_prepare_qcs_converge_after_causal_release
             "the three no-high-QC TimeoutCertificates with the exact unlocked signer set",
             STATUS_TIMEOUT,
             |ack| {
-                held_timeout_certificate_sequences(
+                held_certificate_sequences(
                     ack,
                     height,
                     first_view,
+                    ConsensusMessageControlKind::TimeoutCertificate,
                     &unlocked_timeout_senders,
                     None,
                     None,
@@ -3544,10 +3307,11 @@ async fn real_network_distinct_subject_prepare_qcs_converge_after_causal_release
             "the A-preserving TimeoutCertificate with its exact three signer indices",
             STATUS_TIMEOUT,
             |ack| {
-                held_timeout_certificate_sequences(
+                held_certificate_sequences(
                     ack,
                     height,
                     first_view,
+                    ConsensusMessageControlKind::TimeoutCertificate,
                     &BTreeSet::from([peer_ids[first_lock_index].clone()]),
                     Some(&first_subject),
                     Some(&first_execution_commitment),
@@ -3646,6 +3410,7 @@ async fn real_network_distinct_subject_prepare_qcs_converge_after_causal_release
                     rules,
                     release,
                     description,
+                    DISTINCT_PREPARE_QC_QUEUE_CAPACITY,
                     CONTROL_TIMEOUT,
                 )
                 .await
@@ -3747,13 +3512,14 @@ async fn real_network_distinct_subject_prepare_qcs_converge_after_causal_release
             "a B PrepareQC carrying the exact three unlocked signer indices",
             STATUS_TIMEOUT,
             |ack| {
-                held_prepare_certificate_sequences(
+                held_certificate_sequences(
                     ack,
                     height,
                     second_view,
+                    ConsensusMessageControlKind::PrepareCertificate,
                     &second_certificate_senders,
-                    &second_subject,
-                    &second_execution_commitment,
+                    Some(&second_subject),
+                    Some(&second_execution_commitment),
                     &unlocked_certificate_signers,
                     1,
                 )
@@ -3766,6 +3532,7 @@ async fn real_network_distinct_subject_prepare_qcs_converge_after_causal_release
             &expected_rules[first_qc_observer],
             &old_certificate_release,
             "the stale view-zero PrepareQC",
+            DISTINCT_PREPARE_QC_QUEUE_CAPACITY,
             CONTROL_TIMEOUT,
         )
         .await?;
@@ -3994,7 +3761,7 @@ fn fixture_account(seed_marker: u8) -> Result<AccountId> {
     Ok(AccountId::new(key_pair.public_key().clone()))
 }
 
-async fn normal_statuses(peers: &[NetworkPeer]) -> Result<Vec<iroha::client::Status>> {
+async fn normal_statuses(peers: &[NetworkPeer]) -> Result<Vec<Status>> {
     let mut statuses = Vec::with_capacity(peers.len());
     for peer in peers {
         statuses.push(
@@ -4099,14 +3866,7 @@ async fn wait_for_common_awaiting_v2_round(
 ) -> Result<Vec<V2StatusSnapshot>> {
     let deadline = Instant::now() + timeout;
     loop {
-        let mut snapshots = Vec::with_capacity(peers.len());
-        let mut errors = Vec::new();
-        for peer in peers {
-            match fetch_v2_status(peer).await {
-                Ok(snapshot) => snapshots.push(snapshot),
-                Err(error) => errors.push(format!("{}: {error:#}", peer.mnemonic())),
-            }
-        }
+        let (snapshots, errors) = fetch_v2_status_observation(peers).await;
         let observation = format!(
             "rounds={:?}, errors={errors:?}",
             snapshots
@@ -4570,6 +4330,43 @@ fn validate_exact_prepare_signers_against_frozen_context(
     Ok(())
 }
 
+async fn wait_for_exact_control_rules(
+    peers: &[NetworkPeer],
+    expected_rules: &[Vec<ConsensusMessageControlRule>],
+    queue_capacity: usize,
+    timeout: Duration,
+) -> Result<()> {
+    ensure!(
+        peers.len() == expected_rules.len(),
+        "every controlled peer must have one exact receiver-local rule set"
+    );
+    try_join_all(peers.iter().zip(expected_rules).map(|(peer, expected)| async move {
+        let ack = peer
+            .consensus_message_control()
+            .ok_or_else(|| eyre!("{} lacks the requested controller", peer.mnemonic()))?
+            .wait_until_ready(timeout)
+            .await
+            .wrap_err_with(|| format!("wait for {} staged controller", peer.mnemonic()))?;
+        ensure!(
+            ack.revision == 1
+                && ack.rules.as_slice() == expected.as_slice()
+                && ack.queue_capacity == queue_capacity
+                && !ack.fatal
+                && ack.overflowed == 0,
+            "{} did not install its exact bounded receiver rules: revision={}, queue_capacity={}, rules_match={}, fatal={}, overflowed={}",
+            peer.mnemonic(),
+            ack.revision,
+            ack.queue_capacity,
+            ack.rules.as_slice() == expected.as_slice(),
+            ack.fatal,
+            ack.overflowed,
+        );
+        Ok::<(), eyre::Report>(())
+    }))
+    .await?;
+    Ok(())
+}
+
 async fn wait_for_control_selection<T>(
     peer: &NetworkPeer,
     description: &str,
@@ -4634,12 +4431,13 @@ async fn release_exact_control_sequences(
     rules: &[ConsensusMessageControlRule],
     release: &[u64],
     description: &str,
+    queue_capacity: usize,
     timeout: Duration,
 ) -> Result<ConsensusMessageControlAck> {
     let ack = peer
         .consensus_message_control()
         .ok_or_else(|| eyre!("{} lacks the requested controller", peer.mnemonic()))?
-        .apply(rules, release, DISTINCT_PREPARE_QC_QUEUE_CAPACITY, timeout)
+        .apply(rules, release, queue_capacity, timeout)
         .await
         .wrap_err_with(|| format!("release {description} to {}", peer.mnemonic()))?;
     ensure!(
@@ -4664,14 +4462,7 @@ async fn wait_for_v2_status_condition(
 ) -> Result<Vec<V2StatusSnapshot>> {
     let deadline = Instant::now() + timeout;
     loop {
-        let mut snapshots = Vec::with_capacity(peers.len());
-        let mut errors = Vec::new();
-        for peer in peers {
-            match fetch_v2_status(peer).await {
-                Ok(snapshot) => snapshots.push(snapshot),
-                Err(error) => errors.push(format!("{}: {error:#}", peer.mnemonic())),
-            }
-        }
+        let (snapshots, errors) = fetch_v2_status_observation(peers).await;
         if errors.is_empty() && snapshots.len() == peers.len() && predicate(&snapshots) {
             return Ok(snapshots);
         }
@@ -4780,14 +4571,7 @@ async fn wait_for_locked_reproposal_prepare_qc_split(
 ) -> Result<Vec<V2StatusSnapshot>> {
     let deadline = Instant::now() + timeout;
     loop {
-        let mut snapshots = Vec::with_capacity(peers.len());
-        let mut errors = Vec::new();
-        for peer in peers {
-            match fetch_v2_status(peer).await {
-                Ok(snapshot) => snapshots.push(snapshot),
-                Err(error) => errors.push(format!("{}: {error:#}", peer.mnemonic())),
-            }
-        }
+        let (snapshots, errors) = fetch_v2_status_observation(peers).await;
         let observation = format!(
             "qcs={:?}, errors={errors:?}",
             snapshots
@@ -4860,14 +4644,7 @@ async fn wait_for_exact_prepare_qc_reference(
 ) -> Result<Vec<V2StatusSnapshot>> {
     let deadline = Instant::now() + timeout;
     loop {
-        let mut snapshots = Vec::with_capacity(peers.len());
-        let mut errors = Vec::new();
-        for peer in peers {
-            match fetch_v2_status(peer).await {
-                Ok(snapshot) => snapshots.push(snapshot),
-                Err(error) => errors.push(format!("{}: {error:#}", peer.mnemonic())),
-            }
-        }
+        let (snapshots, errors) = fetch_v2_status_observation(peers).await;
         if errors.is_empty()
             && snapshots.len() == peers.len()
             && snapshots.iter().all(|snapshot| {
@@ -5055,14 +4832,7 @@ async fn wait_for_v2_statuses(
 ) -> Result<Vec<V2StatusSnapshot>> {
     let deadline = Instant::now() + timeout;
     loop {
-        let mut snapshots = Vec::with_capacity(peers.len());
-        let mut errors = Vec::new();
-        for peer in peers {
-            match fetch_v2_status(peer).await {
-                Ok(snapshot) => snapshots.push(snapshot),
-                Err(error) => errors.push(format!("{}: {error:#}", peer.mnemonic())),
-            }
-        }
+        let (snapshots, errors) = fetch_v2_status_observation(peers).await;
         let committed = snapshots
             .iter()
             .map(|snapshot| (snapshot.peer.clone(), snapshot.last_committed_height))
@@ -5096,6 +4866,20 @@ async fn fetch_v2_status(peer: &NetworkPeer) -> Result<V2StatusSnapshot> {
 
 async fn fetch_v2_status_set(peers: &[NetworkPeer]) -> Result<Vec<V2StatusSnapshot>> {
     try_join_all(peers.iter().map(fetch_v2_status)).await
+}
+
+async fn fetch_v2_status_observation(
+    peers: &[NetworkPeer],
+) -> (Vec<V2StatusSnapshot>, Vec<String>) {
+    let mut snapshots = Vec::with_capacity(peers.len());
+    let mut errors = Vec::new();
+    for peer in peers {
+        match fetch_v2_status(peer).await {
+            Ok(snapshot) => snapshots.push(snapshot),
+            Err(error) => errors.push(format!("{}: {error:#}", peer.mnemonic())),
+        }
+    }
+    (snapshots, errors)
 }
 
 fn parse_v2_status(peer: String, value: &Value) -> Result<V2StatusSnapshot> {

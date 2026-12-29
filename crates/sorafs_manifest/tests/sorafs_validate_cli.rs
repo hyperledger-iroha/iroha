@@ -29,6 +29,58 @@ fn workspace_fixture(path: &str) -> PathBuf {
         .join(path)
 }
 
+fn utf8(path: &Path) -> &str {
+    path.to_str().expect("path is utf-8")
+}
+
+fn run_validate(args: &[&str]) -> std::process::Output {
+    cargo_bin_cmd!("sorafs-validate")
+        .args(args)
+        .output()
+        .expect("run sorafs-validate")
+}
+
+fn outcome_json(output: &std::process::Output) -> Value {
+    norito::json::from_slice(&output.stdout).expect("parse outcome json")
+}
+
+fn assert_success_outcome(output: &std::process::Output) -> Value {
+    assert!(
+        output.status.success(),
+        "stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let outcome = outcome_json(output);
+    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
+    outcome
+}
+
+fn assert_success_json(output: &std::process::Output, code: &str) -> Value {
+    let outcome = assert_success_outcome(output);
+    assert_eq!(outcome.get("code").and_then(Value::as_str), Some(code));
+    outcome
+}
+
+fn assert_error_json(output: &std::process::Output, code: &str, category: &str) -> Value {
+    assert_eq!(output.status.code(), Some(2));
+    let outcome = outcome_json(output);
+    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
+    assert_eq!(outcome.get("code").and_then(Value::as_str), Some(code));
+    assert_eq!(
+        outcome.get("category").and_then(Value::as_str),
+        Some(category)
+    );
+    outcome
+}
+
+fn assert_generated_at(outcome: &Value, expected: u64) {
+    assert_eq!(
+        outcome.get("generated_at").and_then(Value::as_u64),
+        Some(expected)
+    );
+}
+
 fn run_release_manifest_verify(
     manifest: &Path,
     public_key: &Path,
@@ -265,36 +317,19 @@ fn governance_dag_head(blocks: &[GovernanceDagBlockV1]) -> GovernanceDagHeadV1 {
 #[test]
 fn sorafs_validate_advert_accepts_committed_fixture() {
     let fixture = workspace_fixture("fixtures/sorafs_manifest/provider_admission/advert_v1.to");
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "advert",
-            "--input",
-            fixture.to_str().expect("fixture path is utf-8"),
-            "--now",
-            "120",
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-OK-000")
-    );
-    assert_eq!(
-        outcome.get("generated_at").and_then(Value::as_u64),
-        Some(123)
-    );
+    let output = run_validate(&[
+        "advert",
+        "--input",
+        utf8(&fixture),
+        "--now",
+        "120",
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    let outcome = assert_success_json(&output, "SFS-OK-000");
+    assert_generated_at(&outcome, 123);
 }
 
 #[test]
@@ -303,102 +338,53 @@ fn sorafs_validate_advert_rejects_malformed_norito() {
     let input = temp.path().join("bad.to");
     fs::write(&input, b"not norito").expect("write malformed payload");
 
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "advert",
-            "--input",
-            input.to_str().expect("temp path is utf-8"),
-            "--now",
-            "120",
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert_eq!(output.status.code(), Some(2));
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-NORITO-001")
-    );
-    assert_eq!(
-        outcome.get("category").and_then(Value::as_str),
-        Some("norito")
-    );
+    let output = run_validate(&[
+        "advert",
+        "--input",
+        utf8(&input),
+        "--now",
+        "120",
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    assert_error_json(&output, "SFS-NORITO-001", "norito");
 }
 
 #[test]
 fn sorafs_validate_admission_accepts_committed_fixture() {
     let fixture = workspace_fixture("fixtures/sorafs_manifest/provider_admission/envelope_v1.to");
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "admission",
-            "--input",
-            fixture.to_str().expect("fixture path is utf-8"),
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-OK-000")
-    );
-    assert_eq!(
-        outcome.get("generated_at").and_then(Value::as_u64),
-        Some(123)
-    );
+    let output = run_validate(&[
+        "admission",
+        "--input",
+        utf8(&fixture),
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    let outcome = assert_success_json(&output, "SFS-OK-000");
+    assert_generated_at(&outcome, 123);
 }
 
 #[test]
 fn sorafs_validate_admission_accepts_committed_renewal_fixture() {
     let envelope = workspace_fixture("fixtures/sorafs_manifest/provider_admission/envelope_v1.to");
     let renewal = workspace_fixture("fixtures/sorafs_manifest/provider_admission/renewal_v1.to");
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "admission",
-            "--envelope",
-            envelope.to_str().expect("fixture path is utf-8"),
-            "--renewal",
-            renewal.to_str().expect("fixture path is utf-8"),
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert!(
-        output.status.success(),
-        "stderr: {}\nstdout: {}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
-    );
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-OK-000")
-    );
-    assert_eq!(
-        outcome.get("generated_at").and_then(Value::as_u64),
-        Some(123)
-    );
+    let output = run_validate(&[
+        "admission",
+        "--envelope",
+        utf8(&envelope),
+        "--renewal",
+        utf8(&renewal),
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    let outcome = assert_success_json(&output, "SFS-OK-000");
+    assert_generated_at(&outcome, 123);
 }
 
 #[test]
@@ -406,37 +392,19 @@ fn sorafs_validate_admission_accepts_committed_revocation_fixture() {
     let envelope = workspace_fixture("fixtures/sorafs_manifest/provider_admission/envelope_v1.to");
     let revocation =
         workspace_fixture("fixtures/sorafs_manifest/provider_admission/revocation_v1.to");
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "admission",
-            "--envelope",
-            envelope.to_str().expect("fixture path is utf-8"),
-            "--revocation",
-            revocation.to_str().expect("fixture path is utf-8"),
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert!(
-        output.status.success(),
-        "stderr: {}\nstdout: {}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
-    );
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-OK-000")
-    );
-    assert_eq!(
-        outcome.get("generated_at").and_then(Value::as_u64),
-        Some(123)
-    );
+    let output = run_validate(&[
+        "admission",
+        "--envelope",
+        utf8(&envelope),
+        "--revocation",
+        utf8(&revocation),
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    let outcome = assert_success_json(&output, "SFS-OK-000");
+    assert_generated_at(&outcome, 123);
 }
 
 #[test]
@@ -445,63 +413,32 @@ fn sorafs_validate_admission_rejects_malformed_norito() {
     let input = temp.path().join("bad-envelope.to");
     fs::write(&input, b"not norito").expect("write malformed payload");
 
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "admission",
-            "--input",
-            input.to_str().expect("temp path is utf-8"),
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert_eq!(output.status.code(), Some(2));
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-NORITO-001")
-    );
-    assert_eq!(
-        outcome.get("category").and_then(Value::as_str),
-        Some("norito")
-    );
+    let output = run_validate(&[
+        "admission",
+        "--input",
+        utf8(&input),
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    assert_error_json(&output, "SFS-NORITO-001", "norito");
 }
 
 #[test]
 fn sorafs_validate_order_accepts_committed_fixture() {
     let fixture = workspace_fixture("fixtures/sorafs_manifest/replication_order/order_v1.to");
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "order",
-            "--order",
-            fixture.to_str().expect("fixture path is utf-8"),
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-OK-000")
-    );
-    assert_eq!(
-        outcome.get("generated_at").and_then(Value::as_u64),
-        Some(123)
-    );
+    let output = run_validate(&[
+        "order",
+        "--order",
+        utf8(&fixture),
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    let outcome = assert_success_json(&output, "SFS-OK-000");
+    assert_generated_at(&outcome, 123);
 }
 
 #[test]
@@ -510,63 +447,32 @@ fn sorafs_validate_order_rejects_malformed_norito() {
     let input = temp.path().join("bad-order.to");
     fs::write(&input, b"not norito").expect("write malformed payload");
 
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "order",
-            "--order",
-            input.to_str().expect("temp path is utf-8"),
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert_eq!(output.status.code(), Some(2));
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-NORITO-001")
-    );
-    assert_eq!(
-        outcome.get("category").and_then(Value::as_str),
-        Some("norito")
-    );
+    let output = run_validate(&[
+        "order",
+        "--order",
+        utf8(&input),
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    assert_error_json(&output, "SFS-NORITO-001", "norito");
 }
 
 #[test]
 fn sorafs_validate_orderbook_accepts_committed_receipt_fixture() {
     let fixture = workspace_fixture("fixtures/sorafs_manifest/orderbook/settlement_receipt_v1.to");
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "orderbook",
-            "--receipt",
-            fixture.to_str().expect("fixture path is utf-8"),
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-OK-000")
-    );
-    assert_eq!(
-        outcome.get("generated_at").and_then(Value::as_u64),
-        Some(123)
-    );
+    let output = run_validate(&[
+        "orderbook",
+        "--receipt",
+        utf8(&fixture),
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    let outcome = assert_success_json(&output, "SFS-OK-000");
+    assert_generated_at(&outcome, 123);
 }
 
 #[test]
@@ -580,34 +486,24 @@ fn sorafs_validate_sign_orderbook_writes_verified_order_payload() {
         .to_bytes()
         .to_vec();
 
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "sign",
-            "--kind",
-            "orderbook",
-            "--payload-kind",
-            "order-request",
-            "--input",
-            fixture.to_str().expect("fixture path is utf-8"),
-            "--out",
-            output_path.to_str().expect("output path is utf-8"),
-            "--key-hex",
-            &seed_hex,
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate sign orderbook");
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
+    let output = run_validate(&[
+        "sign",
+        "--kind",
+        "orderbook",
+        "--payload-kind",
+        "order-request",
+        "--input",
+        utf8(&fixture),
+        "--out",
+        utf8(&output_path),
+        "--key-hex",
+        &seed_hex,
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    let outcome = assert_success_outcome(&output);
     assert!(
         outcome
             .get("telemetry_tags")
@@ -638,35 +534,20 @@ fn sorafs_validate_pdp_accepts_committed_fixtures() {
     let commitment = workspace_fixture("fixtures/sorafs_manifest/pdp/commitment_v1.to");
     let challenge = workspace_fixture("fixtures/sorafs_manifest/pdp/challenge_v1.to");
     let proof = workspace_fixture("fixtures/sorafs_manifest/pdp/proof_v1.to");
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "pdp",
-            "--commitment",
-            commitment.to_str().expect("fixture path is utf-8"),
-            "--challenge",
-            challenge.to_str().expect("fixture path is utf-8"),
-            "--proof",
-            proof.to_str().expect("fixture path is utf-8"),
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert!(
-        output.status.success(),
-        "stderr: {}\nstdout: {}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
-    );
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-PDP-DIAG-000")
-    );
+    let output = run_validate(&[
+        "pdp",
+        "--commitment",
+        utf8(&commitment),
+        "--challenge",
+        utf8(&challenge),
+        "--proof",
+        utf8(&proof),
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    let outcome = assert_success_json(&output, "SFS-PDP-DIAG-000");
     assert!(
         outcome
             .get("context")
@@ -694,68 +575,37 @@ fn sorafs_validate_pdp_rejects_negative_proof_fixture() {
     let challenge = workspace_fixture("fixtures/sorafs_manifest/pdp/challenge_v1.to");
     let proof =
         workspace_fixture("fixtures/sorafs_manifest/pdp/negative/missing_signature_proof_v1.to");
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "pdp",
-            "--challenge",
-            challenge.to_str().expect("fixture path is utf-8"),
-            "--proof",
-            proof.to_str().expect("fixture path is utf-8"),
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert_eq!(output.status.code(), Some(2));
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-SIG-008")
-    );
-    assert_eq!(
-        outcome.get("category").and_then(Value::as_str),
-        Some("signature")
-    );
+    let output = run_validate(&[
+        "pdp",
+        "--challenge",
+        utf8(&challenge),
+        "--proof",
+        utf8(&proof),
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    assert_error_json(&output, "SFS-SIG-008", "signature");
 }
 
 #[test]
 fn sorafs_validate_por_accepts_committed_fixtures() {
     let challenge = workspace_fixture("fixtures/sorafs_manifest/por/challenge_v1.to");
     let proof = workspace_fixture("fixtures/sorafs_manifest/por/proof_v1.to");
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "por",
-            "--challenge",
-            challenge.to_str().expect("fixture path is utf-8"),
-            "--proof",
-            proof.to_str().expect("fixture path is utf-8"),
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-OK-000")
-    );
-    assert_eq!(
-        outcome.get("generated_at").and_then(Value::as_u64),
-        Some(123)
-    );
+    let output = run_validate(&[
+        "por",
+        "--challenge",
+        utf8(&challenge),
+        "--proof",
+        utf8(&proof),
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    let outcome = assert_success_json(&output, "SFS-OK-000");
+    assert_generated_at(&outcome, 123);
 }
 
 #[test]
@@ -765,32 +615,18 @@ fn sorafs_validate_por_rejects_malformed_challenge() {
     fs::write(&challenge, b"not norito").expect("write malformed payload");
     let proof = workspace_fixture("fixtures/sorafs_manifest/por/proof_v1.to");
 
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "por",
-            "--challenge",
-            challenge.to_str().expect("temp path is utf-8"),
-            "--proof",
-            proof.to_str().expect("fixture path is utf-8"),
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert_eq!(output.status.code(), Some(2));
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-NORITO-001")
-    );
-    assert_eq!(
-        outcome.get("category").and_then(Value::as_str),
-        Some("norito")
-    );
+    let output = run_validate(&[
+        "por",
+        "--challenge",
+        utf8(&challenge),
+        "--proof",
+        utf8(&proof),
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    assert_error_json(&output, "SFS-NORITO-001", "norito");
 }
 
 #[test]
@@ -803,71 +639,37 @@ fn sorafs_validate_potr_accepts_generated_receipt() {
     )
     .expect("write receipt");
 
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "potr",
-            "--receipt",
-            input.to_str().expect("temp path is utf-8"),
-            "--profile",
-            "hot",
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-OK-000")
-    );
-    assert_eq!(
-        outcome.get("generated_at").and_then(Value::as_u64),
-        Some(123)
-    );
+    let output = run_validate(&[
+        "potr",
+        "--receipt",
+        utf8(&input),
+        "--profile",
+        "hot",
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    let outcome = assert_success_json(&output, "SFS-OK-000");
+    assert_generated_at(&outcome, 123);
 }
 
 #[test]
 fn sorafs_validate_potr_accepts_committed_fixture() {
     let fixture = workspace_fixture("fixtures/sorafs_manifest/potr/receipt_v1.to");
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "potr",
-            "--receipt",
-            fixture.to_str().expect("fixture path is utf-8"),
-            "--profile",
-            "hot",
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-OK-000")
-    );
-    assert_eq!(
-        outcome.get("generated_at").and_then(Value::as_u64),
-        Some(123)
-    );
+    let output = run_validate(&[
+        "potr",
+        "--receipt",
+        utf8(&fixture),
+        "--profile",
+        "hot",
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    let outcome = assert_success_json(&output, "SFS-OK-000");
+    assert_generated_at(&outcome, 123);
 }
 
 #[test]
@@ -880,32 +682,18 @@ fn sorafs_validate_potr_rejects_profile_mismatch() {
     )
     .expect("write receipt");
 
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "potr",
-            "--receipt",
-            input.to_str().expect("temp path is utf-8"),
-            "--profile",
-            "warm",
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert_eq!(output.status.code(), Some(2));
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-POTR-002")
-    );
-    assert_eq!(
-        outcome.get("category").and_then(Value::as_str),
-        Some("validation")
-    );
+    let output = run_validate(&[
+        "potr",
+        "--receipt",
+        utf8(&input),
+        "--profile",
+        "warm",
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    assert_error_json(&output, "SFS-POTR-002", "validation");
 }
 
 #[test]
@@ -918,67 +706,33 @@ fn sorafs_validate_repair_accepts_generated_task_record() {
     )
     .expect("write repair task");
 
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "repair",
-            "--task",
-            input.to_str().expect("temp path is utf-8"),
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-OK-000")
-    );
-    assert_eq!(
-        outcome.get("generated_at").and_then(Value::as_u64),
-        Some(123)
-    );
+    let output = run_validate(&[
+        "repair",
+        "--task",
+        utf8(&input),
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    let outcome = assert_success_json(&output, "SFS-OK-000");
+    assert_generated_at(&outcome, 123);
 }
 
 #[test]
 fn sorafs_validate_repair_accepts_committed_task_fixture() {
     let fixture = workspace_fixture("fixtures/sorafs_manifest/repair/task_v1.to");
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "repair",
-            "--task",
-            fixture.to_str().expect("fixture path is utf-8"),
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-OK-000")
-    );
-    assert_eq!(
-        outcome.get("generated_at").and_then(Value::as_u64),
-        Some(123)
-    );
+    let output = run_validate(&[
+        "repair",
+        "--task",
+        utf8(&fixture),
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    let outcome = assert_success_json(&output, "SFS-OK-000");
+    assert_generated_at(&outcome, 123);
 }
 
 #[test]
@@ -987,64 +741,35 @@ fn sorafs_validate_repair_rejects_malformed_norito() {
     let input = temp.path().join("bad-repair-task.to");
     fs::write(&input, b"not norito").expect("write malformed payload");
 
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "repair",
-            "--kind",
-            "task",
-            "--input",
-            input.to_str().expect("temp path is utf-8"),
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert_eq!(output.status.code(), Some(2));
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-NORITO-001")
-    );
-    assert_eq!(
-        outcome.get("category").and_then(Value::as_str),
-        Some("norito")
-    );
+    let output = run_validate(&[
+        "repair",
+        "--kind",
+        "task",
+        "--input",
+        utf8(&input),
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    assert_error_json(&output, "SFS-NORITO-001", "norito");
 }
 
 #[test]
 fn sorafs_validate_bundle_accepts_committed_fixture_root() {
     let bundle = workspace_fixture("fixtures/sorafs_manifest");
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "bundle",
-            "--bundle",
-            bundle.to_str().expect("fixture path is utf-8"),
-            "--now",
-            "120",
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert!(
-        output.status.success(),
-        "stderr: {}\nstdout: {}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
-    );
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-PDP-DIAG-000")
-    );
+    let output = run_validate(&[
+        "bundle",
+        "--bundle",
+        utf8(&bundle),
+        "--now",
+        "120",
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    let outcome = assert_success_json(&output, "SFS-PDP-DIAG-000");
     assert!(
         outcome
             .get("context")
@@ -1055,10 +780,7 @@ fn sorafs_validate_bundle_accepts_committed_fixture_root() {
             })),
         "{outcome:?}"
     );
-    assert_eq!(
-        outcome.get("generated_at").and_then(Value::as_u64),
-        Some(123)
-    );
+    assert_generated_at(&outcome, 123);
     let inputs = outcome
         .get("inputs")
         .and_then(Value::as_array)
@@ -1129,32 +851,18 @@ fn sorafs_validate_bundle_rejects_manifest_mismatch() {
     )
     .expect("write receipt");
 
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "bundle",
-            "--bundle",
-            temp.path().to_str().expect("temp path is utf-8"),
-            "--now",
-            "120",
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert_eq!(output.status.code(), Some(2));
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-BND-002")
-    );
-    assert_eq!(
-        outcome.get("category").and_then(Value::as_str),
-        Some("validation")
-    );
+    let output = run_validate(&[
+        "bundle",
+        "--bundle",
+        utf8(temp.path()),
+        "--now",
+        "120",
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    assert_error_json(&output, "SFS-BND-002", "validation");
 }
 
 #[test]
@@ -1164,85 +872,50 @@ fn sorafs_validate_governance_accepts_committed_fixture() {
         norito::decode_from_bytes(&fs::read(&fixture).expect("read governance node fixture"))
             .expect("decode governance node fixture");
     let expected_cid = format!("hex:{}", hex::encode(&node.node_cid));
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "governance",
-            "--node",
-            fixture.to_str().expect("fixture path is utf-8"),
-            "--cid",
-            &expected_cid,
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert!(
-        output.status.success(),
-        "stderr: {}\nstdout: {}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
-    );
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-OK-000")
-    );
-    assert_eq!(
-        outcome.get("generated_at").and_then(Value::as_u64),
-        Some(123)
-    );
+    let output = run_validate(&[
+        "governance",
+        "--node",
+        utf8(&fixture),
+        "--cid",
+        &expected_cid,
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    let outcome = assert_success_json(&output, "SFS-OK-000");
+    assert_generated_at(&outcome, 123);
 }
 
 #[test]
 fn sorafs_validate_governance_rejects_cid_mismatch() {
     let fixture = workspace_fixture("fixtures/sorafs_manifest/governance/node_v1.to");
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "governance",
-            "--node",
-            fixture.to_str().expect("fixture path is utf-8"),
-            "--cid",
-            "bafywronggovernancenode",
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
-    assert_eq!(output.status.code(), Some(2));
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-GOV-003")
-    );
-    assert_eq!(
-        outcome.get("category").and_then(Value::as_str),
-        Some("validation")
-    );
+    let output = run_validate(&[
+        "governance",
+        "--node",
+        utf8(&fixture),
+        "--cid",
+        "bafywronggovernancenode",
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    assert_error_json(&output, "SFS-GOV-003", "validation");
 }
 
 #[test]
 fn sorafs_validate_governance_rejects_missing_node_cid() {
     let fixture = workspace_fixture("fixtures/sorafs_manifest/governance/node_v1.to");
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "governance",
-            "--node",
-            fixture.to_str().expect("fixture path is utf-8"),
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate");
+    let output = run_validate(&[
+        "governance",
+        "--node",
+        utf8(&fixture),
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
 
     assert_eq!(output.status.code(), Some(4));
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1269,33 +942,18 @@ fn sorafs_validate_governance_dag_block_accepts_signed_block() {
     .expect("write governance DAG block");
     let expected_cid = format!("hex:{}", hex::encode(&block.block_cid));
 
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "governance",
-            "--block",
-            block_path.to_str().expect("block path is utf-8"),
-            "--cid",
-            &expected_cid,
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate governance block");
-    assert!(
-        output.status.success(),
-        "stderr: {}\nstdout: {}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
-    );
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-OK-000")
-    );
+    let output = run_validate(&[
+        "governance",
+        "--block",
+        utf8(&block_path),
+        "--cid",
+        &expected_cid,
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    assert_success_json(&output, "SFS-OK-000");
 }
 
 #[test]
@@ -1309,32 +967,18 @@ fn sorafs_validate_governance_dag_block_rejects_cid_mismatch() {
     )
     .expect("write governance DAG block");
 
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "governance",
-            "--block",
-            block_path.to_str().expect("block path is utf-8"),
-            "--cid",
-            "hex:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate governance block");
-    assert_eq!(output.status.code(), Some(2));
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Error"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-GOV-004")
-    );
-    assert_eq!(
-        outcome.get("category").and_then(Value::as_str),
-        Some("validation")
-    );
+    let output = run_validate(&[
+        "governance",
+        "--block",
+        utf8(&block_path),
+        "--cid",
+        "hex:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    assert_error_json(&output, "SFS-GOV-004", "validation");
 }
 
 #[test]
@@ -1368,35 +1012,20 @@ fn sorafs_validate_governance_dag_head_accepts_signed_chain() {
     )
     .expect("write governance DAG block 1");
 
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "governance",
-            "--head",
-            head_path.to_str().expect("head path is utf-8"),
-            "--block",
-            block_0_path.to_str().expect("block 0 path is utf-8"),
-            "--block",
-            block_1_path.to_str().expect("block 1 path is utf-8"),
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate governance head");
-    assert!(
-        output.status.success(),
-        "stderr: {}\nstdout: {}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
-    );
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-OK-000")
-    );
+    let output = run_validate(&[
+        "governance",
+        "--head",
+        utf8(&head_path),
+        "--block",
+        utf8(&block_0_path),
+        "--block",
+        utf8(&block_1_path),
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    assert_success_json(&output, "SFS-OK-000");
 }
 
 #[test]
@@ -1406,67 +1035,38 @@ fn sorafs_validate_sign_advert_writes_valid_signed_norito() {
     let output_path = temp.path().join("signed-advert.to");
     let key_hex = "a5".repeat(32);
 
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "sign",
-            "--kind",
-            "advert",
-            "--input",
-            fixture.to_str().expect("fixture path is utf-8"),
-            "--out",
-            output_path.to_str().expect("output path is utf-8"),
-            "--key-hex",
-            &key_hex,
-            "--now",
-            "120",
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate sign");
-    assert!(
-        output.status.success(),
-        "stderr: {}\nstdout: {}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
-    );
+    let output = run_validate(&[
+        "sign",
+        "--kind",
+        "advert",
+        "--input",
+        utf8(&fixture),
+        "--out",
+        utf8(&output_path),
+        "--key-hex",
+        &key_hex,
+        "--now",
+        "120",
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    assert_success_json(&output, "SFS-OK-000");
     assert!(output_path.is_file());
 
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-OK-000")
-    );
-
-    let validate_output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "advert",
-            "--input",
-            output_path.to_str().expect("output path is utf-8"),
-            "--now",
-            "120",
-            "--generated-at",
-            "124",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("validate signed advert");
-    assert!(
-        validate_output.status.success(),
-        "stderr: {}\nstdout: {}",
-        String::from_utf8_lossy(&validate_output.stderr),
-        String::from_utf8_lossy(&validate_output.stdout)
-    );
-    let validate_outcome: Value =
-        norito::json::from_slice(&validate_output.stdout).expect("parse validate outcome json");
-    assert_eq!(
-        validate_outcome.get("status").and_then(Value::as_str),
-        Some("Ok")
-    );
+    let validate_output = run_validate(&[
+        "advert",
+        "--input",
+        utf8(&output_path),
+        "--now",
+        "120",
+        "--generated-at",
+        "124",
+        "--format",
+        "json",
+    ]);
+    assert_success_outcome(&validate_output);
 }
 
 #[test]
@@ -1475,26 +1075,23 @@ fn sorafs_validate_sign_advert_rejects_noncanonical_operator_inputs_before_outpu
     let canonical_key = "a5".repeat(32);
 
     let run_case = |output_path: &Path, key_hex: &str, now: &str, generated_at: &str| {
-        cargo_bin_cmd!("sorafs-validate")
-            .args([
-                "sign",
-                "--kind",
-                "advert",
-                "--input",
-                fixture.to_str().expect("fixture path is utf-8"),
-                "--out",
-                output_path.to_str().expect("output path is utf-8"),
-                "--key-hex",
-                key_hex,
-                "--now",
-                now,
-                "--generated-at",
-                generated_at,
-                "--format",
-                "json",
-            ])
-            .output()
-            .expect("run sorafs-validate sign")
+        run_validate(&[
+            "sign",
+            "--kind",
+            "advert",
+            "--input",
+            utf8(&fixture),
+            "--out",
+            utf8(output_path),
+            "--key-hex",
+            key_hex,
+            "--now",
+            now,
+            "--generated-at",
+            generated_at,
+            "--format",
+            "json",
+        ])
     };
 
     for (key_hex, now, generated_at, expected) in [
@@ -1588,38 +1185,23 @@ fn sorafs_validate_sign_order_writes_valid_signed_norito() {
     let output_path = temp.path().join("signed-order.to");
     let key_hex = "a7".repeat(32);
 
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "sign",
-            "--kind",
-            "order",
-            "--input",
-            fixture.to_str().expect("fixture path is utf-8"),
-            "--out",
-            output_path.to_str().expect("output path is utf-8"),
-            "--key-hex",
-            &key_hex,
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate sign order");
-    assert!(
-        output.status.success(),
-        "stderr: {}\nstdout: {}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
-    );
+    let output = run_validate(&[
+        "sign",
+        "--kind",
+        "order",
+        "--input",
+        utf8(&fixture),
+        "--out",
+        utf8(&output_path),
+        "--key-hex",
+        &key_hex,
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    assert_success_json(&output, "SFS-OK-000");
     assert!(output_path.is_file());
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-OK-000")
-    );
 
     let signed_order: SignedReplicationOrderV1 =
         norito::decode_from_bytes(&fs::read(&output_path).expect("read signed order"))
@@ -1632,30 +1214,16 @@ fn sorafs_validate_sign_order_writes_valid_signed_norito() {
         .verify_signature()
         .expect("signed replication order verifies");
 
-    let validate_output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "order",
-            "--signed-order",
-            output_path.to_str().expect("output path is utf-8"),
-            "--generated-at",
-            "124",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("validate signed order");
-    assert!(
-        validate_output.status.success(),
-        "stderr: {}\nstdout: {}",
-        String::from_utf8_lossy(&validate_output.stderr),
-        String::from_utf8_lossy(&validate_output.stdout)
-    );
-    let validate_outcome: Value =
-        norito::json::from_slice(&validate_output.stdout).expect("parse validate outcome json");
-    assert_eq!(
-        validate_outcome.get("status").and_then(Value::as_str),
-        Some("Ok")
-    );
+    let validate_output = run_validate(&[
+        "order",
+        "--signed-order",
+        utf8(&output_path),
+        "--generated-at",
+        "124",
+        "--format",
+        "json",
+    ]);
+    assert_success_outcome(&validate_output);
 }
 
 #[test]
@@ -1665,38 +1233,23 @@ fn sorafs_validate_sign_governance_writes_valid_signed_norito() {
     let output_path = temp.path().join("signed-governance-node.to");
     let key_hex = "a6".repeat(32);
 
-    let output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "sign",
-            "--kind",
-            "governance",
-            "--input",
-            fixture.to_str().expect("fixture path is utf-8"),
-            "--out",
-            output_path.to_str().expect("output path is utf-8"),
-            "--key-hex",
-            &key_hex,
-            "--generated-at",
-            "123",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run sorafs-validate sign governance");
-    assert!(
-        output.status.success(),
-        "stderr: {}\nstdout: {}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
-    );
+    let output = run_validate(&[
+        "sign",
+        "--kind",
+        "governance",
+        "--input",
+        utf8(&fixture),
+        "--out",
+        utf8(&output_path),
+        "--key-hex",
+        &key_hex,
+        "--generated-at",
+        "123",
+        "--format",
+        "json",
+    ]);
+    assert_success_json(&output, "SFS-OK-000");
     assert!(output_path.is_file());
-
-    let outcome: Value = norito::json::from_slice(&output.stdout).expect("parse outcome json");
-    assert_eq!(outcome.get("status").and_then(Value::as_str), Some("Ok"));
-    assert_eq!(
-        outcome.get("code").and_then(Value::as_str),
-        Some("SFS-OK-000")
-    );
 
     let signed_node: GovernanceLogNodeV1 =
         norito::decode_from_bytes(&fs::read(&output_path).expect("read signed governance node"))
@@ -1710,32 +1263,18 @@ fn sorafs_validate_sign_governance_writes_valid_signed_norito() {
         .expect("signed governance node verifies");
     let expected_cid = format!("hex:{}", hex::encode(&signed_node.node_cid));
 
-    let validate_output = cargo_bin_cmd!("sorafs-validate")
-        .args([
-            "governance",
-            "--node",
-            output_path.to_str().expect("output path is utf-8"),
-            "--cid",
-            &expected_cid,
-            "--generated-at",
-            "124",
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("validate signed governance node");
-    assert!(
-        validate_output.status.success(),
-        "stderr: {}\nstdout: {}",
-        String::from_utf8_lossy(&validate_output.stderr),
-        String::from_utf8_lossy(&validate_output.stdout)
-    );
-    let validate_outcome: Value =
-        norito::json::from_slice(&validate_output.stdout).expect("parse validate outcome json");
-    assert_eq!(
-        validate_outcome.get("status").and_then(Value::as_str),
-        Some("Ok")
-    );
+    let validate_output = run_validate(&[
+        "governance",
+        "--node",
+        utf8(&output_path),
+        "--cid",
+        &expected_cid,
+        "--generated-at",
+        "124",
+        "--format",
+        "json",
+    ]);
+    assert_success_outcome(&validate_output);
 }
 
 #[test]

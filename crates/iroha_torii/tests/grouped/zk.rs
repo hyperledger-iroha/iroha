@@ -2,6 +2,9 @@
 
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 
+#[path = "../fixtures.rs"]
+mod fixtures;
+
 #[path = "../zk_attachments_filters_integration.rs"]
 mod zk_attachments_filters_integration;
 #[path = "../zk_attachments_integration.rs"]

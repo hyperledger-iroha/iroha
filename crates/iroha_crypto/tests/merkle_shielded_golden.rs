@@ -8,7 +8,7 @@
 //!
 //! The constants below were captured from the reference implementation.
 //! If the hashing rules change, re-run
-//! `cargo test -p iroha_crypto --test merkle_shielded_golden -- --nocapture`
+//! `cargo test -p iroha_crypto --test iroha_crypto_group_01 merkle_shielded_golden:: -- --nocapture`
 //! to dump updated values and replace the hex literals.
 
 use iroha_crypto::{Hash, MerkleTree};

@@ -234,124 +234,85 @@ fn run_validate(
     .map_err(|(_, e)| Box::new(*e))
 }
 
-#[test]
-fn ed25519_batch_permutation_finds_same_bad_sig() {
-    let (mut state, authority, chain, good) = setup_world_with_account(Algorithm::Ed25519);
+fn assert_bad_signature_permutations(
+    algorithm: Algorithm,
+    messages: [&str; 5],
+    seed: u64,
+    permutations: usize,
+    rejection_context: &str,
+) {
+    let (mut state, authority, chain, good) = setup_world_with_account(algorithm);
     enable_batch_caps(&mut state);
-    let bad = checked_keypair_with_algorithm(Algorithm::Ed25519);
+    let bad = checked_keypair_with_algorithm(algorithm);
     let leader = checked_bls_keypair();
     let genesis_hash = seed_genesis_block(&state);
     let height = nonzero!(2_u64);
     let proof_policy_bundle =
         iroha_core::da::proof_policy_bundle(&state.view().nexus().lane_config);
+    let baseline = messages
+        .into_iter()
+        .enumerate()
+        .map(|(index, message)| {
+            let mut tx = TransactionBuilder::new(
+                chain.clone(),
+                authority.clone(),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, message.to_owned())])
+            .sign(good.private_key());
+            if index == 2 {
+                tx.set_signature(TransactionSignature(checked_signature_of(
+                    bad.private_key(),
+                    tx.payload(),
+                )));
+            }
+            tx
+        })
+        .collect::<Vec<_>>();
+    let bad_signature = baseline[2].signature().clone();
 
-    // Build a few transactions where exactly one is signed by a wrong key
-    let mk = |msg: &str, mismatched_sig: bool| {
-        let mut tx = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, msg.to_string())])
-        .sign(good.private_key());
-        if mismatched_sig {
-            let sig = TransactionSignature(checked_signature_of(bad.private_key(), tx.payload()));
-            tx.set_signature(sig);
-        }
-        tx
-    };
-    let tx_ok1 = mk("ok-1", false);
-    let tx_ok2 = mk("ok-2", false);
-    let tx_bad = mk("bad", true);
-    let tx_ok3 = mk("ok-3", false);
-    let tx_ok4 = mk("ok-4", false);
-    let baseline = vec![tx_ok1, tx_ok2, tx_bad.clone(), tx_ok3, tx_ok4];
-    let bad_sig = tx_bad.signature().clone();
-
-    // Deterministic permutations
-    let mut rng = Lcg::new(0xED_25_51_9D);
-    for _ in 0..32 {
-        let perm = shuffle(&mut rng, &baseline);
+    let mut rng = Lcg::new(seed);
+    for _ in 0..permutations {
         let block = mk_block_with_permuted_txs(
             &state,
-            perm,
+            shuffle(&mut rng, &baseline),
             height,
             Some(genesis_hash),
             &leader,
             &proof_policy_bundle,
         );
-        let err = run_validate(&mut state, block, &chain, &authority, &leader)
-            .expect_err("block must be rejected due to bad signature");
-
-        match *err {
-            BErr::TransactionAccept(AF::SignatureVerification(fail)) => {
-                assert_eq!(
-                    fail.signature, bad_sig,
-                    "offending signature must match the known bad tx signature"
-                );
-            }
+        let error = run_validate(&mut state, block, &chain, &authority, &leader)
+            .expect_err(rejection_context);
+        match *error {
+            BErr::TransactionAccept(AF::SignatureVerification(failure)) => assert_eq!(
+                failure.signature, bad_signature,
+                "offending signature must match the known bad tx signature"
+            ),
             other => panic!("unexpected error: {other:?}"),
         }
     }
 }
 
 #[test]
+fn ed25519_batch_permutation_finds_same_bad_sig() {
+    assert_bad_signature_permutations(
+        Algorithm::Ed25519,
+        ["ok-1", "ok-2", "bad", "ok-3", "ok-4"],
+        0xED_25_51_9D,
+        32,
+        "block must be rejected due to bad signature",
+    );
+}
+
+#[test]
 fn secp256k1_batch_permutation_finds_same_bad_sig() {
-    let (mut state, authority, chain, good) = setup_world_with_account(Algorithm::Secp256k1);
-    enable_batch_caps(&mut state);
-    let bad = checked_keypair_with_algorithm(Algorithm::Secp256k1);
-    let leader = checked_bls_keypair();
-    let genesis_hash = seed_genesis_block(&state);
-    let height = nonzero!(2_u64);
-    let proof_policy_bundle =
-        iroha_core::da::proof_policy_bundle(&state.view().nexus().lane_config);
-
-    let mk = |msg: &str, mismatched_sig: bool| {
-        let mut tx = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, msg.to_string())])
-        .sign(good.private_key());
-        if mismatched_sig {
-            let sig = TransactionSignature(checked_signature_of(bad.private_key(), tx.payload()));
-            tx.set_signature(sig);
-        }
-        tx
-    };
-    let tx_ok1 = mk("ok-1", false);
-    let tx_ok2 = mk("ok-2", false);
-    let tx_bad = mk("bad", true);
-    let tx_ok3 = mk("ok-3", false);
-    let tx_ok4 = mk("ok-4", false);
-    let baseline = vec![tx_ok1, tx_ok2, tx_bad.clone(), tx_ok3, tx_ok4];
-    let bad_sig = tx_bad.signature().clone();
-
-    let mut rng = Lcg::new(0x53_45_43_50);
-    for _ in 0..32 {
-        let perm = shuffle(&mut rng, &baseline);
-        let block = mk_block_with_permuted_txs(
-            &state,
-            perm,
-            height,
-            Some(genesis_hash),
-            &leader,
-            &proof_policy_bundle,
-        );
-        let err = run_validate(&mut state, block, &chain, &authority, &leader)
-            .expect_err("block must be rejected due to bad signature");
-        use iroha_core::{block::BlockValidationError as BErr, tx::AcceptTransactionFail as AF};
-        match *err {
-            BErr::TransactionAccept(AF::SignatureVerification(fail)) => {
-                assert_eq!(
-                    fail.signature, bad_sig,
-                    "offending signature must match the known bad tx signature"
-                );
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
+    assert_bad_signature_permutations(
+        Algorithm::Secp256k1,
+        ["ok-1", "ok-2", "bad", "ok-3", "ok-4"],
+        0x53_45_43_50,
+        32,
+        "block must be rejected due to bad signature",
+    );
 }
 
 #[test]
@@ -391,120 +352,23 @@ fn bls_multimessage_batch_passes() {
 #[test]
 #[cfg(feature = "bls")]
 fn bls_multimessage_batch_finds_same_bad_sig() {
-    let (mut state, authority, chain, good) = setup_world_with_account(Algorithm::BlsNormal);
-    enable_batch_caps(&mut state);
-    let bad = checked_bls_keypair();
-    let leader = checked_bls_keypair();
-    let genesis_hash = seed_genesis_block(&state);
-    let height = nonzero!(2_u64);
-    let proof_policy_bundle =
-        iroha_core::da::proof_policy_bundle(&state.view().nexus().lane_config);
-
-    let mk = |msg: &str, mismatched_sig: bool| {
-        let mut tx = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, msg.to_string())])
-        .sign(good.private_key());
-        if mismatched_sig {
-            let sig = TransactionSignature(checked_signature_of(bad.private_key(), tx.payload()));
-            tx.set_signature(sig);
-        }
-        tx
-    };
-    let tx_ok1 = mk("ok-1", false);
-    let tx_ok2 = mk("ok-2", false);
-    let tx_bad = mk("bad", true);
-    let tx_ok3 = mk("ok-3", false);
-    let tx_ok4 = mk("ok-4", false);
-    let baseline = vec![tx_ok1, tx_ok2, tx_bad.clone(), tx_ok3, tx_ok4];
-    let bad_sig = tx_bad.signature().clone();
-
-    let mut rng = Lcg::new(0xB150_0BAD);
-    for _ in 0..32 {
-        let perm = shuffle(&mut rng, &baseline);
-        let block = mk_block_with_permuted_txs(
-            &state,
-            perm,
-            height,
-            Some(genesis_hash),
-            &leader,
-            &proof_policy_bundle,
-        );
-        let err = run_validate(&mut state, block, &chain, &authority, &leader)
-            .expect_err("block must be rejected due to bad BLS signature");
-
-        match *err {
-            BErr::TransactionAccept(AF::SignatureVerification(fail)) => {
-                assert_eq!(
-                    fail.signature, bad_sig,
-                    "offending signature must match the known bad tx signature"
-                );
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
+    assert_bad_signature_permutations(
+        Algorithm::BlsNormal,
+        ["ok-1", "ok-2", "bad", "ok-3", "ok-4"],
+        0xB150_0BAD,
+        32,
+        "block must be rejected due to bad BLS signature",
+    );
 }
 
 #[cfg(feature = "bls")]
 #[test]
 fn bls_batch_permutation_finds_same_bad_sig() {
-    let (mut state, authority, chain, good) = setup_world_with_account(Algorithm::BlsNormal);
-    enable_batch_caps(&mut state);
-    let bad = checked_bls_keypair();
-    let leader = checked_bls_keypair();
-    let genesis_hash = seed_genesis_block(&state);
-    let height = nonzero!(2_u64);
-    let proof_policy_bundle =
-        iroha_core::da::proof_policy_bundle(&state.view().nexus().lane_config);
-
-    // Use distinct messages to exercise multi-message aggregation path
-    let mk = |msg: &str, mismatched_sig: bool| {
-        let mut tx = TransactionBuilder::new(
-            chain.clone(),
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, msg.to_string())])
-        .sign(good.private_key());
-        if mismatched_sig {
-            let sig = TransactionSignature(checked_signature_of(bad.private_key(), tx.payload()));
-            tx.set_signature(sig);
-        }
-        tx
-    };
-    let tx_ok1 = mk("m1", false);
-    let tx_ok2 = mk("m2", false);
-    let tx_bad = mk("m3-bad", true);
-    let tx_ok3 = mk("m4", false);
-    let tx_ok4 = mk("m5", false);
-    let baseline = vec![tx_ok1, tx_ok2, tx_bad.clone(), tx_ok3, tx_ok4];
-    let bad_sig = tx_bad.signature().clone();
-
-    let mut rng = Lcg::new(0xB1_5B_4D);
-    for _ in 0..16 {
-        let perm = shuffle(&mut rng, &baseline);
-        let block = mk_block_with_permuted_txs(
-            &state,
-            perm,
-            height,
-            Some(genesis_hash),
-            &leader,
-            &proof_policy_bundle,
-        );
-        let err = run_validate(&mut state, block, &chain, &authority, &leader)
-            .expect_err("block must be rejected due to bad signature");
-        use iroha_core::{block::BlockValidationError as BErr, tx::AcceptTransactionFail as AF};
-        match *err {
-            BErr::TransactionAccept(AF::SignatureVerification(fail)) => {
-                assert_eq!(
-                    fail.signature, bad_sig,
-                    "offending signature must match the known bad tx signature"
-                );
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
+    assert_bad_signature_permutations(
+        Algorithm::BlsNormal,
+        ["m1", "m2", "m3-bad", "m4", "m5"],
+        0xB1_5B_4D,
+        16,
+        "block must be rejected due to bad signature",
+    );
 }

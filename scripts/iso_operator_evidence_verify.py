@@ -2132,7 +2132,7 @@ def _reject_stale_timestamp(
     max_age_days: int,
     label: str,
 ) -> None:
-    cutoff = dt.datetime.now(dt.UTC) - dt.timedelta(days=max_age_days)
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=max_age_days)
     if timestamp < cutoff:
         raise EvidenceError(f"{label} is older than the {max_age_days}-day freshness budget")
 
@@ -4818,8 +4818,8 @@ def _parse_timestamp(value: Any, label: str) -> dt.datetime:
         raise EvidenceError(f"{label} must include a timezone offset")
     if CANONICAL_TIMESTAMP_RE.fullmatch(text) is None or text.endswith("-00:00"):
         raise EvidenceError(f"{label} must use a canonical ISO 8601 timestamp")
-    parsed_utc = parsed.astimezone(dt.UTC)
-    if parsed_utc > dt.datetime.now(dt.UTC):
+    parsed_utc = parsed.astimezone(dt.timezone.utc)
+    if parsed_utc > dt.datetime.now(dt.timezone.utc):
         raise EvidenceError(f"{label} must not be in the future")
     return parsed_utc
 
@@ -4840,7 +4840,7 @@ def _trust_source_is_stale_for_budget(
     label: str,
 ) -> bool:
     retrieved_at = _parse_timestamp(source["retrieved_at"], f"{label}.retrieved_at")
-    cutoff = dt.datetime.now(dt.UTC) - dt.timedelta(days=max_age_days)
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=max_age_days)
     return retrieved_at < cutoff
 
 
@@ -6239,7 +6239,7 @@ def run(args: argparse.Namespace) -> int:
 
     output: dict[str, Any] = {
         "version": EVIDENCE_VERSION,
-        "verified_at": dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat(),
+        "verified_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
         "ok": not _uses_nonproduction_policy(args),
         "canary_summaries": public_canaries,
         "trust_summaries": public_trusts,

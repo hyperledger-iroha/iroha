@@ -1,4 +1,4 @@
-use crate::bn256::{Fr, FR_TABLE};
+use crate::bn256::{FR_TABLE, Fr};
 
 #[test]
 fn test_table() {

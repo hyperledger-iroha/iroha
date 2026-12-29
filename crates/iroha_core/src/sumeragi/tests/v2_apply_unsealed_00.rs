@@ -832,7 +832,10 @@
         }
 
         fn persist_exact_v2_finality_chain(&self, blocks: &[&SignedBlock]) {
-            assert!(!blocks.is_empty(), "finality fixture chain must not be empty");
+            assert!(
+                !blocks.is_empty(),
+                "finality fixture chain must not be empty"
+            );
             let mut parent_commit_qc = None;
             for block in blocks {
                 let height = block.header().height().get();
@@ -843,8 +846,9 @@
                     .validate()
                     .expect("valid exact finality fixture context");
 
-                let executed_block_wire =
-                    block.encode_wire().expect("encode exact executed block wire");
+                let executed_block_wire = block
+                    .encode_wire()
+                    .expect("encode exact executed block wire");
                 let mut execution_commitment =
                     wire::ExecutionCommitment::without_topups_or_merge_carrier(
                         Hash::new(b"v2 apply reservation finality parent state"),
@@ -1025,6 +1029,119 @@
         }
     }
 
+    fn fixture_transaction(
+        fixture: &ApplyFixture,
+    ) -> iroha_data_model::transaction::SignedTransaction {
+        fixture
+            .body
+            .external_transactions()
+            .next()
+            .expect("fixture transaction")
+            .clone()
+    }
+
+    fn fixture_log_transaction(
+        fixture: &ApplyFixture,
+        context: &wire::HeightContext,
+        message: String,
+    ) -> iroha_data_model::transaction::SignedTransaction {
+        TransactionBuilder::new(
+            context.chain_id.clone(),
+            fixture.service.genesis_account.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, message)])
+        .sign(fixture.genesis_key.private_key())
+    }
+
+    fn install_test_queue_journals(
+        queue: &Queue,
+        journal_dir: &std::path::Path,
+        plan_error: &str,
+        reservation_error: &str,
+    ) {
+        queue
+            .install_plan_journal(journal_dir.join("queue-plans.norito"), 1024 * 1024, true)
+            .expect(plan_error);
+        queue
+            .install_lane_reservation_journal(
+                journal_dir.join("lane-reservations.norito"),
+                1024 * 1024,
+            )
+            .expect(reservation_error);
+    }
+
+    fn install_fixture_queue_journals(queue: &Queue, journal_dir: &std::path::Path) {
+        install_test_queue_journals(
+            queue,
+            journal_dir,
+            "install queue-plan journal",
+            "install reservation journal",
+        );
+    }
+
+    fn assert_committed_recovery_stage(error: &V2ApplyError, expected_stage: &str) {
+        assert!(
+            matches!(
+                error,
+                V2ApplyError::CommittedRecoveryRequired { stage, .. }
+                    if *stage == expected_stage
+            ),
+            "unexpected committed recovery classification: {error:?}"
+        );
+        assert!(error.requires_restart_recovery());
+    }
+
+    fn assert_archive_capture_precedes_state_publication(
+        fixture: &ApplyFixture,
+        checkpoint_message: &str,
+        finality_message: &str,
+        state_message: &str,
+    ) {
+        assert_eq!(fixture.kura.exact_durable_blocks_count().unwrap(), 1);
+        assert!(
+            fixture
+                .kura
+                .wsv_checkpoint(1)
+                .expect("read staged checkpoint")
+                .is_some(),
+            "{checkpoint_message}"
+        );
+        assert!(
+            fixture
+                .kura
+                .v2_finality_artifact(1)
+                .expect("read durable finality")
+                .is_some(),
+            "{finality_message}"
+        );
+        assert_eq!(fixture.state.committed_height(), 0, "{state_message}");
+    }
+
+    fn install_provider_ingest_archive(
+        fixture: &mut ApplyFixture,
+        root: &std::path::Path,
+        bounds: ProviderIngestFinalizedArchiveBoundsV1,
+        open_error: &str,
+    ) -> Arc<ProviderIngestFinalizedArchiveV1> {
+        let archive =
+            Arc::new(ProviderIngestFinalizedArchiveV1::try_open(root, bounds).expect(open_error));
+        fixture.service.provider_ingest_finalized_archive = Some(Arc::clone(&archive));
+        archive
+    }
+
+    fn install_reputation_archive(
+        fixture: &mut ApplyFixture,
+        root: &std::path::Path,
+        bounds: ReputationFinalizedArchiveBounds,
+        open_error: &str,
+    ) -> Arc<ReputationFinalizedArchive> {
+        let archive =
+            Arc::new(ReputationFinalizedArchive::try_open(root, bounds).expect(open_error));
+        fixture.service.reputation_finalized_archive = Some(Arc::clone(&archive));
+        archive
+    }
+
     struct SuccessorApplyFixture {
         context: wire::HeightContext,
         body: SignedBlock,
@@ -1047,9 +1164,7 @@
 
     fn build_successor_apply_fixture_with_autonomous_payloads(
         fixture: &ApplyFixture,
-        autonomous_lane_payloads: Vec<
-            iroha_data_model::block::AutonomousLanePayloadEnvelopeV1,
-        >,
+        autonomous_lane_payloads: Vec<iroha_data_model::block::AutonomousLanePayloadEnvelopeV1>,
     ) -> SuccessorApplyFixture {
         assert_eq!(
             fixture.state.committed_height(),
@@ -1063,16 +1178,11 @@
             view: 0,
         };
 
-        let transaction = TransactionBuilder::new(
-            context.chain_id.clone(),
-            fixture.service.genesis_account.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(
-            Level::INFO,
+        let transaction = fixture_log_transaction(
+            fixture,
+            &context,
             "reputation retained-capture successor".to_owned(),
-        )])
-        .sign(fixture.genesis_key.private_key());
+        );
         let leader_index = context.leader(round.view);
         let carries_only_autonomous_payloads = !autonomous_lane_payloads.is_empty();
         let execution_context = if carries_only_autonomous_payloads {
@@ -1092,9 +1202,8 @@
                 fixture.kura.as_ref(),
                 &context,
                 round.view,
-                &context.roster
-                    [usize::try_from(leader_index).expect("successor leader index")]
-                .validator,
+                &context.roster[usize::try_from(leader_index).expect("successor leader index")]
+                    .validator,
                 std::slice::from_ref(&route),
                 std::slice::from_ref(&entrypoint_hash),
             )
@@ -1672,9 +1781,11 @@
             first_reservation.lane_id,
             first_reservation.dataspace_id,
         ));
-        assert!(members.iter().all(|(_, reservation)|
-            routing_plan.digest() == reservation.routing_plan_digest
-        ));
+        assert!(
+            members
+                .iter()
+                .all(|(_, reservation)| routing_plan.digest() == reservation.routing_plan_digest)
+        );
         let entrypoints = members
             .iter()
             .map(|(entrypoint, _)| entrypoint.clone())
@@ -1862,16 +1973,11 @@
     ) -> (LaneExecutablePayloadV1, Vec<HashOf<SignedTransaction>>) {
         let transactions = (0_u8..4)
             .map(|index| {
-                TransactionBuilder::new(
-                    fixture.context.chain_id.clone(),
-                    fixture.service.genesis_account.clone(),
-                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                )
-                .with_instructions([Log::new(
-                    Level::INFO,
+                fixture_log_transaction(
+                    fixture,
+                    &fixture.context,
                     format!("autonomous reservation crash boundary {index}"),
-                )])
-                .sign(fixture.genesis_key.private_key())
+                )
             })
             .collect::<Vec<_>>();
         let expected_fifo = transactions
@@ -2064,16 +2170,11 @@
 
         let transactions = (0..count)
             .map(|index| {
-                TransactionBuilder::new(
-                    context.chain_id.clone(),
-                    fixture.service.genesis_account.clone(),
-                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                )
-                .with_instructions([Log::new(
-                    Level::INFO,
+                fixture_log_transaction(
+                    fixture,
+                    context,
                     format!("canonical successor autonomous reservation {index}"),
-                )])
-                .sign(fixture.genesis_key.private_key())
+                )
             })
             .collect::<Vec<_>>();
         let expected_fifo = transactions
@@ -2128,15 +2229,14 @@
                 .all(|route| route == coordinator_route),
             "canonical autonomous fixture must target one reservation slot"
         );
-        let reservation_slot =
-            super::super::lane_planner::plan_autonomous_lane_reservation_slot(
-                fixture.state.as_ref(),
-                fixture.kura.as_ref(),
-                context,
-                coordinator_route.lane_id,
-                coordinator_route.dataspace_id,
-            )
-            .expect("derive deterministic canonical autonomous reservation slot");
+        let reservation_slot = super::super::lane_planner::plan_autonomous_lane_reservation_slot(
+            fixture.state.as_ref(),
+            fixture.kura.as_ref(),
+            context,
+            coordinator_route.lane_id,
+            coordinator_route.dataspace_id,
+        )
+        .expect("derive deterministic canonical autonomous reservation slot");
         let producer = reservation_slot.author.clone();
         let entrypoint_hashes = entrypoints
             .iter()

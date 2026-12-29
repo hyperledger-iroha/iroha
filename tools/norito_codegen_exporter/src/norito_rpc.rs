@@ -2763,6 +2763,39 @@ mod tests {
         }
     }
 
+    fn first_manifest_entry(value: &mut Value) -> Option<&mut Map> {
+        value
+            .as_object_mut()
+            .and_then(|root| root.get_mut("fixtures"))
+            .and_then(Value::as_array_mut)
+            .and_then(|fixtures| fixtures.first_mut())
+            .and_then(Value::as_object_mut)
+    }
+
+    fn log_instruction_fixture() -> Map {
+        let mut instruction = Map::new();
+        instruction.insert(
+            "wire_name".to_owned(),
+            Value::String("iroha.log".to_owned()),
+        );
+        instruction.insert(
+            "payload_base64".to_owned(),
+            Value::String("AA==".to_owned()),
+        );
+        instruction
+    }
+
+    fn remove_fixture_gas_limit(payload: &mut Value) {
+        payload
+            .as_object_mut()
+            .and_then(|object| object.get_mut("fee_payment"))
+            .and_then(Value::as_object_mut)
+            .and_then(|object| object.get_mut("value"))
+            .and_then(Value::as_object_mut)
+            .expect("authority fee payment")
+            .remove("gas_limit");
+    }
+
     #[test]
     fn canonical_manifest_schema_is_closed_and_nonce_is_explicit() {
         let canonical = json::to_value(&sample_manifest()).expect("serialize sample manifest");
@@ -2778,12 +2811,7 @@ mod tests {
         assert!(error.to_string().contains("unknown field 'legacy_schema'"));
 
         let mut missing_nonce = canonical.clone();
-        missing_nonce
-            .as_object_mut()
-            .and_then(|root| root.get_mut("fixtures"))
-            .and_then(Value::as_array_mut)
-            .and_then(|fixtures| fixtures.first_mut())
-            .and_then(Value::as_object_mut)
+        first_manifest_entry(&mut missing_nonce)
             .expect("first manifest entry")
             .remove("nonce");
         let error = validate_manifest_shape(&missing_nonce)
@@ -2791,12 +2819,7 @@ mod tests {
         assert!(error.to_string().contains("missing required field 'nonce'"));
 
         let mut unknown_entry = canonical;
-        unknown_entry
-            .as_object_mut()
-            .and_then(|root| root.get_mut("fixtures"))
-            .and_then(Value::as_array_mut)
-            .and_then(|fixtures| fixtures.first_mut())
-            .and_then(Value::as_object_mut)
+        first_manifest_entry(&mut unknown_entry)
             .expect("first manifest entry")
             .insert("encoded".to_owned(), Value::String("legacy".to_owned()));
         let error = validate_manifest_shape(&unknown_entry)
@@ -2825,15 +2848,7 @@ mod tests {
 
     #[test]
     fn mixed_batch_fixture_parser_preserves_item_order() {
-        let mut instruction = Map::new();
-        instruction.insert(
-            "wire_name".to_owned(),
-            Value::String("iroha.log".to_owned()),
-        );
-        instruction.insert(
-            "payload_base64".to_owned(),
-            Value::String("AA==".to_owned()),
-        );
+        let instruction = log_instruction_fixture();
         let mut instruction_item = Map::new();
         instruction_item.insert("Instruction".to_owned(), Value::Object(instruction));
         let mut invocation = Map::new();
@@ -3562,15 +3577,7 @@ mod tests {
                 .contains("unknown executable variant 'Legacy'")
         );
 
-        let mut instruction = Map::new();
-        instruction.insert(
-            "wire_name".to_owned(),
-            Value::String("iroha.log".to_owned()),
-        );
-        instruction.insert(
-            "payload_base64".to_owned(),
-            Value::String("AA==".to_owned()),
-        );
+        let mut instruction = log_instruction_fixture();
         instruction.insert("kind".to_owned(), Value::String("legacy".to_owned()));
         let Err(error) = parse_instruction(&Value::Object(instruction)) else {
             panic!("unknown instruction fields must fail closed");
@@ -3641,14 +3648,7 @@ mod tests {
         assert!(matches!(parsed.executable, RawExecutable::ContractCall(_)));
         assert!(parsed.executable.requires_transaction_gas_limit());
 
-        payload
-            .as_object_mut()
-            .and_then(|object| object.get_mut("fee_payment"))
-            .and_then(Value::as_object_mut)
-            .and_then(|object| object.get_mut("value"))
-            .and_then(Value::as_object_mut)
-            .expect("authority fee payment")
-            .remove("gas_limit");
+        remove_fixture_gas_limit(&mut payload);
         let Err(error) = parse_payload(&payload) else {
             panic!("gasless direct contract calls must fail closed");
         };
@@ -3668,14 +3668,7 @@ mod tests {
                 .and_then(|object| object.get("payload"))
                 .expect("fixture payload")
                 .clone();
-            payload
-                .as_object_mut()
-                .and_then(|object| object.get_mut("fee_payment"))
-                .and_then(Value::as_object_mut)
-                .and_then(|object| object.get_mut("value"))
-                .and_then(Value::as_object_mut)
-                .expect("authority fee payment")
-                .remove("gas_limit");
+            remove_fixture_gas_limit(&mut payload);
 
             let Err(error) = parse_payload(&payload) else {
                 panic!("gasless runtime fixture {name:?} must be rejected");
@@ -3776,13 +3769,7 @@ mod tests {
 
         for replacement in [None, Some(Value::Null)] {
             let mut candidate = base.clone();
-            let entry = candidate
-                .as_object_mut()
-                .and_then(|object| object.get_mut("fixtures"))
-                .and_then(Value::as_array_mut)
-                .and_then(|fixtures| fixtures.first_mut())
-                .and_then(Value::as_object_mut)
-                .expect("fixture manifest entry");
+            let entry = first_manifest_entry(&mut candidate).expect("fixture manifest entry");
             if let Some(value) = replacement {
                 entry.insert("time_to_live_ms".to_owned(), value);
             } else {
@@ -3794,11 +3781,7 @@ mod tests {
         }
 
         let mut zero = base;
-        zero.as_object_mut()
-            .and_then(|object| object.get_mut("fixtures"))
-            .and_then(Value::as_array_mut)
-            .and_then(|fixtures| fixtures.first_mut())
-            .and_then(Value::as_object_mut)
+        first_manifest_entry(&mut zero)
             .expect("fixture manifest entry")
             .insert("time_to_live_ms".to_owned(), Value::from(0_u64));
         let zero_manifest: Manifest = json::from_value(zero).expect("zero is structurally numeric");

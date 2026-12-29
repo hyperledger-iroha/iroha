@@ -1,0 +1,13 @@
+
+seiyaku Callee {
+  state int counter;
+
+  hajimari() {
+    counter = 0;
+  }
+
+  kotoage fn quote(quantity amount_in, quantity min_out) -> int authorize("AssetOps") {
+    counter = 9;
+    return 1;
+  }
+}

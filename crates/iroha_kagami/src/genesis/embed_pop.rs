@@ -182,6 +182,23 @@ mod tests {
             .expect("embed-pop fixture key generation should succeed")
     }
 
+    fn embed_pop_args(
+        input: &NamedTempFile,
+        output: &NamedTempFile,
+        peer_pops: Vec<String>,
+    ) -> Args {
+        Args {
+            manifest: input.path().to_path_buf(),
+            out: output.path().to_path_buf(),
+            peer_pops,
+        }
+    }
+
+    fn run_args(args: Args) -> Outcome {
+        let mut sink = BufWriter::new(Vec::<u8>::new());
+        args.run(&mut sink)
+    }
+
     #[test]
     fn embed_pop_fixture_key_generation_preserves_default_algorithm() {
         assert_eq!(
@@ -203,21 +220,19 @@ mod tests {
         let input = NamedTempFile::new().expect("create manifest tmp file");
         let output = NamedTempFile::new().expect("create output tmp file");
         fs::write(input.path(), manifest).expect("write manifest");
-
-        let args = Args {
-            manifest: input.path().to_path_buf(),
-            out: output.path().to_path_buf(),
-            peer_pops: Vec::new(),
-        };
-
-        let mut sink = BufWriter::new(Vec::<u8>::new());
-        let err = args
-            .run(&mut sink)
-            .expect_err("should reject non-object tx");
+        let args = embed_pop_args(&input, &output, Vec::new());
+        let err = run_args(args).expect_err("should reject non-object tx");
         assert!(
             err.to_string().contains("transaction at index 0"),
             "unexpected error: {err}"
         );
+    }
+
+    fn temp_manifest_files(manifest: &str) -> (NamedTempFile, NamedTempFile) {
+        let input = NamedTempFile::new().expect("create manifest tmp file");
+        let output = NamedTempFile::new().expect("create output tmp file");
+        fs::write(input.path(), manifest).expect("write manifest");
+        (input, output)
     }
 
     #[test]
@@ -231,20 +246,9 @@ mod tests {
             ]
         }"#;
 
-        let input = NamedTempFile::new().expect("create manifest tmp file");
-        let output = NamedTempFile::new().expect("create output tmp file");
-        fs::write(input.path(), manifest).expect("write manifest");
-
-        let args = Args {
-            manifest: input.path().to_path_buf(),
-            out: output.path().to_path_buf(),
-            peer_pops: Vec::new(),
-        };
-
-        let mut sink = BufWriter::new(Vec::<u8>::new());
-        let err = args
-            .run(&mut sink)
-            .expect_err("missing consensus_mode should fail");
+        let (input, output) = temp_manifest_files(manifest);
+        let args = embed_pop_args(&input, &output, Vec::new());
+        let err = run_args(args).expect_err("missing consensus_mode should fail");
         assert!(
             err.to_string().contains("consensus_mode"),
             "unexpected error: {err}"
@@ -267,18 +271,9 @@ mod tests {
         }}"#
         );
 
-        let input = NamedTempFile::new().expect("create manifest tmp file");
-        let output = NamedTempFile::new().expect("create output tmp file");
-        fs::write(input.path(), manifest).expect("write manifest");
-
-        let args = Args {
-            manifest: input.path().to_path_buf(),
-            out: output.path().to_path_buf(),
-            peer_pops: vec![format!("{pk}=00")],
-        };
-
-        let mut sink = BufWriter::new(Vec::<u8>::new());
-        args.run(&mut sink).expect("embed pop should succeed");
+        let (input, output) = temp_manifest_files(&manifest);
+        let args = embed_pop_args(&input, &output, vec![format!("{pk}=00")]);
+        run_args(args).expect("embed pop should succeed");
 
         let out_json: norito::json::Value =
             norito::json::from_str(&fs::read_to_string(output.path()).expect("read output"))
@@ -315,20 +310,9 @@ mod tests {
         }}"#
         );
 
-        let input = NamedTempFile::new().expect("create manifest tmp file");
-        let output = NamedTempFile::new().expect("create output tmp file");
-        fs::write(input.path(), manifest).expect("write manifest");
-
-        let args = Args {
-            manifest: input.path().to_path_buf(),
-            out: output.path().to_path_buf(),
-            peer_pops: vec![format!("{pk}=00")],
-        };
-
-        let mut sink = BufWriter::new(Vec::<u8>::new());
-        let err = args
-            .run(&mut sink)
-            .expect_err("non-canonical topology should fail");
+        let (input, output) = temp_manifest_files(&manifest);
+        let args = embed_pop_args(&input, &output, vec![format!("{pk}=00")]);
+        let err = run_args(args).expect_err("non-canonical topology should fail");
         assert!(
             err.to_string()
                 .contains("topology entry `peer` must be a public-key string"),
@@ -352,20 +336,13 @@ mod tests {
         }}"#
         );
 
-        let input = NamedTempFile::new().expect("create manifest tmp file");
-        let output = NamedTempFile::new().expect("create output tmp file");
-        fs::write(input.path(), manifest).expect("write manifest");
-
-        let args = Args {
-            manifest: input.path().to_path_buf(),
-            out: output.path().to_path_buf(),
-            peer_pops: vec![format!("{pk}=00"), format!("{pk}=01")],
-        };
-
-        let mut sink = BufWriter::new(Vec::<u8>::new());
-        let err = args
-            .run(&mut sink)
-            .expect_err("duplicate peer pops should fail");
+        let (input, output) = temp_manifest_files(&manifest);
+        let args = embed_pop_args(
+            &input,
+            &output,
+            vec![format!("{pk}=00"), format!("{pk}=01")],
+        );
+        let err = run_args(args).expect_err("duplicate peer pops should fail");
         assert!(
             err.to_string().contains("duplicate --peer-pop"),
             "unexpected error: {err}"
@@ -390,20 +367,13 @@ mod tests {
         }}"#
         );
 
-        let input = NamedTempFile::new().expect("create manifest tmp file");
-        let output = NamedTempFile::new().expect("create output tmp file");
-        fs::write(input.path(), manifest).expect("write manifest");
-
-        let args = Args {
-            manifest: input.path().to_path_buf(),
-            out: output.path().to_path_buf(),
-            peer_pops: vec![format!("{pk_a}=00"), format!("{pk_b}=01")],
-        };
-
-        let mut sink = BufWriter::new(Vec::<u8>::new());
-        let err = args
-            .run(&mut sink)
-            .expect_err("unused peer pops should fail");
+        let (input, output) = temp_manifest_files(&manifest);
+        let args = embed_pop_args(
+            &input,
+            &output,
+            vec![format!("{pk_a}=00"), format!("{pk_b}=01")],
+        );
+        let err = run_args(args).expect_err("unused peer pops should fail");
         assert!(
             err.to_string()
                 .contains("peer-pop entries provided for peers not present in topology"),

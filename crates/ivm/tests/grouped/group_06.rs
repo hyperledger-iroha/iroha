@@ -2,6 +2,15 @@
 
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 
+#[path = "../common.rs"]
+mod common;
+#[cfg(feature = "ivm_zk_tests")]
+#[path = "../poseidon_test_common.rs"]
+mod poseidon_test_common;
+#[cfg(target_os = "macos")]
+#[path = "../sha256_test_common.rs"]
+mod sha256_test_common;
+
 #[path = "../kotodama_documentation_examples.rs"]
 mod kotodama_documentation_examples;
 #[path = "../metal_fallback.rs"]

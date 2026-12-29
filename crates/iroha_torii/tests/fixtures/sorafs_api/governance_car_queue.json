@@ -1,0 +1,79 @@
+{
+  "schema": "sorafs.governance_dag.local_car_queue.v1",
+  "source": "filesystem",
+  "root": "__GOVERNANCE_ROOT__",
+  "generated_at": 1800000600,
+  "segment_count": 2,
+  "assembled_count": 2,
+  "pending_count": 0,
+  "by_encoded_blake3": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": [
+      0
+    ],
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": [
+      1
+    ]
+  },
+  "by_payload_kind": {
+    "repair_audit": [
+      0
+    ],
+    "reputation_snapshot": [
+      1
+    ]
+  },
+  "segments": [
+    {
+      "schema": "sorafs.governance_dag.local_car_segment.v1",
+      "queue_position": 0,
+      "status": "assembled",
+      "source": "filesystem",
+      "source_publish_index_position": 0,
+      "payload_kind": "repair_audit",
+      "encoded_path": "repairs/audit/00000000000000000001.to",
+      "json_path": "repairs/audit/00000000000000000001.json",
+      "encoded_blake3": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "encoded_len": 128,
+      "car_path": "car-segments/00000000000000000000_repair_audit_aaaaaaaaaaaaaaaa.car",
+      "plan_path": "car-segments/00000000000000000000_repair_audit_aaaaaaaaaaaaaaaa.plan.json",
+      "manifest_path": "car-segments/00000000000000000000_repair_audit_aaaaaaaaaaaaaaaa.json",
+      "car_size": 2048,
+      "car_archive_blake3": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "car_payload_blake3": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "car_cid_hex": "010101010101010101010101010101010101010101010101010101010101010101010101",
+      "root_cids_hex": [
+        "020202020202020202020202020202020202020202020202020202020202020202020202"
+      ],
+      "dag_codec": 113,
+      "chunk_count": 3,
+      "payload_bytes": 512,
+      "assembled_at_unix": 1800000500
+    },
+    {
+      "schema": "sorafs.governance_dag.local_car_segment.v1",
+      "queue_position": 1,
+      "status": "assembled",
+      "source": "filesystem",
+      "source_publish_index_position": 1,
+      "payload_kind": "reputation_snapshot",
+      "encoded_path": "reputation/snapshots/snapshot-a.to",
+      "json_path": "reputation/snapshots/snapshot-a.json",
+      "encoded_blake3": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "encoded_len": 256,
+      "car_path": "car-segments/00000000000000000000_repair_audit_aaaaaaaaaaaaaaaa.car",
+      "plan_path": "car-segments/00000000000000000000_repair_audit_aaaaaaaaaaaaaaaa.plan.json",
+      "manifest_path": "car-segments/00000000000000000000_repair_audit_aaaaaaaaaaaaaaaa.json",
+      "car_size": 2048,
+      "car_archive_blake3": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "car_payload_blake3": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "car_cid_hex": "010101010101010101010101010101010101010101010101010101010101010101010101",
+      "root_cids_hex": [
+        "020202020202020202020202020202020202020202020202020202020202020202020202"
+      ],
+      "dag_codec": 113,
+      "chunk_count": 3,
+      "payload_bytes": 512,
+      "assembled_at_unix": 1800000500
+    }
+  ]
+}

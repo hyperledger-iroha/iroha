@@ -11,7 +11,7 @@ use ivm_abi::{
     metadata::{LiteralKindV1, ProgramMetadata, decode_literal_descriptor},
     pointer_abi::{PointerType, validate_tlv_bytes},
 };
-use ivm_artifact_admission::{verify_contract_artifact, verify_contract_artifact_json};
+use ivm_artifact_admission::verify_contract_artifact;
 
 const CURRENT_FIXTURE: &str =
     include_str!("../../../javascript/iroha_js/test/fixtures/current_rust_contract_artifact.json");
@@ -188,10 +188,6 @@ fn assert_shared_admission_rejects_semantic_literal(
     let error = verify_contract_artifact(artifact)
         .expect_err("semantically malformed numeric literal must fail shared admission");
     assert_eq!(error.to_string(), SEMANTIC_LITERAL_ERROR);
-    assert_eq!(
-        verify_contract_artifact_json(artifact),
-        format!("{{\"ok\":false,\"error\":\"{SEMANTIC_LITERAL_ERROR}\"}}")
-    );
 }
 
 #[test]
@@ -213,8 +209,6 @@ fn exact_current_compiler_artifact_is_admitted() {
         hex::encode(verified.abi_hash.as_ref()),
         fixture.abi_hash_hex
     );
-    let json = verify_contract_artifact_json(&fixture.artifact);
-    assert!(json.starts_with("{\"ok\":true,"), "{json}");
 }
 
 #[test]
@@ -227,8 +221,6 @@ fn host_private_system_syscall_is_rejected() {
     let error = verify_contract_artifact(&mutated)
         .expect_err("host-private SYSTEM syscall must fail shared admission");
     assert!(error.to_string().contains("disallowed syscall 0xfe0000"));
-    let json = verify_contract_artifact_json(&mutated);
-    assert!(json.starts_with("{\"ok\":false,"), "{json}");
 }
 
 #[test]

@@ -54,6 +54,9 @@ mod json_from_value_fast;
 mod json_golden;
 #[path = "../json_golden_loader.rs"]
 mod json_golden_loader;
+#[cfg(feature = "json")]
+#[path = "../json_item_test_common.rs"]
+mod json_item_test_common;
 #[path = "../json_key_hash.rs"]
 mod json_key_hash;
 #[path = "../json_key_parse.rs"]

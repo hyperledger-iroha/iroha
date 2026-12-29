@@ -6,13 +6,7 @@
             let (mut runtime, context, keys) =
                 authenticated_network_runtime(&directory, RuntimeQueueConfig::new(8, 1, 1));
             let manifest = runtime_manifest(&context, 0xD7);
-            let durable = DurableBodyReceipt::for_test(
-                context.id(),
-                manifest.round,
-                manifest.subject,
-                HashOf::new(&manifest),
-            );
-            let validated = ValidatedBodyReceipt::for_test(durable);
+            let (_, validated) = body_receipts(&context, &manifest);
             let signed_vote = signed_runtime_vote(
                 &keys,
                 manifest.round,
@@ -178,13 +172,7 @@
             let (mut stale_runtime, stale_context, stale_keys) =
                 authenticated_network_runtime(&stale_directory, RuntimeQueueConfig::new(8, 1, 1));
             let stale_manifest = runtime_manifest(&stale_context, 0xD9);
-            let stale_durable = DurableBodyReceipt::for_test(
-                stale_context.id(),
-                stale_manifest.round,
-                stale_manifest.subject,
-                HashOf::new(&stale_manifest),
-            );
-            let stale_validated = ValidatedBodyReceipt::for_test(stale_durable);
+            let (_, stale_validated) = body_receipts(&stale_context, &stale_manifest);
             let stale_message = signed_runtime_vote(
                 &stale_keys,
                 stale_manifest.round,
@@ -435,21 +423,7 @@
             .arm_live_clocks(now)
             .expect("arm the production runtime before dispatch");
 
-        let timeout = runtime
-            .driver
-            .timeout_elapsed(owner_tag)
-            .expect("open a signer fence before CommitQC dispatch");
-        assert!(
-            matches!(
-                timeout.effects(),
-                [AdapterEffect::Sign {
-                    request: SignRequest::TimeoutVote(_),
-                    ..
-                }]
-            ),
-            "unexpected timeout effects: {:?}",
-            timeout.effects()
-        );
+        let _ = install_timeout_signing_fence_for_test(&mut runtime, owner_tag);
         runtime
             .enqueue_network_with_ingress_ownership(
                 exact_message.clone(),
@@ -667,18 +641,7 @@
             .arm_live_clocks(now)
             .expect("arm runtime before authenticated ingress");
         let round_tag = runtime.round_tag();
-        let timeout_effects = runtime
-            .driver
-            .timeout_elapsed(round_tag)
-            .expect("install a local signing fence")
-            .into_effects();
-        assert!(matches!(
-            timeout_effects.as_slice(),
-            [AdapterEffect::Sign {
-                request: SignRequest::TimeoutVote(_),
-                ..
-            }]
-        ));
+        let _ = install_timeout_signing_fence_for_test(&mut runtime, round_tag);
 
         let message =
             wire::ConsensusMessageV2::new(wire::ConsensusMessageV2Payload::TimeoutCertificate(

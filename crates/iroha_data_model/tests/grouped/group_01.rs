@@ -36,8 +36,6 @@ mod consensus_state_roundtrip;
 mod da_ingest_roundtrip;
 #[path = "../data_model.rs"]
 mod data_model;
-#[path = "../dump_wallet_flow_hex.rs"]
-mod dump_wallet_flow_hex;
 #[path = "../find_roles_by_account_id.rs"]
 mod find_roles_by_account_id;
 #[path = "../id_json.rs"]

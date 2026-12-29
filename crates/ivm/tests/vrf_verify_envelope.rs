@@ -2,7 +2,7 @@
 use group::prime::PrimeCurveAffine;
 use ivm::{self, IVM, IVMHost, Memory, PointerType};
 
-mod common;
+use crate::common;
 
 fn build_tlv(ty: PointerType, payload: &[u8]) -> Vec<u8> {
     let payload = common::payload_for_type(ty, payload);

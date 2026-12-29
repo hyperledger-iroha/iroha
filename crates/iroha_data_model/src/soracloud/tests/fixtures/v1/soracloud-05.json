@@ -1,0 +1,66 @@
+{
+          "schema_version": 1,
+          "runtime": {
+            "runtime": "Inrou",
+            "value": null
+          },
+          "bundle_hash": "hash:6F1EB280D8121258AE08C4FCDB5995500A2A0CC36785E5A680F3DFC534F70D2D#FEA9",
+          "bundle_path": "/bundles/ton-indexer.inrou",
+          "entrypoint": "/app/bin/launch-ton-indexer.sh",
+          "args": [],
+          "env": {
+            "RUST_LOG": "info"
+          },
+          "inrou": {
+            "schema_version": 1,
+            "guest_os": {
+              "guest_os": "DebianSlim",
+              "value": null
+            },
+            "guest_images": {
+              "x86_64": {
+                "kernel_image_path": "/inrou/x86_64/vmlinux",
+                "rootfs_image_path": "/inrou/x86_64/rootfs.ext4",
+                "initrd_image_path": null
+              },
+              "aarch64": {
+                "kernel_image_path": "/inrou/aarch64/vmlinux",
+                "rootfs_image_path": "/inrou/aarch64/rootfs.ext4",
+                "initrd_image_path": null
+              }
+            },
+            "bootstrap_user_data_path": null,
+            "ssh_authorized_keys": [
+              "ssh-ed25519 CHANGE_ME ton-indexer-taira"
+            ]
+          },
+          "required_config_names": [],
+          "required_secret_names": [],
+          "config_exports": [],
+          "capabilities": {
+            "network": {
+              "mode": "Allowlist",
+              "value": [
+                {
+                  "host": "taira.sora.org",
+                  "ports": [443]
+                }
+              ]
+            },
+            "allow_wallet_signing": false,
+            "allow_state_writes": false,
+            "allow_model_inference": false,
+            "allow_model_training": false
+          },
+          "resources": {
+            "cpu_millis": 2000,
+            "memory_bytes": 4294967296,
+            "ephemeral_storage_bytes": 8589934592,
+            "max_open_files": 4096,
+            "max_tasks": 512
+          },
+          "lifecycle": {
+            "start_grace_secs": 60,
+            "stop_grace_secs": 30,
+            "healthcheck_path": "/api/indexer/v1/health"
+          }

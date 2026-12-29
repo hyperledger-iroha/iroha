@@ -1,0 +1,9 @@
+{{
+            "backend": "halo2/ipa",
+            "envelope_bytes": "AAE=",
+            "root_hint": "{root_hint}",
+            "owner": null,
+            "nullifier": "{nullifier}",
+            "amount": null,
+            "duration_blocks": null,
+            "direction": null

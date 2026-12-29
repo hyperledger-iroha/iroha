@@ -488,8 +488,10 @@ fn sanitize_label(input: &str) -> String {
 fn compact_timestamp_format() -> &'static [FormatItem<'static>] {
     static FORMAT: once_cell::sync::Lazy<Vec<FormatItem<'static>>> =
         once_cell::sync::Lazy::new(|| {
-            time::format_description::parse("[year][month][day]T[hour][minute][second]Z")
-                .expect("valid timestamp format")
+            time::format_description::parse_borrowed::<1>(
+                "[year][month][day]T[hour][minute][second]Z",
+            )
+            .expect("valid timestamp format")
         });
     &FORMAT
 }

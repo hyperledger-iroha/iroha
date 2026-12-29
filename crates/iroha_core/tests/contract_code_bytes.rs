@@ -7,7 +7,13 @@ use iroha_core::{
     state::{State, World, WorldReadOnly},
 };
 use iroha_crypto::KeyPair;
-use iroha_data_model::isi::error::{InstructionExecutionError, InvalidParameterError};
+use iroha_data_model::{
+    account::{Account, AccountId},
+    asset::AssetDefinition,
+    block::BlockHeader,
+    domain::{Domain, DomainId},
+    isi::error::{InstructionExecutionError, InvalidParameterError},
+};
 use mv::storage::StorageReadOnly;
 
 fn assert_smart_contract_error(error: &InstructionExecutionError, expected_message: &str) {
@@ -87,6 +93,30 @@ fn checked_random_contract_code_keypair() -> KeyPair {
     KeyPair::try_random().expect("generate checked contract code keypair")
 }
 
+fn contract_code_state() -> (State, AccountId) {
+    let kura = Kura::blank_kura_for_testing();
+    let query = LiveQueryStore::start_test();
+    let auth = AccountId::of(checked_random_contract_code_keypair().into_parts().0);
+    let domain_id = DomainId::try_new("wonderland", "universal").unwrap();
+    let world = World::with(
+        [Domain::new(domain_id).build(&auth)],
+        [Account::new(auth.clone()).build(&auth)],
+        std::iter::empty::<AssetDefinition>(),
+    );
+    (State::new_for_testing(world, kura, query), auth)
+}
+
+fn test_block_header(height: u64) -> BlockHeader {
+    BlockHeader::new(
+        std::num::NonZeroU64::new(height).expect("nonzero test block height"),
+        None,
+        None,
+        None,
+        0,
+        0,
+    )
+}
+
 #[test]
 fn contract_code_fixture_uses_checked_randomness() {
     let _key_pair = checked_random_contract_code_keypair();
@@ -97,26 +127,8 @@ fn register_contract_code_bytes_stores_and_idempotent() {
     use iroha_core::smartcontracts::Execute;
     use iroha_data_model::{isi::smart_contract_code::RegisterSmartContractBytes, prelude::*};
 
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let kp = checked_random_contract_code_keypair();
-    let (pubkey, _) = kp.clone().into_parts();
-    let dom: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-    let auth = AccountId::of(pubkey);
-    let domain = Domain::new(dom.clone()).build(&auth);
-    let account = Account::new(auth.clone()).build(&auth);
-    let world = World::with([domain], [account], std::iter::empty::<AssetDefinition>());
-    let state = State::new_for_testing(world, kura, query);
-
-    let header = iroha_data_model::block::BlockHeader::new(
-        nonzero_ext::nonzero!(1_u64),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block = state.block(header);
+    let (state, auth) = contract_code_state();
+    let mut block = state.block(test_block_header(1));
     let mut stx = block.transaction();
     let permission: Permission =
         iroha_executor_data_model::permission::smart_contract::CanRegisterSmartContractCode.into();
@@ -143,14 +155,7 @@ fn register_contract_code_bytes_stores_and_idempotent() {
     block.commit().expect("commit initial block");
 
     // Idempotent re-register
-    let mut block2 = state.block(iroha_data_model::block::BlockHeader::new(
-        nonzero_ext::nonzero!(2_u64),
-        None,
-        None,
-        None,
-        0,
-        0,
-    ));
+    let mut block2 = state.block(test_block_header(2));
     let mut stx2 = block2.transaction();
     RegisterSmartContractBytes {
         code_hash,
@@ -169,26 +174,8 @@ fn register_contract_code_bytes_respects_size_cap() {
         prelude::*,
     };
 
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let kp = checked_random_contract_code_keypair();
-    let (pubkey, _) = kp.clone().into_parts();
-    let dom: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-    let auth = AccountId::of(pubkey);
-    let domain = Domain::new(dom.clone()).build(&auth);
-    let account = Account::new(auth.clone()).build(&auth);
-    let world = World::with([domain], [account], std::iter::empty::<AssetDefinition>());
-    let state = State::new_for_testing(world, kura, query);
-
-    let header = iroha_data_model::block::BlockHeader::new(
-        nonzero_ext::nonzero!(1_u64),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block = state.block(header);
+    let (state, auth) = contract_code_state();
+    let mut block = state.block(test_block_header(1));
     let mut stx = block.transaction();
     let permission: Permission =
         iroha_executor_data_model::permission::smart_contract::CanRegisterSmartContractCode.into();
@@ -230,27 +217,8 @@ fn native_contract_upload_accepts_out_of_order_chunks_and_cleans_up_on_finalize(
         prelude::*,
     };
 
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let kp = checked_random_contract_code_keypair();
-    let (pubkey, _) = kp.into_parts();
-    let auth = AccountId::of(pubkey);
-    let domain_id = DomainId::try_new("wonderland", "universal").unwrap();
-    let world = World::with(
-        [Domain::new(domain_id).build(&auth)],
-        [Account::new(auth.clone()).build(&auth)],
-        std::iter::empty::<AssetDefinition>(),
-    );
-    let state = State::new_for_testing(world, kura, query);
-    let header = iroha_data_model::block::BlockHeader::new(
-        nonzero_ext::nonzero!(1_u64),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block = state.block(header);
+    let (state, auth) = contract_code_state();
+    let mut block = state.block(test_block_header(1));
     let mut stx = block.transaction();
     let permission: Permission =
         iroha_executor_data_model::permission::smart_contract::CanRegisterSmartContractCode.into();
@@ -374,27 +342,8 @@ fn native_contract_upload_enforces_shape_quota_and_owner_cancellation() {
         prelude::*,
     };
 
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let kp = checked_random_contract_code_keypair();
-    let (pubkey, _) = kp.into_parts();
-    let auth = AccountId::of(pubkey);
-    let domain_id = DomainId::try_new("wonderland", "universal").unwrap();
-    let world = World::with(
-        [Domain::new(domain_id).build(&auth)],
-        [Account::new(auth.clone()).build(&auth)],
-        std::iter::empty::<AssetDefinition>(),
-    );
-    let state = State::new_for_testing(world, kura, query);
-    let header = iroha_data_model::block::BlockHeader::new(
-        nonzero_ext::nonzero!(1_u64),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block = state.block(header);
+    let (state, auth) = contract_code_state();
+    let mut block = state.block(test_block_header(1));
     let mut stx = block.transaction();
     let permission: Permission =
         iroha_executor_data_model::permission::smart_contract::CanRegisterSmartContractCode.into();
@@ -560,27 +509,8 @@ fn native_contract_upload_authorizes_deploy_steps_but_not_owner_cleanup() {
         prelude::*,
     };
 
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let kp = checked_random_contract_code_keypair();
-    let (pubkey, _) = kp.into_parts();
-    let auth = AccountId::of(pubkey);
-    let domain_id = DomainId::try_new("wonderland", "universal").unwrap();
-    let world = World::with(
-        [Domain::new(domain_id).build(&auth)],
-        [Account::new(auth.clone()).build(&auth)],
-        std::iter::empty::<AssetDefinition>(),
-    );
-    let state = State::new_for_testing(world, kura, query);
-    let header = iroha_data_model::block::BlockHeader::new(
-        nonzero_ext::nonzero!(1_u64),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block = state.block(header);
+    let (state, auth) = contract_code_state();
+    let mut block = state.block(test_block_header(1));
     let mut stx = block.transaction();
     let permission: Permission =
         iroha_executor_data_model::permission::smart_contract::CanRegisterSmartContractCode.into();
@@ -653,27 +583,8 @@ fn native_finalize_cleans_staging_when_atomic_registration_wins_the_race() {
         prelude::*,
     };
 
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let kp = checked_random_contract_code_keypair();
-    let (pubkey, _) = kp.into_parts();
-    let auth = AccountId::of(pubkey);
-    let domain_id = DomainId::try_new("wonderland", "universal").unwrap();
-    let world = World::with(
-        [Domain::new(domain_id).build(&auth)],
-        [Account::new(auth.clone()).build(&auth)],
-        std::iter::empty::<AssetDefinition>(),
-    );
-    let state = State::new_for_testing(world, kura, query);
-    let header = iroha_data_model::block::BlockHeader::new(
-        nonzero_ext::nonzero!(1_u64),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block = state.block(header);
+    let (state, auth) = contract_code_state();
+    let mut block = state.block(test_block_header(1));
     let mut stx = block.transaction();
     let permission: Permission =
         iroha_executor_data_model::permission::smart_contract::CanRegisterSmartContractCode.into();
@@ -836,27 +747,8 @@ fn failed_native_finalization_and_rejected_cap_updates_retain_staging() {
         prelude::*,
     };
 
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let kp = checked_random_contract_code_keypair();
-    let (pubkey, _) = kp.into_parts();
-    let auth = AccountId::of(pubkey);
-    let domain_id = DomainId::try_new("wonderland", "universal").unwrap();
-    let world = World::with(
-        [Domain::new(domain_id).build(&auth)],
-        [Account::new(auth.clone()).build(&auth)],
-        std::iter::empty::<AssetDefinition>(),
-    );
-    let state = State::new_for_testing(world, kura, query);
-    let header = iroha_data_model::block::BlockHeader::new(
-        nonzero_ext::nonzero!(1_u64),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let mut block = state.block(header);
+    let (state, auth) = contract_code_state();
+    let mut block = state.block(test_block_header(1));
     let mut stx = block.transaction();
     let permission: Permission =
         iroha_executor_data_model::permission::smart_contract::CanRegisterSmartContractCode.into();

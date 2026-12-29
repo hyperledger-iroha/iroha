@@ -1642,6 +1642,40 @@ fn car_digest_matches_manifest_fixture() {
     );
 }
 
+const MALFORMED_ED25519_R_CASES: [(&str, [u8; 32]); 2] = [
+    (
+        "small-order",
+        [
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0,
+        ],
+    ),
+    (
+        "noncanonical",
+        [
+            0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0x7f,
+        ],
+    ),
+];
+
+fn signature_with_replaced_r(signature_hex: &str, replacement_r: [u8; 32]) -> String {
+    let mut signature_bytes = hex::decode(signature_hex).expect("signature hex decodes");
+    signature_bytes[..replacement_r.len()].copy_from_slice(&replacement_r);
+    hex::encode(signature_bytes)
+}
+
+fn council_signature_mut(envelope: &mut Value) -> &mut json::Map {
+    envelope
+        .get_mut("signatures")
+        .and_then(Value::as_array_mut)
+        .expect("signature array")
+        .first_mut()
+        .and_then(Value::as_object_mut)
+        .expect("signature entry")
+}
+
 #[test]
 fn council_envelope_signs_manifest_fixture() {
     let bundle = canonical_fixture_bundle();
@@ -1654,14 +1688,7 @@ fn council_envelope_signs_manifest_fixture() {
 
     let mut tampered: Value =
         norito::json::from_slice(&bundle.council_envelope).expect("envelope json");
-    let signatures = tampered
-        .get_mut("signatures")
-        .and_then(Value::as_array_mut)
-        .expect("signature array");
-    let signature = signatures
-        .first_mut()
-        .and_then(Value::as_object_mut)
-        .expect("signature entry");
+    let signature = council_signature_mut(&mut tampered);
     signature.insert("signature".into(), Value::from("00".repeat(64)));
     let tampered_bytes = norito::json::to_vec(&tampered).expect("tampered json");
     let err = verify_council_envelope(
@@ -1675,39 +1702,16 @@ fn council_envelope_signs_manifest_fixture() {
         "unexpected error: {err:?}"
     );
 
-    const SMALL_ORDER_R: [u8; 32] = [
-        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0,
-    ];
-    const NONCANONICAL_R: [u8; 32] = [
-        0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0x7f,
-    ];
-    for (label, replacement_r) in [
-        ("small-order", SMALL_ORDER_R),
-        ("noncanonical", NONCANONICAL_R),
-    ] {
+    for (label, replacement_r) in MALFORMED_ED25519_R_CASES {
         let mut malformed: Value =
             norito::json::from_slice(&bundle.council_envelope).expect("envelope json");
-        let signatures = malformed
-            .get_mut("signatures")
-            .and_then(Value::as_array_mut)
-            .expect("signature array");
-        let signature = signatures
-            .first_mut()
-            .and_then(Value::as_object_mut)
-            .expect("signature entry");
+        let signature = council_signature_mut(&mut malformed);
         let signature_hex = signature
             .get("signature")
             .and_then(Value::as_str)
             .expect("signature hex");
-        let mut signature_bytes = hex::decode(signature_hex).expect("signature hex decodes");
-        signature_bytes[..replacement_r.len()].copy_from_slice(&replacement_r);
-        signature.insert(
-            "signature".into(),
-            Value::from(hex::encode(signature_bytes)),
-        );
+        let malformed_signature = signature_with_replaced_r(signature_hex, replacement_r);
+        signature.insert("signature".into(), Value::from(malformed_signature));
         let malformed_bytes = norito::json::to_vec(&malformed).expect("malformed json");
         let err = match verify_council_envelope(
             &bundle.manifest,
@@ -1748,16 +1752,6 @@ fn council_envelope_signs_manifest_fixture() {
 
 #[test]
 fn attestation_envelope_rejects_malformed_ed25519_signature_r() {
-    const SMALL_ORDER_R: [u8; 32] = [
-        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0,
-    ];
-    const NONCANONICAL_R: [u8; 32] = [
-        0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0x7f,
-    ];
-
     let key_pair = fixture_council_keypair().expect("fixture signer");
     let signer = AccountAddress::from_account_id(&iroha_data_model::account::AccountId::new(
         key_pair.public_key().clone(),
@@ -1806,10 +1800,7 @@ fn attestation_envelope_rejects_malformed_ed25519_signature_r() {
     .expect("attestation signs");
     verify_attestation_envelope(&bundle.envelope_bytes).expect("valid attestation verifies");
 
-    for (label, replacement_r) in [
-        ("small-order", SMALL_ORDER_R),
-        ("noncanonical", NONCANONICAL_R),
-    ] {
+    for (label, replacement_r) in MALFORMED_ED25519_R_CASES {
         let mut envelope: Value =
             norito::json::from_slice(&bundle.envelope_bytes).expect("attestation json");
         let attestation = envelope
@@ -1821,12 +1812,8 @@ fn attestation_envelope_rejects_malformed_ed25519_signature_r() {
             .get("signature_hex")
             .and_then(Value::as_str)
             .expect("signature hex");
-        let mut signature_bytes = hex::decode(signature_hex).expect("signature hex decodes");
-        signature_bytes[..replacement_r.len()].copy_from_slice(&replacement_r);
-        attestation.insert(
-            "signature_hex".into(),
-            Value::from(hex::encode(signature_bytes)),
-        );
+        let malformed_signature = signature_with_replaced_r(signature_hex, replacement_r);
+        attestation.insert("signature_hex".into(), Value::from(malformed_signature));
         let encoded = norito::json::to_vec(&envelope).expect("encode malformed attestation");
         let err = match verify_attestation_envelope(&encoded) {
             Ok(_) => panic!("{label} attestation signature R must fail admission"),
@@ -1842,7 +1829,7 @@ fn attestation_envelope_rejects_malformed_ed25519_signature_r() {
 
 #[test]
 fn sorafs_gateway_head_metadata_matches_manifest() {
-    let client = SuccessGatewayClient::new();
+    let client = FixtureGatewayClient::new(FixtureGatewayMode::Success);
     let head = client
         .head_manifest()
         .expect("HEAD metadata must be available");
@@ -1890,18 +1877,6 @@ struct HeadResponse {
     content_type: String,
     /// Canonical chunker handle associated with the manifest.
     chunker_handle: String,
-}
-
-trait GatewayHttpClient {
-    fn fetch_manifest(&self) -> Result<ManifestV1, GatewayError>;
-    fn stream_car(&self) -> Result<Vec<u8>, GatewayError>;
-    fn stream_range(&self, range: ByteRange) -> Result<Vec<u8>, GatewayError>;
-    fn stream_ranges(&self, ranges: &[ByteRange]) -> Result<MultipartRangeResponse, GatewayError>;
-    #[allow(dead_code)]
-    fn head_manifest(&self) -> Result<HeadResponse, GatewayError>;
-    fn ensure_required_headers(&self) -> Result<(), GatewayError> {
-        Ok(())
-    }
 }
 
 #[derive(Debug)]
@@ -1978,10 +1953,6 @@ impl From<CarVerifyError> for GatewayError {
     }
 }
 
-struct SuccessGatewayClient {
-    bundle: FixtureBundle,
-}
-
 #[allow(dead_code)]
 fn success_head_response(bundle: &FixtureBundle) -> HeadResponse {
     let alias = bundle
@@ -1999,59 +1970,41 @@ fn success_head_response(bundle: &FixtureBundle) -> HeadResponse {
     }
 }
 
-impl SuccessGatewayClient {
-    fn new() -> Self {
-        Self {
-            bundle: fixture_bundle(),
-        }
-    }
+#[derive(Clone, Copy)]
+enum FixtureGatewayMode {
+    Success,
+    UnsupportedChunker,
+    Downgrade,
+    RejectMisalignedRanges,
+    CorruptedCar,
 }
 
-impl GatewayHttpClient for SuccessGatewayClient {
-    fn fetch_manifest(&self) -> Result<ManifestV1, GatewayError> {
-        Ok(self.bundle.manifest.clone())
-    }
-
-    fn stream_car(&self) -> Result<Vec<u8>, GatewayError> {
-        Ok(self.bundle.car_bytes.clone())
-    }
-
-    fn stream_range(&self, range: ByteRange) -> Result<Vec<u8>, GatewayError> {
-        build_range_car_bytes(&self.bundle, range)
-    }
-
-    fn stream_ranges(&self, ranges: &[ByteRange]) -> Result<MultipartRangeResponse, GatewayError> {
-        let mut segments = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            segments.push(build_range_car_bytes(&self.bundle, *range)?);
-        }
-        Ok(build_multipart_response(
-            ranges,
-            &segments,
-            self.bundle.payload.len() as u64,
-        ))
-    }
-
-    fn head_manifest(&self) -> Result<HeadResponse, GatewayError> {
-        Ok(success_head_response(&self.bundle))
-    }
-}
-
-struct UnsupportedChunkerGatewayClient {
+struct FixtureGatewayClient {
     bundle: FixtureBundle,
+    mode: FixtureGatewayMode,
 }
 
-impl UnsupportedChunkerGatewayClient {
-    fn new() -> Self {
+impl FixtureGatewayClient {
+    fn new(mode: FixtureGatewayMode) -> Self {
         let mut bundle = fixture_bundle();
-        bundle.manifest.chunking.namespace = "unsupported".to_string();
-        bundle.manifest.chunking.name = "sf9".to_string();
-        bundle.manifest.chunking.aliases = vec!["unsupported.sf9@1.0.0".to_string()];
-        Self { bundle }
+        match mode {
+            FixtureGatewayMode::UnsupportedChunker => {
+                bundle.manifest.chunking.namespace = "unsupported".to_string();
+                bundle.manifest.chunking.name = "sf9".to_string();
+                bundle.manifest.chunking.aliases = vec!["unsupported.sf9@1.0.0".to_string()];
+            }
+            FixtureGatewayMode::CorruptedCar => {
+                if let Some(byte) = bundle.car_bytes.first_mut() {
+                    *byte ^= 0xFF;
+                }
+            }
+            FixtureGatewayMode::Success
+            | FixtureGatewayMode::Downgrade
+            | FixtureGatewayMode::RejectMisalignedRanges => {}
+        }
+        Self { bundle, mode }
     }
-}
 
-impl GatewayHttpClient for UnsupportedChunkerGatewayClient {
     fn fetch_manifest(&self) -> Result<ManifestV1, GatewayError> {
         Ok(self.bundle.manifest.clone())
     }
@@ -2061,141 +2014,15 @@ impl GatewayHttpClient for UnsupportedChunkerGatewayClient {
     }
 
     fn stream_range(&self, range: ByteRange) -> Result<Vec<u8>, GatewayError> {
-        build_range_car_bytes(&self.bundle, range)
-    }
-
-    fn stream_ranges(&self, ranges: &[ByteRange]) -> Result<MultipartRangeResponse, GatewayError> {
-        let mut segments = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            segments.push(build_range_car_bytes(&self.bundle, *range)?);
-        }
-        Ok(build_multipart_response(
-            ranges,
-            &segments,
-            self.bundle.payload.len() as u64,
-        ))
-    }
-
-    fn head_manifest(&self) -> Result<HeadResponse, GatewayError> {
-        Ok(success_head_response(&self.bundle))
-    }
-}
-
-struct DowngradeGatewayClient {
-    inner: SuccessGatewayClient,
-}
-
-impl DowngradeGatewayClient {
-    fn new() -> Self {
-        Self {
-            inner: SuccessGatewayClient::new(),
-        }
-    }
-}
-
-impl GatewayHttpClient for DowngradeGatewayClient {
-    fn fetch_manifest(&self) -> Result<ManifestV1, GatewayError> {
-        self.inner.fetch_manifest()
-    }
-
-    fn stream_car(&self) -> Result<Vec<u8>, GatewayError> {
-        self.inner.stream_car()
-    }
-
-    fn stream_range(&self, range: ByteRange) -> Result<Vec<u8>, GatewayError> {
-        self.inner.stream_range(range)
-    }
-
-    fn stream_ranges(&self, ranges: &[ByteRange]) -> Result<MultipartRangeResponse, GatewayError> {
-        self.inner.stream_ranges(ranges)
-    }
-
-    fn head_manifest(&self) -> Result<HeadResponse, GatewayError> {
-        self.inner.head_manifest()
-    }
-
-    fn ensure_required_headers(&self) -> Result<(), GatewayError> {
-        Err(GatewayError::DowngradeAttempt)
-    }
-}
-
-struct MisalignedRangeGatewayClient {
-    bundle: FixtureBundle,
-}
-
-impl MisalignedRangeGatewayClient {
-    fn new() -> Self {
-        Self {
-            bundle: fixture_bundle(),
-        }
-    }
-}
-
-impl GatewayHttpClient for MisalignedRangeGatewayClient {
-    fn fetch_manifest(&self) -> Result<ManifestV1, GatewayError> {
-        Ok(self.bundle.manifest.clone())
-    }
-
-    fn stream_car(&self) -> Result<Vec<u8>, GatewayError> {
-        Ok(self.bundle.car_bytes.clone())
-    }
-
-    fn stream_range(&self, range: ByteRange) -> Result<Vec<u8>, GatewayError> {
-        if !is_range_aligned(range, &self.bundle.plan) {
-            return Err(GatewayError::RangeNotSatisfiable);
-        }
-        build_range_car_bytes(&self.bundle, range)
-    }
-
-    fn stream_ranges(&self, ranges: &[ByteRange]) -> Result<MultipartRangeResponse, GatewayError> {
-        if ranges
-            .iter()
-            .any(|range| !is_range_aligned(*range, &self.bundle.plan))
+        if matches!(self.mode, FixtureGatewayMode::RejectMisalignedRanges)
+            && !is_range_aligned(range, &self.bundle.plan)
         {
             return Err(GatewayError::RangeNotSatisfiable);
         }
-        let mut segments = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            segments.push(build_range_car_bytes(&self.bundle, *range)?);
-        }
-        Ok(build_multipart_response(
-            ranges,
-            &segments,
-            self.bundle.payload.len() as u64,
-        ))
-    }
-
-    fn head_manifest(&self) -> Result<HeadResponse, GatewayError> {
-        Ok(success_head_response(&self.bundle))
-    }
-}
-
-struct CorruptedCarGatewayClient {
-    bundle: FixtureBundle,
-}
-
-impl CorruptedCarGatewayClient {
-    fn new() -> Self {
-        let mut bundle = fixture_bundle();
-        if let Some(byte) = bundle.car_bytes.first_mut() {
-            *byte ^= 0xFF;
-        }
-        Self { bundle }
-    }
-}
-
-impl GatewayHttpClient for CorruptedCarGatewayClient {
-    fn fetch_manifest(&self) -> Result<ManifestV1, GatewayError> {
-        Ok(self.bundle.manifest.clone())
-    }
-
-    fn stream_car(&self) -> Result<Vec<u8>, GatewayError> {
-        Ok(self.bundle.car_bytes.clone())
-    }
-
-    fn stream_range(&self, range: ByteRange) -> Result<Vec<u8>, GatewayError> {
         let mut car = build_range_car_bytes(&self.bundle, range)?;
-        if let Some(byte) = car.last_mut() {
+        if matches!(self.mode, FixtureGatewayMode::CorruptedCar)
+            && let Some(byte) = car.last_mut()
+        {
             *byte ^= 0xFF;
         }
         Ok(car)
@@ -2204,11 +2031,7 @@ impl GatewayHttpClient for CorruptedCarGatewayClient {
     fn stream_ranges(&self, ranges: &[ByteRange]) -> Result<MultipartRangeResponse, GatewayError> {
         let mut segments = Vec::with_capacity(ranges.len());
         for range in ranges {
-            let mut car = build_range_car_bytes(&self.bundle, *range)?;
-            if let Some(byte) = car.last_mut() {
-                *byte ^= 0xFF;
-            }
-            segments.push(car);
+            segments.push(self.stream_range(*range)?);
         }
         Ok(build_multipart_response(
             ranges,
@@ -2219,6 +2042,14 @@ impl GatewayHttpClient for CorruptedCarGatewayClient {
 
     fn head_manifest(&self) -> Result<HeadResponse, GatewayError> {
         Ok(success_head_response(&self.bundle))
+    }
+
+    fn ensure_required_headers(&self) -> Result<(), GatewayError> {
+        if matches!(self.mode, FixtureGatewayMode::Downgrade) {
+            Err(GatewayError::DowngradeAttempt)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -2593,14 +2424,17 @@ fn car_writer_structural_failures_map_to_range_payload_mismatch() {
 }
 
 fn run_replay_scenario(id: &str, policy: &PinPolicyConstraints) -> GatewayResult {
+    use FixtureGatewayMode as Mode;
+
+    let gateway = FixtureGatewayClient::new;
     let outcome = match id {
-        "A1" => verify_full_replay(&SuccessGatewayClient::new(), policy),
-        "A2" => verify_aligned_range(&SuccessGatewayClient::new(), policy),
-        "A4" => verify_multi_range(&SuccessGatewayClient::new()),
-        "A3" => verify_misaligned_range(&MisalignedRangeGatewayClient::new()),
-        "B1" => verify_full_replay(&UnsupportedChunkerGatewayClient::new(), policy),
-        "B2" => verify_full_replay(&DowngradeGatewayClient::new(), policy),
-        "B4" => verify_full_replay(&CorruptedCarGatewayClient::new(), policy),
+        "A1" => verify_full_replay(&gateway(Mode::Success), policy),
+        "A2" => verify_aligned_range(&gateway(Mode::Success), policy),
+        "A4" => verify_multi_range(&gateway(Mode::Success)),
+        "A3" => verify_misaligned_range(&gateway(Mode::RejectMisalignedRanges)),
+        "B1" => verify_full_replay(&gateway(Mode::UnsupportedChunker), policy),
+        "B2" => verify_full_replay(&gateway(Mode::Downgrade), policy),
+        "B4" => verify_full_replay(&gateway(Mode::CorruptedCar), policy),
         "B5" => return GatewayResult::refusal(412),
         "B6" => return GatewayResult::refusal(429),
         "C1" | "C2" | "C3" | "C4" | "C5" | "C6" | "C7" => {
@@ -2635,8 +2469,8 @@ fn run_replay_scenario(id: &str, policy: &PinPolicyConstraints) -> GatewayResult
     }
 }
 
-fn verify_full_replay<C: GatewayHttpClient>(
-    client: &C,
+fn verify_full_replay(
+    client: &FixtureGatewayClient,
     policy: &PinPolicyConstraints,
 ) -> Result<(), GatewayError> {
     client.ensure_required_headers()?;
@@ -2650,8 +2484,8 @@ fn verify_full_replay<C: GatewayHttpClient>(
     Ok(())
 }
 
-fn verify_aligned_range<C: GatewayHttpClient>(
-    client: &C,
+fn verify_aligned_range(
+    client: &FixtureGatewayClient,
     _policy: &PinPolicyConstraints,
 ) -> Result<(), GatewayError> {
     client.ensure_required_headers()?;
@@ -2677,7 +2511,7 @@ fn verify_aligned_range<C: GatewayHttpClient>(
     Ok(())
 }
 
-fn verify_multi_range<C: GatewayHttpClient>(client: &C) -> Result<(), GatewayError> {
+fn verify_multi_range(client: &FixtureGatewayClient) -> Result<(), GatewayError> {
     client.ensure_required_headers()?;
     let bundle = canonical_fixture_bundle();
     let first_chunk = bundle
@@ -2730,7 +2564,7 @@ fn verify_multi_range<C: GatewayHttpClient>(client: &C) -> Result<(), GatewayErr
     Ok(())
 }
 
-fn verify_misaligned_range<C: GatewayHttpClient>(client: &C) -> Result<(), GatewayError> {
+fn verify_misaligned_range(client: &FixtureGatewayClient) -> Result<(), GatewayError> {
     client.ensure_required_headers()?;
     let bundle = canonical_fixture_bundle();
     let range = first_chunk_range(&bundle.plan).expect("fixture plan has chunks");

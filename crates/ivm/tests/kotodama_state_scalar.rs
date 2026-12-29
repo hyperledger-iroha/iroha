@@ -1,7 +1,7 @@
 //! Ensure scalar state loads from durable storage at function entry.
 
+use crate::common;
 use ivm::{CoreHost, IVM, kotodama::compiler::Compiler as KotodamaCompiler};
-mod common;
 
 #[test]
 fn kotodama_state_scalar_reads_durable() {

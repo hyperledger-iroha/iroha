@@ -1,0 +1,6 @@
+
+seiyaku Callee {
+  view fn value() -> int authorize("AssetOps") {
+    return 42;
+  }
+}

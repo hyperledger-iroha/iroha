@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+LOG_FILE="${MOCHI_TEST_CARGO_LOG:-}"
+if [ -n "$LOG_FILE" ]; then
+  printf '%s\n' "$*" >> "$LOG_FILE"
+fi
+TARGET="${CARGO_TARGET_DIR:-target}"
+/bin/mkdir -p "$TARGET/debug"
+case "$*" in
+  *"-p irohad"*)
+    BIN="$TARGET/debug/irohad"
+    ;;
+  *"-p iroha_kagami"*)
+    BIN="$TARGET/debug/kagami"
+    ;;
+  *"-p iroha_cli"*)
+    BIN="$TARGET/debug/iroha3"
+    ;;
+  *)
+    BIN="$TARGET/debug/unknown"
+    ;;
+esac
+/bin/cat > "$BIN" <<'EOF'
+#!/bin/sh
+if [ "$1" = "--version" ]; then
+  bin="${0##*/}"
+  echo "$bin iroha3"
+  exit 0
+fi
+exit 0
+EOF
+/bin/chmod 755 "$BIN"
+exit 0

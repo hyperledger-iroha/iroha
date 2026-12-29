@@ -2,12 +2,7 @@
 
 #[path = "fixtures/axt_golden.rs"]
 mod axt_golden;
-use iroha_data_model::nexus::{
-    AssetHandle, AxtBinding, AxtDescriptor, AxtHandleFragment, AxtPolicyBinding, AxtPolicyEntry,
-    AxtPolicySnapshot, AxtTouchFragment, AxtTouchSpec, AxtValidationError, DataSpaceId,
-    GroupBinding, HandleBudget, HandleSubject, LaneId, RemoteSpendIntent, SpendOp, TouchManifest,
-    validate_descriptor,
-};
+use iroha_data_model::nexus::*;
 use iroha_primitives::numeric::Quantity;
 use ivm::axt;
 

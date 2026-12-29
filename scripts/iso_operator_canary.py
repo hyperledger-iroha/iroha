@@ -2283,7 +2283,7 @@ def _redacted_command(argv: list[str]) -> list[str]:
 
 
 def _run_stage(stage: StagePlan, output_limit_bytes: int, stage_timeout_secs: float) -> StageResult:
-    started_at = dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat()
+    started_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
     (
         returncode,
         stdout,
@@ -2296,7 +2296,7 @@ def _run_stage(stage: StagePlan, output_limit_bytes: int, stage_timeout_secs: fl
         output_limit_bytes,
         stage_timeout_secs,
     )
-    finished_at = dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat()
+    finished_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
     return StageResult(
         name=stage.name,
         started_at=started_at,
@@ -2491,7 +2491,7 @@ def _canary_production_ok(
 
 
 def _skipped_verify_result(reason: str) -> StageResult:
-    timestamp = dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat()
+    timestamp = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
     return StageResult(
         name="verify",
         started_at=timestamp,
@@ -2680,7 +2680,7 @@ def run(args: argparse.Namespace) -> int:
     if args.summary_out is not None:
         _ensure_text_output_target(args.summary_out, display_label="summary_out")
 
-    started_at = dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat()
+    started_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
     if args.plan_only:
         stage_receipt_dirs = [
             stage.receipt_dir
@@ -2704,7 +2704,7 @@ def run(args: argparse.Namespace) -> int:
             "environment": environment,
             "config_path": str(resolved_config_path),
             "started_at": started_at,
-            "finished_at": dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat(),
+            "finished_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
             "ok": False,
             "plan_only": True,
             "policy": {
@@ -2771,7 +2771,7 @@ def run(args: argparse.Namespace) -> int:
         "environment": environment,
         "config_path": str(resolved_config_path),
         "started_at": started_at,
-        "finished_at": dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat(),
+        "finished_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
         "ok": ok,
         "plan_only": False,
         "policy": {

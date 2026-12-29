@@ -1,0 +1,23 @@
+
+seiyaku CompilerFixture {
+
+kotoage fn main() authorize("CompilerFixture") {
+  let request = b"00";
+  let evidence = b"01";
+  ledger::escrow::anonymous::open_offer(request);
+  ledger::escrow::anonymous::accept(Name::parse("shielded_offer"));
+  ledger::escrow::anonymous::mark_payment_sent(Name::parse("shielded_offer"));
+  ledger::escrow::anonymous::release(request);
+  ledger::escrow::anonymous::cancel(request);
+  ledger::escrow::anonymous::open_dispute(Name::parse("shielded_offer"), evidence);
+  ledger::escrow::anonymous::resolve_dispute(request);
+  ledger::escrow::anonymous::open_offer(request);
+  ledger::escrow::anonymous::accept(Name::parse("shielded_offer_call"));
+  ledger::escrow::anonymous::mark_payment_sent(Name::parse("shielded_offer_call"));
+  ledger::escrow::anonymous::release(request);
+  ledger::escrow::anonymous::cancel(request);
+  ledger::escrow::anonymous::open_dispute(Name::parse("shielded_offer_call"), evidence);
+  ledger::escrow::anonymous::resolve_dispute(request);
+}
+
+}

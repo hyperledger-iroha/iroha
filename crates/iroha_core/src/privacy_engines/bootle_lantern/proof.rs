@@ -298,6 +298,7 @@ pub(crate) fn prove_blind_issuance_request_v1<R: CryptoRng + RngCore>(
     Ok(BootleLanternBlindIssuanceRequestProofV1::from_validated_body_v1(body))
 }
 
+#[cfg(test)]
 fn prove_presentation_with_rejection_limit_v1<R: CryptoRng + RngCore>(
     relation: &BootleLanternApplicationRelationV1,
     witness: &BootleLanternPresentationWitnessV1,
@@ -1829,10 +1830,10 @@ mod tests {
             }))
         });
         let (projection_r, projection_r_prime) =
-            derive_projection_matrices(fixture.transcript, &t_b)
+            derive_projection_matrices(*fixture.transcript, &t_b)
                 .expect("transcript-bound projection matrices");
-        let weights = derive_schwartz_weights(fixture.transcript, &t_b).expect("Schwartz weights");
-        let multipliers = derive_equation_multipliers(fixture.transcript, &t_b, &h, &z3, &z4)
+        let weights = derive_schwartz_weights(*fixture.transcript, &t_b).expect("Schwartz weights");
+        let multipliers = derive_equation_multipliers(*fixture.transcript, &t_b, &h, &z3, &z4)
             .expect("ring equation multipliers");
         QuadraticEquationV1::new(
             &fixture.relation,

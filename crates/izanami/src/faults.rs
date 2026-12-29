@@ -967,6 +967,7 @@ mod tests {
         },
     };
 
+    use iroha_crypto::{Algorithm, KeyPair};
     use iroha_primitives::unique_vec::UniqueVec;
     use iroha_test_network::genesis_factory;
     use tokio::{
@@ -1094,19 +1095,90 @@ mod tests {
         }
     }
 
-    #[test]
-    fn interval_sampling_within_bounds() {
-        let cfg = FaultConfig {
-            interval: Duration::from_secs(1)..=Duration::from_secs(3),
-            crash_restart: true,
-            wipe_storage: true,
-            spam_invalid_transactions: true,
+    fn base_fault_config() -> FaultConfig {
+        FaultConfig {
+            interval: Duration::from_secs(1)..=Duration::from_secs(1),
+            crash_restart: false,
+            wipe_storage: false,
+            spam_invalid_transactions: false,
             network_latency: None,
             network_partition: None,
             network_packet_loss: None,
             cpu_stress: None,
             disk_saturation: None,
-        };
+        }
+    }
+
+    struct FaultTestFixture {
+        peer: MockPeer,
+        config_layers: Arc<Vec<Table>>,
+        genesis: Arc<GenesisBlock>,
+        domain: DomainId,
+    }
+
+    impl FaultTestFixture {
+        fn new(peer: MockPeer) -> Self {
+            Self {
+                peer,
+                config_layers: Arc::new(Vec::new()),
+                genesis: dummy_genesis(),
+                domain: DomainId::parse_fully_qualified("wonderland.universal").expect("domain"),
+            }
+        }
+
+        async fn apply(
+            &self,
+            scenario: FaultScenario,
+            config: &FaultConfig,
+            rng: &mut StdRng,
+            deadline: Instant,
+        ) -> Result<()> {
+            scenario
+                .apply(FaultApplyCtx {
+                    peer: &self.peer,
+                    config,
+                    config_layers: &self.config_layers,
+                    genesis: &self.genesis,
+                    base_domain: &self.domain,
+                    rng,
+                    deadline,
+                })
+                .await
+        }
+    }
+
+    enum TemporaryOverride {
+        Latency,
+        Partition,
+    }
+
+    fn assert_failed_override_recovery(events: &[MockEvent], temporary: TemporaryOverride) {
+        assert_eq!(events.len(), 4);
+        assert!(matches!(events[0], MockEvent::Shutdown));
+        assert!(matches!(events[1], MockEvent::Restart { .. }));
+        assert!(matches!(events[2], MockEvent::Shutdown));
+        match &events[3] {
+            MockEvent::Restart { extra_layers } => match temporary {
+                TemporaryOverride::Latency => assert!(
+                    extra_layers.is_empty(),
+                    "recovery restart must remove temporary latency overrides"
+                ),
+                TemporaryOverride::Partition => assert!(
+                    extra_layers.is_empty(),
+                    "recovery restart must remove temporary partition overrides"
+                ),
+            },
+            other => panic!("unexpected final recovery event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn interval_sampling_within_bounds() {
+        let mut cfg = base_fault_config();
+        cfg.interval = Duration::from_secs(1)..=Duration::from_secs(3);
+        cfg.crash_restart = true;
+        cfg.wipe_storage = true;
+        cfg.spam_invalid_transactions = true;
         let mut rng = StdRng::seed_from_u64(42);
         for _ in 0..16 {
             let sampled = cfg.sample_interval(&mut rng);
@@ -1117,17 +1189,14 @@ mod tests {
 
     #[test]
     fn random_includes_enabled_scenarios() {
-        let config = FaultConfig {
-            interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            crash_restart: true,
-            wipe_storage: true,
-            spam_invalid_transactions: true,
-            network_latency: Some(NetworkLatencyConfig::default()),
-            network_partition: Some(NetworkPartitionConfig::default()),
-            network_packet_loss: None,
-            cpu_stress: Some(CpuStressConfig::default()),
-            disk_saturation: Some(DiskSaturationConfig::default()),
-        };
+        let mut config = base_fault_config();
+        config.crash_restart = true;
+        config.wipe_storage = true;
+        config.spam_invalid_transactions = true;
+        config.network_latency = Some(NetworkLatencyConfig::default());
+        config.network_partition = Some(NetworkPartitionConfig::default());
+        config.cpu_stress = Some(CpuStressConfig::default());
+        config.disk_saturation = Some(DiskSaturationConfig::default());
         let mut rng = StdRng::seed_from_u64(7);
         let mut observed = HashSet::new();
         for _ in 0..256 {
@@ -1147,17 +1216,8 @@ mod tests {
 
     #[test]
     fn random_excludes_disabled_scenarios() {
-        let config = FaultConfig {
-            interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            crash_restart: false,
-            wipe_storage: false,
-            spam_invalid_transactions: false,
-            network_latency: Some(NetworkLatencyConfig::default()),
-            network_partition: None,
-            network_packet_loss: None,
-            cpu_stress: None,
-            disk_saturation: None,
-        };
+        let mut config = base_fault_config();
+        config.network_latency = Some(NetworkLatencyConfig::default());
         let mut rng = StdRng::seed_from_u64(17);
         for _ in 0..32 {
             assert_eq!(
@@ -1170,30 +1230,17 @@ mod tests {
 
     #[tokio::test]
     async fn apply_random_fault_once_applies_single_enabled_scenario() {
-        let peer = MockPeer::new("single-random");
-        let config = FaultConfig {
-            interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            crash_restart: false,
-            wipe_storage: false,
-            spam_invalid_transactions: true,
-            network_latency: None,
-            network_partition: None,
-            network_packet_loss: None,
-            cpu_stress: None,
-            disk_saturation: None,
-        };
-        let config_layers = Arc::new(Vec::new());
-        let genesis = dummy_genesis();
-        let domain: DomainId =
-            DomainId::parse_fully_qualified("wonderland.universal").expect("domain");
+        let fixture = FaultTestFixture::new(MockPeer::new("single-random"));
+        let mut config = base_fault_config();
+        config.spam_invalid_transactions = true;
         let mut rng = StdRng::seed_from_u64(42);
 
         let scenario = apply_random_fault_once(
-            &peer,
+            &fixture.peer,
             &config,
-            &config_layers,
-            &genesis,
-            &domain,
+            &fixture.config_layers,
+            &fixture.genesis,
+            &fixture.domain,
             &mut rng,
             Instant::now() + Duration::from_secs(1),
         )
@@ -1201,7 +1248,13 @@ mod tests {
         .expect("single enabled scenario should apply");
 
         assert_eq!(scenario, FaultScenarioKind::SpamInvalidTransactions);
-        assert_eq!(*peer.client.submissions.lock().expect("submission lock"), 3);
+        let submissions = fixture
+            .peer
+            .client
+            .submissions
+            .lock()
+            .expect("submission lock");
+        assert_eq!(*submissions, 3);
     }
 
     #[test]
@@ -1224,42 +1277,39 @@ mod tests {
     }
 
     fn dummy_genesis() -> Arc<GenesisBlock> {
-        Arc::new(genesis_factory(Vec::new(), UniqueVec::new(), Vec::new()))
+        let bls = KeyPair::try_random_with_algorithm(Algorithm::BlsNormal)
+            .expect("checked Izanami fault-test BLS fixture key generation");
+        let peer = PeerId::new(bls.public_key().clone());
+        let topology = [peer.clone()].into_iter().collect::<UniqueVec<_>>();
+        let entry = iroha_genesis::GenesisTopologyEntry::new(
+            peer,
+            iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("BLS PoP generation"),
+        );
+        Arc::new(genesis_factory(Vec::new(), topology, vec![entry]))
     }
 
     #[tokio::test]
     async fn run_fault_loop_respects_stop_flag() {
-        let peer = MockPeer::new("stop");
+        let fixture = FaultTestFixture::new(MockPeer::new("stop"));
         let stop = Arc::new(AtomicBool::new(true));
         let stop_notify = Arc::new(Notify::new());
-        let config = FaultConfig {
-            interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            crash_restart: true,
-            wipe_storage: true,
-            spam_invalid_transactions: true,
-            network_latency: None,
-            network_partition: None,
-            network_packet_loss: None,
-            cpu_stress: None,
-            disk_saturation: None,
-        };
-        let config_layers = Arc::new(Vec::new());
-        let genesis = dummy_genesis();
-        let domain: DomainId =
-            DomainId::parse_fully_qualified("wonderland.universal").expect("domain");
+        let mut config = base_fault_config();
+        config.crash_restart = true;
+        config.wipe_storage = true;
+        config.spam_invalid_transactions = true;
         run_fault_loop(
-            peer.clone(),
+            fixture.peer.clone(),
             config,
-            genesis,
-            config_layers,
-            domain,
+            fixture.genesis,
+            fixture.config_layers,
+            fixture.domain,
             stop,
             stop_notify,
             Instant::now() + Duration::from_secs(1),
             7,
         )
         .await;
-        let events = peer.events().await;
+        let events = fixture.peer.events().await;
         assert!(
             events.is_empty(),
             "stop flag should prevent fault loop work"
@@ -1268,32 +1318,22 @@ mod tests {
 
     #[tokio::test]
     async fn run_fault_loop_wakes_on_stop_notify() {
-        let peer = MockPeer::new("stop-notify");
+        let fixture = FaultTestFixture::new(MockPeer::new("stop-notify"));
         let stop = Arc::new(AtomicBool::new(false));
         let stop_notify = Arc::new(Notify::new());
-        let config = FaultConfig {
-            interval: Duration::from_secs(10)..=Duration::from_secs(10),
-            crash_restart: true,
-            wipe_storage: true,
-            spam_invalid_transactions: true,
-            network_latency: None,
-            network_partition: None,
-            network_packet_loss: None,
-            cpu_stress: None,
-            disk_saturation: None,
-        };
-        let config_layers = Arc::new(Vec::new());
-        let genesis = dummy_genesis();
-        let domain: DomainId =
-            DomainId::parse_fully_qualified("wonderland.universal").expect("domain");
+        let mut config = base_fault_config();
+        config.interval = Duration::from_secs(10)..=Duration::from_secs(10);
+        config.crash_restart = true;
+        config.wipe_storage = true;
+        config.spam_invalid_transactions = true;
         let deadline = Instant::now() + Duration::from_secs(30);
 
         let handle = tokio::spawn(run_fault_loop(
-            peer.clone(),
+            fixture.peer,
             config,
-            genesis,
-            config_layers,
-            domain,
+            fixture.genesis,
+            fixture.config_layers,
+            fixture.domain,
             Arc::clone(&stop),
             Arc::clone(&stop_notify),
             deadline,
@@ -1312,40 +1352,23 @@ mod tests {
 
     #[tokio::test]
     async fn network_latency_fault_reconfigures_peer() {
-        let peer = MockPeer::new("latency");
-        let config_layers = Arc::new(Vec::new());
-        let genesis = dummy_genesis();
+        let fixture = FaultTestFixture::new(MockPeer::new("latency"));
         let mut rng = StdRng::seed_from_u64(9);
-        let domain: DomainId =
-            DomainId::parse_fully_qualified("wonderland.universal").expect("domain");
-        let config = FaultConfig {
-            interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            crash_restart: false,
-            wipe_storage: false,
-            spam_invalid_transactions: false,
-            network_latency: Some(NetworkLatencyConfig {
-                duration: Duration::from_millis(5)..=Duration::from_millis(5),
-                gossip_delay: Duration::from_millis(10)..=Duration::from_millis(10),
-            }),
-            network_partition: None,
-            network_packet_loss: None,
-            cpu_stress: None,
-            disk_saturation: None,
-        };
-        let ctx = FaultApplyCtx {
-            peer: &peer,
-            config: &config,
-            config_layers: &config_layers,
-            genesis: &genesis,
-            base_domain: &domain,
-            rng: &mut rng,
-            deadline: Instant::now() + Duration::from_secs(1),
-        };
-        FaultScenario::NetworkLatencySpike
-            .apply(ctx)
+        let mut config = base_fault_config();
+        config.network_latency = Some(NetworkLatencyConfig {
+            duration: Duration::from_millis(5)..=Duration::from_millis(5),
+            gossip_delay: Duration::from_millis(10)..=Duration::from_millis(10),
+        });
+        fixture
+            .apply(
+                FaultScenario::NetworkLatencySpike,
+                &config,
+                &mut rng,
+                Instant::now() + Duration::from_secs(1),
+            )
             .await
             .expect("latency fault");
-        let events = peer.events().await;
+        let events = fixture.peer.events().await;
         assert_eq!(events.len(), 4);
         match &events[1] {
             MockEvent::Restart { extra_layers } => {
@@ -1379,93 +1402,50 @@ mod tests {
 
     #[tokio::test]
     async fn network_latency_recovery_shuts_down_before_restarting_without_overrides() {
-        let peer = MockPeer::new("latency-recovery").with_restart_failures(1);
-        let config_layers = Arc::new(Vec::new());
-        let genesis = dummy_genesis();
+        let fixture =
+            FaultTestFixture::new(MockPeer::new("latency-recovery").with_restart_failures(1));
         let mut rng = StdRng::seed_from_u64(17);
-        let domain: DomainId =
-            DomainId::parse_fully_qualified("wonderland.universal").expect("domain");
-        let config = FaultConfig {
-            interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            crash_restart: false,
-            wipe_storage: false,
-            spam_invalid_transactions: false,
-            network_latency: Some(NetworkLatencyConfig {
-                duration: Duration::from_millis(5)..=Duration::from_millis(5),
-                gossip_delay: Duration::from_millis(10)..=Duration::from_millis(10),
-            }),
-            network_partition: None,
-            network_packet_loss: None,
-            cpu_stress: None,
-            disk_saturation: None,
-        };
-        let ctx = FaultApplyCtx {
-            peer: &peer,
-            config: &config,
-            config_layers: &config_layers,
-            genesis: &genesis,
-            base_domain: &domain,
-            rng: &mut rng,
-            deadline: Instant::now() + Duration::from_secs(1),
-        };
+        let mut config = base_fault_config();
+        config.network_latency = Some(NetworkLatencyConfig {
+            duration: Duration::from_millis(5)..=Duration::from_millis(5),
+            gossip_delay: Duration::from_millis(10)..=Duration::from_millis(10),
+        });
 
-        let _ = FaultScenario::NetworkLatencySpike
-            .apply(ctx)
+        let _ = fixture
+            .apply(
+                FaultScenario::NetworkLatencySpike,
+                &config,
+                &mut rng,
+                Instant::now() + Duration::from_secs(1),
+            )
             .await
             .expect_err("fault should report initial override restart failure");
 
-        let events = peer.events().await;
-        assert_eq!(events.len(), 4);
-        assert!(matches!(events[0], MockEvent::Shutdown));
-        assert!(matches!(events[1], MockEvent::Restart { .. }));
-        assert!(matches!(events[2], MockEvent::Shutdown));
-        match &events[3] {
-            MockEvent::Restart { extra_layers } => assert!(
-                extra_layers.is_empty(),
-                "recovery restart must remove temporary latency overrides"
-            ),
-            other => panic!("unexpected final recovery event: {other:?}"),
-        }
+        let events = fixture.peer.events().await;
+        assert_failed_override_recovery(&events, TemporaryOverride::Latency);
     }
 
     #[tokio::test]
     async fn disk_saturation_creates_and_removes_file() {
-        let peer = MockPeer::new("disk");
-        let config_layers = Arc::new(Vec::new());
-        let genesis = dummy_genesis();
+        let fixture = FaultTestFixture::new(MockPeer::new("disk"));
         let mut rng = StdRng::seed_from_u64(11);
-        let domain: DomainId =
-            DomainId::parse_fully_qualified("wonderland.universal").expect("domain");
-        let storage = peer.kura_store_dir();
+        let storage = fixture.peer.kura_store_dir();
         if storage.exists() {
             std::fs::remove_dir_all(&storage).unwrap();
         }
         std::fs::create_dir_all(&storage).unwrap();
-        let config = FaultConfig {
-            interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            crash_restart: false,
-            wipe_storage: false,
-            spam_invalid_transactions: false,
-            network_latency: None,
-            network_partition: None,
-            network_packet_loss: None,
-            cpu_stress: None,
-            disk_saturation: Some(DiskSaturationConfig {
-                duration: Duration::from_millis(5)..=Duration::from_millis(5),
-                bytes: 1_024..=1_024,
-            }),
-        };
-        let ctx = FaultApplyCtx {
-            peer: &peer,
-            config: &config,
-            config_layers: &config_layers,
-            genesis: &genesis,
-            base_domain: &domain,
-            rng: &mut rng,
-            deadline: Instant::now() + Duration::from_secs(1),
-        };
-        FaultScenario::DiskSaturation
-            .apply(ctx)
+        let mut config = base_fault_config();
+        config.disk_saturation = Some(DiskSaturationConfig {
+            duration: Duration::from_millis(5)..=Duration::from_millis(5),
+            bytes: 1_024..=1_024,
+        });
+        fixture
+            .apply(
+                FaultScenario::DiskSaturation,
+                &config,
+                &mut rng,
+                Instant::now() + Duration::from_secs(1),
+            )
             .await
             .expect("disk fault");
         let entries: Vec<_> = std::fs::read_dir(&storage)
@@ -1491,41 +1471,24 @@ mod tests {
 
     #[tokio::test]
     async fn network_partition_isolates_and_rejoins_peer() {
-        let peer = MockPeer::new("partition");
-        let config_layers = Arc::new(Vec::new());
-        let genesis = dummy_genesis();
+        let fixture = FaultTestFixture::new(MockPeer::new("partition"));
         let mut rng = StdRng::seed_from_u64(25);
-        let domain: DomainId =
-            DomainId::parse_fully_qualified("wonderland.universal").expect("domain");
-        let config = FaultConfig {
-            interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            crash_restart: false,
-            wipe_storage: false,
-            spam_invalid_transactions: false,
-            network_latency: None,
-            network_partition: Some(NetworkPartitionConfig {
-                duration: Duration::from_millis(5)..=Duration::from_millis(5),
-            }),
-            network_packet_loss: None,
-            cpu_stress: None,
-            disk_saturation: None,
-        };
-        let ctx = FaultApplyCtx {
-            peer: &peer,
-            config: &config,
-            config_layers: &config_layers,
-            genesis: &genesis,
-            base_domain: &domain,
-            rng: &mut rng,
-            deadline: Instant::now() + Duration::from_secs(1),
-        };
+        let mut config = base_fault_config();
+        config.network_partition = Some(NetworkPartitionConfig {
+            duration: Duration::from_millis(5)..=Duration::from_millis(5),
+        });
 
-        FaultScenario::NetworkPartition
-            .apply(ctx)
+        fixture
+            .apply(
+                FaultScenario::NetworkPartition,
+                &config,
+                &mut rng,
+                Instant::now() + Duration::from_secs(1),
+            )
             .await
             .expect("network partition fault should succeed");
 
-        let events = peer.events().await;
+        let events = fixture.peer.events().await;
         assert_eq!(events.len(), 4);
         assert!(matches!(events[0], MockEvent::Shutdown));
         match &events[1] {
@@ -1581,92 +1544,49 @@ mod tests {
 
     #[tokio::test]
     async fn network_partition_recovery_shuts_down_before_restarting_without_overrides() {
-        let peer = MockPeer::new("partition-recovery").with_restart_failures(1);
-        let config_layers = Arc::new(Vec::new());
-        let genesis = dummy_genesis();
+        let fixture =
+            FaultTestFixture::new(MockPeer::new("partition-recovery").with_restart_failures(1));
         let mut rng = StdRng::seed_from_u64(51);
-        let domain: DomainId =
-            DomainId::parse_fully_qualified("wonderland.universal").expect("domain");
-        let config = FaultConfig {
-            interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            crash_restart: false,
-            wipe_storage: false,
-            spam_invalid_transactions: false,
-            network_latency: None,
-            network_partition: Some(NetworkPartitionConfig {
-                duration: Duration::from_millis(5)..=Duration::from_millis(5),
-            }),
-            network_packet_loss: None,
-            cpu_stress: None,
-            disk_saturation: None,
-        };
-        let ctx = FaultApplyCtx {
-            peer: &peer,
-            config: &config,
-            config_layers: &config_layers,
-            genesis: &genesis,
-            base_domain: &domain,
-            rng: &mut rng,
-            deadline: Instant::now() + Duration::from_secs(1),
-        };
+        let mut config = base_fault_config();
+        config.network_partition = Some(NetworkPartitionConfig {
+            duration: Duration::from_millis(5)..=Duration::from_millis(5),
+        });
 
-        let _ = FaultScenario::NetworkPartition
-            .apply(ctx)
+        let _ = fixture
+            .apply(
+                FaultScenario::NetworkPartition,
+                &config,
+                &mut rng,
+                Instant::now() + Duration::from_secs(1),
+            )
             .await
             .expect_err("fault should report initial override restart failure");
 
-        let events = peer.events().await;
-        assert_eq!(events.len(), 4);
-        assert!(matches!(events[0], MockEvent::Shutdown));
-        assert!(matches!(events[1], MockEvent::Restart { .. }));
-        assert!(matches!(events[2], MockEvent::Shutdown));
-        match &events[3] {
-            MockEvent::Restart { extra_layers } => assert!(
-                extra_layers.is_empty(),
-                "recovery restart must remove temporary partition overrides"
-            ),
-            other => panic!("unexpected final recovery event: {other:?}"),
-        }
+        let events = fixture.peer.events().await;
+        assert_failed_override_recovery(&events, TemporaryOverride::Partition);
     }
 
     #[tokio::test]
     async fn network_packet_loss_restarts_with_percent_and_restores() {
-        let peer = MockPeer::new("packet-loss");
-        let config_layers = Arc::new(Vec::new());
-        let genesis = dummy_genesis();
+        let fixture = FaultTestFixture::new(MockPeer::new("packet-loss"));
         let mut rng = StdRng::seed_from_u64(77);
-        let domain: DomainId =
-            DomainId::parse_fully_qualified("wonderland.universal").expect("domain");
-        let config = FaultConfig {
-            interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            crash_restart: false,
-            wipe_storage: false,
-            spam_invalid_transactions: false,
-            network_latency: None,
-            network_partition: None,
-            network_packet_loss: Some(NetworkPacketLossConfig {
-                duration: Duration::from_millis(5)..=Duration::from_millis(5),
-                percent: 75..=75,
-            }),
-            cpu_stress: None,
-            disk_saturation: None,
-        };
-        let ctx = FaultApplyCtx {
-            peer: &peer,
-            config: &config,
-            config_layers: &config_layers,
-            genesis: &genesis,
-            base_domain: &domain,
-            rng: &mut rng,
-            deadline: Instant::now() + Duration::from_secs(1),
-        };
+        let mut config = base_fault_config();
+        config.network_packet_loss = Some(NetworkPacketLossConfig {
+            duration: Duration::from_millis(5)..=Duration::from_millis(5),
+            percent: 75..=75,
+        });
 
-        FaultScenario::NetworkPacketLoss
-            .apply(ctx)
+        fixture
+            .apply(
+                FaultScenario::NetworkPacketLoss,
+                &config,
+                &mut rng,
+                Instant::now() + Duration::from_secs(1),
+            )
             .await
             .expect("network packet-loss fault should succeed");
 
-        let events = peer.events().await;
+        let events = fixture.peer.events().await;
         assert_eq!(events.len(), 4);
         assert!(matches!(events[0], MockEvent::Shutdown));
         match &events[1] {

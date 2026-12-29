@@ -2,7 +2,8 @@
 
 use std::{collections::HashMap, str::FromStr};
 
-use iroha_crypto::{Hash, PublicKey};
+use crate::common::sample_account;
+use iroha_crypto::Hash;
 use ivm::{
     CoreHost, IVM, IVMHost, VMError, gas,
     host::{
@@ -15,14 +16,6 @@ use ivm::{
     syscall_metering::SyscallMetering,
     syscalls,
 };
-
-fn sample_account() -> AccountId {
-    let public_key = PublicKey::from_str(
-        "ed012059C8A4DA1EBB5380F74ABA51F502714652FDCCE9611FAFB9904E4A3C4D382774",
-    )
-    .expect("sample public key parses");
-    AccountId::new(public_key)
-}
 
 fn wsv_host() -> WsvHost {
     WsvHost::new_with_subject(MockWorldStateView::new(), sample_account(), HashMap::new())

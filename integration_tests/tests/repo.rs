@@ -116,6 +116,91 @@ where
     InstructionBox::from(RepoInstructionBox::from(instruction))
 }
 
+struct RepoAssetDefinitions {
+    cash: AssetDefinitionId,
+    collateral: AssetDefinitionId,
+}
+
+fn setup_repo_assets(
+    client: &Client,
+    metadata: &Metadata,
+    additional_account: Option<AccountId>,
+) -> Result<RepoAssetDefinitions> {
+    let definitions = RepoAssetDefinitions {
+        cash: AssetDefinitionId::new(
+            DomainId::try_new("wonderland", "universal")?,
+            "usd".parse()?,
+        ),
+        collateral: AssetDefinitionId::new(
+            DomainId::try_new("wonderland", "universal")?,
+            "bond".parse()?,
+        ),
+    };
+    let mut instructions = Vec::with_capacity(5);
+    if let Some(account_id) = additional_account {
+        instructions.push(Register::account(Account::new(account_id)).into());
+    }
+    for definition_id in [&definitions.cash, &definitions.collateral] {
+        instructions.push(
+            Register::asset_definition(
+                AssetDefinition::numeric(definition_id.clone())
+                    .with_name(definition_id.name().to_string()),
+            )
+            .into(),
+        );
+    }
+    instructions.extend([
+        Mint::asset_quantity(
+            Quantity::from(2000_u64),
+            AssetId::new(definitions.cash.clone(), BOB_ID.clone()),
+        )
+        .into(),
+        Mint::asset_quantity(
+            Quantity::from(1500_u64),
+            AssetId::new(definitions.collateral.clone(), ALICE_ID.clone()),
+        )
+        .into(),
+    ]);
+    let transaction = client.build_transaction(
+        instructions,
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        metadata.clone(),
+    );
+    client.submit_transaction_blocking(&transaction)?;
+    Ok(definitions)
+}
+
+fn new_repo_instruction(
+    agreement_id: RepoAgreementId,
+    definitions: &RepoAssetDefinitions,
+    custodian: Option<AccountId>,
+    maturity_after: Duration,
+    margin_check_interval_secs: u64,
+) -> Result<RepoIsi> {
+    let maturity_timestamp_ms = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)?
+            .checked_add(maturity_after)
+            .ok_or_else(|| eyre!("maturity timestamp overflow"))?
+            .as_millis(),
+    )
+    .expect("repo maturity timestamp fits in u64");
+    Ok(RepoIsi::new(
+        agreement_id,
+        ALICE_ID.clone(),
+        BOB_ID.clone(),
+        custodian,
+        RepoCashLeg {
+            asset_definition_id: definitions.cash.clone(),
+            quantity: Quantity::from(1000_u64),
+        },
+        RepoCollateralLeg::new(definitions.collateral.clone(), Quantity::from(1100_u64)),
+        0,
+        maturity_timestamp_ms,
+        RepoGovernance::with_defaults(1_500, margin_check_interval_secs),
+    ))
+}
+
 fn grant_repo_consents(
     base_client: &Client,
     instruction: &RepoIsi,
@@ -262,72 +347,18 @@ fn repo_roundtrip_transfers_balances_and_seals_agreement() -> Result<()> {
     let client = network.client();
 
     let metadata = Metadata::default();
-    let cash_def_id: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal")?,
-        "usd".parse()?,
-    );
-    let collateral_def_id: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal")?,
-        "bond".parse()?,
-    );
-
-    // Prepare cash/collateral assets and balances.
-    let setup_instructions: Vec<InstructionBox> = vec![
-        Register::asset_definition({
-            let __asset_definition_id = cash_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        })
-        .into(),
-        Register::asset_definition({
-            let __asset_definition_id = collateral_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        })
-        .into(),
-        Mint::asset_quantity(
-            Quantity::from(2000_u64),
-            AssetId::new(cash_def_id.clone(), BOB_ID.clone()),
-        )
-        .into(),
-        Mint::asset_quantity(
-            Quantity::from(1500_u64),
-            AssetId::new(collateral_def_id.clone(), ALICE_ID.clone()),
-        )
-        .into(),
-    ];
-    let setup_tx = client.build_transaction(
-        setup_instructions,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        metadata.clone(),
-    );
-    client.submit_transaction_blocking(&setup_tx)?;
+    let definitions = setup_repo_assets(&client, &metadata, None)?;
 
     // Initiate the repo: Alice borrows cash, pledging collateral.
     let agreement_id: RepoAgreementId = "daily_repo".parse()?;
     let repo_instruction_template = || -> Result<RepoIsi> {
-        let maturity_ms = u64::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)?
-                .checked_add(Duration::from_secs(3))
-                .ok_or_else(|| eyre!("maturity timestamp overflow"))?
-                .as_millis(),
-        )
-        .expect("repo maturity timestamp fits in u64");
-        Ok(RepoIsi::new(
+        new_repo_instruction(
             agreement_id.clone(),
-            ALICE_ID.clone(),
-            BOB_ID.clone(),
+            &definitions,
             None,
-            RepoCashLeg {
-                asset_definition_id: cash_def_id.clone(),
-                quantity: Quantity::from(1000_u64),
-            },
-            RepoCollateralLeg::new(collateral_def_id.clone(), Quantity::from(1100_u64)),
-            0,
-            maturity_ms,
-            RepoGovernance::with_defaults(1_500, 86_400),
-        ))
+            Duration::from_secs(3),
+            86_400,
+        )
     };
     let repo_instruction = repo_instruction_template()?;
     grant_repo_consents(&client, &repo_instruction, (&BOB_ID, &BOB_KEYPAIR))?;
@@ -354,12 +385,12 @@ fn repo_roundtrip_transfers_balances_and_seals_agreement() -> Result<()> {
         error_chain_contains(&duplicate_err, "already exists"),
         "expected duplicate repo to be rejected, got {duplicate_err:?}"
     );
-    let alice_cash_id = AssetId::new(cash_def_id.clone(), ALICE_ID.clone());
-    let bob_cash_id = AssetId::new(cash_def_id.clone(), BOB_ID.clone());
-    let alice_collateral_id = AssetId::new(collateral_def_id.clone(), ALICE_ID.clone());
-    let bob_collateral_id = AssetId::new(collateral_def_id.clone(), BOB_ID.clone());
+    let alice_cash_id = AssetId::new(definitions.cash.clone(), ALICE_ID.clone());
+    let bob_cash_id = AssetId::new(definitions.cash.clone(), BOB_ID.clone());
+    let alice_collateral_id = AssetId::new(definitions.collateral.clone(), ALICE_ID.clone());
+    let bob_collateral_id = AssetId::new(definitions.collateral.clone(), BOB_ID.clone());
 
-    let assets_after_repo = wait_for_assets(
+    wait_for_assets(
         &client,
         &[
             (&alice_cash_id, Some(Quantity::from(1000_u64))),
@@ -369,30 +400,6 @@ fn repo_roundtrip_transfers_balances_and_seals_agreement() -> Result<()> {
         ],
         "repo initiation",
     )?;
-
-    let alice_cash = assets_after_repo
-        .iter()
-        .find(|asset| asset.id() == &alice_cash_id)
-        .expect("alice cash after repo");
-    assert_eq!(*alice_cash.value(), Quantity::from(1000_u64));
-
-    let bob_cash = assets_after_repo
-        .iter()
-        .find(|asset| asset.id() == &bob_cash_id)
-        .expect("bob cash after repo");
-    assert_eq!(*bob_cash.value(), Quantity::from(1000_u64));
-
-    let alice_collateral = assets_after_repo
-        .iter()
-        .find(|asset| asset.id() == &alice_collateral_id)
-        .expect("alice collateral after repo");
-    assert_eq!(*alice_collateral.value(), Quantity::from(400_u64));
-
-    let bob_collateral = assets_after_repo
-        .iter()
-        .find(|asset| asset.id() == &bob_collateral_id)
-        .expect("bob collateral after repo");
-    assert_eq!(*bob_collateral.value(), Quantity::from(1100_u64));
 
     let repo_snapshot = wait_for_repo_agreement(&client, &agreement_id, "repo maturity lookup")?;
     let future_reverse = ReverseRepoIsi::new(agreement_id.clone());
@@ -427,7 +434,7 @@ fn repo_roundtrip_transfers_balances_and_seals_agreement() -> Result<()> {
     );
     counterparty_client.submit_transaction_blocking(&reverse_tx)?;
 
-    let assets_after_reverse = wait_for_assets(
+    wait_for_assets(
         &client,
         &[
             (&alice_cash_id, None),
@@ -438,56 +445,14 @@ fn repo_roundtrip_transfers_balances_and_seals_agreement() -> Result<()> {
         "reverse repo",
     )?;
 
-    let alice_cash_post = assets_after_reverse
-        .iter()
-        .find(|asset| asset.id() == &alice_cash_id);
-    assert!(
-        alice_cash_post.is_none(),
-        "alice cash asset should be pruned when returning to zero balance"
-    );
-
-    let bob_cash_post = assets_after_reverse
-        .iter()
-        .find(|asset| asset.id() == &bob_cash_id)
-        .expect("bob cash after reverse repo");
-    assert_eq!(*bob_cash_post.value(), Quantity::from(2000_u64));
-
-    let alice_collateral_post = assets_after_reverse
-        .iter()
-        .find(|asset| asset.id() == &alice_collateral_id)
-        .expect("alice collateral after reverse repo");
-    assert_eq!(*alice_collateral_post.value(), Quantity::from(1500_u64));
-
-    let bob_collateral_post = assets_after_reverse
-        .iter()
-        .find(|asset| asset.id() == &bob_collateral_id);
-    assert!(
-        bob_collateral_post.is_none(),
-        "bob collateral asset should be pruned on unwind"
-    );
-
     // A settled identifier remains on-chain and cannot be reused.
-    let reopened_repo = RepoIsi::new(
+    let reopened_repo = new_repo_instruction(
         agreement_id.clone(),
-        ALICE_ID.clone(),
-        BOB_ID.clone(),
+        &definitions,
         None,
-        RepoCashLeg {
-            asset_definition_id: cash_def_id.clone(),
-            quantity: Quantity::from(1000_u64),
-        },
-        RepoCollateralLeg::new(collateral_def_id.clone(), Quantity::from(1100_u64)),
-        0,
-        u64::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)?
-                .checked_add(Duration::from_secs(3))
-                .expect("maturity arithmetic")
-                .as_millis(),
-        )
-        .expect("reverse maturity timestamp fits in u64"),
-        RepoGovernance::with_defaults(1_500, 3),
-    );
+        Duration::from_secs(3),
+        3,
+    )?;
     grant_repo_consents(&client, &reopened_repo, (&BOB_ID, &BOB_KEYPAIR))?;
     let reopened_tx = client.build_transaction(
         vec![repo_instr_box(reopened_repo)],
@@ -519,75 +484,20 @@ fn repo_margin_call_enforces_cadence_and_participant_rules() -> Result<()> {
     let client = network.client();
 
     let metadata = Metadata::default();
-    let cash_def_id: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal")?,
-        "usd".parse()?,
-    );
-    let collateral_def_id: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal")?,
-        "bond".parse()?,
-    );
-
     let outsider_keypair = repo_outsider_key_pair();
     let outsider_id = AccountId::new(outsider_keypair.public_key().clone());
-
-    let setup_instructions: Vec<InstructionBox> = vec![
-        Register::account(Account::new(outsider_id.clone())).into(),
-        Register::asset_definition({
-            let __asset_definition_id = cash_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        })
-        .into(),
-        Register::asset_definition({
-            let __asset_definition_id = collateral_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        })
-        .into(),
-        Mint::asset_quantity(
-            Quantity::from(2000_u64),
-            AssetId::new(cash_def_id.clone(), BOB_ID.clone()),
-        )
-        .into(),
-        Mint::asset_quantity(
-            Quantity::from(1500_u64),
-            AssetId::new(collateral_def_id.clone(), ALICE_ID.clone()),
-        )
-        .into(),
-    ];
-    let setup_tx = client.build_transaction(
-        setup_instructions,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        metadata.clone(),
-    );
-    client.submit_transaction_blocking(&setup_tx)?;
+    let definitions = setup_repo_assets(&client, &metadata, Some(outsider_id.clone()))?;
 
     let agreement_id: RepoAgreementId = "margin_repo".parse()?;
-    let maturity_ms = u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)?
-            .checked_add(Duration::from_secs(3_600))
-            .ok_or_else(|| eyre!("maturity timestamp overflow"))?
-            .as_millis(),
-    )
-    .expect("repo maturity timestamp fits in u64");
-    let repo_instruction = RepoIsi::new(
+    let repo_instruction = new_repo_instruction(
         agreement_id.clone(),
-        ALICE_ID.clone(),
-        BOB_ID.clone(),
+        &definitions,
         None,
-        RepoCashLeg {
-            asset_definition_id: cash_def_id.clone(),
-            quantity: Quantity::from(1000_u64),
-        },
-        RepoCollateralLeg::new(collateral_def_id.clone(), Quantity::from(1100_u64)),
-        0,
-        maturity_ms,
+        Duration::from_secs(3_600),
         // Use a generous margin cadence to avoid wall-clock flakiness in the
         // integration test network.
-        RepoGovernance::with_defaults(1_500, 300),
-    );
+        300,
+    )?;
     grant_repo_consents(&client, &repo_instruction, (&BOB_ID, &BOB_KEYPAIR))?;
     let repo_tx = client.build_transaction(
         vec![repo_instr_box(repo_instruction)],
@@ -655,70 +565,16 @@ fn repo_roundtrip_with_custodian_routes_collateral() -> Result<()> {
     let metadata = Metadata::default();
     let custodian_keypair = KeyPair::random();
     let custodian_id = AccountId::new(custodian_keypair.public_key().clone());
-    let cash_def_id: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal")?,
-        "usd".parse()?,
-    );
-    let collateral_def_id: AssetDefinitionId = AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal")?,
-        "bond".parse()?,
-    );
-
-    let setup_instructions: Vec<InstructionBox> = vec![
-        Register::account(Account::new(custodian_id.clone())).into(),
-        Register::asset_definition({
-            let __asset_definition_id = cash_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        })
-        .into(),
-        Register::asset_definition({
-            let __asset_definition_id = collateral_def_id.clone();
-            AssetDefinition::numeric(__asset_definition_id.clone())
-                .with_name(__asset_definition_id.name().to_string())
-        })
-        .into(),
-        Mint::asset_quantity(
-            Quantity::from(2000_u64),
-            AssetId::new(cash_def_id.clone(), BOB_ID.clone()),
-        )
-        .into(),
-        Mint::asset_quantity(
-            Quantity::from(1500_u64),
-            AssetId::new(collateral_def_id.clone(), ALICE_ID.clone()),
-        )
-        .into(),
-    ];
-    let setup_tx = client.build_transaction(
-        setup_instructions,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        metadata.clone(),
-    );
-    client.submit_transaction_blocking(&setup_tx)?;
+    let definitions = setup_repo_assets(&client, &metadata, Some(custodian_id.clone()))?;
 
     let agreement_id: RepoAgreementId = "tri_party_repo".parse()?;
-    let maturity_timestamp_ms = u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)?
-            .checked_add(Duration::from_secs(3))
-            .ok_or_else(|| eyre!("maturity timestamp overflow"))?
-            .as_millis(),
-    )
-    .expect("repo maturity timestamp fits in u64");
-    let repo_instruction = RepoIsi::new(
+    let repo_instruction = new_repo_instruction(
         agreement_id.clone(),
-        ALICE_ID.clone(),
-        BOB_ID.clone(),
+        &definitions,
         Some(custodian_id.clone()),
-        RepoCashLeg {
-            asset_definition_id: cash_def_id.clone(),
-            quantity: Quantity::from(1000_u64),
-        },
-        RepoCollateralLeg::new(collateral_def_id.clone(), Quantity::from(1100_u64)),
-        0,
-        maturity_timestamp_ms,
-        RepoGovernance::with_defaults(1_500, 3),
-    );
+        Duration::from_secs(3),
+        3,
+    )?;
     grant_repo_consents(
         &client,
         &repo_instruction,
@@ -731,13 +587,14 @@ fn repo_roundtrip_with_custodian_routes_collateral() -> Result<()> {
     );
     client.submit_transaction_blocking(&repo_tx)?;
 
-    let alice_cash_id = AssetId::new(cash_def_id.clone(), ALICE_ID.clone());
-    let bob_cash_id = AssetId::new(cash_def_id.clone(), BOB_ID.clone());
-    let alice_collateral_id = AssetId::new(collateral_def_id.clone(), ALICE_ID.clone());
-    let custodian_collateral_id = AssetId::new(collateral_def_id.clone(), custodian_id.clone());
-    let bob_collateral_id = AssetId::new(collateral_def_id.clone(), BOB_ID.clone());
+    let alice_cash_id = AssetId::new(definitions.cash.clone(), ALICE_ID.clone());
+    let bob_cash_id = AssetId::new(definitions.cash.clone(), BOB_ID.clone());
+    let alice_collateral_id = AssetId::new(definitions.collateral.clone(), ALICE_ID.clone());
+    let custodian_collateral_id =
+        AssetId::new(definitions.collateral.clone(), custodian_id.clone());
+    let bob_collateral_id = AssetId::new(definitions.collateral.clone(), BOB_ID.clone());
 
-    let assets_after_repo = wait_for_assets(
+    wait_for_assets(
         &client,
         &[
             (&alice_cash_id, Some(Quantity::from(1000_u64))),
@@ -748,37 +605,6 @@ fn repo_roundtrip_with_custodian_routes_collateral() -> Result<()> {
         ],
         "tri-party repo initiation",
     )?;
-
-    let alice_cash = assets_after_repo
-        .iter()
-        .find(|asset| asset.id() == &alice_cash_id)
-        .expect("alice cash after repo");
-    assert_eq!(*alice_cash.value(), Quantity::from(1000_u64));
-
-    let bob_cash = assets_after_repo
-        .iter()
-        .find(|asset| asset.id() == &bob_cash_id)
-        .expect("bob cash after repo");
-    assert_eq!(*bob_cash.value(), Quantity::from(1000_u64));
-
-    let alice_collateral = assets_after_repo
-        .iter()
-        .find(|asset| asset.id() == &alice_collateral_id)
-        .expect("alice collateral after repo");
-    assert_eq!(*alice_collateral.value(), Quantity::from(400_u64));
-
-    assert!(
-        !assets_after_repo
-            .iter()
-            .any(|asset| asset.id() == &bob_collateral_id),
-        "counterparty should not hold collateral when custodian participates"
-    );
-
-    let custodian_collateral = assets_after_repo
-        .iter()
-        .find(|asset| asset.id() == &custodian_collateral_id)
-        .expect("custodian collateral after repo");
-    assert_eq!(*custodian_collateral.value(), Quantity::from(1100_u64));
 
     let stored_agreement =
         wait_for_repo_agreement(&client, &agreement_id, "tri-party repo initiation")?;
@@ -807,7 +633,7 @@ fn repo_roundtrip_with_custodian_routes_collateral() -> Result<()> {
     );
     custodian_client.submit_transaction_blocking(&reverse_tx)?;
 
-    let assets_after_reverse = wait_for_assets(
+    wait_for_assets(
         &client,
         &[
             (&alice_cash_id, None),
@@ -817,36 +643,6 @@ fn repo_roundtrip_with_custodian_routes_collateral() -> Result<()> {
         ],
         "tri-party reverse repo",
     )?;
-
-    let alice_cash_after_reverse = assets_after_reverse
-        .iter()
-        .find(|asset| asset.id() == &alice_cash_id);
-    assert!(
-        alice_cash_after_reverse.is_none(),
-        "alice cash should be pruned after returning to zero"
-    );
-
-    let bob_cash_after_reverse = assets_after_reverse
-        .iter()
-        .find(|asset| asset.id() == &bob_cash_id)
-        .expect("bob cash after reverse");
-    assert_eq!(*bob_cash_after_reverse.value(), Quantity::from(2000_u64));
-
-    let alice_collateral_after_reverse = assets_after_reverse
-        .iter()
-        .find(|asset| asset.id() == &alice_collateral_id)
-        .expect("alice collateral after reverse");
-    assert_eq!(
-        *alice_collateral_after_reverse.value(),
-        Quantity::from(1500_u64)
-    );
-
-    assert!(
-        !assets_after_reverse
-            .iter()
-            .any(|asset| asset.id() == &custodian_collateral_id),
-        "custodian collateral asset should be pruned after unwind"
-    );
 
     let settled = wait_for_repo_agreement(&client, &agreement_id, "tri-party reverse repo")?;
     assert_eq!(

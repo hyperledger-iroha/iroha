@@ -1,0 +1,285 @@
+{
+  "format": "iroha-schema-semantics-v1",
+  "case_count": 28,
+  "cases": {
+    "default_discriminants": {
+      "scope": "full",
+      "identities": [
+        "Foo\u0000Foo",
+        "Result<bool, String>\u0000Result<bool, String>",
+        "String\u0000String",
+        "bool\u0000bool",
+        "i32\u0000i32"
+      ],
+      "schema": {
+        "Foo": {
+          "Enum": [
+            {"discriminant": 0, "tag": "Variant1", "type": "bool"},
+            {"discriminant": 1, "tag": "Variant2", "type": "String"},
+            {"discriminant": 2, "tag": "Variant3", "type": "Result<bool, String>"},
+            {"discriminant": 4, "tag": "Variant5", "type": "i32"}
+          ]
+        },
+        "Result<bool, String>": {"Result": {"err": "String", "ok": "bool"}},
+        "String": "String",
+        "bool": "bool",
+        "i32": {"Int": "FixedWidth"}
+      }
+    },
+    "various_discriminants": {
+      "scope": "full",
+      "identities": ["Foo\u0000Foo"],
+      "schema": {
+        "Foo": {
+          "Enum": [
+            {"discriminant": 10, "tag": "A"},
+            {"discriminant": 11, "tag": "B"},
+            {"discriminant": 300, "tag": "C"},
+            {"discriminant": 999, "tag": "D"}
+          ]
+        }
+      }
+    },
+    "fieldless_enum": {
+      "scope": "full",
+      "identities": ["Foo\u0000Foo"],
+      "schema": {
+        "Foo": {
+          "Enum": [
+            {"discriminant": 0, "tag": "A"},
+            {"discriminant": 1, "tag": "B"},
+            {"discriminant": 2, "tag": "C"},
+            {"discriminant": 3, "tag": "D"}
+          ]
+        }
+      }
+    },
+    "float_primitives": {
+      "scope": "full",
+      "identities": ["FloatFields\u0000FloatFields", "f32\u0000f32", "f64\u0000f64"],
+      "schema": {
+        "FloatFields": {
+          "Struct": [
+            {"name": "sample32", "type": "f32"},
+            {"name": "sample64", "type": "f64"}
+          ]
+        },
+        "f32": {"Float": "Binary32"},
+        "f64": {"Float": "Binary64"}
+      }
+    },
+    "compact_and_fixed": {
+      "scope": "full",
+      "identities": [
+        "Compact<u128>\u0000Compact<u128>",
+        "Compact<u16>\u0000Compact<u16>",
+        "Compact<u32>\u0000Compact<u32>",
+        "Compact<u64>\u0000Compact<u64>",
+        "Compact<u8>\u0000Compact<u8>",
+        "Foo\u0000Foo",
+        "u128\u0000u128",
+        "u16\u0000u16",
+        "u32\u0000u32",
+        "u64\u0000u64",
+        "u8\u0000u8"
+      ],
+      "schema": {
+        "Compact<u128>": {"Int": "Compact"},
+        "Compact<u16>": {"Int": "Compact"},
+        "Compact<u32>": {"Int": "Compact"},
+        "Compact<u64>": {"Int": "Compact"},
+        "Compact<u8>": {"Int": "Compact"},
+        "Foo": {
+          "Struct": [
+            {"name": "u8_compact", "type": "Compact<u8>"},
+            {"name": "u8_fixed", "type": "u8"},
+            {"name": "u16_compact", "type": "Compact<u16>"},
+            {"name": "u16_fixed", "type": "u16"},
+            {"name": "u32_compact", "type": "Compact<u32>"},
+            {"name": "u32_fixed", "type": "u32"},
+            {"name": "u64_compact", "type": "Compact<u64>"},
+            {"name": "u64_fixed", "type": "u64"},
+            {"name": "u128_compact", "type": "Compact<u128>"},
+            {"name": "u128_fixed", "type": "u128"}
+          ]
+        },
+        "u128": {"Int": "FixedWidth"},
+        "u16": {"Int": "FixedWidth"},
+        "u32": {"Int": "FixedWidth"},
+        "u64": {"Int": "FixedWidth"},
+        "u8": {"Int": "FixedWidth"}
+      }
+    },
+    "generic_bounds": {
+      "scope": "full",
+      "identities": ["Foo<bool>\u0000Foo<bool>", "Option<bool>\u0000Option<bool>", "bool\u0000bool"],
+      "schema": {
+        "Foo<bool>": {"Struct": [{"name": "_value", "type": "Option<bool>"}]},
+        "Option<bool>": {"Option": "bool"},
+        "bool": "bool"
+      }
+    },
+    "named_fields": {
+      "scope": "full",
+      "identities": ["Command\u0000Command", "String\u0000String", "Vec<String>\u0000Vec<String>", "i32\u0000i32"],
+      "schema": {
+        "Command": {
+          "Struct": [
+            {"name": "executable", "type": "String"},
+            {"name": "args", "type": "Vec<String>"},
+            {"name": "num", "type": "i32"}
+          ]
+        },
+        "String": "String",
+        "Vec<String>": {"Vec": "String"},
+        "i32": {"Int": "FixedWidth"}
+      }
+    },
+    "unnamed_fields": {
+      "scope": "full",
+      "identities": ["Command\u0000Command", "String\u0000String", "Vec<String>\u0000Vec<String>"],
+      "schema": {
+        "Command": {"Tuple": ["String", "Vec<String>"]},
+        "String": "String",
+        "Vec<String>": {"Vec": "String"}
+      }
+    },
+    "transparent_types": {
+      "scope": "full",
+      "identities": [
+        "Box<u32>\u0000u32",
+        "String\u0000String",
+        "TransparentEnum\u0000String",
+        "TransparentStruct\u0000u32",
+        "TransparentStructExplicitInt\u0000u32",
+        "TransparentStructExplicitString\u0000String",
+        "u32\u0000u32"
+      ],
+      "schema": {
+        "String": "String",
+        "u32": {"Int": "FixedWidth"}
+      }
+    },
+    "EmptyNamedStruct": {
+      "scope": "entry",
+      "type_name": "EmptyNamedStruct",
+      "schema": {"Struct": []}
+    },
+    "EmptyTupleStruct": {
+      "scope": "entry",
+      "type_name": "EmptyTupleStruct",
+      "schema": null
+    },
+    "UnitStruct": {
+      "scope": "entry",
+      "type_name": "UnitStruct",
+      "schema": null
+    },
+    "NormalStruct": {
+      "scope": "entry",
+      "type_name": "NormalStruct",
+      "schema": {
+        "Struct": [
+          {"name": "normal_field_1", "type": "u32"},
+          {"name": "normal_field_2", "type": "u32"}
+        ]
+      }
+    },
+    "NewtypeStruct": {
+      "scope": "entry",
+      "type_name": "NewtypeStruct",
+      "schema": "u32"
+    },
+    "TupleStruct": {
+      "scope": "entry",
+      "type_name": "TupleStruct",
+      "schema": {"Tuple": ["u32", "u32"]}
+    },
+    "SkipField": {
+      "scope": "entry",
+      "type_name": "SkipField",
+      "schema": {"Struct": [{"name": "normal_field", "type": "u32"}]}
+    },
+    "CompactField": {
+      "scope": "entry",
+      "type_name": "CompactField",
+      "schema": {"Struct": [{"name": "compact_field", "type": "Compact<u32>"}]}
+    },
+    "TransparentStruct": {
+      "scope": "entry",
+      "type_name": "u32",
+      "schema": {"Int": "FixedWidth"}
+    },
+    "TransparentStructExplicitInt": {
+      "scope": "entry",
+      "type_name": "u32",
+      "schema": {"Int": "FixedWidth"}
+    },
+    "TransparentStructExplicitString": {
+      "scope": "entry",
+      "type_name": "String",
+      "schema": "String"
+    },
+    "TransparentEnum": {
+      "scope": "entry",
+      "type_name": "String",
+      "schema": "String"
+    },
+    "EmptyEnum": {
+      "scope": "entry",
+      "type_name": "EmptyEnum",
+      "schema": {"Enum": []}
+    },
+    "DatalessEnum": {
+      "scope": "entry",
+      "type_name": "DatalessEnum",
+      "schema": {
+        "Enum": [
+          {"discriminant": 0, "tag": "Variant1"},
+          {"discriminant": 1, "tag": "Variant2"}
+        ]
+      }
+    },
+    "DataEnum": {
+      "scope": "entry",
+      "type_name": "DataEnum",
+      "schema": {
+        "Enum": [
+          {"discriminant": 0, "tag": "Variant1", "type": "u32"},
+          {"discriminant": 1, "tag": "Variant3", "type": "String"}
+        ]
+      }
+    },
+    "BackendTag": {
+      "scope": "entry",
+      "type_name": "BackendTag",
+      "schema": {
+        "Enum": [
+          {"discriminant": 0, "tag": "halo2-ipa-pasta"},
+          {"discriminant": 1, "tag": "halo2-bn254"},
+          {"discriminant": 2, "tag": "unsupported"}
+        ]
+      }
+    },
+    "SkipEnum": {
+      "scope": "entry",
+      "type_name": "SkipEnum",
+      "schema": {"Enum": [{"discriminant": 1, "tag": "Variant2"}]}
+    },
+    "IndexEnum": {
+      "scope": "entry",
+      "type_name": "IndexEnum",
+      "schema": {
+        "Enum": [
+          {"discriminant": 12, "tag": "Variant1"},
+          {"discriminant": 42, "tag": "Variant2"}
+        ]
+      }
+    },
+    "IndexDataEnum": {
+      "scope": "entry",
+      "type_name": "IndexDataEnum",
+      "schema": {"Enum": [{"discriminant": 42, "tag": "Variant2", "type": "u32"}]}
+    }
+  }
+}

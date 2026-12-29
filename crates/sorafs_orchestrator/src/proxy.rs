@@ -3039,6 +3039,188 @@ mod tests {
         Some((endpoint, local_addr, join_handle))
     }
 
+    fn assert_rng_failure(error: ProxyError, expected_operation: &str) {
+        match error {
+            ProxyError::RandomBytes { operation, message } => {
+                assert_eq!(operation, expected_operation);
+                assert!(message.contains("failing proxy session RNG"));
+            }
+            other => panic!("expected random bytes error, got {other}"),
+        }
+    }
+
+    fn bridge_proxy_config() -> LocalQuicProxyConfig {
+        LocalQuicProxyConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            proxy_mode: ProxyMode::Bridge,
+            emit_browser_manifest: false,
+            ..LocalQuicProxyConfig::default()
+        }
+    }
+
+    fn target_stream_frame(target: Option<&str>) -> ProxyStreamOpenV1 {
+        ProxyStreamOpenV1 {
+            version: PROXY_STREAM_VERSION,
+            service: "norito".into(),
+            authority: None,
+            target: target.map(str::to_owned),
+            route_policy_id: None,
+            exit_country: None,
+            client_id: None,
+        }
+    }
+
+    fn expected_cache_tag_message(
+        context: &CacheTagContext,
+        service: &str,
+        open_frame: &ProxyStreamOpenV1,
+        session_id: Option<&str>,
+    ) -> Vec<u8> {
+        let mut message = Vec::new();
+        message.extend_from_slice(&context.salt);
+        append_tag_component(&mut message, Some(service));
+        append_tag_component(&mut message, open_frame.authority.as_deref());
+        append_tag_component(&mut message, open_frame.target.as_deref());
+        append_tag_component(&mut message, open_frame.client_id.as_deref());
+        append_tag_component(&mut message, open_frame.route_policy_id.as_deref());
+        append_tag_component(&mut message, open_frame.exit_country.as_deref());
+        append_tag_component(&mut message, session_id);
+        message
+    }
+
+    struct ConnectedProxyTest {
+        proxy: LocalQuicProxyHandle,
+        endpoint: Endpoint,
+        connection: quinn::Connection,
+        handshake_ack: ProxyHandshakeAckV1,
+    }
+
+    impl ConnectedProxyTest {
+        async fn spawn(config: LocalQuicProxyConfig) -> Option<Self> {
+            let proxy = spawn_proxy_or_skip(config)?;
+            let (endpoint, connection) = connect_proxy_client(proxy.local_addr()).await;
+            let handshake_ack = perform_proxy_handshake(&connection).await;
+            assert!(handshake_ack.accepted);
+            Some(Self {
+                proxy,
+                endpoint,
+                connection,
+                handshake_ack,
+            })
+        }
+
+        async fn shutdown(self) {
+            self.connection.close(VarInt::from_u32(0), b"done");
+            self.endpoint.wait_idle().await;
+            self.proxy.shutdown().await;
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum BridgeTestKind {
+        Norito,
+        Car,
+        Kaigi,
+    }
+
+    async fn assert_bridge_stream(kind: BridgeTestKind) {
+        let directory = TempDir::new().expect("tempdir");
+        let index = match kind {
+            BridgeTestKind::Norito => 0,
+            BridgeTestKind::Car => 1,
+            BridgeTestKind::Kaigi => 2,
+        };
+        let (root_name, file_name, expected_payload) = [
+            ("routes", "route-alpha.norito", b"norito-bytes".as_slice()),
+            ("archives", "ledger.car", b"car-bytes".as_slice()),
+            ("kaigi", "room-alpha.norito", b"kaigi-bytes".as_slice()),
+        ][index];
+        let create_expectation = [
+            "create norito spool",
+            "create car cache",
+            "create kaigi spool",
+        ][index];
+        let write_expectation = [
+            "write norito payload",
+            "write car payload",
+            "write kaigi payload",
+        ][index];
+        let read_expectation = [
+            "read norito payload",
+            "read car payload",
+            "read kaigi payload",
+        ][index];
+        let service = ["norito", "car", "kaigi"][index];
+        let authority = ["torii.dev:9443", "torii.dev:9443", "kaigi.example:9443"][index];
+        let target = ["routes/route-alpha", "archives/ledger", "kaigi/room-alpha"][index];
+        let route_policy_id = ["policy-alpha", "policy-alpha", "policy-kaigi"][index];
+        let exit_country = ["JP", "JP", "SG"][index];
+        let client_id = ["test-client", "test-client", "kaigi-client"][index];
+        let root = directory.path().join(root_name);
+        tokio::fs::create_dir_all(&root)
+            .await
+            .expect(create_expectation);
+        tokio::fs::write(root.join(file_name), expected_payload)
+            .await
+            .expect(write_expectation);
+
+        let mut config = bridge_proxy_config();
+        match kind {
+            BridgeTestKind::Norito => {
+                config.norito_bridge = Some(ProxyNoritoBridgeConfig {
+                    spool_dir: directory.path().to_string_lossy().into_owned(),
+                    extension: Some("norito".into()),
+                });
+            }
+            BridgeTestKind::Car => {
+                config.car_bridge = Some(ProxyCarBridgeConfig {
+                    cache_dir: directory.path().to_string_lossy().into_owned(),
+                    extension: Some("car".into()),
+                    allow_zst: false,
+                });
+            }
+            BridgeTestKind::Kaigi => {
+                config.guard_cache_key_hex = Some(TEST_GUARD_KEY.into());
+                config.kaigi_bridge = Some(ProxyKaigiBridgeConfig {
+                    spool_dir: directory.path().to_string_lossy().into_owned(),
+                    extension: Some("norito".into()),
+                    room_policy: Some("authenticated".into()),
+                });
+            }
+        }
+        let open_frame = ProxyStreamOpenV1 {
+            version: PROXY_STREAM_VERSION,
+            service: service.into(),
+            authority: Some(authority.into()),
+            target: Some(target.into()),
+            route_policy_id: Some(route_policy_id.into()),
+            exit_country: Some(exit_country.into()),
+            client_id: Some(client_id.into()),
+        };
+        let Some(connected) = ConnectedProxyTest::spawn(config).await else {
+            return;
+        };
+        let (mut stream_send, mut stream_recv, ack) =
+            open_proxy_stream(&connected.connection, &open_frame).await;
+        assert!(ack.accepted);
+        assert_eq!(ack.code, STREAM_ACK_OK);
+        if matches!(kind, BridgeTestKind::Kaigi) {
+            assert_eq!(ack.message.as_deref(), Some("room-policy=authenticated"));
+            let cache_tag = ack
+                .cache_tag_hex
+                .as_ref()
+                .expect("kaigi ack should include cache tag");
+            assert_eq!(cache_tag.len(), 32);
+        }
+        stream_send.finish().expect("finish stream open");
+        let payload = stream_recv
+            .read_to_end(16 * 1024 * 1024)
+            .await
+            .expect(read_expectation);
+        assert_eq!(payload, expected_payload);
+        connected.shutdown().await;
+    }
+
     #[test]
     fn manifest_template_populates_expected_fields() {
         let config = LocalQuicProxyConfig {
@@ -3090,26 +3272,14 @@ mod tests {
     fn proxy_session_id_reports_rng_failure() {
         let error =
             generate_session_id_with_rng(&mut FailingProxyRng).expect_err("session RNG failure");
-        match error {
-            ProxyError::RandomBytes { operation, message } => {
-                assert_eq!(operation, "generating proxy session id");
-                assert!(message.contains("failing proxy session RNG"));
-            }
-            other => panic!("expected random bytes error, got {other}"),
-        }
+        assert_rng_failure(error, "generating proxy session id");
     }
 
     #[test]
     fn proxy_cache_salt_reports_rng_failure() {
         let error =
             generate_cache_salt_with_rng(&mut FailingProxyRng).expect_err("cache salt RNG failure");
-        match error {
-            ProxyError::RandomBytes { operation, message } => {
-                assert_eq!(operation, "generating proxy cache salt");
-                assert!(message.contains("failing proxy session RNG"));
-            }
-            other => panic!("expected random bytes error, got {other}"),
-        }
+        assert_rng_failure(error, "generating proxy cache salt");
     }
 
     #[test]
@@ -3156,15 +3326,12 @@ mod tests {
             .cache_tag_for(ProxyStreamService::Car, &open_frame)
             .expect("cache tag");
 
-        let mut expected_message = Vec::new();
-        expected_message.extend_from_slice(&expected_context.salt);
-        append_tag_component(&mut expected_message, Some("car"));
-        append_tag_component(&mut expected_message, open_frame.authority.as_deref());
-        append_tag_component(&mut expected_message, open_frame.target.as_deref());
-        append_tag_component(&mut expected_message, open_frame.client_id.as_deref());
-        append_tag_component(&mut expected_message, open_frame.route_policy_id.as_deref());
-        append_tag_component(&mut expected_message, open_frame.exit_country.as_deref());
-        append_tag_component(&mut expected_message, session.session_id.as_deref());
+        let expected_message = expected_cache_tag_message(
+            &expected_context,
+            "car",
+            &open_frame,
+            session.session_id.as_deref(),
+        );
 
         let expected = hex::encode_upper(hmac_sha256_128(guard_key.as_bytes(), &expected_message));
         assert_eq!(actual, expected);
@@ -3172,15 +3339,12 @@ mod tests {
         let tcp_tag = session
             .cache_tag_for(ProxyStreamService::Tcp, &open_frame)
             .expect("tcp cache tag");
-        let mut tcp_message = Vec::new();
-        tcp_message.extend_from_slice(&expected_context.salt);
-        append_tag_component(&mut tcp_message, Some("tcp"));
-        append_tag_component(&mut tcp_message, open_frame.authority.as_deref());
-        append_tag_component(&mut tcp_message, open_frame.target.as_deref());
-        append_tag_component(&mut tcp_message, open_frame.client_id.as_deref());
-        append_tag_component(&mut tcp_message, open_frame.route_policy_id.as_deref());
-        append_tag_component(&mut tcp_message, open_frame.exit_country.as_deref());
-        append_tag_component(&mut tcp_message, session.session_id.as_deref());
+        let tcp_message = expected_cache_tag_message(
+            &expected_context,
+            "tcp",
+            &open_frame,
+            session.session_id.as_deref(),
+        );
         let expected_tcp = hex::encode_upper(hmac_sha256_128(guard_key.as_bytes(), &tcp_message));
         assert_eq!(tcp_tag, expected_tcp);
     }
@@ -3207,37 +3371,13 @@ mod tests {
 
     #[test]
     fn extract_stream_target_filters_blanks() {
-        let frame = ProxyStreamOpenV1 {
-            version: PROXY_STREAM_VERSION,
-            service: "norito".into(),
-            authority: None,
-            target: Some("  routes/route-alpha  ".into()),
-            route_policy_id: None,
-            exit_country: None,
-            client_id: None,
-        };
+        let frame = target_stream_frame(Some("  routes/route-alpha  "));
         assert_eq!(extract_stream_target(&frame), Some("routes/route-alpha"));
 
-        let blank = ProxyStreamOpenV1 {
-            version: PROXY_STREAM_VERSION,
-            service: "norito".into(),
-            authority: None,
-            target: Some("   ".into()),
-            route_policy_id: None,
-            exit_country: None,
-            client_id: None,
-        };
+        let blank = target_stream_frame(Some("   "));
         assert!(extract_stream_target(&blank).is_none());
 
-        let none_target = ProxyStreamOpenV1 {
-            version: PROXY_STREAM_VERSION,
-            service: "norito".into(),
-            authority: None,
-            target: None,
-            route_policy_id: None,
-            exit_country: None,
-            client_id: None,
-        };
+        let none_target = target_stream_frame(None);
         assert!(extract_stream_target(&none_target).is_none());
     }
 
@@ -3297,22 +3437,21 @@ mod tests {
             guard_cache_key_hex: Some(TEST_GUARD_KEY.into()),
             ..LocalQuicProxyConfig::default()
         };
-        let Some(proxy) = spawn_proxy_or_skip(config.clone()) else {
+        let Some(connected) = ConnectedProxyTest::spawn(config.clone()).await else {
             return;
         };
-        let proxy_addr = proxy.local_addr();
-
-        let (endpoint, connection) = connect_proxy_client(proxy_addr).await;
-        let handshake_ack = perform_proxy_handshake(&connection).await;
-        assert!(handshake_ack.accepted);
-
-        let manifest = handshake_ack
+        let manifest = connected
+            .handshake_ack
             .manifest
+            .as_ref()
             .expect("handshake should include manifest");
         assert_eq!(manifest.telemetry_label, config.telemetry_label);
         assert_eq!(manifest.proxy_mode, config.proxy_mode);
-        let cache = manifest.cache_tagging.expect("cache tagging present");
-        let salt = cache.salt_hex.expect("cache salt present");
+        let cache = manifest
+            .cache_tagging
+            .as_ref()
+            .expect("cache tagging present");
+        let salt = cache.salt_hex.as_ref().expect("cache salt present");
         assert_eq!(salt.len(), PROXY_CACHE_TAG_SALT_LEN * 2);
         assert!(
             cache.attach_on.iter().any(|label| label == "norito")
@@ -3320,27 +3459,14 @@ mod tests {
             "expected cache tagging to advertise both norito and car services"
         );
 
-        connection.close(VarInt::from_u32(0), b"done");
-        endpoint.wait_idle().await;
-        proxy.shutdown().await;
+        connected.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn stream_rejects_version_mismatch() {
-        let config = LocalQuicProxyConfig {
-            bind_addr: "127.0.0.1:0".into(),
-            proxy_mode: ProxyMode::Bridge,
-            emit_browser_manifest: false,
-            ..LocalQuicProxyConfig::default()
-        };
-        let Some(proxy) = spawn_proxy_or_skip(config) else {
+        let Some(connected) = ConnectedProxyTest::spawn(bridge_proxy_config()).await else {
             return;
         };
-        let proxy_addr = proxy.local_addr();
-
-        let (endpoint, connection) = connect_proxy_client(proxy_addr).await;
-        let handshake_ack = perform_proxy_handshake(&connection).await;
-        assert!(handshake_ack.accepted);
 
         let open_frame = ProxyStreamOpenV1 {
             version: PROXY_STREAM_VERSION.saturating_add(1),
@@ -3352,15 +3478,13 @@ mod tests {
             client_id: Some("test-client".into()),
         };
         let (mut stream_send, mut stream_recv, stream_ack) =
-            open_proxy_stream(&connection, &open_frame).await;
+            open_proxy_stream(&connected.connection, &open_frame).await;
         assert!(!stream_ack.accepted);
         assert_eq!(stream_ack.code, STREAM_ACK_UNSUPPORTED_VERSION);
         let _ = stream_send.finish();
         let _ = stream_recv.stop(VarInt::from_u32(0));
 
-        connection.close(VarInt::from_u32(0), b"done");
-        endpoint.wait_idle().await;
-        proxy.shutdown().await;
+        connected.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3402,205 +3526,26 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn norito_bridge_streams_spool_payload() {
-        let spool_dir = TempDir::new().expect("tempdir");
-        let spool_root = spool_dir.path().join("routes");
-        tokio::fs::create_dir_all(&spool_root)
-            .await
-            .expect("create norito spool");
-        let spool_path = spool_root.join("route-alpha.norito");
-        tokio::fs::write(&spool_path, b"norito-bytes")
-            .await
-            .expect("write norito payload");
-
-        let mut config = LocalQuicProxyConfig {
-            bind_addr: "127.0.0.1:0".into(),
-            proxy_mode: ProxyMode::Bridge,
-            emit_browser_manifest: false,
-            ..LocalQuicProxyConfig::default()
-        };
-        config.norito_bridge = Some(ProxyNoritoBridgeConfig {
-            spool_dir: spool_dir.path().to_string_lossy().into_owned(),
-            extension: Some("norito".into()),
-        });
-        let Some(proxy) = spawn_proxy_or_skip(config) else {
-            return;
-        };
-        let proxy_addr = proxy.local_addr();
-
-        let (endpoint, connection) = connect_proxy_client(proxy_addr).await;
-        let handshake_ack = perform_proxy_handshake(&connection).await;
-        assert!(handshake_ack.accepted);
-
-        let open_frame = ProxyStreamOpenV1 {
-            version: PROXY_STREAM_VERSION,
-            service: "norito".into(),
-            authority: Some("torii.dev:9443".into()),
-            target: Some("routes/route-alpha".into()),
-            route_policy_id: Some("policy-alpha".into()),
-            exit_country: Some("JP".into()),
-            client_id: Some("test-client".into()),
-        };
-        let (mut stream_send, mut stream_recv, stream_ack) =
-            open_proxy_stream(&connection, &open_frame).await;
-        assert!(stream_ack.accepted);
-        assert_eq!(stream_ack.code, STREAM_ACK_OK);
-        stream_send.finish().expect("finish stream open");
-
-        let payload = stream_recv
-            .read_to_end(16 * 1024 * 1024)
-            .await
-            .expect("read norito payload");
-        assert_eq!(payload, b"norito-bytes");
-
-        connection.close(VarInt::from_u32(0), b"done");
-        endpoint.wait_idle().await;
-        proxy.shutdown().await;
+        assert_bridge_stream(BridgeTestKind::Norito).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn car_bridge_streams_archive() {
-        let cache_dir = TempDir::new().expect("tempdir");
-        let cache_root = cache_dir.path().join("archives");
-        tokio::fs::create_dir_all(&cache_root)
-            .await
-            .expect("create car cache");
-        let car_path = cache_root.join("ledger.car");
-        tokio::fs::write(&car_path, b"car-bytes")
-            .await
-            .expect("write car payload");
-
-        let mut config = LocalQuicProxyConfig {
-            bind_addr: "127.0.0.1:0".into(),
-            proxy_mode: ProxyMode::Bridge,
-            emit_browser_manifest: false,
-            ..LocalQuicProxyConfig::default()
-        };
-        config.car_bridge = Some(ProxyCarBridgeConfig {
-            cache_dir: cache_dir.path().to_string_lossy().into_owned(),
-            extension: Some("car".into()),
-            allow_zst: false,
-        });
-        let Some(proxy) = spawn_proxy_or_skip(config) else {
-            return;
-        };
-        let proxy_addr = proxy.local_addr();
-
-        let (endpoint, connection) = connect_proxy_client(proxy_addr).await;
-        let handshake_ack = perform_proxy_handshake(&connection).await;
-        assert!(handshake_ack.accepted);
-
-        let open_frame = ProxyStreamOpenV1 {
-            version: PROXY_STREAM_VERSION,
-            service: "car".into(),
-            authority: Some("torii.dev:9443".into()),
-            target: Some("archives/ledger".into()),
-            route_policy_id: Some("policy-alpha".into()),
-            exit_country: Some("JP".into()),
-            client_id: Some("test-client".into()),
-        };
-        let (mut stream_send, mut stream_recv, stream_ack) =
-            open_proxy_stream(&connection, &open_frame).await;
-        assert!(stream_ack.accepted);
-        assert_eq!(stream_ack.code, STREAM_ACK_OK);
-        stream_send.finish().expect("finish stream open");
-
-        let payload = stream_recv
-            .read_to_end(16 * 1024 * 1024)
-            .await
-            .expect("read car payload");
-        assert_eq!(payload, b"car-bytes");
-
-        connection.close(VarInt::from_u32(0), b"done");
-        endpoint.wait_idle().await;
-        proxy.shutdown().await;
+        assert_bridge_stream(BridgeTestKind::Car).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn kaigi_bridge_streams_spool_payload_with_policy() {
-        let spool_dir = TempDir::new().expect("tempdir");
-        let spool_root = spool_dir.path().join("kaigi");
-        tokio::fs::create_dir_all(&spool_root)
-            .await
-            .expect("create kaigi spool");
-        let spool_path = spool_root.join("room-alpha.norito");
-        tokio::fs::write(&spool_path, b"kaigi-bytes")
-            .await
-            .expect("write kaigi payload");
-
-        let mut config = LocalQuicProxyConfig {
-            bind_addr: "127.0.0.1:0".into(),
-            proxy_mode: ProxyMode::Bridge,
-            emit_browser_manifest: false,
-            guard_cache_key_hex: Some(TEST_GUARD_KEY.into()),
-            ..LocalQuicProxyConfig::default()
-        };
-        config.kaigi_bridge = Some(ProxyKaigiBridgeConfig {
-            spool_dir: spool_dir.path().to_string_lossy().into_owned(),
-            extension: Some("norito".into()),
-            room_policy: Some("authenticated".into()),
-        });
-        let Some(proxy) = spawn_proxy_or_skip(config) else {
-            return;
-        };
-        let proxy_addr = proxy.local_addr();
-
-        let (endpoint, connection) = connect_proxy_client(proxy_addr).await;
-        let handshake_ack = perform_proxy_handshake(&connection).await;
-        assert!(handshake_ack.accepted);
-
-        let open_frame = ProxyStreamOpenV1 {
-            version: PROXY_STREAM_VERSION,
-            service: "kaigi".into(),
-            authority: Some("kaigi.example:9443".into()),
-            target: Some("kaigi/room-alpha".into()),
-            route_policy_id: Some("policy-kaigi".into()),
-            exit_country: Some("SG".into()),
-            client_id: Some("kaigi-client".into()),
-        };
-        let (mut stream_send, mut stream_recv, stream_ack) =
-            open_proxy_stream(&connection, &open_frame).await;
-        assert!(stream_ack.accepted);
-        assert_eq!(stream_ack.code, STREAM_ACK_OK);
-        assert_eq!(
-            stream_ack.message.as_deref(),
-            Some("room-policy=authenticated")
-        );
-        let cache_tag = stream_ack
-            .cache_tag_hex
-            .as_ref()
-            .expect("kaigi ack should include cache tag");
-        assert_eq!(cache_tag.len(), 32);
-
-        stream_send.finish().expect("finish stream open");
-
-        let payload = stream_recv
-            .read_to_end(16 * 1024 * 1024)
-            .await
-            .expect("read kaigi payload");
-        assert_eq!(payload, b"kaigi-bytes");
-
-        connection.close(VarInt::from_u32(0), b"done");
-        endpoint.wait_idle().await;
-        proxy.shutdown().await;
+        assert_bridge_stream(BridgeTestKind::Kaigi).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn tcp_stream_bridge_rejects_loopback_ssrf() {
-        let config = LocalQuicProxyConfig {
-            bind_addr: "127.0.0.1:0".into(),
-            proxy_mode: ProxyMode::Bridge,
-            emit_browser_manifest: false,
-            guard_cache_key_hex: Some(TEST_GUARD_KEY.into()),
-            ..LocalQuicProxyConfig::default()
-        };
-        let Some(proxy) = spawn_proxy_or_skip(config) else {
+        let mut config = bridge_proxy_config();
+        config.guard_cache_key_hex = Some(TEST_GUARD_KEY.into());
+        let Some(connected) = ConnectedProxyTest::spawn(config).await else {
             return;
         };
-        let proxy_addr = proxy.local_addr();
-
-        let (endpoint, connection) = connect_proxy_client(proxy_addr).await;
-        let handshake_ack = perform_proxy_handshake(&connection).await;
-        assert!(handshake_ack.accepted);
 
         let open_frame = ProxyStreamOpenV1 {
             version: PROXY_STREAM_VERSION,
@@ -3612,16 +3557,14 @@ mod tests {
             client_id: Some("browser".into()),
         };
         let (mut stream_send, mut stream_recv, stream_ack) =
-            open_proxy_stream(&connection, &open_frame).await;
+            open_proxy_stream(&connected.connection, &open_frame).await;
         assert!(!stream_ack.accepted);
         assert_eq!(stream_ack.code, STREAM_ACK_BAD_REQUEST);
         assert!(stream_ack.cache_tag_hex.is_none());
         let _ = stream_send.finish();
         let _ = stream_recv.stop(VarInt::from_u32(0));
 
-        connection.close(VarInt::from_u32(0), b"done");
-        endpoint.wait_idle().await;
-        proxy.shutdown().await;
+        connected.shutdown().await;
     }
 
     async fn connect_proxy_client(proxy_addr: SocketAddr) -> (Endpoint, quinn::Connection) {

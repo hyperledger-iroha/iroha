@@ -449,6 +449,21 @@ fn project_kagemusha_v4_verifier(
     }
 }
 
+fn project_kagemusha_v4_artifact_set(
+    artifact_set: kagemusha_terminal_registry_v4::KagemushaAuthenticatedArtifactSetV4,
+) -> KagemushaAuthenticatedArtifactSetReadinessV4 {
+    KagemushaAuthenticatedArtifactSetReadinessV4 {
+        generation: artifact_set.generation,
+        manifest_sha256: artifact_set.manifest_sha256,
+        release_policy_sha256: artifact_set.release_policy_sha256,
+        release_attestation_sha256: artifact_set.release_attestation_sha256,
+        activation_height: artifact_set.activation_height,
+        withdrawal_height: artifact_set.withdrawal_height,
+        max_proof_bytes: artifact_set.max_proof_bytes,
+        asset_scale: artifact_set.asset_scale,
+    }
+}
+
 /// Resolve the exact active ABI-21 Eq/Ep registry release for Torii readiness.
 ///
 /// This is read-only and does not admit, verify, or redeem a transaction.
@@ -496,17 +511,7 @@ pub fn resolve_kagemusha_recursive_readiness_v4(
                 .to_owned(),
         );
     }
-    let resolved_artifact_set = resolved.artifact_set();
-    let artifact_set = KagemushaAuthenticatedArtifactSetReadinessV4 {
-        generation: resolved_artifact_set.generation,
-        manifest_sha256: resolved_artifact_set.manifest_sha256,
-        release_policy_sha256: resolved_artifact_set.release_policy_sha256,
-        release_attestation_sha256: resolved_artifact_set.release_attestation_sha256,
-        activation_height: resolved_artifact_set.activation_height,
-        withdrawal_height: resolved_artifact_set.withdrawal_height,
-        max_proof_bytes: resolved_artifact_set.max_proof_bytes,
-        asset_scale: resolved_artifact_set.asset_scale,
-    };
+    let artifact_set = project_kagemusha_v4_artifact_set(resolved.artifact_set());
     Ok(Some(KagemushaRecursiveReadinessV4 {
         step_eq: project_kagemusha_v4_verifier(
             iroha_data_model::offline::KagemushaPastaCycleParityV1::StepEq,
@@ -628,17 +633,7 @@ pub fn resolve_kagemusha_recursive_transaction_release_v4(
         );
     }
 
-    let resolved_artifact_set = resolved.artifact_set();
-    let artifact_set = KagemushaAuthenticatedArtifactSetReadinessV4 {
-        generation: resolved_artifact_set.generation,
-        manifest_sha256: resolved_artifact_set.manifest_sha256,
-        release_policy_sha256: resolved_artifact_set.release_policy_sha256,
-        release_attestation_sha256: resolved_artifact_set.release_attestation_sha256,
-        activation_height: resolved_artifact_set.activation_height,
-        withdrawal_height: resolved_artifact_set.withdrawal_height,
-        max_proof_bytes: resolved_artifact_set.max_proof_bytes,
-        asset_scale: resolved_artifact_set.asset_scale,
-    };
+    let artifact_set = project_kagemusha_v4_artifact_set(resolved.artifact_set());
     Ok(KagemushaRecursiveTransactionReleaseV4 {
         step_eq: project_kagemusha_v4_verifier(
             iroha_data_model::offline::KagemushaPastaCycleParityV1::StepEq,
@@ -8007,6 +8002,18 @@ pub mod isi {
             )
         }
 
+        fn offline_state_from_world(world: World) -> State {
+            State::new(
+                world,
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+            )
+        }
+
+        fn offline_policy_fixture(message: &str) -> OfflineDeviceAttestationPolicy {
+            default_offline_device_attestation_policy().expect(message)
+        }
+
         fn offline_holding_limit_test_state(
             escrow_balance: Option<u32>,
         ) -> (State, AssetDefinitionId, AssetId, AccountId) {
@@ -8036,11 +8043,7 @@ pub mod isi {
                 assets,
                 [],
             );
-            let mut state = State::new(
-                world,
-                Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test(),
-            );
+            let mut state = offline_state_from_world(world);
             let mut settlement = iroha_config::parameters::actual::Settlement::default();
             settlement
                 .offline
@@ -8219,10 +8222,9 @@ pub mod isi {
             );
             state_transaction.settlement.offline.enabled = false;
 
-            SetOfflineDeviceAttestationPolicy::new(
-                default_offline_device_attestation_policy()
-                    .expect("built-in policy fixture must be valid"),
-            )
+            SetOfflineDeviceAttestationPolicy::new(offline_policy_fixture(
+                "built-in policy fixture must be valid",
+            ))
             .execute(&ALICE_ID, &mut state_transaction)
             .expect("process-local service switches must not affect consensus execution");
             assert!(
@@ -8236,8 +8238,8 @@ pub mod isi {
         }
 
         fn release_activation_device_policy() -> OfflineDeviceAttestationPolicy {
-            let mut policy = default_offline_device_attestation_policy()
-                .expect("built-in roots form a valid activation-policy template");
+            let mut policy =
+                offline_policy_fixture("built-in roots form a valid activation-policy template");
             policy.require_ios_app_policy = true;
             policy.require_android_app_policy = true;
             policy.ios_apps = vec![ios_assertion_policy(false)];
@@ -8409,8 +8411,7 @@ pub mod isi {
                 "unexpected missing-policy rejection: {error}"
             );
 
-            let policy = default_offline_device_attestation_policy()
-                .expect("bundled roots form a valid policy template");
+            let policy = offline_policy_fixture("bundled roots form a valid policy template");
             state_transaction.world.smart_contract_state.insert(
                 (*OFFLINE_DEVICE_ATTESTATION_POLICY_STATE_KEY).clone(),
                 norito::to_bytes(&policy).expect("policy must encode"),
@@ -8422,15 +8423,19 @@ pub mod isi {
             );
         }
 
-        fn offline_test_header() -> BlockHeader {
+        fn offline_test_header_at(timestamp_ms: u64, height_message: &str) -> BlockHeader {
             BlockHeader::new(
-                NonZeroU64::new(1).expect("nonzero block height"),
+                NonZeroU64::new(1).expect(height_message),
                 None,
                 None,
                 None,
-                POLICY_TEST_TIME_MS,
+                timestamp_ms,
                 0,
             )
+        }
+
+        fn offline_test_header() -> BlockHeader {
+            offline_test_header_at(POLICY_TEST_TIME_MS, "nonzero block height")
         }
 
         fn offline_test_asset(account: &AccountId) -> AssetId {
@@ -8594,12 +8599,27 @@ pub mod isi {
             authorization
         }
 
+        fn android_online_fixture(
+            seed: u8,
+            expires_at_ms: u64,
+        ) -> (
+            AssetDefinitionId,
+            OfflineDeviceAttestationRegistration,
+            KagemushaRequestAuthorizationV2,
+        ) {
+            let asset = offline_test_asset(&ALICE_ID).definition().clone();
+            let assertion_key = online_assertion_signing_key(seed);
+            let registration =
+                android_online_registration(&ALICE_ID, &asset, &assertion_key, expires_at_ms);
+            let authorization = android_online_authorization(&registration, &assertion_key);
+            (asset, registration, authorization)
+        }
+
         fn install_android_online_registration(
             state_transaction: &mut StateTransaction<'_, '_>,
             registration: OfflineDeviceAttestationRegistration,
         ) -> StatePath {
-            let mut policy =
-                default_offline_device_attestation_policy().expect("built-in attestation roots");
+            let mut policy = offline_policy_fixture("built-in attestation roots");
             policy.require_android_app_policy = true;
             policy.android_apps = vec![OfflineAndroidAppAttestationPolicy {
                 package_name: "com.pk.retailwallet".to_owned(),
@@ -8704,15 +8724,8 @@ pub mod isi {
             let state = offline_test_state();
             let mut block = state.block(offline_test_header());
             let mut state_transaction = block.transaction();
-            let asset = offline_test_asset(&ALICE_ID).definition().clone();
-            let assertion_key = online_assertion_signing_key(0x61);
-            let registration = android_online_registration(
-                &ALICE_ID,
-                &asset,
-                &assertion_key,
-                POLICY_TEST_TIME_MS + 60_000,
-            );
-            let authorization = android_online_authorization(&registration, &assertion_key);
+            let (asset, registration, authorization) =
+                android_online_fixture(0x61, POLICY_TEST_TIME_MS + 60_000);
             let state_key =
                 install_android_online_registration(&mut state_transaction, registration);
             let before = state_transaction
@@ -8757,15 +8770,8 @@ pub mod isi {
             let state = offline_test_state();
             let mut block = state.block(offline_test_header());
             let mut state_transaction = block.transaction();
-            let asset = offline_test_asset(&ALICE_ID).definition().clone();
-            let assertion_key = online_assertion_signing_key(0x66);
-            let registration = android_online_registration(
-                &ALICE_ID,
-                &asset,
-                &assertion_key,
-                POLICY_TEST_TIME_MS + 60_000,
-            );
-            let authorization = android_online_authorization(&registration, &assertion_key);
+            let (asset, registration, authorization) =
+                android_online_fixture(0x66, POLICY_TEST_TIME_MS + 60_000);
             let state_key =
                 install_android_online_registration(&mut state_transaction, registration);
             let registration_before = state_transaction
@@ -8816,15 +8822,8 @@ pub mod isi {
             let state = offline_test_state();
             let mut block = state.block(offline_test_header());
             let mut state_transaction = block.transaction();
-            let asset = offline_test_asset(&ALICE_ID).definition().clone();
-            let assertion_key = online_assertion_signing_key(0x67);
-            let registration = android_online_registration(
-                &ALICE_ID,
-                &asset,
-                &assertion_key,
-                POLICY_TEST_TIME_MS + 60_000,
-            );
-            let authorization = android_online_authorization(&registration, &assertion_key);
+            let (asset, registration, authorization) =
+                android_online_fixture(0x67, POLICY_TEST_TIME_MS + 60_000);
             let state_key =
                 install_android_online_registration(&mut state_transaction, registration.clone());
             state_transaction.world.smart_contract_state.insert(
@@ -8849,15 +8848,8 @@ pub mod isi {
             let state = offline_test_state();
             let mut block = state.block(offline_test_header());
             let mut state_transaction = block.transaction();
-            let asset = offline_test_asset(&ALICE_ID).definition().clone();
-            let assertion_key = online_assertion_signing_key(0x62);
-            let registration = android_online_registration(
-                &ALICE_ID,
-                &asset,
-                &assertion_key,
-                POLICY_TEST_TIME_MS + 60_000,
-            );
-            let authorization = android_online_authorization(&registration, &assertion_key);
+            let (asset, registration, authorization) =
+                android_online_fixture(0x62, POLICY_TEST_TIME_MS + 60_000);
             install_android_online_registration(&mut state_transaction, registration.clone());
 
             let mut cross_account = authorization.clone();
@@ -8930,15 +8922,8 @@ pub mod isi {
             let state = offline_test_state();
             let mut block = state.block(offline_test_header());
             let mut state_transaction = block.transaction();
-            let asset = offline_test_asset(&ALICE_ID).definition().clone();
-            let assertion_key = online_assertion_signing_key(0x64);
-            let registration = android_online_registration(
-                &ALICE_ID,
-                &asset,
-                &assertion_key,
-                POLICY_TEST_TIME_MS + 60_000,
-            );
-            let authorization = android_online_authorization(&registration, &assertion_key);
+            let (asset, registration, authorization) =
+                android_online_fixture(0x64, POLICY_TEST_TIME_MS + 60_000);
             install_android_online_registration(&mut state_transaction, registration);
 
             let replay_markers =
@@ -8967,16 +8952,8 @@ pub mod isi {
                 "same operation/nonce/payload with changed authorization bytes must conflict",
             );
 
-            let expired_registration = android_online_registration(
-                &ALICE_ID,
-                &asset,
-                &online_assertion_signing_key(0x65),
-                POLICY_TEST_TIME_MS,
-            );
-            let expired_authorization = android_online_authorization(
-                &expired_registration,
-                &online_assertion_signing_key(0x65),
-            );
+            let (_, expired_registration, expired_authorization) =
+                android_online_fixture(0x65, POLICY_TEST_TIME_MS);
             install_android_online_registration(&mut state_transaction, expired_registration);
             assert!(
                 ensure_registered_kagemusha_v2_device(
@@ -9344,8 +9321,8 @@ pub mod isi {
         #[test]
         fn exact_direct_and_role_policy_manager_permissions_can_update_policy() {
             for source in [GrantSource::Direct, GrantSource::Role] {
-                let policy = default_offline_device_attestation_policy()
-                    .expect("bundled offline attestation policy must decode");
+                let policy =
+                    offline_policy_fixture("bundled offline attestation policy must decode");
                 let state = offline_test_state();
                 let mut block = state.block(offline_test_header());
                 let mut state_transaction = block.transaction();
@@ -9392,8 +9369,8 @@ pub mod isi {
                 RejectedPolicyUpdate::UnsupportedVersion,
                 RejectedPolicyUpdate::MissingTrustedRoots,
             ] {
-                let baseline = default_offline_device_attestation_policy()
-                    .expect("bundled offline attestation policy must decode");
+                let baseline =
+                    offline_policy_fixture("bundled offline attestation policy must decode");
                 let baseline_bytes =
                     norito::to_bytes(&baseline).expect("baseline policy must encode");
                 let mut candidate = baseline.clone();
@@ -9505,20 +9482,8 @@ pub mod isi {
             world
                 .account_roles
                 .insert(RoleIdWithOwner::new(authority.clone(), role_id.clone()), ());
-            let state = State::new(
-                world,
-                Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test(),
-            );
-            let header = BlockHeader::new(
-                NonZeroU64::new(1).expect("non-zero height"),
-                None,
-                None,
-                None,
-                0,
-                0,
-            );
-            let mut block = state.block(header);
+            let state = offline_state_from_world(world);
+            let mut block = state.block(offline_test_header_at(0, "non-zero height"));
             let mut state_transaction = block.transaction();
 
             assert!(
@@ -9569,20 +9534,8 @@ pub mod isi {
             world
                 .account_roles
                 .insert(RoleIdWithOwner::new(authority.clone(), role_id.clone()), ());
-            let state = State::new(
-                world,
-                Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test(),
-            );
-            let header = BlockHeader::new(
-                NonZeroU64::new(1).expect("non-zero height"),
-                None,
-                None,
-                None,
-                0,
-                0,
-            );
-            let mut block = state.block(header);
+            let state = offline_state_from_world(world);
+            let mut block = state.block(offline_test_header_at(0, "non-zero height"));
             let mut state_transaction = block.transaction();
 
             assert!(
@@ -9649,6 +9602,24 @@ pub mod isi {
             }
         }
 
+        fn validate_ios_fixture_extensions(
+            parsed: &IosAppAttestAssertionAuthData,
+            allow_legacy: bool,
+        ) -> Result<(), Error> {
+            validate_ios_app_attest_extensions_against_policy(
+                &ios_assertion_policy(allow_legacy),
+                parsed.extensions.as_ref(),
+            )
+        }
+
+        fn ensure_ios_fixture_app_allowed(
+            policy: &OfflineDeviceAttestationPolicy,
+            app: &OfflineIosAppAttestationPolicy,
+        ) -> Result<(), Error> {
+            ensure_ios_app_allowed_by_policy(policy, &app.team_id, &app.bundle_id, &app.environment)
+                .map(|_| ())
+        }
+
         #[test]
         fn ios_assertion_auth_data_enforces_exact_extensions_and_policy() {
             let rp_id_hash = [0xA5; 32];
@@ -9663,11 +9634,8 @@ pub mod isi {
                 .expect("extension-bearing assertion authData");
             assert_eq!(parsed.rp_id_hash, rp_id_hash);
             assert_eq!(parsed.sign_count, 1);
-            validate_ios_app_attest_extensions_against_policy(
-                &ios_assertion_policy(false),
-                parsed.extensions.as_ref(),
-            )
-            .expect("the exact governed category and bundle version are accepted");
+            validate_ios_fixture_extensions(&parsed, false)
+                .expect("the exact governed category and bundle version are accepted");
 
             let reverse_order = ciborium::value::Value::Map(vec![
                 (
@@ -9712,11 +9680,7 @@ pub mod isi {
             let parsed = parse_ios_app_attest_assertion_auth_data(&wrong_category)
                 .expect("well-formed but unlisted extension values");
             assert!(
-                validate_ios_app_attest_extensions_against_policy(
-                    &ios_assertion_policy(false),
-                    parsed.extensions.as_ref(),
-                )
-                .is_err(),
+                validate_ios_fixture_extensions(&parsed, false).is_err(),
                 "an unlisted validation category must fail closed",
             );
 
@@ -9730,11 +9694,7 @@ pub mod isi {
             let parsed = parse_ios_app_attest_assertion_auth_data(&wrong_version)
                 .expect("well-formed but unlisted bundle version");
             assert!(
-                validate_ios_app_attest_extensions_against_policy(
-                    &ios_assertion_policy(false),
-                    parsed.extensions.as_ref(),
-                )
-                .is_err(),
+                validate_ios_fixture_extensions(&parsed, false).is_err(),
                 "an unlisted bundle version must fail closed",
             );
         }
@@ -9845,17 +9805,10 @@ pub mod isi {
             let parsed = parse_ios_app_attest_assertion_auth_data(&legacy)
                 .expect("legacy 37-byte assertion authData is structurally valid");
             assert!(parsed.extensions.is_none());
-            validate_ios_app_attest_extensions_against_policy(
-                &ios_assertion_policy(true),
-                parsed.extensions.as_ref(),
-            )
-            .expect("legacy authData is accepted only when explicitly governed");
+            validate_ios_fixture_extensions(&parsed, true)
+                .expect("legacy authData is accepted only when explicitly governed");
             assert!(
-                validate_ios_app_attest_extensions_against_policy(
-                    &ios_assertion_policy(false),
-                    parsed.extensions.as_ref(),
-                )
-                .is_err(),
+                validate_ios_fixture_extensions(&parsed, false).is_err(),
                 "implicit legacy fallback must be rejected",
             );
 
@@ -9885,8 +9838,7 @@ pub mod isi {
 
         #[test]
         fn ios_policy_rejects_reserved_or_inappropriate_validation_categories() {
-            let mut policy = default_offline_device_attestation_policy()
-                .expect("built-in roots form a valid test policy");
+            let mut policy = offline_policy_fixture("built-in roots form a valid test policy");
             policy.require_ios_app_policy = true;
             policy.ios_apps = vec![ios_assertion_policy(true)];
             validate_offline_attestation_policy(&policy, 0)
@@ -9902,41 +9854,23 @@ pub mod isi {
 
         #[test]
         fn ios_app_admission_requires_explicit_pinned_policy() {
-            let mut policy = default_offline_device_attestation_policy()
-                .expect("built-in roots form a valid test policy");
+            let mut policy = offline_policy_fixture("built-in roots form a valid test policy");
             let app = ios_assertion_policy(true);
 
             assert!(
-                ensure_ios_app_allowed_by_policy(
-                    &policy,
-                    &app.team_id,
-                    &app.bundle_id,
-                    &app.environment,
-                )
-                .is_err(),
+                ensure_ios_fixture_app_allowed(&policy, &app).is_err(),
                 "the consensus default must not admit an arbitrary iOS app",
             );
 
             policy.ios_apps = vec![app.clone()];
             assert!(
-                ensure_ios_app_allowed_by_policy(
-                    &policy,
-                    &app.team_id,
-                    &app.bundle_id,
-                    &app.environment,
-                )
-                .is_err(),
+                ensure_ios_fixture_app_allowed(&policy, &app).is_err(),
                 "a pinned iOS app must remain disabled until governance enables App Attest",
             );
 
             policy.require_ios_app_policy = true;
-            ensure_ios_app_allowed_by_policy(
-                &policy,
-                &app.team_id,
-                &app.bundle_id,
-                &app.environment,
-            )
-            .expect("the exact enabled iOS app identity is accepted");
+            ensure_ios_fixture_app_allowed(&policy, &app)
+                .expect("the exact enabled iOS app identity is accepted");
             assert!(
                 ensure_ios_app_allowed_by_policy(
                     &policy,
@@ -9951,8 +9885,7 @@ pub mod isi {
 
         #[test]
         fn registration_lifetime_requires_one_continuously_active_platform_root() {
-            let mut policy = default_offline_device_attestation_policy()
-                .expect("built-in roots form a valid test policy");
+            let mut policy = offline_policy_fixture("built-in roots form a valid test policy");
             let mut android_roots: Vec<_> = policy
                 .trusted_roots
                 .iter_mut()
@@ -9996,8 +9929,7 @@ pub mod isi {
         fn android_app_admission_requires_explicit_pinned_policy() {
             let package_name = "com.pk.retailwallet";
             let signing_digest = [0xE9; 32];
-            let mut policy = default_offline_device_attestation_policy()
-                .expect("built-in roots form a valid test policy");
+            let mut policy = offline_policy_fixture("built-in roots form a valid test policy");
 
             assert!(
                 ensure_android_app_allowed_by_policy(&policy, package_name, &signing_digest,)

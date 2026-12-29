@@ -1082,12 +1082,63 @@ mod tests {
         Hash::new(encode_gas_schedule_descriptor(descriptor))
     }
 
-    fn assert_descriptor_mutation_changes_hash(mutator: impl FnOnce(&mut GasScheduleDescriptor)) {
+    enum IndexedMutation {
+        ParameterValue,
+        ParameterName,
+        SyscallFormula,
+        SyscallParameters,
+        SyscallMinimumGas,
+        PhaseName,
+        PhaseTag,
+    }
+
+    fn assert_descriptor_mutation_changes_hash(mutator: fn(&mut GasScheduleDescriptor)) {
         let canonical = canonical_gas_schedule_descriptor();
         let canonical_hash = descriptor_hash(&canonical);
         let mut changed = canonical;
         mutator(&mut changed);
         assert_ne!(descriptor_hash(&changed), canonical_hash);
+    }
+
+    fn assert_indexed_mutation_changes_hash(index: usize, mutation: IndexedMutation) {
+        let canonical = canonical_gas_schedule_descriptor();
+        let canonical_hash = descriptor_hash(&canonical);
+        let mut changed = canonical;
+        match mutation {
+            IndexedMutation::ParameterValue => {
+                changed.parameters[index].value = changed.parameters[index].value.wrapping_add(1);
+            }
+            IndexedMutation::ParameterName => {
+                changed.parameters[index].name = "mutated_parameter";
+            }
+            IndexedMutation::SyscallFormula => changed.syscalls[index].formula ^= 0x80,
+            IndexedMutation::SyscallParameters => changed.syscalls[index].parameters ^= 0x80,
+            IndexedMutation::SyscallMinimumGas => {
+                changed.syscalls[index].minimum_gas =
+                    changed.syscalls[index].minimum_gas.wrapping_add(1);
+            }
+            IndexedMutation::PhaseName => {
+                changed.staged_phases[index].name = "MutatedPhase";
+            }
+            IndexedMutation::PhaseTag => changed.staged_phases[index].tag ^= 0x80,
+        }
+        assert_ne!(descriptor_hash(&changed), canonical_hash);
+    }
+
+    fn assert_formula_parameters(expected: &[(&str, u64)]) {
+        let canonical = canonical_gas_schedule_descriptor();
+        for &(name, value) in expected {
+            let matches = canonical
+                .parameters
+                .iter()
+                .enumerate()
+                .filter(|(_, parameter)| parameter.name == name)
+                .collect::<Vec<_>>();
+            assert_eq!(matches.len(), 1, "descriptor coverage for {name}");
+            let (index, parameter) = matches[0];
+            assert_eq!(parameter.value, value, "descriptor value for {name}");
+            assert_indexed_mutation_changes_hash(index, IndexedMutation::ParameterValue);
+        }
     }
 
     #[test]
@@ -1106,12 +1157,8 @@ mod tests {
         let canonical = canonical_gas_schedule_descriptor();
         assert!(!canonical.parameters.is_empty());
         for index in 0..canonical.parameters.len() {
-            assert_descriptor_mutation_changes_hash(|changed| {
-                changed.parameters[index].value = changed.parameters[index].value.wrapping_add(1);
-            });
-            assert_descriptor_mutation_changes_hash(|changed| {
-                changed.parameters[index].name = "mutated_parameter";
-            });
+            assert_indexed_mutation_changes_hash(index, IndexedMutation::ParameterValue);
+            assert_indexed_mutation_changes_hash(index, IndexedMutation::ParameterName);
         }
         assert_descriptor_mutation_changes_hash(|changed| changed.parameters.swap(0, 1));
     }
@@ -1132,21 +1179,7 @@ mod tests {
             ),
             ("ledger_query_per_byte", LEDGER_QUERY_GAS_PER_BYTE),
         ];
-        let canonical = canonical_gas_schedule_descriptor();
-        for (name, value) in expected {
-            let matches = canonical
-                .parameters
-                .iter()
-                .enumerate()
-                .filter(|(_, parameter)| parameter.name == name)
-                .collect::<Vec<_>>();
-            assert_eq!(matches.len(), 1, "descriptor coverage for {name}");
-            let (index, parameter) = matches[0];
-            assert_eq!(parameter.value, value, "descriptor value for {name}");
-            assert_descriptor_mutation_changes_hash(|changed| {
-                changed.parameters[index].value = changed.parameters[index].value.wrapping_add(1);
-            });
-        }
+        assert_formula_parameters(&expected);
         assert_eq!(
             ledger_query_gas_v1(
                 LEDGER_QUERY_GAS_BASE_ITERABLE,
@@ -1200,21 +1233,7 @@ mod tests {
                 ED25519_BATCH_DECODE_LIMITS.max_nesting_depth() as u64,
             ),
         ];
-        let canonical = canonical_gas_schedule_descriptor();
-        for (name, value) in expected {
-            let matches = canonical
-                .parameters
-                .iter()
-                .enumerate()
-                .filter(|(_, parameter)| parameter.name == name)
-                .collect::<Vec<_>>();
-            assert_eq!(matches.len(), 1, "descriptor coverage for {name}");
-            let (index, parameter) = matches[0];
-            assert_eq!(parameter.value, value, "descriptor value for {name}");
-            assert_descriptor_mutation_changes_hash(|changed| {
-                changed.parameters[index].value = changed.parameters[index].value.wrapping_add(1);
-            });
-        }
+        assert_formula_parameters(&expected);
         assert_eq!(
             ed25519_batch_extra_gas(123, 2),
             123 * ED25519_BATCH_GAS_PER_PAYLOAD_BYTE + 2 * ED25519_BATCH_GAS_PER_ENTRY,
@@ -1258,21 +1277,7 @@ mod tests {
                 decode_limits.max_nesting_depth() as u64,
             ),
         ];
-        let canonical = canonical_gas_schedule_descriptor();
-        for (name, value) in expected {
-            let matches = canonical
-                .parameters
-                .iter()
-                .enumerate()
-                .filter(|(_, parameter)| parameter.name == name)
-                .collect::<Vec<_>>();
-            assert_eq!(matches.len(), 1, "descriptor coverage for {name}");
-            let (index, parameter) = matches[0];
-            assert_eq!(parameter.value, value, "descriptor value for {name}");
-            assert_descriptor_mutation_changes_hash(|changed| {
-                changed.parameters[index].value = changed.parameters[index].value.wrapping_add(1);
-            });
-        }
+        assert_formula_parameters(&expected);
         assert_eq!(vrf_verify_gas(2, 100), 500_564);
     }
 
@@ -1299,16 +1304,9 @@ mod tests {
             assert_eq!(syscall.formula, 16);
             assert_eq!(syscall.parameters, 11);
             assert_eq!(syscall.minimum_gas, vrf_verify_gas(1, 0));
-            assert_descriptor_mutation_changes_hash(|changed| {
-                changed.syscalls[index].formula ^= 0x80;
-            });
-            assert_descriptor_mutation_changes_hash(|changed| {
-                changed.syscalls[index].parameters ^= 0x80;
-            });
-            assert_descriptor_mutation_changes_hash(|changed| {
-                changed.syscalls[index].minimum_gas =
-                    changed.syscalls[index].minimum_gas.wrapping_add(1);
-            });
+            assert_indexed_mutation_changes_hash(index, IndexedMutation::SyscallFormula);
+            assert_indexed_mutation_changes_hash(index, IndexedMutation::SyscallParameters);
+            assert_indexed_mutation_changes_hash(index, IndexedMutation::SyscallMinimumGas);
         }
     }
 
@@ -1342,16 +1340,9 @@ mod tests {
             assert_eq!(syscall.formula, 15);
             assert_eq!(syscall.parameters, 10);
             assert_eq!(syscall.minimum_gas, LEDGER_QUERY_GAS_BASE_SINGULAR);
-            assert_descriptor_mutation_changes_hash(|changed| {
-                changed.syscalls[index].formula ^= 0x80;
-            });
-            assert_descriptor_mutation_changes_hash(|changed| {
-                changed.syscalls[index].parameters ^= 0x80;
-            });
-            assert_descriptor_mutation_changes_hash(|changed| {
-                changed.syscalls[index].minimum_gas =
-                    changed.syscalls[index].minimum_gas.wrapping_add(1);
-            });
+            assert_indexed_mutation_changes_hash(index, IndexedMutation::SyscallFormula);
+            assert_indexed_mutation_changes_hash(index, IndexedMutation::SyscallParameters);
+            assert_indexed_mutation_changes_hash(index, IndexedMutation::SyscallMinimumGas);
         }
     }
 
@@ -1368,12 +1359,8 @@ mod tests {
                 phase.name,
                 crate::syscall_metering::SyscallMeteringPhase::ALL[index].descriptor_name()
             );
-            assert_descriptor_mutation_changes_hash(|changed| {
-                changed.staged_phases[index].name = "MutatedPhase";
-            });
-            assert_descriptor_mutation_changes_hash(|changed| {
-                changed.staged_phases[index].tag ^= 0x80;
-            });
+            assert_indexed_mutation_changes_hash(index, IndexedMutation::PhaseName);
+            assert_indexed_mutation_changes_hash(index, IndexedMutation::PhaseTag);
         }
         assert_descriptor_mutation_changes_hash(|changed| changed.staged_phases.swap(0, 1));
         assert_descriptor_mutation_changes_hash(|changed| {

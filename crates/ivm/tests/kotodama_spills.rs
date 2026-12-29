@@ -1,10 +1,10 @@
 //! Tests that exercise spilled temporaries and nested calls with spills.
 
+use crate::common;
 use ivm::{
     IVM, LiteralKindV1, ProgramMetadata, decode_literal_descriptor, encoding, host::DefaultHost,
     instruction, kotodama::compiler::Compiler as KotodamaCompiler,
 };
-mod common;
 
 #[test]
 fn many_locals_force_spills_and_compute() {

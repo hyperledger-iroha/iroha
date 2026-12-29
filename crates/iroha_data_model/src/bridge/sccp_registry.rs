@@ -2811,6 +2811,7 @@ fn blake2b256(prefix: &[u8], payload: &[u8]) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
+    use super::SccpRouteValidationError::*;
     use super::*;
     use norito::codec::DecodeAll as _;
 
@@ -2871,14 +2872,21 @@ mod tests {
         }
     }
 
-    fn outbound_proof_policy() -> SccpOutboundProofPolicyV1 {
+    fn proof_policy_fixture(
+        circuit_commitment: [u8; 32],
+        witness_generator_commitment: [u8; 32],
+        checkpoint_height: u64,
+        checkpoint_block_hash: [u8; 32],
+        checkpoint_context_id: [u8; 32],
+        checkpoint_finality_artifact_hash: [u8; 32],
+    ) -> SccpOutboundProofPolicyV1 {
         SccpOutboundProofPolicyV1 {
             version: 1,
             semantic_profile: SccpSemanticProofProfileV1::SoraTairaFinalityInclusionGroth16Bn254(
                 SccpGroth16Bn254SemanticCircuitV1 {
                     version: 1,
-                    circuit_commitment: [0x71; 32],
-                    witness_generator_commitment: [0x72; 32],
+                    circuit_commitment,
+                    witness_generator_commitment,
                     public_signal_schema_hash: sccp_groth16_bn254_public_signal_schema_hash_v1(),
                 },
             ),
@@ -2887,12 +2895,18 @@ mod tests {
                 source_network: SccpNetworkV1::SoraTaira,
                 protocol_version: PROTOCOL_VERSION,
                 chain_id_hash: sccp_sora_taira_chain_id_hash_v1(),
-                checkpoint_height: 5,
-                checkpoint_block_hash: [0x73; 32],
-                checkpoint_context_id: [0x74; 32],
-                checkpoint_finality_artifact_hash: [0x75; 32],
+                checkpoint_height,
+                checkpoint_block_hash,
+                checkpoint_context_id,
+                checkpoint_finality_artifact_hash,
             },
         }
+    }
+
+    fn outbound_proof_policy() -> SccpOutboundProofPolicyV1 {
+        proof_policy_fixture(
+            [0x71; 32], [0x72; 32], 5, [0x73; 32], [0x74; 32], [0x75; 32],
+        )
     }
 
     fn sora_outbound_execution_policy() -> SccpSoraOutboundExecutionPolicyV1 {
@@ -2908,6 +2922,28 @@ mod tests {
             },
             gas_limit: 50_000_000,
         }
+    }
+
+    fn settlement() -> SccpSoraSettlementV1 {
+        SccpSoraSettlementV1 {
+            asset_definition_id: sccp_v1_taira_xor_asset_definition_id(),
+            custody_account_id: AccountId::new(
+                SIGNATORY.parse().expect("valid custody public key"),
+            ),
+            payload_amount_scale: SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
+        }
+    }
+
+    fn terminal_cutoff(
+        activation: SccpRouteActivationV1,
+        trust_anchor_hash: [u8; 32],
+    ) -> Option<SccpInboundFinalityCutoffV1> {
+        activation
+            .is_terminal()
+            .then_some(SccpInboundFinalityCutoffV1 {
+                trust_anchor_hash,
+                max_anchor_interval_height: 100,
+            })
     }
 
     fn lane() -> SccpLaneIdV1 {
@@ -2963,27 +2999,9 @@ mod tests {
     /// Cross-language Solana fixture shared byte-for-byte with
     /// `javascript/iroha_js/test/sccpExact.test.js`.
     fn solana_outbound_proof_policy() -> SccpOutboundProofPolicyV1 {
-        SccpOutboundProofPolicyV1 {
-            version: 1,
-            semantic_profile: SccpSemanticProofProfileV1::SoraTairaFinalityInclusionGroth16Bn254(
-                SccpGroth16Bn254SemanticCircuitV1 {
-                    version: 1,
-                    circuit_commitment: [0xc1; 32],
-                    witness_generator_commitment: [0xc2; 32],
-                    public_signal_schema_hash: sccp_groth16_bn254_public_signal_schema_hash_v1(),
-                },
-            ),
-            sora_finality_anchor: SccpSoraFinalityAnchorV1 {
-                version: 1,
-                source_network: SccpNetworkV1::SoraTaira,
-                protocol_version: PROTOCOL_VERSION,
-                chain_id_hash: sccp_sora_taira_chain_id_hash_v1(),
-                checkpoint_height: 7,
-                checkpoint_block_hash: [0xa1; 32],
-                checkpoint_context_id: [0xa2; 32],
-                checkpoint_finality_artifact_hash: [0xa3; 32],
-            },
-        }
+        proof_policy_fixture(
+            [0xc1; 32], [0xc2; 32], 7, [0xa1; 32], [0xa2; 32], [0xa3; 32],
+        )
     }
 
     fn solana_deployment() -> SccpSolanaDestinationDeploymentV1 {
@@ -3038,12 +3056,7 @@ mod tests {
             asset_key: "xor".to_owned(),
             revision: 1,
             activation,
-            inbound_finality_cutoff: activation.is_terminal().then_some(
-                SccpInboundFinalityCutoffV1 {
-                    trust_anchor_hash: [0xa1; 32],
-                    max_anchor_interval_height: 100,
-                },
-            ),
+            inbound_finality_cutoff: terminal_cutoff(activation, [0xa1; 32]),
             source_identity: SccpSourceIdentityV1 {
                 lane,
                 emitter: SccpSourceEmitterV1::Solana(SccpSolanaSourceEmitterV1 {
@@ -3057,13 +3070,7 @@ mod tests {
             },
             destination,
             sora_outbound_execution_policy: sora_outbound_execution_policy(),
-            settlement: SccpSoraSettlementV1 {
-                asset_definition_id: sccp_v1_taira_xor_asset_definition_id(),
-                custody_account_id: AccountId::new(
-                    SIGNATORY.parse().expect("valid custody public key"),
-                ),
-                payload_amount_scale: SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
-            },
+            settlement: settlement(),
         }
     }
 
@@ -3094,12 +3101,7 @@ mod tests {
             asset_key: "xor".to_owned(),
             revision,
             activation,
-            inbound_finality_cutoff: activation.is_terminal().then_some(
-                SccpInboundFinalityCutoffV1 {
-                    trust_anchor_hash: [0x91; 32],
-                    max_anchor_interval_height: 100,
-                },
-            ),
+            inbound_finality_cutoff: terminal_cutoff(activation, [0x91; 32]),
             source_identity: SccpSourceIdentityV1 {
                 lane,
                 emitter: SccpSourceEmitterV1::Evm(SccpEvmSourceEmitterV1 {
@@ -3110,13 +3112,7 @@ mod tests {
             },
             destination,
             sora_outbound_execution_policy: sora_outbound_execution_policy(),
-            settlement: SccpSoraSettlementV1 {
-                asset_definition_id: sccp_v1_taira_xor_asset_definition_id(),
-                custody_account_id: AccountId::new(
-                    SIGNATORY.parse().expect("valid custody public key"),
-                ),
-                payload_amount_scale: SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
-            },
+            settlement: settlement(),
         }
     }
 
@@ -3178,6 +3174,68 @@ mod tests {
                 routes,
             }],
         }
+    }
+
+    fn evm_commitments(
+        deployment: SccpEvmDestinationDeploymentV1,
+        binding_context: &str,
+        route_context: &str,
+    ) -> ([u8; 32], [u8; 32]) {
+        let lane = lane();
+        (
+            sccp_evm_destination_binding_hash_v1(lane.source, &deployment).expect(binding_context),
+            SccpDestinationDeploymentV1::Evm(deployment)
+                .route_configuration_hash(
+                    lane,
+                    "taira_eth_xor",
+                    "xor",
+                    1,
+                    SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
+                )
+                .expect(route_context),
+        )
+    }
+
+    fn tron_commitments(
+        deployment: SccpTronDestinationDeploymentV1,
+        binding_context: &str,
+        route_context: &str,
+    ) -> ([u8; 32], [u8; 32]) {
+        let lane = SccpLaneIdV1 {
+            source: SccpNetworkV1::TronMainnet,
+            target: SccpNetworkV1::SoraTaira,
+        };
+        (
+            sccp_tron_destination_binding_hash_v1(lane.source, &deployment).expect(binding_context),
+            SccpDestinationDeploymentV1::Tron(deployment)
+                .route_configuration_hash(
+                    lane,
+                    "taira_tron_xor",
+                    "xor",
+                    1,
+                    SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
+                )
+                .expect(route_context),
+        )
+    }
+
+    fn assert_route_error(route: &SccpGovernedRouteV1, expected: SccpRouteValidationError) {
+        assert_eq!(route.validate(), Err(expected));
+    }
+
+    fn assert_registry_error(registry: &SccpRegistryV1, expected: SccpRouteValidationError) {
+        assert_eq!(registry.validate(), Err(expected));
+    }
+
+    fn assert_outbound_policy_error(
+        policy: SccpOutboundProofPolicyV1,
+        expected: SccpRouteValidationError,
+    ) {
+        assert_eq!(policy.validate(), Err(expected));
+    }
+
+    fn assert_invalid_verifying_key(key: SccpGroth16Bn254VerifyingKeyV1) {
+        assert_eq!(key.validate_structure(), Err(InvalidGroth16VerifyingKey));
     }
 
     #[cfg(feature = "json")]
@@ -3393,7 +3451,7 @@ mod tests {
                 [0x31; 32],
                 &deployment,
             ),
-            Err(SccpRouteValidationError::InvalidRouteRevision),
+            Err(InvalidRouteRevision),
             "the exact first-release Solana executable must reject revision two"
         );
 
@@ -3472,69 +3530,36 @@ mod tests {
             assert!(
                 matches!(
                     destination.validate_for_lane(wrong_lane),
-                    Err(SccpRouteValidationError::DestinationFamilyMismatch
-                        | SccpRouteValidationError::InvalidInboundLane)
+                    Err(DestinationFamilyMismatch | InvalidInboundLane)
                 ),
                 "cross-family/direction lane unexpectedly accepted: {wrong_lane:?}"
             );
         }
 
-        let assert_invalid = |hostile: SccpSolanaDestinationDeploymentV1| {
+        let hostile_mutations: [fn(&mut SccpSolanaDestinationDeploymentV1); 12] = [
+            |value| value.token_mint_address = [0; 32],
+            |value| value.route_program_code_hash = [0; 32],
+            |value| value.native_verifier_program_id = [0; 32],
+            |value| value.native_verifier_material_account = [0; 32],
+            |value| value.native_verifier_config_hash = [0; 32],
+            |value| value.route_program_data_slot = 0,
+            |value| value.native_verifier_program_data_slot = 0,
+            |value| value.route_program_data_address = value.route_program_id,
+            |value| value.route_program_id = SOLANA_CLASSIC_TOKEN_PROGRAM_ID,
+            |value| value.route_state_account = value.route_program_code_hash,
+            |value| value.native_verifier_material_account = value.native_verifier_config_hash,
+            |value| value.verifier_key_hash = value.native_verifier_config_hash,
+        ];
+        for mutate in hostile_mutations {
+            let mut hostile = deployment;
+            mutate(&mut hostile);
             assert!(
                 SccpDestinationDeploymentV1::Solana(hostile)
                     .validate_for_lane(lane)
                     .is_err(),
                 "hostile deployment unexpectedly validated: {hostile:?}"
             );
-        };
-        assert_invalid(SccpSolanaDestinationDeploymentV1 {
-            token_mint_address: [0; 32],
-            ..deployment
-        });
-        assert_invalid(SccpSolanaDestinationDeploymentV1 {
-            route_program_code_hash: [0; 32],
-            ..deployment
-        });
-        assert_invalid(SccpSolanaDestinationDeploymentV1 {
-            native_verifier_program_id: [0; 32],
-            ..deployment
-        });
-        assert_invalid(SccpSolanaDestinationDeploymentV1 {
-            native_verifier_material_account: [0; 32],
-            ..deployment
-        });
-        assert_invalid(SccpSolanaDestinationDeploymentV1 {
-            native_verifier_config_hash: [0; 32],
-            ..deployment
-        });
-        assert_invalid(SccpSolanaDestinationDeploymentV1 {
-            route_program_data_slot: 0,
-            ..deployment
-        });
-        assert_invalid(SccpSolanaDestinationDeploymentV1 {
-            native_verifier_program_data_slot: 0,
-            ..deployment
-        });
-        assert_invalid(SccpSolanaDestinationDeploymentV1 {
-            route_program_data_address: deployment.route_program_id,
-            ..deployment
-        });
-        assert_invalid(SccpSolanaDestinationDeploymentV1 {
-            route_program_id: SOLANA_CLASSIC_TOKEN_PROGRAM_ID,
-            ..deployment
-        });
-        assert_invalid(SccpSolanaDestinationDeploymentV1 {
-            route_state_account: deployment.route_program_code_hash,
-            ..deployment
-        });
-        assert_invalid(SccpSolanaDestinationDeploymentV1 {
-            native_verifier_material_account: deployment.native_verifier_config_hash,
-            ..deployment
-        });
-        assert_invalid(SccpSolanaDestinationDeploymentV1 {
-            verifier_key_hash: deployment.native_verifier_config_hash,
-            ..deployment
-        });
+        }
 
         let baseline_binding = destination
             .destination_binding_hash(lane)
@@ -3623,7 +3648,7 @@ mod tests {
         hostile_deployment.native_verifier_config_hash = [0x46; 32];
         assert_eq!(
             stale_native_config.validate(),
-            Err(SccpRouteValidationError::SolanaNativeVerifierConfigMismatch),
+            Err(SolanaNativeVerifierConfigMismatch),
             "a structurally valid but noncanonical material config must fail before route use"
         );
         for (source_role, destination_role) in [
@@ -3682,10 +3707,7 @@ mod tests {
             unreachable!("fixture uses Solana")
         };
         emitter.route_config_hash[0] ^= 1;
-        assert_eq!(
-            swapped_source.validate(),
-            Err(SccpRouteValidationError::SourceDestinationMismatch)
-        );
+        assert_route_error(&swapped_source, SourceDestinationMismatch);
 
         assert_eq!(
             destination.route_configuration_hash(
@@ -3695,50 +3717,39 @@ mod tests {
                 1,
                 SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
             ),
-            Err(SccpRouteValidationError::ConcreteRouteMismatch)
+            Err(ConcreteRouteMismatch)
         );
         assert_eq!(
             solana_route(SccpRouteActivationV1::Bidirectional)
                 .validate_with_anchor(Some(anchor(1))),
-            Err(SccpRouteValidationError::TrustAnchorFamilyMismatch)
+            Err(TrustAnchorFamilyMismatch)
         );
     }
 
     #[test]
     fn verifying_key_structure_and_embedded_hash_fail_closed() {
-        let mut invalid_version = verifying_key();
-        invalid_version.version = 2;
-        assert_eq!(
-            invalid_version.validate_structure(),
-            Err(SccpRouteValidationError::InvalidGroth16VerifyingKey)
-        );
-
-        let mut infinity = verifying_key();
-        infinity.alpha1 = SccpBn254G1PointV1 {
-            x: [0; 32],
-            y: [0; 32],
-        };
-        assert_eq!(
-            infinity.validate_structure(),
-            Err(SccpRouteValidationError::InvalidGroth16VerifyingKey)
-        );
-
-        let mut out_of_field = verifying_key();
-        out_of_field.alpha1.x = BN254_BASE_FIELD_MODULUS_BE;
-        assert_eq!(
-            out_of_field.validate_structure(),
-            Err(SccpRouteValidationError::InvalidGroth16VerifyingKey)
-        );
+        let key_mutations: [fn(&mut SccpGroth16Bn254VerifyingKeyV1); 3] = [
+            |key| key.version = 2,
+            |key| {
+                key.alpha1 = SccpBn254G1PointV1 {
+                    x: [0; 32],
+                    y: [0; 32],
+                };
+            },
+            |key| key.alpha1.x = BN254_BASE_FIELD_MODULUS_BE,
+        ];
+        for mutate in key_mutations {
+            let mut key = verifying_key();
+            mutate(&mut key);
+            assert_invalid_verifying_key(key);
+        }
 
         let mut mismatch = route(1, SccpRouteActivationV1::Staged);
         let SccpDestinationDeploymentV1::Evm(deployment) = &mut mismatch.destination else {
             unreachable!("fixture uses EVM")
         };
         deployment.verifier_key_hash[0] ^= 1;
-        assert_eq!(
-            mismatch.validate(),
-            Err(SccpRouteValidationError::Groth16VerifyingKeyHashMismatch)
-        );
+        assert_route_error(&mismatch, Groth16VerifyingKeyHashMismatch);
     }
 
     #[test]
@@ -3799,7 +3810,7 @@ mod tests {
         invalid_source.source_identity.emitter = SccpSourceEmitterV1::Evm(emitter);
         assert_eq!(
             invalid_source.route_configuration_hash(),
-            Err(SccpRouteValidationError::SourceDestinationMismatch)
+            Err(SourceDestinationMismatch)
         );
     }
 
@@ -3810,9 +3821,9 @@ mod tests {
                 .validate()
                 .is_ok()
         );
-        assert_eq!(
-            registry(vec![route(1, SccpRouteActivationV1::Bidirectional)], None).validate(),
-            Err(SccpRouteValidationError::UnsupportedInboundActivation)
+        assert_registry_error(
+            &registry(vec![route(1, SccpRouteActivationV1::Bidirectional)], None),
+            UnsupportedInboundActivation,
         );
         let draining = route(1, SccpRouteActivationV1::InboundOnly);
         let live = route(2, SccpRouteActivationV1::Bidirectional);
@@ -3847,12 +3858,12 @@ mod tests {
             assert!(!route.source_identity.has_governance_activatable_source());
             assert_eq!(
                 route.validate_with_anchor(Some(native_anchor)),
-                Err(SccpRouteValidationError::UnsupportedInboundActivation),
+                Err(UnsupportedInboundActivation),
                 "existing staging profiles must preserve their fail-closed activation policy"
             );
-            assert_eq!(
-                registry_for_lane(staging_lane, vec![route], Some(native_anchor)).validate(),
-                Err(SccpRouteValidationError::UnsupportedInboundActivation)
+            assert_registry_error(
+                &registry_for_lane(staging_lane, vec![route], Some(native_anchor)),
+                UnsupportedInboundActivation,
             );
         }
 
@@ -3897,10 +3908,7 @@ mod tests {
 
         let mut stale_pointer = governed.clone();
         stale_pointer.lanes[0].current_native_trust_anchor_hash = Some(first.anchor_hash);
-        assert_eq!(
-            stale_pointer.validate(),
-            Err(SccpRouteValidationError::InvalidCurrentTrustAnchor)
-        );
+        assert_registry_error(&stale_pointer, InvalidCurrentTrustAnchor);
 
         let mut duplicate_hash = governed.clone();
         duplicate_hash.lanes[0]
@@ -3911,10 +3919,7 @@ mod tests {
                 ..first
             });
         duplicate_hash.lanes[0].current_native_trust_anchor_hash = Some(first.anchor_hash);
-        assert_eq!(
-            duplicate_hash.validate(),
-            Err(SccpRouteValidationError::InvalidTrustAnchorHistory)
-        );
+        assert_registry_error(&duplicate_hash, InvalidTrustAnchorHistory);
 
         let mut rollback = governed;
         rollback.lanes[0]
@@ -3925,10 +3930,7 @@ mod tests {
                 ..first
             });
         rollback.lanes[0].current_native_trust_anchor_hash = Some([0x93; 32]);
-        assert_eq!(
-            rollback.validate(),
-            Err(SccpRouteValidationError::InvalidTrustAnchorHistory)
-        );
+        assert_registry_error(&rollback, InvalidTrustAnchorHistory);
     }
 
     #[test]
@@ -3977,9 +3979,9 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(
-            registry(live_routes, Some(anchor(100))).validate(),
-            Err(SccpRouteValidationError::InvalidLaneLiveRouteCount)
+        assert_registry_error(
+            &registry(live_routes, Some(anchor(100))),
+            InvalidLaneLiveRouteCount,
         );
     }
 
@@ -4016,10 +4018,7 @@ mod tests {
                 .expect("retained route overflow fixture fits u32"),
             SccpRouteActivationV1::Staged,
         ));
-        assert_eq!(
-            excess_routes.validate(),
-            Err(SccpRouteValidationError::TooManyRetainedRoutes)
-        );
+        assert_registry_error(&excess_routes, TooManyRetainedRoutes);
 
         let retained_anchor = |height: usize| {
             let height = u64::try_from(height).expect("retained anchor bound fits u64");
@@ -4057,10 +4056,7 @@ mod tests {
             .native_trust_anchors
             .push(excess_anchor);
         excess_anchors.lanes[0].current_native_trust_anchor_hash = Some(excess_anchor.anchor_hash);
-        assert_eq!(
-            excess_anchors.validate(),
-            Err(SccpRouteValidationError::TooManyRetainedTrustAnchors)
-        );
+        assert_registry_error(&excess_anchors, TooManyRetainedTrustAnchors);
 
         let maximum_route = route(1, SccpRouteActivationV1::Retired);
         maximum_route
@@ -4105,7 +4101,7 @@ mod tests {
             live.inbound_finality_cutoff = Some(cutoff);
             assert_eq!(
                 live.validate(),
-                Err(SccpRouteValidationError::InvalidInboundFinalityCutoff),
+                Err(InvalidInboundFinalityCutoff),
                 "nonterminal route carried cutoff {cutoff:?}"
             );
         }
@@ -4145,33 +4141,28 @@ mod tests {
         ] {
             let mut hostile = governed.clone();
             hostile.lanes[0].routes[0].inbound_finality_cutoff = cutoff;
-            assert_eq!(
-                hostile.validate(),
-                Err(SccpRouteValidationError::InvalidInboundFinalityCutoff)
-            );
+            assert_registry_error(&hostile, InvalidInboundFinalityCutoff);
         }
     }
 
     #[test]
     fn multiple_outbound_revisions_and_revision_gaps_are_rejected() {
-        assert_eq!(
-            registry(
+        assert_registry_error(
+            &registry(
                 vec![
                     route(1, SccpRouteActivationV1::Bidirectional),
                     route(2, SccpRouteActivationV1::Bidirectional),
                 ],
                 Some(anchor(100)),
-            )
-            .validate(),
-            Err(SccpRouteValidationError::MultipleEnabledRevisions)
+            ),
+            MultipleEnabledRevisions,
         );
-        assert_eq!(
-            registry(
+        assert_registry_error(
+            &registry(
                 vec![route(2, SccpRouteActivationV1::Staged)],
-                Some(anchor(100))
-            )
-            .validate(),
-            Err(SccpRouteValidationError::InvalidRouteRevision)
+                Some(anchor(100)),
+            ),
+            InvalidRouteRevision,
         );
     }
 
@@ -4191,26 +4182,20 @@ mod tests {
     fn settlement_asset_scale_and_canonical_keys_are_exact() {
         let mut wrong_scale = route(1, SccpRouteActivationV1::Staged);
         wrong_scale.settlement.payload_amount_scale = 8;
-        assert_eq!(
-            wrong_scale.validate(),
-            Err(SccpRouteValidationError::InvalidSettlementScale)
-        );
+        assert_route_error(&wrong_scale, InvalidSettlementScale);
 
         let mut wrong_asset = route(1, SccpRouteActivationV1::Staged);
         wrong_asset.settlement.asset_definition_id = AssetDefinitionId::new(
             crate::domain::DomainId::try_new("wrong", "universal").expect("valid domain"),
             "xor".parse().expect("valid name"),
         );
-        assert_eq!(
-            wrong_asset.validate(),
-            Err(SccpRouteValidationError::SettlementAssetMismatch)
-        );
+        assert_route_error(&wrong_asset, SettlementAssetMismatch);
 
         let mut uppercase = route(1, SccpRouteActivationV1::Staged);
         uppercase.asset_key = "XOR".to_owned();
         assert!(matches!(
             uppercase.validate(),
-            Err(SccpRouteValidationError::NonCanonicalKey("asset_key"))
+            Err(NonCanonicalKey("asset_key"))
         ));
     }
 
@@ -4221,17 +4206,14 @@ mod tests {
             unreachable!("fixture uses EVM")
         };
         emitter.address[0] ^= 1;
-        assert_eq!(
-            source_drift.validate(),
-            Err(SccpRouteValidationError::SourceDestinationMismatch)
-        );
+        assert_route_error(&source_drift, SourceDestinationMismatch);
 
         let mut alias = route(1, SccpRouteActivationV1::Staged);
         let SccpDestinationDeploymentV1::Evm(deployment) = &mut alias.destination else {
             unreachable!("fixture uses EVM")
         };
         deployment.route_address = deployment.token_address;
-        assert_eq!(alias.validate(), Err(SccpRouteValidationError::RoleAlias));
+        assert_route_error(&alias, RoleAlias);
     }
 
     #[test]
@@ -4262,43 +4244,22 @@ mod tests {
 
         let mut invalid = policy;
         invalid.version = 0;
-        assert_eq!(
-            invalid.validate(),
-            Err(SccpRouteValidationError::InvalidOutboundProofPolicy)
-        );
+        assert_outbound_policy_error(invalid, InvalidOutboundProofPolicy);
 
-        let SccpSemanticProofProfileV1::SoraTairaFinalityInclusionGroth16Bn254(mut circuit) =
-            policy.semantic_profile;
-        circuit.circuit_commitment = [0; 32];
-        invalid = policy;
-        invalid.semantic_profile =
-            SccpSemanticProofProfileV1::SoraTairaFinalityInclusionGroth16Bn254(circuit);
-        assert_eq!(
-            invalid.validate(),
-            Err(SccpRouteValidationError::InvalidSemanticProofProfile)
-        );
-
-        let SccpSemanticProofProfileV1::SoraTairaFinalityInclusionGroth16Bn254(mut circuit) =
-            policy.semantic_profile;
-        circuit.witness_generator_commitment = circuit.circuit_commitment;
-        invalid = policy;
-        invalid.semantic_profile =
-            SccpSemanticProofProfileV1::SoraTairaFinalityInclusionGroth16Bn254(circuit);
-        assert_eq!(
-            invalid.validate(),
-            Err(SccpRouteValidationError::InvalidSemanticProofProfile)
-        );
-
-        let SccpSemanticProofProfileV1::SoraTairaFinalityInclusionGroth16Bn254(mut circuit) =
-            policy.semantic_profile;
-        circuit.public_signal_schema_hash[0] ^= 1;
-        invalid = policy;
-        invalid.semantic_profile =
-            SccpSemanticProofProfileV1::SoraTairaFinalityInclusionGroth16Bn254(circuit);
-        assert_eq!(
-            invalid.validate(),
-            Err(SccpRouteValidationError::InvalidSemanticProofProfile)
-        );
+        let circuit_mutations: [fn(&mut SccpGroth16Bn254SemanticCircuitV1); 3] = [
+            |circuit| circuit.circuit_commitment = [0; 32],
+            |circuit| circuit.witness_generator_commitment = circuit.circuit_commitment,
+            |circuit| circuit.public_signal_schema_hash[0] ^= 1,
+        ];
+        for mutate in circuit_mutations {
+            let SccpSemanticProofProfileV1::SoraTairaFinalityInclusionGroth16Bn254(mut circuit) =
+                policy.semantic_profile;
+            mutate(&mut circuit);
+            invalid = policy;
+            invalid.semantic_profile =
+                SccpSemanticProofProfileV1::SoraTairaFinalityInclusionGroth16Bn254(circuit);
+            assert_outbound_policy_error(invalid, InvalidSemanticProofProfile);
+        }
 
         let anchor_mutations: [fn(&mut SccpSoraFinalityAnchorV1); 10] = [
             |anchor: &mut SccpSoraFinalityAnchorV1| anchor.version = 0,
@@ -4325,10 +4286,7 @@ mod tests {
         for mutate in anchor_mutations {
             invalid = policy;
             mutate(&mut invalid.sora_finality_anchor);
-            assert_eq!(
-                invalid.validate(),
-                Err(SccpRouteValidationError::InvalidSoraFinalityAnchor)
-            );
+            assert_outbound_policy_error(invalid, InvalidSoraFinalityAnchor);
         }
     }
 
@@ -4367,20 +4325,7 @@ mod tests {
     #[test]
     fn policyless_norito_destination_deployments_are_rejected() {
         #[derive(norito::derive::NoritoSerialize)]
-        struct PolicylessEvmDestinationDeploymentV1 {
-            token_address: [u8; 20],
-            token_code_hash: [u8; 32],
-            verifier_address: [u8; 20],
-            verifier_code_hash: [u8; 32],
-            verifying_key: SccpGroth16Bn254VerifyingKeyV1,
-            verifier_key_hash: [u8; 32],
-            route_address: [u8; 20],
-            route_code_hash: [u8; 32],
-            taira_to_token_multiplier: u64,
-        }
-
-        #[derive(norito::derive::NoritoSerialize)]
-        struct PolicylessTronDestinationDeploymentV1 {
+        struct PolicylessDestinationDeploymentV1 {
             token_address: [u8; 20],
             token_code_hash: [u8; 32],
             verifier_address: [u8; 20],
@@ -4393,7 +4338,7 @@ mod tests {
         }
 
         let evm = deployment(1);
-        let mut evm_bytes = norito::to_bytes(&PolicylessEvmDestinationDeploymentV1 {
+        let mut evm_bytes = norito::to_bytes(&PolicylessDestinationDeploymentV1 {
             token_address: evm.token_address,
             token_code_hash: evm.token_code_hash,
             verifier_address: evm.verifier_address,
@@ -4414,7 +4359,7 @@ mod tests {
         );
 
         let tron = tron_deployment();
-        let mut tron_bytes = norito::to_bytes(&PolicylessTronDestinationDeploymentV1 {
+        let mut tron_bytes = norito::to_bytes(&PolicylessDestinationDeploymentV1 {
             token_address: tron.token_address,
             token_code_hash: tron.token_code_hash,
             verifier_address: tron.verifier_address,
@@ -4504,7 +4449,7 @@ mod tests {
         zero_version.sora_outbound_execution_policy.vk_ref.version = 0;
         assert_eq!(
             zero_version.validate(),
-            Err(SccpRouteValidationError::InvalidSoraOutboundExecutionPolicy),
+            Err(InvalidSoraOutboundExecutionPolicy),
             "governance must not pin the unversioned registry sentinel"
         );
     }
@@ -4516,17 +4461,7 @@ mod tests {
     )]
     fn semantic_profile_and_anchor_are_committed_by_binding_and_route_hash() {
         let baseline = deployment(1);
-        let baseline_binding =
-            sccp_evm_destination_binding_hash_v1(lane().source, &baseline).expect("binding");
-        let baseline_route = SccpDestinationDeploymentV1::Evm(baseline)
-            .route_configuration_hash(
-                lane(),
-                "taira_eth_xor",
-                "xor",
-                1,
-                SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
-            )
-            .expect("route hash");
+        let (baseline_binding, baseline_route) = evm_commitments(baseline, "binding", "route hash");
 
         let mut changed_profile = baseline;
         let SccpSemanticProofProfileV1::SoraTairaFinalityInclusionGroth16Bn254(ref mut circuit) =
@@ -4536,23 +4471,10 @@ mod tests {
             .outbound_proof_policy
             .validate()
             .expect("changed profile remains valid");
-        assert_ne!(
-            baseline_binding,
-            sccp_evm_destination_binding_hash_v1(lane().source, &changed_profile)
-                .expect("changed binding")
-        );
-        assert_ne!(
-            baseline_route,
-            SccpDestinationDeploymentV1::Evm(changed_profile)
-                .route_configuration_hash(
-                    lane(),
-                    "taira_eth_xor",
-                    "xor",
-                    1,
-                    SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
-                )
-                .expect("changed route hash")
-        );
+        let (changed_binding, changed_route) =
+            evm_commitments(changed_profile, "changed binding", "changed route hash");
+        assert_ne!(baseline_binding, changed_binding);
+        assert_ne!(baseline_route, changed_route);
 
         let mut changed_anchor = baseline;
         changed_anchor
@@ -4563,41 +4485,17 @@ mod tests {
             .outbound_proof_policy
             .validate()
             .expect("changed anchor remains valid");
-        assert_ne!(
-            baseline_binding,
-            sccp_evm_destination_binding_hash_v1(lane().source, &changed_anchor)
-                .expect("changed anchor binding")
+        let (changed_anchor_binding, changed_anchor_route) = evm_commitments(
+            changed_anchor,
+            "changed anchor binding",
+            "changed anchor route hash",
         );
-        assert_ne!(
-            baseline_route,
-            SccpDestinationDeploymentV1::Evm(changed_anchor)
-                .route_configuration_hash(
-                    lane(),
-                    "taira_eth_xor",
-                    "xor",
-                    1,
-                    SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
-                )
-                .expect("changed anchor route hash")
-        );
+        assert_ne!(baseline_binding, changed_anchor_binding);
+        assert_ne!(baseline_route, changed_anchor_route);
 
-        let tron_lane = SccpLaneIdV1 {
-            source: SccpNetworkV1::TronMainnet,
-            target: SccpNetworkV1::SoraTaira,
-        };
         let baseline_tron = tron_deployment();
-        let baseline_tron_binding =
-            sccp_tron_destination_binding_hash_v1(tron_lane.source, &baseline_tron)
-                .expect("TRON binding");
-        let baseline_tron_route = SccpDestinationDeploymentV1::Tron(baseline_tron)
-            .route_configuration_hash(
-                tron_lane,
-                "taira_tron_xor",
-                "xor",
-                1,
-                SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
-            )
-            .expect("TRON route hash");
+        let (baseline_tron_binding, baseline_tron_route) =
+            tron_commitments(baseline_tron, "TRON binding", "TRON route hash");
 
         let mut changed_tron_profile = baseline_tron;
         let SccpSemanticProofProfileV1::SoraTairaFinalityInclusionGroth16Bn254(ref mut circuit) =
@@ -4607,23 +4505,13 @@ mod tests {
             .outbound_proof_policy
             .validate()
             .expect("changed TRON profile remains valid");
-        assert_ne!(
-            baseline_tron_binding,
-            sccp_tron_destination_binding_hash_v1(tron_lane.source, &changed_tron_profile)
-                .expect("changed TRON binding")
+        let (changed_tron_binding, changed_tron_route) = tron_commitments(
+            changed_tron_profile,
+            "changed TRON binding",
+            "changed TRON route hash",
         );
-        assert_ne!(
-            baseline_tron_route,
-            SccpDestinationDeploymentV1::Tron(changed_tron_profile)
-                .route_configuration_hash(
-                    tron_lane,
-                    "taira_tron_xor",
-                    "xor",
-                    1,
-                    SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
-                )
-                .expect("changed TRON route hash")
-        );
+        assert_ne!(baseline_tron_binding, changed_tron_binding);
+        assert_ne!(baseline_tron_route, changed_tron_route);
 
         let mut changed_tron_anchor = baseline_tron;
         changed_tron_anchor
@@ -4634,23 +4522,13 @@ mod tests {
             .outbound_proof_policy
             .validate()
             .expect("changed TRON anchor remains valid");
-        assert_ne!(
-            baseline_tron_binding,
-            sccp_tron_destination_binding_hash_v1(tron_lane.source, &changed_tron_anchor)
-                .expect("changed TRON anchor binding")
+        let (changed_tron_anchor_binding, changed_tron_anchor_route) = tron_commitments(
+            changed_tron_anchor,
+            "changed TRON anchor binding",
+            "changed TRON anchor route hash",
         );
-        assert_ne!(
-            baseline_tron_route,
-            SccpDestinationDeploymentV1::Tron(changed_tron_anchor)
-                .route_configuration_hash(
-                    tron_lane,
-                    "taira_tron_xor",
-                    "xor",
-                    1,
-                    SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
-                )
-                .expect("changed TRON anchor route hash")
-        );
+        assert_ne!(baseline_tron_binding, changed_tron_anchor_binding);
+        assert_ne!(baseline_tron_route, changed_tron_anchor_route);
     }
 
     #[cfg(feature = "json")]

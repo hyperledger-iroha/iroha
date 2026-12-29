@@ -181,19 +181,9 @@
         let (mut runtime, context, _keys) =
             authenticated_network_runtime(&directory, RuntimeQueueConfig::new(8, 1, 1));
         let owner_tag = runtime.round_tag();
-        let receipts = |manifest: &wire::PayloadManifest| {
-            let durable = DurableBodyReceipt::for_test(
-                context.id(),
-                manifest.round,
-                manifest.subject,
-                HashOf::new(manifest),
-            );
-            let validated = ValidatedBodyReceipt::for_test(durable.clone());
-            (durable, validated)
-        };
 
         let ingress_manifest = runtime_manifest(&context, 0x91);
-        let (durable, _) = receipts(&ingress_manifest);
+        let (durable, _) = body_receipts(&context, &ingress_manifest);
         stage_completion_for_queue_test(
             &mut runtime,
             owner_tag,
@@ -220,16 +210,11 @@
                     ingress_manifest.subject,
                 )
                 .expect("retire the one coalesced ingress owner"),
-            RetiredBodyPipelineCompletions {
-                body_available: 0,
-                body_stored: 1,
-                validation: 0,
-                local_proposal: 0,
-            }
+            retired_completions(0, 1, 0, 0)
         );
 
         let deferred_store = runtime_manifest(&context, 0x92);
-        let (durable, _) = receipts(&deferred_store);
+        let (durable, _) = body_receipts(&context, &deferred_store);
         let active_before_store = runtime.driver.all_deferred_admission_ordinals();
         runtime
             .driver
@@ -274,12 +259,7 @@
                     deferred_store.subject,
                 )
                 .expect("retire the coalesced Busy-deferred store owner"),
-            RetiredBodyPipelineCompletions {
-                body_available: 0,
-                body_stored: 1,
-                validation: 0,
-                local_proposal: 0,
-            }
+            retired_completions(0, 1, 0, 0)
         );
         assert!(runtime.deferred_lifecycle_ownership.is_empty());
         assert!(runtime.deferred_ingress_ownership.is_empty());
@@ -291,7 +271,7 @@
         );
 
         let deferred_validation = runtime_manifest(&context, 0x93);
-        let (_, validated) = receipts(&deferred_validation);
+        let (_, validated) = body_receipts(&context, &deferred_validation);
         runtime
             .driver
             .defer_body_pipeline_stage_for_test(
@@ -318,7 +298,7 @@
             .expect("retire the coalesced Busy-deferred validation owner");
 
         let deferred_proposal = runtime_manifest(&context, 0x94);
-        let (durable, validated) = receipts(&deferred_proposal);
+        let (durable, validated) = body_receipts(&context, &deferred_proposal);
         runtime
             .driver
             .defer_body_pipeline_stage_for_test(
@@ -731,14 +711,7 @@
                     .expect_err("fail-closed runtime rejects a second conflicting rebind"),
                 "Sumeragi v2 runtime is fail-closed"
             );
-            assert_eq!(
-                runtime.enqueue_application_completed(source_tag, manifest.subject),
-                Err(EnqueueError::FailClosed)
-            );
-            assert!(matches!(
-                runtime.step(Instant::now()),
-                Err(RuntimeError::FailClosed)
-            ));
+            assert_fail_closed_application(&mut runtime, source_tag, manifest.subject);
         }
 
         {
@@ -797,14 +770,7 @@
                     .expect_err("fail-closed runtime rejects a second duplicate rebind"),
                 "Sumeragi v2 runtime is fail-closed"
             );
-            assert_eq!(
-                runtime.enqueue_application_completed(source_tag, manifest.subject),
-                Err(EnqueueError::FailClosed)
-            );
-            assert!(matches!(
-                runtime.step(Instant::now()),
-                Err(RuntimeError::FailClosed)
-            ));
+            assert_fail_closed_application(&mut runtime, source_tag, manifest.subject);
         }
     }
 
@@ -851,14 +817,7 @@
                     .expect_err("fail-closed runtime must reject a second rebind"),
                 "Sumeragi v2 runtime is fail-closed"
             );
-            assert_eq!(
-                runtime.enqueue_application_completed(owner_tag, manifest.subject),
-                Err(EnqueueError::FailClosed)
-            );
-            assert!(matches!(
-                runtime.step(Instant::now()),
-                Err(RuntimeError::FailClosed)
-            ));
+            assert_fail_closed_application(&mut runtime, owner_tag, manifest.subject);
         }
 
         {
@@ -892,14 +851,7 @@
                     .expect_err("fail-closed runtime must reject a second retirement"),
                 "Sumeragi v2 runtime is fail-closed"
             );
-            assert_eq!(
-                runtime.enqueue_application_completed(owner_tag, manifest.subject),
-                Err(EnqueueError::FailClosed)
-            );
-            assert!(matches!(
-                runtime.step(Instant::now()),
-                Err(RuntimeError::FailClosed)
-            ));
+            assert_fail_closed_application(&mut runtime, owner_tag, manifest.subject);
         }
     }
 
@@ -994,19 +946,14 @@
             authenticated_network_runtime(&validation_directory, RuntimeQueueConfig::new(8, 1, 1));
         let owner_tag = validation_runtime.round_tag();
         let manifest = runtime_manifest(&context, 0x97);
-        let durable = DurableBodyReceipt::for_test(
-            context.id(),
-            manifest.round,
-            manifest.subject,
-            HashOf::new(&manifest),
-        );
+        let (_, validated) = body_receipts(&context, &manifest);
         stage_completion_for_queue_test(
             &mut validation_runtime,
             owner_tag,
             AdapterCommand::ValidationSucceeded {
                 round: manifest.round,
                 subject: manifest.subject,
-                receipt: ValidatedBodyReceipt::for_test(durable),
+                receipt: validated,
             },
         );
         assert_eq!(
@@ -1036,18 +983,13 @@
                 DeferredBodyPipelineStageForTest::ValidationFailed,
             )
             .expect("stage Busy-deferred validation failure");
-        let durable = DurableBodyReceipt::for_test(
-            context.id(),
-            manifest.round,
-            manifest.subject,
-            HashOf::new(&manifest),
-        );
+        let (_, validated) = body_receipts(&context, &manifest);
         assert_eq!(
             deferred_failure_runtime.enqueue_validation_succeeded(
                 owner_tag,
                 manifest.round,
                 manifest.subject,
-                ValidatedBodyReceipt::for_test(durable),
+                validated,
             ),
             Err(EnqueueError::DuplicateCompletionOwnership),
             "Busy-deferred failure cannot coalesce an incoming success"
@@ -1152,19 +1094,14 @@
         let conflict_tag = conflict_runtime.round_tag();
         let vacant = runtime_manifest(&conflict_context, 0xA1);
         let conflicting = runtime_manifest(&conflict_context, 0xA2);
-        let durable = DurableBodyReceipt::for_test(
-            conflict_context.id(),
-            conflicting.round,
-            conflicting.subject,
-            HashOf::new(&conflicting),
-        );
+        let (_, validated) = body_receipts(&conflict_context, &conflicting);
         stage_completion_for_queue_test(
             &mut conflict_runtime,
             conflict_tag,
             AdapterCommand::ValidationSucceeded {
                 round: conflicting.round,
                 subject: conflicting.subject,
-                receipt: ValidatedBodyReceipt::for_test(durable),
+                receipt: validated,
             },
         );
         assert_eq!(
@@ -1190,13 +1127,7 @@
             authenticated_network_runtime(&validation_directory, RuntimeQueueConfig::new(8, 1, 1));
         let owner_tag = validation_runtime.round_tag();
         let manifest = runtime_manifest(&context, 0x98);
-        let durable = DurableBodyReceipt::for_test(
-            context.id(),
-            manifest.round,
-            manifest.subject,
-            HashOf::new(&manifest),
-        );
-        let exact_validated = ValidatedBodyReceipt::for_test(durable.clone());
+        let (durable, exact_validated) = body_receipts(&context, &manifest);
         let conflicting_validated = ValidatedBodyReceipt::for_test_with_commitment(
             durable,
             wire::ExecutionCommitment::without_topups_or_merge_carrier(
@@ -1232,13 +1163,7 @@
             authenticated_network_runtime(&proposal_directory, RuntimeQueueConfig::new(8, 1, 1));
         let owner_tag = proposal_runtime.round_tag();
         let manifest = runtime_manifest(&context, 0x99);
-        let durable = DurableBodyReceipt::for_test(
-            context.id(),
-            manifest.round,
-            manifest.subject,
-            HashOf::new(&manifest),
-        );
-        let validated = ValidatedBodyReceipt::for_test(durable.clone());
+        let (durable, validated) = body_receipts(&context, &manifest);
         stage_completion_for_queue_test(
             &mut proposal_runtime,
             owner_tag,
@@ -1252,13 +1177,8 @@
         let mut conflicting_manifest = manifest.clone();
         conflicting_manifest.chunk_hashes[0] = Hash::new(b"conflicting local proposal chunk");
         conflicting_manifest.chunk_root = Hash::new(b"conflicting local proposal root");
-        let conflicting_durable = DurableBodyReceipt::for_test(
-            context.id(),
-            conflicting_manifest.round,
-            conflicting_manifest.subject,
-            HashOf::new(&conflicting_manifest),
-        );
-        let conflicting_validated = ValidatedBodyReceipt::for_test(conflicting_durable.clone());
+        let (conflicting_durable, conflicting_validated) =
+            body_receipts(&context, &conflicting_manifest);
         assert_eq!(
             proposal_runtime.enqueue_local_proposal(
                 owner_tag,
@@ -1425,51 +1345,12 @@
         runtime
             .arm_live_clocks(now)
             .expect("arm runtime for failed-validation dispatch");
-        runtime
-            .enqueue_network(signed_runtime_proposal(&context, &keys, 0x9B))
-            .expect("enqueue authenticated proposal");
-        let (tag, manifest) = match runtime
-            .step_and_take_scheduler_ownership_for_test(now)
-            .expect("dispatch proposal")
-        {
-            RuntimeStep::Advanced(effects) => match effects.as_slice() {
-                [
-                    AdapterEffect::FetchBody {
-                        tag,
-                        manifest: Some(manifest),
-                        ..
-                    },
-                ] => (*tag, manifest.clone()),
-                effects => panic!("unexpected proposal effects: {effects:?}"),
-            },
-            RuntimeStep::Idle => panic!("proposal dispatch unexpectedly idle"),
-        };
-        runtime
-            .enqueue_body_available(tag, manifest.clone())
-            .expect("enqueue body reconstruction completion");
-        assert!(matches!(
-            runtime
-                .step_and_take_scheduler_ownership_for_test(now)
-                .expect("dispatch body reconstruction"),
-            RuntimeStep::Advanced(ref effects)
-                if matches!(effects.as_slice(), [AdapterEffect::StoreBody { .. }])
-        ));
-        let durable = DurableBodyReceipt::for_test(
-            context.id(),
-            manifest.round,
-            manifest.subject,
-            HashOf::new(&manifest),
-        );
-        runtime
-            .enqueue_body_stored(tag, manifest.round, manifest.subject, durable.clone())
-            .expect("enqueue durable-store completion");
-        assert!(matches!(
-            runtime
-                .step_and_take_scheduler_ownership_for_test(now)
-                .expect("dispatch durable-store completion"),
-            RuntimeStep::Advanced(ref effects)
-                if matches!(effects.as_slice(), [AdapterEffect::ValidateBody { .. }])
-        ));
+        let BodyPipelineAtValidation {
+            proposal: _,
+            tag,
+            manifest,
+            durable,
+        } = drive_proposal_to_validation(&mut runtime, &context, &keys, 0x9B, now);
 
         runtime
             .enqueue_validation_failed(tag, manifest.round, manifest.subject)

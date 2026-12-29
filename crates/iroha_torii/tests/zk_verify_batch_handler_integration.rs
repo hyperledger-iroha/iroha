@@ -56,6 +56,27 @@ async fn post_batch_with_limits(
     max_envelope_bytes: usize,
     enforce_transcript_label_ascii: bool,
 ) -> norito::json::Value {
+    post_batch_with_body_limit(
+        body,
+        content_type,
+        open_limits,
+        TEST_MAX_BODY_BYTES,
+        max_batch,
+        max_envelope_bytes,
+        enforce_transcript_label_ascii,
+    )
+    .await
+}
+
+async fn post_batch_with_body_limit(
+    body: Vec<u8>,
+    content_type: &'static str,
+    open_limits: iroha_zkp_halo2::OpenVerifyLimits,
+    max_body_bytes: usize,
+    max_batch: usize,
+    max_envelope_bytes: usize,
+    enforce_transcript_label_ascii: bool,
+) -> norito::json::Value {
     let app = Router::new().route(
         "/v1/zk/verify-batch",
         post(
@@ -64,7 +85,7 @@ async fn post_batch_with_limits(
                     headers,
                     body,
                     open_limits,
-                    TEST_MAX_BODY_BYTES,
+                    max_body_bytes,
                     max_batch,
                     max_envelope_bytes,
                     enforce_transcript_label_ascii,
@@ -86,99 +107,43 @@ async fn post_batch_with_limits(
     norito::json::from_slice(&bytes).unwrap()
 }
 
+fn assert_success_statuses(value: &norito::json::Value, expected: &[bool]) {
+    assert_eq!(value.get("ok").and_then(|item| item.as_bool()), Some(true));
+    let statuses = value
+        .get("statuses")
+        .and_then(|item| item.as_array())
+        .expect("batch statuses");
+    assert_eq!(statuses.len(), expected.len());
+    for (status, expected) in statuses.iter().zip(expected) {
+        assert_eq!(status.as_bool(), Some(*expected));
+    }
+}
+
 #[tokio::test]
 async fn zk_verify_batch_endpoint_accepts_norito_vec_and_returns_statuses() {
-    use h2::norito_helpers as nh;
     use iroha_zkp_halo2 as h2;
-    use iroha_zkp_halo2::backend::pallas::PallasBackend;
-
-    // Router with verify-batch handler
-    let app = Router::new().route(
-        "/v1/zk/verify-batch",
-        post(
-            |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
-                iroha_torii::handle_v1_zk_verify_batch_with_limits(
-                    headers,
-                    body,
-                    iroha_zkp_halo2::OpenVerifyLimits::default(),
-                    TEST_MAX_BODY_BYTES,
-                    16,
-                    1024 * 1024,
-                    false,
-                )
-                .await
-            },
-        ),
-    );
 
     // Build two envelopes: ok and bad (flip t)
-    let params = h2::Params::new(8).unwrap();
-    let coeffs: Vec<h2::PrimeField64> = (0u64..8).map(|i| h2::PrimeField64::from(i + 1)).collect();
-    let poly = h2::Polynomial::from_coeffs(coeffs);
-    let mut tr = h2::Transcript::new("torii-batch");
-    let p_g = poly.commit(&params).unwrap();
-    let z = h2::PrimeField64::from(5u64);
-    let (proof, t) = poly.open(&params, &mut tr, z, p_g).unwrap();
-    let env_ok = h2::OpenVerifyEnvelope {
-        params: nh::params_to_wire(&params),
-        public: nh::poly_open_public::<PallasBackend>(params.n(), z, t, p_g),
-        proof: nh::proof_to_wire(&proof),
-        transcript_label: "torii-batch".to_string(),
-        vk_commitment: None,
-        public_inputs_schema_hash: None,
-        domain_tag: None,
-    };
-    let mut bad_pub = env_ok.public.clone();
-    bad_pub.t[0] = bad_pub.t[0].wrapping_add(1);
-    let env_bad = h2::OpenVerifyEnvelope {
-        public: bad_pub,
-        ..env_ok.clone()
-    };
+    let env_ok = sample_pallas_envelope("torii-batch");
+    let mut env_bad = env_ok.clone();
+    env_bad.public.t[0] = env_bad.public.t[0].wrapping_add(1);
     let norito_vec = norito::to_bytes(&vec![env_ok, env_bad]).expect("encode batch");
 
-    // Norito request
-    let req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/zk/verify-batch")
-        .header(http::header::CONTENT_TYPE, "application/x-norito")
-        .body(axum::body::Body::from(norito_vec))
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(true));
-    let statuses = v
-        .get("statuses")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default();
-    assert_eq!(statuses.len(), 2);
-    assert_eq!(statuses[0].as_bool(), Some(true));
-    assert_eq!(statuses[1].as_bool(), Some(false));
+    let value = post_batch_with_limits(
+        norito_vec,
+        "application/x-norito",
+        h2::OpenVerifyLimits::default(),
+        16,
+        1024 * 1024,
+        false,
+    )
+    .await;
+    assert_success_statuses(&value, &[true, false]);
 }
 
 #[tokio::test]
 async fn zk_verify_batch_endpoint_accepts_json_array_and_returns_mixed_statuses() {
     use base64::Engine as _;
-
-    let app = Router::new().route(
-        "/v1/zk/verify-batch",
-        post(
-            |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
-                iroha_torii::handle_v1_zk_verify_batch_with_limits(
-                    headers,
-                    body,
-                    iroha_zkp_halo2::OpenVerifyLimits::default(),
-                    TEST_MAX_BODY_BYTES,
-                    16,
-                    1024 * 1024,
-                    false,
-                )
-                .await
-            },
-        ),
-    );
 
     let env_ok = sample_pallas_envelope("torii-json-default");
     let mut env_bad = env_ok.clone();
@@ -189,29 +154,16 @@ async fn zk_verify_batch_endpoint_accepts_json_array_and_returns_mixed_statuses(
         .encode(norito::to_bytes(&env_bad).expect("encode bad envelope"));
     let body = format!(r#"["{encoded_ok}","{encoded_bad}"]"#);
 
-    let req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/zk/verify-batch")
-        .header(
-            http::header::CONTENT_TYPE,
-            "application/json; charset=utf-8",
-        )
-        .body(axum::body::Body::from(body))
-        .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-
-    assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(true));
-    let statuses = v
-        .get("statuses")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default();
-    assert_eq!(statuses.len(), 2);
-    assert_eq!(statuses[0].as_bool(), Some(true));
-    assert_eq!(statuses[1].as_bool(), Some(false));
+    let value = post_batch_with_limits(
+        body.into_bytes(),
+        "application/json; charset=utf-8",
+        iroha_zkp_halo2::OpenVerifyLimits::default(),
+        16,
+        1024 * 1024,
+        false,
+    )
+    .await;
+    assert_success_statuses(&value, &[true, false]);
 }
 
 #[tokio::test]
@@ -258,33 +210,15 @@ async fn zk_verify_batch_endpoint_enforces_diagnostic_limits() {
     };
 
     let norito_vec = norito::to_bytes(&vec![env.clone(), env.clone()]).expect("encode batch");
-    let app = Router::new().route(
-        "/v1/zk/verify-batch",
-        post(
-            |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
-                iroha_torii::handle_v1_zk_verify_batch_with_limits(
-                    headers,
-                    body,
-                    h2::OpenVerifyLimits::new(3, 64),
-                    TEST_MAX_BODY_BYTES,
-                    1,
-                    usize::MAX,
-                    true,
-                )
-                .await
-            },
-        ),
-    );
-    let req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/zk/verify-batch")
-        .header(http::header::CONTENT_TYPE, "application/x-norito")
-        .body(axum::body::Body::from(norito_vec))
-        .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
+    let v = post_batch_with_limits(
+        norito_vec,
+        "application/x-norito",
+        h2::OpenVerifyLimits::new(3, 64),
+        1,
+        usize::MAX,
+        true,
+    )
+    .await;
     assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(false));
     assert_eq!(
         v.get("error").and_then(|x| x.as_str()),
@@ -292,41 +226,16 @@ async fn zk_verify_batch_endpoint_enforces_diagnostic_limits() {
     );
 
     let norito_vec = norito::to_bytes(&vec![env]).expect("encode batch");
-    let app = Router::new().route(
-        "/v1/zk/verify-batch",
-        post(
-            |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
-                iroha_torii::handle_v1_zk_verify_batch_with_limits(
-                    headers,
-                    body,
-                    h2::OpenVerifyLimits::new(3, 4),
-                    TEST_MAX_BODY_BYTES,
-                    1,
-                    usize::MAX,
-                    true,
-                )
-                .await
-            },
-        ),
-    );
-    let req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/zk/verify-batch")
-        .header(http::header::CONTENT_TYPE, "application/x-norito")
-        .body(axum::body::Body::from(norito_vec))
-        .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(true));
-    let statuses = v
-        .get("statuses")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default();
-    assert_eq!(statuses.len(), 1);
-    assert_eq!(statuses[0].as_bool(), Some(false));
+    let v = post_batch_with_limits(
+        norito_vec,
+        "application/x-norito",
+        h2::OpenVerifyLimits::new(3, 4),
+        1,
+        usize::MAX,
+        true,
+    )
+    .await;
+    assert_success_statuses(&v, &[false]);
 }
 
 #[tokio::test]
@@ -345,16 +254,7 @@ async fn zk_verify_batch_json_preserves_false_statuses_for_bad_entries() {
     )
     .await;
 
-    assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(true));
-    let statuses = v
-        .get("statuses")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default();
-    assert_eq!(statuses.len(), 3);
-    assert_eq!(statuses[0].as_bool(), Some(true));
-    assert_eq!(statuses[1].as_bool(), Some(false));
-    assert_eq!(statuses[2].as_bool(), Some(false));
+    assert_success_statuses(&v, &[true, false, false]);
 }
 
 #[tokio::test]
@@ -372,13 +272,7 @@ async fn zk_verify_batch_json_applies_per_entry_diagnostic_limits() {
         false,
     )
     .await;
-    let statuses = v
-        .get("statuses")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default();
-    assert_eq!(statuses.len(), 1);
-    assert_eq!(statuses[0].as_bool(), Some(false));
+    assert_success_statuses(&v, &[false]);
 
     let label = String::from_utf8(vec![b't', b'o', b'r', b'i', b'i', b'-', 0xc2, 0xb5])
         .expect("valid utf-8 label");
@@ -393,13 +287,7 @@ async fn zk_verify_batch_json_applies_per_entry_diagnostic_limits() {
         true,
     )
     .await;
-    let statuses = v
-        .get("statuses")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default();
-    assert_eq!(statuses.len(), 1);
-    assert_eq!(statuses[0].as_bool(), Some(false));
+    assert_success_statuses(&v, &[false]);
 }
 
 #[tokio::test]
@@ -418,14 +306,7 @@ async fn zk_verify_batch_json_applies_open_verify_limits() {
     )
     .await;
 
-    assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(true));
-    let statuses = v
-        .get("statuses")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default();
-    assert_eq!(statuses.len(), 1);
-    assert_eq!(statuses[0].as_bool(), Some(false));
+    assert_success_statuses(&v, &[false]);
 }
 
 #[tokio::test]
@@ -478,34 +359,16 @@ async fn zk_verify_batch_json_rejects_oversized_batch_before_decode() {
 
 #[tokio::test]
 async fn zk_verify_batch_rejects_oversized_body_before_norito_decode() {
-    let app = Router::new().route(
-        "/v1/zk/verify-batch",
-        post(
-            |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
-                iroha_torii::handle_v1_zk_verify_batch_with_limits(
-                    headers,
-                    body,
-                    iroha_zkp_halo2::OpenVerifyLimits::default(),
-                    4,
-                    16,
-                    1024,
-                    false,
-                )
-                .await
-            },
-        ),
-    );
-    let req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/zk/verify-batch")
-        .header(http::header::CONTENT_TYPE, "application/x-norito")
-        .body(axum::body::Body::from(vec![0_u8; 5]))
-        .unwrap();
-
-    let resp = app.oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
+    let v = post_batch_with_body_limit(
+        vec![0_u8; 5],
+        "application/x-norito",
+        iroha_zkp_halo2::OpenVerifyLimits::default(),
+        4,
+        16,
+        1024,
+        false,
+    )
+    .await;
     assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(false));
     assert_eq!(
         v.get("error").and_then(|x| x.as_str()),
@@ -532,15 +395,7 @@ async fn zk_verify_batch_norito_applies_per_entry_diagnostic_limits() {
         true,
     )
     .await;
-    assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(true));
-    let statuses = v
-        .get("statuses")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default();
-    assert_eq!(statuses.len(), 2);
-    assert_eq!(statuses[0].as_bool(), Some(true));
-    assert_eq!(statuses[1].as_bool(), Some(false));
+    assert_success_statuses(&v, &[true, false]);
 
     let encoded_good = norito::to_bytes(&good).expect("encode envelope");
     let v = post_batch_with_limits(
@@ -552,13 +407,7 @@ async fn zk_verify_batch_norito_applies_per_entry_diagnostic_limits() {
         false,
     )
     .await;
-    let statuses = v
-        .get("statuses")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default();
-    assert_eq!(statuses.len(), 1);
-    assert_eq!(statuses[0].as_bool(), Some(false));
+    assert_success_statuses(&v, &[false]);
 }
 
 #[tokio::test]
@@ -639,24 +488,6 @@ async fn zk_verify_batch_endpoint_accepts_goldilocks_payload() {
         backend::goldilocks::GoldilocksBackend,
     };
 
-    let app = Router::new().route(
-        "/v1/zk/verify-batch",
-        post(
-            |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
-                iroha_torii::handle_v1_zk_verify_batch_with_limits(
-                    headers,
-                    body,
-                    iroha_zkp_halo2::OpenVerifyLimits::default(),
-                    TEST_MAX_BODY_BYTES,
-                    16,
-                    1024 * 1024,
-                    false,
-                )
-                .await
-            },
-        ),
-    );
-
     let params = GoldilocksParams::new(8).unwrap();
     let coeffs: Vec<GoldilocksScalar> = (0u64..8).map(|i| GoldilocksScalar::from(i + 1)).collect();
     let poly = GoldilocksPolynomial::from_coeffs(coeffs);
@@ -681,25 +512,16 @@ async fn zk_verify_batch_endpoint_accepts_goldilocks_payload() {
     };
     let norito_vec = norito::to_bytes(&vec![env_ok, env_bad]).expect("encode batch");
 
-    let req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/zk/verify-batch")
-        .header(http::header::CONTENT_TYPE, "application/x-norito")
-        .body(axum::body::Body::from(norito_vec))
-        .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(true));
-    let statuses = v
-        .get("statuses")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default();
-    assert_eq!(statuses.len(), 2);
-    assert_eq!(statuses[0].as_bool(), Some(true));
-    assert_eq!(statuses[1].as_bool(), Some(false));
+    let value = post_batch_with_limits(
+        norito_vec,
+        "application/x-norito",
+        h2::OpenVerifyLimits::default(),
+        16,
+        1024 * 1024,
+        false,
+    )
+    .await;
+    assert_success_statuses(&value, &[true, false]);
 }
 
 #[tokio::test]
@@ -707,24 +529,6 @@ async fn zk_verify_batch_endpoint_rejects_bound_metadata_tampering() {
     use h2::norito_helpers as nh;
     use iroha_zkp_halo2 as h2;
     use iroha_zkp_halo2::{PolyOpenTranscriptMetadata, backend::pallas::PallasBackend};
-
-    let app = Router::new().route(
-        "/v1/zk/verify-batch",
-        post(
-            |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
-                iroha_torii::handle_v1_zk_verify_batch_with_limits(
-                    headers,
-                    body,
-                    iroha_zkp_halo2::OpenVerifyLimits::default(),
-                    TEST_MAX_BODY_BYTES,
-                    16,
-                    1024 * 1024,
-                    false,
-                )
-                .await
-            },
-        ),
-    );
 
     let params = h2::Params::new(8).unwrap();
     let coeffs: Vec<h2::PrimeField64> = (0u64..8).map(|i| h2::PrimeField64::from(i + 1)).collect();
@@ -753,22 +557,14 @@ async fn zk_verify_batch_endpoint_rejects_bound_metadata_tampering() {
     env_bad.domain_tag = Some([0x44; 32]);
     let norito_vec = norito::to_bytes(&vec![env_ok, env_bad]).expect("encode batch");
 
-    let req = http::Request::builder()
-        .method("POST")
-        .uri("/v1/zk/verify-batch")
-        .header(http::header::CONTENT_TYPE, "application/x-norito")
-        .body(axum::body::Body::from(norito_vec))
-        .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    let statuses = v
-        .get("statuses")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default();
-    assert_eq!(statuses.len(), 2);
-    assert_eq!(statuses[0].as_bool(), Some(true));
-    assert_eq!(statuses[1].as_bool(), Some(false));
+    let value = post_batch_with_limits(
+        norito_vec,
+        "application/x-norito",
+        h2::OpenVerifyLimits::default(),
+        16,
+        1024 * 1024,
+        false,
+    )
+    .await;
+    assert_success_statuses(&value, &[true, false]);
 }

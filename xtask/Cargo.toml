@@ -1,6 +1,7 @@
 [package]
 name = "xtask"
 autobins = false
+autotests = false
 version = "0.1.0"
 edition = "2024"
 publish = false
@@ -35,6 +36,10 @@ required-features = ["dev-tools"]
 name = "xtask"
 path = "src/main.rs"
 required-features = ["dev-tools"]
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [features]
 default = []
@@ -81,7 +86,7 @@ ed25519-dalek = { version = "2.2.0", default-features = false, features = ["std"
 soranet-handshake-harness = { path = "../tools/soranet-handshake-harness" }
 sha2 = { version = "0.10.9", default-features = false, features = ["std"] }
 sorafs_car = { workspace = true }
-sorafs_manifest = { path = "../crates/sorafs_manifest" }
+sorafs_manifest = { path = "../crates/sorafs_manifest", default-features = false, features = ["gateway-fixtures"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros", "sync"] }
 tower = { version = "0.5.2", features = ["util"] }
 axum = { workspace = true }
@@ -91,7 +96,7 @@ zeroize = "1.8.2"
 blake3 = { version = "1.8.2" }
 reqwest = { version = "0.12.24", default-features = false, features = ["blocking", "rustls-tls"] }
 sorafs_chunker = { path = "../crates/sorafs_chunker" }
-integration_tests = { path = "../integration_tests" }
+integration_tests = { path = "../integration_tests", default-features = false, features = ["tooling"] }
 time = { version = "0.3.44", features = ["formatting", "macros"] }
 thiserror = "2.0.17"
 serde = { version = "1.0.228", features = ["derive"] }

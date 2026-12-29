@@ -2014,6 +2014,33 @@ mod tests {
         receipt: PotrReceiptV1,
     }
 
+    impl TestFixture {
+        fn gateway_signer(&self, calls: Arc<AtomicUsize>) -> TestGatewaySigner {
+            TestGatewaySigner {
+                signer_id: GATEWAY_SIGNER_ID,
+                qualification: GATEWAY_QUALIFICATION,
+                key: self.gateway_key.clone(),
+                public_key_override: None,
+                unavailable: AtomicBool::new(false),
+                corrupt_signature: false,
+                calls,
+            }
+        }
+
+        fn provider_signer(&self, calls: Arc<AtomicUsize>) -> TestProviderSigner {
+            TestProviderSigner {
+                signer_id: PROVIDER_SIGNER_ID,
+                qualification: PROVIDER_BASELINE_QUALIFICATION,
+                provider_id: self.receipt.provider_id,
+                key: self.provider_key.clone(),
+                public_key_override: None,
+                unavailable: AtomicBool::new(false),
+                corrupt_signature: false,
+                calls,
+            }
+        }
+    }
+
     fn fixture() -> TestFixture {
         let gateway_key = SigningKey::from_bytes(&[0x11; 32]);
         let provider_key = KeyPair::try_from_seed(vec![0x31; 32], Algorithm::MlDsa)
@@ -2235,6 +2262,36 @@ mod tests {
         .expect("valid finalized admission reader")
     }
 
+    fn finalized_reader_for_source(
+        fixture: &TestFixture,
+        source: Arc<TestFinalizedPolicySource>,
+    ) -> PotrFinalizedAdmissionReaderV1 {
+        let resolver = Arc::new(TestAdmissionMaterialResolver::new([fixture
+            .admission
+            .clone()]));
+        finalized_reader(fixture, source, resolver)
+    }
+
+    fn finalized_reader_for_snapshot(
+        fixture: &TestFixture,
+        snapshot: PotrFinalizedPolicySnapshotV1,
+    ) -> PotrFinalizedAdmissionReaderV1 {
+        finalized_reader_for_source(
+            fixture,
+            Arc::new(TestFinalizedPolicySource::stable(snapshot)),
+        )
+    }
+
+    fn finalized_reader_for_binding(
+        fixture: &TestFixture,
+        binding: PotrAdmissionPolicyBindingV1,
+    ) -> PotrFinalizedAdmissionReaderV1 {
+        finalized_reader_for_snapshot(
+            fixture,
+            finalized_policy_snapshot(fixture, &fixture.admission, binding),
+        )
+    }
+
     fn admission_with_provider_key(
         base: &AdmissionRecord,
         provider_key: &KeyPair,
@@ -2301,25 +2358,8 @@ mod tests {
     ) -> (PotrRuntimeSignersV1, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let gateway_calls = Arc::new(AtomicUsize::new(0));
         let provider_calls = Arc::new(AtomicUsize::new(0));
-        let gateway = Arc::new(TestGatewaySigner {
-            signer_id: GATEWAY_SIGNER_ID,
-            qualification: GATEWAY_QUALIFICATION,
-            key: fixture.gateway_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::clone(&gateway_calls),
-        });
-        let provider = Arc::new(TestProviderSigner {
-            signer_id: PROVIDER_SIGNER_ID,
-            qualification: PROVIDER_BASELINE_QUALIFICATION,
-            provider_id: fixture.receipt.provider_id,
-            key: fixture.provider_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::clone(&provider_calls),
-        });
+        let gateway = Arc::new(fixture.gateway_signer(Arc::clone(&gateway_calls)));
+        let provider = Arc::new(fixture.provider_signer(Arc::clone(&provider_calls)));
         let signers = PotrRuntimeSignersV1::try_new(
             gateway.clone(),
             provider.clone(),
@@ -2339,16 +2379,20 @@ mod tests {
         (signers, gateway_calls, provider_calls)
     }
 
+    fn assert_signer_calls(
+        gateway_calls: &AtomicUsize,
+        provider_calls: &AtomicUsize,
+        expected_gateway: usize,
+        expected_provider: usize,
+    ) {
+        assert_eq!(gateway_calls.load(Ordering::SeqCst), expected_gateway);
+        assert_eq!(provider_calls.load(Ordering::SeqCst), expected_provider);
+    }
+
     #[test]
     fn finalized_reader_accepts_exact_committed_policy_and_governed_rotation() {
         let fixture = fixture();
-        let source = Arc::new(TestFinalizedPolicySource::stable(
-            finalized_policy_snapshot(&fixture, &fixture.admission, fixture.admission_policy),
-        ));
-        let resolver = Arc::new(TestAdmissionMaterialResolver::new([fixture
-            .admission
-            .clone()]));
-        let reader = finalized_reader(&fixture, source, resolver);
+        let reader = finalized_reader_for_binding(&fixture, fixture.admission_policy);
         let initial = reader
             .active_admission(
                 fixture.receipt.provider_id,
@@ -2398,15 +2442,6 @@ mod tests {
     #[test]
     fn finalized_reader_rejects_stale_fork_and_identity_substitution() {
         let fixture = fixture();
-        let make_reader = |binding| {
-            let source = Arc::new(TestFinalizedPolicySource::stable(
-                finalized_policy_snapshot(&fixture, &fixture.admission, binding),
-            ));
-            let resolver = Arc::new(TestAdmissionMaterialResolver::new([fixture
-                .admission
-                .clone()]));
-            finalized_reader(&fixture, source, resolver)
-        };
 
         let mut newer_floor = fixture.admission_policy;
         newer_floor.policy_sequence = 2;
@@ -2414,7 +2449,7 @@ mod tests {
         newer_floor.finalized_height = 102;
         newer_floor.finalized_block_hash = [0xA2; 32];
         assert_eq!(
-            make_reader(fixture.admission_policy)
+            finalized_reader_for_binding(&fixture, fixture.admission_policy)
                 .active_admission(
                     fixture.receipt.provider_id,
                     fixture.receipt.requested_at_ms,
@@ -2428,7 +2463,7 @@ mod tests {
         let mut fork = fixture.admission_policy;
         fork.finalized_block_hash = [0xA3; 32];
         assert_eq!(
-            make_reader(fork)
+            finalized_reader_for_binding(&fixture, fork)
                 .active_admission(
                     fixture.receipt.provider_id,
                     fixture.receipt.requested_at_ms,
@@ -2442,7 +2477,7 @@ mod tests {
         let mut substitution = fixture.admission_policy;
         substitution.policy_digest = [0xA4; 32];
         assert_eq!(
-            make_reader(substitution)
+            finalized_reader_for_binding(&fixture, substitution)
                 .active_admission(
                     fixture.receipt.provider_id,
                     fixture.receipt.requested_at_ms,
@@ -2456,7 +2491,7 @@ mod tests {
         let mut foreign_identity = fixture.admission_policy;
         foreign_identity.policy_identity = [0xA5; 32];
         assert_eq!(
-            make_reader(fixture.admission_policy)
+            finalized_reader_for_binding(&fixture, fixture.admission_policy)
                 .active_admission(
                     fixture.receipt.provider_id,
                     fixture.receipt.requested_at_ms,
@@ -2476,11 +2511,8 @@ mod tests {
             PotrAdmissionReaderError::Revoked,
         ] {
             let source = Arc::new(TestFinalizedPolicySource::with_error(source_error));
-            let resolver = Arc::new(TestAdmissionMaterialResolver::new([fixture
-                .admission
-                .clone()]));
             assert_eq!(
-                finalized_reader(&fixture, source, resolver)
+                finalized_reader_for_source(&fixture, source)
                     .active_admission(
                         fixture.receipt.provider_id,
                         fixture.receipt.requested_at_ms,
@@ -2496,12 +2528,8 @@ mod tests {
             finalized_policy_snapshot(&fixture, &fixture.admission, fixture.admission_policy);
         expired.policy.policy.valid_until_unix =
             (fixture.receipt.requested_at_ms / 1_000).saturating_sub(1);
-        let source = Arc::new(TestFinalizedPolicySource::stable(expired));
-        let resolver = Arc::new(TestAdmissionMaterialResolver::new([fixture
-            .admission
-            .clone()]));
         assert_eq!(
-            finalized_reader(&fixture, source, resolver)
+            finalized_reader_for_snapshot(&fixture, expired)
                 .active_admission(
                     fixture.receipt.provider_id,
                     fixture.receipt.requested_at_ms,
@@ -2515,12 +2543,8 @@ mod tests {
         let mut backdated =
             finalized_policy_snapshot(&fixture, &fixture.admission, fixture.admission_policy);
         backdated.policy.activated_at_unix_ms = fixture.receipt.requested_at_ms.saturating_add(1);
-        let source = Arc::new(TestFinalizedPolicySource::stable(backdated));
-        let resolver = Arc::new(TestAdmissionMaterialResolver::new([fixture
-            .admission
-            .clone()]));
         assert_eq!(
-            finalized_reader(&fixture, source, resolver)
+            finalized_reader_for_snapshot(&fixture, backdated)
                 .active_admission(
                     fixture.receipt.provider_id,
                     fixture.receipt.requested_at_ms,
@@ -2536,12 +2560,8 @@ mod tests {
         gateway_substitution.policy.policy.gateway_public_key = SigningKey::from_bytes(&[0xBD; 32])
             .verifying_key()
             .to_bytes();
-        let source = Arc::new(TestFinalizedPolicySource::stable(gateway_substitution));
-        let resolver = Arc::new(TestAdmissionMaterialResolver::new([fixture
-            .admission
-            .clone()]));
         assert_eq!(
-            finalized_reader(&fixture, source, resolver)
+            finalized_reader_for_snapshot(&fixture, gateway_substitution)
                 .active_admission(
                     fixture.receipt.provider_id,
                     fixture.receipt.requested_at_ms,
@@ -2562,12 +2582,8 @@ mod tests {
             .expect("attacker public key")
             .1
             .to_vec();
-        let source = Arc::new(TestFinalizedPolicySource::stable(substituted));
-        let resolver = Arc::new(TestAdmissionMaterialResolver::new([fixture
-            .admission
-            .clone()]));
         assert_eq!(
-            finalized_reader(&fixture, source, resolver)
+            finalized_reader_for_snapshot(&fixture, substituted)
                 .active_admission(
                     fixture.receipt.provider_id,
                     fixture.receipt.requested_at_ms,
@@ -2623,25 +2639,10 @@ mod tests {
     #[test]
     fn signer_roles_pin_reader_components_without_accepting_a_local_reader() {
         let fixture = fixture();
-        let gateway: Arc<dyn PotrGatewaySignerV1> = Arc::new(TestGatewaySigner {
-            signer_id: GATEWAY_SIGNER_ID,
-            qualification: GATEWAY_QUALIFICATION,
-            key: fixture.gateway_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::new(AtomicUsize::new(0)),
-        });
-        let provider: Arc<dyn PotrProviderSignerV1> = Arc::new(TestProviderSigner {
-            signer_id: PROVIDER_SIGNER_ID,
-            qualification: PROVIDER_BASELINE_QUALIFICATION,
-            provider_id: fixture.receipt.provider_id,
-            key: fixture.provider_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::new(AtomicUsize::new(0)),
-        });
+        let gateway: Arc<dyn PotrGatewaySignerV1> =
+            Arc::new(fixture.gateway_signer(Arc::new(AtomicUsize::new(0))));
+        let provider: Arc<dyn PotrProviderSignerV1> =
+            Arc::new(fixture.provider_signer(Arc::new(AtomicUsize::new(0))));
         let roles = Arc::new(
             PotrRuntimeSignerRolesV1::try_new(
                 Arc::clone(&gateway),
@@ -2774,8 +2775,7 @@ mod tests {
                 admission.as_ref(),
             )
             .expect("receipt remains governed");
-        assert_eq!(gateway_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
+        assert_signer_calls(&gateway_calls, &provider_calls, 1, 1);
     }
 
     #[test]
@@ -2812,8 +2812,7 @@ mod tests {
                 PotrReceiptValidationError::MissedDeadlineWithoutBreach { .. }
             ))
         ));
-        assert_eq!(gateway_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
+        assert_signer_calls(&gateway_calls, &provider_calls, 0, 0);
     }
 
     #[test]
@@ -2887,25 +2886,10 @@ mod tests {
     #[test]
     fn provider_qualification_must_match_the_configured_admission_anchor() {
         let fixture = fixture();
-        let gateway: Arc<dyn PotrGatewaySignerV1> = Arc::new(TestGatewaySigner {
-            signer_id: GATEWAY_SIGNER_ID,
-            qualification: GATEWAY_QUALIFICATION,
-            key: fixture.gateway_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::new(AtomicUsize::new(0)),
-        });
-        let provider: Arc<dyn PotrProviderSignerV1> = Arc::new(TestProviderSigner {
-            signer_id: PROVIDER_SIGNER_ID,
-            qualification: PROVIDER_BASELINE_QUALIFICATION,
-            provider_id: fixture.receipt.provider_id,
-            key: fixture.provider_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::new(AtomicUsize::new(0)),
-        });
+        let gateway: Arc<dyn PotrGatewaySignerV1> =
+            Arc::new(fixture.gateway_signer(Arc::new(AtomicUsize::new(0))));
+        let provider: Arc<dyn PotrProviderSignerV1> =
+            Arc::new(fixture.provider_signer(Arc::new(AtomicUsize::new(0))));
         let mismatched_provider_binding = PotrRuntimeProviderBindingV1::try_new(
             PROVIDER_HANDLE,
             PROVIDER_SIGNER_ID,
@@ -2933,25 +2917,14 @@ mod tests {
         let fixture = fixture();
         let gateway = |unavailable| {
             Arc::new(TestGatewaySigner {
-                signer_id: GATEWAY_SIGNER_ID,
-                qualification: GATEWAY_QUALIFICATION,
-                key: fixture.gateway_key.clone(),
-                public_key_override: None,
                 unavailable: AtomicBool::new(unavailable),
-                corrupt_signature: false,
-                calls: Arc::new(AtomicUsize::new(0)),
+                ..fixture.gateway_signer(Arc::new(AtomicUsize::new(0)))
             })
         };
         let provider = |unavailable| {
             Arc::new(TestProviderSigner {
-                signer_id: PROVIDER_SIGNER_ID,
-                qualification: PROVIDER_BASELINE_QUALIFICATION,
-                provider_id: fixture.receipt.provider_id,
-                key: fixture.provider_key.clone(),
-                public_key_override: None,
                 unavailable: AtomicBool::new(unavailable),
-                corrupt_signature: false,
-                calls: Arc::new(AtomicUsize::new(0)),
+                ..fixture.provider_signer(Arc::new(AtomicUsize::new(0)))
             })
         };
 
@@ -2983,16 +2956,8 @@ mod tests {
                 qualification: Mutex::new(GATEWAY_QUALIFICATION),
                 calls: Arc::clone(&gateway_calls),
             });
-        let provider: Arc<dyn PotrProviderSignerV1> = Arc::new(TestProviderSigner {
-            signer_id: PROVIDER_SIGNER_ID,
-            qualification: PROVIDER_BASELINE_QUALIFICATION,
-            provider_id: fixture.receipt.provider_id,
-            key: fixture.provider_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::clone(&provider_calls),
-        });
+        let provider: Arc<dyn PotrProviderSignerV1> =
+            Arc::new(fixture.provider_signer(Arc::clone(&provider_calls)));
         let signers = PotrRuntimeSignersV1::try_new(
             gateway,
             provider,
@@ -3009,20 +2974,12 @@ mod tests {
                 .expect_err("post-sign gateway qualification drift must discard the receipt"),
             PotrReceiptRuntimeSigningError::GatewaySignerIdentityDrift
         );
-        assert_eq!(gateway_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
+        assert_signer_calls(&gateway_calls, &provider_calls, 1, 0);
 
         let gateway_calls = Arc::new(AtomicUsize::new(0));
         let provider_calls = Arc::new(AtomicUsize::new(0));
-        let gateway: Arc<dyn PotrGatewaySignerV1> = Arc::new(TestGatewaySigner {
-            signer_id: GATEWAY_SIGNER_ID,
-            qualification: GATEWAY_QUALIFICATION,
-            key: fixture.gateway_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::clone(&gateway_calls),
-        });
+        let gateway: Arc<dyn PotrGatewaySignerV1> =
+            Arc::new(fixture.gateway_signer(Arc::clone(&gateway_calls)));
         let provider: Arc<dyn PotrProviderSignerV1> =
             Arc::new(PostSignQualificationDriftingProviderSigner {
                 provider_id: fixture.receipt.provider_id,
@@ -3046,8 +3003,7 @@ mod tests {
                 .expect_err("post-sign provider qualification drift must discard the receipt"),
             PotrReceiptRuntimeSigningError::ProviderSignerIdentityDrift
         );
-        assert_eq!(gateway_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
+        assert_signer_calls(&gateway_calls, &provider_calls, 1, 1);
     }
 
     #[test]
@@ -3056,24 +3012,10 @@ mod tests {
         let gateway_calls = Arc::new(AtomicUsize::new(0));
         let provider_calls = Arc::new(AtomicUsize::new(0));
         let gateway = Arc::new(TestGatewaySigner {
-            signer_id: GATEWAY_SIGNER_ID,
-            qualification: GATEWAY_QUALIFICATION,
-            key: fixture.gateway_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
             corrupt_signature: true,
-            calls: Arc::clone(&gateway_calls),
+            ..fixture.gateway_signer(Arc::clone(&gateway_calls))
         });
-        let provider = Arc::new(TestProviderSigner {
-            signer_id: PROVIDER_SIGNER_ID,
-            qualification: PROVIDER_BASELINE_QUALIFICATION,
-            provider_id: fixture.receipt.provider_id,
-            key: fixture.provider_key,
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::clone(&provider_calls),
-        });
+        let provider = Arc::new(fixture.provider_signer(Arc::clone(&provider_calls)));
         let signers = PotrRuntimeSignersV1::try_new(
             gateway,
             provider,
@@ -3102,25 +3044,10 @@ mod tests {
     #[test]
     fn signer_identity_and_object_reuse_are_rejected() {
         let fixture = fixture();
-        let invalid_policy_gateway = Arc::new(TestGatewaySigner {
-            signer_id: GATEWAY_SIGNER_ID,
-            qualification: GATEWAY_QUALIFICATION,
-            key: fixture.gateway_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::new(AtomicUsize::new(0)),
-        });
-        let invalid_policy_provider = Arc::new(TestProviderSigner {
-            signer_id: PROVIDER_SIGNER_ID,
-            qualification: PROVIDER_BASELINE_QUALIFICATION,
-            provider_id: fixture.receipt.provider_id,
-            key: fixture.provider_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::new(AtomicUsize::new(0)),
-        });
+        let invalid_policy_gateway =
+            Arc::new(fixture.gateway_signer(Arc::new(AtomicUsize::new(0))));
+        let invalid_policy_provider =
+            Arc::new(fixture.provider_signer(Arc::new(AtomicUsize::new(0))));
         assert_eq!(
             PotrRuntimeSignersV1::try_new(
                 invalid_policy_gateway,
@@ -3135,24 +3062,11 @@ mod tests {
             PotrRuntimeSignerConfigError::InvalidGatewayPolicyKey
         );
 
-        let shared_identity_gateway = Arc::new(TestGatewaySigner {
-            signer_id: GATEWAY_SIGNER_ID,
-            qualification: GATEWAY_QUALIFICATION,
-            key: fixture.gateway_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::new(AtomicUsize::new(0)),
-        });
+        let shared_identity_gateway =
+            Arc::new(fixture.gateway_signer(Arc::new(AtomicUsize::new(0))));
         let shared_identity_provider = Arc::new(TestProviderSigner {
             signer_id: GATEWAY_SIGNER_ID,
-            qualification: PROVIDER_BASELINE_QUALIFICATION,
-            provider_id: fixture.receipt.provider_id,
-            key: fixture.provider_key,
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::new(AtomicUsize::new(0)),
+            ..fixture.provider_signer(Arc::new(AtomicUsize::new(0)))
         });
         assert_eq!(
             PotrRuntimeSignersV1::try_new(
@@ -3245,25 +3159,8 @@ mod tests {
     #[test]
     fn admission_reader_cannot_reuse_or_drift_into_a_signer_trust_domain() {
         let fixture = fixture();
-        let gateway = Arc::new(TestGatewaySigner {
-            signer_id: GATEWAY_SIGNER_ID,
-            qualification: GATEWAY_QUALIFICATION,
-            key: fixture.gateway_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::new(AtomicUsize::new(0)),
-        });
-        let provider = Arc::new(TestProviderSigner {
-            signer_id: PROVIDER_SIGNER_ID,
-            qualification: PROVIDER_BASELINE_QUALIFICATION,
-            provider_id: fixture.receipt.provider_id,
-            key: fixture.provider_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::new(AtomicUsize::new(0)),
-        });
+        let gateway = Arc::new(fixture.gateway_signer(Arc::new(AtomicUsize::new(0))));
+        let provider = Arc::new(fixture.provider_signer(Arc::new(AtomicUsize::new(0))));
         let colliding_reader: Arc<dyn PotrAdmissionReaderV1> = Arc::new(TestAdmissionReader {
             reader_id: GATEWAY_SIGNER_ID,
             responses: Mutex::new(vec![Ok(admission_snapshot(
@@ -3319,25 +3216,8 @@ mod tests {
             snapshot: admission_snapshot(&fixture.admission, fixture.admission_policy),
             query_calls: Arc::clone(&query_calls),
         });
-        let gateway = Arc::new(TestGatewaySigner {
-            signer_id: GATEWAY_SIGNER_ID,
-            qualification: GATEWAY_QUALIFICATION,
-            key: fixture.gateway_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::new(AtomicUsize::new(0)),
-        });
-        let provider = Arc::new(TestProviderSigner {
-            signer_id: PROVIDER_SIGNER_ID,
-            qualification: PROVIDER_BASELINE_QUALIFICATION,
-            provider_id: fixture.receipt.provider_id,
-            key: fixture.provider_key,
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::new(AtomicUsize::new(0)),
-        });
+        let gateway = Arc::new(fixture.gateway_signer(Arc::new(AtomicUsize::new(0))));
+        let provider = Arc::new(fixture.provider_signer(Arc::new(AtomicUsize::new(0))));
         let signers = PotrRuntimeSignersV1::try_new(
             gateway,
             provider,
@@ -3450,16 +3330,7 @@ mod tests {
             key: fixture.gateway_key.clone(),
             service_calls: Arc::clone(&gateway_service_calls),
         });
-        let provider = Arc::new(TestProviderSigner {
-            signer_id: PROVIDER_SIGNER_ID,
-            qualification: PROVIDER_BASELINE_QUALIFICATION,
-            provider_id: fixture.receipt.provider_id,
-            key: fixture.provider_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::new(AtomicUsize::new(0)),
-        });
+        let provider = Arc::new(fixture.provider_signer(Arc::new(AtomicUsize::new(0))));
         let signers = PotrRuntimeSignersV1::try_new(
             drifting_gateway,
             provider,
@@ -3479,15 +3350,7 @@ mod tests {
         );
         assert_eq!(gateway_service_calls.load(Ordering::SeqCst), 0);
 
-        let gateway = Arc::new(TestGatewaySigner {
-            signer_id: GATEWAY_SIGNER_ID,
-            qualification: GATEWAY_QUALIFICATION,
-            key: fixture.gateway_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::new(AtomicUsize::new(0)),
-        });
+        let gateway = Arc::new(fixture.gateway_signer(Arc::new(AtomicUsize::new(0))));
         let provider_service_calls = Arc::new(AtomicUsize::new(0));
         let drifting_provider = Arc::new(DriftingProviderSigner {
             identity_reads: AtomicUsize::new(0),
@@ -3520,24 +3383,10 @@ mod tests {
         let fixture = fixture();
         let gateway_calls = Arc::new(AtomicUsize::new(0));
         let provider_calls = Arc::new(AtomicUsize::new(0));
-        let gateway = Arc::new(TestGatewaySigner {
-            signer_id: GATEWAY_SIGNER_ID,
-            qualification: GATEWAY_QUALIFICATION,
-            key: fixture.gateway_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::clone(&gateway_calls),
-        });
+        let gateway = Arc::new(fixture.gateway_signer(Arc::clone(&gateway_calls)));
         let wrong_identity = Arc::new(TestProviderSigner {
-            signer_id: PROVIDER_SIGNER_ID,
-            qualification: PROVIDER_BASELINE_QUALIFICATION,
             provider_id: [0xEE; 32],
-            key: fixture.provider_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::clone(&provider_calls),
+            ..fixture.provider_signer(Arc::clone(&provider_calls))
         });
         assert_eq!(
             PotrRuntimeSignersV1::try_new(
@@ -3552,32 +3401,17 @@ mod tests {
             .expect_err("wrong provider identity must fail at startup"),
             PotrRuntimeSignerConfigError::SignerBindingMismatch
         );
-        assert_eq!(gateway_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
+        assert_signer_calls(&gateway_calls, &provider_calls, 0, 0);
 
-        let gateway = Arc::new(TestGatewaySigner {
-            signer_id: GATEWAY_SIGNER_ID,
-            qualification: GATEWAY_QUALIFICATION,
-            key: fixture.gateway_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::new(AtomicUsize::new(0)),
-        });
+        let gateway = Arc::new(fixture.gateway_signer(Arc::new(AtomicUsize::new(0))));
         let wrong_algorithm = Arc::new(TestProviderSigner {
-            signer_id: PROVIDER_SIGNER_ID,
-            qualification: PROVIDER_BASELINE_QUALIFICATION,
-            provider_id: fixture.receipt.provider_id,
-            key: fixture.provider_key.clone(),
             public_key_override: Some(
                 SigningKey::from_bytes(&[0x91; 32])
                     .verifying_key()
                     .to_bytes()
                     .to_vec(),
             ),
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::new(AtomicUsize::new(0)),
+            ..fixture.provider_signer(Arc::new(AtomicUsize::new(0)))
         });
         assert_eq!(
             PotrRuntimeSignersV1::try_new(
@@ -3595,24 +3429,10 @@ mod tests {
 
         let rotated_provider_key =
             KeyPair::try_from_seed(vec![0x82; 32], Algorithm::MlDsa).expect("rotated provider key");
-        let gateway = Arc::new(TestGatewaySigner {
-            signer_id: GATEWAY_SIGNER_ID,
-            qualification: GATEWAY_QUALIFICATION,
-            key: fixture.gateway_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::new(AtomicUsize::new(0)),
-        });
+        let gateway = Arc::new(fixture.gateway_signer(Arc::new(AtomicUsize::new(0))));
         let stale_policy = Arc::new(TestProviderSigner {
-            signer_id: PROVIDER_SIGNER_ID,
-            qualification: PROVIDER_BASELINE_QUALIFICATION,
-            provider_id: fixture.receipt.provider_id,
             key: rotated_provider_key,
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::new(AtomicUsize::new(0)),
+            ..fixture.provider_signer(Arc::new(AtomicUsize::new(0)))
         });
         let signers = PotrRuntimeSignersV1::try_new(
             gateway,
@@ -3642,8 +3462,7 @@ mod tests {
                 .expect_err("gateway outage must fail closed"),
             PotrReceiptRuntimeSigningError::GatewayService(PotrSignerServiceError::Unavailable)
         );
-        assert_eq!(gateway_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
+        assert_signer_calls(&gateway_calls, &provider_calls, 0, 0);
 
         let (provider_out, gateway_calls, provider_calls) = runtime_signers(&fixture, false, true);
         assert_eq!(
@@ -3652,8 +3471,7 @@ mod tests {
                 .expect_err("provider outage must fail closed"),
             PotrReceiptRuntimeSigningError::ProviderService(PotrSignerServiceError::Unavailable)
         );
-        assert_eq!(gateway_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
+        assert_signer_calls(&gateway_calls, &provider_calls, 0, 0);
     }
 
     #[test]
@@ -3673,8 +3491,7 @@ mod tests {
                     .expect_err("unavailable or revoked admission must fail closed"),
                 PotrReceiptRuntimeSigningError::AdmissionReader(reader_error)
             );
-            assert_eq!(gateway_calls.load(Ordering::SeqCst), 0);
-            assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
+            assert_signer_calls(&gateway_calls, &provider_calls, 0, 0);
         }
     }
 
@@ -3697,8 +3514,7 @@ mod tests {
                 .expect_err("integrity-only admission must not authorize signing"),
             PotrReceiptRuntimeSigningError::UntrustedAdmission
         );
-        assert_eq!(gateway_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
+        assert_signer_calls(&gateway_calls, &provider_calls, 0, 0);
 
         let (signers, gateway_calls, provider_calls) = runtime_signers(&fixture, false, false);
         let mut expired_before_recording = fixture.receipt;
@@ -3714,8 +3530,7 @@ mod tests {
                 .expect_err("admission must remain active through durable recording time"),
             PotrReceiptRuntimeSigningError::InactiveAdmission
         );
-        assert_eq!(gateway_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
+        assert_signer_calls(&gateway_calls, &provider_calls, 0, 0);
     }
 
     #[test]
@@ -3740,8 +3555,7 @@ mod tests {
                 PotrAdmissionPolicyProgressError::SequenceRollback
             )
         );
-        assert_eq!(gateway_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
+        assert_signer_calls(&gateway_calls, &provider_calls, 0, 0);
 
         let mut fork_substitution = fixture.admission_policy;
         fork_substitution.policy_sequence = 2;
@@ -3760,8 +3574,7 @@ mod tests {
                 PotrAdmissionPolicyProgressError::FinalizedBlockConflict
             )
         );
-        assert_eq!(gateway_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
+        assert_signer_calls(&gateway_calls, &provider_calls, 0, 0);
 
         let mut substituted = durable_floor;
         substituted.policy_digest[0] ^= 0x80;
@@ -3778,8 +3591,7 @@ mod tests {
                 PotrAdmissionPolicyProgressError::SequenceConflict
             )
         );
-        assert_eq!(gateway_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
+        assert_signer_calls(&gateway_calls, &provider_calls, 0, 0);
     }
 
     #[test]
@@ -3806,8 +3618,7 @@ mod tests {
                 .expect_err("policy rotation during signing must discard the receipt"),
             PotrReceiptRuntimeSigningError::AdmissionChangedDuringSigning
         );
-        assert_eq!(gateway_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
+        assert_signer_calls(&gateway_calls, &provider_calls, 1, 1);
 
         let outage_reader: Arc<dyn PotrAdmissionReaderV1> =
             Arc::new(TestAdmissionReader::with_responses(vec![
@@ -3825,8 +3636,7 @@ mod tests {
                 .expect_err("post-signature reader outage must discard the receipt"),
             PotrReceiptRuntimeSigningError::AdmissionReader(PotrAdmissionReaderError::Unavailable)
         );
-        assert_eq!(gateway_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
+        assert_signer_calls(&gateway_calls, &provider_calls, 1, 1);
     }
 
     #[test]
@@ -3843,15 +3653,7 @@ mod tests {
         rotated_policy.admission_envelope_digest = *rotated_admission.envelope_digest();
 
         let gateway_calls = Arc::new(AtomicUsize::new(0));
-        let gateway = Arc::new(TestGatewaySigner {
-            signer_id: GATEWAY_SIGNER_ID,
-            qualification: GATEWAY_QUALIFICATION,
-            key: fixture.gateway_key.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::clone(&gateway_calls),
-        });
+        let gateway = Arc::new(fixture.gateway_signer(Arc::clone(&gateway_calls)));
         let provider_calls = Arc::new(AtomicUsize::new(0));
         let provider = Arc::new(RotatingProviderSigner {
             signer_id: PROVIDER_SIGNER_ID,
@@ -3920,25 +3722,12 @@ mod tests {
         )
         .expect("rotated gateway binding");
         let gateway = Arc::new(TestGatewaySigner {
-            signer_id: GATEWAY_SIGNER_ID,
             qualification: rotated_qualification,
             key: rotated_gateway.clone(),
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::new(AtomicUsize::new(0)),
+            ..fixture.gateway_signer(Arc::new(AtomicUsize::new(0)))
         });
         let provider_calls = Arc::new(AtomicUsize::new(0));
-        let provider = Arc::new(TestProviderSigner {
-            signer_id: PROVIDER_SIGNER_ID,
-            qualification: PROVIDER_BASELINE_QUALIFICATION,
-            provider_id: fixture.receipt.provider_id,
-            key: fixture.provider_key,
-            public_key_override: None,
-            unavailable: AtomicBool::new(false),
-            corrupt_signature: false,
-            calls: Arc::clone(&provider_calls),
-        });
+        let provider = Arc::new(fixture.provider_signer(Arc::clone(&provider_calls)));
         let stale_policy_signers = PotrRuntimeSignersV1::try_new(
             gateway.clone(),
             provider.clone(),

@@ -1280,6 +1280,91 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         }
     }
 
+    fn signing_args(genesis_file: PathBuf) -> Args {
+        Args {
+            genesis_file,
+            out_file: None,
+            bound_manifest_out: None,
+            topology: None,
+            peer_pops: Vec::new(),
+            private_key: Some(test_private_key_hex()),
+            private_key_file: None,
+            expected_public_key: None,
+            seed: None,
+            algorithm: Algorithm::Ed25519,
+            config: None,
+            consensus_mode: None,
+        }
+    }
+
+    fn signing_args_with_topology(
+        genesis_file: PathBuf,
+        topology: Vec<PeerId>,
+        peer_pops: Vec<String>,
+    ) -> Args {
+        let mut args = signing_args(genesis_file);
+        args.topology = Some(norito::json::to_json(&topology).expect("serialize topology"));
+        args.peer_pops = peer_pops;
+        args
+    }
+
+    fn run_signing(args: Args) -> Outcome {
+        args.run(&mut BufWriter::new(Vec::new()))
+    }
+
+    fn sign_and_decode(args: Args) -> SignedBlock {
+        let mut writer = BufWriter::new(Vec::new());
+        args.run(&mut writer).expect("sign should succeed");
+        writer.flush().expect("flush signed output");
+        decode_framed_signed_block(&writer.into_inner().expect("extract signed output"))
+            .expect("decode signed block")
+    }
+
+    fn registered_peer_count(block: &SignedBlock) -> usize {
+        block
+            .external_transactions()
+            .filter_map(|transaction| match transaction.instructions() {
+                Executable::Instructions(batch) => Some(batch),
+                _ => None,
+            })
+            .flatten()
+            .filter(|instruction| {
+                instruction
+                    .as_any()
+                    .downcast_ref::<RegisterBox>()
+                    .is_some_and(|register| matches!(register, RegisterBox::Peer(_)))
+            })
+            .count()
+    }
+
+    fn bootstrap_asset_ids(
+        block: &SignedBlock,
+    ) -> (
+        std::collections::BTreeSet<AssetDefinitionId>,
+        std::collections::BTreeSet<AssetDefinitionId>,
+    ) {
+        let mut minted = std::collections::BTreeSet::new();
+        let mut registered = std::collections::BTreeSet::new();
+        for transaction in block.external_transactions() {
+            if let Executable::Instructions(instructions) = transaction.instructions() {
+                for instruction in instructions {
+                    if let Some(mint) = instruction.as_any().downcast_ref::<MintBox>()
+                        && let MintBox::Asset(mint_asset) = mint
+                    {
+                        minted.insert(mint_asset.destination.definition().clone());
+                    }
+                    if let Some(register) = instruction
+                        .as_any()
+                        .downcast_ref::<Register<AssetDefinition>>()
+                    {
+                        registered.insert(register.object.id.clone());
+                    }
+                }
+            }
+        }
+        (minted, registered)
+    }
+
     fn sign_checked_in_profile(
         root: &std::path::Path,
         genesis_path: &str,
@@ -1312,20 +1397,10 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             }
             _ => (Some(test_private_key_hex()), None),
         };
-        let args = Args {
-            genesis_file: root.join(genesis_path),
-            out_file: None,
-            bound_manifest_out: None,
-            topology: None,
-            peer_pops: Vec::new(),
-            private_key,
-            private_key_file: None,
-            expected_public_key: None,
-            seed,
-            algorithm: Algorithm::Ed25519,
-            config: config_path.map(|path| root.join(path)),
-            consensus_mode: None,
-        };
+        let mut args = signing_args(root.join(genesis_path));
+        args.private_key = private_key;
+        args.seed = seed;
+        args.config = config_path.map(|path| root.join(path));
         let mut writer = BufWriter::new(Vec::new());
         args.run(&mut writer)
             .unwrap_or_else(|error| panic!("failed to sign {genesis_path}: {error:#}"));
@@ -1547,20 +1622,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 &genesis_file,
                 norito::json::value::to_value(&versions).expect("serialize protocol list"),
             );
-            let args = Args {
-                genesis_file,
-                out_file: None,
-                bound_manifest_out: None,
-                topology: None,
-                peer_pops: Vec::new(),
-                private_key: Some(test_private_key_hex()),
-                private_key_file: None,
-                expected_public_key: None,
-                seed: None,
-                algorithm: Algorithm::Ed25519,
-                config: None,
-                consensus_mode: None,
-            };
+            let args = signing_args(genesis_file);
             let error = args
                 .run(&mut BufWriter::new(Vec::new()))
                 .expect_err("non-canonical protocol list must be rejected before signing");
@@ -1575,20 +1637,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
 
     #[test]
     fn signing_rejects_protocol_downgrades_and_unknown_future_versions() {
-        let current_args = Args {
-            genesis_file: minimal_genesis_file(),
-            out_file: None,
-            bound_manifest_out: None,
-            topology: None,
-            peer_pops: Vec::new(),
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-        };
+        let current_args = signing_args(minimal_genesis_file());
         current_args
             .run(&mut BufWriter::new(Vec::new()))
             .expect("current scalar protocol version 4 must be accepted before signing");
@@ -1599,20 +1648,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 &genesis_file,
                 norito::json::Value::Number(norito::json::Number::U64(u64::from(version))),
             );
-            let args = Args {
-                genesis_file,
-                out_file: None,
-                bound_manifest_out: None,
-                topology: None,
-                peer_pops: Vec::new(),
-                private_key: Some(test_private_key_hex()),
-                private_key_file: None,
-                expected_public_key: None,
-                seed: None,
-                algorithm: Algorithm::Ed25519,
-                config: None,
-                consensus_mode: None,
-            };
+            let args = signing_args(genesis_file);
             let error = args.run(&mut BufWriter::new(Vec::new())).expect_err(
                 "retired or unknown future scalar protocol version must be rejected before signing",
             );
@@ -1643,25 +1679,10 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
 
     #[test]
     fn peer_pops_without_topology_is_rejected() {
-        let args = Args {
-            genesis_file: npos_genesis_file(),
-            out_file: None,
-            bound_manifest_out: None,
-            topology: None,
-            peer_pops: vec!["pk=00".to_string()],
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-        };
+        let mut args = signing_args(npos_genesis_file());
+        args.peer_pops = vec!["pk=00".to_string()];
 
-        let mut sink = BufWriter::new(Vec::new());
-        let err = args
-            .run(&mut sink)
-            .expect_err("peer-pop without topology should fail");
+        let err = run_signing(args).expect_err("peer-pop without topology should fail");
         assert!(
             err.to_string().contains("requires --topology"),
             "unexpected error: {err}"
@@ -1671,26 +1692,12 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
     #[test]
     fn duplicate_peer_pops_are_rejected() {
         let peer = PeerId::new(checked_genesis_sign_keypair().public_key().clone());
-        let topology_json = norito::json::to_json(&vec![peer.clone()]).unwrap();
         let pk = peer.public_key();
         let dup = format!("{pk}=00");
-        let args = Args {
-            genesis_file: npos_genesis_file(),
-            out_file: None,
-            bound_manifest_out: None,
-            topology: Some(topology_json),
-            peer_pops: vec![dup.clone(), dup],
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-        };
+        let args =
+            signing_args_with_topology(npos_genesis_file(), vec![peer], vec![dup.clone(), dup]);
 
-        let mut sink = BufWriter::new(Vec::new());
-        let err = args.run(&mut sink).expect_err("duplicate pop should fail");
+        let err = run_signing(args).expect_err("duplicate pop should fail");
         assert!(
             err.to_string().contains("duplicate --peer-pop"),
             "unexpected error: {err}"
@@ -1724,25 +1731,10 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
     fn out_file_scale_extension_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("genesis.scale");
-        let args = Args {
-            genesis_file: npos_genesis_file(),
-            out_file: Some(path),
-            bound_manifest_out: None,
-            topology: None,
-            peer_pops: Vec::new(),
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-        };
+        let mut args = signing_args(npos_genesis_file());
+        args.out_file = Some(path);
 
-        let mut sink = BufWriter::new(Vec::new());
-        let err = args
-            .run(&mut sink)
-            .expect_err("writing a .scale out_file should be rejected");
+        let err = run_signing(args).expect_err("writing a .scale out_file should be rejected");
         assert!(
             err.to_string().contains("legacy extension"),
             "unexpected error: {err}"
@@ -1823,30 +1815,17 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         let parsed_config =
             load_peer_config(&config_path).expect("load disabled-Nexus peer config");
         assert!(!parsed_config.nexus.enabled);
-        let args = Args {
+        let mut args = signing_args_with_topology(
             genesis_file,
-            out_file: None,
-            bound_manifest_out: Some(bound_manifest_path.clone()),
-            topology: Some(
-                norito::json::to_json(&vec![topology_peer.clone()])
-                    .expect("serialize topology override"),
-            ),
-            peer_pops: vec![format!("{}={topology_pop}", topology_peer.public_key())],
-            private_key: None,
-            private_key_file: None,
-            expected_public_key: None,
-            seed: Some(seed),
-            algorithm: Algorithm::Ed25519,
-            config: Some(config_path),
-            consensus_mode: None,
-        };
+            vec![topology_peer.clone()],
+            vec![format!("{}={topology_pop}", topology_peer.public_key())],
+        );
+        args.bound_manifest_out = Some(bound_manifest_path.clone());
+        args.private_key = None;
+        args.seed = Some(seed);
+        args.config = Some(config_path);
 
-        let mut writer = BufWriter::new(Vec::new());
-        args.run(&mut writer).expect("sign genesis");
-        writer.flush().expect("flush signed genesis");
-        let signed =
-            decode_framed_signed_block(&writer.into_inner().expect("extract signed genesis bytes"))
-                .expect("decode signed genesis");
+        let signed = sign_and_decode(args);
         let bound_manifest = RawGenesisTransaction::from_path(&bound_manifest_path)
             .expect("parse config-bound manifest output");
         let signed_meta = consensus_handshake_meta(&signed);
@@ -1904,20 +1883,9 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         let bound_manifest_path = temp.path().join("genesis.bound.json");
         let sentinel = b"existing-bound-manifest";
         fs::write(&bound_manifest_path, sentinel).expect("write sentinel manifest");
-        let args = Args {
-            genesis_file: npos_genesis_file(),
-            out_file: None,
-            bound_manifest_out: Some(bound_manifest_path.clone()),
-            topology: Some("not valid json".to_owned()),
-            peer_pops: Vec::new(),
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-        };
+        let mut args = signing_args(npos_genesis_file());
+        args.bound_manifest_out = Some(bound_manifest_path.clone());
+        args.topology = Some("not valid json".to_owned());
 
         let _ = args
             .run(&mut BufWriter::new(Vec::new()))
@@ -1935,20 +1903,9 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         let bound_manifest_path = temp.path().join("genesis.bound.json");
         let sentinel = b"existing-bound-manifest";
         fs::write(&bound_manifest_path, sentinel).expect("write sentinel manifest");
-        let args = Args {
-            genesis_file: minimal_genesis_file(),
-            out_file: Some(temp.path().join("missing-parent/genesis.signed.nrt")),
-            bound_manifest_out: Some(bound_manifest_path.clone()),
-            topology: None,
-            peer_pops: Vec::new(),
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-        };
+        let mut args = signing_args(minimal_genesis_file());
+        args.out_file = Some(temp.path().join("missing-parent/genesis.signed.nrt"));
+        args.bound_manifest_out = Some(bound_manifest_path.clone());
 
         let _ = args
             .run(&mut BufWriter::new(Vec::new()))
@@ -1966,20 +1923,9 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         let output_path = temp.path().join("genesis-output.nrt");
         let sentinel = b"existing-output";
         fs::write(&output_path, sentinel).expect("write output sentinel");
-        let args = Args {
-            genesis_file: minimal_genesis_file(),
-            out_file: Some(output_path.clone()),
-            bound_manifest_out: Some(output_path.clone()),
-            topology: None,
-            peer_pops: Vec::new(),
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-        };
+        let mut args = signing_args(minimal_genesis_file());
+        args.out_file = Some(output_path.clone());
+        args.bound_manifest_out = Some(output_path.clone());
 
         let error = args
             .run(&mut BufWriter::new(Vec::new()))
@@ -2027,69 +1973,26 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
 
     #[test]
     fn run_returns_err_on_invalid_topology_json() {
-        let args = Args {
-            genesis_file: npos_genesis_file(),
-            out_file: None,
-            bound_manifest_out: None,
-            topology: Some("not valid json".to_owned()),
-            peer_pops: Vec::new(),
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-        };
+        let mut args = signing_args(npos_genesis_file());
+        args.topology = Some("not valid json".to_owned());
 
-        let mut writer = BufWriter::new(Vec::new());
-        let result = args.run(&mut writer);
-
-        assert!(result.is_err());
+        assert!(run_signing(args).is_err());
     }
 
     #[test]
     fn run_requires_key_material() {
-        let args = Args {
-            genesis_file: npos_genesis_file(),
-            out_file: None,
-            bound_manifest_out: None,
-            topology: None,
-            peer_pops: Vec::new(),
-            private_key: None,
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-        };
+        let mut args = signing_args(npos_genesis_file());
+        args.private_key = None;
 
-        let mut writer = BufWriter::new(Vec::new());
-        let result = args.run(&mut writer);
-        assert!(result.is_err(), "signing should require key material");
+        assert!(
+            run_signing(args).is_err(),
+            "signing should require key material"
+        );
     }
 
     #[test]
     fn sign_requires_consensus_mode_in_manifest() {
-        let args = Args {
-            genesis_file: legacy_genesis_file_missing_consensus_mode(),
-            out_file: None,
-            bound_manifest_out: None,
-            topology: None,
-            peer_pops: Vec::new(),
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-        };
-
-        let mut writer = BufWriter::new(Vec::new());
-        let err = args
-            .run(&mut writer)
+        let err = run_signing(signing_args(legacy_genesis_file_missing_consensus_mode()))
             .expect_err("missing consensus_mode should be rejected");
         assert!(
             err.to_string().contains("consensus_mode"),
@@ -2099,25 +2002,9 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
 
     #[test]
     fn sign_rejects_missing_consensus_mode_even_with_override() {
-        let args = Args {
-            genesis_file: legacy_genesis_file_missing_consensus_mode(),
-            out_file: None,
-            bound_manifest_out: None,
-            topology: None,
-            peer_pops: Vec::new(),
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: Some(ConsensusModeArg::Permissioned),
-        };
-
-        let mut writer = BufWriter::new(Vec::new());
-        let err = args
-            .run(&mut writer)
-            .expect_err("missing consensus_mode should be rejected");
+        let mut args = signing_args(legacy_genesis_file_missing_consensus_mode());
+        args.consensus_mode = Some(ConsensusModeArg::Permissioned);
+        let err = run_signing(args).expect_err("missing consensus_mode should be rejected");
         assert!(
             err.to_string().contains("consensus_mode"),
             "unexpected error: {err}"
@@ -2129,30 +2016,18 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         let genesis_file = npos_genesis_file();
         let peer_a = PeerId::new(checked_genesis_sign_keypair().public_key().clone());
         let peer_b = PeerId::new(checked_genesis_sign_keypair().public_key().clone());
-        let topology_json = norito::json::to_json(&vec![peer_a.clone(), peer_b]).unwrap();
-
         // Provide PoP only for peer_a to trigger the missing-pop validation.
-        let args = Args {
+        let args = signing_args_with_topology(
             genesis_file,
-            out_file: None,
-            bound_manifest_out: None,
-            topology: Some(topology_json),
-            peer_pops: vec![format!(
+            vec![peer_a.clone(), peer_b],
+            vec![format!(
                 "{}={}",
                 peer_a.public_key(),
                 "00" // minimal hex payload for test
             )],
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-        };
+        );
 
-        let mut writer = BufWriter::new(Vec::new());
-        let result = args.run(&mut writer);
+        let result = run_signing(args);
         assert!(
             result.is_err(),
             "signing should fail when topology peers lack PoPs"
@@ -2184,28 +2059,12 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
 
         let new_kp = checked_genesis_sign_keypair_with_algorithm(Algorithm::BlsNormal);
         let new_peer = PeerId::new(new_kp.public_key().clone());
-        let topology_json = norito::json::to_json(&vec![new_peer.clone()]).unwrap();
-
-        let args = Args {
-            genesis_file: genesis_file.path().to_path_buf(),
-            out_file: None,
-            bound_manifest_out: None,
-            topology: Some(topology_json),
-            peer_pops: vec![format!("{}=01", new_peer.public_key())],
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-        };
-
-        let mut writer = BufWriter::new(Vec::new());
-        args.run(&mut writer).expect("sign should succeed");
-        writer.flush().expect("flush output");
-        let bytes = writer.into_inner().expect("extract buffer");
-        let block = decode_framed_signed_block(&bytes).expect("decode signed block");
+        let args = signing_args_with_topology(
+            genesis_file.path().to_path_buf(),
+            vec![new_peer.clone()],
+            vec![format!("{}=01", new_peer.public_key())],
+        );
+        let block = sign_and_decode(args);
 
         let mut registered_peers = Vec::new();
         for tx in block.external_transactions() {
@@ -2266,26 +2125,10 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             )
             .expect("direct manifest signing should succeed");
 
-        let args = Args {
-            genesis_file: genesis_file.path().to_path_buf(),
-            out_file: None,
-            bound_manifest_out: None,
-            topology: None,
-            peer_pops: vec![],
-            private_key: None,
-            private_key_file: None,
-            expected_public_key: None,
-            seed: Some(seed),
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-        };
-
-        let mut writer = BufWriter::new(Vec::new());
-        args.run(&mut writer).expect("sign should succeed");
-        writer.flush().expect("flush output");
-        let bytes = writer.into_inner().expect("extract buffer");
-        let actual = decode_framed_signed_block(&bytes).expect("decode signed block");
+        let mut args = signing_args(genesis_file.path().to_path_buf());
+        args.private_key = None;
+        args.seed = Some(seed);
+        let actual = sign_and_decode(args);
 
         let actual_instructions: Vec<_> = actual
             .external_transactions()
@@ -2375,29 +2218,12 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 .contains("lane compliance is enabled but no policy_dir is configured"),
             "unexpected compliance staging error: {invalid_compliance_error:#}"
         );
-        let args = Args {
-            genesis_file: temp.path().join("genesis.json"),
-            out_file: None,
-            bound_manifest_out: None,
-            topology: None,
-            peer_pops: vec![],
-            private_key: Some(hex::encode(genesis_private_key_bytes)),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: Some(config_path),
-            consensus_mode: None,
-        };
-
-        let mut writer = BufWriter::new(Vec::new());
-        args.run(&mut writer)
-            .expect("re-sign generated localnet genesis with its peer config");
-        writer.flush().expect("flush signed genesis");
-        let bytes = writer.into_inner().expect("extract signed genesis");
+        let mut args = signing_args(temp.path().join("genesis.json"));
+        args.private_key = Some(hex::encode(genesis_private_key_bytes));
+        args.config = Some(config_path);
         let generated_block =
             decode_framed_signed_block(&generated_bytes).expect("decode generated signed genesis");
-        let block = decode_framed_signed_block(&bytes).expect("decode re-signed genesis");
+        let block = sign_and_decode(args);
 
         // Each signing invocation intentionally stamps a fresh creation-time base, so wire bytes,
         // transaction signatures, and the block signature are expected to differ. Compare the
@@ -2431,34 +2257,8 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             block.external_transactions().count(),
             "localnet generation and matching-key re-sign must preserve transaction count"
         );
-        let generated_topology_entries = generated_block
-            .external_transactions()
-            .filter_map(|transaction| match transaction.instructions() {
-                Executable::Instructions(batch) => Some(batch),
-                _ => None,
-            })
-            .flatten()
-            .filter(|instruction| {
-                instruction
-                    .as_any()
-                    .downcast_ref::<RegisterBox>()
-                    .is_some_and(|register| matches!(register, RegisterBox::Peer(_)))
-            })
-            .count();
-        let resigned_topology_entries = block
-            .external_transactions()
-            .filter_map(|transaction| match transaction.instructions() {
-                Executable::Instructions(batch) => Some(batch),
-                _ => None,
-            })
-            .flatten()
-            .filter(|instruction| {
-                instruction
-                    .as_any()
-                    .downcast_ref::<RegisterBox>()
-                    .is_some_and(|register| matches!(register, RegisterBox::Peer(_)))
-            })
-            .count();
+        let generated_topology_entries = registered_peer_count(&generated_block);
+        let resigned_topology_entries = registered_peer_count(&block);
         assert_eq!(generated_topology_entries, options.peers.get() as usize);
         assert_eq!(generated_topology_entries, resigned_topology_entries);
         assert_eq!(
@@ -2519,30 +2319,16 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 .public_key()
                 .clone(),
         );
-        let topology_json = norito::json::to_json(&vec![peer.clone()]).unwrap();
-        let args = Args {
+        let mut args = signing_args_with_topology(
             genesis_file,
-            out_file: None,
-            bound_manifest_out: None,
-            topology: Some(topology_json),
-            peer_pops: vec![format!("{}=00", peer.public_key())],
-            private_key: Some(private_key_hex),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-        };
-
-        let mut writer = BufWriter::new(Vec::new());
-        args.run(&mut writer).expect("sign should succeed");
-        writer.flush().expect("flush output");
-        let bytes = writer.into_inner().expect("extract buffer");
-        let block = decode_framed_signed_block(&bytes).expect("decode signed block");
+            vec![peer.clone()],
+            vec![format!("{}=00", peer.public_key())],
+        );
+        args.private_key = Some(private_key_hex);
+        let block = sign_and_decode(args);
 
         let mut validators = std::collections::BTreeSet::new();
-        let mut minted_asset_ids = std::collections::BTreeSet::new();
+        let (minted_asset_ids, _) = bootstrap_asset_ids(&block);
         let mut registered_accounts = std::collections::BTreeSet::new();
         for tx in block.external_transactions() {
             if let Executable::Instructions(instructions) = tx.instructions() {
@@ -2554,11 +2340,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                         instr.as_any().downcast_ref::<RegisterPublicLaneValidator>()
                     {
                         validators.insert(register.validator.clone());
-                    }
-                    if let Some(mint) = instr.as_any().downcast_ref::<MintBox>()
-                        && let MintBox::Asset(mint_asset) = mint
-                    {
-                        minted_asset_ids.insert(mint_asset.destination.definition().clone());
                     }
                 }
             }
@@ -2634,49 +2415,18 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 .public_key()
                 .clone(),
         );
-        let topology_json = norito::json::to_json(&vec![peer.clone()]).unwrap();
         let configured_asset_id: AssetDefinitionId = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
             .parse()
             .expect("valid canonical asset id");
-        let args = Args {
-            genesis_file: alias_backed_npos_genesis_file(),
-            out_file: None,
-            bound_manifest_out: None,
-            topology: Some(topology_json),
-            peer_pops: vec![format!("{}=00", peer.public_key())],
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: Some(nexus_profile_with_stake_asset_id("xor#universal")),
-            consensus_mode: None,
-        };
+        let mut args = signing_args_with_topology(
+            alias_backed_npos_genesis_file(),
+            vec![peer.clone()],
+            vec![format!("{}=00", peer.public_key())],
+        );
+        args.config = Some(nexus_profile_with_stake_asset_id("xor#universal"));
+        let block = sign_and_decode(args);
 
-        let mut writer = BufWriter::new(Vec::new());
-        args.run(&mut writer).expect("sign should succeed");
-        writer.flush().expect("flush output");
-        let bytes = writer.into_inner().expect("extract buffer");
-        let block = decode_framed_signed_block(&bytes).expect("decode signed block");
-
-        let mut minted_asset_ids = std::collections::BTreeSet::new();
-        let mut registered_asset_ids = std::collections::BTreeSet::new();
-        for tx in block.external_transactions() {
-            if let Executable::Instructions(instructions) = tx.instructions() {
-                for instr in instructions {
-                    if let Some(mint) = instr.as_any().downcast_ref::<MintBox>()
-                        && let MintBox::Asset(mint_asset) = mint
-                    {
-                        minted_asset_ids.insert(mint_asset.destination.definition().clone());
-                    }
-                    if let Some(register) =
-                        instr.as_any().downcast_ref::<Register<AssetDefinition>>()
-                    {
-                        registered_asset_ids.insert(register.object.id.clone());
-                    }
-                }
-            }
-        }
+        let (minted_asset_ids, registered_asset_ids) = bootstrap_asset_ids(&block);
 
         assert!(
             minted_asset_ids.contains(&configured_asset_id),
@@ -2694,31 +2444,17 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         let peer_pop = bls_normal_pop_prove(peer_key_pair.private_key())
             .expect("generate checked Taira validator proof of possession");
         let peer = PeerId::new(peer_key_pair.public_key().clone());
-        let topology_json = norito::json::to_json(&vec![peer.clone()]).unwrap();
         let configured_asset_id: AssetDefinitionId = crate::genesis::TAIRA_XOR_ASSET_DEFINITION_ID
             .parse()
             .expect("valid canonical asset id");
         let bound_manifest = tempfile::NamedTempFile::new().expect("create bound manifest file");
-        let args = Args {
-            genesis_file: public_taira_alias_backed_npos_genesis_file(),
-            out_file: None,
-            bound_manifest_out: Some(bound_manifest.path().to_path_buf()),
-            topology: Some(topology_json),
-            peer_pops: vec![format!("{}={}", peer.public_key(), hex::encode(peer_pop))],
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-        };
-
-        let mut writer = BufWriter::new(Vec::new());
-        args.run(&mut writer).expect("sign should succeed");
-        writer.flush().expect("flush output");
-        let bytes = writer.into_inner().expect("extract buffer");
-        let block = decode_framed_signed_block(&bytes).expect("decode signed block");
+        let mut args = signing_args_with_topology(
+            public_taira_alias_backed_npos_genesis_file(),
+            vec![peer.clone()],
+            vec![format!("{}={}", peer.public_key(), hex::encode(peer_pop))],
+        );
+        args.bound_manifest_out = Some(bound_manifest.path().to_path_buf());
+        let block = sign_and_decode(args);
         let rebound = RawGenesisTransaction::from_path(bound_manifest.path())
             .expect("parse config-bound Taira manifest");
         assert_eq!(rebound.chain_id().as_str(), "iroha3-taira");
@@ -2728,24 +2464,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             "NPoS bootstrap rebuild must preserve Taira's I105 network prefix"
         );
 
-        let mut minted_asset_ids = std::collections::BTreeSet::new();
-        let mut registered_asset_ids = std::collections::BTreeSet::new();
-        for tx in block.external_transactions() {
-            if let Executable::Instructions(instructions) = tx.instructions() {
-                for instr in instructions {
-                    if let Some(mint) = instr.as_any().downcast_ref::<MintBox>()
-                        && let MintBox::Asset(mint_asset) = mint
-                    {
-                        minted_asset_ids.insert(mint_asset.destination.definition().clone());
-                    }
-                    if let Some(register) =
-                        instr.as_any().downcast_ref::<Register<AssetDefinition>>()
-                    {
-                        registered_asset_ids.insert(register.object.id.clone());
-                    }
-                }
-            }
-        }
+        let (minted_asset_ids, registered_asset_ids) = bootstrap_asset_ids(&block);
 
         assert!(
             minted_asset_ids.contains(&configured_asset_id),
@@ -2764,26 +2483,12 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 .public_key()
                 .clone(),
         );
-        let topology_json = norito::json::to_json(&vec![peer.clone()]).unwrap();
-        let args = Args {
-            genesis_file: public_nexus_npos_genesis_file_without_xor_alias(),
-            out_file: None,
-            bound_manifest_out: None,
-            topology: Some(topology_json),
-            peer_pops: vec![format!("{}=00", peer.public_key())],
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-        };
-
-        let mut writer = BufWriter::new(Vec::new());
-        let err = args
-            .run(&mut writer)
-            .expect_err("public Nexus without XOR binding should fail");
+        let args = signing_args_with_topology(
+            public_nexus_npos_genesis_file_without_xor_alias(),
+            vec![peer.clone()],
+            vec![format!("{}=00", peer.public_key())],
+        );
+        let err = run_signing(args).expect_err("public Nexus without XOR binding should fail");
         assert!(
             err.to_string().contains(crate::genesis::PUBLIC_XOR_ALIAS),
             "unexpected error: {err}"
@@ -2797,28 +2502,15 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 .public_key()
                 .clone(),
         );
-        let topology_json = norito::json::to_json(&vec![peer.clone()]).unwrap();
-        let args = Args {
-            genesis_file: public_taira_alias_backed_npos_genesis_file(),
-            out_file: None,
-            bound_manifest_out: None,
-            topology: Some(topology_json),
-            peer_pops: vec![format!("{}=00", peer.public_key())],
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: Some(nexus_profile_with_stake_asset_id(
-                "61CtjvNd9T3THAR65GsMVHr82Bjc",
-            )),
-            consensus_mode: None,
-        };
-
-        let mut writer = BufWriter::new(Vec::new());
-        let err = args
-            .run(&mut writer)
-            .expect_err("public stake config must match XOR alias binding");
+        let mut args = signing_args_with_topology(
+            public_taira_alias_backed_npos_genesis_file(),
+            vec![peer.clone()],
+            vec![format!("{}=00", peer.public_key())],
+        );
+        args.config = Some(nexus_profile_with_stake_asset_id(
+            "61CtjvNd9T3THAR65GsMVHr82Bjc",
+        ));
+        let err = run_signing(args).expect_err("public stake config must match XOR alias binding");
         assert!(
             err.to_string()
                 .contains("must match the canonical XOR binding"),
@@ -2833,26 +2525,12 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 .public_key()
                 .clone(),
         );
-        let topology_json = norito::json::to_json(&vec![peer.clone()]).unwrap();
-        let args = Args {
-            genesis_file: public_taira_conflicting_xor_alias_npos_genesis_file(),
-            out_file: None,
-            bound_manifest_out: None,
-            topology: Some(topology_json),
-            peer_pops: vec![format!("{}=00", peer.public_key())],
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-        };
-
-        let mut writer = BufWriter::new(Vec::new());
-        let err = args
-            .run(&mut writer)
-            .expect_err("conflicting public XOR bindings should fail");
+        let args = signing_args_with_topology(
+            public_taira_conflicting_xor_alias_npos_genesis_file(),
+            vec![peer.clone()],
+            vec![format!("{}=00", peer.public_key())],
+        );
+        let err = run_signing(args).expect_err("conflicting public XOR bindings should fail");
         assert!(
             err.to_string().contains("multiple asset definitions"),
             "unexpected error: {err}"
@@ -2866,30 +2544,16 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 .public_key()
                 .clone(),
         );
-        let topology_json = norito::json::to_json(&vec![peer.clone()]).unwrap();
-        let args = Args {
-            genesis_file: npos_genesis_file(),
-            out_file: None,
-            bound_manifest_out: None,
-            topology: Some(topology_json),
-            peer_pops: vec![format!("{}=00", peer.public_key())],
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: Some(nexus_profile_with_validator_modes(
-                "admin_managed",
-                "admin_managed",
-            )),
-            consensus_mode: None,
-        };
-
-        let mut writer = BufWriter::new(Vec::new());
-        args.run(&mut writer).expect("sign should succeed");
-        writer.flush().expect("flush output");
-        let bytes = writer.into_inner().expect("extract buffer");
-        let block = decode_framed_signed_block(&bytes).expect("decode signed block");
+        let mut args = signing_args_with_topology(
+            npos_genesis_file(),
+            vec![peer.clone()],
+            vec![format!("{}=00", peer.public_key())],
+        );
+        args.config = Some(nexus_profile_with_validator_modes(
+            "admin_managed",
+            "admin_managed",
+        ));
+        let block = sign_and_decode(args);
 
         let mut validators = std::collections::BTreeSet::new();
         for tx in block.external_transactions() {
@@ -2917,27 +2581,12 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 .public_key()
                 .clone(),
         );
-        let topology_json = norito::json::to_json(&vec![peer.clone()]).unwrap();
-        let args = Args {
-            genesis_file: npos_genesis_file(),
-            out_file: None,
-            bound_manifest_out: None,
-            topology: Some(topology_json),
-            peer_pops: vec![format!("{}=00", peer.public_key())],
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-        };
-
-        let mut writer = BufWriter::new(Vec::new());
-        args.run(&mut writer).expect("sign should succeed");
-        writer.flush().expect("flush output");
-        let bytes = writer.into_inner().expect("extract buffer");
-        let block = decode_framed_signed_block(&bytes).expect("decode signed block");
+        let args = signing_args_with_topology(
+            npos_genesis_file(),
+            vec![peer.clone()],
+            vec![format!("{}=00", peer.public_key())],
+        );
+        let block = sign_and_decode(args);
         let genesis_account = block
             .external_transactions()
             .next()
@@ -2965,25 +2614,9 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
 
     #[test]
     fn npos_consensus_mode_requires_npos_parameters() {
-        let args = Args {
-            genesis_file: minimal_genesis_file(),
-            out_file: None,
-            bound_manifest_out: None,
-            topology: None,
-            peer_pops: Vec::new(),
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: Some(ConsensusModeArg::Npos),
-        };
-
-        let mut writer = BufWriter::new(Vec::new());
-        let err = args
-            .run(&mut writer)
-            .expect_err("NPoS consensus should require NPoS parameters");
+        let mut args = signing_args(minimal_genesis_file());
+        args.consensus_mode = Some(ConsensusModeArg::Npos);
+        let err = run_signing(args).expect_err("NPoS consensus should require NPoS parameters");
         assert!(
             err.to_string().contains("sumeragi_npos_parameters"),
             "unexpected error: {err}"
@@ -2992,23 +2625,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
 
     #[test]
     fn npos_sign_accepts_manifest_with_npos_parameters() {
-        let args = Args {
-            genesis_file: npos_genesis_file(),
-            out_file: None,
-            bound_manifest_out: None,
-            topology: None,
-            peer_pops: Vec::new(),
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-        };
-
-        let mut writer = BufWriter::new(Vec::new());
-        args.run(&mut writer)
+        run_signing(signing_args(npos_genesis_file()))
             .expect("NPoS genesis with parameters should sign");
     }
 
@@ -3022,26 +2639,9 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
 
     #[test]
     fn sign_embeds_da_proof_policies_from_peer_config() {
-        let args = Args {
-            genesis_file: minimal_genesis_file(),
-            out_file: None,
-            bound_manifest_out: None,
-            topology: None,
-            peer_pops: Vec::new(),
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: Some(nexus_profile_config_path()),
-            consensus_mode: None,
-        };
-
-        let mut writer = BufWriter::new(Vec::new());
-        args.run(&mut writer).expect("sign should succeed");
-        writer.flush().expect("flush output");
-        let bytes = writer.into_inner().expect("extract buffer");
-        let block = decode_framed_signed_block(&bytes).expect("decode signed block");
+        let mut args = signing_args(minimal_genesis_file());
+        args.config = Some(nexus_profile_config_path());
+        let block = sign_and_decode(args);
         let bundle = block
             .da_proof_policies()
             .expect("expected genesis to embed configured DA proof policies");
@@ -3056,23 +2656,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
 
     #[test]
     fn sign_accepts_permissioned_on_iroha3() {
-        let args = Args {
-            genesis_file: minimal_genesis_file(),
-            out_file: None,
-            bound_manifest_out: None,
-            topology: None,
-            peer_pops: Vec::new(),
-            private_key: Some(test_private_key_hex()),
-            private_key_file: None,
-            expected_public_key: None,
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-        };
-
-        let mut writer = BufWriter::new(Vec::new());
-        args.run(&mut writer)
+        run_signing(signing_args(minimal_genesis_file()))
             .expect("permissioned genesis should be allowed on Iroha3");
     }
 
@@ -3132,27 +2716,32 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             .expect("Taira governance manifest must remain active");
     }
 
-    fn minimal_genesis_file() -> PathBuf {
+    fn persist_genesis_json(prefix: &str, genesis_json: &str) -> PathBuf {
         let genesis_file = tempfile::Builder::new()
-            .prefix("kagami-genesis-test-")
+            .prefix(prefix)
             .tempfile()
             .expect("create temp genesis file");
-        let manifest =
-            GenesisBuilder::new_without_executor(ChainId::from("test-chain"), PathBuf::from("."))
-                .build_raw()
-                .with_consensus_mode(SumeragiConsensusMode::Permissioned)
-                .with_consensus_meta();
-        let genesis_json = norito::json::to_json_pretty(&manifest).expect("serialize genesis");
         fs::write(genesis_file.path(), genesis_json).expect("write genesis json");
         let (_file, path) = genesis_file.keep().expect("persist temp genesis");
         path
     }
 
+    fn persist_genesis_manifest(prefix: &str, manifest: &RawGenesisTransaction) -> PathBuf {
+        let genesis_json =
+            norito::json::to_json_pretty(manifest).expect("serialize genesis manifest");
+        persist_genesis_json(prefix, &genesis_json)
+    }
+
+    fn minimal_genesis_file() -> PathBuf {
+        let manifest =
+            GenesisBuilder::new_without_executor(ChainId::from("test-chain"), PathBuf::from("."))
+                .build_raw()
+                .with_consensus_mode(SumeragiConsensusMode::Permissioned)
+                .with_consensus_meta();
+        persist_genesis_manifest("kagami-genesis-test-", &manifest)
+    }
+
     fn legacy_genesis_file_missing_consensus_mode() -> PathBuf {
-        let mut genesis_file = tempfile::Builder::new()
-            .prefix("kagami-genesis-legacy-")
-            .tempfile()
-            .expect("create temp genesis file");
         let genesis_json = r#"{
             "chain": "test-chain",
             "chain_discriminant": 1,
@@ -3162,16 +2751,10 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 {}
             ]
         }"#;
-        write!(genesis_file, "{genesis_json}").expect("write genesis json");
-        let (_file, path) = genesis_file.keep().expect("persist temp genesis");
-        path
+        persist_genesis_json("kagami-genesis-legacy-", genesis_json)
     }
 
     fn npos_genesis_file() -> PathBuf {
-        let genesis_file = tempfile::Builder::new()
-            .prefix("kagami-npos-genesis-")
-            .tempfile()
-            .expect("create temp genesis file");
         let manifest =
             GenesisBuilder::new_without_executor(ChainId::from("npos-sign"), PathBuf::from("."))
                 .append_parameter(Parameter::Custom(
@@ -3180,17 +2763,10 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 .build_raw()
                 .with_consensus_mode(SumeragiConsensusMode::Npos)
                 .with_consensus_meta();
-        let json = norito::json::to_json_pretty(&manifest).expect("serialize genesis manifest");
-        fs::write(genesis_file.path(), json).expect("write genesis json");
-        let (_file, path) = genesis_file.keep().expect("persist temp genesis");
-        path
+        persist_genesis_manifest("kagami-npos-genesis-", &manifest)
     }
 
     fn alias_backed_npos_genesis_file() -> PathBuf {
-        let genesis_file = tempfile::Builder::new()
-            .prefix("kagami-npos-alias-genesis-")
-            .tempfile()
-            .expect("create temp genesis file");
         let asset_definition_id: AssetDefinitionId = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
             .parse()
             .expect("valid canonical asset id");
@@ -3215,17 +2791,10 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         .build_raw()
         .with_consensus_mode(SumeragiConsensusMode::Npos)
         .with_consensus_meta();
-        let json = norito::json::to_json_pretty(&manifest).expect("serialize genesis manifest");
-        fs::write(genesis_file.path(), json).expect("write genesis json");
-        let (_file, path) = genesis_file.keep().expect("persist temp genesis");
-        path
+        persist_genesis_manifest("kagami-npos-alias-genesis-", &manifest)
     }
 
     fn public_taira_alias_backed_npos_genesis_file() -> PathBuf {
-        let genesis_file = tempfile::Builder::new()
-            .prefix("kagami-public-taira-npos-alias-genesis-")
-            .tempfile()
-            .expect("create temp genesis file");
         let asset_definition_id: AssetDefinitionId = crate::genesis::TAIRA_XOR_ASSET_DEFINITION_ID
             .parse()
             .expect("valid canonical asset id");
@@ -3251,17 +2820,10 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 .with_consensus_mode(SumeragiConsensusMode::Npos)
                 .with_chain_discriminant(crate::genesis::profile::TAIRA_CHAIN_DISCRIMINANT)
                 .with_consensus_meta();
-        let json = norito::json::to_json_pretty(&manifest).expect("serialize genesis manifest");
-        fs::write(genesis_file.path(), json).expect("write genesis json");
-        let (_file, path) = genesis_file.keep().expect("persist temp genesis");
-        path
+        persist_genesis_manifest("kagami-public-taira-npos-alias-genesis-", &manifest)
     }
 
     fn public_nexus_npos_genesis_file_without_xor_alias() -> PathBuf {
-        let genesis_file = tempfile::Builder::new()
-            .prefix("kagami-public-nexus-npos-genesis-")
-            .tempfile()
-            .expect("create temp genesis file");
         let manifest =
             GenesisBuilder::new_without_executor(ChainId::from("iroha3-nexus"), PathBuf::from("."))
                 .append_parameter(Parameter::Custom(
@@ -3271,17 +2833,10 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 .with_consensus_mode(SumeragiConsensusMode::Npos)
                 .with_chain_discriminant(crate::genesis::profile::NEXUS_CHAIN_DISCRIMINANT)
                 .with_consensus_meta();
-        let json = norito::json::to_json_pretty(&manifest).expect("serialize genesis manifest");
-        fs::write(genesis_file.path(), json).expect("write genesis json");
-        let (_file, path) = genesis_file.keep().expect("persist temp genesis");
-        path
+        persist_genesis_manifest("kagami-public-nexus-npos-genesis-", &manifest)
     }
 
     fn public_taira_conflicting_xor_alias_npos_genesis_file() -> PathBuf {
-        let genesis_file = tempfile::Builder::new()
-            .prefix("kagami-public-taira-conflicting-xor-genesis-")
-            .tempfile()
-            .expect("create temp genesis file");
         let canonical_xor: AssetDefinitionId = crate::genesis::TAIRA_XOR_ASSET_DEFINITION_ID
             .parse()
             .expect("valid canonical asset id");
@@ -3316,10 +2871,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 .with_consensus_mode(SumeragiConsensusMode::Npos)
                 .with_chain_discriminant(crate::genesis::profile::TAIRA_CHAIN_DISCRIMINANT)
                 .with_consensus_meta();
-        let json = norito::json::to_json_pretty(&manifest).expect("serialize genesis manifest");
-        fs::write(genesis_file.path(), json).expect("write genesis json");
-        let (_file, path) = genesis_file.keep().expect("persist temp genesis");
-        path
+        persist_genesis_manifest("kagami-public-taira-conflicting-xor-genesis-", &manifest)
     }
 
     #[cfg(unix)]

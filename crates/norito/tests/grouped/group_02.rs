@@ -28,8 +28,6 @@ mod crc64_simd_parity;
 mod crc_consistency;
 #[path = "../cross_language.rs"]
 mod cross_language;
-#[path = "../debug_mixed.rs"]
-mod debug_mixed;
 #[path = "../decode_flag_state.rs"]
 mod decode_flag_state;
 #[path = "../decode_helper.rs"]

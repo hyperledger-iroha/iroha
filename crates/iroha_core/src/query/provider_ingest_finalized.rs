@@ -16,17 +16,11 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt, fs,
-    io::{self, Read},
+    fmt, fs, io,
     num::NonZeroUsize,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
-
-#[cfg(unix)]
-use std::ffi::{OsStr, OsString};
-#[cfg(unix)]
-use std::io::Write as _;
 
 use iroha_data_model::{
     ChainId,
@@ -53,13 +47,19 @@ use crate::{
     state::{StateReadOnly, WorldReadOnly as _},
 };
 
+use super::finalized_archive_fs::{
+    self as archive_fs, ArchiveFileIdentity, ArchiveFsProfile, PROVIDER_INGEST_PROFILE,
+    acquire_writer_ownership, archive_file_identity, archive_file_is_single_link,
+    archive_file_metadata_unchanged, bounded_bytes_len, create_direct_directory,
+    is_canonical_digest_file_name, validate_archive_root_path, verify_absolute_directory_ancestry,
+};
+
 const ARCHIVE_VERSION_V1: u16 = 1;
 const RECORDS_DIRECTORY: &str = "records";
 const CHECKPOINTS_DIRECTORY: &str = "checkpoints";
 const WRITER_LOCK_FILE: &str = ".writer.lock";
 const RECORD_FILE_SUFFIX: &str = ".provider-ingest-anchor.to";
 const CHECKPOINT_FILE_SUFFIX: &str = ".provider-ingest-base.to";
-const STAGED_FILE_PREFIX: &str = ".staged-";
 const KEY_DIGEST_DOMAIN_V1: &[u8] = b"iroha.sorafs.provider-ingest.finalized-archive-key.v1\0";
 const RECORD_DIGEST_DOMAIN_V1: &[u8] =
     b"iroha.sorafs.provider-ingest.finalized-archive-record.v1\0";
@@ -1521,7 +1521,7 @@ impl ProviderIngestFinalizedArchiveV1 {
                     source,
                 }
             })?;
-        validate_root_namespace(&root)?;
+        ARCHIVE_PROFILE.validate_root_namespace(&root)?;
         let writer_lock_path = root.join(WRITER_LOCK_FILE);
         let writer_lock = open_writer_lock_file(&writer_lock_path)?;
         acquire_writer_ownership(&writer_lock, &writer_lock_path)?;
@@ -1532,13 +1532,13 @@ impl ProviderIngestFinalizedArchiveV1 {
                     source,
                 }
             })?);
-        recover_staged_directory(
+        ARCHIVE_PROFILE.recover_staged_directory(
             &records,
             records_identity,
             bounds.max_record_bytes,
             RECORD_FILE_SUFFIX,
         )?;
-        recover_staged_directory(
+        ARCHIVE_PROFILE.recover_staged_directory(
             &checkpoints,
             checkpoints_identity,
             bounds.max_record_bytes,
@@ -2641,7 +2641,7 @@ impl ProviderIngestFinalizedArchiveV1 {
                 reason: "archive writer ownership file was substituted",
             });
         }
-        validate_root_namespace(&self.root)?;
+        ARCHIVE_PROFILE.validate_root_namespace(&self.root)?;
         Ok(())
     }
 }
@@ -5560,83 +5560,13 @@ fn unlink_verified_archive_file(
     expected_directory_identity: ArchiveFileIdentity,
     path: &Path,
 ) -> Result<(), ProviderIngestFinalizedArchiveErrorV1> {
-    if path.parent() != Some(directory) {
-        return Err(ProviderIngestFinalizedArchiveErrorV1::PathBindingMismatch {
-            path: path.to_path_buf(),
-        });
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-
-        let name = path.file_name().ok_or_else(|| {
-            ProviderIngestFinalizedArchiveErrorV1::PathBindingMismatch {
-                path: path.to_path_buf(),
-            }
-        })?;
-        let directory_file = open_unix_directory_ancestry(directory)?;
-        verify_unix_directory_handle(&directory_file, expected_directory_identity, directory)?;
-        let opened = fs::File::from(
-            rustix::fs::openat(
-                &directory_file,
-                name,
-                rustix::fs::OFlags::RDONLY
-                    | rustix::fs::OFlags::NOFOLLOW
-                    | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            )
-            .map_err(io::Error::from)
-            .map_err(|source| ProviderIngestFinalizedArchiveErrorV1::Read {
-                path: path.to_path_buf(),
-                source,
-            })?,
-        );
-        let metadata =
-            opened
-                .metadata()
-                .map_err(|source| ProviderIngestFinalizedArchiveErrorV1::Read {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-        let named =
-            rustix::fs::statat(&directory_file, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(io::Error::from)
-                .map_err(|source| ProviderIngestFinalizedArchiveErrorV1::Read {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-        if !metadata.is_file()
-            || metadata.nlink() != 1
-            || !unix_stat_matches_metadata(&named, &metadata, 1)
-        {
-            return Err(ProviderIngestFinalizedArchiveErrorV1::InvalidStorage {
-                path: path.to_path_buf(),
-                reason: "immutable archive artifact changed before retention unlink",
-            });
-        }
-        rustix::fs::unlinkat(&directory_file, name, rustix::fs::AtFlags::empty())
-            .map_err(io::Error::from)
-            .map_err(|source| ProviderIngestFinalizedArchiveErrorV1::Write {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        directory_file.sync_all().map_err(|source| {
-            ProviderIngestFinalizedArchiveErrorV1::NamespaceSync {
-                path: directory.to_path_buf(),
-                source,
-            }
-        })?;
-        verify_unix_directory_handle(&directory_file, expected_directory_identity, directory)?;
-        return Ok(());
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = expected_directory_identity;
-        Err(ProviderIngestFinalizedArchiveErrorV1::UnsupportedPlatform {
-            operation: "descriptor-relative immutable prefix cleanup",
-            platform: std::env::consts::OS,
-        })
-    }
+    archive_fs::unlink_immutable_archive_file(
+        directory,
+        expected_directory_identity,
+        path,
+        ARCHIVE_PROFILE,
+    )
+    .map_err(Into::into)
 }
 
 fn ensure_insert_capacity(
@@ -5671,10 +5601,6 @@ fn ensure_insert_capacity(
     Ok(())
 }
 
-fn bounded_bytes_len(bytes: &[u8]) -> u64 {
-    u64::try_from(bytes.len()).unwrap_or(u64::MAX)
-}
-
 fn record_file_name(
     key: &ProviderIngestFinalizedArchiveKeyV1,
 ) -> Result<String, ProviderIngestFinalizedArchiveErrorV1> {
@@ -5692,352 +5618,7 @@ fn checkpoint_file_name(checkpoint_digest: [u8; 32]) -> String {
     format!("{}{CHECKPOINT_FILE_SUFFIX}", hex::encode(checkpoint_digest))
 }
 
-fn is_canonical_digest_file_name(name: &str, suffix: &str) -> bool {
-    let Some(stem) = name.strip_suffix(suffix) else {
-        return false;
-    };
-    stem.len() == 64
-        && stem
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn validate_archive_root_path(path: &Path) -> Result<(), ProviderIngestFinalizedArchiveErrorV1> {
-    if !path.is_absolute()
-        || path.parent().is_none()
-        || path
-            .components()
-            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
-    {
-        return Err(ProviderIngestFinalizedArchiveErrorV1::InvalidStorage {
-            path: path.to_path_buf(),
-            reason: "archive root must be an absolute normalized non-root path",
-        });
-    }
-    Ok(())
-}
-
-fn verify_existing_directory_ancestry(
-    path: &Path,
-) -> Result<(), ProviderIngestFinalizedArchiveErrorV1> {
-    let mut current = PathBuf::new();
-    for component in path.components() {
-        current.push(component.as_os_str());
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-                return Err(ProviderIngestFinalizedArchiveErrorV1::InvalidStorage {
-                    path: current,
-                    reason: "archive ancestry contains a symlink or non-directory component",
-                });
-            }
-            Ok(_) => {}
-            Err(source) if source.kind() == io::ErrorKind::NotFound => break,
-            Err(source) => {
-                return Err(ProviderIngestFinalizedArchiveErrorV1::Read {
-                    path: current,
-                    source,
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-fn verify_absolute_directory_ancestry(
-    path: &Path,
-) -> Result<(), ProviderIngestFinalizedArchiveErrorV1> {
-    validate_archive_root_path(path)?;
-    let mut current = PathBuf::new();
-    for component in path.components() {
-        current.push(component.as_os_str());
-        let metadata = fs::symlink_metadata(&current).map_err(|source| {
-            ProviderIngestFinalizedArchiveErrorV1::Read {
-                path: current.clone(),
-                source,
-            }
-        })?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(ProviderIngestFinalizedArchiveErrorV1::InvalidStorage {
-                path: current,
-                reason: "archive ancestry contains a symlink or non-directory component",
-            });
-        }
-    }
-    #[cfg(unix)]
-    open_unix_directory_ancestry(path).map(drop)?;
-    Ok(())
-}
-
-#[cfg(unix)]
-fn open_unix_directory_ancestry(
-    path: &Path,
-) -> Result<fs::File, ProviderIngestFinalizedArchiveErrorV1> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    let mut current = fs::File::from(
-        rustix::fs::open(
-            "/",
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::DIRECTORY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(io::Error::from)
-        .map_err(|source| ProviderIngestFinalizedArchiveErrorV1::Read {
-            path: PathBuf::from("/"),
-            source,
-        })?,
-    );
-    for component in path.components() {
-        let Component::Normal(name) = component else {
-            continue;
-        };
-        let before = rustix::fs::statat(&current, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(io::Error::from)
-            .map_err(|source| ProviderIngestFinalizedArchiveErrorV1::Read {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        if rustix::fs::FileType::from_raw_mode(before.st_mode) != rustix::fs::FileType::Directory {
-            return Err(ProviderIngestFinalizedArchiveErrorV1::InvalidStorage {
-                path: path.to_path_buf(),
-                reason: "archive ancestry is not a direct directory chain",
-            });
-        }
-        let child = fs::File::from(
-            rustix::fs::openat(
-                &current,
-                name,
-                rustix::fs::OFlags::RDONLY
-                    | rustix::fs::OFlags::DIRECTORY
-                    | rustix::fs::OFlags::NOFOLLOW
-                    | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            )
-            .map_err(io::Error::from)
-            .map_err(|source| ProviderIngestFinalizedArchiveErrorV1::Read {
-                path: path.to_path_buf(),
-                source,
-            })?,
-        );
-        let opened =
-            child
-                .metadata()
-                .map_err(|source| ProviderIngestFinalizedArchiveErrorV1::Read {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-        let after = rustix::fs::statat(&current, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(io::Error::from)
-            .map_err(|source| ProviderIngestFinalizedArchiveErrorV1::Read {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        if !opened.is_dir()
-            || before.st_dev as u64 != opened.dev()
-            || before.st_ino as u64 != opened.ino()
-            || after.st_dev as u64 != opened.dev()
-            || after.st_ino as u64 != opened.ino()
-        {
-            return Err(ProviderIngestFinalizedArchiveErrorV1::InvalidStorage {
-                path: path.to_path_buf(),
-                reason: "archive ancestry changed during no-follow traversal",
-            });
-        }
-        current = child;
-    }
-    Ok(current)
-}
-
-fn validate_root_namespace(root: &Path) -> Result<(), ProviderIngestFinalizedArchiveErrorV1> {
-    for entry in
-        fs::read_dir(root).map_err(|source| ProviderIngestFinalizedArchiveErrorV1::Read {
-            path: root.to_path_buf(),
-            source,
-        })?
-    {
-        let entry = entry.map_err(|source| ProviderIngestFinalizedArchiveErrorV1::Read {
-            path: root.to_path_buf(),
-            source,
-        })?;
-        let name = entry.file_name();
-        if name != RECORDS_DIRECTORY && name != CHECKPOINTS_DIRECTORY && name != WRITER_LOCK_FILE {
-            return Err(ProviderIngestFinalizedArchiveErrorV1::InvalidStorage {
-                path: entry.path(),
-                reason: "unknown object in finalized provider-ingest archive root",
-            });
-        }
-    }
-    Ok(())
-}
-
-fn recover_staged_directory(
-    directory: &Path,
-    expected_directory_identity: ArchiveFileIdentity,
-    max_record_bytes: u64,
-    canonical_suffix: &str,
-) -> Result<(), ProviderIngestFinalizedArchiveErrorV1> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt as _;
-
-        let directory_file = open_unix_directory_ancestry(directory)?;
-        verify_unix_directory_handle(&directory_file, expected_directory_identity, directory)?;
-        let entries = rustix::fs::Dir::read_from(&directory_file)
-            .map_err(io::Error::from)
-            .map_err(|source| ProviderIngestFinalizedArchiveErrorV1::Read {
-                path: directory.to_path_buf(),
-                source,
-            })?;
-        let mut removed = false;
-        for entry in entries {
-            let entry = entry.map_err(io::Error::from).map_err(|source| {
-                ProviderIngestFinalizedArchiveErrorV1::Read {
-                    path: directory.to_path_buf(),
-                    source,
-                }
-            })?;
-            let name = OsStr::from_bytes(entry.file_name().to_bytes());
-            if name == OsStr::new(".") || name == OsStr::new("..") {
-                continue;
-            }
-            let Some(name_utf8) = name.to_str() else {
-                return Err(ProviderIngestFinalizedArchiveErrorV1::InvalidStorage {
-                    path: directory.join(name),
-                    reason: "archive staged filename is not UTF-8",
-                });
-            };
-            if !name_utf8.starts_with(STAGED_FILE_PREFIX) {
-                continue;
-            }
-            let metadata =
-                rustix::fs::statat(&directory_file, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-                    .map_err(io::Error::from)
-                    .map_err(|source| ProviderIngestFinalizedArchiveErrorV1::Read {
-                        path: directory.join(name),
-                        source,
-                    })?;
-            let unsafe_stage = rustix::fs::FileType::from_raw_mode(metadata.st_mode)
-                != rustix::fs::FileType::RegularFile
-                || u64::try_from(metadata.st_size)
-                    .ok()
-                    .is_none_or(|size| size > max_record_bytes)
-                || match metadata.st_nlink as u64 {
-                    1 => false,
-                    2 => !unix_staged_file_has_canonical_target(
-                        &directory_file,
-                        name,
-                        &metadata,
-                        canonical_suffix,
-                    )
-                    .map_err(io::Error::from)
-                    .map_err(|source| {
-                        ProviderIngestFinalizedArchiveErrorV1::Read {
-                            path: directory.join(name),
-                            source,
-                        }
-                    })?,
-                    _ => true,
-                };
-            if unsafe_stage {
-                return Err(ProviderIngestFinalizedArchiveErrorV1::InvalidStorage {
-                    path: directory.join(name),
-                    reason: "staged artifact is neither private nor linked to one canonical target",
-                });
-            }
-            rustix::fs::unlinkat(&directory_file, name, rustix::fs::AtFlags::empty())
-                .map_err(io::Error::from)
-                .map_err(|source| ProviderIngestFinalizedArchiveErrorV1::Write {
-                    path: directory.join(name),
-                    source,
-                })?;
-            removed = true;
-        }
-        if removed {
-            directory_file.sync_all().map_err(|source| {
-                ProviderIngestFinalizedArchiveErrorV1::NamespaceSync {
-                    path: directory.to_path_buf(),
-                    source,
-                }
-            })?;
-        }
-        return verify_unix_directory_handle(
-            &directory_file,
-            expected_directory_identity,
-            directory,
-        );
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = (
-            expected_directory_identity,
-            canonical_suffix,
-            max_record_bytes,
-        );
-        for entry in fs::read_dir(directory).map_err(|source| {
-            ProviderIngestFinalizedArchiveErrorV1::Read {
-                path: directory.to_path_buf(),
-                source,
-            }
-        })? {
-            let entry = entry.map_err(|source| ProviderIngestFinalizedArchiveErrorV1::Read {
-                path: directory.to_path_buf(),
-                source,
-            })?;
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(STAGED_FILE_PREFIX))
-            {
-                return Err(ProviderIngestFinalizedArchiveErrorV1::UnsupportedPlatform {
-                    operation: "descriptor-relative staged-artifact recovery",
-                    platform: std::env::consts::OS,
-                });
-            }
-        }
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-fn unix_staged_file_has_canonical_target(
-    directory: &fs::File,
-    staged_name: &OsStr,
-    staged: &rustix::fs::Stat,
-    canonical_suffix: &str,
-) -> Result<bool, rustix::io::Errno> {
-    use std::os::unix::ffi::OsStrExt as _;
-
-    let entries = rustix::fs::Dir::read_from(directory)?;
-    let mut matches = 0_u8;
-    for entry in entries {
-        let entry = entry?;
-        let name = OsStr::from_bytes(entry.file_name().to_bytes());
-        if name == OsStr::new(".") || name == OsStr::new("..") || name == staged_name {
-            continue;
-        }
-        let Some(name_utf8) = name.to_str() else {
-            continue;
-        };
-        if !is_canonical_digest_file_name(name_utf8, canonical_suffix) {
-            continue;
-        }
-        let candidate = rustix::fs::statat(directory, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
-        if candidate.st_dev == staged.st_dev && candidate.st_ino == staged.st_ino {
-            if rustix::fs::FileType::from_raw_mode(candidate.st_mode)
-                != rustix::fs::FileType::RegularFile
-                || candidate.st_nlink as u64 != 2
-                || candidate.st_size != staged.st_size
-            {
-                return Ok(false);
-            }
-            matches = matches.saturating_add(1);
-        }
-    }
-    Ok(matches == 1)
-}
+const ARCHIVE_PROFILE: &ArchiveFsProfile = &PROVIDER_INGEST_PROFILE;
 
 fn publish_immutable_bytes(
     directory: &Path,
@@ -6045,694 +5626,64 @@ fn publish_immutable_bytes(
     target: &Path,
     bytes: &[u8],
 ) -> Result<(), ProviderIngestFinalizedArchiveErrorV1> {
-    if target.parent() != Some(directory) {
-        return Err(ProviderIngestFinalizedArchiveErrorV1::PathBindingMismatch {
-            path: target.to_path_buf(),
-        });
-    }
-    let target_name = target.file_name().ok_or_else(|| {
-        ProviderIngestFinalizedArchiveErrorV1::PathBindingMismatch {
-            path: target.to_path_buf(),
-        }
-    })?;
-    #[cfg(unix)]
-    {
-        publish_immutable_bytes_unix_with_hooks(
-            directory,
-            expected_directory_identity,
-            target,
-            target_name,
-            bytes,
-            || {},
-            || {},
-        )
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (expected_directory_identity, target_name, bytes);
-        Err(ProviderIngestFinalizedArchiveErrorV1::UnsupportedPlatform {
-            operation: "descriptor-relative no-reparse immutable publication",
-            platform: std::env::consts::OS,
-        })
-    }
-}
-
-#[cfg(unix)]
-fn publish_immutable_bytes_unix_with_hooks<BeforeCreate, BeforeLink>(
-    directory: &Path,
-    expected_directory_identity: ArchiveFileIdentity,
-    target: &Path,
-    target_name: &OsStr,
-    bytes: &[u8],
-    before_create: BeforeCreate,
-    before_link: BeforeLink,
-) -> Result<(), ProviderIngestFinalizedArchiveErrorV1>
-where
-    BeforeCreate: FnOnce(),
-    BeforeLink: FnOnce(),
-{
-    validate_archive_root_path(directory)?;
-    if !matches!(
-        Path::new(target_name).components().next(),
-        Some(Component::Normal(_))
-    ) || Path::new(target_name).components().count() != 1
-    {
-        return Err(ProviderIngestFinalizedArchiveErrorV1::PathBindingMismatch {
-            path: target.to_path_buf(),
-        });
-    }
-    let directory_file = open_unix_directory_ancestry(directory)?;
-    verify_unix_directory_handle(&directory_file, expected_directory_identity, directory)?;
-    before_create();
-    let (mut staged_file, staged_name) =
-        create_unix_staged_file(&directory_file).map_err(|source| {
-            ProviderIngestFinalizedArchiveErrorV1::Write {
-                path: directory.to_path_buf(),
-                source,
-            }
-        })?;
-    let staged_path = directory.join(&staged_name);
-    let mut staged = UnixStagedArtifact {
-        directory: &directory_file,
-        name: staged_name,
-        armed: true,
-    };
-    staged_file
-        .write_all(bytes)
-        .and_then(|()| staged_file.sync_all())
-        .map_err(|source| ProviderIngestFinalizedArchiveErrorV1::Write {
-            path: staged_path.clone(),
-            source,
-        })?;
-    let staged_metadata =
-        staged_file
-            .metadata()
-            .map_err(|source| ProviderIngestFinalizedArchiveErrorV1::Read {
-                path: staged_path.clone(),
-                source,
-            })?;
-    verify_unix_named_file(
-        &directory_file,
-        &staged.name,
-        &staged_metadata,
-        bounded_bytes_len(bytes),
-        1,
+    archive_fs::publish_immutable_bytes(
+        directory,
+        expected_directory_identity,
+        target,
+        bytes,
+        ARCHIVE_PROFILE,
     )
-    .map_err(|_| ProviderIngestFinalizedArchiveErrorV1::InvalidStorage {
-        path: staged_path.clone(),
-        reason: "staged artifact changed before immutable publication",
-    })?;
-    before_link();
-    verify_unix_directory_handle(&directory_file, expected_directory_identity, directory)?;
-    let published_new = match rustix::fs::linkat(
-        &directory_file,
-        &staged.name,
-        &directory_file,
-        target_name,
-        rustix::fs::AtFlags::empty(),
-    ) {
-        Ok(()) => {
-            let linked_metadata = staged_file.metadata().map_err(|source| {
-                ProviderIngestFinalizedArchiveErrorV1::Read {
-                    path: staged_path.clone(),
-                    source,
-                }
-            })?;
-            let linked = rustix::fs::statat(
-                &directory_file,
-                target_name,
-                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-            )
-            .map_err(io::Error::from)
-            .and_then(|linked| {
-                if unix_stat_matches_metadata(&linked, &linked_metadata, 2) {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "published link differs from staged artifact",
-                    ))
-                }
-            });
-            if let Err(source) = linked {
-                let _ = rustix::fs::unlinkat(
-                    &directory_file,
-                    target_name,
-                    rustix::fs::AtFlags::empty(),
-                );
-                let _ = directory_file.sync_all();
-                return Err(ProviderIngestFinalizedArchiveErrorV1::Write {
-                    path: target.to_path_buf(),
-                    source,
-                });
-            }
-            true
-        }
-        Err(rustix::io::Errno::EXIST) => false,
-        Err(error) => {
-            let _ = staged.unlink();
-            let _ = directory_file.sync_all();
-            return Err(ProviderIngestFinalizedArchiveErrorV1::Write {
-                path: target.to_path_buf(),
-                source: io::Error::from(error),
-            });
-        }
-    };
-    if let Err(unlink_error) = staged.unlink() {
-        let rollback = if published_new {
-            rustix::fs::unlinkat(&directory_file, target_name, rustix::fs::AtFlags::empty())
-        } else {
-            Ok(())
-        };
-        let _ = directory_file.sync_all();
-        let source = match rollback {
-            Ok(()) => io::Error::from(unlink_error),
-            Err(rollback_error) => io::Error::other(format!(
-                "failed to remove staged artifact ({unlink_error}) and roll back published link ({rollback_error})"
-            )),
-        };
-        return Err(ProviderIngestFinalizedArchiveErrorV1::Write {
-            path: staged_path,
-            source,
-        });
-    }
-    directory_file.sync_all().map_err(|source| {
-        ProviderIngestFinalizedArchiveErrorV1::NamespaceSync {
-            path: directory.to_path_buf(),
-            source,
-        }
-    })?;
-    let published =
-        read_bounded_archive_file_at_unix(&directory_file, target_name, bounded_bytes_len(bytes))
-            .map_err(|source| ProviderIngestFinalizedArchiveErrorV1::Read {
-            path: target.to_path_buf(),
-            source,
-        })?;
-    if published != bytes {
-        return Err(ProviderIngestFinalizedArchiveErrorV1::InvalidStorage {
-            path: target.to_path_buf(),
-            reason: "immutable target already contains different bytes",
-        });
-    }
-    verify_unix_directory_handle(&directory_file, expected_directory_identity, directory)
-}
-
-#[cfg(unix)]
-struct UnixStagedArtifact<'directory> {
-    directory: &'directory fs::File,
-    name: OsString,
-    armed: bool,
-}
-
-#[cfg(unix)]
-impl UnixStagedArtifact<'_> {
-    fn unlink(&mut self) -> Result<(), rustix::io::Errno> {
-        if self.armed {
-            rustix::fs::unlinkat(self.directory, &self.name, rustix::fs::AtFlags::empty())?;
-            self.armed = false;
-        }
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-impl Drop for UnixStagedArtifact<'_> {
-    fn drop(&mut self) {
-        let _ = self.unlink();
-    }
-}
-
-#[cfg(unix)]
-fn create_unix_staged_file(directory: &fs::File) -> io::Result<(fs::File, OsString)> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    for _ in 0..128 {
-        let name = OsString::from(format!(
-            "{STAGED_FILE_PREFIX}{:08x}-{:016x}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let file = match rustix::fs::openat(
-            directory,
-            &name,
-            rustix::fs::OFlags::WRONLY
-                | rustix::fs::OFlags::CREATE
-                | rustix::fs::OFlags::EXCL
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        ) {
-            Ok(file) => fs::File::from(file),
-            Err(rustix::io::Errno::EXIST) => continue,
-            Err(error) => return Err(io::Error::from(error)),
-        };
-        let metadata = file.metadata()?;
-        let entry = rustix::fs::statat(directory, &name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(io::Error::from)?;
-        if !metadata.is_file()
-            || metadata.nlink() != 1
-            || !unix_stat_matches_metadata(&entry, &metadata, 1)
-        {
-            let _ = rustix::fs::unlinkat(directory, &name, rustix::fs::AtFlags::empty());
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "exclusive staged artifact identity changed during creation",
-            ));
-        }
-        return Ok((file, name));
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate a unique staged archive artifact",
-    ))
-}
-
-#[cfg(unix)]
-fn verify_unix_directory_handle(
-    directory: &fs::File,
-    expected: ArchiveFileIdentity,
-    path: &Path,
-) -> Result<(), ProviderIngestFinalizedArchiveErrorV1> {
-    let metadata =
-        directory
-            .metadata()
-            .map_err(|source| ProviderIngestFinalizedArchiveErrorV1::Read {
-                path: path.to_path_buf(),
-                source,
-            })?;
-    if !metadata.is_dir() || archive_file_identity(&metadata) != expected {
-        return Err(ProviderIngestFinalizedArchiveErrorV1::InvalidStorage {
-            path: path.to_path_buf(),
-            reason: "descriptor-relative archive directory identity changed",
-        });
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn verify_unix_named_file(
-    directory: &fs::File,
-    name: &OsStr,
-    metadata: &fs::Metadata,
-    expected_len: u64,
-    expected_links: u64,
-) -> io::Result<()> {
-    let entry = rustix::fs::statat(directory, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(io::Error::from)?;
-    if !metadata.is_file()
-        || metadata.len() != expected_len
-        || !unix_stat_matches_metadata(&entry, metadata, expected_links)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "descriptor-relative artifact identity mismatch",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn unix_stat_matches_metadata(
-    entry: &rustix::fs::Stat,
-    metadata: &fs::Metadata,
-    expected_links: u64,
-) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-
-    rustix::fs::FileType::from_raw_mode(entry.st_mode) == rustix::fs::FileType::RegularFile
-        && entry.st_dev as u64 == metadata.dev()
-        && entry.st_ino as u64 == metadata.ino()
-        && entry.st_nlink as u64 == expected_links
-        && metadata.nlink() == expected_links
-        && u64::try_from(entry.st_size).ok() == Some(metadata.len())
-}
-
-#[cfg(unix)]
-fn read_bounded_archive_file_at_unix(
-    directory: &fs::File,
-    name: &OsStr,
-    max_bytes: u64,
-) -> io::Result<Vec<u8>> {
-    let before = rustix::fs::statat(directory, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(io::Error::from)?;
-    if rustix::fs::FileType::from_raw_mode(before.st_mode) != rustix::fs::FileType::RegularFile
-        || before.st_nlink as u64 != 1
-        || u64::try_from(before.st_size)
-            .ok()
-            .is_none_or(|size| size > max_bytes)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "artifact is not a bounded direct single-link regular file",
-        ));
-    }
-    let mut file = fs::File::from(
-        rustix::fs::openat(
-            directory,
-            name,
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(io::Error::from)?,
-    );
-    let opened_before = file.metadata()?;
-    verify_unix_named_file(directory, name, &opened_before, opened_before.len(), 1)?;
-    if before.st_dev as u64 != archive_file_identity(&opened_before).0
-        || before.st_ino as u64 != archive_file_identity(&opened_before).1
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "artifact changed while opening",
-        ));
-    }
-    let capacity = usize::try_from(opened_before.len()).unwrap_or(0);
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(capacity)
-        .map_err(|_| io::Error::other("could not reserve bounded archive read buffer"))?;
-    Read::by_ref(&mut file)
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    let opened_after = file.metadata()?;
-    let after = rustix::fs::statat(directory, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(io::Error::from)?;
-    if bounded_bytes_len(&bytes) > max_bytes
-        || !archive_file_metadata_unchanged(&opened_before, &opened_after)
-        || !unix_stat_matches_metadata(&after, &opened_after, 1)
-        || opened_after.len() != bounded_bytes_len(&bytes)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "artifact changed while reading",
-        ));
-    }
-    Ok(bytes)
-}
-
-fn create_direct_directory(path: &Path) -> Result<(), ProviderIngestFinalizedArchiveErrorV1> {
-    validate_archive_root_path(path)?;
-    verify_existing_directory_ancestry(path)?;
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            return Err(ProviderIngestFinalizedArchiveErrorV1::InvalidStorage {
-                path: path.to_path_buf(),
-                reason: "archive path must be a direct directory",
-            });
-        }
-        Ok(_) => return verify_absolute_directory_ancestry(path),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-        Err(source) => {
-            return Err(ProviderIngestFinalizedArchiveErrorV1::Write {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    }
-    fs::create_dir_all(path).map_err(|source| ProviderIngestFinalizedArchiveErrorV1::Write {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let metadata = fs::symlink_metadata(path).map_err(|source| {
-        ProviderIngestFinalizedArchiveErrorV1::Write {
-            path: path.to_path_buf(),
-            source,
-        }
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(ProviderIngestFinalizedArchiveErrorV1::InvalidStorage {
-            path: path.to_path_buf(),
-            reason: "archive path was substituted during directory creation",
-        });
-    }
-    verify_absolute_directory_ancestry(path)?;
-    sync_archive_directory(
-        path.parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(path),
-    )
-    .map_err(
-        |source| ProviderIngestFinalizedArchiveErrorV1::NamespaceSync {
-            path: path.to_path_buf(),
-            source,
-        },
-    )
+    .map_err(Into::into)
 }
 
 fn open_writer_lock_file(path: &Path) -> Result<fs::File, ProviderIngestFinalizedArchiveErrorV1> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true).write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-        options.mode(0o600);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options
-            .share_mode(0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file =
-        options
-            .open(path)
-            .map_err(|source| ProviderIngestFinalizedArchiveErrorV1::WriterBusy {
-                path: path.to_path_buf(),
-                source,
-            })?;
-    let path_metadata = fs::symlink_metadata(path).map_err(|source| {
-        ProviderIngestFinalizedArchiveErrorV1::Read {
-            path: path.to_path_buf(),
-            source,
-        }
-    })?;
-    let opened_metadata =
-        file.metadata()
-            .map_err(|source| ProviderIngestFinalizedArchiveErrorV1::Read {
-                path: path.to_path_buf(),
-                source,
-            })?;
-    if path_metadata.file_type().is_symlink()
-        || !path_metadata.is_file()
-        || !archive_file_is_single_link(&path_metadata)
-        || !archive_file_metadata_unchanged(&path_metadata, &opened_metadata)
-    {
-        return Err(ProviderIngestFinalizedArchiveErrorV1::InvalidStorage {
-            path: path.to_path_buf(),
-            reason: "writer lock must be a direct single-link regular file",
-        });
-    }
-    Ok(file)
-}
-
-fn acquire_writer_ownership(
-    file: &fs::File,
-    path: &Path,
-) -> Result<(), ProviderIngestFinalizedArchiveErrorV1> {
-    #[cfg(unix)]
-    rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
-        |source| ProviderIngestFinalizedArchiveErrorV1::WriterBusy {
-            path: path.to_path_buf(),
-            source: io::Error::from(source),
-        },
-    )?;
-    #[cfg(not(unix))]
-    {
-        let _ = (file, path);
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-type ArchiveFileIdentity = (u64, u64);
-#[cfg(windows)]
-type ArchiveFileIdentity = (Option<u32>, Option<u64>);
-#[cfg(not(any(unix, windows)))]
-type ArchiveFileIdentity = ();
-
-#[cfg(unix)]
-fn archive_file_identity(metadata: &fs::Metadata) -> ArchiveFileIdentity {
-    use std::os::unix::fs::MetadataExt as _;
-    (metadata.dev(), metadata.ino())
-}
-
-#[cfg(windows)]
-fn archive_file_identity(metadata: &fs::Metadata) -> ArchiveFileIdentity {
-    use std::os::windows::fs::MetadataExt as _;
-    (metadata.volume_serial_number(), metadata.file_index())
-}
-
-#[cfg(not(any(unix, windows)))]
-fn archive_file_identity(_metadata: &fs::Metadata) -> ArchiveFileIdentity {}
-
-#[cfg(unix)]
-const fn archive_file_identity_available(_identity: ArchiveFileIdentity) -> bool {
-    true
-}
-
-#[cfg(windows)]
-const fn archive_file_identity_available(identity: ArchiveFileIdentity) -> bool {
-    identity.0.is_some() && identity.1.is_some()
-}
-
-#[cfg(not(any(unix, windows)))]
-const fn archive_file_identity_available(_identity: ArchiveFileIdentity) -> bool {
-    false
-}
-
-fn archive_file_is_single_link(metadata: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        metadata.nlink() == 1
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        metadata.number_of_links() == Some(1)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = metadata;
-        false
-    }
+    ARCHIVE_PROFILE
+        .open_writer_lock_file(path)
+        .map_err(Into::into)
 }
 
 fn direct_archive_directory_identity(path: &Path) -> io::Result<ArchiveFileIdentity> {
-    let metadata = fs::symlink_metadata(path)?;
-    let identity = archive_file_identity(&metadata);
-    if metadata.file_type().is_symlink()
-        || !metadata.is_dir()
-        || !archive_file_identity_available(identity)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "archive directory must be direct and have a stable identity",
-        ));
-    }
-    Ok(identity)
+    ARCHIVE_PROFILE.direct_archive_directory_identity(path)
 }
 
 fn verify_archive_directory_identity(path: &Path, expected: ArchiveFileIdentity) -> io::Result<()> {
-    if direct_archive_directory_identity(path)? != expected {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "archive directory identity changed",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn archive_file_metadata_unchanged(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-    archive_file_identity(left) == archive_file_identity(right)
-        && left.nlink() == 1
-        && right.nlink() == 1
-        && left.len() == right.len()
-        && left.mtime() == right.mtime()
-        && left.mtime_nsec() == right.mtime_nsec()
-        && left.ctime() == right.ctime()
-        && left.ctime_nsec() == right.ctime_nsec()
-}
-
-#[cfg(windows)]
-fn archive_file_metadata_unchanged(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt as _;
-    archive_file_identity_available(archive_file_identity(left))
-        && archive_file_identity(left) == archive_file_identity(right)
-        && left.number_of_links() == Some(1)
-        && right.number_of_links() == Some(1)
-        && left.file_size() == right.file_size()
-        && left.last_write_time() == right.last_write_time()
-        && left.creation_time() == right.creation_time()
-}
-
-#[cfg(not(any(unix, windows)))]
-fn archive_file_metadata_unchanged(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
-    false
+    ARCHIVE_PROFILE.verify_archive_directory_identity(path, expected)
 }
 
 fn direct_archive_file_metadata(path: &Path, max_bytes: u64) -> io::Result<fs::Metadata> {
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink()
-        || !metadata.is_file()
-        || !archive_file_is_single_link(&metadata)
-        || metadata.len() > max_bytes
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "artifact must be a bounded direct single-link regular file",
-        ));
-    }
-    Ok(metadata)
+    ARCHIVE_PROFILE.direct_archive_file_metadata(path, max_bytes)
 }
 
 fn read_bounded_archive_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
-    let path_before = direct_archive_file_metadata(path, max_bytes)?;
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut file = options.open(path)?;
-    let opened_before = file.metadata()?;
-    if !archive_file_identity_available(archive_file_identity(&path_before))
-        || !archive_file_metadata_unchanged(&path_before, &opened_before)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "artifact identity changed while opening",
-        ));
-    }
-    let capacity = usize::try_from(opened_before.len()).unwrap_or(0);
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(capacity)
-        .map_err(|_| io::Error::other("could not reserve bounded archive read buffer"))?;
-    Read::by_ref(&mut file)
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    let opened_after = file.metadata()?;
-    let path_after = fs::symlink_metadata(path)?;
-    if bounded_bytes_len(&bytes) > max_bytes
-        || path_after.file_type().is_symlink()
-        || !path_after.is_file()
-        || !archive_file_is_single_link(&path_after)
-        || !archive_file_metadata_unchanged(&opened_before, &opened_after)
-        || !archive_file_metadata_unchanged(&opened_before, &path_after)
-        || opened_after.len() != bounded_bytes_len(&bytes)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "artifact changed while reading",
-        ));
-    }
-    Ok(bytes)
+    ARCHIVE_PROFILE.read_bounded_archive_file(path, max_bytes)
 }
 
-fn sync_archive_directory(path: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        let mut options = fs::OpenOptions::new();
-        options.read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
-        options.open(path)?.sync_all()
-    }
-    #[cfg(not(windows))]
-    {
-        fs::File::open(path)?.sync_all()
+impl From<archive_fs::ArchiveFsError> for ProviderIngestFinalizedArchiveErrorV1 {
+    fn from(error: archive_fs::ArchiveFsError) -> Self {
+        match error {
+            archive_fs::ArchiveFsError::InvalidStorage { path, reason } => {
+                Self::InvalidStorage { path, reason }
+            }
+            #[cfg(not(unix))]
+            archive_fs::ArchiveFsError::UnsupportedPlatform {
+                operation,
+                platform,
+            } => Self::UnsupportedPlatform {
+                operation,
+                platform,
+            },
+            archive_fs::ArchiveFsError::Read { path, source } => Self::Read { path, source },
+            archive_fs::ArchiveFsError::Write { path, source } => Self::Write { path, source },
+            archive_fs::ArchiveFsError::NamespaceSync { path, source } => {
+                Self::NamespaceSync { path, source }
+            }
+            archive_fs::ArchiveFsError::WriterBusy { path, source } => {
+                Self::WriterBusy { path, source }
+            }
+            archive_fs::ArchiveFsError::PathBindingMismatch { path } => {
+                Self::PathBindingMismatch { path }
+            }
+        }
     }
 }
 

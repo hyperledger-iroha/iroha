@@ -382,20 +382,7 @@ mod tests {
     #[test]
     fn load_peer_overrides_reads_valid_file() -> color_eyre::Result<()> {
         let file = tempfile::NamedTempFile::new()?;
-        fs::write(
-            file.path(),
-            r#"
-[[peers]]
-name = "alpha"
-p2p_port = 2000
-api_port = 9000
-
-[[peers]]
-name = "beta"
-p2p_port = 2001
-api_port = 9001
-"#,
-        )?;
+        fs::write(file.path(), include_str!("fixtures/v1/swarm-01.toml"))?;
 
         let overrides = load_peer_overrides(file.path())?;
         assert_eq!(overrides.len(), 2);

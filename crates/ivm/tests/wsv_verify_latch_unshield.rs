@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 
-use iroha_crypto::Hash;
+use crate::common::make_raw_pointer_tlv as make_tlv;
+use crate::common::sample_account;
 use iroha_data_model::{
     isi::{InstructionBox, zk::Unshield},
     prelude::{AccountId, AssetDefinitionId, DomainId, Mintable},
@@ -17,31 +18,12 @@ use ivm::{
 };
 use ivm_abi::codec::encode_canonical_norito;
 
-fn make_tlv(pointer_type: PointerType, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(7 + payload.len() + Hash::LENGTH);
-    out.extend_from_slice(&(pointer_type as u16).to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload);
-    let hash: [u8; 32] = Hash::new(payload).into();
-    out.extend_from_slice(&hash);
-    out
-}
-
 fn verify_gas(payload_len: usize) -> u64 {
     64_u64.saturating_add(u64::try_from(payload_len).unwrap_or(u64::MAX))
 }
 
 fn mutation_gas(payload_len: usize) -> u64 {
     16_u64.saturating_add(u64::try_from(payload_len).unwrap_or(u64::MAX))
-}
-
-fn sample_account() -> AccountId {
-    AccountId::new(
-        "ed012059C8A4DA1EBB5380F74ABA51F502714652FDCCE9611FAFB9904E4A3C4D382774"
-            .parse()
-            .expect("public key"),
-    )
 }
 
 fn setup(name: &str, vk_id: &VerifyingKeyId) -> (AccountId, AssetDefinitionId, WsvHost) {

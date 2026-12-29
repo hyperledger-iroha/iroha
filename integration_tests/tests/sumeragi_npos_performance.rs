@@ -213,6 +213,94 @@ fn npos_custom_parameter() -> Parameter {
     Parameter::Custom(SumeragiNposParameters::default().into_custom_parameter())
 }
 
+#[derive(Clone, Copy)]
+enum RbcStressConfig {
+    Store { queue_limits: bool },
+    ChunkLoss,
+}
+
+fn rbc_stress_builder(config: RbcStressConfig) -> NetworkBuilder {
+    NetworkBuilder::new()
+        .with_peers(stress_peer_count(4))
+        .with_auto_populated_trusted_peers()
+        .with_block_cadence(Duration::from_millis(1_500))
+        .with_npos_consensus()
+        .with_config_layer(move |layer| {
+            layer
+                .write("telemetry_enabled", true)
+                .write("telemetry_profile", "full")
+                .write(
+                    ["sumeragi", "advanced", "rbc", "chunk_max_bytes"],
+                    16_i64 * 1024,
+                );
+            match config {
+                RbcStressConfig::Store { queue_limits } => {
+                    layer
+                        .write(
+                            ["sumeragi", "advanced", "rbc", "store_max_sessions"],
+                            RBC_STORE_MAX_SESSIONS,
+                        )
+                        .write(
+                            ["sumeragi", "advanced", "rbc", "store_soft_sessions"],
+                            RBC_STORE_SOFT_SESSIONS,
+                        )
+                        .write(
+                            ["sumeragi", "advanced", "rbc", "store_max_bytes"],
+                            RBC_STORE_MAX_BYTES,
+                        )
+                        .write(
+                            ["sumeragi", "advanced", "rbc", "store_soft_bytes"],
+                            RBC_STORE_SOFT_BYTES,
+                        )
+                        .write(
+                            ["sumeragi", "advanced", "rbc", "session_ttl_ms"],
+                            900_000i64,
+                        );
+                    if queue_limits {
+                        layer
+                            .write(["queue", "capacity"], QUEUE_CAPACITY)
+                            .write(["queue", "capacity_per_user"], QUEUE_CAPACITY_PER_USER);
+                    }
+                }
+                RbcStressConfig::ChunkLoss => {
+                    layer
+                        .write(
+                            ["sumeragi", "advanced", "rbc", "session_ttl_ms"],
+                            CHUNK_LOSS_RBC_VISIBILITY_TTL_MS,
+                        )
+                        .write(
+                            ["sumeragi", "advanced", "rbc", "disk_store_ttl_ms"],
+                            CHUNK_LOSS_RBC_VISIBILITY_TTL_MS,
+                        )
+                        .write(
+                            ["sumeragi", "debug", "rbc", "drop_every_nth_chunk"],
+                            CHUNK_LOSS_DROP_INTERVAL,
+                        );
+                }
+            }
+        })
+        .with_genesis_instruction(SetParameter::new(npos_custom_parameter()))
+}
+
+async fn fetch_metrics_snapshot(
+    http: &reqwest::Client,
+    metrics_url: &reqwest::Url,
+    read_context: &str,
+) -> Result<String> {
+    let response = http
+        .get(metrics_url.clone())
+        .header("Accept", "text/plain")
+        .send()
+        .await
+        .wrap_err("fetch metrics snapshot")?;
+    ensure!(
+        response.status().is_success(),
+        "metrics endpoint returned status {}",
+        response.status()
+    );
+    response.text().await.wrap_err(read_context)
+}
+
 fn json_value<T>(value: &T) -> Value
 where
     T: JsonSerialize + ?Sized,
@@ -390,21 +478,8 @@ async fn npos_baseline_1s_captures_metrics() -> Result<()> {
             );
         }
 
-        let response = http
-            .get(metrics_url.clone())
-            .header("Accept", "text/plain")
-            .send()
-            .await
-            .wrap_err("fetch metrics snapshot")?;
-        ensure!(
-            response.status().is_success(),
-            "metrics endpoint returned status {}",
-            response.status()
-        );
-        let metrics_body = response
-            .text()
-            .await
-            .wrap_err("read metrics response body")?;
+        let metrics_body =
+            fetch_metrics_snapshot(&http, &metrics_url, "read metrics response body").await?;
         let reader = MetricsReader::new(&metrics_body);
 
         for &phase in phases {
@@ -478,45 +553,35 @@ async fn npos_baseline_1s_captures_metrics() -> Result<()> {
         .filter_map(|(phase, samples)| Stats::from_samples(&samples).map(|stats| (phase, stats)))
         .collect();
 
-    let commit_stats = phase_stats
-        .get("commit")
-        .ok_or_else(|| eyre!("missing commit phase EMA samples"))?;
-    ensure!(
-        commit_stats.max <= COMMIT_EMA_MAX_MS,
-        "commit EMA exceeded budget: {:.2} ms (budget {:.2} ms)",
-        commit_stats.max,
-        COMMIT_EMA_MAX_MS
-    );
-
-    let prevote_stats = phase_stats
-        .get("collect_prevote")
-        .ok_or_else(|| eyre!("missing collect_prevote EMA samples"))?;
-    ensure!(
-        prevote_stats.max <= PREVOTE_EMA_MAX_MS,
-        "collect_prevote EMA exceeded budget: {:.2} ms (budget {:.2} ms)",
-        prevote_stats.max,
-        PREVOTE_EMA_MAX_MS
-    );
-
-    let precommit_stats = phase_stats
-        .get("collect_precommit")
-        .ok_or_else(|| eyre!("missing collect_precommit EMA samples"))?;
-    ensure!(
-        precommit_stats.max <= PRECOMMIT_EMA_MAX_MS,
-        "collect_precommit EMA exceeded budget: {:.2} ms (budget {:.2} ms)",
-        precommit_stats.max,
-        PRECOMMIT_EMA_MAX_MS
-    );
-
-    let propose_stats = phase_stats
-        .get("propose")
-        .ok_or_else(|| eyre!("missing propose EMA samples"))?;
-    ensure!(
-        propose_stats.max <= PROPOSE_EMA_MAX_MS,
-        "propose EMA exceeded budget: {:.2} ms (budget {:.2} ms)",
-        propose_stats.max,
-        PROPOSE_EMA_MAX_MS
-    );
+    for (phase, budget, missing_message) in [
+        (
+            "commit",
+            COMMIT_EMA_MAX_MS,
+            "missing commit phase EMA samples",
+        ),
+        (
+            "collect_prevote",
+            PREVOTE_EMA_MAX_MS,
+            "missing collect_prevote EMA samples",
+        ),
+        (
+            "collect_precommit",
+            PRECOMMIT_EMA_MAX_MS,
+            "missing collect_precommit EMA samples",
+        ),
+        ("propose", PROPOSE_EMA_MAX_MS, "missing propose EMA samples"),
+    ] {
+        let stats = phase_stats
+            .get(phase)
+            .ok_or_else(|| eyre!(missing_message))?;
+        ensure!(
+            stats.max <= budget,
+            "{phase} EMA exceeded budget: {:.2} ms (budget {:.2} ms)",
+            stats.max,
+            budget
+        );
+    }
+    let telemetry_samples = phase_stats["commit"].samples;
 
     let queue_depth_stats = Stats::from_samples(&queue_depth_samples);
     let queue_peer_max_stats = Stats::from_samples(&queue_peer_max_samples);
@@ -588,7 +653,7 @@ async fn npos_baseline_1s_captures_metrics() -> Result<()> {
     summary_root.insert("view_changes".into(), Value::Object(view_change_map));
     summary_root.insert(
         "telemetry_samples".into(),
-        json_value(&(commit_stats.samples as u64)),
+        json_value(&(telemetry_samples as u64)),
     );
     summary_root.insert("final_height".into(), {
         let mut obj = Map::new();
@@ -625,45 +690,7 @@ async fn npos_baseline_1s_captures_metrics() -> Result<()> {
 async fn npos_queue_backpressure_triggers_metrics() -> Result<()> {
     init_instruction_registry();
 
-    let peers = stress_peer_count(4);
-
-    let builder = NetworkBuilder::new()
-        .with_peers(peers)
-        .with_auto_populated_trusted_peers()
-        .with_block_cadence(Duration::from_millis(1_500))
-        .with_npos_consensus()
-        .with_config_layer(|layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full")
-                .write(
-                    ["sumeragi", "advanced", "rbc", "chunk_max_bytes"],
-                    16_i64 * 1024,
-                )
-                .write(
-                    ["sumeragi", "advanced", "rbc", "store_max_sessions"],
-                    RBC_STORE_MAX_SESSIONS,
-                )
-                .write(
-                    ["sumeragi", "advanced", "rbc", "store_soft_sessions"],
-                    RBC_STORE_SOFT_SESSIONS,
-                )
-                .write(
-                    ["sumeragi", "advanced", "rbc", "store_max_bytes"],
-                    RBC_STORE_MAX_BYTES,
-                )
-                .write(
-                    ["sumeragi", "advanced", "rbc", "store_soft_bytes"],
-                    RBC_STORE_SOFT_BYTES,
-                )
-                .write(
-                    ["sumeragi", "advanced", "rbc", "session_ttl_ms"],
-                    900_000i64,
-                )
-                .write(["queue", "capacity"], QUEUE_CAPACITY)
-                .write(["queue", "capacity_per_user"], QUEUE_CAPACITY_PER_USER);
-        })
-        .with_genesis_instruction(SetParameter::new(npos_custom_parameter()));
+    let builder = rbc_stress_builder(RbcStressConfig::Store { queue_limits: true });
 
     let Some(network) = sandbox::start_network_async_or_skip(
         builder,
@@ -757,21 +784,8 @@ async fn npos_queue_backpressure_triggers_metrics() -> Result<()> {
             break;
         }
 
-        let response = http
-            .get(metrics_url.clone())
-            .header("Accept", "text/plain")
-            .send()
-            .await
-            .wrap_err("fetch metrics snapshot")?;
-        ensure!(
-            response.status().is_success(),
-            "metrics endpoint returned status {}",
-            response.status()
-        );
-        let body = response
-            .text()
-            .await
-            .wrap_err("read metrics response body")?;
+        let body =
+            fetch_metrics_snapshot(&http, &metrics_url, "read metrics response body").await?;
         let reader = MetricsReader::new(&body);
 
         if let Some(depth) = reader.get_optional("sumeragi_tx_queue_depth")
@@ -864,43 +878,9 @@ async fn npos_queue_backpressure_triggers_metrics() -> Result<()> {
 async fn npos_rbc_store_backpressure_records_metrics() -> Result<()> {
     init_instruction_registry();
 
-    let peers = stress_peer_count(4);
-
-    let builder = NetworkBuilder::new()
-        .with_peers(peers)
-        .with_auto_populated_trusted_peers()
-        .with_block_cadence(Duration::from_millis(1_500))
-        .with_npos_consensus()
-        .with_config_layer(|layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full")
-                .write(
-                    ["sumeragi", "advanced", "rbc", "chunk_max_bytes"],
-                    16_i64 * 1024,
-                )
-                .write(
-                    ["sumeragi", "advanced", "rbc", "store_max_sessions"],
-                    RBC_STORE_MAX_SESSIONS,
-                )
-                .write(
-                    ["sumeragi", "advanced", "rbc", "store_soft_sessions"],
-                    RBC_STORE_SOFT_SESSIONS,
-                )
-                .write(
-                    ["sumeragi", "advanced", "rbc", "store_max_bytes"],
-                    RBC_STORE_MAX_BYTES,
-                )
-                .write(
-                    ["sumeragi", "advanced", "rbc", "store_soft_bytes"],
-                    RBC_STORE_SOFT_BYTES,
-                )
-                .write(
-                    ["sumeragi", "advanced", "rbc", "session_ttl_ms"],
-                    900_000i64,
-                );
-        })
-        .with_genesis_instruction(SetParameter::new(npos_custom_parameter()));
+    let builder = rbc_stress_builder(RbcStressConfig::Store {
+        queue_limits: false,
+    });
 
     let Some(network) = sandbox::start_network_async_or_skip(
         builder,
@@ -954,18 +934,7 @@ async fn npos_rbc_store_backpressure_records_metrics() -> Result<()> {
             break;
         }
 
-        let response = http
-            .get(metrics_url.clone())
-            .header("Accept", "text/plain")
-            .send()
-            .await
-            .wrap_err("fetch metrics snapshot")?;
-        ensure!(
-            response.status().is_success(),
-            "metrics endpoint returned status {}",
-            response.status()
-        );
-        let snapshot = response.text().await.wrap_err("read metrics body")?;
+        let snapshot = fetch_metrics_snapshot(&http, &metrics_url, "read metrics body").await?;
         let reader = MetricsReader::new(&snapshot);
 
         if let Some(value) = reader.get_optional("sumeragi_rbc_store_pressure") {
@@ -1025,35 +994,7 @@ async fn npos_rbc_store_backpressure_records_metrics() -> Result<()> {
 async fn npos_rbc_chunk_loss_fault_reports_backlog() -> Result<()> {
     init_instruction_registry();
 
-    let peers = stress_peer_count(4);
-
-    let builder = NetworkBuilder::new()
-        .with_peers(peers)
-        .with_auto_populated_trusted_peers()
-        .with_block_cadence(Duration::from_millis(1_500))
-        .with_npos_consensus()
-        .with_config_layer(|layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full")
-                .write(
-                    ["sumeragi", "advanced", "rbc", "chunk_max_bytes"],
-                    16_i64 * 1024,
-                )
-                .write(
-                    ["sumeragi", "advanced", "rbc", "session_ttl_ms"],
-                    CHUNK_LOSS_RBC_VISIBILITY_TTL_MS,
-                )
-                .write(
-                    ["sumeragi", "advanced", "rbc", "disk_store_ttl_ms"],
-                    CHUNK_LOSS_RBC_VISIBILITY_TTL_MS,
-                )
-                .write(
-                    ["sumeragi", "debug", "rbc", "drop_every_nth_chunk"],
-                    CHUNK_LOSS_DROP_INTERVAL,
-                );
-        })
-        .with_genesis_instruction(SetParameter::new(npos_custom_parameter()));
+    let builder = rbc_stress_builder(RbcStressConfig::ChunkLoss);
 
     let Some(network) = sandbox::start_network_async_or_skip(
         builder,
@@ -1109,18 +1050,7 @@ async fn npos_rbc_chunk_loss_fault_reports_backlog() -> Result<()> {
         );
 
         for metrics_url in &metrics_urls {
-            let response = http
-                .get(metrics_url.clone())
-                .header("Accept", "text/plain")
-                .send()
-                .await
-                .wrap_err("fetch metrics snapshot")?;
-            ensure!(
-                response.status().is_success(),
-                "metrics endpoint returned status {}",
-                response.status()
-            );
-            let snapshot = response.text().await.wrap_err("read metrics body")?;
+            let snapshot = fetch_metrics_snapshot(&http, metrics_url, "read metrics body").await?;
             let reader = MetricsReader::new(&snapshot);
 
             if let Some(value) = reader.get_optional("sumeragi_rbc_backlog_sessions_pending") {

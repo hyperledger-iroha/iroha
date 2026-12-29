@@ -1,5 +1,5 @@
+use crate::common;
 use ivm::{IVM, encoding, instruction};
-mod common;
 
 fn wide_rr(op: u8, rd: u8, rs1: u8, rs2: u8) -> u32 {
     encoding::wide::encode_rr(op, rd, rs1, rs2)

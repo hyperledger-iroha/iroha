@@ -2573,6 +2573,58 @@ mod tests {
         iroha_crypto::Hash::new(bytes).into()
     }
 
+    const HALO2: &str = "halo2/ipa";
+    const VK_1: &str = "vk_1";
+
+    fn proof_attachment(
+        backend: &str,
+        proof_backend: &str,
+        proof_bytes: Vec<u8>,
+        vk_backend: &str,
+        vk_name: &str,
+    ) -> ProofAttachment {
+        ProofAttachment::new_ref(
+            backend.into(),
+            ProofBox::new(proof_backend.into(), proof_bytes),
+            VerifyingKeyId::new(vk_backend, vk_name),
+        )
+    }
+
+    fn same_backend_attachment(
+        backend: &str,
+        proof_bytes: Vec<u8>,
+        vk_name: &str,
+    ) -> ProofAttachment {
+        proof_attachment(backend, backend, proof_bytes, backend, vk_name)
+    }
+
+    fn halo2_attachment(proof_bytes: Vec<u8>) -> ProofAttachment {
+        same_backend_attachment(HALO2, proof_bytes, VK_1)
+    }
+
+    fn halo2_attachment_wire_without_vk() -> Vec<u8> {
+        let backend: iroha_schema::Ident = HALO2.into();
+        let proof = ProofBox::new(HALO2.into(), vec![1, 2, 3]);
+        let mut encoded = Vec::new();
+        write_test_field(&mut encoded, &backend);
+        write_test_field(&mut encoded, &proof);
+        encoded
+    }
+
+    fn halo2_attachment_wire_prefix() -> Vec<u8> {
+        let mut encoded = halo2_attachment_wire_without_vk();
+        write_test_field(&mut encoded, &VerifyingKeyId::new(HALO2, VK_1));
+        encoded
+    }
+
+    fn legacy_attachment_with_inline_key(vk_ref: Option<VerifyingKeyId>) -> Vec<u8> {
+        let vk_inline = Some(VerifyingKeyBox::new(HALO2.into(), vec![4, 5, 6]));
+        let mut encoded = halo2_attachment_wire_without_vk();
+        write_test_field(&mut encoded, &vk_ref);
+        write_test_field(&mut encoded, &vk_inline);
+        encoded
+    }
+
     #[cfg(feature = "json")]
     fn hash_json(hash: &[u8; 32]) -> String {
         let body = hash
@@ -2602,6 +2654,20 @@ mod tests {
         HashOf::from_untyped_unchecked(Hash::prehashed([seed; Hash::LENGTH]))
     }
 
+    fn malformed_lane_privacy_paths(
+        sibling: HashOf<[u8; 32]>,
+    ) -> [crate::nexus::LanePrivacyProof; 4] {
+        [
+            lane_privacy_with_path(0, Vec::new()),
+            lane_privacy_with_path(0, vec![None]),
+            lane_privacy_with_path(2, vec![Some(sibling)]),
+            lane_privacy_with_path(
+                0,
+                vec![Some(sibling); crate::nexus::LANE_PRIVACY_MAX_MERKLE_DEPTH_V1 + 1],
+            ),
+        ]
+    }
+
     fn bounded_attachment_list(attachments: Vec<ProofAttachment>) -> ProofAttachmentList {
         ProofAttachmentList::try_from(attachments).expect("valid bounded attachment-list fixture")
     }
@@ -2612,27 +2678,11 @@ mod tests {
 
     #[test]
     fn proof_attachment_list_roundtrip_bare() {
-        let mut attachment = ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            ProofBox::new("halo2/ipa".into(), vec![1, 2]),
-            VerifyingKeyId::new("halo2/ipa", "vk_1"),
-        );
-        attachment.lane_privacy = Some(crate::nexus::LanePrivacyProof {
-            commitment_id: LaneCommitmentId::new(5),
-            witness: crate::nexus::LanePrivacyWitness::Merkle(
-                crate::nexus::LanePrivacyMerkleWitness {
-                    leaf: [0xAA; 32],
-                    proof: iroha_crypto::MerkleProof::from_audit_path(
-                        0,
-                        vec![Some(
-                            iroha_crypto::HashOf::<[u8; 32]>::from_untyped_unchecked(
-                                iroha_crypto::Hash::prehashed([0xBB; 32]),
-                            ),
-                        )],
-                    ),
-                },
-            ),
-        });
+        let mut attachment = halo2_attachment(vec![1, 2]);
+        attachment.lane_privacy = Some(lane_privacy_with_path(
+            0,
+            vec![Some(canonical_lane_sibling(0xBB))],
+        ));
         let list = bounded_attachment_list(vec![attachment]);
         let bytes = norito::encode_canonical(&list).expect("encode canonical lane attachment list");
         assert_eq!(
@@ -2647,16 +2697,8 @@ mod tests {
 
     #[test]
     fn proof_attachment_list_custom_wire_matches_independent_derived_tuple_codec() {
-        let first = ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]),
-            VerifyingKeyId::new("halo2/ipa", "vk_1"),
-        );
-        let second = ProofAttachment::new_ref(
-            "stark/fri".into(),
-            ProofBox::new("stark/fri".into(), vec![4, 5, 6, 7]),
-            VerifyingKeyId::new("stark/fri", "vk_2"),
-        );
+        let first = halo2_attachment(vec![1, 2, 3]);
+        let second = same_backend_attachment("stark/fri", vec![4, 5, 6, 7], "vk_2");
         let list = bounded_attachment_list(vec![first.clone(), second.clone()]);
         let reference = ReferenceProofAttachmentList(vec![first, second]);
 
@@ -2689,11 +2731,7 @@ mod tests {
 
     #[test]
     fn proof_attachment_list_constructor_enforces_first_release_cardinality() {
-        let attachment = ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            ProofBox::new("halo2/ipa".into(), vec![1]),
-            VerifyingKeyId::new("halo2/ipa", "vk_1"),
-        );
+        let attachment = halo2_attachment(vec![1]);
 
         assert!(matches!(
             ProofAttachmentList::try_from(Vec::new()),
@@ -2727,13 +2765,7 @@ mod tests {
 
     #[test]
     fn proof_attachment_list_try_push_preserves_order_and_rolls_back_cardinality_failure() {
-        let attachment = |byte| {
-            ProofAttachment::new_ref(
-                "halo2/ipa".into(),
-                ProofBox::new("halo2/ipa".into(), vec![byte]),
-                VerifyingKeyId::new("halo2/ipa", "vk_1"),
-            )
-        };
+        let attachment = |byte| halo2_attachment(vec![byte]);
         let first = attachment(1);
         let second = attachment(2);
         let mut list = bounded_attachment_list(vec![first.clone()]);
@@ -2763,13 +2795,7 @@ mod tests {
 
     #[test]
     fn proof_attachment_list_exact_frame_boundary_and_try_push_rollback() {
-        let attachment = |proof_bytes| {
-            ProofAttachment::new_ref(
-                "halo2/ipa".into(),
-                ProofBox::new("halo2/ipa".into(), vec![0_u8; proof_bytes]),
-                VerifyingKeyId::new("halo2/ipa", "vk_1"),
-            )
-        };
+        let attachment = |proof_bytes| halo2_attachment(vec![0_u8; proof_bytes]);
 
         let mut low = 1_usize;
         let mut high = PROOF_ATTACHMENT_LIST_MAX_CANONICAL_FRAME_BYTES_V1;
@@ -2852,14 +2878,10 @@ mod tests {
 
     #[test]
     fn proof_attachment_list_constructor_rejects_frame_above_byte_cap() {
-        let attachment = ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            ProofBox::new(
-                "halo2/ipa".into(),
-                vec![0_u8; PROOF_ATTACHMENT_LIST_MAX_CANONICAL_FRAME_BYTES_V1],
-            ),
-            VerifyingKeyId::new("halo2/ipa", "vk_1"),
-        );
+        let attachment = halo2_attachment(vec![
+            0_u8;
+            PROOF_ATTACHMENT_LIST_MAX_CANONICAL_FRAME_BYTES_V1
+        ]);
         let error = ProofAttachmentList::try_from(vec![attachment])
             .expect_err("payload alone at the frame ceiling leaves no framing headroom");
         assert!(matches!(
@@ -2873,14 +2895,10 @@ mod tests {
 
     #[test]
     fn proof_attachment_list_gross_oversize_rejects_before_authoritative_serialization() {
-        let mut attachment = ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            ProofBox::new(
-                "halo2/ipa".into(),
-                vec![0_u8; PROOF_ATTACHMENT_LIST_MAX_CANONICAL_FRAME_BYTES_V1],
-            ),
-            VerifyingKeyId::new("halo2/ipa", "vk_1"),
-        );
+        let mut attachment = halo2_attachment(vec![
+            0_u8;
+            PROOF_ATTACHMENT_LIST_MAX_CANONICAL_FRAME_BYTES_V1
+        ]);
         attachment.lane_privacy = Some(lane_privacy_with_path(
             1,
             vec![Some(canonical_lane_sibling(0xBB))],
@@ -2904,11 +2922,7 @@ mod tests {
 
     #[test]
     fn proof_attachment_list_decode_rejects_forged_count_before_vec_decode() {
-        let attachment = ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            ProofBox::new("halo2/ipa".into(), vec![1]),
-            VerifyingKeyId::new("halo2/ipa", "vk_1"),
-        );
+        let attachment = halo2_attachment(vec![1]);
         let list = bounded_attachment_list(vec![attachment]);
         let mut bare = Vec::new();
         ncore::serialize_to_buffer(&list, &mut bare).expect("serialize list payload");
@@ -3114,9 +3128,7 @@ mod tests {
 
     #[test]
     fn proof_attachment_roundtrip() {
-        let p = ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]);
-        let id = VerifyingKeyId::new("halo2/ipa", "vk_1");
-        let a = ProofAttachment::new_ref("halo2/ipa".into(), p.clone(), id);
+        let a = halo2_attachment(vec![1, 2, 3]);
         let enc = norito::to_bytes(&a).expect("encode");
         let arch = norito::from_bytes::<ProofAttachment>(&enc).expect("archived");
         let dec: ProofAttachment = norito::core::NoritoDeserialize::deserialize(arch);
@@ -3127,11 +3139,7 @@ mod tests {
     #[test]
     fn proof_attachment_decode_accepts_matching_envelope_hash() {
         let proof = ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]);
-        let mut attachment = ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            proof.clone(),
-            VerifyingKeyId::new("halo2/ipa", "vk_1"),
-        );
+        let mut attachment = halo2_attachment(proof.bytes.clone());
         attachment.envelope_hash = Some(proof_bytes_hash(&proof.bytes));
 
         let encoded = norito::to_bytes(&attachment).expect("encode attachment");
@@ -3142,11 +3150,7 @@ mod tests {
 
     #[test]
     fn proof_attachment_decode_rejects_missing_vk_ref_field() {
-        let backend: iroha_schema::Ident = "halo2/ipa".into();
-        let proof = ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]);
-        let mut encoded = Vec::new();
-        write_test_field(&mut encoded, &backend);
-        write_test_field(&mut encoded, &proof);
+        let encoded = halo2_attachment_wire_without_vk();
 
         let result = <ProofAttachment as ncore::DecodeFromSlice>::decode_from_slice(&encoded);
         assert!(matches!(result, Err(ncore::Error::LengthMismatch)));
@@ -3154,15 +3158,7 @@ mod tests {
 
     #[test]
     fn proof_attachment_decode_rejects_legacy_optional_vk_ref_slot() {
-        let backend: iroha_schema::Ident = "halo2/ipa".into();
-        let proof = ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]);
-        let legacy_vk_ref: Option<VerifyingKeyId> = None;
-        let legacy_vk_inline = Some(VerifyingKeyBox::new("halo2/ipa".into(), vec![4, 5, 6]));
-        let mut encoded = Vec::new();
-        write_test_field(&mut encoded, &backend);
-        write_test_field(&mut encoded, &proof);
-        write_test_field(&mut encoded, &legacy_vk_ref);
-        write_test_field(&mut encoded, &legacy_vk_inline);
+        let encoded = legacy_attachment_with_inline_key(None);
 
         let result = <ProofAttachment as ncore::DecodeFromSlice>::decode_from_slice(&encoded);
         assert!(
@@ -3173,15 +3169,8 @@ mod tests {
 
     #[test]
     fn proof_attachment_decode_rejects_legacy_some_vk_ref_inline_slots() {
-        let backend: iroha_schema::Ident = "halo2/ipa".into();
-        let proof = ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]);
-        let legacy_vk_ref = Some(VerifyingKeyId::new("halo2/ipa", "legacy_vk"));
-        let legacy_vk_inline = Some(VerifyingKeyBox::new("halo2/ipa".into(), vec![4, 5, 6]));
-        let mut encoded = Vec::new();
-        write_test_field(&mut encoded, &backend);
-        write_test_field(&mut encoded, &proof);
-        write_test_field(&mut encoded, &legacy_vk_ref);
-        write_test_field(&mut encoded, &legacy_vk_inline);
+        let encoded =
+            legacy_attachment_with_inline_key(Some(VerifyingKeyId::new(HALO2, "legacy_vk")));
 
         let result = <ProofAttachment as ncore::DecodeFromSlice>::decode_from_slice(&encoded);
         assert!(
@@ -3192,14 +3181,8 @@ mod tests {
 
     #[test]
     fn proof_attachment_decode_rejects_inline_vk_tail_after_vk_ref() {
-        let backend: iroha_schema::Ident = "halo2/ipa".into();
-        let proof = ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]);
-        let vk_ref = VerifyingKeyId::new("halo2/ipa", "vk_1");
-        let legacy_vk_inline = Some(VerifyingKeyBox::new("halo2/ipa".into(), vec![4, 5, 6]));
-        let mut encoded = Vec::new();
-        write_test_field(&mut encoded, &backend);
-        write_test_field(&mut encoded, &proof);
-        write_test_field(&mut encoded, &vk_ref);
+        let legacy_vk_inline = Some(VerifyingKeyBox::new(HALO2.into(), vec![4, 5, 6]));
+        let mut encoded = halo2_attachment_wire_prefix();
         write_test_field(&mut encoded, &legacy_vk_inline);
 
         let result = <ProofAttachment as ncore::DecodeFromSlice>::decode_from_slice(&encoded);
@@ -3211,17 +3194,11 @@ mod tests {
 
     #[test]
     fn proof_attachment_decode_rejects_extra_tail_after_allowed_fields() {
-        let backend: iroha_schema::Ident = "halo2/ipa".into();
-        let proof = ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]);
-        let vk_ref = VerifyingKeyId::new("halo2/ipa", "vk_1");
         let vk_commitment = Some([0x11; 32]);
         let envelope_hash = Some([0x22; 32]);
         let lane_privacy: Option<crate::nexus::LanePrivacyProof> = None;
         let extra = Some([0x33; 32]);
-        let mut encoded = Vec::new();
-        write_test_field(&mut encoded, &backend);
-        write_test_field(&mut encoded, &proof);
-        write_test_field(&mut encoded, &vk_ref);
+        let mut encoded = halo2_attachment_wire_prefix();
         write_test_field(&mut encoded, &vk_commitment);
         write_test_field(&mut encoded, &envelope_hash);
         write_test_field(&mut encoded, &lane_privacy);
@@ -3236,39 +3213,28 @@ mod tests {
 
     #[test]
     fn proof_attachment_decode_rejects_redundant_none_tail_fields() {
-        let backend: iroha_schema::Ident = "halo2/ipa".into();
-        let proof = ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]);
-        let vk_ref = VerifyingKeyId::new("halo2/ipa", "vk_1");
-        let required_prefix = || {
-            let mut encoded = Vec::new();
-            write_test_field(&mut encoded, &backend);
-            write_test_field(&mut encoded, &proof);
-            write_test_field(&mut encoded, &vk_ref);
-            encoded
-        };
-
         let absent_hash: Option<[u8; 32]> = None;
         let present_vk_commitment = Some([0x11; 32]);
-        let present_envelope_hash = Some(proof_bytes_hash(&proof.bytes));
+        let present_envelope_hash = Some(proof_bytes_hash(&[1, 2, 3]));
         let absent_lane: Option<crate::nexus::LanePrivacyProof> = None;
         let mut malformed = Vec::new();
 
-        let mut trailing_vk_none = required_prefix();
+        let mut trailing_vk_none = halo2_attachment_wire_prefix();
         write_test_field(&mut trailing_vk_none, &absent_hash);
         malformed.push(trailing_vk_none);
 
-        let mut trailing_envelope_none = required_prefix();
+        let mut trailing_envelope_none = halo2_attachment_wire_prefix();
         write_test_field(&mut trailing_envelope_none, &present_vk_commitment);
         write_test_field(&mut trailing_envelope_none, &absent_hash);
         malformed.push(trailing_envelope_none);
 
-        let mut trailing_lane_none = required_prefix();
+        let mut trailing_lane_none = halo2_attachment_wire_prefix();
         write_test_field(&mut trailing_lane_none, &absent_hash);
         write_test_field(&mut trailing_lane_none, &present_envelope_hash);
         write_test_field(&mut trailing_lane_none, &absent_lane);
         malformed.push(trailing_lane_none);
 
-        let mut three_redundant_nones = required_prefix();
+        let mut three_redundant_nones = halo2_attachment_wire_prefix();
         write_test_field(&mut three_redundant_nones, &absent_hash);
         write_test_field(&mut three_redundant_nones, &absent_hash);
         write_test_field(&mut three_redundant_nones, &absent_lane);
@@ -3287,18 +3253,10 @@ mod tests {
     #[test]
     fn proof_attachment_decode_accepts_none_placeholders_before_later_some_fields() {
         let proof = ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]);
-        let mut envelope_only = ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            proof.clone(),
-            VerifyingKeyId::new("halo2/ipa", "vk_1"),
-        );
+        let mut envelope_only = halo2_attachment(proof.bytes.clone());
         envelope_only.envelope_hash = Some(proof_bytes_hash(&proof.bytes));
 
-        let mut lane_only = ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            proof,
-            VerifyingKeyId::new("halo2/ipa", "vk_1"),
-        );
+        let mut lane_only = halo2_attachment(proof.bytes);
         lane_only.lane_privacy = Some(lane_privacy_with_path(
             0,
             vec![Some(canonical_lane_sibling(0x23))],
@@ -3315,22 +3273,8 @@ mod tests {
     #[test]
     fn proof_attachment_decode_rejects_malformed_lane_privacy_paths() {
         let sibling = canonical_lane_sibling(0x22);
-        let malformed = [
-            lane_privacy_with_path(0, Vec::new()),
-            lane_privacy_with_path(0, vec![None]),
-            lane_privacy_with_path(2, vec![Some(sibling)]),
-            lane_privacy_with_path(
-                0,
-                vec![Some(sibling); crate::nexus::LANE_PRIVACY_MAX_MERKLE_DEPTH_V1 + 1],
-            ),
-        ];
-
-        for lane_privacy in malformed {
-            let mut attachment = ProofAttachment::new_ref(
-                "halo2/ipa".into(),
-                ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]),
-                VerifyingKeyId::new("halo2/ipa", "vk_1"),
-            );
+        for lane_privacy in malformed_lane_privacy_paths(sibling) {
+            let mut attachment = halo2_attachment(vec![1, 2, 3]);
             attachment.lane_privacy = Some(lane_privacy);
             let encoded = norito::to_bytes(&attachment).expect("encode malformed lane witness");
             let error = norito::decode_from_bytes::<ProofAttachment>(&encoded)
@@ -3341,11 +3285,7 @@ mod tests {
 
     #[test]
     fn proof_attachment_decode_rejects_blank_verifying_key_name() {
-        let attachment = ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]),
-            VerifyingKeyId::new("halo2/ipa", "   "),
-        );
+        let attachment = proof_attachment(HALO2, HALO2, vec![1, 2, 3], HALO2, "   ");
         let encoded = norito::to_bytes(&attachment).expect("encode blank vk name attachment");
         let err = norito::decode_from_bytes::<ProofAttachment>(&encoded)
             .expect_err("blank verifying key names must not decode");
@@ -3356,27 +3296,15 @@ mod tests {
     fn proof_attachment_decode_rejects_blank_backend_fields() {
         let cases = [
             (
-                ProofAttachment::new_ref(
-                    "   ".into(),
-                    ProofBox::new("   ".into(), vec![1, 2, 3]),
-                    VerifyingKeyId::new("   ", "vk_1"),
-                ),
+                proof_attachment("   ", "   ", vec![1, 2, 3], "   ", VK_1),
                 "backend",
             ),
             (
-                ProofAttachment::new_ref(
-                    "halo2/ipa".into(),
-                    ProofBox::new("   ".into(), vec![1, 2, 3]),
-                    VerifyingKeyId::new("halo2/ipa", "vk_1"),
-                ),
+                proof_attachment(HALO2, "   ", vec![1, 2, 3], HALO2, VK_1),
                 "proof.backend",
             ),
             (
-                ProofAttachment::new_ref(
-                    "halo2/ipa".into(),
-                    ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]),
-                    VerifyingKeyId::new("   ", "vk_1"),
-                ),
+                proof_attachment(HALO2, HALO2, vec![1, 2, 3], "   ", VK_1),
                 "vk_ref.backend",
             ),
         ];
@@ -3394,62 +3322,31 @@ mod tests {
 
     #[test]
     fn proof_attachment_decode_rejects_nonportable_refs_empty_proofs_and_zero_hashes() {
-        let mut zero_vk_commitment = ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]),
-            VerifyingKeyId::new("halo2/ipa", "vk_1"),
-        );
+        let mut zero_vk_commitment = halo2_attachment(vec![1, 2, 3]);
         zero_vk_commitment.vk_commitment = Some([0u8; 32]);
 
-        let mut zero_envelope_hash = ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]),
-            VerifyingKeyId::new("halo2/ipa", "vk_1"),
-        );
+        let mut zero_envelope_hash = halo2_attachment(vec![1, 2, 3]);
         zero_envelope_hash.envelope_hash = Some([0u8; 32]);
 
-        let mut forged_envelope_hash = ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]),
-            VerifyingKeyId::new("halo2/ipa", "vk_1"),
-        );
+        let mut forged_envelope_hash = halo2_attachment(vec![1, 2, 3]);
         let mut forged_hash = proof_bytes_hash(&forged_envelope_hash.proof.bytes);
         forged_hash[0] ^= 0x80;
         forged_envelope_hash.envelope_hash = Some(forged_hash);
 
         let cases = [
             (
-                ProofAttachment::new_ref(
-                    "Halo2/ipa".into(),
-                    ProofBox::new("Halo2/ipa".into(), vec![1, 2, 3]),
-                    VerifyingKeyId::new("Halo2/ipa", "vk_1"),
-                ),
+                same_backend_attachment("Halo2/ipa", vec![1, 2, 3], VK_1),
                 "vk_ref",
             ),
             (
-                ProofAttachment::new_ref(
-                    "halo2/ipa".into(),
-                    ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]),
-                    VerifyingKeyId::new("halo2/ipa", "Vk_1"),
-                ),
+                proof_attachment(HALO2, HALO2, vec![1, 2, 3], HALO2, "Vk_1"),
                 "vk_ref",
             ),
             (
-                ProofAttachment::new_ref(
-                    "halo2/ipa".into(),
-                    ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]),
-                    VerifyingKeyId::new("halo2/ipa", "vk_1\u{200B}"),
-                ),
+                proof_attachment(HALO2, HALO2, vec![1, 2, 3], HALO2, "vk_1\u{200B}"),
                 "vk_ref",
             ),
-            (
-                ProofAttachment::new_ref(
-                    "halo2/ipa".into(),
-                    ProofBox::new("halo2/ipa".into(), Vec::new()),
-                    VerifyingKeyId::new("halo2/ipa", "vk_1"),
-                ),
-                "proof.bytes",
-            ),
+            (halo2_attachment(Vec::new()), "proof.bytes"),
             (zero_vk_commitment, "vk_commitment"),
             (zero_envelope_hash, "envelope_hash"),
             (forged_envelope_hash, "envelope_hash"),
@@ -3488,11 +3385,7 @@ mod tests {
         let maximum = proof_box_max_proof_bytes_v1(backend).expect("bounded backend");
         let mut maximum_sized_proof = Vec::with_capacity(maximum + 1);
         maximum_sized_proof.resize(maximum, 0xA5);
-        let mut attachment = ProofAttachment::new_ref(
-            backend.into(),
-            ProofBox::new(backend.into(), maximum_sized_proof),
-            VerifyingKeyId::new(backend, "transfer_v1"),
-        );
+        let mut attachment = same_backend_attachment(backend, maximum_sized_proof, "transfer_v1");
         assert_eq!(
             attachment.proof.canonical_encoded_len_v1(),
             Some(PROOF_BOX_MAX_ENCODED_BYTES_V1)
@@ -3575,11 +3468,8 @@ mod tests {
             ("stark/fri", "halo2/ipa", "proof.backend"),
             ("halo2/ipa", "stark/fri", "vk_ref.backend"),
         ] {
-            let attachment = ProofAttachment::new_ref(
-                "halo2/ipa".into(),
-                ProofBox::new(proof_backend.into(), vec![1, 2, 3]),
-                VerifyingKeyId::new(vk_backend, "vk_1"),
-            );
+            let attachment =
+                proof_attachment(HALO2, proof_backend, vec![1, 2, 3], vk_backend, VK_1);
             let encoded = norito::to_bytes(&attachment).expect("encode mismatched attachment");
             let result = norito::decode_from_bytes::<ProofAttachment>(&encoded)
                 .expect_err("backend-inconsistent attachment must not decode");
@@ -3595,11 +3485,8 @@ mod tests {
     fn proof_attachment_list_json_rejects_backend_mismatch_inside_wire_payload() {
         use base64::Engine as _;
 
-        let list = bounded_attachment_list(vec![ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]),
-            VerifyingKeyId::new("stark/fri", "vk_1"),
-        )]);
+        let attachment = proof_attachment(HALO2, HALO2, vec![1, 2, 3], "stark/fri", VK_1);
+        let list = bounded_attachment_list(vec![attachment]);
         let encoded = norito::to_bytes(&list).expect("encode mismatched attachment list");
         let json = format!("\"{}\"", STANDARD.encode(encoded));
 
@@ -3613,11 +3500,7 @@ mod tests {
     fn proof_attachment_list_json_rejects_single_attachment_wire_payload() {
         use base64::Engine as _;
 
-        let attachment = ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]),
-            VerifyingKeyId::new("halo2/ipa", "vk_1"),
-        );
+        let attachment = halo2_attachment(vec![1, 2, 3]);
         let encoded = norito::to_bytes(&attachment).expect("encode single attachment");
         let json = format!("\"{}\"", STANDARD.encode(encoded));
 
@@ -3630,11 +3513,7 @@ mod tests {
     fn proof_attachment_list_json_is_canonical_and_ambient_independent() {
         use base64::Engine as _;
 
-        let list = bounded_attachment_list(vec![ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]),
-            VerifyingKeyId::new("halo2/ipa", "vk_1"),
-        )]);
+        let list = bounded_attachment_list(vec![halo2_attachment(vec![1, 2, 3])]);
         let canonical_json =
             norito::json::to_json(&list).expect("encode canonical proof-attachment list JSON");
         let alternate_flags =
@@ -3752,11 +3631,7 @@ mod tests {
     fn proof_attachment_list_json_rejects_over_limit_attachment_count() {
         use base64::Engine as _;
 
-        let attachment = ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            ProofBox::new("halo2/ipa".into(), vec![1]),
-            VerifyingKeyId::new("halo2/ipa", "vk_1"),
-        );
+        let attachment = halo2_attachment(vec![1]);
         let list = ProofAttachmentList(vec![
             attachment;
             PROOF_ATTACHMENT_LIST_MAX_ATTACHMENTS_V1 + 1
@@ -4171,11 +4046,7 @@ mod tests {
     #[test]
     fn proof_attachment_json_requires_exact_structural_lane_privacy() {
         let sibling = canonical_lane_sibling(0x22);
-        let mut attachment = ProofAttachment::new_ref(
-            "halo2/ipa".into(),
-            ProofBox::new("halo2/ipa".into(), vec![1, 2, 3]),
-            VerifyingKeyId::new("halo2/ipa", "vk_1"),
-        );
+        let mut attachment = halo2_attachment(vec![1, 2, 3]);
         attachment.lane_privacy = Some(lane_privacy_with_path(1, vec![Some(sibling)]));
         let canonical = norito::json::to_json(&attachment).expect("canonical lane attachment JSON");
         let decoded = norito::json::from_str::<ProofAttachment>(&canonical)
@@ -4203,15 +4074,7 @@ mod tests {
             .expect_err("duplicate nested lane field must reject");
         assert!(error.to_string().contains("duplicate field"));
 
-        for malformed in [
-            lane_privacy_with_path(0, Vec::new()),
-            lane_privacy_with_path(0, vec![None]),
-            lane_privacy_with_path(2, vec![Some(sibling)]),
-            lane_privacy_with_path(
-                0,
-                vec![Some(sibling); crate::nexus::LANE_PRIVACY_MAX_MERKLE_DEPTH_V1 + 1],
-            ),
-        ] {
+        for malformed in malformed_lane_privacy_paths(sibling) {
             attachment.lane_privacy = Some(malformed);
             let json = norito::json::to_json(&attachment).expect("malformed lane JSON fixture");
             let error = norito::json::from_str::<ProofAttachment>(&json)

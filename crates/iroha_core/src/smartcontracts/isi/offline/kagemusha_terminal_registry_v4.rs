@@ -4395,10 +4395,7 @@ mod tests {
     ))]
     #[test]
     fn decoded_catalog_loader_enforces_budget_before_artifact_reads() {
-        let temporary = tempfile::tempdir().expect("temporary catalog root");
-        let root = canonical_temporary_root(&temporary);
-        let policy = write_test_policy(&root);
-        let artifacts = root.join("artifacts");
+        let (_temporary, _root, policy, artifacts) = configured_catalog_paths();
         let (authenticated, _) = authenticated_candidate_binding_release();
         let mut manifest = authenticated.manifest().clone();
         for profile in &mut manifest.profiles {
@@ -4437,10 +4434,7 @@ mod tests {
         )
         .err()
         .expect("a one-byte-short decoded budget must fail before inventory reads");
-        assert!(
-            error.contains("decoded catalog memory estimate"),
-            "unexpected error: {error}"
-        );
+        assert_error_contains(&error, "decoded catalog memory estimate");
 
         let error = KagemushaReleaseCatalogV4::load(&policy, &artifacts)
             .err()
@@ -4773,6 +4767,22 @@ mod tests {
         path
     }
 
+    #[cfg(all(
+        unix,
+        not(any(target_os = "espidf", target_os = "horizon", target_os = "redox"))
+    ))]
+    fn configured_catalog_paths() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let temporary = tempfile::tempdir().expect("temporary catalog root");
+        let root = canonical_temporary_root(&temporary);
+        let policy = write_test_policy(&root);
+        let artifacts = root.join("artifacts");
+        (temporary, root, policy, artifacts)
+    }
+
+    fn assert_error_contains(error: &str, expected: &str) {
+        assert!(error.contains(expected), "unexpected error: {error}");
+    }
+
     fn verifier_record_for_manifest(manifest_sha256: [u8; 32]) -> VerifyingKeyRecord {
         VerifyingKeyRecord::new_with_owner(
             1,
@@ -5052,18 +5062,12 @@ mod tests {
     ))]
     #[test]
     fn configured_catalog_rejects_empty_release_inventory() {
-        let temporary = tempfile::tempdir().expect("temporary catalog root");
-        let root = canonical_temporary_root(&temporary);
-        let policy = write_test_policy(&root);
-        let artifacts = root.join("artifacts");
+        let (_temporary, _root, policy, artifacts) = configured_catalog_paths();
         std::fs::create_dir(&artifacts).expect("create artifact root");
         let error = KagemushaReleaseCatalogV4::load(&policy, &artifacts)
             .err()
             .expect("an empty configured catalog must fail closed");
-        assert!(
-            error.contains("contains no releases"),
-            "unexpected error: {error}"
-        );
+        assert_error_contains(&error, "contains no releases");
     }
 
     #[cfg(all(
@@ -5072,10 +5076,7 @@ mod tests {
     ))]
     #[test]
     fn configured_catalog_rejects_release_count_above_retention_bound() {
-        let temporary = tempfile::tempdir().expect("temporary catalog root");
-        let root = canonical_temporary_root(&temporary);
-        let policy = write_test_policy(&root);
-        let artifacts = root.join("artifacts");
+        let (_temporary, _root, policy, artifacts) = configured_catalog_paths();
         std::fs::create_dir(&artifacts).expect("create artifact root");
         for index in 0..=MAX_CATALOG_RELEASES_V4 {
             std::fs::create_dir(artifacts.join(format!("{index:064x}")))
@@ -5113,10 +5114,7 @@ mod tests {
         );
         let error = add_catalog_release_bytes(MAX_CATALOG_AGGREGATE_BYTES_V4, 1)
             .expect_err("an aggregate catalog above the byte bound must fail closed");
-        assert!(
-            error.contains("aggregate byte limit"),
-            "unexpected error: {error}"
-        );
+        assert_error_contains(&error, "aggregate byte limit");
         let error = add_catalog_release_bytes(u64::MAX, 1)
             .expect_err("aggregate byte accounting overflow must fail closed");
         assert!(error.contains("overflowed"), "unexpected error: {error}");
@@ -5128,10 +5126,7 @@ mod tests {
     ))]
     #[test]
     fn configured_catalog_rejects_manifest_directory_digest_substitution() {
-        let temporary = tempfile::tempdir().expect("temporary catalog root");
-        let root = canonical_temporary_root(&temporary);
-        let policy = write_test_policy(&root);
-        let artifacts = root.join("artifacts");
+        let (_temporary, _root, policy, artifacts) = configured_catalog_paths();
         let release = artifacts.join(hex::encode([0x55; 32]));
         std::fs::create_dir_all(&release).expect("create substituted release directory");
         std::fs::write(
@@ -5142,10 +5137,7 @@ mod tests {
         let error = KagemushaReleaseCatalogV4::load(&policy, &artifacts)
             .err()
             .expect("a manifest under a different digest must fail closed");
-        assert!(
-            error.contains("manifest digest does not match its directory"),
-            "unexpected error: {error}"
-        );
+        assert_error_contains(&error, "manifest digest does not match its directory");
     }
 
     #[test]
@@ -5178,20 +5170,14 @@ mod tests {
     fn configured_catalog_rejects_symlinked_policy_and_artifact_roots() {
         use std::os::unix::fs::symlink;
 
-        let temporary = tempfile::tempdir().expect("temporary catalog root");
-        let root = canonical_temporary_root(&temporary);
-        let policy = write_test_policy(&root);
-        let artifacts = root.join("artifacts");
+        let (_temporary, root, policy, artifacts) = configured_catalog_paths();
         std::fs::create_dir(&artifacts).expect("create artifact root");
         let policy_link = root.join("policy-link.norito");
         symlink(&policy, &policy_link).expect("create policy symlink");
         let error = read_bounded_regular_file(&policy_link, MAX_POLICY_BYTES, "release policy")
             .err()
             .expect("a symlinked policy leaf must fail before artifact scanning");
-        assert!(
-            error.contains("direct single-link regular file"),
-            "unexpected error: {error}"
-        );
+        assert_error_contains(&error, "direct single-link regular file");
 
         let artifact_link = root.join("artifact-link");
         symlink(&artifacts, &artifact_link).expect("create artifact-root symlink");
@@ -5239,10 +5225,7 @@ mod tests {
         )
         .err()
         .expect("an intermediate artifact-root symlink must fail closed");
-        assert!(
-            artifact_error.contains("not a real directory"),
-            "unexpected error: {artifact_error}"
-        );
+        assert_error_contains(&artifact_error, "not a real directory");
 
         let policy_error = read_bounded_regular_file(
             &intermediate.join("policy.norito"),
@@ -5251,10 +5234,7 @@ mod tests {
         )
         .err()
         .expect("an intermediate policy symlink must fail closed");
-        assert!(
-            policy_error.contains("not a real directory"),
-            "unexpected error: {policy_error}"
-        );
+        assert_error_contains(&policy_error, "not a real directory");
     }
 
     #[cfg(all(
@@ -5277,10 +5257,7 @@ mod tests {
     fn configured_catalog_rejects_symlinked_release_directory_and_manifest_leaf() {
         use std::os::unix::fs::symlink;
 
-        let temporary = tempfile::tempdir().expect("temporary catalog root");
-        let root = canonical_temporary_root(&temporary);
-        let policy = write_test_policy(&root);
-        let artifacts = root.join("artifacts");
+        let (_temporary, root, policy, artifacts) = configured_catalog_paths();
         let external_release = root.join("external-release");
         std::fs::create_dir(&artifacts).expect("create artifact root");
         std::fs::create_dir(&external_release).expect("create external release");
@@ -5290,10 +5267,7 @@ mod tests {
         let error = KagemushaReleaseCatalogV4::load(&policy, &artifacts)
             .err()
             .expect("a symlinked release directory must fail closed");
-        assert!(
-            error.contains("not a real directory"),
-            "unexpected error: {error}"
-        );
+        assert_error_contains(&error, "not a real directory");
 
         std::fs::remove_file(artifacts.join(&release_name))
             .expect("remove release-directory symlink");
@@ -5307,10 +5281,7 @@ mod tests {
         let error = KagemushaReleaseCatalogV4::load(&policy, &artifacts)
             .err()
             .expect("a symlinked manifest leaf must fail before decoding");
-        assert!(
-            error.contains("direct single-link regular file"),
-            "unexpected error: {error}"
-        );
+        assert_error_contains(&error, "direct single-link regular file");
     }
 
     #[cfg(all(

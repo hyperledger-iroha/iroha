@@ -1705,6 +1705,43 @@ mod tests {
         .expect("activate proof-outcome signer policy");
     }
 
+    struct ActivePolicyFixture {
+        state: State,
+        scheduler: KeyPair,
+        relayer_a: KeyPair,
+        relayer_b: KeyPair,
+        pdp_key: KeyPair,
+        potr_key: KeyPair,
+        gateway_key: KeyPair,
+    }
+
+    fn active_policy_fixture() -> ActivePolicyFixture {
+        let manager = ed25519_keypair(0x01);
+        let scheduler = ed25519_keypair(0x02);
+        let relayer_a = ed25519_keypair(0x03);
+        let relayer_b = ed25519_keypair(0x04);
+        let pdp_key = ed25519_keypair(0x11);
+        let potr_key = mldsa_keypair(0x12);
+        let gateway_key = ed25519_keypair(0x13);
+        let mut state = state_with_accounts(&manager, &scheduler, &relayer_a, &relayer_b);
+        activate_policy(
+            &mut state,
+            2,
+            NOW,
+            &manager,
+            signer_policy(1, None, &pdp_key, &potr_key, &gateway_key),
+        );
+        ActivePolicyFixture {
+            state,
+            scheduler,
+            relayer_a,
+            relayer_b,
+            pdp_key,
+            potr_key,
+            gateway_key,
+        }
+    }
+
     fn challenge(unique: u8) -> PdpChallengeV1 {
         PdpChallengeV1::new(
             [unique; 32],
@@ -1928,48 +1965,36 @@ mod tests {
 
     #[test]
     fn signed_pdp_and_potr_relay_permissionlessly_and_split_peer_replay_is_single_event() {
-        let manager = ed25519_keypair(0x01);
-        let scheduler = ed25519_keypair(0x02);
-        let relayer_a = ed25519_keypair(0x03);
-        let relayer_b = ed25519_keypair(0x04);
-        let pdp_key = ed25519_keypair(0x11);
-        let potr_key = mldsa_keypair(0x12);
-        let gateway_key = ed25519_keypair(0x13);
-        let mut state = state_with_accounts(&manager, &scheduler, &relayer_a, &relayer_b);
-        activate_policy(
-            &mut state,
-            2,
-            NOW,
-            &manager,
-            signer_policy(1, None, &pdp_key, &potr_key, &gateway_key),
-        );
+        let mut fixture = active_policy_fixture();
 
-        let pdp = pdp_submission(signed_pdp_archive(&pdp_key, 1, 0x21));
-        transact(&mut state, 3, NOW + 1, |state_transaction| {
-            pdp.clone().execute(&account(&relayer_a), state_transaction)
+        let pdp = pdp_submission(signed_pdp_archive(&fixture.pdp_key, 1, 0x21));
+        transact(&mut fixture.state, 3, NOW + 1, |state_transaction| {
+            pdp.clone()
+                .execute(&account(&fixture.relayer_a), state_transaction)
         })
         .expect("unprivileged relayer submits governed signed PDP outcome");
 
-        let potr_receipt = signed_potr_receipt(&gateway_key, &potr_key, 0x31, 40);
+        let potr_receipt = signed_potr_receipt(&fixture.gateway_key, &fixture.potr_key, 0x31, 40);
         let potr = potr_submission(&potr_receipt);
-        transact(&mut state, 4, NOW + 2, |state_transaction| {
+        transact(&mut fixture.state, 4, NOW + 2, |state_transaction| {
             potr.clone()
-                .execute(&account(&relayer_b), state_transaction)
+                .execute(&account(&fixture.relayer_b), state_transaction)
         })
         .expect("different unprivileged relayer submits governed signed PoTR outcome");
 
-        transact(&mut state, 5, NOW + 3, |state_transaction| {
-            pdp.clone().execute(&account(&relayer_b), state_transaction)
+        transact(&mut fixture.state, 5, NOW + 3, |state_transaction| {
+            pdp.clone()
+                .execute(&account(&fixture.relayer_b), state_transaction)
         })
         .expect("exact signed PDP replay through another peer is a no-op");
-        transact(&mut state, 6, NOW + 4, |state_transaction| {
+        transact(&mut fixture.state, 6, NOW + 4, |state_transaction| {
             potr.clone()
-                .execute(&account(&relayer_a), state_transaction)
+                .execute(&account(&fixture.relayer_a), state_transaction)
         })
         .expect("exact signed PoTR replay through another peer is a no-op");
 
         let page = query_events(
-            &state,
+            &fixture.state,
             None,
             None,
             u32::try_from(PROOF_OUTCOME_QUERY_MAX_ITEMS_V1).expect("query cap fits u32"),
@@ -1979,45 +2004,37 @@ mod tests {
         assert!(!page.has_more);
         assert_eq!(page.events[0].sequence, 1);
         assert_eq!(page.events[0].outcome.kind(), ProofOutcomeKindV1::Pdp);
-        assert_eq!(page.events[0].outcome.submitted_by, account(&relayer_a));
+        assert_eq!(
+            page.events[0].outcome.submitted_by,
+            account(&fixture.relayer_a)
+        );
         assert_eq!(page.events[1].sequence, 2);
         assert_eq!(page.events[1].outcome.kind(), ProofOutcomeKindV1::Potr);
-        assert_eq!(page.events[1].outcome.submitted_by, account(&relayer_b));
+        assert_eq!(
+            page.events[1].outcome.submitted_by,
+            account(&fixture.relayer_b)
+        );
     }
 
     #[test]
     fn unsigned_pdp_outcome_requires_provider_scoped_scheduler_permission() {
-        let manager = ed25519_keypair(0x01);
-        let scheduler = ed25519_keypair(0x02);
-        let relayer_a = ed25519_keypair(0x03);
-        let relayer_b = ed25519_keypair(0x04);
-        let pdp_key = ed25519_keypair(0x11);
-        let potr_key = mldsa_keypair(0x12);
-        let gateway_key = ed25519_keypair(0x13);
-        let mut state = state_with_accounts(&manager, &scheduler, &relayer_a, &relayer_b);
-        activate_policy(
-            &mut state,
-            2,
-            NOW,
-            &manager,
-            signer_policy(1, None, &pdp_key, &potr_key, &gateway_key),
-        );
+        let mut fixture = active_policy_fixture();
 
         let unsigned = pdp_submission(unsigned_pdp_archive(1, 0x22));
         assert_instruction_error_contains(
-            transact(&mut state, 3, NOW + 1, |state_transaction| {
+            transact(&mut fixture.state, 3, NOW + 1, |state_transaction| {
                 unsigned
                     .clone()
-                    .execute(&account(&relayer_a), state_transaction)
+                    .execute(&account(&fixture.relayer_a), state_transaction)
             }),
             "CanRecordSorafsProofOutcome",
         );
-        transact(&mut state, 3, NOW + 1, |state_transaction| {
-            unsigned.execute(&account(&scheduler), state_transaction)
+        transact(&mut fixture.state, 3, NOW + 1, |state_transaction| {
+            unsigned.execute(&account(&fixture.scheduler), state_transaction)
         })
         .expect("provider-scoped scheduler records unsigned deadline outcome");
 
-        let page = query_events(&state, None, None, 1).expect("query scheduler outcome");
+        let page = query_events(&fixture.state, None, None, 1).expect("query scheduler outcome");
         assert_eq!(page.events.len(), 1);
         let ProofOutcomeProjectionV1::Pdp(projection) = &page.events[0].outcome.projection else {
             panic!("expected PDP projection");
@@ -2220,34 +2237,25 @@ mod tests {
 
     #[test]
     fn proof_outcome_event_query_enforces_cursors_and_resource_budgets() {
-        let manager = ed25519_keypair(0x01);
-        let scheduler = ed25519_keypair(0x02);
-        let relayer_a = ed25519_keypair(0x03);
-        let relayer_b = ed25519_keypair(0x04);
-        let pdp_key = ed25519_keypair(0x11);
-        let potr_key = mldsa_keypair(0x12);
-        let gateway_key = ed25519_keypair(0x13);
-        let mut state = state_with_accounts(&manager, &scheduler, &relayer_a, &relayer_b);
-        activate_policy(
-            &mut state,
-            2,
-            NOW,
-            &manager,
-            signer_policy(1, None, &pdp_key, &potr_key, &gateway_key),
-        );
+        let mut fixture = active_policy_fixture();
         for (height, sequence, unique) in [(3, 1, 0x61), (4, 2, 0x62)] {
             let submission = pdp_submission(unsigned_pdp_archive(sequence, unique));
-            transact(&mut state, height, NOW + height, |state_transaction| {
-                submission.execute(&account(&scheduler), state_transaction)
-            })
+            transact(
+                &mut fixture.state,
+                height,
+                NOW + height,
+                |state_transaction| {
+                    submission.execute(&account(&fixture.scheduler), state_transaction)
+                },
+            )
             .expect("commit scheduler PDP outcome");
         }
 
-        let first = query_events(&state, None, None, 1).expect("query first event page");
+        let first = query_events(&fixture.state, None, None, 1).expect("query first event page");
         assert_eq!(first.events.len(), 1);
         assert!(first.has_more);
         let after = first.next_after.expect("continuation cursor");
-        let second = query_events(&state, Some(first.finalized_cursor), Some(after), 1)
+        let second = query_events(&fixture.state, Some(first.finalized_cursor), Some(after), 1)
             .expect("query second event page");
         assert_eq!(second.events.len(), 1);
         assert_eq!(second.events[0].sequence, 2);
@@ -2257,12 +2265,12 @@ mod tests {
         let mut stale_cursor = first.finalized_cursor;
         stale_cursor.block_hash = [0xFF; 32];
         assert_eq!(
-            query_events(&state, Some(stale_cursor), None, 1),
+            query_events(&fixture.state, Some(stale_cursor), None, 1),
             Err(QueryExecutionFail::Expired)
         );
         assert_eq!(
             query_events(
-                &state,
+                &fixture.state,
                 None,
                 Some(
                     iroha_data_model::sorafs::proof_ledger::ProofOutcomeFinalizedEventCursorV1 {
@@ -2277,12 +2285,12 @@ mod tests {
             Err(QueryExecutionFail::Expired)
         );
         assert!(matches!(
-            query_events(&state, None, None, 0),
+            query_events(&fixture.state, None, None, 0),
             Err(QueryExecutionFail::Conversion(_))
         ));
         assert!(matches!(
             query_events(
-                &state,
+                &fixture.state,
                 None,
                 None,
                 u32::try_from(PROOF_OUTCOME_QUERY_MAX_ITEMS_V1 + 1)
@@ -2299,40 +2307,31 @@ mod tests {
 
     #[test]
     fn proof_outcome_lookup_is_finalized_constant_time_and_fails_closed() {
-        let manager = ed25519_keypair(0x01);
-        let scheduler = ed25519_keypair(0x02);
-        let relayer_a = ed25519_keypair(0x03);
-        let relayer_b = ed25519_keypair(0x04);
-        let pdp_key = ed25519_keypair(0x11);
-        let potr_key = mldsa_keypair(0x12);
-        let gateway_key = ed25519_keypair(0x13);
-        let mut state = state_with_accounts(&manager, &scheduler, &relayer_a, &relayer_b);
-        activate_policy(
-            &mut state,
-            2,
-            NOW,
-            &manager,
-            signer_policy(1, None, &pdp_key, &potr_key, &gateway_key),
-        );
+        let mut fixture = active_policy_fixture();
         let payload = unsigned_pdp_archive(1, 0x6A);
         let prepared = prepare_pdp_outcome(&payload).expect("prepare lookup fixture");
         let identity_digest = prepared.identity_digest;
-        transact(&mut state, 3, NOW + 1, |state_transaction| {
-            pdp_submission(payload).execute(&account(&scheduler), state_transaction)
+        transact(&mut fixture.state, 3, NOW + 1, |state_transaction| {
+            pdp_submission(payload).execute(&account(&fixture.scheduler), state_transaction)
         })
         .expect("commit proof outcome before lookup");
 
-        let found = query_outcome(&state, ProofOutcomeKindV1::Pdp, identity_digest, None)
-            .expect("lookup committed PDP outcome");
+        let found = query_outcome(
+            &fixture.state,
+            ProofOutcomeKindV1::Pdp,
+            identity_digest,
+            None,
+        )
+        .expect("lookup committed PDP outcome");
         assert_eq!(found.outcome.identity_digest, identity_digest);
         assert_eq!(found.outcome.kind(), ProofOutcomeKindV1::Pdp);
         assert_eq!(
             found.finalized_cursor,
-            resolve_finalized_cursor(&state.view()).expect("resolve lookup cursor")
+            resolve_finalized_cursor(&fixture.state.view()).expect("resolve lookup cursor")
         );
 
         assert!(matches!(
-            query_outcome(&state, ProofOutcomeKindV1::Pdp, [0; 32], None),
+            query_outcome(&fixture.state, ProofOutcomeKindV1::Pdp, [0; 32], None),
             Err(QueryExecutionFail::Conversion(message))
                 if message.contains("must be non-zero")
         ));
@@ -2341,7 +2340,7 @@ mod tests {
         stale_cursor.block_hash = [0xFF; 32];
         assert_eq!(
             query_outcome(
-                &state,
+                &fixture.state,
                 ProofOutcomeKindV1::Pdp,
                 identity_digest,
                 Some(stale_cursor),
@@ -2351,7 +2350,12 @@ mod tests {
 
         let missing_identity = [0xEF; 32];
         assert_eq!(
-            query_outcome(&state, ProofOutcomeKindV1::Potr, missing_identity, None,),
+            query_outcome(
+                &fixture.state,
+                ProofOutcomeKindV1::Potr,
+                missing_identity,
+                None,
+            ),
             Err(QueryExecutionFail::Find(FindError::SorafsProofOutcome(
                 SorafsProofOutcomeFindErrorV1 {
                     kind: ProofOutcomeKindV1::Potr,
@@ -2360,7 +2364,7 @@ mod tests {
             )))
         );
 
-        transact(&mut state, 4, NOW + 2, |state_transaction| {
+        transact(&mut fixture.state, 4, NOW + 2, |state_transaction| {
             state_transaction.world.smart_contract_state.insert(
                 outcome_key(ProofOutcomeKindV1::Pdp, identity_digest),
                 vec![0xFF],
@@ -2369,7 +2373,12 @@ mod tests {
         })
         .expect("commit corrupt authoritative outcome fixture");
         assert!(matches!(
-            query_outcome(&state, ProofOutcomeKindV1::Pdp, identity_digest, None),
+            query_outcome(
+                &fixture.state,
+                ProofOutcomeKindV1::Pdp,
+                identity_digest,
+                None,
+            ),
             Err(QueryExecutionFail::Conversion(message))
                 if message.contains("failed to decode proof-outcome record")
         ));
@@ -2377,29 +2386,15 @@ mod tests {
 
     #[test]
     fn proof_outcome_event_query_fails_closed_on_corrupt_committed_state() {
-        let manager = ed25519_keypair(0x01);
-        let scheduler = ed25519_keypair(0x02);
-        let relayer_a = ed25519_keypair(0x03);
-        let relayer_b = ed25519_keypair(0x04);
-        let pdp_key = ed25519_keypair(0x11);
-        let potr_key = mldsa_keypair(0x12);
-        let gateway_key = ed25519_keypair(0x13);
-        let mut state = state_with_accounts(&manager, &scheduler, &relayer_a, &relayer_b);
-        activate_policy(
-            &mut state,
-            2,
-            NOW,
-            &manager,
-            signer_policy(1, None, &pdp_key, &potr_key, &gateway_key),
-        );
+        let mut fixture = active_policy_fixture();
         let submission = pdp_submission(unsigned_pdp_archive(1, 0x71));
-        transact(&mut state, 3, NOW + 1, |state_transaction| {
-            submission.execute(&account(&scheduler), state_transaction)
+        transact(&mut fixture.state, 3, NOW + 1, |state_transaction| {
+            submission.execute(&account(&fixture.scheduler), state_transaction)
         })
         .expect("commit proof outcome before corruption");
-        query_events(&state, None, None, 1).expect("healthy journal is queryable");
+        query_events(&fixture.state, None, None, 1).expect("healthy journal is queryable");
 
-        transact(&mut state, 4, NOW + 2, |state_transaction| {
+        transact(&mut fixture.state, 4, NOW + 2, |state_transaction| {
             state_transaction
                 .world
                 .smart_contract_state
@@ -2407,7 +2402,7 @@ mod tests {
             Ok(())
         })
         .expect("commit adversarial corrupt-state fixture");
-        let error = query_events(&state, None, None, 1)
+        let error = query_events(&fixture.state, None, None, 1)
             .expect_err("corrupt committed proof-outcome journal must fail closed");
         assert!(
             matches!(&error, QueryExecutionFail::Conversion(_)),

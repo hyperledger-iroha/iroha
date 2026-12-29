@@ -2,19 +2,12 @@
 
 use ivm::{IVM, VMError, encoding, instruction};
 
-mod common;
+use crate::common;
+use common::assemble_words;
 
 const HALT_WORD: u32 = encoding::wide::encode_halt();
 const DESTINATION_SENTINEL: u64 = 0xCAFE_BABE_DEAD_BEEF;
 const BOUNDARY_VALUES: [i64; 7] = [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX];
-
-fn assemble_words(words: &[u32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(words.len() * 4);
-    for word in words {
-        bytes.extend_from_slice(&word.to_le_bytes());
-    }
-    common::assemble(&bytes)
-}
 
 fn vm_with_instruction(instruction: u32) -> IVM {
     let program = assemble_words(&[instruction, HALT_WORD]);

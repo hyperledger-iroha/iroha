@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce ratcheting line-count budgets for tracked source files."""
+"""Enforce per-file and aggregate line-count ratchets for tracked source."""
 
 from __future__ import annotations
 
@@ -14,9 +14,15 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_PRODUCTION_LIMIT = 5_000
 DEFAULT_TEST_LIMIT = 3_000
+DEFAULT_RUST_HEAD_BASELINE = 4_638_696
+DEFAULT_RUST_CURRENT_CEILING = 4_638_696
+DEFAULT_RUST_HARD_CEILING = 4_174_826
+DEFAULT_RUST_WORKING_TARGET = 4_128_696
+FIRST_PARTY_RUST_EXCLUDED_PREFIXES = ("vendor/",)
+AGGREGATE_RUST_PATH = "<first-party-rust>"
 SOURCE_SUFFIXES = frozenset(
     {
         ".c",
@@ -48,6 +54,16 @@ DEFAULT_EXCLUDED_PREFIXES = (
 
 
 @dataclass(frozen=True)
+class AggregateRustBudget:
+    """Repository-wide first-party Rust line-count ratchet and goals."""
+
+    head_baseline_lines: int
+    current_ceiling_lines: int
+    hard_ceiling_lines: int
+    working_target_lines: int
+
+
+@dataclass(frozen=True)
 class Budget:
     """Checked-in source budget configuration."""
 
@@ -55,6 +71,7 @@ class Budget:
     test_limit: int
     excluded_prefixes: tuple[str, ...]
     exceptions: dict[str, int]
+    aggregate_rust: AggregateRustBudget
 
 
 @dataclass(frozen=True)
@@ -69,7 +86,8 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Check tracked source files against production/test line limits. "
-            "Files already above a limit must have an exact no-growth baseline."
+            "Files already above a limit and aggregate first-party Rust lines "
+            "must match exact no-growth baselines."
         )
     )
     parser.add_argument(
@@ -89,7 +107,8 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help=(
             "Rewrite the baseline from the current tracked tree. Use this after "
-            "reviewing intentional file splits or other line-count reductions."
+            "reviewing intentional file splits or other line-count reductions; "
+            "aggregate growth is never accepted."
         ),
     )
     parser.add_argument(
@@ -157,11 +176,52 @@ def load_budget(path: Path) -> Budget:
             raw_limit, f"exceptions.{normalized}"
         )
 
+    raw_aggregate = payload.get("aggregate_rust")
+    if not isinstance(raw_aggregate, dict):
+        raise ValueError("aggregate_rust must be a JSON object")
+    aggregate_rust = AggregateRustBudget(
+        head_baseline_lines=parse_non_negative_int(
+            raw_aggregate.get("head_baseline_lines"),
+            "aggregate_rust.head_baseline_lines",
+        ),
+        current_ceiling_lines=parse_non_negative_int(
+            raw_aggregate.get("current_ceiling_lines"),
+            "aggregate_rust.current_ceiling_lines",
+        ),
+        hard_ceiling_lines=parse_non_negative_int(
+            raw_aggregate.get("hard_ceiling_lines"),
+            "aggregate_rust.hard_ceiling_lines",
+        ),
+        working_target_lines=parse_non_negative_int(
+            raw_aggregate.get("working_target_lines"),
+            "aggregate_rust.working_target_lines",
+        ),
+    )
+    if (
+        aggregate_rust.head_baseline_lines == 0
+        or aggregate_rust.hard_ceiling_lines == 0
+        or aggregate_rust.working_target_lines == 0
+    ):
+        raise ValueError("aggregate Rust baseline and goals must be greater than zero")
+    if aggregate_rust.current_ceiling_lines > aggregate_rust.head_baseline_lines:
+        raise ValueError(
+            "aggregate_rust.current_ceiling_lines must not exceed the HEAD baseline"
+        )
+    if aggregate_rust.hard_ceiling_lines > aggregate_rust.head_baseline_lines:
+        raise ValueError(
+            "aggregate_rust.hard_ceiling_lines must not exceed the HEAD baseline"
+        )
+    if aggregate_rust.working_target_lines > aggregate_rust.hard_ceiling_lines:
+        raise ValueError(
+            "aggregate_rust.working_target_lines must not exceed the hard ceiling"
+        )
+
     return Budget(
         production_limit=production_limit,
         test_limit=test_limit,
         excluded_prefixes=excluded_prefixes,
         exceptions=exceptions,
+        aggregate_rust=aggregate_rust,
     )
 
 
@@ -175,9 +235,9 @@ def normalize_relative_path(path: str | PurePosixPath) -> str:
 
 
 def tracked_paths(root: Path) -> list[str]:
-    """Return tracked repository paths in deterministic order."""
+    """Return tracked and unignored untracked candidate paths in stable order."""
     output = subprocess.check_output(
-        ["git", "ls-files", "-z"],
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
         cwd=root,
     )
     decoded = os.fsdecode(output)
@@ -186,9 +246,9 @@ def tracked_paths(root: Path) -> list[str]:
         for path in decoded.split("\0")
         if path
     )
-    # A refactor may remove tracked files before its commit exists. The budget
-    # governs the candidate tree on disk; stale baseline entries still make a
-    # later validation fail closed.
+    # A refactor may add or remove files before its commit exists. The budget
+    # governs the complete candidate tree on disk; stale baseline entries still
+    # make a later validation fail closed.
     return sorted(path for path in paths if os.path.lexists(root / path))
 
 
@@ -240,6 +300,19 @@ def collect_counts(
     return counts
 
 
+def collect_first_party_rust_counts(
+    root: Path,
+    paths: Iterable[str],
+) -> dict[str, int]:
+    """Count tracked Rust sources while excluding vendored code unconditionally."""
+
+    return collect_counts(
+        root,
+        (path for path in paths if PurePosixPath(path).suffix.lower() == ".rs"),
+        FIRST_PARTY_RUST_EXCLUDED_PREFIXES,
+    )
+
+
 def limit_for(path: str, budget: Budget) -> int:
     """Return the default limit for one source path."""
     return budget.test_limit if is_test_path(path) else budget.production_limit
@@ -286,12 +359,71 @@ def evaluate(counts: dict[str, int], budget: Budget) -> list[Finding]:
     return findings
 
 
+def evaluate_aggregate_rust(
+    lines: int,
+    aggregate: AggregateRustBudget,
+) -> list[Finding]:
+    """Require the repository-wide Rust total to match its ratcheting ceiling."""
+
+    if lines > aggregate.current_ceiling_lines:
+        return [
+            Finding(
+                AGGREGATE_RUST_PATH,
+                f"grew from aggregate ceiling {aggregate.current_ceiling_lines} "
+                f"to {lines} lines",
+            )
+        ]
+    if lines < aggregate.current_ceiling_lines:
+        return [
+            Finding(
+                AGGREGATE_RUST_PATH,
+                f"shrunk from aggregate ceiling {aggregate.current_ceiling_lines} "
+                f"to {lines} lines; refresh the baseline to ratchet it down",
+            )
+        ]
+    return []
+
+
+def aggregate_rust_report(
+    *,
+    files: int,
+    lines: int,
+    aggregate: AggregateRustBudget,
+) -> dict[str, int]:
+    """Return stable aggregate counters and progress toward both reduction goals."""
+
+    reduction = aggregate.head_baseline_lines - lines
+    hard_required = aggregate.head_baseline_lines - aggregate.hard_ceiling_lines
+    target_required = aggregate.head_baseline_lines - aggregate.working_target_lines
+    return {
+        "files": files,
+        "lines": lines,
+        "head_baseline_lines": aggregate.head_baseline_lines,
+        "current_ceiling_lines": aggregate.current_ceiling_lines,
+        "reduction_from_head_baseline_lines": reduction,
+        "hard_ceiling_lines": aggregate.hard_ceiling_lines,
+        "hard_ceiling_progress_lines": min(max(reduction, 0), hard_required),
+        "hard_ceiling_remaining_lines": max(
+            lines - aggregate.hard_ceiling_lines,
+            0,
+        ),
+        "working_target_lines": aggregate.working_target_lines,
+        "working_target_progress_lines": min(max(reduction, 0), target_required),
+        "working_target_remaining_lines": max(
+            lines - aggregate.working_target_lines,
+            0,
+        ),
+    }
+
+
 def baseline_payload(
     counts: dict[str, int],
     *,
     production_limit: int,
     test_limit: int,
     excluded_prefixes: tuple[str, ...],
+    aggregate_rust: AggregateRustBudget,
+    first_party_rust_lines: int,
 ) -> dict[str, Any]:
     """Build a deterministic exact baseline for currently oversized sources."""
     provisional = Budget(
@@ -299,17 +431,29 @@ def baseline_payload(
         test_limit=test_limit,
         excluded_prefixes=excluded_prefixes,
         exceptions={},
+        aggregate_rust=aggregate_rust,
     )
     exceptions = {
         path: lines
         for path, lines in sorted(counts.items())
         if lines > limit_for(path, provisional)
     }
+    if first_party_rust_lines > aggregate_rust.current_ceiling_lines:
+        raise ValueError(
+            "refusing to raise aggregate Rust ceiling from "
+            f"{aggregate_rust.current_ceiling_lines} to {first_party_rust_lines} lines"
+        )
     return {
         "schema_version": SCHEMA_VERSION,
         "limits": {
             "production": production_limit,
             "test": test_limit,
+        },
+        "aggregate_rust": {
+            "head_baseline_lines": aggregate_rust.head_baseline_lines,
+            "current_ceiling_lines": first_party_rust_lines,
+            "hard_ceiling_lines": aggregate_rust.hard_ceiling_lines,
+            "working_target_lines": aggregate_rust.working_target_lines,
         },
         "excluded_prefixes": list(excluded_prefixes),
         "exceptions": exceptions,
@@ -340,38 +484,56 @@ def main() -> int:
             production_limit = DEFAULT_PRODUCTION_LIMIT
             test_limit = DEFAULT_TEST_LIMIT
             excluded_prefixes = DEFAULT_EXCLUDED_PREFIXES
+            aggregate_rust = AggregateRustBudget(
+                head_baseline_lines=DEFAULT_RUST_HEAD_BASELINE,
+                current_ceiling_lines=DEFAULT_RUST_CURRENT_CEILING,
+                hard_ceiling_lines=DEFAULT_RUST_HARD_CEILING,
+                working_target_lines=DEFAULT_RUST_WORKING_TARGET,
+            )
             if baseline_path.exists():
                 current = load_budget(baseline_path)
                 production_limit = current.production_limit
                 test_limit = current.test_limit
                 excluded_prefixes = current.excluded_prefixes
+                aggregate_rust = current.aggregate_rust
+            paths = tracked_paths(root)
             counts = collect_counts(
                 root,
-                tracked_paths(root),
+                paths,
                 excluded_prefixes,
             )
+            rust_counts = collect_first_party_rust_counts(root, paths)
             write_json(
                 baseline_payload(
                     counts,
                     production_limit=production_limit,
                     test_limit=test_limit,
                     excluded_prefixes=excluded_prefixes,
+                    aggregate_rust=aggregate_rust,
+                    first_party_rust_lines=sum(rust_counts.values()),
                 ),
                 baseline_path,
             )
             print(
                 f"updated {baseline_path.relative_to(root)} with "
-                f"{sum(lines > (test_limit if is_test_path(path) else production_limit) for path, lines in counts.items())} exceptions"
+                f"{sum(lines > (test_limit if is_test_path(path) else production_limit) for path, lines in counts.items())} exceptions "
+                f"and aggregate Rust ceiling {sum(rust_counts.values())}"
             )
             return 0
 
         budget = load_budget(baseline_path)
+        paths = tracked_paths(root)
         counts = collect_counts(
             root,
-            tracked_paths(root),
+            paths,
             budget.excluded_prefixes,
         )
-        findings = evaluate(counts, budget)
+        rust_counts = collect_first_party_rust_counts(root, paths)
+        rust_lines = sum(rust_counts.values())
+        findings = [
+            *evaluate(counts, budget),
+            *evaluate_aggregate_rust(rust_lines, budget.aggregate_rust),
+        ]
     except (OSError, ValueError, json.JSONDecodeError, subprocess.CalledProcessError) as err:
         print(f"ERROR: source file budget check failed: {err}", file=sys.stderr)
         return 2
@@ -382,6 +544,11 @@ def main() -> int:
         "exception_files": len(budget.exceptions),
         "production_limit": budget.production_limit,
         "test_limit": budget.test_limit,
+        "aggregate_rust": aggregate_rust_report(
+            files=len(rust_counts),
+            lines=rust_lines,
+            aggregate=budget.aggregate_rust,
+        ),
         "findings": [
             {"path": finding.path, "message": finding.message}
             for finding in findings
@@ -392,7 +559,10 @@ def main() -> int:
     )
     print(
         f"source_file_budget: checked={len(counts)} "
-        f"exceptions={len(budget.exceptions)} findings={len(findings)}",
+        f"exceptions={len(budget.exceptions)} findings={len(findings)} "
+        f"rust_lines={rust_lines} "
+        f"hard_remaining={max(rust_lines - budget.aggregate_rust.hard_ceiling_lines, 0)} "
+        f"target_remaining={max(rust_lines - budget.aggregate_rust.working_target_lines, 0)}",
         file=human_stream,
     )
     for finding in findings:

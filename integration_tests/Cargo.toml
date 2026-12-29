@@ -55,10 +55,20 @@ name = "torii_load_profile"
 path = "tests/torii_load_profile.rs"
 
 [features]
-default = ["telemetry"]
+default = ["full", "telemetry"]
+# Shared deterministic simulators and fixture/conformance helpers used by
+# repository tooling without pulling in the network-test harness.
+tooling = []
+full = [
+    "tooling",
+    "dep:tokio",
+    "dep:iroha_test_network",
+    "dep:reqwest",
+    "dep:iroha",
+]
 dev-tools = []
 fault_injection = []
-telemetry = ["iroha_core/telemetry"]
+telemetry = ["full", "iroha_core/telemetry"]
 norito_streaming_fec = ["reed-solomon-erasure"]
 quic = ["iroha_core/quic", "iroha_p2p/quic"]
 js_host_parity = []
@@ -68,25 +78,25 @@ zk-stark = ["iroha_core/zk-stark", "iroha_torii/zk-stark", "dep:zk_ace_prover"]
 privacy-release-evidence = ["iroha_core/privacy-release-evidence"]
 
 [dependencies]
-tokio = { workspace = true, features = ["fs", "io-util", "process", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "process", "rt-multi-thread", "time"], optional = true }
 eyre = { workspace = true }
-iroha_test_network = { workspace = true }
+iroha_test_network = { workspace = true, optional = true }
 reed-solomon-erasure = { version = "6", default-features = false, features = ["std"], optional = true }
 iroha_data_model = { workspace = true, features = ["application-model", "http", "fast_dsl", "transparent_api"], default-features = false }
 iroha_crypto = { workspace = true, default-features = false, features = ["node-crypto"] }
-iroha_torii = { workspace = true, default-features = false, features = ["node-api", "ws_integration_tests"] }
 norito = { workspace = true, default-features = false, features = ["node-codec"] }
-reqwest = { workspace = true, features = ["json", "rustls-tls-native-roots"] }
+reqwest = { workspace = true, features = ["json", "rustls-tls-native-roots"], optional = true }
 sorafs_car = { workspace = true, features = ["manifest"] }
-sorafs_manifest = { workspace = true }
+sorafs_manifest = { path = "../crates/sorafs_manifest", default-features = false, features = ["gateway-fixtures"] }
 blake3 = { workspace = true }
 hex = { workspace = true }
 rand = { workspace = true }
 rand_chacha = "0.9.0"
-iroha = { workspace = true }
+iroha = { workspace = true, optional = true }
 zk_ace_prover = { path = "../crates/zk_ace_prover", optional = true }
 
 [dev-dependencies]
+iroha_torii = { workspace = true, default-features = false, features = ["node-api", "ws_integration_tests"] }
 iroha_logger = { workspace = true }
 iroha_config = { workspace = true }
 iroha_config_base = { workspace = true }

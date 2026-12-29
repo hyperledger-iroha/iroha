@@ -1,0 +1,13 @@
+# Account key material
+public_key = "{public_key}"
+private_key = "{private_key}"
+# public_key_pem = \"\"\"\
+{public_key_pem}\"\"\"
+# private_key_pem = \"\"\"\
+{private_key_pem}\"\"\"
+
+[crypto]
+default_hash = "sm3-256"
+allowed_signing = ["ed25519", "sm2"]  # remove "sm2" to stay in verify-only mode
+sm2_distid_default = "{distid}"
+# enable_sm_openssl_preview = true  # optional: only when deploying the OpenSSL/Tongsuo path

@@ -1123,16 +1123,6 @@ mod tests {
 
     #[test]
     fn defi_oracle_signature_rejects_malformed_ed25519_signature_r() {
-        const SMALL_ORDER_R: [u8; 32] = [
-            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0,
-        ];
-        const NONCANONICAL_R: [u8; 32] = [
-            0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff, 0xff, 0x7f,
-        ];
-
         let keypair = checked_ed25519_keypair();
         let mut attestation = direct_defi_attestation(17);
         let valid_signature =
@@ -1145,8 +1135,8 @@ mod tests {
             .expect("valid DeFi oracle signature should verify");
 
         for (label, replacement_r) in [
-            ("small-order", SMALL_ORDER_R),
-            ("noncanonical", NONCANONICAL_R),
+            ("small-order", SMALL_ORDER_ED25519_R),
+            ("noncanonical", NONCANONICAL_ED25519_R),
         ] {
             let mut malformed_signature = valid_signature.clone();
             malformed_signature[..replacement_r.len()].copy_from_slice(&replacement_r);

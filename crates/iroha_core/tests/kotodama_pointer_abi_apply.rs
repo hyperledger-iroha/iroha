@@ -106,6 +106,57 @@ fn state_with_asset_definitions(
     )
 }
 
+fn run_state_loaded_transfer_cross_call(
+    write_source: &str,
+    read_source: &str,
+    authority: &AccountId,
+    asset_literal: &str,
+    expected_overlay_len: usize,
+    overlay_context: &str,
+    read_context: &str,
+) -> Vec<InstructionBox> {
+    let write_program = pointer_abi_test_compiler()
+        .compile_source(write_source)
+        .expect("compile writer");
+    let mut write_vm = IVM::new(50_000_000);
+    let mut write_host = CoreHost::new(authority.clone());
+    write_host.set_local_contract_debug_execution();
+    write_vm.set_host(write_host);
+    write_vm.load_program(&write_program).expect("load writer");
+    select_kotodama_entrypoint(&mut write_vm, &write_program, "main");
+    write_vm.run().expect("writer run");
+    let overlay = CoreHost::with_host(&mut write_vm, CoreHost::drain_durable_state_overlay);
+    assert_eq!(overlay.len(), expected_overlay_len, "{overlay_context}");
+
+    let query_asset_definition = parsed_asset_definition_literal(asset_literal);
+    let mut world = world_with_asset_definitions(authority, &[query_asset_definition]);
+    for (path, value) in overlay {
+        let stored = value.expect("state value must be present");
+        world
+            .smart_contract_state_mut_for_testing()
+            .insert(path, stored);
+    }
+    let state = State::new_for_testing(
+        world,
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let view = state.view();
+
+    let read_program = pointer_abi_test_compiler()
+        .compile_source(read_source)
+        .expect("compile reader");
+    let mut read_vm = IVM::new(50_000_000);
+    let mut read_host = CoreHostImpl::new(authority.clone());
+    read_host.set_local_contract_debug_execution();
+    read_host.set_durable_state_snapshot_from_world(&view.world);
+    read_host.set_query_state(&view);
+    read_vm.load_program(&read_program).expect("load reader");
+    select_kotodama_entrypoint(&mut read_vm, &read_program, "main");
+    read_vm.run_with_host(&mut read_host).expect(read_context);
+    read_host.drain_instructions()
+}
+
 #[test]
 fn kotodama_pointer_abi_asset_ops_end_to_end() {
     // Compile Kotodama sample
@@ -362,47 +413,15 @@ fn kotodama_name_keyed_state_loaded_pointers_survive_cross_call() {
     );
     let authority = ALICE_ID.clone();
 
-    let write_program = pointer_abi_test_compiler()
-        .compile_source(&write_src)
-        .expect("compile writer");
-    let mut write_vm = IVM::new(50_000_000);
-    let mut write_host = CoreHost::new(authority.clone());
-    write_host.set_local_contract_debug_execution();
-    write_vm.set_host(write_host);
-    write_vm.load_program(&write_program).expect("load writer");
-    select_kotodama_entrypoint(&mut write_vm, &write_program, "main");
-    write_vm.run().expect("writer run");
-    let overlay = CoreHost::with_host(&mut write_vm, CoreHost::drain_durable_state_overlay);
-    assert_eq!(overlay.len(), 1, "expected one durable state write");
-
-    let query_asset_def = parsed_asset_definition_literal(&asset_literal);
-    let mut world = world_with_asset_definitions(&authority, &[query_asset_def]);
-    for (path, value) in overlay {
-        let stored = value.expect("state value must be present");
-        world
-            .smart_contract_state_mut_for_testing()
-            .insert(path, stored);
-    }
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query_handle);
-    let view = state.view();
-
-    let read_program = pointer_abi_test_compiler()
-        .compile_source(&read_src)
-        .expect("compile reader");
-    let mut read_vm = IVM::new(50_000_000);
-    let mut read_host = CoreHostImpl::new(authority.clone());
-    read_host.set_local_contract_debug_execution();
-    read_host.set_durable_state_snapshot_from_world(&view.world);
-    read_host.set_query_state(&view);
-    read_vm.load_program(&read_program).expect("load reader");
-    select_kotodama_entrypoint(&mut read_vm, &read_program, "main");
-    read_vm
-        .run_with_host(&mut read_host)
-        .expect("name-keyed state-loaded pointers should survive cross-call");
-
-    let queued = read_host.drain_instructions();
+    let queued = run_state_loaded_transfer_cross_call(
+        &write_src,
+        &read_src,
+        &authority,
+        &asset_literal,
+        1,
+        "expected one durable state write",
+        "name-keyed state-loaded pointers should survive cross-call",
+    );
     assert_eq!(queued.len(), 1, "expected one queued transfer");
 }
 
@@ -446,47 +465,15 @@ fn kotodama_mixed_name_keyed_state_loaded_pointers_survive_cross_call() {
     "#
     );
 
-    let write_program = pointer_abi_test_compiler()
-        .compile_source(&write_src)
-        .expect("compile writer");
-    let mut write_vm = IVM::new(50_000_000);
-    let mut write_host = CoreHost::new(authority.clone());
-    write_host.set_local_contract_debug_execution();
-    write_vm.set_host(write_host);
-    write_vm.load_program(&write_program).expect("load writer");
-    select_kotodama_entrypoint(&mut write_vm, &write_program, "main");
-    write_vm.run().expect("writer run");
-    let overlay = CoreHost::with_host(&mut write_vm, CoreHost::drain_durable_state_overlay);
-    assert_eq!(overlay.len(), 2, "expected two durable state writes");
-
-    let query_asset_def = parsed_asset_definition_literal(&asset_literal);
-    let mut world = world_with_asset_definitions(&authority, &[query_asset_def]);
-    for (path, value) in overlay {
-        let stored = value.expect("state value must be present");
-        world
-            .smart_contract_state_mut_for_testing()
-            .insert(path, stored);
-    }
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query_handle);
-    let view = state.view();
-
-    let read_program = pointer_abi_test_compiler()
-        .compile_source(&read_src)
-        .expect("compile reader");
-    let mut read_vm = IVM::new(50_000_000);
-    let mut read_host = CoreHostImpl::new(authority.clone());
-    read_host.set_local_contract_debug_execution();
-    read_host.set_durable_state_snapshot_from_world(&view.world);
-    read_host.set_query_state(&view);
-    read_vm.load_program(&read_program).expect("load reader");
-    select_kotodama_entrypoint(&mut read_vm, &read_program, "main");
-    read_vm
-        .run_with_host(&mut read_host)
-        .expect("mixed state-loaded pointers should survive cross-call");
-
-    let queued = read_host.drain_instructions();
+    let queued = run_state_loaded_transfer_cross_call(
+        &write_src,
+        &read_src,
+        &authority,
+        &asset_literal,
+        2,
+        "expected two durable state writes",
+        "mixed state-loaded pointers should survive cross-call",
+    );
     assert_eq!(queued.len(), 1, "expected one queued transfer");
 }
 
@@ -533,47 +520,15 @@ fn kotodama_event_to_state_loaded_transfer_asset_survives_cross_call() {
     "#
     );
 
-    let write_program = pointer_abi_test_compiler()
-        .compile_source(&write_src)
-        .expect("compile writer");
-    let mut write_vm = IVM::new(50_000_000);
-    let mut write_host = CoreHost::new(authority.clone());
-    write_host.set_local_contract_debug_execution();
-    write_vm.set_host(write_host);
-    write_vm.load_program(&write_program).expect("load writer");
-    select_kotodama_entrypoint(&mut write_vm, &write_program, "main");
-    write_vm.run().expect("writer run");
-    let overlay = CoreHost::with_host(&mut write_vm, CoreHost::drain_durable_state_overlay);
-    assert_eq!(overlay.len(), 2, "expected two durable state writes");
-
-    let query_asset_def = parsed_asset_definition_literal(asset_literal);
-    let mut world = world_with_asset_definitions(&authority, &[query_asset_def]);
-    for (path, value) in overlay {
-        let stored = value.expect("state value must be present");
-        world
-            .smart_contract_state_mut_for_testing()
-            .insert(path, stored);
-    }
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_for_testing(world, kura, query_handle);
-    let view = state.view();
-
-    let read_program = pointer_abi_test_compiler()
-        .compile_source(&read_src)
-        .expect("compile reader");
-    let mut read_vm = IVM::new(50_000_000);
-    let mut read_host = CoreHostImpl::new(authority.clone());
-    read_host.set_local_contract_debug_execution();
-    read_host.set_durable_state_snapshot_from_world(&view.world);
-    read_host.set_query_state(&view);
-    read_vm.load_program(&read_program).expect("load reader");
-    select_kotodama_entrypoint(&mut read_vm, &read_program, "main");
-    read_vm
-        .run_with_host(&mut read_host)
-        .expect("event-fed state-loaded transfer_asset should survive cross-call");
-
-    let queued = read_host.drain_instructions();
+    let queued = run_state_loaded_transfer_cross_call(
+        &write_src,
+        &read_src,
+        &authority,
+        asset_literal,
+        2,
+        "expected two durable state writes",
+        "event-fed state-loaded transfer_asset should survive cross-call",
+    );
     assert_eq!(queued.len(), 1, "expected one queued transfer");
 }
 
